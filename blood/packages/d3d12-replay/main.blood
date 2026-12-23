@@ -33,10 +33,20 @@ priv fn write_stderr(text: str) needs { std.sys.Stdio } {
     }
 }
 
-/// Wire minimal host capabilities (`SystemFs`, `SystemEnv`, `SystemStdio`),
-/// run the parsed CLI command, flush output streams, and return the exit code.
+/// Wire minimal host capabilities (`SystemFs`, `SystemEnv`, `SystemStdio`,
+/// `SystemProcess`, `Metal4Ffi`, `GuestMemSys`), run the parsed CLI command,
+/// flush output streams, and return the exit code.
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        port_metal4.Metal4Ffi,
+        port_guest_mem.GuestMemSys,
+    } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
         let args = std.os.args()
         let out = run_args(args)
         let stdout_ok = write_stdout(out.stdout)

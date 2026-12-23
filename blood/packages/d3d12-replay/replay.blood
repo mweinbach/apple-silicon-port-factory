@@ -3,9 +3,9 @@
 /// misuse, and dispatches every record to a decoupled `ReplayBackend`.
 ///
 /// `NullBackend` validates only and honestly returns `Handled.Unsupported` for
-/// raytracing acceleration-structure (BLAS/TLAS) and `DispatchRays` arms until
-/// Tier 2. A real `MetalBackend` plugs into the same `ReplayBackend` trait once
-/// `d3d12-cmdlist` lands.
+/// raytracing acceleration-structure (BLAS/TLAS) and `DispatchRays` arms.
+/// `MetalBackend` (in `metal_backend.blood`) shares the exact same replay driver
+/// and executes live Metal 4 commands via `d3d12-cmdlist`.
 namespace d3d12_replay
 
 /// Default per-category diagnostic cap in `ReplayOptions`.
@@ -205,11 +205,12 @@ pub fn BackendError.message(err: BackendError) -> str {
     }
 }
 
-/// Top-level error returned by `replay_trace` or `replay_with_kind`.
+/// Top-level error returned by `replay_trace`, `replay_metal`, or `replay_with_kind`.
 @derive(Eq, Show)
 pub enum ReplayError {
     Trace(trace_format.TraceError)
     Unsupported { feature: str, reason: str }
+    Backend { message: str }
 }
 
 /// Format a `ReplayError` as a diagnostic string.
@@ -217,6 +218,7 @@ pub fn ReplayError.message(err: ReplayError) -> str {
     match err {
         .Trace(te) => te.message()
         .Unsupported { feature, reason } => "$feature is $reason"
+        .Backend { message } => message.clone()
     }
 }
 
@@ -271,7 +273,7 @@ impl ReplayBackend for NullBackend {
     }
 }
 
-/// Options controlling `replay_trace`.
+/// Options controlling `replay_trace` and `replay_metal`.
 @derive(Copy, Eq, Show)
 pub struct ReplayOptions {
     /// If `.Some(n)`, stop after record `n` (inclusive, matching `--until N`).
@@ -279,6 +281,8 @@ pub struct ReplayOptions {
     /// Maximum number of messages retained per diagnostic category (`total`
     /// still counts every occurrence).
     pub max_messages: u64 = DEFAULT_MAX_MESSAGES
+    /// When `true`, CLI callers treat any unsupported record as a non-zero failure.
+    pub strict: bool = false
 }
 
 /// Construct default `ReplayOptions` (`until: .None`, `max_messages: 200`).
@@ -415,7 +419,109 @@ priv fn bump_kind_btree(mut m: std.BTreeMap<Kind, u64>, key: Kind) {
     m.insert(key, prev + 1)
 }
 
-/// Replay `data` (a full `AW2DTRC\0` trace slice) in order into `backend`,
+priv struct ReplayDriver {
+    objs: Objects
+    warn: Capped
+    failed: Capped
+    decode_errors: Capped
+    skipped: std.BTreeMap<str, u64>
+    unsupported: std.BTreeMap<str, u64>
+    records: u64
+    frames: u64
+    done: u64
+    index: u64
+}
+
+priv fn driver_new(max_messages: u64) -> ReplayDriver {
+    ReplayDriver {
+        objs: Objects.new()
+        warn: Capped.new(max_messages)
+        failed: Capped.new(max_messages)
+        decode_errors: Capped.new(max_messages)
+        skipped: std.BTreeMap.new()
+        unsupported: std.BTreeMap.new()
+        records: 0u64
+        frames: 0u64
+        done: 0u64
+        index: 0u64
+    }
+}
+
+priv fn driver_record_decode_error(mut drv: ReplayDriver, message: str) {
+    drv.decode_errors.push(drv.index, message)
+    drv.index += 1u64
+}
+
+priv fn driver_before(mut drv: ReplayDriver, rec: trace_format.Record) {
+    drv.index = rec.index + 1u64
+    drv.records += 1u64
+    if rec.call is .Present { .. } {
+        drv.frames += 1u64
+    }
+    track_before(mut drv.objs, mut drv.warn, rec)
+}
+
+priv fn driver_after(mut drv: ReplayDriver, rec: trace_format.Record, res: Result<Handled, BackendError>) {
+    match res {
+        .Ok(.Done) => drv.done += 1u64
+        .Ok(.Skipped) => bump_str_btree(mut drv.skipped, rec.call.name())
+        .Ok(.Unsupported) => bump_str_btree(mut drv.unsupported, rec.call.name())
+        .Err(.Unsupported { reason }) => {
+            bump_str_btree(mut drv.unsupported, rec.call.name())
+            drv.warn.push(rec.index, "${rec.call.name()}: unsupported ($reason)")
+        }
+        .Err(.Failed { message }) => {
+            drv.failed.push(rec.index, "${rec.call.name()}: $message")
+        }
+    }
+    track_after(mut drv.objs, rec)
+}
+
+priv fn driver_finish(
+    move drv: ReplayDriver,
+    backend_name: str,
+    fin: Result<(), BackendError>,
+    truncated: bool,
+) -> ReplayReport {
+    if fin is .Err(err) {
+        drv.failed.push(drv.index, "finish: ${err.message()}")
+    }
+    let live_at_end = drv.objs.live_by_kind()
+    ReplayReport {
+        backend: backend_name.clone()
+        records: drv.records
+        frames: drv.frames
+        done: drv.done
+        skipped: drv.skipped
+        unsupported: drv.unsupported
+        failed: drv.failed
+        warnings: drv.warn
+        decode_errors: drv.decode_errors
+        truncated
+        created: drv.objs.created_total
+        released: drv.objs.released_total
+        live_at_end
+    }
+}
+
+/// Return a concise failure reason if `rep` should fail under `strict`, else `.None`.
+pub fn ReplayReport.failure_summary(rep: ReplayReport, strict: bool) -> Option<str> {
+    if rep.decode_errors.total > 0u64 {
+        return .Some("${rep.backend} replay encountered ${rep.decode_errors.total} trace decode error(s)")
+    }
+    if rep.truncated {
+        return .Some("${rep.backend} replay encountered a truncated trace")
+    }
+    if rep.failed.total > 0u64 {
+        return .Some("${rep.backend} replay had ${rep.failed.total} failure(s)")
+    }
+    if strict && rep.unsupported_total() > 0u64 {
+        return .Some("${rep.backend} replay encountered ${rep.unsupported_total()} unsupported record(s) in --strict mode")
+    }
+    .None
+}
+
+/// Replay `data` (a full trace slice) in order into a pure `ReplayBackend`,
 /// stopping after record `opts.until` (inclusive) if specified.
 pub fn replay_trace<B: ReplayBackend>(
     data: [u8],
@@ -423,89 +529,43 @@ pub fn replay_trace<B: ReplayBackend>(
     opts: ReplayOptions,
 ) -> ReplayReport fails { ReplayError } {
     let reader = try { trace_format.Reader.new(data)? } catch { e => fail .Trace(e) }
-    let objs = Objects.new()
-    let warn = Capped.new(opts.max_messages)
-    let failed = Capped.new(opts.max_messages)
-    let decode_errors = Capped.new(opts.max_messages)
-    let skipped: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let unsupported: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let records: u64 = 0
-    let frames: u64 = 0
-    let done: u64 = 0
-    let index: u64 = 0
+    let drv = driver_new(opts.max_messages)
 
     loop {
         let step = try reader.next()
         match step {
             .Ok(.None) => break
-            .Err(err) => {
-                decode_errors.push(index, err.message())
-                index += 1
-            }
+            .Err(err) => driver_record_decode_error(mut drv, err.message())
             .Ok(.Some(rec)) => {
-                index = rec.index + 1
                 if opts.until is .Some(u) && rec.index > u {
                     break
                 }
-                records += 1
-                if rec.call is .Present { .. } {
-                    frames += 1
-                }
-                track_before(mut objs, mut warn, rec)
-                let res = try backend.call(rec, objs)
-                match res {
-                    .Ok(.Done) => done += 1
-                    .Ok(.Skipped) => bump_str_btree(mut skipped, rec.call.name())
-                    .Ok(.Unsupported) => bump_str_btree(mut unsupported, rec.call.name())
-                    .Err(.Unsupported { reason }) => {
-                        bump_str_btree(mut unsupported, rec.call.name())
-                        warn.push(rec.index, "${rec.call.name()}: unsupported ($reason)")
-                    }
-                    .Err(.Failed { message }) => {
-                        failed.push(rec.index, "${rec.call.name()}: $message")
-                    }
-                }
-                track_after(mut objs, rec)
+                driver_before(mut drv, rec)
+                let res = try backend.call(rec, drv.objs)
+                driver_after(mut drv, rec, res)
             }
         }
     }
 
     let fin = try ReplayBackend.finish(mut backend)
-    if fin is .Err(err) {
-        failed.push(index, "finish: ${err.message()}")
-    }
-
-    let live_at_end = objs.live_by_kind()
-    ReplayReport {
-        backend: ReplayBackend.name(backend)
-        records
-        frames
-        done
-        skipped
-        unsupported
-        failed
-        warnings: warn
-        decode_errors
-        truncated: reader.truncated()
-        created: objs.created_total
-        released: objs.released_total
-        live_at_end
-    }
+    driver_finish(move drv, ReplayBackend.name(backend), fin, reader.truncated())
 }
 
-/// Replay `data` using the selected `BackendKind`. `BackendKind.Metal` honestly
-/// fails with `ReplayError.Unsupported` until Tier 2 (post-M3).
+/// Replay `data` using the selected `BackendKind` (`Null` or live `Metal`).
 pub fn replay_with_kind(
     data: [u8],
     kind: BackendKind,
     opts: ReplayOptions,
-) -> ReplayReport fails { ReplayError } {
+) -> ReplayReport needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ReplayError } {
     match kind {
         .Null => {
             let backend = NullBackend.new()
             replay_trace(data, mut backend, opts)?
         }
-        .Metal => fail .Unsupported { feature: "--backend metal", reason: DEFERRED_TIER2_MSG }
+        .Metal => {
+            let (rep, _) = replay_metal(data, opts, MetalCaptureConfig {})?
+            rep
+        }
     }
 }
 

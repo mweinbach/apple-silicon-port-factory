@@ -2,9 +2,8 @@
 /// shared formatting helpers for `d3d12_replay`.
 namespace d3d12_replay
 
-/// Standard deferral suffix reported for Tier-2 (post-M3) and deferred Wave-5
-/// flags in this pure-Blood Tier-1 build.
-pub const DEFERRED_TIER2_MSG: str = "deferred to Tier 2 (post-M3)"
+/// Standard deferral suffix reported for unimplemented specialist flags.
+pub const DEFERRED_TIER2_MSG: str = "deferred to a later wave (not yet implemented)"
 
 /// Error returned while loading or validating a D3D12 trace file.
 @derive(Eq, Show)
@@ -140,4 +139,58 @@ priv fn fmt_hex(value: u64) -> str {
 /// Format a `u32` as lowercase `0x`-prefixed hexadecimal without leading zeros.
 priv fn fmt_hex32(value: u32) -> str {
     fmt_hex(value.to_u64())
+}
+
+/// Format a byte slice as lowercase fixed-width hexadecimal (`2 * bytes.len()` chars).
+priv fn fmt_hex_bytes(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0u64..bytes.len() {
+        std.text.push_hex_u64(mut out, bytes[i].to_u64(), 2)
+    }
+    out
+}
+
+/// Compute lowercase 64-character SHA-256 hex digest of `bytes`.
+priv fn sha256_bytes_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    fmt_hex_bytes(digest)
+}
+
+/// Compute deterministic 64-bit FNV-1a hash of `bytes`.
+@overflow(wrap)
+priv fn fnv1a_u64(seed: u64, bytes: [u8]) -> u64 {
+    let h = seed
+    for i in 0u64..bytes.len() {
+        h ^= bytes[i].to_u64()
+        h *= 0x0000_0100_0000_01B3u64
+    }
+    h
+}
+
+/// FNV-1a 64-bit offset basis.
+priv const FNV1A_64_OFFSET: u64 = 0xCBF2_9CE4_8422_2325u64
+
+/// Format a `u64` as 16 lowercase hexadecimal digits (zero-padded, no `0x`).
+priv fn fmt_hex16(value: u64) -> str {
+    let out: str = ""
+    std.text.push_hex_u64(mut out, value, 16)
+    out
+}
+
+/// Copy a borrowed byte slice into an owned `Vec<u8>`.
+priv fn copy_slice_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Read a regular file at `path` without following a final-component symlink,
+/// bounded to `max_bytes`.
+priv fn read_regular_bounded(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    let buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
+    }
+    std.bytes.Bytes.into_vec(move buf)
 }

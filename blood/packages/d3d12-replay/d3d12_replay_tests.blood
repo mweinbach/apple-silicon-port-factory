@@ -321,7 +321,9 @@ test "clean trace passes audit and null replay with zero hazards" {
     assert root.get("truncated") is .Some(t) && t.as_bool() == .Some(false)
     assert root.get("findings") is .Some(fs) && fs.is_array() && fs.len() == 0
 
-    let rrep = replay_with_kind(data.view_of(), .Null, ReplayOptions.default())?
+    let rrep = provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        replay_with_kind(data.view_of(), .Null, ReplayOptions.default())?
+    }
     assert rrep.backend == "null"
     assert rrep.records == 26
     assert rrep.frames == 1
@@ -588,7 +590,9 @@ test "replay returns Unsupported for raytracing BLAS/TLAS and enforces object va
     w.write(trace_format.Call.Release { object: 0x20 }, 0, 20)?
 
     let data = w.into_vec()
-    let rep = replay_with_kind(data.view_of(), .Null, ReplayOptions { until: .None, max_messages: 3 })?
+    let rep = provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        replay_with_kind(data.view_of(), .Null, ReplayOptions { until: .None, max_messages: 3 })?
+    }
     assert rep.records == 21
     assert rep.unsupported_total() == 5
     assert rep.unsupported.get_cloned("BuildRaytracingAccelerationStructure") == .Some(1)
@@ -601,8 +605,16 @@ test "replay returns Unsupported for raytracing BLAS/TLAS and enforces object va
     assert rep.warnings.total >= 10
     assert rep.format().contains("more")
 
-    // --backend metal fails honestly with ReplayError.Unsupported.
-    assert (try replay_with_kind(data.view_of(), .Metal, ReplayOptions.default())) is .Err(.Unsupported { .. })
+    // --backend metal runs on live Metal 4 and reports unsupported/invalid records honestly.
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let mrep = replay_with_kind(data.view_of(), .Metal, ReplayOptions.default())?
+        assert mrep.backend == "metal"
+        assert mrep.unsupported_total() >= 4
+        assert mrep.failed.total > 0
+        assert mrep.failure_summary(true) is .Some(_)
+    }
 }
 
 test "replay supports custom decoupled ReplayBackend" {
@@ -660,7 +672,9 @@ test "torn tail, deduplicated blobs, decode error, and consistent until limits" 
     mut_buf.push_bytes(b"\x10\x00\x00\x00\x01")
     let torn = std.bytes.Bytes.into_vec(move mut_buf)
 
-    let rrep = replay_with_kind(torn.view_of(), .Null, ReplayOptions.default())?
+    let rrep = provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        replay_with_kind(torn.view_of(), .Null, ReplayOptions.default())?
+    }
     assert rrep.truncated
     assert rrep.records == 5
     assert rrep.decode_errors.total == 1
@@ -675,7 +689,9 @@ test "torn tail, deduplicated blobs, decode error, and consistent until limits" 
     let st2 = trace_format.stats(dedup_bytes.view_of(), .Some(2))?
     let dm2 = trace_format.dump(dedup_bytes.view_of(), .Some(2))?
     let au2 = audit_barriers(dedup_bytes.view_of(), .Some(2))?
-    let rp2 = replay_with_kind(dedup_bytes.view_of(), .Null, ReplayOptions { until: .Some(2), max_messages: 10 })?
+    let rp2 = provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        replay_with_kind(dedup_bytes.view_of(), .Null, ReplayOptions { until: .Some(2), max_messages: 10 })?
+    }
     assert st2.records == 3
     assert au2.records == 3
     assert rp2.records == 3
@@ -684,7 +700,9 @@ test "torn tail, deduplicated blobs, decode error, and consistent until limits" 
 }
 
 test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors over MemFs" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
         let data = build_clean_trace()?
         std.sys.Fs.write("/sample.trc", data)?
 
@@ -720,13 +738,8 @@ test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors o
         let r0 = run_args(["/sample.trc", "--replay", "--backend", "null", "--max-messages=5"])
         assert r0.exit_code == EXIT_OK && r0.stdout.contains("replay (null backend): 26 records")
 
-        // Deferred Tier-2 & Wave-5 specialist flags -> exit 2 + exact message
-        let deferred_cases: [Vec<str>; 9] = [
-            ["/sample.trc", "--replay", "--backend", "metal"],
-            ["/sample.trc", "--backend=metal"],
-            ["/sample.trc", "--shaders"],
-            ["/sample.trc", "--golden", "ref.png"],
-            ["/sample.trc", "--write-golden", "out.png"],
+        // Still-deferred specialist flags -> exit 2 + exact message
+        let deferred_cases: [Vec<str>; 4] = [
             ["/sample.trc", "--bench"],
             ["--dlssg-audit"],
             ["--ngx-audit"],
@@ -737,6 +750,19 @@ test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors o
             assert out.exit_code == EXIT_DEFERRED
             assert out.stderr.contains(DEFERRED_TIER2_MSG)
         }
+
+        // Clean Tier-1 synthetic trace has empty shader/RS/swapchain blobs -> honest Metal failure.
+        let m_clean = run_args(["/sample.trc", "--backend", "metal"])
+        assert m_clean.exit_code == EXIT_RUNTIME_ERROR
+        assert m_clean.stdout.contains("replay (metal backend)")
+
+        // Tier-2 usage errors -> exit 2
+        assert run_args(["/sample.trc", "--backend", "null", "--golden", "ref.png"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--backend=null", "--write-golden", "out.png"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--compile-metallib"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--max-delta", "256"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--golden"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--golden-target", "not-a-num"]).exit_code == EXIT_USAGE_ERROR
 
         // Usage errors -> exit 2
         assert run_args([]).exit_code == EXIT_USAGE_ERROR
@@ -753,5 +779,784 @@ test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors o
         let garbage: Vec<u8> = [1, 2, 3]
         std.sys.Fs.write("/garbage.trc", garbage)?
         assert run_args(["/garbage.trc"]).exit_code == EXIT_RUNTIME_ERROR
+    }
+}
+
+
+// ---- Tier-2 SM 5.0 DXBC & D3D12 POD builders for live Metal 4 tests ----------------------------
+
+priv fn mk_f32s(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        b.push_u32_le(std.f32.to_bits(vals[i]))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_heap_props(heap_type: u32) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(d3d12_types.HEAP_PROPERTIES_SIZE)
+    let s = b.slice_mut(0, d3d12_types.HEAP_PROPERTIES_SIZE)
+    port_bytes.write_u32_le(mut s, 0, heap_type)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_queue_desc(list_type: u32) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(d3d12_types.COMMAND_QUEUE_DESC_SIZE)
+    let s = b.slice_mut(0, d3d12_types.COMMAND_QUEUE_DESC_SIZE)
+    port_bytes.write_u32_le(mut s, 0, list_type)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_buf_desc(size: u64, flags: u32) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(trace_format.RESOURCE_DESC_SIZE)
+    let s = b.slice_mut(0, trace_format.RESOURCE_DESC_SIZE)
+    port_bytes.write_u32_le(mut s, 0, d3d12_types.DIM_BUFFER)?
+    port_bytes.write_u64_le(mut s, 16, size)?
+    port_bytes.write_u32_le(mut s, 24, 1u32)?
+    port_bytes.write_u16_le(mut s, 28, 1u16)?
+    port_bytes.write_u16_le(mut s, 30, 1u16)?
+    port_bytes.write_u32_le(mut s, 32, 0u32)?
+    port_bytes.write_u32_le(mut s, 36, 1u32)?
+    port_bytes.write_u32_le(mut s, 44, 1u32)? // D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+    port_bytes.write_u32_le(mut s, 48, flags)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_uav_buf_desc(format: u32, first_elem: u64, num_elems: u32) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(40u64)
+    let s = b.slice_mut(0, 40u64)
+    port_bytes.write_u32_le(mut s, 0, format)?
+    port_bytes.write_u32_le(mut s, 4, d3d12_resources.UAV_DIM_BUFFER)?
+    port_bytes.write_u64_le(mut s, 8, first_elem)?
+    port_bytes.write_u32_le(mut s, 16, num_elems)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_swapchain_desc1(width: u32, height: u32, format: u32, count: u32) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(48u64)
+    let s = b.slice_mut(0, 48u64)
+    port_bytes.write_u32_le(mut s, 0, width)?
+    port_bytes.write_u32_le(mut s, 4, height)?
+    port_bytes.write_u32_le(mut s, 8, format)?
+    port_bytes.write_u32_le(mut s, 16, 1u32)? // SampleDesc.Count
+    port_bytes.write_u32_le(mut s, 24, 0x20u32)? // DXGI_USAGE_RENDER_TARGET_OUTPUT
+    port_bytes.write_u32_le(mut s, 28, count)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_vb_view(gpu_va: u64, size: u32, stride: u32) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(16u64)
+    let s = b.slice_mut(0, 16u64)
+    port_bytes.write_u64_le(mut s, 0, gpu_va)?
+    port_bytes.write_u32_le(mut s, 8, size)?
+    port_bytes.write_u32_le(mut s, 12, stride)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_viewport(x: f32, y: f32, w: f32, h: f32, zmin: f32, zmax: f32) -> Vec<u8> {
+    mk_f32s([x, y, w, h, zmin, zmax])
+}
+
+priv fn mk_rect(left: u32, top: u32, right: u32, bottom: u32) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(16u64)
+    let s = b.slice_mut(0, 16u64)
+    port_bytes.write_u32_le(mut s, 0, left)?
+    port_bytes.write_u32_le(mut s, 4, top)?
+    port_bytes.write_u32_le(mut s, 8, right)?
+    port_bytes.write_u32_le(mut s, 12, bottom)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_raster_cull_none() -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(trace_format.RASTERIZER_DESC_SIZE)
+    let s = b.slice_mut(0, trace_format.RASTERIZER_DESC_SIZE)
+    port_bytes.write_u32_le(mut s, 0, 3u32)?  // D3D12_FILL_MODE_SOLID
+    port_bytes.write_u32_le(mut s, 4, 1u32)?  // D3D12_CULL_MODE_NONE
+    port_bytes.write_u32_le(mut s, 24, 1u32)? // DepthClipEnable = TRUE
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv struct T2SigRow {
+    name: str
+    idx: u32
+    sys: u32
+    ty: u32
+    reg: u32
+    mask: u8
+    rw: u8
+}
+
+priv fn t2_dxbc_shex(version: u32, body: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((body.len() + 2u64) * 4u64)
+    out.push_u32_le(version)
+    out.push_u32_le(body.len().to_u32() + 2u32)
+    for i in 0u64..body.len() {
+        out.push_u32_le(body[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn t2_dxbc_sig(rows: [T2SigRow]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rows.len().to_u32())
+    out.push_u32_le(8u32)
+    let names = std.bytes.Bytes.new()
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let off = 8u64 + 24u64 * rows.len() + names.len()
+        out.push_u32_le(off.to_u32())
+        out.push_u32_le(r.idx)
+        out.push_u32_le(r.sys)
+        out.push_u32_le(r.ty)
+        out.push_u32_le(r.reg)
+        out.push_u32_le(r.mask.to_u32() | (r.rw.to_u32() << 8))
+        names.push_str(r.name)
+        names.push_byte(0u8)
+    }
+    out.push_bytes(names.view_of())
+    while (out.len() % 4u64) != 0u64 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn t2_dxbc_container(
+    profile: u32,
+    inputs: [T2SigRow],
+    outputs: [T2SigRow],
+    body: [u32],
+) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let code = t2_dxbc_shex(profile, body)
+    let isgn = t2_dxbc_sig(inputs)
+    let osgn = t2_dxbc_sig(outputs)
+    let part = if (profile & 0xFFu32) < 0x50u32 { dxbc_core.FOURCC_SHDR } else { dxbc_core.FOURCC_SHEX }
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, isgn)?
+    b.push(dxbc_core.FOURCC_OSGN, osgn)?
+    b.push(part, code)?
+    b.finish()?
+}
+
+/// SM 5.0 VS: copies `POSITION` (`float4`) to `SV_Position`.
+priv fn t2_dxbc_vs() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let pos = T2SigRow { name: "POSITION", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 15u8 }
+    let clip = T2SigRow { name: "SV_Position", idx: 0u32, sys: 1u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }
+    t2_dxbc_container(
+        0x10050u32,
+        [pos],
+        [clip],
+        [
+            0x0300005fu32, 0x1010f2u32, 0u32,
+            0x04000067u32, 0x1020f2u32, 0u32, 1u32,
+            0x05000036u32, 0x1020f2u32, 0u32, 0x101e46u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+/// SM 5.0 PS: outputs `cb0[0]` (`float4`) to `SV_Target0`.
+priv fn t2_dxbc_ps() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let color = T2SigRow { name: "SV_Target", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }
+    t2_dxbc_container(
+        0x50u32,
+        [],
+        [color],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x03000065u32, 0x1020f2u32, 0u32,
+            0x06000036u32, 0x1020f2u32, 0u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+/// SM 5.0 CS (`numthreads(64,1,1)`): writes `cb0[0]` (`float4`) into typed UAV `u0[vThreadID.x]`.
+priv fn t2_dxbc_cs() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    t2_dxbc_container(
+        0x50050u32,
+        [],
+        [],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x0400089cu32, 0x11e000u32, 0u32, 0x5555u32,
+            0x0200005fu32, 0x20012u32, 0x0400009bu32, 64u32, 1u32, 1u32,
+            0x070000a4u32, 0x11e0f2u32, 0u32, 0x20006u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+/// Minimal valid SM 5.0 DXBC container declaring a Hull shader (`hs_5_0`, unsupported in `native_dxbc`).
+priv fn t2_dxbc_hs_unsupported() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    t2_dxbc_container(0x30050u32, [], [], [0x0100003eu32])?
+}
+
+priv fn mk_compute_rs_blob() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let rs = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0u32
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+            },
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .DescriptorTable([
+                    dxbc_core.DescriptorRange {
+                        range_type: .Uav
+                        num_descriptors: 1u32
+                        base_shader_register: 0u32
+                        register_space: 0u32
+                        flags: 0u32
+                        offset_in_descriptors_from_table_start: 0u32
+                    },
+                ])
+            },
+        ]
+        static_samplers: []
+    }
+    rs.to_blob()?
+}
+
+priv fn mk_graphics_rs_blob() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let rs = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_PIXEL
+                kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+            },
+        ]
+        static_samplers: []
+    }
+    rs.to_blob()?
+}
+
+/// Build a complete live-executable SM 5.0 compute trace:
+/// - `0x100`: DEFAULT UAV buffer (1024 B = 64 × `float4`)
+/// - `0x101`: READBACK buffer (1024 B) copied from `0x100`
+priv fn build_compute_trace() -> Vec<u8> fails { trace_format.TraceError, port_bytes.BytesError, dxbc_core.DxbcError } {
+    let w = trace_format.Writer.new()
+    let q_desc = mk_queue_desc(0u32)?
+    let rs_blob = mk_compute_rs_blob()?
+    let cs_blob = t2_dxbc_cs()?
+    let sv_heap_desc = mk_desc_heap_desc(d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV, 1u32, d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE)?
+    let hp_default = mk_heap_props(d3d12_types.HEAP_TYPE_DEFAULT)?
+    let hp_readback = mk_heap_props(d3d12_types.HEAP_TYPE_READBACK)?
+    let uav_buf_desc = mk_buf_desc(1024u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?
+    let rb_buf_desc = mk_buf_desc(1024u64, d3d12_types.RESOURCE_FLAG_NONE)?
+    let uav_view = mk_uav_buf_desc(2u32, 0u64, 64u32)? // R32G32B32A32_FLOAT
+    let heaps_b = mk_u64s([0x16u64])
+    let heaps_u = trace_format.U64s.from_bytes(heaps_b.view_of())?
+    let consts_b = mk_u32s([
+        std.f32.to_bits(3.5f32),
+        std.f32.to_bits(-2.0f32),
+        std.f32.to_bits(0.25f32),
+        std.f32.to_bits(42.0f32),
+    ])
+    let consts_u = trace_format.U32s.from_bytes(consts_b.view_of())?
+    let to_copy = mk_transition(0x100u64, 0xFFFF_FFFFu32, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE, 0u32)?
+    let exec_b = mk_u64s([0x13u64])
+    let exec_u = trace_format.U64s.from_bytes(exec_b.view_of())?
+
+    w.write(trace_format.Call.CreateDevice { device: 0x10, feature_level: 0xC100 }, 0, 1)?
+    w.write(trace_format.Call.CreateCommandQueue { device: 0x10, queue: 0x11, desc: q_desc.view_of() }, 0, 2)?
+    w.write(trace_format.Call.CreateCommandAllocator { device: 0x10, allocator: 0x12, list_type: 0 }, 0, 3)?
+    w.write(trace_format.Call.CreateRootSignature { device: 0x10, root_signature: 0x14, blob: rs_blob.view_of() }, 0, 4)?
+    w.write(trace_format.Call.CreateComputePipelineState {
+        device: 0x10, pso: 0x15, root_signature: 0x14, cs: cs_blob.view_of(), flags: 0
+    }, 0, 5)?
+    w.write(trace_format.Call.CreateDescriptorHeap {
+        device: 0x10, heap: 0x16, desc: sv_heap_desc.view_of(), cpu_start: 0x1_0000, gpu_start: 0x2_0000
+    }, 0, 6)?
+    w.write(trace_format.Call.CreateCommittedResource {
+        device: 0x10, resource: 0x100, heap_properties: hp_default.view_of(), heap_flags: 0,
+        desc: uav_buf_desc.view_of(), initial_state: d3d12_resources.STATE_UNORDERED_ACCESS,
+        clear_value: .None, gpu_va: 0xCAFE_0000_1000
+    }, 0, 7)?
+    w.write(trace_format.Call.CreateCommittedResource {
+        device: 0x10, resource: 0x101, heap_properties: hp_readback.view_of(), heap_flags: 0,
+        desc: rb_buf_desc.view_of(), initial_state: d3d12_resources.STATE_COPY_DEST,
+        clear_value: .None, gpu_va: 0xCAFE_0000_2000
+    }, 0, 8)?
+    w.write(trace_format.Call.CreateUnorderedAccessView {
+        resource: 0x100, counter: 0, desc: .Some(uav_view.view_of()), dest: 0x1_0000
+    }, 0, 9)?
+    w.write(trace_format.Call.CreateFence { device: 0x10, fence: 0x20, initial_value: 0, flags: 0 }, 0, 10)?
+    w.write(trace_format.Call.CreateCommandList { device: 0x10, list: 0x13, list_type: 0, allocator: 0x12, initial_pso: 0 }, 0, 11)?
+    w.write(trace_format.Call.SetDescriptorHeaps { list: 0x13, heaps: heaps_u }, 0, 12)?
+    w.write(trace_format.Call.SetComputeRootSignature { list: 0x13, root_signature: 0x14 }, 0, 13)?
+    w.write(trace_format.Call.SetPipelineState { list: 0x13, pso: 0x15 }, 0, 14)?
+    w.write(trace_format.Call.SetRoot32BitConstants { list: 0x13, compute: true, param: 0, dest_offset: 0, values: consts_u }, 0, 15)?
+    w.write(trace_format.Call.SetRootDescriptorTable { list: 0x13, compute: true, param: 1, gpu_handle: 0x2_0000 }, 0, 16)?
+    w.write(trace_format.Call.Dispatch { list: 0x13, x: 1, y: 1, z: 1 }, 0, 17)?
+    w.write(trace_format.Call.ResourceBarrier { list: 0x13, barriers: to_copy.view_of() }, 0, 18)?
+    w.write(trace_format.Call.CopyBufferRegion { list: 0x13, dst: 0x101, dst_offset: 0, src: 0x100, src_offset: 0, size: 1024 }, 0, 19)?
+    w.write(trace_format.Call.Close { list: 0x13 }, 0, 20)?
+    w.write(trace_format.Call.ExecuteCommandLists { queue: 0x11, lists: exec_u }, 0, 21)?
+    w.write(trace_format.Call.QueueSignal { queue: 0x11, fence: 0x20, value: 1 }, 0, 22)?
+    w.write(trace_format.Call.FenceSignal { fence: 0x20, value: 2 }, 0, 23)?
+    w.write(trace_format.Call.FrameEnd { frame: 0 }, 0, 24)?
+    w.into_vec()
+}
+
+/// Build a complete live-executable 8x8 SM 5.0 graphics trace:
+/// clears back buffer to `(0, 0, 255, 255)` and draws a solid `(255, 64, 128, 255)`
+/// triangle clipped to scissor `[2, 2, 6, 6)`, then presents and releases all objects.
+priv fn build_graphics_trace() -> Vec<u8> fails { trace_format.TraceError, port_bytes.BytesError, dxbc_core.DxbcError } {
+    let w = trace_format.Writer.new()
+    let q_desc = mk_queue_desc(0u32)?
+    let sc_desc = mk_swapchain_desc1(8u32, 8u32, 28u32, 2u32)? // R8G8B8A8_UNORM
+    let rtv_heap_desc = mk_desc_heap_desc(d3d12_resources.DESC_HEAP_TYPE_RTV, 1u32, 0u32)?
+    let rs_blob = mk_graphics_rs_blob()?
+    let vs_blob = t2_dxbc_vs()?
+    let ps_blob = t2_dxbc_ps()?
+    let rast_blob = mk_raster_cull_none()?
+    let il_blob = trace_format.encode_input_layout([
+        trace_format.InputElement {
+            semantic_name: "POSITION"
+            semantic_index: 0u32
+            format: 2u32 // R32G32B32A32_FLOAT
+            input_slot: 0u32
+            aligned_byte_offset: 0u32
+            input_slot_class: 0u32
+            instance_data_step_rate: 0u32
+        },
+    ])?
+    let rtv_fmts_b = mk_u32s([28u32])
+    let rtv_fmts = trace_format.U32s.from_bytes(rtv_fmts_b.view_of())?
+    let hp_upload = mk_heap_props(d3d12_types.HEAP_TYPE_UPLOAD)?
+    let vb_desc = mk_buf_desc(48u64, d3d12_types.RESOURCE_FLAG_NONE)?
+    let vb_data = mk_f32s([
+        -1.0f32, -1.0f32, 0.0f32, 1.0f32,
+         3.0f32, -1.0f32, 0.0f32, 1.0f32,
+        -1.0f32,  3.0f32, 0.0f32, 1.0f32,
+    ])
+    let vb_va: u64 = 0xDEAD_0000_1000u64
+    let vb_view = mk_vb_view(vb_va, 48u32, 16u32)?
+    let vp_blob = mk_viewport(0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 1.0f32)
+    let sc_rect = mk_rect(2, 2, 6, 6)?
+    let rtv_h_b = mk_u64s([0x3_0000u64])
+    let rtv_h = trace_format.U64s.from_bytes(rtv_h_b.view_of())?
+    let color_b = mk_u32s([
+        std.f32.to_bits(1.0f32),
+        std.f32.to_bits(0.25f32),
+        std.f32.to_bits(0.5f32),
+        std.f32.to_bits(1.0f32),
+    ])
+    let color_u = trace_format.U32s.from_bytes(color_b.view_of())?
+    let to_rt = mk_transition(0x1Au64, 0u32, d3d12_resources.STATE_COMMON, d3d12_resources.STATE_RENDER_TARGET, 0u32)?
+    let to_present = mk_transition(0x1Au64, 0u32, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_COMMON, 0u32)?
+    let exec_b = mk_u64s([0x13u64])
+    let exec_u = trace_format.U64s.from_bytes(exec_b.view_of())?
+
+    w.write(trace_format.Call.CreateDevice { device: 0x10, feature_level: 0xC100 }, 0, 1)?
+    w.write(trace_format.Call.CreateCommandQueue { device: 0x10, queue: 0x11, desc: q_desc.view_of() }, 0, 2)?
+    w.write(trace_format.Call.CreateCommandAllocator { device: 0x10, allocator: 0x12, list_type: 0 }, 0, 3)?
+    w.write(trace_format.Call.CreateSwapChain { queue: 0x11, swapchain: 0x19, desc: sc_desc.view_of() }, 0, 4)?
+    w.write(trace_format.Call.GetSwapChainBuffer { swapchain: 0x19, index: 0, resource: 0x1A }, 0, 5)?
+    w.write(trace_format.Call.GetSwapChainBuffer { swapchain: 0x19, index: 0, resource: 0x1A }, 0, 6)?
+    w.write(trace_format.Call.CreateDescriptorHeap {
+        device: 0x10, heap: 0x16, desc: rtv_heap_desc.view_of(), cpu_start: 0x3_0000, gpu_start: 0
+    }, 0, 7)?
+    w.write(trace_format.Call.CreateRenderTargetView { resource: 0x1A, desc: .None, dest: 0x3_0000 }, 0, 8)?
+    w.write(trace_format.Call.CreateRootSignature { device: 0x10, root_signature: 0x14, blob: rs_blob.view_of() }, 0, 9)?
+    w.write(trace_format.Call.CreateGraphicsPipelineState {
+        device: 0x10
+        pso: 0x15
+        desc: trace_format.GraphicsPipeline {
+            root_signature: 0x14
+            vs: vs_blob.view_of()
+            ps: ps_blob.view_of()
+            ds: b""
+            hs: b""
+            gs: b""
+            stream_output: b""
+            blend: b""
+            sample_mask: std.u32.MAX
+            rasterizer: rast_blob.view_of()
+            raster_version: 0
+            depth_stencil: b""
+            depth_stencil_version: 0
+            input_layout: il_blob.view_of()
+            ib_strip_cut_value: 0
+            primitive_topology_type: 3
+            rtv_formats: rtv_fmts
+            dsv_format: 0
+            sample_count: 1
+            sample_quality: 0
+            node_mask: 0
+            flags: 0
+        }
+    }, 0, 10)?
+    w.write(trace_format.Call.CreateCommittedResource {
+        device: 0x10, resource: 0x1B, heap_properties: hp_upload.view_of(), heap_flags: 0,
+        desc: vb_desc.view_of(), initial_state: d3d12_resources.STATE_GENERIC_READ,
+        clear_value: .None, gpu_va: vb_va
+    }, 0, 11)?
+    w.write(trace_format.Call.WriteResource { resource: 0x1B, subresource: 0, offset: 0, data: vb_data.view_of() }, 0, 12)?
+    w.write(trace_format.Call.CreateCommandList { device: 0x10, list: 0x13, list_type: 0, allocator: 0x12, initial_pso: 0 }, 0, 13)?
+    w.write(trace_format.Call.ResourceBarrier { list: 0x13, barriers: to_rt.view_of() }, 0, 14)?
+    w.write(trace_format.Call.OMSetRenderTargets { list: 0x13, rtvs: rtv_h, dsv: 0 }, 0, 15)?
+    w.write(trace_format.Call.ClearRenderTargetView { list: 0x13, rtv: 0x3_0000, color: [0.0f32, 0.0f32, 1.0f32, 1.0f32], rects: b"" }, 0, 16)?
+    w.write(trace_format.Call.SetGraphicsRootSignature { list: 0x13, root_signature: 0x14 }, 0, 17)?
+    w.write(trace_format.Call.SetPipelineState { list: 0x13, pso: 0x15 }, 0, 18)?
+    w.write(trace_format.Call.SetRoot32BitConstants { list: 0x13, compute: false, param: 0, dest_offset: 0, values: color_u }, 0, 19)?
+    w.write(trace_format.Call.IASetPrimitiveTopology { list: 0x13, topology: d3d12_types.TOPO_TRIANGLELIST }, 0, 20)?
+    w.write(trace_format.Call.IASetVertexBuffers { list: 0x13, start_slot: 0, views: vb_view.view_of() }, 0, 21)?
+    w.write(trace_format.Call.RSSetViewports { list: 0x13, viewports: vp_blob.view_of() }, 0, 22)?
+    w.write(trace_format.Call.RSSetScissorRects { list: 0x13, rects: sc_rect.view_of() }, 0, 23)?
+    w.write(trace_format.Call.DrawInstanced { list: 0x13, vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, 0, 24)?
+    w.write(trace_format.Call.ResourceBarrier { list: 0x13, barriers: to_present.view_of() }, 0, 25)?
+    w.write(trace_format.Call.Close { list: 0x13 }, 0, 26)?
+    w.write(trace_format.Call.ExecuteCommandLists { queue: 0x11, lists: exec_u }, 0, 27)?
+    w.write(trace_format.Call.Present { swapchain: 0x19, sync_interval: 1, flags: 0 }, 0, 28)?
+    w.write(trace_format.Call.FrameEnd { frame: 0 }, 0, 29)?
+    // Release everything after present to verify deferred teardown and pinned golden readback.
+    let rels: [u64; 10] = [0x1B, 0x15, 0x14, 0x16, 0x1A, 0x19, 0x13, 0x12, 0x11, 0x10]
+    for i in 0u64..10u64 {
+        w.write(trace_format.Call.Release { object: rels[i] }, 0, 30u64 + i)?
+    }
+    w.into_vec()
+}
+
+// ---- Tier-2 live Metal 4 tests -----------------------------------------------------------------
+
+test "metal backend replays SM 5.0 compute trace with exact buffer readback and golden check" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        let trace = build_compute_trace()?
+        let backend = MetalBackend.open(MetalCaptureConfig { enabled: false })?
+        let rep = replay_trace_metal(trace.view_of(), mut backend, ReplayOptions.default())?
+        assert rep.backend == "metal"
+        assert rep.failed.total == 0
+        assert rep.unsupported_total() == 0
+        assert rep.decode_errors.total == 0
+        assert !rep.truncated
+        assert rep.frames == 0
+
+        let expected: [u32; 4] = [
+            std.f32.to_bits(3.5f32),
+            std.f32.to_bits(-2.0f32),
+            std.f32.to_bits(0.25f32),
+            std.f32.to_bits(42.0f32),
+        ]
+        // Read back both DEFAULT UAV buffer (GPU staging copy) and READBACK buffer (CPU-visible).
+        let ids: [u64; 2] = [0x100u64, 0x101u64]
+        for k in 0u64..2u64 {
+            let out = readback_recorded_resource(mut backend, ids[k])?
+            let .Buffer { bytes, .. } = out else { assert false }
+            assert bytes.len() == 1024u64
+            for lane in 0u64..64u64 {
+                for comp in 0u64..4u64 {
+                    let off = (lane * 4u64 + comp) * 4u64
+                    let got = std.bytes.load_u32_le(bytes.view_of(), off)
+                    assert got == expected[comp]
+                }
+            }
+        }
+        // Idempotent teardown.
+        backend.destroy()
+        backend.destroy()
+
+        // CLI --write-golden and --golden on .raw and .hash buffers, plus 1-byte mismatch detection.
+        std.sys.Fs.write("/compute.trc", trace)?
+        let w_raw = run_args(["/compute.trc", "--backend", "metal", "--golden-target", "0x101", "--write-golden", "/cs.raw"])
+        assert w_raw.exit_code == EXIT_OK
+        let w_hash = run_args(["/compute.trc", "--golden-target", "0x100", "--write-golden", "/cs.hash"])
+        assert w_hash.exit_code == EXIT_OK
+        let c_raw = run_args(["/compute.trc", "--golden-target", "0x101", "--golden", "/cs.raw"])
+        assert c_raw.exit_code == EXIT_OK
+        let c_hash = run_args(["/compute.trc", "--golden-target", "0x100", "--golden", "/cs.hash"])
+        assert c_hash.exit_code == EXIT_OK
+
+        // Flip 1 byte at offset 40 by +1 (so got - expected == -1).
+        let raw_buf = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow("/cs.raw", 4096u64)?)
+        let orig = raw_buf[40]
+        raw_buf[40] = if orig == 255u8 { 254u8 } else { orig + 1u8 }
+        std.sys.Fs.write("/cs_bad.raw", raw_buf)?
+        let c_fail = run_args(["/compute.trc", "--golden-target", "0x101", "--golden", "/cs_bad.raw", "--max-delta", "0"])
+        assert c_fail.exit_code == EXIT_RUNTIME_ERROR
+        assert c_fail.stdout.contains("byte 40")
+        assert c_fail.stdout.contains("delta=")
+        let c_tol = run_args(["/compute.trc", "--golden-target", "0x101", "--golden", "/cs_bad.raw", "--max-delta", "1"])
+        assert c_tol.exit_code == EXIT_OK
+    }
+}
+
+test "metal backend replays SM 5.0 graphics trace with pixel readback and golden formats" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        let trace = build_graphics_trace()?
+        let (rep, cap_opt) = replay_metal(trace.view_of(), ReplayOptions.default(), MetalCaptureConfig { enabled: true })?
+        assert rep.backend == "metal"
+        assert rep.failed.total == 0
+        assert rep.unsupported_total() == 0
+        assert rep.decode_errors.total == 0
+        assert !rep.truncated
+        assert rep.frames == 1
+
+        let .Some(.Image(img)) = cap_opt else { assert false }
+        assert img.width == 8u32 && img.height == 8u32
+        for y in 0u32..8u32 {
+            for x in 0u32..8u32 {
+                let off = (y.to_u64() * 8u64 + x.to_u64()) * 4u64
+                let px = (img.rgba[off], img.rgba[off + 1u64], img.rgba[off + 2u64], img.rgba[off + 3u64])
+                if x >= 2u32 && x < 6u32 && y >= 2u32 && y < 6u32 {
+                    assert px == (255u8, 64u8, 128u8, 255u8)
+                } else {
+                    assert px == (0u8, 0u8, 255u8, 255u8)
+                }
+            }
+        }
+
+        // Write and verify golden outputs in .png, .ppm, .raw, and .hash formats.
+        std.sys.Fs.write("/gfx.trc", trace)?
+        let paths: [str; 4] = ["/g.png", "/g.ppm", "/g.raw", "/g.hash"]
+        for i in 0u64..4u64 {
+            let p = paths[i].clone()
+            let wr = run_args(["/gfx.trc", "--write-golden", p.clone()])
+            assert wr.exit_code == EXIT_OK
+            let vr = run_args(["/gfx.trc", "--golden", p])
+            assert vr.exit_code == EXIT_OK
+        }
+
+        // Intentional 1-channel flip at (3, 3).G: 64 -> 65 (got=64, expected=65, delta=-1).
+        let bad_img = img
+        let bad_off = (3u64 * 8u64 + 3u64) * 4u64 + 1u64
+        bad_img.rgba[bad_off] = 65u8
+        let bad_png = encode_png_rgba8(bad_img)?
+        std.sys.Fs.write("/g_bad.png", bad_png)?
+
+        let f0 = run_args(["/gfx.trc", "--golden", "/g_bad.png", "--max-delta", "0"])
+        assert f0.exit_code == EXIT_RUNTIME_ERROR
+        assert f0.stdout.contains("(3, 3).G")
+        assert f0.stdout.contains("delta=-1")
+
+        let f1 = run_args(["/gfx.trc", "--golden", "/g_bad.png", "--max-delta", "1"])
+        assert f1.exit_code == EXIT_OK
+
+        // PSNR gate enforces strict quality even when max-delta permits the single-LSB shift.
+        let fpsnr_fail = run_args(["/gfx.trc", "--golden", "/g_bad.png", "--max-delta", "1", "--min-psnr", "100.0"])
+        assert fpsnr_fail.exit_code == EXIT_RUNTIME_ERROR
+        let fpsnr_ok = run_args(["/gfx.trc", "--golden", "/g_bad.png", "--max-delta", "1", "--min-psnr", "40.0"])
+        assert fpsnr_ok.exit_code == EXIT_OK
+    }
+}
+
+test "shaders report classifies DXBC, unsupported, invalid, and DXIL blobs and compiles metallib" {
+    let w = trace_format.Writer.new()
+    let grs = mk_graphics_rs_blob()?
+    let crs = mk_compute_rs_blob()?
+    let vs = t2_dxbc_vs()?
+    let ps = t2_dxbc_ps()?
+    let cs = t2_dxbc_cs()?
+    let hs = t2_dxbc_hs_unsupported()?
+    let junk: [u8; 12] = [0x4E, 0x4F, 0x54, 0x5F, 0x41, 0x5F, 0x53, 0x48, 0x41, 0x44, 0x45, 0x52]
+    let rtv_b = mk_u32s([28u32])
+    let rtvs = trace_format.U32s.from_bytes(rtv_b.view_of())?
+
+    w.write(trace_format.Call.CreateDevice { device: 1, feature_level: 0xC100 }, 0, 1)?
+    w.write(trace_format.Call.CreateRootSignature { device: 1, root_signature: 2, blob: grs.view_of() }, 0, 2)?
+    w.write(trace_format.Call.CreateRootSignature { device: 1, root_signature: 3, blob: crs.view_of() }, 0, 3)?
+    w.write(trace_format.Call.CreateGraphicsPipelineState {
+        device: 1, pso: 4
+        desc: trace_format.GraphicsPipeline {
+            root_signature: 2, vs: vs.view_of(), ps: ps.view_of(), ds: b"", hs: hs.view_of(), gs: b"",
+            stream_output: b"", blend: b"", sample_mask: std.u32.MAX, rasterizer: b"", raster_version: 0,
+            depth_stencil: b"", depth_stencil_version: 0, input_layout: b"", ib_strip_cut_value: 0,
+            primitive_topology_type: 3, rtv_formats: rtvs, dsv_format: 0, sample_count: 1,
+            sample_quality: 0, node_mask: 0, flags: 0
+        }
+    }, 0, 4)?
+    // Duplicate PS (verifies deduplication) plus invalid junk blob in VS slot.
+    w.write(trace_format.Call.CreateGraphicsPipelineState {
+        device: 1, pso: 5
+        desc: trace_format.GraphicsPipeline {
+            root_signature: 2, vs: junk, ps: ps.view_of(), ds: b"", hs: b"", gs: b"",
+            stream_output: b"", blend: b"", sample_mask: std.u32.MAX, rasterizer: b"", raster_version: 0,
+            depth_stencil: b"", depth_stencil_version: 0, input_layout: b"", ib_strip_cut_value: 0,
+            primitive_topology_type: 3, rtv_formats: rtvs, dsv_format: 0, sample_count: 1,
+            sample_quality: 0, node_mask: 0, flags: 0
+        }
+    }, 0, 5)?
+    w.write(trace_format.Call.CreateComputePipelineState {
+        device: 1, pso: 6, root_signature: 3, cs: cs.view_of(), flags: 0
+    }, 0, 6)?
+    let mixed = w.into_vec()
+
+    let srep = inspect_shaders(mixed.view_of(), ShaderOptions {})?
+    assert srep.total_blobs == 6u64
+    assert srep.unique_shaders == 5u64
+    assert srep.dxbc_count == 4u64
+    assert srep.unknown_count == 1u64
+    assert srep.translated == 3u64
+    assert srep.unsupported == 1u64
+    assert srep.invalid == 1u64
+    let saw_dup = false
+    for i in 0u64..srep.entries.len() {
+        assert srep.entries[i].sha256.len() == 64u64
+        if srep.entries[i].occurrences == 2u64 {
+            saw_dup = true
+        }
+    }
+    assert saw_dup
+
+    // Report mode exits 0; --strict exits 1 on unsupported/invalid blobs.
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        std.sys.Fs.write("/mixed.trc", mixed)?
+        let r0 = run_args(["/mixed.trc", "--shaders"])
+        assert r0.exit_code == EXIT_OK
+        assert r0.stdout.contains("5 unique (6 total)")
+        let r1 = run_args(["/mixed.trc", "--shaders", "--strict"])
+        assert r1.exit_code == EXIT_RUNTIME_ERROR
+    }
+
+    // Real DXBC -> MSL -> .metallib compilation via shader-tools + real DXIL fixture classification.
+    let w_ok = trace_format.Writer.new()
+    w_ok.write(trace_format.Call.CreateDevice { device: 1, feature_level: 0xC100 }, 0, 1)?
+    w_ok.write(trace_format.Call.CreateRootSignature { device: 1, root_signature: 2, blob: grs.view_of() }, 0, 2)?
+    w_ok.write(trace_format.Call.CreateRootSignature { device: 1, root_signature: 3, blob: crs.view_of() }, 0, 3)?
+    w_ok.write(trace_format.Call.CreateGraphicsPipelineState {
+        device: 1, pso: 4
+        desc: trace_format.GraphicsPipeline {
+            root_signature: 2, vs: vs.view_of(), ps: ps.view_of(), ds: b"", hs: b"", gs: b"",
+            stream_output: b"", blend: b"", sample_mask: std.u32.MAX, rasterizer: b"", raster_version: 0,
+            depth_stencil: b"", depth_stencil_version: 0, input_layout: b"", ib_strip_cut_value: 0,
+            primitive_topology_type: 3, rtv_formats: rtvs, dsv_format: 0, sample_count: 1,
+            sample_quality: 0, node_mask: 0, flags: 0
+        }
+    }, 0, 4)?
+    w_ok.write(trace_format.Call.CreateComputePipelineState {
+        device: 1, pso: 6, root_signature: 3, cs: cs.view_of(), flags: 0
+    }, 0, 5)?
+    let ok_trace = w_ok.into_vec()
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("d3d12_replay_sh_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let trc_path = "${tmp.path()}/ok.trc"
+        std.sys.Fs.write(trc_path, ok_trace)?
+
+        let crep = inspect_and_compile_shaders(ok_trace.view_of(), ShaderOptions { compile_metallib: true })?
+        assert crep.translated == 3u64
+        assert crep.metallib_compiled == 3u64
+        assert crep.metallib_failed == 0u64
+        assert crep.toolchain_error is .None
+        for i in 0u64..crep.entries.len() {
+            assert crep.entries[i].metallib_bytes is .Some(n) && n > 0u64
+        }
+
+        let cli_ok = run_args([trc_path, "--shaders", "--compile-metallib", "--strict"])
+        assert cli_ok.exit_code == EXIT_OK
+        assert cli_ok.stdout.contains("metallib=")
+
+        // Verify DXIL SM 6.x container classification & translation on repository fixture.
+        let fx_candidates: [str; 3] = [
+            "../crates/d3d12-replay/tests/fixtures/words.cs.dxil",
+            "../../../crates/d3d12-replay/tests/fixtures/words.cs.dxil",
+            "crates/d3d12-replay/tests/fixtures/words.cs.dxil",
+        ]
+        let dxil_blob_opt: Option<Vec<u8>> = .None
+        for i in 0u64..3u64 {
+            if (try std.sys.Fs.read_regular_bounded_nofollow(fx_candidates[i], 1024u64 * 1024u64)) is .Ok(b) {
+                dxil_blob_opt = .Some(std.bytes.Bytes.into_vec(move b))
+                break
+            }
+        }
+        let .Some(dxil_blob) = dxil_blob_opt else { assert false }
+        let w_dxil = trace_format.Writer.new()
+        w_dxil.write(trace_format.Call.CreateDevice { device: 1, feature_level: 0xC100 }, 0, 1)?
+        w_dxil.write(trace_format.Call.CreateComputePipelineState {
+            device: 1, pso: 2, root_signature: 0, cs: dxil_blob.view_of(), flags: 0
+        }, 0, 2)?
+        let drep = inspect_shaders(w_dxil.as_bytes(), ShaderOptions {})?
+        assert drep.dxil_count == 1u64
+        assert drep.unique_shaders == 1u64
+        assert drep.entries[0].format.label().starts_with("DXIL cs_6_")
+    }
+}
+
+test "metal backend reports unsupported records, corrupt traces, bad VAs, and double-execute honestly" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        // 1. Unsupported records on valid setup: report mode exits 0, --strict exits 1.
+        let w = trace_format.Writer.new()
+        let q_desc = mk_queue_desc(0u32)?
+        let rays104 = mk_zeros(104u64)
+        let exec_b = mk_u64s([0x13u64])
+        let exec_u = trace_format.U64s.from_bytes(exec_b.view_of())?
+        w.write(trace_format.Call.CreateDevice { device: 0x10, feature_level: 0xC100 }, 0, 1)?
+        w.write(trace_format.Call.CreateCommandQueue { device: 0x10, queue: 0x11, desc: q_desc.view_of() }, 0, 2)?
+        w.write(trace_format.Call.CreateCommandAllocator { device: 0x10, allocator: 0x12, list_type: 0 }, 0, 3)?
+        w.write(trace_format.Call.CreateQueryHeap { device: 0x10, heap: 0x18, desc: b"" }, 0, 4)?
+        w.write(trace_format.Call.CreateCommandList { device: 0x10, list: 0x13, list_type: 0, allocator: 0x12, initial_pso: 0 }, 0, 5)?
+        w.write(trace_format.Call.BeginQuery { list: 0x13, heap: 0x18, query_type: 0, index: 0 }, 0, 6)?
+        w.write(trace_format.Call.DispatchRays { list: 0x13, width: 1, height: 1, depth: 1, desc: rays104.view_of() }, 0, 7)?
+        w.write(trace_format.Call.Close { list: 0x13 }, 0, 8)?
+        w.write(trace_format.Call.ExecuteCommandLists { queue: 0x11, lists: exec_u }, 0, 9)?
+        let unsup = w.into_vec()
+
+        let (urep, _) = replay_metal(unsup.view_of(), ReplayOptions.default(), MetalCaptureConfig {})?
+        assert urep.failed.total == 0u64
+        assert urep.unsupported_total() == 3u64
+        assert urep.unsupported.get_cloned("CreateQueryHeap") == .Some(1u64)
+        assert urep.unsupported.get_cloned("BeginQuery") == .Some(1u64)
+        assert urep.unsupported.get_cloned("DispatchRays") == .Some(1u64)
+
+        std.sys.Fs.write("/unsup.trc", unsup)?
+        assert run_args(["/unsup.trc", "--backend", "metal"]).exit_code == EXIT_OK
+        assert run_args(["/unsup.trc", "--backend", "metal", "--strict"]).exit_code == EXIT_RUNTIME_ERROR
+        assert run_args(["/unsup.trc", "--replay", "--backend", "null"]).exit_code == EXIT_OK
+        assert run_args(["/unsup.trc", "--replay", "--backend", "null", "--strict"]).exit_code == EXIT_RUNTIME_ERROR
+
+        // 2. Truncated trace and unknown opcode record both fail honestly.
+        let cs_base = build_compute_trace()?
+        let torn_buf = std.bytes.Bytes.with_capacity(cs_base.len() + 32u64)
+        torn_buf.push_bytes(cs_base.view_of())
+        port_bytes.append_u32_le(mut torn_buf, 2u32)
+        port_bytes.append_u16_le(mut torn_buf, 0xBEEFu16)
+        port_bytes.append_u16_le(mut torn_buf, 0u16)
+        port_bytes.append_u64_le(mut torn_buf, 99u64)
+        port_bytes.append_u16_le(mut torn_buf, 0u16)
+        torn_buf.push_bytes(b"\x10\x00\x00\x00\x01")
+        let torn = std.bytes.Bytes.into_vec(move torn_buf)
+        let (trep, _) = replay_metal(torn.view_of(), ReplayOptions.default(), MetalCaptureConfig {})?
+        assert trep.truncated
+        assert trep.decode_errors.total == 1u64
+        std.sys.Fs.write("/torn.trc", torn)?
+        assert run_args(["/torn.trc", "--backend", "metal"]).exit_code == EXIT_RUNTIME_ERROR
+
+        // 3. Unknown GPU VA is rejected honestly instead of passed to Metal.
+        let w_va = trace_format.Writer.new()
+        let bad_vb = mk_vb_view(0xBAD0_0000_0000u64, 48u32, 16u32)?
+        w_va.write(trace_format.Call.CreateDevice { device: 0x10, feature_level: 0xC100 }, 0, 1)?
+        w_va.write(trace_format.Call.CreateCommandAllocator { device: 0x10, allocator: 0x12, list_type: 0 }, 0, 2)?
+        w_va.write(trace_format.Call.CreateCommandList { device: 0x10, list: 0x13, list_type: 0, allocator: 0x12, initial_pso: 0 }, 0, 3)?
+        w_va.write(trace_format.Call.IASetVertexBuffers { list: 0x13, start_slot: 0, views: bad_vb.view_of() }, 0, 4)?
+        w_va.write(trace_format.Call.Close { list: 0x13 }, 0, 5)?
+        let (vrep, _) = replay_metal(w_va.as_bytes(), ReplayOptions.default(), MetalCaptureConfig {})?
+        assert vrep.failed.total == 1u64
+
+        // 4. Single-commit MTL4CommandBuffer discipline: re-executing without Reset is unsupported.
+        let w_re = trace_format.Writer.new()
+        w_re.write(trace_format.Call.CreateDevice { device: 0x10, feature_level: 0xC100 }, 0, 1)?
+        w_re.write(trace_format.Call.CreateCommandQueue { device: 0x10, queue: 0x11, desc: q_desc.view_of() }, 0, 2)?
+        w_re.write(trace_format.Call.CreateCommandAllocator { device: 0x10, allocator: 0x12, list_type: 0 }, 0, 3)?
+        w_re.write(trace_format.Call.CreateCommandList { device: 0x10, list: 0x13, list_type: 0, allocator: 0x12, initial_pso: 0 }, 0, 4)?
+        w_re.write(trace_format.Call.Close { list: 0x13 }, 0, 5)?
+        w_re.write(trace_format.Call.ExecuteCommandLists { queue: 0x11, lists: exec_u }, 0, 6)?
+        w_re.write(trace_format.Call.ExecuteCommandLists { queue: 0x11, lists: exec_u }, 0, 7)?
+        let (rerep, _) = replay_metal(w_re.as_bytes(), ReplayOptions.default(), MetalCaptureConfig {})?
+        assert rerep.failed.total == 0u64
+        assert rerep.unsupported.get_cloned("ExecuteCommandLists") == .Some(1u64)
     }
 }

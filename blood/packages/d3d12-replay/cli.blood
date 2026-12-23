@@ -1,9 +1,9 @@
-/// CLI argument parsing, usage/version formatting, and pure `run_args` entry
-/// point (depending only on `std.sys.Fs`) for `d3d12-replay`.
+/// CLI argument parsing, usage/version formatting, and capability-explicit
+/// `run_args` entry point for `d3d12-replay`.
 namespace d3d12_replay
 
 /// Semantic version string emitted by `--version` / `-V`.
-pub const CLI_VERSION: str = "0.1.0"
+pub const CLI_VERSION: str = "0.2.0"
 
 /// Process exit codes used by `d3d12-replay`.
 pub const EXIT_OK: u8 = 0
@@ -21,24 +21,32 @@ modes (default: --stats):
   --stats                 per-op counts, frames, draws, object churn
   --dump                  one line per record
   --audit-barriers        offline barrier, state-transition, aliasing, UAV, and PSO hazard audit
-  --replay                ordered replay with object validation via --backend (default: null)
+  --shaders               extract unique shader blobs, translate via native DXBC/DXIL, report hashes
+  --replay                ordered replay via --backend (default: null)
 
 options:
-  --backend null|metal    replay backend (default: null; 'metal' is deferred to Tier 2 (post-M3))
+  --backend null|metal    replay backend (default: null; --golden/--write-golden imply metal)
+  --strict                exit 1 if any unsupported record or shader failure occurs
+  --compile-metallib      with --shaders, compile translated MSL to .metallib via shader-tools
+  --golden <path>         compare readback output against golden .png/.ppm/.raw/.bin/hash file
+  --write-golden <path>   write readback output to .png/.ppm/.raw/.bin/hash file
+  --golden-target <id>    recorded resource ID (decimal or 0x hex) to read back (default: last RTV/back buffer)
+  --golden-frame N        0-based frame index to capture (default: last frame)
+  --max-delta N           max per-channel/byte abs diff (0..255) for --golden (default: 0)
+  --min-psnr DB           minimum PSNR in dB for --golden image/buffer comparison
   --json                  emit strict RFC 8259 JSON for --audit-barriers
   --until N               stop after record N (inclusive)
-  --max-messages N        failures/warnings listed per category for --replay (default: 200)
+  --max-messages N        failures/warnings listed per category (default: 200)
   -h, --help              show this help text and exit
   -V, --version           show version and exit
 
-deferred to Tier 2 (post-M3) (exits 2):
-  --backend metal, --shaders, --golden <path>, --write-golden <path>,
-  --bench, --dlssg-audit, --ngx-audit
+deferred flags (exits 2):
+  --bench, --dlssg-audit, --ngx-audit, --generate
 
 """
 
 /// Captured CLI invocation outcome (returned instead of writing stdio or
-/// exiting directly so tests can exercise `run_args` against `std.sys.MemFs`).
+/// exiting directly so tests can exercise `run_args` against virtual or real hosts).
 @derive(Eq, Show)
 pub struct CliOutput {
     pub exit_code: u8
@@ -56,7 +64,7 @@ pub fn CliOutput.err(exit_code: u8, stderr: str) -> CliOutput {
     CliOutput { exit_code, stdout: "", stderr: stderr.clone() }
 }
 
-/// Parsed Tier-1 CLI action.
+/// Parsed CLI action.
 @derive(Eq, Show)
 pub enum CliAction {
     Help
@@ -67,15 +75,23 @@ pub enum CliAction {
         do_dump: bool
         do_audit: bool
         do_json: bool
+        do_shaders: bool
+        compile_metallib: bool
         do_replay: bool
         backend: BackendKind
+        strict: bool
+        golden_path: Option<str>
+        write_golden_path: Option<str>
+        golden_target: Option<u64>
+        golden_frame: Option<u64>
+        max_delta: u8
+        min_psnr: Option<f64>
         until: Option<u64>
         max_messages: u64
     }
 }
 
-/// Structured CLI parse error distinguishing deferred Tier-2 flags from usage
-/// errors (both exit with status `2`).
+/// Structured CLI parse error distinguishing deferred flags from usage errors.
 @derive(Eq, Show)
 pub enum CliParseError {
     Usage { message: str }
@@ -111,7 +127,7 @@ priv fn take_value(flag: str, inline: Option<str>, args: [str], mut i: u64, hint
         fail .Usage { message: "$flag needs $hint" }
     }
     let v = args[i].clone()
-    i += 1
+    i += 1u64
     v
 }
 
@@ -127,13 +143,47 @@ priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { CliParseError } {
     }
 }
 
+priv fn parse_u64_hex_or_dec(flag: str, raw: str) -> u64 fails { CliParseError } {
+    if raw.is_empty() {
+        fail .Usage { message: "bad $flag value: empty" }
+    }
+    if raw.starts_with("0x") || raw.starts_with("0X") {
+        let digits: view str = raw[2..raw.len()]
+        if digits.is_empty() {
+            fail .Usage { message: "bad $flag value '$raw' (empty hex literal)" }
+        }
+        return try {
+            std.num.parse_u64_radix(digits.to_owned(), 16u8)?
+        } catch {
+            std.Malformed { .. } => fail .Usage { message: "bad $flag value '$raw' (expected hex or decimal integer)" }
+            std.Overflow { .. } => fail .Usage { message: "bad $flag value '$raw' (overflow)" }
+        }
+    }
+    parse_u64_flag(flag, raw)?
+}
+
+priv fn parse_f64_nonneg(flag: str, raw: str) -> f64 fails { CliParseError } {
+    if raw.is_empty() {
+        fail .Usage { message: "bad $flag value: empty" }
+    }
+    let v = try { std.num.parse_f64(raw)? } catch {
+        std.Malformed { .. } => fail .Usage { message: "bad $flag value '$raw' (expected number)" }
+    }
+    if !std.f64.is_finite(v) || v < 0.0 {
+        fail .Usage { message: "bad $flag value '$raw' (expected finite non-negative number)" }
+    }
+    v
+}
+
+priv fn reject_inline(flag: str, inline: Option<str>) fails { CliParseError } {
+    if inline is .Some(_) {
+        fail .Usage { message: "$flag does not take a value" }
+    }
+}
+
 priv fn is_deferred_flag(flag: str) -> bool {
     match flag {
-        "--shaders"
-            | "--golden"
-            | "--write-golden"
-            | "--max-delta"
-            | "--jobs"
+        "--jobs"
             | "--bench"
             | "--iters"
             | "--warmup"
@@ -156,24 +206,32 @@ priv fn is_deferred_flag(flag: str) -> bool {
     }
 }
 
-/// Parse CLI arguments (excluding program name `argv[0]`, matching
-/// `std.os.args()`).
+/// Parse CLI arguments (excluding program name `argv[0]`, matching `std.os.args()`).
 pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
     let trace_path: Option<str> = .None
     let do_stats = false
     let do_dump = false
     let do_audit = false
     let do_json = false
+    let do_shaders = false
+    let compile_metallib = false
     let do_replay = false
-    let backend: BackendKind = .Null
+    let backend_opt: Option<BackendKind> = .None
+    let strict = false
+    let golden_path: Option<str> = .None
+    let write_golden_path: Option<str> = .None
+    let golden_target: Option<u64> = .None
+    let golden_frame: Option<u64> = .None
+    let max_delta: u8 = 0u8
+    let min_psnr: Option<f64> = .None
     let until: Option<u64> = .None
     let max_messages: u64 = DEFAULT_MAX_MESSAGES
     let after_dashdash = false
-    let i: u64 = 0
+    let i: u64 = 0u64
 
     while i < args.len() {
         let arg = args[i]
-        i += 1
+        i += 1u64
         if after_dashdash {
             if trace_path is .None {
                 trace_path = .Some(arg.clone())
@@ -198,42 +256,77 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
             }
             match flag {
                 "--stats" => {
-                    if inline is .Some(_) {
-                        fail .Usage { message: "--stats does not take a value" }
-                    }
+                    reject_inline("--stats", inline)?
                     do_stats = true
                 }
                 "--dump" => {
-                    if inline is .Some(_) {
-                        fail .Usage { message: "--dump does not take a value" }
-                    }
+                    reject_inline("--dump", inline)?
                     do_dump = true
                 }
                 "--audit-barriers" => {
-                    if inline is .Some(_) {
-                        fail .Usage { message: "--audit-barriers does not take a value" }
-                    }
+                    reject_inline("--audit-barriers", inline)?
                     do_audit = true
                 }
                 "--json" => {
-                    if inline is .Some(_) {
-                        fail .Usage { message: "--json does not take a value" }
-                    }
+                    reject_inline("--json", inline)?
                     do_json = true
                 }
+                "--shaders" => {
+                    reject_inline("--shaders", inline)?
+                    do_shaders = true
+                }
+                "--compile-metallib" => {
+                    reject_inline("--compile-metallib", inline)?
+                    compile_metallib = true
+                }
                 "--replay" => {
-                    if inline is .Some(_) {
-                        fail .Usage { message: "--replay does not take a value" }
-                    }
+                    reject_inline("--replay", inline)?
                     do_replay = true
+                }
+                "--strict" => {
+                    reject_inline("--strict", inline)?
+                    strict = true
                 }
                 "--backend" => {
                     let val = take_value("--backend", inline, args, mut i, "a value (null|metal)")?
                     match BackendKind.parse(val) {
-                        .Some(.Null) => backend = .Null
-                        .Some(.Metal) => fail .Deferred { flag: "--backend metal" }
+                        .Some(kind) => backend_opt = .Some(kind)
                         .None => fail .Usage { message: "unknown backend '$val' (expected 'null' or 'metal')" }
                     }
+                }
+                "--golden" => {
+                    let val = take_value("--golden", inline, args, mut i, "a file path")?
+                    if val.is_empty() {
+                        fail .Usage { message: "--golden path must not be empty" }
+                    }
+                    golden_path = .Some(val)
+                }
+                "--write-golden" => {
+                    let val = take_value("--write-golden", inline, args, mut i, "a file path")?
+                    if val.is_empty() {
+                        fail .Usage { message: "--write-golden path must not be empty" }
+                    }
+                    write_golden_path = .Some(val)
+                }
+                "--golden-target" => {
+                    let val = take_value("--golden-target", inline, args, mut i, "a resource ID")?
+                    golden_target = .Some(parse_u64_hex_or_dec("--golden-target", val)?)
+                }
+                "--golden-frame" => {
+                    let val = take_value("--golden-frame", inline, args, mut i, "a frame index")?
+                    golden_frame = .Some(parse_u64_flag("--golden-frame", val)?)
+                }
+                "--max-delta" => {
+                    let val = take_value("--max-delta", inline, args, mut i, "an integer 0..255")?
+                    let n = parse_u64_flag("--max-delta", val)?
+                    if n > 255u64 {
+                        fail .Usage { message: "bad --max-delta value '$val' (must be 0..255)" }
+                    }
+                    max_delta = n.to_u8()
+                }
+                "--min-psnr" => {
+                    let val = take_value("--min-psnr", inline, args, mut i, "a dB value")?
+                    min_psnr = .Some(parse_f64_nonneg("--min-psnr", val)?)
                 }
                 "--until" => {
                     let val = take_value("--until", inline, args, mut i, "a record index")?
@@ -260,7 +353,21 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
     if do_json && !do_audit {
         fail .Usage { message: "--json requires --audit-barriers" }
     }
-    if !(do_dump || do_audit || do_replay) {
+    if compile_metallib && !do_shaders {
+        fail .Usage { message: "--compile-metallib requires --shaders" }
+    }
+    let wants_golden = golden_path.is_some() || write_golden_path.is_some()
+    let backend = match backend_opt {
+        .Some(k) => k
+        .None => if wants_golden { BackendKind.Metal } else { BackendKind.Null }
+    }
+    if wants_golden && backend != .Metal {
+        fail .Usage { message: "--golden and --write-golden require --backend metal" }
+    }
+    if (backend == .Metal && backend_opt.is_some()) || wants_golden {
+        do_replay = true
+    }
+    if !(do_dump || do_audit || do_shaders || do_replay) {
         do_stats = true
     }
     .Run {
@@ -269,16 +376,27 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
         do_dump
         do_audit
         do_json
+        do_shaders
+        compile_metallib
         do_replay
         backend
+        strict
+        golden_path
+        write_golden_path
+        golden_target
+        golden_frame
+        max_delta
+        min_psnr
         until
         max_messages
     }
 }
 
-/// Execute `d3d12-replay` for `args` over `std.sys.Fs` and return captured
-/// stdout/stderr and exit status without touching process stdio or exiting.
-pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs } {
+/// Execute `d3d12-replay` for `args` and return captured stdout/stderr and exit
+/// status without touching process stdio or calling `exit`.
+pub fn run_args(
+    args: [str],
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     let action = match (try parse_args(args)) {
         .Ok(a) => a
         .Err(err) => {
@@ -289,7 +407,11 @@ pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs } {
     match action {
         .Help => CliOutput.ok(USAGE)
         .Version => CliOutput.ok("d3d12-replay $CLI_VERSION\n")
-        .Run { trace_path, do_stats, do_dump, do_audit, do_json, do_replay, backend, until, max_messages } => {
+        .Run {
+            trace_path, do_stats, do_dump, do_audit, do_json, do_shaders, compile_metallib,
+            do_replay, backend, strict, golden_path, write_golden_path, golden_target,
+            golden_frame, max_delta, min_psnr, until, max_messages,
+        } => {
             let trace = match (try MappedTrace.open_validated(trace_path)) {
                 .Ok(t) => t
                 .Err(err) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${err.message()}\n")
@@ -299,17 +421,17 @@ pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs } {
             if do_dump {
                 let buf = std.bytes.Bytes.new()
                 if (try trace_format.dump_into(data, until, mut buf)) is .Err(err) {
-                    return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${err.message()}\n")
+                    return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
                 }
                 let dumped = try { std.bytes.Bytes.into_str(move buf)? } catch {
-                    std.Malformed { .. } => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: invalid utf-8 in dump output\n")
+                    std.Malformed { .. } => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: invalid utf-8 in dump output\n" }
                 }
                 out.push(dumped)
             }
             if do_stats {
                 match (try trace_format.stats(data, until)) {
                     .Ok(s) => out.push(s.format())
-                    .Err(err) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${err.message()}\n")
+                    .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
                 }
             }
             if do_audit {
@@ -322,19 +444,88 @@ pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs } {
                             out.push(rep.format())
                         }
                     }
-                    .Err(err) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${err.message()}\n")
+                    .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
                 }
             }
             if do_replay {
                 let opts = ReplayOptions.default()
                 opts.until = until
                 opts.max_messages = max_messages
-                match (try replay_with_kind(data, backend, opts)) {
-                    .Ok(rep) => out.push(rep.format())
-                    .Err(err) => {
-                        let code = if err is .Unsupported { .. } { EXIT_DEFERRED } else { EXIT_RUNTIME_ERROR }
-                        return CliOutput.err(code, "error: ${err.message()}\n")
+                opts.strict = strict
+                let wants_golden = golden_path.is_some() || write_golden_path.is_some()
+                if !wants_golden {
+                    match (try replay_with_kind(data, backend, opts)) {
+                        .Ok(rep) => {
+                            out.push(rep.format())
+                            if rep.failure_summary(strict) is .Some(msg) {
+                                return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: $msg\n" }
+                            }
+                        }
+                        .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
                     }
+                } else {
+                    let cap_cfg = MetalCaptureConfig {
+                        enabled: true
+                        target_resource: golden_target
+                        target_frame: golden_frame
+                    }
+                    match (try replay_metal(data, opts, cap_cfg)) {
+                        .Ok((rep, captured_opt)) => {
+                            out.push(rep.format())
+                            if rep.failure_summary(strict) is .Some(msg) {
+                                return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: $msg\n" }
+                            }
+                            let .Some(captured) = captured_opt else {
+                                return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: no golden output was captured\n" }
+                            }
+                            if write_golden_path is .Some(wp) {
+                                if (try write_golden_file(wp, captured)) is .Err(ge) {
+                                    return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${ge.message()}\n" }
+                                }
+                                out.push("wrote golden $wp (${captured.summary()}, fnv1a64=${captured.fnv1a64_hex()}, sha256=${captured.sha256_hex()})\n")
+                            }
+                            if golden_path is .Some(gp) {
+                                let tol = GoldenTolerance { max_delta, min_psnr }
+                                match (try verify_golden_file(gp, captured, tol)) {
+                                    .Ok(chk) => {
+                                        out.push(chk.format())
+                                        if !chk.passed {
+                                            return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: golden mismatch for $gp\n" }
+                                        }
+                                    }
+                                    .Err(ge) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${ge.message()}\n" }
+                                }
+                            }
+                        }
+                        .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
+                    }
+                }
+            }
+            if do_shaders {
+                let sopts = ShaderOptions { until, max_messages, compile_metallib }
+                let sres = if compile_metallib {
+                    try inspect_and_compile_shaders(data, sopts)
+                } else {
+                    try inspect_shaders(data, sopts)
+                }
+                match sres {
+                    .Ok(srep) => {
+                        out.push(srep.format())
+                        if srep.decode_errors.total > 0u64 {
+                            return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: --shaders encountered ${srep.decode_errors.total} decode error(s)\n" }
+                        }
+                        if srep.truncated {
+                            return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: --shaders encountered a truncated trace\n" }
+                        }
+                        if strict && (srep.invalid > 0u64 || srep.unsupported > 0u64 || srep.metallib_failed > 0u64 || srep.root_signature_failures.total > 0u64) {
+                            return CliOutput {
+                                exit_code: EXIT_RUNTIME_ERROR
+                                stdout: out
+                                stderr: "error: --shaders failed in --strict mode (unsupported=${srep.unsupported}, invalid=${srep.invalid}, metallib_failed=${srep.metallib_failed}, rs_failed=${srep.root_signature_failures.total})\n"
+                            }
+                        }
+                    }
+                    .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
                 }
             }
             CliOutput.ok(out)

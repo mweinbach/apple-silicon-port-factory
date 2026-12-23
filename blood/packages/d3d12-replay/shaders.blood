@@ -1,0 +1,511 @@
+/// `--shaders`: extract unique shader blobs from a D3D12 trace, classify their
+/// container format (`DXBC` SM 4/5 vs `DXIL` SM 6.x vs unknown), translate via
+/// `native_dxbc` / `native_dxil`, and optionally compile translated MSL to
+/// `.metallib` via `shader_tools`.
+namespace d3d12_replay
+
+/// Identified shader bytecode container format.
+@derive(Copy, Eq, Hash, Show)
+pub enum ShaderFormat {
+    Dxbc { kind: dxbc_core.ProgramKind, major: u8, minor: u8 }
+    Dxil { kind: dxbc_core.ProgramKind, major: u8, minor: u8 }
+    Unknown
+}
+
+/// Format `f` as a readable label (e.g. `"DXBC vs_5_0"`, `"DXIL cs_6_0"`, `"unknown"`).
+pub fn ShaderFormat.label(f: ShaderFormat) -> str {
+    match f {
+        .Dxbc { kind, major, minor } => "DXBC ${kind.short_name()}_${major}_${minor}"
+        .Dxil { kind, major, minor } => "DXIL ${kind.short_name()}_${major}_${minor}"
+        .Unknown => "unknown"
+    }
+}
+
+/// Classify a raw shader bytecode slice as DXBC (SM 4/5), DXIL (SM 6.x), or unknown.
+pub fn identify_shader_format(blob: [u8]) -> ShaderFormat {
+    let .Ok(c) = (try dxbc_core.Container.parse(blob)) else {
+        return .Unknown
+    }
+    if c.dxil() is .Some(dxil) {
+        if dxbc_core.ProgramInfo.parse(dxil) is .Some(info) {
+            return .Dxil { kind: info.kind, major: info.major, minor: info.minor }
+        }
+        return .Unknown
+    }
+    if c.shex() is .Some(shex) {
+        if dxbc_core.ProgramInfo.parse_shex(shex) is .Some(info) {
+            return .Dxbc { kind: info.kind, major: info.major, minor: info.minor }
+        }
+        return .Unknown
+    }
+    if c.shdr() is .Some(shdr) {
+        if dxbc_core.ProgramInfo.parse_shex(shdr) is .Some(info) {
+            return .Dxbc { kind: info.kind, major: info.major, minor: info.minor }
+        }
+        return .Unknown
+    }
+    .Unknown
+}
+
+/// Translation outcome for one unique shader blob.
+@derive(Copy, Eq, Hash, Show)
+pub enum ShaderStatus {
+    Translated
+    Unsupported
+    Invalid
+}
+
+/// Canonical lowercase label for `s`.
+pub fn ShaderStatus.label(s: ShaderStatus) -> str {
+    match s {
+        .Translated => "translated"
+        .Unsupported => "unsupported"
+        .Invalid => "invalid"
+    }
+}
+
+/// Inspection record for one unique shader blob discovered in a trace.
+@derive(Eq)
+pub struct ShaderEntry {
+    pub hash128: str
+    pub sha256: str
+    pub byte_len: u64
+    pub occurrences: u64
+    pub first_record: u64
+    pub stage_label: str
+    pub format: ShaderFormat
+    pub status: ShaderStatus
+    pub detail: str
+    pub metallib_bytes: Option<u64>
+    pub metallib_error: Option<str>
+}
+
+/// Options controlling `--shaders` inspection and optional `.metallib` compilation.
+@derive(Copy, Eq, Show)
+pub struct ShaderOptions {
+    pub until: Option<u64> = .None
+    pub max_messages: u64 = DEFAULT_MAX_MESSAGES
+    pub compile_metallib: bool = false
+}
+
+/// Summary report produced by `inspect_shaders` / `inspect_and_compile_shaders`.
+pub struct ShaderReport {
+    pub root_signatures: u64
+    pub root_signature_failures: Capped
+    pub graphics_psos: u64
+    pub compute_psos: u64
+    pub mesh_psos: u64
+    pub total_blobs: u64
+    pub unique_shaders: u64
+    pub dxbc_count: u64
+    pub dxil_count: u64
+    pub unknown_count: u64
+    pub translated: u64
+    pub unsupported: u64
+    pub invalid: u64
+    pub compile_requested: bool
+    pub metallib_compiled: u64
+    pub metallib_failed: u64
+    pub toolchain_error: Option<str>
+    pub decode_errors: Capped
+    pub truncated: bool
+    pub entries: Vec<ShaderEntry>
+}
+
+/// Format `rep` as a multi-line human-readable report.
+pub fn ShaderReport.format(rep: ShaderReport) -> str {
+    let out: str = ""
+    let trunc = if rep.truncated { ", trace truncated" } else { "" }
+    out.push("shaders: ${rep.unique_shaders} unique (${rep.total_blobs} total)$trunc\n")
+    out.push("  root signatures: ${rep.root_signatures} (${rep.root_signature_failures.total} failed)\n")
+    out.push("  pipelines: graphics ${rep.graphics_psos}, compute ${rep.compute_psos}, mesh ${rep.mesh_psos}\n")
+    out.push("  formats: dxbc ${rep.dxbc_count}, dxil ${rep.dxil_count}, unknown ${rep.unknown_count}\n")
+    out.push("  results: translated ${rep.translated}, unsupported ${rep.unsupported}, invalid ${rep.invalid}\n")
+    if rep.compile_requested {
+        out.push("  metallib: compiled ${rep.metallib_compiled}, failed ${rep.metallib_failed}\n")
+        if rep.toolchain_error is .Some(err) {
+            out.push("  toolchain error: $err\n")
+        }
+    }
+    let shown = std.num.min(rep.entries.len(), rep.root_signature_failures.cap)
+    for i in 0u64..shown {
+        let e = rep.entries[i]
+        out.push("  #${e.first_record} ${e.stage_label} [${e.format.label()}] ${e.status.label()} sha256=${e.sha256} len=${e.byte_len} x${e.occurrences}")
+        if !e.detail.is_empty() {
+            out.push(" (${e.detail})")
+        }
+        if e.metallib_bytes is .Some(mb) {
+            out.push(" metallib=${mb}B")
+        } else if e.metallib_error is .Some(me) {
+            out.push(" metallib_err=\"$me\"")
+        }
+        out.push("\n")
+    }
+    if rep.entries.len() > shown {
+        out.push("  ... ${rep.entries.len() - shown} more shaders\n")
+    }
+    push_capped_section(mut out, "root signature failures", rep.root_signature_failures)
+    push_capped_section(mut out, "decode errors", rep.decode_errors)
+    out
+}
+
+priv struct UniqueShaderWork {
+    blob: Vec<u8>
+    hash128: str
+    sha256: str
+    occurrences: u64
+    first_record: u64
+    stage_label: str
+    stage: Option<shader_types.ShaderStage>
+    root_sig: Option<dxbc_core.RootSignatureDesc>
+}
+
+priv fn collect_blob(
+    mut work: Vec<UniqueShaderWork>,
+    mut index_by_sha: Map<str, u64>,
+    mut total_blobs: u64,
+    rec_index: u64,
+    stage_label: str,
+    stage: Option<shader_types.ShaderStage>,
+    blob: [u8],
+    rs_opt: Option<dxbc_core.RootSignatureDesc>,
+) {
+    if blob.is_empty() {
+        return
+    }
+    total_blobs += 1u64
+    let sha = sha256_bytes_hex(blob)
+    if index_by_sha.lookup_str(sha) is .Some(slot) {
+        work[slot].occurrences += 1u64
+        if work[slot].root_sig.is_none() && rs_opt.is_some() {
+            work[slot].root_sig = rs_opt.clone()
+        }
+        return
+    }
+    let idx = work.len()
+    index_by_sha.insert(sha.clone(), idx)
+    let h128 = shader_types.hash128(blob).to_hex()
+    work.push(UniqueShaderWork {
+        blob: copy_slice_to_vec(blob)
+        hash128: h128
+        sha256: sha
+        occurrences: 1u64
+        first_record: rec_index
+        stage_label: stage_label.clone()
+        stage
+        root_sig: rs_opt.clone()
+    })
+}
+
+priv fn lookup_root_sig(
+    rs_map: Map<u64, dxbc_core.RootSignatureDesc>,
+    rs_id: u64,
+) -> Option<dxbc_core.RootSignatureDesc> {
+    if rs_id == 0u64 {
+        return .None
+    }
+    match rs_map.get_view(rs_id) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn translate_one_shader(
+    item: UniqueShaderWork,
+) -> (ShaderFormat, ShaderStatus, str, Option<str>) {
+    let bytes = item.blob.view_of()
+    let fmt = identify_shader_format(bytes)
+    match fmt {
+        .Dxbc { .. } => {
+            let opts = shader_types.CompileOptions.default()
+            let req = native_dxbc.CompileRequest {
+                dxil: bytes
+                entry_point: .None
+                expected_stage: item.stage
+                root_signature: item.root_sig.clone()
+                local_root_signature: .None
+                options: opts
+            }
+            match (try native_dxbc.translate_with_profile(req, .Strict, false)) {
+                .Ok(t) => (
+                    fmt,
+                    .Translated,
+                    "entry=${t.reflection.function_name}, msl=${t.msl.len()} B",
+                    .Some(t.msl),
+                )
+                .Err(.Unsupported(msg)) => (fmt, .Unsupported, msg, .None)
+                .Err(.Invalid(msg)) => (fmt, .Invalid, msg, .None)
+            }
+        }
+        .Dxil { .. } => {
+            let req = native_dxil.CompileRequest.default_for(bytes)
+            if item.root_sig is .Some(rs) {
+                req.root_signature = .Some(rs.clone())
+                req.synthesize_root_signature = false
+            }
+            match (try native_dxil.translate(req)) {
+                .Ok(t) => (
+                    fmt,
+                    .Translated,
+                    "entry=${t.entry_name}, msl=${t.msl.len()} B",
+                    .Some(t.msl),
+                )
+                .Err(.Unsupported(msg)) => (fmt, .Unsupported, msg, .None)
+                .Err(.Invalid(msg)) => (fmt, .Invalid, msg, .None)
+            }
+        }
+        .Unknown => (fmt, .Invalid, "unrecognized shader container (${bytes.len()} bytes)", .None)
+    }
+}
+
+priv fn run_shader_scan(
+    data: [u8],
+    opts: ShaderOptions,
+) -> (ShaderReport, Vec<Option<str>>) fails { trace_format.TraceError } {
+    let reader = trace_format.Reader.new(data)?
+    let rs_map: Map<u64, dxbc_core.RootSignatureDesc> = Map.new()
+    let rs_failures = Capped.new(opts.max_messages)
+    let decode_errors = Capped.new(opts.max_messages)
+    let root_signatures: u64 = 0u64
+    let graphics_psos: u64 = 0u64
+    let compute_psos: u64 = 0u64
+    let mesh_psos: u64 = 0u64
+    let total_blobs: u64 = 0u64
+    let work: Vec<UniqueShaderWork> = []
+    let index_by_sha: Map<str, u64> = Map.new()
+    let next_index: u64 = 0u64
+
+    loop {
+        match (try reader.next()) {
+            .Ok(.None) => break
+            .Err(err) => {
+                decode_errors.push(next_index, err.message())
+                next_index += 1u64
+            }
+            .Ok(.Some(rec)) => {
+                next_index = rec.index + 1u64
+                if opts.until is .Some(u) && rec.index > u {
+                    break
+                }
+                let idx = rec.index
+                match rec.call {
+                    .CreateRootSignature { root_signature, blob, .. } => {
+                        root_signatures += 1u64
+                        match (try dxbc_core.RootSignatureDesc.from_blob(blob)) {
+                            .Ok(desc) => {
+                                if root_signature != 0u64 {
+                                    rs_map.insert(root_signature, move desc)
+                                }
+                            }
+                            .Err(e) => {
+                                rs_failures.push(idx, "${fmt_hex(root_signature)}: ${e.message()}")
+                            }
+                        }
+                    }
+                    .CreateGraphicsPipelineState { desc, .. } => {
+                        graphics_psos += 1u64
+                        let rs = lookup_root_sig(rs_map, desc.root_signature)
+                        collect_blob(mut work, mut index_by_sha, mut total_blobs, idx, "vs", .Some(.Vertex), desc.vs, rs)
+                        collect_blob(mut work, mut index_by_sha, mut total_blobs, idx, "ps", .Some(.Fragment), desc.ps, rs)
+                        collect_blob(mut work, mut index_by_sha, mut total_blobs, idx, "ds", .Some(.Domain), desc.ds, rs)
+                        collect_blob(mut work, mut index_by_sha, mut total_blobs, idx, "hs", .Some(.Hull), desc.hs, rs)
+                        collect_blob(mut work, mut index_by_sha, mut total_blobs, idx, "gs", .Some(.Geometry), desc.gs, rs)
+                    }
+                    .CreateMeshPipelineState { amplification, mesh, desc, .. } => {
+                        mesh_psos += 1u64
+                        let rs = lookup_root_sig(rs_map, desc.root_signature)
+                        collect_blob(mut work, mut index_by_sha, mut total_blobs, idx, "as", .Some(.Amplification), amplification, rs)
+                        collect_blob(mut work, mut index_by_sha, mut total_blobs, idx, "ms", .Some(.Mesh), mesh, rs)
+                        collect_blob(mut work, mut index_by_sha, mut total_blobs, idx, "ps", .Some(.Fragment), desc.ps, rs)
+                    }
+                    .CreateComputePipelineState { root_signature, cs, .. } => {
+                        compute_psos += 1u64
+                        let rs = lookup_root_sig(rs_map, root_signature)
+                        collect_blob(mut work, mut index_by_sha, mut total_blobs, idx, "cs", .Some(.Compute), cs, rs)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let entries: Vec<ShaderEntry> = Vec.with_capacity(work.len())
+    let msls: Vec<Option<str>> = Vec.with_capacity(work.len())
+    let dxbc_count: u64 = 0u64
+    let dxil_count: u64 = 0u64
+    let unknown_count: u64 = 0u64
+    let translated: u64 = 0u64
+    let unsupported: u64 = 0u64
+    let invalid: u64 = 0u64
+
+    for i in 0u64..work.len() {
+        let item = work[i]
+        let (fmt, status, detail, msl_opt) = translate_one_shader(item)
+        match fmt {
+            .Dxbc { .. } => dxbc_count += 1u64
+            .Dxil { .. } => dxil_count += 1u64
+            .Unknown => unknown_count += 1u64
+        }
+        match status {
+            .Translated => translated += 1u64
+            .Unsupported => unsupported += 1u64
+            .Invalid => invalid += 1u64
+        }
+        entries.push(ShaderEntry {
+            hash128: item.hash128.clone()
+            sha256: item.sha256.clone()
+            byte_len: item.blob.len()
+            occurrences: item.occurrences
+            first_record: item.first_record
+            stage_label: item.stage_label.clone()
+            format: fmt
+            status
+            detail
+            metallib_bytes: .None
+            metallib_error: .None
+        })
+        msls.push(if opts.compile_metallib { msl_opt } else { .None })
+    }
+
+    let rep = ShaderReport {
+        root_signatures
+        root_signature_failures: rs_failures
+        graphics_psos
+        compute_psos
+        mesh_psos
+        total_blobs
+        unique_shaders: entries.len()
+        dxbc_count
+        dxil_count
+        unknown_count
+        translated
+        unsupported
+        invalid
+        compile_requested: opts.compile_metallib
+        metallib_compiled: 0u64
+        metallib_failed: 0u64
+        toolchain_error: .None
+        decode_errors
+        truncated: reader.truncated()
+        entries
+    }
+    (rep, msls)
+}
+
+/// Pure offline shader inspection and DXBC/DXIL -> MSL translation report (no subprocesses).
+pub fn inspect_shaders(data: [u8], opts: ShaderOptions) -> ShaderReport fails { trace_format.TraceError } {
+    let pure_opts = opts
+    pure_opts.compile_metallib = false
+    let (rep, _) = run_shader_scan(data, pure_opts)?
+    rep
+}
+
+priv fn is_exec_following_symlinks(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    let raw: [u8] = path
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            return false
+        }
+    }
+    let target = match (try std.sys.Fs.resolve(path)) {
+        .Ok(r) => r
+        .Err(_) => path.clone()
+    }
+    let .Ok(st) = try std.sys.Fs.stat(target) else { return false }
+    if st.kind != .File {
+        return false
+    }
+    st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16
+}
+
+priv fn resolve_tool_following_symlinks(
+    env_name: str,
+    tool_name: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let candidate = if std.sys.Env.var_non_empty(env_name) is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { return .None }
+        trimmed
+    } else {
+        let cmd = std.sys.command("xcrun")
+        std.sys.arg(mut cmd, "-sdk")
+        std.sys.arg(mut cmd, "macosx")
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, tool_name)
+        let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .None }
+        let .Code { code } = out.status else { return .None }
+        if code != 0u8 { return .None }
+        let first: Option<str> = .None
+        for line in out.stdout.lines() {
+            let t = line.trim()
+            if !t.is_empty() {
+                first = .Some(t)
+                break
+            }
+        }
+        let .Some(found) = first else { return .None }
+        found
+    }
+    // Keep the original path (not the symlink target) so multicall tools like
+    // `metallib -> air-lld` receive their expected `argv[0]`.
+    if is_exec_following_symlinks(candidate) { .Some(candidate) } else { .None }
+}
+
+priv fn discover_metal_toolchain_safe() -> Result<shader_tools.MetalToolchain, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    match (try shader_tools.discover_metal_toolchain()) {
+        .Ok(tc) => .Ok(tc)
+        .Err(err) => {
+            // `shader_tools.discover_metal_toolchain` uses `Fs.stat` without resolving
+            // symlinks, which rejects Xcode's `metallib -> air-lld` symlink.
+            if resolve_tool_following_symlinks(shader_tools.ENV_METAL_BIN, "metal") is .Some(metal_bin) {
+                if resolve_tool_following_symlinks(shader_tools.ENV_METALLIB_BIN, "metallib") is .Some(metallib_bin) {
+                    return .Ok(shader_tools.MetalToolchain { sdk: .MacOs, metal_bin, metallib_bin })
+                }
+            }
+            .Err(err.message())
+        }
+    }
+}
+
+/// Inspect and translate every unique shader in `data`, and when `opts.compile_metallib`
+/// is `true`, compile each translated MSL shader to `.metallib` via `shader_tools`.
+pub fn inspect_and_compile_shaders(
+    data: [u8],
+    opts: ShaderOptions,
+) -> ShaderReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { trace_format.TraceError } {
+    let (rep, msls) = run_shader_scan(data, opts)?
+    if !opts.compile_metallib || rep.translated == 0u64 {
+        return rep
+    }
+    let tc = match discover_metal_toolchain_safe() {
+        .Ok(t) => t
+        .Err(msg) => {
+            rep.toolchain_error = .Some(msg)
+            rep.metallib_failed = rep.translated
+            return rep
+        }
+    }
+    let temp_dir = std.sys.temp_dir()
+    let copts = shader_tools.CompileOptions.default_macos()
+    for i in 0u64..rep.entries.len() {
+        if msls[i] is .Some(msl) {
+            let msl_bytes: [u8] = msl
+            match (try shader_tools.compile_msl_to_metallib(tc, msl_bytes, copts, temp_dir)) {
+                .Ok(lib) => {
+                    rep.entries[i].metallib_bytes = .Some(lib.len())
+                    rep.metallib_compiled += 1u64
+                }
+                .Err(err) => {
+                    rep.entries[i].metallib_error = .Some(err.message())
+                    rep.metallib_failed += 1u64
+                }
+            }
+        }
+    }
+    rep
+}

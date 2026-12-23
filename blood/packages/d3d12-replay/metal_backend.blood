@@ -1,0 +1,2693 @@
+/// Live Metal 4 execution backend for `d3d12-replay`, backed by `metal_core`,
+/// `d3d12_resources`, `d3d12_pipeline`, `d3d12_cmdlist`, `native_dxbc`, and
+/// `native_dxil`.
+///
+/// Maps recorded D3D12 COM pointer IDs, buffer GPU virtual addresses, and
+/// CPU/GPU descriptor handles onto live Metal 4 objects. Never passes foreign
+/// capture VAs directly to the GPU, never silently skips unsupported records,
+/// defers handle destruction until queues drain (and preserves pinned golden
+/// targets until `destroy()`), detects blocked cross-queue fence waits before
+/// waiting, and strictly obeys Metal 4 single-commit `MTL4CommandBuffer`
+/// discipline via `d3d12_cmdlist`.
+namespace d3d12_replay
+
+/// Configuration for optional golden readback during `MetalBackend` replay.
+@derive(Copy, Eq, Show)
+pub struct MetalCaptureConfig {
+    pub enabled: bool = false
+    /// Explicit recorded resource ID (2D texture or buffer). When `.None`,
+    /// captures the last presented swapchain buffer, or else the last RTV.
+    pub target_resource: Option<u64> = .None
+    /// Optional 0-based frame index to capture. When `.None`, captures the last frame.
+    pub target_frame: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+priv struct LiveDescHeap {
+    id: d3d12_resources.DescHeapId
+    kind: u32
+    count: u32
+    shader_visible: bool
+    rec_cpu_start: u64
+    rec_gpu_start: u64
+    rec_stride: u64
+}
+
+@derive(Copy, Eq)
+priv struct LiveListMeta {
+    id: d3d12_cmdlist.CmdListId
+    alloc_rec: u64
+    list_type: d3d12_cmdlist.CommandListType
+    has_unsubmitted: bool
+}
+
+@derive(Copy, Eq)
+priv struct VaEntry {
+    rec_id: u64
+    rec_base: u64
+    size: u64
+    live_base: u64
+}
+
+/// Live Metal 4 replay backend. Call `MetalBackend.destroy` (idempotent) when done.
+pub struct MetalBackend {
+    priv dev: d3d12_resources.D3d12Device
+    priv psos: d3d12_pipeline.PipelineStore
+    priv rt: d3d12_cmdlist.CmdRuntime
+    priv destroyed: bool
+    priv device_name: str
+    priv devices: Set<u64>
+    priv queues: Map<u64, d3d12_cmdlist.QueueId>
+    priv queue_types: Map<u64, d3d12_cmdlist.CommandListType>
+    priv primary_queue: Option<u64>
+    priv allocators: Map<u64, d3d12_cmdlist.AllocatorId>
+    priv alloc_unsubmitted: Map<u64, u64>
+    priv lists: Map<u64, LiveListMeta>
+    priv desc_heaps: Map<u64, LiveDescHeap>
+    priv heaps: Map<u64, d3d12_resources.HeapId>
+    priv resources: Map<u64, d3d12_resources.ResourceId>
+    priv swapchain_buffer_ids: Set<u64>
+    priv swapchain_aliases: Map<u64, Vec<u64>>
+    priv va_entries: Vec<VaEntry>
+    priv submitted_since_drain: bool
+    priv root_sigs: Map<u64, d3d12_pipeline.RootSigId>
+    priv root_sig_descs: Map<u64, dxbc_core.RootSignatureDesc>
+    priv gfx_psos: Map<u64, d3d12_pipeline.GraphicsPsoId>
+    priv cs_psos: Map<u64, d3d12_pipeline.ComputePsoId>
+    priv fences: Map<u64, d3d12_resources.FenceId>
+    priv swapchains: Map<u64, d3d12_resources.SwapchainId>
+    priv swapchain_queues: Map<u64, u64>
+    priv unsupported_ids: Set<u64>
+    priv queue_busy: Set<u64>
+    priv queue_waits: Map<u64, Vec<(u64, u64)>>
+    priv fence_signals: Map<u64, Vec<(u64, Option<u64>)>>
+    priv retired_resources: Vec<d3d12_resources.ResourceId>
+    priv retired_heaps: Vec<d3d12_resources.HeapId>
+    priv retired_desc_heaps: Vec<d3d12_resources.DescHeapId>
+    priv retired_fences: Vec<d3d12_resources.FenceId>
+    priv retired_queues: Vec<(u64, d3d12_cmdlist.QueueId)>
+    priv retired_allocators: Vec<d3d12_cmdlist.AllocatorId>
+    priv retired_lists: Vec<d3d12_cmdlist.CmdListId>
+    priv retired_root_sigs: Vec<d3d12_pipeline.RootSigId>
+    priv retired_gfx_psos: Vec<d3d12_pipeline.GraphicsPsoId>
+    priv retired_cs_psos: Vec<d3d12_pipeline.ComputePsoId>
+    priv retired_swapchains: Vec<d3d12_resources.SwapchainId>
+    priv capture: MetalCaptureConfig
+    priv golden_target_live: Option<(u64, d3d12_resources.ResourceId)>
+    priv current_frame: u64
+    priv captured_this_frame: bool
+    priv last_presented: Option<(u64, d3d12_resources.ResourceId)>
+    priv last_rtv: Option<(u64, d3d12_resources.ResourceId)>
+    priv captured_output: Option<CapturedOutput>
+    priv pinned_resources: Set<u64>
+    priv cleanup_error: Option<str>
+}
+
+/// Open a live Metal 4 replay backend on the system default Metal 4 device.
+pub fn MetalBackend.open(
+    capture: MetalCaptureConfig,
+) -> MetalBackend needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let core = try { metal_core.device.Device.open_default()? } catch {
+        e => fail .Failed { message: "no Metal 4 device available: ${e.message()}" }
+    }
+    let device_name = core.name.clone()
+    let dev = d3d12_resources.D3d12Device.from_core(move core, true)
+    let mtl = match (try dev.mtl_device()) {
+        .Ok(m) => m
+        .Err(e) => {
+            dev.destroy()
+            fail .Failed { message: "Metal 4 device handle unavailable: ${e.message()}" }
+        }
+    }
+    let psos = match (try d3d12_pipeline.PipelineStore.new(mtl)) {
+        .Ok(p) => p
+        .Err(e) => {
+            dev.destroy()
+            fail .Failed { message: "PipelineStore.new failed: ${e.message()}" }
+        }
+    }
+    MetalBackend {
+        dev
+        psos
+        rt: d3d12_cmdlist.CmdRuntime.new()
+        destroyed: false
+        device_name
+        devices: Set.new()
+        queues: Map.new()
+        queue_types: Map.new()
+        primary_queue: .None
+        allocators: Map.new()
+        alloc_unsubmitted: Map.new()
+        lists: Map.new()
+        desc_heaps: Map.new()
+        heaps: Map.new()
+        resources: Map.new()
+        swapchain_buffer_ids: Set.new()
+        swapchain_aliases: Map.new()
+        va_entries: []
+        submitted_since_drain: false
+        root_sigs: Map.new()
+        root_sig_descs: Map.new()
+        gfx_psos: Map.new()
+        cs_psos: Map.new()
+        fences: Map.new()
+        swapchains: Map.new()
+        swapchain_queues: Map.new()
+        unsupported_ids: Set.new()
+        queue_busy: Set.new()
+        queue_waits: Map.new()
+        fence_signals: Map.new()
+        retired_resources: []
+        retired_heaps: []
+        retired_desc_heaps: []
+        retired_fences: []
+        retired_queues: []
+        retired_allocators: []
+        retired_lists: []
+        retired_root_sigs: []
+        retired_gfx_psos: []
+        retired_cs_psos: []
+        retired_swapchains: []
+        capture
+        golden_target_live: .None
+        current_frame: 0u64
+        captured_this_frame: false
+        last_presented: .None
+        last_rtv: .None
+        captured_output: .None
+        pinned_resources: Set.new()
+        cleanup_error: .None
+    }
+}
+
+/// Return the canonical backend name (`"metal"`).
+pub fn MetalBackend.name(_b: MetalBackend) -> str {
+    "metal"
+}
+
+/// Return the opened Metal device name.
+pub fn MetalBackend.gpu_name(b: MetalBackend) -> str {
+    b.device_name.clone()
+}
+
+/// Take the captured golden output (if capture was enabled and succeeded).
+pub fn MetalBackend.take_captured_output(mut b: MetalBackend) -> Option<CapturedOutput> {
+    let empty: Option<CapturedOutput> = .None
+    std.mem.replace(mut b.captured_output, move empty)
+}
+
+/// Idempotently drain GPU work and release all Metal 4 objects in strict reverse
+/// dependency order (`CmdRuntime` -> `PipelineStore` -> `D3d12Device`).
+pub fn MetalBackend.destroy(mut b: MetalBackend) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if b.destroyed {
+        return
+    }
+    b.destroyed = true
+    if !b.blocked_queues().is_empty() {
+        // Unblock queues waiting on unsignaled external fences so teardown cannot hang.
+        b.dev.mark_device_removed(d3d12_resources.DXGI_ERROR_DEVICE_REMOVED)
+    }
+    b.rt.destroy()
+    b.psos.destroy()
+    b.dev.destroy()
+}
+
+// ---- error mapping helpers ---------------------------------------------------------------------
+
+priv fn map_cmd_err(e: d3d12_cmdlist.CmdError) -> BackendError {
+    match e {
+        .NotImplemented { message } | .Unsupported { message } => .Unsupported { reason: message.clone() }
+        other => .Failed { message: other.message() }
+    }
+}
+
+priv fn map_res_err(e: d3d12_resources.D3d12Error) -> BackendError {
+    match e {
+        .NotImplemented { message } | .Unsupported { message } => .Unsupported { reason: message.clone() }
+        other => .Failed { message: other.message() }
+    }
+}
+
+priv fn map_pso_err(e: d3d12_pipeline.PipelineError) -> BackendError {
+    match e {
+        .NotImplemented { message } | .Unsupported { message } => .Unsupported { reason: message.clone() }
+        other => .Failed { message: other.message() }
+    }
+}
+
+priv fn map_pod_err(e: trace_format.PodError) -> BackendError {
+    .Failed { message: e.message() }
+}
+
+priv fn map_bytes_err(e: port_bytes.BytesError, ctx: str) -> BackendError {
+    .Failed { message: "$ctx: ${std.text.show(e)}" }
+}
+
+priv fn mb_u32(data: [u8], off: u64, ctx: str) -> u32 fails { BackendError } {
+    try { port_bytes.read_u32_le(data, off)? } catch { e => fail map_bytes_err(e, ctx) }
+}
+
+priv fn mb_u64(data: [u8], off: u64, ctx: str) -> u64 fails { BackendError } {
+    try { port_bytes.read_u64_le(data, off)? } catch { e => fail map_bytes_err(e, ctx) }
+}
+
+priv fn mb_i32(data: [u8], off: u64, ctx: str) -> i32 fails { BackendError } {
+    try { port_bytes.read_i32_le(data, off)? } catch { e => fail map_bytes_err(e, ctx) }
+}
+
+priv fn mb_f32(data: [u8], off: u64, ctx: str) -> f32 fails { BackendError } {
+    try { port_bytes.read_f32_le(data, off)? } catch { e => fail map_bytes_err(e, ctx) }
+}
+
+// ---- queue / fence synchronization & deadlock detection ----------------------------------------
+
+priv fn MetalBackend.record_fence_signal(mut b: MetalBackend, fence_id: u64, val: u64, producer: Option<u64>) {
+    let slot = b.fence_signals.ensure(fence_id, [])
+    let vals = b.fence_signals.values_view_mut()
+    vals[slot].push((val, producer))
+}
+
+priv fn MetalBackend.record_queue_wait(mut b: MetalBackend, queue_id: u64, fence_id: u64, val: u64) {
+    let slot = b.queue_waits.ensure(queue_id, [])
+    let vals = b.queue_waits.values_view_mut()
+    vals[slot].push((fence_id, val))
+}
+
+priv fn MetalBackend.signal_satisfies(b: MetalBackend, fence_id: u64, want: u64, blocked: Set<u64>) -> bool {
+    let .Some(sigs) = b.fence_signals.get_view(fence_id) else { return false }
+    for i in 0u64..sigs.len() {
+        let entry = sigs[i]
+        if entry.0 >= want {
+            match entry.1 {
+                .None => return true
+                .Some(pq) => {
+                    if !blocked.contains(pq) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn MetalBackend.blocked_queues(b: MetalBackend) -> Vec<u64> {
+    let blocked: Set<u64> = Set.new()
+    let qkeys = b.queue_waits.keys_view()
+    loop {
+        let changed = false
+        for i in 0u64..qkeys.len() {
+            let qid = qkeys[i]
+            if blocked.contains(qid) {
+                continue
+            }
+            if b.queue_waits.get_view(qid) is .Some(waits) {
+                let is_blocked = for j in 0u64..waits.len() {
+                    let w = waits[j]
+                    if !b.signal_satisfies(w.0, w.1, blocked) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if is_blocked {
+                    let _ = blocked.insert(qid)
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    let out: Vec<u64> = []
+    let items = blocked.items_view()
+    for i in 0u64..items.len() {
+        out.push(items[i])
+    }
+    out.sort()
+    out
+}
+
+priv fn MetalBackend.note_cleanup_err(mut b: MetalBackend, ctx: str, msg: str) {
+    if b.cleanup_error.is_none() {
+        b.cleanup_error = .Some("$ctx: $msg")
+    }
+}
+
+priv fn MetalBackend.flush_retired(mut b: MetalBackend) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    while (try b.retired_lists.pop()) is .Ok(cid) {
+        if (try b.rt.destroy_command_list(cid)) is .Err(e) {
+            b.note_cleanup_err("destroy_command_list", e.message())
+        }
+    }
+    while (try b.retired_allocators.pop()) is .Ok(aid) {
+        if (try b.rt.destroy_command_allocator(aid)) is .Err(e) {
+            b.note_cleanup_err("destroy_command_allocator", e.message())
+        }
+    }
+    let keep_res: Vec<d3d12_resources.ResourceId> = []
+    while (try b.retired_resources.pop()) is .Ok(rid) {
+        if b.pinned_resources.contains(rid.to_raw()) {
+            keep_res.push(rid)
+        } else {
+            if (try b.dev.destroy_resource(rid)) is .Err(e) {
+                b.note_cleanup_err("destroy_resource", e.message())
+            }
+        }
+    }
+    b.retired_resources = keep_res
+    while (try b.retired_heaps.pop()) is .Ok(hid) {
+        if (try b.dev.destroy_heap(hid)) is .Err(e) {
+            b.note_cleanup_err("destroy_heap", e.message())
+        }
+    }
+    while (try b.retired_desc_heaps.pop()) is .Ok(dhid) {
+        if (try b.dev.destroy_descriptor_heap(dhid)) is .Err(e) {
+            b.note_cleanup_err("destroy_descriptor_heap", e.message())
+        }
+    }
+    while (try b.retired_fences.pop()) is .Ok(fid) {
+        if (try b.dev.destroy_fence(fid)) is .Err(e) {
+            b.note_cleanup_err("destroy_fence", e.message())
+        }
+    }
+    while (try b.retired_swapchains.pop()) is .Ok(sid) {
+        if (try b.dev.destroy_swapchain(sid)) is .Err(e) {
+            b.note_cleanup_err("destroy_swapchain", e.message())
+        }
+    }
+    while (try b.retired_gfx_psos.pop()) is .Ok(pid) {
+        let _ = b.psos.release_graphics_pso(pid)
+    }
+    while (try b.retired_cs_psos.pop()) is .Ok(pid) {
+        let _ = b.psos.release_compute_pso(pid)
+    }
+    while (try b.retired_root_sigs.pop()) is .Ok(rsid) {
+        let _ = b.psos.release_root_signature(rsid)
+    }
+}
+
+priv fn MetalBackend.drain_unblocked_queues(mut b: MetalBackend) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if b.queue_busy.is_empty() && b.retired_queues.is_empty() {
+        return
+    }
+    let blocked_vec = b.blocked_queues()
+    let blocked: Set<u64> = Set.new()
+    for i in 0u64..blocked_vec.len() {
+        let _ = blocked.insert(blocked_vec[i])
+    }
+    let drainable: Vec<u64> = []
+    let busy_items = b.queue_busy.items_view()
+    for i in 0u64..busy_items.len() {
+        let qid = busy_items[i]
+        if !blocked.contains(qid) {
+            drainable.push(qid)
+        }
+    }
+    for i in 0u64..drainable.len() {
+        let qrec = drainable[i]
+        if b.queues.lookup(qrec) is .Some(qid) {
+            if (try b.rt.queue_wait_idle(b.dev, qid)) is .Err(e) {
+                b.note_cleanup_err("queue_wait_idle", e.message())
+            }
+        }
+        let _ = b.queue_busy.remove(qrec)
+        let _ = b.queue_waits.remove(qrec)
+    }
+    let still_retired: Vec<(u64, d3d12_cmdlist.QueueId)> = []
+    while (try b.retired_queues.pop()) is .Ok(pair) {
+        if blocked.contains(pair.0) {
+            still_retired.push(pair)
+        } else {
+            if (try b.rt.queue_wait_idle(b.dev, pair.1)) is .Err(e) {
+                b.note_cleanup_err("queue_wait_idle", e.message())
+            }
+            if (try b.rt.destroy_command_queue(pair.1)) is .Err(e) {
+                b.note_cleanup_err("destroy_command_queue", e.message())
+            }
+            let _ = b.queue_busy.remove(pair.0)
+            let _ = b.queue_waits.remove(pair.0)
+        }
+    }
+    b.retired_queues = still_retired
+    let _ = b.rt.reap_completed()
+    if b.queue_busy.is_empty() && b.retired_queues.is_empty() && blocked_vec.is_empty() {
+        b.submitted_since_drain = false
+        b.flush_retired()
+    }
+}
+
+priv fn MetalBackend.wait_all_idle_checked(mut b: MetalBackend) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let blocked = b.blocked_queues()
+    if !blocked.is_empty() {
+        let list_str: str = ""
+        for i in 0u64..blocked.len() {
+            if i > 0u64 { list_str.push(", ") }
+            list_str.push(fmt_hex(blocked[i]))
+        }
+        fail .Failed { message: "queue(s) [$list_str] remain blocked on unsignaled fence waits" }
+    }
+    b.drain_unblocked_queues()
+    if b.cleanup_error is .Some(msg) {
+        let out = msg.clone()
+        b.cleanup_error = .None
+        fail .Failed { message: out }
+    }
+}
+
+// ---- GPU VA & descriptor handle translation ----------------------------------------------------
+
+priv fn MetalBackend.register_va(mut b: MetalBackend, rec_id: u64, rec_va: u64, size: u64, live_va: u64) {
+    if rec_va != 0u64 && live_va != 0u64 && size > 0u64 {
+        b.va_entries.push(VaEntry { rec_id, rec_base: rec_va, size, live_base: live_va })
+    }
+}
+
+priv fn MetalBackend.unregister_va(mut b: MetalBackend, rec_id: u64) {
+    let i: u64 = 0u64
+    while i < b.va_entries.len() {
+        if b.va_entries[i].rec_id == rec_id {
+            if (try b.va_entries.swap_remove(i)) is .Err(_) {
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Strictly relocate a recorded GPU VA to its live Metal buffer address.
+/// Never passes an unknown foreign capture VA through to Metal.
+priv fn MetalBackend.translate_va(b: MetalBackend, rec_va: u64) -> u64 fails { BackendError } {
+    if rec_va == 0u64 {
+        return 0u64
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..b.va_entries.len() {
+        let e = b.va_entries[i]
+        if rec_va >= e.rec_base {
+            let off = rec_va - e.rec_base
+            if off < e.size {
+                let live = try { port_bytes.checked_add_u64(e.live_base, off)? } catch {
+                    _ => fail .Failed { message: "GPU VA relocation overflow for ${fmt_hex(rec_va)}" }
+                }
+                if found.is_some() {
+                    fail .Failed { message: "ambiguous recorded GPU VA ${fmt_hex(rec_va)}" }
+                }
+                found = .Some(live)
+            }
+        }
+    }
+    let .Some(addr) = found else {
+        fail .Failed { message: "unknown recorded GPU VA ${fmt_hex(rec_va)}" }
+    }
+    addr
+}
+
+priv fn MetalBackend.find_cpu_slot(b: MetalBackend, rec_cpu: u64) -> Option<(d3d12_resources.DescHeapId, u32)> {
+    if rec_cpu == 0u64 {
+        return .None
+    }
+    let found: Option<(d3d12_resources.DescHeapId, u32)> = .None
+    let vals = b.desc_heaps.values_view()
+    for i in 0u64..vals.len() {
+        let h = vals[i]
+        if h.rec_cpu_start == 0u64 || rec_cpu < h.rec_cpu_start || h.rec_stride == 0u64 {
+            continue
+        }
+        let delta = rec_cpu - h.rec_cpu_start
+        if delta % h.rec_stride != 0u64 {
+            continue
+        }
+        let idx = delta / h.rec_stride
+        if idx < h.count.to_u64() {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some((h.id, idx.to_u32()))
+        }
+    }
+    found
+}
+
+priv fn MetalBackend.translate_cpu_handle(
+    b: MetalBackend,
+    rec_cpu: u64,
+) -> d3d12_resources.CpuDescriptorHandle fails { BackendError } {
+    if rec_cpu == 0u64 {
+        return d3d12_resources.CpuDescriptorHandle.null()
+    }
+    let .Some((hid, idx)) = b.find_cpu_slot(rec_cpu) else {
+        fail .Failed { message: "unknown or ambiguous CPU descriptor handle ${fmt_hex(rec_cpu)}" }
+    }
+    try { b.dev.get_desc_heap(hid)?.cpu_handle(idx)? } catch { e => fail map_res_err(e) }
+}
+
+priv fn MetalBackend.translate_gpu_handle(
+    b: MetalBackend,
+    rec_gpu: u64,
+) -> d3d12_resources.GpuDescriptorHandle fails { BackendError } {
+    if rec_gpu == 0u64 {
+        return d3d12_resources.GpuDescriptorHandle.null()
+    }
+    let found: Option<(d3d12_resources.DescHeapId, u32)> = .None
+    let vals = b.desc_heaps.values_view()
+    for i in 0u64..vals.len() {
+        let h = vals[i]
+        if !h.shader_visible || h.rec_gpu_start == 0u64 || rec_gpu < h.rec_gpu_start || h.rec_stride == 0u64 {
+            continue
+        }
+        let delta = rec_gpu - h.rec_gpu_start
+        if delta % h.rec_stride != 0u64 {
+            continue
+        }
+        let idx = delta / h.rec_stride
+        if idx < h.count.to_u64() {
+            if found.is_some() {
+                fail .Failed { message: "ambiguous GPU descriptor handle ${fmt_hex(rec_gpu)}" }
+            }
+            found = .Some((h.id, idx.to_u32()))
+        }
+    }
+    let .Some((hid, idx)) = found else {
+        fail .Failed { message: "unknown GPU descriptor handle ${fmt_hex(rec_gpu)}" }
+    }
+    try { b.dev.get_desc_heap(hid)?.gpu_handle(idx)? } catch { e => fail map_res_err(e) }
+}
+
+// ---- object lookup helpers ---------------------------------------------------------------------
+
+priv fn MetalBackend.get_list_id(b: MetalBackend, rec_id: u64) -> d3d12_cmdlist.CmdListId fails { BackendError } {
+    if b.unsupported_ids.contains(rec_id) {
+        fail .Unsupported { reason: "command list ${fmt_hex(rec_id)} was created with an unsupported type" }
+    }
+    let .Some(m) = b.lists.lookup(rec_id) else {
+        fail .Failed { message: "unknown command list ${fmt_hex(rec_id)}" }
+    }
+    m.id
+}
+
+priv fn MetalBackend.get_resource_id(b: MetalBackend, rec_id: u64, what: str) -> d3d12_resources.ResourceId fails { BackendError } {
+    if b.unsupported_ids.contains(rec_id) {
+        fail .Unsupported { reason: "$what ${fmt_hex(rec_id)} is an unsupported resource" }
+    }
+    let .Some(rid) = b.resources.lookup(rec_id) else {
+        fail .Failed { message: "unknown $what resource ${fmt_hex(rec_id)}" }
+    }
+    rid
+}
+
+priv fn MetalBackend.resolve_pso_id(b: MetalBackend, rec_id: u64) -> d3d12_cmdlist.PsoId fails { BackendError } {
+    if rec_id == 0u64 {
+        return .None
+    }
+    if b.unsupported_ids.contains(rec_id) {
+        fail .Unsupported { reason: "pipeline state ${fmt_hex(rec_id)} is unsupported on Metal 4" }
+    }
+    if b.gfx_psos.lookup(rec_id) is .Some(gid) {
+        return .Graphics(gid)
+    }
+    if b.cs_psos.lookup(rec_id) is .Some(cid) {
+        return .Compute(cid)
+    }
+    fail .Failed { message: "unknown pipeline state ${fmt_hex(rec_id)}" }
+}
+
+priv fn MetalBackend.pin_resource(mut b: MetalBackend, rid: d3d12_resources.ResourceId) {
+    if b.capture.enabled && !rid.is_null() {
+        let _ = b.pinned_resources.insert(rid.to_raw())
+    }
+}
+
+priv fn bump_alloc_unsubmitted(mut m: Map<u64, u64>, alloc_rec: u64, delta: i64) {
+    if alloc_rec == 0u64 { return }
+    let cur = m.lookup(alloc_rec) ?? 0u64
+    let next = if delta >= 0 {
+        cur + delta.to_u64()
+    } else {
+        std.u64.saturating_sub(cur, (-delta).to_u64())
+    }
+    if next == 0u64 {
+        let _ = m.remove(alloc_rec)
+    } else {
+        m.insert(alloc_rec, next)
+    }
+}
+
+// ---- POD conversions (trace_format -> d3d12_types / d3d12_pipeline / d3d12_resources) ----------
+
+priv fn convert_resource_desc(d: trace_format.ResourceDesc) -> d3d12_types.ResourceDesc {
+    d3d12_types.ResourceDesc {
+        dimension: d.dimension
+        alignment: d.alignment
+        width: d.width
+        height: d.height
+        depth_or_array_size: d.depth_or_array_size
+        mip_levels: d.mip_levels
+        format: d.format
+        sample_count: d.sample_count
+        sample_quality: d.sample_quality
+        layout: d.layout
+        flags: d.flags
+    }
+}
+
+priv fn decode_heap_props(blob: [u8]) -> d3d12_types.HeapProperties fails { BackendError } {
+    if blob.len() >= d3d12_types.HEAP_PROPERTIES_SIZE {
+        return d3d12_types.HeapProperties {
+            heap_type: mb_u32(blob, 0, "HeapProperties")?
+            cpu_page_property: mb_u32(blob, 4, "HeapProperties")?
+            memory_pool_preference: mb_u32(blob, 8, "HeapProperties")?
+            creation_node_mask: mb_u32(blob, 12, "HeapProperties")?
+            visible_node_mask: mb_u32(blob, 16, "HeapProperties")?
+        }
+    }
+    if blob.len() >= 4u64 {
+        return d3d12_types.HeapProperties {
+            heap_type: mb_u32(blob, 0, "HeapProperties")?
+            cpu_page_property: 0u32
+            memory_pool_preference: 0u32
+            creation_node_mask: 0u32
+            visible_node_mask: 0u32
+        }
+    }
+    fail .Failed { message: "D3D12_HEAP_PROPERTIES too short (${blob.len()} bytes)" }
+}
+
+priv fn decode_heap_desc(blob: [u8]) -> d3d12_types.HeapDesc fails { BackendError } {
+    if blob.len() < d3d12_types.HEAP_DESC_SIZE {
+        fail .Failed { message: "D3D12_HEAP_DESC too short (${blob.len()} bytes, need ${d3d12_types.HEAP_DESC_SIZE})" }
+    }
+    d3d12_types.HeapDesc {
+        size_in_bytes: mb_u64(blob, 0, "HeapDesc")?
+        properties: d3d12_types.HeapProperties {
+            heap_type: mb_u32(blob, 8, "HeapDesc")?
+            cpu_page_property: mb_u32(blob, 12, "HeapDesc")?
+            memory_pool_preference: mb_u32(blob, 16, "HeapDesc")?
+            creation_node_mask: mb_u32(blob, 20, "HeapDesc")?
+            visible_node_mask: mb_u32(blob, 24, "HeapDesc")?
+        }
+        alignment: mb_u64(blob, 32, "HeapDesc")?
+        flags: mb_u32(blob, 40, "HeapDesc")?
+    }
+}
+
+priv fn decode_clear_value(opt: Option<[u8]>) -> Option<d3d12_types.ClearValue> fails { BackendError } {
+    let .Some(b) = opt else { return .None }
+    if b.len() < d3d12_types.CLEAR_VALUE_SIZE {
+        fail .Failed { message: "D3D12_CLEAR_VALUE too short (${b.len()} bytes)" }
+    }
+    .Some(d3d12_types.ClearValue {
+        format: mb_u32(b, 0, "ClearValue")?
+        color: [
+            mb_f32(b, 4, "ClearValue")?,
+            mb_f32(b, 8, "ClearValue")?,
+            mb_f32(b, 12, "ClearValue")?,
+            mb_f32(b, 16, "ClearValue")?,
+        ]
+    })
+}
+
+priv fn decode_queue_desc(blob: [u8]) -> d3d12_types.CommandQueueDesc fails { BackendError } {
+    if blob.len() >= d3d12_types.COMMAND_QUEUE_DESC_SIZE {
+        return d3d12_types.CommandQueueDesc {
+            list_type: mb_u32(blob, 0, "CommandQueueDesc")?
+            priority: mb_i32(blob, 4, "CommandQueueDesc")?
+            flags: mb_u32(blob, 8, "CommandQueueDesc")?
+            node_mask: mb_u32(blob, 12, "CommandQueueDesc")?
+        }
+    }
+    if blob.len() >= 4u64 {
+        return d3d12_types.CommandQueueDesc {
+            list_type: mb_u32(blob, 0, "CommandQueueDesc")?
+        }
+    }
+    fail .Failed { message: "D3D12_COMMAND_QUEUE_DESC too short (${blob.len()} bytes)" }
+}
+
+priv fn decode_rects(blob: [u8], ctx: str) -> Vec<d3d12_types.Rect> fails { BackendError } {
+    if blob.is_empty() {
+        return []
+    }
+    let parsed = try { trace_format.read_pod_array<trace_format.Rect>(blob)? } catch {
+        e => fail .Failed { message: "$ctx: ${e.message()}" }
+    }
+    let out: Vec<d3d12_types.Rect> = Vec.with_capacity(parsed.len())
+    for i in 0u64..parsed.len() {
+        let r = parsed[i]
+        out.push(d3d12_types.Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
+    }
+    out
+}
+
+priv fn decode_u32_words6(blob: [u8], ctx: str) -> [u32; 6] fails { BackendError } {
+    if blob.len() < 24u64 {
+        fail .Failed { message: "$ctx too short (${blob.len()} bytes, need 24)" }
+    }
+    [
+        mb_u32(blob, 0, ctx)?,
+        mb_u32(blob, 4, ctx)?,
+        mb_u32(blob, 8, ctx)?,
+        mb_u32(blob, 12, ctx)?,
+        mb_u32(blob, 16, ctx)?,
+        mb_u32(blob, 20, ctx)?,
+    ]
+}
+
+priv fn decode_sampler_desc(blob: [u8]) -> d3d12_resources.SamplerDesc fails { BackendError } {
+    if blob.len() < 52u64 {
+        fail .Failed { message: "D3D12_SAMPLER_DESC too short (${blob.len()} bytes, need 52)" }
+    }
+    d3d12_resources.SamplerDesc {
+        filter: mb_u32(blob, 0, "SamplerDesc")?
+        address_u: mb_u32(blob, 4, "SamplerDesc")?
+        address_v: mb_u32(blob, 8, "SamplerDesc")?
+        address_w: mb_u32(blob, 12, "SamplerDesc")?
+        mip_lod_bias: mb_f32(blob, 16, "SamplerDesc")?
+        max_anisotropy: mb_u32(blob, 20, "SamplerDesc")?
+        comparison_func: mb_u32(blob, 24, "SamplerDesc")?
+        border_color: [
+            mb_f32(blob, 28, "SamplerDesc")?,
+            mb_f32(blob, 32, "SamplerDesc")?,
+            mb_f32(blob, 36, "SamplerDesc")?,
+            mb_f32(blob, 40, "SamplerDesc")?,
+        ]
+        min_lod: mb_f32(blob, 44, "SamplerDesc")?
+        max_lod: mb_f32(blob, 48, "SamplerDesc")?
+    }
+}
+
+priv fn convert_blend_desc(blob: [u8]) -> d3d12_pipeline.BlendDesc fails { BackendError } {
+    if blob.is_empty() {
+        return d3d12_pipeline.BlendDesc.default()
+    }
+    let src = try { trace_format.read_pod<trace_format.BlendDesc>(blob)? } catch { e => fail map_pod_err(e) }
+    let out = d3d12_pipeline.BlendDesc {
+        alpha_to_coverage_enable: src.alpha_to_coverage_enable
+        independent_blend_enable: src.independent_blend_enable
+        render_target: [d3d12_pipeline.RenderTargetBlendDesc.default(); 8]
+    }
+    for i in 0u64..8u64 {
+        let rt = src.render_target[i]
+        out.render_target[i] = d3d12_pipeline.RenderTargetBlendDesc {
+            blend_enable: rt.blend_enable
+            logic_op_enable: rt.logic_op_enable
+            src_blend: rt.src_blend
+            dest_blend: rt.dest_blend
+            blend_op: rt.blend_op
+            src_blend_alpha: rt.src_blend_alpha
+            dest_blend_alpha: rt.dest_blend_alpha
+            blend_op_alpha: rt.blend_op_alpha
+            logic_op: rt.logic_op
+            render_target_write_mask: rt.render_target_write_mask
+        }
+    }
+    out
+}
+
+priv fn convert_raster_state(blob: [u8], version: u8, alpha_to_cov: bool) -> d3d12_pipeline.RasterState fails { BackendError } {
+    if blob.is_empty() {
+        let def = d3d12_pipeline.RasterizerDesc.default()
+        return try { d3d12_pipeline.translate_raster_state(def, alpha_to_cov)? } catch { e => fail map_pso_err(e) }
+    }
+    match version {
+        0u8 => {
+            let r = try { trace_format.read_pod<trace_format.RasterizerDesc>(blob)? } catch { e => fail map_pod_err(e) }
+            let pr = d3d12_pipeline.RasterizerDesc {
+                fill_mode: r.fill_mode
+                cull_mode: r.cull_mode
+                front_counter_clockwise: r.front_counter_clockwise
+                depth_bias: r.depth_bias
+                depth_bias_clamp: r.depth_bias_clamp
+                slope_scaled_depth_bias: r.slope_scaled_depth_bias
+                depth_clip_enable: r.depth_clip_enable
+                multisample_enable: r.multisample_enable
+                antialiased_line_enable: r.antialiased_line_enable
+                forced_sample_count: r.forced_sample_count
+                conservative_raster: r.conservative_raster
+            }
+            try { d3d12_pipeline.translate_raster_state(pr, alpha_to_cov)? } catch { e => fail map_pso_err(e) }
+        }
+        1u8 => {
+            let r = try { trace_format.read_pod<trace_format.RasterizerDesc1>(blob)? } catch { e => fail map_pod_err(e) }
+            let pr = d3d12_pipeline.RasterizerDesc1 {
+                fill_mode: r.fill_mode
+                cull_mode: r.cull_mode
+                front_counter_clockwise: r.front_counter_clockwise
+                depth_bias: r.depth_bias
+                depth_bias_clamp: r.depth_bias_clamp
+                slope_scaled_depth_bias: r.slope_scaled_depth_bias
+                depth_clip_enable: r.depth_clip_enable
+                multisample_enable: r.multisample_enable
+                antialiased_line_enable: r.antialiased_line_enable
+                forced_sample_count: r.forced_sample_count
+                conservative_raster: r.conservative_raster
+            }
+            try { d3d12_pipeline.translate_raster_state1(pr, alpha_to_cov)? } catch { e => fail map_pso_err(e) }
+        }
+        2u8 => {
+            let r = try { trace_format.read_pod<trace_format.RasterizerDesc2>(blob)? } catch { e => fail map_pod_err(e) }
+            let pr = d3d12_pipeline.RasterizerDesc2 {
+                fill_mode: r.fill_mode
+                cull_mode: r.cull_mode
+                front_counter_clockwise: r.front_counter_clockwise
+                depth_bias: r.depth_bias
+                depth_bias_clamp: r.depth_bias_clamp
+                slope_scaled_depth_bias: r.slope_scaled_depth_bias
+                depth_clip_enable: r.depth_clip_enable
+                line_rasterization_mode: r.line_rasterization_mode
+                forced_sample_count: r.forced_sample_count
+                conservative_raster: r.conservative_raster
+            }
+            try { d3d12_pipeline.translate_raster_state2(pr, alpha_to_cov)? } catch { e => fail map_pso_err(e) }
+        }
+        _ => fail .Failed { message: "unknown rasterizer desc version $version" }
+    }
+}
+
+priv fn convert_ds_op(o: trace_format.DepthStencilOpDesc) -> d3d12_pipeline.DepthStencilOpDesc {
+    d3d12_pipeline.DepthStencilOpDesc {
+        stencil_fail_op: o.stencil_fail_op
+        stencil_depth_fail_op: o.stencil_depth_fail_op
+        stencil_pass_op: o.stencil_pass_op
+        stencil_func: o.stencil_func
+    }
+}
+
+priv fn convert_ds_op1(o: trace_format.DepthStencilOpDesc1) -> d3d12_pipeline.DepthStencilOpDesc1 {
+    d3d12_pipeline.DepthStencilOpDesc1 {
+        stencil_fail_op: o.stencil_fail_op
+        stencil_depth_fail_op: o.stencil_depth_fail_op
+        stencil_pass_op: o.stencil_pass_op
+        stencil_func: o.stencil_func
+        stencil_read_mask: o.stencil_read_mask
+        stencil_write_mask: o.stencil_write_mask
+    }
+}
+
+priv fn convert_depth_stencil(blob: [u8], version: u8, dsv_format: u32) -> port_metal4.DepthStencilDesc fails { BackendError } {
+    if dsv_format == 0u32 && blob.is_empty() {
+        return d3d12_pipeline.depth_stencil_disabled()
+    }
+    if blob.is_empty() {
+        let def = d3d12_pipeline.D3dDepthStencilDesc.default()
+        return try { d3d12_pipeline.translate_depth_stencil(def)? } catch { e => fail map_pso_err(e) }
+    }
+    match version {
+        0u8 => {
+            let d = try { trace_format.read_pod<trace_format.DepthStencilDesc>(blob)? } catch { e => fail map_pod_err(e) }
+            let pd = d3d12_pipeline.D3dDepthStencilDesc {
+                depth_enable: d.depth_enable
+                depth_write_mask: d.depth_write_mask
+                depth_func: d.depth_func
+                stencil_enable: d.stencil_enable
+                stencil_read_mask: d.stencil_read_mask
+                stencil_write_mask: d.stencil_write_mask
+                front_face: convert_ds_op(d.front_face)
+                back_face: convert_ds_op(d.back_face)
+            }
+            try { d3d12_pipeline.translate_depth_stencil(pd)? } catch { e => fail map_pso_err(e) }
+        }
+        1u8 => {
+            let d = try { trace_format.read_pod<trace_format.DepthStencilDesc1>(blob)? } catch { e => fail map_pod_err(e) }
+            let pd = d3d12_pipeline.D3dDepthStencilDesc1 {
+                depth_enable: d.depth_enable
+                depth_write_mask: d.depth_write_mask
+                depth_func: d.depth_func
+                stencil_enable: d.stencil_enable
+                stencil_read_mask: d.stencil_read_mask
+                stencil_write_mask: d.stencil_write_mask
+                front_face: convert_ds_op(d.front_face)
+                back_face: convert_ds_op(d.back_face)
+                depth_bounds_test_enable: d.depth_bounds_test_enable
+            }
+            try { d3d12_pipeline.translate_depth_stencil1(pd)? } catch { e => fail map_pso_err(e) }
+        }
+        2u8 => {
+            let d = try { trace_format.read_pod<trace_format.DepthStencilDesc2>(blob)? } catch { e => fail map_pod_err(e) }
+            let pd = d3d12_pipeline.D3dDepthStencilDesc2 {
+                depth_enable: d.depth_enable
+                depth_write_mask: d.depth_write_mask
+                depth_func: d.depth_func
+                stencil_enable: d.stencil_enable
+                front_face: convert_ds_op1(d.front_face)
+                back_face: convert_ds_op1(d.back_face)
+                depth_bounds_test_enable: d.depth_bounds_test_enable
+            }
+            try { d3d12_pipeline.translate_depth_stencil2(pd)? } catch { e => fail map_pso_err(e) }
+        }
+        _ => fail .Failed { message: "unknown depth-stencil desc version $version" }
+    }
+}
+
+priv fn decode_input_elements(blob: [u8]) -> Vec<shader_types.InputElement> fails { BackendError } {
+    if blob.is_empty() {
+        return []
+    }
+    let els = try { trace_format.decode_input_layout(blob)? } catch {
+        e => fail .Failed { message: "input layout: ${e.message()}" }
+    }
+    let out: Vec<shader_types.InputElement> = Vec.with_capacity(els.len())
+    for i in 0u64..els.len() {
+        let e = els[i]
+        out.push(shader_types.InputElement {
+            semantic_name: e.semantic_name.clone()
+            semantic_index: e.semantic_index
+            format: e.format
+            input_slot: e.input_slot
+            aligned_byte_offset: e.aligned_byte_offset
+            input_slot_class: e.input_slot_class
+            instance_data_step_rate: e.instance_data_step_rate
+        })
+    }
+    out
+}
+
+priv fn MetalBackend.resolve_pso_root_sig(
+    b: MetalBackend,
+    rs_id: u64,
+    primary_shader: [u8],
+    secondary_shader: [u8],
+) -> Option<dxbc_core.RootSignatureDesc> fails { BackendError } {
+    if rs_id != 0u64 {
+        if b.unsupported_ids.contains(rs_id) {
+            fail .Unsupported { reason: "root signature ${fmt_hex(rs_id)} is unsupported" }
+        }
+        let .Some(desc) = b.root_sig_descs.get_view(rs_id) else {
+            fail .Failed { message: "unknown root signature ${fmt_hex(rs_id)}" }
+        }
+        return .Some(desc.to_owned())
+    }
+    if !primary_shader.is_empty() {
+        if (try dxbc_core.RootSignatureDesc.from_dxil(primary_shader)) is .Ok(.Some(d)) {
+            return .Some(d)
+        }
+    }
+    if !secondary_shader.is_empty() {
+        if (try dxbc_core.RootSignatureDesc.from_dxil(secondary_shader)) is .Ok(.Some(d)) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+priv fn prepare_dxil_source(
+    blob: [u8],
+    rs_opt: Option<dxbc_core.RootSignatureDesc>,
+    opts: shader_types.CompileOptions,
+    stage_name: str,
+) -> (d3d12_pipeline.ShaderSource, native_dxil.Translation) fails { BackendError } {
+    let req = native_dxil.CompileRequest.default_for(blob)
+    req.options = opts.clone()
+    if rs_opt is .Some(rs) {
+        req.root_signature = .Some(rs.clone())
+        req.synthesize_root_signature = false
+    }
+    let tr = try { native_dxil.translate(req)? } catch {
+        native_dxil.Error.Unsupported(msg) => fail .Unsupported { reason: "$stage_name DXIL: $msg" }
+        native_dxil.Error.Invalid(msg) => fail .Failed { message: "$stage_name DXIL: $msg" }
+    }
+    if tr.reflection.needs_function_constants {
+        fail .Unsupported { reason: "$stage_name DXIL requires Metal function constants (not wired in d3d12-pipeline)" }
+    }
+    let src = d3d12_pipeline.ShaderSource.Msl { source: tr.msl.clone(), entry: tr.entry_name.clone() }
+    (src, tr)
+}
+
+priv fn MetalBackend.decode_copy_loc(
+    b: MetalBackend,
+    blob: [u8],
+    what: str,
+) -> d3d12_cmdlist.TextureCopyLocation fails { BackendError } {
+    if blob.len() < 48u64 {
+        fail .Failed { message: "CopyTextureRegion $what too short (${blob.len()} bytes, need 48)" }
+    }
+    let res_rec = mb_u64(blob, 0, what)?
+    let loc_type = mb_u32(blob, 8, what)?
+    let rid = b.get_resource_id(res_rec, "CopyTextureRegion $what")?
+    if loc_type == 0u32 {
+        let sub = mb_u32(blob, 16, what)?
+        return d3d12_cmdlist.TextureCopyLocation.subresource(rid, sub)
+    }
+    if loc_type == 1u32 {
+        let fp = d3d12_types.PlacedFootprint {
+            offset: mb_u64(blob, 16, what)?
+            format: mb_u32(blob, 24, what)?
+            width: mb_u32(blob, 28, what)?
+            height: mb_u32(blob, 32, what)?
+            depth: mb_u32(blob, 36, what)?
+            row_pitch: mb_u32(blob, 40, what)?
+            pad: mb_u32(blob, 44, what)?
+        }
+        return d3d12_cmdlist.TextureCopyLocation.footprint(rid, fp)
+    }
+    fail .Failed { message: "CopyTextureRegion $what has unknown D3D12_TEXTURE_COPY_TYPE $loc_type" }
+}
+
+priv fn decode_src_box(opt: Option<[u8]>) -> Option<d3d12_resources.SubresourceBox> fails { BackendError } {
+    let .Some(b) = opt else { return .None }
+    if b.len() < 24u64 {
+        fail .Failed { message: "D3D12_BOX too short (${b.len()} bytes, need 24)" }
+    }
+    .Some(d3d12_resources.SubresourceBox {
+        left: mb_u32(b, 0, "D3D12_BOX")?
+        top: mb_u32(b, 4, "D3D12_BOX")?
+        front: mb_u32(b, 8, "D3D12_BOX")?
+        right: mb_u32(b, 12, "D3D12_BOX")?
+        bottom: mb_u32(b, 16, "D3D12_BOX")?
+        back: mb_u32(b, 20, "D3D12_BOX")?
+    })
+}
+
+priv fn MetalBackend.copy_descriptors_ranges(
+    mut b: MetalBackend,
+    dest_ranges: trace_format.U64s,
+    src_ranges: trace_format.U64s,
+    heap_type: u32,
+) needs { port_metal4.Metal4Ffi } fails { BackendError } {
+    if (dest_ranges.len() & 1u64) != 0u64 || (src_ranges.len() & 1u64) != 0u64 {
+        fail .Failed { message: "CopyDescriptors range array must contain (start, count) pairs" }
+    }
+    let dn = dest_ranges.len() >> 1
+    let sn = src_ranges.len() >> 1
+    let d_total: u64 = 0u64
+    let s_total: u64 = 0u64
+    for i in 0u64..dn {
+        d_total = try { port_bytes.checked_add_u64(d_total, dest_ranges.get(i * 2u64 + 1u64) ?? 0u64)? } catch {
+            e => fail map_bytes_err(e, "CopyDescriptors dest total")
+        }
+    }
+    for i in 0u64..sn {
+        s_total = try { port_bytes.checked_add_u64(s_total, src_ranges.get(i * 2u64 + 1u64) ?? 0u64)? } catch {
+            e => fail map_bytes_err(e, "CopyDescriptors src total")
+        }
+    }
+    if d_total != s_total {
+        fail .Failed { message: "CopyDescriptors dest count $d_total != src count $s_total" }
+    }
+    if d_total == 0u64 {
+        return
+    }
+    let di: u64 = 0u64
+    let si: u64 = 0u64
+    let d_rem: u64 = 0u64
+    let s_rem: u64 = 0u64
+    let d_heap = d3d12_resources.DescHeapId.null()
+    let s_heap = d3d12_resources.DescHeapId.null()
+    let d_slot: u32 = 0u32
+    let s_slot: u32 = 0u32
+    let copied: u64 = 0u64
+    while copied < d_total {
+        while d_rem == 0u64 {
+            let start_rec = dest_ranges.get(di * 2u64) ?? 0u64
+            let cnt = dest_ranges.get(di * 2u64 + 1u64) ?? 0u64
+            di += 1u64
+            if cnt == 0u64 { continue }
+            let .Some((hid, idx)) = b.find_cpu_slot(start_rec) else {
+                fail .Failed { message: "CopyDescriptors unknown dest handle ${fmt_hex(start_rec)}" }
+            }
+            d_heap = hid
+            d_slot = idx
+            d_rem = cnt
+        }
+        while s_rem == 0u64 {
+            let start_rec = src_ranges.get(si * 2u64) ?? 0u64
+            let cnt = src_ranges.get(si * 2u64 + 1u64) ?? 0u64
+            si += 1u64
+            if cnt == 0u64 { continue }
+            let .Some((hid, idx)) = b.find_cpu_slot(start_rec) else {
+                fail .Failed { message: "CopyDescriptors unknown src handle ${fmt_hex(start_rec)}" }
+            }
+            s_heap = hid
+            s_slot = idx
+            s_rem = cnt
+        }
+        let chunk = std.num.min(d_rem, s_rem)
+        let chunk_u32 = if chunk > std.u32.MAX.to_u64() {
+            fail .Failed { message: "CopyDescriptors chunk $chunk exceeds u32 max" }
+        } else {
+            chunk.to_u32()
+        }
+        let live_dst = try { b.dev.get_desc_heap(d_heap)?.cpu_handle(d_slot)? } catch { e => fail map_res_err(e) }
+        let live_src = try { b.dev.get_desc_heap(s_heap)?.cpu_handle(s_slot)? } catch { e => fail map_res_err(e) }
+        try { b.dev.copy_descriptors_simple(chunk_u32, live_dst, live_src, heap_type)? } catch {
+            e => fail map_res_err(e)
+        }
+        d_slot += chunk_u32
+        s_slot += chunk_u32
+        d_rem -= chunk
+        s_rem -= chunk
+        copied += chunk
+    }
+}
+
+// ---- GPU readback for --golden / --write-golden & tests ----------------------------------------
+
+/// Read back a live resource (buffer or 2D texture subresource 0) by its
+/// recorded trace ID after waiting for all unblocked GPU queues to finish.
+priv fn readback_recorded_resource(
+    mut b: MetalBackend,
+    rec_id: u64,
+) -> CapturedOutput needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let rid = b.get_resource_id(rec_id, "readback")?
+    b.readback_live_resource(rec_id, rid)?
+}
+
+priv fn MetalBackend.readback_live_resource(
+    mut b: MetalBackend,
+    rec_id: u64,
+    rid: d3d12_resources.ResourceId,
+) -> CapturedOutput needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    b.wait_all_idle_checked()?
+    let (desc, cpu_ok) = try {
+        let r = b.dev.get_resource(rid)?
+        (r.desc(), r.is_cpu_accessible())
+    } catch {
+        e => fail map_res_err(e)
+    }
+
+    if desc.is_buffer() {
+        let n = desc.width
+        if n == 0u64 {
+            return .Buffer { resource_id: rec_id, bytes: [] }
+        }
+        if cpu_ok {
+            let out = Vec.with_capacity_u8(n)
+            out.resize_u8(n, 0u8)
+            try { b.dev.read_buffer(rid, 0u64, mut out)? } catch { e => fail map_res_err(e) }
+            return .Buffer { resource_id: rec_id, bytes: out }
+        }
+        let raw = b.copy_buffer_to_readback(rid, n)?
+        return .Buffer { resource_id: rec_id, bytes: raw }
+    }
+
+    if desc.dimension == d3d12_types.DIM_TEXTURE2D {
+        let w = if desc.width > std.u32.MAX.to_u64() {
+            fail .Failed { message: "readback texture width exceeds u32 max" }
+        } else {
+            desc.width.to_u32()
+        }
+        let h = desc.height
+        if w == 0u32 || h == 0u32 {
+            fail .Failed { message: "readback texture has empty dimensions ${w}x${h}" }
+        }
+        let (layouts, total_bytes) = try {
+            d3d12_resources.get_copyable_footprints(desc, 0u32, 1u32, 0u64)?
+        } catch {
+            e => fail map_res_err(e)
+        }
+        let fp = layouts[0].footprint
+        let raw = b.copy_texture_to_readback(rid, fp, total_bytes)?
+        let rgba = try { convert_to_rgba8(desc.format, raw.view_of(), w, h, fp.row_pitch)? } catch {
+            GoldenError.Unsupported { message } => fail .Unsupported { reason: message }
+            other => fail .Failed { message: other.message() }
+        }
+        return .Image(FrameImage { width: w, height: h, channels: 4u8, dxgi_format: desc.format, rgba })
+    }
+
+    fail .Unsupported { reason: "golden readback only supports buffers and 2D textures (dimension=${desc.dimension})" }
+}
+
+priv fn MetalBackend.acquire_readback_queue(
+    mut b: MetalBackend,
+) -> (d3d12_cmdlist.QueueId, d3d12_cmdlist.CommandListType, bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    if b.primary_queue is .Some(qrec) {
+        if b.queues.lookup(qrec) is .Some(qid) {
+            let qt = b.queue_types.lookup(qrec) ?? .Direct
+            return (qid, qt, false)
+        }
+    }
+    let keys = b.queues.keys_view()
+    for i in 0u64..keys.len() {
+        let qrec = keys[i]
+        if b.queues.lookup(qrec) is .Some(qid) {
+            let qt = b.queue_types.lookup(qrec) ?? .Direct
+            return (qid, qt, false)
+        }
+    }
+    let tmp_q = try {
+        b.rt.create_command_queue(b.dev, d3d12_types.CommandQueueDesc { list_type: 0u32 }, "replay-readback-q")?
+    } catch {
+        e => fail map_cmd_err(e)
+    }
+    (tmp_q, .Direct, true)
+}
+
+priv fn MetalBackend.cleanup_readback(
+    mut b: MetalBackend,
+    cl: Option<d3d12_cmdlist.CmdListId>,
+    alloc: Option<d3d12_cmdlist.AllocatorId>,
+    q: Option<d3d12_cmdlist.QueueId>,
+    rb: d3d12_resources.ResourceId,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if cl is .Some(cid) {
+        if (try b.rt.destroy_command_list(cid)) is .Err(e) {
+            b.note_cleanup_err("readback destroy_command_list", e.message())
+        }
+    }
+    if alloc is .Some(aid) {
+        if (try b.rt.destroy_command_allocator(aid)) is .Err(e) {
+            b.note_cleanup_err("readback destroy_command_allocator", e.message())
+        }
+    }
+    if q is .Some(qid) {
+        if (try b.rt.destroy_command_queue(qid)) is .Err(e) {
+            b.note_cleanup_err("readback destroy_command_queue", e.message())
+        }
+    }
+    if (try b.dev.destroy_resource(rb)) is .Err(e) {
+        b.note_cleanup_err("readback destroy_resource", e.message())
+    }
+}
+
+priv fn MetalBackend.copy_buffer_to_readback(
+    mut b: MetalBackend,
+    src_id: d3d12_resources.ResourceId,
+    size: u64,
+) -> Vec<u8> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let rb_desc = d3d12_resources.buffer_desc(size, d3d12_types.RESOURCE_FLAG_NONE)
+    let rb = try {
+        b.dev.create_committed_resource(
+            d3d12_resources.heap_props_readback(), 0u32, rb_desc,
+            d3d12_resources.STATE_COPY_DEST, .None, "replay-readback-buf",
+        )?
+    } catch { e => fail map_res_err(e) }
+    let (qid, qtype, owns_q) = match (try b.acquire_readback_queue()) {
+        .Ok(v) => v
+        .Err(e) => {
+            b.cleanup_readback(.None, .None, .None, rb)
+            fail e
+        }
+    }
+    let q_drop: Option<d3d12_cmdlist.QueueId> = if owns_q { .Some(qid) } else { .None }
+    let alloc = match (try b.rt.create_command_allocator(b.dev, qtype)) {
+        .Ok(a) => a
+        .Err(e) => {
+            b.cleanup_readback(.None, .None, q_drop, rb)
+            fail map_cmd_err(e)
+        }
+    }
+    let cl = match (try b.rt.create_command_list(b.dev, qtype, alloc, .None)) {
+        .Ok(c) => c
+        .Err(e) => {
+            b.cleanup_readback(.None, .Some(alloc), q_drop, rb)
+            fail map_cmd_err(e)
+        }
+    }
+    let run_res: Result<Vec<u8>, BackendError> = try {
+        try { b.rt.copy_buffer_region(b.dev, cl, rb, 0u64, src_id, 0u64, size)? } catch { e => fail map_cmd_err(e) }
+        try { b.rt.close_command_list(b.dev, cl)? } catch { e => fail map_cmd_err(e) }
+        try { b.rt.execute_command_lists(mut b.dev, qid, [cl])? } catch { e => fail map_cmd_err(e) }
+        try { b.rt.queue_wait_idle(b.dev, qid)? } catch { e => fail map_cmd_err(e) }
+        let out = Vec.with_capacity_u8(size)
+        out.resize_u8(size, 0u8)
+        try { b.dev.read_buffer(rb, 0u64, mut out)? } catch { e => fail map_res_err(e) }
+        out
+    }
+    b.cleanup_readback(.Some(cl), .Some(alloc), q_drop, rb)
+    run_res?
+}
+
+priv fn MetalBackend.copy_texture_to_readback(
+    mut b: MetalBackend,
+    src_id: d3d12_resources.ResourceId,
+    fp: d3d12_types.PlacedFootprint,
+    total_bytes: u64,
+) -> Vec<u8> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    let rb_desc = d3d12_resources.buffer_desc(total_bytes, d3d12_types.RESOURCE_FLAG_NONE)
+    let rb = try {
+        b.dev.create_committed_resource(
+            d3d12_resources.heap_props_readback(), 0u32, rb_desc,
+            d3d12_resources.STATE_COPY_DEST, .None, "replay-readback-tex",
+        )?
+    } catch { e => fail map_res_err(e) }
+    let (qid, qtype, owns_q) = match (try b.acquire_readback_queue()) {
+        .Ok(v) => v
+        .Err(e) => {
+            b.cleanup_readback(.None, .None, .None, rb)
+            fail e
+        }
+    }
+    let q_drop: Option<d3d12_cmdlist.QueueId> = if owns_q { .Some(qid) } else { .None }
+    let alloc = match (try b.rt.create_command_allocator(b.dev, qtype)) {
+        .Ok(a) => a
+        .Err(e) => {
+            b.cleanup_readback(.None, .None, q_drop, rb)
+            fail map_cmd_err(e)
+        }
+    }
+    let cl = match (try b.rt.create_command_list(b.dev, qtype, alloc, .None)) {
+        .Ok(c) => c
+        .Err(e) => {
+            b.cleanup_readback(.None, .Some(alloc), q_drop, rb)
+            fail map_cmd_err(e)
+        }
+    }
+    let run_res: Result<Vec<u8>, BackendError> = try {
+        try {
+            b.rt.copy_texture_region(
+                b.dev, cl,
+                d3d12_cmdlist.TextureCopyLocation.footprint(rb, fp), 0u32, 0u32, 0u32,
+                d3d12_cmdlist.TextureCopyLocation.subresource(src_id, 0u32), .None,
+            )?
+        } catch { e => fail map_cmd_err(e) }
+        try { b.rt.close_command_list(b.dev, cl)? } catch { e => fail map_cmd_err(e) }
+        try { b.rt.execute_command_lists(mut b.dev, qid, [cl])? } catch { e => fail map_cmd_err(e) }
+        try { b.rt.queue_wait_idle(b.dev, qid)? } catch { e => fail map_cmd_err(e) }
+        let out = Vec.with_capacity_u8(total_bytes)
+        out.resize_u8(total_bytes, 0u8)
+        try { b.dev.read_buffer(rb, 0u64, mut out)? } catch { e => fail map_res_err(e) }
+        out
+    }
+    b.cleanup_readback(.Some(cl), .Some(alloc), q_drop, rb)
+    run_res?
+}
+
+priv fn MetalBackend.select_golden_target(b: MetalBackend) -> Option<(u64, d3d12_resources.ResourceId)> {
+    if b.capture.target_resource is .Some(rec_id) {
+        if b.resources.lookup(rec_id) is .Some(rid) {
+            return .Some((rec_id, rid))
+        }
+        return b.golden_target_live
+    }
+    if b.last_presented is .Some(p) {
+        return .Some(p)
+    }
+    b.last_rtv
+}
+
+priv fn MetalBackend.maybe_capture_frame(mut b: MetalBackend, at_finish: bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    if !b.capture.enabled {
+        return
+    }
+    let want_now = match b.capture.target_frame {
+        .Some(tf) => {
+            if at_finish {
+                b.captured_output.is_none() && b.current_frame == tf
+            } else {
+                b.current_frame == tf
+            }
+        }
+        .None => {
+            if at_finish {
+                b.captured_output.is_none()
+            } else {
+                true
+            }
+        }
+    }
+    if !want_now {
+        return
+    }
+    let .Some((rec_id, rid)) = b.select_golden_target() else {
+        if at_finish {
+            match b.capture.target_resource {
+                .Some(id) => fail .Failed { message: "golden target resource ${fmt_hex(id)} was never created in trace" }
+                .None => fail .Failed { message: "no swapchain back buffer, render target, or --golden-target was recorded" }
+            }
+        }
+        return
+    }
+    let out = b.readback_live_resource(rec_id, rid)?
+    b.captured_output = .Some(move out)
+    b.captured_this_frame = true
+}
+
+// ---- PSO creation handlers ---------------------------------------------------------------------
+
+priv fn MetalBackend.handle_create_graphics_pso(
+    mut b: MetalBackend,
+    pso_rec: u64,
+    desc: trace_format.GraphicsPipeline,
+) -> Handled needs { port_metal4.Metal4Ffi } fails { BackendError } {
+    if b.gfx_psos.contains(pso_rec) || b.cs_psos.contains(pso_rec) {
+        fail .Failed { message: "CreateGraphicsPipelineState: duplicate still-live PSO id ${fmt_hex(pso_rec)}" }
+    }
+    if !desc.hs.is_empty() || !desc.ds.is_empty() {
+        let _ = b.unsupported_ids.insert(pso_rec)
+        fail .Unsupported { reason: "tessellation shaders (HS/DS) are not implemented in d3d12-pipeline" }
+    }
+    if !desc.gs.is_empty() {
+        let _ = b.unsupported_ids.insert(pso_rec)
+        fail .Unsupported { reason: "geometry shaders (GS) are not implemented in d3d12-pipeline" }
+    }
+    if desc.stream_output.len() >= 12u64 {
+        let so_entries = mb_u32(desc.stream_output, 8, "stream_output")?
+        if so_entries != 0u32 {
+            let _ = b.unsupported_ids.insert(pso_rec)
+            fail .Unsupported { reason: "stream output (SO) is not implemented in d3d12-pipeline" }
+        }
+    }
+    if desc.vs.is_empty() {
+        fail .Failed { message: "CreateGraphicsPipelineState: missing vertex shader bytecode" }
+    }
+
+    let rs_opt = match (try b.resolve_pso_root_sig(desc.root_signature, desc.vs, desc.ps)) {
+        .Ok(v) => v
+        .Err(e) => {
+            if e is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+            fail e
+        }
+    }
+    let blend = convert_blend_desc(desc.blend)?
+    let raster = match (try convert_raster_state(desc.rasterizer, desc.raster_version, blend.alpha_to_coverage_enable != 0)) {
+        .Ok(r) => r
+        .Err(e) => {
+            if e is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+            fail e
+        }
+    }
+    let ds_desc = match (try convert_depth_stencil(desc.depth_stencil, desc.depth_stencil_version, desc.dsv_format)) {
+        .Ok(d) => d
+        .Err(e) => {
+            if e is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+            fail e
+        }
+    }
+    let input_elements = decode_input_elements(desc.input_layout)?
+    let rtv_formats = desc.rtv_formats.to_vec()
+    let samples = if desc.sample_count == 0u32 { 1u32 } else { desc.sample_count }
+
+    let raw_il: Option<d3d12_pipeline.InputLayout> = .None
+    let vs_src = match identify_shader_format(desc.vs) {
+        .Dxbc { .. } => d3d12_pipeline.ShaderSource.Dxbc { bytes: copy_slice_to_vec(desc.vs) }
+        .Dxil { .. } => {
+            let vs_opts = shader_types.CompileOptions.default()
+            vs_opts.input_topology = .Some(d3d12_types.input_topology(desc.primitive_topology_type))
+            let (src, tr) = match (try prepare_dxil_source(desc.vs, rs_opt.clone(), vs_opts, "vertex")) {
+                .Ok(v) => v
+                .Err(e) => {
+                    if e is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+                    fail e
+                }
+            }
+            match tr.reflection.info {
+                .Vertex { inputs, .. } => {
+                    if !inputs.is_empty() || !input_elements.is_empty() {
+                        let il = try {
+                            d3d12_pipeline.InputLayout.from_elements_matched(
+                                input_elements.view_of(), inputs.view_of(), .None,
+                            )?
+                        } catch {
+                            e => {
+                                let mapped = map_pso_err(e)
+                                if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+                                fail mapped
+                            }
+                        }
+                        raw_il = .Some(il)
+                    }
+                }
+                _ => {}
+            }
+            src
+        }
+        .Unknown => fail .Failed { message: "CreateGraphicsPipelineState: unrecognized vertex shader bytecode" }
+    }
+
+    let ps_src: Option<d3d12_pipeline.ShaderSource> = if desc.ps.is_empty() {
+        .None
+    } else {
+        match identify_shader_format(desc.ps) {
+            .Dxbc { .. } => .Some(d3d12_pipeline.ShaderSource.Dxbc { bytes: copy_slice_to_vec(desc.ps) })
+            .Dxil { .. } => {
+                let blend_state = try { d3d12_pipeline.translate_blend_state(blend.clone())? } catch {
+                    e => {
+                        let mapped = map_pso_err(e)
+                        if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+                        fail mapped
+                    }
+                }
+                let ps_opts = d3d12_pipeline.pixel_compile_options(blend_state, rtv_formats.view_of())
+                let full_mask: u32 = if samples >= 32u32 { std.u32.MAX } else { (1u32 << samples) - 1u32 }
+                if (desc.sample_mask & full_mask) != full_mask {
+                    ps_opts.sample_mask = .Some(desc.sample_mask & full_mask)
+                }
+                let (src, _) = match (try prepare_dxil_source(desc.ps, rs_opt.clone(), ps_opts, "pixel")) {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        if e is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+                        fail e
+                    }
+                }
+                .Some(src)
+            }
+            .Unknown => fail .Failed { message: "CreateGraphicsPipelineState: unrecognized pixel shader bytecode" }
+        }
+    }
+
+    let pdesc = d3d12_pipeline.GraphicsPipelineDesc {
+        vs: vs_src
+        ps: ps_src
+        root_signature: rs_opt
+        blend
+        sample_mask: desc.sample_mask
+        rasterizer_override: .Some(raster)
+        depth_stencil_override: .Some(ds_desc)
+        input_elements
+        raw_input_layout: raw_il
+        rtv_formats
+        dsv_format: desc.dsv_format
+        topology_type: desc.primitive_topology_type
+        strip_cut_value: desc.ib_strip_cut_value
+        sample_count: samples
+        label: "replay-gfx-${fmt_hex(pso_rec)}"
+    }
+    let gid = match (try b.psos.create_graphics_pso(pdesc)) {
+        .Ok(id) => id
+        .Err(e) => {
+            let mapped = map_pso_err(e)
+            if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+            fail mapped
+        }
+    }
+    let _ = b.unsupported_ids.remove(pso_rec)
+    b.gfx_psos.insert(pso_rec, gid)
+    .Done
+}
+
+priv fn MetalBackend.handle_create_compute_pso(
+    mut b: MetalBackend,
+    pso_rec: u64,
+    rs_rec: u64,
+    cs: [u8],
+) -> Handled needs { port_metal4.Metal4Ffi } fails { BackendError } {
+    if b.gfx_psos.contains(pso_rec) || b.cs_psos.contains(pso_rec) {
+        fail .Failed { message: "CreateComputePipelineState: duplicate still-live PSO id ${fmt_hex(pso_rec)}" }
+    }
+    if cs.is_empty() {
+        fail .Failed { message: "CreateComputePipelineState: missing compute shader bytecode" }
+    }
+    let rs_opt = match (try b.resolve_pso_root_sig(rs_rec, cs, b"")) {
+        .Ok(v) => v
+        .Err(e) => {
+            if e is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+            fail e
+        }
+    }
+    let tg_opt: Option<[u32; 3]> = .None
+    let cs_src = match identify_shader_format(cs) {
+        .Dxbc { .. } => d3d12_pipeline.ShaderSource.Dxbc { bytes: copy_slice_to_vec(cs) }
+        .Dxil { .. } => {
+            let (src, tr) = match (try prepare_dxil_source(cs, rs_opt.clone(), shader_types.CompileOptions.default(), "compute")) {
+                .Ok(v) => v
+                .Err(e) => {
+                    if e is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+                    fail e
+                }
+            }
+            tg_opt = .Some(tr.numthreads)
+            src
+        }
+        .Unknown => fail .Failed { message: "CreateComputePipelineState: unrecognized compute shader bytecode" }
+    }
+    let cdesc = d3d12_pipeline.ComputePipelineDesc {
+        shader: cs_src
+        root_signature: rs_opt
+        threadgroup_size: tg_opt
+        label: "replay-cs-${fmt_hex(pso_rec)}"
+    }
+    let cid = match (try b.psos.create_compute_pso(cdesc)) {
+        .Ok(id) => id
+        .Err(e) => {
+            let mapped = map_pso_err(e)
+            if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+            fail mapped
+        }
+    }
+    let _ = b.unsupported_ids.remove(pso_rec)
+    b.cs_psos.insert(pso_rec, cid)
+    .Done
+}
+
+// ---- Release handling --------------------------------------------------------------------------
+
+priv fn MetalBackend.handle_release(mut b: MetalBackend, object: u64) -> Handled {
+    if b.unsupported_ids.remove(object) {
+        return .Done
+    }
+    if b.devices.remove(object) {
+        return .Done
+    }
+    if b.swapchain_buffer_ids.remove(object) {
+        let _ = b.resources.remove(object)
+        b.unregister_va(object)
+        return .Done
+    }
+    if b.resources.remove(object) is .Some(rid) {
+        b.unregister_va(object)
+        b.retired_resources.push(rid)
+        return .Done
+    }
+    if b.lists.remove(object) is .Some(meta) {
+        if meta.has_unsubmitted {
+            bump_alloc_unsubmitted(mut b.alloc_unsubmitted, meta.alloc_rec, -1)
+        }
+        b.retired_lists.push(meta.id)
+        return .Done
+    }
+    if b.allocators.remove(object) is .Some(aid) {
+        b.retired_allocators.push(aid)
+        return .Done
+    }
+    if b.queues.remove(object) is .Some(qid) {
+        let _ = b.queue_types.remove(object)
+        if b.primary_queue == .Some(object) {
+            b.primary_queue = .None
+        }
+        b.retired_queues.push((object, qid))
+        return .Done
+    }
+    if b.desc_heaps.remove(object) is .Some(dh) {
+        b.retired_desc_heaps.push(dh.id)
+        return .Done
+    }
+    if b.heaps.remove(object) is .Some(hid) {
+        b.retired_heaps.push(hid)
+        return .Done
+    }
+    if b.fences.remove(object) is .Some(fid) {
+        b.retired_fences.push(fid)
+        return .Done
+    }
+    if b.root_sigs.remove(object) is .Some(rsid) {
+        let _ = b.root_sig_descs.remove(object)
+        b.retired_root_sigs.push(rsid)
+        return .Done
+    }
+    if b.gfx_psos.remove(object) is .Some(pid) {
+        b.retired_gfx_psos.push(pid)
+        return .Done
+    }
+    if b.cs_psos.remove(object) is .Some(pid) {
+        b.retired_cs_psos.push(pid)
+        return .Done
+    }
+    if b.swapchains.remove(object) is .Some(sid) {
+        let _ = b.swapchain_queues.remove(object)
+        if b.swapchain_aliases.remove(object) is .Some(aliases) {
+            for i in 0u64..aliases.len() {
+                let a = aliases[i]
+                let _ = b.swapchain_buffer_ids.remove(a)
+                let _ = b.resources.remove(a)
+            }
+        }
+        b.retired_swapchains.push(sid)
+        return .Done
+    }
+    .Done
+}
+
+// ---- WriteResource -----------------------------------------------------------------------------
+
+priv fn MetalBackend.handle_write_resource(
+    mut b: MetalBackend,
+    resource: u64,
+    subresource: u32,
+    offset: u64,
+    data: [u8],
+) -> Handled needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    if b.submitted_since_drain {
+        b.drain_unblocked_queues()
+    }
+    let rid = b.get_resource_id(resource, "WriteResource")?
+    if data.is_empty() {
+        return .Done
+    }
+    let desc = try { b.dev.get_resource(rid)?.desc() } catch { e => fail map_res_err(e) }
+    if desc.is_buffer() {
+        try { b.dev.write_buffer(rid, offset, data)? } catch { e => fail map_res_err(e) }
+        return .Done
+    }
+    if offset != 0u64 {
+        fail .Failed { message: "WriteResource texture write requires offset == 0 (got $offset)" }
+    }
+    let (layouts, _) = try { d3d12_resources.get_copyable_footprints(desc, subresource, 1u32, 0u64)? } catch {
+        e => fail map_res_err(e)
+    }
+    let row_bytes = layouts[0].row_size
+    let depth_bytes = row_bytes * layouts[0].num_rows.to_u64()
+    try {
+        b.dev.write_subresource(rid, subresource, .None, data, row_bytes, depth_bytes)?
+    } catch {
+        e => fail map_res_err(e)
+    }
+    .Done
+}
+
+// ---- main record dispatch (exhaustive over all 82 trace_format.Call variants) ------------------
+
+/// Execute one recorded D3D12 call on the live Metal 4 device.
+pub fn MetalBackend.call(
+    mut b: MetalBackend,
+    rec: trace_format.Record,
+    _objs: Objects,
+) -> Handled needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    if b.destroyed {
+        fail .Failed { message: "MetalBackend has been destroyed" }
+    }
+    match rec.call {
+        .CreateDevice { device, .. } => {
+            if device != 0u64 {
+                let _ = b.devices.insert(device)
+            }
+            .Done
+        }
+        .CreateCommandQueue { queue, desc, .. } => {
+            if b.queues.contains(queue) {
+                fail .Failed { message: "CreateCommandQueue: duplicate still-live queue id ${fmt_hex(queue)}" }
+            }
+            let qd = decode_queue_desc(desc)?
+            let qtype = match (try d3d12_cmdlist.CommandListType.from_raw(qd.list_type)) {
+                .Ok(t) => t
+                .Err(e) => {
+                    let mapped = map_cmd_err(e)
+                    if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(queue) }
+                    fail mapped
+                }
+            }
+            let qid = try { b.rt.create_command_queue(b.dev, qd, "replay-q-${fmt_hex(queue)}")? } catch {
+                e => fail map_cmd_err(e)
+            }
+            b.queues.insert(queue, qid)
+            b.queue_types.insert(queue, qtype)
+            if qtype == .Direct && b.primary_queue.is_none() {
+                b.primary_queue = .Some(queue)
+            }
+            .Done
+        }
+        .CreateCommandAllocator { allocator, list_type, .. } => {
+            if b.allocators.contains(allocator) {
+                fail .Failed { message: "CreateCommandAllocator: duplicate still-live allocator id ${fmt_hex(allocator)}" }
+            }
+            let aid = match (try b.rt.create_command_allocator_raw(b.dev, list_type)) {
+                .Ok(id) => id
+                .Err(e) => {
+                    let mapped = map_cmd_err(e)
+                    if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(allocator) }
+                    fail mapped
+                }
+            }
+            b.allocators.insert(allocator, aid)
+            .Done
+        }
+        .CreateCommandList { list, list_type, allocator, initial_pso, .. } => {
+            if b.lists.contains(list) {
+                fail .Failed { message: "CreateCommandList: duplicate still-live list id ${fmt_hex(list)}" }
+            }
+            let ltype = match (try d3d12_cmdlist.CommandListType.from_raw(list_type)) {
+                .Ok(t) => t
+                .Err(e) => {
+                    let mapped = map_cmd_err(e)
+                    if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(list) }
+                    fail mapped
+                }
+            }
+            if allocator == 0u64 {
+                let cid = try { b.rt.create_command_list_closed(b.dev, ltype)? } catch { e => fail map_cmd_err(e) }
+                b.lists.insert(list, LiveListMeta { id: cid, alloc_rec: 0u64, list_type: ltype, has_unsubmitted: false })
+                return .Done
+            }
+            if b.unsupported_ids.contains(allocator) {
+                let _ = b.unsupported_ids.insert(list)
+                fail .Unsupported { reason: "CreateCommandList references unsupported allocator ${fmt_hex(allocator)}" }
+            }
+            let .Some(aid) = b.allocators.lookup(allocator) else {
+                fail .Failed { message: "CreateCommandList: unknown allocator ${fmt_hex(allocator)}" }
+            }
+            let pso_id = b.resolve_pso_id(initial_pso)?
+            let cid = try { b.rt.create_command_list(b.dev, ltype, aid, pso_id)? } catch { e => fail map_cmd_err(e) }
+            b.lists.insert(list, LiveListMeta { id: cid, alloc_rec: allocator, list_type: ltype, has_unsubmitted: false })
+            .Done
+        }
+        .CreateDescriptorHeap { heap, desc, cpu_start, gpu_start, .. } => {
+            if b.desc_heaps.contains(heap) {
+                fail .Failed { message: "CreateDescriptorHeap: duplicate still-live heap id ${fmt_hex(heap)}" }
+            }
+            let d = try { trace_format.read_pod<trace_format.DescriptorHeapDesc>(desc)? } catch { e => fail map_pod_err(e) }
+            let dd = d3d12_types.DescriptorHeapDesc {
+                heap_type: d.heap_type
+                num_descriptors: d.num_descriptors
+                flags: d.flags
+                node_mask: d.node_mask
+            }
+            let hid = try { b.dev.create_descriptor_heap(dd, "replay-dh-${fmt_hex(heap)}")? } catch { e => fail map_res_err(e) }
+            let stride = try { d3d12_resources.get_descriptor_handle_increment_size(d.heap_type)?.to_u64() } catch {
+                e => fail map_res_err(e)
+            }
+            b.desc_heaps.insert(heap, LiveDescHeap {
+                id: hid
+                kind: d.heap_type
+                count: d.num_descriptors
+                shader_visible: (d.flags & d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE) != 0u32
+                rec_cpu_start: cpu_start
+                rec_gpu_start: gpu_start
+                rec_stride: stride
+            })
+            .Done
+        }
+        .CreateHeap { heap, desc, .. } => {
+            if b.heaps.contains(heap) {
+                fail .Failed { message: "CreateHeap: duplicate still-live heap id ${fmt_hex(heap)}" }
+            }
+            let hd = decode_heap_desc(desc)?
+            let hid = try { b.dev.create_heap(hd, "replay-heap-${fmt_hex(heap)}")? } catch { e => fail map_res_err(e) }
+            b.heaps.insert(heap, hid)
+            .Done
+        }
+        .CreateCommittedResource { resource, heap_properties, heap_flags, desc, initial_state, clear_value, gpu_va, .. } => {
+            if b.resources.contains(resource) {
+                fail .Failed { message: "CreateCommittedResource: duplicate still-live resource id ${fmt_hex(resource)}" }
+            }
+            let hp = decode_heap_props(heap_properties)?
+            let td = try { trace_format.read_pod_prefix<trace_format.ResourceDesc>(desc)? } catch { e => fail map_pod_err(e) }
+            let rd = convert_resource_desc(td)
+            let cv = decode_clear_value(clear_value)?
+            let rid = try {
+                b.dev.create_committed_resource(hp, heap_flags, rd, initial_state, cv, "replay-res-${fmt_hex(resource)}")?
+            } catch { e => fail map_res_err(e) }
+            if rd.is_buffer() {
+                let live_va = try { b.dev.get_resource(rid)?.gpu_virtual_address() } catch { e => fail map_res_err(e) }
+                b.register_va(resource, gpu_va, rd.width, live_va)
+            }
+            let _ = b.unsupported_ids.remove(resource)
+            b.resources.insert(resource, rid)
+            if b.capture.target_resource == .Some(resource) {
+                b.golden_target_live = .Some((resource, rid))
+                b.pin_resource(rid)
+            }
+            .Done
+        }
+        .CreatePlacedResource { resource, heap, offset, desc, initial_state, clear_value, gpu_va, .. } => {
+            if b.resources.contains(resource) {
+                fail .Failed { message: "CreatePlacedResource: duplicate still-live resource id ${fmt_hex(resource)}" }
+            }
+            if b.unsupported_ids.contains(heap) {
+                let _ = b.unsupported_ids.insert(resource)
+                fail .Unsupported { reason: "CreatePlacedResource references unsupported heap ${fmt_hex(heap)}" }
+            }
+            let .Some(hid) = b.heaps.lookup(heap) else {
+                fail .Failed { message: "CreatePlacedResource: unknown heap ${fmt_hex(heap)}" }
+            }
+            let td = try { trace_format.read_pod_prefix<trace_format.ResourceDesc>(desc)? } catch { e => fail map_pod_err(e) }
+            let rd = convert_resource_desc(td)
+            let cv = decode_clear_value(clear_value)?
+            let rid = try {
+                b.dev.create_placed_resource(hid, offset, rd, initial_state, cv, "replay-placed-${fmt_hex(resource)}")?
+            } catch { e => fail map_res_err(e) }
+            if rd.is_buffer() {
+                let live_va = try { b.dev.get_resource(rid)?.gpu_virtual_address() } catch { e => fail map_res_err(e) }
+                b.register_va(resource, gpu_va, rd.width, live_va)
+            }
+            let _ = b.unsupported_ids.remove(resource)
+            b.resources.insert(resource, rid)
+            if b.capture.target_resource == .Some(resource) {
+                b.golden_target_live = .Some((resource, rid))
+                b.pin_resource(rid)
+            }
+            .Done
+        }
+        .CreateReservedResource { resource, .. } => {
+            let _ = b.unsupported_ids.insert(resource)
+            fail .Unsupported { reason: "reserved/tiled virtual resources are not implemented in d3d12-resources" }
+        }
+        .CreateRootSignature { root_signature, blob, .. } => {
+            if b.root_sigs.contains(root_signature) {
+                fail .Failed { message: "CreateRootSignature: duplicate still-live root signature ${fmt_hex(root_signature)}" }
+            }
+            let desc = try { dxbc_core.RootSignatureDesc.from_blob(blob)? } catch {
+                e => fail .Failed { message: "CreateRootSignature ${fmt_hex(root_signature)}: ${e.message()}" }
+            }
+            let rsid = try { b.psos.create_root_signature(desc.clone())? } catch { e => fail map_pso_err(e) }
+            let _ = b.unsupported_ids.remove(root_signature)
+            b.root_sigs.insert(root_signature, rsid)
+            b.root_sig_descs.insert(root_signature, desc)
+            .Done
+        }
+        .CreateGraphicsPipelineState { pso, desc, .. } => b.handle_create_graphics_pso(pso, desc)?
+        .CreateComputePipelineState { pso, root_signature, cs, .. } => b.handle_create_compute_pso(pso, root_signature, cs)?
+        .CreateMeshPipelineState { pso, .. } => {
+            let _ = b.unsupported_ids.insert(pso)
+            fail .Unsupported { reason: "mesh/amplification pipelines are not implemented in d3d12-pipeline" }
+        }
+        .CreateStateObject { state_object, .. } => {
+            let _ = b.unsupported_ids.insert(state_object)
+            fail .Unsupported { reason: "raytracing state objects (CreateStateObject) are not implemented in d3d12-pipeline" }
+        }
+        .AddToStateObject { state_object, .. } => {
+            let _ = b.unsupported_ids.insert(state_object)
+            fail .Unsupported { reason: "raytracing state objects (AddToStateObject) are not implemented in d3d12-pipeline" }
+        }
+        .CreateCommandSignature { signature, .. } => {
+            let _ = b.unsupported_ids.insert(signature)
+            fail .Unsupported { reason: "command signatures (ExecuteIndirect) are not implemented in d3d12-cmdlist" }
+        }
+        .CreateFence { fence, initial_value, flags, .. } => {
+            if b.fences.contains(fence) {
+                fail .Failed { message: "CreateFence: duplicate still-live fence id ${fmt_hex(fence)}" }
+            }
+            let fid = try { b.dev.create_fence(initial_value, flags)? } catch { e => fail map_res_err(e) }
+            b.fences.insert(fence, fid)
+            b.fence_signals.insert(fence, [(initial_value, .None)])
+            .Done
+        }
+        .CreateQueryHeap { heap, .. } => {
+            let _ = b.unsupported_ids.insert(heap)
+            fail .Unsupported { reason: "query heaps are not implemented in d3d12-cmdlist" }
+        }
+        .Release { object } => b.handle_release(object)
+        .CreateShaderResourceView { resource, desc, dest } => {
+            let live_dest = b.translate_cpu_handle(dest)?
+            let rid_opt: Option<d3d12_resources.ResourceId> = if resource == 0u64 {
+                .None
+            } else {
+                .Some(b.get_resource_id(resource, "CreateShaderResourceView")?)
+            }
+            let sdesc: Option<d3d12_resources.SrvDesc> = match desc {
+                .None => .None
+                .Some(bytes) => {
+                    let sd = try { d3d12_resources.SrvDesc.from_raw_bytes(bytes)? } catch { e => fail map_res_err(e) }
+                    if sd.view_dimension == d3d12_resources.SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE {
+                        fail .Unsupported { reason: "raytracing acceleration-structure SRV is not implemented" }
+                    }
+                    .Some(sd)
+                }
+            }
+            try { b.dev.create_srv(rid_opt, sdesc, live_dest)? } catch { e => fail map_res_err(e) }
+            .Done
+        }
+        .CreateUnorderedAccessView { resource, counter, desc, dest } => {
+            let live_dest = b.translate_cpu_handle(dest)?
+            let rid_opt: Option<d3d12_resources.ResourceId> = if resource == 0u64 {
+                .None
+            } else {
+                .Some(b.get_resource_id(resource, "CreateUnorderedAccessView")?)
+            }
+            let cid_opt: Option<d3d12_resources.ResourceId> = if counter == 0u64 {
+                .None
+            } else {
+                .Some(b.get_resource_id(counter, "CreateUnorderedAccessView counter")?)
+            }
+            let udesc: Option<d3d12_resources.UavDesc> = match desc {
+                .None => .None
+                .Some(bytes) => .Some(try { d3d12_resources.UavDesc.from_raw_bytes(bytes)? } catch { e => fail map_res_err(e) })
+            }
+            try { b.dev.create_uav(rid_opt, cid_opt, udesc, live_dest)? } catch { e => fail map_res_err(e) }
+            .Done
+        }
+        .CreateRenderTargetView { resource, desc, dest } => {
+            let live_dest = b.translate_cpu_handle(dest)?
+            let rid_opt: Option<d3d12_resources.ResourceId> = if resource == 0u64 {
+                .None
+            } else {
+                .Some(b.get_resource_id(resource, "CreateRenderTargetView")?)
+            }
+            let rdesc: Option<d3d12_resources.RtvDesc> = match desc {
+                .None => .None
+                .Some(bytes) => {
+                    let w = decode_u32_words6(bytes, "RtvDesc")?
+                    .Some(try { d3d12_resources.RtvDesc.from_words(w)? } catch { e => fail map_res_err(e) })
+                }
+            }
+            try { b.dev.create_rtv(rid_opt, rdesc, live_dest)? } catch { e => fail map_res_err(e) }
+            .Done
+        }
+        .CreateDepthStencilView { resource, desc, dest } => {
+            let live_dest = b.translate_cpu_handle(dest)?
+            let rid_opt: Option<d3d12_resources.ResourceId> = if resource == 0u64 {
+                .None
+            } else {
+                .Some(b.get_resource_id(resource, "CreateDepthStencilView")?)
+            }
+            let ddesc: Option<d3d12_resources.DsvDesc> = match desc {
+                .None => .None
+                .Some(bytes) => {
+                    let w = decode_u32_words6(bytes, "DsvDesc")?
+                    .Some(try { d3d12_resources.DsvDesc.from_words(w)? } catch { e => fail map_res_err(e) })
+                }
+            }
+            try { b.dev.create_dsv(rid_opt, ddesc, live_dest)? } catch { e => fail map_res_err(e) }
+            .Done
+        }
+        .CreateConstantBufferView { buffer_location, size, dest } => {
+            let live_dest = b.translate_cpu_handle(dest)?
+            let live_va = b.translate_va(buffer_location)?
+            let cdesc: Option<d3d12_resources.CbvDesc> = if live_va == 0u64 && size == 0u32 {
+                .None
+            } else {
+                .Some(d3d12_resources.CbvDesc.new(live_va, size))
+            }
+            try { b.dev.create_cbv(cdesc, live_dest)? } catch { e => fail map_res_err(e) }
+            .Done
+        }
+        .CreateSampler { desc, dest } => {
+            let live_dest = b.translate_cpu_handle(dest)?
+            let sd = decode_sampler_desc(desc)?
+            try { b.dev.create_sampler(sd, live_dest)? } catch { e => fail map_res_err(e) }
+            .Done
+        }
+        .CopyDescriptorsSimple { count, dest, src, heap_type } => {
+            let live_dest = b.translate_cpu_handle(dest)?
+            let live_src = b.translate_cpu_handle(src)?
+            try { b.dev.copy_descriptors_simple(count, live_dest, live_src, heap_type)? } catch { e => fail map_res_err(e) }
+            .Done
+        }
+        .CopyDescriptors { dest_ranges, src_ranges, heap_type } => {
+            b.copy_descriptors_ranges(dest_ranges, src_ranges, heap_type)?
+            .Done
+        }
+        .WriteResource { resource, subresource, offset, data } => {
+            b.handle_write_resource(resource, subresource, offset, data)?
+        }
+        .Reset { list, allocator, pso } => {
+            let .Some(meta) = b.lists.lookup(list) else {
+                if b.unsupported_ids.contains(list) {
+                    fail .Unsupported { reason: "Reset references unsupported command list ${fmt_hex(list)}" }
+                }
+                fail .Failed { message: "Reset: unknown command list ${fmt_hex(list)}" }
+            }
+            if b.unsupported_ids.contains(allocator) {
+                fail .Unsupported { reason: "Reset references unsupported allocator ${fmt_hex(allocator)}" }
+            }
+            let .Some(aid) = b.allocators.lookup(allocator) else {
+                fail .Failed { message: "Reset: unknown allocator ${fmt_hex(allocator)}" }
+            }
+            let pso_id = b.resolve_pso_id(pso)?
+            let _ = b.rt.reap_completed()
+            let unsub = b.alloc_unsubmitted.lookup(allocator) ?? 0u64
+            let adjusted_unsub = if meta.has_unsubmitted && meta.alloc_rec == allocator && unsub > 0u64 {
+                unsub - 1u64
+            } else {
+                unsub
+            }
+            if adjusted_unsub == 0u64 {
+                if (try b.rt.allocator_info(aid)) is .Ok(ainfo) {
+                    if !ainfo.has_open_cmdlist && ainfo.in_flight_count == 0u64 {
+                        if (try b.rt.reset_command_allocator(b.dev, aid)) is .Err(e) {
+                            b.note_cleanup_err("reset_command_allocator", e.message())
+                        }
+                    }
+                }
+            }
+            try { b.rt.reset_command_list(b.dev, meta.id, aid, pso_id)? } catch { e => fail map_cmd_err(e) }
+            if meta.has_unsubmitted {
+                bump_alloc_unsubmitted(mut b.alloc_unsubmitted, meta.alloc_rec, -1)
+            }
+            b.lists.insert(list, LiveListMeta { id: meta.id, alloc_rec: allocator, list_type: meta.list_type, has_unsubmitted: false })
+            .Done
+        }
+        .Close { list } => {
+            let .Some(meta) = b.lists.lookup(list) else {
+                if b.unsupported_ids.contains(list) {
+                    fail .Unsupported { reason: "Close references unsupported command list ${fmt_hex(list)}" }
+                }
+                fail .Failed { message: "Close: unknown command list ${fmt_hex(list)}" }
+            }
+            try { b.rt.close_command_list(b.dev, meta.id)? } catch { e => fail map_cmd_err(e) }
+            if !meta.has_unsubmitted && meta.alloc_rec != 0u64 {
+                bump_alloc_unsubmitted(mut b.alloc_unsubmitted, meta.alloc_rec, 1)
+                b.lists.insert(list, LiveListMeta { id: meta.id, alloc_rec: meta.alloc_rec, list_type: meta.list_type, has_unsubmitted: true })
+            }
+            .Done
+        }
+        .ResourceBarrier { list, barriers } => {
+            let cl = b.get_list_id(list)?
+            let stride = d3d12_types.RESOURCE_BARRIER_SIZE
+            if barriers.len() % stride != 0u64 {
+                fail .Failed { message: "ResourceBarrier payload ${barriers.len()} is not a multiple of $stride" }
+            }
+            let count = barriers.len() / stride
+            let decoded: Vec<d3d12_cmdlist.ResourceBarrier> = Vec.with_capacity(count)
+            for i in 0u64..count {
+                let off = i * stride
+                let ty = mb_u32(barriers, off, "ResourceBarrier")?
+                let flags = mb_u32(barriers, off + 4u64, "ResourceBarrier")?
+                match ty {
+                    0u32 => {
+                        let r_rec = mb_u64(barriers, off + 8u64, "ResourceBarrier")?
+                        let sub = mb_u32(barriers, off + 16u64, "ResourceBarrier")?
+                        let s0 = mb_u32(barriers, off + 20u64, "ResourceBarrier")?
+                        let s1 = mb_u32(barriers, off + 24u64, "ResourceBarrier")?
+                        let rid = b.get_resource_id(r_rec, "Transition barrier")?
+                        decoded.push(.Transition { resource: rid, subresource: sub, before: s0, after: s1, flags })
+                    }
+                    1u32 => {
+                        let b_rec = mb_u64(barriers, off + 8u64, "ResourceBarrier")?
+                        let a_rec = mb_u64(barriers, off + 16u64, "ResourceBarrier")?
+                        let before_id: Option<d3d12_resources.ResourceId> = if b_rec == 0u64 {
+                            .None
+                        } else {
+                            .Some(b.get_resource_id(b_rec, "Aliasing barrier before")?)
+                        }
+                        let after_id: Option<d3d12_resources.ResourceId> = if a_rec == 0u64 {
+                            .None
+                        } else {
+                            .Some(b.get_resource_id(a_rec, "Aliasing barrier after")?)
+                        }
+                        decoded.push(.Aliasing { before: before_id, after: after_id })
+                    }
+                    2u32 => {
+                        let r_rec = mb_u64(barriers, off + 8u64, "ResourceBarrier")?
+                        let rid_opt: Option<d3d12_resources.ResourceId> = if r_rec == 0u64 {
+                            .None
+                        } else {
+                            .Some(b.get_resource_id(r_rec, "UAV barrier")?)
+                        }
+                        decoded.push(.Uav { resource: rid_opt })
+                    }
+                    _ => fail .Failed { message: "unknown D3D12_RESOURCE_BARRIER_TYPE $ty" }
+                }
+            }
+            if !decoded.is_empty() {
+                try { b.rt.resource_barrier(mut b.dev, cl, decoded.view_of())? } catch { e => fail map_cmd_err(e) }
+            }
+            .Done
+        }
+        .SetPipelineState { list, pso } => {
+            let cl = b.get_list_id(list)?
+            match b.resolve_pso_id(pso)? {
+                .Graphics(gid) => try { b.rt.set_pipeline_state_graphics(cl, gid)? } catch { e => fail map_cmd_err(e) }
+                .Compute(cid) => try { b.rt.set_pipeline_state_compute(cl, cid)? } catch { e => fail map_cmd_err(e) }
+                .None => fail .Failed { message: "SetPipelineState: null pipeline state" }
+            }
+            .Done
+        }
+        .SetPipelineState1 { .. } => {
+            fail .Unsupported { reason: "SetPipelineState1 (DXR state objects) is not implemented in d3d12-cmdlist" }
+        }
+        .SetGraphicsRootSignature { list, root_signature } => {
+            let cl = b.get_list_id(list)?
+            let .Some(rsid) = b.root_sigs.lookup(root_signature) else {
+                fail .Failed { message: "SetGraphicsRootSignature: unknown root signature ${fmt_hex(root_signature)}" }
+            }
+            try { b.rt.set_graphics_root_signature(b.psos, cl, rsid)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .SetComputeRootSignature { list, root_signature } => {
+            let cl = b.get_list_id(list)?
+            let .Some(rsid) = b.root_sigs.lookup(root_signature) else {
+                fail .Failed { message: "SetComputeRootSignature: unknown root signature ${fmt_hex(root_signature)}" }
+            }
+            try { b.rt.set_compute_root_signature(b.psos, cl, rsid)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .SetDescriptorHeaps { list, heaps } => {
+            let cl = b.get_list_id(list)?
+            let live: Vec<d3d12_resources.DescHeapId> = Vec.with_capacity(heaps.len())
+            for i in 0u64..heaps.len() {
+                let hrec = heaps.get(i) ?? 0u64
+                let .Some(dh) = b.desc_heaps.lookup(hrec) else {
+                    fail .Failed { message: "SetDescriptorHeaps: unknown heap ${fmt_hex(hrec)}" }
+                }
+                live.push(dh.id)
+            }
+            try { b.rt.set_descriptor_heaps(b.dev, cl, live.view_of())? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .SetRootDescriptorTable { list, compute, param, gpu_handle } => {
+            let cl = b.get_list_id(list)?
+            let live = b.translate_gpu_handle(gpu_handle)?
+            if compute {
+                try { b.rt.set_compute_root_descriptor_table(cl, param, live)? } catch { e => fail map_cmd_err(e) }
+            } else {
+                try { b.rt.set_graphics_root_descriptor_table(cl, param, live)? } catch { e => fail map_cmd_err(e) }
+            }
+            .Done
+        }
+        .SetRoot32BitConstants { list, compute, param, dest_offset, values } => {
+            let cl = b.get_list_id(list)?
+            let words = values.to_vec()
+            if compute {
+                try { b.rt.set_compute_root_32bit_constants(cl, param, words.view_of(), dest_offset)? } catch { e => fail map_cmd_err(e) }
+            } else {
+                try { b.rt.set_graphics_root_32bit_constants(cl, param, words.view_of(), dest_offset)? } catch { e => fail map_cmd_err(e) }
+            }
+            .Done
+        }
+        .SetRootView { list, compute, param, kind, gpu_va } => {
+            let cl = b.get_list_id(list)?
+            let live_va = b.translate_va(gpu_va)?
+            match (compute, kind) {
+                (false, 0u8) => try { b.rt.set_graphics_root_cbv(cl, param, live_va)? } catch { e => fail map_cmd_err(e) }
+                (false, 1u8) => try { b.rt.set_graphics_root_srv(cl, param, live_va)? } catch { e => fail map_cmd_err(e) }
+                (false, 2u8) => try { b.rt.set_graphics_root_uav(cl, param, live_va)? } catch { e => fail map_cmd_err(e) }
+                (true, 0u8) => try { b.rt.set_compute_root_cbv(cl, param, live_va)? } catch { e => fail map_cmd_err(e) }
+                (true, 1u8) => try { b.rt.set_compute_root_srv(cl, param, live_va)? } catch { e => fail map_cmd_err(e) }
+                (true, 2u8) => try { b.rt.set_compute_root_uav(cl, param, live_va)? } catch { e => fail map_cmd_err(e) }
+                _ => fail .Failed { message: "SetRootView: unknown kind $kind" }
+            }
+            .Done
+        }
+        .IASetPrimitiveTopology { list, topology } => {
+            let cl = b.get_list_id(list)?
+            try { b.rt.ia_set_primitive_topology(cl, topology)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .IASetVertexBuffers { list, start_slot, views } => {
+            let cl = b.get_list_id(list)?
+            let parsed = try { trace_format.read_pod_array<trace_format.VertexBufferView>(views)? } catch { e => fail map_pod_err(e) }
+            let live: Vec<d3d12_cmdlist.VertexBufferView> = Vec.with_capacity(parsed.len())
+            for i in 0u64..parsed.len() {
+                let v = parsed[i]
+                let addr = b.translate_va(v.buffer_location)?
+                live.push(d3d12_cmdlist.VertexBufferView {
+                    buffer_location: addr
+                    size_in_bytes: v.size_in_bytes
+                    stride_in_bytes: v.stride_in_bytes
+                })
+            }
+            try { b.rt.ia_set_vertex_buffers(cl, start_slot, live.view_of())? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .IASetIndexBuffer { list, r#view } => {
+            let cl = b.get_list_id(list)?
+            let ib_opt: Option<d3d12_cmdlist.IndexBufferView> = match r#view {
+                .None => .None
+                .Some(bytes) => {
+                    let v = try { trace_format.read_pod<trace_format.IndexBufferView>(bytes)? } catch { e => fail map_pod_err(e) }
+                    let addr = b.translate_va(v.buffer_location)?
+                    .Some(d3d12_cmdlist.IndexBufferView {
+                        buffer_location: addr
+                        size_in_bytes: v.size_in_bytes
+                        format: v.format
+                    })
+                }
+            }
+            try { b.rt.ia_set_index_buffer(cl, ib_opt)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .RSSetViewports { list, viewports } => {
+            let cl = b.get_list_id(list)?
+            let parsed = try { trace_format.read_pod_array<trace_format.Viewport>(viewports)? } catch { e => fail map_pod_err(e) }
+            let out: Vec<d3d12_types.Viewport> = Vec.with_capacity(parsed.len())
+            for i in 0u64..parsed.len() {
+                let vp = parsed[i]
+                out.push(d3d12_types.Viewport {
+                    x: vp.top_left_x
+                    y: vp.top_left_y
+                    w: vp.width
+                    h: vp.height
+                    min_depth: vp.min_depth
+                    max_depth: vp.max_depth
+                })
+            }
+            try { b.rt.rs_set_viewports(cl, out.view_of())? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .RSSetScissorRects { list, rects } => {
+            let cl = b.get_list_id(list)?
+            let decoded = decode_rects(rects, "RSSetScissorRects")?
+            try { b.rt.rs_set_scissor_rects(cl, decoded.view_of())? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .OMSetRenderTargets { list, rtvs, dsv } => {
+            let cl = b.get_list_id(list)?
+            let live_rtvs: Vec<d3d12_resources.CpuDescriptorHandle> = Vec.with_capacity(rtvs.len())
+            let tracked_first = false
+            for i in 0u64..rtvs.len() {
+                let h = rtvs.get(i) ?? 0u64
+                if h == 0u64 {
+                    live_rtvs.push(d3d12_resources.CpuDescriptorHandle.null())
+                } else {
+                    let lh = b.translate_cpu_handle(h)?
+                    if !tracked_first {
+                        if (try b.dev.read_target_view(lh)) is .Ok(tv) && !tv.is_null() {
+                            b.last_rtv = .Some((h, tv.resource))
+                            b.pin_resource(tv.resource)
+                            tracked_first = true
+                        }
+                    }
+                    live_rtvs.push(lh)
+                }
+            }
+            let live_dsv: Option<d3d12_resources.CpuDescriptorHandle> = if dsv == 0u64 {
+                .None
+            } else {
+                .Some(b.translate_cpu_handle(dsv)?)
+            }
+            try { b.rt.om_set_render_targets(b.dev, cl, live_rtvs.view_of(), live_dsv)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .OMSetBlendFactor { list, factor } => {
+            let cl = b.get_list_id(list)?
+            try { b.rt.om_set_blend_factor(cl, factor)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .OMSetStencilRef { list, stencil_ref } => {
+            let cl = b.get_list_id(list)?
+            try { b.rt.om_set_stencil_ref(cl, stencil_ref)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .OMSetDepthBounds { .. } => {
+            fail .Unsupported { reason: "OMSetDepthBounds is unsupported on Apple Silicon Metal 4" }
+        }
+        .OMSetFrontAndBackStencilRef { .. } => {
+            fail .Unsupported { reason: "OMSetFrontAndBackStencilRef is not implemented in d3d12-cmdlist" }
+        }
+        .ClearRenderTargetView { list, rtv, color, rects } => {
+            let cl = b.get_list_id(list)?
+            let lh = b.translate_cpu_handle(rtv)?
+            let rlist = decode_rects(rects, "ClearRenderTargetView")?
+            if (try b.dev.read_target_view(lh)) is .Ok(tv) && !tv.is_null() {
+                b.last_rtv = .Some((rtv, tv.resource))
+                b.pin_resource(tv.resource)
+            }
+            if !rlist.is_empty() {
+                fail .Unsupported { reason: "ClearRenderTargetView with partial rects is not implemented in d3d12-cmdlist" }
+            }
+            try { b.rt.clear_render_target_view(b.dev, cl, lh, color, rlist.view_of())? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .ClearDepthStencilView { list, dsv, flags, depth, stencil, rects } => {
+            let cl = b.get_list_id(list)?
+            let lh = b.translate_cpu_handle(dsv)?
+            let rlist = decode_rects(rects, "ClearDepthStencilView")?
+            if !rlist.is_empty() {
+                fail .Unsupported { reason: "ClearDepthStencilView with partial rects is not implemented in d3d12-cmdlist" }
+            }
+            try { b.rt.clear_depth_stencil_view(b.dev, cl, lh, flags, depth, stencil, rlist.view_of())? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .ClearUnorderedAccessViewUint { list, gpu_handle, cpu_handle, resource, values, rects } => {
+            let cl = b.get_list_id(list)?
+            let lg = b.translate_gpu_handle(gpu_handle)?
+            let lc = b.translate_cpu_handle(cpu_handle)?
+            let rid = b.get_resource_id(resource, "ClearUnorderedAccessViewUint")?
+            if values.len() != 4u64 {
+                fail .Failed { message: "ClearUnorderedAccessViewUint expected 4 u32 values, got ${values.len()}" }
+            }
+            let vals: [u32; 4] = [
+                values.get(0) ?? 0u32,
+                values.get(1) ?? 0u32,
+                values.get(2) ?? 0u32,
+                values.get(3) ?? 0u32,
+            ]
+            let rlist = decode_rects(rects, "ClearUnorderedAccessViewUint")?
+            if !rlist.is_empty() {
+                fail .Unsupported { reason: "ClearUnorderedAccessViewUint with partial rects is not implemented" }
+            }
+            try { b.rt.clear_uav_uint(b.dev, cl, lg, lc, rid, vals, rlist.view_of())? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .ClearUnorderedAccessViewFloat { list, gpu_handle, cpu_handle, resource, values, rects } => {
+            let cl = b.get_list_id(list)?
+            let lg = b.translate_gpu_handle(gpu_handle)?
+            let lc = b.translate_cpu_handle(cpu_handle)?
+            let rid = b.get_resource_id(resource, "ClearUnorderedAccessViewFloat")?
+            let rlist = decode_rects(rects, "ClearUnorderedAccessViewFloat")?
+            if !rlist.is_empty() {
+                fail .Unsupported { reason: "ClearUnorderedAccessViewFloat with partial rects is not implemented" }
+            }
+            try { b.rt.clear_uav_float(b.dev, cl, lg, lc, rid, values, rlist.view_of())? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .DiscardResource { .. } => {
+            fail .Unsupported { reason: "DiscardResource is not implemented in d3d12-cmdlist" }
+        }
+        .DrawInstanced { list, vertex_count, instance_count, start_vertex, start_instance } => {
+            let cl = b.get_list_id(list)?
+            try {
+                b.rt.draw_instanced(b.dev, b.psos, cl, vertex_count, instance_count, start_vertex, start_instance)?
+            } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .DrawIndexedInstanced { list, index_count, instance_count, start_index, base_vertex, start_instance } => {
+            let cl = b.get_list_id(list)?
+            try {
+                b.rt.draw_indexed_instanced(b.dev, b.psos, cl, index_count, instance_count, start_index, base_vertex, start_instance)?
+            } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .Dispatch { list, x, y, z } => {
+            let cl = b.get_list_id(list)?
+            try { b.rt.dispatch(b.dev, b.psos, cl, x, y, z)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .DispatchMesh { .. } => {
+            fail .Unsupported { reason: "DispatchMesh is not implemented in d3d12-cmdlist" }
+        }
+        .ExecuteIndirect { .. } => {
+            fail .Unsupported { reason: "ExecuteIndirect is not implemented in d3d12-cmdlist" }
+        }
+        .CopyBufferRegion { list, dst, dst_offset, src, src_offset, size } => {
+            let cl = b.get_list_id(list)?
+            let d_id = b.get_resource_id(dst, "CopyBufferRegion dst")?
+            let s_id = b.get_resource_id(src, "CopyBufferRegion src")?
+            try { b.rt.copy_buffer_region(b.dev, cl, d_id, dst_offset, s_id, src_offset, size)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .CopyTextureRegion { list, dst, dst_x, dst_y, dst_z, src, src_box } => {
+            let cl = b.get_list_id(list)?
+            let dloc = b.decode_copy_loc(dst, "dst")?
+            let sloc = b.decode_copy_loc(src, "src")?
+            let sbox = decode_src_box(src_box)?
+            try { b.rt.copy_texture_region(b.dev, cl, dloc, dst_x, dst_y, dst_z, sloc, sbox)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .CopyResource { list, dst, src } => {
+            let cl = b.get_list_id(list)?
+            let d_id = b.get_resource_id(dst, "CopyResource dst")?
+            let s_id = b.get_resource_id(src, "CopyResource src")?
+            try { b.rt.copy_resource(b.dev, cl, d_id, s_id)? } catch { e => fail map_cmd_err(e) }
+            .Done
+        }
+        .ResolveSubresource { .. } => {
+            fail .Unsupported { reason: "ResolveSubresource is not implemented in d3d12-cmdlist" }
+        }
+        .BeginQuery { .. } => {
+            fail .Unsupported { reason: "BeginQuery is not implemented in d3d12-cmdlist" }
+        }
+        .EndQuery { .. } => {
+            fail .Unsupported { reason: "EndQuery is not implemented in d3d12-cmdlist" }
+        }
+        .ResolveQueryData { .. } => {
+            fail .Unsupported { reason: "ResolveQueryData is not implemented in d3d12-cmdlist" }
+        }
+        .BuildRaytracingAccelerationStructure { .. } => {
+            fail .Unsupported { reason: "BuildRaytracingAccelerationStructure (DXR) is not implemented in d3d12-cmdlist" }
+        }
+        .EmitRaytracingAccelerationStructurePostbuildInfo { .. } => {
+            fail .Unsupported { reason: "EmitRaytracingAccelerationStructurePostbuildInfo (DXR) is not implemented in d3d12-cmdlist" }
+        }
+        .CopyRaytracingAccelerationStructure { .. } => {
+            fail .Unsupported { reason: "CopyRaytracingAccelerationStructure (DXR) is not implemented in d3d12-cmdlist" }
+        }
+        .DispatchRays { .. } => {
+            fail .Unsupported { reason: "DispatchRays (DXR) is not implemented in d3d12-cmdlist" }
+        }
+        .ClearState { .. } => {
+            fail .Unsupported { reason: "ClearState is not implemented in d3d12-cmdlist" }
+        }
+        .SetPredication { .. } => {
+            fail .Unsupported { reason: "SetPredication is not implemented in d3d12-cmdlist" }
+        }
+        .Marker { list, .. } => {
+            if list != 0u64 && !b.unsupported_ids.contains(list) {
+                let _ = b.get_list_id(list)?
+            }
+            .Done
+        }
+        .ExecuteCommandLists { queue, lists } => {
+            let .Some(qid) = b.queues.lookup(queue) else {
+                if b.unsupported_ids.contains(queue) {
+                    fail .Unsupported { reason: "ExecuteCommandLists references unsupported queue ${fmt_hex(queue)}" }
+                }
+                fail .Failed { message: "ExecuteCommandLists: unknown queue ${fmt_hex(queue)}" }
+            }
+            let live: Vec<d3d12_cmdlist.CmdListId> = Vec.with_capacity(lists.len())
+            let rec_ids: Vec<u64> = Vec.with_capacity(lists.len())
+            for i in 0u64..lists.len() {
+                let lrec = lists.get(i) ?? 0u64
+                let cid = b.get_list_id(lrec)?
+                live.push(cid)
+                rec_ids.push(lrec)
+            }
+            try { b.rt.execute_command_lists(mut b.dev, qid, live.view_of())? } catch { e => fail map_cmd_err(e) }
+            for i in 0u64..rec_ids.len() {
+                let lrec = rec_ids[i]
+                if b.lists.lookup(lrec) is .Some(meta) && meta.has_unsubmitted {
+                    bump_alloc_unsubmitted(mut b.alloc_unsubmitted, meta.alloc_rec, -1)
+                    b.lists.insert(lrec, LiveListMeta { id: meta.id, alloc_rec: meta.alloc_rec, list_type: meta.list_type, has_unsubmitted: false })
+                }
+            }
+            if !live.is_empty() {
+                let _ = b.queue_busy.insert(queue)
+                b.submitted_since_drain = true
+            }
+            .Done
+        }
+        .QueueSignal { queue, fence, value } => {
+            let .Some(qid) = b.queues.lookup(queue) else {
+                fail .Failed { message: "QueueSignal: unknown queue ${fmt_hex(queue)}" }
+            }
+            let .Some(fid) = b.fences.lookup(fence) else {
+                fail .Failed { message: "QueueSignal: unknown fence ${fmt_hex(fence)}" }
+            }
+            try { b.rt.queue_signal(b.dev, qid, fid, value)? } catch { e => fail map_cmd_err(e) }
+            b.record_fence_signal(fence, value, .Some(queue))
+            let _ = b.queue_busy.insert(queue)
+            .Done
+        }
+        .QueueWait { queue, fence, value } => {
+            let .Some(qid) = b.queues.lookup(queue) else {
+                fail .Failed { message: "QueueWait: unknown queue ${fmt_hex(queue)}" }
+            }
+            let .Some(fid) = b.fences.lookup(fence) else {
+                fail .Failed { message: "QueueWait: unknown fence ${fmt_hex(fence)}" }
+            }
+            try { b.rt.queue_wait(b.dev, qid, fid, value)? } catch { e => fail map_cmd_err(e) }
+            b.record_queue_wait(queue, fence, value)
+            let _ = b.queue_busy.insert(queue)
+            .Done
+        }
+        .FenceSignal { fence, value } => {
+            let .Some(fid) = b.fences.lookup(fence) else {
+                fail .Failed { message: "FenceSignal: unknown fence ${fmt_hex(fence)}" }
+            }
+            try { b.dev.fence_signal_cpu(fid, value)? } catch { e => fail map_res_err(e) }
+            b.record_fence_signal(fence, value, .None)
+            .Done
+        }
+        .CreateSwapChain { queue, swapchain, desc } => {
+            if b.swapchains.contains(swapchain) {
+                fail .Failed { message: "CreateSwapChain: duplicate still-live swapchain ${fmt_hex(swapchain)}" }
+            }
+            if !b.queues.contains(queue) {
+                fail .Failed { message: "CreateSwapChain: unknown queue ${fmt_hex(queue)}" }
+            }
+            if desc.len() < 32u64 {
+                fail .Failed { message: "CreateSwapChain: DXGI_SWAP_CHAIN_DESC1 too short (${desc.len()} bytes, need >= 32)" }
+            }
+            let w = mb_u32(desc, 0, "SwapChainDesc1")?
+            let h = mb_u32(desc, 4, "SwapChainDesc1")?
+            let fmt = mb_u32(desc, 8, "SwapChainDesc1")?
+            let count = mb_u32(desc, 28, "SwapChainDesc1")?
+            let flags = if desc.len() >= 44u64 { mb_u32(desc, 40, "SwapChainDesc1")? } else { 0u32 }
+            let sc_desc = d3d12_resources.SwapchainDesc {
+                width: w
+                height: h
+                format: fmt
+                buffer_count: count
+                flags
+                framebuffer_only: false
+            }
+            let sid = try { b.dev.create_swapchain(.None, sc_desc)? } catch { e => fail map_res_err(e) }
+            b.swapchains.insert(swapchain, sid)
+            b.swapchain_queues.insert(swapchain, queue)
+            .Done
+        }
+        .GetSwapChainBuffer { swapchain, index, resource } => {
+            let .Some(sid) = b.swapchains.lookup(swapchain) else {
+                fail .Failed { message: "GetSwapChainBuffer: unknown swapchain ${fmt_hex(swapchain)}" }
+            }
+            let rid = try { b.dev.swapchain_get_buffer(sid, index)? } catch { e => fail map_res_err(e) }
+            if b.resources.lookup(resource) is .Some(existing) {
+                if existing != rid {
+                    fail .Failed { message: "GetSwapChainBuffer: duplicate still-live resource id ${fmt_hex(resource)}" }
+                }
+                return .Done
+            }
+            b.resources.insert(resource, rid)
+            let _ = b.swapchain_buffer_ids.insert(resource)
+            let slot = b.swapchain_aliases.ensure(swapchain, [])
+            let vals = b.swapchain_aliases.values_view_mut()
+            vals[slot].push(resource)
+            if b.capture.target_resource == .Some(resource) {
+                b.golden_target_live = .Some((resource, rid))
+                b.pin_resource(rid)
+            }
+            .Done
+        }
+        .ResizeBuffers { swapchain, count, width, height, format, flags } => {
+            let .Some(sid) = b.swapchains.lookup(swapchain) else {
+                fail .Failed { message: "ResizeBuffers: unknown swapchain ${fmt_hex(swapchain)}" }
+            }
+            b.drain_unblocked_queues()
+            if b.swapchain_aliases.remove(swapchain) is .Some(aliases) {
+                for i in 0u64..aliases.len() {
+                    let a = aliases[i]
+                    let _ = b.swapchain_buffer_ids.remove(a)
+                    let _ = b.resources.remove(a)
+                }
+            }
+            try { b.dev.resize_swapchain_buffers(sid, count, width, height, format, flags)? } catch { e => fail map_res_err(e) }
+            .Done
+        }
+        .Present { swapchain, flags, .. } => {
+            let .Some(sid) = b.swapchains.lookup(swapchain) else {
+                fail .Failed { message: "Present: unknown swapchain ${fmt_hex(swapchain)}" }
+            }
+            let cur_idx = try { b.dev.swapchain_current_back_buffer_index(sid)? } catch { e => fail map_res_err(e) }
+            let bb = try { b.dev.swapchain_get_buffer(sid, cur_idx)? } catch { e => fail map_res_err(e) }
+            b.last_presented = .Some((swapchain, bb))
+            b.pin_resource(bb)
+            if b.capture.enabled && !b.captured_this_frame {
+                b.maybe_capture_frame(false)?
+            }
+            // Force sync_interval = 0 so headless replay never sleeps for vsync.
+            try { b.dev.swapchain_present(sid, 0u32, flags)? } catch { e => fail map_res_err(e) }
+            .Done
+        }
+        .FrameEnd { .. } => {
+            if b.capture.enabled && !b.captured_this_frame {
+                b.maybe_capture_frame(false)?
+            }
+            b.current_frame += 1u64
+            b.captured_this_frame = false
+            .Done
+        }
+    }
+}
+
+/// Drain all submitted queues and perform fallback golden capture if requested.
+pub fn MetalBackend.finish(mut b: MetalBackend) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { BackendError } {
+    if b.destroyed {
+        return
+    }
+    b.wait_all_idle_checked()?
+    if b.capture.enabled {
+        b.maybe_capture_frame(true)?
+    }
+}
+
+/// Replay `data` on a live Metal 4 `MetalBackend`, returning the `ReplayReport`
+/// and optional captured `CapturedOutput` while guaranteeing clean teardown.
+pub fn replay_metal(
+    data: [u8],
+    opts: ReplayOptions,
+    capture: MetalCaptureConfig,
+) -> (ReplayReport, Option<CapturedOutput>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ReplayError } {
+    let backend = try { MetalBackend.open(capture)? } catch { e => fail .Backend { message: e.message() } }
+    defer backend.destroy()
+    let rep = replay_trace_metal(data, mut backend, opts)?
+    let out = backend.take_captured_output()
+    (rep, out)
+}
+
+/// Replay `data` into a caller-owned `MetalBackend` (useful when inspecting live
+/// GPU buffers after replay before calling `backend.destroy()`).
+pub fn replay_trace_metal(
+    data: [u8],
+    mut backend: MetalBackend,
+    opts: ReplayOptions,
+) -> ReplayReport needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ReplayError } {
+    let reader = try { trace_format.Reader.new(data)? } catch { e => fail .Trace(e) }
+    let drv = driver_new(opts.max_messages)
+    loop {
+        match (try reader.next()) {
+            .Ok(.None) => break
+            .Err(err) => driver_record_decode_error(mut drv, err.message())
+            .Ok(.Some(rec)) => {
+                if opts.until is .Some(u) && rec.index > u {
+                    break
+                }
+                driver_before(mut drv, rec)
+                let res = try backend.call(rec, drv.objs)
+                driver_after(mut drv, rec, res)
+            }
+        }
+    }
+    let fin = try backend.finish()
+    driver_finish(move drv, backend.name(), fin, reader.truncated())
+}
