@@ -3375,3 +3375,1280 @@ test "fast op interp burst differential parity fuzz 260 sequences" {
         assert st.self_loops > 100u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// 15. Phase 4C: Opt-in data-only `FastOp` loop-kernel optimizer
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn emit_loop_prog(body: [u8], jcc_op: u8, guard_reg: u8) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let loop_bytes = body.len() + 2u64
+    if guard_reg != FAST_REG_NONE {
+        // `test r64, r64; jz +loop_bytes`
+        out.push(if guard_reg >= 8u8 { 0x4Du8 } else { 0x48u8 })
+        out.push(0x85u8)
+        let r = guard_reg & 7u8
+        out.push(0xC0u8 | (r << 3u8) | r)
+        out.push(0x74u8)
+        out.push((loop_bytes & 0xFFu64).to_u8())
+    }
+    let loop_off = out.len()
+    push_all(mut out, body)
+    out.push(jcc_op)
+    out.push(((0i64 - loop_bytes.cast_signed()) & 0xFFi64).to_u8())
+    out.push(0xC3u8)
+    (move out, loop_off)
+}
+
+priv fn make_loop_cpu(rip: u64, rsp: u64, cf: bool) -> x86_cpu.Cpu {
+    let c = x86_cpu.Cpu.new()
+    c.rip = rip
+    c.write_gpr(.RSP, rsp)
+    c.cf = cf
+    c.zf = !cf
+    c.sf = cf
+    c.of = !cf
+    c.pfv = if cf { 0x03u8 } else { 0x01u8 }
+    c
+}
+
+priv fn fill_pattern_mem(addr: u64, len: u64, seed: u64) needs { port_guest_mem.GuestMemSys } {
+    let s = seed
+    let buf: [u8; 256] = [0u8; 256]
+    let off: u64 = 0u64
+    while off < len {
+        let rem = len - off
+        let chunk = if rem < 256u64 { rem } else { 256u64 }
+        for j in 0u64..chunk {
+            let v = (rng_next(mut s) & 0xFFu64).to_u8()
+            buf[j] = if v == 0u8 { 0x5Au8 } else { v }
+        }
+        port_guest_mem.GuestMemSys.write_from(addr + off, buf, chunk)
+        off += chunk
+    }
+}
+
+priv fn assert_mem_eq(a: u64, b: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let ba: [u8; 256] = [0u8; 256]
+    let bb: [u8; 256] = [0u8; 256]
+    let off: u64 = 0u64
+    while off < len {
+        let rem = len - off
+        let chunk = if rem < 256u64 { rem } else { 256u64 }
+        port_guest_mem.GuestMemSys.read_into(a + off, mut ba, chunk)
+        port_guest_mem.GuestMemSys.read_into(b + off, mut bb, chunk)
+        for j in 0u64..chunk {
+            assert ba[j] == bb[j]
+        }
+        off += chunk
+    }
+}
+
+priv fn write_prog_at(addr: u64, prog: Vec<u8>) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    wr_bytes(addr, prog.view_of())?
+}
+
+test "fast loop layout opt-in env invalidation and clock eviction" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let before_cg = code_gen()
+        let before_vg = va_gen()
+        let ps = port_guest_mem.page_size()
+        let code_len = ps * 6u64
+        let code = port_guest_mem.vm_alloc(0u64, code_len, port_guest_mem.PROT_RW, false)?
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_CODE_GEN, before_cg)
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_VA_GEN, before_vg)
+            assert_tls_eq(before)
+        }
+        let top = stack + stack_len - 0x40u64
+        wr_u64(top, DEFAULT_RETURN_SENTINEL)?
+
+        // 1. Exact ABI sizes & constants (256 KiB = 4096 * 64 B; BlkEntry stays 48 B).
+        assert std.mem.size_of<LoopPlan>() == 64u64
+        assert std.mem.size_of<LoopPlan>() == LOOP_PLAN_SIZE_BYTES
+        assert std.mem.size_of<BlkEntry>() == 48u64
+        assert std.mem.size_of<FastLoopStats>() == 40u64
+        assert MAX_LOOP_PLANS == 4096u64
+        assert MAX_LOOP_PLANS * LOOP_PLAN_SIZE_BYTES == 262144u64
+        assert LOOP_KERNEL_COUNT == 12u8
+        assert LOOP_MAX_BLK_INSNS == 24u8
+        assert ENV_PORT_INTERP_LOOPS == "PORT_INTERP_LOOPS"
+
+        // 2. Env toggle helper (`PORT_INTERP_LOOPS`).
+        provide { std.sys.Env.Test } {
+            let eng = ExecEngine.new()
+            assert !eng.is_fast_loops_enabled()
+            assert !eng.fast_cache.is_fast_loops_enabled()
+            assert !fast_loops_env_enabled()
+            assert !eng.configure_fast_loops_from_env()
+            std.sys.Env.Test.set(ENV_PORT_INTERP_LOOPS, "0")
+            assert !fast_loops_env_enabled()
+            std.sys.Env.Test.set(ENV_PORT_INTERP_LOOPS, "false")
+            assert !fast_loops_env_enabled()
+            std.sys.Env.Test.set(ENV_PORT_INTERP_LOOPS, " 1 ")
+            assert fast_loops_env_enabled()
+            assert eng.configure_fast_loops_from_env()
+            assert eng.is_fast_loops_enabled()
+            std.sys.Env.Test.set(ENV_PORT_INTERP_LOOPS, "true")
+            assert fast_loops_env_enabled()
+            std.sys.Env.Test.set(ENV_PORT_INTERP_LOOPS, "YES")
+            assert fast_loops_env_enabled()
+            std.sys.Env.Test.set(ENV_PORT_INTERP_LOOPS, "on")
+            assert fast_loops_env_enabled()
+            eng.enable_fast_loops(false)
+            assert !eng.is_fast_loops_enabled()
+        }
+
+        // 3. Default disabled: zero plan allocations and zero compilations.
+        let bc = FastBlockCache.new()
+        let dc = DecodeCache.new()
+        let hooks = HookRegistry.new()
+        let ictx = x86_interp.InterpCtx.default().with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+        let (p_cd, _) = emit_loop_prog([0x48u8, 0xFFu8, 0xC9u8], 0x75u8, FAST_REG_NONE)
+        write_prog_at(code, p_cd)?
+        let cpu = make_loop_cpu(code, top, true)
+        cpu.write_gpr(.RCX, 100u64)
+        assert bc.run_burst(mut cpu, ictx, 1000u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 201u64 }
+        assert bc.loop_plans.is_empty()
+        assert bc.loop_stats() == FastLoopStats {}
+
+        // 4. Enable + compile + verify negative caches (K_GENERIC, count > 24, hooked entry).
+        bc.enable_fast_loops(true)
+        assert bc.is_fast_loops_enabled()
+        let c1 = make_loop_cpu(code, top, true)
+        c1.write_gpr(.RCX, 100u64)
+        assert bc.run_burst(mut c1, ictx, 1000u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 201u64 }
+        assert bc.loop_stats().plans_compiled == 1u64
+        assert bc.loop_stats().loop_iters == 98u64
+        assert bc.loop_stats().loop_steps == 196u64
+        assert bc.loop_stats().loop_entries == 1u64
+        if bc.peek_loop_plan(code) is .Some(pl) {
+            assert pl.loop_kind() == .CountDown
+        } else {
+            assert false
+        }
+        // Warm re-entry hits immediately on entry (99 batched + 1 tail).
+        let c2 = make_loop_cpu(code, top, false)
+        c2.write_gpr(.RCX, 100u64)
+        assert bc.run_burst(mut c2, ictx, 1000u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 201u64 }
+        assert bc.loop_stats().plans_compiled == 1u64
+        assert bc.loop_stats().loop_iters == 197u64
+
+        // `K_GENERIC` (`pause`? No, `lock inc qword [rsp-16]`) is rejected without occupying a plan slot.
+        let p_gen_addr = code + 0x40u64
+        wr_u64(top - 16u64, 0u64)?
+        let (p_gen, _) = emit_loop_prog([0xF0u8, 0x48u8, 0xFFu8, 0x44u8, 0x24u8, 0xF0u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, FAST_REG_NONE)
+        write_prog_at(p_gen_addr, p_gen)?
+        let cg_cpu = make_loop_cpu(p_gen_addr, top, false)
+        cg_cpu.write_gpr(.RCX, 10u64)
+        assert bc.run_burst(mut cg_cpu, ictx, 1000u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 31u64 }
+        assert rd_u64(top - 16u64)? == 10u64
+        assert bc.peek_loop_plan(p_gen_addr).is_none()
+        assert bc.loop_stats().plans_compiled == 1u64
+
+        // `count > 24` (25 NOPs + `dec rcx` + `jnz` = 27 insns) is rejected.
+        let p_big_addr = code + 0x80u64
+        let big_body: Vec<u8> = []
+        for _ in 0u64..25u64 { big_body.push(0x90u8) }
+        push_all(mut big_body, [0x48u8, 0xFFu8, 0xC9u8])
+        let (p_big, _) = emit_loop_prog(big_body.view_of(), 0x75u8, FAST_REG_NONE)
+        write_prog_at(p_big_addr, p_big)?
+        let cb_cpu = make_loop_cpu(p_big_addr, top, false)
+        cb_cpu.write_gpr(.RCX, 5u64)
+        assert bc.run_burst(mut cb_cpu, ictx, 1000u64, hooks, mut dc)
+            == .Stopped { stop: .Returned, call_rip: 0u64, steps: 136u64 }
+        assert bc.peek_loop_plan(p_big_addr).is_none()
+        assert bc.loop_stats().plans_compiled == 1u64
+
+        // `add rcx, -1; jae loop` (CF semantics differ from `sub rcx, 1`) is rejected and exact.
+        let p_addneg = code + 0x100u64
+        let (p_an, _) = emit_loop_prog([0x48u8, 0x83u8, 0xC1u8, 0xFFu8], 0x73u8, FAST_REG_NONE)
+        write_prog_at(p_addneg, p_an)?
+        let an_f = make_loop_cpu(p_addneg, top, false)
+        an_f.write_gpr(.RCX, 5u64)
+        let an_r = clone_cpu_for_diff(an_f)
+        assert_outcome_eq(
+            bc.run_burst(mut an_f, ictx, 100u64, hooks, mut dc),
+            run_ref_interp(mut an_r, ictx, 100u64, ps),
+        )
+        assert_cpu_identical(an_f, an_r)
+        assert bc.peek_loop_plan(p_addneg).is_none()
+
+        // 5. Targeted invalidation, clear, code_gen, va_gen, and hook-gen epoch sync.
+        let p_cd2_addr = code + 0x140u64
+        write_prog_at(p_cd2_addr, p_cd)?
+        let c3 = make_loop_cpu(p_cd2_addr, top, false)
+        c3.write_gpr(.RCX, 5u64)
+        let _ = bc.run_burst(mut c3, ictx, 100u64, hooks, mut dc)
+        assert bc.peek_loop_plan(code).is_some() && bc.peek_loop_plan(p_cd2_addr).is_some()
+        assert bc.invalidate_range(code, 2u64) == 1u64
+        assert bc.peek_loop_plan(code).is_none() && bc.peek_loop_plan(p_cd2_addr).is_some()
+
+        let _ = bump_code_gen()
+        bc.sync_epochs(hooks.generation())
+        assert bc.peek_loop_plan(p_cd2_addr).is_none() && bc.loop_plans.is_empty()
+
+        let c4 = make_loop_cpu(p_cd2_addr, top, false)
+        c4.write_gpr(.RCX, 5u64)
+        let _ = bc.run_burst(mut c4, ictx, 100u64, hooks, mut dc)
+        assert bc.peek_loop_plan(p_cd2_addr).is_some()
+        let _ = bump_va_gen()
+        bc.sync_epochs(hooks.generation())
+        assert bc.loop_plans.is_empty()
+
+        let c5 = make_loop_cpu(p_cd2_addr, top, false)
+        c5.write_gpr(.RCX, 5u64)
+        let _ = bc.run_burst(mut c5, ictx, 100u64, hooks, mut dc)
+        assert bc.peek_loop_plan(p_cd2_addr).is_some()
+        let _ = hooks.register(0x7FFF_2222_0000u64, "m", "f", HOOK_FLAG_NONE)?
+        bc.sync_epochs(hooks.generation())
+        assert bc.loop_plans.is_empty()
+
+        bc.reset_stats()
+        assert bc.loop_stats() == FastLoopStats {}
+
+        // 6. Bounded 4096-entry cache & second-chance clock eviction.
+        //    Place each 6-byte `dec rcx; jnz -5; ret` at an 8-byte-aligned address at least
+        //    24 bytes before any page end (so `fill_fast_block` never splits `jnz` off), and
+        //    avoid direct-mapped `BlkEntry` slot collisions so all 4096 plans are live at once.
+        let ev_bc = FastBlockCache.with_capacity(65536u64, 65536u64)
+        ev_bc.enable_fast_loops(true)
+        let ev_dc = DecodeCache.new()
+        let addrs: Vec<u64> = Vec.with_capacity(MAX_LOOP_PLANS + 64u64)
+        let scan_off: u64 = 0u64
+        while addrs.len() < MAX_LOOP_PLANS + 64u64 {
+            let page_rem = ps - (scan_off & (ps - 1u64))
+            if page_rem < 24u64 {
+                scan_off += page_rem
+                continue
+            }
+            let a = code + scan_off
+            scan_off += 8u64
+            let taken = !ev_bc.blocks.is_empty()
+                && (ev_bc.blocks[fast_block_slot(ev_bc, a)].gen == ev_bc.gen
+                    || ev_bc.blocks[fast_block_slot(ev_bc, a + 5u64)].gen == ev_bc.gen
+                    || fast_block_slot(ev_bc, a) == fast_block_slot(ev_bc, a + 5u64))
+            if taken {
+                continue
+            }
+            wr_bytes(a, [0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xFBu8, 0xC3u8])?
+            let cc = make_loop_cpu(a, top, false)
+            cc.write_gpr(.RCX, 2u64)
+            let _ = ev_bc.run_burst(mut cc, ictx, 32u64, hooks, mut ev_dc)
+            addrs.push(a)
+        }
+        let total_loops = MAX_LOOP_PLANS + 64u64
+        let est = ev_bc.loop_stats()
+        assert ev_bc.loop_plans.len() == MAX_LOOP_PLANS
+        assert est.plans_compiled == total_loops
+        assert est.plans_evicted == 64u64
+
+        // 7. Second-chance clock test: fill fresh cache to 4096 live plans, mark slot 0 hot
+        //    and slots 1..4095 cold, insert one more -> slot 0 is spared, slot 1 is evicted!
+        let clk_bc = FastBlockCache.with_capacity(65536u64, 65536u64)
+        clk_bc.enable_fast_loops(true)
+        for k in 0u64..MAX_LOOP_PLANS {
+            let cc = make_loop_cpu(addrs[k], top, false)
+            cc.write_gpr(.RCX, 2u64)
+            let _ = clk_bc.run_burst(mut cc, ictx, 32u64, hooks, mut ev_dc)
+        }
+        assert clk_bc.loop_plans.len() == MAX_LOOP_PLANS
+        assert clk_bc.loop_stats().plans_evicted == 0u64
+        for j in 1u64..MAX_LOOP_PLANS {
+            clk_bc.loop_plans[j].ref_bit = 0u8
+        }
+        clk_bc.loop_plans[0u64].ref_bit = 1u8
+        clk_bc.loop_hand = 0u16
+        let extra_addr = addrs[MAX_LOOP_PLANS]
+        let c_ex = make_loop_cpu(extra_addr, top, false)
+        c_ex.write_gpr(.RCX, 2u64)
+        let _ = clk_bc.run_burst(mut c_ex, ictx, 32u64, hooks, mut ev_dc)
+        assert clk_bc.loop_stats().plans_evicted == 1u64
+        assert clk_bc.loop_plans[0u64].rip == addrs[0u64] // spared by second chance!
+        assert clk_bc.loop_plans[0u64].ref_bit == 0u8
+        assert clk_bc.loop_plans[1u64].rip == extra_addr // cold slot evicted!
+    }
+}
+
+test "fast loop differential parity across all 12 kernels and edge cases" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let before_cg = code_gen()
+        let before_vg = va_gen()
+        let ps = port_guest_mem.page_size()
+        let code = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        let buf_len = ps * 4u64
+        let mem_f = port_guest_mem.vm_alloc(0u64, buf_len, port_guest_mem.PROT_RW, false)?
+        let mem_r = port_guest_mem.vm_alloc(0u64, buf_len, port_guest_mem.PROT_RW, false)?
+        let guard_mem = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.vm_protect(guard_mem + ps, ps, port_guest_mem.PROT_NONE)?
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, ps * 2u64)
+            let _ = try port_guest_mem.vm_free(mem_f, buf_len)
+            let _ = try port_guest_mem.vm_free(mem_r, buf_len)
+            let _ = try port_guest_mem.vm_free(guard_mem, ps * 2u64)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_CODE_GEN, before_cg)
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_VA_GEN, before_vg)
+            assert_tls_eq(before)
+        }
+        let top = stack + stack_len - 0x40u64
+        wr_u64(top, DEFAULT_RETURN_SENTINEL)?
+
+        let bc = FastBlockCache.new()
+        bc.enable_fast_loops(true)
+        let dc = DecodeCache.new()
+        let hooks = HookRegistry.new()
+        let ictx_n = x86_interp.InterpCtx.default().with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+        let ictx_t = x86_interp.InterpCtx.default().with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+        ictx_t.tso = true
+
+        // Layout inside `mem_f` / `mem_r` (64 KiB each):
+        //   src = +0x0000 (16 KiB), dst = +0x4000 (16 KiB), aux = +0x8000 (32 KiB)
+        let src_off: u64 = 0u64
+        let dst_off: u64 = 0x4000u64
+        let aux_off: u64 = 0x8000u64
+        let ns: [u64; 7] = [0u64, 1u64, 2u64, 3u64, 17u64, 256u64, 1000u64]
+        let next_code = code
+
+        // Helper: install program and run parity check for `ns`, optional `b = 1..=50`, and TSO.
+        // 1. CountDown (dec rcx; jnz) + (sub rcx, 3; jae) + (inc ecx; cmp ecx, edx; jb)
+        let (p1a, lo1a) = emit_loop_prog([0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a1a = next_code
+        write_prog_at(a1a, p1a)?
+        next_code += 0x40u64
+        let (p1b, lo1b) = emit_loop_prog([0x48u8, 0x83u8, 0xE9u8, 0x03u8], 0x73u8, FAST_REG_NONE)
+        let a1b = next_code
+        write_prog_at(a1b, p1b)?
+        next_code += 0x40u64
+        let (p1c, lo1c) = emit_loop_prog([0xFFu8, 0xC1u8, 0x39u8, 0xD1u8], 0x72u8, 2u8)
+        let a1c = next_code
+        write_prog_at(a1c, p1c)?
+        next_code += 0x40u64
+        for n in ns {
+            let cf_f = make_loop_cpu(a1a, top, (n & 1u64) != 0u64)
+            cf_f.write_gpr(.RCX, n)
+            let cf_r = clone_cpu_for_diff(cf_f)
+            let ctx = if n == 17u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut cf_f, ctx, 20000u64, hooks, mut dc), run_ref_interp(mut cf_r, ctx, 20000u64, ps))
+            assert_cpu_identical(cf_f, cf_r)
+
+            let bf = make_loop_cpu(a1b, top, true)
+            bf.write_gpr(.RCX, n)
+            let br = clone_cpu_for_diff(bf)
+            assert_outcome_eq(bc.run_burst(mut bf, ictx_n, 20000u64, hooks, mut dc), run_ref_interp(mut br, ictx_n, 20000u64, ps))
+            assert_cpu_identical(bf, br)
+
+            let df = make_loop_cpu(a1c, top, false)
+            df.write_gpr(.RCX, 0u64)
+            df.write_gpr(.RDX, n)
+            let dr = clone_cpu_for_diff(df)
+            assert_outcome_eq(bc.run_burst(mut df, ictx_n, 20000u64, hooks, mut dc), run_ref_interp(mut dr, ictx_n, 20000u64, ps))
+            assert_cpu_identical(df, dr)
+        }
+        assert (bc.peek_loop_plan(a1a + lo1a) ?? LoopPlan.empty()).loop_kind() == .CountDown
+        assert (bc.peek_loop_plan(a1b + lo1b) ?? LoopPlan.empty()).loop_kind() == .CountDown
+        assert (bc.peek_loop_plan(a1c + lo1c) ?? LoopPlan.empty()).loop_kind() == .CountDown
+        for b in 1u64..=50u64 {
+            let cf_f = make_loop_cpu(a1a, top, (b & 1u64) != 0u64)
+            cf_f.write_gpr(.RCX, 100u64)
+            let cf_r = clone_cpu_for_diff(cf_f)
+            assert_outcome_eq(bc.run_burst(mut cf_f, ictx_n, b, hooks, mut dc), run_ref_interp(mut cf_r, ictx_n, b, ps))
+            assert_cpu_identical(cf_f, cf_r)
+        }
+
+        // 2. AddConstLoop (add rax, 7; dec rcx; jnz) + (xor eax, 0x5A; inc rcx; cmp rcx, rdx; jb) + (add rax, r8; sub rcx, 1; jnz)
+        let (p2a, lo2a) = emit_loop_prog([0x48u8, 0x83u8, 0xC0u8, 0x07u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a2a = next_code
+        write_prog_at(a2a, p2a)?
+        next_code += 0x40u64
+        let (p2b, lo2b) = emit_loop_prog([0x83u8, 0xF0u8, 0x5Au8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x39u8, 0xD1u8], 0x72u8, 2u8)
+        let a2b = next_code
+        write_prog_at(a2b, p2b)?
+        next_code += 0x40u64
+        let (p2c, lo2c) = emit_loop_prog([0x4Cu8, 0x01u8, 0xC0u8, 0x48u8, 0x83u8, 0xE9u8, 0x01u8], 0x75u8, 1u8)
+        let a2c = next_code
+        write_prog_at(a2c, p2c)?
+        next_code += 0x40u64
+        for n in ns {
+            let f1 = make_loop_cpu(a2a, top, true)
+            f1.write_gpr(.RAX, 0xFFFF_FFFF_FFFF_FFF0u64)
+            f1.write_gpr(.RCX, n)
+            let r1 = clone_cpu_for_diff(f1)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, 20000u64, hooks, mut dc), run_ref_interp(mut r1, ictx_n, 20000u64, ps))
+            assert_cpu_identical(f1, r1)
+
+            let f2 = make_loop_cpu(a2b, top, false)
+            f2.write_gpr(.RAX, 0x1234_5678_9ABC_DEF0u64)
+            f2.write_gpr(.RCX, 0u64)
+            f2.write_gpr(.RDX, n)
+            let r2 = clone_cpu_for_diff(f2)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, 20000u64, hooks, mut dc), run_ref_interp(mut r2, ictx_n, 20000u64, ps))
+            assert_cpu_identical(f2, r2)
+
+            let f3 = make_loop_cpu(a2c, top, false)
+            f3.write_gpr(.RAX, 11u64)
+            f3.write_gpr(.R8, 0x0102_0304_0506_0708u64)
+            f3.write_gpr(.RCX, n)
+            let r3 = clone_cpu_for_diff(f3)
+            assert_outcome_eq(bc.run_burst(mut f3, ictx_n, 20000u64, hooks, mut dc), run_ref_interp(mut r3, ictx_n, 20000u64, ps))
+            assert_cpu_identical(f3, r3)
+        }
+        assert (bc.peek_loop_plan(a2a + lo2a) ?? LoopPlan.empty()).loop_kind() == .AddConstLoop
+        assert (bc.peek_loop_plan(a2b + lo2b) ?? LoopPlan.empty()).loop_kind() == .AddConstLoop
+        assert (bc.peek_loop_plan(a2c + lo2c) ?? LoopPlan.empty()).loop_kind() == .AddConstLoop
+        for b in 1u64..=50u64 {
+            let f1 = make_loop_cpu(a2a, top, true)
+            f1.write_gpr(.RAX, 0xFFFF_FFFF_FFFF_FFE0u64)
+            f1.write_gpr(.RCX, 50u64)
+            let r1 = clone_cpu_for_diff(f1)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, b, hooks, mut dc), run_ref_interp(mut r1, ictx_n, b, ps))
+            assert_cpu_identical(f1, r1)
+        }
+
+        // Seed deterministic data in `mem_f` and `mem_r` (identical contents).
+        fill_pattern_mem(mem_f + src_off, 16384u64, 0x1111_2222_3333_4444u64)
+        port_guest_mem.copy(mem_r + src_off, mem_f + src_off, 16384u64)?
+        fill_pattern_mem(mem_f + dst_off, 16384u64, 0x5555_6666_7777_8888u64)
+        port_guest_mem.copy(mem_r + dst_off, mem_f + dst_off, 16384u64)?
+
+        // 3. SumMem (8/16/32/64-bit: add, sub, xor, movzx)
+        let (p3a, lo3a) = emit_loop_prog([0x02u8, 0x04u8, 0x0Fu8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x39u8, 0xD1u8], 0x72u8, 2u8)
+        let a3a = next_code
+        write_prog_at(a3a, p3a)?
+        next_code += 0x40u64
+        let (p3b, lo3b) = emit_loop_prog([0x66u8, 0x2Bu8, 0x07u8, 0x48u8, 0x83u8, 0xC7u8, 0x02u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a3b = next_code
+        write_prog_at(a3b, p3b)?
+        next_code += 0x40u64
+        let (p3c, lo3c) = emit_loop_prog([0x03u8, 0x07u8, 0x48u8, 0x83u8, 0xC7u8, 0x04u8, 0x48u8, 0x39u8, 0xF7u8], 0x75u8, 1u8)
+        let a3c = next_code
+        write_prog_at(a3c, p3c)?
+        next_code += 0x40u64
+        let (p3d, lo3d) = emit_loop_prog([0x48u8, 0x03u8, 0x04u8, 0xCFu8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x39u8, 0xD1u8], 0x72u8, 2u8)
+        let a3d = next_code
+        write_prog_at(a3d, p3d)?
+        next_code += 0x40u64
+        let (p3e, lo3e) = emit_loop_prog([0x4Cu8, 0x8Bu8, 0x07u8, 0x4Cu8, 0x31u8, 0xC0u8, 0x48u8, 0x83u8, 0xC7u8, 0x08u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a3e = next_code
+        write_prog_at(a3e, p3e)?
+        next_code += 0x40u64
+        for n in ns {
+            // u8 indexed add (start at unaligned +3)
+            let sf = mem_f + src_off + 3u64
+            let sr = mem_r + src_off + 3u64
+            let f1 = make_loop_cpu(a3a, top, true)
+            f1.write_gpr(.RAX, 0xDEAD_BEEF_0000_0042u64)
+            f1.write_gpr(.RDI, sf)
+            f1.write_gpr(.RCX, 0u64)
+            f1.write_gpr(.RDX, n)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, sr)
+            let ctx = if n == 256u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut f1, ctx, 50000u64, hooks, mut dc), run_ref_interp(mut r1, ctx, 50000u64, ps))
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+
+            // u16 ptr sub (straddles 4 KiB boundary!)
+            let f2 = make_loop_cpu(a3b, top, false)
+            f2.write_gpr(.RAX, 0x1122_3344_5566_7788u64)
+            f2.write_gpr(.RDI, mem_f + 4095u64)
+            f2.write_gpr(.RCX, n)
+            let r2 = clone_cpu_for_diff(f2)
+            r2.write_gpr(.RDI, mem_r + 4095u64)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r2, ictx_n, 50000u64, ps))
+            assert (f2.gpr[7u64] - mem_f) == (r2.gpr[7u64] - mem_r)
+            f2.gpr[7u64] = 0u64
+            r2.gpr[7u64] = 0u64
+            assert_cpu_identical(f2, r2)
+
+            // u32 ptr cmp-end add
+            let f3 = make_loop_cpu(a3c, top, false)
+            f3.write_gpr(.RAX, 99u64)
+            f3.write_gpr(.RDI, mem_f + 4093u64)
+            f3.write_gpr(.RSI, mem_f + 4093u64 + n * 4u64)
+            f3.write_gpr(.RCX, n)
+            let r3 = clone_cpu_for_diff(f3)
+            r3.write_gpr(.RDI, mem_r + 4093u64)
+            r3.write_gpr(.RSI, mem_r + 4093u64 + n * 4u64)
+            assert_outcome_eq(bc.run_burst(mut f3, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r3, ictx_n, 50000u64, ps))
+            assert (f3.gpr[7u64] - mem_f) == (r3.gpr[7u64] - mem_r)
+            f3.gpr[7u64] = 0u64
+            r3.gpr[7u64] = 0u64
+            f3.gpr[6u64] = 0u64
+            r3.gpr[6u64] = 0u64
+            assert_cpu_identical(f3, r3)
+
+            // u64 indexed*8 add (straddles 4 KiB & 8 KiB)
+            let f4 = make_loop_cpu(a3d, top, false)
+            f4.write_gpr(.RAX, 7u64)
+            f4.write_gpr(.RDI, mem_f + 4091u64)
+            f4.write_gpr(.RCX, 0u64)
+            f4.write_gpr(.RDX, n)
+            let r4 = clone_cpu_for_diff(f4)
+            r4.write_gpr(.RDI, mem_r + 4091u64)
+            assert_outcome_eq(bc.run_burst(mut f4, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r4, ictx_n, 50000u64, ps))
+            f4.gpr[7u64] = 0u64
+            r4.gpr[7u64] = 0u64
+            assert_cpu_identical(f4, r4)
+
+            // u64 load+xor ptr
+            let f5 = make_loop_cpu(a3e, top, true)
+            f5.write_gpr(.RAX, 0xCAFE_BABE_1234_5678u64)
+            f5.write_gpr(.RDI, mem_f + 1u64)
+            f5.write_gpr(.RCX, n)
+            let r5 = clone_cpu_for_diff(f5)
+            r5.write_gpr(.RDI, mem_r + 1u64)
+            assert_outcome_eq(bc.run_burst(mut f5, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r5, ictx_n, 50000u64, ps))
+            assert (f5.gpr[7u64] - mem_f) == (r5.gpr[7u64] - mem_r)
+            f5.gpr[7u64] = 0u64
+            r5.gpr[7u64] = 0u64
+            assert_cpu_identical(f5, r5)
+        }
+        assert (bc.peek_loop_plan(a3a + lo3a) ?? LoopPlan.empty()).loop_kind() == .SumMem
+        assert (bc.peek_loop_plan(a3b + lo3b) ?? LoopPlan.empty()).loop_kind() == .SumMem
+        assert (bc.peek_loop_plan(a3c + lo3c) ?? LoopPlan.empty()).loop_kind() == .SumMem
+        assert (bc.peek_loop_plan(a3d + lo3d) ?? LoopPlan.empty()).loop_kind() == .SumMem
+        assert (bc.peek_loop_plan(a3e + lo3e) ?? LoopPlan.empty()).loop_kind() == .SumMem
+        for b in 1u64..=50u64 {
+            let f4 = make_loop_cpu(a3d, top, false)
+            f4.write_gpr(.RAX, 7u64)
+            f4.write_gpr(.RDI, mem_f + 4091u64)
+            f4.write_gpr(.RCX, 0u64)
+            f4.write_gpr(.RDX, 60u64)
+            let r4 = clone_cpu_for_diff(f4)
+            r4.write_gpr(.RDI, mem_r + 4091u64)
+            assert_outcome_eq(bc.run_burst(mut f4, ictx_n, b, hooks, mut dc), run_ref_interp(mut r4, ictx_n, b, ps))
+            f4.gpr[7u64] = 0u64
+            r4.gpr[7u64] = 0u64
+            assert_cpu_identical(f4, r4)
+        }
+
+        // 4. FillMem (u8 uniform, u32 uniform & non-uniform & DF=1, u64 imm)
+        let (p4a, lo4a) = emit_loop_prog([0x88u8, 0x04u8, 0x0Fu8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x39u8, 0xD1u8], 0x72u8, 2u8)
+        let a4a = next_code
+        write_prog_at(a4a, p4a)?
+        next_code += 0x40u64
+        let (p4b, lo4b) = emit_loop_prog([0x89u8, 0x07u8, 0x48u8, 0x83u8, 0xC7u8, 0x04u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a4b = next_code
+        write_prog_at(a4b, p4b)?
+        next_code += 0x40u64
+        let (p4c, lo4c) = emit_loop_prog([0x48u8, 0xC7u8, 0x07u8, 0x78u8, 0x56u8, 0x34u8, 0x12u8, 0x48u8, 0x83u8, 0xC7u8, 0x08u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a4c = next_code
+        write_prog_at(a4c, p4c)?
+        next_code += 0x40u64
+        for n in ns {
+            let f1 = make_loop_cpu(a4a, top, false)
+            f1.write_gpr(.RAX, 0xA7u64)
+            f1.write_gpr(.RDI, mem_f + dst_off + 4000u64)
+            f1.write_gpr(.RCX, 0u64)
+            f1.write_gpr(.RDX, n)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, mem_r + dst_off + 4000u64)
+            let ctx = if n == 1000u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut f1, ctx, 50000u64, hooks, mut dc), run_ref_interp(mut r1, ctx, 50000u64, ps))
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+            assert_mem_eq(mem_f + dst_off + 3992u64, mem_r + dst_off + 3992u64, 1024u64)
+
+            let f2 = make_loop_cpu(a4b, top, false)
+            f2.write_gpr(.RAX, if (n & 1u64) == 0u64 { 0x5A5A_5A5Au64 } else { 0xDEAD_BEEFu64 })
+            f2.df = n == 256u64
+            f2.write_gpr(.RDI, mem_f + dst_off + 4093u64)
+            f2.write_gpr(.RCX, n)
+            let r2 = clone_cpu_for_diff(f2)
+            r2.write_gpr(.RDI, mem_r + dst_off + 4093u64)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r2, ictx_n, 50000u64, ps))
+            assert (f2.gpr[7u64] - mem_f) == (r2.gpr[7u64] - mem_r)
+            f2.gpr[7u64] = 0u64
+            r2.gpr[7u64] = 0u64
+            assert_cpu_identical(f2, r2)
+            assert_mem_eq(mem_f + dst_off + 4088u64, mem_r + dst_off + 4088u64, 4096u64)
+
+            let f3 = make_loop_cpu(a4c, top, false)
+            f3.write_gpr(.RDI, mem_f + dst_off)
+            f3.write_gpr(.RCX, n)
+            let r3 = clone_cpu_for_diff(f3)
+            r3.write_gpr(.RDI, mem_r + dst_off)
+            assert_outcome_eq(bc.run_burst(mut f3, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r3, ictx_n, 50000u64, ps))
+            assert (f3.gpr[7u64] - mem_f) == (r3.gpr[7u64] - mem_r)
+            f3.gpr[7u64] = 0u64
+            r3.gpr[7u64] = 0u64
+            assert_cpu_identical(f3, r3)
+        }
+        assert_mem_eq(mem_f + dst_off, mem_r + dst_off, 16384u64)
+        assert (bc.peek_loop_plan(a4a + lo4a) ?? LoopPlan.empty()).loop_kind() == .FillMem
+        assert (bc.peek_loop_plan(a4b + lo4b) ?? LoopPlan.empty()).loop_kind() == .FillMem
+        assert (bc.peek_loop_plan(a4c + lo4c) ?? LoopPlan.empty()).loop_kind() == .FillMem
+        for b in 1u64..=50u64 {
+            port_guest_mem.fill(mem_f + dst_off, 0xCCu8, 512u64)?
+            port_guest_mem.fill(mem_r + dst_off, 0xCCu8, 512u64)?
+            let f2 = make_loop_cpu(a4b, top, false)
+            f2.write_gpr(.RAX, 0x1234_5678u64)
+            f2.write_gpr(.RDI, mem_f + dst_off)
+            f2.write_gpr(.RCX, 60u64)
+            let r2 = clone_cpu_for_diff(f2)
+            r2.write_gpr(.RDI, mem_r + dst_off)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, b, hooks, mut dc), run_ref_interp(mut r2, ictx_n, b, ps))
+            assert (f2.gpr[7u64] - mem_f) == (r2.gpr[7u64] - mem_r)
+            f2.gpr[7u64] = 0u64
+            r2.gpr[7u64] = 0u64
+            assert_cpu_identical(f2, r2)
+            assert_mem_eq(mem_f + dst_off, mem_r + dst_off, 512u64)
+        }
+
+        // 5. CopyMem (u8 3-reg ptr, u64 indexed*8, AND overlapping fallback!)
+        let (p5a, lo5a) = emit_loop_prog([0x8Au8, 0x06u8, 0x88u8, 0x07u8, 0x48u8, 0xFFu8, 0xC6u8, 0x48u8, 0xFFu8, 0xC7u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a5a = next_code
+        write_prog_at(a5a, p5a)?
+        next_code += 0x40u64
+        let (p5b, lo5b) = emit_loop_prog([0x48u8, 0x8Bu8, 0x04u8, 0xCEu8, 0x48u8, 0x89u8, 0x04u8, 0xCFu8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x39u8, 0xD1u8], 0x72u8, 2u8)
+        let a5b = next_code
+        write_prog_at(a5b, p5b)?
+        next_code += 0x40u64
+        for n in ns {
+            let f1 = make_loop_cpu(a5a, top, false)
+            f1.write_gpr(.RSI, mem_f + src_off + 4000u64)
+            f1.write_gpr(.RDI, mem_f + dst_off + 4005u64)
+            f1.write_gpr(.RCX, n)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RSI, mem_r + src_off + 4000u64)
+            r1.write_gpr(.RDI, mem_r + dst_off + 4005u64)
+            let ctx = if n == 256u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut f1, ctx, 50000u64, hooks, mut dc), run_ref_interp(mut r1, ctx, 50000u64, ps))
+            assert (f1.gpr[6u64] - mem_f) == (r1.gpr[6u64] - mem_r)
+            assert (f1.gpr[7u64] - mem_f) == (r1.gpr[7u64] - mem_r)
+            f1.gpr[6u64] = 0u64
+            r1.gpr[6u64] = 0u64
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+            assert_mem_eq(mem_f + dst_off + 4000u64, mem_r + dst_off + 4000u64, 1024u64)
+
+            let f2 = make_loop_cpu(a5b, top, false)
+            f2.write_gpr(.RSI, mem_f + src_off + 4093u64)
+            f2.write_gpr(.RDI, mem_f + dst_off + 4091u64)
+            f2.write_gpr(.RCX, 0u64)
+            f2.write_gpr(.RDX, n)
+            let r2 = clone_cpu_for_diff(f2)
+            r2.write_gpr(.RSI, mem_r + src_off + 4093u64)
+            r2.write_gpr(.RDI, mem_r + dst_off + 4091u64)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r2, ictx_n, 50000u64, ps))
+            f2.gpr[6u64] = 0u64
+            r2.gpr[6u64] = 0u64
+            f2.gpr[7u64] = 0u64
+            r2.gpr[7u64] = 0u64
+            assert_cpu_identical(f2, r2)
+        }
+        assert_mem_eq(mem_f + dst_off, mem_r + dst_off, 16384u64)
+        assert (bc.peek_loop_plan(a5a + lo5a) ?? LoopPlan.empty()).loop_kind() == .CopyMem
+        assert (bc.peek_loop_plan(a5b + lo5b) ?? LoopPlan.empty()).loop_kind() == .CopyMem
+        // Overlapping `CopyMem`: dst = src + 1, src + 3, src - 1, src + 0 (must fall back!).
+        let ov_deltas: [i64; 4] = [1i64, 3i64, -1i64, 0i64]
+        for d in ov_deltas {
+            fill_pattern_mem(mem_f + dst_off, 512u64, (0x9999i64 + d).cast_unsigned())
+            port_guest_mem.copy(mem_r + dst_off, mem_f + dst_off, 512u64)?
+            let it_before = bc.loop_stats().loop_iters
+            let of = make_loop_cpu(a5a, top, false)
+            let s_off = 16u64
+            let d_off = (16i64 + d).cast_unsigned()
+            of.write_gpr(.RSI, mem_f + dst_off + s_off)
+            of.write_gpr(.RDI, mem_f + dst_off + d_off)
+            of.write_gpr(.RCX, 300u64)
+            let oref = clone_cpu_for_diff(of)
+            oref.write_gpr(.RSI, mem_r + dst_off + s_off)
+            oref.write_gpr(.RDI, mem_r + dst_off + d_off)
+            assert_outcome_eq(bc.run_burst(mut of, ictx_n, 20000u64, hooks, mut dc), run_ref_interp(mut oref, ictx_n, 20000u64, ps))
+            assert bc.loop_stats().loop_iters == it_before
+            assert (of.gpr[6u64] - mem_f) == (oref.gpr[6u64] - mem_r)
+            assert (of.gpr[7u64] - mem_f) == (oref.gpr[7u64] - mem_r)
+            of.gpr[6u64] = 0u64
+            oref.gpr[6u64] = 0u64
+            of.gpr[7u64] = 0u64
+            oref.gpr[7u64] = 0u64
+            assert_cpu_identical(of, oref)
+            assert_mem_eq(mem_f + dst_off, mem_r + dst_off, 512u64)
+        }
+        for b in 1u64..=50u64 {
+            port_guest_mem.fill(mem_f + dst_off, 0x77u8, 256u64)?
+            port_guest_mem.fill(mem_r + dst_off, 0x77u8, 256u64)?
+            let f1 = make_loop_cpu(a5a, top, false)
+            f1.write_gpr(.RSI, mem_f + src_off)
+            f1.write_gpr(.RDI, mem_f + dst_off)
+            f1.write_gpr(.RCX, 60u64)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RSI, mem_r + src_off)
+            r1.write_gpr(.RDI, mem_r + dst_off)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, b, hooks, mut dc), run_ref_interp(mut r1, ictx_n, b, ps))
+            assert (f1.gpr[6u64] - mem_f) == (r1.gpr[6u64] - mem_r)
+            assert (f1.gpr[7u64] - mem_f) == (r1.gpr[7u64] - mem_r)
+            f1.gpr[6u64] = 0u64
+            r1.gpr[6u64] = 0u64
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+            assert_mem_eq(mem_f + dst_off, mem_r + dst_off, 256u64)
+        }
+
+        // 6. TransformMem (xor, add, or, and in-place, plus partial overlap fallback)
+        let (p6a, lo6a) = emit_loop_prog([0x8Au8, 0x04u8, 0x0Eu8, 0x34u8, 0xA5u8, 0x88u8, 0x04u8, 0x0Fu8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x39u8, 0xD1u8], 0x72u8, 2u8)
+        let a6a = next_code
+        write_prog_at(a6a, p6a)?
+        next_code += 0x40u64
+        let (p6b, lo6b) = emit_loop_prog([0x8Bu8, 0x06u8, 0x83u8, 0xC0u8, 0x0Du8, 0x89u8, 0x07u8, 0x48u8, 0x83u8, 0xC6u8, 0x04u8, 0x48u8, 0x83u8, 0xC7u8, 0x04u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a6b = next_code
+        write_prog_at(a6b, p6b)?
+        next_code += 0x40u64
+        let (p6c, lo6c) = emit_loop_prog([0x8Bu8, 0x04u8, 0x8Eu8, 0x44u8, 0x09u8, 0xC0u8, 0x89u8, 0x04u8, 0x8Fu8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x39u8, 0xD1u8], 0x72u8, 2u8)
+        let a6c = next_code
+        write_prog_at(a6c, p6c)?
+        next_code += 0x40u64
+        let (p6d, lo6d) = emit_loop_prog([0x66u8, 0x8Bu8, 0x07u8, 0x66u8, 0x25u8, 0xFFu8, 0x00u8, 0x66u8, 0x89u8, 0x07u8, 0x48u8, 0x83u8, 0xC7u8, 0x02u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a6d = next_code
+        write_prog_at(a6d, p6d)?
+        next_code += 0x40u64
+        for n in ns {
+            let f1 = make_loop_cpu(a6a, top, false)
+            f1.write_gpr(.RSI, mem_f + src_off + 3900u64)
+            f1.write_gpr(.RDI, mem_f + dst_off + 3900u64)
+            f1.write_gpr(.RCX, 0u64)
+            f1.write_gpr(.RDX, n)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RSI, mem_r + src_off + 3900u64)
+            r1.write_gpr(.RDI, mem_r + dst_off + 3900u64)
+            let ctx = if n == 1000u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut f1, ctx, 50000u64, hooks, mut dc), run_ref_interp(mut r1, ctx, 50000u64, ps))
+            f1.gpr[6u64] = 0u64
+            r1.gpr[6u64] = 0u64
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+
+            let f2 = make_loop_cpu(a6b, top, false)
+            f2.write_gpr(.RSI, mem_f + src_off + 4093u64)
+            f2.write_gpr(.RDI, mem_f + dst_off + 4093u64)
+            f2.write_gpr(.RCX, n)
+            let r2 = clone_cpu_for_diff(f2)
+            r2.write_gpr(.RSI, mem_r + src_off + 4093u64)
+            r2.write_gpr(.RDI, mem_r + dst_off + 4093u64)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r2, ictx_n, 50000u64, ps))
+            f2.gpr[6u64] = 0u64
+            r2.gpr[6u64] = 0u64
+            f2.gpr[7u64] = 0u64
+            r2.gpr[7u64] = 0u64
+            assert_cpu_identical(f2, r2)
+
+            let f3 = make_loop_cpu(a6c, top, false)
+            f3.write_gpr(.RSI, mem_f + src_off)
+            f3.write_gpr(.RDI, mem_f + dst_off)
+            f3.write_gpr(.R8, 0x0F00_F00Fu64)
+            f3.write_gpr(.RCX, 0u64)
+            f3.write_gpr(.RDX, n)
+            let r3 = clone_cpu_for_diff(f3)
+            r3.write_gpr(.RSI, mem_r + src_off)
+            r3.write_gpr(.RDI, mem_r + dst_off)
+            assert_outcome_eq(bc.run_burst(mut f3, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r3, ictx_n, 50000u64, ps))
+            f3.gpr[6u64] = 0u64
+            r3.gpr[6u64] = 0u64
+            f3.gpr[7u64] = 0u64
+            r3.gpr[7u64] = 0u64
+            assert_cpu_identical(f3, r3)
+
+            // In-place `src == dst` (`and ax, 0x00FF`)
+            let f4 = make_loop_cpu(a6d, top, false)
+            f4.write_gpr(.RDI, mem_f + dst_off + 200u64)
+            f4.write_gpr(.RCX, n)
+            let r4 = clone_cpu_for_diff(f4)
+            r4.write_gpr(.RDI, mem_r + dst_off + 200u64)
+            assert_outcome_eq(bc.run_burst(mut f4, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r4, ictx_n, 50000u64, ps))
+            f4.gpr[7u64] = 0u64
+            r4.gpr[7u64] = 0u64
+            assert_cpu_identical(f4, r4)
+        }
+        assert_mem_eq(mem_f + dst_off, mem_r + dst_off, 16384u64)
+        assert (bc.peek_loop_plan(a6a + lo6a) ?? LoopPlan.empty()).loop_kind() == .TransformMem
+        assert (bc.peek_loop_plan(a6b + lo6b) ?? LoopPlan.empty()).loop_kind() == .TransformMem
+        assert (bc.peek_loop_plan(a6c + lo6c) ?? LoopPlan.empty()).loop_kind() == .TransformMem
+        assert (bc.peek_loop_plan(a6d + lo6d) ?? LoopPlan.empty()).loop_kind() == .TransformMem
+        // Partial overlap `dst = src + 1` on `TransformMem` must fall back safely.
+        fill_pattern_mem(mem_f + dst_off, 512u64, 0x4242u64)
+        port_guest_mem.copy(mem_r + dst_off, mem_f + dst_off, 512u64)?
+        let tof_before = bc.loop_stats().loop_iters
+        let tof = make_loop_cpu(a6a, top, false)
+        tof.write_gpr(.RSI, mem_f + dst_off)
+        tof.write_gpr(.RDI, mem_f + dst_off + 1u64)
+        tof.write_gpr(.RCX, 0u64)
+        tof.write_gpr(.RDX, 200u64)
+        let tor = clone_cpu_for_diff(tof)
+        tor.write_gpr(.RSI, mem_r + dst_off)
+        tor.write_gpr(.RDI, mem_r + dst_off + 1u64)
+        assert_outcome_eq(bc.run_burst(mut tof, ictx_n, 20000u64, hooks, mut dc), run_ref_interp(mut tor, ictx_n, 20000u64, ps))
+        assert bc.loop_stats().loop_iters == tof_before
+        assert_mem_eq(mem_f + dst_off, mem_r + dst_off, 512u64)
+        for b in 1u64..=50u64 {
+            let f1 = make_loop_cpu(a6a, top, false)
+            f1.write_gpr(.RSI, mem_f + src_off)
+            f1.write_gpr(.RDI, mem_f + dst_off)
+            f1.write_gpr(.RCX, 0u64)
+            f1.write_gpr(.RDX, 60u64)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RSI, mem_r + src_off)
+            r1.write_gpr(.RDI, mem_r + dst_off)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, b, hooks, mut dc), run_ref_interp(mut r1, ictx_n, b, ps))
+            f1.gpr[6u64] = 0u64
+            r1.gpr[6u64] = 0u64
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+            assert_mem_eq(mem_f + dst_off, mem_r + dst_off, 128u64)
+        }
+
+        // 7. ScanEqNe (strlen, memchr indexed, pre-step `je`, wcslen) + PROT_NONE guard page!
+        let (p7a, lo7a) = emit_loop_prog([0x8Au8, 0x07u8, 0x48u8, 0xFFu8, 0xC7u8, 0x84u8, 0xC0u8], 0x75u8, FAST_REG_NONE)
+        let a7a = next_code
+        write_prog_at(a7a, p7a)?
+        next_code += 0x40u64
+        let (p7b, lo7b) = emit_loop_prog([0x8Au8, 0x04u8, 0x0Fu8, 0x48u8, 0xFFu8, 0xC1u8, 0x38u8, 0xD0u8], 0x75u8, FAST_REG_NONE)
+        let a7b = next_code
+        write_prog_at(a7b, p7b)?
+        next_code += 0x40u64
+        let (p7c, lo7c) = emit_loop_prog([0x48u8, 0xFFu8, 0xC7u8, 0x3Au8, 0x17u8], 0x74u8, FAST_REG_NONE)
+        let a7c = next_code
+        write_prog_at(a7c, p7c)?
+        next_code += 0x40u64
+        let (p7d, lo7d) = emit_loop_prog([0x66u8, 0x8Bu8, 0x07u8, 0x48u8, 0x83u8, 0xC7u8, 0x02u8, 0x66u8, 0x85u8, 0xC0u8], 0x75u8, FAST_REG_NONE)
+        let a7d = next_code
+        write_prog_at(a7d, p7d)?
+        next_code += 0x40u64
+        for n in ns {
+            // Place `n` non-NUL bytes + NUL right at `guard_mem + ps - 1` (adjacent to PROT_NONE!).
+            let start = guard_mem + ps - (n + 1u64)
+            port_guest_mem.fill(start, 0x41u8, n)?
+            wr_u8(guard_mem + ps - 1u64, 0u8)?
+            let f1 = make_loop_cpu(a7a, top, false)
+            f1.write_gpr(.RDI, start)
+            let r1 = clone_cpu_for_diff(f1)
+            let ctx = if n == 1000u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut f1, ctx, 50000u64, hooks, mut dc), run_ref_interp(mut r1, ctx, 50000u64, ps))
+            assert_cpu_identical(f1, r1)
+
+            // Indexed memchr finding 0x00 right before PROT_NONE.
+            let f2 = make_loop_cpu(a7b, top, false)
+            f2.write_gpr(.RDI, start)
+            f2.write_gpr(.RCX, 0u64)
+            f2.write_gpr(.RDX, 0u64)
+            let r2 = clone_cpu_for_diff(f2)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r2, ictx_n, 50000u64, ps))
+            assert_cpu_identical(f2, r2)
+
+            // Pre-step `je` skipping `0x41` bytes until `0x00` right before PROT_NONE.
+            let f3 = make_loop_cpu(a7c, top, false)
+            f3.write_gpr(.RDI, start - 1u64)
+            f3.write_gpr(.RDX, 0x41u64)
+            let r3 = clone_cpu_for_diff(f3)
+            assert_outcome_eq(bc.run_burst(mut f3, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r3, ictx_n, 50000u64, ps))
+            assert_cpu_identical(f3, r3)
+
+            // u16 wcslen terminating at `guard_mem + ps - 2` (and unaligned at `-3`!).
+            let wstart = guard_mem + ps - (n + 1u64) * 2u64 - (n & 1u64)
+            port_guest_mem.fill(wstart, 0x42u8, n * 2u64)?
+            wr_u16(wstart + n * 2u64, 0u16)?
+            let f4 = make_loop_cpu(a7d, top, false)
+            f4.write_gpr(.RDI, wstart)
+            let r4 = clone_cpu_for_diff(f4)
+            assert_outcome_eq(bc.run_burst(mut f4, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r4, ictx_n, 50000u64, ps))
+            assert_cpu_identical(f4, r4)
+        }
+        assert (bc.peek_loop_plan(a7a + lo7a) ?? LoopPlan.empty()).loop_kind() == .ScanEqNe
+        assert (bc.peek_loop_plan(a7b + lo7b) ?? LoopPlan.empty()).loop_kind() == .ScanEqNe
+        assert (bc.peek_loop_plan(a7c + lo7c) ?? LoopPlan.empty()).loop_kind() == .ScanEqNe
+        assert (bc.peek_loop_plan(a7d + lo7d) ?? LoopPlan.empty()).loop_kind() == .ScanEqNe
+        let scan_start = guard_mem + ps - 61u64
+        port_guest_mem.fill(scan_start, 0x58u8, 60u64)?
+        wr_u8(guard_mem + ps - 1u64, 0u8)?
+        for b in 1u64..=50u64 {
+            let f1 = make_loop_cpu(a7a, top, false)
+            f1.write_gpr(.RDI, scan_start)
+            let r1 = clone_cpu_for_diff(f1)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, b, hooks, mut dc), run_ref_interp(mut r1, ictx_n, b, ps))
+            assert_cpu_identical(f1, r1)
+        }
+
+        // 8. MinMaxMem (i32 max, i64 min, u32 min swapped cmp, u16 max)
+        let (p8a, lo8a) = emit_loop_prog([0x8Bu8, 0x14u8, 0x8Fu8, 0x39u8, 0xC2u8, 0x0Fu8, 0x4Fu8, 0xC2u8, 0x48u8, 0xFFu8, 0xC1u8, 0x4Cu8, 0x39u8, 0xC1u8], 0x72u8, 8u8)
+        let a8a = next_code
+        write_prog_at(a8a, p8a)?
+        next_code += 0x40u64
+        let (p8b, lo8b) = emit_loop_prog([0x48u8, 0x8Bu8, 0x17u8, 0x48u8, 0x39u8, 0xC2u8, 0x48u8, 0x0Fu8, 0x4Cu8, 0xC2u8, 0x48u8, 0x83u8, 0xC7u8, 0x08u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a8b = next_code
+        write_prog_at(a8b, p8b)?
+        next_code += 0x40u64
+        let (p8c, lo8c) = emit_loop_prog([0x8Bu8, 0x17u8, 0x39u8, 0xD0u8, 0x0Fu8, 0x47u8, 0xC2u8, 0x48u8, 0x83u8, 0xC7u8, 0x04u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a8c = next_code
+        write_prog_at(a8c, p8c)?
+        next_code += 0x40u64
+        for n in ns {
+            let f1 = make_loop_cpu(a8a, top, false)
+            f1.write_gpr(.RAX, 0xAAAA_0000_8000_0000u64)
+            f1.write_gpr(.RDI, mem_f + src_off + 4093u64)
+            f1.write_gpr(.RCX, 0u64)
+            f1.write_gpr(.R8, n)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, mem_r + src_off + 4093u64)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r1, ictx_n, 50000u64, ps))
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+
+            let f2 = make_loop_cpu(a8b, top, false)
+            f2.write_gpr(.RAX, 0x7FFF_FFFF_FFFF_FFFFu64)
+            f2.write_gpr(.RDI, mem_f + src_off)
+            f2.write_gpr(.RCX, n)
+            let r2 = clone_cpu_for_diff(f2)
+            r2.write_gpr(.RDI, mem_r + src_off)
+            let ctx = if n == 256u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut f2, ctx, 50000u64, hooks, mut dc), run_ref_interp(mut r2, ctx, 50000u64, ps))
+            assert (f2.gpr[7u64] - mem_f) == (r2.gpr[7u64] - mem_r)
+            f2.gpr[7u64] = 0u64
+            r2.gpr[7u64] = 0u64
+            assert_cpu_identical(f2, r2)
+
+            let f3 = make_loop_cpu(a8c, top, false)
+            f3.write_gpr(.RAX, 0xFFFF_FFFFu64)
+            f3.write_gpr(.RDI, mem_f + src_off)
+            f3.write_gpr(.RCX, n)
+            let r3 = clone_cpu_for_diff(f3)
+            r3.write_gpr(.RDI, mem_r + src_off)
+            assert_outcome_eq(bc.run_burst(mut f3, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r3, ictx_n, 50000u64, ps))
+            f3.gpr[7u64] = 0u64
+            r3.gpr[7u64] = 0u64
+            assert_cpu_identical(f3, r3)
+        }
+        assert (bc.peek_loop_plan(a8a + lo8a) ?? LoopPlan.empty()).loop_kind() == .MinMaxMem
+        assert (bc.peek_loop_plan(a8b + lo8b) ?? LoopPlan.empty()).loop_kind() == .MinMaxMem
+        assert (bc.peek_loop_plan(a8c + lo8c) ?? LoopPlan.empty()).loop_kind() == .MinMaxMem
+        for b in 1u64..=50u64 {
+            let f1 = make_loop_cpu(a8a, top, false)
+            f1.write_gpr(.RAX, 0x8000_0000u64)
+            f1.write_gpr(.RDI, mem_f + src_off)
+            f1.write_gpr(.RCX, 0u64)
+            f1.write_gpr(.R8, 60u64)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, mem_r + src_off)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, b, hooks, mut dc), run_ref_interp(mut r1, ictx_n, b, ps))
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+        }
+
+        // 9. LinkedListChase (with counter & disp=16, without counter & disp=0, plus cycle)
+        let (p9a, lo9a) = emit_loop_prog([0x48u8, 0x8Bu8, 0x7Fu8, 0x10u8, 0x48u8, 0xFFu8, 0xC0u8, 0x48u8, 0x85u8, 0xFFu8], 0x75u8, 7u8)
+        let a9a = next_code
+        write_prog_at(a9a, p9a)?
+        next_code += 0x40u64
+        let (p9b, lo9b) = emit_loop_prog([0x48u8, 0x8Bu8, 0x3Fu8, 0x48u8, 0x85u8, 0xFFu8], 0x75u8, 7u8)
+        let a9b = next_code
+        write_prog_at(a9b, p9b)?
+        next_code += 0x40u64
+        let list_base = mem_f + aux_off
+        for n in ns {
+            let head: u64 = if n == 0u64 { 0u64 } else { list_base }
+            if n > 0u64 {
+                for i in 0u64..n {
+                    let cur = list_base + i * 24u64
+                    let nxt = if i + 1u64 < n { list_base + (i + 1u64) * 24u64 } else { 0u64 }
+                    wr_u64(cur + 16u64, nxt)?
+                    wr_u64(cur, nxt)?
+                }
+            }
+            let f1 = make_loop_cpu(a9a, top, false)
+            f1.write_gpr(.RDI, head)
+            f1.write_gpr(.RAX, 0u64)
+            let r1 = clone_cpu_for_diff(f1)
+            let ctx = if n == 1000u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut f1, ctx, 50000u64, hooks, mut dc), run_ref_interp(mut r1, ctx, 50000u64, ps))
+            assert_cpu_identical(f1, r1)
+            assert f1.gpr[0u64] == n
+
+            let f2 = make_loop_cpu(a9b, top, false)
+            f2.write_gpr(.RDI, head)
+            let r2 = clone_cpu_for_diff(f2)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r2, ictx_n, 50000u64, ps))
+            assert_cpu_identical(f2, r2)
+        }
+        assert (bc.peek_loop_plan(a9a + lo9a) ?? LoopPlan.empty()).loop_kind() == .LinkedListChase
+        assert (bc.peek_loop_plan(a9b + lo9b) ?? LoopPlan.empty()).loop_kind() == .LinkedListChase
+        // 3-node cycle under budget cuts `b = 1..=50`.
+        wr_u64(list_base + 16u64, list_base + 24u64)?
+        wr_u64(list_base + 40u64, list_base + 48u64)?
+        wr_u64(list_base + 64u64, list_base)?
+        for b in 1u64..=50u64 {
+            let f1 = make_loop_cpu(a9a, top, false)
+            f1.write_gpr(.RDI, list_base)
+            let r1 = clone_cpu_for_diff(f1)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, b, hooks, mut dc), run_ref_interp(mut r1, ictx_n, b, ps))
+            assert_cpu_identical(f1, r1)
+        }
+
+        // 10. HashBytes (FNV-1a 32-bit, FNV-1a 64-bit, DJB2 64-bit)
+        let (p10a, lo10a) = emit_loop_prog([0x0Fu8, 0xB6u8, 0x17u8, 0x31u8, 0xD0u8, 0x69u8, 0xC0u8, 0x93u8, 0x01u8, 0x00u8, 0x01u8, 0x48u8, 0xFFu8, 0xC7u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a10a = next_code
+        write_prog_at(a10a, p10a)?
+        next_code += 0x40u64
+        let (p10b, lo10b) = emit_loop_prog([0x0Fu8, 0xB6u8, 0x17u8, 0x48u8, 0x31u8, 0xD0u8, 0x49u8, 0x0Fu8, 0xAFu8, 0xC0u8, 0x48u8, 0xFFu8, 0xC7u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a10b = next_code
+        write_prog_at(a10b, p10b)?
+        next_code += 0x40u64
+        let (p10c, lo10c) = emit_loop_prog([0x0Fu8, 0xB6u8, 0x14u8, 0x0Fu8, 0x48u8, 0x6Bu8, 0xC0u8, 0x21u8, 0x48u8, 0x01u8, 0xD0u8, 0x48u8, 0xFFu8, 0xC1u8, 0x4Cu8, 0x39u8, 0xC1u8], 0x72u8, 8u8)
+        let a10c = next_code
+        write_prog_at(a10c, p10c)?
+        next_code += 0x40u64
+        for n in ns {
+            let f1 = make_loop_cpu(a10a, top, false)
+            f1.write_gpr(.RAX, 0x811C_9DC5u64)
+            f1.write_gpr(.RDI, mem_f + src_off + 3900u64)
+            f1.write_gpr(.RCX, n)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, mem_r + src_off + 3900u64)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r1, ictx_n, 50000u64, ps))
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+
+            let f2 = make_loop_cpu(a10b, top, true)
+            f2.write_gpr(.RAX, 0xCBF2_9CE4_8422_2325u64)
+            f2.write_gpr(.R8, 0x0000_0100_0000_01B3u64)
+            f2.write_gpr(.RDI, mem_f + src_off + 3900u64)
+            f2.write_gpr(.RCX, n)
+            let r2 = clone_cpu_for_diff(f2)
+            r2.write_gpr(.RDI, mem_r + src_off + 3900u64)
+            let ctx = if n == 1000u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut f2, ctx, 50000u64, hooks, mut dc), run_ref_interp(mut r2, ctx, 50000u64, ps))
+            f2.gpr[7u64] = 0u64
+            r2.gpr[7u64] = 0u64
+            assert_cpu_identical(f2, r2)
+
+            let f3 = make_loop_cpu(a10c, top, false)
+            f3.write_gpr(.RAX, 5381u64)
+            f3.write_gpr(.RDI, mem_f + src_off + 3900u64)
+            f3.write_gpr(.RCX, 0u64)
+            f3.write_gpr(.R8, n)
+            let r3 = clone_cpu_for_diff(f3)
+            r3.write_gpr(.RDI, mem_r + src_off + 3900u64)
+            assert_outcome_eq(bc.run_burst(mut f3, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r3, ictx_n, 50000u64, ps))
+            f3.gpr[7u64] = 0u64
+            r3.gpr[7u64] = 0u64
+            assert_cpu_identical(f3, r3)
+        }
+        assert (bc.peek_loop_plan(a10a + lo10a) ?? LoopPlan.empty()).loop_kind() == .HashBytes
+        assert (bc.peek_loop_plan(a10b + lo10b) ?? LoopPlan.empty()).loop_kind() == .HashBytes
+        assert (bc.peek_loop_plan(a10c + lo10c) ?? LoopPlan.empty()).loop_kind() == .HashBytes
+        for b in 1u64..=50u64 {
+            let f1 = make_loop_cpu(a10a, top, false)
+            f1.write_gpr(.RAX, 0x811C_9DC5u64)
+            f1.write_gpr(.RDI, mem_f + src_off)
+            f1.write_gpr(.RCX, 60u64)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, mem_r + src_off)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, b, hooks, mut dc), run_ref_interp(mut r1, ictx_n, b, ps))
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+        }
+
+        // Seed diverse IEEE-754 f32 & f64 inputs (including -0.0, subnormals, inf, qNaN, sNaN).
+        let fp_seed: u64 = 0xCAFE_F00D_1234_5678u64
+        for i in 0u64..1024u64 {
+            let a32 = pick_fp32_bits(mut fp_seed)
+            let b32 = pick_fp32_bits(mut fp_seed)
+            wr_u32(mem_f + src_off + 4093u64 + i * 4u64, a32)?
+            wr_u32(mem_f + dst_off + 4091u64 + i * 4u64, b32)?
+            let a64 = pick_fp64_bits(mut fp_seed)
+            let b64 = pick_fp64_bits(mut fp_seed)
+            wr_u64(mem_f + aux_off + i * 8u64, a64)?
+            wr_u64(mem_f + aux_off + 16384u64 + i * 8u64, b64)?
+        }
+        port_guest_mem.copy(mem_r, mem_f, buf_len)?
+
+        // 11. FloatSum (addss, addsd) + non-default MXCSR fallback
+        let (p11a, lo11a) = emit_loop_prog([0xF3u8, 0x0Fu8, 0x58u8, 0x07u8, 0x48u8, 0x83u8, 0xC7u8, 0x04u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a11a = next_code
+        write_prog_at(a11a, p11a)?
+        next_code += 0x40u64
+        let (p11b, lo11b) = emit_loop_prog([0xF2u8, 0x0Fu8, 0x58u8, 0x04u8, 0xCFu8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x39u8, 0xD1u8], 0x72u8, 2u8)
+        let a11b = next_code
+        write_prog_at(a11b, p11b)?
+        next_code += 0x40u64
+        for n in ns {
+            let f1 = make_loop_cpu(a11a, top, false)
+            f1.xmm_set(0u8, 0xBEEF_CAFE_0000_0000u64, 0x1122_3344_5566_7788u64)
+            f1.write_gpr(.RDI, mem_f + src_off + 4093u64)
+            f1.write_gpr(.RCX, n)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, mem_r + src_off + 4093u64)
+            let ctx = if n == 1000u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut f1, ctx, 50000u64, hooks, mut dc), run_ref_interp(mut r1, ctx, 50000u64, ps))
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+
+            let f2 = make_loop_cpu(a11b, top, false)
+            f2.xmm_set(0u8, 0x8000_0000_0000_0000u64, 0x99AA_BBCC_DDEE_FF00u64)
+            f2.write_gpr(.RDI, mem_f + aux_off)
+            f2.write_gpr(.RCX, 0u64)
+            f2.write_gpr(.RDX, n)
+            let r2 = clone_cpu_for_diff(f2)
+            r2.write_gpr(.RDI, mem_r + aux_off)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r2, ictx_n, 50000u64, ps))
+            f2.gpr[7u64] = 0u64
+            r2.gpr[7u64] = 0u64
+            assert_cpu_identical(f2, r2)
+        }
+        assert (bc.peek_loop_plan(a11a + lo11a) ?? LoopPlan.empty()).loop_kind() == .FloatSum
+        assert (bc.peek_loop_plan(a11b + lo11b) ?? LoopPlan.empty()).loop_kind() == .FloatSum
+        let bad_mxcsrs: [u32; 4] = [
+            x86_cpu.MXCSR_DEFAULT | (x86_cpu.MXCSR_RC_RP.to_u32() << x86_cpu.MXCSR_RC_SHIFT),
+            x86_cpu.MXCSR_DEFAULT | (x86_cpu.MXCSR_RC_RM.to_u32() << x86_cpu.MXCSR_RC_SHIFT),
+            x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_FTZ_BIT,
+            x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_DAZ_BIT,
+        ]
+        for mx in bad_mxcsrs {
+            let it_b = bc.loop_stats().loop_iters
+            let f1 = make_loop_cpu(a11a, top, false)
+            f1.set_mxcsr(mx)
+            f1.write_gpr(.RDI, mem_f + src_off + 4093u64)
+            f1.write_gpr(.RCX, 50u64)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, mem_r + src_off + 4093u64)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, 5000u64, hooks, mut dc), run_ref_interp(mut r1, ictx_n, 5000u64, ps))
+            assert bc.loop_stats().loop_iters == it_b
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+        }
+        for b in 1u64..=50u64 {
+            let f1 = make_loop_cpu(a11a, top, false)
+            f1.xmm_set(0u8, 0x3F80_0000u64, 0x5555u64)
+            f1.write_gpr(.RDI, mem_f + src_off + 4093u64)
+            f1.write_gpr(.RCX, 40u64)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, mem_r + src_off + 4093u64)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, b, hooks, mut dc), run_ref_interp(mut r1, ictx_n, b, ps))
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+        }
+
+        // 12. DotProduct (f32 ptr, f64 indexed*8, self-dot a == b) + non-default MXCSR fallback
+        let (p12a, lo12a) = emit_loop_prog([0xF3u8, 0x0Fu8, 0x10u8, 0x0Fu8, 0xF3u8, 0x0Fu8, 0x59u8, 0x0Eu8, 0xF3u8, 0x0Fu8, 0x58u8, 0xC1u8, 0x48u8, 0x83u8, 0xC7u8, 0x04u8, 0x48u8, 0x83u8, 0xC6u8, 0x04u8, 0x48u8, 0xFFu8, 0xC9u8], 0x75u8, 1u8)
+        let a12a = next_code
+        write_prog_at(a12a, p12a)?
+        next_code += 0x40u64
+        let (p12b, lo12b) = emit_loop_prog([0xF2u8, 0x0Fu8, 0x10u8, 0x0Cu8, 0xCFu8, 0xF2u8, 0x0Fu8, 0x59u8, 0x0Cu8, 0xCEu8, 0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8, 0x48u8, 0xFFu8, 0xC1u8, 0x48u8, 0x39u8, 0xD1u8], 0x72u8, 2u8)
+        let a12b = next_code
+        write_prog_at(a12b, p12b)?
+        for n in ns {
+            let f1 = make_loop_cpu(a12a, top, false)
+            f1.xmm_set(0u8, 0xABCD_0000_0000_0000u64, 0x4433_2211u64)
+            f1.xmm_set(1u8, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64)
+            f1.write_gpr(.RDI, mem_f + src_off + 4093u64)
+            f1.write_gpr(.RSI, mem_f + dst_off + 4091u64)
+            f1.write_gpr(.RCX, n)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, mem_r + src_off + 4093u64)
+            r1.write_gpr(.RSI, mem_r + dst_off + 4091u64)
+            let ctx = if n == 1000u64 { ictx_t } else { ictx_n }
+            assert_outcome_eq(bc.run_burst(mut f1, ctx, 50000u64, hooks, mut dc), run_ref_interp(mut r1, ctx, 50000u64, ps))
+            f1.gpr[6u64] = 0u64
+            r1.gpr[6u64] = 0u64
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+
+            let f2 = make_loop_cpu(a12b, top, false)
+            f2.xmm_set(0u8, 0x3FF0_0000_0000_0000u64, 0x7777u64)
+            f2.write_gpr(.RDI, mem_f + aux_off)
+            f2.write_gpr(.RSI, mem_f + aux_off + 16384u64)
+            f2.write_gpr(.RCX, 0u64)
+            f2.write_gpr(.RDX, n)
+            let r2 = clone_cpu_for_diff(f2)
+            r2.write_gpr(.RDI, mem_r + aux_off)
+            r2.write_gpr(.RSI, mem_r + aux_off + 16384u64)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, 50000u64, hooks, mut dc), run_ref_interp(mut r2, ictx_n, 50000u64, ps))
+            f2.gpr[6u64] = 0u64
+            r2.gpr[6u64] = 0u64
+            f2.gpr[7u64] = 0u64
+            r2.gpr[7u64] = 0u64
+            assert_cpu_identical(f2, r2)
+        }
+        assert (bc.peek_loop_plan(a12a + lo12a) ?? LoopPlan.empty()).loop_kind() == .DotProduct
+        assert (bc.peek_loop_plan(a12b + lo12b) ?? LoopPlan.empty()).loop_kind() == .DotProduct
+        for mx in bad_mxcsrs {
+            let it_b = bc.loop_stats().loop_iters
+            let f2 = make_loop_cpu(a12b, top, false)
+            f2.set_mxcsr(mx)
+            f2.write_gpr(.RDI, mem_f + aux_off)
+            f2.write_gpr(.RSI, mem_f + aux_off)
+            f2.write_gpr(.RCX, 0u64)
+            f2.write_gpr(.RDX, 50u64)
+            let r2 = clone_cpu_for_diff(f2)
+            r2.write_gpr(.RDI, mem_r + aux_off)
+            r2.write_gpr(.RSI, mem_r + aux_off)
+            assert_outcome_eq(bc.run_burst(mut f2, ictx_n, 5000u64, hooks, mut dc), run_ref_interp(mut r2, ictx_n, 5000u64, ps))
+            assert bc.loop_stats().loop_iters == it_b
+            f2.gpr[6u64] = 0u64
+            r2.gpr[6u64] = 0u64
+            f2.gpr[7u64] = 0u64
+            r2.gpr[7u64] = 0u64
+            assert_cpu_identical(f2, r2)
+        }
+        for b in 1u64..=50u64 {
+            let f1 = make_loop_cpu(a12a, top, false)
+            f1.write_gpr(.RDI, mem_f + src_off + 4093u64)
+            f1.write_gpr(.RSI, mem_f + dst_off + 4091u64)
+            f1.write_gpr(.RCX, 40u64)
+            let r1 = clone_cpu_for_diff(f1)
+            r1.write_gpr(.RDI, mem_r + src_off + 4093u64)
+            r1.write_gpr(.RSI, mem_r + dst_off + 4091u64)
+            assert_outcome_eq(bc.run_burst(mut f1, ictx_n, b, hooks, mut dc), run_ref_interp(mut r1, ictx_n, b, ps))
+            f1.gpr[6u64] = 0u64
+            r1.gpr[6u64] = 0u64
+            f1.gpr[7u64] = 0u64
+            r1.gpr[7u64] = 0u64
+            assert_cpu_identical(f1, r1)
+        }
+
+        // Verify stats across all 12 kernels (all 30 distinct variants compiled & executed).
+        let lst = bc.loop_stats()
+        assert lst.plans_compiled >= 25u64
+        assert lst.loop_entries >= 12u64
+        assert lst.loop_iters > 10000u64
+        assert lst.loop_steps > 30000u64
+        assert bc.loop_plans.len() <= MAX_LOOP_PLANS
+
+        // 13. End-to-end `ExecEngine.enable_fast_loops` integration check.
+        let eng = ExecEngine.new()
+        defer { let _ = try eng.close() }
+        eng.enable_fast_loops(true)
+        assert eng.is_fast_loops_enabled()
+        let ecpu = x86_cpu.Cpu.new()
+        ecpu.write_gpr(.RSP, top)
+        ecpu.write_gpr(.RAX, 10u64)
+        let stop = eng.call_guest_no_hooks(mut ecpu, a2a, GuestArgs.regs(1000u64, 0u64, 0u64, 0u64), 20000u64)?
+        assert stop == .Returned { rax: 7010u64, xmm0_lo: 0u64, xmm0_hi: 0u64, steps: 3003u64 }
+        assert eng.fast_loop_stats().plans_compiled == 1u64
+        assert eng.fast_loop_stats().loop_iters >= 998u64
+    }
+}

@@ -526,9 +526,37 @@ priv fn interp_burst_core(
         let blk_start = blk.start.to_u64()
         let blk_count = blk.count.to_u64()
         let blk_has_hook = blk.has_host_target || !trust_hooks
+        let blk_is_self_loop = (blk.taken_rip == blk_rip || blk.fall_rip == blk_rip)
+            && blk_rip != 0u64
+            && blk_rip != sentinel
+            && blk_count > 0u64
+            && blk_count <= LOOP_MAX_BLK_INSNS.to_u64()
+            && !blk.has_generic
+            && !blk_has_hook
+        let from_backedge = false
+        let loop_skip = false
         let i: u64 = 0u64
 
         loop {
+            if i == 0u64 && bc.fast_loops_enabled && blk_is_self_loop && !loop_skip {
+                let rem_budget = budget - steps
+                if rem_budget >= blk_count * 2u64 {
+                    let (iters, skip) = try_exec_fast_loop(mut bc, slot, from_backedge, mut cpu, rem_budget, tso, gs_base)
+                    from_backedge = false
+                    if iters > 0u64 {
+                        let exec_steps = iters * blk_count
+                        steps += exec_steps
+                        bc.fast_steps += exec_steps
+                        bc.self_loops += iters
+                        bc.loop_entries += 1u64
+                        bc.loop_iters += iters
+                        bc.loop_steps += exec_steps
+                    }
+                    if skip {
+                        loop_skip = true
+                    }
+                }
+            }
             if i >= blk_count {
                 cur_rip = blk_rip + blk.len_bytes.to_u64()
                 hint_slot = blk.fall_slot.to_u64()
@@ -1080,6 +1108,7 @@ priv fn interp_burst_core(
                         bc.fast_steps += 1u64
                         if target == blk_rip && !blk_has_hook && target != sentinel && steps < budget {
                             i = 0u64
+                            from_backedge = true
                             bc.self_loops += 1u64
                         } else {
                             cur_rip = target
@@ -1160,6 +1189,7 @@ priv fn interp_burst_core(
                         bc.fast_steps += 1u64
                         if target == blk_rip && !blk_has_hook && target != sentinel && steps < budget {
                             i = 0u64
+                            from_backedge = true
                             bc.self_loops += 1u64
                         } else {
                             cur_rip = target
@@ -1205,6 +1235,7 @@ priv fn interp_burst_core(
                     bc.fast_steps += 1u64
                     if target == blk_rip && !blk_has_hook && target != sentinel && steps < budget {
                         i = 0u64
+                        from_backedge = true
                         bc.self_loops += 1u64
                     } else {
                         cur_rip = target
