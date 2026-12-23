@@ -21,17 +21,17 @@ blood/
 ## 1. Snapshot & Scope
 
 Verified on `t3/swarm-blood-port-cleanup` (excluding gitignored `.blood/` stores;
-`1,060` tracked files under `blood/packages/`):
+`1,066` tracked files under `blood/packages/`):
 
 | Metric | Value |
 |---|---|
 | Packages (`blood/packages/*`) | **`120`** (`117` libraries + `3` standalone executables) |
-| `.blood` source files | **`1,036`** files (`702,240` LOC) |
+| `.blood` source files | **`1,042`** files (`708,695` LOC) |
 | Native companion files (`.c`/`.h`/`.m`/`.S`) | **`23`** files (`20,626` LOC) |
-| Grand total (`.blood` + native) | **`1,059`** files (`722,866` LOC) *(plus `blood/packages/wwise-vorbis/gen_codebooks.py`)* |
+| Grand total (`.blood` + native) | **`1,065`** files (`729,321` LOC) *(plus `blood/packages/wwise-vorbis/gen_codebooks.py`)* |
 | `blood check --all-errors` | `ok: check` (`rc=0`) |
 | `blood lint` | `ok: 0 lint findings` (`rc=0`) |
-| `blood test` | **`1,552 / 1,552`** passed (`0` failed, `0` skipped, `0` refused; `956` executed, `596` cached) |
+| `blood test` | **`1,554 / 1,554`** passed (`0` failed, `0` skipped, `0` refused; `843` executed, `711` cached) |
 | `scripts/audit_repo_hygiene.sh` | **`[9/9]` `PASSED`** (`[7/9]` skipped without `--doctor`) |
 | Open audit findings | **`0 High / 0 Med / 0 Low`** |
 
@@ -62,9 +62,9 @@ Library packages use `snake_case` `name` in `package.blood` matching their `name
 | Win32 core (wired in `port-runner`) | 8 | `win32-com-shell`, `win32-crt`, `win32-kernel32`, `win32-ntdll`, `win32-registry`, `win32-user-gdi-advapi`, `win32-winmm`, `win32-ws2` |
 | Win32 extended (wired in `port-runner`) | 25 | `win32-audio`, `win32-bcrypt`, `win32-bink2`, `win32-cabinet`, `win32-crypt-extra`, `win32-crypt32`, `win32-d2d`, `win32-d3dcompiler`, `win32-d3dx`, `win32-dbghelp-imm`, `win32-dinput`, `win32-dsound`, `win32-gdiplus`, `win32-gpu-vendor`, `win32-input`, `win32-media-extra`, `win32-mf`, `win32-msi`, `win32-msvcp`, `win32-net`, `win32-setupapi`, `win32-shell-misc`, `win32-system-misc`, `win32-vcomp`, `win32-xaudio2` |
 | Win32 GPU shims (wired in `port-runner`) | 6 | `win32-d3d11`, `win32-d3d12-com`, `win32-d3d9`, `win32-dxgi`, `win32-opengl32`, `win32-vulkan` |
-| Win32 AppKit host (omitted from `port-runner`) | 1 | `win32-window` |
+| Win32 AppKit host (wired in `port-runner`, opt-in `--window`) | 1 | `win32-window` |
 
-*(42 `win32-*` packages total: `2` shared base + `39` wired in `port-runner` + `1` intentionally omitted from `port-runner`.)*
+*(42 `win32-*` packages total: `2` shared base + `40` wired in `port-runner` + `0` omitted.)*
 
 ---
 
@@ -84,38 +84,41 @@ All three emit `Mach-O 64-bit executable arm64` linking only Apple system librar
 
 | Binary (CLI banner) | Size | `otool -L` system libs / frameworks | Summary |
 |---|---:|---|---|
-| `port-runner 0.2.0 (blood)` | `12M` (`12,476,677` B) | `/usr/lib/libz.1.dylib`, `Security`, `CoreFoundation`, `CoreAudio`, `AudioToolbox`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `IOKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Wires **39** `win32-*` packages (8 core + 25 extended + 6 Metal 4–backed GPU shims with headless surface hooks; `win32-crt` `381` symbols / `711` entries, `win32-kernel32` `344` exports incl. file mappings, moveable `Global*`/`Local*`, synchronous `OVERLAPPED` `ReadFile`/`WriteFile`, `GetOverlappedResult{,Ex}`, and `CancelIo{,Ex}`, plus `14` canonical `ws2_32` ordinals, `blood/data/versioned_forwards.tsv` [`7,916` rows], and `db/wine12_exports.tsv` [`4,585` rows]), concurrent `CreateThread` + async `TpWork` + shared `CrtHeap` + unlocked waits with bounded timeout slices, live-streaming `StdioOutputSink`, `XMM0..3` dispatch, `x86-jit-exec` (`--jit` / `--no-jit` / `PORT_JIT`, `InterpOnly` default), pure-Blood `x86-decode-ext` (incl. packed fast scan, EVEX/AVX-512, VEX opmask, AMD XOP; zero Zydis), `XGETBV` + extended VEX ops in `x86-interp`/`x86-avx`, `X87State` + `Avx512State`, and `shareable` `port-zlib`. |
-| `port-factory 0.1.0 (blood)` | `8.7M` (`9,150,469` B) | `/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib` | **`49`** live canonical commands, **`39`** honest `rc=2` unimplemented commands; defaults static scans to `x86-decode-ext` packed fast-scan LUTs (`5.7×–9.3×` faster on full-game PE audits), embeds `vulkan-shader-hub` scanning in `app-audit`, and `doctor --repo ..` reports `10 ok, 0 failed/drifted, 1 skipped` (`rc=0`). |
-| `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | `4.2M` (`4,388,409` B) | `/usr/lib/libz.1.dylib`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreFoundation`, `CoreGraphics`, `IOKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Tier-2 live Metal 4 replay (**`60/82`** trace calls), `--shaders`, and `--golden` (Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
+| `port-runner 0.2.0 (blood)` | `12M` (`12,810,197` B) | `/usr/lib/libz.1.dylib`, `Security`, `CoreFoundation`, `CoreAudio`, `AudioToolbox`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `IOKit`, `AppKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Wires all **40** non-base `win32-*` packages (8 core + 25 extended + 6 Metal 4–backed GPU shims + opt-in `win32-window` via `--window` / `--headless` / `PORT_HEADLESS=0`, headless default making zero `WindowAppkitFfi` calls at runtime; `124` builtin DLLs incl. `fwpuclnt.dll`; `win32-crt` `430` symbols / `801` entries + VFS-backed `crt_fs.blood`, `win32-kernel32` `345` exports, `win32-ntdll` `92` exports, `win32-user-gdi-advapi` `128` exports [`97` `user32`, `9` `gdi32`, `22` `advapi32`], `win32-com-shell` `69` unique / `82` entries, `win32-gdiplus` `197` / `226`, `18` `ws2_extra.blood` `ws2_32` exports, `blood/data/versioned_forwards.tsv` [`7,916` rows], and `db/wine12_exports.tsv` [`4,585` rows]), concurrent `CreateThread` with per-thread `ImageMapper.attach_thread_tls` static TLS + `TEB.ClientId.UniqueThread` TID parity + `tls_callbacks`, async `TpWork`, shared `CrtHeap`, abortable `EnterCriticalSection`/`AcquireSRWLock*`, unlocked blocking `GetMessage{A,W}` and waits, thread-safe `LazySlot.Busy(owner_tid)` extended dispatch and `make_vfs_snapshot`, live-streaming `StdioOutputSink`, `XMM0..3` dispatch, `x86-jit-exec` (`--jit` / `--no-jit` / `PORT_JIT`, `InterpOnly` default) with `O(1)` reverse chaining index, `HookRegistry` VA bounds, `DecodeCache(65536)`, `hot_threshold = 32`, and 8,192-slot `FastBlockSlot` cache, SSE 4.2 advertised via `CPUID`/`IsProcessorFeaturePresent`, pure-Blood `x86-decode-ext` (zero Zydis), `X87State` + `Avx512State`, and `shareable` `port-zlib`. |
+| `port-factory 0.1.0 (blood)` | `8.7M` (`9,167,013` B) | `/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib` | **`49`** live canonical commands, **`39`** honest `rc=2` unimplemented commands; defaults static scans to `x86-decode-ext` packed fast-scan LUTs (`5.7×–9.3×` faster on full-game PE audits), embeds `vulkan-shader-hub` scanning in `app-audit`, and `doctor --repo ..` reports `10 ok, 0 failed/drifted, 1 skipped` (`rc=0`). |
+| `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | `4.2M` (`4,388,405` B) | `/usr/lib/libz.1.dylib`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreFoundation`, `CoreGraphics`, `IOKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Tier-2 live Metal 4 replay (**`60/82`** trace calls), `--shaders`, and `--golden` (Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
 
-### `port-runner` omitted `win32-*` packages & `os_guests` status
+### `port-runner` windowing, GPU smoke & `os_guests` status
 
-Only **`win32-window`** (AppKit `native/window_appkit.m`, 0 DLL exports) is omitted from
-`port-runner`, keeping headless runs free of `AppKit.framework`. All **6 GPU shims** (`win32-dxgi`,
-`win32-d3d12-com`, `win32-d3d11`, `win32-vulkan`, `win32-d3d9`, `win32-opengl32`) are wired lazily
-with headless surface/present hooks (`win32-d3d9` receives `std.sys.Env.Empty` and
-`sm13_metal.Sm13ArtifactStore.Unavailable`). A real `x86_64-windows-gnu` smoke guest calling
-`CreateDXGIFactory1` + `EnumAdapters1`, `D3D12CreateDevice` (`12_0`), `D3D11CreateDevice`
-(`0xb100`), `vkEnumerateInstanceVersion` (`0x403000`), `Direct3DCreate9(32)`, and `glGetError()`
-passed with `0` failures in both `InterpOnly` and `--jit` on live Metal 4 hardware.
+All **40** non-base `win32-*` packages are wired into `port-runner` (`0` omitted). **`win32-window`**
+(AppKit `native/window_appkit.m`, 0 DLL exports) is enabled lazily only when `--window` or
+`PORT_HEADLESS=0` is passed; headless mode is the default and invokes zero `WindowAppkitFfi` calls
+at runtime (`RunnerDxgiSurfaceHook` and `RunnerVulkanSurfaceHook` fall back to headless surfaces,
+and `win32-d3d9` receives `std.sys.Env.Empty` and `sm13_metal.Sm13ArtifactStore.Unavailable`). A
+real `x86_64-windows-gnu` smoke guest calling `CreateDXGIFactory1` + `EnumAdapters1`,
+`D3D12CreateDevice` (`12_0`), `D3D11CreateDevice` (`0xb100`), `vkEnumerateInstanceVersion`
+(`0x403000`), `Direct3DCreate9(32)`, and `glGetError()` passed with `0` failures in both
+`InterpOnly` (`0.05s`) and `--jit` (`0.06s`) on live Metal 4 hardware, and a 29-check VFS-backed
+CRT file I/O guest (including traversal rejection) passed in both `InterpOnly` and `--jit`
+(`0.01s`).
 
-**Unmodified `crates/port-loader/tests/os_guests/*.c` (`8 / 10` passing)** — compiled with
-`zig cc -target x86_64-windows-gnu -O2 -Wall -Wextra` (100% `InterpOnly` / `--jit` parity across
-all 10 guests; each guest shows 1 static unforwarded `kernel32.dll!__C_specific_handler` import
-unused on the passing path):
+**Unmodified `crates/port-loader/tests/os_guests/*.c` (`10 / 10` passing)** — compiled with
+`zig cc -target x86_64-windows-gnu -O2 -Wall -Wextra` (`0` static unresolved imports on all 10
+guests after exposing `kernel32`/`kernelbase!__C_specific_handler`; 100% `InterpOnly` / `--jit`
+parity with `0` diffs):
 
-| Guest | `InterpOnly` `rc` (time) | `--jit` `rc` (time) | Result / exact remaining blocker |
+| Guest | `InterpOnly` `rc` (time) | `--jit` `rc` (time) | Result |
 |---|---|---|---|
-| `process_crt` | `0` (`0.02s`) | `0` (`0.03s`) | `PASS process_crt` |
-| `system_time` | `0` (`0.05s`) | `0` (`0.06s`) | `PASS system_time` |
-| `messages_security` | `0` (`0.02s`) | `0` (`0.03s`) | `PASS messages_security` |
-| `winsock_msg` | `0` (`0.02s`) | `0` (`0.03s`) | `PASS winsock_msg` |
-| `sync_timer` | `0` (`0.03s`) | `0` (`0.04s`) | `PASS sync_timer` |
-| `memory_file` | `0` (`0.03s`) | `0` (`0.03s`) | `PASS memory_file` (`CreateFileMapping{A,W}` / `MapViewOfFile{,Ex}` / `UnmapViewOfFile` / `FlushViewOfFile` wired) |
-| `threadpool` | `0` (`0.08s`) | `0` (`0.08s`) | `PASS threadpool` (concurrent `CreateThread` + async `TpWork` + unlocked waits) |
-| `module` | `0` (`0.03s`) | `0` (`0.03s`) | `PASS module` (concurrent `CreateThread` + `DLL_THREAD_ATTACH`/`DETACH`) |
-| `win32_bindings` | `1` (`0.03s`) | `1` (`0.03s`) | `FAIL: line 337: automation() == 0 (last error 127)` (`VarI8FromI1` missing) |
-| `win32_services` | `1` (`0.03s`) | `1` (`0.02s`) | `FAIL: line 340: desktop_ordinals() == 0 (last error 182)` (`GetProcessUIContextInformation` missing; all 9 `Global*`/`Local*` exports now resolved, `63/64` static imports) |
+| `process_crt` | `0` (`0.01s`) | `0` (`0.02s`) | `PASS process_crt` |
+| `system_time` | `0` (`0.05s`) | `0` (`0.05s`) | `PASS system_time` |
+| `messages_security` | `0` (`0.01s`) | `0` (`0.02s`) | `PASS messages_security` |
+| `winsock_msg` | `0` (`0.01s`) | `0` (`0.02s`) | `PASS winsock_msg` |
+| `sync_timer` | `0` (`0.03s`) | `0` (`0.03s`) | `PASS sync_timer` |
+| `memory_file` | `0` (`0.02s`) | `0` (`0.02s`) | `PASS memory_file` |
+| `threadpool` | `0` (`0.07s`) | `0` (`0.07s`) | `PASS threadpool` |
+| `module` | `0` (`0.03s`) | `0` (`0.04s`) | `PASS module` |
+| `win32_bindings` | `0` (`0.02s`) | `0` (`0.02s`) | `PASS win32_bindings` |
+| `win32_services` | `0` (`0.02s`) | `0` (`0.02s`) | `PASS win32_services` |
 
 ---
 
@@ -135,9 +138,12 @@ unused on the passing path):
   fixtures break down as: `8` HS, `6` DS, `3` MS, `1` DXR library (gated upstream in `dxil-parse`),
   `4` GS adjacency, `1` GS multi-stream, and `45` CS/VS/PS items.
 - **`spirv-msl`:** **`55`** supported `GLSL.std.450` ops (including `Radians`, `Degrees`, `NMin`,
-  `NMax`, and `NClamp`). On the Alan Wake 2 install (`48` PEs, `1,767` unique embedded shaders,
-  `precompile-shaders --translate-only`): **`995`** `Ok` (`772` unsupported, `0` invalid/failed) in
-  `strict` and **`1,115`** `Ok` (`63.1%`, `652` unsupported, `0` invalid/failed) in `compat`.
+  `NMax`, and `NClamp`), plus `OpImageGather`, `OpImageDrefGather`, and `OpMemoryBarrier`. On the
+  Alan Wake 2 install (`48` PEs, `1,767` unique embedded shaders,
+  `precompile-shaders --translate-only`): **`1,023`** `Ok` (`744` unsupported, `0` invalid/failed;
+  `1.52s`) in `strict` and **`1,143`** `Ok` (`64.7%`, `624` unsupported, `0` invalid/failed;
+  `1.55s`) in `compat` (`224 / 225` SPIR-V `Ok`; only `1` unstructured `OpBranchConditional`
+  without `OpSelectionMerge` remains).
 - **Live-Metal test gating:** live-Metal shader tests guard on `find_metal_compiler()` and
   `DXIL_REQUIRE_METAL=1`, so CLT-only hosts skip cleanly while Xcode hosts compile live with
   `xcrun -sdk macosx metal -std=metal4.0`.
@@ -477,9 +483,9 @@ Reserved non-guest range: `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)` (`BAN
 
 ### Top-byte handle tags (`<< 56`, `blood/packages/win32-*/`)
 
-All 39 tag constants checked by `scripts/audit_repo_hygiene.sh` `[9/9]` (`36` distinct non-zero top
+All 41 tag constants checked by `scripts/audit_repo_hygiene.sh` `[9/9]` (`38` distinct non-zero top
 bytes, `0` collisions; `0x00` is untagged kernel/`SOCKET` handles and `0xFF` is excluded; `0x39`
-`'9'` is reserved in `port-runner` as `THREAD_HANDLE_TAG`; `0x55` `'U'` is currently unused):
+`'9'` is reserved in `port-runner` as `THREAD_HANDLE_TAG`):
 
 | Top byte | ASCII | Package | Constant(s) |
 |---:|:---:|---|---|
@@ -493,6 +499,7 @@ bytes, `0` collisions; `0x00` is untagged kernel/`SOCKET` handles and `0xFF` is 
 | `0x36` | `'6'` | `win32-gdiplus` | `GDIPLUS_HANDLE_TAG` |
 | `0x37` | `'7'` | `win32-media-extra` | `MEDIA_EXTRA_HANDLE_TAG` |
 | `0x38` | `'8'` | `win32-kernel32` | `FIND_HANDLE_TAG` |
+| `0x3A` | `':'` | `win32-user-gdi-advapi` | `HICON_HANDLE_TAG` |
 | `0x41` | `'A'` | `win32-shell-misc` | `DPA_HANDLE_TAG` |
 | `0x42` | `'B'` | `win32-cabinet` | `HFDI_STREAM_HANDLE_TAG` |
 | `0x43` | `'C'` | `win32-crypt32` | `HCERTSTORE_TAG` |
@@ -513,6 +520,7 @@ bytes, `0` collisions; `0x00` is untagged kernel/`SOCKET` handles and `0xFF` is 
 | `0x52` | `'R'` | `win32-registry` | `HKEY_TAG` |
 | `0x53` | `'S'` | `win32-setupapi` | `HDEVINFO_HANDLE_TAG` |
 | `0x54` | `'T'` | `win32-user-gdi-advapi` | `TOKEN_HANDLE_TAG` |
+| `0x55` | `'U'` | `win32-user-gdi-advapi` | `HBITMAP_HANDLE_TAG` |
 | `0x56` | `'V'` | `win32-vcomp` | Subdivided by 32-bit ASCII prefix: `CRITSEC_TOKEN_TAG` (`0x5643_4353_0000_0000`, `"VCCS"`), `LOCK_TOKEN_TAG` (`0x5643_4C4B_0000_0000`, `"VCLK"`), `NEST_LOCK_TOKEN_TAG` (`0x5643_4E4C_0000_0000`, `"VCNL"`) |
 | `0x57` | `'W'` | `win32-user-gdi-advapi` | `HWND_HANDLE_TAG` *(intentional cross-package alias: `win32-window/native/window_appkit.m` `ASPF_WIN_TAG_WINDOW = 0x5700000000000000ULL`)* |
 | `0x58` | `'X'` | `win32-shell-misc` | `THEME_HANDLE_TAG` |
