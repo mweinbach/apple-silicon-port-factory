@@ -282,7 +282,7 @@ priv fn lower_lock_alu_bin(
                 let dst = if (live_out & F_PF) != 0u8 { R_T2 } else { R_ZR }
                 em.a.logic_rr(x, 3u32, dst, R_T0, R_T1, 0u32, 0u32)
                 let mem: u8 = if (live_out & F_PF) != 0u8 {
-                    em.a.str(8u32, R_T2, R_CPU, O_PFV)
+                    em.a.str(8u32, R_T2, em.cpu_reg(), O_PFV)
                     F_PF
                 } else {
                     0u8
@@ -459,11 +459,12 @@ priv fn lower_cmpxchg16b(
     em.a.patch(st_fail, retry)
 
     let need_zf = (em.cur_live_out & F_ZF) != 0u8
+    let cpu_r = em.cpu_reg()
     // Success: full barrier + `ZF = 1` (other flags and `RDX:RAX` unchanged).
     em.a.dmb_ish()
     if need_zf {
         em.a.movz(false, R_TMP, 1u32, 0u32)
-        em.a.str(8u32, R_TMP, R_CPU, O_ZF)
+        em.a.str(8u32, R_TMP, cpu_r, O_ZF)
     }
     let done = em.a.b()
 
@@ -472,7 +473,7 @@ priv fn lower_cmpxchg16b(
     em.a.clrex()
     em.a.dmb_ish()
     if need_zf {
-        em.a.str(8u32, R_ZR, R_CPU, O_ZF)
+        em.a.str(8u32, R_ZR, cpu_r, O_ZF)
     }
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RAX.to_u8(), R_T0)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RDX.to_u8(), R_T1)

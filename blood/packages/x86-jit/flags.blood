@@ -110,10 +110,11 @@ pub fn compile_stats(block: CompiledBlock) -> CompileStats {
     let flag_loads: u64 = 0u64
     let bcond_count: u64 = 0u64
     let cbz_cbnz_count: u64 = 0u64
+    let cpu_r = if block.is_pinned { PINNED_CPU_REG } else { R_CPU }
     for w in block.aot_words {
         let rn = (w >> 5) & 0x1Fu32
         let imm12 = (w >> 10) & 0xFFFu32
-        if rn == R_CPU && is_flag_byte_off(imm12) {
+        if rn == cpu_r && is_flag_byte_off(imm12) {
             if (w & 0xFFC0_0000u32) == 0x3900_0000u32 {
                 flag_stores += 1u64
             } else if (w & 0xFFC0_0000u32) == 0x3940_0000u32 {
@@ -587,6 +588,7 @@ priv fn emit_flush_flag_state_to_cpu(
     mut a: a64_encode.Asm,
     fs: FlagState,
     need: u8,
+    cpu_r: u32,
 ) -> FlagState {
     let cur = fs
     let todo = need & cur.host & clear_f(F_ALL, cur.mem)
@@ -596,7 +598,7 @@ priv fn emit_flush_flag_state_to_cpu(
     if (todo & F_PF) != 0u8 && cur.src == .Fcmp {
         // `PF = VS`, so `pfv = VC` (`0` = even popcount -> PF=1, `1` = odd -> PF=0).
         a.cset(R_TMP, a64_encode.VC)
-        a.str(8u32, R_TMP, R_CPU, O_PFV)
+        a.str(8u32, R_TMP, cpu_r, O_PFV)
         cur.mem = cur.mem | F_PF
     }
     let nzcv_todo = todo & F_NZCV
@@ -608,10 +610,10 @@ priv fn emit_flush_flag_state_to_cpu(
             let is_const_zero = (cur.src == .Logic && (f == F_CF || f == F_OF))
                 || (cur.src == .Fcmp && (f == F_SF || f == F_OF))
             if is_const_zero {
-                a.str(8u32, R_ZR, R_CPU, flag_off(f))
+                a.str(8u32, R_ZR, cpu_r, flag_off(f))
             } else {
                 emit_host_flag(mut a, cur.src, f, R_TMP)
-                a.str(8u32, R_TMP, R_CPU, flag_off(f))
+                a.str(8u32, R_TMP, cpu_r, flag_off(f))
             }
             cur.mem = cur.mem | f
         }
@@ -619,10 +621,10 @@ priv fn emit_flush_flag_state_to_cpu(
     cur
 }
 
-/// Flush any live flags in `need` held exclusively in `NZCV` into `[R_CPU + O_*]`.
+/// Flush any live flags in `need` held exclusively in `NZCV` into `[cpu_reg + O_*]`.
 /// Preserves `NZCV` and `R_T0..R_T5`; clobbers only `R_TMP`.
 priv fn flush_flags(mut em: Emitter, need: u8) {
-    em.flags = emit_flush_flag_state_to_cpu(mut em.a, em.flags, need)
+    em.flags = emit_flush_flag_state_to_cpu(mut em.a, em.flags, need, em.cpu_reg())
 }
 
 /// Flush `need` and mark `NZCV` no longer holding any tracked x86-64 flags.
@@ -635,7 +637,7 @@ priv fn flush_and_clobber_nzcv(mut em: Emitter, need: u8) {
 /// Compute `PF` (`even = true`) or `!PF` (`even = false`) as strictly `0`/`1`
 /// by XOR-folding `Cpu.pfv`. Preserves `NZCV`; clobbers `R_TMP` (must not alias `dst`).
 priv fn emit_eval_parity(mut em: Emitter, dst: u32, even: bool) {
-    em.a.ldr(8u32, dst, R_CPU, O_PFV)
+    em.a.ldr(8u32, dst, em.cpu_reg(), O_PFV)
     em.a.logic_rr(false, 2u32, dst, dst, dst, 1u32, 4u32)
     em.a.logic_rr(false, 2u32, dst, dst, dst, 1u32, 2u32)
     em.a.logic_rr(false, 2u32, dst, dst, dst, 1u32, 1u32)
@@ -657,7 +659,7 @@ priv fn emit_flag_to_reg(mut em: Emitter, f: u8, dst: u32) {
     } else if (em.flags.host & f) != 0u8 && !(f == F_CF && em.flags.src == .IncDec) {
         emit_host_flag(mut em.a, em.flags.src, f, dst)
     } else {
-        em.a.ldr(8u32, dst, R_CPU, flag_off(f))
+        em.a.ldr(8u32, dst, em.cpu_reg(), flag_off(f))
     }
 }
 
@@ -817,7 +819,7 @@ priv fn record_add_sub_flags(
 ) {
     let mem: u8 = if preserve_cf_mem { em.flags.mem & F_CF } else { 0u8 }
     if (live_out & F_PF) != 0u8 {
-        em.a.str(8u32, res_reg, R_CPU, O_PFV)
+        em.a.str(8u32, res_reg, em.cpu_reg(), O_PFV)
         mem = mem | F_PF
     }
     let host: u8 = if src == .IncDec { F_ZF | F_SF | F_OF } else { F_NZCV }
@@ -836,7 +838,7 @@ priv fn emit_set_szp_live(
 ) {
     let mem = mem_cf_of
     if (live_out & F_PF) != 0u8 {
-        em.a.str(8u32, res_reg, R_CPU, O_PFV)
+        em.a.str(8u32, res_reg, em.cpu_reg(), O_PFV)
         mem = mem | F_PF
     }
     if (live_out & (F_ZF | F_SF)) != 0u8 {
@@ -851,19 +853,20 @@ priv fn emit_set_szp_live(
 /// `[R_CPU + O_*]` (used inside dynamic-count shift branches that join with a
 /// `count == 0` bypass path).
 priv fn emit_store_szp_eager(mut em: Emitter, res_reg: u32, bits: u32, live_out: u8) {
+    let cpu_r = em.cpu_reg()
     if (live_out & (F_ZF | F_SF)) != 0u8 {
         emit_tst_width(mut em, res_reg, bits)
         if (live_out & F_ZF) != 0u8 {
             em.a.cset(R_TMP, a64_encode.EQ)
-            em.a.str(8u32, R_TMP, R_CPU, O_ZF)
+            em.a.str(8u32, R_TMP, cpu_r, O_ZF)
         }
         if (live_out & F_SF) != 0u8 {
             em.a.cset(R_TMP, a64_encode.MI)
-            em.a.str(8u32, R_TMP, R_CPU, O_SF)
+            em.a.str(8u32, R_TMP, cpu_r, O_SF)
         }
     }
     if (live_out & F_PF) != 0u8 {
-        em.a.str(8u32, res_reg, R_CPU, O_PFV)
+        em.a.str(8u32, res_reg, cpu_r, O_PFV)
     }
 }
 
@@ -887,18 +890,19 @@ priv fn emit_set_logic_flags_live(mut em: Emitter, res_reg: u32, bits: u32, live
         em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
         return
     }
+    let cpu_r = em.cpu_reg()
     if (live_out & (F_ZF | F_SF)) == 0u8 {
         let mem: u8 = 0u8
         if (live_out & F_CF) != 0u8 {
-            em.a.str(8u32, R_ZR, R_CPU, O_CF)
+            em.a.str(8u32, R_ZR, cpu_r, O_CF)
             mem = mem | F_CF
         }
         if (live_out & F_OF) != 0u8 {
-            em.a.str(8u32, R_ZR, R_CPU, O_OF)
+            em.a.str(8u32, R_ZR, cpu_r, O_OF)
             mem = mem | F_OF
         }
         if (live_out & F_PF) != 0u8 {
-            em.a.str(8u32, res_reg, R_CPU, O_PFV)
+            em.a.str(8u32, res_reg, cpu_r, O_PFV)
             mem = mem | F_PF
         }
         em.flags = FlagState { src: .None, host: 0u8, mem }
@@ -907,7 +911,7 @@ priv fn emit_set_logic_flags_live(mut em: Emitter, res_reg: u32, bits: u32, live
     emit_tst_width(mut em, res_reg, bits)
     let mem: u8 = 0u8
     if (live_out & F_PF) != 0u8 {
-        em.a.str(8u32, res_reg, R_CPU, O_PFV)
+        em.a.str(8u32, res_reg, cpu_r, O_PFV)
         mem = F_PF
     }
     em.flags = FlagState { src: .Logic, host: F_NZCV, mem }

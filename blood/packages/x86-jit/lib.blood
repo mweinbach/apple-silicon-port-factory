@@ -160,7 +160,8 @@ pub enum LinkKind {
     Call
 }
 
-/// Descriptor for one patchable 4-byte `NOP` / `B` chaining slot in a `CompiledBlock`.
+/// Descriptor for one patchable 4-byte chaining slot (`NOP` -> `B`, or `b.cond`/`cbz`/`cbnz`
+/// direct `±1 MiB` branch) in a `CompiledBlock`.
 @derive(Copy, Eq, Hash, Show)
 pub struct BlockLink {
     /// 32-bit word index of the patchable slot relative to `host_addr` (and `aot_words[0]`).
@@ -169,8 +170,11 @@ pub struct BlockLink {
     pub kind: LinkKind
     /// Target guest `RIP` when this edge is taken.
     pub target_rip: u64
-    /// Currently patched host target address (`0` when unpatched / `A64_NOP`).
+    /// Currently patched host target address (`0` when unpatched / `orig_word`).
     pub patched_host_addr: u64
+    /// Original unpatched 32-bit instruction word restored on unlink (`A64_NOP` for `B` slots,
+    /// or the initial `b.cond`/`cbz`/`cbnz` targeting the local cold exit stub).
+    pub orig_word: u32 = A64_NOP
 }
 
 /// Configuration controlling pure ARM64 block code generation.
@@ -213,12 +217,25 @@ pub struct JitOptions {
     /// shared per-bank `StubBank` when compiled via `compile_block_outcome_with_stubs`
     /// (standalone `compile_block_outcome` without a `StubBank` keeps self-contained exits).
     pub use_stubs: bool = false
+    /// Enable the Phase 1D register-pinned ABI (`HG[0..16]` in `x19..x28, x9..x14`,
+    /// `XCPU = x15`, `XBUD = x8` packed with lazy XMM/YMM bits, `xmm0..15` in `v16..v31`,
+    /// unified `chain_entry_offset = 0`, entered/exited via `PinnedStubBank.enter`/`exit`).
+    pub pin_regs: bool = false
+    /// Emit 1-instruction `FEAT_LRCPC2` `ldapur`/`stlur` (or `ldapr`/`stlr` when `disp == 0`)
+    /// for 16/32/64-bit TSO memory accesses instead of the inline alignment diamond.
+    /// Requires a host `SIGBUS` (`DFSC == 0x21`) handler for 16-byte-granule-crossing accesses.
+    pub lse2_tso: bool = false
+    /// When `pin_regs` is `true`, omit the 2-word entry budget guard on pure forward blocks
+    /// (giving a 0-word integer prologue; budget is still decremented at every block exit and
+    /// checked on every backward branch and indirect-CF stub entry). Set `false` for exact
+    /// mid-chain `StepLimit` checks on forward blocks.
+    pub budget_light: bool = false
 }
 
 /// Default `JitOptions`: 64 insns, 16 Ki words, TSO enabled, `stack_tso` enabled,
 /// `last_bits` tracked, exact x86 NaN propagation enabled, patchable chaining
-/// slots enabled, empty read-only range, and `hw_fpcr`/`gs_teb`/`use_stubs`
-/// disabled (standalone callers keep default bailout contracts).
+/// slots enabled, empty read-only range, and `hw_fpcr`/`gs_teb`/`use_stubs`/
+/// `pin_regs`/`lse2_tso`/`budget_light` disabled.
 pub fn JitOptions.default() -> JitOptions {
     JitOptions {
         max_insns: DEFAULT_MAX_BLOCK_INSNS
@@ -233,12 +250,16 @@ pub fn JitOptions.default() -> JitOptions {
         ro_base: 0u64
         ro_end: 0u64
         use_stubs: false
+        pin_regs: false
+        lse2_tso: false
+        budget_light: false
     }
 }
 
-/// Performance-tuned `JitOptions` for runtime/AOT execution: preserves general
-/// `tso`, `emit_chain_slots`, `hw_fpcr = true`, `gs_teb = true`, and
-/// `use_stubs = true`, while disabling `track_last_bits`, `exact_nan`, and `stack_tso`.
+/// Performance-tuned unpinned `JitOptions` for runtime/AOT execution (`pin_regs = false`
+/// until AOT switches to `PinnedStubBank.enter`): preserves general `tso`,
+/// `emit_chain_slots`, `hw_fpcr = true`, `gs_teb = true`, and `use_stubs = true`,
+/// while disabling `track_last_bits`, `exact_nan`, and `stack_tso`.
 pub fn JitOptions.new_tuned() -> JitOptions {
     JitOptions {
         max_insns: DEFAULT_MAX_BLOCK_INSNS
@@ -253,6 +274,33 @@ pub fn JitOptions.new_tuned() -> JitOptions {
         ro_base: 0u64
         ro_end: 0u64
         use_stubs: true
+        pin_regs: false
+        lse2_tso: false
+        budget_light: false
+    }
+}
+
+/// Phase 1D register-pinned `JitOptions`: `pin_regs = true`, `use_stubs = true`,
+/// `budget_light = true` (0-word prologue on pure-integer forward blocks), `tso = true`,
+/// `hw_fpcr = true`, `gs_teb = true`, `stack_tso = false`, `track_last_bits = false`,
+/// `exact_nan = false`, `lse2_tso = false`.
+pub fn JitOptions.new_pinned() -> JitOptions {
+    JitOptions {
+        max_insns: DEFAULT_MAX_BLOCK_INSNS
+        max_words: DEFAULT_MAX_BLOCK_WORDS
+        tso: true
+        track_last_bits: false
+        exact_nan: false
+        emit_chain_slots: true
+        hw_fpcr: true
+        gs_teb: true
+        stack_tso: false
+        ro_base: 0u64
+        ro_end: 0u64
+        use_stubs: true
+        pin_regs: true
+        lse2_tso: false
+        budget_light: true
     }
 }
 
@@ -277,6 +325,10 @@ pub struct CompiledBlock {
     pub branch_target: u64
     pub aot_words: Vec<u32>
     pub links: Vec<BlockLink>
+    /// `true` iff compiled for the Phase 1D register-pinned ABI (`chain_entry_offset = 0`).
+    pub is_pinned: bool = false
+    /// Byte offset from `host_addr` to the chained entry (`16` unpinned, `0` pinned).
+    pub chain_entry_offset: u32 = 16u32
 }
 
 /// Return the chained-entry host address for `block` (`0` if not yet emitted).
@@ -285,7 +337,7 @@ pub fn CompiledBlock.chain_entry_addr(block: CompiledBlock) -> u64 {
     if block.host_addr == 0u64 {
         0u64
     } else {
-        block.host_addr + CHAIN_ENTRY_BYTE_OFFSET
+        block.host_addr + block.chain_entry_offset.to_u64()
     }
 }
 
@@ -541,10 +593,17 @@ pub fn Emitter.finish_block(
         bail_kinds.push(s.kind)
     }
     let entry_rip = em.entry_rip
+    let is_pinned = em.opts.pin_regs
+    let budget_patch = em.budget_debited_at_entry && !em.budget_far_head && em.budget_sub_word != A64_NOP
+    let budget_pos = em.budget_sub_pos
+    let budget_word = em.budget_sub_word
     let links = move em.links
     let words = em.a.into_words()
     if words.is_empty() || words.len() > (std.u32.MAX / 4u32).to_u64() {
         fail .AssemblerOverflow
+    }
+    if budget_patch && budget_pos < words.len() {
+        words[budget_pos] = budget_word
     }
     let host_bytes = (words.len() * 4u64).to_u32()
     CompiledBlockWithMeta {
@@ -559,6 +618,8 @@ pub fn Emitter.finish_block(
             branch_target
             aot_words: move words
             links: move links
+            is_pinned
+            chain_entry_offset: if is_pinned { 0u32 } else { CHAIN_ENTRY_BYTE_OFFSET.to_u32() }
         }
         bail_kinds: move bail_kinds
     }
@@ -623,6 +684,59 @@ pub fn compile_block_outcome_with_stubs(
     compile_block_outcome_impl(insns, opts, exit_live_flags, eff_stub)?
 }
 
+/// Pre-scan `insns` (up to `max_insns` or the first terminator) to detect whether a
+/// pinned block needs a lazy `XMM0..15` reload check or an entry budget guard.
+priv fn prescan_pinned_block(insns: [x86_ir.DecodedInsn], max_insns: u32) -> (bool, bool) {
+    let uses_xmm = false
+    let has_backedge = false
+    let n = insns.len()
+    let cap = max_insns.to_u64()
+    let limit = if n < cap { n } else { cap }
+    let gbytes: u32 = 0u32
+    let exp_rip = if limit > 0u64 { insns[0u64].ip } else { 0u64 }
+    let k: u64 = 0u64
+    while k < limit {
+        let ins = insns[k]
+        if !ins.is_valid() || ins.len == 0u8 || ins.op_count.to_u64() > x86_ir.MAX_OPERANDS {
+            break
+        }
+        let ilen = ins.len.to_u32()
+        if gbytes > std.u32.MAX - ilen || (k > 0u64 && ins.ip != exp_rip) {
+            break
+        }
+        if !uses_xmm && ins.mnemonic != .Vzeroupper {
+            for oi in 0u8..ins.op_count {
+                let op = ins.op(oi)
+                if op.kind == .Reg
+                    && (x86_interp.xmm16_index(op.reg).is_some() || ymm16_index(op.reg).is_some())
+                {
+                    uses_xmm = true
+                }
+            }
+        }
+        if ins.mnemonic == .Jmp || ins.mnemonic == .Call || !x86_interp.jcc_cond(ins.mnemonic).is_none() {
+            if ins.op_count == 1u8 {
+                let op0 = ins.op(0u8)
+                if (op0.kind == .NearBranch || op0.kind == .Imm) && op0.imm <= ins.ip {
+                    has_backedge = true
+                }
+            }
+            break
+        }
+        if ins.mnemonic == .Ret {
+            break
+        }
+        gbytes += ilen
+        let nxt = ins.next_ip()
+        if nxt <= ins.ip {
+            break
+        }
+        exp_rip = nxt
+        k += 1u64
+    }
+    (uses_xmm, has_backedge)
+}
+
 priv fn compile_block_outcome_impl(
     insns: [x86_ir.DecodedInsn],
     opts: JitOptions,
@@ -644,7 +758,12 @@ priv fn compile_block_outcome_impl(
         let live = compute_block_liveness(cur_slice, opts, exit_mask)
         let em = emitter_new(entry_rip, opts)
         em.stub_opts = stub_opts
-        emit_prologue(mut em)
+        if opts.pin_regs {
+            let (uses_xmm, has_backedge) = prescan_pinned_block(cur_slice, opts.max_insns)
+            emit_pinned_prologue(mut em, uses_xmm, !opts.budget_light || has_backedge)
+        } else {
+            emit_prologue(mut em)
+        }
 
         let count: u32 = 0u32
         let guest_bytes: u32 = 0u32
@@ -878,6 +997,68 @@ pub fn emit_block_with_stubs(
     addr
 }
 
+/// Emit a register-pinned `block` into `arena` under strict W^X, resolving every
+/// `StubPatchSite` as a single direct ARM64 `B` targeting `bank` against the exact
+/// placement VA. Fails with `JitError.BranchOutOfRange` (without advancing `arena`)
+/// if any stub site exceeds `±128 MiB` of `bank` or `bank` is invalid.
+pub fn emit_block_with_pinned_stubs(
+    mut block: CompiledBlock,
+    stub_sites: [StubPatchSite],
+    bank: PinnedStubBank,
+    mut arena: x86_exec.JitArena,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if stub_sites.is_empty() {
+        return emit_block_to_arena(mut block, mut arena)?
+    }
+    let n = block.aot_words.len()
+    if n == 0u64 {
+        fail .EmptyBlock
+    }
+    if n > (std.u32.MAX / 4u32).to_u64() {
+        fail .AssemblerOverflow
+    }
+    if !bank.is_valid() {
+        fail .BranchOutOfRange
+    }
+    let patch_err: Option<JitError> = .None
+    let addr = try {
+        arena.build_a64(n) { mut asm =>
+            let base = asm.vbase()
+            let patched: Vec<u32> = Vec.with_capacity(n)
+            for w in block.aot_words {
+                patched.push(w)
+            }
+            for site in stub_sites {
+                let off = site.word_offset.to_u64()
+                if off >= n {
+                    patch_err = .Some(.InvalidLinkIndex)
+                    return
+                }
+                let target = bank.addr_for(site.kind)
+                let .Some(bword) = encode_chain_branch(base + off * 4u64, target) else {
+                    patch_err = .Some(.BranchOutOfRange)
+                    return
+                }
+                patched[off] = bword
+            }
+            for w in patched {
+                asm.emit(w)
+            }
+        }?
+    } catch {
+        x86_exec.ExecError.AssemblerOverflow => fail .AssemblerOverflow
+        e => {
+            if patch_err is .Some(je) {
+                fail je
+            }
+            fail .Exec(e)
+        }
+    }
+    block.host_addr = addr
+    block.host_bytes = (n * 4u64).to_u32()
+    addr
+}
+
 /// Deep-copy a `CompiledBlock` (cloning `aot_words` and `links`).
 pub fn clone_block(block: CompiledBlock) -> CompiledBlock {
     let words: Vec<u32> = Vec.with_capacity(block.aot_words.len())
@@ -899,6 +1080,8 @@ pub fn clone_block(block: CompiledBlock) -> CompiledBlock {
         branch_target: block.branch_target
         aot_words: move words
         links: move links
+        is_pinned: block.is_pinned
+        chain_entry_offset: block.chain_entry_offset
     }
 }
 

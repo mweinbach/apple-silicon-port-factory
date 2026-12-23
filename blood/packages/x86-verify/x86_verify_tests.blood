@@ -736,3 +736,310 @@ test "x86 jit exec with x86 jit ext has zero divergences across curated corpus a
         assert_tls_unchanged(tls)
     }
 }
+
+priv fn run_tier2_pinned_in(
+    sb: JitExecTestSb,
+    mut arena: x86_exec.JitArena,
+    bank: x86_jit.PinnedStubBank,
+    case: VerifyCase,
+    base_opts: x86_jit.JitOptions,
+) -> (CaseVerdict, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if case.code.is_empty() || case.max_steps == 0u64 || case.code.len() > sb.pg_sz || case.scratch.len() > DEFAULT_SCRATCH_BYTES {
+        return (.Error { msg: "invalid case" }, 0u64, 0u64, 0u64)
+    }
+    if has_host_hooks(case) {
+        return (.SkippedUnsupported { reason: "single-block JIT tier skips HostCall" }, 0u64, 0u64, 0u64)
+    }
+    if (try port_guest_mem.fill(sb.code_pg, 0xCCu8, sb.pg_sz)) is .Err(e) {
+        return (.Error { msg: "fill code: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    if (try port_guest_mem.write_from(sb.code_pg, case.code.view_of())) is .Err(e) {
+        return (.Error { msg: "load code: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let max_blk = std.num.min(case.max_steps, x86_jit.DEFAULT_MAX_BLOCK_INSNS.to_u64()).to_u32()
+    let block_insns = try {
+        decode_first_block(case.code.view_of(), sb.code_pg, max_blk)?
+    } catch {
+        err => return (.SkippedUnsupported { reason: "decode: ${std.text.show(err)}" }, 0u64, 0u64, 0u64)
+    }
+    if block_insns.is_empty() {
+        return (.Error { msg: "empty block" }, 0u64, 0u64, 0u64)
+    }
+    let opts = base_opts
+    opts.max_insns = max_blk
+    opts.tso = case.tso
+    opts.exact_nan = case.exact_nan
+    opts.emit_chain_slots = false
+    let so = x86_jit.StubCompileOptions { mode: .Direct, guard_indirect_call: false, enable_ic: true, enable_ras: true }
+    let outcome = try {
+        x86_jit.compile_block_outcome_with_stubs(block_insns.view_of(), opts, x86_jit.FLAG_ALL, so)?
+    } catch {
+        err => return (.Error { msg: "pinned compile: ${err.to_string()}" }, 0u64, 0u64, 0u64)
+    }
+    let sb_blk = match move outcome {
+        .Compiled(b) => b
+        .Bailout { reason, .. } => return (.SkippedUnsupported { reason: "bailout: ${std.text.show(reason)}" }, 0u64, 0u64, 0u64)
+    }
+    if (try x86_jit.emit_block_with_pinned_stubs(mut sb_blk.block, sb_blk.stub_sites.view_of(), bank, mut arena)) is .Err(err) {
+        return (.Error { msg: "pinned emit: ${err.to_string()}" }, 0u64, 0u64, 0u64)
+    }
+    let ctx = make_interp_ctx(case)
+    let jcpu = try {
+        jit_exec_sb_prepare(sb, case, ctx.return_sentinel)?
+    } catch {
+        e => return (.Error { msg: "prepare jit cpu: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let blk_count = sb_blk.block.insn_count.to_u64()
+    let saved_fpcr: u64 = 0u64
+    if opts.hw_fpcr {
+        saved_fpcr = port_guest_mem.read_fpcr()
+        let want = (saved_fpcr & (std.u64.MAX ^ x86_cpu.FPCR_GUEST_MASK))
+            | x86_cpu.mxcsr_to_fpcr(jcpu.jx.mxcsr, false)
+        port_guest_mem.write_fpcr(want)
+    }
+    let jres = match (try x86_jit.exec_block_pinned_with_buf(bank.enter(), sb_blk.block.host_addr, sb.cpu_buf, mut jcpu, blk_count)) {
+        .Ok(r) => r
+        .Err(e) => {
+            if opts.hw_fpcr { port_guest_mem.write_fpcr(saved_fpcr) }
+            return (.Error { msg: "pinned exec: ${e.to_string()}" }, 0u64, 0u64, 0u64)
+        }
+    }
+    if opts.hw_fpcr {
+        port_guest_mem.write_fpcr(saved_fpcr)
+    }
+    if jres.reason == .Bailout && jres.insns_executed == 0u64 {
+        return (.SkippedUnsupported { reason: "entry bailout" }, 0u64, 0u64, 0u64)
+    }
+    let jstop: StopReason = if jcpu.rip == ctx.return_sentinel { .Returned } else { .StepLimit }
+    let jsnap = CpuSnapshot.from_cpu(jcpu, jstop, jres.insns_executed)
+    if (try jit_exec_sb_attach(sb, mut jsnap)) is .Err(e) {
+        return (.Error { msg: "snapshot jit mem: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let interp_limit = if jres.reason == .Bailout { jres.insns_executed } else { blk_count }
+    let icpu = try {
+        jit_exec_sb_prepare(sb, case, ctx.return_sentinel)?
+    } catch {
+        e => return (.Error { msg: "prepare interp cpu: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let ires = match (try run_interp_with(mut icpu, ctx, interp_limit) { _ => false }) {
+        .Ok(r) => r
+        .Err(e) => return (verdict_from_interp_err("interp exec", e), 0u64, 0u64, 0u64)
+    }
+    let isnap = CpuSnapshot.from_cpu(icpu, StopReason.from_interp(ires.stop), ires.steps)
+    if (try jit_exec_sb_attach(sb, mut isnap)) is .Err(e) {
+        return (.Error { msg: "snapshot interp mem: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let eff_mask = if case.use_sdm_flag_mask {
+        let prefix_n = std.num.min(interp_limit, block_insns.len())
+        FlagMask.for_sequence(block_insns.view_of()[0u64..prefix_n], case.flag_mask.strict)
+    } else {
+        case.flag_mask
+    }
+    let diffs = diff_snapshots(isnap, jsnap, eff_mask)
+    if diffs.is_empty() {
+        (.Pass, jres.insns_executed, jres.insns_executed, 0u64)
+    } else {
+        (.Diverged { diffs: move diffs, steps: jres.insns_executed }, jres.insns_executed, jres.insns_executed, 0u64)
+    }
+}
+
+priv fn run_jit_exec_case_full_in(
+    sb: JitExecTestSb,
+    mut arena: x86_exec.JitArena,
+    case: VerifyCase,
+    chaining: x86_jit_exec.ChainingMode,
+    base_opts: x86_jit.JitOptions,
+) -> (CaseVerdict, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if case.code.is_empty() || case.code.len() > sb.pg_sz || case.scratch.len() > DEFAULT_SCRATCH_BYTES {
+        return (.Error { msg: "case size out of range" }, 0u64, 0u64, 0u64)
+    }
+    if (try port_guest_mem.fill(sb.code_pg, 0xCCu8, sb.pg_sz)) is .Err(e) {
+        return (.Error { msg: "fill code: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    if (try port_guest_mem.write_from(sb.code_pg, case.code.view_of())) is .Err(e) {
+        return (.Error { msg: "load code: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let ctx = make_interp_ctx(case)
+    let code_pg = sb.code_pg
+    let icpu = try {
+        jit_exec_sb_prepare(sb, case, ctx.return_sentinel)?
+    } catch {
+        e => return (.Error { msg: "prepare interp cpu: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let ires = match (try run_interp_with(mut icpu, ctx, case.max_steps) { va =>
+        matches_host_target(case, code_pg, va)
+    }) {
+        .Ok(r) => r
+        .Err(e) => return (verdict_from_interp_err("interp burst", e), 0u64, 0u64, 0u64)
+    }
+    let isnap = CpuSnapshot.from_cpu(icpu, StopReason.from_interp(ires.stop), ires.steps)
+    if (try jit_exec_sb_attach(sb, mut isnap)) is .Err(e) {
+        return (.Error { msg: "snapshot interp mem: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let jcpu = try {
+        jit_exec_sb_prepare(sb, case, ctx.return_sentinel)?
+    } catch {
+        e => return (.Error { msg: "prepare jit cpu: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let hooks = x86_exec.HookRegistry.new()
+    for t in case.host_targets {
+        if t != 0u64 && !hooks.is_host_target(t) {
+            let _ = try hooks.register(t, "v.dll", "h", x86_exec.HOOK_FLAG_NONE)
+        }
+    }
+    for rva in case.host_target_rvas {
+        let va = std.u64.wrapping_add(code_pg, rva)
+        if va != 0u64 && !hooks.is_host_target(va) {
+            let _ = try hooks.register(va, "v.dll", "hr", x86_exec.HOOK_FLAG_NONE)
+        }
+    }
+    let jdc = x86_exec.DecodeCache.new()
+    let cfg = x86_jit.JitRunConfig.default()
+    cfg.opts = base_opts
+    cfg.opts.tso = case.tso
+    cfg.opts.exact_nan = case.exact_nan
+    let st = x86_jit_exec.JitExecState.with_config(cfg, chaining)
+    let out = provide { x86_jit_exec.JitRunnerLive(move st) } {
+        x86_exec.JitRunner.run_burst(mut jcpu, ctx, case.max_steps, sb.cpu_buf, mut jdc, mut arena, hooks)
+    }
+    let (jstop, stats) = match out {
+        .Stopped { stop, stats, .. } => (stop_from_step_stop(stop), stats)
+        .NullRip { .. } => return (.Error { msg: "null rip" }, 0u64, 0u64, 0u64)
+        .DecodeErr { err, .. } => return (.Error { msg: "decode: ${std.text.show(err)}" }, 0u64, 0u64, 0u64)
+        .MemFault { err, .. } => return (.Error { msg: "mem: ${std.text.show(err)}" }, 0u64, 0u64, 0u64)
+        .Error { err, .. } => return (.Error { msg: "err: ${err.to_string()}" }, 0u64, 0u64, 0u64)
+    }
+    let jsnap = CpuSnapshot.from_cpu(jcpu, jstop, stats.steps)
+    if (try jit_exec_sb_attach(sb, mut jsnap)) is .Err(e) {
+        return (.Error { msg: "snapshot jit mem: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let diffs = diff_snapshots(isnap, jsnap, case.flag_mask)
+    if diffs.is_empty() {
+        (.Pass, stats.steps, stats.jit_insns, stats.interp_insns)
+    } else {
+        (.Diverged { diffs: move diffs, steps: stats.steps }, stats.steps, stats.jit_insns, stats.interp_insns)
+    }
+}
+
+test "pinned jit passes tier 2 single block and tier 3 multi block across curated ext and fuzz corpora" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let tls = snap_tls()
+        let avail = jit_available()
+        let req_ver = require_jit_from_env()
+        let req_ext = std.sys.Env.var_non_empty("X86_JIT_EXT_REQUIRE_JIT") is .Some(v) && v != "0"
+        assert !(req_ver || req_ext) || avail
+        if !avail {
+            return
+        }
+        let orig_fpcr = port_guest_mem.read_fpcr()
+        let sb = jit_exec_sb_new()?
+        let arena_t2 = x86_exec.JitArena.new(1024u64 * 1024u64)?
+        let arena_t3 = x86_exec.JitArena.new(2u64 * 1024u64 * 1024u64)?
+        defer {
+            let _ = try arena_t2.destroy()
+            let _ = try arena_t3.destroy()
+            jit_exec_sb_destroy(sb)
+            assert port_guest_mem.read_fpcr() == orig_fpcr
+            assert_tls_unchanged(tls)
+        }
+        let bank = x86_jit.emit_pinned_stub_bank(mut arena_t2)?
+        let corpus = builtin_corpus()
+        let ext_cases = build_ext_verify_corpus()
+        let fuzz = generate_fuzz_cases(0x5836_5645_5249_4659u64, 240u64)
+
+        // Tier 2 single-block: exact-budget pinned (`default` + `pin_regs` + `use_stubs`)
+        // AND `new_pinned()` (with `hw_fpcr = true`, synced per block).
+        let pin_strict = x86_jit.JitOptions.default()
+        pin_strict.pin_regs = true
+        pin_strict.use_stubs = true
+        let pin_tuned = x86_jit.JitOptions.new_pinned()
+        let t2_c_s = SuiteReport.new(.Tier2JitBlock)
+        let t2_f_s = SuiteReport.new(.Tier2JitBlock)
+        let t2_c_p = SuiteReport.new(.Tier2JitBlock)
+        let t2_f_p = SuiteReport.new(.Tier2JitBlock)
+        for i in 0u64..corpus.len() {
+            let (v1, s1, j1, ii1) = run_tier2_pinned_in(sb, mut arena_t2, bank, corpus[i], pin_strict)
+            t2_c_s.record(corpus[i].name, move v1, s1, j1, ii1)
+            let (v2, s2, j2, ii2) = run_tier2_pinned_in(sb, mut arena_t2, bank, corpus[i], pin_tuned)
+            t2_c_p.record(corpus[i].name, move v2, s2, j2, ii2)
+        }
+        for i in 0u64..fuzz.len() {
+            let (v1, s1, j1, ii1) = run_tier2_pinned_in(sb, mut arena_t2, bank, fuzz[i], pin_strict)
+            t2_f_s.record(fuzz[i].name, move v1, s1, j1, ii1)
+            let (v2, s2, j2, ii2) = run_tier2_pinned_in(sb, mut arena_t2, bank, fuzz[i], pin_tuned)
+            t2_f_p.record(fuzz[i].name, move v2, s2, j2, ii2)
+        }
+        assert_zero_divergences(t2_c_s)
+        assert_zero_divergences(t2_f_s)
+        assert_zero_divergences(t2_c_p)
+        assert_zero_divergences(t2_f_p)
+        assert t2_c_s.passed == 195u64 && t2_c_s.skipped_unsupported == 12u64
+        assert t2_f_s.passed == 240u64 && t2_f_s.skipped_unsupported == 0u64
+        assert t2_c_p.passed == 196u64 && t2_c_p.skipped_unsupported == 11u64
+        assert t2_f_p.passed == 240u64 && t2_f_p.skipped_unsupported == 0u64
+
+        // Tier 3 multi-block via `x86_jit_exec` across all 207 curated + 15 ext + 240 fuzz = 462 cases:
+        // (a) `pin_strict` with chaining enabled and disabled,
+        // (b) `new_pinned()` with chaining enabled.
+        for ch in [x86_jit_exec.ChainingMode.Enabled, x86_jit_exec.ChainingMode.Disabled] {
+            let rep = SuiteReport.new(.Tier3JitLoop)
+            let ji_tot: u64 = 0u64
+            for i in 0u64..corpus.len() {
+                let (v, s, j, ii) = run_jit_exec_case_full_in(sb, mut arena_t3, corpus[i], ch, pin_strict)
+                ji_tot += j
+                rep.record(corpus[i].name, move v, s, j, ii)
+            }
+            for i in 0u64..ext_cases.len() {
+                let (v, s, j, ii) = run_jit_exec_case_full_in(sb, mut arena_t3, ext_cases[i], ch, pin_strict)
+                ji_tot += j
+                rep.record(ext_cases[i].name, move v, s, j, ii)
+            }
+            for i in 0u64..fuzz.len() {
+                let (v, s, j, ii) = run_jit_exec_case_full_in(sb, mut arena_t3, fuzz[i], ch, pin_strict)
+                ji_tot += j
+                rep.record(fuzz[i].name, move v, s, j, ii)
+            }
+            assert_zero_divergences(rep)
+            assert rep.passed == 462u64 && rep.skipped_unsupported == 0u64 && ji_tot > 0u64
+        }
+
+        let rep_np = SuiteReport.new(.Tier3JitLoop)
+        let ji_np: u64 = 0u64
+        let pin_tuned_exact = x86_jit.JitOptions.new_pinned()
+        pin_tuned_exact.budget_light = false
+        for i in 0u64..corpus.len() {
+            let (v, s, j, ii) = run_jit_exec_case_full_in(sb, mut arena_t3, corpus[i], .Enabled, pin_tuned_exact)
+            ji_np += j
+            rep_np.record(corpus[i].name, move v, s, j, ii)
+        }
+        for i in 0u64..ext_cases.len() {
+            let (v, s, j, ii) = run_jit_exec_case_full_in(sb, mut arena_t3, ext_cases[i], .Enabled, pin_tuned_exact)
+            ji_np += j
+            rep_np.record(ext_cases[i].name, move v, s, j, ii)
+        }
+        for i in 0u64..fuzz.len() {
+            let (v, s, j, ii) = run_jit_exec_case_full_in(sb, mut arena_t3, fuzz[i], .Enabled, pin_tuned_exact)
+            ji_np += j
+            rep_np.record(fuzz[i].name, move v, s, j, ii)
+        }
+        assert_zero_divergences(rep_np)
+        assert rep_np.passed == 462u64 && rep_np.skipped_unsupported == 0u64 && ji_np > 0u64
+
+        // Tier 3 `new_pinned()` with default `budget_light = true` across all 462 cases.
+        let rep_bl = SuiteReport.new(.Tier3JitLoop)
+        for i in 0u64..corpus.len() {
+            let (v, s, j, ii) = run_jit_exec_case_full_in(sb, mut arena_t3, corpus[i], .Enabled, pin_tuned)
+            rep_bl.record(corpus[i].name, move v, s, j, ii)
+        }
+        for i in 0u64..ext_cases.len() {
+            let (v, s, j, ii) = run_jit_exec_case_full_in(sb, mut arena_t3, ext_cases[i], .Enabled, pin_tuned)
+            rep_bl.record(ext_cases[i].name, move v, s, j, ii)
+        }
+        for i in 0u64..fuzz.len() {
+            let (v, s, j, ii) = run_jit_exec_case_full_in(sb, mut arena_t3, fuzz[i], .Enabled, pin_tuned)
+            rep_bl.record(fuzz[i].name, move v, s, j, ii)
+        }
+        assert_zero_divergences(rep_bl)
+        assert rep_bl.passed == 462u64 && rep_bl.skipped_unsupported == 0u64
+    }
+}

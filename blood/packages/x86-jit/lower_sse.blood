@@ -75,6 +75,10 @@ priv fn validate_xmm_or_mem(ins: x86_ir.DecodedInsn, index: u8) -> Option<Bailou
 /// Store `src` (already zero-extended to 64 bits) into `XMM[dst_idx]` bits `63:0`
 /// and zero bits `127:64`. Preserves `ymm_hi[dst_idx]` (legacy SSE semantics).
 priv fn emit_store_xmm_zero_hi(mut em: Emitter, dst_idx: u8, src: u32) {
+    if em.opts.pin_regs {
+        em.a.fmov_gf(true, vx(dst_idx), src)
+        return
+    }
     // `OFF_XMM + 15 * 16 = 0x170 = 368 <= 504`, always 16-byte aligned.
     em.a.stp_x(src, R_ZR, R_CPU, xmm_off(dst_idx).cast_signed())
 }
@@ -105,8 +109,14 @@ priv fn lower_mov_scalar(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sd: bool) 
                 return .Bailout(.UnsupportedOperand)
             }
             // Reg-reg `movss`/`movsd` preserves upper bits of `xmm_dst`.
-            em.a.ldr(bits, R_T0, R_CPU, xmm_off(s))
-            em.a.str(bits, R_T0, R_CPU, xmm_off(d))
+            if em.opts.pin_regs {
+                if d != s {
+                    em.a.v_ins_lane(if is_sd { 3u32 } else { 2u32 }, vx(d), 0u32, vx(s), 0u32)
+                }
+            } else {
+                em.a.ldr(bits, R_T0, R_CPU, xmm_off(s))
+                em.a.str(bits, R_T0, R_CPU, xmm_off(d))
+            }
             .Continue
         } else {
             // Reg-mem `movss`/`movsd` zero-extends to 128 bits.
@@ -121,7 +131,7 @@ priv fn lower_mov_scalar(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sd: bool) 
         let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
             return .Bailout(.UnsupportedOperand)
         }
-        em.a.ldr(bits, R_T0, R_CPU, xmm_off(s))
+        emit_load_xmm_scalar_gpr(mut em, s, is_sd, R_T0)
         emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
         .Continue
     }
@@ -145,8 +155,16 @@ priv fn lower_movdq(mut em: Emitter, ins: x86_ir.DecodedInsn, is_64: bool) -> Lo
                     let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
                         return .Bailout(.UnsupportedOperand)
                     }
+                    if em.opts.pin_regs {
+                        em.a.fmov_s(is_64, vx(d), vx(s))
+                        return .Continue
+                    }
                     em.a.ldr(bits, R_T0, R_CPU, xmm_off(s))
                 } else if op1.reg.is_gpr() && op1.reg.bit_width() == gpr_w {
+                    if em.opts.pin_regs {
+                        em.a.fmov_gf(is_64, vx(d), hg(op1.reg.index()))
+                        return .Continue
+                    }
                     emit_load_gpr(mut em, op1.reg, R_T0)
                 } else {
                     return .Bailout(.UnsupportedOperand)
@@ -168,8 +186,14 @@ priv fn lower_movdq(mut em: Emitter, ins: x86_ir.DecodedInsn, is_64: bool) -> Lo
             let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
                 return .Bailout(.UnsupportedOperand)
             }
-            em.a.ldr(bits, R_T0, R_CPU, xmm_off(s))
-            emit_store_gpr(mut em, op0.reg, R_T0)
+            if em.opts.pin_regs {
+                let d_idx = op0.reg.index()
+                em.a.fmov_fg(is_64, hg(d_idx), vx(s))
+                emit_store_last_bits_if_tracked(mut em, d_idx, gpr_w, false)
+            } else {
+                em.a.ldr(bits, R_T0, R_CPU, xmm_off(s))
+                emit_store_gpr(mut em, op0.reg, R_T0)
+            }
             .Continue
         } else {
             .Bailout(.UnsupportedOperand)
@@ -184,7 +208,7 @@ priv fn lower_movdq(mut em: Emitter, ins: x86_ir.DecodedInsn, is_64: bool) -> Lo
         let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
             return .Bailout(.UnsupportedOperand)
         }
-        em.a.ldr(bits, R_T0, R_CPU, xmm_off(s))
+        emit_load_xmm_scalar_gpr(mut em, s, is_64, R_T0)
         emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
         .Continue
     } else {
@@ -202,21 +226,25 @@ priv fn load_scalar_src(
     index: u8,
     is_sd: bool,
     vd: u32,
-) {
+) -> u32 {
     let bits: u32 = if is_sd { 64u32 } else { 32u32 }
     let op = ins.op(index)
     if op.kind == .Reg {
         let s = op.reg.index()
+        if em.opts.pin_regs {
+            return vx(s)
+        }
         em.a.ldr_v(bits, vd, R_CPU, xmm_off(s))
     } else {
         emit_load_mem_op(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
         em.a.fmov_gf(is_sd, vd, R_T0)
     }
+    vd
 }
 
 /// Replace `V_T2` with the exact x86 NaN payload matching `x86_cpu.x86_nan32` /
-/// `x86_nan64` whenever `V_T2` is NaN (`V_T0 = a`, `V_T1 = b`).
-priv fn emit_scalar_nan_fixup(mut em: Emitter, is_sd: bool, unary_b: bool) {
+/// `x86_nan64` whenever `V_T2` is NaN (`va = a`, `vb = b`).
+priv fn emit_scalar_nan_fixup_regs(mut em: Emitter, is_sd: bool, unary_b: bool, va: u32, vb: u32) {
     if !em.opts.exact_nan {
         return
     }
@@ -228,17 +256,17 @@ priv fn emit_scalar_nan_fixup(mut em: Emitter, is_sd: bool, unary_b: bool) {
     em.a.fcmp(is_sd, V_T2, V_T2)
     let ok = em.a.bcond(a64_encode.VC)
     if !unary_b {
-        em.a.fcmp(is_sd, V_T0, V_T0)
+        em.a.fcmp(is_sd, va, va)
         let not_a = em.a.bcond(a64_encode.VC)
-        em.a.fmov_fg(is_sd, R_T0, V_T0)
+        em.a.fmov_fg(is_sd, R_T0, va)
         emit_logic_imm(mut em, is_sd, 1u32, R_T0, R_T0, qbit, R_T1)
         em.a.fmov_gf(is_sd, V_T2, R_T0)
         let done_a = em.a.b()
         em.a.bind(not_a)
 
-        em.a.fcmp(is_sd, V_T1, V_T1)
+        em.a.fcmp(is_sd, vb, vb)
         let not_b = em.a.bcond(a64_encode.VC)
-        em.a.fmov_fg(is_sd, R_T0, V_T1)
+        em.a.fmov_fg(is_sd, R_T0, vb)
         emit_logic_imm(mut em, is_sd, 1u32, R_T0, R_T0, qbit, R_T1)
         em.a.fmov_gf(is_sd, V_T2, R_T0)
         let done_b = em.a.b()
@@ -249,9 +277,9 @@ priv fn emit_scalar_nan_fixup(mut em: Emitter, is_sd: bool, unary_b: bool) {
         em.a.bind(done_a)
         em.a.bind(done_b)
     } else {
-        em.a.fcmp(is_sd, V_T1, V_T1)
+        em.a.fcmp(is_sd, vb, vb)
         let not_b = em.a.bcond(a64_encode.VC)
-        em.a.fmov_fg(is_sd, R_T0, V_T1)
+        em.a.fmov_fg(is_sd, R_T0, vb)
         emit_logic_imm(mut em, is_sd, 1u32, R_T0, R_T0, qbit, R_T1)
         em.a.fmov_gf(is_sd, V_T2, R_T0)
         let done_b = em.a.b()
@@ -285,13 +313,12 @@ priv fn lower_scalar_arith(
         return .Bailout(r)
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
-    let bits: u32 = if is_sd { 64u32 } else { 32u32 }
-    em.a.ldr_v(bits, V_T0, R_CPU, xmm_off(d))
-    load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
-    em.a.s_farith(is_sd, op_code, V_T2, V_T0, V_T1)
-    emit_scalar_nan_fixup(mut em, is_sd, false)
+    let va = emit_read_xmm_scalar_v(mut em, d, is_sd, V_T0)
+    let vb = load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
+    em.a.s_farith(is_sd, op_code, V_T2, va, vb)
+    emit_scalar_nan_fixup_regs(mut em, is_sd, false, va, vb)
     // Scalar store preserves bits `127:32` (`*ss`) or `127:64` (`*sd`) of `XMM[d]`.
-    em.a.str_v(bits, V_T2, R_CPU, xmm_off(d))
+    emit_store_xmm_scalar_preserve(mut em, d, is_sd, V_T2)
     .Continue
 }
 
@@ -315,11 +342,10 @@ priv fn lower_scalar_sqrt(
         return .Bailout(r)
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
-    let bits: u32 = if is_sd { 64u32 } else { 32u32 }
-    load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
-    em.a.s_fsqrt(is_sd, V_T2, V_T1)
-    emit_scalar_nan_fixup(mut em, is_sd, true)
-    em.a.str_v(bits, V_T2, R_CPU, xmm_off(d))
+    let vb = load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
+    em.a.s_fsqrt(is_sd, V_T2, vb)
+    emit_scalar_nan_fixup_regs(mut em, is_sd, true, V_T0, vb)
+    emit_store_xmm_scalar_preserve(mut em, d, is_sd, V_T2)
     .Continue
 }
 
@@ -346,15 +372,14 @@ priv fn lower_ucomi(
     let live_out = em.cur_live_out
     if live_out == 0u8 {
         if ins.op(1u8).kind == .Mem {
-            load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
+            let _ = load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
         }
         em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
         return .Continue
     }
-    let bits: u32 = if is_sd { 64u32 } else { 32u32 }
-    em.a.ldr_v(bits, V_T0, R_CPU, xmm_off(d))
-    load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
-    em.a.fcmp(is_sd, V_T0, V_T1)
+    let va = emit_read_xmm_scalar_v(mut em, d, is_sd, V_T0)
+    let vb = load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
+    em.a.fcmp(is_sd, va, vb)
     // Keep all 5 flags live in `NZCV` (`FlagSrc.Fcmp`):
     //   CF = LT, ZF = EQ | VS, PF = VS (pfv = VC), SF = OF = 0.
     em.flags = FlagState { src: .Fcmp, host: F_ALL, mem: 0u8 }

@@ -328,8 +328,8 @@ test "pure abi constants errors bailouts and encodings" {
     let gblk = compile_ext_block([i0, i1], opts)?
     assert gblk.insn_count == 1u32 && gblk.next_rip == 0x1004u64
 
-    // Verify `cmpxchg16b` emits `LDAXP x0, x1, [x6]`, `STLXP w9, x4, x5, [x6]`, `CLREX`,
-    // and records `ExtBailKind.AlignmentGp`.
+    // Verify `cmpxchg16b` emits `LDAXP x0, x1, [x6]`, `STLXP w7, x4, x5, [x6]`
+    // (`R_TMP = x7` avoids `HG[10] = x9`), `CLREX`, and records `ExtBailKind.AlignmentGp`.
     let cx16 = ins1(.Cmpxchg16b, mem_base_disp(.RDI, 0i64, 16u8), x86_ir.InsnFlags.LOCK, 128u16, 0x1000u64)
     let .Compiled(cx_ext) = (compile_ext_block_with_ic_site([cx16], opts, .None)?) else {
         assert false
@@ -337,9 +337,19 @@ test "pure abi constants errors bailouts and encodings" {
     }
     let cxw = cx_ext.block.aot_words.view_of()
     assert contains_word(cxw, 0xC87F_84C0u32) // ldaxp x0, x1, [x6]
-    assert contains_word(cxw, 0xC829_94C4u32) // stlxp w9, x4, x5, [x6]
+    assert contains_word(cxw, 0xC827_94C4u32) // stlxp w7, x4, x5, [x6]
     assert contains_word(cxw, 0xD503_3F5Fu32) // clrex
     assert cx_ext.bail_kinds.len() == 1u64 && cx_ext.bail_kinds[0u64] == .AlignmentGp
+
+    // Legacy inline-`IcTable` path rejects `pin_regs = true` with `.InvalidOptions`.
+    let popts = x86_jit.JitOptions.new_pinned()
+    let ret_ins = x86_decode_mini.decode_all([0xC3u8], 0x1000u64)?
+    let fake_site = IcSite { id: 0u32, byte_offset: 0u64, ways: 4u32 }
+    assert (try compile_ext_block_with_ic_guarded(ret_ins.view_of(), popts, .Some(fake_site), IcCompileOptions.default()))
+        is .Err(.InvalidOptions)
+    let gopts = IcCompileOptions { guard_indirect_call: true, record_miss_site: false }
+    assert (try compile_ext_block_with_ic_guarded(ret_ins.view_of(), popts, .None, gopts))
+        is .Err(.InvalidOptions)
 
     // Verify `cmove rax, [rcx]` (with `tso = false`) emits unconditional `LDR x0, [x6]`
     // BEFORE `CSEL x0, x0, x1, ne` with zero conditional branches before the load!

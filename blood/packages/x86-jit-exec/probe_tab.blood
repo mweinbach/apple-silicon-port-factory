@@ -26,7 +26,9 @@
 ///     - `bit  49`:     `PROBE_META_FLAG_UNGUARDED_IC`
 ///     - `bit  50`:     `PROBE_META_FLAG_FALLBACK` (caller must fall back to the
 ///       mutex-guarded backing `Map` for exact `AotBlockEntry` fields)
-///     - `bits 51..63`: reserved (`0`)
+///     - `bit  51`:     `PROBE_META_FLAG_PINNED` (entry uses the Phase 1D
+///       register-pinned ARM64 ABI; inline stubs require a matching ABI bit)
+///     - `bits 52..63`: reserved (`0`)
 ///
 /// # Hash & Probing
 ///
@@ -106,6 +108,9 @@ pub const PROBE_META_FLAG_UNGUARDED_IC: u64 = 1u64 << 49
 /// `guest_bytes`, or `chain_delta` overflows 16 bits or `chain_addr < host_addr`).
 pub const PROBE_META_FLAG_FALLBACK: u64 = 1u64 << 50
 
+/// Packed-metadata flag: entry uses the register-pinned ARM64 ABI (`pin_regs`).
+pub const PROBE_META_FLAG_PINNED: u64 = 1u64 << 51
+
 @derive(Copy, Eq, Hash, Show)
 priv struct ProbeTabBuf {
     va: u64
@@ -181,6 +186,7 @@ pub fn probe_tab_meta_offset(cap: u64) -> u64 {
 priv fn probe_tab_pack(ent: AotBlockEntry) -> (u64, u64) {
     let flags: u64 = (if ent.static_host_call { PROBE_META_FLAG_STATIC_HOST } else { 0u64 })
         | (if ent.unguarded_ind_call { PROBE_META_FLAG_UNGUARDED_IC } else { 0u64 })
+        | (if ent.is_pinned { PROBE_META_FLAG_PINNED } else { 0u64 })
     let unsafe_direct = ent.static_host_call || ent.unguarded_ind_call
     let chain_ok = ent.chain_addr >= ent.host_addr
         && (ent.chain_addr - ent.host_addr) <= PROBE_META_CHAIN_MASK
@@ -327,6 +333,7 @@ priv fn probe_tab_lookup_raw(
                 guest_bytes
                 static_host_call: (meta & PROBE_META_FLAG_STATIC_HOST) != 0u64
                 unguarded_ind_call: (meta & PROBE_META_FLAG_UNGUARDED_IC) != 0u64
+                is_pinned: (meta & PROBE_META_FLAG_PINNED) != 0u64
             })
         }
         idx = (idx + 1u64) & mask

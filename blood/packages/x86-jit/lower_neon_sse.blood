@@ -112,8 +112,8 @@ priv fn try_lower_neon_sse(
     }
 }
 
-/// Load `xmm` or `m128` operand `index` into `vd`, emitting a strict 16-byte
-/// `#GP` alignment guard before touching memory when `require_align` is `true`.
+/// Load `xmm` or `m128` operand `index` into `vd` (or return `vx(reg)` directly when pinned),
+/// emitting a strict 16-byte `#GP` alignment guard before touching memory when `require_align` is `true`.
 priv fn emit_load_xmm_or_mem128(
     mut em: Emitter,
     ins: x86_ir.DecodedInsn,
@@ -121,12 +121,13 @@ priv fn emit_load_xmm_or_mem128(
     vd: u32,
     require_align: bool,
     done_count: u32,
-) {
+) -> u32 {
     let op = ins.op(index)
     if op.kind == .Reg {
-        em.a.ldr_v(128u32, vd, R_CPU, xmm_off(op.reg.index()))
+        emit_read_xmm128_reg(mut em, op.reg.index(), vd)
     } else {
         emit_load_mem128_op(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), vd, require_align, ins.ip, done_count)
+        vd
     }
 }
 
@@ -180,8 +181,12 @@ priv fn lower_mov128(
         let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
             return .Bailout(.UnsupportedOperand)
         }
-        emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T0, require_align, done_count)
-        em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+        if em.opts.pin_regs && op1.kind == .Mem {
+            emit_load_mem128_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), vx(d), require_align, ins.ip, done_count)
+            return .Continue
+        }
+        let vs = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T0, require_align, done_count)
+        emit_store_xmm128(mut em, d, vs)
         .Continue
     } else {
         if !allow_store_and_rr {
@@ -190,8 +195,8 @@ priv fn lower_mov128(
         let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
             return .Bailout(.UnsupportedOperand)
         }
-        em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
-        emit_store_mem128_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), V_T0, require_align, ins.ip, done_count)
+        let vs = emit_read_xmm128_reg(mut em, s, V_T0)
+        emit_store_mem128_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), vs, require_align, ins.ip, done_count)
         .Continue
     }
 }
@@ -206,16 +211,16 @@ priv fn lower_bitwise128(
         .Ok(idx) => idx
         .Err(r) => return .Bailout(r)
     }
-    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
-    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
+    let vs = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let vd = emit_read_xmm128_reg(mut em, d, V_T0)
     match kind {
-        0u8 => em.a.v_and(V_T0, V_T0, V_T1)
+        0u8 => em.a.v_and(vd, vd, vs)
         // x86 `andnp*`/`pandn`: `dst = (~dst) & src` == ARM64 `BIC src, dst`.
-        1u8 => em.a.v_bic(V_T0, V_T1, V_T0)
-        2u8 => em.a.v_orr(V_T0, V_T0, V_T1)
-        _ => em.a.v_eor(V_T0, V_T0, V_T1)
+        1u8 => em.a.v_bic(vd, vs, vd)
+        2u8 => em.a.v_orr(vd, vd, vs)
+        _ => em.a.v_eor(vd, vd, vs)
     }
-    em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    emit_store_xmm128(mut em, d, vd)
     .Continue
 }
 
@@ -235,10 +240,10 @@ priv fn lower_packed_int_3same(
         .Ok(idx) => idx
         .Err(r) => return .Bailout(r)
     }
-    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
-    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
-    em.a.neon_3same(u, size, opcode, V_T0, V_T0, V_T1)
-    em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    let vs = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let vd = emit_read_xmm128_reg(mut em, d, V_T0)
+    em.a.neon_3same(u, size, opcode, vd, vd, vs)
+    emit_store_xmm128(mut em, d, vd)
     .Continue
 }
 
@@ -258,10 +263,10 @@ priv fn lower_pmovmskb(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
         return .Bailout(.UnsupportedOperand)
     }
-    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
+    let vs = emit_read_xmm128_reg(mut em, s, V_T0)
     em.a.mov_imm(true, R_TMP, PMOVMSKB_WEIGHTS)
     em.a.v_dup(3u32, V_T2, R_TMP)
-    em.a.v_cmlt0(0u32, V_T0, V_T0)
+    em.a.v_cmlt0(0u32, V_T0, vs)
     em.a.v_and(V_T0, V_T0, V_T2)
     // Three `ADDP .16B` reductions pack byte-lane MSBs 0..7 into byte 0 and 8..15 into byte 1.
     em.a.neon_3same(false, 0u32, 23u32, V_T0, V_T0, V_T0)
@@ -292,22 +297,23 @@ priv fn lower_pshufd(
         return .Bailout(r)
     }
     let imm = op2.imm.to_u32() & 0xFFu32
-    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let vs = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
     let s0 = imm & 3u32
     let s1 = (imm >> 2) & 3u32
     let s2 = (imm >> 4) & 3u32
     let s3 = (imm >> 6) & 3u32
     if imm == 0xE4u32 {
-        em.a.str_v(128u32, V_T1, R_CPU, xmm_off(d))
+        emit_store_xmm128(mut em, d, vs)
     } else if s0 == s1 && s1 == s2 && s2 == s3 {
-        em.a.v_dup_lane_s(V_T0, V_T1, s0)
-        em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+        let out_v = if em.opts.pin_regs { vx(d) } else { V_T0 }
+        em.a.v_dup_lane_s(out_v, vs, s0)
+        emit_store_xmm128(mut em, d, out_v)
     } else {
-        em.a.v_ins_lane(2u32, V_T0, 0u32, V_T1, s0)
-        em.a.v_ins_lane(2u32, V_T0, 1u32, V_T1, s1)
-        em.a.v_ins_lane(2u32, V_T0, 2u32, V_T1, s2)
-        em.a.v_ins_lane(2u32, V_T0, 3u32, V_T1, s3)
-        em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+        em.a.v_ins_lane(2u32, V_T0, 0u32, vs, s0)
+        em.a.v_ins_lane(2u32, V_T0, 1u32, vs, s1)
+        em.a.v_ins_lane(2u32, V_T0, 2u32, vs, s2)
+        em.a.v_ins_lane(2u32, V_T0, 3u32, vs, s3)
+        emit_store_xmm128(mut em, d, V_T0)
     }
     .Continue
 }
@@ -323,14 +329,14 @@ priv fn lower_punpck(
         .Ok(idx) => idx
         .Err(r) => return .Bailout(r)
     }
-    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
-    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
+    let vs = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let vd = emit_read_xmm128_reg(mut em, d, V_T0)
     if high {
-        em.a.v_zip2(size, V_T0, V_T0, V_T1)
+        em.a.v_zip2(size, vd, vd, vs)
     } else {
-        em.a.v_zip1(size, V_T0, V_T0, V_T1)
+        em.a.v_zip1(size, vd, vd, vs)
     }
-    em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    emit_store_xmm128(mut em, d, vd)
     .Continue
 }
 
@@ -339,9 +345,9 @@ priv fn lower_punpck(
 // ---------------------------------------------------------------------------
 
 /// Replace any NaN lane of `V_T2` with the exact x86-64 result (`x86_nan32` /
-/// `x86_nan64`) from `V_T0` (lhs) and `V_T1` (rhs, or sole input for `sqrt`).
+/// `x86_nan64`) from `va` (lhs) and `vb` (rhs, or sole input for `sqrt`).
 /// Uses NEON `FCMEQ`/`UMINV`/`CBZ`/`BSL` and never modifies `PSTATE.NZCV`.
-priv fn emit_packed_nan_fixup(mut em: Emitter, is_f64: bool, unary_b: bool) {
+priv fn emit_packed_nan_fixup_regs(mut em: Emitter, is_f64: bool, unary_b: bool, va: u32, vb: u32) {
     if !em.opts.exact_nan {
         return
     }
@@ -359,13 +365,13 @@ priv fn emit_packed_nan_fixup(mut em: Emitter, is_f64: bool, unary_b: bool) {
     em.a.v_dup(sz, V_T5, R_TMP)
 
     // `V_T7 = isnan(b) ? quiet(b) : indef`.
-    em.a.v_orr(V_T6, V_T1, V_T5)
-    em.a.v_fcmeq(is_f64, V_T7, V_T1, V_T1)
+    em.a.v_orr(V_T6, vb, V_T5)
+    em.a.v_fcmeq(is_f64, V_T7, vb, vb)
     em.a.v_bsl(V_T7, V_T4, V_T6)
     if !unary_b {
         // `V_T4 = isnan(a) ? quiet(a) : V_T7`.
-        em.a.v_orr(V_T6, V_T0, V_T5)
-        em.a.v_fcmeq(is_f64, V_T4, V_T0, V_T0)
+        em.a.v_orr(V_T6, va, V_T5)
+        em.a.v_fcmeq(is_f64, V_T4, va, va)
         em.a.v_bsl(V_T4, V_T7, V_T6)
         em.a.v_bsl(V_T3, V_T2, V_T4)
     } else {
@@ -387,11 +393,15 @@ priv fn lower_packed_fp_arith(
         .Err(r) => return .Bailout(r)
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
-    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
-    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
-    em.a.v_farith(is_f64, op_code, V_T2, V_T0, V_T1)
-    emit_packed_nan_fixup(mut em, is_f64, false)
-    em.a.str_v(128u32, V_T2, R_CPU, xmm_off(d))
+    let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let va = emit_read_xmm128_reg(mut em, d, V_T0)
+    if em.opts.pin_regs && !em.opts.exact_nan {
+        em.a.v_farith(is_f64, op_code, vx(d), va, vb)
+        return .Continue
+    }
+    em.a.v_farith(is_f64, op_code, V_T2, va, vb)
+    emit_packed_nan_fixup_regs(mut em, is_f64, false, va, vb)
+    emit_store_xmm128(mut em, d, V_T2)
     .Continue
 }
 
@@ -406,10 +416,14 @@ priv fn lower_packed_fp_sqrt(
         .Err(r) => return .Bailout(r)
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
-    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
-    em.a.v_fsqrt(is_f64, V_T2, V_T1)
-    emit_packed_nan_fixup(mut em, is_f64, true)
-    em.a.str_v(128u32, V_T2, R_CPU, xmm_off(d))
+    let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    if em.opts.pin_regs && !em.opts.exact_nan {
+        em.a.v_fsqrt(is_f64, vx(d), vb)
+        return .Continue
+    }
+    em.a.v_fsqrt(is_f64, V_T2, vb)
+    emit_packed_nan_fixup_regs(mut em, is_f64, true, V_T0, vb)
+    emit_store_xmm128(mut em, d, V_T2)
     .Continue
 }
 
@@ -428,18 +442,18 @@ priv fn lower_packed_fp_minmax(
     // e.g. `MXCSR = 0x9FC0`) fall back cleanly to `x86_x87_sse` for subnormal flushing.
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
     emit_mxcsr_no_daz_guard(mut em, ins.ip, done_count)
-    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
-    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
+    let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let va = emit_read_xmm128_reg(mut em, d, V_T0)
     // `min(a, b) = (b > a) ? a : b`; `max(a, b) = (a > b) ? a : b`.
     // Using strict `FCMGT` ensures NaN in either operand and `±0.0` ties both
     // produce a `0` mask lane and return the second operand `b` unquieted.
     if is_max {
-        em.a.v_fcmgt(is_f64, V_T2, V_T0, V_T1)
+        em.a.v_fcmgt(is_f64, V_T2, va, vb)
     } else {
-        em.a.v_fcmgt(is_f64, V_T2, V_T1, V_T0)
+        em.a.v_fcmgt(is_f64, V_T2, vb, va)
     }
-    em.a.v_bsl(V_T2, V_T0, V_T1)
-    em.a.str_v(128u32, V_T2, R_CPU, xmm_off(d))
+    em.a.v_bsl(V_T2, va, vb)
+    emit_store_xmm128(mut em, d, V_T2)
     .Continue
 }
 
@@ -463,13 +477,13 @@ priv fn lower_shufps(
         return .Bailout(r)
     }
     let imm = op2.imm.to_u32() & 0xFFu32
-    emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
-    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
-    em.a.v_ins_lane(2u32, V_T2, 0u32, V_T0, imm & 3u32)
-    em.a.v_ins_lane(2u32, V_T2, 1u32, V_T0, (imm >> 2) & 3u32)
-    em.a.v_ins_lane(2u32, V_T2, 2u32, V_T1, (imm >> 4) & 3u32)
-    em.a.v_ins_lane(2u32, V_T2, 3u32, V_T1, (imm >> 6) & 3u32)
-    em.a.str_v(128u32, V_T2, R_CPU, xmm_off(d))
+    let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let va = emit_read_xmm128_reg(mut em, d, V_T0)
+    em.a.v_ins_lane(2u32, V_T2, 0u32, va, imm & 3u32)
+    em.a.v_ins_lane(2u32, V_T2, 1u32, va, (imm >> 2) & 3u32)
+    em.a.v_ins_lane(2u32, V_T2, 2u32, vb, (imm >> 4) & 3u32)
+    em.a.v_ins_lane(2u32, V_T2, 3u32, vb, (imm >> 6) & 3u32)
+    emit_store_xmm128(mut em, d, V_T2)
     .Continue
 }
 
@@ -488,15 +502,15 @@ priv fn lower_movhl_lh(mut em: Emitter, ins: x86_ir.DecodedInsn, is_hl: bool) ->
     let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
         return .Bailout(.UnsupportedOperand)
     }
-    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
-    em.a.ldr_v(128u32, V_T1, R_CPU, xmm_off(s))
+    let vd = emit_read_xmm128_reg(mut em, d, V_T0)
+    let vs = emit_read_xmm128_reg(mut em, s, V_T1)
     if is_hl {
         // `movhlps dst, src`: `(src.hi, dst.hi)`.
-        em.a.v_zip2(3u32, V_T0, V_T1, V_T0)
+        em.a.v_zip2(3u32, vd, vs, vd)
     } else {
         // `movlhps dst, src`: `(dst.lo, src.lo)`.
-        em.a.v_zip1(3u32, V_T0, V_T0, V_T1)
+        em.a.v_zip1(3u32, vd, vd, vs)
     }
-    em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    emit_store_xmm128(mut em, d, vd)
     .Continue
 }

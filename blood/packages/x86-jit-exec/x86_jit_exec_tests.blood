@@ -1956,8 +1956,9 @@ test "parity hw_fpcr gs_teb and baseline vex lowering" {
         defer { let _ = try eng_i.close() }
 
         let tuned = JitExecState.new_tuned(0u32, 64u32)
-        assert state_jit_opts(tuned) == x86_jit.JitOptions.new_tuned()
+        assert state_jit_opts(tuned) == x86_jit.JitOptions.new_pinned()
         assert !tuned.has_afp()
+        assert !tuned.lse2_tso()
         provide { JitRunnerLive(move tuned) } {
             let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
             defer { let _ = try eng_j.destroy_jit() }
@@ -3083,7 +3084,9 @@ test "phase 1b stubs aot probe cross jit aot chaining and aot only toggle" {
         let tbl_hold = tbl.share()
         defer { tbl_hold.release() }
 
-        let st = JitExecState.new_tuned(0u32, 2048u32)
+        let unpinned_cfg = x86_jit.JitRunConfig.default()
+        unpinned_cfg.opts = x86_jit.JitOptions.new_tuned()
+        let st = JitExecState.with_ic_capacity(unpinned_cfg, .Enabled, .Enabled, 2048u32)
         st.set_aot_table(move tbl)
         let obs = st.share()
         defer { obs.destroy() }
@@ -3142,7 +3145,7 @@ test "phase 1b stubs aot probe cross jit aot chaining and aot only toggle" {
             // and preserves `[RSP - 8]` when targeting `hook_va`.
             let hook_va: u64 = 0x7FFE_0040_0000u64
             let canary: u64 = 0xC0FE_BABE_1122_3344u64
-            let st_h = JitExecState.new_tuned(0u32, 2048u32)
+            let st_h = JitExecState.with_ic_capacity(unpinned_cfg, .Enabled, .Enabled, 2048u32)
             st_h.set_aot_table(tbl_hold.share())
             let obs_h = st_h.share()
             defer { obs_h.destroy() }
@@ -3213,6 +3216,215 @@ test "phase 1b stubs aot probe cross jit aot chaining and aot only toggle" {
             assert eng_ao.jit.capacity_bytes() == 0u64
             let (ao_rt, ao_banks, _) = state_stub_info_for_test(obs_ao)
             assert !ao_rt && ao_banks == 0u64
+        }
+    }
+}
+
+test "phase 1d pinned jit aot probe hybrid abi safety mixed probe tab and lse2 hook" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let aot_arena = x86_exec.JitArena.with_default_size()?
+        defer {
+            let _ = try aot_arena.destroy()
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = (stack_pg + stack_len - 0x80u64) & (std.u64.MAX ^ 15u64)
+
+        let caller_ind = code_pg + 0x00u64
+        // `mov rax, rcx; call rax; add eax, 100; ret`
+        port_guest_mem.write_from(caller_ind, [0x48u8, 0x89u8, 0xC8u8, 0xFFu8, 0xD0u8, 0x83u8, 0xC0u8, 0x64u8, 0xC3u8])?
+        let aot_fn_p = code_pg + 0x40u64
+        port_guest_mem.write_from(aot_fn_p, [0xB8u8, 42u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        let aot_fn_u = code_pg + 0x60u64
+        port_guest_mem.write_from(aot_fn_u, [0xB8u8, 58u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        let caller_dir_p = code_pg + 0xA0u64
+        let cdp: Vec<u8> = []
+        emit_rel32_call(mut cdp, caller_dir_p, aot_fn_p)
+        cdp.push(0x83u8)
+        cdp.push(0xC0u8)
+        cdp.push(0x64u8)
+        cdp.push(0xC3u8)
+        port_guest_mem.write_from(caller_dir_p, cdp.view_of())?
+        let caller_dir_u = code_pg + 0xC0u64
+        let cdu: Vec<u8> = []
+        emit_rel32_call(mut cdu, caller_dir_u, aot_fn_u)
+        cdu.push(0x83u8)
+        cdu.push(0xC0u8)
+        cdu.push(0x64u8)
+        cdu.push(0xC3u8)
+        port_guest_mem.write_from(caller_dir_u, cdu.view_of())?
+
+        let dc = x86_exec.DecodeCache.with_capacity(32u64)
+        let ind_stub = x86_jit.StubCompileOptions { mode: .Indirect, guard_indirect_call: false, enable_ic: true, enable_ras: true }
+        let popts = x86_jit.JitOptions.new_pinned()
+        let pins = x86_jit.decode_guest_block(aot_fn_p, popts.max_insns, 64u32, mut dc)?
+        let .Compiled(psb) = x86_jit.compile_block_outcome_with_stubs(pins.view_of(), popts, x86_jit.FLAG_ALL, ind_stub)? else {
+            assert false
+            return
+        }
+        let p_host = x86_jit.emit_block_to_arena(mut psb.block, mut aot_arena)?
+        assert psb.block.is_pinned && psb.block.chain_entry_addr() == p_host
+
+        let uopts = x86_jit.JitOptions.new_tuned()
+        let uins = x86_jit.decode_guest_block(aot_fn_u, uopts.max_insns, 64u32, mut dc)?
+        let .Compiled(usb) = x86_jit.compile_block_outcome_with_stubs(uins.view_of(), uopts, x86_jit.FLAG_ALL, ind_stub)? else {
+            assert false
+            return
+        }
+        let u_host = x86_jit.emit_block_to_arena(mut usb.block, mut aot_arena)?
+        let u_chain = usb.block.chain_entry_addr()
+        assert !usb.block.is_pinned
+
+        // (a) Mixed `ProbeTab` marked pinned (`is_pinned: true` and `false` entries).
+        let tbl_m = AotCodeTable.new()
+        assert !tbl_m.is_pinned()
+        tbl_m.set_pinned(true)
+        assert tbl_m.is_pinned()
+        assert tbl_m.insert_batch([
+            (aot_fn_p, AotBlockEntry { host_addr: p_host, chain_addr: p_host, insn_count: psb.block.insn_count, guest_bytes: 6u32, is_pinned: true }),
+            (aot_fn_u, AotBlockEntry { host_addr: u_host, chain_addr: u_chain, insn_count: usb.block.insn_count, guest_bytes: 6u32, is_pinned: false }),
+        ]) == 2u64
+        let tbl_m_hold = tbl_m.share()
+        defer { tbl_m_hold.release() }
+        let .Some(lp) = tbl_m_hold.lookup(aot_fn_p) else { assert false; return }
+        let .Some(lu) = tbl_m_hold.lookup(aot_fn_u) else { assert false; return }
+        assert lp.is_pinned && !lu.is_pinned
+
+        let st_p = JitExecState.new_tuned(0u32, 2048u32)
+        st_p.set_aot_table(move tbl_m)
+        let obs_p = st_p.share()
+        defer { obs_p.destroy() }
+        provide { JitRunnerLive(move st_p) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng.destroy_jit() }
+            let c = x86_cpu.Cpu.new()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_fn_p, 0u64, 0u64, 0u64), 64u64)?
+                is .Returned { rax: 142u64, .. }
+            state_invalidate_stub_rt_for_test(obs_p)
+            let hb = state_aot_probe_hits_for_test(obs_p)
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_fn_p, 0u64, 0u64, 0u64), 64u64)?
+                is .Returned { rax: 142u64, .. }
+            assert eng.last_jit_stats().blocks_entered == 1u64
+            assert eng.last_jit_stats().interp_insns == 0u64
+            assert state_aot_probe_hits_for_test(obs_p) == hb + 1u64
+            assert !obs_p.contains_block(aot_fn_p)
+
+            // Direct cross-chain allowed to matching pinned AOT (`caller_dir_p -> aot_fn_p`),
+            // forbidden to mismatched unpinned AOT (`caller_dir_u -> aot_fn_u`).
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, caller_dir_p, x86_exec.GuestArgs.empty(), 64u64)?
+                is .Returned { rax: 142u64, .. }
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, caller_dir_p, x86_exec.GuestArgs.empty(), 64u64)?
+                is .Returned { rax: 142u64, .. }
+            if state_block_host_addr(obs_p, caller_dir_p) is .Some(dp_h) {
+                if x86_jit.encode_chain_branch(dp_h, p_host).is_some() {
+                    assert eng.last_jit_stats().blocks_entered == 1u64
+                    assert state_has_patched_link_to(obs_p, caller_dir_p, aot_fn_p)
+                }
+            }
+
+            // Pinned `AOT_PROBE` skips bit-51-clear `aot_fn_u` and hybrid dispatch executes it safely!
+            state_invalidate_stub_rt_for_test(obs_p)
+            let hbu = state_aot_probe_hits_for_test(obs_p)
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_fn_u, 0u64, 0u64, 0u64), 64u64)?
+                is .Returned { rax: 158u64, .. }
+            assert state_aot_probe_hits_for_test(obs_p) == hbu
+            assert !obs_p.contains_block(aot_fn_u)
+            assert obs_p.aot_hits() >= 1u64
+
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, caller_dir_u, x86_exec.GuestArgs.empty(), 64u64)?
+                is .Returned { rax: 158u64, .. }
+            assert !state_has_patched_link_to(obs_p, caller_dir_u, aot_fn_u)
+        }
+
+        // (b) Hybrid pinned JIT + legacy unpinned `AotCodeTable` (`is_pinned == false`).
+        let tbl_u = AotCodeTable.new()
+        assert tbl_u.insert_batch([
+            (aot_fn_u, AotBlockEntry { host_addr: u_host, chain_addr: u_chain, insn_count: usb.block.insn_count, guest_bytes: 6u32 }),
+        ]) == 1u64
+        let tbl_u_hold = tbl_u.share()
+        defer { tbl_u_hold.release() }
+        let st_h = JitExecState.new_tuned(0u32, 2048u32)
+        st_h.set_aot_table(move tbl_u)
+        let obs_h = st_h.share()
+        defer { obs_h.destroy() }
+        provide { JitRunnerLive(move st_h) } {
+            let eng_h = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_h.destroy_jit() }
+            let c = x86_cpu.Cpu.new()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng_h.call_guest_jit_no_hooks(mut c, caller_dir_u, x86_exec.GuestArgs.empty(), 64u64)?
+                is .Returned { rax: 158u64, .. }
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng_h.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_fn_u, 0u64, 0u64, 0u64), 64u64)?
+                is .Returned { rax: 158u64, .. }
+            assert state_aot_probe_hits_for_test(obs_h) == 0u64
+            assert !state_has_patched_link_to(obs_h, caller_dir_u, aot_fn_u)
+            assert obs_h.aot_hits() >= 2u64
+
+            // `set_lse2_tso` toggles flag and schedules cache reset while blocks are cached.
+            assert !obs_h.lse2_tso()
+            assert obs_h.cached_blocks() > 0u64
+            let old_addr = state_block_host_addr(obs_h, caller_dir_u) ?? 0u64
+            obs_h.set_lse2_tso(true)
+            assert obs_h.lse2_tso()
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng_h.call_guest_jit_no_hooks(mut c, caller_dir_u, x86_exec.GuestArgs.empty(), 64u64)?
+                is .Returned { rax: 158u64, .. }
+            assert (state_block_host_addr(obs_h, caller_dir_u) ?? 0u64) != old_addr
+            assert !obs_h.contains_block(caller_ind) // reset evicted previous cached blocks
+            obs_h.set_lse2_tso(false)
+            assert !obs_h.lse2_tso()
+        }
+
+        // (c) Unpinned JIT + mixed `ProbeTab` (`set_pinned(false)`) skips bit-51-set `aot_fn_p`.
+        let tbl_mu = AotCodeTable.new()
+        assert tbl_mu.insert_batch([
+            (aot_fn_p, AotBlockEntry { host_addr: p_host, chain_addr: p_host, insn_count: psb.block.insn_count, guest_bytes: 6u32, is_pinned: true }),
+            (aot_fn_u, AotBlockEntry { host_addr: u_host, chain_addr: u_chain, insn_count: usb.block.insn_count, guest_bytes: 6u32, is_pinned: false }),
+        ]) == 2u64
+        let tbl_mu_hold = tbl_mu.share()
+        defer { tbl_mu_hold.release() }
+        let ucfg = x86_jit.JitRunConfig.default()
+        ucfg.opts = x86_jit.JitOptions.new_tuned()
+        let st_u = JitExecState.with_ic_capacity(ucfg, .Enabled, .Enabled, 2048u32)
+        st_u.set_aot_table(move tbl_mu)
+        let obs_u = st_u.share()
+        defer { obs_u.destroy() }
+        provide { JitRunnerLive(move st_u) } {
+            let eng_u = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng_u.destroy_jit() }
+            let c = x86_cpu.Cpu.new()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng_u.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_fn_u, 0u64, 0u64, 0u64), 64u64)?
+                is .Returned { rax: 158u64, .. }
+            let h_after_u = state_aot_probe_hits_for_test(obs_u)
+            assert h_after_u >= 1u64
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng_u.call_guest_jit_no_hooks(mut c, caller_ind, x86_exec.GuestArgs.regs(aot_fn_p, 0u64, 0u64, 0u64), 64u64)?
+                is .Returned { rax: 142u64, .. }
+            assert state_aot_probe_hits_for_test(obs_u) == h_after_u
+            assert !state_has_patched_link_to(obs_u, caller_dir_p, aot_fn_p)
         }
     }
 }

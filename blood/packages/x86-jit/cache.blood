@@ -33,6 +33,8 @@ priv fn empty_block() -> CompiledBlock {
         branch_target: 0u64
         aot_words: []
         links: []
+        is_pinned: false
+        chain_entry_offset: CHAIN_ENTRY_BYTE_OFFSET.to_u32()
     }
 }
 
@@ -148,6 +150,28 @@ pub fn encode_chain_branch(patch_addr: u64, target_addr: u64) -> Option<u32> {
     .Some(a.read(0u64))
 }
 
+/// Encode a patched branch word for a `BlockLink` whose original unpatched word is
+/// `orig_word` (`A64_NOP` -> ARM64 `B`, `±128 MiB`; `b.cond`/`cbz`/`cbnz` -> re-targeted
+/// in place via `a64_encode.try_patch_branch`, `±1 MiB`). Returns `.None` if out of range.
+pub fn encode_link_branch(orig_word: u32, patch_addr: u64, target_addr: u64) -> Option<u32> {
+    if orig_word == A64_NOP {
+        return encode_chain_branch(patch_addr, target_addr)
+    }
+    if patch_addr == 0u64 || target_addr == 0u64 || (patch_addr & 3u64) != 0u64 || (target_addr & 3u64) != 0u64 {
+        return .None
+    }
+    let word_off: i64 = if target_addr >= patch_addr {
+        let d = (target_addr - patch_addr) / 4u64
+        if d > std.i64.MAX.to_u64() { return .None }
+        d.to_i64()
+    } else {
+        let d = (patch_addr - target_addr) / 4u64
+        if d >= (1u64 << 63) { return .None }
+        -(d.to_i64())
+    }
+    a64_encode.try_patch_branch(orig_word, word_off)
+}
+
 /// One queued 4-byte ARM64 branch-slot patch applied by `patch_links_batch`.
 @derive(Copy, Eq, Hash, Show)
 pub struct LinkPatch {
@@ -253,11 +277,12 @@ pub fn patch_block_link(
     if link_idx >= src.links.len() {
         fail .InvalidLinkIndex
     }
-    if src.links[link_idx].patched_host_addr == dst_chain_addr {
+    let link = src.links[link_idx]
+    if link.patched_host_addr == dst_chain_addr {
         return false
     }
-    let patch_addr = src.host_addr + src.links[link_idx].word_offset.to_u64() * 4u64
-    let .Some(word) = encode_chain_branch(patch_addr, dst_chain_addr) else {
+    let patch_addr = src.host_addr + link.word_offset.to_u64() * 4u64
+    let .Some(word) = encode_link_branch(link.orig_word, patch_addr, dst_chain_addr) else {
         fail .BranchOutOfRange
     }
     write_patch_word(patch_addr, word)?
@@ -265,7 +290,8 @@ pub fn patch_block_link(
     true
 }
 
-/// Restore link `link_idx` of `src` back to `A64_NOP` under strict W^X.
+/// Restore link `link_idx` of `src` back to its `orig_word` (`A64_NOP` or initial
+/// `b.cond`/`cbz`/`cbnz` to local exit stub) under strict W^X.
 /// Returns `true` if the link was previously patched.
 pub fn unpatch_block_link(
     mut src: CompiledBlock,
@@ -277,11 +303,12 @@ pub fn unpatch_block_link(
     if link_idx >= src.links.len() {
         fail .InvalidLinkIndex
     }
-    if src.links[link_idx].patched_host_addr == 0u64 {
+    let link = src.links[link_idx]
+    if link.patched_host_addr == 0u64 {
         return false
     }
-    let patch_addr = src.host_addr + src.links[link_idx].word_offset.to_u64() * 4u64
-    write_patch_word(patch_addr, A64_NOP)?
+    let patch_addr = src.host_addr + link.word_offset.to_u64() * 4u64
+    write_patch_word(patch_addr, link.orig_word)?
     src.links[link_idx].patched_host_addr = 0u64
     true
 }
@@ -292,22 +319,21 @@ priv fn queue_patch_slot_link(
     link_idx: u64,
     dst_chain_addr: u64,
     mut pending: Vec<PendingSlotPatch>,
-) {
+) -> bool {
     if !cache.slots[src_slot].live || !cache.slots[src_slot].block.is_emitted() {
-        return
+        return false
     }
     if dst_chain_addr == 0u64 {
-        return
+        return false
     }
-    let cur = cache.slots[src_slot].block.links[link_idx].patched_host_addr
-    if cur == dst_chain_addr {
-        return
+    let link = cache.slots[src_slot].block.links[link_idx]
+    if link.patched_host_addr == dst_chain_addr {
+        return true
     }
-    let patch_addr = cache.slots[src_slot].block.host_addr
-        + cache.slots[src_slot].block.links[link_idx].word_offset.to_u64() * 4u64
-    let .Some(word) = encode_chain_branch(patch_addr, dst_chain_addr) else {
-        // Target exceeds ±128 MiB: leave the slot cleanly unpatched (`NOP`).
-        return
+    let patch_addr = cache.slots[src_slot].block.host_addr + link.word_offset.to_u64() * 4u64
+    let .Some(word) = encode_link_branch(link.orig_word, patch_addr, dst_chain_addr) else {
+        // Target exceeds branch reach (`±128 MiB` for `B`, `±1 MiB` for `b.cond`/`cbz`/`cbnz`).
+        return false
     }
     pending.push(PendingSlotPatch {
         src_slot
@@ -317,6 +343,7 @@ priv fn queue_patch_slot_link(
         new_host_addr: dst_chain_addr
         is_unpatch: false
     })
+    true
 }
 
 priv fn is_host_xfer_link(kind: LinkKind) -> bool {
@@ -354,7 +381,7 @@ priv fn queue_unpatch_slot_link(
         src_slot
         link_idx
         patch_addr: haddr + byte_off
-        word: A64_NOP
+        word: link.orig_word
         new_host_addr: 0u64
         is_unpatch: true
     })
@@ -560,23 +587,35 @@ priv fn chain_slot_edges_with(
     }
     let entry_rip = cache.slots[slot_idx].block.entry_rip
     let chain_addr = cache.slots[slot_idx].block.chain_entry_addr()
+    let self_pinned = cache.slots[slot_idx].block.is_pinned
     let self_is_host_entry = allow_host_targets && is_host_target(entry_rip)
     let pending: Vec<PendingSlotPatch> = []
 
     // 1. Queue outgoing links of `slot_idx` whose target is already cached (including self).
     let nl = cache.slots[slot_idx].block.links.len()
     let j: u64 = 0u64
+    let direct_cond_ok = false
     while j < nl {
         let link = cache.slots[slot_idx].block.links[j]
-        let target_rip = link.target_rip
-        if (try cache.index.get(target_rip)) is .Ok(dst_slot) {
-            if dst_slot < cache.slots.len() && cache.slots[dst_slot].live {
-                let blocked = allow_host_targets
-                    && (slot_needs_host_call_interp(cache.slots[dst_slot], is_host_target)
-                        || (is_host_xfer_link(link.kind) && is_host_target(target_rip)))
-                if !blocked {
-                    let dst_chain = cache.slots[dst_slot].block.chain_entry_addr()
-                    queue_patch_slot_link(cache, slot_idx, j, dst_chain, mut pending)
+        let skip_fallback = direct_cond_ok && link.kind == .CondTaken && link.orig_word == A64_NOP
+        direct_cond_ok = false
+        if !skip_fallback {
+            let target_rip = link.target_rip
+            if (try cache.index.get(target_rip)) is .Ok(dst_slot) {
+                if dst_slot < cache.slots.len()
+                    && cache.slots[dst_slot].live
+                    && cache.slots[dst_slot].block.is_pinned == self_pinned
+                {
+                    let blocked = allow_host_targets
+                        && (slot_needs_host_call_interp(cache.slots[dst_slot], is_host_target)
+                            || (is_host_xfer_link(link.kind) && is_host_target(target_rip)))
+                    if !blocked {
+                        let dst_chain = cache.slots[dst_slot].block.chain_entry_addr()
+                        let ok = queue_patch_slot_link(cache, slot_idx, j, dst_chain, mut pending)
+                        if ok && link.kind == .CondTaken && link.orig_word != A64_NOP {
+                            direct_cond_ok = true
+                        }
+                    }
                 }
             }
         }
@@ -595,13 +634,20 @@ priv fn chain_slot_edges_with(
             if i < cache.slots.len() && cache.slots[i].live && cache.slots[i].block.is_emitted() {
                 let m = cache.slots[i].block.links.len()
                 let has_edge = false
+                let src_pinned = cache.slots[i].block.is_pinned
+                let in_cond_ok = false
                 let k: u64 = 0u64
                 while k < m {
                     let link = cache.slots[i].block.links[k]
+                    let skip_fb = in_cond_ok && link.kind == .CondTaken && link.orig_word == A64_NOP
+                    in_cond_ok = false
                     if link.target_rip == entry_rip {
                         has_edge = true
-                        if !(self_is_host_entry && is_host_xfer_link(link.kind)) {
-                            queue_patch_slot_link(cache, i, k, chain_addr, mut pending)
+                        if !skip_fb && src_pinned == self_pinned && !(self_is_host_entry && is_host_xfer_link(link.kind)) {
+                            let ok = queue_patch_slot_link(cache, i, k, chain_addr, mut pending)
+                            if ok && link.kind == .CondTaken && link.orig_word != A64_NOP {
+                                in_cond_ok = true
+                            }
                         }
                     }
                     k += 1u64
@@ -643,15 +689,25 @@ pub fn JitCache.link_pending(
     let i: u64 = 0u64
     while i < n {
         if cache.slots[i].live && cache.slots[i].block.is_emitted() {
+            let src_pinned = cache.slots[i].block.is_pinned
             let nl = cache.slots[i].block.links.len()
+            let lp_cond_ok = false
             let j: u64 = 0u64
             while j < nl {
                 let link = cache.slots[i].block.links[j]
-                if link.patched_host_addr == 0u64 {
+                let skip_fb = lp_cond_ok && link.kind == .CondTaken && link.orig_word == A64_NOP
+                lp_cond_ok = false
+                if !skip_fb && link.patched_host_addr == 0u64 {
                     if (try cache.index.get(link.target_rip)) is .Ok(dst_slot) {
-                        if dst_slot < cache.slots.len() && cache.slots[dst_slot].live {
+                        if dst_slot < cache.slots.len()
+                            && cache.slots[dst_slot].live
+                            && cache.slots[dst_slot].block.is_pinned == src_pinned
+                        {
                             let dst_chain = cache.slots[dst_slot].block.chain_entry_addr()
-                            queue_patch_slot_link(cache, i, j, dst_chain, mut pending)
+                            let ok = queue_patch_slot_link(cache, i, j, dst_chain, mut pending)
+                            if ok && link.kind == .CondTaken && link.orig_word != A64_NOP {
+                                lp_cond_ok = true
+                            }
                         }
                     }
                 }
@@ -821,7 +877,7 @@ pub fn JitCache.patch_link_external(
         return false
     }
     let patch_addr = cache.slots[slot_idx].block.host_addr + link.word_offset.to_u64() * 4u64
-    let .Some(word) = encode_chain_branch(patch_addr, dst_chain_addr) else {
+    let .Some(word) = encode_link_branch(link.orig_word, patch_addr, dst_chain_addr) else {
         return false
     }
     write_patch_word(patch_addr, word)?
@@ -982,6 +1038,113 @@ pub fn exec_block_in_place(
     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY, 0u64)
     let raw_x0 = try {
         port_guest_mem.call_jit(host_addr, cpu_buf_addr)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+    frame.gpr[0u64] = raw_x0
+    let after_raw: u64 = 0u64
+    let raw_target: u64 = 0u64
+    port_guest_mem.GuestMemSys.rd_u128(cpu_buf_addr + x86_cpu.OFF_BUDGET, mut after_raw, mut raw_target)
+    let next_rip = if raw_x0 == EXIT_BAILOUT {
+        port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_RIP)
+    } else {
+        raw_x0
+    }
+    let missed_ic = if raw_target >= 3u64 {
+        port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY)
+    } else {
+        0u64
+    }
+    let after = after_raw.cast_signed()
+    let reason = BlockExitReason.from_u64(raw_target) ?? .Bailout
+    let executed = if after >= 0i64 && after.cast_unsigned() <= clamped {
+        clamped - after.cast_unsigned()
+    } else if after < 0i64 {
+        clamped + std.i64.unsigned_abs(after)
+    } else {
+        0u64
+    }
+    (
+        BlockExecResult {
+            raw_x0
+            next_rip
+            reason
+            insns_executed: executed
+        },
+        missed_ic,
+    )
+}
+
+/// Execute a register-pinned block starting at `host_addr` via `enter_stub`
+/// (`PinnedStubBank.enter()`), placing `host_addr` in `cpu.jx.target` and clamping
+/// `budget` to `MAX_PINNED_JIT_BUDGET` (`2^60 - 1`) so `budget << 3` fits in `i64`.
+pub fn exec_block_pinned_with_buf(
+    enter_stub: u64,
+    host_addr: u64,
+    cpu_buf_addr: u64,
+    mut cpu: x86_cpu.Cpu,
+    budget: u64,
+) -> BlockExecResult needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if enter_stub == 0u64 || host_addr == 0u64 {
+        fail .BlockNotEmitted
+    }
+    let clamped = if budget > MAX_PINNED_JIT_BUDGET { MAX_PINNED_JIT_BUDGET } else { budget }
+    cpu.jx.budget = clamped.cast_signed()
+    cpu.jx.target = host_addr
+    try {
+        x86_exec.write_cpu_raw(cpu_buf_addr, cpu)?
+    } catch {
+        e => fail map_exec_err(e)
+    }
+    let raw_x0 = try {
+        port_guest_mem.call_jit(enter_stub, cpu_buf_addr)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+    cpu = try {
+        x86_exec.read_cpu_raw(cpu_buf_addr)?
+    } catch {
+        e => fail map_exec_err(e)
+    }
+    let reason = BlockExitReason.from_u64(cpu.jx.target) ?? .Bailout
+    let after = cpu.jx.budget
+    let executed = if after >= 0i64 && after.cast_unsigned() <= clamped {
+        clamped - after.cast_unsigned()
+    } else if after < 0i64 {
+        clamped + std.i64.unsigned_abs(after)
+    } else {
+        0u64
+    }
+    BlockExecResult {
+        raw_x0
+        next_rip: cpu.rip
+        reason
+        insns_executed: executed
+    }
+}
+
+/// In-place variant of `exec_block_pinned_with_buf` for a `Cpu` already resident in
+/// `cpu_buf_addr`, coalescing `(budget, target = host_addr)` into one `wr_u128`.
+pub fn exec_block_pinned_in_place(
+    enter_stub: u64,
+    host_addr: u64,
+    cpu_buf_addr: u64,
+    ic_table: u64,
+    budget: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> (BlockExecResult, u64) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if enter_stub == 0u64 || host_addr == 0u64 {
+        fail .BlockNotEmitted
+    }
+    if cpu_buf_addr == 0u64 {
+        fail map_exec_err(.NullAddress)
+    }
+    let clamped = if budget > MAX_PINNED_JIT_BUDGET { MAX_PINNED_JIT_BUDGET } else { budget }
+    port_guest_mem.GuestMemSys.wr_u128(cpu_buf_addr + x86_cpu.OFF_BUDGET, clamped, host_addr)
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_IC_TABLE, ic_table)
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY, 0u64)
+    let raw_x0 = try {
+        port_guest_mem.call_jit(enter_stub, cpu_buf_addr)?
     } catch {
         e => fail map_mem_err(e)
     }
@@ -1216,6 +1379,22 @@ priv fn run_jit_loop_impl(
         let _ = try port_guest_mem.vm_free(cpu_buf, buf_len)
     }
 
+    let pinned_bank = PinnedStubBank.empty()
+    let pinned_rt = StubRuntime.empty()
+    defer {
+        pinned_rt.destroy()
+    }
+    if eff_opts.pin_regs {
+        eff_opts.use_stubs = true
+        pinned_bank = emit_pinned_stub_bank(mut arena)?
+        pinned_rt = StubRuntime.new(StubRuntimeConfig {
+            enable_ic: true
+            enable_ras: true
+            jit_sets: STUB_JIT_DEFAULT_SETS
+        })?
+        pinned_rt.bind_pinned_bank(pinned_bank)
+    }
+
     let steps: u64 = 0u64
     let blocks_entered: u64 = 0u64
     let jit_insns: u64 = 0u64
@@ -1244,7 +1423,53 @@ priv fn run_jit_loop_impl(
             found = true
         }
         if !found {
-            let outcome: CompileOutcome = if allow_host_targets {
+            let outcome: CompileOutcome = if eff_opts.pin_regs {
+                let insns = decode_guest_block(rip, eff_opts.max_insns, cfg.max_block_bytes, mut decode_cache)?
+                let n = insns.len()
+                if n == 0u64 {
+                    .Bailout { at_rip: rip, reason: .ByteLimitExceeded }
+                } else {
+                    let compile_n: u64 = n
+                    if allow_host_targets {
+                        compile_n = 0u64
+                        while compile_n < n && !needs_host_call_interp(insns[compile_n], is_host_target) {
+                            compile_n += 1u64
+                        }
+                        if compile_n == 0u64 {
+                            let stop = step_interp_insn(mut cpu, insns[0u64], ctx, is_host_target)?
+                            steps += 1u64
+                            interp_insns += 1u64
+                            if stop != .Step {
+                                return JitRunResult { stop, steps, blocks_entered, jit_insns, interp_insns, bailouts }
+                            }
+                            continue
+                        }
+                    }
+                    let sopts = StubCompileOptions {
+                        mode: .Direct
+                        guard_indirect_call: false
+                        enable_ic: true
+                        enable_ras: true
+                    }
+                    match move compile_block_outcome_with_stubs(insns.view_of()[0u64..compile_n], eff_opts, FLAG_ALL, sopts)? {
+                        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+                        .Compiled(sb) => {
+                            let pblk = move sb.block
+                            let psites = move sb.stub_sites
+                            match (try emit_block_with_pinned_stubs(mut pblk, psites.view_of(), pinned_bank, mut arena)) {
+                                .Ok(_) => .Compiled(move pblk)
+                                .Err(.BranchOutOfRange) => {
+                                    pinned_bank = emit_pinned_stub_bank(mut arena)?
+                                    pinned_rt.bind_pinned_bank(pinned_bank)
+                                    let _ = emit_block_with_pinned_stubs(mut pblk, psites.view_of(), pinned_bank, mut arena)?
+                                    .Compiled(move pblk)
+                                }
+                                .Err(e) => fail e
+                            }
+                        }
+                    }
+                }
+            } else if allow_host_targets {
                 let insns = decode_guest_block(rip, eff_opts.max_insns, cfg.max_block_bytes, mut decode_cache)?
                 let n = insns.len()
                 if n == 0u64 {
@@ -1302,6 +1527,10 @@ priv fn run_jit_loop_impl(
                     blk_insns = blk.insn_count
                     blk_host_call = allow_host_targets && block_needs_host_call_interp(blk, is_host_target)
                     if !blk_host_call {
+                        let caddr = blk.chain_entry_addr()
+                        if eff_opts.pin_regs && rip != ctx.return_sentinel && !(allow_host_targets && is_host_target(rip)) {
+                            pinned_rt.insert_jit(rip, caddr)
+                        }
                         insert_with_impl(mut cache, move blk, allow_host_targets, false, is_host_target)?
                     }
                 }
@@ -1326,7 +1555,15 @@ priv fn run_jit_loop_impl(
             continue
         }
 
-        let res = exec_block_with_buf(host_addr, cpu_buf, mut cpu, remaining)?
+        let res: BlockExecResult = if eff_opts.pin_regs {
+            let saved_tbl = cpu.jx.table
+            cpu.jx.table = pinned_rt.ctx_addr()
+            let r = exec_block_pinned_with_buf(pinned_bank.enter(), host_addr, cpu_buf, mut cpu, remaining)?
+            cpu.jx.table = saved_tbl
+            r
+        } else {
+            exec_block_with_buf(host_addr, cpu_buf, mut cpu, remaining)?
+        }
         blocks_entered += 1u64
         steps += res.insns_executed
         jit_insns += res.insns_executed

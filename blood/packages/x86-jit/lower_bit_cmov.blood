@@ -94,28 +94,29 @@ priv fn lower_popcnt(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
         return .Continue
     }
     let mem: u8 = 0u8
+    let cpu_r = em.cpu_reg()
     if (live_out & F_ZF) != 0u8 {
         em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T1, 0u32, .Lsl0)
         em.a.cset(R_TMP, a64_encode.EQ)
-        em.a.str(8u32, R_TMP, R_CPU, O_ZF)
+        em.a.str(8u32, R_TMP, cpu_r, O_ZF)
         mem = mem | F_ZF
     }
     if (live_out & F_CF) != 0u8 {
-        em.a.str(8u32, R_ZR, R_CPU, O_CF)
+        em.a.str(8u32, R_ZR, cpu_r, O_CF)
         mem = mem | F_CF
     }
     if (live_out & F_SF) != 0u8 {
-        em.a.str(8u32, R_ZR, R_CPU, O_SF)
+        em.a.str(8u32, R_ZR, cpu_r, O_SF)
         mem = mem | F_SF
     }
     if (live_out & F_OF) != 0u8 {
-        em.a.str(8u32, R_ZR, R_CPU, O_OF)
+        em.a.str(8u32, R_ZR, cpu_r, O_OF)
         mem = mem | F_OF
     }
     if (live_out & F_PF) != 0u8 {
         // `pfv = 1` has odd popcount -> `Cpu.pf() == false`.
         em.a.movz(false, R_TMP, 1u32, 0u32)
-        em.a.str(8u32, R_TMP, R_CPU, O_PFV)
+        em.a.str(8u32, R_TMP, cpu_r, O_PFV)
         mem = mem | F_PF
     }
     em.flags = FlagState { src: .None, host: 0u8, mem }
@@ -132,16 +133,17 @@ priv fn emit_store_cnt_flags(mut em: Emitter, res_reg: u32, bits: u32) {
     }
     flush_and_clobber_nzcv(mut em, clear_f(live_out, F_CF | F_ZF))
     em.flags.mem = clear_f(em.flags.mem, F_CF | F_ZF)
+    let cpu_r = em.cpu_reg()
     if (need & F_CF) != 0u8 {
         em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, res_reg, bits, .Lsl0)
         em.a.cset(R_TMP, a64_encode.EQ)
-        em.a.str(8u32, R_TMP, R_CPU, O_CF)
+        em.a.str(8u32, R_TMP, cpu_r, O_CF)
         em.flags.mem = em.flags.mem | F_CF
     }
     if (need & F_ZF) != 0u8 {
         em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, res_reg, 0u32, .Lsl0)
         em.a.cset(R_TMP, a64_encode.EQ)
-        em.a.str(8u32, R_TMP, R_CPU, O_ZF)
+        em.a.str(8u32, R_TMP, cpu_r, O_ZF)
         em.flags.mem = em.flags.mem | F_ZF
     }
 }
@@ -206,15 +208,16 @@ priv fn lower_bsf_bsr(mut em: Emitter, ins: x86_ir.DecodedInsn, is_bsr: bool) ->
         em.a.rbit(x, R_T1, R_T0)
         em.a.clz(x, R_T1, R_T1)
     }
+    let cpu_r = em.cpu_reg()
     if need_zf {
-        em.a.str(8u32, R_ZR, R_CPU, O_ZF)
+        em.a.str(8u32, R_ZR, cpu_r, O_ZF)
     }
     emit_store_gpr(mut em, ins.op(0u8).reg, R_T1)
     if need_zf {
         let done = em.a.b()
         em.a.bind(is_zero)
         em.a.movz(false, R_TMP, 1u32, 0u32)
-        em.a.str(8u32, R_TMP, R_CPU, O_ZF)
+        em.a.str(8u32, R_TMP, cpu_r, O_ZF)
         em.a.bind(done)
         em.flags.mem = em.flags.mem | F_ZF
     } else {
@@ -314,7 +317,7 @@ priv fn lower_bit_test(
         if need_cf {
             em.a.shiftv(true, 9u32, R_T0, R_T0, R_T1)
             em.a.ubfx(R_T0, R_T0, 0u32, 1u32)
-            em.a.str(8u32, R_T0, R_CPU, O_CF)
+            em.a.str(8u32, R_T0, em.cpu_reg(), O_CF)
         }
     } else if mode != 0u8 || need_cf {
         emit_load_gpr(mut em, op0.reg, R_T0)
@@ -327,7 +330,7 @@ priv fn lower_bit_test(
         if need_cf {
             em.a.shiftv(true, 9u32, R_T3, R_T0, R_T1)
             em.a.ubfx(R_T3, R_T3, 0u32, 1u32)
-            em.a.str(8u32, R_T3, R_CPU, O_CF)
+            em.a.str(8u32, R_T3, em.cpu_reg(), O_CF)
         }
         if mode != 0u8 {
             em.a.movz(true, R_T2, 1u32, 0u32)
@@ -415,26 +418,27 @@ priv fn lower_rotate(mut em: Emitter, ins: x86_ir.DecodedInsn, is_right: bool) -
     // Store destination before updating flags so faulting memory leaves flags intact.
     store_op0_reuse_addr(mut em, ins, bits, R_T2)
     if need_co != 0u8 {
+        let cpu_r = em.cpu_reg()
         let top = bits - 1u32
         if is_right {
             em.a.ubfx(R_T3, R_T2, top, 1u32)
             if (need_co & F_CF) != 0u8 {
-                em.a.str(8u32, R_T3, R_CPU, O_CF)
+                em.a.str(8u32, R_T3, cpu_r, O_CF)
             }
             if (need_co & F_OF) != 0u8 {
                 em.a.ubfx(R_T4, R_T2, top - 1u32, 1u32)
                 em.a.logic_rr(false, 2u32, R_T4, R_T3, R_T4, 0u32, 0u32)
-                em.a.str(8u32, R_T4, R_CPU, O_OF)
+                em.a.str(8u32, R_T4, cpu_r, O_OF)
             }
         } else {
             em.a.ubfx(R_T4, R_T2, 0u32, 1u32)
             if (need_co & F_CF) != 0u8 {
-                em.a.str(8u32, R_T4, R_CPU, O_CF)
+                em.a.str(8u32, R_T4, cpu_r, O_CF)
             }
             if (need_co & F_OF) != 0u8 {
                 em.a.ubfx(R_T3, R_T2, top, 1u32)
                 em.a.logic_rr(false, 2u32, R_T3, R_T3, R_T4, 0u32, 0u32)
-                em.a.str(8u32, R_T3, R_CPU, O_OF)
+                em.a.str(8u32, R_T3, cpu_r, O_OF)
             }
         }
     }
@@ -536,11 +540,12 @@ priv fn lower_double_shift(mut em: Emitter, ins: x86_ir.DecodedInsn, is_right: b
 
     store_op0_reuse_addr(mut em, ins, bits, R_T4)
     if live_out != 0u8 {
+        let cpu_r = em.cpu_reg()
         if need_cf {
-            em.a.str(8u32, R_T5, R_CPU, O_CF)
+            em.a.str(8u32, R_T5, cpu_r, O_CF)
         }
         if need_of {
-            em.a.str(8u32, R_T3, R_CPU, O_OF)
+            em.a.str(8u32, R_T3, cpu_r, O_OF)
         }
         if is_imm {
             emit_set_szp_live(mut em, R_T4, bits, live_out & (F_CF | F_OF), live_out)

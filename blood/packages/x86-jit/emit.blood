@@ -4,10 +4,12 @@
 /// evaluation, and runtime `MXCSR` bailout stubs.
 namespace x86_jit
 
-// Fixed pinned ARM64 GPRs (saved in block prologue, restored in block epilogue).
-// `x17` is reserved for `a64_encode.Asm.add_imm` internal scratch.
-// `x18` (Darwin platform register), `x19..x26`, `x29`, `x30`, and `d8..d15` are
-// never written by emitted code.
+// Scratch and pinned ARM64 GPR assignments.
+// Scratch registers (`x0..x7`, `x16`, `x17`) are identical in unpinned and pinned
+// modes so scratch can NEVER alias `HG[10..15] = x9..x14`, `x15 = XCPU`, `x8 = XBUD`,
+// `x19..x28 = HG[0..9]`, or `x18` (Darwin platform register, NEVER touched).
+// `x17` (`R_TMP3`) is also used by `a64_encode.Asm.add_imm` for `|disp| >= 16 MiB`
+// and is never held live across `add_imm`. `v8..v15` (`d8..d15`) are untouched.
 priv const R_T0: u32 = 0u32
 priv const R_T1: u32 = 1u32
 priv const R_T2: u32 = 2u32
@@ -15,13 +17,46 @@ priv const R_T3: u32 = 3u32
 priv const R_T4: u32 = 4u32
 priv const R_T5: u32 = 5u32
 priv const R_ADDR: u32 = 6u32
-priv const R_TMP: u32 = 9u32
-priv const R_TMP2: u32 = 10u32
-priv const R_TMP3: u32 = 11u32
+priv const R_TMP: u32 = 7u32
+priv const R_TMP2: u32 = 16u32
+priv const R_TMP3: u32 = 17u32
 priv const R_BUDGET: u32 = 27u32
 priv const R_CPU: u32 = 28u32
 priv const R_ZR: u32 = a64_encode.ZR
 priv const R_SP: u32 = a64_encode.SP
+
+/// Phase 1D pinned ARM64 register map (`RAX..R15` in canonical x86 encoding order 0..15,
+/// matching `crates/x86-runtime/src/emu/jit.rs::HG`; never touches `x18`).
+pub const PINNED_GPR_MAP: [u32; 16] = [
+    19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32,
+    27u32, 28u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32,
+]
+
+/// Phase 1D pinned ARM64 register holding `cpu: *mut x86_cpu.Cpu` (`x15`).
+pub const PINNED_CPU_REG: u32 = 15u32
+
+/// Phase 1D pinned ARM64 register holding `(budget << 3) | (xmm_unloaded << 2) | (ymm_dirty << 1)` (`x8`).
+pub const PINNED_BUDGET_REG: u32 = 8u32
+
+/// First caller-saved NEON register pinning `XMM0..15` (`v16..v31`).
+pub const PINNED_XMM_BASE: u32 = 16u32
+
+/// `XBUD` (`x8`) bit 1: set iff `cpu.jx.ymm_dirty != 0`.
+pub const XBUD_FLAG_YMM_DIRTY: u64 = 2u64
+
+/// `XBUD` (`x8`) bit 2: set iff `v16..v31` have not yet been loaded from `cpu.xmm`.
+pub const XBUD_FLAG_XMM_UNLOADED: u64 = 4u64
+
+/// Hard upper bound on a single pinned invocation's budget so `budget << 3` fits in `i64`.
+pub const MAX_PINNED_JIT_BUDGET: u64 = 0x0FFF_FFFF_FFFF_FFFFu64
+
+priv fn hg(idx: u8) -> u32 {
+    PINNED_GPR_MAP[(idx & 15u8).to_u64()]
+}
+
+priv fn vx(idx: u8) -> u32 {
+    PINNED_XMM_BASE + (idx & 15u8).to_u32()
+}
 
 // Caller-saved SIMD/FP scratch registers (`v0..v7`; `v8..v15` / `d8..d15` are untouched).
 priv const V_T0: u32 = 0u32
@@ -95,6 +130,13 @@ priv struct GuardedCallBail {
     site_tag: u64
 }
 
+@derive(Copy)
+priv struct YmmClearSite {
+    br_pos: u64
+    resume_pos: u64
+    mask: u32
+}
+
 /// Per-block ARM64 emission state (exposed for thin compatibility wrappers such
 /// as `x86_jit_ext` so all baseline and extended emitters share one `Emitter`).
 pub struct Emitter {
@@ -116,6 +158,27 @@ pub struct Emitter {
     priv ret_pads: Vec<RetPadSite>
     priv guarded_call_bails: Vec<GuardedCallBail>
     priv has_guarded_ind_call: bool
+    priv has_xmm_reload: bool
+    priv xmm_reload_br_pos: u64
+    priv xmm_reload_resume_pos: u64
+    priv budget_debited_at_entry: bool
+    priv budget_far_head: bool
+    priv budget_sub_pos: u64
+    priv budget_br_pos: u64
+    priv budget_sub_word: u32
+    priv pinned_epi_jumps: Vec<u64>
+    priv ymm_clears: Vec<YmmClearSite>
+    priv ymm_clean_mask: u16
+}
+
+/// Return the ARM64 register holding `cpu: *mut Cpu` (`x15` pinned, `x28` unpinned).
+pub fn Emitter.cpu_reg(em: Emitter) -> u32 {
+    if em.opts.pin_regs { PINNED_CPU_REG } else { R_CPU }
+}
+
+/// Return the ARM64 register holding the remaining budget (`x8` packed pinned, `x27` unpinned).
+pub fn Emitter.budget_reg(em: Emitter) -> u32 {
+    if em.opts.pin_regs { PINNED_BUDGET_REG } else { R_BUDGET }
 }
 
 /// Create a fresh standalone `Emitter` targeting `entry_rip` with `opts`.
@@ -144,6 +207,17 @@ pub fn Emitter.with_asm(move a: a64_encode.Asm, entry_rip: u64, opts: JitOptions
         ret_pads: []
         guarded_call_bails: []
         has_guarded_ind_call: false
+        has_xmm_reload: false
+        xmm_reload_br_pos: 0u64
+        xmm_reload_resume_pos: 0u64
+        budget_debited_at_entry: false
+        budget_far_head: false
+        budget_sub_pos: 0u64
+        budget_br_pos: 0u64
+        budget_sub_word: A64_NOP
+        pinned_epi_jumps: []
+        ymm_clears: []
+        ymm_clean_mask: 0u16
     }
 }
 
@@ -155,7 +229,32 @@ priv fn emitter_new(entry_rip: u64, opts: JitOptions) -> Emitter {
 // Prologue, chain budget guard, exits, bailout stubs, and shared epilogue
 // ---------------------------------------------------------------------------
 
+priv fn emit_pinned_prologue(mut em: Emitter, uses_xmm: bool, needs_entry_budget: bool) {
+    if uses_xmm {
+        em.has_xmm_reload = true
+        em.xmm_reload_br_pos = em.a.tbnz(PINNED_BUDGET_REG, 2u32)
+        em.xmm_reload_resume_pos = em.a.pos()
+    }
+    if needs_entry_budget {
+        em.budget_debited_at_entry = true
+        if em.opts.max_insns <= 511u32 {
+            // Patched in `Emitter.finish_block` once exact `insn_count` is known.
+            em.budget_sub_pos = em.a.pos()
+            em.a.emit(A64_NOP)
+            em.budget_br_pos = em.a.tbnz(PINNED_BUDGET_REG, 63u32)
+        } else {
+            em.budget_far_head = true
+            em.budget_sub_pos = em.a.b()
+        }
+    }
+    em.body_pos = em.a.pos()
+}
+
 priv fn emit_prologue(mut em: Emitter) {
+    if em.opts.pin_regs {
+        emit_pinned_prologue(mut em, true, !em.opts.budget_light)
+        return
+    }
     // +0x00 (word 0): save (x27, x28), keeping sp 16-byte aligned.
     em.a.stp_pre(R_BUDGET, R_CPU, R_SP, -16i32)
     // +0x04 (word 1): x28 = cpu: *mut Cpu.
@@ -170,13 +269,58 @@ priv fn emit_prologue(mut em: Emitter) {
     em.a.bind(em.body_branch_pos)
 }
 
-/// Subtract `done_count` from the remaining signed instruction budget in `R_BUDGET`.
-/// Does not touch `NZCV` (uses `add_imm`, which may clobber `x17`).
+/// Subtract `done_count` from the remaining signed instruction budget.
+/// In pinned mode, shifts by 3 (`XBUD` bits 63..3) and is a no-op on normal exits
+/// when the entry prologue already debited the full block. Preserves `NZCV`.
 priv fn emit_sub_budget(mut em: Emitter, done_count: u32) {
     if done_count == 0u32 {
         return
     }
+    if em.opts.pin_regs {
+        if !em.budget_debited_at_entry {
+            em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, -(done_count.to_i64() * 8i64))
+        }
+        return
+    }
     em.a.add_imm(true, R_BUDGET, R_BUDGET, -(done_count.to_i64()))
+}
+
+priv fn emit_pinned_bail_budget_adjust(mut em: Emitter, insn_count: u32, done_count: u32) {
+    if em.budget_debited_at_entry {
+        if insn_count > done_count {
+            let refund = (insn_count - done_count).to_i64() * 8i64
+            em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, refund)
+        }
+    } else if done_count > 0u32 {
+        em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, -(done_count.to_i64() * 8i64))
+    }
+}
+
+priv fn emit_pinned_stub_exit(mut em: Emitter, kind: StubKind) {
+    match em.stub_opts.mode {
+        .Direct => emit_stub_direct_slot(mut em, kind)
+        .Indirect => {
+            em.a.ldr(64u32, 17u32, PINNED_CPU_REG, O_TABLE)
+            let no_ctx = em.a.cbz(true, 17u32)
+            em.a.ldr(64u32, 17u32, 17u32, stub_ctx_off_for(kind))
+            let no_fn = em.a.cbz(true, 17u32)
+            em.a.br(17u32)
+            em.a.bind(no_ctx)
+            em.a.bind(no_fn)
+            if kind == .BudgetExit {
+                em.a.movz(false, 6u32, BlockExitReason.Fallthrough.to_u64().to_u32(), 0u32)
+            }
+            let j = em.a.b()
+            em.pinned_epi_jumps.push(j)
+        }
+        .None => {
+            if kind == .BudgetExit {
+                em.a.movz(false, 6u32, BlockExitReason.Fallthrough.to_u64().to_u32(), 0u32)
+            }
+            let j = em.a.b()
+            em.pinned_epi_jumps.push(j)
+        }
+    }
 }
 
 /// Emit a static exit targeting `target_rip` with optional patchable `NOP` chain slot.
@@ -195,10 +339,20 @@ priv fn emit_static_exit(
                 kind
                 target_rip
                 patched_host_addr: 0u64
+                orig_word: A64_NOP
             })
         }
     }
     em.a.mov_imm(true, R_T0, target_rip)
+    if em.opts.pin_regs {
+        if reason == .Fallthrough {
+            emit_pinned_stub_exit(mut em, .BudgetExit)
+        } else {
+            em.a.movz(false, 6u32, reason.to_u64().to_u32(), 0u32)
+            emit_pinned_stub_exit(mut em, .Exit)
+        }
+        return
+    }
     em.a.movz(false, R_T1, reason.to_u64().to_u32(), 0u32)
     let j = em.a.b()
     em.epilogue_jumps.push(j)
@@ -206,9 +360,31 @@ priv fn emit_static_exit(
 
 /// Emit a dynamic exit whose next guest `RIP` is already in `R_T0`.
 priv fn emit_dynamic_exit(mut em: Emitter, reason: BlockExitReason) {
+    if em.opts.pin_regs {
+        em.a.movz(false, 6u32, reason.to_u64().to_u32(), 0u32)
+        emit_pinned_stub_exit(mut em, .Exit)
+        return
+    }
     em.a.movz(false, R_T1, reason.to_u64().to_u32(), 0u32)
     let j = em.a.b()
     em.epilogue_jumps.push(j)
+}
+
+/// Record a finalized `b.cond`/`cbz`/`cbnz` at `br_pos` (after `bind`) as a direct
+/// `±1 MiB` patchable `CondTaken` link targeting `target_rip`.
+priv fn record_direct_cond_link(mut em: Emitter, br_pos: u64, target_rip: u64) {
+    if !em.opts.pin_regs || !em.opts.emit_chain_slots || em.a.overflow() {
+        return
+    }
+    if br_pos < em.a.pos() && br_pos <= std.u32.MAX.to_u64() {
+        em.links.push(BlockLink {
+            word_offset: br_pos.to_u32()
+            kind: .CondTaken
+            target_rip
+            patched_host_addr: 0u64
+            orig_word: em.a.read(br_pos)
+        })
+    }
 }
 
 /// Load `w1` with the 2-way stub IC byte offset (`0..0xFFE0`) or `STUB_NO_IC_SITE`.
@@ -232,11 +408,12 @@ priv fn emit_stub_direct_slot(mut em: Emitter, kind: StubKind) {
 /// Emit a tail jump to `kind` (never returns to the block).
 /// In `StubEmitMode.Indirect`, falls back to `emit_dynamic_exit(reason)` if `StubCtx == 0`.
 priv fn emit_stub_exit(mut em: Emitter, kind: StubKind, reason: BlockExitReason) {
+    let cpu_r = em.cpu_reg()
     match em.stub_opts.mode {
         .None => emit_dynamic_exit(mut em, reason)
         .Direct => emit_stub_direct_slot(mut em, kind)
         .Indirect => {
-            em.a.ldr(64u32, 17u32, R_CPU, O_TABLE)
+            em.a.ldr(64u32, 17u32, cpu_r, O_TABLE)
             let no_ctx = em.a.cbz(true, 17u32)
             em.a.ldr(64u32, 17u32, 17u32, stub_ctx_off_for(kind))
             let no_fn = em.a.cbz(true, 17u32)
@@ -252,6 +429,7 @@ priv fn emit_stub_exit(mut em: Emitter, kind: StubKind, reason: BlockExitReason)
 /// in caller-saved `x16` (leaving `x30` and `sp` untouched).
 /// In `StubEmitMode.Indirect`, sets `x3 = 0` for `ProbeOnly` and skips on null `StubCtx`.
 priv fn emit_stub_call_returning(mut em: Emitter, kind: StubKind) {
+    let cpu_r = em.cpu_reg()
     match em.stub_opts.mode {
         .None => {
             if kind == .ProbeOnly {
@@ -267,7 +445,7 @@ priv fn emit_stub_call_returning(mut em: Emitter, kind: StubKind) {
             if kind == .ProbeOnly {
                 em.a.movz(true, R_T3, 0u32, 0u32)
             }
-            em.a.ldr(64u32, 17u32, R_CPU, O_TABLE)
+            em.a.ldr(64u32, 17u32, cpu_r, O_TABLE)
             let skip0 = em.a.cbz(true, 17u32)
             em.a.ldr(64u32, 17u32, 17u32, stub_ctx_off_for(kind))
             let skip1 = em.a.cbz(true, 17u32)
@@ -281,6 +459,43 @@ priv fn emit_stub_call_returning(mut em: Emitter, kind: StubKind) {
     }
 }
 
+priv fn emit_pinned_cold_call(mut em: Emitter, kind: StubKind, resume_pos: u64, is_reload: bool) {
+    match em.stub_opts.mode {
+        .Direct => {
+            let adr_pos = em.a.adr(16u32)
+            em.a.patch_adr(adr_pos, resume_pos)
+            emit_stub_direct_slot(mut em, kind)
+        }
+        .Indirect => {
+            em.a.ldr(64u32, 17u32, PINNED_CPU_REG, O_TABLE)
+            let skip0 = em.a.cbz(true, 17u32)
+            em.a.ldr(64u32, 17u32, 17u32, stub_ctx_off_for(kind))
+            let skip1 = em.a.cbz(true, 17u32)
+            let adr_pos = em.a.adr(16u32)
+            em.a.patch_adr(adr_pos, resume_pos)
+            em.a.br(17u32)
+            em.a.bind(skip0)
+            em.a.bind(skip1)
+            if is_reload {
+                emit_pinned_reload_xmm_body(mut em.a)
+            } else {
+                emit_pinned_clear_ymm_hi_body(mut em.a)
+            }
+            let back = em.a.b()
+            em.a.patch(back, resume_pos)
+        }
+        .None => {
+            if is_reload {
+                emit_pinned_reload_xmm_body(mut em.a)
+            } else {
+                emit_pinned_clear_ymm_hi_body(mut em.a)
+            }
+            let back = em.a.b()
+            em.a.patch(back, resume_pos)
+        }
+    }
+}
+
 /// Emit `adr dst, ret_pad` and queue a cold RAS return landing pad for `ret_rip`.
 priv fn emit_stub_ret_pad_adr(mut em: Emitter, dst: u32, ret_rip: u64) {
     let adr_pos = em.a.adr(dst)
@@ -288,11 +503,149 @@ priv fn emit_stub_ret_pad_adr(mut em: Emitter, dst: u32, ret_rip: u64) {
 }
 
 /// Emit the tail `chain_check`, shared normal epilogue, and deferred bailout stubs.
+priv fn emit_pinned_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
+    // 1. Entry budget pre-debit / exhaustion cold exit (only when `budget_debited_at_entry`).
+    if em.budget_debited_at_entry {
+        let debit = insn_count.to_u64() * 8u64
+        if !em.budget_far_head {
+            if debit < 4096u64 {
+                let tmp = a64_encode.Asm.new(0u64, 1u64)
+                tmp.addsub_ri(.W64, .Sub, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, debit.to_u32(), .Lsl0)
+                em.budget_sub_word = tmp.read(0u64)
+            }
+            em.a.bind(em.budget_br_pos)
+            em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, debit.to_i64())
+            em.a.mov_imm(true, R_T0, em.entry_rip)
+            emit_pinned_stub_exit(mut em, .BudgetExit)
+        } else {
+            em.a.bind(em.budget_sub_pos)
+            em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, -(debit.to_i64()))
+            let exhausted = em.a.tbnz(PINNED_BUDGET_REG, 63u32)
+            let to_body = em.a.b()
+            em.a.patch(to_body, em.body_pos)
+            em.a.bind(exhausted)
+            em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, debit.to_i64())
+            em.a.mov_imm(true, R_T0, em.entry_rip)
+            emit_pinned_stub_exit(mut em, .BudgetExit)
+        }
+    }
+
+    // 2. Cold lazy `XMM0..15` reload thunk (2 words in `Direct` mode).
+    if em.has_xmm_reload {
+        em.a.bind(em.xmm_reload_br_pos)
+        emit_pinned_cold_call(mut em, .ReloadXmm, em.xmm_reload_resume_pos, true)
+    }
+
+    // 3. Cold lazy `ymm_hi` clear thunks (2 words for `vzeroupper`, 3 for single-reg VEX-128).
+    if !em.ymm_clears.is_empty() {
+        let clears = std.mem.replace(mut em.ymm_clears, [])
+        for cs in clears {
+            em.a.bind(cs.br_pos)
+            if cs.mask == 0xFFFFu32 {
+                if em.stub_opts.mode != .Direct {
+                    em.a.movz(false, R_TMP, 0xFFFFu32, 0u32)
+                }
+                emit_pinned_cold_call(mut em, .Vzeroupper, cs.resume_pos, false)
+            } else {
+                em.a.movz(false, R_TMP, cs.mask, 0u32)
+                emit_pinned_cold_call(mut em, .ClearYmmHi, cs.resume_pos, false)
+            }
+        }
+    }
+
+    // 4. Cold RAS return landing pads.
+    if !em.ret_pads.is_empty() {
+        let pads = std.mem.replace(mut em.ret_pads, [])
+        for pad in pads {
+            let pad_pos = em.a.pos()
+            em.a.patch_adr(pad.adr_pos, pad_pos)
+            if em.opts.emit_chain_slots && !em.a.overflow() {
+                em.a.emit(A64_NOP)
+                if !em.a.overflow() && pad_pos <= std.u32.MAX.to_u64() {
+                    em.links.push(BlockLink {
+                        word_offset: pad_pos.to_u32()
+                        kind: .DirectBranch
+                        target_rip: pad.ret_rip
+                        patched_host_addr: 0u64
+                        orig_word: A64_NOP
+                    })
+                }
+            }
+            match em.stub_opts.mode {
+                .Direct => emit_stub_direct_slot(mut em, .LookupRet)
+                .Indirect => {
+                    em.a.ldr(64u32, 17u32, PINNED_CPU_REG, O_TABLE)
+                    let no_ctx = em.a.cbz(true, 17u32)
+                    em.a.ldr(64u32, 17u32, 17u32, stub_ctx_off_for(.LookupRet))
+                    let no_fn = em.a.cbz(true, 17u32)
+                    em.a.br(17u32)
+                    em.a.bind(no_ctx)
+                    em.a.bind(no_fn)
+                    em.a.movz(false, 6u32, BlockExitReason.Ret.to_u64().to_u32(), 0u32)
+                    let fb = em.a.b()
+                    em.pinned_epi_jumps.push(fb)
+                }
+                .None => {
+                    em.a.movz(false, 6u32, BlockExitReason.Ret.to_u64().to_u32(), 0u32)
+                    let fb = em.a.b()
+                    em.pinned_epi_jumps.push(fb)
+                }
+            }
+        }
+    }
+
+    // 5. Deferred runtime bailout stubs.
+    if !em.bail_sites.is_empty() || !em.guarded_call_bails.is_empty() {
+        let bail_epi_jumps: Vec<u64> = []
+        for site in em.bail_sites {
+            em.a.bind(site.branch_pos)
+            let _ = emit_flush_flag_state_to_cpu(mut em.a, site.flags, F_ALL, PINNED_CPU_REG)
+            emit_pinned_bail_budget_adjust(mut em, insn_count, site.done_count)
+            em.a.mov_imm(true, R_TMP, site.at_rip)
+            let bj = em.a.b()
+            bail_epi_jumps.push(bj)
+        }
+        for gb in em.guarded_call_bails {
+            em.a.bind(gb.cbz_pos)
+            em.a.mov_imm(true, R_TMP, gb.site_tag)
+            em.a.str(64u32, R_TMP, PINNED_CPU_REG, O_CTX_ENTRY)
+            emit_pinned_bail_budget_adjust(mut em, insn_count, gb.done_count)
+            em.a.mov_imm(true, R_TMP, gb.at_rip)
+            let bj = em.a.b()
+            bail_epi_jumps.push(bj)
+        }
+        let bail_epi = em.a.pos()
+        for bj in bail_epi_jumps {
+            em.a.patch(bj, bail_epi)
+        }
+        em.a.str(64u32, R_TMP, PINNED_CPU_REG, O_RIP)
+        em.a.movn(true, R_T0, 0u32, 0u32)
+        em.a.movz(false, 6u32, BlockExitReason.Bailout.to_u64().to_u32(), 0u32)
+        emit_pinned_stub_exit(mut em, .Exit)
+    }
+
+    // 6. Optional local inline pinned epilogue (only emitted for `.Indirect` null-`StubCtx` or `.None`).
+    if !em.pinned_epi_jumps.is_empty() {
+        let epi_pos = em.a.pos()
+        for j in em.pinned_epi_jumps {
+            em.a.patch(j, epi_pos)
+        }
+        let _ = emit_pinned_exit_body(mut em.a)
+    }
+}
+
 priv fn emit_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
+    if em.opts.pin_regs {
+        emit_pinned_epilogue_and_patch(mut em, insn_count)
+        return
+    }
     // Chained entry check: branch back to `body` iff `x27 >= insn_count` (signed).
+    // Keep `x9` in this legacy unpinned check so `x86-aot-cache`'s `parse_chain_budget_insns`
+    // continues recognizing `movz/movk/orr x9` + `cmp x27, x9` on `insn_count == 0` images.
     em.a.bind(em.chain_branch_pos)
-    em.a.mov_imm(true, R_TMP, insn_count.to_u64())
-    em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_BUDGET, R_TMP, 0u32)
+    let legacy_chain_tmp: u32 = 9u32
+    em.a.mov_imm(true, legacy_chain_tmp, insn_count.to_u64())
+    em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_BUDGET, legacy_chain_tmp, 0u32)
     let ok = em.a.bcond(a64_encode.GE)
     em.a.patch(ok, em.body_pos)
     // Budget exhausted before executing this chained block: report `entry_rip` cleanly.
@@ -357,7 +710,7 @@ priv fn emit_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
         let bail_epi_jumps: Vec<u64> = []
         for site in em.bail_sites {
             em.a.bind(site.branch_pos)
-            let _ = emit_flush_flag_state_to_cpu(mut em.a, site.flags, F_ALL)
+            let _ = emit_flush_flag_state_to_cpu(mut em.a, site.flags, F_ALL, R_CPU)
             emit_sub_budget(mut em, site.done_count)
             em.a.mov_imm(true, R_TMP, site.at_rip)
             let bj = em.a.b()
@@ -397,7 +750,7 @@ priv fn emit_mxcsr_default_guard(mut em: Emitter, at_rip: u64, done_count: u32) 
     if em.mxcsr_checked {
         return
     }
-    em.a.ldr(32u32, R_TMP, R_CPU, O_MXCSR)
+    em.a.ldr(32u32, R_TMP, em.cpu_reg(), O_MXCSR)
     if em.opts.hw_fpcr {
         // FTZ is bit 15, DAZ is bit 6; bit 6 of `mxcsr ^ (mxcsr >> 9)` is `FTZ ^ DAZ`.
         em.a.logic_rr(false, 2u32, R_TMP, R_TMP, R_TMP, 1u32, 9u32)
@@ -424,7 +777,7 @@ priv fn emit_mxcsr_no_daz_guard(mut em: Emitter, at_rip: u64, done_count: u32) {
     if !em.opts.hw_fpcr || em.mxcsr_no_daz_checked {
         return
     }
-    em.a.ldr(32u32, R_TMP, R_CPU, O_MXCSR)
+    em.a.ldr(32u32, R_TMP, em.cpu_reg(), O_MXCSR)
     emit_logic_imm(mut em, false, 0u32, R_TMP, R_TMP, x86_cpu.MXCSR_DAZ_BIT.to_u64(), R_TMP2)
     let fail_br = em.a.cbnz(false, R_TMP)
     em.bail_sites.push(BailSite {
@@ -547,10 +900,39 @@ priv fn emit_sext32(mut em: Emitter, r: u32, bits: u32) {
 // Direct `Cpu` GPR load / store (including AH/CH/DH/BH and `last_bits`)
 // ---------------------------------------------------------------------------
 
+priv fn emit_store_last_bits_if_tracked(mut em: Emitter, idx: u8, bits: u16, hi8: bool) {
+    if !em.opts.track_last_bits {
+        return
+    }
+    let lb: u32 = if bits == 8u16 && !hi8 {
+        8u32
+    } else if bits == 16u16 {
+        16u32
+    } else {
+        64u32
+    }
+    em.a.movz(false, R_TMP3, lb, 0u32)
+    em.a.str(8u32, R_TMP3, em.cpu_reg(), last_bits_off(idx))
+}
+
 /// Load an 8/16/32/64-bit guest GPR (including `AH..BH`) into `dst`, zero-extended
 /// to 64 bits. Clobbers no register other than `dst`.
 priv fn emit_load_gpr(mut em: Emitter, r: x86_ir.Reg, dst: u32) {
     let idx = r.index()
+    if em.opts.pin_regs {
+        let hr = hg(idx)
+        match r.bit_width() {
+            8u16 => if r.is_high8() {
+                em.a.ubfx(dst, hr, 8u32, 8u32)
+            } else {
+                em.a.ubfm(true, dst, hr, 0u32, 7u32)
+            }
+            16u16 => em.a.ubfm(true, dst, hr, 0u32, 15u32)
+            32u16 => em.a.mov_rr(false, dst, hr)
+            _ => if dst != hr { em.a.mov_rr(true, dst, hr) }
+        }
+        return
+    }
     let off = gpr_off(idx)
     match r.bit_width() {
         8u16 => {
@@ -565,27 +947,54 @@ priv fn emit_load_gpr(mut em: Emitter, r: x86_ir.Reg, dst: u32) {
 
 /// Load a 64-bit guest GPR by index (`0..=15`) into `dst`.
 priv fn emit_load_gpr64_idx(mut em: Emitter, idx: u8, dst: u32) {
+    if em.opts.pin_regs {
+        let hr = hg(idx)
+        if dst != hr {
+            em.a.mov_rr(true, dst, hr)
+        }
+        return
+    }
     em.a.ldr(64u32, dst, R_CPU, gpr_off(idx))
 }
 
 /// Store a 64-bit guest GPR by index (`0..=15`) from `src` (updating `last_bits`).
 priv fn emit_store_gpr64_idx(mut em: Emitter, idx: u8, src: u32) {
-    em.a.str(64u32, src, R_CPU, gpr_off(idx))
-    if em.opts.track_last_bits {
-        em.a.movz(false, R_TMP3, 64u32, 0u32)
-        em.a.str(8u32, R_TMP3, R_CPU, last_bits_off(idx))
+    if em.opts.pin_regs {
+        let hr = hg(idx)
+        if hr != src {
+            em.a.mov_rr(true, hr, src)
+        }
+    } else {
+        em.a.str(64u32, src, R_CPU, gpr_off(idx))
     }
+    emit_store_last_bits_if_tracked(mut em, idx, 64u16, false)
 }
 
 /// Store `src` into an 8/16/32/64-bit guest GPR (including `AH..BH`), zero-extending
 /// 32-bit writes to 64 bits, preserving untouched bits on 8/16-bit writes, and
 /// updating `Cpu.last_bits` identically to `x86_cpu.Cpu.write_gpr`.
-/// Clobbers `R_TMP3` (caller must not pass `R_TMP3` as `src`).
+/// Clobbers `R_TMP3` (caller must not pass `R_TMP3` as `src`). Preserves `NZCV`.
 priv fn emit_store_gpr(mut em: Emitter, r: x86_ir.Reg, src: u32) {
     let idx = r.index()
-    let off = gpr_off(idx)
     let bits = r.bit_width()
     let hi8 = r.is_high8()
+    if em.opts.pin_regs {
+        let hr = hg(idx)
+        match bits {
+            8u16 => if hi8 {
+                // `bfi x_hr, x_src, #8, #8` inserts low byte into bits 15:8.
+                em.a.bfm(true, hr, src, 56u32, 7u32)
+            } else {
+                em.a.bfxil0(hr, src, 8u32)
+            }
+            16u16 => em.a.bfxil0(hr, src, 16u32)
+            32u16 => em.a.mov_rr(false, hr, src)
+            _ => if hr != src { em.a.mov_rr(true, hr, src) }
+        }
+        emit_store_last_bits_if_tracked(mut em, idx, bits, hi8)
+        return
+    }
+    let off = gpr_off(idx)
     match bits {
         8u16 => {
             let byte_off = if hi8 { off + 1u32 } else { off }
@@ -599,16 +1008,52 @@ priv fn emit_store_gpr(mut em: Emitter, r: x86_ir.Reg, src: u32) {
         }
         _ => em.a.str(64u32, src, R_CPU, off)
     }
-    if em.opts.track_last_bits {
-        let lb: u32 = if bits == 8u16 && !hi8 {
-            8u32
-        } else if bits == 16u16 {
-            16u32
-        } else {
-            64u32
-        }
-        em.a.movz(false, R_TMP3, lb, 0u32)
-        em.a.str(8u32, R_TMP3, R_CPU, last_bits_off(idx))
+    emit_store_last_bits_if_tracked(mut em, idx, bits, hi8)
+}
+
+// ---------------------------------------------------------------------------
+// Direct / pinned `XMM0..15` helpers (`v16..v31` when `pin_regs == true`)
+// ---------------------------------------------------------------------------
+
+priv fn emit_read_xmm128_reg(mut em: Emitter, idx: u8, scratch: u32) -> u32 {
+    if em.opts.pin_regs {
+        vx(idx)
+    } else {
+        em.a.ldr_v(128u32, scratch, R_CPU, xmm_off(idx))
+        scratch
+    }
+}
+
+priv fn emit_store_xmm128(mut em: Emitter, idx: u8, vs: u32) {
+    if em.opts.pin_regs {
+        em.a.v_mov(vx(idx), vs)
+    } else {
+        em.a.str_v(128u32, vs, R_CPU, xmm_off(idx))
+    }
+}
+
+priv fn emit_read_xmm_scalar_v(mut em: Emitter, idx: u8, is_sd: bool, scratch: u32) -> u32 {
+    if em.opts.pin_regs {
+        vx(idx)
+    } else {
+        em.a.ldr_v(if is_sd { 64u32 } else { 32u32 }, scratch, R_CPU, xmm_off(idx))
+        scratch
+    }
+}
+
+priv fn emit_store_xmm_scalar_preserve(mut em: Emitter, idx: u8, is_sd: bool, vs: u32) {
+    if em.opts.pin_regs {
+        em.a.v_ins_lane(if is_sd { 3u32 } else { 2u32 }, vx(idx), 0u32, vs, 0u32)
+    } else {
+        em.a.str_v(if is_sd { 64u32 } else { 32u32 }, vs, R_CPU, xmm_off(idx))
+    }
+}
+
+priv fn emit_load_xmm_scalar_gpr(mut em: Emitter, idx: u8, is_64: bool, dst: u32) {
+    if em.opts.pin_regs {
+        em.a.fmov_fg(is_64, dst, vx(idx))
+    } else {
+        em.a.ldr(if is_64 { 64u32 } else { 32u32 }, dst, R_CPU, xmm_off(idx))
     }
 }
 
@@ -652,23 +1097,41 @@ priv fn emit_eff_addr_noseg(
         em.a.mov_imm(!is_a32, dst, val)
         already_zext32 = is_a32
     } else if base_is_gpr {
-        emit_load_gpr(mut em, mem.base, dst)
-        if mem.base.bit_width() == 32u16 {
-            already_zext32 = true
+        let base_r: u32 = if em.opts.pin_regs {
+            hg(mem.base.index())
+        } else {
+            emit_load_gpr(mut em, mem.base, dst)
+            dst
+        }
+        if mem.disp == 0i64 && has_index && em.opts.pin_regs {
+            let idx_r = hg(mem.index.index())
+            em.a.addsub_rr(aw, .Add, .No, dst, base_r, idx_r, shift)
+            return
         }
         if mem.disp != 0i64 {
-            em.a.add_imm(!is_a32, dst, dst, mem.disp)
+            em.a.add_imm(!is_a32, dst, base_r, mem.disp)
             already_zext32 = is_a32
+        } else if base_r != dst {
+            em.a.mov_rr(!is_a32, dst, base_r)
+            already_zext32 = is_a32
+        } else if !em.opts.pin_regs && mem.base.bit_width() == 32u16 {
+            already_zext32 = true
         }
     } else if has_index && mem.disp == 0i64 {
-        if shift == 0u32 {
-            emit_load_gpr(mut em, mem.index, dst)
-            if is_a32 && mem.index.bit_width() != 32u16 {
-                em.a.mov_rr(false, dst, dst)
-            }
+        let idx_r: u32 = if em.opts.pin_regs {
+            hg(mem.index.index())
         } else {
             emit_load_gpr(mut em, mem.index, R_TMP)
-            em.a.addsub_rr(aw, .Add, .No, dst, R_ZR, R_TMP, shift)
+            R_TMP
+        }
+        if shift == 0u32 {
+            if is_a32 {
+                em.a.mov_rr(false, dst, idx_r)
+            } else if dst != idx_r {
+                em.a.mov_rr(true, dst, idx_r)
+            }
+        } else {
+            em.a.addsub_rr(aw, .Add, .No, dst, R_ZR, idx_r, shift)
         }
         return
     } else {
@@ -677,8 +1140,13 @@ priv fn emit_eff_addr_noseg(
     }
 
     if has_index {
-        emit_load_gpr(mut em, mem.index, R_TMP)
-        em.a.addsub_rr(aw, .Add, .No, dst, dst, R_TMP, shift)
+        let idx_r: u32 = if em.opts.pin_regs {
+            hg(mem.index.index())
+        } else {
+            emit_load_gpr(mut em, mem.index, R_TMP)
+            R_TMP
+        }
+        em.a.addsub_rr(aw, .Add, .No, dst, dst, idx_r, shift)
         already_zext32 = is_a32
     }
     if is_a32 && !already_zext32 {
@@ -701,7 +1169,7 @@ priv fn emit_eff_addr(
         } else {
             mem.disp
         }
-        em.a.ldr(64u32, dst, R_CPU, O_TEB)
+        em.a.ldr(64u32, dst, em.cpu_reg(), O_TEB)
         if disp != 0i64 {
             em.a.add_imm(true, dst, dst, disp)
         }
@@ -709,7 +1177,7 @@ priv fn emit_eff_addr(
     }
     emit_eff_addr_noseg(mut em, mem, addr_size_bits, next_ip, dst)
     if mem.seg == .GS && em.opts.gs_teb {
-        em.a.ldr(64u32, R_TMP, R_CPU, O_TEB)
+        em.a.ldr(64u32, R_TMP, em.cpu_reg(), O_TEB)
         em.a.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
     }
 }
@@ -798,6 +1266,29 @@ priv fn can_fold_direct_uoff(mem: x86_ir.MemOp, addr_size_bits: u8, scale_bytes:
     fits_uoff12(mem.disp, scale_bytes)
 }
 
+priv fn can_fold_direct_soff9(mem: x86_ir.MemOp, addr_size_bits: u8) -> Option<i32> {
+    if addr_size_bits != 64u8 || mem.seg == .GS || mem.seg == .FS || !mem.index.is_none() {
+        return .None
+    }
+    if mem.base.is_none() || mem.base == .RIP || mem.base == .EIP || !mem.base.is_gpr() || mem.base.bit_width() != 64u16 {
+        return .None
+    }
+    if mem.disp >= -256i64 && mem.disp <= 255i64 {
+        .Some(mem.disp.to_i32())
+    } else {
+        .None
+    }
+}
+
+priv fn load_fold_base_reg(mut em: Emitter, base: x86_ir.Reg) -> u32 {
+    if em.opts.pin_regs {
+        hg(base.index())
+    } else {
+        emit_load_gpr(mut em, base, R_ADDR)
+        R_ADDR
+    }
+}
+
 /// Load an 8/16/32/64-bit value from `[addr]` into `dst` (zero-extended to 64 bits).
 /// When `use_tso` is enabled, uses `ldapr` for naturally aligned accesses and plain
 /// `ldr` + `dmb ishld` for unaligned accesses (avoiding ARM64 16-byte-boundary
@@ -809,8 +1300,8 @@ priv fn emit_load_mem_tso(mut em: Emitter, addr: u32, bits: u32, dst: u32, use_t
         em.a.ldr(bits, dst, addr, 0u32)
         return
     }
-    if bits == 8u32 {
-        em.a.ldapr(8u32, dst, addr)
+    if bits == 8u32 || em.opts.lse2_tso {
+        em.a.ldapr(bits, dst, addr)
         return
     }
     let unal: u64 = if bits == 16u32 {
@@ -838,8 +1329,8 @@ priv fn emit_store_mem_tso(mut em: Emitter, addr: u32, bits: u32, src: u32, use_
         em.a.str(bits, src, addr, 0u32)
         return
     }
-    if bits == 8u32 {
-        em.a.stlr(8u32, src, addr)
+    if bits == 8u32 || em.opts.lse2_tso {
+        em.a.stlr(bits, src, addr)
         return
     }
     let unal: u64 = if bits == 16u32 {
@@ -873,8 +1364,24 @@ priv fn emit_load_mem_op(
     let use_tso = mem_needs_load_tso(em.opts, mem, addr_size_bits, next_ip, bytes.to_u64())
     if !use_tso {
         if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
-            emit_load_gpr(mut em, mem.base, R_ADDR)
-            em.a.ldr(bits, dst, R_ADDR, off)
+            let base_r = load_fold_base_reg(mut em, mem.base)
+            em.a.ldr(bits, dst, base_r, off)
+            return
+        }
+        if em.opts.pin_regs {
+            if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
+                em.a.ldur_stur(true, bits, dst, hg(mem.base.index()), soff)
+                return
+            }
+        }
+    } else if em.opts.lse2_tso {
+        if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
+            let base_r = load_fold_base_reg(mut em, mem.base)
+            if soff == 0i32 {
+                em.a.ldapr(bits, dst, base_r)
+            } else {
+                em.a.ldapur_stlur(true, bits, dst, base_r, soff)
+            }
             return
         }
     }
@@ -883,7 +1390,7 @@ priv fn emit_load_mem_op(
 }
 
 /// Store the low `bits` of `src` to a scalar guest memory operand, folding
-/// `[base, #imm]` when non-TSO and the unsigned scaled offset fits in 12 bits.
+/// `[base, #imm]` when non-TSO (or `ldapur`/`stlur` when `lse2_tso` is enabled).
 priv fn emit_store_mem_op(
     mut em: Emitter,
     mem: x86_ir.MemOp,
@@ -896,8 +1403,24 @@ priv fn emit_store_mem_op(
     let use_tso = mem_needs_store_tso(em.opts, mem)
     if !use_tso {
         if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
-            emit_load_gpr(mut em, mem.base, R_ADDR)
-            em.a.str(bits, src, R_ADDR, off)
+            let base_r = load_fold_base_reg(mut em, mem.base)
+            em.a.str(bits, src, base_r, off)
+            return
+        }
+        if em.opts.pin_regs {
+            if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
+                em.a.ldur_stur(false, bits, src, hg(mem.base.index()), soff)
+                return
+            }
+        }
+    } else if em.opts.lse2_tso {
+        if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
+            let base_r = load_fold_base_reg(mut em, mem.base)
+            if soff == 0i32 {
+                em.a.stlr(bits, src, base_r)
+            } else {
+                em.a.ldapur_stlur(false, bits, src, base_r, soff)
+            }
             return
         }
     }
@@ -905,8 +1428,8 @@ priv fn emit_store_mem_op(
     emit_store_mem_tso(mut em, R_ADDR, bits, src, use_tso)
 }
 
-/// Store the low `bits` of `src` back to `mem` reusing `R_ADDR` populated by
-/// `emit_load_mem_op` (applying the same `[base, #off]` fold when non-TSO).
+/// Store the low `bits` of `src` back to `mem` reusing `R_ADDR` (or `hg(base)` in pinned
+/// folded mode) populated by `emit_load_mem_op`.
 priv fn emit_store_mem_reuse_op(
     mut em: Emitter,
     mem: x86_ir.MemOp,
@@ -918,7 +1441,24 @@ priv fn emit_store_mem_reuse_op(
     let use_tso = mem_needs_store_tso(em.opts, mem)
     if !use_tso {
         if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
-            em.a.str(bits, src, R_ADDR, off)
+            let base_r = if em.opts.pin_regs { hg(mem.base.index()) } else { R_ADDR }
+            em.a.str(bits, src, base_r, off)
+            return
+        }
+        if em.opts.pin_regs {
+            if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
+                em.a.ldur_stur(false, bits, src, hg(mem.base.index()), soff)
+                return
+            }
+        }
+    } else if em.opts.lse2_tso {
+        if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
+            let base_r = if em.opts.pin_regs { hg(mem.base.index()) } else { R_ADDR }
+            if soff == 0i32 {
+                em.a.stlr(bits, src, base_r)
+            } else {
+                em.a.ldapur_stlur(false, bits, src, base_r, soff)
+            }
             return
         }
     }
@@ -940,12 +1480,12 @@ priv fn emit_load_mem128_op(
     let use_tso = mem_needs_load_tso(em.opts, mem, addr_size_bits, next_ip, 16u64)
     if !use_tso {
         if can_fold_direct_uoff(mem, addr_size_bits, 16u32) is .Some(off) {
-            emit_load_gpr(mut em, mem.base, R_ADDR)
+            let base_r = load_fold_base_reg(mut em, mem.base)
             if require_align16 {
                 // `off` is a multiple of 16, so `(base + off) & 15 == base & 15`.
-                emit_align16_guard(mut em, R_ADDR, at_rip, done_count)
+                emit_align16_guard(mut em, base_r, at_rip, done_count)
             }
-            em.a.ldr_v(128u32, vd, R_ADDR, off)
+            em.a.ldr_v(128u32, vd, base_r, off)
             return
         }
     }
@@ -974,11 +1514,11 @@ priv fn emit_store_mem128_op(
     let use_tso = mem_needs_store_tso(em.opts, mem)
     if !use_tso {
         if can_fold_direct_uoff(mem, addr_size_bits, 16u32) is .Some(off) {
-            emit_load_gpr(mut em, mem.base, R_ADDR)
+            let base_r = load_fold_base_reg(mut em, mem.base)
             if require_align16 {
-                emit_align16_guard(mut em, R_ADDR, at_rip, done_count)
+                emit_align16_guard(mut em, base_r, at_rip, done_count)
             }
-            em.a.str_v(128u32, vs, R_ADDR, off)
+            em.a.str_v(128u32, vs, base_r, off)
             return
         }
     }

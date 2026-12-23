@@ -129,12 +129,18 @@ priv fn try_lower_fused_zero_jcc(
     let target = jop.imm
     let fall = ins1.next_ip()
     // `emit_load_gpr` zero-extends 8/16/32-bit GPRs (including `AH..BH`) to 64 bits.
-    emit_load_gpr(mut em, op0.reg, R_T0)
+    let cmp_reg: u32 = if em.opts.pin_regs && (bits == 32u32 || bits == 64u32) {
+        hg(op0.reg.index())
+    } else {
+        emit_load_gpr(mut em, op0.reg, R_T0)
+        R_T0
+    }
     emit_sub_budget(mut em, done_count + 2u32)
     let is_x = bits == 64u32
-    let taken_br = if cc == .E { em.a.cbz(is_x, R_T0) } else { em.a.cbnz(is_x, R_T0) }
+    let taken_br = if cc == .E { em.a.cbz(is_x, cmp_reg) } else { em.a.cbnz(is_x, cmp_reg) }
     emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
     em.a.bind(taken_br)
+    record_direct_cond_link(mut em, taken_br, target)
     emit_static_exit(mut em, target, .CondBranch, .CondTaken)
     em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
     .Some(.Terminated { exit_reason: .CondBranch, next_rip: fall, branch_target: target })
@@ -170,12 +176,14 @@ priv fn lower_jcc(
             let taken_br = em.a.bcond(a64_cc)
             emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
             em.a.bind(taken_br)
+            record_direct_cond_link(mut em, taken_br, target)
             emit_static_exit(mut em, target, .CondBranch, .CondTaken)
         }
         .Reg { reg, inv } => {
             let taken_br = if inv { em.a.cbz(false, reg) } else { em.a.cbnz(false, reg) }
             emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
             em.a.bind(taken_br)
+            record_direct_cond_link(mut em, taken_br, target)
             emit_static_exit(mut em, target, .CondBranch, .CondTaken)
         }
     }
@@ -263,7 +271,15 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
                 emit_push_return_rip(mut em, ret_rip)
             }
             emit_sub_budget(mut em, total)
-            em.a.br(R_T4)
+            if em.opts.pin_regs {
+                em.a.addsub_ri(.W64, .Sub, .Yes, R_ZR, PINNED_BUDGET_REG, 7u32, .Lsl0)
+                let bud_out = em.a.bcond(a64_encode.LE)
+                em.a.br(R_T4)
+                em.a.bind(bud_out)
+                emit_dynamic_exit(mut em, .Call)
+            } else {
+                em.a.br(R_T4)
+            }
             em.has_guarded_ind_call = true
             return .Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: 0u64 }
         }
@@ -290,11 +306,18 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
 /// `ret_rip` in `val_reg` (must not alias `R_ADDR`, `R_TMP`, `R_TMP2`, or `R_TMP3`).
 /// Preserves `R_T0`, `R_T3`, `R_T4` (unless chosen as `val_reg`), and `NZCV`.
 priv fn emit_push_return_rip_reg(mut em: Emitter, ret_rip: u64, val_reg: u32) {
-    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
+    let rsp_idx = x86_cpu.GPR_RSP.to_u8()
+    if em.opts.pin_regs && !(em.opts.tso && em.opts.stack_tso) {
+        em.a.mov_imm(true, val_reg, ret_rip)
+        em.a.str_pre(val_reg, hg(rsp_idx), -8i32)
+        emit_store_last_bits_if_tracked(mut em, rsp_idx, 64u16, false)
+        return
+    }
+    emit_load_gpr64_idx(mut em, rsp_idx, R_ADDR)
     em.a.addsub_ri(.W64, .Sub, .No, R_ADDR, R_ADDR, 8u32, .Lsl0)
     em.a.mov_imm(true, val_reg, ret_rip)
     emit_store_mem_tso(mut em, R_ADDR, 64u32, val_reg, em.opts.tso && em.opts.stack_tso)
-    emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
+    emit_store_gpr64_idx(mut em, rsp_idx, R_ADDR)
 }
 
 /// Push `ret_rip` onto the guest stack (`RSP -= 8; [RSP] = ret_rip`). Preserves `R_T0`, `R_T3`, `R_T4`, and `NZCV`.
@@ -304,11 +327,23 @@ priv fn emit_push_return_rip(mut em: Emitter, ret_rip: u64) {
 
 /// Pop a 64-bit return address from `[RSP]` into `R_T0` and advance `RSP` by `8 + imm`. Preserves `NZCV`.
 priv fn emit_ret_pop(mut em: Emitter, imm: u64) {
-    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
-    emit_load_mem_tso(mut em, R_ADDR, 64u32, R_T0, em.opts.tso && em.opts.stack_tso)
+    let rsp_idx = x86_cpu.GPR_RSP.to_u8()
     let pop_bytes = 8i64 + imm.to_i64()
+    if em.opts.pin_regs && !(em.opts.tso && em.opts.stack_tso) {
+        let rsp_r = hg(rsp_idx)
+        if pop_bytes <= 255i64 {
+            em.a.ldr_post(R_T0, rsp_r, pop_bytes.to_i32())
+        } else {
+            em.a.ldr(64u32, R_T0, rsp_r, 0u32)
+            em.a.add_imm(true, rsp_r, rsp_r, pop_bytes)
+        }
+        emit_store_last_bits_if_tracked(mut em, rsp_idx, 64u16, false)
+        return
+    }
+    emit_load_gpr64_idx(mut em, rsp_idx, R_ADDR)
+    emit_load_mem_tso(mut em, R_ADDR, 64u32, R_T0, em.opts.tso && em.opts.stack_tso)
     em.a.add_imm(true, R_T1, R_ADDR, pop_bytes)
-    emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
+    emit_store_gpr64_idx(mut em, rsp_idx, R_T1)
 }
 
 priv fn lower_ret(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
