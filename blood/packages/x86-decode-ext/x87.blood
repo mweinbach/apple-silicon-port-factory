@@ -1,0 +1,352 @@
+/// x87 FPU instruction decoder (`0xD8..=0xDF` plus `0x9B` wait / fused waiting control forms).
+///
+/// Follows Intel SDM operand order (including `DC`/`DE` `fsub`/`fsubr`/`fdiv`/`fdivr` and
+/// `fsubp`/`fsubrp`/`fdivp`/`fdivrp` encodings) and ignores `REX.B` on register-encoded
+/// `ST(i)` operands while preserving `REX.X`/`REX.B` on memory addressing forms.
+namespace x86_decode_ext
+
+priv const X87_NO_REX_VEX: VexInfo = VexInfo {
+    is_vex: false
+    vex_l: 0u8
+    vex_w: 0u8
+    vex_vvvv: 0u8
+    vex_pp: 0u8
+    vex_mmmmm: 0u8
+}
+
+priv fn finish_x87_0(c: Cursor, pfx: Prefixes, mn: x86_ir.Mnemonic) -> ExtDecoded fails { DecodeError } {
+    finish(c, pfx, X87_NO_REX_VEX, draft_core(mn, 0u16))?
+}
+
+priv fn finish_x87_mem(
+    c: Cursor,
+    pfx: Prefixes,
+    mn: x86_ir.Mnemonic,
+    m: ModRm,
+    size_bytes: u8,
+) -> ExtDecoded fails { DecodeError } {
+    let mem = rm_mem_only(c.rip, m, size_bytes)?
+    let d = draft_core(mn, size_bytes.to_u16() * 8u16)
+    set_op1(mut d, mem)
+    note_read(mut d, mem)
+    finish(c, pfx, X87_NO_REX_VEX, d)?
+}
+
+priv fn finish_x87_st1(c: Cursor, pfx: Prefixes, mn: x86_ir.Mnemonic, idx: u8) -> ExtDecoded fails { DecodeError } {
+    let d = draft_core(mn, 80u16)
+    set_op1(mut d, x86_ir.Operand.reg(st_reg(idx)))
+    finish(c, pfx, X87_NO_REX_VEX, d)?
+}
+
+priv fn finish_x87_ext1(c: Cursor, pfx: Prefixes, mn: ExtMnemonic, idx: u8) -> ExtDecoded fails { DecodeError } {
+    let d = draft_ext(mn, 80u16)
+    set_op1(mut d, x86_ir.Operand.reg(st_reg(idx)))
+    finish(c, pfx, X87_NO_REX_VEX, d)?
+}
+
+priv fn finish_x87_st2(
+    c: Cursor,
+    pfx: Prefixes,
+    mn: x86_ir.Mnemonic,
+    a: u8,
+    b: u8,
+) -> ExtDecoded fails { DecodeError } {
+    let d = draft_core(mn, 80u16)
+    set_op2(mut d, x86_ir.Operand.reg(st_reg(a)), x86_ir.Operand.reg(st_reg(b)))
+    finish(c, pfx, X87_NO_REX_VEX, d)?
+}
+
+priv fn finish_x87_fcmov(
+    c: Cursor,
+    pfx: Prefixes,
+    mn: x86_ir.Mnemonic,
+    cond: x86_ir.CondCode,
+    flag_read: u8,
+    idx: u8,
+) -> ExtDecoded fails { DecodeError } {
+    let d = draft_core(mn, 80u16)
+    d.cond = cond
+    d.flag_read = flag_read
+    set_op2(mut d, x86_ir.Operand.reg(.ST0), x86_ir.Operand.reg(st_reg(idx)))
+    finish(c, pfx, X87_NO_REX_VEX, d)?
+}
+
+priv fn finish_x87_fcomi(c: Cursor, pfx: Prefixes, mn: x86_ir.Mnemonic, idx: u8) -> ExtDecoded fails { DecodeError } {
+    let d = draft_core(mn, 80u16)
+    d.flag_write = FM_OSZAPC
+    set_op2(mut d, x86_ir.Operand.reg(.ST0), x86_ir.Operand.reg(st_reg(idx)))
+    finish(c, pfx, X87_NO_REX_VEX, d)?
+}
+
+priv fn x87_arith_fp_mem(reg_op: u8) -> x86_ir.Mnemonic {
+    match reg_op {
+        0u8 => .Fadd
+        1u8 => .Fmul
+        2u8 => .Fcom
+        3u8 => .Fcomp
+        4u8 => .Fsub
+        5u8 => .Fsubr
+        6u8 => .Fdiv
+        _ => .Fdivr
+    }
+}
+
+priv fn x87_arith_int_mem(reg_op: u8) -> x86_ir.Mnemonic {
+    match reg_op {
+        0u8 => .Fiadd
+        1u8 => .Fimul
+        2u8 => .Ficom
+        3u8 => .Ficomp
+        4u8 => .Fisub
+        5u8 => .Fisubr
+        6u8 => .Fidiv
+        _ => .Fidivr
+    }
+}
+
+/// Decode `0x9B` (`wait` / `fwait`), fusing immediately following waiting x87 control
+/// encodings (`fstenv`, `fstcw`, `fsave`, `fstsw`, `fclex`, `finit`) when no prefix
+/// preceded `0x9B` and the combined instruction fits within `MAX_INSN_LEN`.
+priv fn decode_fwait(c: Cursor, pfx: Prefixes) -> ExtDecoded fails { DecodeError } {
+    if pfx.has_lock {
+        fail .InvalidLock { rip: c.rip }
+    }
+    if pfx.prefix_len == 0u8 && cur_peek(c) != .None {
+        let sc = c
+        let fused = try_decode_fwait_fused(mut sc) catch {
+            DecodeError.Truncated { .. } | DecodeError.TooLong { .. } => .None
+            e => fail e
+        }
+        if fused is .Some(ins) {
+            return move ins
+        }
+    }
+    finish_x87_0(c, pfx, .Wait)?
+}
+
+priv fn try_decode_fwait_fused(mut sc: Cursor) -> Option<ExtDecoded> fails { DecodeError } {
+    let (spfx, _) = scan_legacy_prefixes(mut sc)?
+    if spfx.has_lock || spfx.rep_prefix != 0u8 {
+        return .None
+    }
+    let op = cur_u8(mut sc)?
+    let .Some(modrm) = cur_peek(sc) else { return .None }
+    let is_mem = ((modrm >> 6) & 3u8) != 3u8
+    let reg_op = (modrm >> 3) & 7u8
+    let can_fuse = match op {
+        0xD9u8 => is_mem && (reg_op == 6u8 || reg_op == 7u8)
+        0xDDu8 => is_mem && (reg_op == 6u8 || reg_op == 7u8)
+        0xDBu8 => modrm == 0xE2u8 || modrm == 0xE3u8
+        0xDFu8 => modrm == 0xE0u8
+        _ => false
+    }
+    if !can_fuse {
+        return .None
+    }
+    let ins = decode_x87_inner(mut sc, spfx, op, true)?
+    .Some(move ins)
+}
+
+/// Decode an x87 instruction (`0xD8..=0xDF`).
+priv fn decode_x87(mut c: Cursor, pfx: Prefixes, op: u8) -> ExtDecoded fails { DecodeError } {
+    decode_x87_inner(mut c, pfx, op, false)?
+}
+
+priv fn decode_x87_inner(
+    mut c: Cursor,
+    pfx: Prefixes,
+    op: u8,
+    waiting: bool,
+) -> ExtDecoded fails { DecodeError } {
+    let m = decode_modrm(mut c, pfx)?
+    if m.is_mem {
+        return decode_x87_mem(c, pfx, op, m, waiting)?
+    }
+    let idx = m.raw & 7u8
+    let cf = x86_ir.FLAG_MASK_CF
+    let zf = x86_ir.FLAG_MASK_ZF
+    let pf = x86_ir.FLAG_MASK_PF
+    match op {
+        0xD8u8 => match m.reg_op {
+            0u8 => finish_x87_st2(c, pfx, .Fadd, 0u8, idx)?
+            1u8 => finish_x87_st2(c, pfx, .Fmul, 0u8, idx)?
+            2u8 => finish_x87_st1(c, pfx, .Fcom, idx)?
+            3u8 => finish_x87_st1(c, pfx, .Fcomp, idx)?
+            4u8 => finish_x87_st2(c, pfx, .Fsub, 0u8, idx)?
+            5u8 => finish_x87_st2(c, pfx, .Fsubr, 0u8, idx)?
+            6u8 => finish_x87_st2(c, pfx, .Fdiv, 0u8, idx)?
+            _ => finish_x87_st2(c, pfx, .Fdivr, 0u8, idx)?
+        }
+        0xD9u8 => match m.reg_op {
+            0u8 => finish_x87_st1(c, pfx, .Fld, idx)?
+            1u8 => finish_x87_st1(c, pfx, .Fxch, idx)?
+            2u8 => if m.raw == 0xD0u8 {
+                finish_x87_0(c, pfx, .Fnop)?
+            } else {
+                fail fail_unsup(c.rip, pfx, op, m.raw, false)
+            }
+            3u8 => finish_x87_st1(c, pfx, .Fstpnce, idx)?
+            _ => match m.raw {
+                0xE0u8 => finish_x87_0(c, pfx, .Fchs)?
+                0xE1u8 => finish_x87_0(c, pfx, .Fabs)?
+                0xE4u8 => finish_x87_0(c, pfx, .Ftst)?
+                0xE5u8 => finish_x87_0(c, pfx, .Fxam)?
+                0xE8u8 => finish_x87_0(c, pfx, .Fld1)?
+                0xE9u8 => finish_x87_0(c, pfx, .Fldl2t)?
+                0xEAu8 => finish_x87_0(c, pfx, .Fldl2e)?
+                0xEBu8 => finish_x87_0(c, pfx, .Fldpi)?
+                0xECu8 => finish_x87_0(c, pfx, .Fldlg2)?
+                0xEDu8 => finish_x87_0(c, pfx, .Fldln2)?
+                0xEEu8 => finish_x87_0(c, pfx, .Fldz)?
+                0xF0u8 => finish_x87_0(c, pfx, .F2xm1)?
+                0xF1u8 => finish_x87_0(c, pfx, .Fyl2x)?
+                0xF2u8 => finish_x87_0(c, pfx, .Fptan)?
+                0xF3u8 => finish_x87_0(c, pfx, .Fpatan)?
+                0xF4u8 => finish_x87_0(c, pfx, .Fxtract)?
+                0xF5u8 => finish_x87_0(c, pfx, .Fprem1)?
+                0xF6u8 => finish_x87_0(c, pfx, .Fdecstp)?
+                0xF7u8 => finish_x87_0(c, pfx, .Fincstp)?
+                0xF8u8 => finish_x87_0(c, pfx, .Fprem)?
+                0xF9u8 => finish_x87_0(c, pfx, .Fyl2xp1)?
+                0xFAu8 => finish_x87_0(c, pfx, .Fsqrt)?
+                0xFBu8 => finish_x87_0(c, pfx, .Fsincos)?
+                0xFCu8 => finish_x87_0(c, pfx, .Frndint)?
+                0xFDu8 => finish_x87_0(c, pfx, .Fscale)?
+                0xFEu8 => finish_x87_0(c, pfx, .Fsin)?
+                0xFFu8 => finish_x87_0(c, pfx, .Fcos)?
+                _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
+            }
+        }
+        0xDAu8 => match m.reg_op {
+            0u8 => finish_x87_fcmov(c, pfx, .Fcmovb, .B, cf, idx)?
+            1u8 => finish_x87_fcmov(c, pfx, .Fcmove, .E, zf, idx)?
+            2u8 => finish_x87_fcmov(c, pfx, .Fcmovbe, .BE, cf | zf, idx)?
+            3u8 => finish_x87_fcmov(c, pfx, .Fcmovu, .P, pf, idx)?
+            _ => if m.raw == 0xE9u8 {
+                finish_x87_0(c, pfx, .Fucompp)?
+            } else {
+                fail fail_unsup(c.rip, pfx, op, m.raw, false)
+            }
+        }
+        0xDBu8 => match m.reg_op {
+            0u8 => finish_x87_fcmov(c, pfx, .Fcmovnb, .AE, cf, idx)?
+            1u8 => finish_x87_fcmov(c, pfx, .Fcmovne, .NE, zf, idx)?
+            2u8 => finish_x87_fcmov(c, pfx, .Fcmovnbe, .A, cf | zf, idx)?
+            3u8 => finish_x87_fcmov(c, pfx, .Fcmovnu, .NP, pf, idx)?
+            4u8 => match m.raw {
+                0xE2u8 => finish_x87_0(c, pfx, if waiting { .Fclex } else { .Fnclex })?
+                0xE3u8 => finish_x87_0(c, pfx, if waiting { .Finit } else { .Fninit })?
+                _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
+            }
+            5u8 => finish_x87_fcomi(c, pfx, .Fucomi, idx)?
+            6u8 => finish_x87_fcomi(c, pfx, .Fcomi, idx)?
+            _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
+        }
+        0xDCu8 => match m.reg_op {
+            0u8 => finish_x87_st2(c, pfx, .Fadd, idx, 0u8)?
+            1u8 => finish_x87_st2(c, pfx, .Fmul, idx, 0u8)?
+            2u8 => finish_x87_ext1(c, pfx, .Fcom2, idx)?
+            3u8 => finish_x87_ext1(c, pfx, .Fcomp3, idx)?
+            4u8 => finish_x87_st2(c, pfx, .Fsubr, idx, 0u8)?
+            5u8 => finish_x87_st2(c, pfx, .Fsub, idx, 0u8)?
+            6u8 => finish_x87_st2(c, pfx, .Fdivr, idx, 0u8)?
+            _ => finish_x87_st2(c, pfx, .Fdiv, idx, 0u8)?
+        }
+        0xDDu8 => match m.reg_op {
+            0u8 => finish_x87_st1(c, pfx, .Ffree, idx)?
+            1u8 => finish_x87_ext1(c, pfx, .Fxch4, idx)?
+            2u8 => finish_x87_st1(c, pfx, .Fst, idx)?
+            3u8 => finish_x87_st1(c, pfx, .Fstp, idx)?
+            4u8 => finish_x87_st1(c, pfx, .Fucom, idx)?
+            5u8 => finish_x87_st1(c, pfx, .Fucomp, idx)?
+            _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
+        }
+        0xDEu8 => match m.reg_op {
+            0u8 => finish_x87_st2(c, pfx, .Faddp, idx, 0u8)?
+            1u8 => finish_x87_st2(c, pfx, .Fmulp, idx, 0u8)?
+            2u8 => finish_x87_ext1(c, pfx, .Fcomp5, idx)?
+            3u8 => if m.raw == 0xD9u8 {
+                finish_x87_0(c, pfx, .Fcompp)?
+            } else {
+                fail fail_unsup(c.rip, pfx, op, m.raw, false)
+            }
+            4u8 => finish_x87_st2(c, pfx, .Fsubrp, idx, 0u8)?
+            5u8 => finish_x87_st2(c, pfx, .Fsubp, idx, 0u8)?
+            6u8 => finish_x87_st2(c, pfx, .Fdivrp, idx, 0u8)?
+            _ => finish_x87_st2(c, pfx, .Fdivp, idx, 0u8)?
+        }
+        _ => match m.reg_op {
+            0u8 => finish_x87_st1(c, pfx, .Ffreep, idx)?
+            1u8 => finish_x87_ext1(c, pfx, .Fxch7, idx)?
+            2u8 => finish_x87_ext1(c, pfx, .Fstp8, idx)?
+            3u8 => finish_x87_ext1(c, pfx, .Fstp9, idx)?
+            4u8 => if m.raw == 0xE0u8 {
+                let d = draft_core(if waiting { .Fstsw } else { .Fnstsw }, 16u16)
+                set_op1(mut d, x86_ir.Operand.reg(.AX))
+                d.gpr_write = BIT_RAX
+                finish(c, pfx, X87_NO_REX_VEX, d)?
+            } else {
+                fail fail_unsup(c.rip, pfx, op, m.raw, false)
+            }
+            5u8 => finish_x87_fcomi(c, pfx, .Fucomip, idx)?
+            6u8 => finish_x87_fcomi(c, pfx, .Fcomip, idx)?
+            _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
+        }
+    }
+}
+
+priv fn decode_x87_mem(
+    c: Cursor,
+    pfx: Prefixes,
+    op: u8,
+    m: ModRm,
+    waiting: bool,
+) -> ExtDecoded fails { DecodeError } {
+    let env_sz: u8 = if pfx.has_66 { 14u8 } else { 28u8 }
+    let save_sz: u8 = if pfx.has_66 { 94u8 } else { 108u8 }
+    match op {
+        0xD8u8 => finish_x87_mem(c, pfx, x87_arith_fp_mem(m.reg_op), m, 4u8)?
+        0xD9u8 => match m.reg_op {
+            0u8 => finish_x87_mem(c, pfx, .Fld, m, 4u8)?
+            2u8 => finish_x87_mem(c, pfx, .Fst, m, 4u8)?
+            3u8 => finish_x87_mem(c, pfx, .Fstp, m, 4u8)?
+            4u8 => finish_x87_mem(c, pfx, .Fldenv, m, env_sz)?
+            5u8 => finish_x87_mem(c, pfx, .Fldcw, m, 2u8)?
+            6u8 => finish_x87_mem(c, pfx, if waiting { .Fstenv } else { .Fnstenv }, m, env_sz)?
+            7u8 => finish_x87_mem(c, pfx, if waiting { .Fstcw } else { .Fnstcw }, m, 2u8)?
+            _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
+        }
+        0xDAu8 => finish_x87_mem(c, pfx, x87_arith_int_mem(m.reg_op), m, 4u8)?
+        0xDBu8 => match m.reg_op {
+            0u8 => finish_x87_mem(c, pfx, .Fild, m, 4u8)?
+            1u8 => finish_x87_mem(c, pfx, .Fisttp, m, 4u8)?
+            2u8 => finish_x87_mem(c, pfx, .Fist, m, 4u8)?
+            3u8 => finish_x87_mem(c, pfx, .Fistp, m, 4u8)?
+            5u8 => finish_x87_mem(c, pfx, .Fld, m, 10u8)?
+            7u8 => finish_x87_mem(c, pfx, .Fstp, m, 10u8)?
+            _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
+        }
+        0xDCu8 => finish_x87_mem(c, pfx, x87_arith_fp_mem(m.reg_op), m, 8u8)?
+        0xDDu8 => match m.reg_op {
+            0u8 => finish_x87_mem(c, pfx, .Fld, m, 8u8)?
+            1u8 => finish_x87_mem(c, pfx, .Fisttp, m, 8u8)?
+            2u8 => finish_x87_mem(c, pfx, .Fst, m, 8u8)?
+            3u8 => finish_x87_mem(c, pfx, .Fstp, m, 8u8)?
+            4u8 => finish_x87_mem(c, pfx, .Frstor, m, save_sz)?
+            6u8 => finish_x87_mem(c, pfx, if waiting { .Fsave } else { .Fnsave }, m, save_sz)?
+            7u8 => finish_x87_mem(c, pfx, if waiting { .Fstsw } else { .Fnstsw }, m, 2u8)?
+            _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
+        }
+        0xDEu8 => finish_x87_mem(c, pfx, x87_arith_int_mem(m.reg_op), m, 2u8)?
+        _ => match m.reg_op {
+            0u8 => finish_x87_mem(c, pfx, .Fild, m, 2u8)?
+            1u8 => finish_x87_mem(c, pfx, .Fisttp, m, 2u8)?
+            2u8 => finish_x87_mem(c, pfx, .Fist, m, 2u8)?
+            3u8 => finish_x87_mem(c, pfx, .Fistp, m, 2u8)?
+            4u8 => finish_x87_mem(c, pfx, .Fbld, m, 10u8)?
+            5u8 => finish_x87_mem(c, pfx, .Fild, m, 8u8)?
+            6u8 => finish_x87_mem(c, pfx, .Fbstp, m, 10u8)?
+            _ => finish_x87_mem(c, pfx, .Fistp, m, 8u8)?
+        }
+    }
+}

@@ -1,0 +1,932 @@
+/// Strictly pure, zero-FFI x86-64 (64-bit mode) extended instruction decoder.
+///
+/// Extends `x86_decode_mini` (delegating all baseline 1-byte and `0x0F` x86-64/SSE/SSE2
+/// instructions) with:
+/// - Full 64-bit-mode prefix and 2-byte/3-byte VEX (`0xC5`/`0xC4`) parsing with strict
+///   Intel SDM validation (rejecting `REX`, `66`/`F2`/`F3`, or `LOCK` before VEX, lengths
+///   above `MAX_INSN_LEN = 15`, invalid `VEX.mmmmm`, and reserved `vvvv`/`L`/`W` encodings).
+/// - x87 FPU (`0xD8..=0xDF` plus `0x9B` wait and fused waiting control forms).
+/// - Remaining SSE/SSE2 packed instructions, SSE3, SSSE3, SSE4.1, SSE4.2, SSE4a, AES-NI,
+///   PCLMULQDQ, SHA, GFNI, `movbe`, `crc32`, `adcx`/`adox`, `rdrand`/`rdseed`/`rdpid`,
+///   `xgetbv`/`xsetbv`/`xsave*`/`xrstor*`/`fxsave*`/`fxrstor*`, `clflush`/`clflushopt`/
+///   `clwb`, `prefetch*`, and `rdfsbase`/`rdgsbase`/`wrfsbase`/`wrgsbase`.
+/// - VEX-encoded AVX, AVX2 (including VSIB gathers), all 60 FMA3 mnemonics, F16C, BMI1,
+///   BMI2, VAES, and VPCLMULQDQ, including 4-operand `is4` encodings.
+///
+/// Note on `x86_ir.Mnemonic`: because `x86_ir.Mnemonic` already contains all 1,894
+/// mnemonics from `db/isa_coverage.tsv`, every documented x87, SSE3–4.2, AES-NI,
+/// PCLMULQDQ, SHA, GFNI, AVX/AVX2, FMA3, F16C, and BMI1/2 instruction decodes to
+/// `ExtOp.Core(x86_ir.Mnemonic)`. `ExtOp.Ext(ExtMnemonic)` is reserved for legacy x87
+/// alias encodings absent from `x86_ir.Mnemonic` (which `decode_ir` rejects with
+/// `DecodeError.UnsupportedMnemonic`).
+///
+/// `x86-x87-sse` coverage: all 279/279 mnemonics consumed by `x86_x87_sse` (86/86 x87,
+/// including `Wait` for `0x9B`, and 193/193 SSE/SSE2/SSE3/SSSE3/SSE4.1) decode to
+/// `ExtOp.Core(...)`.
+namespace x86_decode_ext
+
+/// Architectural maximum length of a single x86-64 instruction in bytes.
+pub const MAX_INSN_LEN: u64 = 15
+
+/// Specific reason a VEX-prefixed encoding was rejected.
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum VexError {
+    /// A `REX` (`0x40..=0x4F`) prefix preceded a `VEX` prefix (`#UD` in Intel SDM).
+    RexBeforeVex
+    /// A legacy `0x66`, `0xF2`, or `0xF3` prefix preceded a `VEX` prefix (`#UD`).
+    MandatoryPrefixBeforeVex
+    /// A `LOCK` (`0xF0`) prefix preceded a `VEX` prefix (`#UD`).
+    LockBeforeVex
+    /// `VEX.mmmmm` was outside the defined `1..=3` range (`0F`, `0F 38`, `0F 3A`).
+    InvalidMap
+    /// Inverted `VEX.vvvv` was non-zero on an instruction requiring `vvvv = 1111b`.
+    InvalidVvvv
+    /// `VEX.L` did not match the instruction's required vector length (`LZ`/`128`/`256`).
+    InvalidVectorLength
+    /// `VEX.W` did not match the instruction's required `W0`/`W1` encoding.
+    InvalidW
+}
+
+/// Extended mnemonics absent from `x86_ir.Mnemonic` (legacy undocumented x87 aliases).
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ExtMnemonic {
+    /// `DC D0+i` alias for `fcom st(0), st(i)`.
+    Fcom2
+    /// `DC D8+i` alias for `fcomp st(0), st(i)`.
+    Fcomp3
+    /// `DE D0+i` alias for `fcomp st(0), st(i)`.
+    Fcomp5
+    /// `DD C8+i` alias for `fxch st(i)`.
+    Fxch4
+    /// `DF C8+i` alias for `fxch st(i)`.
+    Fxch7
+    /// `DF D0+i` alias for `fstp st(i)`.
+    Fstp8
+    /// `DF D8+i` alias for `fstp st(i)`.
+    Fstp9
+}
+
+/// Decoded operation identity: either a core `x86_ir.Mnemonic` or an `ExtMnemonic`.
+@derive(Copy, Eq, Hash)
+pub enum ExtOp {
+    Core(x86_ir.Mnemonic)
+    Ext(ExtMnemonic)
+}
+
+/// Typed failure returned when decoding x86-64 machine code.
+@derive(Copy, Eq, Hash, Show)
+pub enum DecodeError {
+    Empty
+    Truncated { rip: u64, need: u8, have: u8 }
+    TooLong { rip: u64 }
+    UnsupportedOpcode { rip: u64, prefix: u8, opcode: u8, opcode2: u8, has_0f: bool }
+    UnsupportedMnemonic { rip: u64, mnemonic: ExtMnemonic }
+    InvalidModRm { rip: u64 }
+    InvalidLock { rip: u64 }
+    InvalidVex { rip: u64, reason: VexError }
+}
+
+/// Decoded legacy and `REX` prefix state (with `rex_r`/`rex_x`/`rex_b` normalized to `0` or `8`).
+/// For VEX instructions, `has_rex` is `false` while `rex_r`/`rex_x`/`rex_b`/`rex_w` mirror
+/// the inverted `~VEX.R`, `~VEX.X`, `~VEX.B`, and `VEX.W` bits.
+@derive(Copy, Eq, Hash)
+pub struct Prefixes {
+    pub has_lock: bool
+    pub has_66: bool
+    pub has_67: bool
+    pub has_rex: bool
+    pub rex_w: bool
+    pub rex_r: u8
+    pub rex_x: u8
+    pub rex_b: u8
+    pub rep_prefix: u8
+    pub mand_prefix: u8
+    pub seg: x86_ir.Reg
+    pub prefix_len: u8
+}
+
+/// Return an empty `Prefixes` value with no active prefixes.
+pub fn Prefixes.none() -> Prefixes {
+    Prefixes {
+        has_lock: false
+        has_66: false
+        has_67: false
+        has_rex: false
+        rex_w: false
+        rex_r: 0u8
+        rex_x: 0u8
+        rex_b: 0u8
+        rep_prefix: 0u8
+        mand_prefix: 0u8
+        seg: .None
+        prefix_len: 0u8
+    }
+}
+
+/// Decoded VEX prefix fields. `vex_vvvv` is the inverted (logical) register index `0..=15`,
+/// so raw `vvvv = 1111b` decodes to `0`.
+@derive(Copy, Eq, Hash, Show)
+pub struct VexInfo {
+    pub is_vex: bool
+    pub vex_l: u8
+    pub vex_w: u8
+    pub vex_vvvv: u8
+    pub vex_pp: u8
+    pub vex_mmmmm: u8
+}
+
+/// Return an inactive `VexInfo` (`is_vex = false`).
+pub fn VexInfo.none() -> VexInfo {
+    VexInfo {
+        is_vex: false
+        vex_l: 0u8
+        vex_w: 0u8
+        vex_vvvv: 0u8
+        vex_pp: 0u8
+        vex_mmmmm: 0u8
+    }
+}
+
+/// Decoded extended x86-64 instruction with full prefix, VEX, operand, and metadata fields.
+/// Non-`Copy` so callers borrow by default instead of copying the inline operand array.
+@derive(Eq, Hash)
+pub struct ExtDecoded {
+    pub ip: u64
+    pub len: u8
+    pub op: ExtOp
+    pub op_count: u8
+    pub ops: [x86_ir.Operand; 5]
+    pub flow: x86_ir.FlowControl
+    pub cond: x86_ir.CondCode
+    pub flags: u32
+    pub op_size_bits: u16
+    pub addr_size_bits: u8
+    pub reg_read: u16
+    pub reg_write: u16
+    pub flag_read: u8
+    pub flag_write: u8
+    pub lock: bool
+    pub rip_relative: bool
+    pub prefixes: Prefixes
+    pub vex: VexInfo
+}
+
+/// Read operand `index`, returning `Operand.none()` when out of range.
+pub fn ExtDecoded.operand(ins: ExtDecoded, index: u8) -> x86_ir.Operand {
+    let i = index.to_u64()
+    if i >= x86_ir.MAX_OPERANDS { return x86_ir.Operand.none() }
+    ins.ops[i]
+}
+
+/// Return the wrapping address immediately following this instruction (`ip + len`).
+@overflow(wrap)
+pub fn ExtDecoded.next_ip(ins: ExtDecoded) -> u64 {
+    ins.ip + ins.len.to_u64()
+}
+
+/// Return `true` iff every bit in `mask` is set in `ins.flags`.
+pub fn ExtDecoded.has_flag(ins: ExtDecoded, mask: u32) -> bool {
+    (ins.flags & mask) == mask
+}
+
+/// Convert `ins` into `x86_ir.DecodedInsn`, returning `DecodeError.UnsupportedMnemonic`
+/// when `ins.op` is `ExtOp.Ext(...)` (absent from `x86_ir.Mnemonic`).
+pub fn ExtDecoded.to_ir(ins: ExtDecoded) -> Result<x86_ir.DecodedInsn, DecodeError> {
+    let mn = match ins.op {
+        .Core(m) => m
+        .Ext(em) => return .Err(.UnsupportedMnemonic { rip: ins.ip, mnemonic: em })
+    }
+    let out = x86_ir.DecodedInsn {
+        ip: ins.ip
+        len: ins.len
+        mnemonic: mn
+        op_count: ins.op_count
+        ops: [ins.ops[0], ins.ops[1], ins.ops[2], ins.ops[3], ins.ops[4]]
+        flow: ins.flow
+        cond: ins.cond
+        flags: ins.flags
+        op_size_bits: ins.op_size_bits
+        addr_size_bits: ins.addr_size_bits
+        gpr_read_mask: ins.reg_read
+        gpr_write_mask: ins.reg_write
+        flag_read_mask: ins.flag_read
+        flag_write_mask: ins.flag_write
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+    .Ok(move out)
+}
+
+/// Decode a single x86-64 instruction starting at `bytes[0]` at virtual address `rip`.
+pub fn decode(bytes: [u8], rip: u64) -> Result<ExtDecoded, DecodeError> {
+    let res = decode_inner(bytes, rip) catch { e => return .Err(e) }
+    .Ok(move res)
+}
+
+/// Decode a single x86-64 instruction directly into `x86_ir.DecodedInsn`, returning
+/// `DecodeError.UnsupportedMnemonic` for valid `ExtMnemonic` aliases absent from `x86_ir`.
+pub fn decode_ir(bytes: [u8], rip: u64) -> Result<x86_ir.DecodedInsn, DecodeError> {
+    let res = decode_inner(bytes, rip) catch { e => return .Err(e) }
+    res.to_ir()
+}
+
+/// Decode every contiguous instruction in `bytes` starting at `start_rip`.
+pub fn decode_all(bytes: [u8], start_rip: u64) -> Result<Vec<ExtDecoded>, DecodeError> {
+    let out: Vec<ExtDecoded> = []
+    let offset: u64 = 0
+    let rip = start_rip
+    let total = bytes.len()
+    while offset < total {
+        let ins = decode_inner(bytes[offset..total], rip) catch { e => return .Err(e) }
+        let len = ins.len.to_u64()
+        out.push(move ins)
+        offset += len
+        rip = wrap_add_u64(rip, len)
+    }
+    .Ok(move out)
+}
+
+/// Decode every contiguous instruction in `bytes` directly into `x86_ir.DecodedInsn`.
+pub fn decode_all_ir(bytes: [u8], start_rip: u64) -> Result<Vec<x86_ir.DecodedInsn>, DecodeError> {
+    let out: Vec<x86_ir.DecodedInsn> = []
+    let offset: u64 = 0
+    let rip = start_rip
+    let total = bytes.len()
+    while offset < total {
+        let ext = decode_inner(bytes[offset..total], rip) catch { e => return .Err(e) }
+        let ir = match ext.to_ir() {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let len = ir.len.to_u64()
+        out.push(move ir)
+        offset += len
+        rip = wrap_add_u64(rip, len)
+    }
+    .Ok(move out)
+}
+
+// -----------------------------------------------------------------------------
+// Top-level dispatch & `x86_decode_mini` delegation
+// -----------------------------------------------------------------------------
+
+priv fn map_mini_err(e: x86_decode_mini.DecodeError) -> DecodeError {
+    match e {
+        .Empty => .Empty
+        .Truncated { rip, need, have } => .Truncated { rip, need, have }
+        .TooLong { rip } => .TooLong { rip }
+        .UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f } => {
+            .UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f }
+        }
+        .InvalidModRm { rip } => .InvalidModRm { rip }
+        .InvalidLock { rip } => .InvalidLock { rip }
+    }
+}
+
+priv fn delegate_mini(bytes: [u8], rip: u64, pfx: Prefixes) -> ExtDecoded fails { DecodeError } {
+    let ins = x86_decode_mini.decode(bytes, rip) catch { e => fail map_mini_err(e) }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    let op2 = ins.op(2u8)
+    let op3 = ins.op(3u8)
+    let op4 = ins.op(4u8)
+    let ops = [op0, op1, op2, op3, op4]
+    let rip_rel = has_ip_rel(ops, ins.op_count)
+    ExtDecoded {
+        ip: ins.ip
+        len: ins.len
+        op: .Core(ins.mnemonic)
+        op_count: ins.op_count
+        ops
+        flow: ins.flow
+        cond: ins.cond
+        flags: ins.flags
+        op_size_bits: ins.op_size_bits
+        addr_size_bits: ins.addr_size_bits
+        reg_read: ins.gpr_read_mask
+        reg_write: ins.gpr_write_mask
+        flag_read: ins.flag_read_mask
+        flag_write: ins.flag_write_mask
+        lock: ins.is_lock()
+        rip_relative: rip_rel
+        prefixes: pfx
+        vex: VexInfo.none()
+    }
+}
+
+priv fn decode_inner(bytes: [u8], rip: u64) -> ExtDecoded fails { DecodeError } {
+    if bytes.is_empty() {
+        fail .Empty
+    }
+    let cur = cur_new(bytes, rip)
+    let (pfx, vex) = read_prefixes_and_vex(mut cur)?
+    if vex.is_vex {
+        return decode_vex(mut cur, pfx, vex)?
+    }
+    let op = cur_u8(mut cur)?
+    if op == 0x9Bu8 {
+        return decode_fwait(cur, pfx)?
+    }
+    if op >= 0xD8u8 && op <= 0xDFu8 {
+        return decode_x87(mut cur, pfx, op)?
+    }
+    if op == 0x0Fu8 {
+        let op2 = cur_u8(mut cur)?
+        if op2 == 0x38u8 {
+            return decode_0f38(mut cur, pfx)?
+        }
+        if op2 == 0x3Au8 {
+            return decode_0f3a(mut cur, pfx)?
+        }
+        if should_handle_0f_ext(cur, pfx, op2) {
+            return decode_0f_ext(mut cur, pfx, op2)?
+        }
+    }
+    delegate_mini(bytes, rip, pfx)?
+}
+
+// -----------------------------------------------------------------------------
+// Bounded 15-byte cursor
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Cursor {
+    data: [u8]
+    pos: u64
+    rip: u64
+}
+
+priv fn cur_new(data: [u8], rip: u64) -> Cursor from { data } {
+    Cursor { data, pos: 0, rip }
+}
+
+priv fn cur_need(c: Cursor, n: u64) fails { DecodeError } {
+    let end = c.pos + n
+    if end > MAX_INSN_LEN {
+        fail .TooLong { rip: c.rip }
+    }
+    let avail = c.data.len()
+    if end > avail {
+        fail .Truncated { rip: c.rip, need: end.to_u8(), have: avail.to_u8() }
+    }
+}
+
+priv fn cur_u8(mut c: Cursor) -> u8 fails { DecodeError } {
+    cur_need(c, 1)?
+    let v = c.data[c.pos]
+    c.pos += 1
+    v
+}
+
+priv fn cur_i8(mut c: Cursor) -> i64 fails { DecodeError } {
+    cur_u8(mut c)?.to_i8().to_i64()
+}
+
+priv fn cur_u32_le(mut c: Cursor) -> u32 fails { DecodeError } {
+    cur_need(c, 4)?
+    let v = std.bytes.load_u32_le(c.data, c.pos)
+    c.pos += 4
+    v
+}
+
+priv fn cur_i32_le(mut c: Cursor) -> i64 fails { DecodeError } {
+    cur_u32_le(mut c)?.to_i32().to_i64()
+}
+
+priv fn cur_peek(c: Cursor) -> Option<u8> {
+    if c.pos < MAX_INSN_LEN && c.pos < c.data.len() {
+        .Some(c.data[c.pos])
+    } else {
+        .None
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Legacy prefix, REX, and VEX scanner
+// -----------------------------------------------------------------------------
+
+priv fn scan_legacy_prefixes(mut c: Cursor) -> (Prefixes, bool) fails { DecodeError } {
+    let p = Prefixes.none()
+    let rex: u8 = 0u8
+    let saw_rex = false
+    loop {
+        cur_need(c, 1)?
+        let b = c.data[c.pos]
+        let is_legacy = true
+        match b {
+            0xF0u8 => p.has_lock = true
+            0xF2u8 | 0xF3u8 => p.rep_prefix = b
+            0x66u8 => p.has_66 = true
+            0x67u8 => p.has_67 = true
+            0x2Eu8 => p.seg = .CS
+            0x36u8 => p.seg = .SS
+            0x3Eu8 => p.seg = .DS
+            0x26u8 => p.seg = .ES
+            0x64u8 => p.seg = .FS
+            0x65u8 => p.seg = .GS
+            _ => is_legacy = false
+        }
+        if is_legacy {
+            // A legacy prefix cancels any earlier REX byte for legacy encodings,
+            // while `saw_rex` remains set so VEX still rejects REX-before-VEX.
+            p.has_rex = false
+            rex = 0u8
+        } else if b >= 0x40u8 && b <= 0x4Fu8 {
+            p.has_rex = true
+            saw_rex = true
+            rex = b
+        } else {
+            break
+        }
+        c.pos += 1
+    }
+    if p.has_rex {
+        p.rex_w = (rex & 0x08u8) != 0u8
+        p.rex_r = (rex & 0x04u8) << 1
+        p.rex_x = (rex & 0x02u8) << 2
+        p.rex_b = (rex & 0x01u8) << 3
+    }
+    p.mand_prefix = if p.rep_prefix != 0u8 {
+        p.rep_prefix
+    } else if p.has_66 {
+        0x66u8
+    } else {
+        0u8
+    }
+    p.prefix_len = c.pos.to_u8()
+    (p, saw_rex)
+}
+
+priv fn pp_to_mand(pp: u8) -> u8 {
+    match pp {
+        1u8 => 0x66u8
+        2u8 => 0xF3u8
+        3u8 => 0xF2u8
+        _ => 0u8
+    }
+}
+
+priv fn read_prefixes_and_vex(mut c: Cursor) -> (Prefixes, VexInfo) fails { DecodeError } {
+    let (p, saw_rex) = scan_legacy_prefixes(mut c)?
+    cur_need(c, 1)?
+    let lead = c.data[c.pos]
+    if lead != 0xC4u8 && lead != 0xC5u8 {
+        return (p, VexInfo.none())
+    }
+    if p.has_lock {
+        fail .InvalidVex { rip: c.rip, reason: .LockBeforeVex }
+    }
+    if saw_rex {
+        fail .InvalidVex { rip: c.rip, reason: .RexBeforeVex }
+    }
+    if p.has_66 || p.rep_prefix != 0u8 {
+        fail .InvalidVex { rip: c.rip, reason: .MandatoryPrefixBeforeVex }
+    }
+    c.pos += 1
+    let vex = VexInfo.none()
+    if lead == 0xC5u8 {
+        let b1 = cur_u8(mut c)?
+        p.rex_r = if (b1 & 0x80u8) == 0u8 { 8u8 } else { 0u8 }
+        p.rex_x = 0u8
+        p.rex_b = 0u8
+        p.rex_w = false
+        let pp = b1 & 0x03u8
+        p.mand_prefix = pp_to_mand(pp)
+        p.prefix_len = c.pos.to_u8()
+        vex = VexInfo {
+            is_vex: true
+            vex_l: (b1 >> 2) & 0x01u8
+            vex_w: 0u8
+            vex_vvvv: ((b1 >> 3) ^ 0x0Fu8) & 0x0Fu8
+            vex_pp: pp
+            vex_mmmmm: 1u8
+        }
+    } else {
+        let b1 = cur_u8(mut c)?
+        let b2 = cur_u8(mut c)?
+        let mmmmm = b1 & 0x1Fu8
+        if mmmmm < 1u8 || mmmmm > 3u8 {
+            fail .InvalidVex { rip: c.rip, reason: .InvalidMap }
+        }
+        let w = (b2 >> 7) & 0x01u8
+        p.rex_r = if (b1 & 0x80u8) == 0u8 { 8u8 } else { 0u8 }
+        p.rex_x = if (b1 & 0x40u8) == 0u8 { 8u8 } else { 0u8 }
+        p.rex_b = if (b1 & 0x20u8) == 0u8 { 8u8 } else { 0u8 }
+        p.rex_w = w != 0u8
+        let pp = b2 & 0x03u8
+        p.mand_prefix = pp_to_mand(pp)
+        p.prefix_len = c.pos.to_u8()
+        vex = VexInfo {
+            is_vex: true
+            vex_l: (b2 >> 2) & 0x01u8
+            vex_w: w
+            vex_vvvv: ((b2 >> 3) ^ 0x0Fu8) & 0x0Fu8
+            vex_pp: pp
+            vex_mmmmm: mmmmm
+        }
+    }
+    (p, vex)
+}
+
+// -----------------------------------------------------------------------------
+// Shared masks, registers, sizing, and ModRM / SIB / VSIB decoding
+// -----------------------------------------------------------------------------
+
+priv const BIT_RAX: u16 = 1u16 << 0
+priv const BIT_RCX: u16 = 1u16 << 1
+priv const BIT_RDX: u16 = 1u16 << 2
+priv const BIT_RDI: u16 = 1u16 << 7
+
+priv const FM_OSZAPC: u8 = x86_ir.FLAG_MASK_OSZAPC
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+priv fn op_size_d32(p: Prefixes) -> u16 {
+    if p.rex_w { 64u16 } else if p.has_66 { 16u16 } else { 32u16 }
+}
+
+priv fn gpr_size_32_64(p: Prefixes) -> u16 {
+    if p.rex_w { 64u16 } else { 32u16 }
+}
+
+priv fn addr_size(p: Prefixes) -> u8 {
+    if p.has_67 { 32u8 } else { 64u8 }
+}
+
+priv fn gpr_reg(idx: u8, bits: u16, has_rex: bool) -> x86_ir.Reg {
+    match bits {
+        64u16 => x86_ir.Reg.gpr64(idx) ?? .None
+        32u16 => x86_ir.Reg.gpr32(idx) ?? .None
+        16u16 => x86_ir.Reg.gpr16(idx) ?? .None
+        8u16 => if !has_rex && idx >= 4u8 && idx <= 7u8 {
+            x86_ir.Reg.gpr8_hi(idx - 4u8) ?? .None
+        } else {
+            x86_ir.Reg.gpr8_lo(idx) ?? .None
+        }
+        _ => .None
+    }
+}
+
+priv fn xmm_reg(idx: u8) -> x86_ir.Reg {
+    x86_ir.Reg.xmm(idx) ?? .None
+}
+
+priv fn ymm_reg(idx: u8) -> x86_ir.Reg {
+    x86_ir.Reg.ymm(idx) ?? .None
+}
+
+priv fn vec_reg(idx: u8, l: u8) -> x86_ir.Reg {
+    if l == 1u8 { ymm_reg(idx) } else { xmm_reg(idx) }
+}
+
+priv fn vec_bits(l: u8) -> u16 {
+    if l == 1u8 { 256u16 } else { 128u16 }
+}
+
+priv fn vec_bytes(l: u8) -> u8 {
+    if l == 1u8 { 32u8 } else { 16u8 }
+}
+
+priv fn st_reg(idx: u8) -> x86_ir.Reg {
+    match idx & 7u8 {
+        0u8 => .ST0
+        1u8 => .ST1
+        2u8 => .ST2
+        3u8 => .ST3
+        4u8 => .ST4
+        5u8 => .ST5
+        6u8 => .ST6
+        _ => .ST7
+    }
+}
+
+priv fn addr_reg(idx: u8, a_size: u8) -> x86_ir.Reg {
+    if a_size == 32u8 {
+        x86_ir.Reg.gpr32(idx) ?? .None
+    } else {
+        x86_ir.Reg.gpr64(idx) ?? .None
+    }
+}
+
+priv fn fail_unsup(rip: u64, pfx: Prefixes, opcode: u8, opcode2: u8, has_0f: bool) -> DecodeError {
+    .UnsupportedOpcode { rip, prefix: pfx.mand_prefix, opcode, opcode2, has_0f }
+}
+
+@derive(Copy)
+priv struct ModRm {
+    raw: u8
+    reg: u8
+    reg_op: u8
+    rm: u8
+    is_mem: bool
+    mem: x86_ir.MemOp
+}
+
+priv fn decode_sib_base_disp(
+    mut c: Cursor,
+    pfx: Prefixes,
+    md: u8,
+    base_low: u8,
+    has_index: bool,
+) -> (x86_ir.Reg, i64) fails { DecodeError } {
+    let a_size = addr_size(pfx)
+    if base_low == 5u8 && md == 0u8 {
+        let d32 = cur_u32_le(mut c)?
+        let disp = if a_size == 32u8 && !has_index {
+            d32.to_u64().cast_signed()
+        } else {
+            d32.to_i32().to_i64()
+        }
+        (.None, disp)
+    } else {
+        let base = addr_reg(base_low | pfx.rex_b, a_size)
+        let disp: i64 = if md == 1u8 {
+            cur_i8(mut c)?
+        } else if md == 2u8 {
+            cur_i32_le(mut c)?
+        } else {
+            0i64
+        }
+        (base, disp)
+    }
+}
+
+priv fn decode_modrm(mut c: Cursor, pfx: Prefixes) -> ModRm fails { DecodeError } {
+    let raw = cur_u8(mut c)?
+    let md = (raw >> 6) & 3u8
+    let reg_op = (raw >> 3) & 7u8
+    let rm_low = raw & 7u8
+    let reg = reg_op | pfx.rex_r
+    let rm = rm_low | pfx.rex_b
+    if md == 3u8 {
+        return ModRm { raw, reg, reg_op, rm, is_mem: false, mem: x86_ir.MemOp.none() }
+    }
+    let a_size = addr_size(pfx)
+    let base: x86_ir.Reg = .None
+    let index: x86_ir.Reg = .None
+    let scale: u8 = 1u8
+    let disp: i64 = 0i64
+    if rm_low == 4u8 {
+        let sib = cur_u8(mut c)?
+        let ss = (sib >> 6) & 3u8
+        let idx_ext = ((sib >> 3) & 7u8) | pfx.rex_x
+        let base_low = sib & 7u8
+        if idx_ext != 4u8 {
+            index = addr_reg(idx_ext, a_size)
+            scale = 1u8 << ss
+        }
+        let (b, d) = decode_sib_base_disp(mut c, pfx, md, base_low, index != .None)?
+        base = b
+        disp = d
+    } else if rm_low == 5u8 && md == 0u8 {
+        base = if a_size == 32u8 { .EIP } else { .RIP }
+        disp = cur_i32_le(mut c)?
+    } else {
+        base = addr_reg(rm, a_size)
+        if md == 1u8 {
+            disp = cur_i8(mut c)?
+        } else if md == 2u8 {
+            disp = cur_i32_le(mut c)?
+        }
+    }
+    ModRm {
+        raw
+        reg
+        reg_op
+        rm
+        is_mem: true
+        mem: x86_ir.MemOp { disp, base, index, scale, seg: pfx.seg, size_bytes: 0u8 }
+    }
+}
+
+/// Decode a VSIB-addressed ModRM (used by AVX2 `vpgather*` / `vgather*`), returning
+/// `(reg_idx, vindex_idx, mem_op)`. Index encoding `4` selects `XMM4`/`YMM4` (not none).
+priv fn decode_vsib(
+    mut c: Cursor,
+    pfx: Prefixes,
+    index_l: u8,
+    elem_bytes: u8,
+) -> (u8, u8, x86_ir.MemOp) fails { DecodeError } {
+    let raw = cur_u8(mut c)?
+    let md = (raw >> 6) & 3u8
+    let reg = ((raw >> 3) & 7u8) | pfx.rex_r
+    let rm_low = raw & 7u8
+    if md == 3u8 || rm_low != 4u8 {
+        fail .InvalidModRm { rip: c.rip }
+    }
+    let sib = cur_u8(mut c)?
+    let ss = (sib >> 6) & 3u8
+    let idx_ext = ((sib >> 3) & 7u8) | pfx.rex_x
+    let base_low = sib & 7u8
+    let index = vec_reg(idx_ext, index_l)
+    let scale = 1u8 << ss
+    let (base, disp) = decode_sib_base_disp(mut c, pfx, md, base_low, true)?
+    (reg, idx_ext, x86_ir.MemOp { disp, base, index, scale, seg: pfx.seg, size_bytes: elem_bytes })
+}
+
+priv fn rm_gpr(m: ModRm, bits: u16, has_rex: bool) -> x86_ir.Operand {
+    if m.is_mem {
+        let mem = m.mem
+        mem.size_bytes = (bits >> 3).to_u8()
+        x86_ir.Operand.mem(mem)
+    } else {
+        x86_ir.Operand.reg(gpr_reg(m.rm, bits, has_rex))
+    }
+}
+
+priv fn rm_gpr_mem(m: ModRm, reg_bits: u16, mem_bytes: u8, has_rex: bool) -> x86_ir.Operand {
+    if m.is_mem {
+        let mem = m.mem
+        mem.size_bytes = mem_bytes
+        x86_ir.Operand.mem(mem)
+    } else {
+        x86_ir.Operand.reg(gpr_reg(m.rm, reg_bits, has_rex))
+    }
+}
+
+priv fn rm_vec(m: ModRm, l: u8, mem_bytes: u8) -> x86_ir.Operand {
+    if m.is_mem {
+        let mem = m.mem
+        mem.size_bytes = mem_bytes
+        x86_ir.Operand.mem(mem)
+    } else {
+        x86_ir.Operand.reg(vec_reg(m.rm, l))
+    }
+}
+
+priv fn rm_mem_only(rip: u64, m: ModRm, mem_bytes: u8) -> x86_ir.Operand fails { DecodeError } {
+    if !m.is_mem {
+        fail .InvalidModRm { rip }
+    }
+    let mem = m.mem
+    mem.size_bytes = mem_bytes
+    x86_ir.Operand.mem(mem)
+}
+
+// -----------------------------------------------------------------------------
+// Instruction draft builder & finalizer
+// -----------------------------------------------------------------------------
+
+priv struct Draft {
+    op: ExtOp
+    op_count: u8
+    op0: x86_ir.Operand
+    op1: x86_ir.Operand
+    op2: x86_ir.Operand
+    op3: x86_ir.Operand
+    flow: x86_ir.FlowControl
+    cond: x86_ir.CondCode
+    extra_flags: u32
+    op_size_bits: u16
+    gpr_read: u16
+    gpr_write: u16
+    flag_read: u8
+    flag_write: u8
+    lock_ok: bool
+}
+
+priv fn draft_core(mn: x86_ir.Mnemonic, op_size_bits: u16) -> Draft {
+    Draft {
+        op: .Core(mn)
+        op_count: 0u8
+        op0: x86_ir.Operand.none()
+        op1: x86_ir.Operand.none()
+        op2: x86_ir.Operand.none()
+        op3: x86_ir.Operand.none()
+        flow: .Next
+        cond: .None
+        extra_flags: 0u32
+        op_size_bits
+        gpr_read: 0u16
+        gpr_write: 0u16
+        flag_read: 0u8
+        flag_write: 0u8
+        lock_ok: false
+    }
+}
+
+priv fn draft_ext(mn: ExtMnemonic, op_size_bits: u16) -> Draft {
+    let d = draft_core(.Invalid, op_size_bits)
+    d.op = .Ext(mn)
+    d
+}
+
+priv fn mem_addr_mask(m: x86_ir.MemOp) -> u16 {
+    m.base.gpr_bit_mask() | m.index.gpr_bit_mask()
+}
+
+priv fn note_read(mut d: Draft, op: x86_ir.Operand) {
+    if op.kind == .Reg {
+        d.gpr_read |= op.reg.gpr_bit_mask()
+    } else if op.kind == .Mem {
+        d.gpr_read |= mem_addr_mask(op.mem)
+    }
+}
+
+priv fn note_write(mut d: Draft, op: x86_ir.Operand) {
+    if op.kind == .Reg {
+        d.gpr_write |= op.reg.gpr_bit_mask()
+    } else if op.kind == .Mem {
+        d.gpr_read |= mem_addr_mask(op.mem)
+    }
+}
+
+priv fn note_rw(mut d: Draft, op: x86_ir.Operand) {
+    if op.kind == .Reg {
+        let mask = op.reg.gpr_bit_mask()
+        d.gpr_read |= mask
+        d.gpr_write |= mask
+    } else if op.kind == .Mem {
+        d.gpr_read |= mem_addr_mask(op.mem)
+    }
+}
+
+priv fn set_op1(mut d: Draft, a: x86_ir.Operand) {
+    d.op0 = a
+    d.op_count = 1u8
+}
+
+priv fn set_op2(mut d: Draft, a: x86_ir.Operand, b: x86_ir.Operand) {
+    d.op0 = a
+    d.op1 = b
+    d.op_count = 2u8
+}
+
+priv fn set_op3(mut d: Draft, a: x86_ir.Operand, b: x86_ir.Operand, c: x86_ir.Operand) {
+    d.op0 = a
+    d.op1 = b
+    d.op2 = c
+    d.op_count = 3u8
+}
+
+priv fn set_op4(
+    mut d: Draft,
+    a: x86_ir.Operand,
+    b: x86_ir.Operand,
+    c: x86_ir.Operand,
+    e: x86_ir.Operand,
+) {
+    d.op0 = a
+    d.op1 = b
+    d.op2 = c
+    d.op3 = e
+    d.op_count = 4u8
+}
+
+priv fn has_ip_rel(ops: [x86_ir.Operand; 5], count: u8) -> bool {
+    let n = count.to_u64()
+    let i: u64 = 0
+    while i < n && i < x86_ir.MAX_OPERANDS {
+        let op = ops[i]
+        if op.kind == .Mem && op.mem.is_ip_rel() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn finish(c: Cursor, pfx: Prefixes, vex: VexInfo, d: Draft) -> ExtDecoded fails { DecodeError } {
+    if pfx.has_lock && !d.lock_ok {
+        fail .InvalidLock { rip: c.rip }
+    }
+    let flags = d.extra_flags
+    if vex.is_vex {
+        flags |= x86_ir.InsnFlags.VEX
+    } else if pfx.has_rex {
+        flags |= x86_ir.InsnFlags.REX
+    }
+    if pfx.has_lock {
+        flags |= x86_ir.InsnFlags.LOCK
+    }
+    let ops = [d.op0, d.op1, d.op2, d.op3, x86_ir.Operand.none()]
+    let rip_rel = has_ip_rel(ops, d.op_count)
+    ExtDecoded {
+        ip: c.rip
+        len: c.pos.to_u8()
+        op: d.op
+        op_count: d.op_count
+        ops
+        flow: d.flow
+        cond: d.cond
+        flags
+        op_size_bits: d.op_size_bits
+        addr_size_bits: addr_size(pfx)
+        reg_read: d.gpr_read
+        reg_write: d.gpr_write
+        flag_read: d.flag_read
+        flag_write: d.flag_write
+        lock: pfx.has_lock
+        rip_relative: rip_rel
+        prefixes: pfx
+        vex
+    }
+}
+
+priv fn finish_legacy(c: Cursor, pfx: Prefixes, d: Draft) -> ExtDecoded fails { DecodeError } {
+    finish(c, pfx, VexInfo.none(), d)?
+}

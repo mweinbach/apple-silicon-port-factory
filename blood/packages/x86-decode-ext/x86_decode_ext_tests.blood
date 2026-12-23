@@ -1,0 +1,1326 @@
+/// Comprehensive golden-byte and negative tests for `x86_decode_ext`.
+///
+/// Golden encodings were generated and cross-checked with
+/// `clang -target x86_64-unknown-linux-gnu` + `objdump -d -M intel --arch=x86_64`
+/// (`llvm-mc` is not installed on this host).
+///
+/// `x86-x87-sse` mnemonic-coverage audit:
+/// - Total unique mnemonics consumed by `blood/packages/x86-x87-sse/`: 279
+///   (86 in `x87_ops.blood`, 54 in `sse_fp.blood`, 83 in `sse_int.blood`,
+///   56 in `sse_shuffle.blood`).
+/// - Decoded to `ExtOp.Core(x86_ir.Mnemonic)`: 279 / 279 (100%):
+///   - 86 / 86 x87 via `x87.blood` (`0xD8..=0xDF`, `0x9B` -> `.Wait`, and fused
+///     `9B` waiting forms `Fclex`/`Finit`/`Fstcw`/`Fstsw`).
+///   - 90 / 193 SSE/SSE2 via delegated `x86_decode_mini` (with reg/m128 forms of
+///     `psll{w,d,q}`/`psrl{w,d,q}`/`psra{w,d}` also decoded by `sse_ext.blood`).
+///   - 103 / 193 SSE2-completion/SSE3/SSSE3/SSE4.1 via `sse_ext.blood`.
+/// - Missing: 0.
+namespace x86_decode_ext
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        c - '0'
+    } else if c >= 'a' && c <= 'f' {
+        c - 'a' + 10u8
+    } else {
+        c - 'A' + 10u8
+    }
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == ' ' || c == '_' {
+            i += 1
+        } else {
+            let hi = hex_nibble(c)
+            let lo = hex_nibble(raw[i + 1])
+            out.push((hi << 4) | lo)
+            i += 2
+        }
+    }
+    out
+}
+
+priv fn dummy_decoded(rip: u64) -> ExtDecoded {
+    ExtDecoded {
+        ip: rip
+        len: 0u8
+        op: .Core(.Invalid)
+        op_count: 0u8
+        ops: [x86_ir.Operand.none(); 5]
+        flow: .Exception
+        cond: .None
+        flags: 0u32
+        op_size_bits: 0u16
+        addr_size_bits: 64u8
+        reg_read: 0u16
+        reg_write: 0u16
+        flag_read: 0u8
+        flag_write: 0u8
+        lock: false
+        rip_relative: false
+        prefixes: Prefixes.none()
+        vex: VexInfo.none()
+    }
+}
+
+priv fn check_ok(hex: str, rip: u64, mn: x86_ir.Mnemonic, op_count: u8) -> ExtDecoded {
+    let buf = from_hex(hex)
+    let ins = match decode(buf.view_of(), rip) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return dummy_decoded(rip)
+        }
+    }
+    assert ins.ip == rip
+    assert ins.len.to_u64() == buf.len()
+    assert ins.op == .Core(mn)
+    assert ins.op_count == op_count
+    match decode_ir(buf.view_of(), rip) {
+        .Ok(ir) => {
+            assert ir.is_valid()
+            assert ir.mnemonic == mn
+            assert ir.len == ins.len
+            assert ir.op_count == op_count
+            assert ir.gpr_read_mask == ins.reg_read
+            assert ir.gpr_write_mask == ins.reg_write
+            assert ir.flag_read_mask == ins.flag_read
+            assert ir.flag_write_mask == ins.flag_write
+            assert ir.flags == ins.flags
+            assert ir.is_lock() == ins.lock
+        }
+        .Err(_) => assert false
+    }
+    ins
+}
+
+priv fn check_mn(hex: str, mn: x86_ir.Mnemonic, op_count: u8) {
+    let _ = check_ok(hex, 0x1000u64, mn, op_count)
+}
+
+priv fn check_err(hex: str, rip: u64) -> DecodeError {
+    let buf = from_hex(hex)
+    match decode(buf.view_of(), rip) {
+        .Ok(_) => {
+            assert false
+            .Empty
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn check_reg(op: x86_ir.Operand, r: x86_ir.Reg) {
+    assert op.kind == .Reg
+    assert op.reg == r
+    assert op.width_bits == r.bit_width()
+}
+
+priv fn check_imm(op: x86_ir.Operand, val: u64, bits: u16) {
+    assert op.kind == .Imm
+    assert op.imm == val
+    assert op.width_bits == bits
+}
+
+priv fn check_mem(
+    op: x86_ir.Operand,
+    base: x86_ir.Reg,
+    index: x86_ir.Reg,
+    scale: u8,
+    disp: i64,
+    seg: x86_ir.Reg,
+    size_bytes: u8,
+) {
+    assert op.kind == .Mem
+    assert op.mem.base == base
+    assert op.mem.index == index
+    assert op.mem.scale == scale
+    assert op.mem.disp == disp
+    assert op.mem.seg == seg
+    assert op.mem.size_bytes == size_bytes
+    assert op.width_bits == size_bytes.to_u16() * 8u16
+}
+
+priv fn rbit(r: x86_ir.Reg) -> u16 {
+    r.gpr_bit_mask()
+}
+
+// -----------------------------------------------------------------------------
+// Detailed x87 semantics, waiting forms, REX.B behavior, and ExtMnemonic aliases
+// -----------------------------------------------------------------------------
+
+test "x87 operand order, widths, flags, and waiting fusion" {
+    // D8 vs DC Intel-syntax fsub/fsubr/fdiv/fdivr order
+    let s0 = check_ok("d8 e2", 0x1000u64, .Fsub, 2u8)
+    check_reg(s0.operand(0u8), .ST0)
+    check_reg(s0.operand(1u8), .ST2)
+
+    let s1 = check_ok("d8 ea", 0x1000u64, .Fsubr, 2u8)
+    check_reg(s1.operand(0u8), .ST0)
+    check_reg(s1.operand(1u8), .ST2)
+
+    let s2 = check_ok("dc ea", 0x1000u64, .Fsub, 2u8)
+    check_reg(s2.operand(0u8), .ST2)
+    check_reg(s2.operand(1u8), .ST0)
+
+    let s3 = check_ok("dc e2", 0x1000u64, .Fsubr, 2u8)
+    check_reg(s3.operand(0u8), .ST2)
+    check_reg(s3.operand(1u8), .ST0)
+
+    let d0 = check_ok("dc fb", 0x1000u64, .Fdiv, 2u8)
+    check_reg(d0.operand(0u8), .ST3)
+    check_reg(d0.operand(1u8), .ST0)
+
+    let d1 = check_ok("de e2", 0x1000u64, .Fsubrp, 2u8)
+    check_reg(d1.operand(0u8), .ST2)
+    check_reg(d1.operand(1u8), .ST0)
+
+    let d2 = check_ok("de fb", 0x1000u64, .Fdivp, 2u8)
+    check_reg(d2.operand(0u8), .ST3)
+    check_reg(d2.operand(1u8), .ST0)
+
+    // Memory widths: f32/f64/f80/BCD/i16/i32/i64/env/save
+    let m32 = check_ok("d9 00", 0x1000u64, .Fld, 1u8)
+    check_mem(m32.operand(0u8), .RAX, .None, 1u8, 0i64, .None, 4u8)
+    assert m32.reg_read == rbit(.RAX) && m32.reg_write == 0u16
+
+    let m80 = check_ok("db 28", 0x1000u64, .Fld, 1u8)
+    check_mem(m80.operand(0u8), .RAX, .None, 1u8, 0i64, .None, 10u8)
+
+    let bcd = check_ok("df 20", 0x1000u64, .Fbld, 1u8)
+    check_mem(bcd.operand(0u8), .RAX, .None, 1u8, 0i64, .None, 10u8)
+
+    let env28 = check_ok("d9 30", 0x1000u64, .Fnstenv, 1u8)
+    check_mem(env28.operand(0u8), .RAX, .None, 1u8, 0i64, .None, 28u8)
+    let env14 = check_ok("66 d9 30", 0x1000u64, .Fnstenv, 1u8)
+    check_mem(env14.operand(0u8), .RAX, .None, 1u8, 0i64, .None, 14u8)
+
+    let sv108 = check_ok("dd 30", 0x1000u64, .Fnsave, 1u8)
+    check_mem(sv108.operand(0u8), .RAX, .None, 1u8, 0i64, .None, 108u8)
+    let sv94 = check_ok("66 dd 30", 0x1000u64, .Fnsave, 1u8)
+    check_mem(sv94.operand(0u8), .RAX, .None, 1u8, 0i64, .None, 94u8)
+
+    // REX.B ignored for ST(i), honored for memory base GPR
+    let rexb_st = check_ok("41 d9 c1", 0x1000u64, .Fld, 1u8)
+    check_reg(rexb_st.operand(0u8), .ST1)
+    assert rexb_st.has_flag(x86_ir.InsnFlags.REX)
+
+    let rexb_mem = check_ok("41 d9 00", 0x1000u64, .Fld, 1u8)
+    check_mem(rexb_mem.operand(0u8), .R8, .None, 1u8, 0i64, .None, 4u8)
+    assert rexb_mem.reg_read == rbit(.R8)
+
+    // fnstsw / fstsw ax writes AX; fcmov / fcomi metadata
+    let sw = check_ok("9b df e0", 0x1000u64, .Fstsw, 1u8)
+    check_reg(sw.operand(0u8), .AX)
+    assert sw.reg_write == rbit(.RAX)
+
+    let cw_r8 = check_ok("9b 41 d9 38", 0x1000u64, .Fstcw, 1u8)
+    check_mem(cw_r8.operand(0u8), .R8, .None, 1u8, 0i64, .None, 2u8)
+    assert cw_r8.reg_read == rbit(.R8)
+
+    let cmv = check_ok("da d2", 0x1000u64, .Fcmovbe, 2u8)
+    assert cmv.cond == .BE && cmv.flag_read == (x86_ir.FLAG_MASK_CF | x86_ir.FLAG_MASK_ZF)
+    check_reg(cmv.operand(0u8), .ST0)
+    check_reg(cmv.operand(1u8), .ST2)
+
+    let fci = check_ok("df f3", 0x1000u64, .Fcomip, 2u8)
+    assert fci.flag_write == x86_ir.FLAG_MASK_OSZAPC
+
+    // Standalone wait before non-waiting opcode or truncated waiting form
+    let wnop = from_hex("9b 90")
+    match decode(wnop.view_of(), 0x2000u64) {
+        .Ok(ins) => assert ins.op == .Core(.Wait) && ins.len == 1u8
+        .Err(_) => assert false
+    }
+    let wtrunc = from_hex("9b d9 78")
+    match decode(wtrunc.view_of(), 0x2000u64) {
+        .Ok(ins) => assert ins.op == .Core(.Wait) && ins.len == 1u8
+        .Err(_) => assert false
+    }
+
+    // Legacy x87 alias -> ExtMnemonic in `decode`, UnsupportedMnemonic in `decode_ir`
+    let alias_buf = from_hex("dc d1")
+    match decode(alias_buf.view_of(), 0x3000u64) {
+        .Ok(ins) => {
+            assert ins.op == .Ext(.Fcom2) && ins.len == 2u8 && ins.op_count == 1u8
+            check_reg(ins.operand(0u8), .ST1)
+            match ins.to_ir() {
+                .Err(e) => assert e == .UnsupportedMnemonic { rip: 0x3000u64, mnemonic: .Fcom2 }
+                .Ok(_) => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    match decode_ir(alias_buf.view_of(), 0x3000u64) {
+        .Err(e) => assert e == .UnsupportedMnemonic { rip: 0x3000u64, mnemonic: .Fcom2 }
+        .Ok(_) => assert false
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Detailed SSE3 / SSSE3 / SSE4.1 / SSE4.2 / scalar extension semantics
+// -----------------------------------------------------------------------------
+
+test "sse ext memory widths, implicit operands, and scalar extensions" {
+    let bw = check_ok("66 0f 38 20 00", 0x1000u64, .Pmovsxbw, 2u8)
+    check_mem(bw.operand(1u8), .RAX, .None, 1u8, 0i64, .None, 8u8)
+    let bd = check_ok("66 0f 38 21 00", 0x1000u64, .Pmovsxbd, 2u8)
+    check_mem(bd.operand(1u8), .RAX, .None, 1u8, 0i64, .None, 4u8)
+    let bq = check_ok("66 0f 38 22 00", 0x1000u64, .Pmovsxbq, 2u8)
+    check_mem(bq.operand(1u8), .RAX, .None, 1u8, 0i64, .None, 2u8)
+    let zbq = check_ok("66 0f 38 32 00", 0x1000u64, .Pmovzxbq, 2u8)
+    check_mem(zbq.operand(1u8), .RAX, .None, 1u8, 0i64, .None, 2u8)
+    let zwq = check_ok("66 0f 38 34 00", 0x1000u64, .Pmovzxwq, 2u8)
+    check_mem(zwq.operand(1u8), .RAX, .None, 1u8, 0i64, .None, 4u8)
+    let zdq = check_ok("66 0f 38 35 00", 0x1000u64, .Pmovzxdq, 2u8)
+    check_mem(zdq.operand(1u8), .RAX, .None, 1u8, 0i64, .None, 8u8)
+
+    // SIB + REX.RXB
+    let ps = check_ok("66 47 0f 38 00 54 88 10", 0x1000u64, .Pshufb, 2u8)
+    check_reg(ps.operand(0u8), .XMM10)
+    check_mem(ps.operand(1u8), .R8, .R9, 4u8, 0x10i64, .None, 16u8)
+    assert ps.reg_read == (rbit(.R8) | rbit(.R9)) && ps.reg_write == 0u16
+
+    // Implicit XMM0 mask on blendvps / pblendvb / sha256rnds2
+    let bv = check_ok("66 0f 38 14 ca", 0x1000u64, .Blendvps, 3u8)
+    check_reg(bv.operand(0u8), .XMM1)
+    check_reg(bv.operand(1u8), .XMM2)
+    check_reg(bv.operand(2u8), .XMM0)
+
+    let sha = check_ok("0f 38 cb ca", 0x1000u64, .Sha256rnds2, 3u8)
+    check_reg(sha.operand(2u8), .XMM0)
+
+    // ptest and pcmpestri flags & implicit GPR masks
+    let pt = check_ok("66 0f 38 17 c1", 0x1000u64, .Ptest, 2u8)
+    assert pt.flag_write == x86_ir.FLAG_MASK_OSZAPC
+
+    let pei = check_ok("66 0f 3a 61 c1 00", 0x1000u64, .Pcmpestri, 3u8)
+    assert pei.reg_read == (rbit(.RAX) | rbit(.RDX)) && pei.reg_write == rbit(.RCX)
+    assert pei.flag_write == x86_ir.FLAG_MASK_OSZAPC
+
+    // crc32 high-byte vs REX low-byte vs 16-bit (66+F2) vs 64-bit
+    let c_bh = check_ok("f2 0f 38 f0 c7", 0x1000u64, .Crc32, 2u8)
+    check_reg(c_bh.operand(0u8), .EAX)
+    check_reg(c_bh.operand(1u8), .BH)
+    assert c_bh.reg_read == (rbit(.RAX) | rbit(.RBX)) && c_bh.reg_write == rbit(.RAX) && c_bh.flag_write == 0u8
+
+    let c_sil = check_ok("f2 40 0f 38 f0 c6", 0x1000u64, .Crc32, 2u8)
+    check_reg(c_sil.operand(1u8), .SIL)
+
+    let c_16 = check_ok("66 f2 0f 38 f1 03", 0x1000u64, .Crc32, 2u8)
+    check_reg(c_16.operand(0u8), .EAX)
+    check_mem(c_16.operand(1u8), .RBX, .None, 1u8, 0i64, .None, 2u8)
+
+    let c_64 = check_ok("f2 48 0f 38 f1 c1", 0x1000u64, .Crc32, 2u8)
+    check_reg(c_64.operand(0u8), .RAX)
+    check_reg(c_64.operand(1u8), .RCX)
+
+    // movbe 16-bit & 64-bit store
+    let mb16 = check_ok("66 0f 38 f0 03", 0x1000u64, .Movbe, 2u8)
+    check_reg(mb16.operand(0u8), .AX)
+    check_mem(mb16.operand(1u8), .RBX, .None, 1u8, 0i64, .None, 2u8)
+
+    let mb64 = check_ok("48 0f 38 f1 03", 0x1000u64, .Movbe, 2u8)
+    check_mem(mb64.operand(0u8), .RBX, .None, 1u8, 0i64, .None, 8u8)
+    check_reg(mb64.operand(1u8), .RAX)
+    assert mb64.reg_read == (rbit(.RBX) | rbit(.RAX)) && mb64.reg_write == 0u16
+
+    // adcx / adox flag masks
+    let ax = check_ok("66 0f 38 f6 c1", 0x1000u64, .Adcx, 2u8)
+    assert ax.flag_read == x86_ir.FLAG_MASK_CF && ax.flag_write == x86_ir.FLAG_MASK_CF
+    let ao = check_ok("f3 48 0f 38 f6 c1", 0x1000u64, .Adox, 2u8)
+    assert ao.flag_read == x86_ir.FLAG_MASK_OF && ao.flag_write == x86_ir.FLAG_MASK_OF
+
+    // xgetbv / xsave / rdrand / rdseed / rdpid / ud0
+    let xgb = check_ok("0f 01 d0", 0x1000u64, .Xgetbv, 0u8)
+    assert xgb.reg_read == rbit(.RCX) && xgb.reg_write == (rbit(.RAX) | rbit(.RDX))
+    let xs = check_ok("0f ae 20", 0x1000u64, .Xsave, 1u8)
+    assert xs.reg_read == (rbit(.RAX) | rbit(.RDX)) && xs.operand(0u8).mem.size_bytes == 0u8
+    let rr16 = check_ok("66 0f c7 f0", 0x1000u64, .Rdrand, 1u8)
+    check_reg(rr16.operand(0u8), .AX)
+    assert rr16.reg_write == rbit(.RAX) && rr16.flag_write == x86_ir.FLAG_MASK_OSZAPC
+    let ud0 = check_ok("0f ff c1", 0x1000u64, .Ud0, 2u8)
+    assert ud0.flow == .Exception
+}
+
+// -----------------------------------------------------------------------------
+// Detailed VEX: 2/3-byte fields, is4, VSIB gathers, BMI1/2, addressing, F16C
+// -----------------------------------------------------------------------------
+
+test "vex fields, is4, vsib gathers, bmi1/2, and addressing" {
+    // 2-byte VEX + RIP-relative + high regs (ymm12, ymm13)
+    let rip_v = check_ok("c5 14 58 25 10 00 00 00", 0x4000u64, .Vaddps, 3u8)
+    assert rip_v.vex.is_vex && rip_v.vex.vex_l == 1u8 && rip_v.vex.vex_w == 0u8
+    assert rip_v.vex.vex_vvvv == 13u8 && rip_v.vex.vex_pp == 0u8 && rip_v.vex.vex_mmmmm == 1u8
+    assert rip_v.has_flag(x86_ir.InsnFlags.VEX) && !rip_v.has_flag(x86_ir.InsnFlags.REX)
+    assert rip_v.rip_relative && rip_v.next_ip() == 0x4008u64
+    check_reg(rip_v.operand(0u8), .YMM12)
+    check_reg(rip_v.operand(1u8), .YMM13)
+    check_mem(rip_v.operand(2u8), .RIP, .None, 1u8, 0x10i64, .None, 32u8)
+
+    // 3-byte VEX + SIB + VEX.R/X/B (ymm8, ymm9, [r12 + r13*8 - 0x10])
+    let sib_v = check_ok("c4 01 34 58 44 ec f0", 0x5000u64, .Vaddps, 3u8)
+    assert sib_v.prefixes.rex_r == 8u8 && sib_v.prefixes.rex_x == 8u8 && sib_v.prefixes.rex_b == 8u8
+    assert !sib_v.rip_relative && sib_v.reg_read == (rbit(.R12) | rbit(.R13))
+    check_reg(sib_v.operand(0u8), .YMM8)
+    check_reg(sib_v.operand(1u8), .YMM9)
+    check_mem(sib_v.operand(2u8), .R12, .R13, 8u8, -16i64, .None, 32u8)
+
+    // Segment override + 32-bit address-size override before VEX (allowed!)
+    let fs_v = check_ok("64 67 c5 f4 58 40 04", 0x6000u64, .Vaddps, 3u8)
+    assert fs_v.addr_size_bits == 32u8 && fs_v.prefixes.seg == .FS && fs_v.prefixes.has_67
+    check_mem(fs_v.operand(2u8), .EAX, .None, 1u8, 4i64, .FS, 32u8)
+
+    // 4-operand is4 with RIP-relative memory (vblendvps ymm1, ymm2, [rip+0x40], ymm14)
+    let is4 = check_ok("c4 e3 6d 4a 0d 40 00 00 00 e0", 0x7000u64, .Vblendvps, 4u8)
+    assert is4.rip_relative && is4.vex.vex_mmmmm == 3u8 && is4.vex.vex_pp == 1u8
+    check_reg(is4.operand(0u8), .YMM1)
+    check_reg(is4.operand(1u8), .YMM2)
+    check_mem(is4.operand(2u8), .RIP, .None, 1u8, 0x40i64, .None, 32u8)
+    check_reg(is4.operand(3u8), .YMM14)
+
+    // Low 4 bits of is4 are ignored by hardware (e0 -> ef still selects ymm14)
+    let is4_low = check_ok("c4 e3 6d 4a 0d 40 00 00 00 ef", 0x7000u64, .Vblendvps, 4u8)
+    check_reg(is4_low.operand(3u8), .YMM14)
+
+    // VSIB gathers (including ymm4/xmm4/ymm12 indices and dq/qd asymmetry)
+    let g_dd = check_ok("c4 e2 6d 90 44 88 10", 0x1000u64, .Vpgatherdd, 3u8)
+    check_reg(g_dd.operand(0u8), .YMM0)
+    check_mem(g_dd.operand(1u8), .RAX, .YMM1, 4u8, 0x10i64, .None, 4u8)
+    check_reg(g_dd.operand(2u8), .YMM2)
+    assert g_dd.reg_read == rbit(.RAX)
+
+    let g_dq = check_ok("c4 e2 ed 90 04 48", 0x1000u64, .Vpgatherdq, 3u8)
+    check_reg(g_dq.operand(0u8), .YMM0)
+    check_mem(g_dq.operand(1u8), .RAX, .XMM1, 2u8, 0i64, .None, 8u8)
+    check_reg(g_dq.operand(2u8), .YMM2)
+
+    let g_qd = check_ok("c4 e2 6d 91 04 c8", 0x1000u64, .Vpgatherqd, 3u8)
+    check_reg(g_qd.operand(0u8), .XMM0)
+    check_mem(g_qd.operand(1u8), .RAX, .YMM1, 8u8, 0i64, .None, 4u8)
+    check_reg(g_qd.operand(2u8), .XMM2)
+
+    let g_qq = check_ok("c4 e2 ed 91 04 20", 0x1000u64, .Vpgatherqq, 3u8)
+    check_mem(g_qq.operand(1u8), .RAX, .YMM4, 1u8, 0i64, .None, 8u8)
+
+    let g_qpd = check_ok("c4 a2 ed 93 04 e0", 0x1000u64, .Vgatherqpd, 3u8)
+    check_mem(g_qpd.operand(1u8), .RAX, .YMM12, 8u8, 0i64, .None, 8u8)
+
+    // vpmovsx* 256-bit source memory widths (m128/m64/m32)
+    let vbw = check_ok("c4 e2 7d 20 00", 0x1000u64, .Vpmovsxbw, 2u8)
+    check_mem(vbw.operand(1u8), .RAX, .None, 1u8, 0i64, .None, 16u8)
+    let vbd = check_ok("c4 e2 7d 21 00", 0x1000u64, .Vpmovsxbd, 2u8)
+    check_mem(vbd.operand(1u8), .RAX, .None, 1u8, 0i64, .None, 8u8)
+    let vbq = check_ok("c4 e2 7d 22 00", 0x1000u64, .Vpmovsxbq, 2u8)
+    check_mem(vbq.operand(1u8), .RAX, .None, 1u8, 0i64, .None, 4u8)
+
+    // vmovss 3-op reg (0x10 and 0x11) vs 2-op mem
+    let ms10 = check_ok("c5 f2 10 c2", 0x1000u64, .Vmovss, 3u8)
+    check_reg(ms10.operand(0u8), .XMM0)
+    check_reg(ms10.operand(1u8), .XMM1)
+    check_reg(ms10.operand(2u8), .XMM2)
+    let ms11 = check_ok("c5 f2 11 c2", 0x1000u64, .Vmovss, 3u8)
+    check_reg(ms11.operand(0u8), .XMM2)
+    check_reg(ms11.operand(1u8), .XMM1)
+    check_reg(ms11.operand(2u8), .XMM0)
+    let ms_ld = check_ok("c5 fa 10 00", 0x1000u64, .Vmovss, 2u8)
+    check_mem(ms_ld.operand(1u8), .RAX, .None, 1u8, 0i64, .None, 4u8)
+
+    // vpsllw ymm, ymm, imm8 (vvvv is dst) vs ymm, ymm, xmm
+    let s_imm = check_ok("c5 fd 71 f1 03", 0x1000u64, .Vpsllw, 3u8)
+    check_reg(s_imm.operand(0u8), .YMM0)
+    check_reg(s_imm.operand(1u8), .YMM1)
+    check_imm(s_imm.operand(2u8), 3u64, 8u16)
+    let s_reg = check_ok("c5 f5 f1 c2", 0x1000u64, .Vpsllw, 3u8)
+    check_reg(s_reg.operand(2u8), .XMM2)
+
+    // BMI1 / BMI2 exact operand orders & implicit RDX on mulx
+    let bx = check_ok("c4 42 a8 f7 41 08", 0x1000u64, .Bextr, 3u8)
+    assert bx.vex.vex_w == 1u8 && bx.flag_write == x86_ir.FLAG_MASK_OSZAPC
+    check_reg(bx.operand(0u8), .R8)
+    check_mem(bx.operand(1u8), .R9, .None, 1u8, 8i64, .None, 8u8)
+    check_reg(bx.operand(2u8), .R10)
+    assert bx.reg_write == rbit(.R8) && bx.reg_read == (rbit(.R9) | rbit(.R10))
+
+    let mx = check_ok("c4 42 b3 f6 02", 0x1000u64, .Mulx, 3u8)
+    check_reg(mx.operand(0u8), .R8)
+    check_reg(mx.operand(1u8), .R9)
+    check_mem(mx.operand(2u8), .R10, .None, 1u8, 0i64, .None, 8u8)
+    assert mx.reg_write == (rbit(.R8) | rbit(.R9))
+    assert mx.reg_read == (rbit(.R10) | rbit(.RDX)) && mx.flag_write == 0u8
+
+    let bsm = check_ok("c4 c2 b8 f3 d1", 0x1000u64, .Blsmsk, 2u8)
+    check_reg(bsm.operand(0u8), .R8)
+    check_reg(bsm.operand(1u8), .R9)
+    assert bsm.reg_write == rbit(.R8) && bsm.reg_read == rbit(.R9)
+
+    let rx = check_ok("c4 43 fb f0 01 0d", 0x1000u64, .Rorx, 3u8)
+    check_reg(rx.operand(0u8), .R8)
+    check_mem(rx.operand(1u8), .R9, .None, 1u8, 0i64, .None, 8u8)
+    check_imm(rx.operand(2u8), 13u64, 8u16)
+
+    // VEX.LIG allows L=1 on scalar vaddss & vfmadd132ss while keeping XMM operands
+    let lig_add = check_ok("c5 f6 58 c2", 0x1000u64, .Vaddss, 3u8)
+    assert lig_add.vex.vex_l == 1u8
+    check_reg(lig_add.operand(0u8), .XMM0)
+    let lig_fma = check_ok("c4 e2 75 99 c2", 0x1000u64, .Vfmadd132ss, 3u8)
+    check_reg(lig_fma.operand(0u8), .XMM0)
+}
+
+// -----------------------------------------------------------------------------
+// Delegation to x86_decode_mini, length boundary, and decode_all / decode_all_ir
+// -----------------------------------------------------------------------------
+
+test "baseline delegation, 15-byte limit, and decode_all" {
+    let base = check_ok("45 0f 58 46 20", 0x1000u64, .Addps, 2u8)
+    assert !base.vex.is_vex && base.has_flag(x86_ir.InsnFlags.REX)
+    check_reg(base.operand(0u8), .XMM8)
+    check_mem(base.operand(1u8), .R14, .None, 1u8, 0x20i64, .None, 16u8)
+    assert base.reg_read == rbit(.R14)
+
+    let lcx = check_ok("f0 48 0f c7 08", 0x1000u64, .Cmpxchg16b, 1u8)
+    assert lcx.lock && lcx.has_flag(x86_ir.InsnFlags.LOCK)
+    assert lcx.reg_write == (rbit(.RAX) | rbit(.RDX))
+
+    // Exact 15-byte VEX instruction (12 segment overrides + C5 F8 77)
+    let len15 = check_ok("2e 2e 2e 2e 2e 2e 2e 2e 2e 2e 2e 2e c5 f8 77", 0x1000u64, .Vzeroupper, 0u8)
+    assert len15.len == 15u8 && len15.prefixes.seg == .CS
+
+    // Mixed stream of baseline + x87 + SSE4.1 + FMA3 + BMI2
+    let stream = from_hex("55 d9 e8 66 0f 38 17 c1 c4 e2 75 98 c2 c4 e3 7b f0 c1 05")
+    match decode_all(stream.view_of(), 0x8000u64) {
+        .Ok(list) => {
+            assert list.len() == 5u64
+            assert list[0].op == .Core(.Push) && list[0].ip == 0x8000u64
+            assert list[1].op == .Core(.Fld1) && list[1].ip == 0x8001u64
+            assert list[2].op == .Core(.Ptest) && list[2].ip == 0x8003u64
+            assert list[3].op == .Core(.Vfmadd132ps) && list[3].ip == 0x8008u64
+            assert list[4].op == .Core(.Rorx) && list[4].ip == 0x800du64
+        }
+        .Err(_) => assert false
+    }
+    match decode_all_ir(stream.view_of(), 0x8000u64) {
+        .Ok(list) => assert list.len() == 5u64 && list[4].mnemonic == .Rorx
+        .Err(_) => assert false
+    }
+    // decode_all_ir stops with UnsupportedMnemonic on legacy x87 alias
+    let bad_ir = from_hex("90 dc d1")
+    match decode_all_ir(bad_ir.view_of(), 0x9000u64) {
+        .Err(e) => assert e == .UnsupportedMnemonic { rip: 0x9001u64, mnemonic: .Fcom2 }
+        .Ok(_) => assert false
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Invalid-encoding rejections
+// -----------------------------------------------------------------------------
+
+test "rejects invalid prefixes, vex combinations, lengths, and modrm" {
+    assert check_err("", 0x1000u64) == .Empty
+
+    // REX before VEX (including with intervening legacy prefix)
+    assert check_err("48 c5 f8 77", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .RexBeforeVex }
+    assert check_err("40 c4 e2 78 f3 d9", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .RexBeforeVex }
+    assert check_err("40 2e c5 f8 77", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .RexBeforeVex }
+
+    // 66 / F2 / F3 before VEX
+    assert check_err("66 c5 f8 77", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .MandatoryPrefixBeforeVex }
+    assert check_err("f2 c5 f8 77", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .MandatoryPrefixBeforeVex }
+    assert check_err("f3 c4 e2 75 98 c2", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .MandatoryPrefixBeforeVex }
+
+    // LOCK before VEX and on non-lockable extended/x87 ops
+    assert check_err("f0 c5 f8 77", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .LockBeforeVex }
+    assert check_err("f0 d9 e0", 0x1000u64) == .InvalidLock { rip: 0x1000u64 }
+    assert check_err("f0 9b", 0x1000u64) == .InvalidLock { rip: 0x1000u64 }
+    assert check_err("f0 0f c7 f0", 0x1000u64) == .InvalidLock { rip: 0x1000u64 }
+    assert check_err("f0 66 0f 38 00 c1", 0x1000u64) == .InvalidLock { rip: 0x1000u64 }
+
+    // Length > 15
+    assert check_err("2e 2e 2e 2e 2e 2e 2e 2e 2e 2e 2e 2e 2e c5 f8 77", 0x1000u64) == .TooLong { rip: 0x1000u64 }
+    assert check_err("66 66 66 66 66 66 66 66 66 66 66 66 66 66 66 90", 0x1000u64) == .TooLong { rip: 0x1000u64 }
+    assert check_err("2e 2e 2e 2e 2e 2e 2e 2e 2e 2e 2e 2e 2e 2e c5", 0x1000u64) == .TooLong { rip: 0x1000u64 }
+
+    // Truncated forms
+    assert check_err("c5", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 2u8, have: 1u8 }
+    assert check_err("c4 e2", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 3u8, have: 2u8 }
+    assert check_err("c4 e2 75", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 4u8, have: 3u8 }
+    assert check_err("c4 e2 75 98", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 5u8, have: 4u8 }
+    assert check_err("c5 14 58 25 10 00", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 8u8, have: 6u8 }
+    assert check_err("c4 e3 75 02 c2", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 6u8, have: 5u8 }
+    assert check_err("c4 e3 6d 4a cb", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 6u8, have: 5u8 }
+    assert check_err("c4 e2 6d 90 04", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 6u8, have: 5u8 }
+    assert check_err("d9", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 2u8, have: 1u8 }
+    assert check_err("66 0f 38", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 4u8, have: 3u8 }
+    assert check_err("66 0f 3a 0f c1", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 6u8, have: 5u8 }
+
+    // VEX.mmmmm outside 1..=3
+    assert check_err("c4 e0 78 77", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidMap }
+    assert check_err("c4 e4 78 77", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidMap }
+    assert check_err("c4 ff 78 77", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidMap }
+
+    // Non-zero inverted vvvv where SDM mandates vvvv = 1111b
+    assert check_err("c5 f0 77", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVvvv }
+    assert check_err("c5 f0 10 c1", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVvvv }
+    assert check_err("c5 f2 10 00", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVvvv }
+    assert check_err("c5 f2 11 00", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVvvv }
+    assert check_err("c5 f4 51 c1", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVvvv }
+    assert check_err("c4 e2 75 17 c1", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVvvv }
+    assert check_err("c4 e2 75 13 c1", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVvvv }
+    assert check_err("c4 e3 73 f0 c1 05", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVvvv }
+    assert check_err("c4 e3 f5 00 c1 1b", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVvvv }
+
+    // Forbidden VEX.L (L=1 on 128-only/LZ ops; L=0 on 256-only ops)
+    assert check_err("c4 e2 75 dc c2", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e2 7d db c1", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e3 7d df c1 02", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e3 75 44 c2 11", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e2 74 f2 c2", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e2 7c f3 d9", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e2 6c f7 c1", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e2 77 f5 c2", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e3 7f f0 c1 05", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c5 fd 6e c0", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c5 fc ae 10", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e2 79 19 c1", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e3 f9 00 c1 1b", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+    assert check_err("c4 e3 71 18 c2 01", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
+
+    // Forbidden VEX.W
+    assert check_err("c4 e3 ed 4a cb c0", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidW }
+    assert check_err("c4 e2 f5 46 c2", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidW }
+    assert check_err("c4 e3 7d 00 c1 1b", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidW }
+
+    // Invalid ModRM (reg where mem required, mem where reg required, VSIB rules)
+    assert check_err("0f 38 f0 c1", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+    assert check_err("66 0f e7 c1", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+    assert check_err("f2 0f f0 c1", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+    assert check_err("66 0f 38 2a c1", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+    assert check_err("66 0f c5 00 01", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+    assert check_err("0f ae e0", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+    assert check_err("66 0f ae f8", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+    assert check_err("0f 18 c8", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+    assert check_err("c4 e2 7d 1a c1", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+    assert check_err("c4 e2 6d 90 00", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+    assert check_err("c4 e2 7d 90 04 88", 0x1000u64) == .InvalidModRm { rip: 0x1000u64 }
+
+    // Rejected VMX, invalid x87 holes, conflicting 66+F3 on adcx/adox, EVEX
+    assert check_err("66 0f 38 80 00", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0x66u8, opcode: 0x38u8, opcode2: 0x80u8, has_0f: true }
+    assert check_err("66 0f 38 81 00", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0x66u8, opcode: 0x38u8, opcode2: 0x81u8, has_0f: true }
+    assert check_err("66 0f 38 82 00", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0x66u8, opcode: 0x38u8, opcode2: 0x82u8, has_0f: true }
+    assert check_err("d9 d1", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0u8, opcode: 0xD9u8, opcode2: 0xD1u8, has_0f: false }
+    assert check_err("da e0", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0u8, opcode: 0xDAu8, opcode2: 0xE0u8, has_0f: false }
+    assert check_err("db e5", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0u8, opcode: 0xDBu8, opcode2: 0xE5u8, has_0f: false }
+    assert check_err("de d8", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0u8, opcode: 0xDEu8, opcode2: 0xD8u8, has_0f: false }
+    assert check_err("df e1", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0u8, opcode: 0xDFu8, opcode2: 0xE1u8, has_0f: false }
+    assert check_err("66 f3 0f 38 f6 c1", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0xF3u8, opcode: 0x38u8, opcode2: 0xF6u8, has_0f: true }
+    assert check_err("62 f1 7c 48 58 c0", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0u8, opcode: 0x62u8, opcode2: 0u8, has_0f: false }
+}
+
+// -----------------------------------------------------------------------------
+// Clang-assembled golden sweep (683 vectors, including 279/279 x86-x87-sse & all 60 FMA3)
+// -----------------------------------------------------------------------------
+
+test "clang golden sweep part 1" {
+    check_mn("d9 f0", .F2xm1, 0u8)
+    check_mn("d9 e1", .Fabs, 0u8)
+    check_mn("d8 c2", .Fadd, 2u8)
+    check_mn("dc c2", .Fadd, 2u8)
+    check_mn("d8 00", .Fadd, 1u8)
+    check_mn("dc 00", .Fadd, 1u8)
+    check_mn("de c1", .Faddp, 2u8)
+    check_mn("d9 e0", .Fchs, 0u8)
+    check_mn("9b db e2", .Fclex, 0u8)
+    check_mn("da c1", .Fcmovb, 2u8)
+    check_mn("da d2", .Fcmovbe, 2u8)
+    check_mn("da cb", .Fcmove, 2u8)
+    check_mn("db c4", .Fcmovnb, 2u8)
+    check_mn("db d5", .Fcmovnbe, 2u8)
+    check_mn("db ce", .Fcmovne, 2u8)
+    check_mn("db df", .Fcmovnu, 2u8)
+    check_mn("da d9", .Fcmovu, 2u8)
+    check_mn("d8 d1", .Fcom, 1u8)
+    check_mn("d8 10", .Fcom, 1u8)
+    check_mn("dc 10", .Fcom, 1u8)
+    check_mn("db f2", .Fcomi, 2u8)
+    check_mn("df f2", .Fcomip, 2u8)
+    check_mn("d8 d9", .Fcomp, 1u8)
+    check_mn("d8 18", .Fcomp, 1u8)
+    check_mn("dc 18", .Fcomp, 1u8)
+    check_mn("de d9", .Fcompp, 0u8)
+    check_mn("d9 ff", .Fcos, 0u8)
+    check_mn("d9 f6", .Fdecstp, 0u8)
+    check_mn("d8 f2", .Fdiv, 2u8)
+    check_mn("dc fa", .Fdiv, 2u8)
+    check_mn("d8 30", .Fdiv, 1u8)
+    check_mn("dc 30", .Fdiv, 1u8)
+    check_mn("de fa", .Fdivp, 2u8)
+    check_mn("d8 fa", .Fdivr, 2u8)
+    check_mn("dc f2", .Fdivr, 2u8)
+    check_mn("d8 38", .Fdivr, 1u8)
+    check_mn("dc 38", .Fdivr, 1u8)
+    check_mn("de f2", .Fdivrp, 2u8)
+    check_mn("dd c3", .Ffree, 1u8)
+    check_mn("df c3", .Ffreep, 1u8)
+    check_mn("de 00", .Fiadd, 1u8)
+    check_mn("da 00", .Fiadd, 1u8)
+    check_mn("de 10", .Ficom, 1u8)
+    check_mn("da 10", .Ficom, 1u8)
+    check_mn("de 18", .Ficomp, 1u8)
+    check_mn("da 18", .Ficomp, 1u8)
+    check_mn("de 30", .Fidiv, 1u8)
+    check_mn("da 30", .Fidiv, 1u8)
+    check_mn("de 38", .Fidivr, 1u8)
+    check_mn("da 38", .Fidivr, 1u8)
+    check_mn("df 00", .Fild, 1u8)
+    check_mn("db 00", .Fild, 1u8)
+    check_mn("df 28", .Fild, 1u8)
+    check_mn("de 08", .Fimul, 1u8)
+    check_mn("da 08", .Fimul, 1u8)
+    check_mn("d9 f7", .Fincstp, 0u8)
+    check_mn("9b db e3", .Finit, 0u8)
+    check_mn("df 10", .Fist, 1u8)
+    check_mn("db 10", .Fist, 1u8)
+    check_mn("df 18", .Fistp, 1u8)
+    check_mn("db 18", .Fistp, 1u8)
+    check_mn("df 38", .Fistp, 1u8)
+    check_mn("df 08", .Fisttp, 1u8)
+    check_mn("db 08", .Fisttp, 1u8)
+    check_mn("dd 08", .Fisttp, 1u8)
+    check_mn("de 20", .Fisub, 1u8)
+    check_mn("da 20", .Fisub, 1u8)
+    check_mn("de 28", .Fisubr, 1u8)
+    check_mn("da 28", .Fisubr, 1u8)
+    check_mn("d9 c2", .Fld, 1u8)
+    check_mn("d9 00", .Fld, 1u8)
+    check_mn("dd 00", .Fld, 1u8)
+    check_mn("db 28", .Fld, 1u8)
+    check_mn("d9 e8", .Fld1, 0u8)
+    check_mn("d9 28", .Fldcw, 1u8)
+    check_mn("d9 ea", .Fldl2e, 0u8)
+    check_mn("d9 e9", .Fldl2t, 0u8)
+    check_mn("d9 ec", .Fldlg2, 0u8)
+    check_mn("d9 ed", .Fldln2, 0u8)
+    check_mn("d9 eb", .Fldpi, 0u8)
+    check_mn("d9 ee", .Fldz, 0u8)
+    check_mn("d8 ca", .Fmul, 2u8)
+    check_mn("dc ca", .Fmul, 2u8)
+    check_mn("d8 08", .Fmul, 1u8)
+    check_mn("dc 08", .Fmul, 1u8)
+    check_mn("de ca", .Fmulp, 2u8)
+    check_mn("db e2", .Fnclex, 0u8)
+    check_mn("db e3", .Fninit, 0u8)
+    check_mn("d9 d0", .Fnop, 0u8)
+    check_mn("d9 38", .Fnstcw, 1u8)
+    check_mn("dd 38", .Fnstsw, 1u8)
+    check_mn("df e0", .Fnstsw, 1u8)
+    check_mn("d9 f3", .Fpatan, 0u8)
+    check_mn("d9 f8", .Fprem, 0u8)
+    check_mn("d9 f5", .Fprem1, 0u8)
+    check_mn("d9 f2", .Fptan, 0u8)
+    check_mn("d9 fc", .Frndint, 0u8)
+    check_mn("d9 fd", .Fscale, 0u8)
+    check_mn("d9 fe", .Fsin, 0u8)
+    check_mn("d9 fb", .Fsincos, 0u8)
+    check_mn("d9 fa", .Fsqrt, 0u8)
+    check_mn("dd d2", .Fst, 1u8)
+    check_mn("d9 10", .Fst, 1u8)
+    check_mn("dd 10", .Fst, 1u8)
+    check_mn("9b d9 38", .Fstcw, 1u8)
+    check_mn("9b 41 d9 38", .Fstcw, 1u8)
+    check_mn("dd da", .Fstp, 1u8)
+    check_mn("d9 18", .Fstp, 1u8)
+    check_mn("dd 18", .Fstp, 1u8)
+    check_mn("db 38", .Fstp, 1u8)
+    check_mn("9b dd 38", .Fstsw, 1u8)
+    check_mn("9b df e0", .Fstsw, 1u8)
+    check_mn("d8 e2", .Fsub, 2u8)
+    check_mn("dc ea", .Fsub, 2u8)
+    check_mn("d8 20", .Fsub, 1u8)
+    check_mn("dc 20", .Fsub, 1u8)
+    check_mn("de ea", .Fsubp, 2u8)
+    check_mn("d8 ea", .Fsubr, 2u8)
+    check_mn("dc e2", .Fsubr, 2u8)
+    check_mn("d8 28", .Fsubr, 1u8)
+}
+
+test "clang golden sweep part 2" {
+    check_mn("dc 28", .Fsubr, 1u8)
+    check_mn("de e2", .Fsubrp, 2u8)
+    check_mn("d9 e4", .Ftst, 0u8)
+    check_mn("dd e2", .Fucom, 1u8)
+    check_mn("db ea", .Fucomi, 2u8)
+    check_mn("df ea", .Fucomip, 2u8)
+    check_mn("dd ea", .Fucomp, 1u8)
+    check_mn("da e9", .Fucompp, 0u8)
+    check_mn("d9 e5", .Fxam, 0u8)
+    check_mn("d9 ca", .Fxch, 1u8)
+    check_mn("d9 f4", .Fxtract, 0u8)
+    check_mn("d9 f1", .Fyl2x, 0u8)
+    check_mn("d9 f9", .Fyl2xp1, 0u8)
+    check_mn("9b", .Wait, 0u8)
+    check_mn("df 20", .Fbld, 1u8)
+    check_mn("df 30", .Fbstp, 1u8)
+    check_mn("d9 20", .Fldenv, 1u8)
+    check_mn("d9 30", .Fnstenv, 1u8)
+    check_mn("9b d9 30", .Fstenv, 1u8)
+    check_mn("dd 30", .Fnsave, 1u8)
+    check_mn("9b dd 30", .Fsave, 1u8)
+    check_mn("dd 20", .Frstor, 1u8)
+    check_mn("66 0f 58 c1", .Addpd, 2u8)
+    check_mn("0f 58 c1", .Addps, 2u8)
+    check_mn("66 0f d0 c1", .Addsubpd, 2u8)
+    check_mn("f2 0f d0 c1", .Addsubps, 2u8)
+    check_mn("66 0f 55 c1", .Andnpd, 2u8)
+    check_mn("0f 55 c1", .Andnps, 2u8)
+    check_mn("66 0f 54 c1", .Andpd, 2u8)
+    check_mn("0f 54 c1", .Andps, 2u8)
+    check_mn("66 0f 3a 0d c1 01", .Blendpd, 3u8)
+    check_mn("66 0f 3a 0c c1 05", .Blendps, 3u8)
+    check_mn("66 0f 38 15 ca", .Blendvpd, 3u8)
+    check_mn("66 0f 38 14 ca", .Blendvps, 3u8)
+    check_mn("66 0f c2 c1 00", .Cmppd, 3u8)
+    check_mn("0f c2 c1 00", .Cmpps, 3u8)
+    check_mn("f2 0f c2 c1 00", .Cmpsd, 3u8)
+    check_mn("f3 0f c2 c1 00", .Cmpss, 3u8)
+    check_mn("f3 0f e6 c1", .Cvtdq2pd, 2u8)
+    check_mn("0f 5b c1", .Cvtdq2ps, 2u8)
+    check_mn("f2 0f e6 c1", .Cvtpd2dq, 2u8)
+    check_mn("66 0f 5a c1", .Cvtpd2ps, 2u8)
+    check_mn("66 0f 5b c1", .Cvtps2dq, 2u8)
+    check_mn("0f 5a c1", .Cvtps2pd, 2u8)
+    check_mn("66 0f e6 c1", .Cvttpd2dq, 2u8)
+    check_mn("f3 0f 5b c1", .Cvttps2dq, 2u8)
+    check_mn("66 0f 5e c1", .Divpd, 2u8)
+    check_mn("0f 5e c1", .Divps, 2u8)
+    check_mn("66 0f 3a 41 c1 31", .Dppd, 3u8)
+    check_mn("66 0f 3a 40 c1 f1", .Dpps, 3u8)
+    check_mn("66 0f 7c c1", .Haddpd, 2u8)
+    check_mn("f2 0f 7c c1", .Haddps, 2u8)
+    check_mn("66 0f 7d c1", .Hsubpd, 2u8)
+    check_mn("f2 0f 7d c1", .Hsubps, 2u8)
+    check_mn("66 0f 5f c1", .Maxpd, 2u8)
+    check_mn("0f 5f c1", .Maxps, 2u8)
+    check_mn("66 0f 5d c1", .Minpd, 2u8)
+    check_mn("0f 5d c1", .Minps, 2u8)
+    check_mn("66 0f 59 c1", .Mulpd, 2u8)
+    check_mn("0f 59 c1", .Mulps, 2u8)
+    check_mn("66 0f 56 c1", .Orpd, 2u8)
+    check_mn("0f 56 c1", .Orps, 2u8)
+    check_mn("0f 53 c1", .Rcpps, 2u8)
+    check_mn("f3 0f 53 c1", .Rcpss, 2u8)
+    check_mn("66 0f 3a 09 c1 01", .Roundpd, 3u8)
+    check_mn("66 0f 3a 08 c1 01", .Roundps, 3u8)
+    check_mn("66 0f 3a 0b c1 01", .Roundsd, 3u8)
+    check_mn("66 0f 3a 0a c1 01", .Roundss, 3u8)
+    check_mn("0f 52 c1", .Rsqrtps, 2u8)
+    check_mn("f3 0f 52 c1", .Rsqrtss, 2u8)
+    check_mn("66 0f 51 c1", .Sqrtpd, 2u8)
+    check_mn("0f 51 c1", .Sqrtps, 2u8)
+    check_mn("66 0f 5c c1", .Subpd, 2u8)
+    check_mn("0f 5c c1", .Subps, 2u8)
+    check_mn("66 0f 57 c1", .Xorpd, 2u8)
+    check_mn("0f 57 c1", .Xorps, 2u8)
+    check_mn("66 0f 38 1c c1", .Pabsb, 2u8)
+    check_mn("66 0f 38 1e c1", .Pabsd, 2u8)
+    check_mn("66 0f 38 1d c1", .Pabsw, 2u8)
+    check_mn("66 0f fc c1", .Paddb, 2u8)
+    check_mn("66 0f fe c1", .Paddd, 2u8)
+    check_mn("66 0f d4 c1", .Paddq, 2u8)
+    check_mn("66 0f ec c1", .Paddsb, 2u8)
+    check_mn("66 0f ed c1", .Paddsw, 2u8)
+    check_mn("66 0f dc c1", .Paddusb, 2u8)
+    check_mn("66 0f dd c1", .Paddusw, 2u8)
+    check_mn("66 0f fd c1", .Paddw, 2u8)
+    check_mn("66 0f db c1", .Pand, 2u8)
+    check_mn("66 0f df c1", .Pandn, 2u8)
+    check_mn("66 0f e0 c1", .Pavgb, 2u8)
+    check_mn("66 0f e3 c1", .Pavgw, 2u8)
+    check_mn("66 0f 38 10 ca", .Pblendvb, 3u8)
+    check_mn("66 0f 3a 0e c1 aa", .Pblendw, 3u8)
+    check_mn("66 0f 74 c1", .Pcmpeqb, 2u8)
+    check_mn("66 0f 76 c1", .Pcmpeqd, 2u8)
+    check_mn("66 0f 38 29 c1", .Pcmpeqq, 2u8)
+    check_mn("66 0f 75 c1", .Pcmpeqw, 2u8)
+    check_mn("66 0f 64 c1", .Pcmpgtb, 2u8)
+    check_mn("66 0f 66 c1", .Pcmpgtd, 2u8)
+    check_mn("66 0f 38 37 c1", .Pcmpgtq, 2u8)
+    check_mn("66 0f 65 c1", .Pcmpgtw, 2u8)
+    check_mn("66 0f 38 04 c1", .Pmaddubsw, 2u8)
+    check_mn("66 0f f5 c1", .Pmaddwd, 2u8)
+    check_mn("66 0f 38 3c c1", .Pmaxsb, 2u8)
+    check_mn("66 0f 38 3d c1", .Pmaxsd, 2u8)
+    check_mn("66 0f ee c1", .Pmaxsw, 2u8)
+    check_mn("66 0f de c1", .Pmaxub, 2u8)
+    check_mn("66 0f 38 3f c1", .Pmaxud, 2u8)
+    check_mn("66 0f 38 3e c1", .Pmaxuw, 2u8)
+    check_mn("66 0f 38 38 c1", .Pminsb, 2u8)
+    check_mn("66 0f 38 39 c1", .Pminsd, 2u8)
+    check_mn("66 0f ea c1", .Pminsw, 2u8)
+    check_mn("66 0f da c1", .Pminub, 2u8)
+    check_mn("66 0f 38 3b c1", .Pminud, 2u8)
+    check_mn("66 0f 38 3a c1", .Pminuw, 2u8)
+    check_mn("66 0f 38 21 c1", .Pmovsxbd, 2u8)
+    check_mn("66 0f 38 22 c1", .Pmovsxbq, 2u8)
+    check_mn("66 0f 38 20 c1", .Pmovsxbw, 2u8)
+    check_mn("66 0f 38 25 c1", .Pmovsxdq, 2u8)
+    check_mn("66 0f 38 23 c1", .Pmovsxwd, 2u8)
+}
+
+test "clang golden sweep part 3" {
+    check_mn("66 0f 38 24 c1", .Pmovsxwq, 2u8)
+    check_mn("66 0f 38 31 c1", .Pmovzxbd, 2u8)
+    check_mn("66 0f 38 32 c1", .Pmovzxbq, 2u8)
+    check_mn("66 0f 38 30 c1", .Pmovzxbw, 2u8)
+    check_mn("66 0f 38 35 c1", .Pmovzxdq, 2u8)
+    check_mn("66 0f 38 33 c1", .Pmovzxwd, 2u8)
+    check_mn("66 0f 38 34 c1", .Pmovzxwq, 2u8)
+    check_mn("66 0f 38 28 c1", .Pmuldq, 2u8)
+    check_mn("66 0f 38 0b c1", .Pmulhrsw, 2u8)
+    check_mn("66 0f e4 c1", .Pmulhuw, 2u8)
+    check_mn("66 0f e5 c1", .Pmulhw, 2u8)
+    check_mn("66 0f 38 40 c1", .Pmulld, 2u8)
+    check_mn("66 0f d5 c1", .Pmullw, 2u8)
+    check_mn("66 0f f4 c1", .Pmuludq, 2u8)
+    check_mn("66 0f eb c1", .Por, 2u8)
+    check_mn("66 0f f6 c1", .Psadbw, 2u8)
+    check_mn("66 0f 38 08 c1", .Psignb, 2u8)
+    check_mn("66 0f 38 0a c1", .Psignd, 2u8)
+    check_mn("66 0f 38 09 c1", .Psignw, 2u8)
+    check_mn("66 0f f2 c1", .Pslld, 2u8)
+    check_mn("66 0f 73 f8 02", .Pslldq, 2u8)
+    check_mn("66 0f f3 c1", .Psllq, 2u8)
+    check_mn("66 0f f1 c1", .Psllw, 2u8)
+    check_mn("66 0f e2 c1", .Psrad, 2u8)
+    check_mn("66 0f e1 c1", .Psraw, 2u8)
+    check_mn("66 0f d2 c1", .Psrld, 2u8)
+    check_mn("66 0f 73 d8 02", .Psrldq, 2u8)
+    check_mn("66 0f d3 c1", .Psrlq, 2u8)
+    check_mn("66 0f d1 c1", .Psrlw, 2u8)
+    check_mn("66 0f f8 c1", .Psubb, 2u8)
+    check_mn("66 0f fa c1", .Psubd, 2u8)
+    check_mn("66 0f fb c1", .Psubq, 2u8)
+    check_mn("66 0f e8 c1", .Psubsb, 2u8)
+    check_mn("66 0f e9 c1", .Psubsw, 2u8)
+    check_mn("66 0f d8 c1", .Psubusb, 2u8)
+    check_mn("66 0f d9 c1", .Psubusw, 2u8)
+    check_mn("66 0f f9 c1", .Psubw, 2u8)
+    check_mn("66 0f 38 17 c1", .Ptest, 2u8)
+    check_mn("66 0f ef c1", .Pxor, 2u8)
+    check_mn("66 0f 3a 17 c8 01", .Extractps, 3u8)
+    check_mn("66 0f 3a 21 c1 10", .Insertps, 3u8)
+    check_mn("f2 0f f0 00", .Lddqu, 2u8)
+    check_mn("66 0f 28 c1", .Movapd, 2u8)
+    check_mn("0f 28 c1", .Movaps, 2u8)
+    check_mn("f2 0f 12 c1", .Movddup, 2u8)
+    check_mn("66 0f 6f c1", .Movdqa, 2u8)
+    check_mn("f3 0f 6f c1", .Movdqu, 2u8)
+    check_mn("0f 12 c1", .Movhlps, 2u8)
+    check_mn("66 0f 16 00", .Movhpd, 2u8)
+    check_mn("0f 16 00", .Movhps, 2u8)
+    check_mn("0f 16 c1", .Movlhps, 2u8)
+    check_mn("66 0f 12 00", .Movlpd, 2u8)
+    check_mn("0f 12 00", .Movlps, 2u8)
+    check_mn("66 0f 50 c1", .Movmskpd, 2u8)
+    check_mn("0f 50 c1", .Movmskps, 2u8)
+    check_mn("66 0f e7 08", .Movntdq, 2u8)
+    check_mn("66 0f 38 2a 00", .Movntdqa, 2u8)
+    check_mn("66 0f 2b 08", .Movntpd, 2u8)
+    check_mn("0f 2b 08", .Movntps, 2u8)
+    check_mn("f3 0f 16 c1", .Movshdup, 2u8)
+    check_mn("f3 0f 12 c1", .Movsldup, 2u8)
+    check_mn("66 0f 10 c1", .Movupd, 2u8)
+    check_mn("0f 10 c1", .Movups, 2u8)
+    check_mn("66 0f 6b c1", .Packssdw, 2u8)
+    check_mn("66 0f 63 c1", .Packsswb, 2u8)
+    check_mn("66 0f 38 2b c1", .Packusdw, 2u8)
+    check_mn("66 0f 67 c1", .Packuswb, 2u8)
+    check_mn("66 0f 3a 0f c1 04", .Palignr, 3u8)
+    check_mn("66 0f 3a 14 c8 02", .Pextrb, 3u8)
+    check_mn("66 0f 3a 16 c8 02", .Pextrd, 3u8)
+    check_mn("66 48 0f 3a 16 c8 01", .Pextrq, 3u8)
+    check_mn("66 0f c5 c1 02", .Pextrw, 3u8)
+    check_mn("66 0f 3a 15 08 02", .Pextrw, 3u8)
+    check_mn("66 0f 3a 20 c0 02", .Pinsrb, 3u8)
+    check_mn("66 0f 3a 22 c0 02", .Pinsrd, 3u8)
+    check_mn("66 48 0f 3a 22 c0 01", .Pinsrq, 3u8)
+    check_mn("66 0f c4 c0 02", .Pinsrw, 3u8)
+    check_mn("66 0f d7 c1", .Pmovmskb, 2u8)
+    check_mn("66 0f 38 00 c1", .Pshufb, 2u8)
+    check_mn("66 0f 70 c1 1b", .Pshufd, 3u8)
+    check_mn("f3 0f 70 c1 1b", .Pshufhw, 3u8)
+    check_mn("f2 0f 70 c1 1b", .Pshuflw, 3u8)
+    check_mn("66 0f 68 c1", .Punpckhbw, 2u8)
+    check_mn("66 0f 6a c1", .Punpckhdq, 2u8)
+    check_mn("66 0f 6d c1", .Punpckhqdq, 2u8)
+    check_mn("66 0f 69 c1", .Punpckhwd, 2u8)
+    check_mn("66 0f 60 c1", .Punpcklbw, 2u8)
+    check_mn("66 0f 62 c1", .Punpckldq, 2u8)
+    check_mn("66 0f 6c c1", .Punpcklqdq, 2u8)
+    check_mn("66 0f 61 c1", .Punpcklwd, 2u8)
+    check_mn("66 0f c6 c1 01", .Shufpd, 3u8)
+    check_mn("0f c6 c1 4e", .Shufps, 3u8)
+    check_mn("66 0f 15 c1", .Unpckhpd, 2u8)
+    check_mn("0f 15 c1", .Unpckhps, 2u8)
+    check_mn("66 0f 14 c1", .Unpcklpd, 2u8)
+    check_mn("0f 14 c1", .Unpcklps, 2u8)
+    check_mn("66 0f 38 01 c1", .Phaddw, 2u8)
+    check_mn("66 0f 38 02 c1", .Phaddd, 2u8)
+    check_mn("66 0f 38 03 c1", .Phaddsw, 2u8)
+    check_mn("66 0f 38 05 c1", .Phsubw, 2u8)
+    check_mn("66 0f 38 06 c1", .Phsubd, 2u8)
+    check_mn("66 0f 38 07 c1", .Phsubsw, 2u8)
+    check_mn("66 0f 38 41 c1", .Phminposuw, 2u8)
+    check_mn("66 0f 3a 42 c1 01", .Mpsadbw, 3u8)
+    check_mn("66 0f 3a 60 c1 00", .Pcmpestrm, 3u8)
+    check_mn("66 0f 3a 61 c1 00", .Pcmpestri, 3u8)
+    check_mn("66 0f 3a 62 c1 00", .Pcmpistrm, 3u8)
+    check_mn("66 0f 3a 63 c1 00", .Pcmpistri, 3u8)
+    check_mn("66 0f 38 db c1", .Aesimc, 2u8)
+    check_mn("66 0f 38 dc c1", .Aesenc, 2u8)
+    check_mn("66 0f 38 dd c1", .Aesenclast, 2u8)
+    check_mn("66 0f 38 de c1", .Aesdec, 2u8)
+    check_mn("66 0f 38 df c1", .Aesdeclast, 2u8)
+    check_mn("66 0f 3a df c1 01", .Aeskeygenassist, 3u8)
+    check_mn("66 0f 3a 44 c1 10", .Pclmulqdq, 3u8)
+    check_mn("0f 3a cc c1 00", .Sha1rnds4, 3u8)
+    check_mn("0f 38 c8 c1", .Sha1nexte, 2u8)
+    check_mn("0f 38 c9 c1", .Sha1msg1, 2u8)
+    check_mn("0f 38 ca c1", .Sha1msg2, 2u8)
+    check_mn("0f 38 cb ca", .Sha256rnds2, 3u8)
+}
+
+test "clang golden sweep part 4" {
+    check_mn("0f 38 cc c1", .Sha256msg1, 2u8)
+    check_mn("0f 38 cd c1", .Sha256msg2, 2u8)
+    check_mn("66 0f 38 cf c1", .Gf2p8mulb, 2u8)
+    check_mn("66 0f 3a ce c1 05", .Gf2p8affineqb, 3u8)
+    check_mn("66 0f 3a cf c1 05", .Gf2p8affineinvqb, 3u8)
+    check_mn("66 0f 78 c1 04 08", .Extrq, 3u8)
+    check_mn("66 0f 79 ca", .Extrq, 2u8)
+    check_mn("f2 0f 78 ca 04 08", .Insertq, 4u8)
+    check_mn("f2 0f 79 ca", .Insertq, 2u8)
+    check_mn("f3 0f 2b 00", .Movntss, 2u8)
+    check_mn("f2 0f 2b 00", .Movntsd, 2u8)
+    check_mn("66 0f f7 c1", .Maskmovdqu, 2u8)
+    check_mn("0f c3 08", .Movnti, 2u8)
+    check_mn("0f 77", .Emms, 0u8)
+    check_mn("66 0f 38 f0 03", .Movbe, 2u8)
+    check_mn("4c 0f 38 f1 0b", .Movbe, 2u8)
+    check_mn("f2 0f 38 f0 c7", .Crc32, 2u8)
+    check_mn("f2 40 0f 38 f0 c6", .Crc32, 2u8)
+    check_mn("66 f2 0f 38 f1 03", .Crc32, 2u8)
+    check_mn("f2 48 0f 38 f1 c1", .Crc32, 2u8)
+    check_mn("66 0f 38 f6 c1", .Adcx, 2u8)
+    check_mn("f3 48 0f 38 f6 c1", .Adox, 2u8)
+    check_mn("f3 0f b8 c1", .Popcnt, 2u8)
+    check_mn("66 f3 0f b8 c1", .Popcnt, 2u8)
+    check_mn("f3 48 0f bd c1", .Lzcnt, 2u8)
+    check_mn("f3 48 0f bc c1", .Tzcnt, 2u8)
+    check_mn("f0 48 0f c7 08", .Cmpxchg16b, 1u8)
+    check_mn("66 0f c7 f0", .Rdrand, 1u8)
+    check_mn("49 0f c7 f3", .Rdrand, 1u8)
+    check_mn("49 0f c7 fc", .Rdseed, 1u8)
+    check_mn("f3 41 0f c7 fd", .Rdpid, 1u8)
+    check_mn("0f 01 f9", .Rdtscp, 0u8)
+    check_mn("0f 01 d0", .Xgetbv, 0u8)
+    check_mn("0f 01 d1", .Xsetbv, 0u8)
+    check_mn("0f ae 20", .Xsave, 1u8)
+    check_mn("48 0f ae 20", .Xsave64, 1u8)
+    check_mn("0f ae 28", .Xrstor, 1u8)
+    check_mn("48 0f ae 28", .Xrstor64, 1u8)
+    check_mn("0f ae 30", .Xsaveopt, 1u8)
+    check_mn("0f c7 20", .Xsavec, 1u8)
+    check_mn("0f c7 28", .Xsaves, 1u8)
+    check_mn("0f c7 18", .Xrstors, 1u8)
+    check_mn("0f ae 00", .Fxsave, 1u8)
+    check_mn("0f ae 08", .Fxrstor, 1u8)
+    check_mn("0f ae f8", .Sfence, 0u8)
+    check_mn("0f ae e8", .Lfence, 0u8)
+    check_mn("0f ae f0", .Mfence, 0u8)
+    check_mn("f3 90", .Pause, 0u8)
+    check_mn("0f ae 38", .Clflush, 1u8)
+    check_mn("66 0f ae 38", .Clflushopt, 1u8)
+    check_mn("66 0f ae 30", .Clwb, 1u8)
+    check_mn("0f 18 08", .Prefetcht0, 1u8)
+    check_mn("0f 18 10", .Prefetcht1, 1u8)
+    check_mn("0f 18 18", .Prefetcht2, 1u8)
+    check_mn("0f 18 00", .Prefetchnta, 1u8)
+    check_mn("0f 0d 08", .Prefetchw, 1u8)
+    check_mn("0f 0d 10", .Prefetchwt1, 1u8)
+    check_mn("f3 48 0f ae c0", .Rdfsbase, 1u8)
+    check_mn("f3 0f ae c8", .Rdgsbase, 1u8)
+    check_mn("f3 49 0f ae d0", .Wrfsbase, 1u8)
+    check_mn("f3 41 0f ae d9", .Wrgsbase, 1u8)
+    check_mn("0f 31", .Rdtsc, 0u8)
+    check_mn("0f a2", .Cpuid, 0u8)
+    check_mn("48 0f a3 c8", .Bt, 2u8)
+    check_mn("48 0f ab c8", .Bts, 2u8)
+    check_mn("48 0f b3 c8", .Btr, 2u8)
+    check_mn("48 0f bb c8", .Btc, 2u8)
+    check_mn("48 0f bc c1", .Bsf, 2u8)
+    check_mn("48 0f bd c1", .Bsr, 2u8)
+    check_mn("48 0f c1 08", .Xadd, 2u8)
+    check_mn("f0 48 0f b1 08", .Cmpxchg, 2u8)
+    check_mn("0f b9 c1", .Ud1, 2u8)
+    check_mn("0f 01 c8", .Monitor, 0u8)
+    check_mn("0f 01 c9", .Mwait, 0u8)
+    check_mn("0f 01 d5", .Xend, 0u8)
+    check_mn("0f 01 d6", .Xtest, 0u8)
+    check_mn("0f 01 e8", .Serialize, 0u8)
+    check_mn("0f 01 f8", .Swapgs, 0u8)
+    check_mn("c4 42 b0 f2 c2", .Andn, 3u8)
+    check_mn("c4 42 a8 f7 c1", .Bextr, 3u8)
+    check_mn("c4 e2 78 f3 d9", .Blsi, 2u8)
+    check_mn("c4 c2 b8 f3 d1", .Blsmsk, 2u8)
+    check_mn("c4 e2 78 f3 c9", .Blsr, 2u8)
+    check_mn("c4 42 a8 f5 c1", .Bzhi, 3u8)
+    check_mn("c4 42 b3 f6 c2", .Mulx, 3u8)
+    check_mn("c4 e2 73 f5 c2", .Pdep, 3u8)
+    check_mn("c4 e2 72 f5 c2", .Pext, 3u8)
+    check_mn("c4 43 fb f0 c1 0d", .Rorx, 3u8)
+    check_mn("c4 e2 6a f7 c1", .Sarx, 3u8)
+    check_mn("c4 e2 6b f7 c1", .Shrx, 3u8)
+    check_mn("c4 42 a9 f7 c1", .Shlx, 3u8)
+    check_mn("c4 e2 7d 13 c1", .Vcvtph2ps, 2u8)
+    check_mn("c4 e2 79 13 00", .Vcvtph2ps, 2u8)
+    check_mn("c4 e3 7d 1d c8 04", .Vcvtps2ph, 3u8)
+    check_mn("c4 e3 79 1d 00 00", .Vcvtps2ph, 3u8)
+    check_mn("c5 f8 77", .Vzeroupper, 0u8)
+    check_mn("c5 fc 77", .Vzeroall, 0u8)
+    check_mn("c5 f4 58 c2", .Vaddps, 3u8)
+    check_mn("c5 f1 5c c2", .Vsubpd, 3u8)
+    check_mn("c5 f2 59 c2", .Vmulss, 3u8)
+    check_mn("c5 f3 5e 00", .Vdivsd, 3u8)
+    check_mn("c5 fc 51 c1", .Vsqrtps, 2u8)
+    check_mn("c5 f2 51 c2", .Vsqrtss, 3u8)
+    check_mn("c5 fc 52 c1", .Vrsqrtps, 2u8)
+    check_mn("c5 f2 52 c2", .Vrsqrtss, 3u8)
+    check_mn("c5 fc 53 c1", .Vrcpps, 2u8)
+    check_mn("c5 f2 53 c2", .Vrcpss, 3u8)
+    check_mn("c5 fc 10 00", .Vmovups, 2u8)
+    check_mn("c5 fd 29 00", .Vmovapd, 2u8)
+    check_mn("c5 f2 10 c2", .Vmovss, 3u8)
+    check_mn("c5 fa 10 00", .Vmovss, 2u8)
+    check_mn("c5 fa 11 00", .Vmovss, 2u8)
+    check_mn("c5 f3 10 c2", .Vmovsd, 3u8)
+    check_mn("c5 f0 12 00", .Vmovlps, 3u8)
+    check_mn("c5 f8 13 08", .Vmovlps, 2u8)
+    check_mn("c5 f0 12 c2", .Vmovhlps, 3u8)
+    check_mn("c5 f0 16 c2", .Vmovlhps, 3u8)
+    check_mn("c5 ff 12 c1", .Vmovddup, 2u8)
+    check_mn("c5 fe 12 c1", .Vmovsldup, 2u8)
+    check_mn("c5 fe 16 c1", .Vmovshdup, 2u8)
+}
+
+test "clang golden sweep part 5" {
+    check_mn("c5 f4 14 c2", .Vunpcklps, 3u8)
+    check_mn("c5 f5 15 c2", .Vunpckhpd, 3u8)
+    check_mn("c5 f4 54 c2", .Vandps, 3u8)
+    check_mn("c5 f5 55 c2", .Vandnpd, 3u8)
+    check_mn("c5 f4 56 c2", .Vorps, 3u8)
+    check_mn("c5 f5 57 c2", .Vxorpd, 3u8)
+    check_mn("c5 f8 2f c1", .Vcomiss, 2u8)
+    check_mn("c5 f9 2e c1", .Vucomisd, 2u8)
+    check_mn("c5 fc 50 c0", .Vmovmskps, 2u8)
+    check_mn("c5 fd d7 c1", .Vpmovmskb, 2u8)
+    check_mn("c5 f2 2a c0", .Vcvtsi2ss, 3u8)
+    check_mn("c4 e1 f3 2a c0", .Vcvtsi2sd, 3u8)
+    check_mn("c5 fa 2c c1", .Vcvttss2si, 2u8)
+    check_mn("c4 e1 fb 2d c1", .Vcvtsd2si, 2u8)
+    check_mn("c5 fc 5a 00", .Vcvtps2pd, 2u8)
+    check_mn("c5 fd 5a 00", .Vcvtpd2ps, 2u8)
+    check_mn("c5 f2 5a c2", .Vcvtss2sd, 3u8)
+    check_mn("c5 f3 5a c2", .Vcvtsd2ss, 3u8)
+    check_mn("c5 fc 5b c1", .Vcvtdq2ps, 2u8)
+    check_mn("c5 fd 5b c1", .Vcvtps2dq, 2u8)
+    check_mn("c5 fe 5b c1", .Vcvttps2dq, 2u8)
+    check_mn("c5 fe e6 c1", .Vcvtdq2pd, 2u8)
+    check_mn("c5 ff e6 c1", .Vcvtpd2dq, 2u8)
+    check_mn("c5 fd e6 c1", .Vcvttpd2dq, 2u8)
+    check_mn("c5 f7 d0 c2", .Vaddsubps, 3u8)
+    check_mn("c5 f5 7c c2", .Vhaddpd, 3u8)
+    check_mn("c5 f7 7d c2", .Vhsubps, 3u8)
+    check_mn("c5 f4 c2 c2 11", .Vcmpps, 4u8)
+    check_mn("c5 f3 c2 c2 05", .Vcmpsd, 4u8)
+    check_mn("c5 f4 c6 c2 1b", .Vshufps, 4u8)
+    check_mn("c5 f5 c6 c2 05", .Vshufpd, 4u8)
+    check_mn("c5 f9 6e c0", .Vmovd, 2u8)
+    check_mn("c4 e1 f9 6e c0", .Vmovq, 2u8)
+    check_mn("c4 e1 f9 7e c0", .Vmovq, 2u8)
+    check_mn("c5 fa 7e c1", .Vmovq, 2u8)
+    check_mn("c5 f9 d6 00", .Vmovq, 2u8)
+    check_mn("c5 fd 6f c1", .Vmovdqa, 2u8)
+    check_mn("c5 fe 6f c1", .Vmovdqu, 2u8)
+    check_mn("c5 fc 2b 00", .Vmovntps, 2u8)
+    check_mn("c5 fd e7 00", .Vmovntdq, 2u8)
+    check_mn("c4 e2 7d 2a 00", .Vmovntdqa, 2u8)
+    check_mn("c5 ff f0 00", .Vlddqu, 2u8)
+    check_mn("c5 f8 ae 10", .Vldmxcsr, 1u8)
+    check_mn("c5 f8 ae 18", .Vstmxcsr, 1u8)
+    check_mn("c5 f9 f7 c1", .Vmaskmovdqu, 2u8)
+    check_mn("c5 fd 70 c1 e4", .Vpshufd, 3u8)
+    check_mn("c5 fe 70 c1 1b", .Vpshufhw, 3u8)
+    check_mn("c5 ff 70 c1 1b", .Vpshuflw, 3u8)
+    check_mn("c4 e2 75 00 c2", .Vpshufb, 3u8)
+    check_mn("c5 fd 71 f1 03", .Vpsllw, 3u8)
+    check_mn("c5 f5 f1 c2", .Vpsllw, 3u8)
+    check_mn("c5 fd 73 d9 04", .Vpsrldq, 3u8)
+    check_mn("c5 f5 e2 c2", .Vpsrad, 3u8)
+    check_mn("c4 e2 75 45 c2", .Vpsrlvd, 3u8)
+    check_mn("c4 e2 f5 45 c2", .Vpsrlvq, 3u8)
+    check_mn("c4 e2 75 46 c2", .Vpsravd, 3u8)
+    check_mn("c4 e2 75 47 c2", .Vpsllvd, 3u8)
+    check_mn("c4 e2 f5 47 c2", .Vpsllvq, 3u8)
+    check_mn("c5 f5 fe c2", .Vpaddd, 3u8)
+    check_mn("c5 f5 fb c2", .Vpsubq, 3u8)
+    check_mn("c5 f5 ef c2", .Vpxor, 3u8)
+    check_mn("c4 e2 75 40 c2", .Vpmulld, 3u8)
+    check_mn("c4 e2 75 04 c2", .Vpmaddubsw, 3u8)
+    check_mn("c4 e2 75 0b c2", .Vpmulhrsw, 3u8)
+    check_mn("c4 e2 7d 1e c1", .Vpabsd, 2u8)
+    check_mn("c4 e2 7d 20 c1", .Vpmovsxbw, 2u8)
+    check_mn("c4 e2 7d 31 c1", .Vpmovzxbd, 2u8)
+    check_mn("c4 e2 75 29 c2", .Vpcmpeqq, 3u8)
+    check_mn("c4 e2 75 37 c2", .Vpcmpgtq, 3u8)
+    check_mn("c4 e2 79 41 c1", .Vphminposuw, 2u8)
+    check_mn("c4 e2 7d 0e c1", .Vtestps, 2u8)
+    check_mn("c4 e2 7d 0f c1", .Vtestpd, 2u8)
+    check_mn("c4 e2 7d 17 c1", .Vptest, 2u8)
+    check_mn("c4 e2 7d 18 c1", .Vbroadcastss, 2u8)
+    check_mn("c4 e2 7d 19 c1", .Vbroadcastsd, 2u8)
+    check_mn("c4 e2 7d 1a 00", .Vbroadcastf128, 2u8)
+    check_mn("c4 e2 7d 5a 00", .Vbroadcasti128, 2u8)
+    check_mn("c4 e2 7d 78 c1", .Vpbroadcastb, 2u8)
+    check_mn("c4 e2 7d 79 c1", .Vpbroadcastw, 2u8)
+    check_mn("c4 e2 7d 58 c1", .Vpbroadcastd, 2u8)
+    check_mn("c4 e2 7d 59 c1", .Vpbroadcastq, 2u8)
+    check_mn("c4 e2 75 0c c2", .Vpermilps, 3u8)
+    check_mn("c4 e3 7d 04 c1 1b", .Vpermilps, 3u8)
+    check_mn("c4 e3 7d 05 c1 05", .Vpermilpd, 3u8)
+    check_mn("c4 e2 75 16 c2", .Vpermps, 3u8)
+    check_mn("c4 e2 75 36 c2", .Vpermd, 3u8)
+    check_mn("c4 e3 fd 00 c1 1b", .Vpermq, 3u8)
+    check_mn("c4 e3 fd 01 c1 1b", .Vpermpd, 3u8)
+    check_mn("c4 e3 75 06 c2 21", .Vperm2f128, 4u8)
+    check_mn("c4 e3 75 46 c2 31", .Vperm2i128, 4u8)
+    check_mn("c4 e3 75 18 c2 01", .Vinsertf128, 4u8)
+    check_mn("c4 e3 7d 19 c2 01", .Vextractf128, 3u8)
+    check_mn("c4 e3 75 38 c2 01", .Vinserti128, 4u8)
+    check_mn("c4 e3 7d 39 c2 01", .Vextracti128, 3u8)
+    check_mn("c4 e3 75 0c c2 55", .Vblendps, 4u8)
+    check_mn("c4 e3 75 0d c2 0a", .Vblendpd, 4u8)
+    check_mn("c4 e3 75 0e c2 aa", .Vpblendw, 4u8)
+    check_mn("c4 e3 75 02 c2 55", .Vpblendd, 4u8)
+    check_mn("c4 e3 6d 4a cb c0", .Vblendvps, 4u8)
+    check_mn("c4 e3 71 4b c2 f0", .Vblendvpd, 4u8)
+    check_mn("c4 e3 55 4c e6 70", .Vpblendvb, 4u8)
+    check_mn("c4 e3 75 0f c2 04", .Vpalignr, 4u8)
+    check_mn("c4 e3 7d 08 c1 01", .Vroundps, 3u8)
+    check_mn("c4 e3 7d 09 c1 02", .Vroundpd, 3u8)
+    check_mn("c4 e3 71 0a c2 03", .Vroundss, 4u8)
+    check_mn("c4 e3 71 0b c2 04", .Vroundsd, 4u8)
+    check_mn("c4 e3 75 40 c2 ff", .Vdpps, 4u8)
+    check_mn("c4 e3 71 41 c2 33", .Vdppd, 4u8)
+    check_mn("c4 e3 75 42 c2 01", .Vmpsadbw, 4u8)
+    check_mn("c4 e3 79 14 c8 03", .Vpextrb, 3u8)
+    check_mn("c5 f9 c5 c1 03", .Vpextrw, 3u8)
+    check_mn("c4 e3 79 15 08 03", .Vpextrw, 3u8)
+    check_mn("c4 e3 79 16 c8 03", .Vpextrd, 3u8)
+    check_mn("c4 e3 f9 16 c8 01", .Vpextrq, 3u8)
+    check_mn("c4 e3 79 17 c8 02", .Vextractps, 3u8)
+    check_mn("c4 e3 71 20 c0 03", .Vpinsrb, 4u8)
+    check_mn("c5 f1 c4 c0 03", .Vpinsrw, 4u8)
+    check_mn("c4 e3 71 22 c0 03", .Vpinsrd, 4u8)
+    check_mn("c4 e3 f1 22 c0 01", .Vpinsrq, 4u8)
+    check_mn("c4 e3 71 21 c2 10", .Vinsertps, 4u8)
+}
+
+test "clang golden sweep part 6" {
+    check_mn("c4 e2 75 2c 00", .Vmaskmovps, 3u8)
+    check_mn("c4 e2 75 2f 00", .Vmaskmovpd, 3u8)
+    check_mn("c4 e2 75 8c 00", .Vpmaskmovd, 3u8)
+    check_mn("c4 e2 f5 8e 00", .Vpmaskmovq, 3u8)
+    check_mn("c4 e2 6d 90 44 88 10", .Vpgatherdd, 3u8)
+    check_mn("c4 e2 ed 90 04 48", .Vpgatherdq, 3u8)
+    check_mn("c4 e2 6d 91 04 c8", .Vpgatherqd, 3u8)
+    check_mn("c4 e2 ed 91 04 20", .Vpgatherqq, 3u8)
+    check_mn("c4 e2 69 92 04 a0", .Vgatherdps, 3u8)
+    check_mn("c4 e2 ed 92 04 c8", .Vgatherdpd, 3u8)
+    check_mn("c4 e2 6d 93 04 88", .Vgatherqps, 3u8)
+    check_mn("c4 a2 ed 93 04 e0", .Vgatherqpd, 3u8)
+    check_mn("c4 e2 79 db c1", .Vaesimc, 2u8)
+    check_mn("c4 e2 71 dc c2", .Vaesenc, 3u8)
+    check_mn("c4 e2 71 dd c2", .Vaesenclast, 3u8)
+    check_mn("c4 e2 71 de c2", .Vaesdec, 3u8)
+    check_mn("c4 e2 71 df c2", .Vaesdeclast, 3u8)
+    check_mn("c4 e3 79 df c1 02", .Vaeskeygenassist, 3u8)
+    check_mn("c4 e3 71 44 c2 11", .Vpclmulqdq, 4u8)
+    check_mn("c4 e3 79 60 c1 00", .Vpcmpestrm, 3u8)
+    check_mn("c4 e3 79 61 c1 00", .Vpcmpestri, 3u8)
+    check_mn("c4 e3 79 62 c1 00", .Vpcmpistrm, 3u8)
+    check_mn("c4 e3 79 63 c1 00", .Vpcmpistri, 3u8)
+    check_mn("c4 e2 75 98 c2", .Vfmadd132ps, 3u8)
+    check_mn("c4 e2 f5 98 c2", .Vfmadd132pd, 3u8)
+    check_mn("c4 e2 71 99 c2", .Vfmadd132ss, 3u8)
+    check_mn("c4 e2 f1 99 c2", .Vfmadd132sd, 3u8)
+    check_mn("c4 e2 75 9a c2", .Vfmsub132ps, 3u8)
+    check_mn("c4 e2 f5 9a c2", .Vfmsub132pd, 3u8)
+    check_mn("c4 e2 71 9b c2", .Vfmsub132ss, 3u8)
+    check_mn("c4 e2 f1 9b c2", .Vfmsub132sd, 3u8)
+    check_mn("c4 e2 75 9c c2", .Vfnmadd132ps, 3u8)
+    check_mn("c4 e2 f5 9c c2", .Vfnmadd132pd, 3u8)
+    check_mn("c4 e2 71 9d c2", .Vfnmadd132ss, 3u8)
+    check_mn("c4 e2 f1 9d c2", .Vfnmadd132sd, 3u8)
+    check_mn("c4 e2 75 9e c2", .Vfnmsub132ps, 3u8)
+    check_mn("c4 e2 f5 9e c2", .Vfnmsub132pd, 3u8)
+    check_mn("c4 e2 71 9f c2", .Vfnmsub132ss, 3u8)
+    check_mn("c4 e2 f1 9f c2", .Vfnmsub132sd, 3u8)
+    check_mn("c4 e2 75 96 c2", .Vfmaddsub132ps, 3u8)
+    check_mn("c4 e2 f5 96 c2", .Vfmaddsub132pd, 3u8)
+    check_mn("c4 e2 75 97 c2", .Vfmsubadd132ps, 3u8)
+    check_mn("c4 e2 f5 97 c2", .Vfmsubadd132pd, 3u8)
+    check_mn("c4 e2 75 a8 c2", .Vfmadd213ps, 3u8)
+    check_mn("c4 e2 f5 a8 c2", .Vfmadd213pd, 3u8)
+    check_mn("c4 e2 71 a9 c2", .Vfmadd213ss, 3u8)
+    check_mn("c4 e2 f1 a9 c2", .Vfmadd213sd, 3u8)
+    check_mn("c4 e2 75 aa c2", .Vfmsub213ps, 3u8)
+    check_mn("c4 e2 f5 aa c2", .Vfmsub213pd, 3u8)
+    check_mn("c4 e2 71 ab c2", .Vfmsub213ss, 3u8)
+    check_mn("c4 e2 f1 ab c2", .Vfmsub213sd, 3u8)
+    check_mn("c4 e2 75 ac c2", .Vfnmadd213ps, 3u8)
+    check_mn("c4 e2 f5 ac c2", .Vfnmadd213pd, 3u8)
+    check_mn("c4 e2 71 ad c2", .Vfnmadd213ss, 3u8)
+    check_mn("c4 e2 f1 ad c2", .Vfnmadd213sd, 3u8)
+    check_mn("c4 e2 75 ae c2", .Vfnmsub213ps, 3u8)
+    check_mn("c4 e2 f5 ae c2", .Vfnmsub213pd, 3u8)
+    check_mn("c4 e2 71 af c2", .Vfnmsub213ss, 3u8)
+    check_mn("c4 e2 f1 af c2", .Vfnmsub213sd, 3u8)
+    check_mn("c4 e2 75 a6 c2", .Vfmaddsub213ps, 3u8)
+    check_mn("c4 e2 f5 a6 c2", .Vfmaddsub213pd, 3u8)
+    check_mn("c4 e2 75 a7 c2", .Vfmsubadd213ps, 3u8)
+    check_mn("c4 e2 f5 a7 c2", .Vfmsubadd213pd, 3u8)
+    check_mn("c4 e2 75 b8 c2", .Vfmadd231ps, 3u8)
+    check_mn("c4 e2 f5 b8 c2", .Vfmadd231pd, 3u8)
+    check_mn("c4 e2 71 b9 c2", .Vfmadd231ss, 3u8)
+    check_mn("c4 e2 f1 b9 c2", .Vfmadd231sd, 3u8)
+    check_mn("c4 e2 75 ba c2", .Vfmsub231ps, 3u8)
+    check_mn("c4 e2 f5 ba c2", .Vfmsub231pd, 3u8)
+    check_mn("c4 e2 71 bb c2", .Vfmsub231ss, 3u8)
+    check_mn("c4 e2 f1 bb c2", .Vfmsub231sd, 3u8)
+    check_mn("c4 e2 75 bc c2", .Vfnmadd231ps, 3u8)
+    check_mn("c4 e2 f5 bc c2", .Vfnmadd231pd, 3u8)
+    check_mn("c4 e2 71 bd c2", .Vfnmadd231ss, 3u8)
+    check_mn("c4 e2 f1 bd c2", .Vfnmadd231sd, 3u8)
+    check_mn("c4 e2 75 be c2", .Vfnmsub231ps, 3u8)
+    check_mn("c4 e2 f5 be c2", .Vfnmsub231pd, 3u8)
+    check_mn("c4 e2 71 bf c2", .Vfnmsub231ss, 3u8)
+    check_mn("c4 e2 f1 bf c2", .Vfnmsub231sd, 3u8)
+    check_mn("c4 e2 75 b6 c2", .Vfmaddsub231ps, 3u8)
+    check_mn("c4 e2 f5 b6 c2", .Vfmaddsub231pd, 3u8)
+    check_mn("c4 e2 75 b7 c2", .Vfmsubadd231ps, 3u8)
+    check_mn("c4 e2 f5 b7 c2", .Vfmsubadd231pd, 3u8)
+}
