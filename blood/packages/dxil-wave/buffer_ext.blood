@@ -1,0 +1,960 @@
+namespace dxil_wave
+
+// Typed, raw, and structured buffer load/store lowering, 32-bit device and
+// threadgroup atomic emitters (`memory_order_relaxed`), buffer `getDimensions`,
+// and SM 6.6 `createHandleFromBinding` / `annotateHandle` dynamic-index bounds
+// descriptor helpers (with honest `Unsupported` for unlowered
+// `createHandleFromHeap`).
+//
+// All byte-bounds checks use overflow-safe subtraction
+// (`offset <= size && (size - offset) >= width`) so unsized root buffers
+// (`size = ~0ul`) or offsets near `UINT64_MAX` cannot wrap around.
+
+// --- On-demand MSL 4.0 buffer and atomic helper snippets ---
+
+priv const TBUF_HELPERS_MSL: str = r#"template<typename T, access A> inline uint pf_tbuf_width(texture_buffer<T, A> tex) {
+    return is_null_texture(tex) ? 0u : tex.get_width();
+}
+template<typename T, access A> inline vec<T, 4> pf_tbuf_load(texture_buffer<T, A> tex, uint index) {
+    if (is_null_texture(tex) || index >= tex.get_width()) return vec<T, 4>(0);
+    return tex.read(index);
+}
+template<typename T, access A> inline void pf_tbuf_store(texture_buffer<T, A> tex, uint index, vec<T, 4> val) {
+    if (!is_null_texture(tex) && index < tex.get_width()) tex.write(val, index);
+}
+"#
+
+priv const RAW_BUF_U32_MSL: str = r#"inline uint pf_raw_load_u32(const device void* base, ulong size, ulong offset) {
+    if (base == nullptr || (offset & 3ul) != 0ul || offset > size || (size - offset) < 4ul) return 0u;
+    return *reinterpret_cast<const device uint*>(reinterpret_cast<const device uchar*>(base) + offset);
+}
+inline uint pf_raw_load_u32(constant void* base, ulong size, ulong offset) {
+    if (base == nullptr || (offset & 3ul) != 0ul || offset > size || (size - offset) < 4ul) return 0u;
+    return *reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(base) + offset);
+}
+inline void pf_raw_store_u32(device void* base, ulong size, ulong offset, uint bits) {
+    if (base != nullptr && (offset & 3ul) == 0ul && offset <= size && (size - offset) >= 4ul) {
+        *reinterpret_cast<device uint*>(reinterpret_cast<device uchar*>(base) + offset) = bits;
+    }
+}
+"#
+
+priv const RAW_BUF_U16_MSL: str = r#"inline ushort pf_raw_load_u16(const device void* base, ulong size, ulong offset) {
+    if (base == nullptr || (offset & 1ul) != 0ul || offset > size || (size - offset) < 2ul) return 0u;
+    return *reinterpret_cast<const device ushort*>(reinterpret_cast<const device uchar*>(base) + offset);
+}
+inline ushort pf_raw_load_u16(constant void* base, ulong size, ulong offset) {
+    if (base == nullptr || (offset & 1ul) != 0ul || offset > size || (size - offset) < 2ul) return 0u;
+    return *reinterpret_cast<constant ushort*>(reinterpret_cast<constant uchar*>(base) + offset);
+}
+inline void pf_raw_store_u16(device void* base, ulong size, ulong offset, ushort bits) {
+    if (base != nullptr && (offset & 1ul) == 0ul && offset <= size && (size - offset) >= 2ul) {
+        *reinterpret_cast<device ushort*>(reinterpret_cast<device uchar*>(base) + offset) = bits;
+    }
+}
+"#
+
+// Signed 32-bit min/max over `atomic_uint*` using a CAS loop, matching
+// `dxil_emit/memory.blood` and avoiding strict-aliasing punning between
+// `atomic_uint` and `atomic_int` on shared buffers.
+priv const ATOMIC_MINMAX_MSL: str = r#"inline uint pf_atomic_imin(device atomic_uint* cell, uint rhs) {
+    uint old = atomic_load_explicit(cell, memory_order_relaxed);
+    uint next;
+    do {
+        next = as_type<uint>(min(as_type<int>(old), as_type<int>(rhs)));
+    } while (!atomic_compare_exchange_weak_explicit(cell, &old, next, memory_order_relaxed, memory_order_relaxed));
+    return old;
+}
+inline uint pf_atomic_imax(device atomic_uint* cell, uint rhs) {
+    uint old = atomic_load_explicit(cell, memory_order_relaxed);
+    uint next;
+    do {
+        next = as_type<uint>(max(as_type<int>(old), as_type<int>(rhs)));
+    } while (!atomic_compare_exchange_weak_explicit(cell, &old, next, memory_order_relaxed, memory_order_relaxed));
+    return old;
+}
+inline uint pf_atomic_imin(threadgroup atomic_uint* cell, uint rhs) {
+    uint old = atomic_load_explicit(cell, memory_order_relaxed);
+    uint next;
+    do {
+        next = as_type<uint>(min(as_type<int>(old), as_type<int>(rhs)));
+    } while (!atomic_compare_exchange_weak_explicit(cell, &old, next, memory_order_relaxed, memory_order_relaxed));
+    return old;
+}
+inline uint pf_atomic_imax(threadgroup atomic_uint* cell, uint rhs) {
+    uint old = atomic_load_explicit(cell, memory_order_relaxed);
+    uint next;
+    do {
+        next = as_type<uint>(max(as_type<int>(old), as_type<int>(rhs)));
+    } while (!atomic_compare_exchange_weak_explicit(cell, &old, next, memory_order_relaxed, memory_order_relaxed));
+    return old;
+}
+"#
+
+// Strong CAS loop returning the original word (matching DXIL `InterlockedCompareExchange`).
+priv const ATOMIC_CMPXCHG_MSL: str = r#"inline uint pf_atomic_cmpxchg(device atomic_uint* cell, uint expected, uint desired) {
+    uint old = expected;
+    bool ok;
+    do {
+        ok = atomic_compare_exchange_weak_explicit(cell, &old, desired, memory_order_relaxed, memory_order_relaxed);
+    } while (!ok && old == expected);
+    return old;
+}
+inline uint pf_atomic_cmpxchg(threadgroup atomic_uint* cell, uint expected, uint desired) {
+    uint old = expected;
+    bool ok;
+    do {
+        ok = atomic_compare_exchange_weak_explicit(cell, &old, desired, memory_order_relaxed, memory_order_relaxed);
+    } while (!ok && old == expected);
+    return old;
+}
+"#
+
+priv const ATOMIC_BOUNDS_MSL: str = r#"inline bool pf_atomic_in_bounds(ulong size, ulong offset) {
+    return (offset & 3ul) == 0ul && offset <= size && (size - offset) >= 4ul;
+}
+"#
+
+// --- Raw / structured buffer load & store (139 / 140) ---
+
+/// Input parameters for `dx.op.rawBufferLoad` (139).
+@derive(Eq, Show)
+pub struct RawBufferLoadRequest {
+    pub kind: ExtResourceKind
+    pub dest: str
+    /// Pointer expression (`device T*`, `const device T*`, or `constant T*`).
+    pub ptr: str
+    /// Total buffer byte size expression (`ulong`).
+    pub byte_size: str
+    /// Byte offset (`RawBuffer`) or struct element index (`StructuredBuffer`).
+    pub index: str
+    /// Byte offset inside the struct element (required for `StructuredBuffer`).
+    pub element_offset: Option<str> = .None
+    /// Component mask in `1..=15`.
+    pub mask: u32 = 15u32
+    /// Declared DXIL power-of-two byte alignment (`>= elem_type.byte_size()`).
+    pub alignment: u32 = 4u32
+    /// Element type (`F32`, `I32`, `U32`, or `F16`).
+    pub elem_type: ScalarType
+}
+
+/// Input parameters for `dx.op.rawBufferStore` (140).
+@derive(Eq, Show)
+pub struct RawBufferStoreRequest {
+    pub kind: ExtResourceKind
+    /// Writable pointer expression (`device T*`).
+    pub ptr: str
+    /// Total buffer byte size expression (`ulong`).
+    pub byte_size: str
+    /// Byte offset (`RawBuffer`) or struct element index (`StructuredBuffer`).
+    pub index: str
+    /// Byte offset inside the struct element (required for `StructuredBuffer`).
+    pub element_offset: Option<str> = .None
+    /// Four scalar value expressions (only lanes set in `mask` are emitted).
+    pub values: Vec<str>
+    /// Component write mask in `1..=15`.
+    pub mask: u32 = 15u32
+    /// Declared DXIL power-of-two byte alignment (`>= elem_type.byte_size()`).
+    pub alignment: u32 = 4u32
+    /// Element type (`F32`, `I32`, `U32`, or `F16`).
+    pub elem_type: ScalarType
+}
+
+priv fn validate_raw_common(
+    kind: ExtResourceKind,
+    ptr: str,
+    byte_size: str,
+    index: str,
+    element_offset: Option<str>,
+    mask: u32,
+    alignment: u32,
+    elem_type: ScalarType,
+    what: str,
+) -> (u32, Option<u32>) fails { WaveError } {
+    require_expr(ptr, "$what ptr")?
+    require_expr(byte_size, "$what byte_size")?
+    require_expr(index, "$what index")?
+    if mask == 0u32 || mask > 15u32 {
+        fail .Invalid("$what mask $mask outside 1..=15")
+    }
+    let elem_bytes = elem_type.byte_size()?
+    if alignment == 0u32 || !is_pow2_u32(alignment) {
+        fail .Invalid("$what alignment $alignment must be a nonzero power of two")
+    }
+    if alignment < elem_bytes {
+        fail .Unsupported(
+            "$what alignment $alignment is smaller than ${elem_bytes}-byte element size",
+        )
+    }
+    let stride_opt: Option<u32> = match kind {
+        .RawBuffer => {
+            if element_offset is .Some(eo) && !eo.trim().is_empty() {
+                fail .Invalid("$what on RawBuffer must not specify element_offset")
+            }
+            .None
+        }
+        .StructuredBuffer { stride } => {
+            if stride < elem_bytes {
+                fail .Invalid("$what StructuredBuffer stride $stride < element size $elem_bytes")
+            }
+            let .Some(eo) = element_offset else {
+                fail .Invalid("$what on StructuredBuffer requires element_offset")
+            }
+            require_expr(eo, "$what element_offset")?
+            .Some(stride)
+        }
+        other => fail .Invalid("$what requires RawBuffer or StructuredBuffer, got ${std.text.show(other)}")
+    }
+    (elem_bytes, stride_opt)
+}
+
+priv fn decode_raw_lane(elem_type: ScalarType, raw_call: str) -> str fails { WaveError } {
+    match elem_type {
+        .U32 => raw_call.clone()
+        .I32 => "as_type<int>($raw_call)"
+        .F32 => "as_type<float>($raw_call)"
+        .F16 => "as_type<half>($raw_call)"
+        _ => fail .Invalid("unsupported raw buffer load type")
+    }
+}
+
+priv fn encode_raw_lane(elem_type: ScalarType, val: str) -> str fails { WaveError } {
+    match elem_type {
+        .U32 => "as_type<uint>($val)"
+        .I32 => "as_type<uint>(int($val))"
+        .F32 => "as_type<uint>(float($val))"
+        .F16 => "as_type<ushort>(half($val))"
+        _ => fail .Invalid("unsupported raw buffer store type")
+    }
+}
+
+/// Lower `dx.op.rawBufferLoad` (139) with alignment check, overflow-safe byte
+/// bounds check, lane mask `1..=15`, and element-type conversion (`f32`/`i32`/`u32`/`f16`).
+pub fn lower_raw_buffer_load(
+    req: RawBufferLoadRequest,
+    mut flags: StageInputFlags,
+) -> str fails { WaveError } {
+    require_expr(req.dest, "rawBufferLoad dest")?
+    let (elem_bytes, stride_opt) = validate_raw_common(
+        req.kind,
+        req.ptr,
+        req.byte_size,
+        req.index,
+        req.element_offset,
+        req.mask,
+        req.alignment,
+        req.elem_type,
+        "rawBufferLoad",
+    )?
+    let vec4 = req.elem_type.msl_vec4()?
+    let load_fn: str = if elem_bytes == 2u32 {
+        flags.needs_raw_buf_u16 = true
+        "pf_raw_load_u16"
+    } else {
+        flags.needs_raw_buf_u32 = true
+        "pf_raw_load_u32"
+    }
+    let align_mask = req.alignment - 1u32
+    let out = std.bytes.Bytes.new()
+    out.push_str("${req.dest} = $vec4(0);\n{\n")
+    out.push_str("  const auto pf_p = (${req.ptr});\n")
+    out.push_str("  ulong pf_sz = ulong(${req.byte_size});\n")
+    match stride_opt {
+        .None => {
+            out.push_str("  ulong pf_base = ulong(uint(${req.index}));\n")
+            out.push_str("  if (pf_p != nullptr && (pf_base & ${align_mask}ul) == 0ul) {\n")
+        }
+        .Some(stride) => {
+            let field = req.element_offset ?? "0u"
+            out.push_str("  ulong pf_field = ulong(uint($field));\n")
+            out.push_str("  ulong pf_base = ulong(uint(${req.index})) * ${stride}ul + pf_field;\n")
+            out.push_str("  if (pf_p != nullptr && (pf_base & ${align_mask}ul) == 0ul) {\n")
+        }
+    }
+    for j in 0u32..4u32 {
+        if (req.mask & (1u32 << j)) != 0u32 {
+            let lane_off = j * elem_bytes
+            let need = lane_off + elem_bytes
+            let call = "$load_fn(pf_p, pf_sz, pf_base + ${lane_off}ul)"
+            let typed = decode_raw_lane(req.elem_type, call)?
+            match stride_opt {
+                .None => out.push_str("    ${req.dest}[$j] = $typed;\n")
+                .Some(stride) => {
+                    out.push_str("    if (pf_field <= ${stride}ul && (${stride}ul - pf_field) >= ${need}ul) { ${req.dest}[$j] = $typed; }\n")
+                }
+            }
+        }
+    }
+    out.push_str("  }\n}")
+    bytes_to_str(move out)?
+}
+
+/// Lower `dx.op.rawBufferStore` (140) with alignment check, overflow-safe byte
+/// bounds check, write mask `1..=15`, and element-type conversion (`f32`/`i32`/`u32`/`f16`).
+pub fn lower_raw_buffer_store(
+    req: RawBufferStoreRequest,
+    mut flags: StageInputFlags,
+) -> str fails { WaveError } {
+    if req.values.len() != 4u64 {
+        fail .Invalid("rawBufferStore expects 4 value slots, got ${req.values.len()}")
+    }
+    let (elem_bytes, stride_opt) = validate_raw_common(
+        req.kind,
+        req.ptr,
+        req.byte_size,
+        req.index,
+        req.element_offset,
+        req.mask,
+        req.alignment,
+        req.elem_type,
+        "rawBufferStore",
+    )?
+    let store_fn: str = if elem_bytes == 2u32 {
+        flags.needs_raw_buf_u16 = true
+        "pf_raw_store_u16"
+    } else {
+        flags.needs_raw_buf_u32 = true
+        "pf_raw_store_u32"
+    }
+    let align_mask = req.alignment - 1u32
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    out.push_str("  auto pf_p = (${req.ptr});\n")
+    out.push_str("  ulong pf_sz = ulong(${req.byte_size});\n")
+    match stride_opt {
+        .None => {
+            out.push_str("  ulong pf_base = ulong(uint(${req.index}));\n")
+            out.push_str("  if (pf_p != nullptr && (pf_base & ${align_mask}ul) == 0ul) {\n")
+        }
+        .Some(stride) => {
+            let field = req.element_offset ?? "0u"
+            out.push_str("  ulong pf_field = ulong(uint($field));\n")
+            out.push_str("  ulong pf_base = ulong(uint(${req.index})) * ${stride}ul + pf_field;\n")
+            out.push_str("  if (pf_p != nullptr && (pf_base & ${align_mask}ul) == 0ul) {\n")
+        }
+    }
+    for j in 0u32..4u32 {
+        if (req.mask & (1u32 << j)) != 0u32 {
+            let v = req.values[j.to_u64()]
+            require_expr(v, "rawBufferStore values[$j]")?
+            let bits = encode_raw_lane(req.elem_type, v)?
+            let lane_off = j * elem_bytes
+            let need = lane_off + elem_bytes
+            let stmt = "$store_fn(pf_p, pf_sz, pf_base + ${lane_off}ul, $bits);"
+            match stride_opt {
+                .None => out.push_str("    $stmt\n")
+                .Some(stride) => {
+                    out.push_str("    if (pf_field <= ${stride}ul && (${stride}ul - pf_field) >= ${need}ul) { $stmt }\n")
+                }
+            }
+        }
+    }
+    out.push_str("  }\n}")
+    bytes_to_str(move out)?
+}
+
+// --- Legacy bufferLoad / bufferStore (68 / 69) ---
+
+/// Input parameters for `dx.op.bufferLoad` (68) across `TypedBuffer`,
+/// `RawBuffer`, and `StructuredBuffer`.
+@derive(Eq, Show)
+pub struct BufferLoadRequest {
+    pub kind: ExtResourceKind
+    pub dest: str
+    /// `texture_buffer` identifier (`TypedBuffer`) or buffer pointer (`RawBuffer`/`StructuredBuffer`).
+    pub resource: str
+    /// Total byte size expression (required for `RawBuffer` and `StructuredBuffer`).
+    pub byte_size: Option<str> = .None
+    pub index: str
+    pub element_offset: Option<str> = .None
+    /// Active lane mask in `1..=15` (ignored for `TypedBuffer`, which loads all 4 channels).
+    pub mask: u32 = 15u32
+    /// Element type (`F32`, `I32`, `U32`; `F16` also permitted for `TypedBuffer`).
+    pub elem_type: ScalarType
+}
+
+/// Input parameters for `dx.op.bufferStore` (69) across `TypedBuffer`,
+/// `RawBuffer`, and `StructuredBuffer`.
+@derive(Eq, Show)
+pub struct BufferStoreRequest {
+    pub kind: ExtResourceKind
+    pub resource: str
+    pub byte_size: Option<str> = .None
+    pub index: str
+    pub element_offset: Option<str> = .None
+    pub values: Vec<str>
+    /// Write mask in `1..=15` (must be `15` for `TypedBuffer`).
+    pub write_mask: u32 = 15u32
+    pub elem_type: ScalarType
+    /// Emit `resource.fence();` after `TypedBuffer` write (`access::read_write`).
+    pub emit_fence: bool = false
+}
+
+priv fn check_typed_buffer_elem(component: u32, elem_type: ScalarType) -> str fails { WaveError } {
+    let elem = component_msl_type(component)?
+    let expected: ScalarType = if elem == "int" {
+        .I32
+    } else if elem == "uint" {
+        .U32
+    } else if elem == "half" {
+        .F16
+    } else {
+        .F32
+    }
+    if elem_type != expected {
+        fail .Invalid(
+            "typed buffer element type ${std.text.show(elem_type)} disagrees with component $component ($elem)",
+        )
+    }
+    elem
+}
+
+/// Lower `dx.op.bufferLoad` (68) for `TypedBuffer`, `RawBuffer`, or `StructuredBuffer`.
+pub fn lower_buffer_load(
+    req: BufferLoadRequest,
+    mut flags: StageInputFlags,
+) -> str fails { WaveError } {
+    require_expr(req.dest, "bufferLoad dest")?
+    require_expr(req.resource, "bufferLoad resource")?
+    require_expr(req.index, "bufferLoad index")?
+    match req.kind {
+        .TypedBuffer { component } => {
+            if req.element_offset is .Some(eo) && !eo.trim().is_empty() {
+                fail .Invalid("typed bufferLoad must not specify element_offset")
+            }
+            let _ = check_typed_buffer_elem(component, req.elem_type)?
+            flags.needs_tbuf_helpers = true
+            "${req.dest} = pf_tbuf_load(${req.resource}, uint(${req.index}));"
+        }
+        .RawBuffer | .StructuredBuffer { .. } => {
+            if req.elem_type == .F16 {
+                fail .Unsupported("16-bit bufferLoad requires rawBufferLoad (dx.op 139)")
+            }
+            let .Some(sz) = req.byte_size else {
+                fail .Invalid("raw/structured bufferLoad requires byte_size")
+            }
+            lower_raw_buffer_load(
+                RawBufferLoadRequest {
+                    kind: req.kind
+                    dest: req.dest.clone()
+                    ptr: req.resource.clone()
+                    byte_size: sz.clone()
+                    index: req.index.clone()
+                    element_offset: req.element_offset.clone()
+                    mask: req.mask
+                    alignment: 4u32
+                    elem_type: req.elem_type
+                },
+                mut flags,
+            )?
+        }
+        other => fail .Invalid("bufferLoad requires a buffer kind, got ${std.text.show(other)}")
+    }
+}
+
+/// Lower `dx.op.bufferStore` (69) for `TypedBuffer`, `RawBuffer`, or `StructuredBuffer`.
+pub fn lower_buffer_store(
+    req: BufferStoreRequest,
+    mut flags: StageInputFlags,
+) -> str fails { WaveError } {
+    require_expr(req.resource, "bufferStore resource")?
+    require_expr(req.index, "bufferStore index")?
+    match req.kind {
+        .TypedBuffer { component } => {
+            if req.element_offset is .Some(eo) && !eo.trim().is_empty() {
+                fail .Invalid("typed bufferStore must not specify element_offset")
+            }
+            if req.write_mask != 15u32 {
+                fail .Invalid("typed bufferStore requires full write mask 15, got ${req.write_mask}")
+            }
+            if req.values.len() != 4u64 {
+                fail .Invalid("typed bufferStore expects 4 value components, got ${req.values.len()}")
+            }
+            for k in 0u64..4u64 {
+                require_expr(req.values[k], "bufferStore values[$k]")?
+            }
+            let elem = check_typed_buffer_elem(component, req.elem_type)?
+            flags.needs_tbuf_helpers = true
+            let call = "pf_tbuf_store(${req.resource}, uint(${req.index}), ${elem}4(${join_comma(req.values)}));"
+            if req.emit_fence {
+                "$call ${req.resource}.fence();"
+            } else {
+                call
+            }
+        }
+        .RawBuffer | .StructuredBuffer { .. } => {
+            if req.elem_type == .F16 {
+                fail .Unsupported("16-bit bufferStore requires rawBufferStore (dx.op 140)")
+            }
+            let .Some(sz) = req.byte_size else {
+                fail .Invalid("raw/structured bufferStore requires byte_size")
+            }
+            lower_raw_buffer_store(
+                RawBufferStoreRequest {
+                    kind: req.kind
+                    ptr: req.resource.clone()
+                    byte_size: sz.clone()
+                    index: req.index.clone()
+                    element_offset: req.element_offset.clone()
+                    values: req.values.clone()
+                    mask: req.write_mask
+                    alignment: 4u32
+                    elem_type: req.elem_type
+                },
+                mut flags,
+            )?
+        }
+        other => fail .Invalid("bufferStore requires a buffer kind, got ${std.text.show(other)}")
+    }
+}
+
+/// Lower `dx.op.getDimensions` (72) for buffer resource kinds (`TypedBuffer`,
+/// `RawBuffer`, `StructuredBuffer`), returning `uint4(count, 0u, 0u, 0u)`.
+pub fn lower_buffer_dimensions(
+    kind: ExtResourceKind,
+    resource: str,
+    byte_size: Option<str>,
+    mut flags: StageInputFlags,
+) -> str fails { WaveError } {
+    require_expr(resource, "buffer resource")?
+    match kind {
+        .TypedBuffer { .. } => {
+            flags.needs_tbuf_helpers = true
+            "uint4(pf_tbuf_width($resource), 0u, 0u, 0u)"
+        }
+        .RawBuffer => {
+            let .Some(sz) = byte_size else {
+                fail .Invalid("RawBuffer getDimensions requires byte_size")
+            }
+            require_expr(sz, "byte_size")?
+            "uint4(($resource) != nullptr ? uint($sz) : 0u, 0u, 0u, 0u)"
+        }
+        .StructuredBuffer { stride } => {
+            if stride == 0u32 {
+                fail .Invalid("StructuredBuffer stride must be nonzero")
+            }
+            let .Some(sz) = byte_size else {
+                fail .Invalid("StructuredBuffer getDimensions requires byte_size")
+            }
+            require_expr(sz, "byte_size")?
+            "uint4(($resource) != nullptr ? uint(ulong($sz) / ${stride}ul) : 0u, 0u, 0u, 0u)"
+        }
+        other => fail .Invalid("expected buffer resource kind, got ${std.text.show(other)}")
+    }
+}
+
+// --- 32-bit device & threadgroup atomics (78 / 79) ---
+
+/// Metal address space for 32-bit atomic operations.
+@derive(Copy, Eq, Hash, Show)
+pub enum AtomicSpace {
+    Device
+    Threadgroup
+}
+
+/// Return the MSL address-space qualifier token (`device` or `threadgroup`).
+pub fn AtomicSpace.msl_name(s: AtomicSpace) -> str {
+    match s {
+        .Device => "device"
+        .Threadgroup => "threadgroup"
+    }
+}
+
+/// Input parameters for `dx.op.atomicBinOp` (78) on a `device atomic_uint*` or
+/// `threadgroup atomic_uint*` buffer with overflow-safe byte-bounds checking.
+@derive(Eq, Show)
+pub struct AtomicBinOpRequest {
+    pub space: AtomicSpace
+    pub op: dxil_parse.AtomicOp
+    /// Base pointer (`device atomic_uint*` or `threadgroup atomic_uint*`).
+    pub base: str
+    /// Optional total buffer byte size (`None` omits the bounds guard and indexes directly).
+    pub byte_size: Option<str> = .None
+    /// Byte offset from `base` (must be 4-byte aligned at runtime).
+    pub byte_offset: str
+    /// Right-hand operand (`uint` bits).
+    pub value: str
+    /// Optional destination `uint` expression receiving the pre-operation word.
+    pub dest: Option<str> = .None
+}
+
+/// Input parameters for `dx.op.atomicCompareExchange` (79).
+@derive(Eq, Show)
+pub struct AtomicCmpXchgRequest {
+    pub space: AtomicSpace
+    /// Base pointer (`device atomic_uint*` or `threadgroup atomic_uint*`).
+    pub base: str
+    /// Optional total buffer byte size.
+    pub byte_size: Option<str> = .None
+    /// Byte offset from `base` (must be 4-byte aligned at runtime).
+    pub byte_offset: str
+    pub compare_value: str
+    pub new_value: str
+    /// Optional destination `uint` expression receiving the original word.
+    pub dest: Option<str> = .None
+}
+
+priv fn atomic_cell_call(
+    op: dxil_parse.AtomicOp,
+    cell: str,
+    val: str,
+    mut flags: StageInputFlags,
+) -> str fails { WaveError } {
+    match op {
+        .Add => "atomic_fetch_add_explicit($cell, uint($val), memory_order_relaxed)"
+        .And => "atomic_fetch_and_explicit($cell, uint($val), memory_order_relaxed)"
+        .Or => "atomic_fetch_or_explicit($cell, uint($val), memory_order_relaxed)"
+        .Xor => "atomic_fetch_xor_explicit($cell, uint($val), memory_order_relaxed)"
+        .UMin => "atomic_fetch_min_explicit($cell, uint($val), memory_order_relaxed)"
+        .UMax => "atomic_fetch_max_explicit($cell, uint($val), memory_order_relaxed)"
+        .Exchange => "atomic_exchange_explicit($cell, uint($val), memory_order_relaxed)"
+        .Min => {
+            flags.needs_atomic_minmax_helper = true
+            "pf_atomic_imin($cell, uint($val))"
+        }
+        .Max => {
+            flags.needs_atomic_minmax_helper = true
+            "pf_atomic_imax($cell, uint($val))"
+        }
+        .CompareExchange => fail .Invalid("use lower_atomic_compare_exchange for CompareExchange")
+    }
+}
+
+/// Lower `dx.op.atomicBinOp` (78) (`Add`/`And`/`Or`/`Xor`/`IMin`/`IMax`/`UMin`/`UMax`/`Exchange`)
+/// with `memory_order_relaxed` for `device` or `threadgroup` `atomic_uint*`.
+pub fn lower_atomic_binop(
+    req: AtomicBinOpRequest,
+    mut flags: StageInputFlags,
+) -> str fails { WaveError } {
+    require_expr(req.base, "atomicBinOp base")?
+    require_expr(req.byte_offset, "atomicBinOp byte_offset")?
+    require_expr(req.value, "atomicBinOp value")?
+    if req.dest is .Some(d) {
+        require_expr(d, "atomicBinOp dest")?
+    }
+    let qual = req.space.msl_name()
+    let call = atomic_cell_call(req.op, "pf_cell", "pf_val", mut flags)?
+    let out = std.bytes.Bytes.new()
+    if req.dest is .Some(d) {
+        out.push_str("$d = 0u;\n")
+    }
+    out.push_str("{\n")
+    out.push_str("  $qual atomic_uint* pf_base_ptr = (${req.base});\n")
+    out.push_str("  ulong pf_off = ulong(${req.byte_offset});\n")
+    out.push_str("  uint pf_val = uint(${req.value});\n")
+    match req.byte_size {
+        .Some(sz) => {
+            require_expr(sz, "atomicBinOp byte_size")?
+            flags.needs_atomic_bounds_helper = true
+            out.push_str("  if (pf_base_ptr != nullptr && pf_atomic_in_bounds(ulong($sz), pf_off)) {\n")
+        }
+        .None => {
+            out.push_str("  if (pf_base_ptr != nullptr && (pf_off & 3ul) == 0ul) {\n")
+        }
+    }
+    out.push_str("    $qual atomic_uint* pf_cell = pf_base_ptr + (pf_off >> 2);\n")
+    match req.dest {
+        .Some(d) => out.push_str("    $d = $call;\n")
+        .None => out.push_str("    (void)$call;\n")
+    }
+    out.push_str("  }\n}")
+    bytes_to_str(move out)?
+}
+
+/// Lower `dx.op.atomicCompareExchange` (79) using a strong CAS retry loop over
+/// `atomic_compare_exchange_weak_explicit(..., memory_order_relaxed, memory_order_relaxed)`.
+pub fn lower_atomic_compare_exchange(
+    req: AtomicCmpXchgRequest,
+    mut flags: StageInputFlags,
+) -> str fails { WaveError } {
+    require_expr(req.base, "atomicCompareExchange base")?
+    require_expr(req.byte_offset, "atomicCompareExchange byte_offset")?
+    require_expr(req.compare_value, "atomicCompareExchange compare_value")?
+    require_expr(req.new_value, "atomicCompareExchange new_value")?
+    if req.dest is .Some(d) {
+        require_expr(d, "atomicCompareExchange dest")?
+    }
+    flags.needs_atomic_cmpxchg_helper = true
+    let qual = req.space.msl_name()
+    let out = std.bytes.Bytes.new()
+    if req.dest is .Some(d) {
+        out.push_str("$d = 0u;\n")
+    }
+    out.push_str("{\n")
+    out.push_str("  $qual atomic_uint* pf_base_ptr = (${req.base});\n")
+    out.push_str("  ulong pf_off = ulong(${req.byte_offset});\n")
+    match req.byte_size {
+        .Some(sz) => {
+            require_expr(sz, "atomicCompareExchange byte_size")?
+            flags.needs_atomic_bounds_helper = true
+            out.push_str("  if (pf_base_ptr != nullptr && pf_atomic_in_bounds(ulong($sz), pf_off)) {\n")
+        }
+        .None => {
+            out.push_str("  if (pf_base_ptr != nullptr && (pf_off & 3ul) == 0ul) {\n")
+        }
+    }
+    out.push_str("    $qual atomic_uint* pf_cell = pf_base_ptr + (pf_off >> 2);\n")
+    let call = "pf_atomic_cmpxchg(pf_cell, uint(${req.compare_value}), uint(${req.new_value}))"
+    match req.dest {
+        .Some(d) => out.push_str("    $d = $call;\n")
+        .None => out.push_str("    (void)$call;\n")
+    }
+    out.push_str("  }\n}")
+    bytes_to_str(move out)?
+}
+
+// --- SM 6.6 dynamic-index handle descriptors (216 / 217 / 218) ---
+
+/// Input for `dx.op.createHandleFromBinding` (217).
+@derive(Eq, Show)
+pub struct BindingHandleRequest {
+    pub class: dxbc_core.DescriptorRangeType
+    pub space: u32
+    /// Inclusive lower logical register in `dx.types.ResBind`.
+    pub lower_reg: u32
+    /// Inclusive upper logical register (`u32.MAX` encodes an unbounded range).
+    pub upper_reg: u32
+    /// Byte offset of the `PFTable<T>*` pointer in the top-level argument buffer (`root`).
+    pub table_offset_bytes: u32
+    /// Base 24-byte slot index of `lower_reg` inside that descriptor table.
+    pub table_base_index: u32
+    /// Dynamic or constant logical register selector expression (`uint`).
+    pub index_expr: str
+    /// `true` when DXIL marks the access `NonUniformResourceIndex`.
+    pub non_uniform: bool = false
+}
+
+/// Resolved bounds-checked descriptor-table selection produced by
+/// `lower_create_handle_from_binding`.
+@derive(Eq, Show)
+pub struct HandleBindingDesc {
+    pub class: dxbc_core.DescriptorRangeType
+    pub space: u32
+    pub lower_reg: u32
+    /// Inclusive upper bound, or `.None` for an unbounded range.
+    pub upper_reg: Option<u32>
+    /// Number of descriptors in the range, or `.None` when unbounded.
+    pub count: Option<u64>
+    pub table_word_offset: u32
+    pub table_base_index: u32
+    pub non_uniform: bool
+    /// Overflow-safe MSL boolean expression verifying `index_expr` lies inside `[lower_reg, upper_reg]`.
+    pub in_bounds_expr: str
+    /// 64-bit rebased slot subscript (`table_base_index + ulong(index - lower_reg)`),
+    /// matching `dxil_emit`'s `table_expr` convention.
+    pub slot_offset_expr: str
+}
+
+/// Format the MSL lvalue referencing the selected 24-byte `PFTable<slot_type>` slot,
+/// matching `dxil_emit/lib.blood`.
+pub fn HandleBindingDesc.table_slot_expr(h: HandleBindingDesc, slot_type: str) -> str fails { WaveError } {
+    require_expr(slot_type, "slot_type")?
+    "reinterpret_cast<constant PFTable<$slot_type>*>(root + ${h.table_word_offset})->slots[${h.slot_offset_expr}]"
+}
+
+/// Decoded `dx.types.ResourceProperties` combined with a `HandleBindingDesc`
+/// produced by `lower_annotate_handle` (216).
+@derive(Eq, Show)
+pub struct AnnotatedHandle {
+    pub binding: HandleBindingDesc
+    pub kind: Option<ExtResourceKind>
+    /// Present for `CBuffer` annotations (byte size in `detail`).
+    pub cbuffer_bytes: Option<u32>
+    pub is_sampler: bool
+    pub comparison_sampler: bool
+    pub is_uav: bool
+    pub globally_coherent: bool
+    pub raster_ordered: bool
+    pub has_counter: bool
+}
+
+/// Lower `dx.op.createHandleFromBinding` (217) into an overflow-safe
+/// `HandleBindingDesc` matching `dxil_emit`'s `PFTable<T>` ABI.
+pub fn lower_create_handle_from_binding(req: BindingHandleRequest) -> HandleBindingDesc fails { WaveError } {
+    require_expr(req.index_expr, "createHandleFromBinding index_expr")?
+    if req.lower_reg > req.upper_reg {
+        fail .Invalid("binding range lower_reg ${req.lower_reg} > upper_reg ${req.upper_reg}")
+    }
+    if (req.table_offset_bytes % 4u32) != 0u32 {
+        fail .Invalid("unaligned descriptor table offset ${req.table_offset_bytes}")
+    }
+    let idx = "uint(${req.index_expr})"
+    let unbounded = req.upper_reg == std.u32.MAX
+    let (upper_opt, count_opt, in_bounds): (Option<u32>, Option<u64>, str) = if unbounded {
+        let guard: str = if req.lower_reg == 0u32 {
+            "true"
+        } else {
+            "($idx >= ${req.lower_reg}u)"
+        }
+        (.None, .None, guard)
+    } else {
+        let span = (req.upper_reg - req.lower_reg).to_u64() + 1u64
+        let guard: str = if req.lower_reg == 0u32 {
+            "($idx <= ${req.upper_reg}u)"
+        } else {
+            "($idx >= ${req.lower_reg}u && ($idx - ${req.lower_reg}u) <= ${req.upper_reg - req.lower_reg}u)"
+        }
+        (.Some(req.upper_reg), .Some(span), guard)
+    }
+    let rebased: str = if req.lower_reg == 0u32 {
+        "ulong($idx)"
+    } else {
+        "ulong($idx - ${req.lower_reg}u)"
+    }
+    let slot_offset = "${req.table_base_index}ul + $rebased"
+    HandleBindingDesc {
+        class: req.class
+        space: req.space
+        lower_reg: req.lower_reg
+        upper_reg: upper_opt
+        count: count_opt
+        table_word_offset: req.table_offset_bytes / 4u32
+        table_base_index: req.table_base_index
+        non_uniform: req.non_uniform
+        in_bounds_expr: in_bounds
+        slot_offset_expr: slot_offset
+    }
+}
+
+priv const PROP_UAV_BIT: u32 = 1u32 << 12
+priv const PROP_ROV_BIT: u32 = 1u32 << 13
+priv const PROP_COHERENT_BIT: u32 = 1u32 << 14
+priv const PROP_COUNTER_OR_CMP_BIT: u32 = 1u32 << 15
+priv const PROP_REORDER_COHERENT_BIT: u32 = 1u32 << 16
+
+/// Decode and validate `dx.op.annotateHandle` (216) `dx.types.ResourceProperties`
+/// `(basic, detail)` against `binding`.
+pub fn lower_annotate_handle(
+    binding: HandleBindingDesc,
+    basic: u32,
+    detail: u32,
+) -> AnnotatedHandle fails { WaveError } {
+    if (basic & (~0x1FFFFu32)) != 0u32 {
+        fail .Invalid("annotateHandle has reserved ResourceProperties bits ${fmt_hex_u32(basic)}")
+    }
+    if (basic & PROP_REORDER_COHERENT_BIT) != 0u32 {
+        fail .Unsupported("reorder-coherent annotateHandle is not supported")
+    }
+    let shape = basic & 0xFFu32
+    let is_uav = (basic & PROP_UAV_BIT) != 0u32
+    let rov = (basic & PROP_ROV_BIT) != 0u32
+    let coherent = (basic & PROP_COHERENT_BIT) != 0u32
+    let bit15 = (basic & PROP_COUNTER_OR_CMP_BIT) != 0u32
+
+    if shape == 14u32 {
+        if binding.class != .Sampler {
+            fail .Invalid("sampler annotation disagrees with ${std.text.show(binding.class)} binding")
+        }
+        if is_uav || rov || coherent || detail != 0u32 || (basic & 0xF00u32) != 0u32 {
+            fail .Invalid("malformed sampler ResourceProperties (${fmt_hex_u32(basic)}, ${fmt_hex_u32(detail)})")
+        }
+        return AnnotatedHandle {
+            binding: binding.clone()
+            kind: .None
+            cbuffer_bytes: .None
+            is_sampler: true
+            comparison_sampler: bit15
+            is_uav: false
+            globally_coherent: false
+            raster_ordered: false
+            has_counter: false
+        }
+    }
+    if shape == 13u32 {
+        if binding.class != .Cbv {
+            fail .Invalid("cbuffer annotation disagrees with ${std.text.show(binding.class)} binding")
+        }
+        if basic != 13u32 || detail == 0u32 || detail > 65536u32 {
+            fail .Invalid("malformed cbuffer ResourceProperties (${fmt_hex_u32(basic)}, ${fmt_hex_u32(detail)})")
+        }
+        return AnnotatedHandle {
+            binding: binding.clone()
+            kind: .None
+            cbuffer_bytes: .Some(detail)
+            is_sampler: false
+            comparison_sampler: false
+            is_uav: false
+            globally_coherent: false
+            raster_ordered: false
+            has_counter: false
+        }
+    }
+    let expected_class: dxbc_core.DescriptorRangeType = if is_uav { .Uav } else { .Srv }
+    if binding.class != expected_class {
+        fail .Invalid(
+            "annotateHandle class ${std.text.show(expected_class)} disagrees with ${std.text.show(binding.class)} binding",
+        )
+    }
+    if !is_uav && (rov || coherent || bit15) {
+        fail .Invalid("UAV-only ResourceProperties flags set on SRV annotation ${fmt_hex_u32(basic)}")
+    }
+    if rov {
+        fail .Unsupported("raster-ordered view (ROV) annotation is not supported")
+    }
+    let kind_detail: u32 = if shape == 11u32 {
+        if detail != 0u32 {
+            fail .Invalid("raw buffer annotation expects detail == 0, got $detail")
+        }
+        0u32
+    } else if shape == 12u32 {
+        if detail == 0u32 {
+            fail .Invalid("structured buffer annotation expects nonzero stride")
+        }
+        detail
+    } else if shape >= 1u32 && shape <= 10u32 {
+        let comp = detail & 0xFFu32
+        let count = (detail >> 8) & 0xFFu32
+        let hi = detail >> 16
+        let _ = component_msl_type(comp)?
+        if count < 1u32 || count > 4u32 {
+            fail .Invalid("typed resource component count $count outside 1..=4")
+        }
+        if shape == 3u32 || shape == 8u32 {
+            if is_uav {
+                fail .Invalid("multisampled texture cannot be annotated as UAV")
+            }
+            if hi != 0u32 && (!is_pow2_u32(hi) || hi > 16u32) {
+                fail .Invalid("multisampled texture sample count $hi invalid")
+            }
+        } else if hi != 0u32 {
+            fail .Invalid("unexpected upper ResourceProperties detail bits ${fmt_hex_u32(detail)}")
+        }
+        comp
+    } else {
+        fail .Unsupported("unsupported ResourceProperties shape $shape")
+    }
+    let kind = ExtResourceKind.from_dxil_code(shape, kind_detail)?
+    if is_uav && (shape == 5u32 || shape == 9u32) {
+        fail .Invalid("cube texture cannot be annotated as UAV")
+    }
+    if bit15 && !(kind is .StructuredBuffer { .. }) {
+        fail .Invalid("UAV counter flag requires StructuredBuffer")
+    }
+    AnnotatedHandle {
+        binding: binding.clone()
+        kind: .Some(kind)
+        cbuffer_bytes: .None
+        is_sampler: false
+        comparison_sampler: false
+        is_uav
+        globally_coherent: coherent
+        raster_ordered: false
+        has_counter: bit15
+    }
+}
+
+/// Input for `dx.op.createHandleFromHeap` (218).
+@derive(Eq, Show)
+pub struct HeapHandleRequest {
+    pub index_expr: str
+    pub is_sampler: bool = false
+    pub non_uniform: bool = false
+}
+
+/// Lower `dx.op.createHandleFromHeap` (218). Always fails honestly with
+/// `WaveError.Unsupported` when no bindless descriptor heap table is wired.
+pub fn lower_create_handle_from_heap(_req: HeapHandleRequest) -> HandleBindingDesc fails { WaveError } {
+    fail .Unsupported(
+        "createHandleFromHeap (dx.op $OP_CREATE_HANDLE_FROM_HEAP) is not lowered without a bindless descriptor heap table",
+    )
+}

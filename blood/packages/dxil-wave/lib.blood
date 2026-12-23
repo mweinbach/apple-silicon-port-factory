@@ -1,0 +1,566 @@
+namespace dxil_wave
+
+// Shared error type, canonical DXIL opcode/component constants (Microsoft
+// DXIL.rst), scalar and extended resource kinds (covering multisampled 2D
+// views not yet present in `dxil_parse.ResourceKind`), on-demand MSL 4.0
+// preamble/stage-input flag tracking, and deterministic formatting helpers.
+//
+// Strictly pure (`caps: []`), zero FFI, 100% game-agnostic.
+
+// --- Apple Silicon simdgroup geometry ---
+
+/// Hardware simdgroup (wave) width on Apple Silicon GPUs.
+pub const APPLE_SIMDGROUP_WIDTH: u32 = 32
+
+/// Minimum valid DXIL `WaveSize` attribute value (power of two in `4..=128`).
+pub const DXIL_MIN_WAVE_SIZE: u32 = 4
+
+/// Maximum valid DXIL `WaveSize` attribute value (power of two in `4..=128`).
+pub const DXIL_MAX_WAVE_SIZE: u32 = 128
+
+// --- Canonical DXIL.rst opcode numbers ---
+//
+// Note: per Microsoft `DXIL.rst` (and `dxil_parse.verify_ops` / `dxil_emit.texture`),
+// `SampleGrad` is 63, `SampleCmp` is 64, `SampleCmpLevelZero` is 65, and
+// `TextureLoad` is 66.
+
+pub const OP_SAMPLE: u32 = 60
+pub const OP_SAMPLE_BIAS: u32 = 61
+pub const OP_SAMPLE_LEVEL: u32 = 62
+pub const OP_SAMPLE_GRAD: u32 = 63
+pub const OP_SAMPLE_CMP: u32 = 64
+pub const OP_SAMPLE_CMP_LEVEL_ZERO: u32 = 65
+pub const OP_TEXTURE_LOAD: u32 = 66
+pub const OP_TEXTURE_STORE: u32 = 67
+pub const OP_BUFFER_LOAD: u32 = 68
+pub const OP_BUFFER_STORE: u32 = 69
+pub const OP_CHECK_ACCESS_FULLY_MAPPED: u32 = 71
+pub const OP_GET_DIMENSIONS: u32 = 72
+pub const OP_TEXTURE_GATHER: u32 = 73
+pub const OP_TEXTURE_GATHER_CMP: u32 = 74
+pub const OP_ATOMIC_BIN_OP: u32 = 78
+pub const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 79
+pub const OP_CALCULATE_LOD: u32 = 81
+
+pub const OP_WAVE_IS_FIRST_LANE: u32 = 110
+pub const OP_WAVE_GET_LANE_INDEX: u32 = 111
+pub const OP_WAVE_GET_LANE_COUNT: u32 = 112
+pub const OP_WAVE_ANY_TRUE: u32 = 113
+pub const OP_WAVE_ALL_TRUE: u32 = 114
+pub const OP_WAVE_ACTIVE_ALL_EQUAL: u32 = 115
+pub const OP_WAVE_ACTIVE_BALLOT: u32 = 116
+pub const OP_WAVE_READ_LANE_AT: u32 = 117
+pub const OP_WAVE_READ_LANE_FIRST: u32 = 118
+pub const OP_WAVE_ACTIVE_OP: u32 = 119
+pub const OP_WAVE_ACTIVE_BIT: u32 = 120
+pub const OP_WAVE_PREFIX_OP: u32 = 121
+pub const OP_QUAD_READ_LANE_AT: u32 = 122
+pub const OP_QUAD_OP: u32 = 123
+pub const OP_WAVE_ALL_BIT_COUNT: u32 = 135
+pub const OP_WAVE_PREFIX_BIT_COUNT: u32 = 136
+
+pub const OP_RAW_BUFFER_LOAD: u32 = 139
+pub const OP_RAW_BUFFER_STORE: u32 = 140
+
+pub const OP_WAVE_MATCH: u32 = 165
+pub const OP_WAVE_MULTI_PREFIX_OP: u32 = 166
+pub const OP_WAVE_MULTI_PREFIX_BIT_COUNT: u32 = 167
+
+pub const OP_ANNOTATE_HANDLE: u32 = 216
+pub const OP_CREATE_HANDLE_FROM_BINDING: u32 = 217
+pub const OP_CREATE_HANDLE_FROM_HEAP: u32 = 218
+pub const OP_IS_HELPER_LANE: u32 = 221
+pub const OP_QUAD_VOTE: u32 = 222
+
+// --- DXIL::ComponentType constants ---
+
+pub const COMP_I32: u32 = 4
+pub const COMP_U32: u32 = 5
+pub const COMP_F16: u32 = 8
+pub const COMP_F32: u32 = 9
+pub const COMP_SNORM_F16: u32 = 11
+pub const COMP_UNORM_F16: u32 = 12
+pub const COMP_SNORM_F32: u32 = 13
+pub const COMP_UNORM_F32: u32 = 14
+
+// --- Canonical MSL stage-input parameter identifiers ---
+
+pub const MSL_LANE_INDEX_PARAM: str = "pf_lane_idx"
+pub const MSL_LANE_COUNT_PARAM: str = "pf_lane_cnt"
+
+// --- Typed error ---
+
+/// Recoverable error returned by `dxil_wave`, matching the `Invalid` vs
+/// `Unsupported` distinction of `dxil_parse.DxilParseError`,
+/// `dxil_bind.BindError`, and `dxil_emit.EmitError`.
+@derive(Eq)
+pub enum WaveError {
+    Invalid(str)
+    Unsupported(str)
+}
+
+/// Return `true` iff `e` is `WaveError.Unsupported`.
+pub fn WaveError.is_unsupported(e: WaveError) -> bool {
+    e is .Unsupported(_)
+}
+
+/// Return `true` iff `e` is `WaveError.Invalid`.
+pub fn WaveError.is_invalid(e: WaveError) -> bool {
+    e is .Invalid(_)
+}
+
+/// Return the diagnostic message stored in `e`.
+pub fn WaveError.message(e: WaveError) -> str {
+    match e {
+        .Invalid(s) => s.clone()
+        .Unsupported(s) => s.clone()
+    }
+}
+
+/// Format `e` for human-readable diagnostics.
+pub fn WaveError.to_string(e: WaveError) -> str {
+    match e {
+        .Invalid(s) => "invalid DXIL wave/ext lowering request: $s"
+        .Unsupported(s) => "unsupported DXIL wave/ext lowering: $s"
+    }
+}
+
+impl std.Show for WaveError {
+    fn show(x: WaveError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+// --- Scalar & result value types ---
+
+/// Scalar operand type for wave/quad and buffer lowering.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ScalarType {
+    Bool
+    I32
+    U32
+    F16
+    F32
+    F64
+}
+
+/// Decoding options for converting `dxil_parse.Scalar` to `ScalarType`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScalarDecodeOpts {
+    /// Map typeless DXIL `U32` to `I32` when `true`, `U32` otherwise.
+    pub signed_int: bool = false
+    /// Map `MinFloat` to `F16` when `true`, `F32` otherwise.
+    pub native_half: bool = false
+}
+
+/// Convert a `dxil_parse.Scalar` into `ScalarType`.
+pub fn ScalarType.from_dxil(
+    s: dxil_parse.Scalar,
+    opts: ScalarDecodeOpts,
+) -> ScalarType fails { WaveError } {
+    match s {
+        .Bool => .Bool
+        .U32 => if opts.signed_int { .I32 } else { .U32 }
+        .F32 => .F32
+        .F64 => .F64
+        .MinFloat => if opts.native_half { .F16 } else { .F32 }
+        .U8 => fail .Unsupported("8-bit scalar operand is not supported")
+        .U64 => fail .Unsupported("64-bit integer scalar operand is not supported")
+    }
+}
+
+/// Return the MSL 4.0 scalar type keyword, or fail `.Unsupported` for `F64`.
+pub fn ScalarType.msl_name(t: ScalarType) -> str fails { WaveError } {
+    match t {
+        .Bool => "bool"
+        .I32 => "int"
+        .U32 => "uint"
+        .F16 => "half"
+        .F32 => "float"
+        .F64 => fail .Unsupported("64-bit float (f64) is not supported in MSL 4.0")
+    }
+}
+
+/// Return the MSL 4.0 zero literal for `t`.
+pub fn ScalarType.msl_zero(t: ScalarType) -> str fails { WaveError } {
+    match t {
+        .Bool => "false"
+        .I32 => "0"
+        .U32 => "0u"
+        .F16 => "half(0.0h)"
+        .F32 => "0.0f"
+        .F64 => fail .Unsupported("64-bit float (f64) is not supported in MSL 4.0")
+    }
+}
+
+/// Return the byte size of `t` for buffer accesses.
+pub fn ScalarType.byte_size(t: ScalarType) -> u32 fails { WaveError } {
+    match t {
+        .F16 => 2u32
+        .I32 | .U32 | .F32 => 4u32
+        .Bool => fail .Invalid("bool scalar has no raw buffer element representation")
+        .F64 => fail .Unsupported("64-bit float (f64) raw buffer access is not supported in MSL 4.0")
+    }
+}
+
+/// Return the MSL 4.0 4-component vector type name for `t`.
+pub fn ScalarType.msl_vec4(t: ScalarType) -> str fails { WaveError } {
+    match t {
+        .I32 => "int4"
+        .U32 => "uint4"
+        .F16 => "half4"
+        .F32 => "float4"
+        .Bool => fail .Invalid("bool4 is not a valid buffer/texture vector return type")
+        .F64 => fail .Unsupported("64-bit float (f64) vector is not supported in MSL 4.0")
+    }
+}
+
+/// MSL result type produced by a lowered wave/quad expression.
+@derive(Copy, Eq, Hash, Show)
+pub enum WaveValueType {
+    Scalar(ScalarType)
+    Uint4
+}
+
+/// Return the MSL 4.0 type string for `t`.
+pub fn WaveValueType.msl_name(t: WaveValueType) -> str fails { WaveError } {
+    match t {
+        .Scalar(s) => s.msl_name()?
+        .Uint4 => "uint4"
+    }
+}
+
+/// Return the MSL 4.0 zero initializer for `t`.
+pub fn WaveValueType.msl_zero(t: WaveValueType) -> str fails { WaveError } {
+    match t {
+        .Scalar(s) => s.msl_zero()?
+        .Uint4 => "uint4(0u)"
+    }
+}
+
+// --- Extended resource kind ---
+
+/// DXIL resource shape covering all texture kinds (including multisampled 2D
+/// views not yet declared on `dxil_parse.ResourceKind`) and buffer kinds.
+@derive(Copy, Eq, Hash, Show)
+pub enum ExtResourceKind {
+    Texture1d { component: u32 }
+    Texture2d { component: u32 }
+    Texture2dMs { component: u32 }
+    Texture3d { component: u32 }
+    TextureCube { component: u32 }
+    Texture1dArray { component: u32 }
+    Texture2dArray { component: u32 }
+    Texture2dMsArray { component: u32 }
+    TextureCubeArray { component: u32 }
+    TypedBuffer { component: u32 }
+    RawBuffer
+    StructuredBuffer { stride: u32 }
+}
+
+/// Convert a `dxil_parse.ResourceKind` into `ExtResourceKind`.
+pub fn ExtResourceKind.from_dxil_parse(k: dxil_parse.ResourceKind) -> ExtResourceKind fails { WaveError } {
+    match k {
+        .Texture1d { component } => .Texture1d { component }
+        .Texture2d { component } => .Texture2d { component }
+        .Texture3d { component } => .Texture3d { component }
+        .TextureCube { component } => .TextureCube { component }
+        .Texture1dArray { component } => .Texture1dArray { component }
+        .Texture2dArray { component } => .Texture2dArray { component }
+        .TextureCubeArray { component } => .TextureCubeArray { component }
+        .TypedBuffer { component } => .TypedBuffer { component }
+        .Raw => .RawBuffer
+        .Structured { stride } => .StructuredBuffer { stride }
+        .ConstantBuffer { .. } => fail .Invalid("constant buffer is not a texture or raw/structured/typed buffer")
+        .Sampler => fail .Invalid("sampler is not a texture or buffer resource")
+        .AccelerationStructure => fail .Unsupported("acceleration structure resource is not supported")
+    }
+}
+
+/// Return the canonical `DXIL::ResourceKind` numeric tag (`1..=12`).
+pub fn ExtResourceKind.dxil_code(k: ExtResourceKind) -> u32 {
+    match k {
+        .Texture1d { .. } => 1u32
+        .Texture2d { .. } => 2u32
+        .Texture2dMs { .. } => 3u32
+        .Texture3d { .. } => 4u32
+        .TextureCube { .. } => 5u32
+        .Texture1dArray { .. } => 6u32
+        .Texture2dArray { .. } => 7u32
+        .Texture2dMsArray { .. } => 8u32
+        .TextureCubeArray { .. } => 9u32
+        .TypedBuffer { .. } => 10u32
+        .RawBuffer => 11u32
+        .StructuredBuffer { .. } => 12u32
+    }
+}
+
+/// Decode a `DXIL::ResourceKind` numeric tag (`1..=12`) with `detail`
+/// (component code for typed resources, byte stride for `StructuredBuffer`).
+pub fn ExtResourceKind.from_dxil_code(code: u32, detail: u32) -> ExtResourceKind fails { WaveError } {
+    match code {
+        1 => .Texture1d { component: detail }
+        2 => .Texture2d { component: detail }
+        3 => .Texture2dMs { component: detail }
+        4 => .Texture3d { component: detail }
+        5 => .TextureCube { component: detail }
+        6 => .Texture1dArray { component: detail }
+        7 => .Texture2dArray { component: detail }
+        8 => .Texture2dMsArray { component: detail }
+        9 => .TextureCubeArray { component: detail }
+        10 => .TypedBuffer { component: detail }
+        11 => .RawBuffer
+        12 => .StructuredBuffer { stride: detail }
+        _ => fail .Invalid("unsupported or unknown DXIL::ResourceKind $code")
+    }
+}
+
+/// Return the `DXIL::ComponentType` for typed texture/buffer kinds, or `.None`.
+pub fn ExtResourceKind.component(k: ExtResourceKind) -> Option<u32> {
+    match k {
+        .Texture1d { component }
+        | .Texture2d { component }
+        | .Texture2dMs { component }
+        | .Texture3d { component }
+        | .TextureCube { component }
+        | .Texture1dArray { component }
+        | .Texture2dArray { component }
+        | .Texture2dMsArray { component }
+        | .TextureCubeArray { component }
+        | .TypedBuffer { component } => .Some(component)
+        .RawBuffer | .StructuredBuffer { .. } => .None
+    }
+}
+
+/// Return `true` iff `k` is a buffer kind (`TypedBuffer`, `RawBuffer`, `StructuredBuffer`).
+pub fn ExtResourceKind.is_buffer(k: ExtResourceKind) -> bool {
+    match k {
+        .TypedBuffer { .. } | .RawBuffer | .StructuredBuffer { .. } => true
+        _ => false
+    }
+}
+
+/// Return `true` iff `k` is a multisampled texture kind.
+pub fn ExtResourceKind.is_multisampled(k: ExtResourceKind) -> bool {
+    match k {
+        .Texture2dMs { .. } | .Texture2dMsArray { .. } => true
+        _ => false
+    }
+}
+
+/// Map a `DXIL::ComponentType` code to its MSL element type (`int`, `uint`, `half`, `float`).
+pub fn component_msl_type(component: u32) -> str fails { WaveError } {
+    match component {
+        4 => "int"
+        5 => "uint"
+        8 | 11 | 12 => "half"
+        9 | 13 | 14 => "float"
+        10 | 15 | 16 => fail .Unsupported("64-bit float resource component $component is not supported in MSL 4.0")
+        _ => fail .Unsupported("unsupported DXIL resource component type $component")
+    }
+}
+
+/// Return `true` iff `component` is a floating-point or normalized component type.
+pub fn component_is_float(component: u32) -> bool {
+    component == COMP_F16
+        || component == COMP_F32
+        || component == COMP_SNORM_F16
+        || component == COMP_UNORM_F16
+        || component == COMP_SNORM_F32
+        || component == COMP_UNORM_F32
+}
+
+// --- Stage input & on-demand preamble flags ---
+
+/// Tracks required MSL entry-point system attributes and optional preamble
+/// helper snippets accumulated while lowering wave, texture, and buffer ops.
+///
+/// Mirrors `dxil_emit`'s on-demand `HelperFlags` pattern so unused helpers are
+/// never emitted into the final MSL 4.0 source.
+@derive(Copy, Eq, Show)
+pub struct StageInputFlags {
+    pub needs_lane_index: bool = false
+    pub needs_lane_count: bool = false
+    pub needs_simdgroup_ballot_helper: bool = false
+    pub needs_all_equal_helper: bool = false
+    pub needs_all_equal_fp_safe: bool = false
+    pub needs_tex_layer_helper: bool = false
+    pub needs_tex_dims_1d: bool = false
+    pub needs_tex_dims_1d_array: bool = false
+    pub needs_tex_dims_2d: bool = false
+    pub needs_tex_dims_2d_array: bool = false
+    pub needs_tex_dims_2d_ms: bool = false
+    pub needs_tex_dims_2d_ms_array: bool = false
+    pub needs_tex_dims_3d: bool = false
+    pub needs_tex_dims_uav: bool = false
+    pub needs_tbuf_helpers: bool = false
+    pub needs_raw_buf_u32: bool = false
+    pub needs_raw_buf_u16: bool = false
+    pub needs_atomic_minmax_helper: bool = false
+    pub needs_atomic_cmpxchg_helper: bool = false
+    pub needs_atomic_bounds_helper: bool = false
+}
+
+/// Return an empty `StageInputFlags` with every flag cleared.
+pub fn StageInputFlags.none() -> StageInputFlags {
+    StageInputFlags {}
+}
+
+/// Merge `other` into `f` by bitwise OR of every flag.
+pub fn StageInputFlags.merge(mut f: StageInputFlags, other: StageInputFlags) {
+    f.needs_lane_index = f.needs_lane_index || other.needs_lane_index
+    f.needs_lane_count = f.needs_lane_count || other.needs_lane_count
+    f.needs_simdgroup_ballot_helper = f.needs_simdgroup_ballot_helper || other.needs_simdgroup_ballot_helper
+    f.needs_all_equal_helper = f.needs_all_equal_helper || other.needs_all_equal_helper
+    f.needs_all_equal_fp_safe = f.needs_all_equal_fp_safe || other.needs_all_equal_fp_safe
+    f.needs_tex_layer_helper = f.needs_tex_layer_helper || other.needs_tex_layer_helper
+    f.needs_tex_dims_1d = f.needs_tex_dims_1d || other.needs_tex_dims_1d
+    f.needs_tex_dims_1d_array = f.needs_tex_dims_1d_array || other.needs_tex_dims_1d_array
+    f.needs_tex_dims_2d = f.needs_tex_dims_2d || other.needs_tex_dims_2d
+    f.needs_tex_dims_2d_array = f.needs_tex_dims_2d_array || other.needs_tex_dims_2d_array
+    f.needs_tex_dims_2d_ms = f.needs_tex_dims_2d_ms || other.needs_tex_dims_2d_ms
+    f.needs_tex_dims_2d_ms_array = f.needs_tex_dims_2d_ms_array || other.needs_tex_dims_2d_ms_array
+    f.needs_tex_dims_3d = f.needs_tex_dims_3d || other.needs_tex_dims_3d
+    f.needs_tex_dims_uav = f.needs_tex_dims_uav || other.needs_tex_dims_uav
+    f.needs_tbuf_helpers = f.needs_tbuf_helpers || other.needs_tbuf_helpers
+    f.needs_raw_buf_u32 = f.needs_raw_buf_u32 || other.needs_raw_buf_u32
+    f.needs_raw_buf_u16 = f.needs_raw_buf_u16 || other.needs_raw_buf_u16
+    f.needs_atomic_minmax_helper = f.needs_atomic_minmax_helper || other.needs_atomic_minmax_helper
+    f.needs_atomic_cmpxchg_helper = f.needs_atomic_cmpxchg_helper || other.needs_atomic_cmpxchg_helper
+    f.needs_atomic_bounds_helper = f.needs_atomic_bounds_helper || other.needs_atomic_bounds_helper
+}
+
+/// Return the required MSL stage-input parameter declarations (in deterministic
+/// order) for `flags` so an emitter can append them directly to its kernel or
+/// fragment parameter list.
+pub fn stage_input_parameters(flags: StageInputFlags) -> Vec<str> {
+    let out: Vec<str> = []
+    if flags.needs_lane_index {
+        out.push("uint $MSL_LANE_INDEX_PARAM [[thread_index_in_simdgroup]]")
+    }
+    if flags.needs_lane_count {
+        out.push("uint $MSL_LANE_COUNT_PARAM [[threads_per_simdgroup]]")
+    }
+    out
+}
+
+/// Return `true` iff any helper with NaN/signed-zero FP sensitivity is enabled.
+pub fn StageInputFlags.has_fp_sensitive_helpers(f: StageInputFlags) -> bool {
+    f.needs_all_equal_fp_safe || f.needs_tex_layer_helper
+}
+
+/// Emit minimal, deterministic MSL 4.0 inline helper definitions for every
+/// enabled flag in `flags`. When `fast_math` is `true`, FP-sensitive helpers
+/// (such as `pf_wave_all_equal` NaN checks) are bracketed in
+/// `#pragma METAL fp math_mode(safe)` / `contract(off)` and restored afterward,
+/// matching `dxil_emit/preamble.blood`.
+pub fn emit_preamble(flags: StageInputFlags, fast_math: bool) -> str fails { WaveError } {
+    let out = std.bytes.Bytes.new()
+    let guard_fp = fast_math && flags.has_fp_sensitive_helpers()
+    if guard_fp {
+        out.push_str("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n")
+    }
+    if flags.needs_simdgroup_ballot_helper {
+        out.push_str(WAVE_BALLOT_MSL)
+    }
+    if flags.needs_all_equal_helper {
+        out.push_str(WAVE_ALL_EQUAL_INT_MSL)
+    }
+    if flags.needs_all_equal_fp_safe {
+        out.push_str(WAVE_ALL_EQUAL_FP_MSL)
+    }
+    if flags.needs_tex_layer_helper {
+        out.push_str(TEX_LAYER_MSL)
+    }
+    if guard_fp {
+        out.push_str("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n")
+    }
+    if flags.needs_tex_dims_1d {
+        out.push_str(TEX_DIMS_1D_MSL)
+    }
+    if flags.needs_tex_dims_1d_array {
+        out.push_str(TEX_DIMS_1D_ARRAY_MSL)
+    }
+    if flags.needs_tex_dims_2d {
+        out.push_str(TEX_DIMS_2D_MSL)
+    }
+    if flags.needs_tex_dims_2d_array {
+        out.push_str(TEX_DIMS_2D_ARRAY_MSL)
+    }
+    if flags.needs_tex_dims_2d_ms {
+        out.push_str(TEX_DIMS_2D_MS_MSL)
+    }
+    if flags.needs_tex_dims_2d_ms_array {
+        out.push_str(TEX_DIMS_2D_MS_ARRAY_MSL)
+    }
+    if flags.needs_tex_dims_3d {
+        out.push_str(TEX_DIMS_3D_MSL)
+    }
+    if flags.needs_tex_dims_uav {
+        out.push_str(TEX_DIMS_UAV_MSL)
+    }
+    if flags.needs_tbuf_helpers {
+        out.push_str(TBUF_HELPERS_MSL)
+    }
+    if flags.needs_raw_buf_u32 {
+        out.push_str(RAW_BUF_U32_MSL)
+    }
+    if flags.needs_raw_buf_u16 {
+        out.push_str(RAW_BUF_U16_MSL)
+    }
+    if flags.needs_atomic_minmax_helper {
+        out.push_str(ATOMIC_MINMAX_MSL)
+    }
+    if flags.needs_atomic_cmpxchg_helper {
+        out.push_str(ATOMIC_CMPXCHG_MSL)
+    }
+    if flags.needs_atomic_bounds_helper {
+        out.push_str(ATOMIC_BOUNDS_MSL)
+    }
+    bytes_to_str(move out)?
+}
+
+// --- Shared internal helpers ---
+
+priv fn is_pow2_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+priv fn require_expr(value: str, label: str) fails { WaveError } {
+    if value.trim().is_empty() {
+        fail .Invalid("missing $label expression")
+    }
+}
+
+priv fn has_non_empty_opt(opt: Option<str>) -> bool {
+    match opt {
+        .Some(s) => !s.trim().is_empty()
+        .None => false
+    }
+}
+
+priv fn join_comma(items: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn bytes_to_str(move b: std.bytes.Bytes) -> str fails { WaveError } {
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        std.Malformed { .. } => fail .Invalid("emitted MSL contains invalid UTF-8")
+    }
+}
+
+priv fn fmt_hex_u32(v: u32) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, v.to_u64(), 8u64)
+    s.push("u")
+    s
+}

@@ -1,0 +1,1003 @@
+/// Unit tests and live `xcrun -sdk macosx metal -std=metal4.0` compilation
+/// checks for `dxil_wave`.
+namespace dxil_wave
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn assert_unsupported<T>(res: Result<T, WaveError>, label: str) needs { std.r#test.Asserts } {
+    match res {
+        .Err(.Unsupported(_)) => {}
+        .Err(.Invalid(msg)) => std.r#test.fail_msg("$label: expected Unsupported, got Invalid($msg)")
+        .Ok(_) => std.r#test.fail_msg("$label: expected Unsupported, got Ok")
+    }
+}
+
+priv fn assert_invalid<T>(res: Result<T, WaveError>, label: str) needs { std.r#test.Asserts } {
+    match res {
+        .Err(.Invalid(_)) => {}
+        .Err(.Unsupported(msg)) => std.r#test.fail_msg("$label: expected Invalid, got Unsupported($msg)")
+        .Ok(_) => std.r#test.fail_msg("$label: expected Invalid, got Ok")
+    }
+}
+
+priv fn find_metal_compiler() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "metal")
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .None }
+    match out.status {
+        .Code { code } if code == 0u8 => {
+            let path = out.stdout.trim()
+            if path.is_empty() { .None } else { .Some(path) }
+        }
+        _ => .None
+    }
+}
+
+priv fn compile_msl_file(
+    dir: str,
+    name: str,
+    source: str,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "$name.metal")
+    std.sys.Fs.write(path, str_to_vec(source))?
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-std=metal4.0")
+    std.sys.arg(mut cmd, "-Wall")
+    std.sys.arg(mut cmd, "-Wextra")
+    std.sys.arg(mut cmd, "-Werror")
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "/dev/null")
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code { code } if code == 0u8 => (true, "")
+        _ => (false, out.stderr.trim())
+    }
+}
+
+priv fn push_line(mut b: std.bytes.Bytes, line: str) {
+    b.push_str(line)
+    b.push_byte('\n')
+}
+
+priv fn finish_str(move b: std.bytes.Bytes) -> str fails { WaveError } {
+    bytes_to_str(move b)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Wave & quad unit tests
+// ---------------------------------------------------------------------------
+
+test "wave lane queries and votes lower with minimal stage flags" {
+    let cfg = WaveConfig.for_stage(.Compute)
+    let flags = StageInputFlags.none()
+
+    let r_first = lower_wave_op(cfg, .IsFirstLane, mut flags)?
+    assert r_first.opcode == 110u32
+    assert r_first.expr == "simd_is_first()"
+    assert r_first.result_type == .Scalar(.Bool)
+    assert !r_first.needs_helper_guard
+    assert !flags.needs_lane_index && !flags.needs_lane_count
+    assert emit_preamble(flags, false)?.is_empty()
+
+    let r_any = lower_wave_op(cfg, .AnyTrue { cond: "c0" }, mut flags)?
+    assert r_any.opcode == 113u32
+    assert r_any.expr == "simd_any(c0)"
+    let r_all = lower_wave_op(cfg, .AllTrue { cond: "c1" }, mut flags)?
+    assert r_all.opcode == 114u32
+    assert r_all.expr == "simd_all(c1)"
+
+    let r_idx = lower_wave_op(cfg, .GetLaneIndex, mut flags)?
+    assert r_idx.opcode == 111u32
+    assert r_idx.expr == "pf_lane_idx"
+    assert flags.needs_lane_index && !flags.needs_lane_count
+
+    let r_cnt = lower_wave_op(cfg, .GetLaneCount, mut flags)?
+    assert r_cnt.opcode == 112u32
+    assert r_cnt.expr == "pf_lane_cnt"
+    assert flags.needs_lane_index && flags.needs_lane_count
+
+    let params = stage_input_parameters(flags)
+    assert params.len() == 2u64
+    assert params[0] == "uint pf_lane_idx [[thread_index_in_simdgroup]]"
+    assert params[1] == "uint pf_lane_cnt [[threads_per_simdgroup]]"
+}
+
+test "wave active all equal ballot and bit counts" {
+    let cfg = WaveConfig.for_stage(.Compute)
+    let f_int = StageInputFlags.none()
+    assert lower_wave_op(cfg, .ActiveAllEqual { value: "xi", ty: .I32 }, mut f_int)?.expr == "pf_wave_all_equal(as_type<int>(xi))"
+    assert lower_wave_op(cfg, .ActiveAllEqual { value: "xu", ty: .U32 }, mut f_int)?.expr == "pf_wave_all_equal(as_type<uint>(xu))"
+    assert lower_wave_op(cfg, .ActiveAllEqual { value: "xb", ty: .Bool }, mut f_int)?.expr == "pf_wave_all_equal(bool(xb))"
+    assert f_int.needs_all_equal_helper && !f_int.needs_all_equal_fp_safe
+
+    let f_fp = StageInputFlags.none()
+    assert lower_wave_op(cfg, .ActiveAllEqual { value: "xf", ty: .F32 }, mut f_fp)?.expr == "pf_wave_all_equal(float(xf))"
+    assert lower_wave_op(cfg, .ActiveAllEqual { value: "xh", ty: .F16 }, mut f_fp)?.expr == "pf_wave_all_equal(half(xh))"
+    assert !f_fp.needs_all_equal_helper && f_fp.needs_all_equal_fp_safe
+    let fp_pre = emit_preamble(f_fp, true)?
+    assert fp_pre.contains("math_mode(safe)")
+    assert fp_pre.contains("!isnan(x)")
+    assert fp_pre.contains("math_mode(fast)")
+
+    let f_bal = StageInputFlags.none()
+    let bal = lower_wave_op(cfg, .ActiveBallot { cond: "p" }, mut f_bal)?
+    assert bal.opcode == 116u32
+    assert bal.result_type == .Uint4
+    assert bal.expr == "uint4(pf_wave_ballot_u32(p, pf_lane_cnt), 0u, 0u, 0u)"
+    assert f_bal.needs_simdgroup_ballot_helper && f_bal.needs_lane_count && !f_bal.needs_lane_index
+    let bal_pre = emit_preamble(f_bal, false)?
+    assert bal_pre.contains("simd_vote::vote_t(simd_ballot(cond))")
+
+    let bc = lower_wave_op(cfg, .AllBitCount { cond: "p" }, mut f_bal)?
+    assert bc.opcode == 135u32
+    assert bc.expr == "popcount(pf_wave_ballot_u32(p, pf_lane_cnt))"
+    assert !f_bal.needs_lane_index
+
+    let pbc = lower_wave_op(cfg, .PrefixBitCount { cond: "p" }, mut f_bal)?
+    assert pbc.opcode == 136u32
+    assert pbc.expr == "popcount(pf_wave_ballot_u32(p, pf_lane_cnt) & ((1u << pf_lane_idx) - 1u))"
+    assert f_bal.needs_lane_index
+}
+
+test "wave shuffle broadcast reductions bits prefix and quad ops" {
+    let cfg = WaveConfig.for_stage(.Compute)
+    let flags = StageInputFlags.none()
+
+    assert lower_wave_op(cfg, .ReadLaneAt { value: "b", lane: "l", ty: .Bool }, mut flags)?.expr
+        == "bool(simd_shuffle(uint(b), ushort(l)))"
+    assert lower_wave_op(cfg, .ReadLaneAt { value: "f", lane: "l", ty: .F32 }, mut flags)?.expr
+        == "simd_shuffle(f, ushort(l))"
+    assert lower_wave_op(cfg, .ReadLaneAt { value: "h", lane: "l", ty: .F16 }, mut flags)?.expr
+        == "simd_shuffle(h, ushort(l))"
+    assert lower_wave_op(cfg, .ReadLaneAt { value: "s", lane: "l", ty: .I32 }, mut flags)?.expr
+        == "simd_shuffle(as_type<int>(s), ushort(l))"
+    assert lower_wave_op(cfg, .ReadLaneAt { value: "u", lane: "l", ty: .U32 }, mut flags)?.expr
+        == "simd_shuffle(as_type<uint>(u), ushort(l))"
+
+    assert lower_wave_op(cfg, .ReadLaneFirst { value: "b", ty: .Bool }, mut flags)?.expr
+        == "bool(simd_broadcast_first(uint(b)))"
+    assert lower_wave_op(cfg, .ReadLaneFirst { value: "f", ty: .F32 }, mut flags)?.expr
+        == "simd_broadcast_first(f)"
+
+    assert lower_wave_op(cfg, .ActiveOp { value: "v", ty: .U32, op: .Sum, sign: .Signed }, mut flags)?.expr
+        == "as_type<int>(simd_sum(as_type<uint>(v)))"
+    assert lower_wave_op(cfg, .ActiveOp { value: "v", ty: .U32, op: .Product, sign: .Unsigned }, mut flags)?.expr
+        == "simd_product(as_type<uint>(v))"
+    assert lower_wave_op(cfg, .ActiveOp { value: "v", ty: .U32, op: .Min, sign: .Signed }, mut flags)?.expr
+        == "simd_min(as_type<int>(v))"
+    assert lower_wave_op(cfg, .ActiveOp { value: "v", ty: .U32, op: .Max, sign: .Unsigned }, mut flags)?.expr
+        == "simd_max(as_type<uint>(v))"
+    assert lower_wave_op(cfg, .ActiveOp { value: "f", ty: .F32, op: .Sum, sign: .Signed }, mut flags)?.expr
+        == "simd_sum(f)"
+    assert lower_wave_op(cfg, .ActiveOp { value: "h", ty: .F16, op: .Max, sign: .Signed }, mut flags)?.expr
+        == "simd_max(h)"
+
+    assert lower_wave_op(cfg, .ActiveBit { value: "v", ty: .U32, op: .And }, mut flags)?.expr == "simd_and(as_type<uint>(v))"
+    assert lower_wave_op(cfg, .ActiveBit { value: "v", ty: .I32, op: .Or }, mut flags)?.expr == "simd_or(as_type<int>(v))"
+    assert lower_wave_op(cfg, .ActiveBit { value: "v", ty: .U32, op: .Xor }, mut flags)?.expr == "simd_xor(as_type<uint>(v))"
+
+    assert lower_wave_op(cfg, .PrefixOp { value: "f", ty: .F32, op: .Sum, sign: .Signed }, mut flags)?.expr
+        == "simd_prefix_exclusive_sum(f)"
+    assert lower_wave_op(cfg, .PrefixOp { value: "v", ty: .U32, op: .Product, sign: .Unsigned }, mut flags)?.expr
+        == "simd_prefix_exclusive_product(as_type<uint>(v))"
+    assert lower_wave_op(cfg, .PrefixOp { value: "v", ty: .I32, op: .Sum, sign: .Signed }, mut flags)?.expr
+        == "as_type<int>(simd_prefix_exclusive_sum(as_type<uint>(v)))"
+
+    assert lower_wave_op(cfg, .QuadReadLaneAt { value: "f", lane: "2u", lane_const: .Some(2u32), ty: .F32 }, mut flags)?.expr
+        == "quad_shuffle(f, ushort(2u))"
+    assert lower_wave_op(cfg, .QuadReadLaneAt { value: "b", lane: "1u", lane_const: .Some(1u32), ty: .Bool }, mut flags)?.expr
+        == "bool(quad_shuffle(uint(b), ushort(1u)))"
+    assert lower_wave_op(cfg, .QuadOp { value: "f", ty: .F32, dir: .ReadAcrossX }, mut flags)?.expr
+        == "quad_shuffle_xor(f, ushort(1u))"
+    assert lower_wave_op(cfg, .QuadOp { value: "f", ty: .F32, dir: .ReadAcrossY }, mut flags)?.expr
+        == "quad_shuffle_xor(f, ushort(2u))"
+    assert lower_wave_op(cfg, .QuadOp { value: "b", ty: .Bool, dir: .ReadAcrossDiagonal }, mut flags)?.expr
+        == "bool(quad_shuffle_xor(uint(b), ushort(3u)))"
+
+    // Fragment helper-lane guard applies to collective wave ops, not lane index/count or quad ops.
+    let fcfg = WaveConfig.for_stage(.Fragment)
+    let ff = StageInputFlags.none()
+    let f_first = lower_wave_op(fcfg, .IsFirstLane, mut ff)?
+    assert f_first.needs_helper_guard
+    assert format_wave_assign("v0", f_first)? == "v0 = false; if (!simd_is_helper_thread()) { v0 = simd_is_first(); }"
+    let f_idx = lower_wave_op(fcfg, .GetLaneIndex, mut ff)?
+    assert !f_idx.needs_helper_guard
+    assert format_wave_assign("v1", f_idx)? == "v1 = pf_lane_idx;"
+    let f_quad = lower_wave_op(fcfg, .QuadOp { value: "x", ty: .F32, dir: .ReadAcrossX }, mut ff)?
+    assert !f_quad.needs_helper_guard
+}
+
+test "wave validation rejects unsupported widths stages types and opcodes" {
+    let flags = StageInputFlags.none()
+
+    // Lane width > 32 -> Unsupported; non-power-of-two / < 4 -> Invalid.
+    let wide = WaveConfig { stage: .Compute, lane_width: 64u32, include_helper_lanes: false }
+    assert_unsupported(try lower_wave_op(wide, .ActiveBallot { cond: "c" }, mut flags), "ballot width 64")
+    let wide33 = WaveConfig { stage: .Compute, lane_width: 33u32, include_helper_lanes: false }
+    assert_unsupported(try lower_wave_op(wide33, .IsFirstLane, mut flags), "width 33")
+    let bad_w = WaveConfig { stage: .Compute, lane_width: 24u32, include_helper_lanes: false }
+    assert_invalid(try lower_wave_op(bad_w, .IsFirstLane, mut flags), "width 24")
+    let tiny_w = WaveConfig { stage: .Compute, lane_width: 2u32, include_helper_lanes: false }
+    assert_invalid(try lower_wave_op(tiny_w, .IsFirstLane, mut flags), "width 2")
+
+    // WaveContext range checks.
+    let ctx_ok = dxil_parse.WaveContext { profile: .None, size: .Some((16u32, 64u32)), declared: true }
+    validate_wave_context(ctx_ok, WaveConfig.for_stage(.Compute))?
+    let ctx_64 = dxil_parse.WaveContext { profile: .None, size: .Some((64u32, 64u32)), declared: true }
+    assert_unsupported(try validate_wave_context(ctx_64, WaveConfig.for_stage(.Compute)), "WaveSize 64")
+    let ctx_16 = dxil_parse.WaveContext { profile: .None, size: .Some((16u32, 16u32)), declared: true }
+    assert_unsupported(try validate_wave_context(ctx_16, WaveConfig.for_stage(.Compute)), "WaveSize 16 on 32")
+    let ctx_bad = dxil_parse.WaveContext { profile: .None, size: .Some((64u32, 32u32)), declared: true }
+    assert_invalid(try validate_wave_context(ctx_bad, WaveConfig.for_stage(.Compute)), "inverted WaveSize")
+
+    // Stage checks: wave ops rejected in Vertex/Geometry/RT; quadOp restricted to Fragment/Compute.
+    assert_unsupported(try lower_wave_op(WaveConfig.for_stage(.Vertex), .IsFirstLane, mut flags), "vertex waveIsFirstLane")
+    assert_unsupported(try lower_wave_op(WaveConfig.for_stage(.Vertex), .ActiveAllEqual { value: "x", ty: .U32 }, mut flags), "vertex allEqual")
+    assert_unsupported(try lower_wave_op(WaveConfig.for_stage(.Geometry), .GetLaneIndex, mut flags), "geometry laneIndex")
+    assert_unsupported(try lower_wave_op(WaveConfig.for_stage(.RayGeneration), .AllTrue { cond: "c" }, mut flags), "raygen allTrue")
+    assert_invalid(try lower_wave_op(WaveConfig.for_stage(.Invalid), .IsFirstLane, mut flags), "invalid stage")
+
+    assert_unsupported(try lower_wave_op(WaveConfig.for_stage(.Vertex), .QuadOp { value: "x", ty: .F32, dir: .ReadAcrossX }, mut flags), "vertex quadOp")
+    assert_unsupported(try lower_wave_op(WaveConfig.for_stage(.Mesh), .QuadOp { value: "x", ty: .F32, dir: .ReadAcrossX }, mut flags), "mesh quadOp")
+    assert_unsupported(try lower_wave_op(WaveConfig.for_stage(.Hull), .QuadReadLaneAt { value: "x", lane: "0u", lane_const: .Some(0u32), ty: .F32 }, mut flags), "hull quadReadLaneAt")
+
+    // Mesh wave op allowed.
+    assert lower_wave_op(WaveConfig.for_stage(.Mesh), .IsFirstLane, mut flags)?.expr == "simd_is_first()"
+
+    // Include helper lanes rejected on Fragment.
+    let inc = WaveConfig { stage: .Fragment, lane_width: 32u32, include_helper_lanes: true }
+    assert_unsupported(try lower_wave_op(inc, .IsFirstLane, mut flags), "include helper lanes")
+
+    // Type / signedness / immediate / unlowered opcode checks.
+    let cs = WaveConfig.for_stage(.Compute)
+    assert_unsupported(try lower_wave_op(cs, .ReadLaneAt { value: "d", lane: "0u", ty: .F64 }, mut flags), "f64 shuffle")
+    assert_unsupported(try lower_wave_op(cs, .ReadLaneFirst { value: "d", ty: .F64 }, mut flags), "f64 broadcast")
+    assert_unsupported(try lower_wave_op(cs, .ActiveAllEqual { value: "d", ty: .F64 }, mut flags), "f64 allEqual")
+    assert_unsupported(try lower_wave_op(cs, .QuadOp { value: "d", ty: .F64, dir: .ReadAcrossX }, mut flags), "f64 quadOp")
+    assert_invalid(try lower_wave_op(cs, .ActiveOp { value: "f", ty: .F32, op: .Sum, sign: .Unsigned }, mut flags), "float unsigned activeOp")
+    assert_invalid(try lower_wave_op(cs, .ActiveOp { value: "b", ty: .Bool, op: .Sum, sign: .Signed }, mut flags), "bool activeOp")
+    assert_invalid(try lower_wave_op(cs, .ActiveBit { value: "f", ty: .F32, op: .And }, mut flags), "float activeBit")
+    assert_invalid(try lower_wave_op(cs, .PrefixOp { value: "h", ty: .F16, op: .Product, sign: .Unsigned }, mut flags), "f16 unsigned prefixOp")
+    assert_unsupported(try lower_wave_op(cs, .PrefixOp { value: "v", ty: .U32, op: .Min, sign: .Unsigned }, mut flags), "prefix Min")
+    assert_unsupported(try lower_wave_op(cs, .PrefixOp { value: "v", ty: .U32, op: .Max, sign: .Signed }, mut flags), "prefix Max")
+    assert_invalid(try lower_wave_op(cs, .QuadReadLaneAt { value: "x", lane: "4u", lane_const: .Some(4u32), ty: .U32 }, mut flags), "quad lane 4")
+    assert_unsupported(try lower_wave_op(cs, .Match { value: "x", ty: .U32 }, mut flags), "waveMatch")
+    assert_unsupported(try lower_wave_op(cs, .MultiPrefixOp { value: "x", ty: .U32 }, mut flags), "waveMultiPrefixOp")
+    assert_unsupported(try lower_wave_op(cs, .MultiPrefixBitCount { cond: "c" }, mut flags), "waveMultiPrefixBitCount")
+    assert_unsupported(try lower_wave_op(cs, .QuadVote { cond: "c", all: false }, mut flags), "quadVote")
+
+    assert is_lowered_wave_opcode(110u32) && is_lowered_wave_opcode(123u32) && is_lowered_wave_opcode(135u32) && is_lowered_wave_opcode(136u32)
+    assert !is_lowered_wave_opcode(165u32) && is_wave_opcode(165u32) && is_wave_opcode(166u32) && is_wave_opcode(167u32)
+    assert_invalid(try WaveSignedness.from_dxil(2u32), "bad sign")
+    assert_invalid(try WaveReduceOp.from_dxil(4u32), "bad reduce")
+    assert_invalid(try WaveBitOp.from_dxil(3u32), "bad bit")
+    assert_invalid(try WavePrefixKind.from_dxil(4u32), "bad prefix")
+    assert_invalid(try QuadDir.from_dxil(3u32), "bad quad dir")
+    assert_unsupported(try ScalarType.from_dxil(.U64, ScalarDecodeOpts {}), "u64 scalar")
+    assert ScalarType.from_dxil(.MinFloat, ScalarDecodeOpts { native_half: true })? == .F16
+    assert ScalarType.from_dxil(.MinFloat, ScalarDecodeOpts {})? == .F32
+    assert ScalarType.from_dxil(.U32, ScalarDecodeOpts { signed_int: true })? == .I32
+}
+
+// ---------------------------------------------------------------------------
+// 2. Extended texture & sampler unit tests
+// ---------------------------------------------------------------------------
+
+test "texture sample gather lod dims store and validation" {
+    assert OP_SAMPLE_GRAD == 63u32
+    assert OP_SAMPLE_CMP == 64u32
+    assert OP_SAMPLE_CMP_LEVEL_ZERO == 65u32
+    assert OP_TEXTURE_LOAD == 66u32
+
+    let flags = StageInputFlags.none()
+    let k1 = ExtResourceKind.Texture1d { component: COMP_F32 }
+    let k2 = ExtResourceKind.Texture2d { component: COMP_F32 }
+    let k2a = ExtResourceKind.Texture2dArray { component: COMP_F32 }
+    let k3 = ExtResourceKind.Texture3d { component: COMP_F32 }
+    let kc = ExtResourceKind.TextureCube { component: COMP_F32 }
+    let kms = ExtResourceKind.Texture2dMs { component: COMP_F32 }
+    let kmsa = ExtResourceKind.Texture2dMsArray { component: COMP_F32 }
+
+    assert metal_texture_type(k1, TexTypeOpts {})? == "texture2d<float, access::sample>"
+    assert metal_texture_type(k2, TexTypeOpts { comparison: true })? == "depth2d<float, access::sample>"
+    assert metal_texture_type(kc, TexTypeOpts { comparison: true })? == "depthcube<float, access::sample>"
+    assert metal_texture_type(kms, TexTypeOpts { access: .Read })? == "texture2d_ms<float, access::read>"
+    assert_invalid(try metal_texture_type(k3, TexTypeOpts { comparison: true }), "depth 3d")
+    assert_invalid(try metal_texture_type(kms, TexTypeOpts {}), "ms sample")
+    assert_invalid(try metal_texture_type(kc, TexTypeOpts { access: .Write }), "cube write")
+
+    let s2 = lower_sample(
+        SampleRequest {
+            stage: .Fragment
+            kind: k2
+            tex: "t2"
+            sampler: "s"
+            coords: ["u", "v"]
+            offsets: [1i32, -2i32]
+            min_lod_clamp: .Some("cl")
+        },
+        mut flags,
+    )?
+    assert s2 == "t2.sample(s, float2(u, v), min_lod_clamp(cl), int2(1, -2))"
+
+    // Zero offset is omitted cleanly.
+    let s1 = lower_sample_bias(
+        SampleRequest {
+            stage: .Fragment
+            kind: k1
+            tex: "t1"
+            sampler: "s"
+            coords: ["u"]
+            offsets: [0i32]
+            bias: .Some("b")
+        },
+        mut flags,
+    )?
+    assert s1 == "t1.sample(s, float2(u, 0.5f), bias(b))"
+
+    let sg = lower_sample_grad(
+        SampleRequest {
+            stage: .Compute
+            kind: k3
+            tex: "t3"
+            sampler: "s"
+            coords: ["u", "v", "w"]
+            ddx: ["dx0", "dx1", "dx2"]
+            ddy: ["dy0", "dy1", "dy2"]
+            offsets: [-8i32, 0i32, 7i32]
+            min_lod_clamp: .Some("1.0f")
+        },
+        mut flags,
+    )?
+    assert sg == "t3.sample(s, float3(u, v, w), gradient3d(float3(dx0, dx1, dx2), float3(dy0, dy1, dy2)), min_lod_clamp(1.0f), int3(-8, 0, 7))"
+
+    let sc = lower_sample_cmp(
+        SampleCmpRequest {
+            stage: .Fragment
+            kind: k2
+            comparison: true
+            tex: "d2"
+            sampler: "cs"
+            coords: ["u", "v"]
+            compare_value: "ref"
+            offsets: [2i32, 3i32]
+            min_lod_clamp: .Some("0.5f")
+        },
+        mut flags,
+    )?
+    assert sc == "d2.sample_compare(cs, float2(u, v), ref, min_lod_clamp(0.5f), int2(2, 3))"
+
+    let sc0 = lower_sample_cmp_level_zero(
+        SampleCmpRequest {
+            stage: .Compute
+            kind: k2a
+            comparison: true
+            tex: "d2a"
+            sampler: "cs"
+            coords: ["u", "v", "sl"]
+            compare_value: "ref"
+        },
+        mut flags,
+    )?
+    assert sc0 == "d2a.sample_compare(cs, float2(u, v), pf_tex_layer(sl, d2a.get_array_size()), ref, level(0.0f))"
+
+    let g = lower_texture_gather(
+        GatherRequest {
+            kind: k2
+            tex: "t2"
+            sampler: "s"
+            coords: ["u", "v"]
+            offsets: [-1i32, 4i32]
+            component: 2u32
+        },
+        mut flags,
+    )?
+    assert g == "t2.gather(s, float2(u, v), int2(-1, 4), component::z)"
+
+    let gc = lower_texture_gather_cmp(
+        GatherRequest {
+            kind: kc
+            comparison: true
+            tex: "dc"
+            sampler: "cs"
+            coords: ["x", "y", "z"]
+            compare_value: .Some("ref")
+        },
+        mut flags,
+    )?
+    assert gc == "dc.gather_compare(cs, float3(x, y, z), ref)"
+
+    assert lower_calculate_lod(CalculateLodRequest { stage: .Fragment, kind: k2a, tex: "t2a", sampler: "s", coords: ["u", "v"], clamped: true })?
+        == "t2a.calculate_clamped_lod(s, float2(u, v))"
+    assert lower_calculate_lod(CalculateLodRequest { stage: .Fragment, kind: kc, tex: "tc", sampler: "s", coords: ["x", "y", "z"], clamped: false })?
+        == "tc.calculate_unclamped_lod(s, float3(x, y, z))"
+
+    // Missing mip arg defaults to 0u safely.
+    assert lower_get_dimensions(GetDimensionsRequest { kind: k2, resource: "t2" }, mut flags)? == "pf_tex_dims_2d(t2, 0u)"
+    assert lower_get_dimensions(GetDimensionsRequest { kind: k2, resource: "t2", mip_level: .Some("m") }, mut flags)? == "pf_tex_dims_2d(t2, uint(m))"
+    assert lower_get_dimensions(GetDimensionsRequest { kind: kms, resource: "tms" }, mut flags)? == "pf_tex_dims_2d_ms(tms)"
+    assert lower_get_dimensions(GetDimensionsRequest { kind: kmsa, resource: "tmsa" }, mut flags)? == "pf_tex_dims_2d_ms_array(tmsa)"
+    assert lower_get_dimensions(GetDimensionsRequest { kind: k1, resource: "u1", is_uav: true }, mut flags)? == "pf_tex_dims_uav_1d(u1)"
+    assert lower_get_dimensions(GetDimensionsRequest { kind: .StructuredBuffer { stride: 16u32 }, resource: "p", byte_size: .Some("sz") }, mut flags)?
+        == "uint4((p) != nullptr ? uint(ulong(sz) / 16ul) : 0u, 0u, 0u, 0u)"
+
+    assert lower_texture_store(TextureStoreRequest { kind: k2a, tex: "u2a", coords: ["x", "y", "z"], value: ["r", "g", "b", "a"], emit_fence: true })?
+        == "u2a.write(float4(r, g, b, a), uint2(x, y), uint(z)); u2a.fence();"
+
+    // Error / unsupported paths.
+    assert_unsupported(try lower_check_access_fully_mapped("st"), "checkAccessFullyMapped")
+    assert_unsupported(try lower_sample(SampleRequest { stage: .Compute, kind: k2, tex: "t2", sampler: "s", coords: ["u", "v"] }, mut flags), "sample in CS")
+    assert_unsupported(try lower_sample_cmp(SampleCmpRequest { stage: .Compute, kind: k2, tex: "d2", sampler: "cs", coords: ["u", "v"], compare_value: "0.5f" }, mut flags), "sampleCmp in CS")
+    assert_unsupported(try lower_calculate_lod(CalculateLodRequest { stage: .Compute, kind: k2, tex: "t2", sampler: "s", coords: ["u", "v"], clamped: true }), "calculateLOD in CS")
+    assert_unsupported(try lower_sample(SampleRequest { stage: .Fragment, kind: k2, tex: "t2", sampler: "s", coords: ["u", "v"], offsets: [8i32, 0i32] }, mut flags), "offset +8")
+    assert_unsupported(try lower_sample(SampleRequest { stage: .Fragment, kind: k2, tex: "t2", sampler: "s", coords: ["u", "v"], offsets: [-9i32, 0i32] }, mut flags), "offset -9")
+    assert_invalid(try lower_sample(SampleRequest { stage: .Fragment, kind: kc, tex: "tc", sampler: "s", coords: ["x", "y", "z"], offsets: [1i32, 0i32, 0i32] }, mut flags), "cube offset")
+    assert_invalid(try lower_sample_cmp_level_zero(SampleCmpRequest { stage: .Compute, kind: k2, comparison: false, tex: "t2", sampler: "cs", coords: ["u", "v"], compare_value: "0.5f" }, mut flags), "sampleCmp on color tex")
+    assert_invalid(try lower_sample_cmp_level_zero(SampleCmpRequest { stage: .Compute, kind: k2, comparison: true, tex: "d2", sampler: "cs", coords: ["u", "v"], compare_value: "0.5f", min_lod_clamp: .Some("1.0f") }, mut flags), "sampleCmpLZ clamp")
+    assert_unsupported(try lower_sample(SampleRequest { stage: .Fragment, kind: .Texture2d { component: COMP_U32 }, tex: "tu", sampler: "s", coords: ["u", "v"] }, mut flags), "int sample")
+    assert_invalid(try lower_texture_gather(GatherRequest { kind: k1, tex: "t1", sampler: "s", coords: ["u"] }, mut flags), "gather 1d")
+    assert_invalid(try lower_texture_gather(GatherRequest { kind: k3, tex: "t3", sampler: "s", coords: ["u", "v", "w"] }, mut flags), "gather 3d")
+    assert_invalid(try lower_texture_gather(GatherRequest { kind: k2, tex: "t2", sampler: "s", coords: ["u", "v"], component: 4u32 }, mut flags), "gather comp 4")
+    assert_unsupported(try lower_texture_gather_cmp(GatherRequest { kind: k2, comparison: true, tex: "d2", sampler: "cs", coords: ["u", "v"], component: 1u32, compare_value: .Some("0.5f") }, mut flags), "gatherCmp comp 1")
+    assert_unsupported(try lower_texture_store(TextureStoreRequest { kind: k2, tex: "u2", coords: ["x", "y"], value: ["1", "2", "3", "4"], write_mask: 3u32 }), "partial textureStore")
+    assert_invalid(try lower_texture_store(TextureStoreRequest { kind: kc, tex: "uc", coords: ["x", "y", "z"], value: ["1", "2", "3", "4"] }), "cube textureStore")
+    assert_invalid(try lower_get_dimensions(GetDimensionsRequest { kind: kms, resource: "tms", mip_level: .Some("0u") }, mut flags), "ms mip")
+    assert_invalid(try lower_get_dimensions(GetDimensionsRequest { kind: kc, resource: "uc", is_uav: true }, mut flags), "cube uav dims")
+    assert ExtResourceKind.from_dxil_parse(.Texture2d { component: COMP_F32 })? == k2
+    assert ExtResourceKind.from_dxil_code(3u32, COMP_F32)? == kms
+}
+
+// ---------------------------------------------------------------------------
+// 3. Buffer, atomic, and SM 6.6 handle unit tests
+// ---------------------------------------------------------------------------
+
+test "raw typed structured buffers atomics and handle descriptors" {
+    let flags = StageInputFlags.none()
+    let rl = lower_raw_buffer_load(
+        RawBufferLoadRequest {
+            kind: .RawBuffer
+            dest: "r0"
+            ptr: "raw_p"
+            byte_size: "raw_sz"
+            index: "off"
+            mask: 5u32
+            alignment: 4u32
+            elem_type: .F32
+        },
+        mut flags,
+    )?
+    assert rl.contains("pf_raw_load_u32(pf_p, pf_sz, pf_base + 0ul)")
+    assert rl.contains("pf_raw_load_u32(pf_p, pf_sz, pf_base + 8ul)")
+    assert !rl.contains("pf_base + 4ul")
+    assert flags.needs_raw_buf_u32 && !flags.needs_raw_buf_u16
+
+    let rlh = lower_raw_buffer_load(
+        RawBufferLoadRequest {
+            kind: .StructuredBuffer { stride: 16u32 }
+            dest: "rh"
+            ptr: "sb_p"
+            byte_size: "sb_sz"
+            index: "idx"
+            element_offset: .Some("4u")
+            mask: 3u32
+            alignment: 2u32
+            elem_type: .F16
+        },
+        mut flags,
+    )?
+    assert rlh.contains("pf_raw_load_u16")
+    assert rlh.contains("(16ul - pf_field) >= 4ul")
+    assert flags.needs_raw_buf_u16
+
+    assert_invalid(try lower_raw_buffer_load(RawBufferLoadRequest { kind: .RawBuffer, dest: "d", ptr: "p", byte_size: "s", index: "0u", mask: 0u32, elem_type: .U32 }, mut flags), "mask 0")
+    assert_invalid(try lower_raw_buffer_load(RawBufferLoadRequest { kind: .RawBuffer, dest: "d", ptr: "p", byte_size: "s", index: "0u", mask: 16u32, elem_type: .U32 }, mut flags), "mask 16")
+    assert_invalid(try lower_raw_buffer_load(RawBufferLoadRequest { kind: .RawBuffer, dest: "d", ptr: "p", byte_size: "s", index: "0u", alignment: 3u32, elem_type: .U32 }, mut flags), "non-pow2 align")
+    assert_unsupported(try lower_raw_buffer_load(RawBufferLoadRequest { kind: .RawBuffer, dest: "d", ptr: "p", byte_size: "s", index: "0u", alignment: 2u32, elem_type: .U32 }, mut flags), "align < elem_bytes")
+    assert_unsupported(try lower_raw_buffer_load(RawBufferLoadRequest { kind: .RawBuffer, dest: "d", ptr: "p", byte_size: "s", index: "0u", alignment: 8u32, elem_type: .F64 }, mut flags), "f64 raw load")
+    assert_invalid(try lower_raw_buffer_load(RawBufferLoadRequest { kind: .StructuredBuffer { stride: 16u32 }, dest: "d", ptr: "p", byte_size: "s", index: "0u", elem_type: .U32 }, mut flags), "missing element_offset")
+    assert_invalid(try lower_raw_buffer_load(RawBufferLoadRequest { kind: .RawBuffer, dest: "d", ptr: "p", byte_size: "s", index: "0u", element_offset: .Some("0u"), elem_type: .U32 }, mut flags), "raw element_offset")
+    assert_invalid(try lower_buffer_store(BufferStoreRequest { kind: .TypedBuffer { component: COMP_F32 }, resource: "tb", index: "0u", values: ["1", "2", "3", "4"], write_mask: 7u32, elem_type: .F32 }, mut flags), "typed partial store")
+    assert_unsupported(try lower_buffer_load(BufferLoadRequest { kind: .RawBuffer, dest: "d", resource: "p", byte_size: .Some("s"), index: "0u", elem_type: .F16 }, mut flags), "f16 legacy bufferLoad")
+    assert_invalid(try lower_buffer_dimensions(.StructuredBuffer { stride: 0u32 }, "p", .Some("s"), mut flags), "zero stride dims")
+
+    // Atomics: CompareExchange via lower_atomic_binop is invalid.
+    assert_invalid(try lower_atomic_binop(AtomicBinOpRequest { space: .Device, op: .CompareExchange, base: "b", byte_offset: "0u", value: "1u" }, mut flags), "cmpxchg in binop")
+    let ab = lower_atomic_binop(AtomicBinOpRequest { space: .Threadgroup, op: .Add, base: "tg", byte_size: .Some("64ul"), byte_offset: "off", value: "1u", dest: .Some("old") }, mut flags)?
+    assert ab.contains("threadgroup atomic_uint*") && ab.contains("atomic_fetch_add_explicit") && ab.contains("memory_order_relaxed")
+    let ac = lower_atomic_compare_exchange(AtomicCmpXchgRequest { space: .Device, base: "db", byte_size: .Some("64ul"), byte_offset: "off", compare_value: "1u", new_value: "2u", dest: .Some("prev") }, mut flags)?
+    assert ac.contains("pf_atomic_cmpxchg")
+
+    // SM 6.6 createHandleFromBinding & annotateHandle & createHandleFromHeap.
+    let h = lower_create_handle_from_binding(BindingHandleRequest {
+        class: .Srv
+        space: 1u32
+        lower_reg: 4u32
+        upper_reg: 11u32
+        table_offset_bytes: 16u32
+        table_base_index: 2u32
+        index_expr: "v_idx"
+        non_uniform: true
+    })?
+    assert h.count == .Some(8u64)
+    assert h.table_word_offset == 4u32
+    assert h.in_bounds_expr == "(uint(v_idx) >= 4u && (uint(v_idx) - 4u) <= 7u)"
+    assert h.slot_offset_expr == "2ul + ulong(uint(v_idx) - 4u)"
+    assert h.table_slot_expr("PFBuffer")? == "reinterpret_cast<constant PFTable<PFBuffer>*>(root + 4)->slots[2ul + ulong(uint(v_idx) - 4u)]"
+
+    let ann = lower_annotate_handle(h, 2u32, (4u32 << 8) | COMP_F32)?
+    assert ann.kind == .Some(.Texture2d { component: COMP_F32 })
+    assert !ann.is_uav && !ann.is_sampler
+
+    let h_uav = lower_create_handle_from_binding(BindingHandleRequest {
+        class: .Uav
+        space: 0u32
+        lower_reg: 0u32
+        upper_reg: std.u32.MAX
+        table_offset_bytes: 0u32
+        table_base_index: 0u32
+        index_expr: "0u"
+    })?
+    assert h_uav.count.is_none() && h_uav.in_bounds_expr == "true"
+    let ann_sb = lower_annotate_handle(h_uav, 12u32 | (1u32 << 12) | (1u32 << 14) | (1u32 << 15), 32u32)?
+    assert ann_sb.kind == .Some(.StructuredBuffer { stride: 32u32 })
+    assert ann_sb.is_uav && ann_sb.globally_coherent && ann_sb.has_counter
+    assert_invalid(try lower_annotate_handle(h_uav, 5u32 | (1u32 << 12), (4u32 << 8) | COMP_F32), "cube uav annotate")
+    assert_unsupported(try lower_annotate_handle(h_uav, 2u32 | (1u32 << 12) | (1u32 << 13), (4u32 << 8) | COMP_F32), "rov annotate")
+    assert_invalid(try lower_annotate_handle(h, 0x20000u32, 0u32), "reserved bits")
+    assert_invalid(try lower_annotate_handle(h, 2u32 | (1u32 << 12), (4u32 << 8) | COMP_F32), "class mismatch")
+    assert_invalid(try lower_create_handle_from_binding(BindingHandleRequest { class: .Srv, space: 0u32, lower_reg: 5u32, upper_reg: 4u32, table_offset_bytes: 0u32, table_base_index: 0u32, index_expr: "0u" }), "inverted range")
+    assert_invalid(try lower_create_handle_from_binding(BindingHandleRequest { class: .Srv, space: 0u32, lower_reg: 0u32, upper_reg: 1u32, table_offset_bytes: 2u32, table_base_index: 0u32, index_expr: "0u" }), "unaligned offset")
+    assert_unsupported(try lower_create_handle_from_heap(HeapHandleRequest { index_expr: "v_idx" }), "createHandleFromHeap")
+}
+
+// ---------------------------------------------------------------------------
+// 4. MSL 4.0 wrapper builders for live `xcrun -sdk macosx metal -std=metal4.0`
+// ---------------------------------------------------------------------------
+
+priv fn build_wave_compute_kernel(fast_math: bool) -> str fails { WaveError } {
+    let cfg = WaveConfig.for_stage(.Compute)
+    let flags = StageInputFlags.none()
+    let body = std.bytes.Bytes.new()
+
+    push_line(mut body, "  bool cond = (ui[0] & 1u) != 0u;")
+    push_line(mut body, "  bool c2 = (ui[1] & 1u) != 0u;")
+    push_line(mut body, "  uint lane = ui[0] & 31u;")
+    push_line(mut body, "  float fv = f[0]; half hv = h[0]; int sv = si[0]; uint uv = ui[0];")
+    push_line(mut body, "  uint acc = 0u;")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .IsFirstLane, mut flags)?.expr});")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .GetLaneIndex, mut flags)?.expr};")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .GetLaneCount, mut flags)?.expr};")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .AnyTrue { cond: "cond" }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .AllTrue { cond: "c2" }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ActiveAllEqual { value: "fv", ty: .F32 }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ActiveAllEqual { value: "hv", ty: .F16 }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ActiveAllEqual { value: "sv", ty: .I32 }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ActiveAllEqual { value: "uv", ty: .U32 }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ActiveAllEqual { value: "cond", ty: .Bool }, mut flags)?.expr});")
+    push_line(mut body, "  uint4 bal = ${lower_wave_op(cfg, .ActiveBallot { cond: "cond" }, mut flags)?.expr};")
+    push_line(mut body, "  acc += bal.x + bal.y + bal.z + bal.w;")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .AllBitCount { cond: "cond" }, mut flags)?.expr};")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .PrefixBitCount { cond: "cond" }, mut flags)?.expr};")
+
+    // ReadLaneAt & ReadLaneFirst across all 5 scalar types.
+    push_line(mut body, "  f[1] = ${lower_wave_op(cfg, .ReadLaneAt { value: "fv", lane: "lane", ty: .F32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .ReadLaneFirst { value: "fv", ty: .F32 }, mut flags)?.expr};")
+    push_line(mut body, "  h[1] = ${lower_wave_op(cfg, .ReadLaneAt { value: "hv", lane: "lane", ty: .F16 }, mut flags)?.expr} + ${lower_wave_op(cfg, .ReadLaneFirst { value: "hv", ty: .F16 }, mut flags)?.expr};")
+    push_line(mut body, "  si[1] = ${lower_wave_op(cfg, .ReadLaneAt { value: "sv", lane: "lane", ty: .I32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .ReadLaneFirst { value: "sv", ty: .I32 }, mut flags)?.expr};")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .ReadLaneAt { value: "uv", lane: "lane", ty: .U32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .ReadLaneFirst { value: "uv", ty: .U32 }, mut flags)?.expr};")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ReadLaneAt { value: "cond", lane: "lane", ty: .Bool }, mut flags)?.expr}) + uint(${lower_wave_op(cfg, .ReadLaneFirst { value: "cond", ty: .Bool }, mut flags)?.expr});")
+
+    // ActiveOp (Sum/Product/Min/Max) & ActiveBit (And/Or/Xor) & PrefixOp (Sum/Product).
+    push_line(mut body, "  f[2] = ${lower_wave_op(cfg, .ActiveOp { value: "fv", ty: .F32, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "fv", ty: .F32, op: .Product, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "fv", ty: .F32, op: .Min, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "fv", ty: .F32, op: .Max, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  h[2] = ${lower_wave_op(cfg, .ActiveOp { value: "hv", ty: .F16, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "hv", ty: .F16, op: .Product, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "hv", ty: .F16, op: .Min, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "hv", ty: .F16, op: .Max, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  si[2] = ${lower_wave_op(cfg, .ActiveOp { value: "sv", ty: .I32, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "sv", ty: .I32, op: .Product, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "sv", ty: .I32, op: .Min, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "sv", ty: .I32, op: .Max, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .ActiveOp { value: "uv", ty: .U32, op: .Sum, sign: .Unsigned }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "uv", ty: .U32, op: .Product, sign: .Unsigned }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "uv", ty: .U32, op: .Min, sign: .Unsigned }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "uv", ty: .U32, op: .Max, sign: .Unsigned }, mut flags)?.expr};")
+    push_line(mut body, "  si[3] = (${lower_wave_op(cfg, .ActiveBit { value: "sv", ty: .I32, op: .And }, mut flags)?.expr}) | ((${lower_wave_op(cfg, .ActiveBit { value: "sv", ty: .I32, op: .Or }, mut flags)?.expr}) ^ (${lower_wave_op(cfg, .ActiveBit { value: "sv", ty: .I32, op: .Xor }, mut flags)?.expr}));")
+    push_line(mut body, "  acc += (${lower_wave_op(cfg, .ActiveBit { value: "uv", ty: .U32, op: .And }, mut flags)?.expr}) | ((${lower_wave_op(cfg, .ActiveBit { value: "uv", ty: .U32, op: .Or }, mut flags)?.expr}) ^ (${lower_wave_op(cfg, .ActiveBit { value: "uv", ty: .U32, op: .Xor }, mut flags)?.expr}));")
+    push_line(mut body, "  f[3] = ${lower_wave_op(cfg, .PrefixOp { value: "fv", ty: .F32, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .PrefixOp { value: "fv", ty: .F32, op: .Product, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  h[3] = ${lower_wave_op(cfg, .PrefixOp { value: "hv", ty: .F16, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .PrefixOp { value: "hv", ty: .F16, op: .Product, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  si[4] = ${lower_wave_op(cfg, .PrefixOp { value: "sv", ty: .I32, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .PrefixOp { value: "sv", ty: .I32, op: .Product, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .PrefixOp { value: "uv", ty: .U32, op: .Sum, sign: .Unsigned }, mut flags)?.expr} + ${lower_wave_op(cfg, .PrefixOp { value: "uv", ty: .U32, op: .Product, sign: .Unsigned }, mut flags)?.expr};")
+    push_line(mut body, "  ui[2] = acc;")
+
+    let params: Vec<str> = [
+        "device uint* ui [[buffer(0)]]",
+        "device int* si [[buffer(1)]]",
+        "device float* f [[buffer(2)]]",
+        "device half* h [[buffer(3)]]",
+    ]
+    for sp in stage_input_parameters(flags) {
+        params.push(sp.clone())
+    }
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    if fast_math {
+        push_line(mut out, "#pragma METAL fp math_mode(fast)")
+    } else {
+        push_line(mut out, "#pragma METAL fp math_mode(safe)")
+        push_line(mut out, "#pragma clang fp contract(off)")
+    }
+    out.push_str(emit_preamble(flags, fast_math)?)
+    push_line(mut out, "kernel void k_wave(${join_comma(params)}) {")
+    out.push_bytes(body.view_of())
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_quad_compute_kernel() -> str fails { WaveError } {
+    let cfg = WaveConfig.for_stage(.Compute)
+    let flags = StageInputFlags.none()
+    let body = std.bytes.Bytes.new()
+    push_line(mut body, "  float fv = f[0]; half hv = h[0]; int sv = si[0]; uint uv = ui[0]; bool bv = (uv & 1u) != 0u;")
+    push_line(mut body, "  f[1] = ${lower_wave_op(cfg, .QuadReadLaneAt { value: "fv", lane: "uv & 3u", lane_const: .None, ty: .F32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .QuadOp { value: "fv", ty: .F32, dir: .ReadAcrossX }, mut flags)?.expr} + ${lower_wave_op(cfg, .QuadOp { value: "fv", ty: .F32, dir: .ReadAcrossY }, mut flags)?.expr} + ${lower_wave_op(cfg, .QuadOp { value: "fv", ty: .F32, dir: .ReadAcrossDiagonal }, mut flags)?.expr};")
+    push_line(mut body, "  h[1] = ${lower_wave_op(cfg, .QuadReadLaneAt { value: "hv", lane: "1u", lane_const: .Some(1u32), ty: .F16 }, mut flags)?.expr} + ${lower_wave_op(cfg, .QuadOp { value: "hv", ty: .F16, dir: .ReadAcrossX }, mut flags)?.expr};")
+    push_line(mut body, "  si[1] = ${lower_wave_op(cfg, .QuadReadLaneAt { value: "sv", lane: "2u", lane_const: .Some(2u32), ty: .I32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .QuadOp { value: "sv", ty: .I32, dir: .ReadAcrossY }, mut flags)?.expr};")
+    push_line(mut body, "  ui[1] = ${lower_wave_op(cfg, .QuadReadLaneAt { value: "uv", lane: "3u", lane_const: .Some(3u32), ty: .U32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .QuadOp { value: "uv", ty: .U32, dir: .ReadAcrossDiagonal }, mut flags)?.expr};")
+    push_line(mut body, "  ui[2] = uint(${lower_wave_op(cfg, .QuadReadLaneAt { value: "bv", lane: "0u", lane_const: .Some(0u32), ty: .Bool }, mut flags)?.expr}) + uint(${lower_wave_op(cfg, .QuadOp { value: "bv", ty: .Bool, dir: .ReadAcrossX }, mut flags)?.expr});")
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(emit_preamble(flags, false)?)
+    push_line(mut out, "kernel void k_quad(device uint* ui [[buffer(0)]], device int* si [[buffer(1)]], device float* f [[buffer(2)]], device half* h [[buffer(3)]]) {")
+    out.push_bytes(body.view_of())
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_wave_quad_fragment_kernel() -> str fails { WaveError } {
+    let cfg = WaveConfig.for_stage(.Fragment)
+    let flags = StageInputFlags.none()
+    let body = std.bytes.Bytes.new()
+    push_line(mut body, "  bool is_first; uint4 bal; uint li; uint lc; float qx; float sumf;")
+    push_line(mut body, "  ${format_wave_assign("is_first", lower_wave_op(cfg, .IsFirstLane, mut flags)?)?}")
+    push_line(mut body, "  ${format_wave_assign("bal", lower_wave_op(cfg, .ActiveBallot { cond: "pos.x > 0.5f" }, mut flags)?)?}")
+    push_line(mut body, "  ${format_wave_assign("li", lower_wave_op(cfg, .GetLaneIndex, mut flags)?)?}")
+    push_line(mut body, "  ${format_wave_assign("lc", lower_wave_op(cfg, .GetLaneCount, mut flags)?)?}")
+    push_line(mut body, "  ${format_wave_assign("qx", lower_wave_op(cfg, .QuadOp { value: "pos.x", ty: .F32, dir: .ReadAcrossX }, mut flags)?)?}")
+    push_line(mut body, "  ${format_wave_assign("sumf", lower_wave_op(cfg, .ActiveOp { value: "pos.y", ty: .F32, op: .Sum, sign: .Signed }, mut flags)?)?}")
+    push_line(mut body, "  return float4(float(is_first) + qx, sumf, float(bal.x + li), float(lc));")
+    let params: Vec<str> = ["float4 pos [[position]]"]
+    for sp in stage_input_parameters(flags) {
+        params.push(sp.clone())
+    }
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(emit_preamble(flags, false)?)
+    push_line(mut out, "fragment float4 f_wave_quad(${join_comma(params)}) {")
+    out.push_bytes(body.view_of())
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_texture_sample_fragment_kernel() -> str fails { WaveError } {
+    let flags = StageInputFlags.none()
+    let k1 = ExtResourceKind.Texture1d { component: COMP_F32 }
+    let k1a = ExtResourceKind.Texture1dArray { component: COMP_F32 }
+    let k2 = ExtResourceKind.Texture2d { component: COMP_F32 }
+    let k2a = ExtResourceKind.Texture2dArray { component: COMP_F32 }
+    let k3 = ExtResourceKind.Texture3d { component: COMP_F32 }
+    let kc = ExtResourceKind.TextureCube { component: COMP_F32 }
+    let kca = ExtResourceKind.TextureCubeArray { component: COMP_F32 }
+
+    let body = std.bytes.Bytes.new()
+    push_line(mut body, "  float4 r = float4(0.0f);")
+    push_line(mut body, "  r += ${lower_sample(SampleRequest { stage: .Fragment, kind: k1, tex: "t1", sampler: "s", coords: ["pos.x"], offsets: [1i32], min_lod_clamp: .Some("0.5f") }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_sample(SampleRequest { stage: .Fragment, kind: k1a, tex: "t1a", sampler: "s", coords: ["pos.x", "0.0f"], offsets: [-1i32], min_lod_clamp: .Some("0.5f") }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_sample(SampleRequest { stage: .Fragment, kind: k2, tex: "t2", sampler: "s", coords: ["pos.x", "pos.y"], offsets: [1i32, -1i32], min_lod_clamp: .Some("1.0f") }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_sample_bias(SampleRequest { stage: .Fragment, kind: k2a, tex: "t2a", sampler: "s", coords: ["pos.x", "pos.y", "1.0f"], offsets: [2i32, 0i32], bias: .Some("0.25f"), min_lod_clamp: .Some("0.5f") }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_sample_bias(SampleRequest { stage: .Fragment, kind: k3, tex: "t3", sampler: "s", coords: ["pos.x", "pos.y", "pos.z"], offsets: [1i32, 0i32, -1i32], bias: .Some("-0.5f") }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_sample_grad(SampleRequest { stage: .Fragment, kind: kc, tex: "tc", sampler: "s", coords: ["pos.x", "pos.y", "1.0f"], ddx: ["0.1f", "0.0f", "0.0f"], ddy: ["0.0f", "0.1f", "0.0f"], min_lod_clamp: .Some("0.0f") }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_sample_grad(SampleRequest { stage: .Fragment, kind: kca, tex: "tca", sampler: "s", coords: ["pos.x", "pos.y", "1.0f", "0.0f"], ddx: ["0.1f", "0.0f", "0.0f"], ddy: ["0.0f", "0.1f", "0.0f"] }, mut flags)?};")
+    push_line(mut body, "  r.x += ${lower_sample_cmp(SampleCmpRequest { stage: .Fragment, kind: k1, tex: "d1", sampler: "cs", coords: ["pos.x"], compare_value: "0.5f", offsets: [1i32] }, mut flags)?};")
+    push_line(mut body, "  r.x += ${lower_sample_cmp(SampleCmpRequest { stage: .Fragment, kind: k2, tex: "d2", sampler: "cs", coords: ["pos.x", "pos.y"], compare_value: "0.5f", offsets: [1i32, -1i32], min_lod_clamp: .Some("0.5f") }, mut flags)?};")
+    push_line(mut body, "  r.x += ${lower_sample_cmp(SampleCmpRequest { stage: .Fragment, kind: k2a, tex: "d2a", sampler: "cs", coords: ["pos.x", "pos.y", "0.0f"], compare_value: "0.5f" }, mut flags)?};")
+    push_line(mut body, "  r.x += ${lower_sample_cmp(SampleCmpRequest { stage: .Fragment, kind: kc, tex: "dc", sampler: "cs", coords: ["pos.x", "pos.y", "1.0f"], compare_value: "0.5f" }, mut flags)?};")
+    push_line(mut body, "  r.x += ${lower_sample_cmp(SampleCmpRequest { stage: .Fragment, kind: kca, tex: "dca", sampler: "cs", coords: ["pos.x", "pos.y", "1.0f", "0.0f"], compare_value: "0.5f" }, mut flags)?};")
+    push_line(mut body, "  r.x += ${lower_sample_cmp_level_zero(SampleCmpRequest { stage: .Fragment, kind: k2, tex: "d2", sampler: "cs", coords: ["pos.x", "pos.y"], compare_value: "0.5f", offsets: [0i32, 1i32] }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_texture_gather(GatherRequest { kind: k2, tex: "t2", sampler: "s", coords: ["pos.x", "pos.y"], offsets: [1i32, 0i32], component: 0u32 }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_texture_gather(GatherRequest { kind: k2a, tex: "t2a", sampler: "s", coords: ["pos.x", "pos.y", "0.0f"], offsets: [0i32, -1i32], component: 1u32 }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_texture_gather(GatherRequest { kind: kc, tex: "tc", sampler: "s", coords: ["pos.x", "pos.y", "1.0f"], component: 2u32 }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_texture_gather(GatherRequest { kind: kca, tex: "tca", sampler: "s", coords: ["pos.x", "pos.y", "1.0f", "0.0f"], component: 3u32 }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_texture_gather_cmp(GatherRequest { kind: k2, comparison: true, tex: "d2", sampler: "cs", coords: ["pos.x", "pos.y"], offsets: [1i32, 0i32], compare_value: .Some("0.5f") }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_texture_gather_cmp(GatherRequest { kind: k2a, comparison: true, tex: "d2a", sampler: "cs", coords: ["pos.x", "pos.y", "0.0f"], compare_value: .Some("0.5f") }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_texture_gather_cmp(GatherRequest { kind: kc, comparison: true, tex: "dc", sampler: "cs", coords: ["pos.x", "pos.y", "1.0f"], compare_value: .Some("0.5f") }, mut flags)?};")
+    push_line(mut body, "  r += ${lower_texture_gather_cmp(GatherRequest { kind: kca, comparison: true, tex: "dca", sampler: "cs", coords: ["pos.x", "pos.y", "1.0f", "0.0f"], compare_value: .Some("0.5f") }, mut flags)?};")
+    push_line(mut body, "  r.y += ${lower_calculate_lod(CalculateLodRequest { stage: .Fragment, kind: k1, tex: "t1", sampler: "s", coords: ["pos.x"], clamped: true })?};")
+    push_line(mut body, "  r.z += ${lower_calculate_lod(CalculateLodRequest { stage: .Fragment, kind: k2, tex: "t2", sampler: "s", coords: ["pos.x", "pos.y"], clamped: false })?};")
+    push_line(mut body, "  r.w += ${lower_calculate_lod(CalculateLodRequest { stage: .Fragment, kind: k3, tex: "t3", sampler: "s", coords: ["pos.x", "pos.y", "pos.z"], clamped: true })?};")
+    push_line(mut body, "  return r;")
+
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(emit_preamble(flags, false)?)
+    push_line(mut out, "fragment float4 f_tex(")
+    push_line(mut out, "  float4 pos [[position]],")
+    push_line(mut out, "  sampler s [[sampler(0)]], sampler cs [[sampler(1)]],")
+    let smp = TexTypeOpts {}
+    let cmp = TexTypeOpts { comparison: true }
+    push_line(mut out, "  ${metal_texture_type(k1, smp)?} t1 [[texture(0)]],")
+    push_line(mut out, "  ${metal_texture_type(k1a, smp)?} t1a [[texture(1)]],")
+    push_line(mut out, "  ${metal_texture_type(k2, smp)?} t2 [[texture(2)]],")
+    push_line(mut out, "  ${metal_texture_type(k2a, smp)?} t2a [[texture(3)]],")
+    push_line(mut out, "  ${metal_texture_type(k3, smp)?} t3 [[texture(4)]],")
+    push_line(mut out, "  ${metal_texture_type(kc, smp)?} tc [[texture(5)]],")
+    push_line(mut out, "  ${metal_texture_type(kca, smp)?} tca [[texture(6)]],")
+    push_line(mut out, "  ${metal_texture_type(k1, cmp)?} d1 [[texture(7)]],")
+    push_line(mut out, "  ${metal_texture_type(k2, cmp)?} d2 [[texture(8)]],")
+    push_line(mut out, "  ${metal_texture_type(k2a, cmp)?} d2a [[texture(9)]],")
+    push_line(mut out, "  ${metal_texture_type(kc, cmp)?} dc [[texture(10)]],")
+    push_line(mut out, "  ${metal_texture_type(kca, cmp)?} dca [[texture(11)]]) {")
+    out.push_bytes(body.view_of())
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_texture_explicit_compute_kernel() -> str fails { WaveError } {
+    let flags = StageInputFlags.none()
+    let k1 = ExtResourceKind.Texture1d { component: COMP_F32 }
+    let k1a = ExtResourceKind.Texture1dArray { component: COMP_F32 }
+    let k2 = ExtResourceKind.Texture2d { component: COMP_F32 }
+    let k2a = ExtResourceKind.Texture2dArray { component: COMP_F32 }
+    let kms = ExtResourceKind.Texture2dMs { component: COMP_F32 }
+    let kmsa = ExtResourceKind.Texture2dMsArray { component: COMP_F32 }
+    let k3 = ExtResourceKind.Texture3d { component: COMP_F32 }
+    let kc = ExtResourceKind.TextureCube { component: COMP_F32 }
+    let kca = ExtResourceKind.TextureCubeArray { component: COMP_F32 }
+
+    let body = std.bytes.Bytes.new()
+    push_line(mut body, "  uint4 d = uint4(0u);")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k1, resource: "t1" }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k1a, resource: "t1a", mip_level: .Some("1u") }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k2, resource: "t2", mip_level: .Some("0u") }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k2a, resource: "t2a" }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: kms, resource: "tms" }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: kmsa, resource: "tmsa" }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k3, resource: "t3", mip_level: .Some("2u") }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: kc, resource: "tc" }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: kca, resource: "tca", mip_level: .Some("0u") }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k2, resource: "d2", mip_level: .Some("0u") }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k1, resource: "u1", is_uav: true }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k1a, resource: "u1a", is_uav: true }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k2, resource: "u2", is_uav: true }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k2a, resource: "u2a", is_uav: true }, mut flags)?};")
+    push_line(mut body, "  d += ${lower_get_dimensions(GetDimensionsRequest { kind: k3, resource: "u3", is_uav: true }, mut flags)?};")
+    push_line(mut body, "  float4 g = ${lower_sample_grad(SampleRequest { stage: .Compute, kind: k2, tex: "t2", sampler: "s", coords: ["0.5f", "0.5f"], ddx: ["0.1f", "0.0f"], ddy: ["0.0f", "0.1f"] }, mut flags)?};")
+    push_line(mut body, "  g.x += ${lower_sample_cmp_level_zero(SampleCmpRequest { stage: .Compute, kind: k2, tex: "d2", sampler: "cs", coords: ["0.5f", "0.5f"], compare_value: "0.5f" }, mut flags)?};")
+    push_line(mut body, "  ${lower_texture_store(TextureStoreRequest { kind: k1, tex: "u1", coords: ["0u"], value: ["g.x", "g.y", "g.z", "g.w"] })?}")
+    push_line(mut body, "  ${lower_texture_store(TextureStoreRequest { kind: k1a, tex: "u1a", coords: ["0u", "0u"], value: ["g.x", "g.y", "g.z", "g.w"] })?}")
+    push_line(mut body, "  ${lower_texture_store(TextureStoreRequest { kind: k2, tex: "u2", coords: ["0u", "0u"], value: ["g.x", "g.y", "g.z", "g.w"], emit_fence: true })?}")
+    push_line(mut body, "  ${lower_texture_store(TextureStoreRequest { kind: k2a, tex: "u2a", coords: ["0u", "0u", "0u"], value: ["g.x", "g.y", "g.z", "g.w"] })?}")
+    push_line(mut body, "  ${lower_texture_store(TextureStoreRequest { kind: k3, tex: "u3", coords: ["0u", "0u", "0u"], value: ["g.x", "g.y", "g.z", "g.w"] })?}")
+    push_line(mut body, "  out[0] = d;")
+
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(emit_preamble(flags, false)?)
+    push_line(mut out, "kernel void k_tex_ext(")
+    push_line(mut out, "  device uint4* out [[buffer(0)]], sampler s [[sampler(0)]], sampler cs [[sampler(1)]],")
+    push_line(mut out, "  texture2d<float, access::sample> t1 [[texture(0)]],")
+    push_line(mut out, "  texture2d_array<float, access::sample> t1a [[texture(1)]],")
+    push_line(mut out, "  texture2d<float, access::sample> t2 [[texture(2)]],")
+    push_line(mut out, "  texture2d_array<float, access::sample> t2a [[texture(3)]],")
+    push_line(mut out, "  texture2d_ms<float, access::read> tms [[texture(4)]],")
+    push_line(mut out, "  texture2d_ms_array<float, access::read> tmsa [[texture(5)]],")
+    push_line(mut out, "  texture3d<float, access::sample> t3 [[texture(6)]],")
+    push_line(mut out, "  texturecube<float, access::sample> tc [[texture(7)]],")
+    push_line(mut out, "  texturecube_array<float, access::sample> tca [[texture(8)]],")
+    push_line(mut out, "  depth2d<float, access::sample> d2 [[texture(9)]],")
+    push_line(mut out, "  texture2d<float, access::write> u1 [[texture(10)]],")
+    push_line(mut out, "  texture2d_array<float, access::write> u1a [[texture(11)]],")
+    push_line(mut out, "  texture2d<float, access::read_write> u2 [[texture(12)]],")
+    push_line(mut out, "  texture2d_array<float, access::write> u2a [[texture(13)]],")
+    push_line(mut out, "  texture3d<float, access::write> u3 [[texture(14)]]) {")
+    out.push_bytes(body.view_of())
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_buffer_compute_kernel() -> str fails { WaveError } {
+    let flags = StageInputFlags.none()
+    let body = std.bytes.Bytes.new()
+    push_line(mut body, "  float4 rf; int4 ri; uint4 ru; half4 rh;")
+    push_line(mut body, "  ${lower_raw_buffer_load(RawBufferLoadRequest { kind: .RawBuffer, dest: "rf", ptr: "c_buf", byte_size: "64ul", index: "0u", mask: 15u32, alignment: 16u32, elem_type: .F32 }, mut flags)?}")
+    push_line(mut body, "  ${lower_raw_buffer_load(RawBufferLoadRequest { kind: .RawBuffer, dest: "ri", ptr: "d_buf", byte_size: "64ul", index: "16u", mask: 5u32, alignment: 4u32, elem_type: .I32 }, mut flags)?}")
+    push_line(mut body, "  ${lower_raw_buffer_load(RawBufferLoadRequest { kind: .StructuredBuffer { stride: 32u32 }, dest: "ru", ptr: "d_buf", byte_size: "128ul", index: "1u", element_offset: .Some("8u"), mask: 3u32, alignment: 8u32, elem_type: .U32 }, mut flags)?}")
+    push_line(mut body, "  ${lower_raw_buffer_load(RawBufferLoadRequest { kind: .StructuredBuffer { stride: 16u32 }, dest: "rh", ptr: "c_buf", byte_size: "64ul", index: "0u", element_offset: .Some("2u"), mask: 10u32, alignment: 2u32, elem_type: .F16 }, mut flags)?}")
+    push_line(mut body, "  ${lower_raw_buffer_store(RawBufferStoreRequest { kind: .RawBuffer, ptr: "d_buf", byte_size: "128ul", index: "0u", values: ["rf.x", "rf.y", "rf.z", "rf.w"], mask: 15u32, alignment: 4u32, elem_type: .F32 }, mut flags)?}")
+    push_line(mut body, "  ${lower_raw_buffer_store(RawBufferStoreRequest { kind: .RawBuffer, ptr: "d_buf", byte_size: "128ul", index: "16u", values: ["ri.x", "0", "ri.z", "0"], mask: 5u32, alignment: 4u32, elem_type: .I32 }, mut flags)?}")
+    push_line(mut body, "  ${lower_raw_buffer_store(RawBufferStoreRequest { kind: .StructuredBuffer { stride: 16u32 }, ptr: "d_buf", byte_size: "128ul", index: "2u", element_offset: .Some("2u"), values: ["half(1.0h)", "rh.y", "half(0.0h)", "rh.w"], mask: 10u32, alignment: 2u32, elem_type: .F16 }, mut flags)?}")
+
+    push_line(mut body, "  float4 tbf; uint4 tbu; int4 tbi; half4 tbh;")
+    push_line(mut body, "  ${lower_buffer_load(BufferLoadRequest { kind: .TypedBuffer { component: COMP_F32 }, dest: "tbf", resource: "tb_f", index: "0u", elem_type: .F32 }, mut flags)?}")
+    push_line(mut body, "  ${lower_buffer_load(BufferLoadRequest { kind: .TypedBuffer { component: COMP_U32 }, dest: "tbu", resource: "tb_u", index: "0u", elem_type: .U32 }, mut flags)?}")
+    push_line(mut body, "  ${lower_buffer_load(BufferLoadRequest { kind: .TypedBuffer { component: COMP_I32 }, dest: "tbi", resource: "tb_i", index: "0u", elem_type: .I32 }, mut flags)?}")
+    push_line(mut body, "  ${lower_buffer_load(BufferLoadRequest { kind: .TypedBuffer { component: COMP_F16 }, dest: "tbh", resource: "tb_h", index: "0u", elem_type: .F16 }, mut flags)?}")
+    push_line(mut body, "  ${lower_buffer_store(BufferStoreRequest { kind: .TypedBuffer { component: COMP_U32 }, resource: "tb_u", index: "1u", values: ["tbu.x", "tbu.y", "tbu.z", "tbu.w"], elem_type: .U32, emit_fence: true }, mut flags)?}")
+    push_line(mut body, "  uint4 sb_v;")
+    push_line(mut body, "  ${lower_buffer_load(BufferLoadRequest { kind: .StructuredBuffer { stride: 16u32 }, dest: "sb_v", resource: "d_buf", byte_size: .Some("128ul"), index: "0u", element_offset: .Some("0u"), elem_type: .U32 }, mut flags)?}")
+    push_line(mut body, "  ${lower_buffer_store(BufferStoreRequest { kind: .RawBuffer, resource: "d_buf", byte_size: .Some("128ul"), index: "32u", values: ["ru.x", "sb_v.x", "0u", "0u"], write_mask: 3u32, elem_type: .U32 }, mut flags)?}")
+    push_line(mut body, "  uint4 dm = ${lower_get_dimensions(GetDimensionsRequest { kind: .TypedBuffer { component: COMP_F32 }, resource: "tb_f" }, mut flags)?} + ${lower_get_dimensions(GetDimensionsRequest { kind: .RawBuffer, resource: "d_buf", byte_size: .Some("128ul") }, mut flags)?} + ${lower_get_dimensions(GetDimensionsRequest { kind: .StructuredBuffer { stride: 16u32 }, resource: "d_buf", byte_size: .Some("128ul") }, mut flags)?};")
+    push_line(mut body, "  out[0] = dm + uint4(as_type<uint>(tbf.x), as_type<uint>(tbi.x), as_type<uint>(float(tbh.x)), 0u);")
+
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(emit_preamble(flags, false)?)
+    push_line(mut out, "kernel void k_buf(")
+    push_line(mut out, "  constant uint* c_buf [[buffer(0)]], device uint* d_buf [[buffer(1)]], device uint4* out [[buffer(2)]],")
+    let rd = TexTypeOpts { access: .Read }
+    let rw = TexTypeOpts { access: .ReadWrite }
+    push_line(mut out, "  ${metal_texture_type(.TypedBuffer { component: COMP_F32 }, rd)?} tb_f [[texture(0)]],")
+    push_line(mut out, "  ${metal_texture_type(.TypedBuffer { component: COMP_U32 }, rw)?} tb_u [[texture(1)]],")
+    push_line(mut out, "  ${metal_texture_type(.TypedBuffer { component: COMP_I32 }, rd)?} tb_i [[texture(2)]],")
+    push_line(mut out, "  ${metal_texture_type(.TypedBuffer { component: COMP_F16 }, rd)?} tb_h [[texture(3)]]) {")
+    out.push_bytes(body.view_of())
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_atomics_compute_kernel() -> str fails { WaveError } {
+    let flags = StageInputFlags.none()
+    let body = std.bytes.Bytes.new()
+    push_line(mut body, "  uint r = 0u; uint acc = 0u;")
+    let ops: [dxil_parse.AtomicOp; 9] = [.Add, .And, .Or, .Xor, .Min, .Max, .UMin, .UMax, .Exchange]
+    for op in ops {
+        push_line(mut body, "  ${lower_atomic_binop(AtomicBinOpRequest { space: .Device, op, base: "db", byte_size: .Some("64ul"), byte_offset: "0u", value: "1u", dest: .Some("r") }, mut flags)?}")
+        push_line(mut body, "  acc += r;")
+        push_line(mut body, "  ${lower_atomic_binop(AtomicBinOpRequest { space: .Threadgroup, op, base: "tg", byte_size: .Some("64ul"), byte_offset: "4u", value: "1u", dest: .Some("r") }, mut flags)?}")
+        push_line(mut body, "  acc += r;")
+    }
+    push_line(mut body, "  ${lower_atomic_binop(AtomicBinOpRequest { space: .Device, op: .Add, base: "db", byte_offset: "8u", value: "2u" }, mut flags)?}")
+    push_line(mut body, "  ${lower_atomic_binop(AtomicBinOpRequest { space: .Threadgroup, op: .Or, base: "tg", byte_offset: "8u", value: "2u" }, mut flags)?}")
+    push_line(mut body, "  ${lower_atomic_compare_exchange(AtomicCmpXchgRequest { space: .Device, base: "db", byte_size: .Some("64ul"), byte_offset: "12u", compare_value: "0u", new_value: "7u", dest: .Some("r") }, mut flags)?}")
+    push_line(mut body, "  acc += r;")
+    push_line(mut body, "  ${lower_atomic_compare_exchange(AtomicCmpXchgRequest { space: .Threadgroup, base: "tg", byte_size: .Some("64ul"), byte_offset: "12u", compare_value: "0u", new_value: "7u", dest: .Some("r") }, mut flags)?}")
+    push_line(mut body, "  out[0] = acc + r;")
+
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(emit_preamble(flags, false)?)
+    push_line(mut out, "kernel void k_atomics(device atomic_uint* db [[buffer(0)]], device uint* out [[buffer(1)]], threadgroup atomic_uint* tg [[threadgroup(0)]]) {")
+    out.push_bytes(body.view_of())
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_indexed_handles_compute_kernel() -> str fails { WaveError } {
+    let h0 = lower_create_handle_from_binding(BindingHandleRequest {
+        class: .Srv
+        space: 0u32
+        lower_reg: 0u32
+        upper_reg: 3u32
+        table_offset_bytes: 0u32
+        table_base_index: 0u32
+        index_expr: "tid"
+    })?
+    let h1 = lower_create_handle_from_binding(BindingHandleRequest {
+        class: .Uav
+        space: 1u32
+        lower_reg: 4u32
+        upper_reg: 11u32
+        table_offset_bytes: 8u32
+        table_base_index: 2u32
+        index_expr: "tid"
+        non_uniform: true
+    })?
+    let h2 = lower_create_handle_from_binding(BindingHandleRequest {
+        class: .Srv
+        space: 2u32
+        lower_reg: 2u32
+        upper_reg: std.u32.MAX
+        table_offset_bytes: 16u32
+        table_base_index: 0u32
+        index_expr: "tid"
+    })?
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    push_line(mut out, "struct PFBuffer { device uint* data; ulong view; ulong meta; };")
+    push_line(mut out, "template<typename T> struct PFTable { constant T* slots; };")
+    push_line(mut out, "static_assert(sizeof(PFBuffer) == 24, \"descriptor ABI\");")
+    push_line(mut out, "kernel void k_indexed(constant uint* root [[buffer(2)]], device uint* out [[buffer(3)]], uint tid [[thread_position_in_grid]]) {")
+    push_line(mut out, "  uint acc = 0u;")
+    push_line(mut out, "  if (${h0.in_bounds_expr}) acc += uint((${h0.table_slot_expr("PFBuffer")?}).meta);")
+    push_line(mut out, "  if (${h1.in_bounds_expr}) acc += uint((${h1.table_slot_expr("PFBuffer")?}).meta);")
+    push_line(mut out, "  if (${h2.in_bounds_expr}) acc += uint((${h2.table_slot_expr("PFBuffer")?}).meta);")
+    push_line(mut out, "  out[tid] = acc;")
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_wave_ballot_only_kernel() -> str fails { WaveError } {
+    // Minimal kernel confirming `emit_preamble` emits only `pf_wave_ballot_u32` (no `pf_wave_all_equal`).
+    let cfg = WaveConfig.for_stage(.Compute)
+    let flags = StageInputFlags.none()
+    let lw = lower_wave_op(cfg, .PrefixBitCount { cond: "out[0] != 0u" }, mut flags)?
+    let pre = emit_preamble(flags, false)?
+    if !pre.contains("pf_wave_ballot_u32") || pre.contains("pf_wave_all_equal") {
+        fail .Invalid("unexpected minimal ballot preamble")
+    }
+    let params: Vec<str> = ["device uint* out [[buffer(0)]]"]
+    for sp in stage_input_parameters(flags) {
+        params.push(sp.clone())
+    }
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(pre)
+    push_line(mut out, "kernel void k_pbc(${join_comma(params)}) { out[pf_lane_idx] = ${lw.expr}; }")
+    finish_str(move out)?
+}
+
+test "live metal4 compilation of all lowered wave texture buffer atomic kernels" {
+    let kernels: Vec<(str, str)> = [
+        ("wave_compute_safe", build_wave_compute_kernel(false)?),
+        ("wave_compute_fast", build_wave_compute_kernel(true)?),
+        ("quad_compute", build_quad_compute_kernel()?),
+        ("wave_quad_fragment", build_wave_quad_fragment_kernel()?),
+        ("wave_ballot_minimal", build_wave_ballot_only_kernel()?),
+        ("texture_sample_fragment", build_texture_sample_fragment_kernel()?),
+        ("texture_explicit_compute", build_texture_explicit_compute_kernel()?),
+        ("buffer_raw_typed_compute", build_buffer_compute_kernel()?),
+        ("atomics_compute", build_atomics_compute_kernel()?),
+        ("indexed_handles_compute", build_indexed_handles_compute_kernel()?),
+    ]
+    assert kernels.len() == 10u64
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let require_metal = match std.sys.Env.var_non_empty("DXIL_WAVE_REQUIRE_METAL") {
+            .Some(v) => v == "1"
+            .None => false
+        }
+        let ok = match find_metal_compiler() {
+            .None => {
+                if require_metal {
+                    std.r#test.fail_msg("DXIL_WAVE_REQUIRE_METAL=1 but xcrun -sdk macosx metal is unavailable")
+                    false
+                } else {
+                    true
+                }
+            }
+            .Some(path) => {
+                assert !path.is_empty()
+                let compiled: u64 = 0u64
+                std.r#test.with_temp_dir("dxil-wave-metal-") { dir =>
+                    for entry in kernels {
+                        let (pass, stderr) = compile_msl_file(dir, entry.0, entry.1)?
+                        if !pass {
+                            std.r#test.fail_msg("metal4.0 compile failed for ${entry.0}: $stderr")
+                        }
+                        compiled += 1u64
+                    }
+                    // Negative check confirming the compiler rejects invalid `as_type<uint>(simd_ballot(...))`.
+                    let bad = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k_bad(device uint* o [[buffer(0)]]) { o[0] = as_type<uint>(simd_ballot(true)); }\n"
+                    let (bad_ok, _) = compile_msl_file(dir, "neg_ballot", bad)?
+                    assert !bad_ok
+                }?
+                compiled == 10u64
+            }
+        }
+        assert ok
+    }
+}

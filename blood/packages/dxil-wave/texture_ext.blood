@@ -1,0 +1,827 @@
+namespace dxil_wave
+
+// Extended DXIL texture and sampler lowering helpers for MSL 4.0.
+//
+// Follows `dxil_emit/texture.blood` and Apple's Metal Shader Converter by
+// representing logical DXIL `Texture1D` and `Texture1DArray` as height-1
+// Metal `texture2d` and `texture2d_array` views (so mip chains, gradients,
+// LOD bias, min-LOD clamps, integer offsets, and depth comparison views all
+// work uniformly; Metal's native `texture1d` cannot hold mip chains).
+//
+// Uses canonical Microsoft `DXIL.rst` opcode numbers:
+//   60 sample (with optional min_lod_clamp)
+//   61 sampleBias
+//   63 sampleGrad
+//   64 sampleCmp
+//   65 sampleCmpLevelZero
+//   67 textureStore
+//   71 checkAccessFullyMapped -> honest WaveError.Unsupported
+//   72 getDimensions (all 12 texture + buffer kinds)
+//   73 textureGather
+//   74 textureGatherCmp
+//   81 calculateLOD
+
+// --- On-demand MSL 4.0 texture helper snippets ---
+
+// Round a floating-point DXIL array slice index to nearest even and clamp to
+// `[0, array_size - 1]`, mapping NaN to 0.
+priv const TEX_LAYER_MSL: str = r#"inline uint pf_tex_layer(float layer, uint array_size) {
+    if (array_size == 0u || isnan(layer)) return 0u;
+    float clamped = clamp(rint(layer), 0.0f, float(array_size - 1u));
+    return uint(clamped);
+}
+"#
+
+priv const TEX_DIMS_1D_MSL: str = r#"template<typename T> inline uint4 pf_tex_dims_1d(T tex, uint mip) {
+    if (is_null_texture(tex)) return uint4(0u);
+    uint mips = tex.get_num_mip_levels();
+    return mip < mips ? uint4(tex.get_width(mip), 0u, 0u, mips) : uint4(0u, 0u, 0u, mips);
+}
+"#
+
+priv const TEX_DIMS_1D_ARRAY_MSL: str = r#"template<typename T> inline uint4 pf_tex_dims_1d_array(T tex, uint mip) {
+    if (is_null_texture(tex)) return uint4(0u);
+    uint mips = tex.get_num_mip_levels();
+    return mip < mips ? uint4(tex.get_width(mip), tex.get_array_size(), 0u, mips) : uint4(0u, 0u, 0u, mips);
+}
+"#
+
+priv const TEX_DIMS_2D_MSL: str = r#"template<typename T> inline uint4 pf_tex_dims_2d(T tex, uint mip) {
+    if (is_null_texture(tex)) return uint4(0u);
+    uint mips = tex.get_num_mip_levels();
+    return mip < mips ? uint4(tex.get_width(mip), tex.get_height(mip), 0u, mips) : uint4(0u, 0u, 0u, mips);
+}
+"#
+
+priv const TEX_DIMS_2D_ARRAY_MSL: str = r#"template<typename T> inline uint4 pf_tex_dims_2d_array(T tex, uint mip) {
+    if (is_null_texture(tex)) return uint4(0u);
+    uint mips = tex.get_num_mip_levels();
+    return mip < mips ? uint4(tex.get_width(mip), tex.get_height(mip), tex.get_array_size(), mips) : uint4(0u, 0u, 0u, mips);
+}
+"#
+
+// Per DXIL.rst, `Texture2DMS` places sample count in component `.w` (c3), not `.z`.
+priv const TEX_DIMS_2D_MS_MSL: str = r#"template<typename T> inline uint4 pf_tex_dims_2d_ms(T tex) {
+    if (is_null_texture(tex)) return uint4(0u);
+    return uint4(tex.get_width(), tex.get_height(), 0u, tex.get_num_samples());
+}
+"#
+
+priv const TEX_DIMS_2D_MS_ARRAY_MSL: str = r#"template<typename T> inline uint4 pf_tex_dims_2d_ms_array(T tex) {
+    if (is_null_texture(tex)) return uint4(0u);
+    return uint4(tex.get_width(), tex.get_height(), tex.get_array_size(), tex.get_num_samples());
+}
+"#
+
+priv const TEX_DIMS_3D_MSL: str = r#"template<typename T> inline uint4 pf_tex_dims_3d(T tex, uint mip) {
+    if (is_null_texture(tex)) return uint4(0u);
+    uint mips = tex.get_num_mip_levels();
+    return mip < mips ? uint4(tex.get_width(mip), tex.get_height(mip), tex.get_depth(mip), mips) : uint4(0u, 0u, 0u, mips);
+}
+"#
+
+priv const TEX_DIMS_UAV_MSL: str = r#"template<typename T> inline uint4 pf_tex_dims_uav_1d(T tex) {
+    return is_null_texture(tex) ? uint4(0u) : uint4(tex.get_width(), 0u, 0u, 0u);
+}
+template<typename T> inline uint4 pf_tex_dims_uav_1d_array(T tex) {
+    return is_null_texture(tex) ? uint4(0u) : uint4(tex.get_width(), tex.get_array_size(), 0u, 0u);
+}
+template<typename T> inline uint4 pf_tex_dims_uav_2d(T tex) {
+    return is_null_texture(tex) ? uint4(0u) : uint4(tex.get_width(), tex.get_height(), 0u, 0u);
+}
+template<typename T> inline uint4 pf_tex_dims_uav_2d_array(T tex) {
+    return is_null_texture(tex) ? uint4(0u) : uint4(tex.get_width(), tex.get_height(), tex.get_array_size(), 0u);
+}
+template<typename T> inline uint4 pf_tex_dims_uav_3d(T tex) {
+    return is_null_texture(tex) ? uint4(0u) : uint4(tex.get_width(), tex.get_height(), tex.get_depth(), 0u);
+}
+"#
+
+// --- Texture access & shape metadata ---
+
+/// MSL 4.0 `access::*` qualifier for textures and `texture_buffer`.
+@derive(Copy, Eq, Hash, Show)
+pub enum TexAccess {
+    Sample
+    Read
+    Write
+    ReadWrite
+}
+
+/// Return the MSL qualifier token (`sample`, `read`, `write`, or `read_write`).
+pub fn TexAccess.msl_name(a: TexAccess) -> str {
+    match a {
+        .Sample => "sample"
+        .Read => "read"
+        .Write => "write"
+        .ReadWrite => "read_write"
+    }
+}
+
+@derive(Eq)
+priv struct TexShape {
+    pub metal_base: str
+    pub depth_base: str
+    pub axes: u64
+    pub array: bool
+    pub cube: bool
+    pub ms: bool
+}
+
+priv fn tex_shape(kind: ExtResourceKind) -> TexShape fails { WaveError } {
+    match kind {
+        .Texture1d { .. } => TexShape {
+            metal_base: "texture2d"
+            depth_base: "depth2d"
+            axes: 1u64
+            array: false
+            cube: false
+            ms: false
+        }
+        .Texture1dArray { .. } => TexShape {
+            metal_base: "texture2d_array"
+            depth_base: "depth2d_array"
+            axes: 1u64
+            array: true
+            cube: false
+            ms: false
+        }
+        .Texture2d { .. } => TexShape {
+            metal_base: "texture2d"
+            depth_base: "depth2d"
+            axes: 2u64
+            array: false
+            cube: false
+            ms: false
+        }
+        .Texture2dArray { .. } => TexShape {
+            metal_base: "texture2d_array"
+            depth_base: "depth2d_array"
+            axes: 2u64
+            array: true
+            cube: false
+            ms: false
+        }
+        .Texture2dMs { .. } => TexShape {
+            metal_base: "texture2d_ms"
+            depth_base: "depth2d_ms"
+            axes: 2u64
+            array: false
+            cube: false
+            ms: true
+        }
+        .Texture2dMsArray { .. } => TexShape {
+            metal_base: "texture2d_ms_array"
+            depth_base: "depth2d_ms_array"
+            axes: 2u64
+            array: true
+            cube: false
+            ms: true
+        }
+        .Texture3d { .. } => TexShape {
+            metal_base: "texture3d"
+            depth_base: ""
+            axes: 3u64
+            array: false
+            cube: false
+            ms: false
+        }
+        .TextureCube { .. } => TexShape {
+            metal_base: "texturecube"
+            depth_base: "depthcube"
+            axes: 3u64
+            array: false
+            cube: true
+            ms: false
+        }
+        .TextureCubeArray { .. } => TexShape {
+            metal_base: "texturecube_array"
+            depth_base: "depthcube_array"
+            axes: 3u64
+            array: true
+            cube: true
+            ms: false
+        }
+        other => fail .Invalid("expected texture resource kind, got ${std.text.show(other)}")
+    }
+}
+
+/// Return `true` iff `kind` supports depth comparison sampling/gather in DXIL
+/// and MSL 4.0 (`1D`, `1DArray`, `2D`, `2DArray`, `Cube`, `CubeArray` with
+/// `f32` component).
+pub fn supports_depth_compare(kind: ExtResourceKind) -> bool {
+    match kind {
+        .Texture1d { component: 9 }
+        | .Texture1dArray { component: 9 }
+        | .Texture2d { component: 9 }
+        | .Texture2dArray { component: 9 }
+        | .TextureCube { component: 9 }
+        | .TextureCubeArray { component: 9 } => true
+        _ => false
+    }
+}
+
+/// View qualifiers for formatting an MSL 4.0 texture or `texture_buffer` type.
+@derive(Copy, Eq, Hash, Show)
+pub struct TexTypeOpts {
+    pub comparison: bool = false
+    pub access: TexAccess = .Sample
+    pub globally_coherent: bool = false
+}
+
+/// Format the MSL 4.0 texture or `texture_buffer` template type for `kind`.
+pub fn metal_texture_type(
+    kind: ExtResourceKind,
+    opts: TexTypeOpts,
+) -> str fails { WaveError } {
+    let comparison = opts.comparison
+    let access = opts.access
+    let coh = if opts.globally_coherent { ", memory_coherence_device" } else { "" }
+    if kind is .TypedBuffer { component } {
+        if comparison {
+            fail .Invalid("typed buffer does not support comparison depth view")
+        }
+        if access == .Sample {
+            fail .Invalid("texture_buffer does not support access::sample")
+        }
+        let elem = component_msl_type(component)?
+        return "texture_buffer<$elem, access::${access.msl_name()}$coh>"
+    }
+    let sh = tex_shape(kind)?
+    let .Some(comp) = kind.component() else {
+        fail .Invalid("texture kind missing component type")
+    }
+    if comparison {
+        if sh.ms {
+            if comp != COMP_F32 {
+                fail .Invalid("depth multisampled texture requires f32 component")
+            }
+            if access != .Read {
+                fail .Invalid("depth multisampled texture requires access::read")
+            }
+            return "${sh.depth_base}<float, access::read>"
+        }
+        if !supports_depth_compare(kind) {
+            fail .Invalid("comparison depth view is not supported for ${std.text.show(kind)}")
+        }
+        if access != .Sample {
+            fail .Invalid("comparison depth view requires access::sample")
+        }
+        return "${sh.depth_base}<float, access::sample>"
+    }
+    if sh.ms && access != .Read {
+        fail .Invalid("multisampled texture requires access::read")
+    }
+    if sh.cube && (access == .Write || access == .ReadWrite) {
+        fail .Invalid("cube texture cannot use write or read_write access in DXIL")
+    }
+    let elem = component_msl_type(comp)?
+    "${sh.metal_base}<$elem, access::${access.msl_name()}$coh>"
+}
+
+// --- Internal coordinate, gradient, layer, and offset formatters ---
+
+priv fn format_spatial(sh: TexShape, ty: str, coords: [str], row_pad: str, label: str) -> str fails { WaveError } {
+    if coords.len() < sh.axes {
+        fail .Invalid("$label expects at least ${sh.axes} spatial coordinate(s), got ${coords.len()}")
+    }
+    let parts: Vec<str> = Vec.with_capacity(sh.axes)
+    for k in 0u64..sh.axes {
+        require_expr(coords[k], "$label[$k]")?
+        parts.push(coords[k].clone())
+    }
+    if sh.axes == 1u64 {
+        "${ty}2(${parts[0]}, $row_pad)"
+    } else {
+        "$ty${sh.axes}(${join_comma(parts)})"
+    }
+}
+
+priv fn format_array_layer_float(
+    tex: str,
+    sh: TexShape,
+    coords: [str],
+    mut flags: StageInputFlags,
+) -> str fails { WaveError } {
+    if coords.len() <= sh.axes {
+        fail .Invalid("array texture operation missing slice coordinate at index ${sh.axes}")
+    }
+    require_expr(coords[sh.axes], "array slice")?
+    flags.needs_tex_layer_helper = true
+    "pf_tex_layer(${coords[sh.axes]}, $tex.get_array_size())"
+}
+
+priv fn format_array_layer_uint(sh: TexShape, coords: [str]) -> str fails { WaveError } {
+    if coords.len() <= sh.axes {
+        fail .Invalid("array texture operation missing integer slice coordinate at index ${sh.axes}")
+    }
+    require_expr(coords[sh.axes], "array slice")?
+    "uint(${coords[sh.axes]})"
+}
+
+priv fn format_const_offset(sh: TexShape, offsets: [i32]) -> str fails { WaveError } {
+    if offsets.is_empty() {
+        return ""
+    }
+    if sh.cube {
+        fail .Invalid("cube textures do not accept integer texel offsets")
+    }
+    if offsets.len() != sh.axes {
+        fail .Invalid("expected ${sh.axes} texel offset component(s), got ${offsets.len()}")
+    }
+    let any_nonzero = false
+    for x in offsets {
+        if x < -8i32 || x > 7i32 {
+            fail .Unsupported("texture offset $x outside Metal [-8, 7] immediate range")
+        }
+        if x != 0i32 {
+            any_nonzero = true
+        }
+    }
+    if !any_nonzero {
+        return ""
+    }
+    if sh.axes == 1u64 {
+        "int2(${offsets[0]}, 0)"
+    } else if sh.axes == 2u64 {
+        "int2(${offsets[0]}, ${offsets[1]})"
+    } else {
+        "int3(${offsets[0]}, ${offsets[1]}, ${offsets[2]})"
+    }
+}
+
+priv fn gradient_fn_name(sh: TexShape) -> str {
+    if sh.cube {
+        "gradientcube"
+    } else if sh.axes == 3u64 {
+        "gradient3d"
+    } else {
+        "gradient2d"
+    }
+}
+
+priv fn gather_component_token(channel: u32) -> str fails { WaveError } {
+    match channel {
+        0 => "component::x"
+        1 => "component::y"
+        2 => "component::z"
+        3 => "component::w"
+        _ => fail .Invalid("textureGather component $channel outside 0..=3")
+    }
+}
+
+priv fn require_fragment_stage(stage: shader_types.ShaderStage, op_name: str, opcode: u32) fails { WaveError } {
+    if stage == .Invalid {
+        fail .Invalid("invalid shader stage for $op_name (dx.op $opcode)")
+    }
+    if stage != .Fragment {
+        fail .Unsupported("$op_name (dx.op $opcode) requires implicit derivatives (Fragment stage only)")
+    }
+}
+
+priv fn require_color_sampleable(kind: ExtResourceKind, comparison: bool, op_name: str) -> TexShape fails { WaveError } {
+    if comparison {
+        fail .Invalid("$op_name requires a non-comparison color texture view")
+    }
+    let sh = tex_shape(kind)?
+    if sh.ms {
+        fail .Invalid("$op_name is not valid on multisampled textures")
+    }
+    let .Some(comp) = kind.component() else {
+        fail .Invalid("$op_name requires a texture component type")
+    }
+    let _ = component_msl_type(comp)?
+    if !component_is_float(comp) {
+        fail .Unsupported("$op_name does not support integer textures (component $comp)")
+    }
+    sh
+}
+
+priv fn require_depth_sampleable(kind: ExtResourceKind, comparison: bool, op_name: str) -> TexShape fails { WaveError } {
+    if !comparison {
+        fail .Invalid("$op_name requires a comparison depth view (depth2d/depth2d_array/depthcube/depthcube_array)")
+    }
+    if !supports_depth_compare(kind) {
+        fail .Invalid("$op_name is not supported on ${std.text.show(kind)}")
+    }
+    tex_shape(kind)?
+}
+
+// --- Request structs ---
+
+/// Input parameters for `sample` (60), `sampleBias` (61), and `sampleGrad` (63).
+@derive(Eq, Show)
+pub struct SampleRequest {
+    pub stage: shader_types.ShaderStage
+    pub kind: ExtResourceKind
+    pub comparison: bool = false
+    pub tex: str
+    pub sampler: str
+    /// Spatial coordinates followed by slice index for array textures.
+    pub coords: Vec<str>
+    /// Optional constant signed integer texel offsets in `[-8, 7]`.
+    pub offsets: Vec<i32> = []
+    /// Optional `bias` expression (used only by `lower_sample_bias`).
+    pub bias: Option<str> = .None
+    /// Optional `ddx` / `ddy` spatial derivatives (used only by `lower_sample_grad`).
+    pub ddx: Vec<str> = []
+    pub ddy: Vec<str> = []
+    /// Optional `min_lod_clamp` expression.
+    pub min_lod_clamp: Option<str> = .None
+}
+
+/// Input parameters for `sampleCmp` (64) and `sampleCmpLevelZero` (65).
+@derive(Eq, Show)
+pub struct SampleCmpRequest {
+    pub stage: shader_types.ShaderStage
+    pub kind: ExtResourceKind
+    pub comparison: bool = true
+    pub tex: str
+    pub sampler: str
+    pub coords: Vec<str>
+    pub compare_value: str
+    pub offsets: Vec<i32> = []
+    /// Optional `min_lod_clamp` expression (valid only for `lower_sample_cmp`).
+    pub min_lod_clamp: Option<str> = .None
+}
+
+/// Input parameters for `textureGather` (73) and `textureGatherCmp` (74).
+@derive(Eq, Show)
+pub struct GatherRequest {
+    pub kind: ExtResourceKind
+    pub comparison: bool = false
+    pub tex: str
+    pub sampler: str
+    pub coords: Vec<str>
+    pub offsets: Vec<i32> = []
+    /// Component selector `0..=3` (`x`, `y`, `z`, `w`). Must be `0` for `textureGatherCmp`.
+    pub component: u32 = 0u32
+    /// Comparison reference value (required for `lower_texture_gather_cmp`).
+    pub compare_value: Option<str> = .None
+}
+
+/// Input parameters for `textureStore` (67).
+@derive(Eq, Show)
+pub struct TextureStoreRequest {
+    pub kind: ExtResourceKind
+    pub comparison: bool = false
+    pub tex: str
+    pub coords: Vec<str>
+    /// Four scalar component expressions `(r, g, b, a)`.
+    pub value: Vec<str>
+    /// DXIL write mask (`15` required; `1..=14` rejected as `.Unsupported`).
+    pub write_mask: u32 = 15u32
+    /// Emit `tex.fence();` after writing (for `access::read_write` UAVs).
+    pub emit_fence: bool = false
+}
+
+/// Input parameters for `getDimensions` (72).
+@derive(Eq, Show)
+pub struct GetDimensionsRequest {
+    pub kind: ExtResourceKind
+    /// Resource expression (Metal texture/depth/`texture_buffer`, or buffer pointer for raw/structured).
+    pub resource: str
+    /// Byte-size expression (required for `RawBuffer` and `StructuredBuffer`).
+    pub byte_size: Option<str> = .None
+    /// Optional mip-level expression (ignored for UAVs; defaults to `0u` for SRVs).
+    pub mip_level: Option<str> = .None
+    /// `true` for UAV (`RWTexture*`) bindings (`.w` returns `0u`, no mip arg).
+    pub is_uav: bool = false
+}
+
+/// Input parameters for `calculateLOD` (81).
+@derive(Eq, Show)
+pub struct CalculateLodRequest {
+    pub stage: shader_types.ShaderStage
+    pub kind: ExtResourceKind
+    pub tex: str
+    pub sampler: str
+    pub coords: Vec<str>
+    pub clamped: bool
+}
+
+// --- Lowering functions ---
+
+/// Lower `dx.op.sample` (60), optionally with `min_lod_clamp` and constant offset.
+pub fn lower_sample(req: SampleRequest, mut flags: StageInputFlags) -> str fails { WaveError } {
+    require_fragment_stage(req.stage, "sample", OP_SAMPLE)?
+    require_expr(req.tex, "texture")?
+    require_expr(req.sampler, "sampler")?
+    let sh = require_color_sampleable(req.kind, req.comparison, "sample")?
+    let args: Vec<str> = [req.sampler.clone(), format_spatial(sh, "float", req.coords, "0.5f", "sample coords")?]
+    if sh.array {
+        args.push(format_array_layer_float(req.tex, sh, req.coords, mut flags)?)
+    }
+    if req.min_lod_clamp is .Some(clamp_expr) {
+        require_expr(clamp_expr, "min_lod_clamp")?
+        args.push("min_lod_clamp($clamp_expr)")
+    }
+    let off = format_const_offset(sh, req.offsets)?
+    if !off.is_empty() {
+        args.push(off)
+    }
+    "${req.tex}.sample(${join_comma(args)})"
+}
+
+/// Lower `dx.op.sampleBias` (61) with `bias`, optional `min_lod_clamp`, and optional offset.
+pub fn lower_sample_bias(req: SampleRequest, mut flags: StageInputFlags) -> str fails { WaveError } {
+    require_fragment_stage(req.stage, "sampleBias", OP_SAMPLE_BIAS)?
+    require_expr(req.tex, "texture")?
+    require_expr(req.sampler, "sampler")?
+    let .Some(bias_expr) = req.bias else {
+        fail .Invalid("sampleBias requires a bias expression")
+    }
+    require_expr(bias_expr, "bias")?
+    let sh = require_color_sampleable(req.kind, req.comparison, "sampleBias")?
+    let args: Vec<str> = [req.sampler.clone(), format_spatial(sh, "float", req.coords, "0.5f", "sampleBias coords")?]
+    if sh.array {
+        args.push(format_array_layer_float(req.tex, sh, req.coords, mut flags)?)
+    }
+    args.push("bias($bias_expr)")
+    if req.min_lod_clamp is .Some(clamp_expr) {
+        require_expr(clamp_expr, "min_lod_clamp")?
+        args.push("min_lod_clamp($clamp_expr)")
+    }
+    let off = format_const_offset(sh, req.offsets)?
+    if !off.is_empty() {
+        args.push(off)
+    }
+    "${req.tex}.sample(${join_comma(args)})"
+}
+
+/// Lower `dx.op.sampleGrad` (63) with `gradient2d`/`gradient3d`/`gradientcube`,
+/// optional `min_lod_clamp`, and optional offset.
+pub fn lower_sample_grad(req: SampleRequest, mut flags: StageInputFlags) -> str fails { WaveError } {
+    if req.stage == .Invalid {
+        fail .Invalid("invalid shader stage for sampleGrad")
+    }
+    require_expr(req.tex, "texture")?
+    require_expr(req.sampler, "sampler")?
+    let sh = require_color_sampleable(req.kind, req.comparison, "sampleGrad")?
+    let dx = format_spatial(sh, "float", req.ddx, "0.0f", "sampleGrad ddx")?
+    let dy = format_spatial(sh, "float", req.ddy, "0.0f", "sampleGrad ddy")?
+    let args: Vec<str> = [req.sampler.clone(), format_spatial(sh, "float", req.coords, "0.5f", "sampleGrad coords")?]
+    if sh.array {
+        args.push(format_array_layer_float(req.tex, sh, req.coords, mut flags)?)
+    }
+    args.push("${gradient_fn_name(sh)}($dx, $dy)")
+    if req.min_lod_clamp is .Some(clamp_expr) {
+        require_expr(clamp_expr, "min_lod_clamp")?
+        args.push("min_lod_clamp($clamp_expr)")
+    }
+    let off = format_const_offset(sh, req.offsets)?
+    if !off.is_empty() {
+        args.push(off)
+    }
+    "${req.tex}.sample(${join_comma(args)})"
+}
+
+/// Lower `dx.op.sampleCmp` (64) against a comparison depth texture (`Fragment` stage).
+pub fn lower_sample_cmp(req: SampleCmpRequest, mut flags: StageInputFlags) -> str fails { WaveError } {
+    require_fragment_stage(req.stage, "sampleCmp", OP_SAMPLE_CMP)?
+    require_expr(req.tex, "texture")?
+    require_expr(req.sampler, "sampler")?
+    require_expr(req.compare_value, "compare_value")?
+    let sh = require_depth_sampleable(req.kind, req.comparison, "sampleCmp")?
+    let args: Vec<str> = [req.sampler.clone(), format_spatial(sh, "float", req.coords, "0.5f", "sampleCmp coords")?]
+    if sh.array {
+        args.push(format_array_layer_float(req.tex, sh, req.coords, mut flags)?)
+    }
+    args.push(req.compare_value.clone())
+    if req.min_lod_clamp is .Some(clamp_expr) {
+        require_expr(clamp_expr, "min_lod_clamp")?
+        args.push("min_lod_clamp($clamp_expr)")
+    }
+    let off = format_const_offset(sh, req.offsets)?
+    if !off.is_empty() {
+        args.push(off)
+    }
+    "${req.tex}.sample_compare(${join_comma(args)})"
+}
+
+/// Lower `dx.op.sampleCmpLevelZero` (65) against a comparison depth texture
+/// (valid in all stages; emits `level(0.0f)`).
+pub fn lower_sample_cmp_level_zero(req: SampleCmpRequest, mut flags: StageInputFlags) -> str fails { WaveError } {
+    if req.stage == .Invalid {
+        fail .Invalid("invalid shader stage for sampleCmpLevelZero")
+    }
+    if req.min_lod_clamp.is_some() {
+        fail .Invalid("sampleCmpLevelZero does not accept min_lod_clamp")
+    }
+    require_expr(req.tex, "texture")?
+    require_expr(req.sampler, "sampler")?
+    require_expr(req.compare_value, "compare_value")?
+    let sh = require_depth_sampleable(req.kind, req.comparison, "sampleCmpLevelZero")?
+    let args: Vec<str> = [req.sampler.clone(), format_spatial(sh, "float", req.coords, "0.5f", "sampleCmpLevelZero coords")?]
+    if sh.array {
+        args.push(format_array_layer_float(req.tex, sh, req.coords, mut flags)?)
+    }
+    args.push(req.compare_value.clone())
+    args.push("level(0.0f)")
+    let off = format_const_offset(sh, req.offsets)?
+    if !off.is_empty() {
+        args.push(off)
+    }
+    "${req.tex}.sample_compare(${join_comma(args)})"
+}
+
+/// Lower `dx.op.textureGather` (73) for 2D, 2DArray, Cube, and CubeArray views.
+pub fn lower_texture_gather(req: GatherRequest, mut flags: StageInputFlags) -> str fails { WaveError } {
+    if req.comparison {
+        fail .Invalid("textureGather requires a non-comparison texture view; use textureGatherCmp for depth")
+    }
+    require_expr(req.tex, "texture")?
+    require_expr(req.sampler, "sampler")?
+    let sh = tex_shape(req.kind)?
+    if sh.ms || (!sh.cube && sh.axes != 2u64) {
+        fail .Invalid("textureGather requires Texture2D, Texture2DArray, TextureCube, or TextureCubeArray")
+    }
+    let .Some(comp) = req.kind.component() else {
+        fail .Invalid("textureGather missing component type")
+    }
+    let _ = component_msl_type(comp)?
+    let ch = gather_component_token(req.component)?
+    let args: Vec<str> = [req.sampler.clone(), format_spatial(sh, "float", req.coords, "0.5f", "textureGather coords")?]
+    if sh.array {
+        args.push(format_array_layer_float(req.tex, sh, req.coords, mut flags)?)
+    }
+    let off = format_const_offset(sh, req.offsets)?
+    if !off.is_empty() {
+        args.push(off)
+    }
+    args.push(ch)
+    "${req.tex}.gather(${join_comma(args)})"
+}
+
+/// Lower `dx.op.textureGatherCmp` (74) for depth 2D, 2DArray, Cube, and CubeArray views.
+pub fn lower_texture_gather_cmp(req: GatherRequest, mut flags: StageInputFlags) -> str fails { WaveError } {
+    require_expr(req.tex, "texture")?
+    require_expr(req.sampler, "sampler")?
+    let .Some(cmp_val) = req.compare_value else {
+        fail .Invalid("textureGatherCmp requires a compare_value expression")
+    }
+    require_expr(cmp_val, "compare_value")?
+    if req.component > 3u32 {
+        fail .Invalid("textureGatherCmp component ${req.component} outside 0..=3")
+    }
+    if req.component != 0u32 {
+        fail .Unsupported("textureGatherCmp only supports component 0 on single-channel depth textures")
+    }
+    let sh = require_depth_sampleable(req.kind, req.comparison, "textureGatherCmp")?
+    if !sh.cube && sh.axes != 2u64 {
+        fail .Invalid("textureGatherCmp requires depth2d, depth2d_array, depthcube, or depthcube_array")
+    }
+    let args: Vec<str> = [req.sampler.clone(), format_spatial(sh, "float", req.coords, "0.5f", "textureGatherCmp coords")?]
+    if sh.array {
+        args.push(format_array_layer_float(req.tex, sh, req.coords, mut flags)?)
+    }
+    args.push(cmp_val.clone())
+    let off = format_const_offset(sh, req.offsets)?
+    if !off.is_empty() {
+        args.push(off)
+    }
+    "${req.tex}.gather_compare(${join_comma(args)})"
+}
+
+/// Lower `dx.op.calculateLOD` (81) (`Fragment` stage only).
+/// Array textures omit the slice index per MSL `calculate_{clamped,unclamped}_lod`.
+pub fn lower_calculate_lod(req: CalculateLodRequest) -> str fails { WaveError } {
+    require_fragment_stage(req.stage, "calculateLOD", OP_CALCULATE_LOD)?
+    require_expr(req.tex, "texture")?
+    require_expr(req.sampler, "sampler")?
+    let sh = tex_shape(req.kind)?
+    if sh.ms {
+        fail .Invalid("calculateLOD is not valid on multisampled textures")
+    }
+    let coord = format_spatial(sh, "float", req.coords, "0.5f", "calculateLOD coords")?
+    let method = if req.clamped { "calculate_clamped_lod" } else { "calculate_unclamped_lod" }
+    "${req.tex}.$method(${req.sampler}, $coord)"
+}
+
+/// Lower `dx.op.getDimensions` (72) across all 12 texture and buffer resource
+/// kinds, returning an MSL expression yielding `uint4(w, h, d_or_layers, mips_or_samples)`.
+pub fn lower_get_dimensions(req: GetDimensionsRequest, mut flags: StageInputFlags) -> str fails { WaveError } {
+    require_expr(req.resource, "resource")?
+    if req.kind.is_buffer() {
+        if req.mip_level is .Some(m) && !m.trim().is_empty() {
+            fail .Invalid("buffer getDimensions does not accept a mip level")
+        }
+        return lower_buffer_dimensions(req.kind, req.resource, req.byte_size, mut flags)?
+    }
+    let tex = req.resource
+    match req.kind {
+        .Texture2dMs { .. } => {
+            if req.is_uav {
+                fail .Invalid("Texture2DMS cannot be a UAV")
+            }
+            if has_non_empty_opt(req.mip_level) {
+                fail .Invalid("Texture2DMS getDimensions does not accept a mip level")
+            }
+            flags.needs_tex_dims_2d_ms = true
+            "pf_tex_dims_2d_ms($tex)"
+        }
+        .Texture2dMsArray { .. } => {
+            if req.is_uav {
+                fail .Invalid("Texture2DMSArray cannot be a UAV")
+            }
+            if has_non_empty_opt(req.mip_level) {
+                fail .Invalid("Texture2DMSArray getDimensions does not accept a mip level")
+            }
+            flags.needs_tex_dims_2d_ms_array = true
+            "pf_tex_dims_2d_ms_array($tex)"
+        }
+        _ => {
+            if req.is_uav {
+                flags.needs_tex_dims_uav = true
+                match req.kind {
+                    .Texture1d { .. } => "pf_tex_dims_uav_1d($tex)"
+                    .Texture1dArray { .. } => "pf_tex_dims_uav_1d_array($tex)"
+                    .Texture2d { .. } => "pf_tex_dims_uav_2d($tex)"
+                    .Texture2dArray { .. } => "pf_tex_dims_uav_2d_array($tex)"
+                    .Texture3d { .. } => "pf_tex_dims_uav_3d($tex)"
+                    .TextureCube { .. } | .TextureCubeArray { .. } => {
+                        fail .Invalid("cube textures cannot be UAVs in DXIL")
+                    }
+                    _ => fail .Invalid("unexpected texture kind for UAV getDimensions")
+                }
+            } else {
+                let mip: str = match req.mip_level {
+                    .Some(m) if !m.trim().is_empty() => "uint($m)"
+                    _ => "0u"
+                }
+                match req.kind {
+                    .Texture1d { .. } => {
+                        flags.needs_tex_dims_1d = true
+                        "pf_tex_dims_1d($tex, $mip)"
+                    }
+                    .Texture1dArray { .. } => {
+                        flags.needs_tex_dims_1d_array = true
+                        "pf_tex_dims_1d_array($tex, $mip)"
+                    }
+                    .Texture2d { .. } | .TextureCube { .. } => {
+                        flags.needs_tex_dims_2d = true
+                        "pf_tex_dims_2d($tex, $mip)"
+                    }
+                    .Texture2dArray { .. } | .TextureCubeArray { .. } => {
+                        flags.needs_tex_dims_2d_array = true
+                        "pf_tex_dims_2d_array($tex, $mip)"
+                    }
+                    .Texture3d { .. } => {
+                        flags.needs_tex_dims_3d = true
+                        "pf_tex_dims_3d($tex, $mip)"
+                    }
+                    _ => fail .Invalid("unexpected texture kind for getDimensions")
+                }
+            }
+        }
+    }
+}
+
+/// Lower `dx.op.textureStore` (67) for 1D, 1DArray, 2D, 2DArray, and 3D UAVs.
+pub fn lower_texture_store(req: TextureStoreRequest) -> str fails { WaveError } {
+    if req.comparison {
+        fail .Invalid("textureStore cannot write to a comparison depth view")
+    }
+    require_expr(req.tex, "texture")?
+    if req.write_mask == 0u32 || req.write_mask > 15u32 {
+        fail .Invalid("textureStore write mask ${req.write_mask} outside 1..=15")
+    }
+    if req.write_mask != 15u32 {
+        fail .Unsupported("partial textureStore write mask ${req.write_mask} is not supported; require full mask 15")
+    }
+    if req.value.len() != 4u64 {
+        fail .Invalid("textureStore expects 4 value components, got ${req.value.len()}")
+    }
+    for k in 0u64..4u64 {
+        require_expr(req.value[k], "textureStore value[$k]")?
+    }
+    let sh = tex_shape(req.kind)?
+    if sh.cube || sh.ms {
+        fail .Invalid("textureStore is not valid on cube or multisampled textures")
+    }
+    let .Some(comp) = req.kind.component() else {
+        fail .Invalid("textureStore missing component type")
+    }
+    let elem = component_msl_type(comp)?
+    let coord = format_spatial(sh, "uint", req.coords, "0u", "textureStore coords")?
+    let val = "${elem}4(${join_comma(req.value)})"
+    let call: str = if sh.array {
+        let layer = format_array_layer_uint(sh, req.coords)?
+        "${req.tex}.write($val, $coord, $layer);"
+    } else {
+        "${req.tex}.write($val, $coord);"
+    }
+    if req.emit_fence {
+        "$call ${req.tex}.fence();"
+    } else {
+        call
+    }
+}
+
+/// Lower `dx.op.checkAccessFullyMapped` (71). Always fails honestly with
+/// `WaveError.Unsupported` rather than fabricating sparse residency feedback.
+pub fn lower_check_access_fully_mapped(_status_expr: str) -> str fails { WaveError } {
+    fail .Unsupported(
+        "checkAccessFullyMapped (dx.op $OP_CHECK_ACCESS_FULLY_MAPPED) requires sparse/tiled residency feedback which is not supported",
+    )
+}

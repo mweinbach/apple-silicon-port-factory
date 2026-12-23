@@ -1,0 +1,582 @@
+namespace dxil_wave
+
+// DXIL SM 6.0+ wave and quad intrinsic lowering to MSL 4.0 simdgroup and
+// quadgroup builtins.
+//
+// Supported opcodes (16 lowered):
+//   110 waveIsFirstLane      -> simd_is_first()
+//   111 waveGetLaneIndex     -> pf_lane_idx ([[thread_index_in_simdgroup]])
+//   112 waveGetLaneCount     -> pf_lane_cnt ([[threads_per_simdgroup]])
+//   113 waveAnyTrue          -> simd_any(cond)
+//   114 waveAllTrue          -> simd_all(cond)
+//   115 waveActiveAllEqual   -> pf_wave_all_equal(val) (f32/f16/i32/u32/bool)
+//   116 waveActiveBallot     -> uint4(pf_wave_ballot_u32(cond, pf_lane_cnt), 0u, 0u, 0u)
+//   117 waveReadLaneAt       -> simd_shuffle(val, ushort(lane))
+//   118 waveReadLaneFirst    -> simd_broadcast_first(val)
+//   119 waveActiveOp         -> simd_{sum,product,min,max}
+//   120 waveActiveBit        -> simd_{and,or,xor}
+//   121 wavePrefixOp         -> simd_prefix_exclusive_{sum,product}
+//   122 quadReadLaneAt       -> quad_shuffle(val, ushort(lane))
+//   123 quadOp               -> quad_shuffle_xor(val, ushort(1u|2u|3u))
+//   135 waveAllBitCount      -> popcount(pf_wave_ballot_u32(cond, pf_lane_cnt))
+//   136 wavePrefixBitCount   -> popcount(pf_wave_ballot_u32(cond, pf_lane_cnt) & ((1u << pf_lane_idx) - 1u))
+//
+// Explicitly rejected with `WaveError.Unsupported`:
+//   165 waveMatch, 166 waveMultiPrefixOp, 167 waveMultiPrefixBitCount, 222 quadVote,
+//   target lane width > 32, f64 operands, vertex/hull/domain/geometry/RT wave ops,
+//   quad ops outside pixel (Fragment) or compute stages, and wavePrefixOp Min/Max.
+//
+// Note on `simd_ballot` in MSL 4.0:
+//   `simd_ballot` returns `metal::simd_vote` (an opaque 64-bit wrapper), so
+//   `as_type<uint>(simd_ballot(cond))` is rejected by Apple's Metal compiler.
+//   `pf_wave_ballot_u32` extracts `uint(simd_vote::vote_t(simd_ballot(cond)))`
+//   and clears any unspecified bits at or above `lane_count` (guarded for
+//   `lane_count <= 32` with zero shift UB).
+
+// MSL 4.0 helper snippets emitted on demand by `emit_preamble`.
+priv const WAVE_BALLOT_MSL: str = r#"inline uint pf_wave_ballot_u32(bool cond, uint lane_count) {
+    uint mask = lane_count >= 32u ? 0xffffffffu : ((1u << lane_count) - 1u);
+    return uint(simd_vote::vote_t(simd_ballot(cond))) & mask;
+}
+"#
+
+priv const WAVE_ALL_EQUAL_INT_MSL: str = r#"inline bool pf_wave_all_equal(int x) {
+    return simd_all(x == simd_broadcast_first(x));
+}
+inline bool pf_wave_all_equal(uint x) {
+    return simd_all(x == simd_broadcast_first(x));
+}
+inline bool pf_wave_all_equal(bool x) {
+    uint b = uint(x);
+    return simd_all(b == simd_broadcast_first(b));
+}
+"#
+
+// Per HLSL/DXIL semantics: returns `true` iff all active lanes hold equal
+// values; `NaN != NaN` yields `false` even for a single-lane active wave or
+// when every active lane carries identical quiet-NaN bits; `-0.0 == +0.0` is
+// `true`. `simd_broadcast_first` runs unconditionally so the active mask stays
+// unchanged across lanes.
+priv const WAVE_ALL_EQUAL_FP_MSL: str = r#"inline bool pf_wave_all_equal(float x) {
+    float first = simd_broadcast_first(x);
+    return simd_all(!isnan(x) && !isnan(first) && (x == first));
+}
+inline bool pf_wave_all_equal(half x) {
+    half first = simd_broadcast_first(x);
+    return simd_all(!isnan(x) && !isnan(first) && (x == first));
+}
+"#
+
+// --- Enums & configuration ---
+
+/// Signedness flag (`sop`) carried by `dx.op.waveActiveOp` and `dx.op.wavePrefixOp`.
+@derive(Copy, Eq, Hash, Show)
+pub enum WaveSignedness {
+    /// `0` in DXIL (required for floating-point overloads).
+    Signed
+    /// `1` in DXIL (unsigned integer interpretation).
+    Unsigned
+}
+
+/// Decode a DXIL wave signedness immediate (`0` = signed, `1` = unsigned).
+pub fn WaveSignedness.from_dxil(code: u32) -> WaveSignedness fails { WaveError } {
+    match code {
+        0 => .Signed
+        1 => .Unsigned
+        _ => fail .Invalid("DXIL wave signedness $code outside 0..=1")
+    }
+}
+
+/// Reduction operator for `dx.op.waveActiveOp` (119).
+@derive(Copy, Eq, Hash, Show)
+pub enum WaveReduceOp {
+    Sum
+    Product
+    Min
+    Max
+}
+
+/// Decode a DXIL `WaveOpKind` immediate (`0` = Sum, `1` = Product, `2` = Min, `3` = Max).
+pub fn WaveReduceOp.from_dxil(code: u32) -> WaveReduceOp fails { WaveError } {
+    match code {
+        0 => .Sum
+        1 => .Product
+        2 => .Min
+        3 => .Max
+        _ => fail .Invalid("DXIL waveActiveOp kind $code outside 0..=3")
+    }
+}
+
+/// Bitwise reduction operator for `dx.op.waveActiveBit` (120).
+@derive(Copy, Eq, Hash, Show)
+pub enum WaveBitOp {
+    And
+    Or
+    Xor
+}
+
+/// Decode a DXIL `WaveBitOpKind` immediate (`0` = And, `1` = Or, `2` = Xor).
+pub fn WaveBitOp.from_dxil(code: u32) -> WaveBitOp fails { WaveError } {
+    match code {
+        0 => .And
+        1 => .Or
+        2 => .Xor
+        _ => fail .Invalid("DXIL waveActiveBit kind $code outside 0..=2")
+    }
+}
+
+/// Exclusive prefix operator for `dx.op.wavePrefixOp` (121).
+/// `Min` and `Max` are not defined in DXIL `WavePrefixOp` and fail `.Unsupported`.
+@derive(Copy, Eq, Hash, Show)
+pub enum WavePrefixKind {
+    Sum
+    Product
+    Min
+    Max
+}
+
+/// Decode a DXIL `wavePrefixOp` kind immediate (`0` = Sum, `1` = Product;
+/// `2`/`3` fail `.Unsupported`).
+pub fn WavePrefixKind.from_dxil(code: u32) -> WavePrefixKind fails { WaveError } {
+    match code {
+        0 => .Sum
+        1 => .Product
+        2 => .Min
+        3 => .Max
+        _ => fail .Invalid("DXIL wavePrefixOp kind $code outside 0..=3")
+    }
+}
+
+/// Neighbor direction for `dx.op.quadOp` (123).
+@derive(Copy, Eq, Hash, Show)
+pub enum QuadDir {
+    /// `0` in DXIL (`quad_shuffle_xor(val, ushort(1u))`).
+    ReadAcrossX
+    /// `1` in DXIL (`quad_shuffle_xor(val, ushort(2u))`).
+    ReadAcrossY
+    /// `2` in DXIL (`quad_shuffle_xor(val, ushort(3u))`).
+    ReadAcrossDiagonal
+}
+
+/// Decode a DXIL `QuadOpKind` immediate (`0` = X, `1` = Y, `2` = Diagonal).
+pub fn QuadDir.from_dxil(code: u32) -> QuadDir fails { WaveError } {
+    match code {
+        0 => .ReadAcrossX
+        1 => .ReadAcrossY
+        2 => .ReadAcrossDiagonal
+        _ => fail .Invalid("DXIL quadOp direction $code outside 0..=2")
+    }
+}
+
+/// Return the XOR lane mask (`1`, `2`, or `3`) for `d`.
+pub fn QuadDir.xor_mask(d: QuadDir) -> u32 {
+    match d {
+        .ReadAcrossX => 1u32
+        .ReadAcrossY => 2u32
+        .ReadAcrossDiagonal => 3u32
+    }
+}
+
+/// Stage and hardware wave-width configuration passed to wave/quad lowering.
+@derive(Copy, Eq, Show)
+pub struct WaveConfig {
+    pub stage: shader_types.ShaderStage
+    /// Target simdgroup lane width (`<= 32` for Apple Silicon).
+    pub lane_width: u32 = APPLE_SIMDGROUP_WIDTH
+    /// Whether DXIL `WaveOpsIncludeHelperLanes` is requested (unsupported on Metal).
+    pub include_helper_lanes: bool = false
+}
+
+/// Construct a default 32-lane `WaveConfig` for `stage`.
+pub fn WaveConfig.for_stage(stage: shader_types.ShaderStage) -> WaveConfig {
+    WaveConfig { stage, lane_width: APPLE_SIMDGROUP_WIDTH, include_helper_lanes: false }
+}
+
+/// Structured wave or quad intrinsic invocation to lower.
+@derive(Eq, Show)
+pub enum WaveOp {
+    IsFirstLane
+    GetLaneIndex
+    GetLaneCount
+    AnyTrue { cond: str }
+    AllTrue { cond: str }
+    ActiveAllEqual { value: str, ty: ScalarType }
+    ActiveBallot { cond: str }
+    ReadLaneAt { value: str, lane: str, ty: ScalarType }
+    ReadLaneFirst { value: str, ty: ScalarType }
+    ActiveOp { value: str, ty: ScalarType, op: WaveReduceOp, sign: WaveSignedness }
+    ActiveBit { value: str, ty: ScalarType, op: WaveBitOp }
+    PrefixOp { value: str, ty: ScalarType, op: WavePrefixKind, sign: WaveSignedness }
+    QuadReadLaneAt { value: str, lane: str, lane_const: Option<u32>, ty: ScalarType }
+    QuadOp { value: str, ty: ScalarType, dir: QuadDir }
+    AllBitCount { cond: str }
+    PrefixBitCount { cond: str }
+    Match { value: str, ty: ScalarType }
+    MultiPrefixOp { value: str, ty: ScalarType }
+    MultiPrefixBitCount { cond: str }
+    QuadVote { cond: str, all: bool }
+}
+
+/// Return the canonical DXIL opcode number for `op`.
+pub fn WaveOp.opcode(op: WaveOp) -> u32 {
+    match op {
+        .IsFirstLane => OP_WAVE_IS_FIRST_LANE
+        .GetLaneIndex => OP_WAVE_GET_LANE_INDEX
+        .GetLaneCount => OP_WAVE_GET_LANE_COUNT
+        .AnyTrue { .. } => OP_WAVE_ANY_TRUE
+        .AllTrue { .. } => OP_WAVE_ALL_TRUE
+        .ActiveAllEqual { .. } => OP_WAVE_ACTIVE_ALL_EQUAL
+        .ActiveBallot { .. } => OP_WAVE_ACTIVE_BALLOT
+        .ReadLaneAt { .. } => OP_WAVE_READ_LANE_AT
+        .ReadLaneFirst { .. } => OP_WAVE_READ_LANE_FIRST
+        .ActiveOp { .. } => OP_WAVE_ACTIVE_OP
+        .ActiveBit { .. } => OP_WAVE_ACTIVE_BIT
+        .PrefixOp { .. } => OP_WAVE_PREFIX_OP
+        .QuadReadLaneAt { .. } => OP_QUAD_READ_LANE_AT
+        .QuadOp { .. } => OP_QUAD_OP
+        .AllBitCount { .. } => OP_WAVE_ALL_BIT_COUNT
+        .PrefixBitCount { .. } => OP_WAVE_PREFIX_BIT_COUNT
+        .Match { .. } => OP_WAVE_MATCH
+        .MultiPrefixOp { .. } => OP_WAVE_MULTI_PREFIX_OP
+        .MultiPrefixBitCount { .. } => OP_WAVE_MULTI_PREFIX_BIT_COUNT
+        .QuadVote { .. } => OP_QUAD_VOTE
+    }
+}
+
+/// Return `true` iff `opcode` is a DXIL SM 6.0-6.7 wave or quad opcode.
+pub fn is_wave_opcode(opcode: u32) -> bool {
+    (opcode >= OP_WAVE_IS_FIRST_LANE && opcode <= OP_QUAD_OP)
+        || opcode == OP_WAVE_ALL_BIT_COUNT
+        || opcode == OP_WAVE_PREFIX_BIT_COUNT
+        || (opcode >= OP_WAVE_MATCH && opcode <= OP_WAVE_MULTI_PREFIX_BIT_COUNT)
+        || opcode == OP_IS_HELPER_LANE
+        || opcode == OP_QUAD_VOTE
+}
+
+/// Return `true` iff `opcode` is one of the 16 lowered wave/quad opcodes.
+pub fn is_lowered_wave_opcode(opcode: u32) -> bool {
+    (opcode >= OP_WAVE_IS_FIRST_LANE && opcode <= OP_QUAD_OP)
+        || opcode == OP_WAVE_ALL_BIT_COUNT
+        || opcode == OP_WAVE_PREFIX_BIT_COUNT
+}
+
+/// Result of lowering a single wave or quad intrinsic.
+@derive(Eq, Show)
+pub struct LoweredWave {
+    pub opcode: u32
+    /// Exact MSL 4.0 expression evaluating the intrinsic.
+    pub expr: str
+    /// MSL result type of `expr`.
+    pub result_type: WaveValueType
+    /// Stage inputs and preamble helpers required solely by this expression.
+    pub flags: StageInputFlags
+    /// True in fragment shaders when default DXIL semantics exclude helper lanes
+    /// (`if (!simd_is_helper_thread())`). False for lane index/count and quad ops.
+    pub needs_helper_guard: bool
+}
+
+/// Validate a parsed `dxil_parse.WaveContext` against `cfg.lane_width`.
+/// Ensures an explicit DXIL `[WaveSize(min[, max])]` range is well-formed and
+/// admits `cfg.lane_width` (32 on Apple Silicon).
+pub fn validate_wave_context(ctx: dxil_parse.WaveContext, cfg: WaveConfig) fails { WaveError } {
+    validate_lane_width(cfg.lane_width)?
+    if ctx.size is .Some((min_w, max_w)) {
+        if min_w < DXIL_MIN_WAVE_SIZE
+            || min_w > DXIL_MAX_WAVE_SIZE
+            || !is_pow2_u32(min_w)
+            || max_w < min_w
+            || max_w > DXIL_MAX_WAVE_SIZE
+            || !is_pow2_u32(max_w)
+        {
+            fail .Invalid("malformed DXIL WaveSize range ($min_w, $max_w)")
+        }
+        if cfg.lane_width < min_w || cfg.lane_width > max_w {
+            fail .Unsupported(
+                "DXIL WaveSize range $min_w..=$max_w excludes target lane width ${cfg.lane_width}",
+            )
+        }
+    }
+}
+
+priv fn validate_lane_width(lane_width: u32) fails { WaveError } {
+    if lane_width > APPLE_SIMDGROUP_WIDTH {
+        fail .Unsupported(
+            "requested wave lane width $lane_width exceeds Apple Silicon ${APPLE_SIMDGROUP_WIDTH}-lane simdgroup",
+        )
+    }
+    if lane_width < DXIL_MIN_WAVE_SIZE || !is_pow2_u32(lane_width) {
+        fail .Invalid(
+            "invalid wave lane width $lane_width (expected power of two in $DXIL_MIN_WAVE_SIZE..=$APPLE_SIMDGROUP_WIDTH)",
+        )
+    }
+}
+
+priv fn validate_wave_stage(stage: shader_types.ShaderStage, opcode: u32, is_quad: bool) fails { WaveError } {
+    if stage == .Invalid {
+        fail .Invalid("invalid shader stage for wave opcode $opcode")
+    }
+    if is_quad {
+        if stage != .Compute && stage != .Fragment {
+            fail .Unsupported(
+                "quad opcode $opcode is only supported in pixel (Fragment) or compute shaders, got ${stage.as_str()}",
+            )
+        }
+        return
+    }
+    match stage {
+        .Compute | .Fragment | .Mesh | .Amplification => {}
+        other => {
+            fail .Unsupported(
+                "wave opcode $opcode is not supported in ${other.as_str()} shaders on MSL 4.0",
+            )
+        }
+    }
+}
+
+priv fn reject_f64(ty: ScalarType, what: str) fails { WaveError } {
+    if ty == .F64 {
+        fail .Unsupported("$what does not support f64 operands in MSL 4.0")
+    }
+}
+
+priv fn shuffle_expr(builtin: str, value: str, lane_arg: str, ty: ScalarType) -> str fails { WaveError } {
+    reject_f64(ty, builtin)?
+    match ty {
+        .Bool => "bool($builtin(uint($value), $lane_arg))"
+        .I32 => "$builtin(as_type<int>($value), $lane_arg)"
+        .U32 => "$builtin(as_type<uint>($value), $lane_arg)"
+        .F16 | .F32 => "$builtin($value, $lane_arg)"
+        .F64 => fail .Unsupported("$builtin does not support f64 operands in MSL 4.0")
+    }
+}
+
+priv fn broadcast_first_expr(value: str, ty: ScalarType) -> str fails { WaveError } {
+    reject_f64(ty, "waveReadLaneFirst")?
+    match ty {
+        .Bool => "bool(simd_broadcast_first(uint($value)))"
+        .I32 => "simd_broadcast_first(as_type<int>($value))"
+        .U32 => "simd_broadcast_first(as_type<uint>($value))"
+        .F16 | .F32 => "simd_broadcast_first($value)"
+        .F64 => fail .Unsupported("waveReadLaneFirst does not support f64 operands in MSL 4.0")
+    }
+}
+
+priv fn check_arith_type(
+    ty: ScalarType,
+    sign: WaveSignedness,
+    what: str,
+) -> (bool, bool) fails { WaveError } {
+    // Returns `(is_float, is_unsigned_int)`.
+    match ty {
+        .Bool => fail .Invalid("$what does not accept bool operands")
+        .F64 => fail .Unsupported("$what does not support f64 operands in MSL 4.0")
+        .F16 | .F32 => {
+            if sign != .Signed {
+                fail .Invalid("$what floating-point overload requires signed (0) flag")
+            }
+            (true, false)
+        }
+        .I32 | .U32 => (false, sign == .Unsigned)
+    }
+}
+
+/// Lower a single DXIL wave or quad intrinsic into an exact MSL 4.0 expression,
+/// merging any required stage inputs and preamble helpers into `flags`.
+pub fn lower_wave_op(
+    cfg: WaveConfig,
+    op: WaveOp,
+    mut flags: StageInputFlags,
+) -> LoweredWave fails { WaveError } {
+    let opcode = op.opcode()
+    let is_quad = opcode == OP_QUAD_READ_LANE_AT || opcode == OP_QUAD_OP || opcode == OP_QUAD_VOTE
+    validate_lane_width(cfg.lane_width)?
+    validate_wave_stage(cfg.stage, opcode, is_quad)?
+    if cfg.include_helper_lanes && cfg.stage == .Fragment && !is_quad {
+        fail .Unsupported("WaveOpsIncludeHelperLanes is not supported on MSL 4.0")
+    }
+
+    let local = StageInputFlags.none()
+    let helper_guard = cfg.stage == .Fragment
+        && !is_quad
+        && opcode != OP_WAVE_GET_LANE_INDEX
+        && opcode != OP_WAVE_GET_LANE_COUNT
+
+    let (expr, rty): (str, WaveValueType) = match op {
+        .IsFirstLane => ("simd_is_first()", .Scalar(.Bool))
+        .GetLaneIndex => {
+            local.needs_lane_index = true
+            (MSL_LANE_INDEX_PARAM.clone(), .Scalar(.U32))
+        }
+        .GetLaneCount => {
+            local.needs_lane_count = true
+            (MSL_LANE_COUNT_PARAM.clone(), .Scalar(.U32))
+        }
+        .AnyTrue { cond } => {
+            require_expr(cond, "waveAnyTrue condition")?
+            ("simd_any($cond)", .Scalar(.Bool))
+        }
+        .AllTrue { cond } => {
+            require_expr(cond, "waveAllTrue condition")?
+            ("simd_all($cond)", .Scalar(.Bool))
+        }
+        .ActiveAllEqual { value, ty } => {
+            require_expr(value, "waveActiveAllEqual value")?
+            reject_f64(ty, "waveActiveAllEqual")?
+            let arg: str = match ty {
+                .Bool => {
+                    local.needs_all_equal_helper = true
+                    "bool($value)"
+                }
+                .I32 => {
+                    local.needs_all_equal_helper = true
+                    "as_type<int>($value)"
+                }
+                .U32 => {
+                    local.needs_all_equal_helper = true
+                    "as_type<uint>($value)"
+                }
+                .F16 => {
+                    local.needs_all_equal_fp_safe = true
+                    "half($value)"
+                }
+                .F32 => {
+                    local.needs_all_equal_fp_safe = true
+                    "float($value)"
+                }
+                .F64 => fail .Unsupported("waveActiveAllEqual does not support f64 operands in MSL 4.0")
+            }
+            ("pf_wave_all_equal($arg)", .Scalar(.Bool))
+        }
+        .ActiveBallot { cond } => {
+            require_expr(cond, "waveActiveBallot condition")?
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_lane_count = true
+            ("uint4(pf_wave_ballot_u32($cond, $MSL_LANE_COUNT_PARAM), 0u, 0u, 0u)", .Uint4)
+        }
+        .ReadLaneAt { value, lane, ty } => {
+            require_expr(value, "waveReadLaneAt value")?
+            require_expr(lane, "waveReadLaneAt lane")?
+            (shuffle_expr("simd_shuffle", value, "ushort($lane)", ty)?, .Scalar(ty))
+        }
+        .ReadLaneFirst { value, ty } => {
+            require_expr(value, "waveReadLaneFirst value")?
+            (broadcast_first_expr(value, ty)?, .Scalar(ty))
+        }
+        .ActiveOp { value, ty, op: rop, sign } => {
+            require_expr(value, "waveActiveOp value")?
+            let (is_fp, is_uint) = check_arith_type(ty, sign, "waveActiveOp")?
+            let builtin: str = match rop {
+                .Sum => "simd_sum"
+                .Product => "simd_product"
+                .Min => "simd_min"
+                .Max => "simd_max"
+            }
+            if is_fp {
+                ("$builtin($value)", .Scalar(ty))
+            } else if is_uint {
+                ("$builtin(as_type<uint>($value))", .Scalar(.U32))
+            } else {
+                // Use unsigned reduction for Sum/Product so two's-complement wrap
+                // has zero signed-overflow UB; use signed int for Min/Max.
+                let e: str = match rop {
+                    .Sum | .Product => "as_type<int>($builtin(as_type<uint>($value)))"
+                    .Min | .Max => "$builtin(as_type<int>($value))"
+                }
+                (e, .Scalar(.I32))
+            }
+        }
+        .ActiveBit { value, ty, op: bop } => {
+            require_expr(value, "waveActiveBit value")?
+            let builtin: str = match bop {
+                .And => "simd_and"
+                .Or => "simd_or"
+                .Xor => "simd_xor"
+            }
+            match ty {
+                .I32 => ("$builtin(as_type<int>($value))", .Scalar(.I32))
+                .U32 => ("$builtin(as_type<uint>($value))", .Scalar(.U32))
+                .F64 => fail .Unsupported("waveActiveBit does not support f64 operands in MSL 4.0")
+                _ => fail .Invalid("waveActiveBit requires an integer (i32/u32) operand")
+            }
+        }
+        .PrefixOp { value, ty, op: pop, sign } => {
+            require_expr(value, "wavePrefixOp value")?
+            let builtin: str = match pop {
+                .Sum => "simd_prefix_exclusive_sum"
+                .Product => "simd_prefix_exclusive_product"
+                .Min => fail .Unsupported("wavePrefixOp Min is not defined in DXIL")
+                .Max => fail .Unsupported("wavePrefixOp Max is not defined in DXIL")
+            }
+            let (is_fp, is_uint) = check_arith_type(ty, sign, "wavePrefixOp")?
+            if is_fp {
+                ("$builtin($value)", .Scalar(ty))
+            } else if is_uint {
+                ("$builtin(as_type<uint>($value))", .Scalar(.U32))
+            } else {
+                ("as_type<int>($builtin(as_type<uint>($value)))", .Scalar(.I32))
+            }
+        }
+        .QuadReadLaneAt { value, lane, lane_const, ty } => {
+            require_expr(value, "quadReadLaneAt value")?
+            require_expr(lane, "quadReadLaneAt lane")?
+            if lane_const is .Some(lc) && lc > 3u32 {
+                fail .Invalid("quadReadLaneAt lane index $lc outside 0..=3")
+            }
+            (shuffle_expr("quad_shuffle", value, "ushort($lane)", ty)?, .Scalar(ty))
+        }
+        .QuadOp { value, ty, dir } => {
+            require_expr(value, "quadOp value")?
+            let mask = dir.xor_mask()
+            (shuffle_expr("quad_shuffle_xor", value, "ushort(${mask}u)", ty)?, .Scalar(ty))
+        }
+        .AllBitCount { cond } => {
+            require_expr(cond, "waveAllBitCount condition")?
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_lane_count = true
+            ("popcount(pf_wave_ballot_u32($cond, $MSL_LANE_COUNT_PARAM))", .Scalar(.U32))
+        }
+        .PrefixBitCount { cond } => {
+            require_expr(cond, "wavePrefixBitCount condition")?
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_lane_count = true
+            local.needs_lane_index = true
+            (
+                "popcount(pf_wave_ballot_u32($cond, $MSL_LANE_COUNT_PARAM) & ((1u << $MSL_LANE_INDEX_PARAM) - 1u))",
+                .Scalar(.U32),
+            )
+        }
+        .Match { .. } => {
+            fail .Unsupported("waveMatch (dx.op $OP_WAVE_MATCH) is not lowered in dxil_wave")
+        }
+        .MultiPrefixOp { .. } => {
+            fail .Unsupported("waveMultiPrefixOp (dx.op $OP_WAVE_MULTI_PREFIX_OP) is not lowered in dxil_wave")
+        }
+        .MultiPrefixBitCount { .. } => {
+            fail .Unsupported("waveMultiPrefixBitCount (dx.op $OP_WAVE_MULTI_PREFIX_BIT_COUNT) is not lowered in dxil_wave")
+        }
+        .QuadVote { .. } => {
+            fail .Unsupported("quadVote (dx.op $OP_QUAD_VOTE, SM 6.7) is not lowered in dxil_wave")
+        }
+    }
+
+    flags.merge(local)
+    LoweredWave {
+        opcode
+        expr
+        result_type: rty
+        flags: local
+        needs_helper_guard: helper_guard
+    }
+}
+
+/// Format a `LoweredWave` as an assignment statement to `dest`, zero-initializing
+/// `dest` and wrapping in `if (!simd_is_helper_thread())` when
+/// `lw.needs_helper_guard` is `true` (fragment default DXIL semantics).
+pub fn format_wave_assign(dest: str, lw: LoweredWave) -> str fails { WaveError } {
+    require_expr(dest, "destination")?
+    if !lw.needs_helper_guard {
+        return "$dest = ${lw.expr};"
+    }
+    let zero = lw.result_type.msl_zero()?
+    "$dest = $zero; if (!simd_is_helper_thread()) { $dest = ${lw.expr}; }"
+}
