@@ -1,0 +1,585 @@
+/// Live-control protocol parser, validator, and hardened `PORT_CONTROL_DIR` poller.
+///
+/// Reads pending command files (`cmd.txt` or `*.cmd`) strictly inside a validated
+/// non-symlink directory via `std.sys.Fs.read_regular_bounded_nofollow` (64 KiB cap),
+/// rejecting `..`, `/`, `\`, NUL/control bytes, symlinks, and non-regular files.
+/// Writes JSON responses atomically via `std.sys.Fs.write_atomic` and removes
+/// consumed command files after reading and parsing.
+namespace port_loader_diag
+
+/// Environment variable naming the live-control directory.
+pub const ENV_CONTROL_DIR: str = "PORT_CONTROL_DIR"
+
+/// Maximum accepted byte size for a single pending command file (64 KiB).
+pub const MAX_COMMAND_BYTES: u64 = 65_536
+
+/// Maximum pending command files processed in a single `poll_all` pass.
+pub const MAX_POLL_FILES: u64 = 256
+
+/// Maximum parsed commands permitted in a single command file.
+pub const MAX_COMMANDS_PER_FILE: u64 = 1024
+
+/// Default single-shot command filename (matching `crates/port-loader/src/live_ctl.rs`).
+pub const DEFAULT_COMMAND_FILE: str = "cmd.txt"
+
+/// Default response JSON filename.
+pub const DEFAULT_RESPONSE_FILE: str = "response.json"
+
+/// Maximum accepted Win32 virtual-key code (`KEYBDINPUT.wVk` is 16-bit).
+pub const MAX_VIRTUAL_KEY: u32 = 0xFFFFu32
+
+/// Parsed live-control command.
+@derive(Eq, Hash, Show)
+pub enum ControlCommand {
+    Status
+    Pause
+    Resume
+    StepFrames(u32)
+    DumpBreakdown
+    DumpBootReport
+    StartCapture(u32)
+    StopCapture
+    ToggleKnob { name: str, value: str }
+    InjectKey { vk: u32, down: bool }
+    Screenshot
+    Quit
+    Unknown(str)
+}
+
+/// Canonical lowercase verb label for `cmd`.
+pub fn ControlCommand.verb(cmd: ControlCommand) -> str {
+    match cmd {
+        .Status => "status"
+        .Pause => "pause"
+        .Resume => "resume"
+        .StepFrames(_) => "step_frames"
+        .DumpBreakdown => "dump_breakdown"
+        .DumpBootReport => "dump_boot_report"
+        .StartCapture(_) => "start_capture"
+        .StopCapture => "stop_capture"
+        .ToggleKnob { .. } => "toggle_knob"
+        .InjectKey { .. } => "inject_key"
+        .Screenshot => "screenshot"
+        .Quit => "quit"
+        .Unknown(_) => "unknown"
+    }
+}
+
+/// Validate invariants of a constructed or parsed `ControlCommand`.
+pub fn validate_command(cmd: ControlCommand) fails { DiagError } {
+    match cmd {
+        .StepFrames(n) => {
+            if n == 0u32 {
+                fail .InvalidInput { message: "step_frames requires count >= 1" }
+            }
+        }
+        .StartCapture(n) => {
+            if n == 0u32 {
+                fail .InvalidInput { message: "start_capture requires frames >= 1" }
+            }
+        }
+        .ToggleKnob { name, value } => {
+            if !is_valid_knob_name(name) {
+                fail .InvalidInput { message: "invalid knob name '$name'" }
+            }
+            if value.is_empty() || has_control_or_nul(value) {
+                fail .InvalidInput { message: "toggle_knob value must be non-empty and free of control bytes" }
+            }
+        }
+        .InjectKey { vk, .. } => {
+            if vk > MAX_VIRTUAL_KEY {
+                fail .InvalidInput { message: "virtual-key code $vk exceeds $MAX_VIRTUAL_KEY" }
+            }
+        }
+        .Unknown(raw) => {
+            if has_control_or_nul(raw) {
+                fail .InvalidInput { message: "unknown command contains control byte or NUL" }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Write `cmd` as a JSON object into `w`.
+pub fn ControlCommand.write_json(cmd: ControlCommand, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("command", cmd.verb())
+    match cmd {
+        .StepFrames(count) => w.field_u64("count", count.to_u64())
+        .StartCapture(frames) => w.field_u64("frames", frames.to_u64())
+        .ToggleKnob { name, value } => {
+            w.field_str("name", name)
+            w.field_str("value", value)
+        }
+        .InjectKey { vk, down } => {
+            w.field_u64("vk", vk.to_u64())
+            w.field_bool("down", down)
+        }
+        .Unknown(raw) => w.field_str("raw", raw)
+        _ => {}
+    }
+    w.end_object()
+}
+
+/// Serialize `cmd` to compact strict RFC 8259 JSON.
+pub fn ControlCommand.to_json(cmd: ControlCommand) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    cmd.write_json(mut w)
+    w.finish()
+}
+
+priv fn has_disallowed_line_control(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if (b < 0x20u8 && b != '\t') || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_knob_name(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.is_empty() || raw.len() > 128 {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_strict_pos_u32(tok: str, label: str) -> u32 fails { DiagError } {
+    let raw: [u8] = tok
+    if raw.is_empty() {
+        fail .InvalidInput { message: "missing $label" }
+    }
+    for i in 0u64..raw.len() {
+        if !std.text.is_ascii_digit(raw[i]) {
+            fail .InvalidInput { message: "invalid $label '$tok'" }
+        }
+    }
+    let val = try {
+        std.num.parse_u32(tok)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "invalid $label '$tok'" }
+        std.Overflow { .. } => fail .InvalidInput { message: "$label overflow '$tok'" }
+    }
+    if val == 0u32 {
+        fail .InvalidInput { message: "$label must be >= 1" }
+    }
+    val
+}
+
+priv fn parse_vk_u32(tok: str) -> u32 fails { DiagError } {
+    let raw: [u8] = tok
+    if raw.is_empty() {
+        fail .InvalidInput { message: "missing virtual-key code" }
+    }
+    let parsed: u64 = if raw.len() >= 2 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X') {
+        if raw.len() == 2 {
+            fail .InvalidInput { message: "empty hex virtual-key code '$tok'" }
+        }
+        let hex_str = safe_bytes_to_str(raw, 2, raw.len()) ?? ""
+        for i in 2u64..raw.len() {
+            if !std.text.is_ascii_hexdigit(raw[i]) {
+                fail .InvalidInput { message: "invalid hex virtual-key code '$tok'" }
+            }
+        }
+        try {
+            std.num.parse_u64_radix(hex_str, 16u8)?
+        } catch {
+            std.Malformed { .. } => fail .InvalidInput { message: "invalid hex virtual-key code '$tok'" }
+            std.Overflow { .. } => fail .InvalidInput { message: "virtual-key code overflow '$tok'" }
+        }
+    } else {
+        for i in 0u64..raw.len() {
+            if !std.text.is_ascii_digit(raw[i]) {
+                fail .InvalidInput { message: "invalid virtual-key code '$tok'" }
+            }
+        }
+        try {
+            std.num.parse_u64(tok)?
+        } catch {
+            std.Malformed { .. } => fail .InvalidInput { message: "invalid virtual-key code '$tok'" }
+            std.Overflow { .. } => fail .InvalidInput { message: "virtual-key code overflow '$tok'" }
+        }
+    }
+    if parsed > MAX_VIRTUAL_KEY.to_u64() {
+        fail .InvalidInput { message: "virtual-key code '$tok' exceeds $MAX_VIRTUAL_KEY" }
+    }
+    parsed.to_u32()
+}
+
+priv fn parse_key_down(tok: str) -> bool fails { DiagError } {
+    let lower = ascii_lower(tok)
+    if lower == "down" || lower == "true" || lower == "1" || lower == "press" {
+        return true
+    }
+    if lower == "up" || lower == "false" || lower == "0" || lower == "release" {
+        return false
+    }
+    fail .InvalidInput { message: "invalid key state '$tok' (expected down/up/true/false/1/0)" }
+}
+
+priv fn require_no_args(parts: [str], verb: str) fails { DiagError } {
+    if parts.len() != 1 {
+        fail .InvalidInput { message: "command '$verb' takes no arguments" }
+    }
+}
+
+priv fn parse_toggle_knob(trimmed: str, parts: [str]) -> ControlCommand fails { DiagError } {
+    if parts.len() < 2 {
+        fail .InvalidInput { message: "toggle_knob requires <name> <value> or <name>=<value>" }
+    }
+    // Extract the remainder immediately after the verb token to preserve inner spaces in `value`.
+    let raw: [u8] = trimmed
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n && !is_ascii_ws(raw[pos]) {
+        pos += 1
+    }
+    while pos < n && is_ascii_ws(raw[pos]) {
+        pos += 1
+    }
+    if parts.len() == 2 {
+        let arg = parts[1]
+        let ab: [u8] = arg
+        let eq = std.bytes.find_byte(ab, 0, ab.len(), '=')
+        if eq >= ab.len() {
+            fail .InvalidInput { message: "toggle_knob requires <name> <value> or <name>=<value>" }
+        }
+        let name = safe_bytes_to_str(ab, 0, eq) ?? ""
+        let value = trim_ascii(safe_bytes_to_str(ab, eq + 1, ab.len()) ?? "")
+        let cmd: ControlCommand = .ToggleKnob { name, value }
+        validate_command(cmd)?
+        return cmd
+    }
+    let name_start = pos
+    while pos < n && !is_ascii_ws(raw[pos]) {
+        pos += 1
+    }
+    let name = safe_bytes_to_str(raw, name_start, pos) ?? ""
+    while pos < n && is_ascii_ws(raw[pos]) {
+        pos += 1
+    }
+    let value = trim_ascii(safe_bytes_to_str(raw, pos, n) ?? "")
+    let cmd: ControlCommand = .ToggleKnob { name, value }
+    validate_command(cmd)?
+    cmd
+}
+
+/// Parse a single live-control command line (without trailing newline).
+/// Returns `.None` for empty/whitespace-only lines or `#` comments.
+/// Fails with `DiagError.InvalidInput` on disallowed control bytes/NUL or malformed
+/// arguments to a recognized verb. Unrecognized verbs return `.Some(.Unknown(trimmed))`.
+pub fn parse_command_line(line: str) -> Option<ControlCommand> fails { DiagError } {
+    if has_disallowed_line_control(line) {
+        fail .InvalidInput { message: "command line contains disallowed control byte or NUL" }
+    }
+    let trimmed = trim_ascii(line)
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    let parts = split_ascii_ws(trimmed)
+    if parts.is_empty() {
+        return .None
+    }
+    let verb = ascii_lower(parts[0])
+    if verb == "status" {
+        require_no_args(parts, verb)?
+        return .Some(.Status)
+    }
+    if verb == "pause" {
+        require_no_args(parts, verb)?
+        return .Some(.Pause)
+    }
+    if verb == "resume" {
+        require_no_args(parts, verb)?
+        return .Some(.Resume)
+    }
+    if verb == "step" || verb == "step_frames" {
+        if parts.len() != 2 {
+            fail .InvalidInput { message: "step_frames requires exactly 1 integer argument" }
+        }
+        let count = parse_strict_pos_u32(parts[1], "step_frames count")?
+        return .Some(.StepFrames(count))
+    }
+    if verb == "dump_breakdown" || verb == "breakdown" {
+        require_no_args(parts, verb)?
+        return .Some(.DumpBreakdown)
+    }
+    if verb == "dump_boot_report" || verb == "boot_report" {
+        require_no_args(parts, verb)?
+        return .Some(.DumpBootReport)
+    }
+    if verb == "start_capture" || verb == "capture_start" {
+        if parts.len() != 2 {
+            fail .InvalidInput { message: "start_capture requires exactly 1 integer argument" }
+        }
+        let frames = parse_strict_pos_u32(parts[1], "start_capture frames")?
+        return .Some(.StartCapture(frames))
+    }
+    if verb == "stop_capture" || verb == "capture_stop" {
+        require_no_args(parts, verb)?
+        return .Some(.StopCapture)
+    }
+    if verb == "toggle_knob" || verb == "knob" {
+        return .Some(parse_toggle_knob(trimmed, parts)?)
+    }
+    if verb == "inject_key" || verb == "key" {
+        if parts.len() != 3 {
+            fail .InvalidInput { message: "inject_key requires <vk> <down|up>" }
+        }
+        let vk = parse_vk_u32(parts[1])?
+        let down = parse_key_down(parts[2])?
+        return .Some(.InjectKey { vk, down })
+    }
+    if verb == "screenshot" || verb == "shot" {
+        require_no_args(parts, verb)?
+        return .Some(.Screenshot)
+    }
+    if verb == "quit" || verb == "exit" {
+        require_no_args(parts, verb)?
+        return .Some(.Quit)
+    }
+    .Some(.Unknown(trimmed))
+}
+
+/// Parse a multi-line command document, skipping blank lines and `#` comments.
+/// Enforces `MAX_COMMAND_BYTES` and `MAX_COMMANDS_PER_FILE`.
+pub fn parse_commands(text: str) -> Vec<ControlCommand> fails { DiagError } {
+    if text.len() > MAX_COMMAND_BYTES {
+        fail .FileTooLarge { path: "<commands>", actual: text.len(), limit: MAX_COMMAND_BYTES }
+    }
+    let lines = split_lines_safe(text)
+    let out: Vec<ControlCommand> = []
+    for i in 0u64..lines.len() {
+        if parse_command_line(lines[i])? is .Some(cmd) {
+            if out.len() >= MAX_COMMANDS_PER_FILE {
+                fail .InvalidInput { message: "command count exceeds limit $MAX_COMMANDS_PER_FILE" }
+            }
+            out.push(move cmd)
+        }
+    }
+    out
+}
+
+/// Structured JSON acknowledgement written back to `ControlDir`.
+@derive(Eq, Show)
+pub struct ControlResponse {
+    pub ok: bool
+    pub command: str
+    pub message: str
+    pub file: str = ""
+}
+
+/// Write `resp` into `w` as a JSON object.
+pub fn ControlResponse.write_json(resp: ControlResponse, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_bool("ok", resp.ok)
+    w.field_str("command", resp.command)
+    w.field_str("message", resp.message)
+    if !resp.file.is_empty() {
+        w.field_str("file", resp.file)
+    }
+    w.end_object()
+}
+
+/// Serialize `resp` to compact strict RFC 8259 JSON.
+pub fn ControlResponse.to_json(resp: ControlResponse) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    resp.write_json(mut w)
+    w.finish()
+}
+
+/// One consumed pending command file returned by `ControlDir.poll_all`.
+@derive(Eq, Show)
+pub struct PendingCommandFile {
+    pub filename: str
+    pub commands: Vec<ControlCommand>
+}
+
+/// One pending entry rejected during `ControlDir.poll_all` (left untouched on disk).
+@derive(Eq, Show)
+pub struct RejectedCommandFile {
+    pub filename: str
+    pub error: DiagError
+}
+
+/// Result of polling all pending command files inside a `ControlDir`.
+@derive(Eq, Show)
+pub struct PollBatch {
+    pub accepted: Vec<PendingCommandFile>
+    pub rejected: Vec<RejectedCommandFile>
+}
+
+priv fn is_pending_command_filename(name: str) -> bool {
+    if name == DEFAULT_COMMAND_FILE {
+        return true
+    }
+    name.ends_with(".cmd") && name.len() > 4 && !name.starts_with(".")
+}
+
+/// Validated, bounded live-control directory poller (`PORT_CONTROL_DIR`).
+@derive(Eq, Show)
+pub struct ControlDir {
+    priv dir: str
+    priv max_bytes: u64
+}
+
+/// Construct a `ControlDir` for `dir` with the default 64 KiB command-file cap.
+pub fn ControlDir.new(dir: str) -> ControlDir fails { DiagError } {
+    ControlDir.with_max_bytes(dir, MAX_COMMAND_BYTES)?
+}
+
+/// Construct a `ControlDir` for `dir` with a custom cap clamped to `MAX_COMMAND_BYTES`.
+pub fn ControlDir.with_max_bytes(dir: str, max_bytes: u64) -> ControlDir fails { DiagError } {
+    let clean = validate_dir_path(dir)?
+    let cap = if max_bytes > MAX_COMMAND_BYTES { MAX_COMMAND_BYTES } else { max_bytes }
+    ControlDir { dir: clean, max_bytes: cap }
+}
+
+/// Construct a `ControlDir` from `PORT_CONTROL_DIR` when set and non-empty.
+pub fn ControlDir.from_env() -> Option<ControlDir> needs { std.sys.Env } fails { DiagError } {
+    let .Some(raw) = std.sys.Env.var(ENV_CONTROL_DIR) else { return .None }
+    let trimmed = trim_ascii(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some(ControlDir.new(trimmed)?)
+}
+
+/// Normalized path of the control directory.
+pub fn ControlDir.dir(cd: ControlDir) -> str {
+    cd.dir.clone()
+}
+
+/// Maximum byte size accepted when reading a command file.
+pub fn ControlDir.max_bytes(cd: ControlDir) -> u64 {
+    cd.max_bytes
+}
+
+/// Validate `filename` as a single safe component (rejecting `..`, `.`, `/`, `\`,
+/// NUL, and control bytes) and join it directly under `cd.dir`.
+pub fn ControlDir.resolve_child(cd: ControlDir, filename: str) -> str fails { DiagError } {
+    validate_filename(filename)?
+    std.path.join(cd.dir, filename)
+}
+
+/// Create `cd.dir` if missing, failing if an existing entry is a symlink or non-directory.
+pub fn ControlDir.ensure_dir(cd: ControlDir) needs { std.sys.Fs } fails { DiagError } {
+    ensure_dir_nofollow(cd.dir)?
+}
+
+/// Read, validate, parse, and remove a single command file strictly inside `cd.dir`.
+///
+/// Rejects path traversal, separators, NUL/control bytes, symlinks, non-regular files,
+/// files exceeding `max_bytes`, invalid UTF-8, and malformed commands — without
+/// removing the entry on any failure.
+pub fn ControlDir.poll_file(
+    cd: ControlDir,
+    filename: str,
+) -> Vec<ControlCommand> needs { std.sys.Fs } fails { DiagError } {
+    let path = cd.resolve_child(filename)?
+    check_dir_nofollow(cd.dir)?
+    let raw = read_regular_file_nofollow(path, cd.max_bytes)?
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { path, message: "command file is not valid UTF-8" }
+    }
+    let cmds = parse_commands(text)?
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        e => fail map_io_err(path, "remove", e)
+    }
+    cmds
+}
+
+/// Poll and consume `cmd.txt` if present, returning `.None` when absent.
+pub fn ControlDir.poll_default(
+    cd: ControlDir,
+) -> Option<Vec<ControlCommand>> needs { std.sys.Fs } fails { DiagError } {
+    try {
+        .Some(cd.poll_file(DEFAULT_COMMAND_FILE)?)
+    } catch {
+        DiagError.NotFound { .. } => .None
+        e => fail e
+    }
+}
+
+/// Poll and consume all pending `cmd.txt` and `*.cmd` entries in deterministic sorted
+/// order (up to `MAX_POLL_FILES`). Rejected entries (symlinks, non-regular files,
+/// oversized files, invalid UTF-8, malformed commands) are recorded in `rejected`
+/// without halting consumption of valid sibling files.
+pub fn ControlDir.poll_all(cd: ControlDir) -> PollBatch needs { std.sys.Fs } fails { DiagError } {
+    check_dir_nofollow(cd.dir)?
+    let entries = try {
+        std.sys.Fs.list(cd.dir)?
+    } catch {
+        e => fail map_io_err(cd.dir, "list", e)
+    }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if is_pending_command_filename(name) {
+            names.push(name.clone())
+        }
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+
+    let limit = if names.len() > MAX_POLL_FILES { MAX_POLL_FILES } else { names.len() }
+    let accepted: Vec<PendingCommandFile> = []
+    let rejected: Vec<RejectedCommandFile> = []
+    for i in 0u64..limit {
+        let name = names[i]
+        match (try cd.poll_file(name)) {
+            .Ok(commands) => accepted.push(PendingCommandFile { filename: name.clone(), commands })
+            .Err(error) => rejected.push(RejectedCommandFile { filename: name.clone(), error })
+        }
+    }
+    PollBatch { accepted, rejected }
+}
+
+/// Atomically write a structured `ControlResponse` JSON file strictly inside `cd.dir`.
+pub fn ControlDir.write_response(
+    cd: ControlDir,
+    filename: str,
+    resp: ControlResponse,
+) needs { std.sys.Fs } fails { DiagError } {
+    cd.write_response_json(filename, resp.to_json())?
+}
+
+/// Validate `json` as strict RFC 8259 JSON and atomically write it strictly inside `cd.dir`.
+pub fn ControlDir.write_response_json(
+    cd: ControlDir,
+    filename: str,
+    json: str,
+) needs { std.sys.Fs } fails { DiagError } {
+    let path = cd.resolve_child(filename)?
+    try {
+        let _ = std.json.Doc.parse(json)?
+    } catch {
+        bad => fail .InvalidInput { message: "response payload is not valid JSON (byte ${bad.offset()})" }
+    }
+    check_dir_nofollow(cd.dir)?
+    check_target_not_symlink_or_special(path)?
+    let raw: [u8] = json
+    try {
+        std.sys.Fs.write_atomic(path, raw)?
+    } catch {
+        e => fail map_io_err(path, "atomic write", e)
+    }
+}

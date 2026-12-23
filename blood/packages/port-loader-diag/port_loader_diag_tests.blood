@@ -1,0 +1,939 @@
+/// Pure, `MemFs`, and `TempDir` test suite for `port_loader_diag`.
+///
+/// Uses strictly synthetic paths, generic identifiers, and zero game-specific names.
+namespace port_loader_diag
+
+priv fn test_approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= eps
+}
+
+priv fn test_recompute_pspc_trailer(mut buf: Vec<u8>) {
+    let n = buf.len()
+    if n < PSPC_TRAILER_LEN {
+        return
+    }
+    let end = n - PSPC_TRAILER_LEN
+    let sum = std.hash.xxh64(buf.view_of()[0..end], 0)
+    for i in 0u64..8u64 {
+        buf[end + i] = ((sum >> (i * 8)) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn test_patch_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn test_patch_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        buf[off + i] = ((v >> (i * 8)) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn test_bytes_to_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn test_make_mtlb(fn_name: str) -> Vec<u8> {
+    let name_bytes: [u8] = fn_name
+    let rec_body = std.bytes.Bytes.new()
+    rec_body.push_bytes(b"NAME")
+    port_bytes.append_u16_le(mut rec_body, (name_bytes.len() + 1).to_u16())
+    rec_body.push_bytes(name_bytes)
+    rec_body.push_byte(0u8)
+    rec_body.push_bytes(b"TYPE")
+    port_bytes.append_u16_le(mut rec_body, 1u16)
+    rec_body.push_byte(2u8)
+    rec_body.push_bytes(b"ENDT")
+    let rec_size = (rec_body.len() + 4).to_u32()
+
+    let fn_list = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut fn_list, 1u32)
+    port_bytes.append_u32_le(mut fn_list, rec_size)
+    fn_list.push_bytes(rec_body.view_of())
+
+    let sec0_off: u64 = 88
+    let sec0_size: u64 = fn_list.len() - 4
+    let sec1_off: u64 = sec0_off + fn_list.len()
+    let total_size: u64 = sec1_off + 4
+
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    out.push_bytes(b"MTLB")
+    out.push_bytes([0u8, 0u8, 4u8, 0u8, 0u8, 0u8])
+    out.push_byte(0u8)
+    out.push_byte(shader_types.ApplePlatform.MacOS.mtlb_tag())
+    port_bytes.append_u16_le(mut out, 15u16)
+    port_bytes.append_u16_le(mut out, 0u16)
+    port_bytes.append_u64_le(mut out, total_size)
+    port_bytes.append_u64_le(mut out, sec0_off)
+    port_bytes.append_u64_le(mut out, sec0_size)
+    port_bytes.append_u64_le(mut out, sec1_off)
+    port_bytes.append_u64_le(mut out, 0)
+    port_bytes.append_u64_le(mut out, sec1_off)
+    port_bytes.append_u64_le(mut out, 0)
+    port_bytes.append_u64_le(mut out, sec1_off)
+    port_bytes.append_u64_le(mut out, 4)
+    out.push_bytes(fn_list.view_of())
+    out.push_bytes([0x42u8, 0x43u8, 0xC0u8, 0xDEu8])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 1. FrameBreakdown tests
+// ---------------------------------------------------------------------------
+
+test "frame phases round trip indices and saturating phase stats" {
+    let all = FramePhase.all()
+    assert all.len() == FRAME_PHASE_COUNT
+    for i in 0u64..FRAME_PHASE_COUNT {
+        assert all[i].index() == i
+        assert FramePhase.from_index(i) == .Some(all[i])
+        assert !all[i].as_str().is_empty()
+    }
+    assert FramePhase.from_index(10).is_none()
+
+    let ps = PhaseStats.zero()
+    assert ps.mean_ns() == 0
+    ps.record(100)
+    ps.record(500)
+    ps.record(300)
+    assert ps.count == 3 && ps.total_ns == 900 && ps.max_ns == 500 && ps.mean_ns() == 300
+
+    let big = PhaseStats { count: std.u64.MAX, total_ns: std.u64.MAX - 5, max_ns: 10 }
+    big.record(20)
+    assert big.count == std.u64.MAX
+    assert big.total_ns == std.u64.MAX
+    assert big.max_ns == 20
+
+    let m = PhaseStats { count: std.u64.MAX - 1, total_ns: std.u64.MAX - 1, max_ns: 50 }
+    m.merge(PhaseStats { count: 10, total_ns: 10, max_ns: 100 })
+    assert m.count == std.u64.MAX && m.total_ns == std.u64.MAX && m.max_ns == 100
+}
+
+test "frame breakdown computes exact percentiles mean saturation and hitches" {
+    let empty = FrameBreakdown.new()
+    assert empty.is_empty() && empty.capacity() == MAX_FRAMES
+    let es = empty.summary()
+    assert es.count == 0 && es.p50_ns == 0 && es.p95_ns == 0 && es.p99_ns == 0
+    assert es.mean_ns == 0 && es.max_ns == 0 && es.hitch_count == 0
+
+    // 100 frames with durations 1_000_000..=100_000_000 ns (1ms..=100ms), threshold 20ms.
+    let fb = FrameBreakdown.with_config(128, 20_000_000)
+    for i in 1u64..=100u64 {
+        let s = FrameSample.new(i)
+        s.total_ns = i * 1_000_000
+        fb.record(move s)
+    }
+    let sum = fb.summary()
+    assert sum.count == 100 && sum.dropped_frames == 0 && sum.total_recorded == 100
+    assert sum.min_ns == 1_000_000
+    assert sum.p50_ns == 50_000_000
+    assert sum.p95_ns == 95_000_000
+    assert sum.p99_ns == 99_000_000
+    assert sum.max_ns == 100_000_000
+    assert sum.mean_ns == 50_500_000
+    assert sum.hitch_count == 81 // 20..=100 ms inclusive
+    assert sum.hitches_25ms == 76 // 25..=100 ms inclusive
+    assert sum.hitches_50ms == 51 // 50..=100 ms inclusive
+
+    // Single sample and overflowing mean/totals.
+    let sat = FrameBreakdown.with_capacity(4)
+    let a = FrameSample.new(0)
+    a.total_ns = std.u64.MAX
+    a.draw_calls = std.u64.MAX
+    a.bytes_uploaded = std.u64.MAX - 1
+    let b = FrameSample.new(1)
+    b.total_ns = std.u64.MAX
+    b.draw_calls = 5
+    b.bytes_uploaded = 10
+    sat.record(move a)
+    assert sat.summary().p50_ns == std.u64.MAX
+    sat.record(move b)
+    let ss = sat.summary()
+    assert ss.mean_ns == std.u64.MAX
+    assert ss.total_ns == std.u64.MAX
+    assert ss.draw_calls == std.u64.MAX
+    assert ss.bytes_uploaded == std.u64.MAX
+}
+
+test "frame breakdown ring eviction cap clamping and clear" {
+    let clamped = FrameBreakdown.with_capacity(MAX_FRAMES + 500)
+    assert clamped.capacity() == MAX_FRAMES
+
+    let zero = FrameBreakdown.with_capacity(0)
+    let zs = FrameSample.new(1)
+    zs.total_ns = 1000
+    zero.record(move zs)
+    assert zero.is_empty() && zero.total_recorded() == 1 && zero.dropped_frames() == 1
+
+    let fb = FrameBreakdown.with_capacity(4)
+    for i in 0u64..10u64 {
+        let s = FrameSample.new(i)
+        s.total_ns = (i + 1) * 1_000_000
+        s.add_phase(.CpuGuest, 500_000)
+        s.add_phase(.GpuEncode, 250_000)
+        fb.record(move s)
+    }
+    assert fb.len() == 4
+    assert fb.total_recorded() == 10
+    assert fb.dropped_frames() == 6
+    assert fb.get(0) is .Some(f0) && f0.frame_index == 6
+    assert fb.get(1) is .Some(f1) && f1.frame_index == 7
+    assert fb.get(2) is .Some(f2) && f2.frame_index == 8
+    assert fb.latest() is .Some(f3) && f3.frame_index == 9
+    assert fb.get(4).is_none()
+
+    let ordered = fb.frames_ordered()
+    assert ordered.len() == 4 && ordered[0].frame_index == 6 && ordered[3].frame_index == 9
+
+    let sum = fb.summary()
+    assert sum.phases[FramePhase.CpuGuest.index()].count == 4
+    assert sum.phases[FramePhase.CpuGuest.index()].total_ns == 2_000_000
+    assert sum.phases[FramePhase.GpuEncode.index()].total_ns == 1_000_000
+
+    fb.clear()
+    assert fb.is_empty() && fb.total_recorded() == 0 && fb.dropped_frames() == 0
+    assert fb.capacity() == 4
+}
+
+test "frame breakdown json round trips through factory report parser" {
+    let fb = FrameBreakdown.with_config(16, DEFAULT_HITCH_THRESHOLD_NS)
+    fb.set_target_exe("sample_app.exe")
+
+    let s1 = FrameSample.new(10)
+    s1.add_phase(.CpuGuest, 4_000_000)
+    s1.add_phase(.Win32Call, 1_000_000)
+    s1.add_phase(.GpuEncode, 2_500_000)
+    s1.add_phase(.GpuBarrier, 500_000)
+    s1.add_phase(.Present, 1_000_000)
+    s1.draw_calls = 42
+    s1.dispatches = 7
+    s1.barriers = 3
+    s1.pso_compiles = 1
+    s1.jit_compiles = 2
+    s1.win32_calls = 15
+    s1.bytes_uploaded = 65_536
+    s1.finalize(10_000_000, DEFAULT_HITCH_THRESHOLD_NS)
+    assert !s1.hitch
+    fb.record(move s1)
+
+    // Frame without present phase recorded: `present_ms` must be omitted (no fabrication).
+    let s2 = FrameSample.new(11)
+    s2.add_phase(.CpuInterp, 12_000_000)
+    s2.add_phase(.GpuWait, 8_000_000)
+    s2.finalize(30_000_000, DEFAULT_HITCH_THRESHOLD_NS)
+    assert s2.hitch
+    fb.record(move s2)
+
+    let raw = fb.to_json()
+    let doc = std.json.Doc.parse(raw)?
+    let root = doc.root()
+    assert root.get("schema_version") is .Some(sv) && sv.as_u64() == .Some(1)
+    assert root.get("summary") is .Some(sm) && sm.get("draw_calls") is .Some(dc) && dc.as_u64() == .Some(42)
+    assert root.get("correlated_frames") is .Some(cf) && cf.at(1) is .Some(cf1) && cf1.get("present_ms").is_none()
+
+    // Validate strict compatibility with `factory_report.parse_frame_report_json`.
+    let parsed = factory_report.parse_frame_report_json(raw, factory_report.DEFAULT_HITCH_MS)?
+    assert parsed.target == "sample_app.exe"
+    assert parsed.frame_stats.count == 2
+    assert test_approx_eq(parsed.frame_stats.min, 10.0, 1e-6)
+    assert test_approx_eq(parsed.frame_stats.max, 30.0, 1e-6)
+    assert test_approx_eq(parsed.frame_stats.mean, 20.0, 1e-6)
+    assert parsed.present_stats.count == 1
+    assert test_approx_eq(parsed.present_stats.mean, 1.0, 1e-6)
+    assert parsed.gpu_busy_stats.count == 2
+    assert parsed.hitches.total_hitches == 1
+    assert parsed.passes.len() == 3
+
+    // Empty recorder JSON also parses cleanly with `factory_report`.
+    let empty_raw = FrameBreakdown.new().to_json()
+    let empty_parsed = factory_report.parse_frame_report_json(empty_raw, factory_report.DEFAULT_HITCH_MS)?
+    assert empty_parsed.frame_stats.count == 0
+    assert test_approx_eq(empty_parsed.fps, 0.0, 1e-9)
+}
+
+// ---------------------------------------------------------------------------
+// 2. LiveCtl parser and ControlDir tests
+// ---------------------------------------------------------------------------
+
+test "live ctl parses all variants comments unknown and rejects malformed input" {
+    let script = "# comment line\n\n  STATUS  \r\npause\nresume\nstep_frames 5\nstep 1\ndump_breakdown\ndump_boot_report\nstart_capture 120\nstop_capture\ntoggle_knob PORT_VSYNC 1\ntoggle_knob app.mode=fast\nknob LABEL hello world\ninject_key 0x41 down\nkey 65 up\ninject_key 27 true\ninject_key 0X1B false\nscreenshot\nquit\nfrobnicate arg1 arg2\n"
+    let cmds = parse_commands(script)?
+    assert cmds.len() == 19
+    assert cmds[0] == .Status
+    assert cmds[1] == .Pause
+    assert cmds[2] == .Resume
+    assert cmds[3] == .StepFrames(5u32)
+    assert cmds[4] == .StepFrames(1u32)
+    assert cmds[5] == .DumpBreakdown
+    assert cmds[6] == .DumpBootReport
+    assert cmds[7] == .StartCapture(120u32)
+    assert cmds[8] == .StopCapture
+    assert cmds[9] == .ToggleKnob { name: "PORT_VSYNC", value: "1" }
+    assert cmds[10] == .ToggleKnob { name: "app.mode", value: "fast" }
+    assert cmds[11] == .ToggleKnob { name: "LABEL", value: "hello world" }
+    assert cmds[12] == .InjectKey { vk: 0x41u32, down: true }
+    assert cmds[13] == .InjectKey { vk: 65u32, down: false }
+    assert cmds[14] == .InjectKey { vk: 27u32, down: true }
+    assert cmds[15] == .InjectKey { vk: 0x1Bu32, down: false }
+    assert cmds[16] == .Screenshot
+    assert cmds[17] == .Quit
+    assert cmds[18] == .Unknown("frobnicate arg1 arg2")
+
+    // Validate and verify serialized JSON for every parsed command.
+    for i in 0u64..cmds.len() {
+        validate_command(cmds[i])?
+        let _ = std.json.Doc.parse(cmds[i].to_json())?
+    }
+
+    let bad_lines: [str; 17] = [
+        "status extra",
+        "pause 1",
+        "resume now",
+        "step_frames",
+        "step_frames 0",
+        "step_frames -2",
+        "step_frames abc",
+        "step_frames 1 2",
+        "start_capture 0",
+        "start_capture 4294967296",
+        "toggle_knob",
+        "toggle_knob ONLY",
+        "toggle_knob =val",
+        "toggle_knob bad$$name 1",
+        "inject_key 65",
+        "inject_key 0x10000 down",
+        "inject_key 65 maybe",
+    ]
+    for i in 0u64..bad_lines.len() {
+        assert (try parse_command_line(bad_lines[i])) is .Err(.InvalidInput { .. })
+    }
+    assert (try parse_command_line("status\x00")) is .Err(.InvalidInput { .. })
+    assert (try parse_command_line("pause\x07")) is .Err(.InvalidInput { .. })
+    assert (try validate_command(.StepFrames(0u32))) is .Err(.InvalidInput { .. })
+    assert (try validate_command(.StartCapture(0u32))) is .Err(.InvalidInput { .. })
+    assert (try validate_command(.InjectKey { vk: 0x1_0000u32, down: true })) is .Err(.InvalidInput { .. })
+}
+
+test "live ctl control dir env poll respond consume and size cap in memfs" {
+    provide { std.sys.Env.Empty } {
+        assert ControlDir.from_env()?.is_none()
+    }
+    let env_ok = std.sys.EnvMap.from([(ENV_CONTROL_DIR, "  /ctl/  ")])?
+    provide { std.sys.Env.Fixed(move env_ok) } {
+        let got = ControlDir.from_env()?
+        assert got is .Some(cd) && cd.dir() == "/ctl"
+    }
+    let env_bad = std.sys.EnvMap.from([(ENV_CONTROL_DIR, "/ctl/../escape")])?
+    provide { std.sys.Env.Fixed(move env_bad) } {
+        assert (try ControlDir.from_env()) is .Err(.PathTraversal { .. })
+    }
+
+    provide { std.sys.MemFs } {
+        let cd = ControlDir.new("/ctl")?
+        cd.ensure_dir()?
+        assert cd.poll_default()?.is_none()
+
+        std.sys.write_text("/ctl/0002.cmd", "resume\n")?
+        std.sys.write_text("/ctl/0001.cmd", "pause\nstep 3\n")?
+        std.sys.write_text("/ctl/cmd.txt", "status\n")?
+        std.sys.write_text("/ctl/status.json", "{\"ignored\":true}")?
+        std.sys.write_text("/ctl/.hidden.cmd", "quit\n")?
+        std.sys.write_text("/ctl/9999.cmd", "step 0\n")?
+
+        let batch = cd.poll_all()?
+        assert batch.accepted.len() == 3
+        assert batch.accepted[0].filename == "0001.cmd" && batch.accepted[0].commands.len() == 2
+        assert batch.accepted[1].filename == "0002.cmd" && batch.accepted[1].commands == [.Resume]
+        assert batch.accepted[2].filename == "cmd.txt" && batch.accepted[2].commands == [.Status]
+        assert batch.rejected.len() == 1
+        assert batch.rejected[0].filename == "9999.cmd"
+        assert batch.rejected[0].error is .InvalidInput { .. }
+
+        // Consumed files are removed; rejected and non-command files stay untouched.
+        assert !std.sys.Fs.exists("/ctl/0001.cmd")?
+        assert !std.sys.Fs.exists("/ctl/0002.cmd")?
+        assert !std.sys.Fs.exists("/ctl/cmd.txt")?
+        assert std.sys.Fs.exists("/ctl/9999.cmd")?
+        assert std.sys.Fs.exists("/ctl/status.json")?
+        assert std.sys.Fs.exists("/ctl/.hidden.cmd")?
+
+        // Atomic JSON response write & invalid JSON rejection.
+        cd.write_response(
+            DEFAULT_RESPONSE_FILE,
+            ControlResponse { ok: true, command: "status", message: "running", file: "cmd.txt" },
+        )?
+        let resp_raw = std.sys.Fs.read_text("/ctl/response.json")?
+        let resp_doc = std.json.Doc.parse(resp_raw)?
+        assert resp_doc.root().get("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert (try cd.write_response_json("bad.json", "{not-json")) is .Err(.InvalidInput { .. })
+
+        // 64 KiB cap clamping and custom smaller cap boundary.
+        assert ControlDir.with_max_bytes("/ctl", MAX_COMMAND_BYTES + 1234)?.max_bytes() == MAX_COMMAND_BYTES
+        let small = ControlDir.with_max_bytes("/ctl", 8)?
+        std.sys.write_text("/ctl/ok.cmd", "status\n\n")? // exact 8 bytes
+        assert small.poll_file("ok.cmd")? == [.Status]
+        std.sys.write_text("/ctl/big.cmd", "status\n\n\n")? // 9 bytes > 8
+        assert (try small.poll_file("big.cmd")) is .Err(.FileTooLarge { actual: 9, limit: 8, .. })
+        assert std.sys.Fs.exists("/ctl/big.cmd")?
+
+        // Invalid UTF-8 rejected without deleting file.
+        std.sys.Fs.write("/ctl/badutf8.cmd", [0xFFu8, 0xFEu8])?
+        assert (try cd.poll_file("badutf8.cmd")) is .Err(.InvalidUtf8 { .. })
+        assert std.sys.Fs.exists("/ctl/badutf8.cmd")?
+
+        // `poll_default` reads and removes `cmd.txt` when present.
+        std.sys.write_text("/ctl/cmd.txt", "exit\n")?
+        assert cd.poll_default()? == .Some([.Quit])
+        assert !std.sys.Fs.exists("/ctl/cmd.txt")?
+
+        // Default 64 KiB cap rejects 65_537-byte files without deleting them.
+        let oversized: Vec<u8> = Vec.with_capacity(MAX_COMMAND_BYTES + 1)
+        for _ in 0u64..(MAX_COMMAND_BYTES + 1) {
+            oversized.push(' ')
+        }
+        std.sys.Fs.write("/ctl/huge.cmd", oversized)?
+        assert (try cd.poll_file("huge.cmd")) is .Err(.FileTooLarge { actual: 65_537, limit: 65_536, .. })
+        assert std.sys.Fs.exists("/ctl/huge.cmd")?
+    }
+}
+
+test "live ctl rejects traversal symlinks and non regular files in tempdir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("port_loader_diag_ctl_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let ctl_path = std.path.join(base, "ctl")
+        let outside = std.path.join(base, "secret.cmd")
+        std.sys.write_text(outside, "quit\n")?
+
+        assert (try ControlDir.new("")) is .Err(.InvalidPath { .. })
+        assert (try ControlDir.new("$base/../escape")) is .Err(.PathTraversal { .. })
+        assert (try ControlDir.new("$base\\ctl")) is .Err(.PathTraversal { .. })
+        assert (try ControlDir.new("$base/ctl\x00")) is .Err(.InvalidPath { .. })
+
+        let cd = ControlDir.new(ctl_path)?
+        cd.ensure_dir()?
+
+        let bad_names: [str; 8] = ["", ".", "..", "../secret.cmd", "a..b.cmd", "sub/a.cmd", "sub\\a.cmd", "a\x00.cmd"]
+        for i in 0u64..bad_names.len() {
+            assert (try cd.resolve_child(bad_names[i])).is_err()
+            assert (try cd.poll_file(bad_names[i])).is_err()
+            assert (try cd.write_response_json(bad_names[i], "{}")).is_err()
+        }
+
+        // Symlink command file inside control_dir must be rejected and target preserved.
+        let link_cmd = std.path.join(ctl_path, "0001_link.cmd")
+        std.sys.Fs.symlink(outside, link_cmd)?
+        assert (try cd.poll_file("0001_link.cmd")) is .Err(.SymlinkRejected { .. })
+        assert std.sys.Fs.read_text(outside)? == "quit\n"
+
+        // Symlink response target must be rejected without clobbering target.
+        let resp_link = std.path.join(ctl_path, "resp.json")
+        std.sys.Fs.symlink(outside, resp_link)?
+        assert (try cd.write_response_json("resp.json", "{\"ok\":true}")) is .Err(.SymlinkRejected { .. })
+        assert std.sys.Fs.read_text(outside)? == "quit\n"
+
+        // Directory named *.cmd is a non-regular file and must be rejected while sibling succeeds.
+        let dir_cmd = std.path.join(ctl_path, "0002_dir.cmd")
+        std.sys.Fs.make_dir_all(dir_cmd)?
+        assert (try cd.poll_file("0002_dir.cmd")) is .Err(.NotRegularFile { .. })
+
+        let good_cmd = std.path.join(ctl_path, "0003_good.cmd")
+        std.sys.write_text(good_cmd, "screenshot\n")?
+        let batch = cd.poll_all()?
+        assert batch.accepted.len() == 1 && batch.accepted[0].commands == [.Screenshot]
+        assert batch.rejected.len() == 2
+        assert !std.sys.Fs.exists(good_cmd)?
+        assert std.sys.Fs.exists(outside)?
+
+        // Symlinked control_dir itself must be rejected.
+        let dir_link = std.path.join(base, "ctl_link")
+        std.sys.Fs.symlink(ctl_path, dir_link)?
+        let link_cd = ControlDir.new(dir_link)?
+        assert (try link_cd.ensure_dir()) is .Err(.SymlinkRejected { .. })
+        assert (try link_cd.poll_all()) is .Err(.SymlinkRejected { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. BootReport tests
+// ---------------------------------------------------------------------------
+
+test "boot report milestones dedup serialization and atomic writes" {
+    let stages: [BootStage; 10] = [
+        .ParseCli, .LoadManifest, .MapImage, .InitRegistry, .LoadAot,
+        .PrewarmShaders, .DllMain, .EntryPoint, .FirstPresent, .Exit,
+    ]
+    for i in 0u64..stages.len() {
+        assert stages[i].rank() == i.to_u8()
+        assert !stages[i].as_str().is_empty()
+    }
+
+    let r = BootReport.new("sample_target")
+    assert r.schema_version == 1u32
+    assert r.exit_code.is_none()
+    assert r.furthest_stage().is_none()
+    assert !r.has_failures()
+    assert r.aot_blocks_loaded == 0 && r.shaders_prewarmed == 0 && r.frames_presented == 0
+    let fresh_doc = std.json.Doc.parse(r.to_json())?
+    assert fresh_doc.root().get("exit_code") is .Some(fe) && fe.is_null()
+
+    r.record_milestone(.ParseCli, 120, true, "parsed args")
+    r.record_milestone(.LoadManifest, 450, true, "")
+    r.record_milestone(.MapImage, 1800, true, "mapped \"main\"")
+    r.record_milestone(.EntryPoint, 9000, false, "trapped on import")
+    assert r.furthest_stage() == .Some(.EntryPoint)
+    assert r.has_failures()
+
+    r.add_diagnostic(BootDiagnostic {
+        severity: .Fatal
+        category: "unimplemented_import"
+        message: "missing export\nline2"
+        rip: .Some(0x0000_0001_4000_1234u64)
+        dll: .Some("sample.dll")
+        symbol: .Some("SampleMissingFn")
+    })
+
+    // Unimplemented import dedup: DLL prefix case-insensitive, symbol case-sensitive.
+    assert r.record_unimplemented_import("SAMPLE.DLL!MissingFn")
+    assert !r.record_unimplemented_import("sample.dll!MissingFn")
+    assert !r.record_unimplemented_import_pair("Sample.Dll", "MissingFn")
+    assert r.record_unimplemented_import("sample.dll!missingfn")
+    assert !r.record_unimplemented_import("   ")
+    assert r.unimplemented_imports == ["sample.dll!MissingFn", "sample.dll!missingfn"]
+
+    // Loaded module dedup: ASCII case-insensitive, preserves first-seen casing.
+    assert r.record_loaded_module("Kernel32.dll")
+    assert !r.record_loaded_module("kernel32.dll")
+    assert !r.record_loaded_module("")
+    assert r.record_loaded_module("ntdll.dll")
+    assert r.loaded_modules == ["Kernel32.dll", "ntdll.dll"]
+
+    r.aot_blocks_loaded = 123
+    r.shaders_prewarmed = 45
+    r.frames_presented = 2
+    r.set_exit_code(-1i32)
+
+    let json = r.to_json()
+    let doc = std.json.Doc.parse(json)?
+    let root = doc.root()
+    assert root.get("schema_version") is .Some(sv) && sv.as_u64() == .Some(1)
+    assert root.get("app_name") is .Some(an) && an.as_str() == .Some("sample_target")
+    assert root.get("exit_code") is .Some(ec) && ec.as_i64() == .Some(-1i64)
+    assert root.get("aot_blocks_loaded") is .Some(ab) && ab.as_u64() == .Some(123)
+    assert root.get("shaders_prewarmed") is .Some(sp) && sp.as_u64() == .Some(45)
+    assert root.get("frames_presented") is .Some(fp) && fp.as_u64() == .Some(2)
+    assert root.get("milestones") is .Some(ms) && ms.len() == 4
+    assert root.get("diagnostics") is .Some(ds) && ds.at(0) is .Some(d0)
+        && d0.get("rip") is .Some(rv) && rv.as_u64() == .Some(0x0000_0001_4000_1234u64)
+
+    let txt = r.to_text()
+    assert txt.contains("schema v1")
+    assert txt.contains("sample_target")
+    assert txt.contains("0x0000000140001234")
+    assert txt.contains("sample.dll!MissingFn")
+    assert txt.contains("Kernel32.dll")
+
+    // Atomic write via MemFs and path validation.
+    provide { std.sys.MemFs } {
+        let out_path = "/reports/nested/boot.json"
+        write_boot_report(out_path, r)?
+        assert std.sys.Fs.read_text(out_path)? == json
+        let txt_path = "/reports/nested/boot.txt"
+        write_boot_report_text(txt_path, r)?
+        assert std.sys.Fs.read_text(txt_path)? == txt
+        assert (try write_boot_report("/reports/../evil.json", r)) is .Err(.PathTraversal { .. })
+        assert (try write_boot_report("/reports/", r)) is .Err(.InvalidPath { .. })
+    }
+
+    // Real TempDir: atomic write leaves no stray temp files and rejects symlink target.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("port_loader_diag_boot_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let dst = std.path.join(base, "boot.json")
+        write_boot_report(dst, r)?
+        assert std.sys.Fs.read_text(dst)? == json
+        let listing = std.sys.Fs.list(base)?
+        assert listing.len() == 1
+
+        let target = std.path.join(base, "keep.txt")
+        std.sys.write_text(target, "original")?
+        let link = std.path.join(base, "boot_link.json")
+        std.sys.Fs.symlink(target, link)?
+        assert (try write_boot_report(link, r)) is .Err(.SymlinkRejected { .. })
+        assert std.sys.Fs.read_text(target)? == "original"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. ShaderPrewarm tests
+// ---------------------------------------------------------------------------
+
+test "shader prewarm worklist dedup bps math and zero total edge case" {
+    let h1 = shader_types.hash128(b"shader_1")
+    let h2 = shader_types.hash128(b"shader_2")
+    let h3 = shader_types.hash128(b"shader_3")
+    let rs = shader_types.hash128(b"root_sig")
+
+    // Dedup preserves first-seen order and counts skipped duplicates.
+    let wl = plan_prewarm_from_hashes([h1, h2, h1, h3, h2], [h2])
+    assert wl.estimated_count == 3
+    assert wl.cached_count() == 1 && wl.cached == [h2]
+    assert wl.pending_count() == 2 && wl.pending == [h1, h3]
+    assert wl.duplicates_skipped == 2
+    assert !wl.is_warm()
+    let wl_doc = std.json.Doc.parse(wl.to_json())?
+    assert wl_doc.root().get("estimated_count") is .Some(ec) && ec.as_u64() == .Some(3)
+
+    // Integration with `pso_manifest.PortablePsoManifest` and `shader_cache.CacheScanReport`.
+    let r_cs: pso_manifest.PsoRecipe = .Compute {
+        rs_hash: rs
+        cs_hash: h1
+        pin_tg: false
+        immut_opt: false
+    }
+    let r_gfx: pso_manifest.PsoRecipe = .Graphics {
+        rs_hash: rs
+        vs_hash: h1 // shared with compute
+        ps_hash: .Some(h2)
+        blend: pso_manifest.PortableBlendDesc.default()
+        sample_mask: 0xFFFF_FFFFu32
+        input_layout: []
+        strip_cut: 0u32
+        topology_type: 0u32
+        rtv_formats: []
+        dsv_format: 0u32
+        sample_count: 1u32
+        lazy_icb: false
+        with_icb: false
+        immut_opt: false
+        pso_opt_v2: false
+    }
+    let manifest = pso_manifest.PortablePsoManifest {
+        dir: "/pso"
+        entries: [
+            pso_manifest.PsoManifestEntry { key: shader_types.hash128(b"p1"), recipe: r_cs },
+            pso_manifest.PsoManifestEntry { key: shader_types.hash128(b"p2"), recipe: r_gfx },
+        ]
+        clean_tail: true
+        records_file_bytes: 0
+    }
+    let scan = shader_cache.CacheScanReport {
+        ns: "pf2-native-test"
+        shader_entries: 1
+        failure_entries: 1
+        metallib_entries: 0
+        corrupt_entries: 1
+        total_bytes: 0
+        producer_counts: []
+        entries: [
+            shader_cache.CacheScanEntry {
+                key: .Some(h1)
+                kind: .Shader
+                rel_path: "a.aw2s"
+                size_bytes: 16
+                producer: .Some(.NativeDxil)
+                version: .Some(4u8)
+                valid: true
+                error: .None
+            },
+            shader_cache.CacheScanEntry {
+                key: .Some(h2)
+                kind: .Shader
+                rel_path: "b.aw2s"
+                size_bytes: 16
+                producer: .None
+                version: .None
+                valid: false
+                error: .Some("corrupt")
+            },
+            shader_cache.CacheScanEntry {
+                key: .Some(h3)
+                kind: .Failure
+                rel_path: "c.aw2e"
+                size_bytes: 16
+                producer: .None
+                version: .None
+                valid: true
+                error: .None
+            },
+        ]
+    }
+    let scan_wl = plan_prewarm_from_scan(manifest, scan)
+    // Root signature `rs` is excluded; `h1` is cached & deduplicated; invalid `h2` remains pending.
+    assert scan_wl.estimated_count == 2
+    assert scan_wl.duplicates_skipped == 1
+    assert scan_wl.cached == [h1]
+    assert scan_wl.pending == [h2]
+
+    // Basis-points math, including 0-total and u64.MAX overflow guard.
+    assert compute_percent_bps(0, 0) == 10_000u32
+    assert compute_percent_bps(0, 4) == 0u32
+    assert compute_percent_bps(1, 4) == 2_500u32
+    assert compute_percent_bps(1, 3) == 3_333u32
+    assert compute_percent_bps(3, 4) == 7_500u32
+    assert compute_percent_bps(4, 4) == 10_000u32
+    assert compute_percent_bps(9, 4) == 10_000u32
+    assert compute_percent_bps(std.u64.MAX - 1, std.u64.MAX) == 9_999u32
+    assert compute_percent_bps(std.u64.MAX, std.u64.MAX) == 10_000u32
+
+    // 0-total edge case: no divide-by-zero, immediately done.
+    let zero_p = PrewarmProgress.new(0)
+    assert zero_p.is_done() && zero_p.percent_bps == 10_000u32 && zero_p.remaining() == 0
+    assert zero_p.status_line().contains("100.00%")
+    let zero_doc = std.json.Doc.parse(zero_p.to_json())?
+    assert zero_doc.root().get("done") is .Some(dv) && dv.as_bool() == .Some(true)
+
+    // PrewarmTracker records outcomes without double-counting hashes.
+    let tracker = PrewarmTracker.new(move wl)
+    assert !tracker.is_done()
+    assert tracker.progress().cached == 1 && tracker.progress().completed == 1
+    assert tracker.progress().percent_bps == 3_333u32
+    assert !tracker.record_result(h2, .Compiled, 100) // already cached
+    assert tracker.record_result(h1, .Compiled, 250)
+    assert !tracker.record_result(h1, .Failed, 999) // duplicate ignored
+    assert tracker.record_result(h3, .Unsupported, 50)
+    assert tracker.is_done()
+    let tp = tracker.progress()
+    assert tp.completed == 3 && tp.cached == 1 && tp.compiled == 1 && tp.failed == 0 && tp.unsupported == 1
+    assert tp.elapsed_us == 300 && tp.percent_bps == 10_000u32
+    let line = tracker.status_line()
+    assert line.contains("3/3") && line.contains("compiled=1") && line.contains("unsupported=1")
+    let _ = std.json.Doc.parse(tracker.to_json())?
+
+    // Probe `PrecompileIndex`, `ArchiveIndex`, and `ShaderManifestEntry` planners.
+    let idx = shader_cache.PrecompileIndex {
+        version: .V2
+        bundle: pso_manifest.PrecompiledBundle {
+            root: "/bundle"
+            ns: "pf2-native-${h1.to_hex()}"
+            gpu_family: 1009u32
+            moltenvk: false
+            requests: 2
+            recipes: 2
+        }
+        minimum_os: "15.0"
+        game_toml_hash: shader_types.Hash128.zero()
+        policy: .PreferNative
+        platform: .MacOS
+        entries: [
+            shader_cache.PrecompileEntry {
+                hash: h2
+                size_bytes: 32
+                rel_path: "pf2-native-${h1.to_hex()}/${h2.shard_prefix()}/${h2.to_hex()}.aw2s"
+                producer: .Some(.NativeDxil)
+                shader_key: .Some(h2)
+            },
+        ]
+        inventory_hash: shader_types.Hash128.zero()
+    }
+    let idx_wl = plan_prewarm(manifest, idx)
+    assert idx_wl.cached == [h2] && idx_wl.pending == [h1]
+
+    let arc_idx = pso_manifest.ArchiveIndex {
+        keys: [.Compute { key: shader_types.hash128(b"p1") }]
+        has_unkeyed: .Some(false)
+    }
+    let arc_wl = plan_prewarm_pso_archives(manifest, [arc_idx])
+    assert arc_wl.cached_count() == 1 && arc_wl.pending_count() == 1
+    assert tracker.worklist().estimated_count == 3
+
+    // Probe live `ShaderCache` in MemFs.
+    provide { std.sys.MemFs } {
+        let cfg = shader_types.CacheConfig { disk_dir: .Some("/sc"), memory_limit_bytes: 0 }
+        let sc = shader_cache.ShaderCache.new(cfg, "pf2-native-${h1.to_hex()}")?
+        let compiled = shader_types.CompiledShader {
+            key: h1
+            stage: .Compute
+            function_name: "main_cs"
+            producer: .NativeDxil
+            native_bindings: .None
+            metallib: test_make_mtlb("main_cs")
+            reflection: shader_types.ShaderReflection {
+                stage: .Compute
+                function_name: "main_cs"
+                resources: []
+                needs_function_constants: false
+                function_constants: []
+                info: .Compute { threadgroup_size: [8u32, 8u32, 1u32] }
+                json: "{}"
+            }
+        }
+        sc.store(compiled)?
+        let live_wl = plan_prewarm_with_cache(manifest, sc)
+        assert live_wl.cached == [h1] && live_wl.pending == [h2]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. PSPC codec tests
+// ---------------------------------------------------------------------------
+
+test "pspc round trips empty and multi entry archives" {
+    let empty = PspcArchive { flags: PSPC_FLAG_SEALED, entries: [] }
+    let empty_raw = encode(empty)?
+    assert empty_raw.len() == PSPC_MIN_FILE_LEN
+    let empty_hdr = validate(empty_raw.view_of())?
+    assert empty_hdr.version == PSPC_VERSION
+    assert empty_hdr.flags == PSPC_FLAG_SEALED
+    assert empty_hdr.header_len == PSPC_HEADER_LEN
+    assert empty_hdr.entry_count == 0u32
+    assert empty_hdr.total_len == PSPC_MIN_FILE_LEN
+    let empty_dec = decode(empty_raw.view_of())?
+    assert empty_dec == empty
+
+    let k1 = shader_types.hash128(b"pipe_1")
+    let k2 = shader_types.hash128(b"pipe_2")
+    let s1 = shader_types.hash128(b"sh_1")
+    let s2 = shader_types.hash128(b"sh_2")
+    let arc = PspcArchive {
+        flags: PSPC_FLAG_COMPRESSED | PSPC_FLAG_SEALED
+        entries: [
+            PspcEntry { pipeline_key: k1, shader_key: s1, kind: .Compute, payload: test_bytes_to_vec(b"hello-compute") },
+            PspcEntry { pipeline_key: k1, shader_key: s2, kind: .Render, payload: [] },
+            PspcEntry { pipeline_key: k2, shader_key: s1, kind: .Mesh, payload: [0x01u8, 0x02u8, 0xFFu8, 0x00u8] },
+            PspcEntry { pipeline_key: k2, shader_key: s2, kind: .Raytracing, payload: test_bytes_to_vec(b"rt") },
+            PspcEntry { pipeline_key: k1, shader_key: s1, kind: .Library, payload: test_bytes_to_vec(b"lib-bytes") },
+        ]
+    }
+    let raw = encode(arc)?
+    let hdr = validate(raw.view_of())?
+    assert hdr.entry_count == 5u32 && hdr.total_len == raw.len()
+    let dec = decode(raw.view_of())?
+    assert dec == arc
+    assert dec.find(PspcKey { pipeline_key: k2, shader_key: s1, kind: .Mesh }) is .Some(found)
+        && found.payload == [0x01u8, 0x02u8, 0xFFu8, 0x00u8]
+    assert dec.find(PspcKey { pipeline_key: k2, shader_key: s2, kind: .Compute }).is_none()
+}
+
+test "pspc rejects corrupt magic version flags checksum truncated oversized and overlap" {
+    let k1 = shader_types.hash128(b"p_a")
+    let k2 = shader_types.hash128(b"p_b")
+    let s1 = shader_types.hash128(b"s_a")
+    let valid = encode(PspcArchive {
+        entries: [
+            PspcEntry { pipeline_key: k1, shader_key: s1, kind: .Compute, payload: test_bytes_to_vec(b"abcdefgh") },
+            PspcEntry { pipeline_key: k2, shader_key: s1, kind: .Render, payload: test_bytes_to_vec(b"12345678") },
+        ]
+    })?
+
+    // Truncated & trailing bytes.
+    assert (try decode([])) is .Err(.Truncated)
+    assert (try decode(valid.view_of()[0..16])) is .Err(.Truncated)
+    assert (try decode(valid.view_of()[0..valid.len() - 1])) is .Err(.Truncated)
+    let trailing = valid.clone()
+    trailing.push(0u8)
+    assert (try decode(trailing.view_of())) is .Err(.TrailingBytes)
+
+    // Bad magic.
+    let bad_magic = valid.clone()
+    bad_magic[0] = 'X'
+    assert (try validate(bad_magic.view_of())) is .Err(.BadMagic)
+
+    // Unknown version.
+    let bad_ver = valid.clone()
+    test_patch_u32_le(mut bad_ver, 4, 2u32)
+    assert (try validate(bad_ver.view_of())) is .Err(.UnsupportedVersion { version: 2u32 })
+
+    // Unknown header flags.
+    let bad_flags = valid.clone()
+    test_patch_u32_le(mut bad_flags, 8, 0x80u32)
+    assert (try validate(bad_flags.view_of())) is .Err(.InvalidFlags { flags: 0x80u32 })
+
+    // Bad header_len and reserved field.
+    let bad_hlen = valid.clone()
+    test_patch_u32_le(mut bad_hlen, 12, 64u32)
+    assert (try validate(bad_hlen.view_of())) is .Err(.InvalidHeader)
+    let bad_res = valid.clone()
+    test_patch_u32_le(mut bad_res, 20, 1u32)
+    assert (try validate(bad_res.view_of())) is .Err(.InvalidHeader)
+
+    // Header claims more entries or larger total_len than default caps.
+    let too_many = valid.clone()
+    test_patch_u32_le(mut too_many, 16, PSPC_MAX_ENTRIES + 1u32)
+    assert (try validate(too_many.view_of())) is .Err(.TooManyEntries { .. })
+    let huge_total = valid.clone()
+    test_patch_u64_le(mut huge_total, 24, PSPC_MAX_FILE_BYTES + 1)
+    assert (try validate(huge_total.view_of())) is .Err(.Oversized { .. })
+
+    // Tight limits on encode & decode.
+    let tight = PspcLimits { max_entries: 1u32, max_entry_bytes: 4, max_file_bytes: 120 }
+    assert (try validate_with_limits(valid.view_of(), tight)) is .Err(.Oversized { .. })
+    let tight_entry = PspcLimits { max_entries: 4u32, max_entry_bytes: 4, max_file_bytes: 1024 }
+    assert (try validate_with_limits(valid.view_of(), tight_entry)) is .Err(.Oversized { actual: 8, limit: 4 })
+    let tight_count = PspcLimits { max_entries: 1u32, max_entry_bytes: 64, max_file_bytes: 1024 }
+    assert (try validate_with_limits(valid.view_of(), tight_count)) is .Err(.TooManyEntries { count: 2u32, limit: 1u32 })
+
+    // Flipped byte -> trailer checksum mismatch.
+    let bad_sum = valid.clone()
+    bad_sum[bad_sum.len() - 1] = bad_sum[bad_sum.len() - 1] ^ 0x01u8
+    assert (try validate(bad_sum.view_of())) is .Err(.ChecksumMismatch { .. })
+
+    // Entry 0 payload offset = 32 + 2*56 = 144; corrupt CRC32C with recomputed trailer.
+    let bad_crc = valid.clone()
+    test_patch_u32_le(mut bad_crc, 32 + 52, 0xDEAD_BEEFu32)
+    test_recompute_pspc_trailer(mut bad_crc)
+    assert (try validate(bad_crc.view_of())) is .Err(.PayloadChecksumMismatch { index: 0u32, .. })
+
+    // Out-of-bounds span (pointing into header) with recomputed trailer.
+    let oob = valid.clone()
+    test_patch_u64_le(mut oob, 32 + 40, 16)
+    test_recompute_pspc_trailer(mut oob)
+    assert (try validate(oob.view_of())) is .Err(.OutOfBounds { index: 0u32 })
+
+    // Overflowing offset + len (`u64.MAX - 2 + 8`).
+    let ovf = valid.clone()
+    test_patch_u64_le(mut ovf, 32 + 40, std.u64.MAX - 2)
+    test_recompute_pspc_trailer(mut ovf)
+    assert (try validate(ovf.view_of())) is .Err(.Overflow)
+
+    // Overlapping span: point entry 1 at `144 + 4` (inside entry 0's `144..152`) with matching CRC.
+    let overlap = valid.clone()
+    let data_start: u64 = 32 + 2 * PSPC_ENTRY_SIZE
+    let overlap_crc = std.hash.crc32c(overlap.view_of()[data_start + 4..data_start + 12])
+    test_patch_u64_le(mut overlap, 32 + PSPC_ENTRY_SIZE + 40, data_start + 4)
+    test_patch_u32_le(mut overlap, 32 + PSPC_ENTRY_SIZE + 52, overlap_crc)
+    test_recompute_pspc_trailer(mut overlap)
+    assert (try validate(overlap.view_of())) is .Err(.OverlappingSpan { .. })
+
+    // Duplicate key rejected on encode and decode.
+    let dup = PspcArchive {
+        entries: [
+            PspcEntry { pipeline_key: k1, shader_key: s1, kind: .Compute, payload: [] },
+            PspcEntry { pipeline_key: k1, shader_key: s1, kind: .Compute, payload: [] },
+        ]
+    }
+    assert (try encode(dup)) is .Err(.DuplicateKey { index: 1u32 })
+
+    let dup_wire = valid.clone()
+    for i in 0u64..16u64 {
+        dup_wire[32 + PSPC_ENTRY_SIZE + i] = dup_wire[32 + i]
+    }
+    test_patch_u32_le(mut dup_wire, 32 + PSPC_ENTRY_SIZE + 32, PspcEntryKind.Compute.to_u32())
+    test_recompute_pspc_trailer(mut dup_wire)
+    assert (try validate(dup_wire.view_of())) is .Err(.DuplicateKey { index: 1u32 })
+
+    // Invalid entry kind, non-zero entry flags, and encode-side limits.
+    let bad_kind = valid.clone()
+    test_patch_u32_le(mut bad_kind, 32 + 32, 99u32)
+    test_recompute_pspc_trailer(mut bad_kind)
+    assert (try validate(bad_kind.view_of())) is .Err(.InvalidEntryKind { kind: 99u32 })
+
+    let bad_eflags = valid.clone()
+    test_patch_u32_le(mut bad_eflags, 32 + 36, 1u32)
+    test_recompute_pspc_trailer(mut bad_eflags)
+    assert (try validate(bad_eflags.view_of())) is .Err(.InvalidEntryFlags { flags: 1u32 })
+
+    let over_enc = PspcArchive {
+        entries: [PspcEntry { pipeline_key: k1, shader_key: s1, kind: .Compute, payload: test_bytes_to_vec(b"12345") }]
+    }
+    assert (try encode_with_limits(over_enc, PspcLimits { max_entries: 4u32, max_entry_bytes: 4, max_file_bytes: 1024 })) is .Err(.Oversized { actual: 5, limit: 4 })
+}

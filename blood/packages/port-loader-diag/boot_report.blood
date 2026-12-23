@@ -1,0 +1,411 @@
+/// Structured boot report with lifecycle milestones, diagnostics, deduplicated
+/// unimplemented imports and loaded modules, strict RFC 8259 JSON serialization
+/// (`std.json.Writer`), plain-text formatter, and atomic file persistence.
+///
+/// Every counter starts at zero and `exit_code` starts as `.None`; callers populate
+/// only real observed facts (zero fabricated telemetry).
+namespace port_loader_diag
+
+/// Wire schema version for `BootReport` JSON documents.
+pub const BOOT_REPORT_SCHEMA_VERSION: u32 = 1u32
+
+/// Loader startup and lifecycle stage.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BootStage {
+    ParseCli
+    LoadManifest
+    MapImage
+    InitRegistry
+    LoadAot
+    PrewarmShaders
+    DllMain
+    EntryPoint
+    FirstPresent
+    Exit
+}
+
+/// Canonical lowercase wire label for `stage`.
+pub fn BootStage.as_str(stage: BootStage) -> str {
+    match stage {
+        .ParseCli => "parse_cli"
+        .LoadManifest => "load_manifest"
+        .MapImage => "map_image"
+        .InitRegistry => "init_registry"
+        .LoadAot => "load_aot"
+        .PrewarmShaders => "prewarm_shaders"
+        .DllMain => "dll_main"
+        .EntryPoint => "entry_point"
+        .FirstPresent => "first_present"
+        .Exit => "exit"
+    }
+}
+
+/// Numeric lifecycle order (`0 = ParseCli` .. `9 = Exit`).
+pub fn BootStage.rank(stage: BootStage) -> u8 {
+    match stage {
+        .ParseCli => 0u8
+        .LoadManifest => 1u8
+        .MapImage => 2u8
+        .InitRegistry => 3u8
+        .LoadAot => 4u8
+        .PrewarmShaders => 5u8
+        .DllMain => 6u8
+        .EntryPoint => 7u8
+        .FirstPresent => 8u8
+        .Exit => 9u8
+    }
+}
+
+/// Severity level for a `BootDiagnostic`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DiagnosticSeverity {
+    Info
+    Warning
+    Error
+    Fatal
+}
+
+/// Canonical lowercase wire label for `sev`.
+pub fn DiagnosticSeverity.as_str(sev: DiagnosticSeverity) -> str {
+    match sev {
+        .Info => "info"
+        .Warning => "warning"
+        .Error => "error"
+        .Fatal => "fatal"
+    }
+}
+
+/// Compact uppercase display tag for `sev`.
+pub fn DiagnosticSeverity.tag(sev: DiagnosticSeverity) -> str {
+    match sev {
+        .Info => "INFO"
+        .Warning => "WARN"
+        .Error => "ERROR"
+        .Fatal => "FATAL"
+    }
+}
+
+/// Recorded completion or failure of one boot lifecycle stage.
+@derive(Eq, Hash, Show)
+pub struct BootMilestone {
+    pub stage: BootStage
+    pub elapsed_us: u64
+    pub ok: bool
+    pub detail: str = ""
+}
+
+/// Single diagnostic event emitted during startup or execution.
+@derive(Eq, Hash, Show)
+pub struct BootDiagnostic {
+    pub severity: DiagnosticSeverity
+    pub category: str
+    pub message: str
+    pub rip: Option<u64> = .None
+    pub dll: Option<str> = .None
+    pub symbol: Option<str> = .None
+}
+
+/// Structured single-run boot report (`schema_version = 1`).
+@derive(Eq, Show)
+pub struct BootReport {
+    pub schema_version: u32 = 1u32
+    pub app_name: str
+    pub exit_code: Option<i32> = .None
+    pub milestones: Vec<BootMilestone>
+    pub diagnostics: Vec<BootDiagnostic>
+    pub unimplemented_imports: Vec<str>
+    pub loaded_modules: Vec<str>
+    pub aot_blocks_loaded: u64 = 0
+    pub shaders_prewarmed: u64 = 0
+    pub frames_presented: u64 = 0
+}
+
+/// Construct an empty `BootReport` for `app_name` with `schema_version = 1`.
+pub fn BootReport.new(app_name: str) -> BootReport {
+    BootReport {
+        schema_version: BOOT_REPORT_SCHEMA_VERSION
+        app_name: app_name.clone()
+        exit_code: .None
+        milestones: []
+        diagnostics: []
+        unimplemented_imports: []
+        loaded_modules: []
+        aot_blocks_loaded: 0
+        shaders_prewarmed: 0
+        frames_presented: 0
+    }
+}
+
+/// Append a boot lifecycle milestone.
+pub fn BootReport.record_milestone(
+    mut r: BootReport,
+    stage: BootStage,
+    elapsed_us: u64,
+    ok: bool,
+    detail: str,
+) {
+    r.milestones.push(BootMilestone {
+        stage
+        elapsed_us
+        ok
+        detail: detail.clone()
+    })
+}
+
+/// Append a structured diagnostic entry.
+pub fn BootReport.add_diagnostic(mut r: BootReport, move diag: BootDiagnostic) {
+    r.diagnostics.push(move diag)
+}
+
+/// Normalize a `dll!symbol` entry so the DLL prefix is ASCII-lowercased while the
+/// exported symbol preserves exact case.
+priv fn normalize_import_key(entry: str) -> str {
+    let raw: [u8] = entry
+    let bang = std.bytes.find_byte(raw, 0, raw.len(), '!')
+    if bang >= raw.len() {
+        return entry.clone()
+    }
+    let dll = ascii_lower(safe_bytes_to_str(raw, 0, bang) ?? "")
+    let sym = safe_bytes_to_str(raw, bang + 1, raw.len()) ?? ""
+    "$dll!$sym"
+}
+
+/// Record an unimplemented import (e.g. `"kernel32.dll!MissingFn"`), deduplicating
+/// with case-insensitive DLL prefix matching. Returns `true` iff newly inserted.
+pub fn BootReport.record_unimplemented_import(mut r: BootReport, import_name: str) -> bool {
+    let trimmed = trim_ascii(import_name)
+    if trimmed.is_empty() {
+        return false
+    }
+    let key = normalize_import_key(trimmed)
+    for i in 0u64..r.unimplemented_imports.len() {
+        if r.unimplemented_imports[i] == key {
+            return false
+        }
+    }
+    r.unimplemented_imports.push(move key)
+    true
+}
+
+/// Record an unimplemented `(dll, symbol)` import pair, deduplicating by `lower(dll)!symbol`.
+/// Returns `true` iff newly inserted.
+pub fn BootReport.record_unimplemented_import_pair(
+    mut r: BootReport,
+    dll: str,
+    symbol: str,
+) -> bool {
+    let d = trim_ascii(dll)
+    let s = trim_ascii(symbol)
+    if s.is_empty() {
+        return false
+    }
+    let combined = if d.is_empty() { s } else { "${ascii_lower(d)}!$s" }
+    r.record_unimplemented_import(combined)
+}
+
+/// Record a loaded module name, deduplicating ASCII case-insensitively while preserving
+/// first-seen casing. Returns `true` iff newly inserted.
+pub fn BootReport.record_loaded_module(mut r: BootReport, module_name: str) -> bool {
+    let trimmed = trim_ascii(module_name)
+    if trimmed.is_empty() {
+        return false
+    }
+    let needle = ascii_lower(trimmed)
+    for i in 0u64..r.loaded_modules.len() {
+        if ascii_lower(r.loaded_modules[i]) == needle {
+            return false
+        }
+    }
+    r.loaded_modules.push(move trimmed)
+    true
+}
+
+/// Set the recorded process exit code.
+pub fn BootReport.set_exit_code(mut r: BootReport, code: i32) {
+    r.exit_code = .Some(code)
+}
+
+/// Return the highest-ranked `BootStage` recorded in `milestones`, if any.
+pub fn BootReport.furthest_stage(r: BootReport) -> Option<BootStage> {
+    if r.milestones.is_empty() {
+        return .None
+    }
+    let best = r.milestones[0].stage
+    for i in 1u64..r.milestones.len() {
+        let s = r.milestones[i].stage
+        if s.rank() > best.rank() {
+            best = s
+        }
+    }
+    .Some(best)
+}
+
+/// True when any milestone failed, any diagnostic is `Error`/`Fatal`, or `exit_code` is non-zero.
+pub fn BootReport.has_failures(r: BootReport) -> bool {
+    if r.exit_code is .Some(code) && code != 0i32 {
+        return true
+    }
+    for i in 0u64..r.milestones.len() {
+        if !r.milestones[i].ok {
+            return true
+        }
+    }
+    for i in 0u64..r.diagnostics.len() {
+        if r.diagnostics[i].severity is .Error | .Fatal {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_opt_str_field(mut w: std.json.Writer, key: str, opt: Option<str>) {
+    match opt {
+        .Some(v) => w.field_str(key, v)
+        .None => w.field_null(key)
+    }
+}
+
+priv fn write_opt_u64_field(mut w: std.json.Writer, key: str, opt: Option<u64>) {
+    match opt {
+        .Some(v) => w.field_u64(key, v)
+        .None => w.field_null(key)
+    }
+}
+
+/// Write `r` into `w` as strict RFC 8259 JSON.
+pub fn BootReport.write_json(r: BootReport, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("schema_version", r.schema_version.to_u64())
+    w.field_str("app_name", r.app_name)
+    match r.exit_code {
+        .Some(code) => w.field_i64("exit_code", code.to_i64())
+        .None => w.field_null("exit_code")
+    }
+    w.key("milestones")
+    w.begin_array()
+    for i in 0u64..r.milestones.len() {
+        let m = r.milestones[i]
+        w.begin_object()
+        w.field_str("stage", m.stage.as_str())
+        w.field_u64("elapsed_us", m.elapsed_us)
+        w.field_bool("ok", m.ok)
+        w.field_str("detail", m.detail)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("diagnostics")
+    w.begin_array()
+    for i in 0u64..r.diagnostics.len() {
+        let d = r.diagnostics[i]
+        w.begin_object()
+        w.field_str("severity", d.severity.as_str())
+        w.field_str("category", d.category)
+        w.field_str("message", d.message)
+        write_opt_u64_field(mut w, "rip", d.rip)
+        write_opt_str_field(mut w, "dll", d.dll)
+        write_opt_str_field(mut w, "symbol", d.symbol)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("unimplemented_imports")
+    w.begin_array()
+    for i in 0u64..r.unimplemented_imports.len() {
+        w.str(r.unimplemented_imports[i])
+    }
+    w.end_array()
+
+    w.key("loaded_modules")
+    w.begin_array()
+    for i in 0u64..r.loaded_modules.len() {
+        w.str(r.loaded_modules[i])
+    }
+    w.end_array()
+
+    w.field_u64("aot_blocks_loaded", r.aot_blocks_loaded)
+    w.field_u64("shaders_prewarmed", r.shaders_prewarmed)
+    w.field_u64("frames_presented", r.frames_presented)
+    w.end_object()
+}
+
+/// Serialize `r` to compact strict RFC 8259 JSON via `std.json.Writer`.
+pub fn BootReport.to_json(r: BootReport) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    r.write_json(mut w)
+    w.finish()
+}
+
+/// Format `r` as a concise, deterministic human-readable report.
+pub fn BootReport.to_text(r: BootReport) -> str {
+    let out = std.text.Builder.with_capacity(512)
+    out.push_line("=== Boot Report (schema v${r.schema_version}) ===")
+    out.push_line("App    : ${r.app_name}")
+    let exit_str = match r.exit_code {
+        .Some(c) => "$c"
+        .None => "none"
+    }
+    let stage_str = match r.furthest_stage() {
+        .Some(s) => s.as_str()
+        .None => "none"
+    }
+    out.push_line("Exit   : $exit_str | Stage: $stage_str")
+    out.push_line(
+        "Counts : aot_blocks=${r.aot_blocks_loaded} shaders_prewarmed=${r.shaders_prewarmed} frames_presented=${r.frames_presented}"
+    )
+
+    out.push_line("Milestones (${r.milestones.len()}):")
+    for i in 0u64..r.milestones.len() {
+        let m = r.milestones[i]
+        let status = if m.ok { "OK" } else { "FAIL" }
+        if m.detail.is_empty() {
+            out.push_line("  [${m.elapsed_us} us] ${m.stage.as_str()}: $status")
+        } else {
+            out.push_line("  [${m.elapsed_us} us] ${m.stage.as_str()}: $status — ${m.detail}")
+        }
+    }
+
+    if !r.diagnostics.is_empty() {
+        out.push_line("Diagnostics (${r.diagnostics.len()}):")
+        for i in 0u64..r.diagnostics.len() {
+            let d = r.diagnostics[i]
+            out.push_str("  [${d.severity.tag()}] ${d.category}: ${d.message}")
+            if d.rip is .Some(rip) {
+                out.push_str(" rip=${fmt_hex_u64_16(rip)}")
+            }
+            if d.dll is .Some(dll) {
+                out.push_str(" dll=$dll")
+            }
+            if d.symbol is .Some(sym) {
+                out.push_str(" symbol=$sym")
+            }
+            out.push_byte('\n')
+        }
+    }
+
+    if !r.unimplemented_imports.is_empty() {
+        out.push_line("Unimplemented Imports (${r.unimplemented_imports.len()}):")
+        for i in 0u64..r.unimplemented_imports.len() {
+            out.push_line("  - ${r.unimplemented_imports[i]}")
+        }
+    }
+
+    if !r.loaded_modules.is_empty() {
+        out.push_line("Loaded Modules (${r.loaded_modules.len()}):")
+        for i in 0u64..r.loaded_modules.len() {
+            out.push_line("  - ${r.loaded_modules[i]}")
+        }
+    }
+    out.finish()
+}
+
+/// Atomically persist `report` as JSON to `path` via `std.sys.Fs.write_atomic`,
+/// validating the path, creating missing parent directories, and rejecting symlinks.
+pub fn write_boot_report(path: str, report: BootReport) needs { std.sys.Fs } fails { DiagError } {
+    write_atomic_text(path, report.to_json())?
+}
+
+/// Atomically persist `report` as plain text to `path` via `std.sys.Fs.write_atomic`.
+pub fn write_boot_report_text(path: str, report: BootReport) needs { std.sys.Fs } fails { DiagError } {
+    write_atomic_text(path, report.to_text())?
+}

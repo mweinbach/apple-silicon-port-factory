@@ -1,0 +1,510 @@
+/// Overflow- and bounds-checked binary codec for `PSPC` v1 precompiled shader
+/// pipeline cache containers.
+///
+/// Note: in this repository, `crates/port-loader/src/pspc.rs` implements opt-in
+/// offline middleware SDK discovery rather than a binary shader pipeline cache;
+/// no `PSPC` binary container exists in `crates/`. This module provides a clean,
+/// self-contained, strictly verified `PSPC` v1 little-endian binary container:
+///
+/// - Header (`32` bytes):
+///   - `0..4`:   magic `b"PSPC"`
+///   - `4..8`:   `version: u32` (`1`)
+///   - `8..12`:  `flags: u32` (known bits only; reserved bits must be `0`)
+///   - `12..16`: `header_len: u32` (`32` for v1)
+///   - `16..20`: `entry_count: u32` (`<= max_entries`)
+///   - `20..24`: `reserved: u32` (must be `0`)
+///   - `24..32`: `total_len: u64` (exact container byte length including trailer)
+/// - Entry table (`entry_count * 56` bytes starting at `header_len`):
+///   - `0..16`:  `pipeline_key: Hash128` (`lo`, `hi`)
+///   - `16..32`: `shader_key: Hash128` (`lo`, `hi`)
+///   - `32..36`: `kind: u32` (`1=Compute, 2=Render, 3=Mesh, 4=Raytracing, 5=Library`)
+///   - `36..40`: `entry_flags: u32` (reserved, must be `0`)
+///   - `40..48`: `payload_offset: u64` (absolute offset inside payload region)
+///   - `48..52`: `payload_len: u32` (`<= max_entry_bytes`)
+///   - `52..56`: `payload_crc32c: u32` (`std.hash.crc32c` over payload slice)
+/// - Payload region (`header_len + entry_count * 56 .. total_len - 8`):
+///   - Non-overlapping payload spans referenced by the entry table.
+/// - Trailer (`8` bytes at `total_len - 8 .. total_len`):
+///   - `checksum: u64` (`std.hash.xxh64(bytes[0..total_len - 8], 0)`).
+namespace port_loader_diag
+
+/// Four-byte `PSPC` container magic.
+pub const PSPC_MAGIC: [u8; 4] = b"PSPC"
+
+/// Current `PSPC` container format version.
+pub const PSPC_VERSION: u32 = 1u32
+
+/// Fixed header byte length for `PSPC` v1.
+pub const PSPC_HEADER_LEN: u32 = 32u32
+
+/// Fixed entry-table row byte length for `PSPC` v1.
+pub const PSPC_ENTRY_SIZE: u64 = 56
+
+/// Trailing whole-file XXH64 checksum byte length.
+pub const PSPC_TRAILER_LEN: u64 = 8
+
+/// Minimum valid `PSPC` v1 container size (`header + trailer`).
+pub const PSPC_MIN_FILE_LEN: u64 = 40
+
+/// Default maximum entry count accepted by `encode` / `decode` / `validate`.
+pub const PSPC_MAX_ENTRIES: u32 = 65_536u32
+
+/// Default maximum single-entry payload size (64 MiB).
+pub const PSPC_MAX_ENTRY_BYTES: u64 = 64u64 << 20
+
+/// Default maximum total container byte size (512 MiB).
+pub const PSPC_MAX_FILE_BYTES: u64 = 512u64 << 20
+
+/// Container flag: payloads are marked compressed by the caller.
+pub const PSPC_FLAG_COMPRESSED: u32 = 1u32
+
+/// Container flag: container is sealed (read-only release artifact).
+pub const PSPC_FLAG_SEALED: u32 = 2u32
+
+/// Bitmask of all defined `PSPC` v1 header flags.
+pub const PSPC_KNOWN_FLAGS: u32 = 3u32
+
+/// Resource bounds enforced by `PSPC` `encode` / `decode` / `validate`.
+@derive(Copy, Eq, Show)
+pub struct PspcLimits {
+    pub max_entries: u32 = 65_536u32
+    pub max_entry_bytes: u64 = 67_108_864
+    pub max_file_bytes: u64 = 536_870_912
+}
+
+/// Return the default `PspcLimits` (`65536` entries, `64 MiB` entry, `512 MiB` file).
+pub fn PspcLimits.default() -> PspcLimits {
+    PspcLimits {
+        max_entries: PSPC_MAX_ENTRIES
+        max_entry_bytes: PSPC_MAX_ENTRY_BYTES
+        max_file_bytes: PSPC_MAX_FILE_BYTES
+    }
+}
+
+/// Typed, recoverable error returned by the `PSPC` codec.
+@derive(Copy, Eq, Show)
+pub enum PspcError {
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    InvalidFlags { flags: u32 }
+    InvalidHeader
+    InvalidEntryKind { kind: u32 }
+    InvalidEntryFlags { flags: u32 }
+    Truncated
+    TrailingBytes
+    Oversized { actual: u64, limit: u64 }
+    TooManyEntries { count: u32, limit: u32 }
+    Overflow
+    OutOfBounds { index: u32 }
+    OverlappingSpan { first: u32, second: u32 }
+    DuplicateKey { index: u32 }
+    ChecksumMismatch { expected: u64, actual: u64 }
+    PayloadChecksumMismatch { index: u32, expected: u32, actual: u32 }
+}
+
+/// Format a `PspcError` as a concise single-line diagnostic message.
+pub fn PspcError.message(e: PspcError) -> str {
+    match e {
+        .BadMagic => "PSPC: bad magic"
+        .UnsupportedVersion { version } => "PSPC: unsupported version $version"
+        .InvalidFlags { flags } => "PSPC: unknown reserved flags $flags"
+        .InvalidHeader => "PSPC: invalid header length or reserved field"
+        .InvalidEntryKind { kind } => "PSPC: unknown entry kind $kind"
+        .InvalidEntryFlags { flags } => "PSPC: unknown reserved entry flags $flags"
+        .Truncated => "PSPC: truncated container"
+        .TrailingBytes => "PSPC: trailing bytes past declared total length"
+        .Oversized { actual, limit } => "PSPC: size $actual exceeds limit $limit"
+        .TooManyEntries { count, limit } => "PSPC: entry count $count exceeds limit $limit"
+        .Overflow => "PSPC: integer overflow in layout calculation"
+        .OutOfBounds { index } => "PSPC: entry $index payload span out of bounds"
+        .OverlappingSpan { first, second } => "PSPC: overlapping payload spans (entries $first and $second)"
+        .DuplicateKey { index } => "PSPC: duplicate entry key at index $index"
+        .ChecksumMismatch { .. } => "PSPC: container checksum mismatch"
+        .PayloadChecksumMismatch { index, .. } => "PSPC: entry $index payload CRC32C mismatch"
+    }
+}
+
+/// Pipeline/shader artifact kind stored in a `PSPC` entry.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PspcEntryKind {
+    Compute
+    Render
+    Mesh
+    Raytracing
+    Library
+}
+
+/// Encode `kind` to its `u32` wire discriminant.
+pub fn PspcEntryKind.to_u32(kind: PspcEntryKind) -> u32 {
+    match kind {
+        .Compute => 1u32
+        .Render => 2u32
+        .Mesh => 3u32
+        .Raytracing => 4u32
+        .Library => 5u32
+    }
+}
+
+/// Decode a `u32` wire discriminant into `PspcEntryKind`.
+pub fn PspcEntryKind.from_u32(raw: u32) -> Option<PspcEntryKind> {
+    match raw {
+        1u32 => .Some(.Compute)
+        2u32 => .Some(.Render)
+        3u32 => .Some(.Mesh)
+        4u32 => .Some(.Raytracing)
+        5u32 => .Some(.Library)
+        _ => .None
+    }
+}
+
+/// Unique identity tuple `(pipeline_key, shader_key, kind)` of a `PSPC` entry.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PspcKey {
+    pub pipeline_key: shader_types.Hash128
+    pub shader_key: shader_types.Hash128
+    pub kind: PspcEntryKind
+}
+
+/// Verified `PSPC` v1 header and trailing XXH64 checksum.
+@derive(Copy, Eq, Show)
+pub struct PspcHeader {
+    pub version: u32
+    pub flags: u32
+    pub header_len: u32
+    pub entry_count: u32
+    pub total_len: u64
+    pub checksum: u64
+}
+
+/// One decoded or encodable entry in a `PSPC` container.
+@derive(Eq, Show)
+pub struct PspcEntry {
+    pub pipeline_key: shader_types.Hash128
+    pub shader_key: shader_types.Hash128
+    pub kind: PspcEntryKind
+    pub flags: u32 = 0u32
+    pub payload: Vec<u8>
+}
+
+/// Decoded `PSPC` v1 archive (flags + verified entries).
+@derive(Eq, Show)
+pub struct PspcArchive {
+    pub version: u32 = 1u32
+    pub flags: u32 = 0u32
+    pub entries: Vec<PspcEntry>
+}
+
+/// Look up an entry matching `(pipeline_key, shader_key, kind)`.
+pub fn PspcArchive.find(a: PspcArchive, key: PspcKey) -> Option<view PspcEntry> from { a } {
+    for i in 0u64..a.entries.len() {
+        let e = a.entries[i]
+        if e.pipeline_key == key.pipeline_key
+            && e.shader_key == key.shader_key
+            && e.kind == key.kind
+        {
+            return a.entries.get_view(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct ParsedRow {
+    pipeline_key: shader_types.Hash128
+    shader_key: shader_types.Hash128
+    kind: PspcEntryKind
+    flags: u32
+    offset: u64
+    end: u64
+    index: u32
+}
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { PspcError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { PspcError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn check_header_flags(flags: u32) fails { PspcError } {
+    let unknown = flags & (PSPC_KNOWN_FLAGS ^ 0xFFFF_FFFFu32)
+    if unknown != 0u32 {
+        fail .InvalidFlags { flags }
+    }
+}
+
+priv fn validate_and_parse_rows(
+    bytes: [u8],
+    limits: PspcLimits,
+) -> (PspcHeader, Vec<ParsedRow>) fails { PspcError } {
+    let n = bytes.len()
+    if n > limits.max_file_bytes {
+        fail .Oversized { actual: n, limit: limits.max_file_bytes }
+    }
+    if n < PSPC_MIN_FILE_LEN {
+        fail .Truncated
+    }
+    let r = port_bytes.Reader.new(bytes)
+    let magic = try { r.fourcc()? } catch { _ => fail .Truncated }
+    let magic_bytes = magic.as_bytes()
+    if !slice_eq(magic_bytes, PSPC_MAGIC) {
+        fail .BadMagic
+    }
+    let version = try { r.u32_le()? } catch { _ => fail .Truncated }
+    if version != PSPC_VERSION {
+        fail .UnsupportedVersion { version }
+    }
+    let flags = try { r.u32_le()? } catch { _ => fail .Truncated }
+    check_header_flags(flags)?
+    let header_len = try { r.u32_le()? } catch { _ => fail .Truncated }
+    if header_len != PSPC_HEADER_LEN {
+        fail .InvalidHeader
+    }
+    let entry_count = try { r.u32_le()? } catch { _ => fail .Truncated }
+    if entry_count > limits.max_entries {
+        fail .TooManyEntries { count: entry_count, limit: limits.max_entries }
+    }
+    let reserved = try { r.u32_le()? } catch { _ => fail .Truncated }
+    if reserved != 0u32 {
+        fail .InvalidHeader
+    }
+    let total_len = try { r.u64_le()? } catch { _ => fail .Truncated }
+    if total_len > limits.max_file_bytes {
+        fail .Oversized { actual: total_len, limit: limits.max_file_bytes }
+    }
+    if total_len < PSPC_MIN_FILE_LEN {
+        fail .Truncated
+    }
+    if n < total_len {
+        fail .Truncated
+    }
+    if n > total_len {
+        fail .TrailingBytes
+    }
+
+    let table_bytes = checked_mul(entry_count.to_u64(), PSPC_ENTRY_SIZE)?
+    let data_start = checked_add(header_len.to_u64(), table_bytes)?
+    let data_end = total_len - PSPC_TRAILER_LEN
+    if data_start > data_end {
+        fail .Truncated
+    }
+
+    let expected_sum = std.bytes.load_u64_le(bytes, data_end)
+    let actual_sum = std.hash.xxh64(bytes[0..data_end], 0)
+    if actual_sum != expected_sum {
+        fail .ChecksumMismatch { expected: expected_sum, actual: actual_sum }
+    }
+
+    let count_u64 = entry_count.to_u64()
+    let rows: Vec<ParsedRow> = Vec.with_capacity(count_u64)
+    let seen_keys: Set<PspcKey> = Set.new()
+
+    for i in 0u64..count_u64 {
+        let idx = i.to_u32()
+        let pipeline_key = try { shader_types.read_hash128_le(mut r)? } catch { _ => fail .Truncated }
+        let shader_key = try { shader_types.read_hash128_le(mut r)? } catch { _ => fail .Truncated }
+        let kind_raw = try { r.u32_le()? } catch { _ => fail .Truncated }
+        let .Some(kind) = PspcEntryKind.from_u32(kind_raw) else {
+            fail .InvalidEntryKind { kind: kind_raw }
+        }
+        let entry_flags = try { r.u32_le()? } catch { _ => fail .Truncated }
+        if entry_flags != 0u32 {
+            fail .InvalidEntryFlags { flags: entry_flags }
+        }
+        let offset = try { r.u64_le()? } catch { _ => fail .Truncated }
+        let plen_u32 = try { r.u32_le()? } catch { _ => fail .Truncated }
+        let payload_crc = try { r.u32_le()? } catch { _ => fail .Truncated }
+        let plen = plen_u32.to_u64()
+        if plen > limits.max_entry_bytes {
+            fail .Oversized { actual: plen, limit: limits.max_entry_bytes }
+        }
+        let end = checked_add(offset, plen)?
+        if offset < data_start || end > data_end {
+            fail .OutOfBounds { index: idx }
+        }
+        let key = PspcKey { pipeline_key, shader_key, kind }
+        if !seen_keys.insert(key) {
+            fail .DuplicateKey { index: idx }
+        }
+        let actual_crc = std.hash.crc32c(bytes[offset..end])
+        if actual_crc != payload_crc {
+            fail .PayloadChecksumMismatch { index: idx, expected: payload_crc, actual: actual_crc }
+        }
+        rows.push(ParsedRow {
+            pipeline_key
+            shader_key
+            kind
+            flags: entry_flags
+            offset
+            end
+            index: idx
+        })
+    }
+
+    // Reject any overlapping payload spans without allocating payload copies.
+    if rows.len() > 1 {
+        let spans: Vec<(u64, u64, u32)> = Vec.with_capacity(rows.len())
+        for i in 0u64..rows.len() {
+            spans.push((rows[i].offset, rows[i].end, rows[i].index))
+        }
+        spans.sort_by { a, b =>
+            if a.0 < b.0 {
+                .Less
+            } else if a.0 > b.0 {
+                .Greater
+            } else if a.1 < b.1 {
+                .Less
+            } else if a.1 > b.1 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        for i in 1u64..spans.len() {
+            let prev = spans[i - 1]
+            let cur = spans[i]
+            if prev.1 > cur.0 {
+                fail .OverlappingSpan { first: prev.2, second: cur.2 }
+            }
+        }
+    }
+
+    let hdr = PspcHeader {
+        version
+        flags
+        header_len
+        entry_count
+        total_len
+        checksum: expected_sum
+    }
+    (hdr, rows)
+}
+
+/// Strictly validate a `PSPC` v1 container using default `PspcLimits` without copying payloads.
+pub fn validate(bytes: [u8]) -> PspcHeader fails { PspcError } {
+    validate_with_limits(bytes, PspcLimits.default())?
+}
+
+/// Strictly validate a `PSPC` v1 container using caller-supplied `limits`.
+pub fn validate_with_limits(bytes: [u8], limits: PspcLimits) -> PspcHeader fails { PspcError } {
+    let (hdr, _) = validate_and_parse_rows(bytes, limits)?
+    hdr
+}
+
+/// Decode and strictly verify a `PSPC` v1 container using default `PspcLimits`.
+pub fn decode(bytes: [u8]) -> PspcArchive fails { PspcError } {
+    decode_with_limits(bytes, PspcLimits.default())?
+}
+
+/// Decode and strictly verify a `PSPC` v1 container using caller-supplied `limits`.
+pub fn decode_with_limits(bytes: [u8], limits: PspcLimits) -> PspcArchive fails { PspcError } {
+    let (hdr, rows) = validate_and_parse_rows(bytes, limits)?
+    let entries: Vec<PspcEntry> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        let slice = bytes[row.offset..row.end]
+        let payload: Vec<u8> = Vec.with_capacity(slice.len())
+        for bi in 0u64..slice.len() {
+            payload.push(slice[bi])
+        }
+        entries.push(PspcEntry {
+            pipeline_key: row.pipeline_key
+            shader_key: row.shader_key
+            kind: row.kind
+            flags: row.flags
+            payload
+        })
+    }
+    PspcArchive {
+        version: hdr.version
+        flags: hdr.flags
+        entries
+    }
+}
+
+/// Encode `archive` into a canonical `PSPC` v1 container using default `PspcLimits`.
+pub fn encode(archive: PspcArchive) -> Vec<u8> fails { PspcError } {
+    encode_with_limits(archive, PspcLimits.default())?
+}
+
+/// Encode `archive` into a canonical `PSPC` v1 container using caller-supplied `limits`.
+pub fn encode_with_limits(archive: PspcArchive, limits: PspcLimits) -> Vec<u8> fails { PspcError } {
+    if archive.version != PSPC_VERSION {
+        fail .UnsupportedVersion { version: archive.version }
+    }
+    check_header_flags(archive.flags)?
+    let count = archive.entries.len()
+    if count > std.u32.MAX.to_u64() {
+        fail .TooManyEntries { count: std.u32.MAX, limit: limits.max_entries }
+    }
+    let count_u32 = count.to_u32()
+    if count_u32 > limits.max_entries {
+        fail .TooManyEntries { count: count_u32, limit: limits.max_entries }
+    }
+
+    let table_bytes = checked_mul(count, PSPC_ENTRY_SIZE)?
+    let data_start = checked_add(PSPC_HEADER_LEN.to_u64(), table_bytes)?
+    let cursor = data_start
+    let seen_keys: Set<PspcKey> = Set.new()
+    let offsets: Vec<u64> = Vec.with_capacity(count)
+    let crcs: Vec<u32> = Vec.with_capacity(count)
+
+    for i in 0u64..count {
+        let e = archive.entries[i]
+        let idx = i.to_u32()
+        if e.flags != 0u32 {
+            fail .InvalidEntryFlags { flags: e.flags }
+        }
+        let plen = e.payload.len()
+        if plen > std.u32.MAX.to_u64() {
+            fail .Oversized { actual: plen, limit: std.u32.MAX.to_u64() }
+        }
+        if plen > limits.max_entry_bytes {
+            fail .Oversized { actual: plen, limit: limits.max_entry_bytes }
+        }
+        let key = PspcKey {
+            pipeline_key: e.pipeline_key
+            shader_key: e.shader_key
+            kind: e.kind
+        }
+        if !seen_keys.insert(key) {
+            fail .DuplicateKey { index: idx }
+        }
+        offsets.push(cursor)
+        crcs.push(std.hash.crc32c(e.payload.view_of()))
+        cursor = checked_add(cursor, plen)?
+    }
+    let total_len = checked_add(cursor, PSPC_TRAILER_LEN)?
+    if total_len > limits.max_file_bytes {
+        fail .Oversized { actual: total_len, limit: limits.max_file_bytes }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes(PSPC_MAGIC)
+    port_bytes.append_u32_le(mut out, PSPC_VERSION)
+    port_bytes.append_u32_le(mut out, archive.flags)
+    port_bytes.append_u32_le(mut out, PSPC_HEADER_LEN)
+    port_bytes.append_u32_le(mut out, count_u32)
+    port_bytes.append_u32_le(mut out, 0u32)
+    port_bytes.append_u64_le(mut out, total_len)
+
+    for i in 0u64..count {
+        let e = archive.entries[i]
+        e.pipeline_key.append_le(mut out)
+        e.shader_key.append_le(mut out)
+        port_bytes.append_u32_le(mut out, e.kind.to_u32())
+        port_bytes.append_u32_le(mut out, e.flags)
+        port_bytes.append_u64_le(mut out, offsets[i])
+        port_bytes.append_u32_le(mut out, e.payload.len().to_u32())
+        port_bytes.append_u32_le(mut out, crcs[i])
+    }
+
+    for i in 0u64..count {
+        out.push_bytes(archive.entries[i].payload.view_of())
+    }
+
+    let sum = std.hash.xxh64(out.view_of(), 0)
+    port_bytes.append_u64_le(mut out, sum)
+    std.bytes.Bytes.into_vec(move out)
+}

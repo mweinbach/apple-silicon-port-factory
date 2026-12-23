@@ -1,0 +1,707 @@
+/// Bounded rolling-ring frame breakdown recorder with per-phase saturating
+/// statistics, exact nearest-rank percentile summaries, and strict RFC 8259
+/// JSON export (`std.json.Writer`) compatible with `factory_report.parse_frame_report_json`.
+namespace port_loader_diag
+
+/// Hard upper bound on retained frames inside a `FrameBreakdown` ring buffer.
+pub const MAX_FRAMES: u64 = 4096
+
+/// Number of `FramePhase` buckets tracked per frame.
+pub const FRAME_PHASE_COUNT: u64 = 10
+
+/// Default hitch threshold in nanoseconds (60 Hz frame budget, matching `factory_report`).
+pub const DEFAULT_HITCH_THRESHOLD_NS: u64 = 16_667_000
+
+/// Major/severe present-pacing thresholds in nanoseconds (matching `present_pacing` JSON).
+priv const HITCH_25MS_NS: u64 = 25_000_000
+priv const HITCH_50MS_NS: u64 = 50_000_000
+
+/// Execution phase bucket attributed within a single frame.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FramePhase {
+    CpuGuest
+    CpuJitCompile
+    CpuInterp
+    Win32Call
+    GpuEncode
+    GpuBarrier
+    GpuWait
+    ShaderCompile
+    Present
+    Other
+}
+
+/// Fixed array index (`0..10`) for `phase`.
+pub fn FramePhase.index(phase: FramePhase) -> u64 {
+    match phase {
+        .CpuGuest => 0
+        .CpuJitCompile => 1
+        .CpuInterp => 2
+        .Win32Call => 3
+        .GpuEncode => 4
+        .GpuBarrier => 5
+        .GpuWait => 6
+        .ShaderCompile => 7
+        .Present => 8
+        .Other => 9
+    }
+}
+
+/// Look up a `FramePhase` by array index (`0..10`).
+pub fn FramePhase.from_index(idx: u64) -> Option<FramePhase> {
+    match idx {
+        0 => .Some(.CpuGuest)
+        1 => .Some(.CpuJitCompile)
+        2 => .Some(.CpuInterp)
+        3 => .Some(.Win32Call)
+        4 => .Some(.GpuEncode)
+        5 => .Some(.GpuBarrier)
+        6 => .Some(.GpuWait)
+        7 => .Some(.ShaderCompile)
+        8 => .Some(.Present)
+        9 => .Some(.Other)
+        _ => .None
+    }
+}
+
+/// Canonical lowercase wire label for `phase`.
+pub fn FramePhase.as_str(phase: FramePhase) -> str {
+    match phase {
+        .CpuGuest => "cpu_guest"
+        .CpuJitCompile => "cpu_jit_compile"
+        .CpuInterp => "cpu_interp"
+        .Win32Call => "win32_call"
+        .GpuEncode => "gpu_encode"
+        .GpuBarrier => "gpu_barrier"
+        .GpuWait => "gpu_wait"
+        .ShaderCompile => "shader_compile"
+        .Present => "present"
+        .Other => "other"
+    }
+}
+
+/// All `FramePhase` variants in index order.
+pub fn FramePhase.all() -> [FramePhase; 10] {
+    [
+        .CpuGuest,
+        .CpuJitCompile,
+        .CpuInterp,
+        .Win32Call,
+        .GpuEncode,
+        .GpuBarrier,
+        .GpuWait,
+        .ShaderCompile,
+        .Present,
+        .Other,
+    ]
+}
+
+/// Saturating call/duration accumulator for a single `FramePhase`.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct PhaseStats {
+    pub count: u64 = 0
+    pub total_ns: u64 = 0
+    pub max_ns: u64 = 0
+}
+
+/// Construct an all-zero `PhaseStats`.
+pub fn PhaseStats.zero() -> PhaseStats {
+    PhaseStats {}
+}
+
+/// Record one sample of `duration_ns` using saturating arithmetic.
+pub fn PhaseStats.record(mut s: PhaseStats, duration_ns: u64) {
+    s.count = std.u64.saturating_add(s.count, 1)
+    s.total_ns = std.u64.saturating_add(s.total_ns, duration_ns)
+    if duration_ns > s.max_ns {
+        s.max_ns = duration_ns
+    }
+}
+
+/// Merge `other` into `s` using saturating arithmetic.
+pub fn PhaseStats.merge(mut s: PhaseStats, other: PhaseStats) {
+    s.count = std.u64.saturating_add(s.count, other.count)
+    s.total_ns = std.u64.saturating_add(s.total_ns, other.total_ns)
+    if other.max_ns > s.max_ns {
+        s.max_ns = other.max_ns
+    }
+}
+
+/// Integer mean duration in nanoseconds (`0` when `count == 0`).
+pub fn PhaseStats.mean_ns(s: PhaseStats) -> u64 {
+    if s.count == 0 { 0 } else { s.total_ns / s.count }
+}
+
+/// Recorded per-frame timing breakdown and counter snapshot.
+@derive(Eq, Show)
+pub struct FrameSample {
+    pub frame_index: u64
+    pub total_ns: u64
+    pub phases: [PhaseStats; 10]
+    pub draw_calls: u64 = 0
+    pub dispatches: u64 = 0
+    pub barriers: u64 = 0
+    pub pso_compiles: u64 = 0
+    pub jit_compiles: u64 = 0
+    pub win32_calls: u64 = 0
+    pub bytes_uploaded: u64 = 0
+    pub hitch: bool = false
+}
+
+/// Construct a zeroed `FrameSample` for `frame_index`.
+pub fn FrameSample.new(frame_index: u64) -> FrameSample {
+    FrameSample {
+        frame_index
+        total_ns: 0
+        phases: [PhaseStats {}; 10]
+    }
+}
+
+/// Accumulate a `duration_ns` observation into `phase` using saturating arithmetic.
+pub fn FrameSample.add_phase(mut s: FrameSample, phase: FramePhase, duration_ns: u64) {
+    let idx = phase.index()
+    s.phases[idx].record(duration_ns)
+}
+
+/// Read the `PhaseStats` bucket for `phase`.
+pub fn FrameSample.phase_stats(s: FrameSample, phase: FramePhase) -> PhaseStats {
+    s.phases[phase.index()]
+}
+
+/// Finalize `total_ns` and mark `hitch` when `hitch_threshold_ns > 0 && total_ns >= hitch_threshold_ns`.
+pub fn FrameSample.finalize(mut s: FrameSample, total_ns: u64, hitch_threshold_ns: u64) {
+    s.total_ns = total_ns
+    if hitch_threshold_ns > 0 && total_ns >= hitch_threshold_ns {
+        s.hitch = true
+    }
+}
+
+/// Sum of recorded CPU-side phases `(total_ns, sample_count)` (saturating).
+priv fn FrameSample.cpu_bucket(s: FrameSample) -> (u64, u64) {
+    let indices: [u64; 5] = [0, 1, 2, 3, 7]
+    let total: u64 = 0
+    let count: u64 = 0
+    for i in 0u64..5u64 {
+        let p = s.phases[indices[i]]
+        total = std.u64.saturating_add(total, p.total_ns)
+        count = std.u64.saturating_add(count, p.count)
+    }
+    (total, count)
+}
+
+/// Sum of recorded GPU-side phases `(total_ns, sample_count)` (saturating).
+priv fn FrameSample.gpu_bucket(s: FrameSample) -> (u64, u64) {
+    let indices: [u64; 3] = [4, 5, 6]
+    let total: u64 = 0
+    let count: u64 = 0
+    for i in 0u64..3u64 {
+        let p = s.phases[indices[i]]
+        total = std.u64.saturating_add(total, p.total_ns)
+        count = std.u64.saturating_add(count, p.count)
+    }
+    (total, count)
+}
+
+/// Aggregate summary over the currently retained frames in a `FrameBreakdown`.
+/// Percentiles (`p50_ns`, `p90_ns`, `p95_ns`, `p99_ns`) use exact nearest-rank
+/// (`sorted[ceil(n * p / 100) - 1]`). `mean_ns` uses an exact 128-bit sum divided
+/// by `count`; `total_ns` and phase/event counters saturate on overflow.
+@derive(Eq, Show)
+pub struct FrameSummary {
+    pub count: u64
+    pub total_recorded: u64
+    pub dropped_frames: u64
+    pub min_ns: u64
+    pub p50_ns: u64
+    pub p90_ns: u64
+    pub p95_ns: u64
+    pub p99_ns: u64
+    pub mean_ns: u64
+    pub max_ns: u64
+    pub total_ns: u64
+    pub hitch_count: u64
+    pub hitches_25ms: u64
+    pub hitches_50ms: u64
+    pub phases: [PhaseStats; 10]
+    pub draw_calls: u64
+    pub dispatches: u64
+    pub barriers: u64
+    pub pso_compiles: u64
+    pub jit_compiles: u64
+    pub win32_calls: u64
+    pub bytes_uploaded: u64
+}
+
+/// Construct an empty (all-zero) `FrameSummary`.
+pub fn FrameSummary.empty(total_recorded: u64, dropped_frames: u64) -> FrameSummary {
+    FrameSummary {
+        count: 0
+        total_recorded
+        dropped_frames
+        min_ns: 0
+        p50_ns: 0
+        p90_ns: 0
+        p95_ns: 0
+        p99_ns: 0
+        mean_ns: 0
+        max_ns: 0
+        total_ns: 0
+        hitch_count: 0
+        hitches_25ms: 0
+        hitches_50ms: 0
+        phases: [PhaseStats {}; 10]
+        draw_calls: 0
+        dispatches: 0
+        barriers: 0
+        pso_compiles: 0
+        jit_compiles: 0
+        win32_calls: 0
+        bytes_uploaded: 0
+    }
+}
+
+/// Internal nanosecond distribution helper for `present_pacing` JSON objects.
+@derive(Copy, Default)
+priv struct NsDist {
+    min_ns: u64 = 0
+    max_ns: u64 = 0
+    mean_ns: u64 = 0
+    p50_ns: u64 = 0
+    p90_ns: u64 = 0
+    p95_ns: u64 = 0
+    p99_ns: u64 = 0
+}
+
+priv fn compute_ns_dist(mut values: Vec<u64>) -> NsDist {
+    let n = values.len()
+    if n == 0 {
+        return NsDist {}
+    }
+    values.sort_unstable()
+    let sorted = values.view_of()
+    NsDist {
+        min_ns: sorted[0]
+        max_ns: sorted[n - 1]
+        mean_ns: exact_mean_u64(sorted)
+        p50_ns: nearest_rank_percentile_u64(sorted, 50)
+        p90_ns: nearest_rank_percentile_u64(sorted, 90)
+        p95_ns: nearest_rank_percentile_u64(sorted, 95)
+        p99_ns: nearest_rank_percentile_u64(sorted, 99)
+    }
+}
+
+priv fn write_ns_dist_ms_json(mut w: std.json.Writer, d: NsDist) {
+    w.begin_object()
+    write_field_f64_clean(mut w, "min", ns_to_ms(d.min_ns))
+    write_field_f64_clean(mut w, "max", ns_to_ms(d.max_ns))
+    write_field_f64_clean(mut w, "mean", ns_to_ms(d.mean_ns))
+    write_field_f64_clean(mut w, "p50", ns_to_ms(d.p50_ns))
+    write_field_f64_clean(mut w, "p90", ns_to_ms(d.p90_ns))
+    write_field_f64_clean(mut w, "p95", ns_to_ms(d.p95_ns))
+    write_field_f64_clean(mut w, "p99", ns_to_ms(d.p99_ns))
+    w.end_object()
+}
+
+/// Bounded rolling-ring recorder of recent `FrameSample` entries (capped at `MAX_FRAMES`).
+pub struct FrameBreakdown {
+    priv target_exe: str
+    priv capacity: u64
+    priv hitch_threshold_ns: u64
+    priv ring: Vec<FrameSample>
+    priv head: u64
+    priv total_recorded: u64
+    priv dropped_frames: u64
+}
+
+/// Construct a recorder with the default `MAX_FRAMES` cap and 60 Hz hitch threshold.
+pub fn FrameBreakdown.new() -> FrameBreakdown {
+    FrameBreakdown.with_config(MAX_FRAMES, DEFAULT_HITCH_THRESHOLD_NS)
+}
+
+/// Construct a recorder retaining at most `capacity` frames (clamped to `MAX_FRAMES`).
+pub fn FrameBreakdown.with_capacity(capacity: u64) -> FrameBreakdown {
+    FrameBreakdown.with_config(capacity, DEFAULT_HITCH_THRESHOLD_NS)
+}
+
+/// Construct a recorder with explicit ring capacity (clamped to `MAX_FRAMES`) and
+/// hitch threshold in nanoseconds (`0` disables automatic hitch flagging).
+pub fn FrameBreakdown.with_config(capacity: u64, hitch_threshold_ns: u64) -> FrameBreakdown {
+    let cap = if capacity > MAX_FRAMES { MAX_FRAMES } else { capacity }
+    let init_cap = if cap < 64 { cap } else { 64 }
+    FrameBreakdown {
+        target_exe: ""
+        capacity: cap
+        hitch_threshold_ns
+        ring: Vec.with_capacity(init_cap)
+        head: 0
+        total_recorded: 0
+        dropped_frames: 0
+    }
+}
+
+/// Set the optional target executable label emitted under `"target": { "exe": ... }`.
+pub fn FrameBreakdown.set_target_exe(mut fb: FrameBreakdown, exe: str) {
+    fb.target_exe = exe.clone()
+}
+
+/// Configured maximum retained frame count (`<= MAX_FRAMES`).
+pub fn FrameBreakdown.capacity(fb: FrameBreakdown) -> u64 {
+    fb.capacity
+}
+
+/// Number of frames currently retained in the ring buffer.
+pub fn FrameBreakdown.len(fb: FrameBreakdown) -> u64 {
+    fb.ring.len()
+}
+
+/// True when zero frames are currently retained.
+pub fn FrameBreakdown.is_empty(fb: FrameBreakdown) -> bool {
+    fb.ring.is_empty()
+}
+
+/// Cumulative count of recorded frames (saturating).
+pub fn FrameBreakdown.total_recorded(fb: FrameBreakdown) -> u64 {
+    fb.total_recorded
+}
+
+/// Cumulative count of evicted/dropped frames due to the ring cap (saturating).
+pub fn FrameBreakdown.dropped_frames(fb: FrameBreakdown) -> u64 {
+    fb.dropped_frames
+}
+
+/// Configured hitch threshold in nanoseconds (`0` disables auto-flagging).
+pub fn FrameBreakdown.hitch_threshold_ns(fb: FrameBreakdown) -> u64 {
+    fb.hitch_threshold_ns
+}
+
+/// Push `sample` into the ring buffer, preserving any explicit `sample.hitch` and also
+/// flagging `hitch = true` when `hitch_threshold_ns > 0 && sample.total_ns >= hitch_threshold_ns`.
+pub fn FrameBreakdown.record(mut fb: FrameBreakdown, move sample: FrameSample) {
+    let item = sample
+    if fb.hitch_threshold_ns > 0 && item.total_ns >= fb.hitch_threshold_ns {
+        item.hitch = true
+    }
+    fb.record_raw(move item)
+}
+
+/// Push `sample` into the ring buffer without altering `sample.hitch`.
+pub fn FrameBreakdown.record_raw(mut fb: FrameBreakdown, move sample: FrameSample) {
+    fb.total_recorded = std.u64.saturating_add(fb.total_recorded, 1)
+    if fb.capacity == 0 {
+        fb.dropped_frames = std.u64.saturating_add(fb.dropped_frames, 1)
+        return
+    }
+    if fb.ring.len() < fb.capacity {
+        fb.ring.push(move sample)
+    } else {
+        fb.ring[fb.head] = sample
+        fb.head = (fb.head + 1) % fb.capacity
+        fb.dropped_frames = std.u64.saturating_add(fb.dropped_frames, 1)
+    }
+}
+
+/// Fetch a clone of the `index`-th retained frame in oldest-to-newest order.
+pub fn FrameBreakdown.get(fb: FrameBreakdown, index: u64) -> Option<FrameSample> {
+    let n = fb.ring.len()
+    if index >= n {
+        return .None
+    }
+    let slot = (fb.head + index) % n
+    .Some(fb.ring[slot].clone())
+}
+
+/// Return a clone of the most recently retained frame, if any.
+pub fn FrameBreakdown.latest(fb: FrameBreakdown) -> Option<FrameSample> {
+    let n = fb.ring.len()
+    if n == 0 {
+        return .None
+    }
+    fb.get(n - 1)
+}
+
+/// Return a snapshot of all retained frames in oldest-to-newest order.
+pub fn FrameBreakdown.frames_ordered(fb: FrameBreakdown) -> Vec<FrameSample> {
+    let n = fb.ring.len()
+    let out: Vec<FrameSample> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let slot = (fb.head + i) % n
+        out.push(fb.ring[slot].clone())
+    }
+    out
+}
+
+/// Clear all retained frames and reset counters (keeping `capacity` and `hitch_threshold_ns`).
+pub fn FrameBreakdown.clear(mut fb: FrameBreakdown) {
+    fb.ring.clear()
+    fb.head = 0
+    fb.total_recorded = 0
+    fb.dropped_frames = 0
+}
+
+/// Compute aggregate timing percentiles, hitches, and merged phase/event stats over
+/// the currently retained frames.
+pub fn FrameBreakdown.summary(fb: FrameBreakdown) -> FrameSummary {
+    let n = fb.ring.len()
+    if n == 0 {
+        return FrameSummary.empty(fb.total_recorded, fb.dropped_frames)
+    }
+    let totals: Vec<u64> = Vec.with_capacity(n)
+    let total_ns: u64 = 0
+    let hitch_count: u64 = 0
+    let hitches_25ms: u64 = 0
+    let hitches_50ms: u64 = 0
+    let phases: [PhaseStats; 10] = [PhaseStats {}; 10]
+    let draw_calls: u64 = 0
+    let dispatches: u64 = 0
+    let barriers: u64 = 0
+    let pso_compiles: u64 = 0
+    let jit_compiles: u64 = 0
+    let win32_calls: u64 = 0
+    let bytes_uploaded: u64 = 0
+
+    for i in 0u64..n {
+        let slot = (fb.head + i) % n
+        let s = fb.ring[slot]
+        totals.push(s.total_ns)
+        total_ns = std.u64.saturating_add(total_ns, s.total_ns)
+        if s.hitch {
+            hitch_count += 1
+        }
+        if s.total_ns >= HITCH_25MS_NS {
+            hitches_25ms += 1
+        }
+        if s.total_ns >= HITCH_50MS_NS {
+            hitches_50ms += 1
+        }
+        for pi in 0u64..FRAME_PHASE_COUNT {
+            phases[pi].merge(s.phases[pi])
+        }
+        draw_calls = std.u64.saturating_add(draw_calls, s.draw_calls)
+        dispatches = std.u64.saturating_add(dispatches, s.dispatches)
+        barriers = std.u64.saturating_add(barriers, s.barriers)
+        pso_compiles = std.u64.saturating_add(pso_compiles, s.pso_compiles)
+        jit_compiles = std.u64.saturating_add(jit_compiles, s.jit_compiles)
+        win32_calls = std.u64.saturating_add(win32_calls, s.win32_calls)
+        bytes_uploaded = std.u64.saturating_add(bytes_uploaded, s.bytes_uploaded)
+    }
+
+    let dist = compute_ns_dist(mut totals)
+    FrameSummary {
+        count: n
+        total_recorded: fb.total_recorded
+        dropped_frames: fb.dropped_frames
+        min_ns: dist.min_ns
+        p50_ns: dist.p50_ns
+        p90_ns: dist.p90_ns
+        p95_ns: dist.p95_ns
+        p99_ns: dist.p99_ns
+        mean_ns: dist.mean_ns
+        max_ns: dist.max_ns
+        total_ns
+        hitch_count
+        hitches_25ms
+        hitches_50ms
+        phases
+        draw_calls
+        dispatches
+        barriers
+        pso_compiles
+        jit_compiles
+        win32_calls
+        bytes_uploaded
+    }
+}
+
+priv fn write_phases_json(mut w: std.json.Writer, phases: [PhaseStats; 10]) {
+    let all = FramePhase.all()
+    w.begin_object()
+    for i in 0u64..FRAME_PHASE_COUNT {
+        let p = phases[i]
+        w.key(all[i].as_str())
+        w.begin_object()
+        w.field_u64("count", p.count)
+        w.field_u64("total_ns", p.total_ns)
+        w.field_u64("max_ns", p.max_ns)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+/// Write a strict RFC 8259 JSON representation of `fb` into `w`.
+///
+/// Emits `window`, `present_pacing`, `correlated_frames`, `gpu_passes`, and `target`
+/// matching `factory_report.parse_frame_report_json`, alongside full integer-nanosecond
+/// `summary` and per-frame `frames` breakdowns. Optional timing fields (`present_ms`,
+/// `gpu_busy_ms`, `cpu_ms`) are emitted only for frames where the corresponding phase
+/// was actually observed (zero fabricated telemetry).
+pub fn FrameBreakdown.write_json(fb: FrameBreakdown, mut w: std.json.Writer) {
+    let sum = fb.summary()
+    let ordered = fb.frames_ordered()
+    let n = ordered.len()
+
+    let present_vals: Vec<u64> = []
+    let gpu_vals: Vec<u64> = []
+    let wall_ms_total: f64 = 0.0
+    for i in 0u64..n {
+        let s = ordered[i]
+        wall_ms_total += ns_to_ms(s.total_ns)
+        let pres = s.phases[FramePhase.Present.index()]
+        if pres.count > 0 {
+            present_vals.push(pres.total_ns)
+        }
+        let (gpu_ns, gpu_cnt) = s.gpu_bucket()
+        if gpu_cnt > 0 {
+            gpu_vals.push(gpu_ns)
+        }
+    }
+    let dt_dist = NsDist {
+        min_ns: sum.min_ns
+        max_ns: sum.max_ns
+        mean_ns: sum.mean_ns
+        p50_ns: sum.p50_ns
+        p90_ns: sum.p90_ns
+        p95_ns: sum.p95_ns
+        p99_ns: sum.p99_ns
+    }
+    let present_dist = compute_ns_dist(mut present_vals)
+    let gpu_dist = compute_ns_dist(mut gpu_vals)
+    let fps = if n > 0 && std.f64.is_finite(wall_ms_total) && wall_ms_total > 0.0 {
+        let r = (n.to_f64() * 1000.0) / wall_ms_total
+        if std.f64.is_finite(r) { r } else { 0.0 }
+    } else {
+        0.0
+    }
+    let first_frame = if n > 0 { ordered[0].frame_index } else { 0 }
+    let last_frame = if n > 0 { ordered[n - 1].frame_index } else { 0 }
+
+    w.begin_object()
+    w.field_u64("schema_version", 1)
+
+    w.key("target")
+    w.begin_object()
+    w.field_str("exe", fb.target_exe)
+    w.end_object()
+
+    w.key("window")
+    w.begin_object()
+    w.field_u64("first_frame", first_frame)
+    w.field_u64("last_frame", last_frame)
+    w.field_u64("frame_count", n)
+    w.field_u64("capacity", fb.capacity)
+    w.field_u64("total_recorded", fb.total_recorded)
+    w.field_u64("dropped_frames", fb.dropped_frames)
+    write_field_f64_clean(mut w, "wall_ms_total", wall_ms_total)
+    write_field_f64_clean(mut w, "fps", fps)
+    w.end_object()
+
+    w.key("present_pacing")
+    w.begin_object()
+    w.key("dt_ms")
+    write_ns_dist_ms_json(mut w, dt_dist)
+    w.key("present_ms")
+    write_ns_dist_ms_json(mut w, present_dist)
+    w.key("gpu_busy_ms")
+    write_ns_dist_ms_json(mut w, gpu_dist)
+    w.field_u64("hitches_25ms", sum.hitches_25ms)
+    w.field_u64("hitches_50ms", sum.hitches_50ms)
+    w.end_object()
+
+    w.key("correlated_frames")
+    w.begin_array()
+    for i in 0u64..n {
+        let s = ordered[i]
+        let pres = s.phases[FramePhase.Present.index()]
+        let (gpu_ns, gpu_cnt) = s.gpu_bucket()
+        let (cpu_ns, cpu_cnt) = s.cpu_bucket()
+        w.begin_object()
+        w.field_u64("frame", s.frame_index)
+        write_field_f64_clean(mut w, "dt_ms", ns_to_ms(s.total_ns))
+        if pres.count > 0 {
+            write_field_f64_clean(mut w, "present_ms", ns_to_ms(pres.total_ns))
+        }
+        if gpu_cnt > 0 {
+            write_field_f64_clean(mut w, "gpu_busy_ms", ns_to_ms(gpu_ns))
+        }
+        if cpu_cnt > 0 {
+            write_field_f64_clean(mut w, "cpu_ms", ns_to_ms(cpu_ns))
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    // Emit recorded GPU phase buckets under `gpu_passes.by_kind` when present.
+    let gpu_indices: [u64; 3] = [4, 5, 6]
+    let all_phases = FramePhase.all()
+    w.key("gpu_passes")
+    w.begin_object()
+    w.key("by_kind")
+    w.begin_array()
+    for gi in 0u64..3u64 {
+        let idx = gpu_indices[gi]
+        let p = sum.phases[idx]
+        if p.count > 0 {
+            w.begin_object()
+            w.field_str("kind", all_phases[idx].as_str())
+            write_field_f64_clean(mut w, "dur_ms", ns_to_ms(p.total_ns))
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+
+    w.key("summary")
+    w.begin_object()
+    w.field_u64("count", sum.count)
+    w.field_u64("total_recorded", sum.total_recorded)
+    w.field_u64("dropped_frames", sum.dropped_frames)
+    w.field_u64("min_ns", sum.min_ns)
+    w.field_u64("p50_ns", sum.p50_ns)
+    w.field_u64("p90_ns", sum.p90_ns)
+    w.field_u64("p95_ns", sum.p95_ns)
+    w.field_u64("p99_ns", sum.p99_ns)
+    w.field_u64("mean_ns", sum.mean_ns)
+    w.field_u64("max_ns", sum.max_ns)
+    w.field_u64("total_ns", sum.total_ns)
+    w.field_u64("hitch_count", sum.hitch_count)
+    w.field_u64("hitch_threshold_ns", fb.hitch_threshold_ns)
+    w.field_u64("draw_calls", sum.draw_calls)
+    w.field_u64("dispatches", sum.dispatches)
+    w.field_u64("barriers", sum.barriers)
+    w.field_u64("pso_compiles", sum.pso_compiles)
+    w.field_u64("jit_compiles", sum.jit_compiles)
+    w.field_u64("win32_calls", sum.win32_calls)
+    w.field_u64("bytes_uploaded", sum.bytes_uploaded)
+    w.key("phases")
+    write_phases_json(mut w, sum.phases)
+    w.end_object()
+
+    w.key("frames")
+    w.begin_array()
+    for i in 0u64..n {
+        let s = ordered[i]
+        w.begin_object()
+        w.field_u64("frame_index", s.frame_index)
+        w.field_u64("total_ns", s.total_ns)
+        w.field_bool("hitch", s.hitch)
+        w.field_u64("draw_calls", s.draw_calls)
+        w.field_u64("dispatches", s.dispatches)
+        w.field_u64("barriers", s.barriers)
+        w.field_u64("pso_compiles", s.pso_compiles)
+        w.field_u64("jit_compiles", s.jit_compiles)
+        w.field_u64("win32_calls", s.win32_calls)
+        w.field_u64("bytes_uploaded", s.bytes_uploaded)
+        w.key("phases")
+        write_phases_json(mut w, s.phases)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+}
+
+/// Serialize `fb` to compact strict RFC 8259 JSON via `std.json.Writer`.
+pub fn FrameBreakdown.to_json(fb: FrameBreakdown) -> str {
+    let w = std.json.Writer.with_capacity(512 + fb.ring.len() * 192)
+    fb.write_json(mut w)
+    w.finish()
+}

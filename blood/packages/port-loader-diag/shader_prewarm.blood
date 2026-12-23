@@ -1,0 +1,459 @@
+/// Pure startup shader prewarm planner and progress tracker.
+///
+/// Consumes `pso_manifest` entries alongside `shader_cache` index entries
+/// (`PrecompileIndex`, `CacheScanReport`, or live `ShaderCache` probes) to
+/// compute a deduplicated `PrewarmWorklist` (pending vs already-cached shader
+/// hashes) and track caller-reported outcomes via `PrewarmProgress` /
+/// `PrewarmTracker`. Never invokes a compiler and never fabricates compilation
+/// success.
+namespace port_loader_diag
+
+/// Deduplicated prewarm worklist partitioned into already-cached and pending hashes.
+/// `estimated_count` equals `pending.len() + cached.len()` (total unique hashes).
+@derive(Eq, Show)
+pub struct PrewarmWorklist {
+    pub pending: Vec<shader_types.Hash128>
+    pub cached: Vec<shader_types.Hash128>
+    pub estimated_count: u64
+    pub duplicates_skipped: u64
+}
+
+/// Construct an empty `PrewarmWorklist`.
+pub fn PrewarmWorklist.empty() -> PrewarmWorklist {
+    PrewarmWorklist {
+        pending: []
+        cached: []
+        estimated_count: 0
+        duplicates_skipped: 0
+    }
+}
+
+/// Number of unique hashes still requiring compilation/prewarm.
+pub fn PrewarmWorklist.pending_count(w: PrewarmWorklist) -> u64 {
+    w.pending.len()
+}
+
+/// Number of unique hashes already present in the cache index.
+pub fn PrewarmWorklist.cached_count(w: PrewarmWorklist) -> u64 {
+    w.cached.len()
+}
+
+/// True when there are zero pending hashes left to compile.
+pub fn PrewarmWorklist.is_warm(w: PrewarmWorklist) -> bool {
+    w.pending.is_empty()
+}
+
+/// Write `wl` as strict RFC 8259 JSON into `w`.
+pub fn PrewarmWorklist.write_json(wl: PrewarmWorklist, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("estimated_count", wl.estimated_count)
+    w.field_u64("pending_count", wl.pending.len())
+    w.field_u64("cached_count", wl.cached.len())
+    w.field_u64("duplicates_skipped", wl.duplicates_skipped)
+    w.key("pending")
+    w.begin_array()
+    for i in 0u64..wl.pending.len() {
+        w.str(wl.pending[i].to_hex())
+    }
+    w.end_array()
+    w.key("cached")
+    w.begin_array()
+    for i in 0u64..wl.cached.len() {
+        w.str(wl.cached[i].to_hex())
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Serialize `wl` to compact strict RFC 8259 JSON via `std.json.Writer`.
+pub fn PrewarmWorklist.to_json(wl: PrewarmWorklist) -> str {
+    let w = std.json.Writer.with_capacity(128 + wl.estimated_count * 36)
+    wl.write_json(mut w)
+    w.finish()
+}
+
+/// Extract shader stage hashes referenced by a single `PsoRecipe` (excluding
+/// root-signature blobs for D3D12 recipes, which are not compiled shaders).
+pub fn recipe_shader_hashes(recipe: pso_manifest.PsoRecipe) -> Vec<shader_types.Hash128> {
+    let out: Vec<shader_types.Hash128> = Vec.with_capacity(6)
+    match recipe {
+        .Compute { cs_hash, .. } => {
+            out.push(cs_hash)
+        }
+        .Graphics { vs_hash, ps_hash, .. } => {
+            out.push(vs_hash)
+            if ps_hash is .Some(h) { out.push(h) }
+        }
+        .Mesh { as_hash, ms_hash, ps_hash, .. } => {
+            if as_hash is .Some(h) { out.push(h) }
+            out.push(ms_hash)
+            if ps_hash is .Some(h) { out.push(h) }
+        }
+        .Geometry { vs_hash, gs_hash, ps_hash, .. } => {
+            out.push(vs_hash)
+            out.push(gs_hash)
+            if ps_hash is .Some(h) { out.push(h) }
+        }
+        .Tessellation { vs_hash, hs_hash, ds_hash, gs_hash, ps_hash, .. } => {
+            out.push(vs_hash)
+            out.push(hs_hash)
+            out.push(ds_hash)
+            if gs_hash is .Some(h) { out.push(h) }
+            if ps_hash is .Some(h) { out.push(h) }
+        }
+        .Sm13 { .. } | .OpenGl { .. } | .Vulkan { .. } | .Raytracing { .. } => {
+            return recipe.blob_hashes()
+        }
+    }
+    out
+}
+
+/// Collect all shader hashes referenced across `manifest.entries` (in manifest order,
+/// before deduplication).
+priv fn collect_pso_shader_hashes(
+    manifest: pso_manifest.PortablePsoManifest,
+) -> Vec<shader_types.Hash128> {
+    let out: Vec<shader_types.Hash128> = Vec.with_capacity(manifest.entries.len() * 2)
+    for i in 0u64..manifest.entries.len() {
+        let hashes = recipe_shader_hashes(manifest.entries[i].recipe)
+        for hi in 0u64..hashes.len() {
+            out.push(hashes[hi])
+        }
+    }
+    out
+}
+
+/// Partition `requested` hashes into cached vs pending, deduplicating while preserving
+/// first-seen order.
+pub fn plan_prewarm_from_hashes(
+    requested: [shader_types.Hash128],
+    cached_hashes: [shader_types.Hash128],
+) -> PrewarmWorklist {
+    let cached_set: Set<shader_types.Hash128> = Set.new()
+    for i in 0u64..cached_hashes.len() {
+        let _ = cached_set.insert(cached_hashes[i])
+    }
+    let seen: Set<shader_types.Hash128> = Set.new()
+    let pending: Vec<shader_types.Hash128> = []
+    let cached: Vec<shader_types.Hash128> = []
+    let duplicates_skipped: u64 = 0
+
+    for i in 0u64..requested.len() {
+        let h = requested[i]
+        if !seen.insert(h) {
+            duplicates_skipped = std.u64.saturating_add(duplicates_skipped, 1)
+            continue
+        }
+        if cached_set.contains(h) {
+            cached.push(h)
+        } else {
+            pending.push(h)
+        }
+    }
+    PrewarmWorklist {
+        estimated_count: std.u64.saturating_add(pending.len(), cached.len())
+        pending
+        cached
+        duplicates_skipped
+    }
+}
+
+/// Plan shader prewarm from a `PortablePsoManifest` and a `shader_cache.PrecompileIndex`.
+pub fn plan_prewarm(
+    manifest: pso_manifest.PortablePsoManifest,
+    index: shader_cache.PrecompileIndex,
+) -> PrewarmWorklist {
+    let requested = collect_pso_shader_hashes(manifest)
+    let cached: Vec<shader_types.Hash128> = []
+    for i in 0u64..index.entries.len() {
+        if index.entries[i].shader_key is .Some(k) {
+            cached.push(k)
+        }
+    }
+    plan_prewarm_from_hashes(requested.view_of(), cached.view_of())
+}
+
+/// Plan shader prewarm from a `PortablePsoManifest` and a `shader_cache.CacheScanReport`
+/// (counting only `valid` `.Shader` entries as cached).
+pub fn plan_prewarm_from_scan(
+    manifest: pso_manifest.PortablePsoManifest,
+    scan: shader_cache.CacheScanReport,
+) -> PrewarmWorklist {
+    let requested = collect_pso_shader_hashes(manifest)
+    let cached: Vec<shader_types.Hash128> = []
+    for i in 0u64..scan.entries.len() {
+        let e = scan.entries[i]
+        if e.valid && e.kind == .Shader {
+            if e.key is .Some(k) {
+                cached.push(k)
+            }
+        }
+    }
+    plan_prewarm_from_hashes(requested.view_of(), cached.view_of())
+}
+
+/// Plan Tier-1 shader prewarm from `ShaderManifestEntry` records and a `PrecompileIndex`.
+pub fn plan_prewarm_shader_manifest(
+    entries: [pso_manifest.ShaderManifestEntry],
+    index: shader_cache.PrecompileIndex,
+) -> PrewarmWorklist {
+    let requested: Vec<shader_types.Hash128> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        requested.push(entries[i].key)
+    }
+    let cached: Vec<shader_types.Hash128> = []
+    for i in 0u64..index.entries.len() {
+        if index.entries[i].shader_key is .Some(k) {
+            cached.push(k)
+        }
+    }
+    plan_prewarm_from_hashes(requested.view_of(), cached.view_of())
+}
+
+/// Plan Tier-2 pipeline prewarm from a `PortablePsoManifest` and decoded `ArchiveIndex` files.
+pub fn plan_prewarm_pso_archives(
+    manifest: pso_manifest.PortablePsoManifest,
+    archives: [pso_manifest.ArchiveIndex],
+) -> PrewarmWorklist {
+    let requested: Vec<shader_types.Hash128> = Vec.with_capacity(manifest.entries.len())
+    for i in 0u64..manifest.entries.len() {
+        requested.push(manifest.entries[i].key)
+    }
+    let cached: Vec<shader_types.Hash128> = []
+    for ai in 0u64..archives.len() {
+        let keys = archives[ai].keys
+        for ki in 0u64..keys.len() {
+            cached.push(keys[ki].hash())
+        }
+    }
+    plan_prewarm_from_hashes(requested.view_of(), cached.view_of())
+}
+
+/// Plan shader prewarm by probing a live `shader_cache.ShaderCache` via `has_entry`.
+pub fn plan_prewarm_with_cache(
+    manifest: pso_manifest.PortablePsoManifest,
+    cache: shader_cache.ShaderCache,
+) -> PrewarmWorklist needs { std.sys.Fs } {
+    let requested = collect_pso_shader_hashes(manifest)
+    let seen: Set<shader_types.Hash128> = Set.new()
+    let pending: Vec<shader_types.Hash128> = []
+    let cached: Vec<shader_types.Hash128> = []
+    let duplicates_skipped: u64 = 0
+    for i in 0u64..requested.len() {
+        let h = requested[i]
+        if !seen.insert(h) {
+            duplicates_skipped = std.u64.saturating_add(duplicates_skipped, 1)
+            continue
+        }
+        if cache.has_entry(h) {
+            cached.push(h)
+        } else {
+            pending.push(h)
+        }
+    }
+    PrewarmWorklist {
+        estimated_count: std.u64.saturating_add(pending.len(), cached.len())
+        pending
+        cached
+        duplicates_skipped
+    }
+}
+
+/// Outcome reported by the caller for one shader/pipeline item during prewarm.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PrewarmOutcome {
+    Cached
+    Compiled
+    Failed
+    Unsupported
+}
+
+/// Canonical lowercase label for `outcome`.
+pub fn PrewarmOutcome.as_str(outcome: PrewarmOutcome) -> str {
+    match outcome {
+        .Cached => "cached"
+        .Compiled => "compiled"
+        .Failed => "failed"
+        .Unsupported => "unsupported"
+    }
+}
+
+/// Compute `percent_bps` (`0..=10000`) for `completed` out of `total` items.
+/// Returns `10000` (100.00%, immediately done) when `total == 0` or `completed >= total`.
+/// Never divides by zero and never overflows `u64`.
+pub fn compute_percent_bps(completed: u64, total: u64) -> u32 {
+    ratio_bps(completed, total)
+}
+
+/// Snapshot of startup shader prewarm progress.
+/// `percent_bps` is always in `0..=10000` (basis points; `10000` == `100.00%`).
+/// When `total == 0`, `percent_bps` is `10000` and `is_done()` is `true`.
+@derive(Copy, Eq, Show)
+pub struct PrewarmProgress {
+    pub total: u64
+    pub completed: u64
+    pub cached: u64
+    pub compiled: u64
+    pub failed: u64
+    pub unsupported: u64
+    pub percent_bps: u32
+    pub elapsed_us: u64
+}
+
+/// Construct a fresh `PrewarmProgress` expecting `total` items (`0` starts done at `10000` bps).
+pub fn PrewarmProgress.new(total: u64) -> PrewarmProgress {
+    PrewarmProgress {
+        total
+        completed: 0
+        cached: 0
+        compiled: 0
+        failed: 0
+        unsupported: 0
+        percent_bps: compute_percent_bps(0, total)
+        elapsed_us: 0
+    }
+}
+
+/// Construct a `PrewarmProgress` initialized from `wl`, pre-crediting `wl.cached` items
+/// as already completed (`cached`) while leaving `wl.pending` items remaining.
+pub fn PrewarmProgress.from_worklist(wl: PrewarmWorklist) -> PrewarmProgress {
+    let total = wl.estimated_count
+    let cached = wl.cached.len()
+    let completed = if cached > total { total } else { cached }
+    PrewarmProgress {
+        total
+        completed
+        cached: completed
+        compiled: 0
+        failed: 0
+        unsupported: 0
+        percent_bps: compute_percent_bps(completed, total)
+        elapsed_us: 0
+    }
+}
+
+/// Record one caller-reported prewarm outcome, adding `delta_us` (saturating) to
+/// `elapsed_us` and recomputing `percent_bps`. Never fakes compilation.
+pub fn PrewarmProgress.record_result(
+    mut p: PrewarmProgress,
+    outcome: PrewarmOutcome,
+    delta_us: u64,
+) {
+    match outcome {
+        .Cached => p.cached = std.u64.saturating_add(p.cached, 1)
+        .Compiled => p.compiled = std.u64.saturating_add(p.compiled, 1)
+        .Failed => p.failed = std.u64.saturating_add(p.failed, 1)
+        .Unsupported => p.unsupported = std.u64.saturating_add(p.unsupported, 1)
+    }
+    p.completed = std.u64.saturating_add(p.completed, 1)
+    p.elapsed_us = std.u64.saturating_add(p.elapsed_us, delta_us)
+    p.percent_bps = compute_percent_bps(p.completed, p.total)
+}
+
+/// Update `elapsed_us` to a monotonic wall-clock total (`max(p.elapsed_us, elapsed_us)`).
+pub fn PrewarmProgress.set_elapsed_us(mut p: PrewarmProgress, elapsed_us: u64) {
+    if elapsed_us > p.elapsed_us {
+        p.elapsed_us = elapsed_us
+    }
+}
+
+/// True when `completed >= total` (including the `total == 0` empty worklist case).
+pub fn PrewarmProgress.is_done(p: PrewarmProgress) -> bool {
+    p.completed >= p.total
+}
+
+/// Number of items remaining (`0` once `completed >= total`).
+pub fn PrewarmProgress.remaining(p: PrewarmProgress) -> u64 {
+    std.u64.saturating_sub(p.total, p.completed)
+}
+
+/// Format a concise single-line human-readable progress status (exact integer percentage).
+pub fn PrewarmProgress.status_line(p: PrewarmProgress) -> str {
+    let bps = if p.percent_bps > 10_000u32 { 10_000u32 } else { p.percent_bps }
+    let whole = bps / 100u32
+    let frac = bps % 100u32
+    let frac_str = if frac < 10u32 { "0$frac" } else { "$frac" }
+    "prewarm ${p.completed}/${p.total} ($whole.$frac_str%): cached=${p.cached} compiled=${p.compiled} failed=${p.failed} unsupported=${p.unsupported} elapsed=${p.elapsed_us}us"
+}
+
+/// Write `p` as strict RFC 8259 JSON into `w`.
+pub fn PrewarmProgress.write_json(p: PrewarmProgress, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("total", p.total)
+    w.field_u64("completed", p.completed)
+    w.field_u64("remaining", p.remaining())
+    w.field_u64("cached", p.cached)
+    w.field_u64("compiled", p.compiled)
+    w.field_u64("failed", p.failed)
+    w.field_u64("unsupported", p.unsupported)
+    w.field_u64("percent_bps", p.percent_bps.to_u64())
+    w.field_u64("elapsed_us", p.elapsed_us)
+    w.field_bool("done", p.is_done())
+    w.end_object()
+}
+
+/// Serialize `p` to compact strict RFC 8259 JSON via `std.json.Writer`.
+pub fn PrewarmProgress.to_json(p: PrewarmProgress) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    p.write_json(mut w)
+    w.finish()
+}
+
+/// Stateful prewarm tracker pairing a `PrewarmWorklist` with `PrewarmProgress` and
+/// deduplicating per-hash `record_result` calls so a hash cannot be double-counted.
+pub struct PrewarmTracker {
+    priv worklist: PrewarmWorklist
+    priv progress: PrewarmProgress
+    priv finished: Set<shader_types.Hash128>
+}
+
+/// Construct a `PrewarmTracker` from `worklist`, marking all `worklist.cached` hashes
+/// as already finished.
+pub fn PrewarmTracker.new(move worklist: PrewarmWorklist) -> PrewarmTracker {
+    let progress = PrewarmProgress.from_worklist(worklist)
+    let finished: Set<shader_types.Hash128> = Set.new()
+    for i in 0u64..worklist.cached.len() {
+        let _ = finished.insert(worklist.cached[i])
+    }
+    PrewarmTracker { worklist, progress, finished }
+}
+
+/// Return a copy of the underlying `PrewarmWorklist`.
+pub fn PrewarmTracker.worklist(t: PrewarmTracker) -> PrewarmWorklist {
+    t.worklist.clone()
+}
+
+/// Copy the current `PrewarmProgress` snapshot.
+pub fn PrewarmTracker.progress(t: PrewarmTracker) -> PrewarmProgress {
+    t.progress
+}
+
+/// Record the outcome for `hash` if it has not already been finished.
+/// Returns `true` iff recorded (and `false` for duplicate completion notifications).
+pub fn PrewarmTracker.record_result(
+    mut t: PrewarmTracker,
+    hash: shader_types.Hash128,
+    outcome: PrewarmOutcome,
+    delta_us: u64,
+) -> bool {
+    if !t.finished.insert(hash) {
+        return false
+    }
+    t.progress.record_result(outcome, delta_us)
+    true
+}
+
+/// True when all tracked items are complete.
+pub fn PrewarmTracker.is_done(t: PrewarmTracker) -> bool {
+    t.progress.is_done()
+}
+
+/// Format the tracker's current status line.
+pub fn PrewarmTracker.status_line(t: PrewarmTracker) -> str {
+    t.progress.status_line()
+}
+
+/// Serialize the tracker's current progress as compact JSON.
+pub fn PrewarmTracker.to_json(t: PrewarmTracker) -> str {
+    t.progress.to_json()
+}

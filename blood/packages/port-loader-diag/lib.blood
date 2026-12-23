@@ -1,0 +1,503 @@
+/// Shared typed errors, UTF-8-byte-safe string utilities, integer/JSON helpers,
+/// and validated, bounded, no-follow `std.sys.Fs` primitives for `port_loader_diag`.
+///
+/// Invariants:
+/// - Zero `str[a..b]` slicing: substrings operate on raw `[u8]` after UTF-8 checks.
+/// - Zero raw pointer reads/writes, zero FFI, and zero mutable global/TLS state.
+/// - Every filesystem helper refuses NUL/control bytes, `..` traversal, symlinks,
+///   and non-regular files where regular files are expected.
+namespace port_loader_diag
+
+/// Typed, recoverable error returned by `port_loader_diag` parsers and I/O helpers.
+@derive(Eq)
+pub enum DiagError {
+    InvalidInput { message: str }
+    InvalidPath { path: str, reason: str }
+    PathTraversal { path: str, reason: str }
+    SymlinkRejected { path: str }
+    NotRegularFile { path: str, kind: str }
+    NotDirectory { path: str }
+    FileTooLarge { path: str, actual: u64, limit: u64 }
+    InvalidUtf8 { path: str, message: str }
+    NotFound { path: str }
+    Io { path: str, kind: std.sys.IoKind, message: str }
+}
+
+/// Format a `DiagError` as a concise single-line diagnostic string.
+pub fn DiagError.message(err: DiagError) -> str {
+    match err {
+        .InvalidInput { message } => "invalid input: $message"
+        .InvalidPath { path, reason } => "invalid path '$path': $reason"
+        .PathTraversal { path, reason } => "path traversal rejected '$path': $reason"
+        .SymlinkRejected { path } => "symlink rejected: '$path'"
+        .NotRegularFile { path, kind } => "not a regular file '$path' (kind: $kind)"
+        .NotDirectory { path } => "not a directory: '$path'"
+        .FileTooLarge { path, actual, limit } => "file too large '$path': $actual bytes exceeds limit $limit"
+        .InvalidUtf8 { path, message } => {
+            if path.is_empty() { "invalid UTF-8: $message" } else { "$path: invalid UTF-8: $message" }
+        }
+        .NotFound { path } => "not found: '$path'"
+        .Io { path, message, .. } => {
+            if path.is_empty() { "I/O error: $message" } else { "$path: $message" }
+        }
+    }
+}
+
+impl std.Show for DiagError {
+    fn show(x: DiagError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+/// Map a `std.sys.FileKind` to a lowercase diagnostic label.
+pub fn file_kind_str(kind: std.sys.FileKind) -> str {
+    match kind {
+        .File => "file"
+        .Dir => "directory"
+        .Symlink => "symlink"
+        .Other => "other"
+    }
+}
+
+/// Map a `std.sys.IoError` to `DiagError`.
+priv fn map_io_err(path: str, action: str, err: std.sys.IoError) -> DiagError {
+    let label = if err.path.is_empty() { path } else { err.path }
+    if err.kind is .NotFound {
+        return .NotFound { path: label.clone() }
+    }
+    let detail = shader_cache.io_kind_str(err.kind)
+    .Io { path: label.clone(), kind: err.kind, message: "$action: $detail" }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8-byte-safe ASCII helpers (zero str[a..b])
+// ---------------------------------------------------------------------------
+
+/// True when `s` contains NUL (`0x00`) or any ASCII control byte (`< 0x20` or `0x7F`).
+pub fn has_control_or_nul(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Decode `raw[from..to]` as an owned UTF-8 string, returning `.None` if out of bounds or invalid.
+priv fn safe_bytes_to_str(raw: [u8], from: u64, to: u64) -> Option<str> {
+    if from > to || to > raw.len() {
+        return .None
+    }
+    if from == to {
+        return .Some("")
+    }
+    try {
+        .Some(std.text.from_utf8_slice(raw[from..to])?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// True when `b` is an ASCII whitespace byte (`' '`, `'\t'`, `'\r'`, `'\n'`, VT, FF).
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+/// Trim leading and trailing ASCII whitespace without using `str[a..b]`.
+priv fn trim_ascii(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && is_ascii_ws(raw[start]) {
+        start += 1
+    }
+    while end > start && is_ascii_ws(raw[end - 1]) {
+        end -= 1
+    }
+    if start == 0 && end == raw.len() {
+        return s.clone()
+    }
+    safe_bytes_to_str(raw, start, end) ?? ""
+}
+
+/// Return an ASCII-lowercased copy of `s` (preserving non-ASCII UTF-8 bytes unchanged).
+priv fn ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+/// Split `s` into owned lines on `\n` or `\r\n` (omitting a single trailing newline).
+priv fn split_lines_safe(s: str) -> Vec<str> {
+    let raw: [u8] = s
+    let n = raw.len()
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(raw, pos, n, '\n')
+        let end = if nl > pos && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+        out.push(safe_bytes_to_str(raw, pos, end) ?? "")
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    out
+}
+
+/// Split `s` on ASCII whitespace into owned non-empty tokens.
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let raw: [u8] = s
+    let n = raw.len()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(raw[i]) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_ws(raw[i]) {
+            i += 1
+        }
+        if i > start {
+            out.push(safe_bytes_to_str(raw, start, i) ?? "")
+        }
+    }
+    out
+}
+
+/// Compare two byte slices for exact equality.
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Convert nanoseconds to a finite, non-negative millisecond `f64` (normalizing `-0.0`).
+priv fn ns_to_ms(ns: u64) -> f64 {
+    let v = ns.to_f64() / 1_000_000.0
+    if !std.f64.is_finite(v) || v <= 0.0 { 0.0 } else { v }
+}
+
+/// Write a finite `f64` JSON field (clamping any non-finite input to `0.0`).
+priv fn write_field_f64_clean(mut w: std.json.Writer, key: str, value: f64) {
+    let clean = if !std.f64.is_finite(value) || value == 0.0 { 0.0 } else { value }
+    w.field_f64(key, clean)
+}
+
+/// Format a `u64` as `0x` + 16 lowercase hex digits.
+priv fn fmt_hex_u64_16(v: u64) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, v, 16)
+    s
+}
+
+/// Compute `floor(num * 10000 / den)` in exact 128-bit arithmetic, returning `10000`
+/// when `den == 0` or `num >= den`. Never overflows or divides by zero.
+pub fn ratio_bps(num: u64, den: u64) -> u32 {
+    if den == 0 || num >= den {
+        return 10_000u32
+    }
+    let wide = std.u64.mul_wide(num, 10_000u64)
+    let q: u64 = try {
+        let (quot, _) = std.u64.div_rem_wide(wide, den)?
+        quot
+    } catch {
+        std.DivByZero { .. } => 10_000u64
+        std.Overflow { .. } => 10_000u64
+    }
+    if q >= 10_000u64 { 10_000u32 } else { q.to_u32() }
+}
+
+/// Compute an exact `u64` integer mean of `values` using a 128-bit accumulator,
+/// returning `0` for empty input. Never overflows even when all elements are `u64.MAX`.
+priv fn exact_mean_u64(values: [u64]) -> u64 {
+    let n = values.len()
+    if n == 0 {
+        return 0
+    }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0u64..n {
+        let v = values[i]
+        let sum_lo = try {
+            std.u64.checked_add(lo, v)?
+        } catch {
+            std.Overflow { .. } => {
+                hi += 1
+                v - (std.u64.MAX - lo) - 1
+            }
+        }
+        lo = sum_lo
+    }
+    let w = std.u64.Wide { hi, lo }
+    try {
+        let (q, _) = std.u64.div_rem_wide(w, n)?
+        q
+    } catch {
+        std.DivByZero { .. } => 0
+        std.Overflow { .. } => std.u64.MAX
+    }
+}
+
+/// Nearest-rank percentile `sorted[ceil(n * pct / 100) - 1]` for an ascending `u64` slice
+/// (`pct` in `0..=100`). Returns `0` for empty input; never overflows `u64`.
+priv fn nearest_rank_percentile_u64(sorted: [u64], pct: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0 {
+        return 0
+    }
+    if n == 1 || pct == 0 {
+        return sorted[0]
+    }
+    if pct >= 100 {
+        return sorted[n - 1]
+    }
+    let prod = std.u64.mul_wide(n, pct)
+    // Add 99 (den - 1) to `prod` in 128-bit arithmetic for ceiling division.
+    let hi = prod.hi
+    let lo = try {
+        std.u64.checked_add(prod.lo, 99u64)?
+    } catch {
+        std.Overflow { .. } => {
+            hi += 1
+            99u64 - (std.u64.MAX - prod.lo) - 1
+        }
+    }
+    let rank: u64 = try {
+        let (q, _) = std.u64.div_rem_wide(std.u64.Wide { hi, lo }, 100u64)?
+        q
+    } catch {
+        std.DivByZero { .. } => 1
+        std.Overflow { .. } => n
+    }
+    let idx = if rank == 0 {
+        0
+    } else if rank >= n {
+        n - 1
+    } else {
+        rank - 1
+    }
+    sorted[idx]
+}
+
+// ---------------------------------------------------------------------------
+// Path validation and bounded, no-follow `std.sys.Fs` helpers
+// ---------------------------------------------------------------------------
+
+/// Validate a directory path: non-empty, no NUL/control bytes, no `\`, and no `..` segment.
+/// Strips redundant trailing `/` bytes while preserving `"/"`.
+pub fn validate_dir_path(dir: str) -> str fails { DiagError } {
+    if dir.is_empty() {
+        fail .InvalidPath { path: "", reason: "directory path is empty" }
+    }
+    if has_control_or_nul(dir) {
+        fail .InvalidPath { path: dir.clone(), reason: "path contains NUL or control byte" }
+    }
+    if dir.contains("\\") {
+        fail .PathTraversal { path: dir.clone(), reason: "path contains backslash" }
+    }
+    let parts = dir.split("/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." {
+            fail .PathTraversal { path: dir.clone(), reason: "path contains '..' segment" }
+        }
+    }
+    let raw: [u8] = dir
+    let end = raw.len()
+    while end > 1 && raw[end - 1] == '/' {
+        end -= 1
+    }
+    safe_bytes_to_str(raw, 0, end) ?? dir.clone()
+}
+
+/// Validate a single filename component: non-empty, not `.` or `..`, no `..` substring,
+/// no `/` or `\`, and no NUL or ASCII control bytes.
+pub fn validate_filename(name: str) fails { DiagError } {
+    if name.is_empty() {
+        fail .InvalidPath { path: "", reason: "filename is empty" }
+    }
+    if has_control_or_nul(name) {
+        fail .InvalidPath { path: name.clone(), reason: "filename contains NUL or control byte" }
+    }
+    if name.contains("/") || name.contains("\\") {
+        fail .PathTraversal { path: name.clone(), reason: "filename contains path separator" }
+    }
+    if name == "." || name == ".." || name.contains("..") {
+        fail .PathTraversal { path: name.clone(), reason: "filename contains disallowed dot segment" }
+    }
+}
+
+/// Validate a file output path: non-empty, no trailing `/`, no NUL/control bytes,
+/// no `\`, and no `..` segment.
+pub fn validate_file_path(path: str) fails { DiagError } {
+    if path.is_empty() {
+        fail .InvalidPath { path: "", reason: "file path is empty" }
+    }
+    if has_control_or_nul(path) {
+        fail .InvalidPath { path: path.clone(), reason: "path contains NUL or control byte" }
+    }
+    if path.contains("\\") {
+        fail .PathTraversal { path: path.clone(), reason: "path contains backslash" }
+    }
+    if path.ends_with("/") {
+        fail .InvalidPath { path: path.clone(), reason: "file path ends with '/'" }
+    }
+    let parts = path.split("/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." {
+            fail .PathTraversal { path: path.clone(), reason: "path contains '..' segment" }
+        }
+    }
+    let last = parts[parts.len() - 1]
+    if last.is_empty() || last == "." || last == ".." {
+        fail .PathTraversal { path: path.clone(), reason: "file path has invalid leaf segment" }
+    }
+}
+
+/// Verify via `lstat` that `dir` exists and is a non-symlink directory.
+priv fn check_dir_nofollow(dir: str) needs { std.sys.Fs } fails { DiagError } {
+    let st = try {
+        std.sys.Fs.lstat(dir)?
+    } catch {
+        e => fail map_io_err(dir, "lstat", e)
+    }
+    if st.kind == .Symlink {
+        fail .SymlinkRejected { path: dir.clone() }
+    }
+    if st.kind != .Dir {
+        fail .NotDirectory { path: dir.clone() }
+    }
+}
+
+/// Ensure `dir` exists as a non-symlink directory (creating it if absent).
+priv fn ensure_dir_nofollow(dir: str) needs { std.sys.Fs } fails { DiagError } {
+    match (try std.sys.Fs.lstat(dir)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .SymlinkRejected { path: dir.clone() }
+            }
+            if st.kind != .Dir {
+                fail .NotDirectory { path: dir.clone() }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail map_io_err(dir, "lstat", e)
+            }
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                mk_err => fail map_io_err(dir, "create directory", mk_err)
+            }
+            check_dir_nofollow(dir)?
+        }
+    }
+}
+
+/// Reject an existing symlink or non-regular entry at `path` before writing over it.
+priv fn check_target_not_symlink_or_special(path: str) needs { std.sys.Fs } fails { DiagError } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .SymlinkRejected { path: path.clone() }
+            }
+            if st.kind != .File {
+                fail .NotRegularFile { path: path.clone(), kind: file_kind_str(st.kind) }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail map_io_err(path, "lstat", e)
+            }
+        }
+    }
+}
+
+/// Read a regular, non-symlink file bounded strictly to `max_bytes` via
+/// `std.sys.Fs.lstat` pre-check and `std.sys.Fs.read_regular_bounded_nofollow`.
+pub fn read_regular_file_nofollow(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { DiagError } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        e => fail map_io_err(path, "lstat", e)
+    }
+    if st.kind == .Symlink {
+        fail .SymlinkRejected { path: path.clone() }
+    }
+    if st.kind != .File {
+        fail .NotRegularFile { path: path.clone(), kind: file_kind_str(st.kind) }
+    }
+    if st.len > max_bytes {
+        fail .FileTooLarge { path: path.clone(), actual: st.len, limit: max_bytes }
+    }
+    let buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        e => {
+            if (try std.sys.Fs.lstat(path)) is .Ok(st2) {
+                if st2.kind == .Symlink {
+                    fail .SymlinkRejected { path: path.clone() }
+                }
+                if st2.kind != .File {
+                    fail .NotRegularFile { path: path.clone(), kind: file_kind_str(st2.kind) }
+                }
+                if st2.len > max_bytes {
+                    fail .FileTooLarge { path: path.clone(), actual: st2.len, limit: max_bytes }
+                }
+            }
+            fail map_io_err(path, "read", e)
+        }
+    }
+    let vec = std.bytes.Bytes.into_vec(move buf)
+    if vec.len() > max_bytes {
+        fail .FileTooLarge { path: path.clone(), actual: vec.len(), limit: max_bytes }
+    }
+    vec
+}
+
+/// Atomically write `bytes` to validated `path`, creating missing parent directories
+/// and rejecting symlink/non-regular targets.
+pub fn write_atomic_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { DiagError } {
+    validate_file_path(path)?
+    if std.path.parent_view(path) is .Some(parent)
+        && !parent.is_empty()
+        && parent != "."
+        && parent != "/"
+    {
+        let parent_owned = parent.to_owned()
+        ensure_dir_nofollow(parent_owned)?
+    }
+    check_target_not_symlink_or_special(path)?
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        e => fail map_io_err(path, "atomic write", e)
+    }
+}
+
+/// Atomically write UTF-8 `text` to validated `path`.
+pub fn write_atomic_text(path: str, text: str) needs { std.sys.Fs } fails { DiagError } {
+    let raw: [u8] = text
+    write_atomic_bytes(path, raw)?
+}
