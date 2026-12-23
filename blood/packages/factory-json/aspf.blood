@@ -1,0 +1,2128 @@
+/// Typed wire DTOs, RFC 8259 serializers, and strict parsers for
+/// `factory_catalogs.compatibility`, streaming `ProgressEvent` rows, and all
+/// 14 `macos/ASPF` Swift UI contract fixture payloads.
+///
+/// Optional keys that appear as omitted on some payloads and explicit `null` on
+/// others use `OptionalField<T>` so parse -> serialize round-trips preserve exact
+/// wire presence and `null` semantics with zero missing or extra keys.
+namespace factory_json
+
+priv fn sub_path(parent: str, key: str) -> str {
+    if parent.is_empty() { key.clone() } else { "$parent.$key" }
+}
+
+priv fn idx_path(parent: str, idx: u64) -> str {
+    "$parent[$idx]"
+}
+
+priv fn encode_via(cap: u64, f: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.with_capacity(cap)
+    f(mut w)
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Compatibility (`factory_catalogs.compatibility` wired directly)
+// ---------------------------------------------------------------------------
+
+/// Write a `factory_catalogs.compatibility.PlatformCompatibility` object.
+pub fn write_platform_compatibility(
+    mut w: std.json.Writer,
+    p: factory_catalogs.compatibility.PlatformCompatibility,
+) {
+    w.begin_object()
+    w.field_str("tier", p.tier.as_str())
+    write_str_array(mut w, "reasons", p.reasons)
+    w.key("blockers")
+    w.begin_array()
+    for blk in p.blockers {
+        w.str(blk.as_str())
+    }
+    w.end_array()
+    write_str_array(mut w, "graphics_apis", p.graphics_apis)
+    w.key("import_coverage")
+    match p.import_coverage {
+        .Some(cov) => {
+            w.begin_object()
+            w.field_u64("resolved", cov.resolved)
+            w.field_u64("total", cov.total)
+            w.end_object()
+        }
+        .None => w.null()
+    }
+    w.key("evidence")
+    match p.evidence {
+        .Some(ev) => {
+            w.begin_object()
+            write_nullable_str(mut w, "game_version", ev.game_version)
+            write_nullable_str(mut w, "build_id", ev.build_id)
+            w.field_str("aspf_version", ev.aspf_version)
+            w.field_str("hardware", ev.hardware)
+            w.field_str("source", ev.source)
+            write_nullable_u64(mut w, "unimplemented_instruction_count", ev.unimplemented_instruction_count)
+            w.end_object()
+        }
+        .None => w.null()
+    }
+    w.end_object()
+}
+
+/// Convert `PlatformCompatibility` to a `JsonValue.Object`.
+pub fn platform_compatibility_json(p: factory_catalogs.compatibility.PlatformCompatibility) -> JsonValue {
+    let o = JsonObj.with_capacity(6)
+    o.str("tier", p.tier.as_str())
+    o.str_array("reasons", p.reasons)
+    let blks: Vec<JsonValue> = Vec.with_capacity(p.blockers.len())
+    for b in p.blockers {
+        blks.push(.Str { value: b.as_str() })
+    }
+    o.val("blockers", .Array { items: blks })
+    o.str_array("graphics_apis", p.graphics_apis)
+    match p.import_coverage {
+        .Some(cov) => {
+            let co = JsonObj.with_capacity(2)
+            co.u64("resolved", cov.resolved)
+            co.u64("total", cov.total)
+            o.val("import_coverage", co.build())
+        }
+        .None => o.null("import_coverage")
+    }
+    match p.evidence {
+        .Some(ev) => {
+            let eo = JsonObj.with_capacity(6)
+            eo.opt_str("game_version", ev.game_version)
+            eo.opt_str("build_id", ev.build_id)
+            eo.str("aspf_version", ev.aspf_version)
+            eo.str("hardware", ev.hardware)
+            eo.str("source", ev.source)
+            match ev.unimplemented_instruction_count {
+                .Some(n) => eo.u64("unimplemented_instruction_count", n)
+                .None => eo.null("unimplemented_instruction_count")
+            }
+            o.val("evidence", eo.build())
+        }
+        .None => o.null("evidence")
+    }
+    o.build()
+}
+
+/// Decode a `PlatformCompatibility` object from a `DocNode`.
+pub fn decode_platform_compatibility(
+    n: std.json.DocNode,
+    path: str,
+) -> factory_catalogs.compatibility.PlatformCompatibility fails { JsonError } {
+    expect_object(n, path)?
+    let tier_s = req_str(n, "tier", path)?
+    let .Some(tier) = factory_catalogs.compatibility.CompatibilityTier.parse(tier_s) else {
+        fail json_field_err(.InvalidValue, sub_path(path, "tier"), "invalid compatibility tier '$tier_s'")
+    }
+    let reasons = req_str_vec(n, "reasons", path)?
+    let blk_strs = req_str_vec(n, "blockers", path)?
+    let blockers: Vec<factory_catalogs.compatibility.CompatibilityBlocker> = Vec.with_capacity(blk_strs.len())
+    for i in 0u64..blk_strs.len() {
+        let bs = blk_strs[i]
+        let .Some(blk) = factory_catalogs.compatibility.CompatibilityBlocker.parse(bs) else {
+            fail json_field_err(
+                .InvalidValue,
+                idx_path(sub_path(path, "blockers"), i),
+                "invalid compatibility blocker '$bs'",
+            )
+        }
+        blockers.push(blk)
+    }
+    let graphics_apis = req_str_vec(n, "graphics_apis", path)?
+    let cov_node = req_field(n, "import_coverage", path)?
+    let import_coverage: Option<factory_catalogs.compatibility.ImportCoverage> = if cov_node.is_null() {
+        .None
+    } else {
+        let cp = sub_path(path, "import_coverage")
+        expect_object(cov_node, cp)?
+        .Some(factory_catalogs.compatibility.ImportCoverage {
+            resolved: req_u64(cov_node, "resolved", cp)?,
+            total: req_u64(cov_node, "total", cp)?,
+        })
+    }
+    let ev_node = req_field(n, "evidence", path)?
+    let evidence: Option<factory_catalogs.compatibility.CompatibilityEvidence> = if ev_node.is_null() {
+        .None
+    } else {
+        let ep = sub_path(path, "evidence")
+        expect_object(ev_node, ep)?
+        .Some(factory_catalogs.compatibility.CompatibilityEvidence {
+            game_version: req_nullable_str(ev_node, "game_version", ep)?,
+            build_id: req_nullable_str(ev_node, "build_id", ep)?,
+            aspf_version: req_str(ev_node, "aspf_version", ep)?,
+            hardware: req_str(ev_node, "hardware", ep)?,
+            source: req_str(ev_node, "source", ep)?,
+            unimplemented_instruction_count: req_nullable_u64(ev_node, "unimplemented_instruction_count", ep)?,
+        })
+    }
+    factory_catalogs.compatibility.PlatformCompatibility {
+        tier,
+        reasons,
+        blockers,
+        graphics_apis,
+        import_coverage,
+        evidence,
+    }
+}
+
+/// Write `factory_catalogs.compatibility.Platforms` (`{"macos": ..., "ios": ...}`).
+pub fn write_platforms(mut w: std.json.Writer, ps: factory_catalogs.compatibility.Platforms) {
+    w.begin_object()
+    w.key("macos")
+    write_platform_compatibility(mut w, ps.macos)
+    w.key("ios")
+    write_platform_compatibility(mut w, ps.ios)
+    w.end_object()
+}
+
+/// Convert `factory_catalogs.compatibility.Platforms` into a `JsonValue.Object`.
+pub fn compatibility_json(ratings: factory_catalogs.compatibility.Platforms) -> JsonValue {
+    let o = JsonObj.with_capacity(2)
+    o.val("macos", platform_compatibility_json(ratings.macos))
+    o.val("ios", platform_compatibility_json(ratings.ios))
+    o.build()
+}
+
+/// Decode `factory_catalogs.compatibility.Platforms` from a `DocNode`.
+pub fn decode_platforms(
+    n: std.json.DocNode,
+    path: str,
+) -> factory_catalogs.compatibility.Platforms fails { JsonError } {
+    expect_object(n, path)?
+    let macos = decode_platform_compatibility(req_field(n, "macos", path)?, sub_path(path, "macos"))?
+    let ios = decode_platform_compatibility(req_field(n, "ios", path)?, sub_path(path, "ios"))?
+    factory_catalogs.compatibility.Platforms { macos, ios }
+}
+
+/// Parse a standalone `Platforms` JSON object.
+pub fn parse_platforms(json: str) -> factory_catalogs.compatibility.Platforms fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_platforms(doc.root(), "$")?
+}
+
+/// Write a flattened `CompatibilityReport` (matching `compatibility.json` `data`).
+pub fn write_compatibility(
+    mut w: std.json.Writer,
+    r: factory_catalogs.compatibility.CompatibilityReport,
+) {
+    w.begin_object()
+    w.field_u64("schema_version", r.schema_version.to_u64())
+    w.field_str("store", r.store)
+    w.field_str("app_id", r.app_id)
+    w.field_str("title", r.title)
+    w.field_bool("installed", r.installed)
+    w.key("macos")
+    write_platform_compatibility(mut w, r.compatibility.macos)
+    w.key("ios")
+    write_platform_compatibility(mut w, r.compatibility.ios)
+    w.end_object()
+}
+
+/// Serialize a `CompatibilityReport` to compact JSON.
+pub fn compatibility_to_json(r: factory_catalogs.compatibility.CompatibilityReport) -> str {
+    encode_via(512) { mut w => write_compatibility(mut w, r) }
+}
+
+/// Serialize a `CompatibilityReport` to 2-space pretty-printed JSON.
+pub fn compatibility_to_json_pretty(r: factory_catalogs.compatibility.CompatibilityReport) -> str {
+    pretty_from_compact(compatibility_to_json(r))
+}
+
+/// Convert a `CompatibilityReport` to a `JsonValue.Object`.
+pub fn compatibility_report_json(r: factory_catalogs.compatibility.CompatibilityReport) -> JsonValue {
+    let o = JsonObj.with_capacity(7)
+    o.u64("schema_version", r.schema_version.to_u64())
+    o.str("store", r.store)
+    o.str("app_id", r.app_id)
+    o.str("title", r.title)
+    o.bool("installed", r.installed)
+    o.val("macos", platform_compatibility_json(r.compatibility.macos))
+    o.val("ios", platform_compatibility_json(r.compatibility.ios))
+    o.build()
+}
+
+/// Decode a flattened `CompatibilityReport` from a `DocNode`.
+pub fn decode_compatibility(
+    n: std.json.DocNode,
+    path: str,
+) -> factory_catalogs.compatibility.CompatibilityReport fails { JsonError } {
+    expect_object(n, path)?
+    let schema_version = req_u32(n, "schema_version", path)?
+    if schema_version != SCHEMA_VERSION {
+        fail json_field_err(
+            .UnsupportedSchemaVersion,
+            sub_path(path, "schema_version"),
+            "unsupported compatibility schema_version $schema_version",
+        )
+    }
+    factory_catalogs.compatibility.CompatibilityReport {
+        schema_version,
+        store: req_str(n, "store", path)?,
+        app_id: req_str(n, "app_id", path)?,
+        title: req_str(n, "title", path)?,
+        installed: req_bool(n, "installed", path)?,
+        compatibility: decode_platforms(n, path)?,
+    }
+}
+
+/// Parse the `compatibility` fixture payload (`data`).
+pub fn parse_compatibility(json: str) -> factory_catalogs.compatibility.CompatibilityReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_compatibility(doc.root(), "$")?
+}
+
+/// Parse a full `compatibility` command envelope.
+pub fn parse_compatibility_envelope(
+    json: str,
+) -> TypedEnvelope<factory_catalogs.compatibility.CompatibilityReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_compatibility(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 2. Streaming progress event (`macos/ASPF/Sources/ASPF/Core/Schema.swift`)
+// ---------------------------------------------------------------------------
+
+/// Event discriminator for NDJSON progress lines emitted during long-running commands.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProgressEventKind {
+    Progress
+    QrChallenge
+    LoginUrl
+    Complete
+    Error
+}
+
+pub fn ProgressEventKind.as_str(k: ProgressEventKind) -> str {
+    match k {
+        .Progress => "progress"
+        .QrChallenge => "qr_challenge"
+        .LoginUrl => "login_url"
+        .Complete => "complete"
+        .Error => "error"
+    }
+}
+
+pub fn ProgressEventKind.parse(s: str) -> Option<ProgressEventKind> {
+    match s {
+        "progress" => .Some(.Progress)
+        "qr_challenge" => .Some(.QrChallenge)
+        "login_url" => .Some(.LoginUrl)
+        "complete" => .Some(.Complete)
+        "error" => .Some(.Error)
+        _ => .None
+    }
+}
+
+/// One NDJSON progress event line (`schema_version == 1`).
+@derive(Show)
+pub struct ProgressEvent {
+    pub schema_version: u32 = SCHEMA_VERSION
+    pub event: ProgressEventKind
+    pub command: OptionalField<str> = .Absent
+    pub phase: OptionalField<str> = .Absent
+    pub message: OptionalField<str> = .Absent
+    pub percent: OptionalField<f64> = .Absent
+    pub bytes_done: OptionalField<i64> = .Absent
+    pub bytes_total: OptionalField<i64> = .Absent
+    pub reset: OptionalField<bool> = .Absent
+    pub line: OptionalField<str> = .Absent
+    pub url: OptionalField<str> = .Absent
+    pub error: OptionalField<str> = .Absent
+    pub ok: OptionalField<bool> = .Absent
+    pub exit_code: OptionalField<i32> = .Absent
+    pub data: OptionalField<JsonValue> = .Absent
+}
+
+pub fn write_progress_event(mut w: std.json.Writer, ev: ProgressEvent) {
+    w.begin_object()
+    w.field_u64("schema_version", ev.schema_version.to_u64())
+    w.field_str("event", ev.event.as_str())
+    write_opt_field_str(mut w, "command", ev.command)
+    write_opt_field_str(mut w, "phase", ev.phase)
+    write_opt_field_str(mut w, "message", ev.message)
+    write_opt_field_f64(mut w, "percent", ev.percent)
+    write_opt_field_i64(mut w, "bytes_done", ev.bytes_done)
+    write_opt_field_i64(mut w, "bytes_total", ev.bytes_total)
+    write_opt_field_bool(mut w, "reset", ev.reset)
+    write_opt_field_str(mut w, "line", ev.line)
+    write_opt_field_str(mut w, "url", ev.url)
+    write_opt_field_str(mut w, "error", ev.error)
+    write_opt_field_bool(mut w, "ok", ev.ok)
+    match ev.exit_code {
+        .Absent => {}
+        .Null => w.field_null("exit_code")
+        .Present { value } => w.field_i64("exit_code", value.to_i64())
+    }
+    match ev.data {
+        .Absent => {}
+        .Null => w.field_null("data")
+        .Present { value } => {
+            w.key("data")
+            write_json_value(mut w, value)
+        }
+    }
+    w.end_object()
+}
+
+pub fn ProgressEvent.to_json(ev: ProgressEvent) -> str {
+    encode_via(256) { mut w => write_progress_event(mut w, ev) }
+}
+
+pub fn ProgressEvent.to_json_pretty(ev: ProgressEvent) -> str {
+    pretty_from_compact(ev.to_json())
+}
+
+pub fn parse_progress_event(json: str) -> ProgressEvent fails { JsonError } {
+    let doc = parse_doc(json)?
+    let n = doc.root()
+    expect_object(n, "$")?
+    let schema_version = req_u32(n, "schema_version", "$")?
+    if schema_version != SCHEMA_VERSION {
+        fail json_field_err(
+            .UnsupportedSchemaVersion,
+            "$.schema_version",
+            "unsupported progress schema_version $schema_version",
+        )
+    }
+    let kind_s = req_str(n, "event", "$")?
+    let .Some(event) = ProgressEventKind.parse(kind_s) else {
+        fail json_field_err(.InvalidValue, "$.event", "unexpected progress event '$kind_s'")
+    }
+    let exit_code: OptionalField<i32> = match n.get("exit_code") {
+        .None => .Absent
+        .Some(c) if c.is_null() => .Null
+        .Some(c) => .Present { value: node_i32(c, "$.exit_code")? }
+    }
+    let data: OptionalField<JsonValue> = match n.get("data") {
+        .None => .Absent
+        .Some(c) if c.is_null() => .Null
+        .Some(c) => .Present { value: doc_node_to_value(c)? }
+    }
+    ProgressEvent {
+        schema_version,
+        event,
+        command: opt_field_str(n, "command", "$")?,
+        phase: opt_field_str(n, "phase", "$")?,
+        message: opt_field_str(n, "message", "$")?,
+        percent: opt_field_f64(n, "percent", "$")?,
+        bytes_done: opt_field_i64(n, "bytes_done", "$")?,
+        bytes_total: opt_field_i64(n, "bytes_total", "$")?,
+        reset: opt_field_bool(n, "reset", "$")?,
+        line: opt_field_str(n, "line", "$")?,
+        url: opt_field_str(n, "url", "$")?,
+        error: opt_field_str(n, "error", "$")?,
+        ok: opt_field_bool(n, "ok", "$")?,
+        exit_code,
+        data,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `accounts.json`
+// ---------------------------------------------------------------------------
+
+/// One locally remembered Steam desktop client user.
+@derive(Eq, Show)
+pub struct LocalSteamUser {
+    pub username: str
+    pub steam_id64: str
+    pub most_recent: bool
+}
+
+/// Account listing for one storefront (`steam` includes `local_users`; `epic` omits it).
+@derive(Eq, Show)
+pub struct StoreAccountsEntry {
+    pub store: str
+    pub active: str
+    pub accounts: Vec<str>
+    pub local_users: OptionalField<Vec<LocalSteamUser>> = .Absent
+}
+
+/// Payload for `store accounts --store all --json` (`accounts.json`).
+@derive(Eq, Show)
+pub struct StoreAccountsReport {
+    pub stores: Vec<StoreAccountsEntry>
+}
+
+pub fn write_accounts(mut w: std.json.Writer, r: StoreAccountsReport) {
+    w.begin_object()
+    w.key("stores")
+    w.begin_array()
+    for s in r.stores {
+        w.begin_object()
+        w.field_str("store", s.store)
+        w.field_str("active", s.active)
+        write_str_array(mut w, "accounts", s.accounts)
+        match s.local_users {
+            .Absent => {}
+            .Null => w.field_null("local_users")
+            .Present { value } => {
+                w.key("local_users")
+                w.begin_array()
+                for u in value {
+                    w.begin_object()
+                    w.field_str("username", u.username)
+                    w.field_str("steam_id64", u.steam_id64)
+                    w.field_bool("most_recent", u.most_recent)
+                    w.end_object()
+                }
+                w.end_array()
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn StoreAccountsReport.to_json(r: StoreAccountsReport) -> str {
+    encode_via(256) { mut w => write_accounts(mut w, r) }
+}
+
+pub fn StoreAccountsReport.to_json_pretty(r: StoreAccountsReport) -> str {
+    pretty_from_compact(r.to_json())
+}
+
+pub fn decode_accounts(n: std.json.DocNode, path: str) -> StoreAccountsReport fails { JsonError } {
+    expect_object(n, path)?
+    let arr = req_field(n, "stores", path)?
+    let arr_path = sub_path(path, "stores")
+    expect_array(arr, arr_path)?
+    let stores: Vec<StoreAccountsEntry> = Vec.with_capacity(arr.len())
+    let it = arr.elems()
+    let i: u64 = 0
+    loop {
+        let .Some(el) = it.next(arr) else { break }
+        let sp = idx_path(arr_path, i)
+        expect_object(el, sp)?
+        let local_users: OptionalField<Vec<LocalSteamUser>> = match el.get("local_users") {
+            .None => .Absent
+            .Some(lu) if lu.is_null() => .Null
+            .Some(lu) => {
+                let lp = sub_path(sp, "local_users")
+                expect_array(lu, lp)?
+                let users: Vec<LocalSteamUser> = Vec.with_capacity(lu.len())
+                let uit = lu.elems()
+                let ui: u64 = 0
+                loop {
+                    let .Some(uel) = uit.next(lu) else { break }
+                    let up = idx_path(lp, ui)
+                    expect_object(uel, up)?
+                    users.push(LocalSteamUser {
+                        username: req_str(uel, "username", up)?,
+                        steam_id64: req_str(uel, "steam_id64", up)?,
+                        most_recent: req_bool(uel, "most_recent", up)?,
+                    })
+                    ui += 1
+                }
+                .Present { value: users }
+            }
+        }
+        stores.push(StoreAccountsEntry {
+            store: req_str(el, "store", sp)?,
+            active: req_str(el, "active", sp)?,
+            accounts: req_str_vec(el, "accounts", sp)?,
+            local_users,
+        })
+        i += 1
+    }
+    StoreAccountsReport { stores }
+}
+
+pub fn parse_accounts(json: str) -> StoreAccountsReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_accounts(doc.root(), "$")?
+}
+
+pub fn parse_accounts_envelope(json: str) -> TypedEnvelope<StoreAccountsReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_accounts(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 4. `status.json`
+// ---------------------------------------------------------------------------
+
+/// Authentication/tool status entry for one storefront.
+@derive(Eq, Show)
+pub struct StoreStatusEntry {
+    pub store: str
+    pub account: str
+    pub logged_in: bool
+    pub state: str
+    pub offline: bool
+    pub tool_installed: bool
+    pub username: OptionalField<str> = .Absent
+    pub steam_id64: OptionalField<str> = .Absent
+    pub local_client_remembered: OptionalField<bool> = .Absent
+    pub display_name: OptionalField<str> = .Absent
+    pub warning: OptionalField<str> = .Absent
+}
+
+/// Payload for `store status --store all --json` (`status.json`).
+@derive(Eq, Show)
+pub struct StoreStatusReport {
+    pub stores: Vec<StoreStatusEntry>
+}
+
+pub fn write_status(mut w: std.json.Writer, r: StoreStatusReport) {
+    w.begin_object()
+    w.key("stores")
+    w.begin_array()
+    for s in r.stores {
+        w.begin_object()
+        w.field_str("store", s.store)
+        w.field_str("account", s.account)
+        w.field_bool("logged_in", s.logged_in)
+        w.field_str("state", s.state)
+        w.field_bool("offline", s.offline)
+        w.field_bool("tool_installed", s.tool_installed)
+        write_opt_field_str(mut w, "username", s.username)
+        write_opt_field_str(mut w, "steam_id64", s.steam_id64)
+        write_opt_field_bool(mut w, "local_client_remembered", s.local_client_remembered)
+        write_opt_field_str(mut w, "display_name", s.display_name)
+        write_opt_field_str(mut w, "warning", s.warning)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn StoreStatusReport.to_json(r: StoreStatusReport) -> str {
+    encode_via(512) { mut w => write_status(mut w, r) }
+}
+
+pub fn StoreStatusReport.to_json_pretty(r: StoreStatusReport) -> str {
+    pretty_from_compact(r.to_json())
+}
+
+pub fn decode_status(n: std.json.DocNode, path: str) -> StoreStatusReport fails { JsonError } {
+    expect_object(n, path)?
+    let arr = req_field(n, "stores", path)?
+    let arr_path = sub_path(path, "stores")
+    expect_array(arr, arr_path)?
+    let stores: Vec<StoreStatusEntry> = Vec.with_capacity(arr.len())
+    let it = arr.elems()
+    let i: u64 = 0
+    loop {
+        let .Some(el) = it.next(arr) else { break }
+        let sp = idx_path(arr_path, i)
+        expect_object(el, sp)?
+        stores.push(StoreStatusEntry {
+            store: req_str(el, "store", sp)?,
+            account: req_str(el, "account", sp)?,
+            logged_in: req_bool(el, "logged_in", sp)?,
+            state: req_str(el, "state", sp)?,
+            offline: req_bool(el, "offline", sp)?,
+            tool_installed: req_bool(el, "tool_installed", sp)?,
+            username: opt_field_str(el, "username", sp)?,
+            steam_id64: opt_field_str(el, "steam_id64", sp)?,
+            local_client_remembered: opt_field_bool(el, "local_client_remembered", sp)?,
+            display_name: opt_field_str(el, "display_name", sp)?,
+            warning: opt_field_str(el, "warning", sp)?,
+        })
+        i += 1
+    }
+    StoreStatusReport { stores }
+}
+
+pub fn parse_status(json: str) -> StoreStatusReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_status(doc.root(), "$")?
+}
+
+pub fn parse_status_envelope(json: str) -> TypedEnvelope<StoreStatusReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_status(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 5 & 6. `list-installed.json` and `list-owned.json`
+// ---------------------------------------------------------------------------
+
+/// Artwork entry inside a storefront game record (`key_images`).
+@derive(Eq, Show)
+pub struct StoreArtwork {
+    pub url: OptionalField<str> = .Absent
+    pub image_type: OptionalField<str> = .Absent
+    pub md5: OptionalField<str> = .Absent
+}
+
+/// One game entry returned by `store list-installed` or `store list-owned`.
+@derive(Eq, Show)
+pub struct StoreGameEntry {
+    pub store: str
+    pub app_id: str
+    pub title: OptionalField<str> = .Absent
+    pub install_path: OptionalField<str> = .Absent
+    pub executable: OptionalField<str> = .Absent
+    pub version: OptionalField<str> = .Absent
+    pub build_id: OptionalField<str> = .Absent
+    pub platform: OptionalField<str> = .Absent
+    pub platforms: OptionalField<Vec<str>> = .Absent
+    pub installed: OptionalField<bool> = .Absent
+    pub playtime_minutes: OptionalField<u64> = .Absent
+    pub disk_size_bytes: OptionalField<u64> = .Absent
+    pub download_size_bytes: OptionalField<u64> = .Absent
+    pub icon: OptionalField<str> = .Absent
+    pub key_images: OptionalField<Vec<StoreArtwork>> = .Absent
+    pub compatibility: OptionalField<factory_catalogs.compatibility.Platforms> = .Absent
+}
+
+/// Per-storefront catalog slice returned by `store list-installed` / `list-owned`.
+@derive(Eq, Show)
+pub struct StoreCatalogEntry {
+    pub store: str
+    pub source: str
+    pub is_complete: bool
+    pub warnings: Vec<str>
+    pub total: u64
+    pub offset: u64
+    pub games: Vec<StoreGameEntry>
+}
+
+/// Payload for `list-installed.json` and `list-owned.json`.
+@derive(Eq, Show)
+pub struct StoreCatalogReport {
+    pub stores: Vec<StoreCatalogEntry>
+}
+
+priv fn write_store_game(mut w: std.json.Writer, g: StoreGameEntry) {
+    w.begin_object()
+    w.field_str("store", g.store)
+    w.field_str("app_id", g.app_id)
+    write_opt_field_str(mut w, "title", g.title)
+    write_opt_field_str(mut w, "install_path", g.install_path)
+    write_opt_field_str(mut w, "executable", g.executable)
+    write_opt_field_str(mut w, "version", g.version)
+    write_opt_field_str(mut w, "build_id", g.build_id)
+    write_opt_field_str(mut w, "platform", g.platform)
+    write_opt_field_str_array(mut w, "platforms", g.platforms)
+    write_opt_field_bool(mut w, "installed", g.installed)
+    write_opt_field_u64(mut w, "playtime_minutes", g.playtime_minutes)
+    write_opt_field_u64(mut w, "disk_size_bytes", g.disk_size_bytes)
+    write_opt_field_u64(mut w, "download_size_bytes", g.download_size_bytes)
+    write_opt_field_str(mut w, "icon", g.icon)
+    match g.key_images {
+        .Absent => {}
+        .Null => w.field_null("key_images")
+        .Present { value } => {
+            w.key("key_images")
+            w.begin_array()
+            for art in value {
+                w.begin_object()
+                write_opt_field_str(mut w, "type", art.image_type)
+                write_opt_field_str(mut w, "url", art.url)
+                write_opt_field_str(mut w, "md5", art.md5)
+                w.end_object()
+            }
+            w.end_array()
+        }
+    }
+    match g.compatibility {
+        .Absent => {}
+        .Null => w.field_null("compatibility")
+        .Present { value } => {
+            w.key("compatibility")
+            write_platforms(mut w, value)
+        }
+    }
+    w.end_object()
+}
+
+pub fn write_store_catalog(mut w: std.json.Writer, r: StoreCatalogReport) {
+    w.begin_object()
+    w.key("stores")
+    w.begin_array()
+    for s in r.stores {
+        w.begin_object()
+        w.field_str("store", s.store)
+        w.field_str("source", s.source)
+        w.field_bool("is_complete", s.is_complete)
+        write_str_array(mut w, "warnings", s.warnings)
+        w.field_u64("total", s.total)
+        w.field_u64("offset", s.offset)
+        w.key("games")
+        w.begin_array()
+        for g in s.games {
+            write_store_game(mut w, g)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn StoreCatalogReport.to_json(r: StoreCatalogReport) -> str {
+    encode_via(1024) { mut w => write_store_catalog(mut w, r) }
+}
+
+pub fn StoreCatalogReport.to_json_pretty(r: StoreCatalogReport) -> str {
+    pretty_from_compact(r.to_json())
+}
+
+priv fn decode_store_game(n: std.json.DocNode, path: str) -> StoreGameEntry fails { JsonError } {
+    expect_object(n, path)?
+    let key_images: OptionalField<Vec<StoreArtwork>> = match n.get("key_images") {
+        .None => .Absent
+        .Some(ka) if ka.is_null() => .Null
+        .Some(ka) => {
+            let kp = sub_path(path, "key_images")
+            expect_array(ka, kp)?
+            let items: Vec<StoreArtwork> = Vec.with_capacity(ka.len())
+            let it = ka.elems()
+            let i: u64 = 0
+            loop {
+                let .Some(el) = it.next(ka) else { break }
+                let ap = idx_path(kp, i)
+                expect_object(el, ap)?
+                items.push(StoreArtwork {
+                    url: opt_field_str(el, "url", ap)?,
+                    image_type: opt_field_str(el, "type", ap)?,
+                    md5: opt_field_str(el, "md5", ap)?,
+                })
+                i += 1
+            }
+            .Present { value: items }
+        }
+    }
+    let compatibility: OptionalField<factory_catalogs.compatibility.Platforms> = match n.get("compatibility") {
+        .None => .Absent
+        .Some(cn) if cn.is_null() => .Null
+        .Some(cn) => .Present { value: decode_platforms(cn, sub_path(path, "compatibility"))? }
+    }
+    StoreGameEntry {
+        store: req_str(n, "store", path)?,
+        app_id: req_str(n, "app_id", path)?,
+        title: opt_field_str(n, "title", path)?,
+        install_path: opt_field_str(n, "install_path", path)?,
+        executable: opt_field_str(n, "executable", path)?,
+        version: opt_field_str(n, "version", path)?,
+        build_id: opt_field_str(n, "build_id", path)?,
+        platform: opt_field_str(n, "platform", path)?,
+        platforms: opt_field_str_vec(n, "platforms", path)?,
+        installed: opt_field_bool(n, "installed", path)?,
+        playtime_minutes: opt_field_u64(n, "playtime_minutes", path)?,
+        disk_size_bytes: opt_field_u64(n, "disk_size_bytes", path)?,
+        download_size_bytes: opt_field_u64(n, "download_size_bytes", path)?,
+        icon: opt_field_str(n, "icon", path)?,
+        key_images,
+        compatibility,
+    }
+}
+
+pub fn decode_store_catalog(n: std.json.DocNode, path: str) -> StoreCatalogReport fails { JsonError } {
+    expect_object(n, path)?
+    let arr = req_field(n, "stores", path)?
+    let arr_path = sub_path(path, "stores")
+    expect_array(arr, arr_path)?
+    let stores: Vec<StoreCatalogEntry> = Vec.with_capacity(arr.len())
+    let it = arr.elems()
+    let i: u64 = 0
+    loop {
+        let .Some(el) = it.next(arr) else { break }
+        let sp = idx_path(arr_path, i)
+        expect_object(el, sp)?
+        let garr = req_field(el, "games", sp)?
+        let gpath = sub_path(sp, "games")
+        expect_array(garr, gpath)?
+        let games: Vec<StoreGameEntry> = Vec.with_capacity(garr.len())
+        let git = garr.elems()
+        let gi: u64 = 0
+        loop {
+            let .Some(gel) = git.next(garr) else { break }
+            games.push(decode_store_game(gel, idx_path(gpath, gi))?)
+            gi += 1
+        }
+        stores.push(StoreCatalogEntry {
+            store: req_str(el, "store", sp)?,
+            source: req_str(el, "source", sp)?,
+            is_complete: req_bool(el, "is_complete", sp)?,
+            warnings: req_str_vec(el, "warnings", sp)?,
+            total: req_u64(el, "total", sp)?,
+            offset: req_u64(el, "offset", sp)?,
+            games,
+        })
+        i += 1
+    }
+    StoreCatalogReport { stores }
+}
+
+pub fn parse_list_installed(json: str) -> StoreCatalogReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_store_catalog(doc.root(), "$")?
+}
+
+pub fn parse_list_installed_envelope(json: str) -> TypedEnvelope<StoreCatalogReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_store_catalog(n, p) }?
+}
+
+pub fn parse_list_owned(json: str) -> StoreCatalogReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_store_catalog(doc.root(), "$")?
+}
+
+pub fn parse_list_owned_envelope(json: str) -> TypedEnvelope<StoreCatalogReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_store_catalog(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 7. `bundle-verify.json`
+// ---------------------------------------------------------------------------
+
+/// Outcome of one macOS `.app` bundle verification check.
+@derive(Copy, Eq, Hash, Show)
+pub enum BundleCheckStatus {
+    Pass
+    Warn
+    Fail
+}
+
+pub fn BundleCheckStatus.as_str(s: BundleCheckStatus) -> str {
+    match s {
+        .Pass => "pass"
+        .Warn => "warn"
+        .Fail => "fail"
+    }
+}
+
+pub fn BundleCheckStatus.parse(s: str) -> Option<BundleCheckStatus> {
+    match s {
+        "pass" => .Some(.Pass)
+        "warn" => .Some(.Warn)
+        "fail" => .Some(.Fail)
+        _ => .None
+    }
+}
+
+/// One diagnostic check from `bundle-verify`.
+@derive(Eq, Show)
+pub struct BundleCheck {
+    pub name: str
+    pub status: BundleCheckStatus
+    pub detail: str
+}
+
+/// Full verification report for one macOS `.app` bundle.
+@derive(Eq, Show)
+pub struct BundleVerifyReport {
+    pub app_path: str
+    pub steam_ipc: str
+    pub gpu_family: Option<str>
+    pub passed: bool
+    pub pass_count: u64
+    pub warn_count: u64
+    pub fail_count: u64
+    pub checks: Vec<BundleCheck>
+}
+
+/// Construct a `BundleVerifyReport` with counts computed from `checks`.
+pub fn BundleVerifyReport.from_checks(
+    app_path: str,
+    steam_ipc: str,
+    gpu_family: Option<str>,
+    move checks: Vec<BundleCheck>,
+) -> BundleVerifyReport {
+    let pass_count: u64 = 0
+    let warn_count: u64 = 0
+    let fail_count: u64 = 0
+    for c in checks {
+        match c.status {
+            .Pass => pass_count += 1
+            .Warn => warn_count += 1
+            .Fail => fail_count += 1
+        }
+    }
+    BundleVerifyReport {
+        app_path: app_path.clone(),
+        steam_ipc: steam_ipc.clone(),
+        gpu_family: gpu_family.clone(),
+        passed: fail_count == 0,
+        pass_count,
+        warn_count,
+        fail_count,
+        checks,
+    }
+}
+
+/// Aggregate payload for `bundle-verify --json` (`bundle-verify.json`).
+@derive(Eq, Show)
+pub struct BundleVerifyData {
+    pub bundles_verified: u64
+    pub passed_bundles: u64
+    pub failed_bundles: u64
+    pub bundles: Vec<BundleVerifyReport>
+}
+
+/// Construct a `BundleVerifyData` summarizing `bundles`.
+pub fn BundleVerifyData.from_reports(move bundles: Vec<BundleVerifyReport>) -> BundleVerifyData {
+    let passed_bundles: u64 = 0
+    for b in bundles {
+        if b.passed { passed_bundles += 1 }
+    }
+    let total = bundles.len()
+    BundleVerifyData {
+        bundles_verified: total,
+        passed_bundles,
+        failed_bundles: sat_sub_u64(total, passed_bundles),
+        bundles,
+    }
+}
+
+pub fn write_bundle_verify(mut w: std.json.Writer, d: BundleVerifyData) {
+    w.begin_object()
+    w.field_u64("bundles_verified", d.bundles_verified)
+    w.field_u64("passed_bundles", d.passed_bundles)
+    w.field_u64("failed_bundles", d.failed_bundles)
+    w.key("bundles")
+    w.begin_array()
+    for b in d.bundles {
+        w.begin_object()
+        w.field_str("app_path", b.app_path)
+        w.field_str("steam_ipc", b.steam_ipc)
+        write_nullable_str(mut w, "gpu_family", b.gpu_family)
+        w.field_bool("passed", b.passed)
+        w.field_u64("pass_count", b.pass_count)
+        w.field_u64("warn_count", b.warn_count)
+        w.field_u64("fail_count", b.fail_count)
+        w.key("checks")
+        w.begin_array()
+        for c in b.checks {
+            w.begin_object()
+            w.field_str("name", c.name)
+            w.field_str("status", c.status.as_str())
+            w.field_str("detail", c.detail)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn BundleVerifyData.to_json(d: BundleVerifyData) -> str {
+    encode_via(1024) { mut w => write_bundle_verify(mut w, d) }
+}
+
+pub fn BundleVerifyData.to_json_pretty(d: BundleVerifyData) -> str {
+    pretty_from_compact(d.to_json())
+}
+
+pub fn decode_bundle_verify(n: std.json.DocNode, path: str) -> BundleVerifyData fails { JsonError } {
+    expect_object(n, path)?
+    let bundles_verified = req_u64(n, "bundles_verified", path)?
+    let passed_bundles = req_u64(n, "passed_bundles", path)?
+    let failed_bundles = req_u64(n, "failed_bundles", path)?
+    let arr = req_field(n, "bundles", path)?
+    let ap = sub_path(path, "bundles")
+    expect_array(arr, ap)?
+    let bundles: Vec<BundleVerifyReport> = Vec.with_capacity(arr.len())
+    let it = arr.elems()
+    let i: u64 = 0
+    loop {
+        let .Some(el) = it.next(arr) else { break }
+        let bp = idx_path(ap, i)
+        expect_object(el, bp)?
+        let carr = req_field(el, "checks", bp)?
+        let cp = sub_path(bp, "checks")
+        expect_array(carr, cp)?
+        let checks: Vec<BundleCheck> = Vec.with_capacity(carr.len())
+        let cit = carr.elems()
+        let ci: u64 = 0
+        loop {
+            let .Some(cel) = cit.next(carr) else { break }
+            let item_p = idx_path(cp, ci)
+            expect_object(cel, item_p)?
+            let st_s = req_str(cel, "status", item_p)?
+            let .Some(status) = BundleCheckStatus.parse(st_s) else {
+                fail json_field_err(
+                    .InvalidValue,
+                    sub_path(item_p, "status"),
+                    "invalid bundle check status '$st_s'",
+                )
+            }
+            checks.push(BundleCheck {
+                name: req_str(cel, "name", item_p)?,
+                status,
+                detail: req_str(cel, "detail", item_p)?,
+            })
+            ci += 1
+        }
+        bundles.push(BundleVerifyReport {
+            app_path: req_str(el, "app_path", bp)?,
+            steam_ipc: req_str(el, "steam_ipc", bp)?,
+            gpu_family: req_nullable_str(el, "gpu_family", bp)?,
+            passed: req_bool(el, "passed", bp)?,
+            pass_count: req_u64(el, "pass_count", bp)?,
+            warn_count: req_u64(el, "warn_count", bp)?,
+            fail_count: req_u64(el, "fail_count", bp)?,
+            checks,
+        })
+        i += 1
+    }
+    BundleVerifyData { bundles_verified, passed_bundles, failed_bundles, bundles }
+}
+
+pub fn parse_bundle_verify(json: str) -> BundleVerifyData fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_bundle_verify(doc.root(), "$")?
+}
+
+pub fn parse_bundle_verify_envelope(json: str) -> TypedEnvelope<BundleVerifyData> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_bundle_verify(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 8. `bundles.json`
+// ---------------------------------------------------------------------------
+
+/// Metadata for one discovered packaged `.app` or `.ipa` bundle.
+@derive(Eq, Show)
+pub struct PackagedBundleInfo {
+    pub name: str
+    pub path: str
+    pub size_bytes: u64
+    pub platform: str
+    pub signing: str
+    pub bundle_id: str
+    pub runtime: str
+    pub game_exe: str
+    pub aot_modules: u64
+    pub has_metal_irconverter: bool
+    pub has_dxilconv: bool
+    pub has_moltenvk: bool
+    pub is_symlinked_game: bool
+}
+
+/// Capacity summary for one mounted external storage volume.
+@derive(Eq, Show)
+pub struct ExternalVolumeInfo {
+    pub name: str
+    pub path: str
+    pub free_bytes: u64
+    pub total_bytes: u64
+}
+
+/// Payload for `bundles --json` (`bundles.json`).
+@derive(Eq, Show)
+pub struct BundlesListData {
+    pub bundles_count: u64
+    pub bundles: Vec<PackagedBundleInfo>
+    pub external_volumes_count: u64
+    pub external_volumes: Vec<ExternalVolumeInfo>
+}
+
+pub fn write_bundles(mut w: std.json.Writer, d: BundlesListData) {
+    w.begin_object()
+    w.field_u64("bundles_count", d.bundles_count)
+    w.key("bundles")
+    w.begin_array()
+    for b in d.bundles {
+        w.begin_object()
+        w.field_str("name", b.name)
+        w.field_str("path", b.path)
+        w.field_u64("size_bytes", b.size_bytes)
+        w.field_str("platform", b.platform)
+        w.field_str("signing", b.signing)
+        w.field_str("bundle_id", b.bundle_id)
+        w.field_str("runtime", b.runtime)
+        w.field_str("game_exe", b.game_exe)
+        w.field_u64("aot_modules", b.aot_modules)
+        w.field_bool("has_metal_irconverter", b.has_metal_irconverter)
+        w.field_bool("has_dxilconv", b.has_dxilconv)
+        w.field_bool("has_moltenvk", b.has_moltenvk)
+        w.field_bool("is_symlinked_game", b.is_symlinked_game)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("external_volumes_count", d.external_volumes_count)
+    w.key("external_volumes")
+    w.begin_array()
+    for v in d.external_volumes {
+        w.begin_object()
+        w.field_str("name", v.name)
+        w.field_str("path", v.path)
+        w.field_u64("free_bytes", v.free_bytes)
+        w.field_u64("total_bytes", v.total_bytes)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn BundlesListData.to_json(d: BundlesListData) -> str {
+    encode_via(512) { mut w => write_bundles(mut w, d) }
+}
+
+pub fn BundlesListData.to_json_pretty(d: BundlesListData) -> str {
+    pretty_from_compact(d.to_json())
+}
+
+pub fn decode_bundles(n: std.json.DocNode, path: str) -> BundlesListData fails { JsonError } {
+    expect_object(n, path)?
+    let bundles_count = req_u64(n, "bundles_count", path)?
+    let barr = req_field(n, "bundles", path)?
+    let bpath = sub_path(path, "bundles")
+    expect_array(barr, bpath)?
+    let bundles: Vec<PackagedBundleInfo> = Vec.with_capacity(barr.len())
+    let bit = barr.elems()
+    let bi: u64 = 0
+    loop {
+        let .Some(el) = bit.next(barr) else { break }
+        let ip = idx_path(bpath, bi)
+        expect_object(el, ip)?
+        bundles.push(PackagedBundleInfo {
+            name: req_str(el, "name", ip)?,
+            path: req_str(el, "path", ip)?,
+            size_bytes: req_u64(el, "size_bytes", ip)?,
+            platform: req_str(el, "platform", ip)?,
+            signing: req_str(el, "signing", ip)?,
+            bundle_id: req_str(el, "bundle_id", ip)?,
+            runtime: req_str(el, "runtime", ip)?,
+            game_exe: req_str(el, "game_exe", ip)?,
+            aot_modules: req_u64(el, "aot_modules", ip)?,
+            has_metal_irconverter: req_bool(el, "has_metal_irconverter", ip)?,
+            has_dxilconv: req_bool(el, "has_dxilconv", ip)?,
+            has_moltenvk: req_bool(el, "has_moltenvk", ip)?,
+            is_symlinked_game: req_bool(el, "is_symlinked_game", ip)?,
+        })
+        bi += 1
+    }
+    let external_volumes_count = req_u64(n, "external_volumes_count", path)?
+    let varr = req_field(n, "external_volumes", path)?
+    let vpath = sub_path(path, "external_volumes")
+    expect_array(varr, vpath)?
+    let external_volumes: Vec<ExternalVolumeInfo> = Vec.with_capacity(varr.len())
+    let vit = varr.elems()
+    let vi: u64 = 0
+    loop {
+        let .Some(el) = vit.next(varr) else { break }
+        let ip = idx_path(vpath, vi)
+        expect_object(el, ip)?
+        external_volumes.push(ExternalVolumeInfo {
+            name: req_str(el, "name", ip)?,
+            path: req_str(el, "path", ip)?,
+            free_bytes: req_u64(el, "free_bytes", ip)?,
+            total_bytes: req_u64(el, "total_bytes", ip)?,
+        })
+        vi += 1
+    }
+    BundlesListData { bundles_count, bundles, external_volumes_count, external_volumes }
+}
+
+pub fn parse_bundles(json: str) -> BundlesListData fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_bundles(doc.root(), "$")?
+}
+
+pub fn parse_bundles_envelope(json: str) -> TypedEnvelope<BundlesListData> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_bundles(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 9. `check-updates.json`
+// ---------------------------------------------------------------------------
+
+/// Outcome discriminator of `check-updates`.
+@derive(Copy, Eq, Hash, Show)
+pub enum UpdateStatus {
+    BothUpdatesAvailable
+    AppUpdateAvailable
+    RuntimeUpdateAvailable
+    UpToDate
+    Unavailable
+    NotConfigured
+}
+
+pub fn UpdateStatus.as_str(s: UpdateStatus) -> str {
+    match s {
+        .BothUpdatesAvailable => "both_updates_available"
+        .AppUpdateAvailable => "app_update_available"
+        .RuntimeUpdateAvailable => "runtime_update_available"
+        .UpToDate => "up_to_date"
+        .Unavailable => "unavailable"
+        .NotConfigured => "not_configured"
+    }
+}
+
+pub fn UpdateStatus.parse(s: str) -> Option<UpdateStatus> {
+    match s {
+        "both_updates_available" => .Some(.BothUpdatesAvailable)
+        "app_update_available" => .Some(.AppUpdateAvailable)
+        "runtime_update_available" => .Some(.RuntimeUpdateAvailable)
+        "up_to_date" => .Some(.UpToDate)
+        "unavailable" => .Some(.Unavailable)
+        "not_configured" => .Some(.NotConfigured)
+        _ => .None
+    }
+}
+
+/// Currently installed app and Runtime SDK versions.
+@derive(Eq, Show)
+pub struct UpdateCurrent {
+    pub app_version: str
+    pub sdk_version: Option<str>
+    pub shader_namespace: Option<str>
+}
+
+/// Runtime SDK archive descriptor inside a release manifest.
+@derive(Eq, Show)
+pub struct UpdateRuntimeSdk {
+    pub sdk_version: str
+    pub sha256: str
+    pub url: OptionalField<str> = .Absent
+    pub size_bytes: OptionalField<u64> = .Absent
+}
+
+/// Release manifest entry inside `check-updates`.
+@derive(Show)
+pub struct UpdateRelease {
+    pub schema_version: u32
+    pub version: str
+    pub release_url: str
+    pub signed: bool
+    pub notarized: bool
+    pub runtime_sdk: OptionalField<UpdateRuntimeSdk> = .Absent
+    pub extra: Vec<JsonMember> = []
+}
+
+/// Payload for `check-updates --json` (`check-updates.json`).
+@derive(Show)
+pub struct CheckUpdatesReport {
+    pub status: UpdateStatus
+    pub current: UpdateCurrent
+    pub latest: Option<UpdateRelease>
+}
+
+pub fn write_check_updates(mut w: std.json.Writer, r: CheckUpdatesReport) {
+    w.begin_object()
+    w.field_str("status", r.status.as_str())
+    w.key("current")
+    w.begin_object()
+    w.field_str("app_version", r.current.app_version)
+    write_nullable_str(mut w, "sdk_version", r.current.sdk_version)
+    write_nullable_str(mut w, "shader_namespace", r.current.shader_namespace)
+    w.end_object()
+    w.key("latest")
+    match r.latest {
+        .None => w.null()
+        .Some(rel) => {
+            w.begin_object()
+            w.field_u64("schema_version", rel.schema_version.to_u64())
+            w.field_str("version", rel.version)
+            w.field_str("release_url", rel.release_url)
+            w.field_bool("signed", rel.signed)
+            w.field_bool("notarized", rel.notarized)
+            match rel.runtime_sdk {
+                .Absent => {}
+                .Null => w.field_null("runtime_sdk")
+                .Present { value: sdk } => {
+                    w.key("runtime_sdk")
+                    w.begin_object()
+                    w.field_str("sdk_version", sdk.sdk_version)
+                    w.field_str("sha256", sdk.sha256)
+                    write_opt_field_str(mut w, "url", sdk.url)
+                    write_opt_field_u64(mut w, "size_bytes", sdk.size_bytes)
+                    w.end_object()
+                }
+            }
+            for m in rel.extra {
+                w.key(m.key)
+                write_json_value(mut w, m.value)
+            }
+            w.end_object()
+        }
+    }
+    w.end_object()
+}
+
+pub fn CheckUpdatesReport.to_json(r: CheckUpdatesReport) -> str {
+    encode_via(512) { mut w => write_check_updates(mut w, r) }
+}
+
+pub fn CheckUpdatesReport.to_json_pretty(r: CheckUpdatesReport) -> str {
+    pretty_from_compact(r.to_json())
+}
+
+pub fn decode_check_updates(n: std.json.DocNode, path: str) -> CheckUpdatesReport fails { JsonError } {
+    expect_object(n, path)?
+    let st_s = req_str(n, "status", path)?
+    let .Some(status) = UpdateStatus.parse(st_s) else {
+        fail json_field_err(.InvalidValue, sub_path(path, "status"), "invalid update status '$st_s'")
+    }
+    let cur_node = req_field(n, "current", path)?
+    let cp = sub_path(path, "current")
+    expect_object(cur_node, cp)?
+    let current = UpdateCurrent {
+        app_version: req_str(cur_node, "app_version", cp)?,
+        sdk_version: req_nullable_str(cur_node, "sdk_version", cp)?,
+        shader_namespace: req_nullable_str(cur_node, "shader_namespace", cp)?,
+    }
+    let lat_node = req_field(n, "latest", path)?
+    let latest: Option<UpdateRelease> = if lat_node.is_null() {
+        .None
+    } else {
+        let lp = sub_path(path, "latest")
+        expect_object(lat_node, lp)?
+        let sv = req_u32(lat_node, "schema_version", lp)?
+        if sv != SCHEMA_VERSION {
+            fail json_field_err(
+                .UnsupportedSchemaVersion,
+                sub_path(lp, "schema_version"),
+                "unsupported release schema_version $sv",
+            )
+        }
+        let runtime_sdk: OptionalField<UpdateRuntimeSdk> = match lat_node.get("runtime_sdk") {
+            .None => .Absent
+            .Some(rn) if rn.is_null() => .Null
+            .Some(rn) => {
+                let rp = sub_path(lp, "runtime_sdk")
+                expect_object(rn, rp)?
+                .Present {
+                    value: UpdateRuntimeSdk {
+                        sdk_version: req_str(rn, "sdk_version", rp)?,
+                        sha256: req_str(rn, "sha256", rp)?,
+                        url: opt_field_str(rn, "url", rp)?,
+                        size_bytes: opt_field_u64(rn, "size_bytes", rp)?,
+                    },
+                }
+            }
+        }
+        let extra: Vec<JsonMember> = []
+        let it = lat_node.fields()
+        loop {
+            let .Some(f) = it.next(lat_node) else { break }
+            let k = f.key_str()
+            let known = k == "schema_version"
+                || k == "version"
+                || k == "release_url"
+                || k == "signed"
+                || k == "notarized"
+                || k == "runtime_sdk"
+            if !known {
+                extra.push(JsonMember { key: k, value: doc_node_to_value(f.value)? })
+            }
+        }
+        .Some(UpdateRelease {
+            schema_version: sv,
+            version: req_str(lat_node, "version", lp)?,
+            release_url: req_str(lat_node, "release_url", lp)?,
+            signed: req_bool(lat_node, "signed", lp)?,
+            notarized: req_bool(lat_node, "notarized", lp)?,
+            runtime_sdk,
+            extra,
+        })
+    }
+    CheckUpdatesReport { status, current, latest }
+}
+
+pub fn parse_check_updates(json: str) -> CheckUpdatesReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_check_updates(doc.root(), "$")?
+}
+
+pub fn parse_check_updates_envelope(json: str) -> TypedEnvelope<CheckUpdatesReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_check_updates(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 10. `estimate-storage.json`
+// ---------------------------------------------------------------------------
+
+/// One opaque archive that cannot be shrunk during storage optimization.
+@derive(Eq, Show)
+pub struct OpaqueArchiveEntry {
+    pub path: str
+    pub bytes: u64
+}
+
+/// Memory-footprint estimates included in `estimate-storage`.
+@derive(Copy, Eq, Hash, Show)
+pub struct StorageMemoryEstimate {
+    pub pe_virtual_image_bytes: u64
+    pub loose_dds_bytes: u64
+    pub estimated_build_media_buffers_bytes: u64
+}
+
+/// Payload for `estimate-storage --json` (`estimate-storage.json`).
+@derive(Eq, Show)
+pub struct EstimateStorageReport {
+    pub profile: str
+    pub source_bytes: u64
+    pub raw_output_bytes: u64
+    pub optimized_output_bytes: u64
+    pub same_filesystem: bool
+    pub apfs_clone_expected: bool
+    pub estimated_stage_delta_bytes: u64
+    pub temporary_overhead_bytes: u64
+    pub peak_additional_bytes: u64
+    pub destination_free_bytes: u64
+    pub fits_estimate: bool
+    pub fits_full_copy: bool
+    pub device_free_bytes: Option<u64>
+    pub device_fits_payload: Option<bool>
+    pub opaque_archives: Vec<OpaqueArchiveEntry>
+    pub hevc_candidate_bytes: u64
+    pub memory: StorageMemoryEstimate
+    pub scope: str
+}
+
+pub fn write_estimate_storage(mut w: std.json.Writer, r: EstimateStorageReport) {
+    w.begin_object()
+    w.field_str("profile", r.profile)
+    w.field_u64("source_bytes", r.source_bytes)
+    w.field_u64("raw_output_bytes", r.raw_output_bytes)
+    w.field_u64("optimized_output_bytes", r.optimized_output_bytes)
+    w.field_bool("same_filesystem", r.same_filesystem)
+    w.field_bool("apfs_clone_expected", r.apfs_clone_expected)
+    w.field_u64("estimated_stage_delta_bytes", r.estimated_stage_delta_bytes)
+    w.field_u64("temporary_overhead_bytes", r.temporary_overhead_bytes)
+    w.field_u64("peak_additional_bytes", r.peak_additional_bytes)
+    w.field_u64("destination_free_bytes", r.destination_free_bytes)
+    w.field_bool("fits_estimate", r.fits_estimate)
+    w.field_bool("fits_full_copy", r.fits_full_copy)
+    write_nullable_u64(mut w, "device_free_bytes", r.device_free_bytes)
+    write_nullable_bool(mut w, "device_fits_payload", r.device_fits_payload)
+    w.key("opaque_archives")
+    w.begin_array()
+    for a in r.opaque_archives {
+        w.begin_object()
+        w.field_str("path", a.path)
+        w.field_u64("bytes", a.bytes)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("hevc_candidate_bytes", r.hevc_candidate_bytes)
+    w.key("memory")
+    w.begin_object()
+    w.field_u64("pe_virtual_image_bytes", r.memory.pe_virtual_image_bytes)
+    w.field_u64("loose_dds_bytes", r.memory.loose_dds_bytes)
+    w.field_u64("estimated_build_media_buffers_bytes", r.memory.estimated_build_media_buffers_bytes)
+    w.end_object()
+    w.field_str("scope", r.scope)
+    w.end_object()
+}
+
+pub fn EstimateStorageReport.to_json(r: EstimateStorageReport) -> str {
+    encode_via(768) { mut w => write_estimate_storage(mut w, r) }
+}
+
+pub fn EstimateStorageReport.to_json_pretty(r: EstimateStorageReport) -> str {
+    pretty_from_compact(r.to_json())
+}
+
+pub fn decode_estimate_storage(n: std.json.DocNode, path: str) -> EstimateStorageReport fails { JsonError } {
+    expect_object(n, path)?
+    let aarr = req_field(n, "opaque_archives", path)?
+    let ap = sub_path(path, "opaque_archives")
+    expect_array(aarr, ap)?
+    let opaque_archives: Vec<OpaqueArchiveEntry> = Vec.with_capacity(aarr.len())
+    let it = aarr.elems()
+    let i: u64 = 0
+    loop {
+        let .Some(el) = it.next(aarr) else { break }
+        let ip = idx_path(ap, i)
+        expect_object(el, ip)?
+        opaque_archives.push(OpaqueArchiveEntry {
+            path: req_str(el, "path", ip)?,
+            bytes: req_u64(el, "bytes", ip)?,
+        })
+        i += 1
+    }
+    let mn = req_field(n, "memory", path)?
+    let mp = sub_path(path, "memory")
+    expect_object(mn, mp)?
+    let memory = StorageMemoryEstimate {
+        pe_virtual_image_bytes: req_u64(mn, "pe_virtual_image_bytes", mp)?,
+        loose_dds_bytes: req_u64(mn, "loose_dds_bytes", mp)?,
+        estimated_build_media_buffers_bytes: req_u64(mn, "estimated_build_media_buffers_bytes", mp)?,
+    }
+    EstimateStorageReport {
+        profile: req_str(n, "profile", path)?,
+        source_bytes: req_u64(n, "source_bytes", path)?,
+        raw_output_bytes: req_u64(n, "raw_output_bytes", path)?,
+        optimized_output_bytes: req_u64(n, "optimized_output_bytes", path)?,
+        same_filesystem: req_bool(n, "same_filesystem", path)?,
+        apfs_clone_expected: req_bool(n, "apfs_clone_expected", path)?,
+        estimated_stage_delta_bytes: req_u64(n, "estimated_stage_delta_bytes", path)?,
+        temporary_overhead_bytes: req_u64(n, "temporary_overhead_bytes", path)?,
+        peak_additional_bytes: req_u64(n, "peak_additional_bytes", path)?,
+        destination_free_bytes: req_u64(n, "destination_free_bytes", path)?,
+        fits_estimate: req_bool(n, "fits_estimate", path)?,
+        fits_full_copy: req_bool(n, "fits_full_copy", path)?,
+        device_free_bytes: req_nullable_u64(n, "device_free_bytes", path)?,
+        device_fits_payload: req_nullable_bool(n, "device_fits_payload", path)?,
+        opaque_archives,
+        hevc_candidate_bytes: req_u64(n, "hevc_candidate_bytes", path)?,
+        memory,
+        scope: req_str(n, "scope", path)?,
+    }
+}
+
+pub fn parse_estimate_storage(json: str) -> EstimateStorageReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_estimate_storage(doc.root(), "$")?
+}
+
+pub fn parse_estimate_storage_envelope(json: str) -> TypedEnvelope<EstimateStorageReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_estimate_storage(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 11. `ios-devices.json`
+// ---------------------------------------------------------------------------
+
+/// One CoreDevice entry reported by `ios-devices --json`.
+///
+/// `gpu_family` is omitted in the baseline `ios-devices.json` fixture and injected
+/// (as string or `null`) by the CLI command, so it uses `OptionalField<str>`.
+@derive(Eq, Show)
+pub struct IosDeviceInfo {
+    pub identifier: str
+    pub udid: str
+    pub name: str
+    pub model: str
+    pub product_type: str
+    pub platform: str
+    pub fidelity: str
+    pub state: str
+    pub tunnel: str
+    pub transport: str
+    pub pairing: str
+    pub developer_mode: str
+    pub os_version: str
+    pub free_bytes: Option<u64>
+    pub gpu_family: OptionalField<str> = .Absent
+}
+
+/// Payload for `ios-devices --json` (`ios-devices.json`).
+@derive(Eq, Show)
+pub struct IosDevicesReport {
+    pub devices: Vec<IosDeviceInfo>
+}
+
+pub fn write_ios_devices(mut w: std.json.Writer, r: IosDevicesReport) {
+    w.begin_object()
+    w.key("devices")
+    w.begin_array()
+    for d in r.devices {
+        w.begin_object()
+        w.field_str("identifier", d.identifier)
+        w.field_str("udid", d.udid)
+        w.field_str("name", d.name)
+        w.field_str("model", d.model)
+        w.field_str("product_type", d.product_type)
+        w.field_str("platform", d.platform)
+        w.field_str("fidelity", d.fidelity)
+        w.field_str("state", d.state)
+        w.field_str("tunnel", d.tunnel)
+        w.field_str("transport", d.transport)
+        w.field_str("pairing", d.pairing)
+        w.field_str("developer_mode", d.developer_mode)
+        w.field_str("os_version", d.os_version)
+        write_nullable_u64(mut w, "free_bytes", d.free_bytes)
+        write_opt_field_str(mut w, "gpu_family", d.gpu_family)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn IosDevicesReport.to_json(r: IosDevicesReport) -> str {
+    encode_via(512) { mut w => write_ios_devices(mut w, r) }
+}
+
+pub fn IosDevicesReport.to_json_pretty(r: IosDevicesReport) -> str {
+    pretty_from_compact(r.to_json())
+}
+
+pub fn decode_ios_devices(n: std.json.DocNode, path: str) -> IosDevicesReport fails { JsonError } {
+    expect_object(n, path)?
+    let arr = req_field(n, "devices", path)?
+    let ap = sub_path(path, "devices")
+    expect_array(arr, ap)?
+    let devices: Vec<IosDeviceInfo> = Vec.with_capacity(arr.len())
+    let it = arr.elems()
+    let i: u64 = 0
+    loop {
+        let .Some(el) = it.next(arr) else { break }
+        let dp = idx_path(ap, i)
+        expect_object(el, dp)?
+        devices.push(IosDeviceInfo {
+            identifier: req_str(el, "identifier", dp)?,
+            udid: req_str(el, "udid", dp)?,
+            name: req_str(el, "name", dp)?,
+            model: req_str(el, "model", dp)?,
+            product_type: req_str(el, "product_type", dp)?,
+            platform: req_str(el, "platform", dp)?,
+            fidelity: req_str(el, "fidelity", dp)?,
+            state: req_str(el, "state", dp)?,
+            tunnel: req_str(el, "tunnel", dp)?,
+            transport: req_str(el, "transport", dp)?,
+            pairing: req_str(el, "pairing", dp)?,
+            developer_mode: req_str(el, "developer_mode", dp)?,
+            os_version: req_str(el, "os_version", dp)?,
+            free_bytes: req_nullable_u64(el, "free_bytes", dp)?,
+            gpu_family: opt_field_str(el, "gpu_family", dp)?,
+        })
+        i += 1
+    }
+    IosDevicesReport { devices }
+}
+
+pub fn parse_ios_devices(json: str) -> IosDevicesReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_ios_devices(doc.root(), "$")?
+}
+
+pub fn parse_ios_devices_envelope(json: str) -> TypedEnvelope<IosDevicesReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_ios_devices(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 12. `ios-identities.json`
+// ---------------------------------------------------------------------------
+
+/// One codesigning identity reported by `ios-identities --json`.
+///
+/// `profile_expirations` is omitted in the `ios-identities.json` fixture and
+/// optional in `Schema.swift`, so it uses `OptionalField<Vec<str>>`.
+@derive(Eq, Show)
+pub struct IosSigningIdentity {
+    pub name: str
+    pub sha1: str
+    pub team_ids: Vec<str>
+    pub profile_expirations: OptionalField<Vec<str>> = .Absent
+}
+
+/// Payload for `ios-identities --json` (`ios-identities.json`).
+@derive(Eq, Show)
+pub struct IosIdentitiesReport {
+    pub identities: Vec<IosSigningIdentity>
+}
+
+pub fn write_ios_identities(mut w: std.json.Writer, r: IosIdentitiesReport) {
+    w.begin_object()
+    w.key("identities")
+    w.begin_array()
+    for id in r.identities {
+        w.begin_object()
+        w.field_str("name", id.name)
+        w.field_str("sha1", id.sha1)
+        write_str_array(mut w, "team_ids", id.team_ids)
+        write_opt_field_str_array(mut w, "profile_expirations", id.profile_expirations)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn IosIdentitiesReport.to_json(r: IosIdentitiesReport) -> str {
+    encode_via(256) { mut w => write_ios_identities(mut w, r) }
+}
+
+pub fn IosIdentitiesReport.to_json_pretty(r: IosIdentitiesReport) -> str {
+    pretty_from_compact(r.to_json())
+}
+
+pub fn decode_ios_identities(n: std.json.DocNode, path: str) -> IosIdentitiesReport fails { JsonError } {
+    expect_object(n, path)?
+    let arr = req_field(n, "identities", path)?
+    let ap = sub_path(path, "identities")
+    expect_array(arr, ap)?
+    let identities: Vec<IosSigningIdentity> = Vec.with_capacity(arr.len())
+    let it = arr.elems()
+    let i: u64 = 0
+    loop {
+        let .Some(el) = it.next(arr) else { break }
+        let ip = idx_path(ap, i)
+        expect_object(el, ip)?
+        identities.push(IosSigningIdentity {
+            name: req_str(el, "name", ip)?,
+            sha1: req_str(el, "sha1", ip)?,
+            team_ids: req_str_vec(el, "team_ids", ip)?,
+            profile_expirations: opt_field_str_vec(el, "profile_expirations", ip)?,
+        })
+        i += 1
+    }
+    IosIdentitiesReport { identities }
+}
+
+pub fn parse_ios_identities(json: str) -> IosIdentitiesReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_ios_identities(doc.root(), "$")?
+}
+
+pub fn parse_ios_identities_envelope(json: str) -> TypedEnvelope<IosIdentitiesReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_ios_identities(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 13. `sdk-info.json`
+// ---------------------------------------------------------------------------
+
+/// Payload for `sdk-info --json` (`sdk-info.json`).
+///
+/// In `"sdk"` mode `files` is present and `metal_toolchain_id` is omitted;
+/// in `"workspace"` mode `files` is omitted and `metal_toolchain_id` is present (possibly `null`).
+@derive(Eq, Show)
+pub struct SdkInfoReport {
+    pub mode: str
+    pub path: str
+    pub verified: bool
+    pub sdk_version: str
+    pub git_commit: Option<str>
+    pub shader_namespace: Option<str>
+    pub native_compiler_id: str
+    pub targets: Vec<str>
+    pub files: OptionalField<u64> = .Absent
+    pub metal_toolchain_id: OptionalField<str> = .Absent
+}
+
+pub fn write_sdk_info(mut w: std.json.Writer, r: SdkInfoReport) {
+    w.begin_object()
+    w.field_str("mode", r.mode)
+    w.field_str("path", r.path)
+    w.field_bool("verified", r.verified)
+    w.field_str("sdk_version", r.sdk_version)
+    write_nullable_str(mut w, "git_commit", r.git_commit)
+    write_nullable_str(mut w, "shader_namespace", r.shader_namespace)
+    w.field_str("native_compiler_id", r.native_compiler_id)
+    write_str_array(mut w, "targets", r.targets)
+    write_opt_field_u64(mut w, "files", r.files)
+    write_opt_field_str(mut w, "metal_toolchain_id", r.metal_toolchain_id)
+    w.end_object()
+}
+
+pub fn SdkInfoReport.to_json(r: SdkInfoReport) -> str {
+    encode_via(384) { mut w => write_sdk_info(mut w, r) }
+}
+
+pub fn SdkInfoReport.to_json_pretty(r: SdkInfoReport) -> str {
+    pretty_from_compact(r.to_json())
+}
+
+pub fn decode_sdk_info(n: std.json.DocNode, path: str) -> SdkInfoReport fails { JsonError } {
+    expect_object(n, path)?
+    SdkInfoReport {
+        mode: req_str(n, "mode", path)?,
+        path: req_str(n, "path", path)?,
+        verified: req_bool(n, "verified", path)?,
+        sdk_version: req_str(n, "sdk_version", path)?,
+        git_commit: req_nullable_str(n, "git_commit", path)?,
+        shader_namespace: req_nullable_str(n, "shader_namespace", path)?,
+        native_compiler_id: req_str(n, "native_compiler_id", path)?,
+        targets: req_str_vec(n, "targets", path)?,
+        files: opt_field_u64(n, "files", path)?,
+        metal_toolchain_id: opt_field_str(n, "metal_toolchain_id", path)?,
+    }
+}
+
+pub fn parse_sdk_info(json: str) -> SdkInfoReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_sdk_info(doc.root(), "$")?
+}
+
+pub fn parse_sdk_info_envelope(json: str) -> TypedEnvelope<SdkInfoReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_sdk_info(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 14. `setup-check.json`
+// ---------------------------------------------------------------------------
+
+/// Probe status for one local host prerequisite.
+@derive(Copy, Eq, Hash, Show)
+pub enum PrerequisiteStatus {
+    Ok
+    Missing
+    Incompatible
+}
+
+pub fn PrerequisiteStatus.as_str(s: PrerequisiteStatus) -> str {
+    match s {
+        .Ok => "ok"
+        .Missing => "missing"
+        .Incompatible => "incompatible"
+    }
+}
+
+pub fn PrerequisiteStatus.parse(s: str) -> Option<PrerequisiteStatus> {
+    match s {
+        "ok" => .Some(.Ok)
+        "missing" => .Some(.Missing)
+        "incompatible" => .Some(.Incompatible)
+        _ => .None
+    }
+}
+
+/// One prerequisite row reported by `setup-check --json`.
+@derive(Eq, Show)
+pub struct SetupPrerequisite {
+    pub id: str
+    pub name: str
+    pub required_for: Vec<str>
+    pub path: Option<str>
+    pub status: PrerequisiteStatus
+    pub version: Option<str>
+    pub detail: str
+    pub remediation: str
+    pub optional: OptionalField<bool> = .Absent
+    pub targets: OptionalField<Vec<str>> = .Absent
+    pub verified: OptionalField<bool> = .Absent
+    pub devicectl: OptionalField<str> = .Absent
+    pub iphoneos: OptionalField<str> = .Absent
+    pub macosx: OptionalField<str> = .Absent
+    pub usb_device_ready: OptionalField<bool> = .Absent
+    pub has_sample_mask: OptionalField<bool> = .Absent
+}
+
+/// Payload for `setup-check --json` (`setup-check.json`).
+@derive(Eq, Show)
+pub struct SetupCheckReport {
+    pub prerequisites: Vec<SetupPrerequisite>
+    pub can_build_macos_sealed: bool
+    pub can_build_macos_unsealed: bool
+    pub can_build_ios_sealed: bool
+    pub can_deploy_ios_usb: bool
+    pub requires_rust: bool
+    pub requires_python: bool
+}
+
+pub fn write_setup_check(mut w: std.json.Writer, r: SetupCheckReport) {
+    w.begin_object()
+    w.key("prerequisites")
+    w.begin_array()
+    for p in r.prerequisites {
+        w.begin_object()
+        w.field_str("id", p.id)
+        w.field_str("name", p.name)
+        write_str_array(mut w, "required_for", p.required_for)
+        write_nullable_str(mut w, "path", p.path)
+        w.field_str("status", p.status.as_str())
+        write_nullable_str(mut w, "version", p.version)
+        w.field_str("detail", p.detail)
+        w.field_str("remediation", p.remediation)
+        write_opt_field_bool(mut w, "optional", p.optional)
+        write_opt_field_str_array(mut w, "targets", p.targets)
+        write_opt_field_bool(mut w, "verified", p.verified)
+        write_opt_field_str(mut w, "devicectl", p.devicectl)
+        write_opt_field_str(mut w, "iphoneos", p.iphoneos)
+        write_opt_field_str(mut w, "macosx", p.macosx)
+        write_opt_field_bool(mut w, "usb_device_ready", p.usb_device_ready)
+        write_opt_field_bool(mut w, "has_sample_mask", p.has_sample_mask)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("can_build_macos_sealed", r.can_build_macos_sealed)
+    w.field_bool("can_build_macos_unsealed", r.can_build_macos_unsealed)
+    w.field_bool("can_build_ios_sealed", r.can_build_ios_sealed)
+    w.field_bool("can_deploy_ios_usb", r.can_deploy_ios_usb)
+    w.field_bool("requires_rust", r.requires_rust)
+    w.field_bool("requires_python", r.requires_python)
+    w.end_object()
+}
+
+pub fn SetupCheckReport.to_json(r: SetupCheckReport) -> str {
+    encode_via(2048) { mut w => write_setup_check(mut w, r) }
+}
+
+pub fn SetupCheckReport.to_json_pretty(r: SetupCheckReport) -> str {
+    pretty_from_compact(r.to_json())
+}
+
+pub fn decode_setup_check(n: std.json.DocNode, path: str) -> SetupCheckReport fails { JsonError } {
+    expect_object(n, path)?
+    let arr = req_field(n, "prerequisites", path)?
+    let ap = sub_path(path, "prerequisites")
+    expect_array(arr, ap)?
+    let prerequisites: Vec<SetupPrerequisite> = Vec.with_capacity(arr.len())
+    let it = arr.elems()
+    let i: u64 = 0
+    loop {
+        let .Some(el) = it.next(arr) else { break }
+        let pp = idx_path(ap, i)
+        expect_object(el, pp)?
+        let st_s = req_str(el, "status", pp)?
+        let .Some(status) = PrerequisiteStatus.parse(st_s) else {
+            fail json_field_err(
+                .InvalidValue,
+                sub_path(pp, "status"),
+                "invalid prerequisite status '$st_s'",
+            )
+        }
+        prerequisites.push(SetupPrerequisite {
+            id: req_str(el, "id", pp)?,
+            name: req_str(el, "name", pp)?,
+            required_for: req_str_vec(el, "required_for", pp)?,
+            path: req_nullable_str(el, "path", pp)?,
+            status,
+            version: req_nullable_str(el, "version", pp)?,
+            detail: req_str(el, "detail", pp)?,
+            remediation: req_str(el, "remediation", pp)?,
+            optional: opt_field_bool(el, "optional", pp)?,
+            targets: opt_field_str_vec(el, "targets", pp)?,
+            verified: opt_field_bool(el, "verified", pp)?,
+            devicectl: opt_field_str(el, "devicectl", pp)?,
+            iphoneos: opt_field_str(el, "iphoneos", pp)?,
+            macosx: opt_field_str(el, "macosx", pp)?,
+            usb_device_ready: opt_field_bool(el, "usb_device_ready", pp)?,
+            has_sample_mask: opt_field_bool(el, "has_sample_mask", pp)?,
+        })
+        i += 1
+    }
+    SetupCheckReport {
+        prerequisites,
+        can_build_macos_sealed: req_bool(n, "can_build_macos_sealed", path)?,
+        can_build_macos_unsealed: req_bool(n, "can_build_macos_unsealed", path)?,
+        can_build_ios_sealed: req_bool(n, "can_build_ios_sealed", path)?,
+        can_deploy_ios_usb: req_bool(n, "can_deploy_ios_usb", path)?,
+        requires_rust: req_bool(n, "requires_rust", path)?,
+        requires_python: req_bool(n, "requires_python", path)?,
+    }
+}
+
+pub fn parse_setup_check(json: str) -> SetupCheckReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_setup_check(doc.root(), "$")?
+}
+
+pub fn parse_setup_check_envelope(json: str) -> TypedEnvelope<SetupCheckReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_setup_check(n, p) }?
+}
+
+// ---------------------------------------------------------------------------
+// 15. `shader-capture-inspect.json`
+// ---------------------------------------------------------------------------
+
+/// Discovered capture manifest directories.
+@derive(Eq, Show)
+pub struct CaptureSources {
+    pub shaders: Vec<str>
+    pub pipelines: Vec<str>
+}
+
+/// Aggregated incompatibility issue inside `shader-capture-inspect`.
+@derive(Eq, Show)
+pub struct CaptureIssue {
+    pub count: u64
+    pub sample_hashes: Vec<str>
+}
+
+/// Payload for `shader-capture-inspect --json` (`shader-capture-inspect.json`).
+@derive(Show)
+pub struct ShaderCaptureInspectReport {
+    pub standalone_requests: u64
+    pub standalone_by_kind: Map<str, u64>
+    pub pso_recipes: u64
+    pub recipes_by_variant: Map<str, u64>
+    pub ios_supported: u64
+    pub ios_unsupported: u64
+    pub missing_blobs: u64
+    pub corrupt_blobs: u64
+    pub corrupt_records: u64
+    pub gpu_families: Vec<str>
+    pub os_targets: Vec<str>
+    pub issues: Map<str, CaptureIssue>
+    pub sources: CaptureSources
+}
+
+pub fn write_shader_capture_inspect(mut w: std.json.Writer, r: ShaderCaptureInspectReport) {
+    w.begin_object()
+    w.field_u64("standalone_requests", r.standalone_requests)
+    write_u64_map(mut w, "standalone_by_kind", r.standalone_by_kind)
+    w.field_u64("pso_recipes", r.pso_recipes)
+    write_u64_map(mut w, "recipes_by_variant", r.recipes_by_variant)
+    w.field_u64("ios_supported", r.ios_supported)
+    w.field_u64("ios_unsupported", r.ios_unsupported)
+    w.field_u64("missing_blobs", r.missing_blobs)
+    w.field_u64("corrupt_blobs", r.corrupt_blobs)
+    w.field_u64("corrupt_records", r.corrupt_records)
+    write_str_array(mut w, "gpu_families", r.gpu_families)
+    write_str_array(mut w, "os_targets", r.os_targets)
+    let issue_keys = port_manifest.sorted_map_keys(r.issues)
+    w.key("issues")
+    w.begin_object()
+    for k in issue_keys {
+        if r.issues.get_view(k) is .Some(iss) {
+            w.key(k)
+            w.begin_object()
+            w.field_u64("count", iss.count)
+            write_str_array(mut w, "sample_hashes", iss.sample_hashes)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.key("sources")
+    w.begin_object()
+    write_str_array(mut w, "shaders", r.sources.shaders)
+    write_str_array(mut w, "pipelines", r.sources.pipelines)
+    w.end_object()
+    w.end_object()
+}
+
+pub fn ShaderCaptureInspectReport.to_json(r: ShaderCaptureInspectReport) -> str {
+    encode_via(512) { mut w => write_shader_capture_inspect(mut w, r) }
+}
+
+pub fn ShaderCaptureInspectReport.to_json_pretty(r: ShaderCaptureInspectReport) -> str {
+    pretty_from_compact(r.to_json())
+}
+
+pub fn decode_shader_capture_inspect(
+    n: std.json.DocNode,
+    path: str,
+) -> ShaderCaptureInspectReport fails { JsonError } {
+    expect_object(n, path)?
+    let issues_node = req_field(n, "issues", path)?
+    let ip = sub_path(path, "issues")
+    expect_object(issues_node, ip)?
+    let issues: Map<str, CaptureIssue> = Map.with_capacity(issues_node.len())
+    let it = issues_node.fields()
+    loop {
+        let .Some(f) = it.next(issues_node) else { break }
+        let k = f.key_str()
+        let kp = sub_path(ip, k)
+        expect_object(f.value, kp)?
+        let iss = CaptureIssue {
+            count: req_u64(f.value, "count", kp)?,
+            sample_hashes: req_str_vec(f.value, "sample_hashes", kp)?,
+        }
+        issues.insert(move k, move iss)
+    }
+    let src_node = req_field(n, "sources", path)?
+    let sp = sub_path(path, "sources")
+    expect_object(src_node, sp)?
+    let sources = CaptureSources {
+        shaders: req_str_vec(src_node, "shaders", sp)?,
+        pipelines: req_str_vec(src_node, "pipelines", sp)?,
+    }
+    ShaderCaptureInspectReport {
+        standalone_requests: req_u64(n, "standalone_requests", path)?,
+        standalone_by_kind: node_u64_map(req_field(n, "standalone_by_kind", path)?, sub_path(path, "standalone_by_kind"))?,
+        pso_recipes: req_u64(n, "pso_recipes", path)?,
+        recipes_by_variant: node_u64_map(req_field(n, "recipes_by_variant", path)?, sub_path(path, "recipes_by_variant"))?,
+        ios_supported: req_u64(n, "ios_supported", path)?,
+        ios_unsupported: req_u64(n, "ios_unsupported", path)?,
+        missing_blobs: req_u64(n, "missing_blobs", path)?,
+        corrupt_blobs: req_u64(n, "corrupt_blobs", path)?,
+        corrupt_records: req_u64(n, "corrupt_records", path)?,
+        gpu_families: req_str_vec(n, "gpu_families", path)?,
+        os_targets: req_str_vec(n, "os_targets", path)?,
+        issues,
+        sources,
+    }
+}
+
+pub fn parse_shader_capture_inspect(json: str) -> ShaderCaptureInspectReport fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_shader_capture_inspect(doc.root(), "$")?
+}
+
+pub fn parse_shader_capture_inspect_envelope(
+    json: str,
+) -> TypedEnvelope<ShaderCaptureInspectReport> fails { JsonError } {
+    parse_typed_envelope(json) { n, p => try decode_shader_capture_inspect(n, p) }?
+}

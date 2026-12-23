@@ -1,0 +1,1918 @@
+/// Structured JSON payload DTOs and builders mirroring
+/// `crates/port-factory/src/json_output.rs`.
+///
+/// Types already ported to Blood (`factory_catalogs.{ops_db, win32_db,
+/// game_profiles, compatibility}`, `port_manifest.GameManifest`, and
+/// `shader_types`) are wired directly. Unported `port-factory` modules use
+/// clean, decoupled `*Dto` structs matching the exact JSON wire payload.
+namespace factory_json
+
+priv fn pct_f64(num: u64, den: u64, zero_val: f64) -> f64 {
+    if den == 0 {
+        zero_val
+    } else {
+        (num.to_f64() * 100.0) / den.to_f64()
+    }
+}
+
+priv fn skipped_array(skipped: [(str, str)]) -> JsonValue {
+    let items: Vec<JsonValue> = Vec.with_capacity(skipped.len())
+    for pair in skipped {
+        let o = JsonObj.with_capacity(2)
+        o.str("path", pair.0)
+        o.str("reason", pair.1)
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+priv fn sorted_count_entries(m: Map<str, u64>) -> Vec<(str, u64)> {
+    let keys = port_manifest.sorted_map_keys(m)
+    let out: Vec<(str, u64)> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if m.get_cloned(k) is .Some(v) {
+            out.push((k.clone(), v))
+        }
+    }
+    out.sort_by { a, b =>
+        if a.1 > b.1 {
+            .Less
+        } else if a.1 < b.1 {
+            .Greater
+        } else {
+            std.text.cmp(a.0, b.0)
+        }
+    }
+    out
+}
+
+priv fn str_map_of_vecs_json(m: Map<str, Vec<str>>) -> JsonValue {
+    let keys = port_manifest.sorted_map_keys(m)
+    let entries: Vec<JsonMember> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if m.get_view(k) is .Some(vs) {
+            let items: Vec<JsonValue> = Vec.with_capacity(vs.len())
+            for i in 0u64..vs.len() {
+                items.push(.Str { value: vs[i].clone() })
+            }
+            entries.push(JsonMember { key: k.clone(), value: .Array { items } })
+        }
+    }
+    .Object { entries }
+}
+
+// ---------------------------------------------------------------------------
+// 1. PE scan (`scan`, `port-runner --ops-report`)
+// ---------------------------------------------------------------------------
+
+/// Decoupled DTO mirroring `scanner::BinaryProfile`.
+@derive(Show)
+pub struct BinaryProfileDto {
+    pub binary_name: str
+    pub is_dll: bool
+    pub image_base: u64
+    pub size_of_image: u32
+    pub functions_count: u64
+    pub exports_count: u64
+    pub total_instructions: u64
+    pub total_code_bytes: u64
+    pub jit_arm64_instructions: u64
+    pub trap_boundary_instructions: u64
+    pub unmapped_instructions: u64
+    pub imported_dlls: Map<str, u64>
+    pub by_category: Map<factory_catalogs.ops_db.OpCategory, u64>
+    pub by_mnemonic: Map<str, u64>
+    pub unmapped_mnemonics: Map<str, u64>
+}
+
+/// JIT ARM64 coverage percentage excluding trap-boundary instructions (`100.0` if none active).
+pub fn BinaryProfileDto.jit_coverage_pct(prof: BinaryProfileDto) -> f64 {
+    let active = sat_sub_u64(prof.total_instructions, prof.trap_boundary_instructions)
+    pct_f64(prof.jit_arm64_instructions, active, 100.0)
+}
+
+/// Structured JSON for a single scanned PE binary.
+pub fn binary_profile_json(prof: BinaryProfileDto, top_n: u64) -> JsonValue {
+    let top_mnemonics = sorted_count_entries(prof.by_mnemonic)
+    let unmapped_list = sorted_count_entries(prof.unmapped_mnemonics)
+
+    let dll_keys = port_manifest.sorted_map_keys(prof.imported_dlls)
+    let dll_items: Vec<JsonValue> = Vec.with_capacity(dll_keys.len())
+    for dll in dll_keys {
+        if prof.imported_dlls.get_cloned(dll) is .Some(cnt) {
+            let d = JsonObj.with_capacity(2)
+            d.str("dll", dll)
+            d.u64("import_count", cnt)
+            dll_items.push(d.build())
+        }
+    }
+
+    let cat_pairs: Vec<(str, u64)> = []
+    let cat_keys = prof.by_category.keys_view()
+    for i in 0u64..cat_keys.len() {
+        let cat = cat_keys[i]
+        if prof.by_category.get_cloned(cat) is .Some(cnt) {
+            cat_pairs.push((cat.as_str(), cnt))
+        }
+    }
+    cat_pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let cat_entries: Vec<JsonMember> = Vec.with_capacity(cat_pairs.len())
+    for p in cat_pairs {
+        cat_entries.push(JsonMember { key: p.0.clone(), value: .UInt { value: p.1 } })
+    }
+
+    let limit = if top_n < top_mnemonics.len() { top_n } else { top_mnemonics.len() }
+    let top_items: Vec<JsonValue> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        let m = JsonObj.with_capacity(2)
+        m.str("mnemonic", top_mnemonics[i].0)
+        m.u64("count", top_mnemonics[i].1)
+        top_items.push(m.build())
+    }
+
+    let unm_items: Vec<JsonValue> = Vec.with_capacity(unmapped_list.len())
+    for p in unmapped_list {
+        let m = JsonObj.with_capacity(2)
+        m.str("mnemonic", p.0)
+        m.u64("count", p.1)
+        unm_items.push(m.build())
+    }
+
+    let o = JsonObj.with_capacity(16)
+    o.str("binary_name", prof.binary_name)
+    o.bool("is_dll", prof.is_dll)
+    o.str("image_base", fmt_hex_prefixed(prof.image_base, 16))
+    o.u64("size_of_image", prof.size_of_image.to_u64())
+    o.u64("functions_count", prof.functions_count)
+    o.u64("exports_count", prof.exports_count)
+    o.u64("total_instructions", prof.total_instructions)
+    o.u64("total_code_bytes", prof.total_code_bytes)
+    o.u64("jit_arm64_instructions", prof.jit_arm64_instructions)
+    o.u64("trap_boundary_instructions", prof.trap_boundary_instructions)
+    o.u64("unmapped_instructions", prof.unmapped_instructions)
+    o.f64("jit_coverage_pct", prof.jit_coverage_pct())
+    o.val("imported_dlls", .Array { items: dll_items })
+    o.val("by_category", .Object { entries: cat_entries })
+    o.val("top_mnemonics", .Array { items: top_items })
+    o.val("unmapped_mnemonics", .Array { items: unm_items })
+    o.build()
+}
+
+/// Structured JSON payload for `port-factory scan --json`.
+pub fn scan_data_json(
+    profiles: [BinaryProfileDto],
+    skipped: [(str, str)],
+    recorded_tsv: Option<str>,
+    top_n: u64,
+) -> JsonValue {
+    let total_instructions: u64 = 0
+    let total_jit: u64 = 0
+    let total_trap: u64 = 0
+    let total_unmapped: u64 = 0
+    let bins: Vec<JsonValue> = Vec.with_capacity(profiles.len())
+    for p in profiles {
+        total_instructions = sat_add_u64(total_instructions, p.total_instructions)
+        total_jit = sat_add_u64(total_jit, p.jit_arm64_instructions)
+        total_trap = sat_add_u64(total_trap, p.trap_boundary_instructions)
+        total_unmapped = sat_add_u64(total_unmapped, p.unmapped_instructions)
+        bins.push(binary_profile_json(p, top_n))
+    }
+    let active = sat_sub_u64(total_instructions, total_trap)
+    let o = JsonObj.with_capacity(8)
+    o.u64("binaries_scanned", profiles.len())
+    o.u64("total_instructions", total_instructions)
+    o.u64("jit_arm64_instructions", total_jit)
+    o.u64("unmapped_instructions", total_unmapped)
+    o.f64("aggregate_jit_coverage_pct", pct_f64(total_jit, active, 100.0))
+    o.opt_str("recorded_tsv", recorded_tsv)
+    o.val("binaries", .Array { items: bins })
+    o.val("skipped", skipped_array(skipped))
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Win32 import audit (`factory_catalogs.win32_db` wired directly)
+// ---------------------------------------------------------------------------
+
+priv fn non_real_import_json(imp: factory_catalogs.win32_db.NonRealImport) -> JsonValue {
+    let o = JsonObj.with_capacity(4)
+    o.str("dll", imp.dll)
+    o.str("symbol", imp.symbol)
+    o.str("impl_kind", imp.impl_kind.as_str())
+    o.str("source_file", imp.source_file)
+    o.build()
+}
+
+priv fn impl_kind_breakdown_json(
+    real_cnt: u64,
+    sibling_cnt: u64,
+    partial_cnt: u64,
+    stub_cnt: u64,
+    failing_cnt: u64,
+    unresolved_cnt: u64,
+) -> JsonValue {
+    let o = JsonObj.with_capacity(6)
+    o.u64("real", real_cnt)
+    o.u64("sibling", sibling_cnt)
+    o.u64("partial", partial_cnt)
+    o.u64("stub", stub_cnt)
+    o.u64("failing", failing_cnt)
+    o.u64("unresolved", unresolved_cnt)
+    o.build()
+}
+
+/// Structured JSON for one binary's Win32 import audit (`win32-audit`).
+pub fn win32_audit_item_json(audit: factory_catalogs.win32_db.Win32ImportAudit) -> JsonValue {
+    let unresolved_by_dll: Map<str, Vec<str>> = Map.new()
+    for pair in audit.unresolved {
+        let dll = pair.0
+        let sym = pair.1
+        if unresolved_by_dll.get_cloned(dll) is .Some(syms) {
+            syms.push(sym.clone())
+            unresolved_by_dll.insert(dll.clone(), move syms)
+        } else {
+            unresolved_by_dll.insert(dll.clone(), [sym.clone()])
+        }
+    }
+    let real_cnt = audit.count_by_impl_kind(.Real)
+    let partial_cnt = audit.count_by_impl_kind(.Partial)
+    let stub_cnt = audit.count_by_impl_kind(.Stub)
+    let failing_cnt = audit.count_by_impl_kind(.Failing)
+
+    let cat_entries: Vec<JsonMember> = []
+    for cat in factory_catalogs.win32_db.ALL_CATEGORIES {
+        if audit.resolved_by_category.get_cloned(cat) is .Some(cnt) {
+            cat_entries.push(JsonMember { key: cat.as_str(), value: .UInt { value: cnt } })
+        }
+    }
+    let mw_items: Vec<JsonValue> = Vec.with_capacity(audit.detected_middleware.len())
+    for mw in audit.detected_middleware {
+        let mo = JsonObj.with_capacity(5)
+        mo.str("id", mw.family.id)
+        mo.str("display_name", mw.family.display_name)
+        mo.str("version", mw.version.version)
+        mo.str("default_mode", mw.family.default_mode.as_str())
+        mo.str_array("matched_dlls", mw.matched_dlls)
+        mw_items.push(mo.build())
+    }
+    let stub_items: Vec<JsonValue> = Vec.with_capacity(audit.stubbed_imports.len())
+    for imp in audit.stubbed_imports {
+        stub_items.push(non_real_import_json(imp))
+    }
+    let part_items: Vec<JsonValue> = Vec.with_capacity(audit.partial_imports.len())
+    for imp in audit.partial_imports {
+        part_items.push(non_real_import_json(imp))
+    }
+    let unres_items: Vec<JsonValue> = Vec.with_capacity(audit.unresolved.len())
+    for pair in audit.unresolved {
+        let uo = JsonObj.with_capacity(2)
+        uo.str("dll", pair.0)
+        uo.str("symbol", pair.1)
+        unres_items.push(uo.build())
+    }
+
+    let o = JsonObj.with_capacity(14)
+    o.str("binary_name", audit.binary_name)
+    o.u64("total_imports", audit.total_imports)
+    o.u64("resolved_imports", audit.resolved_win32)
+    o.u64("resolved_sibling", audit.resolved_sibling)
+    o.u64("unresolved_count", audit.unresolved.len())
+    o.f64("readiness_pct", audit.coverage_pct())
+    o.f64("real_readiness_pct", audit.real_coverage_pct())
+    o.val(
+        "resolved_by_impl_kind",
+        impl_kind_breakdown_json(real_cnt, audit.resolved_sibling, partial_cnt, stub_cnt, failing_cnt, audit.unresolved.len()),
+    )
+    o.val("resolved_by_category", .Object { entries: cat_entries })
+    o.val("detected_middleware", .Array { items: mw_items })
+    o.val("stubbed_imports", .Array { items: stub_items })
+    o.val("partial_imports", .Array { items: part_items })
+    o.val("unresolved", .Array { items: unres_items })
+    o.val("unresolved_by_dll", str_map_of_vecs_json(unresolved_by_dll))
+    o.build()
+}
+
+priv struct StubbedUniqueRow {
+    dll: str
+    symbol: str
+    impl_kind: factory_catalogs.win32_db.ImplKind
+    source_file: str
+    used_by: Vec<str>
+}
+
+/// Structured JSON payload for `port-factory win32-audit --json`.
+pub fn win32_audit_data_json(audits: [factory_catalogs.win32_db.Win32ImportAudit]) -> JsonValue {
+    let total_imports: u64 = 0
+    let total_resolved: u64 = 0
+    let total_real: u64 = 0
+    let total_sibling: u64 = 0
+    let total_partial: u64 = 0
+    let total_stub: u64 = 0
+    let total_failing: u64 = 0
+    let total_unresolved: u64 = 0
+    let stub_idx: Map<str, u64> = Map.new()
+    let stub_rows: Vec<StubbedUniqueRow> = []
+    let bin_items: Vec<JsonValue> = Vec.with_capacity(audits.len())
+
+    for a in audits {
+        total_imports = sat_add_u64(total_imports, a.total_imports)
+        total_resolved = sat_add_u64(total_resolved, a.resolved_win32)
+        total_real = sat_add_u64(total_real, a.count_by_impl_kind(.Real))
+        total_sibling = sat_add_u64(total_sibling, a.resolved_sibling)
+        total_partial = sat_add_u64(total_partial, a.count_by_impl_kind(.Partial))
+        total_stub = sat_add_u64(total_stub, a.count_by_impl_kind(.Stub))
+        total_failing = sat_add_u64(total_failing, a.count_by_impl_kind(.Failing))
+        total_unresolved = sat_add_u64(total_unresolved, a.unresolved.len())
+        for s in a.stubbed_imports {
+            let key = "${s.dll}\u{0}${s.symbol}"
+            match stub_idx.get_cloned(key) {
+                .Some(pos) => {
+                    if !stub_rows[pos].used_by.contains(a.binary_name) {
+                        stub_rows[pos].used_by.push(a.binary_name.clone())
+                    }
+                }
+                .None => {
+                    let pos = stub_rows.len()
+                    stub_idx.insert(move key, pos)
+                    stub_rows.push(StubbedUniqueRow {
+                        dll: s.dll.clone(),
+                        symbol: s.symbol.clone(),
+                        impl_kind: s.impl_kind,
+                        source_file: s.source_file.clone(),
+                        used_by: [a.binary_name.clone()],
+                    })
+                }
+            }
+        }
+        bin_items.push(win32_audit_item_json(a))
+    }
+
+    let order: Vec<u64> = Vec.with_capacity(stub_rows.len())
+    for i in 0u64..stub_rows.len() { order.push(i) }
+    order.sort_by { ia, ib =>
+        factory_catalogs.then_cmp(
+            std.text.cmp(stub_rows[ia].dll, stub_rows[ib].dll),
+            std.text.cmp(stub_rows[ia].symbol, stub_rows[ib].symbol),
+        )
+    }
+    let stub_items: Vec<JsonValue> = Vec.with_capacity(order.len())
+    for idx in order {
+        let r = stub_rows[idx]
+        let so = JsonObj.with_capacity(5)
+        so.str("dll", r.dll)
+        so.str("symbol", r.symbol)
+        so.str("impl_kind", r.impl_kind.as_str())
+        so.str("source_file", r.source_file)
+        so.str_array("used_by", r.used_by)
+        stub_items.push(so.build())
+    }
+
+    let o = JsonObj.with_capacity(10)
+    o.u64("binaries_audited", audits.len())
+    o.u64("total_imports", total_imports)
+    o.u64("resolved_imports", total_resolved)
+    o.u64("unresolved_imports", total_unresolved)
+    o.f64("aggregate_readiness_pct", pct_f64(total_resolved, total_imports, 0.0))
+    o.f64("aggregate_real_readiness_pct", pct_f64(sat_add_u64(total_real, total_sibling), total_imports, 0.0))
+    o.val(
+        "resolved_by_impl_kind",
+        impl_kind_breakdown_json(total_real, total_sibling, total_partial, total_stub, total_failing, total_unresolved),
+    )
+    o.u64("stubbed_imports_count", sat_add_u64(total_stub, total_failing))
+    o.val("stubbed_imports", .Array { items: stub_items })
+    o.val("binaries", .Array { items: bin_items })
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Anti-cheat / packer audit (`anticheat-audit`)
+// ---------------------------------------------------------------------------
+
+/// Verdict enum mirroring `anticheat::AntiCheatVerdict`.
+@derive(Copy, Eq, Hash, Show)
+pub enum AntiCheatVerdict {
+    CompatibleClean
+    CompatibleUserModeAc
+    CompatibleViaRuntimeUnpack
+    RequiresKernelDriverFallback
+}
+
+/// Canonical machine-readable slug for `AntiCheatVerdict`.
+pub fn anticheat_verdict_code(v: AntiCheatVerdict) -> str {
+    match v {
+        .CompatibleClean => "compatible_clean"
+        .CompatibleUserModeAc => "compatible_user_mode_ac"
+        .CompatibleViaRuntimeUnpack => "compatible_via_runtime_unpack"
+        .RequiresKernelDriverFallback => "requires_kernel_driver_fallback"
+    }
+}
+
+/// Human-readable description for `AntiCheatVerdict`.
+pub fn AntiCheatVerdict.as_str(v: AntiCheatVerdict) -> str {
+    match v {
+        .CompatibleClean => "COMPATIBLE (Clean Native PE)"
+        .CompatibleUserModeAc => "COMPATIBLE (User-Mode Anti-Cheat / Integrity / Syscall / VEH)"
+        .CompatibleViaRuntimeUnpack => "COMPATIBLE VIA RUNTIME JIT UNPACK (Packed / Self-Modifying Sections)"
+        .RequiresKernelDriverFallback => "REQUIRES USER-MODE FALLBACK (Imports Ring-0 Kernel Service APIs)"
+    }
+}
+
+/// One decoded Windows syscall number observation.
+@derive(Eq, Show)
+pub struct DecodedSsnDto {
+    pub ssn: u32
+    pub name: Option<str>
+    pub count: u64
+}
+
+/// Section entropy and permission metadata.
+@derive(Show)
+pub struct SectionSecurityDto {
+    pub name: str
+    pub virtual_size: u32
+    pub entropy: f64
+    pub is_exec: bool
+    pub is_write: bool
+}
+
+/// Decoupled DTO mirroring `anticheat::AntiCheatAuditReport`.
+@derive(Show)
+pub struct AntiCheatAuditDto {
+    pub binary_name: str
+    pub verdict: AntiCheatVerdict
+    pub direct_syscalls: u64
+    pub decoded_ssns: Vec<DecodedSsnDto>
+    pub ud2_count: u64
+    pub int3_count: u64
+    pub cpuid_count: u64
+    pub rdtsc_count: u64
+    pub xgetbv_count: u64
+    pub gs_teb_peb_reads: u64
+    pub kuser_shared_reads: u64
+    pub sections: Vec<SectionSecurityDto>
+    pub anti_debug_imports: Vec<str>
+    pub veh_seh_imports: Vec<str>
+    pub memory_unpack_imports: Vec<str>
+    pub kernel_driver_imports: Vec<str>
+}
+
+priv fn decoded_ssns_json(rows: [DecodedSsnDto]) -> JsonValue {
+    let items: Vec<JsonValue> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let o = JsonObj.with_capacity(3)
+        o.str("ssn", fmt_hex_prefixed(r.ssn.to_u64(), 4))
+        o.opt_str("name", r.name)
+        o.u64("count", r.count)
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+/// Structured JSON for one binary's anti-cheat / packer audit.
+pub fn anticheat_audit_item_json(rep: AntiCheatAuditDto) -> JsonValue {
+    let secs: Vec<JsonValue> = Vec.with_capacity(rep.sections.len())
+    for s in rep.sections {
+        let so = JsonObj.with_capacity(5)
+        so.str("name", s.name)
+        so.u64("virtual_size", s.virtual_size.to_u64())
+        so.f64("entropy", s.entropy)
+        so.bool("is_exec", s.is_exec)
+        so.bool("is_write", s.is_write)
+        secs.push(so.build())
+    }
+    let o = JsonObj.with_capacity(18)
+    o.str("binary_name", rep.binary_name)
+    o.str("verdict_code", anticheat_verdict_code(rep.verdict))
+    o.str("verdict", rep.verdict.as_str())
+    o.bool("compatible", rep.verdict != .RequiresKernelDriverFallback)
+    o.u64("direct_syscalls", rep.direct_syscalls)
+    o.val("decoded_ssns", decoded_ssns_json(rep.decoded_ssns))
+    o.u64("ud2_count", rep.ud2_count)
+    o.u64("int3_count", rep.int3_count)
+    o.u64("cpuid_count", rep.cpuid_count)
+    o.u64("rdtsc_count", rep.rdtsc_count)
+    o.u64("xgetbv_count", rep.xgetbv_count)
+    o.u64("gs_teb_peb_reads", rep.gs_teb_peb_reads)
+    o.u64("kuser_shared_reads", rep.kuser_shared_reads)
+    o.val("sections", .Array { items: secs })
+    o.str_array("anti_debug_imports", rep.anti_debug_imports)
+    o.str_array("veh_seh_imports", rep.veh_seh_imports)
+    o.str_array("memory_unpack_imports", rep.memory_unpack_imports)
+    o.str_array("kernel_driver_imports", rep.kernel_driver_imports)
+    o.build()
+}
+
+/// Structured JSON payload for `port-factory anticheat-audit --json`.
+pub fn anticheat_audit_data_json(reports: [AntiCheatAuditDto]) -> JsonValue {
+    let blocked: u64 = 0
+    let bins: Vec<JsonValue> = Vec.with_capacity(reports.len())
+    for r in reports {
+        if r.verdict == .RequiresKernelDriverFallback { blocked += 1 }
+        bins.push(anticheat_audit_item_json(r))
+    }
+    let o = JsonObj.with_capacity(3)
+    o.u64("binaries_audited", reports.len())
+    o.u64("kernel_driver_blockers", blocked)
+    o.val("binaries", .Array { items: bins })
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Static runtime-hazard audit (`runtime-audit`)
+// ---------------------------------------------------------------------------
+
+/// Decoupled DTO mirroring `diag_toolkit::RuntimeHazardReport`.
+@derive(Eq, Show)
+pub struct RuntimeHazardDto {
+    pub binary_name: str
+    pub is_dll: bool
+    pub total_instructions: u64
+    pub ldmxcsr_count: u64
+    pub stmxcsr_count: u64
+    pub ldmxcsr_sample_rvas: Vec<u32>
+    pub x87_ctrl_count: u64
+    pub x87_op_count: u64
+    pub avx_narrow_count: u64
+    pub approx_fp_count: u64
+    pub loop_branch_count: u64
+    pub lock_rmw_count: u64
+    pub rwx_sections: Vec<str>
+    pub notable_imports: Vec<str>
+}
+
+pub fn RuntimeHazardDto.has_mxcsr_control(r: RuntimeHazardDto) -> bool {
+    if r.ldmxcsr_count > 0 { return true }
+    for s in r.notable_imports {
+        if s.contains("_controlfp") || s.contains("_control87") || s.contains("_set_controlfp") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn RuntimeHazardDto.has_wait_on_address(r: RuntimeHazardDto) -> bool {
+    for s in r.notable_imports {
+        if s.contains("WaitOnAddress") || s.contains("WakeByAddress") {
+            return true
+        }
+    }
+    false
+}
+
+/// Structured JSON for one binary's static runtime-hazard audit.
+pub fn runtime_hazard_item_json(r: RuntimeHazardDto) -> JsonValue {
+    let rvas: Vec<str> = Vec.with_capacity(r.ldmxcsr_sample_rvas.len())
+    for rva in r.ldmxcsr_sample_rvas {
+        rvas.push(fmt_hex_prefixed(rva.to_u64(), 1))
+    }
+    let o = JsonObj.with_capacity(16)
+    o.str("binary_name", r.binary_name)
+    o.bool("is_dll", r.is_dll)
+    o.u64("total_instructions", r.total_instructions)
+    o.u64("ldmxcsr_count", r.ldmxcsr_count)
+    o.u64("stmxcsr_count", r.stmxcsr_count)
+    o.str_array("ldmxcsr_sample_rvas", rvas)
+    o.bool("has_mxcsr_control", r.has_mxcsr_control())
+    o.u64("x87_ctrl_count", r.x87_ctrl_count)
+    o.u64("x87_op_count", r.x87_op_count)
+    o.u64("avx_narrow_count", r.avx_narrow_count)
+    o.u64("approx_fp_count", r.approx_fp_count)
+    o.u64("loop_branch_count", r.loop_branch_count)
+    o.u64("lock_rmw_count", r.lock_rmw_count)
+    o.bool("has_wait_on_address", r.has_wait_on_address())
+    o.str_array("rwx_sections", r.rwx_sections)
+    o.str_array("notable_imports", r.notable_imports)
+    o.build()
+}
+
+/// Structured JSON payload for `port-factory runtime-audit --json`.
+pub fn runtime_audit_data_json(reports: [RuntimeHazardDto], skipped: [(str, str)]) -> JsonValue {
+    let total_ldmxcsr: u64 = 0
+    let total_x87: u64 = 0
+    let total_avx_narrow: u64 = 0
+    let total_approx_fp: u64 = 0
+    let total_lock_rmw: u64 = 0
+    let rwx_binaries: u64 = 0
+    let bins: Vec<JsonValue> = Vec.with_capacity(reports.len())
+    for r in reports {
+        total_ldmxcsr = sat_add_u64(total_ldmxcsr, r.ldmxcsr_count)
+        total_x87 = sat_add_u64(total_x87, r.x87_op_count)
+        total_avx_narrow = sat_add_u64(total_avx_narrow, r.avx_narrow_count)
+        total_approx_fp = sat_add_u64(total_approx_fp, r.approx_fp_count)
+        total_lock_rmw = sat_add_u64(total_lock_rmw, r.lock_rmw_count)
+        if !r.rwx_sections.is_empty() { rwx_binaries += 1 }
+        bins.push(runtime_hazard_item_json(r))
+    }
+    let o = JsonObj.with_capacity(9)
+    o.u64("binaries_audited", reports.len())
+    o.u64("total_ldmxcsr", total_ldmxcsr)
+    o.u64("total_x87_ops", total_x87)
+    o.u64("total_avx_narrow", total_avx_narrow)
+    o.u64("total_approx_fp", total_approx_fp)
+    o.u64("total_lock_rmw", total_lock_rmw)
+    o.u64("rwx_binaries", rwx_binaries)
+    o.val("binaries", .Array { items: bins })
+    o.val("skipped", skipped_array(skipped))
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 5. App & GPU capability audit (`app-audit`)
+// ---------------------------------------------------------------------------
+
+/// Decoupled DTO mirroring `gpu_shaders::AppCapabilityProfile`.
+@derive(Show)
+pub struct AppCapabilityDto {
+    pub binary_name: str
+    pub is_gui_subsystem: bool
+    pub is_console_subsystem: bool
+    pub console_pipe_ipc_apis: Vec<str>
+    pub desktop_ui_clipboard_dpi_apis: Vec<str>
+    pub fs_watcher_mmap_apis: Vec<str>
+    pub net_tls_crypto_apis: Vec<str>
+    pub gpu_apis_by_backend: Map<str, Vec<str>>
+    pub embedded_shaders_total: u64
+    pub embedded_shaders_dxil: u64
+    pub embedded_shaders_sm4_5: u64
+    pub embedded_shaders_spirv: u64
+    pub embedded_shaders_wave32: u64
+    pub embedded_shaders_wave64: u64
+    pub shader_profiles: Map<str, u64>
+}
+
+/// Structured JSON for one binary's app & GPU capability profile.
+pub fn app_capability_item_json(p: AppCapabilityDto) -> JsonValue {
+    let sp_keys = port_manifest.sorted_map_keys(p.shader_profiles)
+    let sp_entries: Vec<JsonMember> = Vec.with_capacity(sp_keys.len())
+    for k in sp_keys {
+        if p.shader_profiles.get_cloned(k) is .Some(v) {
+            sp_entries.push(JsonMember { key: k.clone(), value: .UInt { value: v } })
+        }
+    }
+    let o = JsonObj.with_capacity(15)
+    o.str("binary_name", p.binary_name)
+    o.bool("is_gui_subsystem", p.is_gui_subsystem)
+    o.bool("is_console_subsystem", p.is_console_subsystem)
+    o.str_array("console_pipe_ipc_apis", p.console_pipe_ipc_apis)
+    o.str_array("desktop_ui_clipboard_dpi_apis", p.desktop_ui_clipboard_dpi_apis)
+    o.str_array("fs_watcher_mmap_apis", p.fs_watcher_mmap_apis)
+    o.str_array("net_tls_crypto_apis", p.net_tls_crypto_apis)
+    o.val("gpu_apis_by_backend", str_map_of_vecs_json(p.gpu_apis_by_backend))
+    o.u64("embedded_shaders_total", p.embedded_shaders_total)
+    o.u64("embedded_shaders_dxil", p.embedded_shaders_dxil)
+    o.u64("embedded_shaders_sm4_5", p.embedded_shaders_sm4_5)
+    o.u64("embedded_shaders_spirv", p.embedded_shaders_spirv)
+    o.u64("embedded_shaders_wave32", p.embedded_shaders_wave32)
+    o.u64("embedded_shaders_wave64", p.embedded_shaders_wave64)
+    o.val("shader_profiles", .Object { entries: sp_entries })
+    o.build()
+}
+
+/// Structured JSON payload for `port-factory app-audit --json`.
+pub fn app_audit_data_json(profiles: [AppCapabilityDto]) -> JsonValue {
+    let total_shaders: u64 = 0
+    let bins: Vec<JsonValue> = Vec.with_capacity(profiles.len())
+    for p in profiles {
+        total_shaders = sat_add_u64(total_shaders, p.embedded_shaders_total)
+        bins.push(app_capability_item_json(p))
+    }
+    let o = JsonObj.with_capacity(3)
+    o.u64("binaries_audited", profiles.len())
+    o.u64("embedded_shaders_total", total_shaders)
+    o.val("binaries", .Array { items: bins })
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 6. .NET / CLR audit (`dotnet-audit`)
+// ---------------------------------------------------------------------------
+
+/// Runtime classification mirroring `dotnet::DotNetRuntimeKind`.
+@derive(Copy, Eq, Hash, Show)
+pub enum DotNetRuntimeKind {
+    NativeNonDotNet
+    NetFrameworkManaged
+    ModernCoreClrManaged
+    DotNetAppHostLauncher
+    UnityMonoRuntime
+    UnityIl2CppNative
+}
+
+pub fn DotNetRuntimeKind.as_str(k: DotNetRuntimeKind) -> str {
+    match k {
+        .NativeNonDotNet => "Native (Non-.NET)"
+        .NetFrameworkManaged => ".NET Framework Managed Assembly (CLR v2/v4)"
+        .ModernCoreClrManaged => "Modern .NET Core / .NET 5-9 Managed Assembly"
+        .DotNetAppHostLauncher => ".NET AppHost / Native Host (hostfxr/coreclr)"
+        .UnityMonoRuntime => "Unity Mono Embedding Runtime (mono-2.0-bdwgc)"
+        .UnityIl2CppNative => "Unity IL2CPP Native x86-64 (GameAssembly.dll -> ARM64 AOT)"
+    }
+}
+
+/// Decoupled DTO mirroring `dotnet::DotNetBinaryReport`.
+@derive(Eq, Show)
+pub struct DotNetBinaryDto {
+    pub path: str
+    pub file_name: str
+    pub is_pe32_plus: bool
+    pub machine: u16
+    pub kind: DotNetRuntimeKind
+    pub clr_mode: Option<str>
+    pub metadata_version: Option<str>
+    pub metadata_streams: Vec<str>
+    pub clr_flags: u32
+    pub is_ready_to_run: bool
+    pub is_strong_name_signed: bool
+    pub imports_mscoree: bool
+    pub imports_hostfxr: bool
+    pub imports_coreclr: bool
+    pub imports_mono: bool
+    pub il2cpp_exports: u64
+    pub runtime_config_json: Option<str>
+    pub recommendation: str
+}
+
+/// Decoupled DTO mirroring `dotnet::DotNetAuditSummary`.
+@derive(Eq, Show)
+pub struct DotNetAuditDto {
+    pub binaries: Vec<DotNetBinaryDto>
+    pub pure_il_count: u64
+    pub r2r_count: u64
+    pub mixed_mode_count: u64
+    pub apphost_count: u64
+    pub unity_mono_count: u64
+    pub unity_il2cpp_count: u64
+    pub native_non_dotnet_count: u64
+    pub runtime_configs: Vec<str>
+    pub global_metadata_dat: Vec<str>
+    pub host_coreclr_dylib: Option<str>
+    pub host_hostfxr_dylib: Option<str>
+    pub host_mono_dylib: Option<str>
+}
+
+/// Structured JSON for one binary in `.NET / CLR` audit.
+pub fn dotnet_binary_json(b: DotNetBinaryDto) -> JsonValue {
+    let o = JsonObj.with_capacity(18)
+    o.str("path", b.path)
+    o.str("file_name", b.file_name)
+    o.bool("is_pe32_plus", b.is_pe32_plus)
+    o.str("machine", fmt_hex_prefixed(b.machine.to_u64(), 4))
+    o.str("kind", b.kind.as_str())
+    o.opt_str("clr_mode", b.clr_mode)
+    o.opt_str("metadata_version", b.metadata_version)
+    o.str_array("metadata_streams", b.metadata_streams)
+    o.str("clr_flags", fmt_hex_prefixed(b.clr_flags.to_u64(), 1))
+    o.bool("is_ready_to_run", b.is_ready_to_run)
+    o.bool("is_strong_name_signed", b.is_strong_name_signed)
+    o.bool("imports_mscoree", b.imports_mscoree)
+    o.bool("imports_hostfxr", b.imports_hostfxr)
+    o.bool("imports_coreclr", b.imports_coreclr)
+    o.bool("imports_mono", b.imports_mono)
+    o.u64("il2cpp_exports", b.il2cpp_exports)
+    o.opt_str("runtime_config_json", b.runtime_config_json)
+    o.str("recommendation", b.recommendation)
+    o.build()
+}
+
+/// Structured JSON payload for `port-factory dotnet-audit --json`.
+pub fn dotnet_audit_data_json(s: DotNetAuditDto) -> JsonValue {
+    let bins: Vec<JsonValue> = Vec.with_capacity(s.binaries.len())
+    for b in s.binaries {
+        bins.push(dotnet_binary_json(b))
+    }
+    let o = JsonObj.with_capacity(14)
+    o.u64("total_binaries", s.binaries.len())
+    o.u64("pure_il_count", s.pure_il_count)
+    o.u64("r2r_count", s.r2r_count)
+    o.u64("mixed_mode_count", s.mixed_mode_count)
+    o.u64("apphost_count", s.apphost_count)
+    o.u64("unity_mono_count", s.unity_mono_count)
+    o.u64("unity_il2cpp_count", s.unity_il2cpp_count)
+    o.u64("native_non_dotnet_count", s.native_non_dotnet_count)
+    o.str_array("runtime_configs", s.runtime_configs)
+    o.str_array("global_metadata_dat", s.global_metadata_dat)
+    o.opt_str("host_coreclr_dylib", s.host_coreclr_dylib)
+    o.opt_str("host_hostfxr_dylib", s.host_hostfxr_dylib)
+    o.opt_str("host_mono_dylib", s.host_mono_dylib)
+    o.val("binaries", .Array { items: bins })
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Doctor (`doctor`)
+// ---------------------------------------------------------------------------
+
+/// Sync outcome of one checked-in TSV catalog (`doctor::TsvSyncStatus`).
+@derive(Eq, Show)
+pub enum TsvSyncStatus {
+    InSync { line_count: u64 }
+    Fixed { line_count: u64 }
+    Missing { expected_lines: u64 }
+    Drifted {
+        disk_lines: u64
+        expected_lines: u64
+        added_lines: u64
+        removed_lines: u64
+        first_diff_line: u64
+        sample_diffs: Vec<str>
+    }
+}
+
+pub fn TsvSyncStatus.is_drifted(st: TsvSyncStatus) -> bool {
+    st is .Missing { .. } | .Drifted { .. }
+}
+
+/// One TSV database check entry (`doctor::TsvCheckItem`).
+@derive(Eq, Show)
+pub struct TsvCheckItemDto {
+    pub file_name: str
+    pub abs_path: str
+    pub label: str
+    pub detail: str
+    pub fix_cmd: str
+    pub status: TsvSyncStatus
+}
+
+/// Aggregate TSV database report (`doctor::DoctorDbReport`).
+@derive(Eq, Show)
+pub struct DoctorDbDto {
+    pub items: Vec<TsvCheckItemDto>
+    pub catalog_errors: Vec<str>
+}
+
+/// Structured JSON for one TSV database check in `doctor`.
+pub fn doctor_db_item_json(item: TsvCheckItemDto) -> JsonValue {
+    let o = JsonObj.with_capacity(14)
+    o.str("file_name", item.file_name)
+    o.str("path", item.abs_path)
+    o.str("label", item.label)
+    o.str("detail", item.detail)
+    o.str("fix_cmd", item.fix_cmd)
+    match item.status {
+        .InSync { line_count } => {
+            o.str("status", "in_sync")
+            o.bool("drifted", false)
+            o.u64("line_count", line_count)
+        }
+        .Fixed { line_count } => {
+            o.str("status", "fixed")
+            o.bool("drifted", false)
+            o.u64("line_count", line_count)
+        }
+        .Missing { expected_lines } => {
+            o.str("status", "missing")
+            o.bool("drifted", true)
+            o.u64("expected_lines", expected_lines)
+        }
+        .Drifted { disk_lines, expected_lines, added_lines, removed_lines, first_diff_line, sample_diffs } => {
+            o.str("status", "drifted")
+            o.bool("drifted", true)
+            o.u64("disk_lines", disk_lines)
+            o.u64("expected_lines", expected_lines)
+            o.u64("added_lines", added_lines)
+            o.u64("removed_lines", removed_lines)
+            o.u64("first_diff_line", first_diff_line)
+            o.str_array("sample_diffs", sample_diffs)
+        }
+    }
+    o.build()
+}
+
+/// Host shader/VFS context passed to `doctor_data_json`.
+@derive(Eq, Show)
+pub struct DoctorEnvDto {
+    pub fix_mode: bool
+    pub vfs_root: str
+    pub vfs_mounts: u64
+    pub shader_cache: str
+    pub dx12_converter: bool
+    pub dx11_converter: bool
+    pub vulkan_spirv_toolchain: bool
+}
+
+/// Structured JSON payload for `port-factory doctor --json`.
+pub fn doctor_data_json(
+    env: DoctorEnvDto,
+    db: DoctorDbDto,
+    move pe_audits: Option<JsonValue>,
+) -> JsonValue {
+    let drifted_count: u64 = 0
+    let db_items: Vec<JsonValue> = Vec.with_capacity(db.items.len())
+    for item in db.items {
+        if item.status.is_drifted() { drifted_count += 1 }
+        db_items.push(doctor_db_item_json(item))
+    }
+    let has_drift = drifted_count > 0 || !db.catalog_errors.is_empty()
+    let vfs = JsonObj.with_capacity(2)
+    vfs.str("root", env.vfs_root)
+    vfs.u64("mounts", env.vfs_mounts)
+    let sh = JsonObj.with_capacity(4)
+    sh.str("cache_dir", env.shader_cache)
+    sh.bool("dx12_available", env.dx12_converter)
+    sh.bool("dx11_available", env.dx11_converter)
+    sh.bool("vulkan_spirv_available", env.vulkan_spirv_toolchain)
+    let o = JsonObj.with_capacity(8)
+    o.str("mode", if env.fix_mode { "fix" } else { "check" })
+    o.bool("db_clean", !has_drift)
+    o.str_array("catalog_errors", db.catalog_errors)
+    o.u64("drifted_count", drifted_count)
+    o.val("databases", .Array { items: db_items })
+    o.val("vfs", vfs.build())
+    o.val("shaders", sh.build())
+    o.val("pe_audits", pe_audits.unwrap_or(.Null))
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 8. Bundle verify & iOS bundle verify
+// ---------------------------------------------------------------------------
+
+/// Structured JSON for one macOS `.app` portability report (`bundle-verify`).
+pub fn bundle_verify_item_json(rep: BundleVerifyReport) -> JsonValue {
+    let checks: Vec<JsonValue> = Vec.with_capacity(rep.checks.len())
+    for c in rep.checks {
+        let co = JsonObj.with_capacity(3)
+        co.str("name", c.name)
+        co.str("status", c.status.as_str())
+        co.str("detail", c.detail)
+        checks.push(co.build())
+    }
+    let o = JsonObj.with_capacity(8)
+    o.str("app_path", rep.app_path)
+    o.str("steam_ipc", rep.steam_ipc)
+    o.opt_str("gpu_family", rep.gpu_family)
+    o.bool("passed", rep.passed)
+    o.u64("pass_count", rep.pass_count)
+    o.u64("warn_count", rep.warn_count)
+    o.u64("fail_count", rep.fail_count)
+    o.val("checks", .Array { items: checks })
+    o.build()
+}
+
+/// Structured JSON payload for `port-factory bundle-verify --json`.
+pub fn bundle_verify_data_json(reports: [BundleVerifyReport]) -> JsonValue {
+    let passed_bundles: u64 = 0
+    let items: Vec<JsonValue> = Vec.with_capacity(reports.len())
+    for r in reports {
+        if r.passed { passed_bundles += 1 }
+        items.push(bundle_verify_item_json(r))
+    }
+    let o = JsonObj.with_capacity(4)
+    o.u64("bundles_verified", reports.len())
+    o.u64("passed_bundles", passed_bundles)
+    o.u64("failed_bundles", sat_sub_u64(reports.len(), passed_bundles))
+    o.val("bundles", .Array { items })
+    o.build()
+}
+
+/// Decoupled DTO mirroring `ios_bundle::IosBundleVerifyReport`.
+@derive(Show)
+pub struct IosBundleVerifyDto {
+    pub bundle_path: str
+    pub is_ipa: bool
+    pub adhoc: bool
+    pub bundle_id: str
+    pub executable_name: str
+    pub macho_arch: str
+    pub macho_platform_id: u32
+    pub macho_platform_name: str
+    pub static_aot_modules: u64
+    pub has_game_toml: bool
+    pub has_game_dir: bool
+    pub bundled_exe_present: bool
+    pub portable_shader_files: u64
+    pub gpu_family: Option<shader_types.GpuFamily>
+    pub has_moltenvk: bool
+    pub shader_namespace: Option<str>
+    pub shader_producers: Map<str, u64>
+    pub verified_shader_requests: u64
+    pub verified_pipeline_recipes: u64
+    pub host_mtl4a_files: u64
+    pub macos_framework_leaks: Vec<str>
+    pub codesign_ok: bool
+    pub issues: Vec<str>
+}
+
+/// Structured JSON payload for `port-factory ios-verify --json`.
+pub fn ios_verify_data_json(rep: IosBundleVerifyDto) -> JsonValue {
+    let pkeys = port_manifest.sorted_map_keys(rep.shader_producers)
+    let pentries: Vec<JsonMember> = Vec.with_capacity(pkeys.len())
+    for k in pkeys {
+        if rep.shader_producers.get_cloned(k) is .Some(v) {
+            pentries.push(JsonMember { key: k.clone(), value: .UInt { value: v } })
+        }
+    }
+    let fam: Option<str> = match rep.gpu_family {
+        .Some(f) => .Some(shader.gpu_family_name(f))
+        .None => .None
+    }
+    let o = JsonObj.with_capacity(24)
+    o.str("bundle_path", rep.bundle_path)
+    o.bool("passed", rep.issues.is_empty())
+    o.bool("is_ipa", rep.is_ipa)
+    o.bool("adhoc", rep.adhoc)
+    o.str("bundle_id", rep.bundle_id)
+    o.str("executable_name", rep.executable_name)
+    o.str("macho_arch", rep.macho_arch)
+    o.u64("macho_platform_id", rep.macho_platform_id.to_u64())
+    o.str("macho_platform_name", rep.macho_platform_name)
+    o.u64("static_aot_modules", rep.static_aot_modules)
+    o.bool("has_game_toml", rep.has_game_toml)
+    o.bool("has_game_dir", rep.has_game_dir)
+    o.bool("bundled_exe_present", rep.bundled_exe_present)
+    o.u64("portable_shader_files", rep.portable_shader_files)
+    o.opt_str("gpu_family", fam)
+    o.bool("has_moltenvk", rep.has_moltenvk)
+    o.opt_str("shader_namespace", rep.shader_namespace)
+    o.val("shader_producers", .Object { entries: pentries })
+    o.u64("verified_shader_requests", rep.verified_shader_requests)
+    o.u64("verified_pipeline_recipes", rep.verified_pipeline_recipes)
+    o.u64("host_mtl4a_files", rep.host_mtl4a_files)
+    o.str_array("macos_framework_leaks", rep.macos_framework_leaks)
+    o.bool("codesign_ok", rep.codesign_ok)
+    o.str_array("issues", rep.issues)
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 9. Shader inspect & shader formats
+// ---------------------------------------------------------------------------
+
+/// Decoupled DTO mirroring `dxil_metal::formats::ShaderInspection`.
+@derive(Show)
+pub struct ShaderInspectionDto {
+    pub name: str
+    pub byte_len: u64
+    pub format_code: str
+    pub format_family: str
+    pub magic_signature: str
+    pub shader_model_or_version: str
+    pub container_parts: Vec<str>
+    pub entry_points: Vec<(str, str)>
+    pub resource_count: u64
+    pub resource_count_known: bool
+    pub declared_ranges: Option<Vec<shader.DeclaredRangeDto>>
+    pub library_exports: Vec<shader.LibraryExportDto>
+    pub root_signature: Option<shader.RootSignatureDto>
+    pub has_root_signature_or_push_constants: bool
+    pub wave_or_workgroup_info: str
+    pub embedded_dxbc_count: u64
+    pub embedded_spirv_count: u64
+    pub library_target: Option<shader_types.LibraryTarget>
+    pub cached: Option<shader.CachedShaderDto>
+}
+
+/// Structured JSON for one shader inspection (`shader-inspect`).
+pub fn shader_inspect_item_json(insp: ShaderInspectionDto) -> JsonValue {
+    let eps: Vec<JsonValue> = Vec.with_capacity(insp.entry_points.len())
+    for pair in insp.entry_points {
+        let eo = JsonObj.with_capacity(2)
+        eo.str("name", pair.0)
+        eo.str("stage", pair.1)
+        eps.push(eo.build())
+    }
+    let ranges_val: JsonValue = match insp.declared_ranges {
+        .Some(rs) => shader.declared_ranges(.Some(rs.view_of()))
+        .None => .Null
+    }
+    let root_val: JsonValue = match insp.root_signature {
+        .Some(rs) => shader.root_signature(rs)
+        .None => .Null
+    }
+    let cache_val: JsonValue = match insp.cached {
+        .Some(c) => shader.cache(c)
+        .None => .Null
+    }
+    let o = JsonObj.with_capacity(19)
+    o.str("name", insp.name)
+    o.u64("byte_len", insp.byte_len)
+    o.str("format_code", insp.format_code)
+    o.str("format_family", insp.format_family)
+    o.str("magic_signature", insp.magic_signature)
+    o.str("shader_model_or_version", insp.shader_model_or_version)
+    o.str_array("container_parts", insp.container_parts)
+    o.val("entry_points", .Array { items: eps })
+    o.u64("resource_count", insp.resource_count)
+    o.bool("resource_count_known", insp.resource_count_known)
+    o.val("declared_ranges", ranges_val)
+    o.val("library_exports", shader.library_exports(insp.library_exports))
+    o.val("root_signature", root_val)
+    o.bool("has_root_signature_or_push_constants", insp.has_root_signature_or_push_constants)
+    o.str("wave_or_workgroup_info", insp.wave_or_workgroup_info)
+    o.u64("embedded_dxbc_count", insp.embedded_dxbc_count)
+    o.u64("embedded_spirv_count", insp.embedded_spirv_count)
+    o.val("library_target", shader.target(insp.library_target))
+    o.val("cache", cache_val)
+    o.build()
+}
+
+/// Structured JSON payload for `port-factory shader-inspect --json`.
+pub fn shader_inspect_data_json(items: [ShaderInspectionDto]) -> JsonValue {
+    let out_items: Vec<JsonValue> = Vec.with_capacity(items.len())
+    for item in items {
+        out_items.push(shader_inspect_item_json(item))
+    }
+    let o = JsonObj.with_capacity(2)
+    o.u64("shaders_inspected", items.len())
+    o.val("shaders", .Array { items: out_items })
+    o.build()
+}
+
+/// Decoupled DTO mirroring `dxil_metal::formats::ShaderFormatSpec`.
+@derive(Eq, Show)
+pub struct ShaderFormatSpecDto {
+    pub code: str
+    pub family: str
+    pub extensions: str
+    pub magic_signature: str
+    pub native_metal_pipeline: str
+    pub status: str
+}
+
+/// Structured JSON payload for `port-factory shader-formats --json`.
+pub fn shader_formats_data_json(catalog: [ShaderFormatSpecDto], synced_tsv: Option<str>) -> JsonValue {
+    let fmts: Vec<JsonValue> = Vec.with_capacity(catalog.len())
+    for s in catalog {
+        let fo = JsonObj.with_capacity(6)
+        fo.str("code", s.code)
+        fo.str("family", s.family)
+        fo.str("extensions", s.extensions)
+        fo.str("magic_signature", s.magic_signature)
+        fo.str("native_metal_pipeline", s.native_metal_pipeline)
+        fo.str("status", s.status)
+        fmts.push(fo.build())
+    }
+    let o = JsonObj.with_capacity(3)
+    o.u64("formats_count", catalog.len())
+    o.opt_str("synced_tsv", synced_tsv)
+    o.val("formats", .Array { items: fmts })
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 10. Catalog reports (`factory_catalogs` wired directly)
+// ---------------------------------------------------------------------------
+
+/// Structured JSON payload for `port-factory game-profiles --json`.
+pub fn game_profiles_data_json(
+    audits: [factory_catalogs.game_profiles.GameProfileAudit],
+    synced_tsv: Option<str>,
+    detected: [(str, str, str)],
+) -> JsonValue {
+    let profs: Vec<JsonValue> = Vec.with_capacity(audits.len())
+    for a in audits {
+        let po = JsonObj.with_capacity(8)
+        po.str("profile_id", a.profile.profile_id)
+        po.str("engine_family", a.profile.engine_family)
+        po.str("representative_games", a.profile.representative_games)
+        po.str("graphics_apis", a.profile.graphics_apis)
+        po.str("platform_drm_anticheat", a.profile.platform_drm_anticheat)
+        po.u64("total_required_dlls", a.total_required_dlls)
+        po.u64("resolved_dlls", a.resolved_dlls)
+        po.str_array("missing_dlls", a.missing_dlls)
+        profs.push(po.build())
+    }
+    let dets: Vec<JsonValue> = Vec.with_capacity(detected.len())
+    for d in detected {
+        let dobj = JsonObj.with_capacity(3)
+        dobj.str("binary_name", d.0)
+        dobj.str("profile_id", d.1)
+        dobj.str("engine_family", d.2)
+        dets.push(dobj.build())
+    }
+    let o = JsonObj.with_capacity(4)
+    o.u64("profiles_count", audits.len())
+    o.opt_str("synced_tsv", synced_tsv)
+    o.val("profiles", .Array { items: profs })
+    o.val("detected_binaries", .Array { items: dets })
+    o.build()
+}
+
+/// Structured JSON payload for `port-factory stats --json`.
+pub fn ops_stats_data_json(
+    st: factory_catalogs.ops_db.CatalogStats,
+    records: [factory_catalogs.ops_db.OpRecord],
+) -> JsonValue {
+    let recs: Vec<JsonValue> = Vec.with_capacity(records.len())
+    for r in records {
+        let ro = JsonObj.with_capacity(9)
+        ro.str("id", r.id)
+        ro.u64("fast_kind_id", r.fast_kind_id.to_u64())
+        ro.str("fast_kind_name", r.fast_kind_name)
+        ro.str("category", r.category.as_str())
+        ro.str("tier", r.tier.as_str())
+        ro.str("widths", r.widths)
+        ro.str("operand_forms", r.operand_forms)
+        ro.str("arm64_pattern", r.arm64_pattern)
+        ro.u64("verified_vectors", r.verified_vectors.to_u64())
+        recs.push(ro.build())
+    }
+    let o = JsonObj.with_capacity(5)
+    o.u64("total_records", st.total_records)
+    o.u64("jit_arm64_records", st.jit_arm64_records)
+    o.u64("total_mnemonics", st.total_mnemonics)
+    o.u64("total_verified_vectors", st.total_verified_vectors.to_u64())
+    o.val("records", .Array { items: recs })
+    o.build()
+}
+
+priv fn win32_cat_rank(c: factory_catalogs.win32_db.Win32Category) -> u64 {
+    match c {
+        .CoreOs => 0
+        .CrtStl => 1
+        .WindowInputCom => 2
+        .NetRpc => 3
+        .GraphicsMediaAudio => 4
+        .EngineMiddleware => 5
+    }
+}
+
+priv struct DllCatRow {
+    dll: str
+    category: factory_catalogs.win32_db.Win32Category
+    exports: u64
+}
+
+/// Structured JSON payload for `port-factory win32-stats --json`.
+///
+/// Matches `search` case-insensitively on both the entry text and the query
+/// (fixing the Rust behavior where mixed-case `search` queries matched nothing).
+pub fn win32_stats_data_json(
+    entries: [factory_catalogs.win32_db.Win32ApiEntry],
+    search: Option<str>,
+) -> JsonValue {
+    let by_cat: Map<factory_catalogs.win32_db.Win32Category, u64> = Map.new()
+    let by_kind: Map<factory_catalogs.win32_db.ImplKind, u64> = Map.new()
+    for k in factory_catalogs.win32_db.ALL_IMPL_KINDS {
+        by_kind.insert(k, 0)
+    }
+    let dll_idx: Map<str, u64> = Map.new()
+    let dll_rows: Vec<DllCatRow> = []
+    for e in entries {
+        let cc = by_cat.get_cloned(e.category) ?? 0
+        by_cat.insert(e.category, cc + 1)
+        let kc = by_kind.get_cloned(e.impl_kind) ?? 0
+        by_kind.insert(e.impl_kind, kc + 1)
+        let dkey = "${e.dll}\u{0}${win32_cat_rank(e.category)}"
+        match dll_idx.get_cloned(dkey) {
+            .Some(pos) => dll_rows[pos].exports += 1
+            .None => {
+                let pos = dll_rows.len()
+                dll_idx.insert(move dkey, pos)
+                dll_rows.push(DllCatRow { dll: e.dll.clone(), category: e.category, exports: 1 })
+            }
+        }
+    }
+    let order: Vec<u64> = Vec.with_capacity(dll_rows.len())
+    for i in 0u64..dll_rows.len() { order.push(i) }
+    order.sort_by { ia, ib =>
+        factory_catalogs.then_cmp(
+            std.text.cmp(dll_rows[ia].dll, dll_rows[ib].dll),
+            factory_catalogs.cmp_u64(win32_cat_rank(dll_rows[ia].category), win32_cat_rank(dll_rows[ib].category)),
+        )
+    }
+    let by_dll: Vec<JsonValue> = Vec.with_capacity(order.len())
+    for idx in order {
+        let r = dll_rows[idx]
+        let dobj = JsonObj.with_capacity(3)
+        dobj.str("dll", r.dll)
+        dobj.str("category", r.category.as_str())
+        dobj.u64("exports", r.exports)
+        by_dll.push(dobj.build())
+    }
+    let kind_entries: Vec<JsonMember> = Vec.with_capacity(4)
+    for k in factory_catalogs.win32_db.ALL_IMPL_KINDS {
+        kind_entries.push(JsonMember { key: k.as_str(), value: .UInt { value: by_kind.get_cloned(k) ?? 0 } })
+    }
+    let cat_entries: Vec<JsonMember> = []
+    for c in factory_catalogs.win32_db.ALL_CATEGORIES {
+        if by_cat.get_cloned(c) is .Some(cnt) {
+            cat_entries.push(JsonMember { key: c.as_str(), value: .UInt { value: cnt } })
+        }
+    }
+    let matches: Vec<JsonValue> = []
+    if search is .Some(q) {
+        let q_lower = port_manifest.to_ascii_lower(q)
+        for e in entries {
+            let hay = port_manifest.to_ascii_lower("${e.dll} ${e.symbol} ${e.rust_path}")
+            if hay.contains(q_lower) {
+                let mo = JsonObj.with_capacity(6)
+                mo.str("dll", e.dll)
+                mo.str("symbol", e.symbol)
+                mo.str("category", e.category.as_str())
+                mo.str("impl_kind", e.impl_kind.as_str())
+                mo.str("rust_path", e.rust_path)
+                mo.str("source_file", e.source_file)
+                matches.push(mo.build())
+            }
+        }
+    }
+    let o = JsonObj.with_capacity(7)
+    o.u64("total_apis", entries.len())
+    o.u64("total_dlls", dll_rows.len())
+    o.val("by_impl_kind", .Object { entries: kind_entries })
+    o.val("by_category", .Object { entries: cat_entries })
+    o.val("by_dll", .Array { items: by_dll })
+    o.opt_str("search", search)
+    o.val("matches", .Array { items: matches })
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 11. Aggregate game audit (`audit-game`)
+// ---------------------------------------------------------------------------
+
+/// Offline readiness classification (`audit_game::ReadinessLevel`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ReadinessLevel {
+    Ready
+    NeedsWork
+    Blocked
+}
+
+pub fn ReadinessLevel.as_str(r: ReadinessLevel) -> str {
+    match r {
+        .Ready => "READY"
+        .NeedsWork => "NEEDS_WORK"
+        .Blocked => "BLOCKED"
+    }
+}
+
+/// Deduplicated non-real Win32 import across binaries.
+@derive(Eq, Show)
+pub struct NonRealImportUseDto {
+    pub dll: str
+    pub symbol: str
+    pub impl_kind: factory_catalogs.win32_db.ImplKind
+    pub source_file: str
+    pub used_by: Vec<str>
+}
+
+/// Deduplicated unresolved Win32 import across binaries.
+@derive(Eq, Show)
+pub struct UnresolvedImportUseDto {
+    pub dll: str
+    pub symbol: str
+    pub used_by: Vec<str>
+}
+
+/// Summarized middleware match across binaries.
+@derive(Eq, Show)
+pub struct DetectedMiddlewareSummaryDto {
+    pub family_id: str
+    pub display_name: str
+    pub version: str
+    pub default_mode: str
+    pub matched_dlls: Vec<str>
+}
+
+@derive(Show)
+pub struct GameImportsAuditDto {
+    pub total_imports: u64
+    pub resolved_total: u64
+    pub resolved_real: u64
+    pub resolved_sibling: u64
+    pub resolved_partial: u64
+    pub resolved_stub: u64
+    pub resolved_failing: u64
+    pub unresolved_count: u64
+    pub resolved_pct: f64
+    pub real_pct: f64
+    pub stubbed_imports: Vec<NonRealImportUseDto>
+    pub partial_imports: Vec<NonRealImportUseDto>
+    pub unresolved_imports: Vec<UnresolvedImportUseDto>
+    pub detected_middleware: Vec<DetectedMiddlewareSummaryDto>
+}
+
+@derive(Show)
+pub struct GameGraphicsAuditDto {
+    pub detected_apis: Vec<str>
+    pub upscalers_detected: Vec<str>
+    pub gpu_backends_detail: Map<str, Vec<str>>
+    pub embedded_shaders_total: u64
+    pub embedded_shaders_dxil: u64
+    pub embedded_shaders_sm4_5: u64
+    pub embedded_shaders_spirv: u64
+    pub engine_profile_id: Option<str>
+    pub engine_profile_family: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct GameAntiTamperAuditDto {
+    pub worst_verdict: AntiCheatVerdict
+    pub direct_syscalls: u64
+    pub decoded_ssns: Vec<DecodedSsnDto>
+    pub ud2_count: u64
+    pub cpuid_count: u64
+    pub rdtsc_count: u64
+    pub gs_teb_peb_reads: u64
+    pub kuser_shared_reads: u64
+    pub rwx_sections: Vec<str>
+    pub high_entropy_exec_sections: Vec<str>
+    pub anti_debug_imports: Vec<str>
+    pub veh_seh_imports: Vec<str>
+    pub memory_unpack_imports: Vec<str>
+    pub kernel_driver_imports: Vec<str>
+}
+
+@derive(Show)
+pub struct GameAotCoverageDto {
+    pub total_instructions: u64
+    pub active_instructions: u64
+    pub jit_arm64_instructions: u64
+    pub trap_boundary_instructions: u64
+    pub unmapped_instructions: u64
+    pub jit_coverage_pct: f64
+    pub pdata_functions: u64
+    pub total_code_bytes: u64
+    pub top_unmapped_mnemonics: Vec<(str, u64)>
+}
+
+@derive(Eq, Show)
+pub struct GameDotNetAuditDto {
+    pub pure_il_count: u64
+    pub r2r_count: u64
+    pub mixed_mode_count: u64
+    pub apphost_count: u64
+    pub unity_mono_count: u64
+    pub unity_il2cpp_count: u64
+    pub native_non_dotnet_count: u64
+    pub runtime_configs: Vec<str>
+    pub global_metadata_dat: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct GameRuntimeHazardsDto {
+    pub ldmxcsr_count: u64
+    pub stmxcsr_count: u64
+    pub x87_op_count: u64
+    pub avx_narrow_count: u64
+    pub approx_fp_count: u64
+    pub lock_rmw_count: u64
+    pub loop_branch_count: u64
+    pub rwx_section_count: u64
+    pub notable_imports: Vec<str>
+    pub v8_or_cohtml_detected: bool
+}
+
+/// Decoupled DTO mirroring `audit_game::GameAuditReport` (wiring
+/// `port_manifest.manifest.GameManifest` directly for `suggested_manifest`).
+pub struct GameAuditDto {
+    pub game_dir: str
+    pub main_exe: Option<str>
+    pub binaries_scanned: u64
+    pub exe_count: u64
+    pub dll_count: u64
+    pub pe_parse_count: u64
+    pub steam_app_id: Option<str>
+    pub readiness: ReadinessLevel
+    pub blockers: Vec<str>
+    pub imports: GameImportsAuditDto
+    pub graphics: GameGraphicsAuditDto
+    pub anti_tamper: GameAntiTamperAuditDto
+    pub aot_coverage: GameAotCoverageDto
+    pub dotnet: GameDotNetAuditDto
+    pub runtime_hazards: GameRuntimeHazardsDto
+    pub suggested_manifest: port_manifest.manifest.GameManifest
+    pub suggested_manifest_toml: str
+}
+
+priv fn non_real_use_array(rows: [NonRealImportUseDto]) -> JsonValue {
+    let items: Vec<JsonValue> = Vec.with_capacity(rows.len())
+    for s in rows {
+        let o = JsonObj.with_capacity(5)
+        o.str("dll", s.dll)
+        o.str("symbol", s.symbol)
+        o.str("impl_kind", s.impl_kind.as_str())
+        o.str("source_file", s.source_file)
+        o.str_array("used_by", s.used_by)
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+/// Structured JSON payload for `port-factory audit-game --json`.
+pub fn audit_game_data_json(
+    report: GameAuditDto,
+    compatibility: factory_catalogs.compatibility.Platforms,
+    manifest_written_to: Option<str>,
+    recorded_tsv: Option<str>,
+) -> JsonValue {
+    let imp = report.imports
+    let unres: Vec<JsonValue> = Vec.with_capacity(imp.unresolved_imports.len())
+    for u in imp.unresolved_imports {
+        let uo = JsonObj.with_capacity(3)
+        uo.str("dll", u.dll)
+        uo.str("symbol", u.symbol)
+        uo.str_array("used_by", u.used_by)
+        unres.push(uo.build())
+    }
+    let mws: Vec<JsonValue> = Vec.with_capacity(imp.detected_middleware.len())
+    for mw in imp.detected_middleware {
+        let mo = JsonObj.with_capacity(5)
+        mo.str("id", mw.family_id)
+        mo.str("display_name", mw.display_name)
+        mo.str("version", mw.version)
+        mo.str("default_mode", mw.default_mode)
+        mo.str_array("matched_dlls", mw.matched_dlls)
+        mws.push(mo.build())
+    }
+    let imp_obj = JsonObj.with_capacity(15)
+    imp_obj.u64("total_imports", imp.total_imports)
+    imp_obj.u64("resolved_total", imp.resolved_total)
+    imp_obj.u64("resolved_real", imp.resolved_real)
+    imp_obj.u64("resolved_sibling", imp.resolved_sibling)
+    imp_obj.u64("resolved_partial", imp.resolved_partial)
+    imp_obj.u64("resolved_stub", imp.resolved_stub)
+    imp_obj.u64("resolved_failing", imp.resolved_failing)
+    imp_obj.u64("unresolved_count", imp.unresolved_count)
+    imp_obj.f64("resolved_pct", imp.resolved_pct)
+    imp_obj.f64("real_pct", imp.real_pct)
+    imp_obj.val(
+        "by_impl_kind",
+        impl_kind_breakdown_json(
+            imp.resolved_real,
+            imp.resolved_sibling,
+            imp.resolved_partial,
+            imp.resolved_stub,
+            imp.resolved_failing,
+            imp.unresolved_count,
+        ),
+    )
+    imp_obj.val("stubbed_imports", non_real_use_array(imp.stubbed_imports))
+    imp_obj.val("partial_imports", non_real_use_array(imp.partial_imports))
+    imp_obj.val("unresolved_imports", .Array { items: unres })
+    imp_obj.val("detected_middleware", .Array { items: mws })
+
+    let gfx = report.graphics
+    let gfx_obj = JsonObj.with_capacity(9)
+    gfx_obj.str_array("detected_apis", gfx.detected_apis)
+    gfx_obj.str_array("upscalers_detected", gfx.upscalers_detected)
+    gfx_obj.val("gpu_backends_detail", str_map_of_vecs_json(gfx.gpu_backends_detail))
+    gfx_obj.u64("embedded_shaders_total", gfx.embedded_shaders_total)
+    gfx_obj.u64("embedded_shaders_dxil", gfx.embedded_shaders_dxil)
+    gfx_obj.u64("embedded_shaders_sm4_5", gfx.embedded_shaders_sm4_5)
+    gfx_obj.u64("embedded_shaders_spirv", gfx.embedded_shaders_spirv)
+    gfx_obj.opt_str("engine_profile_id", gfx.engine_profile_id)
+    gfx_obj.opt_str("engine_profile_family", gfx.engine_profile_family)
+
+    let ac = report.anti_tamper
+    let ac_obj = JsonObj.with_capacity(16)
+    ac_obj.str("verdict_code", anticheat_verdict_code(ac.worst_verdict))
+    ac_obj.str("verdict", ac.worst_verdict.as_str())
+    ac_obj.bool("compatible", ac.worst_verdict != .RequiresKernelDriverFallback)
+    ac_obj.u64("direct_syscalls", ac.direct_syscalls)
+    ac_obj.val("decoded_ssns", decoded_ssns_json(ac.decoded_ssns))
+    ac_obj.u64("ud2_count", ac.ud2_count)
+    ac_obj.u64("cpuid_count", ac.cpuid_count)
+    ac_obj.u64("rdtsc_count", ac.rdtsc_count)
+    ac_obj.u64("gs_teb_peb_reads", ac.gs_teb_peb_reads)
+    ac_obj.u64("kuser_shared_reads", ac.kuser_shared_reads)
+    ac_obj.str_array("rwx_sections", ac.rwx_sections)
+    ac_obj.str_array("high_entropy_exec_sections", ac.high_entropy_exec_sections)
+    ac_obj.str_array("anti_debug_imports", ac.anti_debug_imports)
+    ac_obj.str_array("veh_seh_imports", ac.veh_seh_imports)
+    ac_obj.str_array("memory_unpack_imports", ac.memory_unpack_imports)
+    ac_obj.str_array("kernel_driver_imports", ac.kernel_driver_imports)
+
+    let aot = report.aot_coverage
+    let unm: Vec<JsonValue> = Vec.with_capacity(aot.top_unmapped_mnemonics.len())
+    for pair in aot.top_unmapped_mnemonics {
+        let mo = JsonObj.with_capacity(2)
+        mo.str("mnemonic", pair.0)
+        mo.u64("count", pair.1)
+        unm.push(mo.build())
+    }
+    let aot_obj = JsonObj.with_capacity(9)
+    aot_obj.u64("total_instructions", aot.total_instructions)
+    aot_obj.u64("active_instructions", aot.active_instructions)
+    aot_obj.u64("jit_arm64_instructions", aot.jit_arm64_instructions)
+    aot_obj.u64("trap_boundary_instructions", aot.trap_boundary_instructions)
+    aot_obj.u64("unmapped_instructions", aot.unmapped_instructions)
+    aot_obj.f64("jit_coverage_pct", aot.jit_coverage_pct)
+    aot_obj.u64("pdata_functions", aot.pdata_functions)
+    aot_obj.u64("total_code_bytes", aot.total_code_bytes)
+    aot_obj.val("top_unmapped_mnemonics", .Array { items: unm })
+
+    let dn = report.dotnet
+    let dn_obj = JsonObj.with_capacity(9)
+    dn_obj.u64("pure_il_count", dn.pure_il_count)
+    dn_obj.u64("r2r_count", dn.r2r_count)
+    dn_obj.u64("mixed_mode_count", dn.mixed_mode_count)
+    dn_obj.u64("apphost_count", dn.apphost_count)
+    dn_obj.u64("unity_mono_count", dn.unity_mono_count)
+    dn_obj.u64("unity_il2cpp_count", dn.unity_il2cpp_count)
+    dn_obj.u64("native_non_dotnet_count", dn.native_non_dotnet_count)
+    dn_obj.str_array("runtime_configs", dn.runtime_configs)
+    dn_obj.str_array("global_metadata_dat", dn.global_metadata_dat)
+
+    let rh = report.runtime_hazards
+    let rh_obj = JsonObj.with_capacity(10)
+    rh_obj.u64("ldmxcsr_count", rh.ldmxcsr_count)
+    rh_obj.u64("stmxcsr_count", rh.stmxcsr_count)
+    rh_obj.u64("x87_op_count", rh.x87_op_count)
+    rh_obj.u64("avx_narrow_count", rh.avx_narrow_count)
+    rh_obj.u64("approx_fp_count", rh.approx_fp_count)
+    rh_obj.u64("lock_rmw_count", rh.lock_rmw_count)
+    rh_obj.u64("loop_branch_count", rh.loop_branch_count)
+    rh_obj.u64("rwx_section_count", rh.rwx_section_count)
+    rh_obj.str_array("notable_imports", rh.notable_imports)
+    rh_obj.bool("v8_or_cohtml_detected", rh.v8_or_cohtml_detected)
+
+    let m = report.suggested_manifest
+    let m_obj = JsonObj.with_capacity(9)
+    m_obj.opt_str("id", m.id)
+    m_obj.opt_str("name", m.name)
+    m_obj.opt_str("exe", m.exe)
+    m_obj.opt_str("win_dir", m.win_dir)
+    m_obj.opt_str("log_name", m.log_name)
+    m_obj.opt_str("steam_app_id", m.steam_app_id)
+    m_obj.bool("v8_jitless", m.v8_jitless ?? false)
+    m_obj.opt_str("written_path", manifest_written_to)
+    m_obj.str("toml", report.suggested_manifest_toml)
+
+    let o = JsonObj.with_capacity(18)
+    o.val("compatibility", compatibility_json(compatibility))
+    o.str("game_dir", report.game_dir)
+    o.opt_str("main_exe", report.main_exe)
+    o.u64("binaries_scanned", report.binaries_scanned)
+    o.u64("exe_count", report.exe_count)
+    o.u64("dll_count", report.dll_count)
+    o.u64("pe_parse_count", report.pe_parse_count)
+    o.opt_str("steam_app_id", report.steam_app_id)
+    o.str("readiness", report.readiness.as_str())
+    o.str_array("blockers", report.blockers)
+    o.val("imports", imp_obj.build())
+    o.val("graphics", gfx_obj.build())
+    o.val("anti_tamper", ac_obj.build())
+    o.val("aot_coverage", aot_obj.build())
+    o.val("dotnet", dn_obj.build())
+    o.val("runtime_hazards", rh_obj.build())
+    o.val("manifest", m_obj.build())
+    o.opt_str("recorded_tsv", recorded_tsv)
+    o.build()
+}
+
+// ---------------------------------------------------------------------------
+// 12. VFS resolve, bundles list, steam scan, and port-runner
+// ---------------------------------------------------------------------------
+
+/// One VFS mount table entry.
+@derive(Eq, Show)
+pub struct VfsMountDto {
+    pub windows_prefix: str
+    pub host_path: str
+    pub description: str
+}
+
+/// Host target for a mounted VFS path resolution.
+@derive(Eq, Show)
+pub struct VfsResolvedTarget {
+    pub host_path: str
+    pub mount: str
+    pub exists: bool
+}
+
+/// One VFS resolution outcome.
+@derive(Eq, Show)
+pub struct VfsResolutionDto {
+    pub query: str
+    pub absolute_windows_path: str
+    pub resolved: Option<VfsResolvedTarget>
+}
+
+/// Structured JSON payload for `port-factory vfs-resolve --json`.
+pub fn vfs_resolve_data_json(
+    cwd: str,
+    mounts: [VfsMountDto],
+    resolutions: [VfsResolutionDto],
+) -> JsonValue {
+    let m_items: Vec<JsonValue> = Vec.with_capacity(mounts.len())
+    for m in mounts {
+        let mo = JsonObj.with_capacity(3)
+        mo.str("windows_prefix", m.windows_prefix)
+        mo.str("host_path", m.host_path)
+        mo.str("description", m.description)
+        m_items.push(mo.build())
+    }
+    let r_items: Vec<JsonValue> = Vec.with_capacity(resolutions.len())
+    for r in resolutions {
+        let ro = JsonObj.with_capacity(6)
+        ro.str("query", r.query)
+        ro.str("absolute_windows_path", r.absolute_windows_path)
+        match r.resolved {
+            .Some(t) => {
+                ro.bool("mounted", true)
+                ro.str("host_path", t.host_path)
+                ro.str("mount", t.mount)
+                ro.bool("exists", t.exists)
+            }
+            .None => {
+                ro.bool("mounted", false)
+                ro.null("host_path")
+                ro.null("mount")
+                ro.bool("exists", false)
+            }
+        }
+        r_items.push(ro.build())
+    }
+    let o = JsonObj.with_capacity(3)
+    o.str("cwd", cwd)
+    o.val("mounts", .Array { items: m_items })
+    o.val("resolutions", .Array { items: r_items })
+    o.build()
+}
+
+/// Structured JSON payload for `port-factory bundles --json`.
+pub fn bundles_list_data_json(
+    bundles: [PackagedBundleInfo],
+    volumes: [ExternalVolumeInfo],
+) -> JsonValue {
+    let b_items: Vec<JsonValue> = Vec.with_capacity(bundles.len())
+    for b in bundles {
+        let bo = JsonObj.with_capacity(13)
+        bo.str("name", b.name)
+        bo.str("path", b.path)
+        bo.u64("size_bytes", b.size_bytes)
+        bo.str("platform", b.platform)
+        bo.str("signing", b.signing)
+        bo.str("bundle_id", b.bundle_id)
+        bo.str("runtime", b.runtime)
+        bo.str("game_exe", b.game_exe)
+        bo.u64("aot_modules", b.aot_modules)
+        bo.bool("has_metal_irconverter", b.has_metal_irconverter)
+        bo.bool("has_dxilconv", b.has_dxilconv)
+        bo.bool("has_moltenvk", b.has_moltenvk)
+        bo.bool("is_symlinked_game", b.is_symlinked_game)
+        b_items.push(bo.build())
+    }
+    let v_items: Vec<JsonValue> = Vec.with_capacity(volumes.len())
+    for v in volumes {
+        let vo = JsonObj.with_capacity(4)
+        vo.str("name", v.name)
+        vo.str("path", v.path)
+        vo.u64("free_bytes", v.free_bytes)
+        vo.u64("total_bytes", v.total_bytes)
+        v_items.push(vo.build())
+    }
+    let o = JsonObj.with_capacity(4)
+    o.u64("bundles_count", bundles.len())
+    o.val("bundles", .Array { items: b_items })
+    o.u64("external_volumes_count", volumes.len())
+    o.val("external_volumes", .Array { items: v_items })
+    o.build()
+}
+
+/// Decoupled DTO for one installed game in `steam-scan`.
+@derive(Eq, Show)
+pub struct SteamInstalledGameDto {
+    pub app_id: str
+    pub name: str
+    pub source_label: str
+    pub install_dir: str
+    pub size_on_disk_bytes: u64
+    pub build_id: str
+    pub platform: str
+    pub primary_exe: Option<str>
+    pub pe_count: u64
+    pub total_imports: u64
+    pub resolved_imports: u64
+    pub compatibility: factory_catalogs.compatibility.Platforms
+    pub engine_profile: str
+}
+
+/// Decoupled DTO for one owned game in `steam-scan`.
+@derive(Eq, Show)
+pub struct SteamOwnedGameDto {
+    pub app_id: u32
+    pub title: str
+    pub engine_hint: str
+    pub installed: bool
+    pub install_source: Option<str>
+    pub playtime_minutes: u64
+}
+
+/// Decoupled DTO mirroring `steam_library::SteamLibraryScanReport`.
+@derive(Eq, Show)
+pub struct SteamLibraryScanDto {
+    pub users_count: u64
+    pub library_folders: Vec<str>
+    pub installed_games: Vec<SteamInstalledGameDto>
+    pub owned_games: Vec<SteamOwnedGameDto>
+}
+
+/// Structured JSON payload for `port-factory steam-scan --json`.
+pub fn steam_scan_data_json(report: SteamLibraryScanDto, html_path: Option<str>) -> JsonValue {
+    let inst: Vec<JsonValue> = Vec.with_capacity(report.installed_games.len())
+    for g in report.installed_games {
+        let go = JsonObj.with_capacity(13)
+        go.str("app_id", g.app_id)
+        go.str("name", g.name)
+        go.str("source", g.source_label)
+        go.str("install_dir", g.install_dir)
+        go.u64("size_on_disk_bytes", g.size_on_disk_bytes)
+        go.str("build_id", g.build_id)
+        go.str("platform", g.platform)
+        go.opt_str("primary_exe", g.primary_exe)
+        go.u64("pe_count", g.pe_count)
+        go.u64("total_imports", g.total_imports)
+        go.u64("resolved_imports", g.resolved_imports)
+        go.val("compatibility", compatibility_json(g.compatibility))
+        go.str("engine_profile", g.engine_profile)
+        inst.push(go.build())
+    }
+    let owned: Vec<JsonValue> = Vec.with_capacity(report.owned_games.len())
+    for g in report.owned_games {
+        let go = JsonObj.with_capacity(6)
+        go.u64("app_id", g.app_id.to_u64())
+        go.str("title", g.title)
+        go.str("engine_hint", g.engine_hint)
+        go.bool("installed", g.installed)
+        go.opt_str("install_source", g.install_source)
+        go.u64("playtime_minutes", g.playtime_minutes)
+        owned.push(go.build())
+    }
+    let o = JsonObj.with_capacity(8)
+    o.u64("users_count", report.users_count)
+    o.u64("library_folders_count", report.library_folders.len())
+    o.u64("installed_games_count", report.installed_games.len())
+    o.u64("owned_games_count", report.owned_games.len())
+    o.opt_str("html_path", html_path)
+    o.str_array("library_folders", report.library_folders)
+    o.val("installed_games", .Array { items: inst })
+    o.val("owned_games", .Array { items: owned })
+    o.build()
+}
+
+/// Summary DTO for `port-runner --no-run --json`.
+@derive(Show)
+pub struct PortRunnerNoRunDto {
+    pub target_exe: str
+    pub exe_base: u64
+    pub preferred_base: u64
+    pub total_modules: u64
+    pub pe_modules: u64
+    pub builtin_modules: u64
+    pub load_elapsed_ms: u64
+    pub unresolved: Map<str, Vec<str>>
+}
+
+/// Structured JSON payload for `port-runner --no-run --json`.
+pub fn port_runner_no_run_data_json(
+    info: PortRunnerNoRunDto,
+    move ops_report: Option<JsonValue>,
+) -> JsonValue {
+    let unresolved_count: u64 = 0
+    let keys = info.unresolved.keys_view()
+    for i in 0u64..keys.len() {
+        if info.unresolved.get_view(keys[i]) is .Some(syms) {
+            unresolved_count = sat_add_u64(unresolved_count, syms.len())
+        }
+    }
+    let o = JsonObj.with_capacity(10)
+    o.str("target", info.target_exe)
+    o.str("exe_base", fmt_hex_prefixed(info.exe_base, 1))
+    o.str("preferred_base", fmt_hex_prefixed(info.preferred_base, 1))
+    o.u64("total_modules", info.total_modules)
+    o.u64("pe_modules", info.pe_modules)
+    o.u64("builtin_modules", info.builtin_modules)
+    o.u64("load_elapsed_ms", info.load_elapsed_ms)
+    o.u64("unresolved_count", unresolved_count)
+    o.val("unresolved_by_dll", str_map_of_vecs_json(info.unresolved))
+    o.val("ops_report", ops_report.unwrap_or(.Null))
+    o.build()
+}
+
+/// Summary DTO for `port-runner --json` live execution / run-limit summary.
+@derive(Show)
+pub struct PortRunnerRunDto {
+    pub target_exe: str
+    pub stop_reason: str
+    pub frames_presented: u64
+    pub elapsed_ms: u64
+    pub max_frames: Option<u64> = .None
+    pub timeout_secs: Option<f64> = .None
+    pub guest_exit_code: Option<u32> = .None
+}
+
+/// Structured JSON payload for `port-runner --json`.
+pub fn port_runner_run_data_json(info: PortRunnerRunDto) -> JsonValue {
+    let o = JsonObj.with_capacity(7)
+    o.str("target", info.target_exe)
+    o.str("stop_reason", info.stop_reason)
+    o.u64("frames_presented", info.frames_presented)
+    o.u64("elapsed_ms", info.elapsed_ms)
+    match info.max_frames {
+        .Some(v) => o.u64("max_frames", v)
+        .None => o.null("max_frames")
+    }
+    match info.timeout_secs {
+        .Some(v) => o.f64("timeout_secs", v)
+        .None => o.null("timeout_secs")
+    }
+    match info.guest_exit_code {
+        .Some(v) => o.u64("guest_exit_code", v.to_u64())
+        .None => o.null("guest_exit_code")
+    }
+    o.build()
+}

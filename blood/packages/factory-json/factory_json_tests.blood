@@ -1,0 +1,1057 @@
+/// Contract tests against all 14 `macos/ASPF/Tests/ASPFTests/Fixtures/*.json`
+/// fixtures (requiring `std.sys.Fs` / `std.sys.SystemFs`) plus pure, cacheable
+/// unit tests covering RFC 8259 escaping, non-finite floats, strict parsing,
+/// error envelopes, `LauncherMetadata`, `ProgressEvent`, `shader`, and `reports`.
+namespace factory_json
+
+priv const FIXTURES_DIR: str = "../macos/ASPF/Tests/ASPFTests/Fixtures"
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(FIXTURES_DIR, name)
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            ""
+        }
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn assert_roundtrip_exact(
+    name: str,
+    orig_raw: str,
+    compact_out: str,
+    pretty_out: str,
+) needs { std.r#test.Asserts } fails { JsonError } {
+    let orig = parse_json(orig_raw)?
+    let rt_compact = parse_json(compact_out)?
+    let rt_pretty = parse_json(pretty_out)?
+    if json_diff(orig, rt_compact, "$") is .Some(msg) {
+        std.r#test.assert_eq_str("$name compact structural diff", msg, "")
+    }
+    if json_diff(orig, rt_pretty, "$") is .Some(msg) {
+        std.r#test.assert_eq_str("$name pretty structural diff", msg, "")
+    }
+    assert json_structurally_equal(orig, rt_compact)
+    std.r#test.assert_eq_str("$name canonical compact", canonicalize_json(rt_compact), canonicalize_json(orig))
+    std.r#test.assert_eq_str("$name canonical pretty", canonicalize_json(rt_pretty), canonicalize_json(orig))
+}
+
+priv fn assert_envelope_roundtrip<T>(
+    name: str,
+    raw: str,
+    env: TypedEnvelope<T>,
+    encode_data: (mut std.json.Writer, T) -> (),
+    parse_data_only: str -> Result<T, JsonError>,
+) needs { std.r#test.Asserts } fails { JsonError } {
+    assert env.schema_version == SCHEMA_VERSION
+    assert env.ok == (env.exit_code == exit_codes.OK)
+    let compact = typed_envelope_to_json(env, encode_data)
+    let pretty = typed_envelope_to_json_pretty(env, encode_data)
+    assert_roundtrip_exact(name, raw, compact, pretty)?
+    // Also exercise the standalone payload parser `parse_<type>` on `data`.
+    if env.data is .Some(d) {
+        let w = std.json.Writer.with_capacity(512)
+        encode_data(mut w, d)
+        let data_json = w.finish()
+        let reparsed = match parse_data_only(data_json) {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+        let w2 = std.json.Writer.with_capacity(512)
+        encode_data(mut w2, reparsed)
+        let data_json2 = w2.finish()
+        assert_roundtrip_exact("$name data-only", data_json, data_json2, pretty_from_compact(data_json2))?
+    }
+}
+
+priv fn find_prereq(
+    rows: [SetupPrerequisite],
+    id: str,
+) -> Option<SetupPrerequisite> {
+    for r in rows {
+        if r.id == id { return .Some(r.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. All 14/14 ASPF fixture contract tests + directory completeness check
+// ---------------------------------------------------------------------------
+
+test "aspf fixtures all 14 parse round trip structurally equal and none untested" {
+    provide { std.sys.SystemFs } {
+        let tested: Set<str> = Set.new()
+
+        // 1. accounts.json
+        let f_accounts = "accounts.json"
+        let raw_accounts = read_fixture(f_accounts)
+        let env_accounts = parse_accounts_envelope(raw_accounts)?
+        assert env_accounts.command == "store" && env_accounts.ok && env_accounts.error.is_none()
+        let .Some(accounts) = env_accounts.data else {
+            assert false
+            return
+        }
+        assert accounts.stores.len() == 2
+        assert accounts.stores[0].store == "steam" && accounts.stores[0].active == "default"
+        assert accounts.stores[0].local_users.is_present()
+        assert accounts.stores[1].store == "epic" && accounts.stores[1].local_users.is_absent()
+        assert_envelope_roundtrip(
+            f_accounts,
+            raw_accounts,
+            env_accounts,
+            { mut w, d => write_accounts(mut w, d) },
+            { s => try parse_accounts(s) },
+        )?
+        let _ = tested.insert(f_accounts)
+
+        // 2. bundle-verify.json
+        let f_bv = "bundle-verify.json"
+        let raw_bv = read_fixture(f_bv)
+        let env_bv = parse_bundle_verify_envelope(raw_bv)?
+        assert env_bv.command == "bundle-verify"
+        assert !env_bv.ok && env_bv.exit_code == exit_codes.VERIFICATION_FAILED
+        assert env_bv.error == .Some("1 bundle(s) failed verification")
+        let .Some(bv) = env_bv.data else {
+            assert false
+            return
+        }
+        assert bv.bundles_verified == 3 && bv.passed_bundles == 2 && bv.failed_bundles == 1
+        assert bv.bundles.len() == 3
+        assert bv.bundles[0].app_path == "Missing.app" && !bv.bundles[0].passed
+        assert bv.bundles[0].gpu_family.is_none()
+        assert bv.bundles[0].checks[0].status == .Fail
+        assert bv.bundles[1].app_path == "Native.app" && bv.bundles[1].passed && bv.bundles[1].pass_count == 22
+        assert bv.bundles[2].app_path == "Sealed.app" && bv.bundles[2].gpu_family == .Some("Apple9")
+        assert_envelope_roundtrip(
+            f_bv,
+            raw_bv,
+            env_bv,
+            { mut w, d => write_bundle_verify(mut w, d) },
+            { s => try parse_bundle_verify(s) },
+        )?
+        let _ = tested.insert(f_bv)
+
+        // 3. bundles.json
+        let f_bundles = "bundles.json"
+        let raw_bundles = read_fixture(f_bundles)
+        let env_bundles = parse_bundles_envelope(raw_bundles)?
+        assert env_bundles.command == "bundles" && env_bundles.ok
+        let .Some(bundles) = env_bundles.data else {
+            assert false
+            return
+        }
+        assert bundles.bundles_count == 1 && bundles.bundles.len() == 1
+        assert bundles.bundles[0].name == "Sample" && bundles.bundles[0].platform == "macOS"
+        assert bundles.external_volumes_count == 0 && bundles.external_volumes.is_empty()
+        assert_envelope_roundtrip(
+            f_bundles,
+            raw_bundles,
+            env_bundles,
+            { mut w, d => write_bundles(mut w, d) },
+            { s => try parse_bundles(s) },
+        )?
+        let _ = tested.insert(f_bundles)
+
+        // 4. check-updates.json
+        let f_upd = "check-updates.json"
+        let raw_upd = read_fixture(f_upd)
+        let env_upd = parse_check_updates_envelope(raw_upd)?
+        assert env_upd.command == "check-updates" && env_upd.ok
+        let .Some(upd) = env_upd.data else {
+            assert false
+            return
+        }
+        assert upd.status == .BothUpdatesAvailable
+        assert upd.current.app_version == "1.0.0" && upd.current.sdk_version == .Some("1.0.0")
+        assert upd.current.shader_namespace == .Some("test")
+        let .Some(lat) = upd.latest else {
+            assert false
+            return
+        }
+        assert lat.schema_version == 1 && lat.version == "1.1.0"
+        assert lat.release_url == "https://example.org/v1.1.0" && !lat.signed && !lat.notarized
+        assert lat.runtime_sdk is .Present { value } && value.sdk_version == "1.1.0"
+        assert_envelope_roundtrip(
+            f_upd,
+            raw_upd,
+            env_upd,
+            { mut w, d => write_check_updates(mut w, d) },
+            { s => try parse_check_updates(s) },
+        )?
+        let _ = tested.insert(f_upd)
+
+        // 5. compatibility.json
+        let f_compat = "compatibility.json"
+        let raw_compat = read_fixture(f_compat)
+        let env_compat = parse_compatibility_envelope(raw_compat)?
+        assert env_compat.command == "compatibility" && env_compat.ok
+        let .Some(compat) = env_compat.data else {
+            assert false
+            return
+        }
+        assert compat.schema_version == 1 && compat.store == "steam" && compat.app_id == "42" && !compat.installed
+        assert compat.compatibility.macos.tier == .Untested && compat.compatibility.ios.tier == .Untested
+        assert compat.compatibility.macos.graphics_apis == ["unknown"]
+        assert compat.compatibility.macos.import_coverage.is_none() && compat.compatibility.macos.evidence.is_none()
+        assert_envelope_roundtrip(
+            f_compat,
+            raw_compat,
+            env_compat,
+            { mut w, d => write_compatibility(mut w, d) },
+            { s => try parse_compatibility(s) },
+        )?
+        let _ = tested.insert(f_compat)
+
+        // 6. estimate-storage.json
+        let f_est = "estimate-storage.json"
+        let raw_est = read_fixture(f_est)
+        let env_est = parse_estimate_storage_envelope(raw_est)?
+        assert env_est.command == "estimate-storage" && env_est.ok
+        let .Some(est) = env_est.data else {
+            assert false
+            return
+        }
+        assert est.source_bytes == 0 && est.destination_free_bytes == 1_152_161_681_408
+        assert est.apfs_clone_expected && est.same_filesystem && est.fits_estimate && est.fits_full_copy
+        assert est.device_free_bytes.is_none() && est.device_fits_payload.is_none()
+        assert est.profile == "full" && est.opaque_archives.is_empty()
+        assert est.memory.pe_virtual_image_bytes == 0
+        assert_envelope_roundtrip(
+            f_est,
+            raw_est,
+            env_est,
+            { mut w, d => write_estimate_storage(mut w, d) },
+            { s => try parse_estimate_storage(s) },
+        )?
+        let _ = tested.insert(f_est)
+
+        // 7. ios-devices.json
+        let f_dev = "ios-devices.json"
+        let raw_dev = read_fixture(f_dev)
+        let env_dev = parse_ios_devices_envelope(raw_dev)?
+        assert env_dev.command == "ios-devices" && env_dev.ok
+        let .Some(devs) = env_dev.data else {
+            assert false
+            return
+        }
+        assert devs.devices.len() == 1
+        assert devs.devices[0].fidelity == "physical" && devs.devices[0].free_bytes.is_none()
+        assert devs.devices[0].gpu_family.is_absent()
+        assert_envelope_roundtrip(
+            f_dev,
+            raw_dev,
+            env_dev,
+            { mut w, d => write_ios_devices(mut w, d) },
+            { s => try parse_ios_devices(s) },
+        )?
+        let _ = tested.insert(f_dev)
+
+        // 8. ios-identities.json
+        let f_ids = "ios-identities.json"
+        let raw_ids = read_fixture(f_ids)
+        let env_ids = parse_ios_identities_envelope(raw_ids)?
+        assert env_ids.command == "ios-identities" && env_ids.ok
+        let .Some(ids) = env_ids.data else {
+            assert false
+            return
+        }
+        assert ids.identities.len() == 1 && ids.identities[0].team_ids == ["TESTTEAM"]
+        assert ids.identities[0].profile_expirations.is_absent()
+        assert_envelope_roundtrip(
+            f_ids,
+            raw_ids,
+            env_ids,
+            { mut w, d => write_ios_identities(mut w, d) },
+            { s => try parse_ios_identities(s) },
+        )?
+        let _ = tested.insert(f_ids)
+
+        // 9. list-installed.json
+        let f_inst = "list-installed.json"
+        let raw_inst = read_fixture(f_inst)
+        let env_inst = parse_list_installed_envelope(raw_inst)?
+        assert env_inst.command == "store" && env_inst.ok
+        let .Some(inst) = env_inst.data else {
+            assert false
+            return
+        }
+        assert inst.stores.len() == 2 && inst.stores[0].is_complete && inst.stores[0].total == 1
+        assert inst.stores[0].games.len() == 1 && inst.stores[0].games[0].app_id == "42"
+        assert inst.stores[0].games[0].platform.is_null() && inst.stores[0].games[0].platforms.is_absent()
+        assert inst.stores[0].games[0].playtime_minutes.is_absent()
+        assert inst.stores[1].games.is_empty() && inst.stores[1].total == 0
+        assert_envelope_roundtrip(
+            f_inst,
+            raw_inst,
+            env_inst,
+            { mut w, d => write_store_catalog(mut w, d) },
+            { s => try parse_list_installed(s) },
+        )?
+        let _ = tested.insert(f_inst)
+
+        // 10. list-owned.json
+        let f_owned = "list-owned.json"
+        let raw_owned = read_fixture(f_owned)
+        let env_owned = parse_list_owned_envelope(raw_owned)?
+        assert env_owned.command == "store" && env_owned.ok
+        let .Some(owned) = env_owned.data else {
+            assert false
+            return
+        }
+        assert owned.stores.len() == 2 && !owned.stores[0].is_complete && owned.stores[0].warnings.len() == 2
+        assert owned.stores[0].games[0].platform.is_absent() && owned.stores[0].games[0].platforms.is_present()
+        assert owned.stores[0].games[0].playtime_minutes == .Present { value: 0 }
+        assert owned.stores[1].warnings.len() == 1
+        assert_envelope_roundtrip(
+            f_owned,
+            raw_owned,
+            env_owned,
+            { mut w, d => write_store_catalog(mut w, d) },
+            { s => try parse_list_owned(s) },
+        )?
+        let _ = tested.insert(f_owned)
+
+        // 11. sdk-info.json
+        let f_sdk = "sdk-info.json"
+        let raw_sdk = read_fixture(f_sdk)
+        let env_sdk = parse_sdk_info_envelope(raw_sdk)?
+        assert env_sdk.command == "sdk-info" && env_sdk.ok
+        let .Some(sdk) = env_sdk.data else {
+            assert false
+            return
+        }
+        assert sdk.mode == "sdk" && sdk.verified && sdk.sdk_version == "0.1.0"
+        assert sdk.targets == ["macos"] && sdk.files == .Present { value: 38 }
+        assert sdk.metal_toolchain_id.is_absent()
+        assert_envelope_roundtrip(
+            f_sdk,
+            raw_sdk,
+            env_sdk,
+            { mut w, d => write_sdk_info(mut w, d) },
+            { s => try parse_sdk_info(s) },
+        )?
+        let _ = tested.insert(f_sdk)
+
+        // 12. setup-check.json
+        let f_setup = "setup-check.json"
+        let raw_setup = read_fixture(f_setup)
+        let env_setup = parse_setup_check_envelope(raw_setup)?
+        assert env_setup.command == "setup-check" && env_setup.ok
+        let .Some(setup) = env_setup.data else {
+            assert false
+            return
+        }
+        assert setup.prerequisites.len() == 10
+        assert setup.can_build_macos_sealed && setup.can_build_macos_unsealed && setup.can_build_ios_sealed
+        assert !setup.can_deploy_ios_usb && !setup.requires_rust && !setup.requires_python
+        let .Some(rt_sdk) = find_prereq(setup.prerequisites, "runtime_sdk") else {
+            assert false
+            return
+        }
+        assert rt_sdk.status == .Ok && rt_sdk.verified == .Present { value: true }
+        let .Some(msc) = find_prereq(setup.prerequisites, "metal_shader_converter") else {
+            assert false
+            return
+        }
+        assert msc.optional == .Present { value: true } && msc.status == .Missing
+        assert msc.has_sample_mask == .Present { value: false }
+        let .Some(dxil) = find_prereq(setup.prerequisites, "dxilconv") else {
+            assert false
+            return
+        }
+        assert dxil.optional == .Present { value: true } && dxil.has_sample_mask.is_absent()
+        assert_envelope_roundtrip(
+            f_setup,
+            raw_setup,
+            env_setup,
+            { mut w, d => write_setup_check(mut w, d) },
+            { s => try parse_setup_check(s) },
+        )?
+        let _ = tested.insert(f_setup)
+
+        // 13. shader-capture-inspect.json
+        let f_cap = "shader-capture-inspect.json"
+        let raw_cap = read_fixture(f_cap)
+        let env_cap = parse_shader_capture_inspect_envelope(raw_cap)?
+        assert env_cap.command == "shader-capture-inspect" && env_cap.ok
+        let .Some(cap) = env_cap.data else {
+            assert false
+            return
+        }
+        assert cap.ios_supported == 0 && cap.ios_unsupported == 0 && cap.pso_recipes == 0
+        assert cap.standalone_requests == 0 && cap.issues.is_empty()
+        assert cap.sources.shaders == ["/tmp/sample/cache"] && cap.sources.pipelines.is_empty()
+        assert_envelope_roundtrip(
+            f_cap,
+            raw_cap,
+            env_cap,
+            { mut w, d => write_shader_capture_inspect(mut w, d) },
+            { s => try parse_shader_capture_inspect(s) },
+        )?
+        let _ = tested.insert(f_cap)
+
+        // 14. status.json
+        let f_status = "status.json"
+        let raw_status = read_fixture(f_status)
+        let env_status = parse_status_envelope(raw_status)?
+        assert env_status.command == "store" && env_status.ok
+        let .Some(st) = env_status.data else {
+            assert false
+            return
+        }
+        assert st.stores.len() == 2
+        assert st.stores[0].store == "steam" && st.stores[0].username.is_null() && st.stores[0].steam_id64.is_null()
+        assert st.stores[0].local_client_remembered == .Present { value: false }
+        assert st.stores[0].display_name.is_absent() && st.stores[0].warning.is_absent()
+        assert st.stores[1].store == "epic" && st.stores[1].display_name.is_null()
+        assert st.stores[1].warning == .Present { value: "install legendary first" }
+        assert st.stores[1].username.is_absent() && st.stores[1].steam_id64.is_absent()
+        assert_envelope_roundtrip(
+            f_status,
+            raw_status,
+            env_status,
+            { mut w, d => write_status(mut w, d) },
+            { s => try parse_status(s) },
+        )?
+        let _ = tested.insert(f_status)
+
+        // Verify directory contains no untested `.json` fixtures beyond these 14.
+        assert tested.len() == 14
+        let entries = try { std.sys.Fs.list(FIXTURES_DIR)? } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let disk_json_count: u64 = 0
+        for ent in entries {
+            if ent.name.ends_with(".json") {
+                disk_json_count += 1
+                if !tested.contains(ent.name) {
+                    std.r#test.assert_eq_str("untested fixture on disk", ent.name, "")
+                }
+            }
+        }
+        assert disk_json_count == 14
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure (cacheable) unit tests
+// ---------------------------------------------------------------------------
+
+test "rfc 8259 string escaping handles all control bytes quotes slashes and utf8" {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("a\"b\\c")
+    sb.push_byte(0x08)
+    sb.push_byte(0x0C)
+    sb.push_byte('\n')
+    sb.push_byte('\r')
+    sb.push_byte('\t')
+    sb.push_byte(0x00)
+    sb.push_byte(0x07)
+    sb.push_byte(0x1B)
+    sb.push_byte(0x1F)
+    sb.push_str("é▀▄日本語")
+    let raw = std.bytes.Bytes.into_str(move sb)?
+    let encoded = encode_json_string(raw)
+    std.r#test.assert_eq_str(
+        "escaped control bytes",
+        encoded,
+        "\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u0007\\u001b\\u001fé▀▄日本語\"",
+    )
+    let parsed = parse_json(encoded)?
+    assert parsed.as_str() == .Some(raw)
+    // Verify no raw control byte < 0x20 appears in encoded output.
+    for i in 0u64..encoded.len() {
+        assert encoded.byte(i) >= 0x20
+    }
+    // Verify unescaped control byte 0x01 inside a JSON string is rejected.
+    let cb = std.bytes.Bytes.new()
+    cb.push_byte('"')
+    cb.push_byte(0x01)
+    cb.push_byte('"')
+    let raw_ctrl = std.bytes.Bytes.into_str(move cb)?
+    assert (try parse_json(raw_ctrl)).is_err()
+}
+
+test "non finite floats emit null in infallible mode and fail in strict mode" {
+    let o = JsonObj.new()
+    o.f64("nan_val", std.f64.NAN)
+    o.f64("pos_val", std.f64.INFINITY)
+    o.f64("neg_val", std.f64.NEG_INFINITY)
+    o.f64("neg_zero", -0.0)
+    o.f64("ok", 99.5)
+    let val = o.build()
+    let compact = val.to_json()
+    assert !compact.contains("NaN") && !compact.contains("Infinity") && !compact.contains("inf")
+    let parsed = parse_json(compact)?
+    assert parsed.get("nan_val") is .Some(n) && n.is_null()
+    assert parsed.get("pos_val") is .Some(n) && n.is_null()
+    assert parsed.get("neg_val") is .Some(n) && n.is_null()
+    assert parsed.get("neg_zero") is .Some(n) && n.as_f64() == .Some(0.0)
+    assert parsed.get("ok") is .Some(n) && n.as_f64() == .Some(99.5)
+
+    let strict_res = try val.to_json_strict()
+    assert strict_res is .Err(e) && e.kind == .NonFiniteFloat
+    assert (try require_finite_f64(std.f64.INFINITY, "pct")) is .Err(e) && e.kind == .NonFiniteFloat
+    assert (try require_finite_f64(std.f64.NAN, "pct")) is .Err(e) && e.kind == .NonFiniteFloat
+    assert require_finite_f64(42.25, "pct")? == 42.25
+
+    // Overflowing float literal must fail parsing instead of becoming Infinity.
+    let overflow = try parse_json("1e309")
+    assert overflow.is_err()
+}
+
+test "parser rejects malformed json surrogates leading zeros and integer overflow" {
+    let bad_inputs = [
+        "",
+        "   ",
+        "{",
+        "[1, 2,]",
+        "{\"a\": 1,}",
+        "{\"a\" 1}",
+        "1 2",
+        "true false",
+        "'single'",
+        "01",
+        "-01",
+        "-",
+        "-.5",
+        ".5",
+        "1.",
+        "+1",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "\"\\x41\"",
+        "\"\\uD800\"",
+        "\"\\uDC00\"",
+        "\"\\uD800\\u0041\"",
+        "\"unterminated",
+        "99999999999999999999999999999",
+        "-99999999999999999999999999999",
+    ]
+    for s in bad_inputs {
+        let res = try parse_json(s)
+        assert res.is_err()
+    }
+    // Valid surrogate pair U+1F680 (rocket) decodes cleanly.
+    let rocket = parse_json("\"\\uD83D\\uDE80\"")?
+    assert rocket.as_str() == .Some("🚀")
+
+    // Exact i64::MIN and u64::MAX round-trip cleanly.
+    let big = parse_json("{\"max\":18446744073709551615,\"min\":-9223372036854775808}")?
+    assert big.get("max") is .Some(m) && m.as_u64() == .Some(std.u64.MAX)
+    assert big.get("min") is .Some(m) && m.as_i64() == .Some(std.i64.MIN)
+}
+
+test "typed parsers reject missing required fields wrong types and bad schema versions" {
+    // Missing required field on envelope.
+    let r1 = try parse_envelope("{\"schema_version\":1,\"command\":\"scan\",\"ok\":true,\"exit_code\":0,\"data\":null}")
+    assert r1 is .Err(e) && e.kind == .MissingField
+
+    // Unsupported schema version.
+    let r2 = try parse_envelope("{\"schema_version\":2,\"command\":\"scan\",\"ok\":true,\"exit_code\":0,\"data\":null,\"error\":null}")
+    assert r2 is .Err(e) && e.kind == .UnsupportedSchemaVersion
+
+    // Wrong field type (string instead of bool, float instead of u64).
+    let r3 = try parse_envelope("{\"schema_version\":1,\"command\":\"scan\",\"ok\":\"yes\",\"exit_code\":0,\"data\":null,\"error\":null}")
+    assert r3 is .Err(e) && e.kind == .TypeMismatch
+
+    let r4 = try parse_bundles("{\"bundles_count\":1.5,\"bundles\":[],\"external_volumes_count\":0,\"external_volumes\":[]}")
+    assert r4 is .Err(e) && e.kind == .TypeMismatch
+
+    // Unknown enum tag.
+    let r5 = try parse_bundle_verify("{\"bundles_verified\":1,\"passed_bundles\":0,\"failed_bundles\":1,\"bundles\":[{\"app_path\":\"A.app\",\"steam_ipc\":\"none\",\"gpu_family\":null,\"passed\":false,\"pass_count\":0,\"warn_count\":0,\"fail_count\":1,\"checks\":[{\"name\":\"x\",\"status\":\"bogus\",\"detail\":\"d\"}]}]}")
+    assert r5 is .Err(e) && e.kind == .InvalidValue
+
+    // Unknown compatibility tier and blocker.
+    let r6 = try parse_platforms("{\"macos\":{\"tier\":\"gold\",\"reasons\":[],\"blockers\":[],\"graphics_apis\":[],\"import_coverage\":null,\"evidence\":null},\"ios\":{\"tier\":\"untested\",\"reasons\":[],\"blockers\":[],\"graphics_apis\":[],\"import_coverage\":null,\"evidence\":null}}")
+    assert r6 is .Err(e) && e.kind == .InvalidValue
+
+    // Error envelope rejects ok=true or null error.
+    let r7 = try parse_error_envelope("{\"schema_version\":1,\"command\":\"scan\",\"ok\":true,\"exit_code\":0,\"data\":null,\"error\":\"no\"}")
+    assert r7 is .Err(e) && e.kind == .InvalidValue
+    let r8 = try parse_error_envelope("{\"schema_version\":1,\"command\":\"scan\",\"ok\":false,\"exit_code\":1,\"data\":null,\"error\":null}")
+    assert r8 is .Err(e) && e.kind == .InvalidValue
+
+    // Unknown progress event and bad schema version.
+    let r9 = try parse_progress_event("{\"schema_version\":2,\"event\":\"complete\"}")
+    assert r9 is .Err(e) && e.kind == .UnsupportedSchemaVersion
+    let r10 = try parse_progress_event("{\"schema_version\":1,\"event\":\"unknown\"}")
+    assert r10 is .Err(e) && e.kind == .InvalidValue
+
+    // Missing field on launcher metadata and u32 overflow on size_of_image.
+    let r11 = try parse_launcher_metadata("{\"title\":\"T\"}")
+    assert r11 is .Err(e) && e.kind == .MissingField
+    let r12 = try parse_launcher_metadata("{\"title\":\"T\",\"store\":\"steam\",\"app_id\":\"1\",\"steam_id\":\"1\",\"exe_rel\":\"a.exe\",\"cache_key\":\"k\",\"image_base\":5368709120,\"size_of_image\":5000000000,\"static_modules\":0,\"aot_count\":0,\"aot_dylib\":\"\",\"extra_dylibs\":[],\"namespace\":\"\",\"compiler\":\"native\",\"profile\":\"\",\"vulkan\":\"\"}")
+    assert r12 is .Err(e) && e.kind == .OutOfRange
+}
+
+test "envelope and error envelope formatting and exit codes are stable" {
+    let codes = [
+        exit_codes.OK,
+        exit_codes.RUNTIME_ERROR,
+        exit_codes.USAGE_ERROR,
+        exit_codes.UNRESOLVED_IMPORTS,
+        exit_codes.VERIFICATION_FAILED,
+        exit_codes.INCOMPATIBLE,
+        exit_codes.TIMEOUT,
+    ]
+    for i in 0u64..codes.len() {
+        assert exit_codes.name(codes[i]) != "GUEST_EXIT"
+        for j in (i + 1)..codes.len() {
+            assert codes[i] != codes[j]
+        }
+    }
+    assert exit_codes.name(42) == "GUEST_EXIT"
+
+    let err_env = JsonEnvelope.error("scan", exit_codes.USAGE_ERROR, "missing path")
+    let compact = err_env.to_json_compact()
+    let pretty = err_env.to_json_pretty()
+    assert pretty.contains("\n  \"schema_version\": 1,")
+    let parsed = parse_error_envelope(compact)?
+    assert parsed.command == "scan" && !parsed.ok && parsed.exit_code == 2
+    assert parsed.data.is_null() && parsed.error == .Some("missing path")
+
+    let data = JsonObj.new()
+    data.str("k", "v")
+    let status_env = JsonEnvelope.with_status("doctor", exit_codes.VERIFICATION_FAILED, data.build(), .Some("drift"))
+    assert !status_env.ok && status_env.exit_code == 4
+    let p_status = parse_error_envelope(status_env.to_json_pretty())?
+    assert p_status.data.get("k") is .Some(v) && v.as_str() == .Some("v")
+}
+
+test "launcher metadata constants helpers and round trip" {
+    assert LAUNCHER_METADATA_FILENAME == "launcher.json"
+    assert LAUNCHER_DEFAULT_STORE == "unknown"
+    assert STORE_STEAM == "steam" && STORE_EPIC == "epic"
+    assert is_numeric_steam_app_id("42") && !is_numeric_steam_app_id("") && !is_numeric_steam_app_id("42a")
+    assert normalize_launcher_store(.None) == "unknown"
+    assert normalize_launcher_store(.Some("  ")) == "unknown"
+    assert normalize_launcher_store(.Some(" epic ")) == "epic"
+
+    let meta = LauncherMetadata {
+        title: "Sample",
+        store: "steam",
+        app_id: "42",
+        steam_id: "42",
+        exe_rel: "bin/Sample.exe",
+        cache_key: "org.portfactory.steam.42",
+        image_base: 0x0000_0001_4000_0000,
+        size_of_image: 0x0020_0000,
+        static_modules: 2,
+        aot_count: 1234,
+        aot_dylib: "libaot.dylib",
+        extra_dylibs: ["libextra.dylib"],
+        ns: "pf2-native-0123456789abcdef0123456789abcdef",
+        compiler: "native",
+        profile: "strict",
+        vulkan: "",
+    }
+    assert meta.has_shader_namespace() && !meta.has_vulkan()
+    let compact = meta.to_json()
+    let pretty = meta.to_json_pretty()
+    assert compact.contains("\"namespace\":\"pf2-native-0123456789abcdef0123456789abcdef\"")
+    let decoded = parse_launcher_metadata(pretty)?
+    assert decoded == meta
+    assert json_structurally_equal(parse_json(compact)?, meta.to_json_value())
+}
+
+test "progress events round trip all five event variants" {
+    let lines = [
+        "{\"schema_version\":1,\"event\":\"progress\",\"percent\":21.5,\"phase\":\"fetch\",\"message\":\"Downloading\",\"bytes_done\":43,\"bytes_total\":200}",
+        "{\"schema_version\":1,\"event\":\"qr_challenge\",\"reset\":true}",
+        "{\"schema_version\":1,\"event\":\"qr_challenge\",\"line\":\"  ▀▄  \"}",
+        "{\"schema_version\":1,\"event\":\"login_url\",\"url\":\"https://example.org\"}",
+        "{\"schema_version\":1,\"event\":\"complete\",\"ok\":true,\"exit_code\":0,\"data\":{},\"command\":\"store\",\"error\":null}",
+        "{\"schema_version\":1,\"event\":\"error\",\"ok\":false,\"exit_code\":1,\"error\":\"Failed\",\"command\":\"store\",\"data\":null}",
+    ]
+    for line in lines {
+        let ev = parse_progress_event(line)?
+        let rt = ev.to_json()
+        assert_roundtrip_exact("progress", line, rt, ev.to_json_pretty())?
+    }
+}
+
+test "shader json preserves linked fragment lanes and dxil heap provenance" {
+    let outputs = shader_types.FragmentOutputs.empty()
+    outputs.colors[3] = .Some(shader_types.FragmentTarget { component: .Sint, mask: 2, width: 4 })
+    outputs.possibly_unwritten[3] = 2
+    outputs.colors[5] = .Some(shader_types.FragmentTarget { component: .Float, mask: 9, width: 4 })
+    outputs.unspecified_alpha = 1u8 << 5u8
+    outputs.colors[6] = .Some(shader_types.FragmentTarget { component: .Uint, mask: 1, width: 1 })
+    outputs.float_bits_to_uint = 1u8 << 6u8
+    let refl = shader_types.ShaderReflection {
+        stage: .Fragment,
+        function_name: "pixel",
+        resources: [],
+        needs_function_constants: false,
+        function_constants: [],
+        info: .LinkedFragment { outputs, discards: true },
+        json: "",
+    }
+    let rep = shader.reflection(refl, .NativeDxil)
+    assert rep.get("render_targets") is .Some(v) && v.as_u64() == .Some(3)
+    assert rep.get("integer_target_mask") is .Some(v) && v.as_u64() == .Some(72)
+    assert rep.get("discards") is .Some(v) && v.as_bool() == .Some(true)
+    assert rep.get("depth_export") is .Some(v) && v.as_str() == .Some("None")
+
+    let heap = shader.DxilResourceAccessDto {
+        class: .Uav,
+        space: std.u32.MAX,
+        register: std.u32.MAX,
+        resource_name: "Raw",
+        shape: .TypedOrTexture { component_type: .None },
+        binding: .Heap { index: 7 },
+        index_value: .Some(42),
+        root_index: .Some(shader.DxilRootIndexDto { offset: 12, shift: 16, mask: 255, add: std.u32.MAX }),
+        nonuniform: true,
+        flags: 3,
+        read: true,
+        write: true,
+        atomic: true,
+    }
+    let bval = shader.bindings(.Dxil { accesses: [heap] })
+    let .Some(rows) = bval.as_array() else {
+        assert false
+        return
+    }
+    assert rows.len() == 1
+    let row = rows[0]
+    assert row.get("space") is .Some(v) && v.is_null()
+    assert row.get("register") is .Some(v) && v.is_null()
+    assert row.get("count") is .Some(v) && v.is_null()
+    assert row.get("location") is .Some(loc)
+        && loc.get("metal_buffer") is .Some(mb) && mb.as_u64() == .Some(0)
+        && loc.get("descriptor_index") is .Some(di) && di.as_u64() == .Some(7)
+
+    // Msl reflection emits public_function_only.
+    let msl_rep = shader.reflection(refl, .Msl)
+    assert msl_rep.get("scope") is .Some(v) && v.as_str() == .Some("public_function_only")
+    assert msl_rep.get("resources") is .Some(v) && v.is_null()
+}
+
+test "report builders wire factory catalogs port manifest and saturate totals" {
+    // Ops stats with factory_catalogs types.
+    let records = factory_catalogs.ops_db.ops_catalog()
+    let stats = factory_catalogs.ops_db.stats_for_records(records)
+    let ops_json = ops_stats_data_json(stats, [])
+    assert ops_json.get("total_records") is .Some(v) && v.as_u64() == .Some(records.len())
+
+    // Win32 stats case-insensitive search (including mixed-case query).
+    let entries = [
+        factory_catalogs.win32_db.Win32ApiEntry {
+            dll: "kernel32.dll",
+            symbol: "CreateFileW",
+            ordinal: .None,
+            category: .CoreOs,
+            impl_kind: .Real,
+            rust_path: "win32_rt::file::CreateFileW",
+            source_file: "file.rs",
+        },
+    ]
+    let ws = win32_stats_data_json(entries, .Some("CreateFile"))
+    assert ws.get("total_apis") is .Some(v) && v.as_u64() == .Some(1)
+    assert ws.get("matches") is .Some(m) && m.as_array() is .Some(arr) && arr.len() == 1
+
+    // Scan saturates large instruction counts instead of overflowing.
+    let big_prof = BinaryProfileDto {
+        binary_name: "a.exe",
+        is_dll: false,
+        image_base: 0x1_4000_0000,
+        size_of_image: 4096,
+        functions_count: 1,
+        exports_count: 0,
+        total_instructions: std.u64.MAX - 1,
+        total_code_bytes: 16,
+        jit_arm64_instructions: 10,
+        trap_boundary_instructions: 0,
+        unmapped_instructions: 0,
+        imported_dlls: Map.new(),
+        by_category: Map.new(),
+        by_mnemonic: Map.new(),
+        unmapped_mnemonics: Map.new(),
+    }
+    let scan = scan_data_json([big_prof.clone(), big_prof], [], .None, 5)
+    assert scan.get("total_instructions") is .Some(v) && v.as_u64() == .Some(std.u64.MAX)
+
+    // Bundle verify summary helper & runner DTOs.
+    let bv_item = BundleVerifyReport.from_checks("App.app", "not_applicable", .None, [
+        BundleCheck { name: "a", status: .Pass, detail: "ok" },
+        BundleCheck { name: "b", status: .Warn, detail: "w" },
+    ])
+    assert bv_item.passed && bv_item.pass_count == 1 && bv_item.warn_count == 1 && bv_item.fail_count == 0
+    let bv_json = bundle_verify_data_json([bv_item])
+    let bv_rt = parse_bundle_verify(bv_json.to_json())?
+    assert bv_rt.passed_bundles == 1 && bv_rt.failed_bundles == 0
+
+    // Compatibility with populated coverage & evidence round-trips cleanly.
+    let ps = factory_catalogs.compatibility.Platforms.empty()
+    ps.macos.tier = .Verified
+    ps.macos.blockers = [.NoIosShaderCapture]
+    ps.macos.import_coverage = .Some(factory_catalogs.compatibility.ImportCoverage { resolved: 10, total: 12 })
+    ps.macos.evidence = .Some(factory_catalogs.compatibility.CompatibilityEvidence {
+        game_version: .Some("1.0"),
+        build_id: .None,
+        aspf_version: "0.1.0",
+        hardware: "ARM64",
+        source: "test.md",
+        unimplemented_instruction_count: .Some(0),
+    })
+    let ps_raw = encode_via_test(ps)
+    let ps_rt = parse_platforms(ps_raw)?
+    assert ps_rt == ps
+
+    // OptionalField distinguishes Absent vs Null vs Present on IosDeviceInfo & IosSigningIdentity.
+    let dev_raw = "{\"devices\":[{\"identifier\":\"1\",\"udid\":\"u\",\"name\":\"n\",\"model\":\"m\",\"product_type\":\"p\",\"platform\":\"iOS\",\"fidelity\":\"physical\",\"state\":\"ok\",\"tunnel\":\"ok\",\"transport\":\"wired\",\"pairing\":\"paired\",\"developer_mode\":\"enabled\",\"os_version\":\"27.0\",\"free_bytes\":null,\"gpu_family\":\"Apple9\"}]}"
+    let dev_p = parse_ios_devices(dev_raw)?
+    assert dev_p.devices[0].gpu_family == .Present { value: "Apple9" }
+    assert_roundtrip_exact("ios-device-gpu", dev_raw, dev_p.to_json(), dev_p.to_json_pretty())?
+
+    let dev_null_raw = "{\"devices\":[{\"identifier\":\"1\",\"udid\":\"u\",\"name\":\"n\",\"model\":\"m\",\"product_type\":\"p\",\"platform\":\"iOS\",\"fidelity\":\"physical\",\"state\":\"ok\",\"tunnel\":\"ok\",\"transport\":\"wired\",\"pairing\":\"paired\",\"developer_mode\":\"enabled\",\"os_version\":\"27.0\",\"free_bytes\":100,\"gpu_family\":null}]}"
+    let dev_null_p = parse_ios_devices(dev_null_raw)?
+    assert dev_null_p.devices[0].gpu_family.is_null() && dev_null_p.devices[0].free_bytes == .Some(100)
+    assert_roundtrip_exact("ios-device-gpu-null", dev_null_raw, dev_null_p.to_json(), dev_null_p.to_json_pretty())?
+
+    // json_diff detects missing, extra, and type mismatches.
+    assert !json_structurally_equal(parse_json("{\"a\":1}")?, parse_json("{\"a\":1,\"b\":2}")?)
+    assert !json_structurally_equal(parse_json("{\"a\":1,\"b\":null}")?, parse_json("{\"a\":1}")?)
+    assert !json_structurally_equal(parse_json("{\"a\":1}")?, parse_json("{\"a\":1.0}")?)
+    assert json_structurally_equal(parse_json("{\"a\":1,\"b\":2}")?, parse_json("{\"b\":2,\"a\":1}")?)
+}
+
+priv fn encode_via_test(ps: factory_catalogs.compatibility.Platforms) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    write_platforms(mut w, ps)
+    w.finish()
+}
+
+test "hex formatting depth limit pretty empty containers and optional field helpers" {
+    assert fmt_hex_prefixed(0, 1) == "0x0"
+    assert fmt_hex_prefixed(0x1a, 1) == "0x1a"
+    assert fmt_hex_prefixed(0x12, 4) == "0x0012"
+    assert fmt_hex_prefixed(0x1_4000_0000, 16) == "0x0000000140000000"
+    assert format_pretty_json("{}")? == "{}"
+    assert format_pretty_json("[]")? == "[]"
+
+    // Nesting beyond std.json.MAX_DEPTH fails cleanly instead of overflowing the stack.
+    let deep_b = std.bytes.Bytes.new()
+    for _ in 0u64..200u64 { deep_b.push_byte('[') }
+    for _ in 0u64..200u64 { deep_b.push_byte(']') }
+    let deep = std.bytes.Bytes.into_str(move deep_b)?
+    assert (try parse_json(deep)).is_err()
+
+    // OptionalField conversions.
+    let f_null: OptionalField<u64> = OptionalField.from_nullable(.None)
+    let f_abs: OptionalField<u64> = OptionalField.from_omittable(.None)
+    let f_val: OptionalField<u64> = OptionalField.from_omittable(.Some(7))
+    assert f_null.is_null() && f_null.as_option().is_none()
+    assert f_abs.is_absent() && f_abs.into_option().is_none()
+    assert f_val.is_present() && f_val.as_option() == .Some(7)
+
+    // SdkInfoReport workspace mode omits `files` and preserves `metal_toolchain_id: null`.
+    let ws_raw = "{\"mode\":\"workspace\",\"path\":\"/tmp/ws\",\"verified\":false,\"sdk_version\":\"0.1.0\",\"git_commit\":null,\"shader_namespace\":null,\"native_compiler_id\":\"abc\",\"targets\":[],\"metal_toolchain_id\":null}"
+    let ws = parse_sdk_info(ws_raw)?
+    assert ws.files.is_absent() && ws.metal_toolchain_id.is_null() && ws.git_commit.is_none()
+    assert_roundtrip_exact("sdk-info-workspace", ws_raw, ws.to_json(), ws.to_json_pretty())?
+
+    // CheckUpdatesReport preserves `latest: null` and unknown release manifest fields.
+    let upd_none = parse_check_updates("{\"status\":\"not_configured\",\"current\":{\"app_version\":\"1.0.0\",\"sdk_version\":null,\"shader_namespace\":null},\"latest\":null}")?
+    assert upd_none.status == .NotConfigured && upd_none.latest.is_none()
+    let upd_extra_raw = "{\"status\":\"app_update_available\",\"current\":{\"app_version\":\"1.0.0\",\"sdk_version\":null,\"shader_namespace\":null},\"latest\":{\"schema_version\":1,\"version\":\"1.1.0\",\"release_url\":\"https://example.org\",\"signed\":true,\"notarized\":true,\"runtime_sdk\":null,\"notes\":\"hi\"}}"
+    let upd_extra = parse_check_updates(upd_extra_raw)?
+    assert_roundtrip_exact("check-updates-extra", upd_extra_raw, upd_extra.to_json(), upd_extra.to_json_pretty())?
+
+    // ShaderCaptureInspectReport preserves populated maps and issue entries.
+    let cap_raw = "{\"standalone_requests\":2,\"standalone_by_kind\":{\"dxil\":2},\"pso_recipes\":1,\"recipes_by_variant\":{\"cs\":1},\"ios_supported\":1,\"ios_unsupported\":1,\"missing_blobs\":0,\"corrupt_blobs\":0,\"corrupt_records\":0,\"gpu_families\":[\"Apple9\"],\"os_targets\":[\"ios-27.0\"],\"issues\":{\"dxil / ray\":{\"count\":1,\"sample_hashes\":[\"0123456789abcdef0123456789abcdef\"]}},\"sources\":{\"shaders\":[\"/tmp/s\"],\"pipelines\":[\"/tmp/p\"]}}"
+    let cap = parse_shader_capture_inspect(cap_raw)?
+    assert cap.issues.len() == 1
+    assert_roundtrip_exact("capture-populated", cap_raw, cap.to_json(), cap.to_json_pretty())?
+
+    // JsonError.format includes field, message, and byte offset.
+    let formatted = JsonError { kind: .TypeMismatch, offset: .Some(12), field: .Some("$.ok"), message: "expected boolean" }.format()
+    assert formatted == "field '$.ok': expected boolean (at byte 12)"
+}
+
+test "shader and report secondary builders emit expected wire keys" {
+    let h = shader_types.Hash128.from_parts(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210)
+    let lt = shader_types.LibraryTarget { platform: .MacOS, min_os_major: 27, min_os_minor: 0 }
+    let t_json = shader.target(.Some(lt))
+    assert t_json.get("sdk") is .Some(v) && v.as_str() == .Some("macosx")
+    assert t_json.get("deployment") is .Some(v) && v.as_str() == .Some("27.0")
+    assert shader.target(.None).is_null()
+
+    let ranges = shader.declared_ranges(.Some([
+        shader.DeclaredRangeDto { range_type: 0, space: 1, lower_bound: 2, upper_bound: std.u32.MAX },
+    ]))
+    let .Some(rarr) = ranges.as_array() else {
+        assert false
+        return
+    }
+    assert rarr.len() == 1 && rarr[0].get("class") is .Some(v) && v.as_str() == .Some("Srv")
+    assert rarr[0].get("last_register") is .Some(v) && v.is_null()
+
+    // OpenGL, Vulkan, VulkanProgram, DXBC bindings.
+    let gl = shader_types.OpenGlStageMetadata {
+        build: .Some(shader_types.OpenGlBuild {
+            ns: "pf2-native-0123456789abcdef0123456789abcdef",
+            compiler: "naga",
+            tools_hash: h,
+            target: "macosx-27.0",
+            library_hash: h,
+        }),
+        original_hash: h,
+        optimize: true,
+        inputs: [],
+        outputs: [],
+        uniforms: [
+            shader_types.OpenGlUniformBinding {
+                uniform: shader_types.OpenGlUniform { name: "tex0", ty: .Sampler2D, location: .Some(0), unit: 3 },
+                slot: 1,
+                sampler: .Some(2),
+            },
+        ],
+        blocks: [],
+        sizes_words: 4,
+        threadgroup: [],
+    }
+    let gl_j = shader.bindings(.OpenGl { metadata: gl })
+    assert gl_j.get("kind") is .Some(v) && v.as_str() == .Some("opengl")
+    assert gl_j.get("sizes_buffer") is .Some(v) && v.as_u64() == .Some(shader_types.OPENGL_SIZES_BUFFER.to_u64())
+
+    let dxbc_j = shader.bindings(.Dxbc {
+        rows: [
+            shader.DxbcBindingDto {
+                class: .Cbv,
+                register: 0,
+                resource_name: "ConstantBuffer { vectors: 4 }",
+                shape: .ConstantBuffer { vectors: 4 },
+                location: .Table { offset: 8, index: 0 },
+                read: true,
+            },
+        ],
+    })
+    let .Some(darr) = dxbc_j.as_array() else {
+        assert false
+        return
+    }
+    assert darr[0].get("constant_bytes") is .Some(v) && v.as_u64() == .Some(64)
+
+    // Offline shader report: Naga toolchain fallback & Pipeline converted=null.
+    let refl = shader_types.ShaderReflection {
+        stage: .Compute,
+        function_name: "cs_main",
+        resources: [],
+        needs_function_constants: false,
+        function_constants: [],
+        info: .Compute { threadgroup_size: [8, 8, 1] },
+        json: "{\"toolchain\":\"metal-32023\"}",
+    }
+    let off = shader.report_json(shader.OfflineShaderDto {
+        source_format_code: "SPIRV",
+        is_metal_metallib: false,
+        action: .Pipeline,
+        producer: .Naga,
+        source_entry: .Some("main"),
+        reflection: refl,
+        native_bindings: .None,
+        direct: .None,
+        requested_target: .Some(lt),
+        compiled: .None,
+        toolchain: .None,
+        msl_source: .Some("kernel void cs_main() {}"),
+    })
+    assert off.get("converted") is .Some(v) && v.is_null()
+    assert off.get("toolchain") is .Some(v) && v.as_str() == .Some("metal-32023")
+    assert off.get("msl_hash") is .Some(v) && v.as_str() is .Some(hs) && hs.len() == 32
+
+    // Anti-cheat, runtime hazard, doctor, vfs, runner, and audit_game builders.
+    assert anticheat_verdict_code(.RequiresKernelDriverFallback) == "requires_kernel_driver_fallback"
+    let rh = RuntimeHazardDto {
+        binary_name: "app.exe",
+        is_dll: false,
+        total_instructions: 100,
+        ldmxcsr_count: 1,
+        stmxcsr_count: 0,
+        ldmxcsr_sample_rvas: [0x1a0],
+        x87_ctrl_count: 0,
+        x87_op_count: 0,
+        avx_narrow_count: 0,
+        approx_fp_count: 0,
+        loop_branch_count: 0,
+        lock_rmw_count: 0,
+        rwx_sections: [".packed"],
+        notable_imports: ["WaitOnAddress"],
+    }
+    assert rh.has_mxcsr_control() && rh.has_wait_on_address()
+    let ra = runtime_audit_data_json([rh], [("bad.dll", "not PE")])
+    assert ra.get("rwx_binaries") is .Some(v) && v.as_u64() == .Some(1)
+
+    let doc_j = doctor_data_json(
+        DoctorEnvDto {
+            fix_mode: false,
+            vfs_root: "/tmp/c",
+            vfs_mounts: 1,
+            shader_cache: "/tmp/sc",
+            dx12_converter: false,
+            dx11_converter: false,
+            vulkan_spirv_toolchain: true,
+        },
+        DoctorDbDto {
+            items: [
+                TsvCheckItemDto {
+                    file_name: "ops.tsv",
+                    abs_path: "/tmp/ops.tsv",
+                    label: "ops",
+                    detail: "ok",
+                    fix_cmd: "doctor --fix",
+                    status: .InSync { line_count: 10 },
+                },
+            ],
+            catalog_errors: [],
+        },
+        .None,
+    )
+    assert doc_j.get("db_clean") is .Some(v) && v.as_bool() == .Some(true)
+    assert doc_j.get("mode") is .Some(v) && v.as_str() == .Some("check")
+
+    let vfs_j = vfs_resolve_data_json(
+        "C:\\",
+        [VfsMountDto { windows_prefix: "C:\\", host_path: "/tmp/c", description: "root" }],
+        [VfsResolutionDto { query: "Z:\\x", absolute_windows_path: "Z:\\x", resolved: .None }],
+    )
+    assert vfs_j.get("cwd") is .Some(v) && v.as_str() == .Some("C:\\")
+
+    let nr_j = port_runner_no_run_data_json(
+        PortRunnerNoRunDto {
+            target_exe: "app.exe",
+            exe_base: 0x1_4000_0000,
+            preferred_base: 0x1_4000_0000,
+            total_modules: 3,
+            pe_modules: 1,
+            builtin_modules: 2,
+            load_elapsed_ms: 5,
+            unresolved: Map.new(),
+        },
+        .None,
+    )
+    assert nr_j.get("exe_base") is .Some(v) && v.as_str() == .Some("0x140000000")
+
+    let run_j = port_runner_run_data_json(PortRunnerRunDto {
+        target_exe: "app.exe",
+        stop_reason: "max_frames",
+        frames_presented: 10,
+        elapsed_ms: 160,
+        max_frames: .Some(10),
+        timeout_secs: .Some(std.f64.NAN),
+        guest_exit_code: .None,
+    })
+    let run_rt = parse_json(run_j.to_json())?
+    assert run_rt.get("timeout_secs") is .Some(v) && v.is_null()
+}

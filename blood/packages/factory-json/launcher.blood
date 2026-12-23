@@ -1,0 +1,148 @@
+/// Shared `launcher.json` wire format between the bundle packager and the
+/// standalone `port-game-launcher` executable
+/// (`crates/port-factory/src/launcher_metadata.rs`).
+namespace factory_json
+
+/// Relative filename of the launcher metadata JSON inside `Contents/Resources/`.
+pub const LAUNCHER_METADATA_FILENAME: str = "launcher.json"
+
+/// Fallback store label written when no store identifier was configured.
+pub const LAUNCHER_DEFAULT_STORE: str = "unknown"
+
+/// Canonical `store` value for Steam bundles.
+pub const STORE_STEAM: str = "steam"
+
+/// Canonical `store` value for Epic Games bundles.
+pub const STORE_EPIC: str = "epic"
+
+/// Per-game settings serialized to `Contents/Resources/launcher.json`.
+///
+/// The wire key for `ns` is `"namespace"` (`namespace` is a Blood keyword).
+@derive(Eq, Show)
+pub struct LauncherMetadata {
+    pub title: str
+    pub store: str
+    pub app_id: str
+    pub steam_id: str
+    pub exe_rel: str
+    pub cache_key: str
+    pub image_base: u64
+    pub size_of_image: u32
+    pub static_modules: u64
+    pub aot_count: u64
+    pub aot_dylib: str
+    pub extra_dylibs: Vec<str>
+    pub ns: str
+    pub compiler: str
+    pub profile: str
+    pub vulkan: str
+}
+
+/// True when `s` is non-empty and consists strictly of ASCII decimal digits `0..=9`.
+pub fn is_numeric_steam_app_id(s: str) -> bool {
+    port_manifest.is_ascii_digits(s)
+}
+
+/// Normalize an optional store identifier to a trimmed string, defaulting to `"unknown"`.
+pub fn normalize_launcher_store(store: Option<str>) -> str {
+    if store is .Some(s) {
+        let t = s.trim()
+        if !t.is_empty() { return t }
+    }
+    LAUNCHER_DEFAULT_STORE
+}
+
+/// True when `m` pins a precompiled shader namespace.
+pub fn LauncherMetadata.has_shader_namespace(m: LauncherMetadata) -> bool {
+    !m.ns.is_empty()
+}
+
+/// True when `m` selects a non-empty Vulkan runtime policy.
+pub fn LauncherMetadata.has_vulkan(m: LauncherMetadata) -> bool {
+    !m.vulkan.is_empty()
+}
+
+/// Write `LauncherMetadata` as a JSON object into `w`.
+pub fn write_launcher_metadata(mut w: std.json.Writer, m: LauncherMetadata) {
+    w.begin_object()
+    w.field_str("title", m.title)
+    w.field_str("store", m.store)
+    w.field_str("app_id", m.app_id)
+    w.field_str("steam_id", m.steam_id)
+    w.field_str("exe_rel", m.exe_rel)
+    w.field_str("cache_key", m.cache_key)
+    w.field_u64("image_base", m.image_base)
+    w.field_u64("size_of_image", m.size_of_image.to_u64())
+    w.field_u64("static_modules", m.static_modules)
+    w.field_u64("aot_count", m.aot_count)
+    w.field_str("aot_dylib", m.aot_dylib)
+    write_str_array(mut w, "extra_dylibs", m.extra_dylibs)
+    w.field_str("namespace", m.ns)
+    w.field_str("compiler", m.compiler)
+    w.field_str("profile", m.profile)
+    w.field_str("vulkan", m.vulkan)
+    w.end_object()
+}
+
+/// Serialize `LauncherMetadata` to compact JSON.
+pub fn LauncherMetadata.to_json(m: LauncherMetadata) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    write_launcher_metadata(mut w, m)
+    w.finish()
+}
+
+/// Serialize `LauncherMetadata` to 2-space pretty-printed JSON.
+pub fn LauncherMetadata.to_json_pretty(m: LauncherMetadata) -> str {
+    pretty_from_compact(m.to_json())
+}
+
+/// Convert `LauncherMetadata` into a `JsonValue.Object`.
+pub fn LauncherMetadata.to_json_value(m: LauncherMetadata) -> JsonValue {
+    let o = JsonObj.with_capacity(16)
+    o.str("title", m.title)
+    o.str("store", m.store)
+    o.str("app_id", m.app_id)
+    o.str("steam_id", m.steam_id)
+    o.str("exe_rel", m.exe_rel)
+    o.str("cache_key", m.cache_key)
+    o.u64("image_base", m.image_base)
+    o.u64("size_of_image", m.size_of_image.to_u64())
+    o.u64("static_modules", m.static_modules)
+    o.u64("aot_count", m.aot_count)
+    o.str("aot_dylib", m.aot_dylib)
+    o.str_array("extra_dylibs", m.extra_dylibs)
+    o.str("namespace", m.ns)
+    o.str("compiler", m.compiler)
+    o.str("profile", m.profile)
+    o.str("vulkan", m.vulkan)
+    o.build()
+}
+
+/// Decode `LauncherMetadata` from a validated `DocNode`.
+pub fn decode_launcher_metadata(n: std.json.DocNode, path: str) -> LauncherMetadata fails { JsonError } {
+    expect_object(n, path)?
+    LauncherMetadata {
+        title: req_str(n, "title", path)?,
+        store: req_str(n, "store", path)?,
+        app_id: req_str(n, "app_id", path)?,
+        steam_id: req_str(n, "steam_id", path)?,
+        exe_rel: req_str(n, "exe_rel", path)?,
+        cache_key: req_str(n, "cache_key", path)?,
+        image_base: req_u64(n, "image_base", path)?,
+        size_of_image: req_u32(n, "size_of_image", path)?,
+        static_modules: req_u64(n, "static_modules", path)?,
+        aot_count: req_u64(n, "aot_count", path)?,
+        aot_dylib: req_str(n, "aot_dylib", path)?,
+        extra_dylibs: req_str_vec(n, "extra_dylibs", path)?,
+        ns: req_str(n, "namespace", path)?,
+        compiler: req_str(n, "compiler", path)?,
+        profile: req_str(n, "profile", path)?,
+        vulkan: req_str(n, "vulkan", path)?,
+    }
+}
+
+/// Parse and strictly validate a `launcher.json` document.
+pub fn parse_launcher_metadata(json: str) -> LauncherMetadata fails { JsonError } {
+    let doc = parse_doc(json)?
+    decode_launcher_metadata(doc.root(), "$")?
+}

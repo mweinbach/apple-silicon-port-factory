@@ -1,0 +1,563 @@
+/// Pure-Blood, zero-FFI RFC 8259 JSON envelope, AST, DTO codecs, and
+/// structured report serializers for `port-factory`, `port-runner`, and
+/// `macos/ASPF`.
+///
+/// Built on `std.json` (`Doc` with strict surrogate rejection, `Writer`, and
+/// `format_pretty`). Never emits `NaN` or `Infinity` (non-finite floats
+/// serialize as `null` in infallible writers, or fail with `JsonErrorKind.NonFiniteFloat`
+/// in strict writers and parsers).
+namespace factory_json
+
+/// Current stable JSON envelope schema version.
+pub const SCHEMA_VERSION: u32 = 1
+
+/// Classification of a `JsonError` returned during JSON parsing, validation,
+/// or strict serialization.
+@derive(Copy, Eq, Hash, Show)
+pub enum JsonErrorKind {
+    Syntax
+    MissingField
+    TypeMismatch
+    OutOfRange
+    InvalidValue
+    UnsupportedSchemaVersion
+    NonFiniteFloat
+}
+
+/// Typed error returned by all fallible JSON parsing, validation, and strict
+/// serialization helpers in `factory_json`.
+@derive(Eq, Show)
+pub struct JsonError {
+    pub kind: JsonErrorKind
+    pub offset: Option<u64> = .None
+    pub field: Option<str> = .None
+    pub message: str
+}
+
+/// Construct a `JsonError` with the given `kind` and diagnostic `message`.
+pub fn json_err(kind: JsonErrorKind, message: str) -> JsonError {
+    JsonError { kind, message: message.clone() }
+}
+
+/// Construct a `JsonError` scoped to a specific JSON object field path.
+pub fn json_field_err(kind: JsonErrorKind, field: str, message: str) -> JsonError {
+    JsonError {
+        kind,
+        offset: .None,
+        field: .Some(field.clone()),
+        message: message.clone(),
+    }
+}
+
+/// Convert a `std.json.Bad` parse failure into a `JsonError` with offset and location.
+pub fn json_err_from_bad(bad: std.json.Bad, src: str) -> JsonError {
+    let kind: JsonErrorKind = if bad.found is .Missing { .MissingField } else { .Syntax }
+    let src_bytes: [u8] = src
+    let msg = bad.format_in(src_bytes)
+    JsonError {
+        kind,
+        offset: .Some(bad.offset()),
+        field: bad.path(),
+        message: msg,
+    }
+}
+
+/// Format a `JsonError` as a human-readable single-line diagnostic string.
+pub fn JsonError.format(e: JsonError) -> str {
+    let out = std.text.Builder.with_capacity(e.message.len() + 48)
+    if e.field is .Some(f) {
+        out.push_str("field '")
+        out.push_str(f)
+        out.push_str("': ")
+    }
+    out.push_str(e.message)
+    if e.offset is .Some(off) {
+        out.push_str(" (at byte ")
+        out.push_u64(off)
+        out.push_byte(')')
+    }
+    out.finish()
+}
+
+/// Three-state JSON object member that preserves the wire distinction between
+/// an omitted key (`Absent`), an explicit `null` (`Null`), and a typed value (`Present`).
+@derive(Copy, Eq, Show)
+pub enum OptionalField<T> {
+    Absent
+    Null
+    Present { value: T }
+}
+
+/// True when the field is omitted from the JSON object.
+pub fn OptionalField.is_absent<T>(f: OptionalField<T>) -> bool {
+    f is .Absent
+}
+
+/// True when the field is explicitly present with value `null`.
+pub fn OptionalField.is_null<T>(f: OptionalField<T>) -> bool {
+    f is .Null
+}
+
+/// True when the field is explicitly present with a non-null value.
+pub fn OptionalField.is_present<T>(f: OptionalField<T>) -> bool {
+    f is .Present { .. }
+}
+
+/// Construct an `OptionalField` that writes `null` for `.None` and the value for `.Some`.
+pub fn OptionalField.from_nullable<T>(move o: Option<T>) -> OptionalField<T> {
+    match o {
+        .Some(v) => .Present { value: v }
+        .None => .Null
+    }
+}
+
+/// Construct an `OptionalField` that omits the key for `.None` and writes the value for `.Some`.
+pub fn OptionalField.from_omittable<T>(move o: Option<T>) -> OptionalField<T> {
+    match o {
+        .Some(v) => .Present { value: v }
+        .None => .Absent
+    }
+}
+
+/// Collapse `Absent` and `Null` into `.None`, moving out `Present` values.
+pub fn OptionalField.into_option<T>(move f: OptionalField<T>) -> Option<T> {
+    match f {
+        .Present { value } => .Some(value)
+        .Absent | .Null => .None
+    }
+}
+
+/// Clone the inner value when `Present`, returning `.None` for `Absent` or `Null`.
+pub fn OptionalField.as_option<T: std.Clone>(f: OptionalField<T>) -> Option<T> {
+    match f {
+        .Present { value } => .Some(value.clone())
+        .Absent | .Null => .None
+    }
+}
+
+/// Single `(key, value)` member in a `JsonValue.Object`.
+@derive(Show)
+pub struct JsonMember {
+    pub key: str
+    pub value: JsonValue
+}
+
+/// Self-contained RFC 8259 JSON AST value preserving exact `i64`/`u64` integer widths.
+@derive(Show)
+pub enum JsonValue {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    UInt { value: u64 }
+    Float { value: f64 }
+    Str { value: str }
+    Array { items: Vec<JsonValue> }
+    Object { entries: Vec<JsonMember> }
+}
+
+/// Look up the first member matching `key` when `v` is a `JsonValue.Object`.
+pub fn JsonValue.get(v: JsonValue, key: str) -> Option<view JsonValue> from { v } {
+    if v is .Object { entries } {
+        for i in 0u64..entries.len() {
+            if entries[i].key == key {
+                return .Some(entries[i].value)
+            }
+        }
+    }
+    .None
+}
+
+/// Return a borrowed view of the string payload when `v` is `JsonValue.Str`.
+pub fn JsonValue.as_str(v: JsonValue) -> Option<view str> from { v } {
+    if v is .Str { value } { .Some(value) } else { .None }
+}
+
+/// Return the boolean payload when `v` is `JsonValue.Bool`.
+pub fn JsonValue.as_bool(v: JsonValue) -> Option<bool> {
+    if v is .Bool { value } { .Some(value) } else { .None }
+}
+
+/// Return the signed 64-bit integer value when `v` is `Int` or a fitting `UInt`.
+pub fn JsonValue.as_i64(v: JsonValue) -> Option<i64> {
+    match v {
+        .Int { value } => .Some(value)
+        .UInt { value } => if value <= std.i64.MAX.to_u64() { .Some(value.to_i64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Return the unsigned 64-bit integer value when `v` is `UInt` or a non-negative `Int`.
+pub fn JsonValue.as_u64(v: JsonValue) -> Option<u64> {
+    match v {
+        .UInt { value } => .Some(value)
+        .Int { value } => if value >= 0 { .Some(value.to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Return the numeric value as `f64` when `v` is `Float`, `Int`, or `UInt`.
+pub fn JsonValue.as_f64(v: JsonValue) -> Option<f64> {
+    match v {
+        .Float { value } => .Some(value)
+        .Int { value } => .Some(value.to_f64())
+        .UInt { value } => .Some(value.to_f64())
+        _ => .None
+    }
+}
+
+/// Return true when `v` is `JsonValue.Null`.
+pub fn JsonValue.is_null(v: JsonValue) -> bool {
+    v is .Null
+}
+
+/// Return the element slice view when `v` is `JsonValue.Array`.
+pub fn JsonValue.as_array(v: JsonValue) -> Option<[JsonValue]> from { v } {
+    if v is .Array { items } { .Some(items.view_of()) } else { .None }
+}
+
+/// Return the member slice view when `v` is `JsonValue.Object`.
+pub fn JsonValue.as_object(v: JsonValue) -> Option<[JsonMember]> from { v } {
+    if v is .Object { entries } { .Some(entries.view_of()) } else { .None }
+}
+
+/// Ergonomic builder for `JsonValue.Object`.
+pub struct JsonObj {
+    pub entries: Vec<JsonMember>
+}
+
+/// Create an empty `JsonObj` builder.
+pub fn JsonObj.new() -> JsonObj {
+    JsonObj { entries: [] }
+}
+
+/// Create an empty `JsonObj` builder pre-sized for `cap` members.
+pub fn JsonObj.with_capacity(cap: u64) -> JsonObj {
+    JsonObj { entries: Vec.with_capacity(cap) }
+}
+
+/// Append a member with an arbitrary `JsonValue`.
+pub fn JsonObj.val(mut o: JsonObj, key: str, move value: JsonValue) {
+    o.entries.push(JsonMember { key: key.clone(), value })
+}
+
+/// Append a `null` member.
+pub fn JsonObj.null(mut o: JsonObj, key: str) {
+    o.entries.push(JsonMember { key: key.clone(), value: .Null })
+}
+
+/// Append a string member.
+pub fn JsonObj.str(mut o: JsonObj, key: str, value: str) {
+    o.entries.push(JsonMember { key: key.clone(), value: .Str { value: value.clone() } })
+}
+
+/// Append a nullable string member (`.None` emits `null`).
+pub fn JsonObj.opt_str(mut o: JsonObj, key: str, value: Option<str>) {
+    match value {
+        .Some(s) => o.str(key, s)
+        .None => o.null(key)
+    }
+}
+
+/// Append a boolean member.
+pub fn JsonObj.bool(mut o: JsonObj, key: str, value: bool) {
+    o.entries.push(JsonMember { key: key.clone(), value: .Bool { value } })
+}
+
+/// Append a signed 64-bit integer member.
+pub fn JsonObj.i64(mut o: JsonObj, key: str, value: i64) {
+    o.entries.push(JsonMember { key: key.clone(), value: .Int { value } })
+}
+
+/// Append an unsigned 64-bit integer member.
+pub fn JsonObj.u64(mut o: JsonObj, key: str, value: u64) {
+    o.entries.push(JsonMember { key: key.clone(), value: .UInt { value } })
+}
+
+/// Append a 64-bit floating-point member.
+pub fn JsonObj.f64(mut o: JsonObj, key: str, value: f64) {
+    o.entries.push(JsonMember { key: key.clone(), value: .Float { value } })
+}
+
+/// Append an array-of-strings member.
+pub fn JsonObj.str_array(mut o: JsonObj, key: str, items: [str]) {
+    let vals: Vec<JsonValue> = Vec.with_capacity(items.len())
+    for s in items {
+        vals.push(.Str { value: s.clone() })
+    }
+    o.entries.push(JsonMember { key: key.clone(), value: .Array { items: vals } })
+}
+
+/// Consume the builder and return `JsonValue.Object`.
+pub fn JsonObj.build(move o: JsonObj) -> JsonValue {
+    .Object { entries: o.entries }
+}
+
+/// Standard top-level versioned JSON envelope emitted by all `--json` commands.
+@derive(Show)
+pub struct JsonEnvelope {
+    pub schema_version: u32
+    pub command: str
+    pub ok: bool
+    pub exit_code: i32
+    pub data: JsonValue
+    pub error: Option<str>
+}
+
+/// Construct a successful `JsonEnvelope` (`exit_code: 0`, `ok: true`, `error: null`).
+pub fn JsonEnvelope.ok(command: str, move data: JsonValue) -> JsonEnvelope {
+    JsonEnvelope {
+        schema_version: SCHEMA_VERSION,
+        command: command.clone(),
+        ok: true,
+        exit_code: exit_codes.OK,
+        data,
+        error: .None,
+    }
+}
+
+/// Construct a `JsonEnvelope` with an explicit `exit_code`, `data`, and optional `error`.
+pub fn JsonEnvelope.with_status(
+    command: str,
+    exit_code: i32,
+    move data: JsonValue,
+    error: Option<str>,
+) -> JsonEnvelope {
+    JsonEnvelope {
+        schema_version: SCHEMA_VERSION,
+        command: command.clone(),
+        ok: exit_code == exit_codes.OK,
+        exit_code,
+        data,
+        error: error.clone(),
+    }
+}
+
+/// Construct a failing `JsonEnvelope` (`ok: false`, `data: null`, `error: Some(message)`).
+pub fn JsonEnvelope.error(command: str, exit_code: i32, message: str) -> JsonEnvelope {
+    JsonEnvelope {
+        schema_version: SCHEMA_VERSION,
+        command: command.clone(),
+        ok: false,
+        exit_code,
+        data: .Null,
+        error: .Some(message.clone()),
+    }
+}
+
+/// Convert a `JsonEnvelope` into a generic `JsonValue.Object`.
+pub fn JsonEnvelope.to_json_value(env: JsonEnvelope) -> JsonValue {
+    let o = JsonObj.with_capacity(6)
+    o.u64("schema_version", env.schema_version.to_u64())
+    o.str("command", env.command)
+    o.bool("ok", env.ok)
+    o.i64("exit_code", env.exit_code.to_i64())
+    o.val("data", env.data.clone())
+    o.opt_str("error", env.error)
+    o.build()
+}
+
+/// Typed top-level versioned JSON envelope for ASPF command payloads.
+@derive(Eq, Show)
+pub struct TypedEnvelope<T> {
+    pub schema_version: u32
+    pub command: str
+    pub ok: bool
+    pub exit_code: i32
+    pub data: Option<T>
+    pub error: Option<str>
+}
+
+/// Construct a successful `TypedEnvelope<T>`.
+pub fn TypedEnvelope.ok<T>(command: str, move data: T) -> TypedEnvelope<T> {
+    TypedEnvelope {
+        schema_version: SCHEMA_VERSION,
+        command: command.clone(),
+        ok: true,
+        exit_code: exit_codes.OK,
+        data: .Some(data),
+        error: .None,
+    }
+}
+
+/// Construct a `TypedEnvelope<T>` with explicit status, optional payload, and optional error.
+pub fn TypedEnvelope.with_status<T>(
+    command: str,
+    exit_code: i32,
+    move data: Option<T>,
+    error: Option<str>,
+) -> TypedEnvelope<T> {
+    TypedEnvelope {
+        schema_version: SCHEMA_VERSION,
+        command: command.clone(),
+        ok: exit_code == exit_codes.OK,
+        exit_code,
+        data,
+        error: error.clone(),
+    }
+}
+
+/// Saturating `u64` addition (avoids wrap/trap on large report aggregates).
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+/// Saturating `u64` subtraction (clamps at 0).
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a <= b { 0 } else { a - b }
+}
+
+/// Format `x` as `"0x..."` with lowercase hex and at least `min_width` digits (1 when 0).
+pub fn fmt_hex_prefixed(x: u64, min_width: u64) -> str {
+    let w = if min_width == 0 { 1 } else { min_width }
+    let hex = std.text.fmt_hex_u64(x, w)
+    "0x$hex"
+}
+
+/// Compare two `JsonValue` trees structurally (key-order independent on objects,
+/// rejecting duplicate keys, missing/extra keys, type mismatches, and value diffs).
+/// Returns `.None` when structurally equal, or `.Some(diagnostic)` describing the first mismatch.
+pub fn json_diff(a: JsonValue, b: JsonValue, path: str) -> Option<str> {
+    match a {
+        .Null => if b is .Null { .None } else { .Some("$path: expected null") }
+        .Bool { value: av } => match b {
+            .Bool { value: bv } => if av == bv { .None } else { .Some("$path: bool $av != $bv") }
+            _ => .Some("$path: expected bool")
+        }
+        .Int { value: av } => match b {
+            .Int { value: bv } => if av == bv { .None } else { .Some("$path: int $av != $bv") }
+            .UInt { value: bv } => {
+                if av >= 0 && av.to_u64() == bv {
+                    .None
+                } else {
+                    .Some("$path: int $av != uint $bv")
+                }
+            }
+            _ => .Some("$path: expected integer")
+        }
+        .UInt { value: av } => match b {
+            .UInt { value: bv } => if av == bv { .None } else { .Some("$path: uint $av != $bv") }
+            .Int { value: bv } => {
+                if bv >= 0 && av == bv.to_u64() {
+                    .None
+                } else {
+                    .Some("$path: uint $av != int $bv")
+                }
+            }
+            _ => .Some("$path: expected integer")
+        }
+        .Float { value: av } => match b {
+            .Float { value: bv } => {
+                let a_fin = std.f64.is_finite(av)
+                let b_fin = std.f64.is_finite(bv)
+                if a_fin && b_fin && av == bv {
+                    .None
+                } else {
+                    .Some("$path: float mismatch")
+                }
+            }
+            _ => .Some("$path: expected float")
+        }
+        .Str { value: av } => match b {
+            .Str { value: bv } => if av == bv { .None } else { .Some("$path: string mismatch") }
+            _ => .Some("$path: expected string")
+        }
+        .Array { items: ai } => match b {
+            .Array { items: bi } => {
+                if ai.len() != bi.len() {
+                    return .Some("$path: array length ${ai.len()} != ${bi.len()}")
+                }
+                for i in 0u64..ai.len() {
+                    let sub_path = "$path[$i]"
+                    if json_diff(ai[i], bi[i], sub_path) is .Some(msg) {
+                        return .Some(msg)
+                    }
+                }
+                .None
+            }
+            _ => .Some("$path: expected array")
+        }
+        .Object { entries: ae } => match b {
+            .Object { entries: be } => {
+                let a_idx: Map<str, u64> = Map.with_capacity(ae.len())
+                for i in 0u64..ae.len() {
+                    let k = ae[i].key.clone()
+                    if a_idx.contains(k) {
+                        return .Some("$path: duplicate key '$k' in left object")
+                    }
+                    a_idx.insert(move k, i)
+                }
+                let b_idx: Map<str, u64> = Map.with_capacity(be.len())
+                for i in 0u64..be.len() {
+                    let k = be[i].key.clone()
+                    if b_idx.contains(k) {
+                        return .Some("$path: duplicate key '$k' in right object")
+                    }
+                    b_idx.insert(move k, i)
+                }
+                for i in 0u64..ae.len() {
+                    let k = ae[i].key
+                    let .Some(bi) = b_idx.get_cloned(k) else {
+                        return .Some("$path: missing key '$k'")
+                    }
+                    let sub_path = "$path.$k"
+                    if json_diff(ae[i].value, be[bi].value, sub_path) is .Some(msg) {
+                        return .Some(msg)
+                    }
+                }
+                for i in 0u64..be.len() {
+                    let k = be[i].key
+                    if !a_idx.contains(k) {
+                        return .Some("$path: unexpected extra key '$k'")
+                    }
+                }
+                .None
+            }
+            _ => .Some("$path: expected object")
+        }
+    }
+}
+
+/// True when `a` and `b` are structurally equal JSON values (key-order independent,
+/// no duplicate keys, no missing/extra keys, no type mismatches).
+pub fn json_structurally_equal(a: JsonValue, b: JsonValue) -> bool {
+    json_diff(a, b, "$").is_none()
+}
+
+/// Write a `JsonValue` with object keys sorted lexicographically by UTF-8 byte order.
+pub fn write_canonical_value(mut w: std.json.Writer, v: JsonValue) {
+    match v {
+        .Null => w.null()
+        .Bool { value } => w.bool(value)
+        .Int { value } => w.i64(value)
+        .UInt { value } => w.u64(value)
+        .Float { value } => write_json_f64(mut w, value)
+        .Str { value } => w.str(value)
+        .Array { items } => {
+            w.begin_array()
+            for i in 0u64..items.len() {
+                write_canonical_value(mut w, items[i])
+            }
+            w.end_array()
+        }
+        .Object { entries } => {
+            let order: Vec<u64> = Vec.with_capacity(entries.len())
+            for i in 0u64..entries.len() {
+                order.push(i)
+            }
+            order.sort_by { ia, ib => std.text.cmp(entries[ia].key, entries[ib].key) }
+            w.begin_object()
+            for idx in order {
+                w.key(entries[idx].key)
+                write_canonical_value(mut w, entries[idx].value)
+            }
+            w.end_object()
+        }
+    }
+}
+
+/// Serialize `v` to compact canonical JSON with object keys sorted lexicographically.
+pub fn canonicalize_json(v: JsonValue) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    write_canonical_value(mut w, v)
+    w.finish()
+}

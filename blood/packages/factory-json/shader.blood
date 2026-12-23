@@ -1,0 +1,1026 @@
+/// Shader reflection, root signature, native-binding provenance, cache-entry,
+/// and offline-compile JSON builders (`crates/port-factory/src/json_output/shader.rs`
+/// and `shader/opengl.rs`).
+///
+/// The same reflection and provenance fields are emitted for freshly built
+/// libraries and verified cache entries; unknown facts remain `null`.
+/// Shared contract types (`Hash128`, `LibraryTarget`, `ShaderProducer`,
+/// `CompilerPolicy`, `BackendKind`, `GpuFamily`, `ProgramKind`,
+/// `ShaderReflection`, `OpenGlStageMetadata`, `Sm13StageMetadata`,
+/// `VulkanProgramKind`, `VulkanBuild`) are wired directly from `shader_types`.
+namespace factory_json.shader
+
+/// Metal buffer index for the D3D12 descriptor heap (`dxil_metal::runtime`).
+pub const DESCRIPTOR_HEAP_BIND_POINT: u64 = 0
+
+/// Metal buffer index for the D3D12 sampler heap (`dxil_metal::runtime`).
+pub const SAMPLER_HEAP_BIND_POINT: u64 = 1
+
+/// Metal buffer index for the top-level argument buffer (`dxil_metal::runtime`).
+pub const ARGUMENT_BUFFER_BIND_POINT: u64 = 2
+
+priv fn opt_u32_val(n: Option<u32>) -> factory_json.JsonValue {
+    match n {
+        .Some(v) => .UInt { value: v.to_u64() }
+        .None => .Null
+    }
+}
+
+priv fn u32_vec_val(xs: [u32]) -> factory_json.JsonValue {
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        items.push(.UInt { value: xs[i].to_u64() })
+    }
+    .Array { items }
+}
+
+/// D3D12 descriptor range class matching `dxil_metal::DescriptorRangeType`.
+@derive(Copy, Eq, Hash, Show)
+pub enum DescriptorRangeClass {
+    Srv
+    Uav
+    Cbv
+    Sampler
+}
+
+pub fn DescriptorRangeClass.from_raw(raw: u32) -> Option<DescriptorRangeClass> {
+    match raw {
+        0 => .Some(.Srv)
+        1 => .Some(.Uav)
+        2 => .Some(.Cbv)
+        3 => .Some(.Sampler)
+        _ => .None
+    }
+}
+
+pub fn DescriptorRangeClass.as_str(c: DescriptorRangeClass) -> str {
+    match c {
+        .Srv => "Srv"
+        .Uav => "Uav"
+        .Cbv => "Cbv"
+        .Sampler => "Sampler"
+    }
+}
+
+priv fn resource_type_name(t: shader_types.ResourceType) -> str {
+    match t {
+        .Table => "Table"
+        .Constant => "Constant"
+        .Cbv => "Cbv"
+        .Srv => "Srv"
+        .Uav => "Uav"
+        .Sampler => "Sampler"
+        .Invalid => "Invalid"
+    }
+}
+
+priv fn fragment_component_name(c: shader_types.FragmentComponent) -> str {
+    match c {
+        .Float => "Float"
+        .Uint => "Uint"
+        .Sint => "Sint"
+    }
+}
+
+priv fn fragment_depth_name(d: shader_types.FragmentDepth) -> str {
+    match d {
+        .None => "None"
+        .Any => "Any"
+        .LessEqual => "LessEqual"
+        .GreaterEqual => "GreaterEqual"
+    }
+}
+
+priv fn opengl_uniform_type_name(t: shader_types.OpenGlUniformType) -> str {
+    match t {
+        .Float => "Float"
+        .Vec2 => "Vec2"
+        .Vec3 => "Vec3"
+        .Vec4 => "Vec4"
+        .Int => "Int"
+        .Uint => "Uint"
+        .Mat4 => "Mat4"
+        .Sampler2D => "Sampler2D"
+    }
+}
+
+priv fn backend_kind_debug_name(b: shader_types.BackendKind) -> str {
+    match b {
+        .InProcess => "InProcess"
+        .Helper => "Helper"
+        .CacheOnly => "CacheOnly"
+    }
+}
+
+/// Exact Rust `Debug` name for `shader_types.GpuFamily` (`Apple6`..`Apple10`, `Metal3`).
+pub fn gpu_family_name(f: shader_types.GpuFamily) -> str {
+    match f {
+        .Apple6 => "Apple6"
+        .Apple7 => "Apple7"
+        .Apple8 => "Apple8"
+        .Apple9 => "Apple9"
+        .Apple10 => "Apple10"
+        .Metal3 => "Metal3"
+    }
+}
+
+/// Serialize an optional `shader_types.LibraryTarget` as `{"sdk": ..., "deployment": "M.m"}` or `null`.
+pub fn target(t: Option<shader_types.LibraryTarget>) -> factory_json.JsonValue {
+    let .Some(lt) = t else { return .Null }
+    let o = factory_json.JsonObj.with_capacity(2)
+    o.str("sdk", lt.platform.sdk())
+    o.str("deployment", "${lt.min_os_major}.${lt.min_os_minor}")
+    o.build()
+}
+
+/// Decoupled DTO mirroring `dxil_metal::dxbc::ResourceBinding`.
+@derive(Copy, Eq, Hash, Show)
+pub struct DeclaredRangeDto {
+    pub range_type: u32
+    pub space: u32
+    pub lower_bound: u32
+    pub upper_bound: u32
+}
+
+/// Serialize optional declared DXBC/DXIL resource ranges (`u32::MAX` upper bound -> `null`).
+pub fn declared_ranges(ranges: Option<[DeclaredRangeDto]>) -> factory_json.JsonValue {
+    let .Some(rows) = ranges else { return .Null }
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let o = factory_json.JsonObj.with_capacity(4)
+        let cls: Option<str> = match DescriptorRangeClass.from_raw(r.range_type) {
+            .Some(c) => .Some(c.as_str())
+            .None => .None
+        }
+        o.opt_str("class", cls)
+        o.u64("space", r.space.to_u64())
+        o.u64("first_register", r.lower_bound.to_u64())
+        let last: Option<u32> = if r.upper_bound == std.u32.MAX { .None } else { .Some(r.upper_bound) }
+        o.val("last_register", opt_u32_val(last))
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+/// Decoupled DTO mirroring `dxil_metal::dxbc::LibraryFunction`.
+@derive(Eq, Show)
+pub struct LibraryExportDto {
+    pub unmangled_name: str
+    pub name: str
+    pub kind: shader_types.ProgramKind
+    pub payload_size: u32
+    pub attribute_size: u32
+    pub features: u64
+    pub min_shader_target: u32
+}
+
+/// Serialize DXIL library function exports.
+pub fn library_exports(exports: [LibraryExportDto]) -> factory_json.JsonValue {
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(exports.len())
+    for i in 0u64..exports.len() {
+        let f = exports[i]
+        let o = factory_json.JsonObj.with_capacity(7)
+        o.str("name", f.unmangled_name)
+        o.str("symbol", f.name)
+        o.str("stage", f.kind.short_name())
+        o.u64("payload_bytes", f.payload_size.to_u64())
+        o.u64("attribute_bytes", f.attribute_size.to_u64())
+        o.u64("features", f.features)
+        o.u64("min_shader_target", f.min_shader_target.to_u64())
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+/// Serialize `shader_types.ShaderReflection` for `producer`.
+///
+/// For `Msl` and `Metallib`, emits `"scope": "public_function_only"` with `null`
+/// `resources` and `function_constants`.
+pub fn reflection(
+    r: shader_types.ShaderReflection,
+    producer: shader_types.ShaderProducer,
+) -> factory_json.JsonValue {
+    let entry = factory_json.JsonObj.with_capacity(14)
+    entry.str("stage", r.stage.as_str())
+    entry.str("metal_entry", r.function_name)
+    if producer is .Msl | .Metallib {
+        entry.str("scope", "public_function_only")
+        entry.null("resources")
+        entry.null("function_constants")
+        return entry.build()
+    }
+    let res_items: Vec<factory_json.JsonValue> = Vec.with_capacity(r.resources.len())
+    for v in r.resources {
+        let ro = factory_json.JsonObj.with_capacity(6)
+        ro.str("class", resource_type_name(v.resource_type))
+        ro.str("name", v.name)
+        ro.val("space", opt_u32_val(if v.space == std.u32.MAX { .None } else { .Some(v.space) }))
+        ro.val("slot", opt_u32_val(if v.slot == std.u32.MAX { .None } else { .Some(v.slot) }))
+        ro.val(
+            "root_offset_bytes",
+            opt_u32_val(if v.top_level_offset == std.u32.MAX { .None } else { .Some(v.top_level_offset) }),
+        )
+        ro.u64("size_bytes", v.size_bytes)
+        res_items.push(ro.build())
+    }
+    let const_items: Vec<factory_json.JsonValue> = Vec.with_capacity(r.function_constants.len())
+    for v in r.function_constants {
+        let co = factory_json.JsonObj.with_capacity(2)
+        co.str("name", v.name)
+        co.u64("type", v.ty.to_u64())
+        const_items.push(co.build())
+    }
+    let group: factory_json.JsonValue = match r.threadgroup_size() {
+        .None => .Null
+        .Some(sz) => {
+            .Array {
+                items: [
+                    .UInt { value: sz[0].to_u64() },
+                    .UInt { value: sz[1].to_u64() },
+                    .UInt { value: sz[2].to_u64() },
+                ],
+            }
+        }
+    }
+    let metadata: factory_json.JsonValue = if r.json.is_empty() {
+        .Null
+    } else {
+        try { factory_json.parse_json(r.json)? } catch {
+            factory_json.JsonError { .. } => .Str { value: r.json.clone() }
+        }
+    }
+    entry.str("scope", "recorded")
+    entry.val("resources", .Array { items: res_items })
+    entry.bool("needs_function_constants", r.needs_function_constants)
+    entry.val("function_constants", .Array { items: const_items })
+    entry.val("threadgroup_size", group)
+    entry.val("producer_metadata", metadata)
+    if r.info.fragment_summary() is .Some(fs) {
+        entry.i64("render_targets", fs.num_render_targets.to_i64())
+        entry.u64("integer_target_mask", fs.rt_index_int.to_u64())
+        entry.bool("discards", fs.discards)
+    }
+    match r.info {
+        .Vertex { inputs, .. } => {
+            let vitems: Vec<factory_json.JsonValue> = Vec.with_capacity(inputs.len())
+            for inp in inputs {
+                let io = factory_json.JsonObj.with_capacity(2)
+                io.str("name", inp.name)
+                io.u64("attribute", inp.attribute_index.to_u64())
+                vitems.push(io.build())
+            }
+            entry.val("vertex_inputs", .Array { items: vitems })
+        }
+        .LinkedFragment { outputs, .. } => {
+            let citems: Vec<factory_json.JsonValue> = []
+            for i in 0u64..8u64 {
+                if outputs.colors[i] is .Some(f) {
+                    let bit: u8 = 1u8 << i.to_u8()
+                    let co = factory_json.JsonObj.with_capacity(7)
+                    co.u64("slot", i)
+                    co.str("component", fragment_component_name(f.component))
+                    co.u64("required_mask", f.mask.to_u64())
+                    co.u64("metal_width", f.width.to_u64())
+                    co.bool("unspecified_alpha", (outputs.unspecified_alpha & bit) != 0u8)
+                    co.bool("float_bits_to_uint", (outputs.float_bits_to_uint & bit) != 0u8)
+                    co.u64("possibly_unwritten", outputs.possibly_unwritten[i].to_u64())
+                    citems.push(co.build())
+                }
+            }
+            entry.val("color_exports", .Array { items: citems })
+            entry.str("depth_export", fragment_depth_name(outputs.depth))
+            entry.bool("coverage_export", outputs.coverage)
+        }
+        _ => {}
+    }
+    let stage_info_str: Option<str> = if r.info is .None { .None } else { .Some(std.text.show(r.info)) }
+    entry.opt_str("stage_info", stage_info_str)
+    entry.build()
+}
+
+/// One descriptor range inside a laid-out D3D12 root descriptor table.
+@derive(Copy, Eq, Hash, Show)
+pub struct RootDescriptorRangeDto {
+    pub range_type: DescriptorRangeClass
+    pub register_space: u32
+    pub base_shader_register: u32
+    pub num_descriptors: Option<u32>
+    pub flags: u32
+    pub declared_offset: u32
+    pub descriptor_offset: u32
+    pub byte_offset: u64
+}
+
+/// One laid-out D3D12 root signature parameter.
+@derive(Eq, Show)
+pub enum RootParameterKindDto {
+    Table { ranges: Vec<RootDescriptorRangeDto> }
+    Constants { register_space: u32, shader_register: u32, num_32bit_values: u32 }
+    Descriptor { kind: str, flags: u32, register_space: u32, shader_register: u32 }
+}
+
+/// Root signature parameter header + payload.
+@derive(Eq, Show)
+pub struct RootParameterDto {
+    pub offset_bytes: u32
+    pub size_bytes: u32
+    pub visibility: u32
+    pub kind: RootParameterKindDto
+}
+
+/// One static sampler entry inside a root signature (56 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct StaticSamplerDto {
+    pub register_space: u32
+    pub shader_register: u32
+    pub visibility: u32
+    pub filter: u32
+    pub address_u: u32
+    pub address_v: u32
+    pub address_w: u32
+    pub comparison_func: u32
+    pub max_anisotropy: u32
+    pub border_color: u32
+    pub mip_lod_bias_bits: u32
+    pub min_lod_bits: u32
+    pub max_lod_bits: u32
+    pub flags: u32
+}
+
+/// Decoupled laid-out root signature DTO mirroring `root_signature()` in `shader.rs`.
+@derive(Eq, Show)
+pub struct RootSignatureDto {
+    pub canonical_hash: shader_types.Hash128
+    pub version: str
+    pub flags: u32
+    pub size_bytes: u32
+    pub parameters: Vec<RootParameterDto>
+    pub static_sampler_offset_bytes: Option<u32>
+    pub static_samplers: Vec<StaticSamplerDto>
+}
+
+/// Serialize a laid-out D3D12 root signature.
+pub fn root_signature(d: RootSignatureDto) -> factory_json.JsonValue {
+    let params: Vec<factory_json.JsonValue> = Vec.with_capacity(d.parameters.len())
+    for p in d.parameters {
+        let o = factory_json.JsonObj.with_capacity(8)
+        o.u64("offset_bytes", p.offset_bytes.to_u64())
+        o.u64("size_bytes", p.size_bytes.to_u64())
+        o.u64("visibility", p.visibility.to_u64())
+        match p.kind {
+            .Table { ranges } => {
+                o.str("kind", "table")
+                let ritems: Vec<factory_json.JsonValue> = Vec.with_capacity(ranges.len())
+                for r in ranges {
+                    let ro = factory_json.JsonObj.with_capacity(8)
+                    ro.str("class", r.range_type.as_str())
+                    ro.u64("space", r.register_space.to_u64())
+                    ro.u64("base_register", r.base_shader_register.to_u64())
+                    ro.val("count", opt_u32_val(r.num_descriptors))
+                    ro.u64("flags", r.flags.to_u64())
+                    ro.u64("declared_offset", r.declared_offset.to_u64())
+                    ro.u64("descriptor_index", r.descriptor_offset.to_u64())
+                    ro.u64("offset_bytes", r.byte_offset)
+                    ritems.push(ro.build())
+                }
+                o.val("ranges", .Array { items: ritems })
+            }
+            .Constants { register_space, shader_register, num_32bit_values } => {
+                o.str("kind", "constants")
+                o.u64("space", register_space.to_u64())
+                o.u64("register", shader_register.to_u64())
+                o.u64("words", num_32bit_values.to_u64())
+            }
+            .Descriptor { kind, flags, register_space, shader_register } => {
+                o.str("kind", kind)
+                o.u64("flags", flags.to_u64())
+                o.u64("space", register_space.to_u64())
+                o.u64("register", shader_register.to_u64())
+            }
+        }
+        params.push(o.build())
+    }
+    let samplers: Vec<factory_json.JsonValue> = Vec.with_capacity(d.static_samplers.len())
+    for i in 0u64..d.static_samplers.len() {
+        let s = d.static_samplers[i]
+        let so = factory_json.JsonObj.with_capacity(15)
+        so.u64("descriptor_index", i)
+        so.u64("space", s.register_space.to_u64())
+        so.u64("register", s.shader_register.to_u64())
+        so.u64("visibility", s.visibility.to_u64())
+        so.u64("filter", s.filter.to_u64())
+        so.u64("address_u", s.address_u.to_u64())
+        so.u64("address_v", s.address_v.to_u64())
+        so.u64("address_w", s.address_w.to_u64())
+        so.u64("comparison_func", s.comparison_func.to_u64())
+        so.u64("max_anisotropy", s.max_anisotropy.to_u64())
+        so.u64("border_color", s.border_color.to_u64())
+        so.u64("mip_lod_bias_bits", s.mip_lod_bias_bits.to_u64())
+        so.u64("min_lod_bits", s.min_lod_bits.to_u64())
+        so.u64("max_lod_bits", s.max_lod_bits.to_u64())
+        so.u64("flags", s.flags.to_u64())
+        samplers.push(so.build())
+    }
+    let out = factory_json.JsonObj.with_capacity(7)
+    out.str("canonical_hash", d.canonical_hash.to_hex())
+    out.str("version", d.version)
+    out.u64("flags", d.flags.to_u64())
+    out.u64("size_bytes", d.size_bytes.to_u64())
+    out.val("parameters", .Array { items: params })
+    out.val("static_sampler_offset_bytes", opt_u32_val(d.static_sampler_offset_bytes))
+    out.val("static_samplers", .Array { items: samplers })
+    out.build()
+}
+
+priv fn location_obj(kind: str, offset: u32, index: Option<u32>, words: Option<u32>) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(5)
+    o.str("kind", kind)
+    o.u64("metal_buffer", ARGUMENT_BUFFER_BIND_POINT)
+    o.u64("root_offset_bytes", offset.to_u64())
+    o.val("descriptor_index", opt_u32_val(index))
+    o.val("words", opt_u32_val(words))
+    o.build()
+}
+
+priv fn opengl_variables(vars: [shader_types.OpenGlVariable]) -> factory_json.JsonValue {
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(vars.len())
+    for v in vars {
+        let o = factory_json.JsonObj.with_capacity(5)
+        o.str("name", v.name)
+        o.u64("location", v.location.to_u64())
+        o.bool("explicit", v.explicit)
+        o.u64("lanes", v.lanes.to_u64())
+        o.bool("noperspective", v.noperspective)
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+/// Serialize `shader_types.OpenGlStageMetadata` (`shader/opengl.rs`).
+pub fn opengl_bindings(m: shader_types.OpenGlStageMetadata) -> factory_json.JsonValue {
+    let build: factory_json.JsonValue = match m.build {
+        .None => .Null
+        .Some(b) => {
+            let bo = factory_json.JsonObj.with_capacity(6)
+            bo.str("namespace", b.ns)
+            let pol: Option<str> = match shader_types.CompilerPolicy.from_namespace(b.ns) {
+                .Some(p) => .Some(p.as_str())
+                .None => .None
+            }
+            bo.opt_str("policy", pol)
+            bo.str("compiler", b.compiler)
+            bo.str("tools_hash", b.tools_hash.to_hex())
+            bo.str("target", b.target)
+            bo.str("library_hash", b.library_hash.to_hex())
+            bo.build()
+        }
+    }
+    let uniforms: Vec<factory_json.JsonValue> = Vec.with_capacity(m.uniforms.len())
+    for binding in m.uniforms {
+        let u = binding.uniform
+        let combined = binding.sampler.is_some()
+        let uo = factory_json.JsonObj.with_capacity(8)
+        uo.str("name", u.name)
+        uo.str("type", opengl_uniform_type_name(u.ty))
+        uo.u64("words", u.ty.words())
+        uo.val("location", opt_u32_val(u.location))
+        uo.val("initial_unit", opt_u32_val(if combined { .Some(u.unit) } else { .None }))
+        uo.val("metal_texture", opt_u32_val(if combined { .Some(binding.slot.to_u32()) } else { .None }))
+        let samp: Option<u32> = match binding.sampler {
+            .Some(s) => .Some(s.to_u32())
+            .None => .None
+        }
+        uo.val("metal_sampler", opt_u32_val(samp))
+        uo.val("metal_buffer", opt_u32_val(if !combined { .Some(binding.slot.to_u32()) } else { .None }))
+        uniforms.push(uo.build())
+    }
+    let blocks: Vec<factory_json.JsonValue> = Vec.with_capacity(m.blocks.len())
+    for b in m.blocks {
+        let bo = factory_json.JsonObj.with_capacity(8)
+        bo.str("name", b.name)
+        bo.str("layout_hash", b.layout_hash.to_hex())
+        bo.bool("storage", b.storage)
+        bo.u64("binding", b.binding.to_u64())
+        bo.u64("metal_buffer", b.slot.to_u64())
+        bo.u64("min_bytes", b.min_bytes.to_u64())
+        bo.bool("writable", b.writable)
+        bo.val("size_index", opt_u32_val(b.size_index))
+        blocks.push(bo.build())
+    }
+    let memory: Vec<factory_json.JsonValue> = Vec.with_capacity(m.threadgroup.len())
+    for tg in m.threadgroup {
+        let mo = factory_json.JsonObj.with_capacity(2)
+        mo.u64("index", tg.index.to_u64())
+        mo.u64("length", tg.length.to_u64())
+        memory.push(mo.build())
+    }
+    let out = factory_json.JsonObj.with_capacity(12)
+    out.str("kind", "opengl")
+    out.str("original_hash", m.original_hash.to_hex())
+    out.bool("optimize", m.optimize)
+    out.val("inputs", opengl_variables(m.inputs))
+    out.val("outputs", opengl_variables(m.outputs))
+    out.val("uniforms", .Array { items: uniforms })
+    out.val("blocks", .Array { items: blocks })
+    out.u64("reserved_vertex_buffer", shader_types.OPENGL_VERTEX_BUFFER.to_u64())
+    out.u64("sizes_words", m.sizes_words.to_u64())
+    out.val(
+        "sizes_buffer",
+        opt_u32_val(if m.sizes_words != 0u32 { .Some(shader_types.OPENGL_SIZES_BUFFER.to_u32()) } else { .None }),
+    )
+    out.val("threadgroup_memory", .Array { items: memory })
+    out.val("build", build)
+    out.build()
+}
+
+priv fn vulkan_build_obj(build: Option<shader_types.VulkanBuild>) -> factory_json.JsonValue {
+    let .Some(b) = build else { return .Null }
+    let o = factory_json.JsonObj.with_capacity(4)
+    o.str("namespace", b.ns)
+    o.str("compiler", b.compiler)
+    o.str("target", b.target)
+    o.str("library_hash", b.library_hash.to_hex())
+    o.build()
+}
+
+/// Binding location for a native DXIL resource access.
+@derive(Copy, Eq, Hash, Show)
+pub enum DxilBindingLocDto {
+    Root { offset: u32 }
+    Constants { offset: u32, words: u32 }
+    Table { offset: u32, index: u32 }
+    StaticSampler { offset: u32, index: u32 }
+    Heap { index: u32 }
+}
+
+/// Extra leading shape field emitted for a native DXIL resource access.
+@derive(Copy, Eq, Hash, Show)
+pub enum DxilResourceShapeDto {
+    Structured { stride: u32 }
+    ConstantBuffer { bytes: u32 }
+    TypedOrTexture { component_type: Option<u32> }
+}
+
+/// Proof describing how a dynamic root-constant index was derived.
+@derive(Copy, Eq, Hash, Show)
+pub struct DxilRootIndexDto {
+    pub offset: u32
+    pub shift: u32
+    pub mask: u32
+    pub add: u32
+}
+
+/// Decoupled DTO mirroring `native_dxil::ResourceAccess` for JSON output.
+@derive(Eq, Show)
+pub struct DxilResourceAccessDto {
+    pub class: DescriptorRangeClass
+    pub space: u32
+    pub register: u32
+    pub resource_name: str
+    pub shape: DxilResourceShapeDto
+    pub binding: DxilBindingLocDto
+    pub count: Option<u32> = .None
+    pub index_value: Option<u32> = .None
+    pub root_index: Option<DxilRootIndexDto> = .None
+    pub nonuniform: bool = false
+    pub guarded_raw: bool = false
+    pub guarded_texture: bool = false
+    pub indexed_draw: Option<str> = .None
+    pub flags: u32 = 0
+    pub read: bool = false
+    pub write: bool = false
+    pub atomic: bool = false
+    pub sampled: bool = false
+    pub texel_load: bool = false
+    pub comparison: bool = false
+    pub zero_bias: bool = false
+    pub sampler_lod: str = "Unknown"
+    pub instruction_clamp: Option<bool> = .None
+    pub heap_lod_samplers: Vec<u32> = []
+    pub fractional_lod: bool = false
+    pub cube_samplers: Option<Vec<u32>> = .None
+    pub packed_samplers: Option<Vec<u32>> = .None
+    pub float16_filter: bool = false
+    pub counter: bool = false
+    pub globally_coherent: bool = false
+    pub raster_ordered: bool = false
+}
+
+/// Binding location for a native DXBC resource binding.
+@derive(Copy, Eq, Hash, Show)
+pub enum DxbcBindingLocDto {
+    Linear { offset: u32 }
+    RootDescriptor { offset: u32 }
+    Constants { offset: u32, words: u32 }
+    Table { offset: u32, index: u32 }
+    StaticSampler { offset: u32, index: u32 }
+}
+
+/// Extra leading shape field emitted for a native DXBC resource binding.
+@derive(Eq, Show)
+pub enum DxbcResourceShapeDto {
+    None
+    Structured { stride: u32 }
+    ConstantBuffer { vectors: u32 }
+    Scalar { name: str }
+}
+
+/// Decoupled DTO mirroring `native_dxbc::Binding` for JSON output.
+@derive(Eq, Show)
+pub struct DxbcBindingDto {
+    pub class: DescriptorRangeClass
+    pub register: u32
+    pub resource_name: str
+    pub shape: DxbcResourceShapeDto
+    pub location: DxbcBindingLocDto
+    pub read: bool = false
+    pub write: bool = false
+    pub counter: bool = false
+    pub comparison: bool = false
+    pub atomic: bool = false
+    pub filter_samplers: Option<u32> = .None
+}
+
+/// Unified native-binding payload mirroring `dxil_metal::native::NativeBindings`.
+@derive(Show)
+pub enum NativeBindingsDto {
+    OpenGl { metadata: shader_types.OpenGlStageMetadata }
+    VulkanProgram {
+        kind: shader_types.VulkanProgramKind
+        request_hash: shader_types.Hash128
+        build: Option<shader_types.VulkanBuild>
+    }
+    Vulkan {
+        entry: str
+        original_hash: shader_types.Hash128
+        flags: u32
+        sizes_words: u32
+        push_constant_size: Option<u32>
+        resource_count: u64
+        build: Option<shader_types.VulkanBuild>
+    }
+    Sm13 { metadata: shader_types.Sm13StageMetadata }
+    Dxil { accesses: Vec<DxilResourceAccessDto> }
+    Dxbc { rows: Vec<DxbcBindingDto> }
+}
+
+/// Serialize `NativeBindingsDto` to its exact wire `JsonValue`.
+pub fn bindings(plan: NativeBindingsDto) -> factory_json.JsonValue {
+    match plan {
+        .OpenGl { metadata } => opengl_bindings(metadata)
+        .VulkanProgram { kind, request_hash, build } => {
+            let o = factory_json.JsonObj.with_capacity(4)
+            o.str("kind", "vulkan_program")
+            o.str("program_kind", kind.as_str())
+            o.str("request_hash", request_hash.to_hex())
+            o.val("build", vulkan_build_obj(build))
+            o.build()
+        }
+        .Vulkan { entry, original_hash, flags, sizes_words, push_constant_size, resource_count, build } => {
+            let o = factory_json.JsonObj.with_capacity(8)
+            o.str("kind", "vulkan")
+            o.str("entry", entry)
+            o.str("original_hash", original_hash.to_hex())
+            o.u64("flags", flags.to_u64())
+            o.u64("sizes_words", sizes_words.to_u64())
+            o.val("push_constant_size", opt_u32_val(push_constant_size))
+            o.u64("resources", resource_count)
+            o.val("build", vulkan_build_obj(build))
+            o.build()
+        }
+        .Sm13 { metadata: m } => {
+            let build: factory_json.JsonValue = match m.build {
+                .None => .Null
+                .Some(b) => {
+                    let bo = factory_json.JsonObj.with_capacity(5)
+                    bo.str("namespace", b.ns)
+                    bo.str("compiler", b.compiler)
+                    bo.str("toolchain", b.toolchain)
+                    bo.val(
+                        "target",
+                        target(.Some(shader_types.LibraryTarget {
+                            platform: b.target.platform,
+                            min_os_major: b.target.min_os_major,
+                            min_os_minor: b.target.min_os_minor,
+                        })),
+                    )
+                    bo.str("library_hash", b.library_hash.to_hex())
+                    bo.build()
+                }
+            }
+            let o = factory_json.JsonObj.with_capacity(5)
+            o.str("kind", "sm1-3")
+            o.str("original_hash", m.original_hash.to_hex())
+            o.str("stage_key", m.stage_key.to_hex())
+            o.bool("optimize", m.optimize)
+            o.val("build", build)
+            o.build()
+        }
+        .Dxil { accesses } => {
+            let items: Vec<factory_json.JsonValue> = Vec.with_capacity(accesses.len())
+            for a in accesses {
+                let loc: factory_json.JsonValue = match a.binding {
+                    .Root { offset } => location_obj("descriptor", offset, .None, .None)
+                    .Constants { offset, words } => location_obj("constants", offset, .None, .Some(words))
+                    .Table { offset, index } => location_obj("table", offset, .Some(index), .None)
+                    .StaticSampler { offset, index } => location_obj("static_sampler", offset, .Some(index), .None)
+                    .Heap { index } => {
+                        let ho = factory_json.JsonObj.with_capacity(4)
+                        ho.str("kind", "heap")
+                        ho.null("root_offset_bytes")
+                        ho.u64("descriptor_index", index.to_u64())
+                        ho.u64(
+                            "metal_buffer",
+                            if a.class == .Sampler { SAMPLER_HEAP_BIND_POINT } else { DESCRIPTOR_HEAP_BIND_POINT },
+                        )
+                        ho.build()
+                    }
+                }
+                let o = factory_json.JsonObj.with_capacity(32)
+                match a.shape {
+                    .Structured { stride } => o.u64("stride_bytes", stride.to_u64())
+                    .ConstantBuffer { bytes } => o.u64("constant_bytes", bytes.to_u64())
+                    .TypedOrTexture { component_type } => o.val("component_type", opt_u32_val(component_type))
+                }
+                // Only a direct heap selection lacks a logical register and space.
+                let declared = !(a.binding is .Heap { .. })
+                o.str("class", a.class.as_str())
+                o.val("space", opt_u32_val(if declared { .Some(a.space) } else { .None }))
+                o.val("register", opt_u32_val(if declared { .Some(a.register) } else { .None }))
+                o.str("resource", a.resource_name)
+                o.val("count", opt_u32_val(a.count))
+                o.val("index_value", opt_u32_val(a.index_value))
+                match a.root_index {
+                    .None => o.null("root_index")
+                    .Some(p) => {
+                        let po = factory_json.JsonObj.with_capacity(4)
+                        po.u64("root_offset_bytes", p.offset.to_u64())
+                        po.u64("shift", p.shift.to_u64())
+                        po.u64("mask", p.mask.to_u64())
+                        po.u64("add", p.add.to_u64())
+                        o.val("root_index", po.build())
+                    }
+                }
+                o.bool("nonuniform", a.nonuniform)
+                o.bool("guarded_raw", a.guarded_raw)
+                o.bool("guarded_texture", a.guarded_texture)
+                o.opt_str("indexed_draw", a.indexed_draw)
+                o.u64("flags", a.flags.to_u64())
+                o.bool("read", a.read)
+                o.bool("write", a.write)
+                o.bool("atomic", a.atomic)
+                o.bool("sampled", a.sampled)
+                o.bool("texel_load", a.texel_load)
+                o.bool("comparison", a.comparison)
+                o.bool("zero_bias", a.zero_bias)
+                o.str("sampler_lod", a.sampler_lod)
+                match a.instruction_clamp {
+                    .None => o.null("instruction_clamp")
+                    .Some(b) => o.bool("instruction_clamp", b)
+                }
+                o.val("heap_lod_sampler_rows", u32_vec_val(a.heap_lod_samplers))
+                o.bool("fractional_lod", a.fractional_lod)
+                match a.cube_samplers {
+                    .None => o.null("cube_sampler_rows")
+                    .Some(rows) => o.val("cube_sampler_rows", u32_vec_val(rows))
+                }
+                match a.packed_samplers {
+                    .None => o.null("packed_sampler_rows")
+                    .Some(rows) => o.val("packed_sampler_rows", u32_vec_val(rows))
+                }
+                o.bool("float16_filter", a.float16_filter)
+                o.bool("counter", a.counter)
+                o.bool("globally_coherent", a.globally_coherent)
+                o.bool("raster_ordered", a.raster_ordered)
+                o.val("location", loc)
+                items.push(o.build())
+            }
+            .Array { items }
+        }
+        .Dxbc { rows } => {
+            let items: Vec<factory_json.JsonValue> = Vec.with_capacity(rows.len())
+            for a in rows {
+                let loc: factory_json.JsonValue = match a.location {
+                    .Linear { offset } => location_obj("linear", offset, .None, .None)
+                    .RootDescriptor { offset } => location_obj("descriptor", offset, .None, .None)
+                    .Constants { offset, words } => location_obj("constants", offset, .None, .Some(words))
+                    .Table { offset, index } => location_obj("table", offset, .Some(index), .None)
+                    .StaticSampler { offset, index } => location_obj("static_sampler", offset, .Some(index), .None)
+                }
+                let o = factory_json.JsonObj.with_capacity(12)
+                match a.shape {
+                    .None => {}
+                    .Structured { stride } => o.u64("stride_bytes", stride.to_u64())
+                    .ConstantBuffer { vectors } => o.u64("constant_bytes", vectors.to_u64() * 16)
+                    .Scalar { name } => o.str("scalar", name)
+                }
+                o.str("class", a.class.as_str())
+                o.u64("space", 0)
+                o.u64("register", a.register.to_u64())
+                o.str("resource", a.resource_name)
+                o.bool("read", a.read)
+                o.bool("write", a.write)
+                o.bool("counter", a.counter)
+                o.bool("comparison", a.comparison)
+                o.bool("atomic", a.atomic)
+                o.val("float16_sampler_mask", opt_u32_val(a.filter_samplers))
+                o.val("location", loc)
+                items.push(o.build())
+            }
+            .Array { items }
+        }
+    }
+}
+
+/// Decoupled DTO mirroring `dxil_metal::formats::CachedShaderInfo`.
+@derive(Show)
+pub struct CachedShaderDto {
+    pub version: u32
+    pub key: shader_types.Hash128
+    pub producer: shader_types.ShaderProducer
+    pub metallib_len: u64
+    pub metallib_hash: shader_types.Hash128
+    pub reflection: shader_types.ShaderReflection
+    pub native_bindings: Option<NativeBindingsDto>
+}
+
+/// Serialize `CachedShaderDto` to `JsonValue`.
+pub fn cache(c: CachedShaderDto) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(7)
+    o.u64("version", c.version.to_u64())
+    o.str("key", c.key.to_hex())
+    o.str("producer", c.producer.as_str())
+    o.u64("metallib_bytes", c.metallib_len)
+    o.str("metallib_hash", c.metallib_hash.to_hex())
+    o.val("reflection", reflection(c.reflection, c.producer))
+    match c.native_bindings {
+        .None => o.null("native_bindings")
+        .Some(nb) => o.val("native_bindings", bindings(nb))
+    }
+    o.build()
+}
+
+/// Decoupled DTO mirroring `dxil_metal::formats::DirectDetails`.
+@derive(Eq, Show)
+pub struct DirectDetailsDto {
+    pub policy: shader_types.CompilerPolicy
+    pub backend: Option<shader_types.BackendKind>
+    pub ns: Option<str>
+    pub min_gpu_family: Option<shader_types.GpuFamily>
+    pub root_origin: str
+    pub overrides_embedded: bool
+    pub root: Option<RootSignatureDto>
+    pub fallback: Option<str>
+}
+
+/// Serialize `DirectDetailsDto` to `JsonValue`.
+pub fn direct(d: DirectDetailsDto) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(8)
+    o.str("policy", d.policy.as_str())
+    let be: Option<str> = match d.backend {
+        .Some(k) => .Some(backend_kind_debug_name(k))
+        .None => .None
+    }
+    o.opt_str("backend", be)
+    o.opt_str("namespace", d.ns)
+    let fam: Option<str> = match d.min_gpu_family {
+        .Some(f) => .Some(gpu_family_name(f))
+        .None => .None
+    }
+    o.opt_str("min_gpu_family_option", fam)
+    o.str("root_origin", d.root_origin)
+    o.bool("overrides_embedded", d.overrides_embedded)
+    match d.root {
+        .None => o.null("root")
+        .Some(rs) => o.val("root", root_signature(rs))
+    }
+    o.opt_str("fallback", d.fallback)
+    o.build()
+}
+
+/// Offline shader conversion action mirroring `dxil_metal::formats::OfflineAction`.
+@derive(Copy, Eq, Hash, Show)
+pub enum OfflineAction {
+    Translate
+    Compile
+    CacheHit
+    Pipeline
+    Extract
+    Copy
+}
+
+pub fn OfflineAction.as_str(a: OfflineAction) -> str {
+    match a {
+        .Translate => "translate"
+        .Compile => "compile"
+        .CacheHit => "cache-hit"
+        .Pipeline => "pipeline"
+        .Extract => "extract"
+        .Copy => "copy"
+    }
+}
+
+/// Compiled metallib artifact attached to an `OfflineShaderDto`.
+@derive(Show)
+pub struct CompiledOfflineShaderDto {
+    pub key: shader_types.Hash128
+    pub metallib: Vec<u8>
+}
+
+/// Decoupled DTO mirroring `dxil_metal::formats::OfflineShader`.
+@derive(Show)
+pub struct OfflineShaderDto {
+    pub source_format_code: str
+    pub is_metal_metallib: bool
+    pub action: OfflineAction
+    pub producer: shader_types.ShaderProducer
+    pub source_entry: Option<str>
+    pub reflection: shader_types.ShaderReflection
+    pub native_bindings: Option<NativeBindingsDto>
+    pub direct: Option<DirectDetailsDto>
+    pub requested_target: Option<shader_types.LibraryTarget>
+    pub compiled: Option<CompiledOfflineShaderDto>
+    pub toolchain: Option<str>
+    pub msl_source: Option<str>
+}
+
+/// Build the structured JSON object for an offline shader conversion (`shader.rs::report`).
+pub fn report(s: OfflineShaderDto) -> factory_json.JsonObj {
+    let refl = reflection(s.reflection, s.producer)
+    let toolchain: Option<str> = match s.toolchain {
+        .Some(tc) => .Some(tc.clone())
+        .None => {
+            if s.native_bindings is .Some(.Sm13 { metadata }) && metadata.build is .Some(b) {
+                .Some(b.toolchain.clone())
+            } else if s.producer == .Naga {
+                if refl.get("producer_metadata") is .Some(pm)
+                    && pm.get("toolchain") is .Some(tcv)
+                    && tcv.as_str() is .Some(tcs)
+                {
+                    .Some(tcs.to_owned())
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let converted: factory_json.JsonValue = match s.action {
+        .Pipeline => .Null
+        .Translate | .Compile => .Bool { value: true }
+        .CacheHit | .Extract | .Copy => .Bool { value: false }
+    }
+    let lib_target: Option<shader_types.LibraryTarget> = match s.compiled {
+        .Some(l) => shader_types.library_target(l.metallib)
+        .None => .None
+    }
+    let key_hex: Option<str> = match s.compiled {
+        .Some(l) if !s.is_metal_metallib => .Some(l.key.to_hex())
+        _ => .None
+    }
+    let msl_hash: Option<str> = match s.msl_source {
+        .Some(src) => {
+            let bytes: [u8] = src
+            .Some(shader_types.hash128(bytes).to_hex())
+        }
+        .None => .None
+    }
+    let metallib_hash: Option<str> = match s.compiled {
+        .Some(l) => .Some(shader_types.hash128(l.metallib).to_hex())
+        .None => .None
+    }
+    let metallib_bytes: u64 = match s.compiled {
+        .Some(l) => l.metallib.len()
+        .None => 0
+    }
+    let o = factory_json.JsonObj.with_capacity(15)
+    o.str("format_code", s.source_format_code)
+    o.str("action", s.action.as_str())
+    o.val("converted", converted)
+    o.str("producer", s.producer.as_str())
+    o.opt_str("source_entry", s.source_entry)
+    o.val("reflection", refl)
+    match s.native_bindings {
+        .None => o.null("native_bindings")
+        .Some(nb) => o.val("native_bindings", bindings(nb))
+    }
+    match s.direct {
+        .None => o.null("direct3d")
+        .Some(d) => o.val("direct3d", direct(d))
+    }
+    o.val("requested_target", target(s.requested_target))
+    o.val("library_target", target(lib_target))
+    o.opt_str("toolchain", toolchain)
+    o.opt_str("key", key_hex)
+    o.opt_str("msl_hash", msl_hash)
+    o.opt_str("metallib_hash", metallib_hash)
+    o.u64("metallib_bytes", metallib_bytes)
+    o
+}
+
+/// Build the `JsonValue.Object` for an offline shader conversion.
+pub fn report_json(s: OfflineShaderDto) -> factory_json.JsonValue {
+    report(s).build()
+}

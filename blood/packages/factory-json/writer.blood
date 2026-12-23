@@ -1,0 +1,318 @@
+/// RFC 8259 JSON serialization helpers built on `std.json.Writer`,
+/// `std.json.push_str`, and `std.json.format_pretty`.
+namespace factory_json
+
+/// Append `s` as a quoted, RFC 8259-escaped JSON string into `out`.
+/// Escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\u00xx` for `< 0x20`,
+/// preserving valid UTF-8 bytes verbatim.
+pub fn write_json_string_bytes(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+/// Return `s` as a quoted, RFC 8259-escaped JSON string.
+pub fn encode_json_string(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut out, s)
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Validate that `x` is finite (neither `NaN` nor `±Infinity`).
+pub fn require_finite_f64(x: f64, field: str) -> f64 fails { JsonError } {
+    if !std.f64.is_finite(x) {
+        if field.is_empty() {
+            fail json_err(.NonFiniteFloat, "non-finite f64 is not valid RFC 8259 JSON")
+        }
+        fail json_field_err(.NonFiniteFloat, field, "non-finite f64 is not valid RFC 8259 JSON")
+    }
+    x
+}
+
+/// Write an `f64` to `w`, serializing non-finite values (`NaN`, `±Infinity`)
+/// honestly as `null` and normalizing `-0.0` to `0.0`.
+pub fn write_json_f64(mut w: std.json.Writer, x: f64) {
+    if !std.f64.is_finite(x) {
+        w.null()
+    } else if x == 0.0 {
+        w.f64(0.0)
+    } else {
+        w.f64(x)
+    }
+}
+
+/// Write a finite `f64` to `w`, failing with `JsonErrorKind.NonFiniteFloat`
+/// if `x` is `NaN` or `±Infinity`.
+pub fn write_json_f64_strict(mut w: std.json.Writer, x: f64, field: str) fails { JsonError } {
+    let v = require_finite_f64(x, field)?
+    w.f64(if v == 0.0 { 0.0 } else { v })
+}
+
+/// Write a `JsonValue` into `w` (non-finite floats emit `null`).
+pub fn write_json_value(mut w: std.json.Writer, v: JsonValue) {
+    match v {
+        .Null => w.null()
+        .Bool { value } => w.bool(value)
+        .Int { value } => w.i64(value)
+        .UInt { value } => w.u64(value)
+        .Float { value } => write_json_f64(mut w, value)
+        .Str { value } => w.str(value)
+        .Array { items } => {
+            w.begin_array()
+            for i in 0u64..items.len() {
+                write_json_value(mut w, items[i])
+            }
+            w.end_array()
+        }
+        .Object { entries } => {
+            w.begin_object()
+            for i in 0u64..entries.len() {
+                w.key(entries[i].key)
+                write_json_value(mut w, entries[i].value)
+            }
+            w.end_object()
+        }
+    }
+}
+
+/// Write a `JsonValue` into `w`, failing with `JsonErrorKind.NonFiniteFloat`
+/// if any nested `Float` is `NaN` or `±Infinity`.
+pub fn write_json_value_strict(mut w: std.json.Writer, v: JsonValue) fails { JsonError } {
+    match v {
+        .Null => w.null()
+        .Bool { value } => w.bool(value)
+        .Int { value } => w.i64(value)
+        .UInt { value } => w.u64(value)
+        .Float { value } => write_json_f64_strict(mut w, value, "")?
+        .Str { value } => w.str(value)
+        .Array { items } => {
+            w.begin_array()
+            for i in 0u64..items.len() {
+                write_json_value_strict(mut w, items[i])?
+            }
+            w.end_array()
+        }
+        .Object { entries } => {
+            w.begin_object()
+            for i in 0u64..entries.len() {
+                w.key(entries[i].key)
+                write_json_value_strict(mut w, entries[i].value)?
+            }
+            w.end_object()
+        }
+    }
+}
+
+/// Pretty-print a valid compact JSON document with 2-space indentation.
+pub fn format_pretty_json(raw: str) -> str fails { JsonError } {
+    try { std.json.format_pretty(raw)? } catch { e => fail json_err_from_bad(e, raw) }
+}
+
+/// Pretty-print compact JSON produced internally by `std.json.Writer`
+/// (falls back to `compact` only if `format_pretty` reports a `std.json.Bad`
+/// output-size limit error).
+pub fn pretty_from_compact(compact: str) -> str {
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact.clone() }
+}
+
+/// Serialize `v` to compact single-line RFC 8259 JSON (non-finite floats -> `null`).
+pub fn JsonValue.to_json(v: JsonValue) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    write_json_value(mut w, v)
+    w.finish()
+}
+
+/// Alias for `JsonValue.to_json` matching Rust `JsonValue::to_json_compact`.
+pub fn JsonValue.to_json_compact(v: JsonValue) -> str {
+    v.to_json()
+}
+
+/// Serialize `v` to 2-space pretty-printed RFC 8259 JSON (non-finite floats -> `null`).
+pub fn JsonValue.to_json_pretty(v: JsonValue) -> str {
+    pretty_from_compact(v.to_json())
+}
+
+/// Serialize `v` to compact JSON, failing with `JsonErrorKind.NonFiniteFloat` on `NaN`/`±Infinity`.
+pub fn JsonValue.to_json_strict(v: JsonValue) -> str fails { JsonError } {
+    let w = std.json.Writer.with_capacity(256)
+    write_json_value_strict(mut w, v)?
+    w.finish()
+}
+
+/// Serialize `v` to pretty-printed JSON, failing with `JsonErrorKind.NonFiniteFloat` on `NaN`/`±Infinity`.
+pub fn JsonValue.to_json_pretty_strict(v: JsonValue) -> str fails { JsonError } {
+    format_pretty_json(v.to_json_strict()?)?
+}
+
+/// Write a `JsonEnvelope` into `w`.
+pub fn write_envelope(mut w: std.json.Writer, env: JsonEnvelope) {
+    w.begin_object()
+    w.field_u64("schema_version", env.schema_version.to_u64())
+    w.field_str("command", env.command)
+    w.field_bool("ok", env.ok)
+    w.field_i64("exit_code", env.exit_code.to_i64())
+    w.key("data")
+    write_json_value(mut w, env.data)
+    write_nullable_str(mut w, "error", env.error)
+    w.end_object()
+}
+
+/// Serialize `env` to compact JSON.
+pub fn JsonEnvelope.to_json(env: JsonEnvelope) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    write_envelope(mut w, env)
+    w.finish()
+}
+
+/// Alias for `JsonEnvelope.to_json` matching Rust `JsonEnvelope::to_json_compact`.
+pub fn JsonEnvelope.to_json_compact(env: JsonEnvelope) -> str {
+    env.to_json()
+}
+
+/// Serialize `env` to 2-space pretty-printed JSON.
+pub fn JsonEnvelope.to_json_pretty(env: JsonEnvelope) -> str {
+    pretty_from_compact(env.to_json())
+}
+
+/// Write a `TypedEnvelope<T>` using `encode_data` when `data` is `.Some`.
+pub fn write_typed_envelope<T>(
+    mut w: std.json.Writer,
+    env: TypedEnvelope<T>,
+    encode_data: (mut std.json.Writer, T) -> (),
+) {
+    w.begin_object()
+    w.field_u64("schema_version", env.schema_version.to_u64())
+    w.field_str("command", env.command)
+    w.field_bool("ok", env.ok)
+    w.field_i64("exit_code", env.exit_code.to_i64())
+    w.key("data")
+    match env.data {
+        .Some(d) => encode_data(mut w, d)
+        .None => w.null()
+    }
+    write_nullable_str(mut w, "error", env.error)
+    w.end_object()
+}
+
+/// Serialize a `TypedEnvelope<T>` to compact JSON.
+pub fn typed_envelope_to_json<T>(
+    env: TypedEnvelope<T>,
+    encode_data: (mut std.json.Writer, T) -> (),
+) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    write_typed_envelope(mut w, env, encode_data)
+    w.finish()
+}
+
+/// Serialize a `TypedEnvelope<T>` to 2-space pretty-printed JSON.
+pub fn typed_envelope_to_json_pretty<T>(
+    env: TypedEnvelope<T>,
+    encode_data: (mut std.json.Writer, T) -> (),
+) -> str {
+    pretty_from_compact(typed_envelope_to_json(env, encode_data))
+}
+
+/// Write `"key": "v"` or `"key": null`.
+pub fn write_nullable_str(mut w: std.json.Writer, key: str, value: Option<str>) {
+    w.key(key)
+    match value {
+        .Some(s) => w.str(s)
+        .None => w.null()
+    }
+}
+
+/// Write `"key": v` or `"key": null`.
+pub fn write_nullable_u64(mut w: std.json.Writer, key: str, value: Option<u64>) {
+    w.key(key)
+    match value {
+        .Some(v) => w.u64(v)
+        .None => w.null()
+    }
+}
+
+/// Write `"key": v` or `"key": null`.
+pub fn write_nullable_bool(mut w: std.json.Writer, key: str, value: Option<bool>) {
+    w.key(key)
+    match value {
+        .Some(v) => w.bool(v)
+        .None => w.null()
+    }
+}
+
+/// Write `"key": [...]` of JSON strings.
+pub fn write_str_array(mut w: std.json.Writer, key: str, items: [str]) {
+    w.key(key)
+    w.begin_array()
+    for s in items {
+        w.str(s)
+    }
+    w.end_array()
+}
+
+/// Write `"key": {...}` of `str -> u64` with keys sorted lexicographically.
+pub fn write_u64_map(mut w: std.json.Writer, key: str, m: Map<str, u64>) {
+    let keys = port_manifest.sorted_map_keys(m)
+    w.key(key)
+    w.begin_object()
+    for k in keys {
+        if m.get_cloned(k) is .Some(v) {
+            w.field_u64(k, v)
+        }
+    }
+    w.end_object()
+}
+
+/// Write an `OptionalField<str>` (omits key for `Absent`, writes `null` for `Null`).
+pub fn write_opt_field_str(mut w: std.json.Writer, key: str, f: OptionalField<str>) {
+    match f {
+        .Absent => {}
+        .Null => w.field_null(key)
+        .Present { value } => w.field_str(key, value)
+    }
+}
+
+/// Write an `OptionalField<bool>`.
+pub fn write_opt_field_bool(mut w: std.json.Writer, key: str, f: OptionalField<bool>) {
+    match f {
+        .Absent => {}
+        .Null => w.field_null(key)
+        .Present { value } => w.field_bool(key, value)
+    }
+}
+
+/// Write an `OptionalField<u64>`.
+pub fn write_opt_field_u64(mut w: std.json.Writer, key: str, f: OptionalField<u64>) {
+    match f {
+        .Absent => {}
+        .Null => w.field_null(key)
+        .Present { value } => w.field_u64(key, value)
+    }
+}
+
+/// Write an `OptionalField<i64>`.
+pub fn write_opt_field_i64(mut w: std.json.Writer, key: str, f: OptionalField<i64>) {
+    match f {
+        .Absent => {}
+        .Null => w.field_null(key)
+        .Present { value } => w.field_i64(key, value)
+    }
+}
+
+/// Write an `OptionalField<f64>` (non-finite floats emit `null`).
+pub fn write_opt_field_f64(mut w: std.json.Writer, key: str, f: OptionalField<f64>) {
+    match f {
+        .Absent => {}
+        .Null => w.field_null(key)
+        .Present { value } => {
+            w.key(key)
+            write_json_f64(mut w, value)
+        }
+    }
+}
+
+/// Write an `OptionalField<Vec<str>>`.
+pub fn write_opt_field_str_array(mut w: std.json.Writer, key: str, f: OptionalField<Vec<str>>) {
+    match f {
+        .Absent => {}
+        .Null => w.field_null(key)
+        .Present { value } => write_str_array(mut w, key, value)
+    }
+}

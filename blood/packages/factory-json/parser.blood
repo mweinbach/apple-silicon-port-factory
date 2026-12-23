@@ -1,0 +1,390 @@
+/// Strict RFC 8259 JSON parsing and `std.json.DocNode` extraction helpers.
+///
+/// Every entry point validates the entire input document upfront using
+/// `std.json.Doc.parse_with` with `surrogates: .Reject` and `MAX_DEPTH` bounds,
+/// rejecting trailing garbage, unescaped control bytes, leading zeros, lone
+/// surrogates, and overflowed/non-finite numbers without trapping or panicking.
+namespace factory_json
+
+/// Parse `input` into a validated `std.json.Doc` with strict surrogate rejection.
+pub fn parse_doc(input: str) -> std.json.Doc fails { JsonError } {
+    let opts = std.json.ParseOptions {
+        max_depth: std.json.MAX_DEPTH,
+        surrogates: .Reject,
+    }
+    try { std.json.Doc.parse_with(input, opts)? } catch { e => fail json_err_from_bad(e, input) }
+}
+
+priv fn join_path(parent: str, key: str) -> str {
+    if parent.is_empty() { key.clone() } else { "$parent.$key" }
+}
+
+/// Return true when a raw JSON number token contains a decimal point or exponent.
+priv fn raw_is_float_token(raw: [u8]) -> bool {
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            return true
+        }
+    }
+    false
+}
+
+/// Convert a validated `std.json.DocNode` into an owned `JsonValue`.
+pub fn doc_node_to_value(n: std.json.DocNode) -> JsonValue fails { JsonError } {
+    match n.kind() {
+        .Null => .Null
+        .Bool => .Bool { value: n.as_bool() ?? false }
+        .Number => {
+            let raw = n.raw_bytes()
+            if raw_is_float_token(raw) {
+                let .Some(f) = n.as_f64() else {
+                    fail json_err(.OutOfRange, "invalid or out-of-range JSON float")
+                }
+                if !std.f64.is_finite(f) {
+                    fail json_err(.NonFiniteFloat, "JSON float overflows to infinity")
+                }
+                .Float { value: f }
+            } else if raw.len() > 0 && raw[0] == '-' {
+                let .Some(iv) = n.as_i64() else {
+                    fail json_err(.OutOfRange, "signed JSON integer out of i64 range")
+                }
+                .Int { value: iv }
+            } else {
+                let .Some(uv) = n.as_u64() else {
+                    fail json_err(.OutOfRange, "unsigned JSON integer out of u64 range")
+                }
+                .UInt { value: uv }
+            }
+        }
+        .Str => .Str { value: n.as_str() ?? "" }
+        .Array => {
+            let items: Vec<JsonValue> = Vec.with_capacity(n.len())
+            let it = n.elems()
+            loop {
+                let .Some(el) = it.next(n) else { break }
+                items.push(doc_node_to_value(el)?)
+            }
+            .Array { items }
+        }
+        .Object => {
+            let entries: Vec<JsonMember> = Vec.with_capacity(n.len())
+            let it = n.fields()
+            loop {
+                let .Some(f) = it.next(n) else { break }
+                let k = f.key_str()
+                let v = doc_node_to_value(f.value)?
+                entries.push(JsonMember { key: k, value: v })
+            }
+            .Object { entries }
+        }
+    }
+}
+
+/// Parse an RFC 8259 JSON document into `JsonValue`.
+pub fn parse_json(input: str) -> JsonValue fails { JsonError } {
+    let doc = parse_doc(input)?
+    doc_node_to_value(doc.root())?
+}
+
+/// Verify that `n` is a JSON object.
+pub fn expect_object(n: std.json.DocNode, path: str) fails { JsonError } {
+    if !n.is_object() {
+        fail json_field_err(.TypeMismatch, path, "expected JSON object")
+    }
+}
+
+/// Verify that `n` is a JSON array.
+pub fn expect_array(n: std.json.DocNode, path: str) fails { JsonError } {
+    if !n.is_array() {
+        fail json_field_err(.TypeMismatch, path, "expected JSON array")
+    }
+}
+
+/// Extract a required field from object `n` (fails `MissingField` if absent;
+/// an explicit `null` is returned for the caller to inspect).
+pub fn req_field(n: std.json.DocNode, key: str, parent: str) -> std.json.DocNode from { n } fails { JsonError } {
+    expect_object(n, parent)?
+    let .Some(child) = n.get(key) else {
+        fail json_field_err(.MissingField, join_path(parent, key), "missing required field '$key'")
+    }
+    child
+}
+
+/// Decode a JSON string node.
+pub fn node_str(n: std.json.DocNode, path: str) -> str fails { JsonError } {
+    let .Some(s) = n.as_str() else {
+        fail json_field_err(.TypeMismatch, path, "expected string")
+    }
+    s
+}
+
+/// Decode a JSON boolean node.
+pub fn node_bool(n: std.json.DocNode, path: str) -> bool fails { JsonError } {
+    let .Some(b) = n.as_bool() else {
+        fail json_field_err(.TypeMismatch, path, "expected boolean")
+    }
+    b
+}
+
+/// Decode a strict non-negative integer JSON node as `u64` (rejects floats and `-0`).
+pub fn node_u64(n: std.json.DocNode, path: str) -> u64 fails { JsonError } {
+    if !n.is_number() {
+        fail json_field_err(.TypeMismatch, path, "expected unsigned integer")
+    }
+    let raw = n.raw_bytes()
+    if raw_is_float_token(raw) {
+        fail json_field_err(.TypeMismatch, path, "expected unsigned integer, found float")
+    }
+    let .Some(v) = n.as_u64() else {
+        fail json_field_err(.OutOfRange, path, "unsigned integer out of u64 range")
+    }
+    v
+}
+
+/// Decode a strict non-negative integer JSON node as `u32`.
+pub fn node_u32(n: std.json.DocNode, path: str) -> u32 fails { JsonError } {
+    let v = node_u64(n, path)?
+    if v > std.u32.MAX.to_u64() {
+        fail json_field_err(.OutOfRange, path, "integer $v out of u32 range")
+    }
+    v.to_u32()
+}
+
+/// Decode a strict signed integer JSON node as `i64` (rejects floats).
+pub fn node_i64(n: std.json.DocNode, path: str) -> i64 fails { JsonError } {
+    if !n.is_number() {
+        fail json_field_err(.TypeMismatch, path, "expected integer")
+    }
+    let raw = n.raw_bytes()
+    if raw_is_float_token(raw) {
+        fail json_field_err(.TypeMismatch, path, "expected integer, found float")
+    }
+    let .Some(v) = n.as_i64() else {
+        fail json_field_err(.OutOfRange, path, "integer out of i64 range")
+    }
+    v
+}
+
+/// Decode a strict signed integer JSON node as `i32`.
+pub fn node_i32(n: std.json.DocNode, path: str) -> i32 fails { JsonError } {
+    let v = node_i64(n, path)?
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        fail json_field_err(.OutOfRange, path, "integer $v out of i32 range")
+    }
+    v.to_i32()
+}
+
+/// Decode a finite JSON number node as `f64` (rejects non-finite overflow).
+pub fn node_f64(n: std.json.DocNode, path: str) -> f64 fails { JsonError } {
+    if !n.is_number() {
+        fail json_field_err(.TypeMismatch, path, "expected number")
+    }
+    let .Some(f) = n.as_f64() else {
+        fail json_field_err(.OutOfRange, path, "number out of f64 range")
+    }
+    if !std.f64.is_finite(f) {
+        fail json_field_err(.NonFiniteFloat, path, "number overflows to infinity")
+    }
+    f
+}
+
+/// Decode a JSON array of strings.
+pub fn node_str_vec(n: std.json.DocNode, path: str) -> Vec<str> fails { JsonError } {
+    expect_array(n, path)?
+    let out: Vec<str> = Vec.with_capacity(n.len())
+    let it = n.elems()
+    let idx: u64 = 0
+    loop {
+        let .Some(el) = it.next(n) else { break }
+        out.push(node_str(el, "$path[$idx]")?)
+        idx += 1
+    }
+    out
+}
+
+/// Decode a JSON object mapping string keys to `u64` counts.
+pub fn node_u64_map(n: std.json.DocNode, path: str) -> Map<str, u64> fails { JsonError } {
+    expect_object(n, path)?
+    let out: Map<str, u64> = Map.with_capacity(n.len())
+    let it = n.fields()
+    loop {
+        let .Some(f) = it.next(n) else { break }
+        let k = f.key_str()
+        let v = node_u64(f.value, join_path(path, k))?
+        out.insert(move k, v)
+    }
+    out
+}
+
+/// Extract a required string field.
+pub fn req_str(n: std.json.DocNode, key: str, parent: str) -> str fails { JsonError } {
+    node_str(req_field(n, key, parent)?, join_path(parent, key))?
+}
+
+/// Extract a required boolean field.
+pub fn req_bool(n: std.json.DocNode, key: str, parent: str) -> bool fails { JsonError } {
+    node_bool(req_field(n, key, parent)?, join_path(parent, key))?
+}
+
+/// Extract a required `u64` field.
+pub fn req_u64(n: std.json.DocNode, key: str, parent: str) -> u64 fails { JsonError } {
+    node_u64(req_field(n, key, parent)?, join_path(parent, key))?
+}
+
+/// Extract a required `u32` field.
+pub fn req_u32(n: std.json.DocNode, key: str, parent: str) -> u32 fails { JsonError } {
+    node_u32(req_field(n, key, parent)?, join_path(parent, key))?
+}
+
+/// Extract a required `i32` field.
+pub fn req_i32(n: std.json.DocNode, key: str, parent: str) -> i32 fails { JsonError } {
+    node_i32(req_field(n, key, parent)?, join_path(parent, key))?
+}
+
+/// Extract a required string-array field.
+pub fn req_str_vec(n: std.json.DocNode, key: str, parent: str) -> Vec<str> fails { JsonError } {
+    node_str_vec(req_field(n, key, parent)?, join_path(parent, key))?
+}
+
+/// Extract a required-key nullable string field (fails if key is omitted; `null` -> `.None`).
+pub fn req_nullable_str(n: std.json.DocNode, key: str, parent: str) -> Option<str> fails { JsonError } {
+    let child = req_field(n, key, parent)?
+    if child.is_null() { return .None }
+    .Some(node_str(child, join_path(parent, key))?)
+}
+
+/// Extract a required-key nullable `u64` field (fails if key is omitted; `null` -> `.None`).
+pub fn req_nullable_u64(n: std.json.DocNode, key: str, parent: str) -> Option<u64> fails { JsonError } {
+    let child = req_field(n, key, parent)?
+    if child.is_null() { return .None }
+    .Some(node_u64(child, join_path(parent, key))?)
+}
+
+/// Extract a required-key nullable `bool` field (fails if key is omitted; `null` -> `.None`).
+pub fn req_nullable_bool(n: std.json.DocNode, key: str, parent: str) -> Option<bool> fails { JsonError } {
+    let child = req_field(n, key, parent)?
+    if child.is_null() { return .None }
+    .Some(node_bool(child, join_path(parent, key))?)
+}
+
+/// Extract a three-state `OptionalField<str>`.
+pub fn opt_field_str(n: std.json.DocNode, key: str, parent: str) -> OptionalField<str> fails { JsonError } {
+    expect_object(n, parent)?
+    let .Some(child) = n.get(key) else { return .Absent }
+    if child.is_null() { return .Null }
+    .Present { value: node_str(child, join_path(parent, key))? }
+}
+
+/// Extract a three-state `OptionalField<bool>`.
+pub fn opt_field_bool(n: std.json.DocNode, key: str, parent: str) -> OptionalField<bool> fails { JsonError } {
+    expect_object(n, parent)?
+    let .Some(child) = n.get(key) else { return .Absent }
+    if child.is_null() { return .Null }
+    .Present { value: node_bool(child, join_path(parent, key))? }
+}
+
+/// Extract a three-state `OptionalField<u64>`.
+pub fn opt_field_u64(n: std.json.DocNode, key: str, parent: str) -> OptionalField<u64> fails { JsonError } {
+    expect_object(n, parent)?
+    let .Some(child) = n.get(key) else { return .Absent }
+    if child.is_null() { return .Null }
+    .Present { value: node_u64(child, join_path(parent, key))? }
+}
+
+/// Extract a three-state `OptionalField<i64>`.
+pub fn opt_field_i64(n: std.json.DocNode, key: str, parent: str) -> OptionalField<i64> fails { JsonError } {
+    expect_object(n, parent)?
+    let .Some(child) = n.get(key) else { return .Absent }
+    if child.is_null() { return .Null }
+    .Present { value: node_i64(child, join_path(parent, key))? }
+}
+
+/// Extract a three-state `OptionalField<f64>`.
+pub fn opt_field_f64(n: std.json.DocNode, key: str, parent: str) -> OptionalField<f64> fails { JsonError } {
+    expect_object(n, parent)?
+    let .Some(child) = n.get(key) else { return .Absent }
+    if child.is_null() { return .Null }
+    .Present { value: node_f64(child, join_path(parent, key))? }
+}
+
+/// Extract a three-state `OptionalField<Vec<str>>`.
+pub fn opt_field_str_vec(n: std.json.DocNode, key: str, parent: str) -> OptionalField<Vec<str>> fails { JsonError } {
+    expect_object(n, parent)?
+    let .Some(child) = n.get(key) else { return .Absent }
+    if child.is_null() { return .Null }
+    .Present { value: node_str_vec(child, join_path(parent, key))? }
+}
+
+/// Validate and extract the envelope metadata fields (excluding `data`).
+priv fn check_schema_version(ver: u32, path: str) fails { JsonError } {
+    if ver != SCHEMA_VERSION {
+        fail json_field_err(
+            .UnsupportedSchemaVersion,
+            path,
+            "unsupported CLI schema_version $ver (expected $SCHEMA_VERSION)",
+        )
+    }
+}
+
+/// Parse a top-level `JsonEnvelope` without checking `schema_version == SCHEMA_VERSION`.
+pub fn parse_envelope_any_version(input: str) -> JsonEnvelope fails { JsonError } {
+    let doc = parse_doc(input)?
+    let root = doc.root()
+    expect_object(root, "$")?
+    let schema_version = req_u32(root, "schema_version", "$")?
+    let command = req_str(root, "command", "$")?
+    let ok = req_bool(root, "ok", "$")?
+    let exit_code = req_i32(root, "exit_code", "$")?
+    let data_node = req_field(root, "data", "$")?
+    let data = doc_node_to_value(data_node)?
+    let error = req_nullable_str(root, "error", "$")?
+    JsonEnvelope { schema_version, command, ok, exit_code, data, error }
+}
+
+/// Parse and validate a top-level `JsonEnvelope` requiring `schema_version == 1`.
+pub fn parse_envelope(input: str) -> JsonEnvelope fails { JsonError } {
+    let env = parse_envelope_any_version(input)?
+    check_schema_version(env.schema_version, "$.schema_version")?
+    env
+}
+
+/// Parse and validate an error `JsonEnvelope` (`schema_version == 1`, `ok == false`,
+/// non-null `error` message).
+pub fn parse_error_envelope(input: str) -> JsonEnvelope fails { JsonError } {
+    let env = parse_envelope(input)?
+    if env.ok {
+        fail json_field_err(.InvalidValue, "$.ok", "expected ok=false in error envelope")
+    }
+    if env.error.is_none() {
+        fail json_field_err(.InvalidValue, "$.error", "expected non-null error message in error envelope")
+    }
+    env
+}
+
+/// Parse a `TypedEnvelope<T>` (`schema_version == 1`), decoding non-null `data`
+/// with `decode_data`.
+pub fn parse_typed_envelope<T>(
+    input: str,
+    decode_data: (std.json.DocNode, str) -> Result<T, JsonError>,
+) -> TypedEnvelope<T> fails { JsonError } {
+    let doc = parse_doc(input)?
+    let root = doc.root()
+    expect_object(root, "$")?
+    let schema_version = req_u32(root, "schema_version", "$")?
+    check_schema_version(schema_version, "$.schema_version")?
+    let command = req_str(root, "command", "$")?
+    let ok = req_bool(root, "ok", "$")?
+    let exit_code = req_i32(root, "exit_code", "$")?
+    let data_node = req_field(root, "data", "$")?
+    let data: Option<T> = if data_node.is_null() {
+        .None
+    } else {
+        match decode_data(data_node, "$.data") {
+            .Ok(v) => .Some(v)
+            .Err(e) => fail e
+        }
+    }
+    let error = req_nullable_str(root, "error", "$")?
+    TypedEnvelope { schema_version, command, ok, exit_code, data, error }
+}
