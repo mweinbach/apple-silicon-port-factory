@@ -1,0 +1,750 @@
+/// Compiled-block cache (`JitCache`) with wrap-safe range invalidation and
+/// strict W^X direct-branch chaining via `a64_encode.Asm.b_to` (`±128 MiB`),
+/// plus `exec_block` and the interpreter-fallback execution loop `run_jit_loop`.
+namespace x86_jit
+
+/// Cumulative counters and occupancy snapshot for a `JitCache`.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct JitCacheStats {
+    pub entries: u64 = 0u64
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub inserts: u64 = 0u64
+    pub invalidations: u64 = 0u64
+    pub links_patched: u64 = 0u64
+    pub links_unpatched: u64 = 0u64
+}
+
+priv struct CacheSlot {
+    live: bool
+    block: CompiledBlock
+}
+
+priv fn empty_block() -> CompiledBlock {
+    CompiledBlock {
+        entry_rip: 0u64
+        guest_bytes: 0u32
+        host_addr: 0u64
+        host_bytes: 0u32
+        insn_count: 0u32
+        exit_reason: .Bailout
+        next_rip: 0u64
+        branch_target: 0u64
+        aot_words: []
+        links: []
+    }
+}
+
+/// Guest-`RIP`-indexed cache of `CompiledBlock`s with automatic direct-branch
+/// chaining (when `enable_chaining` is `true`) and wrap-safe `invalidate_range`.
+///
+/// The cache does not own the underlying `x86_exec.JitArena`; callers must keep
+/// the arena alive for as long as emitted blocks remain in the cache and call
+/// `arena.close()` once execution finishes.
+pub struct JitCache {
+    priv index: Map<u64, u64>
+    priv slots: Vec<CacheSlot>
+    priv free_slots: Vec<u64>
+    priv live_count: u64
+    priv hits: u64
+    priv misses: u64
+    priv inserts: u64
+    priv invalidations: u64
+    priv links_patched: u64
+    priv links_unpatched: u64
+    pub enable_chaining: bool
+}
+
+/// Create an empty `JitCache` with direct-branch chaining enabled.
+pub fn JitCache.new() -> JitCache {
+    JitCache.with_chaining(true)
+}
+
+/// Create an empty `JitCache` with explicit direct-branch chaining control.
+pub fn JitCache.with_chaining(enable_chaining: bool) -> JitCache {
+    JitCache {
+        index: Map.new()
+        slots: []
+        free_slots: []
+        live_count: 0u64
+        hits: 0u64
+        misses: 0u64
+        inserts: 0u64
+        invalidations: 0u64
+        links_patched: 0u64
+        links_unpatched: 0u64
+        enable_chaining
+    }
+}
+
+pub fn JitCache.len(cache: JitCache) -> u64 {
+    cache.live_count
+}
+
+pub fn JitCache.is_empty(cache: JitCache) -> bool {
+    cache.live_count == 0u64
+}
+
+pub fn JitCache.contains(cache: JitCache, entry_rip: u64) -> bool {
+    cache.index.contains(entry_rip)
+}
+
+pub fn JitCache.stats(cache: JitCache) -> JitCacheStats {
+    JitCacheStats {
+        entries: cache.live_count
+        hits: cache.hits
+        misses: cache.misses
+        inserts: cache.inserts
+        invalidations: cache.invalidations
+        links_patched: cache.links_patched
+        links_unpatched: cache.links_unpatched
+    }
+}
+
+/// Borrow a cached block at `entry_rip` without updating hit/miss counters.
+pub fn JitCache.peek(cache: JitCache, entry_rip: u64) -> Option<view CompiledBlock> from { cache } {
+    let .Ok(slot_idx) = try cache.index.get(entry_rip) else { return .None }
+    if slot_idx < cache.slots.len() && cache.slots[slot_idx].live {
+        .Some(cache.slots[slot_idx].block)
+    } else {
+        .None
+    }
+}
+
+/// Look up `entry_rip` in `cache`, updating `hits` or `misses` and returning a
+/// borrowed view on hit.
+pub fn JitCache.lookup(mut cache: JitCache, entry_rip: u64) -> Option<view CompiledBlock> from { cache } {
+    let .Ok(slot_idx) = try cache.index.get(entry_rip) else {
+        cache.misses += 1u64
+        return .None
+    }
+    if slot_idx < cache.slots.len() && cache.slots[slot_idx].live {
+        cache.hits += 1u64
+        .Some(cache.slots[slot_idx].block)
+    } else {
+        cache.misses += 1u64
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict W^X direct-branch link patching (`a64_encode.Asm.b_to`)
+// ---------------------------------------------------------------------------
+
+/// Encode an ARM64 `B target_addr` placed at `patch_addr` using `a64_encode.Asm.b_to`.
+/// Returns `.None` if either address is misaligned or the displacement exceeds `±128 MiB`.
+pub fn encode_chain_branch(patch_addr: u64, target_addr: u64) -> Option<u32> {
+    if patch_addr == 0u64 || target_addr == 0u64 {
+        return .None
+    }
+    let a = a64_encode.Asm.new(patch_addr, 1u64)
+    a.b_to(target_addr)
+    if a.overflow() || a.pos() != 1u64 {
+        return .None
+    }
+    .Some(a.read(0u64))
+}
+
+priv fn write_patch_word(patch_addr: u64, word: u32) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    try {
+        x86_exec.with_writable(patch_addr, 4u64) { =>
+            port_guest_mem.wr_u32(patch_addr, word)?
+        }?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+}
+
+/// Patch link `link_idx` of `src` to branch directly to `dst.chain_entry_addr()`
+/// under strict W^X (`±128 MiB` range checked via `a64_encode.Asm.b_to`).
+/// Returns `true` if patched, or `false` if already patched to that target.
+pub fn patch_block_link(
+    mut src: CompiledBlock,
+    link_idx: u64,
+    dst_chain_addr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if !src.is_emitted() {
+        fail .BlockNotEmitted
+    }
+    if link_idx >= src.links.len() {
+        fail .InvalidLinkIndex
+    }
+    if src.links[link_idx].patched_host_addr == dst_chain_addr {
+        return false
+    }
+    let patch_addr = src.host_addr + src.links[link_idx].word_offset.to_u64() * 4u64
+    let .Some(word) = encode_chain_branch(patch_addr, dst_chain_addr) else {
+        fail .BranchOutOfRange
+    }
+    write_patch_word(patch_addr, word)?
+    src.links[link_idx].patched_host_addr = dst_chain_addr
+    true
+}
+
+/// Restore link `link_idx` of `src` back to `A64_NOP` under strict W^X.
+/// Returns `true` if the link was previously patched.
+pub fn unpatch_block_link(
+    mut src: CompiledBlock,
+    link_idx: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if !src.is_emitted() {
+        fail .BlockNotEmitted
+    }
+    if link_idx >= src.links.len() {
+        fail .InvalidLinkIndex
+    }
+    if src.links[link_idx].patched_host_addr == 0u64 {
+        return false
+    }
+    let patch_addr = src.host_addr + src.links[link_idx].word_offset.to_u64() * 4u64
+    write_patch_word(patch_addr, A64_NOP)?
+    src.links[link_idx].patched_host_addr = 0u64
+    true
+}
+
+priv fn try_patch_slot_link(
+    mut cache: JitCache,
+    src_slot: u64,
+    link_idx: u64,
+    dst_chain_addr: u64,
+) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if !cache.slots[src_slot].live || !cache.slots[src_slot].block.is_emitted() {
+        return
+    }
+    if dst_chain_addr == 0u64 {
+        return
+    }
+    let cur = cache.slots[src_slot].block.links[link_idx].patched_host_addr
+    if cur == dst_chain_addr {
+        return
+    }
+    let patch_addr = cache.slots[src_slot].block.host_addr
+        + cache.slots[src_slot].block.links[link_idx].word_offset.to_u64() * 4u64
+    let .Some(word) = encode_chain_branch(patch_addr, dst_chain_addr) else {
+        // Target exceeds ±128 MiB: leave the slot cleanly unpatched (`NOP`).
+        return
+    }
+    write_patch_word(patch_addr, word)?
+    cache.slots[src_slot].block.links[link_idx].patched_host_addr = dst_chain_addr
+    cache.links_patched += 1u64
+}
+
+priv fn unpatch_links_to_rip(
+    mut cache: JitCache,
+    target_rip: u64,
+) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    let n = cache.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cache.slots[i].live && cache.slots[i].block.is_emitted() {
+            let nl = cache.slots[i].block.links.len()
+            let j: u64 = 0u64
+            while j < nl {
+                let link = cache.slots[i].block.links[j]
+                if link.target_rip == target_rip && link.patched_host_addr != 0u64 {
+                    let patch_addr = cache.slots[i].block.host_addr + link.word_offset.to_u64() * 4u64
+                    write_patch_word(patch_addr, A64_NOP)?
+                    cache.slots[i].block.links[j].patched_host_addr = 0u64
+                    cache.links_unpatched += 1u64
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn chain_slot_edges(
+    mut cache: JitCache,
+    slot_idx: u64,
+) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if !cache.enable_chaining || !cache.slots[slot_idx].live || !cache.slots[slot_idx].block.is_emitted() {
+        return
+    }
+    let entry_rip = cache.slots[slot_idx].block.entry_rip
+    let chain_addr = cache.slots[slot_idx].block.chain_entry_addr()
+
+    // 1. Patch outgoing links of `slot_idx` whose target is already cached (including self).
+    let nl = cache.slots[slot_idx].block.links.len()
+    let j: u64 = 0u64
+    while j < nl {
+        let target_rip = cache.slots[slot_idx].block.links[j].target_rip
+        if (try cache.index.get(target_rip)) is .Ok(dst_slot) {
+            if dst_slot < cache.slots.len() && cache.slots[dst_slot].live {
+                let dst_chain = cache.slots[dst_slot].block.chain_entry_addr()
+                try_patch_slot_link(mut cache, slot_idx, j, dst_chain)?
+            }
+        }
+        j += 1u64
+    }
+
+    // 2. Patch incoming links from other live blocks targeting `entry_rip`.
+    let n = cache.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i != slot_idx && cache.slots[i].live && cache.slots[i].block.is_emitted() {
+            let m = cache.slots[i].block.links.len()
+            let k: u64 = 0u64
+            while k < m {
+                if cache.slots[i].block.links[k].target_rip == entry_rip {
+                    try_patch_slot_link(mut cache, i, k, chain_addr)?
+                }
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Insert `block` into `cache`, replacing any prior block at `block.entry_rip`
+/// (unpatching stale incoming links first) and chaining outgoing/incoming direct
+/// edges when `cache.enable_chaining` is `true` and `block.is_emitted()`.
+pub fn JitCache.insert(
+    mut cache: JitCache,
+    move block: CompiledBlock,
+) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    let entry_rip = block.entry_rip
+    if cache.index.remove(entry_rip) is .Some(old_idx) {
+        if old_idx < cache.slots.len() && cache.slots[old_idx].live {
+            cache.slots[old_idx] = CacheSlot { live: false, block: empty_block() }
+            cache.live_count -= 1u64
+            cache.invalidations += 1u64
+            unpatch_links_to_rip(mut cache, entry_rip)?
+            cache.free_slots.push(old_idx)
+        }
+    }
+    let slot_idx: u64 = if (try cache.free_slots.pop()) is .Ok(idx) {
+        cache.slots[idx] = CacheSlot { live: true, block: move block }
+        idx
+    } else {
+        let idx = cache.slots.len()
+        cache.slots.push(CacheSlot { live: true, block: move block })
+        idx
+    }
+    cache.index.insert(entry_rip, slot_idx)
+    cache.live_count += 1u64
+    cache.inserts += 1u64
+    chain_slot_edges(mut cache, slot_idx)?
+}
+
+priv fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 {
+        return false
+    }
+    let a_last_off = a_len - 1u64
+    let b_last_off = b_len - 1u64
+    let a_wraps = a_start > std.u64.MAX - a_last_off
+    let b_wraps = b_start > std.u64.MAX - b_last_off
+    if !a_wraps && !b_wraps {
+        return a_start <= b_start + b_last_off && b_start <= a_start + a_last_off
+    }
+    if a_wraps && b_wraps {
+        return true
+    }
+    if a_wraps {
+        let a_hi_rem = std.u64.wrapping_add(a_start, a_last_off)
+        return b_start + b_last_off >= a_start || b_start <= a_hi_rem
+    }
+    let b_hi_rem = std.u64.wrapping_add(b_start, b_last_off)
+    a_start + a_last_off >= b_start || a_start <= b_hi_rem
+}
+
+/// Remove every cached block whose guest byte span `[entry_rip, entry_rip + guest_bytes)`
+/// overlaps `[start, start + len)` (wrap-safe at `u64.MAX`) and unpatch every
+/// remaining live block's chained branch targeting an evicted block back to `A64_NOP`.
+/// Returns the number of removed blocks.
+pub fn JitCache.invalidate_range(
+    mut cache: JitCache,
+    start: u64,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if len == 0u64 || cache.live_count == 0u64 {
+        return 0u64
+    }
+    let evicted_rips: Vec<u64> = []
+    let n = cache.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cache.slots[i].live {
+            let erip = cache.slots[i].block.entry_rip
+            let glen = cache.slots[i].block.guest_bytes.to_u64()
+            let span = if glen == 0u64 { 1u64 } else { glen }
+            if ranges_overlap(erip, span, start, len) {
+                evicted_rips.push(erip)
+                let _ = cache.index.remove(erip)
+                cache.slots[i] = CacheSlot { live: false, block: empty_block() }
+                cache.free_slots.push(i)
+            }
+        }
+        i += 1u64
+    }
+    let removed = evicted_rips.len()
+    if removed == 0u64 {
+        return 0u64
+    }
+    cache.live_count -= removed
+    cache.invalidations += removed
+    for erip in evicted_rips {
+        unpatch_links_to_rip(mut cache, erip)?
+    }
+    removed
+}
+
+/// Discard all cached blocks (callers must not execute previously borrowed block
+/// pointers across `clear`).
+pub fn JitCache.clear(mut cache: JitCache) {
+    cache.invalidations += cache.live_count
+    cache.index = Map.new()
+    cache.slots.clear()
+    cache.free_slots.clear()
+    cache.live_count = 0u64
+}
+
+/// Decode, compile, emit into `arena`, and insert into `cache` (returning the
+/// cached entry on hit). Does not insert into `cache` on `CompileOutcome.Bailout`.
+pub fn compile_from_guest_into_cache(
+    entry_rip: u64,
+    max_insns: u32,
+    max_bytes: u32,
+    opts: JitOptions,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut arena: x86_exec.JitArena,
+    mut cache: JitCache,
+) -> CompileOutcome needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if cache.lookup(entry_rip) is .Some(existing) {
+        return .Compiled(clone_block(existing))
+    }
+    let outcome = compile_from_guest_with_opts(
+        entry_rip,
+        max_insns,
+        max_bytes,
+        opts,
+        mut decode_cache,
+        mut arena,
+    )?
+    match move outcome {
+        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+        .Compiled(block) => {
+            let copy = clone_block(block)
+            cache.insert(move block)?
+            .Compiled(move copy)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-block execution and interpreter-fallback JIT loop
+// ---------------------------------------------------------------------------
+
+/// Execute a committed block starting at `host_addr` against `cpu`, using the
+/// caller-supplied 16-byte-aligned `cpu_buf_addr` (`>= x86_cpu.CPU_SIZE_BYTES`)
+/// and signed instruction budget `budget` via `port_guest_mem.call_fenced`.
+pub fn exec_block_with_buf(
+    host_addr: u64,
+    cpu_buf_addr: u64,
+    mut cpu: x86_cpu.Cpu,
+    budget: u64,
+) -> BlockExecResult needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if host_addr == 0u64 {
+        fail .BlockNotEmitted
+    }
+    let clamped = if budget > MAX_JIT_BUDGET { MAX_JIT_BUDGET } else { budget }
+    cpu.jx.budget = clamped.cast_signed()
+    cpu.jx.target = 0u64
+    try {
+        x86_exec.write_cpu_raw(cpu_buf_addr, cpu)?
+    } catch {
+        e => fail map_exec_err(e)
+    }
+    let frame = port_guest_mem.CallFrame.zero()
+    frame.gpr[0u64] = cpu_buf_addr
+    try {
+        port_guest_mem.call_fenced(host_addr, mut frame)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+    let raw_x0 = frame.gpr[0u64]
+    cpu = try {
+        x86_exec.read_cpu_raw(cpu_buf_addr)?
+    } catch {
+        e => fail map_exec_err(e)
+    }
+    let reason = BlockExitReason.from_u64(cpu.jx.target) ?? .Bailout
+    let after = cpu.jx.budget
+    let executed = if after >= 0i64 && after.cast_unsigned() <= clamped {
+        clamped - after.cast_unsigned()
+    } else if after < 0i64 {
+        // Standalone `budget == 0` invocation ran one block and decremented below 0.
+        clamped + std.i64.unsigned_abs(after)
+    } else {
+        0u64
+    }
+    BlockExecResult {
+        raw_x0
+        next_rip: cpu.rip
+        reason
+        insns_executed: executed
+    }
+}
+
+/// Execute a single committed `CompiledBlock` against `cpu`, allocating and freeing
+/// a temporary page-aligned `Cpu` scratch buffer automatically.
+pub fn exec_block(
+    block: CompiledBlock,
+    mut cpu: x86_cpu.Cpu,
+    budget: u64,
+) -> BlockExecResult needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if !block.is_emitted() {
+        fail .BlockNotEmitted
+    }
+    let ps = port_guest_mem.page_size()
+    let len = if ps < x86_cpu.CPU_SIZE_BYTES { x86_cpu.CPU_SIZE_BYTES } else { ps }
+    let buf = try {
+        port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+    defer {
+        let _ = try port_guest_mem.vm_free(buf, len)
+    }
+    exec_block_with_buf(block.host_addr, buf, mut cpu, budget)?
+}
+
+/// Summary returned by `run_jit_loop` / `run_jit_loop_with`.
+@derive(Copy, Eq, Hash, Show)
+pub struct JitRunResult {
+    /// Terminal interpreter-compatible stop reason.
+    pub stop: x86_interp.InterpStop
+    /// Total guest instructions executed (`jit_insns + interp_insns`).
+    pub steps: u64
+    /// Number of JIT block invocations entered via `call_fenced`.
+    pub blocks_entered: u64
+    /// Guest instructions executed inside compiled ARM64 code.
+    pub jit_insns: u64
+    /// Guest instructions executed via `x86_interp.step_with`.
+    pub interp_insns: u64
+    /// Number of compile-time or runtime bailouts handed off to `x86_interp`.
+    pub bailouts: u64
+}
+
+/// Configuration for `run_jit_loop` / `run_jit_loop_with`.
+@derive(Copy, Eq, Hash, Show)
+pub struct JitRunConfig {
+    pub max_block_insns: u32
+    pub max_block_bytes: u32
+    pub opts: JitOptions
+}
+
+/// Default `JitRunConfig` (`64` insns, `512` bytes, `JitOptions.default()`).
+pub fn JitRunConfig.default() -> JitRunConfig {
+    JitRunConfig {
+        max_block_insns: DEFAULT_MAX_BLOCK_INSNS
+        max_block_bytes: DEFAULT_MAX_BLOCK_BYTES
+        opts: JitOptions.default()
+    }
+}
+
+priv fn step_interp_one(
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    mut decode_cache: x86_exec.DecodeCache,
+    is_host_target: u64 -> bool,
+) -> x86_interp.InterpStop needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    let ins = try {
+        decode_cache.decode_guest(cpu.rip)?
+    } catch {
+        x86_exec.ExecError.Decode(de) => fail .Decode(de)
+        e => fail map_exec_err(e)
+    }
+    try {
+        x86_interp.step_with(mut cpu, ins, ctx, is_host_target)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+}
+
+/// Execute guest code starting at `cpu.rip` using compiled blocks from `cache`
+/// (compiling misses into `arena`), falling back to `x86_interp.step_with` for
+/// any single compile-time or runtime `Bailout` instruction (and for trailing
+/// instructions when fewer steps than `block.insn_count` remain).
+pub fn run_jit_loop(
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    step_limit: u64,
+    cfg: JitRunConfig,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut arena: x86_exec.JitArena,
+    mut cache: JitCache,
+) -> JitRunResult needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    run_jit_loop_with(
+        mut cpu,
+        ctx,
+        step_limit,
+        cfg,
+        mut decode_cache,
+        mut arena,
+        mut cache,
+    ) { _ => false }?
+}
+
+/// Like `run_jit_loop`, additionally forwarding `is_host_target` to intercept
+/// `call`, `jmp`, and taken `jcc` transfers to host/import VAs identically to
+/// `x86_interp.run_burst_with`.
+@overflow(wrap)
+pub fn run_jit_loop_with(
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    step_limit: u64,
+    cfg: JitRunConfig,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut arena: x86_exec.JitArena,
+    mut cache: JitCache,
+    is_host_target: u64 -> bool,
+) -> JitRunResult needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if cfg.max_block_insns == 0u32 || cfg.max_block_bytes == 0u32 {
+        fail .InvalidOptions
+    }
+    let eff_opts = cfg.opts
+    eff_opts.tso = ctx.tso
+    if eff_opts.max_insns > cfg.max_block_insns {
+        eff_opts.max_insns = cfg.max_block_insns
+    }
+
+    let ps = port_guest_mem.page_size()
+    let buf_len = if ps < x86_cpu.CPU_SIZE_BYTES { x86_cpu.CPU_SIZE_BYTES } else { ps }
+    let cpu_buf = try {
+        port_guest_mem.vm_alloc(0u64, buf_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+    defer {
+        let _ = try port_guest_mem.vm_free(cpu_buf, buf_len)
+    }
+
+    let steps: u64 = 0u64
+    let blocks_entered: u64 = 0u64
+    let jit_insns: u64 = 0u64
+    let interp_insns: u64 = 0u64
+    let bailouts: u64 = 0u64
+
+    loop {
+        if cpu.rip == ctx.return_sentinel {
+            return JitRunResult { stop: .Returned, steps, blocks_entered, jit_insns, interp_insns, bailouts }
+        }
+        if steps >= step_limit {
+            return JitRunResult { stop: .StepLimit, steps, blocks_entered, jit_insns, interp_insns, bailouts }
+        }
+        let remaining = step_limit - steps
+        let rip = cpu.rip
+
+        // Look up or compile block at `rip`.
+        let host_addr: u64 = 0u64
+        let blk_insns: u32 = 0u32
+        let blk_static_host_call = false
+        let found = false
+        if cache.lookup(rip) is .Some(blk) {
+            host_addr = blk.host_addr
+            blk_insns = blk.insn_count
+            blk_static_host_call = blk.exit_reason == .Call
+                && blk.branch_target != 0u64
+                && is_host_target(blk.branch_target)
+            found = true
+        }
+        if !found {
+            let outcome = compile_from_guest_with_opts(
+                rip,
+                cfg.max_block_insns,
+                cfg.max_block_bytes,
+                eff_opts,
+                mut decode_cache,
+                mut arena,
+            )?
+            match move outcome {
+                .Bailout { .. } => {
+                    bailouts += 1u64
+                    let stop = step_interp_one(mut cpu, ctx, mut decode_cache, is_host_target)?
+                    steps += 1u64
+                    interp_insns += 1u64
+                    if stop != .Step {
+                        return JitRunResult { stop, steps, blocks_entered, jit_insns, interp_insns, bailouts }
+                    }
+                    continue
+                }
+                .Compiled(blk) => {
+                    host_addr = blk.host_addr
+                    blk_insns = blk.insn_count
+                    blk_static_host_call = blk.exit_reason == .Call
+                        && blk.branch_target != 0u64
+                        && is_host_target(blk.branch_target)
+                    cache.insert(move blk)?
+                }
+            }
+        }
+
+        // If fewer steps remain than this block's full length (or a direct `call`
+        // targets a host hook and `step_with` should handle it without pushing
+        // `return_rip`), step cleanly with `x86_interp` for instruction-exact parity.
+        if host_addr == 0u64 || blk_insns == 0u32 || remaining < blk_insns.to_u64() || blk_static_host_call {
+            let stop = step_interp_one(mut cpu, ctx, mut decode_cache, is_host_target)?
+            steps += 1u64
+            interp_insns += 1u64
+            if stop != .Step {
+                return JitRunResult { stop, steps, blocks_entered, jit_insns, interp_insns, bailouts }
+            }
+            continue
+        }
+
+        let res = exec_block_with_buf(host_addr, cpu_buf, mut cpu, remaining)?
+        blocks_entered += 1u64
+        steps += res.insns_executed
+        jit_insns += res.insns_executed
+
+        if res.reason == .Bailout {
+            bailouts += 1u64
+            if cpu.rip == ctx.return_sentinel {
+                return JitRunResult { stop: .Returned, steps, blocks_entered, jit_insns, interp_insns, bailouts }
+            }
+            if steps >= step_limit {
+                return JitRunResult { stop: .StepLimit, steps, blocks_entered, jit_insns, interp_insns, bailouts }
+            }
+            // Hand off the single bailing instruction (e.g. non-default `MXCSR` SSE2 op)
+            // directly to `x86_interp.step_with`.
+            let stop = step_interp_one(mut cpu, ctx, mut decode_cache, is_host_target)?
+            steps += 1u64
+            interp_insns += 1u64
+            if stop != .Step {
+                return JitRunResult { stop, steps, blocks_entered, jit_insns, interp_insns, bailouts }
+            }
+            continue
+        }
+
+        // Intercept `call`, `jmp`, or taken `jcc` transfers targeting a host/import VA.
+        // (`jcc` not-taken exits with `BlockExitReason.Fallthrough`, so it is excluded.)
+        // For `call`, JIT pushed `return_rip` to `[RSP]`; popping restores `RSP` to the
+        // Win64 shadow-space base matching `x86_interp`'s `HostCall` convention.
+        // For `jmp`/taken `jcc`, popping `return_rip` matches `handle_tail_target`.
+        let is_xfer = res.reason == .Call
+            || res.reason == .DirectBranch
+            || res.reason == .IndirectBranch
+            || res.reason == .CondBranch
+        if is_xfer && is_host_target(cpu.rip) {
+            let target = cpu.rip
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            let ret_addr = try {
+                x86_interp.read_mem(rsp, 64u32, ctx.tso)?
+            } catch {
+                e => fail map_mem_err(e)
+            }
+            cpu.write_gpr(.RSP, rsp + 8u64)
+            cpu.rip = ret_addr
+            return JitRunResult {
+                stop: .HostCall { target_va: target, return_rip: ret_addr }
+                steps
+                blocks_entered
+                jit_insns
+                interp_insns
+                bailouts
+            }
+        }
+    }
+}

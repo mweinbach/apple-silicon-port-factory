@@ -1,0 +1,695 @@
+/// Baseline ARM64 basic-block JIT compiler for x86-64 guest code.
+///
+/// # Compiled-Block ABI (AAPCS64, macOS arm64)
+///
+/// Every compiled block is a standalone, position-independent native function
+/// with signature `fn(cpu: *mut x86_cpu.Cpu) -> u64` (callable via
+/// `port_guest_mem.call_fenced` or `port_guest_mem.call_plain`):
+///
+/// - **Public entry (`host_addr + 0`, word 0):**
+///   1. `stp x27, x28, [sp, #-16]!` (preserves callee-saved `x27`/`x28` and
+///      16-byte stack alignment; `x18` Darwin platform register, `x19..x26`,
+///      `x29`/`x30`, and `d8..d15` are never modified).
+///   2. `mov x28, x0` (`x28` holds `cpu: *mut Cpu`).
+///   3. `ldr x27, [x28, #OFF_BUDGET]` (`x27` holds remaining signed instruction
+///      budget for chained block execution).
+///   4. `b body` (skips the chain budget check on direct single-block entry so
+///      a standalone caller passing `Cpu.new()` with `budget == 0` executes one
+///      block cleanly without premature exit).
+/// - **Chained entry (`host_addr + CHAIN_ENTRY_BYTE_OFFSET`, word 4):**
+///   `b chain_check` — jumps to a tail check emitted once `insn_count` is known:
+///   if `x27 < insn_count` (signed), exits immediately with `cpu.rip = entry_rip`,
+///   `x0 = entry_rip`, `cpu.jx.target = BlockExitReason.Fallthrough`, and the
+///   unchanged remaining budget in `cpu.jx.budget`; otherwise branches to `body`.
+///   This guarantees bounded execution (including self-loops) and exact
+///   instruction-count accounting across chained blocks without touching `sp`.
+/// - **State access:** All guest GPRs, XMMs, and architectural flags
+///   (`cf`, `zf`, `sf`, `of`, `pfv`, plus `last_bits` matching `Cpu.write_gpr`)
+///   are read/written directly at `x86_cpu.OFF_*` relative to `x28`, keeping
+///   state exact at every instruction boundary and bailout point.
+/// - **Return contract:**
+///   - Normal exits (`Fallthrough`, `DirectBranch`, `CondBranch`,
+///     `IndirectBranch`, `Call`, `Ret`): returns the next guest `RIP` in `x0`,
+///     writes the same value to `cpu.rip`, writes the remaining budget to
+///     `cpu.jx.budget`, and stores the `BlockExitReason` discriminant (`0..=5`)
+///     in `cpu.jx.target`. For a `jcc`, the taken edge stores `CondBranch` (`2`)
+///     and the fallthrough edge stores `Fallthrough` (`0`) so runners can tell
+///     taken tail-calls from untaken fallthrough across chained blocks.
+///   - Runtime bailout (`Bailout`, e.g. non-default `MXCSR` before a scalar SSE2
+///     arithmetic/compare instruction): returns `EXIT_BAILOUT`
+///     (`0xFFFF_FFFF_FFFF_FFFF`) in `x0`, sets `cpu.rip` to the exact bailing
+///     instruction RIP (after charging only the instructions already executed
+///     before it), writes remaining budget to `cpu.jx.budget`, and stores
+///     `BlockExitReason.Bailout` (`6`) in `cpu.jx.target`.
+/// - **`MXCSR` guard:** Scalar SSE2 arithmetic and compare ops
+///   (`addss`/`addsd`/`subss`/`subsd`/`mulss`/`mulsd`/`divss`/`divsd`/
+///   `sqrtss`/`sqrtsd`/`ucomiss`/`ucomisd`) check
+///   `(cpu.jx.mxcsr & x86_cpu.MXCSR_CTRL_MASK) == 0` (round-to-nearest-even,
+///   DAZ=0, FTZ=0) once per block before the first such instruction and bail out
+///   honestly to `x86_interp` otherwise. Pure bit-movement and bitwise SSE2 ops
+///   do not depend on `MXCSR`.
+/// - **Strict W^X:** Zero mutable data is ever placed on executable pages. All
+///   code emission and direct-branch link patching go through `x86_exec.JitArena`
+///   and `x86_exec.with_writable`.
+namespace x86_jit
+
+/// ABI version for `x86_jit`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Return value placed in `x0` when a compiled block exits via `BlockExitReason.Bailout`.
+/// The exact faulting/bailing guest instruction address is written to `cpu.rip`,
+/// and `cpu.jx.target` holds `BlockExitReason.Bailout` (`6`).
+pub const EXIT_BAILOUT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// 32-bit word offset of the chained-block entry point inside every compiled block.
+pub const CHAIN_ENTRY_WORD_OFFSET: u64 = 4u64
+
+/// Byte offset of the chained-block entry point inside every compiled block (`4 * 4 = 16`).
+pub const CHAIN_ENTRY_BYTE_OFFSET: u64 = CHAIN_ENTRY_WORD_OFFSET * 4u64
+
+/// Architectural ARM64 `NOP` word used for unpatched direct-branch chain slots.
+pub const A64_NOP: u32 = 0xD503_201Fu32
+
+/// Default maximum x86 instructions decoded/lowered into one compiled block.
+pub const DEFAULT_MAX_BLOCK_INSNS: u32 = 64u32
+
+/// Default maximum x86 instruction bytes decoded into one compiled block.
+pub const DEFAULT_MAX_BLOCK_BYTES: u32 = 512u32
+
+/// Default ARM64 instruction-word capacity per compiled block (`16 Ki` words = 64 KiB).
+pub const DEFAULT_MAX_BLOCK_WORDS: u64 = 16_384u64
+
+/// Hard upper bound on a single JIT invocation's signed `i64` instruction budget.
+pub const MAX_JIT_BUDGET: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+/// Reason a compiled block terminated (both statically on `CompiledBlock.exit_reason`
+/// and dynamically in `cpu.jx.target` on exit).
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum BlockExitReason {
+    /// Block ended via fallthrough (or untaken `jcc` edge at runtime): `0`.
+    Fallthrough
+    /// Direct unconditional `jmp`: `1`.
+    DirectBranch
+    /// Conditional `jcc` (taken edge at runtime; untaken reports `Fallthrough`): `2`.
+    CondBranch
+    /// Indirect `jmp r/m64`: `3`.
+    IndirectBranch
+    /// Direct or indirect `call`: `4`.
+    Call
+    /// `ret` or `ret imm16`: `5`.
+    Ret
+    /// Runtime bailout (e.g. non-default `MXCSR`): `6`.
+    Bailout
+}
+
+/// Convert `reason` to its `u64` ABI encoding (`0..=6`).
+pub fn BlockExitReason.to_u64(reason: BlockExitReason) -> u64 {
+    match reason {
+        .Fallthrough => 0u64
+        .DirectBranch => 1u64
+        .CondBranch => 2u64
+        .IndirectBranch => 3u64
+        .Call => 4u64
+        .Ret => 5u64
+        .Bailout => 6u64
+    }
+}
+
+/// Decode a `u64` ABI encoding (`0..=6`) stored in `cpu.jx.target` back to `BlockExitReason`.
+pub fn BlockExitReason.from_u64(raw: u64) -> Option<BlockExitReason> {
+    match raw {
+        0u64 => .Some(.Fallthrough)
+        1u64 => .Some(.DirectBranch)
+        2u64 => .Some(.CondBranch)
+        3u64 => .Some(.IndirectBranch)
+        4u64 => .Some(.Call)
+        5u64 => .Some(.Ret)
+        6u64 => .Some(.Bailout)
+        _ => .None
+    }
+}
+
+/// Reason a single x86-64 instruction was refused by the baseline JIT compiler
+/// (causing `CompileOutcome.Bailout` if it is the first instruction, or stopping
+/// the block with `BlockExitReason.Fallthrough` immediately before it otherwise).
+@derive(Copy, Eq, Hash, Show)
+pub enum BailoutReason {
+    InvalidInstruction
+    UnsupportedMnemonic { mnemonic: x86_ir.Mnemonic }
+    UnsupportedPrefix { flags: u32 }
+    UnsupportedSegment { seg: x86_ir.Reg }
+    UnsupportedOperand
+    UnsupportedWidth { bits: u32 }
+    UnsupportedAddressMode
+    UnsupportedBranchTarget
+    UnsupportedEncoding
+    ByteLimitExceeded
+    RipWraparound
+    NonContiguousInsn { expected: u64, actual: u64 }
+}
+
+/// Classification of a patchable direct-branch exit slot inside a `CompiledBlock`.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum LinkKind {
+    Fallthrough
+    DirectBranch
+    CondFallthrough
+    CondTaken
+    Call
+}
+
+/// Descriptor for one patchable 4-byte `NOP` / `B` chaining slot in a `CompiledBlock`.
+@derive(Copy, Eq, Hash, Show)
+pub struct BlockLink {
+    /// 32-bit word index of the patchable slot relative to `host_addr` (and `aot_words[0]`).
+    pub word_offset: u32
+    /// Control-flow edge kind.
+    pub kind: LinkKind
+    /// Target guest `RIP` when this edge is taken.
+    pub target_rip: u64
+    /// Currently patched host target address (`0` when unpatched / `A64_NOP`).
+    pub patched_host_addr: u64
+}
+
+/// Configuration controlling pure ARM64 block code generation.
+@derive(Copy, Eq, Hash, Show)
+pub struct JitOptions {
+    /// Maximum number of x86 instructions lowered into a single block.
+    pub max_insns: u32
+    /// Maximum capacity of the `a64_encode.Asm` buffer in 32-bit ARM64 words.
+    pub max_words: u64
+    /// Emit x86-TSO acquire/release ordering (`ldapr`/`stlr` when aligned,
+    /// `dmb ishld`/`dmb ish` when unaligned or 128-bit) on guest memory accesses.
+    pub tso: bool
+    /// Maintain `Cpu.last_bits[0..16]` on every GPR write (matches `Cpu.write_gpr`).
+    pub track_last_bits: bool
+    /// Emit exact x86 QNaN payload tie-break / negative-indefinite fixups after
+    /// scalar SSE2 `add`/`sub`/`mul`/`div`/`sqrt` (matches `x86_interp`).
+    pub exact_nan: bool
+    /// Emit a patchable 1-word `NOP` chaining slot before each static exit edge.
+    pub emit_chain_slots: bool
+}
+
+/// Default `JitOptions`: 64 insns, 16 Ki words, TSO enabled, `last_bits` tracked,
+/// exact x86 NaN propagation enabled, and patchable chaining slots enabled.
+pub fn JitOptions.default() -> JitOptions {
+    JitOptions {
+        max_insns: DEFAULT_MAX_BLOCK_INSNS
+        max_words: DEFAULT_MAX_BLOCK_WORDS
+        tso: true
+        track_last_bits: true
+        exact_nan: true
+        emit_chain_slots: true
+    }
+}
+
+impl std.Default for JitOptions {
+    fn default() -> JitOptions {
+        JitOptions.default()
+    }
+}
+
+/// One compiled ARM64 basic block, carrying both its pristine position-independent
+/// machine-code words (`aot_words`) and its optional committed `MAP_JIT` placement
+/// (`host_addr` / `host_bytes`, `0` until emitted into a `JitArena`).
+@derive(Eq)
+pub struct CompiledBlock {
+    pub entry_rip: u64
+    pub guest_bytes: u32
+    pub host_addr: u64
+    pub host_bytes: u32
+    pub insn_count: u32
+    pub exit_reason: BlockExitReason
+    pub next_rip: u64
+    pub branch_target: u64
+    pub aot_words: Vec<u32>
+    pub links: Vec<BlockLink>
+}
+
+/// Return the chained-entry host address for `block` (`0` if not yet emitted).
+@overflow(wrap)
+pub fn CompiledBlock.chain_entry_addr(block: CompiledBlock) -> u64 {
+    if block.host_addr == 0u64 {
+        0u64
+    } else {
+        block.host_addr + CHAIN_ENTRY_BYTE_OFFSET
+    }
+}
+
+/// Return `true` iff `block` has been committed into executable `MAP_JIT` memory.
+pub fn CompiledBlock.is_emitted(block: CompiledBlock) -> bool {
+    block.host_addr != 0u64 && block.host_bytes != 0u32
+}
+
+/// Result of attempting to compile a basic block.
+pub enum CompileOutcome {
+    Compiled(CompiledBlock)
+    Bailout { at_rip: u64, reason: BailoutReason }
+}
+
+/// Typed failure returned by `x86_jit` compilation, emission, caching, and runner APIs.
+@derive(Copy, Eq, Show)
+pub enum JitError {
+    EmptyBlock
+    InvalidOptions
+    AssemblerOverflow
+    BlockNotEmitted
+    InvalidLinkIndex
+    BranchOutOfRange
+    Bailout { at_rip: u64, reason: BailoutReason }
+    Decode(x86_decode_mini.DecodeError)
+    Exec(x86_exec.ExecError)
+    Mem(port_guest_mem.MemError)
+}
+
+/// Render `err` as a concise human-readable string.
+pub fn JitError.to_string(err: JitError) -> str {
+    std.text.show(err)
+}
+
+/// Outcome of a single executed compiled block via `exec_block*`.
+@derive(Copy, Eq, Hash, Show)
+pub struct BlockExecResult {
+    /// Raw `x0` returned by the block (`next_rip`, or `EXIT_BAILOUT` on runtime bailout).
+    pub raw_x0: u64
+    /// Architectural `cpu.rip` written by the block (always the exact next/bailing guest RIP).
+    pub next_rip: u64
+    /// Exit reason read from `cpu.jx.target` (`Bailout` if an unknown tag is observed).
+    pub reason: BlockExitReason
+    /// Number of guest instructions charged against the invocation's budget.
+    pub insns_executed: u64
+}
+
+// ---------------------------------------------------------------------------
+// Pure block compilation (`compile_block_outcome`, `compile_block`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum LowerStep {
+    /// Instruction lowered as a non-terminator; block compilation may continue.
+    Continue
+    /// Instruction lowered as a block terminator with `(exit_reason, next_rip, branch_target)`.
+    Terminated { exit_reason: BlockExitReason, next_rip: u64, branch_target: u64 }
+    /// Instruction cannot be lowered safely; stop before it with `reason`.
+    Bailout(BailoutReason)
+}
+
+/// Validate `opts` and compile the longest supported prefix of `insns` into
+/// position-independent ARM64 code without allocating `MAP_JIT` memory.
+///
+/// Returns `CompileOutcome.Bailout { at_rip, reason }` when the first instruction
+/// cannot be lowered; stops cleanly with `BlockExitReason.Fallthrough` before any
+/// later unsupported instruction once at least one instruction has been lowered.
+pub fn compile_block_outcome(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+) -> CompileOutcome fails { JitError } {
+    if opts.max_insns == 0u32 || opts.max_words == 0u64 {
+        fail .InvalidOptions
+    }
+    if insns.is_empty() {
+        fail .EmptyBlock
+    }
+
+    let entry_rip = insns[0u64].ip
+    let em = emitter_new(entry_rip, opts)
+    emit_prologue(mut em)
+
+    let count: u32 = 0u32
+    let guest_bytes: u32 = 0u32
+    let expected_rip = entry_rip
+    let terminated = false
+    let exit_reason: BlockExitReason = .Fallthrough
+    let next_rip = entry_rip
+    let branch_target: u64 = 0u64
+
+    let n = insns.len()
+    let i: u64 = 0u64
+    while i < n && count < opts.max_insns {
+        let ins = insns[i]
+        let step = lower_one_insn(mut em, ins, count, expected_rip)
+        match step {
+            .Continue => {
+                let ilen = ins.len.to_u32()
+                if guest_bytes > std.u32.MAX - ilen {
+                    break
+                }
+                count += 1u32
+                guest_bytes += ilen
+                let nxt = ins.next_ip()
+                expected_rip = nxt
+                if nxt <= ins.ip {
+                    // Wraparound at `u64.MAX`: stop immediately after this instruction.
+                    break
+                }
+            }
+            .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
+                let ilen = ins.len.to_u32()
+                if guest_bytes <= std.u32.MAX - ilen {
+                    guest_bytes += ilen
+                }
+                count += 1u32
+                terminated = true
+                exit_reason = er
+                next_rip = nr
+                branch_target = bt
+                break
+            }
+            .Bailout(reason) => {
+                if count == 0u32 {
+                    return .Bailout { at_rip: ins.ip, reason }
+                }
+                // Stop before the unsupported instruction so the runner falls
+                // through directly into `x86_interp.step_with` at `expected_rip`.
+                break
+            }
+        }
+        i += 1u64
+    }
+
+    if count == 0u32 {
+        return .Bailout { at_rip: entry_rip, reason: .InvalidInstruction }
+    }
+
+    if !terminated {
+        emit_sub_budget(mut em, count)
+        emit_static_exit(mut em, expected_rip, .Fallthrough, .Fallthrough)
+        exit_reason = .Fallthrough
+        next_rip = expected_rip
+        branch_target = 0u64
+    }
+
+    emit_epilogue_and_patch(mut em, count)
+
+    if em.a.overflow() {
+        fail .AssemblerOverflow
+    }
+    let words = em.a.into_words()
+    if words.is_empty() || words.len() > (std.u32.MAX / 4u32).to_u64() {
+        fail .AssemblerOverflow
+    }
+    let host_bytes = (words.len() * 4u64).to_u32()
+
+    .Compiled(CompiledBlock {
+        entry_rip
+        guest_bytes
+        host_addr: 0u64
+        host_bytes
+        insn_count: count
+        exit_reason
+        next_rip
+        branch_target
+        aot_words: move words
+        links: move em.links
+    })
+}
+
+/// Pure ARM64 block compiler returning `CompiledBlock` directly or failing with
+/// `JitError.Bailout { at_rip, reason }` if the first instruction is unsupported.
+pub fn compile_block(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+) -> CompiledBlock fails { JitError } {
+    match move compile_block_outcome(insns, opts)? {
+        .Compiled(block) => block
+        .Bailout { at_rip, reason } => fail .Bailout { at_rip, reason }
+    }
+}
+
+/// Emit a previously compiled pure `CompiledBlock` into `arena` under strict W^X,
+/// populating `block.host_addr` and `block.host_bytes`.
+pub fn emit_block_to_arena(
+    mut block: CompiledBlock,
+    mut arena: x86_exec.JitArena,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    let n = block.aot_words.len()
+    if n == 0u64 {
+        fail .EmptyBlock
+    }
+    if n > (std.u32.MAX / 4u32).to_u64() {
+        fail .AssemblerOverflow
+    }
+    let asm = a64_encode.Asm.new(0u64, n)
+    for w in block.aot_words {
+        asm.emit(w)
+    }
+    if asm.overflow() {
+        fail .AssemblerOverflow
+    }
+    let addr = try {
+        arena.emit_a64(asm)?
+    } catch {
+        x86_exec.ExecError.AssemblerOverflow => fail .AssemblerOverflow
+        e => fail .Exec(e)
+    }
+    block.host_addr = addr
+    block.host_bytes = (n * 4u64).to_u32()
+    addr
+}
+
+/// Deep-copy a `CompiledBlock` (cloning `aot_words` and `links`).
+pub fn clone_block(block: CompiledBlock) -> CompiledBlock {
+    let words: Vec<u32> = Vec.with_capacity(block.aot_words.len())
+    for w in block.aot_words {
+        words.push(w)
+    }
+    let links: Vec<BlockLink> = Vec.with_capacity(block.links.len())
+    for l in block.links {
+        links.push(l)
+    }
+    CompiledBlock {
+        entry_rip: block.entry_rip
+        guest_bytes: block.guest_bytes
+        host_addr: block.host_addr
+        host_bytes: block.host_bytes
+        insn_count: block.insn_count
+        exit_reason: block.exit_reason
+        next_rip: block.next_rip
+        branch_target: block.branch_target
+        aot_words: move words
+        links: move links
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest fetch + decode + compile + W^X emission
+// ---------------------------------------------------------------------------
+
+/// Decode up to `max_insns` instructions (fitting within `max_bytes`) starting at
+/// `entry_rip` using `decode_cache`, stopping after the first non-`.Next`
+/// instruction or before any trailing decode error once >= 1 instruction was decoded.
+pub fn decode_guest_block(
+    entry_rip: u64,
+    max_insns: u32,
+    max_bytes: u32,
+    mut decode_cache: x86_exec.DecodeCache,
+) -> Vec<x86_ir.DecodedInsn> needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if max_insns == 0u32 || max_bytes == 0u32 {
+        fail .InvalidOptions
+    }
+    let out: Vec<x86_ir.DecodedInsn> = []
+    let rip = entry_rip
+    let count: u32 = 0u32
+    let total_bytes: u32 = 0u32
+    while count < max_insns {
+        let ins_res = try decode_cache.decode_guest(rip)
+        match move ins_res {
+            .Ok(ins) => {
+                let ilen = ins.len.to_u32()
+                if ilen == 0u32 {
+                    break
+                }
+                if total_bytes > max_bytes || ilen > max_bytes - total_bytes {
+                    break
+                }
+                let flow = ins.flow
+                let nxt = ins.next_ip()
+                out.push(move ins)
+                count += 1u32
+                total_bytes += ilen
+                if flow != .Next || nxt <= rip {
+                    break
+                }
+                rip = nxt
+            }
+            .Err(err) => {
+                if count == 0u32 {
+                    match err {
+                        .Decode(de) => fail .Decode(de)
+                        _ => fail .Exec(err)
+                    }
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Decode guest instructions starting at `entry_rip` (bounded by `max_insns` and
+/// `max_bytes`), compile the supported prefix with default `JitOptions`, and emit
+/// the ARM64 code into `arena` under strict W^X.
+pub fn compile_from_guest(
+    entry_rip: u64,
+    max_insns: u32,
+    max_bytes: u32,
+    mut arena: x86_exec.JitArena,
+) -> CompileOutcome needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    let opts = JitOptions.default()
+    opts.max_insns = max_insns
+    let dc = x86_exec.DecodeCache.with_capacity(0u64)
+    compile_from_guest_with_opts(entry_rip, max_insns, max_bytes, opts, mut dc, mut arena)?
+}
+
+/// Decode, compile, and emit a guest basic block into `arena` using explicit
+/// `JitOptions` and a reusable `x86_exec.DecodeCache`.
+pub fn compile_from_guest_with_opts(
+    entry_rip: u64,
+    max_insns: u32,
+    max_bytes: u32,
+    opts: JitOptions,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut arena: x86_exec.JitArena,
+) -> CompileOutcome needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if max_insns == 0u32 || max_bytes == 0u32 {
+        fail .InvalidOptions
+    }
+    let eff_opts = opts
+    if eff_opts.max_insns > max_insns {
+        eff_opts.max_insns = max_insns
+    }
+    let insns = decode_guest_block(entry_rip, max_insns, max_bytes, mut decode_cache)?
+    if insns.is_empty() {
+        return .Bailout { at_rip: entry_rip, reason: .ByteLimitExceeded }
+    }
+    let outcome = compile_block_outcome(insns.view_of(), eff_opts)?
+    match move outcome {
+        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+        .Compiled(block) => {
+            let _ = emit_block_to_arena(mut block, mut arena)?
+            .Compiled(move block)
+        }
+    }
+}
+
+/// Instruction dispatcher combining `lower_cf`, `lower_int`, and `lower_sse`.
+priv fn lower_one_insn(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+    expected_rip: u64,
+) -> LowerStep {
+    if done_count > 0u32 && ins.ip != expected_rip {
+        return .Bailout(.NonContiguousInsn { expected: expected_rip, actual: ins.ip })
+    }
+    if check_insn_common(ins) is .Some(reason) {
+        return .Bailout(reason)
+    }
+    if try_lower_cf(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    if try_lower_int(mut em, ins) is .Some(step) {
+        return step
+    }
+    if try_lower_sse(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    .Bailout(.UnsupportedMnemonic { mnemonic: ins.mnemonic })
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers shared across sibling files
+// ---------------------------------------------------------------------------
+
+priv fn map_mem_err(err: port_guest_mem.MemError) -> JitError {
+    .Mem(err)
+}
+
+priv fn map_exec_err(err: x86_exec.ExecError) -> JitError {
+    .Exec(err)
+}
+
+priv fn is_valid_scalar_width(bits: u32) -> bool {
+    bits == 8u32 || bits == 16u32 || bits == 32u32 || bits == 64u32
+}
+
+priv fn gpr_off(idx: u8) -> u32 {
+    (x86_cpu.OFF_GPR + idx.to_u64() * 8u64).to_u32()
+}
+
+priv fn xmm_off(idx: u8) -> u32 {
+    (x86_cpu.OFF_XMM + idx.to_u64() * 16u64).to_u32()
+}
+
+priv fn last_bits_off(idx: u8) -> u32 {
+    (x86_cpu.OFF_LAST_BITS + idx.to_u64()).to_u32()
+}
+
+priv fn is_supported_mem_seg(seg: x86_ir.Reg) -> bool {
+    // In 64-bit mode CS/DS/ES/SS bases are architecturally zero; GS/FS require
+    // runtime segment bases and bail out cleanly to `x86_interp`.
+    seg != .GS && seg != .FS
+}
+
+/// Validate a memory operand's addressing components (and segment override unless
+/// `ignore_seg` is true, as required by `LEA`).
+priv fn validate_mem(ins: x86_ir.DecodedInsn, mem: x86_ir.MemOp, ignore_seg: bool) -> Option<BailoutReason> {
+    if !ignore_seg && !is_supported_mem_seg(mem.seg) {
+        return .Some(.UnsupportedSegment { seg: mem.seg })
+    }
+    if ins.addr_size_bits != 64u8 && ins.addr_size_bits != 32u8 {
+        return .Some(.UnsupportedAddressMode)
+    }
+    if mem.scale != 0u8 && mem.scale != 1u8 && mem.scale != 2u8 && mem.scale != 4u8 && mem.scale != 8u8 {
+        return .Some(.UnsupportedAddressMode)
+    }
+    if !mem.base.is_none() && mem.base != .RIP && mem.base != .EIP {
+        if !mem.base.is_gpr() {
+            return .Some(.UnsupportedAddressMode)
+        }
+        let bw = mem.base.bit_width()
+        if bw != 32u16 && bw != 64u16 {
+            return .Some(.UnsupportedAddressMode)
+        }
+    }
+    if !mem.index.is_none() {
+        if !mem.index.is_gpr() {
+            return .Some(.UnsupportedAddressMode)
+        }
+        let iw = mem.index.bit_width()
+        if iw != 32u16 && iw != 64u16 {
+            return .Some(.UnsupportedAddressMode)
+        }
+    }
+    .None
+}
+
+/// Validate a GPR/mem/imm operand with optional restrictions on allowed kinds.
+priv fn validate_int_op(
+    ins: x86_ir.DecodedInsn,
+    index: u8,
+    allow_mem: bool,
+    allow_imm: bool,
+) -> Option<BailoutReason> {
+    let op = ins.op(index)
+    match op.kind {
+        .Reg => if op.reg.is_gpr() { .None } else { .Some(.UnsupportedOperand) }
+        .Mem => if allow_mem { validate_mem(ins, op.mem, false) } else { .Some(.UnsupportedOperand) }
+        .Imm => if allow_imm { .None } else { .Some(.UnsupportedOperand) }
+        _ => .Some(.UnsupportedOperand)
+    }
+}
+
+/// Return the architectural bit-width of an integer immediate after sign-extension
+/// from `op.width_bits` to `dst_bits` (matching `x86_interp.read_op`).
+priv fn eval_imm(op: x86_ir.Operand, dst_bits: u32) -> u64 {
+    let w = op.width_bits.to_u32()
+    let raw = if w != 0u32 && w < dst_bits {
+        x86_interp.sign_extend(op.imm, w)
+    } else {
+        op.imm
+    }
+    raw & x86_interp.width_mask(dst_bits)
+}

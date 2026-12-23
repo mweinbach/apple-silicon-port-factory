@@ -1,0 +1,32 @@
+/// `x86_jit`: baseline ARM64 basic-block JIT compiler, direct-branch chaining
+/// `JitCache`, and interpreter-fallback execution loop over `a64_encode`,
+/// `port_guest_mem`, `x86_ir`, `x86_cpu`, `x86_decode_mini`, `x86_interp`, and
+/// `x86_exec`.
+///
+/// Pure ARM64 code generation (`compile_block` / `compile_block_outcome`) runs
+/// without `MAP_JIT` and produces position-independent instruction words plus
+/// patchable `BlockLink` descriptors. Executable emission and chaining patch
+/// writes strictly follow W^X (`jit_write_protect(false)` -> write ->
+/// `jit_write_protect(true)` + `jit_icache_invalidate` + `dsb_isb` via
+/// `x86_exec.JitArena` and `x86_exec.with_writable`).
+///
+/// Declares zero C symbols (`ffi: Ffi { symbols: [] }`), zero native sources,
+/// and zero `libs`/`frameworks` so `x86_jit` stays `caps: []` and
+/// `--emit staticlib`-safe while satisfying Blood `0.0.19`'s transitive test
+/// `.Ffi` rule when depended on by another workspace member.
+Package {
+    name: "x86_jit"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "x86_ir" }
+        Dep { name: "x86_cpu" }
+        Dep { name: "x86_decode_mini" }
+        Dep { name: "a64_encode" }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+        Dep { name: "x86_interp", allow_ffi: true }
+        Dep { name: "x86_exec", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}

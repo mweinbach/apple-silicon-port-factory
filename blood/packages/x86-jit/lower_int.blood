@@ -1,0 +1,676 @@
+/// Core x86-64 integer data-movement, ALU/flag, multiply, shift, and conditional
+/// register/byte lowering (`lower_int`).
+///
+/// Matches `x86_interp/int_ops.blood` and `x86_cpu` bit-for-bit across 8-, 16-,
+/// 32-, and 64-bit operands, including `AH`/`CH`/`DH`/`BH`, 32-bit GPR zero
+/// extension (including untaken 32-bit `cmovcc` and zero-count 32-bit shifts),
+/// `inc`/`dec` preserving `CF`, `not` preserving all flags, `and`/`or`/`xor`/
+/// `test` clearing `CF`/`OF`, `adc`/`sbb` carry propagation at 8/16/32/64 bits,
+/// `imul` 2/3-op signed overflow via `smulh`, and exact shift masking/flags.
+namespace x86_jit
+
+/// Attempt to lower an integer instruction. Returns `.None` when `ins.mnemonic`
+/// belongs to another module or is unsupported.
+priv fn try_lower_int(mut em: Emitter, ins: x86_ir.DecodedInsn) -> Option<LowerStep> {
+    match ins.mnemonic {
+        .Nop => .Some(.Continue)
+        .Mov => .Some(lower_mov(mut em, ins))
+        .Movzx => .Some(lower_movx(mut em, ins, false))
+        .Movsx | .Movsxd => .Some(lower_movx(mut em, ins, true))
+        .Lea => .Some(lower_lea(mut em, ins))
+        .Push => .Some(lower_push(mut em, ins))
+        .Pop => .Some(lower_pop(mut em, ins))
+        .Xchg => .Some(lower_xchg(mut em, ins))
+        .Cbw => .Some(lower_cbw(mut em))
+        .Cwde => .Some(lower_cwde(mut em))
+        .Cdqe => .Some(lower_cdqe(mut em))
+        .Cwd => .Some(lower_cwd(mut em))
+        .Cdq => .Some(lower_cdq(mut em))
+        .Cqo => .Some(lower_cqo(mut em))
+        .Bswap => .Some(lower_bswap(mut em, ins))
+        .Add => .Some(lower_add_sub(mut em, ins, false, true))
+        .Sub => .Some(lower_add_sub(mut em, ins, true, true))
+        .Cmp => .Some(lower_add_sub(mut em, ins, true, false))
+        .Adc => .Some(lower_adc_sbb(mut em, ins, false))
+        .Sbb => .Some(lower_adc_sbb(mut em, ins, true))
+        .And => .Some(lower_logic(mut em, ins, 0u32, true))
+        .Or => .Some(lower_logic(mut em, ins, 1u32, true))
+        .Xor => .Some(lower_logic(mut em, ins, 2u32, true))
+        .Test => .Some(lower_logic(mut em, ins, 0u32, false))
+        .Inc => .Some(lower_inc_dec(mut em, ins, false))
+        .Dec => .Some(lower_inc_dec(mut em, ins, true))
+        .Neg => .Some(lower_neg(mut em, ins))
+        .Not => .Some(lower_not(mut em, ins))
+        .Imul => .Some(lower_imul(mut em, ins))
+        .Shl | .Sal => .Some(lower_shift(mut em, ins, 0u8))
+        .Shr => .Some(lower_shift(mut em, ins, 1u8))
+        .Sar => .Some(lower_shift(mut em, ins, 2u8))
+        _ => {
+            let cmov_cc = x86_interp.cmov_cond(ins.mnemonic)
+            if !cmov_cc.is_none() {
+                return .Some(lower_cmov(mut em, ins, cmov_cc))
+            }
+            let set_cc = x86_interp.setcc_cond(ins.mnemonic)
+            if !set_cc.is_none() {
+                return .Some(lower_setcc(mut em, ins, set_cc))
+            }
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data movement
+// ---------------------------------------------------------------------------
+
+priv fn lower_mov(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, true, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    if validate_int_op(ins, 1u8, true, true) is .Some(r) {
+        return .Bailout(r)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind == .Mem && op1.kind == .Mem {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_read_int_op(mut em, ins, 1u8, bits, R_T0)
+    emit_write_int_op(mut em, ins, 0u8, bits, R_T0)
+    .Continue
+}
+
+priv fn lower_movx(mut em: Emitter, ins: x86_ir.DecodedInsn, is_signed: bool) -> LowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, false, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    if validate_int_op(ins, 1u8, true, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    let dst_bits = x86_interp.op_bits(ins, 0u8)
+    let src_bits = x86_interp.op_bits(ins, 1u8)
+    if !is_valid_scalar_width(dst_bits) || !is_valid_scalar_width(src_bits) {
+        return .Bailout(.UnsupportedWidth { bits: src_bits })
+    }
+    emit_read_int_op(mut em, ins, 1u8, src_bits, R_T0)
+    if is_signed {
+        emit_sext64(mut em, R_T0, src_bits)
+    } else {
+        emit_zext(mut em, R_T0, src_bits)
+    }
+    emit_store_gpr(mut em, ins.op(0u8).reg, R_T0)
+    .Continue
+}
+
+priv fn lower_lea(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Reg || !op0.reg.is_gpr() || op1.kind != .Mem {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let bits = op0.reg.bit_width().to_u32()
+    if bits != 16u32 && bits != 32u32 && bits != 64u32 {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    // `LEA` ignores segment overrides (including `GS:`/`FS:`).
+    if validate_mem(ins, op1.mem, true) is .Some(r) {
+        return .Bailout(r)
+    }
+    emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_T0)
+    emit_store_gpr(mut em, op0.reg, R_T0)
+    .Continue
+}
+
+priv fn lower_push(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 1u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, true, true) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = if ins.op_size_bits == 16u16 || x86_interp.op_bits(ins, 0u8) == 16u32 {
+        16u32
+    } else {
+        64u32
+    }
+    let bytes = bits / 8u32
+    // Read value using old `RSP` first so `push rsp` and `push [rsp+disp]` match x86.
+    emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
+    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
+    em.a.addsub_ri(true, true, false, R_ADDR, R_ADDR, bytes, false)
+    emit_store_mem(mut em, R_ADDR, bits, R_T0)
+    emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
+    .Continue
+}
+
+priv fn lower_pop(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 1u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, true, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = if x86_interp.op_bits(ins, 0u8) == 16u32 { 16u32 } else { 64u32 }
+    let bytes = bits / 8u32
+    // Load from `[RSP]` and advance `RSP` before evaluating the destination operand
+    // so `pop rsp` and `pop [rsp+disp]` match x86 and `x86_interp`.
+    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
+    emit_load_mem(mut em, R_ADDR, bits, R_T0)
+    em.a.addsub_ri(true, false, false, R_T1, R_ADDR, bytes, false)
+    emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
+    emit_write_int_op(mut em, ins, 0u8, bits, R_T0)
+    .Continue
+}
+
+priv fn lower_xchg(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    // Memory `xchg` has implicit `LOCK` atomic semantics: bail out to `x86_interp`.
+    if op0.kind != .Reg || op1.kind != .Reg || !op0.reg.is_gpr() || !op1.reg.is_gpr() {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let b0 = op0.reg.bit_width().to_u32()
+    let b1 = op1.reg.bit_width().to_u32()
+    if b0 != b1 || !is_valid_scalar_width(b0) {
+        return .Bailout(.UnsupportedWidth { bits: b0 })
+    }
+    emit_load_gpr(mut em, op0.reg, R_T0)
+    emit_load_gpr(mut em, op1.reg, R_T1)
+    emit_store_gpr(mut em, op0.reg, R_T1)
+    emit_store_gpr(mut em, op1.reg, R_T0)
+    .Continue
+}
+
+priv fn lower_cbw(mut em: Emitter) -> LowerStep {
+    emit_load_gpr(mut em, .AL, R_T0)
+    emit_sext32(mut em, R_T0, 8u32)
+    emit_store_gpr(mut em, .AX, R_T0)
+    .Continue
+}
+
+priv fn lower_cwde(mut em: Emitter) -> LowerStep {
+    emit_load_gpr(mut em, .AX, R_T0)
+    emit_sext32(mut em, R_T0, 16u32)
+    emit_store_gpr(mut em, .EAX, R_T0)
+    .Continue
+}
+
+priv fn lower_cdqe(mut em: Emitter) -> LowerStep {
+    emit_load_gpr(mut em, .EAX, R_T0)
+    emit_sext64(mut em, R_T0, 32u32)
+    emit_store_gpr(mut em, .RAX, R_T0)
+    .Continue
+}
+
+priv fn lower_cwd(mut em: Emitter) -> LowerStep {
+    emit_load_gpr(mut em, .AX, R_T0)
+    emit_sext32(mut em, R_T0, 16u32)
+    em.a.asr_i(false, R_T0, R_T0, 31u32)
+    emit_store_gpr(mut em, .DX, R_T0)
+    .Continue
+}
+
+priv fn lower_cdq(mut em: Emitter) -> LowerStep {
+    emit_load_gpr(mut em, .EAX, R_T0)
+    em.a.asr_i(false, R_T0, R_T0, 31u32)
+    emit_store_gpr(mut em, .EDX, R_T0)
+    .Continue
+}
+
+priv fn lower_cqo(mut em: Emitter) -> LowerStep {
+    emit_load_gpr(mut em, .RAX, R_T0)
+    em.a.asr_i(true, R_T0, R_T0, 63u32)
+    emit_store_gpr(mut em, .RDX, R_T0)
+    .Continue
+}
+
+priv fn lower_bswap(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 1u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    if op0.kind != .Reg || !op0.reg.is_gpr() {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let bits = op0.reg.bit_width().to_u32()
+    match bits {
+        16u32 => {
+            // Architecturally undefined; matches `x86_interp` and Intel hardware (zeroes reg).
+            em.a.movz(false, R_T0, 0u32, 0u32)
+            emit_store_gpr(mut em, op0.reg, R_T0)
+            .Continue
+        }
+        32u32 => {
+            emit_load_gpr(mut em, op0.reg, R_T0)
+            em.a.rev(false, R_T0, R_T0)
+            emit_store_gpr(mut em, op0.reg, R_T0)
+            .Continue
+        }
+        64u32 => {
+            emit_load_gpr(mut em, op0.reg, R_T0)
+            em.a.rev(true, R_T0, R_T0)
+            emit_store_gpr(mut em, op0.reg, R_T0)
+            .Continue
+        }
+        _ => .Bailout(.UnsupportedWidth { bits })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ALU & flags
+// ---------------------------------------------------------------------------
+
+/// Shared validation for 2-operand binary integer ALU instructions (`op0` = dst/lhs,
+/// `op1` = rhs). Reads `op1` into `R_T1` first, then `op0` into `R_T0` (leaving
+/// `R_ADDR` holding `op0`'s effective address when `op0` is `.Mem`).
+priv fn load_binop_operands(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    allow_op0_imm: bool,
+) -> Result<u32, BailoutReason> {
+    if ins.op_count != 2u8 {
+        return .Err(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, true, allow_op0_imm) is .Some(r) {
+        return .Err(r)
+    }
+    if validate_int_op(ins, 1u8, true, true) is .Some(r) {
+        return .Err(r)
+    }
+    if ins.op(0u8).kind == .Mem && ins.op(1u8).kind == .Mem {
+        return .Err(.UnsupportedOperand)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Err(.UnsupportedWidth { bits })
+    }
+    emit_read_int_op(mut em, ins, 1u8, bits, R_T1)
+    emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
+    .Ok(bits)
+}
+
+/// Write `res_reg` back to `op0`, reusing `R_ADDR` when `op0` is `.Mem`.
+priv fn store_op0_reuse_addr(mut em: Emitter, ins: x86_ir.DecodedInsn, bits: u32, res_reg: u32) {
+    let op0 = ins.op(0u8)
+    if op0.kind == .Mem {
+        emit_store_mem(mut em, R_ADDR, bits, res_reg)
+    } else if op0.kind == .Reg {
+        emit_store_gpr(mut em, op0.reg, res_reg)
+    }
+}
+
+priv fn emit_add_sub_core(
+    mut em: Emitter,
+    bits: u32,
+    is_sub: bool,
+    write_cf: bool,
+    a_reg: u32,
+    b_reg: u32,
+    res_reg: u32,
+) {
+    if bits == 8u32 || bits == 16u32 {
+        let sh = 32u32 - bits
+        em.a.lsl_i(false, R_T3, a_reg, sh)
+        em.a.lsl_i(false, R_T4, b_reg, sh)
+        em.a.addsub_rr(false, is_sub, true, R_T5, R_T3, R_T4, 0u32)
+        em.a.lsr_i(false, res_reg, R_T5, sh)
+        emit_store_nzcv_flags(mut em, res_reg, write_cf, is_sub, true)
+    } else {
+        let x = bits == 64u32
+        em.a.addsub_rr(x, is_sub, true, res_reg, a_reg, b_reg, 0u32)
+        emit_store_nzcv_flags(mut em, res_reg, write_cf, is_sub, true)
+    }
+}
+
+priv fn lower_add_sub(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    is_sub: bool,
+    write_dst: bool,
+) -> LowerStep {
+    let bits = match load_binop_operands(mut em, ins, !write_dst) {
+        .Ok(b) => b
+        .Err(r) => return .Bailout(r)
+    }
+    emit_add_sub_core(mut em, bits, is_sub, true, R_T0, R_T1, R_T2)
+    if write_dst {
+        store_op0_reuse_addr(mut em, ins, bits, R_T2)
+    }
+    .Continue
+}
+
+priv fn lower_adc_sbb(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sbb: bool) -> LowerStep {
+    let bits = match load_binop_operands(mut em, ins, false) {
+        .Ok(b) => b
+        .Err(r) => return .Bailout(r)
+    }
+    // Load x86 `CF` (0 or 1) into `R_T5`.
+    em.a.ldr(8u32, R_T5, R_CPU, O_CF)
+    if bits == 8u32 || bits == 16u32 {
+        let sh = 32u32 - bits
+        em.a.lsl_i(false, R_T3, R_T0, sh)
+        em.a.lsl_i(false, R_T4, R_T1, sh)
+        if !is_sbb {
+            // Fill the low `sh` bits of `lhs` with 1s so `C=1` propagates a carry into bit `sh`,
+            // while `C=0` leaves the upper `bits` unchanged. `ZF` is computed after shifting down.
+            let low_ones = (1u64 << sh.to_u64()) - 1u64
+            emit_logic_imm(mut em, false, 1u32, R_T3, R_T3, low_ones, R_TMP)
+            // Set ARM64 `C = x86 CF` (`w_cf >= 1`).
+            em.a.addsub_ri(false, true, true, R_ZR, R_T5, 1u32, false)
+            em.a.adcs(false, true, R_T5, R_T3, R_T4)
+        } else {
+            // With low `sh` bits of both operands equal to 0, subtracting borrow `1`
+            // borrows 1 from bit `sh`. `ZF` is computed after shifting down.
+            // Set ARM64 `C = !x86 CF` (`0 >= w_cf`).
+            em.a.addsub_rr(false, true, true, R_ZR, R_ZR, R_T5, 0u32)
+            em.a.sbcs(false, true, R_T5, R_T3, R_T4)
+        }
+        em.a.lsr_i(false, R_T2, R_T5, sh)
+        emit_store_nzcv_flags(mut em, R_T2, true, is_sbb, false)
+        em.a.addsub_ri(false, true, true, R_ZR, R_T2, 0u32, false)
+        em.a.cset(R_TMP, a64_encode.EQ)
+        em.a.str(8u32, R_TMP, R_CPU, O_ZF)
+    } else {
+        let x = bits == 64u32
+        if !is_sbb {
+            em.a.addsub_ri(false, true, true, R_ZR, R_T5, 1u32, false)
+            em.a.adcs(x, true, R_T2, R_T0, R_T1)
+        } else {
+            em.a.addsub_rr(false, true, true, R_ZR, R_ZR, R_T5, 0u32)
+            em.a.sbcs(x, true, R_T2, R_T0, R_T1)
+        }
+        emit_store_nzcv_flags(mut em, R_T2, true, is_sbb, true)
+    }
+    store_op0_reuse_addr(mut em, ins, bits, R_T2)
+    .Continue
+}
+
+priv fn lower_logic(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    opc: u32,
+    write_dst: bool,
+) -> LowerStep {
+    let bits = match load_binop_operands(mut em, ins, !write_dst) {
+        .Ok(b) => b
+        .Err(r) => return .Bailout(r)
+    }
+    let x = bits == 64u32
+    em.a.logic_rr(x, opc, R_T2, R_T0, R_T1, 0u32, 0u32)
+    emit_set_logic_flags(mut em, R_T2, bits)
+    if write_dst {
+        store_op0_reuse_addr(mut em, ins, bits, R_T2)
+    }
+    .Continue
+}
+
+priv fn lower_inc_dec(mut em: Emitter, ins: x86_ir.DecodedInsn, is_dec: bool) -> LowerStep {
+    if ins.op_count != 1u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, true, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
+    em.a.movz(true, R_T1, 1u32, 0u32)
+    // `INC`/`DEC` preserve `CF` while updating `ZF`/`SF`/`OF`/`PFV`.
+    emit_add_sub_core(mut em, bits, is_dec, false, R_T0, R_T1, R_T2)
+    store_op0_reuse_addr(mut em, ins, bits, R_T2)
+    .Continue
+}
+
+priv fn lower_neg(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 1u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, true, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_read_int_op(mut em, ins, 0u8, bits, R_T1)
+    em.a.movz(true, R_T0, 0u32, 0u32)
+    emit_add_sub_core(mut em, bits, true, true, R_T0, R_T1, R_T2)
+    store_op0_reuse_addr(mut em, ins, bits, R_T2)
+    .Continue
+}
+
+priv fn lower_not(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 1u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, true, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
+    let x = bits == 64u32
+    em.a.movn(x, R_T1, 0u32, 0u32)
+    em.a.logic_rr(x, 2u32, R_T2, R_T0, R_T1, 0u32, 0u32)
+    // `NOT` preserves all flags.
+    store_op0_reuse_addr(mut em, ins, bits, R_T2)
+    .Continue
+}
+
+priv fn lower_imul(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    // Only 2-op and 3-op forms are lowered; 1-op widening `imul` bails out to `x86_interp`.
+    if ins.op_count != 2u8 && ins.op_count != 3u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, false, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if bits != 16u32 && bits != 32u32 && bits != 64u32 {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    if ins.op_count == 2u8 {
+        if validate_int_op(ins, 1u8, true, false) is .Some(r) {
+            return .Bailout(r)
+        }
+        emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
+        emit_read_int_op(mut em, ins, 1u8, bits, R_T1)
+    } else {
+        if validate_int_op(ins, 1u8, true, false) is .Some(r) {
+            return .Bailout(r)
+        }
+        if validate_int_op(ins, 2u8, false, true) is .Some(r) {
+            return .Bailout(r)
+        }
+        emit_read_int_op(mut em, ins, 1u8, bits, R_T0)
+        emit_read_int_op(mut em, ins, 2u8, bits, R_T1)
+    }
+
+    match bits {
+        16u32 => {
+            emit_sext32(mut em, R_T0, 16u32)
+            emit_sext32(mut em, R_T1, 16u32)
+            em.a.mul(false, R_T2, R_T0, R_T1)
+            em.a.sbfm(false, R_T3, R_T2, 0u32, 15u32)
+            em.a.addsub_rr(false, true, true, R_ZR, R_T2, R_T3, 0u32)
+        }
+        32u32 => {
+            emit_sext64(mut em, R_T0, 32u32)
+            emit_sext64(mut em, R_T1, 32u32)
+            em.a.mul(true, R_T2, R_T0, R_T1)
+            em.a.sbfm(true, R_T3, R_T2, 0u32, 31u32)
+            em.a.addsub_rr(true, true, true, R_ZR, R_T2, R_T3, 0u32)
+        }
+        _ => {
+            em.a.mul(true, R_T2, R_T0, R_T1)
+            em.a.smulh(R_T3, R_T0, R_T1)
+            em.a.asr_i(true, R_T4, R_T2, 63u32)
+            em.a.addsub_rr(true, true, true, R_ZR, R_T3, R_T4, 0u32)
+        }
+    }
+    // `CF = OF = overflowed`; `ZF`/`SF`/`PFV` remain untouched (matches `x86_interp`).
+    em.a.cset(R_TMP, a64_encode.NE)
+    em.a.str(8u32, R_TMP, R_CPU, O_CF)
+    em.a.str(8u32, R_TMP, R_CPU, O_OF)
+    emit_store_gpr(mut em, ins.op(0u8).reg, R_T2)
+    .Continue
+}
+
+/// Lower `SHL`/`SAL` (`kind = 0`), `SHR` (`kind = 1`), and `SAR` (`kind = 2`).
+/// Uses 64-bit ARM64 variable shifts so masked counts `>= bits` (for 8/16-bit
+/// shifts with count in `0..=31`) produce the exact x86-64 result and `CF`/`OF`.
+priv fn lower_shift(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> LowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, true, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    let op1 = ins.op(1u8)
+    let cnt_ok = (op1.kind == .Imm) || (op1.kind == .Reg && op1.reg == .CL)
+    if !cnt_ok {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+
+    // Read count first, then `op0` (leaving `R_ADDR` intact when `op0` is `.Mem`).
+    let cnt_mask: u64 = if bits == 64u32 { 63u64 } else { 31u64 }
+    if op1.kind == .Imm {
+        em.a.mov_imm(true, R_T1, op1.imm & 0xFFu64 & cnt_mask)
+    } else {
+        emit_load_gpr(mut em, .CL, R_T1)
+        emit_logic_imm(mut em, true, 0u32, R_T1, R_T1, cnt_mask, R_TMP)
+    }
+    emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
+    emit_zext(mut em, R_T0, bits)
+
+    // Count-0 preserves all flags; still zero-extends 32-bit GPR destinations.
+    let zero_cnt = em.a.cbz(false, R_T1)
+
+    if kind == 0u8 {
+        // SHL / SAL
+        em.a.shiftv(true, 8u32, R_T2, R_T0, R_T1) // lslv x2, x0, x1
+        if bits < 64u32 {
+            // `bits + cnt <= 32 + 31 = 63 < 64`, so bit `bits` of `x0 << cnt` is
+            // the exact last bit shifted out (0 whenever `cnt > bits`).
+            em.a.ubfx(R_T3, R_T2, bits, 1u32)
+            emit_zext(mut em, R_T2, bits)
+        } else {
+            // `cnt` is in `1..=63`, so `64 - cnt` is in `1..=63`.
+            em.a.movz(true, R_T4, 64u32, 0u32)
+            em.a.addsub_rr(true, true, false, R_T4, R_T4, R_T1, 0u32)
+            em.a.shiftv(true, 9u32, R_T3, R_T0, R_T4)
+            em.a.ubfx(R_T3, R_T3, 0u32, 1u32)
+        }
+        // `OF = msb(res) ^ CF`.
+        em.a.ubfx(R_T4, R_T2, bits - 1u32, 1u32)
+        em.a.logic_rr(false, 2u32, R_T4, R_T4, R_T3, 0u32, 0u32)
+    } else if kind == 1u8 {
+        // SHR
+        em.a.shiftv(true, 9u32, R_T2, R_T0, R_T1) // lsrv x2, x0, x1
+        em.a.addsub_ri(true, true, false, R_T4, R_T1, 1u32, false)
+        em.a.shiftv(true, 9u32, R_T3, R_T0, R_T4)
+        em.a.ubfx(R_T3, R_T3, 0u32, 1u32)
+        // `OF = msb(src)`.
+        em.a.ubfx(R_T4, R_T0, bits - 1u32, 1u32)
+    } else {
+        // SAR
+        emit_sext64(mut em, R_T0, bits)
+        em.a.shiftv(true, 10u32, R_T2, R_T0, R_T1) // asrv x2, x0, x1
+        em.a.addsub_ri(true, true, false, R_T4, R_T1, 1u32, false)
+        em.a.shiftv(true, 10u32, R_T3, R_T0, R_T4)
+        em.a.ubfx(R_T3, R_T3, 0u32, 1u32)
+        em.a.movz(false, R_T4, 0u32, 0u32) // `OF = 0`.
+        emit_zext(mut em, R_T2, bits)
+    }
+
+    em.a.str(8u32, R_T3, R_CPU, O_CF)
+    em.a.str(8u32, R_T4, R_CPU, O_OF)
+    emit_set_szp(mut em, R_T2, bits)
+    store_op0_reuse_addr(mut em, ins, bits, R_T2)
+
+    if bits == 32u32 && ins.op(0u8).kind == .Reg {
+        let done = em.a.b()
+        em.a.bind(zero_cnt)
+        emit_store_gpr(mut em, ins.op(0u8).reg, R_T0)
+        em.a.bind(done)
+    } else {
+        em.a.bind(zero_cnt)
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// Conditional moves & byte sets (`CMOVcc` / `SETcc`)
+// ---------------------------------------------------------------------------
+
+priv fn lower_cmov(mut em: Emitter, ins: x86_ir.DecodedInsn, cc: x86_ir.CondCode) -> LowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, false, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    if validate_int_op(ins, 1u8, true, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    let op0 = ins.op(0u8)
+    let bits = op0.reg.bit_width().to_u32()
+    if bits != 16u32 && bits != 32u32 && bits != 64u32 {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_eval_cond(mut em, cc, R_T2)
+    let untaken = em.a.cbz(false, R_T2)
+    emit_read_int_op(mut em, ins, 1u8, bits, R_T0)
+    emit_store_gpr(mut em, op0.reg, R_T0)
+    if bits == 32u32 {
+        // Hardware zeroes the upper 32 bits of a 32-bit GPR dest even when untaken.
+        let done = em.a.b()
+        em.a.bind(untaken)
+        emit_load_gpr(mut em, op0.reg, R_T0)
+        emit_store_gpr(mut em, op0.reg, R_T0)
+        em.a.bind(done)
+    } else {
+        em.a.bind(untaken)
+    }
+    .Continue
+}
+
+priv fn lower_setcc(mut em: Emitter, ins: x86_ir.DecodedInsn, cc: x86_ir.CondCode) -> LowerStep {
+    if ins.op_count != 1u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, true, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if bits != 8u32 {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    emit_eval_cond(mut em, cc, R_T0)
+    emit_write_int_op(mut em, ins, 0u8, 8u32, R_T0)
+    .Continue
+}
