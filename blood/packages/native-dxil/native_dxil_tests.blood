@@ -1,0 +1,549 @@
+namespace native_dxil
+
+// Unit and full-corpus integration tests for `native_dxil`.
+// Pure unit tests require no filesystem access; fixture tests sweep all 392
+// tracked `.dxil` containers under `../crates/dxil-metal/` read-only.
+
+priv fn collect_dxil_files(
+    dir: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind == .Dir {
+            collect_dxil_files(path, mut out)?
+        } else if entry.name.ends_with(".dxil") {
+            out.push(move path)
+        }
+    }
+}
+
+/// Clone `bytes` and patch the 16-bit `DXIL::ShaderKind` (and optional version
+/// byte `(major << 4) | minor`) in the `DXIL` chunk's program-version word.
+priv fn patch_dxil_program(bytes: [u8], kind_raw: u16, ver_byte: Option<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        out.push(bytes[i])
+    }
+    let .Ok(c) = (try dxbc_core.Container.parse(bytes)) else { return out }
+    for p in c.parts {
+        if p.fourcc == dxbc_core.FOURCC_DXIL && p.data_len >= 4u64 {
+            let off = p.data_offset
+            if ver_byte is .Some(vb) {
+                out[off] = vb
+            }
+            out[off + 2u64] = (kind_raw & 0xFFu16).to_u8()
+            out[off + 3u64] = (kind_raw >> 8).to_u8()
+            break
+        }
+    }
+    out
+}
+
+priv fn make_empty_reflection(stage: shader_types.ShaderStage) -> shader_types.ShaderReflection {
+    shader_types.ShaderReflection {
+        stage
+        function_name: "port_compute"
+        resources: []
+        needs_function_constants: false
+        function_constants: []
+        info: .None
+        json: ""
+    }
+}
+
+test "error helpers, Show, and to_shader_error conversions" {
+    let inv = Error.Invalid("bad header")
+    assert inv.is_invalid()
+    assert !inv.is_unsupported()
+    assert inv.message() == "bad header"
+    assert std.text.show(inv) == "invalid DXIL request: bad header"
+    let inv_at = inv.at("main")
+    assert inv_at == .Invalid("main: bad header")
+    match inv.to_shader_error() {
+        .InvalidInput { message } => assert message == "invalid DXIL request: bad header"
+        _ => assert false
+    }
+
+    let uns = Error.Unsupported("wave ops")
+    assert uns.is_unsupported()
+    assert !uns.is_invalid()
+    assert uns.message() == "wave ops"
+    assert std.text.show(uns) == "unsupported native DXIL: wave ops"
+    let uns_at = uns.at("cs")
+    assert uns_at == .Unsupported("cs: wave ops")
+    match uns.to_shader_error() {
+        .Unsupported { message } => assert message == "unsupported native DXIL: wave ops"
+        _ => assert false
+    }
+
+    assert Error.from_parse(.Invalid("p1")) == .Invalid("p1")
+    assert Error.from_parse(.Unsupported("p2")) == .Unsupported("p2")
+    assert Error.from_bind(.Invalid("b1")) == .Invalid("b1")
+    assert Error.from_bind(.Unsupported("b2")) == .Unsupported("b2")
+    assert Error.from_opt(.Invalid("o1")) == .Invalid("o1")
+    assert Error.from_opt(.Unsupported("o2")) == .Unsupported("o2")
+    assert Error.from_emit(.Invalid("e1")) == .Invalid("e1")
+    assert Error.from_emit(.Unsupported("e2")) == .Unsupported("e2")
+    assert Error.from_dxbc(.MissingMagic).is_invalid()
+
+    let bad_empty: [u8] = []
+    assert (try translate_strict(bad_empty)) is .Err(.Invalid(_))
+    assert (try inspect(bad_empty)) is .Err(.Invalid(_))
+    let bad_magic: [u8] = [0x4Eu8, 0x4Fu8, 0x50u8, 0x45u8]
+    assert (try translate_strict(bad_magic)) is .Err(.Invalid(_))
+}
+
+test "allows_native_reflection_json and allows_native_function_constants" {
+    assert allows_native_reflection_json(.Compute, "")
+    assert allows_native_reflection_json(.Vertex, "")
+    assert allows_native_reflection_json(.Fragment, "")
+    assert allows_native_reflection_json(.Compute, "{\"compat\":true}")
+    assert allows_native_reflection_json(.Fragment, "{\"compat\":true}")
+    assert is_compat_reflection_json("{\"compat\":true}")
+    assert !is_compat_reflection_json("")
+
+    assert allows_native_reflection_json(.Compute, "{\"tg_coalesce\":\"any64\"}")
+    assert allows_native_reflection_json(.Compute, "{\"tg_coalesce\":\"outer1024\"}")
+    assert allows_native_reflection_json(.Compute, "{\"tg_coalesce\":\"simd16\"}")
+    assert allows_native_reflection_json(.Compute, "{\"tg_coalesce\":\"group3\"}")
+    assert allows_native_reflection_json(.Compute, "{\"compat\":true,\"tg_coalesce\":\"any128\"}")
+    assert is_compat_reflection_json("{\"compat\":true,\"tg_coalesce\":\"any128\"}")
+
+    // Non-compute stages may not carry tg_coalesce; invalid values and converter JSON are rejected.
+    assert !allows_native_reflection_json(.Fragment, "{\"tg_coalesce\":\"any64\"}")
+    assert !allows_native_reflection_json(.Vertex, "{\"compat\":true,\"tg_coalesce\":\"any64\"}")
+    assert !allows_native_reflection_json(.Compute, "{\"tg_coalesce\":\"any32\"}")
+    assert !allows_native_reflection_json(.Compute, "{\"tg_coalesce\":\"any96\"}")
+    assert !allows_native_reflection_json(.Compute, "{\"tg_coalesce\":\"simd3\"}")
+    assert !allows_native_reflection_json(.Compute, "{\"tg_coalesce\":\"group1\"}")
+    assert !allows_native_reflection_json(.Compute, "{\"tg_coalesce\":\"group17\"}")
+    assert !allows_native_reflection_json(.Compute, "{\"tg_coalesce\":\"\"}")
+    assert !allows_native_reflection_json(.Compute, "{\"resources\":[]}")
+    assert !allows_native_reflection_json(.Compute, "{\"compat\":false}")
+
+    let r = make_empty_reflection(.Compute)
+    assert allows_native_function_constants(r)
+    r.needs_function_constants = true
+    assert !allows_native_function_constants(r)
+
+    r.function_constants.push(shader_types.FunctionConstant {
+        name: PF_SPEC_FLAGS_FC_NAME
+        ty: PF_SPEC_FLAGS_MTL_TYPE
+    })
+    assert allows_native_function_constants(r)
+    r.needs_function_constants = false
+    assert !allows_native_function_constants(r)
+
+    r.needs_function_constants = true
+    r.function_constants.push(shader_types.FunctionConstant {
+        name: PF_SPEC_NON_NULL_FC_NAME
+        ty: PF_SPEC_MASK_MTL_TYPE
+    })
+    r.function_constants.push(shader_types.FunctionConstant {
+        name: PF_SPEC_NULL_FC_NAME
+        ty: PF_SPEC_MASK_MTL_TYPE
+    })
+    assert allows_native_function_constants(r)
+
+    // Duplicate name rejected.
+    r.function_constants[2].name = PF_SPEC_NON_NULL_FC_NAME
+    assert !allows_native_function_constants(r)
+
+    // Wrong Metal type rejected.
+    r.function_constants[2].name = PF_SPEC_NULL_FC_NAME
+    r.function_constants[0].ty = PF_SPEC_MASK_MTL_TYPE
+    assert !allows_native_function_constants(r)
+
+    // Unknown function constant rejected.
+    r.function_constants[0].ty = PF_SPEC_FLAGS_MTL_TYPE
+    r.function_constants[2].name = "custom_fc"
+    assert !allows_native_function_constants(r)
+}
+
+test "translate profiles, passes, request controls, inspect, and phi_refinements" {
+    provide { std.sys.SystemFs } {
+        let cs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let t_strict = translate_strict(cs)?
+        let t_unopt = translate_unoptimized(cs)?
+        let t_compat = translate_with_profile(
+            cs,
+            .Compat,
+            default_target(),
+            shader_types.CompileOptions.default(),
+        )?
+        let t_debug = translate_with_profile(
+            cs,
+            .DebugFaults,
+            default_target(),
+            shader_types.CompileOptions.default(),
+        )?
+
+        assert t_strict.producer == .NativeDxil
+        assert t_strict.stage == .Compute
+        assert t_strict.entry_name == "port_compute"
+        assert t_strict.reflection.function_name == "port_compute"
+        assert t_strict.reflection.json == ""
+        assert allows_native_reflection_json(t_strict.stage, t_strict.reflection.json)
+        assert allows_native_function_constants(t_strict.reflection)
+        assert t_strict.msl.contains("#include <metal_stdlib>")
+        assert t_strict.msl.contains("#pragma METAL fp math_mode(safe)")
+        assert t_strict.refined_phi_count == 0u64
+
+        assert t_unopt.producer == .NativeDxil
+        assert t_unopt.opt_stats.rounds == 0u64
+        assert t_unopt.opt_stats.total_changes() == 0u64
+
+        assert t_compat.producer == .NativeDxil
+        assert t_compat.reflection.json == "{\"compat\":true}"
+        assert allows_native_reflection_json(t_compat.stage, t_compat.reflection.json)
+        assert t_compat.msl.contains("#pragma METAL fp math_mode(fast)")
+        assert t_debug.reflection.json == ""
+
+        let only_simplify = dxil_opt.Passes.NONE
+        only_simplify.simplify = true
+        let t_simp = translate_with_passes(cs, only_simplify)?
+        assert t_simp.producer == .NativeDxil
+        assert t_simp.opt_stats.narrow_reads == 0u64
+
+        // Entry-point verification and root-signature synthesis control.
+        let req_empty_ep = CompileRequest.strict(cs)
+        req_empty_ep.entry = .Some("")
+        assert (try translate(req_empty_ep)) is .Err(.Invalid(_))
+
+        let req_bad_ep = CompileRequest.strict(cs)
+        req_bad_ep.entry = .Some("does_not_exist")
+        assert (try translate(req_bad_ep)) is .Err(.Invalid(_))
+
+        let cs_info = inspect(cs)?
+        assert cs_info.supported
+        assert cs_info.unsupported_reason.is_none()
+        assert cs_info.stage == .Compute
+        assert cs_info.program_kind == .Compute
+        assert cs_info.shader_model_major == 6u8
+        assert !cs_info.entry_name.is_empty()
+        assert cs_info.numthreads[0] >= 1u32
+        assert cs_info.binding_count >= 1u64
+        assert !cs_info.has_embedded_root_signature
+
+        let req_ok_ep = CompileRequest.strict(cs)
+        req_ok_ep.entry = .Some(cs_info.entry_name.clone())
+        let _ = translate(req_ok_ep)?
+
+        let req_no_rs = CompileRequest.default_for(cs)
+        req_no_rs.synthesize_root_signature = false
+        assert (try translate(req_no_rs)) is .Err(.Unsupported(_))
+
+        let sh = dxil_parse.parse_container(cs)?
+        req_no_rs.root_signature = .Some(dxil_bind.covering_root_signature(sh, 0u32)?)
+        let _ = translate(req_no_rs)?
+
+        let req_cs_mask = CompileRequest.compat(cs)
+        req_cs_mask.sample_mask = .Some(1u32)
+        assert (try translate(req_cs_mask)) is .Err(.Unsupported(_))
+
+        // Embedded RTS0 inspection and ignore_embedded_root_signature behavior.
+        let lin = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/linear_bindings.cs.dxil")?
+        let lin_info = inspect(lin)?
+        assert lin_info.has_embedded_root_signature
+        assert lin_info.supported
+        let lin_no_rts = CompileRequest.default_for(lin)
+        lin_no_rts.options.ignore_embedded_root_signature = true
+        lin_no_rts.synthesize_root_signature = false
+        assert (try translate(lin_no_rts)) is .Err(.Unsupported(_))
+
+        // TGSM and derivative inspection metadata.
+        let tgsm = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/coherent_mip.dxil")?
+        let tgsm_info = inspect(tgsm)?
+        assert tgsm_info.supported
+        assert tgsm_info.tgsm_bytes == 4u64
+
+        let deriv = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/computed_ps.dxil")?
+        let deriv_info = inspect(deriv)?
+        assert deriv_info.uses_derivatives
+        assert !deriv_info.supported
+
+        // Pixel shader custom entry name and sample_mask.
+        let ps = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")?
+        let ps_req = CompileRequest.compat(ps)
+        ps_req.options.metal_function_name = .Some("custom_ps")
+        ps_req.sample_mask = .Some(0x3u32)
+        let ps_out = translate(ps_req)?
+        assert ps_out.stage == .Fragment
+        assert ps_out.entry_name == "custom_ps"
+        assert ps_out.msl.contains("[[host_name(\"custom_ps\")]]")
+
+        // Undef-PHI refinements: `guard_open` refines 1 edge and emits MSL;
+        // `guard_masked` is proved unobserved (0 refinements).
+        let open = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/guard_open.ps.dxil")?
+        let refs_open = phi_refinements(open)?
+        assert refs_open.len() == 1u64
+        assert !refs_open[0].1.is_empty()
+        let open_t = translate_strict(open)?
+        assert open_t.refined_phi_count == 1u64
+        assert open_t.msl.contains("refined undef PHI")
+        let open_info = inspect(open)?
+        assert open_info.supported
+        assert open_info.undef_phi_count >= 1u64
+
+        let masked = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/guard_masked.ps.dxil")?
+        assert phi_refinements(masked)?.is_empty()
+        let masked_info = inspect(masked)?
+        assert masked_info.undef_phi_count >= 1u64
+    }
+}
+
+test "unsupported stages and features return Error.Unsupported" {
+    provide { std.sys.SystemFs } {
+        let unsupported_paths = [
+            "../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil"
+            "../crates/dxil-metal/tests/fixtures/tessellation/comparison.ds.dxil"
+            "../crates/dxil-metal/tests/fixtures/geometry/Adjacent.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil"
+            "../crates/dxil-metal/tests/fixtures/ray_paq.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/waves.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/barrier68.dxil"
+            "../crates/dxil-metal/tests/fixtures/standalone_ordered.ps.dxil"
+        ]
+        for path in unsupported_paths {
+            let data = std.sys.Fs.read(path)?
+            assert (try translate_strict(data)) is .Err(.Unsupported(_))
+            let info = inspect(data)?
+            assert !info.supported
+            assert info.unsupported_reason.is_some()
+        }
+
+        // Patched Amplification (14), RayGeneration (7), and SM 6.7 (0x67).
+        let cs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let amp = patch_dxil_program(cs, 14u16, .None)
+        assert (try translate_strict(amp)) is .Err(.Unsupported(_))
+        let amp_info = inspect(amp)?
+        assert amp_info.program_kind == .Amplification
+        assert !amp_info.supported
+
+        let raygen = patch_dxil_program(cs, 7u16, .None)
+        assert (try translate_strict(raygen)) is .Err(.Unsupported(_))
+        let ray_info = inspect(raygen)?
+        assert ray_info.program_kind == .RayGeneration
+        assert !ray_info.supported
+
+        // Genuine SM 6.7 and SM 6.8 fixtures return Unsupported; a header-only
+        // minor-version tamper mismatches `!dx.shaderModel` and returns Invalid.
+        let sm67 = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil")?
+        assert (try translate_strict(sm67)) is .Err(.Unsupported(_))
+        let sm67_info = inspect(sm67)?
+        assert sm67_info.shader_model_major == 6u8
+        assert sm67_info.shader_model_minor == 7u8
+        assert !sm67_info.supported
+
+        let vs68 = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics_system.vs.dxil")?
+        assert (try translate_strict(vs68)) is .Err(.Unsupported(_))
+        let vs68_info = inspect(vs68)?
+        assert vs68_info.shader_model_major == 6u8
+        assert vs68_info.shader_model_minor == 8u8
+        assert !vs68_info.supported
+
+        let tampered_67 = patch_dxil_program(cs, 5u16, .Some(0x67u8))
+        assert (try translate_strict(tampered_67)) is .Err(.Invalid(_))
+        assert (try inspect(tampered_67)) is .Err(.Invalid(_))
+
+        // Legacy SM 5.0 SHEX container returns Unsupported and inspect.supported == false.
+        let shex_payload: [u8; 8] = [0x50u8, 0x00u8, 0x05u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8]
+        let legacy = dxbc_core.build_container([
+            dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_SHEX, data: shex_payload }
+        ])?
+        assert (try translate_strict(legacy)) is .Err(.Unsupported(_))
+        let leg_info = inspect(legacy)?
+        assert leg_info.stage == .Compute
+        assert leg_info.shader_model_major == 5u8
+        assert !leg_info.supported
+    }
+}
+
+test "sweeps all 392 tracked dxil fixtures end-to-end" {
+    provide { std.sys.SystemFs } {
+        let files: Vec<str> = []
+        collect_dxil_files("../crates/dxil-metal/tests/fixtures", mut files)?
+        collect_dxil_files("../crates/dxil-metal/src", mut files)?
+        files.sort()
+        assert files.len() == 392u64
+
+        let ok_strict: u64 = 0u64
+        let unsup_strict: u64 = 0u64
+        let inv_strict: u64 = 0u64
+        let ok_unopt: u64 = 0u64
+        let unsup_unopt: u64 = 0u64
+        let inv_unopt: u64 = 0u64
+        let ok_compat: u64 = 0u64
+        let unsup_compat: u64 = 0u64
+        let inv_compat: u64 = 0u64
+        let refined_shaders: u64 = 0u64
+        let refined_edges: u64 = 0u64
+        let inspect_supported: u64 = 0u64
+        let inspect_unsup: u64 = 0u64
+
+        // Strict `Unsupported` category counters (all 99 must classify cleanly).
+        let unsup_stage: u64 = 0u64
+        let unsup_wave: u64 = 0u64
+        let unsup_conv_sync: u64 = 0u64
+        let unsup_conv_deriv: u64 = 0u64
+        let unsup_unobs_phi: u64 = 0u64
+        let unsup_no_pos_vs: u64 = 0u64
+        let unsup_sm68_bar: u64 = 0u64
+        let unsup_sm_gt_66: u64 = 0u64
+        let unsup_rov: u64 = 0u64
+        let unsup_f64_bin: u64 = 0u64
+        let unsup_inc_rt: u64 = 0u64
+        let unsup_cmp_gather: u64 = 0u64
+        let unsup_parse_other: u64 = 0u64
+        let unsup_unclassified: u64 = 0u64
+
+        let stats_sum = dxil_opt.OptStats.zero()
+        let compat_opts = shader_types.CompileOptions.default()
+        let tgt = default_target()
+
+        for path in files {
+            let data = std.sys.Fs.read(path)?
+            let info = inspect(data)?
+            if info.supported {
+                inspect_supported += 1u64
+            } else {
+                assert info.unsupported_reason.is_some()
+                inspect_unsup += 1u64
+            }
+
+            let strict_ok = match (try translate_strict(data)) {
+                .Ok(t) => {
+                    assert t.producer == .NativeDxil
+                    assert !t.msl.is_empty()
+                    assert t.msl.contains("#include <metal_stdlib>")
+                    assert t.msl.contains("using namespace metal;")
+                    assert !t.entry_name.is_empty()
+                    assert t.reflection.json == ""
+                    assert allows_native_reflection_json(t.stage, t.reflection.json)
+                    assert allows_native_function_constants(t.reflection)
+                    stats_sum.add(t.opt_stats)
+                    if t.refined_phi_count > 0u64 {
+                        refined_shaders += 1u64
+                        refined_edges += t.refined_phi_count
+                    }
+                    ok_strict += 1u64
+                    true
+                }
+                .Err(.Unsupported(msg)) => {
+                    unsup_strict += 1u64
+                    if msg.contains("excluded stage:") || msg.contains("shader stage ") {
+                        unsup_stage += 1u64
+                    } else if msg.contains("excluded feature: wave")
+                        || msg.contains("WaveOpsIncludeHelperLanes")
+                        || msg.contains("WaveSize ")
+                    {
+                        unsup_wave += 1u64
+                    } else if msg.contains("group synchronization in potentially nonuniform control flow") {
+                        unsup_conv_sync += 1u64
+                    } else if msg.contains("implicit derivative in potentially nonuniform control flow") {
+                        unsup_conv_deriv += 1u64
+                    } else if msg.contains("unrefined undef PHI") {
+                        unsup_unobs_phi += 1u64
+                    } else if msg == "raster vertex entry needs SV_Position" {
+                        unsup_no_pos_vs += 1u64
+                    } else if msg.contains("SM 6.8 extended barrier") {
+                        unsup_sm68_bar += 1u64
+                    } else if msg.contains("supported: SM 6.0-6.6") {
+                        unsup_sm_gt_66 += 1u64
+                    } else if msg.contains("excluded feature: raster_order") {
+                        unsup_rov += 1u64
+                    } else if msg.contains("on Scalar(F64)") {
+                        unsup_f64_bin += 1u64
+                    } else if msg.contains("incomplete SV_TARGET") {
+                        unsup_inc_rt += 1u64
+                    } else if msg.contains("comparison gather") {
+                        unsup_cmp_gather += 1u64
+                    } else if msg.contains("256-byte counter UAV")
+                        || msg.contains("shader flags 0x400000000")
+                        || msg == "shader flags 0x1000"
+                        || msg.contains("storage type 0, expected 32-bit words")
+                    {
+                        unsup_parse_other += 1u64
+                    } else {
+                        unsup_unclassified += 1u64
+                    }
+                    false
+                }
+                .Err(.Invalid(_)) => {
+                    inv_strict += 1u64
+                    false
+                }
+            }
+
+            match (try translate_unoptimized(data)) {
+                .Ok(t) => {
+                    assert t.opt_stats.rounds == 0u64
+                    assert t.opt_stats.total_changes() == 0u64
+                    ok_unopt += 1u64
+                    assert strict_ok == true
+                    assert info.supported == true
+                }
+                .Err(.Unsupported(_)) => {
+                    unsup_unopt += 1u64
+                    assert strict_ok == false
+                    assert info.supported == false
+                }
+                .Err(.Invalid(_)) => {
+                    inv_unopt += 1u64
+                }
+            }
+
+            match (try translate_with_profile(data, .Compat, tgt, compat_opts)) {
+                .Ok(t) => {
+                    assert t.reflection.json == "{\"compat\":true}"
+                    assert allows_native_reflection_json(t.stage, t.reflection.json)
+                    ok_compat += 1u64
+                    assert strict_ok == true
+                }
+                .Err(.Unsupported(_)) => {
+                    unsup_compat += 1u64
+                    assert strict_ok == false
+                }
+                .Err(.Invalid(_)) => {
+                    inv_compat += 1u64
+                }
+            }
+        }
+        assert ok_strict == 293u64
+        assert unsup_strict == 99u64
+        assert inv_strict == 0u64
+        assert ok_unopt == 293u64
+        assert unsup_unopt == 99u64
+        assert inv_unopt == 0u64
+        assert ok_compat == 293u64
+        assert unsup_compat == 99u64
+        assert inv_compat == 0u64
+        assert inspect_supported == 293u64
+        assert inspect_unsup == 99u64
+
+        // All 6 `dxil_opt`-refined undef-PHI shaders (9 edges total) emit cleanly.
+        assert refined_shaders == 6u64
+        assert refined_edges == 9u64
+        assert stats_sum.refined_phis == 9u64
+        assert stats_sum.rounds == 397u64
+
+        // Exact `Unsupported` breakdown (6 remaining undef PHIs are proved unobserved
+        // by `dxil_opt` and honestly declined by `dxil_emit` without a separate hint).
+        assert unsup_stage == 34u64
+        assert unsup_wave == 31u64
+        assert unsup_conv_sync == 4u64
+        assert unsup_conv_deriv == 4u64
+        assert unsup_unobs_phi == 6u64
+        assert unsup_no_pos_vs == 7u64
+        assert unsup_sm68_bar == 4u64
+        assert unsup_sm_gt_66 == 1u64
+        assert unsup_rov == 1u64
+        assert unsup_f64_bin == 1u64
+        assert unsup_inc_rt == 1u64
+        assert unsup_cmp_gather == 1u64
+        assert unsup_parse_other == 4u64
+        assert unsup_unclassified == 0u64
+    }
+}

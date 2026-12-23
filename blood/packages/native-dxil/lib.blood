@@ -1,0 +1,733 @@
+namespace native_dxil
+
+// Thin, clean-room, pure-Blood facade tying together the four DXIL pipeline
+// packages: `dxil_parse -> dxil_bind -> dxil_opt -> dxil_emit`.
+//
+// Scope: SM 6.0-6.6 Compute, Vertex, and Pixel (Fragment) stages targeting
+// MSL 4.0+. Excluded stages (Hull, Domain, Geometry, Mesh, Amplification,
+// Library, Node, raytracing), SM 6.7+, and excluded features (raytracing /
+// ray query, wave/quad ops, raster-order views, 64-bit UAV/shared atomics,
+// sparse residency, etc.) fail honestly with `Error.Unsupported`.
+//
+// Zero FFI, zero `.Process`, `caps: []`, strictly game-agnostic, and zero
+// duplicate IR/binding/optimizer/emitter logic.
+
+/// Canonical Metal function-constant name for native specialization bitmasks.
+pub const PF_SPEC_FLAGS_FC_NAME: str = "pf_spec_flags"
+/// `MTLDataTypeUInt` (33).
+pub const PF_SPEC_FLAGS_MTL_TYPE: u32 = 33u32
+/// Canonical Metal function-constant name for proven non-null access masks.
+pub const PF_SPEC_NON_NULL_FC_NAME: str = "pf_spec_non_null"
+/// Canonical Metal function-constant name for proven null access masks.
+pub const PF_SPEC_NULL_FC_NAME: str = "pf_spec_null"
+/// `MTLDataTypeULong` (85).
+pub const PF_SPEC_MASK_MTL_TYPE: u32 = 85u32
+
+priv const COMPAT_REFLECTION_JSON: str = "{\"compat\":true}"
+priv const COMPAT_TG_PREFIX: str = "{\"compat\":true,\"tg_coalesce\":\""
+priv const STRICT_TG_PREFIX: str = "{\"tg_coalesce\":\""
+priv const JSON_STR_SUFFIX: str = "\"}"
+
+// --- Error ---
+
+/// Typed, recoverable facade error preserving the `Invalid` vs `Unsupported`
+/// distinction of Rust `native_dxil::Error`.
+/// Only `Error.Unsupported` indicates a deferred stage or capability eligible
+/// for a fallback producer.
+@derive(Eq)
+pub enum Error {
+    Invalid(str)
+    Unsupported(str)
+}
+
+/// Return `true` iff `e` is `Error.Invalid`.
+pub fn Error.is_invalid(e: Error) -> bool {
+    e is .Invalid(_)
+}
+
+/// Return `true` iff `e` is `Error.Unsupported`.
+pub fn Error.is_unsupported(e: Error) -> bool {
+    e is .Unsupported(_)
+}
+
+/// Return the inner diagnostic message of `e`.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Invalid(s) => s.clone()
+        .Unsupported(s) => s.clone()
+    }
+}
+
+/// Prefix `e`'s diagnostic message with `where_label`, preserving its variant.
+pub fn Error.at(e: Error, where_label: str) -> Error {
+    match e {
+        .Invalid(s) => .Invalid("$where_label: $s")
+        .Unsupported(s) => .Unsupported("$where_label: $s")
+    }
+}
+
+/// Format `e` matching Rust `native_dxil::Error`'s `Display` output.
+pub fn Error.to_string(e: Error) -> str {
+    match e {
+        .Invalid(s) => "invalid DXIL request: $s"
+        .Unsupported(s) => "unsupported native DXIL: $s"
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Lift a `dxbc_core.DxbcError` into `Error.Invalid`.
+pub fn Error.from_dxbc(e: dxbc_core.DxbcError) -> Error {
+    .Invalid(e.message())
+}
+
+/// Lift a `dxil_parse.DxilParseError` into `Error`, preserving its variant.
+pub fn Error.from_parse(e: dxil_parse.DxilParseError) -> Error {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+/// Lift a `dxil_bind.BindError` into `Error`, preserving its variant.
+pub fn Error.from_bind(e: dxil_bind.BindError) -> Error {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+/// Lift a `dxil_opt.OptError` into `Error`, preserving its variant.
+pub fn Error.from_opt(e: dxil_opt.OptError) -> Error {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+/// Lift a `dxil_emit.EmitError` into `Error`, preserving its variant.
+pub fn Error.from_emit(e: dxil_emit.EmitError) -> Error {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+/// Convert `e` into `shader_types.ShaderError`, preserving `Unsupported` vs
+/// `InvalidInput` (matching `dxil_metal::native::import_error`).
+pub fn Error.to_shader_error(e: Error) -> shader_types.ShaderError {
+    match e {
+        .Invalid(_) => shader_types.invalid_input(e.to_string())
+        .Unsupported(_) => shader_types.unsupported_err(e.to_string())
+    }
+}
+
+// --- Request, Translation, and Inspection ---
+
+/// Default offline Metal deployment target (macOS 26.0, MSL 4.0).
+pub fn default_target() -> shader_types.MetalTarget {
+    shader_types.MetalTarget.macos(26u16, 0u16)
+}
+
+priv fn default_compile_options() -> shader_types.CompileOptions {
+    let opts = shader_types.CompileOptions.default()
+    opts.ignore_embedded_root_signature = false
+    opts
+}
+
+/// Input parameters for translating a single DXBC-wrapped DXIL shader.
+/// Borrows `container` zero-copy; `entry` (when set) checks the DXIL source
+/// entry point in `!dx.entryPoints`, while `options.metal_function_name`
+/// selects the emitted Metal host-visible entry point name.
+pub struct CompileRequest {
+    pub container: [u8]
+    pub entry: Option<str> = .None
+    pub root_signature: Option<dxbc_core.RootSignatureDesc> = .None
+    pub options: shader_types.CompileOptions
+    pub profile: shader_types.Profile = .Strict
+    pub target: shader_types.MetalTarget
+    pub passes: dxil_opt.Passes = dxil_opt.Passes.DEFAULT
+    pub synthesize_root_signature: bool = true
+    pub rtz_half_pack: bool = false
+    pub sample_mask: Option<u32> = .None
+}
+
+/// Construct a default `CompileRequest` (`Profile.Strict`, `Passes.DEFAULT`,
+/// MSL 4.0 target, honoring embedded `RTS0` and synthesizing a covering root
+/// signature when none is present).
+pub fn CompileRequest.default_for(bytes: [u8]) -> CompileRequest from { bytes } {
+    CompileRequest {
+        container: bytes
+        entry: .None
+        root_signature: .None
+        options: default_compile_options()
+        profile: .Strict
+        target: default_target()
+        passes: dxil_opt.Passes.DEFAULT
+        synthesize_root_signature: true
+        rtz_half_pack: false
+        sample_mask: .None
+    }
+}
+
+/// Construct a strict `CompileRequest` (`Profile.Strict`, `Passes.DEFAULT`).
+pub fn CompileRequest.strict(bytes: [u8]) -> CompileRequest from { bytes } {
+    CompileRequest.default_for(bytes)
+}
+
+/// Construct a compatibility `CompileRequest` (`Profile.Compat`, `Passes.DEFAULT`).
+pub fn CompileRequest.compat(bytes: [u8]) -> CompileRequest from { bytes } {
+    let req = CompileRequest.default_for(bytes)
+    req.profile = .Compat
+    req
+}
+
+/// Output of translating a single DXIL shader stage through the full pipeline.
+/// `producer` is always `shader_types.ShaderProducer.NativeDxil`.
+@derive(Eq, Show)
+pub struct Translation {
+    pub msl: str
+    pub entry_name: str
+    pub stage: shader_types.ShaderStage
+    pub numthreads: [u32; 3]
+    pub stage_info: shader_types.StageInfo
+    pub reflection: shader_types.ShaderReflection
+    pub opt_stats: dxil_opt.OptStats
+    pub refined_phi_count: u64
+    pub warnings: Vec<str>
+    pub producer: shader_types.ShaderProducer
+}
+
+/// Read-only inspection summary of a DXBC/DXIL container.
+/// Malformed containers fail with `Error.Invalid`; valid but unsupported
+/// stages, shader models, or features return `Ok` with `supported: false` and
+/// `unsupported_reason: .Some(...)`.
+@derive(Eq, Show)
+pub struct Inspection {
+    pub stage: shader_types.ShaderStage
+    pub program_kind: dxbc_core.ProgramKind
+    pub shader_model_major: u8
+    pub shader_model_minor: u8
+    pub entry_name: str
+    pub numthreads: [u32; 3]
+    pub has_embedded_root_signature: bool
+    pub uses_derivatives: bool
+    pub undef_phi_count: u64
+    pub binding_count: u64
+    pub tgsm_bytes: u64
+    pub supported: bool
+    pub unsupported_reason: Option<str>
+}
+
+// --- Native reflection & function-constant provenance predicates ---
+
+priv fn parse_ascii_u32(s: str) -> Option<u32> {
+    let raw: [u8] = s
+    if raw.is_empty() || raw.len() > 10u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > std.u32.MAX.to_u64() {
+            return .None
+        }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn is_pow2_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+priv fn is_valid_tg_coalesce_tag(tag: str) -> bool {
+    if tag.starts_with("any") {
+        let .Some(cap) = parse_ascii_u32(tag[3..tag.len()]) else { return false }
+        return is_pow2_u32(cap) && cap >= 64u32 && cap <= 1024u32
+    }
+    if tag.starts_with("outer") {
+        let .Some(cap) = parse_ascii_u32(tag[5..tag.len()]) else { return false }
+        return is_pow2_u32(cap) && cap >= 64u32 && cap <= 1024u32
+    }
+    if tag.starts_with("simd") {
+        let .Some(k) = parse_ascii_u32(tag[4..tag.len()]) else { return false }
+        return is_pow2_u32(k) && k >= 2u32 && k <= 16u32
+    }
+    if tag.starts_with("group") {
+        let .Some(k) = parse_ascii_u32(tag[5..tag.len()]) else { return false }
+        return k >= 2u32 && k <= 16u32
+    }
+    false
+}
+
+priv fn has_wrapped_tg_tag(json: str, prefix: str) -> bool {
+    if !json.starts_with(prefix) || !json.ends_with(JSON_STR_SUFFIX) {
+        return false
+    }
+    let min_len = prefix.len() + JSON_STR_SUFFIX.len()
+    if json.len() <= min_len {
+        return false
+    }
+    is_valid_tg_coalesce_tag(json[prefix.len()..json.len() - JSON_STR_SUFFIX.len()])
+}
+
+/// Return `true` when `json` carries the canonical `Profile.Compat` reflection
+/// marker (with or without a valid `tg_coalesce` tag).
+pub fn is_compat_reflection_json(json: str) -> bool {
+    json == COMPAT_REFLECTION_JSON || has_wrapped_tg_tag(json, COMPAT_TG_PREFIX)
+}
+
+/// Return `true` when `json` is an accepted canonical native reflection payload
+/// for `stage`, matching Rust `native_dxil::allows_native_reflection_json`.
+/// Strict shaders carry `""`; `Profile.Compat` stages may carry
+/// `{"compat":true}`; compute stages may additionally carry a valid
+/// `tg_coalesce` tag. Arbitrary converter JSON is rejected.
+pub fn allows_native_reflection_json(stage: shader_types.ShaderStage, json: str) -> bool {
+    if json.is_empty() || json == COMPAT_REFLECTION_JSON {
+        return true
+    }
+    if stage != .Compute {
+        return false
+    }
+    is_compat_reflection_json(json) || has_wrapped_tg_tag(json, STRICT_TG_PREFIX)
+}
+
+/// Return `true` when `r` either declares no function constants or declares
+/// solely a unique subset of the canonical native specialization constants
+/// (`pf_spec_flags`, `pf_spec_non_null`, `pf_spec_null`) with matching Metal
+/// types, matching Rust `native_dxil::allows_native_function_constants`.
+pub fn allows_native_function_constants(r: shader_types.ShaderReflection) -> bool {
+    if !r.needs_function_constants {
+        return r.function_constants.is_empty()
+    }
+    if r.function_constants.is_empty() || r.function_constants.len() > 3u64 {
+        return false
+    }
+    let seen: [bool; 3] = [false, false, false]
+    for c in r.function_constants {
+        let slot: u64 = if c.name == PF_SPEC_FLAGS_FC_NAME && c.ty == PF_SPEC_FLAGS_MTL_TYPE {
+            0u64
+        } else if c.name == PF_SPEC_NON_NULL_FC_NAME && c.ty == PF_SPEC_MASK_MTL_TYPE {
+            1u64
+        } else if c.name == PF_SPEC_NULL_FC_NAME && c.ty == PF_SPEC_MASK_MTL_TYPE {
+            2u64
+        } else {
+            return false
+        }
+        if seen[slot] {
+            return false
+        }
+        seen[slot] = true
+    }
+    true
+}
+
+// --- Internal pipeline helpers ---
+
+priv fn auto_covering_root_flags(shader: dxil_parse.Shader) -> u32 {
+    let flags: u32 = 0u32
+    if (shader.shader_flags & dxil_bind.SHADER_FLAG_RESOURCE_DESCRIPTOR_HEAP) != 0u64 {
+        flags |= dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+    }
+    if (shader.shader_flags & dxil_bind.SHADER_FLAG_SAMPLER_DESCRIPTOR_HEAP) != 0u64 {
+        flags |= dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+    }
+    flags
+}
+
+priv fn resolve_root_signature(
+    container: dxbc_core.Container,
+    shader: dxil_parse.Shader,
+    explicit_rs: Option<dxbc_core.RootSignatureDesc>,
+    opts: shader_types.CompileOptions,
+    synthesize: bool,
+) -> Option<dxbc_core.RootSignatureDesc> fails { Error } {
+    if explicit_rs is .Some(rs) {
+        return .Some(rs.clone())
+    }
+    if !opts.ignore_embedded_root_signature {
+        if container.rts0() is .Some(rts0) {
+            let parsed = try {
+                dxbc_core.RootSignatureDesc.from_rts0(rts0)?
+            } catch {
+                e => fail Error.from_dxbc(e)
+            }
+            return .Some(parsed)
+        }
+    }
+    if !synthesize {
+        return .None
+    }
+    let rflags = auto_covering_root_flags(shader)
+    if shader.resources.is_empty() && rflags == 0u32 {
+        return .None
+    }
+    let cov = try {
+        dxil_bind.covering_root_signature(shader, rflags)?
+    } catch {
+        e => fail Error.from_bind(e)
+    }
+    .Some(cov)
+}
+
+priv fn effective_options(req: CompileRequest) -> shader_types.CompileOptions {
+    let opts = req.options.clone()
+    if req.sample_mask is .Some(m) {
+        opts.sample_mask = .Some(m)
+    }
+    opts
+}
+
+priv fn prepare_and_optimize(req: CompileRequest) -> dxil_opt.OptResult fails { Error } {
+    if req.entry is .Some(e) && e.is_empty() {
+        fail .Invalid("empty entry point name")
+    }
+    let container = try {
+        dxbc_core.Container.parse(req.container)?
+    } catch {
+        e => fail Error.from_dxbc(e)
+    }
+    let cm = try {
+        dxil_parse.checked_module(req.container, .None)?
+    } catch {
+        e => fail Error.from_parse(e)
+    }
+    if req.entry is .Some(e) {
+        try {
+            dxil_parse.check_requested_entry(cm.module, e)?
+        } catch {
+            err => fail Error.from_parse(err)
+        }
+    }
+    let _ = try {
+        dxil_bind.check_program_kind(cm.profile.kind)?
+    } catch {
+        e => fail Error.from_bind(e)
+    }
+    let shader = try {
+        dxil_parse.import_shader(cm.module, container, cm.profile)?
+    } catch {
+        e => fail Error.from_parse(e)
+    }
+    let opts = effective_options(req)
+    let rs_opt = resolve_root_signature(
+        container,
+        shader,
+        req.root_signature,
+        opts,
+        req.synthesize_root_signature,
+    )?
+    let plan = try {
+        dxil_bind.plan_shader_with_profile(
+            shader,
+            rs_opt,
+            opts,
+            req.profile,
+            req.target,
+            req.rtz_half_pack,
+        )?
+    } catch {
+        e => fail Error.from_bind(e)
+    }
+    try {
+        dxil_opt.optimize_shader(shader, plan, rs_opt, plan.config, req.passes)?
+    } catch {
+        e => fail Error.from_opt(e)
+    }
+}
+
+priv fn metadata_entry_name(module: dxil_parse.StreamBlock) -> str {
+    let .Ok(md) = (try dxil_parse.Metadata.parse(module)) else { return "" }
+    let .Ok(eps) = (try md.entry_points()) else { return "" }
+    for ep in eps {
+        if !ep.name.is_empty() {
+            return ep.name.clone()
+        }
+    }
+    ""
+}
+
+priv fn unsupported_inspection(
+    stage: shader_types.ShaderStage,
+    program_kind: dxbc_core.ProgramKind,
+    shader_model_major: u8,
+    shader_model_minor: u8,
+    entry_name: str,
+    has_embedded_root_signature: bool,
+    reason: str,
+) -> Inspection {
+    Inspection {
+        stage
+        program_kind
+        shader_model_major
+        shader_model_minor
+        entry_name: entry_name.clone()
+        numthreads: [0u32, 0u32, 0u32]
+        has_embedded_root_signature
+        uses_derivatives: false
+        undef_phi_count: 0u64
+        binding_count: 0u64
+        tgsm_bytes: 0u64
+        supported: false
+        unsupported_reason: .Some(reason.clone())
+    }
+}
+
+// --- Public pipeline entry points ---
+
+/// Translate `req` through `dxil_parse -> dxil_bind -> dxil_opt.optimize_shader
+/// -> dxil_emit.emit_shader`.
+pub fn translate(req: CompileRequest) -> Translation fails { Error } {
+    let opt_res = prepare_and_optimize(req)?
+    let refined_phi_count = opt_res.hints.refined_edges.len()
+    let emitted = try {
+        dxil_emit.emit_shader(
+            opt_res.shader,
+            opt_res.plan,
+            opt_res.hints,
+            opt_res.plan.config,
+        )?
+    } catch {
+        e => fail Error.from_emit(e)
+    }
+    let reflection = emitted.reflection.clone()
+    reflection.json = if req.profile == .Compat { COMPAT_REFLECTION_JSON } else { "" }
+    Translation {
+        msl: emitted.msl
+        entry_name: emitted.entry_name
+        stage: emitted.stage
+        numthreads: emitted.numthreads
+        stage_info: emitted.stage_info
+        reflection
+        opt_stats: opt_res.stats
+        refined_phi_count
+        warnings: emitted.warnings
+        producer: .NativeDxil
+    }
+}
+
+/// Translate `container` using an explicit `profile`, `target`, and `opts`
+/// with `dxil_opt.Passes.DEFAULT` and automatic covering root-signature
+/// synthesis when no root signature is embedded (or `RTS0` is ignored).
+pub fn translate_with_profile(
+    container: [u8],
+    profile: shader_types.Profile,
+    target: shader_types.MetalTarget,
+    opts: shader_types.CompileOptions,
+) -> Translation fails { Error } {
+    let req = CompileRequest.default_for(container)
+    req.profile = profile
+    req.target = target.clone()
+    req.options = opts.clone()
+    req.sample_mask = opts.sample_mask
+    req.synthesize_root_signature = true
+    translate(req)?
+}
+
+/// Translate `container` under `Profile.Strict` with `dxil_opt.Passes.DEFAULT`.
+/// Preserves strict D3D11.3 rounding/math semantics (`fast_math = false`) and
+/// carries `dxil_opt`'s deterministic `undef`-PHI refinements into `dxil_emit`;
+/// inspect `Translation.refined_phi_count` or call `dxil_opt.verify_guards` if
+/// zero refined `undef`-PHI edges are required.
+pub fn translate_strict(container: [u8]) -> Translation fails { Error } {
+    translate(CompileRequest.strict(container))?
+}
+
+/// Translate `container` under `Profile.Strict` with all 6 optional passes
+/// disabled (`dxil_opt.Passes.NONE`). Mandatory IR verification, live-`undef`
+/// PHI guard/refinement checks, and convergence verification still run.
+pub fn translate_unoptimized(container: [u8]) -> Translation fails { Error } {
+    translate_with_passes(container, dxil_opt.Passes.NONE)?
+}
+
+/// Translate `container` under `Profile.Strict` with an explicit pass selection.
+pub fn translate_with_passes(
+    container: [u8],
+    passes: dxil_opt.Passes,
+) -> Translation fails { Error } {
+    let req = CompileRequest.strict(container)
+    req.passes = passes
+    translate(req)?
+}
+
+/// Run parse, bind, and `dxil_opt.Passes.DEFAULT` optimization on `container`,
+/// returning `(phi_ssa_id, reason)` for every surviving refined `undef`-PHI edge.
+pub fn phi_refinements(container: [u8]) -> Vec<(u64, str)> fails { Error } {
+    let opt_res = prepare_and_optimize(CompileRequest.strict(container))?
+    let out: Vec<(u64, str)> = Vec.with_capacity(opt_res.hints.refined_edges.len())
+    for r in opt_res.hints.refined_edges {
+        out.push((r.phi, r.reason.clone()))
+    }
+    out
+}
+
+/// Inspect a DXBC/DXIL container without requiring an external root signature.
+/// Fails with `Error.Invalid` on malformed containers; otherwise returns
+/// metadata together with an honest `supported` flag and `unsupported_reason`
+/// matching end-to-end strict translation admission.
+pub fn inspect(container_bytes: [u8]) -> Inspection fails { Error } {
+    let container = try {
+        dxbc_core.Container.parse(container_bytes)?
+    } catch {
+        e => fail Error.from_dxbc(e)
+    }
+    let has_rts0 = container.rts0().is_some()
+    let psv_entry = container.psv_entry_point() ?? ""
+    if container.is_sm4_bytecode() {
+        try {
+            dxil_parse.check_request_container(container, .None)?
+        } catch {
+            e => fail Error.from_parse(e)
+        }
+        let .Some(prog) = container.program() else {
+            fail .Invalid("missing or malformed program header")
+        }
+        let stage = dxil_parse.program_kind_to_stage(prog.kind) ?? .Invalid
+        return unsupported_inspection(
+            stage,
+            prog.kind,
+            prog.major,
+            prog.minor,
+            psv_entry,
+            has_rts0,
+            "legacy SHDR/SHEX bytecode",
+        )
+    }
+    let cm = match (try dxil_parse.checked_module(container_bytes, .None)) {
+        .Ok(m) => move m
+        .Err(.Invalid(msg)) => fail .Invalid(msg)
+        .Err(.Unsupported(msg)) => {
+            let (kind, major, minor, stage): (
+                dxbc_core.ProgramKind,
+                u8,
+                u8,
+                shader_types.ShaderStage,
+            ) = match container.program() {
+                .Some(p) => (
+                    p.kind,
+                    p.major,
+                    p.minor,
+                    dxil_parse.program_kind_to_stage(p.kind) ?? .Invalid,
+                )
+                .None => (.Unknown(0u16), 0u8, 0u8, .Invalid)
+            }
+            let entry = if !psv_entry.is_empty() {
+                psv_entry
+            } else if (try dxil_parse.parse_container_module(container_bytes)) is .Ok((_, mod_blk)) {
+                metadata_entry_name(mod_blk)
+            } else {
+                ""
+            }
+            return unsupported_inspection(stage, kind, major, minor, entry, has_rts0, msg)
+        }
+    }
+    let entry_fallback = if !psv_entry.is_empty() {
+        psv_entry
+    } else {
+        metadata_entry_name(cm.module)
+    }
+    let info = Inspection {
+        stage: cm.stage
+        program_kind: cm.profile.kind
+        shader_model_major: cm.profile.major
+        shader_model_minor: cm.profile.minor
+        entry_name: entry_fallback
+        numthreads: [0u32, 0u32, 0u32]
+        has_embedded_root_signature: has_rts0
+        uses_derivatives: false
+        undef_phi_count: 0u64
+        binding_count: 0u64
+        tgsm_bytes: 0u64
+        supported: false
+        unsupported_reason: .None
+    }
+    if (try dxil_bind.check_program_kind(cm.profile.kind)) is .Err(be) {
+        match be {
+            .Invalid(msg) => fail .Invalid(msg)
+            .Unsupported(msg) => {
+                info.unsupported_reason = .Some(msg)
+                return info
+            }
+        }
+    }
+    let shader = match (try dxil_parse.import_shader(cm.module, container, cm.profile)) {
+        .Ok(s) => move s
+        .Err(.Invalid(msg)) => fail .Invalid(msg)
+        .Err(.Unsupported(msg)) => {
+            info.unsupported_reason = .Some(msg)
+            return info
+        }
+    }
+    if !shader.entry.is_empty() {
+        info.entry_name = shader.entry.clone()
+    }
+    if cm.stage == .Compute {
+        info.numthreads = shader.threads
+    }
+    info.uses_derivatives = dxil_bind.shader_uses_derivatives(shader)
+    info.binding_count = shader.resources.len()
+
+    let opts = default_compile_options()
+    let rs_opt = match (try resolve_root_signature(container, shader, .None, opts, true)) {
+        .Ok(rs) => move rs
+        .Err(.Invalid(msg)) => fail .Invalid(msg)
+        .Err(.Unsupported(msg)) => {
+            info.unsupported_reason = .Some(msg)
+            return info
+        }
+    }
+    let plan = match (try dxil_bind.plan_shader_with_profile(
+        shader,
+        rs_opt,
+        opts,
+        .Strict,
+        default_target(),
+        false,
+    )) {
+        .Ok(p) => move p
+        .Err(.Invalid(msg)) => fail .Invalid(msg)
+        .Err(.Unsupported(msg)) => {
+            if (try dxil_parse.verify_ordinary(shader, .None)) is .Ok(vp) {
+                info.undef_phi_count = vp.undef_phi_edges.len()
+            }
+            info.unsupported_reason = .Some(msg)
+            return info
+        }
+    }
+    info.undef_phi_count = plan.undef_phi_edges.len()
+    info.binding_count = plan.access.len()
+    info.tgsm_bytes = plan.memory.shared_bytes
+
+    let opt_res = match (try dxil_opt.optimize_none(shader, plan, rs_opt, plan.config)) {
+        .Ok(r) => move r
+        .Err(.Invalid(msg)) => fail .Invalid(msg)
+        .Err(.Unsupported(msg)) => {
+            info.unsupported_reason = .Some(msg)
+            return info
+        }
+    }
+    match (try dxil_emit.emit_shader(
+        opt_res.shader,
+        opt_res.plan,
+        opt_res.hints,
+        opt_res.plan.config,
+    )) {
+        .Ok(_) => {
+            info.supported = true
+            info
+        }
+        .Err(.Invalid(msg)) => fail .Invalid(msg)
+        .Err(.Unsupported(msg)) => {
+            info.unsupported_reason = .Some(msg)
+            info
+        }
+    }
+}
