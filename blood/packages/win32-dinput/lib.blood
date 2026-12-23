@@ -1229,6 +1229,78 @@ priv fn check_di_version(version: u32) -> i32 {
     }
 }
 
+@derive(Copy)
+priv enum DiWidth {
+    Ansi
+    Wide
+}
+
+priv fn alloc_di_instance(
+    mut state: DInputState,
+    width: DiWidth,
+    punk_outer: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .Err(DIERR_NOTINITIALIZED)
+    }
+    if punk_outer != 0 {
+        return .Err(win32_abi_core.CLASS_E_NOAGGREGATION)
+    }
+    if !ensure_vtable_page(mut state) {
+        return .Err(DIERR_OUTOFMEMORY)
+    }
+    let .Some(obj_va) = alloc_com_header_va(mut state) else {
+        return .Err(DIERR_OUTOFMEMORY)
+    }
+    let is_wide = width is .Wide
+    let (slot_idx, gen) = if state.free_instances.try_pop() is .Some(reused) {
+        let g = state.instances[reused.to_u64()].gen
+        (reused, g)
+    } else {
+        let idx = state.instances.len().to_u32()
+        state.instances.push(DiInstanceSlot {
+            alive: false, gen: 1u32, refcount: 0, primary_is_wide: is_wide, va_a: 0, va_w: 0
+        })
+        (idx, 1u32)
+    }
+    let vtbl_va = if is_wide { state.vtable_va_di8w() } else { state.vtable_va_di8a() }
+    let kind = if is_wide { COM_KIND_DI8W } else { COM_KIND_DI8A }
+    if !write_com_header(obj_va, vtbl_va, kind, slot_idx, gen) {
+        retire_com_header(mut state, obj_va)
+        return .Err(DIERR_OUTOFMEMORY)
+    }
+    let idx_u64 = slot_idx.to_u64()
+    state.instances[idx_u64] = DiInstanceSlot {
+        alive: true
+        gen
+        refcount: 1u32
+        primary_is_wide: is_wide
+        va_a: if is_wide { 0 } else { obj_va }
+        va_w: if is_wide { obj_va } else { 0 }
+    }
+    state.va_to_handle.insert(obj_va, ComHandle { is_device: false, is_wide, slot_idx, gen })
+    state.live_objects += 1u32
+    .Ok(obj_va)
+}
+
+/// COM activation helper for `CoCreateInstance(CLSID_DirectInput8, ...)`.
+/// Accepts `IID_IDirectInput8A`, `IID_IDirectInput8W`, and `IID_IUnknown` (wide);
+/// the caller typically follows up with `IDirectInput8::Initialize`.
+pub fn DInputState.create_instance_guid(
+    mut state: DInputState,
+    iid: port_bytes.Guid,
+    punk_outer: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let width: DiWidth = if iid == iid_idirectinput8_a() {
+        .Ansi
+    } else if iid == iid_idirectinput8_w() || iid == iid_iunknown() {
+        .Wide
+    } else {
+        return .Err(DIERR_NOINTERFACE)
+    }
+    alloc_di_instance(mut state, width, punk_outer)
+}
+
 /// `DirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter)`.
 pub fn DInputState.direct_input8_create(
     mut state: DInputState,
@@ -1257,48 +1329,20 @@ pub fn DInputState.direct_input8_create(
     let .Ok(iid) = (try read_guid_guest(riid_va)) else {
         return DIERR_INVALIDPARAM
     }
-    let is_wide = if iid == iid_idirectinput8_a() {
-        false
+    let width: DiWidth = if iid == iid_idirectinput8_a() {
+        .Ansi
     } else if iid == iid_idirectinput8_w() {
-        true
+        .Wide
     } else {
         return DIERR_NOINTERFACE
     }
-    if !ensure_vtable_page(mut state) {
-        return DIERR_OUTOFMEMORY
+    match alloc_di_instance(mut state, width, punk_outer) {
+        .Ok(obj_va) => {
+            let _ = write_u64_safe(ppv_va, obj_va)
+            DI_OK
+        }
+        .Err(hr) => hr
     }
-    let .Some(obj_va) = alloc_com_header_va(mut state) else {
-        return DIERR_OUTOFMEMORY
-    }
-    let (slot_idx, gen) = if state.free_instances.try_pop() is .Some(reused) {
-        let g = state.instances[reused.to_u64()].gen
-        (reused, g)
-    } else {
-        let idx = state.instances.len().to_u32()
-        state.instances.push(DiInstanceSlot {
-            alive: false, gen: 1u32, refcount: 0, primary_is_wide: is_wide, va_a: 0, va_w: 0
-        })
-        (idx, 1u32)
-    }
-    let vtbl_va = if is_wide { state.vtable_va_di8w() } else { state.vtable_va_di8a() }
-    let kind = if is_wide { COM_KIND_DI8W } else { COM_KIND_DI8A }
-    if !write_com_header(obj_va, vtbl_va, kind, slot_idx, gen) {
-        retire_com_header(mut state, obj_va)
-        return DIERR_OUTOFMEMORY
-    }
-    let idx_u64 = slot_idx.to_u64()
-    state.instances[idx_u64] = DiInstanceSlot {
-        alive: true
-        gen
-        refcount: 1u32
-        primary_is_wide: is_wide
-        va_a: if is_wide { 0 } else { obj_va }
-        va_w: if is_wide { obj_va } else { 0 }
-    }
-    state.va_to_handle.insert(obj_va, ComHandle { is_device: false, is_wide, slot_idx, gen })
-    state.live_objects += 1u32
-    let _ = write_u64_safe(ppv_va, obj_va)
-    DI_OK
 }
 
 /// `DllCanUnloadNow()`: `S_OK` when no COM objects are live, else `S_FALSE`.

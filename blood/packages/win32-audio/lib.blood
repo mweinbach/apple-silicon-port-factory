@@ -351,6 +351,105 @@ pub fn AudioState.client_initialize(
     state.clients[idx].initialize(share_mode, stream_flags, buffer_duration_hns, periodicity_hns, fmt, session_guid)
 }
 
+/// Initialize a managed `AudioClient` from guest-memory format and session GUID pointers.
+pub fn AudioState.client_initialize_guest(
+    mut state: AudioState,
+    handle: u64,
+    share_mode: u32,
+    stream_flags: u32,
+    buffer_duration_hns: i64,
+    periodicity_hns: i64,
+    fmt_va: u64,
+    session_guid_va: u64,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    state.clients[idx].initialize_guest(
+        share_mode,
+        stream_flags,
+        buffer_duration_hns,
+        periodicity_hns,
+        fmt_va,
+        session_guid_va,
+    )
+}
+
+/// Attach a 4-byte atomic `win32_rt_base.Event` slot VA to a managed `AudioClient`.
+pub fn AudioState.client_set_event_handle(
+    mut state: AudioState,
+    handle: u64,
+    event_slot_va: u64,
+) -> i32 needs { CoreAudioSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    state.clients[idx].set_event_handle(event_slot_va)
+}
+
+/// Acquire `num_frames` of staging buffer from a managed `AudioClient`.
+pub fn AudioState.client_get_buffer(
+    mut state: AudioState,
+    handle: u64,
+    num_frames: u32,
+) -> u64 needs { CoreAudioSys, port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { fail hr_err(win32_abi_core.E_HANDLE) }
+    state.clients[idx].get_buffer(num_frames)?
+}
+
+/// Commit `num_frames_written` staged frames from a managed `AudioClient`.
+pub fn AudioState.client_release_buffer(
+    mut state: AudioState,
+    handle: u64,
+    num_frames_written: u32,
+    flags: u32,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    state.clients[idx].release_buffer(num_frames_written, flags)
+}
+
+/// Set master volume (`0.0..=1.0`) on a managed `AudioClient`.
+pub fn AudioState.client_set_master_volume(
+    mut state: AudioState,
+    handle: u64,
+    level: f32,
+    event_context: port_bytes.Guid,
+) -> i32 needs { CoreAudioSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    SimpleAudioVolume.set_master_volume(mut state.clients[idx], level, event_context)
+}
+
+/// Set mute state on a managed `AudioClient`.
+pub fn AudioState.client_set_mute(
+    mut state: AudioState,
+    handle: u64,
+    muted: bool,
+    event_context: port_bytes.Guid,
+) -> i32 needs { CoreAudioSys } {
+    let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }
+    SimpleAudioVolume.set_mute(mut state.clients[idx], muted, event_context)
+}
+
+/// Drain `frames` frames from every running headless client (advancing its clock
+/// and signaling its `EVENTCALLBACK` slot). Returns `true` iff at least one
+/// headless client is currently running.
+pub fn AudioState.pump_headless(state: AudioState, frames: u32) -> bool needs { CoreAudioSys } {
+    if state.destroyed || !state.headless || frames == 0u32 {
+        return false
+    }
+    let any_running = false
+    for i in 0u64..state.clients.len() {
+        let c = state.clients[i]
+        if c.is_headless() && (c.state() is .Running) {
+            any_running = true
+            let ch = c.client_format().channels.to_u64()
+            let need = frames.to_u64() * if ch == 0u64 { 2u64 } else { ch }
+            let scratch: Vec<f32> = Vec.with_capacity(need)
+            for _ in 0u64..need {
+                scratch.push(0.0f32)
+            }
+            let _ = (try c.pull_headless_f32(mut scratch.items.slice_mut(0u64, need), frames)).is_ok()
+        }
+    }
+    any_running
+}
+
 /// Start a managed `AudioClient` by generational handle.
 pub fn AudioState.client_start(mut state: AudioState, handle: u64) -> i32 needs { CoreAudioSys } {
     let .Some(idx) = resolve_client_idx(state, handle) else { return win32_abi_core.E_HANDLE }

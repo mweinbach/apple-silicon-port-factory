@@ -62,7 +62,9 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
     let s = BAND_STRIDE
     match hi {
         0xFFFF_4155_4400_0000u64 => {
-            if in_aligned_range(va, win32_audio.DISPATCH_BASE, win32_audio.DISPATCH_END, s) {
+            if in_aligned_range(va, win32_audio.DISPATCH_BASE, win32_audio.DISPATCH_END, s)
+                || is_audio_com_va(va)
+            {
                 return .Some(.Audio(va))
             }
         }
@@ -373,6 +375,9 @@ priv fn ext_dispatch_target_label(target: DispatchTarget) -> str {
         .Audio(va) => {
             if win32_audio.Export.from_id(va) is .Some(e) {
                 return "${e.dll()}!${e.name()}"
+            }
+            if is_audio_com_va(va) {
+                return audio_com_va_label(va)
             }
             fmt_pkg_va("mmdevapi.dll", va)
         }
@@ -863,6 +868,7 @@ priv fn append_ext_mapper_exports(
 priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
     let s = BAND_STRIDE
     push_aligned_range(mut out, win32_audio.DISPATCH_BASE, win32_audio.DISPATCH_END, s)
+    push_audio_com_vas(mut out)
     push_aligned_range(mut out, win32_bcrypt.DISPATCH_BASE, win32_bcrypt.DISPATCH_END, s)
     push_aligned_range(mut out, win32_bink2.DISPATCH_BASE, win32_bink2.DISPATCH_END, s)
     push_aligned_range(mut out, win32_crypt32.DISPATCH_BASE, win32_crypt32.DISPATCH_END, s)

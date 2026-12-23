@@ -198,6 +198,7 @@ priv struct PendingFenceWait {
 priv struct FenceWaitQueue {
     wake_sem: port_metal4.Semaphore
     started: bool
+    headless_audio_active: bool
     pending: Vec<PendingFenceWait>
     pso_compilers: Vec<port_metal4.Compiler>
 }
@@ -206,6 +207,7 @@ priv fn new_fence_wait_queue() -> FenceWaitQueue {
     FenceWaitQueue {
         wake_sem: port_metal4.Semaphore.null()
         started: false
+        headless_audio_active: false
         pending: []
         pso_compilers: []
     }
@@ -320,13 +322,32 @@ priv fn enqueue_fence_wait(
     true
 }
 
+priv fn notify_headless_audio_started(h: RunnerHandle) needs { port_metal4.Metal4Ffi } {
+    let _ = ensure_fence_wake_sem(h)
+    let need_start = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+        q.headless_audio_active = true
+        if !q.started {
+            q.started = true
+            true
+        } else {
+            false
+        }
+    }
+    if need_start && h.spawn_tx.try_send(.FenceWatcher).is_err() {
+        std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.started = false }
+        return
+    }
+    wake_fence_watcher(h)
+}
+
 priv fn run_fence_watcher(
     h: RunnerHandle,
-) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_audio.CoreAudioSys, std.sys.Clock } {
+    let last_audio_ns: u64 = 0u64
     loop {
         let exiting = is_process_exiting(h)
-        let batch = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
-            std.mem.replace(mut q.pending, [])
+        let (batch, audio_active) = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+            (std.mem.replace(mut q.pending, []), q.headless_audio_active)
         }
         let done_events: Vec<u64> = []
         let keep: Vec<PendingFenceWait> = []
@@ -345,6 +366,31 @@ priv fn run_fence_watcher(
         if exiting {
             return
         }
+        let still_audio = audio_active
+        if audio_active {
+            let now = std.sys.Clock.now()
+            if last_audio_ns == 0u64 || now - last_audio_ns >= 10_000_000u64 {
+                if take_lazy_once(h.ext.audio) is .Some(slot) {
+                    match move slot {
+                        .Ready(ast) => {
+                            still_audio = ast.pump_headless(480u32)
+                            put_lazy(h.ext.audio, move ast)
+                            last_audio_ns = now
+                        }
+                        .Init => {
+                            release_lazy_uninit(h.ext.audio)
+                            still_audio = false
+                        }
+                        .Busy => {}
+                    }
+                }
+                if !still_audio {
+                    std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+                        q.headless_audio_active = false
+                    }
+                }
+            }
+        }
         let has_pending = !keep.is_empty()
         if has_pending {
             let keep_box = std.sync.Shared.new_mutex(move keep)
@@ -361,27 +407,58 @@ priv fn run_fence_watcher(
         }
         let sem = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.wake_sem }
         if sem.is_null() {
-            sleep_brief_ns(20_000_000u64)
+            sleep_brief_ns(if still_audio { 10_000_000u64 } else { 20_000_000u64 })
         } else {
-            let ns = if has_pending { 500_000u64 } else { 50_000_000u64 }
+            let ns = if has_pending {
+                500_000u64
+            } else if still_audio {
+                10_000_000u64
+            } else {
+                50_000_000u64
+            }
             let _ = (try sem.wait_ns(ns)).is_ok()
         }
     }
 }
 
-/// COM activation registry recording unimplemented `CoCreateInstance` requests
-/// when `PORT_TRACE_GPU=1` (returning honest `REGDB_E_CLASSNOTREG` for unknown classes).
+/// COM activation registry routing `CLSID_MMDeviceEnumerator` (WASAPI) and
+/// `CLSID_DirectInput8` without re-acquiring `SLOT_COM` (held by caller), and
+/// recording unknown `CoCreateInstance` requests under `PORT_TRACE_GPU=1`.
 priv layer RunnerComRegistry(
     move h: RunnerHandle,
-): win32_com_shell.ComRegistry {
+): win32_com_shell.ComRegistry needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
     defer close_runner_handle(move h)
 
     fn create_instance(
         clsid: port_bytes.Guid,
-        _outer_va: u64,
+        outer_va: u64,
         _cls_context: u32,
         iid: port_bytes.Guid,
     ) -> u64 fails { win32_com_shell.ComError } {
+        if clsid == win32_audio.CLSID_MMDeviceEnumerator {
+            return match create_mm_enumerator_com(h, outer_va, iid) {
+                .Ok(va) => va
+                .Err(e) => fail e
+            }
+        }
+        if clsid == win32_dinput.clsid_directinput8() {
+            let st = match take_lazy(h.ext.dinput) {
+                .Ready(s) => move s
+                .Init => win32_dinput.DInputState.new()
+                .Busy => fail .Fail
+            }
+            let res = st.create_instance_guid(iid, outer_va)
+            put_lazy(h.ext.dinput, move st)
+            return match res {
+                .Ok(va) => va
+                .Err(hr) => {
+                    if hr == win32_abi_core.CLASS_E_NOAGGREGATION { fail .NoAggregation }
+                    if hr == win32_abi_core.E_NOINTERFACE { fail .NoInterface }
+                    if hr == win32_abi_core.E_OUTOFMEMORY { fail .OutOfMemory }
+                    fail .Raw { hr }
+                }
+            }
+        }
         std.sync.Shared.with_mutex(h.meta) { mut m =>
             if m.trace_gpu && m.gpu_err_logged.len() < 128u64 {
                 let _ = m.gpu_err_logged.insert("com:${clsid.to_string()}:${iid.to_string()}")
@@ -687,6 +764,7 @@ priv linear struct ExtStates {
     xaudio2: std.sync.Shared<std.sync.Mutex<LazySlot<win32_xaudio2.XAudio2State>>>
     dsound: std.sync.Shared<std.sync.Mutex<LazySlot<win32_dsound.DSoundAlState>>>
     audio: std.sync.Shared<std.sync.Mutex<LazySlot<win32_audio.AudioState>>>
+    audio_com: std.sync.Shared<std.sync.Mutex<LazySlot<AudioComState>>>
     dxgi: std.sync.Shared<std.sync.Mutex<LazySlot<win32_dxgi.DxgiState>>>
     d3d12: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3d12_com.D3d12ComState>>>
     d3d11: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3d11.D3d11State>>>
@@ -729,6 +807,7 @@ priv fn new_ext_states(
         xaudio2: std.sync.Shared.new_mutex(.Uninit)
         dsound: std.sync.Shared.new_mutex(.Uninit)
         audio: std.sync.Shared.new_mutex(.Uninit)
+        audio_com: std.sync.Shared.new_mutex(.Uninit)
         dxgi: std.sync.Shared.new_mutex(.Uninit)
         d3d12: std.sync.Shared.new_mutex(.Uninit)
         d3d11: std.sync.Shared.new_mutex(.Uninit)
@@ -766,6 +845,7 @@ priv fn share_ext_states(e: ExtStates) -> ExtStates {
         xaudio2: std.sync.Shared.share(e.xaudio2)
         dsound: std.sync.Shared.share(e.dsound)
         audio: std.sync.Shared.share(e.audio)
+        audio_com: std.sync.Shared.share(e.audio_com)
         dxgi: std.sync.Shared.share(e.dxgi)
         d3d12: std.sync.Shared.share(e.d3d12)
         d3d11: std.sync.Shared.share(e.d3d11)
@@ -781,7 +861,7 @@ priv fn close_ext_states(move e: ExtStates) {
         shell_misc, msi, bcrypt, vcomp, msvcp, crypt32, crypt_extra, cabinet,
         net, dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2,
         d3dx, gpu_vendor, gdiplus, media_extra, input, dinput, xaudio2,
-        dsound, audio, dxgi, d3d12, d3d11, vulkan, d3d9, opengl32, fence_waits,
+        dsound, audio, audio_com, dxgi, d3d12, d3d11, vulkan, d3d9, opengl32, fence_waits,
     } = e
     std.sync.Shared.release_mutex(move fence_waits)
     std.sync.Shared.release_mutex(move opengl32)
@@ -790,6 +870,7 @@ priv fn close_ext_states(move e: ExtStates) {
     std.sync.Shared.release_mutex(move d3d11)
     std.sync.Shared.release_mutex(move d3d12)
     std.sync.Shared.release_mutex(move dxgi)
+    std.sync.Shared.release_mutex(move audio_com)
     std.sync.Shared.release_mutex(move audio)
     std.sync.Shared.release_mutex(move dsound)
     std.sync.Shared.release_mutex(move xaudio2)
@@ -979,6 +1060,7 @@ priv fn destroy_ext_states(
             }
         }
     }
+    if take_lazy_opt(e.audio_com) is .Some(st) { destroy_audio_com(mut st) }
     if take_lazy_opt(e.audio) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.dsound) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.xaudio2) is .Some(st) { st.destroy() }
@@ -1902,17 +1984,14 @@ priv fn dispatch_ext_target(
             }
         }
         .Audio(va) => {
-            let st = match take_lazy(h.ext.audio) {
-                .Ready(s) => move s
-                .Init => {
-                    let live = std.sync.Shared.with_mutex(h.meta) { mut m => m.live_audio }
-                    if live {
-                        win32_audio.AudioState.new_from_host(false)
-                    } else {
-                        win32_audio.AudioState.new_headless()
-                    }
-                }
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-audio" })
+            if is_audio_com_va(va) {
+                let s4 = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+                let s5 = x86_exec.read_win64_arg(cpu, 5u64) ?? 0u64
+                let s6 = x86_exec.read_win64_arg(cpu, 6u64) ?? 0u64
+                return dispatch_audio_com(h, va, rcx, rdx, r8, r9, s4, s5, s6, low_u32_bits(x1))
+            }
+            let .Some(st) = take_or_init_audio(h) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-audio" })
             }
             let a: [u64; 6] = [
                 rcx,
@@ -1924,6 +2003,13 @@ priv fn dispatch_ext_target(
             ]
             let res = win32_audio.dispatch_by_id(mut st, va, a)
             put_lazy(h.ext.audio, move st)
+            if va == win32_audio.Export.DllGetClassObject.id() && res == .Some(0u64) && r8 != 0u64 {
+                let .Some(cf_va) = create_audio_class_factory_com(h) else {
+                    let _ = (try port_guest_mem.wr_u64(r8, 0u64)).is_ok()
+                    return hr_ret(win32_abi_core.E_OUTOFMEMORY)
+                }
+                let _ = (try port_guest_mem.wr_u64(r8, cf_va)).is_ok()
+            }
             finish_opt_u64(h, target, res)
         }
         .Dxgi(va) => {
