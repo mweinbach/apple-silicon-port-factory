@@ -98,6 +98,14 @@ pub const RELOC_RECORD_BYTES: u64 = 24
 pub const ASSUME_RECORD_BYTES: u64 = 16
 pub const CODE_WORD_BYTES: u64 = 4
 
+/// Bit/field encoding of the 32-bit `host_entry` flags word at offset 24 of a `BlockEnt` record.
+/// Bit 0 preserves Rust's `host_entry` boolean; bits `16..=31` store an optional inline guest
+/// instruction count (`0` = absent/unknown or `> 65535`, keeping the 52-byte record bit-identical
+/// to Rust when `insn_count == 0`).
+pub const BLOCK_FLAG_HOST_ENTRY: u32 = 1u32 << 0
+pub const BLOCK_INSN_COUNT_SHIFT: u32 = 16u32
+pub const BLOCK_INSN_COUNT_MASK: u32 = 0xFFFFu32
+
 /// Shared stub table indices in `AotStubOffs`.
 pub const STUB_ENTER: u64 = 0
 pub const STUB_EXIT: u64 = 1
@@ -153,6 +161,28 @@ pub fn stub_count_for_version(version: u32) -> u64 fails { AotError } {
     } else {
         STUB_COUNT
     }
+}
+
+/// Return `true` iff any VA in the ascending-sorted slice `sorted_vas` lies in the
+/// half-open guest byte interval `[start, start + len)`. A `len` of `0` is treated as `1`
+/// so a hook placed exactly on `start` is never bypassed. Uses overflow-free binary search.
+pub fn range_hits_sorted_va(sorted_vas: [u64], start: u64, len: u32) -> bool {
+    let n = sorted_vas.len()
+    if n == 0u64 {
+        return false
+    }
+    let span: u64 = if len == 0u32 { 1u64 } else { len.to_u64() }
+    let lo: u64 = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if sorted_vas[mid] < start {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo < n && (sorted_vas[lo] - start) < span
 }
 
 priv fn from_bytes_error(err: port_bytes.BytesError) -> AotError {

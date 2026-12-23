@@ -351,10 +351,40 @@ priv fn find_ip_in_order(
     .None
 }
 
+/// Return `true` iff at least one block in `order[chunk_lo..chunk_lo + chunk_len]` ends
+/// with an unconditional ARM64 `B` instruction at `main - 1` paired with a link at that
+/// index (the exact precondition `aot_format.layout.schedule` requires to emit any edge).
+priv fn chunk_has_tail_branch(
+    compiled: [x86_jit.CompiledBlock],
+    order: [(u64, u64)],
+    chunk_lo: u64,
+    chunk_len: u64,
+) -> bool {
+    for i in 0u64..chunk_len {
+        let blk = compiled[order[chunk_lo + i].1]
+        let wlen = blk.aot_words.len()
+        if wlen == 0u64 || wlen > std.u32.MAX.to_u64() {
+            continue
+        }
+        let last_word = blk.aot_words[wlen - 1u64]
+        if (last_word & 0xFC00_0000u32) != 0x1400_0000u32 {
+            continue
+        }
+        let tail_idx = (wlen - 1u64).to_u32()
+        for l in blk.links {
+            if l.word_offset == tail_idx {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Choose physical emission order for a strictly `ip`-sorted chunk using
-/// `aot_format.layout.schedule` (and falling back to `aot_format.layout.order` over
-/// static `DirectBranch` / `Fallthrough` tail links when blocks use `x86_jit`'s
-/// inline `NOP` chaining slots rather than trailing split `B` words).
+/// `aot_format.layout.schedule` (only when a block ends with an unconditional `B` at
+/// `main - 1`, avoiding cloning all `aot_words`/`links` otherwise) and falling back to
+/// `aot_format.layout.order` over static `DirectBranch` / `Fallthrough` tail links when
+/// blocks use `x86_jit`'s inline `NOP` chaining slots.
 priv fn schedule_chunk_order(
     compiled: [x86_jit.CompiledBlock],
     order: [(u64, u64)],
@@ -364,32 +394,34 @@ priv fn schedule_chunk_order(
     if chunk_len < 2u64 {
         return .None
     }
-    let chunk_blocks: Vec<aot_format.layout.ChunkBlock> = Vec.with_capacity(chunk_len)
-    for i in 0u64..chunk_len {
-        let blk = compiled[order[chunk_lo + i].1]
-        let words_copy: Vec<u32> = Vec.with_capacity(blk.aot_words.len())
-        for w in blk.aot_words {
-            words_copy.push(w)
-        }
-        let links_copy: Vec<aot_format.layout.AotLink> = Vec.with_capacity(blk.links.len())
-        for l in blk.links {
-            links_copy.push(aot_format.layout.AotLink {
-                site: l.word_offset
-                fallback: std.u32.saturating_add(l.word_offset, 1u32)
-                cond: aot_format.NO_COND_OFF
-                target: l.target_rip
+    if chunk_has_tail_branch(compiled, order, chunk_lo, chunk_len) {
+        let chunk_blocks: Vec<aot_format.layout.ChunkBlock> = Vec.with_capacity(chunk_len)
+        for i in 0u64..chunk_len {
+            let blk = compiled[order[chunk_lo + i].1]
+            let words_copy: Vec<u32> = Vec.with_capacity(blk.aot_words.len())
+            for w in blk.aot_words {
+                words_copy.push(w)
+            }
+            let links_copy: Vec<aot_format.layout.AotLink> = Vec.with_capacity(blk.links.len())
+            for l in blk.links {
+                links_copy.push(aot_format.layout.AotLink {
+                    site: l.word_offset
+                    fallback: std.u32.saturating_add(l.word_offset, 1u32)
+                    cond: aot_format.NO_COND_OFF
+                    target: l.target_rip
+                })
+            }
+            chunk_blocks.push(aot_format.layout.ChunkBlock {
+                ip: blk.entry_rip
+                words: move words_copy
+                main: blk.aot_words.len().to_u32()
+                host_entry: false
+                links: move links_copy
             })
         }
-        chunk_blocks.push(aot_format.layout.ChunkBlock {
-            ip: blk.entry_rip
-            words: move words_copy
-            main: blk.aot_words.len().to_u32()
-            host_entry: false
-            links: move links_copy
-        })
-    }
-    if aot_format.layout.schedule(chunk_blocks.view_of()) is .Some(res) {
-        return .Some(move res)
+        if aot_format.layout.schedule(chunk_blocks.view_of()) is .Some(res) {
+            return .Some(move res)
+        }
     }
 
     let edges: Vec<(u64, u64)> = []
@@ -565,6 +597,11 @@ priv fn pack_image(
                 link_n += 1u32
             }
             stats.links_emitted += link_n.to_u64()
+            let packed_insns: u16 = if blk.insn_count <= aot_format.BLOCK_INSN_COUNT_MASK {
+                blk.insn_count.to_u16()
+            } else {
+                0u16
+            }
             img.blocks.push(aot_format.BlockEnt {
                 ip: blk.entry_rip
                 code_off
@@ -573,6 +610,7 @@ priv fn pack_image(
                 main: words_n
                 guest: blk.guest_bytes
                 host_entry: false
+                insn_count: packed_insns
                 link_lo
                 link_n
                 reloc_lo: 0u32

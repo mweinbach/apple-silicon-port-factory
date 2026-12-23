@@ -11,6 +11,7 @@ namespace x86_aot_cache
 priv const ARM64_B_MASK: u32 = 0xFC00_0000u32
 priv const ARM64_B_OP: u32 = 0x1400_0000u32
 priv const ARM64_BL_OP: u32 = 0x9400_0000u32
+priv const CODE_COPY_CHUNK_WORDS: u64 = 65_536u64
 
 /// External helper stub and relocation bindings supplied when loading an AOT image.
 pub struct StubBindings {
@@ -56,7 +57,7 @@ pub fn StubBindings.set_slot_val(mut b: StubBindings, src: u64, value: u64) {
 }
 
 /// Configuration controlling W^X loading and relocation/branch patching.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct LoaderOptions {
     /// Byte offset added to a target block's `code_off` when patching an internal
     /// block-to-block `LinkEnt`. Defaults to `x86_jit.CHAIN_ENTRY_BYTE_OFFSET` (`16`).
@@ -73,6 +74,9 @@ pub struct LoaderOptions {
     /// When `true`, fail if a `LinkEnt.cond_off` hot conditional branch cannot reach its
     /// target directly (instead of leaving it pointing at `site_off`).
     pub strict_cond_range: bool
+    /// Ascending-sorted guest hook VAs; an intra-module direct link targeting block `t`
+    /// is left on its fallback exit stub if any VA lies in `[t.ip, t.ip + t.guest)`.
+    pub skip_hook_vas: Vec<u64> = []
 }
 
 /// Default loader options for images produced by `prewarm` (`x86_jit` chained-entry ABI).
@@ -83,6 +87,7 @@ pub fn LoaderOptions.default() -> LoaderOptions {
         stub_direct_branch_only: false
         strict_link_range: false
         strict_cond_range: false
+        skip_hook_vas: []
     }
 }
 
@@ -94,6 +99,7 @@ pub fn LoaderOptions.raw() -> LoaderOptions {
         stub_direct_branch_only: false
         strict_link_range: false
         strict_cond_range: false
+        skip_hook_vas: []
     }
 }
 
@@ -261,11 +267,22 @@ priv fn decode_logic_imm64(enc: u32) -> Option<u64> {
     .Some(out)
 }
 
+priv fn word_at(code: [u32], raw_code: [u8], use_raw: bool, idx: u64) -> u32 {
+    if use_raw {
+        std.bytes.load_u32_le(raw_code, idx * aot_format.CODE_WORD_BYTES)
+    } else {
+        code[idx]
+    }
+}
+
 /// Extract the x86 instruction count embedded in an `x86_jit` block's chained-entry
 /// budget check (`word 4: b chain_check` -> `mov_imm x9, #n; subs xzr, x27, x9; b.ge #5`).
 /// Returns `1` for raw/synthetic blocks that do not carry the standard prologue.
 priv fn parse_chain_budget_insns(
     code: [u32],
+    raw_code: [u8],
+    use_raw: bool,
+    word_count: u64,
     b: aot_format.BlockEnt,
     chain_entry_offset: u32,
 ) -> u32 {
@@ -278,15 +295,15 @@ priv fn parse_chain_budget_insns(
     }
     let base_idx = (off64 - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES
     let main_n = b.main.to_u64()
-    if base_idx > code.len() || main_n > code.len() - base_idx {
+    if base_idx > word_count || main_n > word_count - base_idx {
         return 1u32
     }
     // Word 3 must be `b +2` (skipping word 4 straight to body at word 5).
-    if code[base_idx + 3u64] != 0x1400_0002u32 {
+    if word_at(code, raw_code, use_raw, base_idx + 3u64) != 0x1400_0002u32 {
         return 1u32
     }
     // Word 4 must be `b chain_check` targeting within `[5, main_n - 3]`.
-    let w4 = code[base_idx + 4u64]
+    let w4 = word_at(code, raw_code, use_raw, base_idx + 4u64)
     if (w4 & ARM64_B_MASK) != ARM64_B_OP {
         return 1u32
     }
@@ -295,7 +312,7 @@ priv fn parse_chain_budget_insns(
         return 1u32
     }
     let cc = cc_signed.to_u64()
-    let wc = code[base_idx + cc]
+    let wc = word_at(code, raw_code, use_raw, base_idx + cc)
     let val: u64 = 0u64
     let cmp_rel: u64 = cc + 1u64
     if (wc & 0xFF80_001Fu32) == 0xD280_0009u32 {
@@ -306,7 +323,7 @@ priv fn parse_chain_budget_insns(
         }
         val = ((wc >> 5) & 0xFFFFu32).to_u64() << (hw * 16u32)
         if cc + 3u64 < main_n {
-            let wn = code[base_idx + cc + 1u64]
+            let wn = word_at(code, raw_code, use_raw, base_idx + cc + 1u64)
             if (wn & 0xFF80_001Fu32) == 0xF280_0009u32 {
                 let hw2 = (wn >> 21) & 3u32
                 if hw2 > 1u32 {
@@ -330,11 +347,11 @@ priv fn parse_chain_budget_insns(
         return 1u32
     }
     // `subs xzr, x27, x9` (`cmp x27, x9`)
-    if code[base_idx + cmp_rel] != 0xEB09_037Fu32 {
+    if word_at(code, raw_code, use_raw, base_idx + cmp_rel) != 0xEB09_037Fu32 {
         return 1u32
     }
     // `b.ge body` targeting word 5.
-    let wb = code[base_idx + cmp_rel + 1u64]
+    let wb = word_at(code, raw_code, use_raw, base_idx + cmp_rel + 1u64)
     if (wb & 0xFF00_001Fu32) != 0x5400_000Au32 {
         return 1u32
     }
@@ -415,16 +432,22 @@ pub fn decode_chain_budget_insns_at(
     val.to_u32()
 }
 
-priv fn read_code_word(code: [u32], region_off: u32) -> u32 fails { AotCacheError } {
+priv fn read_code_word(
+    code: [u32],
+    raw_code: [u8],
+    use_raw: bool,
+    word_count: u64,
+    region_off: u32,
+) -> u32 fails { AotCacheError } {
     let off64 = region_off.to_u64()
     if off64 < aot_format.AOT_STUBS_BYTES || (off64 & 3u64) != 0u64 {
         fail .Format(.OutOfBounds)
     }
     let idx = (off64 - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES
-    if idx >= code.len() {
+    if idx >= word_count {
         fail .Format(.OutOfBounds)
     }
-    code[idx]
+    word_at(code, raw_code, use_raw, idx)
 }
 
 priv fn plan_stub_slots(
@@ -549,17 +572,48 @@ pub struct LoadedAot {
     priv destroyed: bool
 }
 
+priv fn preserve_populate_err(
+    move primary: AotCacheError,
+    _destroy_res: Result<(), x86_exec.ExecError>,
+) -> AotCacheError {
+    primary
+}
+
+priv fn build_stub_trap_page() -> Vec<u8> {
+    let nbytes = aot_format.AOT_STUBS_BYTES
+    let nwords = nbytes / aot_format.CODE_WORD_BYTES
+    let buf: Vec<u8> = Vec.filled(nbytes, 0u8)
+    let dst = buf.slice_mut(0u64, nbytes)
+    for i in 0u64..nwords {
+        std.bytes.store_u32_le_slice(mut dst, i * aot_format.CODE_WORD_BYTES, ARM64_BRK_UNBOUND)
+    }
+    buf
+}
+
 /// Load a validated `aot_format.Image` into a strictly W^X executable arena, patch
 /// internal block-to-block branches, external helper stubs, and inline relocation slots,
 /// invalidate icache, and return the live `LoadedAot` handle.
 ///
 /// On any validation, range, binding, or mapping error, any allocated executable arena
-/// is released cleanly before returning the error.
+/// is released cleanly (without masking the original error) before returning the error.
 pub fn load_image(
     name: str,
     key: aot_format.AotKey,
     version: u32,
     img: aot_format.Image,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+) -> LoadedAot needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let empty_raw: [u8; 0] = []
+    load_image_impl(name, key, version, img, empty_raw, bindings, opts)?
+}
+
+priv fn load_image_impl(
+    name: str,
+    key: aot_format.AotKey,
+    version: u32,
+    img: aot_format.Image,
+    raw_code: [u8],
     bindings: StubBindings,
     opts: LoaderOptions,
 ) -> LoadedAot needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
@@ -574,11 +628,22 @@ pub fn load_image(
     } catch {
         e => fail .Format(e)
     }
-    if img.code.len() < img.code_words_len {
-        fail .MissingCodeWords
-    }
     let code = img.code.view_of()
-    let code_bytes = checked_mul_u64_err(code.len(), aot_format.CODE_WORD_BYTES)?
+    let use_raw = !raw_code.is_empty()
+    let word_count: u64 = if use_raw {
+        if (raw_code.len() & 3u64) != 0u64
+            || raw_code.len() / aot_format.CODE_WORD_BYTES < img.code_words_len
+        {
+            fail .MissingCodeWords
+        }
+        img.code_words_len
+    } else {
+        if code.len() < img.code_words_len {
+            fail .MissingCodeWords
+        }
+        code.len()
+    }
+    let code_bytes = checked_mul_u64_err(word_count, aot_format.CODE_WORD_BYTES)?
     let total_bytes = checked_add_u64_err(aot_format.AOT_STUBS_BYTES, code_bytes)?
     if total_bytes > std.u32.MAX.to_u64() {
         fail .Format(.Overflow)
@@ -610,7 +675,7 @@ pub fn load_image(
     let word_patches: Vec<PlannedWordWrite> = []
     for i in 0u64..img.links.len() {
         let l = img.links[i]
-        let orig = read_code_word(code, l.site_off)?
+        let orig = read_code_word(code, raw_code, use_raw, word_count, l.site_off)?
         let is_nop = orig == aot_format.ARM64_NOP
         let is_b = (orig & ARM64_B_MASK) == ARM64_B_OP
         let is_bl = (orig & ARM64_B_MASK) == ARM64_BL_OP
@@ -620,6 +685,16 @@ pub fn load_image(
         let site64 = l.site_off.to_u64()
         if (try idx_map.get(l.target)) is .Ok(dst_idx) {
             let dst = img.blocks[dst_idx]
+            if !opts.skip_hook_vas.is_empty()
+                && aot_format.range_hits_sorted_va(opts.skip_hook_vas.view_of(), dst.ip, dst.guest)
+            {
+                if !is_nop {
+                    let fb_word = encode_branch_checked(site64, l.fallback_off.to_u64(), is_bl)?
+                    word_patches.push(PlannedWordWrite { off: l.site_off, word: fb_word })
+                }
+                stats.links_unresolved += 1u64
+                continue
+            }
             let dst_main_bytes = checked_mul_u64_err(dst.main.to_u64(), aot_format.CODE_WORD_BYTES)?
             if opts.chain_entry_offset.to_u64() >= dst_main_bytes {
                 fail .InvalidLinkTarget {
@@ -633,7 +708,7 @@ pub fn load_image(
                 .Ok(patched) => {
                     word_patches.push(PlannedWordWrite { off: l.site_off, word: patched })
                     if l.cond_off != aot_format.NO_COND_OFF {
-                        let cond_word = read_code_word(code, l.cond_off)?
+                        let cond_word = read_code_word(code, raw_code, use_raw, word_count, l.cond_off)?
                         if !is_cond_branch_word(cond_word) {
                             fail .InvalidLinkInstruction { site_off: l.cond_off, word: cond_word }
                         }
@@ -761,28 +836,63 @@ pub fn load_image(
             bank_offs.push(bo)
         }
 
+        // Pre-allocate bulk copy staging buffers before opening the W^X write window.
+        let copy_chunk_words: u64 = if use_raw {
+            0u64
+        } else {
+            std.num.min(word_count, CODE_COPY_CHUNK_WORDS)
+        }
+        let copy_buf: Vec<u8> = if copy_chunk_words > 0u64 {
+            Vec.filled(copy_chunk_words * aot_format.CODE_WORD_BYTES, 0u8)
+        } else {
+            []
+        }
+        let stub_trap_buf = build_stub_trap_page()
+
         // Populate the entire region inside one scoped W^X write window (`defer` restores RX +
         // invalidates icache + issues `dsb_isb()` even on error).
         x86_exec.with_writable(region_base, total_bytes) { =>
-            // 1. Copy translated ARM64 code words (word 0 at `region_base + AOT_STUBS_BYTES`).
+            // 1. Bulk-copy translated ARM64 code (word 0 at `region_base + AOT_STUBS_BYTES`).
             let code_base = region_base + aot_format.AOT_STUBS_BYTES
-            for i in 0u64..code.len() {
-                try {
-                    port_guest_mem.wr_u32(code_base + i * 4u64, code[i])?
-                } catch {
-                    e => fail .Mem(e)
-                }
-            }
-            // 2. Fill every bank's `AOT_STUBS_BYTES` table with trap words, then write bound stubs.
-            let stub_words_n = aot_format.AOT_STUBS_BYTES / aot_format.CODE_WORD_BYTES
-            for bi in 0u64..bank_offs.len() {
-                let bank_base = region_base + bank_offs[bi].to_u64()
-                for wi in 0u64..stub_words_n {
+            if code_bytes > 0u64 {
+                if use_raw {
                     try {
-                        port_guest_mem.wr_u32(bank_base + wi * 4u64, ARM64_BRK_UNBOUND)?
+                        port_guest_mem.write_from(code_base, raw_code[0u64..code_bytes])?
                     } catch {
                         e => fail .Mem(e)
                     }
+                } else {
+                    let off_w: u64 = 0u64
+                    while off_w < word_count {
+                        let chunk_n = std.num.min(word_count - off_w, copy_chunk_words)
+                        let chunk_bytes = chunk_n * aot_format.CODE_WORD_BYTES
+                        let dst = copy_buf.slice_mut(0u64, chunk_bytes)
+                        for j in 0u64..chunk_n {
+                            std.bytes.store_u32_le_slice(
+                                mut dst,
+                                j * aot_format.CODE_WORD_BYTES,
+                                code[off_w + j],
+                            )
+                        }
+                        try {
+                            port_guest_mem.write_from(
+                                code_base + off_w * aot_format.CODE_WORD_BYTES,
+                                copy_buf.view_of()[0u64..chunk_bytes],
+                            )?
+                        } catch {
+                            e => fail .Mem(e)
+                        }
+                        off_w += chunk_n
+                    }
+                }
+            }
+            // 2. Fill every bank's `AOT_STUBS_BYTES` table with trap words, then write bound stubs.
+            for bi in 0u64..bank_offs.len() {
+                let bank_base = region_base + bank_offs[bi].to_u64()
+                try {
+                    port_guest_mem.write_from(bank_base, stub_trap_buf.view_of())?
+                } catch {
+                    e => fail .Mem(e)
                 }
             }
             for i in 0u64..stub_writes.len() {
@@ -814,12 +924,8 @@ pub fn load_image(
         }?
     }
     if populated is .Err(err) {
-        try {
-            arena.destroy()?
-        } catch {
-            destroy_err => fail .Exec(destroy_err)
-        }
-        fail err
+        let destroy_res = try arena.destroy()
+        fail preserve_populate_err(move err, destroy_res)
     }
 
     let loaded_blocks: Vec<LoadedBlock> = Vec.with_capacity(block_count)
@@ -832,13 +938,18 @@ pub fn load_image(
         } else {
             host_addr
         }
+        let insns = if b.insn_count != 0u16 {
+            b.insn_count.to_u32()
+        } else {
+            parse_chain_budget_insns(code, raw_code, use_raw, word_count, b, opts.chain_entry_offset)
+        }
         loaded_blocks.push(LoadedBlock {
             guest_rip: b.ip
             host_addr
             chain_addr
             host_bytes: b.words * 4u32
             guest_bytes: b.guest
-            insn_count: parse_chain_budget_insns(code, b, opts.chain_entry_offset)
+            insn_count: insns
             host_entry: b.host_entry
         })
     }
@@ -867,18 +978,50 @@ pub fn load_decoded(
     load_image(decoded.name, decoded.key, decoded.version, decoded.image, bindings, opts)?
 }
 
-/// Decode raw `.aot` bytes (v5–v9) and load into a strictly W^X arena.
+/// Load a `aot_format.DecodedImage` under strict W^X, streaming the raw `.aot` code bytes
+/// directly from `raw[decoded.code_byte_off..]` when `decoded.image.code` was omitted by
+/// `aot_format.decode_for_runtime` (or `release_code_heap`).
+pub fn load_decoded_with_raw(
+    decoded: aot_format.DecodedImage,
+    raw: [u8],
+    bindings: StubBindings,
+    opts: LoaderOptions,
+) -> LoadedAot needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if decoded.image.code.len() >= decoded.image.code_words_len {
+        let empty_raw: [u8; 0] = []
+        return load_image_impl(decoded.name, decoded.key, decoded.version, decoded.image, empty_raw, bindings, opts)?
+    }
+    let need_bytes = checked_mul_u64_err(decoded.image.code_words_len, aot_format.CODE_WORD_BYTES)?
+    if decoded.code_byte_off > raw.len() || need_bytes > raw.len() - decoded.code_byte_off {
+        fail .MissingCodeWords
+    }
+    let raw_code = raw[decoded.code_byte_off..(decoded.code_byte_off + need_bytes)]
+    load_image_impl(decoded.name, decoded.key, decoded.version, decoded.image, raw_code, bindings, opts)?
+}
+
+/// Load a `RuntimeAot` returned by `AotStore.load_for_runtime` under strict W^X without
+/// duplicating clean machine code into a `Vec<u32>`.
+pub fn load_runtime(
+    rt: RuntimeAot,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+) -> LoadedAot needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    load_decoded_with_raw(rt.decoded, rt.raw.view_of(), bindings, opts)?
+}
+
+/// Decode raw `.aot` bytes (v5–v9) via `aot_format.decode_for_runtime` and load into a
+/// strictly W^X arena without copying clean machine code into an intermediate `Vec<u32>`.
 pub fn load_bytes(
     bytes: [u8],
     bindings: StubBindings,
     opts: LoaderOptions,
 ) -> LoadedAot needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
     let decoded = try {
-        aot_format.decode(bytes)?
+        aot_format.decode_for_runtime(bytes, false)?
     } catch {
         e => fail .Format(e)
     }
-    load_decoded(decoded, bindings, opts)?
+    load_decoded_with_raw(decoded, bytes, bindings, opts)?
 }
 
 /// Look up the host public entry address for `guest_rip`, or `.None` if absent/destroyed.

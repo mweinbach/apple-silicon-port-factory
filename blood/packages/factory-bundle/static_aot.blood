@@ -1,6 +1,8 @@
 /// Pure relocatable ARM64 Mach-O object (`.aot.o`) emitter and static AOT inventory checks.
 ///
-/// Mirrors the `StaticAotModuleDesc` v6 ABI of `crates/x86-runtime/src/emu/static_macho.rs`
+/// Mirrors the `StaticAotModuleDesc` v7 ABI (extending Rust's v6 layout in
+/// `crates/x86-runtime/src/emu/static_macho.rs` with trailing `codegen_hash_lo`/`codegen_hash_hi`
+/// at offsets `120..136` while keeping all v6 offsets `0..119` identical)
 /// (`MH_OBJECT`, `LC_SEGMENT_64`, `LC_BUILD_VERSION`, `LC_SYMTAB`, `LC_DYSYMTAB`, `nlist_64`,
 /// string table, and ARM64 relocations including `ARM64_RELOC_BRANCH26`, `PAGE21`,
 /// `PAGEOFF12`, `GOT_LOAD_PAGE21`, `GOT_LOAD_PAGEOFF12`, and `UNSIGNED`) together with
@@ -22,15 +24,39 @@ namespace factory_bundle
 // --- Static AOT runtime descriptor ABI (`exec_mem.rs`) ---
 
 pub const STATIC_AOT_DESC_MAGIC: u32 = 0x5341_4F54u32
-pub const STATIC_AOT_DESC_VERSION: u32 = 6u32
-pub const STATIC_AOT_DESC_BYTES: u64 = 120
+/// Previous static AOT descriptor version (120 bytes, without `codegen_hash_lo`/`hi`).
+/// Rejected on read with a version mismatch error.
+pub const STATIC_AOT_DESC_VERSION_V6: u32 = 6u32
+/// Current static AOT descriptor version (136 bytes; appends `codegen_hash_lo`/`hi` at `120..136`).
+pub const STATIC_AOT_DESC_VERSION: u32 = 7u32
+pub const STATIC_AOT_DESC_BYTES: u64 = 136
+pub const STATIC_AOT_DESC_SIZE: u64 = 136
+pub const OFF_CODEGEN_HASH_LO: u64 = 120
+pub const OFF_CODEGEN_HASH_HI: u64 = 128
+
+/// Byte stride of each sorted block entry in the `(__TEXT, __const)` entries table (`rva`,
+/// `code_offset`, `flags` — unchanged from v6).
+pub const STATIC_AOT_ENTRY_BYTES: u64 = 12
+/// Default byte offset added to a target block's `code_off` when resolving intra-module
+/// direct-branch links (`x86_jit` chained-entry ABI at word 4 = byte 16).
+pub const DEFAULT_CHAIN_ENTRY_OFFSET: u32 = 16u32
+
 pub const STATIC_AOT_MOD_HAS_RAS: u32 = 1u32 << 0
 pub const STATIC_AOT_MOD_HAS_XMM_PIN: u32 = 1u32 << 1
 pub const STATIC_AOT_MOD_HAS_AOT_PROBE: u32 = 1u32 << 2
 pub const STATIC_AOT_MOD_HAS_ROUTE_CHECKS: u32 = 1u32 << 3
 pub const STATIC_AOT_MOD_HAS_LSE2_RELOCS: u32 = 1u32 << 4
+/// Every emitted non-host-callable entry encodes a non-zero guest instruction count in
+/// `StaticAotEntry.flags` bits `16..=31` (callers may skip faulting in `__TEXT` to decode it).
+pub const STATIC_AOT_MOD_HAS_ENTRY_INSNS: u32 = 1u32 << 5
 pub const STATIC_AOT_LSE2_TAIL_MAGIC: u32 = 0x4C53_4532u32
 pub const STATIC_AOT_FLAG_HOST_CALLABLE: u32 = 1u32 << 0
+/// Packed guest byte length inside `StaticAotEntry.flags` bits `4..=15` (`0` = absent or `> 4095`).
+pub const STATIC_AOT_ENTRY_GUEST_BYTES_SHIFT: u32 = 4u32
+pub const STATIC_AOT_ENTRY_GUEST_BYTES_MASK: u32 = 0xFFFu32
+/// Packed guest instruction count inside `StaticAotEntry.flags` bits `16..=31` (`0` = absent or `> 65535`).
+pub const STATIC_AOT_ENTRY_INSNS_SHIFT: u32 = 16u32
+pub const STATIC_AOT_ENTRY_INSNS_MASK: u32 = 0xFFFFu32
 
 /// `Info.plist` key recording the count of statically linked AOT modules.
 pub const STATIC_AOT_PLIST_KEY: str = "PortStaticAOTModules"
@@ -64,6 +90,9 @@ pub struct StaticAotEmitOptions {
     pub minos: u32 = 0u32
     /// When `.Some(h)`, requires `key.codegen_hash == h`.
     pub expected_codegen_hash: Option<u64> = .None
+    /// Optional high 64 bits of a 128-bit `codegen_hash` stored at `OFF_CODEGEN_HASH_HI`
+    /// (`OFF_CODEGEN_HASH_LO` always records `key.codegen_hash`; defaults to `0`).
+    pub codegen_hash_hi: u64 = 0u64
     /// Optional pre-assembled stub-bank words (each bank up to `AOT_STUBS_BYTES / 4` words).
     pub stub_banks_code: Vec<Vec<u32>> = []
     /// Region byte offsets of `adrp x16; ldr x16` veneers to `_port_static_aot_host_xfer`.
@@ -71,8 +100,112 @@ pub struct StaticAotEmitOptions {
     /// Optional region byte offsets of `bl 0` sites to `_port_static_aot_host_xfer` (`BRANCH26`).
     pub host_xfer_branches: Vec<u32> = []
     /// Byte offset added to a target block's `code_off` when resolving intra-module
-    /// direct-branch links (`0` for raw/legacy entry, `16` for `x86_jit` chained entry).
-    pub chain_entry_offset: u32 = 0u32
+    /// direct-branch links (`DEFAULT_CHAIN_ENTRY_OFFSET = 16` for `x86_jit` chained entry;
+    /// pass `0` explicitly for raw/synthetic blocks).
+    pub chain_entry_offset: u32 = DEFAULT_CHAIN_ENTRY_OFFSET
+    /// Ascending-sorted guest hook VAs; an intra-module direct branch targeting block `t`
+    /// is left pointing at its fallback exit stub if any VA lies in `[t.ip, t.ip + t.guest)`.
+    pub skip_hook_vas: Vec<u64> = []
+}
+
+/// Decoded `StaticAotModuleDesc` v7 descriptor (136 bytes).
+@derive(Eq)
+pub struct StaticAotDescHeader {
+    pub magic: u32
+    pub version: u32
+    pub knobs: u64
+    pub image_base: u64
+    pub image_size: u64
+    pub image_hash: [u64; 2]
+    pub code_base: u64
+    pub code_len: u32
+    pub enter_off: u32
+    pub lookup_rip_off: u32
+    pub flags: u32
+    pub emitted_blocks: u32
+    pub route_count: u32
+    pub entries_ptr: u64
+    pub module_name_ptr: u64
+    pub got_slots_ptr: u64
+    pub got_entries_ptr: u64
+    pub got_count: u32
+    pub lse2_tail_off: u32
+    pub codegen_hash_lo: u64
+    pub codegen_hash_hi: u64
+}
+
+/// Extract the packed guest instruction count (`0` if absent/unknown) from a `StaticAotEntry.flags` word.
+pub fn decode_static_aot_entry_insns(flags: u32) -> u32 {
+    (flags >> STATIC_AOT_ENTRY_INSNS_SHIFT) & STATIC_AOT_ENTRY_INSNS_MASK
+}
+
+/// Extract the packed guest byte length (`0` if absent/unknown) from a `StaticAotEntry.flags` word.
+pub fn decode_static_aot_entry_guest_bytes(flags: u32) -> u32 {
+    (flags >> STATIC_AOT_ENTRY_GUEST_BYTES_SHIFT) & STATIC_AOT_ENTRY_GUEST_BYTES_MASK
+}
+
+priv fn read_desc_u32(bytes: [u8], off: u64) -> u32 fails { BundleError } {
+    try {
+        port_bytes.read_u32_le(bytes, off)?
+    } catch {
+        _ => fail BundleError.InvalidAot { message: "truncated StaticAotModuleDesc at offset $off" }
+    }
+}
+
+priv fn read_desc_u64(bytes: [u8], off: u64) -> u64 fails { BundleError } {
+    try {
+        port_bytes.read_u64_le(bytes, off)?
+    } catch {
+        _ => fail BundleError.InvalidAot { message: "truncated StaticAotModuleDesc at offset $off" }
+    }
+}
+
+/// Parse and validate a serialized `StaticAotModuleDesc` v7 (136 bytes).
+/// Rejects older versions (including v6) and unknown versions with a version mismatch error.
+pub fn read_static_aot_desc(bytes: [u8]) -> StaticAotDescHeader fails { BundleError } {
+    if bytes.len() < 8 {
+        fail BundleError.InvalidAot { message: "StaticAotModuleDesc shorter than 8-byte header" }
+    }
+    let magic = read_desc_u32(bytes, 0)?
+    if magic != STATIC_AOT_DESC_MAGIC {
+        fail BundleError.InvalidAot { message: "invalid StaticAotModuleDesc magic $magic" }
+    }
+    let version = read_desc_u32(bytes, 4)?
+    if version != STATIC_AOT_DESC_VERSION {
+        fail BundleError.InvalidAot {
+            message: "StaticAotModuleDesc version mismatch (expected $STATIC_AOT_DESC_VERSION, got $version)"
+        }
+    }
+    if bytes.len() < STATIC_AOT_DESC_SIZE {
+        fail BundleError.InvalidAot {
+            message: "StaticAotModuleDesc v$STATIC_AOT_DESC_VERSION truncated (${bytes.len()} < $STATIC_AOT_DESC_SIZE bytes)"
+        }
+    }
+    let h0 = read_desc_u64(bytes, 32)?
+    let h1 = read_desc_u64(bytes, 40)?
+    StaticAotDescHeader {
+        magic
+        version
+        knobs: read_desc_u64(bytes, 8)?
+        image_base: read_desc_u64(bytes, 16)?
+        image_size: read_desc_u64(bytes, 24)?
+        image_hash: [h0, h1]
+        code_base: read_desc_u64(bytes, 48)?
+        code_len: read_desc_u32(bytes, 56)?
+        enter_off: read_desc_u32(bytes, 60)?
+        lookup_rip_off: read_desc_u32(bytes, 64)?
+        flags: read_desc_u32(bytes, 68)?
+        emitted_blocks: read_desc_u32(bytes, 72)?
+        route_count: read_desc_u32(bytes, 76)?
+        entries_ptr: read_desc_u64(bytes, 80)?
+        module_name_ptr: read_desc_u64(bytes, 88)?
+        got_slots_ptr: read_desc_u64(bytes, 96)?
+        got_entries_ptr: read_desc_u64(bytes, 104)?
+        got_count: read_desc_u32(bytes, 112)?
+        lse2_tail_off: read_desc_u32(bytes, 116)?
+        codegen_hash_lo: read_desc_u64(bytes, OFF_CODEGEN_HASH_LO)?
+        codegen_hash_hi: read_desc_u64(bytes, OFF_CODEGEN_HASH_HI)?
+    }
 }
 
 /// Summary returned after emitting a relocatable ARM64 `.aot.o` Mach-O object.
@@ -324,7 +457,8 @@ pub fn emit_static_aot_object(
     // 2. Collect blocks eligible for read-only signed __TEXT (skipping legacy literal-pool relocs).
     let total_blocks = img.blocks.len()
     let skipped_reloc_blocks: u64 = 0
-    let live_targets: Map<u64, u32> = Map.new()
+    // Maps target guest IP -> `(target_code_off, guest_bytes)` for non-host-callable blocks.
+    let live_targets: Map<u64, (u32, u32)> = Map.new()
     let entries: Vec<StaticAotEntry> = Vec.with_capacity(total_blocks)
     let got_map: Map<GotKey, u64> = Map.new()
     let got_entries: Vec<GotKey> = []
@@ -378,6 +512,12 @@ pub fn emit_static_aot_object(
             got_reloc_sites.push((r.slot_off, gi))
         }
         let entry_flags: u32 = if b.host_entry { STATIC_AOT_FLAG_HOST_CALLABLE } else { 0u32 }
+        if b.guest > 0u32 && b.guest <= STATIC_AOT_ENTRY_GUEST_BYTES_MASK {
+            entry_flags |= b.guest << STATIC_AOT_ENTRY_GUEST_BYTES_SHIFT
+        }
+        if b.insn_count > 0u16 {
+            entry_flags |= b.insn_count.to_u32() << STATIC_AOT_ENTRY_INSNS_SHIFT
+        }
         entries.push(StaticAotEntry { rva: rva_u64.to_u32(), code_offset: b.code_off, flags: entry_flags })
         if !b.host_entry {
             let main_bytes = std.u32.saturating_mul(b.main, 4u32)
@@ -386,7 +526,7 @@ pub fn emit_static_aot_object(
             } else {
                 b.code_off
             }
-            live_targets.insert(b.ip, target_off)
+            live_targets.insert(b.ip, (target_off, b.guest))
         }
     }
 
@@ -464,7 +604,12 @@ pub fn emit_static_aot_object(
 
         let links = try { img.links_of(b)? } catch { e => fail map_aot_err(e) }
         for l in links {
-            let .Some(target_off) = live_targets.lookup(l.target) else { continue }
+            let .Some((target_off, target_guest)) = live_targets.lookup(l.target) else { continue }
+            if !opts.skip_hook_vas.is_empty()
+                && aot_format.range_hits_sorted_va(opts.skip_hook_vas.view_of(), l.target, target_guest)
+            {
+                continue
+            }
             let delta = target_off.to_u64().to_i64() - l.site_off.to_u64().to_i64()
             let limit = 128i64 << 20
             if delta < -limit || delta >= limit { continue }
@@ -547,7 +692,8 @@ pub fn emit_static_aot_object(
         0
     }
 
-    let lse2_clone = (opts.platform is .MacOs) && ((key.knobs >> 33) & 1) != 0
+    let lse2_clone = (opts.platform is .MacOs)
+        && aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_LSE2_TRAP)
     let lse2_tail_off: u32 = if lse2_clone {
         if !has_got {
             sec3.resize(aligned_after_name, 0u8)
@@ -610,24 +756,45 @@ pub fn emit_static_aot_object(
         0u32
     }
 
-    // 6. Section 4: `(__DATA, __const)` — 120-byte `StaticAotModuleDesc`.
-    let enter_off = std.u32.saturating_mul(img.stubs.offsets[0], 4u32)
-    let lookup_rip_off = std.u32.saturating_mul(img.stubs.offsets[2], 4u32)
+    // 6. Section 4: `(__DATA, __const)` — 136-byte `StaticAotModuleDesc` v7.
+    let enter_off = std.u32.saturating_mul(img.stubs.offsets[aot_format.STUB_ENTER], 4u32)
+    let lookup_rip_off = std.u32.saturating_mul(img.stubs.offsets[aot_format.STUB_LOOKUP_RIP], 4u32)
     let mod_flags = STATIC_AOT_MOD_HAS_ROUTE_CHECKS
-    if (key.knobs & 1) != 0 && img.stubs.offsets[6] != aot_format.STUB_ABSENT {
+    if aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_RAS)
+        && img.stubs.offsets[aot_format.STUB_RAS_MISS] != aot_format.STUB_ABSENT
+    {
         mod_flags |= STATIC_AOT_MOD_HAS_RAS
     }
-    if ((key.knobs >> 30) & 1) != 0 {
+    if aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_XMM_PIN) {
         mod_flags |= STATIC_AOT_MOD_HAS_XMM_PIN
     }
-    if ((key.knobs >> 27) & 1) != 0 {
+    if aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_AOT_PROBE) {
         mod_flags |= STATIC_AOT_MOD_HAS_AOT_PROBE
     }
     if lse2_clone {
         mod_flags |= STATIC_AOT_MOD_HAS_LSE2_RELOCS
     }
+    let has_guest_entry = for e in entries {
+        if (e.flags & STATIC_AOT_FLAG_HOST_CALLABLE) == 0u32 {
+            break true
+        }
+    } else {
+        false
+    }
+    let all_have_insns = for e in entries {
+        if (e.flags & STATIC_AOT_FLAG_HOST_CALLABLE) == 0u32
+            && decode_static_aot_entry_insns(e.flags) == 0u32
+        {
+            break false
+        }
+    } else {
+        true
+    }
+    if has_guest_entry && all_have_insns {
+        mod_flags |= STATIC_AOT_MOD_HAS_ENTRY_INSNS
+    }
 
-    let sec4 = std.bytes.Bytes.with_capacity(STATIC_AOT_DESC_BYTES)
+    let sec4 = std.bytes.Bytes.with_capacity(STATIC_AOT_DESC_SIZE)
     port_bytes.append_u32_le(mut sec4, STATIC_AOT_DESC_MAGIC) // 0
     port_bytes.append_u32_le(mut sec4, STATIC_AOT_DESC_VERSION) // 4
     port_bytes.append_u64_le(mut sec4, key.knobs) // 8
@@ -648,6 +815,8 @@ pub fn emit_static_aot_object(
     port_bytes.append_u64_le(mut sec4, 0u64) // 104: got_entries (relocated if has_got)
     port_bytes.append_u32_le(mut sec4, push_u32_checked(got_entries.len(), "got_count")?) // 112
     port_bytes.append_u32_le(mut sec4, lse2_tail_off) // 116
+    port_bytes.append_u64_le(mut sec4, key.codegen_hash) // 120: OFF_CODEGEN_HASH_LO
+    port_bytes.append_u64_le(mut sec4, opts.codegen_hash_hi) // 128: OFF_CODEGEN_HASH_HI
 
     // 7. Compute virtual layout and file offsets.
     let nsects: u64 = if has_got { 6 } else { 5 }

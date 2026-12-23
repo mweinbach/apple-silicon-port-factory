@@ -6,6 +6,20 @@
 /// in unit tests.
 namespace x86_aot_cache
 
+/// Maximum leading bytes read by header-only `AotStore.peek` (covers the 68-byte fixed
+/// `.aot` prefix plus module names up to 444 bytes; `MAX_MODULE_NAME_BYTES` is 128).
+pub const PEEK_HEADER_BYTES: u64 = 512u64
+
+priv const ATOMIC_WRITE_MAX_ATTEMPTS: u64 = 64u64
+
+/// Runtime `.aot` bundle returned by `AotStore.load_for_runtime`, pairing the raw
+/// on-disk bytes with a `decode_for_runtime` header/table view so clean images avoid
+/// duplicating machine code into `decoded.image.code`.
+pub struct RuntimeAot {
+    pub decoded: aot_format.DecodedImage
+    pub raw: Vec<u8>
+}
+
 priv fn has_control_or_nul(s: str) -> bool {
     let raw: [u8] = s
     for i in 0u64..raw.len() {
@@ -161,6 +175,131 @@ priv fn read_regular_nofollow(
     vec
 }
 
+priv fn read_prefix_regular_nofollow(
+    path: str,
+    max_prefix_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { AotCacheError } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        e => fail map_io(path, "lstat", e)
+    }
+    if st.kind == .Symlink {
+        fail .SymlinkRejected { path: path.clone() }
+    }
+    if st.kind != .File {
+        fail .NotRegularFile { path: path.clone() }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        e => {
+            if (try std.sys.Fs.lstat(path)) is .Ok(st2) && st2.kind == .Symlink {
+                fail .SymlinkRejected { path: path.clone() }
+            }
+            fail map_io(path, "open", e)
+        }
+    }
+    let read_res: Result<Vec<u8>, AotCacheError> = try {
+        let fst = try {
+            std.sys.Fs.stat_fd(fd)?
+        } catch {
+            e => fail map_io(path, "fstat", e)
+        }
+        if fst.kind == .Symlink {
+            fail .SymlinkRejected { path: path.clone() }
+        }
+        if fst.kind != .File {
+            fail .NotRegularFile { path: path.clone() }
+        }
+        let want = std.num.min(fst.len, max_prefix_bytes)
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let off: u64 = 0u64
+        while off < want {
+            let n = try {
+                std.sys.Fs.read_at(fd, off, want - off, mut buf)?
+            } catch {
+                e => fail map_io(path, "read", e)
+            }
+            if n == 0u64 {
+                break
+            }
+            off += n
+        }
+        std.bytes.Bytes.into_vec(move buf)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    read_res?
+}
+
+priv fn peek_regular_path(path: str) -> aot_format.HeaderPeek needs { std.sys.Fs } fails { AotCacheError } {
+    let prefix = read_prefix_regular_nofollow(path, PEEK_HEADER_BYTES)?
+    try {
+        aot_format.peek_header(prefix.view_of())?
+    } catch {
+        e => fail .Format(e)
+    }
+}
+
+priv fn remove_tmp_on_error(tmp_path: str) needs { std.sys.Fs } {
+    // Best-effort unlink while already returning a primary write/close/rename error.
+    let res = try std.sys.Fs.remove(tmp_path)
+    if res.is_err() {
+        return
+    }
+}
+
+priv fn write_atomic_unique(
+    dest: str,
+    leaf: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { AotCacheError } {
+    // `std.sys.Fs.temp_seed` supplies `(getpid, monotonic/time nonce)` on `SystemFs`
+    // and deterministic `(0, 0)` on virtual layers without widening `needs`.
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    for attempt in 0u64..ATOMIC_WRITE_MAX_ATTEMPTS {
+        let nonce = std.u64.wrapping_add(seed, attempt)
+        let tmp_path = "$dest.tmp-$pid-$nonce"
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            std.sys.Fs.open(tmp_path, .CreateNew)?
+        }
+        match move opened {
+            .Err(e) => {
+                if e.kind is .Exists {
+                    continue
+                }
+                fail map_io(dest, "atomic write", e)
+            }
+            .Ok(fd) => {
+                let write_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                }
+                let close_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.close(move fd)?
+                }
+                if write_res is .Err(we) {
+                    remove_tmp_on_error(tmp_path)
+                    fail map_io(dest, "atomic write", we)
+                }
+                if close_res is .Err(ce) {
+                    remove_tmp_on_error(tmp_path)
+                    fail map_io(dest, "atomic write", ce)
+                }
+                try {
+                    std.sys.Fs.rename(tmp_path, dest)?
+                } catch {
+                    re => {
+                        remove_tmp_on_error(tmp_path)
+                        fail map_io(dest, "atomic write", re)
+                    }
+                }
+                return
+            }
+        }
+    }
+    fail .Io { path: dest.clone(), kind: .Exists, action: "atomic write" }
+}
+
 /// Validate that a decoded `.aot` image matches the expected module `name` and `key`
 /// (including `image_hash`, `image_base`, `image_size`, `codegen_hash`, and `knobs`)
 /// and falls within supported versions `5..=9`.
@@ -201,7 +340,7 @@ pub struct AotStore {
     pub max_file_bytes: u64
 }
 
-/// Construct an `AotStore` at `dir` with `DEFAULT_MAX_AOT_BYTES` (`256 MiB`).
+/// Construct an `AotStore` at `dir` with `DEFAULT_MAX_AOT_BYTES` (`2048 MiB`).
 pub fn AotStore.new(dir: str) -> AotStore fails { AotCacheError } {
     AotStore.with_limit(dir, DEFAULT_MAX_AOT_BYTES)?
 }
@@ -232,16 +371,18 @@ pub fn AotStore.path_for_key(store: AotStore, key: aot_format.AotKey) -> str {
     std.path.join(store.dir, key_cache_filename(key))
 }
 
-/// Atomically write pre-encoded `.aot` `bytes` to `store.path_for(name, key)` after
-/// rejecting symlinked store directories or symlinked/directory targets.
-/// Does not leave stray temp files on success or failure (`std.sys.Fs.write_atomic`).
+/// Atomically write pre-encoded `.aot` `bytes` to `store.path_for(name, key)` using an
+/// exclusive sibling temp file `<dest>.tmp-<pid>-<nonce>` (`OpenHow.CreateNew`), rejecting
+/// symlinked store directories or symlinked/directory targets, and unlinking the temp file
+/// on any write, close, or rename failure.
 pub fn AotStore.save_raw(
     store: AotStore,
     name: str,
     key: aot_format.AotKey,
     bytes: [u8],
 ) -> str needs { std.sys.Fs } fails { AotCacheError } {
-    let path = store.path_for(name, key)?
+    let leaf = cache_filename(name, key)?
+    let path = std.path.join(store.dir, leaf)
     if bytes.len() > store.max_file_bytes {
         fail .FileTooLarge { path: path.clone(), actual: bytes.len(), limit: store.max_file_bytes }
     }
@@ -267,11 +408,7 @@ pub fn AotStore.save_raw(
             }
         }
     }
-    try {
-        std.sys.Fs.write_atomic(path, bytes)?
-    } catch {
-        e => fail map_io(path, "atomic write", e)
-    }
+    write_atomic_unique(path, leaf, bytes)?
     path
 }
 
@@ -354,6 +491,40 @@ pub fn AotStore.try_load(
     }
 }
 
+/// Read and validate a `.aot` file via `aot_format.decode_for_runtime(raw, false)`,
+/// keeping the raw byte buffer so clean images (`FLAG_VERIFY_PENDING` clear) skip copying
+/// the entire machine-code section into `decoded.image.code`. Pass the result to `load_runtime`.
+pub fn AotStore.load_for_runtime(
+    store: AotStore,
+    name: str,
+    key: aot_format.AotKey,
+) -> RuntimeAot needs { std.sys.Fs } fails { AotCacheError } {
+    let path = store.path_for(name, key)?
+    check_dir_not_symlink(store.dir, true)?
+    let raw = read_regular_nofollow(path, store.max_file_bytes)?
+    let decoded = try {
+        aot_format.decode_for_runtime(raw.view_of(), false)?
+    } catch {
+        e => fail .Format(e)
+    }
+    validate_decoded_identity(decoded, name, key, path)?
+    RuntimeAot { decoded: move decoded, raw: move raw }
+}
+
+/// Like `load_for_runtime`, returning `.None` strictly on `AotCacheError.NotFound`.
+pub fn AotStore.try_load_for_runtime(
+    store: AotStore,
+    name: str,
+    key: aot_format.AotKey,
+) -> Option<RuntimeAot> needs { std.sys.Fs } fails { AotCacheError } {
+    try {
+        .Some(store.load_for_runtime(name, key)?)
+    } catch {
+        AotCacheError.NotFound { .. } => .None
+        e => fail e
+    }
+}
+
 /// Load a `.aot` file at an arbitrary validated `stem` (`<dir>/<stem>.aot`) without
 /// requiring a precomputed `AotKey` (still performs bounded nofollow read, symlink
 /// rejection, version `5..=9`, checksum, and full structural/reloc validation).
@@ -371,19 +542,17 @@ pub fn AotStore.load_stem(
     }
 }
 
-/// Peek the `.aot` header for `(name, key)` without allocating code tables (still performs
-/// a bounded nofollow read).
+/// Header-only peek of the `.aot` file for `(name, key)`. Reads at most
+/// `PEEK_HEADER_BYTES` (512 bytes) via `std.sys.Fs.open` (`ReadNonBlockNoFollow`) + `read_at`
+/// after verifying the entry is a regular non-symlink file, without reading or verifying the body.
 pub fn AotStore.peek(
     store: AotStore,
     name: str,
     key: aot_format.AotKey,
 ) -> aot_format.HeaderPeek needs { std.sys.Fs } fails { AotCacheError } {
-    let raw = store.read_raw(name, key)?
-    try {
-        aot_format.peek_header(raw.view_of())?
-    } catch {
-        e => fail .Format(e)
-    }
+    let path = store.path_for(name, key)?
+    check_dir_not_symlink(store.dir, true)?
+    peek_regular_path(path)?
 }
 
 /// Return `true` iff a regular non-symlink `.aot` file exists for `(name, key)`.
@@ -438,11 +607,14 @@ pub fn AotStore.remove(
 }
 
 /// Remove stale regular `.aot` files for module `name` (`<name>-<16hex>.aot`) other than
-/// `keep_key`. Skips symlinks, directories, and unrelated files. Returns evicted count.
-pub fn AotStore.evict_stale(
+/// `keep_key` whose header `image_hash` equals `image_hash`. Files belonging to a different
+/// binary sharing the same module filename (different `image_hash`), unreadable/corrupt
+/// headers, symlinks, directories, and unrelated files are preserved. Returns evicted count.
+pub fn AotStore.evict_stale_for_image(
     store: AotStore,
     name: str,
     keep_key: aot_format.AotKey,
+    image_hash: [u64; 2],
 ) -> u64 needs { std.sys.Fs } fails { AotCacheError } {
     let keep = cache_filename(name, keep_key)?
     let prefix = "$name-"
@@ -471,13 +643,28 @@ pub fn AotStore.evict_stale(
             continue
         }
         let full = std.path.join(store.dir, ename)
-        if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
-            if (try std.sys.Fs.remove(full)).is_ok() {
-                removed += 1u64
-            }
+        let .Ok(hdr) = try peek_regular_path(full) else {
+            continue
+        }
+        if hdr.key.image_hash[0] != image_hash[0] || hdr.key.image_hash[1] != image_hash[1] {
+            continue
+        }
+        if (try std.sys.Fs.remove(full)).is_ok() {
+            removed += 1u64
         }
     }
     removed
+}
+
+/// Remove stale regular `.aot` files for module `name` (`<name>-<16hex>.aot`) other than
+/// `keep_key` matching `keep_key.image_hash` (so another game's binary sharing `name` is
+/// never clobbered). Delegates to `evict_stale_for_image`. Returns evicted count.
+pub fn AotStore.evict_stale(
+    store: AotStore,
+    name: str,
+    keep_key: aot_format.AotKey,
+) -> u64 needs { std.sys.Fs } fails { AotCacheError } {
+    store.evict_stale_for_image(name, keep_key, keep_key.image_hash)?
 }
 
 priv fn is_lower_hex_slice(s: str, start: u64, len: u64) -> bool {

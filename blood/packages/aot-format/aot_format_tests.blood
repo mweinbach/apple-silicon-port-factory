@@ -932,3 +932,79 @@ test "layout order keeps natural edges breaks loops and exhausts five nodes" {
         assert after == before + added
     }
 }
+
+test "knob bit constants match rust layout and digest helpers preserve explicit bits" {
+    assert KNOB_BIT_RAS == 0
+    assert KNOB_BIT_TSO == 15
+    assert KNOB_BIT_STACK_TSO == 16
+    assert KNOB_BIT_AOT_PROBE == 27
+    assert KNOB_BIT_COMPACT_PLAIN == 28
+    assert KNOB_BIT_XMM_PIN == 30
+    assert KNOB_BIT_FAST_NAN == 31
+    assert KNOB_BIT_LAST_BITS == 32
+    assert KNOB_BIT_LSE2_TRAP == 33
+    assert KNOB_BIT_HAS_FRINTTS == 38
+    assert KNOB_DIGEST_SHIFT == 39
+    assert KNOB_DIGEST_MASK == (1u64 << 25) - 1
+    assert LSE2_KNOB_SHIFT == KNOB_DIGEST_SHIFT
+    assert LSE2_KNOB_MASK == KNOB_DIGEST_MASK
+    assert (KNOB_EXPLICIT_MASK & (KNOB_DIGEST_MASK << KNOB_DIGEST_SHIFT)) == 0
+    assert (KNOB_EXPLICIT_MASK | (KNOB_DIGEST_MASK << KNOB_DIGEST_SHIFT)) == std.u64.MAX
+
+    let low = (1u64 << KNOB_BIT_TSO) | (1u64 << KNOB_BIT_LAST_BITS)
+    let mixed = mix_knob_digest(low, 0xFFFF_FFFF_FFFF_FFFFu64)
+    assert (mixed & KNOB_EXPLICIT_MASK) == low
+    assert (mixed >> KNOB_DIGEST_SHIFT) == KNOB_DIGEST_MASK
+    assert knob_bit_set(mixed, KNOB_BIT_TSO)
+    assert knob_bit_set(mixed, KNOB_BIT_LAST_BITS)
+    assert !knob_bit_set(mixed, KNOB_BIT_RAS)
+    assert !knob_bit_set(mixed, KNOB_BIT_AOT_PROBE)
+    assert !knob_bit_set(mixed, KNOB_BIT_XMM_PIN)
+    assert !knob_bit_set(mixed, KNOB_BIT_LSE2_TRAP)
+    assert !knob_bit_set(mixed, 64)
+    // XOR composition cancels identical digest and matches mix_lse2_digest.
+    let d: u64 = 0x123_4567_89ABu64
+    assert mix_lse2_digest(mixed, d) == mix_knob_digest(mixed, d)
+    assert mix_knob_digest(mix_knob_digest(low, d), d) == low
+}
+
+test "range_hits_sorted_va checks half open interval without overflow" {
+    let empty: [u64; 0] = []
+    assert !range_hits_sorted_va(empty, 0x1000, 16u32)
+
+    let hooks: [u64; 4] = [0x0FFFu64, 0x1010u64, 0x2000u64, std.u64.MAX]
+    assert !range_hits_sorted_va(hooks, 0x1000, 16u32) // [0x1000, 0x1010)
+    assert range_hits_sorted_va(hooks, 0x1000, 17u32)  // includes 0x1010
+    assert range_hits_sorted_va(hooks, 0x1010, 1u32)
+    assert range_hits_sorted_va(hooks, 0x1010, 0u32)   // zero len treated as 1
+    assert !range_hits_sorted_va(hooks, 0x1011, 0u32)
+    assert range_hits_sorted_va(hooks, 0x1FF8, 0x20u32)
+    assert range_hits_sorted_va(hooks, std.u64.MAX - 2u64, 16u32)
+    assert !range_hits_sorted_va(hooks, std.u64.MAX - 2u64, 2u32)
+}
+
+test "block_ent insn_count round trips inside offset 24 flags word" {
+    let key = make_oracle_key()
+    let img = make_oracle_v9_image(key)
+    img.blocks[0].host_entry = false
+    img.blocks[0].insn_count = 0u16
+    let raw_zero = encode("m", key, img, 0u32)?
+    let dec_zero = decode(raw_zero.view_of())?
+    assert !dec_zero.image.blocks[0].host_entry
+    assert dec_zero.image.blocks[0].insn_count == 0u16
+
+    img.blocks[0].host_entry = true
+    img.blocks[0].insn_count = 0x1234u16
+    let raw_set = encode("m", key, img, 0u32)?
+    assert raw_set.len() == raw_zero.len()
+    let dec_set = decode(raw_set.view_of())?
+    assert dec_set.image.blocks[0].host_entry
+    assert dec_set.image.blocks[0].insn_count == 0x1234u16
+
+    img.blocks[0].host_entry = false
+    img.blocks[0].insn_count = 65535u16
+    let raw_max = encode("m", key, img, 0u32)?
+    let dec_max = decode(raw_max.view_of())?
+    assert !dec_max.image.blocks[0].host_entry
+    assert dec_max.image.blocks[0].insn_count == 65535u16
+}

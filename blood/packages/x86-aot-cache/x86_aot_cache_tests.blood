@@ -1173,3 +1173,406 @@ test "codegen hash distinguishes hw_fpcr and gs_teb" {
     assert h0 != h1 && h0 != h2 && h0 != h3 && h1 != h2 && h1 != h3 && h2 != h3
     assert encode_jit_knobs(base, .Base, false) != encode_jit_knobs(with_fpcr, .Base, false)
 }
+
+// ---------------------------------------------------------------------------
+// 5. Wave 1: knobs schema alignment, runner helpers, mapped PE, hooks,
+//    header-only peek, image-scoped eviction, unique atomic tmp, bulk load,
+//    error preservation, schedule fast skip, and BlockEnt.insn_count
+// ---------------------------------------------------------------------------
+
+priv layer PeekGuardFs(max_bytes: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    fn read_into(path: str, mut _into: std.bytes.Bytes) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    fn read_some(_fd: std.os.Fd, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at > max_bytes || len > max_bytes - at {
+            fail std.sys.IoError { kind: .Invalid, path: "" }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv layer FailWriteFs: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Other { code: 28 }, path: "" }
+    }
+    ..
+}
+
+@budget(max_heap_allocs: 0)
+priv fn schedule_no_edges_zero_alloc(
+    compiled: [x86_jit.CompiledBlock],
+    order: [(u64, u64)],
+) -> bool {
+    schedule_chunk_order(compiled, order, 0u64, order.len()).is_none()
+}
+
+test "knobs align with rust bits without collision plus runner helpers and mapped relocated pe" {
+    assert CACHE_SCHEMA_VERSION == 2u64
+    assert DEFAULT_MAX_AOT_CODE_BYTES == 1024u64 << 20
+    assert DEFAULT_MAX_AOT_BYTES == 2048u64 << 20
+    assert normalize_module_name("Kernel32.DLL") == "kernel32.dll"
+    assert normalize_module_name("my_mod-1.0.dll") == "my_mod-1.0.dll"
+
+    let tuned = runner_aot_jit_opts()
+    assert tuned.hw_fpcr && tuned.gs_teb
+
+    let base = x86_jit.JitOptions.default()
+    let k_base = encode_jit_knobs(base, .Base, false)
+    // Explicit bits follow Rust: TSO=15, FAST_NAN=31 (!exact_nan), LAST_BITS=32.
+    assert aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_TSO)
+    assert !aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_FAST_NAN)
+    assert aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_LAST_BITS)
+    // Must NEVER collide with RAS=0, AOT_PROBE=27, XMM_PIN=30, LSE2_TRAP=33.
+    assert !aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_RAS)
+    assert !aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_AOT_PROBE)
+    assert !aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_XMM_PIN)
+    assert !aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_LSE2_TRAP)
+
+    // Toggle exact_nan, track_last_bits, tso, hw_fpcr, gs_teb, emit_chain_slots, is_file_layout.
+    let no_tso = x86_jit.JitOptions.default()
+    no_tso.tso = false
+    let k_no_tso = encode_jit_knobs(no_tso, .Base, false)
+    assert !aot_format.knob_bit_set(k_no_tso, aot_format.KNOB_BIT_TSO)
+    assert k_no_tso != k_base
+
+    let fast_nan = x86_jit.JitOptions.default()
+    fast_nan.exact_nan = false
+    let k_fast_nan = encode_jit_knobs(fast_nan, .Base, false)
+    assert aot_format.knob_bit_set(k_fast_nan, aot_format.KNOB_BIT_FAST_NAN)
+
+    let no_lb = x86_jit.JitOptions.default()
+    no_lb.track_last_bits = false
+    let k_no_lb = encode_jit_knobs(no_lb, .Base, false)
+    assert !aot_format.knob_bit_set(k_no_lb, aot_format.KNOB_BIT_LAST_BITS)
+
+    // Blood-only flags only touch digest bits 39..=63 (never bits 0..=38).
+    let k_tuned = encode_jit_knobs(tuned, .Base, false)
+    assert (k_tuned & aot_format.KNOB_EXPLICIT_MASK) == (k_base & aot_format.KNOB_EXPLICIT_MASK)
+    assert k_tuned != k_base
+    let k_file = encode_jit_knobs(base, .Regions, true)
+    assert (k_file & aot_format.KNOB_EXPLICIT_MASK) == (k_base & aot_format.KNOB_EXPLICIT_MASK)
+    assert k_file != k_base
+
+    // PE header metadata hash and LSE2 digest must stay strictly in bits 39..=63.
+    let code: [u8; 4] = [0x48u8, 0x31u8, 0xC0u8, 0xC3u8]
+    let mapped_a = build_synthetic_mapped_pe(0x1_8000_0000u64, 0x1000u32, code, 0u32, 0u32, 0u32)?
+    let mapped_b = build_synthetic_mapped_pe(0x1_8000_0000u64, 0x1020u32, code, 0u32, 0u32, 0u32)?
+    let pe_a = pe_image.Pe.parse_mapped(mapped_a.view_of())?
+    let pe_b = pe_image.Pe.parse_mapped(mapped_b.view_of())?
+    assert pe_meta_hash(pe_a.headers) != pe_meta_hash(pe_b.headers)
+    let kp_a = encode_pe_knobs(tuned, .Base, false, pe_a.headers, .None)
+    let kp_b = encode_pe_knobs(tuned, .Base, false, pe_b.headers, .Some(0x1234_5678u64))
+    assert (kp_a & aot_format.KNOB_EXPLICIT_MASK) == (k_tuned & aot_format.KNOB_EXPLICIT_MASK)
+    assert (kp_b & aot_format.KNOB_EXPLICIT_MASK) == (k_tuned & aot_format.KNOB_EXPLICIT_MASK)
+    assert kp_a != kp_b
+
+    // Relocated `.Mapped` PE key matches `aot_format.matches_static_image` and tracks relocated bytes.
+    let reloc_base: u64 = 0x2_4000_0000u64
+    let km1 = module_key_for_mapped_pe(mapped_a.view_of(), reloc_base, tuned, .Base, 0u64, .None)?
+    assert km1.image_base == reloc_base
+    assert aot_format.matches_static_image(mapped_a.view_of(), km1.image_hash)
+    assert km1.image_hash == aot_format.image_hash_pe(mapped_a.view_of(), .Base)
+    let popts = PrewarmOptions.default()
+    popts.jit = tuned
+    let no_roots: [u64; 0] = []
+    let pres = prewarm_pe_bytes("reloc.dll", mapped_a.view_of(), .Mapped, .Some(reloc_base), no_roots, popts)?
+    assert pres.key == km1
+
+    let mapped_reloc = mapped_a.clone()
+    mapped_reloc[0x1010u64] = 0x99u8
+    let km2 = module_key_for_mapped_pe(mapped_reloc.view_of(), reloc_base, tuned, .Base, 0u64, .None)?
+    assert km2.image_hash != km1.image_hash
+}
+
+test "store peek is header only evict_stale isolates image_hash and atomic write handles collisions and errors" {
+    provide { std.sys.MemFs } {
+        let store = AotStore.with_limit("/aot", 1024u64 * 1024u64)?
+        let base: u64 = 0x1_8000_0000u64
+        let jopts = runner_aot_jit_opts()
+        let key_a_old = module_key_for_code(b"\xC3", base, jopts, 1u64)
+        let key_a_new = module_key_for_code(b"\xC3", base, jopts, 2u64)
+        let key_b = module_key_for_code(b"\x90\xC3", base, jopts, 1u64)
+
+        // Build a 16 KiB `.aot` file (4096 code words) so full-file reads fail `PeekGuardFs`.
+        let big_img = build_synthetic_image(base, false)
+        for _ in 0u64..4096u64 { big_img.code.push(aot_format.ARM64_NOP) }
+        big_img.code_words_len = big_img.code.len()
+        let big_raw = aot_format.encode("shared.dll", key_a_new, big_img, 0u32)?
+        assert big_raw.len() > 16u64 * 1024u64
+
+        // Pre-plant `.tmp-0-0` (file) and `.tmp-0-1` (symlink) so atomic write skips both.
+        std.sys.Fs.make_dir_all("/aot")?
+        std.sys.Fs.write_atomic("/outside", b"keep")?
+        let dest = store.path_for("shared.dll", key_a_new)?
+        std.sys.Fs.write_atomic("$dest.tmp-0-0", b"busy")?
+        std.sys.Fs.symlink("/outside", "$dest.tmp-0-1")?
+        let _ = store.save_raw("shared.dll", key_a_new, big_raw.view_of())?
+        assert std.bytes.eq(std.sys.Fs.read("/outside")?.view_of(), b"keep")
+        assert std.bytes.eq(std.sys.Fs.read("$dest.tmp-0-0")?.view_of(), b"busy")
+        assert !std.sys.Fs.exists("$dest.tmp-0-2")?
+        std.sys.Fs.remove("$dest.tmp-0-0")?
+        std.sys.Fs.remove("$dest.tmp-0-1")?
+
+        // Header-only peek reads at most `PEEK_HEADER_BYTES` (512) and ignores `max_file_bytes`.
+        provide { PeekGuardFs(PEEK_HEADER_BYTES) } {
+            let hdr = store.peek("shared.dll", key_a_new)?
+            assert hdr.version == aot_format.FORMAT_VERSION_V9
+            assert hdr.name == "shared.dll"
+            assert hdr.key == key_a_new
+            let tiny = AotStore.with_limit("/aot", 16u64)?
+            let hdr2 = tiny.peek("shared.dll", key_a_new)?
+            assert hdr2.key == key_a_new
+        }
+
+        // Write failure unlinks the staged `.tmp-<pid>-<nonce>` and preserves prior `dest`.
+        let small_img = build_synthetic_image(base, false)
+        let small_raw = aot_format.encode("shared.dll", key_a_old, small_img, 0u32)?
+        let before_count = std.sys.Fs.list("/aot")?.len()
+        provide { FailWriteFs } {
+            assert (try store.save_raw("shared.dll", key_a_old, small_raw.view_of()))
+                is .Err(.Io { kind: .Other { code: 28 }, .. })
+        }
+        assert std.sys.Fs.list("/aot")?.len() == before_count
+        assert store.contains("shared.dll", key_a_new)?
+        assert !store.contains("shared.dll", key_a_old)?
+
+        // Multi-game eviction isolation: same module name `shared.dll`, different `image_hash`.
+        let _ = store.save_raw("shared.dll", key_a_old, small_raw.view_of())?
+        let raw_b = aot_format.encode("shared.dll", key_b, small_img, 0u32)?
+        let _ = store.save_raw("shared.dll", key_b, raw_b.view_of())?
+        let corrupt_path = "/aot/shared.dll-0000000000000000.aot"
+        std.sys.Fs.write_atomic(corrupt_path, b"BAD!")?
+        let sym_path = "/aot/shared.dll-1111111111111111.aot"
+        std.sys.Fs.symlink(dest, sym_path)?
+
+        assert (try store.peek("shared.dll", key_a_new)).is_ok()
+        assert store.evict_stale("shared.dll", key_a_new)? == 1u64
+        assert !store.contains("shared.dll", key_a_old)?
+        assert store.contains("shared.dll", key_a_new)?
+        assert store.contains("shared.dll", key_b)?
+        assert std.sys.Fs.exists(corrupt_path)?
+        assert std.sys.Fs.exists(sym_path)?
+
+        // Explicit `evict_stale_for_image` targeting image B removes B and preserves A.
+        assert store.evict_stale_for_image("shared.dll", key_a_new, key_b.image_hash)? == 1u64
+        assert !store.contains("shared.dll", key_b)?
+        assert store.contains("shared.dll", key_a_new)?
+
+        // Peek rejects symlinked entry and directory entry.
+        let key_sym = module_key_for_code(b"\xCC", base, jopts, 1u64)
+        std.sys.Fs.symlink(dest, store.path_for("sym.dll", key_sym)?)?
+        assert (try store.peek("sym.dll", key_sym)) is .Err(.SymlinkRejected { .. })
+        std.sys.Fs.make_dir_all(store.path_for("dir.dll", key_sym)?)?
+        assert (try store.peek("dir.dll", key_sym)) is .Err(.NotRegularFile { .. })
+
+        // `load_for_runtime` omits `image.code` for clean files and retains it for `FLAG_VERIFY_PENDING`.
+        let rt_clean = store.load_for_runtime("shared.dll", key_a_new)?
+        assert rt_clean.decoded.image.code.is_empty()
+        assert rt_clean.decoded.image.code_words_len == big_img.code.len()
+        assert (try store.try_load_for_runtime("missing.dll", key_a_new)) is .Ok(.None)
+
+        let pend_raw = aot_format.encode("shared.dll", key_a_old, small_img, aot_format.FLAG_VERIFY_PENDING)?
+        let _ = store.save_raw("shared.dll", key_a_old, pend_raw.view_of())?
+        let rt_pend = store.load_for_runtime("shared.dll", key_a_old)?
+        assert rt_pend.decoded.image.code.len() == small_img.code.len()
+    }
+}
+
+test "loader hook skipping bulk chunked copy runtime load error preservation and insn_count" {
+    // Error preservation: secondary `arena.destroy()` failure never masks primary error.
+    let primary = AotCacheError.BranchOutOfRange { from: 0x1000u64, to: 0x2000_0000u64 }
+    let kept_err = preserve_populate_err(move primary.clone(), .Err(.ArenaClosed))
+    assert kept_err == primary
+    let kept_ok = preserve_populate_err(move primary.clone(), .Ok(()))
+    assert kept_ok == primary
+
+    // `BlockEnt.insn_count` preserved by `prewarm_code` and `.aot` round-trip.
+    let base: u64 = 0x1_8000_0000u64
+    let three: [u8; 9] = [
+        0x48u8, 0x83u8, 0xC0u8, 0x01u8,
+        0x48u8, 0x83u8, 0xC1u8, 0x02u8,
+        0xC3u8,
+    ]
+    let no_roots: [u64; 0] = []
+    let pre = prewarm_code("three", three, base, no_roots, PrewarmOptions.default())?
+    assert pre.image.blocks.len() == 1u64
+    assert pre.image.blocks[0u64].guest == 9u32
+    assert pre.image.blocks[0u64].insn_count == 3u16
+    let dec = aot_format.decode(pre.bytes.view_of())?
+    assert dec.image.blocks[0u64].insn_count == 3u16
+
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        // `LoaderOptions.raw()` (`chain_entry_offset == 0`) still gets `insn_count == 3` from `BlockEnt`.
+        let loaded_raw = load_image("three", pre.key, 9u32, pre.image, StubBindings.empty(), LoaderOptions.raw())?
+        defer { let _ = try loaded_raw.destroy() }
+        assert loaded_raw.block_info(base) is .Some(bi) && bi.insn_count == 3u32
+
+        // Legacy `insn_count == 0` falls back to `parse_chain_budget_insns` (`chain_entry_offset == 16`).
+        let legacy_img = dec.image
+        legacy_img.blocks[0u64].insn_count = 0u16
+        let loaded_leg = load_image("three", pre.key, 9u32, legacy_img, StubBindings.empty(), LoaderOptions.default())?
+        defer { let _ = try loaded_leg.destroy() }
+        assert loaded_leg.block_info(base) is .Some(bi2) && bi2.insn_count == 3u32
+
+        // Hook-safe direct linking: block 0 links to block 1 (unhooked) and block 2 (hooked).
+        let himg = aot_format.Image.new()
+        himg.stubs = standard_stub_offs()
+        let stub_sz = aot_format.AOT_STUBS_BYTES.to_u32()
+        himg.code = [
+            // block 0 @ stub_sz (5 words): b.eq +4, b +4, b +4, nop (chain slot), ret
+            0x5400_0020u32, // cond for block 1
+            0x1400_0001u32, // site for block 1 -> fallback stub_sz + 8
+            0x1400_0001u32, // site for block 2 (B) -> fallback stub_sz + 16
+            aot_format.ARM64_NOP, // site for block 2 (NOP)
+            0xD65F_03C0u32, // ret (fallback at stub_sz + 16)
+            // block 1 @ stub_sz + 20 (2 words): movz x0, #11; ret
+            0xD280_0160u32, 0xD65F_03C0u32,
+            // block 2 @ stub_sz + 28 (2 words): movz x0, #22; ret
+            0xD280_02C0u32, 0xD65F_03C0u32,
+        ]
+        let hend = stub_sz + himg.code.len().to_u32() * 4u32
+        himg.blocks = [
+            aot_format.BlockEnt { ip: base, code_off: stub_sz, cold_off: hend, words: 5u32, main: 5u32, guest: 8u32, link_lo: 0u32, link_n: 3u32 },
+            aot_format.BlockEnt { ip: base + 0x100u64, code_off: stub_sz + 20u32, cold_off: hend, words: 2u32, main: 2u32, guest: 8u32 },
+            aot_format.BlockEnt { ip: base + 0x200u64, code_off: stub_sz + 28u32, cold_off: hend, words: 2u32, main: 2u32, guest: 16u32 },
+        ]
+        himg.links = [
+            aot_format.LinkEnt { site_off: stub_sz + 4u32, fallback_off: stub_sz + 16u32, cond_off: stub_sz, target: base + 0x100u64 },
+            aot_format.LinkEnt { site_off: stub_sz + 8u32, fallback_off: stub_sz + 16u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x200u64 },
+            aot_format.LinkEnt { site_off: stub_sz + 12u32, fallback_off: stub_sz + 16u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x200u64 },
+        ]
+        himg.code_words_len = himg.code.len()
+        let hkey = module_key_for_code(b"\xC3", base, runner_aot_jit_opts(), 1u64)
+        let hopts = LoaderOptions.raw()
+        hopts.skip_hook_vas = [base + 0xFFu64, base + 0x108u64, base + 0x207u64]
+        let hloaded = load_image("hook", hkey, 9u32, himg, StubBindings.empty(), hopts)?
+        defer { let _ = try hloaded.destroy() }
+        assert hloaded.stats().links_patched == 1u64
+        assert hloaded.stats().cond_links_patched == 1u64
+        assert hloaded.stats().links_unresolved == 2u64
+        let hcode = hloaded.region_base() + aot_format.AOT_STUBS_BYTES
+        // B link at +8 redirected to fallback at +16 (+2 words = 0x1400_0002).
+        assert port_guest_mem.rd_u32(hcode + 8u64)? == 0x1400_0002u32
+        // NOP link at +12 stays NOP.
+        assert port_guest_mem.rd_u32(hcode + 12u64)? == aot_format.ARM64_NOP
+        // Unhooked B link at +4 targets block 1 at +20 (+4 words = 0x1400_0004).
+        assert port_guest_mem.rd_u32(hcode + 4u64)? == 0x1400_0004u32
+
+        // Exact-start hook on block 1 skips all 3 links.
+        let hopts2 = LoaderOptions.raw()
+        hopts2.skip_hook_vas = [base + 0x100u64, base + 0x200u64]
+        let hloaded2 = load_image("hook", hkey, 9u32, himg, StubBindings.empty(), hopts2)?
+        defer { let _ = try hloaded2.destroy() }
+        assert hloaded2.stats().links_patched == 0u64
+        assert hloaded2.stats().cond_links_patched == 0u64
+        assert hloaded2.stats().links_unresolved == 3u64
+
+        // Multi-chunk bulk `write_from` load (> 65,536 words = 256 KiB) + `load_runtime`.
+        let nwords: u64 = 70_000u64
+        let big = aot_format.Image.new()
+        big.stubs = standard_stub_offs()
+        big.code = Vec.filled(nwords, aot_format.ARM64_NOP)
+        big.code[0u64] = 0xD65F_03C0u32
+        big.code[65_535u64] = 0x1122_3344u32
+        big.code[65_536u64] = 0x5566_7788u32
+        big.code[nwords - 1u64] = 0x99AA_BBCCu32
+        big.code_words_len = nwords
+        let bend = stub_sz + nwords.to_u32() * 4u32
+        big.blocks = [
+            aot_format.BlockEnt { ip: base, code_off: stub_sz, cold_off: bend, words: 1u32, main: 1u32, guest: 1u32, insn_count: 1u16 },
+        ]
+        let bloaded = load_image("big", hkey, 9u32, big, StubBindings.empty(), LoaderOptions.raw())?
+        defer { let _ = try bloaded.destroy() }
+        let bcode = bloaded.region_base() + aot_format.AOT_STUBS_BYTES
+        assert port_guest_mem.rd_u32(bloaded.region_base())? == ARM64_BRK_UNBOUND
+        assert port_guest_mem.rd_u32(bloaded.region_base() + 4092u64)? == ARM64_BRK_UNBOUND
+        assert port_guest_mem.rd_u32(bcode)? == 0xD65F_03C0u32
+        assert port_guest_mem.rd_u32(bcode + 65_535u64 * 4u64)? == 0x1122_3344u32
+        assert port_guest_mem.rd_u32(bcode + 65_536u64 * 4u64)? == 0x5566_7788u32
+        assert port_guest_mem.rd_u32(bcode + (nwords - 1u64) * 4u64)? == 0x99AA_BBCCu32
+
+        let big_bytes = aot_format.encode("big", hkey, big, 0u32)?
+        let rt_dec = aot_format.decode_for_runtime(big_bytes.view_of(), false)?
+        assert rt_dec.image.code.is_empty()
+        let rt_loaded = load_runtime(
+            RuntimeAot { decoded: move rt_dec, raw: move big_bytes },
+            StubBindings.empty(),
+            LoaderOptions.raw(),
+        )?
+        defer { let _ = try rt_loaded.destroy() }
+        let rcode = rt_loaded.region_base() + aot_format.AOT_STUBS_BYTES
+        assert port_guest_mem.rd_u32(rcode + 65_535u64 * 4u64)? == 0x1122_3344u32
+        assert port_guest_mem.rd_u32(rcode + 65_536u64 * 4u64)? == 0x5566_7788u32
+        assert port_guest_mem.rd_u32(rcode + (nwords - 1u64) * 4u64)? == 0x99AA_BBCCu32
+    }
+}
+
+priv fn make_sched_block(ip: u64, words: Vec<u32>, links: Vec<x86_jit.BlockLink>) -> x86_jit.CompiledBlock {
+    x86_jit.CompiledBlock {
+        entry_rip: ip
+        guest_bytes: 4u32
+        host_addr: 0u64
+        host_bytes: 0u32
+        insn_count: 1u32
+        exit_reason: .DirectBranch
+        next_rip: ip + 4u64
+        branch_target: 0u64
+        aot_words: words.clone()
+        links: links.clone()
+    }
+}
+
+test "schedule_chunk_order skips cloning when no block ends with unconditional tail B" {
+    // 1. Plain blocks with no tail B and no links: `chunk_has_tail_branch == false`, zero heap allocs.
+    let plain: Vec<x86_jit.CompiledBlock> = [
+        make_sched_block(0x1000u64, [aot_format.ARM64_NOP, 0xD65F_03C0u32], []),
+        make_sched_block(0x1010u64, [aot_format.ARM64_NOP, 0xD65F_03C0u32], []),
+    ]
+    let ord2: Vec<(u64, u64)> = [(0x1000u64, 0u64), (0x1010u64, 1u64)]
+    assert !chunk_has_tail_branch(plain.view_of(), ord2.view_of(), 0u64, 2u64)
+    assert schedule_no_edges_zero_alloc(plain.view_of(), ord2.view_of())
+
+    // 2. Non-tail NOP chaining slot (0x1000 -> 0x1020 over 0x1010): skips clone, uses `layout.order`.
+    let nop_link = x86_jit.BlockLink {
+        word_offset: 0u32
+        kind: .DirectBranch
+        target_rip: 0x1020u64
+        patched_host_addr: 0u64
+    }
+    let chained: Vec<x86_jit.CompiledBlock> = [
+        make_sched_block(0x1000u64, [aot_format.ARM64_NOP, 0xD65F_03C0u32], [nop_link]),
+        make_sched_block(0x1010u64, [0xD65F_03C0u32], []),
+        make_sched_block(0x1020u64, [0xD65F_03C0u32], []),
+    ]
+    let ord3: Vec<(u64, u64)> = [(0x1000u64, 0u64), (0x1010u64, 1u64), (0x1020u64, 2u64)]
+    assert !chunk_has_tail_branch(chained.view_of(), ord3.view_of(), 0u64, 3u64)
+    assert schedule_chunk_order(chained.view_of(), ord3.view_of(), 0u64, 3u64) is .Some((_, extra))
+        && extra == 1u64
+
+    // 3. Tail unconditional `B` at `main - 1` with matching link: runs `layout.schedule`.
+    let tail_link = x86_jit.BlockLink {
+        word_offset: 1u32
+        kind: .DirectBranch
+        target_rip: 0x1020u64
+        patched_host_addr: 0u64
+    }
+    let tailed: Vec<x86_jit.CompiledBlock> = [
+        make_sched_block(0x1000u64, [aot_format.ARM64_NOP, 0x1400_0000u32], [tail_link]),
+        make_sched_block(0x1010u64, [0xD65F_03C0u32], []),
+        make_sched_block(0x1020u64, [0xD65F_03C0u32], []),
+    ]
+    assert chunk_has_tail_branch(tailed.view_of(), ord3.view_of(), 0u64, 3u64)
+    assert schedule_chunk_order(tailed.view_of(), ord3.view_of(), 0u64, 3u64) is .Some((perm, extra2))
+        && extra2 == 1u64 && perm == [0u64, 2u64, 1u64]
+}

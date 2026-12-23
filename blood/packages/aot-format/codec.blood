@@ -136,7 +136,9 @@ pub fn encode_with_version(
         port_bytes.append_u32_le(mut out, b.words)
         port_bytes.append_u32_le(mut out, b.main)
         port_bytes.append_u32_le(mut out, b.guest)
-        port_bytes.append_u32_le(mut out, if b.host_entry { 1u32 } else { 0u32 })
+        let he_word = (if b.host_entry { BLOCK_FLAG_HOST_ENTRY } else { 0u32 })
+            | (b.insn_count.to_u32() << BLOCK_INSN_COUNT_SHIFT)
+        port_bytes.append_u32_le(mut out, he_word)
         port_bytes.append_u32_le(mut out, b.link_lo)
         port_bytes.append_u32_le(mut out, b.link_n)
         port_bytes.append_u32_le(mut out, b.reloc_lo)
@@ -264,6 +266,7 @@ priv fn decode_impl(bytes: [u8], copy_code: bool) -> DecodedImage fails { AotErr
         }
         has_prev = true
         prev_ip = ip
+        let he_word = std.bytes.load_u32_le(body, p + 24)
         let b = BlockEnt {
             ip
             code_off: std.bytes.load_u32_le(body, p + 4)
@@ -271,7 +274,8 @@ priv fn decode_impl(bytes: [u8], copy_code: bool) -> DecodedImage fails { AotErr
             words: std.bytes.load_u32_le(body, p + 12)
             main: std.bytes.load_u32_le(body, p + 16)
             guest: std.bytes.load_u32_le(body, p + 20)
-            host_entry: std.bytes.load_u32_le(body, p + 24) != 0u32
+            host_entry: (he_word & BLOCK_FLAG_HOST_ENTRY) != 0u32
+            insn_count: ((he_word >> BLOCK_INSN_COUNT_SHIFT) & BLOCK_INSN_COUNT_MASK).to_u16()
             link_lo: std.bytes.load_u32_le(body, p + 28)
             link_n: std.bytes.load_u32_le(body, p + 32)
             reloc_lo: std.bytes.load_u32_le(body, p + 36)

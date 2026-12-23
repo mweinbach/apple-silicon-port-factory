@@ -670,6 +670,7 @@ test "static aot emits valid arm64 mh object and round trips through inspect mac
         expected_codegen_hash: .Some(0xCAFEu64)
         host_xfer_veneers: [64u32]
         host_xfer_branches: [128u32]
+        chain_entry_offset: 0u32
     }
     let (obj, rep) = emit_static_aot_object_from_aot_bytes(encoded_aot.view_of(), opts)?
     assert rep.total_blocks == 3
@@ -1088,4 +1089,109 @@ test "audit 228 inspect macho checks bounds on non zerofill section with offset 
     let seg = make_segment_cmd("__TEXT", [("__text", "__TEXT", 0u32, 1_000_000u32, 0u32)])
     let bad = make_macho64(CPU_TYPE_ARM64, 0u32, MH_EXECUTE, 0u32, [seg], [])
     assert (try inspect_macho(bad.view_of())) is .Err(.InvalidMacho { .. })
+}
+
+test "static aot v7 codegen hash rejects v6 checks knobs chain offset 16 hooks and entry insns" {
+    assert STATIC_AOT_DESC_VERSION == 7u32
+    assert STATIC_AOT_DESC_SIZE == 136u64
+    assert STATIC_AOT_DESC_BYTES == 136u64
+    assert OFF_CODEGEN_HASH_LO == 120u64
+    assert OFF_CODEGEN_HASH_HI == 128u64
+    assert DEFAULT_CHAIN_ENTRY_OFFSET == 16u32
+
+    let base: u64 = 0x1_4000_0000u64
+    // Only TSO (15), FAST_NAN (31), LAST_BITS (32), and high digest bits set:
+    // must NOT set HAS_RAS (0), HAS_AOT_PROBE (27), HAS_XMM_PIN (30), or HAS_LSE2_RELOCS (33).
+    let knobs_no_collision = aot_format.mix_knob_digest(
+        (1u64 << aot_format.KNOB_BIT_TSO)
+            | (1u64 << aot_format.KNOB_BIT_FAST_NAN)
+            | (1u64 << aot_format.KNOB_BIT_LAST_BITS),
+        0x1FF_FFFFu64,
+    )
+    let cg_lo: u64 = 0x0123_4567_89AB_CDEFu64
+    let cg_hi: u64 = 0xFEDC_BA98_7654_3210u64
+    let key = aot_format.AotKey.new([0x1111u64, 0x2222u64], base, 0x20000u64, cg_lo, knobs_no_collision)
+
+    // 3 blocks of 6 words (24 bytes) each so default `chain_entry_offset = 16` applies:
+    //   block 0 @ 4096 (guest [base+0x100, base+0x110), 5 insns): b.eq +4, b +4, nop x3, ret
+    //   block 1 @ 4120 (guest [base+0x200, base+0x20C), 3 insns): nop x5, ret (unhooked target)
+    //   block 2 @ 4144 (guest [base+0x300, base+0x310), 4 insns): nop x5, ret (hooked mid-block)
+    let img = aot_format.Image.new()
+    img.code = [
+        // block 0 @ 4096
+        0x5400_0020u32, // b.eq +4 (cond_off = 4096 -> block 1)
+        0x1400_0001u32, // b +4    (site_off = 4100 -> block 1)
+        0x5400_0020u32, // b.eq +4 (cond_off = 4104 -> block 2)
+        0x1400_0001u32, // b +4    (site_off = 4108 -> block 2)
+        0xD503_201Fu32,
+        0xD65F_03C0u32,
+        // block 1 @ 4120
+        0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD65F_03C0u32,
+        // block 2 @ 4144
+        0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD65F_03C0u32,
+    ]
+    img.blocks = [
+        aot_format.BlockEnt { ip: base + 0x100, code_off: 4096u32, cold_off: 4168u32, words: 6u32, main: 6u32, guest: 16u32, insn_count: 5u16, link_lo: 0u32, link_n: 2u32 },
+        aot_format.BlockEnt { ip: base + 0x200, code_off: 4120u32, cold_off: 4168u32, words: 6u32, main: 6u32, guest: 12u32, insn_count: 3u16 },
+        aot_format.BlockEnt { ip: base + 0x300, code_off: 4144u32, cold_off: 4168u32, words: 6u32, main: 6u32, guest: 16u32, insn_count: 4u16 },
+    ]
+    img.links = [
+        aot_format.LinkEnt { site_off: 4100u32, fallback_off: 4104u32, cond_off: 4096u32, target: base + 0x200 },
+        aot_format.LinkEnt { site_off: 4108u32, fallback_off: 4112u32, cond_off: 4104u32, target: base + 0x300 },
+    ]
+    img.code_words_len = img.code.len()
+
+    let opts = StaticAotEmitOptions {
+        platform: .MacOs
+        codegen_hash_hi: cg_hi
+        // `base + 0x1FF` (just before block 1) and `base + 0x20C` (just past block 1) must NOT skip block 1;
+        // `base + 0x307` (strictly inside block 2) MUST skip block 2.
+        skip_hook_vas: [base + 0x1FFu64, base + 0x20Cu64, base + 0x307u64]
+    }
+    let (obj, rep) = emit_static_aot_object("hooked.dll", key, img, opts)?
+    assert rep.emitted_blocks == 3
+    assert rep.linked_direct == 1
+    assert rep.linked_cond == 1
+
+    let info = inspect_macho(obj.view_of())?
+    assert info.sections[3].size == STATIC_AOT_DESC_SIZE
+    let desc_off = info.sections[3].offset.to_u64()
+    let desc_bytes = obj.view_of()[desc_off..(desc_off + STATIC_AOT_DESC_SIZE)]
+    let hdr = read_static_aot_desc(desc_bytes)?
+    assert hdr.version == 7u32
+    assert hdr.knobs == knobs_no_collision
+    assert hdr.codegen_hash_lo == cg_lo
+    assert hdr.codegen_hash_hi == cg_hi
+    assert port_bytes.read_u64_le(obj.view_of(), desc_off + OFF_CODEGEN_HASH_LO)? == cg_lo
+    assert port_bytes.read_u64_le(obj.view_of(), desc_off + OFF_CODEGEN_HASH_HI)? == cg_hi
+    assert (hdr.flags & STATIC_AOT_MOD_HAS_RAS) == 0u32
+    assert (hdr.flags & STATIC_AOT_MOD_HAS_XMM_PIN) == 0u32
+    assert (hdr.flags & STATIC_AOT_MOD_HAS_AOT_PROBE) == 0u32
+    assert (hdr.flags & STATIC_AOT_MOD_HAS_LSE2_RELOCS) == 0u32
+    assert (hdr.flags & STATIC_AOT_MOD_HAS_ENTRY_INSNS) != 0u32
+
+    // Default `chain_entry_offset = 16`: link at 4100 targets block 1's `4120 + 16 = 4136` (+36 bytes = +9 words).
+    let code_off = info.sections[1].offset.to_u64()
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + 4100)? == 0x1400_0009u32
+    // Hooked block 2 link & cond branch left untouched.
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + 4108)? == 0x1400_0001u32
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + 4104)? == 0x5400_0020u32
+
+    // Verify packed `insn_count` and `guest_bytes` in 12-byte `StaticAotEntry` records.
+    let ent_off = info.sections[2].offset.to_u64()
+    let f0 = port_bytes.read_u32_le(obj.view_of(), ent_off + 8)?
+    let f1 = port_bytes.read_u32_le(obj.view_of(), ent_off + STATIC_AOT_ENTRY_BYTES + 8)?
+    let f2 = port_bytes.read_u32_le(obj.view_of(), ent_off + STATIC_AOT_ENTRY_BYTES * 2 + 8)?
+    assert decode_static_aot_entry_insns(f0) == 5u32 && decode_static_aot_entry_guest_bytes(f0) == 16u32
+    assert decode_static_aot_entry_insns(f1) == 3u32 && decode_static_aot_entry_guest_bytes(f1) == 12u32
+    assert decode_static_aot_entry_insns(f2) == 4u32 && decode_static_aot_entry_guest_bytes(f2) == 16u32
+    assert (f0 & STATIC_AOT_FLAG_HOST_CALLABLE) == 0u32
+
+    // Reject v6 descriptor cleanly with version mismatch, plus truncated v7 descriptor.
+    let v6: Vec<u8> = Vec.with_capacity(120)
+    for i in 0u64..120u64 { v6.push(desc_bytes[i]) }
+    let v6s = v6.slice_mut(0, 120)
+    std.bytes.store_u32_le_slice(mut v6s, 4, STATIC_AOT_DESC_VERSION_V6)
+    assert (try read_static_aot_desc(v6.view_of())) is .Err(.InvalidAot { .. })
+    assert (try read_static_aot_desc(desc_bytes[0..120])) is .Err(.InvalidAot { .. })
 }

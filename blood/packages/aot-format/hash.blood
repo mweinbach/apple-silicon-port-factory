@@ -7,11 +7,53 @@ pub const VOLMETA_DOMAIN: u64 = 0x564F_4C4D_4554_4131
 /// (`"VOLDIG01"`), distinct from `VOLMETA_DOMAIN` to avoid collisions with streamed raw tables.
 pub const VOLMETA_DIGEST_DOMAIN: u64 = 0x564F_4C44_4947_3031
 
+/// Explicit ABI bit positions inside `AotKey.knobs` bits `[38:0]`, aligned with Rust
+/// `crates/x86-runtime/src/emu/jit/aot.rs::aot_knob_bits` and `StubCfg::from_aot_knobs`.
+/// Do not place unrelated hashes or Blood-only flags in bits `0..=38`; fold them into
+/// the 25-bit high digest slice `[63:39]` via `mix_knob_digest`.
+pub const KNOB_BIT_RAS: u64 = 0
+pub const KNOB_BIT_FLAGS_DEAD: u64 = 1
+pub const KNOB_BIT_RO_PLAIN: u64 = 3
+pub const KNOB_BIT_MEMCHK: u64 = 4
+pub const KNOB_BIT_PUSHPOP: u64 = 8
+pub const KNOB_BIT_BUDGET_BACKEDGE: u64 = 9
+pub const KNOB_BIT_XMMREG: u64 = 10
+pub const KNOB_BIT_RETLIT: u64 = 11
+pub const KNOB_BIT_FLAGLAZY: u64 = 12
+pub const KNOB_BIT_HOSTCALL: u64 = 13
+pub const KNOB_BIT_PLAINCALL: u64 = 14
+pub const KNOB_BIT_TSO: u64 = 15
+pub const KNOB_BIT_STACK_TSO: u64 = 16
+pub const KNOB_BIT_REGISTRY_ACTIVE: u64 = 17
+pub const KNOB_BIT_FAST: u64 = 18
+pub const KNOB_BIT_HOST_FEATURES: u64 = 19
+pub const KNOB_BIT_AOT_PROBE: u64 = 27
+pub const KNOB_BIT_COMPACT_PLAIN: u64 = 28
+pub const KNOB_BIT_CODEGEN_REV: u64 = 29
+pub const KNOB_BIT_XMM_PIN: u64 = 30
+pub const KNOB_BIT_FAST_NAN: u64 = 31
+pub const KNOB_BIT_LAST_BITS: u64 = 32
+pub const KNOB_BIT_LSE2_TRAP: u64 = 33
+pub const KNOB_BIT_BUDGET_LIGHT: u64 = 34
+pub const KNOB_BIT_HW_RANGE: u64 = 35
+pub const KNOB_BIT_CODEGEN_REV4: u64 = 36
+pub const KNOB_BIT_CODEGEN_REV8: u64 = 37
+pub const KNOB_BIT_HAS_FRINTTS: u64 = 38
+
+/// Bitmask covering the 39 explicit Rust-aligned ABI knob bits `[38:0]`.
+pub const KNOB_EXPLICIT_MASK: u64 = (1u64 << 39) - 1
+
+/// Bit position of the folded 25-bit digest slice inside `AotKey.knobs` (`[63:39]`).
+pub const KNOB_DIGEST_SHIFT: u64 = 39
+
+/// Low-bit mask of the 25-bit digest slice inside `AotKey.knobs` (`[63:39]`).
+pub const KNOB_DIGEST_MASK: u64 = (1u64 << 25) - 1
+
 /// Low-bit mask of the LSE2 digest mixed into `AotKey.knobs` bits `[63:39]` (25 bits).
-pub const LSE2_KNOB_MASK: u64 = (1u64 << 25) - 1
+pub const LSE2_KNOB_MASK: u64 = KNOB_DIGEST_MASK
 
 /// Bit position of the LSE2 digest slice inside `AotKey.knobs`.
-pub const LSE2_KNOB_SHIFT: u64 = 39
+pub const LSE2_KNOB_SHIFT: u64 = KNOB_DIGEST_SHIFT
 
 priv const H128_INIT_A: u64 = 0x9E37_79B9_7F4A_7C15
 priv const H128_INIT_B: u64 = 0xC2B2_AE3D_27D4_EB4F
@@ -133,10 +175,24 @@ pub fn feed_volatile_meta(mut h: H128, ranges: [(u32, u32)], access_rvas: [u32])
     }
 }
 
+/// Return `true` iff bit `bit` (`0..64`) is set in `knobs`.
+pub fn knob_bit_set(knobs: u64, bit: u64) -> bool {
+    if bit >= 64u64 {
+        return false
+    }
+    ((knobs >> bit) & 1u64) != 0u64
+}
+
+/// XOR the low 25 bits of `digest` into `knobs` bits `[63:39]` without touching
+/// the explicit Rust-aligned ABI bits `[38:0]`.
+pub fn mix_knob_digest(knobs: u64, digest: u64) -> u64 {
+    knobs ^ ((digest & KNOB_DIGEST_MASK) << KNOB_DIGEST_SHIFT)
+}
+
 /// Mix the low 25 bits of an LSE2 unaligned-RVA digest into `knobs` bits `[63:39]`.
 /// Matches `format.rs::module_key_hashed`.
 pub fn mix_lse2_digest(knobs: u64, digest: u64) -> u64 {
-    knobs ^ ((digest & LSE2_KNOB_MASK) << LSE2_KNOB_SHIFT)
+    mix_knob_digest(knobs, digest)
 }
 
 /// Fold a non-zero caller-supplied 128-bit volatile-metadata digest into `image_hash`.
