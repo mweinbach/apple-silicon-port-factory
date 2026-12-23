@@ -1,0 +1,1719 @@
+/// Clean-room MIT/Apache-2.0 Windows CNG core (`bcrypt.dll`),
+/// `bcryptprimitives.dll` (`ProcessPrng`), and `cryptbase.dll`
+/// (`SystemFunction036` / `RtlGenRandom`).
+///
+/// Every cryptographic primitive is delegated through `BcryptAppleFfi`
+/// (`native/bcrypt_apple.c`) to Apple's OS-provided `libSystem` APIs
+/// (`arc4random_buf`, `CommonDigest`, `CommonHMAC`, `CommonCryptor`,
+/// `CommonKeyDerivation`, `memset_s`, and `timingsafe_bcmp`).
+/// Unaudited Blood cryptographic and TLS packages are never imported.
+///
+/// AES-GCM and AES-CCM are honestly rejected with `STATUS_NOT_SUPPORTED`
+/// because public `CommonCrypto` headers do not expose authenticated GCM/CCM
+/// modes. MD5 and SHA-1 are supported strictly for legacy Windows binary
+/// compatibility and must not be used for new security-sensitive contexts.
+///
+/// State is completely instance-scoped in `BcryptState` (zero new
+/// `port_guest_mem` TLS or global slots). All guest memory transfers go through
+/// `port_guest_mem` (`align 1` helpers) with overflow-checked address ranges.
+namespace win32_bcrypt
+
+/// Package contract version for `win32_bcrypt` (matches `ASPF_BC_ABI_VERSION`).
+pub const ABI_VERSION: u32 = 1
+
+/// Return `ABI_VERSION` (roots `--emit staticlib` / `--emit cdylib` builds
+/// without colliding with `native/bcrypt_apple.c`'s `aspf_bc_abi_version`).
+@export("aspf_bc_blood_abi_version")
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+// ---------------------------------------------------------------------------
+// NTSTATUS constants (signed 32-bit; non-negative satisfies `NT_SUCCESS`)
+// ---------------------------------------------------------------------------
+
+pub const STATUS_SUCCESS: i32 = win32_abi_core.STATUS_SUCCESS
+pub const STATUS_UNSUCCESSFUL: i32 = win32_abi_core.STATUS_UNSUCCESSFUL // 0xC000_0001
+pub const STATUS_NOT_IMPLEMENTED: i32 = win32_abi_core.STATUS_NOT_IMPLEMENTED // 0xC000_0002
+pub const STATUS_INVALID_HANDLE: i32 = win32_abi_core.STATUS_INVALID_HANDLE // 0xC000_0008
+pub const STATUS_INVALID_PARAMETER: i32 = win32_abi_core.STATUS_INVALID_PARAMETER // 0xC000_000D
+pub const STATUS_NO_MEMORY: i32 = win32_abi_core.STATUS_NO_MEMORY // 0xC000_0017
+pub const STATUS_BUFFER_TOO_SMALL: i32 = win32_abi_core.STATUS_BUFFER_TOO_SMALL // 0xC000_0023
+pub const STATUS_DATA_ERROR: i32 = -0x3FFF_FFC2 // 0xC000_003E
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45 // 0xC000_00BB
+pub const STATUS_INVALID_BUFFER_SIZE: i32 = -0x3FFF_FDFA // 0xC000_0206
+pub const STATUS_NOT_FOUND: i32 = -0x3FFF_FDDB // 0xC000_0225
+pub const STATUS_AUTH_TAG_MISMATCH: i32 = -0x3FFF_5FFE // 0xC000_A002
+
+// ---------------------------------------------------------------------------
+// CNG flags, sizes, blob headers, and pseudo-handles (Windows SDK `bcrypt.h`)
+// ---------------------------------------------------------------------------
+
+pub const BCRYPT_RNG_USE_ENTROPY_IN_BUFFER: u32 = 0x0000_0001
+pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002
+pub const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x0000_0008
+pub const BCRYPT_HASH_REUSABLE_FLAG: u32 = 0x0000_0020
+
+pub const BCRYPT_BLOCK_PADDING: u32 = 0x0000_0001
+pub const BCRYPT_PAD_NONE: u32 = 0x0000_0001
+pub const BCRYPT_PAD_PKCS1: u32 = 0x0000_0002
+pub const BCRYPT_PAD_OAEP: u32 = 0x0000_0004
+pub const BCRYPT_PAD_PSS: u32 = 0x0000_0008
+
+/// Reported `ObjectLength` for caller-provided object buffers (actual contexts
+/// live in `native/bcrypt_apple.c`'s generational handle tables).
+pub const BCRYPT_OBJECT_SIZE: u32 = 64
+pub const BCRYPT_AES_BLOCK_LENGTH: u32 = 16
+
+/// `BCRYPT_KEY_DATA_BLOB_HEADER` constants (`"KDBM"`, version 1, 12-byte header).
+pub const BCRYPT_KEY_DATA_BLOB_MAGIC: u32 = 0x4D42_444B
+pub const BCRYPT_KEY_DATA_BLOB_VERSION1: u32 = 1
+pub const BCRYPT_KEY_DATA_BLOB_HEADER_SIZE: u32 = 12
+
+// CNG algorithm pseudo-handles (Windows 10+ `bcrypt.h`, always odd `(h & 3) == 1`,
+// strictly disjoint from `win32_rt_base.HandleTable`'s 4-byte-aligned handles).
+pub const BCRYPT_MD5_ALG_HANDLE: u64 = 0x0000_0021
+pub const BCRYPT_SHA1_ALG_HANDLE: u64 = 0x0000_0031
+pub const BCRYPT_SHA256_ALG_HANDLE: u64 = 0x0000_0041
+pub const BCRYPT_SHA384_ALG_HANDLE: u64 = 0x0000_0051
+pub const BCRYPT_SHA512_ALG_HANDLE: u64 = 0x0000_0061
+pub const BCRYPT_RNG_ALG_HANDLE: u64 = 0x0000_0081
+pub const BCRYPT_HMAC_MD5_ALG_HANDLE: u64 = 0x0000_0091
+pub const BCRYPT_HMAC_SHA1_ALG_HANDLE: u64 = 0x0000_00A1
+pub const BCRYPT_HMAC_SHA256_ALG_HANDLE: u64 = 0x0000_00B1
+pub const BCRYPT_HMAC_SHA384_ALG_HANDLE: u64 = 0x0000_00C1
+pub const BCRYPT_HMAC_SHA512_ALG_HANDLE: u64 = 0x0000_00D1
+pub const BCRYPT_AES_CBC_ALG_HANDLE: u64 = 0x0000_01A1
+pub const BCRYPT_AES_ECB_ALG_HANDLE: u64 = 0x0000_01B1
+pub const BCRYPT_AES_CCM_ALG_HANDLE: u64 = 0x0000_01D1
+pub const BCRYPT_AES_GCM_ALG_HANDLE: u64 = 0x0000_01E1
+
+// Standard CNG provider, algorithm, property, mode, and blob names.
+pub const MS_PRIMITIVE_PROVIDER: str = "Microsoft Primitive Provider"
+
+pub const BCRYPT_MD5_ALGORITHM: str = "MD5"
+pub const BCRYPT_SHA1_ALGORITHM: str = "SHA1"
+pub const BCRYPT_SHA256_ALGORITHM: str = "SHA256"
+pub const BCRYPT_SHA384_ALGORITHM: str = "SHA384"
+pub const BCRYPT_SHA512_ALGORITHM: str = "SHA512"
+pub const BCRYPT_AES_ALGORITHM: str = "AES"
+pub const BCRYPT_RNG_ALGORITHM: str = "RNG"
+
+pub const BCRYPT_OBJECT_LENGTH: str = "ObjectLength"
+pub const BCRYPT_ALGORITHM_NAME: str = "AlgorithmName"
+pub const BCRYPT_CHAINING_MODE: str = "ChainingMode"
+pub const BCRYPT_HASH_LENGTH: str = "HashDigestLength"
+pub const BCRYPT_HASH_BLOCK_LENGTH: str = "HashBlockLength"
+pub const BCRYPT_BLOCK_LENGTH: str = "BlockLength"
+pub const BCRYPT_KEY_LENGTH: str = "KeyLength"
+pub const BCRYPT_KEY_STRENGTH: str = "KeyStrength"
+pub const BCRYPT_KEY_LENGTHS: str = "KeyLengths"
+pub const BCRYPT_BLOCK_SIZE_LIST: str = "BlockSizeList"
+pub const BCRYPT_IS_REUSABLE_HASH: str = "IsReusableHash"
+
+pub const BCRYPT_CHAIN_MODE_NA: str = "ChainingModeN/A"
+pub const BCRYPT_CHAIN_MODE_CBC: str = "ChainingModeCBC"
+pub const BCRYPT_CHAIN_MODE_ECB: str = "ChainingModeECB"
+pub const BCRYPT_CHAIN_MODE_CFB: str = "ChainingModeCFB"
+pub const BCRYPT_CHAIN_MODE_CCM: str = "ChainingModeCCM"
+pub const BCRYPT_CHAIN_MODE_GCM: str = "ChainingModeGCM"
+pub const BCRYPT_CHAIN_MODE_CTR: str = "ChainingModeCTR"
+
+pub const BCRYPT_KEY_DATA_BLOB: str = "KeyDataBlob"
+
+// Internal caps and chunk sizes (prevent unchecked allocation from untrusted `u32` lengths).
+priv const MAX_WSTR_UNITS: u64 = 128
+priv const MAX_PROP_INPUT_BYTES: u32 = 256
+priv const STREAM_CHUNK_BYTES: u64 = 65_536
+priv const MAX_STAGE_BYTES: u32 = 67_108_864 // 64 MiB
+
+priv const OPEN_ALG_FLAGS_MASK: u32 = BCRYPT_ALG_HANDLE_HMAC_FLAG | BCRYPT_HASH_REUSABLE_FLAG
+priv const GEN_RANDOM_FLAGS_MASK: u32 = BCRYPT_USE_SYSTEM_PREFERRED_RNG | BCRYPT_RNG_USE_ENTROPY_IN_BUFFER
+
+// ---------------------------------------------------------------------------
+// Internal object descriptors and owned `BcryptState`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum HashAlg {
+    Md5
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+}
+
+priv fn HashAlg.shim_id(a: HashAlg) -> i32 {
+    match a {
+        .Md5 => SHIM_HASH_MD5
+        .Sha1 => SHIM_HASH_SHA1
+        .Sha256 => SHIM_HASH_SHA256
+        .Sha384 => SHIM_HASH_SHA384
+        .Sha512 => SHIM_HASH_SHA512
+    }
+}
+
+priv fn HashAlg.digest_len(a: HashAlg) -> u32 {
+    match a {
+        .Md5 => 16
+        .Sha1 => 20
+        .Sha256 => 32
+        .Sha384 => 48
+        .Sha512 => 64
+    }
+}
+
+priv fn HashAlg.block_len(a: HashAlg) -> u32 {
+    match a {
+        .Md5 => 64
+        .Sha1 => 64
+        .Sha256 => 64
+        .Sha384 => 128
+        .Sha512 => 128
+    }
+}
+
+priv fn HashAlg.name(a: HashAlg) -> str {
+    match a {
+        .Md5 => BCRYPT_MD5_ALGORITHM
+        .Sha1 => BCRYPT_SHA1_ALGORITHM
+        .Sha256 => BCRYPT_SHA256_ALGORITHM
+        .Sha384 => BCRYPT_SHA384_ALGORITHM
+        .Sha512 => BCRYPT_SHA512_ALGORITHM
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ChainMode {
+    Ecb
+    Cbc
+    Ctr
+    Ccm
+    Gcm
+}
+
+priv fn ChainMode.shim_id(m: ChainMode) -> i32 {
+    match m {
+        .Ecb => SHIM_MODE_ECB
+        .Cbc => SHIM_MODE_CBC
+        .Ctr => SHIM_MODE_CTR
+        .Ccm => SHIM_MODE_CCM
+        .Gcm => SHIM_MODE_GCM
+    }
+}
+
+priv fn ChainMode.is_supported(m: ChainMode) -> bool {
+    match m {
+        .Ecb | .Cbc | .Ctr => true
+        .Ccm | .Gcm => false
+    }
+}
+
+priv fn ChainMode.name(m: ChainMode) -> str {
+    match m {
+        .Ecb => BCRYPT_CHAIN_MODE_ECB
+        .Cbc => BCRYPT_CHAIN_MODE_CBC
+        .Ctr => BCRYPT_CHAIN_MODE_CTR
+        .Ccm => BCRYPT_CHAIN_MODE_CCM
+        .Gcm => BCRYPT_CHAIN_MODE_GCM
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum AlgKind {
+    Hash(HashAlg)
+    Aes
+    Rng
+}
+
+priv fn AlgKind.name(k: AlgKind) -> str {
+    match k {
+        .Hash(h) => h.name()
+        .Aes => BCRYPT_AES_ALGORITHM
+        .Rng => BCRYPT_RNG_ALGORITHM
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct AlgEntry {
+    kind: AlgKind
+    is_hmac: bool
+    reusable: bool
+    mode: ChainMode
+}
+
+@derive(Copy, Eq, Show)
+priv struct HashEntry {
+    alg: HashAlg
+    is_hmac: bool
+    reusable: bool
+    finished: bool
+    native_handle: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct KeyEntry {
+    mode: ChainMode
+    key_bits: u32
+    native_handle: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum BcryptObj {
+    Alg(AlgEntry)
+    Hash(HashEntry)
+    Key(KeyEntry)
+}
+
+/// Owned, instance-scoped CNG runtime state holding generational algorithm,
+/// hash, and symmetric key handles (zero secret material is stored in Blood).
+///
+/// Call `BcryptState.destroy()` when tearing down an instance so all live
+/// native `CommonCrypto` contexts and key slots are securely wiped and freed.
+pub struct BcryptState {
+    priv handles: win32_rt_base.HandleTable<BcryptObj>
+    priv live_handles: Set<u64>
+    priv destroyed: bool
+}
+
+/// Create a fresh, empty `BcryptState`.
+pub fn BcryptState.new() -> BcryptState {
+    BcryptState {
+        handles: win32_rt_base.HandleTable.new()
+        live_handles: Set.new()
+        destroyed: false
+    }
+}
+
+/// Number of currently open algorithm, hash, and key handles in `st`.
+pub fn BcryptState.live_count(st: BcryptState) -> u64 {
+    st.live_handles.len()
+}
+
+/// Return `true` iff `BcryptState.destroy()` has already been called on `st`.
+pub fn BcryptState.is_destroyed(st: BcryptState) -> bool {
+    st.destroyed
+}
+
+priv fn release_native(obj: BcryptObj) needs { BcryptAppleFfi } {
+    match obj {
+        .Alg(_) => {}
+        .Hash(h) => {
+            let _ = BcryptAppleFfi.hash_destroy(h.native_handle)
+        }
+        .Key(k) => {
+            let _ = BcryptAppleFfi.cipher_destroy(k.native_handle)
+        }
+    }
+}
+
+/// Close and release every open algorithm, hash, and key handle, securely wiping
+/// all native `CommonCrypto` contexts and keys. Idempotent.
+pub fn BcryptState.destroy(mut st: BcryptState) needs { BcryptAppleFfi } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+    let open: Vec<u64> = []
+    for h in st.live_handles.items_view() {
+        open.push(h)
+    }
+    st.live_handles = Set.new()
+    for h in open {
+        if (try st.handles.close(h)) is .Ok(.Destroyed { value, .. }) {
+            release_native(value)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public security utility wrappers (`timingsafe_bcmp` / `memset_s`)
+// ---------------------------------------------------------------------------
+
+/// Constant-time equality comparison backed by `timingsafe_bcmp`.
+pub fn consttime_eq(a: [u8], b: [u8]) -> bool needs { BcryptAppleFfi } {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    if n == 0 {
+        return true
+    }
+    let all_eq = true
+    let off: u64 = 0
+    while off < n {
+        let rem = n - off
+        let chunk = if rem > STREAM_CHUNK_BYTES { STREAM_CHUNK_BYTES } else { rem }
+        let eq = BcryptAppleFfi.consttime_eq(a[off..(off + chunk)], b[off..(off + chunk)], chunk.to_u32())
+        if eq == 0 {
+            all_eq = false
+        }
+        off += chunk
+    }
+    all_eq
+}
+
+/// Securely zero `buf` via `memset_s` (not subject to dead-store elimination).
+pub fn secure_zero(mut buf: [u8]) needs { BcryptAppleFfi } {
+    let n = buf.len()
+    if n == 0 {
+        return
+    }
+    let off: u64 = 0
+    while off < n {
+        let rem = n - off
+        let chunk = if rem > STREAM_CHUNK_BYTES { STREAM_CHUNK_BYTES } else { rem }
+        BcryptAppleFfi.zero(mut buf[off..(off + chunk)], chunk.to_u32())
+        off += chunk
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn zero_vec(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(0u8)
+    }
+    v
+}
+
+priv fn checked_span(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if addr == 0 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(addr, len)).is_ok()
+}
+
+priv fn shim_err_to_status(rc: i32) -> i32 {
+    match rc {
+        SHIM_OK => STATUS_SUCCESS
+        SHIM_ERR_INVALID_PARAM => STATUS_INVALID_PARAMETER
+        SHIM_ERR_INVALID_HANDLE => STATUS_INVALID_HANDLE
+        SHIM_ERR_BUFFER_TOO_SMALL => STATUS_BUFFER_TOO_SMALL
+        SHIM_ERR_NO_MEMORY => STATUS_NO_MEMORY
+        SHIM_ERR_UNSUPPORTED => STATUS_NOT_SUPPORTED
+        SHIM_ERR_INVALID_STATE => STATUS_INVALID_HANDLE
+        SHIM_ERR_DATA_ERROR => STATUS_DATA_ERROR
+        SHIM_ERR_ALIGNMENT => STATUS_INVALID_BUFFER_SIZE
+        _ => STATUS_UNSUCCESSFUL
+    }
+}
+
+priv fn resolve_pseudo_alg(handle: u64) -> Option<AlgEntry> {
+    match handle {
+        BCRYPT_MD5_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Md5), is_hmac: false, reusable: false, mode: .Cbc })
+        BCRYPT_SHA1_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha1), is_hmac: false, reusable: false, mode: .Cbc })
+        BCRYPT_SHA256_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha256), is_hmac: false, reusable: false, mode: .Cbc })
+        BCRYPT_SHA384_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha384), is_hmac: false, reusable: false, mode: .Cbc })
+        BCRYPT_SHA512_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha512), is_hmac: false, reusable: false, mode: .Cbc })
+        BCRYPT_RNG_ALG_HANDLE => .Some(AlgEntry { kind: .Rng, is_hmac: false, reusable: false, mode: .Cbc })
+        BCRYPT_HMAC_MD5_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Md5), is_hmac: true, reusable: false, mode: .Cbc })
+        BCRYPT_HMAC_SHA1_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha1), is_hmac: true, reusable: false, mode: .Cbc })
+        BCRYPT_HMAC_SHA256_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha256), is_hmac: true, reusable: false, mode: .Cbc })
+        BCRYPT_HMAC_SHA384_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha384), is_hmac: true, reusable: false, mode: .Cbc })
+        BCRYPT_HMAC_SHA512_ALG_HANDLE => .Some(AlgEntry { kind: .Hash(.Sha512), is_hmac: true, reusable: false, mode: .Cbc })
+        BCRYPT_AES_CBC_ALG_HANDLE => .Some(AlgEntry { kind: .Aes, is_hmac: false, reusable: false, mode: .Cbc })
+        BCRYPT_AES_ECB_ALG_HANDLE => .Some(AlgEntry { kind: .Aes, is_hmac: false, reusable: false, mode: .Ecb })
+        BCRYPT_AES_CCM_ALG_HANDLE => .Some(AlgEntry { kind: .Aes, is_hmac: false, reusable: false, mode: .Ccm })
+        BCRYPT_AES_GCM_ALG_HANDLE => .Some(AlgEntry { kind: .Aes, is_hmac: false, reusable: false, mode: .Gcm })
+        _ => .None
+    }
+}
+
+priv fn resolve_alg(st: BcryptState, handle: u64) -> Option<AlgEntry> {
+    if resolve_pseudo_alg(handle) is .Some(entry) {
+        return .Some(entry)
+    }
+    if st.destroyed {
+        return .None
+    }
+    match st.handles.get(handle) {
+        .Some(.Alg(entry)) => .Some(entry)
+        _ => .None
+    }
+}
+
+priv fn resolve_obj(st: BcryptState, handle: u64) -> Option<BcryptObj> {
+    if resolve_pseudo_alg(handle) is .Some(entry) {
+        return .Some(.Alg(entry))
+    }
+    if st.destroyed {
+        return .None
+    }
+    match st.handles.get(handle) {
+        .Some(.Alg(a)) => .Some(.Alg(a))
+        .Some(.Hash(h)) => .Some(.Hash(h))
+        .Some(.Key(k)) => .Some(.Key(k))
+        .None => .None
+    }
+}
+
+priv fn resolve_hash(st: BcryptState, handle: u64) -> Option<HashEntry> {
+    if st.destroyed {
+        return .None
+    }
+    match st.handles.get(handle) {
+        .Some(.Hash(entry)) => .Some(entry)
+        _ => .None
+    }
+}
+
+priv fn resolve_key(st: BcryptState, handle: u64) -> Option<KeyEntry> {
+    if st.destroyed {
+        return .None
+    }
+    match st.handles.get(handle) {
+        .Some(.Key(entry)) => .Some(entry)
+        _ => .None
+    }
+}
+
+priv fn insert_obj(mut st: BcryptState, kind: win32_rt_base.HandleKind, obj: BcryptObj) -> Option<u64> {
+    let .Ok(h) = (try st.handles.insert(kind, obj)) else {
+        return .None
+    }
+    let _ = st.live_handles.insert(h)
+    .Some(h)
+}
+
+priv fn close_obj(mut st: BcryptState, handle: u64) -> Option<BcryptObj> {
+    let .Ok(outcome) = (try st.handles.close(handle)) else {
+        return .None
+    }
+    let _ = st.live_handles.remove(handle)
+    match outcome {
+        .Destroyed { value, .. } => .Some(value)
+        .Released { .. } => .None
+    }
+}
+
+priv fn validate_object_buf(pb_obj: u64, cb_obj: u32) -> i32 {
+    if pb_obj == 0 {
+        if cb_obj != 0 {
+            return STATUS_INVALID_PARAMETER
+        }
+        return STATUS_SUCCESS
+    }
+    if cb_obj < BCRYPT_OBJECT_SIZE {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if !checked_span(pb_obj, cb_obj.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+priv fn read_guest_wstr(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    match (try win32_rt_base.read_wstr_u16(addr, MAX_WSTR_UNITS)) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+priv fn write_prop_bytes(
+    data: [u8],
+    pb_out: u64,
+    cb_out: u32,
+    pcb_result: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let needed = data.len().to_u32()
+    if !checked_span(pcb_result, 4) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if pb_out == 0 {
+        if cb_out != 0 {
+            return STATUS_INVALID_PARAMETER
+        }
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, needed)
+        return STATUS_SUCCESS
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pcb_result, needed)
+    if cb_out < needed {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if !checked_span(pb_out, needed.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if needed > 0 {
+        port_guest_mem.GuestMemSys.write_from(pb_out, data, needed.to_u64())
+    }
+    STATUS_SUCCESS
+}
+
+priv fn write_prop_u32(
+    val: u32,
+    pb_out: u64,
+    cb_out: u32,
+    pcb_result: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [
+        (val & 0xFF).to_u8(),
+        ((val >> 8) & 0xFF).to_u8(),
+        ((val >> 16) & 0xFF).to_u8(),
+        ((val >> 24) & 0xFF).to_u8(),
+    ]
+    write_prop_bytes(buf, pb_out, cb_out, pcb_result)
+}
+
+priv fn write_prop_wstr(
+    text: str,
+    pb_out: u64,
+    cb_out: u32,
+    pcb_result: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let encoded = win32_rt_base.utf8_to_utf16le_z(text)
+    write_prop_bytes(encoded.view_of(), pb_out, cb_out, pcb_result)
+}
+
+priv fn write_prop_key_lengths(
+    min_bits: u32,
+    max_bits: u32,
+    inc_bits: u32,
+    pb_out: u64,
+    cb_out: u32,
+    pcb_result: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_le(min_bits)
+    b.push_u32_le(max_bits)
+    b.push_u32_le(inc_bits)
+    write_prop_bytes(b.view_of(), pb_out, cb_out, pcb_result)
+}
+
+priv fn parse_utf16_prop_str(pb_in: u64, cb_in: u32) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if cb_in == 0 || cb_in > MAX_PROP_INPUT_BYTES || (cb_in & 1) != 0 {
+        return .None
+    }
+    let n = cb_in.to_u64()
+    if !checked_span(pb_in, n) {
+        return .None
+    }
+    let raw = zero_vec(n)
+    port_guest_mem.GuestMemSys.read_into(pb_in, mut raw, n)
+    let use_len = n
+    if use_len >= 2 && raw[use_len - 2] == 0u8 && raw[use_len - 1] == 0u8 {
+        use_len -= 2
+    }
+    match (try win32_rt_base.utf16le_to_utf8(raw[0..use_len])) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+priv fn fill_random_guest(dst_va: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if len == 0 {
+        return STATUS_SUCCESS
+    }
+    if !checked_span(dst_va, len) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if len > MAX_STAGE_BYTES.to_u64() {
+        return STATUS_NO_MEMORY
+    }
+    let cap = if len < STREAM_CHUNK_BYTES { len } else { STREAM_CHUNK_BYTES }
+    let chunk_buf = zero_vec(cap)
+    let off: u64 = 0
+    while off < len {
+        let rem = len - off
+        let take = if rem > cap { cap } else { rem }
+        let rc = BcryptAppleFfi.random(mut chunk_buf[0..take], take.to_u32())
+        if rc != SHIM_OK {
+            BcryptAppleFfi.zero(mut chunk_buf[0..cap], cap.to_u32())
+            return shim_err_to_status(rc)
+        }
+        port_guest_mem.GuestMemSys.write_from(dst_va + off, chunk_buf[0..take], take)
+        off += take
+    }
+    BcryptAppleFfi.zero(mut chunk_buf[0..cap], cap.to_u32())
+    STATUS_SUCCESS
+}
+
+priv fn stream_hash_update(
+    native_handle: u64,
+    pb_in: u64,
+    cb_in: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    let total = cb_in.to_u64()
+    if total == 0 {
+        return STATUS_SUCCESS
+    }
+    if !checked_span(pb_in, total) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let cap = if total < STREAM_CHUNK_BYTES { total } else { STREAM_CHUNK_BYTES }
+    let chunk_buf = zero_vec(cap)
+    let off: u64 = 0
+    while off < total {
+        let rem = total - off
+        let take = if rem > cap { cap } else { rem }
+        port_guest_mem.GuestMemSys.read_into(pb_in + off, mut chunk_buf[0..take], take)
+        let rc = BcryptAppleFfi.hash_update(native_handle, chunk_buf[0..take], take.to_u32())
+        if rc != SHIM_OK {
+            BcryptAppleFfi.zero(mut chunk_buf[0..cap], cap.to_u32())
+            return shim_err_to_status(rc)
+        }
+        off += take
+    }
+    BcryptAppleFfi.zero(mut chunk_buf[0..cap], cap.to_u32())
+    STATUS_SUCCESS
+}
+
+priv fn create_native_hash(
+    alg: HashAlg,
+    is_hmac: bool,
+    reusable: bool,
+    pb_secret: u64,
+    cb_secret: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if pb_secret == 0 && cb_secret != 0 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if !is_hmac && cb_secret != 0 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let hmac_i: i32 = if is_hmac { 1 } else { 0 }
+    let reuse_i: i32 = if reusable { 1 } else { 0 }
+    let native_h: u64 = 0
+    if cb_secret == 0 {
+        let dummy: [u8; 1] = [0u8]
+        let rc = BcryptAppleFfi.hash_create(alg.shim_id(), hmac_i, reuse_i, dummy, 0, mut native_h)
+        if rc != SHIM_OK {
+            return .Err(shim_err_to_status(rc))
+        }
+        return .Ok(native_h)
+    }
+    if cb_secret > MAX_STAGE_BYTES {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    let n = cb_secret.to_u64()
+    if !checked_span(pb_secret, n) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let secret = zero_vec(n)
+    port_guest_mem.GuestMemSys.read_into(pb_secret, mut secret[0..n], n)
+    let rc = BcryptAppleFfi.hash_create(alg.shim_id(), hmac_i, reuse_i, secret[0..n], cb_secret, mut native_h)
+    secure_zero(mut secret[0..n])
+    if rc != SHIM_OK {
+        return .Err(shim_err_to_status(rc))
+    }
+    .Ok(native_h)
+}
+
+priv fn parse_alg_kind(name: str) -> Option<AlgKind> {
+    match name {
+        "MD5" => .Some(.Hash(.Md5))
+        "SHA1" => .Some(.Hash(.Sha1))
+        "SHA256" => .Some(.Hash(.Sha256))
+        "SHA384" => .Some(.Hash(.Sha384))
+        "SHA512" => .Some(.Hash(.Sha512))
+        "AES" => .Some(.Aes)
+        "RNG" => .Some(.Rng)
+        _ => .None
+    }
+}
+
+priv fn is_valid_aes_key_len(len: u32) -> bool {
+    len == 16 || len == 24 || len == 32
+}
+
+// ---------------------------------------------------------------------------
+// `bcrypt.dll` exports (19)
+// ---------------------------------------------------------------------------
+
+/// `BCryptOpenAlgorithmProvider(phAlgorithm, pszAlgId, pszImplementation, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_open_algorithm_provider(
+    mut st: BcryptState,
+    ph_algorithm: u64,
+    psz_alg_id: u64,
+    psz_implementation: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return STATUS_UNSUCCESSFUL
+    }
+    if ph_algorithm == 0 || psz_alg_id == 0 || !checked_span(ph_algorithm, 8) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (dw_flags & (std.u32.MAX ^ OPEN_ALG_FLAGS_MASK)) != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(alg_name) = read_guest_wstr(psz_alg_id) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if psz_implementation != 0 {
+        let .Some(impl_name) = read_guest_wstr(psz_implementation) else {
+            return STATUS_INVALID_PARAMETER
+        }
+        if impl_name != MS_PRIMITIVE_PROVIDER {
+            return STATUS_NOT_FOUND
+        }
+    }
+    let .Some(kind) = parse_alg_kind(alg_name) else {
+        return STATUS_NOT_FOUND
+    }
+    let is_hmac = (dw_flags & BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0
+    let reusable = (dw_flags & BCRYPT_HASH_REUSABLE_FLAG) != 0
+    if !(kind is .Hash(_)) && (is_hmac || reusable) {
+        return STATUS_NOT_SUPPORTED
+    }
+    let entry = AlgEntry { kind, is_hmac, reusable, mode: .Cbc }
+    let .Some(handle) = insert_obj(mut st, .Other, .Alg(entry)) else {
+        return STATUS_NO_MEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ph_algorithm, handle)
+    STATUS_SUCCESS
+}
+
+/// `BCryptCloseAlgorithmProvider(hAlgorithm, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_close_algorithm_provider(
+    mut st: BcryptState,
+    h_algorithm: u64,
+    dw_flags: u32,
+) -> i32 {
+    if dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if st.destroyed || resolve_pseudo_alg(h_algorithm).is_some() {
+        return STATUS_INVALID_HANDLE
+    }
+    match st.handles.get(h_algorithm) {
+        .Some(.Alg(_)) => {}
+        _ => return STATUS_INVALID_HANDLE
+    }
+    let _ = close_obj(mut st, h_algorithm)
+    STATUS_SUCCESS
+}
+
+/// `BCryptGetProperty(hObject, pszProperty, pbOutput, cbOutput, pcbResult, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_get_property(
+    st: BcryptState,
+    h_object: u64,
+    psz_property: u64,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psz_property == 0 || pcb_result == 0 || dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(obj) = resolve_obj(st, h_object) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Some(prop) = read_guest_wstr(psz_property) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    match obj {
+        .Alg(alg) => match prop {
+            "AlgorithmName" => write_prop_wstr(alg.kind.name(), pb_output, cb_output, pcb_result)
+            "ObjectLength" => match alg.kind {
+                .Rng => STATUS_NOT_SUPPORTED
+                _ => write_prop_u32(BCRYPT_OBJECT_SIZE, pb_output, cb_output, pcb_result)
+            }
+            "HashDigestLength" => match alg.kind {
+                .Hash(h) => write_prop_u32(h.digest_len(), pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
+            }
+            "HashBlockLength" => match alg.kind {
+                .Hash(h) => write_prop_u32(h.block_len(), pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
+            }
+            "BlockLength" => match alg.kind {
+                .Aes => write_prop_u32(BCRYPT_AES_BLOCK_LENGTH, pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
+            }
+            "KeyLength" | "KeyStrength" => match alg.kind {
+                .Aes => write_prop_u32(128, pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
+            }
+            "KeyLengths" => match alg.kind {
+                .Aes => write_prop_key_lengths(128, 256, 64, pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
+            }
+            "BlockSizeList" => match alg.kind {
+                .Aes => write_prop_u32(BCRYPT_AES_BLOCK_LENGTH, pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
+            }
+            "ChainingMode" => match alg.kind {
+                .Aes => write_prop_wstr(alg.mode.name(), pb_output, cb_output, pcb_result)
+                _ => STATUS_NOT_SUPPORTED
+            }
+            _ => STATUS_NOT_SUPPORTED
+        }
+        .Hash(h) => match prop {
+            "AlgorithmName" => write_prop_wstr(h.alg.name(), pb_output, cb_output, pcb_result)
+            "ObjectLength" => write_prop_u32(BCRYPT_OBJECT_SIZE, pb_output, cb_output, pcb_result)
+            "HashDigestLength" => write_prop_u32(h.alg.digest_len(), pb_output, cb_output, pcb_result)
+            "HashBlockLength" => write_prop_u32(h.alg.block_len(), pb_output, cb_output, pcb_result)
+            "IsReusableHash" => write_prop_u32(if h.reusable { 1 } else { 0 }, pb_output, cb_output, pcb_result)
+            _ => STATUS_NOT_SUPPORTED
+        }
+        .Key(k) => match prop {
+            "AlgorithmName" => write_prop_wstr(BCRYPT_AES_ALGORITHM, pb_output, cb_output, pcb_result)
+            "ObjectLength" => write_prop_u32(BCRYPT_OBJECT_SIZE, pb_output, cb_output, pcb_result)
+            "BlockLength" => write_prop_u32(BCRYPT_AES_BLOCK_LENGTH, pb_output, cb_output, pcb_result)
+            "KeyLength" | "KeyStrength" => write_prop_u32(k.key_bits, pb_output, cb_output, pcb_result)
+            "KeyLengths" => write_prop_key_lengths(128, 256, 64, pb_output, cb_output, pcb_result)
+            "BlockSizeList" => write_prop_u32(BCRYPT_AES_BLOCK_LENGTH, pb_output, cb_output, pcb_result)
+            "ChainingMode" => write_prop_wstr(k.mode.name(), pb_output, cb_output, pcb_result)
+            _ => STATUS_NOT_SUPPORTED
+        }
+    }
+}
+
+/// `BCryptSetProperty(hObject, pszProperty, pbInput, cbInput, dwFlags) -> NTSTATUS`.
+///
+/// Only `ChainingMode` on AES algorithm and key handles is mutable.
+/// `ChainingModeGCM`, `ChainingModeCCM`, and `ChainingModeCFB` return `STATUS_NOT_SUPPORTED`.
+pub fn bcrypt_set_property(
+    mut st: BcryptState,
+    h_object: u64,
+    psz_property: u64,
+    pb_input: u64,
+    cb_input: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if psz_property == 0 || pb_input == 0 || dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if st.destroyed || resolve_pseudo_alg(h_object).is_some() {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Some(obj) = st.handles.get(h_object) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Some(prop) = read_guest_wstr(psz_property) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if prop != BCRYPT_CHAINING_MODE {
+        return STATUS_NOT_SUPPORTED
+    }
+    let .Some(mode_name) = parse_utf16_prop_str(pb_input, cb_input) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let new_mode: ChainMode = match mode_name {
+        "ChainingModeECB" => .Ecb
+        "ChainingModeCBC" => .Cbc
+        "ChainingModeCTR" => .Ctr
+        "ChainingModeGCM" | "ChainingModeCCM" | "ChainingModeCFB" | "ChainingModeN/A" => {
+            return STATUS_NOT_SUPPORTED
+        }
+        _ => return STATUS_NOT_SUPPORTED
+    }
+    match obj {
+        .Alg(alg) => {
+            if !(alg.kind is .Aes) {
+                return STATUS_NOT_SUPPORTED
+            }
+            let updated = AlgEntry {
+                kind: alg.kind
+                is_hmac: alg.is_hmac
+                reusable: alg.reusable
+                mode: new_mode
+            }
+            let _ = st.handles.get_mut(h_object) { slot =>
+                slot = .Alg(updated)
+            }
+            STATUS_SUCCESS
+        }
+        .Key(k) => {
+            let rc = BcryptAppleFfi.cipher_set_mode(k.native_handle, new_mode.shim_id())
+            if rc != SHIM_OK {
+                return shim_err_to_status(rc)
+            }
+            let updated = KeyEntry {
+                mode: new_mode
+                key_bits: k.key_bits
+                native_handle: k.native_handle
+            }
+            let _ = st.handles.get_mut(h_object) { slot =>
+                slot = .Key(updated)
+            }
+            STATUS_SUCCESS
+        }
+        .Hash(_) => STATUS_NOT_SUPPORTED
+    }
+}
+
+/// `BCryptGenRandom(hAlgorithm, pbBuffer, cbBuffer, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_gen_random(
+    st: BcryptState,
+    h_algorithm: u64,
+    pb_buffer: u64,
+    cb_buffer: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if (dw_flags & (std.u32.MAX ^ GEN_RANDOM_FLAGS_MASK)) != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (dw_flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0 {
+        if h_algorithm != 0 {
+            return STATUS_INVALID_PARAMETER
+        }
+    } else {
+        let .Some(alg) = resolve_alg(st, h_algorithm) else {
+            return STATUS_INVALID_HANDLE
+        }
+        if !(alg.kind is .Rng) {
+            return STATUS_NOT_SUPPORTED
+        }
+    }
+    if cb_buffer == 0 {
+        return STATUS_SUCCESS
+    }
+    if pb_buffer == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    fill_random_guest(pb_buffer, cb_buffer.to_u64())
+}
+
+/// `BCryptCreateHash(hAlgorithm, phHash, pbHashObject, cbHashObject, pbSecret, cbSecret, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_create_hash(
+    mut st: BcryptState,
+    h_algorithm: u64,
+    ph_hash: u64,
+    pb_hash_object: u64,
+    cb_hash_object: u32,
+    pb_secret: u64,
+    cb_secret: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if st.destroyed {
+        return STATUS_UNSUCCESSFUL
+    }
+    if ph_hash == 0 || !checked_span(ph_hash, 8) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (dw_flags & (std.u32.MAX ^ BCRYPT_HASH_REUSABLE_FLAG)) != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let obj_rc = validate_object_buf(pb_hash_object, cb_hash_object)
+    if obj_rc != STATUS_SUCCESS {
+        return obj_rc
+    }
+    let .Some(alg) = resolve_alg(st, h_algorithm) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Hash(hash_alg) = alg.kind else {
+        return STATUS_NOT_SUPPORTED
+    }
+    let reusable = alg.reusable || ((dw_flags & BCRYPT_HASH_REUSABLE_FLAG) != 0)
+    let native_h = match create_native_hash(hash_alg, alg.is_hmac, reusable, pb_secret, cb_secret) {
+        .Ok(h) => h
+        .Err(status) => return status
+    }
+    let entry = HashEntry {
+        alg: hash_alg
+        is_hmac: alg.is_hmac
+        reusable
+        finished: false
+        native_handle: native_h
+    }
+    let .Some(handle) = insert_obj(mut st, .Other, .Hash(entry)) else {
+        let _ = BcryptAppleFfi.hash_destroy(native_h)
+        return STATUS_NO_MEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ph_hash, handle)
+    STATUS_SUCCESS
+}
+
+/// `BCryptDuplicateHash(hHash, phNewHash, pbHashObject, cbHashObject, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_duplicate_hash(
+    mut st: BcryptState,
+    h_hash: u64,
+    ph_new_hash: u64,
+    pb_hash_object: u64,
+    cb_hash_object: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if ph_new_hash == 0 || !checked_span(ph_new_hash, 8) || dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let obj_rc = validate_object_buf(pb_hash_object, cb_hash_object)
+    if obj_rc != STATUS_SUCCESS {
+        return obj_rc
+    }
+    let .Some(src) = resolve_hash(st, h_hash) else {
+        return STATUS_INVALID_HANDLE
+    }
+    if src.finished {
+        return STATUS_INVALID_HANDLE
+    }
+    let new_native: u64 = 0
+    let rc = BcryptAppleFfi.hash_duplicate(src.native_handle, mut new_native)
+    if rc != SHIM_OK {
+        return shim_err_to_status(rc)
+    }
+    let entry = HashEntry {
+        alg: src.alg
+        is_hmac: src.is_hmac
+        reusable: src.reusable
+        finished: false
+        native_handle: new_native
+    }
+    let .Some(handle) = insert_obj(mut st, .Other, .Hash(entry)) else {
+        let _ = BcryptAppleFfi.hash_destroy(new_native)
+        return STATUS_NO_MEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ph_new_hash, handle)
+    STATUS_SUCCESS
+}
+
+/// `BCryptHashData(hHash, pbInput, cbInput, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_hash_data(
+    st: BcryptState,
+    h_hash: u64,
+    pb_input: u64,
+    cb_input: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if pb_input == 0 && cb_input != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(entry) = resolve_hash(st, h_hash) else {
+        return STATUS_INVALID_HANDLE
+    }
+    if entry.finished {
+        return STATUS_INVALID_HANDLE
+    }
+    stream_hash_update(entry.native_handle, pb_input, cb_input)
+}
+
+/// `BCryptFinishHash(hHash, pbOutput, cbOutput, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_finish_hash(
+    mut st: BcryptState,
+    h_hash: u64,
+    pb_output: u64,
+    cb_output: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if pb_output == 0 || dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(entry) = resolve_hash(st, h_hash) else {
+        return STATUS_INVALID_HANDLE
+    }
+    if entry.finished {
+        return STATUS_INVALID_HANDLE
+    }
+    let digest_len = entry.alg.digest_len()
+    if cb_output != digest_len || !checked_span(pb_output, digest_len.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let out_buf: [u8; 64] = [0u8; 64]
+    let n = digest_len.to_u64()
+    let rc = BcryptAppleFfi.hash_finish(entry.native_handle, mut out_buf[0..n], digest_len)
+    if rc != SHIM_OK {
+        BcryptAppleFfi.zero(mut out_buf[0..64], 64)
+        return shim_err_to_status(rc)
+    }
+    if !entry.reusable {
+        let done_entry = HashEntry {
+            alg: entry.alg
+            is_hmac: entry.is_hmac
+            reusable: false
+            finished: true
+            native_handle: entry.native_handle
+        }
+        let _ = st.handles.get_mut(h_hash) { slot =>
+            slot = .Hash(done_entry)
+        }
+    }
+    port_guest_mem.GuestMemSys.write_from(pb_output, out_buf[0..n], n)
+    BcryptAppleFfi.zero(mut out_buf[0..64], 64)
+    STATUS_SUCCESS
+}
+
+/// `BCryptDestroyHash(hHash) -> NTSTATUS`.
+pub fn bcrypt_destroy_hash(
+    mut st: BcryptState,
+    h_hash: u64,
+) -> i32 needs { BcryptAppleFfi } {
+    let .Some(entry) = resolve_hash(st, h_hash) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let _ = close_obj(mut st, h_hash)
+    let _ = BcryptAppleFfi.hash_destroy(entry.native_handle)
+    STATUS_SUCCESS
+}
+
+/// `BCryptHash(hAlgorithm, pbSecret, cbSecret, pbInput, cbInput, pbOutput, cbOutput) -> NTSTATUS`.
+pub fn bcrypt_hash(
+    st: BcryptState,
+    h_algorithm: u64,
+    pb_secret: u64,
+    cb_secret: u32,
+    pb_input: u64,
+    cb_input: u32,
+    pb_output: u64,
+    cb_output: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if pb_output == 0 || (pb_input == 0 && cb_input != 0) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(alg) = resolve_alg(st, h_algorithm) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Hash(hash_alg) = alg.kind else {
+        return STATUS_NOT_SUPPORTED
+    }
+    let digest_len = hash_alg.digest_len()
+    if cb_output != digest_len || !checked_span(pb_output, digest_len.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let native_h = match create_native_hash(hash_alg, alg.is_hmac, false, pb_secret, cb_secret) {
+        .Ok(h) => h
+        .Err(status) => return status
+    }
+    let upd_rc = stream_hash_update(native_h, pb_input, cb_input)
+    if upd_rc != STATUS_SUCCESS {
+        let _ = BcryptAppleFfi.hash_destroy(native_h)
+        return upd_rc
+    }
+    let out_buf: [u8; 64] = [0u8; 64]
+    let n = digest_len.to_u64()
+    let fin_rc = BcryptAppleFfi.hash_finish(native_h, mut out_buf[0..n], digest_len)
+    let _ = BcryptAppleFfi.hash_destroy(native_h)
+    if fin_rc != SHIM_OK {
+        BcryptAppleFfi.zero(mut out_buf[0..64], 64)
+        return shim_err_to_status(fin_rc)
+    }
+    port_guest_mem.GuestMemSys.write_from(pb_output, out_buf[0..n], n)
+    BcryptAppleFfi.zero(mut out_buf[0..64], 64)
+    STATUS_SUCCESS
+}
+
+/// `BCryptGenerateSymmetricKey(hAlgorithm, phKey, pbKeyObject, cbKeyObject, pbSecret, cbSecret, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_generate_symmetric_key(
+    mut st: BcryptState,
+    h_algorithm: u64,
+    ph_key: u64,
+    pb_key_object: u64,
+    cb_key_object: u32,
+    pb_secret: u64,
+    cb_secret: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if st.destroyed {
+        return STATUS_UNSUCCESSFUL
+    }
+    if ph_key == 0 || pb_secret == 0 || !checked_span(ph_key, 8) || dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let obj_rc = validate_object_buf(pb_key_object, cb_key_object)
+    if obj_rc != STATUS_SUCCESS {
+        return obj_rc
+    }
+    let .Some(alg) = resolve_alg(st, h_algorithm) else {
+        return STATUS_INVALID_HANDLE
+    }
+    if !(alg.kind is .Aes) {
+        return STATUS_NOT_SUPPORTED
+    }
+    if !alg.mode.is_supported() {
+        return STATUS_NOT_SUPPORTED
+    }
+    if !is_valid_aes_key_len(cb_secret) || !checked_span(pb_secret, cb_secret.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let key_buf: [u8; 32] = [0u8; 32]
+    let n = cb_secret.to_u64()
+    port_guest_mem.GuestMemSys.read_into(pb_secret, mut key_buf[0..n], n)
+    let native_h: u64 = 0
+    let rc = BcryptAppleFfi.cipher_create(SHIM_CIPHER_AES, alg.mode.shim_id(), key_buf[0..n], cb_secret, mut native_h)
+    BcryptAppleFfi.zero(mut key_buf[0..32], 32)
+    if rc != SHIM_OK {
+        return shim_err_to_status(rc)
+    }
+    let entry = KeyEntry {
+        mode: alg.mode
+        key_bits: cb_secret * 8
+        native_handle: native_h
+    }
+    let .Some(handle) = insert_obj(mut st, .Other, .Key(entry)) else {
+        let _ = BcryptAppleFfi.cipher_destroy(native_h)
+        return STATUS_NO_MEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ph_key, handle)
+    STATUS_SUCCESS
+}
+
+/// `BCryptDuplicateKey(hKey, phNewKey, pbKeyObject, cbKeyObject, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_duplicate_key(
+    mut st: BcryptState,
+    h_key: u64,
+    ph_new_key: u64,
+    pb_key_object: u64,
+    cb_key_object: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if ph_new_key == 0 || !checked_span(ph_new_key, 8) || dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let obj_rc = validate_object_buf(pb_key_object, cb_key_object)
+    if obj_rc != STATUS_SUCCESS {
+        return obj_rc
+    }
+    let .Some(src) = resolve_key(st, h_key) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let new_native: u64 = 0
+    let rc = BcryptAppleFfi.cipher_duplicate(src.native_handle, mut new_native)
+    if rc != SHIM_OK {
+        return shim_err_to_status(rc)
+    }
+    let entry = KeyEntry {
+        mode: src.mode
+        key_bits: src.key_bits
+        native_handle: new_native
+    }
+    let .Some(handle) = insert_obj(mut st, .Other, .Key(entry)) else {
+        let _ = BcryptAppleFfi.cipher_destroy(new_native)
+        return STATUS_NO_MEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ph_new_key, handle)
+    STATUS_SUCCESS
+}
+
+/// `BCryptExportKey(hKey, hExportKey, pszBlobType, pbOutput, cbOutput, pcbResult, dwFlags) -> NTSTATUS`.
+///
+/// Supports `BCRYPT_KEY_DATA_BLOB` (`"KeyDataBlob"`) with `hExportKey == 0`.
+/// Key wrapping and all other blob types return `STATUS_NOT_SUPPORTED`.
+pub fn bcrypt_export_key(
+    st: BcryptState,
+    h_key: u64,
+    h_export_key: u64,
+    psz_blob_type: u64,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if psz_blob_type == 0 || pcb_result == 0 || !checked_span(pcb_result, 4) || dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if h_export_key != 0 {
+        return STATUS_NOT_SUPPORTED
+    }
+    let .Some(entry) = resolve_key(st, h_key) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Some(blob_type) = read_guest_wstr(psz_blob_type) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if blob_type != BCRYPT_KEY_DATA_BLOB {
+        return STATUS_NOT_SUPPORTED
+    }
+    let key_len = entry.key_bits / 8
+    let needed = BCRYPT_KEY_DATA_BLOB_HEADER_SIZE + key_len
+    if pb_output == 0 {
+        if cb_output != 0 {
+            return STATUS_INVALID_PARAMETER
+        }
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, needed)
+        return STATUS_SUCCESS
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pcb_result, needed)
+    if cb_output < needed {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if !checked_span(pb_output, needed.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let blob: [u8; 44] = [0u8; 44]
+    let out_len: u32 = 0
+    let klen_u64 = key_len.to_u64()
+    let rc = BcryptAppleFfi.cipher_export_raw(
+        entry.native_handle,
+        mut blob[12..(12 + klen_u64)],
+        key_len,
+        mut out_len,
+    )
+    if rc != SHIM_OK || out_len != key_len {
+        BcryptAppleFfi.zero(mut blob[0..44], 44)
+        return if rc != SHIM_OK { shim_err_to_status(rc) } else { STATUS_UNSUCCESSFUL }
+    }
+    std.bytes.store_u32_le_slice(mut blob[0..4], 0, BCRYPT_KEY_DATA_BLOB_MAGIC)
+    std.bytes.store_u32_le_slice(mut blob[4..8], 0, BCRYPT_KEY_DATA_BLOB_VERSION1)
+    std.bytes.store_u32_le_slice(mut blob[8..12], 0, key_len)
+    port_guest_mem.GuestMemSys.write_from(pb_output, blob[0..needed.to_u64()], needed.to_u64())
+    BcryptAppleFfi.zero(mut blob[0..44], 44)
+    STATUS_SUCCESS
+}
+
+/// `BCryptImportKey(hAlgorithm, hImportKey, pszBlobType, phKey, pbKeyObject, cbKeyObject, pbInput, cbInput, dwFlags) -> NTSTATUS`.
+///
+/// Supports `BCRYPT_KEY_DATA_BLOB` (`"KeyDataBlob"`) with `hImportKey == 0`.
+/// Key unwrapping and all other blob types return `STATUS_NOT_SUPPORTED`.
+pub fn bcrypt_import_key(
+    mut st: BcryptState,
+    h_algorithm: u64,
+    h_import_key: u64,
+    psz_blob_type: u64,
+    ph_key: u64,
+    pb_key_object: u64,
+    cb_key_object: u32,
+    pb_input: u64,
+    cb_input: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if st.destroyed {
+        return STATUS_UNSUCCESSFUL
+    }
+    if psz_blob_type == 0 || ph_key == 0 || pb_input == 0 || dw_flags != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if h_import_key != 0 {
+        return STATUS_NOT_SUPPORTED
+    }
+    let .Some(blob_type) = read_guest_wstr(psz_blob_type) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if blob_type != BCRYPT_KEY_DATA_BLOB {
+        return STATUS_NOT_SUPPORTED
+    }
+    if cb_input < BCRYPT_KEY_DATA_BLOB_HEADER_SIZE || !checked_span(pb_input, cb_input.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let magic = port_guest_mem.GuestMemSys.rd_u32(pb_input)
+    let version = port_guest_mem.GuestMemSys.rd_u32(pb_input + 4)
+    let key_len = port_guest_mem.GuestMemSys.rd_u32(pb_input + 8)
+    if magic != BCRYPT_KEY_DATA_BLOB_MAGIC || version != BCRYPT_KEY_DATA_BLOB_VERSION1 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if key_len > cb_input - BCRYPT_KEY_DATA_BLOB_HEADER_SIZE {
+        return STATUS_INVALID_PARAMETER
+    }
+    bcrypt_generate_symmetric_key(
+        mut st,
+        h_algorithm,
+        ph_key,
+        pb_key_object,
+        cb_key_object,
+        pb_input + BCRYPT_KEY_DATA_BLOB_HEADER_SIZE.to_u64(),
+        key_len,
+        0,
+    )
+}
+
+priv fn bcrypt_crypt_common(
+    st: BcryptState,
+    is_encrypt: bool,
+    h_key: u64,
+    pb_input: u64,
+    cb_input: u32,
+    p_padding_info: u64,
+    pb_iv: u64,
+    cb_iv: u32,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if pcb_result == 0 || !checked_span(pcb_result, 4) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (pb_input == 0 && cb_input != 0) || (pb_iv == 0 && cb_iv != 0) || (pb_output == 0 && cb_output != 0) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if p_padding_info != 0 {
+        return STATUS_NOT_SUPPORTED
+    }
+    if (dw_flags & (std.u32.MAX ^ BCRYPT_BLOCK_PADDING)) != 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(entry) = resolve_key(st, h_key) else {
+        return STATUS_INVALID_HANDLE
+    }
+    if !entry.mode.is_supported() {
+        return STATUS_NOT_SUPPORTED
+    }
+    let pkcs7 = (dw_flags & BCRYPT_BLOCK_PADDING) != 0
+    if (entry.mode is .Ctr) && pkcs7 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let uses_iv = (entry.mode is .Cbc) || (entry.mode is .Ctr)
+    if uses_iv && pb_iv != 0 && cb_iv != BCRYPT_AES_BLOCK_LENGTH {
+        return STATUS_INVALID_PARAMETER
+    }
+    if uses_iv && pb_iv != 0 && !checked_span(pb_iv, BCRYPT_AES_BLOCK_LENGTH.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if cb_input > MAX_STAGE_BYTES {
+        return STATUS_NO_MEMORY
+    }
+
+    let enc_i: i32 = if is_encrypt { 1 } else { 0 }
+    let pad_i: i32 = if pkcs7 { 1 } else { 0 }
+    let dummy_iv: [u8; 1] = [0u8]
+    let dummy_in: [u8; 1] = [0u8]
+    let dummy_out: [u8; 1] = [0u8]
+    let upper_needed: u32 = 0
+    let q_rc = BcryptAppleFfi.cipher_crypt(
+        entry.native_handle,
+        enc_i,
+        pad_i,
+        1,
+        mut dummy_iv,
+        0,
+        dummy_in,
+        cb_input,
+        mut dummy_out,
+        0,
+        mut upper_needed,
+    )
+    if q_rc != SHIM_OK {
+        return shim_err_to_status(q_rc)
+    }
+
+    if pb_output == 0 {
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, upper_needed)
+        return STATUS_SUCCESS
+    }
+    if !checked_span(pb_input, cb_input.to_u64()) || !checked_span(pb_output, cb_output.to_u64()) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (is_encrypt || !pkcs7) && cb_output < upper_needed {
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, upper_needed)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if upper_needed == 0 {
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, 0)
+        return STATUS_SUCCESS
+    }
+
+    // For PKCS7 decrypt, stage into the full upper bound (`cb_input`) so the
+    // exact unpadded length is known even when the caller supplies the exact
+    // unpadded `cb_output < cb_input`, while never allocating huge `cb_output`.
+    let stage_out_len = upper_needed.to_u64()
+    let in_len_u64 = cb_input.to_u64()
+    let in_alloc = if in_len_u64 > 0 { in_len_u64 } else { 1 }
+    let in_buf = zero_vec(in_alloc)
+    if in_len_u64 > 0 {
+        port_guest_mem.GuestMemSys.read_into(pb_input, mut in_buf[0..in_len_u64], in_len_u64)
+    }
+    let out_buf = zero_vec(stage_out_len)
+    let iv_buf: [u8; 16] = [0u8; 16]
+    let has_iv = uses_iv && pb_iv != 0
+    if has_iv {
+        port_guest_mem.GuestMemSys.read_into(pb_iv, mut iv_buf[0..16], 16)
+    }
+    let iv_arg_len: u32 = if has_iv { BCRYPT_AES_BLOCK_LENGTH } else { 0 }
+    let actual_len: u32 = 0
+    let rc = BcryptAppleFfi.cipher_crypt(
+        entry.native_handle,
+        enc_i,
+        pad_i,
+        0,
+        mut iv_buf[0..16],
+        iv_arg_len,
+        in_buf[0..in_alloc],
+        cb_input,
+        mut out_buf[0..stage_out_len],
+        upper_needed,
+        mut actual_len,
+    )
+    if rc != SHIM_OK {
+        secure_zero(mut in_buf[0..in_alloc])
+        secure_zero(mut out_buf[0..stage_out_len])
+        BcryptAppleFfi.zero(mut iv_buf[0..16], 16)
+        if rc == SHIM_ERR_BUFFER_TOO_SMALL {
+            port_guest_mem.GuestMemSys.wr_u32(pcb_result, actual_len)
+        }
+        return shim_err_to_status(rc)
+    }
+    if actual_len > cb_output {
+        secure_zero(mut in_buf[0..in_alloc])
+        secure_zero(mut out_buf[0..stage_out_len])
+        BcryptAppleFfi.zero(mut iv_buf[0..16], 16)
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, actual_len)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if actual_len > 0 {
+        port_guest_mem.GuestMemSys.write_from(pb_output, out_buf[0..actual_len.to_u64()], actual_len.to_u64())
+    }
+    if has_iv {
+        port_guest_mem.GuestMemSys.write_from(pb_iv, iv_buf[0..16], 16)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pcb_result, actual_len)
+    secure_zero(mut in_buf[0..in_alloc])
+    secure_zero(mut out_buf[0..stage_out_len])
+    BcryptAppleFfi.zero(mut iv_buf[0..16], 16)
+    STATUS_SUCCESS
+}
+
+/// `BCryptEncrypt(hKey, pbInput, cbInput, pPaddingInfo, pbIV, cbIV, pbOutput, cbOutput, pcbResult, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_encrypt(
+    st: BcryptState,
+    h_key: u64,
+    pb_input: u64,
+    cb_input: u32,
+    p_padding_info: u64,
+    pb_iv: u64,
+    cb_iv: u32,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    bcrypt_crypt_common(
+        st, true, h_key, pb_input, cb_input, p_padding_info,
+        pb_iv, cb_iv, pb_output, cb_output, pcb_result, dw_flags,
+    )
+}
+
+/// `BCryptDecrypt(hKey, pbInput, cbInput, pPaddingInfo, pbIV, cbIV, pbOutput, cbOutput, pcbResult, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_decrypt(
+    st: BcryptState,
+    h_key: u64,
+    pb_input: u64,
+    cb_input: u32,
+    p_padding_info: u64,
+    pb_iv: u64,
+    cb_iv: u32,
+    pb_output: u64,
+    cb_output: u32,
+    pcb_result: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    bcrypt_crypt_common(
+        st, false, h_key, pb_input, cb_input, p_padding_info,
+        pb_iv, cb_iv, pb_output, cb_output, pcb_result, dw_flags,
+    )
+}
+
+/// `BCryptDestroyKey(hKey) -> NTSTATUS`.
+pub fn bcrypt_destroy_key(
+    mut st: BcryptState,
+    h_key: u64,
+) -> i32 needs { BcryptAppleFfi } {
+    let .Some(entry) = resolve_key(st, h_key) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let _ = close_obj(mut st, h_key)
+    let _ = BcryptAppleFfi.cipher_destroy(entry.native_handle)
+    STATUS_SUCCESS
+}
+
+/// `BCryptDeriveKeyPBKDF2(hPrf, pbPassword, cbPassword, pbSalt, cbSalt, cIterations, pbDerivedKey, cbDerivedKey, dwFlags) -> NTSTATUS`.
+pub fn bcrypt_derive_key_pbkdf2(
+    st: BcryptState,
+    h_prf: u64,
+    pb_password: u64,
+    cb_password: u32,
+    pb_salt: u64,
+    cb_salt: u32,
+    c_iterations: u64,
+    pb_derived_key: u64,
+    cb_derived_key: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if dw_flags != 0 || c_iterations == 0 || c_iterations > std.u32.MAX.to_u64() {
+        return STATUS_INVALID_PARAMETER
+    }
+    if pb_derived_key == 0 || cb_derived_key == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (pb_password == 0 && cb_password != 0) || (pb_salt == 0 && cb_salt != 0) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(alg) = resolve_alg(st, h_prf) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Hash(hash_alg) = alg.kind else {
+        return STATUS_NOT_SUPPORTED
+    }
+    if !alg.is_hmac {
+        return STATUS_INVALID_PARAMETER
+    }
+    if hash_alg is .Md5 {
+        return STATUS_NOT_SUPPORTED
+    }
+    if cb_password > MAX_STAGE_BYTES || cb_salt > MAX_STAGE_BYTES || cb_derived_key > MAX_STAGE_BYTES {
+        return STATUS_NO_MEMORY
+    }
+    let pw_len = cb_password.to_u64()
+    let salt_len = cb_salt.to_u64()
+    let out_len = cb_derived_key.to_u64()
+    if !checked_span(pb_password, pw_len) || !checked_span(pb_salt, salt_len) || !checked_span(pb_derived_key, out_len) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let pw_alloc = if pw_len > 0 { pw_len } else { 1 }
+    let salt_alloc = if salt_len > 0 { salt_len } else { 1 }
+    let pw_buf = zero_vec(pw_alloc)
+    let salt_buf = zero_vec(salt_alloc)
+    let out_buf = zero_vec(out_len)
+    if pw_len > 0 {
+        port_guest_mem.GuestMemSys.read_into(pb_password, mut pw_buf[0..pw_len], pw_len)
+    }
+    if salt_len > 0 {
+        port_guest_mem.GuestMemSys.read_into(pb_salt, mut salt_buf[0..salt_len], salt_len)
+    }
+    let rc = BcryptAppleFfi.pbkdf2(
+        hash_alg.shim_id(),
+        pw_buf[0..pw_alloc],
+        cb_password,
+        salt_buf[0..salt_alloc],
+        cb_salt,
+        c_iterations,
+        mut out_buf[0..out_len],
+        cb_derived_key,
+    )
+    if rc == SHIM_OK {
+        port_guest_mem.GuestMemSys.write_from(pb_derived_key, out_buf[0..out_len], out_len)
+    }
+    secure_zero(mut pw_buf[0..pw_alloc])
+    secure_zero(mut salt_buf[0..salt_alloc])
+    secure_zero(mut out_buf[0..out_len])
+    shim_err_to_status(rc)
+}
+
+// ---------------------------------------------------------------------------
+// `bcryptprimitives.dll` and `cryptbase.dll` exports (2)
+// ---------------------------------------------------------------------------
+
+/// `bcryptprimitives.dll!ProcessPrng(PBYTE pbData, SIZE_T cbData) -> BOOL`.
+pub fn process_prng(
+    pb_data: u64,
+    cb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if cb_data == 0 {
+        return win32_abi_core.TRUE
+    }
+    if pb_data == 0 {
+        return win32_abi_core.FALSE
+    }
+    if fill_random_guest(pb_data, cb_data) == STATUS_SUCCESS {
+        win32_abi_core.TRUE
+    } else {
+        win32_abi_core.FALSE
+    }
+}
+
+/// `cryptbase.dll!SystemFunction036` (`advapi32.dll!SystemFunction036` /
+/// `RtlGenRandom(PVOID RandomBuffer, ULONG RandomBufferLength) -> BOOLEAN`).
+pub fn system_function_036(
+    random_buffer: u64,
+    random_buffer_length: u32,
+) -> u8 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    if random_buffer_length == 0 {
+        return 1u8
+    }
+    if random_buffer == 0 {
+        return 0u8
+    }
+    if fill_random_guest(random_buffer, random_buffer_length.to_u64()) == STATUS_SUCCESS {
+        1u8
+    } else {
+        0u8
+    }
+}

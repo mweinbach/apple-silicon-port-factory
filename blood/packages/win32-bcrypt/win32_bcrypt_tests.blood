@@ -1,0 +1,897 @@
+/// Known-answer, edge-case, unaligned-VA, handle-lifecycle, and Win64 dispatch
+/// tests for `win32_bcrypt` (`bcrypt.dll`, `bcryptprimitives.dll`, `cryptbase.dll`).
+namespace win32_bcrypt
+
+priv const TEST_PAGE_SIZE: u64 = 16_384
+
+priv fn alloc_guest_page() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, 0)
+    assert va != 0
+    va
+}
+
+priv fn free_guest_page(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let rc = port_guest_mem.GuestMemSys.vm_free(va, TEST_PAGE_SIZE)
+    assert rc == 0
+}
+
+priv fn write_guest_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if data.len() > 0 {
+        port_guest_mem.GuestMemSys.write_from(va, data, data.len())
+    }
+}
+
+priv fn write_guest_wstr(va: u64, text: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    write_guest_bytes(va, enc.view_of())
+    enc.len().to_u32()
+}
+
+priv fn read_guest_hex(va: u64, len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let hex_chars: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(len * 2)
+    for i in 0..len {
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        out.push_byte(hex_chars[((b >> 4) & 0xF).to_u64()])
+        out.push_byte(hex_chars[(b & 0xF).to_u64()])
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            "<invalid-utf8>"
+        }
+    }
+}
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { return c - 48u8 }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8) + 10u8 }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8) + 10u8 }
+    0u8
+}
+
+priv fn write_guest_hex(va: u64, hex: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(hex)
+    let pairs = raw.len() / 2
+    for i in 0..pairs {
+        let hi = hex_nibble(raw[i * 2])
+        let lo = hex_nibble(raw[i * 2 + 1])
+        port_guest_mem.GuestMemSys.wr_u8(va + i, (hi << 4) | lo)
+    }
+    pairs.to_u32()
+}
+
+priv fn write_guest_ascii(va: u64, text: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    write_guest_bytes(va, raw.view_of())
+    raw.len().to_u32()
+}
+
+priv fn any_nonzero(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    for i in 0..len {
+        if port_guest_mem.GuestMemSys.rd_u8(va + i) != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn all_zero(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    !any_nonzero(va, len)
+}
+
+priv fn check_one_shot_hash(
+    st: BcryptState,
+    page: u64,
+    alg_handle: u64,
+    msg: str,
+    digest_len: u32,
+    expected_hex: str,
+) needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    let in_va = page + 128
+    let out_va = page + 512
+    let in_len = write_guest_ascii(in_va, msg)
+    port_guest_mem.GuestMemSys.zero(out_va, digest_len.to_u64())
+    let rc = bcrypt_hash(st, alg_handle, 0, 0, if in_len == 0 { 0 } else { in_va }, in_len, out_va, digest_len)
+    assert rc == STATUS_SUCCESS
+    assert read_guest_hex(out_va, digest_len.to_u64()) == expected_hex
+}
+
+priv fn check_streaming_hash(
+    mut st: BcryptState,
+    page: u64,
+    alg_name: str,
+    msg: str,
+    digest_len: u32,
+    expected_hex: str,
+) needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    let name_va = page + 0
+    let ph_alg = page + 64
+    let ph_hash = page + 80
+    let obj_va = page + 128
+    let in_va = page + 256
+    let out_va = page + 512
+    let _ = write_guest_wstr(name_va, alg_name)
+    assert bcrypt_open_algorithm_provider(mut st, ph_alg, name_va, 0, 0) == STATUS_SUCCESS
+    let h_alg = port_guest_mem.GuestMemSys.rd_u64(ph_alg)
+    assert bcrypt_create_hash(mut st, h_alg, ph_hash, obj_va, BCRYPT_OBJECT_SIZE, 0, 0, 0) == STATUS_SUCCESS
+    let h_hash = port_guest_mem.GuestMemSys.rd_u64(ph_hash)
+
+    let in_len = write_guest_ascii(in_va, msg)
+    // Zero-length update with NULL pointer is a safe no-op.
+    assert bcrypt_hash_data(st, h_hash, 0, 0, 0) == STATUS_SUCCESS
+    if in_len > 1 {
+        assert bcrypt_hash_data(st, h_hash, in_va, 1, 0) == STATUS_SUCCESS
+        assert bcrypt_hash_data(st, h_hash, in_va + 1, in_len - 1, 0) == STATUS_SUCCESS
+    } else if in_len == 1 {
+        assert bcrypt_hash_data(st, h_hash, in_va, 1, 0) == STATUS_SUCCESS
+    }
+    assert bcrypt_finish_hash(mut st, h_hash, out_va, digest_len, 0) == STATUS_SUCCESS
+    assert read_guest_hex(out_va, digest_len.to_u64()) == expected_hex
+
+    // Non-reusable hash rejects finish/update/duplicate after completion.
+    assert bcrypt_finish_hash(mut st, h_hash, out_va, digest_len, 0) == STATUS_INVALID_HANDLE
+    assert bcrypt_hash_data(st, h_hash, in_va, in_len, 0) == STATUS_INVALID_HANDLE
+    let ph_dup = page + 96
+    assert bcrypt_duplicate_hash(mut st, h_hash, ph_dup, 0, 0, 0) == STATUS_INVALID_HANDLE
+
+    assert bcrypt_destroy_hash(mut st, h_hash) == STATUS_SUCCESS
+    assert bcrypt_close_algorithm_provider(mut st, h_alg, 0) == STATUS_SUCCESS
+}
+
+test "abi version and ntstatus bit patterns match windows sdk" {
+    assert abi_version() == 1
+    assert ABI_VERSION == 1
+    assert STATUS_SUCCESS == 0
+    assert STATUS_UNSUCCESSFUL.cast_unsigned() == 0xC000_0001u32
+    assert STATUS_NOT_IMPLEMENTED.cast_unsigned() == 0xC000_0002u32
+    assert STATUS_INVALID_HANDLE.cast_unsigned() == 0xC000_0008u32
+    assert STATUS_INVALID_PARAMETER.cast_unsigned() == 0xC000_000Du32
+    assert STATUS_NO_MEMORY.cast_unsigned() == 0xC000_0017u32
+    assert STATUS_BUFFER_TOO_SMALL.cast_unsigned() == 0xC000_0023u32
+    assert STATUS_DATA_ERROR.cast_unsigned() == 0xC000_003Eu32
+    assert STATUS_NOT_SUPPORTED.cast_unsigned() == 0xC000_00BBu32
+    assert STATUS_INVALID_BUFFER_SIZE.cast_unsigned() == 0xC000_0206u32
+    assert STATUS_NOT_FOUND.cast_unsigned() == 0xC000_0225u32
+    assert STATUS_AUTH_TAG_MISMATCH.cast_unsigned() == 0xC000_A002u32
+
+    provide { BcryptAppleFfi } {
+        assert BcryptAppleFfi.abi_version() == 1
+        let a: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let b: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let c: [u8; 4] = [1u8, 2u8, 3u8, 5u8]
+        assert consttime_eq(a, b)
+        assert !consttime_eq(a, c)
+        assert consttime_eq(a[0..0], c[0..0])
+        assert !consttime_eq(a[0..3], b)
+        secure_zero(mut a)
+        assert a[0] == 0u8 && a[1] == 0u8 && a[2] == 0u8 && a[3] == 0u8
+    }
+}
+
+test "nist fips 180-4 and legacy digest known answer vectors" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+
+        let md5_empty = "d41d8cd98f00b204e9800998ecf8427e"
+        let md5_abc = "900150983cd24fb0d6963f7d28e17f72"
+        let sha1_empty = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        let sha1_abc = "a9993e364706816aba3e25717850c26c9cd0d89d"
+        let sha256_empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        let sha256_abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let sha384_empty = "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+        let sha384_abc = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        let sha512_empty = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+        let sha512_abc = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+
+        check_one_shot_hash(st, page, BCRYPT_MD5_ALG_HANDLE, "", 16, md5_empty)
+        check_one_shot_hash(st, page, BCRYPT_MD5_ALG_HANDLE, "abc", 16, md5_abc)
+        check_one_shot_hash(st, page, BCRYPT_SHA1_ALG_HANDLE, "", 20, sha1_empty)
+        check_one_shot_hash(st, page, BCRYPT_SHA1_ALG_HANDLE, "abc", 20, sha1_abc)
+        check_one_shot_hash(st, page, BCRYPT_SHA256_ALG_HANDLE, "", 32, sha256_empty)
+        check_one_shot_hash(st, page, BCRYPT_SHA256_ALG_HANDLE, "abc", 32, sha256_abc)
+        check_one_shot_hash(st, page, BCRYPT_SHA384_ALG_HANDLE, "", 48, sha384_empty)
+        check_one_shot_hash(st, page, BCRYPT_SHA384_ALG_HANDLE, "abc", 48, sha384_abc)
+        check_one_shot_hash(st, page, BCRYPT_SHA512_ALG_HANDLE, "", 64, sha512_empty)
+        check_one_shot_hash(st, page, BCRYPT_SHA512_ALG_HANDLE, "abc", 64, sha512_abc)
+
+        check_streaming_hash(mut st, page, BCRYPT_MD5_ALGORITHM, "abc", 16, md5_abc)
+        check_streaming_hash(mut st, page, BCRYPT_SHA1_ALGORITHM, "abc", 20, sha1_abc)
+        check_streaming_hash(mut st, page, BCRYPT_SHA256_ALGORITHM, "", 32, sha256_empty)
+        check_streaming_hash(mut st, page, BCRYPT_SHA256_ALGORITHM, "abc", 32, sha256_abc)
+        check_streaming_hash(mut st, page, BCRYPT_SHA384_ALGORITHM, "abc", 48, sha384_abc)
+        check_streaming_hash(mut st, page, BCRYPT_SHA512_ALGORITHM, "abc", 64, sha512_abc)
+
+        // Wrong digest buffer size returns STATUS_INVALID_PARAMETER.
+        assert bcrypt_hash(st, BCRYPT_SHA256_ALG_HANDLE, 0, 0, 0, 0, page + 512, 31) == STATUS_INVALID_PARAMETER
+        assert bcrypt_hash(st, BCRYPT_SHA256_ALG_HANDLE, 0, 0, 0, 0, page + 512, 33) == STATUS_INVALID_PARAMETER
+
+        // Non-empty secret on non-HMAC algorithm returns STATUS_INVALID_PARAMETER.
+        let key_va = page + 700
+        let _ = write_guest_ascii(key_va, "k")
+        assert bcrypt_hash(st, BCRYPT_SHA256_ALG_HANDLE, key_va, 1, 0, 0, page + 512, 32) == STATUS_INVALID_PARAMETER
+
+        assert st.live_count() == 0
+        st.destroy()
+        free_guest_page(page)
+    }
+}
+
+test "rfc 4231 hmac sha256 test vectors" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let key_va = page + 0
+        let msg_va = page + 256
+        let out_va = page + 512
+
+        // Test case 1: key = 0x0b * 20, data = "Hi There"
+        port_guest_mem.GuestMemSys.fill(key_va, 0x0bu8, 20)
+        let m1 = write_guest_ascii(msg_va, "Hi There")
+        assert bcrypt_hash(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, key_va, 20, msg_va, m1, out_va, 32) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+
+        // Test case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let k2 = write_guest_ascii(key_va, "Jefe")
+        let m2 = write_guest_ascii(msg_va, "what do ya want for nothing?")
+        assert bcrypt_hash(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, key_va, k2, msg_va, m2, out_va, 32) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+        // Test case 6: key = 0xaa * 131 (> 64-byte block size)
+        port_guest_mem.GuestMemSys.fill(key_va, 0xaau8, 131)
+        let m6 = write_guest_ascii(msg_va, "Test Using Larger Than Block-Size Key - Hash Key First")
+        assert bcrypt_hash(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, key_va, 131, msg_va, m6, out_va, 32) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+
+        // Empty 0-byte key with NULL pointer.
+        let m_abc = write_guest_ascii(msg_va, "abc")
+        assert bcrypt_hash(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, 0, 0, msg_va, m_abc, out_va, 32) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "fd7adb152c05ef80dccf50a1fa4c05d5a3ec6da95575fc312ae7c5d091836351"
+
+        st.destroy()
+        free_guest_page(page)
+    }
+}
+
+test "duplicate hash and reusable hash for sha256 and hmac" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let name_va = page + 0
+        let key_va = page + 64
+        let msg_va = page + 128
+        let ph_alg = page + 256
+        let ph_1 = page + 264
+        let ph_2 = page + 272
+        let ph_3 = page + 280
+        let out_va = page + 512
+
+        // Duplicate plain SHA-256 mid-stream.
+        assert bcrypt_create_hash(mut st, BCRYPT_SHA256_ALG_HANDLE, ph_1, 0, 0, 0, 0, 0) == STATUS_SUCCESS
+        let h1 = port_guest_mem.GuestMemSys.rd_u64(ph_1)
+        let _ = write_guest_ascii(msg_va, "a")
+        assert bcrypt_hash_data(st, h1, msg_va, 1, 0) == STATUS_SUCCESS
+        assert bcrypt_duplicate_hash(mut st, h1, ph_2, 0, 0, 0) == STATUS_SUCCESS
+        let h2 = port_guest_mem.GuestMemSys.rd_u64(ph_2)
+        // Destroy original before updating and finishing duplicate.
+        assert bcrypt_destroy_hash(mut st, h1) == STATUS_SUCCESS
+        let _ = write_guest_ascii(msg_va, "bc")
+        assert bcrypt_hash_data(st, h2, msg_va, 2, 0) == STATUS_SUCCESS
+        assert bcrypt_finish_hash(mut st, h2, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert bcrypt_destroy_hash(mut st, h2) == STATUS_SUCCESS
+
+        // Duplicate HMAC-SHA256 mid-stream with reusable flag; destroy original first.
+        let _ = write_guest_wstr(name_va, BCRYPT_SHA256_ALGORITHM)
+        assert bcrypt_open_algorithm_provider(
+            mut st, ph_alg, name_va, 0, BCRYPT_ALG_HANDLE_HMAC_FLAG | BCRYPT_HASH_REUSABLE_FLAG,
+        ) == STATUS_SUCCESS
+        let h_alg = port_guest_mem.GuestMemSys.rd_u64(ph_alg)
+        let klen = write_guest_ascii(key_va, "Jefe")
+        assert bcrypt_create_hash(mut st, h_alg, ph_1, 0, 0, key_va, klen, 0) == STATUS_SUCCESS
+        let hm1 = port_guest_mem.GuestMemSys.rd_u64(ph_1)
+        let p_len = write_guest_ascii(msg_va, "what do ya want ")
+        assert bcrypt_hash_data(st, hm1, msg_va, p_len, 0) == STATUS_SUCCESS
+        assert bcrypt_duplicate_hash(mut st, hm1, ph_2, 0, 0, 0) == STATUS_SUCCESS
+        let hm2 = port_guest_mem.GuestMemSys.rd_u64(ph_2)
+        assert bcrypt_duplicate_hash(mut st, hm1, ph_3, 0, 0, 0) == STATUS_SUCCESS
+        let hm3 = port_guest_mem.GuestMemSys.rd_u64(ph_3)
+
+        // Finish hm1 with prefix only, then immediately destroy it.
+        assert bcrypt_finish_hash(mut st, hm1, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "b4f901c96804e22a9b5e2e9d945c655c01d5987121cec6f55ff5f5beaed22e4f"
+        assert bcrypt_destroy_hash(mut st, hm1) == STATUS_SUCCESS
+
+        // hm2 continues with "for nothing?", then reuses the same HMAC key!
+        let s2 = write_guest_ascii(msg_va, "for nothing?")
+        assert bcrypt_hash_data(st, hm2, msg_va, s2, 0) == STATUS_SUCCESS
+        assert bcrypt_finish_hash(mut st, hm2, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        let full = write_guest_ascii(msg_va, "what do ya want ")
+        assert bcrypt_hash_data(st, hm2, msg_va, full, 0) == STATUS_SUCCESS
+        assert bcrypt_finish_hash(mut st, hm2, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "b4f901c96804e22a9b5e2e9d945c655c01d5987121cec6f55ff5f5beaed22e4f"
+
+        // hm3 diverges with "!".
+        let s3 = write_guest_ascii(msg_va, "!")
+        assert bcrypt_hash_data(st, hm3, msg_va, s3, 0) == STATUS_SUCCESS
+        assert bcrypt_finish_hash(mut st, hm3, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "63f8a2700516b7c460413ff620d02925092ecab11f6a6a6d3a1a4b86c4e14b42"
+
+        // Reusable flag passed directly to BCryptCreateHash (plain SHA-256).
+        assert bcrypt_create_hash(
+            mut st, BCRYPT_SHA256_ALG_HANDLE, ph_1, 0, 0, 0, 0, BCRYPT_HASH_REUSABLE_FLAG,
+        ) == STATUS_SUCCESS
+        let hr = port_guest_mem.GuestMemSys.rd_u64(ph_1)
+        let abc = write_guest_ascii(msg_va, "abc")
+        assert bcrypt_hash_data(st, hr, msg_va, abc, 0) == STATUS_SUCCESS
+        assert bcrypt_finish_hash(mut st, hr, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert bcrypt_finish_hash(mut st, hr, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        // Caller hash object buffer smaller than ObjectLength fails with STATUS_BUFFER_TOO_SMALL.
+        assert bcrypt_create_hash(mut st, h_alg, ph_1, page + 1024, 16, 0, 0, 0) == STATUS_BUFFER_TOO_SMALL
+
+        st.destroy()
+        assert st.live_count() == 0
+        free_guest_page(page)
+    }
+}
+
+test "nist fips 197 aes ecb 128 192 256 and two-call sizing" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let key_va = page + 0
+        let pt_va = page + 64
+        let ct_va = page + 128
+        let dec_va = page + 192
+        let ph_key = page + 256
+        let res_va = page + 264
+
+        // Appendix C.1 AES-128-ECB
+        let k128 = write_guest_hex(key_va, "000102030405060708090a0b0c0d0e0f")
+        let p_len = write_guest_hex(pt_va, "00112233445566778899aabbccddeeff")
+        assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_ECB_ALG_HANDLE, ph_key, 0, 0, key_va, k128, 0) == STATUS_SUCCESS
+        let hk = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+        // Size query
+        assert bcrypt_encrypt(st, hk, pt_va, p_len, 0, 0, 0, 0, 0, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 16
+        // Too small
+        assert bcrypt_encrypt(st, hk, pt_va, p_len, 0, 0, 0, ct_va, 15, res_va, 0) == STATUS_BUFFER_TOO_SMALL
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 16
+        // Encrypt & decrypt
+        assert bcrypt_encrypt(st, hk, pt_va, p_len, 0, 0, 0, ct_va, 16, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 16
+        assert read_guest_hex(ct_va, 16) == "69c4e0d86a7b0430d8cdb78070b4c55a"
+        assert bcrypt_decrypt(st, hk, ct_va, 16, 0, 0, 0, dec_va, 16, res_va, 0) == STATUS_SUCCESS
+        assert read_guest_hex(dec_va, 16) == "00112233445566778899aabbccddeeff"
+        assert bcrypt_destroy_key(mut st, hk) == STATUS_SUCCESS
+
+        // Appendix C.2 AES-192-ECB
+        let k192 = write_guest_hex(key_va, "000102030405060708090a0b0c0d0e0f1011121314151617")
+        assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_ECB_ALG_HANDLE, ph_key, 0, 0, key_va, k192, 0) == STATUS_SUCCESS
+        let hk192 = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+        assert bcrypt_encrypt(st, hk192, pt_va, 16, 0, 0, 0, ct_va, 16, res_va, 0) == STATUS_SUCCESS
+        assert read_guest_hex(ct_va, 16) == "dda97ca4864cdfe06eaf70a0ec0d7191"
+        assert bcrypt_destroy_key(mut st, hk192) == STATUS_SUCCESS
+
+        // Appendix C.3 AES-256-ECB
+        let k256 = write_guest_hex(key_va, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+        assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_ECB_ALG_HANDLE, ph_key, 0, 0, key_va, k256, 0) == STATUS_SUCCESS
+        let hk256 = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+        assert bcrypt_encrypt(st, hk256, pt_va, 16, 0, 0, 0, ct_va, 16, res_va, 0) == STATUS_SUCCESS
+        assert read_guest_hex(ct_va, 16) == "8ea2b7ca516745bfeafc49904b496089"
+        assert bcrypt_destroy_key(mut st, hk256) == STATUS_SUCCESS
+
+        // Invalid key length rejected.
+        assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_ECB_ALG_HANDLE, ph_key, 0, 0, key_va, 15, 0) == STATUS_INVALID_PARAMETER
+
+        st.destroy()
+        free_guest_page(page)
+    }
+}
+
+test "aes cbc no-pad pkcs7 iv chaining ctr and error handling" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let key_va = page + 0
+        let iv_va = page + 64
+        let pt_va = page + 128
+        let ct_va = page + 256
+        let dec_va = page + 384
+        let ph_alg = page + 512
+        let ph_key = page + 520
+        let res_va = page + 528
+        let str_va = page + 600
+        let val_va = page + 700
+
+        // SP 800-38A F.2.1 AES-128-CBC (2 blocks, chained one block at a time)
+        let _ = write_guest_hex(key_va, "2b7e151628aed2a6abf7158809cf4f3c")
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        let _ = write_guest_hex(pt_va, "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")
+        assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_CBC_ALG_HANDLE, ph_key, 0, 0, key_va, 16, 0) == STATUS_SUCCESS
+        let hk = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+
+        // Size query does NOT mutate IV.
+        assert bcrypt_encrypt(st, hk, pt_va, 32, 0, iv_va, 16, 0, 0, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 32
+        assert read_guest_hex(iv_va, 16) == "000102030405060708090a0b0c0d0e0f"
+
+        // Encrypt block 1 then block 2 reusing updated IV.
+        assert bcrypt_encrypt(st, hk, pt_va, 16, 0, iv_va, 16, ct_va, 16, res_va, 0) == STATUS_SUCCESS
+        assert read_guest_hex(ct_va, 16) == "7649abac8119b246cee98e9b12e9197d"
+        assert read_guest_hex(iv_va, 16) == "7649abac8119b246cee98e9b12e9197d"
+        assert bcrypt_encrypt(st, hk, pt_va + 16, 16, 0, iv_va, 16, ct_va + 16, 16, res_va, 0) == STATUS_SUCCESS
+        assert read_guest_hex(ct_va, 32) == "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"
+
+        // Decrypt both blocks in-place (pbInput == pbOutput).
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        assert bcrypt_decrypt(st, hk, ct_va, 32, 0, iv_va, 16, ct_va, 32, res_va, 0) == STATUS_SUCCESS
+        assert read_guest_hex(ct_va, 32) == "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+
+        // Misaligned unpadded input returns STATUS_INVALID_BUFFER_SIZE.
+        assert bcrypt_encrypt(st, hk, pt_va, 15, 0, iv_va, 16, ct_va, 32, res_va, 0) == STATUS_INVALID_BUFFER_SIZE
+
+        // AES-128-CBC with PKCS7 padding on "Hello, CNG!" (11 bytes).
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        let mlen = write_guest_ascii(pt_va, "Hello, CNG!")
+        assert bcrypt_encrypt(st, hk, pt_va, mlen, 0, iv_va, 16, 0, 0, res_va, BCRYPT_BLOCK_PADDING) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 16
+        assert bcrypt_encrypt(st, hk, pt_va, mlen, 0, iv_va, 16, ct_va, 16, res_va, BCRYPT_BLOCK_PADDING) == STATUS_SUCCESS
+        assert read_guest_hex(ct_va, 16) == "4843c44a527067fcdb90912db2080dca"
+
+        // Decrypt with cbOutput == 10 fails with STATUS_BUFFER_TOO_SMALL and reports 11 without mutating IV.
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        assert bcrypt_decrypt(st, hk, ct_va, 16, 0, iv_va, 16, dec_va, 10, res_va, BCRYPT_BLOCK_PADDING) == STATUS_BUFFER_TOO_SMALL
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 11
+        assert read_guest_hex(iv_va, 16) == "000102030405060708090a0b0c0d0e0f"
+
+        // Decrypt with exact unpadded cbOutput == 11 succeeds.
+        assert bcrypt_decrypt(st, hk, ct_va, 16, 0, iv_va, 16, dec_va, 11, res_va, BCRYPT_BLOCK_PADDING) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 11
+        assert read_guest_hex(dec_va, 11) == read_guest_hex(pt_va, 11)
+
+        // Corrupt inner padding byte (05 05 05 04 05) and zero pad byte (0x00) -> STATUS_DATA_ERROR.
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        port_guest_mem.GuestMemSys.wr_u8(iv_va + 14, port_guest_mem.GuestMemSys.rd_u8(iv_va + 14) ^ 1u8)
+        assert bcrypt_decrypt(st, hk, ct_va, 16, 0, iv_va, 16, dec_va, 16, res_va, BCRYPT_BLOCK_PADDING) == STATUS_DATA_ERROR
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        port_guest_mem.GuestMemSys.wr_u8(iv_va + 15, port_guest_mem.GuestMemSys.rd_u8(iv_va + 15) ^ 5u8)
+        assert bcrypt_decrypt(st, hk, ct_va, 16, 0, iv_va, 16, dec_va, 16, res_va, BCRYPT_BLOCK_PADDING) == STATUS_DATA_ERROR
+        // Corrupt ciphertext (pad byte > 16, 0x9c) -> STATUS_DATA_ERROR.
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        let last = port_guest_mem.GuestMemSys.rd_u8(ct_va + 15)
+        port_guest_mem.GuestMemSys.wr_u8(ct_va + 15, last ^ 1u8)
+        assert bcrypt_decrypt(st, hk, ct_va, 16, 0, iv_va, 16, dec_va, 16, res_va, BCRYPT_BLOCK_PADDING) == STATUS_DATA_ERROR
+
+        // Empty plaintext (0 bytes) with PKCS7 padding -> 16-byte ciphertext -> 0-byte decrypt.
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        assert bcrypt_encrypt(st, hk, 0, 0, 0, iv_va, 16, ct_va, 16, res_va, BCRYPT_BLOCK_PADDING) == STATUS_SUCCESS
+        assert read_guest_hex(ct_va, 16) == "c84af0b613435d5d9182801a9bd9320b"
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        assert bcrypt_decrypt(st, hk, ct_va, 16, 0, iv_va, 16, dec_va, 0, res_va, BCRYPT_BLOCK_PADDING) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 0
+
+        // Multi-block (35-byte -> 48-byte) AES-128-CBC PKCS7 roundtrip, exact buffer, and bad-padding wipe.
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        let mb_len = write_guest_ascii(pt_va, "0123456789abcdef0123456789abcdefXYZ")
+        assert bcrypt_encrypt(st, hk, pt_va, mb_len, 0, iv_va, 16, 0, 0, res_va, BCRYPT_BLOCK_PADDING) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 48
+        assert bcrypt_encrypt(st, hk, pt_va, mb_len, 0, iv_va, 16, ct_va, 48, res_va, BCRYPT_BLOCK_PADDING) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 48
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        assert bcrypt_decrypt(st, hk, ct_va, 48, 0, iv_va, 16, dec_va, 34, res_va, BCRYPT_BLOCK_PADDING) == STATUS_BUFFER_TOO_SMALL
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 35
+        assert bcrypt_decrypt(st, hk, ct_va, 48, 0, iv_va, 16, dec_va, 35, res_va, BCRYPT_BLOCK_PADDING) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 35
+        assert read_guest_hex(dec_va, 35) == read_guest_hex(pt_va, 35)
+        // Corrupt preceding ciphertext block byte 15 (flips last pad byte of block 3) -> STATUS_DATA_ERROR, dec_va untouched.
+        port_guest_mem.GuestMemSys.fill(dec_va, 0xCCu8, 48)
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        port_guest_mem.GuestMemSys.wr_u8(ct_va + 31, port_guest_mem.GuestMemSys.rd_u8(ct_va + 31) ^ 0xFFu8)
+        assert bcrypt_decrypt(st, hk, ct_va, 48, 0, iv_va, 16, dec_va, 48, res_va, BCRYPT_BLOCK_PADDING) == STATUS_DATA_ERROR
+        assert port_guest_mem.GuestMemSys.rd_u8(dec_va) == 0xCCu8
+
+        // Switch key mode to CTR and verify SP 800-38A F.5.1 (2 blocks + 3 bytes).
+        let _ = write_guest_wstr(str_va, BCRYPT_CHAINING_MODE)
+        let ctr_bytes = write_guest_wstr(val_va, BCRYPT_CHAIN_MODE_CTR)
+        assert bcrypt_set_property(mut st, hk, str_va, val_va, ctr_bytes, 0) == STATUS_SUCCESS
+        let _ = write_guest_hex(iv_va, "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
+        let ctr_pt_len = write_guest_hex(pt_va, "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c")
+        assert bcrypt_encrypt(st, hk, pt_va, ctr_pt_len, 0, iv_va, 16, ct_va, 64, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 35
+        assert read_guest_hex(ct_va, 35) == "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df"
+        assert read_guest_hex(iv_va, 16) == "f0f1f2f3f4f5f6f7f8f9fafbfcfdff02"
+        // CTR rejects PKCS7 padding.
+        assert bcrypt_encrypt(st, hk, pt_va, 16, 0, iv_va, 16, ct_va, 32, res_va, BCRYPT_BLOCK_PADDING) == STATUS_INVALID_PARAMETER
+        // Non-null pPaddingInfo returns STATUS_NOT_SUPPORTED.
+        assert bcrypt_encrypt(st, hk, pt_va, 16, page + 900, iv_va, 16, ct_va, 16, res_va, 0) == STATUS_NOT_SUPPORTED
+        assert bcrypt_destroy_key(mut st, hk) == STATUS_SUCCESS
+
+        // AES-GCM and AES-CCM return honest STATUS_NOT_SUPPORTED everywhere.
+        let _ = write_guest_wstr(str_va, BCRYPT_AES_ALGORITHM)
+        assert bcrypt_open_algorithm_provider(mut st, ph_alg, str_va, 0, 0) == STATUS_SUCCESS
+        let h_aes = port_guest_mem.GuestMemSys.rd_u64(ph_alg)
+        let _ = write_guest_wstr(str_va, BCRYPT_CHAINING_MODE)
+        let gcm_bytes = write_guest_wstr(val_va, BCRYPT_CHAIN_MODE_GCM)
+        assert bcrypt_set_property(mut st, h_aes, str_va, val_va, gcm_bytes, 0) == STATUS_NOT_SUPPORTED
+        let ccm_bytes = write_guest_wstr(val_va, BCRYPT_CHAIN_MODE_CCM)
+        assert bcrypt_set_property(mut st, h_aes, str_va, val_va, ccm_bytes, 0) == STATUS_NOT_SUPPORTED
+        assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_GCM_ALG_HANDLE, ph_key, 0, 0, key_va, 16, 0) == STATUS_NOT_SUPPORTED
+        assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_CCM_ALG_HANDLE, ph_key, 0, 0, key_va, 16, 0) == STATUS_NOT_SUPPORTED
+
+        let raw_key: [u8; 16] = [0u8; 16]
+        let out_h: u64 = 0
+        assert BcryptAppleFfi.cipher_create(SHIM_CIPHER_AES, SHIM_MODE_GCM, raw_key, 16, mut out_h) == SHIM_ERR_UNSUPPORTED
+        assert BcryptAppleFfi.cipher_create(SHIM_CIPHER_AES, SHIM_MODE_CCM, raw_key, 16, mut out_h) == SHIM_ERR_UNSUPPORTED
+
+        st.destroy()
+        free_guest_page(page)
+    }
+}
+
+test "properties duplicate key and key data blob export import" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let s_va = page + 0
+        let v_va = page + 64
+        let out_va = page + 128
+        let res_va = page + 256
+        let ph_alg = page + 264
+        let ph_k1 = page + 272
+        let ph_k2 = page + 280
+        let ph_k3 = page + 288
+
+        // Open AES with explicit MS_PRIMITIVE_PROVIDER.
+        let _ = write_guest_wstr(s_va, BCRYPT_AES_ALGORITHM)
+        let _ = write_guest_wstr(v_va, MS_PRIMITIVE_PROVIDER)
+        assert bcrypt_open_algorithm_provider(mut st, ph_alg, s_va, v_va, 0) == STATUS_SUCCESS
+        let h_aes = port_guest_mem.GuestMemSys.rd_u64(ph_alg)
+
+        // Unknown provider and unknown algorithm.
+        let _ = write_guest_wstr(v_va, "Unknown Provider")
+        assert bcrypt_open_algorithm_provider(mut st, ph_alg, s_va, v_va, 0) == STATUS_NOT_FOUND
+        let _ = write_guest_wstr(v_va, "NO_SUCH_ALG")
+        assert bcrypt_open_algorithm_provider(mut st, ph_alg, v_va, 0, 0) == STATUS_NOT_FOUND
+
+        // Query BlockLength, KeyLengths, ChainingMode, ObjectLength.
+        let _ = write_guest_wstr(s_va, BCRYPT_BLOCK_LENGTH)
+        assert bcrypt_get_property(st, h_aes, s_va, out_va, 4, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va) == 16
+        let _ = write_guest_wstr(s_va, BCRYPT_KEY_LENGTHS)
+        assert bcrypt_get_property(st, h_aes, s_va, 0, 0, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 12
+        assert bcrypt_get_property(st, h_aes, s_va, out_va, 8, res_va, 0) == STATUS_BUFFER_TOO_SMALL
+        assert bcrypt_get_property(st, h_aes, s_va, out_va, 12, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va) == 128
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 4) == 256
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 8) == 64
+
+        // Pseudo-handles reject Close and SetProperty, but allow GetProperty.
+        let _ = write_guest_wstr(s_va, BCRYPT_HASH_LENGTH)
+        assert bcrypt_get_property(st, BCRYPT_SHA512_ALG_HANDLE, s_va, out_va, 4, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va) == 64
+        let _ = write_guest_wstr(s_va, BCRYPT_HASH_BLOCK_LENGTH)
+        assert bcrypt_get_property(st, BCRYPT_SHA512_ALG_HANDLE, s_va, out_va, 4, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va) == 128
+        assert bcrypt_close_algorithm_provider(mut st, BCRYPT_SHA512_ALG_HANDLE, 0) == STATUS_INVALID_HANDLE
+        let _ = write_guest_wstr(s_va, BCRYPT_CHAINING_MODE)
+        let ecb_len = write_guest_wstr(v_va, BCRYPT_CHAIN_MODE_ECB)
+        assert bcrypt_set_property(mut st, BCRYPT_AES_CBC_ALG_HANDLE, s_va, v_va, ecb_len, 0) == STATUS_INVALID_HANDLE
+
+        // Set ECB on h_aes, verify AlgorithmName & ChainingMode & KeyDataBlob roundtrip.
+        assert bcrypt_set_property(mut st, h_aes, s_va, v_va, ecb_len, 0) == STATUS_SUCCESS
+        assert bcrypt_get_property(st, h_aes, s_va, out_va, 64, res_va, 0) == STATUS_SUCCESS
+        assert (try win32_rt_base.read_wstr_u16(out_va, 64)) == .Ok(BCRYPT_CHAIN_MODE_ECB)
+
+        let key_va = page + 400
+        let _ = write_guest_hex(key_va, "2b7e151628aed2a6abf7158809cf4f3c")
+        assert bcrypt_generate_symmetric_key(mut st, h_aes, ph_k1, 0, 0, key_va, 16, 0) == STATUS_SUCCESS
+        let hk1 = port_guest_mem.GuestMemSys.rd_u64(ph_k1)
+        assert bcrypt_duplicate_key(mut st, hk1, ph_k2, 0, 0, 0) == STATUS_SUCCESS
+        let hk2 = port_guest_mem.GuestMemSys.rd_u64(ph_k2)
+
+        let _ = write_guest_wstr(s_va, BCRYPT_KEY_DATA_BLOB)
+        assert bcrypt_export_key(st, hk1, 0, s_va, 0, 0, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 28
+        assert bcrypt_export_key(st, hk1, 0, s_va, out_va, 28, res_va, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va) == BCRYPT_KEY_DATA_BLOB_MAGIC
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 4) == BCRYPT_KEY_DATA_BLOB_VERSION1
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 8) == 16
+
+        // Unsupported blob type & wrapped export/import.
+        assert bcrypt_export_key(st, hk1, hk2, s_va, out_va, 28, res_va, 0) == STATUS_NOT_SUPPORTED
+        let _ = write_guest_wstr(v_va, "OpaqueKeyBlob")
+        assert bcrypt_export_key(st, hk1, 0, v_va, out_va, 28, res_va, 0) == STATUS_NOT_SUPPORTED
+
+        // Import exported blob into hk3 and verify FIPS 197 Appendix B encrypt matches hk2.
+        assert bcrypt_import_key(mut st, h_aes, 0, s_va, ph_k3, 0, 0, out_va, 28, 0) == STATUS_SUCCESS
+        let hk3 = port_guest_mem.GuestMemSys.rd_u64(ph_k3)
+        let pt_va = page + 500
+        let ct2_va = page + 520
+        let ct3_va = page + 540
+        let _ = write_guest_hex(pt_va, "3243f6a8885a308d313198a2e0370734")
+        assert bcrypt_encrypt(st, hk2, pt_va, 16, 0, 0, 0, ct2_va, 16, res_va, 0) == STATUS_SUCCESS
+        assert bcrypt_encrypt(st, hk3, pt_va, 16, 0, 0, 0, ct3_va, 16, res_va, 0) == STATUS_SUCCESS
+        assert read_guest_hex(ct2_va, 16) == "3925841d02dc09fbdc118597196a0b32"
+        assert read_guest_hex(ct3_va, 16) == "3925841d02dc09fbdc118597196a0b32"
+
+        // Corrupt magic rejected.
+        port_guest_mem.GuestMemSys.wr_u32(out_va, 0x1234_5678u32)
+        assert bcrypt_import_key(mut st, h_aes, 0, s_va, ph_k3, 0, 0, out_va, 28, 0) == STATUS_INVALID_PARAMETER
+
+        st.destroy()
+        free_guest_page(page)
+    }
+}
+
+test "pbkdf2 hmac known answer vectors and validation" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let pw_va = page + 0
+        let salt_va = page + 64
+        let out_va = page + 128
+        let pw_len = write_guest_ascii(pw_va, "password")
+        let salt_len = write_guest_ascii(salt_va, "salt")
+
+        // PBKDF2-HMAC-SHA256 (c = 1, 2, 4096)
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, pw_va, pw_len, salt_va, salt_len, 1, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, pw_va, pw_len, salt_va, salt_len, 2, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, pw_va, pw_len, salt_va, salt_len, 4096, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+
+        // RFC 6070 PBKDF2-HMAC-SHA1 (c = 1) and PBKDF2-HMAC-SHA512 (c = 1)
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_SHA1_ALG_HANDLE, pw_va, pw_len, salt_va, salt_len, 1, out_va, 20, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 20) == "0c60c80f961f0e71f3a9b524af6012062fe037a6"
+
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_SHA512_ALG_HANDLE, pw_va, pw_len, salt_va, salt_len, 1, out_va, 64, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 64) == "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce"
+
+        // Empty password and empty salt with NULL pointers.
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, 0, 0, salt_va, salt_len, 1, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "f135c27993baf98773c5cdb40a5706ce6a345cde61b000a67858650cd6a324d7"
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, pw_va, pw_len, 0, 0, 1, out_va, 32, 0) == STATUS_SUCCESS
+        assert read_guest_hex(out_va, 32) == "c1232f10f62715fda06ae7c0a2037ca19b33cf103b727ba56d870c11f290a2ab"
+
+        // Validation errors.
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, pw_va, pw_len, salt_va, salt_len, 0, out_va, 32, 0) == STATUS_INVALID_PARAMETER
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, pw_va, pw_len, salt_va, salt_len, 0x1_0000_0000u64, out_va, 32, 0) == STATUS_INVALID_PARAMETER
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_SHA256_ALG_HANDLE, pw_va, pw_len, salt_va, salt_len, 1, out_va, 32, 0) == STATUS_INVALID_PARAMETER
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_MD5_ALG_HANDLE, pw_va, pw_len, salt_va, salt_len, 1, out_va, 32, 0) == STATUS_NOT_SUPPORTED
+        assert bcrypt_derive_key_pbkdf2(st, BCRYPT_HMAC_SHA256_ALG_HANDLE, pw_va, pw_len, salt_va, salt_len, 1, out_va, 0, 0) == STATUS_INVALID_PARAMETER
+
+        st.destroy()
+        free_guest_page(page)
+    }
+}
+
+test "rng apis bcrypt gen random process prng and system function 036" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let a_va = page + 0
+        let b_va = page + 64
+        let c_va = page + 128
+        let name_va = page + 256
+        let ph_alg = page + 320
+
+        // System-preferred RNG requires hAlgorithm == 0.
+        assert bcrypt_gen_random(st, BCRYPT_RNG_ALG_HANDLE, a_va, 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_INVALID_PARAMETER
+        assert bcrypt_gen_random(st, 0, a_va, 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_SUCCESS
+        assert bcrypt_gen_random(st, 0, b_va, 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_SUCCESS
+        assert any_nonzero(a_va, 32)
+        assert read_guest_hex(a_va, 32) != read_guest_hex(b_va, 32)
+        assert bcrypt_gen_random(st, 0, 0, 0, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_SUCCESS
+        assert bcrypt_gen_random(st, 0, 0, 8, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_INVALID_PARAMETER
+
+        // Pseudo-handle and explicitly opened RNG algorithm.
+        assert bcrypt_gen_random(st, BCRYPT_RNG_ALG_HANDLE, c_va, 32, 0) == STATUS_SUCCESS
+        assert any_nonzero(c_va, 32)
+        let _ = write_guest_wstr(name_va, BCRYPT_RNG_ALGORITHM)
+        assert bcrypt_open_algorithm_provider(mut st, ph_alg, name_va, 0, 0) == STATUS_SUCCESS
+        let h_rng = port_guest_mem.GuestMemSys.rd_u64(ph_alg)
+        port_guest_mem.GuestMemSys.zero(c_va, 32)
+        assert bcrypt_gen_random(st, h_rng, c_va, 32, 0) == STATUS_SUCCESS
+        assert any_nonzero(c_va, 32)
+
+        // ProcessPrng
+        port_guest_mem.GuestMemSys.zero(a_va, 32)
+        assert process_prng(a_va, 32) == 1
+        assert any_nonzero(a_va, 32)
+        assert process_prng(0, 0) == 1
+        assert process_prng(0, 1) == 0
+
+        // SystemFunction036 (RtlGenRandom)
+        port_guest_mem.GuestMemSys.zero(b_va, 32)
+        assert system_function_036(b_va, 32) == 1u8
+        assert any_nonzero(b_va, 32)
+        assert system_function_036(0, 0) == 1u8
+        assert system_function_036(0, 1) == 0u8
+
+        st.destroy()
+        free_guest_page(page)
+    }
+}
+
+test "stale handle cross-kind misuse and destroy cleanup" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let s_va = page + 0
+        let ph_a = page + 64
+        let ph_h = page + 72
+        let ph_k = page + 80
+        let key_va = page + 96
+        let _ = write_guest_hex(key_va, "000102030405060708090a0b0c0d0e0f")
+
+        let _ = write_guest_wstr(s_va, BCRYPT_SHA256_ALGORITHM)
+        assert bcrypt_open_algorithm_provider(mut st, ph_a, s_va, 0, 0) == STATUS_SUCCESS
+        let h_a = port_guest_mem.GuestMemSys.rd_u64(ph_a)
+        assert bcrypt_create_hash(mut st, h_a, ph_h, 0, 0, 0, 0, 0) == STATUS_SUCCESS
+        let h_h = port_guest_mem.GuestMemSys.rd_u64(ph_h)
+        assert bcrypt_generate_symmetric_key(mut st, BCRYPT_AES_ECB_ALG_HANDLE, ph_k, 0, 0, key_va, 16, 0) == STATUS_SUCCESS
+        let h_k = port_guest_mem.GuestMemSys.rd_u64(ph_k)
+        assert st.live_count() == 3
+
+        // Cross-kind handles rejected.
+        assert bcrypt_destroy_hash(mut st, h_k) == STATUS_INVALID_HANDLE
+        assert bcrypt_destroy_key(mut st, h_h) == STATUS_INVALID_HANDLE
+        assert bcrypt_close_algorithm_provider(mut st, h_h, 0) == STATUS_INVALID_HANDLE
+        assert bcrypt_hash_data(st, h_k, key_va, 16, 0) == STATUS_INVALID_HANDLE
+
+        // Close & stale rejection (and new allocation must carry a distinct generation).
+        assert bcrypt_destroy_hash(mut st, h_h) == STATUS_SUCCESS
+        assert bcrypt_destroy_hash(mut st, h_h) == STATUS_INVALID_HANDLE
+        assert bcrypt_hash_data(st, h_h, key_va, 16, 0) == STATUS_INVALID_HANDLE
+        assert bcrypt_create_hash(mut st, h_a, ph_h, 0, 0, 0, 0, 0) == STATUS_SUCCESS
+        let h_h2 = port_guest_mem.GuestMemSys.rd_u64(ph_h)
+        assert h_h2 != h_h
+        assert bcrypt_hash_data(st, h_h, key_va, 16, 0) == STATUS_INVALID_HANDLE
+
+        // Leave h_a, h_h2, h_k intentionally open; destroy() releases all without leaks.
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.live_count() == 0
+        st.destroy()
+        assert bcrypt_destroy_key(mut st, h_k) == STATUS_INVALID_HANDLE
+        assert bcrypt_open_algorithm_provider(mut st, ph_a, s_va, 0, 0) == STATUS_UNSUCCESSFUL
+
+        // Direct C shim stale-handle check (native handle tag/generation isolation).
+        let nh1: u64 = 0
+        let dummy: [u8; 1] = [0u8]
+        assert BcryptAppleFfi.hash_create(SHIM_HASH_SHA256, 0, 0, dummy, 0, mut nh1) == SHIM_OK
+        assert nh1 != 0
+        assert BcryptAppleFfi.hash_destroy(nh1) == SHIM_OK
+        assert BcryptAppleFfi.hash_destroy(nh1) == SHIM_ERR_INVALID_HANDLE
+        assert BcryptAppleFfi.hash_update(nh1, dummy, 0) == SHIM_ERR_INVALID_HANDLE
+
+        free_guest_page(page)
+    }
+}
+
+test "unaligned plus-one guest buffers and win64 dispatch stack args" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+
+        // Registry wiring check (all 21 exports + advapi32 forwarder + API-set).
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0, 16)) is .Err(_)
+        assert (try register_exports_at(mut reg, 0x1000, 0)) is .Err(_)
+        assert (try register_exports_at(mut reg, std.u64.MAX - 8, 16)) is .Err(_)
+        assert register_exports(mut reg) == TOTAL_EXPORT_COUNT
+        for name in BCRYPT_EXPORT_NAMES {
+            assert (try reg.resolve_name(DLL_BCRYPT, name)) is .Ok(.FnPtr(_))
+        }
+        assert (try reg.resolve_name(DLL_BCRYPTPRIMITIVES, "ProcessPrng")) == .Ok(.FnPtr(BcryptExport.ProcessPrng.id()))
+        assert (try reg.resolve_name("ext-ms-win-cng-rng-l1-1-1.dll", "ProcessPrng")) == .Ok(.FnPtr(BcryptExport.ProcessPrng.id()))
+        assert (try reg.resolve_name(DLL_CRYPTBASE, "SystemFunction036")) == .Ok(.FnPtr(BcryptExport.SystemFunction036.id()))
+        assert (try reg.resolve_name(DLL_ADVAPI32, "SystemFunction036")) == .Ok(.FnPtr(BcryptExport.SystemFunction036.id()))
+        assert BcryptExport.from_id(BcryptExport.BCryptEncrypt.id()) == .Some(.BCryptEncrypt)
+        assert BcryptExport.from_id(0) == .None
+
+        // Place every single pointer at an odd (+1) unaligned offset.
+        let rsp = page + 1025
+        let alg_va = page + 1
+        let ph_alg = page + 65
+        let ph_key = page + 77
+        let key_va = page + 101
+        let pt_va = page + 165
+        let ct_va = page + 229
+        let dec_va = page + 293
+        let iv_va = page + 357
+        let res_va = page + 401
+        let out_va = page + 501
+        let pw_va = page + 601
+        let salt_va = page + 665
+
+        let _ = write_guest_wstr(alg_va, BCRYPT_AES_ALGORITHM)
+        // Dispatch BCryptOpenAlgorithmProvider with dirty upper 32 bits in dwFlags (0).
+        let open_rc = dispatch_bcrypt_regs(
+            mut st,
+            .BCryptOpenAlgorithmProvider,
+            ph_alg,
+            alg_va,
+            0,
+            0xDEAD_BEEF_0000_0000u64,
+            rsp,
+        )
+        assert open_rc == 0
+        let h_aes = port_guest_mem.GuestMemSys.rd_u64(ph_alg)
+
+        // Dispatch 7-arg BCryptGenerateSymmetricKey via [rsp + 0x20 + k*8].
+        let _ = write_guest_hex(key_va, "2b7e151628aed2a6abf7158809cf4f3c")
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, key_va) // arg4: pbSecret
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 0xAAAA_0000_0000_0010u64) // arg5: cbSecret = 16
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, 0xBBBB_0000_0000_0000u64) // arg6: dwFlags = 0
+        assert dispatch_bcrypt_regs(mut st, .BCryptGenerateSymmetricKey, h_aes, ph_key, 0, 0, rsp) == 0
+        let h_key = port_guest_mem.GuestMemSys.rd_u64(ph_key)
+
+        // Dispatch 10-arg BCryptEncrypt (AES-128-CBC + PKCS7) via [rsp + 0x20 + k*8].
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        let mlen = write_guest_ascii(pt_va, "Hello, CNG!")
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, iv_va) // arg4: pbIV
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 16) // arg5: cbIV
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, ct_va) // arg6: pbOutput
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x38, 16) // arg7: cbOutput
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x40, res_va) // arg8: pcbResult
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x48, 0x1234_0000_0000_0001u64) // arg9: dwFlags = BCRYPT_BLOCK_PADDING
+        let enc_rc = dispatch_bcrypt_by_name(
+            mut st, "BCryptEncrypt", Win64Args.from_host_call(h_key, pt_va, mlen.to_u64(), 0, rsp),
+        )
+        assert enc_rc == .Some(0)
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 16
+        assert read_guest_hex(ct_va, 16) == "4843c44a527067fcdb90912db2080dca"
+
+        // Dispatch 10-arg BCryptDecrypt back into unaligned dec_va.
+        let _ = write_guest_hex(iv_va, "000102030405060708090a0b0c0d0e0f")
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, dec_va)
+        assert dispatch_bcrypt_by_id(
+            mut st, BcryptExport.BCryptDecrypt.id(), Win64Args.from_host_call(h_key, ct_va, 16, 0, rsp),
+        ) == .Some(0)
+        assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 11
+        assert read_guest_hex(dec_va, 11) == read_guest_hex(pt_va, 11)
+
+        // Dispatch 9-arg BCryptDeriveKeyPBKDF2 via [rsp + 0x20 + k*8].
+        let pw_len = write_guest_ascii(pw_va, "password")
+        let salt_len = write_guest_ascii(salt_va, "salt")
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, salt_len.to_u64()) // arg4: cbSalt
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 1) // arg5: cIterations
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, out_va) // arg6: pbDerivedKey
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x38, 32) // arg7: cbDerivedKey
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x40, 0) // arg8: dwFlags
+        assert dispatch_bcrypt_regs(
+            mut st, .BCryptDeriveKeyPBKDF2, BCRYPT_HMAC_SHA256_ALG_HANDLE, pw_va, pw_len.to_u64(), salt_va, rsp,
+        ) == 0
+        assert read_guest_hex(out_va, 32) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+
+        // Overflowing rsp returns .None from win64_stack_arg_va.
+        assert win64_stack_arg_va(0, 0) == .None
+        assert win64_stack_arg_va(std.u64.MAX - 0x10, 0) == .None
+        assert dispatch_bcrypt_by_name(mut st, "NoSuchExport", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .None
+
+        // Unaligned RNG fill leaves sentinel bytes untouched.
+        port_guest_mem.GuestMemSys.zero(out_va - 1, 34)
+        assert dispatch_bcrypt_regs(mut st, .SystemFunction036, out_va, 32, 0, 0, rsp) == 1
+        assert all_zero(out_va - 1, 1)
+        assert all_zero(out_va + 32, 1)
+        assert any_nonzero(out_va, 32)
+
+        st.destroy()
+        free_guest_page(page)
+    }
+}

@@ -1,0 +1,101 @@
+/// Raw C-ABI declarations and canonical shim constants bound to `native/bcrypt_apple.c`.
+///
+/// Consumers in other workspace packages must set `allow_ffi: true` on their
+/// `win32_bcrypt` dependency and wire `provide { BcryptAppleFfi } { ... }`
+/// (alongside `port_guest_mem.GuestMemSys`).
+namespace win32_bcrypt
+
+// Status codes returned by `aspf_bc_*` (mirror `native/bcrypt_apple.h`).
+pub const SHIM_OK: i32 = 0
+pub const SHIM_ERR_INVALID_PARAM: i32 = 1
+pub const SHIM_ERR_INVALID_HANDLE: i32 = 2
+pub const SHIM_ERR_BUFFER_TOO_SMALL: i32 = 3
+pub const SHIM_ERR_NO_MEMORY: i32 = 4
+pub const SHIM_ERR_UNSUPPORTED: i32 = 5
+pub const SHIM_ERR_INVALID_STATE: i32 = 6
+pub const SHIM_ERR_DATA_ERROR: i32 = 7
+pub const SHIM_ERR_ALIGNMENT: i32 = 8
+
+// Hash / HMAC algorithm identifiers (mirror `native/bcrypt_apple.h`).
+// MD5 and SHA-1 are retained strictly for legacy Windows binary compatibility.
+pub const SHIM_HASH_MD5: i32 = 1
+pub const SHIM_HASH_SHA1: i32 = 2
+pub const SHIM_HASH_SHA256: i32 = 3
+pub const SHIM_HASH_SHA384: i32 = 4
+pub const SHIM_HASH_SHA512: i32 = 5
+
+// Symmetric cipher and chaining mode identifiers (mirror `native/bcrypt_apple.h`).
+pub const SHIM_CIPHER_AES: i32 = 1
+pub const SHIM_MODE_ECB: i32 = 1
+pub const SHIM_MODE_CBC: i32 = 2
+pub const SHIM_MODE_CTR: i32 = 3
+pub const SHIM_MODE_GCM: i32 = 4
+pub const SHIM_MODE_CCM: i32 = 5
+
+/// Flat C-ABI service wrapping `native/bcrypt_apple.c` (Apple `CommonCrypto`
+/// and `arc4random_buf` in `libSystem`). Contains no `@indirect` calls and
+/// invokes zero Blood callbacks.
+pub shareable extern service BcryptAppleFfi {
+    fn abi_version() -> u32 = "aspf_bc_abi_version"
+    fn random(@ptr mut buf: [u8], len: u32) -> i32 = "aspf_bc_random"
+    fn zero(@ptr mut buf: [u8], len: u32) = "aspf_bc_zero"
+    fn consttime_eq(@ptr a: [u8], @ptr b: [u8], len: u32) -> i32 = "aspf_bc_consttime_eq"
+
+    fn hash_create(
+        alg: i32,
+        is_hmac: i32,
+        reusable: i32,
+        @ptr key: [u8],
+        key_len: u32,
+        mut out_handle: u64,
+    ) -> i32 = "aspf_bc_hash_create"
+
+    fn hash_duplicate(src: u64, mut out_dst: u64) -> i32 = "aspf_bc_hash_duplicate"
+    fn hash_update(handle: u64, @ptr data: [u8], len: u32) -> i32 = "aspf_bc_hash_update"
+    fn hash_finish(handle: u64, @ptr mut out: [u8], out_len: u32) -> i32 = "aspf_bc_hash_finish"
+    fn hash_destroy(handle: u64) -> i32 = "aspf_bc_hash_destroy"
+
+    fn cipher_create(
+        alg: i32,
+        mode: i32,
+        @ptr key: [u8],
+        key_len: u32,
+        mut out_handle: u64,
+    ) -> i32 = "aspf_bc_cipher_create"
+
+    fn cipher_set_mode(handle: u64, mode: i32) -> i32 = "aspf_bc_cipher_set_mode"
+    fn cipher_duplicate(src: u64, mut out_dst: u64) -> i32 = "aspf_bc_cipher_duplicate"
+    fn cipher_export_raw(
+        handle: u64,
+        @ptr mut out: [u8],
+        out_cap: u32,
+        mut out_len: u32,
+    ) -> i32 = "aspf_bc_cipher_export_raw"
+
+    fn cipher_crypt(
+        handle: u64,
+        is_encrypt: i32,
+        pkcs7: i32,
+        query_only: i32,
+        @ptr mut iv: [u8],
+        iv_len: u32,
+        @ptr input: [u8],
+        in_len: u32,
+        @ptr mut output: [u8],
+        out_cap: u32,
+        mut out_len: u32,
+    ) -> i32 = "aspf_bc_cipher_crypt"
+
+    fn cipher_destroy(handle: u64) -> i32 = "aspf_bc_cipher_destroy"
+
+    fn pbkdf2(
+        prf_alg: i32,
+        @ptr password: [u8],
+        password_len: u32,
+        @ptr salt: [u8],
+        salt_len: u32,
+        iterations: u64,
+        @ptr mut output: [u8],
+        out_len: u32,
+    ) -> i32 = "aspf_bc_pbkdf2"
+}

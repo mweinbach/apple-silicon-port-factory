@@ -1,0 +1,543 @@
+/// `DllRegistry` registration helpers and Win64 ABI dispatch for
+/// `bcrypt.dll` (19 exports), `bcryptprimitives.dll` (`ProcessPrng`), and
+/// `cryptbase.dll` (`SystemFunction036`, forwarded from `advapi32.dll`).
+///
+/// Under `x86_interp.InterpStop.HostCall` (`x86_exec` / `win32_ntdll` convention),
+/// arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, and `r9`, while the 5th+
+/// arguments (`k = index - 4 >= 0`) reside at `[rsp + 0x20 + k * 8]`.
+/// All stack-argument reads use `port_guest_mem` (`align 1`) with overflow-checked
+/// address arithmetic.
+namespace win32_bcrypt
+
+/// Canonical DLL module names owning the exports in this package.
+pub const DLL_BCRYPT: str = "bcrypt.dll"
+pub const DLL_BCRYPTPRIMITIVES: str = "bcryptprimitives.dll"
+pub const DLL_CRYPTBASE: str = "cryptbase.dll"
+pub const DLL_ADVAPI32: str = "advapi32.dll"
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+/// Byte offset when a pushed callee return address remains at `[rsp]`.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28
+
+/// Export counts per DLL and across the entire package.
+pub const BCRYPT_EXPORT_COUNT: u64 = 19
+pub const BCRYPTPRIMITIVES_EXPORT_COUNT: u64 = 1
+pub const CRYPTBASE_EXPORT_COUNT: u64 = 1
+pub const TOTAL_EXPORT_COUNT: u64 = 21
+
+/// Exact Win32 export names registered under `bcrypt.dll`, in dispatch order.
+pub const BCRYPT_EXPORT_NAMES: [str; 19] = [
+    "BCryptOpenAlgorithmProvider"
+    "BCryptCloseAlgorithmProvider"
+    "BCryptGetProperty"
+    "BCryptSetProperty"
+    "BCryptGenRandom"
+    "BCryptCreateHash"
+    "BCryptDuplicateHash"
+    "BCryptHashData"
+    "BCryptFinishHash"
+    "BCryptDestroyHash"
+    "BCryptHash"
+    "BCryptGenerateSymmetricKey"
+    "BCryptDuplicateKey"
+    "BCryptExportKey"
+    "BCryptImportKey"
+    "BCryptEncrypt"
+    "BCryptDecrypt"
+    "BCryptDestroyKey"
+    "BCryptDeriveKeyPBKDF2"
+]
+
+/// Exact Win32 export names registered under `bcryptprimitives.dll`.
+pub const BCRYPTPRIMITIVES_EXPORT_NAMES: [str; 1] = [
+    "ProcessPrng"
+]
+
+/// Exact Win32 export names registered under `cryptbase.dll` (and forwarded from `advapi32.dll`).
+pub const CRYPTBASE_EXPORT_NAMES: [str; 1] = [
+    "SystemFunction036"
+]
+
+/// Default synthetic dispatch token base (ASCII `"BCR"` tagged high address).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4243_5200_0000
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+/// Exclusive upper bound of the default dispatch token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Typed identifier for every Win32 export implemented by `win32_bcrypt`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BcryptExport {
+    BCryptOpenAlgorithmProvider
+    BCryptCloseAlgorithmProvider
+    BCryptGetProperty
+    BCryptSetProperty
+    BCryptGenRandom
+    BCryptCreateHash
+    BCryptDuplicateHash
+    BCryptHashData
+    BCryptFinishHash
+    BCryptDestroyHash
+    BCryptHash
+    BCryptGenerateSymmetricKey
+    BCryptDuplicateKey
+    BCryptExportKey
+    BCryptImportKey
+    BCryptEncrypt
+    BCryptDecrypt
+    BCryptDestroyKey
+    BCryptDeriveKeyPBKDF2
+    ProcessPrng
+    SystemFunction036
+}
+
+/// Zero-based index (`0..TOTAL_EXPORT_COUNT`) of `exp`.
+pub fn BcryptExport.index(exp: BcryptExport) -> u64 {
+    match exp {
+        .BCryptOpenAlgorithmProvider => 0
+        .BCryptCloseAlgorithmProvider => 1
+        .BCryptGetProperty => 2
+        .BCryptSetProperty => 3
+        .BCryptGenRandom => 4
+        .BCryptCreateHash => 5
+        .BCryptDuplicateHash => 6
+        .BCryptHashData => 7
+        .BCryptFinishHash => 8
+        .BCryptDestroyHash => 9
+        .BCryptHash => 10
+        .BCryptGenerateSymmetricKey => 11
+        .BCryptDuplicateKey => 12
+        .BCryptExportKey => 13
+        .BCryptImportKey => 14
+        .BCryptEncrypt => 15
+        .BCryptDecrypt => 16
+        .BCryptDestroyKey => 17
+        .BCryptDeriveKeyPBKDF2 => 18
+        .ProcessPrng => 19
+        .SystemFunction036 => 20
+    }
+}
+
+/// Resolve a zero-based index (`0..TOTAL_EXPORT_COUNT`) back to a `BcryptExport`.
+pub fn BcryptExport.from_index(idx: u64) -> Option<BcryptExport> {
+    match idx {
+        0 => .Some(.BCryptOpenAlgorithmProvider)
+        1 => .Some(.BCryptCloseAlgorithmProvider)
+        2 => .Some(.BCryptGetProperty)
+        3 => .Some(.BCryptSetProperty)
+        4 => .Some(.BCryptGenRandom)
+        5 => .Some(.BCryptCreateHash)
+        6 => .Some(.BCryptDuplicateHash)
+        7 => .Some(.BCryptHashData)
+        8 => .Some(.BCryptFinishHash)
+        9 => .Some(.BCryptDestroyHash)
+        10 => .Some(.BCryptHash)
+        11 => .Some(.BCryptGenerateSymmetricKey)
+        12 => .Some(.BCryptDuplicateKey)
+        13 => .Some(.BCryptExportKey)
+        14 => .Some(.BCryptImportKey)
+        15 => .Some(.BCryptEncrypt)
+        16 => .Some(.BCryptDecrypt)
+        17 => .Some(.BCryptDestroyKey)
+        18 => .Some(.BCryptDeriveKeyPBKDF2)
+        19 => .Some(.ProcessPrng)
+        20 => .Some(.SystemFunction036)
+        _ => .None
+    }
+}
+
+/// Exact, case-sensitive Win32 export name of `exp`.
+pub fn BcryptExport.name(exp: BcryptExport) -> str {
+    let idx = exp.index()
+    if idx < BCRYPT_EXPORT_COUNT {
+        return BCRYPT_EXPORT_NAMES[idx]
+    }
+    if idx == BCRYPT_EXPORT_COUNT {
+        return BCRYPTPRIMITIVES_EXPORT_NAMES[0]
+    }
+    CRYPTBASE_EXPORT_NAMES[0]
+}
+
+/// Owning lowercase DLL name of `exp`.
+pub fn BcryptExport.dll(exp: BcryptExport) -> str {
+    match exp {
+        .ProcessPrng => DLL_BCRYPTPRIMITIVES
+        .SystemFunction036 => DLL_CRYPTBASE
+        _ => DLL_BCRYPT
+    }
+}
+
+/// Look up a `BcryptExport` by exact, case-sensitive Win32 export name.
+pub fn BcryptExport.from_name(name: str) -> Option<BcryptExport> {
+    match name {
+        "BCryptOpenAlgorithmProvider" => .Some(.BCryptOpenAlgorithmProvider)
+        "BCryptCloseAlgorithmProvider" => .Some(.BCryptCloseAlgorithmProvider)
+        "BCryptGetProperty" => .Some(.BCryptGetProperty)
+        "BCryptSetProperty" => .Some(.BCryptSetProperty)
+        "BCryptGenRandom" => .Some(.BCryptGenRandom)
+        "BCryptCreateHash" => .Some(.BCryptCreateHash)
+        "BCryptDuplicateHash" => .Some(.BCryptDuplicateHash)
+        "BCryptHashData" => .Some(.BCryptHashData)
+        "BCryptFinishHash" => .Some(.BCryptFinishHash)
+        "BCryptDestroyHash" => .Some(.BCryptDestroyHash)
+        "BCryptHash" => .Some(.BCryptHash)
+        "BCryptGenerateSymmetricKey" => .Some(.BCryptGenerateSymmetricKey)
+        "BCryptDuplicateKey" => .Some(.BCryptDuplicateKey)
+        "BCryptExportKey" => .Some(.BCryptExportKey)
+        "BCryptImportKey" => .Some(.BCryptImportKey)
+        "BCryptEncrypt" => .Some(.BCryptEncrypt)
+        "BCryptDecrypt" => .Some(.BCryptDecrypt)
+        "BCryptDestroyKey" => .Some(.BCryptDestroyKey)
+        "BCryptDeriveKeyPBKDF2" => .Some(.BCryptDeriveKeyPBKDF2)
+        "ProcessPrng" => .Some(.ProcessPrng)
+        "SystemFunction036" => .Some(.SystemFunction036)
+        _ => .None
+    }
+}
+
+/// Default synthetic `FnPtr` token assigned to `exp` by `register_exports`.
+pub fn BcryptExport.id(exp: BcryptExport) -> u64 {
+    DISPATCH_BASE + (exp.index() * DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to its `BcryptExport`.
+pub fn BcryptExport.from_id(id: u64) -> Option<BcryptExport> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    let off = id - DISPATCH_BASE
+    if (off % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    BcryptExport.from_index(off / DISPATCH_STRIDE)
+}
+
+/// Return all 21 exports in canonical registration order.
+pub fn all_exports() -> Vec<BcryptExport> {
+    let out: Vec<BcryptExport> = Vec.with_capacity(TOTAL_EXPORT_COUNT)
+    for i in 0..TOTAL_EXPORT_COUNT {
+        if BcryptExport.from_index(i) is .Some(exp) {
+            out.push(exp)
+        }
+    }
+    out
+}
+
+/// Register all 21 exports across `bcrypt.dll`, `bcryptprimitives.dll`, and
+/// `cryptbase.dll` (plus the `advapi32.dll!SystemFunction036` forwarder) using
+/// a caller-supplied thunk VA resolver. Returns the number of registered exports.
+pub fn register_exports_with(
+    mut reg: win32_abi_core.DllRegistry,
+    resolve_va: (BcryptExport) -> u64,
+) -> u64 {
+    let count: u64 = 0
+    for exp in all_exports() {
+        let va = resolve_va(exp)
+        if va != 0 {
+            reg.register_export(exp.dll(), .Name(exp.name().clone()), .FnPtr(va))
+            count += 1
+        }
+    }
+    if resolve_va(.SystemFunction036) != 0 {
+        reg.register_forward(
+            DLL_ADVAPI32,
+            .Name("SystemFunction036"),
+            DLL_CRYPTBASE,
+            .Name("SystemFunction036"),
+        )
+    }
+    count
+}
+
+/// Register all 21 exports at `base_va + index * stride` (validated atomically
+/// before mutating `reg`). Also registers `advapi32.dll!SystemFunction036` ->
+/// `cryptbase.dll!SystemFunction036`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> u64 fails { port_bytes.BytesError } {
+    if base_va == 0 || stride == 0 {
+        fail .InvalidAlignment
+    }
+    let span = port_bytes.checked_mul_u64(TOTAL_EXPORT_COUNT - 1, stride)?
+    let _ = port_bytes.checked_add_u64(base_va, span)?
+    register_exports_with(mut reg) { exp =>
+        base_va + (exp.index() * stride)
+    }
+}
+
+/// Register all 21 exports using `DISPATCH_BASE` and `DISPATCH_STRIDE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    register_exports_with(mut reg) { exp => exp.id() }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 argument reader (`[rsp + 0x20 + k * 8]`) and dispatcher
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer argument view for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest VA of the 5th argument (`index == 4`, i.e. first stack slot).
+    pub stack_args_va: u64 = 0
+}
+
+priv fn checked_stack_base(rsp: u64, offset: u64) -> u64 {
+    if rsp == 0 {
+        return 0
+    }
+    match (try port_bytes.checked_add_u64(rsp, offset)) {
+        .Ok(va) => va
+        .Err(_) => 0
+    }
+}
+
+/// Construct `Win64Args` using the `HostCall` convention (`5th+ arg = [rsp + 0x20 + k * 8]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: checked_stack_base(rsp, WIN64_STACK_ARG_OFFSET) }
+}
+
+/// Construct `Win64Args` directly from entry registers with `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+}
+
+/// Construct `Win64Args` from a raw callee entry frame (`[rsp + 0x28 + k * 8]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: checked_stack_base(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` (`[rsp + 0x20 + k * 8]`).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Compute the guest VA of Win64 stack argument `k` (`stack_args_va + k * 8`),
+/// verifying no 64-bit wrap over the 8-byte slot.
+pub fn win64_stack_arg_va(rsp: u64, k: u64) -> Option<u64> {
+    let base = checked_stack_base(rsp, WIN64_STACK_ARG_OFFSET)
+    if base == 0 {
+        return .None
+    }
+    let .Ok(off) = (try port_bytes.checked_mul_u64(k, 8)) else { return .None }
+    let .Ok(va) = (try port_bytes.checked_add_u64(base, off)) else { return .None }
+    let .Ok(_) = (try port_bytes.checked_add_u64(va, 8)) else { return .None }
+    .Some(va)
+}
+
+/// Read zero-based Win64 argument `index` (`0..=3` from registers, `4+` from
+/// `[stack_args_va + (index - 4) * 8]` via `port_guest_mem` unaligned read).
+/// Returns `.None` if a stack argument has a null or overflowing address.
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => .Some(a.rcx)
+        1 => .Some(a.rdx)
+        2 => .Some(a.r8)
+        3 => .Some(a.r9)
+        _ => {
+            if a.stack_args_va == 0 {
+                return .None
+            }
+            let .Ok(off) = (try port_bytes.checked_mul_u64(index - 4, 8)) else { return .None }
+            let .Ok(va) = (try port_bytes.checked_add_u64(a.stack_args_va, off)) else { return .None }
+            let .Ok(_) = (try port_bytes.checked_add_u64(va, 8)) else { return .None }
+            .Some(port_guest_mem.GuestMemSys.rd_u64(va))
+        }
+    }
+}
+
+/// Read zero-based Win64 argument `index`, defaulting to `0` on null/overflow stack slot.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0
+}
+
+/// Read zero-based Win64 argument `index` masked to the low 32 bits (Win64 ABI).
+pub fn Win64Args.arg_u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFF).to_u32()
+}
+
+priv fn ret_nt(status: i32) -> u64 {
+    status.cast_unsigned().to_u64()
+}
+
+priv fn ret_i32(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+/// Dispatch one `BcryptExport` using `args`.
+/// Returns the Win64 `RAX` value (32-bit `NTSTATUS` / `BOOL` and 8-bit `BOOLEAN`
+/// zero-extended in `RAX`, matching x86-64 `EAX` return writes).
+pub fn dispatch_bcrypt(
+    mut st: BcryptState,
+    export: BcryptExport,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    match export {
+        .BCryptOpenAlgorithmProvider => ret_nt(bcrypt_open_algorithm_provider(
+            mut st, args.arg(0), args.arg(1), args.arg(2), args.arg_u32(3),
+        ))
+        .BCryptCloseAlgorithmProvider => ret_nt(bcrypt_close_algorithm_provider(
+            mut st, args.arg(0), args.arg_u32(1),
+        ))
+        .BCryptGetProperty => ret_nt(bcrypt_get_property(
+            st, args.arg(0), args.arg(1), args.arg(2), args.arg_u32(3), args.arg(4), args.arg_u32(5),
+        ))
+        .BCryptSetProperty => ret_nt(bcrypt_set_property(
+            mut st, args.arg(0), args.arg(1), args.arg(2), args.arg_u32(3), args.arg_u32(4),
+        ))
+        .BCryptGenRandom => ret_nt(bcrypt_gen_random(
+            st, args.arg(0), args.arg(1), args.arg_u32(2), args.arg_u32(3),
+        ))
+        .BCryptCreateHash => ret_nt(bcrypt_create_hash(
+            mut st,
+            args.arg(0),
+            args.arg(1),
+            args.arg(2),
+            args.arg_u32(3),
+            args.arg(4),
+            args.arg_u32(5),
+            args.arg_u32(6),
+        ))
+        .BCryptDuplicateHash => ret_nt(bcrypt_duplicate_hash(
+            mut st, args.arg(0), args.arg(1), args.arg(2), args.arg_u32(3), args.arg_u32(4),
+        ))
+        .BCryptHashData => ret_nt(bcrypt_hash_data(
+            st, args.arg(0), args.arg(1), args.arg_u32(2), args.arg_u32(3),
+        ))
+        .BCryptFinishHash => ret_nt(bcrypt_finish_hash(
+            mut st, args.arg(0), args.arg(1), args.arg_u32(2), args.arg_u32(3),
+        ))
+        .BCryptDestroyHash => ret_nt(bcrypt_destroy_hash(mut st, args.arg(0)))
+        .BCryptHash => ret_nt(bcrypt_hash(
+            st,
+            args.arg(0),
+            args.arg(1),
+            args.arg_u32(2),
+            args.arg(3),
+            args.arg_u32(4),
+            args.arg(5),
+            args.arg_u32(6),
+        ))
+        .BCryptGenerateSymmetricKey => ret_nt(bcrypt_generate_symmetric_key(
+            mut st,
+            args.arg(0),
+            args.arg(1),
+            args.arg(2),
+            args.arg_u32(3),
+            args.arg(4),
+            args.arg_u32(5),
+            args.arg_u32(6),
+        ))
+        .BCryptDuplicateKey => ret_nt(bcrypt_duplicate_key(
+            mut st, args.arg(0), args.arg(1), args.arg(2), args.arg_u32(3), args.arg_u32(4),
+        ))
+        .BCryptExportKey => ret_nt(bcrypt_export_key(
+            st,
+            args.arg(0),
+            args.arg(1),
+            args.arg(2),
+            args.arg(3),
+            args.arg_u32(4),
+            args.arg(5),
+            args.arg_u32(6),
+        ))
+        .BCryptImportKey => ret_nt(bcrypt_import_key(
+            mut st,
+            args.arg(0),
+            args.arg(1),
+            args.arg(2),
+            args.arg(3),
+            args.arg(4),
+            args.arg_u32(5),
+            args.arg(6),
+            args.arg_u32(7),
+            args.arg_u32(8),
+        ))
+        .BCryptEncrypt => ret_nt(bcrypt_encrypt(
+            st,
+            args.arg(0),
+            args.arg(1),
+            args.arg_u32(2),
+            args.arg(3),
+            args.arg(4),
+            args.arg_u32(5),
+            args.arg(6),
+            args.arg_u32(7),
+            args.arg(8),
+            args.arg_u32(9),
+        ))
+        .BCryptDecrypt => ret_nt(bcrypt_decrypt(
+            st,
+            args.arg(0),
+            args.arg(1),
+            args.arg_u32(2),
+            args.arg(3),
+            args.arg(4),
+            args.arg_u32(5),
+            args.arg(6),
+            args.arg_u32(7),
+            args.arg(8),
+            args.arg_u32(9),
+        ))
+        .BCryptDestroyKey => ret_nt(bcrypt_destroy_key(mut st, args.arg(0)))
+        .BCryptDeriveKeyPBKDF2 => ret_nt(bcrypt_derive_key_pbkdf2(
+            st,
+            args.arg(0),
+            args.arg(1),
+            args.arg_u32(2),
+            args.arg(3),
+            args.arg_u32(4),
+            args.arg(5),
+            args.arg(6),
+            args.arg_u32(7),
+            args.arg_u32(8),
+        ))
+        .ProcessPrng => ret_i32(process_prng(args.arg(0), args.arg(1)))
+        .SystemFunction036 => system_function_036(args.arg(0), args.arg_u32(1)).to_u64()
+    }
+}
+
+/// Dispatch one `BcryptExport` directly from Win64 registers (`[rsp + 0x20 + k * 8]`).
+pub fn dispatch_bcrypt_regs(
+    mut st: BcryptState,
+    export: BcryptExport,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    dispatch_bcrypt(mut st, export, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch by exact Win32 export name; returns `.None` if unknown.
+pub fn dispatch_bcrypt_by_name(
+    mut st: BcryptState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    let .Some(exp) = BcryptExport.from_name(name) else { return .None }
+    .Some(dispatch_bcrypt(mut st, exp, args))
+}
+
+/// Dispatch by default `register_exports` `FnPtr` token; returns `.None` if unmatched.
+pub fn dispatch_bcrypt_by_id(
+    mut st: BcryptState,
+    id: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+    let .Some(exp) = BcryptExport.from_id(id) else { return .None }
+    .Some(dispatch_bcrypt(mut st, exp, args))
+}
