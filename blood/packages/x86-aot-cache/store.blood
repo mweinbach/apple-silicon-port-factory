@@ -1067,6 +1067,17 @@ pub fn AotStore.peek(
     peek_regular_path(path)?
 }
 
+/// Header-only peek of an arbitrary `.aot` file at `path` (at most `PEEK_HEADER_BYTES` =
+/// 512 bytes) without requiring a precomputed `AotKey` or reading/verifying the body.
+/// Rejects path traversal segments, symlinks, and non-regular files via `peek_regular_path`.
+pub fn AotStore.peek_path(
+    _store: AotStore,
+    path: str,
+) -> aot_format.HeaderPeek needs { std.sys.Fs } fails { AotCacheError } {
+    validate_cache_dir(path)?
+    peek_regular_path(path)?
+}
+
 /// Return `true` iff a regular non-symlink `.aot` file exists for `(name, key)`.
 pub fn AotStore.contains(
     store: AotStore,
@@ -1177,6 +1188,76 @@ pub fn AotStore.evict_stale(
     keep_key: aot_format.AotKey,
 ) -> u64 needs { std.sys.Fs } fails { AotCacheError } {
     store.evict_stale_for_image(name, keep_key, keep_key.image_hash)?
+}
+
+/// If `store` holds a valid regular `.aot` cache file for `name` matching `image_size`,
+/// `image_hash`, `knobs`, AND `codegen_hash` with a non-zero `image_base`, return the
+/// `image_base` of the most recently modified matching entry (ties broken by filename) so
+/// the PE loader can prefer mapping the module at that base and avoid ASLR cache misses.
+/// Side-effect free: returns `.None` on missing/symlinked store dir or unreadable entries.
+pub fn preferred_base_from_cache(
+    store: AotStore,
+    name: str,
+    image_size: u64,
+    image_hash: [u64; 2],
+    knobs: u64,
+    codegen_hash: u64,
+) -> Option<u64> needs { std.sys.Fs } {
+    if image_size == 0u64 || (try validate_name_component(name)).is_err() {
+        return .None
+    }
+    if (try check_dir_not_symlink(store.dir, true)).is_err() {
+        return .None
+    }
+    let .Ok(entries) = try std.sys.Fs.list(store.dir) else {
+        return .None
+    }
+    let prefix = "$name-"
+    let expected_len = prefix.len() + 16u64 + 4u64
+    let has_best = false
+    let best_mtime: i64 = 0i64
+    let best_name: str = ""
+    let best_base: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let ename = entries[i].name
+        if ename.len() != expected_len || !ename.starts_with(prefix) || !ename.ends_with(".aot") {
+            continue
+        }
+        if !is_lower_hex_slice(ename, prefix.len(), 16u64) {
+            continue
+        }
+        let full = std.path.join(store.dir, ename)
+        let .Ok(hdr) = try peek_regular_path(full) else {
+            continue
+        }
+        if hdr.name != name
+            || hdr.key.image_size != image_size
+            || hdr.key.image_hash[0] != image_hash[0]
+            || hdr.key.image_hash[1] != image_hash[1]
+            || hdr.key.knobs != knobs
+            || hdr.key.codegen_hash != codegen_hash
+            || hdr.key.image_base == 0u64
+        {
+            continue
+        }
+        let .Ok(st) = try std.sys.Fs.lstat(full) else {
+            continue
+        }
+        if st.kind != .File {
+            continue
+        }
+        let mtime = st.modified.ns
+        let better = !has_best
+            || mtime > best_mtime
+            || (mtime == best_mtime && cmp_str(ename, best_name) == .Less)
+        if better {
+            has_best = true
+            best_mtime = mtime
+            best_name = ename.clone()
+            best_base = hdr.key.image_base
+        }
+    }
+    if has_best { .Some(best_base) } else { .None }
 }
 
 priv fn is_lower_hex_slice(s: str, start: u64, len: u64) -> bool {

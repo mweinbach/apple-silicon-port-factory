@@ -32,15 +32,62 @@ pub const DEFAULT_MAX_HOST_CODE_BYTES: u64 = 128u64 << 20
 /// (aggregate counters in `PrewarmStats` remain exact regardless of this cap).
 pub const DEFAULT_MAX_SKIPPED_RECORDS: u64 = 4096u64
 
-/// Maximum number of `ip`-sorted blocks scheduled together in one layout chunk.
-priv const LAYOUT_CHUNK_BLOCKS: u64 = 256u64
+/// Maximum hot ARM64 code bytes scheduled together in one layout chunk (`12 KiB`,
+/// `3,072` 32-bit words), keeping intra-chunk branches tight for `±32 KiB` `tbz`/`tbnz`
+/// reach and I-cache locality.
+pub const HOT_CHUNK_MAX_BYTES: u64 = 12u64 * 1024u64
 
+/// Minimum worker thread count for `PrewarmOptions.threads`.
+pub const MIN_PREWARM_THREADS: u32 = 1u32
+
+/// Maximum worker thread count for `PrewarmOptions.threads`.
+pub const MAX_PREWARM_THREADS: u32 = 64u32
+
+/// Minimum active frontier size before parallel prewarm fans out into concurrent batches.
+pub const PARALLEL_MIN_BLOCKS: u64 = 512u64
+
+/// Fixed deterministic batch size (blocks per worker task) during batched/parallel prewarm.
+pub const PARALLEL_BATCH_BLOCKS: u64 = 256u64
+
+priv const PARALLEL_WAVE_MAX: u64 = 16_384u64
 priv const UNW_FLAG_CHAININFO: u8 = 0x04u8
 priv const MAX_UNWIND_CHAIN_HOPS: u32 = 32u32
 priv const GUARD_CF_FUNCTION_TABLE_PRESENT: u32 = 0x0000_0400u32
 priv const GUARD_CF_LONGJUMP_TABLE_PRESENT: u32 = 0x0001_0000u32
 priv const MIN_E9_RUN: u64 = 4u64
+priv const MIN_CC_PAD: u64 = 4u64
+priv const MAX_TRAMP_LEN: u64 = 32u64
+priv const MAX_TRAMP_INSNS: u64 = 4u64
 priv const MAX_EXTRA_ROOTS: u64 = 4_000_000u64
+
+/// Default worker thread count for pure `PrewarmOptions.default()` (`1`; `x86_aot_cache`
+/// keeps `caps: []` and stays single-threaded unless a caller explicitly requests more).
+pub fn default_prewarm_threads() -> u32 {
+    MIN_PREWARM_THREADS
+}
+
+/// Clamp a requested prewarm thread count into `[MIN_PREWARM_THREADS, MAX_PREWARM_THREADS]`
+/// (`0` maps to `1`, values above `64` cap at `64`).
+pub fn clamp_prewarm_threads(threads: u32) -> u32 {
+    if threads == 0u32 {
+        MIN_PREWARM_THREADS
+    } else if threads > MAX_PREWARM_THREADS {
+        MAX_PREWARM_THREADS
+    } else {
+        threads
+    }
+}
+
+/// Suggest a worker thread count from the ambient `std.tasks.Tasks` scheduler, clamped
+/// into `[MIN_PREWARM_THREADS, MAX_PREWARM_THREADS]`.
+pub fn default_parallel_threads() -> u32 needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w > MAX_PREWARM_THREADS.to_u64() {
+        MAX_PREWARM_THREADS
+    } else {
+        clamp_prewarm_threads(w.to_u32())
+    }
+}
 
 /// Origin of a discovered seed root.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -53,6 +100,10 @@ pub enum RootSource {
     Reloc
     GapThunk
     Explicit
+    CrtInit
+    UnwindHandler
+    JumpTable
+    Profile
 }
 
 /// Configuration for offline prewarming.
@@ -78,10 +129,16 @@ pub struct PrewarmOptions {
     pub continue_after_bailout: bool
     /// When `true`, apply `aot_format.layout` chunk scheduling to improve adjacency.
     pub schedule_layout: bool
+    /// Requested worker thread count (clamped to `1..=64`; default `1`). Used by
+    /// `prewarm_*_parallel` when a BFS frontier has `>= PARALLEL_MIN_BLOCKS` (512) items.
+    pub threads: u32 = 1u32
+    /// Optional module-relative RVAs loaded from `profile/*.tsv` to seed alongside static
+    /// PE roots (RVAs outside executable sections are ignored).
+    pub profile_roots: Vec<u32> = []
 }
 
 /// Default `PrewarmOptions` (`x86_jit.JitOptions.default()`, `standard_stub_offs()`,
-/// leaf depth `128`, intra-`.pdata` depth `1024`, `65_536` max blocks,
+/// leaf depth `128`, intra-`.pdata` depth `1024`, `65_536` max blocks, `threads: 1`,
 /// `schedule_layout: true`, `continue_after_bailout: true`).
 pub fn PrewarmOptions.default() -> PrewarmOptions {
     PrewarmOptions {
@@ -99,6 +156,8 @@ pub fn PrewarmOptions.default() -> PrewarmOptions {
         seed_base_if_empty: true
         continue_after_bailout: true
         schedule_layout: true
+        threads: default_prewarm_threads()
+        profile_roots: []
     }
 }
 
@@ -132,7 +191,13 @@ pub struct PrewarmStats {
     pub roots_guard_cf: u64 = 0u64
     pub roots_reloc: u64 = 0u64
     pub roots_gap_thunk: u64 = 0u64
+    pub roots_crt: u64 = 0u64
+    pub roots_unwind: u64 = 0u64
+    pub roots_jump_table: u64 = 0u64
+    pub roots_profile: u64 = 0u64
     pub roots_explicit: u64 = 0u64
+    pub jump_tables_discovered: u64 = 0u64
+    pub jump_table_targets: u64 = 0u64
     pub pdata_functions: u64 = 0u64
     pub pdata_chained: u64 = 0u64
     pub blocks_visited: u64 = 0u64
@@ -186,6 +251,8 @@ priv struct PdataRange {
 priv struct QueueItem {
     va: u64
     depth: u32
+    reanalyze: bool
+    insn_limit: u32
 }
 
 priv fn cmp_u64(a: u64, b: u64) -> Ordering {
@@ -201,7 +268,11 @@ priv fn source_rank(s: RootSource) -> u32 {
         .GuardCf => 4u32
         .Reloc => 5u32
         .GapThunk => 6u32
-        .Explicit => 7u32
+        .CrtInit => 7u32
+        .UnwindHandler => 8u32
+        .JumpTable => 9u32
+        .Profile => 10u32
+        .Explicit => 11u32
     }
 }
 
@@ -414,26 +485,86 @@ priv fn enqueue_if_new(
     depth: u32,
 ) -> bool {
     if visited.insert(va) {
-        queue.push(QueueItem { va, depth })
+        queue.push(QueueItem { va, depth, reanalyze: false, insn_limit: 0u32 })
         true
     } else {
         false
     }
 }
 
-priv fn enqueue_intra_edge(
+priv struct CompileConfig {
+    jit: x86_jit.JitOptions
+    max_block_bytes: u32
+    leaf_limit: u32
+    intra_limit: u32
+    continue_after_bailout: bool
+    base_va: u64
+    pref_base: u64
+    img_size: u64
+}
+
+@derive(Copy)
+priv struct WaveItem {
+    va: u64
+    depth: u32
+    insn_limit: u32
+    hint_idx: u64
+    reanalyze: bool
+    has_hint: bool
+}
+
+priv struct EdgeSpec {
+    target: u64
+    depth: u32
+    is_jt: bool
+    same_pdata_root: bool
+    hint: Option<JtRegs>
+}
+
+priv enum ItemOutcomeKind {
+    Reanalyzed
+    Compiled(x86_jit.CompiledBlock)
+    Skipped { rip: u64, reason: SkipReason }
+}
+
+priv struct BatchOutcome {
+    va: u64
+    reanalyze: bool
+    in_pdata: bool
+    analyzed_insns: u32
+    kind: ItemOutcomeKind
+    edges: Vec<EdgeSpec>
+    jt_found: bool
+}
+
+priv struct PrewarmState {
+    stats: PrewarmStats
+    skipped: Vec<SkippedBlock>
+    visited: Set<u64>
+    queue: Vec<QueueItem>
+    head: u64
+    compiled: Vec<x86_jit.CompiledBlock>
+    emitted_code_bytes: u64
+    jt_hints: Map<u64, JtRegs>
+    jt_reanalyze: Map<u64, u8>
+    block_insn_counts: Map<u64, u32>
+    jt_sites: Set<u64>
+}
+
+priv fn push_intra_edge(
     spans: [CodeSpan],
     pdata: [PdataRange],
     base_va: u64,
     cur_root: Option<u32>,
     target: u64,
     next_depth: u32,
-    mut visited: Set<u64>,
-    mut queue: Vec<QueueItem>,
+    move hint: Option<JtRegs>,
+    mut edges: Vec<EdgeSpec>,
 ) {
     let .Some(dst_rva) = va_to_exec_rva(spans, base_va, target) else {
         return
     }
+    let same_root = false
     if !pdata.is_empty() {
         let dst_root: Option<u32> = match find_pdata_range(pdata, dst_rva) {
             .Some(pr) => .Some(pr.root_rva)
@@ -445,11 +576,13 @@ priv fn enqueue_intra_edge(
         if dst_root != cur_root {
             return
         }
+        same_root = cur_root.is_some()
     }
-    let _ = enqueue_if_new(mut visited, mut queue, target, next_depth)
+    let keep_hint: Option<JtRegs> = if same_root { move hint } else { .None }
+    edges.push(EdgeSpec { target, depth: next_depth, is_jt: false, same_pdata_root: same_root, hint: move keep_hint })
 }
 
-priv fn enqueue_direct_branch_edge(
+priv fn push_direct_branch_edge(
     data: [u8],
     spans: [CodeSpan],
     pdata: [PdataRange],
@@ -457,13 +590,14 @@ priv fn enqueue_direct_branch_edge(
     cur_root: Option<u32>,
     target: u64,
     next_depth: u32,
-    mut visited: Set<u64>,
-    mut queue: Vec<QueueItem>,
+    move hint: Option<JtRegs>,
+    mut edges: Vec<EdgeSpec>,
 ) {
     let .Some(dst_rva) = va_to_exec_rva(spans, base_va, target) else {
         return
     }
     let edge_depth = next_depth
+    let same_root = false
     if !pdata.is_empty() {
         let dst_root: Option<u32> = match find_pdata_range(pdata, dst_rva) {
             .Some(pr) => .Some(pr.root_rva)
@@ -482,12 +616,15 @@ priv fn enqueue_direct_branch_edge(
             } else {
                 return
             }
+        } else {
+            same_root = cur_root.is_some()
         }
     }
-    let _ = enqueue_if_new(mut visited, mut queue, target, edge_depth)
+    let keep_hint: Option<JtRegs> = if same_root { move hint } else { .None }
+    edges.push(EdgeSpec { target, depth: edge_depth, is_jt: false, same_pdata_root: same_root, hint: move keep_hint })
 }
 
-priv fn enqueue_call_edge(
+priv fn push_call_edge(
     spans: [CodeSpan],
     pdata: [PdataRange],
     base_va: u64,
@@ -495,8 +632,7 @@ priv fn enqueue_call_edge(
     target: u64,
     cur_depth: u32,
     leaf_limit: u32,
-    mut visited: Set<u64>,
-    mut queue: Vec<QueueItem>,
+    mut edges: Vec<EdgeSpec>,
 ) {
     let .Some(dst_rva) = va_to_exec_rva(spans, base_va, target) else {
         return
@@ -515,7 +651,7 @@ priv fn enqueue_call_edge(
         // starts a new function with a fresh depth budget.
         0u32
     }
-    let _ = enqueue_if_new(mut visited, mut queue, target, edge_depth)
+    edges.push(EdgeSpec { target, depth: edge_depth, is_jt: false, same_pdata_root: false, hint: .None })
 }
 
 priv fn find_ip_in_order(
@@ -640,7 +776,7 @@ priv fn schedule_chunk_order(
 }
 
 priv fn pack_image(
-    compiled: [x86_jit.CompiledBlock],
+    mut compiled: Vec<x86_jit.CompiledBlock>,
     stubs: aot_format.AotStubOffs,
     mut stats: PrewarmStats,
     schedule_layout: bool,
@@ -661,8 +797,10 @@ priv fn pack_image(
 
     // Sort indices by strictly ascending guest `entry_rip` without moving `CompiledBlock`.
     let order: Vec<(u64, u64)> = Vec.with_capacity(n)
+    let total_words: u64 = 0u64
     for i in 0u64..n {
         order.push((compiled[i].entry_rip, i))
+        total_words = checked_add_u64_err(total_words, compiled[i].aot_words.len())?
     }
     order.sort_unstable_by { a, b =>
         let c = cmp_u64(a.0, b.0)
@@ -670,22 +808,27 @@ priv fn pack_image(
     }
 
     img.blocks.reserve(n)
+    img.code.reserve(total_words)
     let cur_bank_off: u64 = 0u64
     let pos: u64 = 0u64
     while pos < n {
-        // Choose a chunk of up to `LAYOUT_CHUNK_BLOCKS` that fits in one stub bank.
+        // Choose a chunk capped by `HOT_CHUNK_MAX_BYTES` (12 KiB) that fits in one stub bank,
+        // always admitting at least one block when a single block exceeds `HOT_CHUNK_MAX_BYTES`.
         let chunk_start = pos
         let chunk_bytes: u64 = 0u64
         let bank_used = checked_add_u64_err(
             aot_format.AOT_STUBS_BYTES,
             checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
         )? - cur_bank_off
-        while pos < n && (pos - chunk_start) < LAYOUT_CHUNK_BLOCKS {
+        while pos < n {
             let blk_bytes = checked_mul_u64_err(
                 compiled[order[pos].1].aot_words.len(),
                 aot_format.CODE_WORD_BYTES,
             )?
             let next_chunk = checked_add_u64_err(chunk_bytes, blk_bytes)?
+            if pos > chunk_start && next_chunk > HOT_CHUNK_MAX_BYTES {
+                break
+            }
             let next_bank = checked_add_u64_err(bank_used, next_chunk)?
             if next_bank > aot_format.AOT_BANK_SPAN {
                 if pos == chunk_start {
@@ -704,24 +847,25 @@ priv fn pack_image(
                     break
                 }
             }
-            chunk_bytes = checked_add_u64_err(chunk_bytes, blk_bytes)?
+            chunk_bytes = next_chunk
             pos += 1u64
         }
 
         let chunk_len = pos - chunk_start
         let perm_opt: Option<(Vec<u64>, u64)> = if schedule_layout {
-            schedule_chunk_order(compiled, order.view_of(), chunk_start, chunk_len)
+            schedule_chunk_order(compiled.view_of(), order.view_of(), chunk_start, chunk_len)
         } else {
             .None
         }
 
         let hot_offs: Vec<u32> = Vec.filled(chunk_len, 0u32)
+        let word_counts: Vec<u32> = Vec.filled(chunk_len, 0u32)
         if perm_opt is .Some((perm, extra)) {
             img.scheduled_edges += extra
             stats.scheduled_edges += extra
             for p in 0u64..perm.len() {
                 let bi = perm[p]
-                let blk = compiled[order[chunk_start + bi].1]
+                let idx = order[chunk_start + bi].1
                 let off = checked_add_u64_err(
                     aot_format.AOT_STUBS_BYTES,
                     checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
@@ -729,14 +873,21 @@ priv fn pack_image(
                 if off > std.u32.MAX.to_u64() {
                     fail .Format(.Overflow)
                 }
+                let wlen = compiled[idx].aot_words.len()
+                if wlen > std.u32.MAX.to_u64() {
+                    fail .Format(.Overflow)
+                }
                 hot_offs[bi] = off.to_u32()
-                for w in blk.aot_words {
+                word_counts[bi] = wlen.to_u32()
+                for w in compiled[idx].aot_words {
                     img.code.push(w)
                 }
+                // Release each block's backing word buffer immediately after streaming into `img.code`.
+                compiled[idx].aot_words = []
             }
         } else {
             for bi in 0u64..chunk_len {
-                let blk = compiled[order[chunk_start + bi].1]
+                let idx = order[chunk_start + bi].1
                 let off = checked_add_u64_err(
                     aot_format.AOT_STUBS_BYTES,
                     checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
@@ -744,10 +895,16 @@ priv fn pack_image(
                 if off > std.u32.MAX.to_u64() {
                     fail .Format(.Overflow)
                 }
+                let wlen = compiled[idx].aot_words.len()
+                if wlen > std.u32.MAX.to_u64() {
+                    fail .Format(.Overflow)
+                }
                 hot_offs[bi] = off.to_u32()
-                for w in blk.aot_words {
+                word_counts[bi] = wlen.to_u32()
+                for w in compiled[idx].aot_words {
                     img.code.push(w)
                 }
+                compiled[idx].aot_words = []
             }
         }
 
@@ -763,17 +920,17 @@ priv fn pack_image(
         let chunk_end32 = chunk_end.to_u32()
 
         for bi in 0u64..chunk_len {
-            let blk = compiled[order[chunk_start + bi].1]
+            let idx = order[chunk_start + bi].1
             let code_off = hot_offs[bi]
-            let words_n = blk.aot_words.len().to_u32()
+            let words_n = word_counts[bi]
             if img.links.len() > std.u32.MAX.to_u64() {
                 fail .Format(.Overflow)
             }
             let link_lo = img.links.len().to_u32()
             let link_n: u32 = 0u32
-            for l in blk.links {
+            for l in compiled[idx].links {
                 let woff = l.word_offset
-                if woff.to_u64() + 1u64 >= blk.aot_words.len() {
+                if woff.to_u64() + 1u64 >= words_n.to_u64() {
                     fail .Format(.InvalidLink)
                 }
                 let site_off = code_off + woff * 4u32
@@ -786,19 +943,21 @@ priv fn pack_image(
                 })
                 link_n += 1u32
             }
+            compiled[idx].links = []
             stats.links_emitted += link_n.to_u64()
-            let packed_insns: u16 = if blk.insn_count <= aot_format.BLOCK_INSN_COUNT_MASK {
-                blk.insn_count.to_u16()
+            let insn_c = compiled[idx].insn_count
+            let packed_insns: u16 = if insn_c <= aot_format.BLOCK_INSN_COUNT_MASK {
+                insn_c.to_u16()
             } else {
                 0u16
             }
             img.blocks.push(aot_format.BlockEnt {
-                ip: blk.entry_rip
+                ip: compiled[idx].entry_rip
                 code_off
                 cold_off: chunk_end32
                 words: words_n
                 main: words_n
-                guest: blk.guest_bytes
+                guest: compiled[idx].guest_bytes
                 host_entry: false
                 insn_count: packed_insns
                 link_lo
@@ -822,21 +981,325 @@ priv fn pack_image(
     img
 }
 
-priv fn prewarm_spans(
-    name: str,
-    key: aot_format.AotKey,
+priv fn skip_or_reanalyze(va: u64, reanalyze: bool, rip: u64, reason: SkipReason) -> BatchOutcome {
+    BatchOutcome {
+        va
+        reanalyze
+        in_pdata: false
+        analyzed_insns: 0u32
+        kind: if reanalyze { .Reanalyzed } else { .Skipped { rip, reason } }
+        edges: []
+        jt_found: false
+    }
+}
+
+priv fn append_jt_targets(targets: [u64], depth: u32, mut edges: Vec<EdgeSpec>) -> bool {
+    if targets.is_empty() {
+        return false
+    }
+    for t in targets {
+        edges.push(EdgeSpec { target: t, depth, is_jt: true, same_pdata_root: true, hint: .None })
+    }
+    true
+}
+
+priv fn compile_one_item(
     data: [u8],
-    base_va: u64,
     spans: [CodeSpan],
+    ro_spans: [CodeSpan],
     pdata: [PdataRange],
+    cfg: CompileConfig,
+    item: WaveItem,
+    wave_hints: [JtRegs],
+) -> BatchOutcome {
+    let va = item.va
+    let base_va = cfg.base_va
+    if va < base_va || (va - base_va) > std.u32.MAX.to_u64() {
+        return skip_or_reanalyze(va, item.reanalyze, va, .RvaOutOfRange)
+    }
+    let rva = va - base_va
+    let .Some(si) = find_span_idx(spans, rva) else {
+        return skip_or_reanalyze(va, item.reanalyze, va, .OutsideExecutableRange)
+    }
+    let sp = spans[si]
+    let span_rva_end = sp.rva_end
+    let cur_root: Option<u32> = .None
+    if find_pdata_range(pdata, rva) is .Some(pr) {
+        cur_root = .Some(pr.root_rva)
+        let pr_end = pr.end_rva.to_u64()
+        if pr_end < span_rva_end {
+            span_rva_end = pr_end
+        }
+    }
+    let slice_start = sp.data_off + (rva - sp.rva_start)
+    let slice_end = sp.data_off + (span_rva_end - sp.rva_start)
+    if slice_start >= slice_end || slice_end > data.len() {
+        return skip_or_reanalyze(va, item.reanalyze, va, .OutsideExecutableRange)
+    }
+    let slice = data[slice_start..slice_end]
+    let cur_limit = if cur_root.is_some() { cfg.intra_limit } else { cfg.leaf_limit }
+    let max_decode = if item.reanalyze && item.insn_limit > 0u32 && item.insn_limit < cfg.jit.max_insns {
+        item.insn_limit
+    } else {
+        cfg.jit.max_insns
+    }
+
+    // `insns` stays local to this function so decoded IR is released immediately per block.
+    let insns = match (try decode_slice_block(slice, va, max_decode, cfg.max_block_bytes)) {
+        .Ok(v) => move v
+        .Err(de) => return skip_or_reanalyze(va, item.reanalyze, va, .Decode(de))
+    }
+    if insns.is_empty() {
+        return skip_or_reanalyze(va, item.reanalyze, va, .EmptyBlock)
+    }
+
+    let in_regs: Option<view JtRegs> = if item.has_hint && item.hint_idx < wave_hints.len() {
+        .Some(wave_hints[item.hint_idx])
+    } else {
+        .None
+    }
+
+    if item.reanalyze {
+        let edges: Vec<EdgeSpec> = []
+        let jt_found = false
+        if cur_root is .Some(root_rva) && item.depth < cur_limit {
+            let cnt = std.num.min(item.insn_limit.to_u64(), insns.len())
+            if cnt > 0u64 {
+                let analysis = analyze_block_jt(
+                    insns.view_of(),
+                    cnt,
+                    in_regs,
+                    data,
+                    spans,
+                    ro_spans,
+                    pdata,
+                    root_rva,
+                    base_va,
+                    cfg.pref_base,
+                    cfg.img_size,
+                )
+                let nd = item.depth + 1u32
+                let last = insns[cnt - 1u64]
+                let last_next = last.next_ip()
+                let last_tgt: u64 = if last.op_count >= 1u8 {
+                    let op0 = last.op(0u8)
+                    if op0.kind == .NearBranch || op0.kind == .Imm { op0.imm } else { 0u64 }
+                } else {
+                    0u64
+                }
+                match last.flow {
+                    .Next | .IndirectCall | .Call => {
+                        push_intra_edge(spans, pdata, base_va, cur_root, last_next, nd, move analysis.fall_regs, mut edges)
+                    }
+                    .UnconditionalBranch => {
+                        if last_tgt != 0u64 {
+                            push_direct_branch_edge(data, spans, pdata, base_va, cur_root, last_tgt, nd, move analysis.taken_regs, mut edges)
+                        }
+                    }
+                    .ConditionalBranch => {
+                        push_intra_edge(spans, pdata, base_va, cur_root, last_next, nd, move analysis.fall_regs, mut edges)
+                        if last_tgt != 0u64 {
+                            push_intra_edge(spans, pdata, base_va, cur_root, last_tgt, nd, move analysis.taken_regs, mut edges)
+                        }
+                    }
+                    .IndirectBranch => {
+                        jt_found = append_jt_targets(analysis.jt_targets.view_of(), nd, mut edges)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return BatchOutcome {
+            va
+            reanalyze: true
+            in_pdata: cur_root.is_some()
+            analyzed_insns: item.insn_limit
+            kind: .Reanalyzed
+            edges: move edges
+            jt_found
+        }
+    }
+
+    let first_flow = insns[0u64].flow
+    let first_next = insns[0u64].next_ip()
+    let first_ip = insns[0u64].ip
+    let first_call_target: u64 = if first_flow == .Call && insns[0u64].op_count >= 1u8 {
+        let op0 = insns[0u64].op(0u8)
+        if op0.kind == .NearBranch || op0.kind == .Imm { op0.imm } else { 0u64 }
+    } else {
+        0u64
+    }
+
+    match (try x86_jit.compile_block_outcome(insns.view_of(), cfg.jit)) {
+        .Err(je) => skip_or_reanalyze(va, false, va, .CompileError(je))
+        .Ok(.Bailout { at_rip, reason }) => {
+            let edges: Vec<EdgeSpec> = []
+            let jt_found = false
+            let fall_hint: Option<JtRegs> = .None
+            if item.depth < cur_limit {
+                let nd = item.depth + 1u32
+                if cur_root is .Some(root_rva) {
+                    let analysis = analyze_block_jt(
+                        insns.view_of(),
+                        1u64,
+                        in_regs,
+                        data,
+                        spans,
+                        ro_spans,
+                        pdata,
+                        root_rva,
+                        base_va,
+                        cfg.pref_base,
+                        cfg.img_size,
+                    )
+                    jt_found = append_jt_targets(analysis.jt_targets.view_of(), nd, mut edges)
+                    fall_hint = move analysis.fall_regs
+                }
+                if cfg.continue_after_bailout {
+                    if (first_flow == .Next || first_flow == .Call) && first_next > first_ip {
+                        push_intra_edge(spans, pdata, base_va, cur_root, first_next, nd, move fall_hint, mut edges)
+                    }
+                    if first_call_target != 0u64 {
+                        push_call_edge(spans, pdata, base_va, cur_root, first_call_target, item.depth, cfg.leaf_limit, mut edges)
+                    }
+                }
+            }
+            BatchOutcome {
+                va
+                reanalyze: false
+                in_pdata: cur_root.is_some()
+                analyzed_insns: 1u32
+                kind: .Skipped { rip: at_rip, reason: .Bailout(reason) }
+                edges: move edges
+                jt_found
+            }
+        }
+        .Ok(.Compiled(block)) => {
+            let edges: Vec<EdgeSpec> = []
+            let jt_found = false
+            let compiled_n = block.insn_count
+            if item.depth < cur_limit {
+                let nd = item.depth + 1u32
+                let taken_hint: Option<JtRegs> = .None
+                let fall_hint: Option<JtRegs> = .None
+                if cur_root is .Some(root_rva) && compiled_n > 0u32 {
+                    let analysis = analyze_block_jt(
+                        insns.view_of(),
+                        compiled_n.to_u64(),
+                        in_regs,
+                        data,
+                        spans,
+                        ro_spans,
+                        pdata,
+                        root_rva,
+                        base_va,
+                        cfg.pref_base,
+                        cfg.img_size,
+                    )
+                    taken_hint = move analysis.taken_regs
+                    fall_hint = move analysis.fall_regs
+                    if block.exit_reason == .IndirectBranch || analysis.ends_indirect_jmp {
+                        jt_found = append_jt_targets(analysis.jt_targets.view_of(), nd, mut edges)
+                    }
+                }
+                match block.exit_reason {
+                    .Fallthrough => {
+                        push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
+                    }
+                    .DirectBranch => {
+                        push_direct_branch_edge(data, spans, pdata, base_va, cur_root, block.branch_target, nd, move taken_hint, mut edges)
+                    }
+                    .CondBranch => {
+                        push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
+                        push_intra_edge(spans, pdata, base_va, cur_root, block.branch_target, nd, move taken_hint, mut edges)
+                    }
+                    .Call => {
+                        push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
+                        push_call_edge(spans, pdata, base_va, cur_root, block.branch_target, item.depth, cfg.leaf_limit, mut edges)
+                    }
+                    _ => {}
+                }
+            }
+            BatchOutcome {
+                va
+                reanalyze: false
+                in_pdata: cur_root.is_some()
+                analyzed_insns: compiled_n
+                kind: .Compiled(move block)
+                edges: move edges
+                jt_found
+            }
+        }
+    }
+}
+
+priv fn compile_batch(
+    data: [u8],
+    spans: [CodeSpan],
+    ro_spans: [CodeSpan],
+    pdata: [PdataRange],
+    cfg: CompileConfig,
+    wave_items: [WaveItem],
+    wave_hints: [JtRegs],
+    lo: u64,
+    hi: u64,
+) -> Vec<BatchOutcome> {
+    let out: Vec<BatchOutcome> = Vec.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        out.push(compile_one_item(data, spans, ro_spans, pdata, cfg, wave_items[i], wave_hints))
+        i += 1u64
+    }
+    out
+}
+
+priv fn compile_wave_seq(
+    data: [u8],
+    spans: [CodeSpan],
+    ro_spans: [CodeSpan],
+    pdata: [PdataRange],
+    cfg: CompileConfig,
+    wave_items: [WaveItem],
+    wave_hints: [JtRegs],
+) -> Vec<Vec<BatchOutcome>> {
+    let total = wave_items.len()
+    let n_batches = (total + PARALLEL_BATCH_BLOCKS - 1u64) / PARALLEL_BATCH_BLOCKS
+    let batches: Vec<Vec<BatchOutcome>> = Vec.with_capacity(n_batches)
+    for bi in 0u64..n_batches {
+        let lo = bi * PARALLEL_BATCH_BLOCKS
+        let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
+        batches.push(compile_batch(data, spans, ro_spans, pdata, cfg, wave_items, wave_hints, lo, hi))
+    }
+    batches
+}
+
+priv fn compile_wave_par(
+    data: [u8],
+    spans: [CodeSpan],
+    ro_spans: [CodeSpan],
+    pdata: [PdataRange],
+    cfg: CompileConfig,
+    wave_items: [WaveItem],
+    wave_hints: [JtRegs],
+    workers: u32,
+) -> Vec<Vec<BatchOutcome>> needs { std.tasks.Tasks } {
+    let total = wave_items.len()
+    if workers <= 1u32 || total < PARALLEL_MIN_BLOCKS {
+        return compile_wave_seq(data, spans, ro_spans, pdata, cfg, wave_items, wave_hints)
+    }
+    let n_batches = (total + PARALLEL_BATCH_BLOCKS - 1u64) / PARALLEL_BATCH_BLOCKS
+    std.tasks.for_n_bounded(n_batches, workers.to_u64()) { bi =>
+        let lo = bi * PARALLEL_BATCH_BLOCKS
+        let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
+        compile_batch(data, spans, ro_spans, pdata, cfg, wave_items, wave_hints, lo, hi)
+    }
+}
+
+priv fn init_prewarm_state(
     mut seeds: Vec<SeedRoot>,
     pdata_functions: u64,
     pdata_chained: u64,
-    opts: PrewarmOptions,
-) -> PrewarmResult fails { AotCacheError } {
-    validate_name_component(name)?
-    validate_prewarm_opts(opts)?
-
+) -> PrewarmState {
     // Deterministic root ordering: ascending VA, then deterministic source priority.
     seeds.sort_unstable_by { a, b =>
         let c = cmp_u64(a.va, b.va)
@@ -850,7 +1313,6 @@ priv fn prewarm_spans(
     }
 
     let stats = PrewarmStats { pdata_functions, pdata_chained }
-    let skipped: Vec<SkippedBlock> = []
     let visited: Set<u64> = Set.new()
     let queue: Vec<QueueItem> = []
 
@@ -866,204 +1328,210 @@ priv fn prewarm_spans(
                 .GuardCf => stats.roots_guard_cf += 1u64
                 .Reloc => stats.roots_reloc += 1u64
                 .GapThunk => stats.roots_gap_thunk += 1u64
+                .CrtInit => stats.roots_crt += 1u64
+                .UnwindHandler => stats.roots_unwind += 1u64
+                .JumpTable => stats.roots_jump_table += 1u64
+                .Profile => stats.roots_profile += 1u64
                 .Explicit => stats.roots_explicit += 1u64
             }
         }
     }
 
-    let leaf_limit = opts.max_closure_depth
-    let intra_limit = std.num.max(opts.max_closure_depth, opts.max_intra_pdata_depth)
-    let compiled: Vec<x86_jit.CompiledBlock> = []
-    let emitted_code_bytes: u64 = 0u64
-    let head: u64 = 0u64
+    PrewarmState {
+        stats
+        skipped: []
+        visited
+        queue
+        head: 0u64
+        compiled: []
+        emitted_code_bytes: 0u64
+        jt_hints: Map.new()
+        jt_reanalyze: Map.new()
+        block_insn_counts: Map.new()
+        jt_sites: Set.new()
+    }
+}
 
-    while head < queue.len() {
-        let item = queue[head]
-        head += 1u64
-        if compiled.len() >= opts.max_blocks {
-            stats.truncated_by_limit = true
-            break
+priv fn take_next_wave(
+    mut state: PrewarmState,
+    max_blocks: u64,
+) -> (Vec<WaveItem>, Vec<JtRegs>) {
+    let qlen = state.queue.len()
+    if state.head >= qlen {
+        return ([], [])
+    }
+    let remaining = std.u64.saturating_sub(max_blocks, state.compiled.len())
+    if remaining == 0u64 {
+        state.stats.truncated_by_limit = true
+        return ([], [])
+    }
+    let avail = qlen - state.head
+    // Wave size is strictly independent of `opts.threads` so `threads = 1` and `threads = N`
+    // partition and truncate identically.
+    let wave_len = std.num.min(avail, std.num.min(PARALLEL_WAVE_MAX, remaining))
+    let items: Vec<WaveItem> = Vec.with_capacity(wave_len)
+    let hints: Vec<JtRegs> = []
+    for i in 0u64..wave_len {
+        let qi = state.queue[state.head + i]
+        let has_hint = false
+        let hint_idx: u64 = 0u64
+        if state.jt_hints.get_view(qi.va) is .Some(h) {
+            hint_idx = hints.len()
+            hints.push(jt_regs_clone(h))
+            has_hint = true
         }
-        stats.blocks_visited += 1u64
-        let va = item.va
-        if va < base_va || (va - base_va) > std.u32.MAX.to_u64() {
-            record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .RvaOutOfRange)
-            continue
-        }
-        let rva = va - base_va
-        let .Some(si) = find_span_idx(spans, rva) else {
-            record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .OutsideExecutableRange)
-            continue
-        }
-        let sp = spans[si]
-        let span_rva_end = sp.rva_end
-        let cur_root: Option<u32> = .None
-        if find_pdata_range(pdata, rva) is .Some(pr) {
-            cur_root = .Some(pr.root_rva)
-            let pr_end = pr.end_rva.to_u64()
-            if pr_end < span_rva_end {
-                span_rva_end = pr_end
+        items.push(WaveItem {
+            va: qi.va
+            depth: qi.depth
+            insn_limit: qi.insn_limit
+            hint_idx
+            reanalyze: qi.reanalyze
+            has_hint
+        })
+    }
+    state.head += wave_len
+    if state.head == state.queue.len() {
+        state.queue.clear()
+        state.head = 0u64
+    }
+    (move items, move hints)
+}
+
+priv fn apply_wave_batches(
+    mut state: PrewarmState,
+    move batches: Vec<Vec<BatchOutcome>>,
+    max_blocks: u64,
+    max_host_code_bytes: u64,
+    max_skipped_records: u64,
+) -> bool {
+    let nb = batches.len()
+    for bi in 0u64..nb {
+        let batch = std.mem.take(mut batches[bi])
+        let blen = batch.len()
+        for oi in 0u64..blen {
+            let outcome = std.mem.replace(
+                mut batch[oi],
+                BatchOutcome {
+                    va: 0u64
+                    reanalyze: true
+                    in_pdata: false
+                    analyzed_insns: 0u32
+                    kind: .Reanalyzed
+                    edges: []
+                    jt_found: false
+                },
+            )
+            if !outcome.reanalyze {
+                if state.compiled.len() >= max_blocks {
+                    state.stats.truncated_by_limit = true
+                    return true
+                }
+                state.stats.blocks_visited += 1u64
             }
-        }
-        let slice_start = sp.data_off + (rva - sp.rva_start)
-        let slice_end = sp.data_off + (span_rva_end - sp.rva_start)
-        if slice_start >= slice_end || slice_end > data.len() {
-            record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .OutsideExecutableRange)
-            continue
-        }
-        let slice = data[slice_start..slice_end]
-        let cur_limit = if cur_root.is_some() { intra_limit } else { leaf_limit }
 
-        let insns = match (try decode_slice_block(slice, va, opts.jit.max_insns, opts.max_block_bytes)) {
-            .Ok(v) => move v
-            .Err(de) => {
-                record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .Decode(de))
-                continue
-            }
-        }
-        if insns.is_empty() {
-            record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .EmptyBlock)
-            continue
-        }
-
-        let first_flow = insns[0u64].flow
-        let first_next = insns[0u64].next_ip()
-        let first_ip = insns[0u64].ip
-        let first_call_target: u64 = if first_flow == .Call && insns[0u64].op_count >= 1u8 {
-            let op0 = insns[0u64].op(0u8)
-            if op0.kind == .NearBranch || op0.kind == .Imm { op0.imm } else { 0u64 }
-        } else {
-            0u64
-        }
-
-        match (try x86_jit.compile_block_outcome(insns.view_of(), opts.jit)) {
-            .Err(je) => {
-                record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .CompileError(je))
-                continue
-            }
-            .Ok(.Bailout { at_rip, reason }) => {
-                record_skip(mut stats, mut skipped, opts.max_skipped_records, at_rip, .Bailout(reason))
-                if opts.continue_after_bailout && item.depth < cur_limit {
-                    let nd = item.depth + 1u32
-                    if (first_flow == .Next || first_flow == .Call) && first_next > first_ip {
-                        enqueue_intra_edge(spans, pdata, base_va, cur_root, first_next, nd, mut visited, mut queue)
-                    }
-                    if first_call_target != 0u64 {
-                        enqueue_call_edge(
-                            spans,
-                            pdata,
-                            base_va,
-                            cur_root,
-                            first_call_target,
-                            item.depth,
-                            leaf_limit,
-                            mut visited,
-                            mut queue,
+            let allow_edges = true
+            match move outcome.kind {
+                .Reanalyzed => {}
+                .Skipped { rip, reason } => {
+                    record_skip(mut state.stats, mut state.skipped, max_skipped_records, rip, reason)
+                }
+                .Compiled(block) => {
+                    let blk_bytes = block.aot_words.len() * aot_format.CODE_WORD_BYTES
+                    if blk_bytes > max_host_code_bytes - state.emitted_code_bytes {
+                        record_skip(
+                            mut state.stats,
+                            mut state.skipped,
+                            max_skipped_records,
+                            outcome.va,
+                            .CodeSizeLimitExceeded,
                         )
+                        state.stats.truncated_by_limit = true
+                        allow_edges = false
+                    } else {
+                        state.emitted_code_bytes += blk_bytes
+                        state.stats.blocks_compiled += 1u64
+                        state.stats.insns_compiled += block.insn_count.to_u64()
+                        state.stats.guest_bytes_compiled += block.guest_bytes.to_u64()
+                        state.compiled.push(move block)
                     }
                 }
-                continue
             }
-            .Ok(.Compiled(block)) => {
-                let blk_bytes = block.aot_words.len() * aot_format.CODE_WORD_BYTES
-                if blk_bytes > opts.max_host_code_bytes - emitted_code_bytes {
-                    record_skip(
-                        mut stats,
-                        mut skipped,
-                        opts.max_skipped_records,
-                        va,
-                        .CodeSizeLimitExceeded,
-                    )
-                    stats.truncated_by_limit = true
-                    continue
-                }
-                emitted_code_bytes += blk_bytes
-                stats.blocks_compiled += 1u64
-                stats.insns_compiled += block.insn_count.to_u64()
-                stats.guest_bytes_compiled += block.guest_bytes.to_u64()
 
-                if item.depth < cur_limit {
-                    let nd = item.depth + 1u32
-                    match block.exit_reason {
-                        .Fallthrough => {
-                            enqueue_intra_edge(
-                                spans,
-                                pdata,
-                                base_va,
-                                cur_root,
-                                block.next_rip,
-                                nd,
-                                mut visited,
-                                mut queue,
-                            )
+            if allow_edges {
+                if outcome.in_pdata && !outcome.reanalyze && outcome.analyzed_insns > 0u32 {
+                    state.block_insn_counts.insert(outcome.va, outcome.analyzed_insns)
+                }
+                let is_new_jt_site = outcome.jt_found && state.jt_sites.insert(outcome.va)
+                if is_new_jt_site {
+                    state.stats.jump_tables_discovered += 1u64
+                }
+                let elen = outcome.edges.len()
+                for ei in 0u64..elen {
+                    let edge = std.mem.replace(
+                        mut outcome.edges[ei],
+                        EdgeSpec { target: 0u64, depth: 0u32, is_jt: false, same_pdata_root: false, hint: .None },
+                    )
+                    if edge.is_jt && is_new_jt_site {
+                        state.stats.jump_table_targets += 1u64
+                    }
+                    let improved = false
+                    if edge.same_pdata_root {
+                        if move edge.hint is .Some(h) {
+                            if state.jt_hints.get_view(edge.target) is .Some(existing) {
+                                let merged = jt_regs_clone(existing)
+                                if merge_jt_regs(mut merged, h) {
+                                    state.jt_hints.insert(edge.target, move merged)
+                                    improved = true
+                                }
+                            } else {
+                                state.jt_hints.insert(edge.target, move h)
+                                improved = true
+                            }
                         }
-                        .DirectBranch => {
-                            enqueue_direct_branch_edge(
-                                data,
-                                spans,
-                                pdata,
-                                base_va,
-                                cur_root,
-                                block.branch_target,
-                                nd,
-                                mut visited,
-                                mut queue,
-                            )
+                    }
+                    if enqueue_if_new(mut state.visited, mut state.queue, edge.target, edge.depth) {
+                        if edge.is_jt {
+                            state.stats.roots_jump_table += 1u64
+                            state.stats.roots_discovered += 1u64
                         }
-                        .CondBranch => {
-                            enqueue_intra_edge(
-                                spans,
-                                pdata,
-                                base_va,
-                                cur_root,
-                                block.next_rip,
-                                nd,
-                                mut visited,
-                                mut queue,
-                            )
-                            enqueue_intra_edge(
-                                spans,
-                                pdata,
-                                base_va,
-                                cur_root,
-                                block.branch_target,
-                                nd,
-                                mut visited,
-                                mut queue,
-                            )
+                    } else if improved {
+                        let rcnt = state.jt_reanalyze.lookup(edge.target) ?? 0u8
+                        if rcnt < MAX_JT_REANALYZE {
+                            if state.block_insn_counts.lookup(edge.target) is .Some(il) && il > 0u32 {
+                                state.jt_reanalyze.insert(edge.target, rcnt + 1u8)
+                                state.queue.push(QueueItem {
+                                    va: edge.target
+                                    depth: edge.depth
+                                    reanalyze: true
+                                    insn_limit: il
+                                })
+                            }
                         }
-                        .Call => {
-                            enqueue_intra_edge(
-                                spans,
-                                pdata,
-                                base_va,
-                                cur_root,
-                                block.next_rip,
-                                nd,
-                                mut visited,
-                                mut queue,
-                            )
-                            enqueue_call_edge(
-                                spans,
-                                pdata,
-                                base_va,
-                                cur_root,
-                                block.branch_target,
-                                item.depth,
-                                leaf_limit,
-                                mut visited,
-                                mut queue,
-                            )
-                        }
-                        _ => {}
                     }
                 }
-                compiled.push(move block)
             }
         }
     }
+    false
+}
 
-    let image = pack_image(compiled.view_of(), opts.stubs, mut stats, opts.schedule_layout)?
+priv fn finish_prewarm(
+    name: str,
+    key: aot_format.AotKey,
+    move state: PrewarmState,
+    opts: PrewarmOptions,
+) -> PrewarmResult fails { AotCacheError } {
+    // Release BFS discovery structures before packing/encoding `aot_format.Image`.
+    state.visited = Set.new()
+    state.queue = []
+    state.jt_hints = Map.new()
+    state.jt_reanalyze = Map.new()
+    state.block_insn_counts = Map.new()
+    state.jt_sites = Set.new()
+
+    let compiled = std.mem.take(mut state.compiled)
+    let image = pack_image(mut compiled, opts.stubs, mut state.stats, opts.schedule_layout)?
+    compiled = []
     let flags = 0u32
     let bytes = try {
         aot_format.encode(name, key, image, flags)?
@@ -1076,9 +1544,112 @@ priv fn prewarm_spans(
         image: move image
         bytes: move bytes
         flags
-        stats
-        skipped: move skipped
+        stats: state.stats
+        skipped: move state.skipped
     }
+}
+
+priv fn make_compile_config(opts: PrewarmOptions, base_va: u64, pref_base: u64, img_size: u64) -> CompileConfig {
+    CompileConfig {
+        jit: opts.jit
+        max_block_bytes: opts.max_block_bytes
+        leaf_limit: opts.max_closure_depth
+        intra_limit: std.num.max(opts.max_closure_depth, opts.max_intra_pdata_depth)
+        continue_after_bailout: opts.continue_after_bailout
+        base_va
+        pref_base
+        img_size
+    }
+}
+
+priv fn prewarm_spans_seq(
+    name: str,
+    key: aot_format.AotKey,
+    data: [u8],
+    base_va: u64,
+    pref_base: u64,
+    img_size: u64,
+    spans: [CodeSpan],
+    ro_spans: [CodeSpan],
+    pdata: [PdataRange],
+    mut seeds: Vec<SeedRoot>,
+    pdata_functions: u64,
+    pdata_chained: u64,
+    opts: PrewarmOptions,
+) -> PrewarmResult fails { AotCacheError } {
+    validate_name_component(name)?
+    validate_prewarm_opts(opts)?
+    let state = init_prewarm_state(mut seeds, pdata_functions, pdata_chained)
+    let cfg = make_compile_config(opts, base_va, pref_base, img_size)
+    while true {
+        let (wave_items, wave_hints) = take_next_wave(mut state, opts.max_blocks)
+        if wave_items.is_empty() {
+            break
+        }
+        let batches = compile_wave_seq(data, spans, ro_spans, pdata, cfg, wave_items.view_of(), wave_hints.view_of())
+        if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
+            break
+        }
+    }
+    finish_prewarm(name, key, move state, opts)?
+}
+
+priv fn prewarm_spans_par(
+    name: str,
+    key: aot_format.AotKey,
+    data: [u8],
+    base_va: u64,
+    pref_base: u64,
+    img_size: u64,
+    spans: [CodeSpan],
+    ro_spans: [CodeSpan],
+    pdata: [PdataRange],
+    mut seeds: Vec<SeedRoot>,
+    pdata_functions: u64,
+    pdata_chained: u64,
+    opts: PrewarmOptions,
+) -> PrewarmResult needs { std.tasks.Tasks } fails { AotCacheError } {
+    validate_name_component(name)?
+    validate_prewarm_opts(opts)?
+    let workers = clamp_prewarm_threads(opts.threads)
+    let state = init_prewarm_state(mut seeds, pdata_functions, pdata_chained)
+    let cfg = make_compile_config(opts, base_va, pref_base, img_size)
+    while true {
+        let (wave_items, wave_hints) = take_next_wave(mut state, opts.max_blocks)
+        if wave_items.is_empty() {
+            break
+        }
+        let batches = compile_wave_par(data, spans, ro_spans, pdata, cfg, wave_items.view_of(), wave_hints.view_of(), workers)
+        if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
+            break
+        }
+    }
+    finish_prewarm(name, key, move state, opts)?
+}
+
+priv fn prepare_code_seeds(
+    code: [u8],
+    base_va: u64,
+    roots: [u64],
+    spans: [CodeSpan],
+    opts: PrewarmOptions,
+) -> Vec<SeedRoot> {
+    let seeds: Vec<SeedRoot> = Vec.with_capacity(roots.len() + opts.profile_roots.len() + 1u64)
+    for r in roots {
+        seeds.push(SeedRoot { va: r, source: .Explicit })
+    }
+    for prva in opts.profile_roots {
+        let r64 = prva.to_u64()
+        if find_span_idx(spans, r64).is_some() {
+            if (try port_bytes.checked_add_u64(base_va, r64)) is .Ok(va) {
+                seeds.push(SeedRoot { va, source: .Profile })
+            }
+        }
+    }
+    if seeds.is_empty() && opts.seed_base_if_empty && !code.is_empty() {
+        seeds.push(SeedRoot { va: base_va, source: .Explicit })
+    }
+    seeds
 }
 
 /// Offline-prewarm a raw x86-64 code slice mapped at `base_va` into a `.aot` v9 image.
@@ -1095,15 +1666,63 @@ pub fn prewarm_code(
         let len = std.num.min(code.len(), std.u32.MAX.to_u64() + 1u64)
         spans.push(CodeSpan { rva_start: 0u64, rva_end: len, data_off: 0u64 })
     }
-    let seeds: Vec<SeedRoot> = Vec.with_capacity(roots.len() + 1u64)
-    for r in roots {
-        seeds.push(SeedRoot { va: r, source: .Explicit })
-    }
-    if seeds.is_empty() && opts.seed_base_if_empty && !code.is_empty() {
-        seeds.push(SeedRoot { va: base_va, source: .Explicit })
-    }
+    let seeds = prepare_code_seeds(code, base_va, roots, spans.view_of(), opts)
     let empty_pdata: [PdataRange; 0] = []
-    prewarm_spans(name, key, code, base_va, spans.view_of(), empty_pdata, mut seeds, 0u64, 0u64, opts)?
+    prewarm_spans_seq(name, key, code, base_va, base_va, code.len(), spans.view_of(), spans.view_of(), empty_pdata, mut seeds, 0u64, 0u64, opts)?
+}
+
+/// Parallel variant of `prewarm_code` over `std.tasks.Tasks`. Compiles deterministic
+/// `PARALLEL_BATCH_BLOCKS` (256) batches concurrently (bounded by `opts.threads`) once a
+/// frontier reaches `PARALLEL_MIN_BLOCKS` (512), reassembling strictly in batch order for
+/// byte-for-byte identical output regardless of thread count.
+pub fn prewarm_code_parallel(
+    name: str,
+    code: [u8],
+    base_va: u64,
+    roots: [u64],
+    opts: PrewarmOptions,
+) -> PrewarmResult needs { std.tasks.Tasks } fails { AotCacheError } {
+    let key = module_key_for_code(code, base_va, opts.jit, opts.version_salt)
+    let spans: Vec<CodeSpan> = []
+    if !code.is_empty() {
+        let len = std.num.min(code.len(), std.u32.MAX.to_u64() + 1u64)
+        spans.push(CodeSpan { rva_start: 0u64, rva_end: len, data_off: 0u64 })
+    }
+    let seeds = prepare_code_seeds(code, base_va, roots, spans.view_of(), opts)
+    let empty_pdata: [PdataRange; 0] = []
+    prewarm_spans_par(name, key, code, base_va, base_va, code.len(), spans.view_of(), spans.view_of(), empty_pdata, mut seeds, 0u64, 0u64, opts)?
+}
+
+priv fn build_pe_ro_spans(pe: pe_image.Pe) -> Vec<CodeSpan> {
+    let spans: Vec<CodeSpan> = []
+    let data_len = pe.data().len()
+    let is_file = pe.layout() == .File
+    for i in 0u64..pe.sections.len() {
+        let sec = pe.sections[i]
+        if sec.is_write() || (!sec.is_read() && !sec.is_exec()) {
+            continue
+        }
+        let rva = sec.rva.to_u64()
+        let span_len = if is_file {
+            std.num.min(sec.mem_size(), sec.raw_size).to_u64()
+        } else {
+            sec.mem_size().to_u64()
+        }
+        let data_off = if is_file { sec.raw_offset.to_u64() } else { rva }
+        if span_len == 0u64 || data_off >= data_len {
+            continue
+        }
+        let avail = std.num.min(span_len, data_len - data_off)
+        let rva_end = std.u64.saturating_add(rva, avail)
+        if rva_end > rva {
+            spans.push(CodeSpan { rva_start: rva, rva_end, data_off })
+        }
+    }
+    spans.sort_unstable_by { a, b =>
+        let c = cmp_u64(a.rva_start, b.rva_start)
+        if c == .Equal { cmp_u64(a.rva_end, b.rva_end) } else { c }
+    }
+    spans
 }
 
 priv fn build_pe_exec_spans(pe: pe_image.Pe) -> Vec<CodeSpan> {
@@ -1498,10 +2117,11 @@ priv fn collect_pdata_gap_thunk_roots(
         for gi in 0u64..gaps.len() {
             let (g_start, g_end) = gaps[gi]
             let glen = g_end - g_start
-            if glen < MIN_E9_RUN * 5u64 {
+            if glen < 5u64 {
                 continue
             }
             let base_off = sp.data_off + (g_start - sp.rva_start)
+            let e9_spans: Vec<(u64, u64)> = []
             let i: u64 = 0u64
             while i + MIN_E9_RUN * 5u64 <= glen {
                 if data[base_off + i] == 0xE9u8 {
@@ -1522,6 +2142,7 @@ priv fn collect_pdata_gap_thunk_roots(
                         j += 5u64
                     }
                     if run >= MIN_E9_RUN {
+                        e9_spans.push((i, j))
                         for k in 0u64..run {
                             let rva = g_start + i + k * 5u64
                             if rva <= std.u32.MAX.to_u64() {
@@ -1538,26 +2159,148 @@ priv fn collect_pdata_gap_thunk_roots(
                 }
                 i += 1u64
             }
+
+            // Pass 2: `0xCC`-delimited short jump trampolines (`5..=32` bytes, `1..=4` clean
+            // instructions ending in `E9 rel32` targeting an executable section).
+            let cc_run: u64 = 0u64
+            let pre_avail = std.num.min(g_start - sec_lo, MIN_CC_PAD)
+            let back: u64 = 1u64
+            while back <= pre_avail {
+                if data[sp.data_off + (g_start - sp.rva_start - back)] == 0xCCu8 {
+                    cc_run += 1u64
+                } else {
+                    break
+                }
+                back += 1u64
+            }
+            let span_idx: u64 = 0u64
+            let pos: u64 = 0u64
+            while pos < glen {
+                while span_idx < e9_spans.len() && e9_spans[span_idx].1 <= pos {
+                    span_idx += 1u64
+                }
+                if span_idx < e9_spans.len() && pos >= e9_spans[span_idx].0 {
+                    pos = e9_spans[span_idx].1
+                    cc_run = 0u64
+                    continue
+                }
+                let b = data[base_off + pos]
+                if b == 0xCCu8 {
+                    cc_run += 1u64
+                    pos += 1u64
+                    continue
+                }
+                if cc_run >= MIN_CC_PAD && b != 0x00u8 && b != 0x90u8 {
+                    let start = pos
+                    let limit = std.num.min(start + MAX_TRAMP_LEN + 1u64, glen)
+                    let end = start
+                    let hit_trail_cc = false
+                    while end < limit {
+                        if end + MIN_CC_PAD <= glen
+                            && data[base_off + end] == 0xCCu8
+                            && data[base_off + end + 1u64] == 0xCCu8
+                            && data[base_off + end + 2u64] == 0xCCu8
+                            && data[base_off + end + 3u64] == 0xCCu8
+                        {
+                            hit_trail_cc = true
+                            break
+                        }
+                        end += 1u64
+                    }
+                    let slen = end - start
+                    let at_gap_end = !hit_trail_cc && end == glen && slen <= MAX_TRAMP_LEN
+                    if (hit_trail_cc || at_gap_end)
+                        && slen >= 5u64
+                        && slen <= MAX_TRAMP_LEN
+                        && data[base_off + end - 5u64] == 0xE9u8
+                    {
+                        let entry_rva = g_start + start
+                        let rel = std.bytes.load_u32_le(data, base_off + end - 4u64).to_i32().to_i64()
+                        let tgt_signed = (entry_rva + slen).to_i64() + rel
+                        if tgt_signed > 0i64 {
+                            let tgt_rva = tgt_signed.to_u64()
+                            if tgt_rva != entry_rva && find_span_idx(spans, tgt_rva).is_some() {
+                                if (try port_bytes.checked_add_u64(base_va, entry_rva)) is .Ok(entry_ip) {
+                                    let tgt_ip = std.u64.wrapping_add(base_va, tgt_rva)
+                                    let cur_off = start
+                                    let cur_ip = entry_ip
+                                    let icnt: u64 = 0u64
+                                    let ok = false
+                                    while cur_off < end && icnt < MAX_TRAMP_INSNS {
+                                        let .Ok(ins) = move x86_decode_ext.decode_ir(data[(base_off + cur_off)..(base_off + end)], cur_ip) else {
+                                            break
+                                        }
+                                        let ilen = ins.len.to_u64()
+                                        if ilen == 0u64
+                                            || ins.mnemonic == .Invalid
+                                            || ins.mnemonic == .Int3
+                                            || ins.mnemonic == .Ud2
+                                            || ins.mnemonic == .Hlt
+                                        {
+                                            break
+                                        }
+                                        icnt += 1u64
+                                        cur_off += ilen
+                                        cur_ip = ins.next_ip()
+                                        if cur_off == end {
+                                            ok = ins.mnemonic == .Jmp
+                                                && ins.flow == .UnconditionalBranch
+                                                && ins.op_count >= 1u8
+                                                && ins.op(0u8).kind == .NearBranch
+                                                && ins.op(0u8).imm == tgt_ip
+                                            break
+                                        }
+                                        if ins.flow != .Next {
+                                            break
+                                        }
+                                    }
+                                    if ok && entry_rva <= std.u32.MAX.to_u64() {
+                                        push_rva_seed(mut seeds, base_va, entry_rva.to_u32(), .GapThunk)
+                                        added += 1u64
+                                        if added >= MAX_EXTRA_ROOTS {
+                                            return
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos = end
+                    cc_run = 0u64
+                    continue
+                }
+                cc_run = 0u64
+                pos += 1u64
+            }
         }
     }
 }
 
-/// Offline-prewarm a parsed PE32+ image (file or mapped layout) into a `.aot` v9 image.
-/// Discovers roots from `headers.entry_rva`, non-forwarder exports, `.pdata`
-/// `RUNTIME_FUNCTION` entries (skipping up to 64 leading `0xCC` bytes and merging
-/// `UNW_FLAG_CHAININFO` / indirect fragments under their root function), TLS callbacks,
-/// Load Config Guard CF tables, plausible `DIR64` base-relocation code targets,
-/// `.pdata`-gap contiguous `0xE9` ILT jump-thunk runs, and `extra_roots`.
-pub fn prewarm_pe(
-    name: str,
+priv struct PreparedPe {
+    base_va: u64
+    pref_base: u64
+    img_size: u64
+    key: aot_format.AotKey
+    spans: Vec<CodeSpan>
+    ro_spans: Vec<CodeSpan>
+    pdata: Vec<PdataRange>
+    seeds: Vec<SeedRoot>
+    pdata_functions: u64
+    pdata_chained: u64
+}
+
+priv fn prepare_pe(
     pe: pe_image.Pe,
     mapped_base: Option<u64>,
     extra_roots: [u64],
     opts: PrewarmOptions,
-) -> PrewarmResult fails { AotCacheError } {
+) -> PreparedPe fails { AotCacheError } {
     let base_va = mapped_base ?? pe.headers.image_base
+    let pref_base = pe.headers.image_base
+    let img_size = pe_img_limit(pe)
     let key = module_key_for_pe(pe, mapped_base, opts.jit, opts.hash_mode, opts.version_salt, opts.lse2_digest)
     let spans = build_pe_exec_spans(pe)
+    let ro_spans = build_pe_ro_spans(pe)
     let data = pe.data()
     let seeds: Vec<SeedRoot> = []
 
@@ -1609,22 +2352,90 @@ pub fn prewarm_pe(
 
     collect_guard_cf_roots(pe, mapped_base, spans.view_of(), base_va, mut seeds)
     collect_dir64_reloc_roots(pe, mapped_base, spans.view_of(), base_va, mut seeds)
+    collect_crt_init_roots(pe, mapped_base, spans.view_of(), base_va, mut seeds)
+    collect_unwind_handler_roots(pe, rfs.view_of(), spans.view_of(), base_va, mut seeds)
+    collect_eh_continuation_roots(pe, mapped_base, spans.view_of(), base_va, mut seeds)
     collect_pdata_gap_thunk_roots(data, spans.view_of(), pdata.view_of(), base_va, mut seeds)
 
+    for prva in opts.profile_roots {
+        if prva != 0u32 && find_span_idx(spans.view_of(), prva.to_u64()).is_some() {
+            push_rva_seed(mut seeds, base_va, prva, .Profile)
+        }
+    }
     for va in extra_roots {
         seeds.push(SeedRoot { va, source: .Explicit })
     }
 
-    prewarm_spans(
+    PreparedPe {
+        base_va
+        pref_base
+        img_size
+        key
+        spans: move spans
+        ro_spans: move ro_spans
+        pdata: move pdata
+        seeds: move seeds
+        pdata_functions
+        pdata_chained
+    }
+}
+
+/// Offline-prewarm a parsed PE32+ image (file or mapped layout) into a `.aot` v9 image.
+/// Discovers roots from `headers.entry_rva`, non-forwarder exports, `.pdata`
+/// `RUNTIME_FUNCTION` entries (skipping up to 64 leading `0xCC` bytes and merging
+/// `UNW_FLAG_CHAININFO` / indirect fragments under their root function), TLS callbacks,
+/// Load Config Guard CF & EH continuation tables, plausible `DIR64` base-relocation code
+/// targets, `.CRT*` initializers, SEH/FH3/FH4 unwind handlers, `.pdata`-gap contiguous
+/// `0xE9` ILT thunk runs & `0xCC`-delimited jump trampolines, intra-function RIP-relative /
+/// pointer jump tables, `opts.profile_roots`, and `extra_roots`.
+pub fn prewarm_pe(
+    name: str,
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+    extra_roots: [u64],
+    opts: PrewarmOptions,
+) -> PrewarmResult fails { AotCacheError } {
+    let prep = prepare_pe(pe, mapped_base, extra_roots, opts)?
+    prewarm_spans_seq(
         name,
-        key,
-        data,
-        base_va,
-        spans.view_of(),
-        pdata.view_of(),
-        mut seeds,
-        pdata_functions,
-        pdata_chained,
+        prep.key,
+        pe.data(),
+        prep.base_va,
+        prep.pref_base,
+        prep.img_size,
+        prep.spans.view_of(),
+        prep.ro_spans.view_of(),
+        prep.pdata.view_of(),
+        mut prep.seeds,
+        prep.pdata_functions,
+        prep.pdata_chained,
+        opts,
+    )?
+}
+
+/// Parallel variant of `prewarm_pe` over `std.tasks.Tasks` (byte-for-byte identical to
+/// `prewarm_pe` for every `opts.threads` in `1..=64`).
+pub fn prewarm_pe_parallel(
+    name: str,
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+    extra_roots: [u64],
+    opts: PrewarmOptions,
+) -> PrewarmResult needs { std.tasks.Tasks } fails { AotCacheError } {
+    let prep = prepare_pe(pe, mapped_base, extra_roots, opts)?
+    prewarm_spans_par(
+        name,
+        prep.key,
+        pe.data(),
+        prep.base_va,
+        prep.pref_base,
+        prep.img_size,
+        prep.spans.view_of(),
+        prep.ro_spans.view_of(),
+        prep.pdata.view_of(),
+        mut prep.seeds,
+        prep.pdata_functions,
+        prep.pdata_chained,
         opts,
     )?
 }
@@ -1644,4 +2455,21 @@ pub fn prewarm_pe_bytes(
         e => fail .Pe(e)
     }
     prewarm_pe(name, pe, mapped_base, extra_roots, opts)?
+}
+
+/// Parse raw PE32+ bytes in `layout` and run `prewarm_pe_parallel` over `std.tasks.Tasks`.
+pub fn prewarm_pe_bytes_parallel(
+    name: str,
+    pe_bytes: [u8],
+    layout: pe_image.Layout,
+    mapped_base: Option<u64>,
+    extra_roots: [u64],
+    opts: PrewarmOptions,
+) -> PrewarmResult needs { std.tasks.Tasks } fails { AotCacheError } {
+    let pe = try {
+        pe_image.Pe.parse_with_layout(pe_bytes, layout)?
+    } catch {
+        e => fail .Pe(e)
+    }
+    prewarm_pe_parallel(name, pe, mapped_base, extra_roots, opts)?
 }

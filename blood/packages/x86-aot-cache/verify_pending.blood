@@ -1,0 +1,179 @@
+/// First-load verification sampling and streaming `FLAG_VERIFY_PENDING` clearing for
+/// background-built `.aot` files (`PORT_AOT=2`).
+namespace x86_aot_cache
+
+/// Below this block count, every block of a `FLAG_VERIFY_PENDING` image is verified on
+/// first load (`100%`). At or above it, a deterministic `2%` sample is verified.
+pub const VERIFY_FULL_MAX_BLOCKS: u64 = 50_000u64
+
+/// Deterministic sampling percentage used when `block_count >= VERIFY_FULL_MAX_BLOCKS`.
+pub const VERIFY_SAMPLE_PCT: u64 = 2u64
+
+priv const AOT_FLAGS_BYTE_OFFSET: u64 = 12u64
+priv const AOT_MIN_FLAGS_FILE_BYTES: u64 = 24u64
+
+/// Return `true` iff block `idx` of a module with `block_count` blocks should be verified
+/// on the first load of a background-built `.aot` cache (`100%` when
+/// `block_count < 50_000`, otherwise a deterministic `2%` sample keyed by `seed`).
+@overflow(wrap)
+pub fn should_sample_verify(block_count: u64, idx: u64, seed: u64) -> bool {
+    if block_count < VERIFY_FULL_MAX_BLOCKS {
+        return true
+    }
+    let x = idx ^ seed
+    x = (x ^ (x >> 33u64)) * 0xFF51_AFD7_ED55_8CCDu64
+    x = (x ^ (x >> 33u64)) * 0xC4CE_B9FE_1A85_EC53u64
+    ((x ^ (x >> 33u64)) % 100u64) < VERIFY_SAMPLE_PCT
+}
+
+priv fn feed_checksum_chunk(mut h: aot_format.H128, view: [u8], take: u64) {
+    let full = take & (std.u64.MAX ^ 7u64)
+    let i: u64 = 0u64
+    while i < full {
+        h.word(std.bytes.load_u64_le(view, i))
+        i += 8u64
+    }
+    let rem = take - full
+    if rem != 0u64 {
+        let tail: u64 = 0u64
+        for j in 0u64..rem {
+            tail |= view[full + j].to_u64() << (j * 8u64)
+        }
+        h.word(tail ^ (rem << 56u64))
+    }
+}
+
+priv fn open_unique_sibling_tmp(
+    dest: str,
+) -> (std.os.Fd, str) needs { std.sys.Fs } fails { AotCacheError } {
+    let leaf = leaf_name_of(dest)
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    for attempt in 0u64..ATOMIC_WRITE_MAX_ATTEMPTS {
+        let nonce = std.u64.wrapping_add(seed, attempt)
+        let tmp_path = "$dest.tmp-$pid-$nonce"
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            std.sys.Fs.open(tmp_path, .CreateNew)?
+        }
+        match move opened {
+            .Ok(fd) => return (move fd, move tmp_path)
+            .Err(e) => {
+                if e.kind is .Exists {
+                    continue
+                }
+                fail map_io(dest, "atomic write", e)
+            }
+        }
+    }
+    fail .Io { path: dest.clone(), kind: .Exists, action: "atomic write" }
+}
+
+/// Clear `aot_format.FLAG_VERIFY_PENDING` on the `.aot` file at `path` and recompute its
+/// trailing `checksum64` in a single streaming pass using a bounded `<= 256 KiB` scratch
+/// buffer over `port_guest_mem.map_file_ro_nofollow`, publishing via an exclusive sibling
+/// temp file and atomic rename (never allocating a full duplicate buffer and never
+/// exposing a half-updated `(flags, checksum)` pair to concurrent `MAP_PRIVATE` readers).
+///
+/// Validates magic, version (`5..=9`), and the existing trailing checksum before replacing
+/// `path`. Returns `true` if `FLAG_VERIFY_PENDING` was cleared, or `false` if already clear.
+pub fn clear_verify_pending_in_place(
+    path: str,
+    max_bytes: u64,
+) -> bool needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    validate_cache_dir(path)?
+    let mapped = map_regular_nofollow(path, max_bytes)?
+    defer unmap_quiet(mapped)
+    if mapped.len < AOT_MIN_FLAGS_FILE_BYTES {
+        fail .Format(.UnexpectedEof)
+    }
+    let _ = checked_add_u64_err(mapped.addr, mapped.len)?
+    let hdr = read_mapped_vec(mapped.addr, 16u64)?
+    let hv = hdr.view_of()
+    if !std.bytes.eq(hv[0u64..8u64], aot_format.MAGIC) {
+        fail .Format(.InvalidMagic)
+    }
+    let version = std.bytes.load_u32_le(hv, 8u64)
+    let _ = try {
+        aot_format.stub_count_for_version(version)?
+    } catch {
+        e => fail .Format(e)
+    }
+    let flags = std.bytes.load_u32_le(hv, AOT_FLAGS_BYTE_OFFSET)
+    if (flags & aot_format.FLAG_VERIFY_PENDING) == 0u32 {
+        return false
+    }
+    let new_flags = flags & (std.u32.MAX ^ aot_format.FLAG_VERIFY_PENDING)
+    let body_len = mapped.len - 8u64
+    let expected_orig_sum = try {
+        port_guest_mem.rd_u64(mapped.addr + body_len)?
+    } catch {
+        e => fail .Mem(e)
+    }
+
+    let (tmp_fd, tmp_path) = open_unique_sibling_tmp(path)?
+    let chunk_cap = std.num.min(body_len, MMAP_STREAM_CHUNK_BYTES)
+    let chunk_buf: Vec<u8> = Vec.filled(chunk_cap, 0u8)
+    let orig_h = aot_format.H128.new(AOT_CHECKSUM_SEED)
+    let new_h = aot_format.H128.new(AOT_CHECKSUM_SEED)
+
+    let stream_res: Result<(), AotCacheError> = try {
+        let off: u64 = 0u64
+        while off < body_len {
+            let take = std.num.min(body_len - off, chunk_cap)
+            read_mapped_into(mapped.addr + off, mut chunk_buf, take)?
+            feed_checksum_chunk(mut orig_h, chunk_buf.view_of(), take)
+            if off == 0u64 {
+                let dst_slice = chunk_buf.slice_mut(0u64, take)
+                try {
+                    port_bytes.write_u32_le(mut dst_slice, AOT_FLAGS_BYTE_OFFSET, new_flags)?
+                } catch {
+                    _ => fail .Format(.UnexpectedEof)
+                }
+                feed_checksum_chunk(mut new_h, chunk_buf.view_of(), take)
+            } else {
+                feed_checksum_chunk(mut new_h, chunk_buf.view_of(), take)
+            }
+            let write_view = chunk_buf.view_of()[0u64..take]
+            try {
+                std.sys.Fs.write_all(tmp_fd, write_view)?
+            } catch {
+                e => fail map_io(tmp_path, "write", e)
+            }
+            off += take
+        }
+        orig_h.word(body_len)
+        if orig_h.finish()[0u64] != expected_orig_sum {
+            fail .Format(.BadChecksum)
+        }
+        new_h.word(body_len)
+        let new_sum = new_h.finish()[0u64]
+        let tail: [u8; 8] = [0u8; 8]
+        try {
+            port_bytes.write_u64_le(mut tail, 0u64, new_sum)?
+        } catch {
+            _ => fail .Format(.UnexpectedEof)
+        }
+        try {
+            std.sys.Fs.write_all(tmp_fd, tail)?
+        } catch {
+            e => fail map_io(tmp_path, "write", e)
+        }
+    }
+    let close_res: Result<(), std.sys.IoError> = try { std.sys.Fs.close(move tmp_fd)? }
+    if stream_res is .Err(se) {
+        remove_tmp_on_error(tmp_path)
+        fail se
+    }
+    if close_res is .Err(ce) {
+        remove_tmp_on_error(tmp_path)
+        fail map_io(tmp_path, "close", ce)
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        re => {
+            remove_tmp_on_error(tmp_path)
+            fail map_io(path, "rename", re)
+        }
+    }
+    true
+}

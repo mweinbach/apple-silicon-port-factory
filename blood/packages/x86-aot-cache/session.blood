@@ -1,0 +1,229 @@
+/// `flock`-guarded 2-strike crash-loop guard for AOT-enabled runs (`PORT_AOT=2`).
+///
+/// Serializes all read-modify-write transitions of `<dir>/session.strikes` under an
+/// exclusive advisory `flock` (`port_guest_mem.file_flock` with `FLOCK_EX` / `FLOCK_UN`)
+/// on companion `<dir>/session.lock`, closing the cross-process TOCTOU race present when
+/// scanning lock files and rewriting `session.strikes` unlocked.
+///
+/// Protocol (with `SESSION_MAX_STRIKES = 2`):
+/// - Each `session_begin(dir)` reads the persisted strike count `n`:
+///   - If `n >= 2`: resets `session.strikes` to `0` (so the following launch recovers and
+///     re-enables AOT) and returns `SessionStatus.DisabledAfterStrikes { strikes: n }`.
+///   - Otherwise: atomically writes `n + 1` and returns `SessionStatus.Ok`.
+/// - `session_end_clean(dir)` acquires the same exclusive lock and atomically resets
+///   `session.strikes` to `0`, cancelling the in-flight strike.
+/// - On virtual/in-memory `std.sys.Fs` layers where `Fs.native_fd(fd)` is `.None`, falls
+///   back to `std.sys.Fs.lock` so a virtual descriptor is never passed to POSIX `flock(2)`.
+namespace x86_aot_cache
+
+/// Consecutive unclean sessions after which the next launch disables AOT once and resets.
+pub const SESSION_MAX_STRIKES: u32 = 2u32
+
+/// Companion advisory lock filename inside the AOT cache directory.
+pub const SESSION_LOCK_FILE: str = "session.lock"
+
+/// Persisted ASCII strike counter filename inside the AOT cache directory.
+pub const SESSION_STRIKES_FILE: str = "session.strikes"
+
+priv const MAX_STRIKES_FILE_BYTES: u64 = 64u64
+
+/// Crash-loop guard verdict returned by `session_begin`.
+@derive(Copy, Eq, Show)
+pub enum SessionStatus {
+    /// AOT may be enabled for this run; call `session_end_clean` on clean exit.
+    Ok
+    /// `strikes` consecutive prior runs failed to exit cleanly; disable AOT for this run.
+    /// The persisted counter has been reset to `0` so the subsequent launch can recover.
+    DisabledAfterStrikes { strikes: u32 }
+}
+
+priv fn read_strikes_unlocked(strikes_path: str) -> u32 needs { std.sys.Fs } fails { AotCacheError } {
+    let raw = try {
+        read_regular_nofollow(strikes_path, MAX_STRIKES_FILE_BYTES)?
+    } catch {
+        AotCacheError.NotFound { .. } => return 0u32
+        e => fail e
+    }
+    let .Ok(text) = try std.text.from_utf8(raw) else { return 0u32 }
+    let parsed: Option<u32> = try std.num.parse_u32(text.trim())
+    parsed ?? 0u32
+}
+
+priv fn write_strikes_unlocked(strikes_path: str, strikes: u32) needs { std.sys.Fs } fails { AotCacheError } {
+    match (try std.sys.Fs.lstat(strikes_path)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .SymlinkRejected { path: strikes_path.clone() }
+            }
+            if st.kind != .File {
+                fail .NotRegularFile { path: strikes_path.clone() }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail map_io(strikes_path, "lstat", e)
+            }
+        }
+    }
+    let line = "$strikes\n"
+    let raw: [u8] = line
+    write_atomic_unique(strikes_path, SESSION_STRIKES_FILE, raw)?
+}
+
+priv fn open_and_lock_session(
+    dir: str,
+) -> (std.os.Fd, bool, i32) needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let lock_path = std.path.join(dir, SESSION_LOCK_FILE)
+    match (try std.sys.Fs.lstat(lock_path)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .SymlinkRejected { path: lock_path.clone() }
+            }
+            if st.kind != .File {
+                fail .NotRegularFile { path: lock_path.clone() }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail map_io(lock_path, "lstat", e)
+            }
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+    } catch {
+        e => {
+            if (try std.sys.Fs.lstat(lock_path)) is .Ok(st2) && st2.kind == .Symlink {
+                fail .SymlinkRejected { path: lock_path.clone() }
+            }
+            fail map_io(lock_path, "open", e)
+        }
+    }
+    let fst_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.stat_fd(fd)? }
+    match fst_res {
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail map_io(lock_path, "fstat", e)
+        }
+        .Ok(fst) => {
+            if fst.kind == .Symlink {
+                std.sys.Fs.close_quiet(move fd)
+                fail .SymlinkRejected { path: lock_path.clone() }
+            }
+            if fst.kind != .File {
+                std.sys.Fs.close_quiet(move fd)
+                fail .NotRegularFile { path: lock_path.clone() }
+            }
+        }
+    }
+    let is_native = std.sys.Fs.native_fd(fd).is_some()
+    let raw_fd = fd.borrow().raw_fd()
+    if is_native {
+        let lock_res = try port_guest_mem.file_flock(raw_fd, port_guest_mem.FLOCK_EX)
+        if lock_res is .Err(me) {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Mem(me)
+        }
+    } else {
+        let lock_res = try std.sys.Fs.lock(fd, .Exclusive)
+        if lock_res is .Err(ie) {
+            std.sys.Fs.close_quiet(move fd)
+            fail map_io(lock_path, "lock", ie)
+        }
+    }
+    (move fd, is_native, raw_fd)
+}
+
+priv fn unlock_and_close_session(
+    move fd: std.os.Fd,
+    is_native: bool,
+    raw_fd: i32,
+) needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
+    // Best-effort explicit unlock before closing (closing the open file description also
+    // releases its advisory `flock` if unlock fails during error unwinding).
+    if is_native {
+        let ures = try port_guest_mem.file_flock(raw_fd, port_guest_mem.FLOCK_UN)
+        if ures.is_err() {
+            std.sys.Fs.close_quiet(move fd)
+            return
+        }
+    } else {
+        let ures = try std.sys.Fs.lock(fd, .Unlock)
+        if ures.is_err() {
+            std.sys.Fs.close_quiet(move fd)
+            return
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Begin an AOT-guarded session in `dir` under an exclusive `flock` on `session.lock`.
+/// Returns `SessionStatus.Ok` when fewer than `SESSION_MAX_STRIKES` (2) consecutive prior
+/// sessions ended uncleanly (recording an in-flight strike cleared by `session_end_clean`),
+/// or `SessionStatus.DisabledAfterStrikes { strikes }` after resetting `session.strikes`
+/// to `0` so the next launch recovers.
+pub fn session_begin(
+    dir: str,
+) -> SessionStatus needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    validate_cache_dir(dir)?
+    check_dir_not_symlink(dir, false)?
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail map_io(dir, "create directory", e)
+    }
+    check_dir_not_symlink(dir, true)?
+
+    let (fd, is_native, raw_fd) = open_and_lock_session(dir)?
+    let strikes_path = std.path.join(dir, SESSION_STRIKES_FILE)
+    let res: Result<SessionStatus, AotCacheError> = try {
+        let prev = read_strikes_unlocked(strikes_path)?
+        if prev >= SESSION_MAX_STRIKES {
+            write_strikes_unlocked(strikes_path, 0u32)?
+            SessionStatus.DisabledAfterStrikes { strikes: prev }
+        } else {
+            write_strikes_unlocked(strikes_path, prev + 1u32)?
+            SessionStatus.Ok
+        }
+    }
+    unlock_and_close_session(move fd, is_native, raw_fd)
+    res?
+}
+
+/// Record a clean session exit in `dir`, resetting `session.strikes` to `0` under the
+/// same exclusive `flock` on `session.lock`. No-op if `dir` does not exist yet.
+pub fn session_end_clean(
+    dir: str,
+) needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    validate_cache_dir(dir)?
+    match (try std.sys.Fs.lstat(dir)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .SymlinkRejected { path: dir.clone() }
+            }
+            if st.kind != .Dir {
+                fail .NotDirectory { path: dir.clone() }
+            }
+        }
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return
+            }
+            fail map_io(dir, "lstat", e)
+        }
+    }
+    let (fd, is_native, raw_fd) = open_and_lock_session(dir)?
+    let strikes_path = std.path.join(dir, SESSION_STRIKES_FILE)
+    let res: Result<(), AotCacheError> = try {
+        write_strikes_unlocked(strikes_path, 0u32)?
+    }
+    unlock_and_close_session(move fd, is_native, raw_fd)
+    res?
+}
+
+/// Read the currently persisted strike count from `<dir>/session.strikes` (`0` if absent).
+pub fn session_strikes(dir: str) -> u32 needs { std.sys.Fs } fails { AotCacheError } {
+    validate_cache_dir(dir)?
+    check_dir_not_symlink(dir, false)?
+    read_strikes_unlocked(std.path.join(dir, SESSION_STRIKES_FILE))?
+}

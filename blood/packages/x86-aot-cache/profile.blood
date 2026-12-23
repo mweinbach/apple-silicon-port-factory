@@ -1,0 +1,349 @@
+/// Live JIT block-profile persistence (`profile/*.tsv`), merging, and staleness detection
+/// for `PORT_AOT=2` background rebuilds.
+///
+/// # Lock-Ordering Discipline (CRITICAL)
+/// Callers wiring `profile.blood` alongside a runtime's `MAPPED` module registry and
+/// `PROFILE` miss-counter map MUST obey the strict lock hierarchy:
+///
+///   `MAPPED` (rank 1)  -->  `PROFILE` (rank 2)
+///
+/// **NEVER acquire `PROFILE` before acquiring (or snapshotting) `MAPPED`.** Taking
+/// `PROFILE` first while another thread holds `MAPPED` (e.g. during module activation)
+/// risks AB-BA deadlock or dropped profiles under `try_lock`. Callers may enforce this
+/// invariant explicitly at compile/call sites via `MappedLockWitness` +
+/// `lock_profile_after_mapped`.
+namespace x86_aot_cache
+
+/// Subdirectory inside the AOT cache root storing `<name>-<image_hash[0]:016x>.tsv` files.
+pub const PROFILE_SUBDIR: str = "profile"
+
+/// Per-entry saturation threshold: when any merged hit count reaches `1u64 << 32`, every
+/// entry in the profile is halved (rounding up so no recorded block drops to zero).
+pub const PROFILE_HALVE_THRESHOLD: u64 = 1u64 << 32
+
+/// Staleness divisor: rebuild when strictly more than `1 / 10` (10%) of profiled RVAs are
+/// absent from the loaded `.aot` image.
+pub const PROFILE_STALE_DIV: u64 = 10u64
+
+/// Absolute staleness ceiling: rebuild when strictly more than `2000` profiled RVAs are
+/// absent from the loaded `.aot` image, regardless of total profile size.
+pub const PROFILE_STALE_MAX_MISSES: u64 = 2000u64
+
+/// Bounded maximum file size accepted by `load_profile_tsv` (`64 MiB`).
+pub const DEFAULT_MAX_PROFILE_BYTES: u64 = 64u64 << 20
+
+/// Static lock-rank constants documenting the `MAPPED` -> `PROFILE` acquisition hierarchy.
+pub const LOCK_RANK_MAPPED: u32 = 1u32
+pub const LOCK_RANK_PROFILE: u32 = 2u32
+
+/// Zero-cost witness certifying that the caller acquired/snapshotted `MAPPED` (rank 1)
+/// before requesting `PROFILE` (rank 2).
+@derive(Copy, Eq, Show)
+pub struct MappedLockWitness {
+    priv rank: u32
+}
+
+/// Construct a `MappedLockWitness` only while `MAPPED` is held or after an atomic snapshot
+/// of `MAPPED` has already been captured (`mapped_acquired` must be `true`).
+pub fn MappedLockWitness.assert_held(mapped_acquired: bool) -> MappedLockWitness fails { AotCacheError } {
+    if !mapped_acquired {
+        fail .InvalidOptions { reason: "lock order violation: MAPPED must be acquired before PROFILE" }
+    }
+    MappedLockWitness { rank: LOCK_RANK_MAPPED }
+}
+
+/// Return the witness lock rank (`LOCK_RANK_MAPPED`).
+pub fn MappedLockWitness.rank(w: MappedLockWitness) -> u32 {
+    w.rank
+}
+
+/// Execute `f` while holding `profile_lock`, requiring a `MappedLockWitness` so `PROFILE`
+/// is never taken ahead of `MAPPED`.
+pub fn lock_profile_after_mapped<T, R>(
+    _witness: MappedLockWitness,
+    profile_lock: std.sync.Mutex<T>,
+    f: |mut T| -> R from { f },
+) -> R {
+    profile_lock.with(f)
+}
+
+/// Per-module hit counts keyed by module-relative guest block RVA.
+pub struct ProfileData {
+    pub counts: Map<u32, u64>
+}
+
+/// Construct an empty `ProfileData`.
+pub fn ProfileData.new() -> ProfileData {
+    ProfileData { counts: Map.new() }
+}
+
+/// Return the number of distinct profiled RVAs.
+pub fn ProfileData.len(p: ProfileData) -> u64 {
+    p.counts.len()
+}
+
+/// Return `true` iff no RVAs have been recorded.
+pub fn ProfileData.is_empty(p: ProfileData) -> bool {
+    p.counts.is_empty()
+}
+
+/// Return the hit count for `rva` (`0` when absent).
+pub fn ProfileData.get(p: ProfileData, rva: u32) -> u64 {
+    p.counts.lookup(rva) ?? 0u64
+}
+
+/// Record `hits` for `rva` using saturating addition.
+pub fn ProfileData.record(mut p: ProfileData, rva: u32, hits: u64) {
+    let prev = p.counts.lookup(rva) ?? 0u64
+    p.counts.insert(rva, std.u64.saturating_add(prev, hits))
+}
+
+/// Return all recorded RVAs sorted strictly ascending (ready for `PrewarmOptions.profile_roots`).
+pub fn ProfileData.sorted_rvas(p: ProfileData) -> Vec<u32> {
+    let keys = p.counts.keys_view()
+    let out: Vec<u32> = Vec.with_capacity(keys.len())
+    for k in keys {
+        out.push(k)
+    }
+    out.sort_unstable_by { a, b => cmp_u64(a.to_u64(), b.to_u64()) }
+    out
+}
+
+/// Return `(rva, hits)` pairs sorted deterministically by descending `hits`, then ascending `rva`.
+pub fn ProfileData.sorted_entries(p: ProfileData) -> Vec<(u32, u64)> {
+    let keys = p.counts.keys_view()
+    let out: Vec<(u32, u64)> = Vec.with_capacity(keys.len())
+    for k in keys {
+        out.push((k, p.counts.lookup(k) ?? 0u64))
+    }
+    out.sort_unstable_by { a, b =>
+        if a.1 > b.1 {
+            .Less
+        } else if a.1 < b.1 {
+            .Greater
+        } else {
+            cmp_u64(a.0.to_u64(), b.0.to_u64())
+        }
+    }
+    out
+}
+
+/// Build the validated profile TSV path `<cache_dir>/profile/<name>-<image_hash[0]:016x>.tsv`.
+pub fn profile_path_for(cache_dir: str, name: str, image_hash: [u64; 2]) -> str fails { AotCacheError } {
+    validate_cache_dir(cache_dir)?
+    validate_name_component(name)?
+    let pdir = std.path.join(cache_dir, PROFILE_SUBDIR)
+    std.path.join(pdir, aot_format.profile_filename(name, image_hash))
+}
+
+priv fn parse_hex_rva(raw: str) -> Option<u32> {
+    let t = raw.trim()
+    let body: str = if t.starts_with("0x") || t.starts_with("0X") {
+        t[2u64..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    if body.is_empty() {
+        return .None
+    }
+    let v_opt: Option<u64> = try std.num.parse_u64_radix(body, 16u8)
+    let .Some(v) = v_opt else { return .None }
+    if v > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+/// Load a `<rva_hex>\t<hits_dec>` profile TSV via a bounded nofollow read (rejecting
+/// symlinks, non-regular files, path traversal, and files above `DEFAULT_MAX_PROFILE_BYTES`).
+/// Blank and malformed lines are skipped; duplicate RVAs accumulate with saturating addition.
+pub fn load_profile_tsv(path: str) -> ProfileData needs { std.sys.Fs } fails { AotCacheError } {
+    validate_cache_dir(path)?
+    let raw = read_regular_nofollow(path, DEFAULT_MAX_PROFILE_BYTES)?
+    let text = try {
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => fail .Format(.InvalidUtf8)
+    }
+    let out = ProfileData.new()
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let parts = trimmed.split("\t")
+        if parts.len() < 2u64 {
+            continue
+        }
+        let .Some(rva) = parse_hex_rva(parts[0u64]) else { continue }
+        let hits_opt: Option<u64> = try std.num.parse_u64(parts[1u64].trim())
+        let .Some(hits) = hits_opt else { continue }
+        out.record(rva, hits)
+    }
+    out
+}
+
+/// Like `load_profile_tsv`, returning an empty `ProfileData` strictly on `NotFound`
+/// (propagating symlink rejection, I/O, oversize, and UTF-8 errors honestly).
+pub fn try_load_profile_tsv(path: str) -> ProfileData needs { std.sys.Fs } fails { AotCacheError } {
+    try {
+        load_profile_tsv(path)?
+    } catch {
+        AotCacheError.NotFound { .. } => ProfileData.new()
+        e => fail e
+    }
+}
+
+priv fn leaf_name_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() {
+        return "profile.tsv"
+    }
+    let last = parts[parts.len() - 1u64]
+    if last.is_empty() { "profile.tsv" } else { last.clone() }
+}
+
+/// Atomically serialize `profile` as deterministic `<0xhex>\t<hits>\n` lines (descending
+/// by `hits`, ascending by `rva`) using an exclusive sibling temp file (`CreateNew`),
+/// unlinking the temp file on any write/close/rename error. Rejects symlinks and traversal.
+pub fn save_profile_tsv_atomic(
+    path: str,
+    profile: ProfileData,
+) needs { std.sys.Fs } fails { AotCacheError } {
+    validate_cache_dir(path)?
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        check_dir_not_symlink(parent, false)?
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail map_io(parent, "create directory", e)
+        }
+        check_dir_not_symlink(parent, true)?
+    }
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .SymlinkRejected { path: path.clone() }
+            }
+            if st.kind != .File {
+                fail .NotRegularFile { path: path.clone() }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail map_io(path, "lstat", e)
+            }
+        }
+    }
+    let entries = profile.sorted_entries()
+    let buf = std.bytes.Bytes.with_capacity(std.u64.saturating_mul(entries.len(), 18u64))
+    let hex: str = ""
+    for e in entries {
+        buf.push_str("0x")
+        hex.clear()
+        std.text.push_hex_u64(mut hex, e.0.to_u64(), 1u64)
+        buf.push_str(hex)
+        buf.push_byte(0x09u8)
+        buf.push_u64(e.1)
+        buf.push_byte(0x0Au8)
+    }
+    let leaf = leaf_name_of(path)
+    write_atomic_unique(path, leaf, buf.view_of())?
+}
+
+/// Merge `src` hit counts into `dst` with saturating addition. If any entry in `dst`
+/// reaches `PROFILE_HALVE_THRESHOLD` (`1u64 << 32`), halves every entry rounding up
+/// (`(n / 2) + (n & 1)`, preserving non-zero entries) and returns `true`; otherwise `false`.
+pub fn merge_profile(mut dst: ProfileData, src: ProfileData) -> bool {
+    let s_keys = src.counts.keys_view()
+    for i in 0u64..s_keys.len() {
+        let rva = s_keys[i]
+        let add = src.counts.lookup(rva) ?? 0u64
+        dst.record(rva, add)
+    }
+    let d_keys = dst.counts.keys_view()
+    let saturate = for i in 0u64..d_keys.len() {
+        if (dst.counts.lookup(d_keys[i]) ?? 0u64) >= PROFILE_HALVE_THRESHOLD {
+            break true
+        }
+    } else {
+        false
+    }
+    if !saturate {
+        return false
+    }
+    // Snapshot keys before updating so we never alias `dst.counts` during mutation.
+    let snap: Vec<u32> = Vec.with_capacity(d_keys.len())
+    for k in d_keys {
+        snap.push(k)
+    }
+    for k in snap {
+        let v = dst.counts.lookup(k) ?? 0u64
+        let halved = (v / 2u64) + (v & 1u64)
+        dst.counts.insert(k, halved)
+    }
+    true
+}
+
+priv fn is_sorted_u32(xs: [u32]) -> bool {
+    if xs.len() < 2u64 {
+        return true
+    }
+    for i in 1u64..xs.len() {
+        if xs[i - 1u64] > xs[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_sorted_u32(xs: [u32], target: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == target {
+            return true
+        } else if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Return `true` iff strictly more than 10% (`misses * 10 > total`) or strictly more than
+/// `2000` profiled RVAs in `profile` are absent from `compiled_rvas`. Uses zero-allocation
+/// binary search when `compiled_rvas` is already sorted ascending.
+pub fn stale_rebuild_needed(profile: ProfileData, compiled_rvas: [u32]) -> bool {
+    let total = profile.counts.len()
+    if total == 0u64 {
+        return false
+    }
+    let keys = profile.counts.keys_view()
+    let misses: u64 = 0u64
+    if is_sorted_u32(compiled_rvas) {
+        for k in keys {
+            if !contains_sorted_u32(compiled_rvas, k) {
+                misses += 1u64
+            }
+        }
+    } else {
+        let have: Set<u32> = Set.new()
+        for r in compiled_rvas {
+            let _ = have.insert(r)
+        }
+        for k in keys {
+            if !have.contains(k) {
+                misses += 1u64
+            }
+        }
+    }
+    misses > 0u64
+        && (std.u64.saturating_mul(misses, PROFILE_STALE_DIV) > total
+            || misses > PROFILE_STALE_MAX_MISSES)
+}

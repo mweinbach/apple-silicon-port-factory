@@ -2188,3 +2188,888 @@ test "prewarm pdata int3 skip chaininfo bounds depth and extra root sources" {
     assert has_block(rres.image, reloc_base + 0x1000u64).is_some()
     assert rres.key.image_hash == aot_format.image_hash_pe(rbuf.view_of(), .Base)
 }
+
+// ---------------------------------------------------------------------------
+// 7. Phase 2B: jump-table discovery, static callbacks, parallel determinism,
+//    and 12 KiB hot-code chunk assembly
+// ---------------------------------------------------------------------------
+
+priv fn build_custom_pe(
+    image_base: u64,
+    size_of_image: u32,
+    total_bytes: u64,
+    secs: [(str, u32, u32, u32, u32, u32)],
+) -> Vec<u8> fails { port_bytes.BytesError } {
+    let buf = std.bytes.Bytes.zeroed(total_bytes)
+    let img = buf.slice_mut(0u64, total_bytes)
+    port_bytes.write_bytes(mut img, 0u64, b"MZ")?
+    port_bytes.write_u32_le(mut img, 0x3Cu64, 0x80u32)?
+    port_bytes.write_u32_le(mut img, 0x80u64, 0x0000_4550u32)?
+    port_bytes.write_u16_le(mut img, 0x84u64, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, 0x86u64, secs.len().to_u16())?
+    port_bytes.write_u16_le(mut img, 0x94u64, 0xF0u16)?
+    port_bytes.write_u16_le(mut img, 0x96u64, 0x2022u16)?
+    let opt: u64 = 0x98u64
+    port_bytes.write_u16_le(mut img, opt, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)?
+    port_bytes.write_u64_le(mut img, opt + 24u64, image_base)?
+    port_bytes.write_u32_le(mut img, opt + 32u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, opt + 36u64, 0x200u32)?
+    port_bytes.write_u32_le(mut img, opt + 56u64, size_of_image)?
+    port_bytes.write_u32_le(mut img, opt + 60u64, 0x400u32)?
+    port_bytes.write_u32_le(mut img, opt + 108u64, 16u32)?
+    let s0 = opt + 0xF0u64
+    for i in 0u64..secs.len() {
+        let o = s0 + i * 40u64
+        let nm: [u8] = secs[i].0
+        port_bytes.write_bytes(mut img, o, nm)?
+        port_bytes.write_u32_le(mut img, o + 8u64, secs[i].2)?  // VirtualSize
+        port_bytes.write_u32_le(mut img, o + 12u64, secs[i].1)? // VirtualAddress
+        port_bytes.write_u32_le(mut img, o + 16u64, secs[i].4)? // SizeOfRawData
+        port_bytes.write_u32_le(mut img, o + 20u64, secs[i].3)? // PointerToRawData
+        port_bytes.write_u32_le(mut img, o + 36u64, secs[i].5)? // Characteristics
+    }
+    buf.into_vec()
+}
+
+priv fn write_ret_case(mut img: [u8], off: u64, val: u8) fails { port_bytes.BytesError } {
+    port_bytes.write_bytes(mut img, off, [0xB8u8, val, 0u8, 0u8, 0u8, 0xC3u8])?
+}
+
+test "jump table discovery handles msvc relative pointer and file layout and rejects escaping tables" {
+    let base: u64 = 0x1_8000_0000u64
+    let rx = pe_image.consts.IMAGE_SCN_CNT_CODE
+        | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_MEM_READ
+    let ro = pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ
+    let secs: [(str, u32, u32, u32, u32, u32); 3] = [
+        (".text", 0x1000u32, 0x1000u32, 0x1000u32, 0x1000u32, rx),
+        (".rdata", 0x2000u32, 0x1000u32, 0x2000u32, 0x1000u32, ro),
+        (".pdata", 0x3000u32, 0x1000u32, 0x3000u32, 0x1000u32, ro),
+    ]
+    let buf = build_custom_pe(base, 0x4000u32, 0x4000u64, secs)?
+    let img = buf.slice_mut(0u64, buf.len())
+    let opt: u64 = 0x98u64
+
+    // Fn 1 @ [0x1000, 0x1080): signed i32 relative jump table in .rdata @ 0x2000 (negative offsets).
+    //   0x1000: cmp ecx, 2 (83 F9 02); ja +0x2B -> 0x1030 (77 2B)
+    //   0x1005: lea rdx, [rip + (0x2000 - 0x100C)] (48 8D 15 F4 0F 00 00)
+    //   0x100C: movsxd rax, dword ptr [rdx + rcx*4] (48 63 04 8A)
+    //   0x1010: add rax, rdx (48 01 D0)
+    //   0x1013: jmp rax (FF E0)
+    port_bytes.write_bytes(mut img, 0x1000u64, [
+        0x83u8, 0xF9u8, 0x02u8,
+        0x77u8, 0x2Bu8,
+        0x48u8, 0x8Du8, 0x15u8, 0xF4u8, 0x0Fu8, 0x00u8, 0x00u8,
+        0x48u8, 0x63u8, 0x04u8, 0x8Au8,
+        0x48u8, 0x01u8, 0xD0u8,
+        0xFFu8, 0xE0u8,
+    ])?
+    write_ret_case(mut img, 0x1030u64, 0u8)?
+    write_ret_case(mut img, 0x1040u64, 1u8)?
+    write_ret_case(mut img, 0x1050u64, 2u8)?
+    write_ret_case(mut img, 0x1060u64, 3u8)?
+    port_bytes.write_u32_le(mut img, 0x2000u64, (0x1040i32 - 0x2000i32).cast_unsigned())?
+    port_bytes.write_u32_le(mut img, 0x2004u64, (0x1050i32 - 0x2000i32).cast_unsigned())?
+    port_bytes.write_u32_le(mut img, 0x2008u64, (0x1060i32 - 0x2000i32).cast_unsigned())?
+
+    // Fn 2 @ [0x1100, 0x1180): MSVC __ImageBase-relative u32 table @ 0x2020 with `sub ecx, 1`.
+    //   0x1100: sub ecx, 1 (83 E9 01); cmp ecx, 1 (83 F9 01); ja +0x28 -> 0x1130 (77 28)
+    //   0x1108: lea rdx, [rip + (0x0 - 0x110F)] (48 8D 15 F1 EE FF FF)
+    //   0x110F: mov eax, dword ptr [rdx + rcx*4 + 0x2020] (8B 84 8A 20 20 00 00)
+    //   0x1116: add rax, rdx (48 01 D0); jmp rax (FF E0)
+    port_bytes.write_bytes(mut img, 0x1100u64, [
+        0x83u8, 0xE9u8, 0x01u8,
+        0x83u8, 0xF9u8, 0x01u8,
+        0x77u8, 0x28u8,
+        0x48u8, 0x8Du8, 0x15u8, 0xF1u8, 0xEEu8, 0xFFu8, 0xFFu8,
+        0x8Bu8, 0x84u8, 0x8Au8, 0x20u8, 0x20u8, 0x00u8, 0x00u8,
+        0x48u8, 0x01u8, 0xD0u8,
+        0xFFu8, 0xE0u8,
+    ])?
+    write_ret_case(mut img, 0x1130u64, 10u8)?
+    write_ret_case(mut img, 0x1140u64, 11u8)?
+    write_ret_case(mut img, 0x1150u64, 12u8)?
+    port_bytes.write_u32_le(mut img, 0x2020u64, 0x1140u32)?
+    port_bytes.write_u32_le(mut img, 0x2024u64, 0x1150u32)?
+
+    // Fn 3 @ [0x1200, 0x1280): direct `jmp qword ptr [rdx + rcx*8]` table @ 0x2040 with `and ecx, 1`.
+    //   0x1200: and ecx, 1 (83 E1 01)
+    //   0x1203: lea rdx, [rip + (0x2040 - 0x120A)] (48 8D 15 36 0E 00 00)
+    //   0x120A: jmp qword ptr [rdx + rcx*8] (FF 24 CA)
+    port_bytes.write_bytes(mut img, 0x1200u64, [
+        0x83u8, 0xE1u8, 0x01u8,
+        0x48u8, 0x8Du8, 0x15u8, 0x36u8, 0x0Eu8, 0x00u8, 0x00u8,
+        0xFFu8, 0x24u8, 0xCAu8,
+    ])?
+    write_ret_case(mut img, 0x1240u64, 21u8)?
+    write_ret_case(mut img, 0x1250u64, 22u8)?
+    port_bytes.write_u64_le(mut img, 0x2040u64, base + 0x1240u64)?
+    port_bytes.write_u64_le(mut img, 0x2048u64, base + 0x1250u64)?
+
+    // Fn 4 @ [0x1300, 0x1380): escaping relative entry (0x1390 outside fn) -> REJECT WHOLE TABLE.
+    //   0x1300: cmp ecx, 2; ja +0x2B -> 0x1330
+    //   0x1305: lea rdx, [rip + (0x2060 - 0x130C)] (48 8D 15 54 0D 00 00)
+    //   0x130C: movsxd rax, [rdx + rcx*4]; add rax, rdx; jmp rax
+    port_bytes.write_bytes(mut img, 0x1300u64, [
+        0x83u8, 0xF9u8, 0x02u8,
+        0x77u8, 0x2Bu8,
+        0x48u8, 0x8Du8, 0x15u8, 0x54u8, 0x0Du8, 0x00u8, 0x00u8,
+        0x48u8, 0x63u8, 0x04u8, 0x8Au8,
+        0x48u8, 0x01u8, 0xD0u8,
+        0xFFu8, 0xE0u8,
+    ])?
+    write_ret_case(mut img, 0x1330u64, 30u8)?
+    write_ret_case(mut img, 0x1340u64, 31u8)?
+    write_ret_case(mut img, 0x1350u64, 32u8)?
+    write_ret_case(mut img, 0x1390u64, 33u8)? // outside [0x1300, 0x1380)!
+    port_bytes.write_u32_le(mut img, 0x2060u64, (0x1340i32 - 0x2060i32).cast_unsigned())?
+    port_bytes.write_u32_le(mut img, 0x2064u64, (0x1350i32 - 0x2060i32).cast_unsigned())?
+    port_bytes.write_u32_le(mut img, 0x2068u64, (0x1390i32 - 0x2060i32).cast_unsigned())?
+
+    // Fn 5 @ [0x1400, 0x1480): escaping pointer-table entry -> REJECT WHOLE TABLE.
+    //   0x1400: and ecx, 1; lea rdx, [rip + (0x2080 - 0x140A)] (48 8D 15 76 0C 00 00); jmp [rdx+rcx*8]
+    port_bytes.write_bytes(mut img, 0x1400u64, [
+        0x83u8, 0xE1u8, 0x01u8,
+        0x48u8, 0x8Du8, 0x15u8, 0x76u8, 0x0Cu8, 0x00u8, 0x00u8,
+        0xFFu8, 0x24u8, 0xCAu8,
+    ])?
+    write_ret_case(mut img, 0x1440u64, 41u8)?
+    write_ret_case(mut img, 0x1490u64, 42u8)? // outside [0x1400, 0x1480)!
+    port_bytes.write_u64_le(mut img, 0x2080u64, base + 0x1440u64)?
+    port_bytes.write_u64_le(mut img, 0x2088u64, base + 0x1490u64)?
+
+    // Fn 6 @ [0x1500, 0x1580): bound 4097 (`cmp ecx, 4096; ja`) exceeds MAX_JUMP_TABLE_ENTRIES -> rejected.
+    //   0x1500: cmp ecx, 4096 (81 F9 00 10 00 00); ja +0x28 -> 0x1530 (77 28)
+    //   0x1508: lea rdx, [rip + (0x2000 - 0x150F)] (48 8D 15 F1 0A 00 00); movsxd; add; jmp
+    port_bytes.write_bytes(mut img, 0x1500u64, [
+        0x81u8, 0xF9u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8,
+        0x77u8, 0x28u8,
+        0x48u8, 0x8Du8, 0x15u8, 0xF1u8, 0x0Au8, 0x00u8, 0x00u8,
+        0x48u8, 0x63u8, 0x04u8, 0x8Au8,
+        0x48u8, 0x01u8, 0xD0u8,
+        0xFFu8, 0xE0u8,
+    ])?
+    write_ret_case(mut img, 0x1530u64, 50u8)?
+
+    // Fn 7 @ [0x1600, 0x1680): empty bound (`cmp ecx, 0; jae`) -> rejected.
+    port_bytes.write_bytes(mut img, 0x1600u64, [
+        0x83u8, 0xF9u8, 0x00u8,
+        0x73u8, 0x2Bu8,
+        0x48u8, 0x8Du8, 0x15u8, 0xF4u8, 0x09u8, 0x00u8, 0x00u8,
+        0x48u8, 0x63u8, 0x04u8, 0x8Au8,
+        0x48u8, 0x01u8, 0xD0u8,
+        0xFFu8, 0xE0u8,
+    ])?
+    write_ret_case(mut img, 0x1630u64, 60u8)?
+
+    // Plain UNWIND_INFO @ 0x2100.
+    img[0x2100u64] = 0x01u8
+    let rfs: [(u32, u32); 7] = [
+        (0x1000u32, 0x1080u32),
+        (0x1100u32, 0x1180u32),
+        (0x1200u32, 0x1280u32),
+        (0x1300u32, 0x1380u32),
+        (0x1400u32, 0x1480u32),
+        (0x1500u32, 0x1580u32),
+        (0x1600u32, 0x1680u32),
+    ]
+    for i in 0u64..7u64 {
+        let o = 0x3000u64 + i * 12u64
+        port_bytes.write_u32_le(mut img, o, rfs[i].0)?
+        port_bytes.write_u32_le(mut img, o + 4u64, rfs[i].1)?
+        port_bytes.write_u32_le(mut img, o + 8u64, 0x2100u32)?
+    }
+    let pd = opt + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8u64
+    port_bytes.write_u32_le(mut img, pd, 0x3000u32)?
+    port_bytes.write_u32_le(mut img, pd + 4u64, 7u32 * 12u32)?
+
+    let no_extra: [u64; 0] = []
+    let res = prewarm_pe_bytes("jt.dll", buf.view_of(), .Mapped, .None, no_extra, PrewarmOptions.default())?
+    assert res.stats.jump_tables_discovered == 3u64
+    assert res.stats.jump_table_targets == 7u64
+    assert res.stats.roots_jump_table == 7u64
+    // Fn 1 (3 cases), Fn 2 (2 cases), Fn 3 (2 cases) all compiled.
+    assert has_block(res.image, base + 0x1040u64).is_some()
+    assert has_block(res.image, base + 0x1050u64).is_some()
+    assert has_block(res.image, base + 0x1060u64).is_some()
+    assert has_block(res.image, base + 0x1140u64).is_some()
+    assert has_block(res.image, base + 0x1150u64).is_some()
+    assert has_block(res.image, base + 0x1240u64).is_some()
+    assert has_block(res.image, base + 0x1250u64).is_some()
+    // Fn 4 & Fn 5: entire tables rejected (not even the in-function entries 0x1340/0x1350/0x1440!).
+    assert has_block(res.image, base + 0x1340u64).is_none()
+    assert has_block(res.image, base + 0x1350u64).is_none()
+    assert has_block(res.image, base + 0x1390u64).is_none()
+    assert has_block(res.image, base + 0x1440u64).is_none()
+    assert has_block(res.image, base + 0x1490u64).is_none()
+
+    // Also verify `.File` layout where `raw_offset != rva` (0x400 / 0x1400 / 0x2400).
+    let fsecs: [(str, u32, u32, u32, u32, u32); 3] = [
+        (".text", 0x1000u32, 0x1000u32, 0x400u32, 0x1000u32, rx),
+        (".rdata", 0x2000u32, 0x1000u32, 0x1400u32, 0x1000u32, ro),
+        (".pdata", 0x3000u32, 0x1000u32, 0x2400u32, 0x1000u32, ro),
+    ]
+    let fbuf = build_custom_pe(base, 0x4000u32, 0x3400u64, fsecs)?
+    let fimg = fbuf.slice_mut(0u64, fbuf.len())
+    port_bytes.write_bytes(mut fimg, 0x400u64, buf.view_of()[0x1000u64..0x2000u64])?
+    port_bytes.write_bytes(mut fimg, 0x1400u64, buf.view_of()[0x2000u64..0x3000u64])?
+    port_bytes.write_bytes(mut fimg, 0x2400u64, buf.view_of()[0x3000u64..0x4000u64])?
+    port_bytes.write_u32_le(mut fimg, pd, 0x3000u32)?
+    port_bytes.write_u32_le(mut fimg, pd + 4u64, 7u32 * 12u32)?
+    let reloc_base: u64 = 0x2_4000_0000u64
+    let fres = prewarm_pe_bytes("jt_file.dll", fbuf.view_of(), .File, .Some(reloc_base), no_extra, PrewarmOptions.default())?
+    assert fres.stats.jump_tables_discovered == 3u64
+    assert fres.stats.jump_table_targets == 7u64
+    assert has_block(fres.image, reloc_base + 0x1040u64).is_some()
+    assert has_block(fres.image, reloc_base + 0x1240u64).is_some()
+    assert has_block(fres.image, reloc_base + 0x1340u64).is_none()
+}
+
+test "static callbacks discover crt unwind seh fh4 cc trampolines and profile roots" {
+    let base: u64 = 0x1_8000_0000u64
+    let rx = pe_image.consts.IMAGE_SCN_CNT_CODE
+        | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_MEM_READ
+    let ro = pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ
+    let secs: [(str, u32, u32, u32, u32, u32); 4] = [
+        (".text", 0x1000u32, 0x1000u32, 0x1000u32, 0x1000u32, rx),
+        (".rdata", 0x2000u32, 0x1000u32, 0x2000u32, 0x1000u32, ro),
+        (".CRT$$XCA", 0x3000u32, 0x200u32, 0x3000u32, 0x200u32, ro),
+        (".pdata", 0x4000u32, 0x1000u32, 0x4000u32, 0x1000u32, ro),
+    ]
+    let buf = build_custom_pe(base, 0x5000u32, 0x5000u64, secs)?
+    let img = buf.slice_mut(0u64, buf.len())
+    let opt: u64 = 0x98u64
+
+    // Code targets in .text.
+    write_ret_case(mut img, 0x1010u64, 1u8)? // .CRT$XCA valid ctor
+    img[0x1020u64] = 0xCCu8                  // .CRT$XCA int3 (rejected)
+    write_ret_case(mut img, 0x1040u64, 2u8)? // SEH fn [0x1040, 0x1080)
+    write_ret_case(mut img, 0x1060u64, 3u8)? // SEH C_SCOPE_TABLE JumpTarget
+    write_ret_case(mut img, 0x1090u64, 4u8)? // SEH personality handler
+    write_ret_case(mut img, 0x10A0u64, 5u8)? // SEH C_SCOPE_TABLE filter/finally
+    write_ret_case(mut img, 0x10B0u64, 6u8)? // FH4 fn [0x10B0, 0x10F0)
+    write_ret_case(mut img, 0x10D0u64, 7u8)? // FH4 relative continuation (0x10B0 + 0x20)
+    write_ret_case(mut img, 0x1100u64, 8u8)? // FH4 personality handler
+    write_ret_case(mut img, 0x1110u64, 9u8)? // FH4 unwind action
+    write_ret_case(mut img, 0x1120u64, 10u8)? // FH4 catch handler
+    write_ret_case(mut img, 0x1160u64, 11u8)? // target of 0xCC-delimited trampoline
+    write_ret_case(mut img, 0x1180u64, 12u8)? // profile root
+    write_ret_case(mut img, 0x11A0u64, 13u8)? // GuardEHContinuationTable target
+
+    // 0xCC-delimited trampoline @ 0x1144..0x114E: `mov eax, 7; jmp 0x1160` (10 bytes, 2 insns).
+    for k in 0u64..4u64 {
+        img[0x1140u64 + k] = 0xCCu8
+        img[0x114Eu64 + k] = 0xCCu8
+    }
+    let tramp_rel = (0x1160i32 - 0x114Ei32).cast_unsigned()
+    port_bytes.write_bytes(mut img, 0x1144u64, [0xB8u8, 7u8, 0u8, 0u8, 0u8, 0xE9u8])?
+    port_bytes.write_u32_le(mut img, 0x114Au64, tramp_rel)?
+
+    // .CRT$XCA @ 0x3000: valid, 0xCC (rejected), .rdata (rejected).
+    port_bytes.write_u64_le(mut img, 0x3000u64, base + 0x1010u64)?
+    port_bytes.write_u64_le(mut img, 0x3008u64, base + 0x1020u64)?
+    port_bytes.write_u64_le(mut img, 0x3010u64, base + 0x2000u64)?
+
+    // SEH UNWIND_INFO @ 0x2000: version=1, flags=EHANDLER|UHANDLER (3 << 3 = 0x18 -> 0x19), count_of_codes=1 (padded to 2).
+    // Handler RVA @ 0x2008 = 0x1090; C_SCOPE_TABLE @ 0x200C (count=1, [0x1040, 0x1050), handler=0x10A0, target=0x1060).
+    img[0x2000u64] = 0x19u8
+    img[0x2002u64] = 1u8
+    port_bytes.write_u32_le(mut img, 0x2008u64, 0x1090u32)?
+    port_bytes.write_u32_le(mut img, 0x200Cu64, 1u32)?
+    port_bytes.write_u32_le(mut img, 0x2010u64, 0x1040u32)?
+    port_bytes.write_u32_le(mut img, 0x2014u64, 0x1050u32)?
+    port_bytes.write_u32_le(mut img, 0x2018u64, 0x10A0u32)?
+    port_bytes.write_u32_le(mut img, 0x201Cu64, 0x1060u32)?
+
+    // FH4 UNWIND_INFO @ 0x2040: version=1, flags=EHANDLER (1 << 3 = 0x08 -> 0x09), count=0, handler=0x1100, fi_rva=0x2500.
+    img[0x2040u64] = 0x09u8
+    port_bytes.write_u32_le(mut img, 0x2044u64, 0x1100u32)?
+    port_bytes.write_u32_le(mut img, 0x2048u64, 0x2500u32)?
+    // FuncInfo4 @ 0x2500: header=0x18 (uw + try), disp_uw=0x2520, disp_try=0x2530, ip_map=0x2560.
+    img[0x2500u64] = 0x18u8
+    port_bytes.write_u32_le(mut img, 0x2501u64, 0x2520u32)?
+    port_bytes.write_u32_le(mut img, 0x2505u64, 0x2530u32)?
+    port_bytes.write_u32_le(mut img, 0x2509u64, 0x2560u32)?
+    // UnwindMap4 @ 0x2520: count=1 (0x02), kind=3 (0x06), action=0x1110.
+    img[0x2520u64] = 0x02u8
+    img[0x2521u64] = 0x06u8
+    port_bytes.write_u32_le(mut img, 0x2522u64, 0x1110u32)?
+    // TryBlockMap4 @ 0x2530: count=1 (0x02), low=0 (0), high=1 (2), catch_high=2 (4), disp_ha=0x2540.
+    port_bytes.write_bytes(mut img, 0x2530u64, [0x02u8, 0x00u8, 0x02u8, 0x04u8])?
+    port_bytes.write_u32_le(mut img, 0x2534u64, 0x2540u32)?
+    // HandlerMap4 @ 0x2540: count=1 (0x02), hh=0x10 (1 rel cont), handler=0x1120, rel=0x20 (0x40).
+    img[0x2540u64] = 0x02u8
+    img[0x2541u64] = 0x10u8
+    port_bytes.write_u32_le(mut img, 0x2542u64, 0x1120u32)?
+    img[0x2546u64] = 0x40u8
+
+    // .pdata @ 0x4000 (2 entries).
+    port_bytes.write_u32_le(mut img, 0x4000u64, 0x1040u32)?
+    port_bytes.write_u32_le(mut img, 0x4004u64, 0x1080u32)?
+    port_bytes.write_u32_le(mut img, 0x4008u64, 0x2000u32)?
+    port_bytes.write_u32_le(mut img, 0x400Cu64, 0x10B0u32)?
+    port_bytes.write_u32_le(mut img, 0x4010u64, 0x10F0u32)?
+    port_bytes.write_u32_le(mut img, 0x4014u64, 0x2040u32)?
+    let pd = opt + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8u64
+    port_bytes.write_u32_le(mut img, pd, 0x4000u32)?
+    port_bytes.write_u32_le(mut img, pd + 4u64, 24u32)?
+
+    // LoadConfig @ 0x2100 with GuardEHContinuationTable @ 0x2300 -> [0x11A0].
+    let lc = opt + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG * 8u64
+    port_bytes.write_u32_le(mut img, lc, 0x2100u32)?
+    port_bytes.write_u32_le(mut img, lc + 4u64, 0x118u32)?
+    port_bytes.write_u32_le(mut img, 0x2100u64, 0x118u32)?
+    port_bytes.write_u32_le(mut img, 0x2190u64, 0x0040_0000u32)?
+    port_bytes.write_u64_le(mut img, 0x2208u64, base + 0x2300u64)?
+    port_bytes.write_u64_le(mut img, 0x2210u64, 1u64)?
+    port_bytes.write_u32_le(mut img, 0x2300u64, 0x11A0u32)?
+
+    let pe = pe_image.Pe.parse_mapped(buf.view_of())?
+    let cbs = discover_static_callbacks(pe, .None)?
+    assert cbs.contains(CallbackRoot { rva: 0x1010u32, kind: .CrtInit })
+    assert cbs.contains(CallbackRoot { rva: 0x1090u32, kind: .UnwindHandler })
+    assert cbs.contains(CallbackRoot { rva: 0x10A0u32, kind: .UnwindHandler })
+    assert cbs.contains(CallbackRoot { rva: 0x1060u32, kind: .UnwindHandler })
+    assert cbs.contains(CallbackRoot { rva: 0x1100u32, kind: .UnwindHandler })
+    assert cbs.contains(CallbackRoot { rva: 0x1110u32, kind: .UnwindHandler })
+    assert cbs.contains(CallbackRoot { rva: 0x1120u32, kind: .UnwindHandler })
+    assert cbs.contains(CallbackRoot { rva: 0x10D0u32, kind: .UnwindHandler })
+    assert cbs.contains(CallbackRoot { rva: 0x11A0u32, kind: .EhContinuation })
+    assert !cbs.contains(CallbackRoot { rva: 0x1020u32, kind: .CrtInit })
+
+    let opts = PrewarmOptions.default()
+    opts.profile_roots = [0x1180u32, 0x2000u32]
+    let no_extra: [u64; 0] = []
+    let res = prewarm_pe("cb.dll", pe, .None, no_extra, opts)?
+    assert res.stats.roots_crt == 1u64
+    assert res.stats.roots_unwind == 8u64
+    assert res.stats.roots_gap_thunk == 1u64
+    assert res.stats.roots_profile == 1u64
+    assert has_block(res.image, base + 0x1010u64).is_some()
+    assert has_block(res.image, base + 0x1060u64).is_some()
+    assert has_block(res.image, base + 0x1090u64).is_some()
+    assert has_block(res.image, base + 0x10A0u64).is_some()
+    assert has_block(res.image, base + 0x10D0u64).is_some()
+    assert has_block(res.image, base + 0x1100u64).is_some()
+    assert has_block(res.image, base + 0x1110u64).is_some()
+    assert has_block(res.image, base + 0x1120u64).is_some()
+    assert has_block(res.image, base + 0x1144u64).is_some()
+    assert has_block(res.image, base + 0x1160u64).is_some()
+    assert has_block(res.image, base + 0x1180u64).is_some()
+    assert has_block(res.image, base + 0x11A0u64).is_some()
+    assert has_block(res.image, base + 0x1020u64).is_none()
+}
+
+test "parallel prewarm is byte identical across threads 1 and 4 and packs 12 KiB chunks" {
+    assert default_prewarm_threads() == 1u32
+    assert clamp_prewarm_threads(0u32) == 1u32
+    assert clamp_prewarm_threads(4u32) == 4u32
+    assert clamp_prewarm_threads(999u32) == 64u32
+    assert HOT_CHUNK_MAX_BYTES == 12u64 * 1024u64
+
+    let base: u64 = 0x1_8000_0000u64
+    let n_roots: u64 = 640u64 // >= PARALLEL_MIN_BLOCKS (512), 3 deterministic batches (256, 256, 128)
+    let code: Vec<u8> = Vec.filled(n_roots * 16u64, 0x90u8)
+    let roots: Vec<u64> = Vec.with_capacity(n_roots)
+    for i in 0u64..n_roots {
+        let off = i * 16u64
+        roots.push(base + off)
+        if i % 37u64 == 0u64 {
+            // `cpuid` bailout
+            code[off] = 0x0Fu8
+            code[off + 1u64] = 0xA2u8
+        } else if i % 53u64 == 0u64 {
+            // invalid 64-bit opcode
+            code[off] = 0x06u8
+        } else if i % 11u64 == 0u64 && i + 2u64 < n_roots {
+            // `jmp +32` to block `i + 2`
+            code[off] = 0xEBu8
+            code[off + 1u64] = 30u8
+        } else {
+            code[off] = 0xB8u8
+            code[off + 1u64] = (i & 0xFFu64).to_u8()
+            code[off + 2u64] = ((i >> 8u64) & 0xFFu64).to_u8()
+            code[off + 3u64] = 0u8
+            code[off + 4u64] = 0u8
+            code[off + 5u64] = 0xC3u8
+        }
+    }
+
+    let o1 = PrewarmOptions.default()
+    o1.threads = 1u32
+    let o4 = PrewarmOptions.default()
+    o4.threads = 4u32
+    let o8 = PrewarmOptions.default()
+    o8.threads = 8u32
+
+    let seq1 = prewarm_code("par_mod", code.view_of(), base, roots.view_of(), o1)?
+    let seq4 = prewarm_code("par_mod", code.view_of(), base, roots.view_of(), o4)?
+    assert seq1.stats == seq4.stats
+    assert_bytes_eq(seq1.bytes.view_of(), seq4.bytes.view_of())
+
+    provide { std.tasks.PoolTasks } {
+        let dt = default_parallel_threads()
+        assert dt >= 1u32 && dt <= 64u32
+        let par1 = prewarm_code_parallel("par_mod", code.view_of(), base, roots.view_of(), o1)?
+        let par4 = prewarm_code_parallel("par_mod", code.view_of(), base, roots.view_of(), o4)?
+        let par8 = prewarm_code_parallel("par_mod", code.view_of(), base, roots.view_of(), o8)?
+        assert par1.stats == seq1.stats
+        assert par4.stats == seq1.stats
+        assert par8.stats == seq1.stats
+        assert_bytes_eq(par1.bytes.view_of(), seq1.bytes.view_of())
+        assert_bytes_eq(par4.bytes.view_of(), seq1.bytes.view_of())
+        assert_bytes_eq(par8.bytes.view_of(), seq1.bytes.view_of())
+
+        // Mid-wave truncation at 540 blocks (still >= 512) remains deterministic across 1 vs 4 threads.
+        let c1 = PrewarmOptions.default()
+        c1.threads = 1u32
+        c1.max_blocks = 540u64
+        let c4 = PrewarmOptions.default()
+        c4.threads = 4u32
+        c4.max_blocks = 540u64
+        let cp1 = prewarm_code_parallel("par_mod", code.view_of(), base, roots.view_of(), c1)?
+        let cp4 = prewarm_code_parallel("par_mod", code.view_of(), base, roots.view_of(), c4)?
+        assert cp1.stats.truncated_by_limit
+        assert cp1.stats == cp4.stats
+        assert_bytes_eq(cp1.bytes.view_of(), cp4.bytes.view_of())
+
+        // Parallel PE32+ prewarm with 560 `.pdata` functions: `threads = 1` vs `threads = 4`.
+        let rx = pe_image.consts.IMAGE_SCN_CNT_CODE
+            | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+            | pe_image.consts.IMAGE_SCN_MEM_READ
+        let ro = pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ
+        let psecs: [(str, u32, u32, u32, u32, u32); 2] = [
+            (".text", 0x1000u32, 0x3000u32, 0x1000u32, 0x3000u32, rx),
+            (".pdata", 0x4000u32, 0x2000u32, 0x4000u32, 0x2000u32, ro),
+        ]
+        let pbuf = build_custom_pe(base, 0x6000u32, 0x6000u64, psecs)?
+        let pimg = pbuf.slice_mut(0u64, pbuf.len())
+        for i in 0u64..560u64 {
+            let rva = 0x1000u32 + (i * 16u64).to_u32()
+            write_ret_case(mut pimg, rva.to_u64(), (i & 0xFFu64).to_u8())?
+            let po = 0x4000u64 + i * 12u64
+            port_bytes.write_u32_le(mut pimg, po, rva)?
+            port_bytes.write_u32_le(mut pimg, po + 4u64, rva + 6u32)?
+        }
+        let pd = 0x98u64 + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8u64
+        port_bytes.write_u32_le(mut pimg, pd, 0x4000u32)?
+        port_bytes.write_u32_le(mut pimg, pd + 4u64, 560u32 * 12u32)?
+        let no_extra: [u64; 0] = []
+        let pe1 = prewarm_pe_bytes_parallel("big.dll", pbuf.view_of(), .Mapped, .None, no_extra, o1)?
+        let pe4 = prewarm_pe_bytes_parallel("big.dll", pbuf.view_of(), .Mapped, .None, no_extra, o4)?
+        assert pe1.stats.blocks_compiled == 560u64
+        assert pe1.stats == pe4.stats
+        assert_bytes_eq(pe1.bytes.view_of(), pe4.bytes.view_of())
+    }
+
+    // 12 KiB hot-code chunk assembly: 5 blocks of 1024 words (4 KiB each) -> [3 blocks (12 KiB), 2 blocks (8 KiB)],
+    // and verify `pack_image` drops `aot_words` and `links` immediately after packing.
+    let compiled: Vec<x86_jit.CompiledBlock> = []
+    for i in 0u64..5u64 {
+        let ws: Vec<u32> = Vec.filled(1024u64, aot_format.ARM64_NOP)
+        ws[1023u64] = 0xD65F_03C0u32
+        compiled.push(make_sched_block(base + i * 0x100u64, ws, []))
+    }
+    let st = PrewarmStats {}
+    let packed = pack_image(mut compiled, standard_stub_offs(), mut st, false)?
+    let stub_sz = aot_format.AOT_STUBS_BYTES.to_u32()
+    assert packed.blocks.len() == 5u64
+    assert packed.blocks[0u64].cold_off == stub_sz + 12u32 * 1024u32
+    assert packed.blocks[2u64].cold_off == stub_sz + 12u32 * 1024u32
+    assert packed.blocks[3u64].cold_off == stub_sz + 20u32 * 1024u32
+    assert packed.blocks[4u64].cold_off == stub_sz + 20u32 * 1024u32
+    for i in 0u64..5u64 {
+        assert compiled[i].aot_words.is_empty()
+        assert compiled[i].links.is_empty()
+    }
+    // Single oversized block (4096 words = 16 KiB > 12 KiB) still packs without stalling.
+    let huge_ws: Vec<u32> = Vec.filled(4096u64, aot_format.ARM64_NOP)
+    let huge: Vec<x86_jit.CompiledBlock> = [make_sched_block(base, huge_ws, [])]
+    let hst = PrewarmStats {}
+    let hpacked = pack_image(mut huge, standard_stub_offs(), mut hst, false)?
+    assert hpacked.blocks.len() == 1u64
+    assert hpacked.blocks[0u64].words == 4096u32
+    assert huge[0u64].aot_words.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 8. Phase 2E: profile TSV, 2-strike flock session guard, LRU sweep,
+//    FLAG_VERIFY_PENDING sampling/clearing, peek_path, preferred_base_from_cache
+// ---------------------------------------------------------------------------
+
+test "profile tsv round trip merge saturation staleness and lock witness" {
+    provide { std.sys.MemFs } {
+        let p = ProfileData.new()
+        p.record(0x1020u32, 5u64)
+        p.record(0x1000u32, 50u64)
+        p.record(0x1010u32, 5u64)
+        assert p.sorted_rvas() == [0x1000u32, 0x1010u32, 0x1020u32]
+
+        let hash: [u64; 2] = [0x0123_4567_89AB_CDEFu64, 0u64]
+        let tsv_path = profile_path_for("/aot", "game.dll", hash)?
+        assert tsv_path == "/aot/profile/game.dll-0123456789abcdef.tsv"
+        assert (try load_profile_tsv(tsv_path)) is .Err(.NotFound { .. })
+        assert try_load_profile_tsv(tsv_path)?.is_empty()
+
+        save_profile_tsv_atomic(tsv_path, p)?
+        let text = std.sys.Fs.read_text(tsv_path)?
+        assert text == "0x1000\t50\n0x1010\t5\n0x1020\t5\n"
+        let loaded = load_profile_tsv(tsv_path)?
+        assert loaded.len() == 3u64
+        assert loaded.get(0x1000u32) == 50u64
+        assert loaded.get(0x1010u32) == 5u64
+        assert loaded.get(0x1020u32) == 5u64
+
+        // Malformed lines, comments, uppercase 0X prefix, and duplicate RVAs.
+        std.sys.Fs.write_atomic(tsv_path, b"# comment\n\n0X1000\t2\nbadline\n1000\t3\nzzzz\t1\n0x2000\tnotnum\n")?
+        let parsed = load_profile_tsv(tsv_path)?
+        assert parsed.len() == 1u64 && parsed.get(0x1000u32) == 5u64
+
+        // Symlink rejected.
+        std.sys.Fs.symlink(tsv_path, "/aot/profile/sym.tsv")?
+        assert (try load_profile_tsv("/aot/profile/sym.tsv")) is .Err(.SymlinkRejected { .. })
+        assert (try save_profile_tsv_atomic("/aot/profile/sym.tsv", p)) is .Err(.SymlinkRejected { .. })
+    }
+
+    // Merge & `1 << 32` saturation halving (rounding up so `1` stays `1`, `3` -> `2`).
+    let dst = ProfileData.new()
+    dst.record(0x1000u32, (1u64 << 32) - 1u64)
+    dst.record(0x1010u32, 1u64)
+    dst.record(0x1020u32, 3u64)
+    let small = ProfileData.new()
+    small.record(0x1030u32, 10u64)
+    assert !merge_profile(mut dst, small)
+    assert dst.get(0x1000u32) == (1u64 << 32) - 1u64
+
+    let bump = ProfileData.new()
+    bump.record(0x1000u32, 1u64)
+    assert merge_profile(mut dst, bump)
+    assert dst.get(0x1000u32) == (1u64 << 31)
+    assert dst.get(0x1010u32) == 1u64
+    assert dst.get(0x1020u32) == 2u64
+    assert dst.get(0x1030u32) == 5u64
+
+    // `stale_rebuild_needed`: strictly `> 10%` or `> 2000` misses.
+    assert !stale_rebuild_needed(ProfileData.new(), [])
+    let p10 = ProfileData.new()
+    for i in 0u32..10u32 { p10.record(0x1000u32 + i, 1u64) }
+    let c9: Vec<u32> = []
+    for i in 0u32..9u32 { c9.push(0x1000u32 + i) }
+    assert !stale_rebuild_needed(p10, c9.view_of()) // 1/10 = 10%, not > 10%
+    assert stale_rebuild_needed(p10, c9.view_of()[0u64..8u64]) // 2/10 = 20% > 10%
+    // Unsorted compiled list.
+    let c9_rev: Vec<u32> = [0x1008u32, 0x1007u32, 0x1006u32, 0x1005u32, 0x1004u32, 0x1003u32, 0x1002u32, 0x1001u32, 0x1000u32]
+    assert !stale_rebuild_needed(p10, c9_rev.view_of())
+
+    let pbig = ProfileData.new()
+    let cbig: Vec<u32> = Vec.with_capacity(28_000u64)
+    for i in 0u32..30_000u32 {
+        pbig.record(0x1000u32 + i, 1u64)
+        if i >= 2000u32 {
+            cbig.push(0x1000u32 + i)
+        }
+    }
+    assert !stale_rebuild_needed(pbig, cbig.view_of()) // 2000/30000 = 6.67% and not > 2000
+    assert stale_rebuild_needed(pbig, cbig.view_of()[1u64..28_000u64]) // 2001 > 2000
+
+    // Lock-ordering witness.
+    assert (try MappedLockWitness.assert_held(false)) is .Err(.InvalidOptions { .. })
+    let w = MappedLockWitness.assert_held(true)?
+    assert w.rank() == LOCK_RANK_MAPPED
+    let mtx = std.sync.Mutex.new(10u64)
+    let got = lock_profile_after_mapped(w, mtx) { mut v =>
+        v += 5u64
+        v
+    }
+    assert got == 15u64
+    assert std.sync.Mutex.into_inner(move mtx) == 15u64
+}
+
+test "session crash loop guard enforces 2 strike lockout recovery and posix flock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, port_guest_mem.GuestMemSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_sess_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cache")
+
+        // Clean end on missing dir is a no-op.
+        session_end_clean(dir)?
+        assert session_strikes(dir)? == 0u32
+
+        // 2 consecutive crashes -> 3rd launch disables AOT and resets counter -> 4th recovers.
+        assert session_begin(dir)? == .Ok
+        assert session_strikes(dir)? == 1u32
+        assert session_begin(dir)? == .Ok
+        assert session_strikes(dir)? == 2u32
+        assert session_begin(dir)? == .DisabledAfterStrikes { strikes: 2u32 }
+        assert session_strikes(dir)? == 0u32
+        assert session_begin(dir)? == .Ok
+        session_end_clean(dir)?
+        assert session_strikes(dir)? == 0u32
+
+        // Clean exit after 1 prior crash resets strikes so next launch stays enabled.
+        assert session_begin(dir)? == .Ok
+        assert session_begin(dir)? == .Ok
+        session_end_clean(dir)?
+        assert session_begin(dir)? == .Ok
+        session_end_clean(dir)?
+
+        // Corrupt strikes file recovers cleanly.
+        let sp = std.path.join(dir, SESSION_STRIKES_FILE)
+        std.sys.Fs.write_atomic(sp, b"not-a-number\n")?
+        assert session_strikes(dir)? == 0u32
+        assert session_begin(dir)? == .Ok
+        assert session_strikes(dir)? == 1u32
+        session_end_clean(dir)?
+
+        // Verify real POSIX `file_flock` exclusion on `session.lock`: holding `FLOCK_EX` on a
+        // separate fd blocks `session_begin` until we release `FLOCK_UN`.
+        let lp = std.path.join(dir, SESSION_LOCK_FILE)
+        let hold_fd = std.sys.Fs.open(lp, .ReadWriteCreateNoFollow)?
+        let hold_raw = hold_fd.borrow().raw_fd()
+        let lock_err = try port_guest_mem.file_flock(hold_raw, port_guest_mem.FLOCK_EX)
+        if lock_err is .Err(me) {
+            std.sys.Fs.close_quiet(move hold_fd)
+            fail AotCacheError.Mem(me)
+        }
+        let started = std.sync.Atomic.new(0u64)
+        let finished = std.sync.Atomic.new(0u64)
+        let waiter_status = SessionStatus.DisabledAfterStrikes { strikes: 99u32 }
+        let unlock_ok = false
+        let blocked_while_held = false
+        scope {
+            let t = fork {
+                started.store(1u64, .Release)
+                let st = (try session_begin(dir)).ok() ?? SessionStatus.DisabledAfterStrikes { strikes: 77u32 }
+                finished.store(1u64, .Release)
+                st
+            }
+            let wf = std.sync.WaitFlag.new()
+            while started.load(.Acquire) == 0u64 {
+                let _ = wf.wait_timeout(1_000_000u64)
+            }
+            let _ = wf.wait_timeout(20_000_000u64)
+            blocked_while_held = finished.load(.Acquire) == 0u64
+            unlock_ok = (try port_guest_mem.file_flock(hold_raw, port_guest_mem.FLOCK_UN)).is_ok()
+            std.sys.Fs.close_quiet(move hold_fd)
+            std.sync.WaitFlag.close(move wf)
+            waiter_status = std.tasks.Task.join_ok(move t)
+        }
+        assert blocked_while_held
+        assert unlock_ok
+        assert waiter_status == .Ok
+        session_end_clean(dir)?
+
+        // Symlinked strikes file rejected.
+        let outside = std.path.join(tmp.path(), "outside.txt")
+        std.sys.Fs.write_atomic(outside, b"0\n")?
+        std.sys.Fs.remove(sp)?
+        std.sys.Fs.symlink(outside, sp)?
+        assert (try session_begin(dir)) is .Err(.SymlinkRejected { .. })
+    }
+
+    // Also verify `MemFs` virtual-fd fallback (`native_fd().is_none()` -> `std.sys.Fs.lock`).
+    provide { std.sys.MemFs, port_guest_mem.GuestMemSys } {
+        assert session_begin("/mcache")? == .Ok
+        assert session_begin("/mcache")? == .Ok
+        assert session_begin("/mcache")? == .DisabledAfterStrikes { strikes: 2u32 }
+        assert session_begin("/mcache")? == .Ok
+        session_end_clean("/mcache")?
+        assert session_strikes("/mcache")? == 0u32
+    }
+}
+
+test "lru sweep evicts expired and oldest aot files while preserving active temp files" {
+    provide { std.sys.MemFs } {
+        let dir = "/aot"
+        let pdir = "/aot/profile"
+        std.sys.Fs.make_dir_all(pdir)?
+        let sec_ns: i64 = 1_000_000_000i64
+        let now_s: i64 = 1_700_000_000i64
+        let now_ns = now_s * sec_ns
+        let day: i64 = 86_400i64
+
+        let expired = "/aot/expired.aot"
+        let old = "/aot/old.aot"
+        let mid = "/aot/mid.aot"
+        let fresh = "/aot/fresh.aot"
+        let active_tmp = "/aot/in-flight.aot.tmp-12345-0"
+        let orphan_tmp = "/aot/dead.aot.tmp-999-0"
+        let keep_misc = "/aot/session.strikes"
+        let old_tsv = "/aot/profile/old.tsv"
+        let new_tsv = "/aot/profile/new.tsv"
+
+        std.sys.Fs.write_atomic(expired, Vec.filled(100u64, 1u8).view_of())?
+        std.sys.Fs.write_atomic(old, Vec.filled(500u64, 2u8).view_of())?
+        std.sys.Fs.write_atomic(mid, Vec.filled(500u64, 3u8).view_of())?
+        std.sys.Fs.write_atomic(fresh, Vec.filled(500u64, 4u8).view_of())?
+        std.sys.Fs.write_atomic(active_tmp, Vec.filled(4000u64, 5u8).view_of())?
+        std.sys.Fs.write_atomic(orphan_tmp, Vec.filled(200u64, 6u8).view_of())?
+        std.sys.Fs.write_atomic(keep_misc, b"0\n")?
+        std.sys.Fs.write_atomic(old_tsv, Vec.filled(100u64, 7u8).view_of())?
+        std.sys.Fs.write_atomic(new_tsv, Vec.filled(100u64, 8u8).view_of())?
+        std.sys.Fs.symlink(fresh, "/aot/link.aot")?
+
+        let omit = std.sys.FileTime.Omit
+        std.sys.Fs.set_times_nofollow(expired, omit, .At { value: std.time.Timestamp { ns: (now_s - 31i64 * day) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(old, omit, .At { value: std.time.Timestamp { ns: (now_s - 10i64 * day) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(mid, omit, .At { value: std.time.Timestamp { ns: (now_s - 5i64 * day) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(fresh, omit, .At { value: std.time.Timestamp { ns: (now_s - 1i64 * day) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(active_tmp, omit, .At { value: std.time.Timestamp { ns: (now_s - 30i64) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(orphan_tmp, omit, .At { value: std.time.Timestamp { ns: (now_s - 7200i64) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(keep_misc, omit, .At { value: std.time.Timestamp { ns: (now_s - 60i64 * day) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(old_tsv, omit, .At { value: std.time.Timestamp { ns: (now_s - 31i64 * day) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(new_tsv, omit, .At { value: std.time.Timestamp { ns: (now_s - 1i64 * day) * sec_ns } })?
+
+        // Cap at 1100 B (fits `mid` 500 + `fresh` 500 + `new_tsv` 100 = 1100; evicts `old` 500).
+        let rep = sweep_cache_dir_at(dir, now_ns, 1100u64, DEFAULT_LRU_MAX_AGE_SECS, DEFAULT_TMP_ORPHAN_AGE_SECS)?
+        assert rep.removed_orphan_temps == 1u64
+        assert rep.preserved_active_temps == 1u64
+        assert rep.removed_files == 4u64 // expired, old_tsv, old, orphan_tmp
+        assert rep.removed_bytes == 900u64
+        assert rep.kept_files == 3u64
+        assert rep.kept_bytes == 1100u64
+        assert !std.sys.Fs.exists(expired)?
+        assert !std.sys.Fs.exists(old_tsv)?
+        assert !std.sys.Fs.exists(old)?
+        assert !std.sys.Fs.exists(orphan_tmp)?
+        assert std.sys.Fs.exists(mid)?
+        assert std.sys.Fs.exists(fresh)?
+        assert std.sys.Fs.exists(new_tsv)?
+        assert std.sys.Fs.exists(active_tmp)?
+        assert std.sys.Fs.exists(keep_misc)?
+        assert std.sys.Fs.exists("/aot/link.aot")?
+
+        // Even with `max_bytes = 0`, the fresh `.tmp-` file MUST remain untouched.
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.TestControl.advance(std.time.seconds(now_s))
+            let rep2 = sweep_cache_dir(dir, 0u64, DEFAULT_LRU_MAX_AGE_SECS)?
+            assert rep2.preserved_active_temps == 1u64
+            assert rep2.kept_files == 0u64
+            assert std.sys.Fs.exists(active_tmp)?
+        }
+
+        // Missing dir -> empty report; symlinked dir -> `SymlinkRejected`.
+        let empty_rep = sweep_cache_dir_at("/missing-aot", now_ns, DEFAULT_LRU_MAX_BYTES, DEFAULT_LRU_MAX_AGE_SECS, 3600u64)?
+        assert empty_rep.removed_files == 0u64 && empty_rep.kept_files == 0u64
+        std.sys.Fs.symlink(dir, "/aot-sym")?
+        assert (try sweep_cache_dir_at("/aot-sym", now_ns, DEFAULT_LRU_MAX_BYTES, DEFAULT_LRU_MAX_AGE_SECS, 3600u64))
+            is .Err(.SymlinkRejected { .. })
+    }
+}
+
+test "verify pending sampling clear_verify_pending_in_place peek_path and preferred_base_from_cache" {
+    // 1. Sampling: 100% below 50_000, ~2% deterministic above, seed-sensitive.
+    for i in 0u64..128u64 {
+        assert should_sample_verify(0u64, i, 1u64)
+        assert should_sample_verify(49_999u64, i * 17u64, 42u64)
+    }
+    let picked: u64 = 0u64
+    let diffs: u64 = 0u64
+    for i in 0u64..100_000u64 {
+        let a = should_sample_verify(100_000u64, i, 0x1234_5678u64)
+        let a2 = should_sample_verify(100_000u64, i, 0x1234_5678u64)
+        let b = should_sample_verify(100_000u64, i, 0x9ABC_DEF0u64)
+        assert a == a2
+        if a { picked += 1u64 }
+        if a != b { diffs += 1u64 }
+    }
+    assert picked >= 1_500u64 && picked <= 2_500u64
+    assert diffs > 0u64
+
+    // 2. Streaming `clear_verify_pending_in_place` (> 256 KiB, non-8-byte-aligned body) + `peek_path`.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_vp_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cache")
+        let store = AotStore.new(dir)?
+        let base: u64 = 0x1_8000_0000u64
+        let key = module_key_for_code(b"\xC3", base, runner_aot_jit_opts(), 5u64)
+        let big = build_synthetic_image(base, false)
+        while big.code.len() < 70_000u64 {
+            big.code.push(aot_format.ARM64_NOP)
+        }
+        big.code[65_535u64] = 0x1234_5678u32
+        big.code[65_536u64] = 0x9ABC_DEF0u32
+        big.code_words_len = big.code.len()
+        let raw_pending = aot_format.encode("abc", key, big, aot_format.FLAG_VERIFY_PENDING | 0x4u32)?
+        let p = store.save_raw("abc", key, raw_pending.view_of())?
+
+        let pk_before = store.peek_path(p)?
+        assert pk_before.flags == (aot_format.FLAG_VERIFY_PENDING | 0x4u32)
+        assert pk_before.name == "abc"
+        assert pk_before.key == key
+
+        assert clear_verify_pending_in_place(p, DEFAULT_MAX_AOT_BYTES)?
+        assert !clear_verify_pending_in_place(p, DEFAULT_MAX_AOT_BYTES)?
+
+        let pk_after = store.peek_path(p)?
+        assert pk_after.flags == 0x4u32
+        let dec = aot_format.decode(std.sys.Fs.read(p)?.view_of())?
+        assert dec.flags == 0x4u32
+        assert dec.image.code[65_535u64] == 0x1234_5678u32
+        assert dec.image.code[65_536u64] == 0x9ABC_DEF0u32
+
+        // No stray `.tmp-` files remain.
+        for ent in std.sys.Fs.list(dir)? {
+            assert !ent.name.contains(".tmp-")
+        }
+
+        // Corrupt pending file fails `BadChecksum`, leaves original untouched, zero stray temps.
+        let corrupt_p = std.path.join(dir, "corrupt.aot")
+        let corrupt = raw_pending.clone()
+        corrupt[corrupt.len() - 16u64] = corrupt[corrupt.len() - 16u64] ^ 0xFFu8
+        std.sys.Fs.write_atomic(corrupt_p, corrupt.view_of())?
+        assert (try clear_verify_pending_in_place(corrupt_p, DEFAULT_MAX_AOT_BYTES))
+            is .Err(.Format(.BadChecksum))
+        assert_bytes_eq(std.sys.Fs.read(corrupt_p)?.view_of(), corrupt.view_of())
+        for ent in std.sys.Fs.list(dir)? {
+            assert !ent.name.contains(".tmp-")
+        }
+
+        // `peek_path` and `clear_verify_pending_in_place` reject symlinks, dirs, and traversal.
+        let sym = std.path.join(dir, "sym.aot")
+        std.sys.Fs.symlink(p, sym)?
+        assert (try store.peek_path(sym)) is .Err(.SymlinkRejected { .. })
+        assert (try clear_verify_pending_in_place(sym, DEFAULT_MAX_AOT_BYTES)) is .Err(.SymlinkRejected { .. })
+        assert (try store.peek_path(dir)) is .Err(.NotRegularFile { .. })
+        assert (try store.peek_path("/tmp/../escape.aot")) is .Err(.PathTraversal { .. })
+    }
+
+    // 3. `preferred_base_from_cache` checks `image_hash` AND `knobs` in addition to name/size/codegen.
+    provide { std.sys.MemFs } {
+        let store = AotStore.new("/pref")?
+        let h_a: [u64; 2] = [0xAAA1u64, 0xAAA2u64]
+        let h_b: [u64; 2] = [0xBBB1u64, 0xBBB2u64]
+        let k1 = aot_format.AotKey.new(h_a, 0x1_4000_0000u64, 0x10_0000u64, 0x777u64, 0x8000u64)
+        let k2 = aot_format.AotKey.new(h_a, 0x1_8000_0000u64, 0x10_0000u64, 0x777u64, 0x8000u64)
+        let k_zero = aot_format.AotKey.new(h_b, 0u64, 0x10_0000u64, 0x777u64, 0x8000u64)
+        let empty = aot_format.Image.new()
+        empty.stubs = standard_stub_offs()
+        let p1 = store.save("game.exe", k1, empty, 0u32)?
+        let p2 = store.save("game.exe", k2, empty, 0u32)?
+        let _ = store.save("game.exe", k_zero, empty, 0u32)?
+        std.sys.Fs.set_times_nofollow(p1, .Omit, .At { value: std.time.Timestamp { ns: 1_000i64 } })?
+        std.sys.Fs.set_times_nofollow(p2, .Omit, .At { value: std.time.Timestamp { ns: 2_000i64 } })?
+
+        // Picks newer matching entry (`k2`).
+        assert preferred_base_from_cache(store, "game.exe", 0x10_0000u64, h_a, 0x8000u64, 0x777u64)
+            == .Some(0x1_8000_0000u64)
+        // Flipping `p1` newer picks `k1`.
+        std.sys.Fs.set_times_nofollow(p1, .Omit, .At { value: std.time.Timestamp { ns: 3_000i64 } })?
+        assert preferred_base_from_cache(store, "game.exe", 0x10_0000u64, h_a, 0x8000u64, 0x777u64)
+            == .Some(0x1_4000_0000u64)
+        // Mismatched `image_hash`, `knobs`, `codegen_hash`, `image_size`, or `name` -> `.None`.
+        assert preferred_base_from_cache(store, "game.exe", 0x10_0000u64, [0xAAA1u64, 0xAAA3u64], 0x8000u64, 0x777u64).is_none()
+        assert preferred_base_from_cache(store, "game.exe", 0x10_0000u64, h_a, 0x8001u64, 0x777u64).is_none()
+        assert preferred_base_from_cache(store, "game.exe", 0x10_0000u64, h_a, 0x8000u64, 0x778u64).is_none()
+        assert preferred_base_from_cache(store, "game.exe", 0x20_0000u64, h_a, 0x8000u64, 0x777u64).is_none()
+        assert preferred_base_from_cache(store, "other.exe", 0x10_0000u64, h_a, 0x8000u64, 0x777u64).is_none()
+        // Zero `image_base` is ignored.
+        assert preferred_base_from_cache(store, "game.exe", 0x10_0000u64, h_b, 0x8000u64, 0x777u64).is_none()
+        // Symlinked store dir or missing dir returns `.None`.
+        assert preferred_base_from_cache(AotStore.new("/nope")?, "game.exe", 0x10_0000u64, h_a, 0x8000u64, 0x777u64).is_none()
+        std.sys.Fs.symlink("/pref", "/pref-link")?
+        assert preferred_base_from_cache(AotStore.new("/pref-link")?, "game.exe", 0x10_0000u64, h_a, 0x8000u64, 0x777u64).is_none()
+    }
+}

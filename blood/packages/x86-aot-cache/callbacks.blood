@@ -1,0 +1,598 @@
+/// Static PE32+ callback and exception-handler root discovery for offline AOT prewarming.
+///
+/// Inspects mapped or file-layout PE32+ bytes without executing guest code:
+/// - `.CRT*` initializer/terminator pointer arrays (`.CRT$XIA..XIZ`, `.CRT$XCA..XCZ`,
+///   `.CRT$XPA..XPZ`, `.CRT$XTA..XTZ`, `.CRT$XLB`, etc.; 8-byte aligned pointers landing
+///   in executable sections).
+/// - `.pdata` `UNWIND_INFO` exception/unwind handlers (`UNW_FLAG_EHANDLER` /
+///   `UNW_FLAG_UHANDLER`), following `RUNTIME_FUNCTION_INDIRECT` and `UNW_FLAG_CHAININFO`,
+///   plus `C_SCOPE_TABLE` filters/finallys/jump targets, MSVC C++ FH3 `FuncInfo`, and
+///   strictly validated MSVC C++ FH4 `FuncInfo4` unwind/catch handlers & continuations.
+/// - Load Config `GuardEHContinuationTable` (`DataDirectory[10]`, `+0x108` / `+0x110`).
+///
+/// Merged `.CRT$*` tables folded into `.rdata` by the linker are already covered by
+/// `DIR64` base-relocation scanning (`collect_dir64_reloc_roots`), avoiding false-positive
+/// root emission from arbitrary `.rdata` pointer tables (such as rejected jump tables).
+namespace x86_aot_cache
+
+priv const UNW_FLAG_EHANDLER: u8 = 0x01u8
+priv const UNW_FLAG_UHANDLER: u8 = 0x02u8
+priv const GUARD_EH_CONTINUATION_TABLE_PRESENT: u32 = 0x0040_0000u32
+priv const MAX_CALLBACK_SCOPE_ENTRIES: u64 = 256u64
+priv const MAX_CALLBACK_FH_UNWIND: u64 = 512u64
+priv const MAX_CALLBACK_FH_HANDLERS: u64 = 64u64
+priv const MAX_CALLBACK_EH_CONT: u64 = 1_000_000u64
+
+/// Semantic category of a statically discovered PE32+ callback root.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CallbackKind {
+    CrtInit
+    UnwindHandler
+    EhContinuation
+}
+
+/// One module-relative executable callback/handler RVA discovered statically from a PE32+.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CallbackRoot {
+    pub rva: u32
+    pub kind: CallbackKind
+}
+
+priv fn pe_read_u8(pe: pe_image.Pe, rva: u64) -> Option<u8> {
+    if rva > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let .Ok(b) = try pe.bytes_at(rva.to_u32(), 1u64) else { return .None }
+    .Some(b[0u64])
+}
+
+priv fn pe_read_u32(pe: pe_image.Pe, rva: u64) -> Option<u32> {
+    if rva > std.u32.MAX.to_u64() {
+        return .None
+    }
+    match (try pe.u32_at(rva.to_u32())) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn pe_read_i32_at(pe: pe_image.Pe, mut pos: u64) -> Option<i32> {
+    let .Some(v) = pe_read_u32(pe, pos) else { return .None }
+    let .Ok(next) = try port_bytes.checked_add_u64(pos, 4u64) else { return .None }
+    pos = next
+    .Some(v.cast_signed())
+}
+
+/// Decode an MSVC FH4 variable-length compressed unsigned 32-bit integer at `pos`.
+priv fn pe_read_fh4_u(pe: pe_image.Pe, mut pos: u64) -> Option<u32> {
+    let .Some(b0) = pe_read_u8(pe, pos) else { return .None }
+    if (b0 & 1u8) == 0u8 {
+        pos += 1u64
+        return .Some(b0.to_u32() >> 1u32)
+    }
+    if (b0 & 3u8) == 1u8 {
+        let .Some(b1) = pe_read_u8(pe, pos + 1u64) else { return .None }
+        pos += 2u64
+        return .Some((b0.to_u32() | (b1.to_u32() << 8u32)) >> 2u32)
+    }
+    if (b0 & 7u8) == 3u8 {
+        let .Some(b1) = pe_read_u8(pe, pos + 1u64) else { return .None }
+        let .Some(b2) = pe_read_u8(pe, pos + 2u64) else { return .None }
+        pos += 3u64
+        return .Some((b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32)) >> 3u32)
+    }
+    if (b0 & 15u8) == 7u8 {
+        let .Some(v) = pe_read_u32(pe, pos) else { return .None }
+        pos += 4u64
+        return .Some(v >> 4u32)
+    }
+    let .Some(v) = pe_read_u32(pe, pos + 1u64) else { return .None }
+    pos += 5u64
+    .Some(v)
+}
+
+priv fn pe_img_limit(pe: pe_image.Pe) -> u64 {
+    if pe.layout() == .Mapped {
+        std.num.min(pe.headers.size_of_image.to_u64(), pe.data().len())
+    } else {
+        pe.headers.size_of_image.to_u64()
+    }
+}
+
+priv fn pe_fits_rva(pe: pe_image.Pe, rva: u64, len: u64) -> bool {
+    if rva > std.u32.MAX.to_u64() {
+        return false
+    }
+    let .Ok(end) = try port_bytes.checked_add_u64(rva, len) else { return false }
+    if end > pe_img_limit(pe) {
+        return false
+    }
+    (try pe.bytes_at(rva.to_u32(), len)).is_ok()
+}
+
+/// Strictly validate and parse an MSVC C++ Frame Handler 4 (`FuncInfo4`) table at `fi_rva`.
+/// Returns discovered handler/continuation roots only if every referenced field is well-formed.
+priv fn parse_fh4_func_info(
+    pe: pe_image.Pe,
+    rf_begin: u32,
+    fi_rva: u32,
+    spans: [CodeSpan],
+    base_va: u64,
+) -> Vec<CallbackRoot> {
+    let data = pe.data()
+    let img_limit = pe_img_limit(pe)
+    let fi64 = fi_rva.to_u64()
+    // `FuncInfo4` lives in read-only metadata, never inside executable sections or PE headers.
+    if fi_rva < 0x400u32 || !pe_fits_rva(pe, fi64, 5u64) || find_span_idx(spans, fi64).is_some() {
+        return []
+    }
+    let p = fi64
+    let .Some(header) = pe_read_u8(pe, p) else { return [] }
+    p += 1u64
+    // Bit 7 is reserved; require at least unwind map (0x08) or try-block map (0x10).
+    if (header & 0x80u8) != 0u8 || (header & 0x18u8) == 0u8 {
+        return []
+    }
+    if (header & 0x04u8) != 0u8 {
+        let .Some(_) = pe_read_fh4_u(pe, mut p) else { return [] }
+    }
+    let disp_uw: i32 = if (header & 0x08u8) != 0u8 {
+        let .Some(v) = pe_read_i32_at(pe, mut p) else { return [] }
+        v
+    } else {
+        0i32
+    }
+    let disp_try: i32 = if (header & 0x10u8) != 0u8 {
+        let .Some(v) = pe_read_i32_at(pe, mut p) else { return [] }
+        v
+    } else {
+        0i32
+    }
+    let .Some(ip_map_rva) = pe_read_i32_at(pe, mut p) else { return [] }
+    if ip_map_rva < 0i32 {
+        return []
+    }
+    if ip_map_rva != 0i32 && (ip_map_rva < 0x400i32 || ip_map_rva.to_u64() >= img_limit) {
+        return []
+    }
+    if (header & 0x02u8) != 0u8 && ip_map_rva != 0i32 {
+        let sp = ip_map_rva.to_u64()
+        let .Some(num_segs) = pe_read_fh4_u(pe, mut sp) else { return [] }
+        if num_segs == 0u32 || num_segs.to_u64() > MAX_CALLBACK_SCOPE_ENTRIES
+            || !pe_fits_rva(pe, sp, num_segs.to_u64() * 8u64)
+        {
+            return []
+        }
+    }
+
+    let found: Vec<CallbackRoot> = []
+    if disp_uw != 0i32 {
+        if disp_uw < 0x400i32 || disp_uw.to_u64() >= img_limit {
+            return []
+        }
+        let up = disp_uw.to_u64()
+        let .Some(count) = pe_read_fh4_u(pe, mut up) else { return [] }
+        if count.to_u64() > MAX_CALLBACK_FH_UNWIND {
+            return []
+        }
+        for _ in 0u32..count {
+            let .Some(v) = pe_read_fh4_u(pe, mut up) else { return [] }
+            let kind = v & 3u32
+            if kind != 0u32 {
+                let .Some(action) = pe_read_i32_at(pe, mut up) else { return [] }
+                if action != 0i32 {
+                    if action < 0i32 || !is_plausible_code_entry(data, spans, base_va, action.to_u64()) {
+                        return []
+                    }
+                    found.push(CallbackRoot { rva: action.cast_unsigned(), kind: .UnwindHandler })
+                }
+            }
+            if kind == 1u32 || kind == 2u32 {
+                let .Some(_) = pe_read_fh4_u(pe, mut up) else { return [] }
+            }
+        }
+    }
+
+    if disp_try != 0i32 {
+        if disp_try < 0x400i32 || disp_try.to_u64() >= img_limit {
+            return []
+        }
+        let tp = disp_try.to_u64()
+        let .Some(tcount) = pe_read_fh4_u(pe, mut tp) else { return [] }
+        if tcount == 0u32 || tcount.to_u64() > MAX_CALLBACK_SCOPE_ENTRIES {
+            return []
+        }
+        for _ in 0u32..tcount {
+            let .Some(try_low) = pe_read_fh4_u(pe, mut tp) else { return [] }
+            let .Some(try_high) = pe_read_fh4_u(pe, mut tp) else { return [] }
+            let .Some(catch_high) = pe_read_fh4_u(pe, mut tp) else { return [] }
+            let .Some(disp_ha) = pe_read_i32_at(pe, mut tp) else { return [] }
+            if try_low > try_high || try_high > catch_high {
+                return []
+            }
+            if disp_ha < 0x400i32 || disp_ha.to_u64() >= img_limit {
+                return []
+            }
+            let hp = disp_ha.to_u64()
+            let .Some(hcount) = pe_read_fh4_u(pe, mut hp) else { return [] }
+            if hcount == 0u32 || hcount.to_u64() > MAX_CALLBACK_FH_HANDLERS {
+                return []
+            }
+            for _ in 0u32..hcount {
+                let .Some(hh) = pe_read_u8(pe, hp) else { return [] }
+                hp += 1u64
+                if (hh & 0xC0u8) != 0u8 {
+                    return []
+                }
+                if (hh & 0x01u8) != 0u8 {
+                    let .Some(_) = pe_read_fh4_u(pe, mut hp) else { return [] }
+                }
+                if (hh & 0x02u8) != 0u8 {
+                    let .Some(_) = pe_read_i32_at(pe, mut hp) else { return [] }
+                }
+                if (hh & 0x04u8) != 0u8 {
+                    let .Some(_) = pe_read_fh4_u(pe, mut hp) else { return [] }
+                }
+                let .Some(handler_disp) = pe_read_i32_at(pe, mut hp) else { return [] }
+                if handler_disp <= 0i32 || !is_plausible_code_entry(data, spans, base_va, handler_disp.to_u64()) {
+                    return []
+                }
+                found.push(CallbackRoot { rva: handler_disp.cast_unsigned(), kind: .UnwindHandler })
+                let cont_type = (hh & 0x30u8) >> 4u8
+                let is_rva = (hh & 0x08u8) != 0u8
+                let n_cont: u32 = if cont_type == 1u8 { 1u32 } else if cont_type == 2u8 { 2u32 } else { 0u32 }
+                for _ in 0u32..n_cont {
+                    let cont_rva: u32 = if is_rva {
+                        let .Some(r) = pe_read_i32_at(pe, mut hp) else { return [] }
+                        if r < 0i32 { return [] }
+                        r.cast_unsigned()
+                    } else {
+                        let .Some(rel) = pe_read_fh4_u(pe, mut hp) else { return [] }
+                        let .Ok(sum) = try port_bytes.checked_add_u32(rf_begin, rel) else { return [] }
+                        sum
+                    }
+                    if cont_rva != 0u32 {
+                        if !is_plausible_code_entry(data, spans, base_va, cont_rva.to_u64()) {
+                            return []
+                        }
+                        found.push(CallbackRoot { rva: cont_rva, kind: .EhContinuation })
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Scan `.CRT*` sections for 8-byte aligned pointers landing on plausible executable code.
+priv fn collect_crt_init_roots(
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+    spans: [CodeSpan],
+    base_va: u64,
+    mut seeds: Vec<SeedRoot>,
+) {
+    if spans.is_empty() {
+        return
+    }
+    let data = pe.data()
+    let img_limit = pe_img_limit(pe)
+    let added: u64 = 0u64
+    for i in 0u64..pe.sections.len() {
+        let sec = pe.sections[i]
+        if !sec.name.starts_with(".CRT") {
+            continue
+        }
+        let sec_rva = sec.rva.to_u64()
+        let span_len = if pe.layout() == .File {
+            std.num.min(sec.mem_size(), sec.raw_size).to_u64()
+        } else {
+            sec.mem_size().to_u64()
+        }
+        let sec_end = std.num.min(std.u64.saturating_add(sec_rva, span_len), img_limit)
+        let rva = std.u64.saturating_add(sec_rva, 7u64) & (std.u64.MAX ^ 7u64)
+        while rva + 8u64 <= sec_end && rva <= std.u32.MAX.to_u64() {
+            if pe_avail_at_rva(pe, rva.to_u32()) is .Some((off, avail)) && avail >= 8u64 {
+                let ptr = std.bytes.load_u64_le(data, off)
+                if resolve_pe_va_to_rva(pe, mapped_base, ptr) is .Some(target_rva) {
+                    if target_rva != 0u32 && is_plausible_code_entry(data, spans, base_va, target_rva.to_u64()) {
+                        push_rva_seed(mut seeds, base_va, target_rva, .CrtInit)
+                        added += 1u64
+                        if added >= MAX_EXTRA_ROOTS {
+                            return
+                        }
+                    }
+                }
+            }
+            rva += 8u64
+        }
+    }
+}
+
+/// Collect SEH (`UNW_FLAG_EHANDLER`/`UNW_FLAG_UHANDLER`, `C_SCOPE_TABLE`), MSVC FH3, and
+/// MSVC FH4 handler and continuation RVAs from `.pdata` `RUNTIME_FUNCTION` entries.
+priv fn collect_unwind_handler_roots(
+    pe: pe_image.Pe,
+    rfs: [pe_image.RuntimeFunction],
+    spans: [CodeSpan],
+    base_va: u64,
+    mut seeds: Vec<SeedRoot>,
+) {
+    if spans.is_empty() || rfs.is_empty() {
+        return
+    }
+    let data = pe.data()
+    let img_limit = pe_img_limit(pe)
+    let seen_unwind: Set<u32> = Set.new()
+    let added: u64 = 0u64
+
+    for i in 0u64..rfs.len() {
+        let rf = rfs[i]
+        let rf_begin = rf.begin_rva
+        let rf_end = rf.end_rva
+        let ui = rf.unwind_rva
+        if rf_begin >= rf_end || rf_end.to_u64() > img_limit {
+            continue
+        }
+        let hops: u32 = 0u32
+        while ui != 0u32 && hops < MAX_UNWIND_CHAIN_HOPS {
+            hops += 1u32
+            if (ui & 1u32) != 0u32 {
+                let ind = (ui & (std.u32.MAX ^ 1u32)).to_u64()
+                if !pe_fits_rva(pe, ind, 12u64) {
+                    ui = 0u32
+                    break
+                }
+                let .Some(b2) = pe_read_u32(pe, ind) else { ui = 0u32; break }
+                let .Some(e2) = pe_read_u32(pe, ind + 4u64) else { ui = 0u32; break }
+                let .Some(u2) = pe_read_u32(pe, ind + 8u64) else { ui = 0u32; break }
+                rf_begin = b2
+                rf_end = e2
+                ui = u2
+                continue
+            }
+            let .Ok(uhdr) = try pe.bytes_at(ui, 4u64) else { ui = 0u32; break }
+            let .Some(info) = pe_image.UnwindInfoHeader.parse(uhdr) else { ui = 0u32; break }
+            if (info.flags & UNW_FLAG_CHAININFO) != 0u8 {
+                let padded = (info.count_of_codes.to_u64() + 1u64) & (std.u64.MAX ^ 1u64)
+                let parent = ui.to_u64() + 4u64 + padded * 2u64
+                if !pe_fits_rva(pe, parent, 12u64) {
+                    ui = 0u32
+                    break
+                }
+                let .Some(b2) = pe_read_u32(pe, parent) else { ui = 0u32; break }
+                let .Some(e2) = pe_read_u32(pe, parent + 4u64) else { ui = 0u32; break }
+                let .Some(u2) = pe_read_u32(pe, parent + 8u64) else { ui = 0u32; break }
+                rf_begin = b2
+                rf_end = e2
+                ui = u2
+                continue
+            }
+            break
+        }
+        if ui == 0u32 || (ui & 1u32) != 0u32 || !seen_unwind.insert(ui) {
+            continue
+        }
+        let .Ok(uhdr) = try pe.bytes_at(ui, 4u64) else { continue }
+        let .Some(info) = pe_image.UnwindInfoHeader.parse(uhdr) else { continue }
+        if (info.flags & UNW_FLAG_CHAININFO) != 0u8
+            || (info.flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) == 0u8
+        {
+            continue
+        }
+        let padded = (info.count_of_codes.to_u64() + 1u64) & (std.u64.MAX ^ 1u64)
+        let handler_off = ui.to_u64() + 4u64 + padded * 2u64
+        let .Some(handler_rva) = pe_read_u32(pe, handler_off) else { continue }
+        if handler_rva != 0u32 && is_plausible_code_entry(data, spans, base_va, handler_rva.to_u64()) {
+            push_rva_seed(mut seeds, base_va, handler_rva, .UnwindHandler)
+            added += 1u64
+            if added >= MAX_EXTRA_ROOTS {
+                return
+            }
+        }
+
+        let scope_off = handler_off + 4u64
+        let .Some(scope_word) = pe_read_u32(pe, scope_off) else { continue }
+        let scope_count = scope_word.to_u64()
+        let matched_c_scope = false
+        if scope_count > 0u64 && scope_count <= MAX_CALLBACK_SCOPE_ENTRIES
+            && pe_fits_rva(pe, scope_off + 4u64, scope_count * 16u64)
+        {
+            let all_valid = for si in 0u64..scope_count {
+                let rec = scope_off + 4u64 + si * 16u64
+                let .Some(sb) = pe_read_u32(pe, rec) else { break false }
+                let .Some(se) = pe_read_u32(pe, rec + 4u64) else { break false }
+                if !(sb >= rf_begin && sb < se && se <= rf_end) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_valid {
+                matched_c_scope = true
+                for si in 0u64..scope_count {
+                    let rec = scope_off + 4u64 + si * 16u64
+                    if pe_read_u32(pe, rec + 8u64) is .Some(sh) {
+                        if sh > 1u32 && is_plausible_code_entry(data, spans, base_va, sh.to_u64()) {
+                            push_rva_seed(mut seeds, base_va, sh, .UnwindHandler)
+                            added += 1u64
+                        }
+                    }
+                    if pe_read_u32(pe, rec + 12u64) is .Some(sj) {
+                        if sj != 0u32 && sj >= rf_begin && sj < rf_end
+                            && is_plausible_code_entry(data, spans, base_va, sj.to_u64())
+                        {
+                            push_rva_seed(mut seeds, base_va, sj, .UnwindHandler)
+                            added += 1u64
+                        }
+                    }
+                    if added >= MAX_EXTRA_ROOTS {
+                        return
+                    }
+                }
+            }
+        }
+        if matched_c_scope {
+            continue
+        }
+
+        // MSVC C++ FH3 `FuncInfo` (magic `0x19930520..=0x19930522`).
+        let fi_rva = scope_word
+        if fi_rva >= 0x400u32 && pe_fits_rva(pe, fi_rva.to_u64(), 40u64) {
+            if pe_read_u32(pe, fi_rva.to_u64()) is .Some(raw_magic) {
+                let magic = raw_magic & 0x1FFF_FFFFu32
+                if magic >= 0x1993_0520u32 && magic <= 0x1993_0522u32 {
+                    let fi64 = fi_rva.to_u64()
+                    if pe_read_u32(pe, fi64 + 4u64) is .Some(ms) && pe_read_u32(pe, fi64 + 8u64) is .Some(du) {
+                        let max_state = ms.to_u64()
+                        let disp_uw = du.to_u64()
+                        if max_state > 0u64 && max_state <= MAX_CALLBACK_FH_UNWIND
+                            && disp_uw >= 0x400u64 && pe_fits_rva(pe, disp_uw, max_state * 8u64)
+                        {
+                            for ui2 in 0u64..max_state {
+                                if pe_read_u32(pe, disp_uw + ui2 * 8u64 + 4u64) is .Some(action) {
+                                    if action != 0u32 && is_plausible_code_entry(data, spans, base_va, action.to_u64()) {
+                                        push_rva_seed(mut seeds, base_va, action, .UnwindHandler)
+                                        added += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if pe_read_u32(pe, fi64 + 12u64) is .Some(nt) && pe_read_u32(pe, fi64 + 16u64) is .Some(dt) {
+                        let n_try = nt.to_u64()
+                        let disp_try = dt.to_u64()
+                        if n_try > 0u64 && n_try <= MAX_CALLBACK_SCOPE_ENTRIES
+                            && disp_try >= 0x400u64 && pe_fits_rva(pe, disp_try, n_try * 20u64)
+                        {
+                            for ti in 0u64..n_try {
+                                let rec = disp_try + ti * 20u64
+                                if pe_read_u32(pe, rec + 12u64) is .Some(nc) && pe_read_u32(pe, rec + 16u64) is .Some(dha) {
+                                    let n_catches = nc.to_u64()
+                                    let disp_ha = dha.to_u64()
+                                    if n_catches > 0u64 && n_catches <= MAX_CALLBACK_FH_HANDLERS
+                                        && disp_ha >= 0x400u64 && pe_fits_rva(pe, disp_ha, n_catches * 20u64)
+                                    {
+                                        for ci in 0u64..n_catches {
+                                            if pe_read_u32(pe, disp_ha + ci * 20u64 + 12u64) is .Some(h) {
+                                                if h != 0u32 && is_plausible_code_entry(data, spans, base_va, h.to_u64()) {
+                                                    push_rva_seed(mut seeds, base_va, h, .UnwindHandler)
+                                                    added += 1u64
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if added >= MAX_EXTRA_ROOTS {
+                        return
+                    }
+                    continue
+                }
+            }
+        }
+
+        // MSVC C++ FH4 `FuncInfo4`.
+        let fh4 = parse_fh4_func_info(pe, rf_begin, fi_rva, spans, base_va)
+        for cb in fh4 {
+            push_rva_seed(mut seeds, base_va, cb.rva, .UnwindHandler)
+            added += 1u64
+            if added >= MAX_EXTRA_ROOTS {
+                return
+            }
+        }
+    }
+}
+
+/// Collect Load Config `GuardEHContinuationTable` entries (`DataDirectory[10]`, `+0x108`).
+priv fn collect_eh_continuation_roots(
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+    spans: [CodeSpan],
+    base_va: u64,
+    mut seeds: Vec<SeedRoot>,
+) {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+    if dir.rva == 0u32 {
+        return
+    }
+    let .Ok(lc_size) = try pe.u32_at(dir.rva) else { return }
+    if lc_size < 0x118u32 {
+        return
+    }
+    let .Ok(flags_rva) = try port_bytes.checked_add_u32(dir.rva, 0x90u32) else { return }
+    let .Ok(guard_flags) = try pe.u32_at(flags_rva) else { return }
+    if (guard_flags & GUARD_EH_CONTINUATION_TABLE_PRESENT) == 0u32 {
+        return
+    }
+    let .Ok(tbl_field) = try port_bytes.checked_add_u32(dir.rva, 0x108u32) else { return }
+    let .Ok(cnt_field) = try port_bytes.checked_add_u32(dir.rva, 0x110u32) else { return }
+    let .Ok(tbl_va) = try pe.u64_at(tbl_field) else { return }
+    let .Ok(count) = try pe.u64_at(cnt_field) else { return }
+    if tbl_va == 0u64 || count == 0u64 {
+        return
+    }
+    let .Some(tbl_rva) = resolve_pe_va_to_rva(pe, mapped_base, tbl_va) else { return }
+    let .Some((off, avail)) = pe_avail_at_rva(pe, tbl_rva) else { return }
+    let extra = ((guard_flags >> 28u32) & 0xFu32).to_u64()
+    let stride = 4u64 + extra
+    let n = std.num.min(std.num.min(count, avail / stride), MAX_CALLBACK_EH_CONT)
+    let data = pe.data()
+    for i in 0u64..n {
+        let rva = std.bytes.load_u32_le(data, off + i * stride)
+        if rva != 0u32 && is_plausible_code_entry(data, spans, base_va, rva.to_u64()) {
+            push_rva_seed(mut seeds, base_va, rva, .UnwindHandler)
+        }
+    }
+}
+
+/// Discover sorted, deduplicated static callback and EH handler roots from `pe` without
+/// executing guest code (`.CRT*` initializers, SEH/FH3/FH4 unwind handlers, and Load Config
+/// `GuardEHContinuationTable` entries).
+pub fn discover_static_callbacks(
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+) -> Vec<CallbackRoot> fails { AotCacheError } {
+    let base_va = mapped_base ?? pe.headers.image_base
+    let spans = build_pe_exec_spans(pe)
+    let rfs = try {
+        pe.runtime_functions()?
+    } catch {
+        e => fail .Pe(e)
+    }
+    let seeds: Vec<SeedRoot> = []
+    collect_crt_init_roots(pe, mapped_base, spans.view_of(), base_va, mut seeds)
+    collect_unwind_handler_roots(pe, rfs.view_of(), spans.view_of(), base_va, mut seeds)
+    let eh_start = seeds.len()
+    collect_eh_continuation_roots(pe, mapped_base, spans.view_of(), base_va, mut seeds)
+
+    let out: Vec<CallbackRoot> = Vec.with_capacity(seeds.len())
+    for i in 0u64..seeds.len() {
+        let s = seeds[i]
+        if s.va <= base_va {
+            continue
+        }
+        let rel = s.va - base_va
+        if rel > std.u32.MAX.to_u64() {
+            continue
+        }
+        let kind: CallbackKind = if i >= eh_start {
+            .EhContinuation
+        } else if s.source == .CrtInit {
+            .CrtInit
+        } else {
+            .UnwindHandler
+        }
+        out.push(CallbackRoot { rva: rel.to_u32(), kind })
+    }
+    out.sort_unstable()
+    let deduped: Vec<CallbackRoot> = Vec.with_capacity(out.len())
+    for i in 0u64..out.len() {
+        if i == 0u64 || out[i] != out[i - 1u64] {
+            deduped.push(out[i])
+        }
+    }
+    deduped
+}

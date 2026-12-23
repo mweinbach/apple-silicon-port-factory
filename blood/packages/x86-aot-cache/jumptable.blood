@@ -1,0 +1,1371 @@
+/// Static intra-function RIP-relative switch and jump-table discovery for offline AOT
+/// CFG closure (`x86_aot_cache`).
+///
+/// Tracks a compact abstract GPR environment (`JtRegs`) across basic blocks inside the
+/// same `.pdata` function `[fn_start, fn_end)` (including merged `UNW_FLAG_CHAININFO`
+/// fragments). Recognizes standard MSVC, LLVM, and GCC x86-64 switch patterns:
+/// - Bounds checks (`cmp` / `sub` + `jcc`, `and` bitmasks, `cmovcc` clamping, byte loads)
+/// - 32-bit signed/unsigned relative offset tables (`lea base, [rip+disp]; movsxd/mov
+///   off, [base + idx*4]; add/sub off, base; jmp off`)
+/// - 16-bit signed/unsigned relative offset tables (`movsx`/`movzx`) and secondary
+///   8-bit/16-bit indirection tables
+/// - Hoisted `__ImageBase` tables (`[base + idx*4 + tbl_rva]; add off, base`)
+/// - Pre-scaled indices (`shl idx, 1|2|3`, `lea [idx*s]`) and slot pointers
+///   (`lea ptr, [base + idx*s]; mov off, [ptr]`)
+/// - Direct 64-bit pointer tables (`jmp [table + idx*8]`, `mov r, [table + idx*8]; jmp r`)
+///
+/// Strict validation: every table MUST have an explicit validated bound `1 <= count <= 4096`,
+/// every entry read MUST stay within mapped/file read-only PE bytes, and EVERY resolved
+/// target RVA MUST be executable code inside the enclosing `.pdata` function (not inside
+/// the table itself). If any single entry escapes or is invalid, the entire table is rejected.
+namespace x86_aot_cache
+
+/// Maximum number of entries accepted in a single statically discovered jump table.
+pub const MAX_JUMP_TABLE_ENTRIES: u64 = 4096u64
+
+/// Maximum number of hint-upgrade re-analyses permitted per block during BFS closure.
+pub const MAX_JT_REANALYZE: u8 = 2u8
+
+priv const JT_UNKNOWN: u8 = 0u8
+priv const JT_CONST: u8 = 1u8
+priv const JT_INDEX: u8 = 2u8
+priv const JT_SCALED_INDEX: u8 = 3u8
+priv const JT_INDIR_INDEX: u8 = 4u8
+priv const JT_TABLE_PTR: u8 = 5u8
+priv const JT_TABLE_OFF16: u8 = 6u8
+priv const JT_TABLE_OFF32: u8 = 7u8
+priv const JT_TARGET16: u8 = 8u8
+priv const JT_TARGET32: u8 = 9u8
+priv const JT_TARGET64: u8 = 10u8
+
+priv const JTF_SIGNED: u8 = 1u8 << 0
+priv const JTF_SUB_FROM_BASE: u8 = 1u8 << 1
+priv const JTF_HAS_INDIR: u8 = 1u8 << 2
+priv const JTF_HAS_ASSUMED_BASE: u8 = 1u8 << 3
+priv const JTF_HAS_BOUND: u8 = 1u8 << 4
+
+/// Compact 32-byte abstract GPR value (kept `<= 64 B` for `@derive(Copy)`).
+@derive(Copy, Eq)
+priv struct JtVal {
+    base_va: u64 = 0u64
+    tbl_va: u64 = 0u64
+    indir_va: u64 = 0u64
+    bound: u32 = 0u32
+    tag: u8 = JT_UNKNOWN
+    stride: u8 = 0u8
+    flags: u8 = 0u8
+    extra: u8 = 0u8 // `indir_elem` in low nibble, `assumed_base_reg` in high nibble
+}
+
+/// Abstract 16-GPR state for one basic-block entry/exit (`512 B`, intentionally non-`Copy`).
+@derive(Eq)
+priv struct JtRegs {
+    regs: [JtVal; 16]
+}
+
+@derive(Copy, Eq)
+priv struct LastCmp {
+    mask: u16
+    imm: u64
+    reversed: bool
+    valid: bool
+}
+
+priv struct JtBlockAnalysis {
+    taken_regs: Option<JtRegs>
+    fall_regs: Option<JtRegs>
+    jt_targets: Vec<u64>
+    ends_indirect_jmp: bool
+}
+
+priv fn jt_unknown() -> JtVal {
+    JtVal {}
+}
+
+priv fn jt_const(v: u64) -> JtVal {
+    JtVal { base_va: v, tag: JT_CONST }
+}
+
+priv fn jt_index(has_bound: bool, bound: u32) -> JtVal {
+    JtVal {
+        bound: if has_bound { bound } else { 0u32 }
+        tag: JT_INDEX
+        flags: if has_bound { JTF_HAS_BOUND } else { 0u8 }
+    }
+}
+
+priv fn jt_pack_extra(indir_elem: u8, assumed_reg: u8) -> u8 {
+    (indir_elem & 0x0Fu8) | ((assumed_reg & 0x0Fu8) << 4u8)
+}
+
+priv fn jt_indir_elem(v: JtVal) -> u8 {
+    v.extra & 0x0Fu8
+}
+
+priv fn jt_assumed_reg(v: JtVal) -> u8 {
+    (v.extra >> 4u8) & 0x0Fu8
+}
+
+priv fn jt_has_flag(v: JtVal, bit: u8) -> bool {
+    (v.flags & bit) != 0u8
+}
+
+priv fn jt_regs_empty() -> JtRegs {
+    JtRegs { regs: [JtVal {}; 16] }
+}
+
+priv fn jt_regs_clone(src: JtRegs) -> JtRegs {
+    let out: [JtVal; 16] = [JtVal {}; 16]
+    for i in 0u64..16u64 {
+        out[i] = src.regs[i]
+    }
+    JtRegs { regs: out }
+}
+
+priv fn jt_regs_pack(src: JtRegs) -> Option<JtRegs> {
+    for i in 0u64..16u64 {
+        if src.regs[i].tag != JT_UNKNOWN {
+            return .Some(jt_regs_clone(src))
+        }
+    }
+    .None
+}
+
+priv fn jt_val_rank(v: JtVal) -> u8 {
+    let hb = jt_has_flag(v, JTF_HAS_BOUND)
+    match v.tag {
+        JT_UNKNOWN => 0u8
+        JT_INDEX => if hb { 2u8 } else { 1u8 }
+        JT_INDIR_INDEX | JT_SCALED_INDEX => if hb { 4u8 } else { 3u8 }
+        JT_CONST => 5u8
+        JT_TABLE_PTR => if hb { 7u8 } else { 6u8 }
+        JT_TABLE_OFF16 | JT_TABLE_OFF32 => if hb { 9u8 } else { 8u8 }
+        JT_TARGET16 | JT_TARGET32 | JT_TARGET64 => if hb { 11u8 } else { 10u8 }
+        _ => 0u8
+    }
+}
+
+/// Merge `incoming` into `dst`, keeping richer abstract knowledge. Returns `true` iff any
+/// register slot strictly changed.
+priv fn merge_jt_regs(mut dst: JtRegs, incoming: JtRegs) -> bool {
+    let improved = false
+    for i in 0u64..16u64 {
+        let cur = dst.regs[i]
+        let cand = incoming.regs[i]
+        if cur == cand || cand.tag == JT_UNKNOWN {
+            continue
+        }
+        let merged = if cur.tag == JT_UNKNOWN {
+            cand
+        } else if cur.tag == JT_INDEX && cand.tag == JT_INDEX {
+            let h1 = jt_has_flag(cur, JTF_HAS_BOUND)
+            let h2 = jt_has_flag(cand, JTF_HAS_BOUND)
+            if h1 && h2 {
+                jt_index(true, std.num.max(cur.bound, cand.bound))
+            } else if h2 {
+                cand
+            } else {
+                cur
+            }
+        } else if jt_val_rank(cand) > jt_val_rank(cur) {
+            cand
+        } else {
+            cur
+        }
+        if merged != cur {
+            dst.regs[i] = merged
+            improved = true
+        }
+    }
+    improved
+}
+
+priv fn jt_gpr_idx(r: x86_ir.Reg) -> Option<u64> {
+    if !r.is_gpr() || r.is_high8() {
+        return .None
+    }
+    .Some(r.index().to_u64())
+}
+
+priv fn jt_extract_idx(v: JtVal) -> (bool, u64, u8, bool, u32) {
+    if v.tag == JT_INDEX {
+        return (false, 0u64, 0u8, jt_has_flag(v, JTF_HAS_BOUND), v.bound)
+    }
+    if v.tag == JT_INDIR_INDEX {
+        return (true, v.tbl_va, jt_indir_elem(v), jt_has_flag(v, JTF_HAS_BOUND), v.bound)
+    }
+    (false, 0u64, 0u8, false, 0u32)
+}
+
+priv fn jt_upper_bound(v: JtVal) -> Option<u32> {
+    if v.tag == JT_CONST && v.base_va < MAX_JUMP_TABLE_ENTRIES {
+        return .Some(v.base_va.to_u32() + 1u32)
+    }
+    if v.tag == JT_INDEX && jt_has_flag(v, JTF_HAS_BOUND) {
+        return .Some(v.bound)
+    }
+    .None
+}
+
+priv fn jt_adjust_index(v: JtVal, signed_delta: i64) -> JtVal {
+    if signed_delta == 0i64 {
+        return v
+    }
+    let hb = jt_has_flag(v, JTF_HAS_BOUND)
+    if signed_delta < 0i64 {
+        if signed_delta == std.i64.MIN {
+            return jt_unknown()
+        }
+        let sub = (0i64 - signed_delta).cast_unsigned()
+        if sub >= MAX_JUMP_TABLE_ENTRIES {
+            return jt_unknown()
+        }
+        if hb {
+            let sub32 = sub.to_u32()
+            if v.bound > sub32 {
+                return jt_index(true, v.bound - sub32)
+            }
+            return jt_index(false, 0u32)
+        }
+        return jt_index(false, 0u32)
+    }
+    let add = signed_delta.cast_unsigned()
+    if add >= MAX_JUMP_TABLE_ENTRIES {
+        return jt_unknown()
+    }
+    if hb {
+        let nb = std.num.min(std.u32.saturating_add(v.bound, add.to_u32()).to_u64(), MAX_JUMP_TABLE_ENTRIES)
+        return jt_index(true, nb.to_u32())
+    }
+    jt_index(false, 0u32)
+}
+
+priv fn jt_flip_cc(cc: x86_ir.CondCode) -> x86_ir.CondCode {
+    match cc {
+        .A => .B
+        .AE => .BE
+        .B => .A
+        .BE => .AE
+        .G => .L
+        .GE => .LE
+        .L => .G
+        .LE => .GE
+        other => other
+    }
+}
+
+priv fn jt_cmov_cc(mn: x86_ir.Mnemonic) -> x86_ir.CondCode {
+    match mn {
+        .Cmova => .A
+        .Cmovae => .AE
+        .Cmovb => .B
+        .Cmovbe => .BE
+        .Cmovg => .G
+        .Cmovge => .GE
+        .Cmovl => .L
+        .Cmovle => .LE
+        .Cmove => .E
+        .Cmovne => .NE
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+priv fn jt_rip_ea(ins: x86_ir.DecodedInsn, mem: x86_ir.MemOp) -> u64 {
+    let next = ins.next_ip()
+    if mem.base == .EIP || ins.addr_size_bits == 32u8 {
+        ((next & 0xFFFF_FFFFu64) + mem.disp.cast_unsigned()) & 0xFFFF_FFFFu64
+    } else {
+        next + mem.disp.cast_unsigned()
+    }
+}
+
+priv fn jt_make_target_from_off(off: JtVal, base_val: JtVal, base_reg: u64, sub_from_base: bool, mod_base: u64) -> Option<JtVal> {
+    let is_assumed = jt_has_flag(off, JTF_HAS_ASSUMED_BASE)
+    let resolved_base: u64 = if !is_assumed && base_val.tag == JT_CONST {
+        base_val.base_va
+    } else if is_assumed && jt_assumed_reg(off).to_u64() == base_reg {
+        mod_base
+    } else {
+        return .None
+    }
+    let flags = (off.flags & (JTF_SIGNED | JTF_HAS_INDIR | JTF_HAS_BOUND))
+        | (if sub_from_base { JTF_SUB_FROM_BASE } else { 0u8 })
+        | (if is_assumed { JTF_HAS_ASSUMED_BASE } else { 0u8 })
+    if off.tag == JT_TABLE_OFF32 {
+        return .Some(JtVal {
+            base_va: resolved_base
+            tbl_va: off.tbl_va
+            indir_va: off.indir_va
+            bound: off.bound
+            tag: JT_TARGET32
+            stride: 4u8
+            flags
+            extra: off.extra
+        })
+    }
+    if off.tag == JT_TABLE_OFF16 {
+        return .Some(JtVal {
+            base_va: resolved_base
+            tbl_va: off.tbl_va
+            indir_va: off.indir_va
+            bound: off.bound
+            tag: JT_TARGET16
+            stride: 2u8
+            flags
+            extra: off.extra
+        })
+    }
+    if off.tag == JT_INDIR_INDEX && jt_indir_elem(off) == 2u8 {
+        return .Some(JtVal {
+            base_va: resolved_base
+            tbl_va: off.tbl_va
+            indir_va: 0u64
+            bound: off.bound
+            tag: JT_TARGET16
+            stride: 2u8
+            flags: (off.flags & JTF_HAS_BOUND)
+                | (if sub_from_base { JTF_SUB_FROM_BASE } else { 0u8 })
+                | (if is_assumed { JTF_HAS_ASSUMED_BASE } else { 0u8 })
+            extra: 0u8
+        })
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn jt_combine_add(lhs: JtVal, lhs_reg: u64, rhs: JtVal, rhs_reg: u64, mod_base: u64) -> JtVal {
+    if jt_make_target_from_off(lhs, rhs, rhs_reg, false, mod_base) is .Some(t) {
+        return t
+    }
+    if jt_make_target_from_off(rhs, lhs, lhs_reg, false, mod_base) is .Some(t) {
+        return t
+    }
+    if lhs.tag == JT_CONST && rhs.tag == JT_CONST {
+        return jt_const(lhs.base_va + rhs.base_va)
+    }
+    if lhs.tag == JT_CONST && rhs.tag == JT_SCALED_INDEX {
+        return JtVal {
+            base_va: 0u64
+            tbl_va: lhs.base_va
+            indir_va: rhs.indir_va
+            bound: rhs.bound
+            tag: JT_TABLE_PTR
+            stride: rhs.stride
+            flags: rhs.flags & (JTF_HAS_INDIR | JTF_HAS_BOUND)
+            extra: rhs.extra
+        }
+    }
+    if rhs.tag == JT_CONST && lhs.tag == JT_SCALED_INDEX {
+        return JtVal {
+            base_va: 0u64
+            tbl_va: rhs.base_va
+            indir_va: lhs.indir_va
+            bound: lhs.bound
+            tag: JT_TABLE_PTR
+            stride: lhs.stride
+            flags: lhs.flags & (JTF_HAS_INDIR | JTF_HAS_BOUND)
+            extra: lhs.extra
+        }
+    }
+    jt_unknown()
+}
+
+priv fn jt_make_load_val(
+    msize: u8,
+    tbl_va: u64,
+    signed: bool,
+    has_assumed: bool,
+    assumed_reg: u8,
+    has_indir: bool,
+    indir_va: u64,
+    indir_elem: u8,
+    has_bound: bool,
+    bound: u32,
+) -> JtVal {
+    let flags = (if signed { JTF_SIGNED } else { 0u8 })
+        | (if has_assumed { JTF_HAS_ASSUMED_BASE } else { 0u8 })
+        | (if has_indir { JTF_HAS_INDIR } else { 0u8 })
+        | (if has_bound { JTF_HAS_BOUND } else { 0u8 })
+    let extra = jt_pack_extra(indir_elem, assumed_reg)
+    if msize == 2u8 {
+        return JtVal { base_va: 0u64, tbl_va, indir_va, bound, tag: JT_TABLE_OFF16, stride: 2u8, flags, extra }
+    }
+    if msize == 4u8 {
+        return JtVal { base_va: 0u64, tbl_va, indir_va, bound, tag: JT_TABLE_OFF32, stride: 4u8, flags, extra }
+    }
+    if !signed && msize == 8u8 && !has_assumed {
+        return JtVal { base_va: 0u64, tbl_va, indir_va, bound, tag: JT_TARGET64, stride: 8u8, flags, extra }
+    }
+    jt_unknown()
+}
+
+@overflow(wrap)
+priv fn jt_eval_mem_load(
+    mem: x86_ir.MemOp,
+    msize: u8,
+    regs: JtRegs,
+    signed: bool,
+    mod_base: u64,
+    img_size: u64,
+) -> JtVal {
+    if mem.is_ip_rel() || (msize != 2u8 && msize != 4u8 && msize != 8u8) {
+        return jt_unknown()
+    }
+    let scale = mem.scale
+    let mbase = jt_gpr_idx(mem.base)
+    let midx = jt_gpr_idx(mem.index)
+    let disp = mem.disp.cast_unsigned()
+
+    // Pre-computed slot pointer: `mov eax, [rPtr]` / `movsxd rax, [rPtr]` / `jmp [rPtr]`.
+    if midx.is_none() && disp == 0u64 {
+        if mbase is .Some(b) {
+            let bv = regs.regs[b]
+            if bv.tag == JT_TABLE_PTR && bv.stride == msize {
+                return jt_make_load_val(
+                    msize,
+                    bv.tbl_va,
+                    signed,
+                    false,
+                    0u8,
+                    jt_has_flag(bv, JTF_HAS_INDIR),
+                    bv.indir_va,
+                    jt_indir_elem(bv),
+                    jt_has_flag(bv, JTF_HAS_BOUND),
+                    bv.bound,
+                )
+            }
+        }
+        return jt_unknown()
+    }
+
+    let .Some(ix) = midx else { return jt_unknown() }
+
+    // Pre-scaled index in `[rTbl + rScaledIdx + disp]` (`scale <= 1`).
+    if scale <= 1u8 {
+        if mbase is .Some(b) {
+            let bv = regs.regs[b]
+            let iv = regs.regs[ix]
+            if bv.tag == JT_CONST && iv.tag == JT_SCALED_INDEX && iv.stride == msize {
+                return jt_make_load_val(
+                    msize,
+                    bv.base_va + disp,
+                    signed,
+                    false,
+                    0u8,
+                    jt_has_flag(iv, JTF_HAS_INDIR),
+                    iv.indir_va,
+                    jt_indir_elem(iv),
+                    jt_has_flag(iv, JTF_HAS_BOUND),
+                    iv.bound,
+                )
+            }
+            if iv.tag == JT_CONST && bv.tag == JT_SCALED_INDEX && bv.stride == msize {
+                return jt_make_load_val(
+                    msize,
+                    iv.base_va + disp,
+                    signed,
+                    false,
+                    0u8,
+                    jt_has_flag(bv, JTF_HAS_INDIR),
+                    bv.indir_va,
+                    jt_indir_elem(bv),
+                    jt_has_flag(bv, JTF_HAS_BOUND),
+                    bv.bound,
+                )
+            }
+        }
+        return jt_unknown()
+    }
+
+    if scale != msize {
+        return jt_unknown()
+    }
+
+    let (has_indir, indir_va, indir_elem, has_bound, bound) = jt_extract_idx(regs.regs[ix])
+    match mbase {
+        .Some(b) => {
+            let bv = regs.regs[b]
+            if bv.tag == JT_CONST {
+                jt_make_load_val(msize, bv.base_va + disp, signed, false, 0u8, has_indir, indir_va, indir_elem, has_bound, bound)
+            } else if msize != 8u8 && disp > 0u64 && disp < img_size {
+                // Hoisted `__ImageBase` register pattern: `[rBase + idx*4 + tbl_rva]`.
+                jt_make_load_val(msize, mod_base + disp, signed, true, b.to_u8(), has_indir, indir_va, indir_elem, has_bound, bound)
+            } else {
+                jt_unknown()
+            }
+        }
+        .None => {
+            let img_end = std.u64.saturating_add(mod_base, img_size)
+            if disp >= mod_base && disp < img_end {
+                jt_make_load_val(msize, disp, signed, false, 0u8, has_indir, indir_va, indir_elem, has_bound, bound)
+            } else {
+                jt_unknown()
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn jt_eval_mem_movzx(
+    mem: x86_ir.MemOp,
+    regs: JtRegs,
+    mod_base: u64,
+    img_size: u64,
+) -> JtVal {
+    let msize = mem.size_bytes
+    if msize != 1u8 && msize != 2u8 {
+        return jt_unknown()
+    }
+    if mem.is_ip_rel() {
+        return if msize == 1u8 { jt_index(true, 256u32) } else { jt_unknown() }
+    }
+    let scale = mem.scale
+    let mbase = jt_gpr_idx(mem.base)
+    let midx = jt_gpr_idx(mem.index)
+    let disp = mem.disp.cast_unsigned()
+
+    if msize == 2u8 && midx.is_none() && disp == 0u64 {
+        if mbase is .Some(b) {
+            let bv = regs.regs[b]
+            if bv.tag == JT_TABLE_PTR && bv.stride == 2u8 {
+                return jt_make_load_val(
+                    2u8,
+                    bv.tbl_va,
+                    false,
+                    false,
+                    0u8,
+                    jt_has_flag(bv, JTF_HAS_INDIR),
+                    bv.indir_va,
+                    jt_indir_elem(bv),
+                    jt_has_flag(bv, JTF_HAS_BOUND),
+                    bv.bound,
+                )
+            }
+        }
+        return jt_unknown()
+    }
+
+    if msize == 2u8 && scale <= 1u8 {
+        if mbase is .Some(b) && midx is .Some(ix) {
+            let bv = regs.regs[b]
+            let iv = regs.regs[ix]
+            if bv.tag == JT_CONST && iv.tag == JT_SCALED_INDEX && iv.stride == 2u8 {
+                return jt_make_load_val(
+                    2u8,
+                    bv.base_va + disp,
+                    false,
+                    false,
+                    0u8,
+                    jt_has_flag(iv, JTF_HAS_INDIR),
+                    iv.indir_va,
+                    jt_indir_elem(iv),
+                    jt_has_flag(iv, JTF_HAS_BOUND),
+                    iv.bound,
+                )
+            }
+        }
+    }
+
+    if midx.is_none() {
+        return if msize == 1u8 && mbase.is_some() { jt_index(true, 256u32) } else { jt_unknown() }
+    }
+    let eff_scale = if scale == 0u8 { 1u8 } else { scale }
+    if eff_scale != msize {
+        return jt_unknown()
+    }
+    let .Some(ix) = midx else { return jt_unknown() }
+    match mbase {
+        .Some(b) => {
+            let bv = regs.regs[b]
+            let iv = regs.regs[ix]
+            if bv.tag == JT_CONST {
+                let (has_indir, indir_va, indir_elem, has_bound, bound) = jt_extract_idx(iv)
+                if msize == 2u8 && has_indir {
+                    return jt_make_load_val(2u8, bv.base_va + disp, false, false, 0u8, true, indir_va, indir_elem, has_bound, bound)
+                }
+                return JtVal {
+                    tbl_va: bv.base_va + disp
+                    bound
+                    tag: JT_INDIR_INDEX
+                    stride: msize
+                    flags: if has_bound { JTF_HAS_BOUND } else { 0u8 }
+                    extra: jt_pack_extra(msize, 0u8)
+                }
+            }
+            if eff_scale == 1u8 && iv.tag == JT_CONST {
+                let (_, _, _, has_bound, bound) = jt_extract_idx(bv)
+                return JtVal {
+                    tbl_va: iv.base_va + disp
+                    bound
+                    tag: JT_INDIR_INDEX
+                    stride: 1u8
+                    flags: if has_bound { JTF_HAS_BOUND } else { 0u8 }
+                    extra: jt_pack_extra(1u8, 0u8)
+                }
+            }
+            if disp > 0u64 && disp < img_size {
+                let (breg, ireg) = if eff_scale == 1u8
+                    && bv.tag == JT_INDEX && jt_has_flag(bv, JTF_HAS_BOUND)
+                    && !(iv.tag == JT_INDEX && jt_has_flag(iv, JTF_HAS_BOUND))
+                {
+                    (ix, b)
+                } else {
+                    (b, ix)
+                }
+                let (has_indir, indir_va, indir_elem, has_bound, bound) = jt_extract_idx(regs.regs[ireg])
+                if msize == 2u8 && has_indir {
+                    return jt_make_load_val(2u8, mod_base + disp, false, true, breg.to_u8(), true, indir_va, indir_elem, has_bound, bound)
+                }
+                return JtVal {
+                    tbl_va: mod_base + disp
+                    bound
+                    tag: JT_INDIR_INDEX
+                    stride: msize
+                    flags: JTF_HAS_ASSUMED_BASE | (if has_bound { JTF_HAS_BOUND } else { 0u8 })
+                    extra: jt_pack_extra(msize, breg.to_u8())
+                }
+            }
+            jt_unknown()
+        }
+        .None => {
+            let img_end = std.u64.saturating_add(mod_base, img_size)
+            if disp >= mod_base && disp < img_end {
+                let (has_indir, indir_va, indir_elem, has_bound, bound) = jt_extract_idx(regs.regs[ix])
+                if msize == 2u8 && has_indir {
+                    return jt_make_load_val(2u8, disp, false, false, 0u8, true, indir_va, indir_elem, has_bound, bound)
+                }
+                return JtVal {
+                    tbl_va: disp
+                    bound
+                    tag: JT_INDIR_INDEX
+                    stride: msize
+                    flags: if has_bound { JTF_HAS_BOUND } else { 0u8 }
+                    extra: jt_pack_extra(msize, 0u8)
+                }
+            }
+            jt_unknown()
+        }
+    }
+}
+
+priv fn read_ro_slice(data: [u8], ro_spans: [CodeSpan], rva: u64, len: u64) -> Option<u64> {
+    if len == 0u64 {
+        return .None
+    }
+    let .Some(si) = find_span_idx(ro_spans, rva) else { return .None }
+    let sp = ro_spans[si]
+    if len > sp.rva_end - rva {
+        return .None
+    }
+    let off = sp.data_off + (rva - sp.rva_start)
+    if off > data.len() || len > data.len() - off {
+        return .None
+    }
+    .Some(off)
+}
+
+priv fn is_valid_jt_target(data: [u8], exec_spans: [CodeSpan], mod_base: u64, rva: u64) -> bool {
+    let .Some(si) = find_span_idx(exec_spans, rva) else { return false }
+    let sp = exec_spans[si]
+    let off = sp.data_off + (rva - sp.rva_start)
+    let span_end = sp.data_off + (sp.rva_end - sp.rva_start)
+    if off >= span_end || span_end > data.len() {
+        return false
+    }
+    let avail = std.num.min(span_end - off, 15u64)
+    if avail == 0u64 {
+        return false
+    }
+    let b0 = data[off]
+    if b0 == 0xCCu8 {
+        return false
+    }
+    if b0 == 0x00u8 && avail >= 2u64 && data[off + 1u64] == 0x00u8 {
+        return false
+    }
+    let .Ok(ip) = try port_bytes.checked_add_u64(mod_base, rva) else {
+        return false
+    }
+    match move x86_decode_ext.decode_ir(data[off..(off + avail)], ip) {
+        .Ok(ins) => ins.len > 0u8 && ins.len.to_u64() <= avail && ins.mnemonic != .Invalid && ins.mnemonic != .Int3
+        .Err(_) => false
+    }
+}
+
+priv fn resolve_ptr_va_to_rva(va: u64, mod_base: u64, pref_base: u64, img_size: u64) -> Option<u64> {
+    if va == 0u64 || img_size == 0u64 {
+        return .None
+    }
+    if mod_base != 0u64 && va >= mod_base {
+        let rel = va - mod_base
+        if rel < img_size && rel <= std.u32.MAX.to_u64() {
+            return .Some(rel)
+        }
+    }
+    if pref_base != 0u64 && pref_base != mod_base && va >= pref_base {
+        let rel = va - pref_base
+        if rel < img_size && rel <= std.u32.MAX.to_u64() {
+            return .Some(rel)
+        }
+    }
+    .None
+}
+
+/// Resolve and strictly validate a jump table for `kind` inside `.pdata` function `cur_root`.
+/// Requires an explicit bound `1 <= count <= MAX_JUMP_TABLE_ENTRIES` and rejects the ENTIRE
+/// table if ANY entry is out of bounds, unreadable, points inside the table itself, escapes
+/// `cur_root`, or fails executable code validation. Returns sorted deduplicated target VAs.
+@overflow(wrap)
+priv fn resolve_jt_targets(
+    kind: JtVal,
+    data: [u8],
+    exec_spans: [CodeSpan],
+    ro_spans: [CodeSpan],
+    pdata: [PdataRange],
+    cur_root: u32,
+    mod_base: u64,
+    pref_base: u64,
+    img_size: u64,
+) -> Vec<u64> {
+    if kind.tag != JT_TARGET16 && kind.tag != JT_TARGET32 && kind.tag != JT_TARGET64 {
+        return []
+    }
+    if !jt_has_flag(kind, JTF_HAS_BOUND) {
+        return []
+    }
+    let count = kind.bound.to_u64()
+    if count == 0u64 || count > MAX_JUMP_TABLE_ENTRIES {
+        return []
+    }
+    let stride = kind.stride.to_u64()
+    if stride != 2u64 && stride != 4u64 && stride != 8u64 {
+        return []
+    }
+    let .Some(tbl_rva) = resolve_ptr_va_to_rva(kind.tbl_va, mod_base, pref_base, img_size) else {
+        return []
+    }
+    let has_indir = jt_has_flag(kind, JTF_HAS_INDIR)
+    let indir_elem = jt_indir_elem(kind).to_u64()
+    let indir_rva: u64 = 0u64
+    if has_indir {
+        if indir_elem != 1u64 && indir_elem != 2u64 {
+            return []
+        }
+        let .Some(ir) = resolve_ptr_va_to_rva(kind.indir_va, mod_base, pref_base, img_size) else {
+            return []
+        }
+        indir_rva = ir
+    }
+
+    let signed = jt_has_flag(kind, JTF_SIGNED)
+    let sub_from_base = jt_has_flag(kind, JTF_SUB_FROM_BASE)
+    let targets: Vec<u64> = Vec.with_capacity(count)
+    let max_jt_idx: u64 = 0u64
+
+    for i in 0u64..count {
+        let jt_idx: u64 = if has_indir {
+            let .Some(ioff) = read_ro_slice(data, ro_spans, indir_rva + i * indir_elem, indir_elem) else {
+                return []
+            }
+            let v: u64 = if indir_elem == 1u64 {
+                data[ioff].to_u64()
+            } else {
+                std.bytes.load_u16_le(data, ioff).to_u64()
+            }
+            if v >= MAX_JUMP_TABLE_ENTRIES {
+                return []
+            }
+            v
+        } else {
+            i
+        }
+        if jt_idx > max_jt_idx {
+            max_jt_idx = jt_idx
+        }
+        let entry_rva = tbl_rva + jt_idx * stride
+        if entry_rva < tbl_rva || entry_rva >= img_size {
+            return []
+        }
+        let .Some(eoff) = read_ro_slice(data, ro_spans, entry_rva, stride) else {
+            return []
+        }
+        let target_rva: u64 = if stride == 8u64 {
+            let raw_va = std.bytes.load_u64_le(data, eoff)
+            let .Some(r) = resolve_ptr_va_to_rva(raw_va, mod_base, pref_base, img_size) else {
+                return []
+            }
+            r
+        } else {
+            let disp: u64 = if stride == 2u64 {
+                let raw = std.bytes.load_u16_le(data, eoff).to_u64()
+                if signed && (raw & 0x8000u64) != 0u64 {
+                    raw | 0xFFFF_FFFF_FFFF_0000u64
+                } else {
+                    raw
+                }
+            } else {
+                let raw = std.bytes.load_u32_le(data, eoff).to_u64()
+                if signed && (raw & 0x8000_0000u64) != 0u64 {
+                    raw | 0xFFFF_FFFF_0000_0000u64
+                } else {
+                    raw
+                }
+            }
+            let tva = if sub_from_base { kind.base_va - disp } else { kind.base_va + disp }
+            if tva < mod_base {
+                return []
+            }
+            let r = tva - mod_base
+            if r >= img_size || r > std.u32.MAX.to_u64() {
+                return []
+            }
+            r
+        }
+
+        // Every resolved target MUST stay inside the enclosing `.pdata` function and be executable.
+        let .Some(tpr) = find_pdata_range(pdata, target_rva) else {
+            return []
+        }
+        if tpr.root_rva != cur_root {
+            return []
+        }
+        if !is_valid_jt_target(data, exec_spans, mod_base, target_rva) {
+            return []
+        }
+        targets.push(target_rva)
+    }
+
+    // Reject if any resolved target lands inside the jump table's own bytes (`.text` tables).
+    let tbl_end_rva = std.u64.saturating_add(tbl_rva, (max_jt_idx + 1u64) * stride)
+    for t in targets {
+        if t >= tbl_rva && t < tbl_end_rva {
+            return []
+        }
+    }
+
+    // Sort and deduplicate deterministically, converting RVAs back to module-relative VAs.
+    targets.sort_unstable_by { a, b => cmp_u64(a, b) }
+    let out: Vec<u64> = Vec.with_capacity(targets.len())
+    for i in 0u64..targets.len() {
+        if i == 0u64 || targets[i] != targets[i - 1u64] {
+            if (try port_bytes.checked_add_u64(mod_base, targets[i])) is .Ok(va) {
+                out.push(va)
+            }
+        }
+    }
+    out
+}
+
+priv fn clobber_alias(mut alias: [u16; 16], r: u64) {
+    let keep = std.u16.MAX ^ (1u16 << r.to_u16())
+    for k in 0u64..16u64 {
+        alias[k] = alias[k] & keep
+    }
+    alias[r] = 1u16 << r.to_u16()
+}
+
+priv fn link_alias(mut alias: [u16; 16], dst: u64, src: u64) {
+    if dst == src {
+        return
+    }
+    let keep = std.u16.MAX ^ (1u16 << dst.to_u16())
+    for k in 0u64..16u64 {
+        alias[k] = alias[k] & keep
+    }
+    let cls = alias[src] | (1u16 << dst.to_u16())
+    for k in 0u64..16u64 {
+        if (cls & (1u16 << k.to_u16())) != 0u16 {
+            alias[k] = cls
+        }
+    }
+}
+
+priv fn clear_cmp_reg(mut lc: LastCmp, r: u64) {
+    if !lc.valid {
+        return
+    }
+    lc.mask = lc.mask & (std.u16.MAX ^ (1u16 << r.to_u16()))
+    if lc.mask == 0u16 {
+        lc.valid = false
+    }
+}
+
+priv fn copy_cmp_alias(mut lc: LastCmp, dst: u64, src: u64) {
+    if !lc.valid {
+        return
+    }
+    if (lc.mask & (1u16 << src.to_u16())) != 0u16 {
+        lc.mask = lc.mask | (1u16 << dst.to_u16())
+    } else {
+        lc.mask = lc.mask & (std.u16.MAX ^ (1u16 << dst.to_u16()))
+    }
+    if lc.mask == 0u16 {
+        lc.valid = false
+    }
+}
+
+priv fn clobber_reg(mut regs: JtRegs, mut alias: [u16; 16], mut lc: LastCmp, r: u64, val: JtVal) {
+    clobber_alias(mut alias, r)
+    regs.regs[r] = val
+    clear_cmp_reg(mut lc, r)
+}
+
+/// Abstractly interpret `insns[0..count]` starting from `in_regs` inside `.pdata` function
+/// `cur_root`, returning outgoing register hints for taken/fallthrough edges and any
+/// strictly validated jump-table targets when the final instruction is an indirect `jmp`.
+@overflow(wrap)
+priv fn analyze_block_jt(
+    insns: [x86_ir.DecodedInsn],
+    count: u64,
+    in_regs: Option<view JtRegs>,
+    data: [u8],
+    exec_spans: [CodeSpan],
+    ro_spans: [CodeSpan],
+    pdata: [PdataRange],
+    cur_root: u32,
+    mod_base: u64,
+    pref_base: u64,
+    img_size: u64,
+) -> JtBlockAnalysis {
+    let n = std.num.min(count, insns.len())
+    if n == 0u64 {
+        return JtBlockAnalysis { taken_regs: .None, fall_regs: .None, jt_targets: [], ends_indirect_jmp: false }
+    }
+    let regs = match in_regs {
+        .Some(r) => jt_regs_clone(r)
+        .None => jt_regs_empty()
+    }
+    let alias: [u16; 16] = [0u16; 16]
+    for i in 0u64..16u64 {
+        alias[i] = 1u16 << i.to_u16()
+    }
+    let lc = LastCmp { mask: 0u16, imm: 0u64, reversed: false, valid: false }
+
+    for idx in 0u64..n {
+        let ins = insns[idx]
+        let mn = ins.mnemonic
+        let op0 = ins.op(0u8)
+        let op1 = ins.op(1u8)
+
+        if mn == .Cmp {
+            lc = LastCmp { mask: 0u16, imm: 0u64, reversed: false, valid: false }
+            if ins.op_count >= 2u8 && op0.kind == .Reg {
+                if jt_gpr_idx(op0.reg) is .Some(r0) {
+                    if op1.kind == .Imm {
+                        lc = LastCmp { mask: alias[r0], imm: op1.imm, reversed: false, valid: true }
+                    } else if op1.kind == .Reg {
+                        if jt_gpr_idx(op1.reg) is .Some(r1) {
+                            if regs.regs[r1].tag == JT_CONST {
+                                lc = LastCmp { mask: alias[r0], imm: regs.regs[r1].base_va, reversed: false, valid: true }
+                            } else if regs.regs[r0].tag == JT_CONST {
+                                lc = LastCmp { mask: alias[r1], imm: regs.regs[r0].base_va, reversed: true, valid: true }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        if ins.flag_write_mask != 0u8 {
+            lc.valid = false
+        }
+
+        let cmov_c = jt_cmov_cc(mn)
+        if cmov_c != .None {
+            if op0.kind == .Reg {
+                if jt_gpr_idx(op0.reg) is .Some(dst) {
+                    let src_reg: Option<u64> = if op1.kind == .Reg { jt_gpr_idx(op1.reg) } else { .None }
+                    let src_val = match src_reg {
+                        .Some(sr) => regs.regs[sr]
+                        .None => jt_unknown()
+                    }
+                    let clamped: Option<u32> = .None
+                    if lc.valid {
+                        let cc = if lc.reversed { jt_flip_cc(cmov_c) } else { cmov_c }
+                        let bound_le: Option<u32> = if lc.imm < MAX_JUMP_TABLE_ENTRIES { .Some(lc.imm.to_u32() + 1u32) } else { .None }
+                        let bound_lt: Option<u32> = if lc.imm > 0u64 && lc.imm <= MAX_JUMP_TABLE_ENTRIES { .Some(lc.imm.to_u32()) } else { .None }
+                        if (lc.mask & (1u16 << dst.to_u16())) != 0u16 {
+                            let keep_b: Option<u32> = match cc {
+                                .A | .G => bound_le
+                                .AE | .GE => bound_lt
+                                _ => .None
+                            }
+                            if keep_b is .Some(kb) && jt_upper_bound(src_val) is .Some(sb) {
+                                clamped = .Some(std.num.max(kb, sb))
+                            }
+                        } else if src_reg is .Some(sr) && (lc.mask & (1u16 << sr.to_u16())) != 0u16 {
+                            let move_b: Option<u32> = match cc {
+                                .B | .L => bound_lt
+                                .BE | .LE => bound_le
+                                _ => .None
+                            }
+                            if move_b is .Some(mb) && jt_upper_bound(regs.regs[dst]) is .Some(db) {
+                                clamped = .Some(std.num.max(mb, db))
+                            }
+                        }
+                    }
+                    if clamped.is_none() {
+                        if jt_upper_bound(regs.regs[dst]) is .Some(db) && jt_upper_bound(src_val) is .Some(sb) {
+                            clamped = .Some(std.num.max(db, sb))
+                        }
+                    }
+                    let nv = match clamped {
+                        .Some(b) => jt_index(true, std.num.min(b.to_u64(), MAX_JUMP_TABLE_ENTRIES).to_u32())
+                        .None => jt_unknown()
+                    }
+                    clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                }
+            }
+            continue
+        }
+
+        match mn {
+            .Lea => {
+                if op0.kind == .Reg && op1.kind == .Mem {
+                    if jt_gpr_idx(op0.reg) is .Some(dst) {
+                        let mem = op1.mem
+                        if mem.is_ip_rel() {
+                            clobber_reg(mut regs, mut alias, mut lc, dst, jt_const(jt_rip_ea(ins, mem)))
+                        } else {
+                            let mbase = jt_gpr_idx(mem.base)
+                            let midx = jt_gpr_idx(mem.index)
+                            let scale = mem.scale
+                            let disp = mem.disp.cast_unsigned()
+                            if mbase is .Some(b) && midx.is_none() && disp == 0u64 {
+                                regs.regs[dst] = regs.regs[b]
+                                link_alias(mut alias, dst, b)
+                                copy_cmp_alias(mut lc, dst, b)
+                            } else if mbase is .Some(b) && midx.is_none() {
+                                let bv = regs.regs[b]
+                                let nv = if bv.tag == JT_CONST {
+                                    jt_const(bv.base_va + disp)
+                                } else if bv.tag == JT_INDEX {
+                                    let sd = if op0.reg.bit_width() == 32u16 {
+                                        disp.to_u32().cast_signed().to_i64()
+                                    } else {
+                                        mem.disp
+                                    }
+                                    jt_adjust_index(bv, sd)
+                                } else {
+                                    jt_unknown()
+                                }
+                                clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                            } else if mbase.is_none() && midx is .Some(ix) && (scale == 2u8 || scale == 4u8 || scale == 8u8) && disp == 0u64 {
+                                let (hi, iva, ie, hb, bnd) = jt_extract_idx(regs.regs[ix])
+                                let nv = JtVal {
+                                    indir_va: iva
+                                    bound: bnd
+                                    tag: JT_SCALED_INDEX
+                                    stride: scale
+                                    flags: (if hi { JTF_HAS_INDIR } else { 0u8 }) | (if hb { JTF_HAS_BOUND } else { 0u8 })
+                                    extra: jt_pack_extra(ie, 0u8)
+                                }
+                                clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                            } else if mbase is .Some(b) && midx is .Some(ix) && (scale == 2u8 || scale == 4u8 || scale == 8u8) {
+                                let nv = if regs.regs[b].tag == JT_CONST {
+                                    let (hi, iva, ie, hb, bnd) = jt_extract_idx(regs.regs[ix])
+                                    JtVal {
+                                        tbl_va: regs.regs[b].base_va + disp
+                                        indir_va: iva
+                                        bound: bnd
+                                        tag: JT_TABLE_PTR
+                                        stride: scale
+                                        flags: (if hi { JTF_HAS_INDIR } else { 0u8 }) | (if hb { JTF_HAS_BOUND } else { 0u8 })
+                                        extra: jt_pack_extra(ie, 0u8)
+                                    }
+                                } else {
+                                    jt_unknown()
+                                }
+                                clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                            } else if mbase is .Some(b) && midx is .Some(ix) && scale <= 1u8 && disp == 0u64 {
+                                let nv = jt_combine_add(regs.regs[b], b, regs.regs[ix], ix, mod_base)
+                                clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                            } else {
+                                clobber_reg(mut regs, mut alias, mut lc, dst, jt_unknown())
+                            }
+                        }
+                    }
+                }
+            }
+            .Mov => {
+                if op0.kind == .Reg {
+                    if jt_gpr_idx(op0.reg) is .Some(dst) {
+                        if op1.kind == .Reg {
+                            if jt_gpr_idx(op1.reg) is .Some(src) {
+                                regs.regs[dst] = regs.regs[src]
+                                link_alias(mut alias, dst, src)
+                                copy_cmp_alias(mut lc, dst, src)
+                            } else {
+                                clobber_reg(mut regs, mut alias, mut lc, dst, jt_unknown())
+                            }
+                        } else if op1.kind == .Mem {
+                            let ms = if op1.mem.size_bytes == 0u8 { (op0.reg.bit_width() / 8u16).to_u8() } else { op1.mem.size_bytes }
+                            let nv = jt_eval_mem_load(op1.mem, ms, regs, false, mod_base, img_size)
+                            clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                        } else if op1.kind == .Imm {
+                            clobber_reg(mut regs, mut alias, mut lc, dst, jt_const(op1.imm))
+                        } else {
+                            clobber_reg(mut regs, mut alias, mut lc, dst, jt_unknown())
+                        }
+                    }
+                }
+            }
+            .Movsxd | .Movsx => {
+                if op0.kind == .Reg {
+                    if jt_gpr_idx(op0.reg) is .Some(dst) {
+                        if op1.kind == .Reg {
+                            if jt_gpr_idx(op1.reg) is .Some(src) {
+                                regs.regs[dst] = regs.regs[src]
+                                link_alias(mut alias, dst, src)
+                                copy_cmp_alias(mut lc, dst, src)
+                            } else {
+                                clobber_reg(mut regs, mut alias, mut lc, dst, jt_unknown())
+                            }
+                        } else if op1.kind == .Mem {
+                            let ms = if mn == .Movsxd && op1.mem.size_bytes == 0u8 { 4u8 } else { op1.mem.size_bytes }
+                            let nv = jt_eval_mem_load(op1.mem, ms, regs, true, mod_base, img_size)
+                            clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                        } else {
+                            clobber_reg(mut regs, mut alias, mut lc, dst, jt_unknown())
+                        }
+                    }
+                }
+            }
+            .Movzx => {
+                if op0.kind == .Reg {
+                    if jt_gpr_idx(op0.reg) is .Some(dst) {
+                        if op1.kind == .Reg {
+                            if jt_gpr_idx(op1.reg) is .Some(src) {
+                                regs.regs[dst] = regs.regs[src]
+                                link_alias(mut alias, dst, src)
+                                copy_cmp_alias(mut lc, dst, src)
+                            } else {
+                                clobber_reg(mut regs, mut alias, mut lc, dst, jt_unknown())
+                            }
+                        } else if op1.kind == .Mem {
+                            let nv = jt_eval_mem_movzx(op1.mem, regs, mod_base, img_size)
+                            clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                        } else {
+                            clobber_reg(mut regs, mut alias, mut lc, dst, jt_unknown())
+                        }
+                    }
+                }
+            }
+            .Cdqe => {}
+            .Add => {
+                if op0.kind == .Reg {
+                    if jt_gpr_idx(op0.reg) is .Some(dst) {
+                        let nv = if op1.kind == .Reg {
+                            match jt_gpr_idx(op1.reg) {
+                                .Some(src) => jt_combine_add(regs.regs[dst], dst, regs.regs[src], src, mod_base)
+                                .None => jt_unknown()
+                            }
+                        } else if op1.kind == .Imm {
+                            let is32 = op0.reg.bit_width() == 32u16
+                            let dv = regs.regs[dst]
+                            if dv.tag == JT_CONST {
+                                if is32 {
+                                    jt_const((dv.base_va.to_u32() + op1.imm.to_u32()).to_u64())
+                                } else {
+                                    jt_const(dv.base_va + op1.imm)
+                                }
+                            } else if dv.tag == JT_INDEX {
+                                let sd = if is32 { op1.imm.to_u32().cast_signed().to_i64() } else { op1.imm.cast_signed() }
+                                jt_adjust_index(dv, sd)
+                            } else {
+                                jt_unknown()
+                            }
+                        } else {
+                            jt_unknown()
+                        }
+                        clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                    }
+                }
+            }
+            .Sub => {
+                if op0.kind == .Reg {
+                    if jt_gpr_idx(op0.reg) is .Some(dst) {
+                        let is32 = op0.reg.bit_width() == 32u16
+                        let nv = if op1.kind == .Reg {
+                            match jt_gpr_idx(op1.reg) {
+                                .Some(src) => {
+                                    if src == dst {
+                                        jt_const(0u64)
+                                    } else if regs.regs[dst].tag == JT_CONST && regs.regs[src].tag == JT_CONST {
+                                        if is32 {
+                                            jt_const((regs.regs[dst].base_va.to_u32() - regs.regs[src].base_va.to_u32()).to_u64())
+                                        } else {
+                                            jt_const(regs.regs[dst].base_va - regs.regs[src].base_va)
+                                        }
+                                    } else if jt_make_target_from_off(regs.regs[src], regs.regs[dst], dst, true, mod_base) is .Some(t) {
+                                        t
+                                    } else {
+                                        jt_unknown()
+                                    }
+                                }
+                                .None => jt_unknown()
+                            }
+                        } else if op1.kind == .Imm {
+                            let dv = regs.regs[dst]
+                            if dv.tag == JT_CONST {
+                                if is32 {
+                                    jt_const((dv.base_va.to_u32() - op1.imm.to_u32()).to_u64())
+                                } else {
+                                    jt_const(dv.base_va - op1.imm)
+                                }
+                            } else if dv.tag == JT_INDEX {
+                                let sd = if is32 { op1.imm.to_u32().cast_signed().to_i64() } else { op1.imm.cast_signed() }
+                                jt_adjust_index(dv, 0i64 - sd)
+                            } else {
+                                jt_unknown()
+                            }
+                        } else {
+                            jt_unknown()
+                        }
+                        clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                    }
+                }
+            }
+            .Xor => {
+                if op0.kind == .Reg {
+                    if jt_gpr_idx(op0.reg) is .Some(dst) {
+                        let is_self = op1.kind == .Reg && jt_gpr_idx(op1.reg) == .Some(dst)
+                        clobber_reg(mut regs, mut alias, mut lc, dst, if is_self { jt_const(0u64) } else { jt_unknown() })
+                    }
+                }
+            }
+            .Shl | .Sal => {
+                if op0.kind == .Reg {
+                    if jt_gpr_idx(op0.reg) is .Some(dst) {
+                        let nv = if op1.kind == .Imm && (op1.imm == 1u64 || op1.imm == 2u64 || op1.imm == 3u64) {
+                            let scale = (1u64 << op1.imm).to_u8()
+                            let (hi, iva, ie, hb, bnd) = jt_extract_idx(regs.regs[dst])
+                            JtVal {
+                                indir_va: iva
+                                bound: bnd
+                                tag: JT_SCALED_INDEX
+                                stride: scale
+                                flags: (if hi { JTF_HAS_INDIR } else { 0u8 }) | (if hb { JTF_HAS_BOUND } else { 0u8 })
+                                extra: jt_pack_extra(ie, 0u8)
+                            }
+                        } else {
+                            jt_unknown()
+                        }
+                        clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                    }
+                }
+            }
+            .And => {
+                if op0.kind == .Reg {
+                    if jt_gpr_idx(op0.reg) is .Some(dst) {
+                        let nv = if op1.kind == .Imm && op1.imm > 0u64 && op1.imm < MAX_JUMP_TABLE_ENTRIES {
+                            jt_index(true, op1.imm.to_u32() + 1u32)
+                        } else {
+                            jt_unknown()
+                        }
+                        clobber_reg(mut regs, mut alias, mut lc, dst, nv)
+                    }
+                }
+            }
+            .Test | .Nop | .Push | .Jmp | .Ret | .Int3 | .Ud2 | .Hlt => {}
+            .Call => {
+                // Win64 ABI volatile registers are clobbered; callee-saved registers survive.
+                let volatiles: [u64; 7] = [0u64, 1u64, 2u64, 8u64, 9u64, 10u64, 11u64]
+                for vr in volatiles {
+                    clobber_reg(mut regs, mut alias, mut lc, vr, jt_unknown())
+                }
+            }
+            .Xchg => {
+                if op0.kind == .Reg {
+                    if jt_gpr_idx(op0.reg) is .Some(r) {
+                        clobber_reg(mut regs, mut alias, mut lc, r, jt_unknown())
+                    }
+                }
+                if op1.kind == .Reg {
+                    if jt_gpr_idx(op1.reg) is .Some(r) {
+                        clobber_reg(mut regs, mut alias, mut lc, r, jt_unknown())
+                    }
+                }
+            }
+            .Mul | .Div | .Idiv | .Cdq | .Cqo => {
+                clobber_reg(mut regs, mut alias, mut lc, 0u64, jt_unknown())
+                clobber_reg(mut regs, mut alias, mut lc, 2u64, jt_unknown())
+            }
+            _ => {
+                if ins.flow != .ConditionalBranch && ins.op_count > 0u8 && op0.kind == .Reg {
+                    if jt_gpr_idx(op0.reg) is .Some(dst) {
+                        clobber_reg(mut regs, mut alias, mut lc, dst, jt_unknown())
+                    }
+                }
+            }
+        }
+    }
+
+    let last = insns[n - 1u64]
+    match last.flow {
+        .Next | .IndirectCall | .Call => {
+            JtBlockAnalysis { taken_regs: .None, fall_regs: jt_regs_pack(regs), jt_targets: [], ends_indirect_jmp: false }
+        }
+        .UnconditionalBranch => {
+            JtBlockAnalysis { taken_regs: jt_regs_pack(regs), fall_regs: .None, jt_targets: [], ends_indirect_jmp: false }
+        }
+        .ConditionalBranch => {
+            let taken = jt_regs_clone(regs)
+            let fall = jt_regs_clone(regs)
+            if lc.valid {
+                let bound_le: Option<u32> = if lc.imm < MAX_JUMP_TABLE_ENTRIES { .Some(lc.imm.to_u32() + 1u32) } else { .None }
+                let bound_lt: Option<u32> = if lc.imm > 0u64 && lc.imm <= MAX_JUMP_TABLE_ENTRIES { .Some(lc.imm.to_u32()) } else { .None }
+                let cc = if lc.reversed { jt_flip_cc(last.cond) } else { last.cond }
+                let (taken_b, fall_b): (Option<u32>, Option<u32>) = match cc {
+                    .A | .G => (.None, bound_le)
+                    .AE | .GE => (.None, bound_lt)
+                    .BE | .LE => (bound_le, .None)
+                    .B | .L => (bound_lt, .None)
+                    _ => (.None, .None)
+                }
+                if taken_b is .Some(b) {
+                    for r in 0u64..16u64 {
+                        if (lc.mask & (1u16 << r.to_u16())) != 0u16 {
+                            taken.regs[r] = jt_index(true, b)
+                        }
+                    }
+                }
+                if fall_b is .Some(b) {
+                    for r in 0u64..16u64 {
+                        if (lc.mask & (1u16 << r.to_u16())) != 0u16 {
+                            fall.regs[r] = jt_index(true, b)
+                        }
+                    }
+                }
+            }
+            JtBlockAnalysis {
+                taken_regs: jt_regs_pack(taken)
+                fall_regs: jt_regs_pack(fall)
+                jt_targets: []
+                ends_indirect_jmp: false
+            }
+        }
+        .IndirectBranch => {
+            if last.mnemonic != .Jmp {
+                return JtBlockAnalysis { taken_regs: .None, fall_regs: .None, jt_targets: [], ends_indirect_jmp: false }
+            }
+            let op0 = last.op(0u8)
+            let kind = if op0.kind == .Reg {
+                match jt_gpr_idx(op0.reg) {
+                    .Some(r) => regs.regs[r]
+                    .None => jt_unknown()
+                }
+            } else if op0.kind == .Mem {
+                let ms = if op0.mem.size_bytes == 0u8 && op0.width_bits == 64u16 { 8u8 } else { op0.mem.size_bytes }
+                jt_eval_mem_load(op0.mem, ms, regs, false, mod_base, img_size)
+            } else {
+                jt_unknown()
+            }
+            let targets = resolve_jt_targets(kind, data, exec_spans, ro_spans, pdata, cur_root, mod_base, pref_base, img_size)
+            JtBlockAnalysis { taken_regs: .None, fall_regs: .None, jt_targets: move targets, ends_indirect_jmp: true }
+        }
+        _ => JtBlockAnalysis { taken_regs: .None, fall_regs: .None, jt_targets: [], ends_indirect_jmp: false }
+    }
+}

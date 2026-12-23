@@ -1,0 +1,191 @@
+/// Age- and size-bounded LRU eviction sweep for the AOT cache directory.
+///
+/// Evicts stale `.aot` cache files (and `profile/*.tsv` files) older than `max_age_secs`
+/// first, then evicts the least recently modified remaining files until total retained
+/// bytes fit within `max_bytes` (default: 30 days / 4 GiB).
+///
+/// Active temp-file safety: sibling atomic-write staging files matching `*.tmp-*` (such
+/// as `<dest>.tmp-<pid>-<nonce>`) are NEVER entered into the `max_bytes` LRU budget and
+/// are only removed once their age reaches `tmp_orphan_age_secs` (default: 1 hour),
+/// fixing the bug where sweeping could delete another live process's in-flight temp file.
+/// Symlinks, `session.lock`, `session.strikes`, and unrelated files are always preserved.
+namespace x86_aot_cache
+
+/// Default total cache size cap (`4 GiB`).
+pub const DEFAULT_LRU_MAX_BYTES: u64 = 4u64 << 30
+
+/// Default maximum age before a cache file is expired (`30` days in seconds).
+pub const DEFAULT_LRU_MAX_AGE_SECS: u64 = 30u64 * 24u64 * 3600u64
+
+/// Default minimum age before an orphan `*.tmp-*` staging file may be unlinked (`1` hour).
+pub const DEFAULT_TMP_ORPHAN_AGE_SECS: u64 = 3600u64
+
+priv const NANOS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Summary counters returned by `sweep_cache_dir` / `sweep_cache_dir_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct SweepReport {
+    pub removed_files: u64 = 0u64
+    pub removed_bytes: u64 = 0u64
+    pub kept_files: u64 = 0u64
+    pub kept_bytes: u64 = 0u64
+    pub removed_orphan_temps: u64 = 0u64
+    pub preserved_active_temps: u64 = 0u64
+}
+
+priv struct SweepCandidate {
+    path: str
+    len: u64
+    mtime_ns: i64
+    age_secs: u64
+    is_tsv: bool
+}
+
+@overflow(wrap)
+priv fn age_secs_from_ns(now_ns: i64, mtime_ns: i64) -> u64 {
+    if now_ns <= mtime_ns {
+        return 0u64
+    }
+    let delta: u64 = if mtime_ns >= 0i64 || now_ns <= 0i64 {
+        (now_ns - mtime_ns).cast_unsigned()
+    } else {
+        now_ns.cast_unsigned() + (0i64 - mtime_ns).cast_unsigned()
+    }
+    delta / NANOS_PER_SEC
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = std.num.min(ab.len(), bb.len())
+    for i in 0u64..n {
+        if ab[i] < bb[i] {
+            return .Less
+        }
+        if ab[i] > bb[i] {
+            return .Greater
+        }
+    }
+    cmp_u64(ab.len(), bb.len())
+}
+
+priv fn is_staging_temp_name(name: str) -> bool {
+    name.contains(".tmp-")
+}
+
+priv fn scan_sweep_dir(
+    dir: str,
+    is_profile_dir: bool,
+    now_ns: i64,
+    tmp_orphan_age_secs: u64,
+    mut candidates: Vec<SweepCandidate>,
+    mut report: SweepReport,
+) needs { std.sys.Fs } {
+    let .Ok(st_dir) = try std.sys.Fs.lstat(dir) else { return }
+    if st_dir.kind != .Dir {
+        return
+    }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    for i in 0u64..entries.len() {
+        let ename = entries[i].name
+        let full = std.path.join(dir, ename)
+        let .Ok(st) = try std.sys.Fs.lstat(full) else { continue }
+        if st.kind != .File {
+            continue
+        }
+        let age = age_secs_from_ns(now_ns, st.modified.ns)
+        if is_staging_temp_name(ename) {
+            if age >= tmp_orphan_age_secs {
+                if (try std.sys.Fs.remove(full)).is_ok() {
+                    report.removed_orphan_temps += 1u64
+                    report.removed_files += 1u64
+                    report.removed_bytes = std.u64.saturating_add(report.removed_bytes, st.len)
+                } else {
+                    report.preserved_active_temps += 1u64
+                }
+            } else {
+                report.preserved_active_temps += 1u64
+            }
+            continue
+        }
+        let is_aot = !is_profile_dir && ename.ends_with(".aot")
+        let is_tsv = is_profile_dir && ename.ends_with(".tsv")
+        if !is_aot && !is_tsv {
+            continue
+        }
+        candidates.push(SweepCandidate {
+            path: move full
+            len: st.len
+            mtime_ns: st.modified.ns
+            age_secs: age
+            is_tsv
+        })
+    }
+}
+
+/// Deterministic LRU cache sweep evaluated against an explicit UTC timestamp `now_ns`
+/// (nanoseconds since Unix epoch) and `tmp_orphan_age_secs` orphan temp cutoff.
+/// Returns an empty `SweepReport` when `dir` does not exist; rejects symlinked `dir`.
+pub fn sweep_cache_dir_at(
+    dir: str,
+    now_ns: i64,
+    max_bytes: u64,
+    max_age_secs: u64,
+    tmp_orphan_age_secs: u64,
+) -> SweepReport needs { std.sys.Fs } fails { AotCacheError } {
+    validate_cache_dir(dir)?
+    check_dir_not_symlink(dir, false)?
+    let report = SweepReport {}
+    if !((try std.sys.Fs.lstat(dir)) is .Ok(st) && st.kind == .Dir) {
+        return report
+    }
+    let candidates: Vec<SweepCandidate> = []
+    scan_sweep_dir(dir, false, now_ns, tmp_orphan_age_secs, mut candidates, mut report)
+    scan_sweep_dir(std.path.join(dir, PROFILE_SUBDIR), true, now_ns, tmp_orphan_age_secs, mut candidates, mut report)
+
+    // Order oldest first; break ties deterministically with `.aot` before `.tsv`, then path.
+    candidates.sort_unstable_by { a, b =>
+        if a.mtime_ns < b.mtime_ns {
+            .Less
+        } else if a.mtime_ns > b.mtime_ns {
+            .Greater
+        } else if a.is_tsv != b.is_tsv {
+            if a.is_tsv { .Greater } else { .Less }
+        } else {
+            cmp_str(a.path, b.path)
+        }
+    }
+
+    let kept_bytes: u64 = 0u64
+    let kept_files: u64 = 0u64
+    for c in candidates {
+        kept_bytes = std.u64.saturating_add(kept_bytes, c.len)
+        kept_files += 1u64
+    }
+    for i in 0u64..candidates.len() {
+        let c = candidates[i]
+        let expired = c.age_secs > max_age_secs
+        let over_cap = kept_bytes > max_bytes
+        if (expired || over_cap) && (try std.sys.Fs.remove(c.path)).is_ok() {
+            report.removed_files += 1u64
+            report.removed_bytes = std.u64.saturating_add(report.removed_bytes, c.len)
+            kept_bytes = std.u64.saturating_sub(kept_bytes, c.len)
+            kept_files = std.u64.saturating_sub(kept_files, 1u64)
+        }
+    }
+    report.kept_files = kept_files
+    report.kept_bytes = kept_bytes
+    report
+}
+
+/// Evict cache files in `dir` (and `dir/profile`) older than `max_age_secs` and then
+/// least-recently-modified files above `max_bytes`, removing only orphan `*.tmp-*` files
+/// at least `DEFAULT_TMP_ORPHAN_AGE_SECS` (1 hour) old.
+pub fn sweep_cache_dir(
+    dir: str,
+    max_bytes: u64,
+    max_age_secs: u64,
+) -> SweepReport needs { std.sys.Fs, std.sys.Clock } fails { AotCacheError } {
+    let now_ns = std.sys.Clock.wall().ns
+    sweep_cache_dir_at(dir, now_ns, max_bytes, max_age_secs, DEFAULT_TMP_ORPHAN_AGE_SECS)?
+}
