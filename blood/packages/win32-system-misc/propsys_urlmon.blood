@@ -1,0 +1,2013 @@
+/// Clean-room MIT/Apache-2.0 implementations of `propsys.dll` (13 exports +
+/// `IPropertyStore` 8-slot COM object on a `PROT_RW` vtable) and `urlmon.dll`
+/// (15 exports + `IMoniker` 23-slot COM object on a `PROT_RW` vtable).
+///
+/// Offline, zero-network, strictly spec-first:
+/// - `PSCreateMemoryPropertyStore` creates a deep-copying in-memory
+///   `IPropertyStore` (`QI`, `AddRef`, `Release`, `GetCount`, `GetAt`,
+///   `GetValue`, `SetValue`, `Commit`).
+/// - `PropVariantTo*` / `InitPropVariantFrom*` handle Win64 24-byte
+///   `PROPVARIANT` layouts unaligned-safely, converting `VT_EMPTY` to `0` /
+///   `FALSE` / `""` with `S_OK` per Microsoft Learn, and returning
+///   `DISP_E_OVERFLOW` on range overflow or `TYPE_E_TYPEMISMATCH` on
+///   incompatible variants.
+/// - `CoInternetParseUrl` / `CoInternetParseIUri` implement `PARSE_CANONICALIZE`,
+///   `PARSE_ROOTDOCUMENT`, `PARSE_ENCODE` (`PARSE_ENCODE_IS_UNESCAPE = 7`, which
+///   unescapes per real Windows `urlmon.h` ABI), `PARSE_DECODE`
+///   (`PARSE_DECODE_IS_ESCAPE = 8`, which escapes), `PARSE_PATH_FROM_URL`,
+///   `PARSE_SCHEMA`, `PARSE_DOMAIN`, `PARSE_ESCAPE` (`18`), and
+///   `PARSE_UNESCAPE` (`19`).
+/// - `FindMimeFromData` sniffs PNG, JPEG, GIF, PDF, ZIP, XML, HTML, plain text,
+///   and `application/octet-stream` (plus proposed MIME / URL extension fallback
+///   when the buffer is empty).
+/// - Network-bound download APIs (`URLDownloadToFile{A,W}`,
+///   `URLDownloadToCacheFile{A,W}`, `URLOpenBlockingStream{A,W}`) honestly return
+///   `INET_E_DOWNLOAD_FAILURE` (`0x800C_0008`); `IMoniker::BindToStorage` and
+///   `CoInternetCreateSecurityManager` return `E_NOTIMPL`.
+namespace win32_system_misc
+
+// ---------------------------------------------------------------------------
+// `propsys.dll` & COM constants (`propsys.h`, `wtypes.h`, `objidl.h`)
+// ---------------------------------------------------------------------------
+
+pub const PROPERTYKEY_SIZE: u64 = 20
+pub const PROPVARIANT_SIZE: u64 = 24
+pub const PKEYSTR_MAX: u64 = 50
+priv const MAX_PROPVARIANT_BLOB_BYTES: u64 = 16 * 1024 * 1024
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_NULL: u16 = 1u16
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_R4: u16 = 4u16
+pub const VT_R8: u16 = 5u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_I1: u16 = 16u16
+pub const VT_UI1: u16 = 17u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_I8: u16 = 20u16
+pub const VT_UI8: u16 = 21u16
+pub const VT_INT: u16 = 22u16
+pub const VT_UINT: u16 = 23u16
+pub const VT_LPSTR: u16 = 30u16
+pub const VT_LPWSTR: u16 = 31u16
+pub const VT_FILETIME: u16 = 64u16
+pub const VT_BLOB: u16 = 65u16
+pub const VT_CLSID: u16 = 72u16
+
+/// `IID_IPropertyStore` (`{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}`).
+pub const IID_IPROPERTYSTORE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x886D_8EEBu32
+    data2: 0x8CF2u16
+    data3: 0x4446u16
+    data4: [0x8Du8, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99]
+}
+
+/// `IID_IPersist` (`{0000010C-0000-0000-C000-000000000046}`).
+pub const IID_IPERSIST: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_010Cu32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// `IID_IPersistStream` (`{00000109-0000-0000-C000-000000000046}`).
+pub const IID_IPERSISTSTREAM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0109u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// `IID_IMoniker` (`{0000000F-0000-0000-C000-000000000046}`).
+pub const IID_IMONIKER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_000Fu32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// `CLSID_StdURLMoniker` (`{79EAC9E0-BAF9-11CE-8C82-00AA004BA90B}`).
+pub const CLSID_STDURLMONIKER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x79EA_C9E0u32
+    data2: 0xBAF9u16
+    data3: 0x11CEu16
+    data4: [0x8Cu8, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B]
+}
+
+/// `MKSYS_URLMONIKER` (`6`, `objidl.h`).
+pub const MKSYS_URLMONIKER: u32 = 6u32
+
+// ---------------------------------------------------------------------------
+// `urlmon.dll` constants (`urlmon.h`)
+// ---------------------------------------------------------------------------
+
+pub const PARSE_CANONICALIZE: u32 = 1u32
+pub const PARSE_ROOTDOCUMENT: u32 = 4u32
+/// Real Windows `urlmon.h` ABI: `PARSE_ENCODE` (7) is `PARSE_ENCODE_IS_UNESCAPE` (unescapes).
+pub const PARSE_ENCODE_IS_UNESCAPE: u32 = 7u32
+pub const PARSE_ENCODE: u32 = 7u32
+/// Real Windows `urlmon.h` ABI: `PARSE_DECODE` (8) is `PARSE_DECODE_IS_ESCAPE` (escapes).
+pub const PARSE_DECODE_IS_ESCAPE: u32 = 8u32
+pub const PARSE_DECODE: u32 = 8u32
+pub const PARSE_PATH_FROM_URL: u32 = 9u32
+pub const PARSE_SCHEMA: u32 = 13u32
+pub const PARSE_DOMAIN: u32 = 15u32
+pub const PARSE_ESCAPE: u32 = 18u32
+pub const PARSE_UNESCAPE: u32 = 19u32
+
+pub const URL_MK_LEGACY: u32 = 0u32
+pub const URL_MK_UNIFORM: u32 = 1u32
+pub const URL_MK_NO_CANONICALIZE: u32 = 2u32
+
+/// Generic User-Agent returned by `ObtainUserAgentString`.
+pub const DEFAULT_USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+
+priv const MAX_MIME_SNIFF_BYTES: u64 = 4096
+
+// ---------------------------------------------------------------------------
+// `PROPERTYKEY` and standard `System.*` keys (Microsoft Learn `propkey.h`)
+// ---------------------------------------------------------------------------
+
+/// Win32 `PROPERTYKEY` (20 bytes: 16-byte `GUID fmtid` + 4-byte `DWORD pid`).
+@derive(Copy, Eq, Hash, Show)
+pub struct PropertyKey {
+    pub fmtid: port_bytes.Guid
+    pub pid: u32
+}
+
+/// Construct a `PropertyKey` from its format GUID and property identifier.
+pub fn PropertyKey.new(fmtid: port_bytes.Guid, pid: u32) -> PropertyKey {
+    PropertyKey { fmtid, pid }
+}
+
+/// Decode a 20-byte `PROPERTYKEY` from `data` at `offset` (unaligned-safe).
+pub fn PropertyKey.read_le(data: [u8], offset: u64) -> PropertyKey fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, PROPERTYKEY_SIZE, data.len())?
+    PropertyKey {
+        fmtid: port_bytes.read_guid_le(data, offset)?
+        pid: port_bytes.read_u32_le(data, offset + 16)?
+    }
+}
+
+/// Encode a 20-byte `PROPERTYKEY` into `dst` at `offset`.
+pub fn PropertyKey.write_le(k: PropertyKey, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, PROPERTYKEY_SIZE, dst.len())?
+    let gb = k.fmtid.to_le_bytes()
+    for i in 0u64..16u64 {
+        dst[offset + i] = gb[i]
+    }
+    port_bytes.write_u32_le(mut dst, offset + 16, k.pid)?
+}
+
+priv fn guest_read_property_key(va: u64) -> Option<PropertyKey> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 20] = [0u8; 20]
+    if !guest_read_exact(va, mut buf) { return .None }
+    (try PropertyKey.read_le(buf, 0)).ok()
+}
+
+priv fn guest_write_property_key(va: u64, k: PropertyKey) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 20] = [0u8; 20]
+    if (try k.write_le(mut buf, 0)).is_err() { return false }
+    guest_write_exact(va, buf)
+}
+
+pub const PKEY_TITLE: PropertyKey = PropertyKey {
+    fmtid: port_bytes.Guid {
+        data1: 0xF29F_85E0u32
+        data2: 0x4FF9u16
+        data3: 0x1068u16
+        data4: [0xABu8, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9]
+    }
+    pid: 2u32
+}
+
+pub const PKEY_ITEM_NAME_DISPLAY: PropertyKey = PropertyKey {
+    fmtid: port_bytes.Guid {
+        data1: 0xB725_F130u32
+        data2: 0x47EFu16
+        data3: 0x101Au16
+        data4: [0xA5u8, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC]
+    }
+    pid: 10u32
+}
+
+pub const PKEY_SIZE: PropertyKey = PropertyKey {
+    fmtid: port_bytes.Guid {
+        data1: 0xB725_F130u32
+        data2: 0x47EFu16
+        data3: 0x101Au16
+        data4: [0xA5u8, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC]
+    }
+    pid: 12u32
+}
+
+pub const PKEY_DATE_MODIFIED: PropertyKey = PropertyKey {
+    fmtid: port_bytes.Guid {
+        data1: 0xB725_F130u32
+        data2: 0x47EFu16
+        data3: 0x101Au16
+        data4: [0xA5u8, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC]
+    }
+    pid: 14u32
+}
+
+pub const PKEY_APP_USER_MODEL_ID: PropertyKey = PropertyKey {
+    fmtid: port_bytes.Guid {
+        data1: 0x9F4C_2855u32
+        data2: 0x9F79u16
+        data3: 0x4B39u16
+        data4: [0xA8u8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3]
+    }
+    pid: 5u32
+}
+
+pub const PKEY_FILE_NAME: PropertyKey = PropertyKey {
+    fmtid: port_bytes.Guid {
+        data1: 0x41CF_5AE0u32
+        data2: 0xF75Au16
+        data3: 0x4806u16
+        data4: [0xBDu8, 0x87, 0x59, 0xC7, 0xD9, 0x24, 0x8E, 0xB9]
+    }
+    pid: 100u32
+}
+
+pub const PKEY_ITEM_PATH_DISPLAY: PropertyKey = PropertyKey {
+    fmtid: port_bytes.Guid {
+        data1: 0xE3E0_584Cu32
+        data2: 0xB788u16
+        data3: 0x4A5Au16
+        data4: [0xBBu8, 0x20, 0x7F, 0x5A, 0x44, 0xC9, 0xAC, 0xDD]
+    }
+    pid: 7u32
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM object slots (referenced by `SystemMiscState` in `lib.blood`)
+// ---------------------------------------------------------------------------
+
+priv enum StoredPropValue {
+    Empty
+    Scalar { vt: u16, lo: u64 }
+    AnsiStr { bytes: Vec<u8> }
+    WideStr { text: str }
+    Blob { bytes: Vec<u8> }
+    Clsid { guid: port_bytes.Guid }
+}
+
+priv struct PropEntry {
+    key: PropertyKey
+    value: StoredPropValue
+}
+
+priv struct PropStoreSlot {
+    alive: bool
+    gen: u32
+    refcount: u32
+    va: u64
+    entries: Vec<PropEntry>
+}
+
+priv fn PropStoreSlot.empty(gen: u32) -> PropStoreSlot {
+    PropStoreSlot { alive: false, gen, refcount: 0u32, va: 0u64, entries: Vec.new() }
+}
+
+priv struct MonikerSlot {
+    alive: bool
+    gen: u32
+    refcount: u32
+    va: u64
+    url: str
+}
+
+priv fn MonikerSlot.empty(gen: u32) -> MonikerSlot {
+    MonikerSlot { alive: false, gen, refcount: 0u32, va: 0u64, url: "" }
+}
+
+// ---------------------------------------------------------------------------
+// `PROPVARIANT` unaligned codecs & coercions
+// ---------------------------------------------------------------------------
+
+priv fn read_raw_propvar(va: u64) -> Option<(u16, u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 24] = [0u8; 24]
+    if !guest_read_exact(va, mut buf) { return .None }
+    let vt = std.bytes.load_u16_le(buf, 0)
+    let lo = std.bytes.load_u64_le(buf, 8)
+    let hi = std.bytes.load_u64_le(buf, 16)
+    .Some((vt, lo, hi))
+}
+
+priv fn write_raw_propvar(va: u64, vt: u16, lo: u64, hi: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 24] = [0u8; 24]
+    std.bytes.store_u16_le_slice(mut buf, 0, vt)
+    std.bytes.store_u64_le_slice(mut buf, 8, lo)
+    std.bytes.store_u64_le_slice(mut buf, 16, hi)
+    guest_write_exact(va, buf)
+}
+
+priv fn decode_stored_propvar(
+    va: u64,
+) -> Result<StoredPropValue, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some((vt, lo, hi)) = read_raw_propvar(va) else { return .Err(E_POINTER) }
+    match vt {
+        VT_EMPTY => .Ok(.Empty)
+        VT_NULL => .Ok(.Scalar { vt: VT_NULL, lo: 0u64 })
+        VT_I1 | VT_UI1 => .Ok(.Scalar { vt, lo: lo & 0xFFu64 })
+        VT_I2 | VT_UI2 | VT_BOOL => .Ok(.Scalar { vt, lo: lo & 0xFFFFu64 })
+        VT_I4 | VT_UI4 | VT_INT | VT_UINT | VT_R4 => .Ok(.Scalar { vt, lo: lo & 0xFFFF_FFFFu64 })
+        VT_I8 | VT_UI8 | VT_R8 | VT_FILETIME => .Ok(.Scalar { vt, lo })
+        VT_LPWSTR | VT_BSTR => {
+            if lo == 0 {
+                return .Ok(.WideStr { text: "" })
+            }
+            let .Some(s) = guest_read_str_w(lo) else { return .Err(E_INVALIDARG) }
+            .Ok(.WideStr { text: move s })
+        }
+        VT_LPSTR => {
+            if lo == 0 {
+                return .Ok(.AnsiStr { bytes: Vec.new() })
+            }
+            let .Ok(raw) = (try win32_rt_base.read_cstr_bytes(lo, MAX_GUEST_CSTR_BYTES)) else {
+                return .Err(E_INVALIDARG)
+            }
+            .Ok(.AnsiStr { bytes: move raw })
+        }
+        VT_BLOB => {
+            let cb = low_u32(lo).to_u64()
+            if cb > MAX_PROPVARIANT_BLOB_BYTES {
+                return .Err(E_INVALIDARG)
+            }
+            if cb == 0 {
+                return .Ok(.Blob { bytes: Vec.new() })
+            }
+            if hi == 0 {
+                return .Err(E_INVALIDARG)
+            }
+            let data = Vec.zeroed_u8(cb)
+            if !guest_read_exact(hi, mut data.view_of_mut()) {
+                return .Err(E_INVALIDARG)
+            }
+            .Ok(.Blob { bytes: move data })
+        }
+        VT_CLSID => {
+            let .Some(g) = guest_read_guid(lo) else { return .Err(E_INVALIDARG) }
+            .Ok(.Clsid { guid: g })
+        }
+        _ => .Err(DISP_E_BADVARTYPE)
+    }
+}
+
+priv fn write_stored_propvar(
+    mut state: SystemMiscState,
+    dst_va: u64,
+    val: StoredPropValue,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match val {
+        .Empty => if write_raw_propvar(dst_va, VT_EMPTY, 0u64, 0u64) { S_OK } else { E_POINTER }
+        .Scalar { vt, lo } => if write_raw_propvar(dst_va, vt, lo, 0u64) { S_OK } else { E_POINTER }
+        .WideStr { text } => {
+            let .Some(ptr) = prop_alloc_wstr(mut state, text) else { return E_OUTOFMEMORY }
+            if write_raw_propvar(dst_va, VT_LPWSTR, ptr, 0u64) { S_OK } else { E_POINTER }
+        }
+        .AnsiStr { bytes } => {
+            let out = std.bytes.Bytes.with_capacity(bytes.len() + 1)
+            out.push_bytes(bytes.view_of())
+            out.push_byte(0u8)
+            let .Some(ptr) = prop_alloc_bytes(mut state, out.view_of()) else { return E_OUTOFMEMORY }
+            if write_raw_propvar(dst_va, VT_LPSTR, ptr, 0u64) { S_OK } else { E_POINTER }
+        }
+        .Blob { bytes } => {
+            let cb = bytes.len()
+            let ptr: u64 = if cb == 0 {
+                0u64
+            } else {
+                let .Some(p) = prop_alloc_bytes(mut state, bytes.view_of()) else { return E_OUTOFMEMORY }
+                p
+            }
+            if write_raw_propvar(dst_va, VT_BLOB, cb, ptr) { S_OK } else { E_POINTER }
+        }
+        .Clsid { guid } => {
+            let raw = guid.to_le_bytes()
+            let .Some(ptr) = prop_alloc_bytes(mut state, raw) else { return E_OUTOFMEMORY }
+            if write_raw_propvar(dst_va, VT_CLSID, ptr, 0u64) { S_OK } else { E_POINTER }
+        }
+    }
+}
+
+priv fn propvar_read_str_opt(vt: u16, lo: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if vt == VT_LPWSTR || vt == VT_BSTR {
+        if lo == 0 { return .Some("") }
+        return guest_read_str_w(lo)
+    }
+    if vt == VT_LPSTR {
+        if lo == 0 { return .Some("") }
+        return guest_read_str_a_lossy(lo)
+    }
+    .None
+}
+
+priv fn parse_propvar_i64(va: u64) -> Result<i64, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some((vt, lo, _)) = read_raw_propvar(va) else { return .Err(E_INVALIDARG) }
+    match vt {
+        VT_EMPTY => .Ok(0i64)
+        VT_I1 => .Ok((lo & 0xFFu64).to_u8().to_i8().to_i64())
+        VT_UI1 => .Ok((lo & 0xFFu64).cast_signed())
+        VT_I2 => .Ok((lo & 0xFFFFu64).to_u16().to_i16().to_i64())
+        VT_UI2 => .Ok((lo & 0xFFFFu64).cast_signed())
+        VT_BOOL => .Ok(if (lo & 0xFFFFu64) != 0u64 { -1i64 } else { 0i64 })
+        VT_I4 | VT_INT => .Ok(low_u32(lo).cast_signed().to_i64())
+        VT_UI4 | VT_UINT => .Ok((lo & 0xFFFF_FFFFu64).cast_signed())
+        VT_I8 => .Ok(lo.cast_signed())
+        VT_UI8 => {
+            if lo > std.i64.MAX.cast_unsigned() {
+                .Err(DISP_E_OVERFLOW)
+            } else {
+                .Ok(lo.cast_signed())
+            }
+        }
+        VT_LPWSTR | VT_BSTR | VT_LPSTR => {
+            let .Some(s) = propvar_read_str_opt(vt, lo) else { return .Err(TYPE_E_TYPEMISMATCH) }
+            let trimmed = s.trim()
+            try {
+                .Ok(std.num.parse_i64(trimmed)?)
+            } catch {
+                std.Overflow { .. } => .Err(DISP_E_OVERFLOW)
+                std.Malformed { .. } => .Err(TYPE_E_TYPEMISMATCH)
+            }
+        }
+        _ => .Err(TYPE_E_TYPEMISMATCH)
+    }
+}
+
+priv fn parse_propvar_u64(va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some((vt, lo, _)) = read_raw_propvar(va) else { return .Err(E_INVALIDARG) }
+    match vt {
+        VT_EMPTY => .Ok(0u64)
+        VT_UI1 => .Ok(lo & 0xFFu64)
+        VT_UI2 => .Ok(lo & 0xFFFFu64)
+        VT_UI4 | VT_UINT => .Ok(lo & 0xFFFF_FFFFu64)
+        VT_UI8 => .Ok(lo)
+        VT_I1 | VT_I2 | VT_BOOL | VT_I4 | VT_INT | VT_I8 => {
+            let signed = match parse_propvar_i64(va) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if signed < 0 { .Err(DISP_E_OVERFLOW) } else { .Ok(signed.cast_unsigned()) }
+        }
+        VT_LPWSTR | VT_BSTR | VT_LPSTR => {
+            let .Some(s) = propvar_read_str_opt(vt, lo) else { return .Err(TYPE_E_TYPEMISMATCH) }
+            let trimmed = s.trim()
+            try {
+                .Ok(std.num.parse_u64(trimmed)?)
+            } catch {
+                std.Overflow { .. } => .Err(DISP_E_OVERFLOW)
+                std.Malformed { .. } => .Err(TYPE_E_TYPEMISMATCH)
+            }
+        }
+        _ => .Err(TYPE_E_TYPEMISMATCH)
+    }
+}
+
+priv fn format_propvar_string(va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some((vt, lo, _)) = read_raw_propvar(va) else { return .Err(E_INVALIDARG) }
+    match vt {
+        VT_EMPTY | VT_NULL => .Ok("")
+        VT_LPWSTR | VT_BSTR | VT_LPSTR => {
+            let .Some(s) = propvar_read_str_opt(vt, lo) else { return .Err(TYPE_E_TYPEMISMATCH) }
+            .Ok(move s)
+        }
+        VT_I1 | VT_I2 | VT_I4 | VT_INT | VT_I8 => {
+            let v = match parse_propvar_i64(va) {
+                .Ok(n) => n
+                .Err(e) => return .Err(e)
+            }
+            let s: str = ""
+            std.text.push_i64(mut s, v)
+            .Ok(move s)
+        }
+        VT_UI1 | VT_UI2 | VT_UI4 | VT_UINT | VT_UI8 => {
+            let v = match parse_propvar_u64(va) {
+                .Ok(n) => n
+                .Err(e) => return .Err(e)
+            }
+            let s: str = ""
+            std.text.push_u64(mut s, v)
+            .Ok(move s)
+        }
+        VT_BOOL => .Ok(if (lo & 0xFFFFu64) != 0u64 { "true" } else { "false" })
+        VT_CLSID => {
+            let .Some(g) = guest_read_guid(lo) else { return .Err(E_INVALIDARG) }
+            .Ok(format_braced_guid_upper(g))
+        }
+        _ => .Err(TYPE_E_TYPEMISMATCH)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IPropertyStore` COM object methods (8 vtable slots)
+// ---------------------------------------------------------------------------
+
+/// `IPropertyStore::QueryInterface`.
+pub fn propstore_query_interface(
+    mut state: SystemMiscState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(ppv_va, 0u64)
+    if riid_va == 0 {
+        return E_POINTER
+    }
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_PROPSTORE) else {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_IPROPERTYSTORE {
+        return E_NOINTERFACE
+    }
+    let idx = h.slot_idx.to_u64()
+    state.prop_stores[idx].refcount += 1u32
+    let _ = guest_write_u64(ppv_va, this_va)
+    S_OK
+}
+
+/// `IPropertyStore::AddRef`.
+pub fn propstore_add_ref(mut state: SystemMiscState, this_va: u64) -> u32 {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_PROPSTORE) else { return 0u32 }
+    let idx = h.slot_idx.to_u64()
+    state.prop_stores[idx].refcount += 1u32
+    state.prop_stores[idx].refcount
+}
+
+/// `IPropertyStore::Release`.
+pub fn propstore_release(
+    mut state: SystemMiscState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_PROPSTORE) else { return 0u32 }
+    let idx = h.slot_idx.to_u64()
+    let cur = state.prop_stores[idx].refcount
+    if cur > 1u32 {
+        state.prop_stores[idx].refcount = cur - 1u32
+        return cur - 1u32
+    }
+    let va = state.prop_stores[idx].va
+    let ng = next_gen(h.gen)
+    let _ = (try state.prop_stores.replace(idx, PropStoreSlot.empty(ng))).is_ok()
+    state.free_prop_stores.push(h.slot_idx)
+    if state.live_com_objects > 0u32 {
+        state.live_com_objects -= 1u32
+    }
+    retire_com_header(mut state, va)
+    0u32
+}
+
+/// `IPropertyStore::GetCount`.
+pub fn propstore_get_count(
+    state: SystemMiscState,
+    this_va: u64,
+    out_count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_count_va == 0 {
+        return E_POINTER
+    }
+    let _ = guest_write_u32(out_count_va, 0u32)
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_PROPSTORE) else {
+        return E_INVALIDARG
+    }
+    let n = state.prop_stores[h.slot_idx.to_u64()].entries.len()
+    if !guest_write_u32(out_count_va, low_u32(n)) {
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `IPropertyStore::GetAt`.
+pub fn propstore_get_at(
+    state: SystemMiscState,
+    this_va: u64,
+    index: u32,
+    out_key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_key_va == 0 {
+        return E_POINTER
+    }
+    let _ = guest_zero(out_key_va, PROPERTYKEY_SIZE)
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_PROPSTORE) else {
+        return E_INVALIDARG
+    }
+    let idx = h.slot_idx.to_u64()
+    let i = index.to_u64()
+    if i >= state.prop_stores[idx].entries.len() {
+        return E_INVALIDARG
+    }
+    let key = state.prop_stores[idx].entries[i].key
+    if !guest_write_property_key(out_key_va, key) {
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn clone_stored_propvar(v: StoredPropValue) -> StoredPropValue {
+    match v {
+        .Empty => .Empty
+        .Scalar { vt, lo } => .Scalar { vt, lo }
+        .AnsiStr { bytes } => .AnsiStr { bytes: bytes.clone() }
+        .WideStr { text } => .WideStr { text: text.clone() }
+        .Blob { bytes } => .Blob { bytes: bytes.clone() }
+        .Clsid { guid } => .Clsid { guid }
+    }
+}
+
+/// `IPropertyStore::GetValue`.
+pub fn propstore_get_value(
+    mut state: SystemMiscState,
+    this_va: u64,
+    key_va: u64,
+    out_pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_pv_va == 0 {
+        return E_POINTER
+    }
+    let _ = guest_zero(out_pv_va, PROPVARIANT_SIZE)
+    if key_va == 0 {
+        return E_POINTER
+    }
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_PROPSTORE) else {
+        return E_INVALIDARG
+    }
+    let .Some(key) = guest_read_property_key(key_va) else { return E_POINTER }
+    let idx = h.slot_idx.to_u64()
+    let n = state.prop_stores[idx].entries.len()
+    let found: Option<StoredPropValue> = .None
+    for i in 0u64..n {
+        if state.prop_stores[idx].entries[i].key == key {
+            found = .Some(clone_stored_propvar(state.prop_stores[idx].entries[i].value))
+            break
+        }
+    }
+    match move found {
+        .Some(v) => write_stored_propvar(mut state, out_pv_va, v)
+        .None => S_OK // Already zeroed to `VT_EMPTY` per Microsoft Learn.
+    }
+}
+
+/// `IPropertyStore::SetValue` (setting `VT_EMPTY` removes `key` from the memory store).
+pub fn propstore_set_value(
+    mut state: SystemMiscState,
+    this_va: u64,
+    key_va: u64,
+    pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if key_va == 0 || pv_va == 0 {
+        return E_POINTER
+    }
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_PROPSTORE) else {
+        return E_INVALIDARG
+    }
+    let .Some(key) = guest_read_property_key(key_va) else { return E_POINTER }
+    let decoded = match decode_stored_propvar(pv_va) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let idx = h.slot_idx.to_u64()
+    let is_empty = decoded is .Empty
+    let n = state.prop_stores[idx].entries.len()
+    for i in 0u64..n {
+        if state.prop_stores[idx].entries[i].key == key {
+            if is_empty {
+                let _ = (try state.prop_stores[idx].entries.remove(i)).is_ok()
+            } else {
+                let _ = (try state.prop_stores[idx].entries.replace(i, PropEntry { key, value: move decoded })).is_ok()
+            }
+            return S_OK
+        }
+    }
+    if !is_empty {
+        state.prop_stores[idx].entries.push(PropEntry { key, value: move decoded })
+    }
+    S_OK
+}
+
+/// `IPropertyStore::Commit` (in-memory store: no-op returning `S_OK`).
+pub fn propstore_commit(state: SystemMiscState, this_va: u64) -> i32 {
+    if resolve_com_handle(state, this_va, COM_KIND_PROPSTORE).is_none() {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `propsys.dll` (13 exports)
+// ---------------------------------------------------------------------------
+
+/// `PSCreateMemoryPropertyStore(riid, ppv) -> HRESULT`.
+pub fn ps_create_memory_property_store(
+    mut state: SystemMiscState,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(ppv_va, 0u64)
+    if riid_va == 0 {
+        return E_POINTER
+    }
+    if state.destroyed {
+        return E_UNEXPECTED
+    }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_IPROPERTYSTORE {
+        return E_NOINTERFACE
+    }
+    if !ensure_vtable_page(mut state) {
+        return E_OUTOFMEMORY
+    }
+    let .Some(obj_va) = alloc_com_header_va(mut state) else { return E_OUTOFMEMORY }
+    let (slot_idx, gen) = match state.free_prop_stores.try_pop() {
+        .Some(reused) => {
+            let g = state.prop_stores[reused.to_u64()].gen
+            (reused, if g == 0u32 { 1u32 } else { g })
+        }
+        .None => {
+            let fresh = state.prop_stores.len().to_u32()
+            state.prop_stores.push(PropStoreSlot.empty(1u32))
+            (fresh, 1u32)
+        }
+    }
+    let vtbl_va = state.vtable_va_propstore()
+    if !write_com_header(obj_va, vtbl_va, COM_KIND_PROPSTORE, slot_idx, gen) {
+        state.free_prop_stores.push(slot_idx)
+        return E_OUTOFMEMORY
+    }
+    let _ = (try state.prop_stores.replace(slot_idx.to_u64(), PropStoreSlot {
+        alive: true
+        gen
+        refcount: 1u32
+        va: obj_va
+        entries: Vec.new()
+    })).is_ok()
+    state.va_to_handle.insert(obj_va, ComHandle { kind: COM_KIND_PROPSTORE, slot_idx, gen })
+    state.live_com_objects += 1u32
+    let _ = guest_write_u64(ppv_va, obj_va)
+    S_OK
+}
+
+/// `PropVariantToInt32(propvarIn, plRet) -> HRESULT`.
+pub fn prop_variant_to_int32(
+    pv_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return E_POINTER }
+    let _ = guest_write_u32(out_va, 0u32)
+    if pv_va == 0 { return E_INVALIDARG }
+    let v = match parse_propvar_i64(pv_va) {
+        .Ok(n) => n
+        .Err(hr) => return hr
+    }
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        return DISP_E_OVERFLOW
+    }
+    if guest_write_u32(out_va, v.to_i32().cast_unsigned()) { S_OK } else { E_POINTER }
+}
+
+/// `PropVariantToUInt32(propvarIn, pulRet) -> HRESULT`.
+pub fn prop_variant_to_uint32(
+    pv_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return E_POINTER }
+    let _ = guest_write_u32(out_va, 0u32)
+    if pv_va == 0 { return E_INVALIDARG }
+    let v = match parse_propvar_u64(pv_va) {
+        .Ok(n) => n
+        .Err(hr) => return hr
+    }
+    if v > std.u32.MAX.to_u64() {
+        return DISP_E_OVERFLOW
+    }
+    if guest_write_u32(out_va, low_u32(v)) { S_OK } else { E_POINTER }
+}
+
+/// `PropVariantToInt64(propvarIn, pllRet) -> HRESULT`.
+pub fn prop_variant_to_int64(
+    pv_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return E_POINTER }
+    let _ = guest_write_u64(out_va, 0u64)
+    if pv_va == 0 { return E_INVALIDARG }
+    let v = match parse_propvar_i64(pv_va) {
+        .Ok(n) => n
+        .Err(hr) => return hr
+    }
+    if guest_write_u64(out_va, v.cast_unsigned()) { S_OK } else { E_POINTER }
+}
+
+/// `PropVariantToUInt64(propvarIn, pullRet) -> HRESULT`.
+pub fn prop_variant_to_uint64(
+    pv_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return E_POINTER }
+    let _ = guest_write_u64(out_va, 0u64)
+    if pv_va == 0 { return E_INVALIDARG }
+    let v = match parse_propvar_u64(pv_va) {
+        .Ok(n) => n
+        .Err(hr) => return hr
+    }
+    if guest_write_u64(out_va, v) { S_OK } else { E_POINTER }
+}
+
+/// `PropVariantToBoolean(propvarIn, pfRet) -> HRESULT`.
+pub fn prop_variant_to_boolean(
+    pv_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return E_POINTER }
+    let _ = guest_write_u32(out_va, 0u32)
+    if pv_va == 0 { return E_INVALIDARG }
+    let .Some((vt, lo, _)) = read_raw_propvar(pv_va) else { return E_INVALIDARG }
+    let bval: i32 = match vt {
+        VT_EMPTY => WIN32_FALSE
+        VT_BOOL => if (lo & 0xFFFFu64) != 0u64 { WIN32_TRUE } else { WIN32_FALSE }
+        VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_INT | VT_UINT | VT_I8 | VT_UI8 => {
+            let mask: u64 = match vt {
+                VT_I1 | VT_UI1 => 0xFFu64
+                VT_I2 | VT_UI2 => 0xFFFFu64
+                VT_I4 | VT_UI4 | VT_INT | VT_UINT => 0xFFFF_FFFFu64
+                _ => std.u64.MAX
+            }
+            if (lo & mask) != 0u64 { WIN32_TRUE } else { WIN32_FALSE }
+        }
+        VT_LPWSTR | VT_BSTR | VT_LPSTR => {
+            let .Some(s) = propvar_read_str_opt(vt, lo) else { return TYPE_E_TYPEMISMATCH }
+            let trimmed = s.trim()
+            if ascii_eq_ignore_case(trimmed, "true") || trimmed == "1" || trimmed == "-1" || ascii_eq_ignore_case(trimmed, "yes") {
+                WIN32_TRUE
+            } else if ascii_eq_ignore_case(trimmed, "false") || trimmed == "0" || ascii_eq_ignore_case(trimmed, "no") {
+                WIN32_FALSE
+            } else {
+                return TYPE_E_TYPEMISMATCH
+            }
+        }
+        _ => return TYPE_E_TYPEMISMATCH
+    }
+    if guest_write_u32(out_va, bval.cast_unsigned()) { S_OK } else { E_POINTER }
+}
+
+/// `PropVariantToString(propvarIn, psz, cch) -> HRESULT`.
+pub fn prop_variant_to_string(
+    pv_va: u64,
+    psz_va: u64,
+    cch: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psz_va == 0 {
+        return if cch > 0u32 { E_POINTER } else { E_INVALIDARG }
+    }
+    if cch > 0u32 {
+        let _ = guest_write_u16(psz_va, 0u16)
+    }
+    if pv_va == 0 {
+        return E_INVALIDARG
+    }
+    let text = match format_propvar_string(pv_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if cch == 0u32 {
+        return STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    let .Ok(out) = (try win32_rt_base.write_wstr_u16_trunc(psz_va, cch.to_u64(), text)) else {
+        return E_POINTER
+    }
+    if out.truncated { STRSAFE_E_INSUFFICIENT_BUFFER } else { S_OK }
+}
+
+/// `PropVariantToStringAlloc(propvarIn, ppszOut) -> HRESULT`.
+pub fn prop_variant_to_string_alloc(
+    mut state: SystemMiscState,
+    pv_va: u64,
+    out_psz_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_psz_va == 0 { return E_POINTER }
+    let _ = guest_write_u64(out_psz_va, 0u64)
+    if pv_va == 0 { return E_INVALIDARG }
+    let text = match format_propvar_string(pv_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let .Some(ptr) = prop_alloc_wstr(mut state, text) else { return E_OUTOFMEMORY }
+    if guest_write_u64(out_psz_va, ptr) { S_OK } else { E_POINTER }
+}
+
+/// `InitPropVariantFromString(psz, ppropvar) -> HRESULT`.
+pub fn init_prop_variant_from_string(
+    mut state: SystemMiscState,
+    psz_va: u64,
+    out_pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_pv_va == 0 { return E_POINTER }
+    let _ = guest_zero(out_pv_va, PROPVARIANT_SIZE)
+    if psz_va == 0 { return E_INVALIDARG }
+    let .Some(text) = guest_read_str_w(psz_va) else { return E_INVALIDARG }
+    let .Some(ptr) = prop_alloc_wstr(mut state, text) else { return E_OUTOFMEMORY }
+    if write_raw_propvar(out_pv_va, VT_LPWSTR, ptr, 0u64) { S_OK } else { E_POINTER }
+}
+
+/// `InitPropVariantFromUInt32(ulVal, ppropvar) -> HRESULT`.
+pub fn init_prop_variant_from_uint32(
+    val: u32,
+    out_pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_pv_va == 0 { return E_POINTER }
+    if write_raw_propvar(out_pv_va, VT_UI4, val.to_u64(), 0u64) { S_OK } else { E_POINTER }
+}
+
+/// Parse a `"{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX} <pid>"` property key string.
+pub fn parse_property_key_str(raw: str) -> Option<PropertyKey> {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    // Minimum length: 38-char braced hyphenated GUID + 1 space + 1 digit = 40.
+    if n < 40 || trimmed.byte(0) != '{' || trimmed.byte(37) != '}' {
+        return .None
+    }
+    let guid_part: view str = trimmed[0..38]
+    let .Ok(fmtid) = (try port_bytes.Guid.parse(guid_part)) else { return .None }
+    let pos: u64 = 38
+    if trimmed.byte(pos) != ' ' && trimmed.byte(pos) != '\t' {
+        return .None
+    }
+    while pos < n && (trimmed.byte(pos) == ' ' || trimmed.byte(pos) == '\t') {
+        pos += 1
+    }
+    if pos >= n {
+        return .None
+    }
+    let pid_part: view str = trimmed[pos..n]
+    let pid_opt: Option<u32> = try std.num.parse_u32(pid_part)
+    let .Some(pid) = pid_opt else { return .None }
+    .Some(PropertyKey { fmtid, pid })
+}
+
+/// Format a `PropertyKey` as `"{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX} <pid>"`.
+pub fn format_property_key_str(key: PropertyKey) -> str {
+    let s = format_braced_guid_upper(key.fmtid)
+    s.push(" ")
+    std.text.push_u64(mut s, key.pid.to_u64())
+    s
+}
+
+/// `PSPropertyKeyFromString(pszString, pkey) -> HRESULT`.
+pub fn ps_property_key_from_string(
+    psz_va: u64,
+    out_key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_key_va != 0 {
+        let _ = guest_zero(out_key_va, PROPERTYKEY_SIZE)
+    }
+    if psz_va == 0 || out_key_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(text) = guest_read_str_w(psz_va) else { return E_INVALIDARG }
+    let .Some(key) = parse_property_key_str(text) else { return E_INVALIDARG }
+    if guest_write_property_key(out_key_va, key) { S_OK } else { E_POINTER }
+}
+
+/// `PSStringFromPropertyKey(pkey, psz, cch) -> HRESULT`.
+pub fn ps_string_from_property_key(
+    key_va: u64,
+    psz_va: u64,
+    cch: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psz_va != 0 && cch > 0u32 {
+        let _ = guest_write_u16(psz_va, 0u16)
+    }
+    if key_va == 0 || psz_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(key) = guest_read_property_key(key_va) else { return E_INVALIDARG }
+    if cch == 0u32 {
+        return STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    let formatted = format_property_key_str(key)
+    let .Ok(out) = (try win32_rt_base.write_wstr_u16_trunc(psz_va, cch.to_u64(), formatted)) else {
+        return E_POINTER
+    }
+    if out.truncated { STRSAFE_E_INSUFFICIENT_BUFFER } else { S_OK }
+}
+
+/// Resolve a canonical Windows `System.*` property name to its `PropertyKey`.
+pub fn property_key_from_name(name: str) -> Option<PropertyKey> {
+    if ascii_eq_ignore_case(name, "System.Title") { return .Some(PKEY_TITLE) }
+    if ascii_eq_ignore_case(name, "System.ItemNameDisplay") { return .Some(PKEY_ITEM_NAME_DISPLAY) }
+    if ascii_eq_ignore_case(name, "System.Size") { return .Some(PKEY_SIZE) }
+    if ascii_eq_ignore_case(name, "System.DateModified") { return .Some(PKEY_DATE_MODIFIED) }
+    if ascii_eq_ignore_case(name, "System.AppUserModel.ID") { return .Some(PKEY_APP_USER_MODEL_ID) }
+    if ascii_eq_ignore_case(name, "System.FileName") { return .Some(PKEY_FILE_NAME) }
+    if ascii_eq_ignore_case(name, "System.ItemPathDisplay") { return .Some(PKEY_ITEM_PATH_DISPLAY) }
+    .None
+}
+
+/// `PSGetPropertyKeyFromName(pszName, ppropkey) -> HRESULT`.
+pub fn ps_get_property_key_from_name(
+    name_va: u64,
+    out_key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_key_va != 0 {
+        let _ = guest_zero(out_key_va, PROPERTYKEY_SIZE)
+    }
+    if name_va == 0 || out_key_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(name) = guest_read_str_w(name_va) else { return E_INVALIDARG }
+    let .Some(key) = property_key_from_name(name) else { return TYPE_E_ELEMENTNOTFOUND }
+    if guest_write_property_key(out_key_va, key) { S_OK } else { E_POINTER }
+}
+
+// ---------------------------------------------------------------------------
+// Pure URL parsing, canonicalization, combining, and MIME sniffing (`urlmon`)
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '+' || b == '-' || b == '.'
+}
+
+/// Return the index of `':'` if `s` starts with a valid RFC 3986 scheme.
+priv fn find_scheme_colon(s: str) -> Option<u64> {
+    let n = s.len()
+    if n < 2 || !is_ascii_alpha(s.byte(0)) {
+        return .None
+    }
+    for i in 1u64..n {
+        let b = s.byte(i)
+        if b == ':' {
+            return .Some(i)
+        }
+        if !is_scheme_char(b) {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn find_first_of3(s: str, from: u64, a: u8, b: u8, c: u8) -> u64 {
+    let n = s.len()
+    for i in from..n {
+        let ch = s.byte(i)
+        if ch == a || ch == b || ch == c {
+            return i
+        }
+    }
+    n
+}
+
+priv fn find_first_of4(s: str, from: u64, a: u8, b: u8, c: u8, d: u8) -> u64 {
+    let n = s.len()
+    for i in from..n {
+        let ch = s.byte(i)
+        if ch == a || ch == b || ch == c || ch == d {
+            return i
+        }
+    }
+    n
+}
+
+priv fn percent_unescape_url(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < n {
+            if std.enc.hex_nibble(s.byte(i + 1)) is .Some(hi)
+                && std.enc.hex_nibble(s.byte(i + 2)) is .Some(lo)
+            {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn should_escape_url_byte(b: u8) -> bool {
+    if b <= 0x20u8 || b >= 0x7Fu8 {
+        return true
+    }
+    b == '"' || b == '#' || b == '%' || b == '<' || b == '>'
+        || b == '[' || b == '\\' || b == ']' || b == '^'
+        || b == '`' || b == '{' || b == '|' || b == '}'
+}
+
+priv fn percent_escape_url(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if should_escape_url_byte(b) {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0Fu8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn normalize_url_path(raw_path: str, replace_backslash: bool) -> str {
+    let n = raw_path.len()
+    if n == 0 {
+        return ""
+    }
+    let normalized = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = raw_path.byte(i)
+        normalized.push_byte(if replace_backslash && b == '\\' { '/' } else { b })
+    }
+    let work = std.bytes.Bytes.into_str_lossy(move normalized)
+    let leading_slash = work.byte(0) == '/'
+    let trailing_slash = work.byte(work.len() - 1) == '/'
+    let segs: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos < work.len() {
+        let slash = std.text.find_byte_in(work, pos, work.len(), '/')
+        let seg = work[pos..slash].clone()
+        if seg == "." {
+            if slash == work.len() {
+                trailing_slash = true
+            }
+        } else if seg == ".." {
+            let _ = segs.try_pop()
+            if slash == work.len() {
+                trailing_slash = true
+            }
+        } else if !seg.is_empty() {
+            segs.push(move seg)
+        }
+        pos = if slash < work.len() { slash + 1 } else { work.len() }
+    }
+    let out: str = if leading_slash { "/" } else { "" }
+    for i in 0u64..segs.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(segs[i])
+    }
+    if trailing_slash && !segs.is_empty() {
+        out.push("/")
+    }
+    out
+}
+
+priv fn split_authority(authority: str) -> (str, str, str) {
+    // Returns `(userinfo_with_at, host, port_without_colon)`.
+    let n = authority.len()
+    let at_idx = std.text.find_byte_in(authority, 0, n, '@')
+    let (userinfo, hostport): (str, str) = if at_idx < n {
+        (authority[0..at_idx + 1].clone(), authority[at_idx + 1..n].clone())
+    } else {
+        ("", authority[0..n].clone())
+    }
+    let hn = hostport.len()
+    if hn > 0 && hostport.byte(0) == '[' {
+        let close = std.text.find_byte_in(hostport, 1, hn, ']')
+        if close < hn {
+            let host = hostport[0..close + 1].clone()
+            let port: str = if close + 1 < hn && hostport.byte(close + 1) == ':' {
+                hostport[close + 2..hn].clone()
+            } else {
+                ""
+            }
+            return (userinfo, host, port)
+        }
+        return (userinfo, hostport, "")
+    }
+    let colon = std.text.find_byte_in(hostport, 0, hn, ':')
+    if colon < hn {
+        (userinfo, hostport[0..colon].clone(), hostport[colon + 1..hn].clone())
+    } else {
+        (userinfo, hostport, "")
+    }
+}
+
+priv fn is_default_port(scheme_lower: str, port: str) -> bool {
+    (scheme_lower == "http" && port == "80")
+        || (scheme_lower == "https" && port == "443")
+        || (scheme_lower == "ftp" && port == "21")
+}
+
+priv fn canonicalize_url(url: str) -> str {
+    let .Some(colon) = find_scheme_colon(url) else { return url.clone() }
+    let scheme = std.text.ascii_lower_str(url[0..colon].clone())
+    let n = url.len()
+    if colon + 2 >= n || url.byte(colon + 1) != '/' || url.byte(colon + 2) != '/' {
+        let out = scheme
+        out.push(url[colon..n].clone())
+        return out
+    }
+    let auth_start = colon + 3
+    let auth_end = find_first_of4(url, auth_start, '/', '\\', '?', '#')
+    let (userinfo, raw_host, port) = split_authority(url[auth_start..auth_end].clone())
+    let host = std.text.ascii_lower_str(raw_host)
+    let q_or_f = find_first_of3(url, auth_end, '?', '#', '#')
+    let raw_path = url[auth_end..q_or_f].clone()
+    let suffix = url[q_or_f..n].clone()
+    let norm_path = if raw_path.is_empty() && !host.is_empty() {
+        "/"
+    } else {
+        normalize_url_path(raw_path, true)
+    }
+    let out = scheme.clone()
+    out.push("://")
+    out.push(userinfo)
+    out.push(host)
+    if !port.is_empty() && !is_default_port(scheme, port) {
+        out.push(":")
+        out.push(port)
+    }
+    out.push(norm_path)
+    out.push(suffix)
+    out
+}
+
+priv fn path_from_file_url(url: str) -> Result<str, i32> {
+    let .Some(colon) = find_scheme_colon(url) else { return .Err(E_INVALIDARG) }
+    let scheme = std.text.ascii_lower_str(url[0..colon].clone())
+    if scheme != "file" {
+        return .Err(E_INVALIDARG)
+    }
+    let end = find_first_of3(url, colon + 1, '?', '#', '#')
+    let rest = url[colon + 1..end].clone()
+    let raw_path: str = if rest.starts_with("///") {
+        let after = rest[3..rest.len()].clone()
+        if after.len() >= 2 && is_ascii_alpha(after.byte(0)) && after.byte(1) == ':' {
+            after
+        } else {
+            let p: str = "/"
+            p.push(after)
+            p
+        }
+    } else if rest.starts_with("//") {
+        let after = rest[2..rest.len()].clone()
+        if after.len() >= 2 && is_ascii_alpha(after.byte(0)) && after.byte(1) == ':' {
+            after
+        } else if after.len() >= 10 && ascii_eq_ignore_case(after[0..10], "localhost/") {
+            let tail = after[10..after.len()].clone()
+            if tail.len() >= 2 && is_ascii_alpha(tail.byte(0)) && tail.byte(1) == ':' {
+                tail
+            } else {
+                let p: str = "/"
+                p.push(tail)
+                p
+            }
+        } else {
+            let unc: str = "//"
+            unc.push(after)
+            unc
+        }
+    } else {
+        rest
+    }
+    let decoded = percent_unescape_url(raw_path)
+    let out = std.bytes.Bytes.with_capacity(decoded.len())
+    for i in 0u64..decoded.len() {
+        let b = decoded.byte(i)
+        out.push_byte(if b == '/' { '\\' } else { b })
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Execute a single `PARSEACTION` on `url` (pure helper backing `CoInternetParseUrl`
+/// and `CoInternetParseIUri`).
+pub fn parse_url_action(url: str, action: u32) -> Result<str, i32> {
+    if action == PARSE_CANONICALIZE {
+        return .Ok(canonicalize_url(url))
+    }
+    if action == PARSE_SCHEMA {
+        let .Some(colon) = find_scheme_colon(url) else { return .Err(E_FAIL) }
+        return .Ok(std.text.ascii_lower_str(url[0..colon].clone()))
+    }
+    if action == PARSE_DOMAIN {
+        let .Some(colon) = find_scheme_colon(url) else { return .Err(E_FAIL) }
+        if colon + 2 >= url.len() || url.byte(colon + 1) != '/' || url.byte(colon + 2) != '/' {
+            return .Err(E_FAIL)
+        }
+        let auth_end = find_first_of4(url, colon + 3, '/', '\\', '?', '#')
+        let (_, raw_host, _) = split_authority(url[colon + 3..auth_end].clone())
+        if raw_host.is_empty() {
+            return .Err(E_FAIL)
+        }
+        return .Ok(std.text.ascii_lower_str(raw_host))
+    }
+    if action == PARSE_ROOTDOCUMENT {
+        let .Some(colon) = find_scheme_colon(url) else { return .Err(E_FAIL) }
+        if colon + 2 >= url.len() || url.byte(colon + 1) != '/' || url.byte(colon + 2) != '/' {
+            return .Err(E_FAIL)
+        }
+        let scheme = std.text.ascii_lower_str(url[0..colon].clone())
+        let auth_end = find_first_of4(url, colon + 3, '/', '\\', '?', '#')
+        let (_, raw_host, port) = split_authority(url[colon + 3..auth_end].clone())
+        let host = std.text.ascii_lower_str(raw_host)
+        if host.is_empty() {
+            return .Err(E_FAIL)
+        }
+        let out = scheme.clone()
+        out.push("://")
+        out.push(host)
+        if !port.is_empty() && !is_default_port(scheme, port) {
+            out.push(":")
+            out.push(port)
+        }
+        return .Ok(move out)
+    }
+    if action == PARSE_ENCODE_IS_UNESCAPE || action == PARSE_UNESCAPE {
+        return .Ok(percent_unescape_url(url))
+    }
+    if action == PARSE_DECODE_IS_ESCAPE || action == PARSE_ESCAPE {
+        return .Ok(percent_escape_url(url))
+    }
+    if action == PARSE_PATH_FROM_URL {
+        return path_from_file_url(url)
+    }
+    .Err(INET_E_DEFAULT_ACTION)
+}
+
+/// Resolve a relative URL reference against `base_url` (RFC 3986).
+pub fn combine_urls(base_url: str, rel_url: str) -> Result<str, i32> {
+    if find_scheme_colon(rel_url).is_some() {
+        return .Ok(canonicalize_url(rel_url))
+    }
+    let .Some(colon) = find_scheme_colon(base_url) else { return .Err(E_INVALIDARG) }
+    let scheme = std.text.ascii_lower_str(base_url[0..colon].clone())
+    let bn = base_url.len()
+    if rel_url.is_empty() {
+        let frag = std.text.find_byte_in(base_url, 0, bn, '#')
+        return .Ok(canonicalize_url(base_url[0..frag].clone()))
+    }
+    if rel_url.starts_with("//") {
+        let joined = scheme
+        joined.push(":")
+        joined.push(rel_url)
+        return .Ok(canonicalize_url(joined))
+    }
+    if rel_url.byte(0) == '#' {
+        let frag = std.text.find_byte_in(base_url, 0, bn, '#')
+        let joined = base_url[0..frag].clone()
+        joined.push(rel_url)
+        return .Ok(canonicalize_url(joined))
+    }
+    if rel_url.byte(0) == '?' {
+        let qf = find_first_of3(base_url, 0, '?', '#', '#')
+        let joined = base_url[0..qf].clone()
+        joined.push(rel_url)
+        return .Ok(canonicalize_url(joined))
+    }
+    if colon + 2 >= bn || base_url.byte(colon + 1) != '/' || base_url.byte(colon + 2) != '/' {
+        return .Err(E_INVALIDARG)
+    }
+    let auth_end = find_first_of4(base_url, colon + 3, '/', '\\', '?', '#')
+    let prefix = base_url[0..auth_end].clone()
+    if rel_url.byte(0) == '/' || rel_url.byte(0) == '\\' {
+        let joined = prefix
+        joined.push(rel_url)
+        return .Ok(canonicalize_url(joined))
+    }
+    let qf = find_first_of3(base_url, auth_end, '?', '#', '#')
+    let base_path = base_url[auth_end..qf].clone()
+    let last_slash: u64 = 0
+    let found_slash = false
+    for i in 0u64..base_path.len() {
+        let b = base_path.byte(i)
+        if b == '/' || b == '\\' {
+            last_slash = i
+            found_slash = true
+        }
+    }
+    let joined = prefix
+    if found_slash {
+        joined.push(base_path[0..last_slash + 1].clone())
+    } else {
+        joined.push("/")
+    }
+    joined.push(rel_url)
+    .Ok(canonicalize_url(joined))
+}
+
+/// Validate a URL string for `IsValidURL` (`true` -> `S_OK`, `false` -> `S_FALSE`).
+pub fn is_valid_url_str(url: str) -> bool {
+    let n = url.len()
+    if n == 0 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    let .Some(colon) = find_scheme_colon(url) else { return false }
+    if colon + 1 >= n {
+        return false
+    }
+    let scheme = std.text.ascii_lower_str(url[0..colon].clone())
+    if scheme == "http" || scheme == "https" || scheme == "ftp" {
+        if colon + 3 >= n || url.byte(colon + 1) != '/' || url.byte(colon + 2) != '/' {
+            return false
+        }
+        let auth_end = find_first_of3(url, colon + 3, '/', '?', '#')
+        let (_, host, _) = split_authority(url[colon + 3..auth_end].clone())
+        return !host.is_empty()
+    }
+    true
+}
+
+priv fn starts_with_bytes(data: [u8], pat: [u8]) -> bool {
+    if data.len() < pat.len() {
+        return false
+    }
+    for i in 0u64..pat.len() {
+        if data[i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_ascii_ci(data: [u8], from: u64, lit: str) -> bool {
+    if data.len() < from || data.len() - from < lit.len() {
+        return false
+    }
+    std.bytes.eq_ignore_ascii_case(data, from, from + lit.len(), lit)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn looks_like_text(data: [u8], truncated: bool) -> bool {
+    let check_len = data.len()
+    if truncated && check_len > 0 {
+        // Drop a trailing incomplete UTF-8 sequence split at the sniff boundary.
+        let back: u64 = 0
+        while back < 4 && check_len > back && (data[check_len - 1 - back] & 0xC0u8) == 0x80u8 {
+            back += 1
+        }
+        if back < 4 && check_len > back && data[check_len - 1 - back] >= 0xC0u8 {
+            let lead = data[check_len - 1 - back]
+            let need: u64 = if lead < 0xE0u8 { 2 } else if lead < 0xF0u8 { 3 } else { 4 }
+            if back + 1 < need {
+                check_len -= back + 1
+            }
+        }
+    }
+    let slice = data[0..check_len]
+    for i in 0u64..slice.len() {
+        let b = slice[i]
+        if b == 0u8 || (b < 0x20u8 && b != '\t' && b != '\n' && b != '\r' && b != 0x0Cu8) || b == 0x7Fu8 {
+            return false
+        }
+    }
+    (try std.bytes.validate_utf8(slice)).is_ok()
+}
+
+priv fn mime_from_url_extension(url: str) -> Option<str> {
+    let qf = find_first_of3(url, 0, '?', '#', '#')
+    let lower = std.text.ascii_lower_str(url[0..qf].clone())
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return .Some("text/html") }
+    if lower.ends_with(".xml") { return .Some("text/xml") }
+    if lower.ends_with(".png") { return .Some("image/png") }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return .Some("image/jpeg") }
+    if lower.ends_with(".gif") { return .Some("image/gif") }
+    if lower.ends_with(".pdf") { return .Some("application/pdf") }
+    if lower.ends_with(".zip") { return .Some("application/zip") }
+    if lower.ends_with(".txt") { return .Some("text/plain") }
+    if lower.ends_with(".json") { return .Some("application/json") }
+    .None
+}
+
+/// Sniff a MIME media type from `data` magic bytes, falling back to `proposed`
+/// or the file extension in `url` (or `application/octet-stream`).
+pub fn sniff_mime(data: [u8], truncated: bool, url: Option<str>, proposed: Option<str>) -> str {
+    let n = data.len()
+    if n > 0 {
+        let png: [u8; 8] = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        if starts_with_bytes(data, png) { return "image/png" }
+        let jpeg: [u8; 3] = [0xFFu8, 0xD8, 0xFF]
+        if starts_with_bytes(data, jpeg) { return "image/jpeg" }
+        let gif87: [u8; 6] = [0x47u8, 0x49, 0x46, 0x38, 0x37, 0x61]
+        let gif89: [u8; 6] = [0x47u8, 0x49, 0x46, 0x38, 0x39, 0x61]
+        if starts_with_bytes(data, gif87) || starts_with_bytes(data, gif89) { return "image/gif" }
+        let pdf: [u8; 5] = [0x25u8, 0x50, 0x44, 0x46, 0x2D]
+        if starts_with_bytes(data, pdf) { return "application/pdf" }
+        let zip_lfh: [u8; 4] = [0x50u8, 0x4B, 0x03, 0x04]
+        let zip_empty: [u8; 4] = [0x50u8, 0x4B, 0x05, 0x06]
+        let zip_span: [u8; 4] = [0x50u8, 0x4B, 0x07, 0x08]
+        if starts_with_bytes(data, zip_lfh) || starts_with_bytes(data, zip_empty) || starts_with_bytes(data, zip_span) {
+            return "application/zip"
+        }
+        let pos: u64 = 0
+        if n >= 3 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+            pos = 3
+        }
+        while pos < n && is_ascii_ws(data[pos]) {
+            pos += 1
+        }
+        if starts_with_ascii_ci(data, pos, "<?xml") { return "text/xml" }
+        if starts_with_ascii_ci(data, pos, "<!doctype html")
+            || starts_with_ascii_ci(data, pos, "<html")
+            || starts_with_ascii_ci(data, pos, "<head")
+            || starts_with_ascii_ci(data, pos, "<title")
+            || starts_with_ascii_ci(data, pos, "<body")
+            || starts_with_ascii_ci(data, pos, "<script")
+        {
+            return "text/html"
+        }
+        if looks_like_text(data, truncated) {
+            if proposed is .Some(p) && !p.is_empty() && !ascii_eq_ignore_case(p, "application/octet-stream") {
+                return p.clone()
+            }
+            return "text/plain"
+        }
+        return "application/octet-stream"
+    }
+    if proposed is .Some(p) && !p.is_empty() {
+        return p.clone()
+    }
+    if url is .Some(u) {
+        if mime_from_url_extension(u) is .Some(m) {
+            return m
+        }
+    }
+    "application/octet-stream"
+}
+
+// ---------------------------------------------------------------------------
+// `IMoniker` COM object methods (23 vtable slots)
+// ---------------------------------------------------------------------------
+
+/// `IMoniker::QueryInterface`.
+pub fn moniker_query_interface(
+    mut state: SystemMiscState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 { return E_POINTER }
+    let _ = guest_write_u64(ppv_va, 0u64)
+    if riid_va == 0 { return E_POINTER }
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_MONIKER) else { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_IPERSIST && iid != IID_IPERSISTSTREAM && iid != IID_IMONIKER {
+        return E_NOINTERFACE
+    }
+    state.monikers[h.slot_idx.to_u64()].refcount += 1u32
+    let _ = guest_write_u64(ppv_va, this_va)
+    S_OK
+}
+
+/// `IMoniker::AddRef`.
+pub fn moniker_add_ref(mut state: SystemMiscState, this_va: u64) -> u32 {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_MONIKER) else { return 0u32 }
+    let idx = h.slot_idx.to_u64()
+    state.monikers[idx].refcount += 1u32
+    state.monikers[idx].refcount
+}
+
+/// `IMoniker::Release`.
+pub fn moniker_release(
+    mut state: SystemMiscState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_MONIKER) else { return 0u32 }
+    let idx = h.slot_idx.to_u64()
+    let cur = state.monikers[idx].refcount
+    if cur > 1u32 {
+        state.monikers[idx].refcount = cur - 1u32
+        return cur - 1u32
+    }
+    let va = state.monikers[idx].va
+    let ng = next_gen(h.gen)
+    let _ = (try state.monikers.replace(idx, MonikerSlot.empty(ng))).is_ok()
+    state.free_monikers.push(h.slot_idx)
+    if state.live_com_objects > 0u32 {
+        state.live_com_objects -= 1u32
+    }
+    retire_com_header(mut state, va)
+    0u32
+}
+
+/// `IMoniker::GetClassID` (slot 3) -> `CLSID_StdURLMoniker`.
+pub fn moniker_get_class_id(
+    state: SystemMiscState,
+    this_va: u64,
+    out_clsid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_clsid_va == 0 { return E_POINTER }
+    if resolve_com_handle(state, this_va, COM_KIND_MONIKER).is_none() { return E_INVALIDARG }
+    if guest_write_guid(out_clsid_va, CLSID_STDURLMONIKER) { S_OK } else { E_POINTER }
+}
+
+/// `IMoniker::IsDirty` (slot 4) -> `S_FALSE`.
+pub fn moniker_is_dirty(state: SystemMiscState, this_va: u64) -> i32 {
+    if resolve_com_handle(state, this_va, COM_KIND_MONIKER).is_none() { return E_INVALIDARG }
+    S_FALSE
+}
+
+/// `IMoniker::IsEqual` (slot 13).
+pub fn moniker_is_equal(state: SystemMiscState, this_va: u64, other_va: u64) -> i32 {
+    let .Some(ha) = resolve_com_handle(state, this_va, COM_KIND_MONIKER) else { return E_INVALIDARG }
+    if other_va == 0 { return E_INVALIDARG }
+    let .Some(hb) = resolve_com_handle(state, other_va, COM_KIND_MONIKER) else { return S_FALSE }
+    if state.monikers[ha.slot_idx.to_u64()].url == state.monikers[hb.slot_idx.to_u64()].url {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+/// `IMoniker::Hash` (slot 14).
+pub fn moniker_hash(
+    state: SystemMiscState,
+    this_va: u64,
+    out_hash_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_hash_va == 0 { return E_POINTER }
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_MONIKER) else { return E_INVALIDARG }
+    let raw = std.bytes.of_str(state.monikers[h.slot_idx.to_u64()].url)
+    let digest = std.hash.fnv1a32(raw.view_of())
+    if guest_write_u32(out_hash_va, digest) { S_OK } else { E_POINTER }
+}
+
+/// `IMoniker::GetDisplayName` (slot 20).
+pub fn moniker_get_display_name(
+    mut state: SystemMiscState,
+    this_va: u64,
+    _pbc_va: u64,
+    _pmk_left_va: u64,
+    out_name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_name_va == 0 { return E_POINTER }
+    let _ = guest_write_u64(out_name_va, 0u64)
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_MONIKER) else { return E_INVALIDARG }
+    let url = state.monikers[h.slot_idx.to_u64()].url.clone()
+    let .Some(ptr) = prop_alloc_wstr(mut state, url) else { return E_OUTOFMEMORY }
+    if guest_write_u64(out_name_va, ptr) { S_OK } else { E_POINTER }
+}
+
+/// `IMoniker::IsSystemMoniker` (slot 22) -> `MKSYS_URLMONIKER` (`6`).
+pub fn moniker_is_system_moniker(
+    state: SystemMiscState,
+    this_va: u64,
+    out_mksys_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_mksys_va == 0 { return E_POINTER }
+    if resolve_com_handle(state, this_va, COM_KIND_MONIKER).is_none() { return E_INVALIDARG }
+    if guest_write_u32(out_mksys_va, MKSYS_URLMONIKER) { S_OK } else { E_POINTER }
+}
+
+/// Return the stored URL of a live `IMoniker` handle, if valid.
+pub fn moniker_stored_url(state: SystemMiscState, this_va: u64) -> Option<str> {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_MONIKER) else { return .None }
+    .Some(state.monikers[h.slot_idx.to_u64()].url.clone())
+}
+
+// ---------------------------------------------------------------------------
+// `urlmon.dll` (15 exports)
+// ---------------------------------------------------------------------------
+
+priv fn write_url_result(
+    text: str,
+    result_va: u64,
+    cch_result: u32,
+    out_cch_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf16_code_unit_len(text)
+    let required = units + 1
+    if required > std.u32.MAX.to_u64() {
+        return E_FAIL
+    }
+    if result_va == 0 || cch_result.to_u64() < required {
+        let _ = guest_write_u32(out_cch_va, low_u32(required))
+        return E_POINTER
+    }
+    if (try win32_rt_base.write_wstr_u16(result_va, cch_result.to_u64(), text)).is_err() {
+        return E_POINTER
+    }
+    let _ = guest_write_u32(out_cch_va, low_u32(units))
+    S_OK
+}
+
+/// `CoInternetParseUrl(pwzUrl, ParseAction, dwFlags, pszResult, cchResult, pcchResult, dwReserved)`.
+pub fn co_internet_parse_url(
+    url_va: u64,
+    action: u32,
+    _flags: u32,
+    result_va: u64,
+    cch_result: u32,
+    out_cch_va: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url_va == 0 || out_cch_va == 0 || reserved != 0 {
+        return E_INVALIDARG
+    }
+    if result_va == 0 && cch_result > 0u32 {
+        return E_INVALIDARG
+    }
+    let .Some(url) = guest_read_str_w(url_va) else { return E_INVALIDARG }
+    let parsed = match parse_url_action(url, action) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    write_url_result(parsed, result_va, cch_result, out_cch_va)
+}
+
+/// `CoInternetParseIUri(pIUri, ParseAction, dwFlags, pwzResult, cchResult, pcchResult, dwReserved)`.
+/// Resolves pointers registered via `SystemMiscState.register_iuri`; returns honest
+/// `E_NOTIMPL` for unregistered external `IUri` COM pointers.
+pub fn co_internet_parse_iuri(
+    state: SystemMiscState,
+    iuri_va: u64,
+    action: u32,
+    _flags: u32,
+    result_va: u64,
+    cch_result: u32,
+    out_cch_va: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if iuri_va == 0 || out_cch_va == 0 || reserved != 0 {
+        return E_INVALIDARG
+    }
+    if result_va == 0 && cch_result > 0u32 {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_UNEXPECTED
+    }
+    let .Some(url) = state.iuri_urls.get_cloned(iuri_va) else { return E_NOTIMPL }
+    let parsed = match parse_url_action(url, action) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    write_url_result(parsed, result_va, cch_result, out_cch_va)
+}
+
+/// `CoInternetCombineUrl(pwzBaseUrl, pwzRelativeUrl, dwCombineFlags, pszResult, cchResult, pcchResult, dwReserved)`.
+pub fn co_internet_combine_url(
+    base_va: u64,
+    rel_va: u64,
+    _flags: u32,
+    result_va: u64,
+    cch_result: u32,
+    out_cch_va: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0 || rel_va == 0 || out_cch_va == 0 || reserved != 0 {
+        return E_INVALIDARG
+    }
+    if result_va == 0 && cch_result > 0u32 {
+        return E_INVALIDARG
+    }
+    let .Some(base) = guest_read_str_w(base_va) else { return E_INVALIDARG }
+    let .Some(rel) = guest_read_str_w(rel_va) else { return E_INVALIDARG }
+    let combined = match combine_urls(base, rel) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    write_url_result(combined, result_va, cch_result, out_cch_va)
+}
+
+/// `IsValidURL(pBC, szURL, dwReserved) -> HRESULT` (`S_OK` if valid, `S_FALSE` otherwise).
+pub fn is_valid_url(
+    _pbc_va: u64,
+    url_va: u64,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url_va == 0 || reserved != 0u32 {
+        return E_INVALIDARG
+    }
+    let .Some(url) = guest_read_str_w(url_va) else { return S_FALSE }
+    if is_valid_url_str(url) { S_OK } else { S_FALSE }
+}
+
+/// `FindMimeFromData(pBC, pwzUrl, pBuffer, cbSize, pwzMimeProposed, dwMimeFlags, ppwzMimeOut, dwReserved)`.
+pub fn find_mime_from_data(
+    mut state: SystemMiscState,
+    _pbc_va: u64,
+    url_va: u64,
+    buf_va: u64,
+    cb_size: u32,
+    proposed_va: u64,
+    _flags: u32,
+    out_mime_va: u64,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_mime_va == 0 {
+        return E_INVALIDARG
+    }
+    let _ = guest_write_u64(out_mime_va, 0u64)
+    if reserved != 0u32 {
+        return E_INVALIDARG
+    }
+    if buf_va == 0 && cb_size > 0u32 {
+        return E_INVALIDARG
+    }
+    if url_va == 0 && buf_va == 0 && proposed_va == 0 {
+        return E_INVALIDARG
+    }
+    let url_opt: Option<str> = if url_va != 0 { guest_read_str_w(url_va) } else { .None }
+    let proposed_opt: Option<str> = if proposed_va != 0 { guest_read_str_w(proposed_va) } else { .None }
+    let total = cb_size.to_u64()
+    let sample_len = if total > MAX_MIME_SNIFF_BYTES { MAX_MIME_SNIFF_BYTES } else { total }
+    let sample = Vec.zeroed_u8(sample_len)
+    if sample_len > 0 && !guest_read_exact(buf_va, mut sample.view_of_mut()) {
+        return E_INVALIDARG
+    }
+    let mime = sniff_mime(sample.view_of(), total > sample_len, url_opt, proposed_opt)
+    let .Some(ptr) = prop_alloc_wstr(mut state, mime) else { return E_OUTOFMEMORY }
+    if guest_write_u64(out_mime_va, ptr) { S_OK } else { E_POINTER }
+}
+
+/// `CreateURLMoniker(pMkCtx, szURL, ppmk) -> HRESULT`.
+pub fn create_url_moniker(
+    mut state: SystemMiscState,
+    ctx_va: u64,
+    url_va: u64,
+    out_mk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    create_url_moniker_ex(mut state, ctx_va, url_va, out_mk_va, URL_MK_LEGACY)
+}
+
+/// `CreateURLMonikerEx(pMkCtx, szURL, ppmk, dwFlags) -> HRESULT`.
+pub fn create_url_moniker_ex(
+    mut state: SystemMiscState,
+    ctx_va: u64,
+    url_va: u64,
+    out_mk_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_mk_va == 0 {
+        return E_INVALIDARG
+    }
+    let _ = guest_write_u64(out_mk_va, 0u64)
+    if url_va == 0 || (flags & 0xFFFF_FFFCu32) != 0u32 {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_UNEXPECTED
+    }
+    let .Some(raw_url) = guest_read_str_w(url_va) else { return MK_E_SYNTAX }
+    if raw_url.is_empty() {
+        return MK_E_SYNTAX
+    }
+    let final_url: str = if ctx_va != 0 {
+        let .Some(base_url) = moniker_stored_url(state, ctx_va) else { return E_INVALIDARG }
+        match combine_urls(base_url, raw_url) {
+            .Ok(u) => move u
+            .Err(_) => return MK_E_SYNTAX
+        }
+    } else if (flags & URL_MK_NO_CANONICALIZE) != 0u32 {
+        raw_url
+    } else {
+        canonicalize_url(raw_url)
+    }
+    if !ensure_vtable_page(mut state) {
+        return E_OUTOFMEMORY
+    }
+    let .Some(obj_va) = alloc_com_header_va(mut state) else { return E_OUTOFMEMORY }
+    let (slot_idx, gen) = match state.free_monikers.try_pop() {
+        .Some(reused) => {
+            let g = state.monikers[reused.to_u64()].gen
+            (reused, if g == 0u32 { 1u32 } else { g })
+        }
+        .None => {
+            let fresh = state.monikers.len().to_u32()
+            state.monikers.push(MonikerSlot.empty(1u32))
+            (fresh, 1u32)
+        }
+    }
+    let vtbl_va = state.vtable_va_moniker()
+    if !write_com_header(obj_va, vtbl_va, COM_KIND_MONIKER, slot_idx, gen) {
+        state.free_monikers.push(slot_idx)
+        return E_OUTOFMEMORY
+    }
+    let _ = (try state.monikers.replace(slot_idx.to_u64(), MonikerSlot {
+        alive: true
+        gen
+        refcount: 1u32
+        va: obj_va
+        url: move final_url
+    })).is_ok()
+    state.va_to_handle.insert(obj_va, ComHandle { kind: COM_KIND_MONIKER, slot_idx, gen })
+    state.live_com_objects += 1u32
+    let _ = guest_write_u64(out_mk_va, obj_va)
+    S_OK
+}
+
+/// `URLDownloadToFile{A,W}(pCaller, szURL, szFileName, dwReserved, lpfnCB)`.
+/// Honest offline failure: returns `INET_E_DOWNLOAD_FAILURE` (`0x800C_0008`).
+pub fn url_download_to_file(
+    _caller_va: u64,
+    url_va: u64,
+    file_name_va: u64,
+    reserved: u32,
+    _cb_va: u64,
+) -> i32 {
+    if url_va == 0 || file_name_va == 0 || reserved != 0u32 {
+        return E_INVALIDARG
+    }
+    INET_E_DOWNLOAD_FAILURE
+}
+
+/// `URLDownloadToCacheFile{A,W}(lpUnkcaller, szURL, szFileName, cchFileName, dwReserved, pBSC)`.
+/// Honest offline failure: returns `INET_E_DOWNLOAD_FAILURE` (`0x800C_0008`).
+pub fn url_download_to_cache_file(
+    _caller_va: u64,
+    url_va: u64,
+    file_name_va: u64,
+    cch_file_name: u32,
+    reserved: u32,
+    _cb_va: u64,
+) -> i32 {
+    if url_va == 0 || file_name_va == 0 || cch_file_name == 0u32 || reserved != 0u32 {
+        return E_INVALIDARG
+    }
+    INET_E_DOWNLOAD_FAILURE
+}
+
+/// `URLOpenBlockingStream{A,W}(pCaller, szURL, ppStream, dwReserved, lpfnCB)`.
+/// Honest offline failure: returns `INET_E_DOWNLOAD_FAILURE` (`0x800C_0008`).
+pub fn url_open_blocking_stream(
+    _caller_va: u64,
+    url_va: u64,
+    out_stream_va: u64,
+    reserved: u32,
+    _cb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_stream_va != 0 {
+        let _ = guest_write_u64(out_stream_va, 0u64)
+    }
+    if url_va == 0 || out_stream_va == 0 || reserved != 0u32 {
+        return E_INVALIDARG
+    }
+    INET_E_DOWNLOAD_FAILURE
+}
+
+/// `CoInternetCreateSecurityManager(pSP, ppSM, dwReserved) -> HRESULT` (`E_NOTIMPL`).
+pub fn co_internet_create_security_manager(
+    _sp_va: u64,
+    out_sm_va: u64,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_sm_va != 0 {
+        let _ = guest_write_u64(out_sm_va, 0u64)
+    }
+    if out_sm_va == 0 || reserved != 0u32 {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `ObtainUserAgentString(dwOption, pcszUAOut, cbSize) -> HRESULT` (ANSI string).
+pub fn obtain_user_agent_string(
+    _option: u32,
+    out_ua_va: u64,
+    cb_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_ua_va == 0 || cb_size_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(cap) = guest_read_u32(cb_size_va) else { return E_INVALIDARG }
+    let required = DEFAULT_USER_AGENT.len() + 1
+    if cap.to_u64() < required {
+        let _ = guest_write_u32(cb_size_va, low_u32(required))
+        return E_OUTOFMEMORY
+    }
+    if (try win32_rt_base.write_cstr_u8(out_ua_va, cap.to_u64(), DEFAULT_USER_AGENT)).is_err() {
+        return E_INVALIDARG
+    }
+    let _ = guest_write_u32(cb_size_va, low_u32(required))
+    S_OK
+}

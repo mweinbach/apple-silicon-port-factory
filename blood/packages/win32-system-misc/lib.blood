@@ -1,0 +1,799 @@
+/// Clean-room MIT/Apache-2.0 core state, configuration, ABI constants,
+/// `PROT_RW` COM vtable/object management, lazy `GuestHeap` allocator glue,
+/// and unaligned-safe guest-memory helpers for `win32_system_misc`.
+///
+/// Covers seven Windows DLLs (`netapi32.dll`, `mpr.dll`, `winspool.drv`,
+/// `msimg32.dll`, `comdlg32.dll`, `propsys.dll`, and `urlmon.dll`) from
+/// Microsoft Learn specifications with zero C/ObjC sources, zero network I/O,
+/// zero process globals, and zero new TLS slots (reusing only
+/// `win32_rt_base.tls_set_last_error`, fast TLS slot `3`).
+///
+/// Handle encoding for `WNetOpenEnum*` builds on `win32_rt_base.HandleTable`
+/// (4-byte aligned, generational, top 8 bits `0x00`) by setting bits `56..63`
+/// to `WNET_ENUM_HANDLE_TAG` (`0x4E << 56`, ASCII `'N'`), disjoint from
+/// kernel handles (`0x00`), `'D'`, `'H'`, `'I'`, `'P'`, `'R'`, `'S'`, `'T'`,
+/// `'W'`, and pseudo-handles (`0xFF`).
+namespace win32_system_misc
+
+/// Package ABI contract version for `win32_system_misc`.
+pub const ABI_VERSION: u32 = 1
+
+/// Base synthetic `FnPtr` token (non-user canonical high VA tagged `"SYM"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_5359_4D00_0000
+
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Total distinct DLL exports implemented across all 7 DLLs.
+pub const EXPORT_COUNT: u64 = 82
+
+/// Exact COM vtable slot counts verified against Microsoft SDK `propsys.h` / `objidl.h`.
+pub const IPROPERTYSTORE_VTABLE_SLOTS: u32 = 8
+pub const IMONIKER_VTABLE_SLOTS: u32 = 23
+
+/// Synthetic dispatch thunk VA base for `IPropertyStore` (8 slots).
+pub const VTBL_IPROPERTYSTORE_BASE: u64 = DISPATCH_BASE + 0x1000
+/// Synthetic dispatch thunk VA base for `IMoniker` (23 slots).
+pub const VTBL_IMONIKER_BASE: u64 = DISPATCH_BASE + 0x1100
+/// Exclusive upper bound of the default dispatch token range (exports + COM thunks).
+pub const DISPATCH_END: u64 = VTBL_IMONIKER_BASE + (IMONIKER_VTABLE_SLOTS.to_u64() * DISPATCH_STRIDE)
+
+/// Default game-agnostic local account name.
+pub const DEFAULT_USER_NAME: str = "user"
+/// Default game-agnostic workstation name.
+pub const DEFAULT_COMPUTER_NAME: str = "WORKSTATION"
+/// Default game-agnostic workgroup name.
+pub const DEFAULT_WORKGROUP: str = "WORKGROUP"
+
+/// Maximum UTF-16 code units scanned when reading a NUL-terminated wide guest string.
+pub const MAX_GUEST_WSTR_UNITS: u64 = 32_768
+/// Maximum bytes scanned when reading a NUL-terminated narrow guest string.
+pub const MAX_GUEST_CSTR_BYTES: u64 = 65_536
+
+// ---------------------------------------------------------------------------
+// Disjoint handle tag (`WNetOpenEnum{A,W}`)
+// ---------------------------------------------------------------------------
+
+/// Mask selecting the 8-bit subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Mask selecting the underlying 56-bit `win32_rt_base.HandleTable` handle.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+/// Top-byte tag (`0x4E << 56`, ASCII `'N'`) for `WNetOpenEnum*` handles.
+pub const WNET_ENUM_HANDLE_TAG: u64 = 0x4E00_0000_0000_0000
+
+// ---------------------------------------------------------------------------
+// Shared Win32 booleans, error codes, and HRESULTs (`winerror.h`)
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const NO_ERROR: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_BAD_NETPATH: u32 = 53
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_LEVEL: u32 = 124
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_INVALID_PRINTER_NAME: u32 = 1801
+pub const ERROR_NOT_CONNECTED: u32 = 2250
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+/// `DISP_E_TYPEMISMATCH` (`0x8002_0005`).
+pub const DISP_E_TYPEMISMATCH: i32 = -0x7FFD_FFFB
+/// `DISP_E_BADVARTYPE` (`0x8002_0008`).
+pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8
+/// `DISP_E_OVERFLOW` (`0x8002_000A`).
+pub const DISP_E_OVERFLOW: i32 = -0x7FFD_FFF6
+/// `TYPE_E_ELEMENTNOTFOUND` (`0x8002_802B`).
+pub const TYPE_E_ELEMENTNOTFOUND: i32 = -0x7FFD_7FD5
+/// `TYPE_E_TYPEMISMATCH` (`0x8002_8CA0`).
+pub const TYPE_E_TYPEMISMATCH: i32 = -0x7FFD_7360
+/// `MK_E_SYNTAX` (`0x8004_01E4`).
+pub const MK_E_SYNTAX: i32 = -0x7FFB_FE1C
+/// `STRSAFE_E_INSUFFICIENT_BUFFER` (`0x8007_007A` == `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)`).
+pub const STRSAFE_E_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86
+/// `INET_E_INVALID_URL` (`0x800C_0002`).
+pub const INET_E_INVALID_URL: i32 = -0x7FF3_FFFE
+/// `INET_E_DOWNLOAD_FAILURE` (`0x800C_0008`).
+pub const INET_E_DOWNLOAD_FAILURE: i32 = -0x7FF3_FFF8
+/// `INET_E_DEFAULT_ACTION` (`0x800C_0011`).
+pub const INET_E_DEFAULT_ACTION: i32 = -0x7FF3_FFEF
+
+/// `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+// ---------------------------------------------------------------------------
+// Internal `PROT_RW` vtable & COM object header layout (strictly W^X-safe)
+// ---------------------------------------------------------------------------
+
+priv const DEFAULT_PAGE_SIZE: u64 = 4096
+priv const VTABLE_PAGE_MIN_BYTES: u64 = 4096
+priv const VTABLE_OFF_IPROPERTYSTORE: u64 = 0x000 // 8 * 8 = 64 bytes
+priv const VTABLE_OFF_IMONIKER: u64 = 0x080 // 23 * 8 = 184 bytes
+
+// Guest-visible 32-byte COM object header layout in `PROT_RW` slab pages:
+//   +0x00: lpVtbl   (u64)
+//   +0x08: magic    (u32) = COM_HEADER_MAGIC ("CSYM")
+//   +0x0C: kind     (u32) = COM_KIND_PROPSTORE (1) or COM_KIND_MONIKER (2)
+//   +0x10: slot     (u32)
+//   +0x14: gen      (u32)
+//   +0x18: reserved (u64) = 0
+priv const COM_HEADER_SIZE: u64 = 32
+priv const COM_HEADER_MAGIC: u32 = 0x4D59_5343u32
+priv const COM_KIND_PROPSTORE: u32 = 1u32
+priv const COM_KIND_MONIKER: u32 = 2u32
+priv const RETIRED_VA_QUARANTINE: u64 = 1024
+
+@derive(Copy, Eq)
+priv struct ComHandle {
+    kind: u32
+    slot_idx: u32
+    gen: u32
+}
+
+@derive(Copy, Eq)
+priv struct WNetEnumEntry {
+    scope: u32
+    res_type: u32
+    usage: u32
+}
+
+// ---------------------------------------------------------------------------
+// Configuration & owned aggregate state
+// ---------------------------------------------------------------------------
+
+/// Configuration supplying game-agnostic identity strings reported by
+/// `netapi32.dll` and `mpr.dll` (zero host username/hostname leaks).
+@derive(Eq, Show)
+pub struct SystemMiscConfig {
+    /// Local user name returned by `NetUser*`, `NetWkstaUserGetInfo`, and `WNetGetUser*`.
+    pub user_name: str
+    /// Local workstation name returned by `NetWkstaGetInfo` and `NetWkstaUserGetInfo`.
+    pub computer_name: str
+    /// Workgroup name returned by `NetGetJoinInformation` and `NetWksta*`.
+    pub workgroup: str
+}
+
+/// Construct the default `SystemMiscConfig` (`"user"`, `"WORKSTATION"`, `"WORKGROUP"`).
+pub fn SystemMiscConfig.default_config() -> SystemMiscConfig {
+    SystemMiscConfig {
+        user_name: DEFAULT_USER_NAME
+        computer_name: DEFAULT_COMPUTER_NAME
+        workgroup: DEFAULT_WORKGROUP
+    }
+}
+
+/// Owned, global-free runtime state for `win32_system_misc`.
+///
+/// Allocates its `GuestHeap` (for `NetApiBuffer*` and `PropVariant` / `urlmon`
+/// guest string allocations) and `PROT_RW` COM vtable/header pages lazily on
+/// first use. Always invoke `SystemMiscState.destroy()` before dropping a state
+/// that performed guest allocations or created COM objects.
+pub struct SystemMiscState {
+    pub config: SystemMiscConfig
+    /// Last `comdlg32.dll` dialog error returned by `CommDlgExtendedError`.
+    pub commdlg_err: u32
+    priv destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv netapi_ptrs: Set<u64>
+    priv prop_ptrs: Set<u64>
+    priv wnet_enums: win32_rt_base.HandleTable<WNetEnumEntry>
+    priv vtable_page_va: u64
+    priv vtable_page_len: u64
+    priv rw_pages: Vec<(u64, u64)>
+    priv slab_va: u64
+    priv slab_len: u64
+    priv slab_cursor: u64
+    priv retired_vas: Vec<u64>
+    priv retired_head: u64
+    priv va_to_handle: Map<u64, ComHandle>
+    priv prop_stores: Vec<PropStoreSlot>
+    priv free_prop_stores: Vec<u32>
+    priv monikers: Vec<MonikerSlot>
+    priv free_monikers: Vec<u32>
+    priv live_com_objects: u32
+    priv iuri_urls: Map<u64, str>
+}
+
+/// Create a fresh `SystemMiscState` with `config` (pure; mappings are lazy).
+pub fn SystemMiscState.with_config(move config: SystemMiscConfig) -> SystemMiscState {
+    let user = if config.user_name.is_empty() { DEFAULT_USER_NAME } else { config.user_name }
+    let comp = if config.computer_name.is_empty() { DEFAULT_COMPUTER_NAME } else { config.computer_name }
+    let wg = if config.workgroup.is_empty() { DEFAULT_WORKGROUP } else { config.workgroup }
+    SystemMiscState {
+        config: SystemMiscConfig { user_name: user, computer_name: comp, workgroup: wg }
+        commdlg_err: 0u32
+        destroyed: false
+        heap: .None
+        netapi_ptrs: Set.new()
+        prop_ptrs: Set.new()
+        wnet_enums: win32_rt_base.HandleTable.new()
+        vtable_page_va: 0
+        vtable_page_len: 0
+        rw_pages: Vec.new()
+        slab_va: 0
+        slab_len: 0
+        slab_cursor: 0
+        retired_vas: Vec.new()
+        retired_head: 0
+        va_to_handle: Map.new()
+        prop_stores: Vec.new()
+        free_prop_stores: Vec.new()
+        monikers: Vec.new()
+        free_monikers: Vec.new()
+        live_com_objects: 0u32
+        iuri_urls: Map.new()
+    }
+}
+
+/// Create a fresh `SystemMiscState` using `SystemMiscConfig.default_config()`.
+pub fn SystemMiscState.new() -> SystemMiscState {
+    SystemMiscState.with_config(SystemMiscConfig.default_config())
+}
+
+/// Return `true` after `SystemMiscState.destroy()` has run.
+pub fn SystemMiscState.is_destroyed(state: SystemMiscState) -> bool {
+    state.destroyed
+}
+
+/// Return `true` iff the lazy `GuestHeap` has been initialized and not yet destroyed.
+pub fn SystemMiscState.has_heap(state: SystemMiscState) -> bool {
+    state.heap.is_some()
+}
+
+/// Return current accounting stats for the lazy `GuestHeap` (zeros if uninitialized).
+pub fn SystemMiscState.heap_stats(state: SystemMiscState) -> win32_rt_base.HeapStats {
+    match state.heap {
+        .Some(h) => h.stats()
+        .None => win32_rt_base.HeapStats {}
+    }
+}
+
+/// Return the number of live `NetApiBuffer*` allocations tracked by `state`.
+pub fn SystemMiscState.live_netapi_allocs(state: SystemMiscState) -> u64 {
+    state.netapi_ptrs.len()
+}
+
+/// Return the number of live `PropVariant` / `urlmon` task-memory allocations tracked by `state`.
+pub fn SystemMiscState.live_prop_allocs(state: SystemMiscState) -> u64 {
+    state.prop_ptrs.len()
+}
+
+/// Free a guest buffer allocated by `PropVariantToStringAlloc`, `InitPropVariantFromString`,
+/// `IPropertyStore::GetValue`, `FindMimeFromData`, or `IMoniker::GetDisplayName`.
+/// Returns `true` if `ptr` was `0` or a tracked live allocation.
+pub fn SystemMiscState.free_prop_alloc(
+    mut state: SystemMiscState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0 {
+        return true
+    }
+    if state.destroyed || !state.prop_ptrs.contains(ptr) {
+        return false
+    }
+    if !heap_free(mut state, ptr) {
+        return false
+    }
+    let _ = state.prop_ptrs.remove(ptr)
+    true
+}
+
+/// Return the number of currently live `IPropertyStore` and `IMoniker` COM objects.
+pub fn SystemMiscState.live_com_object_count(state: SystemMiscState) -> u32 {
+    state.live_com_objects
+}
+
+/// Return the number of currently open `WNetOpenEnum*` handles.
+pub fn SystemMiscState.open_wnet_enum_count(state: SystemMiscState) -> u64 {
+    state.wnet_enums.handle_count()
+}
+
+/// Guest VA of the `IPropertyStore` vtable (`0` before first COM object creation or after `destroy`).
+pub fn SystemMiscState.vtable_va_propstore(state: SystemMiscState) -> u64 {
+    if state.vtable_page_va == 0 { 0 } else { state.vtable_page_va + VTABLE_OFF_IPROPERTYSTORE }
+}
+
+/// Guest VA of the `IMoniker` vtable (`0` before first COM object creation or after `destroy`).
+pub fn SystemMiscState.vtable_va_moniker(state: SystemMiscState) -> u64 {
+    if state.vtable_page_va == 0 { 0 } else { state.vtable_page_va + VTABLE_OFF_IMONIKER }
+}
+
+/// Associate an external `IUri` COM pointer with its raw URL so `CoInternetParseIUri`
+/// can resolve it without performing an indirect guest vtable call.
+pub fn SystemMiscState.register_iuri(mut state: SystemMiscState, iuri_va: u64, url: str) -> bool {
+    if state.destroyed || iuri_va == 0 {
+        return false
+    }
+    state.iuri_urls.insert(iuri_va, url.clone())
+    true
+}
+
+/// Remove a previously registered external `IUri` mapping.
+pub fn SystemMiscState.unregister_iuri(mut state: SystemMiscState, iuri_va: u64) -> bool {
+    state.iuri_urls.remove(iuri_va).is_some()
+}
+
+/// Unmap the lazy `GuestHeap` and all `PROT_RW` COM vtable/header pages, and
+/// release all tracked handles and objects. Idempotent.
+pub fn SystemMiscState.destroy(mut state: SystemMiscState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.commdlg_err = 0u32
+    state.netapi_ptrs.clear()
+    state.prop_ptrs.clear()
+    state.wnet_enums = win32_rt_base.HandleTable.new()
+    if state.vtable_page_va != 0 {
+        let _ = free_rw_page(state.vtable_page_va, state.vtable_page_len)
+        state.vtable_page_va = 0
+        state.vtable_page_len = 0
+    }
+    for i in 0u64..state.rw_pages.len() {
+        let seg = state.rw_pages[i]
+        if seg.0 != 0 && seg.1 != 0 {
+            let _ = free_rw_page(seg.0, seg.1)
+        }
+    }
+    state.rw_pages.clear()
+    state.slab_va = 0
+    state.slab_len = 0
+    state.slab_cursor = 0
+    state.retired_vas.clear()
+    state.retired_head = 0
+    state.va_to_handle.clear()
+    state.prop_stores.clear()
+    state.free_prop_stores.clear()
+    state.monikers.clear()
+    state.free_monikers.clear()
+    state.live_com_objects = 0u32
+    state.iuri_urls.clear()
+    let prev = std.mem.replace(mut state.heap, .None)
+    if move prev is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `GuestHeap` helpers (zero-initialized, 16-byte aligned)
+// ---------------------------------------------------------------------------
+
+priv fn heap_alloc_zeroed(
+    mut state: SystemMiscState,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    let prev = std.mem.replace(mut state.heap, .None)
+    let h = match move prev {
+        .Some(existing) => move existing
+        .None => match (try win32_rt_base.GuestHeap.create(0, 0, 0)) {
+            .Ok(fresh) => move fresh
+            .Err(_) => return .None
+        }
+    }
+    let res = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size)).ok()
+    state.heap = .Some(move h)
+    res
+}
+
+priv fn heap_realloc_zeroed(
+    mut state: SystemMiscState,
+    ptr: u64,
+    new_size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    let prev = std.mem.replace(mut state.heap, .None)
+    let .Some(h) = move prev else { return .None }
+    let res = (try h.realloc(win32_rt_base.HEAP_ZERO_MEMORY, ptr, new_size)).ok()
+    state.heap = .Some(move h)
+    res
+}
+
+priv fn heap_free(mut state: SystemMiscState, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return false
+    }
+    let prev = std.mem.replace(mut state.heap, .None)
+    let .Some(h) = move prev else { return false }
+    let ok = (try h.free(ptr)).is_ok()
+    state.heap = .Some(move h)
+    ok
+}
+
+priv fn heap_size(state: SystemMiscState, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    match state.heap {
+        .Some(h) => (try h.size(ptr)).ok()
+        .None => .None
+    }
+}
+
+priv fn netapi_alloc_bytes(
+    mut state: SystemMiscState,
+    data: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ptr) = heap_alloc_zeroed(mut state, data.len()) else { return .None }
+    if data.len() > 0 && !guest_write_exact(ptr, data) {
+        let _ = heap_free(mut state, ptr)
+        return .None
+    }
+    let _ = state.netapi_ptrs.insert(ptr)
+    .Some(ptr)
+}
+
+priv fn prop_alloc_bytes(
+    mut state: SystemMiscState,
+    data: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ptr) = heap_alloc_zeroed(mut state, data.len()) else { return .None }
+    if data.len() > 0 && !guest_write_exact(ptr, data) {
+        let _ = heap_free(mut state, ptr)
+        return .None
+    }
+    let _ = state.prop_ptrs.insert(ptr)
+    .Some(ptr)
+}
+
+priv fn prop_alloc_wstr(
+    mut state: SystemMiscState,
+    text: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    prop_alloc_bytes(mut state, enc.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `PROT_RW` COM vtable & object header helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn next_gen(g: u32) -> u32 {
+    let n = g + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv fn alloc_rw_page(min_bytes: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0 { DEFAULT_PAGE_SIZE } else { ps }
+    let want = if min_bytes < eff_ps { eff_ps } else { min_bytes }
+    let .Ok(mapped) = (try port_bytes.align_up_u64(want, eff_ps)) else { return .None }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0, mapped, port_guest_mem.PROT_RW, false)) else { return .None }
+    .Some((va, mapped))
+}
+
+priv fn free_rw_page(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.vm_free(va, len)).is_ok()
+}
+
+priv fn populate_vtable(
+    base_va: u64,
+    thunk_base: u64,
+    count: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..count.to_u64() {
+        if !guest_write_u64(base_va + i * 8, thunk_base + i * DISPATCH_STRIDE) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ensure_vtable_page(mut state: SystemMiscState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return false
+    }
+    if state.vtable_page_va != 0 {
+        return true
+    }
+    let .Some((va, len)) = alloc_rw_page(VTABLE_PAGE_MIN_BYTES) else { return false }
+    let ok = populate_vtable(va + VTABLE_OFF_IPROPERTYSTORE, VTBL_IPROPERTYSTORE_BASE, IPROPERTYSTORE_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_IMONIKER, VTBL_IMONIKER_BASE, IMONIKER_VTABLE_SLOTS)
+    if !ok {
+        let _ = free_rw_page(va, len)
+        return false
+    }
+    state.vtable_page_va = va
+    state.vtable_page_len = len
+    true
+}
+
+priv fn alloc_com_header_va(mut state: SystemMiscState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let retired_count = state.retired_vas.len() - state.retired_head
+    if retired_count >= RETIRED_VA_QUARANTINE {
+        let reused = state.retired_vas[state.retired_head]
+        state.retired_head += 1
+        if state.retired_head >= 512 && state.retired_head * 2 >= state.retired_vas.len() {
+            let kept: Vec<u64> = Vec.with_capacity(state.retired_vas.len() - state.retired_head)
+            for i in state.retired_head..state.retired_vas.len() {
+                kept.push(state.retired_vas[i])
+            }
+            state.retired_vas = move kept
+            state.retired_head = 0
+        }
+        return .Some(reused)
+    }
+    if state.slab_va == 0 || state.slab_cursor + COM_HEADER_SIZE > state.slab_len {
+        let .Some((va, len)) = alloc_rw_page(DEFAULT_PAGE_SIZE) else { return .None }
+        state.rw_pages.push((va, len))
+        state.slab_va = va
+        state.slab_len = len
+        state.slab_cursor = 0
+    }
+    let out = state.slab_va + state.slab_cursor
+    state.slab_cursor += COM_HEADER_SIZE
+    .Some(out)
+}
+
+priv fn write_com_header(
+    va: u64,
+    vtbl_va: u64,
+    kind: u32,
+    slot_idx: u32,
+    gen: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_write_u64(va, vtbl_va)
+        && guest_write_u32(va + 8, COM_HEADER_MAGIC)
+        && guest_write_u32(va + 12, kind)
+        && guest_write_u32(va + 16, slot_idx)
+        && guest_write_u32(va + 20, gen)
+        && guest_write_u64(va + 24, 0u64)
+}
+
+priv fn retire_com_header(mut state: SystemMiscState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return
+    }
+    let _ = state.va_to_handle.remove(va)
+    let _ = (try port_guest_mem.zero(va, COM_HEADER_SIZE)).is_ok()
+    state.retired_vas.push(va)
+}
+
+priv fn resolve_com_handle(state: SystemMiscState, this_va: u64, expect_kind: u32) -> Option<ComHandle> {
+    if state.destroyed || this_va == 0 {
+        return .None
+    }
+    let .Some(h) = state.va_to_handle.lookup(this_va) else { return .None }
+    if h.kind != expect_kind {
+        return .None
+    }
+    let idx = h.slot_idx.to_u64()
+    if expect_kind == COM_KIND_PROPSTORE {
+        if idx >= state.prop_stores.len() { return .None }
+        if !state.prop_stores[idx].alive || state.prop_stores[idx].gen != h.gen { return .None }
+    } else if expect_kind == COM_KIND_MONIKER {
+        if idx >= state.monikers.len() { return .None }
+        if !state.monikers[idx].alive || state.monikers[idx].gen != h.gen { return .None }
+    } else {
+        return .None
+    }
+    .Some(h)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, TLS LastError, ASCII, and unaligned guest-memory helpers (`align 1`)
+// ---------------------------------------------------------------------------
+
+/// Truncate a `u64` to its low 32 bits.
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+/// Truncate a `u64` to its low 16 bits.
+pub fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFF).to_u16()
+}
+
+/// Record a Win32 error code into `win32_rt_base`'s `TLS_SLOT_LAST_ERROR` (slot `3`).
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read the calling thread's Win32 error code from `TLS_SLOT_LAST_ERROR` (slot `3`).
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Return `true` iff `[base, base + len)` is non-null (when `len > 0`) and does not wrap `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if base == 0 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(base, len - 1)).is_ok()
+}
+
+/// Read `dst.len()` bytes from unaligned raw guest address `va`.
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, dst.len()) {
+        return false
+    }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+/// Write `src` to unaligned raw guest address `va`.
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, src.len()) {
+        return false
+    }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+/// Zero `len` bytes starting at unaligned raw guest address `va`.
+pub fn guest_zero(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0 {
+        return true
+    }
+    if !checked_va_span(va, len) {
+        return false
+    }
+    (try port_guest_mem.zero(va, len)).is_ok()
+}
+
+/// Write a single byte to raw guest address `va`.
+pub fn guest_write_u8(va: u64, value: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return false }
+    (try port_guest_mem.wr_u8(va, value)).is_ok()
+}
+
+/// Read a little-endian `u16` from unaligned raw guest address `va`.
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0u8; 2]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(std.bytes.load_u16_le(buf, 0))
+}
+
+/// Write a little-endian `u16` to unaligned raw guest address `va`.
+pub fn guest_write_u16(va: u64, value: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a little-endian `u32` from unaligned raw guest address `va`.
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(std.bytes.load_u32_le(buf, 0))
+}
+
+/// Write a little-endian `u32` to unaligned raw guest address `va`.
+pub fn guest_write_u32(va: u64, value: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a little-endian `u64` from unaligned raw guest address `va`.
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(std.bytes.load_u64_le(buf, 0))
+}
+
+/// Write a little-endian `u64` to unaligned raw guest address `va`.
+pub fn guest_write_u64(va: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a 16-byte Windows mixed-endian `GUID` from unaligned guest address `va`.
+pub fn guest_read_guid(va: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(port_bytes.Guid.from_le_bytes(buf))
+}
+
+/// Write a 16-byte Windows mixed-endian `GUID` to unaligned guest address `va`.
+pub fn guest_write_guid(va: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf = g.to_le_bytes()
+    guest_write_exact(va, buf)
+}
+
+/// Read a bounded NUL-terminated narrow (UTF-8) guest string.
+pub fn guest_read_str_a(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_cstr_u8(va, MAX_GUEST_CSTR_BYTES)).ok()
+}
+
+/// Read a bounded NUL-terminated narrow guest string, replacing invalid UTF-8 with U+FFFD.
+pub fn guest_read_str_a_lossy(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_cstr_u8_lossy(va, MAX_GUEST_CSTR_BYTES)).ok()
+}
+
+/// Read a bounded NUL-terminated wide (UTF-16LE) guest string (unaligned-safe).
+pub fn guest_read_str_w(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_wstr_u16(va, MAX_GUEST_WSTR_UNITS)).ok()
+}
+
+/// Read a narrow or wide NUL-terminated guest string depending on `wide`.
+priv fn guest_read_str(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if wide { guest_read_str_w(va) } else { guest_read_str_a(va) }
+}
+
+/// Case-insensitive ASCII equality helper.
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Format a `GUID` as uppercase `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+pub fn format_braced_guid_upper(g: port_bytes.Guid) -> str {
+    let s: str = "{"
+    std.text.push_hex_u64_upper(mut s, g.data1.to_u64(), 8)
+    s.push("-")
+    std.text.push_hex_u64_upper(mut s, g.data2.to_u64(), 4)
+    s.push("-")
+    std.text.push_hex_u64_upper(mut s, g.data3.to_u64(), 4)
+    s.push("-")
+    std.text.push_hex_u64_upper(mut s, g.data4[0].to_u64(), 2)
+    std.text.push_hex_u64_upper(mut s, g.data4[1].to_u64(), 2)
+    s.push("-")
+    for i in 2u64..8u64 {
+        std.text.push_hex_u64_upper(mut s, g.data4[i].to_u64(), 2)
+    }
+    s.push("}")
+    s
+}
+
+/// Attach `WNET_ENUM_HANDLE_TAG` to a raw `HandleTable` handle.
+priv fn tag_wnet_handle(raw: u64) -> u64 {
+    WNET_ENUM_HANDLE_TAG | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+/// Strip `WNET_ENUM_HANDLE_TAG` and validate the underlying handle bit pattern.
+priv fn untag_wnet_handle(h: u64) -> Option<u64> {
+    if (h & HANDLE_TAG_MASK) != WNET_ENUM_HANDLE_TAG {
+        return .None
+    }
+    let payload = h & HANDLE_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(payload) {
+        return .None
+    }
+    .Some(payload)
+}
+
+/// Return `true` iff `h` carries `WNET_ENUM_HANDLE_TAG` and valid handle bits.
+pub fn is_wnet_enum_handle(h: u64) -> bool {
+    untag_wnet_handle(h).is_some()
+}

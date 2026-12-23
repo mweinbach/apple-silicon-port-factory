@@ -1,0 +1,701 @@
+/// Clean-room MIT/Apache-2.0 implementations of `msimg32.dll` (4 exports) and
+/// `comdlg32.dll` (17 exports).
+///
+/// - `msimg32.dll` delegates `AlphaBlend`, `TransparentBlt`, and `GradientFill`
+///   to the optional `SurfaceBlitHook` `pub service` (defaulting to
+///   `SurfaceBlitHook.Unavailable`, which honestly returns `FALSE` with
+///   `ERROR_INVALID_HANDLE`), validates Win64 parameters and vertex indices
+///   first, and exposes pure `alpha_blend_rgba` and `gradient_fill_rect` math
+///   helpers for direct software blending and testing. `vSetDdrawflag` honestly
+///   returns `FALSE` with `ERROR_INVALID_HANDLE`.
+/// - `comdlg32.dll` validates exact Win64 `lStructSize` values first (setting
+///   `state.commdlg_err = CDERR_STRUCTSIZE` on mismatch, or
+///   `CDERR_INITIALIZATION` on a null pointer) and otherwise reports headless
+///   user cancellation (`FALSE` with `commdlg_err = 0`; `PrintDlgEx{A,W}` sets
+///   `dwResultAction = PD_RESULT_CANCEL` and returns `S_OK`, or `E_INVALIDARG`
+///   with `commdlg_err = CDERR_STRUCTSIZE` on invalid `lStructSize`).
+///   `GetFileTitle{A,W}` performs pure basename extraction with standard
+///   two-call buffer sizing.
+namespace win32_system_misc
+
+// ---------------------------------------------------------------------------
+// `msimg32.dll` constants & records (`wingdi.h`)
+// ---------------------------------------------------------------------------
+
+pub const AC_SRC_OVER: u8 = 0x00u8
+pub const AC_SRC_ALPHA: u8 = 0x01u8
+
+pub const GRADIENT_FILL_RECT_H: u32 = 0x0000_0000u32
+pub const GRADIENT_FILL_RECT_V: u32 = 0x0000_0001u32
+pub const GRADIENT_FILL_TRIANGLE: u32 = 0x0000_0002u32
+
+pub const TRIVERTEX_SIZE: u64 = 16
+pub const GRADIENT_RECT_SIZE: u64 = 8
+pub const GRADIENT_TRIANGLE_SIZE: u64 = 12
+
+priv const MAX_GRADIENT_ELEMENTS: u32 = 65_536u32
+
+/// Win32 `BLENDFUNCTION` (4 bytes, passed by value in the low 32 bits of a Win64 slot).
+@derive(Copy, Default, Eq, Show)
+pub struct BlendFunction {
+    pub blend_op: u8 = 0u8
+    pub blend_flags: u8 = 0u8
+    pub source_constant_alpha: u8 = 0u8
+    pub alpha_format: u8 = 0u8
+}
+
+/// Decode a `BLENDFUNCTION` from its raw little-endian 32-bit Win64 register/stack word.
+pub fn BlendFunction.from_u32(raw: u32) -> BlendFunction {
+    BlendFunction {
+        blend_op: (raw & 0xFFu32).to_u8()
+        blend_flags: ((raw >> 8) & 0xFFu32).to_u8()
+        source_constant_alpha: ((raw >> 16) & 0xFFu32).to_u8()
+        alpha_format: ((raw >> 24) & 0xFFu32).to_u8()
+    }
+}
+
+/// Encode a `BLENDFUNCTION` into its raw little-endian 32-bit Win64 word.
+pub fn BlendFunction.to_u32(b: BlendFunction) -> u32 {
+    b.blend_op.to_u32()
+        | (b.blend_flags.to_u32() << 8)
+        | (b.source_constant_alpha.to_u32() << 16)
+        | (b.alpha_format.to_u32() << 24)
+}
+
+/// Win32 `TRIVERTEX` (16 bytes; color channels are 16-bit `COLOR16`, top 8 bits used).
+@derive(Copy, Default, Eq, Show)
+pub struct TriVertex {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub red: u16 = 0u16
+    pub green: u16 = 0u16
+    pub blue: u16 = 0u16
+    pub alpha: u16 = 0u16
+}
+
+/// Decode a 16-byte little-endian `TRIVERTEX` at `offset` (unaligned-safe).
+pub fn TriVertex.read_le(data: [u8], offset: u64) -> TriVertex fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, TRIVERTEX_SIZE, data.len())?
+    TriVertex {
+        x: port_bytes.read_i32_le(data, offset)?
+        y: port_bytes.read_i32_le(data, offset + 4)?
+        red: port_bytes.read_u16_le(data, offset + 8)?
+        green: port_bytes.read_u16_le(data, offset + 10)?
+        blue: port_bytes.read_u16_le(data, offset + 12)?
+        alpha: port_bytes.read_u16_le(data, offset + 14)?
+    }
+}
+
+/// Encode a 16-byte little-endian `TRIVERTEX` into `dst` at `offset`.
+pub fn TriVertex.write_le(v: TriVertex, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, TRIVERTEX_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset, v.x.cast_unsigned())?
+    port_bytes.write_u32_le(mut dst, offset + 4, v.y.cast_unsigned())?
+    port_bytes.write_u16_le(mut dst, offset + 8, v.red)?
+    port_bytes.write_u16_le(mut dst, offset + 10, v.green)?
+    port_bytes.write_u16_le(mut dst, offset + 12, v.blue)?
+    port_bytes.write_u16_le(mut dst, offset + 14, v.alpha)?
+}
+
+/// Outcome returned by a `SurfaceBlitHook` backend implementation.
+@derive(Copy, Eq, Show)
+pub enum BlitResult {
+    /// Blit succeeded (`TRUE`).
+    Success
+    /// Blit failed with a specific Win32 `LastError` code (`FALSE`).
+    Failure { pub error: u32 }
+    /// No surface-blit backend is wired (`FALSE` + `ERROR_INVALID_HANDLE`).
+    Unavailable
+}
+
+/// Optional surface-blit hook allowing a GDI/graphics host layer to back
+/// `msimg32.dll` without pulling GPU or GDI backend packages into
+/// this package. Defaults to `SurfaceBlitHook.Unavailable`.
+pub service SurfaceBlitHook default SurfaceBlitHook.Unavailable {
+    fn alpha_blend(
+        hdc_dest: u64,
+        x_dest: i32,
+        y_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        hdc_src: u64,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        blend_fn: BlendFunction,
+    ) -> BlitResult
+
+    fn transparent_blt(
+        hdc_dest: u64,
+        x_dest: i32,
+        y_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        hdc_src: u64,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        cr_transparent: u32,
+    ) -> BlitResult
+
+    fn gradient_fill(
+        hdc: u64,
+        vertices: [TriVertex],
+        mesh_bytes: [u8],
+        mode: u32,
+    ) -> BlitResult
+}
+
+/// Default `SurfaceBlitHook` layer that honestly reports `.Unavailable`.
+pub layer SurfaceBlitHook.Unavailable: SurfaceBlitHook {
+    fn alpha_blend(
+        _hdc_dest: u64,
+        _x_dest: i32,
+        _y_dest: i32,
+        _w_dest: i32,
+        _h_dest: i32,
+        _hdc_src: u64,
+        _x_src: i32,
+        _y_src: i32,
+        _w_src: i32,
+        _h_src: i32,
+        _blend_fn: BlendFunction,
+    ) -> BlitResult {
+        .Unavailable
+    }
+
+    fn transparent_blt(
+        _hdc_dest: u64,
+        _x_dest: i32,
+        _y_dest: i32,
+        _w_dest: i32,
+        _h_dest: i32,
+        _hdc_src: u64,
+        _x_src: i32,
+        _y_src: i32,
+        _w_src: i32,
+        _h_src: i32,
+        _cr_transparent: u32,
+    ) -> BlitResult {
+        .Unavailable
+    }
+
+    fn gradient_fill(
+        _hdc: u64,
+        _vertices: [TriVertex],
+        _mesh_bytes: [u8],
+        _mode: u32,
+    ) -> BlitResult {
+        .Unavailable
+    }
+}
+
+priv fn apply_blit_result(res: BlitResult) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Success => WIN32_TRUE
+        .Failure { error } => {
+            set_last_error(error)
+            WIN32_FALSE
+        }
+        .Unavailable => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            WIN32_FALSE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure `msimg32` math helpers
+// ---------------------------------------------------------------------------
+
+priv fn clamp_u8(v: u32) -> u8 {
+    if v > 255u32 { 255u8 } else { v.to_u8() }
+}
+
+priv fn div_round_255(num: u32) -> u32 {
+    (num + 127u32) / 255u32
+}
+
+/// Blend one RGBA pixel according to Microsoft Learn's `BLENDFUNCTION` /
+/// `AC_SRC_OVER` equations (nearest-integer rounding over `255`):
+/// - When `has_src_alpha` (`AC_SRC_ALPHA`) is `true`, `src` is premultiplied
+///   RGBA: `s' = src * const_alpha / 255`, then `out = clamp(s' + dst * (255 - s'.a) / 255)`.
+/// - When `has_src_alpha` is `false`, `src` is interpolated with `dst` by
+///   `const_alpha`: `out = (src * const_alpha + dst * (255 - const_alpha)) / 255`.
+pub fn alpha_blend_rgba(
+    src: [u8; 4],
+    dst: [u8; 4],
+    const_alpha: u8,
+    has_src_alpha: bool,
+) -> [u8; 4] {
+    let sca = const_alpha.to_u32()
+    if has_src_alpha {
+        let sr = div_round_255(src[0].to_u32() * sca)
+        let sg = div_round_255(src[1].to_u32() * sca)
+        let sb = div_round_255(src[2].to_u32() * sca)
+        let sa = div_round_255(src[3].to_u32() * sca)
+        let inv = 255u32 - sa
+        let or_ = sr + div_round_255(dst[0].to_u32() * inv)
+        let og = sg + div_round_255(dst[1].to_u32() * inv)
+        let ob = sb + div_round_255(dst[2].to_u32() * inv)
+        let oa = sa + div_round_255(dst[3].to_u32() * inv)
+        return [clamp_u8(or_), clamp_u8(og), clamp_u8(ob), clamp_u8(oa)]
+    }
+    let inv = 255u32 - sca
+    let or_ = div_round_255(src[0].to_u32() * sca + dst[0].to_u32() * inv)
+    let og = div_round_255(src[1].to_u32() * sca + dst[1].to_u32() * inv)
+    let ob = div_round_255(src[2].to_u32() * sca + dst[2].to_u32() * inv)
+    let oa = div_round_255(src[3].to_u32() * sca + dst[3].to_u32() * inv)
+    [clamp_u8(or_), clamp_u8(og), clamp_u8(ob), clamp_u8(oa)]
+}
+
+priv fn lerp_color16_to_u8(c0: u16, c1: u16, t: i64, span: i64) -> u8 {
+    let a = c0.to_i64()
+    let b = c1.to_i64()
+    let val = a + ((b - a) * t) / span
+    let clamped = if val < 0 { 0 } else if val > 0xFFFF { 0xFFFF } else { val }
+    ((clamped >> 8) & 0xFF).to_u8()
+}
+
+/// Fill an RGBA8 rectangle in `dst` using `GRADIENT_FILL_RECT_H` or
+/// `GRADIENT_FILL_RECT_V` from two `TRIVERTEX` corners (exclusive right/bottom
+/// edges, matching Windows GDI `GradientFill`, clipped to `[0, width) x [0, height)`).
+/// Returns `false` if `mode` is not horizontal/vertical rect or `dst` / `stride_bytes`
+/// is too small for `width x height`.
+pub fn gradient_fill_rect(
+    mut dst: [u8],
+    stride_bytes: u32,
+    width: u32,
+    height: u32,
+    v0: TriVertex,
+    v1: TriVertex,
+    mode: u32,
+) -> bool {
+    if mode != GRADIENT_FILL_RECT_H && mode != GRADIENT_FILL_RECT_V {
+        return false
+    }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let stride64 = stride_bytes.to_u64()
+    let .Ok(row_bytes) = (try port_bytes.checked_mul_u64(w64, 4)) else { return false }
+    if stride64 < row_bytes {
+        return false
+    }
+    let .Ok(need_bytes) = (try port_bytes.checked_mul_u64(h64, stride64)) else { return false }
+    if dst.len() < need_bytes {
+        return false
+    }
+    let x0 = v0.x.to_i64()
+    let y0 = v0.y.to_i64()
+    let x1 = v1.x.to_i64()
+    let y1 = v1.y.to_i64()
+    let x_lo = if x0 <= x1 { x0 } else { x1 }
+    let x_hi = if x0 <= x1 { x1 } else { x0 }
+    let y_lo = if y0 <= y1 { y0 } else { y1 }
+    let y_hi = if y0 <= y1 { y1 } else { y0 }
+    if x_lo == x_hi || y_lo == y_hi || width == 0u32 || height == 0u32 {
+        return true
+    }
+    let cx0 = if x_lo < 0 { 0 } else { x_lo }
+    let cx1 = if x_hi > w64.cast_signed() { w64.cast_signed() } else { x_hi }
+    let cy0 = if y_lo < 0 { 0 } else { y_lo }
+    let cy1 = if y_hi > h64.cast_signed() { h64.cast_signed() } else { y_hi }
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return true
+    }
+    if mode == GRADIENT_FILL_RECT_H {
+        let left_v = if x0 <= x1 { v0 } else { v1 }
+        let right_v = if x0 <= x1 { v1 } else { v0 }
+        let span = x_hi - x_lo
+        let y = cy0
+        while y < cy1 {
+            let row_off = y.cast_unsigned() * stride64
+            let x = cx0
+            while x < cx1 {
+                let t = x - x_lo
+                let off = row_off + x.cast_unsigned() * 4
+                dst[off] = lerp_color16_to_u8(left_v.red, right_v.red, t, span)
+                dst[off + 1] = lerp_color16_to_u8(left_v.green, right_v.green, t, span)
+                dst[off + 2] = lerp_color16_to_u8(left_v.blue, right_v.blue, t, span)
+                dst[off + 3] = lerp_color16_to_u8(left_v.alpha, right_v.alpha, t, span)
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        let top_v = if y0 <= y1 { v0 } else { v1 }
+        let bot_v = if y0 <= y1 { v1 } else { v0 }
+        let span = y_hi - y_lo
+        let y = cy0
+        while y < cy1 {
+            let t = y - y_lo
+            let r = lerp_color16_to_u8(top_v.red, bot_v.red, t, span)
+            let g = lerp_color16_to_u8(top_v.green, bot_v.green, t, span)
+            let b = lerp_color16_to_u8(top_v.blue, bot_v.blue, t, span)
+            let a = lerp_color16_to_u8(top_v.alpha, bot_v.alpha, t, span)
+            let row_off = y.cast_unsigned() * stride64
+            let x = cx0
+            while x < cx1 {
+                let off = row_off + x.cast_unsigned() * 4
+                dst[off] = r
+                dst[off + 1] = g
+                dst[off + 2] = b
+                dst[off + 3] = a
+                x += 1
+            }
+            y += 1
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// `msimg32.dll` (4 exports)
+// ---------------------------------------------------------------------------
+
+/// `AlphaBlend(hdcDest, xDest, yDest, wDest, hDest, hdcSrc, xSrc, ySrc, wSrc, hSrc, ftn)`.
+pub fn alpha_blend(
+    hdc_dest: u64,
+    x_dest: i32,
+    y_dest: i32,
+    w_dest: i32,
+    h_dest: i32,
+    hdc_src: u64,
+    x_src: i32,
+    y_src: i32,
+    w_src: i32,
+    h_src: i32,
+    ftn_raw: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SurfaceBlitHook } {
+    if hdc_dest == 0 || hdc_src == 0 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if w_dest < 0 || h_dest < 0 || w_src < 0 || h_src < 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let blend = BlendFunction.from_u32(ftn_raw)
+    if blend.blend_op != AC_SRC_OVER || blend.blend_flags != 0u8 || (blend.alpha_format & 0xFEu8) != 0u8 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let res = SurfaceBlitHook.alpha_blend(
+        hdc_dest, x_dest, y_dest, w_dest, h_dest,
+        hdc_src, x_src, y_src, w_src, h_src,
+        blend,
+    )
+    apply_blit_result(res)
+}
+
+/// `TransparentBlt(hdcDest, xDest, yDest, wDest, hDest, hdcSrc, xSrc, ySrc, wSrc, hSrc, crTransparent)`.
+pub fn transparent_blt(
+    hdc_dest: u64,
+    x_dest: i32,
+    y_dest: i32,
+    w_dest: i32,
+    h_dest: i32,
+    hdc_src: u64,
+    x_src: i32,
+    y_src: i32,
+    w_src: i32,
+    h_src: i32,
+    cr_transparent: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SurfaceBlitHook } {
+    if hdc_dest == 0 || hdc_src == 0 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if w_dest < 0 || h_dest < 0 || w_src < 0 || h_src < 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let res = SurfaceBlitHook.transparent_blt(
+        hdc_dest, x_dest, y_dest, w_dest, h_dest,
+        hdc_src, x_src, y_src, w_src, h_src,
+        cr_transparent,
+    )
+    apply_blit_result(res)
+}
+
+/// `GradientFill(hdc, pVertex, nVertex, pMesh, nMesh, ulMode) -> BOOL`.
+pub fn gradient_fill(
+    hdc: u64,
+    vertex_va: u64,
+    n_vertex: u32,
+    mesh_va: u64,
+    n_mesh: u32,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SurfaceBlitHook } {
+    if hdc == 0 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let is_tri = mode == GRADIENT_FILL_TRIANGLE
+    if mode != GRADIENT_FILL_RECT_H && mode != GRADIENT_FILL_RECT_V && !is_tri {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if n_vertex > MAX_GRADIENT_ELEMENTS || n_mesh > MAX_GRADIENT_ELEMENTS {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (n_vertex > 0u32 && vertex_va == 0) || (n_mesh > 0u32 && mesh_va == 0) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let nv = n_vertex.to_u64()
+    let nm = n_mesh.to_u64()
+    let vertices: Vec<TriVertex> = Vec.with_capacity(nv)
+    if nv > 0 {
+        let raw_v = Vec.zeroed_u8(nv * TRIVERTEX_SIZE)
+        if !guest_read_exact(vertex_va, mut raw_v.view_of_mut()) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        for i in 0u64..nv {
+            let .Ok(v) = (try TriVertex.read_le(raw_v.view_of(), i * TRIVERTEX_SIZE)) else {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            vertices.push(v)
+        }
+    }
+    let elem_size = if is_tri { GRADIENT_TRIANGLE_SIZE } else { GRADIENT_RECT_SIZE }
+    let idx_per_elem: u64 = if is_tri { 3 } else { 2 }
+    let raw_m = Vec.zeroed_u8(nm * elem_size)
+    if nm > 0 {
+        if !guest_read_exact(mesh_va, mut raw_m.view_of_mut()) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        for i in 0u64..nm {
+            let base = i * elem_size
+            for j in 0u64..idx_per_elem {
+                let .Ok(vidx) = (try port_bytes.read_u32_le(raw_m.view_of(), base + j * 4)) else {
+                    set_last_error(ERROR_INVALID_PARAMETER)
+                    return WIN32_FALSE
+                }
+                if vidx >= n_vertex {
+                    set_last_error(ERROR_INVALID_PARAMETER)
+                    return WIN32_FALSE
+                }
+            }
+        }
+    }
+    let res = SurfaceBlitHook.gradient_fill(hdc, vertices.view_of(), raw_m.view_of(), mode)
+    apply_blit_result(res)
+}
+
+/// `vSetDdrawflag() -> BOOL` — honest `FALSE` with `ERROR_INVALID_HANDLE`.
+pub fn v_set_ddrawflag() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_INVALID_HANDLE)
+    WIN32_FALSE
+}
+
+// ---------------------------------------------------------------------------
+// `comdlg32.dll` constants & Win64 struct sizes (`cderr.h`, `commdlg.h`)
+// ---------------------------------------------------------------------------
+
+pub const CDERR_OK: u32 = 0x0000u32
+pub const CDERR_STRUCTSIZE: u32 = 0x0001u32
+pub const CDERR_INITIALIZATION: u32 = 0x0002u32
+pub const CDERR_DIALOGFAILURE: u32 = 0xFFFFu32
+
+pub const PD_RESULT_CANCEL: u32 = 0u32
+
+/// Win64 (`_WIN64`, default 8-byte packing) common dialog struct sizes.
+pub const OPENFILENAME_SIZE_V400_X64: u32 = 136u32
+pub const OPENFILENAME_SIZE_X64: u32 = 152u32
+pub const CHOOSECOLOR_SIZE_X64: u32 = 72u32
+pub const CHOOSEFONT_SIZE_X64: u32 = 104u32
+pub const PRINTDLG_SIZE_X64: u32 = 120u32
+pub const PRINTDLGEX_SIZE_X64: u32 = 136u32
+pub const PRINTDLGEX_OFF_RESULT_ACTION: u64 = 132u64
+pub const PAGESETUPDLG_SIZE_X64: u32 = 128u32
+
+// ---------------------------------------------------------------------------
+// `comdlg32.dll` (17 exports)
+// ---------------------------------------------------------------------------
+
+priv fn cancel_bool_dialog(
+    mut state: SystemMiscState,
+    struct_va: u64,
+    size_a: u32,
+    size_b: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if struct_va == 0 {
+        state.commdlg_err = CDERR_INITIALIZATION
+        return WIN32_FALSE
+    }
+    let .Some(sz) = guest_read_u32(struct_va) else {
+        state.commdlg_err = CDERR_STRUCTSIZE
+        return WIN32_FALSE
+    }
+    if sz != size_a && (size_b == 0u32 || sz != size_b) {
+        state.commdlg_err = CDERR_STRUCTSIZE
+        return WIN32_FALSE
+    }
+    state.commdlg_err = CDERR_OK
+    WIN32_FALSE
+}
+
+/// `CommDlgExtendedError() -> DWORD`.
+pub fn comm_dlg_extended_error(state: SystemMiscState) -> u32 {
+    state.commdlg_err
+}
+
+/// `GetOpenFileName{A,W}(lpofn) -> BOOL`.
+pub fn get_open_file_name(
+    mut state: SystemMiscState,
+    lpofn_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cancel_bool_dialog(mut state, lpofn_va, OPENFILENAME_SIZE_X64, OPENFILENAME_SIZE_V400_X64)
+}
+
+/// `GetSaveFileName{A,W}(lpofn) -> BOOL`.
+pub fn get_save_file_name(
+    mut state: SystemMiscState,
+    lpofn_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cancel_bool_dialog(mut state, lpofn_va, OPENFILENAME_SIZE_X64, OPENFILENAME_SIZE_V400_X64)
+}
+
+/// `ChooseColor{A,W}(lpcc) -> BOOL`.
+pub fn choose_color(
+    mut state: SystemMiscState,
+    lpcc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cancel_bool_dialog(mut state, lpcc_va, CHOOSECOLOR_SIZE_X64, 0u32)
+}
+
+/// `ChooseFont{A,W}(lpcf) -> BOOL`.
+pub fn choose_font(
+    mut state: SystemMiscState,
+    lpcf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cancel_bool_dialog(mut state, lpcf_va, CHOOSEFONT_SIZE_X64, 0u32)
+}
+
+/// `PrintDlg{A,W}(lppd) -> BOOL`.
+pub fn print_dlg(
+    mut state: SystemMiscState,
+    lppd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cancel_bool_dialog(mut state, lppd_va, PRINTDLG_SIZE_X64, 0u32)
+}
+
+/// `PrintDlgEx{A,W}(lppdex) -> HRESULT`.
+/// Validates `lStructSize == 136` (sets `commdlg_err = CDERR_STRUCTSIZE` and returns
+/// `E_INVALIDARG` on mismatch); otherwise clears `commdlg_err`, writes
+/// `dwResultAction = PD_RESULT_CANCEL` (`0`), and returns `S_OK` (`0`).
+pub fn print_dlg_ex(
+    mut state: SystemMiscState,
+    lppdex_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lppdex_va == 0 {
+        state.commdlg_err = CDERR_INITIALIZATION
+        return E_INVALIDARG
+    }
+    let .Some(sz) = guest_read_u32(lppdex_va) else {
+        state.commdlg_err = CDERR_STRUCTSIZE
+        return E_INVALIDARG
+    }
+    if sz != PRINTDLGEX_SIZE_X64 {
+        state.commdlg_err = CDERR_STRUCTSIZE
+        return E_INVALIDARG
+    }
+    if !guest_write_u32(lppdex_va + PRINTDLGEX_OFF_RESULT_ACTION, PD_RESULT_CANCEL) {
+        state.commdlg_err = CDERR_INITIALIZATION
+        return E_INVALIDARG
+    }
+    state.commdlg_err = CDERR_OK
+    S_OK
+}
+
+/// `PageSetupDlg{A,W}(lppsd) -> BOOL`.
+pub fn page_setup_dlg(
+    mut state: SystemMiscState,
+    lppsd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cancel_bool_dialog(mut state, lppsd_va, PAGESETUPDLG_SIZE_X64, 0u32)
+}
+
+priv fn is_invalid_filename_byte(b: u8) -> bool {
+    b < 0x20u8
+        || b == '*'
+        || b == '?'
+        || b == '<'
+        || b == '>'
+        || b == '"'
+        || b == '|'
+}
+
+/// Extract the pure display title (basename) from a Windows path for `GetFileTitle{A,W}`.
+/// Returns `.None` if `path` is empty, contains illegal filename characters, ends with a
+/// path separator, or names `.` / `..`.
+pub fn extract_file_title(path: str) -> Option<str> {
+    let n = path.len()
+    if n == 0 {
+        return .None
+    }
+    let last_sep: u64 = 0
+    let has_sep = false
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if is_invalid_filename_byte(b) {
+            return .None
+        }
+        if b == '\\' || b == '/' || b == ':' {
+            last_sep = i
+            has_sep = true
+        }
+    }
+    let start = if has_sep { last_sep + 1 } else { 0 }
+    if start >= n {
+        return .None
+    }
+    let title = path[start..n].clone()
+    if title == "." || title == ".." {
+        return .None
+    }
+    .Some(move title)
+}
+
+/// `GetFileTitle{A,W}(lpszFile, Buf, cchSize) -> short`.
+/// Returns `0` on success, the required buffer length (including trailing NUL)
+/// if `Buf == NULL` or `cchSize` is too small, or `-1` if `lpszFile` is invalid.
+pub fn get_file_title(
+    file_va: u64,
+    buf_va: u64,
+    cch_size: u16,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if file_va == 0 {
+        return -1i16
+    }
+    let .Some(raw) = guest_read_str(file_va, wide) else { return -1i16 }
+    let .Some(title) = extract_file_title(raw) else { return -1i16 }
+    let required = if wide {
+        win32_rt_base.utf16_code_unit_len(title) + 1
+    } else {
+        title.len() + 1
+    }
+    if required > std.i16.MAX.to_u64() {
+        return -1i16
+    }
+    if buf_va == 0 || cch_size.to_u64() < required {
+        return required.to_i16()
+    }
+    let ok = if wide {
+        (try win32_rt_base.write_wstr_u16(buf_va, cch_size.to_u64(), title)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(buf_va, cch_size.to_u64(), title)).is_ok()
+    }
+    if !ok {
+        return -1i16
+    }
+    0i16
+}

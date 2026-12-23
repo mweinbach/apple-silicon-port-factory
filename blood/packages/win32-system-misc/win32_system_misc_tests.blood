@@ -1,0 +1,954 @@
+/// Comprehensive test suite for `win32_system_misc`.
+///
+/// Covers all 7 DLLs (`netapi32.dll`, `mpr.dll`, `winspool.drv`, `msimg32.dll`,
+/// `comdlg32.dll`, `propsys.dll`, `urlmon.dll`), ABI constants and HRESULT bit
+/// patterns, `NetApiBuffer*` lifecycle and lazy `GuestHeap`, `NetGetJoinInformation`,
+/// `NetWksta*`, `NetUser*`, `NetShareEnum`, `Netbios`, `WNetGetUser{A,W}` two-call
+/// sizing and `WNetOpenEnum`/`WNetCloseEnum` generational handles, `EnumPrintersW`
+/// and `winspool.drv` empty-printer semantics, `alpha_blend_rgba` and
+/// `gradient_fill_rect` math, optional `SurfaceBlitHook` service override,
+/// `comdlg32.dll` Win64 `lStructSize` validation vs headless cancel and
+/// `GetFileTitle{A,W}`, `PSCreateMemoryPropertyStore` (`QI`, `AddRef`, `Release`,
+/// `GetCount`, `GetAt`, `GetValue`, `SetValue`, `Commit`, stale-pointer rejection),
+/// `PropVariantTo*` / `InitPropVariantFrom*`, `PSPropertyKeyFromString` /
+/// `PSStringFromPropertyKey` / `PSGetPropertyKeyFromName` (all 7 standard keys),
+/// `CoInternetParseUrl` / `CoInternetParseIUri` / `CoInternetCombineUrl` /
+/// `IsValidURL` / `FindMimeFromData` / `CreateURLMoniker{,Ex}` (`IMoniker` vtable) /
+/// `URLDownloadToFile{A,W}` / `ObtainUserAgentString`, unaligned `+1` guest
+/// buffers, Win64 `[rsp + 0x20 + k * 8]` dispatch, `DllRegistry` routing, and
+/// idempotent `SystemMiscState.destroy()`.
+namespace win32_system_misc
+
+priv fn alloc_scratch(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let unit = if ps == 0 { 4096 } else { ps }
+    let len = unit * pages
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn free_scratch(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(base, len)).is_ok()
+    set_last_error(ERROR_SUCCESS)
+}
+
+priv fn wr_wstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    assert guest_write_exact(va, enc.view_of())
+}
+
+priv fn wr_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_str(text)
+    out.push_byte(0u8)
+    assert guest_write_exact(va, out.view_of())
+}
+
+priv fn rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = guest_read_str_w(va) else { assert false; return "" }
+    s
+}
+
+priv fn rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = guest_read_str_a(va) else { assert false; return "" }
+    s
+}
+
+priv fn rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_u32(va) else { assert false; return 0u32 }
+    v
+}
+
+priv fn rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_u64(va) else { assert false; return 0u64 }
+    v
+}
+
+priv fn call_com(
+    mut st: SystemMiscState,
+    obj_va: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, SurfaceBlitHook } {
+    let vtbl = rd_u64(obj_va)
+    let fn_va = rd_u64(vtbl + slot * 8)
+    let .Some(ret) = dispatch_system_misc(mut st, fn_va, Win64Args.from_regs(obj_va, rdx, r8, r9, rsp)) else {
+        assert false
+        return 0u64
+    }
+    ret
+}
+
+priv layer RecordingBlitHook(log_va: u64, fail_code: u32): SurfaceBlitHook needs { port_guest_mem.GuestMemSys } {
+    fn alpha_blend(
+        _hdc_dest: u64,
+        _x_dest: i32,
+        _y_dest: i32,
+        _w_dest: i32,
+        _h_dest: i32,
+        _hdc_src: u64,
+        _x_src: i32,
+        _y_src: i32,
+        _w_src: i32,
+        _h_src: i32,
+        blend_fn: BlendFunction,
+    ) -> BlitResult {
+        let count = rd_u32(log_va)
+        assert guest_write_u32(log_va, count + 1u32)
+        assert guest_write_u32(log_va + 4, blend_fn.to_u32())
+        if fail_code != 0u32 { .Failure { error: fail_code } } else { .Success }
+    }
+
+    fn transparent_blt(
+        _hdc_dest: u64,
+        _x_dest: i32,
+        _y_dest: i32,
+        _w_dest: i32,
+        _h_dest: i32,
+        _hdc_src: u64,
+        _x_src: i32,
+        _y_src: i32,
+        _w_src: i32,
+        _h_src: i32,
+        cr_transparent: u32,
+    ) -> BlitResult {
+        let count = rd_u32(log_va + 8)
+        assert guest_write_u32(log_va + 8, count + 1u32)
+        assert guest_write_u32(log_va + 12, cr_transparent)
+        .Success
+    }
+
+    fn gradient_fill(
+        _hdc: u64,
+        vertices: [TriVertex],
+        mesh_bytes: [u8],
+        mode: u32,
+    ) -> BlitResult {
+        assert guest_write_u32(log_va + 16, low_u32(vertices.len()))
+        assert guest_write_u32(log_va + 20, low_u32(mesh_bytes.len()))
+        assert guest_write_u32(log_va + 24, mode)
+        .Success
+    }
+}
+
+test "abi constants and hresult bit patterns match specs" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_5359_4D00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 82u64
+    assert NETAPI32_EXPORT_COUNT + MPR_EXPORT_COUNT + WINSPOOL_EXPORT_COUNT
+        + MSIMG32_EXPORT_COUNT + COMDLG32_EXPORT_COUNT + PROPSYS_EXPORT_COUNT
+        + URLMON_EXPORT_COUNT == EXPORT_COUNT
+    assert DISP_E_TYPEMISMATCH.cast_unsigned() == 0x8002_0005u32
+    assert DISP_E_BADVARTYPE.cast_unsigned() == 0x8002_0008u32
+    assert DISP_E_OVERFLOW.cast_unsigned() == 0x8002_000Au32
+    assert TYPE_E_ELEMENTNOTFOUND.cast_unsigned() == 0x8002_802Bu32
+    assert TYPE_E_TYPEMISMATCH.cast_unsigned() == 0x8002_8CA0u32
+    assert MK_E_SYNTAX.cast_unsigned() == 0x8004_01E4u32
+    assert STRSAFE_E_INSUFFICIENT_BUFFER.cast_unsigned() == 0x8007_007Au32
+    assert INET_E_INVALID_URL.cast_unsigned() == 0x800C_0002u32
+    assert INET_E_DOWNLOAD_FAILURE.cast_unsigned() == 0x800C_0008u32
+    assert INET_E_DEFAULT_ACTION.cast_unsigned() == 0x800C_0011u32
+    assert OPENFILENAME_SIZE_X64 == 152u32
+    assert OPENFILENAME_SIZE_V400_X64 == 136u32
+    assert CHOOSECOLOR_SIZE_X64 == 72u32
+    assert CHOOSEFONT_SIZE_X64 == 104u32
+    assert PRINTDLG_SIZE_X64 == 120u32
+    assert PRINTDLGEX_SIZE_X64 == 136u32
+    assert PAGESETUPDLG_SIZE_X64 == 128u32
+
+    let cfg = SystemMiscConfig.default_config()
+    assert cfg.user_name == "user"
+    assert cfg.computer_name == "WORKSTATION"
+    assert cfg.workgroup == "WORKGROUP"
+}
+
+test "netapi buffer lifecycle is lazy aligned and unaligned-out safe" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = SystemMiscState.new()
+        defer st.destroy()
+        assert !st.has_heap()
+
+        // Use +1 unaligned guest output pointers.
+        let out_ptr = base + 1
+        let out_sz = base + 17
+        assert net_api_buffer_allocate(mut st, 40u32, out_ptr) == NERR_SUCCESS
+        assert st.has_heap()
+        assert st.live_netapi_allocs() == 1
+        let buf = rd_u64(out_ptr)
+        assert buf != 0 && (buf & 15u64) == 0u64
+
+        assert net_api_buffer_size(st, buf, out_sz) == NERR_SUCCESS
+        assert rd_u32(out_sz) == 40u32
+
+        // Write pattern and grow via NetApiBufferReallocate.
+        assert guest_write_u32(buf, 0xCAFE_BABEu32)
+        assert net_api_buffer_reallocate(mut st, buf, 8192u32, out_ptr) == NERR_SUCCESS
+        let buf2 = rd_u64(out_ptr)
+        assert buf2 != 0 && rd_u32(buf2) == 0xCAFE_BABEu32
+        assert rd_u32(buf2 + 4096) == 0u32
+        assert net_api_buffer_size(st, buf2, out_sz) == NERR_SUCCESS
+        assert rd_u32(out_sz) == 8192u32
+
+        // Reallocate to 0 frees and sets *NewBuffer = 0.
+        assert net_api_buffer_reallocate(mut st, buf2, 0u32, out_ptr) == NERR_SUCCESS
+        assert rd_u64(out_ptr) == 0u64
+        assert st.live_netapi_allocs() == 0
+
+        // Double free rejected; NULL free succeeds.
+        assert net_api_buffer_free(mut st, buf2) == ERROR_INVALID_PARAMETER
+        assert net_api_buffer_free(mut st, 0u64) == NERR_SUCCESS
+        assert net_api_buffer_allocate(mut st, 16u32, 0u64) == ERROR_INVALID_PARAMETER
+
+        // Reallocate from NULL behaves like allocate.
+        assert net_api_buffer_reallocate(mut st, 0u64, 24u32, out_ptr) == NERR_SUCCESS
+        let buf3 = rd_u64(out_ptr)
+        assert buf3 != 0 && st.live_netapi_allocs() == 1
+        assert net_api_buffer_free(mut st, buf3) == NERR_SUCCESS
+        assert st.live_netapi_allocs() == 0
+    }
+}
+
+test "netapi join wksta user share and netbios semantics" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = SystemMiscState.new()
+        defer st.destroy()
+
+        let out_ptr = base + 1
+        let out_type = base + 17
+        let out_read = base + 33
+        let out_total = base + 49
+        let resume = base + 65
+        let uname_va = base + 129
+        let remote_va = base + 257
+
+        // NetGetJoinInformation
+        assert net_get_join_information(mut st, 0u64, out_ptr, out_type) == NERR_SUCCESS
+        let wg_va = rd_u64(out_ptr)
+        assert rd_wstr(wg_va) == "WORKGROUP"
+        assert rd_u32(out_type) == NET_SETUP_WORKGROUP_NAME
+        assert net_api_buffer_free(mut st, wg_va) == NERR_SUCCESS
+
+        // Remote server rejected honestly.
+        wr_wstr(remote_va, "\\\\REMOTEHOST")
+        assert net_get_join_information(mut st, remote_va, out_ptr, out_type) == ERROR_BAD_NETPATH
+
+        // NetWkstaGetInfo level 100
+        assert net_wksta_get_info(mut st, 0u64, 100u32, out_ptr) == NERR_SUCCESS
+        let wi = rd_u64(out_ptr)
+        assert rd_u32(wi) == PLATFORM_ID_NT
+        assert rd_wstr(rd_u64(wi + 8)) == "WORKSTATION"
+        assert rd_wstr(rd_u64(wi + 16)) == "WORKGROUP"
+        assert rd_u32(wi + 24) == 10u32 && rd_u32(wi + 28) == 0u32
+        assert net_api_buffer_free(mut st, wi) == NERR_SUCCESS
+        assert net_wksta_get_info(mut st, 0u64, 102u32, out_ptr) == ERROR_INVALID_LEVEL
+
+        // NetWkstaUserGetInfo level 0 and 1
+        assert net_wksta_user_get_info(mut st, 1u64, 0u32, out_ptr) == ERROR_INVALID_PARAMETER
+        assert net_wksta_user_get_info(mut st, 0u64, 0u32, out_ptr) == NERR_SUCCESS
+        let wu0 = rd_u64(out_ptr)
+        assert rd_wstr(rd_u64(wu0)) == "user"
+        assert net_api_buffer_free(mut st, wu0) == NERR_SUCCESS
+        assert net_wksta_user_get_info(mut st, 0u64, 1u32, out_ptr) == NERR_SUCCESS
+        let wu1 = rd_u64(out_ptr)
+        assert rd_wstr(rd_u64(wu1)) == "user"
+        assert rd_wstr(rd_u64(wu1 + 8)) == "WORKGROUP"
+        assert rd_wstr(rd_u64(wu1 + 16)) == ""
+        assert rd_wstr(rd_u64(wu1 + 24)) == "WORKSTATION"
+        assert net_api_buffer_free(mut st, wu1) == NERR_SUCCESS
+
+        // NetUserGetInfo level 0 & 1 (case-insensitive) + missing user
+        wr_wstr(uname_va, "USER")
+        assert net_user_get_info(mut st, 0u64, uname_va, 1u32, out_ptr) == NERR_SUCCESS
+        let u1 = rd_u64(out_ptr)
+        assert rd_wstr(rd_u64(u1)) == "user"
+        assert rd_u64(u1 + 8) == 0u64
+        assert rd_u32(u1 + 20) == USER_PRIV_USER
+        assert rd_u32(u1 + 40) == (UF_SCRIPT | UF_NORMAL_ACCOUNT)
+        assert net_api_buffer_free(mut st, u1) == NERR_SUCCESS
+        wr_wstr(uname_va, "nobody")
+        assert net_user_get_info(mut st, 0u64, uname_va, 0u32, out_ptr) == NERR_USER_NOT_FOUND
+
+        // NetUserEnum via direct call and tiny prefmaxlen check
+        assert net_user_enum(mut st, 0u64, 0u32, 0u32, out_ptr, 4u32, out_read, out_total, resume) == NERR_BUF_TOO_SMALL
+        assert rd_u32(out_total) == 1u32 && rd_u32(out_read) == 0u32
+        assert net_user_enum(mut st, 0u64, 0u32, FILTER_NORMAL_ACCOUNT, out_ptr, MAX_PREFERRED_LENGTH, out_read, out_total, resume) == NERR_SUCCESS
+        assert rd_u32(out_read) == 1u32 && rd_u32(out_total) == 1u32
+        let u0 = rd_u64(out_ptr)
+        assert rd_wstr(rd_u64(u0)) == "user"
+        assert net_api_buffer_free(mut st, u0) == NERR_SUCCESS
+        assert st.live_netapi_allocs() == 0
+
+        // NetShareEnum returns 0 shares
+        assert net_share_enum(st, 0u64, 1u32, out_ptr, MAX_PREFERRED_LENGTH, out_read, out_total, resume) == NERR_SUCCESS
+        assert rd_u64(out_ptr) == 0u64 && rd_u32(out_read) == 0u32 && rd_u32(out_total) == 0u32
+
+        // Netbios writes NRC_ENVNOTDEF (0x34) to retcode (+1) and cmd_cplt (+65) on unaligned NCB.
+        let ncb_va = base + 513
+        assert guest_zero(ncb_va, NCB_SIZE)
+        assert netbios(ncb_va) == NRC_ENVNOTDEF
+        assert (try port_guest_mem.rd_u8(ncb_va + NCB_OFF_RETCODE)).ok() == .Some(0x34u8)
+        assert (try port_guest_mem.rd_u8(ncb_va + NCB_OFF_CMD_CPLT)).ok() == .Some(0x34u8)
+    }
+}
+
+test "mpr wnet user two-call and winspool empty printer semantics" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = SystemMiscState.new()
+        defer st.destroy()
+
+        let buf_va = base + 1
+        let len_va = base + 129
+        let dev_va = base + 257
+        let enum_va = base + 385
+
+        // WNetGetUserW two-call sizing ("user" + NUL = 5 UTF-16 code units).
+        assert guest_write_u32(len_va, 2u32)
+        assert wnet_get_user(st, 0u64, buf_va, len_va, true) == ERROR_MORE_DATA
+        assert rd_u32(len_va) == 5u32
+        assert wnet_get_user(st, 0u64, buf_va, len_va, true) == NO_ERROR
+        assert rd_wstr(buf_va) == "user"
+
+        // WNetGetUserA two-call sizing.
+        assert guest_write_u32(len_va, 0u32)
+        assert wnet_get_user(st, 0u64, 0u64, len_va, false) == ERROR_MORE_DATA
+        assert rd_u32(len_va) == 5u32
+        assert wnet_get_user(st, 0u64, buf_va, len_va, false) == NO_ERROR
+        assert rd_cstr(buf_va) == "user"
+
+        // Named device returns ERROR_NOT_CONNECTED.
+        wr_wstr(dev_va, "Z:")
+        assert wnet_get_user(st, dev_va, buf_va, len_va, true) == ERROR_NOT_CONNECTED
+        assert wnet_get_connection(dev_va, buf_va, len_va, true) == ERROR_NOT_CONNECTED
+        assert wnet_get_universal_name(dev_va, UNIVERSAL_NAME_INFO_LEVEL, buf_va, len_va, true) == ERROR_NOT_CONNECTED
+        assert wnet_get_universal_name(dev_va, 99u32, buf_va, len_va, true) == ERROR_INVALID_LEVEL
+        assert wnet_add_connection2(base + 512, 0u64, 0u64, 0u32) == ERROR_NOT_SUPPORTED
+        assert wnet_cancel_connection2(dev_va, 0u32, 0, true) == ERROR_NOT_CONNECTED
+
+        // WNetOpenEnum / WNetCloseEnum generational handle table.
+        assert wnet_open_enum(mut st, RESOURCE_CONNECTED, RESOURCETYPE_ANY, 0u32, 0u64, enum_va) == NO_ERROR
+        let h = rd_u64(enum_va)
+        assert is_wnet_enum_handle(h) && st.open_wnet_enum_count() == 1
+        assert wnet_close_enum(mut st, h) == NO_ERROR
+        assert st.open_wnet_enum_count() == 0
+        assert wnet_close_enum(mut st, h) == ERROR_INVALID_HANDLE
+
+        // winspool.drv
+        assert get_default_printer(buf_va, len_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_FILE_NOT_FOUND
+        let needed_va = base + 601
+        let ret_va = base + 617
+        assert guest_write_u32(needed_va, 99u32)
+        assert guest_write_u32(ret_va, 99u32)
+        assert enum_printers(2u32, 0u64, 2u32, 0u64, 0u32, needed_va, ret_va) == WIN32_TRUE
+        assert rd_u32(needed_va) == 0u32 && rd_u32(ret_va) == 0u32
+        assert enum_printers(2u32, 0u64, 99u32, 0u64, 0u32, needed_va, ret_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_LEVEL
+        assert open_printer(dev_va, enum_va, 0u64) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PRINTER_NAME
+        assert rd_u64(enum_va) == 0u64
+        assert close_printer(0x1234u64) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert document_properties(0u64, 0x1234u64, 0u64, 0u64, 0u64, 0u32) == -1i32
+    }
+}
+
+test "msimg32 alpha blend and gradient fill math plus hook override" {
+    // Pure constant-alpha blend (AC_SRC_ALPHA off).
+    let c0 = alpha_blend_rgba([255u8, 0, 0, 255], [0u8, 0, 255, 255], 0u8, false)
+    assert c0[0] == 0u8 && c0[2] == 255u8
+    let c255 = alpha_blend_rgba([200u8, 100, 50, 255], [10u8, 20, 30, 255], 255u8, false)
+    assert c255[0] == 200u8 && c255[1] == 100u8 && c255[2] == 50u8
+    let chalf = alpha_blend_rgba([200u8, 0, 100, 255], [0u8, 100, 100, 255], 128u8, false)
+    assert chalf[0] == 100u8 && chalf[1] == 50u8 && chalf[2] == 100u8 && chalf[3] == 255u8
+
+    // Pure premultiplied per-pixel alpha blend (AC_SRC_ALPHA on).
+    let p_over = alpha_blend_rgba([128u8, 0, 0, 128], [0u8, 255, 0, 255], 255u8, true)
+    assert p_over[0] == 128u8 && p_over[1] == 127u8 && p_over[3] == 255u8
+    let p_clamp = alpha_blend_rgba([250u8, 0, 0, 0], [200u8, 0, 0, 255], 255u8, true)
+    assert p_clamp[0] == 255u8
+
+    // Pure horizontal gradient fill.
+    let fb: [u8; 32] = [0u8; 32] // 4x2 RGBA8
+    let v0 = TriVertex { x: 0, y: 0, red: 0x0000u16, green: 0x0000u16, blue: 0xFF00u16, alpha: 0xFF00u16 }
+    let v1 = TriVertex { x: 4, y: 2, red: 0xFF00u16, green: 0x0000u16, blue: 0x0000u16, alpha: 0xFF00u16 }
+    assert gradient_fill_rect(mut fb, 16u32, 4u32, 2u32, v0, v1, GRADIENT_FILL_RECT_H)
+    assert fb[0] == 0u8 && fb[2] == 255u8 && fb[3] == 255u8
+    assert fb[8] == 127u8 && fb[10] == 127u8
+    assert fb[16] == 0u8 && fb[18] == 255u8
+    assert !gradient_fill_rect(mut fb, 16u32, 4u32, 2u32, v0, v1, GRADIENT_FILL_TRIANGLE)
+    assert !gradient_fill_rect(mut fb, 8u32, 4u32, 2u32, v0, v1, GRADIENT_FILL_RECT_H)
+
+    // Default hook reports FALSE + ERROR_INVALID_HANDLE; custom layer succeeds.
+    provide { port_guest_mem.GuestMemSys } {
+        provide { SurfaceBlitHook.Unavailable } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let ftn = BlendFunction { blend_op: AC_SRC_OVER, blend_flags: 0u8, source_constant_alpha: 128u8, alpha_format: AC_SRC_ALPHA }.to_u32()
+        assert alpha_blend(0x10u64, 0, 0, 4, 4, 0x20u64, 0, 0, 4, 4, ftn) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert transparent_blt(0x10u64, 0, 0, 4, 4, 0x20u64, 0, 0, 4, 4, 0x00FF00u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert v_set_ddrawflag() == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        // Unaligned TRIVERTEX + GRADIENT_RECT buffer.
+        let v_va = base + 129
+        let m_va = base + 257
+        let vb: [u8; 32] = [0u8; 32]
+        assert (try v0.write_le(mut vb, 0)).is_ok()
+        assert (try v1.write_le(mut vb, 16)).is_ok()
+        assert guest_write_exact(v_va, vb)
+        assert guest_write_u32(m_va, 0u32) && guest_write_u32(m_va + 4, 1u32)
+        assert gradient_fill(0x10u64, v_va, 2u32, m_va, 1u32, GRADIENT_FILL_RECT_V) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        // Out-of-bounds mesh vertex index rejected.
+        assert guest_write_u32(m_va + 4, 5u32)
+        assert gradient_fill(0x10u64, v_va, 2u32, m_va, 1u32, GRADIENT_FILL_RECT_V) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert guest_write_u32(m_va + 4, 1u32)
+
+        let log_va = base + 1
+        assert guest_zero(log_va, 32)
+        provide { RecordingBlitHook(log_va, 0u32) } {
+            assert alpha_blend(0x10u64, 0, 0, 4, 4, 0x20u64, 0, 0, 4, 4, ftn) == WIN32_TRUE
+            assert transparent_blt(0x10u64, 0, 0, 4, 4, 0x20u64, 0, 0, 4, 4, 0x00112233u32) == WIN32_TRUE
+            assert gradient_fill(0x10u64, v_va, 2u32, m_va, 1u32, GRADIENT_FILL_RECT_V) == WIN32_TRUE
+        }
+        assert rd_u32(log_va) == 1u32 && rd_u32(log_va + 4) == ftn
+        assert rd_u32(log_va + 8) == 1u32 && rd_u32(log_va + 12) == 0x00112233u32
+        assert rd_u32(log_va + 16) == 2u32 && rd_u32(log_va + 20) == 8u32 && rd_u32(log_va + 24) == GRADIENT_FILL_RECT_V
+        }
+    }
+}
+
+test "comdlg32 struct size validation cancel and get file title" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = SystemMiscState.new()
+        defer st.destroy()
+
+        let dlg_va = base + 1
+        assert guest_zero(dlg_va, 256)
+
+        // GetOpenFileNameW: bad size -> CDERR_STRUCTSIZE; valid 152 and 136 -> cancel (0).
+        assert guest_write_u32(dlg_va, 76u32)
+        assert get_open_file_name(mut st, dlg_va) == WIN32_FALSE
+        assert comm_dlg_extended_error(st) == CDERR_STRUCTSIZE
+        assert guest_write_u32(dlg_va, OPENFILENAME_SIZE_X64)
+        assert get_open_file_name(mut st, dlg_va) == WIN32_FALSE
+        assert comm_dlg_extended_error(st) == CDERR_OK
+        assert guest_write_u32(dlg_va, OPENFILENAME_SIZE_V400_X64)
+        assert get_save_file_name(mut st, dlg_va) == WIN32_FALSE
+        assert comm_dlg_extended_error(st) == CDERR_OK
+
+        // ChooseColor, ChooseFont, PrintDlg, PageSetupDlg, PrintDlgEx.
+        assert guest_write_u32(dlg_va, CHOOSECOLOR_SIZE_X64)
+        assert choose_color(mut st, dlg_va) == WIN32_FALSE && comm_dlg_extended_error(st) == CDERR_OK
+        assert guest_write_u32(dlg_va, CHOOSEFONT_SIZE_X64)
+        assert choose_font(mut st, dlg_va) == WIN32_FALSE && comm_dlg_extended_error(st) == CDERR_OK
+        assert guest_write_u32(dlg_va, PRINTDLG_SIZE_X64)
+        assert print_dlg(mut st, dlg_va) == WIN32_FALSE && comm_dlg_extended_error(st) == CDERR_OK
+        assert guest_write_u32(dlg_va, PAGESETUPDLG_SIZE_X64)
+        assert page_setup_dlg(mut st, dlg_va) == WIN32_FALSE && comm_dlg_extended_error(st) == CDERR_OK
+
+        assert guest_write_u32(dlg_va, 88u32)
+        assert print_dlg_ex(mut st, dlg_va) == E_INVALIDARG && comm_dlg_extended_error(st) == CDERR_STRUCTSIZE
+        assert guest_write_u32(dlg_va, PRINTDLGEX_SIZE_X64)
+        assert guest_write_u32(dlg_va + PRINTDLGEX_OFF_RESULT_ACTION, 7u32)
+        assert print_dlg_ex(mut st, dlg_va) == S_OK && comm_dlg_extended_error(st) == CDERR_OK
+        assert rd_u32(dlg_va + PRINTDLGEX_OFF_RESULT_ACTION) == PD_RESULT_CANCEL
+
+        // GetFileTitleW & GetFileTitleA two-call sizing and invalid inputs.
+        let path_va = base + 513
+        let out_va = base + 769
+        wr_wstr(path_va, "C:\\Data\\Saves\\slot01.dat")
+        assert get_file_title(path_va, 0u64, 0u16, true) == 11i16
+        assert get_file_title(path_va, out_va, 5u16, true) == 11i16
+        assert get_file_title(path_va, out_va, 11u16, true) == 0i16
+        assert rd_wstr(out_va) == "slot01.dat"
+
+        wr_cstr(path_va, "D:readme.txt")
+        assert get_file_title(path_va, out_va, 16u16, false) == 0i16
+        assert rd_cstr(out_va) == "readme.txt"
+
+        wr_wstr(path_va, "C:\\dir\\")
+        assert get_file_title(path_va, out_va, 16u16, true) == -1i16
+        wr_wstr(path_va, "C:\\bad*name.txt")
+        assert get_file_title(path_va, out_va, 16u16, true) == -1i16
+    }
+}
+
+test "propsys property store com lifecycle variants and keys" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { SurfaceBlitHook.Unavailable } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = SystemMiscState.new()
+        defer st.destroy()
+
+        let iid_va = base + 1
+        let ppv_va = base + 33
+        let key_va = base + 65
+        let key2_va = base + 97
+        let pv_va = base + 129
+        let out_pv_va = base + 161
+        let str_va = base + 257
+        let out_num_va = base + 513
+
+        // Unknown IID rejected.
+        assert guest_write_guid(iid_va, IID_IMONIKER)
+        assert ps_create_memory_property_store(mut st, iid_va, ppv_va) == E_NOINTERFACE
+        assert rd_u64(ppv_va) == 0u64
+
+        // Create IPropertyStore and verify vtable pointer lives on PROT_RW page.
+        assert guest_write_guid(iid_va, IID_IPROPERTYSTORE)
+        assert ps_create_memory_property_store(mut st, iid_va, ppv_va) == S_OK
+        let store = rd_u64(ppv_va)
+        assert store != 0 && st.live_com_object_count() == 1u32
+        assert rd_u64(store) == st.vtable_va_propstore()
+
+        // QI for IUnknown succeeds and increments refcount; Release decrements.
+        assert guest_write_guid(iid_va, IID_IUNKNOWN)
+        assert call_com(mut st, store, 0, iid_va, ppv_va, 0, 0) == S_OK.cast_unsigned().to_u64()
+        assert rd_u64(ppv_va) == store
+        assert call_com(mut st, store, 1, 0, 0, 0, 0) == 3u64
+        assert call_com(mut st, store, 2, 0, 0, 0, 0) == 2u64
+        assert call_com(mut st, store, 2, 0, 0, 0, 0) == 1u64
+
+        // PSGetPropertyKeyFromName for all 7 standard keys.
+        let names: [str; 7] = [
+            "System.Title",
+            "System.ItemNameDisplay",
+            "System.Size",
+            "System.DateModified",
+            "System.AppUserModel.ID",
+            "System.FileName",
+            "System.ItemPathDisplay",
+        ]
+        for i in 0u64..7u64 {
+            wr_wstr(str_va, names[i])
+            assert ps_get_property_key_from_name(str_va, key_va) == S_OK
+            assert ps_string_from_property_key(key_va, str_va + 128, 64u32) == S_OK
+            assert ps_property_key_from_string(str_va + 128, key2_va) == S_OK
+            assert guest_read_u32(key_va + 16) == guest_read_u32(key2_va + 16)
+        }
+        wr_wstr(str_va, "System.DoesNotExist")
+        assert ps_get_property_key_from_name(str_va, key_va) == TYPE_E_ELEMENTNOTFOUND
+
+        // PSPropertyKeyFromString / PSStringFromPropertyKey exact round-trip.
+        wr_wstr(str_va, "{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 2")
+        assert ps_property_key_from_string(str_va, key_va) == S_OK
+        assert ps_string_from_property_key(key_va, str_va + 128, 10u32) == STRSAFE_E_INSUFFICIENT_BUFFER
+        assert ps_string_from_property_key(key_va, str_va + 128, 50u32) == S_OK
+        assert rd_wstr(str_va + 128) == "{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 2"
+
+        // SetValue (string) + SetValue (uint32) + GetCount + GetAt + GetValue + Commit.
+        wr_wstr(str_va, "Sample Title")
+        assert init_prop_variant_from_string(mut st, str_va, pv_va) == S_OK
+        let title_alloc = rd_u64(pv_va + 8)
+        assert call_com(mut st, store, 6, key_va, pv_va, 0, 0) == 0u64
+
+        wr_wstr(str_va, "System.Size")
+        assert ps_get_property_key_from_name(str_va, key2_va) == S_OK
+        assert init_prop_variant_from_uint32(42u32, pv_va) == S_OK
+        assert call_com(mut st, store, 6, key2_va, pv_va, 0, 0) == 0u64
+
+        assert call_com(mut st, store, 3, out_num_va, 0, 0, 0) == 0u64
+        assert rd_u32(out_num_va) == 2u32
+
+        assert call_com(mut st, store, 4, 0, out_num_va + 16, 0, 0) == 0u64
+        assert rd_u32(out_num_va + 16 + 16) == 2u32
+        assert call_com(mut st, store, 4, 5, out_num_va + 16, 0, 0) == E_INVALIDARG.cast_unsigned().to_u64()
+
+        // GetValue for System.Title & PropVariantToString / PropVariantToStringAlloc.
+        assert call_com(mut st, store, 5, key_va, out_pv_va, 0, 0) == 0u64
+        assert guest_read_u16(out_pv_va) == .Some(VT_LPWSTR)
+        assert prop_variant_to_string(out_pv_va, str_va, 64u32) == S_OK
+        assert rd_wstr(str_va) == "Sample Title"
+        assert prop_variant_to_string(out_pv_va, str_va, 5u32) == STRSAFE_E_INSUFFICIENT_BUFFER
+        assert rd_wstr(str_va) == "Samp"
+        assert prop_variant_to_string_alloc(mut st, out_pv_va, out_num_va) == S_OK
+        let alloc_str = rd_u64(out_num_va)
+        assert rd_wstr(alloc_str) == "Sample Title"
+        assert st.free_prop_alloc(alloc_str)
+        assert st.free_prop_alloc(title_alloc)
+
+        // Numeric & boolean coercions (including VT_EMPTY -> 0 / S_OK and overflow).
+        assert call_com(mut st, store, 5, key2_va, out_pv_va, 0, 0) == 0u64
+        assert prop_variant_to_int32(out_pv_va, out_num_va) == S_OK && rd_u32(out_num_va) == 42u32
+        assert prop_variant_to_uint32(out_pv_va, out_num_va) == S_OK && rd_u32(out_num_va) == 42u32
+        assert prop_variant_to_int64(out_pv_va, out_num_va) == S_OK && rd_u64(out_num_va) == 42u64
+        assert prop_variant_to_uint64(out_pv_va, out_num_va) == S_OK && rd_u64(out_num_va) == 42u64
+        assert prop_variant_to_boolean(out_pv_va, out_num_va) == S_OK && rd_u32(out_num_va) == 1u32
+
+        assert guest_zero(pv_va, PROPVARIANT_SIZE)
+        assert prop_variant_to_int32(pv_va, out_num_va) == S_OK && rd_u32(out_num_va) == 0u32
+        assert prop_variant_to_boolean(pv_va, out_num_va) == S_OK && rd_u32(out_num_va) == 0u32
+
+        assert guest_write_u16(pv_va, VT_I4)
+        assert guest_write_u32(pv_va + 8, (-5i32).cast_unsigned())
+        assert prop_variant_to_uint32(pv_va, out_num_va) == DISP_E_OVERFLOW
+
+        // Commit, delete via VT_EMPTY, then final Release and stale-pointer rejection.
+        assert call_com(mut st, store, 7, 0, 0, 0, 0) == 0u64
+        assert guest_zero(pv_va, PROPVARIANT_SIZE)
+        assert call_com(mut st, store, 6, key_va, pv_va, 0, 0) == 0u64
+        assert call_com(mut st, store, 3, out_num_va, 0, 0, 0) == 0u64
+        assert rd_u32(out_num_va) == 1u32
+
+        let vtbl = rd_u64(store)
+        let release_fn = rd_u64(vtbl + 2 * 8)
+        assert call_com(mut st, store, 2, 0, 0, 0, 0) == 0u64
+        assert st.live_com_object_count() == 0u32
+        assert dispatch_system_misc(mut st, release_fn, Win64Args.from_regs(store, 0, 0, 0, 0)) == .Some(0u64)
+        let get_count_fn = rd_u64(vtbl + 3 * 8)
+        assert dispatch_system_misc(mut st, get_count_fn, Win64Args.from_regs(store, out_num_va, 0, 0, 0))
+            == .Some(E_INVALIDARG.cast_unsigned().to_u64())
+        }
+    }
+}
+
+test "urlmon parse combine mime moniker download and user agent" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { SurfaceBlitHook.Unavailable } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = SystemMiscState.new()
+        defer st.destroy()
+
+        let url_va = base + 1
+        let rel_va = base + 257
+        let out_va = base + 513
+        let cch_va = base + 1025
+        let data_va = base + 1089
+        let ppv_va = base + 1281
+
+        // CoInternetParseUrl: canonicalize, schema, domain, rootdocument, encode/unescape/escape, path-from-url.
+        wr_wstr(url_va, "HTTPS://EXAMPLE.INVALID:443/a/b/../c/./page.html?k=1#top")
+        assert co_internet_parse_url(url_va, PARSE_CANONICALIZE, 0u32, out_va, 128u32, cch_va, 0u64) == S_OK
+        assert rd_wstr(out_va) == "https://example.invalid/a/c/page.html?k=1#top"
+
+        assert co_internet_parse_url(url_va, PARSE_SCHEMA, 0u32, out_va, 32u32, cch_va, 0u64) == S_OK
+        assert rd_wstr(out_va) == "https" && rd_u32(cch_va) == 5u32
+
+        assert co_internet_parse_url(url_va, PARSE_DOMAIN, 0u32, out_va, 32u32, cch_va, 0u64) == S_OK
+        assert rd_wstr(out_va) == "example.invalid"
+
+        assert co_internet_parse_url(url_va, PARSE_ROOTDOCUMENT, 0u32, out_va, 64u32, cch_va, 0u64) == S_OK
+        assert rd_wstr(out_va) == "https://example.invalid"
+
+        // Small buffer returns E_POINTER and writes required count including NUL.
+        assert co_internet_parse_url(url_va, PARSE_SCHEMA, 0u32, out_va, 3u32, cch_va, 0u64) == E_POINTER
+        assert rd_u32(cch_va) == 6u32
+
+        // PARSE_UNESCAPE (19) and PARSE_ENCODE (7 = PARSE_ENCODE_IS_UNESCAPE) decode; PARSE_ESCAPE (18) encodes.
+        wr_wstr(url_va, "https://example.invalid/hello%20world")
+        assert co_internet_parse_url(url_va, PARSE_UNESCAPE, 0u32, out_va, 64u32, cch_va, 0u64) == S_OK
+        assert rd_wstr(out_va) == "https://example.invalid/hello world"
+        assert co_internet_parse_url(url_va, PARSE_ENCODE, 0u32, out_va, 64u32, cch_va, 0u64) == S_OK
+        assert rd_wstr(out_va) == "https://example.invalid/hello world"
+        wr_wstr(url_va, "https://example.invalid/hello world")
+        assert co_internet_parse_url(url_va, PARSE_ESCAPE, 0u32, out_va, 64u32, cch_va, 0u64) == S_OK
+        assert rd_wstr(out_va) == "https://example.invalid/hello%20world"
+
+        // PARSE_PATH_FROM_URL
+        wr_wstr(url_va, "file:///C:/dir/a%20b.txt")
+        assert co_internet_parse_url(url_va, PARSE_PATH_FROM_URL, 0u32, out_va, 64u32, cch_va, 0u64) == S_OK
+        assert rd_wstr(out_va) == "C:\\dir\\a b.txt"
+
+        // CoInternetParseIUri: unregistered -> E_NOTIMPL; registered -> parses.
+        assert co_internet_parse_iuri(st, 0x9000u64, PARSE_DOMAIN, 0u32, out_va, 64u32, cch_va, 0u64) == E_NOTIMPL
+        assert st.register_iuri(0x9000u64, "https://sub.example.invalid/x")
+        assert co_internet_parse_iuri(st, 0x9000u64, PARSE_DOMAIN, 0u32, out_va, 64u32, cch_va, 0u64) == S_OK
+        assert rd_wstr(out_va) == "sub.example.invalid"
+
+        // CoInternetCombineUrl & IsValidURL
+        wr_wstr(url_va, "https://example.invalid/a/b/index.html")
+        wr_wstr(rel_va, "../img/logo.png")
+        assert co_internet_combine_url(url_va, rel_va, 0u32, out_va, 128u32, cch_va, 0u64) == S_OK
+        assert rd_wstr(out_va) == "https://example.invalid/a/img/logo.png"
+        assert is_valid_url(0u64, out_va, 0u32) == S_OK
+        wr_wstr(rel_va, "not a url")
+        assert is_valid_url(0u64, rel_va, 0u32) == S_FALSE
+
+        // FindMimeFromData magic sniffing
+        let png: [u8; 8] = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        assert guest_write_exact(data_va, png)
+        assert find_mime_from_data(mut st, 0u64, 0u64, data_va, 8u32, 0u64, 0u32, ppv_va, 0u32) == S_OK
+        let m_png = rd_u64(ppv_va)
+        assert rd_wstr(m_png) == "image/png" && st.free_prop_alloc(m_png)
+
+        let html = "  <!DOCTYPE html><html></html>"
+        assert sniff_mime(std.bytes.of_str(html).view_of(), false, .None, .None) == "text/html"
+        assert sniff_mime(std.bytes.of_str("<?xml version=\"1.0\"?>").view_of(), false, .None, .None) == "text/xml"
+        assert sniff_mime([0xFFu8, 0xD8, 0xFF, 0xE0], false, .None, .None) == "image/jpeg"
+        assert sniff_mime([0x47u8, 0x49, 0x46, 0x38, 0x39, 0x61], false, .None, .None) == "image/gif"
+        assert sniff_mime([0x25u8, 0x50, 0x44, 0x46, 0x2D], false, .None, .None) == "application/pdf"
+        assert sniff_mime([0x50u8, 0x4B, 0x03, 0x04], false, .None, .None) == "application/zip"
+        assert sniff_mime(std.bytes.of_str("hello plain text\n").view_of(), false, .None, .None) == "text/plain"
+        assert sniff_mime([0x00u8, 0x01, 0x02, 0xFF], false, .None, .None) == "application/octet-stream"
+
+        // CreateURLMonikerEx + IMoniker vtable (GetDisplayName, BindToStorage, IsSystemMoniker, Release).
+        wr_wstr(url_va, "https://example.invalid/asset.bin")
+        assert create_url_moniker_ex(mut st, 0u64, url_va, ppv_va, URL_MK_UNIFORM) == S_OK
+        let mk = rd_u64(ppv_va)
+        assert mk != 0 && rd_u64(mk) == st.vtable_va_moniker()
+        assert call_com(mut st, mk, 20, 0, 0, ppv_va, 0) == 0u64
+        let disp = rd_u64(ppv_va)
+        assert rd_wstr(disp) == "https://example.invalid/asset.bin" && st.free_prop_alloc(disp)
+        assert call_com(mut st, mk, 22, cch_va, 0, 0, 0) == 0u64 && rd_u32(cch_va) == MKSYS_URLMONIKER
+        let rsp_va = base + 2048
+        assert guest_write_u64(rsp_va + 0x20, ppv_va)
+        assert guest_write_u64(ppv_va, 0xDEADu64)
+        assert call_com(mut st, mk, 9, 0, 0, 0, rsp_va) == E_NOTIMPL.cast_unsigned().to_u64()
+        assert rd_u64(ppv_va) == 0u64
+        assert call_com(mut st, mk, 2, 0, 0, 0, 0) == 0u64
+
+        // Offline download APIs & security manager.
+        assert url_download_to_file(0u64, url_va, rel_va, 0u32, 0u64) == INET_E_DOWNLOAD_FAILURE
+        assert url_download_to_cache_file(0u64, url_va, rel_va, 64u32, 0u32, 0u64) == INET_E_DOWNLOAD_FAILURE
+        assert url_open_blocking_stream(0u64, url_va, ppv_va, 0u32, 0u64) == INET_E_DOWNLOAD_FAILURE
+        assert co_internet_create_security_manager(0u64, ppv_va, 0u32) == E_NOTIMPL
+
+        // ObtainUserAgentString two-call ANSI.
+        assert guest_write_u32(cch_va, 8u32)
+        assert obtain_user_agent_string(0u32, out_va, cch_va) == E_OUTOFMEMORY
+        let ua_need = rd_u32(cch_va)
+        assert ua_need == (DEFAULT_USER_AGENT.len() + 1).to_u32()
+        assert obtain_user_agent_string(0u32, out_va, cch_va) == S_OK
+        assert rd_cstr(out_va) == "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        }
+    }
+}
+
+test "dll registry routing stack args and destroy idempotence" {
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == EXPORT_COUNT
+    assert reg.dll_count() == 7u64
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = dll_name_for_index(i) else { assert false; return }
+        let name = EXPORT_NAMES[i]
+        let .Ok(target) = (try reg.resolve_name(dll, name)) else { assert false; return }
+        assert target == .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE)
+    }
+    // API-set & canonical DLL alias checks (`winspool.drv`, `iertutil.dll`, `samcli.dll`).
+    assert (try reg.resolve_name("WINSPOOL.DRV", "EnumPrintersW")).is_ok()
+    assert (try reg.resolve_name("iertutil.dll", "CoInternetParseUrl")).is_ok()
+    assert (try reg.resolve_name("samcli.dll", "NetUserEnum")).is_ok()
+
+    // Register validation rejects null base / zero stride / overflow without mutating `reg2`.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)).is_err()
+    assert (try register_exports_at(mut reg2, std.u64.MAX, 16u64)).is_err()
+    assert reg2.builtin_count() == 0
+
+    provide { port_guest_mem.GuestMemSys } {
+        provide { SurfaceBlitHook.Unavailable } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = SystemMiscState.new()
+        let rsp = base + 512
+        let log_va = base + 1
+        assert guest_zero(log_va, 32)
+
+        // Dispatch 11-arg AlphaBlend through `[rsp + 0x20 + k * 8]` with custom hook.
+        let ftn = BlendFunction { blend_op: AC_SRC_OVER, blend_flags: 0u8, source_constant_alpha: 200u8, alpha_format: 0u8 }.to_u32()
+        assert guest_write_u64(rsp + 0x20 + 0 * 8, 8u64) // hDest
+        assert guest_write_u64(rsp + 0x20 + 1 * 8, 0x22u64) // hdcSrc
+        assert guest_write_u64(rsp + 0x20 + 2 * 8, 0u64) // xSrc
+        assert guest_write_u64(rsp + 0x20 + 3 * 8, 0u64) // ySrc
+        assert guest_write_u64(rsp + 0x20 + 4 * 8, 8u64) // wSrc
+        assert guest_write_u64(rsp + 0x20 + 5 * 8, 8u64) // hSrc
+        assert guest_write_u64(rsp + 0x20 + 6 * 8, ftn.to_u64()) // ftn
+        provide { RecordingBlitHook(log_va, 0u32) } {
+            let .Some(ret) = dispatch_system_misc_name(
+                mut st,
+                "AlphaBlend",
+                Win64Args.from_regs(0x11u64, 0, 0, 8, rsp),
+            ) else { assert false; return }
+            assert ret == 1u64
+        }
+        assert rd_u32(log_va) == 1u32 && rd_u32(log_va + 4) == ftn
+
+        // Dispatch 5-arg URLDownloadToFileW through `[rsp + 0x20]`.
+        let u_va = base + 128
+        let f_va = base + 256
+        wr_wstr(u_va, "https://example.invalid/f")
+        wr_wstr(f_va, "C:\\f")
+        assert guest_write_u64(rsp + 0x20, 0u64)
+        let .Some(dl_ret) = dispatch_system_misc_name(
+            mut st,
+            "URLDownloadToFileW",
+            Win64Args.from_regs(0, u_va, f_va, 0, rsp),
+        ) else { assert false; return }
+        assert dl_ret == 0x800C_0008u64
+
+        // Unknown / misaligned dispatch tokens return None.
+        assert dispatch_system_misc(mut st, DISPATCH_BASE - 16, Win64Args {}).is_none()
+        assert dispatch_system_misc(mut st, DISPATCH_BASE + 1, Win64Args {}).is_none()
+        assert dispatch_system_misc(mut st, DISPATCH_END, Win64Args {}).is_none()
+
+        // Allocate heap + COM object + WNet enum handle, then destroy twice (idempotent).
+        let out_va = base + 320
+        let iid_va = base + 352
+        assert net_api_buffer_allocate(mut st, 32u32, out_va) == NERR_SUCCESS
+        assert guest_write_guid(iid_va, IID_IPROPERTYSTORE)
+        assert ps_create_memory_property_store(mut st, iid_va, out_va) == S_OK
+        assert wnet_open_enum(mut st, RESOURCE_GLOBALNET, RESOURCETYPE_DISK, 0u32, 0u64, out_va) == NO_ERROR
+        assert st.has_heap() && st.live_com_object_count() == 1u32 && st.open_wnet_enum_count() == 1
+
+        st.destroy()
+        assert st.is_destroyed() && !st.has_heap()
+        assert st.live_netapi_allocs() == 0 && st.live_prop_allocs() == 0
+        assert st.live_com_object_count() == 0u32 && st.open_wnet_enum_count() == 0
+        assert st.vtable_va_propstore() == 0 && st.vtable_va_moniker() == 0
+        st.destroy()
+        assert st.is_destroyed()
+        }
+    }
+}
+
+test "edge cases propvariant coercions moniker and multi-arg dispatch" {
+    // Vertical gradient fill with reversed coordinates and negative clipping.
+    let fb: [u8; 16] = [0u8; 16] // 2x2 RGBA8
+    let top = TriVertex { x: 2, y: 2, red: 0xFF00u16, green: 0x0000u16, blue: 0x0000u16, alpha: 0xFF00u16 }
+    let bot = TriVertex { x: 0, y: 0, red: 0x0000u16, green: 0xFF00u16, blue: 0x0000u16, alpha: 0xFF00u16 }
+    assert gradient_fill_rect(mut fb, 8u32, 2u32, 2u32, top, bot, GRADIENT_FILL_RECT_V)
+    assert fb[0] == 0u8 && fb[1] == 255u8 && fb[8] == 127u8 && fb[9] == 127u8
+
+    // IPv6 host, userinfo, and UNC file URL parsing.
+    assert parse_url_action("http://user:pw@[::1]:8080/a", PARSE_DOMAIN) == .Ok("[::1]")
+    assert parse_url_action("http://user@EXAMPLE.INVALID:8080/a", PARSE_ROOTDOCUMENT) == .Ok("http://example.invalid:8080")
+    assert parse_url_action("file://fileserver/share/a%20b.txt", PARSE_PATH_FROM_URL) == .Ok("\\\\fileserver\\share\\a b.txt")
+    assert parse_url_action("https://example.invalid/a%20b", PARSE_DECODE) == .Ok("https://example.invalid/a%2520b")
+    assert combine_urls("https://example.invalid/a/b", "//cdn.example.invalid/x") == .Ok("https://cdn.example.invalid/x")
+    assert combine_urls("https://example.invalid/a/b?x=1", "?y=2") == .Ok("https://example.invalid/a/b?y=2")
+    assert combine_urls("https://example.invalid/a/b?x=1", "#frag") == .Ok("https://example.invalid/a/b?x=1#frag")
+    assert sniff_mime([], false, .Some("https://example.invalid/doc.json?v=1"), .None) == "application/json"
+
+    provide { port_guest_mem.GuestMemSys } {
+        provide { SurfaceBlitHook.Unavailable } {
+            let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+            defer free_scratch(base, len)
+
+            let st = SystemMiscState.with_config(SystemMiscConfig {
+                user_name: "player"
+                computer_name: "RIG01"
+                workgroup: "LAN"
+            })
+            defer st.destroy()
+
+            // Signed VT_I1 / VT_I2 / VT_BOOL / VT_LPWSTR coercions and VT_UI8 overflow.
+            let pv_va = base + 1
+            let out_va = base + 65
+            let str_va = base + 129
+            assert guest_zero(pv_va, PROPVARIANT_SIZE)
+            assert guest_write_u16(pv_va, VT_I1) && guest_write_u8(pv_va + 8, 0xFFu8)
+            assert prop_variant_to_int32(pv_va, out_va) == S_OK && rd_u32(out_va).cast_signed() == -1i32
+            assert guest_zero(pv_va, PROPVARIANT_SIZE)
+            assert guest_write_u16(pv_va, VT_I2) && guest_write_u16(pv_va + 8, 0xFFF6u16)
+            assert prop_variant_to_int64(pv_va, out_va) == S_OK && rd_u64(out_va).cast_signed() == -10i64
+            assert guest_zero(pv_va, PROPVARIANT_SIZE)
+            assert guest_write_u16(pv_va, VT_UI8) && guest_write_u64(pv_va + 8, std.u64.MAX)
+            assert prop_variant_to_int64(pv_va, out_va) == DISP_E_OVERFLOW
+            assert prop_variant_to_uint64(pv_va, out_va) == S_OK && rd_u64(out_va) == std.u64.MAX
+            assert guest_zero(pv_va, PROPVARIANT_SIZE)
+            assert guest_write_u16(pv_va, VT_BOOL) && guest_write_u16(pv_va + 8, 0xFFFFu16)
+            assert prop_variant_to_boolean(pv_va, out_va) == S_OK && rd_u32(out_va) == 1u32
+            assert prop_variant_to_int32(pv_va, out_va) == S_OK && rd_u32(out_va).cast_signed() == -1i32
+            wr_wstr(str_va, " -123 ")
+            assert guest_zero(pv_va, PROPVARIANT_SIZE)
+            assert guest_write_u16(pv_va, VT_LPWSTR) && guest_write_u64(pv_va + 8, str_va)
+            assert prop_variant_to_int32(pv_va, out_va) == S_OK && rd_u32(out_va).cast_signed() == -123i32
+            wr_wstr(str_va, "TRUE")
+            assert prop_variant_to_boolean(pv_va, out_va) == S_OK && rd_u32(out_va) == 1u32
+
+            // Heap isolation: NetApiBufferFree rejects PropVariantToStringAlloc pointer.
+            assert init_prop_variant_from_string(mut st, str_va, pv_va) == S_OK
+            let p_ptr = rd_u64(pv_va + 8)
+            assert net_api_buffer_free(mut st, p_ptr) == ERROR_INVALID_PARAMETER
+            assert st.free_prop_alloc(p_ptr)
+
+            // Relative CreateURLMoniker + QI / GetClassID / IsEqual / Hash.
+            let ppv1 = base + 257
+            let ppv2 = base + 289
+            let ppv3 = base + 321
+            wr_wstr(str_va, "https://example.invalid/dir/index.html")
+            assert create_url_moniker(mut st, 0u64, str_va, ppv1) == S_OK
+            let mk1 = rd_u64(ppv1)
+            wr_wstr(str_va, "other.bin")
+            assert create_url_moniker(mut st, mk1, str_va, ppv2) == S_OK
+            let mk2 = rd_u64(ppv2)
+            assert moniker_stored_url(st, mk2) == .Some("https://example.invalid/dir/other.bin")
+            assert call_com(mut st, mk1, 13, mk2, 0, 0, 0) == S_FALSE.cast_unsigned().to_u64()
+            assert call_com(mut st, mk2, 13, mk2, 0, 0, 0) == S_OK.cast_unsigned().to_u64()
+            assert call_com(mut st, mk2, 3, ppv3, 0, 0, 0) == S_OK.cast_unsigned().to_u64()
+            assert guest_read_guid(ppv3) == .Some(CLSID_STDURLMONIKER)
+            assert call_com(mut st, mk2, 14, out_va, 0, 0, 0) == S_OK.cast_unsigned().to_u64()
+            assert rd_u32(out_va) != 0u32
+            assert call_com(mut st, mk1, 2, 0, 0, 0, 0) == 0u64
+            assert call_com(mut st, mk2, 2, 0, 0, 0, 0) == 0u64
+
+            // 8-arg NetUserEnum and 7-arg CoInternetParseUrl via dispatch_system_misc_name.
+            let rsp = base + 1024
+            let out_buf = base + 513
+            let out_read = base + 545
+            let out_total = base + 577
+            let out_res = base + 609
+            assert guest_write_u64(rsp + 0x20 + 0 * 8, MAX_PREFERRED_LENGTH.to_u64())
+            assert guest_write_u64(rsp + 0x20 + 1 * 8, out_read)
+            assert guest_write_u64(rsp + 0x20 + 2 * 8, out_total)
+            assert guest_write_u64(rsp + 0x20 + 3 * 8, 0u64)
+            assert dispatch_system_misc_name(mut st, "NetUserEnum", Win64Args.from_regs(0, 0, 0, out_buf, rsp)) == .Some(0u64)
+            let u0 = rd_u64(out_buf)
+            assert rd_u32(out_read) == 1u32 && rd_wstr(rd_u64(u0)) == "player"
+            assert net_api_buffer_free(mut st, u0) == NERR_SUCCESS
+
+            wr_wstr(str_va, "https://example.invalid/test")
+            assert guest_write_u64(rsp + 0x20 + 0 * 8, 64u64)
+            assert guest_write_u64(rsp + 0x20 + 1 * 8, out_read)
+            assert guest_write_u64(rsp + 0x20 + 2 * 8, 0u64)
+            assert dispatch_system_misc_name(
+                mut st,
+                "CoInternetParseUrl",
+                Win64Args.from_regs(str_va, PARSE_DOMAIN.to_u64(), 0, out_res, rsp),
+            ) == .Some(0u64)
+            assert rd_wstr(out_res) == "example.invalid"
+
+            // DocumentPropertiesW returns sign-extended -1; GetFileTitleW on NULL returns sign-extended -1.
+            assert dispatch_system_misc_name(mut st, "DocumentPropertiesW", Win64Args.from_regs(0, 1, 0, 0, rsp))
+                == .Some(std.u64.MAX)
+            assert dispatch_system_misc_name(mut st, "GetFileTitleW", Win64Args.from_regs(0, 0, 0, 0, rsp))
+                == .Some(std.u64.MAX)
+
+            // Wrapping out_new_buffer_va leaves existing NetApiBuffer intact.
+            assert net_api_buffer_allocate(mut st, 16u32, out_buf) == NERR_SUCCESS
+            let live = rd_u64(out_buf)
+            assert net_api_buffer_reallocate(mut st, live, 64u32, std.u64.MAX) == ERROR_INVALID_PARAMETER
+            assert net_api_buffer_size(st, live, out_read) == NERR_SUCCESS && rd_u32(out_read) == 16u32
+            assert net_api_buffer_free(mut st, live) == NERR_SUCCESS
+        }
+    }
+}

@@ -1,0 +1,745 @@
+/// Clean-room MIT/Apache-2.0 implementations of `netapi32.dll` (11 exports),
+/// `mpr.dll` (13 exports), and `winspool.drv` (9 exports).
+///
+/// Offline, zero-network, game-agnostic semantics:
+/// - `netapi32.dll` serves a single configured local account (`config.user_name`,
+///   default `"user"`) on `config.computer_name` (`"WORKSTATION"`) joined to
+///   workgroup `config.workgroup` (`"WORKGROUP"`), reports zero shares, backs
+///   `NetApiBuffer*` with `state`'s lazy `GuestHeap` (tracked in `netapi_ptrs`),
+///   and returns `NRC_ENVNOTDEF` (`0x34`) from `Netbios`.
+/// - `mpr.dll` reports no connected network drives (`ERROR_NOT_CONNECTED`),
+///   returns the configured local user from `WNetGetUser{A,W}` with standard
+///   two-call `ERROR_MORE_DATA` sizing, manages empty generational handles for
+///   `WNetOpenEnum{A,W}` / `WNetCloseEnum`, and rejects `WNetAddConnection2{A,W}`
+///   with `ERROR_NOT_SUPPORTED`.
+/// - `winspool.drv` reports zero installed printers without invoking host print
+///   subprocesses (`GetDefaultPrinter{A,W}` -> `ERROR_FILE_NOT_FOUND`,
+///   `EnumPrinters{A,W}` -> `TRUE` with `0` entries, `OpenPrinter{A,W}` ->
+///   `ERROR_INVALID_PRINTER_NAME`, `ClosePrinter` -> `ERROR_INVALID_HANDLE`,
+///   `DocumentProperties{A,W}` -> `-1`).
+namespace win32_system_misc
+
+// ---------------------------------------------------------------------------
+// `netapi32.dll` constants & Win64 record sizes (`lmerr.h`, `lmjoin.h`, `lmaccess.h`, `nb30.h`)
+// ---------------------------------------------------------------------------
+
+pub const NERR_SUCCESS: u32 = 0
+pub const NERR_BUF_TOO_SMALL: u32 = 2123
+pub const NERR_USER_NOT_FOUND: u32 = 2221
+
+pub const MAX_PREFERRED_LENGTH: u32 = 0xFFFF_FFFFu32
+
+pub const NET_SETUP_UNKNOWN_STATUS: u32 = 0
+pub const NET_SETUP_UNJOINED: u32 = 1
+pub const NET_SETUP_WORKGROUP_NAME: u32 = 2
+pub const NET_SETUP_DOMAIN_NAME: u32 = 3
+
+pub const PLATFORM_ID_NT: u32 = 500
+pub const USER_PRIV_GUEST: u32 = 0
+pub const USER_PRIV_USER: u32 = 1
+pub const USER_PRIV_ADMIN: u32 = 2
+pub const UF_SCRIPT: u32 = 0x0001
+pub const UF_NORMAL_ACCOUNT: u32 = 0x0200
+pub const FILTER_NORMAL_ACCOUNT: u32 = 0x0002
+
+/// Reported Windows NT workstation version in `WKSTA_INFO_100` (10.0).
+pub const WKSTA_VER_MAJOR: u32 = 10
+pub const WKSTA_VER_MINOR: u32 = 0
+
+/// Win64 `WKSTA_INFO_100` size (4 + pad4 + 8 + 8 + 4 + 4 = 32 bytes).
+pub const WKSTA_INFO_100_SIZE: u64 = 32
+/// Win64 `WKSTA_USER_INFO_0` size (8 bytes).
+pub const WKSTA_USER_INFO_0_SIZE: u64 = 8
+/// Win64 `WKSTA_USER_INFO_1` size (4 * 8 = 32 bytes).
+pub const WKSTA_USER_INFO_1_SIZE: u64 = 32
+/// Win64 `USER_INFO_0` size (8 bytes).
+pub const USER_INFO_0_SIZE: u64 = 8
+/// Win64 `USER_INFO_1` size (8 + 8 + 4 + 4 + 8 + 8 + 4 + pad4 + 8 = 56 bytes).
+pub const USER_INFO_1_SIZE: u64 = 56
+
+/// NetBIOS `NRC_ENVNOTDEF` ("environment not defined", `0x34`).
+pub const NRC_ENVNOTDEF: u8 = 0x34u8
+/// Win64 `NCB` size and status field offsets (`nb30.h`, natural alignment).
+pub const NCB_SIZE: u64 = 88
+pub const NCB_OFF_RETCODE: u64 = 1
+pub const NCB_OFF_CMD_CPLT: u64 = 65
+
+// ---------------------------------------------------------------------------
+// `mpr.dll` constants (`winnetwk.h`)
+// ---------------------------------------------------------------------------
+
+pub const UNIVERSAL_NAME_INFO_LEVEL: u32 = 1
+pub const REMOTE_NAME_INFO_LEVEL: u32 = 2
+
+pub const RESOURCE_CONNECTED: u32 = 1
+pub const RESOURCE_GLOBALNET: u32 = 2
+pub const RESOURCE_REMEMBERED: u32 = 3
+pub const RESOURCE_RECENT: u32 = 4
+pub const RESOURCE_CONTEXT: u32 = 5
+
+pub const RESOURCETYPE_ANY: u32 = 0
+pub const RESOURCETYPE_DISK: u32 = 1
+pub const RESOURCETYPE_PRINT: u32 = 2
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn check_local_server(
+    state: SystemMiscState,
+    server_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    if server_va == 0 {
+        return .Ok(())
+    }
+    let .Some(raw) = guest_read_str_w(server_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if raw.is_empty() {
+        return .Ok(())
+    }
+    let trimmed: view str = if raw.starts_with("\\\\") { raw[2..raw.len()] } else { raw[0..raw.len()] }
+    if trimmed.is_empty()
+        || trimmed == "."
+        || ascii_eq_ignore_case(trimmed, state.config.computer_name)
+        || ascii_eq_ignore_case(trimmed, "localhost")
+        || trimmed == "127.0.0.1"
+    {
+        return .Ok(())
+    }
+    .Err(ERROR_BAD_NETPATH)
+}
+
+priv fn pack_netapi_struct_with_wstrs(
+    mut state: SystemMiscState,
+    header_len: u64,
+    strings: [str],
+    ptr_offsets: [u64],
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let encoded: Vec<Vec<u8>> = Vec.with_capacity(strings.len())
+    let total = header_len
+    for i in 0u64..strings.len() {
+        let enc = win32_rt_base.utf8_to_utf16le_z(strings[i])
+        let .Ok(next) = (try port_bytes.checked_add_u64(total, enc.len())) else { return .None }
+        total = next
+        encoded.push(move enc)
+    }
+    let .Some(base) = heap_alloc_zeroed(mut state, total) else { return .None }
+    let cursor = header_len
+    for i in 0u64..encoded.len() {
+        let str_va = base + cursor
+        if !guest_write_exact(str_va, encoded[i].view_of()) {
+            let _ = heap_free(mut state, base)
+            return .None
+        }
+        if !guest_write_u64(base + ptr_offsets[i], str_va) {
+            let _ = heap_free(mut state, base)
+            return .None
+        }
+        cursor += encoded[i].len()
+    }
+    let _ = state.netapi_ptrs.insert(base)
+    .Some((base, total))
+}
+
+priv fn user_info_total_bytes(state: SystemMiscState, level: u32) -> Option<u64> {
+    let name_bytes = (win32_rt_base.utf16_code_unit_len(state.config.user_name) + 1) * 2
+    if level == 0u32 {
+        return .Some(USER_INFO_0_SIZE + name_bytes)
+    }
+    if level == 1u32 {
+        // Three empty UTF-16LE strings (`home_dir`, `comment`, `script_path`) = 3 * 2 = 6 bytes.
+        return .Some(USER_INFO_1_SIZE + name_bytes + 6)
+    }
+    .None
+}
+
+priv fn alloc_user_info(
+    mut state: SystemMiscState,
+    level: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let user = state.config.user_name.clone()
+    if level == 0u32 {
+        let .Some((base, _)) = pack_netapi_struct_with_wstrs(
+            mut state,
+            USER_INFO_0_SIZE,
+            [user],
+            [0u64],
+        ) else { return .None }
+        return .Some(base)
+    }
+    if level == 1u32 {
+        let .Some((base, _)) = pack_netapi_struct_with_wstrs(
+            mut state,
+            USER_INFO_1_SIZE,
+            [user, "", "", ""],
+            [0u64, 24u64, 32u64, 48u64],
+        ) else { return .None }
+        // `usri1_password` (+8) and `usri1_password_age` (+16) remain 0 (NULL / 0).
+        let ok = guest_write_u32(base + 20, USER_PRIV_USER)
+            && guest_write_u32(base + 40, UF_SCRIPT | UF_NORMAL_ACCOUNT)
+        if !ok {
+            let _ = state.netapi_ptrs.remove(base)
+            let _ = heap_free(mut state, base)
+            return .None
+        }
+        return .Some(base)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `netapi32.dll` (11 exports)
+// ---------------------------------------------------------------------------
+
+/// `NetApiBufferAllocate(ByteCount, Buffer) -> NET_API_STATUS`.
+pub fn net_api_buffer_allocate(
+    mut state: SystemMiscState,
+    byte_count: u32,
+    out_buffer_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_buffer_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(out_buffer_va, 0u64)
+    let .Some(ptr) = heap_alloc_zeroed(mut state, byte_count.to_u64()) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if !guest_write_u64(out_buffer_va, ptr) {
+        let _ = heap_free(mut state, ptr)
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = state.netapi_ptrs.insert(ptr)
+    NERR_SUCCESS
+}
+
+/// `NetApiBufferReallocate(OldBuffer, NewByteCount, NewBuffer) -> NET_API_STATUS`.
+pub fn net_api_buffer_reallocate(
+    mut state: SystemMiscState,
+    old_buffer: u64,
+    new_byte_count: u32,
+    out_new_buffer_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_new_buffer_va == 0 || !checked_va_span(out_new_buffer_va, 8) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if old_buffer == 0 {
+        return net_api_buffer_allocate(mut state, new_byte_count, out_new_buffer_va)
+    }
+    if state.destroyed || !state.netapi_ptrs.contains(old_buffer) {
+        let _ = guest_write_u64(out_new_buffer_va, 0u64)
+        return ERROR_INVALID_PARAMETER
+    }
+    if new_byte_count == 0u32 {
+        let _ = heap_free(mut state, old_buffer)
+        let _ = state.netapi_ptrs.remove(old_buffer)
+        let _ = guest_write_u64(out_new_buffer_va, 0u64)
+        return NERR_SUCCESS
+    }
+    let .Some(new_ptr) = heap_realloc_zeroed(mut state, old_buffer, new_byte_count.to_u64()) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if new_ptr != old_buffer {
+        let _ = state.netapi_ptrs.remove(old_buffer)
+        let _ = state.netapi_ptrs.insert(new_ptr)
+    }
+    if !guest_write_u64(out_new_buffer_va, new_ptr) {
+        return ERROR_INVALID_PARAMETER
+    }
+    NERR_SUCCESS
+}
+
+/// `NetApiBufferSize(Buffer, ByteCount) -> NET_API_STATUS`.
+pub fn net_api_buffer_size(
+    state: SystemMiscState,
+    buffer: u64,
+    out_byte_count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if buffer == 0 || out_byte_count_va == 0 || state.destroyed || !state.netapi_ptrs.contains(buffer) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(sz) = heap_size(state, buffer) else { return ERROR_INVALID_PARAMETER }
+    if sz > std.u32.MAX.to_u64() {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !guest_write_u32(out_byte_count_va, low_u32(sz)) {
+        return ERROR_INVALID_PARAMETER
+    }
+    NERR_SUCCESS
+}
+
+/// `NetApiBufferFree(Buffer) -> NET_API_STATUS`.
+pub fn net_api_buffer_free(
+    mut state: SystemMiscState,
+    buffer: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if buffer == 0 {
+        return NERR_SUCCESS
+    }
+    if state.destroyed || !state.netapi_ptrs.contains(buffer) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !heap_free(mut state, buffer) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = state.netapi_ptrs.remove(buffer)
+    NERR_SUCCESS
+}
+
+/// `NetGetJoinInformation(lpServer, lpNameBuffer, BufferType) -> NET_API_STATUS`.
+pub fn net_get_join_information(
+    mut state: SystemMiscState,
+    server_va: u64,
+    out_name_buf_va: u64,
+    out_buf_type_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_name_buf_va == 0 || out_buf_type_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(out_name_buf_va, 0u64)
+    let _ = guest_write_u32(out_buf_type_va, NET_SETUP_UNKNOWN_STATUS)
+    if check_local_server(state, server_va) is .Err(err) {
+        return err
+    }
+    let enc = win32_rt_base.utf8_to_utf16le_z(state.config.workgroup)
+    let .Some(ptr) = netapi_alloc_bytes(mut state, enc.view_of()) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if !guest_write_u64(out_name_buf_va, ptr) || !guest_write_u32(out_buf_type_va, NET_SETUP_WORKGROUP_NAME) {
+        let _ = net_api_buffer_free(mut state, ptr)
+        return ERROR_INVALID_PARAMETER
+    }
+    NERR_SUCCESS
+}
+
+/// `NetWkstaGetInfo(servername, level, bufptr) -> NET_API_STATUS` (level `100`).
+pub fn net_wksta_get_info(
+    mut state: SystemMiscState,
+    server_va: u64,
+    level: u32,
+    out_buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_buf_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(out_buf_va, 0u64)
+    if check_local_server(state, server_va) is .Err(err) {
+        return err
+    }
+    if level != 100u32 {
+        return ERROR_INVALID_LEVEL
+    }
+    let comp = state.config.computer_name.clone()
+    let wg = state.config.workgroup.clone()
+    let .Some((base, _)) = pack_netapi_struct_with_wstrs(
+        mut state,
+        WKSTA_INFO_100_SIZE,
+        [comp, wg],
+        [8u64, 16u64],
+    ) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let ok = guest_write_u32(base, PLATFORM_ID_NT)
+        && guest_write_u32(base + 24, WKSTA_VER_MAJOR)
+        && guest_write_u32(base + 28, WKSTA_VER_MINOR)
+        && guest_write_u64(out_buf_va, base)
+    if !ok {
+        let _ = net_api_buffer_free(mut state, base)
+        return ERROR_INVALID_PARAMETER
+    }
+    NERR_SUCCESS
+}
+
+/// `NetWkstaUserGetInfo(reserved, level, bufptr) -> NET_API_STATUS` (level `0` or `1`).
+pub fn net_wksta_user_get_info(
+    mut state: SystemMiscState,
+    reserved_va: u64,
+    level: u32,
+    out_buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if reserved_va != 0 || out_buf_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(out_buf_va, 0u64)
+    let user = state.config.user_name.clone()
+    let base: u64 = if level == 0u32 {
+        let .Some((ptr, _)) = pack_netapi_struct_with_wstrs(
+            mut state,
+            WKSTA_USER_INFO_0_SIZE,
+            [user],
+            [0u64],
+        ) else { return ERROR_NOT_ENOUGH_MEMORY }
+        ptr
+    } else if level == 1u32 {
+        let wg = state.config.workgroup.clone()
+        let comp = state.config.computer_name.clone()
+        let .Some((ptr, _)) = pack_netapi_struct_with_wstrs(
+            mut state,
+            WKSTA_USER_INFO_1_SIZE,
+            [user, wg, "", comp],
+            [0u64, 8u64, 16u64, 24u64],
+        ) else { return ERROR_NOT_ENOUGH_MEMORY }
+        ptr
+    } else {
+        return ERROR_INVALID_LEVEL
+    }
+    if !guest_write_u64(out_buf_va, base) {
+        let _ = net_api_buffer_free(mut state, base)
+        return ERROR_INVALID_PARAMETER
+    }
+    NERR_SUCCESS
+}
+
+/// `NetUserGetInfo(servername, username, level, bufptr) -> NET_API_STATUS` (level `0` or `1`).
+pub fn net_user_get_info(
+    mut state: SystemMiscState,
+    server_va: u64,
+    username_va: u64,
+    level: u32,
+    out_buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if username_va == 0 || out_buf_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(out_buf_va, 0u64)
+    if check_local_server(state, server_va) is .Err(err) {
+        return err
+    }
+    if level != 0u32 && level != 1u32 {
+        return ERROR_INVALID_LEVEL
+    }
+    let .Some(name) = guest_read_str_w(username_va) else { return ERROR_INVALID_PARAMETER }
+    if !ascii_eq_ignore_case(name, state.config.user_name) {
+        return NERR_USER_NOT_FOUND
+    }
+    let .Some(base) = alloc_user_info(mut state, level) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if !guest_write_u64(out_buf_va, base) {
+        let _ = net_api_buffer_free(mut state, base)
+        return ERROR_INVALID_PARAMETER
+    }
+    NERR_SUCCESS
+}
+
+/// `NetUserEnum(servername, level, filter, bufptr, prefmaxlen, entriesread, totalentries, resume_handle)`.
+pub fn net_user_enum(
+    mut state: SystemMiscState,
+    server_va: u64,
+    level: u32,
+    filter: u32,
+    out_buf_va: u64,
+    prefmaxlen: u32,
+    out_entries_read_va: u64,
+    out_total_entries_va: u64,
+    resume_handle_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_buf_va == 0 || out_entries_read_va == 0 || out_total_entries_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(out_buf_va, 0u64)
+    let _ = guest_write_u32(out_entries_read_va, 0u32)
+    let _ = guest_write_u32(out_total_entries_va, 0u32)
+    if check_local_server(state, server_va) is .Err(err) {
+        return err
+    }
+    let .Some(need_bytes) = user_info_total_bytes(state, level) else {
+        return ERROR_INVALID_LEVEL
+    }
+    let resume: u32 = if resume_handle_va != 0 {
+        guest_read_u32(resume_handle_va) ?? 0u32
+    } else {
+        0u32
+    }
+    let include = filter == 0u32 || (filter & FILTER_NORMAL_ACCOUNT) != 0u32
+    if !include || resume > 0u32 {
+        if resume_handle_va != 0 {
+            let _ = guest_write_u32(resume_handle_va, 0u32)
+        }
+        return NERR_SUCCESS
+    }
+    if prefmaxlen != MAX_PREFERRED_LENGTH && prefmaxlen.to_u64() < need_bytes {
+        let _ = guest_write_u32(out_total_entries_va, 1u32)
+        return NERR_BUF_TOO_SMALL
+    }
+    let .Some(base) = alloc_user_info(mut state, level) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let ok = guest_write_u64(out_buf_va, base)
+        && guest_write_u32(out_entries_read_va, 1u32)
+        && guest_write_u32(out_total_entries_va, 1u32)
+    if !ok {
+        let _ = net_api_buffer_free(mut state, base)
+        return ERROR_INVALID_PARAMETER
+    }
+    if resume_handle_va != 0 {
+        let _ = guest_write_u32(resume_handle_va, 0u32)
+    }
+    NERR_SUCCESS
+}
+
+/// `NetShareEnum(servername, level, bufptr, prefmaxlen, entriesread, totalentries, resume_handle)`.
+pub fn net_share_enum(
+    state: SystemMiscState,
+    server_va: u64,
+    level: u32,
+    out_buf_va: u64,
+    _prefmaxlen: u32,
+    out_entries_read_va: u64,
+    out_total_entries_va: u64,
+    resume_handle_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_buf_va == 0 || out_entries_read_va == 0 || out_total_entries_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(out_buf_va, 0u64)
+    let _ = guest_write_u32(out_entries_read_va, 0u32)
+    let _ = guest_write_u32(out_total_entries_va, 0u32)
+    if check_local_server(state, server_va) is .Err(err) {
+        return err
+    }
+    if level != 0u32 && level != 1u32 && level != 2u32 && level != 502u32 && level != 503u32 {
+        return ERROR_INVALID_LEVEL
+    }
+    if resume_handle_va != 0 {
+        let _ = guest_write_u32(resume_handle_va, 0u32)
+    }
+    NERR_SUCCESS
+}
+
+/// `Netbios(pncb) -> UCHAR` — returns honest `NRC_ENVNOTDEF` (`0x34`).
+pub fn netbios(pncb_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if pncb_va != 0 && checked_va_span(pncb_va, NCB_SIZE) {
+        let _ = guest_write_u8(pncb_va + NCB_OFF_RETCODE, NRC_ENVNOTDEF)
+        let _ = guest_write_u8(pncb_va + NCB_OFF_CMD_CPLT, NRC_ENVNOTDEF)
+    }
+    NRC_ENVNOTDEF
+}
+
+// ---------------------------------------------------------------------------
+// `mpr.dll` (13 exports)
+// ---------------------------------------------------------------------------
+
+/// `WNetGetConnection{A,W}(lpLocalName, lpRemoteName, lpnLength) -> DWORD`.
+pub fn wnet_get_connection(
+    local_name_va: u64,
+    _remote_name_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if local_name_va == 0 || len_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(_) = guest_read_str(local_name_va, wide) else { return ERROR_INVALID_PARAMETER }
+    ERROR_NOT_CONNECTED
+}
+
+/// `WNetGetUniversalName{A,W}(lpLocalPath, dwInfoLevel, lpBuffer, lpBufferSize) -> DWORD`.
+pub fn wnet_get_universal_name(
+    local_path_va: u64,
+    info_level: u32,
+    _buffer_va: u64,
+    buf_size_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if local_path_va == 0 || buf_size_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if info_level != UNIVERSAL_NAME_INFO_LEVEL && info_level != REMOTE_NAME_INFO_LEVEL {
+        return ERROR_INVALID_LEVEL
+    }
+    let .Some(_) = guest_read_str(local_path_va, wide) else { return ERROR_INVALID_PARAMETER }
+    ERROR_NOT_CONNECTED
+}
+
+/// `WNetGetUser{A,W}(lpName, lpUserName, lpnLength) -> DWORD` (two-call `ERROR_MORE_DATA`).
+pub fn wnet_get_user(
+    state: SystemMiscState,
+    name_va: u64,
+    user_name_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if len_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if name_va != 0 {
+        let .Some(dev) = guest_read_str(name_va, wide) else { return ERROR_INVALID_PARAMETER }
+        if !dev.is_empty() {
+            return ERROR_NOT_CONNECTED
+        }
+    }
+    let .Some(cap) = guest_read_u32(len_va) else { return ERROR_INVALID_PARAMETER }
+    let user = state.config.user_name
+    let required = if wide {
+        win32_rt_base.utf16_code_unit_len(user) + 1
+    } else {
+        user.len() + 1
+    }
+    if required > std.u32.MAX.to_u64() {
+        return ERROR_INVALID_PARAMETER
+    }
+    if user_name_va == 0 || cap.to_u64() < required {
+        let _ = guest_write_u32(len_va, low_u32(required))
+        return ERROR_MORE_DATA
+    }
+    let ok = if wide {
+        (try win32_rt_base.write_wstr_u16(user_name_va, cap.to_u64(), user)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(user_name_va, cap.to_u64(), user)).is_ok()
+    }
+    if !ok {
+        return ERROR_INVALID_PARAMETER
+    }
+    NO_ERROR
+}
+
+/// `WNetOpenEnum{A,W}(dwScope, dwType, dwUsage, lpNetResource, lphEnum) -> DWORD`.
+pub fn wnet_open_enum(
+    mut state: SystemMiscState,
+    scope: u32,
+    res_type: u32,
+    usage: u32,
+    _net_resource_va: u64,
+    out_enum_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_enum_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(out_enum_va, 0u64)
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if scope < RESOURCE_CONNECTED || scope > RESOURCE_CONTEXT {
+        return ERROR_INVALID_PARAMETER
+    }
+    if (res_type & 0xFFFF_FFFCu32) != 0u32 && res_type != RESOURCETYPE_ANY {
+        return ERROR_INVALID_PARAMETER
+    }
+    let entry = WNetEnumEntry { scope, res_type, usage }
+    let .Ok(raw) = (try state.wnet_enums.insert(.Find, move entry)) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let tagged = tag_wnet_handle(raw)
+    if !guest_write_u64(out_enum_va, tagged) {
+        let _ = (try state.wnet_enums.close(raw)).is_ok()
+        return ERROR_INVALID_PARAMETER
+    }
+    NO_ERROR
+}
+
+/// `WNetCloseEnum(hEnum) -> DWORD`.
+pub fn wnet_close_enum(mut state: SystemMiscState, handle: u64) -> u32 {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    let .Some(raw) = untag_wnet_handle(handle) else { return ERROR_INVALID_HANDLE }
+    match (try state.wnet_enums.close(raw)) {
+        .Ok(_) => NO_ERROR
+        .Err(_) => ERROR_INVALID_HANDLE
+    }
+}
+
+/// `WNetAddConnection2{A,W}(lpNetResource, lpPassword, lpUserName, dwFlags) -> DWORD`.
+pub fn wnet_add_connection2(
+    net_resource_va: u64,
+    _password_va: u64,
+    _user_name_va: u64,
+    _flags: u32,
+) -> u32 {
+    if net_resource_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_NOT_SUPPORTED
+}
+
+/// `WNetCancelConnection2{A,W}(lpName, dwFlags, fForce) -> DWORD`.
+pub fn wnet_cancel_connection2(
+    name_va: u64,
+    _flags: u32,
+    _force: i32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(_) = guest_read_str(name_va, wide) else { return ERROR_INVALID_PARAMETER }
+    ERROR_NOT_CONNECTED
+}
+
+// ---------------------------------------------------------------------------
+// `winspool.drv` (9 exports)
+// ---------------------------------------------------------------------------
+
+/// `GetDefaultPrinter{A,W}(pszBuffer, pcchBuffer) -> BOOL` (`ERROR_FILE_NOT_FOUND`).
+pub fn get_default_printer(
+    _buffer_va: u64,
+    cch_buffer_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cch_buffer_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_FILE_NOT_FOUND)
+    WIN32_FALSE
+}
+
+/// `EnumPrinters{A,W}(Flags, Name, Level, pPrinterEnum, cbBuf, pcbNeeded, pcReturned) -> BOOL`.
+pub fn enum_printers(
+    _flags: u32,
+    _name_va: u64,
+    level: u32,
+    printer_enum_va: u64,
+    cb_buf: u32,
+    out_needed_va: u64,
+    out_returned_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_needed_va == 0 || out_returned_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if cb_buf > 0u32 && printer_enum_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if level != 1u32 && level != 2u32 && level != 4u32 && level != 5u32 {
+        set_last_error(ERROR_INVALID_LEVEL)
+        return WIN32_FALSE
+    }
+    let ok = guest_write_u32(out_needed_va, 0u32) && guest_write_u32(out_returned_va, 0u32)
+    if !ok {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `OpenPrinter{A,W}(pPrinterName, phPrinter, pDefault) -> BOOL` (`ERROR_INVALID_PRINTER_NAME`).
+pub fn open_printer(
+    _printer_name_va: u64,
+    out_printer_va: u64,
+    _default_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_printer_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = guest_write_u64(out_printer_va, 0u64)
+    set_last_error(ERROR_INVALID_PRINTER_NAME)
+    WIN32_FALSE
+}
+
+/// `ClosePrinter(hPrinter) -> BOOL` (`ERROR_INVALID_HANDLE`; no printers can be opened).
+pub fn close_printer(_printer_handle: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_INVALID_HANDLE)
+    WIN32_FALSE
+}
+
+/// `DocumentProperties{A,W}(hWnd, hPrinter, pDeviceName, pDevModeOutput, pDevModeInput, fMode) -> LONG`.
+pub fn document_properties(
+    _hwnd: u64,
+    printer_handle: u64,
+    _device_name_va: u64,
+    _devmode_out_va: u64,
+    _devmode_in_va: u64,
+    _mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(if printer_handle == 0 { ERROR_INVALID_HANDLE } else { ERROR_INVALID_PRINTER_NAME })
+    -1i32
+}

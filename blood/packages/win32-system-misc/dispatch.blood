@@ -1,0 +1,502 @@
+/// `DllRegistry` export registration and Win64 ABI dispatch across all 7 DLLs
+/// (82 exports total) plus `IPropertyStore` (8 vtable slots) and `IMoniker`
+/// (23 vtable slots) COM method thunks:
+/// - `netapi32.dll`:  11 exports (`0..11`)
+/// - `mpr.dll`:       13 exports (`11..24`)
+/// - `winspool.drv`:   9 exports (`24..33`)
+/// - `msimg32.dll`:    4 exports (`33..37`)
+/// - `comdlg32.dll`:  17 exports (`37..54`)
+/// - `propsys.dll`:   13 exports (`54..67`)
+/// - `urlmon.dll`:    15 exports (`67..82`)
+///
+/// Note: `port_manifest.dll_map.canonical_dll` maps `"winspool.drv"` to
+/// `"winspool_drv.dll"`, `"samcli.dll"` / `"logoncli.dll"` to `"netapi32.dll"`,
+/// `"iertutil.dll"` to `"urlmon.dll"`, and routes `api-ms-win-*` / `ext-ms-win-*`
+/// API sets automatically when callers register and resolve via `DllRegistry`.
+///
+/// Win64 `HostCall` convention: arguments `0..=3` arrive in `rcx`, `rdx`, `r8`,
+/// `r9`; argument `4 + k` (`k >= 0`) resides at `[rsp + 0x20 + k * 8]` and is
+/// read unaligned-safely via `port_guest_mem`.
+namespace win32_system_misc
+
+pub const NETAPI32_DLL: str = "netapi32.dll"
+pub const MPR_DLL: str = "mpr.dll"
+pub const WINSPOOL_DLL: str = "winspool.drv"
+pub const MSIMG32_DLL: str = "msimg32.dll"
+pub const COMDLG32_DLL: str = "comdlg32.dll"
+pub const PROPSYS_DLL: str = "propsys.dll"
+pub const URLMON_DLL: str = "urlmon.dll"
+
+pub const NETAPI32_EXPORT_COUNT: u64 = 11
+pub const MPR_EXPORT_COUNT: u64 = 13
+pub const WINSPOOL_EXPORT_COUNT: u64 = 9
+pub const MSIMG32_EXPORT_COUNT: u64 = 4
+pub const COMDLG32_EXPORT_COUNT: u64 = 17
+pub const PROPSYS_EXPORT_COUNT: u64 = 13
+pub const URLMON_EXPORT_COUNT: u64 = 15
+
+/// Exclusive upper bound of the 82 DLL export dispatch slots.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
+pub const WIN64_STACK_ARG_BASE: u64 = 0x20
+
+pub const EXPORT_NAMES: [str; 82] = [
+    // netapi32.dll (0..11)
+    "NetApiBufferAllocate",
+    "NetApiBufferReallocate",
+    "NetApiBufferSize",
+    "NetApiBufferFree",
+    "NetGetJoinInformation",
+    "NetWkstaGetInfo",
+    "NetWkstaUserGetInfo",
+    "NetUserGetInfo",
+    "NetUserEnum",
+    "NetShareEnum",
+    "Netbios",
+    // mpr.dll (11..24)
+    "WNetGetConnectionA",
+    "WNetGetConnectionW",
+    "WNetGetUniversalNameA",
+    "WNetGetUniversalNameW",
+    "WNetGetUserA",
+    "WNetGetUserW",
+    "WNetOpenEnumA",
+    "WNetOpenEnumW",
+    "WNetCloseEnum",
+    "WNetAddConnection2A",
+    "WNetAddConnection2W",
+    "WNetCancelConnection2A",
+    "WNetCancelConnection2W",
+    // winspool.drv (24..33)
+    "GetDefaultPrinterA",
+    "GetDefaultPrinterW",
+    "EnumPrintersA",
+    "EnumPrintersW",
+    "OpenPrinterA",
+    "OpenPrinterW",
+    "ClosePrinter",
+    "DocumentPropertiesA",
+    "DocumentPropertiesW",
+    // msimg32.dll (33..37)
+    "AlphaBlend",
+    "TransparentBlt",
+    "GradientFill",
+    "vSetDdrawflag",
+    // comdlg32.dll (37..54)
+    "CommDlgExtendedError",
+    "GetOpenFileNameA",
+    "GetOpenFileNameW",
+    "GetSaveFileNameA",
+    "GetSaveFileNameW",
+    "ChooseColorA",
+    "ChooseColorW",
+    "ChooseFontA",
+    "ChooseFontW",
+    "PrintDlgA",
+    "PrintDlgW",
+    "PrintDlgExA",
+    "PrintDlgExW",
+    "PageSetupDlgA",
+    "PageSetupDlgW",
+    "GetFileTitleA",
+    "GetFileTitleW",
+    // propsys.dll (54..67)
+    "PSCreateMemoryPropertyStore",
+    "PropVariantToInt32",
+    "PropVariantToUInt32",
+    "PropVariantToInt64",
+    "PropVariantToUInt64",
+    "PropVariantToBoolean",
+    "PropVariantToString",
+    "PropVariantToStringAlloc",
+    "InitPropVariantFromString",
+    "InitPropVariantFromUInt32",
+    "PSPropertyKeyFromString",
+    "PSStringFromPropertyKey",
+    "PSGetPropertyKeyFromName",
+    // urlmon.dll (67..82)
+    "CoInternetParseUrl",
+    "CoInternetParseIUri",
+    "CoInternetCombineUrl",
+    "IsValidURL",
+    "FindMimeFromData",
+    "CreateURLMoniker",
+    "CreateURLMonikerEx",
+    "URLDownloadToFileA",
+    "URLDownloadToFileW",
+    "URLDownloadToCacheFileA",
+    "URLDownloadToCacheFileW",
+    "URLOpenBlockingStreamA",
+    "URLOpenBlockingStreamW",
+    "CoInternetCreateSecurityManager",
+    "ObtainUserAgentString",
+]
+
+/// Return the owning DLL name for zero-based export index `i` (`0..EXPORT_COUNT`).
+pub fn dll_name_for_index(i: u64) -> Option<str> {
+    if i < 11 { return .Some(NETAPI32_DLL) }
+    if i < 24 { return .Some(MPR_DLL) }
+    if i < 33 { return .Some(WINSPOOL_DLL) }
+    if i < 37 { return .Some(MSIMG32_DLL) }
+    if i < 54 { return .Some(COMDLG32_DLL) }
+    if i < 67 { return .Some(PROPSYS_DLL) }
+    if i < 82 { return .Some(URLMON_DLL) }
+    .None
+}
+
+/// Errors returned by `register_exports_at` when a caller-supplied range is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Return the default synthetic dispatch token for exact Win32 export `name`.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(DISPATCH_BASE + i * DISPATCH_STRIDE)
+        }
+    }
+    .None
+}
+
+/// Return the synthetic thunk VA for `IPropertyStore` vtable `slot` (`0..8`).
+pub fn vtable_slot_va_propstore(slot: u32) -> Option<u64> {
+    if slot >= IPROPERTYSTORE_VTABLE_SLOTS { return .None }
+    .Some(VTBL_IPROPERTYSTORE_BASE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Return the synthetic thunk VA for `IMoniker` vtable `slot` (`0..23`).
+pub fn vtable_slot_va_moniker(slot: u32) -> Option<u64> {
+    if slot >= IMONIKER_VTABLE_SLOTS { return .None }
+    .Some(VTBL_IMONIKER_BASE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Register all 82 exports across the 7 DLLs in `reg` at `DISPATCH_BASE` (stride `16`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = dll_name_for_index(i) else { continue }
+        let name = EXPORT_NAMES[i]
+        reg.register_export(dll, .Name(name.clone()), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
+    }
+}
+
+/// Register all 82 exports across the 7 DLLs at `base + i * stride` (validated atomically).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let span = std.u64.checked_mul(EXPORT_COUNT - 1, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = dll_name_for_index(i) else { continue }
+        let name = EXPORT_NAMES[i]
+        reg.register_export(dll, .Name(name.clone()), .FnPtr(base + i * stride))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe Win64 `HostCall` argument reader (`[rsp + 0x20 + k * 8]`)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and `rsp` at a
+/// `HostCall` boundary (5th argument resides at `[rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `rcx`, `rdx`, `r8`, `r9`, and `rsp`.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the `k`-th Win64 stack argument (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0 { return .None }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8)) else { return .None }
+    let .Ok(total_off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_BASE, slot_off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total_off)) else { return .None }
+    guest_read_u64(addr)
+}
+
+/// Read zero-based Win64 argument `index` (`0..=3` from registers, `4+` from
+/// `[rsp + 0x20 + (index - 4) * 8]`).
+pub fn Win64Args.try_arg(args: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => .Some(args.rcx)
+        1 => .Some(args.rdx)
+        2 => .Some(args.r8)
+        3 => .Some(args.r9)
+        _ => win64_stack_arg(args.rsp, index - 4)
+    }
+}
+
+/// Read zero-based Win64 argument `index`, defaulting to `0` on null/overflowing stack.
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    args.try_arg(index) ?? 0u64
+}
+
+/// Read zero-based Win64 argument `index` truncated to `u32`.
+pub fn Win64Args.u32(args: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(args.arg(index))
+}
+
+/// Read zero-based Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(args: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(args.arg(index)).cast_signed()
+}
+
+priv fn bool_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn hr_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn i32_sext_rax(v: i32) -> u64 {
+    v.to_i64().cast_unsigned()
+}
+
+priv fn i16_sext_rax(v: i16) -> u64 {
+    v.to_i64().cast_unsigned()
+}
+
+priv fn decode_slot(va: u64, base: u64, count: u64) -> Option<u64> {
+    if va < base { return .None }
+    let delta = va - base
+    if (delta % DISPATCH_STRIDE) != 0 { return .None }
+    let slot = delta / DISPATCH_STRIDE
+    if slot >= count { return .None }
+    .Some(slot)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatchers (DLL exports + `IPropertyStore` / `IMoniker` COM vtables)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_export_index(
+    mut state: SystemMiscState,
+    idx: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, SurfaceBlitHook } {
+    match idx {
+        // netapi32.dll (0..11)
+        0 => net_api_buffer_allocate(mut state, low_u32(args.rcx), args.rdx).to_u64()
+        1 => net_api_buffer_reallocate(mut state, args.rcx, low_u32(args.rdx), args.r8).to_u64()
+        2 => net_api_buffer_size(state, args.rcx, args.rdx).to_u64()
+        3 => net_api_buffer_free(mut state, args.rcx).to_u64()
+        4 => net_get_join_information(mut state, args.rcx, args.rdx, args.r8).to_u64()
+        5 => net_wksta_get_info(mut state, args.rcx, low_u32(args.rdx), args.r8).to_u64()
+        6 => net_wksta_user_get_info(mut state, args.rcx, low_u32(args.rdx), args.r8).to_u64()
+        7 => net_user_get_info(mut state, args.rcx, args.rdx, low_u32(args.r8), args.r9).to_u64()
+        8 => net_user_enum(
+            mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9,
+            args.u32(4), args.arg(5), args.arg(6), args.arg(7),
+        ).to_u64()
+        9 => net_share_enum(
+            state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9),
+            args.arg(4), args.arg(5), args.arg(6),
+        ).to_u64()
+        10 => netbios(args.rcx).to_u64()
+        // mpr.dll (11..24)
+        11 => wnet_get_connection(args.rcx, args.rdx, args.r8, false).to_u64()
+        12 => wnet_get_connection(args.rcx, args.rdx, args.r8, true).to_u64()
+        13 => wnet_get_universal_name(args.rcx, low_u32(args.rdx), args.r8, args.r9, false).to_u64()
+        14 => wnet_get_universal_name(args.rcx, low_u32(args.rdx), args.r8, args.r9, true).to_u64()
+        15 => wnet_get_user(state, args.rcx, args.rdx, args.r8, false).to_u64()
+        16 => wnet_get_user(state, args.rcx, args.rdx, args.r8, true).to_u64()
+        17 | 18 => wnet_open_enum(
+            mut state, low_u32(args.rcx), low_u32(args.rdx), low_u32(args.r8), args.r9, args.arg(4),
+        ).to_u64()
+        19 => wnet_close_enum(mut state, args.rcx).to_u64()
+        20 | 21 => wnet_add_connection2(args.rcx, args.rdx, args.r8, low_u32(args.r9)).to_u64()
+        22 => wnet_cancel_connection2(args.rcx, low_u32(args.rdx), low_u32(args.r8).cast_signed(), false).to_u64()
+        23 => wnet_cancel_connection2(args.rcx, low_u32(args.rdx), low_u32(args.r8).cast_signed(), true).to_u64()
+        // winspool.drv (24..33)
+        24 | 25 => bool_to_rax(get_default_printer(args.rcx, args.rdx))
+        26 | 27 => bool_to_rax(enum_printers(
+            low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9,
+            args.u32(4), args.arg(5), args.arg(6),
+        ))
+        28 | 29 => bool_to_rax(open_printer(args.rcx, args.rdx, args.r8))
+        30 => bool_to_rax(close_printer(args.rcx))
+        31 | 32 => i32_sext_rax(document_properties(
+            args.rcx, args.rdx, args.r8, args.r9, args.arg(4), args.u32(5),
+        ))
+        // msimg32.dll (33..37)
+        33 => bool_to_rax(alpha_blend(
+            args.rcx, args.i32(1), args.i32(2), args.i32(3), args.i32(4),
+            args.arg(5), args.i32(6), args.i32(7), args.i32(8), args.i32(9),
+            args.u32(10),
+        ))
+        34 => bool_to_rax(transparent_blt(
+            args.rcx, args.i32(1), args.i32(2), args.i32(3), args.i32(4),
+            args.arg(5), args.i32(6), args.i32(7), args.i32(8), args.i32(9),
+            args.u32(10),
+        ))
+        35 => bool_to_rax(gradient_fill(
+            args.rcx, args.rdx, low_u32(args.r8), args.r9, args.u32(4), args.u32(5),
+        ))
+        36 => bool_to_rax(v_set_ddrawflag())
+        // comdlg32.dll (37..54)
+        37 => comm_dlg_extended_error(state).to_u64()
+        38 | 39 => bool_to_rax(get_open_file_name(mut state, args.rcx))
+        40 | 41 => bool_to_rax(get_save_file_name(mut state, args.rcx))
+        42 | 43 => bool_to_rax(choose_color(mut state, args.rcx))
+        44 | 45 => bool_to_rax(choose_font(mut state, args.rcx))
+        46 | 47 => bool_to_rax(print_dlg(mut state, args.rcx))
+        48 | 49 => hr_to_rax(print_dlg_ex(mut state, args.rcx))
+        50 | 51 => bool_to_rax(page_setup_dlg(mut state, args.rcx))
+        52 => i16_sext_rax(get_file_title(args.rcx, args.rdx, low_u16(args.r8), false))
+        53 => i16_sext_rax(get_file_title(args.rcx, args.rdx, low_u16(args.r8), true))
+        // propsys.dll (54..67)
+        54 => hr_to_rax(ps_create_memory_property_store(mut state, args.rcx, args.rdx))
+        55 => hr_to_rax(prop_variant_to_int32(args.rcx, args.rdx))
+        56 => hr_to_rax(prop_variant_to_uint32(args.rcx, args.rdx))
+        57 => hr_to_rax(prop_variant_to_int64(args.rcx, args.rdx))
+        58 => hr_to_rax(prop_variant_to_uint64(args.rcx, args.rdx))
+        59 => hr_to_rax(prop_variant_to_boolean(args.rcx, args.rdx))
+        60 => hr_to_rax(prop_variant_to_string(args.rcx, args.rdx, low_u32(args.r8)))
+        61 => hr_to_rax(prop_variant_to_string_alloc(mut state, args.rcx, args.rdx))
+        62 => hr_to_rax(init_prop_variant_from_string(mut state, args.rcx, args.rdx))
+        63 => hr_to_rax(init_prop_variant_from_uint32(low_u32(args.rcx), args.rdx))
+        64 => hr_to_rax(ps_property_key_from_string(args.rcx, args.rdx))
+        65 => hr_to_rax(ps_string_from_property_key(args.rcx, args.rdx, low_u32(args.r8)))
+        66 => hr_to_rax(ps_get_property_key_from_name(args.rcx, args.rdx))
+        // urlmon.dll (67..82)
+        67 => hr_to_rax(co_internet_parse_url(
+            args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9,
+            args.u32(4), args.arg(5), args.arg(6),
+        ))
+        68 => hr_to_rax(co_internet_parse_iuri(
+            state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9,
+            args.u32(4), args.arg(5), args.arg(6),
+        ))
+        69 => hr_to_rax(co_internet_combine_url(
+            args.rcx, args.rdx, low_u32(args.r8), args.r9,
+            args.u32(4), args.arg(5), args.arg(6),
+        ))
+        70 => hr_to_rax(is_valid_url(args.rcx, args.rdx, low_u32(args.r8)))
+        71 => hr_to_rax(find_mime_from_data(
+            mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9),
+            args.arg(4), args.u32(5), args.arg(6), args.u32(7),
+        ))
+        72 => hr_to_rax(create_url_moniker(mut state, args.rcx, args.rdx, args.r8))
+        73 => hr_to_rax(create_url_moniker_ex(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9)))
+        74 | 75 => hr_to_rax(url_download_to_file(
+            args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        76 | 77 => hr_to_rax(url_download_to_cache_file(
+            args.rcx, args.rdx, args.r8, low_u32(args.r9), args.u32(4), args.arg(5),
+        ))
+        78 | 79 => hr_to_rax(url_open_blocking_stream(
+            args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        80 => hr_to_rax(co_internet_create_security_manager(args.rcx, args.rdx, low_u32(args.r8)))
+        81 => hr_to_rax(obtain_user_agent_string(low_u32(args.rcx), args.rdx, args.r8))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_propstore_slot(
+    mut state: SystemMiscState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0 => hr_to_rax(propstore_query_interface(mut state, args.rcx, args.rdx, args.r8))
+        1 => propstore_add_ref(mut state, args.rcx).to_u64()
+        2 => propstore_release(mut state, args.rcx).to_u64()
+        3 => hr_to_rax(propstore_get_count(state, args.rcx, args.rdx))
+        4 => hr_to_rax(propstore_get_at(state, args.rcx, low_u32(args.rdx), args.r8))
+        5 => hr_to_rax(propstore_get_value(mut state, args.rcx, args.rdx, args.r8))
+        6 => hr_to_rax(propstore_set_value(mut state, args.rcx, args.rdx, args.r8))
+        7 => hr_to_rax(propstore_commit(state, args.rcx))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_moniker_slot(
+    mut state: SystemMiscState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0 => hr_to_rax(moniker_query_interface(mut state, args.rcx, args.rdx, args.r8))
+        1 => moniker_add_ref(mut state, args.rcx).to_u64()
+        2 => moniker_release(mut state, args.rcx).to_u64()
+        3 => hr_to_rax(moniker_get_class_id(state, args.rcx, args.rdx))
+        4 => hr_to_rax(moniker_is_dirty(state, args.rcx))
+        // BindToObject (8) & BindToStorage (9): 5th arg `ppvObj` at `[rsp + 0x20]`.
+        8 | 9 => {
+            let ppv = args.arg(4)
+            if ppv != 0 {
+                let _ = guest_write_u64(ppv, 0u64)
+            }
+            if resolve_com_handle(state, args.rcx, COM_KIND_MONIKER).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(E_NOTIMPL)
+        }
+        13 => hr_to_rax(moniker_is_equal(state, args.rcx, args.rdx))
+        14 => hr_to_rax(moniker_hash(state, args.rcx, args.rdx))
+        20 => hr_to_rax(moniker_get_display_name(mut state, args.rcx, args.rdx, args.r8, args.r9))
+        22 => hr_to_rax(moniker_is_system_moniker(state, args.rcx, args.rdx))
+        _ => {
+            if resolve_com_handle(state, args.rcx, COM_KIND_MONIKER).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(E_NOTIMPL)
+        }
+    }
+}
+
+/// Dispatch a synthetic `win32_system_misc` DLL export token or COM vtable thunk
+/// (`IPropertyStore` / `IMoniker`) using the Win64 `HostCall` convention
+/// (`rcx`, `rdx`, `r8`, `r9`, 5th+ stack arg `k` at `[rsp + 0x20 + k * 8]`).
+/// Returns `.None` if `id` does not belong to this package.
+pub fn dispatch_system_misc(
+    mut state: SystemMiscState,
+    id: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SurfaceBlitHook } {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    if decode_slot(id, DISPATCH_BASE, EXPORT_COUNT) is .Some(idx) {
+        return .Some(dispatch_export_index(mut state, idx, args))
+    }
+    if decode_slot(id, VTBL_IPROPERTYSTORE_BASE, IPROPERTYSTORE_VTABLE_SLOTS.to_u64()) is .Some(slot) {
+        return .Some(dispatch_propstore_slot(mut state, slot, args))
+    }
+    if decode_slot(id, VTBL_IMONIKER_BASE, IMONIKER_VTABLE_SLOTS.to_u64()) is .Some(slot) {
+        return .Some(dispatch_moniker_slot(mut state, slot, args))
+    }
+    .None
+}
+
+/// Dispatch a DLL export by exact, case-sensitive Win32 symbol name.
+pub fn dispatch_system_misc_name(
+    mut state: SystemMiscState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SurfaceBlitHook } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_system_misc(mut state, id, args)
+}
