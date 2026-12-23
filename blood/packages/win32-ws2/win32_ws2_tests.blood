@@ -712,3 +712,504 @@ test "async recvmsg rejects unaligned signal slot and preserves packed event upp
         }
     }
 }
+
+priv fn write_ascii_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn write_utf16_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    port_guest_mem.GuestMemSys.write_from(va, enc.view_of(), enc.len())
+}
+
+priv fn write_sockaddr_in4(va: u64, ip_host: u32, port_host: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.zero(va, 16u64)
+    port_guest_mem.GuestMemSys.wr_u16(va, AF_INET)
+    port_guest_mem.GuestMemSys.wr_u16(va + 2u64, htons(port_host))
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, htonl(ip_host))
+}
+
+test "tcp loopback via ordinals, select, ioctlsocket, wsapoll, and wsasend/wsarecv" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { Ws2Sys } {
+            provide { EventSignaler.Noop } {
+                let page = port_guest_mem.vm_alloc(0, 32_768, port_guest_mem.PROT_RW, false)?
+                port_guest_mem.zero(page, 32_768)?
+                defer { let _ = try port_guest_mem.vm_free(page, 32_768) }
+
+                let st = Ws2State.new()
+                defer st.destroy()
+                assert dispatch_ws2_by_ordinal(mut st, 115u16, [WINSOCK_VERSION_2_2.to_u64(), page]) == .Some(0)
+
+                // #23 socket, #2 bind, #6 getsockname, #13 listen
+                let .Some(srv) = dispatch_ws2_by_ordinal(mut st, 23u16, [AF_INET.to_u64(), SOCK_STREAM.to_u64(), IPPROTO_TCP.to_u64()]) else { assert false; return }
+                assert srv != INVALID_SOCKET
+                let srv_addr = page + 0x201 // intentionally unaligned
+                let len_va = page + 0x230
+                write_sockaddr_in4(srv_addr, 0x7F00_0001u32, 0u16)
+                assert dispatch_ws2_by_ordinal(mut st, 2u16, [srv, srv_addr, 16]) == .Some(0)
+                port_guest_mem.wr_u32(len_va, 16u32)?
+                assert dispatch_ws2_by_ordinal(mut st, 6u16, [srv, srv_addr, len_va]) == .Some(0)
+                let port_be = port_guest_mem.rd_u16(srv_addr + 2u64)?
+                assert port_be != 0u16
+                assert dispatch_ws2_by_ordinal(mut st, 13u16, [srv, 16]) == .Some(0)
+
+                // Non-blocking #4 connect + #18 select + #151 __WSAFDIsSet
+                let .Some(cli) = dispatch_ws2_by_ordinal(mut st, 23u16, [AF_INET.to_u64(), SOCK_STREAM.to_u64(), IPPROTO_TCP.to_u64()]) else { assert false; return }
+                let nb_va = page + 0x240
+                port_guest_mem.wr_u32(nb_va, 1u32)?
+                assert dispatch_ws2_by_ordinal(mut st, 10u16, [cli, FIONBIO.to_u64(), nb_va]) == .Some(0)
+                let .Some(crc) = dispatch_ws2_by_ordinal(mut st, 4u16, [cli, srv_addr, 16]) else { assert false; return }
+                if crc != 0 {
+                    assert crc == (-1i32).to_i64().cast_unsigned()
+                    assert wsa_get_last_error() == WSAEWOULDBLOCK
+                }
+
+                // Wait until listener is readable and client is writable.
+                let rfds = page + 0x300
+                let wfds = page + 0x500
+                let tv = page + 0x700
+                port_guest_mem.wr_u32(rfds, 1u32)?
+                port_guest_mem.wr_u64(rfds + 8u64, srv)?
+                port_guest_mem.wr_u32(wfds, 1u32)?
+                port_guest_mem.wr_u64(wfds + 8u64, cli)?
+                port_guest_mem.wr_u32(tv, 2u32)? // 2 s
+                port_guest_mem.wr_u32(tv + 4u64, 0u32)?
+                let .Some(sel_rc) = dispatch_ws2_by_ordinal(mut st, 18u16, [0, rfds, wfds, 0, tv]) else { assert false; return }
+                assert sel_rc.cast_signed() >= 1
+
+                // #151 __WSAFDIsSet check
+                port_guest_mem.wr_u32(rfds, 2u32)?
+                port_guest_mem.wr_u64(rfds + 8u64, srv)?
+                port_guest_mem.wr_u64(rfds + 16u64, cli)?
+                assert dispatch_ws2_by_ordinal(mut st, 151u16, [cli, rfds]) == .Some(1)
+                assert dispatch_ws2_by_ordinal(mut st, 151u16, [0x9999, rfds]) == .Some(0)
+
+                // Empty select fails with WSAEINVAL; bad socket fails with WSAENOTSOCK.
+                assert st.select(0, 0, 0, 0, tv) == SOCKET_ERROR && wsa_get_last_error() == WSAEINVAL
+                port_guest_mem.wr_u32(rfds, 1u32)?
+                port_guest_mem.wr_u64(rfds + 8u64, 0x1234_5678)?
+                assert st.select(0, rfds, 0, 0, tv) == SOCKET_ERROR && wsa_get_last_error() == WSAENOTSOCK
+
+                // Wait for listener readiness then #1 accept.
+                port_guest_mem.wr_u32(rfds, 1u32)?
+                port_guest_mem.wr_u64(rfds + 8u64, srv)?
+                assert st.select(0, rfds, 0, 0, tv) == 1
+                let peer_va = page + 0x720
+                port_guest_mem.wr_u32(len_va, 16u32)?
+                let .Some(acc) = dispatch_ws2_by_ordinal(mut st, 1u16, [srv, peer_va, len_va]) else { assert false; return }
+                assert acc != INVALID_SOCKET
+                assert port_guest_mem.rd_u16(peer_va)? == AF_INET
+
+                // Switch client back to blocking and check #5 getpeername.
+                port_guest_mem.wr_u32(nb_va, 0u32)?
+                assert st.ioctlsocket(cli, FIONBIO, nb_va) == 0
+                port_guest_mem.wr_u32(wfds, 1u32)?
+                port_guest_mem.wr_u64(wfds + 8u64, cli)?
+                assert st.select(0, 0, wfds, 0, tv) == 1
+                let gpn_va = page + 0x740
+                port_guest_mem.wr_u32(len_va, 16u32)?
+                assert dispatch_ws2_by_ordinal(mut st, 5u16, [cli, gpn_va, len_va]) == .Some(0)
+                assert port_guest_mem.rd_u16(gpn_va + 2u64)? == port_be
+
+                // #19 send, #10 FIONREAD, #16 recv (with MSG_PEEK then consume)
+                let tx_va = page + 0x800
+                let rx_va = page + 0x840
+                write_ascii_z(tx_va, "hello-tcp")
+                assert dispatch_ws2_by_ordinal(mut st, 19u16, [cli, tx_va, 9, 0]) == .Some(9)
+                port_guest_mem.wr_u32(rfds, 1u32)?
+                port_guest_mem.wr_u64(rfds + 8u64, acc)?
+                assert st.select(0, rfds, 0, 0, tv) == 1
+                let avail_va = page + 0x880
+                assert dispatch_ws2_by_ordinal(mut st, 10u16, [acc, FIONREAD.to_u64(), avail_va]) == .Some(0)
+                assert port_guest_mem.rd_u32(avail_va)? == 9u32
+                assert dispatch_ws2_by_ordinal(mut st, 16u16, [acc, rx_va, 9, WIN_MSG_PEEK.to_u64()]) == .Some(9)
+                assert dispatch_ws2_by_ordinal(mut st, 16u16, [acc, rx_va, 9, 0]) == .Some(9)
+                assert win32_rt_base.read_cstr_u8(rx_va, 16)? == "hello-tcp"
+
+                // WSAPoll on readable/writable + INVALID_SOCKET ignored + unknown -> POLLNVAL
+                let pfd_va = page + 0x900
+                port_guest_mem.wr_u64(pfd_va, cli)?
+                port_guest_mem.wr_u16(pfd_va + 8u64, WIN_POLLOUT)?
+                port_guest_mem.wr_u64(pfd_va + 16u64, INVALID_SOCKET)?
+                port_guest_mem.wr_u16(pfd_va + 24u64, WIN_POLLIN)?
+                port_guest_mem.wr_u64(pfd_va + 32u64, 0x7777)?
+                port_guest_mem.wr_u16(pfd_va + 40u64, WIN_POLLIN)?
+                let pr = st.wsa_poll(pfd_va, 3u32, 1000)
+                assert pr == 2
+                assert (port_guest_mem.rd_u16(pfd_va + 10u64)? & WIN_POLLOUT) != 0u16
+                assert port_guest_mem.rd_u16(pfd_va + 26u64)? == 0u16
+                assert (port_guest_mem.rd_u16(pfd_va + 42u64)? & WIN_POLLNVAL) != 0u16
+
+                // Async overlapped WSARecv + WSASend gather using standalone WSACreateEvent.
+                let ev = st.wsa_create_event()
+                assert ev != WSA_INVALID_EVENT
+                let r1 = page + 0xA00
+                let r2 = page + 0xA10
+                let rbufs = page + 0xA20
+                let wb_r1 = WsaBuf { len: 3u32, buf: r1 }
+                let wb_r2 = WsaBuf { len: 4u32, buf: r2 }
+                wb_r1.write_guest(rbufs)
+                wb_r2.write_guest(rbufs + WSABUF_SIZE)
+                let flags_va = page + 0xA60
+                let ov_va = page + 0xA80
+                let n_va = page + 0xAC0
+                port_guest_mem.wr_u32(flags_va, 0u32)?
+                port_guest_mem.wr_u64(ov_va + OVERLAPPED_OFF_EVENT, ev)?
+                assert st.wsa_recv(acc, rbufs, 2u32, 0, flags_va, ov_va, 0) == SOCKET_ERROR
+                assert wsa_get_last_error() == WSA_IO_PENDING
+
+                let s1 = page + 0xB00
+                let s2 = page + 0xB10
+                write_ascii_z(s1, "abc")
+                write_ascii_z(s2, "defg")
+                let sbufs = page + 0xB20
+                let wb_s1 = WsaBuf { len: 3u32, buf: s1 }
+                let wb_s2 = WsaBuf { len: 4u32, buf: s2 }
+                wb_s1.write_guest(sbufs)
+                wb_s2.write_guest(sbufs + WSABUF_SIZE)
+                assert st.wsa_send(cli, sbufs, 2u32, n_va, 0u32, 0, 0) == 0
+                assert port_guest_mem.rd_u32(n_va)? == 7u32
+
+                let ev_arr = page + 0xB60
+                port_guest_mem.wr_u64(ev_arr, ev)?
+                assert st.wsa_wait_for_multiple_events(1u32, ev_arr, .Any, 3000u32, false) == WSA_WAIT_EVENT_0
+                assert st.wsa_get_overlapped_result(acc, ov_va, n_va, false, flags_va) == 1
+                assert port_guest_mem.rd_u32(n_va)? == 7u32
+                assert win32_rt_base.read_cstr_u8(r1, 4)? == "abc"
+                assert win32_rt_base.read_cstr_u8(r2, 5)? == "defg"
+                assert st.wsa_reset_event(ev) == 1
+                assert st.wsa_wait_for_multiple_events(1u32, ev_arr, .Any, 0u32, false) == WSA_WAIT_TIMEOUT
+                let ev2 = st.wsa_create_event()
+                assert st.wsa_set_event(ev2) == 1
+                port_guest_mem.wr_u64(ev_arr + 8u64, ev2)?
+                assert st.wsa_wait_for_multiple_events(2u32, ev_arr, .Any, 0u32, false) == WSA_WAIT_EVENT_0 + 1u32
+                assert st.wsa_wait_for_multiple_events(2u32, ev_arr, .All, 0u32, false) == WSA_WAIT_TIMEOUT
+                assert st.wsa_set_event(ev) == 1
+                assert st.wsa_wait_for_multiple_events(2u32, ev_arr, .All, 0u32, false) == WSA_WAIT_EVENT_0
+                assert st.wsa_close_event(ev2) == 1
+                assert st.wsa_close_event(ev) == 1
+
+                // #22 shutdown(SD_SEND) -> peer receives 0 (EOF), and sending after close returns WSAECONNRESET (no SIGPIPE).
+                assert dispatch_ws2_by_ordinal(mut st, 22u16, [cli, SD_SEND.to_u64()]) == .Some(0)
+                assert st.recv(acc, rx_va, 16, 0) == 0
+                assert dispatch_ws2_by_ordinal(mut st, 3u16, [acc]) == .Some(0)
+                assert st.send(cli, tx_va, 4, 0) == SOCKET_ERROR
+                assert wsa_get_last_error() == WSAECONNRESET
+                assert dispatch_ws2_by_ordinal(mut st, 3u16, [cli]) == .Some(0)
+                assert dispatch_ws2_by_ordinal(mut st, 3u16, [srv]) == .Some(0)
+                assert dispatch_ws2_by_ordinal(mut st, 116u16, []) == .Some(0)
+            }
+        }
+    }
+}
+
+test "udp loopback, sockopt abi translations, event select, dup socket, protocols, and legacy stubs" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { Ws2Sys } {
+            provide { EventSignaler.Noop } {
+                let page = port_guest_mem.vm_alloc(0, 32_768, port_guest_mem.PROT_RW, false)?
+                port_guest_mem.zero(page, 32_768)?
+                defer { let _ = try port_guest_mem.vm_free(page, 32_768) }
+
+                let st = Ws2State.new()
+                defer st.destroy()
+                assert st.wsa_startup(WINSOCK_VERSION_2_2, page) == 0
+
+                let u1 = st.wsa_socket_a(AF_INET.to_i32(), SOCK_DGRAM, IPPROTO_UDP, 0, 0u32, WSA_FLAG_OVERLAPPED)
+                let u2 = st.wsa_socket_w(AF_INET.to_i32(), SOCK_DGRAM, IPPROTO_UDP, 0, 0u32, 0u32)
+                assert u1 != INVALID_SOCKET && u2 != INVALID_SOCKET
+
+                let a1 = page + 0x200
+                let from_va = page + 0x220
+                let len_va = page + 0x240
+                write_sockaddr_in4(a1, 0x7F00_0001u32, 0u16)
+                assert st.bind(u1, a1, 16) == 0
+                port_guest_mem.wr_u32(len_va, 16u32)?
+                assert st.getsockname(u1, a1, len_va) == 0
+
+                // #20 sendto / #17 recvfrom
+                let msg_va = page + 0x300
+                let rx_va = page + 0x340
+                write_ascii_z(msg_va, "ping-udp")
+                assert dispatch_ws2_by_ordinal(mut st, 20u16, [u2, msg_va, 8, 0, a1, 16]) == .Some(8)
+                port_guest_mem.wr_u32(len_va, 16u32)?
+                assert dispatch_ws2_by_ordinal(mut st, 17u16, [u1, rx_va, 16, 0, from_va, len_va]) == .Some(8)
+                assert win32_rt_base.read_cstr_u8(rx_va, 16)? == "ping-udp"
+                assert port_guest_mem.rd_u16(from_va)? == AF_INET
+
+                // WSASendTo / WSARecvFrom
+                let sb_va = page + 0x400
+                let rb_va = page + 0x420
+                let n_va = page + 0x440
+                let fl_va = page + 0x444
+                let wb_s = WsaBuf { len: 4u32, buf: msg_va }
+                let wb_r = WsaBuf { len: 16u32, buf: rx_va + 32 }
+                wb_s.write_guest(sb_va)
+                wb_r.write_guest(rb_va)
+                port_guest_mem.wr_u32(fl_va, 0u32)?
+                port_guest_mem.wr_u32(len_va, 16u32)?
+                assert st.wsa_send_to(u2, sb_va, 1u32, n_va, 0u32, a1, 16, 0, 0) == 0
+                assert st.wsa_recv_from(u1, rb_va, 1u32, n_va, fl_va, from_va, len_va, 0, 0) == 0
+                assert port_guest_mem.rd_u32(n_va)? == 4u32
+                assert win32_rt_base.read_cstr_u8(rx_va + 32, 8)? == "ping"
+
+                // SO_RCVTIMEO / SO_SNDTIMEO (DWORD ms) + actual timeout expiry.
+                let opt_va = page + 0x500
+                let optlen_va = page + 0x510
+                port_guest_mem.wr_u32(opt_va, 20u32)?
+                assert st.setsockopt(u1, SOL_SOCKET, SO_RCVTIMEO, opt_va, 4) == 0
+                port_guest_mem.wr_u32(optlen_va, 4u32)?
+                assert st.getsockopt(u1, SOL_SOCKET, SO_RCVTIMEO, opt_va, optlen_va) == 0
+                assert port_guest_mem.rd_u32(opt_va)? == 20u32
+                assert st.recv(u1, rx_va, 16, 0) == SOCKET_ERROR
+                assert wsa_get_last_error() == WSAETIMEDOUT
+
+                // SO_LINGER 4-byte Win32 <-> 8-byte Darwin + SO_DONTLINGER + IP_MULTICAST_TTL/LOOP.
+                let tcp = st.socket(AF_INET.to_i32(), SOCK_STREAM, IPPROTO_TCP)
+                port_guest_mem.wr_u16(opt_va, 1u16)?
+                port_guest_mem.wr_u16(opt_va + 2u64, 5u16)?
+                assert st.setsockopt(tcp, SOL_SOCKET, SO_LINGER, opt_va, 4) == 0
+                port_guest_mem.wr_u32(optlen_va, 4u32)?
+                assert st.getsockopt(tcp, SOL_SOCKET, SO_LINGER, opt_va, optlen_va) == 0
+                assert port_guest_mem.rd_u16(opt_va)? == 1u16 && port_guest_mem.rd_u16(opt_va + 2u64)? == 5u16
+                port_guest_mem.wr_u32(optlen_va, 4u32)?
+                assert st.getsockopt(tcp, SOL_SOCKET, SO_DONTLINGER, opt_va, optlen_va) == 0
+                assert port_guest_mem.rd_u32(opt_va)? == 0u32
+                port_guest_mem.wr_u32(opt_va, 1u32)?
+                assert st.setsockopt(tcp, SOL_SOCKET, SO_DONTLINGER, opt_va, 4) == 0
+                port_guest_mem.wr_u32(optlen_va, 4u32)?
+                assert st.getsockopt(tcp, SOL_SOCKET, SO_LINGER, opt_va, optlen_va) == 0
+                assert port_guest_mem.rd_u16(opt_va)? == 0u16
+
+                port_guest_mem.wr_u32(opt_va, 4u32)?
+                assert st.setsockopt(u1, IPPROTO_IP, WIN_IP_MULTICAST_TTL, opt_va, 4) == 0
+                port_guest_mem.wr_u32(optlen_va, 4u32)?
+                assert st.getsockopt(u1, IPPROTO_IP, WIN_IP_MULTICAST_TTL, opt_va, optlen_va) == 0
+                assert port_guest_mem.rd_u32(opt_va)? == 4u32
+
+                // WSAEventSelect + WSAEnumNetworkEvents (automatically enables non-blocking).
+                let ev = st.wsa_create_event()
+                assert st.wsa_event_select(u1, ev, FD_READ) == 0
+                assert st.recv(u1, rx_va, 16, 0) == SOCKET_ERROR
+                assert wsa_get_last_error() == WSAEWOULDBLOCK
+                assert st.sendto(u2, msg_va, 2, 0, a1, 16) == 2
+                let ev_arr = page + 0x520
+                port_guest_mem.wr_u64(ev_arr, ev)?
+                assert st.wsa_wait_for_multiple_events(1u32, ev_arr, .Any, 1000u32, false) == WSA_WAIT_EVENT_0
+                let ne_va = page + 0x540
+                assert st.wsa_enum_network_events(u1, ev, ne_va) == 0
+                assert (port_guest_mem.rd_u32(ne_va)? & FD_READ) != 0u32
+                assert st.wsa_close_event(ev) == 1
+
+                // WSADuplicateSocketA same-process round-trip + cross-process WSAEOPNOTSUPP.
+                let pi_va = page + 0x1000
+                let pid = Ws2Sys.current_pid()
+                assert st.wsa_duplicate_socket_a(u1, pid + 1u32, pi_va) == SOCKET_ERROR
+                assert wsa_get_last_error() == WSAEOPNOTSUPP
+                assert st.wsa_duplicate_socket_w(u1, pid, pi_va) == 0
+                let u1_dup = st.wsa_socket_w(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, pi_va, 0u32, 0u32)
+                assert u1_dup != INVALID_SOCKET && u1_dup != u1
+                assert st.closesocket(u1_dup) == 0
+
+                // WSAEnumProtocolsA/W
+                let blen_va = page + 0x1400
+                port_guest_mem.wr_u32(blen_va, 0u32)?
+                assert st.wsa_enum_protocols_a(0, 0, blen_va) == SOCKET_ERROR
+                assert wsa_get_last_error() == WSAENOBUFS
+                assert port_guest_mem.rd_u32(blen_va)? == (4u64 * WSAPROTOCOL_INFOA_SIZE).to_u32()
+                let pbuf_va = page + 0x2000
+                assert st.wsa_enum_protocols_a(0, pbuf_va, blen_va) == 4
+                let filt_va = page + 0x1420
+                port_guest_mem.wr_u32(filt_va, IPPROTO_TCP.cast_unsigned())?
+                port_guest_mem.wr_u32(filt_va + 4u64, 0u32)?
+                port_guest_mem.wr_u32(blen_va, 4096u32)?
+                assert st.wsa_enum_protocols_w(filt_va, pbuf_va, blen_va) == 2
+
+                // WSAGetQOSByName, WSAAccept/WSAConnect with unsupported args, htonll/ntohll, WSAHton*.
+                assert st.wsa_get_qos_by_name(tcp, page + 0x10, page + 0x20) == 0
+                assert wsa_get_last_error() == WSAEOPNOTSUPP
+                assert st.wsa_connect(tcp, a1, 16, page + 0x10, 0, 0, 0) == SOCKET_ERROR
+                assert wsa_get_last_error() == WSAEOPNOTSUPP
+                assert st.wsa_accept(tcp, 0, 0, 0x1234, 0) == INVALID_SOCKET
+                assert wsa_get_last_error() == WSAEOPNOTSUPP
+                assert htonll(0x0102_0304_0506_0708u64) == 0x0807_0605_0403_0201u64
+                assert ntohll(0x0807_0605_0403_0201u64) == 0x0102_0304_0506_0708u64
+                assert st.wsa_htonl(tcp, 0x0102_0304u32, opt_va) == 0 && port_guest_mem.rd_u32(opt_va)? == 0x0403_0201u32
+                assert st.wsa_htons(tcp, 0x0102u16, opt_va) == 0 && port_guest_mem.rd_u16(opt_va)? == 0x0201u16
+
+                // Legacy #101..#114 and #500.
+                assert st.wsa_async_select(tcp) == SOCKET_ERROR && wsa_get_last_error() == WSAEOPNOTSUPP
+                assert st.wsa_async_get_unsupported() == 0 && wsa_get_last_error() == WSAEOPNOTSUPP
+                assert st.wsa_cancel_async_request(1) == SOCKET_ERROR && wsa_get_last_error() == WSAEINVAL
+                assert st.wsa_set_blocking_hook(0x1234) == 0 && wsa_get_last_error() == WSAEOPNOTSUPP
+                assert st.wsa_unhook_blocking_hook() == SOCKET_ERROR && wsa_get_last_error() == WSAEOPNOTSUPP
+                assert st.wsa_cancel_blocking_call() == SOCKET_ERROR && wsa_get_last_error() == WSAEOPNOTSUPP
+                assert st.wsa_is_blocking() == 0
+                assert dispatch_ws2_by_ordinal(mut st, 500u16, [0]) == .Some(1)
+            }
+        }
+    }
+}
+
+test "address conversion, gethostname, netdb scratch structs, getaddrinfo, and full ordinal catalog" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { Ws2Sys } {
+            provide { EventSignaler.Noop } {
+                let page = port_guest_mem.vm_alloc(0, 32_768, port_guest_mem.PROT_RW, false)?
+                port_guest_mem.zero(page, 32_768)?
+                defer { let _ = try port_guest_mem.vm_free(page, 32_768) }
+
+                let st = Ws2State.new()
+                defer st.destroy()
+                assert st.wsa_startup(WINSOCK_VERSION_2_2, page) == 0
+
+                // inet_addr / inet_ntoa
+                let s_va = page + 0x200
+                write_ascii_z(s_va, "127.0.0.1")
+                assert dispatch_ws2_by_ordinal(mut st, 11u16, [s_va]) == .Some(htonl(0x7F00_0001u32).to_u64())
+                write_ascii_z(s_va, "255.255.255.255")
+                assert inet_addr(s_va) == INADDR_NONE
+                write_ascii_z(s_va, "127.1")
+                assert inet_addr(s_va) == htonl(0x7F00_0001u32)
+                write_ascii_z(s_va, "999.0.0.1")
+                assert inet_addr(s_va) == INADDR_NONE
+                let .Some(ntoa_ptr) = dispatch_ws2_by_ordinal(mut st, 12u16, [htonl(0x7F00_0001u32).to_u64()]) else { assert false; return }
+                assert ntoa_ptr != 0
+                assert win32_rt_base.read_cstr_u8(ntoa_ptr, 32)? == "127.0.0.1"
+
+                // inet_pton / InetPtonW / inet_ntop / InetNtopW
+                let bin_va = page + 0x240
+                let out_va = page + 0x280
+                write_ascii_z(s_va, "10.20.30.40")
+                assert inet_pton(AF_INET.to_i32(), s_va, bin_va) == 1
+                assert inet_ntop(AF_INET.to_i32(), bin_va, out_va, 32u64) == out_va
+                assert win32_rt_base.read_cstr_u8(out_va, 32)? == "10.20.30.40"
+                assert inet_ntop(AF_INET.to_i32(), bin_va, out_va, 4u64) == 0 && wsa_get_last_error() == WSAEINVAL
+                write_utf16_z(s_va, "::1")
+                assert inet_pton_w(AF_INET6.to_i32(), s_va, bin_va) == 1
+                assert inet_ntop_w(AF_INET6.to_i32(), bin_va, out_va, 32u64) == out_va
+                assert win32_rt_base.read_wstr_u16(out_va, 32)? == "::1"
+
+                // WSAAddressToStringA/W & WSAStringToAddressA/W
+                let sa_va = page + 0x300
+                let slen_va = page + 0x340
+                write_ascii_z(s_va, "127.0.0.1:8080")
+                port_guest_mem.wr_u32(slen_va, 16u32)?
+                assert st.wsa_string_to_address_a(s_va, AF_INET.to_i32(), 0, sa_va, slen_va) == 0
+                assert port_guest_mem.rd_u16(sa_va + 2u64)? == htons(8080u16)
+                port_guest_mem.wr_u32(slen_va, 64u32)?
+                assert st.wsa_address_to_string_a(sa_va, 16u32, 0, out_va, slen_va) == 0
+                assert win32_rt_base.read_cstr_u8(out_va, 64)? == "127.0.0.1:8080"
+
+                write_utf16_z(s_va, "[::1%3]:443")
+                port_guest_mem.wr_u32(slen_va, 28u32)?
+                assert st.wsa_string_to_address_w(s_va, AF_INET6.to_i32(), 0, sa_va, slen_va) == 0
+                assert port_guest_mem.rd_u32(sa_va + 24u64)? == 3u32
+                port_guest_mem.wr_u32(slen_va, 64u32)?
+                assert st.wsa_address_to_string_w(sa_va, 28u32, 0, out_va, slen_va) == 0
+                assert win32_rt_base.read_wstr_u16(out_va, 64)? == "[::1%3]:443"
+
+                // #57 gethostname & GetHostNameW
+                assert dispatch_ws2_by_ordinal(mut st, 57u16, [out_va, 256]) == .Some(0)
+                let hn = win32_rt_base.read_cstr_u8(out_va, 256)?
+                assert !hn.is_empty()
+                assert st.gethostname(out_va, 1) == SOCKET_ERROR && wsa_get_last_error() == WSAEFAULT
+                assert st.get_host_name_w(out_va, 256) == 0
+                assert win32_rt_base.read_wstr_u16(out_va, 256)? == hn
+
+                // #52 gethostbyname, #51 gethostbyaddr, #53/#54 getproto*, #55/#56 getserv*
+                write_ascii_z(s_va, "127.0.0.1")
+                let he = st.gethostbyname(s_va)
+                assert he != 0 && port_guest_mem.rd_u16(he + 16u64)? == AF_INET && port_guest_mem.rd_u16(he + 18u64)? == 4u16
+                let alist = port_guest_mem.rd_u64(he + 24u64)?
+                let first_ip = port_guest_mem.rd_u64(alist)?
+                assert port_guest_mem.rd_u32(first_ip)? == htonl(0x7F00_0001u32)
+                let he_rev = st.gethostbyaddr(first_ip, 4, AF_INET.to_i32())
+                assert he_rev != 0 && port_guest_mem.rd_u64(he_rev)? != 0
+
+                write_ascii_z(s_va, "tcp")
+                let pe = st.getprotobyname(s_va)
+                assert pe != 0 && port_guest_mem.rd_u16(pe + 16u64)? == 6u16
+                let pe2 = st.getprotobynumber(17)
+                assert pe2 != 0 && port_guest_mem.rd_u16(pe2 + 16u64)? == 17u16
+
+                let svc_va = page + 0x380
+                write_ascii_z(svc_va, "http")
+                let se = st.getservbyname(svc_va, s_va)
+                assert se != 0
+                assert win32_rt_base.read_cstr_u8(port_guest_mem.rd_u64(se + 16u64)?, 16)? == "tcp"
+                assert port_guest_mem.rd_u16(se + 24u64)? == htons(80u16)
+                let se2 = st.getservbyport(htons(80u16).to_i32(), s_va)
+                assert se2 != 0 && port_guest_mem.rd_u16(se2 + 24u64)? == htons(80u16)
+
+                // getaddrinfo / freeaddrinfo / GetAddrInfoW / FreeAddrInfoW / getnameinfo / GetNameInfoW
+                let node_va = page + 0x400
+                let port_va = page + 0x480
+                let res_va = page + 0x4C0
+                write_ascii_z(node_va, "127.0.0.1")
+                write_ascii_z(port_va, "8080")
+                assert st.getaddrinfo(node_va, port_va, 0, res_va) == 0
+                let ai = port_guest_mem.rd_u64(res_va)?
+                assert ai != 0
+                assert port_guest_mem.rd_u32(ai + 4u64)? == AF_INET.to_u32()
+                let ai_sa = port_guest_mem.rd_u64(ai + 32u64)?
+                assert port_guest_mem.rd_u16(ai_sa + 2u64)? == htons(8080u16)
+                assert st.getnameinfo(ai_sa, 16u32, out_va, 64u32, out_va + 64u64, 32u32, WIN_NI_NUMERICHOST | WIN_NI_NUMERICSERV) == 0
+                assert win32_rt_base.read_cstr_u8(out_va, 64)? == "127.0.0.1"
+                assert win32_rt_base.read_cstr_u8(out_va + 64u64, 32)? == "8080"
+                assert st.get_name_info_w(ai_sa, 16u32, out_va, 64u32, out_va + 128u64, 32u32, WIN_NI_NUMERICHOST | WIN_NI_NUMERICSERV) == 0
+                assert win32_rt_base.read_wstr_u16(out_va, 64)? == "127.0.0.1"
+                assert win32_rt_base.read_wstr_u16(out_va + 128u64, 32)? == "8080"
+                st.freeaddrinfo(ai)
+                st.freeaddrinfo(ai) // double-free is a safe no-op
+
+                write_utf16_z(node_va, "::1")
+                write_utf16_z(port_va, "443")
+                assert st.get_addr_info_w(node_va, port_va, 0, res_va) == 0
+                let aiw = port_guest_mem.rd_u64(res_va)?
+                assert aiw != 0 && port_guest_mem.rd_u32(aiw + 4u64)? == AF_INET6.to_u32()
+                st.free_addr_info_w(aiw)
+
+                // Verify full catalog (100 slots, 95 direct, 49 ordinals, zero duplicates).
+                let all = all_exports()
+                assert all.len() == ALL_SLOT_COUNT
+                let direct_n: u64 = 0
+                let names: Set<str> = Set.new()
+                for e in all {
+                    assert names.insert(e.name.clone())
+                    if !e.is_extension_only { direct_n += 1 }
+                }
+                assert direct_n == ALL_DIRECT_EXPORT_COUNT
+                let ords = export_ordinals()
+                assert ords.len() == STANDARD_ORDINAL_COUNT
+                let ord_set: Set<u16> = Set.new()
+                for o in ords {
+                    assert ord_set.insert(o.ordinal)
+                    assert lookup_ordinal(o.ordinal) == .Some(o.id)
+                }
+                for o in 1u16..=23u16 { assert lookup_ordinal(o).is_some() }
+                for o in 51u16..=57u16 { assert lookup_ordinal(o).is_some() }
+                for o in 101u16..=116u16 { assert lookup_ordinal(o).is_some() }
+                assert lookup_ordinal_name(151u16) == .Some("__WSAFDIsSet")
+                assert lookup_ordinal_name(500u16) == .Some("WEP")
+                assert lookup_ordinal_name(1142u16) == .Some("getsockopt")
+
+                let reg = win32_abi_core.DllRegistry.new()
+                let th = register_all_exports_at(mut reg, 0xFFFF_5705_0000_0000u64, 16u64)
+                assert th.wsa_recv_msg == 0xFFFF_5705_0000_0000u64 + 17u64 * 16u64
+                assert reg.resolve_name("ws2_32.dll", "accept")? is .FnPtr(_)
+                assert reg.resolve_ordinal("ws2_32.dll", 1u16)? == reg.resolve_name("ws2_32.dll", "accept")?
+                assert reg.resolve_ordinal("ws2_32.dll", 151u16)? == reg.resolve_name("ws2_32.dll", "__WSAFDIsSet")?
+                assert reg.resolve_ordinal("ws2_32.dll", 1142u16)? == reg.resolve_name("ws2_32.dll", "getsockopt")?
+                assert reg.resolve_name("ws2_32.dll", "GetAddrInfoW")? is .FnPtr(_)
+                assert reg.resolve_name("ws2_32.dll", "WSAPoll")? is .FnPtr(_)
+                assert reg.resolve_name("ws2_32.dll", "htonll")? is .FnPtr(_)
+            }
+        }
+    }
+}

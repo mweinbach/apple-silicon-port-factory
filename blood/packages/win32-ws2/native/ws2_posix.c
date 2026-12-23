@@ -168,8 +168,10 @@ int32_t aspf_ws2_errno_is_canceled(int32_t err) {
 
 #ifdef __APPLE__
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -177,6 +179,8 @@ int32_t aspf_ws2_errno_is_canceled(int32_t err) {
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -228,8 +232,13 @@ typedef struct {
 
 typedef struct {
     pthread_mutex_t mu;
-    uint32_t refs;   /* protected by g_tbl_mu */
-    uint8_t closed;  /* protected by mu */
+    uint32_t refs;          /* protected by g_tbl_mu */
+    uint8_t closed;         /* protected by mu */
+    uint8_t nonblocking;    /* protected by mu */
+    uint8_t listening;      /* protected by mu */
+    uint8_t connecting;     /* protected by mu */
+    int32_t rcv_timeout_ms; /* protected by mu; 0 = infinite */
+    int32_t snd_timeout_ms; /* protected by mu; 0 = infinite */
     int fd;
     int wake_r;
     int wake_w;
@@ -273,6 +282,7 @@ typedef struct {
  * is never held while locking `sock->mu`, `op->mu`, blocking, or calling I/O.
  */
 static pthread_mutex_t g_tbl_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_netdb_mu = PTHREAD_MUTEX_INITIALIZER;
 static ws2_tbl_t g_sock_tbl = { NULL, 0u, WS2_FREE_END, 0ULL };
 static ws2_tbl_t g_op_tbl   = { NULL, 0u, WS2_FREE_END, WS2_TAG_OP };
 
@@ -504,32 +514,52 @@ static int ws2_translate_opt(int32_t level, int32_t opt, int is_set, int *out_lv
     if (level == ASPF_WS2_LVL_SOCKET) {
         *out_lvl = SOL_SOCKET;
         switch (opt) {
-            case ASPF_WS2_SO_KEEPALIVE: *out_opt = SO_KEEPALIVE; return 1;
-            case ASPF_WS2_SO_REUSEADDR: *out_opt = SO_REUSEADDR; return 1;
-            case ASPF_WS2_SO_RCVBUF:    *out_opt = SO_RCVBUF; return 1;
-            case ASPF_WS2_SO_SNDBUF:    *out_opt = SO_SNDBUF; return 1;
-            case ASPF_WS2_SO_BROADCAST: *out_opt = SO_BROADCAST; return 1;
-            case ASPF_WS2_SO_ERROR:     if (is_set) { return 0; } *out_opt = SO_ERROR; return 1;
-            case ASPF_WS2_SO_TYPE:      if (is_set) { return 0; } *out_opt = SO_TYPE; return 1;
+            case ASPF_WS2_SO_DEBUG:      *out_opt = SO_DEBUG; return 1;
+            case ASPF_WS2_SO_ACCEPTCONN: if (is_set) { return 0; } *out_opt = SO_ACCEPTCONN; return 1;
+            case ASPF_WS2_SO_KEEPALIVE:  *out_opt = SO_KEEPALIVE; return 1;
+            case ASPF_WS2_SO_REUSEADDR:  *out_opt = SO_REUSEADDR; return 1;
+            case ASPF_WS2_SO_DONTROUTE:  *out_opt = SO_DONTROUTE; return 1;
+            case ASPF_WS2_SO_RCVBUF:     *out_opt = SO_RCVBUF; return 1;
+            case ASPF_WS2_SO_SNDBUF:     *out_opt = SO_SNDBUF; return 1;
+            case ASPF_WS2_SO_BROADCAST:  *out_opt = SO_BROADCAST; return 1;
+            case ASPF_WS2_SO_OOBINLINE:  *out_opt = SO_OOBINLINE; return 1;
+            case ASPF_WS2_SO_ERROR:      if (is_set) { return 0; } *out_opt = SO_ERROR; return 1;
+            case ASPF_WS2_SO_TYPE:       if (is_set) { return 0; } *out_opt = SO_TYPE; return 1;
             default: return 0;
         }
     }
     if (level == ASPF_WS2_LVL_IP) {
         *out_lvl = IPPROTO_IP;
-        if (opt == ASPF_WS2_IP_PKTINFO) { *out_opt = IP_PKTINFO; return 1; }
-        if (opt == ASPF_WS2_IP_TTL)     { *out_opt = IP_TTL; return 1; }
+        if (opt == ASPF_WS2_IP_TOS)             { *out_opt = IP_TOS; return 1; }
+        if (opt == ASPF_WS2_IP_PKTINFO)         { *out_opt = IP_PKTINFO; return 1; }
+        if (opt == ASPF_WS2_IP_TTL)             { *out_opt = IP_TTL; return 1; }
+        if (opt == ASPF_WS2_IP_MULTICAST_IF)    { *out_opt = IP_MULTICAST_IF; return 1; }
+        if (opt == ASPF_WS2_IP_ADD_MEMBERSHIP)  { if (!is_set) { return 0; } *out_opt = IP_ADD_MEMBERSHIP; return 1; }
+        if (opt == ASPF_WS2_IP_DROP_MEMBERSHIP) { if (!is_set) { return 0; } *out_opt = IP_DROP_MEMBERSHIP; return 1; }
+#ifdef IP_DONTFRAG
+        if (opt == ASPF_WS2_IP_DONTFRAGMENT)    { *out_opt = IP_DONTFRAG; return 1; }
+#endif
         return 0;
     }
     if (level == ASPF_WS2_LVL_IPV6) {
         *out_lvl = IPPROTO_IPV6;
-        if (opt == ASPF_WS2_IPV6_V6ONLY)  { *out_opt = IPV6_V6ONLY; return 1; }
-        if (opt == ASPF_WS2_IPV6_PKTINFO) { *out_opt = IPV6_RECVPKTINFO; return 1; }
+        if (opt == ASPF_WS2_IPV6_UNICAST_HOPS)    { *out_opt = IPV6_UNICAST_HOPS; return 1; }
+        if (opt == ASPF_WS2_IPV6_MULTICAST_IF)    { *out_opt = IPV6_MULTICAST_IF; return 1; }
+        if (opt == ASPF_WS2_IPV6_MULTICAST_HOPS)  { *out_opt = IPV6_MULTICAST_HOPS; return 1; }
+        if (opt == ASPF_WS2_IPV6_MULTICAST_LOOP)  { *out_opt = IPV6_MULTICAST_LOOP; return 1; }
+        if (opt == ASPF_WS2_IPV6_ADD_MEMBERSHIP)  { if (!is_set) { return 0; } *out_opt = IPV6_JOIN_GROUP; return 1; }
+        if (opt == ASPF_WS2_IPV6_DROP_MEMBERSHIP) { if (!is_set) { return 0; } *out_opt = IPV6_LEAVE_GROUP; return 1; }
+        if (opt == ASPF_WS2_IPV6_V6ONLY)          { *out_opt = IPV6_V6ONLY; return 1; }
+        if (opt == ASPF_WS2_IPV6_PKTINFO)         { *out_opt = IPV6_RECVPKTINFO; return 1; }
         return 0;
     }
     if (level == ASPF_WS2_LVL_TCP) {
         *out_lvl = IPPROTO_TCP;
         if (opt == ASPF_WS2_TCP_NODELAY)   { *out_opt = TCP_NODELAY; return 1; }
         if (opt == ASPF_WS2_TCP_KEEPALIVE) { *out_opt = TCP_KEEPALIVE; return 1; }
+#ifdef TCP_KEEPCNT
+        if (opt == ASPF_WS2_TCP_KEEPCNT)   { *out_opt = TCP_KEEPCNT; return 1; }
+#endif
         if (opt == ASPF_WS2_TCP_KEEPINTVL) { *out_opt = TCP_KEEPINTVL; return 1; }
     }
     return 0;
@@ -746,6 +776,98 @@ static int32_t ws2_recv_once(
     return 0;
 }
 
+static uint64_t ws2_sock_register_fd(int fd, int host_type, uint8_t nonblocking, int32_t *out_errno) {
+    int one = 1;
+    if (ws2_fd_setup(fd) != 0 || setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+        (void)close(fd);
+        return 0u;
+    }
+    ws2_sock_t *sock = (ws2_sock_t *)calloc(1u, sizeof(*sock));
+    if (sock == NULL) {
+        (void)close(fd);
+        ws2_set_err(out_errno, ENOMEM);
+        return 0u;
+    }
+    sock->fd = fd;
+    sock->wake_r = -1;
+    sock->wake_w = -1;
+    sock->socktype = host_type;
+    sock->nonblocking = nonblocking;
+    sock->refs = 1u;
+    if (pthread_mutex_init(&sock->mu, NULL) != 0) {
+        (void)close(fd);
+        free(sock);
+        ws2_set_err(out_errno, ENOMEM);
+        return 0u;
+    }
+    if (ws2_make_pipe(&sock->wake_r, &sock->wake_w) != 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+        ws2_sock_unref(sock);
+        return 0u;
+    }
+    pthread_mutex_lock(&g_tbl_mu);
+    uint64_t handle = ws2_tbl_insert_locked(&g_sock_tbl, sock);
+    pthread_mutex_unlock(&g_tbl_mu);
+    if (handle == 0u) {
+        ws2_sock_unref(sock);
+        ws2_set_err(out_errno, ENOMEM);
+        return 0u;
+    }
+    return handle;
+}
+
+static uint64_t ws2_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0u;
+    }
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Returns 1 if sock->fd became ready, 0 on timeout (ETIMEDOUT), -1 on close/error. */
+static int ws2_poll_wait(ws2_sock_t *sock, short events, int32_t timeout_ms, int32_t *out_errno) {
+    uint64_t deadline = (timeout_ms > 0) ? (ws2_now_ms() + (uint64_t)timeout_ms) : 0u;
+    for (;;) {
+        if (ws2_sock_is_closed(sock)) {
+            *out_errno = ECANCELED;
+            return -1;
+        }
+        int rem = -1;
+        if (timeout_ms == 0) {
+            rem = 0;
+        } else if (timeout_ms > 0) {
+            uint64_t now = ws2_now_ms();
+            if (now >= deadline) {
+                *out_errno = ETIMEDOUT;
+                return 0;
+            }
+            uint64_t diff = deadline - now;
+            rem = (diff > (uint64_t)INT_MAX) ? INT_MAX : (int)diff;
+        }
+        struct pollfd pfds[2];
+        pfds[0].fd = sock->fd;     pfds[0].events = events; pfds[0].revents = 0;
+        pfds[1].fd = sock->wake_r; pfds[1].events = POLLIN; pfds[1].revents = 0;
+        int pr = poll(pfds, 2u, rem);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            *out_errno = (int32_t)errno;
+            return -1;
+        }
+        if (pr == 0) {
+            *out_errno = ETIMEDOUT;
+            return 0;
+        }
+        if (pfds[1].revents != 0) {
+            *out_errno = ECANCELED;
+            return -1;
+        }
+        return 1;
+    }
+}
+
 uint64_t aspf_ws2_socket(int32_t af, int32_t type, int32_t proto, int32_t *out_errno) {
     ws2_set_err(out_errno, 0);
     int host_af = 0;
@@ -783,43 +905,7 @@ uint64_t aspf_ws2_socket(int32_t af, int32_t type, int32_t proto, int32_t *out_e
         ws2_set_err(out_errno, (int32_t)errno);
         return 0u;
     }
-    int one = 1;
-    if (ws2_fd_setup(fd) != 0 || setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
-        ws2_set_err(out_errno, (int32_t)errno);
-        (void)close(fd);
-        return 0u;
-    }
-    ws2_sock_t *sock = (ws2_sock_t *)calloc(1u, sizeof(*sock));
-    if (sock == NULL) {
-        (void)close(fd);
-        ws2_set_err(out_errno, ENOMEM);
-        return 0u;
-    }
-    sock->fd = fd;
-    sock->wake_r = -1;
-    sock->wake_w = -1;
-    sock->socktype = host_type;
-    sock->refs = 1u;
-    if (pthread_mutex_init(&sock->mu, NULL) != 0) {
-        (void)close(fd);
-        free(sock);
-        ws2_set_err(out_errno, ENOMEM);
-        return 0u;
-    }
-    if (ws2_make_pipe(&sock->wake_r, &sock->wake_w) != 0) {
-        ws2_set_err(out_errno, (int32_t)errno);
-        ws2_sock_unref(sock);
-        return 0u;
-    }
-    pthread_mutex_lock(&g_tbl_mu);
-    uint64_t handle = ws2_tbl_insert_locked(&g_sock_tbl, sock);
-    pthread_mutex_unlock(&g_tbl_mu);
-    if (handle == 0u) {
-        ws2_sock_unref(sock);
-        ws2_set_err(out_errno, ENOMEM);
-        return 0u;
-    }
-    return handle;
+    return ws2_sock_register_fd(fd, host_type, 0u, out_errno);
 }
 
 int32_t aspf_ws2_close(uint64_t sock_handle, int32_t *out_errno) {
@@ -900,9 +986,15 @@ int32_t aspf_ws2_getsockopt(
         ws2_set_err(out_errno, EFAULT);
         return -1;
     }
+    uint32_t cap = *inout_len;
+    int is_special = (level == ASPF_WS2_LVL_SOCKET
+            && (opt == ASPF_WS2_SO_LINGER || opt == ASPF_WS2_SO_DONTLINGER
+                || opt == ASPF_WS2_SO_SNDTIMEO || opt == ASPF_WS2_SO_RCVTIMEO))
+        || (level == ASPF_WS2_LVL_IP
+            && (opt == ASPF_WS2_IP_MULTICAST_TTL || opt == ASPF_WS2_IP_MULTICAST_LOOP));
     int hlvl = 0;
     int hopt = 0;
-    if (!ws2_translate_opt(level, opt, 0, &hlvl, &hopt)) {
+    if (!is_special && !ws2_translate_opt(level, opt, 0, &hlvl, &hopt)) {
         ws2_set_err(out_errno, ENOPROTOOPT);
         return -1;
     }
@@ -911,11 +1003,63 @@ int32_t aspf_ws2_getsockopt(
         ws2_set_err(out_errno, ENOTSOCK);
         return -1;
     }
+    int32_t ret = -1;
+    if (is_special) {
+        if (cap < 4u || out_val == NULL) {
+            ws2_set_err(out_errno, EFAULT);
+        } else if (level == ASPF_WS2_LVL_SOCKET && opt == ASPF_WS2_SO_LINGER) {
+            struct linger lg;
+            memset(&lg, 0, sizeof(lg));
+            socklen_t sl = (socklen_t)sizeof(lg);
+            if (getsockopt(sock->fd, SOL_SOCKET, SO_LINGER, &lg, &sl) != 0) {
+                ws2_set_err(out_errno, (int32_t)errno);
+            } else {
+                uint16_t onoff = (lg.l_onoff != 0) ? 1u : 0u;
+                uint16_t secs = (lg.l_linger > 0 && lg.l_linger <= 65535) ? (uint16_t)lg.l_linger : 0u;
+                memcpy(out_val, &onoff, 2u);
+                memcpy(out_val + 2u, &secs, 2u);
+                *inout_len = 4u;
+                ret = 0;
+            }
+        } else if (level == ASPF_WS2_LVL_SOCKET && opt == ASPF_WS2_SO_DONTLINGER) {
+            struct linger lg;
+            memset(&lg, 0, sizeof(lg));
+            socklen_t sl = (socklen_t)sizeof(lg);
+            if (getsockopt(sock->fd, SOL_SOCKET, SO_LINGER, &lg, &sl) != 0) {
+                ws2_set_err(out_errno, (int32_t)errno);
+            } else {
+                uint32_t v = (lg.l_onoff == 0) ? 1u : 0u;
+                memcpy(out_val, &v, 4u);
+                *inout_len = 4u;
+                ret = 0;
+            }
+        } else if (level == ASPF_WS2_LVL_SOCKET
+            && (opt == ASPF_WS2_SO_SNDTIMEO || opt == ASPF_WS2_SO_RCVTIMEO)) {
+            pthread_mutex_lock(&sock->mu);
+            uint32_t ms = (uint32_t)((opt == ASPF_WS2_SO_SNDTIMEO) ? sock->snd_timeout_ms : sock->rcv_timeout_ms);
+            pthread_mutex_unlock(&sock->mu);
+            memcpy(out_val, &ms, 4u);
+            *inout_len = 4u;
+            ret = 0;
+        } else {
+            unsigned char uc = 0u;
+            socklen_t sl = (socklen_t)sizeof(uc);
+            int mopt = (opt == ASPF_WS2_IP_MULTICAST_TTL) ? IP_MULTICAST_TTL : IP_MULTICAST_LOOP;
+            if (getsockopt(sock->fd, IPPROTO_IP, mopt, &uc, &sl) != 0) {
+                ws2_set_err(out_errno, (int32_t)errno);
+            } else {
+                uint32_t v = (uint32_t)uc;
+                memcpy(out_val, &v, 4u);
+                *inout_len = 4u;
+                ret = 0;
+            }
+        }
+        ws2_sock_unref(sock);
+        return ret;
+    }
     int64_t aligned_buf[8];
     memset(aligned_buf, 0, sizeof(aligned_buf));
-    uint32_t cap = *inout_len;
     socklen_t sl = (cap > sizeof(aligned_buf)) ? (socklen_t)sizeof(aligned_buf) : (socklen_t)cap;
-    int32_t ret = -1;
     if (getsockopt(sock->fd, hlvl, hopt, aligned_buf, &sl) != 0) {
         ws2_set_err(out_errno, (int32_t)errno);
     } else {
@@ -924,6 +1068,9 @@ int32_t aspf_ws2_getsockopt(
             memcpy(&so_err, aligned_buf, sizeof(so_err));
             uint32_t wsa_err = aspf_ws2_errno_to_wsa((int32_t)so_err);
             memcpy(aligned_buf, &wsa_err, sizeof(wsa_err));
+            pthread_mutex_lock(&sock->mu);
+            sock->connecting = 0u;
+            pthread_mutex_unlock(&sock->mu);
         }
         uint32_t copy_n = ((uint32_t)sl < cap) ? (uint32_t)sl : cap;
         if (copy_n > 0u && out_val != NULL) {
@@ -941,9 +1088,14 @@ int32_t aspf_ws2_setsockopt(
     const uint8_t *val, uint32_t val_len, int32_t *out_errno
 ) {
     ws2_set_err(out_errno, 0);
+    int is_special = (level == ASPF_WS2_LVL_SOCKET
+            && (opt == ASPF_WS2_SO_LINGER || opt == ASPF_WS2_SO_DONTLINGER
+                || opt == ASPF_WS2_SO_SNDTIMEO || opt == ASPF_WS2_SO_RCVTIMEO))
+        || (level == ASPF_WS2_LVL_IP
+            && (opt == ASPF_WS2_IP_MULTICAST_TTL || opt == ASPF_WS2_IP_MULTICAST_LOOP));
     int hlvl = 0;
     int hopt = 0;
-    if (!ws2_translate_opt(level, opt, 1, &hlvl, &hopt)) {
+    if (!is_special && !ws2_translate_opt(level, opt, 1, &hlvl, &hopt)) {
         ws2_set_err(out_errno, ENOPROTOOPT);
         return -1;
     }
@@ -951,19 +1103,78 @@ int32_t aspf_ws2_setsockopt(
         ws2_set_err(out_errno, EFAULT);
         return -1;
     }
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return -1;
+    }
+    if (is_special) {
+        int32_t sret = -1;
+        if (val_len < 4u) {
+            ws2_set_err(out_errno, EFAULT);
+        } else if (level == ASPF_WS2_LVL_SOCKET && opt == ASPF_WS2_SO_LINGER) {
+            uint16_t onoff = 0u, secs = 0u;
+            memcpy(&onoff, val, 2u);
+            memcpy(&secs, val + 2u, 2u);
+            struct linger lg;
+            lg.l_onoff = (onoff != 0u) ? 1 : 0;
+            lg.l_linger = (int)secs;
+            if (setsockopt(sock->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) != 0) {
+                ws2_set_err(out_errno, (int32_t)errno);
+            } else {
+                sret = 0;
+            }
+        } else if (level == ASPF_WS2_LVL_SOCKET && opt == ASPF_WS2_SO_DONTLINGER) {
+            uint32_t v = 0u;
+            memcpy(&v, val, 4u);
+            struct linger lg;
+            lg.l_onoff = (v == 0u) ? 1 : 0;
+            lg.l_linger = 0;
+            if (setsockopt(sock->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) != 0) {
+                ws2_set_err(out_errno, (int32_t)errno);
+            } else {
+                sret = 0;
+            }
+        } else if (level == ASPF_WS2_LVL_SOCKET
+            && (opt == ASPF_WS2_SO_SNDTIMEO || opt == ASPF_WS2_SO_RCVTIMEO)) {
+            uint32_t ms = 0u;
+            memcpy(&ms, val, 4u);
+            int32_t clamped = (ms > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)ms;
+            pthread_mutex_lock(&sock->mu);
+            if (opt == ASPF_WS2_SO_SNDTIMEO) {
+                sock->snd_timeout_ms = clamped;
+            } else {
+                sock->rcv_timeout_ms = clamped;
+            }
+            pthread_mutex_unlock(&sock->mu);
+            sret = 0;
+        } else {
+            uint32_t v = 0u;
+            memcpy(&v, val, 4u);
+            int mopt = (opt == ASPF_WS2_IP_MULTICAST_TTL) ? IP_MULTICAST_TTL : IP_MULTICAST_LOOP;
+            if (opt == ASPF_WS2_IP_MULTICAST_TTL && v > 255u) {
+                ws2_set_err(out_errno, EINVAL);
+            } else {
+                unsigned char uc = (opt == ASPF_WS2_IP_MULTICAST_LOOP) ? (v != 0u ? 1u : 0u) : (unsigned char)v;
+                if (setsockopt(sock->fd, IPPROTO_IP, mopt, &uc, sizeof(uc)) != 0) {
+                    ws2_set_err(out_errno, (int32_t)errno);
+                } else {
+                    sret = 0;
+                }
+            }
+        }
+        ws2_sock_unref(sock);
+        return sret;
+    }
     int64_t aligned_buf[8];
     if (val_len > sizeof(aligned_buf)) {
+        ws2_sock_unref(sock);
         ws2_set_err(out_errno, EINVAL);
         return -1;
     }
     memset(aligned_buf, 0, sizeof(aligned_buf));
     if (val_len > 0u) {
         memcpy(aligned_buf, val, val_len);
-    }
-    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
-    if (sock == NULL) {
-        ws2_set_err(out_errno, ENOTSOCK);
-        return -1;
     }
     int32_t ret = 0;
     if (setsockopt(sock->fd, hlvl, hopt, aligned_buf, (socklen_t)val_len) != 0) {
@@ -1091,6 +1302,11 @@ int32_t aspf_ws2_sendmsg(
 
     int32_t ret = -1;
     int hflags = ws2_in_flags(flags);
+    pthread_mutex_lock(&sock->mu);
+    int32_t snd_to = sock->snd_timeout_ms;
+    pthread_mutex_unlock(&sock->mu);
+    int32_t wait_to = (snd_to > 0) ? snd_to : -1;
+    uint64_t deadline = (wait_to > 0) ? (ws2_now_ms() + (uint64_t)wait_to) : 0u;
     for (;;) {
         ssize_t sent = sendmsg(sock->fd, &mh, hflags);
         if (sent >= 0) {
@@ -1106,20 +1322,19 @@ int32_t aspf_ws2_sendmsg(
             ws2_set_err(out_errno, (int32_t)saved);
             break;
         }
-        if (ws2_sock_is_closed(sock)) {
-            ws2_set_err(out_errno, ECANCELED);
-            break;
+        int32_t rem = -1;
+        if (wait_to > 0) {
+            uint64_t now = ws2_now_ms();
+            if (now >= deadline) {
+                ws2_set_err(out_errno, ETIMEDOUT);
+                break;
+            }
+            uint64_t diff = deadline - now;
+            rem = (diff > (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)diff;
         }
-        struct pollfd pfds[2];
-        pfds[0].fd = sock->fd;     pfds[0].events = POLLOUT; pfds[0].revents = 0;
-        pfds[1].fd = sock->wake_r; pfds[1].events = POLLIN;  pfds[1].revents = 0;
-        int pr = poll(pfds, 2u, -1);
-        if (pr < 0 && errno != EINTR) {
-            ws2_set_err(out_errno, (int32_t)errno);
-            break;
-        }
-        if (pr > 0 && pfds[1].revents != 0) {
-            ws2_set_err(out_errno, ECANCELED);
+        int32_t perr = 0;
+        if (ws2_poll_wait(sock, POLLOUT, rem, &perr) != 1) {
+            ws2_set_err(out_errno, perr);
             break;
         }
     }
@@ -1142,12 +1357,34 @@ int32_t aspf_ws2_recvmsg(
     if (sock == NULL) {
         rerr = ENOTSOCK;
     } else {
+        pthread_mutex_lock(&sock->mu);
+        int32_t rcv_to = sock->rcv_timeout_ms;
+        pthread_mutex_unlock(&sock->mu);
+        int32_t wait_to = (rcv_to > 0) ? rcv_to : -1;
+        uint64_t deadline = (wait_to > 0) ? (ws2_now_ms() + (uint64_t)wait_to) : 0u;
+        int waitall = (blocking != 0 && sock->socktype == SOCK_STREAM
+            && (flags & ASPF_WS2_FLAG_WAITALL) != 0u
+            && (flags & ASPF_WS2_FLAG_PEEK) == 0u
+            && want_ctrl == 0 && name_cap == 0u && data_cap > 0u);
+        uint32_t total = 0u;
         for (;;) {
+            uint32_t chunk = 0u;
+            uint8_t *dst = (waitall && out_data != NULL) ? (out_data + total) : out_data;
+            uint32_t cap = waitall ? (data_cap - total) : data_cap;
             if (ws2_recv_once(
-                sock, out_data, data_cap, &dlen, out_name, name_cap, &nlen,
+                sock, dst, cap, &chunk, out_name, name_cap, &nlen,
                 out_ctrl, ctrl_cap, &clen, flags, want_ctrl, &ofl, &rerr
             ) == 0) {
-                break;
+                if (!waitall) {
+                    dlen = chunk;
+                    break;
+                }
+                total += chunk;
+                if (chunk == 0u || total >= data_cap) {
+                    dlen = total;
+                    break;
+                }
+                continue;
             }
             if (rerr == EINTR) {
                 continue;
@@ -1155,20 +1392,19 @@ int32_t aspf_ws2_recvmsg(
             if (blocking == 0 || !aspf_ws2_errno_is_wouldblock(rerr)) {
                 break;
             }
-            if (ws2_sock_is_closed(sock)) {
-                rerr = ECANCELED;
-                break;
+            int32_t rem = -1;
+            if (wait_to > 0) {
+                uint64_t now = ws2_now_ms();
+                if (now >= deadline) {
+                    rerr = ETIMEDOUT;
+                    break;
+                }
+                uint64_t diff = deadline - now;
+                rem = (diff > (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)diff;
             }
-            struct pollfd pfds[2];
-            pfds[0].fd = sock->fd;     pfds[0].events = POLLIN; pfds[0].revents = 0;
-            pfds[1].fd = sock->wake_r; pfds[1].events = POLLIN; pfds[1].revents = 0;
-            int pr = poll(pfds, 2u, -1);
-            if (pr < 0 && errno != EINTR) {
-                rerr = (int32_t)errno;
-                break;
-            }
-            if (pr > 0 && pfds[1].revents != 0) {
-                rerr = ECANCELED;
+            int32_t perr = 0;
+            if (ws2_poll_wait(sock, POLLIN, rem, &perr) != 1) {
+                rerr = perr;
                 break;
             }
         }
@@ -1404,6 +1640,926 @@ int32_t aspf_ws2_async_cancel_and_free(uint64_t op_handle, int32_t suppress_sign
     return 1;
 }
 
+int32_t aspf_ws2_listen(uint64_t sock_handle, int32_t backlog, int32_t *out_errno) {
+    ws2_set_err(out_errno, 0);
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return -1;
+    }
+    int bl = (int)backlog;
+    if (bl < 0) {
+        int hint = (backlog == INT32_MIN) ? SOMAXCONN : (int)(-backlog);
+        bl = (hint > SOMAXCONN) ? SOMAXCONN : hint;
+    } else if (bl > 4096) {
+        bl = SOMAXCONN;
+    }
+    int32_t ret = -1;
+    if (listen(sock->fd, bl) != 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+    } else {
+        pthread_mutex_lock(&sock->mu);
+        sock->listening = 1u;
+        pthread_mutex_unlock(&sock->mu);
+        ret = 0;
+    }
+    ws2_sock_unref(sock);
+    return ret;
+}
+
+uint64_t aspf_ws2_accept(
+    uint64_t sock_handle, uint8_t *out_addr, uint32_t *inout_len, int32_t blocking, int32_t *out_errno
+) {
+    ws2_set_err(out_errno, 0);
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return 0u;
+    }
+    pthread_mutex_lock(&sock->mu);
+    uint8_t inherit_nb = sock->nonblocking;
+    int32_t rcv_to = sock->rcv_timeout_ms;
+    pthread_mutex_unlock(&sock->mu);
+    int32_t wait_to = (rcv_to > 0) ? rcv_to : -1;
+    uint64_t deadline = (wait_to > 0) ? (ws2_now_ms() + (uint64_t)wait_to) : 0u;
+
+    struct sockaddr_storage ss;
+    socklen_t sl = (socklen_t)sizeof(ss);
+    int cfd = -1;
+    for (;;) {
+        memset(&ss, 0, sizeof(ss));
+        sl = (socklen_t)sizeof(ss);
+        cfd = accept(sock->fd, (struct sockaddr *)&ss, &sl);
+        if (cfd >= 0) {
+            break;
+        }
+        int saved = errno;
+        if (saved == EINTR) {
+            continue;
+        }
+        if (blocking == 0 || !aspf_ws2_errno_is_wouldblock((int32_t)saved)) {
+            ws2_set_err(out_errno, (int32_t)saved);
+            ws2_sock_unref(sock);
+            return 0u;
+        }
+        int32_t rem = -1;
+        if (wait_to > 0) {
+            uint64_t now = ws2_now_ms();
+            if (now >= deadline) {
+                ws2_set_err(out_errno, ETIMEDOUT);
+                ws2_sock_unref(sock);
+                return 0u;
+            }
+            uint64_t diff = deadline - now;
+            rem = (diff > (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)diff;
+        }
+        int32_t perr = 0;
+        if (ws2_poll_wait(sock, POLLIN, rem, &perr) != 1) {
+            ws2_set_err(out_errno, perr);
+            ws2_sock_unref(sock);
+            return 0u;
+        }
+    }
+    int stype = sock->socktype;
+    ws2_sock_unref(sock);
+
+    uint64_t nh = ws2_sock_register_fd(cfd, stype, inherit_nb, out_errno);
+    if (nh == 0u) {
+        return 0u;
+    }
+    if (inout_len != NULL) {
+        uint32_t cap = *inout_len;
+        uint32_t actual = (uint32_t)sl;
+        uint32_t copy_n = (actual < cap) ? actual : cap;
+        if (copy_n > 0u && out_addr != NULL) {
+            memcpy(out_addr, &ss, copy_n);
+        }
+        *inout_len = actual;
+    }
+    return nh;
+}
+
+int32_t aspf_ws2_connect(
+    uint64_t sock_handle, const uint8_t *addr, uint32_t addr_len, int32_t blocking, int32_t *out_errno
+) {
+    ws2_set_err(out_errno, 0);
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return -1;
+    }
+    struct sockaddr_storage ss;
+    socklen_t sl = 0;
+    int aerr = ws2_read_sockaddr(addr, addr_len, &ss, &sl);
+    if (aerr != 0) {
+        ws2_sock_unref(sock);
+        ws2_set_err(out_errno, aerr);
+        return -1;
+    }
+    int rc = 0;
+    do {
+        rc = connect(sock->fd, (const struct sockaddr *)&ss, sl);
+    } while (rc != 0 && errno == EINTR);
+    if (rc == 0) {
+        pthread_mutex_lock(&sock->mu);
+        sock->connecting = 0u;
+        pthread_mutex_unlock(&sock->mu);
+        ws2_sock_unref(sock);
+        return 0;
+    }
+    int saved = errno;
+    if (saved == EINPROGRESS) {
+        if (blocking == 0) {
+            pthread_mutex_lock(&sock->mu);
+            sock->connecting = 1u;
+            pthread_mutex_unlock(&sock->mu);
+            ws2_sock_unref(sock);
+            /* Winsock2 non-blocking connect returns WSAEWOULDBLOCK, not WSAEINPROGRESS. */
+            ws2_set_err(out_errno, EWOULDBLOCK);
+            return -1;
+        }
+        pthread_mutex_lock(&sock->mu);
+        sock->connecting = 1u;
+        int32_t snd_to = sock->snd_timeout_ms;
+        pthread_mutex_unlock(&sock->mu);
+        int32_t wait_to = (snd_to > 0) ? snd_to : -1;
+        int32_t perr = 0;
+        int pr = ws2_poll_wait(sock, POLLOUT, wait_to, &perr);
+        pthread_mutex_lock(&sock->mu);
+        sock->connecting = 0u;
+        pthread_mutex_unlock(&sock->mu);
+        if (pr != 1) {
+            ws2_sock_unref(sock);
+            ws2_set_err(out_errno, perr);
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t el = (socklen_t)sizeof(so_err);
+        if (getsockopt(sock->fd, SOL_SOCKET, SO_ERROR, &so_err, &el) != 0) {
+            so_err = errno;
+        }
+        ws2_sock_unref(sock);
+        if (so_err != 0) {
+            ws2_set_err(out_errno, (int32_t)so_err);
+            return -1;
+        }
+        return 0;
+    }
+    ws2_sock_unref(sock);
+    ws2_set_err(out_errno, (int32_t)saved);
+    return -1;
+}
+
+int32_t aspf_ws2_getpeername(
+    uint64_t sock_handle, uint8_t *out_addr, uint32_t *inout_len, int32_t *out_errno
+) {
+    ws2_set_err(out_errno, 0);
+    if (inout_len == NULL) {
+        ws2_set_err(out_errno, EFAULT);
+        return -1;
+    }
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return -1;
+    }
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    socklen_t sl = (socklen_t)sizeof(ss);
+    int32_t ret = -1;
+    if (getpeername(sock->fd, (struct sockaddr *)&ss, &sl) != 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+    } else {
+        uint32_t cap = *inout_len;
+        uint32_t actual = (uint32_t)sl;
+        uint32_t copy_n = (actual < cap) ? actual : cap;
+        if (copy_n > 0u && out_addr != NULL) {
+            memcpy(out_addr, &ss, copy_n);
+        }
+        *inout_len = actual;
+        ret = 0;
+    }
+    ws2_sock_unref(sock);
+    return ret;
+}
+
+int32_t aspf_ws2_shutdown(uint64_t sock_handle, int32_t how, int32_t *out_errno) {
+    ws2_set_err(out_errno, 0);
+    int hhow = 0;
+    if (how == ASPF_WS2_SD_RECEIVE) {
+        hhow = SHUT_RD;
+    } else if (how == ASPF_WS2_SD_SEND) {
+        hhow = SHUT_WR;
+    } else if (how == ASPF_WS2_SD_BOTH) {
+        hhow = SHUT_RDWR;
+    } else {
+        ws2_set_err(out_errno, EINVAL);
+        return -1;
+    }
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return -1;
+    }
+    int32_t ret = 0;
+    if (shutdown(sock->fd, hhow) != 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+        ret = -1;
+    }
+    ws2_sock_unref(sock);
+    return ret;
+}
+
+int32_t aspf_ws2_set_nonblocking(uint64_t sock_handle, int32_t nonblocking, int32_t *out_errno) {
+    ws2_set_err(out_errno, 0);
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return -1;
+    }
+    pthread_mutex_lock(&sock->mu);
+    sock->nonblocking = (nonblocking != 0) ? 1u : 0u;
+    pthread_mutex_unlock(&sock->mu);
+    ws2_sock_unref(sock);
+    return 0;
+}
+
+int32_t aspf_ws2_is_nonblocking(uint64_t sock_handle) {
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        return 0;
+    }
+    pthread_mutex_lock(&sock->mu);
+    int32_t nb = (int32_t)sock->nonblocking;
+    pthread_mutex_unlock(&sock->mu);
+    ws2_sock_unref(sock);
+    return nb;
+}
+
+int32_t aspf_ws2_ioctl_u32(uint64_t sock_handle, int32_t cmd, uint32_t *out_val, int32_t *out_errno) {
+    ws2_set_err(out_errno, 0);
+    if (out_val == NULL) {
+        ws2_set_err(out_errno, EFAULT);
+        return -1;
+    }
+    *out_val = 0u;
+    unsigned long req = 0ul;
+    if (cmd == ASPF_WS2_IOCTL_FIONREAD) {
+        req = (unsigned long)FIONREAD;
+    } else if (cmd == ASPF_WS2_IOCTL_SIOCATMARK) {
+        req = (unsigned long)SIOCATMARK;
+    } else {
+        ws2_set_err(out_errno, EINVAL);
+        return -1;
+    }
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return -1;
+    }
+    int v = 0;
+    int32_t ret = -1;
+    if (ioctl(sock->fd, req, &v) != 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+    } else {
+        *out_val = (v < 0) ? 0u : (uint32_t)v;
+        ret = 0;
+    }
+    ws2_sock_unref(sock);
+    return ret;
+}
+
+uint64_t aspf_ws2_dup(uint64_t sock_handle, int32_t *out_errno) {
+    ws2_set_err(out_errno, 0);
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        ws2_set_err(out_errno, ENOTSOCK);
+        return 0u;
+    }
+    pthread_mutex_lock(&sock->mu);
+    uint8_t nb = sock->nonblocking;
+    pthread_mutex_unlock(&sock->mu);
+    int stype = sock->socktype;
+    int dfd = dup(sock->fd);
+    int saved = errno;
+    ws2_sock_unref(sock);
+    if (dfd < 0) {
+        ws2_set_err(out_errno, (int32_t)saved);
+        return 0u;
+    }
+    return ws2_sock_register_fd(dfd, stype, nb, out_errno);
+}
+
+uint32_t aspf_ws2_current_pid(void) {
+    return (uint32_t)getpid();
+}
+
+int32_t aspf_ws2_socket_flags(uint64_t sock_handle, int32_t *out_listening, int32_t *out_connecting) {
+    if (out_listening != NULL) { *out_listening = 0; }
+    if (out_connecting != NULL) { *out_connecting = 0; }
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        return -1;
+    }
+    pthread_mutex_lock(&sock->mu);
+    if (out_listening != NULL) { *out_listening = (int32_t)sock->listening; }
+    if (out_connecting != NULL) { *out_connecting = (int32_t)sock->connecting; }
+    pthread_mutex_unlock(&sock->mu);
+    ws2_sock_unref(sock);
+    return 0;
+}
+
+void aspf_ws2_clear_connecting(uint64_t sock_handle) {
+    ws2_sock_t *sock = ws2_sock_acquire(sock_handle);
+    if (sock == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&sock->mu);
+    sock->connecting = 0u;
+    pthread_mutex_unlock(&sock->mu);
+    ws2_sock_unref(sock);
+}
+
+static short ws2_shim_to_poll(uint32_t ev) {
+    short out = 0;
+    if ((ev & ASPF_WS2_POLL_IN) != 0u)     { out |= POLLIN; }
+    if ((ev & ASPF_WS2_POLL_PRI) != 0u)    { out |= POLLPRI; }
+    if ((ev & ASPF_WS2_POLL_OUT) != 0u)    { out |= POLLOUT; }
+    if ((ev & ASPF_WS2_POLL_RDNORM) != 0u) { out |= POLLRDNORM; }
+    if ((ev & ASPF_WS2_POLL_RDBAND) != 0u) { out |= POLLRDBAND; }
+    if ((ev & ASPF_WS2_POLL_WRNORM) != 0u) { out |= POLLWRNORM; }
+    if ((ev & ASPF_WS2_POLL_WRBAND) != 0u) { out |= POLLWRBAND; }
+    return out;
+}
+
+static uint32_t ws2_poll_to_shim(short rev) {
+    uint32_t out = 0u;
+    if ((rev & POLLIN) != 0)     { out |= ASPF_WS2_POLL_IN; }
+    if ((rev & POLLPRI) != 0)    { out |= ASPF_WS2_POLL_PRI; }
+    if ((rev & POLLOUT) != 0)    { out |= ASPF_WS2_POLL_OUT; }
+    if ((rev & POLLERR) != 0)    { out |= ASPF_WS2_POLL_ERR; }
+    if ((rev & POLLHUP) != 0)    { out |= ASPF_WS2_POLL_HUP; }
+    if ((rev & POLLNVAL) != 0)   { out |= ASPF_WS2_POLL_NVAL; }
+    if ((rev & POLLRDNORM) != 0) { out |= ASPF_WS2_POLL_RDNORM; }
+    if ((rev & POLLRDBAND) != 0) { out |= ASPF_WS2_POLL_RDBAND; }
+    if ((rev & POLLWRNORM) != 0) { out |= ASPF_WS2_POLL_WRNORM; }
+    if ((rev & POLLWRBAND) != 0) { out |= ASPF_WS2_POLL_WRBAND; }
+    return out;
+}
+
+int32_t aspf_ws2_poll(
+    const uint64_t *socks, const uint32_t *events, uint32_t *out_revents,
+    uint32_t count, int32_t timeout_ms, int32_t *out_errno
+) {
+    ws2_set_err(out_errno, 0);
+    if (count == 0u) {
+        return 0;
+    }
+    if (count > 4096u || socks == NULL || events == NULL || out_revents == NULL) {
+        ws2_set_err(out_errno, (count > 4096u) ? EINVAL : EFAULT);
+        return -1;
+    }
+    ws2_sock_t **acquired = (ws2_sock_t **)calloc(count, sizeof(ws2_sock_t *));
+    struct pollfd *pfds = (struct pollfd *)calloc((size_t)count * 2u, sizeof(struct pollfd));
+    if (acquired == NULL || pfds == NULL) {
+        free(acquired);
+        free(pfds);
+        ws2_set_err(out_errno, ENOMEM);
+        return -1;
+    }
+    int32_t eff_timeout = timeout_ms;
+    for (uint32_t i = 0u; i < count; ++i) {
+        out_revents[i] = 0u;
+        pfds[i].fd = -1;
+        pfds[i].events = 0;
+        pfds[i].revents = 0;
+        pfds[count + i].fd = -1;
+        pfds[count + i].events = 0;
+        pfds[count + i].revents = 0;
+        uint64_t h = socks[i];
+        if (h == UINT64_MAX || (int64_t)h < 0) {
+            continue;
+        }
+        ws2_sock_t *s = ws2_sock_acquire(h);
+        if (s == NULL) {
+            out_revents[i] = ASPF_WS2_POLL_NVAL;
+            eff_timeout = 0;
+        } else if (ws2_sock_is_closed(s)) {
+            ws2_sock_unref(s);
+            out_revents[i] = ASPF_WS2_POLL_NVAL;
+            eff_timeout = 0;
+        } else {
+            acquired[i] = s;
+            pfds[i].fd = s->fd;
+            pfds[i].events = ws2_shim_to_poll(events[i]);
+            pfds[count + i].fd = s->wake_r;
+            pfds[count + i].events = POLLIN;
+        }
+    }
+
+    int32_t ret = -1;
+    uint64_t deadline = (eff_timeout > 0) ? (ws2_now_ms() + (uint64_t)eff_timeout) : 0u;
+    int pr = 0;
+    for (;;) {
+        int rem = -1;
+        if (eff_timeout == 0) {
+            rem = 0;
+        } else if (eff_timeout > 0) {
+            uint64_t now = ws2_now_ms();
+            if (now >= deadline) {
+                pr = 0;
+                break;
+            }
+            uint64_t diff = deadline - now;
+            rem = (diff > (uint64_t)INT_MAX) ? INT_MAX : (int)diff;
+        }
+        pr = poll(pfds, (nfds_t)count * 2u, rem);
+        if (pr < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    if (pr < 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+    } else {
+        int32_t ready = 0;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (acquired[i] != NULL) {
+                uint32_t rv = ws2_poll_to_shim(pfds[i].revents);
+                if (pfds[count + i].revents != 0) {
+                    rv |= ASPF_WS2_POLL_NVAL;
+                }
+                out_revents[i] = rv;
+            }
+            if (out_revents[i] != 0u) {
+                ready += 1;
+            }
+        }
+        ret = ready;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        ws2_sock_unref(acquired[i]);
+    }
+    free(pfds);
+    free(acquired);
+    return ret;
+}
+
+uint64_t aspf_ws2_vm_alloc_rw(uint64_t min_len, uint64_t *out_len) {
+    if (out_len != NULL) { *out_len = 0u; }
+    if (min_len == 0u) {
+        return 0u;
+    }
+    long ps = sysconf(_SC_PAGESIZE);
+    uint64_t page = (ps > 0) ? (uint64_t)ps : 4096u;
+    if (min_len > UINT64_MAX - (page - 1u)) {
+        return 0u;
+    }
+    uint64_t rounded = (min_len + (page - 1u)) & ~(page - 1u);
+    void *p = mmap(NULL, (size_t)rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) {
+        return 0u;
+    }
+    if (out_len != NULL) { *out_len = rounded; }
+    return (uint64_t)(uintptr_t)p;
+}
+
+void aspf_ws2_vm_free_rw(uint64_t addr, uint64_t len) {
+    if (addr == 0u || len == 0u) {
+        return;
+    }
+    (void)munmap((void *)(uintptr_t)addr, (size_t)len);
+}
+
+int32_t aspf_ws2_inet_pton(int32_t af, const uint8_t *src, uint32_t src_len, uint8_t *dst) {
+    int haf = 0;
+    if (af == ASPF_WS2_AF_INET) {
+        haf = AF_INET;
+    } else if (af == ASPF_WS2_AF_INET6) {
+        haf = AF_INET6;
+    } else {
+        return -1;
+    }
+    if (src == NULL || dst == NULL || src_len == 0u || src_len >= 64u) {
+        return 0;
+    }
+    char tmp[64];
+    for (uint32_t i = 0u; i < src_len; ++i) {
+        if (src[i] == 0u) {
+            return 0;
+        }
+        tmp[i] = (char)src[i];
+    }
+    tmp[src_len] = '\0';
+    return (int32_t)inet_pton(haf, tmp, dst);
+}
+
+int32_t aspf_ws2_inet_ntop(
+    int32_t af, const uint8_t *src, uint8_t *dst, uint32_t dst_cap, uint32_t *out_len
+) {
+    if (out_len != NULL) { *out_len = 0u; }
+    int haf = 0;
+    if (af == ASPF_WS2_AF_INET) {
+        haf = AF_INET;
+    } else if (af == ASPF_WS2_AF_INET6) {
+        haf = AF_INET6;
+    } else {
+        return -1;
+    }
+    if (src == NULL || dst == NULL || dst_cap == 0u) {
+        return -2;
+    }
+    char tmp[INET6_ADDRSTRLEN];
+    memset(tmp, 0, sizeof(tmp));
+    if (inet_ntop(haf, src, tmp, (socklen_t)sizeof(tmp)) == NULL) {
+        return -2;
+    }
+    size_t n = strlen(tmp);
+    if (out_len != NULL) { *out_len = (uint32_t)n; }
+    if (n >= (size_t)dst_cap) {
+        return -2;
+    }
+    memcpy(dst, tmp, n + 1u);
+    return 0;
+}
+
+int32_t aspf_ws2_gethostname(uint8_t *dst, uint32_t dst_cap, uint32_t *out_len, int32_t *out_errno) {
+    ws2_set_err(out_errno, 0);
+    if (out_len != NULL) { *out_len = 0u; }
+    char tmp[256];
+    memset(tmp, 0, sizeof(tmp));
+    if (gethostname(tmp, sizeof(tmp) - 1u) != 0) {
+        ws2_set_err(out_errno, (int32_t)errno);
+        return -1;
+    }
+    tmp[sizeof(tmp) - 1u] = '\0';
+    size_t n = strlen(tmp);
+    if (out_len != NULL) { *out_len = (uint32_t)n; }
+    if (dst == NULL || (size_t)dst_cap <= n) {
+        ws2_set_err(out_errno, EFAULT);
+        return -1;
+    }
+    memcpy(dst, tmp, n + 1u);
+    return 0;
+}
+
+static int32_t ws2_eai_to_wsa(int rc) {
+    switch (rc) {
+        case 0: return 0;
+#ifdef EAI_AGAIN
+        case EAI_AGAIN: return 11002;
+#endif
+#ifdef EAI_BADFLAGS
+        case EAI_BADFLAGS: return 10022;
+#endif
+#ifdef EAI_FAIL
+        case EAI_FAIL: return 11003;
+#endif
+#ifdef EAI_FAMILY
+        case EAI_FAMILY: return 10047;
+#endif
+#ifdef EAI_MEMORY
+        case EAI_MEMORY: return 8;
+#endif
+#ifdef EAI_NONAME
+        case EAI_NONAME: return 11001;
+#endif
+#ifdef EAI_SERVICE
+        case EAI_SERVICE: return 10109;
+#endif
+#ifdef EAI_SOCKTYPE
+        case EAI_SOCKTYPE: return 10044;
+#endif
+#ifdef EAI_OVERFLOW
+        case EAI_OVERFLOW: return 10014;
+#endif
+#ifdef EAI_SYSTEM
+        case EAI_SYSTEM: return (int32_t)aspf_ws2_errno_to_wsa((int32_t)errno);
+#endif
+        default: return 11001;
+    }
+}
+
+static int ws2_copy_cstr(const uint8_t *src, uint32_t len, char *buf, size_t cap) {
+    if ((size_t)len >= cap) {
+        return 0;
+    }
+    for (uint32_t i = 0u; i < len; ++i) {
+        if (src == NULL || src[i] == 0u) {
+            return 0;
+        }
+        buf[i] = (char)src[i];
+    }
+    buf[len] = '\0';
+    return 1;
+}
+
+int32_t aspf_ws2_getaddrinfo(
+    const uint8_t *node, uint32_t node_len, int32_t has_node,
+    const uint8_t *serv, uint32_t serv_len, int32_t has_serv,
+    uint32_t flags, int32_t af, int32_t socktype, int32_t proto,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
+) {
+    if (out_len != NULL) { *out_len = 0u; }
+    char node_s[512];
+    char serv_s[128];
+    const char *np = NULL;
+    const char *sp = NULL;
+    if (has_node != 0) {
+        if (!ws2_copy_cstr(node, node_len, node_s, sizeof(node_s))) {
+            return 10022;
+        }
+        np = node_s;
+    }
+    if (has_serv != 0) {
+        if (!ws2_copy_cstr(serv, serv_len, serv_s, sizeof(serv_s))) {
+            return 10022;
+        }
+        sp = serv_s;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    if ((flags & ASPF_WS2_AI_PASSIVE) != 0u)     { hints.ai_flags |= AI_PASSIVE; }
+    if ((flags & ASPF_WS2_AI_CANONNAME) != 0u)   { hints.ai_flags |= AI_CANONNAME; }
+    if ((flags & ASPF_WS2_AI_NUMERICHOST) != 0u) { hints.ai_flags |= AI_NUMERICHOST; }
+    if ((flags & ASPF_WS2_AI_NUMERICSERV) != 0u) { hints.ai_flags |= AI_NUMERICSERV; }
+    if ((flags & ASPF_WS2_AI_ALL) != 0u)         { hints.ai_flags |= AI_ALL; }
+    if ((flags & ASPF_WS2_AI_ADDRCONFIG) != 0u)  { hints.ai_flags |= AI_ADDRCONFIG; }
+    if ((flags & ASPF_WS2_AI_V4MAPPED) != 0u)    { hints.ai_flags |= AI_V4MAPPED; }
+
+    if (af == 0) {
+        hints.ai_family = AF_UNSPEC;
+    } else if (af == ASPF_WS2_AF_INET) {
+        hints.ai_family = AF_INET;
+    } else if (af == ASPF_WS2_AF_INET6) {
+        hints.ai_family = AF_INET6;
+    } else {
+        return 10047;
+    }
+    if (socktype == 0) {
+        hints.ai_socktype = 0;
+    } else if (socktype == ASPF_WS2_SOCK_STREAM) {
+        hints.ai_socktype = SOCK_STREAM;
+    } else if (socktype == ASPF_WS2_SOCK_DGRAM) {
+        hints.ai_socktype = SOCK_DGRAM;
+    } else {
+        return 10044;
+    }
+    hints.ai_protocol = (int)proto;
+
+    struct addrinfo *res = NULL;
+    int rc = getaddrinfo(np, sp, &hints, &res);
+    if (rc != 0) {
+        return ws2_eai_to_wsa(rc);
+    }
+    uint32_t count = 0u;
+    size_t needed = 4u;
+    for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
+        if (it->ai_addr == NULL || (it->ai_family != AF_INET && it->ai_family != AF_INET6)) {
+            continue;
+        }
+        size_t sl = (size_t)it->ai_addrlen;
+        size_t cl = (it->ai_canonname != NULL) ? strlen(it->ai_canonname) : 0u;
+        size_t rec = 16u + sl + 4u + cl;
+        if (needed > UINT32_MAX - rec) {
+            freeaddrinfo(res);
+            return 8;
+        }
+        needed += rec;
+        count += 1u;
+    }
+    if (count == 0u) {
+        freeaddrinfo(res);
+        return 11001;
+    }
+    if (out_len != NULL) { *out_len = (uint32_t)needed; }
+    if (out_buf == NULL || (size_t)out_cap < needed) {
+        freeaddrinfo(res);
+        return -2;
+    }
+    memcpy(out_buf, &count, 4u);
+    size_t pos = 4u;
+    for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
+        if (it->ai_addr == NULL || (it->ai_family != AF_INET && it->ai_family != AF_INET6)) {
+            continue;
+        }
+        int32_t wfam = (it->ai_family == AF_INET) ? 2 : 23;
+        int32_t wst = (int32_t)it->ai_socktype;
+        int32_t wpr = (int32_t)it->ai_protocol;
+        uint32_t sl = (uint32_t)it->ai_addrlen;
+        uint32_t cl = (it->ai_canonname != NULL) ? (uint32_t)strlen(it->ai_canonname) : 0u;
+        memcpy(out_buf + pos, &wfam, 4u); pos += 4u;
+        memcpy(out_buf + pos, &wst, 4u);  pos += 4u;
+        memcpy(out_buf + pos, &wpr, 4u);  pos += 4u;
+        memcpy(out_buf + pos, &sl, 4u);   pos += 4u;
+        memcpy(out_buf + pos, it->ai_addr, sl); pos += sl;
+        memcpy(out_buf + pos, &cl, 4u);   pos += 4u;
+        if (cl > 0u) {
+            memcpy(out_buf + pos, it->ai_canonname, cl);
+            pos += cl;
+        }
+    }
+    freeaddrinfo(res);
+    return 0;
+}
+
+int32_t aspf_ws2_getnameinfo(
+    const uint8_t *addr, uint32_t addr_len,
+    uint8_t *host_buf, uint32_t host_cap, uint32_t *out_host_len, int32_t want_host,
+    uint8_t *serv_buf, uint32_t serv_cap, uint32_t *out_serv_len, int32_t want_serv,
+    uint32_t flags
+) {
+    if (out_host_len != NULL) { *out_host_len = 0u; }
+    if (out_serv_len != NULL) { *out_serv_len = 0u; }
+    struct sockaddr_storage ss;
+    socklen_t sl = 0;
+    int aerr = ws2_read_sockaddr(addr, addr_len, &ss, &sl);
+    if (aerr != 0) {
+        return (int32_t)aspf_ws2_errno_to_wsa(aerr);
+    }
+    int hflags = 0;
+    if ((flags & ASPF_WS2_NI_NOFQDN) != 0u)      { hflags |= NI_NOFQDN; }
+    if ((flags & ASPF_WS2_NI_NUMERICHOST) != 0u) { hflags |= NI_NUMERICHOST; }
+    if ((flags & ASPF_WS2_NI_NAMEREQD) != 0u)    { hflags |= NI_NAMEREQD; }
+    if ((flags & ASPF_WS2_NI_NUMERICSERV) != 0u) { hflags |= NI_NUMERICSERV; }
+    if ((flags & ASPF_WS2_NI_DGRAM) != 0u)       { hflags |= NI_DGRAM; }
+    char htmp[NI_MAXHOST];
+    char stmp[NI_MAXSERV];
+    memset(htmp, 0, sizeof(htmp));
+    memset(stmp, 0, sizeof(stmp));
+    int rc = getnameinfo(
+        (const struct sockaddr *)&ss, sl,
+        (want_host != 0) ? htmp : NULL, (want_host != 0) ? (socklen_t)sizeof(htmp) : 0,
+        (want_serv != 0) ? stmp : NULL, (want_serv != 0) ? (socklen_t)sizeof(stmp) : 0,
+        hflags
+    );
+    if (rc != 0) {
+        return ws2_eai_to_wsa(rc);
+    }
+    if (want_host != 0) {
+        size_t hl = strlen(htmp);
+        if (out_host_len != NULL) { *out_host_len = (uint32_t)hl; }
+        if (host_buf == NULL || (size_t)host_cap <= hl) {
+            return 10014;
+        }
+        memcpy(host_buf, htmp, hl + 1u);
+    }
+    if (want_serv != 0) {
+        size_t svl = strlen(stmp);
+        if (out_serv_len != NULL) { *out_serv_len = (uint32_t)svl; }
+        if (serv_buf == NULL || (size_t)serv_cap <= svl) {
+            return 10014;
+        }
+        memcpy(serv_buf, stmp, svl + 1u);
+    }
+    return 0;
+}
+
+static int32_t ws2_pack_protoent(const struct protoent *pe, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) {
+    if (pe == NULL || pe->p_name == NULL) {
+        return -1;
+    }
+    size_t nlen = strlen(pe->p_name);
+    uint32_t acount = 0u;
+    size_t needed = 4u + 4u + nlen + 4u;
+    if (pe->p_aliases != NULL) {
+        while (pe->p_aliases[acount] != NULL && acount < 32u) {
+            size_t al = strlen(pe->p_aliases[acount]);
+            needed += 4u + al;
+            acount += 1u;
+        }
+    }
+    if (out_len != NULL) { *out_len = (uint32_t)needed; }
+    if (out_buf == NULL || (size_t)out_cap < needed) {
+        return -1;
+    }
+    size_t pos = 0u;
+    int32_t pnum = (int32_t)pe->p_proto;
+    uint32_t nl = (uint32_t)nlen;
+    memcpy(out_buf + pos, &pnum, 4u); pos += 4u;
+    memcpy(out_buf + pos, &nl, 4u);   pos += 4u;
+    memcpy(out_buf + pos, pe->p_name, nl); pos += nl;
+    memcpy(out_buf + pos, &acount, 4u); pos += 4u;
+    for (uint32_t i = 0u; i < acount; ++i) {
+        uint32_t al = (uint32_t)strlen(pe->p_aliases[i]);
+        memcpy(out_buf + pos, &al, 4u); pos += 4u;
+        memcpy(out_buf + pos, pe->p_aliases[i], al); pos += al;
+    }
+    return 0;
+}
+
+static int32_t ws2_pack_servent(const struct servent *se, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) {
+    if (se == NULL || se->s_name == NULL || se->s_proto == NULL) {
+        return -1;
+    }
+    size_t nlen = strlen(se->s_name);
+    size_t plen = strlen(se->s_proto);
+    uint32_t acount = 0u;
+    size_t needed = 4u + 4u + nlen + 4u + plen + 4u;
+    if (se->s_aliases != NULL) {
+        while (se->s_aliases[acount] != NULL && acount < 32u) {
+            size_t al = strlen(se->s_aliases[acount]);
+            needed += 4u + al;
+            acount += 1u;
+        }
+    }
+    if (out_len != NULL) { *out_len = (uint32_t)needed; }
+    if (out_buf == NULL || (size_t)out_cap < needed) {
+        return -1;
+    }
+    size_t pos = 0u;
+    int32_t port = (int32_t)se->s_port;
+    uint32_t nl = (uint32_t)nlen;
+    uint32_t pl = (uint32_t)plen;
+    memcpy(out_buf + pos, &port, 4u); pos += 4u;
+    memcpy(out_buf + pos, &nl, 4u);   pos += 4u;
+    memcpy(out_buf + pos, se->s_name, nl); pos += nl;
+    memcpy(out_buf + pos, &pl, 4u);   pos += 4u;
+    memcpy(out_buf + pos, se->s_proto, pl); pos += pl;
+    memcpy(out_buf + pos, &acount, 4u); pos += 4u;
+    for (uint32_t i = 0u; i < acount; ++i) {
+        uint32_t al = (uint32_t)strlen(se->s_aliases[i]);
+        memcpy(out_buf + pos, &al, 4u); pos += 4u;
+        memcpy(out_buf + pos, se->s_aliases[i], al); pos += al;
+    }
+    return 0;
+}
+
+int32_t aspf_ws2_getprotobyname(
+    const uint8_t *name, uint32_t name_len, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
+) {
+    if (out_len != NULL) { *out_len = 0u; }
+    char tmp[128];
+    if (!ws2_copy_cstr(name, name_len, tmp, sizeof(tmp))) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_netdb_mu);
+    int32_t rc = ws2_pack_protoent(getprotobyname(tmp), out_buf, out_cap, out_len);
+    pthread_mutex_unlock(&g_netdb_mu);
+    return rc;
+}
+
+int32_t aspf_ws2_getprotobynumber(
+    int32_t number, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
+) {
+    if (out_len != NULL) { *out_len = 0u; }
+    pthread_mutex_lock(&g_netdb_mu);
+    int32_t rc = ws2_pack_protoent(getprotobynumber((int)number), out_buf, out_cap, out_len);
+    pthread_mutex_unlock(&g_netdb_mu);
+    return rc;
+}
+
+int32_t aspf_ws2_getservbyname(
+    const uint8_t *name, uint32_t name_len,
+    const uint8_t *proto, uint32_t proto_len, int32_t has_proto,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
+) {
+    if (out_len != NULL) { *out_len = 0u; }
+    char ns[128];
+    char ps[64];
+    const char *pp = NULL;
+    if (!ws2_copy_cstr(name, name_len, ns, sizeof(ns))) {
+        return -1;
+    }
+    if (has_proto != 0) {
+        if (!ws2_copy_cstr(proto, proto_len, ps, sizeof(ps))) {
+            return -1;
+        }
+        pp = ps;
+    }
+    pthread_mutex_lock(&g_netdb_mu);
+    int32_t rc = ws2_pack_servent(getservbyname(ns, pp), out_buf, out_cap, out_len);
+    pthread_mutex_unlock(&g_netdb_mu);
+    return rc;
+}
+
+int32_t aspf_ws2_getservbyport(
+    int32_t port_be,
+    const uint8_t *proto, uint32_t proto_len, int32_t has_proto,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
+) {
+    if (out_len != NULL) { *out_len = 0u; }
+    char ps[64];
+    const char *pp = NULL;
+    if (has_proto != 0) {
+        if (!ws2_copy_cstr(proto, proto_len, ps, sizeof(ps))) {
+            return -1;
+        }
+        pp = ps;
+    }
+    pthread_mutex_lock(&g_netdb_mu);
+    int32_t rc = ws2_pack_servent(getservbyport((int)port_be, pp), out_buf, out_cap, out_len);
+    pthread_mutex_unlock(&g_netdb_mu);
+    return rc;
+}
+
+void aspf_ws2_sleep_ms(uint32_t ms) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    (void)nanosleep(&ts, NULL);
+}
+
 #else /* !__APPLE__ */
 
 uint64_t aspf_ws2_socket(int32_t af, int32_t type, int32_t proto, int32_t *out_errno) {
@@ -1472,5 +2628,56 @@ int32_t aspf_ws2_async_wait(
 int32_t aspf_ws2_async_cancel_and_free(uint64_t op_handle, int32_t suppress_signal) {
     return 0;
 }
+int32_t aspf_ws2_listen(uint64_t sock, int32_t backlog, int32_t *out_errno) {
+    ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+uint64_t aspf_ws2_accept(uint64_t sock, uint8_t *out_addr, uint32_t *inout_len, int32_t blocking, int32_t *out_errno) {
+    ws2_set_err(out_errno, ENOTSUP); return 0u;
+}
+int32_t aspf_ws2_connect(uint64_t sock, const uint8_t *addr, uint32_t addr_len, int32_t blocking, int32_t *out_errno) {
+    ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+int32_t aspf_ws2_getpeername(uint64_t sock, uint8_t *out_addr, uint32_t *inout_len, int32_t *out_errno) {
+    ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+int32_t aspf_ws2_shutdown(uint64_t sock, int32_t how, int32_t *out_errno) {
+    ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+int32_t aspf_ws2_set_nonblocking(uint64_t sock, int32_t nonblocking, int32_t *out_errno) {
+    ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+int32_t aspf_ws2_is_nonblocking(uint64_t sock) { return 0; }
+int32_t aspf_ws2_ioctl_u32(uint64_t sock, int32_t cmd, uint32_t *out_val, int32_t *out_errno) {
+    if (out_val != NULL) { *out_val = 0u; } ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+uint64_t aspf_ws2_dup(uint64_t sock, int32_t *out_errno) {
+    ws2_set_err(out_errno, ENOTSUP); return 0u;
+}
+uint32_t aspf_ws2_current_pid(void) { return 0u; }
+int32_t aspf_ws2_poll(const uint64_t *socks, const uint32_t *events, uint32_t *out_revents, uint32_t count, int32_t timeout_ms, int32_t *out_errno) {
+    ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+int32_t aspf_ws2_socket_flags(uint64_t sock, int32_t *out_listening, int32_t *out_connecting) { return -1; }
+void aspf_ws2_clear_connecting(uint64_t sock) {}
+uint64_t aspf_ws2_vm_alloc_rw(uint64_t min_len, uint64_t *out_len) {
+    if (out_len != NULL) { *out_len = 0u; } return 0u;
+}
+void aspf_ws2_vm_free_rw(uint64_t addr, uint64_t len) {}
+int32_t aspf_ws2_inet_pton(int32_t af, const uint8_t *src, uint32_t src_len, uint8_t *dst) { return -1; }
+int32_t aspf_ws2_inet_ntop(int32_t af, const uint8_t *src, uint8_t *dst, uint32_t dst_cap, uint32_t *out_len) { return -1; }
+int32_t aspf_ws2_gethostname(uint8_t *dst, uint32_t dst_cap, uint32_t *out_len, int32_t *out_errno) {
+    ws2_set_err(out_errno, ENOTSUP); return -1;
+}
+int32_t aspf_ws2_getaddrinfo(const uint8_t *node, uint32_t node_len, int32_t has_node, const uint8_t *serv, uint32_t serv_len, int32_t has_serv, uint32_t flags, int32_t af, int32_t socktype, int32_t proto, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) {
+    return 10045;
+}
+int32_t aspf_ws2_getnameinfo(const uint8_t *addr, uint32_t addr_len, uint8_t *host_buf, uint32_t host_cap, uint32_t *out_host_len, int32_t want_host, uint8_t *serv_buf, uint32_t serv_cap, uint32_t *out_serv_len, int32_t want_serv, uint32_t flags) {
+    return 10045;
+}
+int32_t aspf_ws2_getprotobyname(const uint8_t *name, uint32_t name_len, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) { return -1; }
+int32_t aspf_ws2_getprotobynumber(int32_t number, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) { return -1; }
+int32_t aspf_ws2_getservbyname(const uint8_t *name, uint32_t name_len, const uint8_t *proto, uint32_t proto_len, int32_t has_proto, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) { return -1; }
+int32_t aspf_ws2_getservbyport(int32_t port_be, const uint8_t *proto, uint32_t proto_len, int32_t has_proto, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) { return -1; }
+void aspf_ws2_sleep_ms(uint32_t ms) {}
 
 #endif /* __APPLE__ */

@@ -1,13 +1,29 @@
 /// Export registry wiring (`register_exports`) and positional Win64 dispatcher
-/// (`dispatch_ws2`) for `ws2_32.dll` (17 direct exports + 6 `WSAID_*` extensions).
+/// (`dispatch_ws2`) for `ws2_32.dll`.
+///
+/// The original `Ws2Export` enum (17 direct + 5 extension-only = 22 slots) and
+/// `register_exports` / `direct_exports` / `DIRECT_EXPORT_COUNT` stay strictly
+/// unchanged so `port-runner` compiles without edits. The full Winsock2 catalog
+/// (95 direct exports + 5 extension-only = 100 slots, covering all 49 standard
+/// `db/win32_apis.tsv` ordinals including `1..=23`, `51..=57`, `101..=116`,
+/// `151`, `500`, and `wsock32` alias `1142`) is exposed via `export_entry`,
+/// `export_ordinals`, `lookup_ordinal`, `register_all_exports*`, and
+/// `dispatch_ws2_by_id` / `dispatch_ws2_by_name` / `dispatch_ws2_by_ordinal`.
 namespace win32_ws2
 
 /// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
 pub const DLL_NAME: str = "ws2_32.dll"
-/// Number of direct `ws2_32.dll` exports registered by `register_exports`.
+/// Number of legacy direct `ws2_32.dll` exports registered by `register_exports`.
 pub const DIRECT_EXPORT_COUNT: u64 = 17
 /// Number of `WSAID_*` extension functions exposed via `SIO_GET_EXTENSION_FUNCTION_POINTER`.
 pub const EXTENSION_EXPORT_COUNT: u64 = 6
+/// Total distinct slots in the full `win32_ws2` catalog (`0..ALL_SLOT_COUNT`).
+/// Slots `0..22` match the exact legacy `Ws2Export` ordering (`17..22` are extension-only).
+pub const ALL_SLOT_COUNT: u64 = 100
+/// Total direct `ws2_32.dll` exports in the full catalog (`ALL_SLOT_COUNT - 5`).
+pub const ALL_DIRECT_EXPORT_COUNT: u64 = 95
+/// Total ordinal rows in `export_ordinals()` (`1..=23`, `51..=57`, `101..=116`, `151`, `500`, `1142`).
+pub const STANDARD_ORDINAL_COUNT: u64 = 49
 
 /// All dispatchable `win32_ws2` entry points (17 direct exports + 5 extension-only
 /// entry points; `WsaSendMsg` is exposed both directly and via `WSAID_WSASENDMSG`).
@@ -244,12 +260,447 @@ pub fn dispatch_ws2(
     }
 }
 
-/// Dispatch by exact Win32 export name, returning `.None` if unknown.
+/// Canonical fixed ordinal for a legacy `Ws2Export`, if assigned in `ws2_32.dll`.
+pub fn Ws2Export.ordinal(e: Ws2Export) -> Option<u16> {
+    match e {
+        .Bind => .Some(2u16)
+        .CloseSocket => .Some(3u16)
+        .GetSockName => .Some(6u16)
+        .GetSockOpt => .Some(7u16)
+        .Htonl => .Some(8u16)
+        .Htons => .Some(9u16)
+        .Ntohl => .Some(14u16)
+        .Ntohs => .Some(15u16)
+        .SetSockOpt => .Some(21u16)
+        .Socket => .Some(23u16)
+        .WsaGetLastError => .Some(111u16)
+        .WsaSetLastError => .Some(112u16)
+        .WsaStartup => .Some(115u16)
+        .WsaCleanup => .Some(116u16)
+        _ => .None
+    }
+}
+
+/// Metadata for one slot in the full `win32_ws2` export catalog.
+@derive(Eq, Show)
+pub struct Ws2ExportEntry {
+    pub id: u32
+    pub name: str
+    pub ordinal: Option<u16>
+    pub is_extension_only: bool
+}
+
+/// One fixed ordinal mapping in `export_ordinals()`.
+/// `is_alias` is `true` for `1142 -> getsockopt` (the `wsock32.dll` alias row in
+/// `db/win32_apis.tsv`; `ws2_32.dll`'s own fixed-ordinal limit is `500`).
+@derive(Eq, Show)
+pub struct Ws2OrdinalEntry {
+    pub ordinal: u16
+    pub id: u32
+    pub name: str
+    pub is_alias: bool
+}
+
+/// Dense catalog slot IDs for the original 22 `Ws2Export` entries (`0..22`).
+priv fn legacy_export_from_id(id: u32) -> Option<Ws2Export> {
+    match id {
+        0u32 => .Some(.WsaStartup)
+        1u32 => .Some(.WsaCleanup)
+        2u32 => .Some(.WsaGetLastError)
+        3u32 => .Some(.WsaSetLastError)
+        4u32 => .Some(.Socket)
+        5u32 => .Some(.CloseSocket)
+        6u32 => .Some(.Bind)
+        7u32 => .Some(.GetSockName)
+        8u32 => .Some(.GetSockOpt)
+        9u32 => .Some(.SetSockOpt)
+        10u32 => .Some(.Htonl)
+        11u32 => .Some(.Htons)
+        12u32 => .Some(.Ntohl)
+        13u32 => .Some(.Ntohs)
+        14u32 => .Some(.WsaIoctl)
+        15u32 => .Some(.WsaSendMsg)
+        16u32 => .Some(.WsaGetOverlappedResult)
+        17u32 => .Some(.WsaRecvMsg)
+        18u32 => .Some(.AcceptEx)
+        19u32 => .Some(.ConnectEx)
+        20u32 => .Some(.GetAcceptExSockaddrs)
+        21u32 => .Some(.TransmitFile)
+        _ => .None
+    }
+}
+
+/// Look up the catalog entry for dense slot `id` (`0..ALL_SLOT_COUNT`).
+pub fn export_entry(id: u32) -> Option<Ws2ExportEntry> {
+    if legacy_export_from_id(id) is .Some(e) {
+        return .Some(Ws2ExportEntry {
+            id
+            name: e.name()
+            ordinal: e.ordinal()
+            is_extension_only: id >= 17u32
+        })
+    }
+    let (name, ord): (str, Option<u16>) = match id {
+        22u32 => ("accept", .Some(1u16))
+        23u32 => ("connect", .Some(4u16))
+        24u32 => ("getpeername", .Some(5u16))
+        25u32 => ("ioctlsocket", .Some(10u16))
+        26u32 => ("inet_addr", .Some(11u16))
+        27u32 => ("inet_ntoa", .Some(12u16))
+        28u32 => ("listen", .Some(13u16))
+        29u32 => ("recv", .Some(16u16))
+        30u32 => ("recvfrom", .Some(17u16))
+        31u32 => ("select", .Some(18u16))
+        32u32 => ("send", .Some(19u16))
+        33u32 => ("sendto", .Some(20u16))
+        34u32 => ("shutdown", .Some(22u16))
+        35u32 => ("gethostbyaddr", .Some(51u16))
+        36u32 => ("gethostbyname", .Some(52u16))
+        37u32 => ("getprotobyname", .Some(53u16))
+        38u32 => ("getprotobynumber", .Some(54u16))
+        39u32 => ("getservbyname", .Some(55u16))
+        40u32 => ("getservbyport", .Some(56u16))
+        41u32 => ("gethostname", .Some(57u16))
+        42u32 => ("WSAAsyncSelect", .Some(101u16))
+        43u32 => ("WSAAsyncGetHostByAddr", .Some(102u16))
+        44u32 => ("WSAAsyncGetHostByName", .Some(103u16))
+        45u32 => ("WSAAsyncGetProtoByNumber", .Some(104u16))
+        46u32 => ("WSAAsyncGetProtoByName", .Some(105u16))
+        47u32 => ("WSAAsyncGetServByPort", .Some(106u16))
+        48u32 => ("WSAAsyncGetServByName", .Some(107u16))
+        49u32 => ("WSACancelAsyncRequest", .Some(108u16))
+        50u32 => ("WSASetBlockingHook", .Some(109u16))
+        51u32 => ("WSAUnhookBlockingHook", .Some(110u16))
+        52u32 => ("WSACancelBlockingCall", .Some(113u16))
+        53u32 => ("WSAIsBlocking", .Some(114u16))
+        54u32 => ("__WSAFDIsSet", .Some(151u16))
+        55u32 => ("WEP", .Some(500u16))
+        56u32 => ("WSASocketA", .None)
+        57u32 => ("WSASocketW", .None)
+        58u32 => ("WSASend", .None)
+        59u32 => ("WSARecv", .None)
+        60u32 => ("WSASendTo", .None)
+        61u32 => ("WSARecvFrom", .None)
+        62u32 => ("WSACreateEvent", .None)
+        63u32 => ("WSACloseEvent", .None)
+        64u32 => ("WSASetEvent", .None)
+        65u32 => ("WSAResetEvent", .None)
+        66u32 => ("WSAWaitForMultipleEvents", .None)
+        67u32 => ("WSAEventSelect", .None)
+        68u32 => ("WSAEnumNetworkEvents", .None)
+        69u32 => ("WSAPoll", .None)
+        70u32 => ("WSADuplicateSocketA", .None)
+        71u32 => ("WSADuplicateSocketW", .None)
+        72u32 => ("WSAEnumProtocolsA", .None)
+        73u32 => ("WSAEnumProtocolsW", .None)
+        74u32 => ("WSAConnect", .None)
+        75u32 => ("WSAAccept", .None)
+        76u32 => ("WSAAddressToStringA", .None)
+        77u32 => ("WSAAddressToStringW", .None)
+        78u32 => ("WSAStringToAddressA", .None)
+        79u32 => ("WSAStringToAddressW", .None)
+        80u32 => ("WSAGetQOSByName", .None)
+        81u32 => ("getaddrinfo", .None)
+        82u32 => ("GetAddrInfoW", .None)
+        83u32 => ("freeaddrinfo", .None)
+        84u32 => ("FreeAddrInfoW", .None)
+        85u32 => ("getnameinfo", .None)
+        86u32 => ("GetNameInfoW", .None)
+        87u32 => ("inet_pton", .None)
+        88u32 => ("InetPtonW", .None)
+        89u32 => ("inet_ntop", .None)
+        90u32 => ("InetNtopW", .None)
+        91u32 => ("htonll", .None)
+        92u32 => ("ntohll", .None)
+        93u32 => ("WSAHtonl", .None)
+        94u32 => ("WSAHtons", .None)
+        95u32 => ("WSANtohl", .None)
+        96u32 => ("WSANtohs", .None)
+        97u32 => ("WSASendDisconnect", .None)
+        98u32 => ("WSARecvDisconnect", .None)
+        99u32 => ("GetHostNameW", .None)
+        _ => return .None
+    }
+    .Some(Ws2ExportEntry { id, name, ordinal: ord, is_extension_only: false })
+}
+
+/// Return the symbol name for catalog slot `id`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    if export_entry(id) is .Some(e) { return .Some(e.name) }
+    .None
+}
+
+/// Return the primary fixed ordinal for catalog slot `id`.
+pub fn export_ordinal_by_id(id: u32) -> Option<u16> {
+    if export_entry(id) is .Some(e) { return e.ordinal }
+    .None
+}
+
+/// Look up the catalog slot `id` for an exact Win32 export/extension name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..ALL_SLOT_COUNT {
+        let id = i.to_u32()
+        if export_entry(id) is .Some(e) && e.name == name {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Return all `ALL_SLOT_COUNT` catalog entries in dense slot order (`0..100`).
+pub fn all_exports() -> Vec<Ws2ExportEntry> {
+    let out: Vec<Ws2ExportEntry> = Vec.with_capacity(ALL_SLOT_COUNT)
+    for i in 0u64..ALL_SLOT_COUNT {
+        if export_entry(i.to_u32()) is .Some(e) {
+            out.push(move e)
+        }
+    }
+    out
+}
+
+/// Look up the catalog slot `id` for a `ws2_32.dll` ordinal (`1..=23`, `51..=57`,
+/// `101..=116`, `151`, `500`, and `wsock32` alias `1142 -> getsockopt`).
+pub fn lookup_ordinal(ord: u16) -> Option<u32> {
+    if ord == 1142u16 {
+        return .Some(8u32) // getsockopt (`wsock32.dll` alias row in `db/win32_apis.tsv`)
+    }
+    for i in 0u64..ALL_SLOT_COUNT {
+        let id = i.to_u32()
+        if export_entry(id) is .Some(e) && e.ordinal == .Some(ord) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Look up the exact symbol name for a `ws2_32.dll` ordinal.
+pub fn lookup_ordinal_name(ord: u16) -> Option<str> {
+    let .Some(id) = lookup_ordinal(ord) else { return .None }
+    export_name_by_id(id)
+}
+
+/// Return all 49 standard `ws2_32.dll` ordinal mappings (48 primary + `1142` alias).
+pub fn export_ordinals() -> Vec<Ws2OrdinalEntry> {
+    let out: Vec<Ws2OrdinalEntry> = Vec.with_capacity(STANDARD_ORDINAL_COUNT)
+    for i in 0u64..ALL_SLOT_COUNT {
+        if export_entry(i.to_u32()) is .Some(e) {
+            if e.ordinal is .Some(ord) {
+                out.push(Ws2OrdinalEntry { ordinal: ord, id: e.id, name: e.name, is_alias: false })
+            }
+        }
+    }
+    out.push(Ws2OrdinalEntry { ordinal: 1142u16, id: 8u32, name: "getsockopt", is_alias: true })
+    out
+}
+
+/// Register all 95 direct `ws2_32.dll` exports by name and all 49 ordinals via
+/// `resolve_va(id)`, returning the `ExtensionThunks` table for the 6 `WSAID_*`
+/// extensions.
+pub fn register_all_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    resolve_va: (u32) -> u64,
+) -> ExtensionThunks {
+    for i in 0u64..ALL_SLOT_COUNT {
+        let id = i.to_u32()
+        if export_entry(id) is .Some(e) && !e.is_extension_only {
+            let va = resolve_va(id)
+            if va != 0 {
+                reg.register_export(DLL_NAME, .Name(e.name.clone()), .FnPtr(va))
+                if e.ordinal is .Some(ord) {
+                    reg.register_export(DLL_NAME, .Ordinal(ord), .FnPtr(va))
+                }
+            }
+        }
+    }
+    let gso_va = resolve_va(8u32)
+    if gso_va != 0 {
+        reg.register_export(DLL_NAME, .Ordinal(1142u16), .FnPtr(gso_va))
+    }
+    ExtensionThunks {
+        wsa_recv_msg: resolve_va(17u32)
+        wsa_send_msg: resolve_va(15u32)
+        accept_ex: resolve_va(18u32)
+        connect_ex: resolve_va(19u32)
+        get_accept_ex_sockaddrs: resolve_va(20u32)
+        transmit_file: resolve_va(21u32)
+    }
+}
+
+/// Register all 95 direct `ws2_32.dll` exports and 49 ordinals at `base_va + id * stride`.
+pub fn register_all_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> ExtensionThunks {
+    register_all_exports(mut reg) { id => base_va + id.to_u64() * stride }
+}
+
+/// Dispatch one entry in the full catalog by dense slot `id` (`0..ALL_SLOT_COUNT`).
+pub fn dispatch_ws2_by_id(
+    mut st: Ws2State,
+    id: u32,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    if legacy_export_from_id(id) is .Some(exp) {
+        return .Some(dispatch_ws2(mut st, exp, args))
+    }
+    let rax: u64 = match id {
+        22u32 => st.accept(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2))
+        23u32 => ret_i32(st.connect(arg_u64(args, 0), arg_u64(args, 1), arg_i32(args, 2)))
+        24u32 => ret_i32(st.getpeername(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)))
+        25u32 => ret_i32(st.ioctlsocket(arg_u64(args, 0), arg_u32(args, 1), arg_u64(args, 2)))
+        26u32 => inet_addr(arg_u64(args, 0)).to_u64()
+        27u32 => st.inet_ntoa(arg_u32(args, 0))
+        28u32 => ret_i32(st.listen(arg_u64(args, 0), arg_i32(args, 1)))
+        29u32 => ret_i32(st.recv(arg_u64(args, 0), arg_u64(args, 1), arg_i32(args, 2), arg_i32(args, 3)))
+        30u32 => ret_i32(st.recvfrom(
+            arg_u64(args, 0), arg_u64(args, 1), arg_i32(args, 2), arg_i32(args, 3),
+            arg_u64(args, 4), arg_u64(args, 5),
+        ))
+        31u32 => ret_i32(st.select(
+            arg_i32(args, 0), arg_u64(args, 1), arg_u64(args, 2), arg_u64(args, 3), arg_u64(args, 4),
+        ))
+        32u32 => ret_i32(st.send(arg_u64(args, 0), arg_u64(args, 1), arg_i32(args, 2), arg_i32(args, 3)))
+        33u32 => ret_i32(st.sendto(
+            arg_u64(args, 0), arg_u64(args, 1), arg_i32(args, 2), arg_i32(args, 3),
+            arg_u64(args, 4), arg_i32(args, 5),
+        ))
+        34u32 => ret_i32(st.shutdown(arg_u64(args, 0), arg_i32(args, 1)))
+        35u32 => st.gethostbyaddr(arg_u64(args, 0), arg_i32(args, 1), arg_i32(args, 2))
+        36u32 => st.gethostbyname(arg_u64(args, 0))
+        37u32 => st.getprotobyname(arg_u64(args, 0))
+        38u32 => st.getprotobynumber(arg_i32(args, 0))
+        39u32 => st.getservbyname(arg_u64(args, 0), arg_u64(args, 1))
+        40u32 => st.getservbyport(arg_i32(args, 0), arg_u64(args, 1))
+        41u32 => ret_i32(st.gethostname(arg_u64(args, 0), arg_i32(args, 1)))
+        42u32 => ret_i32(st.wsa_async_select(arg_u64(args, 0)))
+        43u32 => st.wsa_async_get_unsupported()
+        44u32 => st.wsa_async_get_unsupported()
+        45u32 => st.wsa_async_get_unsupported()
+        46u32 => st.wsa_async_get_unsupported()
+        47u32 => st.wsa_async_get_unsupported()
+        48u32 => st.wsa_async_get_unsupported()
+        49u32 => ret_i32(st.wsa_cancel_async_request(arg_u64(args, 0)))
+        50u32 => st.wsa_set_blocking_hook(arg_u64(args, 0))
+        51u32 => ret_i32(st.wsa_unhook_blocking_hook())
+        52u32 => ret_i32(st.wsa_cancel_blocking_call())
+        53u32 => ret_i32(st.wsa_is_blocking())
+        54u32 => ret_i32(wsa_fd_is_set(arg_u64(args, 0), arg_u64(args, 1)))
+        55u32 => ret_i32(wep(arg_i32(args, 0)))
+        56u32 => st.wsa_socket_a(
+            arg_i32(args, 0), arg_i32(args, 1), arg_i32(args, 2),
+            arg_u64(args, 3), arg_u32(args, 4), arg_u32(args, 5),
+        )
+        57u32 => st.wsa_socket_w(
+            arg_i32(args, 0), arg_i32(args, 1), arg_i32(args, 2),
+            arg_u64(args, 3), arg_u32(args, 4), arg_u32(args, 5),
+        )
+        58u32 => ret_i32(st.wsa_send(
+            arg_u64(args, 0), arg_u64(args, 1), arg_u32(args, 2), arg_u64(args, 3),
+            arg_u32(args, 4), arg_u64(args, 5), arg_u64(args, 6),
+        ))
+        59u32 => ret_i32(st.wsa_recv(
+            arg_u64(args, 0), arg_u64(args, 1), arg_u32(args, 2), arg_u64(args, 3),
+            arg_u64(args, 4), arg_u64(args, 5), arg_u64(args, 6),
+        ))
+        60u32 => ret_i32(st.wsa_send_to(
+            arg_u64(args, 0), arg_u64(args, 1), arg_u32(args, 2), arg_u64(args, 3),
+            arg_u32(args, 4), arg_u64(args, 5), arg_i32(args, 6), arg_u64(args, 7), arg_u64(args, 8),
+        ))
+        61u32 => ret_i32(st.wsa_recv_from(
+            arg_u64(args, 0), arg_u64(args, 1), arg_u32(args, 2), arg_u64(args, 3),
+            arg_u64(args, 4), arg_u64(args, 5), arg_u64(args, 6), arg_u64(args, 7), arg_u64(args, 8),
+        ))
+        62u32 => st.wsa_create_event()
+        63u32 => ret_i32(st.wsa_close_event(arg_u64(args, 0)))
+        64u32 => ret_i32(st.wsa_set_event(arg_u64(args, 0)))
+        65u32 => ret_i32(st.wsa_reset_event(arg_u64(args, 0)))
+        66u32 => {
+            let mode: WsaWaitMode = if arg_u32(args, 2) != 0u32 { .All } else { .Any }
+            st.wsa_wait_for_multiple_events(
+                arg_u32(args, 0), arg_u64(args, 1), mode,
+                arg_u32(args, 3), arg_u32(args, 4) != 0u32,
+            ).to_u64()
+        }
+        67u32 => ret_i32(st.wsa_event_select(arg_u64(args, 0), arg_u64(args, 1), arg_u32(args, 2)))
+        68u32 => ret_i32(st.wsa_enum_network_events(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)))
+        69u32 => ret_i32(st.wsa_poll(arg_u64(args, 0), arg_u32(args, 1), arg_i32(args, 2)))
+        70u32 => ret_i32(st.wsa_duplicate_socket_a(arg_u64(args, 0), arg_u32(args, 1), arg_u64(args, 2)))
+        71u32 => ret_i32(st.wsa_duplicate_socket_w(arg_u64(args, 0), arg_u32(args, 1), arg_u64(args, 2)))
+        72u32 => ret_i32(st.wsa_enum_protocols_a(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)))
+        73u32 => ret_i32(st.wsa_enum_protocols_w(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)))
+        74u32 => ret_i32(st.wsa_connect(
+            arg_u64(args, 0), arg_u64(args, 1), arg_i32(args, 2), arg_u64(args, 3),
+            arg_u64(args, 4), arg_u64(args, 5), arg_u64(args, 6),
+        ))
+        75u32 => st.wsa_accept(
+            arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2), arg_u64(args, 3), arg_u64(args, 4),
+        )
+        76u32 => ret_i32(st.wsa_address_to_string_a(
+            arg_u64(args, 0), arg_u32(args, 1), arg_u64(args, 2), arg_u64(args, 3), arg_u64(args, 4),
+        ))
+        77u32 => ret_i32(st.wsa_address_to_string_w(
+            arg_u64(args, 0), arg_u32(args, 1), arg_u64(args, 2), arg_u64(args, 3), arg_u64(args, 4),
+        ))
+        78u32 => ret_i32(st.wsa_string_to_address_a(
+            arg_u64(args, 0), arg_i32(args, 1), arg_u64(args, 2), arg_u64(args, 3), arg_u64(args, 4),
+        ))
+        79u32 => ret_i32(st.wsa_string_to_address_w(
+            arg_u64(args, 0), arg_i32(args, 1), arg_u64(args, 2), arg_u64(args, 3), arg_u64(args, 4),
+        ))
+        80u32 => ret_i32(st.wsa_get_qos_by_name(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)))
+        81u32 => ret_i32(st.getaddrinfo(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2), arg_u64(args, 3)))
+        82u32 => ret_i32(st.get_addr_info_w(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2), arg_u64(args, 3)))
+        83u32 => {
+            st.freeaddrinfo(arg_u64(args, 0))
+            0
+        }
+        84u32 => {
+            st.free_addr_info_w(arg_u64(args, 0))
+            0
+        }
+        85u32 => ret_i32(st.getnameinfo(
+            arg_u64(args, 0), arg_u32(args, 1), arg_u64(args, 2), arg_u32(args, 3),
+            arg_u64(args, 4), arg_u32(args, 5), arg_u32(args, 6),
+        ))
+        86u32 => ret_i32(st.get_name_info_w(
+            arg_u64(args, 0), arg_u32(args, 1), arg_u64(args, 2), arg_u32(args, 3),
+            arg_u64(args, 4), arg_u32(args, 5), arg_u32(args, 6),
+        ))
+        87u32 => ret_i32(inet_pton(arg_i32(args, 0), arg_u64(args, 1), arg_u64(args, 2)))
+        88u32 => ret_i32(inet_pton_w(arg_i32(args, 0), arg_u64(args, 1), arg_u64(args, 2)))
+        89u32 => inet_ntop(arg_i32(args, 0), arg_u64(args, 1), arg_u64(args, 2), arg_u64(args, 3))
+        90u32 => inet_ntop_w(arg_i32(args, 0), arg_u64(args, 1), arg_u64(args, 2), arg_u64(args, 3))
+        91u32 => htonll(arg_u64(args, 0))
+        92u32 => ntohll(arg_u64(args, 0))
+        93u32 => ret_i32(st.wsa_htonl(arg_u64(args, 0), arg_u32(args, 1), arg_u64(args, 2)))
+        94u32 => ret_i32(st.wsa_htons(arg_u64(args, 0), (arg_u64(args, 1) & 0xFFFF).to_u16(), arg_u64(args, 2)))
+        95u32 => ret_i32(st.wsa_ntohl(arg_u64(args, 0), arg_u32(args, 1), arg_u64(args, 2)))
+        96u32 => ret_i32(st.wsa_ntohs(arg_u64(args, 0), (arg_u64(args, 1) & 0xFFFF).to_u16(), arg_u64(args, 2)))
+        97u32 => ret_i32(st.wsa_send_disconnect(arg_u64(args, 0), arg_u64(args, 1)))
+        98u32 => ret_i32(st.wsa_recv_disconnect(arg_u64(args, 0), arg_u64(args, 1)))
+        99u32 => ret_i32(st.get_host_name_w(arg_u64(args, 0), arg_i32(args, 1)))
+        _ => return .None
+    }
+    .Some(rax)
+}
+
+/// Dispatch by exact `ws2_32.dll` ordinal, returning `.None` if unknown.
+pub fn dispatch_ws2_by_ordinal(
+    mut st: Ws2State,
+    ord: u16,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    let .Some(id) = lookup_ordinal(ord) else { return .None }
+    dispatch_ws2_by_id(mut st, id, args)
+}
+
+/// Dispatch by exact Win32 export name across the full 100-slot catalog, returning `.None` if unknown.
 pub fn dispatch_ws2_by_name(
     mut st: Ws2State,
     name: str,
     args: [u64],
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
-    let .Some(exp) = Ws2Export.from_name(name) else { return .None }
-    .Some(dispatch_ws2(mut st, exp, args))
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_ws2_by_id(mut st, id, args)
 }

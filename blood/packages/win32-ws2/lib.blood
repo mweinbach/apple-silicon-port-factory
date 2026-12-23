@@ -78,23 +78,45 @@ priv struct PendingRecvMsg {
     h_event: u64
     signal_slot: u64
     msg_va: u64
+    fromlen_va: u64
+    flags_out_va: u64
     name_va: u64
     name_cap: u32
     ctrl_va: u64
     ctrl_cap: u32
     want_ctrl: bool
+    is_dgram: bool
     buffers: Vec<WsaBuf>
     total_data_cap: u32
 }
 
+@derive(Copy, Eq, Show)
+priv struct EventSelectEntry {
+    h_event: u64
+    mask: u32
+}
+
 /// Instance-scoped Winsock2 runtime state (startup refcount, open sockets,
-/// in-flight overlapped receives, and extension thunk addresses).
+/// in-flight overlapped receives, guest-visible scratch/addrinfo slabs,
+/// standalone manual-reset `WSAEVENT`s, `WSAEventSelect` masks, and extension thunks).
 pub struct Ws2State {
     priv startup_count: u32
     priv sockets: Map<u64, SocketInfo>
     priv pending_ops: Vec<PendingRecvMsg>
     priv ext_thunks: ExtensionThunks
     priv destroyed: bool
+    priv scratch_va: u64
+    priv scratch_len: u64
+    priv addrinfo_allocs: Map<u64, u64>
+    priv event_slab_va: u64
+    priv event_slab_len: u64
+    priv events: Map<u64, u64>
+    priv free_event_slots: Vec<u64>
+    priv next_event_slot: u64
+    priv next_event_gen: u64
+    priv event_selects: Map<u64, EventSelectEntry>
+    priv dup_sockets: Map<u32, SocketInfo>
+    priv next_dup_token: u32
 }
 
 /// Construct a fresh, uninitialized `Ws2State` with zeroed extension thunks.
@@ -105,6 +127,18 @@ pub fn Ws2State.new() -> Ws2State {
         pending_ops: Vec.new()
         ext_thunks: ExtensionThunks {}
         destroyed: false
+        scratch_va: 0
+        scratch_len: 0
+        addrinfo_allocs: Map.new()
+        event_slab_va: 0
+        event_slab_len: 0
+        events: Map.new()
+        free_event_slots: Vec.new()
+        next_event_slot: 0
+        next_event_gen: 1
+        event_selects: Map.new()
+        dup_sockets: Map.new()
+        next_dup_token: 1
     }
 }
 
@@ -185,17 +219,42 @@ priv fn require_socket(st: Ws2State, sock: u64) -> Option<SocketInfo> needs { po
     .Some(info)
 }
 
-priv fn signal_overlapped_sync(overlapped_va: u64, internal_high: u64) needs { port_guest_mem.GuestMemSys, EventSignaler } {
+priv fn signal_wsa_or_host_event(st: Ws2State, h_event: u64) needs { port_guest_mem.GuestMemSys, EventSignaler } {
+    if h_event == 0 { return }
+    if st.events.get_cloned(h_event) is .Some(slot_va) {
+        if (try win32_rt_base.Event.from_addr(slot_va, .Manual)) is .Ok(ev) {
+            if (try ev.set()).is_err() {
+                wsa_set_last_error(WSA_INVALID_HANDLE)
+            }
+        }
+        return
+    }
+    EventSignaler.signal_event(h_event)
+}
+
+priv fn resolve_event_slot(st: Ws2State, h_event: u64) -> u64 needs { EventSignaler } {
+    if h_event == 0 { return 0 }
+    if st.events.get_cloned(h_event) is .Some(slot_va) {
+        return slot_va
+    }
+    EventSignaler.event_state_slot(h_event)
+}
+
+priv fn signal_overlapped_sync_st(
+    st: Ws2State,
+    overlapped_va: u64,
+    internal_high: u64,
+) needs { port_guest_mem.GuestMemSys, EventSignaler } {
     if overlapped_va == 0 { return }
     write_overlapped_status(overlapped_va, OV_STATUS_SUCCESS, internal_high)
     let h_event = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + OVERLAPPED_OFF_EVENT)
-    if h_event != 0 {
-        EventSignaler.signal_event(h_event)
-    }
+    signal_wsa_or_host_event(st, h_event)
 }
 
 priv fn map_win_in_flags(win_flags: u32, allow_peek: bool) -> Option<u32> {
-    let allowed = WIN_MSG_OOB | WIN_MSG_DONTROUTE | (if allow_peek { WIN_MSG_PEEK } else { 0u32 })
+    let allowed = WIN_MSG_OOB
+        | WIN_MSG_DONTROUTE
+        | (if allow_peek { WIN_MSG_PEEK | WIN_MSG_WAITALL } else { 0u32 })
     if (win_flags & (std.u32.MAX ^ allowed)) != 0u32 {
         return .None
     }
@@ -203,6 +262,7 @@ priv fn map_win_in_flags(win_flags: u32, allow_peek: bool) -> Option<u32> {
     if (win_flags & WIN_MSG_OOB) != 0u32 { out |= SHIM_FLAG_OOB }
     if (win_flags & WIN_MSG_PEEK) != 0u32 { out |= SHIM_FLAG_PEEK }
     if (win_flags & WIN_MSG_DONTROUTE) != 0u32 { out |= SHIM_FLAG_DONTROUTE }
+    if (win_flags & WIN_MSG_WAITALL) != 0u32 { out |= SHIM_FLAG_WAITALL }
     .Some(out)
 }
 
@@ -284,6 +344,9 @@ priv fn encode_outbound_ctrl(ctrl_va: u64, ctrl_len: u32) -> Result<Vec<u8>, u32
 /// guest memory. Returns `(copied_bytes, win_flags, truncated)`.
 priv fn apply_recvmsg_result(
     msg_va: u64,
+    fromlen_va: u64,
+    flags_out_va: u64,
+    is_dgram: bool,
     buffers: [WsaBuf],
     name_va: u64,
     name_cap: u32,
@@ -323,15 +386,19 @@ priv fn apply_recvmsg_result(
             if write_n > 0 {
                 port_guest_mem.GuestMemSys.write_from(name_va, win_sa[0..write_n], write_n)
             }
-            port_guest_mem.GuestMemSys.wr_u32(msg_va + WSAMSG_OFF_NAMELEN, write_n.to_u32())
-        } else {
+            if msg_va != 0 {
+                port_guest_mem.GuestMemSys.wr_u32(msg_va + WSAMSG_OFF_NAMELEN, write_n.to_u32())
+            } else if fromlen_va != 0 {
+                port_guest_mem.GuestMemSys.wr_u32(fromlen_va, win_sa_len)
+            }
+        } else if msg_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(msg_va + WSAMSG_OFF_NAMELEN, 0)
         }
     }
 
     let ctrunc = (shim_flags & SHIM_FLAG_CTRUNC) != 0u32
     let ctrl_written: u64 = 0
-    if want_ctrl {
+    if msg_va != 0 && want_ctrl {
         let clen = flat_ctrl_len.to_u64()
         let cend = if clen < flat_ctrl.len() { clen } else { flat_ctrl.len() }
         let cap = ctrl_cap.to_u64()
@@ -374,18 +441,22 @@ priv fn apply_recvmsg_result(
             pos += 8 + rlen_u64
         }
         port_guest_mem.GuestMemSys.wr_u32(msg_va + WSAMSG_OFF_CONTROL, ctrl_written.to_u32())
-    } else {
+    } else if msg_va != 0 {
         port_guest_mem.GuestMemSys.wr_u32(msg_va + WSAMSG_OFF_CONTROL, 0)
     }
 
-    let dtrunc = (shim_flags & SHIM_FLAG_TRUNC) != 0u32 || copied < avail
+    let dtrunc = is_dgram && ((shim_flags & SHIM_FLAG_TRUNC) != 0u32 || copied < avail)
     let win_flags: u32 = 0
     if ctrunc { win_flags |= WIN_MSG_CTRUNC }
     if dtrunc { win_flags |= WIN_MSG_TRUNC }
     if (shim_flags & SHIM_FLAG_OOB) != 0u32 { win_flags |= WIN_MSG_OOB }
     if (shim_flags & SHIM_FLAG_PEEK) != 0u32 { win_flags |= WIN_MSG_PEEK }
     if (shim_flags & SHIM_FLAG_DONTROUTE) != 0u32 { win_flags |= WIN_MSG_DONTROUTE }
-    port_guest_mem.GuestMemSys.wr_u32(msg_va + WSAMSG_OFF_FLAGS, win_flags)
+    if msg_va != 0 {
+        port_guest_mem.GuestMemSys.wr_u32(msg_va + WSAMSG_OFF_FLAGS, win_flags)
+    } else if flags_out_va != 0 {
+        port_guest_mem.GuestMemSys.wr_u32(flags_out_va, win_flags)
+    }
     (copied.to_u32(), win_flags, ctrunc || dtrunc)
 }
 
@@ -398,11 +469,16 @@ priv fn cancel_all_ops(mut st: Ws2State, suppress_signal: i32) needs { Ws2Sys } 
 }
 
 priv fn close_all_sockets(mut st: Ws2State) needs { Ws2Sys } {
-    let handles: Vec<u64> = Vec.with_capacity(st.sockets.len())
+    let handles: Vec<u64> = Vec.with_capacity(st.sockets.len() + st.dup_sockets.len())
     for info in st.sockets.values_view() {
         handles.push(info.handle)
     }
+    for info in st.dup_sockets.values_view() {
+        handles.push(info.handle)
+    }
     st.sockets.clear()
+    st.dup_sockets.clear()
+    st.event_selects.clear()
     let err: i32 = 0
     for h in handles {
         let _ = Ws2Sys.close(h, mut err)
@@ -532,6 +608,7 @@ pub fn Ws2State.closesocket(
         return SOCKET_ERROR
     }
     let _ = st.sockets.remove(sock)
+    let _ = st.event_selects.remove(sock)
     let err: i32 = 0
     let rc = Ws2Sys.close(sock, mut err)
 
@@ -547,7 +624,7 @@ pub fn Ws2State.closesocket(
                 }
             }
             if removed.signal_slot == 0 && removed.h_event != 0 {
-                EventSignaler.signal_event(removed.h_event)
+                signal_wsa_or_host_event(st, removed.h_event)
             }
         } else {
             i += 1
@@ -705,7 +782,8 @@ pub fn Ws2State.setsockopt(
     0
 }
 
-/// `WSAIoctl` — supports `SIO_GET_EXTENSION_FUNCTION_POINTER` and `SIO_KEEPALIVE_VALS`.
+/// `WSAIoctl` — supports `SIO_GET_EXTENSION_FUNCTION_POINTER`, `SIO_KEEPALIVE_VALS`,
+/// `FIONBIO`, `FIONREAD`, and `SIOCATMARK`.
 pub fn Ws2State.wsa_ioctl(
     st: Ws2State,
     sock: u64,
@@ -727,6 +805,38 @@ pub fn Ws2State.wsa_ioctl(
     if bytes_returned_va == 0 && overlapped_va == 0 {
         return fail_wsa(WSAEFAULT)
     }
+    if io_control_code == FIONBIO {
+        if in_buf_va == 0 || in_buf_len < 4u32 {
+            return fail_wsa(WSAEFAULT)
+        }
+        let nb: i32 = if port_guest_mem.GuestMemSys.rd_u32(in_buf_va) != 0u32 { 1 } else { 0 }
+        let err: i32 = 0
+        if Ws2Sys.set_nonblocking(sock, nb, mut err) < 0 {
+            return fail_errno(err)
+        }
+        if bytes_returned_va != 0 {
+            port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 0u32)
+        }
+        signal_overlapped_sync_st(st, overlapped_va, 0)
+        return 0
+    }
+    if io_control_code == FIONREAD || io_control_code == SIOCATMARK {
+        if out_buf_va == 0 || out_buf_len < 4u32 {
+            return fail_wsa(WSAEFAULT)
+        }
+        let cmd = if io_control_code == FIONREAD { SHIM_IOCTL_FIONREAD } else { SHIM_IOCTL_SIOCATMARK }
+        let val: u32 = 0
+        let err: i32 = 0
+        if Ws2Sys.ioctl_u32(sock, cmd, mut val, mut err) < 0 {
+            return fail_errno(err)
+        }
+        port_guest_mem.GuestMemSys.wr_u32(out_buf_va, val)
+        if bytes_returned_va != 0 {
+            port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 4u32)
+        }
+        signal_overlapped_sync_st(st, overlapped_va, 4)
+        return 0
+    }
     if io_control_code == SIO_GET_EXTENSION_FUNCTION_POINTER {
         if in_buf_va == 0 || in_buf_len.to_u64() < GUID_SIZE || out_buf_va == 0 || out_buf_len < 8u32 {
             return fail_wsa(WSAEFAULT)
@@ -740,7 +850,7 @@ pub fn Ws2State.wsa_ioctl(
         if bytes_returned_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 8u32)
         }
-        signal_overlapped_sync(overlapped_va, 8)
+        signal_overlapped_sync_st(st, overlapped_va, 8)
         return 0
     }
     if io_control_code == SIO_KEEPALIVE_VALS {
@@ -755,7 +865,7 @@ pub fn Ws2State.wsa_ioctl(
         if bytes_returned_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 0u32)
         }
-        signal_overlapped_sync(overlapped_va, 0)
+        signal_overlapped_sync_st(st, overlapped_va, 0)
         return 0
     }
     fail_wsa(WSAEOPNOTSUPP)
@@ -826,7 +936,7 @@ pub fn Ws2State.wsa_send_msg(
     let dummy: [u8; 1] = [0; 1]
     let data_slice: [u8] = if payload.is_empty() { dummy } else { payload.view_of() }
     let ctrl_slice: [u8] = if flat_ctrl.is_empty() { dummy } else { flat_ctrl.view_of() }
-    let blocking: i32 = if info.nonblocking { 0 } else { 1 }
+    let blocking: i32 = if Ws2Sys.is_nonblocking(info.handle) != 0 { 0 } else { 1 }
     let sent: u32 = 0
     let err: i32 = 0
     if Ws2Sys.sendmsg(
@@ -842,7 +952,7 @@ pub fn Ws2State.wsa_send_msg(
     if bytes_sent_va != 0 {
         port_guest_mem.GuestMemSys.wr_u32(bytes_sent_va, sent)
     }
-    signal_overlapped_sync(overlapped_va, sent.to_u64())
+    signal_overlapped_sync_st(st, overlapped_va, sent.to_u64())
     0
 }
 
@@ -915,7 +1025,8 @@ pub fn Ws2State.wsa_recv_msg(
 
     // Synchronous call on a blocking socket blocks inside `poll`; overlapped calls
     // probe non-blockingly first and spawn the pure-C worker on `EAGAIN`.
-    let blocking: i32 = if overlapped_va == 0 && !info.nonblocking { 1 } else { 0 }
+    let blocking: i32 = if overlapped_va == 0 && Ws2Sys.is_nonblocking(info.handle) == 0 { 1 } else { 0 }
+    let is_dgram = info.socktype == SOCK_DGRAM
     let rc = Ws2Sys.recvmsg(
         sock,
         mut data_buf.view_of_mut(), stage_cap, mut out_data_len,
@@ -926,7 +1037,7 @@ pub fn Ws2State.wsa_recv_msg(
     )
     if rc == 0 {
         let (copied, _, truncated) = apply_recvmsg_result(
-            msg_va, buffers.view_of(),
+            msg_va, 0, 0, is_dgram, buffers.view_of(),
             msg.name, msg.namelen.cast_unsigned(),
             msg.control.buf, msg.control.len, want_ctrl,
             data_buf.view_of(), out_data_len,
@@ -941,17 +1052,17 @@ pub fn Ws2State.wsa_recv_msg(
             if overlapped_va != 0 {
                 write_overlapped_status(overlapped_va, OV_STATUS_BUFFER_OVERFLOW, copied.to_u64())
                 let h_ev = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + OVERLAPPED_OFF_EVENT)
-                if h_ev != 0 { EventSignaler.signal_event(h_ev) }
+                signal_wsa_or_host_event(st, h_ev)
             }
             return fail_wsa(WSAEMSGSIZE)
         }
-        signal_overlapped_sync(overlapped_va, copied.to_u64())
+        signal_overlapped_sync_st(st, overlapped_va, copied.to_u64())
         return 0
     }
 
     if overlapped_va != 0 && Ws2Sys.errno_is_wouldblock(err) != 0 {
         let h_event = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + OVERLAPPED_OFF_EVENT)
-        let signal_slot = if h_event != 0 { EventSignaler.event_state_slot(h_event) } else { 0 }
+        let signal_slot = resolve_event_slot(st, h_event)
         let aligned_slot = if signal_slot != 0 && (signal_slot & 3) == 0 { signal_slot } else { 0 }
         write_overlapped_status(overlapped_va, OV_STATUS_PENDING, 0)
         let start_err: i32 = 0
@@ -969,11 +1080,14 @@ pub fn Ws2State.wsa_recv_msg(
             h_event
             signal_slot: aligned_slot
             msg_va
+            fromlen_va: 0
+            flags_out_va: 0
             name_va: msg.name
             name_cap: msg.namelen.cast_unsigned()
             ctrl_va: msg.control.buf
             ctrl_cap: msg.control.len
             want_ctrl
+            is_dgram
             buffers: move buffers
             total_data_cap: stage_cap
         })
@@ -1054,13 +1168,13 @@ pub fn Ws2State.wsa_get_overlapped_result(
             port_guest_mem.GuestMemSys.wr_u32(bytes_transferred_va, 0)
             port_guest_mem.GuestMemSys.wr_u32(flags_va, 0)
             if op.signal_slot == 0 && op.h_event != 0 {
-                EventSignaler.signal_event(op.h_event)
+                signal_wsa_or_host_event(st, op.h_event)
             }
             wsa_set_last_error(Ws2Sys.errno_to_wsa(out_errno))
             return win32_abi_core.FALSE
         }
         let (copied, win_flags, truncated) = apply_recvmsg_result(
-            op.msg_va, op.buffers.view_of(),
+            op.msg_va, op.fromlen_va, op.flags_out_va, op.is_dgram, op.buffers.view_of(),
             op.name_va, op.name_cap,
             op.ctrl_va, op.ctrl_cap, op.want_ctrl,
             data_buf.view_of(), out_data_len,
@@ -1073,7 +1187,7 @@ pub fn Ws2State.wsa_get_overlapped_result(
         port_guest_mem.GuestMemSys.wr_u32(bytes_transferred_va, copied)
         port_guest_mem.GuestMemSys.wr_u32(flags_va, win_flags)
         if op.signal_slot == 0 && op.h_event != 0 {
-            EventSignaler.signal_event(op.h_event)
+            signal_wsa_or_host_event(st, op.h_event)
         }
         if truncated {
             wsa_set_last_error(WSAEMSGSIZE)
@@ -1157,14 +1271,34 @@ pub fn wsa_set_socket_security(
     -1
 }
 
-/// Cancel and join all pending async ops, close all open sockets, and reset state.
+/// Cancel and join all pending async ops, close all open sockets, unmap owned
+/// guest-visible scratch/addrinfo/event pages, and reset state.
 /// Safe to call more than once. Does not write to guest memory or signal slots.
 pub fn Ws2State.destroy(mut st: Ws2State) needs { Ws2Sys } {
-    if st.destroyed && st.pending_ops.is_empty() && st.sockets.is_empty() {
-        return
-    }
     st.destroyed = true
     st.startup_count = 0u32
     cancel_all_ops(mut st, 1)
     close_all_sockets(mut st)
+    let ai_keys: Vec<u64> = Vec.with_capacity(st.addrinfo_allocs.len())
+    for k in st.addrinfo_allocs.keys_view() {
+        ai_keys.push(k)
+    }
+    for k in ai_keys {
+        if st.addrinfo_allocs.remove(k) is .Some(sz) {
+            Ws2Sys.vm_free_rw(k, sz)
+        }
+    }
+    if st.scratch_va != 0 {
+        Ws2Sys.vm_free_rw(st.scratch_va, st.scratch_len)
+        st.scratch_va = 0
+        st.scratch_len = 0
+    }
+    if st.event_slab_va != 0 {
+        Ws2Sys.vm_free_rw(st.event_slab_va, st.event_slab_len)
+        st.event_slab_va = 0
+        st.event_slab_len = 0
+    }
+    st.events.clear()
+    st.free_event_slots.clear()
+    st.next_event_slot = 0
 }

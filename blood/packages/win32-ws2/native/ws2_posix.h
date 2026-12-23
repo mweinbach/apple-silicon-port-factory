@@ -27,20 +27,42 @@ enum {
 };
 
 enum {
-    ASPF_WS2_SO_KEEPALIVE  = 1,
-    ASPF_WS2_SO_REUSEADDR  = 2,
-    ASPF_WS2_SO_RCVBUF     = 3,
-    ASPF_WS2_SO_SNDBUF     = 4,
-    ASPF_WS2_SO_BROADCAST  = 5,
-    ASPF_WS2_SO_ERROR      = 6,
-    ASPF_WS2_SO_TYPE       = 7,
-    ASPF_WS2_IP_PKTINFO    = 8,
-    ASPF_WS2_IP_TTL        = 9,
-    ASPF_WS2_IPV6_V6ONLY   = 10,
-    ASPF_WS2_IPV6_PKTINFO  = 11,
-    ASPF_WS2_TCP_NODELAY   = 12,
-    ASPF_WS2_TCP_KEEPALIVE = 13,
-    ASPF_WS2_TCP_KEEPINTVL = 14
+    ASPF_WS2_SO_KEEPALIVE         = 1,
+    ASPF_WS2_SO_REUSEADDR         = 2,
+    ASPF_WS2_SO_RCVBUF            = 3,
+    ASPF_WS2_SO_SNDBUF            = 4,
+    ASPF_WS2_SO_BROADCAST         = 5,
+    ASPF_WS2_SO_ERROR             = 6,
+    ASPF_WS2_SO_TYPE              = 7,
+    ASPF_WS2_IP_PKTINFO           = 8,
+    ASPF_WS2_IP_TTL               = 9,
+    ASPF_WS2_IPV6_V6ONLY          = 10,
+    ASPF_WS2_IPV6_PKTINFO         = 11,
+    ASPF_WS2_TCP_NODELAY          = 12,
+    ASPF_WS2_TCP_KEEPALIVE        = 13,
+    ASPF_WS2_TCP_KEEPINTVL        = 14,
+    ASPF_WS2_SO_DEBUG             = 15,
+    ASPF_WS2_SO_ACCEPTCONN        = 16,
+    ASPF_WS2_SO_DONTROUTE         = 17,
+    ASPF_WS2_SO_LINGER            = 18,
+    ASPF_WS2_SO_OOBINLINE         = 19,
+    ASPF_WS2_SO_DONTLINGER        = 20,
+    ASPF_WS2_SO_SNDTIMEO          = 21,
+    ASPF_WS2_SO_RCVTIMEO          = 22,
+    ASPF_WS2_IP_TOS               = 23,
+    ASPF_WS2_IP_MULTICAST_IF      = 24,
+    ASPF_WS2_IP_MULTICAST_TTL     = 25,
+    ASPF_WS2_IP_MULTICAST_LOOP    = 26,
+    ASPF_WS2_IP_ADD_MEMBERSHIP    = 27,
+    ASPF_WS2_IP_DROP_MEMBERSHIP   = 28,
+    ASPF_WS2_IP_DONTFRAGMENT      = 29,
+    ASPF_WS2_IPV6_UNICAST_HOPS    = 30,
+    ASPF_WS2_IPV6_MULTICAST_IF    = 31,
+    ASPF_WS2_IPV6_MULTICAST_HOPS  = 32,
+    ASPF_WS2_IPV6_MULTICAST_LOOP  = 33,
+    ASPF_WS2_IPV6_ADD_MEMBERSHIP  = 34,
+    ASPF_WS2_IPV6_DROP_MEMBERSHIP = 35,
+    ASPF_WS2_TCP_KEEPCNT          = 36
 };
 
 /* Canonical message flags (input and output). */
@@ -49,7 +71,55 @@ enum {
     ASPF_WS2_FLAG_TRUNC     = 1u << 1,
     ASPF_WS2_FLAG_OOB       = 1u << 2,
     ASPF_WS2_FLAG_PEEK      = 1u << 3,
-    ASPF_WS2_FLAG_DONTROUTE = 1u << 4
+    ASPF_WS2_FLAG_DONTROUTE = 1u << 4,
+    ASPF_WS2_FLAG_WAITALL   = 1u << 5
+};
+
+/* Canonical shutdown modes. */
+enum {
+    ASPF_WS2_SD_RECEIVE = 0,
+    ASPF_WS2_SD_SEND    = 1,
+    ASPF_WS2_SD_BOTH    = 2
+};
+
+/* Canonical ioctl query identifiers (aspf_ws2_ioctl_u32). */
+enum {
+    ASPF_WS2_IOCTL_FIONREAD   = 1,
+    ASPF_WS2_IOCTL_SIOCATMARK = 2
+};
+
+/* Canonical poll event bits (aspf_ws2_poll). */
+enum {
+    ASPF_WS2_POLL_IN     = 1u << 0,
+    ASPF_WS2_POLL_PRI    = 1u << 1,
+    ASPF_WS2_POLL_OUT    = 1u << 2,
+    ASPF_WS2_POLL_ERR    = 1u << 3,
+    ASPF_WS2_POLL_HUP    = 1u << 4,
+    ASPF_WS2_POLL_NVAL   = 1u << 5,
+    ASPF_WS2_POLL_RDNORM = 1u << 6,
+    ASPF_WS2_POLL_RDBAND = 1u << 7,
+    ASPF_WS2_POLL_WRNORM = 1u << 8,
+    ASPF_WS2_POLL_WRBAND = 1u << 9
+};
+
+/* Canonical getaddrinfo flags. */
+enum {
+    ASPF_WS2_AI_PASSIVE     = 1u << 0,
+    ASPF_WS2_AI_CANONNAME   = 1u << 1,
+    ASPF_WS2_AI_NUMERICHOST = 1u << 2,
+    ASPF_WS2_AI_NUMERICSERV = 1u << 3,
+    ASPF_WS2_AI_ALL         = 1u << 4,
+    ASPF_WS2_AI_ADDRCONFIG  = 1u << 5,
+    ASPF_WS2_AI_V4MAPPED    = 1u << 6
+};
+
+/* Canonical getnameinfo flags. */
+enum {
+    ASPF_WS2_NI_NOFQDN      = 1u << 0,
+    ASPF_WS2_NI_NUMERICHOST = 1u << 1,
+    ASPF_WS2_NI_NAMEREQD    = 1u << 2,
+    ASPF_WS2_NI_NUMERICSERV = 1u << 3,
+    ASPF_WS2_NI_DGRAM       = 1u << 4
 };
 
 /* Flat control-message record kinds: [u32 kind][u32 len][payload...]. */
@@ -141,6 +211,84 @@ int32_t aspf_ws2_errno_is_wouldblock(int32_t err);
 
 /* Returns 1 iff err is ECANCELED, 0 otherwise. */
 int32_t aspf_ws2_errno_is_canceled(int32_t err);
+
+/* Core BSD socket operations on generational handles. */
+int32_t aspf_ws2_listen(uint64_t sock, int32_t backlog, int32_t *out_errno);
+uint64_t aspf_ws2_accept(
+    uint64_t sock, uint8_t *out_addr, uint32_t *inout_len, int32_t blocking, int32_t *out_errno
+);
+int32_t aspf_ws2_connect(
+    uint64_t sock, const uint8_t *addr, uint32_t addr_len, int32_t blocking, int32_t *out_errno
+);
+int32_t aspf_ws2_getpeername(
+    uint64_t sock, uint8_t *out_addr, uint32_t *inout_len, int32_t *out_errno
+);
+int32_t aspf_ws2_shutdown(uint64_t sock, int32_t how, int32_t *out_errno);
+int32_t aspf_ws2_set_nonblocking(uint64_t sock, int32_t nonblocking, int32_t *out_errno);
+int32_t aspf_ws2_is_nonblocking(uint64_t sock);
+int32_t aspf_ws2_ioctl_u32(uint64_t sock, int32_t cmd, uint32_t *out_val, int32_t *out_errno);
+uint64_t aspf_ws2_dup(uint64_t sock, int32_t *out_errno);
+uint32_t aspf_ws2_current_pid(void);
+
+/* Polls up to 4096 sockets (plus each socket's close wakeup pipe).
+ * Returns ready count >= 0, or -1 on error (*out_errno set). */
+int32_t aspf_ws2_poll(
+    const uint64_t *socks, const uint32_t *events, uint32_t *out_revents,
+    uint32_t count, int32_t timeout_ms, int32_t *out_errno
+);
+
+/* Clears/reads cached connecting flag (returns 1 if socket was connecting and sets *out_err_wsa). */
+int32_t aspf_ws2_socket_flags(uint64_t sock, int32_t *out_listening, int32_t *out_connecting);
+void aspf_ws2_clear_connecting(uint64_t sock);
+
+/* Strictly RW (non-executable) anonymous pages for guest-visible scratch/addrinfo memory. */
+uint64_t aspf_ws2_vm_alloc_rw(uint64_t min_len, uint64_t *out_len);
+void aspf_ws2_vm_free_rw(uint64_t addr, uint64_t len);
+
+/* Address formatting/parsing and host/netdb lookups. */
+int32_t aspf_ws2_inet_pton(int32_t af, const uint8_t *src, uint32_t src_len, uint8_t *dst);
+int32_t aspf_ws2_inet_ntop(
+    int32_t af, const uint8_t *src, uint8_t *dst, uint32_t dst_cap, uint32_t *out_len
+);
+int32_t aspf_ws2_gethostname(uint8_t *dst, uint32_t dst_cap, uint32_t *out_len, int32_t *out_errno);
+
+/* Returns 0 on success, -2 if out_buf is too small (*out_len = required),
+ * or a positive WSA* error code on failure. */
+int32_t aspf_ws2_getaddrinfo(
+    const uint8_t *node, uint32_t node_len, int32_t has_node,
+    const uint8_t *serv, uint32_t serv_len, int32_t has_serv,
+    uint32_t flags, int32_t af, int32_t socktype, int32_t proto,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
+);
+
+/* Returns 0 on success or a positive WSA* error code on failure. */
+int32_t aspf_ws2_getnameinfo(
+    const uint8_t *addr, uint32_t addr_len,
+    uint8_t *host_buf, uint32_t host_cap, uint32_t *out_host_len, int32_t want_host,
+    uint8_t *serv_buf, uint32_t serv_cap, uint32_t *out_serv_len, int32_t want_serv,
+    uint32_t flags
+);
+
+/* Serializes protoent/servent into caller buffer; returns 0 on success, -1 on not found/error. */
+int32_t aspf_ws2_getprotobyname(
+    const uint8_t *name, uint32_t name_len, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
+);
+int32_t aspf_ws2_getprotobynumber(
+    int32_t number, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
+);
+int32_t aspf_ws2_getservbyname(
+    const uint8_t *name, uint32_t name_len,
+    const uint8_t *proto, uint32_t proto_len, int32_t has_proto,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
+);
+int32_t aspf_ws2_getservbyport(
+    int32_t port_be,
+    const uint8_t *proto, uint32_t proto_len, int32_t has_proto,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
+);
+
+/* Sleeps for ms milliseconds (used only for polling in multi-event wait). */
+void aspf_ws2_sleep_ms(uint32_t ms);
 
 #ifdef __cplusplus
 }

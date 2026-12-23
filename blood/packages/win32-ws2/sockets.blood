@@ -1,0 +1,1844 @@
+/// Core BSD socket exports (`#1..#23`), Winsock2 scatter/gather/event/poll/
+/// protocol exports, and legacy Winsock 1/2 async/blocking exports (`#101..#151`, `#500`).
+namespace win32_ws2
+
+// Exclusive top-byte tag (`0x77 << 56`, ASCII `'w'`) for standalone `WSAEVENT` handles.
+pub const WSA_EVENT_HANDLE_TAG_BYTE: u8 = 0x77
+pub const WSA_EVENT_HANDLE_TAG: u64 = 0x7700_0000_0000_0000
+priv const EVENT_SLAB_MIN_BYTES: u64 = 16_384
+priv const MAX_FD_SET_SCAN: u64 = 4096
+priv const MAX_POLL_FDS: u32 = 4096
+
+// Sentinel ProviderId GUID identifying same-process `WSADuplicateSocket*` tokens.
+priv fn dup_provider_guid() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x4153_5046
+        data2: 0x5753
+        data3: 0x3244
+        data4: [0x55, 0x50, 0x53, 0x4F, 0x43, 0x4B, 0x00, 0x01]
+    }
+}
+
+// Built-in MSAFD-compatible TCP/IP provider GUIDs for `WSAEnumProtocolsA/W`.
+priv fn tcp_v4_provider_guid() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xE70F_1AA0
+        data2: 0xAB8B
+        data3: 0x11CF
+        data4: [0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]
+    }
+}
+
+priv fn tcp_v6_provider_guid() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xF9EB_6042
+        data2: 0x3E7B
+        data3: 0x4E8A
+        data4: [0x9D, 0x2F, 0x1A, 0x73, 0x62, 0xB8, 0x4C, 0x01]
+    }
+}
+
+priv fn require_initialized(st: Ws2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !st.is_initialized() {
+        wsa_set_last_error(WSANOTINITIALISED)
+        return false
+    }
+    true
+}
+
+priv fn read_guest_sockaddr_darwin(
+    name_va: u64,
+    namelen: i32,
+) -> Result<([u8; 28], u32), u32> needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 || namelen < 2 {
+        return .Err(WSAEFAULT)
+    }
+    let n = namelen.cast_unsigned().to_u64()
+    let read_n = if n > 28 { 28 } else { n }
+    let raw: [u8; 28] = [0; 28]
+    port_guest_mem.GuestMemSys.read_into(name_va, mut raw[0..read_n], read_n)
+    let fam = std.bytes.load_u16_le(raw, 0)
+    if fam != AF_INET && fam != AF_INET6 {
+        return .Err(WSAEAFNOSUPPORT)
+    }
+    let .Some(pair) = win_sockaddr_to_darwin(raw[0..read_n]) else {
+        return .Err(WSAEFAULT)
+    }
+    .Ok(pair)
+}
+
+priv fn map_af_type_proto(af: i32, kind: i32, proto: i32) -> Result<(i32, i32, i32), u32> {
+    let shim_af = if af == AF_INET.to_i32() {
+        SHIM_AF_INET
+    } else if af == AF_INET6.to_i32() {
+        SHIM_AF_INET6
+    } else {
+        return .Err(WSAEAFNOSUPPORT)
+    }
+    let shim_type = if kind == SOCK_STREAM {
+        SHIM_SOCK_STREAM
+    } else if kind == SOCK_DGRAM {
+        SHIM_SOCK_DGRAM
+    } else {
+        return .Err(WSAESOCKTNOSUPPORT)
+    }
+    let shim_proto = if proto == 0 {
+        SHIM_PROTO_DEFAULT
+    } else if proto == IPPROTO_TCP {
+        SHIM_PROTO_TCP
+    } else if proto == IPPROTO_UDP {
+        SHIM_PROTO_UDP
+    } else {
+        return .Err(WSAEPROTONOSUPPORT)
+    }
+    .Ok((shim_af, shim_type, shim_proto))
+}
+
+priv fn set_socket_nonblocking_state(
+    mut st: Ws2State,
+    sock: u64,
+    info: SocketInfo,
+    nb: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    let err: i32 = 0
+    let nb_i: i32 = if nb { 1 } else { 0 }
+    if Ws2Sys.set_nonblocking(sock, nb_i, mut err) < 0 {
+        return fail_errno(err)
+    }
+    st.sockets.insert(sock, SocketInfo {
+        handle: info.handle
+        flags: info.flags
+        nonblocking: nb
+        family: info.family
+        socktype: info.socktype
+        protocol: info.protocol
+    })
+    0
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit byte-order helpers (no WSAStartup required)
+// ---------------------------------------------------------------------------
+
+/// `htonll` — host-to-network 64-bit byte swap.
+pub fn htonll(value: u64) -> u64 { bswap64(value) }
+/// `ntohll` — network-to-host 64-bit byte swap.
+pub fn ntohll(value: u64) -> u64 { bswap64(value) }
+
+// ---------------------------------------------------------------------------
+// Core BSD socket exports (`#1`, `#4`, `#5`, `#10`, `#13`, `#16`–`#20`, `#22`)
+// ---------------------------------------------------------------------------
+
+/// `listen` (`#13`) — places a stream socket in listening state.
+pub fn Ws2State.listen(
+    st: Ws2State,
+    sock: u64,
+    backlog: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if require_socket(st, sock).is_none() {
+        return SOCKET_ERROR
+    }
+    let err: i32 = 0
+    if Ws2Sys.listen(sock, backlog, mut err) < 0 {
+        return fail_errno(err)
+    }
+    0
+}
+
+/// `accept` (`#1`) — accepts a pending connection and translates the peer sockaddr.
+pub fn Ws2State.accept(
+    mut st: Ws2State,
+    sock: u64,
+    addr_va: u64,
+    addrlen_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    let .Some(info) = require_socket(st, sock) else { return INVALID_SOCKET }
+    if (addr_va != 0 && addrlen_va == 0) || (addr_va == 0 && addrlen_va != 0) {
+        wsa_set_last_error(WSAEFAULT)
+        return INVALID_SOCKET
+    }
+    let want_addr = addr_va != 0
+    let cap: u32 = 0
+    if want_addr {
+        let cap_i = port_guest_mem.GuestMemSys.rd_u32(addrlen_va).cast_signed()
+        if cap_i < 0 {
+            wsa_set_last_error(WSAEFAULT)
+            return INVALID_SOCKET
+        }
+        cap = cap_i.cast_unsigned()
+    }
+    let nb = Ws2Sys.is_nonblocking(sock) != 0
+    let blocking: i32 = if nb { 0 } else { 1 }
+    let darwin_sa: [u8; 28] = [0; 28]
+    let actual: u32 = 28
+    let err: i32 = 0
+    let nh = Ws2Sys.accept(sock, mut darwin_sa, mut actual, blocking, mut err)
+    if nh == 0 {
+        wsa_set_last_error(Ws2Sys.errno_to_wsa(err))
+        return INVALID_SOCKET
+    }
+    if want_addr {
+        let sn = if actual > 28u32 { 28u64 } else { actual.to_u64() }
+        let .Some((win_sa, win_len)) = darwin_sockaddr_to_win(darwin_sa[0..sn]) else {
+            let cerr: i32 = 0
+            let _ = Ws2Sys.close(nh, mut cerr)
+            wsa_set_last_error(WSAEAFNOSUPPORT)
+            return INVALID_SOCKET
+        }
+        if cap < win_len {
+            let cerr: i32 = 0
+            let _ = Ws2Sys.close(nh, mut cerr)
+            wsa_set_last_error(WSAEFAULT)
+            return INVALID_SOCKET
+        }
+        port_guest_mem.GuestMemSys.write_from(addr_va, win_sa[0..win_len.to_u64()], win_len.to_u64())
+        port_guest_mem.GuestMemSys.wr_u32(addrlen_va, win_len)
+    }
+    st.sockets.insert(nh, SocketInfo {
+        handle: nh
+        flags: info.flags
+        nonblocking: nb
+        family: info.family
+        socktype: info.socktype
+        protocol: info.protocol
+    })
+    if st.event_selects.get_cloned(sock) is .Some(es) {
+        st.event_selects.insert(nh, es)
+    }
+    nh
+}
+
+/// `connect` (`#4`) — connects to a peer (non-blocking `EINPROGRESS` maps to `WSAEWOULDBLOCK`).
+pub fn Ws2State.connect(
+    st: Ws2State,
+    sock: u64,
+    name_va: u64,
+    namelen: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if require_socket(st, sock).is_none() {
+        return SOCKET_ERROR
+    }
+    let (darwin_sa, darwin_len) = match read_guest_sockaddr_darwin(name_va, namelen) {
+        .Ok(p) => p
+        .Err(code) => return fail_wsa(code)
+    }
+    let blocking: i32 = if Ws2Sys.is_nonblocking(sock) != 0 { 0 } else { 1 }
+    let err: i32 = 0
+    if Ws2Sys.connect(sock, darwin_sa, darwin_len, blocking, mut err) < 0 {
+        return fail_errno(err)
+    }
+    0
+}
+
+/// `getpeername` (`#5`) — writes the translated Win64 peer sockaddr.
+pub fn Ws2State.getpeername(
+    st: Ws2State,
+    sock: u64,
+    name_va: u64,
+    namelen_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if require_socket(st, sock).is_none() {
+        return SOCKET_ERROR
+    }
+    if name_va == 0 || namelen_va == 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    let cap_i = port_guest_mem.GuestMemSys.rd_u32(namelen_va).cast_signed()
+    if cap_i < 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    let cap = cap_i.cast_unsigned()
+    let darwin_sa: [u8; 28] = [0; 28]
+    let actual: u32 = 28
+    let err: i32 = 0
+    if Ws2Sys.getpeername(sock, mut darwin_sa, mut actual, mut err) < 0 {
+        return fail_errno(err)
+    }
+    let sn = if actual > 28u32 { 28u64 } else { actual.to_u64() }
+    let .Some((win_sa, win_len)) = darwin_sockaddr_to_win(darwin_sa[0..sn]) else {
+        return fail_wsa(WSAEAFNOSUPPORT)
+    }
+    if cap < win_len {
+        return fail_wsa(WSAEFAULT)
+    }
+    port_guest_mem.GuestMemSys.write_from(name_va, win_sa[0..win_len.to_u64()], win_len.to_u64())
+    port_guest_mem.GuestMemSys.wr_u32(namelen_va, win_len)
+    0
+}
+
+/// `ioctlsocket` (`#10`) — supports `FIONBIO`, `FIONREAD`, and `SIOCATMARK`.
+pub fn Ws2State.ioctlsocket(
+    mut st: Ws2State,
+    sock: u64,
+    cmd: u32,
+    argp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    let .Some(info) = require_socket(st, sock) else { return SOCKET_ERROR }
+    if argp_va == 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    if cmd == FIONBIO {
+        let nb = port_guest_mem.GuestMemSys.rd_u32(argp_va) != 0u32
+        return set_socket_nonblocking_state(mut st, sock, info, nb)
+    }
+    if cmd == FIONREAD || cmd == SIOCATMARK {
+        let scmd = if cmd == FIONREAD { SHIM_IOCTL_FIONREAD } else { SHIM_IOCTL_SIOCATMARK }
+        let val: u32 = 0
+        let err: i32 = 0
+        if Ws2Sys.ioctl_u32(sock, scmd, mut val, mut err) < 0 {
+            return fail_errno(err)
+        }
+        port_guest_mem.GuestMemSys.wr_u32(argp_va, val)
+        return 0
+    }
+    fail_wsa(WSAEINVAL)
+}
+
+/// `shutdown` (`#22`) — disables sends and/or receives (`SD_RECEIVE`/`SD_SEND`/`SD_BOTH`).
+pub fn Ws2State.shutdown(
+    st: Ws2State,
+    sock: u64,
+    how: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if require_socket(st, sock).is_none() {
+        return SOCKET_ERROR
+    }
+    let show = if how == SD_RECEIVE {
+        SHIM_SD_RECEIVE
+    } else if how == SD_SEND {
+        SHIM_SD_SEND
+    } else if how == SD_BOTH {
+        SHIM_SD_BOTH
+    } else {
+        return fail_wsa(WSAEINVAL)
+    }
+    let err: i32 = 0
+    if Ws2Sys.shutdown(sock, show, mut err) < 0 {
+        return fail_errno(err)
+    }
+    0
+}
+
+priv fn send_raw(
+    st: Ws2State,
+    sock: u64,
+    buf_va: u64,
+    len: i32,
+    flags: i32,
+    to_va: u64,
+    tolen: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    let .Some(info) = require_socket(st, sock) else { return SOCKET_ERROR }
+    if len < 0 {
+        return fail_wsa(WSAEINVAL)
+    }
+    if len > 0 && buf_va == 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    if tolen < 0 || (tolen > 0 && to_va == 0) {
+        return fail_wsa(WSAEFAULT)
+    }
+    let .Some(shim_flags) = map_win_in_flags(flags.cast_unsigned(), false) else {
+        return fail_wsa(WSAEINVAL)
+    }
+    let darwin_sa: [u8; 28] = [0; 28]
+    let darwin_len: u32 = 0
+    if to_va != 0 && tolen > 0 {
+        match read_guest_sockaddr_darwin(to_va, tolen) {
+            .Ok((sa, slen)) => {
+                darwin_sa = sa
+                darwin_len = slen
+            }
+            .Err(code) => return fail_wsa(code)
+        }
+    }
+    let req = len.cast_unsigned().to_u64()
+    if info.socktype == SOCK_DGRAM && req > SHIM_MAX_DATA_CAP.to_u64() {
+        return fail_wsa(WSAEMSGSIZE)
+    }
+    let send_n = if req > SHIM_MAX_DATA_CAP.to_u64() { SHIM_MAX_DATA_CAP.to_u64() } else { req }
+    let payload: Vec<u8> = []
+    if send_n > 0 {
+        payload.resize_u8(send_n, 0)
+        port_guest_mem.GuestMemSys.read_into(buf_va, mut payload.view_of_mut(), send_n)
+    }
+    let dummy: [u8; 1] = [0; 1]
+    let data_slice: [u8] = if payload.is_empty() { dummy } else { payload.view_of() }
+    let blocking: i32 = if Ws2Sys.is_nonblocking(sock) != 0 { 0 } else { 1 }
+    let sent: u32 = 0
+    let err: i32 = 0
+    if Ws2Sys.sendmsg(
+        sock,
+        darwin_sa, darwin_len,
+        data_slice, send_n.to_u32(),
+        dummy, 0u32,
+        shim_flags, blocking,
+        mut sent, mut err,
+    ) < 0 {
+        return fail_errno(err)
+    }
+    sent.cast_signed()
+}
+
+/// `send` (`#19`) — sends bytes on a connected socket (`SO_NOSIGPIPE` set on creation).
+pub fn Ws2State.send(
+    st: Ws2State,
+    sock: u64,
+    buf_va: u64,
+    len: i32,
+    flags: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    send_raw(st, sock, buf_va, len, flags, 0, 0)
+}
+
+/// `sendto` (`#20`) — sends bytes to an optional translated destination address.
+pub fn Ws2State.sendto(
+    st: Ws2State,
+    sock: u64,
+    buf_va: u64,
+    len: i32,
+    flags: i32,
+    to_va: u64,
+    tolen: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    send_raw(st, sock, buf_va, len, flags, to_va, tolen)
+}
+
+priv fn recv_raw(
+    st: Ws2State,
+    sock: u64,
+    buf_va: u64,
+    len: i32,
+    flags: i32,
+    from_va: u64,
+    fromlen_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    let .Some(info) = require_socket(st, sock) else { return SOCKET_ERROR }
+    if len < 0 {
+        return fail_wsa(WSAEINVAL)
+    }
+    if len > 0 && buf_va == 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    if from_va != 0 && fromlen_va == 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    let want_from = from_va != 0
+    let from_cap: u32 = 0
+    if want_from {
+        let fc_i = port_guest_mem.GuestMemSys.rd_u32(fromlen_va).cast_signed()
+        if fc_i < 0 {
+            return fail_wsa(WSAEFAULT)
+        }
+        from_cap = fc_i.cast_unsigned()
+    }
+    let .Some(shim_flags) = map_win_in_flags(flags.cast_unsigned(), true) else {
+        return fail_wsa(WSAEINVAL)
+    }
+    let req = len.cast_unsigned().to_u64()
+    let stage_cap: u32 = if req > SHIM_MAX_DATA_CAP.to_u64() { SHIM_MAX_DATA_CAP } else { req.to_u32() }
+    let data_buf: Vec<u8> = []
+    data_buf.resize_u8(if stage_cap > 0u32 { stage_cap.to_u64() } else { 1 }, 0)
+    let name_buf: [u8; 28] = [0; 28]
+    let ctrl_dummy: [u8; 1] = [0; 1]
+    let out_data_len: u32 = 0
+    let out_name_len: u32 = 0
+    let out_ctrl_len: u32 = 0
+    let out_flags: u32 = 0
+    let err: i32 = 0
+    let blocking: i32 = if Ws2Sys.is_nonblocking(sock) != 0 { 0 } else { 1 }
+    let name_cap: u32 = if want_from { SHIM_MAX_NAME_CAP } else { 0u32 }
+    if Ws2Sys.recvmsg(
+        sock,
+        mut data_buf.view_of_mut(), stage_cap, mut out_data_len,
+        mut name_buf, name_cap, mut out_name_len,
+        mut ctrl_dummy, 0u32, mut out_ctrl_len,
+        shim_flags, 0, blocking,
+        mut out_flags, mut err,
+    ) < 0 {
+        return fail_errno(err)
+    }
+    let copy_n = if out_data_len < stage_cap { out_data_len.to_u64() } else { stage_cap.to_u64() }
+    if copy_n > 0 {
+        let dv = data_buf.view_of()
+        port_guest_mem.GuestMemSys.write_from(buf_va, dv[0..copy_n], copy_n)
+    }
+    if want_from && out_name_len > 0u32 {
+        let sn = if out_name_len > 28u32 { 28u64 } else { out_name_len.to_u64() }
+        if darwin_sockaddr_to_win(name_buf[0..sn]) is .Some((win_sa, win_len)) {
+            if from_cap < win_len {
+                port_guest_mem.GuestMemSys.wr_u32(fromlen_va, win_len)
+                return fail_wsa(WSAEFAULT)
+            }
+            port_guest_mem.GuestMemSys.write_from(from_va, win_sa[0..win_len.to_u64()], win_len.to_u64())
+            port_guest_mem.GuestMemSys.wr_u32(fromlen_va, win_len)
+        }
+    }
+    if info.socktype == SOCK_DGRAM && (out_flags & SHIM_FLAG_TRUNC) != 0u32 {
+        return fail_wsa(WSAEMSGSIZE)
+    }
+    copy_n.to_u32().cast_signed()
+}
+
+/// `recv` (`#16`) — receives bytes from a connected socket.
+pub fn Ws2State.recv(
+    st: Ws2State,
+    sock: u64,
+    buf_va: u64,
+    len: i32,
+    flags: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    recv_raw(st, sock, buf_va, len, flags, 0, 0)
+}
+
+/// `recvfrom` (`#17`) — receives bytes and writes the optional translated source address.
+pub fn Ws2State.recvfrom(
+    st: Ws2State,
+    sock: u64,
+    buf_va: u64,
+    len: i32,
+    flags: i32,
+    from_va: u64,
+    fromlen_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    recv_raw(st, sock, buf_va, len, flags, from_va, fromlen_va)
+}
+
+priv fn read_fd_set(set_va: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u64> = []
+    if set_va == 0 { return out }
+    let cnt = port_guest_mem.GuestMemSys.rd_u32(set_va).to_u64()
+    let lim = if cnt > MAX_FD_SET_SCAN { MAX_FD_SET_SCAN } else { cnt }
+    for i in 0u64..lim {
+        out.push(port_guest_mem.GuestMemSys.rd_u64(set_va + 8u64 + i * 8u64))
+    }
+    out
+}
+
+priv fn write_fd_set(set_va: u64, fds: [u64]) needs { port_guest_mem.GuestMemSys } {
+    if set_va == 0 { return }
+    let n = fds.len()
+    port_guest_mem.GuestMemSys.wr_u32(set_va, n.to_u32())
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u64(set_va + 8u64 + i * 8u64, fds[i])
+    }
+}
+
+priv fn add_poll_sock(
+    mut unique: Vec<u64>,
+    mut masks: Vec<u32>,
+    mut index: Map<u64, u64>,
+    sock: u64,
+    bit: u32,
+) {
+    if index.get_cloned(sock) is .Some(pos) {
+        masks[pos] |= bit
+    } else {
+        let pos = unique.len()
+        unique.push(sock)
+        masks.push(bit)
+        index.insert(sock, pos)
+    }
+}
+
+/// `select` (`#18`) — Win64 `fd_set` (`{ u32 fd_count, pad[4], u64 fd_array[] }`)
+/// and 8-byte LLP64 `timeval` (`{ i32 tv_sec, i32 tv_usec }`), backed by `poll(2)`.
+pub fn Ws2State.select(
+    st: Ws2State,
+    _nfds: i32,
+    readfds_va: u64,
+    writefds_va: u64,
+    exceptfds_va: u64,
+    timeout_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if !require_initialized(st) {
+        return SOCKET_ERROR
+    }
+    let timeout_ms: i32 = -1
+    if timeout_va != 0 {
+        let sec = port_guest_mem.GuestMemSys.rd_u32(timeout_va).cast_signed()
+        let usec = port_guest_mem.GuestMemSys.rd_u32(timeout_va + 4u64).cast_signed()
+        if sec < 0 || usec < 0 || usec >= 1_000_000 {
+            return fail_wsa(WSAEINVAL)
+        }
+        let ms_u64 = sec.to_u64() * 1000u64 + ((usec.to_u64() + 999u64) / 1000u64)
+        timeout_ms = if ms_u64 > std.i32.MAX.to_u64() { std.i32.MAX } else { ms_u64.to_u32().cast_signed() }
+    }
+    let rfds = read_fd_set(readfds_va)
+    let wfds = read_fd_set(writefds_va)
+    let efds = read_fd_set(exceptfds_va)
+    if rfds.is_empty() && wfds.is_empty() && efds.is_empty() {
+        return fail_wsa(WSAEINVAL)
+    }
+    let unique: Vec<u64> = []
+    let masks: Vec<u32> = []
+    let index: Map<u64, u64> = Map.new()
+    for s in rfds.view_of() {
+        if !st.sockets.contains(s) { return fail_wsa(WSAENOTSOCK) }
+        add_poll_sock(mut unique, mut masks, mut index, s, SHIM_POLL_IN)
+    }
+    for s in wfds.view_of() {
+        if !st.sockets.contains(s) { return fail_wsa(WSAENOTSOCK) }
+        add_poll_sock(mut unique, mut masks, mut index, s, SHIM_POLL_OUT)
+    }
+    for s in efds.view_of() {
+        if !st.sockets.contains(s) { return fail_wsa(WSAENOTSOCK) }
+        add_poll_sock(mut unique, mut masks, mut index, s, SHIM_POLL_PRI)
+    }
+    let n = unique.len()
+    if n > MAX_POLL_FDS.to_u64() {
+        return fail_wsa(WSAEINVAL)
+    }
+    let connecting: Vec<bool> = Vec.with_capacity(n)
+    let revents: Vec<u32> = Vec.with_capacity(n)
+    for s in unique.view_of() {
+        let is_l: i32 = 0
+        let is_c: i32 = 0
+        let _ = Ws2Sys.socket_flags(s, mut is_l, mut is_c)
+        connecting.push(is_c != 0)
+        revents.push(0u32)
+    }
+    let err: i32 = 0
+    let pr = Ws2Sys.poll(unique.view_of(), masks.view_of(), mut revents.view_of_mut(), n.to_u32(), timeout_ms, mut err)
+    if pr < 0 {
+        return fail_errno(err)
+    }
+    for rv in revents.view_of() {
+        if (rv & SHIM_POLL_NVAL) != 0u32 {
+            return fail_wsa(WSAENOTSOCK)
+        }
+    }
+    let out_r: Vec<u64> = []
+    for s in rfds.view_of() {
+        if index.get_cloned(s) is .Some(pos) {
+            let rv = revents[pos]
+            if (rv & (SHIM_POLL_IN | SHIM_POLL_HUP | SHIM_POLL_ERR)) != 0u32 {
+                out_r.push(s)
+            }
+        }
+    }
+    let out_w: Vec<u64> = []
+    for s in wfds.view_of() {
+        if index.get_cloned(s) is .Some(pos) {
+            let rv = revents[pos]
+            let failed_conn = connecting[pos] && (rv & (SHIM_POLL_ERR | SHIM_POLL_HUP)) != 0u32
+            if !failed_conn && (rv & SHIM_POLL_OUT) != 0u32 {
+                out_w.push(s)
+            }
+        }
+    }
+    let out_e: Vec<u64> = []
+    for s in efds.view_of() {
+        if index.get_cloned(s) is .Some(pos) {
+            let rv = revents[pos]
+            let failed_conn = connecting[pos] && (rv & (SHIM_POLL_ERR | SHIM_POLL_HUP)) != 0u32
+            if (rv & SHIM_POLL_PRI) != 0u32 || failed_conn {
+                out_e.push(s)
+            }
+        }
+    }
+    write_fd_set(readfds_va, out_r.view_of())
+    write_fd_set(writefds_va, out_w.view_of())
+    write_fd_set(exceptfds_va, out_e.view_of())
+    (out_r.len() + out_w.len() + out_e.len()).to_u32().cast_signed()
+}
+
+/// `__WSAFDIsSet` (`#151`) — tests membership in a Win64 `fd_set`.
+pub fn wsa_fd_is_set(fd: u64, set_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if set_va == 0 { return 0 }
+    let cnt = port_guest_mem.GuestMemSys.rd_u32(set_va).to_u64()
+    let lim = if cnt > MAX_FD_SET_SCAN { MAX_FD_SET_SCAN } else { cnt }
+    for i in 0u64..lim {
+        if port_guest_mem.GuestMemSys.rd_u64(set_va + 8u64 + i * 8u64) == fd {
+            return 1
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Winsock2 socket creation, gather/scatter I/O, connect/accept, poll
+// ---------------------------------------------------------------------------
+
+/// `WSASocketA` / `WSASocketW` shared implementation.
+priv fn wsa_socket_impl(
+    mut st: Ws2State,
+    af_in: i32,
+    kind_in: i32,
+    proto_in: i32,
+    proto_info_va: u64,
+    group: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if !require_initialized(st) {
+        return INVALID_SOCKET
+    }
+    if group != 0u32 {
+        wsa_set_last_error(WSAEOPNOTSUPP)
+        return INVALID_SOCKET
+    }
+    let af = af_in
+    let kind = kind_in
+    let proto = proto_in
+    if proto_info_va != 0 {
+        let pguid = read_guid_guest(proto_info_va + 20u64)
+        let reserved = port_guest_mem.GuestMemSys.rd_u32(proto_info_va + 112u64)
+        if pguid == dup_provider_guid() && reserved != 0u32 {
+            let .Some(dup_info) = st.dup_sockets.remove(reserved) else {
+                wsa_set_last_error(WSAEINVAL)
+                return INVALID_SOCKET
+            }
+            let new_info = SocketInfo {
+                handle: dup_info.handle
+                flags
+                nonblocking: dup_info.nonblocking
+                family: dup_info.family
+                socktype: dup_info.socktype
+                protocol: dup_info.protocol
+            }
+            st.sockets.insert(dup_info.handle, new_info)
+            return dup_info.handle
+        }
+        if af == FROM_PROTOCOL_INFO {
+            af = port_guest_mem.GuestMemSys.rd_u32(proto_info_va + 76u64).cast_signed()
+        }
+        if kind == FROM_PROTOCOL_INFO {
+            kind = port_guest_mem.GuestMemSys.rd_u32(proto_info_va + 88u64).cast_signed()
+        }
+        if proto == FROM_PROTOCOL_INFO {
+            proto = port_guest_mem.GuestMemSys.rd_u32(proto_info_va + 92u64).cast_signed()
+        }
+    }
+    let (shim_af, shim_type, shim_proto) = match map_af_type_proto(af, kind, proto) {
+        .Ok(t) => t
+        .Err(code) => {
+            wsa_set_last_error(code)
+            return INVALID_SOCKET
+        }
+    }
+    let err: i32 = 0
+    let handle = Ws2Sys.socket(shim_af, shim_type, shim_proto, mut err)
+    if handle == 0 {
+        wsa_set_last_error(Ws2Sys.errno_to_wsa(err))
+        return INVALID_SOCKET
+    }
+    st.sockets.insert(handle, SocketInfo {
+        handle
+        flags
+        nonblocking: false
+        family: af.to_u16()
+        socktype: kind
+        protocol: proto
+    })
+    handle
+}
+
+/// `WSASocketA`.
+pub fn Ws2State.wsa_socket_a(
+    mut st: Ws2State,
+    af: i32,
+    kind: i32,
+    proto: i32,
+    proto_info_va: u64,
+    group: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    wsa_socket_impl(mut st, af, kind, proto, proto_info_va, group, flags)
+}
+
+/// `WSASocketW`.
+pub fn Ws2State.wsa_socket_w(
+    mut st: Ws2State,
+    af: i32,
+    kind: i32,
+    proto: i32,
+    proto_info_va: u64,
+    group: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    wsa_socket_impl(mut st, af, kind, proto, proto_info_va, group, flags)
+}
+
+priv fn wsa_send_impl(
+    st: Ws2State,
+    sock: u64,
+    buffers_va: u64,
+    buffer_count: u32,
+    bytes_sent_va: u64,
+    flags: u32,
+    to_va: u64,
+    tolen: i32,
+    overlapped_va: u64,
+    completion_routine_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    let .Some(info) = require_socket(st, sock) else { return SOCKET_ERROR }
+    if completion_routine_va != 0 {
+        return fail_wsa(WSAEOPNOTSUPP)
+    }
+    if bytes_sent_va == 0 && overlapped_va == 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    if tolen < 0 || (tolen > 0 && to_va == 0) {
+        return fail_wsa(WSAEFAULT)
+    }
+    let .Some(shim_flags) = map_win_in_flags(flags, false) else {
+        return fail_wsa(WSAEINVAL)
+    }
+    let darwin_sa: [u8; 28] = [0; 28]
+    let darwin_len: u32 = 0
+    if to_va != 0 && tolen > 0 {
+        match read_guest_sockaddr_darwin(to_va, tolen) {
+            .Ok((sa, slen)) => {
+                darwin_sa = sa
+                darwin_len = slen
+            }
+            .Err(code) => return fail_wsa(code)
+        }
+    }
+    let (buffers, total_len) = match read_guest_wsabufs(buffers_va, buffer_count) {
+        .Ok(pair) => move pair
+        .Err(code) => return fail_wsa(code)
+    }
+    if info.socktype == SOCK_DGRAM && total_len > SHIM_MAX_DATA_CAP.to_u64() {
+        return fail_wsa(WSAEMSGSIZE)
+    }
+    let send_cap = if total_len > SHIM_MAX_DATA_CAP.to_u64() { SHIM_MAX_DATA_CAP.to_u64() } else { total_len }
+    let payload: Vec<u8> = []
+    if send_cap > 0 {
+        payload.resize_u8(send_cap, 0)
+        let off: u64 = 0
+        let pv = payload.view_of_mut()
+        for b in buffers.view_of() {
+            if off >= send_cap { break }
+            let rem = send_cap - off
+            let blen = b.len.to_u64()
+            let take = if blen < rem { blen } else { rem }
+            if take > 0 {
+                port_guest_mem.GuestMemSys.read_into(b.buf, mut pv[off..(off + take)], take)
+                off += take
+            }
+        }
+    }
+    let dummy: [u8; 1] = [0; 1]
+    let data_slice: [u8] = if payload.is_empty() { dummy } else { payload.view_of() }
+    let blocking: i32 = if overlapped_va == 0 && Ws2Sys.is_nonblocking(sock) == 0 { 1 } else { 0 }
+    let sent: u32 = 0
+    let err: i32 = 0
+    if Ws2Sys.sendmsg(
+        sock,
+        darwin_sa, darwin_len,
+        data_slice, send_cap.to_u32(),
+        dummy, 0u32,
+        shim_flags, blocking,
+        mut sent, mut err,
+    ) < 0 {
+        if overlapped_va != 0 && Ws2Sys.errno_is_wouldblock(err) != 0 {
+            return fail_wsa(WSAEOPNOTSUPP)
+        }
+        return fail_errno(err)
+    }
+    if bytes_sent_va != 0 {
+        port_guest_mem.GuestMemSys.wr_u32(bytes_sent_va, sent)
+    }
+    signal_overlapped_sync_st(st, overlapped_va, sent.to_u64())
+    0
+}
+
+/// `WSASend`.
+pub fn Ws2State.wsa_send(
+    st: Ws2State,
+    sock: u64,
+    buffers_va: u64,
+    buffer_count: u32,
+    bytes_sent_va: u64,
+    flags: u32,
+    overlapped_va: u64,
+    completion_routine_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    wsa_send_impl(st, sock, buffers_va, buffer_count, bytes_sent_va, flags, 0, 0, overlapped_va, completion_routine_va)
+}
+
+/// `WSASendTo`.
+pub fn Ws2State.wsa_send_to(
+    st: Ws2State,
+    sock: u64,
+    buffers_va: u64,
+    buffer_count: u32,
+    bytes_sent_va: u64,
+    flags: u32,
+    to_va: u64,
+    tolen: i32,
+    overlapped_va: u64,
+    completion_routine_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    wsa_send_impl(st, sock, buffers_va, buffer_count, bytes_sent_va, flags, to_va, tolen, overlapped_va, completion_routine_va)
+}
+
+priv fn wsa_recv_impl(
+    mut st: Ws2State,
+    sock: u64,
+    buffers_va: u64,
+    buffer_count: u32,
+    bytes_recvd_va: u64,
+    flags_va: u64,
+    from_va: u64,
+    fromlen_va: u64,
+    overlapped_va: u64,
+    completion_routine_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    let .Some(info) = require_socket(st, sock) else { return SOCKET_ERROR }
+    if completion_routine_va != 0 {
+        return fail_wsa(WSAEOPNOTSUPP)
+    }
+    if flags_va == 0 || (bytes_recvd_va == 0 && overlapped_va == 0) {
+        return fail_wsa(WSAEFAULT)
+    }
+    if from_va != 0 && fromlen_va == 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    if overlapped_va != 0 {
+        for p in st.pending_ops.view_of() {
+            if p.ov_va == overlapped_va {
+                return fail_wsa(WSAEINVAL)
+            }
+        }
+    }
+    let from_cap: u32 = 0
+    if from_va != 0 {
+        let fc_i = port_guest_mem.GuestMemSys.rd_u32(fromlen_va).cast_signed()
+        if fc_i < 0 {
+            return fail_wsa(WSAEFAULT)
+        }
+        from_cap = fc_i.cast_unsigned()
+    }
+    let in_flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+    let .Some(shim_flags) = map_win_in_flags(in_flags, true) else {
+        return fail_wsa(WSAEINVAL)
+    }
+    let (buffers, total_len) = match read_guest_wsabufs(buffers_va, buffer_count) {
+        .Ok(pair) => move pair
+        .Err(code) => return fail_wsa(code)
+    }
+    let stage_cap: u32 = if total_len > SHIM_MAX_DATA_CAP.to_u64() { SHIM_MAX_DATA_CAP } else { total_len.to_u32() }
+    let name_cap: u32 = if from_va != 0 && from_cap > 0u32 {
+        if from_cap > SHIM_MAX_NAME_CAP { SHIM_MAX_NAME_CAP } else { from_cap }
+    } else {
+        0u32
+    }
+    let data_buf: Vec<u8> = []
+    data_buf.resize_u8(if stage_cap > 0u32 { stage_cap.to_u64() } else { 1 }, 0)
+    let name_buf: [u8; 28] = [0; 28]
+    let ctrl_dummy: [u8; 1] = [0; 1]
+    let out_data_len: u32 = 0
+    let out_name_len: u32 = 0
+    let out_ctrl_len: u32 = 0
+    let out_flags: u32 = 0
+    let err: i32 = 0
+    let is_dgram = info.socktype == SOCK_DGRAM
+    let blocking: i32 = if overlapped_va == 0 && Ws2Sys.is_nonblocking(sock) == 0 { 1 } else { 0 }
+    let rc = Ws2Sys.recvmsg(
+        sock,
+        mut data_buf.view_of_mut(), stage_cap, mut out_data_len,
+        mut name_buf, name_cap, mut out_name_len,
+        mut ctrl_dummy, 0u32, mut out_ctrl_len,
+        shim_flags, 0, blocking,
+        mut out_flags, mut err,
+    )
+    if rc == 0 {
+        let (copied, _, truncated) = apply_recvmsg_result(
+            0, fromlen_va, flags_va, is_dgram, buffers.view_of(),
+            from_va, from_cap,
+            0, 0u32, false,
+            data_buf.view_of(), out_data_len,
+            name_buf, out_name_len,
+            ctrl_dummy, 0u32,
+            out_flags,
+        )
+        if bytes_recvd_va != 0 {
+            port_guest_mem.GuestMemSys.wr_u32(bytes_recvd_va, copied)
+        }
+        if truncated {
+            if overlapped_va != 0 {
+                write_overlapped_status(overlapped_va, OV_STATUS_BUFFER_OVERFLOW, copied.to_u64())
+                let h_ev = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + OVERLAPPED_OFF_EVENT)
+                signal_wsa_or_host_event(st, h_ev)
+            }
+            return fail_wsa(WSAEMSGSIZE)
+        }
+        signal_overlapped_sync_st(st, overlapped_va, copied.to_u64())
+        return 0
+    }
+    if overlapped_va != 0 && Ws2Sys.errno_is_wouldblock(err) != 0 {
+        let h_event = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + OVERLAPPED_OFF_EVENT)
+        let signal_slot = resolve_event_slot(st, h_event)
+        let aligned_slot = if signal_slot != 0 && (signal_slot & 3) == 0 { signal_slot } else { 0 }
+        write_overlapped_status(overlapped_va, OV_STATUS_PENDING, 0)
+        let start_err: i32 = 0
+        let op_handle = Ws2Sys.async_recvmsg_start(
+            sock, shim_flags, stage_cap, name_cap, 0, aligned_slot, mut start_err,
+        )
+        if op_handle == 0 {
+            write_overlapped_status(overlapped_va, OV_STATUS_UNSUCCESSFUL, 0)
+            return fail_errno(start_err)
+        }
+        st.pending_ops.push(PendingRecvMsg {
+            op_handle
+            sock
+            ov_va: overlapped_va
+            h_event
+            signal_slot: aligned_slot
+            msg_va: 0
+            fromlen_va
+            flags_out_va: flags_va
+            name_va: from_va
+            name_cap: from_cap
+            ctrl_va: 0
+            ctrl_cap: 0u32
+            want_ctrl: false
+            is_dgram
+            buffers: move buffers
+            total_data_cap: stage_cap
+        })
+        return fail_wsa(WSA_IO_PENDING)
+    }
+    fail_errno(err)
+}
+
+/// `WSARecv` — synchronous or async overlapped scatter receive.
+pub fn Ws2State.wsa_recv(
+    mut st: Ws2State,
+    sock: u64,
+    buffers_va: u64,
+    buffer_count: u32,
+    bytes_recvd_va: u64,
+    flags_va: u64,
+    overlapped_va: u64,
+    completion_routine_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    wsa_recv_impl(mut st, sock, buffers_va, buffer_count, bytes_recvd_va, flags_va, 0, 0, overlapped_va, completion_routine_va)
+}
+
+/// `WSARecvFrom` — synchronous or async overlapped scatter receive with peer address.
+pub fn Ws2State.wsa_recv_from(
+    mut st: Ws2State,
+    sock: u64,
+    buffers_va: u64,
+    buffer_count: u32,
+    bytes_recvd_va: u64,
+    flags_va: u64,
+    from_va: u64,
+    fromlen_va: u64,
+    overlapped_va: u64,
+    completion_routine_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    wsa_recv_impl(mut st, sock, buffers_va, buffer_count, bytes_recvd_va, flags_va, from_va, fromlen_va, overlapped_va, completion_routine_va)
+}
+
+/// `WSAConnect` — delegates to `connect` when caller/callee data and QoS are null.
+pub fn Ws2State.wsa_connect(
+    st: Ws2State,
+    sock: u64,
+    name_va: u64,
+    namelen: i32,
+    caller_data_va: u64,
+    callee_data_va: u64,
+    sqos_va: u64,
+    gqos_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if require_socket(st, sock).is_none() {
+        return SOCKET_ERROR
+    }
+    if caller_data_va != 0 || callee_data_va != 0 || sqos_va != 0 || gqos_va != 0 {
+        return fail_wsa(WSAEOPNOTSUPP)
+    }
+    st.connect(sock, name_va, namelen)
+}
+
+/// `WSAAccept` — delegates to `accept` when `lpfnCondition` is null (else `WSAEOPNOTSUPP`).
+pub fn Ws2State.wsa_accept(
+    mut st: Ws2State,
+    sock: u64,
+    addr_va: u64,
+    addrlen_va: u64,
+    condition_fn_va: u64,
+    _callback_data: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if require_socket(st, sock).is_none() {
+        return INVALID_SOCKET
+    }
+    if condition_fn_va != 0 {
+        wsa_set_last_error(WSAEOPNOTSUPP)
+        return INVALID_SOCKET
+    }
+    st.accept(sock, addr_va, addrlen_va)
+}
+
+/// `WSASendDisconnect`.
+pub fn Ws2State.wsa_send_disconnect(
+    st: Ws2State,
+    sock: u64,
+    outbound_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if require_socket(st, sock).is_none() {
+        return SOCKET_ERROR
+    }
+    if outbound_data_va != 0 {
+        return fail_wsa(WSAEOPNOTSUPP)
+    }
+    let err: i32 = 0
+    if Ws2Sys.shutdown(sock, SHIM_SD_SEND, mut err) < 0 {
+        return fail_errno(err)
+    }
+    0
+}
+
+/// `WSARecvDisconnect`.
+pub fn Ws2State.wsa_recv_disconnect(
+    st: Ws2State,
+    sock: u64,
+    inbound_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if require_socket(st, sock).is_none() {
+        return SOCKET_ERROR
+    }
+    if inbound_data_va != 0 {
+        return fail_wsa(WSAEOPNOTSUPP)
+    }
+    let err: i32 = 0
+    if Ws2Sys.shutdown(sock, SHIM_SD_RECEIVE, mut err) < 0 {
+        return fail_errno(err)
+    }
+    0
+}
+
+/// `WSAPoll` — Win64 `WSAPOLLFD` (16 bytes each) backed by `poll(2)`.
+pub fn Ws2State.wsa_poll(
+    st: Ws2State,
+    fd_array_va: u64,
+    fds: u32,
+    timeout: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if !require_initialized(st) {
+        return SOCKET_ERROR
+    }
+    if fds == 0u32 || fds > MAX_POLL_FDS {
+        return fail_wsa(WSAEINVAL)
+    }
+    if fd_array_va == 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    let n = fds.to_u64()
+    let socks: Vec<u64> = Vec.with_capacity(n)
+    let events: Vec<u32> = Vec.with_capacity(n)
+    let revents: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let base = fd_array_va + i * WSAPOLLFD_SIZE
+        let fd = port_guest_mem.GuestMemSys.rd_u64(base)
+        let ev = port_guest_mem.GuestMemSys.rd_u16(base + 8u64)
+        let sev: u32 = 0
+        if (ev & WIN_POLLRDNORM) != 0u16 { sev |= SHIM_POLL_RDNORM | SHIM_POLL_IN }
+        if (ev & WIN_POLLRDBAND) != 0u16 { sev |= SHIM_POLL_RDBAND }
+        if (ev & WIN_POLLPRI) != 0u16 { sev |= SHIM_POLL_PRI }
+        if (ev & WIN_POLLWRNORM) != 0u16 { sev |= SHIM_POLL_WRNORM | SHIM_POLL_OUT }
+        if (ev & WIN_POLLWRBAND) != 0u16 { sev |= SHIM_POLL_WRBAND }
+        socks.push(fd)
+        events.push(sev)
+        revents.push(0u32)
+    }
+    let err: i32 = 0
+    let pr = Ws2Sys.poll(socks.view_of(), events.view_of(), mut revents.view_of_mut(), fds, timeout, mut err)
+    if pr < 0 {
+        return fail_errno(err)
+    }
+    let ready: i32 = 0
+    for i in 0u64..n {
+        let rv = revents[i]
+        let wrv: u16 = 0
+        if (rv & (SHIM_POLL_RDNORM | SHIM_POLL_IN)) != 0u32 { wrv |= WIN_POLLRDNORM }
+        if (rv & SHIM_POLL_RDBAND) != 0u32 { wrv |= WIN_POLLRDBAND }
+        if (rv & SHIM_POLL_PRI) != 0u32 { wrv |= WIN_POLLPRI }
+        if (rv & (SHIM_POLL_WRNORM | SHIM_POLL_OUT)) != 0u32 { wrv |= WIN_POLLWRNORM }
+        if (rv & SHIM_POLL_WRBAND) != 0u32 { wrv |= WIN_POLLWRBAND }
+        if (rv & SHIM_POLL_ERR) != 0u32 { wrv |= WIN_POLLERR }
+        if (rv & SHIM_POLL_HUP) != 0u32 { wrv |= WIN_POLLHUP }
+        if (rv & SHIM_POLL_NVAL) != 0u32 { wrv |= WIN_POLLNVAL }
+        port_guest_mem.GuestMemSys.wr_u16(fd_array_va + i * WSAPOLLFD_SIZE + 10u64, wrv)
+        if wrv != 0u16 {
+            ready += 1
+        }
+    }
+    ready
+}
+
+// ---------------------------------------------------------------------------
+// `WSADuplicateSocketA/W`, `WSAEnumProtocolsA/W`, `WSAGetQOSByName`, `WSAHton*`
+// ---------------------------------------------------------------------------
+
+priv fn write_protocol_info(
+    dst_va: u64,
+    wide: bool,
+    service_flags1: u32,
+    provider_id: port_bytes.Guid,
+    catalog_id: u32,
+    family: i32,
+    socktype: i32,
+    protocol: i32,
+    reserved: u32,
+    label: str,
+) needs { port_guest_mem.GuestMemSys } {
+    let total = if wide { WSAPROTOCOL_INFOW_SIZE } else { WSAPROTOCOL_INFOA_SIZE }
+    port_guest_mem.GuestMemSys.zero(dst_va, total)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 0u64, service_flags1)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 16u64, 0x0002u32) // PFL_MATCHES_PROTOCOL_ZERO
+    let gb = provider_id.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(dst_va + 20u64, gb, 16)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 36u64, catalog_id)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 40u64, 1u32) // BASE_PROTOCOL
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 72u64, 2u32) // iVersion = 2
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 76u64, family.cast_unsigned())
+    let sa_sz: u32 = if family == AF_INET6.to_i32() { 28u32 } else { 16u32 }
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 80u64, sa_sz)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 84u64, sa_sz)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 88u64, socktype.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 92u64, protocol.cast_unsigned())
+    let msg_sz: u32 = if socktype == SOCK_DGRAM { 65_507u32 } else { 0u32 }
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 108u64, msg_sz)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 112u64, reserved)
+    if wide {
+        let enc = win32_rt_base.utf8_to_utf16le_z(label)
+        let wn = if enc.len() > 512u64 { 510u64 } else { enc.len() }
+        if wn > 0 {
+            let ev = enc.view_of()
+            port_guest_mem.GuestMemSys.write_from(dst_va + 116u64, ev[0..wn], wn)
+        }
+    } else {
+        let raw = std.bytes.of_str(label)
+        let an = if raw.len() > 255u64 { 255u64 } else { raw.len() }
+        if an > 0 {
+            let rv = raw.view_of()
+            port_guest_mem.GuestMemSys.write_from(dst_va + 116u64, rv[0..an], an)
+        }
+    }
+}
+
+priv fn wsa_duplicate_socket_impl(
+    mut st: Ws2State,
+    sock: u64,
+    target_pid: u32,
+    proto_info_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    let .Some(info) = require_socket(st, sock) else { return SOCKET_ERROR }
+    if proto_info_va == 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    if target_pid == 0u32 {
+        return fail_wsa(WSAEINVAL)
+    }
+    if target_pid != Ws2Sys.current_pid() {
+        return fail_wsa(WSAEOPNOTSUPP)
+    }
+    let err: i32 = 0
+    let dup_h = Ws2Sys.dup(sock, mut err)
+    if dup_h == 0 {
+        return fail_errno(err)
+    }
+    let tok = st.next_dup_token
+    if st.next_dup_token == std.u32.MAX {
+        st.next_dup_token = 1u32
+    } else {
+        st.next_dup_token += 1u32
+    }
+    let nb = Ws2Sys.is_nonblocking(sock) != 0
+    st.dup_sockets.insert(tok, SocketInfo {
+        handle: dup_h
+        flags: info.flags
+        nonblocking: nb
+        family: info.family
+        socktype: info.socktype
+        protocol: info.protocol
+    })
+    let eff_proto = if info.protocol != 0 {
+        info.protocol
+    } else if info.socktype == SOCK_DGRAM {
+        IPPROTO_UDP
+    } else {
+        IPPROTO_TCP
+    }
+    let sflags: u32 = if info.socktype == SOCK_DGRAM { 0x0002_0209u32 } else { 0x0002_0066u32 }
+    write_protocol_info(
+        proto_info_va, wide, sflags, dup_provider_guid(), 1001u32,
+        info.family.to_i32(), info.socktype, eff_proto, tok, "MSAFD Tcpip [dup]",
+    )
+    0
+}
+
+/// `WSADuplicateSocketA` — supports same-process duplication; cross-process returns `WSAEOPNOTSUPP`.
+pub fn Ws2State.wsa_duplicate_socket_a(
+    mut st: Ws2State,
+    sock: u64,
+    target_pid: u32,
+    proto_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    wsa_duplicate_socket_impl(mut st, sock, target_pid, proto_info_va, false)
+}
+
+/// `WSADuplicateSocketW` — supports same-process duplication; cross-process returns `WSAEOPNOTSUPP`.
+pub fn Ws2State.wsa_duplicate_socket_w(
+    mut st: Ws2State,
+    sock: u64,
+    target_pid: u32,
+    proto_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    wsa_duplicate_socket_impl(mut st, sock, target_pid, proto_info_va, true)
+}
+
+priv fn proto_matches_filter(filter: [i32], proto: i32) -> bool {
+    if filter.is_empty() { return true }
+    for p in filter {
+        if p == proto { return true }
+    }
+    false
+}
+
+priv fn wsa_enum_protocols_impl(
+    st: Ws2State,
+    protocols_va: u64,
+    buf_va: u64,
+    buflen_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) {
+        return SOCKET_ERROR
+    }
+    if buflen_va == 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    let filter: Vec<i32> = []
+    if protocols_va != 0 {
+        for i in 0u64..64u64 {
+            let p = port_guest_mem.GuestMemSys.rd_u32(protocols_va + i * 4u64).cast_signed()
+            if p == 0 { break }
+            filter.push(p)
+        }
+    }
+    let want_tcp = proto_matches_filter(filter.view_of(), IPPROTO_TCP)
+    let want_udp = proto_matches_filter(filter.view_of(), IPPROTO_UDP)
+    let count: u64 = (if want_tcp { 2u64 } else { 0u64 }) + (if want_udp { 2u64 } else { 0u64 })
+    let stride = if wide { WSAPROTOCOL_INFOW_SIZE } else { WSAPROTOCOL_INFOA_SIZE }
+    let needed = (count * stride).to_u32()
+    let have = port_guest_mem.GuestMemSys.rd_u32(buflen_va)
+    if (count > 0 && buf_va == 0) || have < needed {
+        port_guest_mem.GuestMemSys.wr_u32(buflen_va, needed)
+        return fail_wsa(WSAENOBUFS)
+    }
+    let tcp_flags: u32 = 0x0002_0066u32
+    let udp_flags: u32 = 0x0002_0209u32
+    let idx: u64 = 0
+    if want_tcp {
+        write_protocol_info(
+            buf_va + idx * stride, wide, tcp_flags, tcp_v4_provider_guid(), 1001u32,
+            AF_INET.to_i32(), SOCK_STREAM, IPPROTO_TCP, 0u32, "MSAFD Tcpip [TCP/IP]",
+        )
+        idx += 1
+        write_protocol_info(
+            buf_va + idx * stride, wide, tcp_flags, tcp_v6_provider_guid(), 1003u32,
+            AF_INET6.to_i32(), SOCK_STREAM, IPPROTO_TCP, 0u32, "MSAFD Tcpip [TCP/IPv6]",
+        )
+        idx += 1
+    }
+    if want_udp {
+        write_protocol_info(
+            buf_va + idx * stride, wide, udp_flags, tcp_v4_provider_guid(), 1002u32,
+            AF_INET.to_i32(), SOCK_DGRAM, IPPROTO_UDP, 0u32, "MSAFD Tcpip [UDP/IP]",
+        )
+        idx += 1
+        write_protocol_info(
+            buf_va + idx * stride, wide, udp_flags, tcp_v6_provider_guid(), 1004u32,
+            AF_INET6.to_i32(), SOCK_DGRAM, IPPROTO_UDP, 0u32, "MSAFD Tcpip [UDP/IPv6]",
+        )
+        idx += 1
+    }
+    port_guest_mem.GuestMemSys.wr_u32(buflen_va, needed)
+    idx.to_u32().cast_signed()
+}
+
+/// `WSAEnumProtocolsA`.
+pub fn Ws2State.wsa_enum_protocols_a(
+    st: Ws2State,
+    protocols_va: u64,
+    buf_va: u64,
+    buflen_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wsa_enum_protocols_impl(st, protocols_va, buf_va, buflen_va, false)
+}
+
+/// `WSAEnumProtocolsW`.
+pub fn Ws2State.wsa_enum_protocols_w(
+    st: Ws2State,
+    protocols_va: u64,
+    buf_va: u64,
+    buflen_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wsa_enum_protocols_impl(st, protocols_va, buf_va, buflen_va, true)
+}
+
+/// `WSAGetQOSByName` — honest `WSAEOPNOTSUPP` (returns `FALSE`).
+pub fn Ws2State.wsa_get_qos_by_name(
+    st: Ws2State,
+    sock: u64,
+    qos_name_va: u64,
+    qos_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if require_socket(st, sock).is_none() {
+        return win32_abi_core.FALSE
+    }
+    if qos_name_va == 0 || qos_va == 0 {
+        wsa_set_last_error(WSAEFAULT)
+        return win32_abi_core.FALSE
+    }
+    wsa_set_last_error(WSAEOPNOTSUPP)
+    win32_abi_core.FALSE
+}
+
+/// `WSAHtonl`.
+pub fn Ws2State.wsa_htonl(st: Ws2State, sock: u64, hostlong: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if require_socket(st, sock).is_none() { return SOCKET_ERROR }
+    if out_va == 0 { return fail_wsa(WSAEFAULT) }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, htonl(hostlong))
+    0
+}
+
+/// `WSAHtons`.
+pub fn Ws2State.wsa_htons(st: Ws2State, sock: u64, hostshort: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if require_socket(st, sock).is_none() { return SOCKET_ERROR }
+    if out_va == 0 { return fail_wsa(WSAEFAULT) }
+    port_guest_mem.GuestMemSys.wr_u16(out_va, htons(hostshort))
+    0
+}
+
+/// `WSANtohl`.
+pub fn Ws2State.wsa_ntohl(st: Ws2State, sock: u64, netlong: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if require_socket(st, sock).is_none() { return SOCKET_ERROR }
+    if out_va == 0 { return fail_wsa(WSAEFAULT) }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, ntohl(netlong))
+    0
+}
+
+/// `WSANtohs`.
+pub fn Ws2State.wsa_ntohs(st: Ws2State, sock: u64, netshort: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if require_socket(st, sock).is_none() { return SOCKET_ERROR }
+    if out_va == 0 { return fail_wsa(WSAEFAULT) }
+    port_guest_mem.GuestMemSys.wr_u16(out_va, ntohs(netshort))
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Standalone `WSA*Event`, `WSAEventSelect`, and `WSAEnumNetworkEvents`
+// ---------------------------------------------------------------------------
+
+/// Return the 4-byte-aligned atomic `Event` state slot VA for a `Ws2State`-owned
+/// `WSAEVENT` handle (or `0` if unknown).
+pub fn Ws2State.wsa_event_state_slot(st: Ws2State, h_event: u64) -> u64 {
+    st.events.get_cloned(h_event) ?? 0
+}
+
+/// `WSACreateEvent` — allocates a manual-reset, initially unsignaled event.
+pub fn Ws2State.wsa_create_event(
+    mut st: Ws2State,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if !require_initialized(st) {
+        return WSA_INVALID_EVENT
+    }
+    if st.event_slab_va == 0 {
+        let mapped: u64 = 0
+        let base = Ws2Sys.vm_alloc_rw(EVENT_SLAB_MIN_BYTES, mut mapped)
+        if base == 0 {
+            wsa_set_last_error(WSA_NOT_ENOUGH_MEMORY)
+            return WSA_INVALID_EVENT
+        }
+        st.event_slab_va = base
+        st.event_slab_len = mapped
+        st.next_event_slot = 0
+    }
+    let slot_va = if !st.free_event_slots.is_empty() {
+        st.free_event_slots.pop() ?? 0
+    } else if st.next_event_slot + 4u64 <= st.event_slab_len {
+        let va = st.event_slab_va + st.next_event_slot
+        st.next_event_slot += 4u64
+        va
+    } else {
+        0
+    }
+    if slot_va == 0 {
+        wsa_set_last_error(WSA_NOT_ENOUGH_MEMORY)
+        return WSA_INVALID_EVENT
+    }
+    if (try win32_rt_base.Event.init_at(slot_va, .Manual, false)) is .Err(_) {
+        st.free_event_slots.push(slot_va)
+        wsa_set_last_error(WSA_NOT_ENOUGH_MEMORY)
+        return WSA_INVALID_EVENT
+    }
+    let gen = st.next_event_gen
+    st.next_event_gen += 1
+    let idx = (slot_va - st.event_slab_va) >> 2
+    let handle = WSA_EVENT_HANDLE_TAG | ((gen & 0xFFFF_FFFFu64) << 16) | (idx & 0xFFFFu64)
+    st.events.insert(handle, slot_va)
+    handle
+}
+
+/// `WSACloseEvent`.
+pub fn Ws2State.wsa_close_event(mut st: Ws2State, h_event: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) {
+        return win32_abi_core.FALSE
+    }
+    let .Some(slot_va) = st.events.remove(h_event) else {
+        wsa_set_last_error(WSA_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    st.free_event_slots.push(slot_va)
+    win32_abi_core.TRUE
+}
+
+/// `WSASetEvent`.
+pub fn Ws2State.wsa_set_event(st: Ws2State, h_event: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) {
+        return win32_abi_core.FALSE
+    }
+    let .Some(slot_va) = st.events.get_cloned(h_event) else {
+        wsa_set_last_error(WSA_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if (try win32_rt_base.Event.from_addr(slot_va, .Manual)) is .Ok(ev) {
+        if (try ev.set()) is .Ok(_) {
+            return win32_abi_core.TRUE
+        }
+    }
+    wsa_set_last_error(WSA_INVALID_HANDLE)
+    win32_abi_core.FALSE
+}
+
+/// `WSAResetEvent`.
+pub fn Ws2State.wsa_reset_event(st: Ws2State, h_event: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) {
+        return win32_abi_core.FALSE
+    }
+    let .Some(slot_va) = st.events.get_cloned(h_event) else {
+        wsa_set_last_error(WSA_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if (try win32_rt_base.Event.from_addr(slot_va, .Manual)) is .Ok(ev) {
+        if (try ev.reset()) is .Ok(_) {
+            return win32_abi_core.TRUE
+        }
+    }
+    wsa_set_last_error(WSA_INVALID_HANDLE)
+    win32_abi_core.FALSE
+}
+
+priv fn compute_network_events(
+    st: Ws2State,
+    sock: u64,
+    mask: u32,
+) -> (u32, [u32; 10]) needs { Ws2Sys } {
+    let errs: [u32; 10] = [0u32; 10]
+    if mask == 0u32 {
+        return (0u32, errs)
+    }
+    let socks: [u64; 1] = [sock]
+    let want: [u32; 1] = [SHIM_POLL_IN | SHIM_POLL_OUT | SHIM_POLL_PRI]
+    let rev: [u32; 1] = [0u32]
+    let perr: i32 = 0
+    if Ws2Sys.poll(socks, want, mut rev, 1u32, 0, mut perr) <= 0 {
+        return (0u32, errs)
+    }
+    let rv = rev[0]
+    let is_l: i32 = 0
+    let is_c: i32 = 0
+    let _ = Ws2Sys.socket_flags(sock, mut is_l, mut is_c)
+    let is_stream = match st.sockets.get_cloned(sock) {
+        .Some(info) => info.socktype == SOCK_STREAM
+        .None => false
+    }
+    let bits: u32 = 0
+    if is_l != 0 {
+        if (rv & SHIM_POLL_IN) != 0u32 && (mask & FD_ACCEPT) != 0u32 {
+            bits |= FD_ACCEPT
+        }
+        return (bits, errs)
+    }
+    if is_c != 0 {
+        if (rv & (SHIM_POLL_OUT | SHIM_POLL_ERR | SHIM_POLL_HUP)) != 0u32 {
+            let so_buf: [u8; 4] = [0u8; 4]
+            let so_len: u32 = 4
+            let so_err: i32 = 0
+            let wsa_err: u32 = 0
+            if Ws2Sys.getsockopt(sock, SHIM_LVL_SOCKET, SHIM_SO_ERROR, mut so_buf, mut so_len, mut so_err) == 0 {
+                wsa_err = std.bytes.load_u32_le(so_buf, 0)
+            } else {
+                Ws2Sys.clear_connecting(sock)
+            }
+            if (mask & FD_CONNECT) != 0u32 {
+                bits |= FD_CONNECT
+                errs[FD_CONNECT_BIT] = wsa_err
+            }
+            if wsa_err == 0u32 && (rv & SHIM_POLL_OUT) != 0u32 && (mask & FD_WRITE) != 0u32 {
+                bits |= FD_WRITE
+            }
+        }
+        return (bits, errs)
+    }
+    if (rv & SHIM_POLL_IN) != 0u32 {
+        if is_stream {
+            let avail: u32 = 0
+            let ierr: i32 = 0
+            let got = Ws2Sys.ioctl_u32(sock, SHIM_IOCTL_FIONREAD, mut avail, mut ierr)
+            if got == 0 && avail > 0u32 {
+                if (mask & FD_READ) != 0u32 { bits |= FD_READ }
+            } else if (rv & SHIM_POLL_HUP) != 0u32 {
+                if (mask & FD_CLOSE) != 0u32 { bits |= FD_CLOSE }
+            } else if (mask & FD_READ) != 0u32 {
+                bits |= FD_READ
+            }
+        } else if (mask & FD_READ) != 0u32 {
+            bits |= FD_READ
+        }
+    }
+    if (rv & SHIM_POLL_OUT) != 0u32 && (mask & FD_WRITE) != 0u32 {
+        bits |= FD_WRITE
+    }
+    if (rv & SHIM_POLL_PRI) != 0u32 && (mask & FD_OOB) != 0u32 {
+        bits |= FD_OOB
+    }
+    if (rv & SHIM_POLL_HUP) != 0u32 && (mask & FD_CLOSE) != 0u32 {
+        bits |= FD_CLOSE
+    }
+    if (rv & SHIM_POLL_ERR) != 0u32 && (mask & FD_CLOSE) != 0u32 {
+        let so_buf: [u8; 4] = [0u8; 4]
+        let so_len: u32 = 4
+        let so_err: i32 = 0
+        if Ws2Sys.getsockopt(sock, SHIM_LVL_SOCKET, SHIM_SO_ERROR, mut so_buf, mut so_len, mut so_err) == 0 {
+            errs[FD_CLOSE_BIT] = std.bytes.load_u32_le(so_buf, 0)
+        }
+        bits |= FD_CLOSE
+    }
+    (bits, errs)
+}
+
+/// Poll all sockets registered via `WSAEventSelect` and signal any matching events.
+pub fn Ws2State.poll_event_select(
+    st: Ws2State,
+) needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    for sock in st.event_selects.keys_view() {
+        if st.event_selects.get_cloned(sock) is .Some(es) {
+            let (bits, _) = compute_network_events(st, sock, es.mask)
+            if bits != 0u32 {
+                signal_wsa_or_host_event(st, es.h_event)
+            }
+        }
+    }
+}
+
+/// `WSAEventSelect` — associates `h_event` with `network_events` and enables non-blocking mode.
+pub fn Ws2State.wsa_event_select(
+    mut st: Ws2State,
+    sock: u64,
+    h_event: u64,
+    network_events: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    let .Some(info) = require_socket(st, sock) else { return SOCKET_ERROR }
+    if (network_events & (std.u32.MAX ^ FD_ALL_EVENTS)) != 0u32 {
+        return fail_wsa(WSAEINVAL)
+    }
+    if h_event == 0 || network_events == 0u32 {
+        let _ = st.event_selects.remove(sock)
+        return 0
+    }
+    if set_socket_nonblocking_state(mut st, sock, info, true) != 0 {
+        return SOCKET_ERROR
+    }
+    st.event_selects.insert(sock, EventSelectEntry { h_event, mask: network_events })
+    let (bits, _) = compute_network_events(st, sock, network_events)
+    if bits != 0u32 {
+        signal_wsa_or_host_event(st, h_event)
+    }
+    0
+}
+
+/// `WSAEnumNetworkEvents` — inspects ready network events (44-byte `WSANETWORKEVENTS`).
+pub fn Ws2State.wsa_enum_network_events(
+    st: Ws2State,
+    sock: u64,
+    h_event: u64,
+    net_events_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if require_socket(st, sock).is_none() {
+        return SOCKET_ERROR
+    }
+    let mask = match st.event_selects.get_cloned(sock) {
+        .Some(es) => es.mask
+        .None => 0u32
+    }
+    let (bits, errs) = compute_network_events(st, sock, mask)
+    if net_events_va != 0 {
+        port_guest_mem.GuestMemSys.wr_u32(net_events_va, bits)
+        for i in 0u64..FD_MAX_EVENTS {
+            port_guest_mem.GuestMemSys.wr_u32(net_events_va + 4u64 + i * 4u64, errs[i])
+        }
+    }
+    if h_event != 0 {
+        if st.events.get_cloned(h_event) is .Some(slot_va) {
+            match (try win32_rt_base.Event.from_addr(slot_va, .Manual)) {
+                .Ok(ev) => {
+                    if (try ev.reset()).is_err() {
+                        return fail_wsa(WSA_INVALID_HANDLE)
+                    }
+                }
+                .Err(_) => return fail_wsa(WSA_INVALID_HANDLE)
+            }
+        }
+    }
+    0
+}
+
+priv fn now_mono_ms() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0 { return 0 }
+    let ticks = port_guest_mem.cntvct_ordered()
+    let sec = ticks / freq
+    let rem = ticks % freq
+    sec * 1000u64 + (rem * 1000u64) / freq
+}
+
+/// Wait polarity for `WSAWaitForMultipleEvents` (`fWaitAll`).
+@derive(Copy, Eq, Show)
+pub enum WsaWaitMode {
+    Any
+    All
+}
+
+/// `WSAWaitForMultipleEvents` — waits on 1..=64 `Ws2State`-owned `WSAEVENT`s.
+pub fn Ws2State.wsa_wait_for_multiple_events(
+    st: Ws2State,
+    count: u32,
+    events_va: u64,
+    mode: WsaWaitMode,
+    timeout_ms: u32,
+    _alertable: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    let wait_all = mode is .All
+    if !require_initialized(st) {
+        return WSA_WAIT_FAILED
+    }
+    if count == 0u32 || count > WSA_MAXIMUM_WAIT_EVENTS || events_va == 0 {
+        wsa_set_last_error(WSA_INVALID_PARAMETER)
+        return WSA_WAIT_FAILED
+    }
+    let slots: Vec<u64> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let h = port_guest_mem.GuestMemSys.rd_u64(events_va + i * 8u64)
+        let .Some(slot_va) = st.events.get_cloned(h) else {
+            wsa_set_last_error(WSA_INVALID_HANDLE)
+            return WSA_WAIT_FAILED
+        }
+        slots.push(slot_va)
+    }
+    if count == 1u32 && st.event_selects.is_empty() {
+        let .Ok(ev) = try win32_rt_base.Event.from_addr(slots[0], .Manual) else {
+            wsa_set_last_error(WSA_INVALID_HANDLE)
+            return WSA_WAIT_FAILED
+        }
+        return match ev.wait(timeout_ms) {
+            .Object0(0) => WSA_WAIT_EVENT_0
+            .Timeout => WSA_WAIT_TIMEOUT
+            _ => {
+                wsa_set_last_error(WSA_INVALID_HANDLE)
+                WSA_WAIT_FAILED
+            }
+        }
+    }
+    let start_ms = now_mono_ms()
+    loop {
+        if !st.event_selects.is_empty() {
+            st.poll_event_select()
+        }
+        let all_set = true
+        for i in 0u64..slots.len() {
+            let signaled = match (try win32_rt_base.Event.from_addr(slots[i], .Manual)) {
+                .Ok(ev) => ev.is_signaled() ?? false
+                .Err(_) => false
+            }
+            if signaled {
+                if !wait_all {
+                    return WSA_WAIT_EVENT_0 + i.to_u32()
+                }
+            } else {
+                all_set = false
+            }
+        }
+        if wait_all && all_set {
+            return WSA_WAIT_EVENT_0
+        }
+        if timeout_ms == 0u32 {
+            return WSA_WAIT_TIMEOUT
+        }
+        if timeout_ms != WSA_INFINITE {
+            let elapsed = now_mono_ms() - start_ms
+            if elapsed >= timeout_ms.to_u64() {
+                return WSA_WAIT_TIMEOUT
+            }
+        }
+        Ws2Sys.sleep_ms(2u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy Winsock 1/2 async & blocking-hook exports (`#101`–`#110`, `#113`, `#114`, `#500`)
+// ---------------------------------------------------------------------------
+
+/// `WSAAsyncSelect` (`#101`) — honest `WSAEOPNOTSUPP` (no HWND message pump in `win32_ws2`).
+pub fn Ws2State.wsa_async_select(st: Ws2State, sock: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if require_socket(st, sock).is_none() { return SOCKET_ERROR }
+    fail_wsa(WSAEOPNOTSUPP)
+}
+
+/// `WSAAsyncGetHostByAddr`/`Name`/`ProtoBy*`/`ServBy*` (`#102`–`#107`) — honest `WSAEOPNOTSUPP`.
+pub fn Ws2State.wsa_async_get_unsupported(st: Ws2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return 0 }
+    wsa_set_last_error(WSAEOPNOTSUPP)
+    0
+}
+
+/// `WSACancelAsyncRequest` (`#108`) — returns `WSAEINVAL` (no active async request handle).
+pub fn Ws2State.wsa_cancel_async_request(st: Ws2State, _handle: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return SOCKET_ERROR }
+    fail_wsa(WSAEINVAL)
+}
+
+/// `WSASetBlockingHook` (`#109`) — removed in Winsock 2; honest `WSAEOPNOTSUPP`.
+pub fn Ws2State.wsa_set_blocking_hook(st: Ws2State, _hook_fn: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return 0 }
+    wsa_set_last_error(WSAEOPNOTSUPP)
+    0
+}
+
+/// `WSAUnhookBlockingHook` (`#110`) — removed in Winsock 2; honest `WSAEOPNOTSUPP`.
+pub fn Ws2State.wsa_unhook_blocking_hook(st: Ws2State) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return SOCKET_ERROR }
+    fail_wsa(WSAEOPNOTSUPP)
+}
+
+/// `WSACancelBlockingCall` (`#113`) — removed in Winsock 2; honest `WSAEOPNOTSUPP`.
+pub fn Ws2State.wsa_cancel_blocking_call(st: Ws2State) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return SOCKET_ERROR }
+    fail_wsa(WSAEOPNOTSUPP)
+}
+
+/// `WSAIsBlocking` (`#114`) — always `FALSE` (`0`) per Winsock 2.
+pub fn Ws2State.wsa_is_blocking(st: Ws2State) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return win32_abi_core.FALSE }
+    win32_abi_core.FALSE
+}
+
+/// `WEP` (`#500`) — legacy Win16 DLL exit routine (no-op returning `1`).
+pub fn wep(_system_exit: i32) -> i32 { 1 }
