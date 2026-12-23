@@ -1,0 +1,138 @@
+/// Declarative target manifest (`game.toml`) helpers bridging `port_manifest`
+/// into `MapperConfig` and `DllRoutingTable` (ported from `crates/port-loader/src/target.rs`).
+namespace port_mapper
+
+/// Loaded target manifest paired with its optional source path and parsed default CLI arguments.
+pub struct TargetConfig {
+    pub manifest: port_manifest.manifest.GameManifest
+    pub path: Option<str>
+    pub default_args: Vec<str>
+}
+
+/// Wrap a parsed `GameManifest` and pre-split its `[runtime] args` tokens.
+pub fn TargetConfig.from_manifest(
+    move manifest: port_manifest.manifest.GameManifest,
+    path: Option<str>,
+) -> TargetConfig {
+    let default_args = manifest.split_args()
+    TargetConfig {
+        manifest: move manifest
+        path: path.clone()
+        default_args: move default_args
+    }
+}
+
+/// Parse a `game.toml` string into a `TargetConfig` (pure, zero host I/O).
+pub fn TargetConfig.parse(text: str) -> TargetConfig {
+    TargetConfig.from_manifest(port_manifest.manifest.GameManifest.parse(text), .None)
+}
+
+/// Load and parse a `game.toml` manifest from an explicit filesystem path.
+pub fn load_target_file(path: str) -> TargetConfig needs { std.sys.Fs } fails { TargetError } {
+    let manifest = try {
+        port_manifest.manifest.GameManifest.load_file(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to read target manifest: $path" }
+        std.Malformed { .. } => fail .Malformed
+    }
+    TargetConfig.from_manifest(move manifest, .Some(path.clone()))
+}
+
+/// Discover and load a `game.toml` manifest from `explicit`, `$PORT_MANIFEST`,
+/// `<exe_dir>/game.toml`, or `<exe_dir>/../Resources/game.toml`.
+pub fn discover_target(
+    explicit: Option<str>,
+    exe_path: Option<str>,
+) -> Option<TargetConfig> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(found_path) = port_manifest.manifest.GameManifest.discover_path(explicit, exe_path) else {
+        return .None
+    }
+    (try load_target_file(found_path)).ok()
+}
+
+/// Resolve a default non-empty `Game` directory inside a self-contained `.app` bundle.
+pub fn bundled_game_dir(exe_path: str) -> Option<str> needs { std.sys.Fs } {
+    port_manifest.manifest.GameManifest.bundled_game_dir(exe_path)
+}
+
+/// Quote a Windows command-line token if it contains whitespace, quotes, or is empty.
+priv fn push_quoted_arg(mut out: str, arg: str) {
+    let needs_quote = arg.is_empty()
+    if !needs_quote {
+        for i in 0u64..arg.len() {
+            let b = arg.byte(i)
+            if b == ' ' || b == '\t' || b == '"' {
+                needs_quote = true
+                break
+            }
+        }
+    }
+    if !needs_quote {
+        out.push(arg)
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(out.len() + arg.len() + 4)
+    buf.push_byte('"')
+    for i in 0u64..arg.len() {
+        let b = arg.byte(i)
+        if b == '"' {
+            buf.push_byte('\\')
+            buf.push_byte('"')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.push_byte('"')
+    let quoted = std.bytes.Bytes.into_str(move buf) ?? "\"\""
+    out.push(quoted)
+}
+
+/// Format an executable Windows path followed by `default_args` and optional `extra_cmdline`.
+pub fn TargetConfig.format_command_line(t: TargetConfig, exe_win_path: str, extra_cmdline: str) -> str {
+    let out: str = ""
+    push_quoted_arg(mut out, exe_win_path)
+    for arg in t.default_args {
+        out.push(" ")
+        push_quoted_arg(mut out, arg)
+    }
+    let extra = extra_cmdline.trim()
+    if !extra.is_empty() {
+        out.push(" ")
+        out.push(extra)
+    }
+    out
+}
+
+/// Return the target's default Windows executable path (`win_dir\exe`), if both are set.
+pub fn TargetConfig.exe_win_path(t: TargetConfig) -> Option<str> {
+    let .Some(exe) = t.manifest.exe else { return .None }
+    let dir = t.manifest.win_dir ?? "C:\\App"
+    .Some(join_win_path(dir, exe))
+}
+
+/// Derive a `MapperConfig` populated with this target's `win_dir`, `current_dir`, and command line.
+pub fn TargetConfig.to_mapper_config(t: TargetConfig, extra_cmdline: str) -> MapperConfig {
+    let cfg = MapperConfig.default()
+    if t.manifest.win_dir is .Some(wd) {
+        cfg.win_dir = wd.clone()
+        cfg.current_dir = wd.clone()
+    }
+    if t.manifest.working_dir is .Some(cwd) {
+        cfg.current_dir = cwd.clone()
+    }
+    if t.exe_win_path() is .Some(exe_path) {
+        cfg.command_line = t.format_command_line(exe_path, extra_cmdline)
+    } else if !extra_cmdline.trim().is_empty() {
+        cfg.command_line = std.text.trim_view(extra_cmdline).to_owned()
+    }
+    cfg
+}
+
+/// Build the layered `DllRoutingTable` for this target manifest.
+pub fn TargetConfig.routing_table(
+    t: TargetConfig,
+    plugin_defaults: [(str, str)],
+    env_override: Option<str>,
+) -> port_manifest.dll_map.DllRoutingTable {
+    t.manifest.routing_table(plugin_defaults, env_override)
+}

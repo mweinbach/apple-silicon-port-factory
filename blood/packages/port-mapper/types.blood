@@ -1,0 +1,461 @@
+/// Core data types, constants, and configuration for `port_mapper`.
+namespace port_mapper
+
+/// Windows PE section page granularity (4 KiB).
+pub const PAGE_SIZE: u64 = 0x1000
+
+/// Windows virtual image allocation granularity (64 KiB).
+pub const ALLOC_GRANULARITY: u64 = 0x1_0000
+
+/// Default capacity of each thread's `ThreadLocalStoragePointer` array.
+pub const DEFAULT_TLS_CAPACITY: u32 = 256
+
+/// Maximum number of `DllRoute.Alias` redirection hops.
+pub const MAX_ALIAS_DEPTH: u64 = 4
+
+/// Maximum number of PE export forwarder hops.
+pub const MAX_FORWARD_DEPTH: u64 = 16
+
+/// Maximum number of TLS callbacks read from a single PE's `AddressOfCallBacks` array.
+pub const MAX_TLS_CALLBACKS: u64 = 1024
+
+/// Maximum byte length of a `UNICODE_STRING` payload (excluding its 2-byte NUL terminator).
+pub const MAX_UNICODE_STRING_BYTES: u64 = 0xFFFC
+
+/// Default MSVC x64 `/GS` stack security cookie sentinel before loader randomization.
+pub const DEFAULT_SECURITY_COOKIE_64: u64 = 0x0000_2B99_2DDF_A232
+
+/// Sentinel reference count for pinned modules (main executable, static imports, core builtins).
+pub const PINNED_REF_COUNT: u32 = std.u32.MAX
+
+/// Windows `PAGE_*` protection constants recorded per 4 KiB-aligned PE section range
+/// (host mappings stay strictly non-executable `PROT_RW` / `PROT_READ` on ARM64).
+pub const PAGE_NOACCESS: u32 = 0x01
+pub const PAGE_READONLY: u32 = 0x02
+pub const PAGE_READWRITE: u32 = 0x04
+pub const PAGE_WRITECOPY: u32 = 0x08
+pub const PAGE_EXECUTE_READ: u32 = 0x20
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80
+
+/// `LDR_DATA_TABLE_ENTRY.Flags` bit set when `DisableThreadLibraryCalls` is active.
+pub const LDR_DONT_CALL_FOR_THREADS: u32 = 0x0004_0000
+
+/// Maximum `LDR_DATA_TABLE_ENTRY` nodes traversed by `walk_ldr_list` before aborting.
+pub const DEFAULT_MAX_LDR_WALK: u64 = 4096
+
+/// Logical Windows protection for one 4 KiB-aligned section range inside a mapped image.
+@derive(Copy, Eq, Show)
+pub struct SectionProtection {
+    pub start_va: u64
+    pub end_va: u64
+    pub win_prot: u32
+}
+
+/// Static TLS descriptor extracted from a relocated `IMAGE_TLS_DIRECTORY64`.
+@derive(Copy, Eq, Show)
+pub struct TlsModuleInfo {
+    pub index: u32
+    pub template_va: u64
+    pub template_len: u64
+    pub zero_fill: u64
+    pub align: u64
+    pub index_va: u64
+    pub callbacks_va: u64
+}
+
+/// Total per-thread TLS block size (`template_len + zero_fill`, minimum 8 bytes).
+pub fn TlsModuleInfo.block_size(info: TlsModuleInfo) -> u64 {
+    std.num.max(std.u64.saturating_add(info.template_len, info.zero_fill), 8)
+}
+
+/// Category of an entry in the ordered guest initialization plan.
+@derive(Copy, Eq, Show)
+pub enum InitKind {
+    TlsCallback
+    DllMain
+}
+
+/// One ordered guest callback produced by `ImageMapper` for the caller / executor
+/// to invoke (`entry_va(base, reason, reserved)`).
+@derive(Copy, Eq, Show)
+pub struct InitEntry {
+    pub entry_va: u64
+    pub base: u64
+    pub reason: u32
+    pub kind: InitKind
+    pub module_index: u64
+}
+
+/// Convert an `InitEntry` into a plain `(entry_va, base, reason)` triple.
+pub fn InitEntry.to_tuple(e: InitEntry) -> (u64, u64, u32) {
+    (e.entry_va, e.base, e.reason)
+}
+
+/// An import that could not be bound to a live implementation (recorded in non-strict
+/// mode or when `allow_wine_stubs` is enabled and a `WineStub` is encountered).
+@derive(Eq, Show)
+pub struct UnresolvedImport {
+    pub importer: str
+    pub dll: str
+    pub key: win32_abi_core.ExportKey
+    pub trap_va: u64
+    pub is_wine_stub: bool
+}
+
+/// Metadata for a single mapped guest PE32+ image or synthesized builtin DLL.
+pub struct LoadedModule {
+    /// Normalized lowercase basename (`app.exe`, `kernel32.dll`).
+    pub name: str
+    /// Canonical provider name after API-set / alias / routing normalization.
+    pub canonical_name: str
+    /// Windows-style path written into `LDR_DATA_TABLE_ENTRY.FullDllName`.
+    pub full_path: str
+    /// Actual mapped base virtual address (`HMODULE`).
+    pub base: u64
+    /// PE `OptionalHeader.SizeOfImage` (or synthesized builtin image size).
+    pub size_of_image: u32
+    /// Entry-point RVA (`0` for resource-only DLLs and synthesized builtins).
+    pub entry_rva: u32
+    /// `true` when synthesized via `port_builtin_pe` rather than loaded from a guest PE.
+    pub is_builtin: bool
+    /// `true` for DLLs (`IMAGE_FILE_DLL` set or builtin), `false` for the main executable.
+    pub is_dll: bool
+    /// Assigned static TLS module index, if the image defines `IMAGE_TLS_DIRECTORY64.AddressOfIndex`.
+    pub tls_index: Option<u32>
+    /// Relocated TLS callback VAs read from `IMAGE_TLS_DIRECTORY64.AddressOfCallBacks`.
+    pub tls_callbacks: Vec<u64>
+    /// Parsed PE export table (populated for both guest PEs and synthesized builtins).
+    pub exports: pe_image.Exports
+    /// RVA of `IMAGE_DIRECTORY_ENTRY_EXCEPTION` (`.pdata`), or `0` if absent.
+    pub pdata_rva: u32
+    /// Byte size of `IMAGE_DIRECTORY_ENTRY_EXCEPTION` (`.pdata`), or `0` if absent.
+    pub pdata_size: u32
+    /// Backing guest VM region (standalone mappings have `owned == true`; arena sub-slots `false`).
+    pub r#region: port_builtin_pe.MappedRegion
+    /// Preferred `OptionalHeader.ImageBase` before relocation.
+    pub preferred_base: u64
+    /// `OptionalHeader.Subsystem`.
+    pub subsystem: u16
+    /// Guest VA of this module's `LDR_DATA_TABLE_ENTRY` (`0` if unlinked).
+    pub ldr_entry_va: u64
+    /// `true` once linked into `InInitializationOrderModuleList`.
+    pub in_init_list: bool
+    /// `true` once `DllMain` / initialization has been reported complete.
+    pub initialized: bool
+    /// `true` for pinned modules (main exe, static imports, core builtins).
+    pub pinned: bool
+    /// Reference count (`PINNED_REF_COUNT` when pinned).
+    pub ref_count: u32
+    /// Delay-load import descriptors preserved for lazy resolution.
+    pub delay_imports: Vec<pe_image.ImportDll>
+    /// Sorted `.pdata` `RUNTIME_FUNCTION` table for SEH unwind lookup.
+    pub pdata: Vec<pe_image.RuntimeFunction>
+    /// Half-open RVA ranges `[start, end)` of sections marked `IMAGE_SCN_MEM_EXECUTE`.
+    pub exec_ranges: Vec<(u32, u32)>
+    /// Logical Windows section protection ranges (4 KiB granularity).
+    pub section_prots: Vec<SectionProtection>
+    /// RVA of `IMAGE_TLS_DIRECTORY64`, when present and in bounds.
+    pub tls_dir_rva: Option<u32>
+    /// Detailed static TLS template info, when `tls_index` is `.Some`.
+    pub tls_info: Option<TlsModuleInfo>
+    /// `ntdll.dll` `.mrdata` `Wow64PrepareForException` slot VA, if applicable.
+    pub wow64_prepare_slot: Option<u64>
+    /// Data exports that could not be encoded as unsigned 32-bit RVAs in a builtin EAT.
+    pub unreachable_data: Vec<str>
+    /// Number of base relocations applied to this module.
+    pub relocations_applied: u64
+    /// Number of IAT slots patched in this module.
+    pub iat_slots_patched: u64
+    /// Builtin lookup maps (empty for guest PE modules).
+    pub builtin_by_name: Map<str, u64>
+    pub builtin_by_ordinal: Map<u16, u64>
+    pub builtin_forwarders_by_name: Map<str, str>
+    pub builtin_forwarders_by_ordinal: Map<u16, str>
+    pub builtin_thunk_names: Map<u64, str>
+}
+
+/// Return `true` iff `addr` falls inside `[m.base, m.base + m.size_of_image)`.
+pub fn LoadedModule.contains(m: LoadedModule, addr: u64) -> bool {
+    m.base != 0 && addr >= m.base && (addr - m.base) < m.size_of_image.to_u64()
+}
+
+/// Return the module's relocated entry-point VA, or `.None` when `entry_rva == 0`.
+pub fn LoadedModule.entry_va(m: LoadedModule) -> Option<u64> {
+    if m.base == 0 || m.entry_rva == 0u32 {
+        return .None
+    }
+    .Some(m.base + m.entry_rva.to_u64())
+}
+
+/// Return `true` iff `addr` lies inside an `IMAGE_SCN_MEM_EXECUTE` section of `m`.
+pub fn LoadedModule.is_exec_addr(m: LoadedModule, addr: u64) -> bool {
+    if m.is_builtin || !m.contains(addr) {
+        return false
+    }
+    let rva = (addr - m.base).to_u32()
+    for r in m.exec_ranges {
+        if rva >= r.0 && rva < r.1 {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` iff `m` has static TLS data (`tls_index` is `.Some`).
+pub fn LoadedModule.has_static_tls(m: LoadedModule) -> bool {
+    m.tls_index.is_some()
+}
+
+/// Guest virtual addresses and owning regions for the core Windows process/thread blocks.
+@derive(Default, Eq, Show)
+pub struct ProcessEnv {
+    pub peb_va: u64 = 0
+    pub peb_size: u64 = 0
+    pub ldr_va: u64 = 0
+    pub process_params_va: u64 = 0
+    pub fast_peb_lock_va: u64 = 0
+    pub loader_lock_va: u64 = 0
+    pub teb_va: u64 = 0
+    pub teb_size: u64 = 0
+    pub kuser_va: u64 = 0
+    pub kuser_size: u64 = 0
+    pub tls_array_va: u64 = 0
+    pub tls_array_size: u64 = 0
+}
+
+/// Address of `PEB_LDR_DATA.InLoadOrderModuleList` head.
+pub fn ProcessEnv.in_load_order_head(env: ProcessEnv) -> u64 {
+    env.ldr_va + win32_abi_core.PEB_LDR_IN_LOAD_ORDER
+}
+
+/// Address of `PEB_LDR_DATA.InMemoryOrderModuleList` head.
+pub fn ProcessEnv.in_memory_order_head(env: ProcessEnv) -> u64 {
+    env.ldr_va + win32_abi_core.PEB_LDR_IN_MEMORY_ORDER
+}
+
+/// Address of `PEB_LDR_DATA.InInitializationOrderModuleList` head.
+pub fn ProcessEnv.in_init_order_head(env: ProcessEnv) -> u64 {
+    env.ldr_va + win32_abi_core.PEB_LDR_IN_INIT_ORDER
+}
+
+/// Configuration controlling `ImageMapper` behavior.
+pub struct MapperConfig {
+    /// Reject missing modules, disabled modules, and unresolved imports with explicit
+    /// `MapperError` values. When `false`, unresolved imports get explicit trap thunks
+    /// in `ThunkArena` / `ThunkTable` and are recorded in `LoaderState.unresolved`.
+    pub strict: bool = true
+    /// When `true` (even under `strict: true`), explicit `ExportTarget.WineStub` entries
+    /// receive trap thunks in `ThunkTable` and are recorded in `unresolved` instead of
+    /// failing `load_exe` / `load_dll` with `MapperError.UnresolvedImport`.
+    pub allow_wine_stubs: bool = false
+    /// When `true`, fail if a builtin DLL's data export cannot be encoded as an unsigned
+    /// 32-bit RVA from the synthesized image base (`BuiltinPeError.DataOutOfRvaRange`).
+    pub strict_builtin_data_rva: bool = true
+    /// Default Windows application directory for constructing bare-DLL `full_path` values.
+    pub win_dir: str = "C:\\App"
+    /// Initial `RTL_USER_PROCESS_PARAMETERS.CommandLine` (defaults to EXE `full_path` if empty).
+    pub command_line: str = ""
+    /// Initial `RTL_USER_PROCESS_PARAMETERS.CurrentDirectory`.
+    pub current_dir: str = "C:\\App"
+    /// Windows System32 directory used for synthesized builtin `full_path` values.
+    pub system_dir: str = "C:\\Windows\\System32"
+    /// Process ID written into `TEB.ClientId.UniqueProcess` and used to derive the KUSER cookie.
+    pub pid: u64 = 0x1000
+    /// Initial thread ID written into `TEB.ClientId.UniqueThread`.
+    pub main_tid: u64 = 0x1004
+    /// Logical processor count written into `PEB` and `KUSER_SHARED_DATA`.
+    pub num_processors: u32 = 4
+    /// Initial `TEB.NtTib.StackBase` (high address of guest stack).
+    pub stack_base: u64 = 0
+    /// Initial `TEB.NtTib.StackLimit` and `TEB.DeallocationStack` (low address of guest stack).
+    pub stack_limit: u64 = 0
+    /// Initial `PEB.BeingDebugged` byte.
+    pub being_debugged: u8 = 0
+    /// Initial `PEB.ImageSubsystem` before an executable is loaded (`3` = CUI).
+    pub image_subsystem: u32 = 3
+    /// Optional explicit preferred base hint for the main executable.
+    pub forced_exe_base: Option<u64> = .None
+    /// Optional per-DLL preferred base hints (normalized lowercase DLL name -> VA).
+    pub forced_bases: Map<str, u64> = Map.new()
+    /// Reserved capacity of `port_builtin_pe.PlacementArena` (multiple of 64 KiB, <= 16 MiB).
+    pub builtin_arena_capacity: u64 = port_builtin_pe.ARENA_CAPACITY
+    /// Stub architecture passed to `port_builtin_pe.build_with_options`.
+    pub stub_arch: port_builtin_pe.StubArch = .Arm64Dispatch
+    /// Optional `ntdll.dll` SSN table for `StubArch.Arm64Dispatch`.
+    pub ntdll_ssns: Map<str, u32> = Map.new()
+    /// Randomize `IMAGE_LOAD_CONFIG_DIRECTORY64.SecurityCookie` when still at the
+    /// default MSVC x64 sentinel (`DEFAULT_SECURITY_COOKIE_64`).
+    pub init_security_cookie: bool = true
+    /// Optional deterministic seed for replacing `DEFAULT_SECURITY_COOKIE_64` (`0` = derive).
+    pub security_cookie_seed: u64 = 0
+    /// Handler VA embedded in x64 trap thunks when `stub_arch == .X64DirectJump`.
+    pub trap_handler_va: u64 = 0
+    /// `NtSystemRoot` string written into `KUSER_SHARED_DATA`.
+    pub kuser_system_root: str = "C:\\Windows"
+    /// `NumberOfPhysicalPages` written into `KUSER_SHARED_DATA`.
+    pub kuser_physical_pages: u32 = 0x10_0000
+    /// Maximum static TLS slot count allocated in `TEB.ThreadLocalStoragePointer`.
+    pub tls_capacity: u32 = DEFAULT_TLS_CAPACITY
+    /// When `true`, pre-materialize `ntdll.dll`, `kernel32.dll`, and `kernelbase.dll`
+    /// right after mapping the main executable (only for those registered as known builtins).
+    pub preload_core_builtins: bool = false
+    /// When `true`, reject a non-zero relocation delta even if the PE has no relocations
+    /// only when `IMAGE_FILE_RELOCS_STRIPPED` is set (default `true`, matching Windows).
+    pub honor_relocs_stripped: bool = true
+}
+
+/// Construct a default `MapperConfig` (strict mode, ARM64 dispatch stubs, 16 MiB builtin arena).
+pub fn MapperConfig.default() -> MapperConfig {
+    MapperConfig {}
+}
+
+/// Aggregate counters describing a `LoaderState`.
+@derive(Default, Eq, Show)
+pub struct MapperStats {
+    pub module_count: u64 = 0
+    pub guest_module_count: u64 = 0
+    pub builtin_module_count: u64 = 0
+    pub tls_module_count: u64 = 0
+    pub thunk_count: u64 = 0
+    pub unresolved_count: u64 = 0
+    pub init_entry_count: u64 = 0
+    pub total_relocations: u64 = 0
+    pub total_iat_patches: u64 = 0
+}
+
+/// Inspectable state of a mapped Windows process image graph.
+pub struct LoaderState {
+    pub env: ProcessEnv
+    pub modules: Vec<LoadedModule>
+    pub exe_index: Option<u64>
+    /// Module indices of modules owning a static TLS slot, in allocation order.
+    pub tls_modules: Vec<u64>
+    /// Ordered initialization callbacks (dependencies before dependents; EXE TLS last).
+    pub init_plan: Vec<InitEntry>
+    /// Unresolved imports and `WineStub` traps recorded during mapping.
+    pub unresolved: Vec<UnresolvedImport>
+    /// Registered dispatch thunk descriptor table (builtin exports + traps).
+    pub thunk_table: port_builtin_pe.ThunkTable
+    /// Exact VA -> `"dll!name"` map for registered builtin data exports.
+    pub data_symbols: Map<u64, str>
+    /// `true` once `unload_all` has released all guest VM regions.
+    pub unloaded: bool
+}
+
+/// Construct an empty `LoaderState` around an initialized `ProcessEnv`.
+pub fn LoaderState.new(move env: ProcessEnv) -> LoaderState {
+    LoaderState {
+        env: move env
+        modules: []
+        exe_index: .None
+        tls_modules: []
+        init_plan: []
+        unresolved: []
+        thunk_table: port_builtin_pe.ThunkTable.new()
+        data_symbols: Map.new()
+        unloaded: false
+    }
+}
+
+/// Compute summary statistics for `state`.
+pub fn LoaderState.stats(state: LoaderState) -> MapperStats {
+    let guest: u64 = 0
+    let builtin: u64 = 0
+    let relocs: u64 = 0
+    let iat: u64 = 0
+    for m in state.modules {
+        if m.is_builtin {
+            builtin += 1
+        } else {
+            guest += 1
+        }
+        relocs += m.relocations_applied
+        iat += m.iat_slots_patched
+    }
+    MapperStats {
+        module_count: state.modules.len()
+        guest_module_count: guest
+        builtin_module_count: builtin
+        tls_module_count: state.tls_modules.len()
+        thunk_count: state.thunk_table.len()
+        unresolved_count: state.unresolved.len()
+        init_entry_count: state.init_plan.len()
+        total_relocations: relocs
+        total_iat_patches: iat
+    }
+}
+
+/// Return the main executable's relocated entry-point VA, if loaded and non-zero.
+pub fn LoaderState.exe_entry_va(state: LoaderState) -> Option<u64> {
+    let .Some(idx) = state.exe_index else { return .None }
+    if idx >= state.modules.len() {
+        return .None
+    }
+    state.modules[idx].entry_va()
+}
+
+/// Return the ordered initialization plan as `(entry_va, base, reason)` triples.
+pub fn LoaderState.init_plan_tuples(state: LoaderState) -> Vec<(u64, u64, u32)> {
+    let out: Vec<(u64, u64, u32)> = Vec.with_capacity(state.init_plan.len())
+    for e in state.init_plan {
+        out.push(e.to_tuple())
+    }
+    out
+}
+
+/// Convert a `pe_image.ImportName` to a `win32_abi_core.ExportKey`.
+pub fn import_name_to_key(name: pe_image.ImportName) -> win32_abi_core.ExportKey {
+    match name {
+        .Name { name: sym, .. } => .Name(sym.clone())
+        .Ordinal(ord) => .Ordinal(ord)
+    }
+}
+
+/// Map PE section characteristics to the logical Windows `PAGE_*` constant.
+pub fn section_win_prot(characteristics: u32) -> u32 {
+    let r = (characteristics & pe_image.consts.IMAGE_SCN_MEM_READ) != 0u32
+    let w = (characteristics & pe_image.consts.IMAGE_SCN_MEM_WRITE) != 0u32
+    let x = (characteristics & pe_image.consts.IMAGE_SCN_MEM_EXECUTE) != 0u32
+    if x && w {
+        PAGE_EXECUTE_WRITECOPY
+    } else if x {
+        PAGE_EXECUTE_READ
+    } else if w {
+        PAGE_WRITECOPY
+    } else if r {
+        PAGE_READONLY
+    } else {
+        PAGE_NOACCESS
+    }
+}
+
+/// Join a Windows directory and filename with a single `\`, normalizing `/` to `\`.
+pub fn join_win_path(dir: str, leaf: str) -> str {
+    let d = dir.trim()
+    if d.is_empty() {
+        return leaf.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(d.len() + leaf.len() + 1)
+    for i in 0u64..d.len() {
+        let b = d.byte(i)
+        out.push_byte(if b == '/' { '\\' } else { b })
+    }
+    if out.len() > 0 && d.byte(d.len() - 1) != '\\' && d.byte(d.len() - 1) != '/' {
+        out.push_byte('\\')
+    }
+    out.push_str(leaf)
+    std.bytes.Bytes.into_str(move out) ?? leaf.clone()
+}
+
+/// Extract the final filename component after the last `\` or `/`.
+pub fn win_basename(path: str) -> str {
+    let raw: [u8] = path
+    let start: u64 = 0
+    for i in 0u64..raw.len() {
+        if raw[i] == '\\' || raw[i] == '/' {
+            start = i + 1
+        }
+    }
+    let tail: view str = path[start..path.len()]
+    tail.to_owned()
+}

@@ -1,0 +1,650 @@
+/// Guest virtual-address symbolizer and text `.syms` function table parser
+/// (ported from `crates/port-loader/src/symbols.rs`, 100% game-agnostic).
+///
+/// Resolves any guest VA to `module!export+0xoff` (or `module!export` when `off == 0`),
+/// `module+0xoff`, or `0x...` hex fallback using `ThunkTable`, registered data-export
+/// symbols, optional parsed `.syms` tables, and `LoadedModule` + `pe_image.Exports.nearest`.
+namespace port_mapper
+
+/// Default maximum distance in bytes from a PE export for `Exports.nearest` matching.
+pub const DEFAULT_MAX_EXPORT_DISTANCE: u32 = 0x1_0000
+
+/// Classification of a resolved guest VA symbol.
+@derive(Copy, Eq, Show)
+pub enum SymbolKind {
+    Thunk
+    DataExport
+    DebugSymbol
+    Export
+    ModuleOffset
+}
+
+/// Structured result of resolving a guest VA through `SymbolTable`.
+@derive(Eq, Show)
+pub struct ResolvedSymbol {
+    pub module: str
+    pub symbol: Option<str>
+    pub offset: u32
+    pub rva: Option<u32>
+    pub kind: SymbolKind
+}
+
+/// Format a `ResolvedSymbol` as `module!symbol`, `module!symbol+0xoff`, or `module+0xoff`.
+pub fn ResolvedSymbol.format(r: ResolvedSymbol) -> str {
+    let out: str = ""
+    if !r.module.is_empty() {
+        out.push(r.module)
+    }
+    match r.symbol {
+        .Some(sym) => {
+            if !r.module.is_empty() {
+                out.push("!")
+            }
+            out.push(sym)
+            if r.offset != 0u32 {
+                out.push("+")
+                out.push(win32_abi_core.format_hex_u64(r.offset.to_u64()))
+            }
+        }
+        .None => {
+            out.push("+")
+            out.push(win32_abi_core.format_hex_u64(r.offset.to_u64()))
+        }
+    }
+    out
+}
+
+/// One function record parsed from a `.syms` file.
+@derive(Eq, Show)
+pub struct SymEntry {
+    pub rva: u32
+    pub size: u32
+    pub owner: str
+    pub status: str
+    pub name: str
+}
+
+/// Lookup hit returned by `ImageSymbols.lookup`.
+@derive(Eq, Show)
+pub struct SymHit {
+    pub image: str
+    pub base: u64
+    pub rva: u32
+    pub offset: u32
+    pub owner: str
+    pub status: str
+    pub name: str
+}
+
+/// Format a `SymHit` as `name+0xoff {owner, status}` (or `sub_<hex>` when unnamed).
+pub fn SymHit.format(h: SymHit) -> str {
+    let out: str = ""
+    if h.name.is_empty() {
+        out.push("sub_")
+        let va = std.u64.wrapping_add(h.base, h.rva.to_u64())
+        let hex = win32_abi_core.format_hex_u64(va)
+        let digits: view str = hex[2..hex.len()]
+        out.push(digits)
+    } else {
+        out.push(h.name)
+    }
+    if h.offset != 0u32 {
+        out.push("+")
+        out.push(win32_abi_core.format_hex_u64(h.offset.to_u64()))
+    }
+    if h.status.is_empty() || h.status == "-" {
+        out.push(" {")
+        out.push(h.owner)
+        out.push("}")
+    } else {
+        out.push(" {")
+        out.push(h.owner)
+        out.push(", ")
+        out.push(h.status)
+        out.push("}")
+    }
+    out
+}
+
+/// Sorted per-image function table parsed from a `.syms` file.
+pub struct ImageSymbols {
+    pub image: str
+    pub base: u64
+    pub syms: Vec<SymEntry>
+}
+
+pub fn ImageSymbols.len(t: ImageSymbols) -> u64 {
+    t.syms.len()
+}
+
+pub fn ImageSymbols.is_empty(t: ImageSymbols) -> bool {
+    t.syms.is_empty()
+}
+
+priv fn parse_hex_u64(raw: str) -> Option<u64> {
+    let s = if port_manifest.strip_prefix_view(raw, "0x") is .Some(r) {
+        r.to_owned()
+    } else if port_manifest.strip_prefix_view(raw, "0X") is .Some(r) {
+        r.to_owned()
+    } else {
+        raw.clone()
+    }
+    if s.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        if val > (std.u64.MAX >> 4) {
+            return .None
+        }
+        val = (val << 4) | digit
+    }
+    .Some(val)
+}
+
+priv fn parse_hex_u32(raw: str) -> Option<u32> {
+    let .Some(v) = parse_hex_u64(raw) else { return .None }
+    if v > std.u32.MAX_U64 {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn cmp_sym_entry(a: SymEntry, b: SymEntry) -> Ordering {
+    if a.rva < b.rva {
+        .Less
+    } else if a.rva > b.rva {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Parse a v1 `.syms` function table.
+///
+/// Header format: `# <tag> v1 image=<name> base=<hex> [count=<dec>]` (any v1 tag
+/// accepted; no project- or game-specific tag is required).
+/// Body lines: `<rva_hex>\t<size_hex>\t<owner>\t<status>[\t<name>]`.
+pub fn ImageSymbols.parse(text: str) -> ImageSymbols fails { SymbolParseError } {
+    let n = text.len()
+    if n == 0 {
+        fail SymbolParseError { line: 1, message: "empty symbol file" }
+    }
+    let first_nl = std.text.find_byte_in(text, 0, n, '\n')
+    let first_end = if first_nl > 0 && text.byte(first_nl - 1) == '\r' {
+        first_nl - 1
+    } else {
+        first_nl
+    }
+    let header: view str = text[0..first_end]
+    if !header.starts_with("# ") {
+        fail SymbolParseError { line: 1, message: "bad symbol header (expected '# ... v1 ...')" }
+    }
+    let has_v1 = false
+    let image: Option<str> = .None
+    let base: Option<u64> = .None
+    let count_hint: u64 = 0
+    let tokens = header.to_owned().split(" ")
+    for tok in tokens {
+        let w = tok.trim()
+        if w.is_empty() { continue }
+        if w == "v1" {
+            has_v1 = true
+        } else if port_manifest.strip_prefix_view(w, "image=") is .Some(v) {
+            if !v.is_empty() {
+                image = .Some(v.to_owned())
+            }
+        } else if port_manifest.strip_prefix_view(w, "base=") is .Some(v) {
+            base = parse_hex_u64(v.to_owned())
+        } else if port_manifest.strip_prefix_view(w, "count=") is .Some(v) {
+            count_hint = port_manifest.parse_u64_strict(v.to_owned()) ?? 0
+        }
+    }
+    if !has_v1 {
+        fail SymbolParseError { line: 1, message: "symbol header lacks v1 version marker" }
+    }
+    let .Some(image_name) = move image else {
+        fail SymbolParseError { line: 1, message: "symbol header lacks image=" }
+    }
+    let .Some(base_va) = base else {
+        fail SymbolParseError { line: 1, message: "symbol header lacks valid hex base=" }
+    }
+
+    let syms: Vec<SymEntry> = Vec.with_capacity(std.num.min(count_hint, 1_000_000))
+    let pos = if first_nl < n { first_nl + 1 } else { n }
+    let line_no: u64 = 2
+    while pos < n {
+        let nl = std.text.find_byte_in(text, pos, n, '\n')
+        let end = if nl > pos && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line: view str = text[pos..end]
+        if !line.is_empty() && !line.starts_with("#") {
+            let ln = line.len()
+            let t1 = std.text.find_byte_in(line, 0, ln, '\t')
+            if t1 == ln {
+                fail SymbolParseError { line: line_no, message: "too few tab-separated fields" }
+            }
+            let t2 = std.text.find_byte_in(line, t1 + 1, ln, '\t')
+            if t2 == ln {
+                fail SymbolParseError { line: line_no, message: "too few tab-separated fields" }
+            }
+            let t3 = std.text.find_byte_in(line, t2 + 1, ln, '\t')
+            if t3 == ln {
+                fail SymbolParseError { line: line_no, message: "too few tab-separated fields" }
+            }
+            let t4 = std.text.find_byte_in(line, t3 + 1, ln, '\t')
+            let raw_rva: view str = line[0..t1]
+            let raw_size: view str = line[t1 + 1..t2]
+            let raw_owner: view str = line[t2 + 1..t3]
+            let raw_status: view str = line[t3 + 1..t4]
+            let raw_name: view str = if t4 < ln { line[t4 + 1..ln] } else { line[ln..ln] }
+
+            let .Some(rva) = parse_hex_u32(raw_rva.to_owned()) else {
+                fail SymbolParseError { line: line_no, message: "invalid hex rva" }
+            }
+            let .Some(size) = parse_hex_u32(raw_size.to_owned()) else {
+                fail SymbolParseError { line: line_no, message: "invalid hex size" }
+            }
+            syms.push(SymEntry {
+                rva
+                size
+                owner: raw_owner.to_owned()
+                status: raw_status.to_owned()
+                name: raw_name.to_owned()
+            })
+        }
+        pos = if nl < n { nl + 1 } else { n }
+        line_no += 1
+    }
+    syms.sort_by { a, b => cmp_sym_entry(a, b) }
+    ImageSymbols { image: move image_name, base: base_va, syms: move syms }
+}
+
+/// Binary-search for the function containing `rva` (unsized entries match up to 64 KiB).
+pub fn ImageSymbols.lookup(t: ImageSymbols, rva: u32) -> Option<SymHit> {
+    let lo: u64 = 0
+    let hi = t.syms.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t.syms[mid].rva <= rva {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return .None
+    }
+    let sym = t.syms[lo - 1]
+    let off = rva - sym.rva
+    let limit = if sym.size != 0u32 { sym.size } else { DEFAULT_MAX_EXPORT_DISTANCE }
+    if off >= limit {
+        return .None
+    }
+    .Some(SymHit {
+        image: t.image.clone()
+        base: t.base
+        rva: sym.rva
+        offset: off
+        owner: sym.owner.clone()
+        status: sym.status.clone()
+        name: sym.name.clone()
+    })
+}
+
+/// Snapshot of one `LoadedModule` stored inside a detached `SymbolTable`.
+pub struct SymbolModule {
+    pub name: str
+    pub base: u64
+    pub size_of_image: u32
+    pub is_builtin: bool
+    pub exports: pe_image.Exports
+    pub thunk_names: Map<u64, str>
+}
+
+/// Snapshot of one thunk range stored inside a detached `SymbolTable`.
+@derive(Eq, Show)
+pub struct SymbolThunk {
+    pub va: u64
+    pub size: u32
+    pub label: str
+}
+
+/// Guest VA symbolizer combining `ThunkTable`, builtin data exports, optional parsed
+/// `.syms` tables, and `LoadedModule` exports (`pe_image.Exports.nearest`).
+pub struct SymbolTable {
+    pub max_export_distance: u32
+    priv modules: Vec<SymbolModule>
+    priv thunks: Vec<SymbolThunk>
+    priv thunk_by_va: Map<u64, u64>
+    priv data_symbols: Map<u64, str>
+    priv image_syms: Map<str, ImageSymbols>
+}
+
+/// Construct an empty `SymbolTable`.
+pub fn SymbolTable.new() -> SymbolTable {
+    SymbolTable {
+        max_export_distance: DEFAULT_MAX_EXPORT_DISTANCE
+        modules: []
+        thunks: []
+        thunk_by_va: Map.new()
+        data_symbols: Map.new()
+        image_syms: Map.new()
+    }
+}
+
+/// Construct a standalone `SymbolTable` snapshot from a `LoaderState`.
+pub fn SymbolTable.from_state(state: LoaderState) -> SymbolTable {
+    let tbl = SymbolTable.new()
+    for i in 0u64..state.modules.len() {
+        let m = state.modules[i]
+        tbl.modules.push(SymbolModule {
+            name: m.name.clone()
+            base: m.base
+            size_of_image: m.size_of_image
+            is_builtin: m.is_builtin
+            exports: m.exports.clone()
+            thunk_names: m.builtin_thunk_names.clone()
+        })
+    }
+    let n_thunks = state.thunk_table.len()
+    for i in 0u64..n_thunks {
+        if state.thunk_table.get_slot(i.to_u32()) is .Some(d) {
+            let idx = tbl.thunks.len()
+            tbl.thunk_by_va.insert(d.va, idx)
+            tbl.thunks.push(SymbolThunk { va: d.va, size: d.size, label: d.label.clone() })
+        }
+    }
+    tbl.data_symbols = state.data_symbols.clone()
+    tbl
+}
+
+/// Register a parsed `.syms` table, keyed by lowercase image name.
+pub fn SymbolTable.add_image_symbols(mut tbl: SymbolTable, move syms: ImageSymbols) {
+    let key = port_manifest.to_ascii_lower(syms.image)
+    tbl.image_syms.insert(move key, move syms)
+}
+
+/// Parse a `.syms` text document and register it in `tbl`.
+pub fn SymbolTable.parse_and_add_symbols(
+    mut tbl: SymbolTable,
+    text: str,
+) fails { SymbolParseError } {
+    let parsed = ImageSymbols.parse(text)?
+    tbl.add_image_symbols(move parsed)
+}
+
+/// Register a module entry directly (useful in standalone tests).
+pub fn SymbolTable.add_module(mut tbl: SymbolTable, move module: SymbolModule) {
+    tbl.modules.push(move module)
+}
+
+/// Register a thunk range directly (useful in standalone tests).
+pub fn SymbolTable.add_thunk(mut tbl: SymbolTable, va: u64, size: u32, label: str) {
+    if va == 0 || size == 0u32 {
+        return
+    }
+    let idx = tbl.thunks.len()
+    tbl.thunk_by_va.insert(va, idx)
+    tbl.thunks.push(SymbolThunk { va, size, label: label.clone() })
+}
+
+/// Register an exact VA -> `"module!symbol"` data-export label.
+pub fn SymbolTable.add_data_symbol(mut tbl: SymbolTable, va: u64, label: str) {
+    if va == 0 {
+        return
+    }
+    tbl.data_symbols.insert(va, label.clone())
+}
+
+/// Look up a previously added `ImageSymbols` table by image name (case-insensitive).
+pub fn SymbolTable.for_image(
+    tbl: SymbolTable,
+    image: str,
+) -> Option<view ImageSymbols> from { tbl } {
+    let key = port_manifest.to_ascii_lower(image)
+    tbl.image_syms.get_view_str(key)
+}
+
+priv fn split_module_label(label: str) -> (str, str) {
+    if port_manifest.split_once_opt(label, "!") is .Some((mod_v, sym_v)) {
+        (mod_v.to_owned(), sym_v.to_owned())
+    } else {
+        ("", label.clone())
+    }
+}
+
+priv fn resolve_in_module_parts(
+    name: str,
+    base: u64,
+    size_of_image: u32,
+    is_builtin: bool,
+    exports: pe_image.Exports,
+    thunk_names: Map<u64, str>,
+    image_syms: Map<str, ImageSymbols>,
+    max_export_distance: u32,
+    addr: u64,
+) -> Option<ResolvedSymbol> {
+    if base == 0 || addr < base || (addr - base) >= size_of_image.to_u64() {
+        return .None
+    }
+    let rva = (addr - base).to_u32()
+    if is_builtin {
+        let aligned = addr & (std.u64.MAX ^ (port_builtin_pe.THUNK_SIZE - 1))
+        if thunk_names.get_view(aligned) is .Some(sym) {
+            return .Some(ResolvedSymbol {
+                module: name.clone()
+                symbol: .Some(sym.to_owned())
+                offset: (addr - aligned).to_u32()
+                rva: .Some(rva)
+                kind: .Thunk
+            })
+        }
+    }
+    let lower = port_manifest.to_ascii_lower(name)
+    if image_syms.get_view_str(lower) is .Some(img_tbl) {
+        if img_tbl.lookup(rva) is .Some(hit) {
+            let sym_name = if hit.name.is_empty() {
+                let va = std.u64.wrapping_add(hit.base, hit.rva.to_u64())
+                let hex = win32_abi_core.format_hex_u64(va)
+                let digits: view str = hex[2..hex.len()]
+                "sub_$digits"
+            } else {
+                hit.name
+            }
+            return .Some(ResolvedSymbol {
+                module: name.clone()
+                symbol: .Some(move sym_name)
+                offset: hit.offset
+                rva: .Some(rva)
+                kind: .DebugSymbol
+            })
+        }
+    }
+    if exports.nearest(rva) is .Some(ne) {
+        let off = rva - ne.rva
+        if off < max_export_distance {
+            return .Some(ResolvedSymbol {
+                module: name.clone()
+                symbol: .Some(ne.name.to_owned())
+                offset: off
+                rva: .Some(rva)
+                kind: .Export
+            })
+        }
+    }
+    .Some(ResolvedSymbol {
+        module: name.clone()
+        symbol: .None
+        offset: rva
+        rva: .Some(rva)
+        kind: .ModuleOffset
+    })
+}
+
+/// Resolve `addr` directly against a live `LoaderState` without cloning module exports.
+pub fn resolve_in_state(
+    state: LoaderState,
+    extra_syms: Map<str, ImageSymbols>,
+    max_export_distance: u32,
+    addr: u64,
+) -> Option<ResolvedSymbol> {
+    if state.thunk_table.lookup_containing(addr) is .Some(d) {
+        let (mod_name, sym_name) = split_module_label(d.label)
+        return .Some(ResolvedSymbol {
+            module: move mod_name
+            symbol: .Some(move sym_name)
+            offset: (addr - d.va).to_u32()
+            rva: .None
+            kind: .Thunk
+        })
+    }
+    if state.data_symbols.get_cloned(addr) is .Some(label) {
+        let (mod_name, sym_name) = split_module_label(label)
+        return .Some(ResolvedSymbol {
+            module: move mod_name
+            symbol: .Some(move sym_name)
+            offset: 0u32
+            rva: .None
+            kind: .DataExport
+        })
+    }
+    for i in 0u64..state.modules.len() {
+        let m = state.modules[i]
+        if resolve_in_module_parts(
+            m.name,
+            m.base,
+            m.size_of_image,
+            m.is_builtin,
+            m.exports,
+            m.builtin_thunk_names,
+            extra_syms,
+            max_export_distance,
+            addr,
+        ) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+/// Resolve `addr` to a structured `ResolvedSymbol` using this standalone `SymbolTable`.
+pub fn SymbolTable.resolve(tbl: SymbolTable, addr: u64) -> Option<ResolvedSymbol> {
+    if tbl.thunk_by_va.get_cloned(addr) is .Some(idx) {
+        let d = tbl.thunks[idx]
+        let (mod_name, sym_name) = split_module_label(d.label)
+        return .Some(ResolvedSymbol {
+            module: move mod_name
+            symbol: .Some(move sym_name)
+            offset: 0u32
+            rva: .None
+            kind: .Thunk
+        })
+    }
+    for i in 0u64..tbl.thunks.len() {
+        let d = tbl.thunks[i]
+        if addr >= d.va && (addr - d.va) < d.size.to_u64() {
+            let (mod_name, sym_name) = split_module_label(d.label)
+            return .Some(ResolvedSymbol {
+                module: move mod_name
+                symbol: .Some(move sym_name)
+                offset: (addr - d.va).to_u32()
+                rva: .None
+                kind: .Thunk
+            })
+        }
+    }
+    if tbl.data_symbols.get_cloned(addr) is .Some(label) {
+        let (mod_name, sym_name) = split_module_label(label)
+        return .Some(ResolvedSymbol {
+            module: move mod_name
+            symbol: .Some(move sym_name)
+            offset: 0u32
+            rva: .None
+            kind: .DataExport
+        })
+    }
+    for i in 0u64..tbl.modules.len() {
+        let m = tbl.modules[i]
+        if resolve_in_module_parts(
+            m.name,
+            m.base,
+            m.size_of_image,
+            m.is_builtin,
+            m.exports,
+            m.thunk_names,
+            tbl.image_syms,
+            tbl.max_export_distance,
+            addr,
+        ) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+/// Format `addr` as `module!export`, `module!export+0xoff`, `module+0xoff`, or `0x...`.
+pub fn SymbolTable.format_addr(tbl: SymbolTable, addr: u64) -> str {
+    match tbl.resolve(addr) {
+        .Some(hit) => hit.format()
+        .None => win32_abi_core.format_hex_u64(addr)
+    }
+}
+
+/// Demangle a legacy Rust symbol (`_ZN3foo3bar17h0123456789abcdefE` -> `foo::bar`),
+/// returning unrecognized symbols unchanged.
+pub fn demangle_legacy_rust(sym: str) -> str {
+    let rest = if port_manifest.strip_prefix_view(sym, "__ZN") is .Some(r) {
+        r.to_owned()
+    } else if port_manifest.strip_prefix_view(sym, "_ZN") is .Some(r) {
+        r.to_owned()
+    } else {
+        return sym.clone()
+    }
+    let n = rest.len()
+    let i: u64 = 0
+    let parts: Vec<str> = []
+    while i < n && rest.byte(i) != 'E' {
+        let start = i
+        while i < n && rest.byte(i) >= '0' && rest.byte(i) <= '9' {
+            i += 1
+        }
+        let len_view: view str = rest[start..i]
+        let .Some(seg_len) = port_manifest.parse_u64_strict(len_view.to_owned()) else {
+            return sym.clone()
+        }
+        if seg_len > n - i {
+            return sym.clone()
+        }
+        if !rest.is_char_boundary(i) || !rest.is_char_boundary(i + seg_len) {
+            return sym.clone()
+        }
+        let ident: view str = rest[i..i + seg_len]
+        parts.push(ident.to_owned())
+        i += seg_len
+    }
+    if i >= n || parts.is_empty() {
+        return sym.clone()
+    }
+    let last_idx = parts.len() - 1
+    let last = parts[last_idx]
+    if last.len() == 17 && last.byte(0) == 'h' {
+        let tail: view str = last[1..17]
+        if parse_hex_u64(tail.to_owned()).is_some() {
+            parts.truncate(last_idx)
+        }
+    }
+    if parts.is_empty() {
+        return sym.clone()
+    }
+    std.text.join(parts, "::")
+}

@@ -1,0 +1,1314 @@
+/// Comprehensive live `GuestMemSys` and pure unit tests for `port_mapper`.
+/// Every mapped VM region is released via `ImageMapper.unload_all`.
+/// Strictly game-agnostic; contains zero personal paths.
+namespace port_mapper
+
+priv const TEST_FILE_SIZE: u64 = 0x2800
+priv const TEST_IMAGE_SIZE: u32 = 0x7000
+priv const SEC_TEXT_RVA: u32 = 0x1000
+priv const SEC_TEXT_RAW: u64 = 0x0400
+priv const SEC_TEXT_RAW_SZ: u32 = 0x0400
+priv const SEC_DATA_RVA: u32 = 0x2000
+priv const SEC_DATA_RAW: u64 = 0x0800
+priv const SEC_DATA_RAW_SZ: u32 = 0x0200
+priv const SEC_DATA_VSZ: u32 = 0x1800
+priv const SEC_RDATA_RVA: u32 = 0x4000
+priv const SEC_RDATA_RAW: u64 = 0x0A00
+priv const SEC_RDATA_SZ: u32 = 0x1800
+priv const SEC_RELOC_RVA: u32 = 0x6000
+priv const SEC_RELOC_RAW: u64 = 0x2200
+priv const SEC_RELOC_SZ: u32 = 0x0600
+
+/// Preferred image base lying inside Darwin `__PAGEZERO` so the OS always relocates
+/// it to a higher address (`delta != 0`) for deterministic relocation testing.
+priv const RELOC_TRIGGER_BASE: u64 = 0x0000_0000_4000_0000
+
+@derive(Copy)
+priv struct TestReloc {
+    rva: u32
+    kind: u8
+}
+
+priv struct TestExport {
+    name: Option<str>
+    ordinal: u16
+    rva: u32
+    forwarder: Option<str>
+}
+
+priv enum TestImpSym {
+    ByName(str)
+    ByOrdinal(u16)
+}
+
+priv struct TestImportGroup {
+    dll: str
+    syms: Vec<TestImpSym>
+    delay: bool
+    override_iat_rva: Option<u32>
+}
+
+priv struct TestTlsSpec {
+    template: Vec<u8>
+    zero_fill: u32
+    align_pow2: u32
+    callback_rvas: Vec<u32>
+    relocate_ptrs: bool
+}
+
+priv struct TestPeBuilder {
+    is_dll: bool
+    image_base: u64
+    entry_rva: u32
+    extra_chars: u16
+    subsystem: u16
+    dll_name: str
+    data_writes: Vec<(u32, Vec<u8>)>
+    relocs: Vec<TestReloc>
+    exports: Vec<TestExport>
+    imports: Vec<TestImportGroup>
+    tls: Option<TestTlsSpec>
+    security_cookie_initial: Option<u64>
+    pdata: Vec<pe_image.RuntimeFunction>
+}
+
+priv struct BuiltTestPe {
+    bytes: Vec<u8>
+    /// For each non-delay import group `g`, the assigned IAT RVAs for each symbol.
+    iat_rvas: Vec<Vec<u32>>
+    /// For each delay import group `g`, `(module_handle_rva, symbol_iat_rvas)`.
+    delay_iat_rvas: Vec<(u32, Vec<u32>)>
+    tls_index_rva: u32
+    security_cookie_rva: u32
+}
+
+priv fn TestPeBuilder.new(is_dll: bool, image_base: u64, entry_rva: u32) -> TestPeBuilder {
+    TestPeBuilder {
+        is_dll
+        image_base
+        entry_rva
+        extra_chars: 0u16
+        subsystem: 3u16
+        dll_name: "sample.dll"
+        data_writes: []
+        relocs: []
+        exports: []
+        imports: []
+        tls: .None
+        security_cookie_initial: .None
+        pdata: []
+    }
+}
+
+priv fn rva_to_raw(rva: u32) -> u64 {
+    let r = rva.to_u64()
+    if r < 0x0400 {
+        r
+    } else if r >= SEC_TEXT_RVA.to_u64() && r < (SEC_TEXT_RVA + SEC_TEXT_RAW_SZ).to_u64() {
+        SEC_TEXT_RAW + (r - SEC_TEXT_RVA.to_u64())
+    } else if r >= SEC_DATA_RVA.to_u64() && r < (SEC_DATA_RVA + SEC_DATA_RAW_SZ).to_u64() {
+        SEC_DATA_RAW + (r - SEC_DATA_RVA.to_u64())
+    } else if r >= SEC_RDATA_RVA.to_u64() && r < (SEC_RDATA_RVA + SEC_RDATA_SZ).to_u64() {
+        SEC_RDATA_RAW + (r - SEC_RDATA_RVA.to_u64())
+    } else {
+        SEC_RELOC_RAW + (r - SEC_RELOC_RVA.to_u64())
+    }
+}
+
+priv fn rdata_alloc(mut cur: u32, size: u32, align: u32) -> u32 {
+    let mask = align - 1u32
+    let aligned = (cur + mask) & (std.u32.MAX ^ mask)
+    cur = aligned + size
+    aligned
+}
+
+priv fn write_cstr_rdata(mut img: [u8], mut cur: u32, s: str) -> u32 fails { port_bytes.BytesError } {
+    let raw: [u8] = s
+    let rva = rdata_alloc(mut cur, (raw.len() + 1).to_u32(), 2u32)
+    port_bytes.write_bytes(mut img, rva_to_raw(rva), raw)?
+    port_bytes.write_u8(mut img, rva_to_raw(rva) + raw.len(), 0u8)?
+    rva
+}
+
+priv fn write_sec_hdr(
+    mut img: [u8],
+    idx: u64,
+    name: [u8],
+    vsz: u32,
+    rva: u32,
+    rsz: u32,
+    roff: u64,
+    chars: u32,
+) fails { port_bytes.BytesError } {
+    let s = 0x80 + 24 + 0xF0 + idx * 40
+    port_bytes.write_bytes(mut img, s, name)?
+    port_bytes.write_u32_le(mut img, s + 8, vsz)?
+    port_bytes.write_u32_le(mut img, s + 12, rva)?
+    port_bytes.write_u32_le(mut img, s + 16, rsz)?
+    port_bytes.write_u32_le(mut img, s + 20, roff.to_u32())?
+    port_bytes.write_u32_le(mut img, s + 36, chars)?
+}
+
+priv fn build_test_pe(b: TestPeBuilder) -> BuiltTestPe fails { port_bytes.BytesError } {
+    let buf = std.bytes.Bytes.zeroed(TEST_FILE_SIZE)
+    let img = buf.slice_mut(0, TEST_FILE_SIZE)
+
+    port_bytes.write_u16_le(mut img, 0, 0x5A4Du16)?
+    port_bytes.write_u32_le(mut img, 0x3C, 0x80u32)?
+    port_bytes.write_u32_le(mut img, 0x80, 0x0000_4550u32)?
+    port_bytes.write_u16_le(mut img, 0x84, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, 0x86, 4u16)?
+    port_bytes.write_u16_le(mut img, 0x94, 0xF0u16)?
+    let base_chars: u16 = if b.is_dll { 0x2022u16 } else { 0x0022u16 }
+    port_bytes.write_u16_le(mut img, 0x96, base_chars | b.extra_chars)?
+
+    let opt: u64 = 0x98
+    port_bytes.write_u16_le(mut img, opt, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)?
+    port_bytes.write_u32_le(mut img, opt + 16, b.entry_rva)?
+    port_bytes.write_u64_le(mut img, opt + 24, b.image_base)?
+    port_bytes.write_u32_le(mut img, opt + 32, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, opt + 36, 0x0200u32)?
+    port_bytes.write_u16_le(mut img, opt + 40, 10u16)?
+    port_bytes.write_u32_le(mut img, opt + 56, TEST_IMAGE_SIZE)?
+    port_bytes.write_u32_le(mut img, opt + 60, 0x0400u32)?
+    port_bytes.write_u16_le(mut img, opt + 68, b.subsystem)?
+    let dll_ch: u16 = if (b.extra_chars & pe_image.consts.IMAGE_FILE_RELOCS_STRIPPED) != 0u16 {
+        0u16
+    } else {
+        pe_image.consts.IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
+    }
+    port_bytes.write_u16_le(mut img, opt + 70, dll_ch)?
+    port_bytes.write_u32_le(mut img, opt + 108, 16u32)?
+
+    write_sec_hdr(
+        mut img, 0, b".text", SEC_TEXT_RAW_SZ, SEC_TEXT_RVA, SEC_TEXT_RAW_SZ, SEC_TEXT_RAW,
+        pe_image.consts.IMAGE_SCN_CNT_CODE | pe_image.consts.IMAGE_SCN_MEM_EXECUTE | pe_image.consts.IMAGE_SCN_MEM_READ,
+    )?
+    write_sec_hdr(
+        mut img, 1, b".data", SEC_DATA_VSZ, SEC_DATA_RVA, SEC_DATA_RAW_SZ, SEC_DATA_RAW,
+        pe_image.consts.IMAGE_SCN_MEM_READ | pe_image.consts.IMAGE_SCN_MEM_WRITE,
+    )?
+    write_sec_hdr(
+        mut img, 2, b".rdata", SEC_RDATA_SZ, SEC_RDATA_RVA, SEC_RDATA_SZ, SEC_RDATA_RAW,
+        pe_image.consts.IMAGE_SCN_MEM_READ,
+    )?
+    write_sec_hdr(
+        mut img, 3, b".reloc", SEC_RELOC_SZ, SEC_RELOC_RVA, SEC_RELOC_SZ, SEC_RELOC_RAW,
+        pe_image.consts.IMAGE_SCN_MEM_READ | pe_image.consts.IMAGE_SCN_MEM_DISCARDABLE,
+    )?
+
+    // Put a single `ret` (0xC3) at entry_rva inside .text when applicable.
+    if b.entry_rva >= SEC_TEXT_RVA && b.entry_rva < SEC_TEXT_RVA + SEC_TEXT_RAW_SZ {
+        port_bytes.write_u8(mut img, rva_to_raw(b.entry_rva), 0xC3u8)?
+    }
+
+    // Apply caller .data / .text raw writes.
+    for w in b.data_writes {
+        port_bytes.write_bytes(mut img, rva_to_raw(w.0), w.1.view_of())?
+    }
+
+    let rcur = SEC_RDATA_RVA
+    let data_cur = SEC_DATA_RVA + 0x100u32
+    let relocs: Vec<TestReloc> = b.relocs.clone()
+
+    // Exports
+    if !b.exports.is_empty() {
+        let min_ord: u32 = 0xFFFFu32
+        let max_ord: u32 = 0u32
+        let n_named: u32 = 0u32
+        for e in b.exports {
+            let o = e.ordinal.to_u32()
+            if o < min_ord { min_ord = o }
+            if o > max_ord { max_ord = o }
+            if e.name.is_some() { n_named += 1u32 }
+        }
+        let n_funcs = max_ord - min_ord + 1u32
+        let dir_rva = rdata_alloc(mut rcur, 40u32, 4u32)
+        let funcs_rva = rdata_alloc(mut rcur, n_funcs * 4u32, 4u32)
+        let names_rva = rdata_alloc(mut rcur, n_named * 4u32, 4u32)
+        let ords_rva = rdata_alloc(mut rcur, n_named * 2u32, 2u32)
+        let dll_rva = write_cstr_rdata(mut img, mut rcur, b.dll_name)?
+
+        let ni: u32 = 0u32
+        for e in b.exports {
+            let slot = e.ordinal.to_u32() - min_ord
+            let eat_val = match e.forwarder {
+                .Some(fwd) => write_cstr_rdata(mut img, mut rcur, fwd)?
+                .None => e.rva
+            }
+            port_bytes.write_u32_le(mut img, rva_to_raw(funcs_rva + slot * 4u32), eat_val)?
+            if e.name is .Some(n) {
+                let nrva = write_cstr_rdata(mut img, mut rcur, n)?
+                port_bytes.write_u32_le(mut img, rva_to_raw(names_rva + ni * 4u32), nrva)?
+                port_bytes.write_u16_le(mut img, rva_to_raw(ords_rva + ni * 2u32), slot.to_u16())?
+                ni += 1u32
+            }
+        }
+        let dir_size = rcur - dir_rva
+        port_bytes.write_u32_le(mut img, rva_to_raw(dir_rva + 12u32), dll_rva)?
+        port_bytes.write_u32_le(mut img, rva_to_raw(dir_rva + 16u32), min_ord)?
+        port_bytes.write_u32_le(mut img, rva_to_raw(dir_rva + 20u32), n_funcs)?
+        port_bytes.write_u32_le(mut img, rva_to_raw(dir_rva + 24u32), n_named)?
+        port_bytes.write_u32_le(mut img, rva_to_raw(dir_rva + 28u32), funcs_rva)?
+        port_bytes.write_u32_le(mut img, rva_to_raw(dir_rva + 32u32), names_rva)?
+        port_bytes.write_u32_le(mut img, rva_to_raw(dir_rva + 36u32), ords_rva)?
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXPORT * 8, dir_rva)?
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXPORT * 8 + 4, dir_size)?
+    }
+
+    // Eager imports
+    let eager_count: u32 = 0u32
+    let delay_count: u32 = 0u32
+    for g in b.imports {
+        if g.delay { delay_count += 1u32 } else { eager_count += 1u32 }
+    }
+    let iat_rvas: Vec<Vec<u32>> = []
+    if eager_count > 0u32 {
+        let dir_rva = rdata_alloc(mut rcur, (eager_count + 1u32) * 20u32, 4u32)
+        let gi: u32 = 0u32
+        for g in b.imports {
+            if g.delay { continue }
+            let n = g.syms.len().to_u32()
+            let int_rva = rdata_alloc(mut rcur, (n + 1u32) * 8u32, 8u32)
+            let iat_rva = match g.override_iat_rva {
+                .Some(ov) => ov
+                .None => rdata_alloc(mut rcur, (n + 1u32) * 8u32, 8u32)
+            }
+            let dll_rva = write_cstr_rdata(mut img, mut rcur, g.dll)?
+            let slots: Vec<u32> = []
+            for si in 0u64..g.syms.len() {
+                let thunk: u64 = match g.syms[si] {
+                    .ByOrdinal(o) => (1u64 << 63) | o.to_u64()
+                    .ByName(name) => {
+                        let hn = rdata_alloc(mut rcur, (2 + name.len() + 1).to_u32(), 2u32)
+                        port_bytes.write_u16_le(mut img, rva_to_raw(hn), 0u16)?
+                        let nb: [u8] = name
+                        port_bytes.write_bytes(mut img, rva_to_raw(hn) + 2, nb)?
+                        hn.to_u64()
+                    }
+                }
+                let off = (si * 8).to_u32()
+                port_bytes.write_u64_le(mut img, rva_to_raw(int_rva + off), thunk)?
+                slots.push(iat_rva + off)
+            }
+            iat_rvas.push(move slots)
+            let d = dir_rva + gi * 20u32
+            port_bytes.write_u32_le(mut img, rva_to_raw(d), int_rva)?
+            port_bytes.write_u32_le(mut img, rva_to_raw(d + 12u32), dll_rva)?
+            port_bytes.write_u32_le(mut img, rva_to_raw(d + 16u32), iat_rva)?
+            gi += 1u32
+        }
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_IMPORT * 8, dir_rva)?
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4, (eager_count + 1u32) * 20u32)?
+    }
+
+    // Delay-load imports
+    let delay_iat_rvas: Vec<(u32, Vec<u32>)> = []
+    if delay_count > 0u32 {
+        let dir_rva = rdata_alloc(mut rcur, (delay_count + 1u32) * 32u32, 4u32)
+        let gi: u32 = 0u32
+        for g in b.imports {
+            if !g.delay { continue }
+            let n = g.syms.len().to_u32()
+            let int_rva = rdata_alloc(mut rcur, (n + 1u32) * 8u32, 8u32)
+            let iat_rva = rdata_alloc(mut rcur, (n + 1u32) * 8u32, 8u32)
+            let mh_rva = rdata_alloc(mut data_cur, 8u32, 8u32)
+            let dll_rva = write_cstr_rdata(mut img, mut rcur, g.dll)?
+            let slots: Vec<u32> = []
+            for si in 0u64..g.syms.len() {
+                let thunk: u64 = match g.syms[si] {
+                    .ByOrdinal(o) => (1u64 << 63) | o.to_u64()
+                    .ByName(name) => {
+                        let hn = rdata_alloc(mut rcur, (2 + name.len() + 1).to_u32(), 2u32)
+                        let nb: [u8] = name
+                        port_bytes.write_bytes(mut img, rva_to_raw(hn) + 2, nb)?
+                        hn.to_u64()
+                    }
+                }
+                let off = (si * 8).to_u32()
+                port_bytes.write_u64_le(mut img, rva_to_raw(int_rva + off), thunk)?
+                slots.push(iat_rva + off)
+            }
+            delay_iat_rvas.push((mh_rva, move slots))
+            let d = dir_rva + gi * 32u32
+            port_bytes.write_u32_le(mut img, rva_to_raw(d), 1u32)? // RVA-based delay import
+            port_bytes.write_u32_le(mut img, rva_to_raw(d + 4u32), dll_rva)?
+            port_bytes.write_u32_le(mut img, rva_to_raw(d + 8u32), mh_rva)?
+            port_bytes.write_u32_le(mut img, rva_to_raw(d + 12u32), iat_rva)?
+            port_bytes.write_u32_le(mut img, rva_to_raw(d + 16u32), int_rva)?
+            gi += 1u32
+        }
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT * 8, dir_rva)?
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT * 8 + 4, (delay_count + 1u32) * 32u32)?
+    }
+
+    // TLS directory
+    let tls_index_rva: u32 = 0u32
+    if b.tls is .Some(tls) {
+        let dir_rva = rdata_alloc(mut rcur, 40u32, 8u32)
+        let tpl_len = tls.template.len().to_u32()
+        let tpl_rva = rdata_alloc(mut rcur, std.num.max(tpl_len, 1u32), 16u32)
+        if tpl_len > 0u32 {
+            port_bytes.write_bytes(mut img, rva_to_raw(tpl_rva), tls.template.view_of())?
+        }
+        let idx_rva = rdata_alloc(mut data_cur, 4u32, 4u32)
+        port_bytes.write_u32_le(mut img, rva_to_raw(idx_rva), 0xDEAD_BEEFu32)?
+        tls_index_rva = idx_rva
+
+        let cb_arr_rva: u32 = 0u32
+        if !tls.callback_rvas.is_empty() {
+            cb_arr_rva = rdata_alloc(mut rcur, (tls.callback_rvas.len() + 1).to_u32() * 8u32, 8u32)
+            for ci in 0u64..tls.callback_rvas.len() {
+                let slot_rva = cb_arr_rva + (ci * 8).to_u32()
+                port_bytes.write_u64_le(mut img, rva_to_raw(slot_rva), b.image_base + tls.callback_rvas[ci].to_u64())?
+                if tls.relocate_ptrs {
+                    relocs.push(TestReloc { rva: slot_rva, kind: pe_image.consts.IMAGE_REL_BASED_DIR64 })
+                }
+            }
+        }
+        let align_bits: u32 = if tls.align_pow2 == 0u32 { 0u32 } else { (tls.align_pow2 + 1u32) << 20 }
+        port_bytes.write_u64_le(mut img, rva_to_raw(dir_rva), b.image_base + tpl_rva.to_u64())?
+        port_bytes.write_u64_le(mut img, rva_to_raw(dir_rva + 8u32), b.image_base + (tpl_rva + tpl_len).to_u64())?
+        port_bytes.write_u64_le(mut img, rva_to_raw(dir_rva + 16u32), b.image_base + idx_rva.to_u64())?
+        port_bytes.write_u64_le(
+            mut img,
+            rva_to_raw(dir_rva + 24u32),
+            if cb_arr_rva != 0u32 { b.image_base + cb_arr_rva.to_u64() } else { 0u64 },
+        )?
+        port_bytes.write_u32_le(mut img, rva_to_raw(dir_rva + 32u32), tls.zero_fill)?
+        port_bytes.write_u32_le(mut img, rva_to_raw(dir_rva + 36u32), align_bits)?
+        if tls.relocate_ptrs {
+            relocs.push(TestReloc { rva: dir_rva, kind: pe_image.consts.IMAGE_REL_BASED_DIR64 })
+            relocs.push(TestReloc { rva: dir_rva + 8u32, kind: pe_image.consts.IMAGE_REL_BASED_DIR64 })
+            relocs.push(TestReloc { rva: dir_rva + 16u32, kind: pe_image.consts.IMAGE_REL_BASED_DIR64 })
+            if cb_arr_rva != 0u32 {
+                relocs.push(TestReloc { rva: dir_rva + 24u32, kind: pe_image.consts.IMAGE_REL_BASED_DIR64 })
+            }
+        }
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_TLS * 8, dir_rva)?
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4, 40u32)?
+    }
+
+    // LoadConfig SecurityCookie
+    let security_cookie_rva: u32 = 0u32
+    if b.security_cookie_initial is .Some(init_cookie) {
+        let lc_rva = rdata_alloc(mut rcur, 0x70u32, 8u32)
+        let ck_rva = rdata_alloc(mut data_cur, 8u32, 8u32)
+        port_bytes.write_u64_le(mut img, rva_to_raw(ck_rva), init_cookie)?
+        port_bytes.write_u32_le(mut img, rva_to_raw(lc_rva), 0x70u32)?
+        port_bytes.write_u64_le(mut img, rva_to_raw(lc_rva + 0x58u32), b.image_base + ck_rva.to_u64())?
+        relocs.push(TestReloc { rva: lc_rva + 0x58u32, kind: pe_image.consts.IMAGE_REL_BASED_DIR64 })
+        security_cookie_rva = ck_rva
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG * 8, lc_rva)?
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG * 8 + 4, 0x70u32)?
+    }
+
+    // .pdata
+    if !b.pdata.is_empty() {
+        let pd_rva = rdata_alloc(mut rcur, (b.pdata.len() * 12).to_u32(), 4u32)
+        for i in 0u64..b.pdata.len() {
+            let o = rva_to_raw(pd_rva + (i * 12).to_u32())
+            port_bytes.write_u32_le(mut img, o, b.pdata[i].begin_rva)?
+            port_bytes.write_u32_le(mut img, o + 4, b.pdata[i].end_rva)?
+            port_bytes.write_u32_le(mut img, o + 8, b.pdata[i].unwind_rva)?
+        }
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8, pd_rva)?
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4, (b.pdata.len() * 12).to_u32())?
+    }
+
+    // Base relocations (one 4 KiB-page block per entry with optional ABSOLUTE padding to 4-byte boundary).
+    if !relocs.is_empty() {
+        let pos: u64 = 0
+        for r in relocs {
+            let page = r.rva & 0xFFFF_F000u32
+            let off = (r.rva & 0x0FFFu32).to_u16()
+            let entry = (r.kind.to_u16() << 12) | off
+            let block_off = SEC_RELOC_RAW + pos
+            port_bytes.write_u32_le(mut img, block_off, page)?
+            port_bytes.write_u32_le(mut img, block_off + 4, 12u32)?
+            port_bytes.write_u16_le(mut img, block_off + 8, entry)?
+            port_bytes.write_u16_le(mut img, block_off + 10, 0u16)? // ABSOLUTE padding
+            pos += 12
+        }
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_BASERELOC * 8, SEC_RELOC_RVA)?
+        port_bytes.write_u32_le(mut img, opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4, pos.to_u32())?
+    }
+
+    BuiltTestPe {
+        bytes: std.bytes.Bytes.into_vec(move buf)
+        iat_rvas: move iat_rvas
+        delay_iat_rvas: move delay_iat_rvas
+        tls_index_rva
+        security_cookie_rva
+    }
+}
+
+priv fn u64_le_bytes(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn u32_le_bytes(v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "map exe with dep dll builtin kernel32 relocs BSS IAT TLS PEB TEB KUSER and symbols" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = MapperConfig.default()
+        cfg.win_dir = "C:\\Apps\\Sample"
+        cfg.current_dir = "C:\\Apps\\Sample"
+        cfg.command_line = "C:\\Apps\\Sample\\sample.exe --flag 1"
+        cfg.pid = 0x2000
+        cfg.main_tid = 0x2004
+        cfg.num_processors = 8u32
+        cfg.stack_base = 0x7000_0020_0000
+        cfg.stack_limit = 0x7000_0010_0000
+        cfg.security_cookie_seed = 0x0000_1122_3344_5566
+        cfg.builtin_arena_capacity = 4 * ALLOC_GRANULARITY
+
+        let routing = port_manifest.dll_map.DllRoutingTable.new()
+        let mapper = ImageMapper.new(move cfg, move routing, win32_abi_core.DllRegistry.new())?
+
+        // Allocate a real guest data cell strictly above the builtin PlacementArena
+        // so its address fits inside an unsigned 32-bit RVA from the synthesized DLL.
+        let .Some((_, arena_end)) = mapper.placement_arena_range() else { assert false; return }
+        let ps = port_guest_mem.page_size()
+        let data_cell_va = port_guest_mem.vm_alloc(arena_end + 0x10_0000, ps, port_guest_mem.PROT_RW, false)?
+        assert data_cell_va >= arena_end
+        assert data_cell_va - arena_end < std.u32.MAX_U64
+        port_guest_mem.wr_u64(data_cell_va, 0xCAFE_BABE_1234_5678)?
+
+        let exit_host_va: u64 = 0x7FFF_0001_0100
+        let ord_host_va: u64 = 0x7FFF_0001_0200
+        let sleep_host_va: u64 = 0x7FFF_0001_0300
+
+        mapper.registry.register_export("kernel32.dll", .Name("ExitProcess"), .FnPtr(exit_host_va))
+        mapper.registry.register_export("kernel32.dll", .Ordinal(42u16), .FnPtr(ord_host_va))
+        mapper.registry.register_export("kernel32.dll", .Name("Sleep"), .FnPtr(sleep_host_va))
+        mapper.registry.register_export("kernel32.dll", .Name("GlobalTick"), .DataPtr(data_cell_va))
+
+        // Build `dep.dll` exporting `Add` (rva 0x1040), ordinal-only #9 (rva 0x1080),
+        // and a PE forwarder `FwdSleep` -> `KERNEL32.Sleep`, with static TLS + callback.
+        let dep_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE + 0x10_0000, 0x1010u32)
+        dep_b.dll_name = "dep.dll"
+        dep_b.exports = [
+            TestExport { name: .Some("Add"), ordinal: 5u16, rva: 0x1040u32, forwarder: .None },
+            TestExport { name: .None, ordinal: 9u16, rva: 0x1080u32, forwarder: .None },
+            TestExport { name: .Some("FwdSleep"), ordinal: 12u16, rva: 0u32, forwarder: .Some("KERNEL32.Sleep") },
+        ]
+        dep_b.imports = [
+            TestImportGroup {
+                dll: "api-ms-win-core-processthreads-l1-1-0.dll"
+                syms: [.ByName("ExitProcess")]
+                delay: false
+                override_iat_rva: .None
+            },
+        ]
+        dep_b.tls = .Some(TestTlsSpec {
+            template: [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+            zero_fill: 28u32
+            align_pow2: 5u32 // 32-byte alignment
+            callback_rvas: [0x10C0u32]
+            relocate_ptrs: true
+        })
+        let dep_pe = build_test_pe(dep_b)?
+
+        // Build `sample.exe` with:
+        // - DIR64 & HIGHLOW relocations + ABSOLUTE padding
+        // - Initialized .data prefix + BSS tail
+        // - Eager imports from `dep.dll` (named, ordinal, forwarder) and `KERNEL32.dll` (named, ordinal, data)
+        // - Static TLS with 2 callbacks
+        // - LoadConfig SecurityCookie at default MSVC sentinel
+        // - .pdata entry
+        let exe_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1020u32)
+        exe_b.dll_name = "sample.exe"
+        exe_b.data_writes = [
+            (SEC_DATA_RVA, u64_le_bytes(RELOC_TRIGGER_BASE + 0x1234)), // DIR64 target
+            (SEC_DATA_RVA + 8u32, u32_le_bytes(0x4000_5678u32)),       // HIGHLOW target
+            (SEC_DATA_RVA + 16u32, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]),
+        ]
+        exe_b.relocs = [
+            TestReloc { rva: SEC_DATA_RVA, kind: pe_image.consts.IMAGE_REL_BASED_DIR64 },
+            TestReloc { rva: SEC_DATA_RVA + 8u32, kind: pe_image.consts.IMAGE_REL_BASED_HIGHLOW },
+            TestReloc { rva: SEC_DATA_RVA + 12u32, kind: pe_image.consts.IMAGE_REL_BASED_ABSOLUTE },
+        ]
+        exe_b.imports = [
+            TestImportGroup {
+                dll: "dep.dll"
+                syms: [.ByName("Add"), .ByOrdinal(9u16), .ByName("FwdSleep")]
+                delay: false
+                override_iat_rva: .None
+            },
+            TestImportGroup {
+                dll: "KERNEL32.dll"
+                syms: [.ByName("ExitProcess"), .ByOrdinal(42u16), .ByName("GlobalTick")]
+                delay: false
+                override_iat_rva: .None
+            },
+        ]
+        exe_b.tls = .Some(TestTlsSpec {
+            template: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8]
+            zero_fill: 10u32
+            align_pow2: 4u32 // 16-byte alignment
+            callback_rvas: [0x1100u32, 0x1140u32]
+            relocate_ptrs: true
+        })
+        exe_b.security_cookie_initial = .Some(DEFAULT_SECURITY_COOKIE_64)
+        exe_b.pdata = [
+            pe_image.RuntimeFunction { begin_rva: 0x1020u32, end_rva: 0x1090u32, unwind_rva: 0x4F00u32 },
+        ]
+        let exe_pe = build_test_pe(exe_b)?
+
+        let dep_bytes_copy = dep_pe.bytes.clone()
+        let exe_idx = mapper.load_exe(
+            "Sample.exe",
+            "C:\\Apps\\Sample\\Sample.exe",
+            exe_pe.bytes.view_of(),
+        ) { name =>
+            if name == "dep.dll" { .Some(dep_bytes_copy.clone()) } else { .None }
+        }?
+
+        assert exe_idx == 0
+        let exe_base = mapper.modules()[0].base
+        let exe_size = mapper.modules()[0].size_of_image
+        assert exe_size == TEST_IMAGE_SIZE
+        assert exe_base != RELOC_TRIGGER_BASE
+        assert mapper.exe_entry_va() == .Some(exe_base + 0x1020)
+
+        // Relocation patching (DIR64 + HIGHLOW + OptionalHeader.ImageBase updated).
+        let delta = std.u64.wrapping_sub(exe_base, RELOC_TRIGGER_BASE)
+        assert port_guest_mem.rd_u64(exe_base + SEC_DATA_RVA.to_u64())? == exe_base + 0x1234
+        let expected_hl = std.u32.wrapping_add(0x4000_5678u32, (delta & 0xFFFF_FFFF).to_u32())
+        assert port_guest_mem.rd_u32(exe_base + SEC_DATA_RVA.to_u64() + 8)? == expected_hl
+        let e_lfanew = port_guest_mem.rd_u32(exe_base + 0x3C)?.to_u64()
+        assert port_guest_mem.rd_u64(exe_base + e_lfanew + 48)? == exe_base
+
+        // Initialized .data copied and BSS tail zero-filled.
+        assert port_guest_mem.rd_u8(exe_base + SEC_DATA_RVA.to_u64() + 16)? == 0xAAu8
+        assert port_guest_mem.rd_u8(exe_base + SEC_DATA_RVA.to_u64() + 19)? == 0xDDu8
+        for off in 0x0200u64..0x1800u64 {
+            assert port_guest_mem.rd_u8(exe_base + SEC_DATA_RVA.to_u64() + off)? == 0u8
+        }
+
+        // SecurityCookie randomized away from default sentinel.
+        let ck_va = exe_base + exe_pe.security_cookie_rva.to_u64()
+        assert port_guest_mem.rd_u64(ck_va)? == 0x0000_1122_3344_5566
+
+        // Locate dep.dll and kernel32.dll.
+        let .Some(dep_idx) = mapper.find_module_index("DEP.DLL") else { assert false; return }
+        let .Some(k32_idx) = mapper.find_module_index("kernel32") else { assert false; return }
+        assert mapper.find_module_index("api-ms-win-core-processthreads-l1-1-0.dll") == .Some(k32_idx)
+        let dep_base = mapper.modules()[dep_idx].base
+        let k32_base = mapper.modules()[k32_idx].base
+        let k32_size = mapper.modules()[k32_idx].size_of_image.to_u64()
+        assert !mapper.modules()[dep_idx].is_builtin
+        assert mapper.modules()[k32_idx].is_builtin
+
+        // IAT patching: dep.dll named + ordinal + forwarder -> kernel32!Sleep.
+        let iat_add = port_guest_mem.rd_u64(exe_base + exe_pe.iat_rvas[0][0].to_u64())?
+        let iat_ord9 = port_guest_mem.rd_u64(exe_base + exe_pe.iat_rvas[0][1].to_u64())?
+        let iat_fwd_sleep = port_guest_mem.rd_u64(exe_base + exe_pe.iat_rvas[0][2].to_u64())?
+        assert iat_add == dep_base + 0x1040
+        assert iat_ord9 == dep_base + 0x1080
+        assert mapper.thunk_table().target_for(iat_fwd_sleep) == .Some(sleep_host_va)
+
+        // IAT patching: kernel32.dll named + ordinal + data export + api-ms-win-* in dep.dll.
+        let iat_exit = port_guest_mem.rd_u64(exe_base + exe_pe.iat_rvas[1][0].to_u64())?
+        let iat_ord42 = port_guest_mem.rd_u64(exe_base + exe_pe.iat_rvas[1][1].to_u64())?
+        let iat_data = port_guest_mem.rd_u64(exe_base + exe_pe.iat_rvas[1][2].to_u64())?
+        let dep_iat_exit = port_guest_mem.rd_u64(dep_base + dep_pe.iat_rvas[0][0].to_u64())?
+        assert iat_exit == dep_iat_exit
+        assert mapper.thunk_table().target_for(iat_exit) == .Some(exit_host_va)
+        assert mapper.thunk_table().target_for(iat_ord42) == .Some(ord_host_va)
+        assert iat_data == data_cell_va
+        assert port_guest_mem.rd_u64(iat_data)? == 0xCAFE_BABE_1234_5678
+
+        // Synthetic builtin PE32+ parse-back from live guest memory.
+        let k32_buf = std.bytes.Bytes.zeroed(k32_size)
+        port_guest_mem.read_into(k32_base, mut k32_buf.slice_mut(0, k32_size))?
+        let k32_pe = pe_image.Pe.parse_mapped(std.bytes.Bytes.into_vec(move k32_buf))?
+        assert k32_pe.headers.is_dll()
+        assert k32_pe.headers.image_base == k32_base
+        let k32_ex = k32_pe.exports()?
+        let .Some(ex_exit) = k32_ex.by_name("ExitProcess") else { assert false; return }
+        let .Rva(ex_exit_rva) = ex_exit.target else { assert false; return }
+        assert k32_base + ex_exit_rva.to_u64() == iat_exit
+        let .Some(ex_ord42) = k32_ex.by_ordinal(42u32) else { assert false; return }
+        let .Rva(ex_ord42_rva) = ex_ord42.target else { assert false; return }
+        assert k32_base + ex_ord42_rva.to_u64() == iat_ord42
+        let .Some(ex_data) = k32_ex.by_name("GlobalTick") else { assert false; return }
+        let .Rva(ex_data_rva) = ex_data.target else { assert false; return }
+        assert k32_base + ex_data_rva.to_u64() == data_cell_va
+
+        // Static TLS indices, templates, zero fill, alignment, and ThreadLocalStoragePointer array.
+        assert mapper.modules()[0].tls_index == .Some(0u32)
+        assert mapper.modules()[dep_idx].tls_index == .Some(1u32)
+        assert port_guest_mem.rd_u32(exe_base + exe_pe.tls_index_rva.to_u64())? == 0u32
+        assert port_guest_mem.rd_u32(dep_base + dep_pe.tls_index_rva.to_u64())? == 1u32
+        let tls_arr = mapper.tls_array_va()
+        assert tls_arr != 0
+        let blk0 = port_guest_mem.rd_u64(tls_arr)?
+        let blk1 = port_guest_mem.rd_u64(tls_arr + 8)?
+        assert (blk0 & 15) == 0
+        assert (blk1 & 31) == 0
+        assert port_guest_mem.rd_u8(blk0)? == 0xDEu8
+        assert port_guest_mem.rd_u8(blk0 + 5)? == 0x02u8
+        for z in 6u64..16u64 {
+            assert port_guest_mem.rd_u8(blk0 + z)? == 0u8
+        }
+        assert port_guest_mem.rd_u32(blk1)? == 0x4433_2211u32
+        for z in 4u64..32u64 {
+            assert port_guest_mem.rd_u8(blk1 + z)? == 0u8
+        }
+
+        // Second thread gets independent TLS block copies.
+        let teb2 = mapper.allocate_thread_teb(0x2008, 0x7000_0040_0000, 0x7000_0030_0000)?
+        assert port_guest_mem.rd_u64(teb2 + win32_abi_core.TEB_SELF)? == teb2
+        assert port_guest_mem.rd_u64(teb2 + win32_abi_core.TEB_PEB)? == mapper.peb_va()
+        assert port_guest_mem.rd_u64(teb2 + win32_abi_core.TEB_CLIENT_ID_THREAD)? == 0x2008
+        let tls_arr2 = port_guest_mem.rd_u64(teb2 + win32_abi_core.TEB_TLS_POINTER)?
+        let t2_blk0 = port_guest_mem.rd_u64(tls_arr2)?
+        assert t2_blk0 != blk0
+        assert port_guest_mem.rd_u8(t2_blk0)? == 0xDEu8
+        port_guest_mem.wr_u8(t2_blk0, 0x55u8)?
+        assert port_guest_mem.rd_u8(blk0)? == 0xDEu8
+
+        // TEB / PEB / RTL_USER_PROCESS_PARAMETERS verification.
+        let teb = mapper.teb_va()
+        let peb = mapper.peb_va()
+        let ldr = mapper.ldr_va()
+        let pp = mapper.process_params_va()
+        assert port_guest_mem.rd_u64(teb + win32_abi_core.TEB_SELF)? == teb
+        assert port_guest_mem.rd_u64(teb + win32_abi_core.TEB_PEB)? == peb
+        assert port_guest_mem.rd_u64(teb + win32_abi_core.TEB_TLS_POINTER)? == tls_arr
+        assert port_guest_mem.rd_u64(teb + win32_abi_core.TEB_STACK_BASE)? == 0x7000_0020_0000
+        assert port_guest_mem.rd_u64(teb + win32_abi_core.TEB_STACK_LIMIT)? == 0x7000_0010_0000
+        assert port_guest_mem.rd_u64(teb + win32_abi_core.TEB_CLIENT_ID_PROCESS)? == 0x2000
+        assert port_guest_mem.rd_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD)? == 0x2004
+        assert port_guest_mem.rd_u32(teb + win32_abi_core.TEB_CURRENT_LOCALE)? == 0x0409u32
+
+        assert port_guest_mem.rd_u64(peb + win32_abi_core.PEB_IMAGE_BASE)? == exe_base
+        assert port_guest_mem.rd_u64(peb + win32_abi_core.PEB_LDR)? == ldr
+        assert port_guest_mem.rd_u64(peb + win32_abi_core.PEB_PROCESS_PARAMETERS)? == pp
+        assert port_guest_mem.rd_u32(peb + win32_abi_core.PEB_NUMBER_OF_PROCESSORS)? == 8u32
+        assert port_guest_mem.rd_u32(peb + win32_abi_core.PEB_OS_MAJOR)? == 10u32
+        assert port_guest_mem.rd_u16(peb + win32_abi_core.PEB_OS_BUILD)? == 19045u16
+        assert port_guest_mem.rd_u32(pp + win32_abi_core.PP_FLAGS)? == win32_abi_core.PROCESS_PARAMS_NORMALIZED
+        assert read_unicode_string(pp + win32_abi_core.PP_IMAGE_PATH_NAME)? == "C:\\Apps\\Sample\\Sample.exe"
+        assert read_unicode_string(pp + win32_abi_core.PP_COMMAND_LINE)? == "C:\\Apps\\Sample\\sample.exe --flag 1"
+        assert read_unicode_string(pp + win32_abi_core.PP_CURRENT_DIRECTORY)? == "C:\\Apps\\Sample"
+
+        // PEB_LDR_DATA circular doubly-linked lists (forward and reverse).
+        let load_fwd = walk_ldr_list(
+            ldr + win32_abi_core.PEB_LDR_IN_LOAD_ORDER,
+            win32_abi_core.LDR_IN_LOAD_ORDER,
+            DEFAULT_MAX_LDR_WALK,
+        )?
+        let load_rev = walk_ldr_list_reverse(
+            ldr + win32_abi_core.PEB_LDR_IN_LOAD_ORDER,
+            win32_abi_core.LDR_IN_LOAD_ORDER,
+            DEFAULT_MAX_LDR_WALK,
+        )?
+        assert load_fwd.len() == 3
+        assert load_rev.len() == 3
+        assert load_fwd[0] == load_rev[2]
+        assert load_fwd[1] == load_rev[1]
+        assert load_fwd[2] == load_rev[0]
+        assert port_guest_mem.rd_u64(load_fwd[0] + win32_abi_core.LDR_DLL_BASE)? == exe_base
+        assert read_unicode_string(load_fwd[0] + win32_abi_core.LDR_BASE_DLL_NAME)? == "Sample.exe"
+        assert port_guest_mem.rd_u16(load_fwd[0] + win32_abi_core.LDR_TLS_INDEX)? == 0u16
+        assert port_guest_mem.rd_u16(load_fwd[0] + win32_abi_core.LDR_OBSOLETE_LOAD_COUNT)? == 0xFFFFu16
+
+        let mem_fwd = walk_ldr_list(
+            ldr + win32_abi_core.PEB_LDR_IN_MEMORY_ORDER,
+            win32_abi_core.LDR_IN_MEMORY_ORDER,
+            DEFAULT_MAX_LDR_WALK,
+        )?
+        assert mem_fwd == load_fwd
+
+        let init_fwd = walk_ldr_list(
+            ldr + win32_abi_core.PEB_LDR_IN_INIT_ORDER,
+            win32_abi_core.LDR_IN_INIT_ORDER,
+            DEFAULT_MAX_LDR_WALK,
+        )?
+        // Only DLLs belong in InInitializationOrderModuleList (not the EXE).
+        assert init_fwd.len() == 2
+        assert port_guest_mem.rd_u64(init_fwd[0] + win32_abi_core.LDR_DLL_BASE)? == k32_base
+        assert port_guest_mem.rd_u64(init_fwd[1] + win32_abi_core.LDR_DLL_BASE)? == dep_base
+
+        // KUSER_SHARED_DATA shadow page + time refresh.
+        let kuser = mapper.kuser_shared_data_va()
+        assert kuser != 0
+        assert port_guest_mem.rd_u32(kuser + win32_abi_core.KUSER_NT_MAJOR_VERSION)? == 10u32
+        assert port_guest_mem.rd_u32(kuser + win32_abi_core.KUSER_NT_BUILD_NUMBER)? == 19045u32
+        assert port_guest_mem.rd_u32(kuser + win32_abi_core.KUSER_ACTIVE_PROCESSOR_COUNT)? == 8u32
+        mapper.update_kuser_times(win32_abi_core.KUSER_TICK_100NS * 10, 123_456_789)?
+        assert port_guest_mem.rd_u32(kuser + win32_abi_core.KUSER_TICK_COUNT_LOW_DEPRECATED)? == 10u32
+
+        // init_plan order: dep TLS -> dep DllMain -> exe TLS[0] -> exe TLS[1].
+        let plan = mapper.init_plan_tuples()
+        assert plan.len() == 4
+        assert plan[0] == (dep_base + 0x10C0, dep_base, pe_image.consts.DLL_PROCESS_ATTACH)
+        assert plan[1] == (dep_base + 0x1010, dep_base, pe_image.consts.DLL_PROCESS_ATTACH)
+        assert plan[2] == (exe_base + 0x1100, exe_base, pe_image.consts.DLL_PROCESS_ATTACH)
+        assert plan[3] == (exe_base + 0x1140, exe_base, pe_image.consts.DLL_PROCESS_ATTACH)
+
+        let detach = mapper.detach_plan()
+        assert detach.len() == 4
+        assert detach[0].entry_va == exe_base + 0x1140
+        assert detach[0].reason == pe_image.consts.DLL_PROCESS_DETACH
+        assert detach[3].entry_va == dep_base + 0x10C0
+
+        // .pdata lookup.
+        let .Some((rf_base, rf)) = mapper.lookup_function_entry(exe_base + 0x1055) else {
+            assert false
+            return
+        }
+        assert rf_base == exe_base
+        assert rf.begin_rva == 0x1020u32 && rf.end_rva == 0x1090u32
+        assert mapper.lookup_function_entry(exe_base + 0x1090).is_none()
+
+        // SymbolTable lookup (live and detached snapshot).
+        assert mapper.symbolize(iat_exit) == "kernel32.dll!ExitProcess"
+        assert mapper.symbolize(iat_exit + 4) == "kernel32.dll!ExitProcess+0x4"
+        assert mapper.symbolize(data_cell_va) == "kernel32.dll!GlobalTick"
+        assert mapper.symbolize(dep_base + 0x1040) == "dep.dll!Add"
+        assert mapper.symbolize(dep_base + 0x1052) == "dep.dll!Add+0x12"
+        assert mapper.symbolize(exe_base + 0x1020) == "sample.exe+0x1020"
+        assert mapper.symbolize(0x1234_5678) == "0x12345678"
+
+        let sym_tbl = mapper.symbol_table()
+        assert sym_tbl.format_addr(iat_exit) == "kernel32.dll!ExitProcess"
+        assert sym_tbl.format_addr(dep_base + 0x1052) == "dep.dll!Add+0x12"
+        assert sym_tbl.format_addr(exe_base + 0x1020) == "sample.exe+0x1020"
+        assert sym_tbl.resolve(0x1234_5678).is_none()
+
+        // Clean teardown (idempotent).
+        mapper.unload_all()?
+        assert mapper.is_unloaded()
+        assert mapper.modules().is_empty()
+        assert mapper.peb_va() == 0
+        assert mapper.thunk_chunk_count() == 0
+        assert mapper.runtime_chunk_count() == 0
+        assert mapper.tracked_vm_count() == 0
+        mapper.unload_all()?
+        port_guest_mem.vm_free(data_cell_va, ps)?
+    }
+}
+
+test "init_plan orders transitive dependencies before dependents" {
+    provide { port_guest_mem.GuestMemSys } {
+        // exe -> a -> b -> c
+        let c_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1030u32)
+        c_b.dll_name = "c.dll"
+        c_b.exports = [TestExport { name: .Some("FnC"), ordinal: 1u16, rva: 0x1040u32, forwarder: .None }]
+        let c_pe = build_test_pe(c_b)?
+
+        let b_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1020u32)
+        b_b.dll_name = "b.dll"
+        b_b.exports = [TestExport { name: .Some("FnB"), ordinal: 1u16, rva: 0x1040u32, forwarder: .None }]
+        b_b.imports = [TestImportGroup { dll: "c.dll", syms: [.ByName("FnC")], delay: false, override_iat_rva: .None }]
+        let b_pe = build_test_pe(b_b)?
+
+        let a_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1010u32)
+        a_b.dll_name = "a.dll"
+        a_b.exports = [TestExport { name: .Some("FnA"), ordinal: 1u16, rva: 0x1040u32, forwarder: .None }]
+        a_b.imports = [TestImportGroup { dll: "b.dll", syms: [.ByName("FnB")], delay: false, override_iat_rva: .None }]
+        let a_pe = build_test_pe(a_b)?
+
+        let exe_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        exe_b.imports = [TestImportGroup { dll: "a.dll", syms: [.ByName("FnA")], delay: false, override_iat_rva: .None }]
+        let exe_pe = build_test_pe(exe_b)?
+
+        let mapper = ImageMapper.default()?
+        let _ = mapper.load_exe("chain.exe", "C:\\App\\chain.exe", exe_pe.bytes.view_of()) { name =>
+            if name == "a.dll" { .Some(a_pe.bytes.clone()) }
+            else if name == "b.dll" { .Some(b_pe.bytes.clone()) }
+            else if name == "c.dll" { .Some(c_pe.bytes.clone()) }
+            else { .None }
+        }?
+
+        let plan = mapper.init_plan()
+        assert plan.len() == 3
+        assert mapper.modules()[plan[0].module_index].name == "c.dll"
+        assert mapper.modules()[plan[1].module_index].name == "b.dll"
+        assert mapper.modules()[plan[2].module_index].name == "a.dll"
+
+        // InInitializationOrderModuleList matches c -> b -> a.
+        let init_list = walk_ldr_list(
+            mapper.ldr_va() + win32_abi_core.PEB_LDR_IN_INIT_ORDER,
+            win32_abi_core.LDR_IN_INIT_ORDER,
+            DEFAULT_MAX_LDR_WALK,
+        )?
+        assert init_list.len() == 3
+        assert read_unicode_string(init_list[0] + win32_abi_core.LDR_BASE_DLL_NAME)? == "c.dll"
+        assert read_unicode_string(init_list[1] + win32_abi_core.LDR_BASE_DLL_NAME)? == "b.dll"
+        assert read_unicode_string(init_list[2] + win32_abi_core.LDR_BASE_DLL_NAME)? == "a.dll"
+
+        mapper.unload_all()?
+    }
+}
+
+test "circular DLL imports terminate and bind both IATs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let a_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1010u32)
+        a_b.dll_name = "cycle_a.dll"
+        a_b.exports = [TestExport { name: .Some("FromA"), ordinal: 1u16, rva: 0x1050u32, forwarder: .None }]
+        a_b.imports = [TestImportGroup { dll: "cycle_b.dll", syms: [.ByName("FromB")], delay: false, override_iat_rva: .None }]
+        let a_pe = build_test_pe(a_b)?
+
+        let b_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1020u32)
+        b_b.dll_name = "cycle_b.dll"
+        b_b.exports = [TestExport { name: .Some("FromB"), ordinal: 1u16, rva: 0x1060u32, forwarder: .None }]
+        b_b.imports = [TestImportGroup { dll: "cycle_a.dll", syms: [.ByName("FromA")], delay: false, override_iat_rva: .None }]
+        let b_pe = build_test_pe(b_b)?
+
+        let exe_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        exe_b.imports = [TestImportGroup { dll: "cycle_a.dll", syms: [.ByName("FromA")], delay: false, override_iat_rva: .None }]
+        let exe_pe = build_test_pe(exe_b)?
+
+        let mapper = ImageMapper.default()?
+        let _ = mapper.load_exe("cyc.exe", "C:\\App\\cyc.exe", exe_pe.bytes.view_of()) { name =>
+            if name == "cycle_a.dll" { .Some(a_pe.bytes.clone()) }
+            else if name == "cycle_b.dll" { .Some(b_pe.bytes.clone()) }
+            else { .None }
+        }?
+
+        assert mapper.modules().len() == 3
+        let .Some(ai) = mapper.find_module_index("cycle_a.dll") else { assert false; return }
+        let .Some(bi) = mapper.find_module_index("cycle_b.dll") else { assert false; return }
+        let a_base = mapper.modules()[ai].base
+        let b_base = mapper.modules()[bi].base
+        assert port_guest_mem.rd_u64(a_base + a_pe.iat_rvas[0][0].to_u64())? == b_base + 0x1060
+        assert port_guest_mem.rd_u64(b_base + b_pe.iat_rvas[0][0].to_u64())? == a_base + 0x1050
+
+        mapper.unload_all()?
+    }
+}
+
+test "delay-load metadata recorded and lazily resolved on demand" {
+    provide { port_guest_mem.GuestMemSys } {
+        let lazy_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1010u32)
+        lazy_b.dll_name = "lazy.dll"
+        lazy_b.exports = [TestExport { name: .Some("Compute"), ordinal: 3u16, rva: 0x1070u32, forwarder: .None }]
+        let lazy_pe = build_test_pe(lazy_b)?
+
+        let exe_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        exe_b.imports = [
+            TestImportGroup {
+                dll: "lazy.dll"
+                syms: [.ByName("Compute"), .ByOrdinal(3u16)]
+                delay: true
+                override_iat_rva: .None
+            },
+        ]
+        let exe_pe = build_test_pe(exe_b)?
+
+        let mapper = ImageMapper.default()?
+        // Delay-load DLL must NOT be fetched during initial load_exe.
+        let _ = mapper.load_exe("dly.exe", "C:\\App\\dly.exe", exe_pe.bytes.view_of()) { _ => .None }?
+        assert mapper.modules().len() == 1
+        assert mapper.modules()[0].delay_imports.len() == 1
+        assert mapper.modules()[0].delay_imports[0].dll == "lazy.dll"
+
+        let exe_base = mapper.modules()[0].base
+        let mh_rva = exe_pe.delay_iat_rvas[0].0
+        assert port_guest_mem.rd_u64(exe_base + mh_rva.to_u64())? == 0
+
+        let lazy_base = mapper.resolve_delay_import(exe_base, 0) { name =>
+            if name == "lazy.dll" { .Some(lazy_pe.bytes.clone()) } else { .None }
+        }?
+        assert mapper.modules().len() == 2
+        assert port_guest_mem.rd_u64(exe_base + mh_rva.to_u64())? == lazy_base
+        assert port_guest_mem.rd_u64(exe_base + exe_pe.delay_iat_rvas[0].1[0].to_u64())? == lazy_base + 0x1070
+        assert port_guest_mem.rd_u64(exe_base + exe_pe.delay_iat_rvas[0].1[1].to_u64())? == lazy_base + 0x1070
+
+        mapper.unload_all()?
+    }
+}
+
+test "strict mode rejects missing imports disabled dlls bad relocs OOB IAT and rolls back" {
+    provide { port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        reg.register_export("kernel32.dll", .Name("Present"), .FnPtr(0x7FFF_0002_0000))
+        reg.register_export(
+            "kernel32.dll",
+            .Name("UnimplStub"),
+            .WineStub { module: "kernel32", key: .Name("UnimplStub"), syscall: false },
+        )
+        let routing = port_manifest.dll_map.DllRoutingTable.from_legacy_override_spec(
+            .Some("blocked.dll=disabled,guestonly.dll=guest-only"),
+        )
+        let mapper = ImageMapper.new(MapperConfig.default(), move routing, move reg)?
+        mapper.mark_known_builtin("kernel32.dll")
+
+        // 1. Missing module.
+        let b1 = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        b1.imports = [TestImportGroup { dll: "nope.dll", syms: [.ByName("X")], delay: false, override_iat_rva: .None }]
+        let p1 = build_test_pe(b1)?
+        let r1 = try mapper.load_exe("e1.exe", "C:\\App\\e1.exe", p1.bytes.view_of()) { _ => .None }
+        assert r1 == .Err(.ModuleNotFound { name: "nope.dll" })
+        assert mapper.modules().is_empty()
+
+        // 2. Missing symbol in known builtin -> UnresolvedImport + rollback.
+        let b2 = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        b2.imports = [TestImportGroup { dll: "kernel32.dll", syms: [.ByName("NoSuchProc")], delay: false, override_iat_rva: .None }]
+        let p2 = build_test_pe(b2)?
+        let r2 = try mapper.load_exe("e2.exe", "C:\\App\\e2.exe", p2.bytes.view_of()) { _ => .None }
+        assert r2 == .Err(.UnresolvedImport { dll: "kernel32.dll", key: .Name("NoSuchProc") })
+        assert mapper.modules().is_empty()
+        let load_empty = walk_ldr_list(
+            mapper.ldr_va() + win32_abi_core.PEB_LDR_IN_LOAD_ORDER,
+            win32_abi_core.LDR_IN_LOAD_ORDER,
+            DEFAULT_MAX_LDR_WALK,
+        )?
+        assert load_empty.is_empty()
+
+        // 3. WineStub rejected when strict and allow_wine_stubs == false.
+        let b3 = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        b3.imports = [TestImportGroup { dll: "kernel32.dll", syms: [.ByName("UnimplStub")], delay: false, override_iat_rva: .None }]
+        let p3 = build_test_pe(b3)?
+        let r3 = try mapper.load_exe("e3.exe", "C:\\App\\e3.exe", p3.bytes.view_of()) { _ => .None }
+        assert r3 == .Err(.UnresolvedImport { dll: "kernel32.dll", key: .Name("UnimplStub") })
+        assert mapper.modules().is_empty()
+
+        // 4. Disabled DLL rejected.
+        let b4 = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        b4.imports = [TestImportGroup { dll: "blocked.dll", syms: [.ByName("X")], delay: false, override_iat_rva: .None }]
+        let p4 = build_test_pe(b4)?
+        let r4 = try mapper.load_exe("e4.exe", "C:\\App\\e4.exe", p4.bytes.view_of()) { _ => .None }
+        assert r4 == .Err(.ModuleDisabled { name: "blocked.dll" })
+
+        // 5. Unsupported relocation kind (9 = MIPS_JMPADDR16 / unknown).
+        let b5 = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        b5.relocs = [TestReloc { rva: SEC_DATA_RVA, kind: 9u8 }]
+        let p5 = build_test_pe(b5)?
+        let r5 = try mapper.load_exe("e5.exe", "C:\\App\\e5.exe", p5.bytes.view_of()) { _ => .None }
+        assert r5 == .Err(.UnsupportedRelocation { kind: 9u8, rva: SEC_DATA_RVA })
+        assert mapper.modules().is_empty()
+
+        // 6. Out-of-bounds relocation.
+        let b6 = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        b6.relocs = [TestReloc { rva: TEST_IMAGE_SIZE - 4u32, kind: pe_image.consts.IMAGE_REL_BASED_DIR64 }]
+        let p6 = build_test_pe(b6)?
+        let r6 = try mapper.load_exe("e6.exe", "C:\\App\\e6.exe", p6.bytes.view_of()) { _ => .None }
+        assert r6 == .Err(.RelocationOutOfBounds {
+            rva: TEST_IMAGE_SIZE - 4u32
+            width: 8
+            image_size: TEST_IMAGE_SIZE.to_u64()
+        })
+
+        // 7. RELOCS_STRIPPED at unobtainable preferred base.
+        let b7 = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        b7.extra_chars = pe_image.consts.IMAGE_FILE_RELOCS_STRIPPED
+        let p7 = build_test_pe(b7)?
+        let r7 = try mapper.load_exe("e7.exe", "C:\\App\\e7.exe", p7.bytes.view_of()) { _ => .None }
+        assert r7 is .Err(.RelocationsStripped { .. })
+
+        // 8. Out-of-bounds IAT slot RVA rejected without corrupting memory.
+        let b8 = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        b8.imports = [
+            TestImportGroup {
+                dll: "kernel32.dll"
+                syms: [.ByName("Present")]
+                delay: false
+                override_iat_rva: .Some(TEST_IMAGE_SIZE - 4u32)
+            },
+        ]
+        let p8 = build_test_pe(b8)?
+        let r8 = try mapper.load_exe("e8.exe", "C:\\App\\e8.exe", p8.bytes.view_of()) { _ => .None }
+        assert r8 == .Err(.ImportOutOfBounds {
+            dll: "kernel32.dll"
+            iat_rva: TEST_IMAGE_SIZE - 4u32
+            image_size: TEST_IMAGE_SIZE.to_u64()
+        })
+
+        mapper.unload_all()?
+    }
+}
+
+test "non-strict mode records unresolved imports and allocates trap thunks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        reg.register_export("kernel32.dll", .Name("OkFn"), .FnPtr(0x7FFF_0003_0000))
+        reg.register_export(
+            "kernel32.dll",
+            .Name("StubFn"),
+            .WineStub { module: "kernel32", key: .Name("StubFn"), syscall: false },
+        )
+        let cfg = MapperConfig.default()
+        cfg.strict = false
+        let mapper = ImageMapper.new(move cfg, port_manifest.dll_map.DllRoutingTable.new(), move reg)?
+
+        let b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        b.imports = [
+            TestImportGroup {
+                dll: "kernel32.dll"
+                syms: [.ByName("OkFn"), .ByName("StubFn"), .ByName("MissingFn")]
+                delay: false
+                override_iat_rva: .None
+            },
+            TestImportGroup {
+                dll: "ghost.dll"
+                syms: [.ByOrdinal(7u16)]
+                delay: false
+                override_iat_rva: .None
+            },
+        ]
+        let pe = build_test_pe(b)?
+        let _ = mapper.load_exe("ns.exe", "C:\\App\\ns.exe", pe.bytes.view_of()) { _ => .None }?
+
+        assert mapper.unresolved_imports().len() == 3
+        let exe_base = mapper.modules()[0].base
+        let stub_va = port_guest_mem.rd_u64(exe_base + pe.iat_rvas[0][1].to_u64())?
+        let miss_va = port_guest_mem.rd_u64(exe_base + pe.iat_rvas[0][2].to_u64())?
+        let ghost_va = port_guest_mem.rd_u64(exe_base + pe.iat_rvas[1][0].to_u64())?
+        assert mapper.thunk_table().lookup_exact(stub_va) is .Some(d) && d.kind is .Trap { .. }
+        assert mapper.thunk_table().lookup_exact(miss_va) is .Some(d) && d.kind is .Trap { .. }
+        assert mapper.thunk_table().lookup_exact(ghost_va) is .Some(d) && d.kind is .Trap { .. }
+        assert mapper.unresolved_imports()[0].is_wine_stub
+        assert !mapper.unresolved_imports()[1].is_wine_stub
+        assert mapper.symbolize(stub_va) == "kernel32.dll!StubFn"
+        assert mapper.symbolize(ghost_va) == "ghost.dll!#7"
+
+        mapper.unload_all()?
+    }
+}
+
+test "builtin explicit exports routing override and dynamic post-load registry resolution" {
+    provide { port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        reg.register_export("custom.dll", .Name("LateFn"), .FnPtr(0x7FFF_0004_9999))
+        let routing = port_manifest.dll_map.DllRoutingTable.from_legacy_override_spec(
+            .Some("custom.dll=builtin"),
+        )
+        let mapper = ImageMapper.new(MapperConfig.default(), move routing, move reg)?
+        mapper.register_builtin_exports("custom.dll", [
+            port_builtin_pe.ImageExport.code_with_ordinals(.Some("EarlyFn"), [10u16, 11u16], 0x7FFF_0004_1111),
+        ])
+
+        let c_idx = mapper.load_builtin("custom.dll")?
+        let c_base = mapper.modules()[c_idx].base
+        let .Some(early_va) = mapper.resolve_export(c_base, .Name("EarlyFn"))? else { assert false; return }
+        assert mapper.resolve_export(c_base, .Ordinal(11u16))? == .Some(early_va)
+        assert mapper.thunk_table().target_for(early_va) == .Some(0x7FFF_0004_1111)
+
+        // Post-synthesis export resolved from DllRegistry receives a dynamic ThunkArena slot.
+        let .Some(late_va) = mapper.resolve_export(c_base, .Name("LateFn"))? else { assert false; return }
+        assert mapper.thunk_table().target_for(late_va) == .Some(0x7FFF_0004_9999)
+        assert mapper.symbolize(late_va) == "custom.dll!LateFn"
+        assert mapper.thunk_chunk_count() >= 1
+
+        // Even if load_dll offers a guest PE for `custom.dll`, builtin routing wins.
+        let fake_guest = build_test_pe(TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1000u32))?
+        let exe_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        exe_b.imports = [TestImportGroup { dll: "custom.dll", syms: [.ByName("EarlyFn")], delay: false, override_iat_rva: .None }]
+        let exe_pe = build_test_pe(exe_b)?
+        let _ = mapper.load_exe("ovr.exe", "C:\\App\\ovr.exe", exe_pe.bytes.view_of()) { name =>
+            if name == "custom.dll" { .Some(fake_guest.bytes.clone()) } else { .None }
+        }?
+        let .Some(em) = mapper.exe_module() else { assert false; return }
+        let exe_base = em.base
+        assert port_guest_mem.rd_u64(exe_base + exe_pe.iat_rvas[0][0].to_u64())? == early_va
+
+        mapper.unload_all()?
+    }
+}
+
+test "symbols parser lookup demangler and target config" {
+    let text = "# port-syms v1 image=SampleApp.exe base=0x140000000 count=4\n1000\te\tunknown\t-\t\n1020\t26\tcore\t-\tWidget::tick\n2000\t100\tcore\tverified\tglobal_state\n3000\t0\tcrt\t-\tmemcpy\n"
+    let syms = ImageSymbols.parse(text)?
+    assert syms.image == "SampleApp.exe"
+    assert syms.base == 0x1_4000_0000
+    assert syms.len() == 4
+    let .Some(h0) = syms.lookup(0x1000u32) else { assert false; return }
+    assert h0.format() == "sub_140001000 {unknown}"
+    let .Some(h1) = syms.lookup(0x1025u32) else { assert false; return }
+    assert h1.format() == "Widget::tick+0x5 {core}"
+    assert syms.lookup(0x1046u32).is_none()
+    assert syms.lookup(0x0FFFu32).is_none()
+    let .Some(h2) = syms.lookup(0x20FFu32) else { assert false; return }
+    assert h2.format() == "global_state+0xff {core, verified}"
+    let .Some(h3) = syms.lookup(0x3400u32) else { assert false; return }
+    assert h3.format() == "memcpy+0x400 {crt}"
+    assert (try ImageSymbols.parse("hello\n")).is_err()
+
+    assert demangle_legacy_rust("_ZN3foo3bar17h0123456789abcdefE") == "foo::bar"
+    assert demangle_legacy_rust("plain_c_symbol") == "plain_c_symbol"
+
+    let toml = "[app]\nid = \"demo\"\nname = \"Demo App\"\nexe = \"Demo.exe\"\nwin_dir = \"C:\\\\Apps\\\\Demo\"\n\n[runtime]\nargs = \"-lang \\\"en US\\\" -dev\"\n\n[dlls]\n\"extra.dll\" = \"disabled\"\n"
+    let tc = TargetConfig.parse(toml)
+    assert tc.default_args.len() == 3
+    assert tc.default_args[0] == "-lang"
+    assert tc.default_args[1] == "en US"
+    assert tc.default_args[2] == "-dev"
+    let mcfg = tc.to_mapper_config("--extra")
+    assert mcfg.win_dir == "C:\\Apps\\Demo"
+    assert mcfg.command_line == "C:\\Apps\\Demo\\Demo.exe -lang \"en US\" -dev --extra"
+    let rt = tc.routing_table([], .None)
+    assert rt.is_disabled("extra.dll")
+
+    // Also attach parsed symbols to a standalone SymbolTable and resolve a VA.
+    let st = SymbolTable.new()
+    st.add_module(SymbolModule {
+        name: "sampleapp.exe"
+        base: 0x2_0000_0000
+        size_of_image: 0x1_0000u32
+        is_builtin: false
+        exports: pe_image.Exports.empty()
+        thunk_names: Map.new()
+    })
+    st.add_image_symbols(move syms)
+    assert st.format_addr(0x2_0000_1025) == "sampleapp.exe!Widget::tick+0x5"
+    assert st.format_addr(0x2_0000_0100) == "sampleapp.exe+0x100"
+}
+
+@derive(Copy, Eq, Show)
+priv enum CustomLoaderErr {
+    Boom
+}
+
+test "edge cases routing cycles native authoritative unreachable data forwarder order and rollback" {
+    provide { port_guest_mem.GuestMemSys } {
+        // 1. Rollback clears ThunkTable so reloading the same builtin never hits DuplicateThunkVa.
+        let reg1 = win32_abi_core.DllRegistry.new()
+        reg1.register_export("kernel32.dll", .Name("Ping"), .FnPtr(0x7FFF_0005_0000))
+        let m1 = ImageMapper.new(MapperConfig.default(), port_manifest.dll_map.DllRoutingTable.new(), move reg1)?
+        let bad_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        bad_b.imports = [
+            TestImportGroup {
+                dll: "kernel32.dll"
+                syms: [.ByName("Ping")]
+                delay: false
+                override_iat_rva: .Some(TEST_IMAGE_SIZE - 4u32)
+            },
+        ]
+        let bad_pe = build_test_pe(bad_b)?
+        assert (try m1.load_exe("bad.exe", "C:\\App\\bad.exe", bad_pe.bytes.view_of()) { _ => .None }).is_err()
+        assert m1.thunk_table().is_empty()
+        assert m1.modules().is_empty()
+
+        let good_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        good_b.imports = [
+            TestImportGroup { dll: "kernel32.dll", syms: [.ByName("Ping")], delay: false, override_iat_rva: .None },
+        ]
+        good_b.security_cookie_initial = .Some(0x0000_CAFE_0000_1234) // non-default: untouched
+        let good_pe = build_test_pe(good_b)?
+        let _ = m1.load_exe("good.exe", "C:\\App\\good.exe", good_pe.bytes.view_of()) { _ => .None }?
+        assert m1.thunk_table().len() == 1
+        let good_base = m1.modules()[0].base
+        assert port_guest_mem.rd_u64(good_base + good_pe.security_cookie_rva.to_u64())? == 0x0000_CAFE_0000_1234
+        // Second EXE load is rejected cleanly.
+        assert (try m1.load_exe("dup.exe", "C:\\App\\dup.exe", good_pe.bytes.view_of()) { _ => .None }).is_err()
+        // Empty image and DLL-as-EXE rejected cleanly.
+        let empty: Vec<u8> = []
+        assert (try m1.load_dll("e.dll", "C:\\App\\e.dll", empty.view_of()) { _ => .None }) == .Err(.EmptyImage)
+        m1.unload_all()?
+
+        // 2. Native-authoritative fails closed even when guest bytes exist; guest-only skips builtin.
+        let reg2 = win32_abi_core.DllRegistry.new()
+        reg2.mark_native_authoritative("auth.dll", true)
+        reg2.register_export("go.dll", .Name("Fn"), .FnPtr(0x7FFF_0005_1111))
+        let rt2 = port_manifest.dll_map.DllRoutingTable.from_legacy_override_spec(
+            .Some("go.dll=guest-only,cyc1.dll=alias:cyc2.dll,cyc2.dll=alias:cyc1.dll"),
+        )
+        let m2 = ImageMapper.new(MapperConfig.default(), move rt2, move reg2)?
+        let dummy_dll = build_test_pe(TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1000u32))?
+
+        let a_exe = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        a_exe.imports = [TestImportGroup { dll: "auth.dll", syms: [.ByName("X")], delay: false, override_iat_rva: .None }]
+        let a_pe = build_test_pe(a_exe)?
+        let ra = try m2.load_exe("a.exe", "C:\\App\\a.exe", a_pe.bytes.view_of()) { name =>
+            if name == "auth.dll" { .Some(dummy_dll.bytes.clone()) } else { .None }
+        }
+        assert ra == .Err(.NativeAuthoritativeMissing { name: "auth.dll" })
+
+        let g_exe = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        g_exe.imports = [TestImportGroup { dll: "go.dll", syms: [.ByName("Fn")], delay: false, override_iat_rva: .None }]
+        let g_pe = build_test_pe(g_exe)?
+        assert (try m2.load_exe("g.exe", "C:\\App\\g.exe", g_pe.bytes.view_of()) { _ => .None })
+            == .Err(.ModuleNotFound { name: "go.dll" })
+
+        let c_exe = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        c_exe.imports = [TestImportGroup { dll: "cyc1.dll", syms: [.ByName("X")], delay: false, override_iat_rva: .None }]
+        let c_pe = build_test_pe(c_exe)?
+        assert (try m2.load_exe("c.exe", "C:\\App\\c.exe", c_pe.bytes.view_of()) { _ => .None })
+            == .Err(.AliasCycle { name: "cyc1.dll" })
+        m2.unload_all()?
+
+        // 3. Unreachable builtin DataPtr rejected when strict_builtin_data_rva == true, allowed when false.
+        let m3_strict = ImageMapper.default()?
+        m3_strict.register_builtin_exports("lowdata.dll", [port_builtin_pe.ImageExport.data("Low", 0x1000)])
+        assert (try m3_strict.load_builtin("lowdata.dll")) is .Err(.BuiltinPe(.DataOutOfRvaRange { .. }))
+        m3_strict.unload_all()?
+
+        let cfg3 = MapperConfig.default()
+        cfg3.strict_builtin_data_rva = false
+        let m3_lax = ImageMapper.new(move cfg3, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        m3_lax.register_builtin_exports("lowdata.dll", [port_builtin_pe.ImageExport.data("Low", 0x1000)])
+        let li = m3_lax.load_builtin("lowdata.dll")?
+        assert m3_lax.modules()[li].unreachable_data.len() == 1
+        assert m3_lax.resolve_export(m3_lax.modules()[li].base, .Name("Low"))? == .Some(0x1000)
+        m3_lax.unload_all()?
+
+        // 4. allow_wine_stubs under strict mode + forwarder pulling in unloaded guest DLL.
+        let reg4 = win32_abi_core.DllRegistry.new()
+        reg4.register_export(
+            "kstub.dll",
+            .Name("Todo"),
+            .WineStub { module: "kstub", key: .Name("Todo"), syscall: false },
+        )
+        let cfg4 = MapperConfig.default()
+        cfg4.allow_wine_stubs = true
+        let m4 = ImageMapper.new(move cfg4, port_manifest.dll_map.DllRoutingTable.new(), move reg4)?
+        let tgt_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1050u32)
+        tgt_b.dll_name = "fwd_tgt.dll"
+        tgt_b.exports = [TestExport { name: .Some("Real"), ordinal: 1u16, rva: 0x1090u32, forwarder: .None }]
+        let tgt_pe = build_test_pe(tgt_b)?
+
+        let mid_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1040u32)
+        mid_b.dll_name = "mid.dll"
+        mid_b.exports = [TestExport { name: .Some("Jump"), ordinal: 1u16, rva: 0u32, forwarder: .Some("FWD_TGT.Real") }]
+        let mid_pe = build_test_pe(mid_b)?
+
+        let ex4_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        ex4_b.imports = [
+            TestImportGroup { dll: "mid.dll", syms: [.ByName("Jump")], delay: false, override_iat_rva: .None },
+            TestImportGroup { dll: "kstub.dll", syms: [.ByName("Todo")], delay: false, override_iat_rva: .None },
+        ]
+        let ex4_pe = build_test_pe(ex4_b)?
+        let _ = m4.load_exe("ex4.exe", "C:\\App\\ex4.exe", ex4_pe.bytes.view_of()) { name =>
+            if name == "mid.dll" { .Some(mid_pe.bytes.clone()) }
+            else if name == "fwd_tgt.dll" { .Some(tgt_pe.bytes.clone()) }
+            else { .None }
+        }?
+        let p4 = m4.init_plan()
+        assert p4.len() == 2
+        assert m4.modules()[p4[0].module_index].name == "fwd_tgt.dll"
+        assert m4.modules()[p4[1].module_index].name == "mid.dll"
+        assert m4.unresolved_imports().len() == 1
+        assert m4.unresolved_imports()[0].is_wine_stub
+        m4.unload_all()?
+
+        // 5. Custom closure failure `E` propagates and rolls back.
+        let m5 = ImageMapper.default()?
+        let e5_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        e5_b.imports = [TestImportGroup { dll: "x.dll", syms: [.ByName("Y")], delay: false, override_iat_rva: .None }]
+        let e5_pe = build_test_pe(e5_b)?
+        let saw_boom = try {
+            let _ = m5.load_exe("e5.exe", "C:\\App\\e5.exe", e5_pe.bytes.view_of()) { _ =>
+                fail CustomLoaderErr.Boom
+            }?
+            false
+        } catch {
+            CustomLoaderErr.Boom => true
+            _ => ?
+        }
+        assert saw_boom
+        assert m5.modules().is_empty()
+        m5.unload_all()?
+    }
+}

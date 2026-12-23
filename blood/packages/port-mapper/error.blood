@@ -1,0 +1,189 @@
+/// Typed failure values for `port_mapper` image mapping, symbolization, and target loading.
+namespace port_mapper
+
+/// Error returned by PE32+ mapping, relocation, import resolution, TLS, and PEB/TEB helpers.
+@derive(Eq)
+pub enum MapperError {
+    Pe(pe_image.PeError)
+    Bytes(port_bytes.BytesError)
+    Mem(port_guest_mem.MemError)
+    BuiltinPe(port_builtin_pe.BuiltinPeError)
+    EmptyImage
+    InvalidImage { reason: str }
+    RelocationsStripped { preferred: u64, actual: u64 }
+    UnsupportedRelocation { kind: u8, rva: u32 }
+    RelocationOutOfBounds { rva: u32, width: u64, image_size: u64 }
+    ImportOutOfBounds { dll: str, iat_rva: u32, image_size: u64 }
+    ModuleNotFound { name: str }
+    ModuleDisabled { name: str }
+    NativeAuthoritativeMissing { name: str }
+    AliasCycle { name: str }
+    UnresolvedImport { dll: str, key: win32_abi_core.ExportKey }
+    ForwarderCycle { dll: str, key: win32_abi_core.ExportKey }
+    ForwarderDepthExceeded { dll: str, key: win32_abi_core.ExportKey }
+    TlsCapacityExceeded { index: u32, capacity: u32 }
+    TlsOutOfBounds { rva: u32, image_size: u64 }
+    StringTooLong { len: u64 }
+    AddressOverflow
+    UnloadedMapper
+    ModuleNotFoundByBase { base: u64 }
+}
+
+/// Render a `MapperError` as a concise, human-readable diagnostic string.
+pub fn MapperError.to_string(err: MapperError) -> str {
+    let s: str = ""
+    match err {
+        .Pe(e) => {
+            s.push("pe: ")
+            s.push(e.to_string())
+        }
+        .Bytes(e) => {
+            s.push("bytes: ")
+            s.push(std.text.show(e))
+        }
+        .Mem(e) => {
+            s.push("guest_mem: ")
+            s.push(std.text.show(e))
+        }
+        .BuiltinPe(e) => {
+            s.push("builtin_pe: ")
+            s.push(std.text.show(e))
+        }
+        .EmptyImage => s.push("empty PE image")
+        .InvalidImage { reason } => {
+            s.push("invalid PE image: ")
+            s.push(reason)
+        }
+        .RelocationsStripped { preferred, actual } => {
+            s.push("relocations stripped: preferred ")
+            s.push(win32_abi_core.format_hex_u64(preferred))
+            s.push(", mapped at ")
+            s.push(win32_abi_core.format_hex_u64(actual))
+        }
+        .UnsupportedRelocation { kind, rva } => {
+            s.push("unsupported base relocation kind ")
+            std.text.push_u64(mut s, kind.to_u64())
+            s.push(" at ")
+            s.push(win32_abi_core.format_hex_u64(rva.to_u64()))
+        }
+        .RelocationOutOfBounds { rva, width, image_size } => {
+            s.push("relocation at ")
+            s.push(win32_abi_core.format_hex_u64(rva.to_u64()))
+            s.push(" (width ")
+            std.text.push_u64(mut s, width)
+            s.push(") exceeds image size ")
+            s.push(win32_abi_core.format_hex_u64(image_size))
+        }
+        .ImportOutOfBounds { dll, iat_rva, image_size } => {
+            s.push("IAT slot for ")
+            s.push(dll)
+            s.push(" at ")
+            s.push(win32_abi_core.format_hex_u64(iat_rva.to_u64()))
+            s.push(" exceeds image size ")
+            s.push(win32_abi_core.format_hex_u64(image_size))
+        }
+        .ModuleNotFound { name } => {
+            s.push("module not found: ")
+            s.push(name)
+        }
+        .ModuleDisabled { name } => {
+            s.push("module disabled by routing policy: ")
+            s.push(name)
+        }
+        .NativeAuthoritativeMissing { name } => {
+            s.push("native-authoritative module unavailable: ")
+            s.push(name)
+        }
+        .AliasCycle { name } => {
+            s.push("DLL routing alias cycle or depth exceeded: ")
+            s.push(name)
+        }
+        .UnresolvedImport { dll, key } => {
+            s.push("unresolved import: ")
+            s.push(dll)
+            s.push("!")
+            s.push(std.text.show(key))
+        }
+        .ForwarderCycle { dll, key } => {
+            s.push("export forwarder cycle: ")
+            s.push(dll)
+            s.push("!")
+            s.push(std.text.show(key))
+        }
+        .ForwarderDepthExceeded { dll, key } => {
+            s.push("export forwarder depth exceeded: ")
+            s.push(dll)
+            s.push("!")
+            s.push(std.text.show(key))
+        }
+        .TlsCapacityExceeded { index, capacity } => {
+            s.push("static TLS index ")
+            std.text.push_u64(mut s, index.to_u64())
+            s.push(" exceeds capacity ")
+            std.text.push_u64(mut s, capacity.to_u64())
+        }
+        .TlsOutOfBounds { rva, image_size } => {
+            s.push("TLS directory or field at ")
+            s.push(win32_abi_core.format_hex_u64(rva.to_u64()))
+            s.push(" exceeds image size ")
+            s.push(win32_abi_core.format_hex_u64(image_size))
+        }
+        .StringTooLong { len } => {
+            s.push("UTF-16 string byte length ")
+            std.text.push_u64(mut s, len)
+            s.push(" exceeds UNICODE_STRING limit")
+        }
+        .AddressOverflow => s.push("guest virtual address arithmetic overflow")
+        .UnloadedMapper => s.push("mapper has been unloaded")
+        .ModuleNotFoundByBase { base } => {
+            s.push("no loaded module at base ")
+            s.push(win32_abi_core.format_hex_u64(base))
+        }
+    }
+    s
+}
+
+impl std.Show for MapperError {
+    fn show(x: MapperError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Error returned when parsing a text `.syms` function table.
+@derive(Eq, Show)
+pub struct SymbolParseError {
+    pub line: u64
+    pub message: str
+}
+
+/// Error returned when reading a target manifest file from disk.
+@derive(Eq, Show)
+pub enum TargetError {
+    Io { message: str }
+    Malformed
+}
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { MapperError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail .AddressOverflow }
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { MapperError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { _ => fail .AddressOverflow }
+}
+
+priv fn align_up(v: u64, align: u64) -> u64 fails { MapperError } {
+    try { port_bytes.align_up_u64(v, align)? } catch { _ => fail .AddressOverflow }
+}
+
+priv fn mem_err(e: port_guest_mem.MemError) -> MapperError {
+    .Mem(e)
+}
+
+priv fn bytes_err(e: port_bytes.BytesError) -> MapperError {
+    .Bytes(e)
+}
+
+priv fn builtin_err(e: port_builtin_pe.BuiltinPeError) -> MapperError {
+    .BuiltinPe(e)
+}
+
