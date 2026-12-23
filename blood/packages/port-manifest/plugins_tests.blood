@@ -1,0 +1,511 @@
+namespace port_manifest.plugins
+
+/// Minimal valid synthetic PE image builder (supports AMD64 PE32+, i386 PE32, ARM64 PE32+).
+priv fn build_synthetic_pe(machine: u16, opt_magic: u16, is_dll: bool) -> Vec<u8> fails { port_bytes.BytesError } {
+    let buf = std.bytes.Bytes.zeroed(0x400)
+    let img = buf.slice_mut(0, 0x400)
+    port_bytes.write_bytes(mut img, 0, b"MZ")?
+    let pe: u64 = 0x80
+    port_bytes.write_u32_le(mut img, 0x3C, pe.to_u32())?
+    port_bytes.write_u32_le(mut img, pe, 0x0000_4550)?
+    port_bytes.write_u16_le(mut img, pe + 4, machine)?
+    port_bytes.write_u16_le(mut img, pe + 6, 1)?
+    let is_64 = opt_magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC
+    let opt_size: u16 = if is_64 { 240 } else { 224 }
+    port_bytes.write_u16_le(mut img, pe + 20, opt_size)?
+    port_bytes.write_u16_le(mut img, pe + 22, if is_dll { 0x2022 } else { 0x0022 })?
+
+    let opt = pe + 24
+    port_bytes.write_u16_le(mut img, opt, opt_magic)?
+    port_bytes.write_u32_le(mut img, opt + 16, 0x1000)?
+    if is_64 {
+        port_bytes.write_u64_le(mut img, opt + 24, 0x1_8000_0000)?
+        port_bytes.write_u32_le(mut img, opt + 32, 0x1000)?
+        port_bytes.write_u32_le(mut img, opt + 36, 0x200)?
+        port_bytes.write_u32_le(mut img, opt + 56, 0x2000)?
+        port_bytes.write_u32_le(mut img, opt + 60, 0x200)?
+        port_bytes.write_u32_le(mut img, opt + 108, 16)?
+    } else {
+        port_bytes.write_u32_le(mut img, opt + 28, 0x1000_0000)?
+        port_bytes.write_u32_le(mut img, opt + 32, 0x1000)?
+        port_bytes.write_u32_le(mut img, opt + 36, 0x200)?
+        port_bytes.write_u32_le(mut img, opt + 56, 0x2000)?
+        port_bytes.write_u32_le(mut img, opt + 60, 0x200)?
+        port_bytes.write_u32_le(mut img, opt + 92, 16)?
+    }
+
+    let sec0 = opt + opt_size.to_u64()
+    port_bytes.write_bytes(mut img, sec0, b".text")?
+    port_bytes.write_u32_le(mut img, sec0 + 8, 0x200)?
+    port_bytes.write_u32_le(mut img, sec0 + 12, 0x1000)?
+    port_bytes.write_u32_le(mut img, sec0 + 16, 0x200)?
+    port_bytes.write_u32_le(mut img, sec0 + 20, 0x200)?
+    port_bytes.write_u32_le(mut img, sec0 + 36, 0x6000_0020)?
+    port_bytes.write_u8(mut img, 0x200, 0xC3)?
+    buf.into_vec()
+}
+
+priv fn build_min_200_byte_pe64() -> Vec<u8> fails { port_bytes.BytesError } {
+    let buf = std.bytes.Bytes.zeroed(200)
+    let img = buf.slice_mut(0, 200)
+    port_bytes.write_bytes(mut img, 0, b"MZ")?
+    let pe: u64 = 0x40
+    port_bytes.write_u32_le(mut img, 0x3C, pe.to_u32())?
+    port_bytes.write_u32_le(mut img, pe, 0x0000_4550)?
+    port_bytes.write_u16_le(mut img, pe + 4, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, pe + 6, 0)?
+    port_bytes.write_u16_le(mut img, pe + 20, 112)?
+    port_bytes.write_u16_le(mut img, pe + 22, pe_image.consts.IMAGE_FILE_DLL)?
+    let opt = pe + 24
+    port_bytes.write_u16_le(mut img, opt, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)?
+    port_bytes.write_u32_le(mut img, opt + 16, 0x1234)?
+    port_bytes.write_u64_le(mut img, opt + 24, 0x1_4000_0000)?
+    port_bytes.write_u32_le(mut img, opt + 32, 0x1000)?
+    port_bytes.write_u32_le(mut img, opt + 36, 0x200)?
+    port_bytes.write_u32_le(mut img, opt + 56, 0x1000)?
+    port_bytes.write_u32_le(mut img, opt + 60, 200)?
+    port_bytes.write_u32_le(mut img, opt + 108, 0x100)?
+    buf.into_vec()
+}
+
+priv fn write_sparse_zero_file(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    let res = try std.sys.Fs.truncate(fd, len)
+    std.sys.Fs.close_quiet(move fd)
+    res?
+}
+
+priv fn strip_rel_paths(paths: [str], root: str) -> Vec<str> {
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    let out: Vec<str> = Vec.with_capacity(paths.len())
+    for p in paths {
+        if port_manifest.strip_prefix_view(p, prefix) is .Some(rel) {
+            out.push(rel.to_owned())
+        } else {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn write_patched_pe(
+    path: str,
+    base: [u8],
+    offset: u64,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { std.sys.IoError, port_bytes.BytesError } {
+    let copy = std.bytes.Bytes.with_capacity(base.len())
+    copy.push_bytes(base)
+    let slice = copy.slice_mut(0, base.len())
+    port_bytes.write_bytes(mut slice, offset, bytes)?
+    std.sys.Fs.write(path, copy.into_vec())?
+}
+
+test "plugins extension predicates and defaults" {
+    assert PE_BINARY_EXTENSIONS == ["exe", "dll", "pyd", "node", "ocx"]
+    assert PLUGIN_LIBRARY_EXTENSIONS == ["dll", "pyd", "node", "ocx"]
+
+    let opts = PeDiscoveryOptions {}
+    assert opts.max_depth == 12
+    assert opts.include_exe
+    assert opts.max_files == 4096
+    let def_opts: PeDiscoveryOptions = std.Default.default()
+    assert def_opts == opts
+
+    let no_exe = PeDiscoveryOptions { include_exe: false }
+    assert no_exe.max_depth == 12
+    assert !no_exe.include_exe
+    assert no_exe.max_files == 4096
+
+    assert has_pe_extension("App.exe")
+    assert has_pe_extension("APP.EXE")
+    assert has_pe_extension("/dir/helper.dll")
+    assert has_pe_extension("plugins/mod.PYD")
+    assert has_pe_extension("addon.node")
+    assert has_pe_extension("widget.OcX")
+    assert has_pe_extension(".hidden.dll")
+
+    assert !has_plugin_extension("App.exe")
+    assert !has_plugin_extension("APP.EXE")
+    assert has_plugin_extension("helper.dll")
+    assert has_plugin_extension("mod.pyd")
+    assert has_plugin_extension("addon.node")
+    assert has_plugin_extension("widget.ocx")
+
+    let rejected: [str; 8] = ["", ".dll", ".exe", "a.dll/foo", "foo.", "data.pak", "lib.so", "lib.dylib"]
+    for p in rejected {
+        assert !has_pe_extension(p)
+        assert !has_plugin_extension(p)
+    }
+
+    // Confirm normalize_dll_name delegates identically to pe_image.normalize_dll_name.
+    let names: [str; 6] = [
+        "KERNEL32",
+        "C:\\Windows\\System32\\User32.DLL",
+        "/opt/bin/Foo.",
+        "winspool.drv",
+        "",
+        ".",
+    ]
+    for n in names {
+        assert port_manifest.normalize_dll_name(n) == pe_image.normalize_dll_name(n)
+    }
+}
+
+test "plugins probe_x64_pe_file and is_x86_pe32_exe validation" {
+    let x64_exe = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_AMD64,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        false,
+    )?
+    let x64_dll = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_AMD64,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        true,
+    )?
+    let x86_exe = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_I386,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+        false,
+    )?
+    let x86_dll = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_I386,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+        true,
+    )?
+    let arm64_exe = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_ARM64,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        false,
+    )?
+    let min_pe = build_min_200_byte_pe64()?
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/bins")?
+        std.sys.Fs.write("/bins/x64.exe", x64_exe)?
+        std.sys.Fs.write("/bins/x64.dll", x64_dll)?
+        std.sys.Fs.write("/bins/x86.exe", x86_exe)?
+        std.sys.Fs.write("/bins/x86.dll", x86_dll)?
+        std.sys.Fs.write("/bins/arm64.exe", arm64_exe)?
+        std.sys.Fs.write("/bins/min200.dll", min_pe)?
+        std.sys.Fs.write("/bins/short199.dll", min_pe.slice(0, 199))?
+
+        assert probe_x64_pe_file("/bins/x64.exe") == .Some(PeHeaderProbe {
+            machine: pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+            is_dll: false
+            num_sections: 1
+            image_base: 0x1_8000_0000
+            size_of_image: 0x2000
+            size_of_headers: 0x200
+            entry_rva: 0x1000
+        })
+        assert is_valid_x64_pe_file("/bins/x64.exe")
+        assert !is_x86_pe32_exe("/bins/x64.exe")
+
+        assert probe_x64_pe_file("/bins/x64.dll") is .Some(p) && p.is_dll
+        assert probe_x64_pe_file("/bins/min200.dll") == .Some(PeHeaderProbe {
+            machine: pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+            is_dll: true
+            num_sections: 0
+            image_base: 0x1_4000_0000
+            size_of_image: 0x1000
+            size_of_headers: 200
+            entry_rva: 0x1234
+        })
+        assert probe_x64_pe_file("/bins/short199.dll").is_none()
+
+        assert !is_valid_x64_pe_file("/bins/x86.exe")
+        assert is_x86_pe32_exe("/bins/x86.exe")
+        assert !is_valid_x64_pe_file("/bins/x86.dll")
+        assert !is_x86_pe32_exe("/bins/x86.dll")
+        assert !is_valid_x64_pe_file("/bins/arm64.exe")
+        assert !is_x86_pe32_exe("/bins/arm64.exe")
+
+        // Missing file and directory rejected.
+        assert probe_x64_pe_file("/bins/missing.dll").is_none()
+        assert !is_x86_pe32_exe("/bins/missing.exe")
+        assert probe_x64_pe_file("/bins").is_none()
+        assert !is_x86_pe32_exe("/bins")
+
+        // Malformed header invariants.
+        write_patched_pe("/bins/bad_mz.dll", x64_dll, 0, b"NO")?
+        write_patched_pe("/bins/low_lfanew.dll", x64_dll, 0x3C, [0x20, 0, 0, 0])?
+        write_patched_pe("/bins/far_lfanew.dll", x64_dll, 0x3C, [0xFF, 0xFF, 0xFF, 0x0F])?
+        // e_lfanew = 0x3D0 leaves 48 bytes (enough for 26-byte arch probe, too short for 136-byte header).
+        write_patched_pe("/bins/short_nt.dll", x64_dll, 0x3C, [0xD0, 0x03, 0, 0])?
+        write_patched_pe("/bins/bad_pe.dll", x64_dll, 0x80, b"PX\x00\x00")?
+        write_patched_pe("/bins/small_opt.dll", x64_dll, 0x80 + 20, [96, 0])?
+        write_patched_pe("/bins/rom_magic.dll", x64_dll, 0x98, [0x07, 0x01])?
+        write_patched_pe("/bins/zero_secalign.dll", x64_dll, 0x98 + 32, [0, 0, 0, 0])?
+        write_patched_pe("/bins/zero_filealign.dll", x64_dll, 0x98 + 36, [0, 0, 0, 0])?
+        write_patched_pe("/bins/zero_imgsize.dll", x64_dll, 0x98 + 56, [0, 0, 0, 0])?
+        write_patched_pe("/bins/zero_hdrsize.dll", x64_dll, 0x98 + 60, [0, 0, 0, 0])?
+        write_patched_pe("/bins/huge_hdrsize.dll", x64_dll, 0x98 + 60, [0x01, 0x04, 0, 0])?
+        write_patched_pe("/bins/too_many_dirs.dll", x64_dll, 0x98 + 108, [0x01, 0x01, 0, 0])?
+        write_patched_pe("/bins/trunc_secs.dll", x64_dll, 0x80 + 6, [0x40, 0])?
+
+        // Large 16 MiB non-PE file is rejected by the fast header-only probe.
+        write_sparse_zero_file("/bins/fake_big.dll", 16 * 1024 * 1024)?
+        assert !is_valid_x64_pe_file("/bins/fake_big.dll")
+
+        // e_lfanew strictly past 16 MiB is rejected even when the file holds a valid NT header there.
+        let big_off: u64 = 16 * 1024 * 1024 + 4
+        let big_fd = std.sys.Fs.open("/bins/past_max_lfanew.dll", .ReadWriteCreateTrunc)?
+        let big_setup = try {
+            std.sys.Fs.truncate(big_fd, big_off + 0x200)?
+            let _ = std.sys.Fs.write_at(big_fd, 0, b"MZ")?
+            let off_bytes = std.bytes.Bytes.with_capacity(4)
+            off_bytes.push_u32_le(big_off.to_u32())
+            let _ = std.sys.Fs.write_at(big_fd, 0x3C, off_bytes.view_of())?
+            let _ = std.sys.Fs.write_at(big_fd, big_off, min_pe[0x40..200])?
+        }
+        std.sys.Fs.close_quiet(move big_fd)
+        big_setup?
+        assert !is_valid_x64_pe_file("/bins/past_max_lfanew.dll")
+
+        let bad_files: [str; 14] = [
+            "/bins/bad_mz.dll",
+            "/bins/low_lfanew.dll",
+            "/bins/far_lfanew.dll",
+            "/bins/short_nt.dll",
+            "/bins/bad_pe.dll",
+            "/bins/small_opt.dll",
+            "/bins/rom_magic.dll",
+            "/bins/zero_secalign.dll",
+            "/bins/zero_filealign.dll",
+            "/bins/zero_imgsize.dll",
+            "/bins/zero_hdrsize.dll",
+            "/bins/huge_hdrsize.dll",
+            "/bins/too_many_dirs.dll",
+            "/bins/trunc_secs.dll",
+        ]
+        for f in bad_files {
+            assert !is_valid_x64_pe_file(f)
+        }
+    }
+}
+
+test "plugins recursive discovery header filtering and routing" {
+    let x64_exe = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_AMD64,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        false,
+    )?
+    let x64_dll = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_AMD64,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        true,
+    )?
+    let x86_exe = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_I386,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+        false,
+    )?
+    let x86_dll = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_I386,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+        true,
+    )?
+    let arm64_dll = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_ARM64,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        true,
+    )?
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pkg/plugins/python")?
+        std.sys.Fs.make_dir_all("/pkg/resources/app.asar.unpacked/node_modules/native")?
+        std.sys.Fs.make_dir_all("/pkg/controls/sub")?
+        std.sys.Fs.make_dir_all("/pkg/.git")?
+        std.sys.Fs.make_dir_all("/pkg/ShaderCache")?
+        std.sys.Fs.make_dir_all("/pkg2")?
+        std.sys.Fs.make_dir_all("/outside")?
+
+        std.sys.Fs.write("/pkg/App.exe", x64_exe)?
+        std.sys.Fs.write("/pkg/plugins/helper.dll", x64_dll)?
+        std.sys.Fs.write("/pkg/plugins/python/mod_ext.pyd", x64_dll)?
+        std.sys.Fs.write("/pkg/resources/app.asar.unpacked/node_modules/native/addon.node", x64_dll)?
+        std.sys.Fs.write("/pkg/controls/sub/widget.ocx", x64_dll)?
+
+        // Rejected: wrong architecture, truncated/corrupt PE, non-PE asset, skipped dirs.
+        std.sys.Fs.write("/pkg/plugins/legacy_x86.dll", x86_dll)?
+        std.sys.Fs.write("/pkg/plugins/native_arm64.dll", arm64_dll)?
+        std.sys.Fs.write("/pkg/plugins/truncated.dll", x64_dll.slice(0, 0x90))?
+        std.sys.Fs.write("/pkg/plugins/corrupt_mz.dll", b"MZ\x00\x00not_a_real_pe")?
+        std.sys.Fs.write("/pkg/.git/ignored.dll", x64_dll)?
+        std.sys.Fs.write("/pkg/ShaderCache/cached.dll", x64_dll)?
+        std.sys.Fs.write("/pkg/plugins/data.pak", b"NOT_A_PE")?
+        std.sys.Fs.write("/pkg/plugins/custom.bin", x64_dll)?
+
+        // Outside-of-package and sibling-prefix PEs + symlinks must never escape or loop.
+        std.sys.Fs.write("/outside/escape.dll", x64_dll)?
+        std.sys.Fs.write("/pkg2/sibling.dll", x64_dll)?
+        std.sys.Fs.symlink("/outside/escape.dll", "/pkg/plugins/escape_link.dll")?
+        std.sys.Fs.symlink("/pkg2/sibling.dll", "/pkg/plugins/sibling_link.dll")?
+        std.sys.Fs.symlink("/outside", "/pkg/plugins/escape_dir")?
+        std.sys.Fs.symlink("/pkg", "/pkg/plugins/self_loop")?
+        std.sys.Fs.symlink("/pkg/.git", "/pkg/plugins/a_skipped_dir_link")?
+        std.sys.Fs.symlink("/pkg/plugins/missing_target.dll", "/pkg/plugins/dangling.dll")?
+        // In-root file symlink deduplicates against the canonical target.
+        std.sys.Fs.symlink("/pkg/plugins/helper.dll", "/pkg/plugins/z_helper_alias.dll")?
+
+        let found = collect_x64_pe_files("/pkg", PeDiscoveryOptions {})?
+        assert strip_rel_paths(found, "/pkg") == [
+            "App.exe",
+            "controls/sub/widget.ocx",
+            "plugins/helper.dll",
+            "plugins/python/mod_ext.pyd",
+            "resources/app.asar.unpacked/node_modules/native/addon.node",
+        ]
+
+        // include_exe = false omits App.exe.
+        let libs_only = collect_x64_pe_files("/pkg", PeDiscoveryOptions { include_exe: false })?
+        assert strip_rel_paths(libs_only, "/pkg") == [
+            "controls/sub/widget.ocx",
+            "plugins/helper.dll",
+            "plugins/python/mod_ext.pyd",
+            "resources/app.asar.unpacked/node_modules/native/addon.node",
+        ]
+
+        // Single-file acceptance/rejection and missing path.
+        assert collect_x64_pe_files("/pkg/missing", PeDiscoveryOptions {})?.is_empty()
+        assert collect_x64_pe_files("/pkg/plugins/dangling.dll", PeDiscoveryOptions {})?.is_empty()
+        assert collect_x64_pe_files("/pkg/plugins/legacy_x86.dll", PeDiscoveryOptions {})?.is_empty()
+        assert collect_x64_pe_files("/pkg/plugins/native_arm64.dll", PeDiscoveryOptions {})?.is_empty()
+        assert collect_x64_pe_files("/pkg/plugins/truncated.dll", PeDiscoveryOptions {})?.is_empty()
+        assert collect_x64_pe_files("/pkg/plugins/python/mod_ext.pyd", PeDiscoveryOptions {})? == [
+            "/pkg/plugins/python/mod_ext.pyd",
+        ]
+        // Single-file query still returns the file even when max_files == 0 (matches Rust).
+        assert collect_x64_pe_files("/pkg/plugins/helper.dll", PeDiscoveryOptions { max_files: 0 })? == [
+            "/pkg/plugins/helper.dll",
+        ]
+
+        // collect_windows_exes includes both x64 PE32+ and x86 PE32 EXEs, ignoring DLLs and non-exe symlinks.
+        std.sys.Fs.write("/pkg/Legacy.EXE", x86_exe)?
+        std.sys.Fs.symlink("/pkg/App.exe", "/pkg/a_alias_to_exe.dll")?
+        let exes = collect_windows_exes("/pkg")?
+        assert strip_rel_paths(exes, "/pkg") == ["App.exe", "Legacy.EXE"]
+        assert collect_windows_exes("/pkg/Legacy.EXE")? == ["/pkg/Legacy.EXE"]
+        assert collect_windows_exes("/pkg/plugins/helper.dll")?.is_empty()
+
+        // Routing-aware bundled plugin discovery.
+        let manifest = port_manifest.manifest.GameManifest.parse(r#"
+[dlls]
+"helper.dll" = "disabled"
+"widget.ocx" = "builtin:kernel32.dll"
+"addon.node" = "alias:kernel32.dll"
+"kernel32.dll" = "builtin"
+"mod_ext.pyd" = "guest-only"
+"custom.bin" = "alias:helper.dll"
+"#)
+        let routing = manifest.routing_table([], .None)
+        let plugins_with_builtin = discover_bundled_plugins(
+            "/pkg",
+            .Some(routing.clone()),
+            { name => name == "kernel32.dll" },
+            ["../outside", "/outside", "C:\\Windows", "", ".", "plugins"],
+            ["../outside/escape.dll", "/outside/escape.dll", "C:/escape.dll", "plugins\\escape_link.dll", "plugins\\custom.bin", "App.exe"],
+            .Some("/pkg/App.exe"),
+        )
+        assert strip_rel_paths(plugins_with_builtin, "/pkg") == [
+            "plugins/python/mod_ext.pyd",
+        ]
+
+        // When has_builtin returns false, Builtin-routed and Alias-to-builtin entries stay included.
+        let plugins_no_builtin = discover_bundled_plugins(
+            "/pkg",
+            .Some(move routing),
+            { _ => false },
+            ["plugins"],
+            ["plugins\\custom.bin"],
+            .Some("/pkg/App.exe"),
+        )
+        assert strip_rel_paths(plugins_no_builtin, "/pkg") == [
+            "controls/sub/widget.ocx",
+            "plugins/python/mod_ext.pyd",
+            "resources/app.asar.unpacked/node_modules/native/addon.node",
+        ]
+
+        // routing = .None includes everything valid within root except skip_primary_exe.
+        let plugins_unfiltered = discover_bundled_plugins(
+            "/pkg",
+            .None,
+            { _ => true },
+            [],
+            ["plugins\\custom.bin"],
+            .Some("/pkg/App.exe"),
+        )
+        assert strip_rel_paths(plugins_unfiltered, "/pkg") == [
+            "controls/sub/widget.ocx",
+            "plugins/custom.bin",
+            "plugins/helper.dll",
+            "plugins/python/mod_ext.pyd",
+            "resources/app.asar.unpacked/node_modules/native/addon.node",
+        ]
+
+        // Missing or non-directory package root returns empty.
+        assert discover_bundled_plugins("/nope", .None, { _ => false }, [], [], .None).is_empty()
+        assert discover_bundled_plugins("/pkg/App.exe", .None, { _ => false }, [], [], .None).is_empty()
+    }
+}
+
+test "plugins discovery respects max_depth and max_files" {
+    let x64_dll = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_AMD64,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        true,
+    )?
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/depth/a/b/c/d")?
+        std.sys.Fs.write("/depth/root.dll", x64_dll)?
+        std.sys.Fs.write("/depth/a/shallow.dll", x64_dll)?
+        std.sys.Fs.write("/depth/a/b/mid.dll", x64_dll)?
+        std.sys.Fs.write("/depth/a/b/c/d/deep.dll", x64_dll)?
+
+        let root_only = collect_x64_pe_files("/depth", PeDiscoveryOptions { max_depth: 0, max_files: 64 })?
+        assert strip_rel_paths(root_only, "/depth") == ["root.dll"]
+
+        let depth2 = collect_x64_pe_files("/depth", PeDiscoveryOptions { max_depth: 2, max_files: 64 })?
+        assert strip_rel_paths(depth2, "/depth") == ["a/b/mid.dll", "a/shallow.dll", "root.dll"]
+
+        let capped = collect_x64_pe_files("/depth", PeDiscoveryOptions { max_depth: 12, max_files: 2 })?
+        assert capped.len() == 2
+        assert strip_rel_paths(capped, "/depth") == ["a/b/c/d/deep.dll", "a/b/mid.dll"]
+
+        let empty_cap = collect_x64_pe_files("/depth", PeDiscoveryOptions { max_files: 0 })?
+        assert empty_cap.is_empty()
+    }
+}
+
+test "plugins system fs smoke test with sparse file and symlinks" {
+    let x64_dll = build_synthetic_pe(
+        pe_image.consts.IMAGE_FILE_MACHINE_AMD64,
+        pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        true,
+    )?
+
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "port_manifest_plugins_")?
+        let base = tmp.path()
+        let pkg = std.path.join(base, "pkg")
+        let outside = std.path.join(base, "outside")
+        let ok = try {
+            std.sys.Fs.make_dir_all(std.path.join(pkg, "plugins"))?
+            std.sys.Fs.make_dir_all(outside)?
+            std.sys.Fs.write(std.path.join(pkg, "plugins/ok.dll"), x64_dll)?
+            std.sys.Fs.write(std.path.join(outside, "escape.dll"), x64_dll)?
+            write_sparse_zero_file(std.path.join(pkg, "plugins/fake_16m.dll"), 16 * 1024 * 1024)?
+            std.sys.Fs.symlink(std.path.join(outside, "escape.dll"), std.path.join(pkg, "plugins/esc.dll"))?
+            std.sys.Fs.symlink(pkg, std.path.join(pkg, "plugins/loop"))?
+            let found = collect_x64_pe_files(pkg, PeDiscoveryOptions {})?
+            assert strip_rel_paths(found, pkg) == ["plugins/ok.dll"]
+            let disc = discover_bundled_plugins(pkg, .None, { _ => false }, ["../outside"], ["../outside/escape.dll"], .None)
+            let pkg_canon = std.sys.Fs.resolve(pkg)?
+            assert strip_rel_paths(disc, pkg_canon) == ["plugins/ok.dll"]
+        }
+        tmp.close_quiet()
+        ok?
+    }
+}

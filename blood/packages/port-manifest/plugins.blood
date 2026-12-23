@@ -1,0 +1,571 @@
+/// Fast x86-64 PE32+ header probing and package-scoped recursive plugin discovery.
+///
+/// Pure `std` + `pe_image` + `port_bytes` implementation (zero OS/GPU FFI dependencies)
+/// shared across tools and loaders. All filesystem access is injected via `needs { std.sys.Fs }`.
+namespace port_manifest.plugins
+
+/// Recognized Windows PE binary extensions (executables + dynamically loaded plugins).
+pub const PE_BINARY_EXTENSIONS: [str; 5] = ["exe", "dll", "pyd", "node", "ocx"]
+
+/// Recognized dynamically loadable Windows plugin library extensions (non-EXE).
+pub const PLUGIN_LIBRARY_EXTENSIONS: [str; 4] = ["dll", "pyd", "node", "ocx"]
+
+/// Directory names skipped during recursive PE discovery (VCS, caches, logs, saves).
+///
+/// Intentionally does NOT skip `node_modules`, `plugins`, `bin`, `lib`, `ext`,
+/// `resources`, or `site-packages`, since Electron (`.node`), Python (`.pyd`),
+/// ActiveX (`.ocx`), and game plugins commonly reside there.
+priv const SKIPPED_DIR_NAMES: [str; 12] = [
+    ".git",
+    ".hg",
+    ".svn",
+    "__pycache__",
+    "shadercache",
+    "shader_cache",
+    "aotcache",
+    "aot_cache",
+    "crashdumps",
+    "logs",
+    "savegames",
+    "saves",
+]
+
+priv const DOS_HEADER_LEN: u64 = 0x40
+/// PE signature (4) + COFF header (20) + PE32+ standard & Windows optional header fields (112).
+priv const NT_HEADER_PREFIX_LEN: u64 = 4 + 20 + 112
+priv const MIN_PE_FILE_LEN: u64 = DOS_HEADER_LEN + NT_HEADER_PREFIX_LEN
+priv const COFF_OPT_HEADER_OFFSET: u64 = 24
+priv const MIN_PE32PLUS_OPT_SIZE: u64 = 112
+priv const SECTION_HEADER_LEN: u64 = 40
+priv const MAX_DATA_DIRECTORIES: u32 = 0x100
+
+/// Summary extracted by `probe_x64_pe_file` reading at most 200 header bytes.
+@derive(Copy, Eq, Show)
+pub struct PeHeaderProbe {
+    pub machine: u16
+    pub is_dll: bool
+    pub num_sections: u16
+    pub image_base: u64
+    pub size_of_image: u32
+    pub size_of_headers: u32
+    pub entry_rva: u32
+}
+
+/// Options controlling recursive x86-64 PE32+ discovery.
+@derive(Copy, Default, Eq, Show)
+pub struct PeDiscoveryOptions {
+    /// Maximum directory recursion depth relative to the root (0 = root dir only).
+    pub max_depth: u64 = 12
+    /// Whether to include `.exe` files alongside plugin libraries (`.dll`, `.pyd`, `.node`, `.ocx`).
+    pub include_exe: bool = true
+    /// Hard cap on returned files to avoid runaway scans on huge trees.
+    pub max_files: u64 = 4096
+}
+
+priv struct ProbedHeader {
+    arch: pe_image.PeArchProbe
+    hdr: Vec<u8>
+    file_len: u64
+    e_lfanew: u64
+}
+
+@derive(Copy)
+priv enum MatchKind {
+    X64Pe
+    WindowsExe
+}
+
+priv fn has_any_extension(path: str, allowed: [str]) -> bool {
+    let .Some(ext) = std.path.extension_view(path) else { return false }
+    for cand in allowed {
+        if std.text.eq_ignore_ascii_case(ext, cand) {
+            return true
+        }
+    }
+    false
+}
+
+/// True if `path` has a recognized Windows PE binary extension (`.exe`, `.dll`, `.pyd`, `.node`, `.ocx`).
+pub fn has_pe_extension(path: str) -> bool {
+    has_any_extension(path, PE_BINARY_EXTENSIONS)
+}
+
+/// True if `path` has a Windows plugin library extension (`.dll`, `.pyd`, `.node`, `.ocx`).
+pub fn has_plugin_extension(path: str) -> bool {
+    has_any_extension(path, PLUGIN_LIBRARY_EXTENSIONS)
+}
+
+priv fn has_exe_extension(path: str) -> bool {
+    std.path.extension_view(path) is .Some(ext) && std.text.eq_ignore_ascii_case(ext, "exe")
+}
+
+priv fn has_candidate_extension(path: str, include_exe: bool) -> bool {
+    if include_exe {
+        has_pe_extension(path)
+    } else {
+        has_plugin_extension(path)
+    }
+}
+
+priv fn is_skipped_dir_name(name: str) -> bool {
+    for skip in SKIPPED_DIR_NAMES {
+        if std.text.eq_ignore_ascii_case(name, skip) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_pe_header_fd(fd: std.os.Fd) -> Option<ProbedHeader> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if !(st.kind is .File) { return .None }
+    let file_len = st.len
+    if file_len < MIN_PE_FILE_LEN { return .None }
+
+    let dos_buf = std.bytes.Bytes.with_capacity(DOS_HEADER_LEN)
+    let hdr_buf = std.bytes.Bytes.with_capacity(NT_HEADER_PREFIX_LEN)
+    let e_lfanew: u64 = 0
+    let arch = pe_image.probe_pe_arch_with(file_len) { offset, mut dst =>
+        if offset == 0 {
+            dos_buf.clear()
+            match (try std.sys.Fs.read_at(fd, 0, dst.len(), mut dos_buf)) {
+                .Ok(n) if n == dst.len() => {
+                    (try port_bytes.write_bytes(mut dst, 0, dos_buf.view_of())).is_ok()
+                }
+                _ => false
+            }
+        } else if offset <= file_len - NT_HEADER_PREFIX_LEN && dst.len() <= NT_HEADER_PREFIX_LEN {
+            hdr_buf.clear()
+            match (try std.sys.Fs.read_at(fd, offset, NT_HEADER_PREFIX_LEN, mut hdr_buf)) {
+                .Ok(n) if n == NT_HEADER_PREFIX_LEN => {
+                    e_lfanew = offset
+                    let prefix = hdr_buf.view_of()[..dst.len()]
+                    (try port_bytes.write_bytes(mut dst, 0, prefix)).is_ok()
+                }
+                _ => false
+            }
+        } else {
+            false
+        }
+    }
+    if arch is .NotPe || hdr_buf.len() != NT_HEADER_PREFIX_LEN {
+        return .None
+    }
+    .Some(ProbedHeader {
+        arch
+        hdr: hdr_buf.into_vec()
+        file_len
+        e_lfanew
+    })
+}
+
+priv fn read_pe_header(path: str) -> Option<ProbedHeader> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
+    let res = read_pe_header_fd(fd)
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+priv fn parse_x64_header(hdr: [u8], file_len: u64, e_lfanew: u64) -> Option<PeHeaderProbe> {
+    let .Ok(num_sections) = try port_bytes.read_u16_le(hdr, 6) else { return .None }
+    let .Ok(raw_opt_size) = try port_bytes.read_u16_le(hdr, 20) else { return .None }
+    let .Ok(characteristics) = try port_bytes.read_u16_le(hdr, 22) else { return .None }
+    let size_of_opt = raw_opt_size.to_u64()
+    if size_of_opt < MIN_PE32PLUS_OPT_SIZE {
+        return .None
+    }
+
+    let .Ok(opt) = try port_bytes.read_slice(hdr, COFF_OPT_HEADER_OFFSET, MIN_PE32PLUS_OPT_SIZE) else {
+        return .None
+    }
+    let .Ok(magic) = try port_bytes.read_u16_le(opt, 0) else { return .None }
+    if magic != pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+        return .None
+    }
+
+    let .Ok(entry_rva) = try port_bytes.read_u32_le(opt, 16) else { return .None }
+    let .Ok(image_base) = try port_bytes.read_u64_le(opt, 24) else { return .None }
+    let .Ok(section_alignment) = try port_bytes.read_u32_le(opt, 32) else { return .None }
+    let .Ok(file_alignment) = try port_bytes.read_u32_le(opt, 36) else { return .None }
+    let .Ok(size_of_image) = try port_bytes.read_u32_le(opt, 56) else { return .None }
+    let .Ok(size_of_headers) = try port_bytes.read_u32_le(opt, 60) else { return .None }
+    let .Ok(num_rva_and_sizes) = try port_bytes.read_u32_le(opt, 108) else { return .None }
+
+    if section_alignment == 0
+        || file_alignment == 0
+        || size_of_image == 0
+        || size_of_headers == 0
+        || num_rva_and_sizes > MAX_DATA_DIRECTORIES
+    {
+        return .None
+    }
+
+    // Verify the optional header and section header table fit within the file (catches truncated PEs).
+    let .Ok(opt_start) = try port_bytes.checked_add_u64(e_lfanew, COFF_OPT_HEADER_OFFSET) else {
+        return .None
+    }
+    let .Ok(sec_table_start) = try port_bytes.checked_add_u64(opt_start, size_of_opt) else {
+        return .None
+    }
+    let .Ok(sec_table_bytes) = try port_bytes.checked_mul_u64(num_sections.to_u64(), SECTION_HEADER_LEN) else {
+        return .None
+    }
+    let .Ok(sec_table_end) = try port_bytes.checked_add_u64(sec_table_start, sec_table_bytes) else {
+        return .None
+    }
+    if sec_table_end > file_len || size_of_headers.to_u64() > file_len {
+        return .None
+    }
+
+    .Some(PeHeaderProbe {
+        machine: pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+        is_dll: (characteristics & pe_image.consts.IMAGE_FILE_DLL) != 0
+        num_sections
+        image_base
+        size_of_image
+        size_of_headers
+        entry_rva
+    })
+}
+
+/// Fast header-only probe of a file on disk to determine whether it is a structurally
+/// valid x86-64 PE32+ image.
+///
+/// Reads at most 200 bytes (64-byte DOS header + 136-byte PE/COFF/Optional header prefix),
+/// so huge non-PE asset blobs or wrong-architecture binaries are rejected without ever
+/// reading the full file into memory.
+pub fn probe_x64_pe_file(path: str) -> Option<PeHeaderProbe> needs { std.sys.Fs } {
+    let .Some(probed) = read_pe_header(path) else { return .None }
+    if !(probed.arch is .Amd64Pe32Plus) {
+        return .None
+    }
+    parse_x64_header(probed.hdr, probed.file_len, probed.e_lfanew)
+}
+
+/// True if `path` is a 32-bit x86 (i386) PE32 executable (non-DLL).
+pub fn is_x86_pe32_exe(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(probed) = read_pe_header(path) else { return false }
+    let .WrongArch(wa) = probed.arch else { return false }
+    if wa.machine != pe_image.consts.IMAGE_FILE_MACHINE_I386
+        || wa.magic != pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC
+    {
+        return false
+    }
+    let .Ok(characteristics) = try port_bytes.read_u16_le(probed.hdr, 22) else { return false }
+    (characteristics & pe_image.consts.IMAGE_FILE_DLL) == 0
+}
+
+/// Returns `true` if `path` is a valid x86-64 PE32+ binary (fast header-only probe).
+pub fn is_valid_x64_pe_file(path: str) -> bool needs { std.sys.Fs } {
+    probe_x64_pe_file(path).is_some()
+}
+
+priv fn canonicalize(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let canon = std.sys.Fs.resolve(path)?
+    // `Fs.resolve` keeps missing trailing components; require the resolved entry to exist.
+    let _ = std.sys.Fs.stat(canon)?
+    canon
+}
+
+priv fn canonicalize_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(canonicalize(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn stat_follow_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some(st.kind)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn is_file_following(path: str) -> bool needs { std.sys.Fs } {
+    stat_follow_kind(path) is .Some(.File)
+}
+
+priv fn is_dir_following(path: str) -> bool needs { std.sys.Fs } {
+    stat_follow_kind(path) is .Some(.Dir)
+}
+
+priv fn path_is_within_root(canon: str, root_canon: str) -> bool {
+    canon == root_canon || std.path.is_under_in(std.path.host_flavor(), canon, root_canon)
+}
+
+priv fn matches_kind(path: str, kind: MatchKind) -> bool needs { std.sys.Fs } {
+    match kind {
+        .X64Pe => is_valid_x64_pe_file(path)
+        .WindowsExe => has_exe_extension(path) && (is_valid_x64_pe_file(path) || is_x86_pe32_exe(path))
+    }
+}
+
+/// Recursively collect valid x86-64 PE32+ binaries within `target`, strictly scoped
+/// to `target` (bounded depth, no symlink loops, no escaping the root directory).
+///
+/// Only files with recognized extensions (`.exe` when `opts.include_exe` is true, plus
+/// `.dll`, `.pyd`, `.node`, `.ocx`) are opened, and each candidate is validated using
+/// `probe_x64_pe_file` (reading at most 200 bytes).
+pub fn collect_x64_pe_files(
+    target: str,
+    opts: PeDiscoveryOptions,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    collect_matching(target, opts, .X64Pe)?
+}
+
+/// Include PE32 launch candidates for diagnosis only. Never pass these to the loader.
+pub fn collect_windows_exes(target: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    collect_matching(target, PeDiscoveryOptions {}, .WindowsExe)?
+}
+
+priv fn collect_matching(
+    target: str,
+    opts: PeDiscoveryOptions,
+    kind: MatchKind,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    match stat_follow_kind(target) {
+        .None | .Some(.Other) | .Some(.Symlink) => return out
+        .Some(.File) => {
+            if matches_kind(target, kind) {
+                out.push(target.clone())
+            }
+            return out
+        }
+        .Some(.Dir) => {}
+    }
+
+    let root_canon = canonicalize(target)?
+    let visited_dirs: Set<str> = Set.new()
+    let seen_files: Set<str> = Set.new()
+    let _ = visited_dirs.insert(root_canon.clone())
+
+    walk_pe_dir(
+        target,
+        root_canon,
+        0,
+        opts,
+        mut visited_dirs,
+        mut seen_files,
+        mut out,
+        kind,
+    )
+    out.sort()
+    out
+}
+
+priv fn walk_pe_dir(
+    dir: str,
+    root_canon: str,
+    depth: u64,
+    opts: PeDiscoveryOptions,
+    mut visited_dirs: Set<str>,
+    mut seen_files: Set<str>,
+    mut out: Vec<str>,
+    kind: MatchKind,
+) needs { std.sys.Fs } {
+    if out.len() >= opts.max_files {
+        return
+    }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else {
+        return
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    for entry in entries {
+        if out.len() >= opts.max_files {
+            break
+        }
+        let p = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Symlink => {
+                // Never traverse directory symlinks (prevents loops and root escape).
+                // File symlinks are accepted only if their canonical target stays inside `root_canon`.
+                let .Some(canon) = canonicalize_opt(p) else { continue }
+                if !path_is_within_root(canon, root_canon) || !is_file_following(canon) {
+                    continue
+                }
+                if has_candidate_extension(p, opts.include_exe)
+                    && !seen_files.contains(canon)
+                    && matches_kind(p, kind)
+                {
+                    let _ = seen_files.insert(move canon)
+                    out.push(move p)
+                }
+            }
+            .Dir => {
+                if depth >= opts.max_depth || is_skipped_dir_name(entry.name) {
+                    continue
+                }
+                let .Some(canon) = canonicalize_opt(p) else { continue }
+                if path_is_within_root(canon, root_canon) && visited_dirs.insert(move canon) {
+                    walk_pe_dir(
+                        p,
+                        root_canon,
+                        depth + 1,
+                        opts,
+                        mut visited_dirs,
+                        mut seen_files,
+                        mut out,
+                        kind,
+                    )
+                }
+            }
+            .File => {
+                if !has_candidate_extension(p, opts.include_exe) {
+                    continue
+                }
+                if !matches_kind(p, kind) {
+                    continue
+                }
+                let dedup_key = canonicalize_opt(p) ?? p.clone()
+                if path_is_within_root(dedup_key, root_canon) && seen_files.insert(move dedup_key) {
+                    out.push(move p)
+                }
+            }
+            .Other => {}
+        }
+    }
+}
+
+/// Resolve a manifest-declared relative path strictly within `package_root`.
+/// Rejects absolute paths, path traversal escaping `package_root`, and broken links.
+priv fn resolve_scoped_rel(
+    package_root: str,
+    root_canon: str,
+    rel: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = rel.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let normalized = trimmed.replace("\\", "/")
+    if std.path.is_abs(normalized) {
+        return .None
+    }
+    // Also reject Windows drive-prefixed paths like `C:/foo`.
+    if normalized.len() >= 2 && std.text.is_ascii_alpha(normalized.byte(0)) && normalized.byte(1) == ':' {
+        return .None
+    }
+    let joined = std.path.join(package_root, normalized)
+    let .Some(canon) = canonicalize_opt(joined) else { return .None }
+    if !path_is_within_root(canon, root_canon) {
+        return .None
+    }
+    .Some(canon)
+}
+
+priv fn push_candidate(
+    p: str,
+    root_canon: str,
+    primary_canon: Option<str>,
+    mut seen: Set<str>,
+    mut candidates: Vec<str>,
+) needs { std.sys.Fs } {
+    let canon = canonicalize_opt(p) ?? p.clone()
+    if !path_is_within_root(canon, root_canon) || !is_file_following(canon) {
+        return
+    }
+    if primary_canon is .Some(pe) && pe == canon {
+        return
+    }
+    if seen.insert(canon.clone()) {
+        candidates.push(move canon)
+    }
+}
+
+/// Discover bundled x86-64 PE32+ plugins within `package_root`, combining:
+/// 1. Explicitly declared `bundled_plugins` (relative file paths inside `package_root`),
+/// 2. Explicitly declared `plugin_dirs` (relative directories inside `package_root`), and
+/// 3. Automatic bounded recursive discovery of `.dll`, `.pyd`, `.node`, and `.ocx` files
+///    within `package_root`.
+///
+/// Honors `routing` (when provided) by excluding `Disabled` DLLs and (when `has_builtin`
+/// confirms a native implementation exists) `Builtin`-routed DLLs. Deduplicates by
+/// canonical path and excludes `skip_primary_exe` if provided.
+pub fn discover_bundled_plugins(
+    package_root: str,
+    routing: Option<port_manifest.dll_map.DllRoutingTable>,
+    has_builtin: str -> bool,
+    plugin_dirs: [str],
+    bundled_plugins: [str],
+    skip_primary_exe: Option<str>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(root_canon) = canonicalize_opt(package_root) else {
+        return []
+    }
+    if !is_dir_following(root_canon) {
+        return []
+    }
+
+    let primary_canon: Option<str> = if skip_primary_exe is .Some(p) {
+        canonicalize_opt(p)
+    } else {
+        .None
+    }
+    let seen: Set<str> = Set.new()
+    let candidates: Vec<str> = []
+
+    // 1. Explicitly declared bundled plugin files (accept any valid x64 PE32+ within root).
+    for rel in bundled_plugins {
+        if resolve_scoped_rel(package_root, root_canon, rel) is .Some(canon) {
+            if is_file_following(canon) && is_valid_x64_pe_file(canon) {
+                push_candidate(canon, root_canon, primary_canon, mut seen, mut candidates)
+            }
+        }
+    }
+
+    let lib_opts = PeDiscoveryOptions { include_exe: false }
+
+    // 2. Explicitly declared plugin directories within root.
+    for rel_dir in plugin_dirs {
+        if resolve_scoped_rel(package_root, root_canon, rel_dir) is .Some(dir_canon) {
+            if is_dir_following(dir_canon) {
+                if (try collect_x64_pe_files(dir_canon, lib_opts)) is .Ok(found) {
+                    for p in found {
+                        push_candidate(p, root_canon, primary_canon, mut seen, mut candidates)
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Automatic package-scoped recursive plugin discovery.
+    if (try collect_x64_pe_files(root_canon, lib_opts)) is .Ok(found) {
+        for p in found {
+            push_candidate(p, root_canon, primary_canon, mut seen, mut candidates)
+        }
+    }
+
+    // Filter against routing table (`Disabled` / `Builtin` with available builtin).
+    if routing is .Some(tbl) {
+        let filtered: Vec<str> = Vec.with_capacity(candidates.len())
+        for p in move candidates {
+            let fname = std.path.file_name_view(p) ?? ""
+            let norm = pe_image.normalize_dll_name(fname)
+            let keep = match tbl.route(norm) {
+                .Disabled => false
+                .Builtin { .. } => {
+                    let target = tbl.resolve_target_dll(norm)
+                    !has_builtin(target)
+                }
+                .Alias(_) => {
+                    let target = tbl.resolve_target_dll(norm)
+                    if tbl.is_disabled(target) {
+                        false
+                    } else {
+                        !(tbl.is_builtin_override(target) && has_builtin(target))
+                    }
+                }
+                .Guest | .GuestOnly => true
+            }
+            if keep {
+                filtered.push(move p)
+            }
+        }
+        filtered.sort()
+        return filtered
+    }
+
+    candidates.sort()
+    candidates
+}
