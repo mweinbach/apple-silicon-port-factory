@@ -46,6 +46,8 @@ pub mod json_output;
 pub mod launcher;
 pub mod ops_db;
 #[cfg(target_os = "macos")]
+pub(crate) mod msi_cab;
+#[cfg(target_os = "macos")]
 pub mod pspc;
 pub mod pso_prewarm;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

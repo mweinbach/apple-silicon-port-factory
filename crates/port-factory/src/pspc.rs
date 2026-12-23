@@ -3,9 +3,10 @@
 //! are exposed. The title still performs its normal on-disk signature check.
 
 use crate::bundle_codesign::{hex_encode, sha256_bytes};
+use crate::msi_cab::{extract_cab_file, MsiPackage};
 use anyhow::{ensure, Context, Result};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,9 +40,7 @@ impl Payload<'_> {
         bytes.len() == self.size && hex_encode(&sha256_bytes(bytes)) == self.sha256
     }
 
-    fn read(&self, reader: impl Read) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        reader.take(self.size as u64 + 1).read_to_end(&mut bytes)?;
+    fn verify(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
         ensure!(
             self.matches(&bytes),
             "unexpected contents for {} in PlayStation PC SDK {VERSION}",
@@ -54,18 +53,14 @@ impl Payload<'_> {
         let file = dir.join(self.name);
         file.symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() == self.size as u64)
-            && File::open(file)
-                .ok()
-                .and_then(|f| self.read(f).ok())
-                .is_some()
+            && fs::read(file).is_ok_and(|bytes| self.matches(&bytes))
     }
 
-    fn extract(&self, package: &mut msi::Package<File>) -> Result<Vec<u8>> {
+    fn extract(&self, package: &mut MsiPackage) -> Result<Vec<u8>> {
         // FileName may be short|long. The File key names the member inside
         // the cabinet. Neither MSI value ever becomes a host output path.
-        let files = msi::Select::table("File").columns(&["File", "FileName", "Sequence"]);
         let mut matched = None;
-        for row in package.select_rows(files)? {
+        for row in package.select("File", &["File", "FileName", "Sequence"])? {
             let name = row[1].as_str().context("invalid FileName")?;
             if name
                 .rsplit('|')
@@ -82,9 +77,9 @@ impl Payload<'_> {
             }
         }
         let (key, sequence) = matched.with_context(|| format!("installer lacks {}", self.name))?;
-        let media = msi::Select::table("Media").columns(&["LastSequence", "Cabinet"]);
         let row = package
-            .select_rows(media)?
+            .select("Media", &["LastSequence", "Cabinet"])?
+            .into_iter()
             .filter_map(|r| Some((r[0].as_int()?, r)))
             .filter(|(end, _)| *end >= sequence)
             .min_by_key(|(end, _)| *end)
@@ -94,8 +89,9 @@ impl Payload<'_> {
             .as_str()
             .and_then(|s| s.strip_prefix('#'))
             .context("expected an embedded cabinet")?;
-        let mut cabinet = cab::Cabinet::new(package.read_stream(stream)?)?;
-        self.read(cabinet.read_file(&key)?)
+        let cab = package.read_stream(stream)?;
+        let bytes = extract_cab_file(&cab, &key, self.size)?;
+        self.verify(bytes)
     }
 }
 
@@ -120,10 +116,10 @@ pub fn prepare(installer: &Path, cache: &Path) -> Result<PathBuf> {
 }
 
 fn stage(installer: &Path, dir: &Path, files: &[Payload<'_>]) -> Result<()> {
-    let mut package = msi::open(installer)?;
-    let props = msi::Select::table("Property").columns(&["Property", "Value"]);
+    let mut package = MsiPackage::open(installer)?;
     let supported = package
-        .select_rows(props)?
+        .select("Property", &["Property", "Value"])?
+        .into_iter()
         .any(|r| r[0].as_str() == Some("ProductVersion") && r[1].as_str() == Some(VERSION));
     ensure!(supported, "expected PlayStation PC SDK {VERSION}");
 
@@ -158,75 +154,19 @@ fn stage(installer: &Path, dir: &Path, files: &[Payload<'_>]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::bundle_common::TempDirGuard;
-    use msi::{Column, Insert, Package, PackageType, Value};
-    use std::io::Cursor;
 
     fn fixture(path: &Path, version: &str, cabinet: &str) -> Result<()> {
-        let mut package = Package::create(PackageType::Installer, File::create_new(path)?)?;
-        let text = |s: &str| Value::Str(s.to_owned());
-        package.create_table(
-            "Property",
-            vec![
-                Column::build("Property").primary_key().string(64),
-                Column::build("Value").string(64),
-            ],
-        )?;
-        package.insert_rows(
-            Insert::into("Property").row(vec![text("ProductVersion"), text(version)]),
-        )?;
-        package.create_table(
-            "File",
-            vec![
-                Column::build("File").primary_key().string(64),
-                Column::build("FileName").string(64),
-                Column::build("Sequence").int16(),
-            ],
-        )?;
-        package.create_table(
-            "Media",
-            vec![
-                Column::build("DiskId").primary_key().int16(),
-                Column::build("LastSequence").int16(),
-                Column::build("Cabinet").string(64),
-            ],
-        )?;
         // Deliberately list the later range first. No filenames from these
         // tables may be used as host paths, including the member keys.
-        for (id, end, name, key, stream, bytes) in [
-            (1, 8, "Pad.dll", "pad_key", cabinet, b"pad".as_slice()),
-            (
-                2,
-                4,
-                "SDK~1.DLL|Sdk.dll",
-                "sdk_key",
-                "#first",
-                b"sdk".as_slice(),
-            ),
-        ] {
-            package.insert_rows(Insert::into("File").row(vec![
-                text(key),
-                text(name),
-                Value::Int(end),
-            ]))?;
-            package.insert_rows(Insert::into("Media").row(vec![
-                Value::Int(id),
-                Value::Int(end),
-                text(stream),
-            ]))?;
-            if let Some(stream) = stream.strip_prefix('#') {
-                let mut builder = cab::CabinetBuilder::new();
-                builder
-                    .add_folder(cab::CompressionType::MsZip)
-                    .add_file(key);
-                let mut writer = builder.build(Cursor::new(Vec::new()))?;
-                writer.next_file()?.unwrap().write_all(bytes)?;
-                package
-                    .write_stream(stream)?
-                    .write_all(&writer.finish()?.into_inner())?;
-            }
-        }
-        package.flush()?;
-        Ok(())
+        crate::msi_cab::build_test_msi(
+            path,
+            version,
+            &[
+                (1, 8, "Pad.dll", "pad_key", cabinet, b"pad"),
+                (2, 4, "SDK~1.DLL|Sdk.dll", "sdk_key", "#first", b"sdk"),
+            ],
+            false,
+        )
     }
 
     #[test]
