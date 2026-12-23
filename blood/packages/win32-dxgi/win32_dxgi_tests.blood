@@ -192,6 +192,7 @@ test "abi struct sizes vtable slot counts and registry wiring" {
     assert reg.resolve_name("dxgi.dll", "CreateDXGIFactory1")? == .FnPtr(export_va(1))
     assert reg.resolve_name("dxgi.dll", "CreateDXGIFactory2")? == .FnPtr(export_va(2))
     assert reg.resolve_name("dxgi.dll", "DXGIDeclareAdapterRemovalSupport")? == .FnPtr(export_va(3))
+    assert reg.resolve_name("dxgi.dll", "DXGIGetDebugInterface1")? == .FnPtr(export_va(4))
 
     let bad_reg = win32_abi_core.DllRegistry.new()
     assert (try register_exports_at(mut bad_reg, 0, 16)).is_err()
@@ -301,6 +302,15 @@ test "factory creation query interface refcount and stale rejection" {
         // DXGIDeclareAdapterRemovalSupport.
         assert dispatch_va(mut st, mut dev, export_va(3), Win64Args.from_host_call(0, 0, 0, 0, rsp)) == .Some(S_OK.to_u64())
         assert st.adapter_removal_declared
+
+        // DXGIGetDebugInterface1 -> honest E_NOINTERFACE (zeroes *ppDebug); E_INVALIDARG on null.
+        assert write_guest_u64(out_va, 0xDEAD_BEEF)
+        assert dispatch_va(mut st, mut dev, export_va(4), Win64Args.from_host_call(0, iid_va, out_va, 0, rsp)) == .Some(E_NOINTERFACE.to_u64())
+        assert read_guest_u64(out_va) == .Some(0)
+        assert write_guest_u64(out_va, 0x3333)
+        assert dispatch_va(mut st, mut dev, export_va(4), Win64Args.from_host_call(0, 0, out_va, 0, rsp)) == .Some(E_INVALIDARG.to_u64())
+        assert read_guest_u64(out_va) == .Some(0)
+        assert dispatch_va(mut st, mut dev, export_va(4), Win64Args.from_host_call(0, iid_va, 0, 0, rsp)) == .Some(E_INVALIDARG.to_u64())
 
         // AddRef / Release lifecycle -> 0 retires header and clears MWA entry.
         let vtbl_saved = port_guest_mem.GuestMemSys.rd_u64(fac)
