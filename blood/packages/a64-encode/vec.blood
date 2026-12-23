@@ -1,0 +1,441 @@
+namespace a64_encode
+
+// NEON and extended integer/FP encodings ported from `crates/x86-runtime/src/emu/jit/vec.rs`.
+
+@overflow(wrap)
+pub fn Asm.adcs(mut a: Asm, x: bool, s: bool, d: u32, n: u32, m: u32) {
+    a.emit(0x1A00_0000u32 | sf(x) | (b32(s) << 29) | (m << 16) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.sbcs(mut a: Asm, x: bool, s: bool, d: u32, n: u32, m: u32) {
+    a.emit(0x5A00_0000u32 | sf(x) | (b32(s) << 29) | (m << 16) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.bic_rr(mut a: Asm, x: bool, d: u32, n: u32, m: u32) {
+    a.emit(0x0A20_0000u32 | sf(x) | (m << 16) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.rorv(mut a: Asm, x: bool, d: u32, n: u32, m: u32) {
+    a.emit(0x1AC0_2C00u32 | sf(x) | (m << 16) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.v_cnt_8b(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x0E20_5800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_cnt_16b(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x4E20_5800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_saddlp(mut a: Asm, size: u32, vd: u32, vn: u32) {
+    a.emit(0x4E20_2800u32 | ((size & 3u32) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_addv_8b(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x0E31_B800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_addv_4s(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x4EB1_B800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.rev16_w(mut a: Asm, d: u32, n: u32) {
+    a.emit(0x5AC0_0400u32 | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.v_abs(mut a: Asm, size: u32, vd: u32, vn: u32) {
+    a.emit(0x4E20_B800u32 | ((size & 3u32) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_neg(mut a: Asm, size: u32, vd: u32, vn: u32) {
+    a.emit(0x6E20_B800u32 | ((size & 3u32) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_cmlt0(mut a: Asm, size: u32, vd: u32, vn: u32) {
+    a.emit(0x4E20_A800u32 | ((size & 3u32) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_cmeq0(mut a: Asm, size: u32, vd: u32, vn: u32) {
+    a.emit(0x4E20_9800u32 | ((size & 3u32) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_ins_elem(mut a: Asm, lg: u32, vd: u32, lane: u32, rn: u32) {
+    let imm5 = (lane << (lg + 1u32)) | (1u32 << lg)
+    a.emit(0x4E00_1C00u32 | (imm5 << 16) | (rn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_umov_elem(mut a: Asm, lg: u32, rd: u32, vn: u32, lane: u32) {
+    let q = b32(lg == 3u32)
+    let imm5 = (lane << (lg + 1u32)) | (1u32 << lg)
+    a.emit(0x0E00_3C00u32 | (q << 30) | (imm5 << 16) | (vn << 5) | rd)
+}
+
+@overflow(wrap)
+pub fn Asm.neon_3same(mut a: Asm, u: bool, size: u32, opcode: u32, vd: u32, vn: u32, vm: u32) {
+    a.emit(
+        0x4E20_0400u32
+            | (b32(u) << 29)
+            | ((size & 3u32) << 22)
+            | (vm << 16)
+            | (opcode << 11)
+            | (vn << 5)
+            | vd
+    )
+}
+
+pub fn Asm.v_and(mut a: Asm, vd: u32, vn: u32, vm: u32) {
+    a.neon_3same(false, 0u32, 3u32, vd, vn, vm)
+}
+
+pub fn Asm.v_bic(mut a: Asm, vd: u32, vn: u32, vm: u32) {
+    a.neon_3same(false, 1u32, 3u32, vd, vn, vm)
+}
+
+pub fn Asm.v_orr(mut a: Asm, vd: u32, vn: u32, vm: u32) {
+    a.neon_3same(false, 2u32, 3u32, vd, vn, vm)
+}
+
+pub fn Asm.v_eor(mut a: Asm, vd: u32, vn: u32, vm: u32) {
+    a.neon_3same(true, 0u32, 3u32, vd, vn, vm)
+}
+
+pub fn Asm.v_bsl(mut a: Asm, vd: u32, vn: u32, vm: u32) {
+    a.neon_3same(true, 1u32, 3u32, vd, vn, vm)
+}
+
+pub fn Asm.v_mov(mut a: Asm, vd: u32, vn: u32) {
+    if vd != vn {
+        a.v_orr(vd, vn, vn)
+    }
+}
+
+pub fn Asm.v_zero(mut a: Asm, vd: u32) {
+    a.v_eor(vd, vd, vd)
+}
+
+/// `movi vd.16b, #imm8` (replicates `imm8` across all 16 byte lanes).
+@overflow(wrap)
+pub fn Asm.v_movi_16b(mut a: Asm, vd: u32, imm8: u8) {
+    let abc = ((imm8 >> 5) & 7u8).to_u32()
+    let defgh = (imm8 & 0x1Fu8).to_u32()
+    a.emit(0x4F00_E400u32 | (abc << 16) | (defgh << 5) | vd)
+}
+
+pub fn Asm.zero128(mut a: Asm, base: u32, off: u32) {
+    if off % 8u32 == 0u32 && off <= 504u32 {
+        a.stp_x(ZR, ZR, base, off.to_i32())
+    } else {
+        a.str(64u32, ZR, base, off)
+        a.str(64u32, ZR, base, off + 8u32)
+    }
+}
+
+@overflow(wrap)
+pub fn Asm.v_ins_d(mut a: Asm, vd: u32, idx: u32, rn: u32) {
+    let imm5 = ((idx & 1u32) << 4) | 0b1000u32
+    a.emit(0x4E00_1C00u32 | (imm5 << 16) | (rn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_ins_s(mut a: Asm, vd: u32, idx: u32, rn: u32) {
+    let imm5 = ((idx & 3u32) << 3) | 0b0100u32
+    a.emit(0x4E00_1C00u32 | (imm5 << 16) | (rn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_umov_d(mut a: Asm, rd: u32, vn: u32, idx: u32) {
+    let imm5 = ((idx & 1u32) << 4) | 0b1000u32
+    a.emit(0x4E00_3C00u32 | (imm5 << 16) | (vn << 5) | rd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_dup(mut a: Asm, size: u32, vd: u32, rn: u32) {
+    let imm5 = 1u32 << (size & 3u32)
+    a.emit(0x4E00_0C00u32 | (imm5 << 16) | (rn << 5) | vd)
+}
+
+/// `dup vd.16b, vn.b[lane]` (broadcast 8-bit lane across 128-bit vector).
+@overflow(wrap)
+pub fn Asm.v_dup_lane_b(mut a: Asm, vd: u32, vn: u32, lane: u32) {
+    let imm5 = ((lane & 15u32) << 1) | 0b0001u32
+    a.emit(0x4E00_0400u32 | (imm5 << 16) | (vn << 5) | vd)
+}
+
+/// `dup vd.4s, vn.s[lane]` (broadcast 32-bit lane across 128-bit vector).
+@overflow(wrap)
+pub fn Asm.v_dup_lane_s(mut a: Asm, vd: u32, vn: u32, lane: u32) {
+    let imm5 = ((lane & 3u32) << 3) | 0b0100u32
+    a.emit(0x4E00_0400u32 | (imm5 << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_zip1(mut a: Asm, size: u32, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x4E00_3800u32 | ((size & 3u32) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_zip2(mut a: Asm, size: u32, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x4E00_7800u32 | ((size & 3u32) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_uzp1(mut a: Asm, size: u32, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x4E00_1800u32 | ((size & 3u32) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_uzp2(mut a: Asm, size: u32, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x4E00_5800u32 | ((size & 3u32) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_tbl1(mut a: Asm, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x4E00_0000u32 | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_tbl2(mut a: Asm, vd: u32, vn_pair: u32, vm: u32) {
+    a.emit(0x4E00_2000u32 | (vm << 16) | (vn_pair << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_ext(mut a: Asm, vd: u32, vn: u32, vm: u32, imm4: u32) {
+    a.emit(0x6E00_0000u32 | (vm << 16) | ((imm4 & 15u32) << 11) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_sqxtn(mut a: Asm, q: bool, size: u32, vd: u32, vn: u32) {
+    a.emit(0x0E21_4800u32 | (b32(q) << 30) | ((size & 3u32) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_sqxtun(mut a: Asm, q: bool, size: u32, vd: u32, vn: u32) {
+    a.emit(0x2E21_2800u32 | (b32(q) << 30) | ((size & 3u32) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_shl_i(mut a: Asm, ebits: u32, vd: u32, vn: u32, shift: u32) {
+    let imm = ebits + shift
+    a.emit(0x4F00_5400u32 | (imm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_shr_i(mut a: Asm, u: bool, ebits: u32, vd: u32, vn: u32, shift: u32) {
+    let imm = 2u32 * ebits - shift
+    a.emit(0x4F00_0400u32 | (b32(u) << 29) | (imm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_usra_2d(mut a: Asm, vd: u32, vn: u32, shift: u32) {
+    assert shift >= 1u32 && shift <= 64u32
+    a.emit(0x6F00_1400u32 | ((128u32 - shift) << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_smull(mut a: Asm, q: bool, size: u32, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x0E20_C000u32 | (b32(q) << 30) | ((size & 3u32) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_umull(mut a: Asm, q: bool, size: u32, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x2E20_C000u32 | (b32(q) << 30) | ((size & 3u32) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_rshrn15_h(mut a: Asm, q: bool, vd: u32, vn: u32) {
+    a.emit(0x0F11_8C00u32 | (b32(q) << 30) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_sxtl_b(mut a: Asm, q: bool, vd: u32, vn: u32) {
+    a.emit(0x0F08_A400u32 | (b32(q) << 30) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_sxtl_s(mut a: Asm, q: bool, vd: u32, vn: u32) {
+    a.emit(0x0F20_A400u32 | (b32(q) << 30) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_uxtl_b(mut a: Asm, q: bool, vd: u32, vn: u32) {
+    a.emit(0x2F08_A400u32 | (b32(q) << 30) | (vn << 5) | vd)
+}
+
+// --- scalar / packed FP ---
+
+@overflow(wrap)
+pub fn Asm.s_farith(mut a: Asm, is_f64: bool, op: u8, vd: u32, vn: u32, vm: u32) {
+    let opc = match op {
+        0u8 => 0x1E20_2800u32 // fadd
+        1u8 => 0x1E20_3800u32 // fsub
+        2u8 => 0x1E20_0800u32 // fmul
+        _ => 0x1E20_1800u32   // fdiv
+    }
+    a.emit(opc | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.s_fsqrt(mut a: Asm, is_f64: bool, vd: u32, vn: u32) {
+    a.emit(0x1E21_C000u32 | (b32(is_f64) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.s_fcsel(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32, cond: u32) {
+    a.emit(0x1E20_0C00u32 | (b32(is_f64) << 22) | (vm << 16) | (cond << 12) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_farith(mut a: Asm, is_f64: bool, op: u8, vd: u32, vn: u32, vm: u32) {
+    let opc = match op {
+        0u8 => 0x4E20_D400u32 // fadd
+        1u8 => 0x4EA0_D400u32 // fsub
+        2u8 => 0x6E20_DC00u32 // fmul
+        _ => 0x6E20_FC00u32   // fdiv
+    }
+    a.emit(opc | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_fcmeq(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x4E20_E400u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_fcmge(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x6E20_E400u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_fcmgt(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x6EA0_E400u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_faddp(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x6E20_D400u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_fsqrt(mut a: Asm, is_f64: bool, vd: u32, vn: u32) {
+    a.emit(0x6EA1_F800u32 | (b32(is_f64) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_not(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x6E20_5800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.s_frint(mut a: Asm, is_f64: bool, x86_rmode: u8, vd: u32, vn: u32) {
+    let arm_rmode: u32 = if (x86_rmode & 4u8) != 0u8 {
+        7u32 // current FPCR.RMode (frinti)
+    } else {
+        match x86_rmode & 3u8 {
+            0u8 => 0u32 // ties-even (frintn)
+            1u8 => 2u32 // floor (frintm)
+            2u8 => 1u32 // ceil (frintp)
+            _ => 3u32   // trunc (frintz)
+        }
+    }
+    a.emit(0x1E24_4000u32 | (b32(is_f64) << 22) | (arm_rmode << 15) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_frint(mut a: Asm, is_f64: bool, x86_rmode: u8, vd: u32, vn: u32) {
+    let opc: u32 = if (x86_rmode & 4u8) != 0u8 {
+        0x6EA1_9800u32 // current FPCR.RMode (frinti)
+    } else {
+        match x86_rmode & 3u8 {
+            0u8 => 0x4E21_8800u32 // frintn
+            1u8 => 0x4E21_9800u32 // frintm (floor)
+            2u8 => 0x4EA1_8800u32 // frintp (ceil)
+            _ => 0x4EA1_9800u32   // frintz (trunc)
+        }
+    }
+    a.emit(opc | (b32(is_f64) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_uabdl_b(mut a: Asm, q: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x2E20_7000u32 | (b32(q) << 30) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_uaddlv_h(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x6E70_3800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_pmull_1q(mut a: Asm, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x0EE0_E000u32 | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_uminv_s(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x6EB1_A800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_scvtf_4s(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x4E21_D800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_frintn_4s(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x4E21_8800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_fcvtzs_4s(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x4EA1_B800u32 | (vn << 5) | vd)
+}
+
+/// Vector `frint32{z,x}` (`.4s` when `!is_f64`, `.2d` when `is_f64`; `FEAT_FRINTTS`).
+@overflow(wrap)
+pub fn Asm.v_frint32_ts(mut a: Asm, is_f64: bool, is_x: bool, vd: u32, vn: u32) {
+    a.emit(0x4E21_E800u32 | (b32(is_x) << 29) | (b32(is_f64) << 22) | (vn << 5) | vd)
+}
+
+/// Emit a variable shift (`VS_PSRLW..=VS_PSLLQ`) on `v0` by the 64-bit count in `v1.d[0]`
+/// without touching host NZCV.
+pub fn Asm.flush_flags_and_shift_vec(mut a: Asm, size: u32, ebits: u64, left: bool, arith: bool) {
+    a.fmov_fg(true, T0, 1u32) // T0 = count (u64)
+    if arith {
+        let sh = std.u64.trailing_zeros(ebits).to_u32()
+        a.lsr_i(true, T1, T0, sh)
+        let in_range = a.cbz(true, T1)
+        a.movz(true, T0, (ebits - 1u64).to_u32(), 0u32)
+        a.bind(in_range)
+        a.addsub_rr(false, true, false, T0, ZR, T0, 0u32)
+        a.v_dup(size, 2u32, T0)
+        a.neon_3same(false, size, 8u32, 0u32, 0u32, 2u32) // sshl
+    } else {
+        let sh = std.u64.trailing_zeros(ebits).to_u32()
+        a.lsr_i(true, T1, T0, sh)
+        let out_of_range = a.cbnz(true, T1)
+        if !left {
+            a.addsub_rr(false, true, false, T0, ZR, T0, 0u32)
+        }
+        a.v_dup(size, 2u32, T0)
+        a.neon_3same(true, size, 8u32, 0u32, 0u32, 2u32) // ushl
+        let done = a.b()
+        a.bind(out_of_range)
+        a.v_zero(0u32)
+        a.bind(done)
+    }
+}

@@ -1,0 +1,86 @@
+namespace a64_encode
+
+// Scalar/vector load, store, literal-pool, and lane-insert encodings ported from
+// `crates/x86-runtime/src/emu/jit/xmm.rs`.
+
+/// `ldr s/d/q t, [n, #off]` (vector, unsigned offset; `bits` 32/64/128).
+@overflow(wrap)
+pub fn Asm.ldr_v(mut a: Asm, bits: u32, t: u32, n: u32, off: u32) {
+    match bits {
+        32u32 => {
+            assert off % 4u32 == 0u32 && off / 4u32 < 4096u32
+            a.emit(0xBD40_0000u32 | ((off / 4u32) << 10) | (n << 5) | t)
+        }
+        64u32 => {
+            assert off % 8u32 == 0u32 && off / 8u32 < 4096u32
+            a.emit(0xFD40_0000u32 | ((off / 8u32) << 10) | (n << 5) | t)
+        }
+        _ => a.ldr(128u32, t, n, off)
+    }
+}
+
+/// `str s/d/q t, [n, #off]` (vector, unsigned offset; `bits` 32/64/128).
+@overflow(wrap)
+pub fn Asm.str_v(mut a: Asm, bits: u32, t: u32, n: u32, off: u32) {
+    match bits {
+        32u32 => {
+            assert off % 4u32 == 0u32 && off / 4u32 < 4096u32
+            a.emit(0xBD00_0000u32 | ((off / 4u32) << 10) | (n << 5) | t)
+        }
+        64u32 => {
+            assert off % 8u32 == 0u32 && off / 8u32 < 4096u32
+            a.emit(0xFD00_0000u32 | ((off / 8u32) << 10) | (n << 5) | t)
+        }
+        _ => a.str(128u32, t, n, off)
+    }
+}
+
+/// `ldur/stur s/d t, [n, #off]` (unscaled signed 9-bit offset, 32/64-bit scalar FP).
+@overflow(wrap)
+pub fn Asm.ldur_stur_v(mut a: Asm, ld: bool, bits: u32, t: u32, n: u32, off: i32) {
+    assert off >= -256i32 && off <= 255i32
+    let base = match (ld, bits) {
+        (true, 32u32) => 0xBC40_0000u32
+        (false, 32u32) => 0xBC00_0000u32
+        (true, _) => 0xFC40_0000u32
+        (false, _) => 0xFC00_0000u32
+    }
+    a.emit(base | ((off.to_u32() & 0x1FFu32) << 12) | (n << 5) | t)
+}
+
+/// `ldr qt, <literal>` placeholder (128-bit PC-relative literal load).
+pub fn Asm.ldr_q_lit(mut a: Asm, t: u32) -> u64 {
+    a.emit(0x9C00_0000u32 | t)
+    last_word_pos(a)
+}
+
+/// `fmov sd, sn` / `fmov dd, dn` (scalar register move: upper bits of `vd` cleared).
+@overflow(wrap)
+pub fn Asm.fmov_s(mut a: Asm, is_f64: bool, vd: u32, vn: u32) {
+    a.emit(0x1E20_4000u32 | (b32(is_f64) << 22) | (vn << 5) | vd)
+}
+
+/// `ins vd.<T>[di], vn.<T>[si]` (`lg` = log2 of the element bytes).
+@overflow(wrap)
+pub fn Asm.v_ins_lane(mut a: Asm, lg: u32, vd: u32, di: u32, vn: u32, si: u32) {
+    let imm5 = (di << (lg + 1u32)) | (1u32 << lg)
+    let imm4 = si << lg
+    a.emit(0x6E00_0400u32 | (imm5 << 16) | (imm4 << 11) | (vn << 5) | vd)
+}
+
+/// `ldr xt, <literal>` placeholder; set the offset with `Asm.patch_ldr_lit`.
+pub fn Asm.ldr_lit(mut a: Asm, t: u32) -> u64 {
+    a.emit(0x5800_0000u32 | t)
+    last_word_pos(a)
+}
+
+/// Point the `ldr` literal at word `at` to word `target` of this buffer.
+@overflow(wrap)
+pub fn Asm.patch_ldr_lit(mut a: Asm, at: u64, target: u64) {
+    if at >= a.pos() || at >= a.cap() || a.overflow() {
+        return
+    }
+    let off = wrapping_diff_i64(target, at).to_u32()
+    let ins = a.read(at) & 0xFF00_001Fu32
+    write_word(mut a, at, ins | ((off & 0x7_FFFFu32) << 5))
+}

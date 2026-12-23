@@ -1,0 +1,459 @@
+namespace a64_encode
+
+// Replays the 17 translator/stub sequences and the 2 direct `Asm` cases (`addsub_rx`,
+// `ldst_q_reg`) from `crates/x86-runtime/src/emu/jit/tests/opcode_encodings/direct_cases.rs`.
+// Because the x86 translator and stub writer live outside `a64_encode`, those 17 sequences
+// invoke the exact same `Asm` encoder methods directly (including `sf` + `emit` for `mvn`,
+// and `emit` for `adrp x16, #0` / `nop`, matching Rust's translator/stub direct emissions).
+
+priv const ADRP_X16_WORD: u32 = 0x9000_0010u32
+priv const OFF_ATOMIC_LOCKS_REF: u32 = 712u32
+priv const OFF_TSC_MODE_REF: u32 = 808u32
+priv const RDTSC_SLOW_ADDR: u64 = 0x0C00u64
+priv const RDTSCP_SLOW_ADDR: u64 = 0x0B00u64
+
+@overflow(wrap)
+priv fn emit_mvn(mut a: Asm, x: bool, d: u32, m: u32) {
+    a.emit(sf(x) | 0x2A20_03E0u32 | (m << 16) | (ZR << 5) | d)
+}
+
+priv fn register_direct_cases(mut cases: Cases) needs { std.test.Asserts } {
+    register_translated_sequences(mut cases)
+    register_stub_sequences(mut cases)
+}
+
+priv fn register_translated_sequences(mut cases: Cases) needs { std.test.Asserts } {
+    // 538: not_bl
+    let a0 = begin_case(2u64)
+    emit_mvn(mut a0, false, 0u32, 22u32)
+    a0.bfxil0(22u32, 0u32, 8u32)
+    end_case(mut cases, "not_bl", a0, [
+        exp("mvn_orn_log_shift", "mvn w0, w22"),
+        exp("bfxil_bfm", "bfxil x22, x0, #0, #8"),
+    ])
+
+    // 539: not_bx
+    let a1 = begin_case(2u64)
+    emit_mvn(mut a1, false, 0u32, 22u32)
+    a1.bfxil0(22u32, 0u32, 16u32)
+    end_case(mut cases, "not_bx", a1, [
+        exp("mvn_orn_log_shift", "mvn w0, w22"),
+        exp("bfxil_bfm", "bfxil x22, x0, #0, #16"),
+    ])
+
+    // 540: not_ebx
+    let a2 = begin_case(1u64)
+    emit_mvn(mut a2, false, 22u32, 22u32)
+    end_one(mut cases, "not_ebx", "mvn_orn_log_shift", "mvn w22, w22", a2)
+
+    // 541: not_rbx
+    let a3 = begin_case(1u64)
+    emit_mvn(mut a3, true, 22u32, 22u32)
+    end_one(mut cases, "not_rbx", "mvn_orn_log_shift", "mvn x22, x22", a3)
+
+    // 542: not_bh
+    let a4 = begin_case(3u64)
+    a4.ubfx(0u32, 22u32, 8u32, 8u32)
+    emit_mvn(mut a4, false, 0u32, 0u32)
+    a4.bfm(true, 22u32, 0u32, 56u32, 7u32)
+    end_case(mut cases, "not_bh", a4, [
+        exp("ubfx_ubfm", "ubfx x0, x22, #8, #8"),
+        exp("mvn_orn_log_shift", "mvn w0, w0"),
+        exp("bfi_bfm", "bfi x22, x0, #8, #8"),
+    ])
+
+    // 543: lock_not_byte_rsp
+    let a5 = begin_case(4u64)
+    a5.mov_rr(true, 16u32, 23u32)
+    a5.movn(false, 2u32, 0u32, 0u32)
+    a5.ldeoral(8u32, 2u32, 0u32, 16u32)
+    a5.dmb_ish()
+    end_case(mut cases, "lock_not_byte_rsp", a5, [
+        exp("mov_orr_log_shift", "mov x16, x23"),
+        exp("movn", "movn w2, #0"),
+        exp("ldeorb", "ldeoralb w2, w0, [x16]"),
+        exp("dmb", "dmb ish"),
+    ])
+
+    let mask15 = must_logic_imm(15u64, false)
+
+    // 544: lock_not_qword_rsp
+    let a6 = begin_case(23u64)
+    a6.mov_rr(true, 16u32, 23u32)
+    a6.logic_ri(false, 0u32, 17u32, 16u32, mask15)
+    a6.addsub_ri(false, false, false, 17u32, 17u32, 7u32, false)
+    a6.lsr_i(false, 17u32, 17u32, 4u32)
+    let split6 = a6.cbnz(false, 17u32)
+    a6.movn(true, 2u32, 0u32, 0u32)
+    a6.ldeoral(64u32, 2u32, 0u32, 16u32)
+    let main_end6 = a6.pos()
+    a6.dmb_ish()
+    a6.bind(split6)
+    a6.ubfx(5u32, 16u32, 4u32, 6u32)
+    a6.ldr(64u32, 17u32, 15u32, OFF_ATOMIC_LOCKS_REF)
+    a6.addsub_rr(true, false, false, 17u32, 17u32, 5u32, 7u32)
+    a6.movz(false, 6u32, 1u32, 0u32)
+    let acq6 = a6.pos()
+    a6.swpal(32u32, 6u32, 5u32, 17u32)
+    let got6 = a6.cbz(false, 5u32)
+    let spin6 = a6.pos()
+    a6.yield_hint()
+    a6.ldr(32u32, 5u32, 17u32, 0u32)
+    let retry_spin6 = a6.cbnz(false, 5u32)
+    a6.patch(retry_spin6, spin6)
+    let retry_acq6 = a6.b()
+    a6.patch(retry_acq6, acq6)
+    a6.bind(got6)
+    a6.ldr(64u32, 0u32, 16u32, 0u32)
+    emit_mvn(mut a6, true, 2u32, 0u32)
+    a6.str(64u32, 2u32, 16u32, 0u32)
+    a6.stlr(32u32, ZR, 17u32)
+    let back6 = a6.b()
+    a6.patch(back6, main_end6)
+    end_case(mut cases, "lock_not_qword_rsp", a6, [
+        exp("mov_orr_log_shift", "mov x16, x23"),
+        exp("and_log_imm", "and w17, w16, #15"),
+        exp("add_addsub_imm", "add w17, w17, #7"),
+        exp("lsr_ubfm", "lsr w17, w17, #4"),
+        exp("cbnz", "cbnz w17, #16"),
+        exp("movn", "movn x2, #0"),
+        exp("ldeor", "ldeoral x2, x0, [x16]"),
+        exp("dmb", "dmb ish"),
+        exp("ubfx_ubfm", "ubfx x5, x16, #4, #6"),
+        exp("ldr_imm_gen", "ldr x17, [x15, #712]"),
+        exp("add_addsub_shift", "add x17, x17, x5, lsl #7"),
+        exp("movz", "movz w6, #1"),
+        exp("swp", "swpal w6, w5, [x17]"),
+        exp("cbz", "cbz w5, #20"),
+        exp("yield", "yield"),
+        exp("ldr_imm_gen", "ldr w5, [x17]"),
+        exp("cbnz", "cbnz w5, #-8"),
+        exp("b_uncond", "b #-20"),
+        exp("ldr_imm_gen", "ldr x0, [x16]"),
+        exp("mvn_orn_log_shift", "mvn x2, x0"),
+        exp("str_imm_gen", "str x2, [x16]"),
+        exp("stlr", "stlr wzr, [x17]"),
+        exp("b_uncond", "b #-60"),
+    ])
+
+    // 545: lock_and_dword_rsp
+    let a7 = begin_case(24u64)
+    a7.mov_rr(true, 16u32, 23u32)
+    a7.mov_rr(true, 1u32, 19u32)
+    a7.logic_ri(false, 0u32, 17u32, 16u32, mask15)
+    a7.addsub_ri(false, false, false, 17u32, 17u32, 3u32, false)
+    a7.lsr_i(false, 17u32, 17u32, 4u32)
+    let split7 = a7.cbnz(false, 17u32)
+    emit_mvn(mut a7, false, 2u32, 1u32)
+    a7.ldclral(32u32, 2u32, 0u32, 16u32)
+    let main_end7 = a7.pos()
+    a7.dmb_ish()
+    a7.bind(split7)
+    a7.ubfx(5u32, 16u32, 4u32, 6u32)
+    a7.ldr(64u32, 17u32, 15u32, OFF_ATOMIC_LOCKS_REF)
+    a7.addsub_rr(true, false, false, 17u32, 17u32, 5u32, 7u32)
+    a7.movz(false, 6u32, 1u32, 0u32)
+    let acq7 = a7.pos()
+    a7.swpal(32u32, 6u32, 5u32, 17u32)
+    let got7 = a7.cbz(false, 5u32)
+    let spin7 = a7.pos()
+    a7.yield_hint()
+    a7.ldr(32u32, 5u32, 17u32, 0u32)
+    let retry_spin7 = a7.cbnz(false, 5u32)
+    a7.patch(retry_spin7, spin7)
+    let retry_acq7 = a7.b()
+    a7.patch(retry_acq7, acq7)
+    a7.bind(got7)
+    a7.ldr(32u32, 0u32, 16u32, 0u32)
+    a7.logic_rr(false, 0u32, 2u32, 0u32, 1u32, 0u32, 0u32)
+    a7.str(32u32, 2u32, 16u32, 0u32)
+    a7.stlr(32u32, ZR, 17u32)
+    let back7 = a7.b()
+    a7.patch(back7, main_end7)
+    end_case(mut cases, "lock_and_dword_rsp", a7, [
+        exp("mov_orr_log_shift", "mov x16, x23"),
+        exp("mov_orr_log_shift", "mov x1, x19"),
+        exp("and_log_imm", "and w17, w16, #15"),
+        exp("add_addsub_imm", "add w17, w17, #3"),
+        exp("lsr_ubfm", "lsr w17, w17, #4"),
+        exp("cbnz", "cbnz w17, #16"),
+        exp("mvn_orn_log_shift", "mvn w2, w1"),
+        exp("ldclr", "ldclral w2, w0, [x16]"),
+        exp("dmb", "dmb ish"),
+        exp("ubfx_ubfm", "ubfx x5, x16, #4, #6"),
+        exp("ldr_imm_gen", "ldr x17, [x15, #712]"),
+        exp("add_addsub_shift", "add x17, x17, x5, lsl #7"),
+        exp("movz", "movz w6, #1"),
+        exp("swp", "swpal w6, w5, [x17]"),
+        exp("cbz", "cbz w5, #20"),
+        exp("yield", "yield"),
+        exp("ldr_imm_gen", "ldr w5, [x17]"),
+        exp("cbnz", "cbnz w5, #-8"),
+        exp("b_uncond", "b #-20"),
+        exp("ldr_imm_gen", "ldr w0, [x16]"),
+        exp("and_log_shift", "and w2, w0, w1"),
+        exp("str_imm_gen", "str w2, [x16]"),
+        exp("stlr", "stlr wzr, [x17]"),
+        exp("b_uncond", "b #-60"),
+    ])
+
+    // 546: compact_lock_and_dword_rsp
+    let a8 = begin_case(22u64)
+    a8.mov_rr(true, 16u32, 23u32)
+    a8.logic_ri(false, 0u32, 17u32, 16u32, mask15)
+    a8.addsub_ri(false, true, true, ZR, 17u32, 12u32, false)
+    let split8 = a8.bcond(HI)
+    emit_mvn(mut a8, false, 2u32, 19u32)
+    a8.ldclral(32u32, 2u32, 0u32, 16u32)
+    let main_end8 = a8.pos()
+    a8.bind(split8)
+    a8.ubfx(5u32, 16u32, 4u32, 6u32)
+    a8.ldr(64u32, 17u32, 15u32, OFF_ATOMIC_LOCKS_REF)
+    a8.addsub_rr(true, false, false, 17u32, 17u32, 5u32, 7u32)
+    a8.movz(false, 6u32, 1u32, 0u32)
+    let acq8 = a8.pos()
+    a8.swpal(32u32, 6u32, 5u32, 17u32)
+    let got8 = a8.cbz(false, 5u32)
+    let spin8 = a8.pos()
+    a8.yield_hint()
+    a8.ldr(32u32, 5u32, 17u32, 0u32)
+    let retry_spin8 = a8.cbnz(false, 5u32)
+    a8.patch(retry_spin8, spin8)
+    let retry_acq8 = a8.b()
+    a8.patch(retry_acq8, acq8)
+    a8.bind(got8)
+    a8.ldr(32u32, 0u32, 16u32, 0u32)
+    a8.logic_rr(false, 0u32, 2u32, 0u32, 19u32, 0u32, 0u32)
+    a8.str(32u32, 2u32, 16u32, 0u32)
+    a8.stlr(32u32, ZR, 17u32)
+    a8.dmb_ish()
+    let back8 = a8.b()
+    a8.patch(back8, main_end8)
+    end_case(mut cases, "compact_lock_and_dword_rsp", a8, [
+        exp("mov_orr_log_shift", "mov x16, x23"),
+        exp("and_log_imm", "and w17, w16, #15"),
+        exp("cmp_subs_addsub_imm", "cmp w17, #12"),
+        exp("b_cond", "b.hi #12"),
+        exp("mvn_orn_log_shift", "mvn w2, w19"),
+        exp("ldclr", "ldclral w2, w0, [x16]"),
+        exp("ubfx_ubfm", "ubfx x5, x16, #4, #6"),
+        exp("ldr_imm_gen", "ldr x17, [x15, #712]"),
+        exp("add_addsub_shift", "add x17, x17, x5, lsl #7"),
+        exp("movz", "movz w6, #1"),
+        exp("swp", "swpal w6, w5, [x17]"),
+        exp("cbz", "cbz w5, #20"),
+        exp("yield", "yield"),
+        exp("ldr_imm_gen", "ldr w5, [x17]"),
+        exp("cbnz", "cbnz w5, #-8"),
+        exp("b_uncond", "b #-20"),
+        exp("ldr_imm_gen", "ldr w0, [x16]"),
+        exp("and_log_shift", "and w2, w0, w19"),
+        exp("str_imm_gen", "str w2, [x16]"),
+        exp("stlr", "stlr wzr, [x17]"),
+        exp("dmb", "dmb ish"),
+        exp("b_uncond", "b #-60"),
+    ])
+
+    // 547: rdtsc
+    let a9 = begin_case(17u64)
+    a9.ldr(8u32, 1u32, 15u32, OFF_TSC_MODE_REF)
+    let raw9 = a9.tbz(1u32, 1u32)
+    let scaled9 = a9.b()
+    a9.bind(raw9)
+    a9.mrs_cntvct(0u32)
+    let write9 = a9.pos()
+    a9.mov_rr(false, 19u32, 0u32)
+    a9.lsr_i(true, 21u32, 0u32, 32u32)
+    a9.bind(scaled9)
+    let slow9 = a9.tbz(1u32, 2u32)
+    a9.mrs_cntvct(0u32)
+    a9.mov_imm(true, 2u32, 0xAAAA_AAAA_AAAA_AAAAu64)
+    a9.addsub_ri(true, false, false, 2u32, 2u32, 1u32, false)
+    a9.umulh(1u32, 0u32, 2u32)
+    a9.addsub_rr(true, false, false, 2u32, 0u32, 0u32, 2u32)
+    a9.addsub_rr(true, false, false, 0u32, 0u32, 2u32, 3u32)
+    a9.addsub_rr(true, false, false, 0u32, 0u32, 1u32, 0u32)
+    let done9a = a9.b()
+    a9.patch(done9a, write9)
+    a9.bind(slow9)
+    a9.bl_to(RDTSC_SLOW_ADDR)
+    let done9b = a9.b()
+    a9.patch(done9b, write9)
+    end_case(mut cases, "rdtsc", a9, [
+        exp("ldrb_imm", "ldrb w1, [x15, #808]"),
+        exp("tbz", "tbz w1, #1, #8"),
+        exp("b_uncond", "b #16"),
+        exp("mrs", "mrs x0, cntvct_el0"),
+        exp("mov_orr_log_shift", "mov w19, w0"),
+        exp("lsr_ubfm", "lsr x21, x0, #32"),
+        exp("tbz", "tbz w1, #2, #36"),
+        exp("mrs", "mrs x0, cntvct_el0"),
+        exp("mov_orr_log_imm", "mov x2, #0xaaaaaaaaaaaaaaaa"),
+        exp("add_addsub_imm", "add x2, x2, #1"),
+        exp("umulh", "umulh x1, x0, x2"),
+        exp("add_addsub_shift", "add x2, x0, x0, lsl #2"),
+        exp("add_addsub_shift", "add x0, x0, x2, lsl #3"),
+        exp("add_addsub_shift", "add x0, x0, x1"),
+        exp("b_uncond", "b #-40"),
+        exp("bl", "bl #-1084"),
+        exp("b_uncond", "b #-48"),
+    ])
+
+    // 548: rdtscp
+    let a10 = begin_case(9u64)
+    a10.ldr(8u32, 1u32, 15u32, OFF_TSC_MODE_REF)
+    a10.dsb_ishld()
+    let slow10 = a10.cbnz(false, 1u32)
+    a10.mrs_cntvctss(0u32)
+    let write10 = a10.pos()
+    a10.mov_rr(false, 19u32, 0u32)
+    a10.lsr_i(true, 21u32, 0u32, 32u32)
+    a10.movz(true, 20u32, 0u32, 0u32)
+    a10.bind(slow10)
+    a10.bl_to(RDTSCP_SLOW_ADDR)
+    let done10 = a10.b()
+    a10.patch(done10, write10)
+    end_case(mut cases, "rdtscp", a10, [
+        exp("ldrb_imm", "ldrb w1, [x15, #808]"),
+        exp("dsb", "dsb ishld"),
+        exp("cbnz", "cbnz w1, #20"),
+        exp("mrs", "mrs x0, S3_3_C14_C0_6"),
+        exp("mov_orr_log_shift", "mov w19, w0"),
+        exp("lsr_ubfm", "lsr x21, x0, #32"),
+        exp("movz", "movz x20, #0"),
+        exp("bl", "bl #-1308"),
+        exp("b_uncond", "b #-16"),
+    ])
+}
+
+priv fn register_stub_sequences(mut cases: Cases) needs { std.test.Asserts } {
+    // 549: stub_enter_frame
+    let e0 = begin_case(2u64)
+    e0.stp_pre(29u32, 30u32, SP, -96i32)
+    e0.addsub_ri(true, false, false, 29u32, SP, 0u32, false)
+    end_case(mut cases, "stub_enter_frame", e0, [
+        exp("stp_gen", "stp x29, x30, [sp, #-96]!"),
+        exp("mov_add_addsub_imm", "mov x29, sp"),
+    ])
+
+    // 550: stub_exit_frame
+    let e1 = begin_case(2u64)
+    e1.ldp_post(29u32, 30u32, SP, 96i32)
+    e1.ret()
+    end_case(mut cases, "stub_exit_frame", e1, [
+        exp("ldp_gen", "ldp x29, x30, [sp], #96"),
+        exp("ret", "ret"),
+    ])
+
+    // 551: timestamp_stubs
+    let ts = begin_case(29u64)
+    let no_ecv = ts.tbz(1u32, 3u32)
+    ts.mrs_cntvctss(0u32)
+    let got_cnt = ts.b()
+    ts.bind(no_ecv)
+    ts.isb()
+    let raw = ts.tbz(1u32, 1u32)
+    let frozen = ts.tbnz(1u32, 0u32)
+    ts.mrs_cntvct(0u32)
+    ts.bind(got_cnt)
+    let general = ts.tbz(1u32, 2u32)
+    ts.mov_imm(true, 2u32, 0xAAAA_AAAA_AAAA_AAAAu64)
+    ts.addsub_ri(true, false, false, 2u32, 2u32, 1u32, false)
+    ts.umulh(1u32, 0u32, 2u32)
+    ts.addsub_rr(true, false, false, 2u32, 0u32, 0u32, 2u32)
+    ts.addsub_rr(true, false, false, 0u32, 0u32, 2u32, 3u32)
+    ts.addsub_rr(true, false, false, 0u32, 0u32, 1u32, 0u32)
+    ts.ret()
+    ts.bind(general)
+    ts.mrs_cntfrq(1u32)
+    ts.mov_imm(true, 2u32, 1_000_000_000u64)
+    ts.udiv(true, 3u32, 0u32, 1u32)
+    ts.msub(true, 0u32, 3u32, 1u32, 0u32)
+    ts.mul(true, 0u32, 0u32, 2u32)
+    ts.mul(true, 3u32, 3u32, 2u32)
+    ts.udiv(true, 0u32, 0u32, 1u32)
+    ts.addsub_rr(true, false, false, 0u32, 3u32, 0u32, 0u32)
+    ts.ret()
+    ts.bind(frozen)
+    ts.movz(true, 0u32, 0x1000u32, 0u32)
+    ts.ret()
+    ts.bind(raw)
+    ts.mrs_cntvct(0u32)
+    ts.ret()
+    end_case(mut cases, "timestamp_stubs", ts, [
+        exp("tbz", "tbz w1, #3, #12"),
+        exp("mrs", "mrs x0, S3_3_C14_C0_6"),
+        exp("b_uncond", "b #20"),
+        exp("isb", "isb"),
+        exp("tbz", "tbz w1, #1, #92"),
+        exp("tbnz", "tbnz w1, #0, #80"),
+        exp("mrs", "mrs x0, cntvct_el0"),
+        exp("tbz", "tbz w1, #2, #32"),
+        exp("mov_orr_log_imm", "mov x2, #0xaaaaaaaaaaaaaaaa"),
+        exp("add_addsub_imm", "add x2, x2, #1"),
+        exp("umulh", "umulh x1, x0, x2"),
+        exp("add_addsub_shift", "add x2, x0, x0, lsl #2"),
+        exp("add_addsub_shift", "add x0, x0, x2, lsl #3"),
+        exp("add_addsub_shift", "add x0, x0, x1"),
+        exp("ret", "ret"),
+        exp("mrs", "mrs x1, cntfrq_el0"),
+        exp("movz", "movz x2, #0xca00"),
+        exp("movk", "movk x2, #0x3b9a, lsl #16"),
+        exp("udiv", "udiv x3, x0, x1"),
+        exp("msub", "msub x0, x3, x1, x0"),
+        exp("mul_madd", "mul x0, x0, x2"),
+        exp("mul_madd", "mul x3, x3, x2"),
+        exp("udiv", "udiv x0, x0, x1"),
+        exp("add_addsub_shift", "add x0, x3, x0"),
+        exp("ret", "ret"),
+        exp("movz", "movz x0, #0x1000"),
+        exp("ret", "ret"),
+        exp("mrs", "mrs x0, cntvct_el0"),
+        exp("ret", "ret"),
+    ])
+
+    // 552: static_host_call_relocation
+    let r0 = begin_case(1u64)
+    let _ = r0.bl()
+    end_one(mut cases, "static_host_call_relocation", "bl", "bl #0", r0)
+
+    // 553: static_host_call_to_veneer
+    let r1 = begin_case(1u64)
+    r1.bl_to(r1.addr_of(10u64))
+    end_one(mut cases, "static_host_call_to_veneer", "bl", "bl #40", r1)
+
+    // 554: static_host_call_veneer
+    let v0 = begin_case(4u64)
+    v0.emit(ADRP_X16_WORD)
+    v0.ldr(64u32, 16u32, 16u32, 0u32)
+    v0.br(16u32)
+    v0.emit(NOP_WORD)
+    end_case(mut cases, "static_host_call_veneer", v0, [
+        exp("adrp", "adrp x16, #0"),
+        exp("ldr_imm_gen", "ldr x16, [x16]"),
+        exp("br", "br x16"),
+        exp("nop", "nop"),
+    ])
+
+    // 555: addsub_rx
+    let rx = begin_case(4u64)
+    rx.addsub_rx(false, true, true, 31u32, 3u32, 24u32, 0u32, 0u32)
+    rx.addsub_rx(false, true, true, 31u32, 3u32, 24u32, 1u32, 0u32)
+    rx.addsub_rx(false, false, false, 4u32, 5u32, 6u32, 1u32, 2u32)
+    rx.addsub_rx(true, true, true, 7u32, 8u32, 9u32, 6u32, 3u32)
+    end_case(mut cases, "addsub_rx", rx, [
+        exp("cmp_subs_addsub_ext", "cmp w3, w24, uxtb"),
+        exp("cmp_subs_addsub_ext", "cmp w3, w24, uxth"),
+        exp("add_addsub_ext", "add w4, w5, w6, uxth #2"),
+        exp("subs_addsub_ext", "subs x7, x8, w9, sxtw #3"),
+    ])
+
+    // 556: ldst_q_reg
+    let lq = begin_case(2u64)
+    lq.ldst_q_reg(true, 5u32, 20u32, 21u32)
+    lq.ldst_q_reg(false, 19u32, 21u32, 9u32)
+    end_case(mut cases, "ldst_q_reg", lq, [
+        exp("ldr_reg_fpsimd", "ldr q5, [x20, x21]"),
+        exp("str_reg_fpsimd", "str q19, [x21, x9]"),
+    ])
+}

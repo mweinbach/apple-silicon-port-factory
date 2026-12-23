@@ -1,0 +1,157 @@
+namespace a64_encode
+
+// Additional unit tests covering `Asm` methods and edge cases outside the 563-case
+// `db/a64_emitter_matches.tsv` corpus (reference encodings independently assembled with clang).
+
+priv fn assert_words_eq(label: str, got: [u32], want: [u32]) needs { std.test.Asserts } {
+    std.test.assert_eq("$label: word count", got.len(), want.len())
+    for i in 0u64..want.len() {
+        std.test.assert_eq("$label[$i]", got[i], want[i])
+    }
+}
+
+test "extra asm methods match clang reference encodings and catalog" {
+    let a = Asm.new(0x1000u64, 64u64)
+    a.extr(false, 3, 5, 7, 11)
+    a.extr(true, 4, 6, 8, 37)
+    a.s_frint_ts(false, false, false, 3, 5)
+    a.s_frint_ts(false, false, true, 4, 6)
+    a.s_frint_ts(false, true, false, 7, 9)
+    a.s_frint_ts(false, true, true, 10, 12)
+    a.s_frint_ts(true, false, false, 3, 5)
+    a.s_frint_ts(true, false, true, 4, 6)
+    a.s_frint_ts(true, true, false, 7, 9)
+    a.s_frint_ts(true, true, true, 10, 12)
+    a.fcvtzs_s(false, 3, 19)
+    a.fcvtzs_s(true, 4, 21)
+    a.s_fmsub(false, 3, 11, 19, 27)
+    a.s_fmsub(true, 4, 12, 20, 28)
+    a.s_fnmadd(false, 3, 11, 19, 27)
+    a.s_fnmadd(true, 4, 12, 20, 28)
+    a.s_fnmsub(false, 3, 11, 19, 27)
+    a.s_fnmsub(true, 4, 12, 20, 28)
+    a.v_fmls(false, 5, 13, 23)
+    a.v_fmls(true, 6, 14, 24)
+    a.v_movi_16b(7, 0xA5u8)
+    a.v_frint32_ts(false, false, 5, 19)
+    a.v_frint32_ts(false, true, 6, 20)
+    a.v_frint32_ts(true, false, 7, 21)
+    a.v_frint32_ts(true, true, 8, 22)
+    a.add_imm(true, 3, 5, 0x12_345i64)
+    a.add_imm(true, 4, 6, -0x12_345i64)
+    a.add_imm(true, 7, 8, std.i64.MIN)
+    a.call_with_host_fpcr(64u32, 816u32)
+
+    assert !a.overflow()
+    let expected: [u32; 42] = [
+        0x1387_2CA3u32, // extr w3, w5, w7, #11
+        0x93C8_94C4u32, // extr x4, x6, x8, #37
+        0x1E28_40A3u32, // frint32z s3, s5
+        0x1E28_C0C4u32, // frint32x s4, s6
+        0x1E29_4127u32, // frint64z s7, s9
+        0x1E29_C18Au32, // frint64x s10, s12
+        0x1E68_40A3u32, // frint32z d3, d5
+        0x1E68_C0C4u32, // frint32x d4, d6
+        0x1E69_4127u32, // frint64z d7, d9
+        0x1E69_C18Au32, // frint64x d10, d12
+        0x1E38_0263u32, // fcvtzs w3, s19
+        0x9E38_02A4u32, // fcvtzs x4, s21
+        0x1F13_ED63u32, // fmsub s3, s11, s19, s27
+        0x1F54_F184u32, // fmsub d4, d12, d20, d28
+        0x1F33_6D63u32, // fnmadd s3, s11, s19, s27
+        0x1F74_7184u32, // fnmadd d4, d12, d20, d28
+        0x1F33_ED63u32, // fnmsub s3, s11, s19, s27
+        0x1F74_F184u32, // fnmsub d4, d12, d20, d28
+        0x4EB7_CDA5u32, // fmls v5.4s, v13.4s, v23.4s
+        0x4EF8_CDC6u32, // fmls v6.2d, v14.2d, v24.2d
+        0x4F05_E4A7u32, // movi v7.16b, #0xa5
+        0x4E21_EA65u32, // frint32z v5.4s, v19.4s
+        0x6E21_EA86u32, // frint32x v6.4s, v20.4s
+        0x4E61_EAA7u32, // frint32z v7.2d, v21.2d
+        0x6E61_EAC8u32, // frint32x v8.2d, v22.2d
+        0x9140_48A3u32, // add x3, x5, #0x12, lsl #12
+        0x910D_1463u32, // add x3, x3, #0x345
+        0xD140_48C4u32, // sub x4, x6, #0x12, lsl #12
+        0xD10D_1484u32, // sub x4, x4, #0x345
+        0xD2F0_0011u32, // movz x17, #0x8000, lsl #48
+        0x8B11_0107u32, // add x7, x8, x17
+        0xD53B_4411u32, // mrs x17, fpcr
+        0xF941_99E9u32, // ldr x9, [x15, #816]
+        0xEB09_023Fu32, // cmp x17, x9
+        0x5400_00E0u32, // b.eq #28
+        0xF900_23F1u32, // str x17, [sp, #64]
+        0xD51B_4409u32, // msr fpcr, x9
+        0xD63F_0200u32, // blr x16
+        0xF940_23F1u32, // ldr x17, [sp, #64]
+        0xD51B_4411u32, // msr fpcr, x17
+        0x1400_0002u32, // b #8
+        0xD63F_0200u32, // blr x16
+    ]
+    assert_words_eq("extra asm encodings", a.words(), expected)
+
+    provide { std.sys.SystemFs } {
+        let cat = unwrap_catalog(std.sys.Fs.read_text(CATALOG_PATH)?)
+        assert !catalog_matches_for_page(cat, "extr", expected[0]).is_empty()
+        assert !catalog_matches_for_page(cat, "extr", expected[1]).is_empty()
+        assert !catalog_matches_for_page(cat, "frint32z_float", expected[2]).is_empty()
+        assert !catalog_matches_for_page(cat, "frint32x_float", expected[3]).is_empty()
+        assert !catalog_matches_for_page(cat, "frint64z_float", expected[4]).is_empty()
+        assert !catalog_matches_for_page(cat, "frint64x_float", expected[5]).is_empty()
+        assert !catalog_matches_for_page(cat, "fcvtzs_float_int", expected[10]).is_empty()
+        assert !catalog_matches_for_page(cat, "fmsub_float", expected[12]).is_empty()
+        assert !catalog_matches_for_page(cat, "fnmadd_float", expected[14]).is_empty()
+        assert !catalog_matches_for_page(cat, "fnmsub_float", expected[16]).is_empty()
+        assert !catalog_matches_for_page(cat, "fmls_advsimd_vec", expected[18]).is_empty()
+        assert !catalog_matches_for_page(cat, "movi_advsimd", expected[20]).is_empty()
+        assert !catalog_matches_for_page(cat, "frint32z_advsimd", expected[21]).is_empty()
+        assert !catalog_matches_for_page(cat, "frint32x_advsimd", expected[22]).is_empty()
+    }
+}
+
+test "bit permute and asm buffer lifecycle edge cases" {
+    // 32-bit extract: 5 prelude + 5*2 - 1 mask + (2 + 5*3 + 1) value + 10 fast-path = 42 words
+    let p32e = Asm.new(0x1000u64, 64u64)
+    p32e.bit_permute(false, true)
+    assert !p32e.overflow()
+    std.test.assert_eq("bit_permute 32 extract len", p32e.pos(), 42u64)
+    // cbnz x4 at word 4 skips 6 fast-path words -> offset +6 words
+    std.test.assert_eq("bit_permute 32 extract cbnz", p32e.read(4u64), 0xB500_00C4u32)
+
+    // 64-bit deposit: 5 prelude + 6*2 - 1 mask + (1 + 6*2 + 2) value + 10 fast-path = 41 words
+    let p64d = Asm.new(0x1000u64, 64u64)
+    p64d.bit_permute(true, false)
+    assert !p64d.overflow()
+    std.test.assert_eq("bit_permute 64 deposit len", p64d.pos(), 41u64)
+    // First mask multiply at index 10 + 5 = 15: pmull v3.1q, v1.1d, v2.1d
+    std.test.assert_eq("bit_permute 64 deposit pmull", p64d.read(15u64), 0x0EE2_E023u32)
+
+    // Verify zero-capacity overflow does not trap on placeholder returns or patches.
+    let z = Asm.new(0x4000u64, 0u64)
+    assert z.vbase() == 0x4000u64
+    assert z.cap() == 0u64
+    let at = z.b()
+    assert z.overflow()
+    assert z.pos() == 0u64
+    z.patch(at, 0u64)
+    z.patch_adr(at, 0u64)
+    z.patch_ldr_lit(at, 0u64)
+
+    // Verify reset and into_words, plus patch_ldr_lit bounds/overflow guard.
+    z.reset(0x8000u64, 2u64)
+    assert z.vbase() == 0x8000u64
+    assert z.cap() == 2u64
+    assert !z.overflow()
+    let lit = z.ldr_lit(10u32)
+    z.ret()
+    z.patch_ldr_lit(2u64, 0u64)
+    assert z.read(lit) == 0x5800_000Au32
+    z.patch_ldr_lit(lit, 1u64)
+    assert z.read(lit) == 0x5800_002Au32
+    z.emit(NOP_WORD)
+    assert z.overflow()
+    z.patch_ldr_lit(lit, 0u64)
+    let owned = z.into_words()
+    assert owned.len() == 2u64
+    assert owned[0u64] == 0x5800_002Au32
+    assert owned[1u64] == 0xD65F_03C0u32
+}

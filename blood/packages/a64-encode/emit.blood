@@ -1,0 +1,899 @@
+namespace a64_encode
+
+// Core ARM64 instruction encoder (`Asm`) ported from `crates/x86-runtime/src/emu/jit/emit.rs`.
+
+/// Scratch and fixed host GPR assignments shared with multi-word encoder helpers.
+pub const T0: u32 = 0
+pub const T1: u32 = 1
+pub const T2: u32 = 2
+pub const T3: u32 = 3
+pub const T4: u32 = 4
+pub const XCPU: u32 = 15
+pub const XA: u32 = 16
+pub const XS: u32 = 17
+pub const ZR: u32 = 31
+pub const SP: u32 = 31
+
+/// ARM64 condition codes (excluding `al`/`nv`).
+pub const EQ: u32 = 0
+pub const NE: u32 = 1
+pub const HS: u32 = 2
+pub const LO: u32 = 3
+pub const MI: u32 = 4
+pub const PL: u32 = 5
+pub const VS: u32 = 6
+pub const VC: u32 = 7
+pub const HI: u32 = 8
+pub const LS: u32 = 9
+pub const GE: u32 = 10
+pub const LT: u32 = 11
+pub const GT: u32 = 12
+pub const LE: u32 = 13
+
+priv fn b32(flag: bool) -> u32 {
+    if flag { 1u32 } else { 0u32 }
+}
+
+@overflow(wrap)
+priv fn wrapping_diff_i64(lhs: u64, rhs: u64) -> i64 {
+    lhs.to_i64() - rhs.to_i64()
+}
+
+@overflow(wrap)
+priv fn last_word_pos(a: Asm) -> u64 {
+    a.buf.len() - 1u64
+}
+
+priv fn chunk16(v: u64, idx: u32) -> u32 {
+    ((v >> (16u32 * idx)) & 0xFFFFu64).to_u32()
+}
+
+priv fn write_word(mut a: Asm, at: u64, word: u32) {
+    a.buf[at] = word
+}
+
+/// Encoding of a logical immediate (`N:immr:imms` in bits 22..10), if `v` is one.
+@overflow(wrap)
+pub fn enc_logic_imm(v: u64, x: bool) -> Option<u32> {
+    let val = if x { v } else { (v & 0xFFFF_FFFFu64) | (v << 32) }
+    if val == 0u64 || val == std.u64.MAX {
+        return .None
+    }
+    let size: u32 = 64
+    while size > 2u32 {
+        let half = size / 2u32
+        let mask = (1u64 << half) - 1u64
+        if (val & mask) != ((val >> half) & mask) {
+            break
+        }
+        size = half
+    }
+    let mask = if size == 64u32 { std.u64.MAX } else { (1u64 << size) - 1u64 }
+    let elt = val & mask
+    let ones = std.u64.popcount(elt).to_u32()
+    let target = (1u64 << ones) - 1u64
+    for r in 0u32..size {
+        let rot = if r == 0u32 { elt } else { ((elt >> r) | (elt << (size - r))) & mask }
+        if rot == target {
+            let immr = (size - r) % size
+            let imms = (((0i64 - size.to_i64()) << 1).to_u64().to_u32() | (ones - 1u32)) & 0x3Fu32
+            let n = b32(size == 64u32)
+            return .Some((n << 22) | (immr << 16) | (imms << 10))
+        }
+    }
+    .None
+}
+
+/// Owned, fixed-capacity ARM64 instruction word buffer with sticky overflow tracking.
+pub struct Asm {
+    priv buf: Vec<u32>
+    /// Address word 0 executes at (`b_to`/`bl_to` targets are absolute).
+    priv vbase_addr: u64
+    priv cap_words: u64
+    priv did_overflow: bool
+}
+
+/// Create an empty encoder executing at virtual address `vbase` with capacity `cap` words.
+pub fn Asm.new(vbase: u64, cap: u64) -> Asm {
+    Asm {
+        buf: Vec.with_capacity<u32>(cap),
+        vbase_addr: vbase,
+        cap_words: cap,
+        did_overflow: false,
+    }
+}
+
+/// Clear all emitted words and reset the virtual base address and overflow flag, keeping capacity.
+pub fn Asm.reset(mut a: Asm, vbase: u64, cap: u64) {
+    a.buf.clear()
+    a.vbase_addr = vbase
+    a.cap_words = cap
+    a.did_overflow = false
+}
+
+/// Number of 32-bit instruction words currently emitted.
+pub fn Asm.pos(a: Asm) -> u64 {
+    a.buf.len()
+}
+
+/// Maximum number of 32-bit instruction words accepted before setting `overflow`.
+pub fn Asm.cap(a: Asm) -> u64 {
+    a.cap_words
+}
+
+/// Virtual address at which word 0 will execute.
+pub fn Asm.vbase(a: Asm) -> u64 {
+    a.vbase_addr
+}
+
+/// Return `true` if any `emit` attempted to write past `cap`.
+pub fn Asm.overflow(a: Asm) -> bool {
+    a.did_overflow
+}
+
+/// Borrow the emitted instruction words as a slice.
+pub fn Asm.words(a: Asm) -> [u32] from { a } {
+    a.buf.view_of()
+}
+
+/// Consume the encoder and return its emitted instruction words.
+pub fn Asm.into_words(move a: Asm) -> Vec<u32> {
+    a.buf
+}
+
+/// Append one 32-bit instruction word, or set `overflow` if `pos == cap`.
+pub fn Asm.emit(mut a: Asm, w: u32) {
+    if a.buf.len() < a.cap_words {
+        a.buf.push(w)
+    } else {
+        a.did_overflow = true
+    }
+}
+
+/// Return the virtual execution address of word index `pos`.
+@overflow(wrap)
+pub fn Asm.addr_of(a: Asm, pos: u64) -> u64 {
+    a.vbase_addr + pos * 4u64
+}
+
+/// Read the emitted word at index `pos` (traps if out of bounds).
+pub fn Asm.read(a: Asm, pos: u64) -> u32 {
+    a.buf[pos]
+}
+
+/// Point the branch at `at` to `target` (both word positions in this buffer).
+pub fn Asm.patch(mut a: Asm, at: u64, target: u64) {
+    if at >= a.buf.len() || at >= a.cap_words || a.did_overflow {
+        return
+    }
+    let off = wrapping_diff_i64(target, at)
+    let ins = a.buf[at]
+    a.buf[at] = patch_branch(ins, off)
+}
+
+/// Bind the branch at word index `at` to the current write position.
+pub fn Asm.bind(mut a: Asm, at: u64) {
+    let here = a.buf.len()
+    a.patch(at, here)
+}
+
+// --- data processing ---
+
+@overflow(wrap)
+pub fn Asm.addsub_rr(mut a: Asm, x: bool, sub: bool, s: bool, d: u32, n: u32, m: u32, lsl: u32) {
+    a.emit(0x0B00_0000u32 | sf(x) | (b32(sub) << 30) | (b32(s) << 29) | (m << 16) | (lsl << 10) | (n << 5) | d)
+}
+
+/// `add{s}/sub{s}` (extended register): `option` = 0 uxtb, 1 uxth, 2 uxtw, 3 uxtx, 4 sxtb, 5 sxth, 6 sxtw, 7 sxtx.
+@overflow(wrap)
+pub fn Asm.addsub_rx(mut a: Asm, x: bool, sub: bool, s: bool, d: u32, n: u32, m: u32, option: u32, shift: u32) {
+    assert option < 8u32 && shift <= 4u32
+    a.emit(
+        0x0B20_0000u32
+            | sf(x)
+            | (b32(sub) << 30)
+            | (b32(s) << 29)
+            | (m << 16)
+            | (option << 13)
+            | (shift << 10)
+            | (n << 5)
+            | d
+    )
+}
+
+@overflow(wrap)
+pub fn Asm.addsub_ri(mut a: Asm, x: bool, sub: bool, s: bool, d: u32, n: u32, imm12: u32, sh12: bool) {
+    a.emit(
+        0x1100_0000u32
+            | sf(x)
+            | (b32(sub) << 30)
+            | (b32(s) << 29)
+            | (b32(sh12) << 22)
+            | ((imm12 & 0xFFFu32) << 10)
+            | (n << 5)
+            | d
+    )
+}
+
+/// Conditional compare. Both forms use a five-bit operand at [20:16].
+@overflow(wrap)
+pub fn Asm.ccmp(mut a: Asm, x: bool, n: u32, rhs: u32, immediate: bool, nzcv: u32, cond: u32) {
+    assert n < 32u32 && rhs < 32u32 && nzcv < 16u32 && cond < 14u32
+    a.emit(0x7A40_0000u32 | sf(x) | (rhs << 16) | (cond << 12) | (b32(immediate) << 11) | (n << 5) | nzcv)
+}
+
+/// `opc`: 0 and, 1 orr, 2 eor, 3 ands; `shift`: 0 lsl, 1 lsr, 2 asr, 3 ror.
+@overflow(wrap)
+pub fn Asm.logic_rr(mut a: Asm, x: bool, opc: u32, d: u32, n: u32, m: u32, shift: u32, amt: u32) {
+    a.emit(0x0A00_0000u32 | sf(x) | (opc << 29) | (shift << 22) | (m << 16) | (amt << 10) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.logic_ri(mut a: Asm, x: bool, opc: u32, d: u32, n: u32, enc: u32) {
+    a.emit(0x1200_0000u32 | sf(x) | (opc << 29) | enc | (n << 5) | d)
+}
+
+pub fn Asm.mov_rr(mut a: Asm, x: bool, d: u32, m: u32) {
+    a.logic_rr(x, 1u32, d, ZR, m, 0u32, 0u32)
+}
+
+@overflow(wrap)
+pub fn Asm.movz(mut a: Asm, x: bool, d: u32, imm16: u32, hw: u32) {
+    a.emit(0x5280_0000u32 | sf(x) | (hw << 21) | ((imm16 & 0xFFFFu32) << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.movk(mut a: Asm, x: bool, d: u32, imm16: u32, hw: u32) {
+    a.emit(0x7280_0000u32 | sf(x) | (hw << 21) | ((imm16 & 0xFFFFu32) << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.movn(mut a: Asm, x: bool, d: u32, imm16: u32, hw: u32) {
+    a.emit(0x1280_0000u32 | sf(x) | (hw << 21) | ((imm16 & 0xFFFFu32) << 5) | d)
+}
+
+pub fn Asm.mov_imm(mut a: Asm, x: bool, d: u32, v: u64) {
+    let nch: u32 = if x { 4 } else { 2 }
+    let val = if x { v } else { v & 0xFFFF_FFFFu64 }
+    let zeros: u32 = 0
+    let ones: u32 = 0
+    for i in 0u32..nch {
+        let c = chunk16(val, i)
+        if c == 0u32 {
+            zeros += 1u32
+        } else if c == 0xFFFFu32 {
+            ones += 1u32
+        }
+    }
+    if nch - zeros > 1u32 && nch - ones > 1u32 {
+        if enc_logic_imm(val, x) is .Some(e) {
+            a.logic_ri(x, 1u32, d, ZR, e)
+            return
+        }
+    }
+    if ones > zeros {
+        let first = true
+        for i in 0u32..nch {
+            let c = chunk16(val, i)
+            if c != 0xFFFFu32 {
+                if first {
+                    a.movn(x, d, c ^ 0xFFFFu32, i)
+                    first = false
+                } else {
+                    a.movk(x, d, c, i)
+                }
+            }
+        }
+        if first {
+            a.movn(x, d, 0u32, 0u32)
+        }
+    } else {
+        let first = true
+        for i in 0u32..nch {
+            let c = chunk16(val, i)
+            if c != 0u32 {
+                if first {
+                    a.movz(x, d, c, i)
+                    first = false
+                } else {
+                    a.movk(x, d, c, i)
+                }
+            }
+        }
+        if first {
+            a.movz(x, d, 0u32, 0u32)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Asm.ubfm(mut a: Asm, x: bool, d: u32, n: u32, immr: u32, imms: u32) {
+    a.emit(0x5300_0000u32 | sf(x) | (b32(x) << 22) | (immr << 16) | (imms << 10) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.sbfm(mut a: Asm, x: bool, d: u32, n: u32, immr: u32, imms: u32) {
+    a.emit(0x1300_0000u32 | sf(x) | (b32(x) << 22) | (immr << 16) | (imms << 10) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.bfm(mut a: Asm, x: bool, d: u32, n: u32, immr: u32, imms: u32) {
+    a.emit(0x3300_0000u32 | sf(x) | (b32(x) << 22) | (immr << 16) | (imms << 10) | (n << 5) | d)
+}
+
+/// Copy the low `w` bits of `n` into `d` (other bits of `d` kept).
+pub fn Asm.bfxil0(mut a: Asm, d: u32, n: u32, w: u32) {
+    a.bfm(true, d, n, 0u32, w - 1u32)
+}
+
+/// `ubfx d, n, #lsb, #width` (64-bit).
+pub fn Asm.ubfx(mut a: Asm, d: u32, n: u32, lsb: u32, width: u32) {
+    a.ubfm(true, d, n, lsb, lsb + width - 1u32)
+}
+
+pub fn Asm.lsl_i(mut a: Asm, x: bool, d: u32, n: u32, s: u32) {
+    let bits: u32 = if x { 64 } else { 32 }
+    a.ubfm(x, d, n, (bits - s) % bits, bits - 1u32 - s)
+}
+
+pub fn Asm.lsr_i(mut a: Asm, x: bool, d: u32, n: u32, s: u32) {
+    let bits: u32 = if x { 64 } else { 32 }
+    a.ubfm(x, d, n, s, bits - 1u32)
+}
+
+pub fn Asm.asr_i(mut a: Asm, x: bool, d: u32, n: u32, s: u32) {
+    let bits: u32 = if x { 64 } else { 32 }
+    a.sbfm(x, d, n, s, bits - 1u32)
+}
+
+@overflow(wrap)
+pub fn Asm.extr(mut a: Asm, x: bool, d: u32, n: u32, m: u32, lsb: u32) {
+    a.emit(0x1380_0000u32 | sf(x) | (b32(x) << 22) | (m << 16) | (lsb << 10) | (n << 5) | d)
+}
+
+pub fn Asm.ror_i(mut a: Asm, x: bool, d: u32, n: u32, s: u32) {
+    a.extr(x, d, n, n, s)
+}
+
+/// `op2`: 8 lslv, 9 lsrv, 10 asrv, 11 rorv.
+@overflow(wrap)
+pub fn Asm.shiftv(mut a: Asm, x: bool, op2: u32, d: u32, n: u32, m: u32) {
+    a.emit(0x1AC0_0000u32 | sf(x) | (m << 16) | (op2 << 10) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.csel(mut a: Asm, x: bool, d: u32, n: u32, m: u32, cond: u32) {
+    a.emit(0x1A80_0000u32 | sf(x) | (m << 16) | (cond << 12) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.csinc(mut a: Asm, x: bool, d: u32, n: u32, m: u32, cond: u32) {
+    a.emit(0x1A80_0400u32 | sf(x) | (m << 16) | (cond << 12) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.cset(mut a: Asm, d: u32, cond: u32) {
+    // csinc wd, wzr, wzr, !cond
+    a.emit(0x1A80_0400u32 | (ZR << 16) | ((cond ^ 1u32) << 12) | (ZR << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.cneg(mut a: Asm, x: bool, d: u32, n: u32, cond: u32) {
+    // csneg d, n, n, !cond
+    a.emit(0x5A80_0400u32 | sf(x) | (n << 16) | ((cond ^ 1u32) << 12) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.clz(mut a: Asm, x: bool, d: u32, n: u32) {
+    a.emit(0x5AC0_1000u32 | sf(x) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.rbit(mut a: Asm, x: bool, d: u32, n: u32) {
+    a.emit(0x5AC0_0000u32 | sf(x) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.rev(mut a: Asm, x: bool, d: u32, n: u32) {
+    a.emit((if x { 0xDAC0_0C00u32 } else { 0x5AC0_0800u32 }) | (n << 5) | d)
+}
+
+pub fn Asm.mul(mut a: Asm, x: bool, d: u32, n: u32, m: u32) {
+    a.madd(x, d, n, m, ZR)
+}
+
+@overflow(wrap)
+pub fn Asm.madd(mut a: Asm, x: bool, d: u32, n: u32, m: u32, acc: u32) {
+    a.emit(0x1B00_0000u32 | sf(x) | (m << 16) | (acc << 10) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.smulh(mut a: Asm, d: u32, n: u32, m: u32) {
+    a.emit(0x9B40_7C00u32 | (m << 16) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.umull(mut a: Asm, d: u32, n: u32, m: u32) {
+    a.emit(0x9BA0_7C00u32 | (m << 16) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.umulh(mut a: Asm, d: u32, n: u32, m: u32) {
+    a.emit(0x9BC0_7C00u32 | (m << 16) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.udiv(mut a: Asm, x: bool, d: u32, n: u32, m: u32) {
+    a.emit(0x1AC0_0800u32 | sf(x) | (m << 16) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.sdiv(mut a: Asm, x: bool, d: u32, n: u32, m: u32) {
+    a.emit(0x1AC0_0C00u32 | sf(x) | (m << 16) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.msub(mut a: Asm, x: bool, d: u32, n: u32, m: u32, acc: u32) {
+    a.emit(0x1B00_8000u32 | sf(x) | (m << 16) | (acc << 10) | (n << 5) | d)
+}
+
+// --- scalar FP / conversions ---
+
+@overflow(wrap)
+pub fn Asm.fmov_gf(mut a: Asm, is_f64: bool, vd: u32, n: u32) {
+    a.emit(0x1E27_0000u32 | sf(is_f64) | (b32(is_f64) << 22) | (n << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.fmov_fg(mut a: Asm, is_f64: bool, d: u32, vn: u32) {
+    a.emit(0x1E26_0000u32 | sf(is_f64) | (b32(is_f64) << 22) | (vn << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.scvtf_gp(mut a: Asm, x: bool, is_f64: bool, vd: u32, n: u32) {
+    a.emit(0x1E22_0000u32 | sf(x) | (b32(is_f64) << 22) | (n << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.fcmp(mut a: Asm, is_f64: bool, vn: u32, vm: u32) {
+    a.emit(0x1E20_2000u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5))
+}
+
+@overflow(wrap)
+pub fn Asm.fcmp_zero(mut a: Asm, is_f64: bool, vn: u32) {
+    a.emit(0x1E20_2008u32 | (b32(is_f64) << 22) | (vn << 5))
+}
+
+@overflow(wrap)
+pub fn Asm.s_fadd(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x1E20_2800u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.s_fsub(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x1E20_3800u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.s_fmul(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x1E20_0800u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.s_fdiv(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x1E20_1800u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.fcvt_d_s(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x1E22_C000u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.fcvt_s_d(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x1E62_4000u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.frintn_d(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x1E64_4000u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.frintz_d(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x1E65_C000u32 | (vn << 5) | vd)
+}
+
+/// Scalar `frint{32,64}{z,x}` (`FEAT_FRINTTS`). `is_x`: current `FPCR.RMode` (else trunc).
+@overflow(wrap)
+pub fn Asm.s_frint_ts(mut a: Asm, is_f64: bool, is_i64: bool, is_x: bool, vd: u32, vn: u32) {
+    a.emit(
+        0x1E28_4000u32
+            | (b32(is_f64) << 22)
+            | (b32(is_i64) << 16)
+            | (b32(is_x) << 15)
+            | (vn << 5)
+            | vd
+    )
+}
+
+@overflow(wrap)
+pub fn Asm.fcvtzs_s(mut a: Asm, x: bool, d: u32, vn: u32) {
+    a.emit(0x1E38_0000u32 | sf(x) | (vn << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.fcvtzs_d(mut a: Asm, x: bool, d: u32, vn: u32) {
+    a.emit(0x1E78_0000u32 | sf(x) | (vn << 5) | d)
+}
+
+/// Flag-free `d = n + v`.
+pub fn Asm.add_imm(mut a: Asm, x: bool, d: u32, n: u32, v: i64) {
+    let sub = v < 0i64
+    let mag = if sub { std.i64.unsigned_abs(v) } else { v.to_u64() }
+    if mag < 4096u64 {
+        a.addsub_ri(x, sub, false, d, n, mag.to_u32(), false)
+    } else if mag < (1u64 << 24) {
+        a.addsub_ri(x, sub, false, d, n, (mag >> 12).to_u32(), true)
+        let lo = (mag & 0xFFFu64).to_u32()
+        if lo != 0u32 {
+            a.addsub_ri(x, sub, false, d, d, lo, false)
+        }
+    } else {
+        a.mov_imm(x, XS, v.to_u64())
+        a.addsub_rr(x, false, false, d, n, XS, 0u32)
+    }
+}
+
+// --- loads / stores ---
+
+/// Unsigned-offset load/store of `bits` (8/16/32/64/128); `ld` selects load.
+@overflow(wrap)
+pub fn Asm.ldst_ui(mut a: Asm, ld: bool, bits: u32, t: u32, n: u32, off: u32) {
+    let (base, scale) = match bits {
+        8u32 => (0x3900_0000u32, 0u32)
+        16u32 => (0x7900_0000u32, 1u32)
+        32u32 => (0xB900_0000u32, 2u32)
+        64u32 => (0xF900_0000u32, 3u32)
+        _ => (0x3D80_0000u32, 4u32)
+    }
+    let opc = if ld { 0x0040_0000u32 } else { 0u32 }
+    assert off % (1u32 << scale) == 0u32 && (off >> scale) < 4096u32
+    a.emit(base | opc | ((off >> scale) << 10) | (n << 5) | t)
+}
+
+pub fn Asm.ldr(mut a: Asm, bits: u32, t: u32, n: u32, off: u32) {
+    a.ldst_ui(true, bits, t, n, off)
+}
+
+pub fn Asm.str(mut a: Asm, bits: u32, t: u32, n: u32, off: u32) {
+    a.ldst_ui(false, bits, t, n, off)
+}
+
+@overflow(wrap)
+pub fn Asm.stp_x(mut a: Asm, t1: u32, t2: u32, n: u32, off: i32) {
+    assert off % 8i32 == 0i32 && off >= -512i32 && off <= 504i32
+    a.emit(0xA900_0000u32 | (((off / 8i32).to_u32() & 0x7Fu32) << 15) | (t2 << 10) | (n << 5) | t1)
+}
+
+@overflow(wrap)
+pub fn Asm.ldp_x(mut a: Asm, t1: u32, t2: u32, n: u32, off: i32) {
+    assert off % 8i32 == 0i32 && off >= -512i32 && off <= 504i32
+    a.emit(0xA940_0000u32 | (((off / 8i32).to_u32() & 0x7Fu32) << 15) | (t2 << 10) | (n << 5) | t1)
+}
+
+@overflow(wrap)
+pub fn Asm.stp_q(mut a: Asm, t1: u32, t2: u32, n: u32, off: i32) {
+    assert off % 16i32 == 0i32 && off >= -1024i32 && off <= 1008i32
+    a.emit(0xAD00_0000u32 | (((off / 16i32).to_u32() & 0x7Fu32) << 15) | (t2 << 10) | (n << 5) | t1)
+}
+
+@overflow(wrap)
+pub fn Asm.ldp_q(mut a: Asm, t1: u32, t2: u32, n: u32, off: i32) {
+    assert off % 16i32 == 0i32 && off >= -1024i32 && off <= 1008i32
+    a.emit(0xAD40_0000u32 | (((off / 16i32).to_u32() & 0x7Fu32) << 15) | (t2 << 10) | (n << 5) | t1)
+}
+
+@overflow(wrap)
+pub fn Asm.ldur_q(mut a: Asm, t: u32, n: u32, off: i32) {
+    assert off >= -256i32 && off <= 255i32
+    a.emit(0x3CC0_0000u32 | ((off.to_u32() & 0x1FFu32) << 12) | (n << 5) | t)
+}
+
+@overflow(wrap)
+pub fn Asm.stur_q(mut a: Asm, t: u32, n: u32, off: i32) {
+    assert off >= -256i32 && off <= 255i32
+    a.emit(0x3C80_0000u32 | ((off.to_u32() & 0x1FFu32) << 12) | (n << 5) | t)
+}
+
+@overflow(wrap)
+pub fn Asm.ldapr(mut a: Asm, bits: u32, t: u32, n: u32) {
+    let base = match bits {
+        8u32 => 0x38BF_C000u32
+        16u32 => 0x78BF_C000u32
+        32u32 => 0xB8BF_C000u32
+        _ => 0xF8BF_C000u32
+    }
+    a.emit(base | (n << 5) | t)
+}
+
+@overflow(wrap)
+pub fn Asm.stlr(mut a: Asm, bits: u32, t: u32, n: u32) {
+    let base = match bits {
+        8u32 => 0x089F_FC00u32
+        16u32 => 0x489F_FC00u32
+        32u32 => 0x889F_FC00u32
+        _ => 0xC89F_FC00u32
+    }
+    a.emit(base | (n << 5) | t)
+}
+
+/// `ldur{b,h,}`/`stur{b,h,}` (unscaled signed 9-bit offset, plain non-TSO).
+@overflow(wrap)
+pub fn Asm.ldur_stur(mut a: Asm, ld: bool, bits: u32, t: u32, n: u32, off: i32) {
+    assert off >= -256i32 && off <= 255i32
+    let size = match bits {
+        8u32 => 0u32
+        16u32 => 1u32
+        32u32 => 2u32
+        _ => 3u32
+    }
+    let opc = if ld { 0x0040_0000u32 } else { 0u32 }
+    a.emit(0x3800_0000u32 | (size << 30) | opc | ((off.to_u32() & 0x1FFu32) << 12) | (n << 5) | t)
+}
+
+/// `ldr{b,h,}`/`str{b,h,}` with 64-bit register offset `[xn, xm{, lsl #size}]` (plain non-TSO).
+@overflow(wrap)
+pub fn Asm.ldst_reg(mut a: Asm, ld: bool, bits: u32, t: u32, n: u32, m: u32, scaled: bool) {
+    let size = match bits {
+        8u32 => 0u32
+        16u32 => 1u32
+        32u32 => 2u32
+        _ => 3u32
+    }
+    assert size > 0u32 || !scaled
+    let opc = if ld { 0x0040_0000u32 } else { 0u32 }
+    let s = if scaled { 0x0000_1000u32 } else { 0u32 }
+    a.emit(0x3820_6800u32 | (size << 30) | opc | (m << 16) | s | (n << 5) | t)
+}
+
+/// `ldr qt, [xn, xm]` or `str qt, [xn, xm]`.
+@overflow(wrap)
+pub fn Asm.ldst_q_reg(mut a: Asm, ld: bool, t: u32, n: u32, m: u32) {
+    a.emit(0x3CA0_6800u32 | (b32(ld) << 22) | (m << 16) | (n << 5) | t)
+}
+
+/// `ldapur{b,h,}`/`stlur{b,h,}` (`FEAT_LRCPC2`): RCpc load-acquire / store-release with signed 9-bit offset.
+@overflow(wrap)
+pub fn Asm.ldapur_stlur(mut a: Asm, ld: bool, bits: u32, t: u32, n: u32, off: i32) {
+    assert off >= -256i32 && off <= 255i32
+    let size = match bits {
+        8u32 => 0u32
+        16u32 => 1u32
+        32u32 => 2u32
+        _ => 3u32
+    }
+    let opc = if ld { 0x0040_0000u32 } else { 0u32 }
+    a.emit(0x1900_0000u32 | (size << 30) | opc | ((off.to_u32() & 0x1FFu32) << 12) | (n << 5) | t)
+}
+
+/// `str xt, [xn, #off]!` (pre-index).
+@overflow(wrap)
+pub fn Asm.str_pre(mut a: Asm, t: u32, n: u32, off: i32) {
+    assert off >= -256i32 && off <= 255i32
+    a.emit(0xF800_0C00u32 | ((off.to_u32() & 0x1FFu32) << 12) | (n << 5) | t)
+}
+
+/// `ldr xt, [xn], #off` (post-index).
+@overflow(wrap)
+pub fn Asm.ldr_post(mut a: Asm, t: u32, n: u32, off: i32) {
+    assert off >= -256i32 && off <= 255i32
+    a.emit(0xF840_0400u32 | ((off.to_u32() & 0x1FFu32) << 12) | (n << 5) | t)
+}
+
+/// `stp xt1, xt2, [xn, #off]!` (pre-index).
+@overflow(wrap)
+pub fn Asm.stp_pre(mut a: Asm, t1: u32, t2: u32, n: u32, off: i32) {
+    assert off % 8i32 == 0i32 && off >= -512i32 && off <= 504i32
+    a.emit(0xA980_0000u32 | (((off / 8i32).to_u32() & 0x7Fu32) << 15) | (t2 << 10) | (n << 5) | t1)
+}
+
+/// `ldp xt1, xt2, [xn], #off` (post-index; `t1 != t2`, neither `== n`).
+@overflow(wrap)
+pub fn Asm.ldp_post(mut a: Asm, t1: u32, t2: u32, n: u32, off: i32) {
+    assert off % 8i32 == 0i32 && off >= -512i32 && off <= 504i32 && t1 != t2 && t1 != n && t2 != n
+    a.emit(0xA8C0_0000u32 | (((off / 8i32).to_u32() & 0x7Fu32) << 15) | (t2 << 10) | (n << 5) | t1)
+}
+
+pub fn Asm.dmb_ish(mut a: Asm) {
+    a.emit(0xD503_3BBFu32)
+}
+
+pub fn Asm.dmb_ishld(mut a: Asm) {
+    a.emit(0xD503_39BFu32)
+}
+
+pub fn Asm.dmb_ishst(mut a: Asm) {
+    a.emit(0xD503_3ABFu32)
+}
+
+pub fn Asm.dsb_ish(mut a: Asm) {
+    a.emit(0xD503_3B9Fu32)
+}
+
+pub fn Asm.dsb_ishld(mut a: Asm) {
+    a.emit(0xD503_399Fu32)
+}
+
+pub fn Asm.isb(mut a: Asm) {
+    a.emit(0xD503_3FDFu32)
+}
+
+/// `mrs xt, cntvct_el0` (reads the virtual timer count directly without ISB).
+pub fn Asm.mrs_cntvct(mut a: Asm, t: u32) {
+    a.emit(0xD53B_E040u32 | t)
+}
+
+/// `mrs xt, cntvctss_el0` (`FEAT_ECV` self-synchronizing virtual counter).
+pub fn Asm.mrs_cntvctss(mut a: Asm, t: u32) {
+    a.emit(0xD53B_E0C0u32 | t)
+}
+
+/// `mrs xt, cntfrq_el0` (reads the execution host's counter frequency in Hz).
+pub fn Asm.mrs_cntfrq(mut a: Asm, t: u32) {
+    a.emit(0xD53B_E000u32 | t)
+}
+
+/// Call a native leaf in the embedding FP environment. Target is in `XA`, arguments live in
+/// `x0..x7`, and `XS` (`x17`) + `x9` are spare scratch registers. `off_host_fpcr` is the byte
+/// offset of `host_fpcr` relative to `XCPU` (passed explicitly to keep `a64_encode` free of
+/// `Cpu` layout coupling).
+pub fn Asm.call_with_host_fpcr(mut a: Asm, stack_slot: u32, off_host_fpcr: u32) {
+    let tmp: u32 = 9
+    a.mrs_fpcr(XS)
+    a.ldr(64u32, tmp, XCPU, off_host_fpcr)
+    a.addsub_rr(true, true, true, ZR, XS, tmp, 0u32) // cmp x17, x9
+    let same = a.bcond(EQ)
+    a.str(64u32, XS, 31u32, stack_slot)
+    a.msr_fpcr(tmp)
+    a.blr(XA)
+    a.ldr(64u32, XS, 31u32, stack_slot)
+    a.msr_fpcr(XS)
+    let done = a.b()
+    a.bind(same)
+    a.blr(XA)
+    a.bind(done)
+}
+
+/// `mrs xt, fpcr` (reads ARM64 floating-point control register).
+pub fn Asm.mrs_fpcr(mut a: Asm, t: u32) {
+    a.emit(0xD53B_4400u32 | t)
+}
+
+/// `msr fpcr, xt` (writes ARM64 floating-point control register).
+pub fn Asm.msr_fpcr(mut a: Asm, t: u32) {
+    a.emit(0xD51B_4400u32 | t)
+}
+
+/// `mrs xt, fpsr` (reads ARM64 floating-point status register).
+pub fn Asm.mrs_fpsr(mut a: Asm, t: u32) {
+    a.emit(0xD53B_4420u32 | t)
+}
+
+/// `msr fpsr, xt` (writes ARM64 floating-point status register).
+pub fn Asm.msr_fpsr(mut a: Asm, t: u32) {
+    a.emit(0xD51B_4420u32 | t)
+}
+
+/// `mrs xt, nzcv` (reads ARM64 condition flags).
+pub fn Asm.mrs_nzcv(mut a: Asm, t: u32) {
+    a.emit(0xD53B_4200u32 | t)
+}
+
+/// `msr nzcv, xt` (writes ARM64 condition flags).
+pub fn Asm.msr_nzcv(mut a: Asm, t: u32) {
+    a.emit(0xD51B_4200u32 | t)
+}
+
+// --- branches (offsets patched later unless given) ---
+
+pub fn Asm.b(mut a: Asm) -> u64 {
+    a.emit(0x1400_0000u32)
+    last_word_pos(a)
+}
+
+pub fn Asm.b_to(mut a: Asm, target_addr: u64) {
+    let here = a.addr_of(a.buf.len())
+    let off = wrapping_diff_i64(target_addr, here) / 4i64
+    a.emit(0x1400_0000u32 | (off.to_u32() & 0x03FF_FFFFu32))
+}
+
+pub fn Asm.bcond(mut a: Asm, cond: u32) -> u64 {
+    a.emit(0x5400_0000u32 | cond)
+    last_word_pos(a)
+}
+
+pub fn Asm.cbz(mut a: Asm, x: bool, t: u32) -> u64 {
+    a.emit(0x3400_0000u32 | sf(x) | t)
+    last_word_pos(a)
+}
+
+pub fn Asm.cbnz(mut a: Asm, x: bool, t: u32) -> u64 {
+    a.emit(0x3500_0000u32 | sf(x) | t)
+    last_word_pos(a)
+}
+
+@overflow(wrap)
+pub fn Asm.tbnz(mut a: Asm, t: u32, bit: u32) -> u64 {
+    a.emit(0x3700_0000u32 | ((bit >> 5) << 31) | ((bit & 31u32) << 19) | t)
+    last_word_pos(a)
+}
+
+@overflow(wrap)
+pub fn Asm.br(mut a: Asm, n: u32) {
+    a.emit(0xD61F_0000u32 | (n << 5))
+}
+
+pub fn Asm.ret(mut a: Asm) {
+    a.emit(0xD65F_03C0u32)
+}
+
+/// `ret xn` (return-predicted indirect branch).
+@overflow(wrap)
+pub fn Asm.ret_r(mut a: Asm, n: u32) {
+    a.emit(0xD65F_0000u32 | (n << 5))
+}
+
+/// `bl` placeholder (patched later like `Asm.b`; the link bit is preserved).
+pub fn Asm.bl(mut a: Asm) -> u64 {
+    a.emit(0x9400_0000u32)
+    last_word_pos(a)
+}
+
+pub fn Asm.bl_to(mut a: Asm, target_addr: u64) {
+    let here = a.addr_of(a.buf.len())
+    let off = wrapping_diff_i64(target_addr, here) / 4i64
+    a.emit(0x9400_0000u32 | (off.to_u32() & 0x03FF_FFFFu32))
+}
+
+/// `adr xd, .+off` placeholder; set the offset with `Asm.patch_adr`.
+pub fn Asm.adr(mut a: Asm, d: u32) -> u64 {
+    a.emit(0x1000_0000u32 | d)
+    last_word_pos(a)
+}
+
+/// Point the `adr` at word `at` to word `target` of this buffer.
+@overflow(wrap)
+pub fn Asm.patch_adr(mut a: Asm, at: u64, target: u64) {
+    if at >= a.buf.len() || at >= a.cap_words || a.did_overflow {
+        return
+    }
+    let off = (wrapping_diff_i64(target, at) * 4i64).to_u32()
+    let ins = a.buf[at] & 0x9F00_001Fu32
+    a.buf[at] = ins | ((off & 3u32) << 29) | (((off >> 2) & 0x7_FFFFu32) << 5)
+}
+
+@overflow(wrap)
+pub fn Asm.blr(mut a: Asm, n: u32) {
+    a.emit(0xD63F_0000u32 | (n << 5))
+}
+
+/// Return the ARM64 64-bit size flag (`sf`, bit 31).
+pub fn sf(x: bool) -> u32 {
+    if x { 1u32 << 31 } else { 0u32 }
+}
+
+/// Re-target branch instruction `ins` by `off` words.
+@overflow(wrap)
+pub fn patch_branch(ins: u32, off: i64) -> u32 {
+    let o = off.to_u32()
+    if (ins & 0x7C00_0000u32) == 0x1400_0000u32 {
+        (ins & 0xFC00_0000u32) | (o & 0x03FF_FFFFu32)
+    } else if (ins & 0xFF00_0010u32) == 0x5400_0000u32 || (ins & 0x7E00_0000u32) == 0x3400_0000u32 {
+        (ins & 0xFF00_001Fu32) | ((o & 0x7FFFFu32) << 5)
+    } else if (ins & 0x7E00_0000u32) == 0x3600_0000u32 {
+        (ins & 0xFFF8_001Fu32) | ((o & 0x3FFFu32) << 5)
+    } else {
+        ins
+    }
+}

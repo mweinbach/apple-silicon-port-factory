@@ -1,0 +1,1368 @@
+namespace a64_encode
+
+// Encoding test cases for all core `Asm` methods and helpers in `emit.blood`
+// (ported from `opcode_encodings/core_cases.rs`).
+
+priv fn register_core_cases(mut cases: Cases) needs { std.test.Asserts } {
+    register_core_helpers(mut cases)
+    register_data_processing(mut cases)
+    register_bitfields_and_alu(mut cases)
+    register_scalar_fp_and_add_imm(mut cases)
+    register_loads_stores_barriers_sysregs(mut cases)
+    register_branches(mut cases)
+}
+
+priv fn register_core_helpers(mut cases: Cases) needs { std.test.Asserts } {
+    // asm_new_addr_of_read_emit
+    let a0 = begin_case(3u64)
+    assert a0.addr_of(0) == 0x1000u64
+    assert a0.addr_of(3) == 0x100Cu64
+    assert sf(false) == 0u32
+    assert sf(true) == (1u32 << 31)
+    let sub = Asm.new(0x2000u64, 3u64)
+    assert sub.pos() == 0u64
+    assert !sub.overflow()
+    assert sub.addr_of(0) == 0x2000u64
+    assert sub.addr_of(2) == 0x2008u64
+    sub.emit(NOP_WORD)
+    sub.b_to(sub.addr_of(0))
+    sub.ret()
+    assert sub.pos() == 3u64
+    assert !sub.overflow()
+    let saved_b = sub.read(1)
+    sub.patch(3, 0)
+    sub.patch_adr(3, 0)
+    assert sub.read(1) == saved_b
+    sub.emit(NOP_WORD)
+    assert sub.overflow()
+    assert sub.pos() == 3u64
+    sub.patch(1, 2)
+    sub.patch_adr(0, 2)
+    assert sub.read(0) == NOP_WORD
+    assert sub.read(1) == saved_b
+    for i in 0u64..sub.pos() {
+        let w = sub.read(i)
+        a0.emit(w)
+        assert a0.read(i) == w
+    }
+    end_case(mut cases, "asm_new_addr_of_read_emit", a0, [
+        exp("nop", "nop"),
+        exp("b_uncond", "b #-4"),
+        exp("ret", "ret"),
+    ])
+
+    // enc_logic_imm
+    assert enc_logic_imm(0u64, false).is_none()
+    assert enc_logic_imm(0xFFFF_FFFFu64, false).is_none()
+    assert enc_logic_imm(0x1234u64, false).is_none()
+    assert enc_logic_imm(0u64, true).is_none()
+    assert enc_logic_imm(std.u64.MAX, true).is_none()
+    assert enc_logic_imm(0x5u64, true).is_none()
+    let a1 = begin_case(15u64)
+    a1.logic_ri(false, 0, 3, 5, must_logic_imm(0x5555_5555u64, false))
+    a1.logic_ri(false, 1, 4, 6, must_logic_imm(0xAAAA_AAAAu64, false))
+    a1.logic_ri(false, 2, 7, 8, must_logic_imm(0x3333_3333u64, false))
+    a1.logic_ri(false, 0, 9, 10, must_logic_imm(0x0F0F_0F0Fu64, false))
+    a1.logic_ri(false, 1, 11, 12, must_logic_imm(0xF0F0_F0F0u64, false))
+    a1.logic_ri(false, 2, 13, 14, must_logic_imm(0x00FF_00FFu64, false))
+    a1.logic_ri(false, 0, 15, 16, must_logic_imm(0x000F_FFF0u64, false))
+    a1.logic_ri(false, 1, 17, 18, must_logic_imm(0xF800_000Fu64, false))
+    a1.logic_ri(true, 0, 3, 5, must_logic_imm(0x5555_5555_5555_5555u64, true))
+    a1.logic_ri(true, 1, 4, 6, must_logic_imm(0xCCCC_CCCC_CCCC_CCCCu64, true))
+    a1.logic_ri(true, 2, 7, 8, must_logic_imm(0x0F0F_0F0F_0F0F_0F0Fu64, true))
+    a1.logic_ri(true, 0, 9, 10, must_logic_imm(0x00FF_00FF_00FF_00FFu64, true))
+    a1.logic_ri(true, 1, 11, 12, must_logic_imm(0x0000_FFFF_0000_FFFFu64, true))
+    a1.logic_ri(true, 2, 13, 14, must_logic_imm(0x0000_0000_FFFF_FFFFu64, true))
+    a1.logic_ri(true, 0, 15, 16, must_logic_imm(0xFFFF_8000_0000_0007u64, true))
+    end_case(mut cases, "enc_logic_imm", a1, [
+        exp("and_log_imm", "and w3, w5, #0x55555555"),
+        exp("orr_log_imm", "orr w4, w6, #0xaaaaaaaa"),
+        exp("eor_log_imm", "eor w7, w8, #0x33333333"),
+        exp("and_log_imm", "and w9, w10, #0x0f0f0f0f"),
+        exp("orr_log_imm", "orr w11, w12, #0xf0f0f0f0"),
+        exp("eor_log_imm", "eor w13, w14, #0x00ff00ff"),
+        exp("and_log_imm", "and w15, w16, #0x000ffff0"),
+        exp("orr_log_imm", "orr w17, w18, #0xf800000f"),
+        exp("and_log_imm", "and x3, x5, #0x5555555555555555"),
+        exp("orr_log_imm", "orr x4, x6, #0xcccccccccccccccc"),
+        exp("eor_log_imm", "eor x7, x8, #0x0f0f0f0f0f0f0f0f"),
+        exp("and_log_imm", "and x9, x10, #0x00ff00ff00ff00ff"),
+        exp("orr_log_imm", "orr x11, x12, #0x0000ffff0000ffff"),
+        exp("eor_log_imm", "eor x13, x14, #0x00000000ffffffff"),
+        exp("and_log_imm", "and x15, x16, #0xffff800000000007"),
+    ])
+
+    // patch_branch_helper
+    let tmp = Asm.new(0x1000u64, 12u64)
+    let ib = tmp.b()
+    let ibl = tmp.bl()
+    let ibne = tmp.bcond(NE)
+    let iblt = tmp.bcond(LT)
+    let icbzw = tmp.cbz(false, 5)
+    let icbzx = tmp.cbz(true, 6)
+    let icbnzw = tmp.cbnz(false, 7)
+    let icbnzx = tmp.cbnz(true, 8)
+    let itbnzw = tmp.tbnz(9, 7)
+    let itbnzx = tmp.tbnz(10, 45)
+    let b_neg = patch_branch(tmp.read(ib), -3i64)
+    let a2 = begin_case(13u64)
+    a2.emit(patch_branch(b_neg, 4i64))
+    a2.emit(b_neg)
+    a2.emit(patch_branch(tmp.read(ibl), 5i64))
+    a2.emit(patch_branch(tmp.read(ibl), -4i64))
+    a2.emit(patch_branch(tmp.read(ibne), 6i64))
+    a2.emit(patch_branch(tmp.read(iblt), -5i64))
+    a2.emit(patch_branch(tmp.read(icbzw), 7i64))
+    a2.emit(patch_branch(tmp.read(icbzx), -6i64))
+    a2.emit(patch_branch(tmp.read(icbnzw), 8i64))
+    a2.emit(patch_branch(tmp.read(icbnzx), -7i64))
+    a2.emit(patch_branch(tmp.read(itbnzw), 9i64))
+    a2.emit(patch_branch(tmp.read(itbnzx), -8i64))
+    a2.emit(patch_branch(NOP_WORD, 13i64))
+    end_case(mut cases, "patch_branch_helper", a2, [
+        exp("b_uncond", "b #16"),
+        exp("b_uncond", "b #-12"),
+        exp("bl", "bl #20"),
+        exp("bl", "bl #-16"),
+        exp("b_cond", "b.ne #24"),
+        exp("b_cond", "b.lt #-20"),
+        exp("cbz", "cbz w5, #28"),
+        exp("cbz", "cbz x6, #-24"),
+        exp("cbnz", "cbnz w7, #32"),
+        exp("cbnz", "cbnz x8, #-28"),
+        exp("tbnz", "tbnz w9, #7, #36"),
+        exp("tbnz", "tbnz x10, #45, #-32"),
+        exp("nop", "nop"),
+    ])
+}
+
+priv fn register_data_processing(mut cases: Cases) needs { std.test.Asserts } {
+    let a0 = begin_case(10u64)
+    a0.addsub_rr(false, false, false, 3, 5, 7, 0)
+    a0.addsub_rr(false, false, false, 4, 6, 8, 5)
+    a0.addsub_rr(false, false, true, 9, 11, 13, 31)
+    a0.addsub_rr(false, true, false, 14, 16, 18, 0)
+    a0.addsub_rr(false, true, true, 19, 21, 23, 3)
+    a0.addsub_rr(true, false, false, 3, 5, 7, 0)
+    a0.addsub_rr(true, false, false, 4, 6, 8, 11)
+    a0.addsub_rr(true, false, true, 9, 11, 13, 63)
+    a0.addsub_rr(true, true, false, 14, 16, 18, 0)
+    a0.addsub_rr(true, true, true, 19, 21, 23, 7)
+    end_case(mut cases, "addsub_rr", a0, [
+        exp("add_addsub_shift", "add w3, w5, w7"),
+        exp("add_addsub_shift", "add w4, w6, w8, lsl #5"),
+        exp("adds_addsub_shift", "adds w9, w11, w13, lsl #31"),
+        exp("sub_addsub_shift", "sub w14, w16, w18"),
+        exp("subs_addsub_shift", "subs w19, w21, w23, lsl #3"),
+        exp("add_addsub_shift", "add x3, x5, x7"),
+        exp("add_addsub_shift", "add x4, x6, x8, lsl #11"),
+        exp("adds_addsub_shift", "adds x9, x11, x13, lsl #63"),
+        exp("sub_addsub_shift", "sub x14, x16, x18"),
+        exp("subs_addsub_shift", "subs x19, x21, x23, lsl #7"),
+    ])
+    let a1 = begin_case(8u64)
+    a1.addsub_rr(false, false, true, ZR, 5, 7, 0)
+    a1.addsub_rr(true, false, true, ZR, 5, 7, 3)
+    a1.addsub_rr(false, true, true, ZR, 6, 8, 4)
+    a1.addsub_rr(true, true, true, ZR, 6, 8, 0)
+    a1.addsub_rr(false, true, false, 3, ZR, 9, 0)
+    a1.addsub_rr(true, true, false, 3, ZR, 9, 5)
+    a1.addsub_rr(false, true, true, 4, ZR, 10, 2)
+    a1.addsub_rr(true, true, true, 4, ZR, 10, 0)
+    end_case(mut cases, "addsub_rr_aliases", a1, [
+        exp("cmn_adds_addsub_shift", "cmn w5, w7"),
+        exp("cmn_adds_addsub_shift", "cmn x5, x7, lsl #3"),
+        exp("cmp_subs_addsub_shift", "cmp w6, w8, lsl #4"),
+        exp("cmp_subs_addsub_shift", "cmp x6, x8"),
+        exp("neg_sub_addsub_shift", "neg w3, w9"),
+        exp("neg_sub_addsub_shift", "neg x3, x9, lsl #5"),
+        exp("negs_subs_addsub_shift", "negs w4, w10, lsl #2"),
+        exp("negs_subs_addsub_shift", "negs x4, x10"),
+    ])
+    let a2 = begin_case(10u64)
+    a2.addsub_ri(false, false, false, 3, 5, 0x123, false)
+    a2.addsub_ri(false, false, false, 4, 6, 0x456, true)
+    a2.addsub_ri(false, false, true, 7, 9, 0xFFF, false)
+    a2.addsub_ri(false, true, false, 10, 12, 0x234, false)
+    a2.addsub_ri(false, true, true, 13, 15, 0x345, true)
+    a2.addsub_ri(true, false, false, 3, 5, 0x123, false)
+    a2.addsub_ri(true, false, false, 4, SP, 0x456, true)
+    a2.addsub_ri(true, false, true, 7, 9, 0xFFF, true)
+    a2.addsub_ri(true, true, false, SP, SP, 0x80, false)
+    a2.addsub_ri(true, true, true, 19, 21, 0x789, false)
+    end_case(mut cases, "addsub_ri", a2, [
+        exp("add_addsub_imm", "add w3, w5, #0x123"),
+        exp("add_addsub_imm", "add w4, w6, #0x456, lsl #12"),
+        exp("adds_addsub_imm", "adds w7, w9, #0xfff"),
+        exp("sub_addsub_imm", "sub w10, w12, #0x234"),
+        exp("subs_addsub_imm", "subs w13, w15, #0x345, lsl #12"),
+        exp("add_addsub_imm", "add x3, x5, #0x123"),
+        exp("add_addsub_imm", "add x4, sp, #0x456, lsl #12"),
+        exp("adds_addsub_imm", "adds x7, x9, #0xfff, lsl #12"),
+        exp("sub_addsub_imm", "sub sp, sp, #0x80"),
+        exp("subs_addsub_imm", "subs x19, x21, #0x789"),
+    ])
+    let a3 = begin_case(8u64)
+    a3.addsub_ri(false, false, true, ZR, 5, 0x123, false)
+    a3.addsub_ri(true, false, true, ZR, SP, 0x40, true)
+    a3.addsub_ri(false, true, true, ZR, 6, 0x234, true)
+    a3.addsub_ri(true, true, true, ZR, 19, 0x345, false)
+    a3.addsub_ri(false, false, false, SP, 5, 0, false)
+    a3.addsub_ri(false, false, false, 3, SP, 0, false)
+    a3.addsub_ri(true, false, false, SP, 21, 0, false)
+    a3.addsub_ri(true, false, false, 22, SP, 0, false)
+    end_case(mut cases, "addsub_ri_aliases", a3, [
+        exp("cmn_adds_addsub_imm", "cmn w5, #0x123"),
+        exp("cmn_adds_addsub_imm", "cmn sp, #0x40, lsl #12"),
+        exp("cmp_subs_addsub_imm", "cmp w6, #0x234, lsl #12"),
+        exp("cmp_subs_addsub_imm", "cmp x19, #0x345"),
+        exp("mov_add_addsub_imm", "mov wsp, w5"),
+        exp("mov_add_addsub_imm", "mov w3, wsp"),
+        exp("mov_add_addsub_imm", "mov sp, x21"),
+        exp("mov_add_addsub_imm", "mov x22, sp"),
+    ])
+    let a4 = begin_case(10u64)
+    a4.logic_rr(false, 0, 3, 5, 7, 0, 0)
+    a4.logic_rr(false, 0, 4, 6, 8, 0, 5)
+    a4.logic_rr(false, 1, 9, 11, 13, 1, 7)
+    a4.logic_rr(false, 2, 14, 16, 18, 2, 11)
+    a4.logic_rr(false, 3, 19, 21, 23, 3, 31)
+    a4.logic_rr(true, 0, 3, 5, 7, 0, 0)
+    a4.logic_rr(true, 0, 4, 6, 8, 0, 13)
+    a4.logic_rr(true, 1, 9, 11, 13, 1, 29)
+    a4.logic_rr(true, 2, 14, 16, 18, 2, 41)
+    a4.logic_rr(true, 3, 19, 21, 23, 3, 57)
+    end_case(mut cases, "logic_rr", a4, [
+        exp("and_log_shift", "and w3, w5, w7"),
+        exp("and_log_shift", "and w4, w6, w8, lsl #5"),
+        exp("orr_log_shift", "orr w9, w11, w13, lsr #7"),
+        exp("eor_log_shift", "eor w14, w16, w18, asr #11"),
+        exp("ands_log_shift", "ands w19, w21, w23, ror #31"),
+        exp("and_log_shift", "and x3, x5, x7"),
+        exp("and_log_shift", "and x4, x6, x8, lsl #13"),
+        exp("orr_log_shift", "orr x9, x11, x13, lsr #29"),
+        exp("eor_log_shift", "eor x14, x16, x18, asr #41"),
+        exp("ands_log_shift", "ands x19, x21, x23, ror #57"),
+    ])
+    let a5 = begin_case(6u64)
+    a5.logic_rr(false, 1, 3, ZR, 19, 0, 0)
+    a5.logic_rr(true, 1, 4, ZR, 22, 0, 0)
+    a5.logic_rr(false, 3, ZR, 5, 7, 0, 0)
+    a5.logic_rr(false, 3, ZR, 6, 8, 1, 3)
+    a5.logic_rr(true, 3, ZR, 9, 11, 0, 0)
+    a5.logic_rr(true, 3, ZR, 12, 14, 3, 17)
+    end_case(mut cases, "logic_rr_aliases", a5, [
+        exp("mov_orr_log_shift", "mov w3, w19"),
+        exp("mov_orr_log_shift", "mov x4, x22"),
+        exp("tst_ands_log_shift", "tst w5, w7"),
+        exp("tst_ands_log_shift", "tst w6, w8, lsr #3"),
+        exp("tst_ands_log_shift", "tst x9, x11"),
+        exp("tst_ands_log_shift", "tst x12, x14, ror #17"),
+    ])
+    let a6 = begin_case(8u64)
+    a6.logic_ri(false, 0, 3, 5, must_logic_imm(0xFF, false))
+    a6.logic_ri(false, 1, 4, 6, must_logic_imm(0x00FF_00FF, false))
+    a6.logic_ri(false, 2, SP, 8, must_logic_imm(0x5555_5555, false))
+    a6.logic_ri(false, 3, 9, 11, must_logic_imm(0xFFFF_0000, false))
+    a6.logic_ri(true, 0, 3, 5, must_logic_imm(0xFF, true))
+    a6.logic_ri(true, 1, 4, 6, must_logic_imm(0x0F0F_0F0F_0F0F_0F0F, true))
+    a6.logic_ri(true, 2, SP, 8, must_logic_imm(std.u64.MAX ^ 0xFu64, true))
+    a6.logic_ri(true, 3, 19, 21, must_logic_imm(0xFFFF_8000_0000_0007, true))
+    end_case(mut cases, "logic_ri", a6, [
+        exp("and_log_imm", "and w3, w5, #0xff"),
+        exp("orr_log_imm", "orr w4, w6, #0x00ff00ff"),
+        exp("eor_log_imm", "eor wsp, w8, #0x55555555"),
+        exp("ands_log_imm", "ands w9, w11, #0xffff0000"),
+        exp("and_log_imm", "and x3, x5, #0x00000000000000ff"),
+        exp("orr_log_imm", "orr x4, x6, #0x0f0f0f0f0f0f0f0f"),
+        exp("eor_log_imm", "eor sp, x8, #0xfffffffffffffff0"),
+        exp("ands_log_imm", "ands x19, x21, #0xffff800000000007"),
+    ])
+    let a7 = begin_case(5u64)
+    a7.logic_ri(false, 1, 3, ZR, must_logic_imm(0x5555_5555, false))
+    a7.logic_ri(true, 1, 4, ZR, must_logic_imm(0x0F0F_0F0F_0F0F_0F0F, true))
+    a7.logic_ri(true, 1, SP, ZR, must_logic_imm(0x5555_5555_5555_5555, true))
+    a7.logic_ri(false, 3, ZR, 5, must_logic_imm(0x00FF_00FF, false))
+    a7.logic_ri(true, 3, ZR, 19, must_logic_imm(0xFFFF_8000_0000_0007, true))
+    end_case(mut cases, "logic_ri_aliases", a7, [
+        exp("mov_orr_log_imm", "mov w3, #0x55555555"),
+        exp("mov_orr_log_imm", "mov x4, #0x0f0f0f0f0f0f0f0f"),
+        exp("mov_orr_log_imm", "mov sp, #0x5555555555555555"),
+        exp("tst_ands_log_imm", "tst w5, #0x00ff00ff"),
+        exp("tst_ands_log_imm", "tst x19, #0xffff800000000007"),
+    ])
+    let a8 = begin_case(4u64)
+    a8.mov_rr(false, 3, 19)
+    a8.mov_rr(false, 27, 5)
+    a8.mov_rr(true, 4, 22)
+    a8.mov_rr(true, 28, 6)
+    end_case(mut cases, "mov_rr", a8, [
+        exp("mov_orr_log_shift", "mov w3, w19"),
+        exp("mov_orr_log_shift", "mov w27, w5"),
+        exp("mov_orr_log_shift", "mov x4, x22"),
+        exp("mov_orr_log_shift", "mov x28, x6"),
+    ])
+    let a9 = begin_case(8u64)
+    a9.movz(false, 3, 0x1234, 0)
+    a9.movz(false, 4, 0, 1)
+    a9.movz(false, 5, 0x5678, 1)
+    a9.movz(true, 6, 0x9ABC, 0)
+    a9.movz(true, 7, 0, 2)
+    a9.movz(true, 8, 0x1234, 1)
+    a9.movz(true, 9, 0x5678, 2)
+    a9.movz(true, 19, 0xDEF0, 3)
+    end_case(mut cases, "movz", a9, [
+        exp("mov_movz", "mov w3, #0x1234"),
+        exp("movz", "movz w4, #0, lsl #16"),
+        exp("mov_movz", "mov w5, #0x56780000"),
+        exp("mov_movz", "mov x6, #0x9abc"),
+        exp("movz", "movz x7, #0, lsl #32"),
+        exp("movz", "movz x8, #0x1234, lsl #16"),
+        exp("movz", "movz x9, #0x5678, lsl #32"),
+        exp("movz", "movz x19, #0xdef0, lsl #48"),
+    ])
+    let a10 = begin_case(6u64)
+    a10.movk(false, 3, 0x1234, 0)
+    a10.movk(false, 4, 0x5678, 1)
+    a10.movk(true, 5, 0x9ABC, 0)
+    a10.movk(true, 6, 0x1234, 1)
+    a10.movk(true, 7, 0x5678, 2)
+    a10.movk(true, 21, 0xDEF0, 3)
+    end_case(mut cases, "movk", a10, [
+        exp("movk", "movk w3, #0x1234"),
+        exp("movk", "movk w4, #0x5678, lsl #16"),
+        exp("movk", "movk x5, #0x9abc"),
+        exp("movk", "movk x6, #0x1234, lsl #16"),
+        exp("movk", "movk x7, #0x5678, lsl #32"),
+        exp("movk", "movk x21, #0xdef0, lsl #48"),
+    ])
+    let a11 = begin_case(9u64)
+    a11.movn(false, 3, 0, 0)
+    a11.movn(false, 4, 0, 1)
+    a11.movn(false, 5, 0xFFFF, 0)
+    a11.movn(false, 6, 0x1234, 1)
+    a11.movn(true, 7, 0, 0)
+    a11.movn(true, 8, 0, 3)
+    a11.movn(true, 9, 0x1234, 1)
+    a11.movn(true, 10, 0x5678, 2)
+    a11.movn(true, 22, 0x9ABC, 3)
+    end_case(mut cases, "movn", a11, [
+        exp("mov_movn", "mov w3, #-1"),
+        exp("movn", "movn w4, #0, lsl #16"),
+        exp("movn", "movn w5, #0xffff"),
+        exp("movn", "movn w6, #0x1234, lsl #16"),
+        exp("mov_movn", "mov x7, #-1"),
+        exp("movn", "movn x8, #0, lsl #48"),
+        exp("movn", "movn x9, #0x1234, lsl #16"),
+        exp("movn", "movn x10, #0x5678, lsl #32"),
+        exp("movn", "movn x22, #0x9abc, lsl #48"),
+    ])
+    let mi32 = begin_case(8u64)
+    mi32.mov_imm(false, 3, 0u64)
+    mi32.mov_imm(false, 4, 0xFFFF_FFFFu64)
+    mi32.mov_imm(false, 5, 0x1234_0000u64)
+    mi32.mov_imm(false, 6, 0xFFFF_1234u64)
+    mi32.mov_imm(false, 7, 0xFFFF_0000u64)
+    mi32.mov_imm(false, 8, 0x5555_5555u64)
+    mi32.mov_imm(false, 9, 0xDEAD_BEEF_1234_5678u64)
+    end_case(mut cases, "mov_imm_32", mi32, [
+        exp("mov_movz", "mov w3, #0"),
+        exp("mov_movn", "mov w4, #-1"),
+        exp("mov_movz", "mov w5, #0x12340000"),
+        exp("movn", "movn w6, #0xedcb"),
+        exp("movz", "movz w7, #0xffff, lsl #16"),
+        exp("mov_orr_log_imm", "mov w8, #0x55555555"),
+        exp("movz", "movz w9, #0x5678"),
+        exp("movk", "movk w9, #0x1234, lsl #16"),
+    ])
+    let mi64 = begin_case(18u64)
+    mi64.mov_imm(true, 3, 0u64)
+    mi64.mov_imm(true, 4, std.u64.MAX)
+    mi64.mov_imm(true, 5, 0x0000_1234_0000_0000u64)
+    mi64.mov_imm(true, 6, 0xFFFF_1234_FFFF_FFFFu64)
+    mi64.mov_imm(true, 7, 0x00FF_00FF_00FF_00FFu64)
+    mi64.mov_imm(true, 8, 0x1234_0000_5678_0000u64)
+    mi64.mov_imm(true, 9, 0xFFFF_1234_FFFF_5678u64)
+    mi64.mov_imm(true, 10, 0xFFFF_0000_FFFF_5678u64)
+    mi64.mov_imm(true, 11, 0xFFFF_1234_0000_5678u64)
+    mi64.mov_imm(true, 19, 0x1234_5678_9ABC_DEF0u64)
+    end_case(mut cases, "mov_imm_64", mi64, [
+        exp("mov_movz", "mov x3, #0"),
+        exp("mov_movn", "mov x4, #-1"),
+        exp("movz", "movz x5, #0x1234, lsl #32"),
+        exp("movn", "movn x6, #0xedcb, lsl #32"),
+        exp("mov_orr_log_imm", "mov x7, #0x00ff00ff00ff00ff"),
+        exp("movz", "movz x8, #0x5678, lsl #16"),
+        exp("movk", "movk x8, #0x1234, lsl #48"),
+        exp("movn", "movn x9, #0xa987"),
+        exp("movk", "movk x9, #0x1234, lsl #32"),
+        exp("movn", "movn x10, #0xa987"),
+        exp("movk", "movk x10, #0x0000, lsl #32"),
+        exp("movz", "movz x11, #0x5678"),
+        exp("movk", "movk x11, #0x1234, lsl #32"),
+        exp("movk", "movk x11, #0xffff, lsl #48"),
+        exp("movz", "movz x19, #0xdef0"),
+        exp("movk", "movk x19, #0x9abc, lsl #16"),
+        exp("movk", "movk x19, #0x5678, lsl #32"),
+        exp("movk", "movk x19, #0x1234, lsl #48"),
+    ])
+}
+
+priv fn register_bitfields_and_alu(mut cases: Cases) needs { std.test.Asserts } {
+    let a0 = begin_case(10u64)
+    a0.ubfm(false, 3, 5, 4, 11)
+    a0.ubfm(true, 4, 6, 7, 19)
+    a0.ubfm(false, 7, 9, 28, 11)
+    a0.ubfm(true, 8, 10, 59, 13)
+    a0.ubfm(false, 11, 13, 3, 11)
+    a0.ubfm(true, 12, 14, 6, 22)
+    a0.ubfm(false, 15, 17, 0, 7)
+    a0.ubfm(false, 16, 18, 0, 15)
+    a0.ubfm(false, 19, 21, 27, 26)
+    a0.ubfm(true, 20, 22, 13, 63)
+    end_case(mut cases, "ubfm", a0, [
+        exp("ubfm", "ubfm w3, w5, #4, #11"),
+        exp("ubfm", "ubfm x4, x6, #7, #19"),
+        exp("ubfiz_ubfm", "ubfiz w7, w9, #4, #12"),
+        exp("ubfiz_ubfm", "ubfiz x8, x10, #5, #14"),
+        exp("ubfx_ubfm", "ubfx w11, w13, #3, #9"),
+        exp("ubfx_ubfm", "ubfx x12, x14, #6, #17"),
+        exp("uxtb_ubfm", "uxtb w15, w17"),
+        exp("uxth_ubfm", "uxth w16, w18"),
+        exp("lsl_ubfm", "lsl w19, w21, #5"),
+        exp("lsr_ubfm", "lsr x20, x22, #13"),
+    ])
+    let a1 = begin_case(12u64)
+    a1.sbfm(false, 3, 5, 4, 11)
+    a1.sbfm(true, 4, 6, 7, 19)
+    a1.sbfm(false, 7, 9, 28, 11)
+    a1.sbfm(true, 8, 10, 59, 13)
+    a1.sbfm(false, 11, 13, 3, 11)
+    a1.sbfm(true, 12, 14, 6, 22)
+    a1.sbfm(false, 15, 17, 0, 7)
+    a1.sbfm(true, 15, 17, 0, 7)
+    a1.sbfm(false, 16, 18, 0, 15)
+    a1.sbfm(true, 16, 18, 0, 15)
+    a1.sbfm(true, 19, 21, 0, 31)
+    a1.sbfm(true, 20, 22, 11, 63)
+    end_case(mut cases, "sbfm", a1, [
+        exp("sbfm", "sbfm w3, w5, #4, #11"),
+        exp("sbfm", "sbfm x4, x6, #7, #19"),
+        exp("sbfiz_sbfm", "sbfiz w7, w9, #4, #12"),
+        exp("sbfiz_sbfm", "sbfiz x8, x10, #5, #14"),
+        exp("sbfx_sbfm", "sbfx w11, w13, #3, #9"),
+        exp("sbfx_sbfm", "sbfx x12, x14, #6, #17"),
+        exp("sxtb_sbfm", "sxtb w15, w17"),
+        exp("sxtb_sbfm", "sxtb x15, w17"),
+        exp("sxth_sbfm", "sxth w16, w18"),
+        exp("sxth_sbfm", "sxth x16, w18"),
+        exp("sxtw_sbfm", "sxtw x19, w21"),
+        exp("asr_sbfm", "asr x20, x22, #11"),
+    ])
+    let a2 = begin_case(8u64)
+    a2.bfm(false, 3, 5, 4, 11)
+    a2.bfm(true, 4, 6, 7, 19)
+    a2.bfm(false, 7, 9, 28, 11)
+    a2.bfm(true, 8, 10, 59, 13)
+    a2.bfm(false, 11, 13, 3, 11)
+    a2.bfm(true, 12, 14, 6, 22)
+    a2.bfm(false, 15, ZR, 28, 11)
+    a2.bfm(true, 19, ZR, 59, 13)
+    end_case(mut cases, "bfm", a2, [
+        exp("bfm", "bfm w3, w5, #4, #11"),
+        exp("bfm", "bfm x4, x6, #7, #19"),
+        exp("bfi_bfm", "bfi w7, w9, #4, #12"),
+        exp("bfi_bfm", "bfi x8, x10, #5, #14"),
+        exp("bfxil_bfm", "bfxil w11, w13, #3, #9"),
+        exp("bfxil_bfm", "bfxil x12, x14, #6, #17"),
+        exp("bfc_bfm", "bfc w15, #4, #12"),
+        exp("bfc_bfm", "bfc x19, #5, #14"),
+    ])
+    let a3 = begin_case(4u64)
+    a3.bfxil0(3, 5, 8)
+    a3.bfxil0(4, 6, 16)
+    a3.bfxil0(19, 21, 32)
+    a3.bfxil0(22, 24, 47)
+    end_case(mut cases, "bfxil0", a3, [
+        exp("bfxil_bfm", "bfxil x3, x5, #0, #8"),
+        exp("bfxil_bfm", "bfxil x4, x6, #0, #16"),
+        exp("bfxil_bfm", "bfxil x19, x21, #0, #32"),
+        exp("bfxil_bfm", "bfxil x22, x24, #0, #47"),
+    ])
+    let a4 = begin_case(4u64)
+    a4.ubfx(3, 5, 0, 8)
+    a4.ubfx(4, 6, 5, 12)
+    a4.ubfx(19, 21, 32, 16)
+    a4.ubfx(22, 24, 48, 15)
+    end_case(mut cases, "ubfx", a4, [
+        exp("ubfx_ubfm", "ubfx x3, x5, #0, #8"),
+        exp("ubfx_ubfm", "ubfx x4, x6, #5, #12"),
+        exp("ubfx_ubfm", "ubfx x19, x21, #32, #16"),
+        exp("ubfx_ubfm", "ubfx x22, x24, #48, #15"),
+    ])
+    let a5 = begin_case(8u64)
+    a5.lsl_i(false, 3, 5, 0)
+    a5.lsl_i(false, 4, 6, 1)
+    a5.lsl_i(false, 7, 9, 13)
+    a5.lsl_i(false, 11, 13, 31)
+    a5.lsl_i(true, 3, 5, 0)
+    a5.lsl_i(true, 4, 6, 1)
+    a5.lsl_i(true, 19, 21, 29)
+    a5.lsl_i(true, 22, 24, 63)
+    end_case(mut cases, "lsl_i", a5, [
+        exp("lsr_ubfm", "lsr w3, w5, #0"),
+        exp("lsl_ubfm", "lsl w4, w6, #1"),
+        exp("lsl_ubfm", "lsl w7, w9, #13"),
+        exp("lsl_ubfm", "lsl w11, w13, #31"),
+        exp("lsr_ubfm", "lsr x3, x5, #0"),
+        exp("lsl_ubfm", "lsl x4, x6, #1"),
+        exp("lsl_ubfm", "lsl x19, x21, #29"),
+        exp("lsl_ubfm", "lsl x22, x24, #63"),
+    ])
+    let a6 = begin_case(6u64)
+    a6.lsr_i(false, 3, 5, 0)
+    a6.lsr_i(false, 4, 6, 7)
+    a6.lsr_i(false, 7, 9, 31)
+    a6.lsr_i(true, 11, 13, 0)
+    a6.lsr_i(true, 19, 21, 19)
+    a6.lsr_i(true, 22, 24, 63)
+    end_case(mut cases, "lsr_i", a6, [
+        exp("lsr_ubfm", "lsr w3, w5, #0"),
+        exp("lsr_ubfm", "lsr w4, w6, #7"),
+        exp("lsr_ubfm", "lsr w7, w9, #31"),
+        exp("lsr_ubfm", "lsr x11, x13, #0"),
+        exp("lsr_ubfm", "lsr x19, x21, #19"),
+        exp("lsr_ubfm", "lsr x22, x24, #63"),
+    ])
+    let a7 = begin_case(6u64)
+    a7.asr_i(false, 3, 5, 0)
+    a7.asr_i(false, 4, 6, 7)
+    a7.asr_i(false, 7, 9, 31)
+    a7.asr_i(true, 11, 13, 0)
+    a7.asr_i(true, 19, 21, 19)
+    a7.asr_i(true, 22, 24, 63)
+    end_case(mut cases, "asr_i", a7, [
+        exp("asr_sbfm", "asr w3, w5, #0"),
+        exp("asr_sbfm", "asr w4, w6, #7"),
+        exp("asr_sbfm", "asr w7, w9, #31"),
+        exp("asr_sbfm", "asr x11, x13, #0"),
+        exp("asr_sbfm", "asr x19, x21, #19"),
+        exp("asr_sbfm", "asr x22, x24, #63"),
+    ])
+    let a8 = begin_case(6u64)
+    a8.ror_i(false, 3, 5, 1)
+    a8.ror_i(false, 4, 6, 11)
+    a8.ror_i(false, 7, 9, 31)
+    a8.ror_i(true, 11, 13, 1)
+    a8.ror_i(true, 19, 21, 29)
+    a8.ror_i(true, 22, 24, 63)
+    end_case(mut cases, "ror_i", a8, [
+        exp("ror_extr", "ror w3, w5, #1"),
+        exp("ror_extr", "ror w4, w6, #11"),
+        exp("ror_extr", "ror w7, w9, #31"),
+        exp("ror_extr", "ror x11, x13, #1"),
+        exp("ror_extr", "ror x19, x21, #29"),
+        exp("ror_extr", "ror x22, x24, #63"),
+    ])
+    let sv = begin_case(12u64)
+    sv.shiftv(false, 8, 3, 5, 7)
+    sv.shiftv(false, 9, 4, 6, 8)
+    sv.shiftv(false, 10, 9, 11, 13)
+    sv.shiftv(false, 11, 14, 16, 18)
+    sv.shiftv(true, 8, 3, 5, 7)
+    sv.shiftv(true, 9, 4, 6, 8)
+    sv.shiftv(true, 10, 9, 11, 13)
+    sv.shiftv(true, 11, 14, 16, 18)
+    sv.shiftv(false, 8, 19, 21, 23)
+    sv.shiftv(false, 9, 20, 22, 24)
+    sv.shiftv(true, 10, 19, 21, 23)
+    sv.shiftv(true, 11, 20, 22, 24)
+    end_case(mut cases, "shiftv", sv, [
+        exp("lslv", "lslv w3, w5, w7"),
+        exp("lsrv", "lsrv w4, w6, w8"),
+        exp("asrv", "asrv w9, w11, w13"),
+        exp("rorv", "rorv w14, w16, w18"),
+        exp("lslv", "lslv x3, x5, x7"),
+        exp("lsrv", "lsrv x4, x6, x8"),
+        exp("asrv", "asrv x9, x11, x13"),
+        exp("rorv", "rorv x14, x16, x18"),
+        exp("lsl_lslv", "lsl w19, w21, w23"),
+        exp("lsr_lsrv", "lsr w20, w22, w24"),
+        exp("asr_asrv", "asr x19, x21, x23"),
+        exp("ror_rorv", "ror x20, x22, x24"),
+    ])
+    let a9 = begin_case(7u64)
+    a9.csel(false, 3, 5, 7, EQ)
+    a9.csel(false, 4, 6, 8, HS)
+    a9.csel(false, 9, 11, 13, LT)
+    a9.csel(true, 3, 5, 7, NE)
+    a9.csel(true, 4, 6, 8, LO)
+    a9.csel(true, 19, 21, 23, GT)
+    a9.csel(true, 20, 22, 24, LE)
+    end_case(mut cases, "csel", a9, [
+        exp("csel", "csel w3, w5, w7, eq"),
+        exp("csel", "csel w4, w6, w8, hs"),
+        exp("csel", "csel w9, w11, w13, lt"),
+        exp("csel", "csel x3, x5, x7, ne"),
+        exp("csel", "csel x4, x6, x8, lo"),
+        exp("csel", "csel x19, x21, x23, gt"),
+        exp("csel", "csel x20, x22, x24, le"),
+    ])
+    let a10 = begin_case(6u64)
+    a10.csinc(false, 3, 5, 7, MI)
+    a10.csinc(true, 4, 6, 8, VC)
+    a10.csinc(false, 9, 11, 11, NE)
+    a10.csinc(true, 12, 14, 14, LS)
+    a10.csinc(false, 15, ZR, ZR, LT)
+    a10.csinc(true, 19, ZR, ZR, VC)
+    end_case(mut cases, "csinc", a10, [
+        exp("csinc", "csinc w3, w5, w7, mi"),
+        exp("csinc", "csinc x4, x6, x8, vc"),
+        exp("cinc_csinc", "cinc w9, w11, eq"),
+        exp("cinc_csinc", "cinc x12, x14, hi"),
+        exp("cset_csinc", "cset w15, ge"),
+        exp("cset_csinc", "cset x19, vs"),
+    ])
+    let a11 = begin_case(14u64)
+    a11.cset(3, EQ)
+    a11.cset(4, NE)
+    a11.cset(5, HS)
+    a11.cset(6, LO)
+    a11.cset(7, MI)
+    a11.cset(8, PL)
+    a11.cset(9, VS)
+    a11.cset(10, VC)
+    a11.cset(11, HI)
+    a11.cset(12, LS)
+    a11.cset(13, GE)
+    a11.cset(14, LT)
+    a11.cset(19, GT)
+    a11.cset(22, LE)
+    end_case(mut cases, "cset", a11, [
+        exp("cset_csinc", "cset w3, eq"),
+        exp("cset_csinc", "cset w4, ne"),
+        exp("cset_csinc", "cset w5, hs"),
+        exp("cset_csinc", "cset w6, lo"),
+        exp("cset_csinc", "cset w7, mi"),
+        exp("cset_csinc", "cset w8, pl"),
+        exp("cset_csinc", "cset w9, vs"),
+        exp("cset_csinc", "cset w10, vc"),
+        exp("cset_csinc", "cset w11, hi"),
+        exp("cset_csinc", "cset w12, ls"),
+        exp("cset_csinc", "cset w13, ge"),
+        exp("cset_csinc", "cset w14, lt"),
+        exp("cset_csinc", "cset w19, gt"),
+        exp("cset_csinc", "cset w22, le"),
+    ])
+    let a12 = begin_case(4u64)
+    a12.cneg(false, 3, 5, EQ)
+    a12.cneg(false, 4, 6, NE)
+    a12.cneg(true, 19, 21, LT)
+    a12.cneg(true, 20, 22, MI)
+    end_case(mut cases, "cneg", a12, [
+        exp("cneg_csneg", "cneg w3, w5, eq"),
+        exp("cneg_csneg", "cneg w4, w6, ne"),
+        exp("cneg_csneg", "cneg x19, x21, lt"),
+        exp("cneg_csneg", "cneg x20, x22, mi"),
+    ])
+    let a13 = begin_case(2u64)
+    a13.clz(false, 3, 19)
+    a13.clz(true, 4, 22)
+    end_case(mut cases, "clz", a13, [
+        exp("clz_int", "clz w3, w19"),
+        exp("clz_int", "clz x4, x22"),
+    ])
+    let a14 = begin_case(2u64)
+    a14.rbit(false, 3, 19)
+    a14.rbit(true, 4, 22)
+    end_case(mut cases, "rbit", a14, [
+        exp("rbit_int", "rbit w3, w19"),
+        exp("rbit_int", "rbit x4, x22"),
+    ])
+    let a15 = begin_case(2u64)
+    a15.rev(false, 3, 19)
+    a15.rev(true, 4, 22)
+    end_case(mut cases, "rev", a15, [
+        exp("rev", "rev w3, w19"),
+        exp("rev", "rev x4, x22"),
+    ])
+    let a16 = begin_case(2u64)
+    a16.mul(false, 3, 5, 19)
+    a16.mul(true, 4, 6, 22)
+    end_case(mut cases, "mul", a16, [
+        exp("mul_madd", "mul w3, w5, w19"),
+        exp("mul_madd", "mul x4, x6, x22"),
+    ])
+    let a17 = begin_case(2u64)
+    a17.smulh(3, 5, 7)
+    a17.smulh(19, 21, 23)
+    end_case(mut cases, "smulh", a17, [
+        exp("smulh", "smulh x3, x5, x7"),
+        exp("smulh", "smulh x19, x21, x23"),
+    ])
+    let a18 = begin_case(2u64)
+    a18.umulh(3, 5, 7)
+    a18.umulh(19, 21, 23)
+    end_case(mut cases, "umulh", a18, [
+        exp("umulh", "umulh x3, x5, x7"),
+        exp("umulh", "umulh x19, x21, x23"),
+    ])
+    let a19 = begin_case(2u64)
+    a19.udiv(false, 3, 5, 19)
+    a19.udiv(true, 4, 6, 22)
+    end_case(mut cases, "udiv", a19, [
+        exp("udiv", "udiv w3, w5, w19"),
+        exp("udiv", "udiv x4, x6, x22"),
+    ])
+    let a20 = begin_case(2u64)
+    a20.sdiv(false, 3, 5, 19)
+    a20.sdiv(true, 4, 6, 22)
+    end_case(mut cases, "sdiv", a20, [
+        exp("sdiv", "sdiv w3, w5, w19"),
+        exp("sdiv", "sdiv x4, x6, x22"),
+    ])
+    let a21 = begin_case(4u64)
+    a21.msub(false, 3, 5, 7, 9)
+    a21.msub(true, 4, 6, 8, 19)
+    a21.msub(false, 11, 13, 15, ZR)
+    a21.msub(true, 20, 22, 24, ZR)
+    end_case(mut cases, "msub", a21, [
+        exp("msub", "msub w3, w5, w7, w9"),
+        exp("msub", "msub x4, x6, x8, x19"),
+        exp("mneg_msub", "mneg w11, w13, w15"),
+        exp("mneg_msub", "mneg x20, x22, x24"),
+    ])
+}
+
+priv fn register_scalar_fp_and_add_imm(mut cases: Cases) needs { std.test.Asserts } {
+    let a0 = begin_case(2u64)
+    a0.fmov_gf(false, 3, 5)
+    a0.fmov_gf(true, 19, 21)
+    end_case(mut cases, "fmov_gf", a0, [
+        exp("fmov_float_gen", "fmov s3, w5"),
+        exp("fmov_float_gen", "fmov d19, x21"),
+    ])
+    let a1 = begin_case(2u64)
+    a1.fmov_fg(false, 3, 5)
+    a1.fmov_fg(true, 19, 21)
+    end_case(mut cases, "fmov_fg", a1, [
+        exp("fmov_float_gen", "fmov w3, s5"),
+        exp("fmov_float_gen", "fmov x19, d21"),
+    ])
+    let a2 = begin_case(4u64)
+    a2.scvtf_gp(false, false, 3, 5)
+    a2.scvtf_gp(false, true, 4, 6)
+    a2.scvtf_gp(true, false, 19, 21)
+    a2.scvtf_gp(true, true, 20, 22)
+    end_case(mut cases, "scvtf_gp", a2, [
+        exp("scvtf_float_int", "scvtf s3, w5"),
+        exp("scvtf_float_int", "scvtf d4, w6"),
+        exp("scvtf_float_int", "scvtf s19, x21"),
+        exp("scvtf_float_int", "scvtf d20, x22"),
+    ])
+    let a3 = begin_case(2u64)
+    a3.fcmp(false, 5, 7)
+    a3.fcmp(true, 19, 23)
+    end_case(mut cases, "fcmp", a3, [
+        exp("fcmp_float", "fcmp s5, s7"),
+        exp("fcmp_float", "fcmp d19, d23"),
+    ])
+    let a4 = begin_case(2u64)
+    a4.fcmp_zero(false, 5)
+    a4.fcmp_zero(true, 19)
+    end_case(mut cases, "fcmp_zero", a4, [
+        exp("fcmp_float", "fcmp s5, #0.0"),
+        exp("fcmp_float", "fcmp d19, #0.0"),
+    ])
+    let a5 = begin_case(2u64)
+    a5.s_fadd(false, 3, 5, 7)
+    a5.s_fadd(true, 19, 21, 23)
+    end_case(mut cases, "s_fadd", a5, [
+        exp("fadd_float", "fadd s3, s5, s7"),
+        exp("fadd_float", "fadd d19, d21, d23"),
+    ])
+    let a6 = begin_case(2u64)
+    a6.s_fsub(false, 3, 5, 7)
+    a6.s_fsub(true, 19, 21, 23)
+    end_case(mut cases, "s_fsub", a6, [
+        exp("fsub_float", "fsub s3, s5, s7"),
+        exp("fsub_float", "fsub d19, d21, d23"),
+    ])
+    let a7 = begin_case(2u64)
+    a7.s_fmul(false, 3, 5, 7)
+    a7.s_fmul(true, 19, 21, 23)
+    end_case(mut cases, "s_fmul", a7, [
+        exp("fmul_float", "fmul s3, s5, s7"),
+        exp("fmul_float", "fmul d19, d21, d23"),
+    ])
+    let a8 = begin_case(2u64)
+    a8.s_fdiv(false, 3, 5, 7)
+    a8.s_fdiv(true, 19, 21, 23)
+    end_case(mut cases, "s_fdiv", a8, [
+        exp("fdiv_float", "fdiv s3, s5, s7"),
+        exp("fdiv_float", "fdiv d19, d21, d23"),
+    ])
+    let a9 = begin_case(2u64)
+    a9.fcvt_d_s(3, 5)
+    a9.fcvt_d_s(21, 27)
+    end_case(mut cases, "fcvt_d_s", a9, [
+        exp("fcvt_float", "fcvt d3, s5"),
+        exp("fcvt_float", "fcvt d21, s27"),
+    ])
+    let a10 = begin_case(2u64)
+    a10.fcvt_s_d(3, 5)
+    a10.fcvt_s_d(21, 27)
+    end_case(mut cases, "fcvt_s_d", a10, [
+        exp("fcvt_float", "fcvt s3, d5"),
+        exp("fcvt_float", "fcvt s21, d27"),
+    ])
+    let a11 = begin_case(2u64)
+    a11.frintn_d(3, 5)
+    a11.frintn_d(21, 27)
+    end_case(mut cases, "frintn_d", a11, [
+        exp("frintn_float", "frintn d3, d5"),
+        exp("frintn_float", "frintn d21, d27"),
+    ])
+    let a12 = begin_case(2u64)
+    a12.frintz_d(3, 5)
+    a12.frintz_d(21, 27)
+    end_case(mut cases, "frintz_d", a12, [
+        exp("frintz_float", "frintz d3, d5"),
+        exp("frintz_float", "frintz d21, d27"),
+    ])
+    let a13 = begin_case(2u64)
+    a13.fcvtzs_d(false, 3, 19)
+    a13.fcvtzs_d(true, 4, 21)
+    end_case(mut cases, "fcvtzs_d", a13, [
+        exp("fcvtzs_float_int", "fcvtzs w3, d19"),
+        exp("fcvtzs_float_int", "fcvtzs x4, d21"),
+    ])
+    assert XS == 17u32
+    let ai32 = begin_case(13u64)
+    ai32.add_imm(false, 3, 5, 0i64)
+    ai32.add_imm(false, 3, 5, 0x123i64)
+    ai32.add_imm(false, 4, 6, -0x123i64)
+    ai32.add_imm(false, 7, 9, 0x25_000i64)
+    ai32.add_imm(false, 8, 10, -0x25_000i64)
+    ai32.add_imm(false, 11, 13, 0x1234_5678i64)
+    ai32.add_imm(false, 12, 14, -0x1234_5678i64)
+    ai32.add_imm(false, 15, 16, 0x5555_5555i64)
+    end_case(mut cases, "add_imm_32", ai32, [
+        exp("add_addsub_imm", "add w3, w5, #0"),
+        exp("add_addsub_imm", "add w3, w5, #0x123"),
+        exp("sub_addsub_imm", "sub w4, w6, #0x123"),
+        exp("add_addsub_imm", "add w7, w9, #0x25, lsl #12"),
+        exp("sub_addsub_imm", "sub w8, w10, #0x25, lsl #12"),
+        exp("movz", "movz w17, #0x5678"),
+        exp("movk", "movk w17, #0x1234, lsl #16"),
+        exp("add_addsub_shift", "add w11, w13, w17"),
+        exp("movz", "movz w17, #0xa988"),
+        exp("movk", "movk w17, #0xedcb, lsl #16"),
+        exp("add_addsub_shift", "add w12, w14, w17"),
+        exp("mov_orr_log_imm", "mov w17, #0x55555555"),
+        exp("add_addsub_shift", "add w15, w16, w17"),
+    ])
+    let ai64 = begin_case(12u64)
+    ai64.add_imm(true, 3, 5, 0x123i64)
+    ai64.add_imm(true, 4, 6, -0x123i64)
+    ai64.add_imm(true, 7, 9, 0x25_000i64)
+    ai64.add_imm(true, 8, 10, -0x25_000i64)
+    ai64.add_imm(true, 11, 13, 0x1234_5678i64)
+    ai64.add_imm(true, 12, 14, -0x1234_5678i64)
+    ai64.add_imm(true, 19, 21, 0x5555_5555_5555_5555i64)
+    end_case(mut cases, "add_imm_64", ai64, [
+        exp("add_addsub_imm", "add x3, x5, #0x123"),
+        exp("sub_addsub_imm", "sub x4, x6, #0x123"),
+        exp("add_addsub_imm", "add x7, x9, #0x25, lsl #12"),
+        exp("sub_addsub_imm", "sub x8, x10, #0x25, lsl #12"),
+        exp("movz", "movz x17, #0x5678"),
+        exp("movk", "movk x17, #0x1234, lsl #16"),
+        exp("add_addsub_shift", "add x11, x13, x17"),
+        exp("movn", "movn x17, #0x5677"),
+        exp("movk", "movk x17, #0xedcb, lsl #16"),
+        exp("add_addsub_shift", "add x12, x14, x17"),
+        exp("mov_orr_log_imm", "mov x17, #0x5555555555555555"),
+        exp("add_addsub_shift", "add x19, x21, x17"),
+    ])
+}
+
+priv fn register_loads_stores_barriers_sysregs(mut cases: Cases) needs { std.test.Asserts } {
+    let a0 = begin_case(10u64)
+    a0.ldst_ui(true, 8, 3, 5, 7)
+    a0.ldst_ui(false, 8, 4, 6, 4095)
+    a0.ldst_ui(true, 16, 7, 9, 14)
+    a0.ldst_ui(false, 16, 8, 10, 8190)
+    a0.ldst_ui(true, 32, 11, 13, 28)
+    a0.ldst_ui(false, 32, 12, SP, 16380)
+    a0.ldst_ui(true, 64, 14, 16, 56)
+    a0.ldst_ui(false, 64, 15, 18, 32760)
+    a0.ldst_ui(true, 128, 19, 21, 112)
+    a0.ldst_ui(false, 128, 20, SP, 65520)
+    end_case(mut cases, "ldst_ui", a0, [
+        exp("ldrb_imm", "ldrb w3, [x5, #7]"),
+        exp("strb_imm", "strb w4, [x6, #4095]"),
+        exp("ldrh_imm", "ldrh w7, [x9, #14]"),
+        exp("strh_imm", "strh w8, [x10, #8190]"),
+        exp("ldr_imm_gen", "ldr w11, [x13, #28]"),
+        exp("str_imm_gen", "str w12, [sp, #16380]"),
+        exp("ldr_imm_gen", "ldr x14, [x16, #56]"),
+        exp("str_imm_gen", "str x15, [x18, #32760]"),
+        exp("ldr_imm_fpsimd", "ldr q19, [x21, #112]"),
+        exp("str_imm_fpsimd", "str q20, [sp, #65520]"),
+    ])
+    let a1 = begin_case(5u64)
+    a1.ldr(8, 3, 5, 0)
+    a1.ldr(16, 4, 6, 18)
+    a1.ldr(32, 7, 9, 36)
+    a1.ldr(64, 11, SP, 72)
+    a1.ldr(128, 19, 21, 144)
+    end_case(mut cases, "ldr", a1, [
+        exp("ldrb_imm", "ldrb w3, [x5]"),
+        exp("ldrh_imm", "ldrh w4, [x6, #18]"),
+        exp("ldr_imm_gen", "ldr w7, [x9, #36]"),
+        exp("ldr_imm_gen", "ldr x11, [sp, #72]"),
+        exp("ldr_imm_fpsimd", "ldr q19, [x21, #144]"),
+    ])
+    let a2 = begin_case(5u64)
+    a2.str(8, 3, 5, 0)
+    a2.str(16, 4, 6, 18)
+    a2.str(32, 7, 9, 36)
+    a2.str(64, 11, SP, 72)
+    a2.str(128, 19, 21, 144)
+    end_case(mut cases, "str", a2, [
+        exp("strb_imm", "strb w3, [x5]"),
+        exp("strh_imm", "strh w4, [x6, #18]"),
+        exp("str_imm_gen", "str w7, [x9, #36]"),
+        exp("str_imm_gen", "str x11, [sp, #72]"),
+        exp("str_imm_fpsimd", "str q19, [x21, #144]"),
+    ])
+    let a3 = begin_case(5u64)
+    a3.stp_x(3, 4, 5, 0)
+    a3.stp_x(6, 7, 8, 24)
+    a3.stp_x(9, 10, 11, -48)
+    a3.stp_x(12, 13, SP, -512)
+    a3.stp_x(19, 20, 21, 504)
+    end_case(mut cases, "stp_x", a3, [
+        exp("stp_gen", "stp x3, x4, [x5]"),
+        exp("stp_gen", "stp x6, x7, [x8, #24]"),
+        exp("stp_gen", "stp x9, x10, [x11, #-48]"),
+        exp("stp_gen", "stp x12, x13, [sp, #-512]"),
+        exp("stp_gen", "stp x19, x20, [x21, #504]"),
+    ])
+    let a4 = begin_case(5u64)
+    a4.ldp_x(3, 4, 5, 0)
+    a4.ldp_x(6, 7, 8, 24)
+    a4.ldp_x(9, 10, 11, -48)
+    a4.ldp_x(12, 13, SP, -512)
+    a4.ldp_x(19, 20, 21, 504)
+    end_case(mut cases, "ldp_x", a4, [
+        exp("ldp_gen", "ldp x3, x4, [x5]"),
+        exp("ldp_gen", "ldp x6, x7, [x8, #24]"),
+        exp("ldp_gen", "ldp x9, x10, [x11, #-48]"),
+        exp("ldp_gen", "ldp x12, x13, [sp, #-512]"),
+        exp("ldp_gen", "ldp x19, x20, [x21, #504]"),
+    ])
+    let a5 = begin_case(5u64)
+    a5.stp_q(3, 4, 5, 0)
+    a5.stp_q(6, 7, 8, 48)
+    a5.stp_q(9, 10, 11, -96)
+    a5.stp_q(12, 13, SP, -1024)
+    a5.stp_q(19, 20, 21, 1008)
+    end_case(mut cases, "stp_q", a5, [
+        exp("stp_fpsimd", "stp q3, q4, [x5]"),
+        exp("stp_fpsimd", "stp q6, q7, [x8, #48]"),
+        exp("stp_fpsimd", "stp q9, q10, [x11, #-96]"),
+        exp("stp_fpsimd", "stp q12, q13, [sp, #-1024]"),
+        exp("stp_fpsimd", "stp q19, q20, [x21, #1008]"),
+    ])
+    let a6 = begin_case(5u64)
+    a6.ldp_q(3, 4, 5, 0)
+    a6.ldp_q(6, 7, 8, 48)
+    a6.ldp_q(9, 10, 11, -96)
+    a6.ldp_q(12, 13, SP, -1024)
+    a6.ldp_q(19, 20, 21, 1008)
+    end_case(mut cases, "ldp_q", a6, [
+        exp("ldp_fpsimd", "ldp q3, q4, [x5]"),
+        exp("ldp_fpsimd", "ldp q6, q7, [x8, #48]"),
+        exp("ldp_fpsimd", "ldp q9, q10, [x11, #-96]"),
+        exp("ldp_fpsimd", "ldp q12, q13, [sp, #-1024]"),
+        exp("ldp_fpsimd", "ldp q19, q20, [x21, #1008]"),
+    ])
+    let a7 = begin_case(5u64)
+    a7.ldur_q(3, 5, 0)
+    a7.ldur_q(4, 6, 29)
+    a7.ldur_q(7, 9, -37)
+    a7.ldur_q(11, SP, -256)
+    a7.ldur_q(19, 21, 255)
+    end_case(mut cases, "ldur_q", a7, [
+        exp("ldur_fpsimd", "ldur q3, [x5]"),
+        exp("ldur_fpsimd", "ldur q4, [x6, #29]"),
+        exp("ldur_fpsimd", "ldur q7, [x9, #-37]"),
+        exp("ldur_fpsimd", "ldur q11, [sp, #-256]"),
+        exp("ldur_fpsimd", "ldur q19, [x21, #255]"),
+    ])
+    let a8 = begin_case(5u64)
+    a8.stur_q(3, 5, 0)
+    a8.stur_q(4, 6, 29)
+    a8.stur_q(7, 9, -37)
+    a8.stur_q(11, SP, -256)
+    a8.stur_q(19, 21, 255)
+    end_case(mut cases, "stur_q", a8, [
+        exp("stur_fpsimd", "stur q3, [x5]"),
+        exp("stur_fpsimd", "stur q4, [x6, #29]"),
+        exp("stur_fpsimd", "stur q7, [x9, #-37]"),
+        exp("stur_fpsimd", "stur q11, [sp, #-256]"),
+        exp("stur_fpsimd", "stur q19, [x21, #255]"),
+    ])
+    let a9 = begin_case(4u64)
+    a9.ldapr(8, 3, 5)
+    a9.ldapr(16, 4, 6)
+    a9.ldapr(32, 7, SP)
+    a9.ldapr(64, 19, 21)
+    end_case(mut cases, "ldapr", a9, [
+        exp("ldaprb", "ldaprb w3, [x5]"),
+        exp("ldaprh", "ldaprh w4, [x6]"),
+        exp("ldapr", "ldapr w7, [sp]"),
+        exp("ldapr", "ldapr x19, [x21]"),
+    ])
+    let a10 = begin_case(4u64)
+    a10.stlr(8, 3, 5)
+    a10.stlr(16, 4, 6)
+    a10.stlr(32, 7, SP)
+    a10.stlr(64, 19, 21)
+    end_case(mut cases, "stlr", a10, [
+        exp("stlrb", "stlrb w3, [x5]"),
+        exp("stlrh", "stlrh w4, [x6]"),
+        exp("stlr", "stlr w7, [sp]"),
+        exp("stlr", "stlr x19, [x21]"),
+    ])
+    let a11 = begin_case(8u64)
+    a11.ldur_stur(true, 8, 3, 5, -13)
+    a11.ldur_stur(false, 8, 4, 6, 19)
+    a11.ldur_stur(true, 16, 7, 9, -256)
+    a11.ldur_stur(false, 16, 8, 10, 255)
+    a11.ldur_stur(true, 32, 11, 13, 0)
+    a11.ldur_stur(false, 32, 12, SP, -21)
+    a11.ldur_stur(true, 64, 19, 21, 37)
+    a11.ldur_stur(false, 64, 20, 22, -43)
+    end_case(mut cases, "ldur_stur", a11, [
+        exp("ldurb", "ldurb w3, [x5, #-13]"),
+        exp("sturb", "sturb w4, [x6, #19]"),
+        exp("ldurh", "ldurh w7, [x9, #-256]"),
+        exp("sturh", "sturh w8, [x10, #255]"),
+        exp("ldur_gen", "ldur w11, [x13]"),
+        exp("stur_gen", "stur w12, [sp, #-21]"),
+        exp("ldur_gen", "ldur x19, [x21, #37]"),
+        exp("stur_gen", "stur x20, [x22, #-43]"),
+    ])
+    let a12 = begin_case(11u64)
+    a12.ldst_reg(true, 8, 3, 5, 6, false)
+    a12.ldst_reg(false, 8, 4, 5, 6, false)
+    a12.ldst_reg(true, 16, 7, 9, 10, false)
+    a12.ldst_reg(true, 16, 7, 9, 10, true)
+    a12.ldst_reg(false, 16, 8, 9, 10, true)
+    a12.ldst_reg(true, 32, 11, 13, 14, false)
+    a12.ldst_reg(true, 32, 11, 13, 14, true)
+    a12.ldst_reg(false, 32, 12, 13, 14, true)
+    a12.ldst_reg(true, 64, 19, 21, 22, false)
+    a12.ldst_reg(true, 64, 19, 21, 22, true)
+    a12.ldst_reg(false, 64, 20, 21, 22, true)
+    end_case(mut cases, "ldst_reg", a12, [
+        exp("ldrb_reg", "ldrb w3, [x5, x6]"),
+        exp("strb_reg", "strb w4, [x5, x6]"),
+        exp("ldrh_reg", "ldrh w7, [x9, x10]"),
+        exp("ldrh_reg", "ldrh w7, [x9, x10, lsl #1]"),
+        exp("strh_reg", "strh w8, [x9, x10, lsl #1]"),
+        exp("ldr_reg_gen", "ldr w11, [x13, x14]"),
+        exp("ldr_reg_gen", "ldr w11, [x13, x14, lsl #2]"),
+        exp("str_reg_gen", "str w12, [x13, x14, lsl #2]"),
+        exp("ldr_reg_gen", "ldr x19, [x21, x22]"),
+        exp("ldr_reg_gen", "ldr x19, [x21, x22, lsl #3]"),
+        exp("str_reg_gen", "str x20, [x21, x22, lsl #3]"),
+    ])
+    let a13 = begin_case(8u64)
+    a13.ldapur_stlur(true, 8, 3, 5, -13)
+    a13.ldapur_stlur(false, 8, 4, 6, 19)
+    a13.ldapur_stlur(true, 16, 7, 9, -256)
+    a13.ldapur_stlur(false, 16, 8, 10, 255)
+    a13.ldapur_stlur(true, 32, 11, 13, 0)
+    a13.ldapur_stlur(false, 32, 12, SP, -21)
+    a13.ldapur_stlur(true, 64, 19, 21, 37)
+    a13.ldapur_stlur(false, 64, 20, 22, -43)
+    end_case(mut cases, "ldapur_stlur", a13, [
+        exp("ldapurb", "ldapurb w3, [x5, #-13]"),
+        exp("stlurb", "stlurb w4, [x6, #19]"),
+        exp("ldapurh", "ldapurh w7, [x9, #-256]"),
+        exp("stlurh", "stlurh w8, [x10, #255]"),
+        exp("ldapur_gen", "ldapur w11, [x13]"),
+        exp("stlur_gen", "stlur w12, [sp, #-21]"),
+        exp("ldapur_gen", "ldapur x19, [x21, #37]"),
+        exp("stlur_gen", "stlur x20, [x22, #-43]"),
+    ])
+    let a14 = begin_case(3u64)
+    a14.str_pre(3, 5, -16)
+    a14.str_pre(4, SP, -256)
+    a14.str_pre(19, 21, 255)
+    end_case(mut cases, "str_pre", a14, [
+        exp("str_imm_gen", "str x3, [x5, #-16]!"),
+        exp("str_imm_gen", "str x4, [sp, #-256]!"),
+        exp("str_imm_gen", "str x19, [x21, #255]!"),
+    ])
+    let a15 = begin_case(3u64)
+    a15.ldr_post(3, 5, 16)
+    a15.ldr_post(4, SP, -256)
+    a15.ldr_post(19, 21, 255)
+    end_case(mut cases, "ldr_post", a15, [
+        exp("ldr_imm_gen", "ldr x3, [x5], #16"),
+        exp("ldr_imm_gen", "ldr x4, [sp], #-256"),
+        exp("ldr_imm_gen", "ldr x19, [x21], #255"),
+    ])
+    let a16 = begin_case(3u64)
+    a16.stp_pre(3, 4, SP, -32)
+    a16.stp_pre(6, 7, 8, -512)
+    a16.stp_pre(19, 20, 21, 504)
+    end_case(mut cases, "stp_pre", a16, [
+        exp("stp_gen", "stp x3, x4, [sp, #-32]!"),
+        exp("stp_gen", "stp x6, x7, [x8, #-512]!"),
+        exp("stp_gen", "stp x19, x20, [x21, #504]!"),
+    ])
+    let a17 = begin_case(3u64)
+    a17.ldp_post(3, 4, SP, 32)
+    a17.ldp_post(6, 7, 8, -512)
+    a17.ldp_post(19, 20, 21, 504)
+    end_case(mut cases, "ldp_post", a17, [
+        exp("ldp_gen", "ldp x3, x4, [sp], #32"),
+        exp("ldp_gen", "ldp x6, x7, [x8], #-512"),
+        exp("ldp_gen", "ldp x19, x20, [x21], #504"),
+    ])
+    let b_dmb_ish = begin_case(1u64)
+    b_dmb_ish.dmb_ish()
+    end_one(mut cases, "dmb_ish", "dmb", "dmb ish", b_dmb_ish)
+    let b_dmb_ishld = begin_case(1u64)
+    b_dmb_ishld.dmb_ishld()
+    end_one(mut cases, "dmb_ishld", "dmb", "dmb ishld", b_dmb_ishld)
+    let b_dmb_ishst = begin_case(1u64)
+    b_dmb_ishst.dmb_ishst()
+    end_one(mut cases, "dmb_ishst", "dmb", "dmb ishst", b_dmb_ishst)
+    let b_dsb_ish = begin_case(1u64)
+    b_dsb_ish.dsb_ish()
+    end_one(mut cases, "dsb_ish", "dsb", "dsb ish", b_dsb_ish)
+    let b_dsb_ishld = begin_case(1u64)
+    b_dsb_ishld.dsb_ishld()
+    end_one(mut cases, "dsb_ishld", "dsb", "dsb ishld", b_dsb_ishld)
+    let b_isb = begin_case(1u64)
+    b_isb.isb()
+    end_one(mut cases, "isb", "isb", "isb", b_isb)
+    let a18 = begin_case(4u64)
+    a18.mrs_cntvct(3)
+    a18.mrs_cntvct(22)
+    a18.mrs_cntvctss(3)
+    a18.mrs_cntvctss(22)
+    end_case(mut cases, "mrs_cntvct", a18, [
+        exp("mrs", "mrs x3, cntvct_el0"),
+        exp("mrs", "mrs x22, cntvct_el0"),
+        exp("mrs", "mrs x3, S3_3_C14_C0_6"),
+        exp("mrs", "mrs x22, S3_3_C14_C0_6"),
+    ])
+    let a19 = begin_case(2u64)
+    a19.mrs_cntfrq(3)
+    a19.mrs_cntfrq(22)
+    end_case(mut cases, "mrs_cntfrq", a19, [
+        exp("mrs", "mrs x3, cntfrq_el0"),
+        exp("mrs", "mrs x22, cntfrq_el0"),
+    ])
+    let a20 = begin_case(2u64)
+    a20.mrs_fpcr(5)
+    a20.mrs_fpcr(24)
+    end_case(mut cases, "mrs_fpcr", a20, [
+        exp("mrs", "mrs x5, fpcr"),
+        exp("mrs", "mrs x24, fpcr"),
+    ])
+    let a21 = begin_case(2u64)
+    a21.msr_fpcr(7)
+    a21.msr_fpcr(26)
+    end_case(mut cases, "msr_fpcr", a21, [
+        exp("msr_reg", "msr fpcr, x7"),
+        exp("msr_reg", "msr fpcr, x26"),
+    ])
+    let a22 = begin_case(2u64)
+    a22.mrs_fpsr(5)
+    a22.mrs_fpsr(24)
+    end_case(mut cases, "mrs_fpsr", a22, [
+        exp("mrs", "mrs x5, fpsr"),
+        exp("mrs", "mrs x24, fpsr"),
+    ])
+    let a23 = begin_case(2u64)
+    a23.msr_fpsr(7)
+    a23.msr_fpsr(26)
+    end_case(mut cases, "msr_fpsr", a23, [
+        exp("msr_reg", "msr fpsr, x7"),
+        exp("msr_reg", "msr fpsr, x26"),
+    ])
+    let a24 = begin_case(2u64)
+    a24.mrs_nzcv(5)
+    a24.mrs_nzcv(24)
+    end_case(mut cases, "mrs_nzcv", a24, [
+        exp("mrs", "mrs x5, nzcv"),
+        exp("mrs", "mrs x24, nzcv"),
+    ])
+    let a25 = begin_case(2u64)
+    a25.msr_nzcv(7)
+    a25.msr_nzcv(26)
+    end_case(mut cases, "msr_nzcv", a25, [
+        exp("msr_reg", "msr nzcv, x7"),
+        exp("msr_reg", "msr nzcv, x26"),
+    ])
+}
+
+priv fn register_branches(mut cases: Cases) needs { std.test.Asserts } {
+    let bp = begin_case(4u64)
+    let fwd_b = bp.b()
+    let raw_b = bp.read(fwd_b)
+    bp.emit(NOP_WORD)
+    bp.bind(fwd_b)
+    assert bp.read(fwd_b) != raw_b
+    let bwd_b = bp.b()
+    bp.patch(bwd_b, 4)
+    bp.patch(bwd_b, 0)
+    let _ = bp.b()
+    end_case(mut cases, "b_patch_bind", bp, [exp("b_uncond", "b #8"), exp("nop", "nop"), exp("b_uncond", "b #-8"), exp("b_uncond", "b #0")])
+
+    let bt = begin_case(3u64)
+    bt.b_to(0x100Cu64)
+    let self_bt = bt.addr_of(bt.pos())
+    bt.b_to(self_bt)
+    bt.b_to(0x1000u64)
+    end_case(mut cases, "b_to", bt, [exp("b_uncond", "b #12"), exp("b_uncond", "b #0"), exp("b_uncond", "b #-8")])
+
+    let bc = begin_case(15u64)
+    let eq_at = bc.bcond(EQ)
+    bc.emit(NOP_WORD)
+    bc.bind(eq_at)
+    let ne_at = bc.bcond(NE)
+    bc.patch(ne_at, 0)
+    let conds: [u32; 12] = [HS, LO, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE]
+    let deltas: [i64; 12] = [2, 2, 2, 2, 2, 2, 2, 2, 2, -2, 2, -2]
+    for i in 0u64..12u64 {
+        let at = bc.bcond(conds[i])
+        let target = (at.to_i64() + deltas[i]).to_u64()
+        bc.patch(at, target)
+    }
+    end_case(mut cases, "bcond", bc, [
+        exp("b_cond", "b.eq #8"), exp("nop", "nop"), exp("b_cond", "b.ne #-8"),
+        exp("b_cond", "b.hs #8"), exp("b_cond", "b.lo #8"), exp("b_cond", "b.mi #8"),
+        exp("b_cond", "b.pl #8"), exp("b_cond", "b.vs #8"), exp("b_cond", "b.vc #8"),
+        exp("b_cond", "b.hi #8"), exp("b_cond", "b.ls #8"), exp("b_cond", "b.ge #8"),
+        exp("b_cond", "b.lt #-8"), exp("b_cond", "b.gt #8"), exp("b_cond", "b.le #-8"),
+    ])
+
+    let cz = begin_case(6u64)
+    let fw_z = cz.cbz(false, 5)
+    cz.emit(NOP_WORD)
+    cz.bind(fw_z)
+    let bw_z = cz.cbz(false, 6)
+    cz.patch(bw_z, 0)
+    let fx_z = cz.cbz(true, 19)
+    cz.emit(NOP_WORD)
+    cz.bind(fx_z)
+    let bx_z = cz.cbz(true, 23)
+    cz.patch(bx_z, 2)
+    end_case(mut cases, "cbz", cz, [exp("cbz", "cbz w5, #8"), exp("nop", "nop"), exp("cbz", "cbz w6, #-8"), exp("cbz", "cbz x19, #8"), exp("nop", "nop"), exp("cbz", "cbz x23, #-12")])
+
+    let cnz = begin_case(6u64)
+    let fw_nz = cnz.cbnz(false, 5)
+    cnz.emit(NOP_WORD)
+    cnz.bind(fw_nz)
+    let bw_nz = cnz.cbnz(false, 6)
+    cnz.patch(bw_nz, 0)
+    let fx_nz = cnz.cbnz(true, 19)
+    cnz.emit(NOP_WORD)
+    cnz.bind(fx_nz)
+    let bx_nz = cnz.cbnz(true, 23)
+    cnz.patch(bx_nz, 2)
+    end_case(mut cases, "cbnz", cnz, [exp("cbnz", "cbnz w5, #8"), exp("nop", "nop"), exp("cbnz", "cbnz w6, #-8"), exp("cbnz", "cbnz x19, #8"), exp("nop", "nop"), exp("cbnz", "cbnz x23, #-12")])
+
+    let tb = begin_case(9u64)
+    let b0 = tb.tbnz(5, 0)
+    tb.emit(NOP_WORD)
+    tb.bind(b0)
+    let b7 = tb.tbnz(6, 7)
+    tb.patch(b7, 0)
+    let b31 = tb.tbnz(19, 31)
+    tb.emit(NOP_WORD)
+    tb.bind(b31)
+    let b32 = tb.tbnz(7, 32)
+    tb.patch(b32, 3)
+    let b45 = tb.tbnz(21, 45)
+    tb.emit(NOP_WORD)
+    tb.bind(b45)
+    let b63 = tb.tbnz(24, 63)
+    tb.patch(b63, 5)
+    end_case(mut cases, "tbnz", tb, [
+        exp("tbnz", "tbnz w5, #0, #8"), exp("nop", "nop"), exp("tbnz", "tbnz w6, #7, #-8"),
+        exp("tbnz", "tbnz w19, #31, #8"), exp("nop", "nop"), exp("tbnz", "tbnz x7, #32, #-8"),
+        exp("tbnz", "tbnz x21, #45, #8"), exp("nop", "nop"), exp("tbnz", "tbnz x24, #63, #-12"),
+    ])
+
+    let br0 = begin_case(2u64)
+    br0.br(9)
+    br0.br(30)
+    end_case(mut cases, "br", br0, [exp("br", "br x9"), exp("br", "br x30")])
+
+    let r0 = begin_case(1u64)
+    r0.ret()
+    end_one(mut cases, "ret", "ret", "ret", r0)
+
+    let rr0 = begin_case(2u64)
+    rr0.ret_r(9)
+    rr0.ret_r(30)
+    end_case(mut cases, "ret_r", rr0, [exp("ret", "ret x9"), exp("ret", "ret x30")])
+
+    let bl0 = begin_case(3u64)
+    let fwd_bl = bl0.bl()
+    bl0.emit(NOP_WORD)
+    bl0.bind(fwd_bl)
+    let bwd_bl = bl0.bl()
+    bl0.patch(bwd_bl, 0)
+    end_case(mut cases, "bl", bl0, [exp("bl", "bl #8"), exp("nop", "nop"), exp("bl", "bl #-8")])
+
+    let blt = begin_case(3u64)
+    blt.bl_to(0x1010u64)
+    let self_blt = blt.addr_of(blt.pos())
+    blt.bl_to(self_blt)
+    blt.bl_to(0x1000u64)
+    end_case(mut cases, "bl_to", blt, [exp("bl", "bl #16"), exp("bl", "bl #0"), exp("bl", "bl #-8")])
+
+    let ad = begin_case(5u64)
+    let unpatched = ad.adr(3)
+    let unpatched_word = ad.read(unpatched)
+    let fwd_a = ad.adr(5)
+    ad.emit(NOP_WORD)
+    let bwd_a = ad.adr(19)
+    let repatch_a = ad.adr(22)
+    ad.patch_adr(fwd_a, 4)
+    ad.patch_adr(bwd_a, 0)
+    ad.patch_adr(repatch_a, 0)
+    ad.patch_adr(repatch_a, 2)
+    assert ad.read(unpatched) == unpatched_word
+    end_case(mut cases, "adr_and_patch_adr", ad, [exp("adr", "adr x3, #0"), exp("adr", "adr x5, #12"), exp("nop", "nop"), exp("adr", "adr x19, #-12"), exp("adr", "adr x22, #-8")])
+
+    let blr0 = begin_case(2u64)
+    blr0.blr(9)
+    blr0.blr(22)
+    end_case(mut cases, "blr", blr0, [exp("blr", "blr x9"), exp("blr", "blr x22")])
+}
+
+priv fn register_conditional_compare(mut cases: Cases) needs { std.test.Asserts } {
+    let a0 = begin_case(4u64)
+    a0.ccmp(false, 18, 23, false, 10, GT)
+    a0.ccmp(true, 3, 9, false, 4, NE)
+    a0.ccmp(false, 0, 31, true, 1, LT)
+    a0.ccmp(true, 7, 5, true, 8, GE)
+    end_case(mut cases, "ccmp", a0, [
+        exp("ccmp_reg", "ccmp w18, w23, #10, gt"),
+        exp("ccmp_reg", "ccmp x3, x9, #4, ne"),
+        exp("ccmp_imm", "ccmp w0, #31, #1, lt"),
+        exp("ccmp_imm", "ccmp x7, #5, #8, ge"),
+    ])
+}

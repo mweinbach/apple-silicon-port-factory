@@ -1,0 +1,761 @@
+namespace a64_encode
+
+// Golden encoding catalog, matcher, verifier, and test harness ported from
+// `crates/x86-runtime/src/emu/jit/tests/opcode_encodings.rs` and `opcode_encodings/catalog.rs`.
+
+priv const NOP_WORD: u32 = 0xD503_201Fu32
+priv const CATALOG_HEADER: str = "page\tencoding\tmnemonics\tpattern\texclude\tfields\tcondition\tpreferred"
+priv const MATCHES_HEADER: str = "case_id\tcase_word\tword\tassembly\tpage\tencodings"
+priv const CATALOG_PATH: str = "../db/a64_encodings.tsv"
+priv const MATCHES_PATH: str = "../db/a64_emitter_matches.tsv"
+
+@derive(Copy, Eq)
+priv struct Pattern {
+    mask: u32
+    value: u32
+}
+
+priv struct Form {
+    id: str
+    mnemonics: str
+    pattern: Pattern
+    exclude: Vec<Pattern>
+}
+
+priv struct Catalog {
+    page_idx: Map<str, u64>
+    pages: Vec<Vec<Form>>
+    form_count: u64
+    alias_count: u64
+}
+
+priv struct SimpleTable {
+    page_idx: Map<str, u64>
+    pages: Vec<Vec<Pattern>>
+}
+
+priv struct Expect {
+    page: str
+    asm: str
+}
+
+priv struct Instruction {
+    case_id: u64
+    case_word: str
+    page: str
+    asm: str
+    emitted: u32
+}
+
+priv struct Cases {
+    count: u64
+    words: Vec<Instruction>
+}
+
+priv enum VerifyError {
+    Msg { text: str }
+}
+
+priv fn verr(text: str) -> VerifyError {
+    VerifyError.Msg { text: text.clone() }
+}
+
+priv fn exp(page: str, asm: str) -> Expect {
+    Expect { page: page.clone(), asm: asm.clone() }
+}
+
+priv fn must_logic_imm(v: u64, x: bool) -> u32 needs { std.test.Asserts } {
+    match enc_logic_imm(v, x) {
+        .Some(enc) => enc
+        .None => {
+            std.test.fail_msg("expected encodable logical immediate")
+            0u32
+        }
+    }
+}
+
+priv fn begin_case(expected_len: u64) -> Asm {
+    Asm.new(0x1000u64, expected_len + 1u64)
+}
+
+priv fn end_case(mut cases: Cases, name: str, a: Asm, expected: [Expect]) needs { std.test.Asserts } {
+    std.test.assert_msg(!a.overflow(), "$name: Asm overflow")
+    let ws = a.words()
+    std.test.assert_eq("$name: emitted word count", ws.len(), expected.len())
+    let cid = cases.count + 1u64
+    for i in 0u64..expected.len() {
+        cases.words.push(Instruction {
+            case_id: cid,
+            case_word: "$name[$i]",
+            page: expected[i].page.clone(),
+            asm: expected[i].asm.clone(),
+            emitted: ws[i],
+        })
+    }
+    cases.count = cid
+}
+
+priv fn end_one(mut cases: Cases, name: str, page: str, asm: str, a: Asm) needs { std.test.Asserts } {
+    std.test.assert_msg(!a.overflow(), "$name: Asm overflow")
+    std.test.assert_eq("$name: emitted word count", a.pos(), 1u64)
+    let cid = cases.count + 1u64
+    cases.words.push(Instruction {
+        case_id: cid,
+        case_word: "$name[0]",
+        page: page.clone(),
+        asm: asm.clone(),
+        emitted: a.read(0u64),
+    })
+    cases.count = cid
+}
+
+@overflow(wrap)
+priv fn parse_pattern(text: str) -> Option<Pattern> {
+    let bytes: [u8] = text
+    if bytes.len() != 32u64 {
+        return .None
+    }
+    let mask: u32 = 0u32
+    let value: u32 = 0u32
+    for i in 0u64..32u64 {
+        mask <<= 1
+        value <<= 1
+        let ch = bytes[i]
+        if ch == 48u8 {
+            mask |= 1u32
+        } else if ch == 49u8 {
+            mask |= 1u32
+            value |= 1u32
+        } else if ch == 120u8 {
+            // wildcard 'x'
+        } else {
+            return .None
+        }
+    }
+    if mask == 0u32 { .None } else { .Some(Pattern { mask, value }) }
+}
+
+priv fn pattern_matches(p: Pattern, word: u32) -> bool {
+    (word & p.mask) == p.value
+}
+
+priv fn form_matches(f: Form, word: u32) -> bool {
+    if !pattern_matches(f.pattern, word) {
+        return false
+    }
+    for i in 0u64..f.exclude.len() {
+        if pattern_matches(f.exclude[i], word) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex8(word: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_hex(word.to_u64(), 8u64, std.enc.Case.Lower)
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "00000000" }
+}
+
+priv fn to_ascii_lower_bytes(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let ch = bytes[i]
+        if ch >= 65u8 && ch <= 90u8 {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_ascii_alnum(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+}
+
+priv fn is_ascii_ws(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 12u8 || ch == 13u8
+}
+
+priv fn first_ascii_token(s: str) -> Option<str> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_ws(bytes[i]) {
+        i += 1u64
+    }
+    let start = i
+    while i < n && !is_ascii_ws(bytes[i]) {
+        i += 1u64
+    }
+    if i == start {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(i - start)
+    out.push_bytes(bytes[start..i])
+    try { .Some(std.bytes.Bytes.into_str(move out)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn page_stem(field: str) -> Option<str> {
+    let bytes: [u8] = field
+    let start: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 47u8 || bytes[i] == 92u8 {
+            start = i + 1u64
+        }
+    }
+    let name = to_ascii_lower_bytes(bytes[start..bytes.len()])
+    let stem = name.clone()
+    let exts: [str; 4] = [".md", ".html", ".htm", ".xml"]
+    for i in 0u64..4u64 {
+        let stripped: Option<str> = try { .Some(std.text.strip_suffix(name, exts[i])?) } catch { NotFound { .. } => .None }
+        if stripped is .Some(s) {
+            stem = s
+            break
+        }
+    }
+    let sb: [u8] = stem
+    if sb.len() == 0u64 {
+        return .None
+    }
+    for i in 0u64..sb.len() {
+        let ch = sb[i]
+        if !(is_ascii_alnum(ch) || ch == 95u8 || ch == 45u8) {
+            return .None
+        }
+    }
+    .Some(stem)
+}
+
+priv fn find_named_col(fields: [str], names: [str]) -> Option<u64> {
+    for ni in 0u64..names.len() {
+        for fi in 0u64..fields.len() {
+            if std.text.eq_ignore_ascii_case(fields[fi], names[ni]) {
+                return .Some(fi)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_simple_table(text: str) -> SimpleTable fails { VerifyError } {
+    let trimmed = if text.starts_with("\u{FEFF}") {
+        try { std.text.strip_prefix(text, "\u{FEFF}")? } catch { NotFound { .. } => text.clone() }
+    } else {
+        text.clone()
+    }
+    let lines = trimmed.lines()
+    if lines.len() == 0u64 {
+        fail verr("empty encoding table")
+    }
+    let header_fields = lines[0u64].split("\t")
+    let num_cols = header_fields.len()
+    let page_names: [str; 5] = ["page", "page_stem", "path", "file", "filename"]
+    let pat_names: [str; 4] = ["pattern", "bit_pattern", "bits", "encoding"]
+    let page_opt = find_named_col(header_fields.view_of(), page_names)
+    let pat_opt = find_named_col(header_fields.view_of(), pat_names)
+    let start_line: u64 = 0u64
+    let page_col: u64 = 0u64
+    let pat_col: u64 = 0u64
+    match (page_opt, pat_opt) {
+        (.Some(pc), .Some(tc)) => {
+            start_line = 1u64
+            page_col = pc
+            pat_col = tc
+        }
+        _ => {
+            let candidates: Vec<u64> = []
+            for i in 0u64..num_cols {
+                if parse_pattern(header_fields[i]).is_some() {
+                    candidates.push(i)
+                }
+            }
+            if candidates.len() != 1u64 {
+                fail verr("expected TSV columns for an Arm page and a 32-bit pattern")
+            }
+            pat_col = candidates[0u64]
+            if num_cols == 2u64 {
+                page_col = 1u64 - pat_col
+            } else {
+                let paths: Vec<u64> = []
+                for i in 0u64..num_cols {
+                    if header_fields[i].contains("/") || header_fields[i].ends_with(".md") || header_fields[i].ends_with(".html") {
+                        paths.push(i)
+                    }
+                }
+                if paths.len() != 1u64 {
+                    fail verr("expected one Arm page path in the headerless TSV")
+                }
+                page_col = paths[0u64]
+            }
+        }
+    }
+    let page_idx: Map<str, u64> = Map.new()
+    let pages: Vec<Vec<Pattern>> = []
+    for li in start_line..lines.len() {
+        let line_no = li + 1u64
+        let cols = lines[li].split("\t")
+        if cols.len() != num_cols {
+            fail verr("line $line_no: expected $num_cols TSV columns")
+        }
+        let .Some(page) = page_stem(cols[page_col]) else {
+            fail verr("line $line_no: invalid Arm page")
+        }
+        let .Some(pat) = parse_pattern(cols[pat_col]) else {
+            fail verr("line $line_no: invalid 32-bit [01x] pattern")
+        }
+        if page_idx.lookup_str(page) is .Some(idx) {
+            pages[idx].push(pat)
+        } else {
+            let idx = pages.len()
+            page_idx.insert(move page, idx)
+            let bucket: Vec<Pattern> = []
+            bucket.push(pat)
+            pages.push(move bucket)
+        }
+    }
+    if pages.len() == 0u64 {
+        fail verr("no encoding patterns in table")
+    }
+    SimpleTable { page_idx, pages }
+}
+
+priv fn parse_hex_u8(s: str) -> Option<u8> {
+    let b: [u8] = s
+    if b.len() != 2u64 {
+        return .None
+    }
+    let hi = std.num.digit_value(b[0u64])
+    let lo = std.num.digit_value(b[1u64])
+    if hi >= 16u8 || lo >= 16u8 {
+        return .None
+    }
+    .Some((hi << 4) | lo)
+}
+
+@overflow(wrap)
+priv fn clang_word(line: str) -> Option<u32> {
+    let pair = try { std.text.split_once(line, "// encoding:")? } catch { NotFound { .. } => return .None }
+    let trimmed = pair.after.trim()
+    let no_l = try { std.text.strip_prefix(trimmed, "[")? } catch { NotFound { .. } => return .None }
+    let inner = try { std.text.strip_suffix(no_l, "]")? } catch { NotFound { .. } => return .None }
+    let parts = inner.split(",")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let p = parts[i].trim()
+        let hex = try { std.text.strip_prefix(p, "0x")? } catch { NotFound { .. } => return .None }
+        let .Some(byte) = parse_hex_u8(hex) else { return .None }
+        acc |= byte.to_u32() << (i.to_u32() * 8u32)
+    }
+    .Some(acc)
+}
+
+priv fn verify_assembly(words: [Instruction], listing: str) fails { VerifyError } {
+    let raw_lines = listing.lines()
+    let filtered: Vec<str> = []
+    for i in 0u64..raw_lines.len() {
+        let t = raw_lines[i].trim()
+        if t.starts_with(".Lcase_") || (!t.starts_with("//") && t.contains("// encoding:")) {
+            filtered.push(move t)
+        }
+    }
+    let cursor: u64 = 0u64
+    for i in 0u64..words.len() {
+        let want_label = ".Lcase_$i:"
+        let cw = words[i].case_word.clone()
+        let pg = words[i].page.clone()
+        let asms = words[i].asm.clone()
+        if cursor >= filtered.len() || filtered[cursor] != want_label {
+            fail verr("$cw ($pg / $asms): expected one labeled instruction from clang")
+        }
+        cursor += 1u64
+        if cursor >= filtered.len() {
+            fail verr("$cw ($pg / $asms): expected four fully resolved bytes from clang")
+        }
+        let .Some(expected) = clang_word(filtered[cursor]) else {
+            fail verr("$cw ($pg / $asms): expected four fully resolved bytes from clang")
+        }
+        cursor += 1u64
+        if words[i].emitted != expected {
+            let got_h = hex8(words[i].emitted)
+            let want_h = hex8(expected)
+            fail verr("$cw ($pg / $asms): emitted 0x$got_h, clang assembled 0x$want_h")
+        }
+    }
+    if cursor != filtered.len() {
+        fail verr("extra instruction in clang listing")
+    }
+}
+
+priv fn verify_simple(table: SimpleTable, words: [Instruction], listing: str) fails { VerifyError } {
+    for i in 0u64..words.len() {
+        let cw = words[i].case_word.clone()
+        let pg = words[i].page.clone()
+        let .Some(idx) = table.page_idx.lookup_str(words[i].page) else {
+            fail verr("$cw: missing Arm page $pg")
+        }
+        let matched = false
+        for pi in 0u64..table.pages[idx].len() {
+            if pattern_matches(table.pages[idx][pi], words[i].emitted) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            let h = hex8(words[i].emitted)
+            fail verr("$cw: emitted 0x$h does not match the Arm page $pg")
+        }
+    }
+    verify_assembly(words, listing)?
+}
+
+priv fn load_catalog(text: str) -> Catalog fails { VerifyError } {
+    let lines = text.lines()
+    if lines.len() == 0u64 || lines[0u64] != CATALOG_HEADER {
+        fail verr("unexpected A64 catalog header")
+    }
+    let page_idx: Map<str, u64> = Map.with_capacity(2400u64)
+    let pages: Vec<Vec<Form>> = Vec.with_capacity(2400u64)
+    let ids: Set<str> = Set.new()
+    let all_ids: Vec<str> = Vec.with_capacity(lines.len())
+    let form_count: u64 = 0u64
+    let alias_count: u64 = 0u64
+    for li in 1u64..lines.len() {
+        let line_no = li + 1u64
+        let fields = lines[li].split("\t")
+        if fields.len() != 8u64 {
+            fail verr("A64 catalog line $line_no: expected eight fields")
+        }
+        for fi in 0u64..8u64 {
+            if fields[fi].is_empty() {
+                fail verr("A64 catalog line $line_no: empty field")
+            }
+        }
+        let page = fields[0u64].clone()
+        let id = fields[1u64].clone()
+        let mnemonics = fields[2u64].clone()
+        let pat_str = fields[3u64].clone()
+        let exc_str = fields[4u64].clone()
+        if !ids.insert(id.clone()) {
+            fail verr("A64 catalog line $line_no: duplicate encoding $id")
+        }
+        all_ids.push(id.clone())
+        let .Some(pattern) = parse_pattern(pat_str) else {
+            fail verr("A64 catalog line $line_no: invalid pattern $pat_str")
+        }
+        let exclude: Vec<Pattern> = []
+        if exc_str != "-" {
+            let exc_parts = exc_str.split(",")
+            for ei in 0u64..exc_parts.len() {
+                let ep = exc_parts[ei].clone()
+                let .Some(parsed) = parse_pattern(ep) else {
+                    fail verr("A64 catalog line $line_no: invalid exclude pattern $ep")
+                }
+                exclude.push(parsed)
+            }
+        }
+        if id.contains("/") {
+            alias_count += 1u64
+        }
+        form_count += 1u64
+        let form = Form { id, mnemonics, pattern, exclude }
+        if page_idx.lookup_str(page) is .Some(idx) {
+            pages[idx].push(move form)
+        } else {
+            let idx = pages.len()
+            page_idx.insert(move page, idx)
+            let bucket: Vec<Form> = []
+            bucket.push(move form)
+            pages.push(move bucket)
+        }
+    }
+    for i in 0u64..all_ids.len() {
+        let split: Option<std.text.Pair> = try { .Some(std.text.split_once(all_ids[i], "/")?) } catch { NotFound { .. } => .None }
+        if split is .Some(pair) {
+            if !ids.contains(pair.before) {
+                let cur = all_ids[i].clone()
+                let base = pair.before.clone()
+                fail verr("alias $cur refers to missing encoding $base")
+            }
+        }
+    }
+    Catalog { page_idx, pages, form_count, alias_count }
+}
+
+priv fn mnemonic_matches(mnemonics_csv: str, mnemonic: str) -> bool {
+    let parts = mnemonics_csv.split(",")
+    for i in 0u64..parts.len() {
+        if std.text.eq_ignore_ascii_case(parts[i], mnemonic) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn catalog_matches_for_page(cat: Catalog, page: str, word: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if cat.page_idx.lookup_str(page) is .Some(idx) {
+        for i in 0u64..cat.pages[idx].len() {
+            if form_matches(cat.pages[idx][i], word) {
+                out.push(cat.pages[idx][i].id.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn render_emitter_matches(cat: Catalog, words: [Instruction]) -> str fails { VerifyError } {
+    let out = std.bytes.Bytes.with_capacity(96_000u64)
+    out.push_str(MATCHES_HEADER)
+    out.push_byte(10u8)
+    for i in 0u64..words.len() {
+        let .Some(mnemonic) = first_ascii_token(words[i].asm) else {
+            fail verr("empty reference assembly")
+        }
+        let cw = words[i].case_word.clone()
+        let pg = words[i].page.clone()
+        let .Some(idx) = cat.page_idx.lookup_str(words[i].page) else {
+            fail verr("$cw: missing A64 operation page $pg")
+        }
+        let matched: Vec<str> = []
+        for fi in 0u64..cat.pages[idx].len() {
+            if form_matches(cat.pages[idx][fi], words[i].emitted)
+                && mnemonic_matches(cat.pages[idx][fi].mnemonics, mnemonic)
+            {
+                matched.push(cat.pages[idx][fi].id.clone())
+            }
+        }
+        if matched.is_empty() {
+            let h = hex8(words[i].emitted)
+            let asms = words[i].asm.clone()
+            fail verr("$cw: 0x$h ($asms) matches no encoding on $pg")
+        }
+        out.push_u64(words[i].case_id)
+        out.push_byte(9u8)
+        out.push_str(words[i].case_word)
+        out.push_byte(9u8)
+        out.push_hex(words[i].emitted.to_u64(), 8u64, std.enc.Case.Lower)
+        out.push_byte(9u8)
+        out.push_str(words[i].asm)
+        out.push_byte(9u8)
+        out.push_str(words[i].page)
+        out.push_byte(9u8)
+        for mi in 0u64..matched.len() {
+            if mi > 0u64 {
+                out.push_byte(44u8)
+            }
+            out.push_str(matched[mi])
+        }
+        out.push_byte(10u8)
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => fail verr("non-UTF-8 rendered TSV") }
+}
+
+priv fn registered_cases() -> Cases needs { std.test.Asserts } {
+    let cases = Cases { count: 0u64, words: Vec.with_capacity(1200u64) }
+    register_core_cases(mut cases)
+    register_vector_cases(mut cases)
+    register_extension_cases(mut cases)
+    register_direct_cases(mut cases)
+    // Append new forms to retain stable IDs in the checked-in catalog.
+    register_conditional_compare(mut cases)
+    let a0 = begin_case(1u64)
+    a0.v_usra_2d(4u32, 3u32, 32u32)
+    end_one(mut cases, "v_usra_2d", "usra_advsimd", "usra v4.2d, v3.2d, #32", a0)
+    let a1 = begin_case(1u64)
+    a1.madd(true, 1u32, 4u32, 6u32, 7u32)
+    end_one(mut cases, "madd", "madd", "madd x1, x4, x6, x7", a1)
+    let a2 = begin_case(1u64)
+    a2.umull(5u32, 8u32, 11u32)
+    end_one(mut cases, "umull", "umull_umaddl", "umull x5, w8, w11", a2)
+    let a3 = begin_case(1u64)
+    a3.neon_3same(true, 3u32, 6u32, 5u32, 2u32, 6u32)
+    end_one(mut cases, "cmhi_2d", "cmhi_advsimd", "cmhi v5.2d, v2.2d, v6.2d", a3)
+    let a4 = begin_case(1u64)
+    a4.neon_3same(false, 3u32, 23u32, 4u32, 4u32, 4u32)
+    end_one(mut cases, "addp_2d", "addp_advsimd_vec", "addp v4.2d, v4.2d, v4.2d", a4)
+    let a5 = begin_case(1u64)
+    a5.neon_3same(true, 2u32, 3u32, 0u32, 2u32, 7u32)
+    end_one(mut cases, "bit_16b", "bit_advsimd", "bit v0.16b, v2.16b, v7.16b", a5)
+    assert !cases.words.is_empty()
+    cases
+}
+
+priv fn assert_verr_contains(res: Result<(), VerifyError>, needle: str) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => std.test.fail_msg("expected error containing: $needle")
+        .Err(e) => match e {
+            .Msg { text } => std.test.assert_msg(text.contains(needle), "expected '$needle' in '$text'")
+        }
+    }
+}
+
+priv fn unwrap_catalog(text: str) -> Catalog needs { std.test.Asserts } {
+    try { load_catalog(text)? } catch {
+        VerifyError.Msg { text: msg } => {
+            std.test.fail_msg(msg)
+            Catalog { page_idx: Map.new(), pages: [], form_count: 0u64, alias_count: 0u64 }
+        }
+    }
+}
+
+priv fn unwrap_table(text: str) -> SimpleTable needs { std.test.Asserts } {
+    try { parse_simple_table(text)? } catch {
+        VerifyError.Msg { text: msg } => {
+            std.test.fail_msg(msg)
+            SimpleTable { page_idx: Map.new(), pages: [] }
+        }
+    }
+}
+
+priv fn unwrap_matches(cat: Catalog, words: [Instruction]) -> str needs { std.test.Asserts } {
+    try { render_emitter_matches(cat, words)? } catch {
+        VerifyError.Msg { text } => {
+            std.test.fail_msg(text)
+            ""
+        }
+    }
+}
+
+priv fn assert_page_ids(cat: Catalog, page: str, word: u32, expected: [str]) needs { std.test.Asserts } {
+    let got = catalog_matches_for_page(cat, page, word)
+    let h = hex8(word)
+    std.test.assert_eq("$page 0x$h match count", got.len(), expected.len())
+    for i in 0u64..expected.len() {
+        std.test.assert_eq_str("$page 0x$h match[$i]", got[i], expected[i])
+    }
+}
+
+test "emitter matches all 1196 golden words and 4743 catalog forms" {
+    provide { std.sys.SystemFs } {
+        let catalog_text = std.sys.Fs.read_text(CATALOG_PATH)?
+        let expected_text = std.sys.Fs.read_text(MATCHES_PATH)?
+        let cat = unwrap_catalog(catalog_text)
+        std.test.assert_eq("catalog alias count", cat.alias_count, 314u64)
+        std.test.assert_eq("catalog total form count", cat.form_count, 4429u64 + 314u64)
+        std.test.assert_eq("catalog page count", cat.pages.len(), 2351u64)
+
+        let cases = registered_cases()
+        std.test.assert_eq("registered case count", cases.count, 563u64)
+        std.test.assert_eq("registered emitted word count", cases.words.len(), 1196u64)
+
+        let output = unwrap_matches(cat, cases.words.view_of())
+        let got_lines = output.lines()
+        let want_lines = expected_text.lines()
+        std.test.assert_eq("golden TSV line count", got_lines.len(), want_lines.len())
+        std.test.assert_eq("golden TSV expected 1197 lines", want_lines.len(), 1197u64)
+        for i in 0u64..got_lines.len() {
+            if got_lines[i] != want_lines[i] {
+                let line_no = i + 1u64
+                std.test.assert_eq_str("a64_emitter_matches.tsv line $line_no", got_lines[i], want_lines[i])
+            }
+        }
+        std.test.assert_eq_str("a64_emitter_matches.tsv exact byte content", output, expected_text)
+    }
+}
+
+test "catalog resolves extension forms and alias constraints" {
+    provide { std.sys.SystemFs } {
+        let catalog_text = std.sys.Fs.read_text(CATALOG_PATH)?
+        let cat = unwrap_catalog(catalog_text)
+        assert_page_ids(cat, "add_z_p_zz", 0x0480_08E3u32, ["add_z_p_zz_"])
+        assert_page_ids(cat, "smopa_za_pp_zz", 0xA085_6881u32, ["smopa_za_pp_zz_32"])
+        assert_page_ids(cat, "cpyfp", 0x1901_0440u32, ["CPYFP_CPY_memcms"])
+        assert_page_ids(cat, "cset_csinc", 0x1A9F_17E3u32, ["CSINC_32_condsel/CSET"])
+        // AL is valid in base CSINC, but the CSET alias excludes cond = 111x.
+        assert_page_ids(cat, "cset_csinc", 0x1A9F_E7E3u32, [])
+        assert_page_ids(cat, "csinc", 0x1A9F_E7E3u32, ["CSINC_32_condsel"])
+
+        let wrong: [Instruction; 1] = [Instruction {
+            case_id: 1u64,
+            case_word: "orr[0]",
+            page: "mov_orr_advsimd_reg",
+            asm: "orr v27.16b, v19.16b, v19.16b",
+            emitted: 0x4EB3_1E7Bu32,
+        }]
+        let bad = try {
+            let _ = render_emitter_matches(cat, wrong)?
+            ()
+        }
+        assert_verr_contains(bad, "matches no encoding")
+    }
+}
+
+test "table accepts page paths and rejects malformed rows" {
+    let bits = "10xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let inputs: [str; 4] = [
+        "page\tpattern\nsample\t$bits",
+        "\u{FEFF}page\tpattern\nsample\t$bits",
+        "path\ttitle\tpattern\nlatest_aarch64/Sample.md\tSample\t$bits",
+        "Sample\t$bits\tlatest_aarch64/sample.html",
+    ]
+    for i in 0u64..4u64 {
+        let tbl = unwrap_table(inputs[i])
+        let .Some(idx) = tbl.page_idx.lookup_str("sample") else {
+            std.test.fail_msg("missing sample page")
+            continue
+        }
+        assert pattern_matches(tbl.pages[idx][0u64], 0x8000_0000u32)
+        assert !pattern_matches(tbl.pages[idx][0u64], 0x4000_0000u32)
+    }
+    let bad_inputs: [str; 5] = [
+        "",
+        "page\tpattern",
+        "page\tpattern\nsample\t01x",
+        "page\tpattern\nsample",
+        "page\tpattern\nsample\txxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    ]
+    for i in 0u64..5u64 {
+        let r = try parse_simple_table(bad_inputs[i])
+        assert r.is_err()
+    }
+    let sample_bytes: [u8] = "AbC_1"
+    assert to_ascii_lower_bytes(sample_bytes) == "abc_1"
+}
+
+test "verifier distinguishes opcode operand and instruction count" {
+    let tsv = "page\tpattern\nsample\t1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nalias\t10xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let tbl = unwrap_table(tsv)
+    let w_ok: [Instruction; 1] = [Instruction {
+        case_id: 1u64,
+        case_word: "synthetic",
+        page: "alias",
+        asm: "sample",
+        emitted: 0x8000_0001u32,
+    }]
+    let listing = ".Lcase_0:\n sample // encoding: [0x01,0x00,0x00,0x80]"
+    assert (try verify_simple(tbl, w_ok, listing)).is_ok()
+    assert (try verify_simple(tbl, w_ok, "$listing\n extra // encoding: [0x01,0x00,0x00,0x80]")).is_err()
+    assert (try verify_simple(tbl, w_ok, ".Lcase_0:\n b // encoding: [A,A,A,0x14]")).is_err()
+
+    let w_bad_page: [Instruction; 1] = [Instruction {
+        case_id: 1u64,
+        case_word: "synthetic",
+        page: "alias",
+        asm: "sample",
+        emitted: 0x8000_0001u32 ^ (1u32 << 30),
+    }]
+    assert_verr_contains(try verify_simple(tbl, w_bad_page, listing), "does not match the Arm page")
+
+    let w_bad_op: [Instruction; 1] = [Instruction {
+        case_id: 1u64,
+        case_word: "synthetic",
+        page: "alias",
+        asm: "sample",
+        emitted: 0x8000_0002u32,
+    }]
+    assert_verr_contains(try verify_simple(tbl, w_bad_op, listing), "clang assembled")
+
+    let w_missing: [Instruction; 1] = [Instruction {
+        case_id: 1u64,
+        case_word: "synthetic",
+        page: "missing",
+        asm: "sample",
+        emitted: 0x8000_0001u32,
+    }]
+    assert_verr_contains(try verify_simple(tbl, w_missing, listing), "missing Arm page")
+}

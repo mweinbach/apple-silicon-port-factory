@@ -1,0 +1,101 @@
+namespace a64_encode
+
+// Extended ARM64/NEON instruction encodings ported from `crates/x86-runtime/src/emu/jit/ext.rs`.
+
+@overflow(wrap)
+pub fn Asm.v_xtl(mut a: Asm, u: bool, sz: u32, q: bool, vd: u32, vn: u32) {
+    a.emit(
+        0x0F00_A400u32
+            | (b32(q) << 30)
+            | (b32(u) << 29)
+            | ((1u32 << (sz + 3u32)) << 16)
+            | (vn << 5)
+            | vd
+    )
+}
+
+@overflow(wrap)
+pub fn Asm.v_fcvtl(mut a: Asm, q: bool, vd: u32, vn: u32) {
+    a.emit(0x0E61_7800u32 | (b32(q) << 30) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_fcvtn(mut a: Asm, q: bool, vd: u32, vn: u32) {
+    a.emit(0x0E61_6800u32 | (b32(q) << 30) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_scvtf_2d(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x4E61_D800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_fcvtzs_2d(mut a: Asm, vd: u32, vn: u32) {
+    a.emit(0x4EE1_B800u32 | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_xtn_2s(mut a: Asm, q: bool, vd: u32, vn: u32) {
+    a.emit(0x0EA1_2800u32 | (b32(q) << 30) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.s_fneg(mut a: Asm, is_f64: bool, vd: u32, vn: u32) {
+    a.emit(0x1E21_4000u32 | (b32(is_f64) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.s_fmadd(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32, va: u32) {
+    a.emit(0x1F00_0000u32 | (b32(is_f64) << 22) | (vm << 16) | (va << 10) | (vn << 5) | vd)
+}
+
+/// Scalar `fmsub`: `va - vn * vm` (x86 `vfnmadd`).
+@overflow(wrap)
+pub fn Asm.s_fmsub(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32, va: u32) {
+    a.emit(0x1F00_8000u32 | (b32(is_f64) << 22) | (vm << 16) | (va << 10) | (vn << 5) | vd)
+}
+
+/// Scalar `fnmadd`: `-va - vn * vm` (x86 `vfnmsub`).
+@overflow(wrap)
+pub fn Asm.s_fnmadd(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32, va: u32) {
+    a.emit(0x1F20_0000u32 | (b32(is_f64) << 22) | (vm << 16) | (va << 10) | (vn << 5) | vd)
+}
+
+/// Scalar `fnmsub`: `-va + vn * vm` (x86 `vfmsub`).
+@overflow(wrap)
+pub fn Asm.s_fnmsub(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32, va: u32) {
+    a.emit(0x1F20_8000u32 | (b32(is_f64) << 22) | (vm << 16) | (va << 10) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_fneg(mut a: Asm, is_f64: bool, vd: u32, vn: u32) {
+    a.emit(0x6EA0_F800u32 | (b32(is_f64) << 22) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.v_fmla(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x4E20_CC00u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+/// Vector `fmls`: `vd = vd - vn * vm`.
+@overflow(wrap)
+pub fn Asm.v_fmls(mut a: Asm, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x4EA0_CC00u32 | (b32(is_f64) << 22) | (vm << 16) | (vn << 5) | vd)
+}
+
+@overflow(wrap)
+pub fn Asm.bics_rr(mut a: Asm, x: bool, s: bool, d: u32, n: u32, m: u32) {
+    let opc = if s { 3u32 } else { 0u32 }
+    a.emit(0x0A20_0000u32 | sf(x) | (opc << 29) | (m << 16) | (n << 5) | d)
+}
+
+@overflow(wrap)
+pub fn Asm.crc32c(mut a: Asm, sw: u32, d: u32, n: u32, m: u32) {
+    let (x, sz) = match sw {
+        8u32 => (false, 0u32)
+        16u32 => (false, 1u32)
+        32u32 => (false, 2u32)
+        _ => (true, 3u32)
+    }
+    a.emit(0x1AC0_5000u32 | sf(x) | (m << 16) | (sz << 10) | (n << 5) | d)
+}
