@@ -247,6 +247,7 @@ pub fn inverse_mdct_with_scratch(
     mut buf2: Vec<f32>
 ) {
     let n = buffer.len()
+    assert bs >= 6u8 && bs <= 13u8
     assert n == (1u64 << bs.to_u64())
 
     let n2 = n >> 1
@@ -318,19 +319,27 @@ pub fn inverse_mdct_with_scratch(
     }
 
     // Step 3 (in place on `buffer`).
+    // Vorbis I permits bs in 6..=13 (n = 64..=8192). The trailing `ld654` helper covers
+    // passes `ld-6`, `ld-5`, and `ld-4`, so guard `l = 0` (`bs == 6`) and `l = 1` (`bs <= 7`)
+    // against running a second time (fixing upstream `stb_vorbis` / `lewton 0.10.2`).
     let ld = bs.to_u64()
+    let l_end = ld - 6u64
 
-    // Iteration 0.
-    let neg_n8 = -(n.to_i64() >> 3i64)
-    imdct_step3_iter0_loop(n >> 4, mut buffer, n2 - 1u64, neg_n8, a)
-    imdct_step3_iter0_loop(n >> 4, mut buffer, n2 - 1u64 - n4, neg_n8, a)
+    // Iteration 0 (`l = 0`).
+    if l_end > 0u64 {
+        let neg_n8 = -(n.to_i64() >> 3i64)
+        imdct_step3_iter0_loop(n >> 4, mut buffer, n2 - 1u64, neg_n8, a)
+        imdct_step3_iter0_loop(n >> 4, mut buffer, n2 - 1u64 - n4, neg_n8, a)
+    }
 
-    // Iteration 1.
-    let neg_n16 = -(n.to_i64() >> 4i64)
-    imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64, neg_n16, a, 16u64)
-    imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64 - n8, neg_n16, a, 16u64)
-    imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64 - n8 * 2u64, neg_n16, a, 16u64)
-    imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64 - n8 * 3u64, neg_n16, a, 16u64)
+    // Iteration 1 (`l = 1`).
+    if l_end > 1u64 {
+        let neg_n16 = -(n.to_i64() >> 4i64)
+        imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64, neg_n16, a, 16u64)
+        imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64 - n8, neg_n16, a, 16u64)
+        imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64 - n8 * 2u64, neg_n16, a, 16u64)
+        imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64 - n8 * 3u64, neg_n16, a, 16u64)
+    }
 
     let l_mid = (ld - 3u64) >> 1
     let l: u64 = 2
@@ -344,7 +353,6 @@ pub fn inverse_mdct_with_scratch(
         l += 1u64
     }
     l = l_mid
-    let l_end = ld - 6u64
     while l < l_end {
         let k0 = n >> (l + 2u64)
         let k1 = 1u64 << (l + 3u64)

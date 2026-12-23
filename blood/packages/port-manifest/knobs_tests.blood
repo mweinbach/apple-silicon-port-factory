@@ -297,10 +297,26 @@ test "apply manifest propagates upscaler and reconciles legacy knobs" {
         assert find_resolved(r8, "PORT_UPSCALER") is .Some(r) && r.value == "spatial" && r.source == .Env
         assert find_resolved(r8, "PORT_METALFX") is .Some(r) && r.value == "1" && r.source == .Default
 
-        // Invalid PORT_UPSCALER fails loudly.
-        std.sys.Env.Test.set("PORT_UPSCALER", "bogus")
-        assert (try resolve_all_for_manifest(.None)).is_err()
+        // Invalid PORT_UPSCALER fails loudly (with whitespace trimmed in the diagnostic).
+        std.sys.Env.Test.set("PORT_UPSCALER", "  bogus\t")
+        assert (try resolve_all_for_manifest(.None)) is .Err(e) && e.message.contains("\"bogus\"")
         assert (try resolve_upscaler_mode(.None, .None)).is_err()
+
+        // Whitespace-only PORT_UPSCALER / PORT_METALFX are treated as unset and fall through.
+        std.sys.Env.Test.unset("PORT_METALFX_TEMPORAL")
+        std.sys.Env.Test.set("PORT_UPSCALER", " \t\r\n ")
+        std.sys.Env.Test.set("PORT_METALFX", "   ")
+        std.sys.Env.Test.set("AW2_METALFX", " 0 ")
+        assert resolve_upscaler_mode(.None, .None)? == .Off
+        let r9 = resolve_all_for_manifest(.None)?
+        assert find_resolved(r9, "PORT_UPSCALER") is .Some(r) && r.value == "off" && r.source == .EnvAlias("AW2_METALFX")
+        assert find_resolved(r9, "PORT_METALFX") is .Some(r) && r.value == "0" && r.source == .EnvAlias("AW2_METALFX")
+
+        // Trimmed padded PORT_UPSCALER resolves identically via both entry points.
+        std.sys.Env.Test.set("PORT_UPSCALER", "  SPATIAL \n")
+        assert resolve_upscaler_mode(.None, .None)? == .Spatial
+        let r10 = resolve_all_for_manifest(.None)?
+        assert find_resolved(r10, "PORT_UPSCALER") is .Some(r) && r.value == "spatial" && r.source == .Env
     }
 }
 

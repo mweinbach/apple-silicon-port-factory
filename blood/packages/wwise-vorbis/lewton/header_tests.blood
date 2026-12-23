@@ -85,3 +85,60 @@ test "header lookup1_values matches upstream vectors" {
     assert lookup1_values(1u32, 0u16) == std.u32.MAX
     assert lookup1_values(400u32, 0u16) == std.u32.MAX
 }
+
+priv fn make_test_codebook(vq: Option<Vec<f32>>) -> Codebook fails { wwise_vorbis.lewton.HuffmanError } {
+    Codebook {
+        codebook_dimensions: 1u16
+        codebook_entries: 1u32
+        codebook_vq_lookup_vec: vq.clone()
+        codebook_huffman_tree: wwise_vorbis.lewton.VorbisHuffmanTree.load_from_array([0u8])?
+    }
+}
+
+priv fn read_residue_book_checked(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    vals_used: u8,
+    codebooks: [Codebook]
+) -> ResidueBook fails { HeaderReadError } {
+    try {
+        read_residue_book(mut rdr, vals_used, codebooks)?
+    } catch {
+        wwise_vorbis.lewton.BitpackError.EndOfPacket => fail .EndOfPacket
+        _ => ?
+    }
+}
+
+test "header read_residue_book reads all 8 cascade stages including bit 7" {
+    let cbs: Vec<Codebook> = [
+        make_test_codebook(.Some([1.0f32]))?,
+        make_test_codebook(.None)?,
+        make_test_codebook(.Some([2.0f32]))?,
+    ]
+    // Cascade bit 0 and bit 7 set: must consume both bytes and store pass 7 independently.
+    let data: [u8; 2] = [2u8, 0u8]
+    let rdr = wwise_vorbis.lewton.BitpackCursor.new(data)
+    let rb = read_residue_book(mut rdr, 0x81u8, cbs.view_of())?
+    assert rdr.remaining_bits() == 0u64
+    assert rb.get_val(0u8) == .Some(2u8)
+    for pass in 1u8..7u8 {
+        assert rb.get_val(pass).is_none()
+    }
+    assert rb.get_val(7u8) == .Some(0u8)
+
+    // All 8 cascade stages populated.
+    let all8: [u8; 8] = [0u8, 2, 0, 2, 0, 2, 2, 0]
+    let rdr8 = wwise_vorbis.lewton.BitpackCursor.new(all8)
+    let rb8 = read_residue_book(mut rdr8, 0xFFu8, cbs.view_of())?
+    assert rdr8.remaining_bits() == 0u64
+    for pass in 0u8..8u8 {
+        assert rb8.get_val(pass) == .Some(all8[pass.to_u64()])
+    }
+
+    // Pass 7 pointing at a non-VQ codebook, out-of-range index, or EOF must be rejected.
+    let rdr_novq = wwise_vorbis.lewton.BitpackCursor.new([1u8])
+    assert (try read_residue_book_checked(mut rdr_novq, 0x80u8, cbs.view_of())) is .Err(.HeaderBadFormat)
+    let rdr_oob = wwise_vorbis.lewton.BitpackCursor.new([3u8])
+    assert (try read_residue_book_checked(mut rdr_oob, 0x80u8, cbs.view_of())) is .Err(.HeaderBadFormat)
+    let rdr_eof = wwise_vorbis.lewton.BitpackCursor.new([])
+    assert (try read_residue_book_checked(mut rdr_eof, 0x80u8, cbs.view_of())) is .Err(.EndOfPacket)
+}

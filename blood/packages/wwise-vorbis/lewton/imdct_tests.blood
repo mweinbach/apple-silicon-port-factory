@@ -557,10 +557,7 @@ test "imdct fast matches reference vectors 1, 2, and 3" {
     assert fuzzy_compare_array(arr_3.view_of(), arr_3_naive.view_of(), 1.0e-6f32) == 0u64
 }
 
-test "imdct fast matches naive across blocksizes 8 through 13 and stays finite for 6 and 7" {
-    // Upstream lewton 0.10.2 invokes step-3 iter0 and iter1 unconditionally, so `inverse_mdct`
-    // matches `inverse_mdct_naive` for all blocksizes >= 8 (256..=8192); bs 6 and 7 reproduce
-    // `crates/wwise-audio/src/codec/lewton/imdct.rs` verbatim without trapping.
+test "imdct fast matches naive across all valid vorbis blocksizes 6 through 13" {
     for bs in 6u8..=13u8 {
         let n = 1u64 << bs.to_u64()
         let half = n >> 1
@@ -575,12 +572,10 @@ test "imdct fast matches naive across blocksizes 8 through 13 and stays finite f
             naive[i] = v
         }
         inverse_mdct(cbd, mut fast.slice_mut(0u64, n), bs)
+        inverse_mdct_naive(cbd, mut naive.slice_mut(0u64, n))
         for i in 0u64..n {
             assert std.f32.is_finite(fast[i])
         }
-        if bs >= 8u8 {
-            inverse_mdct_naive(cbd, mut naive.slice_mut(0u64, n))
-            assert fuzzy_compare_array(fast.view_of(), naive.view_of(), 1.0e-4f32) == 0u64
-        }
+        assert fuzzy_compare_array(fast.view_of(), naive.view_of(), 1.0e-4f32) == 0u64
     }
 }

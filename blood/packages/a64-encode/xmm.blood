@@ -75,12 +75,21 @@ pub fn Asm.ldr_lit(mut a: Asm, t: u32) -> u64 {
 }
 
 /// Point the `ldr` literal at word `at` to word `target` of this buffer.
-@overflow(wrap)
+/// Sets `overflow` and leaves `at` untouched if `target - at` exceeds signed 19-bit
+/// (`[-1 MiB, +1 MiB - 4]` bytes; `[-262_144, +262_143]` words) ARM64 literal reach.
 pub fn Asm.patch_ldr_lit(mut a: Asm, at: u64, target: u64) {
     if at >= a.pos() || at >= a.cap() || a.overflow() {
         return
     }
-    let off = wrapping_diff_i64(target, at).to_u32()
+    let .Some(word_off) = checked_u64_diff(target, at) else {
+        set_overflow(mut a)
+        return
+    }
+    if !fits_signed_bits(word_off, 19u32) {
+        set_overflow(mut a)
+        return
+    }
+    let off = word_off.to_u32()
     let ins = a.read(at) & 0xFF00_001Fu32
     write_word(mut a, at, ins | ((off & 0x7_FFFFu32) << 5))
 }

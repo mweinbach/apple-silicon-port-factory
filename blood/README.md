@@ -158,6 +158,7 @@ Package {
 
 - **Zero personal paths or Steam64 IDs:** never put `/Users/<name>`, `/Volumes/<name>`, or personal Steam64 IDs in code, manifests, or docs. Use `$HOME` or repo-relative paths.
 - **Keep `blood/packages/` strictly game-agnostic:** no game-specific virtual addresses, game names, autoplay bots, or engine-specific asset parsers. Per-game config belongs in `games/<id>/game.toml` and hook interfaces.
+- **Match real specs, wire formats, and OS/hardware ABIs — NOT Rust bugs or quirks:** when porting from `crates/`, preserve only external format/ABI compatibility (PE32+, MS-CFB, DXBC, DXIL, SPIR-V, AOT, Win64, ARM64, Wwise) and fix latent bugs, unchecked overflows, silent offset truncation, unvalidated reserved bits, or upstream library quirks cleanly in Blood (documenting the fix in the commit/summary).
 - **Honest errors and stubs:** never fake success or silently swallow failures. Return explicit typed errors (or documented Windows failure codes) and keep unimplemented paths visible.
 - **Zero warnings & clean commits:** fix all compiler and `blood lint` findings before committing; never commit `.blood/`, build binaries, `.o`/`.a`/`.dylib` artifacts, or copyrighted game files.
 - **Clean up worktrees as you go:** each parallel worker operates in its own isolated git worktree/branch and removes temporary probe directories and finished worktrees once merged.

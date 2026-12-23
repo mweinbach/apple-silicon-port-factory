@@ -393,6 +393,10 @@ priv fn trim_nonempty_opt(s: Option<str>) -> Option<str> {
     if t.is_empty() { .None } else { .Some(move t) }
 }
 
+priv fn env_var_trimmed(name: str) -> Option<str> needs { std.sys.Env } {
+    trim_nonempty_opt(std.sys.Env.var(name))
+}
+
 /// Pure upscaler-mode resolver (no env side effects).
 pub fn resolve_upscaler_mode_from_inputs(
     cli: Option<port_manifest.manifest.UpscalerMode>,
@@ -442,14 +446,14 @@ pub fn resolve_upscaler_mode(
     cli: Option<port_manifest.manifest.UpscalerMode>,
     manifest: Option<port_manifest.manifest.GameManifest>,
 ) -> port_manifest.manifest.UpscalerMode needs { std.sys.Env } fails { KnobError } {
-    let env_upscaler = std.sys.Env.var_non_empty("PORT_UPSCALER")
-    let env_metalfx: Option<str> = match std.sys.Env.var_non_empty("PORT_METALFX") {
+    let env_upscaler = env_var_trimmed("PORT_UPSCALER")
+    let env_metalfx: Option<str> = match env_var_trimmed("PORT_METALFX") {
         .Some(v) => .Some(v)
-        .None => std.sys.Env.var_non_empty("AW2_METALFX")
+        .None => env_var_trimmed("AW2_METALFX")
     }
-    let env_metalfx_temporal: Option<str> = match std.sys.Env.var_non_empty("PORT_METALFX_TEMPORAL") {
+    let env_metalfx_temporal: Option<str> = match env_var_trimmed("PORT_METALFX_TEMPORAL") {
         .Some(v) => .Some(v)
-        .None => std.sys.Env.var_non_empty("AW2_METALFX_TEMPORAL")
+        .None => env_var_trimmed("AW2_METALFX_TEMPORAL")
     }
     resolve_upscaler_mode_from_inputs(cli, env_upscaler, env_metalfx, env_metalfx_temporal, manifest)?
 }
@@ -492,7 +496,7 @@ priv struct UpscalerResolution {
 priv fn resolve_upscaler_with_source(
     manifest: Option<port_manifest.manifest.GameManifest>,
 ) -> UpscalerResolution needs { std.sys.Env } fails { KnobError } {
-    if std.sys.Env.var_non_empty("PORT_UPSCALER") is .Some(raw) {
+    if env_var_trimmed("PORT_UPSCALER") is .Some(raw) {
         let .Some(mode) = port_manifest.manifest.UpscalerMode.parse(raw) else {
             let q = std.text.fmt_quoted(raw)
             fail KnobError { message: "invalid PORT_UPSCALER value $q (expected temporal, spatial, or off)" }
@@ -500,16 +504,16 @@ priv fn resolve_upscaler_with_source(
         return UpscalerResolution { mode, source: .Env, unified_won: true }
     }
 
-    let env_mfx: Option<(str, KnobSource)> = match std.sys.Env.var_non_empty("PORT_METALFX") {
+    let env_mfx: Option<(str, KnobSource)> = match env_var_trimmed("PORT_METALFX") {
         .Some(v) => .Some((v, .Env))
-        .None => match std.sys.Env.var_non_empty("AW2_METALFX") {
+        .None => match env_var_trimmed("AW2_METALFX") {
             .Some(v) => .Some((v, .EnvAlias("AW2_METALFX")))
             .None => .None
         }
     }
-    let env_tmfx: Option<(str, KnobSource)> = match std.sys.Env.var_non_empty("PORT_METALFX_TEMPORAL") {
+    let env_tmfx: Option<(str, KnobSource)> = match env_var_trimmed("PORT_METALFX_TEMPORAL") {
         .Some(v) => .Some((v, .Env))
-        .None => match std.sys.Env.var_non_empty("AW2_METALFX_TEMPORAL") {
+        .None => match env_var_trimmed("AW2_METALFX_TEMPORAL") {
             .Some(v) => .Some((v, .EnvAlias("AW2_METALFX_TEMPORAL")))
             .None => .None
         }

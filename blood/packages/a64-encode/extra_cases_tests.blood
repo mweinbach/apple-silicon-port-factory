@@ -155,3 +155,151 @@ test "bit permute and asm buffer lifecycle edge cases" {
     assert owned[0u64] == 0x5800_002Au32
     assert owned[1u64] == 0xD65F_03C0u32
 }
+
+priv fn assert_b_to_rejected(vbase: u64, target: u64) {
+    let ab = Asm.new(vbase, 4u64)
+    ab.b_to(target)
+    assert ab.overflow() && ab.pos() == 0u64
+    // Once overflowed, subsequent emits must not append words until reset.
+    ab.emit(NOP_WORD)
+    assert ab.overflow() && ab.pos() == 0u64
+
+    let abl = Asm.new(vbase, 4u64)
+    abl.bl_to(target)
+    assert abl.overflow() && abl.pos() == 0u64
+}
+
+priv fn assert_patch_rejected(placeholder: u32, target: u64) {
+    let a = Asm.new(0x1000u64, 4u64)
+    a.emit(placeholder)
+    a.patch(0u64, target)
+    assert a.overflow()
+    assert a.read(0u64) == placeholder
+}
+
+test "pc relative branch adr and ldr_lit reject out of range and misaligned offsets" {
+    // try_patch_branch exact architectural boundaries for all branch encodings.
+    let b_ins = 0x1400_0000u32
+    let bl_ins = 0x9400_0000u32
+    let bcond_ins = 0x5400_0000u32 // b.eq
+    let cbz_ins = 0xB400_0001u32   // cbz x1
+    let cbnz_ins = 0x3500_0002u32  // cbnz w2
+    let tbz_ins = 0x3600_0000u32   // tbz w0, #0
+    let tbnz_ins = 0x3700_0000u32  // tbnz w0, #0
+
+    // b / bl: signed imm26 words ([-0x0200_0000, +0x01FF_FFFF] -> [-128 MiB, +128 MiB - 4]).
+    assert try_patch_branch(b_ins, -0x0200_0000i64) == .Some(0x1600_0000u32)
+    assert try_patch_branch(b_ins, 0x01FF_FFFFi64) == .Some(0x15FF_FFFFu32)
+    assert try_patch_branch(b_ins, -0x0200_0001i64).is_none()
+    assert try_patch_branch(b_ins, 0x0200_0000i64).is_none()
+    assert try_patch_branch(bl_ins, -0x0200_0000i64) == .Some(0x9600_0000u32)
+    assert try_patch_branch(bl_ins, 0x01FF_FFFFi64) == .Some(0x95FF_FFFFu32)
+    assert try_patch_branch(bl_ins, -0x0200_0001i64).is_none()
+    assert try_patch_branch(bl_ins, 0x0200_0000i64).is_none()
+    assert try_patch_branch(bl_ins, std.i64.MIN).is_none()
+    assert try_patch_branch(bl_ins, std.i64.MAX).is_none()
+
+    // b.cond / cbz / cbnz: signed imm19 words ([-0x0004_0000, +0x0003_FFFF] -> [-1 MiB, +1 MiB - 4]).
+    let imm19_ops: [u32; 3] = [bcond_ins, cbz_ins, cbnz_ins]
+    for op in imm19_ops {
+        assert try_patch_branch(op, -0x0004_0000i64).is_some()
+        assert try_patch_branch(op, 0x0003_FFFFi64).is_some()
+        assert try_patch_branch(op, -0x0004_0001i64).is_none()
+        assert try_patch_branch(op, 0x0004_0000i64).is_none()
+    }
+
+    // tbz / tbnz: signed imm14 words ([-0x2000, +0x1FFF] -> [-32 KiB, +32 KiB - 4]).
+    assert try_patch_branch(tbz_ins, -0x2000i64) == .Some(0x3604_0000u32)
+    assert try_patch_branch(tbz_ins, 0x1FFFi64) == .Some(0x3603_FFE0u32)
+    assert try_patch_branch(tbz_ins, -0x2001i64).is_none()
+    assert try_patch_branch(tbz_ins, 0x2000i64).is_none()
+    assert try_patch_branch(tbnz_ins, -0x2000i64) == .Some(0x3704_0000u32)
+    assert try_patch_branch(tbnz_ins, 0x1FFFi64) == .Some(0x3703_FFE0u32)
+    assert try_patch_branch(tbnz_ins, -0x2001i64).is_none()
+    assert try_patch_branch(tbnz_ins, 0x2000i64).is_none()
+
+    // Non-branch instruction passes through unchanged.
+    assert try_patch_branch(NOP_WORD, 13i64) == .Some(NOP_WORD)
+
+    // Asm.patch sets overflow and leaves the original word intact on out-of-range or wrapped target.
+    assert_patch_rejected(b_ins, 0x0200_0000u64)
+    assert_patch_rejected(bl_ins, 0x0200_0000u64)
+    assert_patch_rejected(bcond_ins, 0x0004_0000u64)
+    assert_patch_rejected(cbz_ins, 0x0004_0000u64)
+    assert_patch_rejected(cbnz_ins, 0x0004_0000u64)
+    assert_patch_rejected(tbz_ins, 0x2000u64)
+    assert_patch_rejected(tbnz_ins, 0x2000u64)
+    assert_patch_rejected(b_ins, std.u64.MAX)
+
+    // Backward boundary for tbz/tbnz in Asm.patch (-8192 valid, -8193 rejected).
+    let tb = Asm.new(0x1000u64, 0x2004u64)
+    for _ in 0u64..0x2000u64 {
+        tb.emit(NOP_WORD)
+    }
+    let ok_tbz = tb.tbz(0u32, 0u32)
+    let bad_tbnz = tb.tbnz(0u32, 0u32)
+    tb.patch(ok_tbz, 0u64)
+    assert !tb.overflow() && tb.read(ok_tbz) == 0x3604_0000u32
+    tb.patch(bad_tbnz, 0u64)
+    assert tb.overflow() && tb.read(bad_tbnz) == 0x3700_0000u32
+
+    // Asm.b_to / bl_to exact boundaries ([-128 MiB, +128 MiB - 4]), alignment, and wraparound.
+    let base: u64 = 0x1000_0000u64
+    let ok_bt = Asm.new(base, 4u64)
+    ok_bt.b_to(base - 0x0800_0000u64)
+    ok_bt.b_to(base + 4u64 + 0x07FF_FFFCu64)
+    ok_bt.bl_to(base + 8u64 - 0x0800_0000u64)
+    ok_bt.bl_to(base + 12u64 + 0x07FF_FFFCu64)
+    assert !ok_bt.overflow() && ok_bt.pos() == 4u64
+    assert ok_bt.read(0u64) == 0x1600_0000u32
+    assert ok_bt.read(1u64) == 0x15FF_FFFFu32
+    assert ok_bt.read(2u64) == 0x9600_0000u32
+    assert ok_bt.read(3u64) == 0x95FF_FFFFu32
+
+    assert_b_to_rejected(base, base + 0x0800_0000u64)
+    assert_b_to_rejected(base, base - 0x0800_0004u64)
+    assert_b_to_rejected(base, base + 1u64)
+    assert_b_to_rejected(base, base + 2u64)
+    assert_b_to_rejected(base, base + 3u64)
+    assert_b_to_rejected(base, base - 1u64)
+    assert_b_to_rejected(base, base - 2u64)
+    assert_b_to_rejected(base, base - 3u64)
+    assert_b_to_rejected(base, base + 0x07FF_FFFEu64)
+    assert_b_to_rejected(0x1000u64, std.u64.MAX - 3u64)
+
+    let hi_pc = Asm.new(std.u64.MAX - 3u64, 4u64)
+    hi_pc.emit(NOP_WORD)
+    hi_pc.b_to(0u64)
+    assert hi_pc.overflow() && hi_pc.pos() == 1u64
+
+    // Asm.patch_adr and Asm.patch_ldr_lit exact boundaries ([-262_144, +262_143] words).
+    let ad_ok = Asm.new(0x1000u64, 2u64)
+    let ad_at = ad_ok.adr(3u32)
+    ad_ok.patch_adr(ad_at, 0x0003_FFFFu64)
+    assert !ad_ok.overflow() && ad_ok.read(ad_at) == 0x107F_FFE3u32
+
+    let ad_bad = Asm.new(0x1000u64, 2u64)
+    let ad_bat = ad_bad.adr(3u32)
+    ad_bad.patch_adr(ad_bat, 0x0004_0000u64)
+    assert ad_bad.overflow() && ad_bad.read(ad_bat) == 0x1000_0003u32
+
+    let ad_wrap = Asm.new(0x1000u64, 2u64)
+    let ad_wat = ad_wrap.adr(3u32)
+    ad_wrap.patch_adr(ad_wat, std.u64.MAX)
+    assert ad_wrap.overflow() && ad_wrap.read(ad_wat) == 0x1000_0003u32
+
+    let lit_ok = Asm.new(0x1000u64, 2u64)
+    let lx = lit_ok.ldr_lit(10u32)
+    lit_ok.patch_ldr_lit(lx, 0x0003_FFFFu64)
+    assert !lit_ok.overflow() && lit_ok.read(lx) == 0x587F_FFEAu32
+
+    let lit_bad = Asm.new(0x1000u64, 2u64)
+    let lxb = lit_bad.ldr_lit(10u32)
+    lit_bad.patch_ldr_lit(lxb, 0x0004_0000u64)
+    assert lit_bad.overflow() && lit_bad.read(lxb) == 0x5800_000Au32
+
+    let lit_q_bad = Asm.new(0x1000u64, 2u64)
+    let lqb = lit_q_bad.ldr_q_lit(10u32)
+    lit_q_bad.patch_ldr_lit(lqb, std.u64.MAX)
+    assert lit_q_bad.overflow() && lit_q_bad.read(lqb) == 0x9C00_000Au32
+}

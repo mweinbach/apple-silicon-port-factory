@@ -596,6 +596,35 @@ priv fn inverse_couple(m: f32, a: f32) -> (f32, f32) {
     }
 }
 
+/// Apply Vorbis I §4.3.5 inverse channel coupling in reverse step order, preserving
+/// distinct `(mag, ang)` roles even when `mag > ang` (fixing upstream lewton 0.10.2
+/// `dual_mut_idx`, which always returned `(min, max)` and swapped magnitude/angle).
+priv fn apply_inverse_coupling(
+    magnitudes: [u8],
+    angles: [u8],
+    mut residue_vectors: Vec<Vec<f32>>
+) fails { AudioReadError } {
+    if magnitudes.len() != angles.len() {
+        fail .AudioBadFormat
+    }
+    let ch_count = residue_vectors.len()
+    let c_idx = magnitudes.len()
+    while c_idx > 0u64 {
+        c_idx -= 1u64
+        let mag = magnitudes[c_idx].to_u64()
+        let ang = angles[c_idx].to_u64()
+        if mag == ang || mag >= ch_count || ang >= ch_count {
+            fail .AudioBadFormat
+        }
+        let len = std.num.min(residue_vectors[mag].len(), residue_vectors[ang].len())
+        for k in 0u64..len {
+            let (new_m, new_a) = inverse_couple(residue_vectors[mag][k], residue_vectors[ang][k])
+            residue_vectors[mag][k] = new_m
+            residue_vectors[ang][k] = new_a
+        }
+    }
+}
+
 priv fn dct_iv_slow(mut buffer: [f32]) {
     let n = buffer.len()
     let x: Vec<f32> = Vec.with_capacity(n)
@@ -788,22 +817,12 @@ priv fn read_audio_packet_planar_inner(
         }
     }
 
-    // 4. Inverse coupling (reverse order).
-    // Preserves upstream lewton 0.10.2 `dual_mut_idx` ordering `(min(mag, ang), max(mag, ang))`.
-    let c_idx = mapping.mapping_magnitudes.len()
-    while c_idx > 0u64 {
-        c_idx -= 1u64
-        let mag = mapping.mapping_magnitudes[c_idx].to_u64()
-        let ang = mapping.mapping_angles[c_idx].to_u64()
-        let lo = if mag < ang { mag } else { ang }
-        let hi = if mag < ang { ang } else { mag }
-        let len = std.num.min(residue_vectors[lo].len(), residue_vectors[hi].len())
-        for k in 0u64..len {
-            let (new_m, new_a) = inverse_couple(residue_vectors[lo][k], residue_vectors[hi][k])
-            residue_vectors[lo][k] = new_m
-            residue_vectors[hi][k] = new_a
-        }
-    }
+    // 4. Inverse coupling (reverse order, Vorbis I spec §4.3.5).
+    apply_inverse_coupling(
+        mapping.mapping_magnitudes.view_of(),
+        mapping.mapping_angles.view_of(),
+        mut residue_vectors
+    )?
 
     // 5. Floor synthesis + dot product.
     let half_n_u16 = resid_vec_len.to_u16()
