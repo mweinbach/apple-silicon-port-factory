@@ -1,0 +1,1116 @@
+/// Clean-room MIT/Apache-2.0 `d3dx9_43.dll`, `d3dx10_43.dll`, and `d3dx11_43.dll`
+/// runtime state, `PROT_RW` COM vtable page, generational `ID3DXBuffer` /
+/// `ID3D10Blob` and `ID3DXMatrixStack` object tables, and unaligned-safe
+/// guest-memory transfer helpers.
+///
+/// All layouts, IIDs, SDK version constants, and error codes match the Windows
+/// SDK specifications (`d3dx9core.h`, `d3dx9math.h`, `d3dx9tex.h`,
+/// `d3dx10core.h`, `d3dx10math.h`, `d3dx10tex.h`, `d3dx11core.h`, `d3dx11tex.h`).
+namespace win32_d3dx
+
+/// Package ABI contract version for `win32_d3dx`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical DLL module names registered by this package.
+pub const D3DX9_DLL: str = "d3dx9_43.dll"
+pub const D3DX10_DLL: str = "d3dx10_43.dll"
+pub const D3DX11_DLL: str = "d3dx11_43.dll"
+
+/// Disjoint synthetic `FnPtr` base for D3DX exports and COM vtable tokens (ASCII `"D3X"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4433_5800_0000
+
+/// Byte stride between adjacent default dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Starting token index (multiplied by `stride` from `base`) for `ID3DXBuffer` / `ID3D10Blob`.
+pub const COM_BUFFER_BASE_INDEX: u64 = 0x200
+/// Starting token index for `ID3DXMatrixStack`.
+pub const COM_MATRIX_STACK_BASE_INDEX: u64 = 0x210
+
+/// Exact `ID3DXBuffer` / `ID3D10Blob` vtable slot count (`0..=4`).
+pub const BUFFER_VTABLE_SLOTS: u64 = 5
+/// Exact `ID3DXMatrixStack` vtable slot count (`0..=17`).
+pub const MATRIX_STACK_VTABLE_SLOTS: u64 = 18
+
+/// Exclusive upper bound token index across all export and COM vtable slots.
+pub const COM_DISPATCH_END_INDEX: u64 = COM_MATRIX_STACK_BASE_INDEX + MATRIX_STACK_VTABLE_SLOTS
+
+/// Exclusive upper bound of the default dispatch token range (exports + COM slots).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + COM_DISPATCH_END_INDEX * DISPATCH_STRIDE
+
+/// Upper bound on a single `ID3DXBuffer` / `ID3D10Blob` allocation (256 MiB).
+pub const MAX_BUFFER_BYTES: u64 = 268_435_456
+/// Upper bound on bytes read from a VFS file when inspecting image headers (64 MiB).
+pub const MAX_IMAGE_FILE_HEADER_BYTES: u64 = 67_108_864
+/// Upper bound on matrix stack depth for a single `ID3DXMatrixStack`.
+pub const MAX_MATRIX_STACK_DEPTH: u64 = 4096
+/// Maximum guest path length (bytes or UTF-16 code units, including NUL).
+pub const MAX_PATH_UNITS: u64 = 4096
+
+/// Size of a guest-visible COM object header (`lpVtbl: u64`, `tag: u64`).
+pub const COM_HEADER_SIZE: u64 = 16
+/// Size of a row-major `D3DXMATRIX` (16 `f32` values).
+pub const MATRIX_BYTE_SIZE: u64 = 64
+
+priv const VTABLE_OFF_BUFFER: u64 = 0x000
+priv const VTABLE_OFF_MATRIX_STACK: u64 = 0x040
+priv const VTABLE_PAGE_MIN_BYTES: u64 = 0x100
+
+priv const KIND_BUFFER: u64 = 1
+priv const KIND_MATRIX_STACK: u64 = 2
+priv const MAX_COM_SLOTS: u64 = 0x00FF_FFFF
+
+// ---------------------------------------------------------------------------
+// `ID3DXBuffer` vtable slot indices (`d3dx9core.h` / `d3dcommon.h`)
+// ---------------------------------------------------------------------------
+
+pub const BUF_SLOT_QUERY_INTERFACE: u64 = 0
+pub const BUF_SLOT_ADD_REF: u64 = 1
+pub const BUF_SLOT_RELEASE: u64 = 2
+pub const BUF_SLOT_GET_BUFFER_POINTER: u64 = 3
+pub const BUF_SLOT_GET_BUFFER_SIZE: u64 = 4
+
+// ---------------------------------------------------------------------------
+// `ID3DXMatrixStack` vtable slot indices (`d3dx9math.h` / `d3dx10math.h`)
+// ---------------------------------------------------------------------------
+
+pub const MSTACK_SLOT_QUERY_INTERFACE: u64 = 0
+pub const MSTACK_SLOT_ADD_REF: u64 = 1
+pub const MSTACK_SLOT_RELEASE: u64 = 2
+pub const MSTACK_SLOT_POP: u64 = 3
+pub const MSTACK_SLOT_PUSH: u64 = 4
+pub const MSTACK_SLOT_LOAD_IDENTITY: u64 = 5
+pub const MSTACK_SLOT_LOAD_MATRIX: u64 = 6
+pub const MSTACK_SLOT_MULT_MATRIX: u64 = 7
+pub const MSTACK_SLOT_MULT_MATRIX_LOCAL: u64 = 8
+pub const MSTACK_SLOT_ROTATE_AXIS: u64 = 9
+pub const MSTACK_SLOT_ROTATE_AXIS_LOCAL: u64 = 10
+pub const MSTACK_SLOT_ROTATE_YPR: u64 = 11
+pub const MSTACK_SLOT_ROTATE_YPR_LOCAL: u64 = 12
+pub const MSTACK_SLOT_SCALE: u64 = 13
+pub const MSTACK_SLOT_SCALE_LOCAL: u64 = 14
+pub const MSTACK_SLOT_TRANSLATE: u64 = 15
+pub const MSTACK_SLOT_TRANSLATE_LOCAL: u64 = 16
+pub const MSTACK_SLOT_GET_TOP: u64 = 17
+
+// ---------------------------------------------------------------------------
+// `HRESULT`, `BOOL`, and SDK version constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+/// `D3DERR_INVALIDCALL` (`MAKE_D3DHRESULT(2156)` = `0x8876_086C`).
+pub const D3DERR_INVALIDCALL: i32 = -0x7789_F794
+/// `D3DXERR_INVALIDDATA` (`MAKE_DDHRESULT(2905)` = `0x8876_0B59`).
+pub const D3DXERR_INVALIDDATA: i32 = -0x7789_F4A7
+pub const FALSE: i32 = win32_abi_core.FALSE
+pub const TRUE: i32 = win32_abi_core.TRUE
+
+/// Direct3D 9 / D3DX9 June 2010 (`d3dx9_43.dll`) SDK version constants.
+pub const D3D_SDK_VERSION: u32 = 32
+pub const D3DX_SDK_VERSION: u32 = 43
+/// Direct3D 10 / D3DX10 June 2010 (`d3dx10_43.dll`) SDK version constants.
+pub const D3D10_SDK_VERSION: u32 = 29
+pub const D3DX10_SDK_VERSION: u32 = 43
+/// Direct3D 11 / D3DX11 June 2010 (`d3dx11_43.dll`) SDK version constants.
+pub const D3D11_SDK_VERSION: u32 = 7
+pub const D3DX11_SDK_VERSION: u32 = 43
+
+// ---------------------------------------------------------------------------
+// COM interface identifiers (Windows mixed-endian GUIDs)
+// ---------------------------------------------------------------------------
+
+/// `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+pub const IID_IUnknown: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000, data2: 0x0000, data3: 0x0000
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// `IID_ID3DXBuffer` / `IID_ID3D10Blob` (`{8BA5FB08-5195-40E2-AC58-0D989C3A0102}`).
+pub const IID_ID3DXBuffer: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8BA5_FB08, data2: 0x5195, data3: 0x40E2
+    data4: [0xAC, 0x58, 0x0D, 0x98, 0x9C, 0x3A, 0x01, 0x02]
+}
+
+/// `IID_ID3D10Blob` alias matching `IID_ID3DXBuffer`.
+pub const IID_ID3D10Blob: port_bytes.Guid = IID_ID3DXBuffer
+
+/// `IID_ID3DXMatrixStack` (`{C7885BA7-F990-4FE7-922D-8515E477DD85}`).
+pub const IID_ID3DXMatrixStack: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC788_5BA7, data2: 0xF990, data3: 0x4FE7
+    data4: [0x92, 0x2D, 0x85, 0x15, 0xE4, 0x77, 0xDD, 0x85]
+}
+
+// ---------------------------------------------------------------------------
+// Errors and public handle / vtable descriptors
+// ---------------------------------------------------------------------------
+
+/// Errors returned when constructing `D3dxState`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    /// Dispatch base VA was `0`.
+    NullDispatchBase
+    /// Dispatch stride was `0`.
+    ZeroDispatchStride
+    /// Dispatch token range overflowed `u64`.
+    DispatchOverflow
+    /// Backing `port_guest_mem.vm_alloc` failed.
+    Memory(port_guest_mem.MemError)
+    /// Backing `win32_rt_base.GuestHeap.create` failed.
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Generational host-side slot handle paired with a guest-visible COM header VA.
+@derive(Copy, Eq, Hash, Show)
+pub struct SlotHandle {
+    pub index: u32
+    pub generation: u32
+}
+
+/// COM interface selector for guest-visible vtable tokens.
+@derive(Copy, Eq, Hash, Show)
+pub enum ComInterface {
+    Buffer
+    MatrixStack
+}
+
+/// Return the exact vtable slot count for `iface`.
+pub fn ComInterface.slot_count(iface: ComInterface) -> u64 {
+    match iface {
+        .Buffer => BUFFER_VTABLE_SLOTS
+        .MatrixStack => MATRIX_STACK_VTABLE_SLOTS
+    }
+}
+
+/// Return the base token index for `iface`.
+pub fn ComInterface.base_index(iface: ComInterface) -> u64 {
+    match iface {
+        .Buffer => COM_BUFFER_BASE_INDEX
+        .MatrixStack => COM_MATRIX_STACK_BASE_INDEX
+    }
+}
+
+/// Compute the dispatch token for `(base, stride, iface, slot)` if valid.
+pub fn com_method_token(base: u64, stride: u64, iface: ComInterface, slot: u64) -> Option<u64> {
+    if base == 0 || stride == 0 || slot >= iface.slot_count() {
+        return .None
+    }
+    let idx = iface.base_index() + slot
+    let .Some(off) = checked_mul64(idx, stride) else { return .None }
+    checked_add64(base, off)
+}
+
+/// Decode a dispatch VA relative to `(base, stride)` back into `(ComInterface, slot)`.
+pub fn decode_com_method_va(base: u64, stride: u64, va: u64) -> Option<(ComInterface, u64)> {
+    if base == 0 || stride == 0 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= COM_BUFFER_BASE_INDEX && idx < COM_BUFFER_BASE_INDEX + BUFFER_VTABLE_SLOTS {
+        return .Some((.Buffer, idx - COM_BUFFER_BASE_INDEX))
+    }
+    if idx >= COM_MATRIX_STACK_BASE_INDEX && idx < COM_MATRIX_STACK_BASE_INDEX + MATRIX_STACK_VTABLE_SLOTS {
+        return .Some((.MatrixStack, idx - COM_MATRIX_STACK_BASE_INDEX))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM storage and owned state
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct BufferObj {
+    header_va: u64
+    payload_va: u64
+    size: u64
+    refcount: u32
+}
+
+@derive(Copy)
+priv struct BufferSlot {
+    generation: u32
+    entry: Option<BufferObj>
+}
+
+priv struct MatrixStackObj {
+    header_va: u64
+    top_va: u64
+    refcount: u32
+    saved: Vec<Mat4>
+}
+
+priv struct MatrixStackSlot {
+    generation: u32
+    entry: Option<MatrixStackObj>
+}
+
+@derive(Copy, Eq)
+priv enum ObjectRef {
+    Buffer { slot: u32, generation: u32 }
+    MatrixStack { slot: u32, generation: u32 }
+}
+
+/// Owned, global-free `win32_d3dx` state for one guest process instance.
+///
+/// Always dispose with `D3dxState.destroy()` (idempotent) to release the
+/// `PROT_RW` vtable page and owned `GuestHeap`.
+pub struct D3dxState {
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv vtable_page_va: u64
+    priv vtable_page_len: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv buffers: Vec<BufferSlot>
+    priv free_buffers: Vec<u32>
+    priv stacks: Vec<MatrixStackSlot>
+    priv free_stacks: Vec<u32>
+    priv objects: Map<u64, ObjectRef>
+    priv live_buffers: u64
+    priv live_stacks: u64
+    priv vfs: Option<win32_rt_base.Vfs>
+    priv debug_muted: bool
+    priv destroyed: bool
+}
+
+/// Create a `D3dxState` using the default `DISPATCH_BASE` and `DISPATCH_STRIDE`.
+pub fn D3dxState.new() -> D3dxState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    D3dxState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Create a `D3dxState` whose `PROT_RW` guest-visible COM vtables use tokens
+/// rooted at `(dispatch_base, dispatch_stride)`.
+pub fn D3dxState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> D3dxState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0 {
+        fail .NullDispatchBase
+    }
+    if dispatch_stride == 0 {
+        fail .ZeroDispatchStride
+    }
+    let .Some(span) = checked_mul64(COM_DISPATCH_END_INDEX - 1, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0 { 4096u64 } else { raw_ps }
+    let vtable_len = try {
+        port_bytes.align_up_u64(VTABLE_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let vtable_va = try {
+        port_guest_mem.vm_alloc(0, vtable_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let pop_res: Result<(), port_guest_mem.MemError> = try {
+        write_vtable_entries(vtable_va + VTABLE_OFF_BUFFER, dispatch_base, dispatch_stride, .Buffer)?
+        write_vtable_entries(vtable_va + VTABLE_OFF_MATRIX_STACK, dispatch_base, dispatch_stride, .MatrixStack)?
+    }
+    if pop_res is .Err(e) {
+        let _ = (try port_guest_mem.vm_free(vtable_va, vtable_len)).is_ok()
+        fail .Memory(e)
+    }
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0, page_sz, 0)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(vtable_va, vtable_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    D3dxState {
+        dispatch_base
+        dispatch_stride
+        vtable_page_va: vtable_va
+        vtable_page_len: vtable_len
+        heap: move heap
+        buffers: Vec.new()
+        free_buffers: Vec.new()
+        stacks: Vec.new()
+        free_stacks: Vec.new()
+        objects: Map.new()
+        live_buffers: 0
+        live_stacks: 0
+        vfs: .None
+        debug_muted: false
+        destroyed: false
+    }
+}
+
+priv fn write_vtable_entries(
+    dst_va: u64,
+    base: u64,
+    stride: u64,
+    iface: ComInterface,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let count = iface.slot_count()
+    let base_idx = iface.base_index()
+    for slot in 0u64..count {
+        port_guest_mem.wr_u64(dst_va + slot * 8, base + (base_idx + slot) * stride)?
+    }
+}
+
+/// Return the configured dispatch base VA.
+pub fn D3dxState.dispatch_base(state: D3dxState) -> u64 { state.dispatch_base }
+
+/// Return the configured dispatch stride in bytes.
+pub fn D3dxState.dispatch_stride(state: D3dxState) -> u64 { state.dispatch_stride }
+
+/// Return the guest VA of the `PROT_RW` vtable for `iface` (`0` after `destroy()`).
+pub fn D3dxState.vtable_va(state: D3dxState, iface: ComInterface) -> u64 {
+    if state.destroyed || state.vtable_page_va == 0 {
+        return 0
+    }
+    match iface {
+        .Buffer => state.vtable_page_va + VTABLE_OFF_BUFFER
+        .MatrixStack => state.vtable_page_va + VTABLE_OFF_MATRIX_STACK
+    }
+}
+
+/// Return the number of currently live `ID3DXBuffer` / `ID3D10Blob` objects.
+pub fn D3dxState.live_buffer_count(state: D3dxState) -> u64 { state.live_buffers }
+
+/// Return the number of currently live `ID3DXMatrixStack` objects.
+pub fn D3dxState.live_matrix_stack_count(state: D3dxState) -> u64 { state.live_stacks }
+
+/// Return accounting statistics for the owned `PROT_RW` `GuestHeap`.
+pub fn D3dxState.heap_stats(state: D3dxState) -> win32_rt_base.HeapStats { state.heap.stats() }
+
+/// Return `true` after `D3dxState.destroy()` has run.
+pub fn D3dxState.is_destroyed(state: D3dxState) -> bool { state.destroyed }
+
+/// Attach an optional `win32_rt_base.Vfs` for `*GetImageInfoFromFile{A,W}` calls.
+pub fn D3dxState.set_vfs(mut state: D3dxState, move vfs: win32_rt_base.Vfs) {
+    state.vfs = .Some(move vfs)
+}
+
+/// Detach any attached `Vfs` (restoring fail-closed behavior for file APIs).
+pub fn D3dxState.clear_vfs(mut state: D3dxState) {
+    state.vfs = .None
+}
+
+/// Return `true` iff a `Vfs` is currently attached to `state`.
+pub fn D3dxState.has_vfs(state: D3dxState) -> bool {
+    state.vfs.is_some()
+}
+
+/// Borrow the attached `Vfs`, if any.
+priv fn state_vfs_ref(state: D3dxState) -> Option<view win32_rt_base.Vfs> from { state } {
+    match state.vfs {
+        .Some(v) => .Some(v)
+        .None => .None
+    }
+}
+
+/// Look up the generational `SlotHandle` for a live `ID3DXBuffer` VA.
+pub fn D3dxState.buffer_handle(state: D3dxState, buf_va: u64) -> Option<SlotHandle> {
+    if state.destroyed { return .None }
+    match state.objects.lookup(buf_va) {
+        .Some(.Buffer { slot, generation }) => .Some(SlotHandle { index: slot, generation })
+        _ => .None
+    }
+}
+
+/// Return `true` iff `handle` still names a live `ID3DXBuffer` at the same generation.
+pub fn D3dxState.is_buffer_handle_live(state: D3dxState, handle: SlotHandle) -> bool {
+    if state.destroyed { return false }
+    let idx = handle.index.to_u64()
+    if idx >= state.buffers.len() { return false }
+    let .Some(s) = state.buffers.get_view(idx) else { return false }
+    s.generation == handle.generation && s.entry.is_some()
+}
+
+/// Unmap the vtable page and owned `GuestHeap` and drop all live objects. Idempotent.
+pub fn D3dxState.destroy(mut state: D3dxState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.objects.clear()
+    state.buffers.clear()
+    state.free_buffers.clear()
+    state.stacks.clear()
+    state.free_stacks.clear()
+    state.live_buffers = 0
+    state.live_stacks = 0
+    state.vfs = .None
+    let _ = (try state.heap.destroy()).is_ok()
+    if state.vtable_page_va != 0 && state.vtable_page_len != 0 {
+        let _ = (try port_guest_mem.vm_free(state.vtable_page_va, state.vtable_page_len)).is_ok()
+    }
+    state.vtable_page_va = 0
+    state.vtable_page_len = 0
+}
+
+// ---------------------------------------------------------------------------
+// Internal generational slot allocation helpers
+// ---------------------------------------------------------------------------
+
+priv fn encode_header_tag(kind: u64, slot_idx: u32, generation: u32) -> u64 {
+    (generation.to_u64() << 32) | ((kind & 0xFF) << 24) | (slot_idx.to_u64() & 0x00FF_FFFF)
+}
+
+priv fn alloc_com_header(
+    mut state: D3dxState,
+    iface: ComInterface,
+    tag: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let vtbl = state.vtable_va(iface)
+    if vtbl == 0 {
+        return .None
+    }
+    let .Ok(hdr_va) = try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, COM_HEADER_SIZE) else {
+        return .None
+    }
+    if !guest_wr_u64(hdr_va, vtbl) || !guest_wr_u64(hdr_va + 8, tag) {
+        let _ = (try state.heap.free(hdr_va)).is_ok()
+        return .None
+    }
+    .Some(hdr_va)
+}
+
+priv fn poison_and_free_header(mut state: D3dxState, hdr_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if hdr_va == 0 {
+        return
+    }
+    let _ = guest_wr_u64(hdr_va, 0)
+    let _ = guest_wr_u64(hdr_va + 8, 0)
+    let _ = (try state.heap.free(hdr_va)).is_ok()
+}
+
+priv fn alloc_buffer_slot(mut state: D3dxState) -> Option<(u32, u32)> {
+    if state.free_buffers.try_pop() is .Some(reused) {
+        let idx = reused.to_u64()
+        let .Ok(prev) = try state.buffers.replace(idx, BufferSlot { generation: 0, entry: .None }) else {
+            return .None
+        }
+        let gen = prev.generation
+        let _ = (try state.buffers.replace(idx, BufferSlot { generation: gen, entry: .None })).is_ok()
+        return .Some((reused, gen))
+    }
+    let idx = state.buffers.len()
+    if idx >= MAX_COM_SLOTS {
+        return .None
+    }
+    state.buffers.push(BufferSlot { generation: 0, entry: .None })
+    .Some((idx.to_u32(), 0u32))
+}
+
+priv fn recycle_buffer_slot(mut state: D3dxState, slot_idx: u32, old_gen: u32) {
+    let idx = slot_idx.to_u64()
+    if idx >= state.buffers.len() { return }
+    let can_reuse = old_gen < std.u32.MAX
+    let next_gen = if can_reuse { old_gen + 1 } else { std.u32.MAX }
+    let _ = (try state.buffers.replace(idx, BufferSlot { generation: next_gen, entry: .None })).is_ok()
+    if can_reuse {
+        state.free_buffers.push(slot_idx)
+    }
+}
+
+priv fn alloc_stack_slot(mut state: D3dxState) -> Option<(u32, u32)> {
+    if state.free_stacks.try_pop() is .Some(reused) {
+        let idx = reused.to_u64()
+        let .Ok(prev) = try state.stacks.replace(idx, MatrixStackSlot { generation: 0, entry: .None }) else {
+            return .None
+        }
+        let gen = prev.generation
+        let _ = (try state.stacks.replace(idx, MatrixStackSlot { generation: gen, entry: .None })).is_ok()
+        return .Some((reused, gen))
+    }
+    let idx = state.stacks.len()
+    if idx >= MAX_COM_SLOTS {
+        return .None
+    }
+    state.stacks.push(MatrixStackSlot { generation: 0, entry: .None })
+    .Some((idx.to_u32(), 0u32))
+}
+
+priv fn recycle_stack_slot(mut state: D3dxState, slot_idx: u32, old_gen: u32) {
+    let idx = slot_idx.to_u64()
+    if idx >= state.stacks.len() { return }
+    let can_reuse = old_gen < std.u32.MAX
+    let next_gen = if can_reuse { old_gen + 1 } else { std.u32.MAX }
+    let _ = (try state.stacks.replace(idx, MatrixStackSlot { generation: next_gen, entry: .None })).is_ok()
+    if can_reuse {
+        state.free_stacks.push(slot_idx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ID3DXBuffer` / `ID3D10Blob` creation and COM methods
+// ---------------------------------------------------------------------------
+
+/// Allocate a zero-initialized `ID3DXBuffer` / `ID3D10Blob` of `size` bytes.
+pub fn create_buffer_object(
+    mut state: D3dxState,
+    size: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .Err(E_FAIL)
+    }
+    if size > MAX_BUFFER_BYTES {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let .Some((slot_idx, gen)) = alloc_buffer_slot(mut state) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let alloc_len = if size == 0 { 1u64 } else { size }
+    let payload_va = match (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, alloc_len)) {
+        .Ok(va) => va
+        .Err(_) => {
+            recycle_buffer_slot(mut state, slot_idx, gen)
+            return .Err(E_OUTOFMEMORY)
+        }
+    }
+    let tag = encode_header_tag(KIND_BUFFER, slot_idx, gen)
+    let .Some(header_va) = alloc_com_header(mut state, .Buffer, tag) else {
+        let _ = (try state.heap.free(payload_va)).is_ok()
+        recycle_buffer_slot(mut state, slot_idx, gen)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let obj = BufferObj { header_va, payload_va, size, refcount: 1u32 }
+    let _ = (try state.buffers.replace(
+        slot_idx.to_u64(),
+        BufferSlot { generation: gen, entry: .Some(move obj) },
+    )).is_ok()
+    state.objects.insert(header_va, .Buffer { slot: slot_idx, generation: gen })
+    state.live_buffers += 1
+    .Ok(header_va)
+}
+
+priv fn resolve_buffer_slot(state: D3dxState, this_va: u64) -> Option<(u32, u32)> {
+    if state.destroyed || this_va == 0 { return .None }
+    let .Some(.Buffer { slot, generation }) = state.objects.lookup(this_va) else { return .None }
+    let idx = slot.to_u64()
+    if idx >= state.buffers.len() { return .None }
+    let .Some(s) = state.buffers.get_view(idx) else { return .None }
+    if s.generation != generation { return .None }
+    match s.entry {
+        .Some(b) => if b.header_va == this_va { .Some((slot, generation)) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn take_buffer(mut state: D3dxState, this_va: u64) -> Option<(u32, u32, BufferObj)> {
+    let .Some((slot_idx, gen)) = resolve_buffer_slot(state, this_va) else { return .None }
+    let .Ok(s) = try state.buffers.replace(slot_idx.to_u64(), BufferSlot { generation: gen, entry: .None }) else {
+        return .None
+    }
+    match s.entry {
+        .Some(obj) => .Some((slot_idx, gen, move obj))
+        .None => .None
+    }
+}
+
+priv fn put_buffer(mut state: D3dxState, slot_idx: u32, gen: u32, move obj: BufferObj) {
+    let _ = (try state.buffers.replace(
+        slot_idx.to_u64(),
+        BufferSlot { generation: gen, entry: .Some(move obj) },
+    )).is_ok()
+}
+
+/// `ID3DXBuffer::QueryInterface(this, riid, ppvObject)`.
+pub fn buffer_query_interface(
+    mut state: D3dxState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(ppv_va) {
+        return E_POINTER
+    }
+    let .Some((slot_idx, gen, obj)) = take_buffer(mut state, this_va) else {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = guest_read_guid(riid_va) else {
+        put_buffer(mut state, slot_idx, gen, move obj)
+        return E_POINTER
+    }
+    if iid != IID_IUnknown && iid != IID_ID3DXBuffer {
+        put_buffer(mut state, slot_idx, gen, move obj)
+        return E_NOINTERFACE
+    }
+    if obj.refcount == std.u32.MAX {
+        put_buffer(mut state, slot_idx, gen, move obj)
+        return E_OUTOFMEMORY
+    }
+    obj.refcount += 1u32
+    put_buffer(mut state, slot_idx, gen, move obj)
+    let _ = guest_wr_u64(ppv_va, this_va)
+    S_OK
+}
+
+/// `ID3DXBuffer::AddRef(this)`.
+pub fn buffer_add_ref(mut state: D3dxState, this_va: u64) -> u32 {
+    let .Some((slot_idx, gen, obj)) = take_buffer(mut state, this_va) else { return 0u32 }
+    if obj.refcount < std.u32.MAX {
+        obj.refcount += 1u32
+    }
+    let count = obj.refcount
+    put_buffer(mut state, slot_idx, gen, move obj)
+    count
+}
+
+/// `ID3DXBuffer::Release(this)`.
+pub fn buffer_release(mut state: D3dxState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((slot_idx, gen, obj)) = take_buffer(mut state, this_va) else { return 0u32 }
+    if obj.refcount > 1u32 {
+        obj.refcount -= 1u32
+        let rem = obj.refcount
+        put_buffer(mut state, slot_idx, gen, move obj)
+        return rem
+    }
+    let hdr_va = obj.header_va
+    let pay_va = obj.payload_va
+    let _ = state.objects.remove(hdr_va)
+    if pay_va != 0 {
+        let _ = (try state.heap.free(pay_va)).is_ok()
+    }
+    poison_and_free_header(mut state, hdr_va)
+    recycle_buffer_slot(mut state, slot_idx, gen)
+    state.live_buffers -= 1
+    0u32
+}
+
+/// `ID3DXBuffer::GetBufferPointer(this)`.
+pub fn buffer_get_pointer(state: D3dxState, this_va: u64) -> u64 {
+    let .Some((slot_idx, _)) = resolve_buffer_slot(state, this_va) else { return 0u64 }
+    let .Some(s) = state.buffers.get_view(slot_idx.to_u64()) else { return 0u64 }
+    match s.entry {
+        .Some(b) => b.payload_va
+        .None => 0u64
+    }
+}
+
+/// `ID3DXBuffer::GetBufferSize(this)`.
+pub fn buffer_get_size(state: D3dxState, this_va: u64) -> u64 {
+    let .Some((slot_idx, _)) = resolve_buffer_slot(state, this_va) else { return 0u64 }
+    let .Some(s) = state.buffers.get_view(slot_idx.to_u64()) else { return 0u64 }
+    match s.entry {
+        .Some(b) => b.size
+        .None => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ID3DXMatrixStack` creation and COM methods
+// ---------------------------------------------------------------------------
+
+/// `D3DXCreateMatrixStack(Flags, ppStack)`.
+pub fn d3dx_create_matrix_stack(
+    mut state: D3dxState,
+    _flags: u32,
+    pp_stack_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_stack_va) {
+        return D3DERR_INVALIDCALL
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let .Some((slot_idx, gen)) = alloc_stack_slot(mut state) else {
+        return E_OUTOFMEMORY
+    }
+    let top_va = match (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, MATRIX_BYTE_SIZE)) {
+        .Ok(va) => va
+        .Err(_) => {
+            recycle_stack_slot(mut state, slot_idx, gen)
+            return E_OUTOFMEMORY
+        }
+    }
+    let _ = guest_write_mat4(top_va, Mat4.identity())
+    let tag = encode_header_tag(KIND_MATRIX_STACK, slot_idx, gen)
+    let .Some(header_va) = alloc_com_header(mut state, .MatrixStack, tag) else {
+        let _ = (try state.heap.free(top_va)).is_ok()
+        recycle_stack_slot(mut state, slot_idx, gen)
+        return E_OUTOFMEMORY
+    }
+    let obj = MatrixStackObj { header_va, top_va, refcount: 1u32, saved: Vec.new() }
+    let _ = (try state.stacks.replace(
+        slot_idx.to_u64(),
+        MatrixStackSlot { generation: gen, entry: .Some(move obj) },
+    )).is_ok()
+    state.objects.insert(header_va, .MatrixStack { slot: slot_idx, generation: gen })
+    state.live_stacks += 1
+    let _ = guest_wr_u64(pp_stack_va, header_va)
+    S_OK
+}
+
+priv fn take_stack(mut state: D3dxState, this_va: u64) -> Option<(u32, u32, MatrixStackObj)> {
+    if state.destroyed || this_va == 0 { return .None }
+    let .Some(.MatrixStack { slot, generation }) = state.objects.lookup(this_va) else { return .None }
+    let idx = slot.to_u64()
+    if idx >= state.stacks.len() { return .None }
+    let .Some(peek) = state.stacks.get_view(idx) else { return .None }
+    if peek.generation != generation || peek.entry.is_none() { return .None }
+    let .Ok(s) = try state.stacks.replace(idx, MatrixStackSlot { generation, entry: .None }) else {
+        return .None
+    }
+    match s.entry {
+        .Some(obj) => if obj.header_va == this_va {
+            .Some((slot, generation, move obj))
+        } else {
+            put_stack(mut state, slot, generation, move obj)
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn put_stack(mut state: D3dxState, slot_idx: u32, gen: u32, move obj: MatrixStackObj) {
+    let _ = (try state.stacks.replace(
+        slot_idx.to_u64(),
+        MatrixStackSlot { generation: gen, entry: .Some(move obj) },
+    )).is_ok()
+}
+
+/// `ID3DXMatrixStack::QueryInterface(this, riid, ppvObject)`.
+pub fn mstack_query_interface(
+    mut state: D3dxState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(ppv_va) { return E_POINTER }
+    let .Some((slot_idx, gen, obj)) = take_stack(mut state, this_va) else { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else {
+        put_stack(mut state, slot_idx, gen, move obj)
+        return E_POINTER
+    }
+    if iid != IID_IUnknown && iid != IID_ID3DXMatrixStack {
+        put_stack(mut state, slot_idx, gen, move obj)
+        return E_NOINTERFACE
+    }
+    if obj.refcount == std.u32.MAX {
+        put_stack(mut state, slot_idx, gen, move obj)
+        return E_OUTOFMEMORY
+    }
+    obj.refcount += 1u32
+    put_stack(mut state, slot_idx, gen, move obj)
+    let _ = guest_wr_u64(ppv_va, this_va)
+    S_OK
+}
+
+/// `ID3DXMatrixStack::AddRef(this)`.
+pub fn mstack_add_ref(mut state: D3dxState, this_va: u64) -> u32 {
+    let .Some((slot_idx, gen, obj)) = take_stack(mut state, this_va) else { return 0u32 }
+    if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+    let count = obj.refcount
+    put_stack(mut state, slot_idx, gen, move obj)
+    count
+}
+
+/// `ID3DXMatrixStack::Release(this)`.
+pub fn mstack_release(mut state: D3dxState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((slot_idx, gen, obj)) = take_stack(mut state, this_va) else { return 0u32 }
+    if obj.refcount > 1u32 {
+        obj.refcount -= 1u32
+        let rem = obj.refcount
+        put_stack(mut state, slot_idx, gen, move obj)
+        return rem
+    }
+    let hdr_va = obj.header_va
+    let top_va = obj.top_va
+    let _ = state.objects.remove(hdr_va)
+    if top_va != 0 {
+        let _ = (try state.heap.free(top_va)).is_ok()
+    }
+    poison_and_free_header(mut state, hdr_va)
+    recycle_stack_slot(mut state, slot_idx, gen)
+    state.live_stacks -= 1
+    0u32
+}
+
+/// `ID3DXMatrixStack::GetTop(this)` — returns guest VA of the top 64-byte `D3DXMATRIX`.
+pub fn mstack_get_top(state: D3dxState, this_va: u64) -> u64 {
+    if state.destroyed || this_va == 0 { return 0u64 }
+    let .Some(.MatrixStack { slot, generation }) = state.objects.lookup(this_va) else { return 0u64 }
+    let idx = slot.to_u64()
+    if idx >= state.stacks.len() { return 0u64 }
+    let .Some(s) = state.stacks.get_view(idx) else { return 0u64 }
+    if s.generation != generation { return 0u64 }
+    match s.entry {
+        .Some(obj) => if obj.header_va == this_va { obj.top_va } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+/// `ID3DXMatrixStack::Push(this)`.
+pub fn mstack_push(mut state: D3dxState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((slot_idx, gen, obj)) = take_stack(mut state, this_va) else { return D3DERR_INVALIDCALL }
+    if obj.saved.len() + 1 >= MAX_MATRIX_STACK_DEPTH {
+        put_stack(mut state, slot_idx, gen, move obj)
+        return E_OUTOFMEMORY
+    }
+    let cur = guest_read_mat4(obj.top_va) ?? Mat4.identity()
+    obj.saved.push(cur)
+    put_stack(mut state, slot_idx, gen, move obj)
+    S_OK
+}
+
+/// `ID3DXMatrixStack::Pop(this)`.
+pub fn mstack_pop(mut state: D3dxState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((slot_idx, gen, obj)) = take_stack(mut state, this_va) else { return D3DERR_INVALIDCALL }
+    if obj.saved.try_pop() is .Some(prev) {
+        let _ = guest_write_mat4(obj.top_va, prev)
+    }
+    put_stack(mut state, slot_idx, gen, move obj)
+    S_OK
+}
+
+/// `ID3DXMatrixStack::LoadIdentity(this)`.
+pub fn mstack_load_identity(state: D3dxState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let top_va = mstack_get_top(state, this_va)
+    if top_va == 0 { return D3DERR_INVALIDCALL }
+    let _ = guest_write_mat4(top_va, Mat4.identity())
+    S_OK
+}
+
+/// `ID3DXMatrixStack::LoadMatrix(this, pM)`.
+pub fn mstack_load_matrix(state: D3dxState, this_va: u64, m_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let top_va = mstack_get_top(state, this_va)
+    if top_va == 0 { return D3DERR_INVALIDCALL }
+    let .Some(m) = guest_read_mat4(m_va) else { return D3DERR_INVALIDCALL }
+    let _ = guest_write_mat4(top_va, m)
+    S_OK
+}
+
+priv fn mstack_apply(state: D3dxState, this_va: u64, rhs: Mat4, local: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let top_va = mstack_get_top(state, this_va)
+    if top_va == 0 { return D3DERR_INVALIDCALL }
+    let cur = guest_read_mat4(top_va) ?? Mat4.identity()
+    let next = if local { mat4_mul(rhs, cur) } else { mat4_mul(cur, rhs) }
+    let _ = guest_write_mat4(top_va, next)
+    S_OK
+}
+
+/// `ID3DXMatrixStack::MultMatrix` (`local = false`) / `MultMatrixLocal` (`local = true`).
+pub fn mstack_mult_matrix(state: D3dxState, this_va: u64, m_va: u64, local: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(m) = guest_read_mat4(m_va) else { return D3DERR_INVALIDCALL }
+    mstack_apply(state, this_va, m, local)
+}
+
+/// `ID3DXMatrixStack::RotateAxis` / `RotateAxisLocal`.
+pub fn mstack_rotate_axis(state: D3dxState, this_va: u64, v_va: u64, angle: f32, local: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec3(v_va) else { return D3DERR_INVALIDCALL }
+    mstack_apply(state, this_va, mat4_rotation_axis(v, angle), local)
+}
+
+/// `ID3DXMatrixStack::RotateYawPitchRoll` / `RotateYawPitchRollLocal`.
+pub fn mstack_rotate_ypr(state: D3dxState, this_va: u64, yaw: f32, pitch: f32, roll: f32, local: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    mstack_apply(state, this_va, mat4_rotation_ypr(yaw, pitch, roll), local)
+}
+
+/// `ID3DXMatrixStack::Scale` / `ScaleLocal`.
+pub fn mstack_scale(state: D3dxState, this_va: u64, sx: f32, sy: f32, sz: f32, local: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    mstack_apply(state, this_va, mat4_scaling(sx, sy, sz), local)
+}
+
+/// `ID3DXMatrixStack::Translate` / `TranslateLocal`.
+pub fn mstack_translate(state: D3dxState, this_va: u64, x: f32, y: f32, z: f32, local: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    mstack_apply(state, this_va, mat4_translation(x, y, z), local)
+}
+
+// ---------------------------------------------------------------------------
+// Internal checked arithmetic and unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn hresult_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0 { return true }
+    if addr == 0 { return false }
+    checked_add64(addr, len - 1).is_some()
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 1) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = guest_rd_u32(addr) else { return .None }
+    .Some(std.f32.from_bits(bits))
+}
+
+priv fn guest_wr_u16(addr: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, val)
+    true
+}
+
+priv fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+priv fn guest_wr_f32(addr: u64, val: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, std.f32.to_bits(val))
+}
+
+priv fn guest_read_vec(addr: u64, len: u64, max_len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len > max_len || !is_valid_guest_span(addr, len) { return .None }
+    if len == 0 { return .Some(Vec.new()) }
+    let buf = Vec.zeroed_u8(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.view_of_mut(), len)
+    .Some(move buf)
+}
+
+priv fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !is_valid_guest_span(addr, 16) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16)
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+priv fn zero_opt_out_ptr(pp_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if pp_va != 0 && is_valid_guest_span(pp_va, 8) {
+        port_guest_mem.GuestMemSys.wr_u64(pp_va, 0)
+    }
+}
+
+priv fn init_req_out_ptr(pp_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if pp_va == 0 || !is_valid_guest_span(pp_va, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(pp_va, 0)
+    true
+}
+
+priv fn guest_read_vec2(addr: u64) -> Option<Vec2> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return .None }
+    let raw: [u8; 8] = [0u8; 8]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 8)
+    .Some(Vec2 {
+        x: std.f32.from_bits(std.bytes.load_u32_le(raw, 0))
+        y: std.f32.from_bits(std.bytes.load_u32_le(raw, 4))
+    })
+}
+
+priv fn guest_write_vec2(addr: u64, v: Vec2) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return false }
+    let raw: [u8; 8] = [0u8; 8]
+    std.bytes.store_u32_le_slice(mut raw, 0, std.f32.to_bits(v.x))
+    std.bytes.store_u32_le_slice(mut raw, 4, std.f32.to_bits(v.y))
+    port_guest_mem.GuestMemSys.write_from(addr, raw, 8)
+    true
+}
+
+priv fn guest_read_vec3(addr: u64) -> Option<Vec3> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 12) { return .None }
+    let raw: [u8; 12] = [0u8; 12]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 12)
+    .Some(Vec3 {
+        x: std.f32.from_bits(std.bytes.load_u32_le(raw, 0))
+        y: std.f32.from_bits(std.bytes.load_u32_le(raw, 4))
+        z: std.f32.from_bits(std.bytes.load_u32_le(raw, 8))
+    })
+}
+
+priv fn guest_write_vec3(addr: u64, v: Vec3) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 12) { return false }
+    let raw: [u8; 12] = [0u8; 12]
+    std.bytes.store_u32_le_slice(mut raw, 0, std.f32.to_bits(v.x))
+    std.bytes.store_u32_le_slice(mut raw, 4, std.f32.to_bits(v.y))
+    std.bytes.store_u32_le_slice(mut raw, 8, std.f32.to_bits(v.z))
+    port_guest_mem.GuestMemSys.write_from(addr, raw, 12)
+    true
+}
+
+priv fn guest_read_vec4(addr: u64) -> Option<Vec4> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 16) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16)
+    .Some(Vec4 {
+        x: std.f32.from_bits(std.bytes.load_u32_le(raw, 0))
+        y: std.f32.from_bits(std.bytes.load_u32_le(raw, 4))
+        z: std.f32.from_bits(std.bytes.load_u32_le(raw, 8))
+        w: std.f32.from_bits(std.bytes.load_u32_le(raw, 12))
+    })
+}
+
+priv fn guest_write_vec4(addr: u64, v: Vec4) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 16) { return false }
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut raw, 0, std.f32.to_bits(v.x))
+    std.bytes.store_u32_le_slice(mut raw, 4, std.f32.to_bits(v.y))
+    std.bytes.store_u32_le_slice(mut raw, 8, std.f32.to_bits(v.z))
+    std.bytes.store_u32_le_slice(mut raw, 12, std.f32.to_bits(v.w))
+    port_guest_mem.GuestMemSys.write_from(addr, raw, 16)
+    true
+}
+
+priv fn guest_read_mat4(addr: u64) -> Option<Mat4> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 64) { return .None }
+    let raw: [u8; 64] = [0u8; 64]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 64)
+    let m: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16u64 {
+        m[i] = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+    }
+    .Some(Mat4 { m })
+}
+
+priv fn guest_write_mat4(addr: u64, mat: Mat4) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 64) { return false }
+    let raw: [u8; 64] = [0u8; 64]
+    for i in 0u64..16u64 {
+        std.bytes.store_u32_le_slice(mut raw, i * 4, std.f32.to_bits(mat.m[i]))
+    }
+    port_guest_mem.GuestMemSys.write_from(addr, raw, 64)
+    true
+}

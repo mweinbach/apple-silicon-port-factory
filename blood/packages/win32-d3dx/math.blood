@@ -1,0 +1,2071 @@
+/// Clean-room D3DX9 / D3DX10 linear algebra, quaternion, plane, color,
+/// spherical harmonics (orders 2-6), bounding-volume, ray-intersection, and
+/// IEEE-754 binary32 <-> binary16 conversion routines.
+///
+/// Follows the DirectX row-major matrix and row-vector (`v * M`) convention.
+/// All guest-memory entry points read every input into locals before writing
+/// `pOut` so pointer aliasing (`pOut == pM1`, `pOut == pM2`, etc.) is safe.
+namespace win32_d3dx
+
+/// 2D single-precision vector (`D3DXVECTOR2`, 8 bytes).
+@derive(Copy, Default, Show)
+pub struct Vec2 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+}
+
+/// 3D single-precision vector (`D3DXVECTOR3`, 12 bytes).
+@derive(Copy, Default, Show)
+pub struct Vec3 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+}
+
+/// 4D single-precision vector, quaternion, plane `(a,b,c,d)`, or RGBA color (16 bytes).
+@derive(Copy, Default, Show)
+pub struct Vec4 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub w: f32 = 0.0f32
+}
+
+/// Row-major 4x4 single-precision matrix (`D3DXMATRIX`, 64 bytes; index `r * 4 + c`).
+@derive(Copy, Default, Show)
+pub struct Mat4 {
+    pub m: [f32; 16] = [0.0f32; 16]
+}
+
+/// Return the 4x4 identity matrix.
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+    }
+}
+
+/// Return the identity quaternion `(0, 0, 0, 1)`.
+pub fn quat_identity() -> Vec4 {
+    Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+}
+
+// ---------------------------------------------------------------------------
+// Exact IEEE-754 binary32 <-> binary16 (round-to-nearest-ties-to-even)
+// ---------------------------------------------------------------------------
+
+/// Convert one IEEE-754 binary32 value to binary16 bits (round-to-nearest-even).
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = std.f32.to_bits(v)
+    let sign = (bits >> 16) & 0x8000u32
+    let exp = (bits >> 23) & 0xFFu32
+    let mant = bits & 0x007F_FFFFu32
+    if exp == 0xFFu32 {
+        if mant == 0u32 {
+            return (sign | 0x7C00u32).to_u16()
+        }
+        return (sign | 0x7E00u32 | (mant >> 13)).to_u16()
+    }
+    if exp > 142u32 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    if exp < 113u32 {
+        if exp < 102u32 {
+            return sign.to_u16()
+        }
+        let sig = 0x0080_0000u32 | mant
+        let rshift = 126u32 - exp
+        let q = sig >> rshift
+        let mask = (1u32 << rshift) - 1u32
+        let rem = sig & mask
+        let half = 1u32 << (rshift - 1u32)
+        let round = if rem > half || (rem == half && (q & 1u32) != 0u32) { 1u32 } else { 0u32 }
+        return (sign | (q + round)).to_u16()
+    }
+    let h_exp = exp - 112u32
+    let h_mant = mant >> 13
+    let rem = mant & 0x1FFFu32
+    let round = if rem > 0x1000u32 || (rem == 0x1000u32 && (h_mant & 1u32) != 0u32) { 1u32 } else { 0u32 }
+    (sign | ((h_exp << 10) + h_mant + round)).to_u16()
+}
+
+/// Convert one IEEE-754 binary16 bit pattern to binary32.
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let hu = h.to_u32()
+    let sign = (hu & 0x8000u32) << 16
+    let exp = (hu >> 10) & 0x1Fu32
+    let mant = hu & 0x03FFu32
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let e = 113u32
+        let m = mant
+        while (m & 0x0400u32) == 0u32 {
+            m = m << 1
+            e -= 1u32
+        }
+        return std.f32.from_bits(sign | (e << 23) | ((m & 0x03FFu32) << 13))
+    }
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign | 0x7F80_0000u32)
+        }
+        return std.f32.from_bits(sign | 0x7FC0_0000u32 | (mant << 13))
+    }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23) | (mant << 13))
+}
+
+/// `D3DXFloat32To16Array(pOut, pIn, n) -> pOut`.
+pub fn d3dx_float32_to_16_array(
+    out_va: u64,
+    in_va: u64,
+    n: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || in_va == 0 { return 0u64 }
+    let count = n.to_u64()
+    if count == 0 { return out_va }
+    let .Some(in_bytes) = checked_mul64(count, 4) else { return 0u64 }
+    let .Some(out_bytes) = checked_mul64(count, 2) else { return 0u64 }
+    if !is_valid_guest_span(in_va, in_bytes) || !is_valid_guest_span(out_va, out_bytes) { return 0u64 }
+    if out_va <= in_va || out_va >= in_va + in_bytes {
+        for i in 0u64..count {
+            let v = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(in_va + i * 4))
+            port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2, f32_to_f16_bits(v))
+        }
+    } else if out_va + out_bytes <= in_va + in_bytes && out_va >= in_va + count * 2 {
+        let rev = count
+        while rev > 0 {
+            rev -= 1
+            let v = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(in_va + rev * 4))
+            port_guest_mem.GuestMemSys.wr_u16(out_va + rev * 2, f32_to_f16_bits(v))
+        }
+    } else {
+        if count > 16_777_216u64 { return 0u64 }
+        let tmp: Vec<u16> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let v = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(in_va + i * 4))
+            tmp.push(f32_to_f16_bits(v))
+        }
+        for i in 0u64..count {
+            port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2, tmp[i])
+        }
+    }
+    out_va
+}
+
+/// `D3DXFloat16To32Array(pOut, pIn, n) -> pOut`.
+pub fn d3dx_float16_to_32_array(
+    out_va: u64,
+    in_va: u64,
+    n: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || in_va == 0 { return 0u64 }
+    let count = n.to_u64()
+    if count == 0 { return out_va }
+    let .Some(in_bytes) = checked_mul64(count, 2) else { return 0u64 }
+    let .Some(out_bytes) = checked_mul64(count, 4) else { return 0u64 }
+    if !is_valid_guest_span(in_va, in_bytes) || !is_valid_guest_span(out_va, out_bytes) { return 0u64 }
+    if out_va >= in_va || out_va + out_bytes <= in_va {
+        let rev = count
+        while rev > 0 {
+            rev -= 1
+            let h = port_guest_mem.GuestMemSys.rd_u16(in_va + rev * 2)
+            port_guest_mem.GuestMemSys.wr_u32(out_va + rev * 4, std.f32.to_bits(f16_bits_to_f32(h)))
+        }
+    } else if in_va + in_bytes >= out_va + out_bytes {
+        for i in 0u64..count {
+            let h = port_guest_mem.GuestMemSys.rd_u16(in_va + i * 2)
+            port_guest_mem.GuestMemSys.wr_u32(out_va + i * 4, std.f32.to_bits(f16_bits_to_f32(h)))
+        }
+    } else {
+        if count > 16_777_216u64 { return 0u64 }
+        let tmp: Vec<u16> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            tmp.push(port_guest_mem.GuestMemSys.rd_u16(in_va + i * 2))
+        }
+        for i in 0u64..count {
+            port_guest_mem.GuestMemSys.wr_u32(out_va + i * 4, std.f32.to_bits(f16_bits_to_f32(tmp[i])))
+        }
+    }
+    out_va
+}
+
+// ---------------------------------------------------------------------------
+// Scalar interpolation helpers & Fresnel
+// ---------------------------------------------------------------------------
+
+priv fn catmull_rom_f32(v0: f32, v1: f32, v2: f32, v3: f32, s: f32) -> f32 {
+    let s2 = s * s
+    let s3 = s2 * s
+    0.5f32 * (
+        (2.0f32 * v1)
+        + (-v0 + v2) * s
+        + (2.0f32 * v0 - 5.0f32 * v1 + 4.0f32 * v2 - v3) * s2
+        + (-v0 + 3.0f32 * v1 - 3.0f32 * v2 + v3) * s3
+    )
+}
+
+priv fn hermite_f32(v1: f32, t1: f32, v2: f32, t2: f32, s: f32) -> f32 {
+    let s2 = s * s
+    let s3 = s2 * s
+    (2.0f32 * s3 - 3.0f32 * s2 + 1.0f32) * v1
+        + (s3 - 2.0f32 * s2 + s) * t1
+        + (-2.0f32 * s3 + 3.0f32 * s2) * v2
+        + (s3 - s2) * t2
+}
+
+/// `D3DXFresnelTerm(CosTheta, RefractionIndex) -> f32`.
+pub fn d3dx_fresnel_term(cos_theta: f32, refraction_index: f32) -> f32 {
+    let g2 = refraction_index * refraction_index + cos_theta * cos_theta - 1.0f32
+    if g2 < 0.0f32 {
+        return 1.0f32
+    }
+    let g = std.f32.sqrt(g2)
+    let a = g - cos_theta
+    let b = g + cos_theta
+    if b == 0.0f32 {
+        return 1.0f32
+    }
+    let c1 = cos_theta * b - 1.0f32
+    let c2 = cos_theta * a + 1.0f32
+    if c2 == 0.0f32 {
+        return 1.0f32
+    }
+    let r1 = a / b
+    let r2 = c1 / c2
+    0.5f32 * r1 * r1 * (1.0f32 + r2 * r2)
+}
+
+priv fn stride_elem_va(base: u64, index: u64, stride: u64, elem_size: u64) -> Option<u64> {
+    let .Some(off) = checked_mul64(index, stride) else { return .None }
+    let .Some(va) = checked_add64(base, off) else { return .None }
+    if !is_valid_guest_span(va, elem_size) { return .None }
+    .Some(va)
+}
+
+// ---------------------------------------------------------------------------
+// Vec2 pure helpers (includes inline `d3dx9math.inl` functions)
+// ---------------------------------------------------------------------------
+
+pub fn vec2_add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn vec2_sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn vec2_scale(a: Vec2, s: f32) -> Vec2 { Vec2 { x: a.x * s, y: a.y * s } }
+pub fn vec2_min(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: std.f32.min(a.x, b.x), y: std.f32.min(a.y, b.y) } }
+pub fn vec2_max(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: std.f32.max(a.x, b.x), y: std.f32.max(a.y, b.y) } }
+pub fn vec2_dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+pub fn vec2_ccw(a: Vec2, b: Vec2) -> f32 { a.x * b.y - a.y * b.x }
+pub fn vec2_length_sq(a: Vec2) -> f32 { a.x * a.x + a.y * a.y }
+pub fn vec2_length(a: Vec2) -> f32 { std.f32.sqrt(vec2_length_sq(a)) }
+pub fn vec2_lerp(a: Vec2, b: Vec2, s: f32) -> Vec2 { Vec2 { x: a.x + s * (b.x - a.x), y: a.y + s * (b.y - a.y) } }
+
+pub fn vec2_barycentric(v1: Vec2, v2: Vec2, v3: Vec2, f: f32, g: f32) -> Vec2 {
+    Vec2 {
+        x: v1.x + f * (v2.x - v1.x) + g * (v3.x - v1.x)
+        y: v1.y + f * (v2.y - v1.y) + g * (v3.y - v1.y)
+    }
+}
+
+pub fn vec2_catmull_rom(v0: Vec2, v1: Vec2, v2: Vec2, v3: Vec2, s: f32) -> Vec2 {
+    Vec2 { x: catmull_rom_f32(v0.x, v1.x, v2.x, v3.x, s), y: catmull_rom_f32(v0.y, v1.y, v2.y, v3.y, s) }
+}
+
+pub fn vec2_hermite(v1: Vec2, t1: Vec2, v2: Vec2, t2: Vec2, s: f32) -> Vec2 {
+    Vec2 { x: hermite_f32(v1.x, t1.x, v2.x, t2.x, s), y: hermite_f32(v1.y, t1.y, v2.y, t2.y, s) }
+}
+
+pub fn vec2_normalize(v: Vec2) -> Vec2 {
+    let len = vec2_length(v)
+    if len == 0.0f32 { return Vec2 { x: 0.0f32, y: 0.0f32 } }
+    let inv = 1.0f32 / len
+    Vec2 { x: v.x * inv, y: v.y * inv }
+}
+
+pub fn vec2_transform(v: Vec2, m: Mat4) -> Vec4 {
+    Vec4 {
+        x: v.x * m.m[0] + v.y * m.m[4] + m.m[12]
+        y: v.x * m.m[1] + v.y * m.m[5] + m.m[13]
+        z: v.x * m.m[2] + v.y * m.m[6] + m.m[14]
+        w: v.x * m.m[3] + v.y * m.m[7] + m.m[15]
+    }
+}
+
+pub fn vec2_transform_coord(v: Vec2, m: Mat4) -> Vec2 {
+    let t = vec2_transform(v, m)
+    if t.w == 0.0f32 { return Vec2 { x: t.x, y: t.y } }
+    Vec2 { x: t.x / t.w, y: t.y / t.w }
+}
+
+pub fn vec2_transform_normal(v: Vec2, m: Mat4) -> Vec2 {
+    Vec2 {
+        x: v.x * m.m[0] + v.y * m.m[4]
+        y: v.x * m.m[1] + v.y * m.m[5]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vec3 pure helpers (includes inline `d3dx9math.inl` functions)
+// ---------------------------------------------------------------------------
+
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn vec3_scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn vec3_min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: std.f32.min(a.x, b.x), y: std.f32.min(a.y, b.y), z: std.f32.min(a.z, b.z) }
+}
+pub fn vec3_max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: std.f32.max(a.x, b.x), y: std.f32.max(a.y, b.y), z: std.f32.max(a.z, b.z) }
+}
+pub fn vec3_dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+pub fn vec3_length_sq(a: Vec3) -> f32 { a.x * a.x + a.y * a.y + a.z * a.z }
+pub fn vec3_length(a: Vec3) -> f32 { std.f32.sqrt(vec3_length_sq(a)) }
+pub fn vec3_lerp(a: Vec3, b: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x + s * (b.x - a.x), y: a.y + s * (b.y - a.y), z: a.z + s * (b.z - a.z) }
+}
+
+pub fn vec3_barycentric(v1: Vec3, v2: Vec3, v3: Vec3, f: f32, g: f32) -> Vec3 {
+    Vec3 {
+        x: v1.x + f * (v2.x - v1.x) + g * (v3.x - v1.x)
+        y: v1.y + f * (v2.y - v1.y) + g * (v3.y - v1.y)
+        z: v1.z + f * (v2.z - v1.z) + g * (v3.z - v1.z)
+    }
+}
+
+pub fn vec3_catmull_rom(v0: Vec3, v1: Vec3, v2: Vec3, v3: Vec3, s: f32) -> Vec3 {
+    Vec3 {
+        x: catmull_rom_f32(v0.x, v1.x, v2.x, v3.x, s)
+        y: catmull_rom_f32(v0.y, v1.y, v2.y, v3.y, s)
+        z: catmull_rom_f32(v0.z, v1.z, v2.z, v3.z, s)
+    }
+}
+
+pub fn vec3_hermite(v1: Vec3, t1: Vec3, v2: Vec3, t2: Vec3, s: f32) -> Vec3 {
+    Vec3 {
+        x: hermite_f32(v1.x, t1.x, v2.x, t2.x, s)
+        y: hermite_f32(v1.y, t1.y, v2.y, t2.y, s)
+        z: hermite_f32(v1.z, t1.z, v2.z, t2.z, s)
+    }
+}
+
+pub fn vec3_normalize(v: Vec3) -> Vec3 {
+    let len = vec3_length(v)
+    if len == 0.0f32 { return Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 } }
+    let inv = 1.0f32 / len
+    Vec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
+}
+
+pub fn vec3_transform(v: Vec3, m: Mat4) -> Vec4 {
+    Vec4 {
+        x: v.x * m.m[0] + v.y * m.m[4] + v.z * m.m[8] + m.m[12]
+        y: v.x * m.m[1] + v.y * m.m[5] + v.z * m.m[9] + m.m[13]
+        z: v.x * m.m[2] + v.y * m.m[6] + v.z * m.m[10] + m.m[14]
+        w: v.x * m.m[3] + v.y * m.m[7] + v.z * m.m[11] + m.m[15]
+    }
+}
+
+pub fn vec3_transform_coord(v: Vec3, m: Mat4) -> Vec3 {
+    let t = vec3_transform(v, m)
+    if t.w == 0.0f32 { return Vec3 { x: t.x, y: t.y, z: t.z } }
+    let inv = 1.0f32 / t.w
+    Vec3 { x: t.x * inv, y: t.y * inv, z: t.z * inv }
+}
+
+pub fn vec3_transform_normal(v: Vec3, m: Mat4) -> Vec3 {
+    Vec3 {
+        x: v.x * m.m[0] + v.y * m.m[4] + v.z * m.m[8]
+        y: v.x * m.m[1] + v.y * m.m[5] + v.z * m.m[9]
+        z: v.x * m.m[2] + v.y * m.m[6] + v.z * m.m[10]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vec4 pure helpers (includes inline `d3dx9math.inl` functions)
+// ---------------------------------------------------------------------------
+
+pub fn vec4_add(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w }
+}
+pub fn vec4_sub(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w }
+}
+pub fn vec4_scale(a: Vec4, s: f32) -> Vec4 {
+    Vec4 { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s }
+}
+pub fn vec4_min(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x: std.f32.min(a.x, b.x), y: std.f32.min(a.y, b.y)
+        z: std.f32.min(a.z, b.z), w: std.f32.min(a.w, b.w)
+    }
+}
+pub fn vec4_max(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x: std.f32.max(a.x, b.x), y: std.f32.max(a.y, b.y)
+        z: std.f32.max(a.z, b.z), w: std.f32.max(a.w, b.w)
+    }
+}
+pub fn vec4_dot(a: Vec4, b: Vec4) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+pub fn vec4_length_sq(a: Vec4) -> f32 { vec4_dot(a, a) }
+pub fn vec4_length(a: Vec4) -> f32 { std.f32.sqrt(vec4_length_sq(a)) }
+pub fn vec4_lerp(a: Vec4, b: Vec4, s: f32) -> Vec4 {
+    Vec4 {
+        x: a.x + s * (b.x - a.x), y: a.y + s * (b.y - a.y)
+        z: a.z + s * (b.z - a.z), w: a.w + s * (b.w - a.w)
+    }
+}
+
+pub fn vec4_barycentric(v1: Vec4, v2: Vec4, v3: Vec4, f: f32, g: f32) -> Vec4 {
+    Vec4 {
+        x: v1.x + f * (v2.x - v1.x) + g * (v3.x - v1.x)
+        y: v1.y + f * (v2.y - v1.y) + g * (v3.y - v1.y)
+        z: v1.z + f * (v2.z - v1.z) + g * (v3.z - v1.z)
+        w: v1.w + f * (v2.w - v1.w) + g * (v3.w - v1.w)
+    }
+}
+
+pub fn vec4_catmull_rom(v0: Vec4, v1: Vec4, v2: Vec4, v3: Vec4, s: f32) -> Vec4 {
+    Vec4 {
+        x: catmull_rom_f32(v0.x, v1.x, v2.x, v3.x, s)
+        y: catmull_rom_f32(v0.y, v1.y, v2.y, v3.y, s)
+        z: catmull_rom_f32(v0.z, v1.z, v2.z, v3.z, s)
+        w: catmull_rom_f32(v0.w, v1.w, v2.w, v3.w, s)
+    }
+}
+
+pub fn vec4_hermite(v1: Vec4, t1: Vec4, v2: Vec4, t2: Vec4, s: f32) -> Vec4 {
+    Vec4 {
+        x: hermite_f32(v1.x, t1.x, v2.x, t2.x, s)
+        y: hermite_f32(v1.y, t1.y, v2.y, t2.y, s)
+        z: hermite_f32(v1.z, t1.z, v2.z, t2.z, s)
+        w: hermite_f32(v1.w, t1.w, v2.w, t2.w, s)
+    }
+}
+
+pub fn vec4_cross(v1: Vec4, v2: Vec4, v3: Vec4) -> Vec4 {
+    let d_zw = v2.z * v3.w - v3.z * v2.w
+    let d_yw = v2.y * v3.w - v3.y * v2.w
+    let d_yz = v2.y * v3.z - v3.y * v2.z
+    let d_xw = v2.x * v3.w - v3.x * v2.w
+    let d_xz = v2.x * v3.z - v3.x * v2.z
+    let d_xy = v2.x * v3.y - v3.x * v2.y
+    Vec4 {
+        x: v1.y * d_zw - v1.z * d_yw + v1.w * d_yz
+        y: -(v1.x * d_zw - v1.z * d_xw + v1.w * d_xz)
+        z: v1.x * d_yw - v1.y * d_xw + v1.w * d_xy
+        w: -(v1.x * d_yz - v1.y * d_xz + v1.z * d_xy)
+    }
+}
+
+pub fn vec4_normalize(v: Vec4) -> Vec4 {
+    let len = vec4_length(v)
+    if len == 0.0f32 { return Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 } }
+    let inv = 1.0f32 / len
+    Vec4 { x: v.x * inv, y: v.y * inv, z: v.z * inv, w: v.w * inv }
+}
+
+pub fn vec4_transform(v: Vec4, m: Mat4) -> Vec4 {
+    Vec4 {
+        x: v.x * m.m[0] + v.y * m.m[4] + v.z * m.m[8] + v.w * m.m[12]
+        y: v.x * m.m[1] + v.y * m.m[5] + v.z * m.m[9] + v.w * m.m[13]
+        z: v.x * m.m[2] + v.y * m.m[6] + v.z * m.m[10] + v.w * m.m[14]
+        w: v.x * m.m[3] + v.y * m.m[7] + v.z * m.m[11] + v.w * m.m[15]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mat4 pure helpers (row-major DirectX convention)
+// ---------------------------------------------------------------------------
+
+pub fn mat4_is_identity(mat: Mat4) -> bool {
+    let id = Mat4.identity()
+    for i in 0u64..16u64 {
+        if mat.m[i] != id.m[i] { return false }
+    }
+    true
+}
+
+pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f32; 16] = [0.0f32; 16]
+    for r in 0u64..4u64 {
+        let ro = r * 4
+        let a0 = a.m[ro]
+        let a1 = a.m[ro + 1]
+        let a2 = a.m[ro + 2]
+        let a3 = a.m[ro + 3]
+        for c in 0u64..4u64 {
+            out[ro + c] = a0 * b.m[c] + a1 * b.m[4 + c] + a2 * b.m[8 + c] + a3 * b.m[12 + c]
+        }
+    }
+    Mat4 { m: out }
+}
+
+pub fn mat4_transpose(a: Mat4) -> Mat4 {
+    let out: [f32; 16] = [0.0f32; 16]
+    for r in 0u64..4u64 {
+        for c in 0u64..4u64 {
+            out[c * 4 + r] = a.m[r * 4 + c]
+        }
+    }
+    Mat4 { m: out }
+}
+
+pub fn mat4_mul_transpose(a: Mat4, b: Mat4) -> Mat4 {
+    mat4_transpose(mat4_mul(a, b))
+}
+
+priv fn det3_f64(
+    a00: f64, a01: f64, a02: f64,
+    a10: f64, a11: f64, a12: f64,
+    a20: f64, a21: f64, a22: f64,
+) -> f64 {
+    a00 * (a11 * a22 - a12 * a21)
+        - a01 * (a10 * a22 - a12 * a20)
+        + a02 * (a10 * a21 - a11 * a20)
+}
+
+/// Compute cofactor-based 4x4 determinant in `f64` for full `f32` precision.
+pub fn mat4_determinant(mat: Mat4) -> f32 {
+    let m00 = mat.m[0].to_f64()
+    let m01 = mat.m[1].to_f64()
+    let m02 = mat.m[2].to_f64()
+    let m03 = mat.m[3].to_f64()
+    let m10 = mat.m[4].to_f64()
+    let m11 = mat.m[5].to_f64()
+    let m12 = mat.m[6].to_f64()
+    let m13 = mat.m[7].to_f64()
+    let m20 = mat.m[8].to_f64()
+    let m21 = mat.m[9].to_f64()
+    let m22 = mat.m[10].to_f64()
+    let m23 = mat.m[11].to_f64()
+    let m30 = mat.m[12].to_f64()
+    let m31 = mat.m[13].to_f64()
+    let m32 = mat.m[14].to_f64()
+    let m33 = mat.m[15].to_f64()
+    let d = m00 * det3_f64(m11, m12, m13, m21, m22, m23, m31, m32, m33)
+        - m01 * det3_f64(m10, m12, m13, m20, m22, m23, m30, m32, m33)
+        + m02 * det3_f64(m10, m11, m13, m20, m21, m23, m30, m31, m33)
+        - m03 * det3_f64(m10, m11, m12, m20, m21, m22, m30, m31, m32)
+    d.to_f32()
+}
+
+/// Invert a 4x4 matrix in `f64`, returning `(determinant, Some(inverse))` or `(0.0, None)`.
+pub fn mat4_inverse(mat: Mat4) -> (f32, Option<Mat4>) {
+    let m00 = mat.m[0].to_f64()
+    let m01 = mat.m[1].to_f64()
+    let m02 = mat.m[2].to_f64()
+    let m03 = mat.m[3].to_f64()
+    let m10 = mat.m[4].to_f64()
+    let m11 = mat.m[5].to_f64()
+    let m12 = mat.m[6].to_f64()
+    let m13 = mat.m[7].to_f64()
+    let m20 = mat.m[8].to_f64()
+    let m21 = mat.m[9].to_f64()
+    let m22 = mat.m[10].to_f64()
+    let m23 = mat.m[11].to_f64()
+    let m30 = mat.m[12].to_f64()
+    let m31 = mat.m[13].to_f64()
+    let m32 = mat.m[14].to_f64()
+    let m33 = mat.m[15].to_f64()
+
+    let c00 = det3_f64(m11, m12, m13, m21, m22, m23, m31, m32, m33)
+    let c01 = -det3_f64(m10, m12, m13, m20, m22, m23, m30, m32, m33)
+    let c02 = det3_f64(m10, m11, m13, m20, m21, m23, m30, m31, m33)
+    let c03 = -det3_f64(m10, m11, m12, m20, m21, m22, m30, m31, m32)
+
+    let det = m00 * c00 + m01 * c01 + m02 * c02 + m03 * c03
+    if det == 0.0 || !std.f64.is_finite(det) {
+        return (det.to_f32(), .None)
+    }
+
+    let c10 = -det3_f64(m01, m02, m03, m21, m22, m23, m31, m32, m33)
+    let c11 = det3_f64(m00, m02, m03, m20, m22, m23, m30, m32, m33)
+    let c12 = -det3_f64(m00, m01, m03, m20, m21, m23, m30, m31, m33)
+    let c13 = det3_f64(m00, m01, m02, m20, m21, m22, m30, m31, m32)
+
+    let c20 = det3_f64(m01, m02, m03, m11, m12, m13, m31, m32, m33)
+    let c21 = -det3_f64(m00, m02, m03, m10, m12, m13, m30, m32, m33)
+    let c22 = det3_f64(m00, m01, m03, m10, m11, m13, m30, m31, m33)
+    let c23 = -det3_f64(m00, m01, m02, m10, m11, m12, m30, m31, m32)
+
+    let c30 = -det3_f64(m01, m02, m03, m11, m12, m13, m21, m22, m23)
+    let c31 = det3_f64(m00, m02, m03, m10, m12, m13, m20, m22, m23)
+    let c32 = -det3_f64(m00, m01, m03, m10, m11, m13, m20, m21, m23)
+    let c33 = det3_f64(m00, m01, m02, m10, m11, m12, m20, m21, m22)
+
+    let inv = 1.0 / det
+    (det.to_f32(), .Some(Mat4 {
+        m: [
+            (c00 * inv).to_f32(), (c10 * inv).to_f32(), (c20 * inv).to_f32(), (c30 * inv).to_f32(),
+            (c01 * inv).to_f32(), (c11 * inv).to_f32(), (c21 * inv).to_f32(), (c31 * inv).to_f32(),
+            (c02 * inv).to_f32(), (c12 * inv).to_f32(), (c22 * inv).to_f32(), (c32 * inv).to_f32(),
+            (c03 * inv).to_f32(), (c13 * inv).to_f32(), (c23 * inv).to_f32(), (c33 * inv).to_f32(),
+        ]
+    }))
+}
+
+pub fn mat4_scaling(sx: f32, sy: f32, sz: f32) -> Mat4 {
+    let r = Mat4.identity()
+    r.m[0] = sx
+    r.m[5] = sy
+    r.m[10] = sz
+    r
+}
+
+pub fn mat4_translation(x: f32, y: f32, z: f32) -> Mat4 {
+    let r = Mat4.identity()
+    r.m[12] = x
+    r.m[13] = y
+    r.m[14] = z
+    r
+}
+
+pub fn mat4_rotation_x(angle: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(angle)
+    let r = Mat4.identity()
+    r.m[5] = c
+    r.m[6] = s
+    r.m[9] = -s
+    r.m[10] = c
+    r
+}
+
+pub fn mat4_rotation_y(angle: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(angle)
+    let r = Mat4.identity()
+    r.m[0] = c
+    r.m[2] = -s
+    r.m[8] = s
+    r.m[10] = c
+    r
+}
+
+pub fn mat4_rotation_z(angle: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(angle)
+    let r = Mat4.identity()
+    r.m[0] = c
+    r.m[1] = s
+    r.m[4] = -s
+    r.m[5] = c
+    r
+}
+
+pub fn mat4_rotation_axis(axis: Vec3, angle: f32) -> Mat4 {
+    let n = vec3_normalize(axis)
+    let (s, c) = std.f32.sin_cos(angle)
+    let t = 1.0f32 - c
+    Mat4 {
+        m: [
+            t * n.x * n.x + c,       t * n.x * n.y + s * n.z, t * n.x * n.z - s * n.y, 0.0f32,
+            t * n.x * n.y - s * n.z, t * n.y * n.y + c,       t * n.y * n.z + s * n.x, 0.0f32,
+            t * n.x * n.z + s * n.y, t * n.y * n.z - s * n.x, t * n.z * n.z + c,       0.0f32,
+            0.0f32,                  0.0f32,                  0.0f32,                  1.0f32,
+        ]
+    }
+}
+
+pub fn mat4_rotation_quat(q: Vec4) -> Mat4 {
+    let xx = q.x * q.x
+    let yy = q.y * q.y
+    let zz = q.z * q.z
+    let xy = q.x * q.y
+    let xz = q.x * q.z
+    let yz = q.y * q.z
+    let wx = q.w * q.x
+    let wy = q.w * q.y
+    let wz = q.w * q.z
+    Mat4 {
+        m: [
+            1.0f32 - 2.0f32 * (yy + zz), 2.0f32 * (xy + wz),          2.0f32 * (xz - wy),          0.0f32,
+            2.0f32 * (xy - wz),          1.0f32 - 2.0f32 * (xx + zz), 2.0f32 * (yz + wx),          0.0f32,
+            2.0f32 * (xz + wy),          2.0f32 * (yz - wx),          1.0f32 - 2.0f32 * (xx + yy), 0.0f32,
+            0.0f32,                      0.0f32,                      0.0f32,                      1.0f32,
+        ]
+    }
+}
+
+/// D3DX order: Roll (Z), then Pitch (X), then Yaw (Y): `Rz(roll) * Rx(pitch) * Ry(yaw)`.
+pub fn mat4_rotation_ypr(yaw: f32, pitch: f32, roll: f32) -> Mat4 {
+    mat4_rotation_quat(quat_rotation_ypr(yaw, pitch, roll))
+}
+
+pub fn mat4_reflect(plane: Vec4) -> Mat4 {
+    let p = plane_normalize(plane)
+    Mat4 {
+        m: [
+            -2.0f32 * p.x * p.x + 1.0f32, -2.0f32 * p.y * p.x,          -2.0f32 * p.z * p.x,          0.0f32,
+            -2.0f32 * p.x * p.y,          -2.0f32 * p.y * p.y + 1.0f32, -2.0f32 * p.z * p.y,          0.0f32,
+            -2.0f32 * p.x * p.z,          -2.0f32 * p.y * p.z,          -2.0f32 * p.z * p.z + 1.0f32, 0.0f32,
+            -2.0f32 * p.x * p.w,          -2.0f32 * p.y * p.w,          -2.0f32 * p.z * p.w,          1.0f32,
+        ]
+    }
+}
+
+pub fn mat4_shadow(light: Vec4, plane: Vec4) -> Mat4 {
+    let p = plane_normalize(plane)
+    let d = vec4_dot(p, light)
+    Mat4 {
+        m: [
+            d - p.x * light.x, -p.x * light.y,    -p.x * light.z,    -p.x * light.w,
+            -p.y * light.x,    d - p.y * light.y, -p.y * light.z,    -p.y * light.w,
+            -p.z * light.x,    -p.z * light.y,    d - p.z * light.z, -p.z * light.w,
+            -p.w * light.x,    -p.w * light.y,    -p.w * light.z,    d - p.w * light.w,
+        ]
+    }
+}
+
+priv fn mat4_look_at_axis(eye: Vec3, zaxis: Vec3, up: Vec3) -> Mat4 {
+    let xaxis = vec3_normalize(vec3_cross(up, zaxis))
+    let yaxis = vec3_cross(zaxis, xaxis)
+    Mat4 {
+        m: [
+            xaxis.x,             yaxis.x,             zaxis.x,             0.0f32,
+            xaxis.y,             yaxis.y,             zaxis.y,             0.0f32,
+            xaxis.z,             yaxis.z,             zaxis.z,             0.0f32,
+            -vec3_dot(xaxis, eye), -vec3_dot(yaxis, eye), -vec3_dot(zaxis, eye), 1.0f32,
+        ]
+    }
+}
+
+pub fn mat4_look_at_lh(eye: Vec3, at: Vec3, up: Vec3) -> Mat4 {
+    mat4_look_at_axis(eye, vec3_normalize(vec3_sub(at, eye)), up)
+}
+
+pub fn mat4_look_at_rh(eye: Vec3, at: Vec3, up: Vec3) -> Mat4 {
+    mat4_look_at_axis(eye, vec3_normalize(vec3_sub(eye, at)), up)
+}
+
+pub fn mat4_perspective_lh(w: f32, h: f32, zn: f32, zf: f32) -> Mat4 {
+    let r = Mat4.default()
+    r.m[0] = 2.0f32 * zn / w
+    r.m[5] = 2.0f32 * zn / h
+    r.m[10] = zf / (zf - zn)
+    r.m[11] = 1.0f32
+    r.m[14] = zn * zf / (zn - zf)
+    r
+}
+
+pub fn mat4_perspective_rh(w: f32, h: f32, zn: f32, zf: f32) -> Mat4 {
+    let r = Mat4.default()
+    r.m[0] = 2.0f32 * zn / w
+    r.m[5] = 2.0f32 * zn / h
+    r.m[10] = zf / (zn - zf)
+    r.m[11] = -1.0f32
+    r.m[14] = zn * zf / (zn - zf)
+    r
+}
+
+pub fn mat4_perspective_fov_lh(fovy: f32, aspect: f32, zn: f32, zf: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(fovy * 0.5f32)
+    let y_scale = c / s
+    let x_scale = y_scale / aspect
+    let r = Mat4.default()
+    r.m[0] = x_scale
+    r.m[5] = y_scale
+    r.m[10] = zf / (zf - zn)
+    r.m[11] = 1.0f32
+    r.m[14] = zn * zf / (zn - zf)
+    r
+}
+
+pub fn mat4_perspective_fov_rh(fovy: f32, aspect: f32, zn: f32, zf: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(fovy * 0.5f32)
+    let y_scale = c / s
+    let x_scale = y_scale / aspect
+    let r = Mat4.default()
+    r.m[0] = x_scale
+    r.m[5] = y_scale
+    r.m[10] = zf / (zn - zf)
+    r.m[11] = -1.0f32
+    r.m[14] = zn * zf / (zn - zf)
+    r
+}
+
+pub fn mat4_perspective_off_center_lh(l: f32, r_edge: f32, b: f32, t: f32, zn: f32, zf: f32) -> Mat4 {
+    let r = Mat4.default()
+    r.m[0] = 2.0f32 * zn / (r_edge - l)
+    r.m[5] = 2.0f32 * zn / (t - b)
+    r.m[8] = (l + r_edge) / (l - r_edge)
+    r.m[9] = (t + b) / (b - t)
+    r.m[10] = zf / (zf - zn)
+    r.m[11] = 1.0f32
+    r.m[14] = zn * zf / (zn - zf)
+    r
+}
+
+pub fn mat4_perspective_off_center_rh(l: f32, r_edge: f32, b: f32, t: f32, zn: f32, zf: f32) -> Mat4 {
+    let r = Mat4.default()
+    r.m[0] = 2.0f32 * zn / (r_edge - l)
+    r.m[5] = 2.0f32 * zn / (t - b)
+    r.m[8] = (l + r_edge) / (r_edge - l)
+    r.m[9] = (t + b) / (t - b)
+    r.m[10] = zf / (zn - zf)
+    r.m[11] = -1.0f32
+    r.m[14] = zn * zf / (zn - zf)
+    r
+}
+
+pub fn mat4_ortho_lh(w: f32, h: f32, zn: f32, zf: f32) -> Mat4 {
+    let r = Mat4.identity()
+    r.m[0] = 2.0f32 / w
+    r.m[5] = 2.0f32 / h
+    r.m[10] = 1.0f32 / (zf - zn)
+    r.m[14] = zn / (zn - zf)
+    r
+}
+
+pub fn mat4_ortho_rh(w: f32, h: f32, zn: f32, zf: f32) -> Mat4 {
+    let r = Mat4.identity()
+    r.m[0] = 2.0f32 / w
+    r.m[5] = 2.0f32 / h
+    r.m[10] = 1.0f32 / (zn - zf)
+    r.m[14] = zn / (zn - zf)
+    r
+}
+
+pub fn mat4_ortho_off_center_lh(l: f32, r_edge: f32, b: f32, t: f32, zn: f32, zf: f32) -> Mat4 {
+    let r = Mat4.identity()
+    r.m[0] = 2.0f32 / (r_edge - l)
+    r.m[5] = 2.0f32 / (t - b)
+    r.m[10] = 1.0f32 / (zf - zn)
+    r.m[12] = (l + r_edge) / (l - r_edge)
+    r.m[13] = (t + b) / (b - t)
+    r.m[14] = zn / (zn - zf)
+    r
+}
+
+pub fn mat4_ortho_off_center_rh(l: f32, r_edge: f32, b: f32, t: f32, zn: f32, zf: f32) -> Mat4 {
+    let r = Mat4.identity()
+    r.m[0] = 2.0f32 / (r_edge - l)
+    r.m[5] = 2.0f32 / (t - b)
+    r.m[10] = 1.0f32 / (zn - zf)
+    r.m[12] = (l + r_edge) / (l - r_edge)
+    r.m[13] = (t + b) / (b - t)
+    r.m[14] = zn / (zn - zf)
+    r
+}
+
+/// Decompose a general affine `Mat4` into `(scale, rotation_quat, translation)`.
+pub fn mat4_decompose(mat: Mat4) -> Option<(Vec3, Vec4, Vec3)> {
+    let trans = Vec3 { x: mat.m[12], y: mat.m[13], z: mat.m[14] }
+    let r0 = Vec3 { x: mat.m[0], y: mat.m[1], z: mat.m[2] }
+    let r1 = Vec3 { x: mat.m[4], y: mat.m[5], z: mat.m[6] }
+    let r2 = Vec3 { x: mat.m[8], y: mat.m[9], z: mat.m[10] }
+    let sx = vec3_length(r0)
+    let sy = vec3_length(r1)
+    let sz = vec3_length(r2)
+    if sx <= 1e-12f32 || sy <= 1e-12f32 || sz <= 1e-12f32 {
+        return .None
+    }
+    let n0 = vec3_scale(r0, 1.0f32 / sx)
+    let n1 = vec3_scale(r1, 1.0f32 / sy)
+    let n2 = vec3_scale(r2, 1.0f32 / sz)
+    let det = det3_f64(
+        n0.x.to_f64(), n0.y.to_f64(), n0.z.to_f64(),
+        n1.x.to_f64(), n1.y.to_f64(), n1.z.to_f64(),
+        n2.x.to_f64(), n2.y.to_f64(), n2.z.to_f64(),
+    )
+    if det < 0.0 {
+        sx = -sx
+        n0 = vec3_scale(n0, -1.0f32)
+    }
+    let rot_m = Mat4 {
+        m: [
+            n0.x, n0.y, n0.z, 0.0f32,
+            n1.x, n1.y, n1.z, 0.0f32,
+            n2.x, n2.y, n2.z, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+    }
+    let q = quat_normalize(quat_rotation_matrix(rot_m))
+    .Some((Vec3 { x: sx, y: sy, z: sz }, q, trans))
+}
+
+// ---------------------------------------------------------------------------
+// Quaternion pure helpers (D3DX composition order: `q1` followed by `q2`)
+// ---------------------------------------------------------------------------
+
+pub fn quat_is_identity(q: Vec4) -> bool {
+    q.x == 0.0f32 && q.y == 0.0f32 && q.z == 0.0f32 && q.w == 1.0f32
+}
+pub fn quat_length_sq(q: Vec4) -> f32 { vec4_length_sq(q) }
+pub fn quat_length(q: Vec4) -> f32 { vec4_length(q) }
+pub fn quat_dot(a: Vec4, b: Vec4) -> f32 { vec4_dot(a, b) }
+pub fn quat_conjugate(q: Vec4) -> Vec4 { Vec4 { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+pub fn quat_normalize(q: Vec4) -> Vec4 {
+    vec4_normalize(q)
+}
+
+pub fn quat_inverse(q: Vec4) -> Vec4 {
+    let n2 = quat_length_sq(q)
+    if n2 == 0.0f32 { return Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 } }
+    let inv = 1.0f32 / n2
+    Vec4 { x: -q.x * inv, y: -q.y * inv, z: -q.z * inv, w: q.w * inv }
+}
+
+/// D3DX quaternion product matching `mat4_mul(mat(q1), mat(q2))` (`q1` then `q2`).
+pub fn quat_mul(q1: Vec4, q2: Vec4) -> Vec4 {
+    Vec4 {
+        x: q2.w * q1.x + q2.x * q1.w + q2.y * q1.z - q2.z * q1.y
+        y: q2.w * q1.y - q2.x * q1.z + q2.y * q1.w + q2.z * q1.x
+        z: q2.w * q1.z + q2.x * q1.y - q2.y * q1.x + q2.z * q1.w
+        w: q2.w * q1.w - q2.x * q1.x - q2.y * q1.y - q2.z * q1.z
+    }
+}
+
+pub fn quat_rotation_axis(axis: Vec3, angle: f32) -> Vec4 {
+    let n = vec3_normalize(axis)
+    let (s, c) = std.f32.sin_cos(angle * 0.5f32)
+    Vec4 { x: n.x * s, y: n.y * s, z: n.z * s, w: c }
+}
+
+pub fn quat_rotation_ypr(yaw: f32, pitch: f32, roll: f32) -> Vec4 {
+    let (sy, cy) = std.f32.sin_cos(yaw * 0.5f32)
+    let (sp, cp) = std.f32.sin_cos(pitch * 0.5f32)
+    let (sr, cr) = std.f32.sin_cos(roll * 0.5f32)
+    let qz = Vec4 { x: 0.0f32, y: 0.0f32, z: sr, w: cr }
+    let qx = Vec4 { x: sp, y: 0.0f32, z: 0.0f32, w: cp }
+    let qy = Vec4 { x: 0.0f32, y: sy, z: 0.0f32, w: cy }
+    quat_mul(quat_mul(qz, qx), qy)
+}
+
+/// Extract a unit quaternion from a row-major DirectX rotation matrix (Shepperd).
+pub fn quat_rotation_matrix(mat: Mat4) -> Vec4 {
+    let m00 = mat.m[0]
+    let m01 = mat.m[1]
+    let m02 = mat.m[2]
+    let m10 = mat.m[4]
+    let m11 = mat.m[5]
+    let m12 = mat.m[6]
+    let m20 = mat.m[8]
+    let m21 = mat.m[9]
+    let m22 = mat.m[10]
+    let trace = m00 + m11 + m22
+    if trace > 0.0f32 {
+        let s = std.f32.sqrt(trace + 1.0f32) * 2.0f32
+        let inv = if s > 0.0f32 { 1.0f32 / s } else { 0.0f32 }
+        return Vec4 { x: (m12 - m21) * inv, y: (m20 - m02) * inv, z: (m01 - m10) * inv, w: 0.25f32 * s }
+    }
+    if m00 > m11 && m00 > m22 {
+        let s = std.f32.sqrt(std.f32.max(1.0f32 + m00 - m11 - m22, 0.0f32)) * 2.0f32
+        let inv = if s > 0.0f32 { 1.0f32 / s } else { 0.0f32 }
+        return Vec4 { x: 0.25f32 * s, y: (m01 + m10) * inv, z: (m02 + m20) * inv, w: (m12 - m21) * inv }
+    }
+    if m11 > m22 {
+        let s = std.f32.sqrt(std.f32.max(1.0f32 + m11 - m00 - m22, 0.0f32)) * 2.0f32
+        let inv = if s > 0.0f32 { 1.0f32 / s } else { 0.0f32 }
+        return Vec4 { x: (m01 + m10) * inv, y: 0.25f32 * s, z: (m12 + m21) * inv, w: (m20 - m02) * inv }
+    }
+    let s = std.f32.sqrt(std.f32.max(1.0f32 + m22 - m00 - m11, 0.0f32)) * 2.0f32
+    let inv = if s > 0.0f32 { 1.0f32 / s } else { 0.0f32 }
+    Vec4 { x: (m02 + m20) * inv, y: (m12 + m21) * inv, z: 0.25f32 * s, w: (m01 - m10) * inv }
+}
+
+pub fn quat_to_axis_angle(q: Vec4) -> (Vec3, f32) {
+    let v_len = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z)
+    if v_len <= 1e-6f32 {
+        return (Vec3 { x: 1.0f32, y: 0.0f32, z: 0.0f32 }, 0.0f32)
+    }
+    let inv = 1.0f32 / v_len
+    let angle = 2.0f32 * std.f32.atan2(v_len, q.w)
+    (Vec3 { x: q.x * inv, y: q.y * inv, z: q.z * inv }, angle)
+}
+
+priv fn quat_slerp_raw(q1: Vec4, q2: Vec4, t: f32, shortest: bool) -> Vec4 {
+    let d = quat_dot(q1, q2)
+    let sign = 1.0f32
+    if shortest && d < 0.0f32 {
+        d = -d
+        sign = -1.0f32
+    }
+    if d > 0.9995f32 {
+        let s0 = 1.0f32 - t
+        let s1 = sign * t
+        return Vec4 {
+            x: s0 * q1.x + s1 * q2.x
+            y: s0 * q1.y + s1 * q2.y
+            z: s0 * q1.z + s1 * q2.z
+            w: s0 * q1.w + s1 * q2.w
+        }
+    }
+    let clamped = std.f32.clamp(d, -1.0f32, 1.0f32)
+    let theta = std.f32.acos(clamped)
+    let sin_t = std.f32.sin(theta)
+    if std.f32.abs(sin_t) <= 1e-6f32 {
+        let s0 = 1.0f32 - t
+        let s1 = sign * t
+        return Vec4 {
+            x: s0 * q1.x + s1 * q2.x
+            y: s0 * q1.y + s1 * q2.y
+            z: s0 * q1.z + s1 * q2.z
+            w: s0 * q1.w + s1 * q2.w
+        }
+    }
+    let inv = 1.0f32 / sin_t
+    let s0 = std.f32.sin((1.0f32 - t) * theta) * inv
+    let s1 = sign * std.f32.sin(t * theta) * inv
+    Vec4 {
+        x: s0 * q1.x + s1 * q2.x
+        y: s0 * q1.y + s1 * q2.y
+        z: s0 * q1.z + s1 * q2.z
+        w: s0 * q1.w + s1 * q2.w
+    }
+}
+
+pub fn quat_slerp(q1: Vec4, q2: Vec4, t: f32) -> Vec4 {
+    quat_slerp_raw(q1, q2, t, true)
+}
+
+pub fn quat_exp(q: Vec4) -> Vec4 {
+    let norm = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z)
+    let (s, c) = std.f32.sin_cos(norm)
+    let scale = if norm > 1e-6f32 { s / norm } else { 1.0f32 }
+    Vec4 { x: q.x * scale, y: q.y * scale, z: q.z * scale, w: c }
+}
+
+pub fn quat_ln(q: Vec4) -> Vec4 {
+    let norm_v = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z)
+    if norm_v <= 1e-6f32 {
+        return Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    }
+    let theta = std.f32.atan2(norm_v, q.w)
+    let scale = theta / norm_v
+    Vec4 { x: q.x * scale, y: q.y * scale, z: q.z * scale, w: 0.0f32 }
+}
+
+pub fn quat_squad(q1: Vec4, a: Vec4, b: Vec4, c: Vec4, t: f32) -> Vec4 {
+    let slerp1 = quat_slerp_raw(q1, c, t, true)
+    let slerp2 = quat_slerp_raw(a, b, t, true)
+    quat_slerp_raw(slerp1, slerp2, 2.0f32 * t * (1.0f32 - t), true)
+}
+
+priv fn align_quat(q: Vec4, target: Vec4) -> Vec4 {
+    if vec4_length_sq(vec4_add(target, q)) < vec4_length_sq(vec4_sub(target, q)) {
+        vec4_scale(q, -1.0f32)
+    } else {
+        q
+    }
+}
+
+pub fn quat_squad_setup(q0_in: Vec4, q1: Vec4, q2_in: Vec4, q3_in: Vec4) -> (Vec4, Vec4, Vec4) {
+    let q0 = align_quat(q0_in, q1)
+    let q2 = align_quat(q2_in, q1)
+    let q3 = align_quat(q3_in, q2)
+    let q1_inv = quat_inverse(q1)
+    let q2_inv = quat_inverse(q2)
+    let t1 = vec4_scale(vec4_add(quat_ln(quat_mul(q1_inv, q2)), quat_ln(quat_mul(q1_inv, q0))), -0.25f32)
+    let t2 = vec4_scale(vec4_add(quat_ln(quat_mul(q2_inv, q3)), quat_ln(quat_mul(q2_inv, q1))), -0.25f32)
+    (quat_mul(q1, quat_exp(t1)), quat_mul(q2, quat_exp(t2)), q2)
+}
+
+pub fn quat_barycentric(q1: Vec4, q2: Vec4, q3: Vec4, f: f32, g: f32) -> Vec4 {
+    let s = f + g
+    if std.f32.abs(s) <= 1e-6f32 { return q1 }
+    quat_slerp(quat_slerp(q1, q2, s), quat_slerp(q1, q3, s), g / s)
+}
+
+// ---------------------------------------------------------------------------
+// Plane & Color pure helpers (includes inline `d3dx9math.inl` functions)
+// ---------------------------------------------------------------------------
+
+pub fn plane_dot(p: Vec4, v: Vec4) -> f32 { vec4_dot(p, v) }
+pub fn plane_dot_coord(p: Vec4, v: Vec3) -> f32 { p.x * v.x + p.y * v.y + p.z * v.z + p.w }
+pub fn plane_dot_normal(p: Vec4, v: Vec3) -> f32 { p.x * v.x + p.y * v.y + p.z * v.z }
+pub fn plane_scale(p: Vec4, s: f32) -> Vec4 { vec4_scale(p, s) }
+
+pub fn plane_normalize(p: Vec4) -> Vec4 {
+    let len = std.f32.sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
+    if len == 0.0f32 { return Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 } }
+    let inv = 1.0f32 / len
+    Vec4 { x: p.x * inv, y: p.y * inv, z: p.z * inv, w: p.w * inv }
+}
+
+pub fn plane_from_point_normal(pt: Vec3, n: Vec3) -> Vec4 {
+    Vec4 { x: n.x, y: n.y, z: n.z, w: -vec3_dot(pt, n) }
+}
+
+pub fn plane_from_points(v1: Vec3, v2: Vec3, v3: Vec3) -> Vec4 {
+    let n = vec3_normalize(vec3_cross(vec3_sub(v2, v1), vec3_sub(v3, v1)))
+    Vec4 { x: n.x, y: n.y, z: n.z, w: -vec3_dot(n, v1) }
+}
+
+pub fn plane_intersect_line(p: Vec4, v1: Vec3, v2: Vec3) -> Option<Vec3> {
+    let dir = vec3_sub(v2, v1)
+    let denom = p.x * dir.x + p.y * dir.y + p.z * dir.z
+    if std.f32.abs(denom) <= 1e-6f32 { return .None }
+    let t = -(p.x * v1.x + p.y * v1.y + p.z * v1.z + p.w) / denom
+    .Some(vec3_add(v1, vec3_scale(dir, t)))
+}
+
+pub fn color_negative(c: Vec4) -> Vec4 {
+    Vec4 { x: 1.0f32 - c.x, y: 1.0f32 - c.y, z: 1.0f32 - c.z, w: c.w }
+}
+pub fn color_add(a: Vec4, b: Vec4) -> Vec4 { vec4_add(a, b) }
+pub fn color_sub(a: Vec4, b: Vec4) -> Vec4 { vec4_sub(a, b) }
+pub fn color_scale(c: Vec4, s: f32) -> Vec4 { vec4_scale(c, s) }
+pub fn color_modulate(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w }
+}
+pub fn color_lerp(a: Vec4, b: Vec4, s: f32) -> Vec4 { vec4_lerp(a, b, s) }
+
+pub fn color_adjust_saturation(c: Vec4, s: f32) -> Vec4 {
+    let grey = c.x * 0.2125f32 + c.y * 0.7154f32 + c.z * 0.0721f32
+    Vec4 {
+        x: grey + s * (c.x - grey)
+        y: grey + s * (c.y - grey)
+        z: grey + s * (c.z - grey)
+        w: c.w
+    }
+}
+
+pub fn color_adjust_contrast(c: Vec4, contrast: f32) -> Vec4 {
+    Vec4 {
+        x: 0.5f32 + contrast * (c.x - 0.5f32)
+        y: 0.5f32 + contrast * (c.y - 0.5f32)
+        z: 0.5f32 + contrast * (c.z - 0.5f32)
+        w: c.w
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest-memory Vec2 / Vec3 / Vec4 entry points (aliasing-safe)
+// ---------------------------------------------------------------------------
+
+pub fn d3dx_vec2_lerp(out_va: u64, v1_va: u64, v2_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec2(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec2(v2_va) else { return 0u64 }
+    if guest_write_vec2(out_va, vec2_lerp(v1, v2, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec2_barycentric(out_va: u64, v1_va: u64, v2_va: u64, v3_va: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec2(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec2(v2_va) else { return 0u64 }
+    let .Some(v3) = guest_read_vec2(v3_va) else { return 0u64 }
+    if guest_write_vec2(out_va, vec2_barycentric(v1, v2, v3, f, g)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec2_catmull_rom(out_va: u64, v0_va: u64, v1_va: u64, v2_va: u64, v3_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v0) = guest_read_vec2(v0_va) else { return 0u64 }
+    let .Some(v1) = guest_read_vec2(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec2(v2_va) else { return 0u64 }
+    let .Some(v3) = guest_read_vec2(v3_va) else { return 0u64 }
+    if guest_write_vec2(out_va, vec2_catmull_rom(v0, v1, v2, v3, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec2_hermite(out_va: u64, v1_va: u64, t1_va: u64, v2_va: u64, t2_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec2(v1_va) else { return 0u64 }
+    let .Some(t1) = guest_read_vec2(t1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec2(v2_va) else { return 0u64 }
+    let .Some(t2) = guest_read_vec2(t2_va) else { return 0u64 }
+    if guest_write_vec2(out_va, vec2_hermite(v1, t1, v2, t2, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec2_normalize(out_va: u64, v_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec2(v_va) else { return 0u64 }
+    if guest_write_vec2(out_va, vec2_normalize(v)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec2_transform(out_va: u64, v_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec2(v_va) else { return 0u64 }
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec2_transform(v, m)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec2_transform_coord(out_va: u64, v_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec2(v_va) else { return 0u64 }
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    if guest_write_vec2(out_va, vec2_transform_coord(v, m)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec2_transform_normal(out_va: u64, v_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec2(v_va) else { return 0u64 }
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    if guest_write_vec2(out_va, vec2_transform_normal(v, m)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec2_transform_array(out_va: u64, out_stride: u32, v_va: u64, v_stride: u32, m_va: u64, n: u32, mode: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || v_va == 0 { return 0u64 }
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    let out_sz = if mode == 0u32 { 16u64 } else { 8u64 }
+    let os = out_stride.to_u64()
+    let vs = v_stride.to_u64()
+    for i in 0u64..n.to_u64() {
+        let .Some(src) = stride_elem_va(v_va, i, vs, 8) else { return 0u64 }
+        let .Some(dst) = stride_elem_va(out_va, i, os, out_sz) else { return 0u64 }
+        let .Some(v) = guest_read_vec2(src) else { return 0u64 }
+        if mode == 0u32 {
+            let _ = guest_write_vec4(dst, vec2_transform(v, m))
+        } else if mode == 1u32 {
+            let _ = guest_write_vec2(dst, vec2_transform_coord(v, m))
+        } else {
+            let _ = guest_write_vec2(dst, vec2_transform_normal(v, m))
+        }
+    }
+    out_va
+}
+
+pub fn d3dx_vec3_lerp(out_va: u64, v1_va: u64, v2_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec3(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec3(v2_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_lerp(v1, v2, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_barycentric(out_va: u64, v1_va: u64, v2_va: u64, v3_va: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec3(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec3(v2_va) else { return 0u64 }
+    let .Some(v3) = guest_read_vec3(v3_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_barycentric(v1, v2, v3, f, g)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_catmull_rom(out_va: u64, v0_va: u64, v1_va: u64, v2_va: u64, v3_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v0) = guest_read_vec3(v0_va) else { return 0u64 }
+    let .Some(v1) = guest_read_vec3(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec3(v2_va) else { return 0u64 }
+    let .Some(v3) = guest_read_vec3(v3_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_catmull_rom(v0, v1, v2, v3, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_hermite(out_va: u64, v1_va: u64, t1_va: u64, v2_va: u64, t2_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec3(v1_va) else { return 0u64 }
+    let .Some(t1) = guest_read_vec3(t1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec3(v2_va) else { return 0u64 }
+    let .Some(t2) = guest_read_vec3(t2_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_hermite(v1, t1, v2, t2, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_normalize(out_va: u64, v_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec3(v_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_normalize(v)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_transform(out_va: u64, v_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec3(v_va) else { return 0u64 }
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec3_transform(v, m)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_transform_coord(out_va: u64, v_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec3(v_va) else { return 0u64 }
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_transform_coord(v, m)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_transform_normal(out_va: u64, v_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec3(v_va) else { return 0u64 }
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_transform_normal(v, m)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_transform_array(out_va: u64, out_stride: u32, v_va: u64, v_stride: u32, m_va: u64, n: u32, mode: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || v_va == 0 { return 0u64 }
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    let out_sz = if mode == 0u32 { 16u64 } else { 12u64 }
+    let os = out_stride.to_u64()
+    let vs = v_stride.to_u64()
+    for i in 0u64..n.to_u64() {
+        let .Some(src) = stride_elem_va(v_va, i, vs, 12) else { return 0u64 }
+        let .Some(dst) = stride_elem_va(out_va, i, os, out_sz) else { return 0u64 }
+        let .Some(v) = guest_read_vec3(src) else { return 0u64 }
+        if mode == 0u32 {
+            let _ = guest_write_vec4(dst, vec3_transform(v, m))
+        } else if mode == 1u32 {
+            let _ = guest_write_vec3(dst, vec3_transform_coord(v, m))
+        } else {
+            let _ = guest_write_vec3(dst, vec3_transform_normal(v, m))
+        }
+    }
+    out_va
+}
+
+@derive(Copy)
+priv struct Viewport {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    min_z: f32
+    max_z: f32
+}
+
+priv fn guest_read_viewport(addr: u64) -> Option<Viewport> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 24) { return .None }
+    let raw: [u8; 24] = [0u8; 24]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 24)
+    .Some(Viewport {
+        x: std.bytes.load_i32_le(raw, 0).to_f32()
+        y: std.bytes.load_i32_le(raw, 4).to_f32()
+        w: std.bytes.load_u32_le(raw, 8).to_f32()
+        h: std.bytes.load_u32_le(raw, 12).to_f32()
+        min_z: std.f32.from_bits(std.bytes.load_u32_le(raw, 16))
+        max_z: std.f32.from_bits(std.bytes.load_u32_le(raw, 20))
+    })
+}
+
+priv fn compose_wvp(proj_va: u64, view_va: u64, world_va: u64) -> Option<Mat4> needs { port_guest_mem.GuestMemSys } {
+    let m = if world_va != 0 { guest_read_mat4(world_va) ?? return .None } else { Mat4.identity() }
+    if view_va != 0 {
+        let .Some(vm) = guest_read_mat4(view_va) else { return .None }
+        m = mat4_mul(m, vm)
+    }
+    if proj_va != 0 {
+        let .Some(pm) = guest_read_mat4(proj_va) else { return .None }
+        m = mat4_mul(m, pm)
+    }
+    .Some(m)
+}
+
+pub fn d3dx_vec3_project_array(
+    out_va: u64, out_stride: u32, v_va: u64, v_stride: u32,
+    vp_va: u64, proj_va: u64, view_va: u64, world_va: u64, n: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || v_va == 0 { return 0u64 }
+    let .Some(wvp) = compose_wvp(proj_va, view_va, world_va) else { return 0u64 }
+    let vp_opt: Option<Viewport> = if vp_va != 0 { guest_read_viewport(vp_va) } else { .None }
+    if vp_va != 0 && vp_opt.is_none() { return 0u64 }
+    let os = out_stride.to_u64()
+    let vs = v_stride.to_u64()
+    for i in 0u64..n.to_u64() {
+        let .Some(src) = stride_elem_va(v_va, i, vs, 12) else { return 0u64 }
+        let .Some(dst) = stride_elem_va(out_va, i, os, 12) else { return 0u64 }
+        let .Some(v) = guest_read_vec3(src) else { return 0u64 }
+        let p = vec3_transform_coord(v, wvp)
+        let res = match vp_opt {
+            .Some(vp) => Vec3 {
+                x: vp.x + vp.w * (1.0f32 + p.x) * 0.5f32
+                y: vp.y + vp.h * (1.0f32 - p.y) * 0.5f32
+                z: vp.min_z + p.z * (vp.max_z - vp.min_z)
+            }
+            .None => p
+        }
+        let _ = guest_write_vec3(dst, res)
+    }
+    out_va
+}
+
+pub fn d3dx_vec3_unproject_array(
+    out_va: u64, out_stride: u32, v_va: u64, v_stride: u32,
+    vp_va: u64, proj_va: u64, view_va: u64, world_va: u64, n: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || v_va == 0 { return 0u64 }
+    let .Some(wvp) = compose_wvp(proj_va, view_va, world_va) else { return 0u64 }
+    let (_, inv_opt) = mat4_inverse(wvp)
+    let .Some(inv) = inv_opt else { return 0u64 }
+    let vp_opt: Option<Viewport> = if vp_va != 0 { guest_read_viewport(vp_va) } else { .None }
+    if vp_va != 0 && vp_opt.is_none() { return 0u64 }
+    let os = out_stride.to_u64()
+    let vs = v_stride.to_u64()
+    for i in 0u64..n.to_u64() {
+        let .Some(src) = stride_elem_va(v_va, i, vs, 12) else { return 0u64 }
+        let .Some(dst) = stride_elem_va(out_va, i, os, 12) else { return 0u64 }
+        let .Some(v) = guest_read_vec3(src) else { return 0u64 }
+        let ndc = match vp_opt {
+            .Some(vp) => Vec3 {
+                x: if vp.w != 0.0f32 { (v.x - vp.x) / vp.w * 2.0f32 - 1.0f32 } else { 0.0f32 }
+                y: if vp.h != 0.0f32 { 1.0f32 - (v.y - vp.y) / vp.h * 2.0f32 } else { 0.0f32 }
+                z: if vp.max_z != vp.min_z { (v.z - vp.min_z) / (vp.max_z - vp.min_z) } else { 0.0f32 }
+            }
+            .None => v
+        }
+        let _ = guest_write_vec3(dst, vec3_transform_coord(ndc, inv))
+    }
+    out_va
+}
+
+pub fn d3dx_vec4_lerp(out_va: u64, v1_va: u64, v2_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec4(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec4(v2_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec4_lerp(v1, v2, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec4_barycentric(out_va: u64, v1_va: u64, v2_va: u64, v3_va: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec4(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec4(v2_va) else { return 0u64 }
+    let .Some(v3) = guest_read_vec4(v3_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec4_barycentric(v1, v2, v3, f, g)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec4_catmull_rom(out_va: u64, v0_va: u64, v1_va: u64, v2_va: u64, v3_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v0) = guest_read_vec4(v0_va) else { return 0u64 }
+    let .Some(v1) = guest_read_vec4(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec4(v2_va) else { return 0u64 }
+    let .Some(v3) = guest_read_vec4(v3_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec4_catmull_rom(v0, v1, v2, v3, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec4_hermite(out_va: u64, v1_va: u64, t1_va: u64, v2_va: u64, t2_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec4(v1_va) else { return 0u64 }
+    let .Some(t1) = guest_read_vec4(t1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec4(v2_va) else { return 0u64 }
+    let .Some(t2) = guest_read_vec4(t2_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec4_hermite(v1, t1, v2, t2, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec4_cross(out_va: u64, v1_va: u64, v2_va: u64, v3_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec4(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec4(v2_va) else { return 0u64 }
+    let .Some(v3) = guest_read_vec4(v3_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec4_cross(v1, v2, v3)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec4_normalize(out_va: u64, v_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec4(v_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec4_normalize(v)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec4_transform(out_va: u64, v_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec4(v_va) else { return 0u64 }
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec4_transform(v, m)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec4_transform_array(out_va: u64, out_stride: u32, v_va: u64, v_stride: u32, m_va: u64, n: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || v_va == 0 { return 0u64 }
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    let os = out_stride.to_u64()
+    let vs = v_stride.to_u64()
+    for i in 0u64..n.to_u64() {
+        let .Some(src) = stride_elem_va(v_va, i, vs, 16) else { return 0u64 }
+        let .Some(dst) = stride_elem_va(out_va, i, os, 16) else { return 0u64 }
+        let .Some(v) = guest_read_vec4(src) else { return 0u64 }
+        let _ = guest_write_vec4(dst, vec4_transform(v, m))
+    }
+    out_va
+}
+
+// ---------------------------------------------------------------------------
+// Guest-memory Matrix / Quaternion / Plane / Color entry points
+// ---------------------------------------------------------------------------
+
+pub fn d3dx_matrix_multiply(out_va: u64, m1_va: u64, m2_va: u64, transpose: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(m1) = guest_read_mat4(m1_va) else { return 0u64 }
+    let .Some(m2) = guest_read_mat4(m2_va) else { return 0u64 }
+    let res = if transpose { mat4_mul_transpose(m1, m2) } else { mat4_mul(m1, m2) }
+    if guest_write_mat4(out_va, res) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_matrix_transpose(out_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    if guest_write_mat4(out_va, mat4_transpose(m)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_matrix_determinant(m_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(m) = guest_read_mat4(m_va) else { return 0.0f32 }
+    mat4_determinant(m)
+}
+
+pub fn d3dx_matrix_inverse(out_va: u64, det_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    let (det, inv_opt) = mat4_inverse(m)
+    if det_va != 0 {
+        let _ = guest_wr_f32(det_va, det)
+    }
+    let .Some(inv) = inv_opt else { return 0u64 }
+    if guest_write_mat4(out_va, inv) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_matrix_write(out_va: u64, mat: Mat4) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if guest_write_mat4(out_va, mat) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_matrix_rotation_axis(out_va: u64, v_va: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec3(v_va) else { return 0u64 }
+    d3dx_matrix_write(out_va, mat4_rotation_axis(v, angle))
+}
+
+pub fn d3dx_matrix_rotation_quat(out_va: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q) = guest_read_vec4(q_va) else { return 0u64 }
+    d3dx_matrix_write(out_va, mat4_rotation_quat(q))
+}
+
+pub fn d3dx_matrix_transformation(
+    out_va: u64, sc_va: u64, sr_va: u64, s_va: u64, rc_va: u64, r_va: u64, t_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return 0u64 }
+    let sc = if sc_va != 0 { guest_read_vec3(sc_va) ?? return 0u64 } else { Vec3.default() }
+    let sr = if sr_va != 0 { guest_read_vec4(sr_va) ?? return 0u64 } else { quat_identity() }
+    let s = if s_va != 0 { guest_read_vec3(s_va) ?? return 0u64 } else { Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 } }
+    let rc = if rc_va != 0 { guest_read_vec3(rc_va) ?? return 0u64 } else { Vec3.default() }
+    let rot = if r_va != 0 { guest_read_vec4(r_va) ?? return 0u64 } else { quat_identity() }
+    let tr = if t_va != 0 { guest_read_vec3(t_va) ?? return 0u64 } else { Vec3.default() }
+
+    let m = mat4_translation(-sc.x, -sc.y, -sc.z)
+    let m_sr = mat4_rotation_quat(sr)
+    let m_sr_inv = mat4_rotation_quat(quat_inverse(sr))
+    m = mat4_mul(m, m_sr_inv)
+    m = mat4_mul(m, mat4_scaling(s.x, s.y, s.z))
+    m = mat4_mul(m, m_sr)
+    m = mat4_mul(m, mat4_translation(sc.x - rc.x, sc.y - rc.y, sc.z - rc.z))
+    m = mat4_mul(m, mat4_rotation_quat(rot))
+    m = mat4_mul(m, mat4_translation(rc.x + tr.x, rc.y + tr.y, rc.z + tr.z))
+    d3dx_matrix_write(out_va, m)
+}
+
+pub fn d3dx_matrix_transformation_2d(
+    out_va: u64, sc_va: u64, sr_angle: f32, s_va: u64, rc_va: u64, r_angle: f32, t_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return 0u64 }
+    let sc = if sc_va != 0 { guest_read_vec2(sc_va) ?? return 0u64 } else { Vec2.default() }
+    let s = if s_va != 0 { guest_read_vec2(s_va) ?? return 0u64 } else { Vec2 { x: 1.0f32, y: 1.0f32 } }
+    let rc = if rc_va != 0 { guest_read_vec2(rc_va) ?? return 0u64 } else { Vec2.default() }
+    let tr = if t_va != 0 { guest_read_vec2(t_va) ?? return 0u64 } else { Vec2.default() }
+
+    let m = mat4_translation(-sc.x, -sc.y, 0.0f32)
+    m = mat4_mul(m, mat4_rotation_z(-sr_angle))
+    m = mat4_mul(m, mat4_scaling(s.x, s.y, 1.0f32))
+    m = mat4_mul(m, mat4_rotation_z(sr_angle))
+    m = mat4_mul(m, mat4_translation(sc.x - rc.x, sc.y - rc.y, 0.0f32))
+    m = mat4_mul(m, mat4_rotation_z(r_angle))
+    m = mat4_mul(m, mat4_translation(rc.x + tr.x, rc.y + tr.y, 0.0f32))
+    d3dx_matrix_write(out_va, m)
+}
+
+pub fn d3dx_matrix_affine_transformation(
+    out_va: u64, scaling: f32, rc_va: u64, r_va: u64, t_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return 0u64 }
+    let rc = if rc_va != 0 { guest_read_vec3(rc_va) ?? return 0u64 } else { Vec3.default() }
+    let rot = if r_va != 0 { guest_read_vec4(r_va) ?? return 0u64 } else { quat_identity() }
+    let tr = if t_va != 0 { guest_read_vec3(t_va) ?? return 0u64 } else { Vec3.default() }
+    let m = mat4_scaling(scaling, scaling, scaling)
+    m = mat4_mul(m, mat4_translation(-rc.x, -rc.y, -rc.z))
+    m = mat4_mul(m, mat4_rotation_quat(rot))
+    m = mat4_mul(m, mat4_translation(rc.x + tr.x, rc.y + tr.y, rc.z + tr.z))
+    d3dx_matrix_write(out_va, m)
+}
+
+pub fn d3dx_matrix_affine_transformation_2d(
+    out_va: u64, scaling: f32, rc_va: u64, r_angle: f32, t_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return 0u64 }
+    let rc = if rc_va != 0 { guest_read_vec2(rc_va) ?? return 0u64 } else { Vec2.default() }
+    let tr = if t_va != 0 { guest_read_vec2(t_va) ?? return 0u64 } else { Vec2.default() }
+    let m = mat4_scaling(scaling, scaling, 1.0f32)
+    m = mat4_mul(m, mat4_translation(-rc.x, -rc.y, 0.0f32))
+    m = mat4_mul(m, mat4_rotation_z(r_angle))
+    m = mat4_mul(m, mat4_translation(rc.x + tr.x, rc.y + tr.y, 0.0f32))
+    d3dx_matrix_write(out_va, m)
+}
+
+pub fn d3dx_matrix_reflect(out_va: u64, plane_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = guest_read_vec4(plane_va) else { return 0u64 }
+    d3dx_matrix_write(out_va, mat4_reflect(p))
+}
+
+pub fn d3dx_matrix_shadow(out_va: u64, light_va: u64, plane_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(l) = guest_read_vec4(light_va) else { return 0u64 }
+    let .Some(p) = guest_read_vec4(plane_va) else { return 0u64 }
+    d3dx_matrix_write(out_va, mat4_shadow(l, p))
+}
+
+pub fn d3dx_matrix_look_at(out_va: u64, eye_va: u64, at_va: u64, up_va: u64, rh: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(eye) = guest_read_vec3(eye_va) else { return 0u64 }
+    let .Some(at) = guest_read_vec3(at_va) else { return 0u64 }
+    let .Some(up) = guest_read_vec3(up_va) else { return 0u64 }
+    let m = if rh { mat4_look_at_rh(eye, at, up) } else { mat4_look_at_lh(eye, at, up) }
+    d3dx_matrix_write(out_va, m)
+}
+
+pub fn d3dx_matrix_decompose(scale_va: u64, rot_va: u64, trans_va: u64, m_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if scale_va == 0 || rot_va == 0 || trans_va == 0 { return D3DERR_INVALIDCALL }
+    let .Some(m) = guest_read_mat4(m_va) else { return D3DERR_INVALIDCALL }
+    let .Some((s, q, t)) = mat4_decompose(m) else { return D3DERR_INVALIDCALL }
+    let _ = guest_write_vec3(scale_va, s)
+    let _ = guest_write_vec4(rot_va, q)
+    let _ = guest_write_vec3(trans_va, t)
+    S_OK
+}
+
+pub fn d3dx_quat_inverse(out_va: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q) = guest_read_vec4(q_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_inverse(q)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_normalize(out_va: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q) = guest_read_vec4(q_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_normalize(q)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_multiply(out_va: u64, q1_va: u64, q2_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q1) = guest_read_vec4(q1_va) else { return 0u64 }
+    let .Some(q2) = guest_read_vec4(q2_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_mul(q1, q2)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_rotation_axis(out_va: u64, v_va: u64, angle: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_vec3(v_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_rotation_axis(v, angle)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_rotation_matrix(out_va: u64, m_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(m) = guest_read_mat4(m_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_rotation_matrix(m)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_rotation_ypr(out_va: u64, yaw: f32, pitch: f32, roll: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if guest_write_vec4(out_va, quat_rotation_ypr(yaw, pitch, roll)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_to_axis_angle(q_va: u64, axis_va: u64, angle_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(q) = guest_read_vec4(q_va) else { return }
+    let (axis, angle) = quat_to_axis_angle(q)
+    if axis_va != 0 { let _ = guest_write_vec3(axis_va, axis) }
+    if angle_va != 0 { let _ = guest_wr_f32(angle_va, angle) }
+}
+
+pub fn d3dx_quat_slerp(out_va: u64, q1_va: u64, q2_va: u64, t: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q1) = guest_read_vec4(q1_va) else { return 0u64 }
+    let .Some(q2) = guest_read_vec4(q2_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_slerp(q1, q2, t)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_squad(out_va: u64, q1_va: u64, a_va: u64, b_va: u64, c_va: u64, t: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q1) = guest_read_vec4(q1_va) else { return 0u64 }
+    let .Some(a) = guest_read_vec4(a_va) else { return 0u64 }
+    let .Some(b) = guest_read_vec4(b_va) else { return 0u64 }
+    let .Some(c) = guest_read_vec4(c_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_squad(q1, a, b, c, t)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_squad_setup(
+    a_out: u64, b_out: u64, c_out: u64, q0_va: u64, q1_va: u64, q2_va: u64, q3_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(q0) = guest_read_vec4(q0_va) else { return }
+    let .Some(q1) = guest_read_vec4(q1_va) else { return }
+    let .Some(q2) = guest_read_vec4(q2_va) else { return }
+    let .Some(q3) = guest_read_vec4(q3_va) else { return }
+    let (a, b, c) = quat_squad_setup(q0, q1, q2, q3)
+    if a_out != 0 { let _ = guest_write_vec4(a_out, a) }
+    if b_out != 0 { let _ = guest_write_vec4(b_out, b) }
+    if c_out != 0 { let _ = guest_write_vec4(c_out, c) }
+}
+
+pub fn d3dx_quat_barycentric(out_va: u64, q1_va: u64, q2_va: u64, q3_va: u64, f: f32, g: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q1) = guest_read_vec4(q1_va) else { return 0u64 }
+    let .Some(q2) = guest_read_vec4(q2_va) else { return 0u64 }
+    let .Some(q3) = guest_read_vec4(q3_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_barycentric(q1, q2, q3, f, g)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_exp(out_va: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q) = guest_read_vec4(q_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_exp(q)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_ln(out_va: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q) = guest_read_vec4(q_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_ln(q)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_plane_normalize(out_va: u64, p_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = guest_read_vec4(p_va) else { return 0u64 }
+    if guest_write_vec4(out_va, plane_normalize(p)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_plane_intersect_line(out_va: u64, p_va: u64, v1_va: u64, v2_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = guest_read_vec4(p_va) else { return 0u64 }
+    let .Some(v1) = guest_read_vec3(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec3(v2_va) else { return 0u64 }
+    let .Some(hit) = plane_intersect_line(p, v1, v2) else { return 0u64 }
+    if guest_write_vec3(out_va, hit) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_plane_from_point_normal(out_va: u64, pt_va: u64, n_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pt) = guest_read_vec3(pt_va) else { return 0u64 }
+    let .Some(n) = guest_read_vec3(n_va) else { return 0u64 }
+    if guest_write_vec4(out_va, plane_from_point_normal(pt, n)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_plane_from_points(out_va: u64, v1_va: u64, v2_va: u64, v3_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v1) = guest_read_vec3(v1_va) else { return 0u64 }
+    let .Some(v2) = guest_read_vec3(v2_va) else { return 0u64 }
+    let .Some(v3) = guest_read_vec3(v3_va) else { return 0u64 }
+    if guest_write_vec4(out_va, plane_from_points(v1, v2, v3)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_color_adjust_saturation(out_va: u64, c_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(c) = guest_read_vec4(c_va) else { return 0u64 }
+    if guest_write_vec4(out_va, color_adjust_saturation(c, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_color_adjust_contrast(out_va: u64, c_va: u64, contrast: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(c) = guest_read_vec4(c_va) else { return 0u64 }
+    if guest_write_vec4(out_va, color_adjust_contrast(c, contrast)) { out_va } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Inline `d3dx9math.inl` guest-memory convenience helpers (not DLL-exported)
+// ---------------------------------------------------------------------------
+
+pub fn d3dx_vec2_add(out_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = guest_read_vec2(a_va) else { return 0u64 }
+    let .Some(b) = guest_read_vec2(b_va) else { return 0u64 }
+    if guest_write_vec2(out_va, vec2_add(a, b)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec2_subtract(out_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = guest_read_vec2(a_va) else { return 0u64 }
+    let .Some(b) = guest_read_vec2(b_va) else { return 0u64 }
+    if guest_write_vec2(out_va, vec2_sub(a, b)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec2_scale(out_va: u64, a_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = guest_read_vec2(a_va) else { return 0u64 }
+    if guest_write_vec2(out_va, vec2_scale(a, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_add(out_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = guest_read_vec3(a_va) else { return 0u64 }
+    let .Some(b) = guest_read_vec3(b_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_add(a, b)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_subtract(out_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = guest_read_vec3(a_va) else { return 0u64 }
+    let .Some(b) = guest_read_vec3(b_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_sub(a, b)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_scale(out_va: u64, a_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = guest_read_vec3(a_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_scale(a, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec3_cross(out_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = guest_read_vec3(a_va) else { return 0u64 }
+    let .Some(b) = guest_read_vec3(b_va) else { return 0u64 }
+    if guest_write_vec3(out_va, vec3_cross(a, b)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec4_add(out_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = guest_read_vec4(a_va) else { return 0u64 }
+    let .Some(b) = guest_read_vec4(b_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec4_add(a, b)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec4_subtract(out_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = guest_read_vec4(a_va) else { return 0u64 }
+    let .Some(b) = guest_read_vec4(b_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec4_sub(a, b)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_vec4_scale(out_va: u64, a_va: u64, s: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = guest_read_vec4(a_va) else { return 0u64 }
+    if guest_write_vec4(out_va, vec4_scale(a, s)) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_matrix_identity(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    d3dx_matrix_write(out_va, Mat4.identity())
+}
+
+pub fn d3dx_matrix_is_identity(m_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(m) = guest_read_mat4(m_va) else { return false }
+    mat4_is_identity(m)
+}
+
+pub fn d3dx_quat_identity(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if guest_write_vec4(out_va, quat_identity()) { out_va } else { 0u64 }
+}
+
+pub fn d3dx_quat_conjugate(out_va: u64, q_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(q) = guest_read_vec4(q_va) else { return 0u64 }
+    if guest_write_vec4(out_va, quat_conjugate(q)) { out_va } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Spherical harmonics (orders 2..=6, real orthonormal Condon-Shortley basis)
+// ---------------------------------------------------------------------------
+
+pub const D3DXSH_MINORDER: u32 = 2
+pub const D3DXSH_MAXORDER: u32 = 6
+
+priv fn sh_count(order: u32) -> Option<u64> {
+    if order < D3DXSH_MINORDER || order > D3DXSH_MAXORDER { return .None }
+    let o = order.to_u64()
+    .Some(o * o)
+}
+
+priv fn guest_read_f32_arr36(va: u64, count: u64) -> Option<[f32; 36]> needs { port_guest_mem.GuestMemSys } {
+    let .Some(bytes) = checked_mul64(count, 4) else { return .None }
+    if !is_valid_guest_span(va, bytes) { return .None }
+    let out: [f32; 36] = [0.0f32; 36]
+    for i in 0u64..count {
+        out[i] = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(va + i * 4))
+    }
+    .Some(out)
+}
+
+priv fn guest_write_f32_arr36(va: u64, vals: [f32; 36], count: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(bytes) = checked_mul64(count, 4) else { return false }
+    if !is_valid_guest_span(va, bytes) { return false }
+    for i in 0u64..count {
+        port_guest_mem.GuestMemSys.wr_u32(va + i * 4, std.f32.to_bits(vals[i]))
+    }
+    true
+}
+
+/// `D3DXSHAdd(pOut, Order, pA, pB) -> pOut` (aliasing-safe).
+pub fn d3dx_sh_add(out_va: u64, order: u32, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(n) = sh_count(order) else { return 0u64 }
+    let .Some(a) = guest_read_f32_arr36(a_va, n) else { return 0u64 }
+    let .Some(b) = guest_read_f32_arr36(b_va, n) else { return 0u64 }
+    let out: [f32; 36] = [0.0f32; 36]
+    for i in 0u64..n { out[i] = a[i] + b[i] }
+    if guest_write_f32_arr36(out_va, out, n) { out_va } else { 0u64 }
+}
+
+/// `D3DXSHScale(pOut, Order, pIn, Scale) -> pOut` (aliasing-safe).
+pub fn d3dx_sh_scale(out_va: u64, order: u32, in_va: u64, scale: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(n) = sh_count(order) else { return 0u64 }
+    let .Some(a) = guest_read_f32_arr36(in_va, n) else { return 0u64 }
+    let out: [f32; 36] = [0.0f32; 36]
+    for i in 0u64..n { out[i] = a[i] * scale }
+    if guest_write_f32_arr36(out_va, out, n) { out_va } else { 0u64 }
+}
+
+/// `D3DXSHDot(Order, pA, pB) -> f32`.
+pub fn d3dx_sh_dot(order: u32, a_va: u64, b_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(n) = sh_count(order) else { return 0.0f32 }
+    let .Some(a) = guest_read_f32_arr36(a_va, n) else { return 0.0f32 }
+    let .Some(b) = guest_read_f32_arr36(b_va, n) else { return 0.0f32 }
+    let acc = 0.0f64
+    for i in 0u64..n {
+        acc += a[i].to_f64() * b[i].to_f64()
+    }
+    acc.to_f32()
+}
+
+priv fn factorial_f64(n: u64) -> f64 {
+    let r = 1.0
+    for i in 2u64..=n { r *= i.to_f64() }
+    r
+}
+
+/// `D3DXSHEvalDirection(pOut, Order, pDir) -> pOut` (orders 2..=6).
+pub fn d3dx_sh_eval_direction(out_va: u64, order: u32, dir_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(n) = sh_count(order) else { return 0u64 }
+    let .Some(d) = guest_read_vec3(dir_va) else { return 0u64 }
+    let x = d.x.to_f64()
+    let y = d.y.to_f64()
+    let z = d.z.to_f64()
+    let out: [f32; 36] = [0.0f32; 36]
+    let inv_4pi = 1.0 / (4.0 * std.f64.PI)
+    let sqrt2 = std.f64.sqrt(2.0)
+
+    // Evaluate polynomial P_l^m(z) * r^m via sin/cos recurrence `cm, sm` so
+    // `(1 - z^2)^(m/2)` never appears explicitly.
+    let ord = order.to_u64()
+    let p_mm_base = 1.0
+    let cm = 1.0
+    let sm = 0.0
+    for m in 0u64..ord {
+        if m > 0 {
+            p_mm_base = -p_mm_base * (2u64 * m - 1u64).to_f64()
+            let next_c = x * cm - y * sm
+            let next_s = y * cm + x * sm
+            cm = next_c
+            sm = next_s
+        }
+        let p_prev2 = 0.0
+        let p_prev1 = p_mm_base
+        for l in m..ord {
+            let p_lm = if l == m {
+                p_mm_base
+            } else if l == m + 1 {
+                z * (2u64 * m + 1u64).to_f64() * p_mm_base
+            } else {
+                let lf = l.to_f64()
+                let mf = m.to_f64()
+                (z * (2.0 * lf - 1.0) * p_prev1 - (lf + mf - 1.0) * p_prev2) / (lf - mf)
+            }
+            let k_lm = std.f64.sqrt(
+                (2u64 * l + 1u64).to_f64() * inv_4pi * factorial_f64(l - m) / factorial_f64(l + m),
+            )
+            let center = l * (l + 1)
+            if m == 0 {
+                out[center] = (k_lm * p_lm).to_f32()
+            } else {
+                let scale = sqrt2 * k_lm * p_lm
+                out[center + m] = (scale * cm).to_f32()
+                out[center - m] = (scale * sm).to_f32()
+            }
+            p_prev2 = p_prev1
+            p_prev1 = p_lm
+        }
+    }
+    if guest_write_f32_arr36(out_va, out, n) { out_va } else { 0u64 }
+}
+
+/// `D3DXSHRotateZ(pOut, Order, Angle, pIn) -> pOut` (aliasing-safe, orders 2..=6).
+pub fn d3dx_sh_rotate_z(out_va: u64, order: u32, angle: f32, in_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(n) = sh_count(order) else { return 0u64 }
+    let .Some(src) = guest_read_f32_arr36(in_va, n) else { return 0u64 }
+    let out: [f32; 36] = [0.0f32; 36]
+    let ord = order.to_u64()
+    for l in 0u64..ord {
+        let center = l * (l + 1)
+        out[center] = src[center]
+        for m in 1u64..=l {
+            let (s, c) = std.f32.sin_cos(angle * m.to_f32())
+            let neg = src[center - m]
+            let pos = src[center + m]
+            // Row-vector DirectX Z-rotation `RotationZ(angle)` maps `(c, s)` -> `(c*ca - s*sa, c*sa + s*ca)`.
+            out[center - m] = c * neg + s * pos
+            out[center + m] = c * pos - s * neg
+        }
+    }
+    if guest_write_f32_arr36(out_va, out, n) { out_va } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Bounding volumes & ray intersection
+// ---------------------------------------------------------------------------
+
+/// `D3DXComputeBoundingBox(pFirstPosition, NumVertices, dwStride, pMin, pMax) -> HRESULT`.
+pub fn d3dx_compute_bounding_box(
+    first_va: u64, num_verts: u32, stride: u32, min_va: u64, max_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if first_va == 0 || min_va == 0 || max_va == 0 || num_verts == 0 || stride < 12u32 {
+        return D3DERR_INVALIDCALL
+    }
+    let st = stride.to_u64()
+    let .Some(p0) = guest_read_vec3(first_va) else { return D3DERR_INVALIDCALL }
+    let mn = p0
+    let mx = p0
+    for i in 1u64..num_verts.to_u64() {
+        let .Some(va) = stride_elem_va(first_va, i, st, 12) else { return D3DERR_INVALIDCALL }
+        let .Some(p) = guest_read_vec3(va) else { return D3DERR_INVALIDCALL }
+        mn = vec3_min(mn, p)
+        mx = vec3_max(mx, p)
+    }
+    if !guest_write_vec3(min_va, mn) || !guest_write_vec3(max_va, mx) {
+        return D3DERR_INVALIDCALL
+    }
+    S_OK
+}
+
+/// `D3DXComputeBoundingSphere(pFirstPosition, NumVertices, dwStride, pCenter, pRadius) -> HRESULT`.
+pub fn d3dx_compute_bounding_sphere(
+    first_va: u64, num_verts: u32, stride: u32, center_va: u64, radius_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if first_va == 0 || center_va == 0 || radius_va == 0 || num_verts == 0 || stride < 12u32 {
+        return D3DERR_INVALIDCALL
+    }
+    let st = stride.to_u64()
+    let .Some(p0) = guest_read_vec3(first_va) else { return D3DERR_INVALIDCALL }
+    let mn = p0
+    let mx = p0
+    for i in 1u64..num_verts.to_u64() {
+        let .Some(va) = stride_elem_va(first_va, i, st, 12) else { return D3DERR_INVALIDCALL }
+        let .Some(p) = guest_read_vec3(va) else { return D3DERR_INVALIDCALL }
+        mn = vec3_min(mn, p)
+        mx = vec3_max(mx, p)
+    }
+    let center = Vec3 {
+        x: (mn.x + mx.x) * 0.5f32
+        y: (mn.y + mx.y) * 0.5f32
+        z: (mn.z + mx.z) * 0.5f32
+    }
+    let r2 = 0.0f32
+    for i in 0u64..num_verts.to_u64() {
+        let .Some(va) = stride_elem_va(first_va, i, st, 12) else { return D3DERR_INVALIDCALL }
+        let .Some(p) = guest_read_vec3(va) else { return D3DERR_INVALIDCALL }
+        let d2 = vec3_length_sq(vec3_sub(p, center))
+        if d2 > r2 { r2 = d2 }
+    }
+    if !guest_write_vec3(center_va, center) || !guest_wr_f32(radius_va, std.f32.sqrt(r2)) {
+        return D3DERR_INVALIDCALL
+    }
+    S_OK
+}
+
+/// `D3DXIntersectTri(p0, p1, p2, pRayPos, pRayDir, pU, pV, pDist) -> BOOL`.
+pub fn d3dx_intersect_tri(
+    p0_va: u64, p1_va: u64, p2_va: u64, pos_va: u64, dir_va: u64,
+    u_va: u64, v_va: u64, dist_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(p0) = guest_read_vec3(p0_va) else { return false }
+    let .Some(p1) = guest_read_vec3(p1_va) else { return false }
+    let .Some(p2) = guest_read_vec3(p2_va) else { return false }
+    let .Some(orig) = guest_read_vec3(pos_va) else { return false }
+    let .Some(dir) = guest_read_vec3(dir_va) else { return false }
+    let e1 = vec3_sub(p1, p0)
+    let e2 = vec3_sub(p2, p0)
+    let pvec = vec3_cross(dir, e2)
+    let det = vec3_dot(e1, pvec)
+    let tvec = if det < 0.0f32 {
+        det = -det
+        vec3_sub(p0, orig)
+    } else {
+        vec3_sub(orig, p0)
+    }
+    if det < 1e-6f32 { return false }
+    let u = vec3_dot(tvec, pvec)
+    if u < 0.0f32 || u > det { return false }
+    let qvec = vec3_cross(tvec, e1)
+    let v = vec3_dot(dir, qvec)
+    if v < 0.0f32 || u + v > det { return false }
+    let t = vec3_dot(e2, qvec)
+    let inv = 1.0f32 / det
+    let t_hit = t * inv
+    if t_hit < 0.0f32 { return false }
+    if u_va != 0 { let _ = guest_wr_f32(u_va, u * inv) }
+    if v_va != 0 { let _ = guest_wr_f32(v_va, v * inv) }
+    if dist_va != 0 { let _ = guest_wr_f32(dist_va, t_hit) }
+    true
+}
+
+priv fn slab_axis(orig: f32, dir: f32, mn: f32, mx: f32, tmin: f32, tmax: f32) -> Option<(f32, f32)> {
+    if std.f32.abs(dir) < 1e-8f32 {
+        if orig < mn || orig > mx { return .None }
+        return .Some((tmin, tmax))
+    }
+    let inv = 1.0f32 / dir
+    let t1 = (mn - orig) * inv
+    let t2 = (mx - orig) * inv
+    if t1 > t2 {
+        let tmp = t1
+        t1 = t2
+        t2 = tmp
+    }
+    let lo = std.f32.max(tmin, t1)
+    let hi = std.f32.min(tmax, t2)
+    if lo > hi { .None } else { .Some((lo, hi)) }
+}
+
+/// `D3DXBoxBoundProbe(pMin, pMax, pRayPosition, pRayDirection) -> BOOL`.
+pub fn d3dx_box_bound_probe(min_va: u64, max_va: u64, pos_va: u64, dir_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(mn) = guest_read_vec3(min_va) else { return false }
+    let .Some(mx) = guest_read_vec3(max_va) else { return false }
+    let .Some(orig) = guest_read_vec3(pos_va) else { return false }
+    let .Some(dir) = guest_read_vec3(dir_va) else { return false }
+    let .Some((lo0, hi0)) = slab_axis(orig.x, dir.x, mn.x, mx.x, std.f32.NEG_INFINITY, std.f32.INFINITY) else { return false }
+    let .Some((lo1, hi1)) = slab_axis(orig.y, dir.y, mn.y, mx.y, lo0, hi0) else { return false }
+    let .Some((lo2, hi2)) = slab_axis(orig.z, dir.z, mn.z, mx.z, lo1, hi1) else { return false }
+    lo2 <= hi2 && hi2 >= 0.0f32
+}
+
+/// `D3DXSphereBoundProbe(pCenter, Radius, pRayPosition, pRayDirection) -> BOOL`.
+pub fn d3dx_sphere_bound_probe(center_va: u64, radius: f32, pos_va: u64, dir_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if radius < 0.0f32 { return false }
+    let .Some(c) = guest_read_vec3(center_va) else { return false }
+    let .Some(orig) = guest_read_vec3(pos_va) else { return false }
+    let .Some(dir) = guest_read_vec3(dir_va) else { return false }
+    let oc = vec3_sub(orig, c)
+    let a = vec3_dot(dir, dir)
+    let b = vec3_dot(oc, dir)
+    let cc = vec3_dot(oc, oc) - radius * radius
+    if cc <= 0.0f32 { return true }
+    if a <= 0.0f32 { return false }
+    let disc = b * b - a * cc
+    disc >= 0.0f32 && b <= 0.0f32
+}

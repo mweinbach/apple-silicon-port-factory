@@ -1,0 +1,1246 @@
+/// `DllRegistry` registration across `d3dx9_43.dll` (332), `d3dx10_43.dll` (180),
+/// and `d3dx11_43.dll` (44) — 445 unique export tokens — plus unaligned-safe
+/// Win64 positional ABI dispatch (`rcx..r9`, `xmm0..xmm3`, `[rsp + 0x20 + k*8]`)
+/// returning `DispatchResult { rax, xmm0, returns_xmm0 }`.
+namespace win32_d3dx
+
+/// Offset from `rsp` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+/// Shared `D3DX*` export count registered on both `d3dx9_43.dll` and `d3dx10_43.dll` (`0..111`).
+pub const SHARED_EXPORT_COUNT: u64 = 111
+/// Total exports registered on `d3dx9_43.dll` (`0..332`).
+pub const D3DX9_EXPORT_COUNT: u64 = 332
+/// Exports registered exclusively on `d3dx10_43.dll` (`332..401`).
+pub const D3DX10_ONLY_EXPORT_COUNT: u64 = 69
+/// Total exports registered on `d3dx10_43.dll` (`0..111` + `332..401`).
+pub const D3DX10_EXPORT_COUNT: u64 = 180
+/// Starting index of `d3dx11_43.dll` exports (`401..445`).
+pub const D3DX11_FIRST_INDEX: u64 = 401
+/// Total exports registered on `d3dx11_43.dll`.
+pub const D3DX11_EXPORT_COUNT: u64 = 44
+/// Total unique export tokens across all three DLLs.
+pub const EXPORT_COUNT: u64 = 445
+
+/// Exclusive upper bound of the default DLL export token range (`DISPATCH_BASE + 445 * 16`).
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + EXPORT_COUNT * DISPATCH_STRIDE
+
+/// Exact PE32+ export names from `db/win32_apis.tsv` in dense ID order:
+/// - `0..111`: shared `d3dx9_43.dll` & `d3dx10_43.dll`
+/// - `111..332`: `d3dx9_43.dll` only
+/// - `332..401`: `d3dx10_43.dll` only
+/// - `401..445`: `d3dx11_43.dll` only
+pub const EXPORT_NAMES: [str; 445] = [
+    "D3DXBoxBoundProbe"
+    "D3DXColorAdjustContrast"
+    "D3DXColorAdjustSaturation"
+    "D3DXComputeBoundingBox"
+    "D3DXComputeBoundingSphere"
+    "D3DXCreateMatrixStack"
+    "D3DXFloat16To32Array"
+    "D3DXFloat32To16Array"
+    "D3DXFresnelTerm"
+    "D3DXIntersectTri"
+    "D3DXMatrixAffineTransformation"
+    "D3DXMatrixAffineTransformation2D"
+    "D3DXMatrixDecompose"
+    "D3DXMatrixDeterminant"
+    "D3DXMatrixInverse"
+    "D3DXMatrixLookAtLH"
+    "D3DXMatrixLookAtRH"
+    "D3DXMatrixMultiply"
+    "D3DXMatrixMultiplyTranspose"
+    "D3DXMatrixOrthoLH"
+    "D3DXMatrixOrthoOffCenterLH"
+    "D3DXMatrixOrthoOffCenterRH"
+    "D3DXMatrixOrthoRH"
+    "D3DXMatrixPerspectiveFovLH"
+    "D3DXMatrixPerspectiveFovRH"
+    "D3DXMatrixPerspectiveLH"
+    "D3DXMatrixPerspectiveOffCenterLH"
+    "D3DXMatrixPerspectiveOffCenterRH"
+    "D3DXMatrixPerspectiveRH"
+    "D3DXMatrixReflect"
+    "D3DXMatrixRotationAxis"
+    "D3DXMatrixRotationQuaternion"
+    "D3DXMatrixRotationX"
+    "D3DXMatrixRotationY"
+    "D3DXMatrixRotationYawPitchRoll"
+    "D3DXMatrixRotationZ"
+    "D3DXMatrixScaling"
+    "D3DXMatrixShadow"
+    "D3DXMatrixTransformation"
+    "D3DXMatrixTransformation2D"
+    "D3DXMatrixTranslation"
+    "D3DXMatrixTranspose"
+    "D3DXPlaneFromPointNormal"
+    "D3DXPlaneFromPoints"
+    "D3DXPlaneIntersectLine"
+    "D3DXPlaneNormalize"
+    "D3DXPlaneTransform"
+    "D3DXPlaneTransformArray"
+    "D3DXQuaternionBaryCentric"
+    "D3DXQuaternionExp"
+    "D3DXQuaternionInverse"
+    "D3DXQuaternionLn"
+    "D3DXQuaternionMultiply"
+    "D3DXQuaternionNormalize"
+    "D3DXQuaternionRotationAxis"
+    "D3DXQuaternionRotationMatrix"
+    "D3DXQuaternionRotationYawPitchRoll"
+    "D3DXQuaternionSlerp"
+    "D3DXQuaternionSquad"
+    "D3DXQuaternionSquadSetup"
+    "D3DXQuaternionToAxisAngle"
+    "D3DXSHAdd"
+    "D3DXSHDot"
+    "D3DXSHEvalConeLight"
+    "D3DXSHEvalDirection"
+    "D3DXSHEvalDirectionalLight"
+    "D3DXSHEvalHemisphereLight"
+    "D3DXSHEvalSphericalLight"
+    "D3DXSHMultiply2"
+    "D3DXSHMultiply3"
+    "D3DXSHMultiply4"
+    "D3DXSHMultiply5"
+    "D3DXSHMultiply6"
+    "D3DXSHRotate"
+    "D3DXSHRotateZ"
+    "D3DXSHScale"
+    "D3DXSphereBoundProbe"
+    "D3DXVec2BaryCentric"
+    "D3DXVec2CatmullRom"
+    "D3DXVec2Hermite"
+    "D3DXVec2Lerp"
+    "D3DXVec2Normalize"
+    "D3DXVec2Transform"
+    "D3DXVec2TransformArray"
+    "D3DXVec2TransformCoord"
+    "D3DXVec2TransformCoordArray"
+    "D3DXVec2TransformNormal"
+    "D3DXVec2TransformNormalArray"
+    "D3DXVec3BaryCentric"
+    "D3DXVec3CatmullRom"
+    "D3DXVec3Hermite"
+    "D3DXVec3Lerp"
+    "D3DXVec3Normalize"
+    "D3DXVec3Project"
+    "D3DXVec3ProjectArray"
+    "D3DXVec3Transform"
+    "D3DXVec3TransformArray"
+    "D3DXVec3TransformCoord"
+    "D3DXVec3TransformCoordArray"
+    "D3DXVec3TransformNormal"
+    "D3DXVec3TransformNormalArray"
+    "D3DXVec3Unproject"
+    "D3DXVec3UnprojectArray"
+    "D3DXVec4BaryCentric"
+    "D3DXVec4CatmullRom"
+    "D3DXVec4Cross"
+    "D3DXVec4Hermite"
+    "D3DXVec4Lerp"
+    "D3DXVec4Normalize"
+    "D3DXVec4Transform"
+    "D3DXVec4TransformArray"
+    "D3DXAssembleShader"
+    "D3DXAssembleShaderFromFileA"
+    "D3DXAssembleShaderFromFileW"
+    "D3DXAssembleShaderFromResourceA"
+    "D3DXAssembleShaderFromResourceW"
+    "D3DXCheckCubeTextureRequirements"
+    "D3DXCheckTextureRequirements"
+    "D3DXCheckVersion"
+    "D3DXCheckVolumeTextureRequirements"
+    "D3DXCleanMesh"
+    "D3DXCompileShader"
+    "D3DXCompileShaderFromFileA"
+    "D3DXCompileShaderFromFileW"
+    "D3DXCompileShaderFromResourceA"
+    "D3DXCompileShaderFromResourceW"
+    "D3DXComputeIMTFromPerTexelSignal"
+    "D3DXComputeIMTFromPerVertexSignal"
+    "D3DXComputeIMTFromSignal"
+    "D3DXComputeIMTFromTexture"
+    "D3DXComputeNormalMap"
+    "D3DXComputeNormals"
+    "D3DXComputeTangent"
+    "D3DXComputeTangentFrame"
+    "D3DXComputeTangentFrameEx"
+    "D3DXConcatenateMeshes"
+    "D3DXConvertMeshSubsetToSingleStrip"
+    "D3DXConvertMeshSubsetToStrips"
+    "D3DXCreateAnimationController"
+    "D3DXCreateBox"
+    "D3DXCreateBuffer"
+    "D3DXCreateCompressedAnimationSet"
+    "D3DXCreateCubeTexture"
+    "D3DXCreateCubeTextureFromFileA"
+    "D3DXCreateCubeTextureFromFileExA"
+    "D3DXCreateCubeTextureFromFileExW"
+    "D3DXCreateCubeTextureFromFileInMemory"
+    "D3DXCreateCubeTextureFromFileInMemoryEx"
+    "D3DXCreateCubeTextureFromFileW"
+    "D3DXCreateCubeTextureFromResourceA"
+    "D3DXCreateCubeTextureFromResourceExA"
+    "D3DXCreateCubeTextureFromResourceExW"
+    "D3DXCreateCubeTextureFromResourceW"
+    "D3DXCreateCylinder"
+    "D3DXCreateEffect"
+    "D3DXCreateEffectCompiler"
+    "D3DXCreateEffectCompilerFromFileA"
+    "D3DXCreateEffectCompilerFromFileW"
+    "D3DXCreateEffectCompilerFromResourceA"
+    "D3DXCreateEffectCompilerFromResourceW"
+    "D3DXCreateEffectEx"
+    "D3DXCreateEffectFromFileA"
+    "D3DXCreateEffectFromFileExA"
+    "D3DXCreateEffectFromFileExW"
+    "D3DXCreateEffectFromFileW"
+    "D3DXCreateEffectFromResourceA"
+    "D3DXCreateEffectFromResourceExA"
+    "D3DXCreateEffectFromResourceExW"
+    "D3DXCreateEffectFromResourceW"
+    "D3DXCreateEffectPool"
+    "D3DXCreateFontA"
+    "D3DXCreateFontIndirectA"
+    "D3DXCreateFontIndirectW"
+    "D3DXCreateFontW"
+    "D3DXCreateKeyframedAnimationSet"
+    "D3DXCreateLine"
+    "D3DXCreateMesh"
+    "D3DXCreateMeshFVF"
+    "D3DXCreateNPatchMesh"
+    "D3DXCreatePMeshFromStream"
+    "D3DXCreatePRTBuffer"
+    "D3DXCreatePRTBufferTex"
+    "D3DXCreatePRTCompBuffer"
+    "D3DXCreatePRTEngine"
+    "D3DXCreatePatchMesh"
+    "D3DXCreatePolygon"
+    "D3DXCreateRenderToEnvMap"
+    "D3DXCreateRenderToSurface"
+    "D3DXCreateSPMesh"
+    "D3DXCreateSkinInfo"
+    "D3DXCreateSkinInfoFVF"
+    "D3DXCreateSkinInfoFromBlendedMesh"
+    "D3DXCreateSphere"
+    "D3DXCreateSprite"
+    "D3DXCreateTeapot"
+    "D3DXCreateTextA"
+    "D3DXCreateTextW"
+    "D3DXCreateTexture"
+    "D3DXCreateTextureFromFileA"
+    "D3DXCreateTextureFromFileExA"
+    "D3DXCreateTextureFromFileExW"
+    "D3DXCreateTextureFromFileInMemory"
+    "D3DXCreateTextureFromFileInMemoryEx"
+    "D3DXCreateTextureFromFileW"
+    "D3DXCreateTextureFromResourceA"
+    "D3DXCreateTextureFromResourceExA"
+    "D3DXCreateTextureFromResourceExW"
+    "D3DXCreateTextureFromResourceW"
+    "D3DXCreateTextureGutterHelper"
+    "D3DXCreateTextureShader"
+    "D3DXCreateTorus"
+    "D3DXCreateVolumeTexture"
+    "D3DXCreateVolumeTextureFromFileA"
+    "D3DXCreateVolumeTextureFromFileExA"
+    "D3DXCreateVolumeTextureFromFileExW"
+    "D3DXCreateVolumeTextureFromFileInMemory"
+    "D3DXCreateVolumeTextureFromFileInMemoryEx"
+    "D3DXCreateVolumeTextureFromFileW"
+    "D3DXCreateVolumeTextureFromResourceA"
+    "D3DXCreateVolumeTextureFromResourceExA"
+    "D3DXCreateVolumeTextureFromResourceExW"
+    "D3DXCreateVolumeTextureFromResourceW"
+    "D3DXDebugMute"
+    "D3DXDeclaratorFromFVF"
+    "D3DXDisassembleEffect"
+    "D3DXDisassembleShader"
+    "D3DXFVFFromDeclarator"
+    "D3DXFileCreate"
+    "D3DXFillCubeTexture"
+    "D3DXFillCubeTextureTX"
+    "D3DXFillTexture"
+    "D3DXFillTextureTX"
+    "D3DXFillVolumeTexture"
+    "D3DXFillVolumeTextureTX"
+    "D3DXFilterTexture"
+    "D3DXFindShaderComment"
+    "D3DXFrameAppendChild"
+    "D3DXFrameCalculateBoundingSphere"
+    "D3DXFrameDestroy"
+    "D3DXFrameFind"
+    "D3DXFrameNumNamedMatrices"
+    "D3DXFrameRegisterNamedMatrices"
+    "D3DXGenerateOutputDecl"
+    "D3DXGeneratePMesh"
+    "D3DXGetDeclLength"
+    "D3DXGetDeclVertexSize"
+    "D3DXGetDriverLevel"
+    "D3DXGetFVFVertexSize"
+    "D3DXGetImageInfoFromFileA"
+    "D3DXGetImageInfoFromFileInMemory"
+    "D3DXGetImageInfoFromFileW"
+    "D3DXGetImageInfoFromResourceA"
+    "D3DXGetImageInfoFromResourceW"
+    "D3DXGetPixelShaderProfile"
+    "D3DXGetShaderConstantTable"
+    "D3DXGetShaderConstantTableEx"
+    "D3DXGetShaderInputSemantics"
+    "D3DXGetShaderOutputSemantics"
+    "D3DXGetShaderSamplers"
+    "D3DXGetShaderSize"
+    "D3DXGetShaderVersion"
+    "D3DXGetVertexShaderProfile"
+    "D3DXIntersect"
+    "D3DXIntersectSubset"
+    "D3DXLoadMeshFromXA"
+    "D3DXLoadMeshFromXInMemory"
+    "D3DXLoadMeshFromXResource"
+    "D3DXLoadMeshFromXW"
+    "D3DXLoadMeshFromXof"
+    "D3DXLoadMeshHierarchyFromXA"
+    "D3DXLoadMeshHierarchyFromXInMemory"
+    "D3DXLoadMeshHierarchyFromXW"
+    "D3DXLoadPRTBufferFromFileA"
+    "D3DXLoadPRTBufferFromFileW"
+    "D3DXLoadPRTCompBufferFromFileA"
+    "D3DXLoadPRTCompBufferFromFileW"
+    "D3DXLoadPatchMeshFromXof"
+    "D3DXLoadSkinMeshFromXof"
+    "D3DXLoadSurfaceFromFileA"
+    "D3DXLoadSurfaceFromFileInMemory"
+    "D3DXLoadSurfaceFromFileW"
+    "D3DXLoadSurfaceFromMemory"
+    "D3DXLoadSurfaceFromResourceA"
+    "D3DXLoadSurfaceFromResourceW"
+    "D3DXLoadSurfaceFromSurface"
+    "D3DXLoadVolumeFromFileA"
+    "D3DXLoadVolumeFromFileInMemory"
+    "D3DXLoadVolumeFromFileW"
+    "D3DXLoadVolumeFromMemory"
+    "D3DXLoadVolumeFromResourceA"
+    "D3DXLoadVolumeFromResourceW"
+    "D3DXLoadVolumeFromVolume"
+    "D3DXOptimizeFaces"
+    "D3DXOptimizeVertices"
+    "D3DXPreprocessShader"
+    "D3DXPreprocessShaderFromFileA"
+    "D3DXPreprocessShaderFromFileW"
+    "D3DXPreprocessShaderFromResourceA"
+    "D3DXPreprocessShaderFromResourceW"
+    "D3DXRectPatchSize"
+    "D3DXSHPRTCompSplitMeshSC"
+    "D3DXSHPRTCompSuperCluster"
+    "D3DXSHProjectCubeMap"
+    "D3DXSaveMeshHierarchyToFileA"
+    "D3DXSaveMeshHierarchyToFileW"
+    "D3DXSaveMeshToXA"
+    "D3DXSaveMeshToXW"
+    "D3DXSavePRTBufferToFileA"
+    "D3DXSavePRTBufferToFileW"
+    "D3DXSavePRTCompBufferToFileA"
+    "D3DXSavePRTCompBufferToFileW"
+    "D3DXSaveSurfaceToFileA"
+    "D3DXSaveSurfaceToFileInMemory"
+    "D3DXSaveSurfaceToFileW"
+    "D3DXSaveTextureToFileA"
+    "D3DXSaveTextureToFileInMemory"
+    "D3DXSaveTextureToFileW"
+    "D3DXSaveVolumeToFileA"
+    "D3DXSaveVolumeToFileInMemory"
+    "D3DXSaveVolumeToFileW"
+    "D3DXSimplifyMesh"
+    "D3DXSplitMesh"
+    "D3DXTessellateNPatches"
+    "D3DXTessellateRectPatch"
+    "D3DXTessellateTriPatch"
+    "D3DXTriPatchSize"
+    "D3DXUVAtlasCreate"
+    "D3DXUVAtlasPack"
+    "D3DXUVAtlasPartition"
+    "D3DXValidMesh"
+    "D3DXValidPatchMesh"
+    "D3DXWeldVertices"
+    "D3DX10CheckVersion"
+    "D3DX10CompileFromFileA"
+    "D3DX10CompileFromFileW"
+    "D3DX10CompileFromMemory"
+    "D3DX10CompileFromResourceA"
+    "D3DX10CompileFromResourceW"
+    "D3DX10ComputeNormalMap"
+    "D3DX10CreateAsyncCompilerProcessor"
+    "D3DX10CreateAsyncEffectCreateProcessor"
+    "D3DX10CreateAsyncEffectPoolCreateProcessor"
+    "D3DX10CreateAsyncFileLoaderA"
+    "D3DX10CreateAsyncFileLoaderW"
+    "D3DX10CreateAsyncMemoryLoader"
+    "D3DX10CreateAsyncResourceLoaderA"
+    "D3DX10CreateAsyncResourceLoaderW"
+    "D3DX10CreateAsyncShaderPreprocessProcessor"
+    "D3DX10CreateAsyncShaderResourceViewProcessor"
+    "D3DX10CreateAsyncTextureInfoProcessor"
+    "D3DX10CreateAsyncTextureProcessor"
+    "D3DX10CreateBlob"
+    "D3DX10CreateDevice"
+    "D3DX10CreateDeviceAndSwapChain"
+    "D3DX10CreateEffectFromFileA"
+    "D3DX10CreateEffectFromFileW"
+    "D3DX10CreateEffectFromMemory"
+    "D3DX10CreateEffectFromResourceA"
+    "D3DX10CreateEffectFromResourceW"
+    "D3DX10CreateEffectPoolFromFileA"
+    "D3DX10CreateEffectPoolFromFileW"
+    "D3DX10CreateEffectPoolFromMemory"
+    "D3DX10CreateEffectPoolFromResourceA"
+    "D3DX10CreateEffectPoolFromResourceW"
+    "D3DX10CreateFontA"
+    "D3DX10CreateFontIndirectA"
+    "D3DX10CreateFontIndirectW"
+    "D3DX10CreateFontW"
+    "D3DX10CreateMesh"
+    "D3DX10CreateShaderResourceViewFromFileA"
+    "D3DX10CreateShaderResourceViewFromFileW"
+    "D3DX10CreateShaderResourceViewFromMemory"
+    "D3DX10CreateShaderResourceViewFromResourceA"
+    "D3DX10CreateShaderResourceViewFromResourceW"
+    "D3DX10CreateSkinInfo"
+    "D3DX10CreateSprite"
+    "D3DX10CreateTextureFromFileA"
+    "D3DX10CreateTextureFromFileW"
+    "D3DX10CreateTextureFromMemory"
+    "D3DX10CreateTextureFromResourceA"
+    "D3DX10CreateTextureFromResourceW"
+    "D3DX10CreateThreadPump"
+    "D3DX10FilterTexture"
+    "D3DX10GetFeatureLevel1"
+    "D3DX10GetImageInfoFromFileA"
+    "D3DX10GetImageInfoFromFileW"
+    "D3DX10GetImageInfoFromMemory"
+    "D3DX10GetImageInfoFromResourceA"
+    "D3DX10GetImageInfoFromResourceW"
+    "D3DX10LoadTextureFromTexture"
+    "D3DX10PreprocessShaderFromFileA"
+    "D3DX10PreprocessShaderFromFileW"
+    "D3DX10PreprocessShaderFromMemory"
+    "D3DX10PreprocessShaderFromResourceA"
+    "D3DX10PreprocessShaderFromResourceW"
+    "D3DX10SHProjectCubeMap"
+    "D3DX10SaveTextureToFileA"
+    "D3DX10SaveTextureToFileW"
+    "D3DX10SaveTextureToMemory"
+    "D3DX10UnsetAllDeviceObjects"
+    "D3DXCpuOptimizations"
+    "D3DX11CheckVersion"
+    "D3DX11CompileFromFileA"
+    "D3DX11CompileFromFileW"
+    "D3DX11CompileFromMemory"
+    "D3DX11CompileFromResourceA"
+    "D3DX11CompileFromResourceW"
+    "D3DX11ComputeNormalMap"
+    "D3DX11CreateAsyncCompilerProcessor"
+    "D3DX11CreateAsyncFileLoaderA"
+    "D3DX11CreateAsyncFileLoaderW"
+    "D3DX11CreateAsyncMemoryLoader"
+    "D3DX11CreateAsyncResourceLoaderA"
+    "D3DX11CreateAsyncResourceLoaderW"
+    "D3DX11CreateAsyncShaderPreprocessProcessor"
+    "D3DX11CreateAsyncShaderResourceViewProcessor"
+    "D3DX11CreateAsyncTextureInfoProcessor"
+    "D3DX11CreateAsyncTextureProcessor"
+    "D3DX11CreateShaderResourceViewFromFileA"
+    "D3DX11CreateShaderResourceViewFromFileW"
+    "D3DX11CreateShaderResourceViewFromMemory"
+    "D3DX11CreateShaderResourceViewFromResourceA"
+    "D3DX11CreateShaderResourceViewFromResourceW"
+    "D3DX11CreateTextureFromFileA"
+    "D3DX11CreateTextureFromFileW"
+    "D3DX11CreateTextureFromMemory"
+    "D3DX11CreateTextureFromResourceA"
+    "D3DX11CreateTextureFromResourceW"
+    "D3DX11CreateThreadPump"
+    "D3DX11FilterTexture"
+    "D3DX11GetImageInfoFromFileA"
+    "D3DX11GetImageInfoFromFileW"
+    "D3DX11GetImageInfoFromMemory"
+    "D3DX11GetImageInfoFromResourceA"
+    "D3DX11GetImageInfoFromResourceW"
+    "D3DX11LoadTextureFromTexture"
+    "D3DX11PreprocessShaderFromFileA"
+    "D3DX11PreprocessShaderFromFileW"
+    "D3DX11PreprocessShaderFromMemory"
+    "D3DX11PreprocessShaderFromResourceA"
+    "D3DX11PreprocessShaderFromResourceW"
+    "D3DX11SHProjectCubeMap"
+    "D3DX11SaveTextureToFileA"
+    "D3DX11SaveTextureToFileW"
+    "D3DX11SaveTextureToMemory"
+]
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer call registers (`rcx..r9`, `rsp`) plus the low 64 IEEE-754
+/// bits of `xmm0..xmm3` (72 bytes; intentionally omits `Copy`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest `rsp` pointing at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0
+    pub xmm0: u64 = 0
+    pub xmm1: u64 = 0
+    pub xmm2: u64 = 0
+    pub xmm3: u64 = 0
+}
+
+/// Construct `Win64Args` from integer registers (`xmm0..xmm3` default to `0`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0, xmm1: 0, xmm2: 0, xmm3: 0 }
+}
+
+/// Construct `Win64Args` from integer registers and explicit raw `xmm0..xmm3` low 64-bit lanes.
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Construct `Win64Args` from integer registers and explicit `f32` values for `xmm0..xmm3`.
+pub fn Win64Args.from_host_call_f32(
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: f32, x1: f32, x2: f32, x3: f32,
+) -> Win64Args {
+    Win64Args {
+        rcx, rdx, r8, r9, rsp
+        xmm0: std.f32.to_bits(x0).to_u64()
+        xmm1: std.f32.to_bits(x1).to_u64()
+        xmm2: std.f32.to_bits(x2).to_u64()
+        xmm3: std.f32.to_bits(x3).to_u64()
+    }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` (capturing `xmm0..xmm3` low 64 bits).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+/// Read the 64-bit Win64 integer/pointer argument at 0-based `index`, returning
+/// `.None` if `index >= 4` and `rsp == 0` or `[rsp + 0x20 + (index - 4) * 8]` wraps.
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => .Some(a.rcx)
+        1 => .Some(a.rdx)
+        2 => .Some(a.r8)
+        3 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0 { return .None }
+            let .Some(slot_off) = checked_mul64(index - 4, 8) else { return .None }
+            let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { return .None }
+            let .Some(va) = checked_add64(base, slot_off) else { return .None }
+            guest_rd_u64(va)
+        }
+    }
+}
+
+/// Read the positional Win64 `f32` argument at 0-based `index` (low 32 bits of
+/// `xmm0..xmm3` for `0..=3`, or low 32 bits of `[rsp + 0x20 + (index - 4) * 8]`).
+pub fn Win64Args.try_arg_f32(a: Win64Args, index: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0 => a.xmm0
+        1 => a.xmm1
+        2 => a.xmm2
+        3 => a.xmm3
+        _ => match a.try_arg(index) {
+            .Some(v) => v
+            .None => return .None
+        }
+    }
+    .Some(std.f32.from_bits(low_u32(raw)))
+}
+
+/// Return value from dispatching a D3DX export or COM vtable method.
+/// When `returns_xmm0` is `true`, the low 32 bits of `xmm0` hold the IEEE-754 `f32` result;
+/// otherwise `rax` holds the integer, pointer, `BOOL`, or `HRESULT` result.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0
+    pub xmm0: u64 = 0
+    pub returns_xmm0: bool = false
+}
+
+pub fn DispatchResult.ok_u64(rax: u64) -> DispatchResult {
+    DispatchResult { rax, xmm0: 0, returns_xmm0: false }
+}
+
+pub fn DispatchResult.ok_hr(hr: i32) -> DispatchResult {
+    DispatchResult { rax: hresult_to_rax(hr), xmm0: 0, returns_xmm0: false }
+}
+
+pub fn DispatchResult.ok_bool(v: bool) -> DispatchResult {
+    DispatchResult { rax: if v { 1u64 } else { 0u64 }, xmm0: 0, returns_xmm0: false }
+}
+
+pub fn DispatchResult.ok_f32(v: f32) -> DispatchResult {
+    DispatchResult { rax: 0, xmm0: std.f32.to_bits(v).to_u64(), returns_xmm0: true }
+}
+
+/// Decode `r.xmm0` low 32 bits as `f32`.
+pub fn DispatchResult.as_f32(r: DispatchResult) -> f32 {
+    std.f32.from_bits(low_u32(r.xmm0))
+}
+
+/// Write `r` into `ctx.gpr[RAX]` or `ctx.xmm(0)` according to `r.returns_xmm0`.
+pub fn DispatchResult.apply_to_context(r: DispatchResult, mut ctx: win32_abi_core.Context) {
+    if r.returns_xmm0 {
+        ctx.set_xmm(0u64, win32_abi_core.M128A.from_parts(r.xmm0, 0u64))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = r.rax
+    }
+}
+
+/// Look up the dense export ID (`0..445`) for an exact PE32+ symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the exact PE32+ symbol name for dense export ID `id`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx])
+}
+
+/// Decode a DLL export VA relative to `(base, stride)` back into its dense ID (`0..445`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0 || stride == 0 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Return the default synthetic `FnPtr` token for export `id` (`DISPATCH_BASE + id * 16`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Register all 445 unique exports across `d3dx9_43.dll` (332), `d3dx10_43.dll`
+/// (180), and `d3dx11_43.dll` (44) at `DISPATCH_BASE` (stride 16).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all exports across `d3dx9_43.dll`, `d3dx10_43.dll`, and `d3dx11_43.dll`
+/// at `base + id * stride`. Validates the full range before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    for i in 0u64..D3DX9_EXPORT_COUNT {
+        let name = EXPORT_NAMES[i].clone()
+        reg.register_export(D3DX9_DLL, .Name(move name), .FnPtr(base + i * stride))
+    }
+    for i in 0u64..SHARED_EXPORT_COUNT {
+        let name = EXPORT_NAMES[i].clone()
+        reg.register_export(D3DX10_DLL, .Name(move name), .FnPtr(base + i * stride))
+    }
+    for i in D3DX9_EXPORT_COUNT..D3DX11_FIRST_INDEX {
+        let name = EXPORT_NAMES[i].clone()
+        reg.register_export(D3DX10_DLL, .Name(move name), .FnPtr(base + i * stride))
+    }
+    for i in D3DX11_FIRST_INDEX..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i].clone()
+        reg.register_export(D3DX11_DLL, .Name(move name), .FnPtr(base + i * stride))
+    }
+}
+
+priv fn dispatch_core_export(
+    mut state: D3dxState,
+    name: str,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match name {
+        // Float16 <-> Float32 & Fresnel
+        "D3DXFloat32To16Array" => DispatchResult.ok_u64(d3dx_float32_to_16_array(a.rcx, a.rdx, low_u32(a.r8)))
+        "D3DXFloat16To32Array" => DispatchResult.ok_u64(d3dx_float16_to_32_array(a.rcx, a.rdx, low_u32(a.r8)))
+        "D3DXFresnelTerm" => DispatchResult.ok_f32(d3dx_fresnel_term(
+            std.f32.from_bits(low_u32(a.xmm0)),
+            std.f32.from_bits(low_u32(a.xmm1)),
+        ))
+
+        // Vec2
+        "D3DXVec2Lerp" => DispatchResult.ok_u64(d3dx_vec2_lerp(a.rcx, a.rdx, a.r8, std.f32.from_bits(low_u32(a.xmm3))))
+        "D3DXVec2BaryCentric" => {
+            let .Some(f) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(g) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec2_barycentric(a.rcx, a.rdx, a.r8, a.r9, f, g))
+        }
+        "D3DXVec2CatmullRom" => {
+            let .Some(v3) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(s) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec2_catmull_rom(a.rcx, a.rdx, a.r8, a.r9, v3, s))
+        }
+        "D3DXVec2Hermite" => {
+            let .Some(t2) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(s) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec2_hermite(a.rcx, a.rdx, a.r8, a.r9, t2, s))
+        }
+        "D3DXVec2Normalize" => DispatchResult.ok_u64(d3dx_vec2_normalize(a.rcx, a.rdx))
+        "D3DXVec2Transform" => DispatchResult.ok_u64(d3dx_vec2_transform(a.rcx, a.rdx, a.r8))
+        "D3DXVec2TransformCoord" => DispatchResult.ok_u64(d3dx_vec2_transform_coord(a.rcx, a.rdx, a.r8))
+        "D3DXVec2TransformNormal" => DispatchResult.ok_u64(d3dx_vec2_transform_normal(a.rcx, a.rdx, a.r8))
+        "D3DXVec2TransformArray" | "D3DXVec2TransformCoordArray" | "D3DXVec2TransformNormalArray" => {
+            let .Some(m) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(n) = a.try_arg(5) else { return DispatchResult.ok_u64(0) }
+            let mode = if name == "D3DXVec2TransformArray" { 0u32 } else if name == "D3DXVec2TransformCoordArray" { 1u32 } else { 2u32 }
+            DispatchResult.ok_u64(d3dx_vec2_transform_array(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), m, low_u32(n), mode))
+        }
+
+        // Vec3
+        "D3DXVec3Lerp" => DispatchResult.ok_u64(d3dx_vec3_lerp(a.rcx, a.rdx, a.r8, std.f32.from_bits(low_u32(a.xmm3))))
+        "D3DXVec3BaryCentric" => {
+            let .Some(f) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(g) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec3_barycentric(a.rcx, a.rdx, a.r8, a.r9, f, g))
+        }
+        "D3DXVec3CatmullRom" => {
+            let .Some(v3) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(s) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec3_catmull_rom(a.rcx, a.rdx, a.r8, a.r9, v3, s))
+        }
+        "D3DXVec3Hermite" => {
+            let .Some(t2) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(s) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec3_hermite(a.rcx, a.rdx, a.r8, a.r9, t2, s))
+        }
+        "D3DXVec3Normalize" => DispatchResult.ok_u64(d3dx_vec3_normalize(a.rcx, a.rdx))
+        "D3DXVec3Transform" => DispatchResult.ok_u64(d3dx_vec3_transform(a.rcx, a.rdx, a.r8))
+        "D3DXVec3TransformCoord" => DispatchResult.ok_u64(d3dx_vec3_transform_coord(a.rcx, a.rdx, a.r8))
+        "D3DXVec3TransformNormal" => DispatchResult.ok_u64(d3dx_vec3_transform_normal(a.rcx, a.rdx, a.r8))
+        "D3DXVec3TransformArray" | "D3DXVec3TransformCoordArray" | "D3DXVec3TransformNormalArray" => {
+            let .Some(m) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(n) = a.try_arg(5) else { return DispatchResult.ok_u64(0) }
+            let mode = if name == "D3DXVec3TransformArray" { 0u32 } else if name == "D3DXVec3TransformCoordArray" { 1u32 } else { 2u32 }
+            DispatchResult.ok_u64(d3dx_vec3_transform_array(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), m, low_u32(n), mode))
+        }
+        "D3DXVec3Project" => {
+            let .Some(view) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(world) = a.try_arg(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec3_project_array(a.rcx, 12u32, a.rdx, 12u32, a.r8, a.r9, view, world, 1u32))
+        }
+        "D3DXVec3ProjectArray" => {
+            let .Some(vp) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(proj) = a.try_arg(5) else { return DispatchResult.ok_u64(0) }
+            let .Some(view) = a.try_arg(6) else { return DispatchResult.ok_u64(0) }
+            let .Some(world) = a.try_arg(7) else { return DispatchResult.ok_u64(0) }
+            let .Some(n) = a.try_arg(8) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec3_project_array(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), vp, proj, view, world, low_u32(n)))
+        }
+        "D3DXVec3Unproject" => {
+            let .Some(view) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(world) = a.try_arg(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec3_unproject_array(a.rcx, 12u32, a.rdx, 12u32, a.r8, a.r9, view, world, 1u32))
+        }
+        "D3DXVec3UnprojectArray" => {
+            let .Some(vp) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(proj) = a.try_arg(5) else { return DispatchResult.ok_u64(0) }
+            let .Some(view) = a.try_arg(6) else { return DispatchResult.ok_u64(0) }
+            let .Some(world) = a.try_arg(7) else { return DispatchResult.ok_u64(0) }
+            let .Some(n) = a.try_arg(8) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec3_unproject_array(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), vp, proj, view, world, low_u32(n)))
+        }
+
+        // Vec4
+        "D3DXVec4Lerp" => DispatchResult.ok_u64(d3dx_vec4_lerp(a.rcx, a.rdx, a.r8, std.f32.from_bits(low_u32(a.xmm3))))
+        "D3DXVec4BaryCentric" => {
+            let .Some(f) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(g) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec4_barycentric(a.rcx, a.rdx, a.r8, a.r9, f, g))
+        }
+        "D3DXVec4CatmullRom" => {
+            let .Some(v3) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(s) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec4_catmull_rom(a.rcx, a.rdx, a.r8, a.r9, v3, s))
+        }
+        "D3DXVec4Hermite" => {
+            let .Some(t2) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(s) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec4_hermite(a.rcx, a.rdx, a.r8, a.r9, t2, s))
+        }
+        "D3DXVec4Cross" => DispatchResult.ok_u64(d3dx_vec4_cross(a.rcx, a.rdx, a.r8, a.r9))
+        "D3DXVec4Normalize" => DispatchResult.ok_u64(d3dx_vec4_normalize(a.rcx, a.rdx))
+        "D3DXVec4Transform" | "D3DXPlaneTransform" => DispatchResult.ok_u64(d3dx_vec4_transform(a.rcx, a.rdx, a.r8))
+        "D3DXVec4TransformArray" | "D3DXPlaneTransformArray" => {
+            let .Some(m) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(n) = a.try_arg(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_vec4_transform_array(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), m, low_u32(n)))
+        }
+
+        // Matrix
+        "D3DXMatrixDeterminant" => DispatchResult.ok_f32(d3dx_matrix_determinant(a.rcx))
+        "D3DXMatrixMultiply" => DispatchResult.ok_u64(d3dx_matrix_multiply(a.rcx, a.rdx, a.r8, false))
+        "D3DXMatrixMultiplyTranspose" => DispatchResult.ok_u64(d3dx_matrix_multiply(a.rcx, a.rdx, a.r8, true))
+        "D3DXMatrixTranspose" => DispatchResult.ok_u64(d3dx_matrix_transpose(a.rcx, a.rdx))
+        "D3DXMatrixInverse" => DispatchResult.ok_u64(d3dx_matrix_inverse(a.rcx, a.rdx, a.r8))
+        "D3DXMatrixScaling" => DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_scaling(
+            std.f32.from_bits(low_u32(a.xmm1)),
+            std.f32.from_bits(low_u32(a.xmm2)),
+            std.f32.from_bits(low_u32(a.xmm3)),
+        )))
+        "D3DXMatrixTranslation" => DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_translation(
+            std.f32.from_bits(low_u32(a.xmm1)),
+            std.f32.from_bits(low_u32(a.xmm2)),
+            std.f32.from_bits(low_u32(a.xmm3)),
+        )))
+        "D3DXMatrixRotationX" => DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_rotation_x(std.f32.from_bits(low_u32(a.xmm1)))))
+        "D3DXMatrixRotationY" => DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_rotation_y(std.f32.from_bits(low_u32(a.xmm1)))))
+        "D3DXMatrixRotationZ" => DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_rotation_z(std.f32.from_bits(low_u32(a.xmm1)))))
+        "D3DXMatrixRotationAxis" => DispatchResult.ok_u64(d3dx_matrix_rotation_axis(a.rcx, a.rdx, std.f32.from_bits(low_u32(a.xmm2))))
+        "D3DXMatrixRotationQuaternion" => DispatchResult.ok_u64(d3dx_matrix_rotation_quat(a.rcx, a.rdx))
+        "D3DXMatrixRotationYawPitchRoll" => DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_rotation_ypr(
+            std.f32.from_bits(low_u32(a.xmm1)),
+            std.f32.from_bits(low_u32(a.xmm2)),
+            std.f32.from_bits(low_u32(a.xmm3)),
+        )))
+        "D3DXMatrixTransformation" => {
+            let .Some(rc) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(r) = a.try_arg(5) else { return DispatchResult.ok_u64(0) }
+            let .Some(t) = a.try_arg(6) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_transformation(a.rcx, a.rdx, a.r8, a.r9, rc, r, t))
+        }
+        "D3DXMatrixTransformation2D" => {
+            let .Some(rc) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(r_ang) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            let .Some(t) = a.try_arg(6) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_transformation_2d(
+                a.rcx, a.rdx, std.f32.from_bits(low_u32(a.xmm2)), a.r9, rc, r_ang, t,
+            ))
+        }
+        "D3DXMatrixAffineTransformation" => {
+            let .Some(t) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_affine_transformation(
+                a.rcx, std.f32.from_bits(low_u32(a.xmm1)), a.r8, a.r9, t,
+            ))
+        }
+        "D3DXMatrixAffineTransformation2D" => {
+            let .Some(t) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_affine_transformation_2d(
+                a.rcx, std.f32.from_bits(low_u32(a.xmm1)), a.r8, std.f32.from_bits(low_u32(a.xmm3)), t,
+            ))
+        }
+        "D3DXMatrixReflect" => DispatchResult.ok_u64(d3dx_matrix_reflect(a.rcx, a.rdx))
+        "D3DXMatrixShadow" => DispatchResult.ok_u64(d3dx_matrix_shadow(a.rcx, a.rdx, a.r8))
+        "D3DXMatrixLookAtLH" => DispatchResult.ok_u64(d3dx_matrix_look_at(a.rcx, a.rdx, a.r8, a.r9, false))
+        "D3DXMatrixLookAtRH" => DispatchResult.ok_u64(d3dx_matrix_look_at(a.rcx, a.rdx, a.r8, a.r9, true))
+        "D3DXMatrixPerspectiveLH" => {
+            let .Some(zf) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_perspective_lh(
+                std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)),
+                std.f32.from_bits(low_u32(a.xmm3)), zf,
+            )))
+        }
+        "D3DXMatrixPerspectiveRH" => {
+            let .Some(zf) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_perspective_rh(
+                std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)),
+                std.f32.from_bits(low_u32(a.xmm3)), zf,
+            )))
+        }
+        "D3DXMatrixPerspectiveFovLH" => {
+            let .Some(zf) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_perspective_fov_lh(
+                std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)),
+                std.f32.from_bits(low_u32(a.xmm3)), zf,
+            )))
+        }
+        "D3DXMatrixPerspectiveFovRH" => {
+            let .Some(zf) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_perspective_fov_rh(
+                std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)),
+                std.f32.from_bits(low_u32(a.xmm3)), zf,
+            )))
+        }
+        "D3DXMatrixPerspectiveOffCenterLH" => {
+            let .Some(t) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(zn) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            let .Some(zf) = a.try_arg_f32(6) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_perspective_off_center_lh(
+                std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)),
+                std.f32.from_bits(low_u32(a.xmm3)), t, zn, zf,
+            )))
+        }
+        "D3DXMatrixPerspectiveOffCenterRH" => {
+            let .Some(t) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(zn) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            let .Some(zf) = a.try_arg_f32(6) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_perspective_off_center_rh(
+                std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)),
+                std.f32.from_bits(low_u32(a.xmm3)), t, zn, zf,
+            )))
+        }
+        "D3DXMatrixOrthoLH" => {
+            let .Some(zf) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_ortho_lh(
+                std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)),
+                std.f32.from_bits(low_u32(a.xmm3)), zf,
+            )))
+        }
+        "D3DXMatrixOrthoRH" => {
+            let .Some(zf) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_ortho_rh(
+                std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)),
+                std.f32.from_bits(low_u32(a.xmm3)), zf,
+            )))
+        }
+        "D3DXMatrixOrthoOffCenterLH" => {
+            let .Some(t) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(zn) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            let .Some(zf) = a.try_arg_f32(6) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_ortho_off_center_lh(
+                std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)),
+                std.f32.from_bits(low_u32(a.xmm3)), t, zn, zf,
+            )))
+        }
+        "D3DXMatrixOrthoOffCenterRH" => {
+            let .Some(t) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(zn) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            let .Some(zf) = a.try_arg_f32(6) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_matrix_write(a.rcx, mat4_ortho_off_center_rh(
+                std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)),
+                std.f32.from_bits(low_u32(a.xmm3)), t, zn, zf,
+            )))
+        }
+        "D3DXMatrixDecompose" => DispatchResult.ok_hr(d3dx_matrix_decompose(a.rcx, a.rdx, a.r8, a.r9))
+        "D3DXCreateMatrixStack" => DispatchResult.ok_hr(d3dx_create_matrix_stack(mut state, low_u32(a.rcx), a.rdx))
+
+        // Quaternion
+        "D3DXQuaternionInverse" => DispatchResult.ok_u64(d3dx_quat_inverse(a.rcx, a.rdx))
+        "D3DXQuaternionNormalize" => DispatchResult.ok_u64(d3dx_quat_normalize(a.rcx, a.rdx))
+        "D3DXQuaternionMultiply" => DispatchResult.ok_u64(d3dx_quat_multiply(a.rcx, a.rdx, a.r8))
+        "D3DXQuaternionRotationAxis" => DispatchResult.ok_u64(d3dx_quat_rotation_axis(a.rcx, a.rdx, std.f32.from_bits(low_u32(a.xmm2))))
+        "D3DXQuaternionRotationMatrix" => DispatchResult.ok_u64(d3dx_quat_rotation_matrix(a.rcx, a.rdx))
+        "D3DXQuaternionRotationYawPitchRoll" => DispatchResult.ok_u64(d3dx_quat_rotation_ypr(
+            a.rcx, std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)), std.f32.from_bits(low_u32(a.xmm3)),
+        ))
+        "D3DXQuaternionToAxisAngle" => {
+            d3dx_quat_to_axis_angle(a.rcx, a.rdx, a.r8)
+            DispatchResult.ok_u64(0)
+        }
+        "D3DXQuaternionSlerp" => DispatchResult.ok_u64(d3dx_quat_slerp(a.rcx, a.rdx, a.r8, std.f32.from_bits(low_u32(a.xmm3))))
+        "D3DXQuaternionSquad" => {
+            let .Some(c) = a.try_arg(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(t) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_quat_squad(a.rcx, a.rdx, a.r8, a.r9, c, t))
+        }
+        "D3DXQuaternionSquadSetup" => {
+            if a.try_arg(4) is .Some(q1) && a.try_arg(5) is .Some(q2) && a.try_arg(6) is .Some(q3) {
+                d3dx_quat_squad_setup(a.rcx, a.rdx, a.r8, a.r9, q1, q2, q3)
+            }
+            DispatchResult.ok_u64(0)
+        }
+        "D3DXQuaternionBaryCentric" => {
+            let .Some(f) = a.try_arg_f32(4) else { return DispatchResult.ok_u64(0) }
+            let .Some(g) = a.try_arg_f32(5) else { return DispatchResult.ok_u64(0) }
+            DispatchResult.ok_u64(d3dx_quat_barycentric(a.rcx, a.rdx, a.r8, a.r9, f, g))
+        }
+        "D3DXQuaternionExp" => DispatchResult.ok_u64(d3dx_quat_exp(a.rcx, a.rdx))
+        "D3DXQuaternionLn" => DispatchResult.ok_u64(d3dx_quat_ln(a.rcx, a.rdx))
+
+        // Plane & Color
+        "D3DXPlaneNormalize" => DispatchResult.ok_u64(d3dx_plane_normalize(a.rcx, a.rdx))
+        "D3DXPlaneIntersectLine" => DispatchResult.ok_u64(d3dx_plane_intersect_line(a.rcx, a.rdx, a.r8, a.r9))
+        "D3DXPlaneFromPointNormal" => DispatchResult.ok_u64(d3dx_plane_from_point_normal(a.rcx, a.rdx, a.r8))
+        "D3DXPlaneFromPoints" => DispatchResult.ok_u64(d3dx_plane_from_points(a.rcx, a.rdx, a.r8, a.r9))
+        "D3DXColorAdjustSaturation" => DispatchResult.ok_u64(d3dx_color_adjust_saturation(a.rcx, a.rdx, std.f32.from_bits(low_u32(a.xmm2))))
+        "D3DXColorAdjustContrast" => DispatchResult.ok_u64(d3dx_color_adjust_contrast(a.rcx, a.rdx, std.f32.from_bits(low_u32(a.xmm2))))
+
+        // Spherical harmonics (orders 2-6)
+        "D3DXSHAdd" => DispatchResult.ok_u64(d3dx_sh_add(a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        "D3DXSHScale" => DispatchResult.ok_u64(d3dx_sh_scale(a.rcx, low_u32(a.rdx), a.r8, std.f32.from_bits(low_u32(a.xmm3))))
+        "D3DXSHDot" => DispatchResult.ok_f32(d3dx_sh_dot(low_u32(a.rcx), a.rdx, a.r8))
+        "D3DXSHEvalDirection" => DispatchResult.ok_u64(d3dx_sh_eval_direction(a.rcx, low_u32(a.rdx), a.r8))
+        "D3DXSHRotateZ" => DispatchResult.ok_u64(d3dx_sh_rotate_z(a.rcx, low_u32(a.rdx), std.f32.from_bits(low_u32(a.xmm2)), a.r9))
+
+        // Bounding volumes & ray intersection
+        "D3DXComputeBoundingBox" => {
+            let .Some(mx) = a.try_arg(4) else { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            DispatchResult.ok_hr(d3dx_compute_bounding_box(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, mx))
+        }
+        "D3DXComputeBoundingSphere" => {
+            let .Some(rad) = a.try_arg(4) else { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            DispatchResult.ok_hr(d3dx_compute_bounding_sphere(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, rad))
+        }
+        "D3DXIntersectTri" => {
+            let .Some(dir) = a.try_arg(4) else { return DispatchResult.ok_bool(false) }
+            let u = a.try_arg(5) ?? 0u64
+            let v = a.try_arg(6) ?? 0u64
+            let dist = a.try_arg(7) ?? 0u64
+            DispatchResult.ok_bool(d3dx_intersect_tri(a.rcx, a.rdx, a.r8, a.r9, dir, u, v, dist))
+        }
+        "D3DXBoxBoundProbe" => DispatchResult.ok_bool(d3dx_box_bound_probe(a.rcx, a.rdx, a.r8, a.r9))
+        "D3DXSphereBoundProbe" => DispatchResult.ok_bool(d3dx_sphere_bound_probe(a.rcx, std.f32.from_bits(low_u32(a.xmm1)), a.r8, a.r9))
+
+        // Image info (in-memory), FVF/decl, versions, buffers, shader helpers
+        "D3DXGetImageInfoFromFileInMemory" => DispatchResult.ok_hr(d3dx_get_image_info_from_memory(a.rcx, low_u32(a.rdx), a.r8))
+        "D3DX10GetImageInfoFromMemory" | "D3DX11GetImageInfoFromMemory" => {
+            let p_hr = a.try_arg(4) ?? 0u64
+            DispatchResult.ok_hr(d3dx10_get_image_info_from_memory(a.rcx, a.rdx, a.r8, a.r9, p_hr))
+        }
+        "D3DXGetImageInfoFromFileA" | "D3DXGetImageInfoFromFileW" => {
+            if a.rcx == 0 || a.rdx == 0 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) } else { DispatchResult.ok_hr(D3DXERR_INVALIDDATA) }
+        }
+        "D3DX10GetImageInfoFromFileA" | "D3DX10GetImageInfoFromFileW"
+        | "D3DX11GetImageInfoFromFileA" | "D3DX11GetImageInfoFromFileW" => {
+            let hr = if a.rcx == 0 || a.r8 == 0 { E_INVALIDARG } else { E_FAIL }
+            write_opt_hr(a.r9, hr)
+            DispatchResult.ok_hr(hr)
+        }
+        "D3DXGetFVFVertexSize" => DispatchResult.ok_u64(d3dx_get_fvf_vertex_size(low_u32(a.rcx)).to_u64())
+        "D3DXGetDeclLength" => DispatchResult.ok_u64(d3dx_get_decl_length(a.rcx).to_u64())
+        "D3DXGetDeclVertexSize" => DispatchResult.ok_u64(d3dx_get_decl_vertex_size(a.rcx, low_u32(a.rdx)).to_u64())
+        "D3DXCheckVersion" => DispatchResult.ok_bool(d3dx_check_version(low_u32(a.rcx), low_u32(a.rdx)))
+        "D3DX10CheckVersion" => DispatchResult.ok_hr(d3dx10_check_version(low_u32(a.rcx), low_u32(a.rdx)))
+        "D3DX11CheckVersion" => DispatchResult.ok_hr(d3dx11_check_version(low_u32(a.rcx), low_u32(a.rdx)))
+        "D3DX10UnsetAllDeviceObjects" => DispatchResult.ok_hr(d3dx10_unset_all_device_objects(a.rcx))
+        "D3DXCreateBuffer" => DispatchResult.ok_hr(d3dx_create_buffer(mut state, low_u32(a.rcx), a.rdx))
+        "D3DX10CreateBlob" => DispatchResult.ok_hr(d3dx10_create_blob(mut state, a.rcx, a.rdx))
+        "D3DX10CreateThreadPump" | "D3DX11CreateThreadPump" => DispatchResult.ok_hr(d3dx_create_thread_pump(a.r8))
+        "D3DXGetShaderVersion" => DispatchResult.ok_u64(d3dx_get_shader_version(a.rcx).to_u64())
+        "D3DXGetShaderSize" => DispatchResult.ok_u64(d3dx_get_shader_size(a.rcx).to_u64())
+        "D3DXFindShaderComment" => DispatchResult.ok_hr(d3dx_find_shader_comment(a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        "D3DXGetShaderConstantTable" => DispatchResult.ok_hr(d3dx_get_shader_constant_table(a.rcx, a.rdx))
+        "D3DXGetShaderConstantTableEx" => DispatchResult.ok_hr(d3dx_get_shader_constant_table(a.rcx, a.r8))
+        "D3DXDebugMute" => DispatchResult.ok_bool(d3dx_debug_mute(mut state, low_u32(a.rcx)))
+        "D3DXCpuOptimizations" => DispatchResult.ok_bool(d3dx_cpu_optimizations(low_u32(a.rcx)))
+
+        _ => dispatch_unimplemented_by_name(name, a)
+    }
+}
+
+/// Dispatch an export by dense ID (`0..445`) without filesystem access.
+/// `*GetImageInfoFromFile{A,W}` fail closed with `D3DXERR_INVALIDDATA` / `E_FAIL`.
+pub fn dispatch_by_id(
+    mut state: D3dxState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = export_name_by_id(id) else { return .None }
+    .Some(dispatch_core_export(mut state, name, a))
+}
+
+/// Dispatch an export by dense ID (`0..445`), routing `*GetImageInfoFromFile{A,W}`
+/// strictly through `state`'s attached `Vfs` and `read_regular_bounded_nofollow`.
+pub fn dispatch_by_id_with_fs(
+    mut state: D3dxState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(name) = export_name_by_id(id) else { return .None }
+    match name {
+        "D3DXGetImageInfoFromFileA" => .Some(DispatchResult.ok_hr(d3dx_get_image_info_from_file(state, a.rcx, a.rdx, false)))
+        "D3DXGetImageInfoFromFileW" => .Some(DispatchResult.ok_hr(d3dx_get_image_info_from_file(state, a.rcx, a.rdx, true)))
+        "D3DX10GetImageInfoFromFileA" | "D3DX11GetImageInfoFromFileA" => {
+            .Some(DispatchResult.ok_hr(d3dx10_get_image_info_from_file(state, a.rcx, a.rdx, a.r8, a.r9, false)))
+        }
+        "D3DX10GetImageInfoFromFileW" | "D3DX11GetImageInfoFromFileW" => {
+            .Some(DispatchResult.ok_hr(d3dx10_get_image_info_from_file(state, a.rcx, a.rdx, a.r8, a.r9, true)))
+        }
+        _ => .Some(dispatch_core_export(mut state, name, a))
+    }
+}
+
+/// Dispatch an export by exact PE32+ symbol name (without filesystem access).
+pub fn dispatch_export(
+    mut state: D3dxState,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}
+
+/// Dispatch an export by exact PE32+ symbol name (with VFS-gated filesystem access).
+pub fn dispatch_export_with_fs(
+    mut state: D3dxState,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_fs(mut state, id, a)
+}
+
+/// Dispatch a COM vtable method call for `ID3DXBuffer` or `ID3DXMatrixStack`.
+pub fn dispatch_com_method(
+    mut state: D3dxState,
+    iface: ComInterface,
+    slot: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    match iface {
+        .Buffer => match slot {
+            BUF_SLOT_QUERY_INTERFACE => .Some(DispatchResult.ok_hr(buffer_query_interface(mut state, a.rcx, a.rdx, a.r8)))
+            BUF_SLOT_ADD_REF => .Some(DispatchResult.ok_u64(buffer_add_ref(mut state, a.rcx).to_u64()))
+            BUF_SLOT_RELEASE => .Some(DispatchResult.ok_u64(buffer_release(mut state, a.rcx).to_u64()))
+            BUF_SLOT_GET_BUFFER_POINTER => .Some(DispatchResult.ok_u64(buffer_get_pointer(state, a.rcx)))
+            BUF_SLOT_GET_BUFFER_SIZE => .Some(DispatchResult.ok_u64(buffer_get_size(state, a.rcx)))
+            _ => .None
+        }
+        .MatrixStack => match slot {
+            MSTACK_SLOT_QUERY_INTERFACE => .Some(DispatchResult.ok_hr(mstack_query_interface(mut state, a.rcx, a.rdx, a.r8)))
+            MSTACK_SLOT_ADD_REF => .Some(DispatchResult.ok_u64(mstack_add_ref(mut state, a.rcx).to_u64()))
+            MSTACK_SLOT_RELEASE => .Some(DispatchResult.ok_u64(mstack_release(mut state, a.rcx).to_u64()))
+            MSTACK_SLOT_POP => .Some(DispatchResult.ok_hr(mstack_pop(mut state, a.rcx)))
+            MSTACK_SLOT_PUSH => .Some(DispatchResult.ok_hr(mstack_push(mut state, a.rcx)))
+            MSTACK_SLOT_LOAD_IDENTITY => .Some(DispatchResult.ok_hr(mstack_load_identity(state, a.rcx)))
+            MSTACK_SLOT_LOAD_MATRIX => .Some(DispatchResult.ok_hr(mstack_load_matrix(state, a.rcx, a.rdx)))
+            MSTACK_SLOT_MULT_MATRIX => .Some(DispatchResult.ok_hr(mstack_mult_matrix(state, a.rcx, a.rdx, false)))
+            MSTACK_SLOT_MULT_MATRIX_LOCAL => .Some(DispatchResult.ok_hr(mstack_mult_matrix(state, a.rcx, a.rdx, true)))
+            MSTACK_SLOT_ROTATE_AXIS => .Some(DispatchResult.ok_hr(mstack_rotate_axis(state, a.rcx, a.rdx, std.f32.from_bits(low_u32(a.xmm2)), false)))
+            MSTACK_SLOT_ROTATE_AXIS_LOCAL => .Some(DispatchResult.ok_hr(mstack_rotate_axis(state, a.rcx, a.rdx, std.f32.from_bits(low_u32(a.xmm2)), true)))
+            MSTACK_SLOT_ROTATE_YPR => .Some(DispatchResult.ok_hr(mstack_rotate_ypr(
+                state, a.rcx, std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)), std.f32.from_bits(low_u32(a.xmm3)), false,
+            )))
+            MSTACK_SLOT_ROTATE_YPR_LOCAL => .Some(DispatchResult.ok_hr(mstack_rotate_ypr(
+                state, a.rcx, std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)), std.f32.from_bits(low_u32(a.xmm3)), true,
+            )))
+            MSTACK_SLOT_SCALE => .Some(DispatchResult.ok_hr(mstack_scale(
+                state, a.rcx, std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)), std.f32.from_bits(low_u32(a.xmm3)), false,
+            )))
+            MSTACK_SLOT_SCALE_LOCAL => .Some(DispatchResult.ok_hr(mstack_scale(
+                state, a.rcx, std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)), std.f32.from_bits(low_u32(a.xmm3)), true,
+            )))
+            MSTACK_SLOT_TRANSLATE => .Some(DispatchResult.ok_hr(mstack_translate(
+                state, a.rcx, std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)), std.f32.from_bits(low_u32(a.xmm3)), false,
+            )))
+            MSTACK_SLOT_TRANSLATE_LOCAL => .Some(DispatchResult.ok_hr(mstack_translate(
+                state, a.rcx, std.f32.from_bits(low_u32(a.xmm1)), std.f32.from_bits(low_u32(a.xmm2)), std.f32.from_bits(low_u32(a.xmm3)), true,
+            )))
+            MSTACK_SLOT_GET_TOP => .Some(DispatchResult.ok_u64(mstack_get_top(state, a.rcx)))
+            _ => .None
+        }
+    }
+}
+
+/// Dispatch a COM vtable method token loaded from `state`'s vtables.
+pub fn dispatch_com_va(
+    mut state: D3dxState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    let .Some((iface, slot)) = decode_com_method_va(state.dispatch_base, state.dispatch_stride, va) else {
+        return .None
+    }
+    dispatch_com_method(mut state, iface, slot, a)
+}
+
+/// Dispatch either a DLL export or COM vtable token relative to `(base, stride)` (no FS).
+pub fn dispatch_va(
+    mut state: D3dxState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id(mut state, id, a)
+    }
+    if decode_com_method_va(base, stride, va) is .Some((iface, slot)) {
+        return dispatch_com_method(mut state, iface, slot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        return dispatch_com_va(mut state, va, a)
+    }
+    .None
+}
+
+/// Dispatch either a DLL export or COM vtable token relative to `(base, stride)` (with VFS-gated FS).
+pub fn dispatch_va_with_fs(
+    mut state: D3dxState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_fs(mut state, id, a)
+    }
+    if decode_com_method_va(base, stride, va) is .Some((iface, slot)) {
+        return dispatch_com_method(mut state, iface, slot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        return dispatch_com_va(mut state, va, a)
+    }
+    .None
+}
+
+/// Dispatch an export or COM vtable token using the default `DISPATCH_BASE` / `DISPATCH_STRIDE`.
+pub fn dispatch_token(
+    mut state: D3dxState,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch an export or COM vtable token using default base/stride with VFS-gated FS.
+pub fn dispatch_token_with_fs(
+    mut state: D3dxState,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    dispatch_va_with_fs(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch `va` directly from a `win32_abi_core.Context` and apply the result back to `ctx`.
+pub fn dispatch_context(
+    mut state: D3dxState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(res) = dispatch_token(mut state, va, Win64Args.from_context(ctx)) else { return false }
+    res.apply_to_context(mut ctx)
+    true
+}
+
+/// Dispatch `va` directly from a `win32_abi_core.Context` (with VFS-gated FS) and apply the result back to `ctx`.
+pub fn dispatch_context_with_fs(
+    mut state: D3dxState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(res) = dispatch_token_with_fs(mut state, va, Win64Args.from_context(ctx)) else { return false }
+    res.apply_to_context(mut ctx)
+    true
+}

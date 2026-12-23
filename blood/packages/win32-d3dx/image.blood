@@ -1,0 +1,982 @@
+/// Clean-room DDS (`DDS_HEADER` + optional `DDS_HEADER_DXT10`), PNG, BMP, and
+/// TGA header inspection, FVF/vertex-declaration sizing, SDK version checks,
+/// `D3DXCreateBuffer` / `D3DX10CreateBlob`, and VFS-gated file info helpers.
+///
+/// Layouts match Microsoft Learn (`d3d9types.h`, `d3dx9tex.h`, `d3dx10tex.h`,
+/// `d3dx11tex.h`, `dxgiformat.h`, `dds.h`):
+/// - `D3DXIMAGE_INFO`: 28 bytes (7 `u32` fields).
+/// - `D3DX10_IMAGE_INFO` / `D3DX11_IMAGE_INFO`: 36 bytes (9 `u32` fields,
+///   including `ImageFileFormat` at byte offset `+32`).
+namespace win32_d3dx
+
+/// Exact byte size of `D3DXIMAGE_INFO` (`d3dx9tex.h`).
+pub const D3DXIMAGE_INFO_SIZE: u64 = 28
+/// Exact byte size of `D3DX10_IMAGE_INFO` (`d3dx10tex.h`).
+pub const D3DX10_IMAGE_INFO_SIZE: u64 = 36
+/// Exact byte size of `D3DX11_IMAGE_INFO` (`d3dx11tex.h`).
+pub const D3DX11_IMAGE_INFO_SIZE: u64 = 36
+
+/// DDS file magic (`"DDS "` = `0x2053_4444` little-endian).
+pub const DDS_MAGIC: u32 = 0x2053_4444
+/// Required `DDS_HEADER.dwSize` (124 bytes).
+pub const DDS_HEADER_SIZE: u32 = 124
+/// Required `DDS_PIXELFORMAT.dwSize` (32 bytes).
+pub const DDS_PIXELFORMAT_SIZE: u32 = 32
+/// Byte length of optional `DDS_HEADER_DXT10`.
+pub const DDS_DXT10_HEADER_SIZE: u64 = 20
+/// Minimum bytes in a legacy DDS header (`magic + DDS_HEADER` = 128).
+pub const DDS_MIN_BYTES: u64 = 128
+/// Minimum bytes in a `DX10` DDS header (`128 + 20` = 148).
+pub const DDS_DX10_MIN_BYTES: u64 = 148
+
+// Maximum prefix read from guest memory for in-memory header inspection.
+priv const MAX_IN_MEMORY_HEADER_PEEK: u64 = 256
+
+// `DDS_HEADER` / `DDS_PIXELFORMAT` / `dwCaps2` flags.
+pub const DDPF_ALPHAPIXELS: u32 = 0x0000_0001
+pub const DDPF_ALPHA: u32 = 0x0000_0002
+pub const DDPF_FOURCC: u32 = 0x0000_0004
+pub const DDPF_RGB: u32 = 0x0000_0040
+pub const DDPF_LUMINANCE: u32 = 0x0002_0000
+pub const DDPF_BUMPDUDV: u32 = 0x0008_0000
+
+pub const DDSCAPS2_CUBEMAP: u32 = 0x0000_0200
+pub const DDSCAPS2_CUBEMAP_ALLFACES: u32 = 0x0000_FC00
+pub const DDSCAPS2_VOLUME: u32 = 0x0020_0000
+
+pub const DDS_RESOURCE_MISC_TEXTURECUBE: u32 = 0x0000_0004
+
+// `D3DRESOURCETYPE` (`d3d9types.h`).
+pub const D3DRTYPE_TEXTURE: u32 = 3
+pub const D3DRTYPE_VOLUMETEXTURE: u32 = 4
+pub const D3DRTYPE_CUBETEXTURE: u32 = 5
+
+// `D3D10_RESOURCE_DIMENSION` / `D3D11_RESOURCE_DIMENSION`.
+pub const D3D_RESOURCE_DIMENSION_UNKNOWN: u32 = 0
+pub const D3D_RESOURCE_DIMENSION_TEXTURE1D: u32 = 2
+pub const D3D_RESOURCE_DIMENSION_TEXTURE2D: u32 = 3
+pub const D3D_RESOURCE_DIMENSION_TEXTURE3D: u32 = 4
+
+// `D3DXIMAGE_FILEFORMAT` (`d3dx9tex.h`) / `D3DX10_IMAGE_FILE_FORMAT` / `D3DX11_IMAGE_FILE_FORMAT`.
+pub const D3DXIFF_BMP: u32 = 0
+pub const D3DXIFF_JPG: u32 = 1
+pub const D3DXIFF_TGA: u32 = 2
+pub const D3DXIFF_PNG: u32 = 3
+pub const D3DXIFF_DDS: u32 = 4
+
+// Common FourCC tags (little-endian `u32`).
+pub const FOURCC_DXT1: u32 = 0x3154_5844
+pub const FOURCC_DXT2: u32 = 0x3254_5844
+pub const FOURCC_DXT3: u32 = 0x3354_5844
+pub const FOURCC_DXT4: u32 = 0x3454_5844
+pub const FOURCC_DXT5: u32 = 0x3554_5844
+pub const FOURCC_ATI1: u32 = 0x3149_5441
+pub const FOURCC_BC4U: u32 = 0x5534_4342
+pub const FOURCC_BC4S: u32 = 0x5334_4342
+pub const FOURCC_ATI2: u32 = 0x3249_5441
+pub const FOURCC_BC5U: u32 = 0x5535_4342
+pub const FOURCC_BC5S: u32 = 0x5335_4342
+pub const FOURCC_DX10: u32 = 0x3031_5844
+
+// `D3DFORMAT` constants (`d3d9types.h`).
+pub const D3DFMT_UNKNOWN: u32 = 0
+pub const D3DFMT_R8G8B8: u32 = 20
+pub const D3DFMT_A8R8G8B8: u32 = 21
+pub const D3DFMT_X8R8G8B8: u32 = 22
+pub const D3DFMT_R5G6B5: u32 = 23
+pub const D3DFMT_X1R5G5B5: u32 = 24
+pub const D3DFMT_A1R5G5B5: u32 = 25
+pub const D3DFMT_A4R4G4B4: u32 = 26
+pub const D3DFMT_A8: u32 = 28
+pub const D3DFMT_A2B10G10R10: u32 = 31
+pub const D3DFMT_A8B8G8R8: u32 = 32
+pub const D3DFMT_X8B8G8R8: u32 = 33
+pub const D3DFMT_G16R16: u32 = 34
+pub const D3DFMT_A16B16G16R16: u32 = 36
+pub const D3DFMT_L8: u32 = 50
+pub const D3DFMT_A8L8: u32 = 51
+pub const D3DFMT_V8U8: u32 = 60
+pub const D3DFMT_Q8W8V8U8: u32 = 63
+pub const D3DFMT_V16U16: u32 = 64
+pub const D3DFMT_L16: u32 = 81
+pub const D3DFMT_Q16W16V16U16: u32 = 110
+pub const D3DFMT_R16F: u32 = 111
+pub const D3DFMT_G16R16F: u32 = 112
+pub const D3DFMT_A16B16G16R16F: u32 = 113
+pub const D3DFMT_R32F: u32 = 114
+pub const D3DFMT_G32R32F: u32 = 115
+pub const D3DFMT_A32B32G32R32F: u32 = 116
+pub const D3DFMT_DXT1: u32 = FOURCC_DXT1
+pub const D3DFMT_DXT2: u32 = FOURCC_DXT2
+pub const D3DFMT_DXT3: u32 = FOURCC_DXT3
+pub const D3DFMT_DXT4: u32 = FOURCC_DXT4
+pub const D3DFMT_DXT5: u32 = FOURCC_DXT5
+
+// `DXGI_FORMAT` constants (`dxgiformat.h`).
+pub const DXGI_FORMAT_UNKNOWN: u32 = 0
+pub const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2
+pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10
+pub const DXGI_FORMAT_R16G16B16A16_UNORM: u32 = 11
+pub const DXGI_FORMAT_R16G16B16A16_SNORM: u32 = 13
+pub const DXGI_FORMAT_R32G32_FLOAT: u32 = 16
+pub const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24
+pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28
+pub const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: u32 = 29
+pub const DXGI_FORMAT_R8G8B8A8_SNORM: u32 = 31
+pub const DXGI_FORMAT_R16G16_FLOAT: u32 = 34
+pub const DXGI_FORMAT_R16G16_UNORM: u32 = 35
+pub const DXGI_FORMAT_R16G16_SNORM: u32 = 37
+pub const DXGI_FORMAT_R32_FLOAT: u32 = 41
+pub const DXGI_FORMAT_R8G8_UNORM: u32 = 49
+pub const DXGI_FORMAT_R8G8_SNORM: u32 = 51
+pub const DXGI_FORMAT_R16_FLOAT: u32 = 54
+pub const DXGI_FORMAT_R16_UNORM: u32 = 56
+pub const DXGI_FORMAT_R8_UNORM: u32 = 61
+pub const DXGI_FORMAT_A8_UNORM: u32 = 65
+pub const DXGI_FORMAT_BC1_UNORM: u32 = 71
+pub const DXGI_FORMAT_BC1_UNORM_SRGB: u32 = 72
+pub const DXGI_FORMAT_BC2_UNORM: u32 = 74
+pub const DXGI_FORMAT_BC2_UNORM_SRGB: u32 = 75
+pub const DXGI_FORMAT_BC3_UNORM: u32 = 77
+pub const DXGI_FORMAT_BC3_UNORM_SRGB: u32 = 78
+pub const DXGI_FORMAT_BC4_UNORM: u32 = 80
+pub const DXGI_FORMAT_BC4_SNORM: u32 = 81
+pub const DXGI_FORMAT_BC5_UNORM: u32 = 83
+pub const DXGI_FORMAT_BC5_SNORM: u32 = 84
+pub const DXGI_FORMAT_B5G6R5_UNORM: u32 = 85
+pub const DXGI_FORMAT_B5G5R5A1_UNORM: u32 = 86
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87
+pub const DXGI_FORMAT_B8G8R8X8_UNORM: u32 = 88
+pub const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: u32 = 91
+pub const DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: u32 = 93
+pub const DXGI_FORMAT_BC6H_UF16: u32 = 95
+pub const DXGI_FORMAT_BC6H_SF16: u32 = 96
+pub const DXGI_FORMAT_BC7_UNORM: u32 = 98
+pub const DXGI_FORMAT_BC7_UNORM_SRGB: u32 = 99
+pub const DXGI_FORMAT_B4G4R4A4_UNORM: u32 = 115
+
+/// Parsed image container metadata shared by D3DX9, D3DX10, and D3DX11.
+@derive(Copy, Default, Eq, Show)
+pub struct ParsedImageInfo {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub depth: u32 = 1
+    pub array_size: u32 = 1
+    pub mip_levels: u32 = 1
+    pub misc_flags: u32 = 0
+    pub d3d9_format: u32 = 0
+    pub dxgi_format: u32 = 0
+    pub resource_type: u32 = D3DRTYPE_TEXTURE
+    pub resource_dimension: u32 = D3D_RESOURCE_DIMENSION_TEXTURE2D
+    pub file_format: u32 = 0
+}
+
+/// Errors returned by `parse_image_info`.
+@derive(Copy, Eq, Show)
+pub enum ImageParseError {
+    TooShort
+    UnknownFormat
+    InvalidHeader
+    UnsupportedPixelFormat
+}
+
+priv fn dxgi_to_d3d9(dxgi: u32) -> u32 {
+    match dxgi {
+        DXGI_FORMAT_R32G32B32A32_FLOAT => D3DFMT_A32B32G32R32F
+        DXGI_FORMAT_R16G16B16A16_FLOAT => D3DFMT_A16B16G16R16F
+        DXGI_FORMAT_R16G16B16A16_UNORM => D3DFMT_A16B16G16R16
+        DXGI_FORMAT_R16G16B16A16_SNORM => D3DFMT_Q16W16V16U16
+        DXGI_FORMAT_R32G32_FLOAT => D3DFMT_G32R32F
+        DXGI_FORMAT_R10G10B10A2_UNORM => D3DFMT_A2B10G10R10
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => D3DFMT_A8B8G8R8
+        DXGI_FORMAT_R8G8B8A8_SNORM => D3DFMT_Q8W8V8U8
+        DXGI_FORMAT_R16G16_FLOAT => D3DFMT_G16R16F
+        DXGI_FORMAT_R16G16_UNORM => D3DFMT_G16R16
+        DXGI_FORMAT_R16G16_SNORM => D3DFMT_V16U16
+        DXGI_FORMAT_R32_FLOAT => D3DFMT_R32F
+        DXGI_FORMAT_R8G8_SNORM => D3DFMT_V8U8
+        DXGI_FORMAT_R16_FLOAT => D3DFMT_R16F
+        DXGI_FORMAT_R16_UNORM => D3DFMT_L16
+        DXGI_FORMAT_R8_UNORM => D3DFMT_L8
+        DXGI_FORMAT_A8_UNORM => D3DFMT_A8
+        DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB => D3DFMT_DXT1
+        DXGI_FORMAT_BC2_UNORM | DXGI_FORMAT_BC2_UNORM_SRGB => D3DFMT_DXT3
+        DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB => D3DFMT_DXT5
+        DXGI_FORMAT_BC4_UNORM => FOURCC_ATI1
+        DXGI_FORMAT_BC4_SNORM => FOURCC_BC4S
+        DXGI_FORMAT_BC5_UNORM => FOURCC_ATI2
+        DXGI_FORMAT_BC5_SNORM => FOURCC_BC5S
+        DXGI_FORMAT_B5G6R5_UNORM => D3DFMT_R5G6B5
+        DXGI_FORMAT_B5G5R5A1_UNORM => D3DFMT_A1R5G5B5
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => D3DFMT_A8R8G8B8
+        DXGI_FORMAT_B8G8R8X8_UNORM | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => D3DFMT_X8R8G8B8
+        DXGI_FORMAT_B4G4R4A4_UNORM => D3DFMT_A4R4G4B4
+        _ => D3DFMT_UNKNOWN
+    }
+}
+
+priv fn decode_dds_fourcc(fourcc: u32) -> Option<(u32, u32)> {
+    match fourcc {
+        FOURCC_DXT1 => .Some((D3DFMT_DXT1, DXGI_FORMAT_BC1_UNORM))
+        FOURCC_DXT2 => .Some((D3DFMT_DXT2, DXGI_FORMAT_BC2_UNORM))
+        FOURCC_DXT3 => .Some((D3DFMT_DXT3, DXGI_FORMAT_BC2_UNORM))
+        FOURCC_DXT4 => .Some((D3DFMT_DXT4, DXGI_FORMAT_BC3_UNORM))
+        FOURCC_DXT5 => .Some((D3DFMT_DXT5, DXGI_FORMAT_BC3_UNORM))
+        FOURCC_ATI1 | FOURCC_BC4U => .Some((fourcc, DXGI_FORMAT_BC4_UNORM))
+        FOURCC_BC4S => .Some((FOURCC_BC4S, DXGI_FORMAT_BC4_SNORM))
+        FOURCC_ATI2 | FOURCC_BC5U => .Some((fourcc, DXGI_FORMAT_BC5_UNORM))
+        FOURCC_BC5S => .Some((FOURCC_BC5S, DXGI_FORMAT_BC5_SNORM))
+        D3DFMT_A16B16G16R16 => .Some((D3DFMT_A16B16G16R16, DXGI_FORMAT_R16G16B16A16_UNORM))
+        D3DFMT_Q16W16V16U16 => .Some((D3DFMT_Q16W16V16U16, DXGI_FORMAT_R16G16B16A16_SNORM))
+        D3DFMT_R16F => .Some((D3DFMT_R16F, DXGI_FORMAT_R16_FLOAT))
+        D3DFMT_G16R16F => .Some((D3DFMT_G16R16F, DXGI_FORMAT_R16G16_FLOAT))
+        D3DFMT_A16B16G16R16F => .Some((D3DFMT_A16B16G16R16F, DXGI_FORMAT_R16G16B16A16_FLOAT))
+        D3DFMT_R32F => .Some((D3DFMT_R32F, DXGI_FORMAT_R32_FLOAT))
+        D3DFMT_G32R32F => .Some((D3DFMT_G32R32F, DXGI_FORMAT_R32G32_FLOAT))
+        D3DFMT_A32B32G32R32F => .Some((D3DFMT_A32B32G32R32F, DXGI_FORMAT_R32G32B32A32_FLOAT))
+        _ => .None
+    }
+}
+
+priv fn decode_dds_uncompressed(
+    pf_flags: u32,
+    bpp: u32,
+    r: u32,
+    g: u32,
+    b: u32,
+    a: u32,
+) -> Option<(u32, u32)> {
+    if (pf_flags & DDPF_RGB) != 0u32 {
+        if bpp == 32u32 {
+            if r == 0x00FF_0000u32 && g == 0x0000_FF00u32 && b == 0x0000_00FFu32 && a == 0xFF00_0000u32 {
+                return .Some((D3DFMT_A8R8G8B8, DXGI_FORMAT_B8G8R8A8_UNORM))
+            }
+            if r == 0x00FF_0000u32 && g == 0x0000_FF00u32 && b == 0x0000_00FFu32 && a == 0u32 {
+                return .Some((D3DFMT_X8R8G8B8, DXGI_FORMAT_B8G8R8X8_UNORM))
+            }
+            if r == 0x0000_00FFu32 && g == 0x0000_FF00u32 && b == 0x00FF_0000u32 && a == 0xFF00_0000u32 {
+                return .Some((D3DFMT_A8B8G8R8, DXGI_FORMAT_R8G8B8A8_UNORM))
+            }
+            if r == 0x0000_00FFu32 && g == 0x0000_FF00u32 && b == 0x00FF_0000u32 && a == 0u32 {
+                return .Some((D3DFMT_X8B8G8R8, DXGI_FORMAT_R8G8B8A8_UNORM))
+            }
+            if r == 0x0000_03FFu32 && g == 0x000F_FC00u32 && b == 0x3FF0_0000u32 && a == 0xC000_0000u32 {
+                return .Some((D3DFMT_A2B10G10R10, DXGI_FORMAT_R10G10B10A2_UNORM))
+            }
+            if r == 0x0000_FFFFu32 && g == 0xFFFF_0000u32 && b == 0u32 && a == 0u32 {
+                return .Some((D3DFMT_G16R16, DXGI_FORMAT_R16G16_UNORM))
+            }
+        } else if bpp == 24u32 {
+            if r == 0x00FF_0000u32 && g == 0x0000_FF00u32 && b == 0x0000_00FFu32 {
+                return .Some((D3DFMT_R8G8B8, DXGI_FORMAT_B8G8R8X8_UNORM))
+            }
+        } else if bpp == 16u32 {
+            if r == 0xF800u32 && g == 0x07E0u32 && b == 0x001Fu32 && a == 0u32 {
+                return .Some((D3DFMT_R5G6B5, DXGI_FORMAT_B5G6R5_UNORM))
+            }
+            if r == 0x7C00u32 && g == 0x03E0u32 && b == 0x001Fu32 && a == 0x8000u32 {
+                return .Some((D3DFMT_A1R5G5B5, DXGI_FORMAT_B5G5R5A1_UNORM))
+            }
+            if r == 0x7C00u32 && g == 0x03E0u32 && b == 0x001Fu32 && a == 0u32 {
+                return .Some((D3DFMT_X1R5G5B5, DXGI_FORMAT_B5G5R5A1_UNORM))
+            }
+            if r == 0x0F00u32 && g == 0x00F0u32 && b == 0x000Fu32 && a == 0xF000u32 {
+                return .Some((D3DFMT_A4R4G4B4, DXGI_FORMAT_B4G4R4A4_UNORM))
+            }
+        }
+        return .None
+    }
+    if (pf_flags & DDPF_LUMINANCE) != 0u32 {
+        if bpp == 8u32 && r == 0xFFu32 && a == 0u32 {
+            return .Some((D3DFMT_L8, DXGI_FORMAT_R8_UNORM))
+        }
+        if bpp == 16u32 && r == 0xFFFFu32 && a == 0u32 {
+            return .Some((D3DFMT_L16, DXGI_FORMAT_R16_UNORM))
+        }
+        if bpp == 16u32 && r == 0x00FFu32 && a == 0xFF00u32 {
+            return .Some((D3DFMT_A8L8, DXGI_FORMAT_R8G8_UNORM))
+        }
+        return .None
+    }
+    if (pf_flags & DDPF_ALPHA) != 0u32 && bpp == 8u32 && a == 0xFFu32 {
+        return .Some((D3DFMT_A8, DXGI_FORMAT_A8_UNORM))
+    }
+    if (pf_flags & DDPF_BUMPDUDV) != 0u32 {
+        if bpp == 16u32 && r == 0x00FFu32 && g == 0xFF00u32 {
+            return .Some((D3DFMT_V8U8, DXGI_FORMAT_R8G8_SNORM))
+        }
+        if bpp == 32u32 && r == 0x0000_00FFu32 && g == 0x0000_FF00u32 && b == 0x00FF_0000u32 && a == 0xFF00_0000u32 {
+            return .Some((D3DFMT_Q8W8V8U8, DXGI_FORMAT_R8G8B8A8_SNORM))
+        }
+        if bpp == 32u32 && r == 0x0000_FFFFu32 && g == 0xFFFF_0000u32 {
+            return .Some((D3DFMT_V16U16, DXGI_FORMAT_R16G16_SNORM))
+        }
+    }
+    .None
+}
+
+priv fn parse_dds(bytes: [u8]) -> ParsedImageInfo fails { ImageParseError } {
+    if bytes.len() < DDS_MIN_BYTES { fail .TooShort }
+    let hdr_size = std.bytes.load_u32_le(bytes, 4)
+    let pf_size = std.bytes.load_u32_le(bytes, 76)
+    if hdr_size != DDS_HEADER_SIZE || pf_size != DDS_PIXELFORMAT_SIZE {
+        fail .InvalidHeader
+    }
+    let height = std.bytes.load_u32_le(bytes, 12)
+    let width = std.bytes.load_u32_le(bytes, 16)
+    if width == 0u32 { fail .InvalidHeader }
+    let raw_depth = std.bytes.load_u32_le(bytes, 24)
+    let raw_mips = std.bytes.load_u32_le(bytes, 28)
+    let mips = if raw_mips == 0u32 { 1u32 } else { raw_mips }
+
+    let pf_flags = std.bytes.load_u32_le(bytes, 80)
+    let fourcc = std.bytes.load_u32_le(bytes, 84)
+    let bpp = std.bytes.load_u32_le(bytes, 88)
+    let r_mask = std.bytes.load_u32_le(bytes, 92)
+    let g_mask = std.bytes.load_u32_le(bytes, 96)
+    let b_mask = std.bytes.load_u32_le(bytes, 100)
+    let a_mask = std.bytes.load_u32_le(bytes, 104)
+    let caps2 = std.bytes.load_u32_le(bytes, 112)
+
+    if (pf_flags & DDPF_FOURCC) != 0u32 && fourcc == FOURCC_DX10 {
+        if bytes.len() < DDS_DX10_MIN_BYTES { fail .TooShort }
+        let dxgi = std.bytes.load_u32_le(bytes, 128)
+        let dim = std.bytes.load_u32_le(bytes, 132)
+        let misc = std.bytes.load_u32_le(bytes, 136)
+        let raw_arr = std.bytes.load_u32_le(bytes, 140)
+        if dxgi == DXGI_FORMAT_UNKNOWN || raw_arr == 0u32 {
+            fail .InvalidHeader
+        }
+        let is_cube = dim == D3D_RESOURCE_DIMENSION_TEXTURE2D && (misc & DDS_RESOURCE_MISC_TEXTURECUBE) != 0u32
+        let (h, d, arr, rtype, out_misc) = match dim {
+            D3D_RESOURCE_DIMENSION_TEXTURE1D => {
+                (1u32, 1u32, raw_arr, D3DRTYPE_TEXTURE, 0u32)
+            }
+            D3D_RESOURCE_DIMENSION_TEXTURE2D => {
+                if height == 0u32 { fail .InvalidHeader }
+                if is_cube {
+                    let slices = try {
+                        port_bytes.checked_mul_u32(raw_arr, 6u32)?
+                    } catch {
+                        _ => fail .InvalidHeader
+                    }
+                    (height, 1u32, slices, D3DRTYPE_CUBETEXTURE, DDS_RESOURCE_MISC_TEXTURECUBE)
+                } else {
+                    (height, 1u32, raw_arr, D3DRTYPE_TEXTURE, 0u32)
+                }
+            }
+            D3D_RESOURCE_DIMENSION_TEXTURE3D => {
+                if height == 0u32 || raw_arr != 1u32 { fail .InvalidHeader }
+                let dep = if raw_depth == 0u32 { 1u32 } else { raw_depth }
+                (height, dep, 1u32, D3DRTYPE_VOLUMETEXTURE, 0u32)
+            }
+            _ => fail .InvalidHeader
+        }
+        return ParsedImageInfo {
+            width
+            height: h
+            depth: d
+            array_size: arr
+            mip_levels: mips
+            misc_flags: out_misc
+            d3d9_format: dxgi_to_d3d9(dxgi)
+            dxgi_format: dxgi
+            resource_type: rtype
+            resource_dimension: dim
+            file_format: D3DXIFF_DDS
+        }
+    }
+
+    if height == 0u32 { fail .InvalidHeader }
+    let (d3d9_fmt, dxgi_fmt) = if (pf_flags & DDPF_FOURCC) != 0u32 {
+        match decode_dds_fourcc(fourcc) {
+            .Some(pair) => pair
+            .None => fail .UnsupportedPixelFormat
+        }
+    } else {
+        match decode_dds_uncompressed(pf_flags, bpp, r_mask, g_mask, b_mask, a_mask) {
+            .Some(pair) => pair
+            .None => fail .UnsupportedPixelFormat
+        }
+    }
+
+    let is_cube = (caps2 & DDSCAPS2_CUBEMAP) != 0u32
+    let is_vol = (caps2 & DDSCAPS2_VOLUME) != 0u32
+    let (depth, array_size, misc_flags, rtype, rdim) = if is_vol {
+        let d = if raw_depth == 0u32 { 1u32 } else { raw_depth }
+        (d, 1u32, 0u32, D3DRTYPE_VOLUMETEXTURE, D3D_RESOURCE_DIMENSION_TEXTURE3D)
+    } else if is_cube {
+        let face_bits = caps2 & DDSCAPS2_CUBEMAP_ALLFACES
+        let faces = if face_bits == DDSCAPS2_CUBEMAP_ALLFACES {
+            6u32
+        } else {
+            let c = 0u32
+            for shift in 10u32..16u32 {
+                if ((face_bits >> shift) & 1u32) != 0u32 { c += 1u32 }
+            }
+            if c == 0u32 { 6u32 } else { c }
+        }
+        (1u32, faces, DDS_RESOURCE_MISC_TEXTURECUBE, D3DRTYPE_CUBETEXTURE, D3D_RESOURCE_DIMENSION_TEXTURE2D)
+    } else {
+        (1u32, 1u32, 0u32, D3DRTYPE_TEXTURE, D3D_RESOURCE_DIMENSION_TEXTURE2D)
+    }
+
+    ParsedImageInfo {
+        width
+        height
+        depth
+        array_size
+        mip_levels: mips
+        misc_flags
+        d3d9_format: d3d9_fmt
+        dxgi_format: dxgi_fmt
+        resource_type: rtype
+        resource_dimension: rdim
+        file_format: D3DXIFF_DDS
+    }
+}
+
+priv fn parse_png(bytes: [u8]) -> ParsedImageInfo fails { ImageParseError } {
+    // 8-byte PNG signature + 4-byte IHDR len (13) + "IHDR" + width (4) + height (4) + depth (1) + color_type (1) = 26.
+    if bytes.len() < 26u64 { fail .TooShort }
+    if bytes[4] != 0x0Du8 || bytes[5] != 0x0Au8 || bytes[6] != 0x1Au8 || bytes[7] != 0x0Au8 {
+        fail .UnknownFormat
+    }
+    let ihdr_len = std.bytes.load_u32_be(bytes, 8)
+    let ihdr_tag = std.bytes.load_u32_be(bytes, 12)
+    if ihdr_len != 13u32 || ihdr_tag != 0x4948_4452u32 {
+        fail .InvalidHeader
+    }
+    let width = std.bytes.load_u32_be(bytes, 16)
+    let height = std.bytes.load_u32_be(bytes, 20)
+    if width == 0u32 || height == 0u32 || width > 0x7FFF_FFFFu32 || height > 0x7FFF_FFFFu32 {
+        fail .InvalidHeader
+    }
+    let bit_depth = bytes[24]
+    let color_type = bytes[25]
+    let (d3d9_fmt, dxgi_fmt) = match color_type {
+        0u8 => {
+            if bit_depth != 1u8 && bit_depth != 2u8 && bit_depth != 4u8 && bit_depth != 8u8 && bit_depth != 16u8 {
+                fail .InvalidHeader
+            }
+            if bit_depth == 16u8 {
+                (D3DFMT_L16, DXGI_FORMAT_R16_UNORM)
+            } else {
+                (D3DFMT_L8, DXGI_FORMAT_R8_UNORM)
+            }
+        }
+        2u8 => {
+            if bit_depth != 8u8 && bit_depth != 16u8 { fail .InvalidHeader }
+            if bit_depth == 16u8 {
+                (D3DFMT_A16B16G16R16, DXGI_FORMAT_R16G16B16A16_UNORM)
+            } else {
+                (D3DFMT_R8G8B8, DXGI_FORMAT_R8G8B8A8_UNORM)
+            }
+        }
+        3u8 => {
+            if bit_depth != 1u8 && bit_depth != 2u8 && bit_depth != 4u8 && bit_depth != 8u8 {
+                fail .InvalidHeader
+            }
+            (D3DFMT_A8R8G8B8, DXGI_FORMAT_R8G8B8A8_UNORM)
+        }
+        4u8 => {
+            if bit_depth != 8u8 && bit_depth != 16u8 { fail .InvalidHeader }
+            if bit_depth == 16u8 {
+                (D3DFMT_A16B16G16R16, DXGI_FORMAT_R16G16B16A16_UNORM)
+            } else {
+                (D3DFMT_A8L8, DXGI_FORMAT_R8G8B8A8_UNORM)
+            }
+        }
+        6u8 => {
+            if bit_depth != 8u8 && bit_depth != 16u8 { fail .InvalidHeader }
+            if bit_depth == 16u8 {
+                (D3DFMT_A16B16G16R16, DXGI_FORMAT_R16G16B16A16_UNORM)
+            } else {
+                (D3DFMT_A8R8G8B8, DXGI_FORMAT_R8G8B8A8_UNORM)
+            }
+        }
+        _ => fail .InvalidHeader
+    }
+    ParsedImageInfo {
+        width
+        height
+        depth: 1u32
+        array_size: 1u32
+        mip_levels: 1u32
+        misc_flags: 0u32
+        d3d9_format: d3d9_fmt
+        dxgi_format: dxgi_fmt
+        resource_type: D3DRTYPE_TEXTURE
+        resource_dimension: D3D_RESOURCE_DIMENSION_TEXTURE2D
+        file_format: D3DXIFF_PNG
+    }
+}
+
+priv fn parse_bmp(bytes: [u8]) -> ParsedImageInfo fails { ImageParseError } {
+    if bytes.len() < 26u64 { fail .TooShort }
+    let dib_size = std.bytes.load_u32_le(bytes, 14)
+    let (width, height, planes, bpp) = if dib_size == 12u32 {
+        let w = std.bytes.load_u16_le(bytes, 18).to_u32()
+        let h = std.bytes.load_u16_le(bytes, 20).to_u32()
+        let p = std.bytes.load_u16_le(bytes, 22)
+        let b = std.bytes.load_u16_le(bytes, 24)
+        (w, h, p, b)
+    } else if dib_size >= 40u32 {
+        if bytes.len() < 54u64 { fail .TooShort }
+        let w_i = std.bytes.load_i32_le(bytes, 18)
+        let h_i = std.bytes.load_i32_le(bytes, 22)
+        if w_i <= 0 || h_i == 0 || h_i == std.i32.MIN { fail .InvalidHeader }
+        let h = if h_i < 0 { (-h_i).cast_unsigned() } else { h_i.cast_unsigned() }
+        let p = std.bytes.load_u16_le(bytes, 26)
+        let b = std.bytes.load_u16_le(bytes, 28)
+        (w_i.cast_unsigned(), h, p, b)
+    } else {
+        fail .InvalidHeader
+    }
+    if width == 0u32 || height == 0u32 || planes != 1u16 { fail .InvalidHeader }
+    let (d3d9_fmt, dxgi_fmt) = match bpp {
+        32u16 => (D3DFMT_A8R8G8B8, DXGI_FORMAT_B8G8R8A8_UNORM)
+        24u16 => (D3DFMT_R8G8B8, DXGI_FORMAT_B8G8R8X8_UNORM)
+        16u16 => (D3DFMT_X1R5G5B5, DXGI_FORMAT_B5G5R5A1_UNORM)
+        8u16 | 4u16 | 1u16 => (D3DFMT_X8R8G8B8, DXGI_FORMAT_B8G8R8X8_UNORM)
+        _ => fail .UnsupportedPixelFormat
+    }
+    ParsedImageInfo {
+        width
+        height
+        depth: 1u32
+        array_size: 1u32
+        mip_levels: 1u32
+        misc_flags: 0u32
+        d3d9_format: d3d9_fmt
+        dxgi_format: dxgi_fmt
+        resource_type: D3DRTYPE_TEXTURE
+        resource_dimension: D3D_RESOURCE_DIMENSION_TEXTURE2D
+        file_format: D3DXIFF_BMP
+    }
+}
+
+priv fn parse_tga(bytes: [u8]) -> ParsedImageInfo fails { ImageParseError } {
+    if bytes.len() < 18u64 { fail .UnknownFormat }
+    let cmap_type = bytes[1]
+    let img_type = bytes[2]
+    let cmap_depth = bytes[7]
+    if cmap_type > 1u8 { fail .UnknownFormat }
+    let valid_type = img_type == 1u8 || img_type == 2u8 || img_type == 3u8
+        || img_type == 9u8 || img_type == 10u8 || img_type == 11u8
+    if !valid_type { fail .UnknownFormat }
+    let is_indexed = img_type == 1u8 || img_type == 9u8
+    let is_gray = img_type == 3u8 || img_type == 11u8
+    if is_indexed && cmap_type != 1u8 { fail .UnknownFormat }
+    if !is_indexed && cmap_type != 0u8 { fail .UnknownFormat }
+    if is_indexed && cmap_depth != 15u8 && cmap_depth != 16u8 && cmap_depth != 24u8 && cmap_depth != 32u8 {
+        fail .UnknownFormat
+    }
+    let width = std.bytes.load_u16_le(bytes, 12).to_u32()
+    let height = std.bytes.load_u16_le(bytes, 14).to_u32()
+    if width == 0u32 || height == 0u32 { fail .UnknownFormat }
+    let bpp = bytes[16]
+    let desc = bytes[17]
+    let alpha_bits = desc & 0x0Fu8
+    let (d3d9_fmt, dxgi_fmt) = if is_gray {
+        if bpp == 8u8 {
+            (D3DFMT_L8, DXGI_FORMAT_R8_UNORM)
+        } else if bpp == 16u8 {
+            (D3DFMT_A8L8, DXGI_FORMAT_R8G8_UNORM)
+        } else {
+            fail .UnknownFormat
+        }
+    } else if is_indexed {
+        if bpp != 8u8 { fail .UnknownFormat }
+        if cmap_depth == 32u8 {
+            (D3DFMT_A8R8G8B8, DXGI_FORMAT_B8G8R8A8_UNORM)
+        } else {
+            (D3DFMT_R8G8B8, DXGI_FORMAT_B8G8R8X8_UNORM)
+        }
+    } else {
+        match bpp {
+            32u8 => (D3DFMT_A8R8G8B8, DXGI_FORMAT_B8G8R8A8_UNORM)
+            24u8 => (D3DFMT_R8G8B8, DXGI_FORMAT_B8G8R8X8_UNORM)
+            16u8 => if alpha_bits > 0u8 {
+                (D3DFMT_A1R5G5B5, DXGI_FORMAT_B5G5R5A1_UNORM)
+            } else {
+                (D3DFMT_X1R5G5B5, DXGI_FORMAT_B5G5R5A1_UNORM)
+            }
+            15u8 => (D3DFMT_X1R5G5B5, DXGI_FORMAT_B5G5R5A1_UNORM)
+            _ => fail .UnknownFormat
+        }
+    }
+    ParsedImageInfo {
+        width
+        height
+        depth: 1u32
+        array_size: 1u32
+        mip_levels: 1u32
+        misc_flags: 0u32
+        d3d9_format: d3d9_fmt
+        dxgi_format: dxgi_fmt
+        resource_type: D3DRTYPE_TEXTURE
+        resource_dimension: D3D_RESOURCE_DIMENSION_TEXTURE2D
+        file_format: D3DXIFF_TGA
+    }
+}
+
+/// Inspect a DDS, PNG, BMP, or TGA header from `bytes`.
+pub fn parse_image_info(bytes: [u8]) -> ParsedImageInfo fails { ImageParseError } {
+    let n = bytes.len()
+    if n >= 4u64 && std.bytes.load_u32_le(bytes, 0) == DDS_MAGIC {
+        return parse_dds(bytes)?
+    }
+    if n >= 4u64 && bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' {
+        return parse_png(bytes)?
+    }
+    if n >= 2u64 && bytes[0] == 'B' && bytes[1] == 'M' {
+        return parse_bmp(bytes)?
+    }
+    parse_tga(bytes)?
+}
+
+priv fn write_d3dx9_image_info(dst_va: u64, info: ParsedImageInfo) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(dst_va, D3DXIMAGE_INFO_SIZE) { return false }
+    let raw: [u8; 28] = [0u8; 28]
+    std.bytes.store_u32_le_slice(mut raw, 0, info.width)
+    std.bytes.store_u32_le_slice(mut raw, 4, info.height)
+    std.bytes.store_u32_le_slice(mut raw, 8, info.depth)
+    std.bytes.store_u32_le_slice(mut raw, 12, info.mip_levels)
+    std.bytes.store_u32_le_slice(mut raw, 16, info.d3d9_format)
+    std.bytes.store_u32_le_slice(mut raw, 20, info.resource_type)
+    std.bytes.store_u32_le_slice(mut raw, 24, info.file_format)
+    port_guest_mem.GuestMemSys.write_from(dst_va, raw, D3DXIMAGE_INFO_SIZE)
+    true
+}
+
+priv fn write_d3dx10_image_info(dst_va: u64, info: ParsedImageInfo) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(dst_va, D3DX10_IMAGE_INFO_SIZE) { return false }
+    let raw: [u8; 36] = [0u8; 36]
+    std.bytes.store_u32_le_slice(mut raw, 0, info.width)
+    std.bytes.store_u32_le_slice(mut raw, 4, info.height)
+    std.bytes.store_u32_le_slice(mut raw, 8, info.depth)
+    std.bytes.store_u32_le_slice(mut raw, 12, info.array_size)
+    std.bytes.store_u32_le_slice(mut raw, 16, info.mip_levels)
+    std.bytes.store_u32_le_slice(mut raw, 20, info.misc_flags)
+    std.bytes.store_u32_le_slice(mut raw, 24, info.dxgi_format)
+    std.bytes.store_u32_le_slice(mut raw, 28, info.resource_dimension)
+    std.bytes.store_u32_le_slice(mut raw, 32, info.file_format)
+    port_guest_mem.GuestMemSys.write_from(dst_va, raw, D3DX10_IMAGE_INFO_SIZE)
+    true
+}
+
+priv fn write_opt_hr(p_hr_va: u64, hr: i32) needs { port_guest_mem.GuestMemSys } {
+    if p_hr_va != 0 && is_valid_guest_span(p_hr_va, 4) {
+        port_guest_mem.GuestMemSys.wr_u32(p_hr_va, hr.cast_unsigned())
+    }
+}
+
+/// `D3DXGetImageInfoFromFileInMemory(pSrcData, SrcDataSize, pSrcInfo)`.
+pub fn d3dx_get_image_info_from_memory(
+    data_va: u64,
+    data_size: u32,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if data_va == 0 || data_size == 0u32 || info_va == 0 {
+        return D3DERR_INVALIDCALL
+    }
+    let sz = data_size.to_u64()
+    if !is_valid_guest_span(data_va, sz) { return D3DERR_INVALIDCALL }
+    let peek = std.num.min(sz, MAX_IN_MEMORY_HEADER_PEEK)
+    let .Some(buf) = guest_read_vec(data_va, peek, MAX_IN_MEMORY_HEADER_PEEK) else {
+        return D3DERR_INVALIDCALL
+    }
+    let .Ok(info) = try parse_image_info(buf.view_of()) else {
+        return D3DXERR_INVALIDDATA
+    }
+    if !write_d3dx9_image_info(info_va, info) { return D3DERR_INVALIDCALL }
+    S_OK
+}
+
+/// `D3DX10GetImageInfoFromMemory` / `D3DX11GetImageInfoFromMemory`.
+pub fn d3dx10_get_image_info_from_memory(
+    data_va: u64,
+    data_size: u64,
+    _pump_va: u64,
+    info_va: u64,
+    p_hr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if data_va == 0 || data_size == 0u64 || info_va == 0 {
+        write_opt_hr(p_hr_va, E_INVALIDARG)
+        return E_INVALIDARG
+    }
+    if !is_valid_guest_span(data_va, data_size) {
+        write_opt_hr(p_hr_va, E_INVALIDARG)
+        return E_INVALIDARG
+    }
+    let peek = std.num.min(data_size, MAX_IN_MEMORY_HEADER_PEEK)
+    let .Some(buf) = guest_read_vec(data_va, peek, MAX_IN_MEMORY_HEADER_PEEK) else {
+        write_opt_hr(p_hr_va, E_INVALIDARG)
+        return E_INVALIDARG
+    }
+    let .Ok(info) = try parse_image_info(buf.view_of()) else {
+        write_opt_hr(p_hr_va, E_FAIL)
+        return E_FAIL
+    }
+    // D3DX10/11 omit TGA from `D3DX10_IMAGE_FILE_FORMAT` / `D3DX11_IMAGE_FILE_FORMAT`.
+    if info.file_format == D3DXIFF_TGA {
+        write_opt_hr(p_hr_va, E_FAIL)
+        return E_FAIL
+    }
+    if !write_d3dx10_image_info(info_va, info) {
+        write_opt_hr(p_hr_va, E_INVALIDARG)
+        return E_INVALIDARG
+    }
+    write_opt_hr(p_hr_va, S_OK)
+    S_OK
+}
+
+/// Strictly read an image file via `state`'s attached `Vfs` using
+/// `resolve_case_insensitive`, regular-file `lstat`, and
+/// `std.sys.Fs.read_regular_bounded_nofollow`. Never reads raw host paths.
+priv fn read_vfs_image_bytes(
+    state: D3dxState,
+    win_path: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if state.destroyed { return .None }
+    let .Some(vfs) = state_vfs_ref(state) else { return .None }
+    let .Ok(host_path) = try vfs.resolve_case_insensitive(win_path) else { return .None }
+    let .Ok(st) = try std.sys.Fs.lstat(host_path) else { return .None }
+    if !(st.kind is .File) { return .None }
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_IMAGE_FILE_HEADER_BYTES) else {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move raw))
+}
+
+priv fn read_guest_path(path_va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        (try win32_rt_base.read_wstr_u16(path_va, MAX_PATH_UNITS)).ok()
+    } else {
+        (try win32_rt_base.read_cstr_u8(path_va, MAX_PATH_UNITS)).ok()
+    }
+}
+
+/// `D3DXGetImageInfoFromFileA` / `W` (fail-closed `D3DXERR_INVALIDDATA` when VFS is unset).
+pub fn d3dx_get_image_info_from_file(
+    state: D3dxState,
+    path_va: u64,
+    info_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if path_va == 0 || info_va == 0 { return D3DERR_INVALIDCALL }
+    if !state.has_vfs() { return D3DXERR_INVALIDDATA }
+    let .Some(win_path) = read_guest_path(path_va, wide) else { return D3DXERR_INVALIDDATA }
+    let .Some(bytes) = read_vfs_image_bytes(state, win_path) else { return D3DXERR_INVALIDDATA }
+    let .Ok(info) = try parse_image_info(bytes.view_of()) else { return D3DXERR_INVALIDDATA }
+    if !write_d3dx9_image_info(info_va, info) { return D3DERR_INVALIDCALL }
+    S_OK
+}
+
+/// `D3DX10GetImageInfoFromFileA/W` & `D3DX11GetImageInfoFromFileA/W` (fail-closed `E_FAIL` when VFS is unset).
+pub fn d3dx10_get_image_info_from_file(
+    state: D3dxState,
+    path_va: u64,
+    _pump_va: u64,
+    info_va: u64,
+    p_hr_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if path_va == 0 || info_va == 0 {
+        write_opt_hr(p_hr_va, E_INVALIDARG)
+        return E_INVALIDARG
+    }
+    if !state.has_vfs() {
+        write_opt_hr(p_hr_va, E_FAIL)
+        return E_FAIL
+    }
+    let .Some(win_path) = read_guest_path(path_va, wide) else {
+        write_opt_hr(p_hr_va, E_FAIL)
+        return E_FAIL
+    }
+    let .Some(bytes) = read_vfs_image_bytes(state, win_path) else {
+        write_opt_hr(p_hr_va, E_FAIL)
+        return E_FAIL
+    }
+    let .Ok(info) = try parse_image_info(bytes.view_of()) else {
+        write_opt_hr(p_hr_va, E_FAIL)
+        return E_FAIL
+    }
+    if info.file_format == D3DXIFF_TGA {
+        write_opt_hr(p_hr_va, E_FAIL)
+        return E_FAIL
+    }
+    if !write_d3dx10_image_info(info_va, info) {
+        write_opt_hr(p_hr_va, E_INVALIDARG)
+        return E_INVALIDARG
+    }
+    write_opt_hr(p_hr_va, S_OK)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// FVF & vertex declaration sizing (`d3dx9mesh.h` / `d3d9types.h`)
+// ---------------------------------------------------------------------------
+
+pub const D3DFVF_POSITION_MASK: u32 = 0x400E
+pub const D3DFVF_XYZ: u32 = 0x0002
+pub const D3DFVF_XYZRHW: u32 = 0x0004
+pub const D3DFVF_XYZB1: u32 = 0x0006
+pub const D3DFVF_XYZB2: u32 = 0x0008
+pub const D3DFVF_XYZB3: u32 = 0x000A
+pub const D3DFVF_XYZB4: u32 = 0x000C
+pub const D3DFVF_XYZB5: u32 = 0x000E
+pub const D3DFVF_XYZW: u32 = 0x4002
+pub const D3DFVF_NORMAL: u32 = 0x0010
+pub const D3DFVF_PSIZE: u32 = 0x0020
+pub const D3DFVF_DIFFUSE: u32 = 0x0040
+pub const D3DFVF_SPECULAR: u32 = 0x0080
+pub const D3DFVF_TEXCOUNT_MASK: u32 = 0x0F00
+pub const D3DFVF_TEXCOUNT_SHIFT: u32 = 8
+pub const MAX_D3DDECLLENGTH: u64 = 64
+
+/// `D3DXGetFVFVertexSize(FVF) -> UINT`.
+pub fn d3dx_get_fvf_vertex_size(fvf: u32) -> u32 {
+    if (fvf & 0x2001u32) != 0u32 { return 0u32 }
+    let size = match fvf & D3DFVF_POSITION_MASK {
+        0u32 => 0u32
+        D3DFVF_XYZ => 12u32
+        D3DFVF_XYZRHW | D3DFVF_XYZB1 | D3DFVF_XYZW => 16u32
+        D3DFVF_XYZB2 => 20u32
+        D3DFVF_XYZB3 => 24u32
+        D3DFVF_XYZB4 => 28u32
+        D3DFVF_XYZB5 => 32u32
+        _ => return 0u32
+    }
+    if (fvf & D3DFVF_NORMAL) != 0u32 { size += 12u32 }
+    if (fvf & D3DFVF_PSIZE) != 0u32 { size += 4u32 }
+    if (fvf & D3DFVF_DIFFUSE) != 0u32 { size += 4u32 }
+    if (fvf & D3DFVF_SPECULAR) != 0u32 { size += 4u32 }
+    let tex_count = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT
+    if tex_count > 8u32 { return 0u32 }
+    for i in 0u32..tex_count {
+        let fmt = (fvf >> (16u32 + i * 2u32)) & 0x3u32
+        size += match fmt {
+            0u32 => 8u32
+            1u32 => 12u32
+            2u32 => 16u32
+            _ => 4u32
+        }
+    }
+    size
+}
+
+priv fn decl_type_size(ty: u8) -> u32 {
+    match ty {
+        0u8 | 4u8 | 5u8 | 6u8 | 8u8 | 9u8 | 11u8 | 13u8 | 14u8 | 15u8 => 4u32
+        1u8 | 7u8 | 10u8 | 12u8 | 16u8 => 8u32
+        2u8 => 12u32
+        3u8 => 16u32
+        _ => 0u32
+    }
+}
+
+/// `D3DXGetDeclLength(pDecl) -> UINT` (excludes `D3DDECL_END()`).
+pub fn d3dx_get_decl_length(decl_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if decl_va == 0 { return 0u32 }
+    for i in 0u64..=MAX_D3DDECLLENGTH {
+        let .Some(va) = checked_add64(decl_va, i * 8) else { return 0u32 }
+        let .Some(stream) = guest_rd_u16(va) else { return 0u32 }
+        if stream == 0x00FFu16 {
+            return i.to_u32()
+        }
+    }
+    0u32
+}
+
+/// `D3DXGetDeclVertexSize(pDecl, Stream) -> UINT`.
+pub fn d3dx_get_decl_vertex_size(decl_va: u64, target_stream: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if decl_va == 0 { return 0u32 }
+    let max_end = 0u32
+    for i in 0u64..=MAX_D3DDECLLENGTH {
+        let .Some(va) = checked_add64(decl_va, i * 8) else { return 0u32 }
+        if !is_valid_guest_span(va, 8) { return 0u32 }
+        let stream = port_guest_mem.GuestMemSys.rd_u16(va)
+        if stream == 0x00FFu16 {
+            return max_end
+        }
+        if stream.to_u32() == target_stream {
+            let off = port_guest_mem.GuestMemSys.rd_u16(va + 2).to_u32()
+            let ty = port_guest_mem.GuestMemSys.rd_u8(va + 4)
+            let sz = decl_type_size(ty)
+            if sz > 0u32 {
+                let end = off + sz
+                if end > max_end { max_end = end }
+            }
+        }
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Version checks, device-object helpers, buffer creation, and thread pumps
+// ---------------------------------------------------------------------------
+
+/// `D3DXCheckVersion(D3DSdkVersion, D3DXSdkVersion) -> BOOL`.
+pub fn d3dx_check_version(d3d_sdk: u32, d3dx_sdk: u32) -> bool {
+    (d3d_sdk & 0x7FFF_FFFFu32) == D3D_SDK_VERSION && d3dx_sdk == D3DX_SDK_VERSION
+}
+
+/// `D3DX10CheckVersion(D3DSdkVersion, D3DX10SdkVersion) -> HRESULT`.
+pub fn d3dx10_check_version(d3d_sdk: u32, d3dx_sdk: u32) -> i32 {
+    if d3d_sdk == D3D10_SDK_VERSION && d3dx_sdk == D3DX10_SDK_VERSION { S_OK } else { E_FAIL }
+}
+
+/// `D3DX11CheckVersion(D3DSdkVersion, D3DX11SdkVersion) -> HRESULT`.
+pub fn d3dx11_check_version(d3d_sdk: u32, d3dx_sdk: u32) -> i32 {
+    if d3d_sdk == D3D11_SDK_VERSION && d3dx_sdk == D3DX11_SDK_VERSION { S_OK } else { E_FAIL }
+}
+
+/// `D3DX10UnsetAllDeviceObjects(pDevice) -> HRESULT` (no device state held here).
+pub fn d3dx10_unset_all_device_objects(device_va: u64) -> i32 {
+    if device_va == 0 { E_INVALIDARG } else { S_OK }
+}
+
+/// `D3DX11UnsetAllDeviceObjects` compatibility helper (not exported by `d3dx11_43.dll` in the SDK/TSV).
+pub fn d3dx11_unset_all_device_objects(device_ctx_va: u64) -> i32 {
+    if device_ctx_va == 0 { E_INVALIDARG } else { S_OK }
+}
+
+/// `D3DXCreateBuffer(NumBytes, ppBuffer) -> HRESULT`.
+pub fn d3dx_create_buffer(
+    mut state: D3dxState,
+    num_bytes: u32,
+    pp_buffer_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_buffer_va) { return D3DERR_INVALIDCALL }
+    match create_buffer_object(mut state, num_bytes.to_u64()) {
+        .Ok(va) => {
+            let _ = guest_wr_u64(pp_buffer_va, va)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `D3DX10CreateBlob(NumBytes, ppBuffer) -> HRESULT`.
+pub fn d3dx10_create_blob(
+    mut state: D3dxState,
+    num_bytes: u64,
+    pp_buffer_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_buffer_va) { return E_INVALIDARG }
+    match create_buffer_object(mut state, num_bytes) {
+        .Ok(va) => {
+            let _ = guest_wr_u64(pp_buffer_va, va)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `D3DX10CreateThreadPump` / `D3DX11CreateThreadPump` — honest `E_NOTIMPL`.
+pub fn d3dx_create_thread_pump(pp_pump_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_opt_out_ptr(pp_pump_va)
+    E_NOTIMPL
+}
