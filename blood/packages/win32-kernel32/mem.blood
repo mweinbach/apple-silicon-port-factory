@@ -6,8 +6,167 @@
 namespace win32_kernel32
 
 priv const FIXED_ALLOC_VALID_FLAGS: u32 = LMEM_ZEROINIT
+/// Cap per-region `MEM_WRITE_WATCH` committed snapshot pages (16,384 * 4 KiB = 64 MiB).
+priv const MAX_WRITE_WATCH_SNAP_PAGES: u64 = 16_384
+
+priv fn empty_write_watch() -> WriteWatchRegion {
+    WriteWatchRegion { base: 0, size: 0, snapshots: Map.new(), dirty: Set.new() }
+}
+
+priv fn ww_round_range(addr: u64, size: u64) -> Option<(u64, u64)> {
+    if addr == 0 || size == 0 { return .None }
+    let start = align_down64(addr, win32_ntdll.GUEST_PAGE_SIZE)
+    let .Some(raw_end) = checked_add64(addr, size) else { return .None }
+    let .Some(end) = align_up64(raw_end, win32_ntdll.GUEST_PAGE_SIZE) else { return .None }
+    if end <= start { return .None }
+    .Some((start, end))
+}
+
+priv fn ww_ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    a0 < b1 && b0 < a1
+}
+
+priv fn evict_overlapping_write_watches(mut state: Kernel32State, start: u64, size: u64) {
+    let .Some(end) = checked_add64(start, size) else { return }
+    let i: u64 = 0
+    while i < state.write_watches.len() {
+        let r_base = state.write_watches[i].base
+        let r_end = std.u64.saturating_add(r_base, state.write_watches[i].size)
+        if ww_ranges_overlap(start, end, r_base, r_end) {
+            if (try state.write_watches.swap_remove(i)) is .Err(_) {
+                break
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn find_write_watch_covering(state: Kernel32State, start: u64, end: u64) -> Option<u64> {
+    for i in 0..state.write_watches.len() {
+        let r_base = state.write_watches[i].base
+        let r_size = state.write_watches[i].size
+        let .Some(r_end) = checked_add64(r_base, r_size) else { continue }
+        if start >= r_base && end <= r_end {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ww_page_readable(nt: win32_ntdll.NtdllState, page_va: u64) -> bool {
+    match nt.vm.host_prot_at(page_va) {
+        .Some(hp) => (hp & port_guest_mem.PROT_READ) != 0
+        .None => false
+    }
+}
+
+priv fn ww_slices_differ(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return true }
+    let i: u64 = 0
+    while i < n {
+        if a[i] != b[i] { return true }
+        i += 1
+    }
+    false
+}
+
+/// Compare live committed page `page_idx` against its stored 4 KiB snapshot when
+/// readable, updating `region.dirty` and optionally returning whether it is dirty.
+/// Note: because `port-signals` does not yet expose a `PROT_READ` write-fault hook
+/// to `win32_kernel32`, same-value overwrites (e.g. writing `0` over `0`) cannot be
+/// distinguished from untouched pages without hardware write-fault interception.
+priv fn ww_refresh_page(
+    nt: win32_ntdll.NtdllState,
+    mut ww: WriteWatchRegion,
+    page_idx: u64,
+    mut scratch: [u8],
+    update_snap_on_dirty: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let page_va = ww.base + page_idx * win32_ntdll.GUEST_PAGE_SIZE
+    let was_dirty = ww.dirty.contains(page_idx)
+    if !ww.snapshots.contains(page_idx) || !ww_page_readable(nt, page_va) {
+        return was_dirty
+    }
+    if was_dirty && !update_snap_on_dirty {
+        return true
+    }
+    if !guest_read_bytes(page_va, mut scratch) {
+        return was_dirty
+    }
+    let changed = match ww.snapshots.get_view(page_idx) {
+        .Some(snap) => ww_slices_differ(snap.view_of(), scratch)
+        .None => false
+    }
+    if changed {
+        let _ = ww.dirty.insert(page_idx)
+        if update_snap_on_dirty {
+            let fresh = Vec.zeroed_u8(win32_ntdll.GUEST_PAGE_SIZE)
+            for i in 0..win32_ntdll.GUEST_PAGE_SIZE {
+                fresh[i] = scratch[i]
+            }
+            ww.snapshots.insert(page_idx, move fresh)
+        }
+        return true
+    }
+    was_dirty
+}
+
+/// Snapshot-flush readable pages of any tracked `MEM_WRITE_WATCH` region before
+/// `VirtualProtect` changes their protection (so transitioning to `PAGE_NOACCESS`
+/// preserves prior writes and keeps snapshots aligned for subsequent `ResetWriteWatch`).
+priv fn ww_flush_before_protect(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    addr: u64,
+    size: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.write_watches.is_empty() { return }
+    let .Some((start, end)) = ww_round_range(addr, size) else { return }
+    let .Some(idx) = find_write_watch_covering(state, start, end) else { return }
+    let ww = try {
+        state.write_watches.replace(idx, empty_write_watch())?
+    } catch {
+        NotFound => return
+    }
+    let first = (start - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+    let last = (end - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+    let scratch: [u8; 4096] = [0u8; 4096]
+    for p in first..last {
+        let _ = ww_refresh_page(nt, mut ww, p, mut scratch, true)
+    }
+    let _ = try { state.write_watches.replace(idx, move ww)? } catch { NotFound => empty_write_watch() }
+}
+
+/// Record a hardware write fault covering `[addr, addr + len)` inside a tracked
+/// `MEM_WRITE_WATCH` region. Returns `true` if the range falls inside a tracked region.
+/// Intended for future `port-signals` write-fault handler integration.
+pub fn record_write_watch_dirty(
+    mut state: Kernel32State,
+    addr: u64,
+    len: u64,
+) -> bool {
+    let .Some((start, end)) = ww_round_range(addr, len) else { return false }
+    let .Some(idx) = find_write_watch_covering(state, start, end) else { return false }
+    let ww = try {
+        state.write_watches.replace(idx, empty_write_watch())?
+    } catch {
+        NotFound => return false
+    }
+    let first = (start - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+    let last = (end - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+    for p in first..last {
+        let _ = ww.dirty.insert(p)
+    }
+    let _ = try { state.write_watches.replace(idx, move ww)? } catch { NotFound => empty_write_watch() }
+    true
+}
 
 /// `VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)`.
+/// Supports `MEM_WRITE_WATCH` (requires `MEM_RESERVE`; stripped before delegating to
+/// `win32_ntdll`, which currently omits `MEM_WRITE_WATCH` from its mask, and tracked
+/// in `Kernel32State.write_watches` via 4 KiB per-page snapshots + dirty bitmap).
 pub fn virtual_alloc(
     mut state: Kernel32State,
     mut nt: win32_ntdll.NtdllState,
@@ -16,6 +175,43 @@ pub fn virtual_alloc(
     fl_allocation_type: u32,
     fl_protect: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let want_ww = (fl_allocation_type & win32_ntdll.MEM_WRITE_WATCH) != 0
+    let want_reserve = (fl_allocation_type & win32_ntdll.MEM_RESERVE) != 0
+    let want_commit = (fl_allocation_type & win32_ntdll.MEM_COMMIT) != 0
+    if want_ww {
+        if !want_reserve {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return 0
+        }
+        if want_commit && dw_size > 0 {
+            let .Some(rounded) = align_up64(dw_size, win32_ntdll.GUEST_PAGE_SIZE) else {
+                set_last_error_raw(ERROR_INVALID_PARAMETER)
+                return 0
+            }
+            if (rounded / win32_ntdll.GUEST_PAGE_SIZE) > MAX_WRITE_WATCH_SNAP_PAGES {
+                set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+                return 0
+            }
+        }
+    } else if want_commit && !want_reserve && lp_address != 0 && dw_size > 0 && !state.write_watches.is_empty() {
+        if ww_round_range(lp_address, dw_size) is .Some((rs, re)) {
+            if find_write_watch_covering(state, rs, re) is .Some(widx) {
+                let r_base = state.write_watches[widx].base
+                let first = (rs - r_base) / win32_ntdll.GUEST_PAGE_SIZE
+                let last = (re - r_base) / win32_ntdll.GUEST_PAGE_SIZE
+                let add_pages: u64 = 0
+                for p in first..last {
+                    if !state.write_watches[widx].snapshots.contains(p) {
+                        add_pages += 1
+                    }
+                }
+                if state.write_watches[widx].snapshots.len() + add_pages > MAX_WRITE_WATCH_SNAP_PAGES {
+                    set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+                    return 0
+                }
+            }
+        }
+    }
     let .Some(scratch) = ensure_scratch(mut state, 16) else {
         set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
         return 0
@@ -24,20 +220,70 @@ pub fn virtual_alloc(
     let size_va = scratch + 8
     let _ = guest_write_u64(base_va, lp_address)
     let _ = guest_write_u64(size_va, dw_size)
+    let nt_alloc_type = fl_allocation_type & (std.u32.MAX ^ win32_ntdll.MEM_WRITE_WATCH)
     let st = win32_ntdll.nt_allocate_virtual_memory(
         mut nt,
         CURRENT_PROCESS_HANDLE,
         base_va,
         0,
         size_va,
-        fl_allocation_type,
+        nt_alloc_type,
         fl_protect,
     )
     if st < 0 {
         set_last_error_from_nt(st)
         return 0
     }
-    guest_read_u64(base_va) ?? 0
+    let alloc_base = guest_read_u64(base_va) ?? 0
+    let alloc_size = guest_read_u64(size_va) ?? 0
+    if alloc_base != 0 && alloc_size != 0 {
+        if want_ww {
+            evict_overlapping_write_watches(mut state, alloc_base, alloc_size)
+            let snaps: Map<u64, Vec<u8>> = Map.new()
+            if want_commit {
+                let pages = alloc_size / win32_ntdll.GUEST_PAGE_SIZE
+                if pages > MAX_WRITE_WATCH_SNAP_PAGES {
+                    let _ = guest_write_u64(base_va, alloc_base)
+                    let _ = guest_write_u64(size_va, 0)
+                    let _ = win32_ntdll.nt_free_virtual_memory(
+                        mut nt, CURRENT_PROCESS_HANDLE, base_va, size_va, win32_ntdll.MEM_RELEASE,
+                    )
+                    set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+                    return 0
+                }
+                for p in 0..pages {
+                    snaps.insert(p, Vec.zeroed_u8(win32_ntdll.GUEST_PAGE_SIZE))
+                }
+            }
+            state.write_watches.push(WriteWatchRegion {
+                base: alloc_base
+                size: alloc_size
+                snapshots: move snaps
+                dirty: Set.new()
+            })
+        } else if want_reserve || lp_address == 0 {
+            evict_overlapping_write_watches(mut state, alloc_base, alloc_size)
+        } else if want_commit && !state.write_watches.is_empty() {
+            if checked_add64(alloc_base, alloc_size) is .Some(alloc_end) {
+                if find_write_watch_covering(state, alloc_base, alloc_end) is .Some(widx) {
+                    let ww = try {
+                        state.write_watches.replace(widx, empty_write_watch())?
+                    } catch {
+                        NotFound => return alloc_base
+                    }
+                    let first = (alloc_base - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+                    let last = (alloc_end - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+                    for p in first..last {
+                        if !ww.snapshots.contains(p) {
+                            ww.snapshots.insert(p, Vec.zeroed_u8(win32_ntdll.GUEST_PAGE_SIZE))
+                        }
+                    }
+                    let _ = try { state.write_watches.replace(widx, move ww)? } catch { NotFound => empty_write_watch() }
+                }
+            }
+        }
+    }
+    alloc_base
 }
 
 /// `VirtualFree(lpAddress, dwSize, dwFreeType)`. Returns `1` on success, `0` on failure.
@@ -71,6 +317,37 @@ pub fn virtual_free(
         set_last_error_from_nt(st)
         return 0
     }
+    if !state.write_watches.is_empty() {
+        let freed_base = guest_read_u64(base_va) ?? 0
+        let freed_size = guest_read_u64(size_va) ?? 0
+        if dw_free_type == win32_ntdll.MEM_RELEASE {
+            let i: u64 = 0
+            while i < state.write_watches.len() {
+                if state.write_watches[i].base == freed_base {
+                    let _ = try { state.write_watches.swap_remove(i)? } catch { NotFound => empty_write_watch() }
+                } else {
+                    i += 1
+                }
+            }
+        } else if dw_free_type == win32_ntdll.MEM_DECOMMIT && freed_size > 0 {
+            if checked_add64(freed_base, freed_size) is .Some(freed_end) {
+                if find_write_watch_covering(state, freed_base, freed_end) is .Some(widx) {
+                    let ww = try {
+                        state.write_watches.replace(widx, empty_write_watch())?
+                    } catch {
+                        NotFound => return 1
+                    }
+                    let first = (freed_base - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+                    let last = (freed_end - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+                    for p in first..last {
+                        let _ = ww.snapshots.remove(p)
+                        let _ = ww.dirty.remove(p)
+                    }
+                    let _ = try { state.write_watches.replace(widx, move ww)? } catch { NotFound => empty_write_watch() }
+                }
+            }
+        }
+    }
     1
 }
 
@@ -83,6 +360,7 @@ pub fn virtual_protect(
     fl_new_protect: u32,
     lpfl_old_protect: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
+    ww_flush_before_protect(mut state, nt, lp_address, dw_size)
     let .Some(scratch) = ensure_scratch(mut state, 16) else {
         set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
         return 0
@@ -104,6 +382,152 @@ pub fn virtual_protect(
         return 0
     }
     1
+}
+
+/// `GetWriteWatch(dwFlags, lpBaseAddress, dwRegionSize, lpAddresses, lpdwCount, lpdwGranularity)`.
+/// Returns `0` on success, or `WRITE_WATCH_FAILED` (`(UINT)-1`) on failure.
+/// When `WRITE_WATCH_FLAG_RESET` is set, only the pages returned in `lpAddresses` are reset.
+pub fn get_write_watch(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    dw_flags: u32,
+    lp_base: u64,
+    region_size: u64,
+    lp_addresses: u64,
+    count_va: u64,
+    granularity_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (dw_flags & (std.u32.MAX ^ WRITE_WATCH_FLAG_RESET)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return WRITE_WATCH_FAILED
+    }
+    if lp_addresses == 0 || count_va == 0 || granularity_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return WRITE_WATCH_FAILED
+    }
+    let .Some(raw_cap) = guest_read_u64(count_va) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return WRITE_WATCH_FAILED
+    }
+    if checked_add64(granularity_va, 4).is_none() {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return WRITE_WATCH_FAILED
+    }
+    let .Some((start, end)) = ww_round_range(lp_base, region_size) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return WRITE_WATCH_FAILED
+    }
+    let .Some(idx) = find_write_watch_covering(state, start, end) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return WRITE_WATCH_FAILED
+    }
+    // Verify the reservation is still live in `nt.vm` (guards against direct `NtFreeVirtualMemory`).
+    let r_base_check = state.write_watches[idx].base
+    if nt.vm.host_prot_at(r_base_check).is_none() {
+        let _ = try { state.write_watches.swap_remove(idx)? } catch { NotFound => empty_write_watch() }
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return WRITE_WATCH_FAILED
+    }
+    let range_pages = (end - start) / win32_ntdll.GUEST_PAGE_SIZE
+    let cap = std.num.min(raw_cap, range_pages)
+    let .Some(out_bytes) = (try std.u64.checked_mul(cap, 8)).ok() else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return WRITE_WATCH_FAILED
+    }
+    if checked_add64(lp_addresses, out_bytes).is_none() {
+        set_last_error_raw(ERROR_NOACCESS)
+        return WRITE_WATCH_FAILED
+    }
+    let ww = try {
+        state.write_watches.replace(idx, empty_write_watch())?
+    } catch {
+        NotFound => {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return WRITE_WATCH_FAILED
+        }
+    }
+    let first = (start - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+    let last = (end - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+    let do_reset = (dw_flags & WRITE_WATCH_FLAG_RESET) != 0
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let written: u64 = 0
+    for p in first..last {
+        if written >= cap {
+            break
+        }
+        let is_dirty = ww_refresh_page(nt, mut ww, p, mut scratch, false)
+        if is_dirty {
+            let page_va = ww.base + p * win32_ntdll.GUEST_PAGE_SIZE
+            let _ = guest_write_u64(lp_addresses + written * 8, page_va)
+            written += 1
+            if do_reset {
+                let _ = ww.dirty.remove(p)
+                if ww.snapshots.contains(p) && ww_page_readable(nt, page_va) {
+                    if guest_read_bytes(page_va, mut scratch) {
+                        let fresh = Vec.zeroed_u8(win32_ntdll.GUEST_PAGE_SIZE)
+                        for i in 0..win32_ntdll.GUEST_PAGE_SIZE {
+                            fresh[i] = scratch[i]
+                        }
+                        ww.snapshots.insert(p, move fresh)
+                    }
+                }
+            }
+        }
+    }
+    let _ = try { state.write_watches.replace(idx, move ww)? } catch { NotFound => empty_write_watch() }
+    let _ = guest_write_u64(count_va, written)
+    let _ = guest_write_u32(granularity_va, win32_ntdll.GUEST_PAGE_SIZE.to_u32())
+    0
+}
+
+/// `ResetWriteWatch(lpBaseAddress, dwRegionSize)`.
+/// Returns `0` on success, or `WRITE_WATCH_FAILED` (`(UINT)-1`) on failure.
+pub fn reset_write_watch(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    lp_base: u64,
+    region_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((start, end)) = ww_round_range(lp_base, region_size) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return WRITE_WATCH_FAILED
+    }
+    let .Some(idx) = find_write_watch_covering(state, start, end) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return WRITE_WATCH_FAILED
+    }
+    let r_base_check = state.write_watches[idx].base
+    if nt.vm.host_prot_at(r_base_check).is_none() {
+        let _ = try { state.write_watches.swap_remove(idx)? } catch { NotFound => empty_write_watch() }
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return WRITE_WATCH_FAILED
+    }
+    let ww = try {
+        state.write_watches.replace(idx, empty_write_watch())?
+    } catch {
+        NotFound => {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return WRITE_WATCH_FAILED
+        }
+    }
+    let first = (start - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+    let last = (end - ww.base) / win32_ntdll.GUEST_PAGE_SIZE
+    let scratch: [u8; 4096] = [0u8; 4096]
+    for p in first..last {
+        let _ = ww.dirty.remove(p)
+        if ww.snapshots.contains(p) {
+            let page_va = ww.base + p * win32_ntdll.GUEST_PAGE_SIZE
+            if ww_page_readable(nt, page_va) && guest_read_bytes(page_va, mut scratch) {
+                let fresh = Vec.zeroed_u8(win32_ntdll.GUEST_PAGE_SIZE)
+                for i in 0..win32_ntdll.GUEST_PAGE_SIZE {
+                    fresh[i] = scratch[i]
+                }
+                ww.snapshots.insert(p, move fresh)
+            }
+        }
+    }
+    let _ = try { state.write_watches.replace(idx, move ww)? } catch { NotFound => empty_write_watch() }
+    0
 }
 
 /// `VirtualQuery(lpAddress, lpBuffer, dwLength)`.

@@ -907,3 +907,30 @@ pub fn raise_exception(
     }
     .RaiseException(req)
 }
+
+/// `SetUnhandledExceptionFilter(lpTopLevelExceptionFilter)`.
+/// Stores `filter_va` on `Kernel32State` (`0` clears the filter) and returns the previous VA.
+pub fn set_unhandled_exception_filter(
+    mut state: Kernel32State,
+    filter_va: u64,
+) -> u64 {
+    let prev = state.unhandled_exception_filter
+    state.unhandled_exception_filter = filter_va
+    prev
+}
+
+/// `UnhandledExceptionFilter(ExceptionInfo)`.
+/// Invokes the registered top-level exception filter via `GuestCallbackRunner` when
+/// both the filter VA and `ExceptionInfo` pointer (16-byte Win64 `EXCEPTION_POINTERS`)
+/// are valid; otherwise returns `EXCEPTION_CONTINUE_SEARCH` (`0`).
+pub fn unhandled_exception_filter(
+    state: Kernel32State,
+    exc_info_va: u64,
+) -> i32 needs { GuestCallbackRunner } {
+    let filter = state.unhandled_exception_filter
+    if filter == 0 || exc_info_va == 0 || checked_add64(exc_info_va, 16).is_none() {
+        return EXCEPTION_CONTINUE_SEARCH
+    }
+    let ret = GuestCallbackRunner.run_callback(filter, exc_info_va, 0, 0)
+    (ret & 0xFFFF_FFFF).to_u32().cast_signed()
+}

@@ -1,0 +1,1030 @@
+/// Clean-room Windows Vista/Win8+ threadpool API (`CreateThreadpool*`,
+/// cleanup groups, timers, waits, work items, `TrySubmitThreadpoolCallback`,
+/// and `QueueUserWorkItem`).
+///
+/// All threadpool objects live in `Kernel32State.tp_objects` (a generational
+/// `win32_rt_base.HandleTable<TpObject>`) tagged with `TP_HANDLE_TAG` (`'Q' << 56`)
+/// so stale handles are rejected, variant mismatches are safe no-ops, and
+/// `CloseHandle` cannot alias or close threadpool handles.
+///
+/// Single-threaded M1 limits (honestly preserved):
+/// - `GuestCallbackRunner` is synchronous/single-threaded, so concurrent background
+///   overlapping execution is not faked; callbacks execute inline when
+///   `Kernel32Config.threadpool_inline_on_submit` is `true` (or on
+///   `TrySubmitThreadpoolCallback` without a cleanup group / `QueueUserWorkItem`),
+///   and otherwise drain deterministically on `WaitForThreadpool*Callbacks`,
+///   `CloseThreadpool*`, or `CloseThreadpoolCleanupGroupMembers(group, FALSE, ...)`.
+/// - `GuestCallbackRunner.run_callback` forwards 3 arguments (`r9` = `0` in `port-runner`),
+///   so `PTP_WAIT_CALLBACK(Instance, Context, Wait, WaitResult)` is only invoked for
+///   `WAIT_OBJECT_0` (`0`); `WAIT_TIMEOUT` / `WAIT_ABANDONED_0` are disarmed without
+///   falsely reporting `WAIT_OBJECT_0` until a 4-arg callback hook is added.
+namespace win32_kernel32
+
+priv const TP_HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+priv const TP_DEFAULT_MAX_THREADS: u32 = 500
+
+priv fn tag_tp_handle(raw: u64) -> u64 {
+    TP_HANDLE_TAG | (raw & TP_HANDLE_PAYLOAD_MASK)
+}
+
+priv fn untag_tp_handle(h: u64) -> Option<u64> {
+    if (h & TP_HANDLE_TAG_MASK) != TP_HANDLE_TAG {
+        return .None
+    }
+    let raw = h & TP_HANDLE_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(raw) {
+        return .None
+    }
+    .Some(raw)
+}
+
+priv fn tp_is_pool(state: Kernel32State, h: u64) -> bool {
+    let .Some(raw) = untag_tp_handle(h) else { return false }
+    state.tp_objects.get(raw) is .Some(.Pool(_))
+}
+
+priv fn tp_is_cleanup_group(state: Kernel32State, h: u64) -> bool {
+    let .Some(raw) = untag_tp_handle(h) else { return false }
+    state.tp_objects.get(raw) is .Some(.CleanupGroup(_))
+}
+
+priv fn tp_insert(mut state: Kernel32State, move obj: TpObject) -> Option<u64> {
+    match (try state.tp_objects.insert(.Other, move obj)) {
+        .Ok(raw) => .Some(tag_tp_handle(raw))
+        .Err(_) => .None
+    }
+}
+
+priv fn attach_to_cleanup_group(mut state: Kernel32State, group_h: u64, member_h: u64) {
+    if group_h == 0 { return }
+    let .Some(raw) = untag_tp_handle(group_h) else { return }
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .CleanupGroup(cg) {
+            let members: Vec<u64> = Vec.with_capacity(cg.members.len() + 1)
+            for m in cg.members {
+                members.push(m)
+            }
+            members.push(member_h)
+            let simples: Vec<TpSimpleEntry> = Vec.with_capacity(cg.simple_callbacks.len())
+            for sc in cg.simple_callbacks {
+                simples.push(sc)
+            }
+            obj = .CleanupGroup(TpCleanupGroup { members: move members, simple_callbacks: move simples })
+        }
+    }
+}
+
+priv fn detach_from_cleanup_group(mut state: Kernel32State, group_h: u64, member_h: u64) {
+    if group_h == 0 { return }
+    let .Some(raw) = untag_tp_handle(group_h) else { return }
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .CleanupGroup(cg) {
+            let members: Vec<u64> = Vec.with_capacity(cg.members.len())
+            for m in cg.members {
+                if m != member_h {
+                    members.push(m)
+                }
+            }
+            let simples: Vec<TpSimpleEntry> = Vec.with_capacity(cg.simple_callbacks.len())
+            for sc in cg.simple_callbacks {
+                simples.push(sc)
+            }
+            obj = .CleanupGroup(TpCleanupGroup { members: move members, simple_callbacks: move simples })
+        }
+    }
+}
+
+priv fn clear_member_cleanup_group_link(mut state: Kernel32State, member_h: u64, group_h: u64) {
+    let .Some(raw) = untag_tp_handle(member_h) else { return }
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        match obj {
+            .Work(w) if w.cleanup_group == group_h => {
+                obj = .Work(TpWorkEntry {
+                    work: w.work
+                    pool: w.pool
+                    cleanup_group: 0
+                    cancel_callback: 0
+                })
+            }
+            .Timer(t) if t.cleanup_group == group_h => {
+                obj = .Timer(TpTimerEntry {
+                    callback_va: t.callback_va
+                    context: t.context
+                    pool: t.pool
+                    cleanup_group: 0
+                    cancel_callback: 0
+                    armed: t.armed
+                    deadline: t.deadline
+                    period_ms: t.period_ms
+                    window_ms: t.window_ms
+                })
+            }
+            .Wait(wt) if wt.cleanup_group == group_h => {
+                obj = .Wait(TpWaitEntry {
+                    callback_va: wt.callback_va
+                    context: wt.context
+                    pool: wt.pool
+                    cleanup_group: 0
+                    cancel_callback: 0
+                    armed: wt.armed
+                    wait_handle: wt.wait_handle
+                    deadline: wt.deadline
+                })
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parse an optional Win64 `TP_CALLBACK_ENVIRON` (`v1` = 64 bytes, `v3` = 72 bytes)
+/// using strictly unaligned guest reads and validating any referenced pool or cleanup group.
+pub fn parse_tp_callback_environ(
+    state: Kernel32State,
+    env_va: u64,
+) -> Option<TpCallbackEnviron> needs { port_guest_mem.GuestMemSys } {
+    if env_va == 0 {
+        return .Some(TpCallbackEnviron {})
+    }
+    let .Some(version) = guest_read_u32(env_va) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let buf: [u8; 72] = [0u8; 72]
+    let read_len: u64 = if version == 1u32 {
+        TP_CALLBACK_ENVIRON_V1_SIZE
+    } else if version == 3u32 {
+        TP_CALLBACK_ENVIRON_V3_SIZE
+    } else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    if !guest_read_bytes(env_va, mut buf[0..read_len]) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return .None
+    }
+    let priority: u32 = if version == 3u32 {
+        let size = std.bytes.load_u32_le(buf, 64)
+        if size != 0u32 && size.to_u64() != TP_CALLBACK_ENVIRON_V3_SIZE {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return .None
+        }
+        let prio = std.bytes.load_u32_le(buf, 60)
+        if prio > TP_CALLBACK_PRIORITY_LOW {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return .None
+        }
+        prio
+    } else {
+        TP_CALLBACK_PRIORITY_NORMAL
+    }
+    let pool = std.bytes.load_u64_le(buf, 8)
+    let cleanup_group = std.bytes.load_u64_le(buf, 16)
+    let cancel_callback = std.bytes.load_u64_le(buf, 24)
+    let race_dll = std.bytes.load_u64_le(buf, 32)
+    let finalization_callback = std.bytes.load_u64_le(buf, 48)
+    let flags = std.bytes.load_u32_le(buf, 56)
+    if pool != 0 && !tp_is_pool(state, pool) {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    if cleanup_group != 0 && !tp_is_cleanup_group(state, cleanup_group) {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    .Some(TpCallbackEnviron {
+        version
+        pool
+        cleanup_group
+        cancel_callback
+        race_dll
+        finalization_callback
+        flags
+        priority
+    })
+}
+
+priv fn tp_hns_to_ticks(hns: u64, freq: u64) -> u64 {
+    if hns == 0 || freq == 0 { return 0 }
+    let secs = hns / 10_000_000u64
+    let rem = hns % 10_000_000u64
+    let whole = std.u64.saturating_mul(secs, freq)
+    let frac = std.u64.saturating_add(std.u64.saturating_mul(rem, freq), 9_999_999u64) / 10_000_000u64
+    std.u64.saturating_add(whole, frac)
+}
+
+priv fn tp_ms_to_ticks(ms: u32, freq: u64) -> u64 {
+    if ms == 0 || freq == 0 { return 0 }
+    let ms64 = ms.to_u64()
+    let secs = ms64 / 1000u64
+    let rem = ms64 % 1000u64
+    let whole = std.u64.saturating_mul(secs, freq)
+    let frac = std.u64.saturating_add(std.u64.saturating_mul(rem, freq), 999u64) / 1000u64
+    std.u64.saturating_add(whole, frac)
+}
+
+@overflow(wrap)
+priv fn tp_neg_i64_mag(v: i64) -> u64 {
+    0u64 - v.cast_unsigned()
+}
+
+@overflow(wrap)
+priv fn parse_tp_filetime_deadline(
+    ft_va: u64,
+    null_meaning: TpDeadline,
+) -> TpDeadline needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if ft_va == 0 {
+        return null_meaning
+    }
+    let .Some(raw) = guest_read_u64(ft_va) else {
+        return null_meaning
+    }
+    let signed = raw.cast_signed()
+    if signed == 0i64 {
+        return .Immediate
+    }
+    let freq = port_guest_mem.cntfrq()
+    let now = port_guest_mem.cntvct_ordered()
+    if signed < 0i64 {
+        let delta = tp_hns_to_ticks(tp_neg_i64_mag(signed), freq)
+        if delta >= (1u64 << 63u32) {
+            return .Infinite
+        }
+        return .At(now + delta)
+    }
+    let now_ft = win32_ntdll.current_system_filetime()
+    if raw <= now_ft {
+        return .Immediate
+    }
+    let delta = tp_hns_to_ticks(raw - now_ft, freq)
+    if delta >= (1u64 << 63u32) {
+        return .Infinite
+    }
+    .At(now + delta)
+}
+
+@overflow(wrap)
+priv fn tp_deadline_expired(dl: TpDeadline, now: u64) -> bool {
+    match dl {
+        .Immediate => true
+        .At(ticks) => (ticks.cast_signed() - now.cast_signed()) <= 0i64
+        .Unset | .Infinite => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PendingTpCall {
+    Three { fn_va: u64, a0: u64, a1: u64, a2: u64 }
+}
+
+priv fn run_pending_tp_calls(calls: [PendingTpCall]) needs { GuestCallbackRunner } {
+    for c in calls {
+        match c {
+            .Three { fn_va, a0, a1, a2 } => {
+                if fn_va != 0 {
+                    let _ = GuestCallbackRunner.run_callback(fn_va, a0, a1, a2)
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TpWaitPoll {
+    Signaled
+    NotSignaled
+    Abandoned
+    Invalid
+}
+
+priv fn poll_tp_wait_handle(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h: u64,
+) -> TpWaitPoll needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let .Some(scratch) = ensure_scratch(mut state, 8) else { return .Invalid }
+    let _ = guest_write_u64(scratch, 0u64)
+    let st = win32_ntdll.nt_wait_for_single_object(mut nt, h, 0u8, scratch)
+    if st == win32_ntdll.STATUS_WAIT_0 {
+        return .Signaled
+    }
+    if st == win32_ntdll.STATUS_ABANDONED_WAIT_0 {
+        return .Abandoned
+    }
+    if st == win32_ntdll.STATUS_TIMEOUT {
+        return .NotSignaled
+    }
+    .Invalid
+}
+
+// ---------------------------------------------------------------------------
+// Private threadpools (`CreateThreadpool` / `CloseThreadpool` / thread bounds)
+// ---------------------------------------------------------------------------
+
+/// `CreateThreadpool(reserved)`.
+pub fn create_threadpool(
+    mut state: Kernel32State,
+    reserved: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if reserved != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(h) = tp_insert(mut state, .Pool(TpPool { min_threads: 0, max_threads: TP_DEFAULT_MAX_THREADS })) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    h
+}
+
+/// `CloseThreadpool(ptpp)`.
+pub fn close_threadpool(mut state: Kernel32State, ptpp: u64) {
+    let .Some(raw) = untag_tp_handle(ptpp) else { return }
+    if !(state.tp_objects.get(raw) is .Some(.Pool(_))) { return }
+    let _ = (try state.tp_objects.close(raw)).is_ok()
+}
+
+/// `SetThreadpoolThreadMaximum(ptpp, cthrdMost)`.
+pub fn set_threadpool_thread_maximum(mut state: Kernel32State, ptpp: u64, max_threads: u32) {
+    let .Some(raw) = untag_tp_handle(ptpp) else { return }
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .Pool(p) {
+            obj = .Pool(TpPool { min_threads: p.min_threads, max_threads })
+        }
+    }
+}
+
+/// `SetThreadpoolThreadMinimum(ptpp, cthrdMic)`. Returns `1` on success, `0` on failure.
+pub fn set_threadpool_thread_minimum(
+    mut state: Kernel32State,
+    ptpp: u64,
+    min_threads: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_tp_handle(ptpp) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let updated = false
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .Pool(p) {
+            obj = .Pool(TpPool { min_threads, max_threads: p.max_threads })
+            updated = true
+        }
+    }
+    if !updated {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup groups (`Create/CloseThreadpoolCleanupGroup`, `CloseThreadpoolCleanupGroupMembers`)
+// ---------------------------------------------------------------------------
+
+/// `CreateThreadpoolCleanupGroup()`.
+pub fn create_threadpool_cleanup_group(
+    mut state: Kernel32State,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = tp_insert(mut state, .CleanupGroup(TpCleanupGroup {
+        members: Vec.new()
+        simple_callbacks: Vec.new()
+    })) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    h
+}
+
+/// `CloseThreadpoolCleanupGroup(ptpcg)`.
+/// Detaches any remaining member back-links and invalidates the generational handle.
+pub fn close_threadpool_cleanup_group(mut state: Kernel32State, ptpcg: u64) {
+    let .Some(raw) = untag_tp_handle(ptpcg) else { return }
+    if !(state.tp_objects.get(raw) is .Some(.CleanupGroup(_))) { return }
+    let members: Vec<u64> = Vec.new()
+    if (try state.tp_objects.close(raw)) is .Ok(.Destroyed { value: .CleanupGroup(cg), .. }) {
+        for m in cg.members {
+            members.push(m)
+        }
+    }
+    for m in members {
+        clear_member_cleanup_group_link(mut state, m, ptpcg)
+    }
+}
+
+/// `CloseThreadpoolCleanupGroupMembers(ptpcg, fCancelPendingCallbacks, pvCleanupContext)`.
+/// Leaves `ptpcg` alive and empty so it may be reused. When `fCancelPendingCallbacks != 0`,
+/// closes every remaining member without firing pending callbacks and invokes each member's
+/// registered cancel callback `(ObjectContext, pvCleanupContext)`. When `0`, drains ready
+/// callbacks before returning and does not invoke cancel callbacks.
+pub fn close_threadpool_cleanup_group_members(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    ptpcg: u64,
+    cancel_pending: u32,
+    cleanup_ctx: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock, GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(ptpcg) else { return }
+    let members: Vec<u64> = Vec.new()
+    let simples: Vec<TpSimpleEntry> = Vec.new()
+    let found = false
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .CleanupGroup(cg) {
+            for m in cg.members {
+                members.push(m)
+            }
+            for sc in cg.simple_callbacks {
+                simples.push(sc)
+            }
+            obj = .CleanupGroup(TpCleanupGroup {
+                members: Vec.new()
+                simple_callbacks: Vec.new()
+            })
+            found = true
+        }
+    }
+    if !found { return }
+    let cancel = cancel_pending != 0
+    let now = port_guest_mem.cntvct_ordered()
+    let calls: Vec<PendingTpCall> = Vec.new()
+
+    for member_h in members {
+        let .Some(mraw) = untag_tp_handle(member_h) else { continue }
+        let .Ok(.Destroyed { value, .. }) = try state.tp_objects.close(mraw) else { continue }
+        match move value {
+            .Work(w) => {
+                if cancel {
+                    if w.cancel_callback != 0 {
+                        calls.push(.Three { fn_va: w.cancel_callback, a0: w.work.context, a1: cleanup_ctx, a2: 0 })
+                    }
+                } else {
+                    for _ in 0u64..w.work.pending {
+                        calls.push(.Three { fn_va: w.work.callback_va, a0: 0, a1: w.work.context, a2: member_h })
+                    }
+                }
+            }
+            .Timer(t) => {
+                if cancel {
+                    if t.cancel_callback != 0 {
+                        calls.push(.Three { fn_va: t.cancel_callback, a0: t.context, a1: cleanup_ctx, a2: 0 })
+                    }
+                } else if t.armed && tp_deadline_expired(t.deadline, now) {
+                    calls.push(.Three { fn_va: t.callback_va, a0: 0, a1: t.context, a2: member_h })
+                }
+            }
+            .Wait(wt) => {
+                if cancel {
+                    if wt.cancel_callback != 0 {
+                        calls.push(.Three { fn_va: wt.cancel_callback, a0: wt.context, a1: cleanup_ctx, a2: 0 })
+                    }
+                } else if wt.armed && wt.wait_handle != 0 {
+                    if poll_tp_wait_handle(mut state, mut nt, wt.wait_handle) is .Signaled {
+                        calls.push(.Three { fn_va: wt.callback_va, a0: 0, a1: wt.context, a2: member_h })
+                    }
+                }
+            }
+            .Pool(_) | .CleanupGroup(_) => {}
+        }
+    }
+    for sc in simples {
+        if cancel {
+            if sc.cancel_callback != 0 {
+                calls.push(.Three { fn_va: sc.cancel_callback, a0: sc.context, a1: cleanup_ctx, a2: 0 })
+            }
+        } else {
+            calls.push(.Three { fn_va: sc.callback_va, a0: 0, a1: sc.context, a2: 0 })
+        }
+    }
+    run_pending_tp_calls(calls.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Work items (`Create/Submit/WaitFor/CloseThreadpoolWork`, `TrySubmitThreadpoolCallback`, `QueueUserWorkItem`)
+// ---------------------------------------------------------------------------
+
+/// `CreateThreadpoolWork(pfnwk, pv, pcbe)`.
+pub fn create_threadpool_work(
+    mut state: Kernel32State,
+    callback_va: u64,
+    context: u64,
+    env_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if callback_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(env) = parse_tp_callback_environ(state, env_va) else { return 0 }
+    let .Some(handle) = tp_insert(mut state, .Work(TpWorkEntry {
+        work: ThreadpoolWork { callback_va, context, pending: 0, closed: false }
+        pool: env.pool
+        cleanup_group: env.cleanup_group
+        cancel_callback: env.cancel_callback
+    })) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    attach_to_cleanup_group(mut state, env.cleanup_group, handle)
+    handle
+}
+
+priv fn drain_work_item(
+    mut state: Kernel32State,
+    pwk: u64,
+) needs { GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pwk) else { return }
+    loop {
+        let next_call: Option<(u64, u64)> = .None
+        let should_close = false
+        let _ = state.tp_objects.get_mut(raw) { mut obj =>
+            if obj is .Work(e) {
+                if e.work.pending == 0 {
+                    should_close = e.work.closed
+                } else {
+                    next_call = .Some((e.work.callback_va, e.work.context))
+                    obj = .Work(TpWorkEntry {
+                        work: ThreadpoolWork {
+                            callback_va: e.work.callback_va
+                            context: e.work.context
+                            pending: e.work.pending - 1
+                            closed: e.work.closed
+                        }
+                        pool: e.pool
+                        cleanup_group: e.cleanup_group
+                        cancel_callback: e.cancel_callback
+                    })
+                }
+            }
+        }
+        if next_call is .Some((cb, ctx)) {
+            let _ = GuestCallbackRunner.run_callback(cb, 0, ctx, pwk)
+            continue
+        }
+        if should_close {
+            let _ = (try state.tp_objects.close(raw)).is_ok()
+        }
+        return
+    }
+}
+
+/// `SubmitThreadpoolWork(pwk)`.
+pub fn submit_threadpool_work(
+    mut state: Kernel32State,
+    pwk: u64,
+) needs { GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pwk) else { return }
+    let accepted = false
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .Work(e) && !e.work.closed {
+            if checked_add64(e.work.pending, 1) is .Some(next_pending) {
+                obj = .Work(TpWorkEntry {
+                    work: ThreadpoolWork {
+                        callback_va: e.work.callback_va
+                        context: e.work.context
+                        pending: next_pending
+                        closed: false
+                    }
+                    pool: e.pool
+                    cleanup_group: e.cleanup_group
+                    cancel_callback: e.cancel_callback
+                })
+                accepted = true
+            }
+        }
+    }
+    if accepted && state.config.threadpool_inline_on_submit {
+        drain_work_item(mut state, pwk)
+    }
+}
+
+/// `WaitForThreadpoolWorkCallbacks(pwk, fCancelPendingCallbacks)`.
+pub fn wait_for_threadpool_work_callbacks(
+    mut state: Kernel32State,
+    pwk: u64,
+    cancel_pending: u32,
+) needs { GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pwk) else { return }
+    if cancel_pending != 0 {
+        let should_close = false
+        let _ = state.tp_objects.get_mut(raw) { mut obj =>
+            if obj is .Work(e) {
+                should_close = e.work.closed
+                obj = .Work(TpWorkEntry {
+                    work: ThreadpoolWork {
+                        callback_va: e.work.callback_va
+                        context: e.work.context
+                        pending: 0
+                        closed: e.work.closed
+                    }
+                    pool: e.pool
+                    cleanup_group: e.cleanup_group
+                    cancel_callback: e.cancel_callback
+                })
+            }
+        }
+        if should_close {
+            let _ = (try state.tp_objects.close(raw)).is_ok()
+        }
+        return
+    }
+    drain_work_item(mut state, pwk)
+}
+
+/// `CloseThreadpoolWork(pwk)`.
+/// Detaches from any cleanup group, drains uncancelled pending submissions, and closes the handle.
+pub fn close_threadpool_work(
+    mut state: Kernel32State,
+    pwk: u64,
+) needs { GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pwk) else { return }
+    let group_h: u64 = 0
+    let matched = false
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .Work(e) {
+            group_h = e.cleanup_group
+            matched = true
+            obj = .Work(TpWorkEntry {
+                work: ThreadpoolWork {
+                    callback_va: e.work.callback_va
+                    context: e.work.context
+                    pending: e.work.pending
+                    closed: true
+                }
+                pool: e.pool
+                cleanup_group: 0
+                cancel_callback: 0
+            })
+        }
+    }
+    if !matched { return }
+    detach_from_cleanup_group(mut state, group_h, pwk)
+    drain_work_item(mut state, pwk)
+}
+
+/// `TrySubmitThreadpoolCallback(pfns, pv, pcbe)`.
+/// When associated with a cleanup group and `threadpool_inline_on_submit` is `false`,
+/// queues the callback into the cleanup group for `CloseThreadpoolCleanupGroupMembers`;
+/// otherwise invokes it inline via `GuestCallbackRunner`.
+pub fn try_submit_threadpool_callback(
+    mut state: Kernel32State,
+    pfns: u64,
+    context: u64,
+    env_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    if pfns == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(env) = parse_tp_callback_environ(state, env_va) else { return 0 }
+    if env.cleanup_group != 0 && !state.config.threadpool_inline_on_submit {
+        if untag_tp_handle(env.cleanup_group) is .Some(raw) {
+            let _ = state.tp_objects.get_mut(raw) { mut obj =>
+                if obj is .CleanupGroup(cg) {
+                    let members: Vec<u64> = Vec.with_capacity(cg.members.len())
+                    for m in cg.members {
+                        members.push(m)
+                    }
+                    let simples: Vec<TpSimpleEntry> = Vec.with_capacity(cg.simple_callbacks.len() + 1)
+                    for sc in cg.simple_callbacks {
+                        simples.push(sc)
+                    }
+                    simples.push(TpSimpleEntry {
+                        callback_va: pfns
+                        context
+                        cancel_callback: env.cancel_callback
+                    })
+                    obj = .CleanupGroup(TpCleanupGroup {
+                        members: move members
+                        simple_callbacks: move simples
+                    })
+                }
+            }
+            return 1
+        }
+    }
+    let _ = GuestCallbackRunner.run_callback(pfns, 0, context, 0)
+    1
+}
+
+/// `QueueUserWorkItem(Function, Context, Flags)`.
+/// Executes inline via `GuestCallbackRunner` in deterministic M1 single-thread mode.
+pub fn queue_user_work_item(
+    function_va: u64,
+    context: u64,
+    _flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    if function_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let _ = GuestCallbackRunner.run_callback(function_va, context, 0, 0)
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Timers (`Create/Set/IsSet/WaitFor/CloseThreadpoolTimer`)
+// ---------------------------------------------------------------------------
+
+/// `CreateThreadpoolTimer(pfnti, pv, pcbe)`.
+pub fn create_threadpool_timer(
+    mut state: Kernel32State,
+    callback_va: u64,
+    context: u64,
+    env_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if callback_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(env) = parse_tp_callback_environ(state, env_va) else { return 0 }
+    let .Some(handle) = tp_insert(mut state, .Timer(TpTimerEntry {
+        callback_va
+        context
+        pool: env.pool
+        cleanup_group: env.cleanup_group
+        cancel_callback: env.cancel_callback
+        armed: false
+        deadline: .Unset
+        period_ms: 0
+        window_ms: 0
+    })) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    attach_to_cleanup_group(mut state, env.cleanup_group, handle)
+    handle
+}
+
+@overflow(wrap)
+priv fn fire_timer_if_due(
+    mut state: Kernel32State,
+    pti: u64,
+) needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pti) else { return }
+    let now = port_guest_mem.cntvct_ordered()
+    let freq = port_guest_mem.cntfrq()
+    let fire: Option<(u64, u64)> = .None
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .Timer(t) && t.armed && tp_deadline_expired(t.deadline, now) {
+            fire = .Some((t.callback_va, t.context))
+            let (next_armed, next_dl): (bool, TpDeadline) = if t.period_ms > 0u32 {
+                let pticks = tp_ms_to_ticks(t.period_ms, freq)
+                if pticks == 0u64 {
+                    (true, TpDeadline.Immediate)
+                } else {
+                    (true, TpDeadline.At(now + pticks))
+                }
+            } else {
+                (false, TpDeadline.Unset)
+            }
+            obj = .Timer(TpTimerEntry {
+                callback_va: t.callback_va
+                context: t.context
+                pool: t.pool
+                cleanup_group: t.cleanup_group
+                cancel_callback: t.cancel_callback
+                armed: next_armed
+                deadline: next_dl
+                period_ms: t.period_ms
+                window_ms: t.window_ms
+            })
+        }
+    }
+    if fire is .Some((cb, ctx)) {
+        let _ = GuestCallbackRunner.run_callback(cb, 0, ctx, pti)
+    }
+}
+
+/// `SetThreadpoolTimer(pti, pftDueTime, msPeriod, msWindowLength)`.
+pub fn set_threadpool_timer(
+    mut state: Kernel32State,
+    pti: u64,
+    due_time_va: u64,
+    ms_period: u32,
+    ms_window_length: u32,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock, GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pti) else { return }
+    let (armed, dl) = if due_time_va == 0 {
+        (false, TpDeadline.Unset)
+    } else {
+        (true, parse_tp_filetime_deadline(due_time_va, .Unset))
+    }
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .Timer(t) {
+            obj = .Timer(TpTimerEntry {
+                callback_va: t.callback_va
+                context: t.context
+                pool: t.pool
+                cleanup_group: t.cleanup_group
+                cancel_callback: t.cancel_callback
+                armed: armed && !(dl is .Unset)
+                deadline: dl
+                period_ms: if armed { ms_period } else { 0u32 }
+                window_ms: if armed { ms_window_length } else { 0u32 }
+            })
+        }
+    }
+    if armed && state.config.threadpool_inline_on_submit {
+        fire_timer_if_due(mut state, pti)
+    }
+}
+
+/// `IsThreadpoolTimerSet(pti)`. Returns `1` iff `pti` is live and currently armed.
+pub fn is_threadpool_timer_set(state: Kernel32State, pti: u64) -> u32 {
+    let .Some(raw) = untag_tp_handle(pti) else { return 0 }
+    match state.tp_objects.get(raw) {
+        .Some(.Timer(t)) => bool_u32(t.armed)
+        _ => 0
+    }
+}
+
+/// `WaitForThreadpoolTimerCallbacks(pti, fCancelPendingCallbacks)`.
+pub fn wait_for_threadpool_timer_callbacks(
+    mut state: Kernel32State,
+    pti: u64,
+    cancel_pending: u32,
+) needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pti) else { return }
+    if cancel_pending != 0 {
+        let _ = state.tp_objects.get_mut(raw) { mut obj =>
+            if obj is .Timer(t) {
+                obj = .Timer(TpTimerEntry {
+                    callback_va: t.callback_va
+                    context: t.context
+                    pool: t.pool
+                    cleanup_group: t.cleanup_group
+                    cancel_callback: t.cancel_callback
+                    armed: false
+                    deadline: .Unset
+                    period_ms: 0
+                    window_ms: 0
+                })
+            }
+        }
+        return
+    }
+    fire_timer_if_due(mut state, pti)
+}
+
+/// `CloseThreadpoolTimer(pti)`.
+pub fn close_threadpool_timer(
+    mut state: Kernel32State,
+    pti: u64,
+) needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pti) else { return }
+    if !(state.tp_objects.get(raw) is .Some(.Timer(_))) { return }
+    let now = port_guest_mem.cntvct_ordered()
+    let .Ok(.Destroyed { value: .Timer(t), .. }) = try state.tp_objects.close(raw) else { return }
+    detach_from_cleanup_group(mut state, t.cleanup_group, pti)
+    if t.armed && tp_deadline_expired(t.deadline, now) {
+        let _ = GuestCallbackRunner.run_callback(t.callback_va, 0, t.context, pti)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Waits (`Create/Set/WaitFor/CloseThreadpoolWait`)
+// ---------------------------------------------------------------------------
+
+/// `CreateThreadpoolWait(pfnwa, pv, pcbe)`.
+pub fn create_threadpool_wait(
+    mut state: Kernel32State,
+    callback_va: u64,
+    context: u64,
+    env_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if callback_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(env) = parse_tp_callback_environ(state, env_va) else { return 0 }
+    let .Some(handle) = tp_insert(mut state, .Wait(TpWaitEntry {
+        callback_va
+        context
+        pool: env.pool
+        cleanup_group: env.cleanup_group
+        cancel_callback: env.cancel_callback
+        armed: false
+        wait_handle: 0
+        deadline: .Unset
+    })) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    attach_to_cleanup_group(mut state, env.cleanup_group, handle)
+    handle
+}
+
+priv fn poll_and_fire_tp_wait(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    pwa: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock, GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pwa) else { return }
+    let snap = match state.tp_objects.get(raw) {
+        .Some(.Wait(wt)) if wt.armed && wt.wait_handle != 0 => (wt.callback_va, wt.context, wt.wait_handle, wt.deadline)
+        _ => return
+    }
+    let poll = poll_tp_wait_handle(mut state, mut nt, snap.2)
+    let now = port_guest_mem.cntvct_ordered()
+    let (should_disarm, fire_signaled) = match poll {
+        .Signaled => (true, true)
+        .Abandoned => (true, false)
+        .NotSignaled => (tp_deadline_expired(snap.3, now), false)
+        .Invalid => (false, false)
+    }
+    if should_disarm {
+        let _ = state.tp_objects.get_mut(raw) { mut obj =>
+            if obj is .Wait(wt) {
+                obj = .Wait(TpWaitEntry {
+                    callback_va: wt.callback_va
+                    context: wt.context
+                    pool: wt.pool
+                    cleanup_group: wt.cleanup_group
+                    cancel_callback: wt.cancel_callback
+                    armed: false
+                    wait_handle: 0
+                    deadline: .Unset
+                })
+            }
+        }
+    }
+    if fire_signaled {
+        let _ = GuestCallbackRunner.run_callback(snap.0, 0, snap.1, pwa)
+    }
+}
+
+/// `SetThreadpoolWait(pwa, h, pftTimeout)`.
+pub fn set_threadpool_wait(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    pwa: u64,
+    h: u64,
+    timeout_va: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock, GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pwa) else { return }
+    let (armed, dl) = if h == 0 {
+        (false, TpDeadline.Unset)
+    } else {
+        (true, parse_tp_filetime_deadline(timeout_va, .Infinite))
+    }
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .Wait(wt) {
+            obj = .Wait(TpWaitEntry {
+                callback_va: wt.callback_va
+                context: wt.context
+                pool: wt.pool
+                cleanup_group: wt.cleanup_group
+                cancel_callback: wt.cancel_callback
+                armed
+                wait_handle: if armed { h } else { 0u64 }
+                deadline: dl
+            })
+        }
+    }
+    if armed && state.config.threadpool_inline_on_submit {
+        poll_and_fire_tp_wait(mut state, mut nt, pwa)
+    }
+}
+
+/// `WaitForThreadpoolWaitCallbacks(pwa, fCancelPendingCallbacks)`.
+pub fn wait_for_threadpool_wait_callbacks(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    pwa: u64,
+    cancel_pending: u32,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock, GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pwa) else { return }
+    if cancel_pending != 0 {
+        let _ = state.tp_objects.get_mut(raw) { mut obj =>
+            if obj is .Wait(wt) {
+                obj = .Wait(TpWaitEntry {
+                    callback_va: wt.callback_va
+                    context: wt.context
+                    pool: wt.pool
+                    cleanup_group: wt.cleanup_group
+                    cancel_callback: wt.cancel_callback
+                    armed: false
+                    wait_handle: 0
+                    deadline: .Unset
+                })
+            }
+        }
+        return
+    }
+    poll_and_fire_tp_wait(mut state, mut nt, pwa)
+}
+
+/// `CloseThreadpoolWait(pwa)`.
+pub fn close_threadpool_wait(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    pwa: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock, GuestCallbackRunner } {
+    let .Some(raw) = untag_tp_handle(pwa) else { return }
+    if !(state.tp_objects.get(raw) is .Some(.Wait(_))) { return }
+    let .Ok(.Destroyed { value: .Wait(wt), .. }) = try state.tp_objects.close(raw) else { return }
+    detach_from_cleanup_group(mut state, wt.cleanup_group, pwa)
+    if wt.armed && wt.wait_handle != 0 {
+        if poll_tp_wait_handle(mut state, mut nt, wt.wait_handle) is .Signaled {
+            let _ = GuestCallbackRunner.run_callback(wt.callback_va, 0, wt.context, pwa)
+        }
+    }
+}

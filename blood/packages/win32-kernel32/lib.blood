@@ -145,10 +145,12 @@ pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
 pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
 pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_BAD_LENGTH: u32 = win32_abi_core.ERROR_BAD_LENGTH
 pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
 pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
 pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
 pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_BUFFER_OVERFLOW: u32 = 111
 pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
 pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
 pub const ERROR_MOD_NOT_FOUND: u32 = win32_abi_core.ERROR_MOD_NOT_FOUND
@@ -158,12 +160,46 @@ pub const ERROR_DIR_NOT_EMPTY: u32 = win32_abi_core.ERROR_DIR_NOT_EMPTY
 pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
 pub const ERROR_ENVVAR_NOT_FOUND: u32 = win32_abi_core.ERROR_ENVVAR_NOT_FOUND
 pub const ERROR_FILENAME_EXCED_RANGE: u32 = win32_ntdll.ERROR_FILENAME_EXCED_RANGE
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
 pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
 pub const ERROR_DIRECTORY: u32 = win32_ntdll.ERROR_DIRECTORY
 pub const ERROR_INVALID_ADDRESS: u32 = win32_abi_core.ERROR_INVALID_ADDRESS
 pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
 pub const ERROR_INVALID_FLAGS: u32 = win32_abi_core.ERROR_INVALID_FLAGS
 pub const ERROR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+pub const ERROR_TIMEOUT: u32 = win32_abi_core.ERROR_TIMEOUT
+
+pub const EXCEPTION_CONTINUE_EXECUTION: i32 = -1
+pub const EXCEPTION_CONTINUE_SEARCH: i32 = 0
+pub const EXCEPTION_EXECUTE_HANDLER: i32 = 1
+
+pub const WRITE_WATCH_FLAG_RESET: u32 = 0x1
+pub const WRITE_WATCH_FAILED: u32 = 0xFFFF_FFFF
+
+/// Top-byte tag (`'Q' << 56`) distinguishing generational threadpool handles from
+/// kernel (`0x00`) and all other `win32-*` subsystem handles.
+pub const TP_HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+pub const TP_HANDLE_TAG: u64 = 0x5100_0000_0000_0000
+pub const TP_CALLBACK_ENVIRON_V1_SIZE: u64 = 64
+pub const TP_CALLBACK_ENVIRON_V3_SIZE: u64 = 72
+pub const TP_CALLBACK_PRIORITY_HIGH: u32 = 0
+pub const TP_CALLBACK_PRIORITY_NORMAL: u32 = 1
+pub const TP_CALLBACK_PRIORITY_LOW: u32 = 2
+pub const TP_CALLBACK_FLAG_LONG_FUNCTION: u32 = 0x1
+pub const TP_CALLBACK_FLAG_PERSISTENT: u32 = 0x2
+
+pub const FILE_INFO_BASIC: u32 = 0
+pub const FILE_INFO_STANDARD: u32 = 1
+pub const FILE_INFO_DISPOSITION: u32 = 4
+pub const FILE_INFO_ALLOCATION: u32 = 5
+pub const FILE_INFO_END_OF_FILE: u32 = 6
+pub const FILE_INFO_STREAM: u32 = 7
+pub const FILE_INFO_COMPRESSION: u32 = 8
+pub const FILE_INFO_IO_PRIORITY_HINT: u32 = 12
+pub const IO_PRIORITY_HINT_VERY_LOW: u32 = 0
+pub const IO_PRIORITY_HINT_LOW: u32 = 1
+pub const IO_PRIORITY_HINT_NORMAL: u32 = 2
+pub const MAX_PATH: u64 = 260
 
 priv const DEFAULT_SCRATCH_BYTES: u64 = 4096
 priv const MAX_GUEST_STRING_UNITS: u64 = 32_767
@@ -393,6 +429,104 @@ priv struct NamedSyncEntry {
     handles: Vec<u64>
 }
 
+/// Tracked `MEM_WRITE_WATCH` reservation storing per-4 KiB-page snapshots and
+/// a persistent dirty-page set (supports snapshot-diff isolation and explicit
+/// `record_write_watch_dirty` hooks; see `mem.blood` for same-value-write note).
+priv struct WriteWatchRegion {
+    base: u64
+    size: u64
+    snapshots: Map<u64, Vec<u8>>
+    dirty: Set<u64>
+}
+
+/// Parsed Win64 `TP_CALLBACK_ENVIRON` (`v1` or `v3`).
+@derive(Copy, Default, Eq, Show)
+pub struct TpCallbackEnviron {
+    pub version: u32 = 0
+    pub pool: u64 = 0
+    pub cleanup_group: u64 = 0
+    pub cancel_callback: u64 = 0
+    pub race_dll: u64 = 0
+    pub finalization_callback: u64 = 0
+    pub flags: u32 = 0
+    pub priority: u32 = TP_CALLBACK_PRIORITY_NORMAL
+}
+
+/// Pending one-shot callback queued via `TrySubmitThreadpoolCallback` into a cleanup group.
+@derive(Copy, Eq, Show)
+priv struct TpSimpleEntry {
+    callback_va: u64
+    context: u64
+    cancel_callback: u64
+}
+
+/// Private threadpool (`CreateThreadpool`).
+@derive(Copy, Eq, Show)
+priv struct TpPool {
+    min_threads: u32
+    max_threads: u32
+}
+
+/// Threadpool cleanup group (`CreateThreadpoolCleanupGroup`).
+priv struct TpCleanupGroup {
+    members: Vec<u64>
+    simple_callbacks: Vec<TpSimpleEntry>
+}
+
+/// Threadpool work object with cleanup-group association (`ThreadpoolWork` stays unchanged).
+@derive(Copy, Eq, Show)
+priv struct TpWorkEntry {
+    work: ThreadpoolWork
+    pool: u64
+    cleanup_group: u64
+    cancel_callback: u64
+}
+
+/// Monotonic deadline for a threadpool timer or wait.
+@derive(Copy, Eq, Show)
+priv enum TpDeadline {
+    Unset
+    Infinite
+    Immediate
+    At(u64)
+}
+
+/// Threadpool timer object (`CreateThreadpoolTimer`).
+@derive(Eq, Show)
+priv struct TpTimerEntry {
+    callback_va: u64
+    context: u64
+    pool: u64
+    cleanup_group: u64
+    cancel_callback: u64
+    armed: bool
+    deadline: TpDeadline
+    period_ms: u32
+    window_ms: u32
+}
+
+/// Threadpool wait object (`CreateThreadpoolWait`).
+@derive(Eq, Show)
+priv struct TpWaitEntry {
+    callback_va: u64
+    context: u64
+    pool: u64
+    cleanup_group: u64
+    cancel_callback: u64
+    armed: bool
+    wait_handle: u64
+    deadline: TpDeadline
+}
+
+/// Payload stored inside `Kernel32State.tp_objects` (generational, `'Q'`-tagged).
+priv enum TpObject {
+    Pool(TpPool)
+    CleanupGroup(TpCleanupGroup)
+    Work(TpWorkEntry)
+    Timer(TpTimerEntry)
+    Wait(TpWaitEntry)
+}
+
 /// Owned per-process `kernel32.dll` / `kernelbase.dll` runtime state.
 pub struct Kernel32State {
     pub config: Kernel32Config
@@ -414,6 +548,8 @@ pub struct Kernel32State {
     pub debug_string_count: u64
     /// Module handles pinned via `GET_MODULE_HANDLE_EX_FLAG_PIN`.
     pub pinned_modules: Set<u64>
+    /// Current top-level exception filter VA set by `SetUnhandledExceptionFilter` (`0` = none).
+    pub unhandled_exception_filter: u64
     /// TLS allocation bitmap (`17 * 64 = 1,088` bits).
     priv tls_bits: [u64; 17]
     /// Fallback per-thread TLS slot values (keyed by OS TID -> slot index -> value).
@@ -430,9 +566,19 @@ pub struct Kernel32State {
     priv fls_values: Map<u64, Map<u32, u64>>
     /// Named synchronization objects keyed by Win32 object name.
     priv named_sync: Map<str, NamedSyncEntry>
-    /// Threadpool work objects keyed by opaque handle.
-    priv tp_works: Map<u64, ThreadpoolWork>
-    priv next_tp_work: u64
+    /// Generational threadpool object table (`'Q'`-tagged handles).
+    priv tp_objects: win32_rt_base.HandleTable<TpObject>
+    /// Tracked `MEM_WRITE_WATCH` reservations.
+    priv write_watches: Vec<WriteWatchRegion>
+    /// Lazily-allocated 512-bucket (`4096`-byte) atomic table for `WaitOnAddress` / `WakeByAddress*`.
+    priv wait_addr_table_va: u64
+    priv wait_addr_table_len: u64
+    /// Per-thread logical processor group-0 affinity masks (keyed by OS TID).
+    priv thread_affinities: Map<u64, u64>
+    /// Per-file-handle I/O priority hints (keyed by generational `NtdllState` handle).
+    priv file_io_priority: Map<u64, u32>
+    /// Rotating counter (`1..=0xFFFF`) for `GetTempFileName{A,W}` when `uUnique == 0`.
+    priv next_temp_file_id: u16
     /// Lazily-allocated guest `GetCommandLineA` buffer `(va, mapped_len)`.
     priv cmdline_a_va: u64
     priv cmdline_a_len: u64
@@ -480,6 +626,7 @@ pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
         last_debug_string: ""
         debug_string_count: 0
         pinned_modules: Set.new()
+        unhandled_exception_filter: 0
         tls_bits: [0u64; 17]
         tls_values: Map.new()
         tls_expansion_allocs: Vec.new()
@@ -488,8 +635,13 @@ pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
         fls_callbacks: Map.new()
         fls_values: Map.new()
         named_sync: Map.new()
-        tp_works: Map.new()
-        next_tp_work: 0x0080_0000
+        tp_objects: win32_rt_base.HandleTable.with_capacity(16)
+        write_watches: Vec.new()
+        wait_addr_table_va: 0
+        wait_addr_table_len: 0
+        thread_affinities: Map.new()
+        file_io_priority: Map.new()
+        next_temp_file_id: 1u16
         cmdline_a_va: 0
         cmdline_a_len: 0
         cmdline_w_va: 0
@@ -536,10 +688,44 @@ pub fn Kernel32State.live_env_block_count(state: Kernel32State) -> u64 {
 
 /// Number of queued (pending) callbacks for threadpool work handle `pwk` (`0` if invalid).
 pub fn Kernel32State.pending_work_count(state: Kernel32State, pwk: u64) -> u64 {
-    match state.tp_works.get_cloned(pwk) {
-        .Some(w) => w.pending
-        .None => 0
+    let .Some(raw) = untag_tp_handle(pwk) else { return 0 }
+    match state.tp_objects.get(raw) {
+        .Some(.Work(entry)) => entry.work.pending
+        _ => 0
     }
+}
+
+/// Number of live threadpool objects currently tracked by `state`.
+pub fn Kernel32State.tp_object_count(state: Kernel32State) -> u64 {
+    state.tp_objects.object_count()
+}
+
+/// Number of live `MEM_WRITE_WATCH` reservations currently tracked by `state`.
+pub fn Kernel32State.write_watch_count(state: Kernel32State) -> u64 {
+    state.write_watches.len()
+}
+
+/// Lazily allocate and return the immutable 4 KiB 512-bucket atomic wait table VA
+/// used by `WaitOnAddress` / `WakeByAddress*` (freed by `Kernel32State.destroy`).
+/// Embedding runners supporting multithreading may cache this VA and call the
+/// `*_with_table` helpers without holding `Kernel32State`'s lock across a wait.
+pub fn Kernel32State.ensure_wait_addr_table(
+    mut state: Kernel32State,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0
+    }
+    if state.wait_addr_table_va != 0 {
+        return state.wait_addr_table_va
+    }
+    let .Some((va, mapped)) = guest_vm_alloc_rw(DEFAULT_SCRATCH_BYTES) else { return 0 }
+    if (try port_guest_mem.zero(va, DEFAULT_SCRATCH_BYTES)).is_err() {
+        let _ = guest_vm_free(va, mapped)
+        return 0
+    }
+    state.wait_addr_table_va = va
+    state.wait_addr_table_len = mapped
+    va
 }
 
 /// Release all guest allocations owned by `Kernel32State` (cached command-line
@@ -578,7 +764,16 @@ pub fn Kernel32State.destroy(
     state.fls_callbacks.clear()
     state.fls_values.clear()
     state.named_sync.clear()
-    state.tp_works.clear()
+    state.tp_objects = win32_rt_base.HandleTable.new()
+    state.write_watches.clear()
+    if state.wait_addr_table_va != 0 {
+        let _ = guest_vm_free(state.wait_addr_table_va, state.wait_addr_table_len)
+        state.wait_addr_table_va = 0
+        state.wait_addr_table_len = 0
+    }
+    state.thread_affinities.clear()
+    state.file_io_priority.clear()
+    state.unhandled_exception_filter = 0
     state.env.clear()
     state.pinned_modules.clear()
     if state.scratch_va != 0 {
@@ -607,6 +802,10 @@ priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
 
 priv fn align_up64(val: u64, align: u64) -> Option<u64> {
     (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+priv fn align_down64(val: u64, align: u64) -> u64 {
+    val & (std.u64.MAX ^ (align - 1))
 }
 
 priv fn host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {

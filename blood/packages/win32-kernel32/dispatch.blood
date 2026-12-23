@@ -6,7 +6,7 @@
 namespace win32_kernel32
 
 // ---------------------------------------------------------------------------
-// Export IDs and name catalog (191 implemented `kernel32`/`kernelbase` exports)
+// Export IDs and name catalog (228 implemented `kernel32`/`kernelbase` exports)
 // ---------------------------------------------------------------------------
 
 // Memory & heap (0..15)
@@ -212,11 +212,50 @@ pub const EXP_RTL_ADD_FUNCTION_TABLE: u32 = 188
 pub const EXP_RTL_DELETE_FUNCTION_TABLE: u32 = 189
 pub const EXP_RAISE_EXCEPTION: u32 = 190
 
+// Exception filters, write-watch, WaitOnAddress, threadpool, SLIST, affinity, file info (191..227)
+pub const EXP_SET_UNHANDLED_EXCEPTION_FILTER: u32 = 191
+pub const EXP_UNHANDLED_EXCEPTION_FILTER: u32 = 192
+pub const EXP_GET_WRITE_WATCH: u32 = 193
+pub const EXP_RESET_WRITE_WATCH: u32 = 194
+pub const EXP_WAIT_ON_ADDRESS: u32 = 195
+pub const EXP_WAKE_BY_ADDRESS_SINGLE: u32 = 196
+pub const EXP_WAKE_BY_ADDRESS_ALL: u32 = 197
+pub const EXP_CREATE_THREADPOOL: u32 = 198
+pub const EXP_CLOSE_THREADPOOL: u32 = 199
+pub const EXP_SET_THREADPOOL_THREAD_MAXIMUM: u32 = 200
+pub const EXP_SET_THREADPOOL_THREAD_MINIMUM: u32 = 201
+pub const EXP_CREATE_THREADPOOL_CLEANUP_GROUP: u32 = 202
+pub const EXP_CLOSE_THREADPOOL_CLEANUP_GROUP: u32 = 203
+pub const EXP_CLOSE_THREADPOOL_CLEANUP_GROUP_MEMBERS: u32 = 204
+pub const EXP_TRY_SUBMIT_THREADPOOL_CALLBACK: u32 = 205
+pub const EXP_CREATE_THREADPOOL_TIMER: u32 = 206
+pub const EXP_SET_THREADPOOL_TIMER: u32 = 207
+pub const EXP_IS_THREADPOOL_TIMER_SET: u32 = 208
+pub const EXP_WAIT_FOR_THREADPOOL_TIMER_CALLBACKS: u32 = 209
+pub const EXP_CLOSE_THREADPOOL_TIMER: u32 = 210
+pub const EXP_CREATE_THREADPOOL_WAIT: u32 = 211
+pub const EXP_SET_THREADPOOL_WAIT: u32 = 212
+pub const EXP_WAIT_FOR_THREADPOOL_WAIT_CALLBACKS: u32 = 213
+pub const EXP_CLOSE_THREADPOOL_WAIT: u32 = 214
+pub const EXP_INITIALIZE_SLIST_HEAD: u32 = 215
+pub const EXP_INTERLOCKED_PUSH_ENTRY_SLIST: u32 = 216
+pub const EXP_INTERLOCKED_POP_ENTRY_SLIST: u32 = 217
+pub const EXP_INTERLOCKED_FLUSH_SLIST: u32 = 218
+pub const EXP_QUERY_DEPTH_SLIST: u32 = 219
+pub const EXP_GET_THREAD_GROUP_AFFINITY: u32 = 220
+pub const EXP_SET_THREAD_GROUP_AFFINITY: u32 = 221
+pub const EXP_SET_THREAD_AFFINITY_MASK: u32 = 222
+pub const EXP_GET_TEMP_FILE_NAME_A: u32 = 223
+pub const EXP_GET_TEMP_FILE_NAME_W: u32 = 224
+pub const EXP_GET_FILE_INFORMATION_BY_HANDLE_EX: u32 = 225
+pub const EXP_SET_FILE_INFORMATION_BY_HANDLE: u32 = 226
+pub const EXP_GET_EXIT_CODE_THREAD: u32 = 227
+
 /// Total number of distinct implemented `kernel32`/`kernelbase` exports.
-pub const KERNEL32_EXPORT_COUNT: u32 = 191
+pub const KERNEL32_EXPORT_COUNT: u32 = 228
 
 /// Canonical ordered export names indexed by export ID (`0..KERNEL32_EXPORT_COUNT`).
-pub const KERNEL32_EXPORT_NAMES: [str; 191] = [
+pub const KERNEL32_EXPORT_NAMES: [str; 228] = [
     "VirtualAlloc",
     "VirtualFree",
     "VirtualProtect",
@@ -408,6 +447,43 @@ pub const KERNEL32_EXPORT_NAMES: [str; 191] = [
     "RtlAddFunctionTable",
     "RtlDeleteFunctionTable",
     "RaiseException",
+    "SetUnhandledExceptionFilter",
+    "UnhandledExceptionFilter",
+    "GetWriteWatch",
+    "ResetWriteWatch",
+    "WaitOnAddress",
+    "WakeByAddressSingle",
+    "WakeByAddressAll",
+    "CreateThreadpool",
+    "CloseThreadpool",
+    "SetThreadpoolThreadMaximum",
+    "SetThreadpoolThreadMinimum",
+    "CreateThreadpoolCleanupGroup",
+    "CloseThreadpoolCleanupGroup",
+    "CloseThreadpoolCleanupGroupMembers",
+    "TrySubmitThreadpoolCallback",
+    "CreateThreadpoolTimer",
+    "SetThreadpoolTimer",
+    "IsThreadpoolTimerSet",
+    "WaitForThreadpoolTimerCallbacks",
+    "CloseThreadpoolTimer",
+    "CreateThreadpoolWait",
+    "SetThreadpoolWait",
+    "WaitForThreadpoolWaitCallbacks",
+    "CloseThreadpoolWait",
+    "InitializeSListHead",
+    "InterlockedPushEntrySList",
+    "InterlockedPopEntrySList",
+    "InterlockedFlushSList",
+    "QueryDepthSList",
+    "GetThreadGroupAffinity",
+    "SetThreadGroupAffinity",
+    "SetThreadAffinityMask",
+    "GetTempFileNameA",
+    "GetTempFileNameW",
+    "GetFileInformationByHandleEx",
+    "SetFileInformationByHandle",
+    "GetExitCodeThread",
 ]
 
 /// Look up the numeric export ID for a `kernel32`/`kernelbase` symbol name.
@@ -881,6 +957,119 @@ pub fn dispatch_kernel32_by_id(
         EXP_RAISE_EXCEPTION => raise_exception(
             args.u32(0), args.u32(1), args.u32(2), args.arg(3),
         )
+        EXP_SET_UNHANDLED_EXCEPTION_FILTER => .Return64(set_unhandled_exception_filter(
+            mut state, args.arg(0),
+        ))
+        EXP_UNHANDLED_EXCEPTION_FILTER => reti32(unhandled_exception_filter(
+            state, args.arg(0),
+        ))
+        EXP_GET_WRITE_WATCH => ret32(get_write_watch(
+            mut state, nt, args.u32(0), args.arg(1), args.arg(2),
+            args.arg(3), args.arg(4), args.arg(5),
+        ))
+        EXP_RESET_WRITE_WATCH => ret32(reset_write_watch(
+            mut state, nt, args.arg(0), args.arg(1),
+        ))
+        EXP_WAIT_ON_ADDRESS => ret32(wait_on_address(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.u32(3),
+        ))
+        EXP_WAKE_BY_ADDRESS_SINGLE => {
+            wake_by_address_single(state, args.arg(0))
+            .Return64(0)
+        }
+        EXP_WAKE_BY_ADDRESS_ALL => {
+            wake_by_address_all(state, args.arg(0))
+            .Return64(0)
+        }
+        EXP_CREATE_THREADPOOL => .Return64(create_threadpool(mut state, args.arg(0)))
+        EXP_CLOSE_THREADPOOL => {
+            close_threadpool(mut state, args.arg(0))
+            .Return64(0)
+        }
+        EXP_SET_THREADPOOL_THREAD_MAXIMUM => {
+            set_threadpool_thread_maximum(mut state, args.arg(0), args.u32(1))
+            .Return64(0)
+        }
+        EXP_SET_THREADPOOL_THREAD_MINIMUM => ret32(set_threadpool_thread_minimum(
+            mut state, args.arg(0), args.u32(1),
+        ))
+        EXP_CREATE_THREADPOOL_CLEANUP_GROUP => .Return64(create_threadpool_cleanup_group(mut state))
+        EXP_CLOSE_THREADPOOL_CLEANUP_GROUP => {
+            close_threadpool_cleanup_group(mut state, args.arg(0))
+            .Return64(0)
+        }
+        EXP_CLOSE_THREADPOOL_CLEANUP_GROUP_MEMBERS => {
+            close_threadpool_cleanup_group_members(
+                mut state, mut nt, args.arg(0), args.u32(1), args.arg(2),
+            )
+            .Return64(0)
+        }
+        EXP_TRY_SUBMIT_THREADPOOL_CALLBACK => ret32(try_submit_threadpool_callback(
+            mut state, args.arg(0), args.arg(1), args.arg(2),
+        ))
+        EXP_CREATE_THREADPOOL_TIMER => .Return64(create_threadpool_timer(
+            mut state, args.arg(0), args.arg(1), args.arg(2),
+        ))
+        EXP_SET_THREADPOOL_TIMER => {
+            set_threadpool_timer(mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3))
+            .Return64(0)
+        }
+        EXP_IS_THREADPOOL_TIMER_SET => ret32(is_threadpool_timer_set(state, args.arg(0)))
+        EXP_WAIT_FOR_THREADPOOL_TIMER_CALLBACKS => {
+            wait_for_threadpool_timer_callbacks(mut state, args.arg(0), args.u32(1))
+            .Return64(0)
+        }
+        EXP_CLOSE_THREADPOOL_TIMER => {
+            close_threadpool_timer(mut state, args.arg(0))
+            .Return64(0)
+        }
+        EXP_CREATE_THREADPOOL_WAIT => .Return64(create_threadpool_wait(
+            mut state, args.arg(0), args.arg(1), args.arg(2),
+        ))
+        EXP_SET_THREADPOOL_WAIT => {
+            set_threadpool_wait(mut state, mut nt, args.arg(0), args.arg(1), args.arg(2))
+            .Return64(0)
+        }
+        EXP_WAIT_FOR_THREADPOOL_WAIT_CALLBACKS => {
+            wait_for_threadpool_wait_callbacks(mut state, mut nt, args.arg(0), args.u32(1))
+            .Return64(0)
+        }
+        EXP_CLOSE_THREADPOOL_WAIT => {
+            close_threadpool_wait(mut state, mut nt, args.arg(0))
+            .Return64(0)
+        }
+        EXP_INITIALIZE_SLIST_HEAD => {
+            initialize_slist_head(args.arg(0))
+            .Return64(0)
+        }
+        EXP_INTERLOCKED_PUSH_ENTRY_SLIST => .Return64(interlocked_push_entry_slist(
+            args.arg(0), args.arg(1),
+        ))
+        EXP_INTERLOCKED_POP_ENTRY_SLIST => .Return64(interlocked_pop_entry_slist(args.arg(0)))
+        EXP_INTERLOCKED_FLUSH_SLIST => .Return64(interlocked_flush_slist(args.arg(0)))
+        EXP_QUERY_DEPTH_SLIST => .Return64(query_depth_slist(args.arg(0)).to_u64())
+        EXP_GET_THREAD_GROUP_AFFINITY => ret32(get_thread_group_affinity(
+            state, nt, args.arg(0), args.arg(1),
+        ))
+        EXP_SET_THREAD_GROUP_AFFINITY => ret32(set_thread_group_affinity(
+            mut state, nt, args.arg(0), args.arg(1), args.arg(2),
+        ))
+        EXP_SET_THREAD_AFFINITY_MASK => .Return64(set_thread_affinity_mask(
+            mut state, nt, args.arg(0), args.arg(1),
+        ))
+        EXP_GET_TEMP_FILE_NAME_A => ret32(get_temp_file_name_a(
+            mut state, nt, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        ))
+        EXP_GET_TEMP_FILE_NAME_W => ret32(get_temp_file_name_w(
+            mut state, nt, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        ))
+        EXP_GET_FILE_INFORMATION_BY_HANDLE_EX => ret32(get_file_information_by_handle_ex(
+            mut state, nt, args.arg(0), args.u32(1), args.arg(2), args.u32(3),
+        ))
+        EXP_SET_FILE_INFORMATION_BY_HANDLE => ret32(set_file_information_by_handle(
+            mut state, mut nt, args.arg(0), args.u32(1), args.arg(2), args.u32(3),
+        ))
+        EXP_GET_EXIT_CODE_THREAD => ret32(get_exit_code_thread(args.arg(0), args.arg(1)))
         _ => .Unimplemented
     }
 }
