@@ -1555,14 +1555,26 @@ priv fn run_jit_loop_impl(
             continue
         }
 
+        let force_frozen_tsc = ctx.tsc_frozen || ctx.tsc_aux != 0u32
+        let saved_tsc_mode = cpu.jx.tsc_mode
+        if force_frozen_tsc {
+            cpu.jx.tsc_mode = x86_cpu.TSC_MODE_FROZEN
+        }
         let res: BlockExecResult = if eff_opts.pin_regs {
             let saved_tbl = cpu.jx.table
             cpu.jx.table = pinned_rt.ctx_addr()
-            let r = exec_block_pinned_with_buf(pinned_bank.enter(), host_addr, cpu_buf, mut cpu, remaining)?
+            let r_res = try exec_block_pinned_with_buf(pinned_bank.enter(), host_addr, cpu_buf, mut cpu, remaining)
             cpu.jx.table = saved_tbl
-            r
+            if force_frozen_tsc {
+                cpu.jx.tsc_mode = saved_tsc_mode
+            }
+            r_res?
         } else {
-            exec_block_with_buf(host_addr, cpu_buf, mut cpu, remaining)?
+            let r_res = try exec_block_with_buf(host_addr, cpu_buf, mut cpu, remaining)
+            if force_frozen_tsc {
+                cpu.jx.tsc_mode = saved_tsc_mode
+            }
+            r_res?
         }
         blocks_entered += 1u64
         steps += res.insns_executed

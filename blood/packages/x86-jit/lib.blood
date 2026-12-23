@@ -230,6 +230,26 @@ pub struct JitOptions {
     /// checked on every backward branch and indirect-CF stub entry). Set `false` for exact
     /// mid-chain `StepLimit` checks on forward blocks.
     pub budget_light: bool = false
+    /// Optional host ARM64 CPU feature bitmask matching `port_guest_mem.CPU_FEAT_*`
+    /// (`ECV`, `CRC32`, `AES`, `SHA256`). Defaults to `0` so AOT output stays
+    /// strictly portable unless the caller opts in.
+    pub cpu_feats: u32 = 0u32
+}
+
+priv fn opts_has_ecv(opts: JitOptions) -> bool {
+    (opts.cpu_feats & port_guest_mem.CPU_FEAT_ECV) != 0u32
+}
+
+priv fn opts_has_crc32(opts: JitOptions) -> bool {
+    (opts.cpu_feats & port_guest_mem.CPU_FEAT_CRC32) != 0u32
+}
+
+priv fn opts_has_aes(opts: JitOptions) -> bool {
+    (opts.cpu_feats & port_guest_mem.CPU_FEAT_AES) != 0u32
+}
+
+priv fn opts_has_sha256(opts: JitOptions) -> bool {
+    (opts.cpu_feats & port_guest_mem.CPU_FEAT_SHA256) != 0u32
 }
 
 /// Default `JitOptions`: 64 insns, 16 Ki words, TSO enabled, `stack_tso` enabled,
@@ -714,7 +734,15 @@ priv fn prescan_pinned_block(insns: [x86_ir.DecodedInsn], max_insns: u32) -> (bo
                 }
             }
         }
-        if ins.mnemonic == .Jmp || ins.mnemonic == .Call || !x86_interp.jcc_cond(ins.mnemonic).is_none() {
+        if ins.mnemonic == .Jmp
+            || ins.mnemonic == .Call
+            || ins.mnemonic == .Jrcxz
+            || ins.mnemonic == .Jecxz
+            || ins.mnemonic == .Loop
+            || ins.mnemonic == .Loope
+            || ins.mnemonic == .Loopne
+            || !x86_interp.jcc_cond(ins.mnemonic).is_none()
+        {
             if ins.op_count == 1u8 {
                 let op0 = ins.op(0u8)
                 if (op0.kind == .NearBranch || op0.kind == .Imm) && op0.imm <= ins.ip {
@@ -1211,6 +1239,9 @@ priv fn lower_one_insn(
             return step
         }
     }
+    if try_lower_string_op(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
     if check_insn_common(ins) is .Some(reason) {
         return .Bailout(reason)
     }
@@ -1229,6 +1260,9 @@ priv fn lower_one_insn(
     if try_lower_cf(mut em, ins, done_count) is .Some(step) {
         return step
     }
+    if try_lower_misc_int(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
     if try_lower_int(mut em, ins) is .Some(step) {
         return step
     }
@@ -1236,6 +1270,9 @@ priv fn lower_one_insn(
         return step
     }
     if try_lower_neon_sse(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    if try_lower_sse_ext(mut em, ins, done_count) is .Some(step) {
         return step
     }
     .Bailout(.UnsupportedMnemonic { mnemonic: ins.mnemonic })

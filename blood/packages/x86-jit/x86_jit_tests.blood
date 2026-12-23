@@ -327,13 +327,13 @@ test "pure compile block honest bailouts and mixed prefix termination" {
     assert (compile_block_outcome([ud], opts)?) is .Bailout { at_rip: 0x1040u64, .. }
 
     let div_i = x86_decode_mini.decode([0x48u8, 0xF7u8, 0xF1u8], 0x1050u64)?
-    assert (compile_block_outcome([div_i], opts)?) is .Bailout { at_rip: 0x1050u64, .. }
+    assert (compile_block([div_i], opts)?).insn_count == 1u32
 
     let idiv_i = x86_decode_mini.decode([0x48u8, 0xF7u8, 0xF9u8], 0x1060u64)?
-    assert (compile_block_outcome([idiv_i], opts)?) is .Bailout { at_rip: 0x1060u64, .. }
+    assert (compile_block([idiv_i], opts)?).insn_count == 1u32
 
     let imul1 = x86_decode_mini.decode([0x48u8, 0xF7u8, 0xE9u8], 0x1070u64)?
-    assert (compile_block_outcome([imul1], opts)?) is .Bailout { at_rip: 0x1070u64, reason: .UnsupportedOperand }
+    assert (compile_block([imul1], opts)?).insn_count == 1u32
 
     // Invalid `LOCK add rax, rbx` (register dest), `REP movsb`, `REPNE scasb`, string `movsd` bail out;
     // valid `LOCK add [rax], rbx` and memory `xchg [rax], rbx` compile directly in unified `x86_jit`.
@@ -359,7 +359,7 @@ test "pure compile block honest bailouts and mixed prefix termination" {
     assert (compile_block([lock_add_mem], opts)?).insn_count == 1u32
 
     let rep_movsb = x86_decode_mini.decode([0xF3u8, 0xA4u8], 0x1090u64)?
-    assert (compile_block_outcome([rep_movsb], opts)?) is .Bailout { at_rip: 0x1090u64, reason: .UnsupportedPrefix { .. } }
+    assert (compile_block([rep_movsb], opts)?).insn_count == 1u32
 
     let repne_scasb = x86_decode_mini.decode([0xF2u8, 0xAEu8], 0x10A0u64)?
     assert (compile_block_outcome([repne_scasb], opts)?) is .Bailout { at_rip: 0x10A0u64, reason: .UnsupportedPrefix { .. } }
@@ -368,7 +368,7 @@ test "pure compile block honest bailouts and mixed prefix termination" {
     assert (compile_block([xchg_m], opts)?).insn_count == 1u32
 
     let movsd_str = x86_decode_mini.decode([0xA5u8], 0x10C0u64)?
-    assert (compile_block_outcome([movsd_str], opts)?) is .Bailout { at_rip: 0x10C0u64, reason: .UnsupportedOperand }
+    assert (compile_block([movsd_str], opts)?).insn_count == 1u32
 
     // `GS:` and `FS:` on memory load bail out; `GS:` on `LEA` is ignored and compiles.
     let mov_gs = x86_decode_mini.decode([0x65u8, 0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x30u8, 0u8, 0u8, 0u8], 0x10D0u64)?
@@ -1109,9 +1109,9 @@ test "parity mixed supported and bailout blocks and host target hooks" {
         let init_data: [u8; 8] = [100u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
         let (res, out_cpu) = run_parity(code.view_of(), init, init_data, ctx, 64u64, true)?
         assert res.stop == .Returned
-        // `lock add qword [rdi], 5` now compiles directly in unified `x86_jit`;
-        // only `div`, `cpuid`, and `mov r9, gs:[0x30]` (with `gs_teb = false`) bail out.
-        assert res.jit_insns > 0u64 && res.interp_insns == 3u64 && res.bailouts == 3u64
+        // `div` and `lock add qword [rdi], 5` now compile directly in unified `x86_jit`;
+        // only `cpuid` and `mov r9, gs:[0x30]` (with `gs_teb = false`) bail out.
+        assert res.jit_insns > 0u64 && res.interp_insns == 2u64 && res.bailouts == 2u64
         assert out_cpu.gpr[x86_cpu.GPR_R8] == 14u64
         assert out_cpu.gpr[x86_cpu.GPR_R10] == 2u64
         assert out_cpu.gpr[x86_cpu.GPR_R9] == 0xCAFE_1234_5678_9ABCu64
@@ -3897,5 +3897,41 @@ test "phase 1d pinned execution lazy xmm ymm vzeroupper chaining budget and lse2
 
         let (nv_after, _) = port_guest_mem.capture_nv()
         assert nv_before.regs == nv_after.regs
+    }
+}
+
+test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 19 kinds near and far" {
+    let bank_base = 0x1_0000_0000u64
+    let bank = PinnedStubBank.from_offsets(bank_base, emit_pinned_stub_bank_words(bank_base)?.offs)
+    let kinds: [FastThunkKind; 19] = [
+        .GetCurrentThreadId,
+        .GetCurrentProcessId,
+        .GetLastError,
+        .SetLastError,
+        .TlsGetValue,
+        .TlsSetValue,
+        .QueryPerformanceCounter,
+        .QueryPerformanceFrequency,
+        .GetTickCount64,
+        .EnterCriticalSection,
+        .LeaveCriticalSection,
+        .TryEnterCriticalSection,
+        .AcquireSRWLockExclusive,
+        .TryAcquireSRWLockExclusive,
+        .ReleaseSRWLockExclusive,
+        .AcquireSRWLockShared,
+        .TryAcquireSRWLockShared,
+        .ReleaseSRWLockShared,
+        .SwitchToThread,
+    ]
+    for vbase in [bank_base + 0x1000u64, 0x4000_0000_0000u64] {
+        for feats in [0u32, port_guest_mem.CPU_FEAT_ECV] {
+            for k in kinds {
+                let a = a64_encode.Asm.new(vbase, FAST_THUNK_MAX_WORDS)
+                let n = emit_fast_thunk_into(mut a, 0xDEAD_BEEF_CAFE_BABEu64, k, bank, feats)
+                assert !a.overflow()
+                assert n > 0u32 && n.to_u64() <= FAST_THUNK_MAX_WORDS
+            }
+        }
     }
 }

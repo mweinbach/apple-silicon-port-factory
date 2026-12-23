@@ -1,0 +1,464 @@
+/// Phase 1E zero-spill inline host fast thunks for the register-pinned ABI.
+///
+/// Kept in a standalone module (outside `PinnedStubBank`) so `PinnedStubBank`'s
+/// 12 existing stub indices, offsets, and `AOT_STUB_*` table remain unchanged.
+///
+/// # Entry & Exit ABI (pinned mode only)
+///
+/// - Caller already pushed `ret_rip` onto `[RSP]` (`x23`).
+/// - Pinned registers: `x19 = RAX`, `x20 = RCX`, `x21 = RDX`, `x22 = RBX`,
+///   `x23 = RSP`, `x15 = cpu: *mut Cpu`, `x8 = XBUD`, `x9..x14 = R10..R15`,
+///   `x24..x28 = RBP..R9`, `v16..v31 = XMM0..15`.
+/// - Scratch: `x0..x7`, `x16`, `x17`, `NZCV`. NEVER touches `x18` or `v0..v31`.
+/// - **Success:** writes return value (if any) to `x19` (`RAX`/`EAX`), pops
+///   `x0 = [x23], #8`, sets `w1 = STUB_NO_IC_SITE`, and branches to
+///   `bank.ret_ras()` (direct `B` when within `±128 MiB`, else indirect via `StubCtx`).
+/// - **Fallback / bail:** leaves ALL pinned guest registers (including `x19`,
+///   `x20`, `x21`, and `x23` with `ret_rip` still on `[RSP]`) untouched, sets
+///   `x0 = guest_va`, `w6 = BlockExitReason.Call (4)`, and branches to
+///   `bank.exit()` so the host runner pops `ret_rip` and dispatches the real
+///   Win32 handler identically to a normal `HostCall`.
+///
+/// # Layout compatibility (`win32_abi_core` & `win32_rt_base`)
+///
+/// - `TEB`: `ClientId.UniqueProcess = +0x40`, `ClientId.UniqueThread = +0x48`,
+///   `LastErrorValue = +0x68`, `TlsSlots[64] = +0x1480` (checked against
+///   `StubCtx.STUB_CTX_OFF_FAST_TLS_MASK`). Writes to `TEB + 0x68` set
+///   `StubCtx.STUB_CTX_OFF_FAST_LAST_ERR_DIRTY = 1` so `x86_jit_exec` mirrors
+///   `LastErrorValue` back to `x86_exec.TLS_SLOT_LAST_ERROR` on burst exit.
+/// - `CRITICAL_SECTION`: `LockCount = +0x08` (`u32`, `0xFFFF_FFFF` unlocked,
+///   `0` locked), `RecursionCount = +0x0C` (`u32`), `OwningThread = +0x10` (`u64`,
+///   normalized host OS TID loaded from `StubCtx.STUB_CTX_OFF_FAST_OS_TID` —
+///   matching `win32_rt_base.current_tid()`, NOT synthetic `TEB + 0x48`).
+/// - `SRWLOCK`: `+0x00` (`u64`, bit 63 = exclusive, bit 62 = writer-wait,
+///   bits 61..0 = reader count incremented by 1).
+namespace x86_jit
+
+/// Maximum 32-bit ARM64 instruction words emitted for one fast-thunk stub.
+pub const FAST_THUNK_MAX_WORDS: u64 = 64u64
+
+priv const FT_RAX: u32 = 19u32
+priv const FT_RCX: u32 = 20u32
+priv const FT_RDX: u32 = 21u32
+priv const FT_RSP: u32 = 23u32
+
+priv const TEB_OFF_PID: u32 = 0x40u32
+priv const TEB_OFF_TID: u32 = 0x48u32
+priv const TEB_OFF_LAST_ERROR: u32 = 0x68u32
+priv const TEB_OFF_TLS_SLOTS: u32 = 0x1480u32
+
+priv const CS_OFF_LOCK_COUNT: u32 = 0x08u32
+priv const CS_OFF_REC_COUNT: u32 = 0x0Cu32
+priv const CS_OFF_OWNER: u32 = 0x10u32
+
+priv const SRW_EXCL_BIT: u64 = 0x8000_0000_0000_0000u64
+priv const SRW_EXCL_OR_WAIT: u64 = 0xC000_0000_0000_0000u64
+priv const SRW_READER_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
+
+/// Win32 leaf API kind eligible for a zero-spill inline pinned fast thunk.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum FastThunkKind {
+    GetCurrentThreadId
+    GetCurrentProcessId
+    GetLastError
+    SetLastError
+    TlsGetValue
+    TlsSetValue
+    QueryPerformanceCounter
+    QueryPerformanceFrequency
+    GetTickCount64
+    EnterCriticalSection
+    LeaveCriticalSection
+    TryEnterCriticalSection
+    AcquireSRWLockExclusive
+    TryAcquireSRWLockExclusive
+    ReleaseSRWLockExclusive
+    AcquireSRWLockShared
+    TryAcquireSRWLockShared
+    ReleaseSRWLockShared
+    SwitchToThread
+}
+
+/// Emitted fast-thunk placement record (32 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct FastThunkEntry {
+    pub guest_va: u64
+    pub host_addr: u64
+    pub host_bytes: u32
+    pub kind: FastThunkKind
+}
+
+/// Emit a tail jump to `target_va` (direct `B` if within `±128 MiB`, else indirect via `StubCtx`).
+priv fn ft_jump_stub(mut a: a64_encode.Asm, target_va: u64, ctx_off: u64) {
+    let cur_va = a.vbase() + a.pos() * 4u64
+    if target_va != 0u64 && encode_chain_branch(cur_va, target_va).is_some() {
+        a.b_to(target_va)
+        return
+    }
+    a.ldr(64u32, 17u32, PINNED_CPU_REG, O_TABLE)
+    a.ldr(64u32, 17u32, 17u32, ctx_off.to_u32())
+    a.br(17u32)
+}
+
+priv fn ft_emit_return(mut a: a64_encode.Asm, ret_ras_va: u64) {
+    a.ldr_post(0u32, FT_RSP, 8i32)
+    a.movn(false, 1u32, 0u32, 0u32) // STUB_NO_IC_SITE
+    ft_jump_stub(mut a, ret_ras_va, STUB_CTX_OFF_STUB_RET_RAS)
+}
+
+priv fn ft_emit_bail_tail(mut a: a64_encode.Asm, guest_va: u64, exit_va: u64) {
+    a.mov_imm(true, 0u32, guest_va)
+    a.movz(false, 6u32, BlockExitReason.Call.to_u64().to_u32(), 0u32)
+    ft_jump_stub(mut a, exit_va, STUB_CTX_OFF_STUB_EXIT)
+}
+
+priv fn ft_emit_cntvct_ordered(mut a: a64_encode.Asm, dst: u32, cpu_feats: u32) {
+    if (cpu_feats & port_guest_mem.CPU_FEAT_ECV) != 0u32 {
+        a.dsb_ishld()
+        a.mrs_cntvctss(dst)
+    } else {
+        a.isb()
+        a.mrs_cntvct(dst)
+    }
+}
+
+priv fn ft_mark_last_err_dirty(mut a: a64_encode.Asm, ctx_reg: u32, tmp: u32) {
+    a.movz(true, tmp, 1u32, 0u32)
+    a.str(64u32, tmp, ctx_reg, STUB_CTX_OFF_FAST_LAST_ERR_DIRTY.to_u32())
+}
+
+priv fn ft_bind_all(mut a: a64_encode.Asm, bails: Vec<u64>) {
+    for b in bails {
+        a.bind(b)
+    }
+}
+
+/// Emit the zero-spill pinned-ABI ARM64 fast thunk for `(guest_va, kind)` into `a`
+/// (anchored at `a.vbase()`), targeting `bank.ret_ras()` / `bank.exit()`.
+/// Returns the number of 32-bit words appended.
+pub fn emit_fast_thunk_into(
+    mut a: a64_encode.Asm,
+    guest_va: u64,
+    kind: FastThunkKind,
+    bank: PinnedStubBank,
+    cpu_feats: u32,
+) -> u32 {
+    let start = a.pos()
+    let ret_ras = bank.ret_ras()
+    let exit_va = bank.exit()
+    let bails: Vec<u64> = []
+
+    match kind {
+        .GetCurrentThreadId => {
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
+            bails.push(a.cbz(true, 0u32))
+            a.ldr(64u32, 1u32, 0u32, TEB_OFF_TID)
+            bails.push(a.cbz(true, 1u32))
+            a.mov_rr(false, 2u32, 1u32)
+            let use_lo = a.cbnz(false, 2u32)
+            a.lsr_i(true, 2u32, 1u32, 32u32)
+            a.bind(use_lo)
+            a.mov_rr(false, FT_RAX, 2u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .GetCurrentProcessId => {
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
+            let no_teb = a.cbz(true, 0u32)
+            a.ldr(32u32, 1u32, 0u32, TEB_OFF_PID)
+            let have_pid = a.cbnz(false, 1u32)
+            a.bind(no_teb)
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TABLE)
+            bails.push(a.cbz(true, 0u32))
+            a.ldr(32u32, 1u32, 0u32, STUB_CTX_OFF_FAST_PID.to_u32())
+            bails.push(a.cbz(false, 1u32))
+            a.bind(have_pid)
+            a.mov_rr(false, FT_RAX, 1u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .GetLastError => {
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
+            bails.push(a.cbz(true, 0u32))
+            a.ldr(32u32, FT_RAX, 0u32, TEB_OFF_LAST_ERROR)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .SetLastError => {
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
+            bails.push(a.cbz(true, 0u32))
+            a.ldr(64u32, 1u32, PINNED_CPU_REG, O_TABLE)
+            bails.push(a.cbz(true, 1u32))
+            a.str(32u32, FT_RCX, 0u32, TEB_OFF_LAST_ERROR)
+            ft_mark_last_err_dirty(mut a, 1u32, 2u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .TlsGetValue => {
+            a.mov_rr(false, 2u32, FT_RCX)
+            a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 2u32, 64u32, .Lsl0)
+            bails.push(a.bcond(a64_encode.HS))
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
+            bails.push(a.cbz(true, 0u32))
+            a.ldr(64u32, 1u32, PINNED_CPU_REG, O_TABLE)
+            bails.push(a.cbz(true, 1u32))
+            a.ldr(64u32, 3u32, 1u32, STUB_CTX_OFF_FAST_TLS_MASK.to_u32())
+            a.shiftv(true, 9u32, 3u32, 3u32, 2u32) // lsrv
+            bails.push(a.tbz(3u32, 0u32))
+            // `TlsGetValue` clears `LastErrorValue` to 0 on success.
+            a.str(32u32, R_ZR, 0u32, TEB_OFF_LAST_ERROR)
+            ft_mark_last_err_dirty(mut a, 1u32, 4u32)
+            a.addsub_rr(.W64, .Add, .No, 0u32, 0u32, 2u32, 3u32)
+            a.ldr(64u32, FT_RAX, 0u32, TEB_OFF_TLS_SLOTS)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .TlsSetValue => {
+            a.mov_rr(false, 2u32, FT_RCX)
+            a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 2u32, 64u32, .Lsl0)
+            bails.push(a.bcond(a64_encode.HS))
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
+            bails.push(a.cbz(true, 0u32))
+            a.ldr(64u32, 1u32, PINNED_CPU_REG, O_TABLE)
+            bails.push(a.cbz(true, 1u32))
+            a.ldr(64u32, 3u32, 1u32, STUB_CTX_OFF_FAST_TLS_MASK.to_u32())
+            a.shiftv(true, 9u32, 3u32, 3u32, 2u32)
+            bails.push(a.tbz(3u32, 0u32))
+            a.addsub_rr(.W64, .Add, .No, 0u32, 0u32, 2u32, 3u32)
+            a.str(64u32, FT_RDX, 0u32, TEB_OFF_TLS_SLOTS)
+            a.movz(false, FT_RAX, 1u32, 0u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .QueryPerformanceCounter => {
+            bails.push(a.cbz(true, FT_RCX))
+            ft_emit_cntvct_ordered(mut a, 1u32, cpu_feats)
+            a.str(64u32, 1u32, FT_RCX, 0u32)
+            a.movz(false, FT_RAX, 1u32, 0u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .QueryPerformanceFrequency => {
+            bails.push(a.cbz(true, FT_RCX))
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TABLE)
+            let no_ctx = a.cbz(true, 0u32)
+            a.ldr(64u32, 1u32, 0u32, STUB_CTX_OFF_FAST_QPC_FREQ.to_u32())
+            let have_freq = a.cbnz(true, 1u32)
+            a.bind(no_ctx)
+            a.mrs_cntfrq(1u32)
+            let nz = a.cbnz(true, 1u32)
+            a.movz(true, 1u32, 1u32, 0u32)
+            a.bind(nz)
+            a.bind(have_freq)
+            a.str(64u32, 1u32, FT_RCX, 0u32)
+            a.movz(false, FT_RAX, 1u32, 0u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .GetTickCount64 => {
+            a.mrs_cntfrq(1u32)
+            a.mov_imm(true, 2u32, APPLE_TSC_CNTFRQ_HZ)
+            a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 1u32, 2u32, 0u32)
+            bails.push(a.bcond(a64_encode.NE))
+            ft_emit_cntvct_ordered(mut a, 1u32, cpu_feats)
+            a.movz(true, 2u32, 24_000u32, 0u32)
+            a.udiv(true, FT_RAX, 1u32, 2u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .EnterCriticalSection | .TryEnterCriticalSection => {
+            let is_try = kind == .TryEnterCriticalSection
+            bails.push(a.cbz(true, FT_RCX))
+            stub_and_imm64(mut a, 0u32, FT_RCX, 7u64)
+            bails.push(a.cbnz(true, 0u32))
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TABLE)
+            bails.push(a.cbz(true, 0u32))
+            a.ldr(64u32, 1u32, 0u32, STUB_CTX_OFF_FAST_OS_TID.to_u32()) // x1 = tid
+            bails.push(a.cbz(true, 1u32))
+            // Check recursive acquisition (`owner == tid`).
+            a.ldr(64u32, 2u32, FT_RCX, CS_OFF_OWNER)
+            a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 2u32, 1u32, 0u32)
+            let not_owner = a.bcond(a64_encode.NE)
+            a.addsub_ri(.W64, .Add, .No, 4u32, FT_RCX, CS_OFF_REC_COUNT, .Lsl0)
+            a.ldar(32u32, 3u32, 4u32)
+            a.mov_imm(false, 5u32, 0x7FFF_FFFFu64)
+            a.addsub_rr(.W32, .Sub, .Yes, R_ZR, 3u32, 5u32, 0u32)
+            bails.push(a.bcond(a64_encode.HS))
+            a.addsub_ri(.W32, .Add, .No, 3u32, 3u32, 1u32, .Lsl0)
+            a.stlr(32u32, 3u32, 4u32)
+            if is_try {
+                a.movz(false, FT_RAX, 1u32, 0u32)
+            }
+            ft_emit_return(mut a, ret_ras)
+
+            // Uncontended acquisition: `casal w2 (= -1), wzr, [rcx + 8]`.
+            a.bind(not_owner)
+            a.addsub_ri(.W64, .Add, .No, 4u32, FT_RCX, CS_OFF_LOCK_COUNT, .Lsl0)
+            a.movn(false, 2u32, 0u32, 0u32) // 0xFFFF_FFFF = CS_UNLOCKED_U32
+            a.casal(32u32, 2u32, R_ZR, 4u32)
+            a.addsub_ri(.W32, .Add, .Yes, R_ZR, 2u32, 1u32, .Lsl0)
+            if is_try {
+                let won = a.bcond(a64_encode.EQ)
+                a.movz(false, FT_RAX, 0u32, 0u32)
+                ft_emit_return(mut a, ret_ras)
+                a.bind(won)
+            } else {
+                bails.push(a.bcond(a64_encode.NE))
+            }
+            a.str(64u32, 1u32, FT_RCX, CS_OFF_OWNER)
+            a.addsub_ri(.W64, .Add, .No, 4u32, FT_RCX, CS_OFF_REC_COUNT, .Lsl0)
+            a.movz(false, 3u32, 1u32, 0u32)
+            a.stlr(32u32, 3u32, 4u32)
+            if is_try {
+                a.movz(false, FT_RAX, 1u32, 0u32)
+            }
+            ft_emit_return(mut a, ret_ras)
+        }
+        .LeaveCriticalSection => {
+            bails.push(a.cbz(true, FT_RCX))
+            stub_and_imm64(mut a, 0u32, FT_RCX, 7u64)
+            bails.push(a.cbnz(true, 0u32))
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TABLE)
+            bails.push(a.cbz(true, 0u32))
+            a.ldr(64u32, 1u32, 0u32, STUB_CTX_OFF_FAST_OS_TID.to_u32())
+            bails.push(a.cbz(true, 1u32))
+            a.addsub_ri(.W64, .Add, .No, 4u32, FT_RCX, CS_OFF_OWNER, .Lsl0)
+            a.ldar(64u32, 2u32, 4u32)
+            a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 2u32, 1u32, 0u32)
+            bails.push(a.bcond(a64_encode.NE))
+            a.addsub_ri(.W64, .Add, .No, 5u32, FT_RCX, CS_OFF_REC_COUNT, .Lsl0)
+            a.ldar(32u32, 3u32, 5u32)
+            a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 3u32, 1u32, .Lsl0)
+            let unlock = a.bcond(a64_encode.LE)
+            a.addsub_ri(.W32, .Sub, .No, 3u32, 3u32, 1u32, .Lsl0)
+            a.stlr(32u32, 3u32, 5u32)
+            ft_emit_return(mut a, ret_ras)
+
+            a.bind(unlock)
+            a.str(32u32, R_ZR, FT_RCX, CS_OFF_REC_COUNT)
+            a.str(64u32, R_ZR, FT_RCX, CS_OFF_OWNER)
+            a.addsub_ri(.W64, .Add, .No, 4u32, FT_RCX, CS_OFF_LOCK_COUNT, .Lsl0)
+            a.movn(false, 2u32, 0u32, 0u32)
+            a.stlr(32u32, 2u32, 4u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .AcquireSRWLockExclusive | .TryAcquireSRWLockExclusive => {
+            let is_try = kind == .TryAcquireSRWLockExclusive
+            bails.push(a.cbz(true, FT_RCX))
+            stub_and_imm64(mut a, 0u32, FT_RCX, 7u64)
+            bails.push(a.cbnz(true, 0u32))
+            a.movz(true, 1u32, 0u32, 0u32)
+            a.mov_imm(true, 2u32, SRW_EXCL_BIT)
+            a.casal(64u32, 1u32, 2u32, FT_RCX)
+            if is_try {
+                let won = a.cbz(true, 1u32)
+                a.movz(false, FT_RAX, 0u32, 0u32)
+                ft_emit_return(mut a, ret_ras)
+                a.bind(won)
+                a.movz(false, FT_RAX, 1u32, 0u32)
+                ft_emit_return(mut a, ret_ras)
+            } else {
+                bails.push(a.cbnz(true, 1u32))
+                ft_emit_return(mut a, ret_ras)
+            }
+        }
+        .ReleaseSRWLockExclusive => {
+            bails.push(a.cbz(true, FT_RCX))
+            stub_and_imm64(mut a, 0u32, FT_RCX, 7u64)
+            bails.push(a.cbnz(true, 0u32))
+            // Fast path when uncontended (`cur == SRW_EXCL_BIT` -> `0`); bail if
+            // `SRW_WRITER_WAIT_BIT` is set or lock is not held exclusively.
+            a.mov_imm(true, 1u32, SRW_EXCL_BIT)
+            a.mov_imm(true, 2u32, SRW_EXCL_BIT)
+            a.casal(64u32, 1u32, R_ZR, FT_RCX)
+            a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 1u32, 2u32, 0u32)
+            bails.push(a.bcond(a64_encode.NE))
+            ft_emit_return(mut a, ret_ras)
+        }
+        .AcquireSRWLockShared | .TryAcquireSRWLockShared => {
+            let is_try = kind == .TryAcquireSRWLockShared
+            bails.push(a.cbz(true, FT_RCX))
+            stub_and_imm64(mut a, 0u32, FT_RCX, 7u64)
+            bails.push(a.cbnz(true, 0u32))
+            let retry = a.pos()
+            a.ldar(64u32, 1u32, FT_RCX)
+            stub_and_imm64(mut a, 2u32, 1u32, SRW_EXCL_OR_WAIT)
+            let contended = a.cbnz(true, 2u32)
+            a.mov_imm(true, 3u32, SRW_READER_MASK)
+            a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 1u32, 3u32, 0u32)
+            bails.push(a.bcond(a64_encode.EQ))
+            a.addsub_ri(.W64, .Add, .No, 2u32, 1u32, 1u32, .Lsl0)
+            a.mov_rr(true, 3u32, 1u32)
+            a.casal(64u32, 3u32, 2u32, FT_RCX)
+            a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 3u32, 1u32, 0u32)
+            let back = a.bcond(a64_encode.NE)
+            a.patch(back, retry)
+            if is_try {
+                a.movz(false, FT_RAX, 1u32, 0u32)
+            }
+            ft_emit_return(mut a, ret_ras)
+
+            if is_try {
+                a.bind(contended)
+                a.movz(false, FT_RAX, 0u32, 0u32)
+                ft_emit_return(mut a, ret_ras)
+            } else {
+                bails.push(contended)
+            }
+        }
+        .ReleaseSRWLockShared => {
+            bails.push(a.cbz(true, FT_RCX))
+            stub_and_imm64(mut a, 0u32, FT_RCX, 7u64)
+            bails.push(a.cbnz(true, 0u32))
+            let retry = a.pos()
+            a.ldar(64u32, 1u32, FT_RCX)
+            bails.push(a.tbnz(1u32, 63u32)) // SRW_EXCLUSIVE_BIT set -> bail
+            stub_and_imm64(mut a, 2u32, 1u32, SRW_READER_MASK)
+            bails.push(a.cbz(true, 2u32)) // zero readers -> bail
+            a.addsub_ri(.W64, .Sub, .No, 2u32, 1u32, 1u32, .Lsl0)
+            a.mov_rr(true, 3u32, 1u32)
+            a.casal(64u32, 3u32, 2u32, FT_RCX)
+            a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 3u32, 1u32, 0u32)
+            let back = a.bcond(a64_encode.NE)
+            a.patch(back, retry)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .SwitchToThread => {
+            a.ldr(32u32, 1u32, PINNED_CPU_REG, O_SWITCH_YIELD_CTR)
+            a.addsub_ri(.W32, .Add, .No, 1u32, 1u32, 1u32, .Lsl0)
+            a.str(32u32, 1u32, PINNED_CPU_REG, O_SWITCH_YIELD_CTR)
+            stub_and_imm64(mut a, 2u32, 1u32, 63u64)
+            bails.push(a.cbz(false, 2u32))
+            a.dmb_ish()
+            a.yield_hint()
+            a.movz(false, FT_RAX, 1u32, 0u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+    }
+
+    if !bails.is_empty() {
+        ft_bind_all(mut a, bails)
+        ft_emit_bail_tail(mut a, guest_va, exit_va)
+    }
+    (a.pos() - start).to_u32()
+}
+
+/// Emit one pinned-ABI inline fast thunk into `arena` under strict W^X.
+pub fn emit_fast_thunk(
+    guest_va: u64,
+    kind: FastThunkKind,
+    bank: PinnedStubBank,
+    cpu_feats: u32,
+    mut arena: x86_exec.JitArena,
+) -> FastThunkEntry needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if guest_va == 0u64 || !bank.is_valid() {
+        fail .InvalidOptions
+    }
+    let word_count: u32 = 0u32
+    let host_addr = try {
+        arena.build_a64(FAST_THUNK_MAX_WORDS) { mut asm =>
+            word_count = emit_fast_thunk_into(mut asm, guest_va, kind, bank, cpu_feats)
+        }?
+    } catch {
+        x86_exec.ExecError.AssemblerOverflow => fail .AssemblerOverflow
+        e => fail .Exec(e)
+    }
+    FastThunkEntry {
+        guest_va
+        host_addr
+        host_bytes: word_count * 4u32
+        kind
+    }
+}

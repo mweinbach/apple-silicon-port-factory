@@ -119,6 +119,14 @@ pub const STUB_CTX_BYTES: u64 = 0x80u64
 /// Total byte size of the extended pinned `StubCtx` header including indirect VAs and spill slots (`224` bytes).
 pub const STUB_CTX_PINNED_BYTES: u64 = 0xE0u64
 
+/// Phase 1E inline host fast-thunk fields inside the first 4 KiB `StubCtx` page
+/// (preserved across `StubRuntime.invalidate_all`, which clears starting at `0x1000`).
+pub const STUB_CTX_OFF_FAST_PID: u64 = 0xE0u64
+pub const STUB_CTX_OFF_FAST_QPC_FREQ: u64 = 0xE8u64
+pub const STUB_CTX_OFF_FAST_OS_TID: u64 = 0xF0u64
+pub const STUB_CTX_OFF_FAST_TLS_MASK: u64 = 0xF8u64
+pub const STUB_CTX_OFF_FAST_LAST_ERR_DIRTY: u64 = 0x100u64
+
 /// `ProbeTab` packed-metadata flag bit marking a register-pinned AOT block (must match `x86_jit_exec.PROBE_META_FLAG_PINNED`).
 priv const STUB_PROBE_META_PINNED_BIT: u32 = 51u32
 
@@ -568,6 +576,11 @@ pub fn StubRuntime.new(
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_RAS_IDX, 0u64)
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FIB_MULT, STUB_FIB_MULT)
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_AOT_PROBE_HITS, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FAST_PID, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FAST_QPC_FREQ, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FAST_OS_TID, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FAST_TLS_MASK, std.u64.MAX)
+    port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FAST_LAST_ERR_DIRTY, 0u64)
 
     StubRuntime {
         base
@@ -619,6 +632,54 @@ pub fn StubRuntime.set_probe_cell(rt: StubRuntime, probe_cell_va: u64) needs { p
         return
     }
     port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_PROBE_CELL, probe_cell_va)
+}
+
+/// Set the fallback Win32 process ID read by inline `GetCurrentProcessId` when `TEB + 0x40` is zero.
+pub fn StubRuntime.set_fast_pid(rt: StubRuntime, pid: u32) needs { port_guest_mem.GuestMemSys } {
+    if !rt.is_allocated() {
+        return
+    }
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_FAST_PID, pid.to_u64())
+}
+
+/// Set the override frequency (Hz) returned by inline `QueryPerformanceFrequency` (`0` reads `cntfrq_el0`).
+pub fn StubRuntime.set_fast_qpc_freq(rt: StubRuntime, freq: u64) needs { port_guest_mem.GuestMemSys } {
+    if !rt.is_allocated() {
+        return
+    }
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_FAST_QPC_FREQ, freq)
+}
+
+/// Set the normalized host OS thread ID used by inline `CRITICAL_SECTION` fast thunks
+/// (matching `win32_rt_base`'s `current_tid()`).
+pub fn StubRuntime.set_fast_os_tid(rt: StubRuntime, tid: u64) needs { port_guest_mem.GuestMemSys } {
+    if !rt.is_allocated() {
+        return
+    }
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_FAST_OS_TID, tid)
+}
+
+/// Set the 64-bit mask of allocated Win32 TLS slots `[0..64)` accepted by inline `TlsGetValue`/`TlsSetValue`.
+pub fn StubRuntime.set_fast_tls_mask(rt: StubRuntime, mask: u64) needs { port_guest_mem.GuestMemSys } {
+    if !rt.is_allocated() {
+        return
+    }
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_FAST_TLS_MASK, mask)
+}
+
+/// Return and clear the flag set when an inline fast thunk updated `TEB + 0x68` (`LastErrorValue`).
+pub fn StubRuntime.take_fast_last_err_dirty(rt: StubRuntime) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !rt.is_allocated() {
+        return false
+    }
+    let addr = rt.base + STUB_CTX_OFF_FAST_LAST_ERR_DIRTY
+    let v = port_guest_mem.GuestMemSys.rd_u64(addr)
+    if v != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(addr, 0u64)
+        true
+    } else {
+        false
+    }
 }
 
 /// Insert or refresh `(guest_rip, chain_addr)` into the 2-way flat `jit_table`

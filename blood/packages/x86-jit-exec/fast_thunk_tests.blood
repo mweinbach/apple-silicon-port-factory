@@ -1,0 +1,706 @@
+/// End-to-end Phase 1E tests for zero-spill inline pinned-ABI host fast thunks
+/// (`x86_jit.FastThunkKind` wired into `JitExecState`).
+///
+/// Covers all 19 `FastThunkKind` variants on:
+/// 1. Direct `call rel32` and indirect `call r10` fast paths (`host_calls == 0`,
+///    warm second call `blocks_entered == 1` & `interp_insns == 0`, exact guest
+///    memory / return value / `TLS_SLOT_LAST_ERROR` sync).
+/// 2. Every edge-case fallback path (null pointer, unaligned pointer, `teb == 0`,
+///    `tid == 0`, `idx >= 64`, cleared `tls_mask` bit, contended `CRITICAL_SECTION`
+///    & `SRWLOCK`, recursion overflow, non-owner `LeaveCriticalSection`,
+///    `SRW_WRITER_WAIT_BIT` on `ReleaseSRWLockExclusive`, zero-reader / exclusive-held
+///    `ReleaseSRWLockShared`, 64th `SwitchToThread`), verifying `host_calls == 1`
+///    with `target_va`, `return_rip`, `RCX`, `RDX`, `RSP`, and `RAX` preserved.
+/// 3. `JitExecState.clear` preserving fast-thunk registrations and config (`pid`,
+///    `qpc_freq`, `tls_mask`).
+namespace x86_jit_exec
+
+priv const FT_TEST_TEB_PID: u64 = 0x40u64
+priv const FT_TEST_TEB_TID: u64 = 0x48u64
+priv const FT_TEST_TEB_LAST_ERR: u64 = 0x68u64
+priv const FT_TEST_TEB_TLS: u64 = 0x1480u64
+
+priv const FT_TEST_CS_LOCK: u64 = 0x08u64
+priv const FT_TEST_CS_REC: u64 = 0x0Cu64
+priv const FT_TEST_CS_OWNER: u64 = 0x10u64
+
+priv const FT_TEST_SRW_EXCL: u64 = 0x8000_0000_0000_0000u64
+priv const FT_TEST_SRW_WAIT: u64 = 0x4000_0000_0000_0000u64
+
+priv fn ft_require_jit() -> bool needs { std.sys.Env } {
+    let a = std.sys.Env.var_non_empty("X86_VERIFY_REQUIRE_JIT") is .Some(v) && v != "0"
+    let b = std.sys.Env.var_non_empty("X86_JIT_EXT_REQUIRE_JIT") is .Some(v) && v != "0"
+    a || b
+}
+
+priv fn ft_expected_os_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let r = port_guest_mem.thr_self_id()
+    if r == 0u64 || r == std.u64.MAX { 1u64 } else { r }
+}
+
+/// Emit `call rel32(target); ret` at `site_va` and return the expected `return_rip` (`site_va + 5`).
+@overflow(wrap)
+priv fn ft_write_direct_caller(
+    site_va: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ret_rip = site_va + 5u64
+    let rel = (target_va - ret_rip).to_i64()
+    let code: Vec<u8> = [0xE8u8]
+    push_u32_le(mut code, rel.cast_unsigned().to_u32())
+    code.push(0xC3u8)
+    port_guest_mem.write_from(site_va, code.view_of())?
+    ret_rip
+}
+
+/// Emit `call rax; ret` at `site_va` (returns `site_va + 2`).
+priv fn ft_write_indirect_caller_rax(
+    site_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    // `FF D0` = call rax; `C3` = ret
+    port_guest_mem.write_from(site_va, [0xFFu8, 0xD0u8, 0xC3u8])?
+    site_va + 2u64
+}
+
+/// Emit `mov rax, r8; call rax; ret` at `site_va` so `RCX`/`RDX` are free for args (returns `site_va + 5`).
+priv fn ft_write_indirect_caller_r8(
+    site_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    // `4C 89 C0` = mov rax, r8; `FF D0` = call rax; `C3` = ret
+    port_guest_mem.write_from(site_va, [0x4Cu8, 0x89u8, 0xC0u8, 0xFFu8, 0xD0u8, 0xC3u8])?
+    site_va + 5u64
+}
+
+/// Emit `mov r10, imm64(target); call r10; ret` leaving `RAX`, `RCX`, `RDX` untouched (returns `site_va + 13`).
+priv fn ft_write_indirect_caller_r10_imm(
+    site_va: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    // `49 BA <imm64>` = mov r10, imm64; `41 FF D2` = call r10; `C3` = ret
+    let code: Vec<u8> = [0x49u8, 0xBAu8]
+    push_u64_le(mut code, target_va)
+    code.push(0x41u8)
+    code.push(0xFFu8)
+    code.push(0xD2u8)
+    code.push(0xC3u8)
+    port_guest_mem.write_from(site_va, code.view_of())?
+    site_va + 13u64
+}
+
+priv fn ft_all_kinds() -> [x86_jit.FastThunkKind; 19] {
+    [
+        .GetCurrentThreadId,
+        .GetCurrentProcessId,
+        .GetLastError,
+        .SetLastError,
+        .TlsGetValue,
+        .TlsSetValue,
+        .QueryPerformanceCounter,
+        .QueryPerformanceFrequency,
+        .GetTickCount64,
+        .EnterCriticalSection,
+        .LeaveCriticalSection,
+        .TryEnterCriticalSection,
+        .AcquireSRWLockExclusive,
+        .TryAcquireSRWLockExclusive,
+        .ReleaseSRWLockExclusive,
+        .AcquireSRWLockShared,
+        .TryAcquireSRWLockShared,
+        .ReleaseSRWLockShared,
+        .SwitchToThread,
+    ]
+}
+
+priv fn ft_run_direct_fallback(
+    mut eng: x86_exec.ExecEngine,
+    caller_va: u64,
+    target_va: u64,
+    expected_ret_rip: u64,
+    rsp_top: u64,
+    teb_va: u64,
+    rcx: u64,
+    rdx: u64,
+    rax_sentinel: u64,
+    yield_ctr: u32,
+) needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner } fails { x86_exec.ExecError } {
+    let cpu = x86_cpu.Cpu.new()
+    cpu.write_gpr(.RSP, rsp_top)
+    cpu.write_gpr(.RAX, rax_sentinel)
+    cpu.jx.teb = teb_va
+    cpu.jx.switch_yield_ctr = yield_ctr
+    let host_calls: u64 = 0u64
+    let seen_target: u64 = 0u64
+    let seen_ret: u64 = 0u64
+    let seen_rcx: u64 = 0u64
+    let seen_rdx: u64 = 0u64
+    let seen_rax: u64 = 0u64
+    let seen_rsp: u64 = 0u64
+    let res = eng.call_guest_jit(
+        mut cpu,
+        caller_va,
+        x86_exec.GuestArgs.regs(rcx, rdx, 0u64, 0u64),
+        64u64,
+    ) { call, mut c =>
+        host_calls += 1u64
+        seen_target = call.target_va
+        seen_ret = call.return_rip
+        seen_rcx = c.read_gpr(.RCX)
+        seen_rdx = c.read_gpr(.RDX)
+        seen_rax = c.read_gpr(.RAX)
+        seen_rsp = c.read_gpr(.RSP)
+        .Return { rax: 0xFACE_0000_0000_0077u64 }
+    }?
+    assert res is .Returned { rax: 0xFACE_0000_0000_0077u64, .. }
+    assert host_calls == 1u64
+    assert seen_target == target_va
+    assert seen_ret == expected_ret_rip
+    assert seen_rcx == rcx
+    assert seen_rdx == rdx
+    assert seen_rax == rax_sentinel
+    // `setup_win64_frame` reserves 32-byte Win64 shadow space (16B-aligned `rsp_top - 32`)
+    // plus the 8-byte return sentinel (`rsp_top - 40`); the caller's `call` pushes `ret_rip`
+    // (`rsp_top - 48`), and `run_burst_locked` pops it back to `rsp_top - 40` on `HostCall`.
+    assert seen_rsp == rsp_top - 40u64
+}
+
+test "fast thunks cover all 19 kinds on direct and indirect fast paths plus cache clear" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let avail = port_guest_mem.jit_probe_writable()
+        assert !ft_require_jit() || avail
+        if !avail {
+            return
+        }
+        let orig_tls = snap_tls()
+        let saved_teb_slot = port_guest_mem.GuestMemSys.tls_get(x86_exec.TLS_SLOT_TEB)
+        let saved_err_slot = port_guest_mem.GuestMemSys.tls_get(x86_exec.TLS_SLOT_LAST_ERROR)
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (teb_pg, teb_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        defer {
+            port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_TEB, saved_teb_slot)
+            port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_LAST_ERROR, saved_err_slot)
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(teb_pg, teb_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(orig_tls)
+        }
+        port_guest_mem.zero(teb_pg, teb_len)?
+        port_guest_mem.zero(data_pg, data_len)?
+        let rsp_top = stack_pg + stack_len - 0x100u64
+
+        // First confirm every one of the 19 fast thunks emits cleanly into a `JitArena`
+        // within `FAST_THUNK_MAX_WORDS` (64 words).
+        let emit_arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+        defer { let _ = try emit_arena.destroy() }
+        let bank = x86_jit.emit_pinned_stub_bank(mut emit_arena)?
+        let feats = port_guest_mem.cpu_features()
+        let kinds = ft_all_kinds()
+        for i in 0u64..19u64 {
+            let ent = x86_jit.emit_fast_thunk(0x7FFE_1234_5678_0000u64 + i * 0x10u64, kinds[i], bank, feats, mut emit_arena)?
+            assert ent.host_addr != 0u64
+            assert ent.host_bytes > 0u32
+            assert ent.host_bytes.to_u64() <= x86_jit.FAST_THUNK_MAX_WORDS * 4u64
+        }
+
+        let target_base = code_pg + 0x800u64
+        let caller_base = code_pg + 0x100u64
+        let ind_rax_va = code_pg + 0x600u64
+        let ind_r8_va = code_pg + 0x620u64
+        let _ = ft_write_indirect_caller_rax(ind_rax_va)?
+        let _ = ft_write_indirect_caller_r8(ind_r8_va)?
+        let targets: [u64; 19] = [0u64; 19]
+        let callers: [u64; 19] = [0u64; 19]
+        for i in 0u64..19u64 {
+            let tva = target_base + i * 0x20u64
+            let cva = caller_base + i * 0x20u64
+            targets[i] = tva
+            callers[i] = cva
+            port_guest_mem.wr_u8(tva, 0xCCu8)?
+            let _ = ft_write_direct_caller(cva, tva)?
+        }
+
+        let st = JitExecState.new_tuned(0u32, 2048u32)
+        for i in 0u64..19u64 {
+            st.register_fast_thunk(targets[i], kinds[i])
+        }
+        let obs = st.share()
+        defer { obs.destroy() }
+
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng.destroy_jit() }
+            for i in 0u64..19u64 {
+                let _ = eng.hooks.register(targets[i], "kernel32.dll", "ft_$i", x86_exec.HOOK_FLAG_NONE)?
+            }
+
+            let host_calls: u64 = 0u64
+            let cpu = x86_cpu.Cpu.new()
+            let my_tid = ft_expected_os_tid()
+
+            // --- 0: GetCurrentThreadId (low32, hi32 when low32 == 0, warm blocks_entered == 1) ---
+            port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_TID, 0x0000_0005_1234_5678u64)?
+            for pass in 0u64..2u64 {
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.jx.teb = teb_pg
+                let r = eng.call_guest_jit(mut cpu, callers[0u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }?
+                assert r is .Returned { rax: 0x1234_5678u64, .. }
+                assert host_calls == 0u64
+                if pass == 1u64 {
+                    assert eng.last_jit_stats().blocks_entered == 1u64
+                    assert eng.last_jit_stats().interp_insns == 0u64
+                }
+            }
+            // High 32 bits returned when low 32 bits are zero.
+            port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_TID, 0x00AB_CDEF_0000_0000u64)?
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut cpu, callers[0u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 0x00AB_CDEFu64, .. }
+            assert host_calls == 0u64
+            // Indirect `call rax` warm fast path (`blocks_entered == 1`).
+            for pass in 0u64..2u64 {
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.write_gpr(.RAX, targets[0u64])
+                cpu.jx.teb = teb_pg
+                assert eng.call_guest_jit(mut cpu, ind_rax_va, x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? is .Returned { rax: 0x00AB_CDEFu64, .. }
+                assert host_calls == 0u64
+                if pass == 1u64 {
+                    assert eng.last_jit_stats().blocks_entered == 1u64
+                    assert eng.last_jit_stats().interp_insns == 0u64
+                }
+            }
+
+            // --- 1: GetCurrentProcessId (TEB+0x40 and fallback set_fast_thunk_pid) ---
+            port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_PID, 0x0000_0000_0000_04D2u64)?
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut cpu, callers[1u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1234u64, .. }
+            port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_PID, 0u64)?
+            obs.set_fast_thunk_pid(4321u32)
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut cpu, callers[1u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 4321u64, .. }
+            assert host_calls == 0u64
+
+            // --- 2 & 3: SetLastError / GetLastError + TLS_SLOT_LAST_ERROR sync ---
+            port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_TEB, teb_pg)
+            port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_LAST_ERROR, 0u64)
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.write_gpr(.RAX, 0x1111_2222_3333_4444u64)
+            cpu.jx.teb = teb_pg
+            let _ = eng.call_guest_jit(mut cpu, callers[3u64], x86_exec.GuestArgs.regs(0x57u64, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }?
+            assert port_guest_mem.rd_u32(teb_pg + FT_TEST_TEB_LAST_ERR)? == 0x57u32
+            assert port_guest_mem.GuestMemSys.tls_get(x86_exec.TLS_SLOT_LAST_ERROR) == 0x57u64
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut cpu, callers[2u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 0x57u64, .. }
+            assert host_calls == 0u64
+
+            // --- 4 & 5: TlsSetValue / TlsGetValue (clears LastError & syncs TLS slot) ---
+            obs.set_fast_thunk_tls_mask(1u64 << 7u64)
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut cpu, callers[5u64], x86_exec.GuestArgs.regs(7u64, 0xCAFE_BABE_1337_C0DEu64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1u64, .. }
+            assert port_guest_mem.rd_u64(teb_pg + FT_TEST_TEB_TLS + 7u64 * 8u64)? == 0xCAFE_BABE_1337_C0DEu64
+            // TlsGetValue clears `TEB+0x68` (which was 0x57) and syncs `TLS_SLOT_LAST_ERROR = 0`.
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut cpu, ind_r8_va, x86_exec.GuestArgs.regs(7u64, 0u64, targets[4u64], 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 0xCAFE_BABE_1337_C0DEu64, .. }
+            assert port_guest_mem.rd_u32(teb_pg + FT_TEST_TEB_LAST_ERR)? == 0u32
+            assert port_guest_mem.GuestMemSys.tls_get(x86_exec.TLS_SLOT_LAST_ERROR) == 0u64
+            assert host_calls == 0u64
+            port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_TEB, saved_teb_slot)
+            port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_LAST_ERROR, saved_err_slot)
+
+            // --- 6 & 7: QueryPerformanceCounter / QueryPerformanceFrequency ---
+            let qpc_va = data_pg + 0x10u64
+            let qpf_va = data_pg + 0x20u64
+            let t0 = port_guest_mem.cntvct_ordered()
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[6u64], x86_exec.GuestArgs.regs(qpc_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1u64, .. }
+            let t1 = port_guest_mem.cntvct_ordered()
+            let qpc_val = port_guest_mem.rd_u64(qpc_va)?
+            assert qpc_val >= t0 && qpc_val <= t1
+            // Default QPF matches `cntfrq()`.
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[7u64], x86_exec.GuestArgs.regs(qpf_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1u64, .. }
+            let hw_freq = port_guest_mem.cntfrq()
+            let exp_freq = if hw_freq == 0u64 { 1u64 } else { hw_freq }
+            assert port_guest_mem.rd_u64(qpf_va)? == exp_freq
+            // Override QPF via `set_fast_thunk_qpc_freq`.
+            obs.set_fast_thunk_qpc_freq(10_000_000u64)
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[7u64], x86_exec.GuestArgs.regs(qpf_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1u64, .. }
+            assert port_guest_mem.rd_u64(qpf_va)? == 10_000_000u64
+            assert host_calls == 0u64
+
+            // --- 8: GetTickCount64 ---
+            if hw_freq == 24_000_000u64 {
+                let c0 = port_guest_mem.cntvct_ordered() / 24_000u64
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                let .Returned { rax: ms, .. } = eng.call_guest_jit(mut cpu, callers[8u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? else {
+                    assert false
+                    return
+                }
+                let c1 = port_guest_mem.cntvct_ordered() / 24_000u64
+                assert ms >= c0 && ms <= c1
+                assert host_calls == 0u64
+            }
+
+            // --- 9, 10, 11: Enter / Leave / TryEnterCriticalSection ---
+            let cs_va = data_pg + 0x40u64
+            port_guest_mem.wr_u32(cs_va + FT_TEST_CS_LOCK, 0xFFFF_FFFFu32)?
+            port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 0u32)?
+            port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, 0u64)?
+            // Uncontended Enter
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit(mut cpu, callers[9u64], x86_exec.GuestArgs.regs(cs_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }?
+            assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_LOCK)? == 0u32
+            assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_REC)? == 1u32
+            assert port_guest_mem.rd_u64(cs_va + FT_TEST_CS_OWNER)? == my_tid
+            // Recursive Enter
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit(mut cpu, callers[9u64], x86_exec.GuestArgs.regs(cs_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }?
+            assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_REC)? == 2u32
+            // Recursive TryEnter -> returns 1
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[11u64], x86_exec.GuestArgs.regs(cs_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1u64, .. }
+            assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_REC)? == 3u32
+            // Leave 3 -> 2 -> 1 -> 0 (unlocked)
+            for rem in [2u32, 1u32, 0u32] {
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                let _ = eng.call_guest_jit(mut cpu, callers[10u64], x86_exec.GuestArgs.regs(cs_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }?
+                assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_REC)? == rem
+                if rem == 0u32 {
+                    assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_LOCK)? == 0xFFFF_FFFFu32
+                    assert port_guest_mem.rd_u64(cs_va + FT_TEST_CS_OWNER)? == 0u64
+                }
+            }
+            // Uncontended TryEnter -> returns 1; then contended TryEnter (other owner) -> returns 0 inline!
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[11u64], x86_exec.GuestArgs.regs(cs_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1u64, .. }
+            let other_tid = if my_tid == 999u64 { 1000u64 } else { 999u64 }
+            port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, other_tid)?
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[11u64], x86_exec.GuestArgs.regs(cs_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 0u64, .. }
+            assert host_calls == 0u64
+
+            // --- 12..17: SRWLOCK exclusive & shared + TryAcquire inline contention ---
+            let srw_va = data_pg + 0x80u64
+            port_guest_mem.wr_u64(srw_va, 0u64)?
+            // AcquireExclusive
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit(mut cpu, callers[12u64], x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }?
+            assert port_guest_mem.rd_u64(srw_va)? == FT_TEST_SRW_EXCL
+            // TryAcquireExclusive while held -> 0 inline; TryAcquireShared while excl -> 0 inline
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[13u64], x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 0u64, .. }
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[16u64], x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 0u64, .. }
+            // ReleaseExclusive
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit(mut cpu, callers[14u64], x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }?
+            assert port_guest_mem.rd_u64(srw_va)? == 0u64
+            // TryAcquireExclusive uncontended -> 1, then release
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[13u64], x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1u64, .. }
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit(mut cpu, callers[14u64], x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }?
+            // AcquireShared + TryAcquireShared -> 2 readers; TryAcquireExclusive -> 0 inline; ReleaseShared x2 -> 0
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit(mut cpu, callers[15u64], x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }?
+            assert port_guest_mem.rd_u64(srw_va)? == 1u64
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[16u64], x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1u64, .. }
+            assert port_guest_mem.rd_u64(srw_va)? == 2u64
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[13u64], x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 0u64, .. }
+            for rem in [1u64, 0u64] {
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                let _ = eng.call_guest_jit(mut cpu, callers[17u64], x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }?
+                assert port_guest_mem.rd_u64(srw_va)? == rem
+            }
+            assert host_calls == 0u64
+
+            // --- 18: SwitchToThread (calls 1..63 return 1 inline) ---
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.switch_yield_ctr = 0u32
+            for k in 0u64..63u64 {
+                cpu.write_gpr(.RSP, rsp_top)
+                assert eng.call_guest_jit(mut cpu, callers[18u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? is .Returned { rax: 1u64, .. }
+                assert cpu.jx.switch_yield_ctr == (k + 1u64).to_u32()
+            }
+            assert host_calls == 0u64
+
+            // --- Cache clear preserves registrations & config (`pid`, `qpc_freq`, `tls_mask`) ---
+            obs.clear()
+            port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_PID, 0u64)?
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut cpu, callers[1u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 4321u64, .. }
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, callers[7u64], x86_exec.GuestArgs.regs(qpf_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1u64, .. }
+            assert port_guest_mem.rd_u64(qpf_va)? == 10_000_000u64
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut cpu, callers[4u64], x86_exec.GuestArgs.regs(7u64, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 0xCAFE_BABE_1337_C0DEu64, .. }
+            assert host_calls == 0u64
+        }
+    }
+}
+
+test "fast thunks bail cleanly to host handler preserving args and stack on edge cases" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let avail = port_guest_mem.jit_probe_writable()
+        assert !ft_require_jit() || avail
+        if !avail {
+            return
+        }
+        let orig_tls = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (teb_pg, teb_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(teb_pg, teb_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            assert_tls_eq(orig_tls)
+        }
+        port_guest_mem.zero(teb_pg, teb_len)?
+        port_guest_mem.zero(data_pg, data_len)?
+        let rsp_top = stack_pg + stack_len - 0x100u64
+
+        let kinds = ft_all_kinds()
+        let targets: [u64; 19] = [0u64; 19]
+        let callers: [u64; 19] = [0u64; 19]
+        let rets: [u64; 19] = [0u64; 19]
+        for i in 0u64..19u64 {
+            let tva = code_pg + 0x800u64 + i * 0x20u64
+            let cva = code_pg + 0x100u64 + i * 0x20u64
+            targets[i] = tva
+            callers[i] = cva
+            port_guest_mem.wr_u8(tva, 0xCCu8)?
+            rets[i] = ft_write_direct_caller(cva, tva)?
+        }
+        let ind_r10_tls = code_pg + 0x640u64
+        let ind_r10_ret = ft_write_indirect_caller_r10_imm(ind_r10_tls, targets[4u64])?
+
+        let st = JitExecState.new_tuned(0u32, 2048u32)
+        st.set_fast_thunk_tls_mask(1u64 << 3u64)
+        for i in 0u64..19u64 {
+            st.register_fast_thunk(targets[i], kinds[i])
+        }
+        let obs = st.share()
+        defer { obs.destroy() }
+
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng.destroy_jit() }
+            for i in 0u64..19u64 {
+                let _ = eng.hooks.register(targets[i], "kernel32.dll", "fb_$i", x86_exec.HOOK_FLAG_NONE)?
+            }
+
+            let rax_s = 0xDEAD_BEEF_CAFE_BABEu64
+            let my_tid = ft_expected_os_tid()
+            let other_tid = if my_tid == 777u64 { 778u64 } else { 777u64 }
+            let cs_va = data_pg + 0x40u64
+            let srw_va = data_pg + 0x80u64
+
+            // 0: GetCurrentThreadId (teb == 0, tid == 0)
+            ft_run_direct_fallback(mut eng, callers[0u64], targets[0u64], rets[0u64], rsp_top, 0u64, 1u64, 2u64, rax_s, 0u32)?
+            port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_TID, 0u64)?
+            ft_run_direct_fallback(mut eng, callers[0u64], targets[0u64], rets[0u64], rsp_top, teb_pg, 3u64, 4u64, rax_s, 0u32)?
+
+            // 1: GetCurrentProcessId (teb == 0 & pid == 0)
+            ft_run_direct_fallback(mut eng, callers[1u64], targets[1u64], rets[1u64], rsp_top, 0u64, 5u64, 6u64, rax_s, 0u32)?
+
+            // 2 & 3: GetLastError / SetLastError (teb == 0)
+            ft_run_direct_fallback(mut eng, callers[2u64], targets[2u64], rets[2u64], rsp_top, 0u64, 7u64, 8u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[3u64], targets[3u64], rets[3u64], rsp_top, 0u64, 9u64, 10u64, rax_s, 0u32)?
+
+            // 4 & 5: TlsGetValue / TlsSetValue (idx == 64, teb == 0, cleared tls_mask bit, plus indirect call r10!)
+            ft_run_direct_fallback(mut eng, callers[4u64], targets[4u64], rets[4u64], rsp_top, teb_pg, 64u64, 11u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[4u64], targets[4u64], rets[4u64], rsp_top, 0u64, 3u64, 12u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[4u64], targets[4u64], rets[4u64], rsp_top, teb_pg, 4u64, 13u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, ind_r10_tls, targets[4u64], ind_r10_ret, rsp_top, teb_pg, 64u64, 14u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[5u64], targets[5u64], rets[5u64], rsp_top, teb_pg, 64u64, 0x99u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[5u64], targets[5u64], rets[5u64], rsp_top, 0u64, 3u64, 0x99u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[5u64], targets[5u64], rets[5u64], rsp_top, teb_pg, 5u64, 0x99u64, rax_s, 0u32)?
+
+            // 6 & 7: QPC / QPF (rcx == 0)
+            ft_run_direct_fallback(mut eng, callers[6u64], targets[6u64], rets[6u64], rsp_top, teb_pg, 0u64, 15u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[7u64], targets[7u64], rets[7u64], rsp_top, teb_pg, 0u64, 16u64, rax_s, 0u32)?
+
+            // 9, 10, 11: CS null, unaligned, contended Enter, rec overflow, non-owner Leave
+            for idx in [9u64, 10u64, 11u64] {
+                ft_run_direct_fallback(mut eng, callers[idx], targets[idx], rets[idx], rsp_top, teb_pg, 0u64, 17u64, rax_s, 0u32)?
+                ft_run_direct_fallback(mut eng, callers[idx], targets[idx], rets[idx], rsp_top, teb_pg, cs_va + 4u64, 18u64, rax_s, 0u32)?
+            }
+            port_guest_mem.wr_u32(cs_va + FT_TEST_CS_LOCK, 0u32)?
+            port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 1u32)?
+            port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, other_tid)?
+            ft_run_direct_fallback(mut eng, callers[9u64], targets[9u64], rets[9u64], rsp_top, teb_pg, cs_va, 19u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[10u64], targets[10u64], rets[10u64], rsp_top, teb_pg, cs_va, 20u64, rax_s, 0u32)?
+            port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, my_tid)?
+            port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 0x7FFF_FFFFu32)?
+            ft_run_direct_fallback(mut eng, callers[9u64], targets[9u64], rets[9u64], rsp_top, teb_pg, cs_va, 21u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[11u64], targets[11u64], rets[11u64], rsp_top, teb_pg, cs_va, 22u64, rax_s, 0u32)?
+
+            // 12..17: SRWLOCK null, unaligned, contended, writer-wait bit on release excl, 0-reader/excl release shared
+            for idx in 12u64..18u64 {
+                ft_run_direct_fallback(mut eng, callers[idx], targets[idx], rets[idx], rsp_top, teb_pg, 0u64, 23u64, rax_s, 0u32)?
+                ft_run_direct_fallback(mut eng, callers[idx], targets[idx], rets[idx], rsp_top, teb_pg, srw_va + 4u64, 24u64, rax_s, 0u32)?
+            }
+            port_guest_mem.wr_u64(srw_va, 1u64)?
+            ft_run_direct_fallback(mut eng, callers[12u64], targets[12u64], rets[12u64], rsp_top, teb_pg, srw_va, 25u64, rax_s, 0u32)?
+            port_guest_mem.wr_u64(srw_va, FT_TEST_SRW_EXCL | FT_TEST_SRW_WAIT)?
+            ft_run_direct_fallback(mut eng, callers[14u64], targets[14u64], rets[14u64], rsp_top, teb_pg, srw_va, 26u64, rax_s, 0u32)?
+            assert port_guest_mem.rd_u64(srw_va)? == (FT_TEST_SRW_EXCL | FT_TEST_SRW_WAIT)
+            ft_run_direct_fallback(mut eng, callers[15u64], targets[15u64], rets[15u64], rsp_top, teb_pg, srw_va, 27u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[17u64], targets[17u64], rets[17u64], rsp_top, teb_pg, srw_va, 28u64, rax_s, 0u32)?
+            port_guest_mem.wr_u64(srw_va, 0u64)?
+            ft_run_direct_fallback(mut eng, callers[14u64], targets[14u64], rets[14u64], rsp_top, teb_pg, srw_va, 29u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[17u64], targets[17u64], rets[17u64], rsp_top, teb_pg, srw_va, 30u64, rax_s, 0u32)?
+            port_guest_mem.wr_u64(srw_va, FT_TEST_SRW_WAIT)?
+            ft_run_direct_fallback(mut eng, callers[15u64], targets[15u64], rets[15u64], rsp_top, teb_pg, srw_va, 31u64, rax_s, 0u32)?
+
+            // 18: SwitchToThread bails on 64th call (`switch_yield_ctr == 63 -> 64`)
+            ft_run_direct_fallback(mut eng, callers[18u64], targets[18u64], rets[18u64], rsp_top, teb_pg, 32u64, 33u64, rax_s, 63u32)?
+        }
+    }
+}

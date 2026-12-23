@@ -48,6 +48,11 @@ priv fn try_lower_cf(
         .Call => .Some(lower_call(mut em, ins, done_count))
         .Ret => .Some(lower_ret(mut em, ins, done_count))
         .Leave => .Some(lower_leave(mut em, ins))
+        .Jrcxz => .Some(lower_jcxz(mut em, ins, true, done_count))
+        .Jecxz => .Some(lower_jcxz(mut em, ins, false, done_count))
+        .Loop => .Some(lower_loop(mut em, ins, 0u8, done_count))
+        .Loope => .Some(lower_loop(mut em, ins, 1u8, done_count))
+        .Loopne => .Some(lower_loop(mut em, ins, 2u8, done_count))
         _ => {
             let cc = x86_interp.jcc_cond(ins.mnemonic)
             if !cc.is_none() {
@@ -383,4 +388,110 @@ priv fn lower_leave(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RBP.to_u8(), R_T0)
     .Continue
+}
+
+priv fn lower_jcxz(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    is_64: bool,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count != 1u8 {
+        return .Bailout(.UnsupportedBranchTarget)
+    }
+    let op0 = ins.op(0u8)
+    if op0.kind != .NearBranch && op0.kind != .Imm {
+        return .Bailout(.UnsupportedBranchTarget)
+    }
+    let target = op0.imm
+    let fall = ins.next_ip()
+    flush_flags(mut em, em.cur_live_out)
+    let cmp_reg: u32 = if em.opts.pin_regs {
+        hg(x86_cpu.GPR_RCX.to_u8())
+    } else {
+        emit_load_gpr(mut em, if is_64 { .RCX } else { .ECX }, R_T0)
+        R_T0
+    }
+    emit_sub_budget(mut em, done_count + 1u32)
+    let taken_br = em.a.cbz(is_64, cmp_reg)
+    emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+    em.a.bind(taken_br)
+    record_direct_cond_link(mut em, taken_br, target)
+    emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+    .Terminated { exit_reason: .CondBranch, next_rip: fall, branch_target: target }
+}
+
+priv fn lower_loop(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    mode: u8,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count != 1u8 {
+        return .Bailout(.UnsupportedBranchTarget)
+    }
+    if ins.addr_size_bits != 64u8 && ins.addr_size_bits != 32u8 {
+        return .Bailout(.UnsupportedAddressMode)
+    }
+    let op0 = ins.op(0u8)
+    if op0.kind != .NearBranch && op0.kind != .Imm {
+        return .Bailout(.UnsupportedBranchTarget)
+    }
+    let is_64 = ins.addr_size_bits == 64u8
+    let rw: a64_encode.RegWidth = if is_64 { .W64 } else { .W32 }
+    let rcx_idx = x86_cpu.GPR_RCX.to_u8()
+    let target = op0.imm
+    let fall = ins.next_ip()
+    let zf_cond: EvalCond = if mode == 1u8 {
+        eval_cond_live(mut em, .E, R_T2)
+    } else if mode == 2u8 {
+        eval_cond_live(mut em, .NE, R_T2)
+    } else {
+        .Const(true)
+    }
+    flush_flags(mut em, em.cur_live_out)
+    let cnt_r: u32 = if em.opts.pin_regs {
+        let hr = hg(rcx_idx)
+        em.a.addsub_ri(rw, .Sub, .No, hr, hr, 1u32, .Lsl0)
+        emit_store_last_bits_if_tracked(mut em, rcx_idx, 64u16, false)
+        hr
+    } else {
+        let rcx_reg: x86_ir.Reg = if is_64 { .RCX } else { .ECX }
+        emit_load_gpr(mut em, rcx_reg, R_T0)
+        em.a.addsub_ri(rw, .Sub, .No, R_T0, R_T0, 1u32, .Lsl0)
+        emit_store_gpr(mut em, rcx_reg, R_T0)
+        R_T0
+    }
+    emit_sub_budget(mut em, done_count + 1u32)
+    match zf_cond {
+        .Const(false) => {
+            emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+        }
+        .Const(true) => {
+            let taken_br = em.a.cbnz(is_64, cnt_r)
+            emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+            em.a.bind(taken_br)
+            record_direct_cond_link(mut em, taken_br, target)
+            emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+        }
+        .Host(a64_cc) => {
+            let zero_fall = em.a.cbz(is_64, cnt_r)
+            let taken_br = em.a.bcond(a64_cc)
+            em.a.bind(zero_fall)
+            emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+            em.a.bind(taken_br)
+            record_direct_cond_link(mut em, taken_br, target)
+            emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+        }
+        .Reg { reg, inv } => {
+            let zero_fall = em.a.cbz(is_64, cnt_r)
+            let taken_br = if inv { em.a.cbz(false, reg) } else { em.a.cbnz(false, reg) }
+            em.a.bind(zero_fall)
+            emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+            em.a.bind(taken_br)
+            record_direct_cond_link(mut em, taken_br, target)
+            emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+        }
+    }
+    .Terminated { exit_reason: .CondBranch, next_rip: fall, branch_target: target }
 }

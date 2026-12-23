@@ -313,6 +313,8 @@ priv fn emit_vec_bitwise_op(mut em: Emitter, kind: u8, vd: u32, vn: u32, vm: u32
     match kind {
         0u8 => em.a.v_eor(vd, vn, vm)
         1u8 => em.a.v_and(vd, vn, vm)
+        // x86 `vandnp*`/`vpandn`: `dst = (~src1) & src2` == ARM64 `BIC src2, src1`.
+        3u8 => em.a.v_bic(vd, vm, vn)
         _ => em.a.v_orr(vd, vn, vm)
     }
 }
@@ -545,6 +547,7 @@ priv fn try_lower_vex(
         .Vxorps | .Vxorpd | .Vpxor => .Some(lower_vbitwise(mut em, ins, 0u8))
         .Vandps | .Vandpd | .Vpand => .Some(lower_vbitwise(mut em, ins, 1u8))
         .Vorps | .Vorpd | .Vpor => .Some(lower_vbitwise(mut em, ins, 2u8))
+        .Vandnps | .Vandnpd | .Vpandn => .Some(lower_vbitwise(mut em, ins, 3u8))
         .Vaddss => .Some(lower_vscalar_arith(mut em, ins, 0u8, false, done_count))
         .Vsubss => .Some(lower_vscalar_arith(mut em, ins, 1u8, false, done_count))
         .Vmulss => .Some(lower_vscalar_arith(mut em, ins, 2u8, false, done_count))
@@ -558,6 +561,6 @@ priv fn try_lower_vex(
         .Vcvtsi2ss => .Some(lower_vcvtsi2fp(mut em, ins, false, done_count))
         .Vcvtsi2sd => .Some(lower_vcvtsi2fp(mut em, ins, true, done_count))
         .Vzeroupper => .Some(lower_vzeroupper(mut em, ins))
-        _ => .None
+        _ => try_lower_vex_ext(mut em, ins, done_count)
     }
 }

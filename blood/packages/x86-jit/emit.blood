@@ -75,13 +75,16 @@ priv const O_ZF: u32 = x86_cpu.OFF_ZF.to_u32()
 priv const O_SF: u32 = x86_cpu.OFF_SF.to_u32()
 priv const O_OF: u32 = x86_cpu.OFF_OF.to_u32()
 priv const O_PFV: u32 = x86_cpu.OFF_PFV.to_u32()
+priv const O_DF: u32 = x86_cpu.OFF_DF.to_u32()
 priv const O_BUDGET: u32 = x86_cpu.OFF_BUDGET.to_u32()
 priv const O_TARGET: u32 = x86_cpu.OFF_TARGET.to_u32()
 priv const O_TABLE: u32 = x86_cpu.OFF_TABLE.to_u32()
 priv const O_CTX_ENTRY: u32 = x86_cpu.OFF_CTX_ENTRY.to_u32()
 priv const O_TEB: u32 = x86_cpu.OFF_TEB.to_u32()
+priv const O_TSC_MODE: u32 = x86_cpu.OFF_TSC_MODE.to_u32()
 priv const O_MXCSR: u32 = x86_cpu.OFF_MXCSR.to_u32()
 priv const O_YMM_DIRTY: u32 = x86_cpu.OFF_YMM_DIRTY.to_u32()
+priv const O_SWITCH_YIELD_CTR: u32 = x86_cpu.OFF_SWITCH_YIELD_CTR.to_u32()
 
 /// Classification of a deferred runtime bailout emitted inside a compiled block.
 @repr(u8)
@@ -849,6 +852,33 @@ priv fn emit_align16_guard(mut em: Emitter, addr: u32, at_rip: u64, done_count: 
 priv fn emit_mvn(mut em: Emitter, x: bool, d: u32, m: u32) {
     let sf_bit: u32 = if x { 1u32 << 31 } else { 0u32 }
     em.a.emit(0x2A20_03E0u32 | sf_bit | (m << 16) | d)
+}
+
+/// Record a deferred runtime bailout branch (`br_pos`) targeting `at_rip` after
+/// charging `done_count` instructions (reusing `RuntimeBailKind.MxcsrNonDefault`
+/// so external exhaustive matches on `RuntimeBailKind` remain untouched).
+priv fn emit_bail_br(mut em: Emitter, br_pos: u64, at_rip: u64, done_count: u32) {
+    em.bail_sites.push(BailSite {
+        branch_pos: br_pos
+        at_rip
+        done_count
+        kind: .MxcsrNonDefault
+        flags: em.flags
+    })
+}
+
+/// Private ARM64 `DUP vd.T, vn.Ts[lane]` (`lg`: 0=b, 1=h, 2=s, 3=d, Q=1).
+@overflow(wrap)
+priv fn emit_dup_lane(mut a: a64_encode.Asm, lg: u32, vd: u32, vn: u32, lane: u32) {
+    let imm5 = (lane << (lg + 1u32)) | (1u32 << lg)
+    a.emit(0x4E00_0400u32 | ((imm5 & 0x1Fu32) << 16) | (vn << 5) | vd)
+}
+
+/// Private ARM64 `STP xt1, xt2, [xn], #off` (64-bit post-indexed, `off` multiple of 8).
+@overflow(wrap)
+priv fn emit_stp_post(mut a: a64_encode.Asm, t1: u32, t2: u32, n: u32, off: i32) {
+    let imm7 = (off / 8i32).cast_unsigned() & 0x7Fu32
+    a.emit(0xA880_0000u32 | (imm7 << 15) | (t2 << 10) | (n << 5) | t1)
 }
 
 // ---------------------------------------------------------------------------
