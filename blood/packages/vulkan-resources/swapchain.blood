@@ -1,0 +1,522 @@
+/// `VK_EXT_metal_surface` and `VK_KHR_swapchain` built over `port_metal4` v2
+/// `CAMetalLayer` wrappers (`layer_get_metrics`, `layer_set_colorspace`,
+/// `layer_next_drawable`, `drawable_texture`, `drawable_present_min_dur`).
+namespace vulkan_resources
+
+/// Opaque retained `CAMetalLayer` wrapper backing `VkSurfaceKHR`.
+@derive(Copy, Eq)
+pub struct SurfaceObj {
+    pub layer: port_metal4.MetalLayer
+}
+
+priv fn release_surface_obj(move surf: SurfaceObj) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(surf.layer.handle())
+}
+
+/// Create a `VkSurfaceKHR` retaining `layer` (rejects a null `CAMetalLayer`).
+pub fn vk_create_metal_surface_ext(
+    mut inst: VulkanInstance,
+    layer: port_metal4.MetalLayer,
+) -> vulkan_types.VkSurfaceKHR needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if layer.is_null() {
+        fail .NullHandle
+    }
+    let retained = layer.retain()
+    let raw = match (try inst.surfaces.insert(SurfaceObj { layer: retained })) {
+        .Ok(h) => h
+        .Err(e) => {
+            port_metal4.release(retained.handle())
+            fail e
+        }
+    }
+    vulkan_types.VkSurfaceKHR { raw }
+}
+
+/// Destroy `surface` (`VK_NULL_HANDLE` is a valid no-op).
+pub fn vk_destroy_surface_khr(
+    mut inst: VulkanInstance,
+    surface: vulkan_types.VkSurfaceKHR,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if surface.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let surf = inst.surfaces.remove_checked(surface.raw)?
+    release_surface_obj(move surf)
+}
+
+priv fn layer_current_extent(
+    layer: port_metal4.MetalLayer,
+) -> vulkan_types.VkExtent2D needs { port_metal4.Metal4Ffi } {
+    let m = match (try layer.metrics()) {
+        .Ok(v) => v
+        .Err(_) => port_metal4.LayerMetrics.zero()
+    }
+    let (w, h): (u32, u32) =
+        if std.f64.is_finite(m.drawable_w) && std.f64.is_finite(m.drawable_h)
+            && m.drawable_w >= 1.0 && m.drawable_h >= 1.0 {
+            (std.f64.round(m.drawable_w).to_u32_sat(), std.f64.round(m.drawable_h).to_u32_sat())
+        } else {
+            let scale = if std.f64.is_finite(m.contents_scale) && m.contents_scale > 0.0 {
+                m.contents_scale
+            } else {
+                1.0
+            }
+            let bw = if std.f64.is_finite(m.bounds_w) && m.bounds_w > 0.0 { m.bounds_w * scale } else { 1.0 }
+            let bh = if std.f64.is_finite(m.bounds_h) && m.bounds_h > 0.0 { m.bounds_h * scale } else { 1.0 }
+            (std.f64.round(bw).to_u32_sat(), std.f64.round(bh).to_u32_sat())
+        }
+    vulkan_types.VkExtent2D {
+        width: std.num.max(w, 1u32)
+        height: std.num.max(h, 1u32)
+    }
+}
+
+pub fn vk_get_physical_device_surface_support_khr(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+    queue_family_index: u32,
+    surface: vulkan_types.VkSurfaceKHR,
+) -> bool fails { vulkan_types.VkError } {
+    let _ = inst.physical_devices.validate(pd.raw)?
+    let _ = inst.surfaces.validate(surface.raw)?
+    queue_family_index == 0
+}
+
+pub fn vk_get_physical_device_surface_capabilities_khr(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+    surface: vulkan_types.VkSurfaceKHR,
+) -> vulkan_types.VkSurfaceCapabilitiesKHR needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let _ = inst.physical_devices.validate(pd.raw)?
+    let surf = inst.surfaces.get_checked_view(surface.raw)?
+    let ext = layer_current_extent(surf.layer)
+    vulkan_types.VkSurfaceCapabilitiesKHR {
+        min_image_count: 2
+        max_image_count: 8
+        current_extent: ext
+        min_image_extent: vulkan_types.VkExtent2D { width: 1, height: 1 }
+        max_image_extent: vulkan_types.VkExtent2D { width: 16384, height: 16384 }
+        max_image_array_layers: 1
+        supported_transforms: vulkan_types.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+        current_transform: vulkan_types.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+        supported_composite_alpha: vulkan_types.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+        supported_usage_flags: vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+            | vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+            | vulkan_types.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            | vulkan_types.VK_IMAGE_USAGE_SAMPLED_BIT
+            | vulkan_types.VK_IMAGE_USAGE_STORAGE_BIT
+    }
+}
+
+pub fn vk_get_physical_device_surface_formats_khr(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+    surface: vulkan_types.VkSurfaceKHR,
+) -> Vec<vulkan_types.VkSurfaceFormatKHR> fails { vulkan_types.VkError } {
+    let _ = inst.physical_devices.validate(pd.raw)?
+    let _ = inst.surfaces.validate(surface.raw)?
+    [
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_B8G8R8A8_UNORM
+            color_space: vulkan_types.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_B8G8R8A8_SRGB
+            color_space: vulkan_types.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_R16G16B16A16_SFLOAT
+            color_space: vulkan_types.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_R16G16B16A16_SFLOAT
+            color_space: VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_R16G16B16A16_SFLOAT
+            color_space: VK_COLOR_SPACE_HDR10_ST2084_EXT
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_A2R10G10B10_UNORM_PACK32
+            color_space: vulkan_types.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        }
+        vulkan_types.VkSurfaceFormatKHR {
+            format: vulkan_types.VK_FORMAT_A2R10G10B10_UNORM_PACK32
+            color_space: VK_COLOR_SPACE_HDR10_ST2084_EXT
+        }
+    ]
+}
+
+pub fn vk_get_physical_device_surface_present_modes_khr(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+    surface: vulkan_types.VkSurfaceKHR,
+) -> Vec<u32> fails { vulkan_types.VkError } {
+    let _ = inst.physical_devices.validate(pd.raw)?
+    let _ = inst.surfaces.validate(surface.raw)?
+    [
+        vulkan_types.VK_PRESENT_MODE_FIFO_KHR
+        vulkan_types.VK_PRESENT_MODE_MAILBOX_KHR
+        vulkan_types.VK_PRESENT_MODE_IMMEDIATE_KHR
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// `VkSwapchainKHR`
+// ---------------------------------------------------------------------------
+
+/// Owned `VkSwapchainKHR` record backed by owned `VkImage`s copied onto
+/// `CAMetalDrawable` textures at present time.
+pub struct SwapchainObj {
+    pub surface: vulkan_types.VkSurfaceKHR
+    pub layer: port_metal4.MetalLayer
+    pub format: u32
+    pub mtl_format: u32
+    pub color_space: u32
+    pub extent: vulkan_types.VkExtent2D
+    pub present_mode: u32
+    pub image_usage: u32
+    pub min_present_duration_secs: f64
+    pub retired: bool
+    pub image_handles: Vec<vulkan_types.VkImage>
+    pub next_index: u32
+    pub last_present: Vec<Option<EventDep>>
+}
+
+/// Result returned by `vk_acquire_next_image_khr` (distinguishes `VK_SUCCESS`,
+/// `VK_SUBOPTIMAL_KHR`, `VK_NOT_READY`, and `VK_TIMEOUT`).
+@derive(Copy, Default, Eq, Show)
+pub struct AcquireImageResult {
+    pub image_index: u32 = 0
+    pub result: vulkan_types.VkResult = vulkan_types.VkResult { raw: 0 }
+}
+
+priv fn release_swapchain_obj(
+    mut images: vulkan_types.HandleTable<ImageObj>,
+    mtl: metal_core.device.Device,
+    move sc: SwapchainObj,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for slot in mut sc.last_present {
+        let dep_opt = std.mem.replace(mut slot, .None)
+        if dep_opt is .Some(dep) {
+            release_event_dep(move dep)
+        }
+    }
+    for i in 0u64..sc.image_handles.len() {
+        if images.remove(sc.image_handles[i].raw) is .Some(img) {
+            release_image_obj(mtl, move img)
+        }
+    }
+    port_metal4.release(sc.layer.handle())
+}
+
+priv fn swapchain_mtl_pixel_format(vk_format: u32) -> u32 fails { vulkan_types.VkError } {
+    match vk_format {
+        44 => port_metal4.PIXEL_FORMAT_BGRA8_UNORM
+        50 => port_metal4.PIXEL_FORMAT_BGRA8_UNORM_SRGB
+        97 => port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+        58 => vulkan_types.MTL_PIXEL_FORMAT_BGR10A2_UNORM
+        _ => fail err_format_not_supported()
+    }
+}
+
+priv fn swapchain_colorspace_args(vk_cs: u32) -> (u32, i32) fails { vulkan_types.VkError } {
+    match vk_cs {
+        0 => (port_metal4.COLORSPACE_SRGB, 0)
+        1_000_104_002 => (port_metal4.COLORSPACE_EXTENDED_LINEAR_SRGB, 1)
+        1_000_104_007 => (port_metal4.COLORSPACE_ITUR_2020, 0)
+        1_000_104_008 => (port_metal4.COLORSPACE_ITUR_2100_PQ, 1)
+        1_000_104_010 => (port_metal4.COLORSPACE_ITUR_2100_HLG, 1)
+        _ => fail err_format_not_supported()
+    }
+}
+
+/// Create a `VkSwapchainKHR` targeting the `VkSurfaceKHR` stored in `inst`.
+pub fn vk_create_swapchain_khr(
+    mut dev: VulkanDevice,
+    inst: VulkanInstance,
+    info: vulkan_types.VkSwapchainCreateInfoKHR,
+) -> vulkan_types.VkSwapchainKHR needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let layer = {
+        let surf = inst.surfaces.get_checked_view(info.surface)?
+        surf.layer
+    }
+    vk_create_swapchain_khr_on_layer(
+        mut dev,
+        vulkan_types.VkSurfaceKHR { raw: info.surface },
+        layer,
+        info,
+        0.0,
+    )?
+}
+
+/// Create a `VkSwapchainKHR` directly against a retained/borrowed `CAMetalLayer`
+/// with an optional minimum present duration in seconds (`0.0` = default `present`).
+pub fn vk_create_swapchain_khr_on_layer(
+    mut dev: VulkanDevice,
+    surface: vulkan_types.VkSurfaceKHR,
+    layer: port_metal4.MetalLayer,
+    info: vulkan_types.VkSwapchainCreateInfoKHR,
+    min_present_duration_secs: f64,
+) -> vulkan_types.VkSwapchainKHR needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if layer.is_null() {
+        fail .NullHandle
+    }
+    if !std.f64.is_finite(min_present_duration_secs) || min_present_duration_secs < 0.0 {
+        fail .InvalidArgument
+    }
+    let mtl_fmt = swapchain_mtl_pixel_format(info.image_format)?
+    let (cs_id, wants_edr) = swapchain_colorspace_args(info.image_color_space)?
+    if info.image_extent.width == 0 || info.image_extent.height == 0
+        || info.image_extent.width > 16384 || info.image_extent.height > 16384
+        || info.min_image_count == 0
+        || (info.image_array_layers != 0 && info.image_array_layers != 1) {
+        fail .InvalidArgument
+    }
+    if info.present_mode != vulkan_types.VK_PRESENT_MODE_FIFO_KHR
+        && info.present_mode != vulkan_types.VK_PRESENT_MODE_MAILBOX_KHR
+        && info.present_mode != vulkan_types.VK_PRESENT_MODE_IMMEDIATE_KHR {
+        fail .InvalidArgument
+    }
+    if info.old_swapchain != vulkan_types.VK_NULL_HANDLE {
+        let _ = dev.swapchains.validate(info.old_swapchain)?
+    }
+    let count = std.num.clamp(info.min_image_count, 2u32, 8u32)
+    let max_drawables = std.num.clamp(count, 2u32, 3u32)
+    let display_sync: i32 = if info.present_mode == vulkan_types.VK_PRESENT_MODE_FIFO_KHR { 1 } else { 0 }
+    // `framebuffer_only = false` enables unified `MTL4ComputeCommandEncoder.copy_texture`
+    // blits into `CAMetalDrawable.texture` without requiring a custom graphics blit PSO.
+    try {
+        layer.configure(
+            dev.mtl.dev,
+            mtl_fmt,
+            info.image_extent.width.to_f64(),
+            info.image_extent.height.to_f64(),
+            false,
+            max_drawables,
+            display_sync,
+        )?
+    } catch {
+        _ => fail err_init_failed()
+    }
+    try { layer.set_colorspace(cs_id, wants_edr)? } catch {
+        _ => fail err_format_not_supported()
+    }
+
+    let handles: Vec<vulkan_types.VkImage> = Vec.with_capacity(count.to_u64())
+    let last_present: Vec<Option<EventDep>> = Vec.with_capacity(count.to_u64())
+    for _ in 0u32..count {
+        let img_res = try create_swapchain_image_obj(
+            dev,
+            info.image_format,
+            info.image_extent.width,
+            info.image_extent.height,
+            info.image_usage,
+        )
+        match img_res {
+            .Ok(img_obj) => {
+                match (try dev.images.insert(move img_obj)) {
+                    .Ok(ih) => {
+                        handles.push(vulkan_types.VkImage { raw: ih })
+                        last_present.push(.None)
+                    }
+                    .Err(e) => {
+                        for k in 0u64..handles.len() {
+                            if dev.images.remove(handles[k].raw) is .Some(im) {
+                                release_image_obj(dev.mtl, move im)
+                            }
+                        }
+                        fail e
+                    }
+                }
+            }
+            .Err(e) => {
+                for k in 0u64..handles.len() {
+                    if dev.images.remove(handles[k].raw) is .Some(im) {
+                        release_image_obj(dev.mtl, move im)
+                    }
+                }
+                fail e
+            }
+        }
+    }
+    let retained_layer = layer.retain()
+    let sc = SwapchainObj {
+        surface: surface
+        layer: retained_layer
+        format: info.image_format
+        mtl_format: mtl_fmt
+        color_space: info.image_color_space
+        extent: info.image_extent
+        present_mode: info.present_mode
+        image_usage: info.image_usage
+        min_present_duration_secs: min_present_duration_secs
+        retired: false
+        image_handles: move handles
+        next_index: 0
+        last_present: move last_present
+    }
+    let raw = match (try dev.swapchains.insert(move sc)) {
+        .Ok(h) => h
+        .Err(e) => {
+            fail e
+        }
+    }
+    if info.old_swapchain != vulkan_types.VK_NULL_HANDLE {
+        let _ = dev.swapchains.with_mut(info.old_swapchain) { mut old =>
+            old.retired = true
+        }
+    }
+    vulkan_types.VkSwapchainKHR { raw }
+}
+
+/// Update the minimum present duration (seconds) passed to `drawable_present_min_duration`.
+pub fn vk_set_swapchain_min_present_duration(
+    mut dev: VulkanDevice,
+    swapchain: vulkan_types.VkSwapchainKHR,
+    min_duration_secs: f64,
+) fails { vulkan_types.VkError } {
+    if !std.f64.is_finite(min_duration_secs) || min_duration_secs < 0.0 {
+        fail .InvalidArgument
+    }
+    let _ = dev.swapchains.validate(swapchain.raw)?
+    let _ = dev.swapchains.with_mut(swapchain.raw) { mut sc =>
+        sc.min_present_duration_secs = min_duration_secs
+    }
+}
+
+/// Destroy `swapchain` and its owned swapchain `VkImage`s (`VK_NULL_HANDLE` is a no-op).
+pub fn vk_destroy_swapchain_khr(
+    mut dev: VulkanDevice,
+    swapchain: vulkan_types.VkSwapchainKHR,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if swapchain.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let sc = dev.swapchains.remove_checked(swapchain.raw)?
+    release_swapchain_obj(mut dev.images, dev.mtl, move sc)
+}
+
+/// Return the handles of all images owned by `swapchain`.
+pub fn vk_get_swapchain_images_khr(
+    dev: VulkanDevice,
+    swapchain: vulkan_types.VkSwapchainKHR,
+) -> Vec<vulkan_types.VkImage> fails { vulkan_types.VkError } {
+    let sc = dev.swapchains.get_checked_view(swapchain.raw)?
+    sc.image_handles.clone()
+}
+
+/// Acquire the next presentable image index from `swapchain`, signaling `semaphore`
+/// (binary) and/or `fence` immediately if idle or deferring onto the last present's
+/// queue timeline `SharedEvent`.
+pub fn vk_acquire_next_image_khr(
+    mut dev: VulkanDevice,
+    swapchain: vulkan_types.VkSwapchainKHR,
+    timeout_ns: u64,
+    semaphore: vulkan_types.VkSemaphore,
+    fence: vulkan_types.VkFence,
+) -> AcquireImageResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let has_sem = semaphore.raw != vulkan_types.VK_NULL_HANDLE
+    let has_fence = fence.raw != vulkan_types.VK_NULL_HANDLE
+    if has_sem {
+        let s = dev.semaphores.get_checked_view(semaphore.raw)?
+        if s.is_timeline {
+            fail .InvalidArgument
+        }
+    }
+    if has_fence {
+        let _ = dev.fences.validate(fence.raw)?
+    }
+    let (retired, img_count, idx, layer, extent, pending) = {
+        let sc = dev.swapchains.get_checked_view(swapchain.raw)?
+        let count = sc.image_handles.len().to_u32()
+        let cur_idx = sc.next_index
+        let pend: Option<EventDep> = if cur_idx < count {
+            match sc.last_present[cur_idx.to_u64()] {
+                .Some(d) => .Some(EventDep { event: d.event.share(), target: d.target })
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        (sc.retired, count, cur_idx, sc.layer, sc.extent, move pend)
+    }
+    if retired || img_count == 0 {
+        if pending is .Some(d) { release_event_dep(move d) }
+        fail err_out_of_date()
+    }
+    let has_sync = has_sem || has_fence
+    if !has_sync {
+        if pending is .Some(d) {
+            if d.target > 0 && d.event.completed() < d.target {
+                if timeout_ns == 0 {
+                    release_event_dep(move d)
+                    return AcquireImageResult { image_index: 0, result: vk_result(vulkan_types.VK_NOT_READY) }
+                }
+                let items: [WaitItem; 1] = [WaitItem { event: d.event, target: d.target, armed: true }]
+                let wr = wait_on_items(items, true, timeout_ns)?
+                if wr.raw != vulkan_types.VK_SUCCESS {
+                    release_event_dep(move d)
+                    return AcquireImageResult { image_index: 0, result: wr }
+                }
+            }
+            release_event_dep(move d)
+        }
+        let next = (idx + 1) % img_count
+        let _ = dev.swapchains.with_mut(swapchain.raw) { mut sc => sc.next_index = next }
+        let cur_ext = layer_current_extent(layer)
+        let status = if cur_ext.width != extent.width || cur_ext.height != extent.height {
+            vulkan_types.VK_SUBOPTIMAL_KHR
+        } else {
+            vulkan_types.VK_SUCCESS
+        }
+        return AcquireImageResult { image_index: idx, result: vk_result(status) }
+    }
+    let next = (idx + 1) % img_count
+    let _ = dev.swapchains.with_mut(swapchain.raw) { mut sc => sc.next_index = next }
+    if pending is .Some(d) {
+        if d.target > 0 && d.event.completed() < d.target {
+            if has_sem {
+                binary_semaphore_set_external_wait(mut dev, semaphore, d.event, d.target)?
+            }
+            if has_fence {
+                fence_signal_after(mut dev, fence, d.event, d.target)?
+            }
+        } else {
+            if has_sem {
+                binary_semaphore_signal_cpu(mut dev, semaphore)?
+            }
+            if has_fence {
+                fence_signal_cpu(mut dev, fence)?
+            }
+        }
+        release_event_dep(move d)
+    } else {
+        if has_sem {
+            binary_semaphore_signal_cpu(mut dev, semaphore)?
+        }
+        if has_fence {
+            fence_signal_cpu(mut dev, fence)?
+        }
+    }
+    let cur_ext = layer_current_extent(layer)
+    let status = if cur_ext.width != extent.width || cur_ext.height != extent.height {
+        vulkan_types.VK_SUBOPTIMAL_KHR
+    } else {
+        vulkan_types.VK_SUCCESS
+    }
+    AcquireImageResult { image_index: idx, result: vk_result(status) }
+}
+
+pub fn vk_acquire_next_image2_khr(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkAcquireNextImageInfoKHR,
+) -> AcquireImageResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    vk_acquire_next_image_khr(
+        mut dev,
+        vulkan_types.VkSwapchainKHR { raw: info.swapchain },
+        info.timeout,
+        vulkan_types.VkSemaphore { raw: info.semaphore },
+        vulkan_types.VkFence { raw: info.fence },
+    )?
+}

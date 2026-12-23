@@ -1,0 +1,461 @@
+/// Vulkan device memory allocations (`VkDeviceMemory`) on Apple Silicon unified
+/// memory, supporting lazy `MTLBuffer` backing (for CPU-mappable and shared
+/// sub-allocated storage), placement `MTLHeap` backing (for placed buffers and
+/// optimal textures via `port_metal4` v2 `heap_new_*_at`), and memoryless
+/// `LAZILY_ALLOCATED` transient texture memory (never used for buffers).
+namespace vulkan_resources
+
+/// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` (shared UMA memory).
+pub const MEM_TYPE_HOST_COHERENT: u32 = 0
+/// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` (shared UMA memory).
+pub const MEM_TYPE_HOST_CACHED: u32 = 1
+/// `DEVICE_LOCAL` only (private GPU memory, not CPU-mappable).
+pub const MEM_TYPE_PRIVATE: u32 = 2
+/// `DEVICE_LOCAL | LAZILY_ALLOCATED` (memoryless transient attachments only — never buffers).
+pub const MEM_TYPE_LAZILY_ALLOCATED: u32 = 3
+pub const MEM_TYPE_COUNT: u32 = 4
+
+/// Bitmask of all non-lazy memory types (`0..=2`).
+pub const MEM_TYPE_ALL_BITS: u32 = (1u32 << 3) - 1
+
+/// Baseline Vulkan buffer alignment matching `minUniformBufferOffsetAlignment` /
+/// `minStorageBufferOffsetAlignment`.
+pub const BUFFER_ALIGNMENT: u64 = 256
+
+/// Minimum reported heap size (256 MiB).
+priv const MIN_HEAP_BYTES: u64 = 256u64 << 20
+
+/// Backing allocation strategy selected for a `VkDeviceMemory`.
+@derive(Copy, Eq, Show)
+pub enum MemoryBackingMode {
+    /// `Lazy` for `MEM_TYPE_LAZILY_ALLOCATED`, `PlacementHeap` for `MEM_TYPE_PRIVATE`,
+    /// and lazy `MTLBuffer` for `HOST_VISIBLE` memory types (so `vkMapMemory` works).
+    Auto
+    /// Lazy single `MTLBuffer` backing (supports `vkMapMemory` when host-visible).
+    Buffer
+    /// Placement `MTLHeap` backing (placed buffers/textures via `heap_new_*_at`;
+    /// not CPU-mappable via `vkMapMemory` because `MTLHeap` has no flat `.contents`).
+    PlacementHeap
+}
+
+/// Owned `VkDeviceMemory` record (intentionally non-`Copy`, > 64 bytes).
+pub struct DeviceMemoryObj {
+    pub size: u64
+    pub memory_type_index: u32
+    pub property_flags: u32
+    pub host_visible: bool
+    pub host_coherent: bool
+    pub host_cached: bool
+    pub lazily_allocated: bool
+    pub backing_mode: MemoryBackingMode
+    pub mapped: bool
+    pub mapped_offset: u64
+    pub mapped_size: u64
+    pub mapped_ptr: u64
+    pub buffer: Option<port_metal4.Buffer>
+    pub heap: Option<port_metal4.Heap>
+    pub buffer_resident: bool
+    pub heap_resident: bool
+}
+
+/// Compute the UMA `VkPhysicalDeviceMemoryProperties` for `(mtl, config)`.
+pub fn build_memory_properties(
+    mtl: metal_core.device.Device,
+    config: DeviceConfig,
+) -> vulkan_types.VkPhysicalDeviceMemoryProperties {
+    let p = vulkan_types.VkPhysicalDeviceMemoryProperties {}
+    let vram = mtl.reported_vram_with_override(config.vram_override_mb, config.is_ios)
+    p.memory_heap_count = 1
+    p.memory_heaps[0] = vulkan_types.VkMemoryHeap {
+        size: std.num.max(vram, MIN_HEAP_BYTES)
+        flags: vulkan_types.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT
+    }
+    p.memory_type_count = MEM_TYPE_COUNT
+    p.memory_types[0] = vulkan_types.VkMemoryType {
+        property_flags: vulkan_types.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+        heap_index: 0
+    }
+    p.memory_types[1] = vulkan_types.VkMemoryType {
+        property_flags: vulkan_types.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+        heap_index: 0
+    }
+    p.memory_types[2] = vulkan_types.VkMemoryType {
+        property_flags: vulkan_types.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+        heap_index: 0
+    }
+    p.memory_types[3] = vulkan_types.VkMemoryType {
+        property_flags: vulkan_types.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT
+        heap_index: 0
+    }
+    p
+}
+
+priv fn memory_type_flags(mem_type: u32) -> u32 fails { vulkan_types.VkError } {
+    match mem_type {
+        0 => vulkan_types.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+        1 => vulkan_types.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+        2 => vulkan_types.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+        3 => vulkan_types.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | vulkan_types.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT
+        _ => fail .InvalidArgument
+    }
+}
+
+priv fn memory_resource_options(host_visible: bool) -> u32 {
+    if host_visible {
+        port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    } else {
+        port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    }
+}
+
+priv fn memory_uses_heap(mem: DeviceMemoryObj) -> bool {
+    if mem.lazily_allocated {
+        return false
+    }
+    match mem.backing_mode {
+        .PlacementHeap => true
+        .Buffer => false
+        .Auto => !mem.host_visible
+    }
+}
+
+priv fn release_memory_obj(
+    mtl: metal_core.device.Device,
+    move mem: DeviceMemoryObj,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if mem.buffer is .Some(b) {
+        if mem.buffer_resident {
+            mtl.remove_resident(b.handle())
+        }
+        port_metal4.release(b.handle())
+    }
+    if mem.heap is .Some(h) {
+        if mem.heap_resident {
+            mtl.remove_resident(h.handle())
+        }
+        port_metal4.release(h.handle())
+    }
+}
+
+/// Allocate `VkDeviceMemory` with default `MemoryBackingMode.Auto`.
+pub fn vk_allocate_memory(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkMemoryAllocateInfo,
+) -> vulkan_types.VkDeviceMemory needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    vk_allocate_memory_with_backing(mut dev, info, .Auto)?
+}
+
+/// Allocate `VkDeviceMemory` with an explicit `MemoryBackingMode`.
+pub fn vk_allocate_memory_with_backing(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkMemoryAllocateInfo,
+    mode: MemoryBackingMode,
+) -> vulkan_types.VkDeviceMemory needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let flags = memory_type_flags(info.memory_type_index)?
+    if info.allocation_size == 0 {
+        fail .InvalidArgument
+    }
+    let lazily_allocated = info.memory_type_index == MEM_TYPE_LAZILY_ALLOCATED
+    if lazily_allocated && mode != .Auto {
+        // `port_metal4` v2 rejects Memoryless buffers and heaps (`IOGPUMetalBuffer` aborts).
+        fail .InvalidArgument
+    }
+    let props = build_memory_properties(dev.mtl, dev.config)
+    let max_buf = dev.mtl.dev.max_buffer_length()
+    let cap = std.num.max(max_buf, props.memory_heaps[0].size)
+    if info.allocation_size > cap {
+        fail err_out_of_device_memory()
+    }
+    let host_visible = info.memory_type_index < MEM_TYPE_PRIVATE
+    let obj = DeviceMemoryObj {
+        size: info.allocation_size
+        memory_type_index: info.memory_type_index
+        property_flags: flags
+        host_visible: host_visible
+        host_coherent: (flags & vulkan_types.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0
+        host_cached: (flags & vulkan_types.VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0
+        lazily_allocated: lazily_allocated
+        backing_mode: mode
+        mapped: false
+        mapped_offset: 0
+        mapped_size: 0
+        mapped_ptr: 0
+        buffer: .None
+        heap: .None
+        buffer_resident: false
+        heap_resident: false
+    }
+    let raw = dev.memories.insert(move obj)?
+    vulkan_types.VkDeviceMemory { raw }
+}
+
+/// Free a `VkDeviceMemory` allocation (`VK_NULL_HANDLE` is a valid no-op).
+pub fn vk_free_memory(
+    mut dev: VulkanDevice,
+    memory: vulkan_types.VkDeviceMemory,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if memory.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let mem = dev.memories.remove_checked(memory.raw)?
+    release_memory_obj(dev.mtl, move mem)
+}
+
+/// Ensure `memory` has a materialized, resident backing `MTLBuffer` and return it.
+priv fn ensure_memory_buffer(
+    mut dev: VulkanDevice,
+    memory: vulkan_types.VkDeviceMemory,
+) -> port_metal4.Buffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (existing, size, host_visible, lazy, uses_heap) = {
+        let m = dev.memories.get_checked_view(memory.raw)?
+        (m.buffer, m.size, m.host_visible, m.lazily_allocated, m.backing_mode == .PlacementHeap)
+    }
+    if lazy || uses_heap {
+        fail .InvalidArgument
+    }
+    if existing is .Some(b) {
+        return b
+    }
+    let opts = memory_resource_options(host_visible)
+    let buf = try { port_metal4.Buffer.new(dev.mtl.dev, size, opts, "vk-mem-buf")? } catch {
+        _ => fail err_out_of_device_memory()
+    }
+    dev.mtl.add_resident(buf.handle())
+    let _ = dev.memories.with_mut(memory.raw) { mut m =>
+        m.buffer = .Some(buf)
+        m.buffer_resident = true
+    }
+    buf
+}
+
+/// Ensure `memory` has a materialized, resident placement `MTLHeap` and return `(heap, options)`.
+priv fn ensure_memory_heap(
+    mut dev: VulkanDevice,
+    memory: vulkan_types.VkDeviceMemory,
+) -> (port_metal4.Heap, u32) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (existing, size, host_visible, lazy) = {
+        let m = dev.memories.get_checked_view(memory.raw)?
+        (m.heap, m.size, m.host_visible, m.lazily_allocated)
+    }
+    if lazy {
+        fail .InvalidArgument
+    }
+    let opts = memory_resource_options(host_visible)
+    if existing is .Some(h) {
+        return (h, opts)
+    }
+    let desc = port_metal4.HeapDesc.placement(size, opts)
+    let heap = try { port_metal4.Heap.new(dev.mtl.dev, desc, "vk-mem-heap")? } catch {
+        _ => fail err_out_of_device_memory()
+    }
+    dev.mtl.add_resident(heap.handle())
+    let _ = dev.memories.with_mut(memory.raw) { mut m =>
+        m.heap = .Some(heap)
+        m.heap_resident = true
+    }
+    (heap, opts)
+}
+
+priv fn resolve_memory_range(total: u64, offset: u64, size: u64) -> u64 fails { vulkan_types.VkError } {
+    if offset >= total {
+        fail .InvalidArgument
+    }
+    let remaining = total - offset
+    if size == vulkan_types.VK_WHOLE_SIZE {
+        return remaining
+    }
+    if size == 0 || size > remaining {
+        fail .InvalidArgument
+    }
+    size
+}
+
+/// Map a host-visible, buffer-backed `VkDeviceMemory` range and return its CPU address.
+///
+/// Rejects non-host-visible memory, placement-heap-backed memory, already-mapped
+/// memory, `offset >= size`, `size == 0`, out-of-range spans, and unknown flags.
+pub fn vk_map_memory(
+    mut dev: VulkanDevice,
+    memory: vulkan_types.VkDeviceMemory,
+    offset: u64,
+    size: u64,
+    flags: u32,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if flags != 0 {
+        fail .InvalidArgument
+    }
+    let (total, host_visible, mapped, is_heap) = {
+        let m = dev.memories.get_checked_view(memory.raw)?
+        (m.size, m.host_visible, m.mapped, m.backing_mode == .PlacementHeap)
+    }
+    if !host_visible || mapped || is_heap {
+        fail err_memory_map_failed()
+    }
+    let resolved = resolve_memory_range(total, offset, size)?
+    let buf = ensure_memory_buffer(mut dev, memory)?
+    let base = buf.contents()
+    if base == 0 {
+        fail err_memory_map_failed()
+    }
+    let ptr = checked_add_u64(base, offset)?
+    let _ = dev.memories.with_mut(memory.raw) { mut m =>
+        m.mapped = true
+        m.mapped_offset = offset
+        m.mapped_size = resolved
+        m.mapped_ptr = ptr
+    }
+    ptr
+}
+
+/// Map memory using Vulkan 1.4 / `VK_KHR_map_memory2` `VkMemoryMapInfo`.
+pub fn vk_map_memory2(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkMemoryMapInfo,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    vk_map_memory(mut dev, vulkan_types.VkDeviceMemory { raw: info.memory }, info.offset, info.size, info.flags)?
+}
+
+/// Unmap a currently mapped `VkDeviceMemory` object.
+pub fn vk_unmap_memory(
+    mut dev: VulkanDevice,
+    memory: vulkan_types.VkDeviceMemory,
+) fails { vulkan_types.VkError } {
+    let was_mapped = {
+        let m = dev.memories.get_checked_view(memory.raw)?
+        m.mapped
+    }
+    if !was_mapped {
+        fail .InvalidArgument
+    }
+    let _ = dev.memories.with_mut(memory.raw) { mut m =>
+        m.mapped = false
+        m.mapped_offset = 0
+        m.mapped_size = 0
+        m.mapped_ptr = 0
+    }
+}
+
+/// Unmap memory using `VK_KHR_map_memory2` `VkMemoryUnmapInfo`.
+pub fn vk_unmap_memory2(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkMemoryUnmapInfo,
+) fails { vulkan_types.VkError } {
+    if info.flags != 0 {
+        fail .InvalidArgument
+    }
+    vk_unmap_memory(mut dev, vulkan_types.VkDeviceMemory { raw: info.memory })?
+}
+
+/// Bounds-checked write into the currently mapped slice of `memory` at `rel_offset`.
+pub fn vk_write_mapped_memory(
+    dev: VulkanDevice,
+    memory: vulkan_types.VkDeviceMemory,
+    rel_offset: u64,
+    data: [u8],
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let m = dev.memories.get_checked_view(memory.raw)?
+    if !m.mapped {
+        fail err_memory_map_failed()
+    }
+    let end = checked_add_u64(rel_offset, data.len())?
+    if end > m.mapped_size {
+        fail .InvalidArgument
+    }
+    let .Some(buf) = m.buffer else {
+        fail err_memory_map_failed()
+    }
+    let abs_off = checked_add_u64(m.mapped_offset, rel_offset)?
+    try { buf.write(abs_off, data)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Bounds-checked read from the currently mapped slice of `memory` at `rel_offset`.
+pub fn vk_read_mapped_memory(
+    dev: VulkanDevice,
+    memory: vulkan_types.VkDeviceMemory,
+    rel_offset: u64,
+    mut dst: [u8],
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let m = dev.memories.get_checked_view(memory.raw)?
+    if !m.mapped {
+        fail err_memory_map_failed()
+    }
+    let end = checked_add_u64(rel_offset, dst.len())?
+    if end > m.mapped_size {
+        fail .InvalidArgument
+    }
+    let .Some(buf) = m.buffer else {
+        fail err_memory_map_failed()
+    }
+    let abs_off = checked_add_u64(m.mapped_offset, rel_offset)?
+    try { buf.read(abs_off, mut dst)? } catch { e => fail err_from_metal(e) }
+}
+
+priv fn validate_mapped_ranges(
+    dev: VulkanDevice,
+    ranges: [VkMappedMemoryRange],
+) fails { vulkan_types.VkError } {
+    for i in 0u64..ranges.len() {
+        let r = ranges[i]
+        let m = dev.memories.get_checked_view(r.memory)?
+        if !m.host_visible || !m.mapped {
+            fail err_memory_map_failed()
+        }
+        let _ = resolve_memory_range(m.size, r.offset, r.size)?
+    }
+}
+
+/// Validate `ranges` and issue a release fence. All host-visible Apple Silicon UMA
+/// memory types are `HOST_COHERENT`, so no explicit cache line flush is needed.
+pub fn vk_flush_mapped_memory_ranges(
+    dev: VulkanDevice,
+    ranges: [VkMappedMemoryRange],
+) fails { vulkan_types.VkError } {
+    validate_mapped_ranges(dev, ranges)?
+    if !ranges.is_empty() {
+        std.sync.fence(.Release)
+    }
+}
+
+/// Validate `ranges` and issue an acquire fence. All host-visible Apple Silicon UMA
+/// memory types are `HOST_COHERENT`, so no explicit cache line invalidate is needed.
+pub fn vk_invalidate_mapped_memory_ranges(
+    dev: VulkanDevice,
+    ranges: [VkMappedMemoryRange],
+) fails { vulkan_types.VkError } {
+    validate_mapped_ranges(dev, ranges)?
+    if !ranges.is_empty() {
+        std.sync.fence(.Acquire)
+    }
+}
+
+/// Query currently committed bytes for `memory`. `LAZILY_ALLOCATED` memoryless
+/// allocations always commit `0` bytes of system memory.
+pub fn vk_get_device_memory_commitment(
+    dev: VulkanDevice,
+    memory: vulkan_types.VkDeviceMemory,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let m = dev.memories.get_checked_view(memory.raw)?
+    if m.lazily_allocated {
+        return 0
+    }
+    let total: u64 = 0
+    if m.buffer is .Some(b) {
+        total = std.u64.saturating_add(total, port_metal4.allocation_size(b.handle()))
+    }
+    if m.heap is .Some(h) {
+        total = std.u64.saturating_add(total, h.current_allocated_size())
+    }
+    total
+}

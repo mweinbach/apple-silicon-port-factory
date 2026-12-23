@@ -1,0 +1,242 @@
+/// Core helpers, supplementary Vulkan 1.0-1.3 / KHR / EXT constants & structs,
+/// typed `VkError` constructors, overflow-checked integer arithmetic, and
+/// honest deferred-feature rejections for `vulkan_resources`.
+namespace vulkan_resources
+
+// ---------------------------------------------------------------------------
+// Supplementary Vulkan 1.0-1.3 / KHR / EXT constants (not in `vulkan_types`)
+// ---------------------------------------------------------------------------
+
+pub const VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT: u32 = 0x0000_0001
+pub const VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT: u32 = 0x0000_0002
+
+pub const VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT: u32 = 0x0000_0002
+pub const VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT: u32 = 0x0000_0001
+pub const VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT: u32 = 0x0000_0002
+
+pub const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: u32 = 0x0000_0002
+
+pub const VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT: u32 = 0x0000_0020
+pub const VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT: u32 = 0x0000_0080
+
+pub const VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT: u32 = 1_000_104_002
+pub const VK_COLOR_SPACE_BT2020_LINEAR_EXT: u32 = 1_000_104_007
+pub const VK_COLOR_SPACE_HDR10_ST2084_EXT: u32 = 1_000_104_008
+pub const VK_COLOR_SPACE_HDR10_HLG_EXT: u32 = 1_000_104_010
+
+pub const VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE: u32 = 0
+pub const VK_SAMPLER_REDUCTION_MODE_MIN: u32 = 1
+pub const VK_SAMPLER_REDUCTION_MODE_MAX: u32 = 2
+
+// ---------------------------------------------------------------------------
+// Supplementary Vulkan 1.0 `@repr(C)` descriptors (not in `vulkan_types`)
+// ---------------------------------------------------------------------------
+
+/// Vulkan `VkMappedMemoryRange` (40 bytes, LP64).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct VkMappedMemoryRange {
+    pub s_type: u32 = vulkan_types.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE
+    pub p_next: u64 = 0
+    pub memory: u64 = 0
+    pub offset: u64 = 0
+    pub size: u64 = 0
+}
+
+/// Vulkan `VkDescriptorPoolSize` (8 bytes, LP64).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct VkDescriptorPoolSize {
+    pub descriptor_type: u32 = 0
+    pub descriptor_count: u32 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Typed `VkError` & `VkResult` helpers
+// ---------------------------------------------------------------------------
+
+pub fn vk_result(code: i32) -> vulkan_types.VkResult {
+    vulkan_types.VkResult.from_raw(code)
+}
+
+pub fn vk_success() -> vulkan_types.VkResult {
+    vulkan_types.VkResult.from_raw(vulkan_types.VK_SUCCESS)
+}
+
+pub fn err_code(code: i32) -> vulkan_types.VkError {
+    .ResultCode { code }
+}
+
+pub fn err_out_of_host_memory() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_OUT_OF_HOST_MEMORY }
+}
+
+pub fn err_out_of_device_memory() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_OUT_OF_DEVICE_MEMORY }
+}
+
+pub fn err_init_failed() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_INITIALIZATION_FAILED }
+}
+
+pub fn err_device_lost() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_DEVICE_LOST }
+}
+
+pub fn err_memory_map_failed() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_MEMORY_MAP_FAILED }
+}
+
+pub fn err_layer_not_present() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_LAYER_NOT_PRESENT }
+}
+
+pub fn err_extension_not_present() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT }
+}
+
+pub fn err_feature_not_present() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT }
+}
+
+pub fn err_format_not_supported() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_FORMAT_NOT_SUPPORTED }
+}
+
+pub fn err_out_of_pool_memory() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_OUT_OF_POOL_MEMORY }
+}
+
+pub fn err_out_of_date() -> vulkan_types.VkError {
+    .ResultCode { code: vulkan_types.VK_ERROR_OUT_OF_DATE_KHR }
+}
+
+pub fn err_from_metal(err: port_metal4.MetalError) -> vulkan_types.VkError {
+    match err {
+        .Unavailable { .. } => err_init_failed()
+        .InvalidArgument { .. } => .InvalidArgument
+        .OutOfBounds => .InvalidArgument
+        .Failed { .. } => err_out_of_device_memory()
+    }
+}
+
+pub fn err_from_core(err: metal_core.CoreError) -> vulkan_types.VkError {
+    match err {
+        .Unavailable { .. } => err_init_failed()
+        .InvalidArgument { .. } | .OutOfBounds => .InvalidArgument
+        _ => err_init_failed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overflow-checked arithmetic helpers
+// ---------------------------------------------------------------------------
+
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { vulkan_types.VkError } {
+    try { std.u64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { vulkan_types.VkError } {
+    try { std.u64.checked_sub(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { vulkan_types.VkError } {
+    try { std.u64.checked_mul(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+pub fn checked_add_u32(a: u32, b: u32) -> u32 fails { vulkan_types.VkError } {
+    try { std.u32.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+pub fn is_power_of_two_u64(v: u64) -> bool {
+    v != 0 && (v & (v - 1)) == 0
+}
+
+pub fn align_up_u64(value: u64, align: u64) -> u64 fails { vulkan_types.VkError } {
+    if align == 0 {
+        fail .InvalidAlignment
+    }
+    if is_power_of_two_u64(align) {
+        let mask = align - 1
+        let bumped = checked_add_u64(value, mask)?
+        return bumped & (std.u64.MAX ^ mask)
+    }
+    let rem = value % align
+    if rem == 0 {
+        return value
+    }
+    checked_add_u64(value, align - rem)?
+}
+
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 fails { vulkan_types.VkError } {
+    if d == 0 {
+        fail .InvalidArgument
+    }
+    if n == 0 {
+        return 0
+    }
+    ((n - 1) / d) + 1
+}
+
+/// Return the maximum mip-level count permitted by Vulkan for `extent`
+/// (`floor(log2(max(w, h, d))) + 1`), or `0` if all dimensions are zero.
+pub fn max_mip_levels_for_extent(extent: vulkan_types.VkExtent3D, image_type: u32) -> u32 {
+    let m = match image_type {
+        0 => extent.width
+        1 => std.num.max(extent.width, extent.height)
+        2 => std.num.max(std.num.max(extent.width, extent.height), extent.depth)
+        _ => return 0
+    }
+    if m == 0 {
+        return 0
+    }
+    32u32 - std.u32.leading_zeros(m)
+}
+
+/// Deterministic 128-bit non-cryptographic UUID derived from `seed_tag` via two
+/// independently keyed `xxh64` passes (used for `pipelineCacheUUID` / device IDs).
+pub fn deterministic_uuid(tag: str) -> [u8; 16] {
+    let bytes = std.bytes.of_str(tag)
+    let lo = std.hash.xxh64(bytes, 0x564B_5245_535F_4C4Fu64)
+    let hi = std.hash.xxh64(bytes, 0x564B_5245_535F_4849u64)
+    let out: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut out, 0, lo)
+    std.bytes.store_u64_le_slice(mut out, 8, hi)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deferred feature / extension stubs (honest Vulkan error codes)
+// ---------------------------------------------------------------------------
+
+/// Ray tracing (`VK_KHR_acceleration_structure` / `VK_KHR_ray_tracing_pipeline` /
+/// `VK_KHR_ray_query`) is deferred beyond `vulkan_resources`.
+pub fn vk_create_acceleration_structure_khr(
+    _dev: VulkanDevice,
+    _info: vulkan_types.VkAccelerationStructureCreateInfoKHR,
+) -> vulkan_types.VkAccelerationStructureKHR fails { vulkan_types.VkError } {
+    fail err_extension_not_present()
+}
+
+/// Mesh shaders (`VK_EXT_mesh_shader`) are deferred beyond `vulkan_resources`.
+pub fn vk_check_mesh_shader_support() fails { vulkan_types.VkError } {
+    fail err_extension_not_present()
+}
+
+/// Query pools (occlusion, timestamp, pipeline statistics) are deferred beyond `vulkan_resources`.
+pub fn vk_create_query_pool(
+    _dev: VulkanDevice,
+    _info: vulkan_types.VkQueryPoolCreateInfo,
+) -> vulkan_types.VkQueryPool fails { vulkan_types.VkError } {
+    fail err_feature_not_present()
+}
+
+/// Sparse resource binding (`vkQueueBindSparse`) is deferred beyond `vulkan_resources`.
+pub fn vk_queue_bind_sparse(
+    dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    _fence: vulkan_types.VkFence,
+) fails { vulkan_types.VkError } {
+    let _ = dev.queues.validate(queue.raw)?
+    fail err_feature_not_present()
+}

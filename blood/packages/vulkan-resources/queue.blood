@@ -1,0 +1,845 @@
+/// Vulkan 1.0-1.3 `VkQueue` wrapping `port_metal4.CommandQueue`
+/// (`MTL4CommandQueue`), tracking in-flight `MTL4CommandBuffer` submissions,
+/// recycling allocators/command buffers, synchronizing fences and
+/// binary/timeline semaphores, handling `vkQueuePresentKHR`, and propagating
+/// `CommandQueue.commit` failures honestly as `VK_ERROR_DEVICE_LOST`.
+namespace vulkan_resources
+
+priv const MAX_POOLED_ALLOCATORS: u64 = 16
+priv const MAX_POOLED_CBS: u64 = 16
+
+priv const ALL_MTL_STAGES: u64 = port_metal4.STAGE_VERTEX
+    | port_metal4.STAGE_FRAGMENT
+    | port_metal4.STAGE_TILE
+    | port_metal4.STAGE_OBJECT
+    | port_metal4.STAGE_MESH
+    | port_metal4.STAGE_RESOURCE_STATE
+    | port_metal4.STAGE_DISPATCH
+    | port_metal4.STAGE_BLIT
+    | port_metal4.STAGE_ACCELERATION_STRUCTURE
+    | port_metal4.STAGE_MACHINE_LEARNING
+
+/// Tracked in-flight GPU submission whose retained objects remain alive until
+/// `QueueObj.timeline` reaches `seq`.
+pub struct InFlightSubmission {
+    pub seq: u64
+    pub recycle_allocator: Option<port_metal4.CommandAllocator>
+    pub recycle_cb: Option<port_metal4.CommandBuffer>
+    pub keep_alive: Vec<port_metal4.MtlHandle>
+}
+
+/// Owned `VkQueue` record.
+pub struct QueueObj {
+    pub mtl: port_metal4.CommandQueue
+    pub family_index: u32
+    pub queue_index: u32
+    pub timeline: metal_core.sync.SharedEvent
+    pub next_seq: u64
+    pub inflight_count: port_metal4.AtomicSlot
+    pub in_flight: Vec<InFlightSubmission>
+    pub free_allocators: Vec<port_metal4.CommandAllocator>
+    pub free_cbs: Vec<port_metal4.CommandBuffer>
+    pub device_lost: bool
+    priv valid: bool
+}
+
+priv fn new_queue_obj(
+    mtl_dev: metal_core.device.Device,
+    family_index: u32,
+    queue_index: u32,
+) -> QueueObj needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let q = try {
+        port_metal4.CommandQueue.new_labeled(mtl_dev.dev, "vk-queue-${std.text.show(queue_index)}")?
+    } catch {
+        _ => fail err_init_failed()
+    }
+    let timeline = match (try metal_core.sync.SharedEvent.new_on(mtl_dev.dev, 0, port_metal4.AtomicSlot.null())) {
+        .Ok(ev) => ev
+        .Err(e) => {
+            port_metal4.release(q.handle())
+            fail err_from_core(e)
+        }
+    }
+    let inflight_slot = match (try port_metal4.AtomicSlot.new(0)) {
+        .Ok(s) => s
+        .Err(e) => {
+            metal_core.sync.SharedEvent.close(move timeline)
+            port_metal4.release(q.handle())
+            fail err_from_metal(e)
+        }
+    }
+    mtl_dev.attach_residency(q)
+    QueueObj {
+        mtl: q
+        family_index: family_index
+        queue_index: queue_index
+        timeline: timeline
+        next_seq: 0
+        inflight_count: inflight_slot
+        in_flight: []
+        free_allocators: []
+        free_cbs: []
+        device_lost: false
+        valid: true
+    }
+}
+
+priv fn release_inflight_submission(
+    move item: InFlightSubmission,
+    mut free_allocs: Vec<port_metal4.CommandAllocator>,
+    mut free_cbs: Vec<port_metal4.CommandBuffer>,
+    allow_recycle: bool,
+) needs { port_metal4.Metal4Ffi } {
+    if item.recycle_allocator is .Some(a) {
+        if allow_recycle && free_allocs.len() < MAX_POOLED_ALLOCATORS {
+            a.reset()
+            free_allocs.push(a)
+        } else {
+            port_metal4.release(a.handle())
+        }
+    }
+    if item.recycle_cb is .Some(cb) {
+        if allow_recycle && free_cbs.len() < MAX_POOLED_CBS {
+            free_cbs.push(cb)
+        } else {
+            port_metal4.release(cb.handle())
+        }
+    }
+    for i in 0u64..item.keep_alive.len() {
+        port_metal4.release(item.keep_alive[i])
+    }
+}
+
+priv fn release_queue_obj(move q: QueueObj) needs { port_metal4.Metal4Ffi } {
+    if !q.valid {
+        return
+    }
+    let empty_a: Vec<port_metal4.CommandAllocator> = []
+    let empty_c: Vec<port_metal4.CommandBuffer> = []
+    let n = q.in_flight.len()
+    for _ in 0u64..n {
+        if (try q.in_flight.pop()).ok() is .Some(item) {
+            release_inflight_submission(move item, mut empty_a, mut empty_c, false)
+        }
+    }
+    for i in 0u64..q.free_allocators.len() {
+        port_metal4.release(q.free_allocators[i].handle())
+    }
+    for i in 0u64..q.free_cbs.len() {
+        port_metal4.release(q.free_cbs[i].handle())
+    }
+    q.inflight_count.free()
+    metal_core.sync.SharedEvent.close(move q.timeline)
+    port_metal4.release(q.mtl.handle())
+}
+
+priv fn drain_queues_table(
+    mut queues: vulkan_types.HandleTable<QueueObj>,
+) needs { port_metal4.Metal4Ffi } {
+    let hs = queues.handles()
+    for i in 0u64..hs.len() {
+        if queues.remove(hs[i]) is .Some(q) {
+            release_queue_obj(move q)
+        }
+    }
+}
+
+priv fn reclaim_queue(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let done = match dev.queues.get_view(queue.raw) {
+        .Some(q) => q.timeline.completed()
+        .None => return
+    }
+    let reuse_cb = !dev.mtl.shader_validation
+    let to_release: Vec<InFlightSubmission> = dev.queues.with_mut(queue.raw) { mut q =>
+        let finished: Vec<InFlightSubmission> = []
+        let kept: Vec<InFlightSubmission> = []
+        let empty: Vec<InFlightSubmission> = []
+        let cur = std.mem.replace(mut q.in_flight, move empty)
+        while !cur.is_empty() {
+            if (try cur.pop()).ok() is .Some(item) {
+                if item.seq <= done {
+                    finished.push(move item)
+                } else {
+                    kept.push(move item)
+                }
+            }
+        }
+        q.in_flight = move kept
+        finished
+    } ?? []
+    if to_release.is_empty() {
+        return
+    }
+    let rec_allocs: Vec<port_metal4.CommandAllocator> = []
+    let rec_cbs: Vec<port_metal4.CommandBuffer> = []
+    while !to_release.is_empty() {
+        if (try to_release.pop()).ok() is .Some(item) {
+            release_inflight_submission(move item, mut rec_allocs, mut rec_cbs, true)
+        }
+    }
+    if !reuse_cb {
+        for i in 0u64..rec_cbs.len() {
+            port_metal4.release(rec_cbs[i].handle())
+        }
+        rec_cbs.clear()
+    }
+    let (extra_a, extra_c) = dev.queues.with_mut(queue.raw) { mut q =>
+        let drop_a: Vec<port_metal4.CommandAllocator> = []
+        let drop_c: Vec<port_metal4.CommandBuffer> = []
+        for i in 0u64..rec_allocs.len() {
+            if q.free_allocators.len() < MAX_POOLED_ALLOCATORS {
+                q.free_allocators.push(rec_allocs[i])
+            } else {
+                drop_a.push(rec_allocs[i])
+            }
+        }
+        for i in 0u64..rec_cbs.len() {
+            if q.free_cbs.len() < MAX_POOLED_CBS {
+                q.free_cbs.push(rec_cbs[i])
+            } else {
+                drop_c.push(rec_cbs[i])
+            }
+        }
+        (drop_a, drop_c)
+    } ?? (rec_allocs, rec_cbs)
+    for i in 0u64..extra_a.len() {
+        port_metal4.release(extra_a[i].handle())
+    }
+    for i in 0u64..extra_c.len() {
+        port_metal4.release(extra_c[i].handle())
+    }
+}
+
+/// Acquire a pooled (or newly allocated) `CommandAllocator` for `queue`.
+pub fn queue_acquire_allocator(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+) -> port_metal4.CommandAllocator needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let _ = dev.queues.validate(queue.raw)?
+    let pooled: Option<port_metal4.CommandAllocator> = dev.queues.with_mut(queue.raw) { mut q =>
+        (try q.free_allocators.pop()).ok()
+    } ?? .None
+    if pooled is .Some(a) {
+        return a
+    }
+    try { port_metal4.CommandAllocator.new(dev.mtl.dev)? } catch {
+        _ => fail err_out_of_host_memory()
+    }
+}
+
+/// Acquire a pooled (or newly allocated) `CommandBuffer` for `queue`.
+pub fn queue_acquire_command_buffer(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+) -> port_metal4.CommandBuffer needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let _ = dev.queues.validate(queue.raw)?
+    if !dev.mtl.shader_validation {
+        let pooled: Option<port_metal4.CommandBuffer> = dev.queues.with_mut(queue.raw) { mut q =>
+            (try q.free_cbs.pop()).ok()
+        } ?? .None
+        if pooled is .Some(cb) {
+            return cb
+        }
+    }
+    try { port_metal4.CommandBuffer.new(dev.mtl.dev)? } catch {
+        _ => fail err_out_of_host_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Submission structs & `vk_queue_submit` / `vk_queue_submit2`
+// ---------------------------------------------------------------------------
+
+/// Semaphore wait operation in a `SubmitBatch`.
+@derive(Copy, Default, Eq, Show)
+pub struct SemaphoreWaitOp {
+    pub semaphore: vulkan_types.VkSemaphore = vulkan_types.VkSemaphore { raw: 0 }
+    pub value: u64 = 0
+    pub stage_mask: u64 = 0
+}
+
+/// Semaphore signal operation in a `SubmitBatch`.
+@derive(Copy, Default, Eq, Show)
+pub struct SemaphoreSignalOp {
+    pub semaphore: vulkan_types.VkSemaphore = vulkan_types.VkSemaphore { raw: 0 }
+    pub value: u64 = 0
+    pub stage_mask: u64 = 0
+}
+
+/// Recorded `MTL4CommandBuffer` submitted on a `VkQueue` (consumed by `W4-V3`).
+/// `vk_queue_submit` retains `cb`, optional `allocator`, and every `keep_alive`
+/// handle until the submission's timeline sequence finishes on the GPU.
+pub struct SubmitCommandBuffer {
+    pub cb: port_metal4.CommandBuffer = port_metal4.CommandBuffer.null()
+    pub allocator: Option<port_metal4.CommandAllocator> = .None
+    pub keep_alive: Vec<port_metal4.MtlHandle> = []
+}
+
+/// One Vulkan 1.0/1.2 submission batch (`vkQueueSubmit`).
+pub struct SubmitBatch {
+    pub waits: Vec<SemaphoreWaitOp> = []
+    pub command_buffers: Vec<SubmitCommandBuffer> = []
+    pub signals: Vec<SemaphoreSignalOp> = []
+}
+
+/// One Vulkan 1.3 `VK_KHR_synchronization2` submission batch (`vkQueueSubmit2`).
+pub struct SubmitBatch2 {
+    pub flags: u32 = 0
+    pub waits: Vec<vulkan_types.VkSemaphoreSubmitInfo> = []
+    pub command_buffers: Vec<SubmitCommandBuffer> = []
+    pub signals: Vec<vulkan_types.VkSemaphoreSubmitInfo> = []
+}
+
+priv fn validate_submit_batches(
+    dev: VulkanDevice,
+    batches: [SubmitBatch],
+    fence: vulkan_types.VkFence,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if fence.raw != vulkan_types.VK_NULL_HANDLE {
+        let _ = dev.fences.validate(fence.raw)?
+    }
+    // Track per-timeline planned signal values so repeated signals in one submit stay monotonic.
+    let planned: std.Map<u64, u64> = std.Map.new()
+    for bi in 0u64..batches.len() {
+        let b = batches[bi]
+        for wi in 0u64..b.waits.len() {
+            let _ = dev.semaphores.validate(b.waits[wi].semaphore.raw)?
+        }
+        for ci in 0u64..b.command_buffers.len() {
+            if b.command_buffers[ci].cb.is_null() {
+                fail .NullHandle
+            }
+        }
+        for si in 0u64..b.signals.len() {
+            let sig = b.signals[si]
+            let s = dev.semaphores.get_checked_view(sig.semaphore.raw)?
+            if s.is_timeline {
+                let floor = match planned.get_cloned(sig.semaphore.raw) {
+                    .Some(prev) => prev
+                    .None => std.num.max(s.mtl.completed(), s.last_emitted_value)
+                }
+                if sig.value <= floor {
+                    fail .InvalidArgument
+                }
+                planned.insert(sig.semaphore.raw, sig.value)
+            }
+        }
+    }
+}
+
+priv fn release_handles(handles: Vec<port_metal4.MtlHandle>) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..handles.len() {
+        port_metal4.release(handles[i])
+    }
+}
+
+priv fn allocate_queue_seq(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+) -> u64 fails { vulkan_types.VkError } {
+    let next = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        checked_add_u64(q.next_seq, 1)?
+    }
+    let _ = dev.queues.with_mut(queue.raw) { mut q => q.next_seq = next }
+    next
+}
+
+priv fn push_queue_inflight(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    seq: u64,
+    recycle_allocator: Option<port_metal4.CommandAllocator>,
+    recycle_cb: Option<port_metal4.CommandBuffer>,
+    keep_alive: [port_metal4.MtlHandle],
+) {
+    let _ = dev.queues.with_mut(queue.raw) { mut q =>
+        let ka: Vec<port_metal4.MtlHandle> = Vec.with_capacity(keep_alive.len())
+        for i in 0u64..keep_alive.len() {
+            ka.push(keep_alive[i])
+        }
+        q.in_flight.push(InFlightSubmission {
+            seq: seq
+            recycle_allocator: recycle_allocator
+            recycle_cb: recycle_cb
+            keep_alive: move ka
+        })
+    }
+}
+
+/// Submit `batches` to `queue` and optionally signal `fence` after all batches finish.
+///
+/// Any `CommandQueue.commit` failure rolls back the in-flight counter, marks the
+/// queue lost, releases retained command-buffer handles, and returns `VK_ERROR_DEVICE_LOST`.
+pub fn vk_queue_submit(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    batches: [SubmitBatch],
+    fence: vulkan_types.VkFence,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (q_mtl, q_timeline, inflight_slot, lost) = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        (q.mtl, q.timeline, q.inflight_count, q.device_lost)
+    }
+    if lost {
+        fail err_device_lost()
+    }
+    reclaim_queue(mut dev, queue)
+    validate_submit_batches(dev, batches, fence)?
+
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let emitted_any_signal = false
+    for bi in 0u64..batches.len() {
+        let b = batches[bi]
+        for wi in 0u64..b.waits.len() {
+            let w = b.waits[wi]
+            semaphore_enqueue_wait(mut dev, w.semaphore, q_mtl, w.value)?
+        }
+        if !b.command_buffers.is_empty() {
+            let raw_cbs: Vec<port_metal4.CommandBuffer> = Vec.with_capacity(b.command_buffers.len())
+            let keep: Vec<port_metal4.MtlHandle> = []
+            for ci in 0u64..b.command_buffers.len() {
+                let scb = b.command_buffers[ci]
+                let ret_cb = scb.cb.retain()
+                raw_cbs.push(ret_cb)
+                keep.push(ret_cb.handle())
+                if scb.allocator is .Some(a) {
+                    keep.push(port_metal4.retain(a.handle()))
+                }
+                for ki in 0u64..scb.keep_alive.len() {
+                    if !scb.keep_alive[ki].is_null() {
+                        keep.push(port_metal4.retain(scb.keep_alive[ki]))
+                    }
+                }
+            }
+            let seq = allocate_queue_seq(mut dev, queue)?
+            let _ = inflight_slot.fetch_add(1)
+            let commit_res: Result<(), port_metal4.MetalError> = dev.mtl.with_committed_residency() {
+                try q_mtl.commit(raw_cbs, inflight_slot, port_metal4.Semaphore.null())
+            }
+            if commit_res.is_err() {
+                let _ = inflight_slot.fetch_sub(1)
+                let _ = dev.queues.with_mut(queue.raw) { mut q => q.device_lost = true }
+                release_handles(keep)
+                fail err_device_lost()
+            }
+            q_timeline.signal_gpu(q_mtl, seq)
+            push_queue_inflight(mut dev, queue, seq, .None, .None, keep)
+        }
+        for si in 0u64..b.signals.len() {
+            let s = b.signals[si]
+            semaphore_enqueue_signal(mut dev, s.semaphore, q_mtl, s.value)?
+            emitted_any_signal = true
+        }
+    }
+    if fence.raw != vulkan_types.VK_NULL_HANDLE {
+        fence_enqueue_signal(mut dev, fence, q_mtl)?
+        emitted_any_signal = true
+    }
+    if emitted_any_signal {
+        let seq = allocate_queue_seq(mut dev, queue)?
+        q_timeline.signal_gpu(q_mtl, seq)
+    }
+}
+
+/// Submit Vulkan 1.3 `synchronization2` batches on `queue`.
+pub fn vk_queue_submit2(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    batches: [SubmitBatch2],
+    fence: vulkan_types.VkFence,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let flat: Vec<SubmitBatch> = Vec.with_capacity(batches.len())
+    for i in 0u64..batches.len() {
+        let b2 = batches[i]
+        let waits: Vec<SemaphoreWaitOp> = Vec.with_capacity(b2.waits.len())
+        for j in 0u64..b2.waits.len() {
+            waits.push(SemaphoreWaitOp {
+                semaphore: vulkan_types.VkSemaphore { raw: b2.waits[j].semaphore }
+                value: b2.waits[j].value
+                stage_mask: b2.waits[j].stage_mask
+            })
+        }
+        let signals: Vec<SemaphoreSignalOp> = Vec.with_capacity(b2.signals.len())
+        for j in 0u64..b2.signals.len() {
+            signals.push(SemaphoreSignalOp {
+                semaphore: vulkan_types.VkSemaphore { raw: b2.signals[j].semaphore }
+                value: b2.signals[j].value
+                stage_mask: b2.signals[j].stage_mask
+            })
+        }
+        let cbs: Vec<SubmitCommandBuffer> = Vec.with_capacity(b2.command_buffers.len())
+        for j in 0u64..b2.command_buffers.len() {
+            let scb = b2.command_buffers[j]
+            let ka: Vec<port_metal4.MtlHandle> = Vec.with_capacity(scb.keep_alive.len())
+            for k in 0u64..scb.keep_alive.len() {
+                ka.push(scb.keep_alive[k])
+            }
+            cbs.push(SubmitCommandBuffer { cb: scb.cb, allocator: scb.allocator, keep_alive: move ka })
+        }
+        flat.push(SubmitBatch {
+            waits: move waits
+            command_buffers: move cbs
+            signals: move signals
+        })
+    }
+    vk_queue_submit(mut dev, queue, flat, fence)?
+}
+
+/// Record and submit a trivial empty Metal 4 command buffer using `queue`'s
+/// internal allocator/CB pool (recycled upon completion).
+pub fn vk_queue_submit_trivial(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    waits: [SemaphoreWaitOp],
+    signals: [SemaphoreSignalOp],
+    fence: vulkan_types.VkFence,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (q_mtl, q_timeline, inflight_slot, lost) = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        (q.mtl, q.timeline, q.inflight_count, q.device_lost)
+    }
+    if lost {
+        fail err_device_lost()
+    }
+    reclaim_queue(mut dev, queue)
+    let wv: Vec<SemaphoreWaitOp> = Vec.with_capacity(waits.len())
+    for i in 0u64..waits.len() { wv.push(waits[i]) }
+    let sv: Vec<SemaphoreSignalOp> = Vec.with_capacity(signals.len())
+    for i in 0u64..signals.len() { sv.push(signals[i]) }
+    let probe_batches: [SubmitBatch; 1] = [SubmitBatch {
+        waits: move wv
+        command_buffers: []
+        signals: move sv
+    }]
+    validate_submit_batches(dev, probe_batches, fence)?
+
+    let alloc = queue_acquire_allocator(mut dev, queue)?
+    let cb = match (try queue_acquire_command_buffer(mut dev, queue)) {
+        .Ok(c) => c
+        .Err(e) => {
+            port_metal4.release(alloc.handle())
+            fail e
+        }
+    }
+    cb.begin(alloc)
+    cb.end()
+    for wi in 0u64..waits.len() {
+        semaphore_enqueue_wait(mut dev, waits[wi].semaphore, q_mtl, waits[wi].value)?
+    }
+    let seq = allocate_queue_seq(mut dev, queue)?
+    let _ = inflight_slot.fetch_add(1)
+    let cbs: [port_metal4.CommandBuffer; 1] = [cb]
+    let commit_res: Result<(), port_metal4.MetalError> = dev.mtl.with_committed_residency() {
+        try q_mtl.commit(cbs, inflight_slot, port_metal4.Semaphore.null())
+    }
+    if commit_res.is_err() {
+        let _ = inflight_slot.fetch_sub(1)
+        let _ = dev.queues.with_mut(queue.raw) { mut q => q.device_lost = true }
+        port_metal4.release(cb.handle())
+        port_metal4.release(alloc.handle())
+        fail err_device_lost()
+    }
+    q_timeline.signal_gpu(q_mtl, seq)
+    push_queue_inflight(mut dev, queue, seq, .Some(alloc), .Some(cb), [])
+    for si in 0u64..signals.len() {
+        semaphore_enqueue_signal(mut dev, signals[si].semaphore, q_mtl, signals[si].value)?
+    }
+    if fence.raw != vulkan_types.VK_NULL_HANDLE {
+        fence_enqueue_signal(mut dev, fence, q_mtl)?
+    }
+    if !signals.is_empty() || fence.raw != vulkan_types.VK_NULL_HANDLE {
+        let tail_seq = allocate_queue_seq(mut dev, queue)?
+        q_timeline.signal_gpu(q_mtl, tail_seq)
+    }
+}
+
+/// Wait until all submissions previously sent to `queue` finish and reclaim resources.
+pub fn vk_queue_wait_idle(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (timeline, seq, inflight_slot, lost) = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        (q.timeline, q.next_seq, q.inflight_count, q.device_lost)
+    }
+    if lost {
+        fail err_device_lost()
+    }
+    if seq > 0 {
+        let _ = timeline.wait_cpu(seq, std.u64.MAX)
+    }
+    if inflight_slot.load() > 0 {
+        let sleeper = try { port_metal4.Semaphore.create(0)? } catch {
+            e => fail err_from_metal(e)
+        }
+        defer sleeper.release()
+        while inflight_slot.load() > 0 {
+            match (try sleeper.wait_ns(1_000_000u64)) {
+                .Ok(_) => {}
+                .Err(e) => fail err_from_metal(e)
+            }
+        }
+    }
+    reclaim_queue(mut dev, queue)
+}
+
+/// Best-effort drain of a single queue during `VulkanDevice.destroy`: skips waiting
+/// on a lost queue so healthy sibling queues still drain before resources are freed.
+priv fn drain_queue_for_destroy(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let info: Option<(metal_core.sync.SharedEvent, u64, port_metal4.AtomicSlot, bool)> =
+        match dev.queues.get_view(queue.raw) {
+            .Some(q) => .Some((q.timeline, q.next_seq, q.inflight_count, q.device_lost))
+            .None => .None
+        }
+    let .Some(tuple) = info else {
+        return
+    }
+    let (timeline, seq, inflight_slot, lost) = tuple
+    if !lost {
+        if seq > 0 {
+            let _ = timeline.wait_cpu(seq, std.u64.MAX)
+        }
+        if inflight_slot.load() > 0 {
+            if (try port_metal4.Semaphore.create(0)) is .Ok(sleeper) {
+                defer sleeper.release()
+                while inflight_slot.load() > 0 {
+                    if (try sleeper.wait_ns(1_000_000u64)).is_err() {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    reclaim_queue(mut dev, queue)
+}
+
+// ---------------------------------------------------------------------------
+// `vk_queue_present_khr`
+// ---------------------------------------------------------------------------
+
+/// One swapchain image presentation target passed to `vk_queue_present_khr`.
+@derive(Copy, Default, Eq, Show)
+pub struct PresentRequest {
+    pub swapchain: vulkan_types.VkSwapchainKHR = vulkan_types.VkSwapchainKHR { raw: 0 }
+    pub image_index: u32 = 0
+    /// Optional per-present override for `Drawable.present_min_duration` (seconds).
+    pub min_duration_secs: Option<f64> = .None
+}
+
+/// Present swapchain images on `queue` using `CAMetalLayer.next_drawable`,
+/// `Drawable.texture`, `ComputeEncoder.copy_texture`, and `Drawable.present` /
+/// `Drawable.present_min_duration`. Returns one `VkResult` per `PresentRequest`.
+pub fn vk_queue_present_khr(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    wait_semaphores: [vulkan_types.VkSemaphore],
+    presents: [PresentRequest],
+) -> Vec<vulkan_types.VkResult> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (q_mtl, q_timeline, inflight_slot, lost) = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        (q.mtl, q.timeline, q.inflight_count, q.device_lost)
+    }
+    if lost {
+        fail err_device_lost()
+    }
+    for i in 0u64..wait_semaphores.len() {
+        let s = dev.semaphores.get_checked_view(wait_semaphores[i].raw)?
+        if s.is_timeline {
+            fail .InvalidArgument
+        }
+    }
+    reclaim_queue(mut dev, queue)
+
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    for i in 0u64..wait_semaphores.len() {
+        semaphore_enqueue_wait(mut dev, wait_semaphores[i], q_mtl, 0)?
+    }
+
+    let lost_now = false
+    let results: Vec<vulkan_types.VkResult> = Vec.with_capacity(presents.len())
+    for i in 0u64..presents.len() {
+        if lost_now {
+            results.push(vk_result(vulkan_types.VK_ERROR_DEVICE_LOST))
+            continue
+        }
+        let req = presents[i]
+        let sc_opt: Option<(port_metal4.MetalLayer, vulkan_types.VkImage, f64)> = match dev.swapchains.get_view(req.swapchain.raw) {
+            .Some(sc) => {
+                if sc.retired || req.image_index.to_u64() >= sc.image_handles.len() {
+                    .None
+                } else {
+                    let img_h = sc.image_handles[req.image_index.to_u64()]
+                    let dur = req.min_duration_secs ?? sc.min_present_duration_secs
+                    .Some((sc.layer, img_h, dur))
+                }
+            }
+            .None => .None
+        }
+        let .Some(sc_info) = sc_opt else {
+            results.push(vk_result(vulkan_types.VK_ERROR_OUT_OF_DATE_KHR))
+            continue
+        }
+        let (layer, img_h, min_dur) = sc_info
+        if !std.f64.is_finite(min_dur) || min_dur < 0.0 {
+            results.push(vk_result(vulkan_types.VK_ERROR_UNKNOWN))
+            continue
+        }
+        let src_tex_opt: Option<port_metal4.Texture> = match dev.images.get_view(img_h.raw) {
+            .Some(img) => img.texture
+            .None => .None
+        }
+        let .Some(src_tex) = src_tex_opt else {
+            results.push(vk_result(vulkan_types.VK_ERROR_DEVICE_LOST))
+            continue
+        }
+        let .Some(drawable) = layer.next_drawable() else {
+            // Unattached/headless `CAMetalLayer` may return `nil`; swapchain image is intact.
+            results.push(vk_result(vulkan_types.VK_SUCCESS))
+            continue
+        }
+        let dst_tex = match (try drawable.texture()) {
+            .Ok(t) => t
+            .Err(_) => {
+                port_metal4.release(drawable.handle())
+                results.push(vk_result(vulkan_types.VK_ERROR_OUT_OF_DATE_KHR))
+                continue
+            }
+        }
+        let src_info = match (try src_tex.info()) {
+            .Ok(si) => si
+            .Err(_) => {
+                port_metal4.release(dst_tex.handle())
+                port_metal4.release(drawable.handle())
+                results.push(vk_result(vulkan_types.VK_ERROR_DEVICE_LOST))
+                continue
+            }
+        }
+        let dst_info = match (try dst_tex.info()) {
+            .Ok(di) => di
+            .Err(_) => {
+                port_metal4.release(dst_tex.handle())
+                port_metal4.release(drawable.handle())
+                results.push(vk_result(vulkan_types.VK_ERROR_OUT_OF_DATE_KHR))
+                continue
+            }
+        }
+        if dst_info.framebuffer_only != 0 || dst_info.pixel_format != src_info.pixel_format
+            || src_info.width == 0 || src_info.height == 0 || dst_info.width == 0 || dst_info.height == 0 {
+            port_metal4.release(dst_tex.handle())
+            port_metal4.release(drawable.handle())
+            results.push(vk_result(vulkan_types.VK_ERROR_OUT_OF_DATE_KHR))
+            continue
+        }
+        let cw = std.num.min(src_info.width, dst_info.width)
+        let ch = std.num.min(src_info.height, dst_info.height)
+        let exact = src_info.width == dst_info.width && src_info.height == dst_info.height
+        let alloc = match (try queue_acquire_allocator(mut dev, queue)) {
+            .Ok(a) => a
+            .Err(_) => {
+                port_metal4.release(dst_tex.handle())
+                port_metal4.release(drawable.handle())
+                results.push(vk_result(vulkan_types.VK_ERROR_OUT_OF_HOST_MEMORY))
+                continue
+            }
+        }
+        let cb = match (try queue_acquire_command_buffer(mut dev, queue)) {
+            .Ok(c) => c
+            .Err(_) => {
+                port_metal4.release(alloc.handle())
+                port_metal4.release(dst_tex.handle())
+                port_metal4.release(drawable.handle())
+                results.push(vk_result(vulkan_types.VK_ERROR_OUT_OF_HOST_MEMORY))
+                continue
+            }
+        }
+        let layer_res = layer.residency_set()
+        cb.begin(alloc)
+        if layer_res is .Some(lr) {
+            cb.use_residency(lr)
+        }
+        let enc_ok = match (try cb.compute_encoder()) {
+            .Ok(enc) => {
+                port_metal4.encoder_barrier_after_queue_stages(
+                    enc.handle(), ALL_MTL_STAGES, port_metal4.STAGE_BLIT, port_metal4.VISIBILITY_DEVICE,
+                )
+                let cp = try enc.copy_texture(src_tex, 0, 0, 0, 0, 0, cw, ch, 1, dst_tex, 0, 0, 0, 0, 0)
+                enc.end()
+                port_metal4.release(enc.handle())
+                cp.is_ok()
+            }
+            .Err(_) => false
+        }
+        cb.end()
+        if !enc_ok {
+            if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+            port_metal4.release(cb.handle())
+            port_metal4.release(alloc.handle())
+            port_metal4.release(dst_tex.handle())
+            port_metal4.release(drawable.handle())
+            results.push(vk_result(vulkan_types.VK_ERROR_DEVICE_LOST))
+            continue
+        }
+        let seq = allocate_queue_seq(mut dev, queue)?
+        let _ = inflight_slot.fetch_add(1)
+        let cbs: [port_metal4.CommandBuffer; 1] = [cb]
+        let commit_res: Result<(), port_metal4.MetalError> = dev.mtl.with_committed_residency() {
+            q_mtl.wait_drawable(drawable)
+            let cr = try q_mtl.commit(cbs, inflight_slot, port_metal4.Semaphore.null())
+            if cr.is_ok() {
+                q_mtl.signal_drawable(drawable)
+                if min_dur > 0.0 {
+                    drawable.present_min_duration(min_dur)
+                } else {
+                    drawable.present()
+                }
+            }
+            cr
+        }
+        if commit_res.is_err() {
+            let _ = inflight_slot.fetch_sub(1)
+            let _ = dev.queues.with_mut(queue.raw) { mut q => q.device_lost = true }
+            lost_now = true
+            if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+            port_metal4.release(cb.handle())
+            port_metal4.release(alloc.handle())
+            port_metal4.release(dst_tex.handle())
+            port_metal4.release(drawable.handle())
+            results.push(vk_result(vulkan_types.VK_ERROR_DEVICE_LOST))
+            continue
+        }
+        q_timeline.signal_gpu(q_mtl, seq)
+        let dep_retained = q_timeline.share()
+        let prev_dep: Option<EventDep> = dev.swapchains.with_mut(req.swapchain.raw) { mut sc =>
+            if req.image_index.to_u64() < sc.last_present.len() {
+                std.mem.replace(mut sc.last_present[req.image_index.to_u64()], Option.Some(EventDep { event: dep_retained, target: seq }))
+            } else {
+                Option.Some(EventDep { event: dep_retained, target: seq })
+            }
+        } ?? .None
+        if prev_dep is .Some(pd) {
+            release_event_dep(move pd)
+        }
+        let keep: Vec<port_metal4.MtlHandle> = [
+            port_metal4.retain(src_tex.handle()),
+            dst_tex.handle(),
+            drawable.handle(),
+        ]
+        if layer_res is .Some(lr) {
+            keep.push(lr.handle())
+        }
+        push_queue_inflight(mut dev, queue, seq, .Some(alloc), .Some(cb), keep)
+        results.push(vk_result(if exact { vulkan_types.VK_SUCCESS } else { vulkan_types.VK_SUBOPTIMAL_KHR }))
+    }
+    results
+}

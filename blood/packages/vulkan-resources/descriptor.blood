@@ -1,0 +1,1203 @@
+/// Vulkan 1.0-1.3 descriptor set layouts, pipeline layouts, descriptor pools,
+/// descriptor sets, and descriptor updates/copies packing both an `MTLBuffer`
+/// descriptor heap block (16 bytes per element) and an optional
+/// `MTL4ArgumentTable` via `port_metal4`.
+namespace vulkan_resources
+
+/// Fixed byte stride of one packed descriptor element inside `DescriptorSetObj.arg_buffer`.
+///
+/// Encoding (two little-endian `u64` words `[primary, secondary]`):
+/// - Buffer (UBO/SSBO/dynamic): `(gpu_address + offset, resolved_range)`
+/// - Texture (sampled/storage/input/texel): `(texture_gpu_resource_id, 0)`
+/// - Sampler: `(sampler_gpu_resource_id, 0)`
+/// - Combined image sampler: `(texture_gpu_resource_id, sampler_gpu_resource_id)`
+/// - Unbound: `(0, 0)`
+pub const DESCRIPTOR_STRIDE_BYTES: u64 = 16
+
+/// Hardware `MTL4ArgumentTable` per-stage binding caps.
+pub const MAX_ARG_TABLE_BUFFERS: u32 = 31
+pub const MAX_ARG_TABLE_TEXTURES: u32 = 128
+pub const MAX_ARG_TABLE_SAMPLERS: u32 = 16
+
+/// Descriptor binding specification for `vk_create_descriptor_set_layout`.
+pub struct LayoutBindingSpec {
+    pub binding: u32 = 0
+    pub descriptor_type: u32 = 0
+    pub descriptor_count: u32 = 0
+    pub stage_flags: u32 = 0
+    pub binding_flags: u32 = 0
+    pub immutable_samplers: Vec<vulkan_types.VkSampler> = []
+}
+
+/// Retained immutable sampler entry inside a `LayoutBinding`.
+@derive(Copy, Eq)
+pub struct RetainedSampler {
+    pub mtl: port_metal4.SamplerState
+    pub gpu_resource_id: u64
+}
+
+/// Compiled layout binding sorted ascending by `binding` with deterministic
+/// Metal argument-table indices and `arg_buffer` byte offset.
+pub struct LayoutBinding {
+    pub binding: u32
+    pub descriptor_type: u32
+    pub descriptor_count: u32
+    pub stage_flags: u32
+    pub partially_bound: bool
+    pub variable_count: bool
+    pub update_after_bind: bool
+    pub buffer_index_base: u32
+    pub texture_index_base: u32
+    pub sampler_index_base: u32
+    pub arg_buffer_byte_offset: u64
+    pub immutable_samplers: Vec<RetainedSampler>
+}
+
+priv fn clone_layout_binding_retaining(b: LayoutBinding) -> LayoutBinding needs { port_metal4.Metal4Ffi } {
+    let imm: Vec<RetainedSampler> = Vec.with_capacity(b.immutable_samplers.len())
+    for i in 0u64..b.immutable_samplers.len() {
+        let s = b.immutable_samplers[i]
+        imm.push(RetainedSampler { mtl: s.mtl.retain(), gpu_resource_id: s.gpu_resource_id })
+    }
+    LayoutBinding {
+        binding: b.binding
+        descriptor_type: b.descriptor_type
+        descriptor_count: b.descriptor_count
+        stage_flags: b.stage_flags
+        partially_bound: b.partially_bound
+        variable_count: b.variable_count
+        update_after_bind: b.update_after_bind
+        buffer_index_base: b.buffer_index_base
+        texture_index_base: b.texture_index_base
+        sampler_index_base: b.sampler_index_base
+        arg_buffer_byte_offset: b.arg_buffer_byte_offset
+        immutable_samplers: move imm
+    }
+}
+
+priv fn release_layout_bindings(move bindings: Vec<LayoutBinding>) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..bindings.len() {
+        for j in 0u64..bindings[i].immutable_samplers.len() {
+            port_metal4.release(bindings[i].immutable_samplers[j].mtl.handle())
+        }
+    }
+}
+
+/// Owned `VkDescriptorSetLayout` record.
+pub struct DescriptorSetLayoutObj {
+    pub flags: u32
+    /// Sorted ascending by `binding`.
+    pub bindings: Vec<LayoutBinding>
+    pub total_buffers: u32
+    pub total_textures: u32
+    pub total_samplers: u32
+    pub arg_buffer_size: u64
+}
+
+priv fn release_descriptor_set_layout_obj(move dsl: DescriptorSetLayoutObj) needs { port_metal4.Metal4Ffi } {
+    release_layout_bindings(move dsl.bindings)
+}
+
+/// Owned `VkPipelineLayout` record (consumed by `W4-V3` `vulkan-pipeline`).
+pub struct PipelineLayoutObj {
+    pub flags: u32
+    pub set_layouts: Vec<vulkan_types.VkDescriptorSetLayout>
+    pub push_constant_ranges: Vec<vulkan_types.VkPushConstantRange>
+}
+
+/// Owned `VkDescriptorPool` record tracking exact per-set and per-type budgets.
+pub struct DescriptorPoolObj {
+    pub flags: u32
+    pub max_sets: u32
+    pub allocated_sets: u32
+    pub pool_sizes: Vec<VkDescriptorPoolSize>
+    pub used_counts: Vec<u32>
+}
+
+/// Kind of descriptor stored at one `(binding, array_element)` slot.
+@derive(Copy, Eq, Show)
+pub enum DescriptorKind {
+    Empty
+    Buffer
+    Image
+    TexelBuffer
+}
+
+/// Stored descriptor entry with retained Metal handles (released on overwrite/free).
+pub struct DescriptorEntry {
+    pub kind: DescriptorKind = .Empty
+    pub descriptor_type: u32 = 0
+    pub buffer_mtl: port_metal4.Buffer = port_metal4.Buffer.null()
+    pub buffer_gpu_addr: u64 = 0
+    pub buffer_offset: u64 = 0
+    pub buffer_range: u64 = 0
+    pub texture_mtl: port_metal4.Texture = port_metal4.Texture.null()
+    pub texture_rid: u64 = 0
+    pub sampler_mtl: port_metal4.SamplerState = port_metal4.SamplerState.null()
+    pub sampler_rid: u64 = 0
+    pub primary_word: u64 = 0
+    pub secondary_word: u64 = 0
+}
+
+priv fn release_descriptor_entry(e: DescriptorEntry) needs { port_metal4.Metal4Ffi } {
+    if !e.buffer_mtl.is_null() {
+        port_metal4.release(e.buffer_mtl.handle())
+    }
+    if !e.texture_mtl.is_null() {
+        port_metal4.release(e.texture_mtl.handle())
+    }
+    if !e.sampler_mtl.is_null() {
+        port_metal4.release(e.sampler_mtl.handle())
+    }
+}
+
+priv fn retain_descriptor_entry(e: DescriptorEntry) -> DescriptorEntry needs { port_metal4.Metal4Ffi } {
+    DescriptorEntry {
+        kind: e.kind
+        descriptor_type: e.descriptor_type
+        buffer_mtl: if e.buffer_mtl.is_null() { e.buffer_mtl } else { e.buffer_mtl.retain() }
+        buffer_gpu_addr: e.buffer_gpu_addr
+        buffer_offset: e.buffer_offset
+        buffer_range: e.buffer_range
+        texture_mtl: if e.texture_mtl.is_null() { e.texture_mtl } else { e.texture_mtl.retain() }
+        texture_rid: e.texture_rid
+        sampler_mtl: if e.sampler_mtl.is_null() { e.sampler_mtl } else { e.sampler_mtl.retain() }
+        sampler_rid: e.sampler_rid
+        primary_word: e.primary_word
+        secondary_word: e.secondary_word
+    }
+}
+
+/// Owned `VkDescriptorSet` record.
+pub struct DescriptorSetObj {
+    pub pool: vulkan_types.VkDescriptorPool
+    pub layout: vulkan_types.VkDescriptorSetLayout
+    pub bindings: Vec<LayoutBinding>
+    pub variable_descriptor_count: Option<u32>
+    pub total_buffers: u32
+    pub total_textures: u32
+    pub total_samplers: u32
+    pub arg_buffer_size: u64
+    /// Keyed by `(binding << 32) | array_element`.
+    pub entries: std.Map<u64, DescriptorEntry>
+    /// Shared `MTLBuffer` holding packed 16-byte descriptor entries (when `arg_buffer_size > 0`).
+    pub arg_buffer: Option<port_metal4.Buffer>
+    /// Optional per-set `MTL4ArgumentTable` when counts fit within `(31, 128, 16)`.
+    pub arg_table: Option<port_metal4.ArgumentTable>
+}
+
+priv fn descriptor_key(binding: u32, elem: u32) -> u64 {
+    (binding.to_u64() << 32) | elem.to_u64()
+}
+
+priv fn find_binding_index(bindings: [LayoutBinding], binding: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = bindings.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = bindings[mid].binding
+        if cur == binding {
+            return .Some(mid)
+        } else if cur < binding {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn binding_allocated_count(b: LayoutBinding, var_count: Option<u32>) -> u32 {
+    if b.variable_count {
+        std.num.min(var_count ?? b.descriptor_count, b.descriptor_count)
+    } else {
+        b.descriptor_count
+    }
+}
+
+priv fn descriptor_type_is_buffer(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+}
+
+priv fn descriptor_type_is_dynamic_buffer(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+}
+
+priv fn descriptor_type_is_texture(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+}
+
+priv fn descriptor_type_is_sampler(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+}
+
+priv fn descriptor_type_is_image(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+}
+
+priv fn descriptor_type_is_texel(dt: u32) -> bool {
+    dt == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+        || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+}
+
+priv fn validate_descriptor_type(dt: u32) fails { vulkan_types.VkError } {
+    if dt == vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR {
+        fail err_extension_not_present()
+    }
+    if dt > vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT {
+        fail err_feature_not_present()
+    }
+}
+
+priv fn release_descriptor_set_obj(
+    mtl: metal_core.device.Device,
+    move ds: DescriptorSetObj,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let vals = ds.entries.values_view()
+    for i in 0u64..vals.len() {
+        release_descriptor_entry(vals[i])
+    }
+    if ds.arg_table is .Some(tbl) {
+        port_metal4.release(tbl.handle())
+    }
+    if ds.arg_buffer is .Some(buf) {
+        mtl.remove_resident(buf.handle())
+        port_metal4.release(buf.handle())
+    }
+    release_layout_bindings(move ds.bindings)
+}
+
+priv fn write_packed_slot(
+    arg_buffer: Option<port_metal4.Buffer>,
+    byte_offset: u64,
+    primary: u64,
+    secondary: u64,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if arg_buffer is .Some(buf) {
+        let bytes: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut bytes, 0, primary)
+        std.bytes.store_u64_le_slice(mut bytes, 8, secondary)
+        try { buf.write(byte_offset, bytes)? } catch { e => fail err_from_metal(e) }
+    }
+}
+
+priv fn write_arg_table_entry(
+    tbl: port_metal4.ArgumentTable,
+    b: LayoutBinding,
+    elem: u32,
+    entry: DescriptorEntry,
+    dyn_offset: u64,
+    base_buf: u32,
+    base_tex: u32,
+    base_smp: u32,
+) needs { port_metal4.Metal4Ffi } {
+    if descriptor_type_is_buffer(b.descriptor_type) && entry.kind == .Buffer {
+        let idx = std.u32.saturating_add(base_buf, std.u32.saturating_add(b.buffer_index_base, elem))
+        let addr = metal_core.wrapping_add_u64(entry.buffer_gpu_addr, dyn_offset)
+        tbl.set_address(addr, idx)
+    }
+    if descriptor_type_is_texture(b.descriptor_type) && entry.texture_rid != 0 {
+        let idx = std.u32.saturating_add(base_tex, std.u32.saturating_add(b.texture_index_base, elem))
+        tbl.set_texture(entry.texture_rid, idx)
+    }
+    if descriptor_type_is_sampler(b.descriptor_type) && entry.sampler_rid != 0 {
+        let idx = std.u32.saturating_add(base_smp, std.u32.saturating_add(b.sampler_index_base, elem))
+        tbl.set_sampler(entry.sampler_rid, idx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `VkDescriptorSetLayout` and `VkPipelineLayout`
+// ---------------------------------------------------------------------------
+
+/// Create a `VkDescriptorSetLayout`, rejecting duplicate binding numbers,
+/// deferred acceleration-structure descriptors, and misplaced variable-count bindings.
+pub fn vk_create_descriptor_set_layout(
+    mut dev: VulkanDevice,
+    flags: u32,
+    specs: [LayoutBindingSpec],
+) -> vulkan_types.VkDescriptorSetLayout needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let allowed_flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT
+    if (flags & (std.u32.MAX ^ allowed_flags)) != 0 {
+        fail .InvalidArgument
+    }
+    let bindings: Vec<LayoutBinding> = Vec.with_capacity(specs.len())
+    for i in 0u64..specs.len() {
+        let s = specs[i]
+        if (try validate_descriptor_type(s.descriptor_type)) is .Err(e) {
+            release_layout_bindings(move bindings)
+            fail e
+        }
+        let imm: Vec<RetainedSampler> = []
+        if !s.immutable_samplers.is_empty() {
+            if !descriptor_type_is_sampler(s.descriptor_type) {
+                release_layout_bindings(move bindings)
+                fail .InvalidArgument
+            }
+            if s.immutable_samplers.len() != s.descriptor_count.to_u64() {
+                release_layout_bindings(move bindings)
+                fail .InvalidArgument
+            }
+            for j in 0u64..s.immutable_samplers.len() {
+                match (try dev.samplers.get_checked_view(s.immutable_samplers[j].raw)) {
+                    .Ok(smp) => imm.push(RetainedSampler { mtl: smp.mtl.retain(), gpu_resource_id: smp.gpu_resource_id })
+                    .Err(e) => {
+                        for k in 0u64..imm.len() { port_metal4.release(imm[k].mtl.handle()) }
+                        release_layout_bindings(move bindings)
+                        fail e
+                    }
+                }
+            }
+        }
+        bindings.push(LayoutBinding {
+            binding: s.binding
+            descriptor_type: s.descriptor_type
+            descriptor_count: s.descriptor_count
+            stage_flags: s.stage_flags
+            partially_bound: (s.binding_flags & vulkan_types.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT) != 0
+            variable_count: (s.binding_flags & vulkan_types.VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0
+            update_after_bind: (s.binding_flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) != 0
+            buffer_index_base: 0
+            texture_index_base: 0
+            sampler_index_base: 0
+            arg_buffer_byte_offset: 0
+            immutable_samplers: move imm
+        })
+    }
+    // Insertion-sort ascending by `binding` (avoids closure/Copy bounds on Vec).
+    let n = bindings.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && bindings[j - 1].binding > bindings[j].binding {
+            bindings.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    // Validate unique bindings & variable-count only on highest binding, then assign indices.
+    let next_buf: u32 = 0
+    let next_tex: u32 = 0
+    let next_smp: u32 = 0
+    let next_byte: u64 = 0
+    for k in 0u64..n {
+        if k > 0 && bindings[k].binding == bindings[k - 1].binding {
+            release_layout_bindings(move bindings)
+            fail .InvalidArgument
+        }
+        if bindings[k].variable_count && k + 1 != n {
+            release_layout_bindings(move bindings)
+            fail .InvalidArgument
+        }
+        let dt = bindings[k].descriptor_type
+        let cnt = bindings[k].descriptor_count
+        bindings[k].buffer_index_base = next_buf
+        bindings[k].texture_index_base = next_tex
+        bindings[k].sampler_index_base = next_smp
+        bindings[k].arg_buffer_byte_offset = next_byte
+        if descriptor_type_is_buffer(dt) {
+            match (try checked_add_u32(next_buf, cnt)) {
+                .Ok(v) => next_buf = v
+                .Err(e) => { release_layout_bindings(move bindings); fail e }
+            }
+        }
+        if descriptor_type_is_texture(dt) {
+            match (try checked_add_u32(next_tex, cnt)) {
+                .Ok(v) => next_tex = v
+                .Err(e) => { release_layout_bindings(move bindings); fail e }
+            }
+        }
+        if descriptor_type_is_sampler(dt) {
+            match (try checked_add_u32(next_smp, cnt)) {
+                .Ok(v) => next_smp = v
+                .Err(e) => { release_layout_bindings(move bindings); fail e }
+            }
+        }
+        let span = match (try checked_mul_u64(cnt.to_u64(), DESCRIPTOR_STRIDE_BYTES)) {
+            .Ok(v) => v
+            .Err(e) => { release_layout_bindings(move bindings); fail e }
+        }
+        next_byte = match (try checked_add_u64(next_byte, span)) {
+            .Ok(v) => v
+            .Err(e) => { release_layout_bindings(move bindings); fail e }
+        }
+    }
+    let obj = DescriptorSetLayoutObj {
+        flags: flags
+        bindings: move bindings
+        total_buffers: next_buf
+        total_textures: next_tex
+        total_samplers: next_smp
+        arg_buffer_size: next_byte
+    }
+    let raw = match (try dev.set_layouts.insert(move obj)) {
+        .Ok(h) => h
+        .Err(e) => { fail e }
+    }
+    vulkan_types.VkDescriptorSetLayout { raw }
+}
+
+pub fn vk_destroy_descriptor_set_layout(
+    mut dev: VulkanDevice,
+    layout: vulkan_types.VkDescriptorSetLayout,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if layout.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let dsl = dev.set_layouts.remove_checked(layout.raw)?
+    release_descriptor_set_layout_obj(move dsl)
+}
+
+pub fn vk_create_pipeline_layout(
+    mut dev: VulkanDevice,
+    flags: u32,
+    set_layouts: [vulkan_types.VkDescriptorSetLayout],
+    push_constant_ranges: [vulkan_types.VkPushConstantRange],
+) -> vulkan_types.VkPipelineLayout fails { vulkan_types.VkError } {
+    if flags != 0 {
+        fail .InvalidArgument
+    }
+    let out_layouts: Vec<vulkan_types.VkDescriptorSetLayout> = Vec.with_capacity(set_layouts.len())
+    for i in 0u64..set_layouts.len() {
+        let lh = set_layouts[i]
+        let _ = dev.set_layouts.validate(lh.raw)?
+        out_layouts.push(lh)
+    }
+    let out_pc: Vec<vulkan_types.VkPushConstantRange> = Vec.with_capacity(push_constant_ranges.len())
+    for i in 0u64..push_constant_ranges.len() {
+        let r = push_constant_ranges[i]
+        if r.size == 0 || (r.offset % 4) != 0 || (r.size % 4) != 0 {
+            fail .InvalidArgument
+        }
+        let end = checked_add_u32(r.offset, r.size)?
+        if end > 4096 {
+            fail .InvalidArgument
+        }
+        out_pc.push(r)
+    }
+    let raw = dev.pipeline_layouts.insert(PipelineLayoutObj {
+        flags: flags
+        set_layouts: move out_layouts
+        push_constant_ranges: move out_pc
+    })?
+    vulkan_types.VkPipelineLayout { raw }
+}
+
+pub fn vk_destroy_pipeline_layout(
+    mut dev: VulkanDevice,
+    layout: vulkan_types.VkPipelineLayout,
+) fails { vulkan_types.VkError } {
+    if layout.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let _ = dev.pipeline_layouts.remove_checked(layout.raw)?
+}
+
+// ---------------------------------------------------------------------------
+// `VkDescriptorPool` and `VkDescriptorSet`
+// ---------------------------------------------------------------------------
+
+pub fn vk_create_descriptor_pool(
+    mut dev: VulkanDevice,
+    flags: u32,
+    max_sets: u32,
+    pool_sizes: [VkDescriptorPoolSize],
+) -> vulkan_types.VkDescriptorPool fails { vulkan_types.VkError } {
+    let allowed = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
+        | VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT
+    if (flags & (std.u32.MAX ^ allowed)) != 0 || max_sets == 0 {
+        fail .InvalidArgument
+    }
+    let merged: Vec<VkDescriptorPoolSize> = []
+    for i in 0u64..pool_sizes.len() {
+        let ps = pool_sizes[i]
+        validate_descriptor_type(ps.descriptor_type)?
+        if ps.descriptor_count == 0 {
+            fail .InvalidArgument
+        }
+        let found = for j in 0u64..merged.len() {
+            if merged[j].descriptor_type == ps.descriptor_type {
+                merged[j].descriptor_count = checked_add_u32(merged[j].descriptor_count, ps.descriptor_count)?
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            merged.push(ps)
+        }
+    }
+    let used: Vec<u32> = Vec.with_capacity(merged.len())
+    for _ in 0u64..merged.len() {
+        used.push(0u32)
+    }
+    let raw = dev.descriptor_pools.insert(DescriptorPoolObj {
+        flags: flags
+        max_sets: max_sets
+        allocated_sets: 0
+        pool_sizes: move merged
+        used_counts: move used
+    })?
+    vulkan_types.VkDescriptorPool { raw }
+}
+
+priv fn release_sets_for_pool(
+    mut dev: VulkanDevice,
+    pool: vulkan_types.VkDescriptorPool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let hs = dev.descriptor_sets.handles()
+    for i in 0u64..hs.len() {
+        let belongs = match dev.descriptor_sets.get_view(hs[i]) {
+            .Some(ds) => ds.pool.raw == pool.raw
+            .None => false
+        }
+        if belongs {
+            if dev.descriptor_sets.remove(hs[i]) is .Some(ds) {
+                release_descriptor_set_obj(dev.mtl, move ds)
+            }
+        }
+    }
+}
+
+pub fn vk_destroy_descriptor_pool(
+    mut dev: VulkanDevice,
+    pool: vulkan_types.VkDescriptorPool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if pool.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let _ = dev.descriptor_pools.validate(pool.raw)?
+    release_sets_for_pool(mut dev, pool)
+    let _ = dev.descriptor_pools.remove_checked(pool.raw)?
+}
+
+pub fn vk_reset_descriptor_pool(
+    mut dev: VulkanDevice,
+    pool: vulkan_types.VkDescriptorPool,
+    flags: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if flags != 0 {
+        fail .InvalidArgument
+    }
+    let _ = dev.descriptor_pools.validate(pool.raw)?
+    release_sets_for_pool(mut dev, pool)
+    let _ = dev.descriptor_pools.with_mut(pool.raw) { mut p =>
+        p.allocated_sets = 0
+        for elem in mut p.used_counts {
+            elem = 0
+        }
+    }
+}
+
+/// Allocate descriptor sets from `pool` with optional per-set variable descriptor counts.
+/// Enforces `max_sets` and per-type pool capacities atomically (no partial allocations on error).
+pub fn vk_allocate_descriptor_sets(
+    mut dev: VulkanDevice,
+    pool: vulkan_types.VkDescriptorPool,
+    set_layouts: [vulkan_types.VkDescriptorSetLayout],
+    variable_counts: [u32],
+) -> Vec<vulkan_types.VkDescriptorSet> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if !variable_counts.is_empty() && variable_counts.len() != set_layouts.len() {
+        fail .InvalidArgument
+    }
+    if set_layouts.len() > std.u32.MAX.to_u64() {
+        fail err_out_of_pool_memory()
+    }
+    // Snapshot pool budgets and verify all layouts before mutating anything.
+    let (max_sets, alloc_sets, pool_sizes, trial_used) = {
+        let p = dev.descriptor_pools.get_checked_view(pool.raw)?
+        (p.max_sets, p.allocated_sets, p.pool_sizes.clone(), p.used_counts.clone())
+    }
+    let new_sets = checked_add_u32(alloc_sets, set_layouts.len().to_u32())?
+    if new_sets > max_sets {
+        fail err_out_of_pool_memory()
+    }
+    for i in 0u64..set_layouts.len() {
+        let dsl = dev.set_layouts.get_checked_view(set_layouts[i].raw)?
+        let vc: Option<u32> = if variable_counts.is_empty() { .None } else { .Some(variable_counts[i]) }
+        for k in 0u64..dsl.bindings.len() {
+            let b = dsl.bindings[k]
+            if b.variable_count {
+                if vc is .Some(v) && v > b.descriptor_count {
+                    fail .InvalidArgument
+                }
+            }
+            let need = binding_allocated_count(b, vc)
+            if need == 0 {
+                continue
+            }
+            let matched = for j in 0u64..pool_sizes.len() {
+                if pool_sizes[j].descriptor_type == b.descriptor_type {
+                    let next_u = checked_add_u32(trial_used[j], need)?
+                    if next_u > pool_sizes[j].descriptor_count {
+                        fail err_out_of_pool_memory()
+                    }
+                    trial_used[j] = next_u
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                fail err_out_of_pool_memory()
+            }
+        }
+    }
+
+    let created: Vec<vulkan_types.VkDescriptorSet> = Vec.with_capacity(set_layouts.len())
+    for i in 0u64..set_layouts.len() {
+        let lh = set_layouts[i]
+        let vc: Option<u32> = if variable_counts.is_empty() { .None } else { .Some(variable_counts[i]) }
+        let (bindings, total_bufs, total_texs, total_smps, arg_size) = {
+            let dsl = dev.set_layouts.get_checked_view(lh.raw)?
+            let bs: Vec<LayoutBinding> = Vec.with_capacity(dsl.bindings.len())
+            for k in 0u64..dsl.bindings.len() {
+                bs.push(clone_layout_binding_retaining(dsl.bindings[k]))
+            }
+            (move bs, dsl.total_buffers, dsl.total_textures, dsl.total_samplers, dsl.arg_buffer_size)
+        }
+        let arg_buffer: Option<port_metal4.Buffer> = if arg_size > 0 {
+            let buf_len = match (try align_up_u64(arg_size, BUFFER_ALIGNMENT)) {
+                .Ok(v) => v
+                .Err(e) => {
+                    release_layout_bindings(move bindings)
+                    rollback_created_sets(mut dev, created)
+                    fail e
+                }
+            }
+            let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+            match (try port_metal4.Buffer.new(dev.mtl.dev, buf_len, opts, "vk-desc-argbuf")) {
+                .Ok(b) => {
+                    dev.mtl.add_resident(b.handle())
+                    .Some(b)
+                }
+                .Err(_) => {
+                    release_layout_bindings(move bindings)
+                    rollback_created_sets(mut dev, created)
+                    fail err_out_of_device_memory()
+                }
+            }
+        } else {
+            .None
+        }
+        let arg_table: Option<port_metal4.ArgumentTable> =
+            if (total_bufs > 0 || total_texs > 0 || total_smps > 0)
+                && total_bufs <= MAX_ARG_TABLE_BUFFERS
+                && total_texs <= MAX_ARG_TABLE_TEXTURES
+                && total_smps <= MAX_ARG_TABLE_SAMPLERS {
+                let tflags = port_metal4.ArgumentTableFlags {
+                    init_bindings: true
+                    support_attr_strides: false
+                }
+                (try port_metal4.ArgumentTable.new_v2(
+                    dev.mtl.dev, total_bufs, total_texs, total_smps, tflags, "vk-desc-argtbl",
+                )).ok()
+            } else {
+                .None
+            }
+        let entries: std.Map<u64, DescriptorEntry> = std.Map.new()
+        for k in 0u64..bindings.len() {
+            let b = bindings[k]
+            let alloc_cnt = binding_allocated_count(b, vc)
+            for j in 0u32..alloc_cnt {
+                if j.to_u64() < b.immutable_samplers.len() {
+                    let rs = b.immutable_samplers[j.to_u64()]
+                    let is_only_sampler = b.descriptor_type == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLER
+                    let primary: u64 = if is_only_sampler { rs.gpu_resource_id } else { 0 }
+                    let secondary: u64 = if is_only_sampler { 0 } else { rs.gpu_resource_id }
+                    let ent = DescriptorEntry {
+                        kind: .Image
+                        descriptor_type: b.descriptor_type
+                        sampler_mtl: rs.mtl.retain()
+                        sampler_rid: rs.gpu_resource_id
+                        primary_word: primary
+                        secondary_word: secondary
+                    }
+                    let byte_off = b.arg_buffer_byte_offset + j.to_u64() * DESCRIPTOR_STRIDE_BYTES
+                    if (try write_packed_slot(arg_buffer, byte_off, primary, secondary)) is .Err(e) {
+                        release_descriptor_entry(ent)
+                        let vals = entries.values_view()
+                        for vi in 0u64..vals.len() { release_descriptor_entry(vals[vi]) }
+                        if arg_table is .Some(t) { port_metal4.release(t.handle()) }
+                        if arg_buffer is .Some(ab) {
+                            dev.mtl.remove_resident(ab.handle())
+                            port_metal4.release(ab.handle())
+                        }
+                        release_layout_bindings(move bindings)
+                        rollback_created_sets(mut dev, created)
+                        fail e
+                    }
+                    if arg_table is .Some(tbl) {
+                        write_arg_table_entry(tbl, b, j, ent, 0, 0, 0, 0)
+                    }
+                    entries.insert(descriptor_key(b.binding, j), move ent)
+                }
+            }
+        }
+        let ds = DescriptorSetObj {
+            pool: pool
+            layout: lh
+            bindings: move bindings
+            variable_descriptor_count: vc
+            total_buffers: total_bufs
+            total_textures: total_texs
+            total_samplers: total_smps
+            arg_buffer_size: arg_size
+            entries: move entries
+            arg_buffer: arg_buffer
+            arg_table: arg_table
+        }
+        match (try dev.descriptor_sets.insert(move ds)) {
+            .Ok(sh) => created.push(vulkan_types.VkDescriptorSet { raw: sh })
+            .Err(e) => {
+                rollback_created_sets(mut dev, created)
+                fail e
+            }
+        }
+    }
+    let _ = dev.descriptor_pools.with_mut(pool.raw) { mut p =>
+        p.allocated_sets = new_sets
+        for ti in 0u64..p.used_counts.len() {
+            if ti < trial_used.len() {
+                p.used_counts[ti] = trial_used[ti]
+            }
+        }
+    }
+    created
+}
+
+priv fn rollback_created_sets(
+    mut dev: VulkanDevice,
+    sets: Vec<vulkan_types.VkDescriptorSet>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..sets.len() {
+        if dev.descriptor_sets.remove(sets[i].raw) is .Some(ds) {
+            release_descriptor_set_obj(dev.mtl, move ds)
+        }
+    }
+}
+
+/// Free individual descriptor sets back to `pool` (requires `FREE_DESCRIPTOR_SET_BIT`).
+pub fn vk_free_descriptor_sets(
+    mut dev: VulkanDevice,
+    pool: vulkan_types.VkDescriptorPool,
+    sets: [vulkan_types.VkDescriptorSet],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let flags = {
+        let p = dev.descriptor_pools.get_checked_view(pool.raw)?
+        p.flags
+    }
+    if (flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) == 0 {
+        fail .InvalidArgument
+    }
+    for i in 0u64..sets.len() {
+        let sh = sets[i].raw
+        if sh == vulkan_types.VK_NULL_HANDLE {
+            continue
+        }
+        let ds = dev.descriptor_sets.get_checked_view(sh)?
+        if ds.pool.raw != pool.raw {
+            fail .InvalidArgument
+        }
+    }
+    for i in 0u64..sets.len() {
+        let sh = sets[i].raw
+        if sh == vulkan_types.VK_NULL_HANDLE {
+            continue
+        }
+        if dev.descriptor_sets.remove(sh) is .Some(ds) {
+            let released_counts: Vec<VkDescriptorPoolSize> = []
+            for k in 0u64..ds.bindings.len() {
+                let cnt = binding_allocated_count(ds.bindings[k], ds.variable_descriptor_count)
+                if cnt > 0 {
+                    released_counts.push(VkDescriptorPoolSize {
+                        descriptor_type: ds.bindings[k].descriptor_type
+                        descriptor_count: cnt
+                    })
+                }
+            }
+            let _ = dev.descriptor_pools.with_mut(pool.raw) { mut p =>
+                if p.allocated_sets > 0 {
+                    p.allocated_sets -= 1
+                }
+                for r in 0u64..released_counts.len() {
+                    let rc = released_counts[r]
+                    for j in 0u64..p.pool_sizes.len() {
+                        if p.pool_sizes[j].descriptor_type == rc.descriptor_type {
+                            p.used_counts[j] = std.u32.saturating_sub(p.used_counts[j], rc.descriptor_count)
+                            break
+                        }
+                    }
+                }
+            }
+            release_descriptor_set_obj(dev.mtl, move ds)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `vk_update_descriptor_sets` and `MTL4ArgumentTable` binding
+// ---------------------------------------------------------------------------
+
+/// Safe typed descriptor write record passed to `vk_update_descriptor_sets`.
+pub struct DescriptorWrite {
+    pub dst_set: vulkan_types.VkDescriptorSet = vulkan_types.VkDescriptorSet { raw: 0 }
+    pub dst_binding: u32 = 0
+    pub dst_array_element: u32 = 0
+    pub descriptor_type: u32 = 0
+    pub buffers: Vec<vulkan_types.VkDescriptorBufferInfo> = []
+    pub images: Vec<vulkan_types.VkDescriptorImageInfo> = []
+    pub texel_buffer_views: Vec<vulkan_types.VkBufferView> = []
+}
+
+/// Safe typed descriptor copy record passed to `vk_update_descriptor_sets`.
+@derive(Copy, Default, Eq, Show)
+pub struct DescriptorCopy {
+    pub src_set: vulkan_types.VkDescriptorSet = vulkan_types.VkDescriptorSet { raw: 0 }
+    pub src_binding: u32 = 0
+    pub src_array_element: u32 = 0
+    pub dst_set: vulkan_types.VkDescriptorSet = vulkan_types.VkDescriptorSet { raw: 0 }
+    pub dst_binding: u32 = 0
+    pub dst_array_element: u32 = 0
+    pub descriptor_count: u32 = 0
+}
+
+priv fn apply_single_entry(
+    mut dev: VulkanDevice,
+    dst_set: vulkan_types.VkDescriptorSet,
+    binding: u32,
+    elem: u32,
+    byte_off: u64,
+    move entry: DescriptorEntry,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let e_kind = entry.kind
+    let e_dt = entry.descriptor_type
+    let e_buf = entry.buffer_mtl
+    let e_baddr = entry.buffer_gpu_addr
+    let e_boff = entry.buffer_offset
+    let e_brange = entry.buffer_range
+    let e_tex = entry.texture_mtl
+    let e_trid = entry.texture_rid
+    let e_smp = entry.sampler_mtl
+    let e_srid = entry.sampler_rid
+    let e_p = entry.primary_word
+    let e_s = entry.secondary_word
+    let (old_opt, arg_buf, arg_tbl, b_info): (
+        Option<DescriptorEntry>,
+        Option<port_metal4.Buffer>,
+        Option<port_metal4.ArgumentTable>,
+        Option<(u32, u32, u32, u32)>,
+    ) = dev.descriptor_sets.with_mut(dst_set.raw) { mut ds =>
+        let key = descriptor_key(binding, elem)
+        let prev = ds.entries.remove(key)
+        let b_snap: Option<(u32, u32, u32, u32)> = match find_binding_index(ds.bindings, binding) {
+            .Some(idx) => {
+                let b = ds.bindings[idx]
+                .Some((b.descriptor_type, b.buffer_index_base, b.texture_index_base, b.sampler_index_base))
+            }
+            .None => .None
+        }
+        let fresh = DescriptorEntry {
+            kind: e_kind
+            descriptor_type: e_dt
+            buffer_mtl: e_buf
+            buffer_gpu_addr: e_baddr
+            buffer_offset: e_boff
+            buffer_range: e_brange
+            texture_mtl: e_tex
+            texture_rid: e_trid
+            sampler_mtl: e_smp
+            sampler_rid: e_srid
+            primary_word: e_p
+            secondary_word: e_s
+        }
+        ds.entries.insert(key, move fresh)
+        (move prev, ds.arg_buffer, ds.arg_table, b_snap)
+    } ?? (.None, .None, .None, .None)
+    if old_opt is .Some(old) {
+        release_descriptor_entry(old)
+    }
+    if b_info is .Some(info) {
+        let (dt, buf_base, tex_base, smp_base) = info
+        write_packed_slot(arg_buf, byte_off, e_p, e_s)?
+        if arg_tbl is .Some(tbl) {
+            if descriptor_type_is_buffer(dt) && e_kind == .Buffer {
+                tbl.set_address(e_baddr, std.u32.saturating_add(buf_base, elem))
+            }
+            if descriptor_type_is_texture(dt) && e_trid != 0 {
+                tbl.set_texture(e_trid, std.u32.saturating_add(tex_base, elem))
+            }
+            if descriptor_type_is_sampler(dt) && e_srid != 0 {
+                tbl.set_sampler(e_srid, std.u32.saturating_add(smp_base, elem))
+            }
+        }
+    }
+}
+
+/// Update and copy descriptors across `VkDescriptorSet`s, updating both the
+/// set's packed `MTLBuffer` and its `MTL4ArgumentTable` (when present).
+pub fn vk_update_descriptor_sets(
+    mut dev: VulkanDevice,
+    writes: [DescriptorWrite],
+    copies: [DescriptorCopy],
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    for wi in 0u64..writes.len() {
+        let w = writes[wi]
+        validate_descriptor_type(w.descriptor_type)?
+        let count_u64: u64 = if descriptor_type_is_buffer(w.descriptor_type) {
+            w.buffers.len()
+        } else if descriptor_type_is_image(w.descriptor_type) {
+            w.images.len()
+        } else if descriptor_type_is_texel(w.descriptor_type) {
+            w.texel_buffer_views.len()
+        } else {
+            fail err_feature_not_present()
+        }
+        if count_u64 > std.u32.MAX.to_u64() {
+            fail .InvalidArgument
+        }
+        let count = count_u64.to_u32()
+        let (expected_dt, alloc_cnt, base_byte_off, imm_samplers) = {
+            let ds = dev.descriptor_sets.get_checked_view(w.dst_set.raw)?
+            let .Some(bi) = find_binding_index(ds.bindings, w.dst_binding) else {
+                fail .InvalidArgument
+            }
+            let b = ds.bindings[bi]
+            let imm: Vec<RetainedSampler> = []
+            for j in 0u64..b.immutable_samplers.len() {
+                imm.push(b.immutable_samplers[j])
+            }
+            (b.descriptor_type, binding_allocated_count(b, ds.variable_descriptor_count), b.arg_buffer_byte_offset, move imm)
+        }
+        if expected_dt != w.descriptor_type {
+            fail .InvalidArgument
+        }
+        let end_elem = checked_add_u32(w.dst_array_element, count)?
+        if end_elem > alloc_cnt {
+            fail .InvalidArgument
+        }
+        for j in 0u32..count {
+            let elem = w.dst_array_element + j
+            let byte_off = checked_add_u64(base_byte_off, elem.to_u64() * DESCRIPTOR_STRIDE_BYTES)?
+            if descriptor_type_is_buffer(w.descriptor_type) {
+                let bi = w.buffers[j.to_u64()]
+                let (mtl_buf, buf_size, base_addr) = {
+                    let b = dev.buffers.get_checked_view(bi.buffer)?
+                    let .Some(mb) = b.mtl else { fail .InvalidArgument }
+                    (mb, b.size, b.gpu_address)
+                }
+                let resolved_range = resolve_memory_range(buf_size, bi.offset, bi.range)?
+                let addr = checked_add_u64(base_addr, bi.offset)?
+                let ent = DescriptorEntry {
+                    kind: .Buffer
+                    descriptor_type: w.descriptor_type
+                    buffer_mtl: mtl_buf.retain()
+                    buffer_gpu_addr: addr
+                    buffer_offset: bi.offset
+                    buffer_range: resolved_range
+                    primary_word: addr
+                    secondary_word: resolved_range
+                }
+                apply_single_entry(mut dev, w.dst_set, w.dst_binding, elem, byte_off, move ent)?
+            } else if descriptor_type_is_image(w.descriptor_type) {
+                let ii = w.images[j.to_u64()]
+                let need_view = w.descriptor_type != vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLER
+                let need_sampler = descriptor_type_is_sampler(w.descriptor_type)
+                let (tex_mtl, tex_rid) = if need_view && ii.image_view != vulkan_types.VK_NULL_HANDLE {
+                    let iv = dev.image_views.get_checked_view(ii.image_view)?
+                    (iv.texture.retain(), iv.gpu_resource_id)
+                } else {
+                    (port_metal4.Texture.null(), 0u64)
+                }
+                let has_imm = elem.to_u64() < imm_samplers.len()
+                let (smp_mtl, smp_rid) = if !need_sampler {
+                    (port_metal4.SamplerState.null(), 0u64)
+                } else if has_imm {
+                    // Vulkan spec: immutable samplers are preserved, never overwritten by writes.
+                    let rs = imm_samplers[elem.to_u64()]
+                    (rs.mtl.retain(), rs.gpu_resource_id)
+                } else if ii.sampler != vulkan_types.VK_NULL_HANDLE {
+                    match (try dev.samplers.get_checked_view(ii.sampler)) {
+                        .Ok(smp) => (smp.mtl.retain(), smp.gpu_resource_id)
+                        .Err(e) => {
+                            if !tex_mtl.is_null() { port_metal4.release(tex_mtl.handle()) }
+                            fail e
+                        }
+                    }
+                } else {
+                    (port_metal4.SamplerState.null(), 0u64)
+                }
+                let (primary, secondary) = if w.descriptor_type == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLER {
+                    (smp_rid, 0u64)
+                } else if w.descriptor_type == vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER {
+                    (tex_rid, smp_rid)
+                } else {
+                    (tex_rid, 0u64)
+                }
+                let ent = DescriptorEntry {
+                    kind: .Image
+                    descriptor_type: w.descriptor_type
+                    texture_mtl: tex_mtl
+                    texture_rid: tex_rid
+                    sampler_mtl: smp_mtl
+                    sampler_rid: smp_rid
+                    primary_word: primary
+                    secondary_word: secondary
+                }
+                apply_single_entry(mut dev, w.dst_set, w.dst_binding, elem, byte_off, move ent)?
+            } else {
+                let bvh = w.texel_buffer_views[j.to_u64()]
+                let (tex_mtl, tex_rid, is_storage) = {
+                    let bv = dev.buffer_views.get_checked_view(bvh.raw)?
+                    (bv.texture, bv.gpu_resource_id, bv.storage)
+                }
+                if w.descriptor_type == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER && !is_storage {
+                    fail err_format_not_supported()
+                }
+                let ent = DescriptorEntry {
+                    kind: .TexelBuffer
+                    descriptor_type: w.descriptor_type
+                    texture_mtl: tex_mtl.retain()
+                    texture_rid: tex_rid
+                    primary_word: tex_rid
+                    secondary_word: 0
+                }
+                apply_single_entry(mut dev, w.dst_set, w.dst_binding, elem, byte_off, move ent)?
+            }
+        }
+    }
+
+    for ci in 0u64..copies.len() {
+        let c = copies[ci]
+        let (src_dt, src_alloc) = {
+            let sds = dev.descriptor_sets.get_checked_view(c.src_set.raw)?
+            let .Some(bi) = find_binding_index(sds.bindings, c.src_binding) else { fail .InvalidArgument }
+            (sds.bindings[bi].descriptor_type, binding_allocated_count(sds.bindings[bi], sds.variable_descriptor_count))
+        }
+        let (dst_dt, dst_alloc, dst_base_byte) = {
+            let dds = dev.descriptor_sets.get_checked_view(c.dst_set.raw)?
+            let .Some(bi) = find_binding_index(dds.bindings, c.dst_binding) else { fail .InvalidArgument }
+            (dds.bindings[bi].descriptor_type, binding_allocated_count(dds.bindings[bi], dds.variable_descriptor_count), dds.bindings[bi].arg_buffer_byte_offset)
+        }
+        if src_dt != dst_dt {
+            fail .InvalidArgument
+        }
+        if checked_add_u32(c.src_array_element, c.descriptor_count)? > src_alloc {
+            fail .InvalidArgument
+        }
+        if checked_add_u32(c.dst_array_element, c.descriptor_count)? > dst_alloc {
+            fail .InvalidArgument
+        }
+        // Snapshot before writing so overlapping self-copies behave deterministically.
+        let snap: Vec<Option<DescriptorEntry>> = Vec.with_capacity(c.descriptor_count.to_u64())
+        {
+            let sds = dev.descriptor_sets.get_checked_view(c.src_set.raw)?
+            for j in 0u32..c.descriptor_count {
+                let key = descriptor_key(c.src_binding, c.src_array_element + j)
+                match sds.entries.get_view(key) {
+                    .Some(ev) => snap.push(.Some(retain_descriptor_entry(ev)))
+                    .None => snap.push(.None)
+                }
+            }
+        }
+        for j in 0u32..c.descriptor_count {
+            let dst_elem = c.dst_array_element + j
+            let byte_off = checked_add_u64(dst_base_byte, dst_elem.to_u64() * DESCRIPTOR_STRIDE_BYTES)?
+            let item = std.mem.replace(mut snap[j.to_u64()], .None)
+            if item is .Some(ent) {
+                if (try apply_single_entry(mut dev, c.dst_set, c.dst_binding, dst_elem, byte_off, move ent)) is .Err(e) {
+                    for rem in (j + 1)..c.descriptor_count {
+                        let leftover = std.mem.replace(mut snap[rem.to_u64()], .None)
+                        if leftover is .Some(le) { release_descriptor_entry(le) }
+                    }
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+/// Bind every populated descriptor of `set` into a caller-owned `MTL4ArgumentTable`
+/// (typically `W4-V3` `vulkan-pipeline`'s per-stage argument table) starting at
+/// `(base_buf, base_tex, base_smp)` and applying `dynamic_offsets` in ascending
+/// `(binding, array_element)` order per the Vulkan spec.
+pub fn vk_bind_descriptor_set_to_arg_table(
+    dev: VulkanDevice,
+    set: vulkan_types.VkDescriptorSet,
+    tbl: port_metal4.ArgumentTable,
+    dynamic_offsets: [u32],
+    base_buf: u32,
+    base_tex: u32,
+    base_smp: u32,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if tbl.is_null() {
+        fail .NullHandle
+    }
+    let ds = dev.descriptor_sets.get_checked_view(set.raw)?
+    let dyn_cursor: u64 = 0
+    for k in 0u64..ds.bindings.len() {
+        let b = ds.bindings[k]
+        let cnt = binding_allocated_count(b, ds.variable_descriptor_count)
+        let is_dyn = descriptor_type_is_dynamic_buffer(b.descriptor_type)
+        for j in 0u32..cnt {
+            let dyn_off: u64 = if is_dyn {
+                if dyn_cursor >= dynamic_offsets.len() {
+                    fail .InvalidArgument
+                }
+                let v = dynamic_offsets[dyn_cursor].to_u64()
+                dyn_cursor += 1
+                v
+            } else {
+                0
+            }
+            let key = descriptor_key(b.binding, j)
+            if ds.entries.get_view(key) is .Some(ent) {
+                if descriptor_type_is_buffer(b.descriptor_type) {
+                    let _ = checked_add_u32(base_buf, checked_add_u32(b.buffer_index_base, j)?)?
+                }
+                if descriptor_type_is_texture(b.descriptor_type) {
+                    let _ = checked_add_u32(base_tex, checked_add_u32(b.texture_index_base, j)?)?
+                }
+                if descriptor_type_is_sampler(b.descriptor_type) {
+                    let _ = checked_add_u32(base_smp, checked_add_u32(b.sampler_index_base, j)?)?
+                }
+                write_arg_table_entry(tbl, b, j, ent, dyn_off, base_buf, base_tex, base_smp)
+            }
+        }
+    }
+    if dyn_cursor != dynamic_offsets.len() {
+        fail .InvalidArgument
+    }
+}
+
+/// Read the packed descriptor `MTLBuffer` bytes for inspection or downstream upload.
+pub fn vk_read_descriptor_set_buffer(
+    dev: VulkanDevice,
+    set: vulkan_types.VkDescriptorSet,
+    offset: u64,
+    mut dst: [u8],
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let ds = dev.descriptor_sets.get_checked_view(set.raw)?
+    let .Some(buf) = ds.arg_buffer else {
+        fail .InvalidArgument
+    }
+    let end = checked_add_u64(offset, dst.len())?
+    if end > ds.arg_buffer_size {
+        fail .InvalidArgument
+    }
+    try { buf.read(offset, mut dst)? } catch { e => fail err_from_metal(e) }
+}

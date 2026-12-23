@@ -1,0 +1,999 @@
+/// Vulkan 1.0-1.3 instance, physical device, logical device, device limits,
+/// features, extension negotiation, staged residency forwarding, and explicit
+/// cleanup of all handle-table objects.
+namespace vulkan_resources
+
+pub const API_VERSION: u32 = vulkan_types.make_api_version(0, 1, 3, 290)
+pub const DRIVER_VERSION: u32 = vulkan_types.make_api_version(0, 0, 1, 0)
+pub const APPLE_VENDOR_ID: u32 = 0x106B
+pub const MAX_QUEUE_COUNT: u32 = 4
+
+/// Advertised Vulkan extension name and specification version.
+@derive(Eq)
+pub struct ExtensionInfo {
+    pub name: str
+    pub spec_version: u32
+}
+
+/// Convert an `ExtensionInfo` to its `@repr(C)` `VkExtensionProperties`.
+pub fn ExtensionInfo.to_vk(ext: ExtensionInfo) -> vulkan_types.VkExtensionProperties {
+    let out = vulkan_types.VkExtensionProperties { spec_version: ext.spec_version }
+    vulkan_types.copy_cstr(mut out.extension_name, ext.name)
+    out
+}
+
+/// Runtime capability and memory-budget configuration captured once at
+/// physical/logical device creation (avoids threading `std.sys.Env` through hot paths).
+@derive(Copy, Eq, Show)
+pub struct DeviceConfig {
+    pub vram_override_mb: Option<u64> = .None
+    pub enable_view_min_lod: bool = false
+    pub enable_rgb32_texel_buffers: bool = false
+    pub enable_texture_view_pool: bool = true
+    pub is_ios: bool = false
+    pub use_singleton_metal_device: bool = false
+}
+
+/// Construct default `DeviceConfig` for `mtl` without consulting environment variables.
+pub fn DeviceConfig.default_for(mtl: metal_core.device.Device) -> DeviceConfig needs { port_metal4.Metal4Ffi } {
+    DeviceConfig {
+        vram_override_mb: .None
+        enable_view_min_lod: mtl.apple10 && port_metal4.supports_tex_view_min_lod()
+        enable_rgb32_texel_buffers: mtl.apple10 && port_metal4.runtime_supports_msl41()
+        enable_texture_view_pool: mtl.dev.supports_tex_view_pool()
+        is_ios: false
+        use_singleton_metal_device: false
+    }
+}
+
+/// Construct `DeviceConfig` honoring `metal_core` environment overrides
+/// (`PORT_VRAM_MB`, `PORT_METAL41_VIEW_MIN_LOD`, `PORT_METAL41_RGB32_TBUF`).
+pub fn DeviceConfig.from_env(
+    mtl: metal_core.device.Device,
+) -> DeviceConfig needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env } {
+    let raw_vram = mtl.reported_vram()
+    let vram_mb = raw_vram >> 20
+    DeviceConfig {
+        vram_override_mb: .Some(vram_mb)
+        enable_view_min_lod: mtl.supports_texture_view_min_lod()
+        enable_rgb32_texel_buffers: mtl.supports_rgb32_texture_buffer()
+        enable_texture_view_pool: mtl.dev.supports_tex_view_pool()
+        is_ios: false
+        use_singleton_metal_device: false
+    }
+}
+
+/// Options for `vk_create_instance`.
+pub struct InstanceCreateOptions {
+    pub flags: u32 = 0
+    pub enabled_layers: Vec<str> = []
+    pub enabled_extensions: Vec<str> = []
+    pub use_singleton_metal_device: bool = false
+}
+
+/// Queue family request inside `DeviceCreateOptions`.
+@derive(Copy, Default, Eq, Show)
+pub struct DeviceQueueCreateSpec {
+    pub queue_family_index: u32 = 0
+    pub queue_count: u32 = 1
+    pub flags: u32 = 0
+}
+
+/// Options for `vk_create_device`.
+pub struct DeviceCreateOptions {
+    pub flags: u32 = 0
+    pub queues: Vec<DeviceQueueCreateSpec> = []
+    pub enabled_extensions: Vec<str> = []
+    pub enabled_features: Option<vulkan_types.VkPhysicalDeviceFeatures> = .None
+    pub config_override: Option<DeviceConfig> = .None
+    pub timeline_semaphore: bool = true
+    pub buffer_device_address: bool = true
+    pub descriptor_indexing: bool = false
+    pub synchronization2: bool = true
+    pub dynamic_rendering: bool = true
+}
+
+/// Physical device descriptor owned by a `VulkanInstance`.
+pub struct PhysicalDeviceObj {
+    pub handle: vulkan_types.VkPhysicalDevice
+    pub mtl: metal_core.device.Device
+    pub profile: metal_core.device.AppleGpuProfile
+    pub config: DeviceConfig
+}
+
+/// Vulkan instance holding the enumerated physical device and `VkSurfaceKHR` table.
+/// Release explicitly with `VulkanInstance.destroy(move inst)`.
+pub struct VulkanInstance {
+    pub handle: vulkan_types.VkInstance
+    pub flags: u32
+    pub enabled_extensions: Vec<str>
+    pub physical_devices: vulkan_types.HandleTable<PhysicalDeviceObj>
+    pub surfaces: vulkan_types.HandleTable<SurfaceObj>
+    priv mtl_device: Option<metal_core.device.Device>
+    priv owns_metal_device: bool
+    priv next_device_id: u32
+}
+
+/// Snapshot of live handle-table counts inside a `VulkanDevice`.
+@derive(Eq, Show, Default)
+pub struct LiveObjectCounts {
+    pub queues: u64 = 0
+    pub memories: u64 = 0
+    pub buffers: u64 = 0
+    pub images: u64 = 0
+    pub image_views: u64 = 0
+    pub buffer_views: u64 = 0
+    pub samplers: u64 = 0
+    pub set_layouts: u64 = 0
+    pub pipeline_layouts: u64 = 0
+    pub descriptor_pools: u64 = 0
+    pub descriptor_sets: u64 = 0
+    pub fences: u64 = 0
+    pub semaphores: u64 = 0
+    pub events: u64 = 0
+    pub swapchains: u64 = 0
+}
+
+/// Return the total number of live tracked Vulkan objects in `c`.
+pub fn LiveObjectCounts.total(c: LiveObjectCounts) -> u64 {
+    c.queues + c.memories + c.buffers + c.images + c.image_views + c.buffer_views
+        + c.samplers + c.set_layouts + c.pipeline_layouts + c.descriptor_pools
+        + c.descriptor_sets + c.fences + c.semaphores + c.events + c.swapchains
+}
+
+/// Logical Vulkan 1.0-1.3 device wrapping `metal_core.device.Device`,
+/// `AppleGpuProfile`, `StagedResidency`, an optional `MTLTextureViewPool`
+/// allocator, and tagged generational `HandleTable`s for every core resource.
+///
+/// Release explicitly with `VulkanDevice.destroy(move dev)`.
+pub struct VulkanDevice {
+    pub handle: vulkan_types.VkDevice
+    pub mtl: metal_core.device.Device
+    pub profile: metal_core.device.AppleGpuProfile
+    pub config: DeviceConfig
+    pub enabled_extensions: Vec<str>
+    pub enabled_features: vulkan_types.VkPhysicalDeviceFeatures
+    pub queue_handles: Vec<vulkan_types.VkQueue>
+    pub queues: vulkan_types.HandleTable<QueueObj>
+    pub memories: vulkan_types.HandleTable<DeviceMemoryObj>
+    pub buffers: vulkan_types.HandleTable<BufferObj>
+    pub images: vulkan_types.HandleTable<ImageObj>
+    pub image_views: vulkan_types.HandleTable<ImageViewObj>
+    pub buffer_views: vulkan_types.HandleTable<BufferViewObj>
+    pub samplers: vulkan_types.HandleTable<SamplerObj>
+    pub set_layouts: vulkan_types.HandleTable<DescriptorSetLayoutObj>
+    pub pipeline_layouts: vulkan_types.HandleTable<PipelineLayoutObj>
+    pub descriptor_pools: vulkan_types.HandleTable<DescriptorPoolObj>
+    pub descriptor_sets: vulkan_types.HandleTable<DescriptorSetObj>
+    pub fences: vulkan_types.HandleTable<FenceObj>
+    pub semaphores: vulkan_types.HandleTable<SemaphoreObj>
+    pub events: vulkan_types.HandleTable<EventObj>
+    pub swapchains: vulkan_types.HandleTable<SwapchainObj>
+    pub view_pool: Option<TextureViewPoolAllocator>
+    priv owns_metal_device: bool
+}
+
+// ---------------------------------------------------------------------------
+// Extension lists (only honestly implemented/supported extensions)
+// ---------------------------------------------------------------------------
+
+/// Enumerate all instance extensions advertised by `vulkan_resources`.
+pub fn vk_enumerate_instance_extension_properties() -> Vec<ExtensionInfo> {
+    [
+        ExtensionInfo { name: "VK_KHR_surface", spec_version: 25 }
+        ExtensionInfo { name: "VK_EXT_metal_surface", spec_version: 1 }
+        ExtensionInfo { name: "VK_EXT_swapchain_colorspace", spec_version: 4 }
+        ExtensionInfo { name: "VK_KHR_get_surface_capabilities2", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_get_physical_device_properties2", spec_version: 2 }
+        ExtensionInfo { name: "VK_KHR_portability_enumeration", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_device_group_creation", spec_version: 1 }
+    ]
+}
+
+/// Enumerate device extensions honestly supported for `(mtl, config)`.
+/// Ray tracing, mesh shaders, host query reset, and YCbCr conversion are deferred
+/// and intentionally omitted so callers receive `VK_ERROR_EXTENSION_NOT_PRESENT`.
+pub fn supported_device_extensions(
+    mtl: metal_core.device.Device,
+    config: DeviceConfig,
+) -> Vec<ExtensionInfo> needs { port_metal4.Metal4Ffi } {
+    let out: Vec<ExtensionInfo> = [
+        ExtensionInfo { name: "VK_KHR_swapchain", spec_version: 70 }
+        ExtensionInfo { name: "VK_KHR_dynamic_rendering", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_synchronization2", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_timeline_semaphore", spec_version: 2 }
+        ExtensionInfo { name: "VK_KHR_copy_commands2", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_create_renderpass2", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_depth_stencil_resolve", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_maintenance1", spec_version: 2 }
+        ExtensionInfo { name: "VK_KHR_maintenance2", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_maintenance3", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_maintenance4", spec_version: 2 }
+        ExtensionInfo { name: "VK_KHR_dedicated_allocation", spec_version: 3 }
+        ExtensionInfo { name: "VK_KHR_get_memory_requirements2", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_bind_memory2", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_driver_properties", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_shader_float_controls", spec_version: 4 }
+        ExtensionInfo { name: "VK_KHR_spirv_1_4", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_sampler_mirror_clamp_to_edge", spec_version: 3 }
+        ExtensionInfo { name: "VK_KHR_portability_subset", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_image_format_list", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_storage_buffer_storage_class", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_16bit_storage", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_8bit_storage", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_uniform_buffer_standard_layout", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_shader_non_semantic_info", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_device_group", spec_version: 4 }
+        ExtensionInfo { name: "VK_EXT_extended_dynamic_state", spec_version: 1 }
+        ExtensionInfo { name: "VK_EXT_extended_dynamic_state2", spec_version: 1 }
+        ExtensionInfo { name: "VK_EXT_extended_dynamic_state3", spec_version: 1 }
+        ExtensionInfo { name: "VK_EXT_scalar_block_layout", spec_version: 1 }
+        ExtensionInfo { name: "VK_EXT_descriptor_indexing", spec_version: 2 }
+        ExtensionInfo { name: "VK_KHR_buffer_device_address", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_descriptor_update_template", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_map_memory2", spec_version: 1 }
+    ]
+    if mtl.profile.sampler_minmax {
+        out.push(ExtensionInfo { name: "VK_EXT_sampler_filter_minmax", spec_version: 2 })
+    }
+    if config.enable_view_min_lod && mtl.apple10 && port_metal4.supports_tex_view_min_lod() {
+        out.push(ExtensionInfo { name: "VK_EXT_image_view_min_lod", spec_version: 1 })
+    }
+    out
+}
+
+priv fn has_extension(avail: [ExtensionInfo], needle: str) -> bool {
+    for i in 0u64..avail.len() {
+        if avail[i].name == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_extensions(
+    requested: [str],
+    avail: [ExtensionInfo],
+) -> Vec<str> fails { vulkan_types.VkError } {
+    let out: Vec<str> = Vec.with_capacity(requested.len())
+    for i in 0u64..requested.len() {
+        let name = requested[i]
+        if !has_extension(avail, name) {
+            fail err_extension_not_present()
+        }
+        out.push(name.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Instance lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn open_metal_device(
+    use_singleton: bool,
+) -> (metal_core.device.Device, bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if use_singleton {
+        let .Some(d) = metal_core.device.device() else {
+            fail err_init_failed()
+        }
+        return (d, false)
+    }
+    let d = try { metal_core.device.Device.open_default()? } catch {
+        e => fail err_from_core(e)
+    }
+    (d, true)
+}
+
+/// Create a Vulkan instance and enumerate the system Metal 4 GPU as physical device 0.
+pub fn vk_create_instance(
+    opts: InstanceCreateOptions,
+) -> VulkanInstance needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let allowed_flags = vulkan_types.VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+    if (opts.flags & (std.u32.MAX ^ allowed_flags)) != 0 {
+        fail .InvalidArgument
+    }
+    if !opts.enabled_layers.is_empty() {
+        fail err_layer_not_present()
+    }
+    let avail = vk_enumerate_instance_extension_properties()
+    let enabled_extensions = validate_extensions(opts.enabled_extensions, avail)?
+    let .Some(inst_raw) = vulkan_types.pack_handle(vulkan_types.HANDLE_TAG_INSTANCE, 1, 0) else {
+        fail err_init_failed()
+    }
+    let (mtl, owns_mtl) = open_metal_device(opts.use_singleton_metal_device)?
+    let config = DeviceConfig.default_for(mtl)
+    let physical_devices: vulkan_types.HandleTable<PhysicalDeviceObj> =
+        vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_PHYSICAL_DEVICE)
+    let pd_obj = PhysicalDeviceObj {
+        handle: vulkan_types.VkPhysicalDevice { raw: 0 }
+        mtl: mtl.clone()
+        profile: mtl.profile
+        config: config
+    }
+    let pd_raw = match (try physical_devices.insert(move pd_obj)) {
+        .Ok(h) => h
+        .Err(e) => {
+            if owns_mtl {
+                metal_core.device.Device.close(move mtl)
+            }
+            fail e
+        }
+    }
+    let _ = physical_devices.with_mut(pd_raw) { mut p =>
+        p.handle = vulkan_types.VkPhysicalDevice { raw: pd_raw }
+    }
+    VulkanInstance {
+        handle: vulkan_types.VkInstance { raw: inst_raw }
+        flags: opts.flags
+        enabled_extensions: move enabled_extensions
+        physical_devices: move physical_devices
+        surfaces: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SURFACE)
+        mtl_device: .Some(move mtl)
+        owns_metal_device: owns_mtl
+        next_device_id: 1
+    }
+}
+
+/// Destroy `inst`, releasing all remaining `VkSurfaceKHR` handles and closing the
+/// underlying `metal_core.device.Device` if owned by `inst`.
+pub fn VulkanInstance.destroy(move inst: VulkanInstance) needs { port_metal4.Metal4Ffi } {
+    let shs = inst.surfaces.handles()
+    for i in 0u64..shs.len() {
+        if inst.surfaces.remove(shs[i]) is .Some(surf) {
+            release_surface_obj(move surf)
+        }
+    }
+    inst.physical_devices.clear()
+    if inst.owns_metal_device {
+        if inst.mtl_device is .Some(mtl) {
+            metal_core.device.Device.close(move mtl)
+        }
+    }
+}
+
+/// Destroy `inst` (Vulkan-named alias for `VulkanInstance.destroy`).
+pub fn vk_destroy_instance(move inst: VulkanInstance) needs { port_metal4.Metal4Ffi } {
+    inst.destroy()
+}
+
+// ---------------------------------------------------------------------------
+// Physical device queries
+// ---------------------------------------------------------------------------
+
+/// Return all physical device handles enumerated by `inst`.
+pub fn vk_enumerate_physical_devices(inst: VulkanInstance) -> Vec<vulkan_types.VkPhysicalDevice> {
+    let raw = inst.physical_devices.handles()
+    let out: Vec<vulkan_types.VkPhysicalDevice> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push(vulkan_types.VkPhysicalDevice { raw: raw[i] })
+    }
+    out
+}
+
+/// Compute `VkPhysicalDeviceProperties` for `(mtl, config)`.
+pub fn build_physical_device_properties(
+    mtl: metal_core.device.Device,
+) -> vulkan_types.VkPhysicalDeviceProperties needs { port_metal4.Metal4Ffi } {
+    let uuid = deterministic_uuid("port-vulkan-metal/v1/${mtl.name}/${std.text.show(mtl.apple_gpu_family)}")
+    let p = vulkan_types.VkPhysicalDeviceProperties {
+        api_version: API_VERSION
+        driver_version: DRIVER_VERSION
+        vendor_id: APPLE_VENDOR_ID
+        device_id: (mtl.registry_id & 0xFFFF_FFFFu64).to_u32()
+        device_type: vulkan_types.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+        pipeline_cache_uuid: uuid
+    }
+    vulkan_types.copy_cstr(mut p.device_name, "${mtl.name} (vulkan-metal)")
+    let tg = mtl.dev.max_threads_per_threadgroup()
+    let max_buf = mtl.dev.max_buffer_length()
+    let max_buf_u32 = std.num.min(max_buf, std.u32.MAX.to_u64()).to_u32()
+    let tg_mem = std.num.min(mtl.dev.max_threadgroup_memory_length(), std.u32.MAX.to_u64()).to_u32()
+    let sample_mask: u32 = vulkan_types.VK_SAMPLE_COUNT_1_BIT
+    if mtl.supports_sample_count(2) {
+        sample_mask |= vulkan_types.VK_SAMPLE_COUNT_2_BIT
+    }
+    if mtl.supports_sample_count(4) {
+        sample_mask |= vulkan_types.VK_SAMPLE_COUNT_4_BIT
+    }
+    if mtl.supports_sample_count(8) {
+        sample_mask |= vulkan_types.VK_SAMPLE_COUNT_8_BIT
+    }
+    let min_tbuf_align = std.num.max(
+        mtl.dev.min_tex_buf_align(vulkan_types.MTL_PIXEL_FORMAT_RGBA32_FLOAT),
+        BUFFER_ALIGNMENT,
+    )
+    p.limits.max_image_dimension_1d = 16384
+    p.limits.max_image_dimension_2d = 16384
+    p.limits.max_image_dimension_3d = 2048
+    p.limits.max_image_dimension_cube = 16384
+    p.limits.max_image_array_layers = 2048
+    p.limits.max_texel_buffer_elements = 65536
+    p.limits.max_uniform_buffer_range = 65536
+    p.limits.max_storage_buffer_range = max_buf_u32
+    p.limits.max_push_constants_size = 4096
+    p.limits.max_memory_allocation_count = 65536
+    p.limits.max_sampler_allocation_count = 4096
+    p.limits.buffer_image_granularity = BUFFER_ALIGNMENT
+    p.limits.sparse_address_space_size = 0
+    p.limits.max_bound_descriptor_sets = 8
+    p.limits.max_per_stage_descriptor_samplers = 16
+    p.limits.max_per_stage_descriptor_uniform_buffers = 29
+    p.limits.max_per_stage_descriptor_storage_buffers = 29
+    p.limits.max_per_stage_descriptor_sampled_images = 128
+    p.limits.max_per_stage_descriptor_storage_images = 128
+    p.limits.max_per_stage_descriptor_input_attachments = 8
+    p.limits.max_per_stage_resources = 173
+    p.limits.max_descriptor_set_samplers = 16
+    p.limits.max_descriptor_set_uniform_buffers = 29
+    p.limits.max_descriptor_set_uniform_buffers_dynamic = 16
+    p.limits.max_descriptor_set_storage_buffers = 29
+    p.limits.max_descriptor_set_storage_buffers_dynamic = 16
+    p.limits.max_descriptor_set_sampled_images = 128
+    p.limits.max_descriptor_set_storage_images = 128
+    p.limits.max_descriptor_set_input_attachments = 8
+    p.limits.max_vertex_input_attributes = 31
+    p.limits.max_vertex_input_bindings = 16
+    p.limits.max_vertex_input_attribute_offset = 4095
+    p.limits.max_vertex_input_binding_stride = 4096
+    p.limits.max_vertex_output_components = 124
+    p.limits.max_fragment_input_components = 124
+    p.limits.max_fragment_output_attachments = 8
+    p.limits.max_fragment_dual_src_attachments = 1
+    p.limits.max_fragment_combined_output_resources = 16
+    p.limits.max_compute_shared_memory_size = tg_mem
+    p.limits.max_compute_work_group_count = [65535, 65535, 65535]
+    p.limits.max_compute_work_group_invocations = 1024
+    p.limits.max_compute_work_group_size = [tg.x, tg.y, tg.z]
+    p.limits.sub_pixel_precision_bits = 8
+    p.limits.sub_texel_precision_bits = 8
+    p.limits.mipmap_precision_bits = 8
+    p.limits.max_draw_indexed_index_value = std.u32.MAX
+    p.limits.max_draw_indirect_count = 65535
+    p.limits.max_sampler_lod_bias = 15.0f32
+    p.limits.max_sampler_anisotropy = 16.0f32
+    p.limits.max_viewports = 16
+    p.limits.max_viewport_dimensions = [16384, 16384]
+    p.limits.viewport_bounds_range = [-32768.0f32, 32767.0f32]
+    p.limits.viewport_sub_pixel_bits = 8
+    p.limits.min_memory_map_alignment = BUFFER_ALIGNMENT
+    p.limits.min_texel_buffer_offset_alignment = min_tbuf_align
+    p.limits.min_uniform_buffer_offset_alignment = BUFFER_ALIGNMENT
+    p.limits.min_storage_buffer_offset_alignment = BUFFER_ALIGNMENT
+    p.limits.min_texel_offset = -8
+    p.limits.max_texel_offset = 7
+    p.limits.min_texel_gather_offset = -8
+    p.limits.max_texel_gather_offset = 7
+    p.limits.min_interpolation_offset = -0.5f32
+    p.limits.max_interpolation_offset = 0.4375f32
+    p.limits.sub_pixel_interpolation_offset_bits = 4
+    p.limits.max_framebuffer_width = 16384
+    p.limits.max_framebuffer_height = 16384
+    p.limits.max_framebuffer_layers = 2048
+    p.limits.framebuffer_color_sample_counts = sample_mask
+    p.limits.framebuffer_depth_sample_counts = sample_mask
+    p.limits.framebuffer_stencil_sample_counts = sample_mask
+    p.limits.framebuffer_no_attachments_sample_counts = sample_mask
+    p.limits.max_color_attachments = 8
+    p.limits.sampled_image_color_sample_counts = sample_mask
+    p.limits.sampled_image_integer_sample_counts = sample_mask
+    p.limits.sampled_image_depth_sample_counts = sample_mask
+    p.limits.sampled_image_stencil_sample_counts = sample_mask
+    p.limits.storage_image_sample_counts = vulkan_types.VK_SAMPLE_COUNT_1_BIT
+    p.limits.max_sample_mask_words = 1
+    let ts_freq = mtl.dev.timestamp_frequency()
+    if ts_freq > 0 {
+        p.limits.timestamp_compute_and_graphics = vulkan_types.VK_TRUE
+        p.limits.timestamp_period = (1_000_000_000.0 / ts_freq.to_f64()).to_f32()
+    } else {
+        p.limits.timestamp_compute_and_graphics = vulkan_types.VK_FALSE
+        p.limits.timestamp_period = 1.0f32
+    }
+    p.limits.max_clip_distances = 8
+    p.limits.discrete_queue_priorities = 2
+    p.limits.point_size_range = [1.0f32, 511.0f32]
+    p.limits.line_width_range = [1.0f32, 1.0f32]
+    p.limits.point_size_granularity = 1.0f32
+    p.limits.line_width_granularity = 1.0f32
+    p.limits.standard_sample_locations = vulkan_types.VK_TRUE
+    p.limits.optimal_buffer_copy_offset_alignment = 16
+    p.limits.optimal_buffer_copy_row_pitch_alignment = 16
+    p.limits.non_coherent_atom_size = 64
+    p
+}
+
+/// Compute honestly supported `VkPhysicalDeviceFeatures` for `mtl`.
+/// Deferred features (`geometryShader`, `tessellationShader`, `depthBounds`,
+/// queries, sparse residency/binding) remain `VK_FALSE`.
+pub fn build_physical_device_features(
+    mtl: metal_core.device.Device,
+) -> vulkan_types.VkPhysicalDeviceFeatures needs { port_metal4.Metal4Ffi } {
+    let f = vulkan_types.VkPhysicalDeviceFeatures {}
+    let t = vulkan_types.VK_TRUE
+    f.fields[0] = t  // robustBufferAccess
+    f.fields[1] = t  // fullDrawIndexUint32
+    f.fields[2] = t  // imageCubeArray
+    f.fields[3] = t  // independentBlend
+    // 4 = geometryShader (false), 5 = tessellationShader (false)
+    f.fields[11] = t // depthClamp
+    f.fields[12] = t // depthBiasClamp
+    f.fields[13] = t // fillModeNonSolid
+    // 14 = depthBounds (false: Apple AGX G15 traps on setDepthTestMinBound:maxBound:)
+    // 15 = wideLines (false)
+    f.fields[16] = t // largePoints
+    // 17 = alphaToOne (false)
+    f.fields[18] = t // multiViewport
+    f.fields[19] = t // samplerAnisotropy
+    f.fields[20] = t // textureCompressionETC2
+    f.fields[21] = t // textureCompressionASTC_LDR
+    if mtl.dev.supports_bc_compression() {
+        f.fields[22] = t // textureCompressionBC
+    }
+    // 23 = occlusionQueryPrecise (false — deferred)
+    // 24 = pipelineStatisticsQuery (false — deferred)
+    f.fields[25] = t // vertexPipelineStoresAndAtomics
+    f.fields[26] = t // fragmentStoresAndAtomics
+    f.fields[29] = t // shaderStorageImageExtendedFormats
+    f.fields[31] = t // shaderStorageImageReadWithoutFormat
+    f.fields[32] = t // shaderStorageImageWriteWithoutFormat
+    f.fields[33] = t // shaderUniformBufferArrayDynamicIndexing
+    f.fields[34] = t // shaderSampledImageArrayDynamicIndexing
+    f.fields[35] = t // shaderStorageBufferArrayDynamicIndexing
+    f.fields[36] = t // shaderStorageImageArrayDynamicIndexing
+    f.fields[37] = t // shaderClipDistance
+    f.fields[40] = t // shaderInt64
+    f.fields[41] = t // shaderInt16
+    // 42 = shaderResourceResidency, 44..=46, 52 = sparse* (false — deferred)
+    f
+}
+
+/// Build `FormatDeviceCaps` from `(mtl, config)` for `vulkan_types.vk_format_properties`.
+pub fn format_device_caps(
+    mtl: metal_core.device.Device,
+    config: DeviceConfig,
+) -> vulkan_types.FormatDeviceCaps needs { port_metal4.Metal4Ffi } {
+    vulkan_types.FormatDeviceCaps {
+        bc_textures: mtl.dev.supports_bc_compression()
+        float32_blend: mtl.float32_blend && mtl.dev.supports_float32_filtering()
+        rgb_texel_buffers: config.enable_rgb32_texel_buffers && mtl.apple10
+        depth24_stencil8: !config.is_ios
+    }
+}
+
+/// Query `VkFormatProperties` for `format` (YCbCr formats report zero until implemented).
+pub fn build_format_properties(
+    mtl: metal_core.device.Device,
+    config: DeviceConfig,
+    format: u32,
+) -> vulkan_types.VkFormatProperties needs { port_metal4.Metal4Ffi } {
+    if vulkan_types.vk_ycbcr_format_info(format).is_some() {
+        return vulkan_types.VkFormatProperties {}
+    }
+    vulkan_types.vk_format_properties(format_device_caps(mtl, config), format)
+}
+
+/// Query `VkPhysicalDeviceProperties` for `pd`.
+pub fn vk_get_physical_device_properties(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+) -> vulkan_types.VkPhysicalDeviceProperties needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let p = inst.physical_devices.get_checked_view(pd.raw)?
+    build_physical_device_properties(p.mtl)
+}
+
+/// Query supported `VkPhysicalDeviceFeatures` for `pd`.
+pub fn vk_get_physical_device_features(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+) -> vulkan_types.VkPhysicalDeviceFeatures needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let p = inst.physical_devices.get_checked_view(pd.raw)?
+    build_physical_device_features(p.mtl)
+}
+
+/// Query `VkPhysicalDeviceMemoryProperties` for `pd`.
+pub fn vk_get_physical_device_memory_properties(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+) -> vulkan_types.VkPhysicalDeviceMemoryProperties fails { vulkan_types.VkError } {
+    let p = inst.physical_devices.get_checked_view(pd.raw)?
+    build_memory_properties(p.mtl, p.config)
+}
+
+/// Query `VkFormatProperties` for `pd` and `format`.
+pub fn vk_get_physical_device_format_properties(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+    format: u32,
+) -> vulkan_types.VkFormatProperties needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let p = inst.physical_devices.get_checked_view(pd.raw)?
+    build_format_properties(p.mtl, p.config, format)
+}
+
+/// Query `VkQueueFamilyProperties` for `pd`.
+pub fn vk_get_physical_device_queue_family_properties(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+) -> Vec<vulkan_types.VkQueueFamilyProperties> needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let p = inst.physical_devices.get_checked_view(pd.raw)?
+    let ts_bits: u32 = if p.mtl.dev.timestamp_frequency() > 0 { 64 } else { 0 }
+    [
+        vulkan_types.VkQueueFamilyProperties {
+            queue_flags: vulkan_types.VK_QUEUE_GRAPHICS_BIT
+                | vulkan_types.VK_QUEUE_COMPUTE_BIT
+                | vulkan_types.VK_QUEUE_TRANSFER_BIT
+            queue_count: MAX_QUEUE_COUNT
+            timestamp_valid_bits: ts_bits
+            min_image_transfer_granularity: vulkan_types.VkExtent3D { width: 1, height: 1, depth: 1 }
+        }
+    ]
+}
+
+/// Enumerate supported device extensions for `pd`.
+pub fn vk_enumerate_device_extension_properties(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+) -> Vec<ExtensionInfo> needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let p = inst.physical_devices.get_checked_view(pd.raw)?
+    supported_device_extensions(p.mtl, p.config)
+}
+
+// ---------------------------------------------------------------------------
+// Logical device creation, accessors, wait_idle, and destruction
+// ---------------------------------------------------------------------------
+
+priv fn validate_features(
+    requested: vulkan_types.VkPhysicalDeviceFeatures,
+    supported: vulkan_types.VkPhysicalDeviceFeatures,
+) -> vulkan_types.VkPhysicalDeviceFeatures fails { vulkan_types.VkError } {
+    let enabled = vulkan_types.VkPhysicalDeviceFeatures {}
+    for i in 0u64..55 {
+        if requested.fields[i] != vulkan_types.VK_FALSE {
+            if supported.fields[i] == vulkan_types.VK_FALSE {
+                fail err_feature_not_present()
+            }
+            enabled.fields[i] = vulkan_types.VK_TRUE
+        }
+    }
+    enabled
+}
+
+priv fn parse_requested_queue_count(specs: [DeviceQueueCreateSpec]) -> u32 fails { vulkan_types.VkError } {
+    if specs.is_empty() {
+        return 1
+    }
+    if specs.len() > 1 {
+        // Only queue family 0 exists, and Vulkan forbids duplicate queueFamilyIndex entries.
+        fail .InvalidArgument
+    }
+    let s = specs[0]
+    if s.queue_family_index != 0 || s.flags != 0 || s.queue_count == 0 || s.queue_count > MAX_QUEUE_COUNT {
+        fail .InvalidArgument
+    }
+    s.queue_count
+}
+
+priv fn create_device_from_metal(
+    dev_index: u32,
+    move mtl: metal_core.device.Device,
+    owns_mtl: bool,
+    config: DeviceConfig,
+    opts: DeviceCreateOptions,
+) -> VulkanDevice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let queue_count = match (try parse_requested_queue_count(opts.queues)) {
+        .Ok(n) => n
+        .Err(e) => {
+            if owns_mtl { metal_core.device.Device.close(move mtl) }
+            fail e
+        }
+    }
+    if opts.flags != 0 {
+        if owns_mtl { metal_core.device.Device.close(move mtl) }
+        fail .InvalidArgument
+    }
+    let avail_exts = supported_device_extensions(mtl, config)
+    let enabled_extensions = match (try validate_extensions(opts.enabled_extensions, avail_exts)) {
+        .Ok(v) => v
+        .Err(e) => {
+            if owns_mtl { metal_core.device.Device.close(move mtl) }
+            fail e
+        }
+    }
+    let supported_feats = build_physical_device_features(mtl)
+    let enabled_features = match opts.enabled_features {
+        .Some(req) => match (try validate_features(req, supported_feats)) {
+            .Ok(f) => f
+            .Err(e) => {
+                if owns_mtl { metal_core.device.Device.close(move mtl) }
+                fail e
+            }
+        }
+        .None => supported_feats
+    }
+    let .Some(dev_raw) = vulkan_types.pack_handle(vulkan_types.HANDLE_TAG_DEVICE, 1, dev_index) else {
+        if owns_mtl { metal_core.device.Device.close(move mtl) }
+        fail err_init_failed()
+    }
+    let queues: vulkan_types.HandleTable<QueueObj> =
+        vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_QUEUE)
+    let queue_handles: Vec<vulkan_types.VkQueue> = Vec.with_capacity(queue_count.to_u64())
+    for qi in 0u32..queue_count {
+        let q_res = try new_queue_obj(mtl, 0, qi)
+        match q_res {
+            .Ok(qobj) => {
+                match (try queues.insert(move qobj)) {
+                    .Ok(qh) => queue_handles.push(vulkan_types.VkQueue { raw: qh })
+                    .Err(e) => {
+                        drain_queues_table(mut queues)
+                        if owns_mtl { metal_core.device.Device.close(move mtl) }
+                        fail e
+                    }
+                }
+            }
+            .Err(e) => {
+                drain_queues_table(mut queues)
+                if owns_mtl { metal_core.device.Device.close(move mtl) }
+                fail e
+            }
+        }
+    }
+    let view_pool: Option<TextureViewPoolAllocator> =
+        if config.enable_texture_view_pool && mtl.dev.supports_tex_view_pool() {
+            .Some(TextureViewPoolAllocator.new())
+        } else {
+            .None
+        }
+    let profile = mtl.profile
+    VulkanDevice {
+        handle: vulkan_types.VkDevice { raw: dev_raw }
+        mtl: move mtl
+        profile: profile
+        config: config
+        enabled_extensions: move enabled_extensions
+        enabled_features: enabled_features
+        queue_handles: move queue_handles
+        queues: move queues
+        memories: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_MEMORY)
+        buffers: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_BUFFER)
+        images: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_IMAGE)
+        image_views: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_IMAGE_VIEW)
+        buffer_views: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_BUFFER_VIEW)
+        samplers: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SAMPLER)
+        set_layouts: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SET_LAYOUT)
+        pipeline_layouts: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_PIPELINE_LAYOUT)
+        descriptor_pools: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_DESCRIPTOR_POOL)
+        descriptor_sets: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_DESCRIPTOR_SET)
+        fences: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_FENCE)
+        semaphores: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SEMAPHORE)
+        events: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_EVENT)
+        swapchains: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SWAPCHAIN)
+        view_pool: move view_pool
+        owns_metal_device: owns_mtl
+    }
+}
+
+/// Create a logical `VulkanDevice` from physical device `pd` in `inst`.
+pub fn vk_create_device(
+    mut inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+    opts: DeviceCreateOptions,
+) -> VulkanDevice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let base_config = {
+        let p = inst.physical_devices.get_checked_view(pd.raw)?
+        p.config
+    }
+    let config = opts.config_override ?? base_config
+    let dev_idx = inst.next_device_id
+    if dev_idx.to_u64() > vulkan_types.HANDLE_INDEX_MASK {
+        fail .TableFull
+    }
+    let (mtl, owns_mtl) = open_metal_device(config.use_singleton_metal_device)?
+    inst.next_device_id = dev_idx + 1
+    create_device_from_metal(dev_idx, move mtl, owns_mtl, config, opts)?
+}
+
+/// Open a standalone isolated `VulkanDevice` on the default Metal 4 GPU with one queue.
+pub fn VulkanDevice.open_default() -> VulkanDevice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (mtl, owns_mtl) = open_metal_device(false)?
+    let config = DeviceConfig.default_for(mtl)
+    create_device_from_metal(0, move mtl, owns_mtl, config, DeviceCreateOptions {})?
+}
+
+/// Retrieve queue `(queue_family_index, queue_index)` from `dev`.
+pub fn vk_get_device_queue(
+    dev: VulkanDevice,
+    queue_family_index: u32,
+    queue_index: u32,
+) -> vulkan_types.VkQueue fails { vulkan_types.VkError } {
+    if queue_family_index != 0 || queue_index.to_u64() >= dev.queue_handles.len() {
+        fail .InvalidArgument
+    }
+    dev.queue_handles[queue_index.to_u64()]
+}
+
+pub fn VulkanDevice.get_queue(
+    dev: VulkanDevice,
+    queue_family_index: u32,
+    queue_index: u32,
+) -> vulkan_types.VkQueue fails { vulkan_types.VkError } {
+    vk_get_device_queue(dev, queue_family_index, queue_index)?
+}
+
+pub fn VulkanDevice.memory_properties(dev: VulkanDevice) -> vulkan_types.VkPhysicalDeviceMemoryProperties {
+    build_memory_properties(dev.mtl, dev.config)
+}
+
+pub fn VulkanDevice.properties(dev: VulkanDevice) -> vulkan_types.VkPhysicalDeviceProperties needs { port_metal4.Metal4Ffi } {
+    build_physical_device_properties(dev.mtl)
+}
+
+pub fn VulkanDevice.features(dev: VulkanDevice) -> vulkan_types.VkPhysicalDeviceFeatures needs { port_metal4.Metal4Ffi } {
+    build_physical_device_features(dev.mtl)
+}
+
+pub fn VulkanDevice.format_properties(
+    dev: VulkanDevice,
+    format: u32,
+) -> vulkan_types.VkFormatProperties needs { port_metal4.Metal4Ffi } {
+    build_format_properties(dev.mtl, dev.config, format)
+}
+
+/// Forward residency staging additions to `metal_core.device.Device`.
+pub fn VulkanDevice.add_resident(
+    dev: VulkanDevice,
+    alloc: port_metal4.MtlHandle,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    dev.mtl.add_resident(alloc)
+}
+
+/// Forward residency staging removals to `metal_core.device.Device`.
+pub fn VulkanDevice.remove_resident(
+    dev: VulkanDevice,
+    alloc: port_metal4.MtlHandle,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    dev.mtl.remove_resident(alloc)
+}
+
+/// Commit all staged residency additions and removals on `dev`.
+pub fn VulkanDevice.commit_residency(
+    dev: VulkanDevice,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    dev.mtl.commit_residency()
+}
+
+/// Return a snapshot of `dev`'s staged residency counters.
+pub fn VulkanDevice.residency_snapshot(dev: VulkanDevice) -> metal_core.device.ResidencySnapshot {
+    dev.mtl.residency_snapshot()
+}
+
+/// Return counts of all currently live handle-table entries on `dev`.
+pub fn VulkanDevice.live_object_counts(dev: VulkanDevice) -> LiveObjectCounts {
+    LiveObjectCounts {
+        queues: dev.queues.len()
+        memories: dev.memories.len()
+        buffers: dev.buffers.len()
+        images: dev.images.len()
+        image_views: dev.image_views.len()
+        buffer_views: dev.buffer_views.len()
+        samplers: dev.samplers.len()
+        set_layouts: dev.set_layouts.len()
+        pipeline_layouts: dev.pipeline_layouts.len()
+        descriptor_pools: dev.descriptor_pools.len()
+        descriptor_sets: dev.descriptor_sets.len()
+        fences: dev.fences.len()
+        semaphores: dev.semaphores.len()
+        events: dev.events.len()
+        swapchains: dev.swapchains.len()
+    }
+}
+
+/// Wait until all submitted GPU work across every queue on `dev` finishes.
+pub fn vk_device_wait_idle(
+    mut dev: VulkanDevice,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let qhs = dev.queues.handles()
+    for i in 0u64..qhs.len() {
+        vk_queue_wait_idle(mut dev, vulkan_types.VkQueue { raw: qhs[i] })?
+    }
+}
+
+pub fn VulkanDevice.wait_idle(
+    mut dev: VulkanDevice,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    vk_device_wait_idle(mut dev)?
+}
+
+/// Wait idle, release every remaining object in dependency-safe order, flush
+/// staged residency removals, and close the owned `metal_core.device.Device`.
+pub fn VulkanDevice.destroy(
+    move dev: VulkanDevice,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let qhs = dev.queues.handles()
+    for i in 0u64..qhs.len() {
+        drain_queue_for_destroy(mut dev, vulkan_types.VkQueue { raw: qhs[i] })
+    }
+
+    let scs = dev.swapchains.handles()
+    for i in 0u64..scs.len() {
+        if dev.swapchains.remove(scs[i]) is .Some(sc) {
+            release_swapchain_obj(mut dev.images, dev.mtl, move sc)
+        }
+    }
+    let dss = dev.descriptor_sets.handles()
+    for i in 0u64..dss.len() {
+        if dev.descriptor_sets.remove(dss[i]) is .Some(ds) {
+            release_descriptor_set_obj(dev.mtl, move ds)
+        }
+    }
+    dev.descriptor_pools.clear()
+    dev.pipeline_layouts.clear()
+    let dsls = dev.set_layouts.handles()
+    for i in 0u64..dsls.len() {
+        if dev.set_layouts.remove(dsls[i]) is .Some(dsl) {
+            release_descriptor_set_layout_obj(move dsl)
+        }
+    }
+    let bvs = dev.buffer_views.handles()
+    for i in 0u64..bvs.len() {
+        if dev.buffer_views.remove(bvs[i]) is .Some(bv) {
+            release_buffer_view_obj(mut dev.view_pool, move bv)
+        }
+    }
+    let ivs = dev.image_views.handles()
+    for i in 0u64..ivs.len() {
+        if dev.image_views.remove(ivs[i]) is .Some(iv) {
+            release_image_view_obj(mut dev.view_pool, move iv)
+        }
+    }
+    let smps = dev.samplers.handles()
+    for i in 0u64..smps.len() {
+        if dev.samplers.remove(smps[i]) is .Some(smp) {
+            release_sampler_obj(move smp)
+        }
+    }
+    let imgs = dev.images.handles()
+    for i in 0u64..imgs.len() {
+        if dev.images.remove(imgs[i]) is .Some(img) {
+            release_image_obj(dev.mtl, move img)
+        }
+    }
+    let bufs = dev.buffers.handles()
+    for i in 0u64..bufs.len() {
+        if dev.buffers.remove(bufs[i]) is .Some(buf) {
+            release_buffer_obj(dev.mtl, move buf)
+        }
+    }
+    let mems = dev.memories.handles()
+    for i in 0u64..mems.len() {
+        if dev.memories.remove(mems[i]) is .Some(mem) {
+            release_memory_obj(dev.mtl, move mem)
+        }
+    }
+    let fences = dev.fences.handles()
+    for i in 0u64..fences.len() {
+        if dev.fences.remove(fences[i]) is .Some(f) {
+            release_fence_obj(move f)
+        }
+    }
+    let sems = dev.semaphores.handles()
+    for i in 0u64..sems.len() {
+        if dev.semaphores.remove(sems[i]) is .Some(s) {
+            release_semaphore_obj(move s)
+        }
+    }
+    dev.events.clear()
+    drain_queues_table(mut dev.queues)
+    if dev.view_pool is .Some(vp) {
+        vp.destroy()
+    }
+    dev.mtl.commit_residency()
+    if dev.owns_metal_device {
+        metal_core.device.Device.close(move dev.mtl)
+    }
+}
+
+/// Destroy `dev` (Vulkan-named alias for `VulkanDevice.destroy`).
+pub fn vk_destroy_device(
+    move dev: VulkanDevice,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    dev.destroy()
+}

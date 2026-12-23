@@ -1,0 +1,160 @@
+/// `VkBufferView` uniform and storage texel buffers backed by Metal texture
+/// buffers via `port_metal4.Buffer.new_texture` and `MTLTextureViewPool`.
+namespace vulkan_resources
+
+/// Owned `VkBufferView` record (non-`Copy`, > 64 bytes).
+pub struct BufferViewObj {
+    pub buffer: vulkan_types.VkBuffer
+    pub format: u32
+    pub mtl_format: u32
+    pub bytes_per_texel: u32
+    pub offset: u64
+    pub range: u64
+    pub texel_count: u64
+    pub storage: bool
+    pub texture: port_metal4.Texture
+    pub gpu_resource_id: u64
+    pub pool_slot: Option<ViewPoolSlot>
+}
+
+priv fn release_buffer_view_obj(
+    mut view_pool: Option<TextureViewPoolAllocator>,
+    move bv: BufferViewObj,
+) needs { port_metal4.Metal4Ffi } {
+    if bv.pool_slot is .Some(slot) {
+        free_view_pool_slot_opt(mut view_pool, slot)
+    }
+    port_metal4.release(bv.texture.handle())
+}
+
+/// Create a `VkBufferView` texel buffer view over a bound `VkBuffer`.
+pub fn vk_create_buffer_view(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkBufferViewCreateInfo,
+) -> vulkan_types.VkBufferView needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if info.flags != 0 {
+        fail .InvalidArgument
+    }
+    let rgb_ok = dev.config.enable_rgb32_texel_buffers && dev.mtl.apple10
+    let .Some(tf) = vulkan_types.vk_texel_format(info.format, rgb_ok) else {
+        fail err_format_not_supported()
+    }
+    let (mtl_buf, buf_size, buf_usage, buf_mtl_offset) = {
+        let b = dev.buffers.get_checked_view(info.buffer)?
+        let .Some(mb) = b.mtl else { fail .InvalidArgument }
+        (mb, b.size, b.usage, b.mtl_offset)
+    }
+    let want_uniform = (buf_usage & vulkan_types.VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) != 0
+    let want_storage = (buf_usage & vulkan_types.VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) != 0
+    if !want_uniform && !want_storage {
+        fail .InvalidArgument
+    }
+    if want_storage && !tf.storage && !want_uniform {
+        fail err_format_not_supported()
+    }
+    if info.offset >= buf_size {
+        fail .InvalidArgument
+    }
+    let visible = buf_size - info.offset
+    let bpt = tf.bytes.to_u64()
+    if bpt == 0 {
+        fail err_format_not_supported()
+    }
+    let range = if info.range == vulkan_types.VK_WHOLE_SIZE {
+        visible
+    } else {
+        if info.range == 0 || info.range > visible || (info.range % bpt) != 0 {
+            fail .InvalidArgument
+        }
+        info.range
+    }
+    let texels = range / bpt
+    if texels == 0 || texels > std.u32.MAX.to_u64() {
+        fail .InvalidArgument
+    }
+    let align = std.num.max(dev.mtl.dev.min_tex_buf_align(tf.mtl_format), 1u64)
+    let total_offset = checked_add_u64(buf_mtl_offset, info.offset)?
+    if (info.offset % align) != 0 || (total_offset % align) != 0 {
+        fail .InvalidAlignment
+    }
+    let raw_bytes = checked_mul_u64(texels, bpt)?
+    let row = align_up_u64(raw_bytes, align)?
+    let storage_enabled = tf.storage && want_storage
+    let mtl_usage = if storage_enabled {
+        port_metal4.TEXTURE_USAGE_SHADER_READ | port_metal4.TEXTURE_USAGE_SHADER_WRITE
+    } else {
+        port_metal4.TEXTURE_USAGE_SHADER_READ
+    }
+    let storage_mode = port_metal4.resource_storage_mode(mtl_buf.handle())
+    let desc = port_metal4.TextureDesc {
+        texture_type: port_metal4.TEXTURE_TYPE_TEXTURE_BUFFER
+        pixel_format: tf.mtl_format
+        width: texels.to_u32()
+        height: 1
+        depth: 1
+        mipmap_level_count: 1
+        sample_count: 1
+        array_length: 1
+        storage_mode: storage_mode
+        usage: mtl_usage
+        hazard_tracking_mode: port_metal4.HAZARD_TRACKING_UNTRACKED
+        swizzle_rgba_packed: port_metal4.SWIZZLE_IDENTITY
+        has_swizzle: 0
+    }
+    let tex = try { mtl_buf.new_texture(desc, total_offset, row, "vk-buffer-view")? } catch {
+        _ => fail err_out_of_device_memory()
+    }
+
+    let pool_slot: Option<ViewPoolSlot> = .None
+    let rid: u64 = 0
+    if alloc_view_pool_slot_opt(mut dev.view_pool, dev.mtl.dev) is .Some(pair) {
+        let (slot, pool) = pair
+        match (try pool.set_buffer(mtl_buf, desc, total_offset, row, slot.index)) {
+            .Ok(id) => {
+                pool_slot = .Some(slot)
+                rid = id
+            }
+            .Err(_) => free_view_pool_slot_opt(mut dev.view_pool, slot)
+        }
+    }
+    if rid == 0 {
+        rid = tex.gpu_resource_id()
+    }
+
+    let obj = BufferViewObj {
+        buffer: vulkan_types.VkBuffer { raw: info.buffer }
+        format: info.format
+        mtl_format: tf.mtl_format
+        bytes_per_texel: tf.bytes
+        offset: info.offset
+        range: range
+        texel_count: texels
+        storage: storage_enabled
+        texture: tex
+        gpu_resource_id: rid
+        pool_slot: pool_slot
+    }
+    let raw = match (try dev.buffer_views.insert(move obj)) {
+        .Ok(h) => h
+        .Err(e) => {
+            if pool_slot is .Some(slot) {
+                free_view_pool_slot_opt(mut dev.view_pool, slot)
+            }
+            port_metal4.release(tex.handle())
+            fail e
+        }
+    }
+    vulkan_types.VkBufferView { raw }
+}
+
+/// Destroy `view` (`VK_NULL_HANDLE` is a valid no-op).
+pub fn vk_destroy_buffer_view(
+    mut dev: VulkanDevice,
+    view: vulkan_types.VkBufferView,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if view.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let bv = dev.buffer_views.remove_checked(view.raw)?
+    release_buffer_view_obj(mut dev.view_pool, move bv)
+}

@@ -1,0 +1,650 @@
+/// Vulkan 1.0-1.3 synchronization primitives (`VkFence`, binary and timeline
+/// `VkSemaphore`, and `VkEvent`) backed by `metal_core.sync.SharedEvent` and
+/// pure-C atomic listener notifications (`port_metal4.Semaphore`).
+namespace vulkan_resources
+
+/// Retained external GPU event dependency (used for deferred acquire signaling
+/// without spawning threads or re-entering Blood from GCD callbacks).
+@derive(Eq)
+pub struct EventDep {
+    pub event: metal_core.sync.SharedEvent
+    pub target: u64
+}
+
+priv fn release_event_dep(move dep: EventDep) needs { port_metal4.Metal4Ffi } {
+    metal_core.sync.SharedEvent.close(move dep.event)
+}
+
+/// Owned `VkFence` record (non-`Copy`, > 64 bytes).
+pub struct FenceObj {
+    pub mtl: metal_core.sync.SharedEvent
+    pub target: u64
+    pub submitted: bool
+    pub pending_dep: Option<EventDep>
+}
+
+priv fn release_fence_obj(move f: FenceObj) needs { port_metal4.Metal4Ffi } {
+    if f.pending_dep is .Some(dep) {
+        release_event_dep(move dep)
+    }
+    metal_core.sync.SharedEvent.close(move f.mtl)
+}
+
+/// Create a `VkFence` (initially signaled when `VK_FENCE_CREATE_SIGNALED_BIT` is set).
+pub fn vk_create_fence(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkFenceCreateInfo,
+) -> vulkan_types.VkFence needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if (info.flags & (std.u32.MAX ^ vulkan_types.VK_FENCE_CREATE_SIGNALED_BIT)) != 0 {
+        fail .InvalidArgument
+    }
+    let signaled = (info.flags & vulkan_types.VK_FENCE_CREATE_SIGNALED_BIT) != 0
+    let ev = try {
+        metal_core.sync.SharedEvent.new_on(dev.mtl.dev, 0, port_metal4.AtomicSlot.null())?
+    } catch {
+        e => fail err_from_core(e)
+    }
+    let obj = FenceObj {
+        mtl: ev
+        target: 0
+        submitted: signaled
+        pending_dep: .None
+    }
+    let raw = match (try dev.fences.insert(move obj)) {
+        .Ok(h) => h
+        .Err(e) => {
+            metal_core.sync.SharedEvent.close(move ev)
+            fail e
+        }
+    }
+    vulkan_types.VkFence { raw }
+}
+
+/// Destroy `fence` (`VK_NULL_HANDLE` is a valid no-op).
+pub fn vk_destroy_fence(
+    mut dev: VulkanDevice,
+    fence: vulkan_types.VkFence,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if fence.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let f = dev.fences.remove_checked(fence.raw)?
+    release_fence_obj(move f)
+}
+
+/// Reset all `fences` to unsignaled. Validates every handle before mutating any fence.
+pub fn vk_reset_fences(
+    mut dev: VulkanDevice,
+    fences: [vulkan_types.VkFence],
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    for i in 0u64..fences.len() {
+        let _ = dev.fences.validate(fences[i].raw)?
+    }
+    for i in 0u64..fences.len() {
+        let dep_opt: Option<EventDep> = dev.fences.with_mut(fences[i].raw) { mut f =>
+            f.submitted = false
+            std.mem.replace(mut f.pending_dep, .None)
+        } ?? .None
+        if dep_opt is .Some(dep) {
+            release_event_dep(move dep)
+        }
+    }
+}
+
+/// Signal `fence` immediately on the CPU (used by swapchain acquire when an image is ready).
+priv fn fence_signal_cpu(
+    mut dev: VulkanDevice,
+    fence: vulkan_types.VkFence,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (ev, next_target) = {
+        let f = dev.fences.get_checked_view(fence.raw)?
+        let nt = checked_add_u64(f.target, 1)?
+        (f.mtl, nt)
+    }
+    let old_dep: Option<EventDep> = dev.fences.with_mut(fence.raw) { mut f =>
+        f.target = next_target
+        f.submitted = true
+        std.mem.replace(mut f.pending_dep, .None)
+    } ?? .None
+    if old_dep is .Some(dep) {
+        release_event_dep(move dep)
+    }
+    ev.signal_cpu(next_target)
+}
+
+/// Arm `fence` to become signaled once `dep_event` reaches `dep_target` (or immediately if reached).
+priv fn fence_signal_after(
+    mut dev: VulkanDevice,
+    fence: vulkan_types.VkFence,
+    dep_event: metal_core.sync.SharedEvent,
+    dep_target: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if dep_event.completed() >= dep_target {
+        fence_signal_cpu(mut dev, fence)?
+        return
+    }
+    let next_target = {
+        let f = dev.fences.get_checked_view(fence.raw)?
+        checked_add_u64(f.target, 1)?
+    }
+    let retained = dep_event.share()
+    let old_dep: Option<EventDep> = dev.fences.with_mut(fence.raw) { mut f =>
+        f.target = next_target
+        f.submitted = true
+        std.mem.replace(mut f.pending_dep, .Some(EventDep { event: retained, target: dep_target }))
+    } ?? .None
+    if old_dep is .Some(dep) {
+        release_event_dep(move dep)
+    }
+}
+
+/// Enqueue a GPU signal on `queue` for `fence`.
+priv fn fence_enqueue_signal(
+    mut dev: VulkanDevice,
+    fence: vulkan_types.VkFence,
+    queue: port_metal4.CommandQueue,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let (ev, next_target) = {
+        let f = dev.fences.get_checked_view(fence.raw)?
+        let nt = checked_add_u64(f.target, 1)?
+        (f.mtl, nt)
+    }
+    let old_dep: Option<EventDep> = dev.fences.with_mut(fence.raw) { mut f =>
+        f.target = next_target
+        f.submitted = true
+        std.mem.replace(mut f.pending_dep, .None)
+    } ?? .None
+    if old_dep is .Some(dep) {
+        release_event_dep(move dep)
+    }
+    ev.signal_gpu(queue, next_target)
+}
+
+/// Resolve any completed deferred acquire dependency and return `true` if `fence` is signaled.
+priv fn fence_poll_and_resolve(
+    mut dev: VulkanDevice,
+    fence: vulkan_types.VkFence,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (submitted, ev, target, has_dep, dep_ev, dep_target) = {
+        let f = dev.fences.get_checked_view(fence.raw)?
+        match f.pending_dep {
+            .Some(d) => (f.submitted, f.mtl, f.target, true, d.event, d.target)
+            .None => (f.submitted, f.mtl, f.target, false, f.mtl, 0u64)
+        }
+    }
+    if !submitted {
+        return false
+    }
+    if has_dep {
+        if dep_ev.completed() < dep_target {
+            return false
+        }
+        let old_dep: Option<EventDep> = dev.fences.with_mut(fence.raw) { mut f =>
+            std.mem.replace(mut f.pending_dep, .None)
+        } ?? .None
+        if old_dep is .Some(dep) {
+            release_event_dep(move dep)
+        }
+        ev.signal_cpu(target)
+        return true
+    }
+    ev.completed() >= target
+}
+
+/// Return `VK_SUCCESS` if `fence` is signaled, or `VK_NOT_READY` otherwise.
+pub fn vk_get_fence_status(
+    mut dev: VulkanDevice,
+    fence: vulkan_types.VkFence,
+) -> vulkan_types.VkResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if fence_poll_and_resolve(mut dev, fence)? {
+        vk_result(vulkan_types.VK_SUCCESS)
+    } else {
+        vk_result(vulkan_types.VK_NOT_READY)
+    }
+}
+
+priv struct WaitItem {
+    event: metal_core.sync.SharedEvent
+    target: u64
+    armed: bool
+}
+
+priv fn wait_on_items(
+    items: [WaitItem],
+    wait_all: bool,
+    timeout_ns: u64,
+) -> vulkan_types.VkResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if items.is_empty() {
+        return vk_result(vulkan_types.VK_SUCCESS)
+    }
+    let has_unarmed = false
+    if wait_all {
+        let all_done = true
+        for i in 0u64..items.len() {
+            if !items[i].armed {
+                all_done = false
+                has_unarmed = true
+            } else if items[i].event.completed() < items[i].target {
+                all_done = false
+            }
+        }
+        if all_done {
+            return vk_result(vulkan_types.VK_SUCCESS)
+        }
+    } else {
+        for i in 0u64..items.len() {
+            if !items[i].armed {
+                has_unarmed = true
+            } else if items[i].event.completed() >= items[i].target {
+                return vk_result(vulkan_types.VK_SUCCESS)
+            }
+        }
+    }
+    if timeout_ns == 0 {
+        return vk_result(vulkan_types.VK_TIMEOUT)
+    }
+    let infinite = timeout_ns == std.u64.MAX
+    let start = std.sync.wait_clock_ns()
+    let deadline = if infinite { std.u64.MAX } else { std.u64.saturating_add(start, timeout_ns) }
+    let wake_sem = try { port_metal4.Semaphore.create(0)? } catch {
+        e => fail err_from_metal(e)
+    }
+    defer wake_sem.release()
+    for i in 0u64..items.len() {
+        if items[i].armed && items[i].event.completed() < items[i].target {
+            try { items[i].event.notify_atomic(items[i].target, wake_sem)? } catch {
+                e => fail err_from_core(e)
+            }
+        }
+    }
+    loop {
+        if wait_all {
+            let done = for i in 0u64..items.len() {
+                if !items[i].armed || items[i].event.completed() < items[i].target {
+                    break false
+                }
+            } else {
+                true
+            }
+            if done {
+                return vk_result(vulkan_types.VK_SUCCESS)
+            }
+        } else {
+            for i in 0u64..items.len() {
+                if items[i].armed && items[i].event.completed() >= items[i].target {
+                    return vk_result(vulkan_types.VK_SUCCESS)
+                }
+            }
+        }
+        let now = std.sync.wait_clock_ns()
+        if !infinite && now >= deadline {
+            return vk_result(vulkan_types.VK_TIMEOUT)
+        }
+        let rem: u64 = if infinite {
+            std.u64.MAX
+        } else {
+            deadline - now
+        }
+        let slice_ns: u64 = if has_unarmed {
+            std.num.min(rem, 2_000_000u64)
+        } else {
+            rem
+        }
+        let _ = try { wake_sem.wait_ns(slice_ns)? } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+}
+
+/// Wait for one (`wait_all = false`) or all (`wait_all = true`) fences for up to `timeout_ns`.
+/// Returns `VK_SUCCESS` when satisfied or `VK_TIMEOUT` on expiry.
+pub fn vk_wait_for_fences(
+    mut dev: VulkanDevice,
+    fences: [vulkan_types.VkFence],
+    wait_all: bool,
+    timeout_ns: u64,
+) -> vulkan_types.VkResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if fences.is_empty() {
+        return vk_result(vulkan_types.VK_SUCCESS)
+    }
+    let items: Vec<WaitItem> = Vec.with_capacity(fences.len())
+    for i in 0u64..fences.len() {
+        let fh = fences[i]
+        let f = dev.fences.get_checked_view(fh.raw)?
+        if !f.submitted {
+            items.push(WaitItem { event: f.mtl, target: 0, armed: false })
+        } else if f.pending_dep is .Some(dep) {
+            items.push(WaitItem { event: dep.event, target: dep.target, armed: true })
+        } else {
+            items.push(WaitItem { event: f.mtl, target: f.target, armed: true })
+        }
+    }
+    let res = wait_on_items(items, wait_all, timeout_ns)?
+    if res.raw == vulkan_types.VK_SUCCESS {
+        for i in 0u64..fences.len() {
+            let _ = fence_poll_and_resolve(mut dev, fences[i])?
+        }
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Binary and timeline `VkSemaphore`
+// ---------------------------------------------------------------------------
+
+/// Owned `VkSemaphore` record (non-`Copy`, > 64 bytes).
+pub struct SemaphoreObj {
+    pub mtl: metal_core.sync.SharedEvent
+    pub is_timeline: bool
+    pub next_signal: u64
+    pub last_emitted_value: u64
+    pub external_wait: Option<EventDep>
+}
+
+priv fn release_semaphore_obj(move s: SemaphoreObj) needs { port_metal4.Metal4Ffi } {
+    if s.external_wait is .Some(dep) {
+        release_event_dep(move dep)
+    }
+    metal_core.sync.SharedEvent.close(move s.mtl)
+}
+
+/// Create a binary `VkSemaphore`.
+pub fn vk_create_semaphore(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkSemaphoreCreateInfo,
+) -> vulkan_types.VkSemaphore needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let ti = vulkan_types.VkSemaphoreTypeCreateInfo {
+        s_type: vulkan_types.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO
+        semaphore_type: vulkan_types.VK_SEMAPHORE_TYPE_BINARY
+        initial_value: 0
+    }
+    vk_create_semaphore_with_type(mut dev, info.flags, ti)?
+}
+
+/// Create a binary or timeline `VkSemaphore` (`VkSemaphoreTypeCreateInfo`).
+pub fn vk_create_semaphore_with_type(
+    mut dev: VulkanDevice,
+    flags: u32,
+    type_info: vulkan_types.VkSemaphoreTypeCreateInfo,
+) -> vulkan_types.VkSemaphore needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if flags != 0 {
+        fail .InvalidArgument
+    }
+    let is_timeline = if type_info.semaphore_type == vulkan_types.VK_SEMAPHORE_TYPE_BINARY {
+        false
+    } else if type_info.semaphore_type == vulkan_types.VK_SEMAPHORE_TYPE_TIMELINE {
+        true
+    } else {
+        fail .InvalidArgument
+    }
+    let initial: u64 = if is_timeline { type_info.initial_value } else { 0 }
+    let ev = try {
+        metal_core.sync.SharedEvent.new_on(dev.mtl.dev, initial, port_metal4.AtomicSlot.null())?
+    } catch {
+        e => fail err_from_core(e)
+    }
+    let obj = SemaphoreObj {
+        mtl: ev
+        is_timeline: is_timeline
+        next_signal: 0
+        last_emitted_value: initial
+        external_wait: .None
+    }
+    let raw = match (try dev.semaphores.insert(move obj)) {
+        .Ok(h) => h
+        .Err(e) => {
+            metal_core.sync.SharedEvent.close(move ev)
+            fail e
+        }
+    }
+    vulkan_types.VkSemaphore { raw }
+}
+
+/// Destroy `semaphore` (`VK_NULL_HANDLE` is a valid no-op).
+pub fn vk_destroy_semaphore(
+    mut dev: VulkanDevice,
+    semaphore: vulkan_types.VkSemaphore,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if semaphore.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let s = dev.semaphores.remove_checked(semaphore.raw)?
+    release_semaphore_obj(move s)
+}
+
+/// Return the current counter value of a timeline `VkSemaphore` (rejects binary semaphores).
+pub fn vk_get_semaphore_counter_value(
+    dev: VulkanDevice,
+    semaphore: vulkan_types.VkSemaphore,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let s = dev.semaphores.get_checked_view(semaphore.raw)?
+    if !s.is_timeline {
+        fail .InvalidArgument
+    }
+    s.mtl.completed()
+}
+
+/// Signal a timeline `VkSemaphore` from the host.
+/// Enforces Vulkan 1.2 monotonicity (`info.value` must be strictly greater than
+/// both the current counter value and the last emitted signal value).
+pub fn vk_signal_semaphore(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkSemaphoreSignalInfo,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (ev, is_tl, last_emitted) = {
+        let s = dev.semaphores.get_checked_view(info.semaphore)?
+        (s.mtl, s.is_timeline, s.last_emitted_value)
+    }
+    if !is_tl {
+        fail .InvalidArgument
+    }
+    let cur = ev.completed()
+    if info.value <= cur || info.value <= last_emitted {
+        fail .InvalidArgument
+    }
+    let _ = dev.semaphores.with_mut(info.semaphore) { mut s =>
+        s.last_emitted_value = info.value
+    }
+    ev.signal_cpu(info.value)
+}
+
+/// Wait on one (`VK_SEMAPHORE_WAIT_ANY_BIT`) or all timeline `VkSemaphore`s.
+pub fn vk_wait_semaphores(
+    dev: VulkanDevice,
+    semaphores: [vulkan_types.VkSemaphore],
+    values: [u64],
+    flags: u32,
+    timeout_ns: u64,
+) -> vulkan_types.VkResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if (flags & (std.u32.MAX ^ vulkan_types.VK_SEMAPHORE_WAIT_ANY_BIT)) != 0 {
+        fail .InvalidArgument
+    }
+    if semaphores.len() != values.len() {
+        fail .InvalidArgument
+    }
+    if semaphores.is_empty() {
+        return vk_result(vulkan_types.VK_SUCCESS)
+    }
+    let items: Vec<WaitItem> = Vec.with_capacity(semaphores.len())
+    for i in 0u64..semaphores.len() {
+        let s = dev.semaphores.get_checked_view(semaphores[i].raw)?
+        if !s.is_timeline {
+            fail .InvalidArgument
+        }
+        items.push(WaitItem { event: s.mtl, target: values[i], armed: true })
+    }
+    let wait_all = (flags & vulkan_types.VK_SEMAPHORE_WAIT_ANY_BIT) == 0
+    wait_on_items(items, wait_all, timeout_ns)?
+}
+
+/// Signal a binary semaphore on the CPU (used by `vk_acquire_next_image_khr`).
+priv fn binary_semaphore_signal_cpu(
+    mut dev: VulkanDevice,
+    semaphore: vulkan_types.VkSemaphore,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (ev, is_tl, next_v) = {
+        let s = dev.semaphores.get_checked_view(semaphore.raw)?
+        let nv = checked_add_u64(s.next_signal, 1)?
+        (s.mtl, s.is_timeline, nv)
+    }
+    if is_tl {
+        fail .InvalidArgument
+    }
+    let old_dep: Option<EventDep> = dev.semaphores.with_mut(semaphore.raw) { mut s =>
+        s.next_signal = next_v
+        std.mem.replace(mut s.external_wait, .None)
+    } ?? .None
+    if old_dep is .Some(dep) {
+        release_event_dep(move dep)
+    }
+    ev.signal_cpu(next_v)
+}
+
+/// Arm a binary semaphore so its next GPU queue wait synchronizes on `dep_event >= dep_target`.
+priv fn binary_semaphore_set_external_wait(
+    mut dev: VulkanDevice,
+    semaphore: vulkan_types.VkSemaphore,
+    dep_event: metal_core.sync.SharedEvent,
+    dep_target: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if dep_event.completed() >= dep_target {
+        binary_semaphore_signal_cpu(mut dev, semaphore)?
+        return
+    }
+    let is_tl = {
+        let s = dev.semaphores.get_checked_view(semaphore.raw)?
+        s.is_timeline
+    }
+    if is_tl {
+        fail .InvalidArgument
+    }
+    let retained = dep_event.share()
+    let old_dep: Option<EventDep> = dev.semaphores.with_mut(semaphore.raw) { mut s =>
+        std.mem.replace(mut s.external_wait, .Some(EventDep { event: retained, target: dep_target }))
+    } ?? .None
+    if old_dep is .Some(dep) {
+        release_event_dep(move dep)
+    }
+}
+
+priv fn semaphore_enqueue_wait(
+    mut dev: VulkanDevice,
+    semaphore: vulkan_types.VkSemaphore,
+    queue: port_metal4.CommandQueue,
+    value: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (ev, is_tl, cur_sig) = {
+        let s = dev.semaphores.get_checked_view(semaphore.raw)?
+        (s.mtl, s.is_timeline, s.next_signal)
+    }
+    if is_tl {
+        if value > 0 {
+            ev.wait_gpu(queue, value)
+        }
+        return
+    }
+    let dep_opt: Option<EventDep> = dev.semaphores.with_mut(semaphore.raw) { mut s =>
+        std.mem.replace(mut s.external_wait, .None)
+    } ?? .None
+    if dep_opt is .Some(dep) {
+        if dep.event.completed() < dep.target {
+            dep.event.wait_gpu(queue, dep.target)
+        }
+        release_event_dep(move dep)
+        return
+    }
+    if cur_sig > 0 {
+        ev.wait_gpu(queue, cur_sig)
+    }
+}
+
+priv fn semaphore_enqueue_signal(
+    mut dev: VulkanDevice,
+    semaphore: vulkan_types.VkSemaphore,
+    queue: port_metal4.CommandQueue,
+    value: u64,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let (ev, is_tl, next_sig) = {
+        let s = dev.semaphores.get_checked_view(semaphore.raw)?
+        if s.is_timeline {
+            (s.mtl, true, value)
+        } else {
+            let nv = checked_add_u64(s.next_signal, 1)?
+            (s.mtl, false, nv)
+        }
+    }
+    if is_tl {
+        let _ = dev.semaphores.with_mut(semaphore.raw) { mut s =>
+            s.last_emitted_value = next_sig
+        }
+        ev.signal_gpu(queue, next_sig)
+        return
+    }
+    let old_dep: Option<EventDep> = dev.semaphores.with_mut(semaphore.raw) { mut s =>
+        s.next_signal = next_sig
+        std.mem.replace(mut s.external_wait, .None)
+    } ?? .None
+    if old_dep is .Some(dep) {
+        release_event_dep(move dep)
+    }
+    ev.signal_gpu(queue, next_sig)
+}
+
+// ---------------------------------------------------------------------------
+// `VkEvent` (minimal host-side event state)
+// ---------------------------------------------------------------------------
+
+/// Owned `VkEvent` record (1 byte).
+@derive(Copy, Default, Eq, Show)
+pub struct EventObj {
+    pub is_set: bool = false
+}
+
+pub fn vk_create_event(
+    mut dev: VulkanDevice,
+    flags: u32,
+) -> vulkan_types.VkEvent fails { vulkan_types.VkError } {
+    if flags != 0 {
+        fail .InvalidArgument
+    }
+    let raw = dev.events.insert(EventObj { is_set: false })?
+    vulkan_types.VkEvent { raw }
+}
+
+pub fn vk_destroy_event(
+    mut dev: VulkanDevice,
+    event: vulkan_types.VkEvent,
+) fails { vulkan_types.VkError } {
+    if event.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let _ = dev.events.remove_checked(event.raw)?
+}
+
+pub fn vk_get_event_status(
+    dev: VulkanDevice,
+    event: vulkan_types.VkEvent,
+) -> vulkan_types.VkResult fails { vulkan_types.VkError } {
+    let e = dev.events.get_checked_view(event.raw)?
+    if e.is_set {
+        vk_result(vulkan_types.VK_EVENT_SET)
+    } else {
+        vk_result(vulkan_types.VK_EVENT_RESET)
+    }
+}
+
+pub fn vk_set_event(
+    mut dev: VulkanDevice,
+    event: vulkan_types.VkEvent,
+) fails { vulkan_types.VkError } {
+    let _ = dev.events.validate(event.raw)?
+    let _ = dev.events.with_mut(event.raw) { mut e => e.is_set = true }
+}
+
+pub fn vk_reset_event(
+    mut dev: VulkanDevice,
+    event: vulkan_types.VkEvent,
+) fails { vulkan_types.VkError } {
+    let _ = dev.events.validate(event.raw)?
+    let _ = dev.events.with_mut(event.raw) { mut e => e.is_set = false }
+}
