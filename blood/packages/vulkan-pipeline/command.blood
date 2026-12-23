@@ -1,0 +1,3447 @@
+/// Vulkan 1.0-1.3 `VkCommandPool`, `VkCommandBuffer`, typed command recording,
+/// state-machine and in-flight lifetime checks, and two-phase lowering onto
+/// `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTL4RenderCommandEncoder`, and
+/// `MTL4ComputeCommandEncoder` with explicit Metal 4 hazard barriers.
+namespace vulkan_pipeline
+
+priv const STAGING_CHUNK_MIN_BYTES: u64 = 65536
+priv const FILL_WORKGROUP_SIZE: u32 = 64
+
+// ---------------------------------------------------------------------------
+// Public descriptors & state enum
+// ---------------------------------------------------------------------------
+
+/// Typed `VkCommandPoolCreateInfo`.
+@derive(Copy, Default, Eq, Show)
+pub struct CommandPoolCreateInfo {
+    pub flags: u32 = 0
+    pub queue_family_index: u32 = 0
+}
+
+/// Typed `VkCommandBufferAllocateInfo`.
+@derive(Copy, Default, Eq, Show)
+pub struct CommandBufferAllocateInfo {
+    pub command_pool: vulkan_types.VkCommandPool = vulkan_types.VkCommandPool { raw: 0 }
+    pub level: u32 = vulkan_types.VK_COMMAND_BUFFER_LEVEL_PRIMARY
+    pub command_buffer_count: u32 = 0
+}
+
+/// Typed `VkCommandBufferBeginInfo`.
+@derive(Copy, Default, Eq, Show)
+pub struct CommandBufferBeginInfo {
+    pub flags: u32 = 0
+}
+
+/// Typed Vulkan 1.3 `VkMemoryBarrier2`.
+@derive(Copy, Default, Eq, Show)
+pub struct MemoryBarrier2 {
+    pub src_stage_mask: u64 = 0
+    pub src_access_mask: u64 = 0
+    pub dst_stage_mask: u64 = 0
+    pub dst_access_mask: u64 = 0
+}
+
+/// Typed Vulkan 1.3 `VkBufferMemoryBarrier2`.
+@derive(Copy, Default, Eq, Show)
+pub struct BufferMemoryBarrier2 {
+    pub src_stage_mask: u64 = 0
+    pub src_access_mask: u64 = 0
+    pub dst_stage_mask: u64 = 0
+    pub dst_access_mask: u64 = 0
+    pub src_queue_family_index: u32 = vulkan_types.VK_QUEUE_FAMILY_IGNORED
+    pub dst_queue_family_index: u32 = vulkan_types.VK_QUEUE_FAMILY_IGNORED
+    pub buffer: vulkan_types.VkBuffer = vulkan_types.VkBuffer { raw: 0 }
+    pub offset: u64 = 0
+    pub size: u64 = vulkan_types.VK_WHOLE_SIZE
+}
+
+/// Typed Vulkan 1.3 `VkImageMemoryBarrier2` (80 bytes; intentionally non-`Copy`).
+@derive(Default, Eq, Show)
+pub struct ImageMemoryBarrier2 {
+    pub src_stage_mask: u64 = 0
+    pub src_access_mask: u64 = 0
+    pub dst_stage_mask: u64 = 0
+    pub dst_access_mask: u64 = 0
+    pub old_layout: u32 = vulkan_types.VK_IMAGE_LAYOUT_UNDEFINED
+    pub new_layout: u32 = vulkan_types.VK_IMAGE_LAYOUT_UNDEFINED
+    pub src_queue_family_index: u32 = vulkan_types.VK_QUEUE_FAMILY_IGNORED
+    pub dst_queue_family_index: u32 = vulkan_types.VK_QUEUE_FAMILY_IGNORED
+    pub image: vulkan_types.VkImage = vulkan_types.VkImage { raw: 0 }
+    pub subresource_range: vulkan_types.VkImageSubresourceRange = vulkan_types.VkImageSubresourceRange {}
+}
+
+/// Typed Vulkan 1.3 `VkDependencyInfo`.
+pub struct DependencyInfo {
+    pub dependency_flags: u32 = 0
+    pub memory_barriers: Vec<MemoryBarrier2> = []
+    pub buffer_barriers: Vec<BufferMemoryBarrier2> = []
+    pub image_barriers: Vec<ImageMemoryBarrier2> = []
+}
+
+/// Vulkan 1.0-1.3 command buffer lifecycle state.
+@derive(Copy, Eq, Show)
+pub enum CommandBufferState {
+    Initial
+    Recording
+    Executable
+    Pending
+    Invalid
+}
+
+// ---------------------------------------------------------------------------
+// Typed recorded command stream
+// ---------------------------------------------------------------------------
+
+pub struct BoundDescriptorSet {
+    pub set: vulkan_types.VkDescriptorSet
+    pub dynamic_offsets: Vec<u32>
+}
+
+pub enum Cmd {
+    BeginRenderPass {
+        render_pass: vulkan_types.VkRenderPass
+        framebuffer: vulkan_types.VkFramebuffer
+        render_area: vulkan_types.VkRect2D
+        clear_values: Vec<ClearValue>
+    }
+    NextSubpass
+    EndRenderPass
+    BeginRendering { info: RenderingInfo }
+    EndRendering
+    BindPipeline {
+        bind_point: u32
+        pipeline: vulkan_types.VkPipeline
+    }
+    BindDescriptorSets {
+        bind_point: u32
+        first_set: u32
+        sets: Vec<BoundDescriptorSet>
+    }
+    PushConstants {
+        stage_flags: u32
+        offset: u32
+        data: Vec<u8>
+    }
+    BindVertexBuffers {
+        first_binding: u32
+        buffers: Vec<vulkan_types.VkBuffer>
+        offsets: Vec<u64>
+    }
+    BindIndexBuffer {
+        buffer: vulkan_types.VkBuffer
+        offset: u64
+        index_type: u32
+    }
+    SetViewport {
+        first_viewport: u32
+        viewports: Vec<vulkan_types.VkViewport>
+    }
+    SetScissor {
+        first_scissor: u32
+        scissors: Vec<vulkan_types.VkRect2D>
+    }
+    SetBlendConstants { constants: [f32; 4] }
+    SetStencilReference { face_mask: u32, reference: u32 }
+    SetCullMode { cull_mode: u32 }
+    SetFrontFace { front_face: u32 }
+    SetPrimitiveTopology { topology: u32 }
+    Draw {
+        vertex_count: u32
+        instance_count: u32
+        first_vertex: u32
+        first_instance: u32
+    }
+    DrawIndexed {
+        index_count: u32
+        instance_count: u32
+        first_index: u32
+        vertex_offset: i32
+        first_instance: u32
+    }
+    Dispatch {
+        group_count_x: u32
+        group_count_y: u32
+        group_count_z: u32
+    }
+    CopyBuffer {
+        src: vulkan_types.VkBuffer
+        dst: vulkan_types.VkBuffer
+        regions: Vec<vulkan_types.VkBufferCopy>
+    }
+    CopyBufferToImage {
+        src: vulkan_types.VkBuffer
+        dst: vulkan_types.VkImage
+        regions: Vec<vulkan_types.VkBufferImageCopy>
+    }
+    CopyImageToBuffer {
+        src: vulkan_types.VkImage
+        dst: vulkan_types.VkBuffer
+        regions: Vec<vulkan_types.VkBufferImageCopy>
+    }
+    CopyImage {
+        src: vulkan_types.VkImage
+        dst: vulkan_types.VkImage
+        regions: Vec<vulkan_types.VkImageCopy>
+    }
+    FillBuffer {
+        dst: vulkan_types.VkBuffer
+        dst_offset: u64
+        size: u64
+        data: u32
+    }
+    UpdateBuffer {
+        dst: vulkan_types.VkBuffer
+        dst_offset: u64
+        data: Vec<u8>
+    }
+    ClearColorImage {
+        image: vulkan_types.VkImage
+        color: ClearColor
+        ranges: Vec<vulkan_types.VkImageSubresourceRange>
+    }
+    ClearDepthStencilImage {
+        image: vulkan_types.VkImage
+        depth_stencil: vulkan_types.VkClearDepthStencilValue
+        ranges: Vec<vulkan_types.VkImageSubresourceRange>
+    }
+    BlitImage {
+        src: vulkan_types.VkImage
+        dst: vulkan_types.VkImage
+        regions: Vec<vulkan_types.VkImageBlit>
+        filter: u32
+    }
+    PipelineBarrier {
+        src_stage_mask: u64
+        dst_stage_mask: u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned pool & command-buffer records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CommandPoolObj {
+    pub flags: u32
+    pub queue_family_index: u32
+}
+
+/// Finished Metal 4 command buffer and its owned retained dependencies.
+///
+/// `staging_buffers` own their own single retain count AND residency registration;
+/// `keep_alive` owns the single retain count for all non-staging Metal handles
+/// (argument tables, PSOs, buffers, textures, depth-stencil states).
+pub struct EncodedCommandBuffer {
+    pub cb: port_metal4.CommandBuffer
+    pub allocator: port_metal4.CommandAllocator
+    pub keep_alive: Vec<port_metal4.MtlHandle>
+    pub staging_buffers: Vec<port_metal4.Buffer>
+}
+
+priv fn release_encoded_cb(
+    mtl: metal_core.device.Device,
+    move enc: EncodedCommandBuffer,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..enc.staging_buffers.len() {
+        let h = enc.staging_buffers[i].handle()
+        mtl.remove_resident(h)
+        port_metal4.release(h)
+    }
+    for i in 0u64..enc.keep_alive.len() {
+        port_metal4.release(enc.keep_alive[i])
+    }
+    if !enc.cb.is_null() {
+        port_metal4.release(enc.cb.handle())
+    }
+    if !enc.allocator.is_null() {
+        port_metal4.release(enc.allocator.handle())
+    }
+}
+
+pub struct CommandBufferObj {
+    pub pool: vulkan_types.VkCommandPool
+    pub level: u32
+    pub state: CommandBufferState
+    pub begin_flags: u32
+    pub commands: Vec<Cmd>
+    pub encoded: Option<EncodedCommandBuffer>
+    pub pending_queue: Option<vulkan_types.VkQueue>
+    pub pending_seq: u64
+    // Recording-time state-machine validation fields.
+    pub in_render_pass: bool
+    pub is_dynamic_rendering: bool
+    pub active_rp: vulkan_types.VkRenderPass
+    pub active_subpass: u32
+    pub active_subpass_count: u32
+    pub has_gfx_pipeline: bool
+    pub has_comp_pipeline: bool
+    pub has_index_buffer: bool
+    pub index_type: u32
+    pub index_remaining_bytes: u64
+}
+
+priv fn release_command_buffer_obj(
+    mtl: metal_core.device.Device,
+    move cb: CommandBufferObj,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if cb.encoded is .Some(enc) {
+        release_encoded_cb(mtl, move enc)
+    }
+}
+
+priv fn clear_cb_recording_fields(mut cb: CommandBufferObj) {
+    cb.commands = []
+    cb.begin_flags = 0
+    cb.in_render_pass = false
+    cb.is_dynamic_rendering = false
+    cb.active_rp = vulkan_types.VkRenderPass { raw: 0 }
+    cb.active_subpass = 0
+    cb.active_subpass_count = 0
+    cb.has_gfx_pipeline = false
+    cb.has_comp_pipeline = false
+    cb.has_index_buffer = false
+    cb.index_type = 0
+    cb.index_remaining_bytes = 0
+}
+
+priv fn queue_seq_completed(
+    dev: vulkan_resources.VulkanDevice,
+    q_opt: Option<vulkan_types.VkQueue>,
+    seq: u64,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(qh) = q_opt else {
+        return true
+    }
+    let .Some(q) = dev.queues.get_view(qh.raw) else {
+        return true
+    }
+    q.timeline.completed() >= seq
+}
+
+priv fn refresh_cb_state(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb_raw: u64,
+) -> CommandBufferState needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (st, pq, pseq, one_time) = {
+        let cb = state.command_buffers.get_checked_view(cb_raw)?
+        (cb.state, cb.pending_queue, cb.pending_seq,
+         (cb.begin_flags & vulkan_types.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0)
+    }
+    if st != .Pending {
+        return st
+    }
+    if !queue_seq_completed(dev, pq, pseq) {
+        return .Pending
+    }
+    let next_st: CommandBufferState = if one_time { .Invalid } else { .Executable }
+    let _ = state.command_buffers.with_mut(cb_raw) { mut cb =>
+        cb.state = next_st
+        cb.pending_queue = .None
+        cb.pending_seq = 0
+    }
+    next_st
+}
+
+/// Return the current lifecycle state of `cb` (refreshing `.Pending` against the queue timeline).
+pub fn vk_command_buffer_state(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+) -> CommandBufferState needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    refresh_cb_state(mut state, dev, cb.raw)?
+}
+
+// ---------------------------------------------------------------------------
+// Command pool & command buffer lifecycle
+// ---------------------------------------------------------------------------
+
+/// Create a `VkCommandPool` for queue family `0`.
+pub fn vk_create_command_pool(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    info: CommandPoolCreateInfo,
+) -> vulkan_types.VkCommandPool fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    let allowed = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+    if (info.flags & (std.u32.MAX ^ allowed)) != 0 || info.queue_family_index != 0 {
+        fail .InvalidArgument
+    }
+    let raw = state.command_pools.insert(CommandPoolObj {
+        flags: info.flags
+        queue_family_index: info.queue_family_index
+    })?
+    vulkan_types.VkCommandPool { raw }
+}
+
+priv fn collect_pool_cbs(state: VulkanPipelineState, pool: vulkan_types.VkCommandPool) -> Vec<u64> {
+    let all = state.command_buffers.handles()
+    let out: Vec<u64> = []
+    for i in 0u64..all.len() {
+        if state.command_buffers.get_view(all[i]) is .Some(cb) {
+            if cb.pool.raw == pool.raw {
+                out.push(all[i])
+            }
+        }
+    }
+    out
+}
+
+/// Reset all command buffers allocated from `pool` back to `.Initial`.
+/// Rejects if any command buffer in `pool` is currently `.Pending` (in-flight).
+pub fn vk_reset_command_pool(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    pool: vulkan_types.VkCommandPool,
+    flags: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    if (flags & (std.u32.MAX ^ VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT)) != 0 {
+        fail .InvalidArgument
+    }
+    let _ = state.command_pools.validate(pool.raw)?
+    let members = collect_pool_cbs(state, pool)
+    for i in 0u64..members.len() {
+        let st = refresh_cb_state(mut state, dev, members[i])?
+        if st == .Pending {
+            fail .InvalidArgument
+        }
+    }
+    for i in 0u64..members.len() {
+        let old_enc: Option<EncodedCommandBuffer> = state.command_buffers.with_mut(members[i]) { mut cb =>
+            clear_cb_recording_fields(mut cb)
+            cb.state = .Initial
+            cb.pending_queue = .None
+            cb.pending_seq = 0
+            std.mem.replace(mut cb.encoded, .None)
+        } ?? .None
+        if old_enc is .Some(enc) {
+            release_encoded_cb(dev.mtl, move enc)
+        }
+    }
+}
+
+/// Destroy `pool` and free all command buffers allocated from it (`VK_NULL_HANDLE` is a no-op).
+/// Rejects if any command buffer in `pool` is currently `.Pending` (in-flight).
+pub fn vk_destroy_command_pool(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    pool: vulkan_types.VkCommandPool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    if pool.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let _ = state.command_pools.validate(pool.raw)?
+    let members = collect_pool_cbs(state, pool)
+    for i in 0u64..members.len() {
+        let st = refresh_cb_state(mut state, dev, members[i])?
+        if st == .Pending {
+            fail .InvalidArgument
+        }
+    }
+    for i in 0u64..members.len() {
+        if state.command_buffers.remove(members[i]) is .Some(cb) {
+            release_command_buffer_obj(dev.mtl, move cb)
+        }
+    }
+    let _ = state.command_pools.remove_checked(pool.raw)?
+}
+
+/// Allocate `info.command_buffer_count` primary command buffers from `info.command_pool`.
+/// Secondary command buffers are rejected honestly with `VK_ERROR_FEATURE_NOT_PRESENT`.
+pub fn vk_allocate_command_buffers(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    info: CommandBufferAllocateInfo,
+) -> Vec<vulkan_types.VkCommandBuffer> fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    let _ = state.command_pools.validate(info.command_pool.raw)?
+    if info.level == vulkan_types.VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+        fail vulkan_resources.err_feature_not_present()
+    }
+    if info.level != vulkan_types.VK_COMMAND_BUFFER_LEVEL_PRIMARY {
+        fail .InvalidArgument
+    }
+    let out: Vec<vulkan_types.VkCommandBuffer> = Vec.with_capacity(info.command_buffer_count.to_u64())
+    for _ in 0u32..info.command_buffer_count {
+        let obj = CommandBufferObj {
+            pool: info.command_pool
+            level: info.level
+            state: .Initial
+            begin_flags: 0
+            commands: []
+            encoded: .None
+            pending_queue: .None
+            pending_seq: 0
+            in_render_pass: false
+            is_dynamic_rendering: false
+            active_rp: vulkan_types.VkRenderPass { raw: 0 }
+            active_subpass: 0
+            active_subpass_count: 0
+            has_gfx_pipeline: false
+            has_comp_pipeline: false
+            has_index_buffer: false
+            index_type: 0
+            index_remaining_bytes: 0
+        }
+        match (try state.command_buffers.insert(move obj)) {
+            .Ok(h) => out.push(vulkan_types.VkCommandBuffer { raw: h })
+            .Err(e) => {
+                for j in 0u64..out.len() {
+                    let _ = state.command_buffers.remove(out[j].raw)
+                }
+                fail e
+            }
+        }
+    }
+    out
+}
+
+/// Free `cbs` belonging to `pool` (`VK_NULL_HANDLE` entries are ignored).
+/// Validates ownership and rejects if any buffer is `.Pending` before mutating.
+pub fn vk_free_command_buffers(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    pool: vulkan_types.VkCommandPool,
+    cbs: [vulkan_types.VkCommandBuffer],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    let _ = state.command_pools.validate(pool.raw)?
+    for i in 0u64..cbs.len() {
+        if cbs[i].raw == vulkan_types.VK_NULL_HANDLE {
+            continue
+        }
+        let owner = {
+            let cb = state.command_buffers.get_checked_view(cbs[i].raw)?
+            cb.pool.raw
+        }
+        if owner != pool.raw {
+            fail .InvalidArgument
+        }
+        let st = refresh_cb_state(mut state, dev, cbs[i].raw)?
+        if st == .Pending {
+            fail .InvalidArgument
+        }
+    }
+    for i in 0u64..cbs.len() {
+        if cbs[i].raw == vulkan_types.VK_NULL_HANDLE {
+            continue
+        }
+        if state.command_buffers.remove(cbs[i].raw) is .Some(cb) {
+            release_command_buffer_obj(dev.mtl, move cb)
+        }
+    }
+}
+
+/// Reset an individual command buffer back to `.Initial`.
+/// Requires `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT` on its owning pool
+/// and rejects if `cb` is `.Pending` (in-flight) or currently `.Recording`.
+pub fn vk_reset_command_buffer(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    flags: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    if (flags & (std.u32.MAX ^ VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)) != 0 {
+        fail .InvalidArgument
+    }
+    let pool_h = {
+        let obj = state.command_buffers.get_checked_view(cb.raw)?
+        obj.pool
+    }
+    let pool_flags = {
+        let p = state.command_pools.get_checked_view(pool_h.raw)?
+        p.flags
+    }
+    if (pool_flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) == 0 {
+        fail .InvalidArgument
+    }
+    let st = refresh_cb_state(mut state, dev, cb.raw)?
+    if st == .Pending || st == .Recording {
+        fail .InvalidArgument
+    }
+    let old_enc: Option<EncodedCommandBuffer> = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        clear_cb_recording_fields(mut obj)
+        obj.state = .Initial
+        obj.pending_queue = .None
+        obj.pending_seq = 0
+        std.mem.replace(mut obj.encoded, .None)
+    } ?? .None
+    if old_enc is .Some(enc) {
+        release_encoded_cb(dev.mtl, move enc)
+    }
+}
+
+/// Begin recording `cb`. Rejects double-begin (`.Recording`), in-flight (`.Pending`),
+/// and implicit reset when the owning pool lacks `RESET_COMMAND_BUFFER_BIT`.
+pub fn vk_begin_command_buffer(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    info: CommandBufferBeginInfo,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    let allowed = vulkan_types.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+        | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT
+        | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
+    if (info.flags & (std.u32.MAX ^ allowed)) != 0 {
+        fail .InvalidArgument
+    }
+    let pool_h = {
+        let obj = state.command_buffers.get_checked_view(cb.raw)?
+        obj.pool
+    }
+    let st = refresh_cb_state(mut state, dev, cb.raw)?
+    if st == .Recording || st == .Pending {
+        fail .InvalidArgument
+    }
+    if st != .Initial {
+        let pool_flags = {
+            let p = state.command_pools.get_checked_view(pool_h.raw)?
+            p.flags
+        }
+        if (pool_flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) == 0 {
+            fail .InvalidArgument
+        }
+    }
+    let old_enc: Option<EncodedCommandBuffer> = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        clear_cb_recording_fields(mut obj)
+        obj.state = .Recording
+        obj.begin_flags = info.flags
+        std.mem.replace(mut obj.encoded, .None)
+    } ?? .None
+    if old_enc is .Some(enc) {
+        release_encoded_cb(dev.mtl, move enc)
+    }
+}
+
+/// Build a `vulkan_resources.SubmitCommandBuffer` referencing `cb`'s finished
+/// `MTL4CommandBuffer` and all retained handles (for callers calling
+/// `vulkan_resources.vk_queue_submit` directly).
+pub fn vk_command_buffer_submit_info(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+) -> vulkan_resources.SubmitCommandBuffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    let st = refresh_cb_state(mut state, dev, cb.raw)?
+    let obj = state.command_buffers.get_checked_view(cb.raw)?
+    if st == .Pending {
+        if (obj.begin_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0 {
+            fail .InvalidArgument
+        }
+    } else if st != .Executable {
+        fail .InvalidArgument
+    }
+    let .Some(enc) = obj.encoded else {
+        fail .InvalidArgument
+    }
+    let ka: Vec<port_metal4.MtlHandle> = Vec.with_capacity(enc.keep_alive.len() + enc.staging_buffers.len())
+    for i in 0u64..enc.keep_alive.len() {
+        ka.push(enc.keep_alive[i])
+    }
+    for i in 0u64..enc.staging_buffers.len() {
+        ka.push(enc.staging_buffers[i].handle())
+    }
+    vulkan_resources.SubmitCommandBuffer {
+        cb: enc.cb
+        allocator: .Some(enc.allocator)
+        keep_alive: move ka
+    }
+}
+
+/// Mark an executable command buffer as `.Pending` until `queue`'s timeline reaches `seq`.
+pub fn vk_command_buffer_mark_pending(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    queue: vulkan_types.VkQueue,
+    seq: u64,
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    let _ = dev.queues.validate(queue.raw)?
+    let ok = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        if obj.state != .Executable && obj.state != .Pending {
+            return false
+        }
+        obj.state = .Pending
+        obj.pending_queue = .Some(queue)
+        if seq > obj.pending_seq {
+            obj.pending_seq = seq
+        }
+        true
+    } ?? false
+    if !ok {
+        fail .InvalidArgument
+    }
+}
+
+/// Submit recorded `VkCommandBuffer`s on `queue` via `vulkan_resources.vk_queue_submit`
+/// and mark each submitted command buffer `.Pending` on `queue`'s commit timeline sequence.
+pub fn vk_queue_submit_command_buffers(
+    mut state: VulkanPipelineState,
+    mut dev: vulkan_resources.VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    waits: [vulkan_resources.SemaphoreWaitOp],
+    cbs: [vulkan_types.VkCommandBuffer],
+    signals: [vulkan_resources.SemaphoreSignalOp],
+    fence: vulkan_types.VkFence,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    let prev_seq = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        q.next_seq
+    }
+    let scbs: Vec<vulkan_resources.SubmitCommandBuffer> = Vec.with_capacity(cbs.len())
+    for i in 0u64..cbs.len() {
+        scbs.push(vk_command_buffer_submit_info(mut state, dev, cbs[i])?)
+    }
+    let wv: Vec<vulkan_resources.SemaphoreWaitOp> = Vec.with_capacity(waits.len())
+    for i in 0u64..waits.len() { wv.push(waits[i]) }
+    let sv: Vec<vulkan_resources.SemaphoreSignalOp> = Vec.with_capacity(signals.len())
+    for i in 0u64..signals.len() { sv.push(signals[i]) }
+    let batch = vulkan_resources.SubmitBatch {
+        waits: move wv
+        command_buffers: move scbs
+        signals: move sv
+    }
+    vulkan_resources.vk_queue_submit(mut dev, queue, [batch], fence)?
+    if !cbs.is_empty() {
+        // `vk_queue_submit` assigns `prev_seq + 1` to the CB commit and signals
+        // `q.timeline` with it before enqueuing `fence`, so waiting on `fence`
+        // guarantees `q.timeline.completed() >= commit_seq`.
+        let commit_seq = checked_add_u64(prev_seq, 1)?
+        for i in 0u64..cbs.len() {
+            vk_command_buffer_mark_pending(mut state, dev, cbs[i], queue, commit_seq)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recording-time helpers
+// ---------------------------------------------------------------------------
+
+priv fn ensure_cb_recording(
+    state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    require_inside_rp: bool,
+) fails { vulkan_types.VkError } {
+    ensure_state_alive(state)?
+    let obj = state.command_buffers.get_checked_view(cb.raw)?
+    if obj.state != .Recording {
+        fail .InvalidArgument
+    }
+    if require_inside_rp && !obj.in_render_pass {
+        fail .InvalidArgument
+    }
+    if !require_inside_rp && obj.in_render_pass {
+        fail .InvalidArgument
+    }
+}
+
+priv fn ensure_cb_recording_any(
+    state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+) fails { vulkan_types.VkError } {
+    ensure_state_alive(state)?
+    let obj = state.command_buffers.get_checked_view(cb.raw)?
+    if obj.state != .Recording {
+        fail .InvalidArgument
+    }
+}
+
+priv fn push_cmd(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    move cmd: Cmd,
+) fails { vulkan_types.VkError } {
+    let slot: Option<Cmd> = .Some(move cmd)
+    let ok = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        if std.mem.replace(mut slot, .None) is .Some(c) {
+            obj.commands.push(move c)
+        }
+        true
+    } ?? false
+    if !ok {
+        fail .InvalidHandle
+    }
+}
+
+priv fn resolve_buffer_range(total: u64, offset: u64, size: u64, round_down_4: bool) -> u64 fails { vulkan_types.VkError } {
+    if offset >= total {
+        fail .InvalidArgument
+    }
+    let rem = total - offset
+    if size == vulkan_types.VK_WHOLE_SIZE {
+        return if round_down_4 { rem & (std.u64.MAX ^ 3u64) } else { rem }
+    }
+    if size == 0 || size > rem {
+        fail .InvalidArgument
+    }
+    size
+}
+
+priv fn validate_buffer_image_copy_region(
+    buf_size: u64,
+    img: vulkan_resources.ImageObj,
+    r: vulkan_types.VkBufferImageCopy,
+) -> (u32, u64, u64, u32) fails { vulkan_types.VkError } {
+    let sub = r.image_subresource
+    let allowed_aspect = vulkan_types.vk_format_aspect_flags(img.format)
+    if sub.aspect_mask == 0 || (sub.aspect_mask & (std.u32.MAX ^ allowed_aspect)) != 0 {
+        fail .InvalidArgument
+    }
+    if sub.mip_level >= img.mip_levels {
+        fail .InvalidArgument
+    }
+    let layers = resolve_remaining_u32(
+        img.array_layers, sub.base_array_layer, sub.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS,
+    )?
+    if r.image_extent.width == 0 || r.image_extent.height == 0 || r.image_extent.depth == 0 {
+        fail .InvalidArgument
+    }
+    let mip_ext = vulkan_types.vk_mip_extent(img.extent, sub.mip_level)
+    let ex = checked_add_i32_to_u32(r.image_offset.x, r.image_extent.width)?
+    let ey = checked_add_i32_to_u32(r.image_offset.y, r.image_extent.height)?
+    let ez = checked_add_i32_to_u32(r.image_offset.z, r.image_extent.depth)?
+    if ex > mip_ext.width.to_u64() || ey > mip_ext.height.to_u64() || ez > mip_ext.depth.to_u64() {
+        fail .InvalidArgument
+    }
+    let row_texels = if r.buffer_row_length == 0 { r.image_extent.width } else { r.buffer_row_length }
+    let img_rows = if r.buffer_image_height == 0 { r.image_extent.height } else { r.buffer_image_height }
+    if row_texels < r.image_extent.width || img_rows < r.image_extent.height {
+        fail .InvalidArgument
+    }
+    let is_ds_combined = vulkan_types.vk_is_depth_format(img.format) && vulkan_types.vk_is_stencil_format(img.format)
+    let (bpr, bpi, blit_opt): (u64, u64, u32) = if is_ds_combined {
+        if sub.aspect_mask == vulkan_types.VK_IMAGE_ASPECT_DEPTH_BIT {
+            let bp = checked_mul_u64(row_texels.to_u64(), 4)?
+            let bi = checked_mul_u64(bp, img_rows.to_u64())?
+            (bp, bi, port_metal4.BLIT_OPT_DEPTH_FROM_DEPTH_STENCIL)
+        } else if sub.aspect_mask == vulkan_types.VK_IMAGE_ASPECT_STENCIL_BIT {
+            let bp = row_texels.to_u64()
+            let bi = checked_mul_u64(bp, img_rows.to_u64())?
+            (bp, bi, port_metal4.BLIT_OPT_STENCIL_FROM_DEPTH_STENCIL)
+        } else {
+            fail .InvalidArgument
+        }
+    } else {
+        let bp = vulkan_types.vk_format_row_pitch(img.format, row_texels.to_u64())?
+        let .Some(binfo) = vulkan_types.vk_format_block_info(img.format) else {
+            fail vulkan_resources.err_format_not_supported()
+        }
+        let rows_in_blocks = vulkan_resources.div_ceil_u64(img_rows.to_u64(), binfo.block_height.to_u64())?
+        let bi = checked_mul_u64(bp, rows_in_blocks)?
+        (bp, bi, port_metal4.BLIT_OPT_NONE)
+    }
+    let total_slices = checked_mul_u64(layers.to_u64(), r.image_extent.depth.to_u64())?
+    let span = checked_mul_u64(bpi, total_slices)?
+    let end = checked_add_u64(r.buffer_offset, span)?
+    if end > buf_size {
+        fail .InvalidArgument
+    }
+    (layers, bpr, bpi, blit_opt)
+}
+
+// ---------------------------------------------------------------------------
+// Recording entrypoints
+// ---------------------------------------------------------------------------
+
+/// Begin a `VkRenderPass` instance on `cb` (inline subpass contents only).
+pub fn vk_cmd_begin_render_pass(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    info: RenderPassBeginInfo,
+    contents: u32,
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    if contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS {
+        fail vulkan_resources.err_feature_not_present()
+    }
+    if contents != VK_SUBPASS_CONTENTS_INLINE {
+        fail .InvalidArgument
+    }
+    let (rx, ry) = validate_render_area_non_empty(info.render_area)?
+    let (fb_w, fb_h, fb_att_count, fb_rp_raw) = {
+        let fb = state.framebuffers.get_checked_view(info.framebuffer.raw)?
+        (fb.width, fb.height, fb.attachments.len(), fb.render_pass.raw)
+    }
+    if rx > fb_w.to_u64() || ry > fb_h.to_u64() {
+        fail .InvalidArgument
+    }
+    let sp_count: u32 = {
+        let rp = state.render_passes.get_checked_view(info.render_pass.raw)?
+        if fb_rp_raw != info.render_pass.raw && fb_att_count != rp.attachments.len() {
+            fail .InvalidArgument
+        }
+        if fb_att_count != rp.attachments.len() {
+            fail .InvalidArgument
+        }
+        let fb = state.framebuffers.get_checked_view(info.framebuffer.raw)?
+        for i in 0u64..rp.attachments.len() {
+            let a = rp.attachments[i]
+            let fba = fb.attachments[i]
+            if fba.format != a.format || fba.samples != a.samples {
+                fail .InvalidArgument
+            }
+            let is_ds = vulkan_types.vk_is_depth_stencil(a.format)
+            let needs_clear = a.load_op == vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR
+                || (is_ds && a.stencil_load_op == vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR)
+            if needs_clear {
+                if i >= info.clear_values.len() {
+                    fail .InvalidArgument
+                }
+                if is_ds && a.load_op == vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR {
+                    validate_clear_value_depth(info.clear_values[i])?
+                }
+            }
+            if fba.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS
+                && a.load_op == vulkan_types.VK_ATTACHMENT_LOAD_OP_LOAD {
+                fail .InvalidArgument
+            }
+        }
+        rp.subpasses.len().to_u32()
+    }
+    let cvs: Vec<ClearValue> = Vec.with_capacity(info.clear_values.len())
+    for i in 0u64..info.clear_values.len() {
+        cvs.push(info.clear_values[i])
+    }
+    let _ = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        obj.in_render_pass = true
+        obj.is_dynamic_rendering = false
+        obj.active_rp = info.render_pass
+        obj.active_subpass = 0
+        obj.active_subpass_count = sp_count
+    }
+    push_cmd(mut state, cb, .BeginRenderPass {
+        render_pass: info.render_pass
+        framebuffer: info.framebuffer
+        render_area: info.render_area
+        clear_values: move cvs
+    })?
+}
+
+/// Advance to the next subpass inside an active `VkRenderPass` instance.
+pub fn vk_cmd_next_subpass(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    contents: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording(state, cb, true)?
+    if contents != VK_SUBPASS_CONTENTS_INLINE {
+        fail vulkan_resources.err_feature_not_present()
+    }
+    let ok = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        if obj.is_dynamic_rendering || obj.active_subpass + 1 >= obj.active_subpass_count {
+            return false
+        }
+        obj.active_subpass += 1
+        obj.commands.push(.NextSubpass)
+        true
+    } ?? false
+    if !ok {
+        fail .InvalidArgument
+    }
+}
+
+/// End the active `VkRenderPass` instance on `cb`.
+pub fn vk_cmd_end_render_pass(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording(state, cb, true)?
+    let ok = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        if obj.is_dynamic_rendering || obj.active_subpass + 1 != obj.active_subpass_count {
+            return false
+        }
+        obj.in_render_pass = false
+        obj.active_rp = vulkan_types.VkRenderPass { raw: 0 }
+        obj.active_subpass = 0
+        obj.active_subpass_count = 0
+        obj.commands.push(.EndRenderPass)
+        true
+    } ?? false
+    if !ok {
+        fail .InvalidArgument
+    }
+}
+
+/// Begin a Vulkan 1.3 dynamic rendering instance on `cb`.
+pub fn vk_cmd_begin_rendering(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    info: RenderingInfo,
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    let _ = validate_rendering_info(dev, info)?
+    let _ = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        obj.in_render_pass = true
+        obj.is_dynamic_rendering = true
+        obj.active_rp = vulkan_types.VkRenderPass { raw: 0 }
+        obj.active_subpass = 0
+        obj.active_subpass_count = 1
+    }
+    push_cmd(mut state, cb, .BeginRendering { info: info.clone() })?
+}
+
+/// End the active Vulkan 1.3 dynamic rendering instance on `cb`.
+pub fn vk_cmd_end_rendering(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording(state, cb, true)?
+    let ok = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        if !obj.is_dynamic_rendering {
+            return false
+        }
+        obj.in_render_pass = false
+        obj.is_dynamic_rendering = false
+        obj.commands.push(.EndRendering)
+        true
+    } ?? false
+    if !ok {
+        fail .InvalidArgument
+    }
+}
+
+/// Bind a graphics or compute pipeline on `cb`.
+pub fn vk_cmd_bind_pipeline(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    bind_point: u32,
+    pipeline: vulkan_types.VkPipeline,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    if bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR {
+        fail vulkan_resources.err_extension_not_present()
+    }
+    if bind_point != vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS
+        && bind_point != vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE {
+        fail .InvalidArgument
+    }
+    let matches_kind = {
+        let p = state.pipelines.get_checked_view(pipeline.raw)?
+        match p {
+            .Graphics(_) => bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS
+            .Compute(_) => bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE
+        }
+    }
+    if !matches_kind {
+        fail .InvalidArgument
+    }
+    let _ = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        if bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS {
+            obj.has_gfx_pipeline = true
+        } else {
+            obj.has_comp_pipeline = true
+        }
+        obj.commands.push(.BindPipeline { bind_point, pipeline })
+    }
+}
+
+priv fn count_dynamic_descriptors_in_set(ds: vulkan_resources.DescriptorSetObj) -> u64 {
+    let total: u64 = 0
+    for k in 0u64..ds.bindings.len() {
+        let b = ds.bindings[k]
+        let is_dyn = b.descriptor_type == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+            || b.descriptor_type == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+        if is_dyn {
+            let cnt = if b.variable_count {
+                std.num.min(ds.variable_descriptor_count ?? b.descriptor_count, b.descriptor_count)
+            } else {
+                b.descriptor_count
+            }
+            total += cnt.to_u64()
+        }
+    }
+    total
+}
+
+/// Bind descriptor sets `first_set .. first_set + descriptor_sets.len()` with
+/// per-dynamic-buffer offsets validated for alignment (4-byte) and bounds.
+pub fn vk_cmd_bind_descriptor_sets(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    bind_point: u32,
+    layout: vulkan_types.VkPipelineLayout,
+    first_set: u32,
+    descriptor_sets: [vulkan_types.VkDescriptorSet],
+    dynamic_offsets: [u32],
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording_any(state, cb)?
+    if bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR {
+        fail vulkan_resources.err_extension_not_present()
+    }
+    if bind_point != vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS
+        && bind_point != vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE {
+        fail .InvalidArgument
+    }
+    let pl_set_count = {
+        let pl = dev.pipeline_layouts.get_checked_view(layout.raw)?
+        pl.set_layouts.len()
+    }
+    let end_set = checked_add_u64(first_set.to_u64(), descriptor_sets.len())?
+    if end_set > pl_set_count || end_set > MAX_BOUND_DESCRIPTOR_SETS.to_u64() {
+        fail .InvalidArgument
+    }
+    let bound: Vec<BoundDescriptorSet> = Vec.with_capacity(descriptor_sets.len())
+    let dyn_cursor: u64 = 0
+    for i in 0u64..descriptor_sets.len() {
+        let sh = descriptor_sets[i]
+        let ds = dev.descriptor_sets.get_checked_view(sh.raw)?
+        let need_dyn = count_dynamic_descriptors_in_set(ds)
+        let next_cursor = checked_add_u64(dyn_cursor, need_dyn)?
+        if next_cursor > dynamic_offsets.len() {
+            fail .InvalidArgument
+        }
+        let offs: Vec<u32> = Vec.with_capacity(need_dyn)
+        let local_c: u64 = 0
+        for k in 0u64..ds.bindings.len() {
+            let b = ds.bindings[k]
+            let is_dyn = b.descriptor_type == vulkan_types.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                || b.descriptor_type == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+            if !is_dyn {
+                continue
+            }
+            let cnt = if b.variable_count {
+                std.num.min(ds.variable_descriptor_count ?? b.descriptor_count, b.descriptor_count)
+            } else {
+                b.descriptor_count
+            }
+            for elem in 0u32..cnt {
+                let d_off = dynamic_offsets[dyn_cursor + local_c]
+                if (d_off % 4) != 0 {
+                    fail .InvalidAlignment
+                }
+                let key = (b.binding.to_u64() << 32) | elem.to_u64()
+                if ds.entries.get_view(key) is .Some(ent) && ent.kind == .Buffer && !ent.buffer_mtl.is_null() {
+                    let blen = ent.buffer_mtl.length()
+                    let base_end = checked_add_u64(ent.buffer_offset, d_off.to_u64())?
+                    let total_end = checked_add_u64(base_end, ent.buffer_range)?
+                    if total_end > blen {
+                        fail .InvalidArgument
+                    }
+                }
+                offs.push(d_off)
+                local_c += 1
+            }
+        }
+        dyn_cursor = next_cursor
+        bound.push(BoundDescriptorSet { set: sh, dynamic_offsets: move offs })
+    }
+    if dyn_cursor != dynamic_offsets.len() {
+        fail .InvalidArgument
+    }
+    push_cmd(mut state, cb, .BindDescriptorSets { bind_point, first_set, sets: move bound })?
+}
+
+/// Update push constant bytes `[offset, offset + data.len())`, validating
+/// 4-byte alignment, max push constant size, and coverage by `layout.push_constant_ranges`.
+pub fn vk_cmd_push_constants(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    layout: vulkan_types.VkPipelineLayout,
+    stage_flags: u32,
+    offset: u32,
+    data: [u8],
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording_any(state, cb)?
+    if stage_flags == 0 || (offset % 4) != 0 || data.is_empty() || (data.len() % 4) != 0 {
+        fail .InvalidArgument
+    }
+    if data.len() > MAX_PUSH_CONSTANTS_SIZE.to_u64() {
+        fail .InvalidArgument
+    }
+    let size_u32 = data.len().to_u32()
+    let end = checked_add_u32(offset, size_u32)?
+    if end > MAX_PUSH_CONSTANTS_SIZE {
+        fail .InvalidArgument
+    }
+    let pl = dev.pipeline_layouts.get_checked_view(layout.raw)?
+    let pos = offset
+    while pos < end {
+        let covered = for i in 0u64..pl.push_constant_ranges.len() {
+            let r = pl.push_constant_ranges[i]
+            if (r.stage_flags & stage_flags) != 0
+                && pos >= r.offset
+                && pos < r.offset + r.size {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered {
+            fail .InvalidArgument
+        }
+        pos += 4
+    }
+    let copy: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        copy.push(data[i])
+    }
+    push_cmd(mut state, cb, .PushConstants { stage_flags, offset, data: move copy })?
+}
+
+/// Bind vertex buffers starting at `first_binding`.
+pub fn vk_cmd_bind_vertex_buffers(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    first_binding: u32,
+    buffers: [vulkan_types.VkBuffer],
+    offsets: [u64],
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording_any(state, cb)?
+    if buffers.len() != offsets.len() || buffers.is_empty() {
+        fail .InvalidArgument
+    }
+    let end_b = checked_add_u64(first_binding.to_u64(), buffers.len())?
+    if end_b > MAX_VERTEX_BINDINGS.to_u64() {
+        fail .InvalidArgument
+    }
+    let bv: Vec<vulkan_types.VkBuffer> = Vec.with_capacity(buffers.len())
+    let ov: Vec<u64> = Vec.with_capacity(offsets.len())
+    for i in 0u64..buffers.len() {
+        let b = dev.buffers.get_checked_view(buffers[i].raw)?
+        if b.mtl.is_none() || offsets[i] >= b.size {
+            fail .InvalidArgument
+        }
+        bv.push(buffers[i])
+        ov.push(offsets[i])
+    }
+    push_cmd(mut state, cb, .BindVertexBuffers { first_binding, buffers: move bv, offsets: move ov })?
+}
+
+/// Bind an index buffer (`VK_INDEX_TYPE_UINT16` or `VK_INDEX_TYPE_UINT32`).
+pub fn vk_cmd_bind_index_buffer(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    buffer: vulkan_types.VkBuffer,
+    offset: u64,
+    index_type: u32,
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording_any(state, cb)?
+    let elem_align: u64 = if index_type == vulkan_types.VK_INDEX_TYPE_UINT16 {
+        2
+    } else if index_type == vulkan_types.VK_INDEX_TYPE_UINT32 {
+        4
+    } else if index_type == vulkan_types.VK_INDEX_TYPE_UINT8 || index_type == vulkan_types.VK_INDEX_TYPE_NONE_KHR {
+        fail vulkan_resources.err_feature_not_present()
+    } else {
+        fail .InvalidArgument
+    }
+    if (offset % elem_align) != 0 {
+        fail .InvalidAlignment
+    }
+    let rem = {
+        let b = dev.buffers.get_checked_view(buffer.raw)?
+        if b.mtl.is_none() || offset > b.size {
+            fail .InvalidArgument
+        }
+        b.size - offset
+    }
+    let _ = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        obj.has_index_buffer = true
+        obj.index_type = index_type
+        obj.index_remaining_bytes = rem
+        obj.commands.push(.BindIndexBuffer { buffer, offset, index_type })
+    }
+}
+
+/// Set dynamic viewports starting at `first_viewport`.
+pub fn vk_cmd_set_viewport(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    first_viewport: u32,
+    viewports: [vulkan_types.VkViewport],
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    if viewports.is_empty() || checked_add_u64(first_viewport.to_u64(), viewports.len())? > MAX_VIEWPORTS.to_u64() {
+        fail .InvalidArgument
+    }
+    let vps: Vec<vulkan_types.VkViewport> = Vec.with_capacity(viewports.len())
+    for i in 0u64..viewports.len() {
+        validate_viewport(viewports[i])?
+        vps.push(viewports[i])
+    }
+    push_cmd(mut state, cb, .SetViewport { first_viewport, viewports: move vps })?
+}
+
+/// Set dynamic scissor rectangles starting at `first_scissor`.
+pub fn vk_cmd_set_scissor(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    first_scissor: u32,
+    scissors: [vulkan_types.VkRect2D],
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    if scissors.is_empty() || checked_add_u64(first_scissor.to_u64(), scissors.len())? > MAX_SCISSORS.to_u64() {
+        fail .InvalidArgument
+    }
+    let scs: Vec<vulkan_types.VkRect2D> = Vec.with_capacity(scissors.len())
+    for i in 0u64..scissors.len() {
+        validate_scissor(scissors[i])?
+        scs.push(scissors[i])
+    }
+    push_cmd(mut state, cb, .SetScissor { first_scissor, scissors: move scs })?
+}
+
+/// Set dynamic blend constants `[r, g, b, a]`.
+pub fn vk_cmd_set_blend_constants(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    constants: [f32; 4],
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    push_cmd(mut state, cb, .SetBlendConstants { constants })?
+}
+
+/// Set dynamic stencil reference value for `face_mask` (`FRONT`, `BACK`, or `FRONT_AND_BACK`).
+pub fn vk_cmd_set_stencil_reference(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    face_mask: u32,
+    reference: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    if face_mask == 0 || face_mask > VK_STENCIL_FACE_FRONT_AND_BACK {
+        fail .InvalidArgument
+    }
+    push_cmd(mut state, cb, .SetStencilReference { face_mask, reference: reference & 0xFF })?
+}
+
+/// Set dynamic cull mode (`VK_CULL_MODE_*`).
+pub fn vk_cmd_set_cull_mode(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    cull_mode: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    if cull_mode > vulkan_types.VK_CULL_MODE_FRONT_AND_BACK {
+        fail .InvalidArgument
+    }
+    push_cmd(mut state, cb, .SetCullMode { cull_mode })?
+}
+
+/// Set dynamic front-face winding (`VK_FRONT_FACE_*`).
+pub fn vk_cmd_set_front_face(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    front_face: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    if front_face > vulkan_types.VK_FRONT_FACE_CLOCKWISE {
+        fail .InvalidArgument
+    }
+    push_cmd(mut state, cb, .SetFrontFace { front_face })?
+}
+
+/// Set dynamic primitive topology (`VK_PRIMITIVE_TOPOLOGY_*`).
+pub fn vk_cmd_set_primitive_topology(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    topology: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    let _ = validate_topology(topology)?
+    push_cmd(mut state, cb, .SetPrimitiveTopology { topology })?
+}
+
+/// Record a non-indexed draw call (must be inside a render pass with a graphics pipeline bound).
+pub fn vk_cmd_draw(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording(state, cb, true)?
+    let has_pso = {
+        let obj = state.command_buffers.get_checked_view(cb.raw)?
+        obj.has_gfx_pipeline
+    }
+    if !has_pso {
+        fail .InvalidArgument
+    }
+    push_cmd(mut state, cb, .Draw { vertex_count, instance_count, first_vertex, first_instance })?
+}
+
+/// Record an indexed draw call (must be inside a render pass with graphics pipeline & index buffer).
+pub fn vk_cmd_draw_indexed(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    vertex_offset: i32,
+    first_instance: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording(state, cb, true)?
+    let (has_pso, has_ib, idx_type, rem) = {
+        let obj = state.command_buffers.get_checked_view(cb.raw)?
+        (obj.has_gfx_pipeline, obj.has_index_buffer, obj.index_type, obj.index_remaining_bytes)
+    }
+    if !has_pso || !has_ib {
+        fail .InvalidArgument
+    }
+    let elem_sz: u64 = if idx_type == vulkan_types.VK_INDEX_TYPE_UINT16 { 2 } else { 4 }
+    let byte_off = checked_mul_u64(first_index.to_u64(), elem_sz)?
+    let byte_len = checked_mul_u64(index_count.to_u64(), elem_sz)?
+    let byte_end = checked_add_u64(byte_off, byte_len)?
+    if byte_end > rem {
+        fail .InvalidArgument
+    }
+    push_cmd(mut state, cb, .DrawIndexed {
+        index_count, instance_count, first_index, vertex_offset, first_instance,
+    })?
+}
+
+/// Record a compute dispatch (must be outside a render pass with a compute pipeline bound).
+pub fn vk_cmd_dispatch(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    group_count_x: u32,
+    group_count_y: u32,
+    group_count_z: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording(state, cb, false)?
+    let has_pso = {
+        let obj = state.command_buffers.get_checked_view(cb.raw)?
+        obj.has_comp_pipeline
+    }
+    if !has_pso {
+        fail .InvalidArgument
+    }
+    push_cmd(mut state, cb, .Dispatch { group_count_x, group_count_y, group_count_z })?
+}
+
+/// Copy buffer regions (outside a render pass).
+pub fn vk_cmd_copy_buffer(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    src_buffer: vulkan_types.VkBuffer,
+    dst_buffer: vulkan_types.VkBuffer,
+    regions: [vulkan_types.VkBufferCopy],
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    let src_sz = {
+        let b = dev.buffers.get_checked_view(src_buffer.raw)?
+        if b.mtl.is_none() { fail .InvalidArgument }
+        b.size
+    }
+    let dst_sz = {
+        let b = dev.buffers.get_checked_view(dst_buffer.raw)?
+        if b.mtl.is_none() { fail .InvalidArgument }
+        b.size
+    }
+    let regs: Vec<vulkan_types.VkBufferCopy> = Vec.with_capacity(regions.len())
+    for i in 0u64..regions.len() {
+        let r = regions[i]
+        if r.size == 0 {
+            fail .InvalidArgument
+        }
+        if checked_add_u64(r.src_offset, r.size)? > src_sz
+            || checked_add_u64(r.dst_offset, r.size)? > dst_sz {
+            fail .InvalidArgument
+        }
+        regs.push(r)
+    }
+    if regs.is_empty() {
+        return
+    }
+    push_cmd(mut state, cb, .CopyBuffer { src: src_buffer, dst: dst_buffer, regions: move regs })?
+}
+
+/// Copy data from `src_buffer` into `dst_image` (outside a render pass).
+pub fn vk_cmd_copy_buffer_to_image(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    src_buffer: vulkan_types.VkBuffer,
+    dst_image: vulkan_types.VkImage,
+    _dst_image_layout: u32,
+    regions: [vulkan_types.VkBufferImageCopy],
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    let buf_sz = {
+        let b = dev.buffers.get_checked_view(src_buffer.raw)?
+        if b.mtl.is_none() { fail .InvalidArgument }
+        b.size
+    }
+    {
+        let img = dev.images.get_checked_view(dst_image.raw)?
+        if img.texture.is_none() || img.samples != 1 { fail .InvalidArgument }
+        for i in 0u64..regions.len() {
+            let _ = validate_buffer_image_copy_region(buf_sz, img, regions[i])?
+        }
+    }
+    if regions.is_empty() {
+        return
+    }
+    let regs: Vec<vulkan_types.VkBufferImageCopy> = Vec.with_capacity(regions.len())
+    for i in 0u64..regions.len() { regs.push(regions[i]) }
+    push_cmd(mut state, cb, .CopyBufferToImage { src: src_buffer, dst: dst_image, regions: move regs })?
+}
+
+/// Copy data from `src_image` into `dst_buffer` (outside a render pass).
+pub fn vk_cmd_copy_image_to_buffer(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    src_image: vulkan_types.VkImage,
+    _src_image_layout: u32,
+    dst_buffer: vulkan_types.VkBuffer,
+    regions: [vulkan_types.VkBufferImageCopy],
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    let buf_sz = {
+        let b = dev.buffers.get_checked_view(dst_buffer.raw)?
+        if b.mtl.is_none() { fail .InvalidArgument }
+        b.size
+    }
+    {
+        let img = dev.images.get_checked_view(src_image.raw)?
+        if img.texture.is_none() || img.samples != 1 { fail .InvalidArgument }
+        for i in 0u64..regions.len() {
+            let _ = validate_buffer_image_copy_region(buf_sz, img, regions[i])?
+        }
+    }
+    if regions.is_empty() {
+        return
+    }
+    let regs: Vec<vulkan_types.VkBufferImageCopy> = Vec.with_capacity(regions.len())
+    for i in 0u64..regions.len() { regs.push(regions[i]) }
+    push_cmd(mut state, cb, .CopyImageToBuffer { src: src_image, dst: dst_buffer, regions: move regs })?
+}
+
+/// Copy image subresource regions between `src_image` and `dst_image` (outside a render pass).
+pub fn vk_cmd_copy_image(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    src_image: vulkan_types.VkImage,
+    _src_image_layout: u32,
+    dst_image: vulkan_types.VkImage,
+    _dst_image_layout: u32,
+    regions: [vulkan_types.VkImageCopy],
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    {
+        let src = dev.images.get_checked_view(src_image.raw)?
+        let dst = dev.images.get_checked_view(dst_image.raw)?
+        if src.texture.is_none() || dst.texture.is_none() || src.samples != dst.samples {
+            fail .InvalidArgument
+        }
+        let s_asp = vulkan_types.vk_format_aspect_flags(src.format)
+        let d_asp = vulkan_types.vk_format_aspect_flags(dst.format)
+        for i in 0u64..regions.len() {
+            let r = regions[i]
+            if r.src_subresource.aspect_mask == 0
+                || r.src_subresource.aspect_mask != r.dst_subresource.aspect_mask
+                || (r.src_subresource.aspect_mask & (std.u32.MAX ^ s_asp)) != 0
+                || (r.dst_subresource.aspect_mask & (std.u32.MAX ^ d_asp)) != 0 {
+                fail .InvalidArgument
+            }
+            if r.extent.width == 0 || r.extent.height == 0 || r.extent.depth == 0 {
+                fail .InvalidArgument
+            }
+            if r.src_subresource.mip_level >= src.mip_levels || r.dst_subresource.mip_level >= dst.mip_levels {
+                fail .InvalidArgument
+            }
+            let sl = resolve_remaining_u32(
+                src.array_layers, r.src_subresource.base_array_layer,
+                r.src_subresource.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS,
+            )?
+            let dl = resolve_remaining_u32(
+                dst.array_layers, r.dst_subresource.base_array_layer,
+                r.dst_subresource.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS,
+            )?
+            if sl != dl {
+                fail .InvalidArgument
+            }
+            let se = vulkan_types.vk_mip_extent(src.extent, r.src_subresource.mip_level)
+            let de = vulkan_types.vk_mip_extent(dst.extent, r.dst_subresource.mip_level)
+            if checked_add_i32_to_u32(r.src_offset.x, r.extent.width)? > se.width.to_u64()
+                || checked_add_i32_to_u32(r.src_offset.y, r.extent.height)? > se.height.to_u64()
+                || checked_add_i32_to_u32(r.src_offset.z, r.extent.depth)? > se.depth.to_u64()
+                || checked_add_i32_to_u32(r.dst_offset.x, r.extent.width)? > de.width.to_u64()
+                || checked_add_i32_to_u32(r.dst_offset.y, r.extent.height)? > de.height.to_u64()
+                || checked_add_i32_to_u32(r.dst_offset.z, r.extent.depth)? > de.depth.to_u64() {
+                fail .InvalidArgument
+            }
+        }
+    }
+    if regions.is_empty() {
+        return
+    }
+    let regs: Vec<vulkan_types.VkImageCopy> = Vec.with_capacity(regions.len())
+    for i in 0u64..regions.len() { regs.push(regions[i].clone()) }
+    push_cmd(mut state, cb, .CopyImage { src: src_image, dst: dst_image, regions: move regs })?
+}
+
+/// Fill `[dst_offset, dst_offset + size)` with the 32-bit pattern `data` (outside a render pass).
+///
+/// Uses `ComputeEncoder.fill_buffer` when all four bytes of `data` are identical,
+/// and dispatches a cached internal 32-bit MSL fill kernel otherwise.
+pub fn vk_cmd_fill_buffer(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    dst_buffer: vulkan_types.VkBuffer,
+    dst_offset: u64,
+    size: u64,
+    data: u32,
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    if (dst_offset % 4) != 0 {
+        fail .InvalidAlignment
+    }
+    let buf_sz = {
+        let b = dev.buffers.get_checked_view(dst_buffer.raw)?
+        if b.mtl.is_none() { fail .InvalidArgument }
+        b.size
+    }
+    let resolved = resolve_buffer_range(buf_sz, dst_offset, size, true)?
+    if size != vulkan_types.VK_WHOLE_SIZE && (resolved % 4) != 0 {
+        fail .InvalidAlignment
+    }
+    if resolved == 0 {
+        return
+    }
+    push_cmd(mut state, cb, .FillBuffer { dst: dst_buffer, dst_offset, size: resolved, data })?
+}
+
+/// Inline update of up to 65,536 bytes into `dst_buffer` at 4-byte-aligned `dst_offset`.
+pub fn vk_cmd_update_buffer(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    dst_buffer: vulkan_types.VkBuffer,
+    dst_offset: u64,
+    data: [u8],
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    if (dst_offset % 4) != 0 || data.is_empty() || (data.len() % 4) != 0 || data.len() > MAX_UPDATE_BUFFER_SIZE {
+        fail .InvalidArgument
+    }
+    let buf_sz = {
+        let b = dev.buffers.get_checked_view(dst_buffer.raw)?
+        if b.mtl.is_none() { fail .InvalidArgument }
+        b.size
+    }
+    if checked_add_u64(dst_offset, data.len())? > buf_sz {
+        fail .InvalidArgument
+    }
+    let copy: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() { copy.push(data[i]) }
+    push_cmd(mut state, cb, .UpdateBuffer { dst: dst_buffer, dst_offset, data: move copy })?
+}
+
+/// Clear subresource ranges of a color `VkImage` (outside a render pass).
+pub fn vk_cmd_clear_color_image(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    image: vulkan_types.VkImage,
+    _image_layout: u32,
+    color: ClearColor,
+    ranges: [vulkan_types.VkImageSubresourceRange],
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    {
+        let img = dev.images.get_checked_view(image.raw)?
+        if img.texture.is_none() || vulkan_types.vk_is_depth_stencil(img.format)
+            || vulkan_types.vk_is_compressed(img.format) {
+            fail .InvalidArgument
+        }
+        for i in 0u64..ranges.len() {
+            let r = ranges[i]
+            if r.aspect_mask != vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT {
+                fail .InvalidArgument
+            }
+            let _ = resolve_remaining_u32(
+                img.mip_levels, r.base_mip_level, r.level_count, vulkan_types.VK_REMAINING_MIP_LEVELS,
+            )?
+            let _ = resolve_remaining_u32(
+                img.array_layers, r.base_array_layer, r.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS,
+            )?
+        }
+    }
+    if ranges.is_empty() {
+        return
+    }
+    let rs: Vec<vulkan_types.VkImageSubresourceRange> = Vec.with_capacity(ranges.len())
+    for i in 0u64..ranges.len() { rs.push(ranges[i]) }
+    push_cmd(mut state, cb, .ClearColorImage { image, color, ranges: move rs })?
+}
+
+/// Clear subresource ranges of a depth/stencil `VkImage` (outside a render pass),
+/// preserving any unrequested aspect on combined depth/stencil formats.
+pub fn vk_cmd_clear_depth_stencil_image(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    image: vulkan_types.VkImage,
+    _image_layout: u32,
+    depth_stencil: vulkan_types.VkClearDepthStencilValue,
+    ranges: [vulkan_types.VkImageSubresourceRange],
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    {
+        let img = dev.images.get_checked_view(image.raw)?
+        if img.texture.is_none() || !vulkan_types.vk_is_depth_stencil(img.format) {
+            fail .InvalidArgument
+        }
+        let allowed = vulkan_types.vk_format_aspect_flags(img.format)
+        for i in 0u64..ranges.len() {
+            let r = ranges[i]
+            if r.aspect_mask == 0 || (r.aspect_mask & (std.u32.MAX ^ allowed)) != 0 {
+                fail .InvalidArgument
+            }
+            if (r.aspect_mask & vulkan_types.VK_IMAGE_ASPECT_DEPTH_BIT) != 0 {
+                if !std.f32.is_finite(depth_stencil.depth)
+                    || depth_stencil.depth < 0.0f32 || depth_stencil.depth > 1.0f32 {
+                    fail .InvalidArgument
+                }
+            }
+            let _ = resolve_remaining_u32(
+                img.mip_levels, r.base_mip_level, r.level_count, vulkan_types.VK_REMAINING_MIP_LEVELS,
+            )?
+            let _ = resolve_remaining_u32(
+                img.array_layers, r.base_array_layer, r.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS,
+            )?
+        }
+    }
+    if ranges.is_empty() {
+        return
+    }
+    let rs: Vec<vulkan_types.VkImageSubresourceRange> = Vec.with_capacity(ranges.len())
+    for i in 0u64..ranges.len() { rs.push(ranges[i]) }
+    push_cmd(mut state, cb, .ClearDepthStencilImage { image, depth_stencil, ranges: move rs })?
+}
+
+/// Record a Vulkan 1.0 pipeline barrier lowered conservatively to Metal 4 hazard barriers.
+pub fn vk_cmd_pipeline_barrier(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    src_stage_mask: u32,
+    dst_stage_mask: u32,
+    dependency_flags: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    let allowed = VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT | VK_DEPENDENCY_VIEW_LOCAL_BIT
+    if (dependency_flags & (std.u32.MAX ^ allowed)) != 0 {
+        fail .InvalidArgument
+    }
+    push_cmd(mut state, cb, .PipelineBarrier {
+        src_stage_mask: src_stage_mask.to_u64()
+        dst_stage_mask: dst_stage_mask.to_u64()
+    })?
+}
+
+/// Record a Vulkan 1.3 `synchronization2` pipeline barrier.
+pub fn vk_cmd_pipeline_barrier2(
+    mut state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    info: DependencyInfo,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    let allowed = VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT | VK_DEPENDENCY_VIEW_LOCAL_BIT
+    if (info.dependency_flags & (std.u32.MAX ^ allowed)) != 0 {
+        fail .InvalidArgument
+    }
+    let src_mask: u64 = 0
+    let dst_mask: u64 = 0
+    for i in 0u64..info.memory_barriers.len() {
+        src_mask |= info.memory_barriers[i].src_stage_mask
+        dst_mask |= info.memory_barriers[i].dst_stage_mask
+    }
+    for i in 0u64..info.buffer_barriers.len() {
+        src_mask |= info.buffer_barriers[i].src_stage_mask
+        dst_mask |= info.buffer_barriers[i].dst_stage_mask
+    }
+    for i in 0u64..info.image_barriers.len() {
+        src_mask |= info.image_barriers[i].src_stage_mask
+        dst_mask |= info.image_barriers[i].dst_stage_mask
+    }
+    push_cmd(mut state, cb, .PipelineBarrier { src_stage_mask: src_mask, dst_stage_mask: dst_mask })?
+}
+
+// ---------------------------------------------------------------------------
+// Deferred command stubs (honest Vulkan error codes)
+// ---------------------------------------------------------------------------
+
+pub fn vk_cmd_draw_mesh_tasks_ext(
+    state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    _group_count_x: u32,
+    _group_count_y: u32,
+    _group_count_z: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    fail vulkan_resources.err_extension_not_present()
+}
+
+pub fn vk_cmd_trace_rays_khr(
+    state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    _width: u32,
+    _height: u32,
+    _depth: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    fail vulkan_resources.err_extension_not_present()
+}
+
+pub fn vk_cmd_build_acceleration_structures_khr(
+    state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    fail vulkan_resources.err_extension_not_present()
+}
+
+pub fn vk_cmd_begin_query(
+    state: VulkanPipelineState,
+    cb: vulkan_types.VkCommandBuffer,
+    _query_pool: vulkan_types.VkQueryPool,
+    _query: u32,
+    _flags: u32,
+) fails { vulkan_types.VkError } {
+    ensure_cb_recording_any(state, cb)?
+    fail vulkan_resources.err_feature_not_present()
+}
+
+// ---------------------------------------------------------------------------
+// Lowering engine (`vk_end_command_buffer`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct BoundVertexBuffer {
+    buffer: vulkan_types.VkBuffer
+    offset: u64
+    gpu_addr: u64
+}
+
+priv struct LowerCtx {
+    cb: port_metal4.CommandBuffer
+    allocator: port_metal4.CommandAllocator
+    keep_alive: Vec<port_metal4.MtlHandle>
+    staging_buffers: Vec<port_metal4.Buffer>
+    stage_cur_buf: Option<port_metal4.Buffer>
+    stage_cur_pos: u64
+    stage_cur_cap: u64
+    render_enc: Option<port_metal4.RenderEncoder>
+    render_arg_tbl: Option<port_metal4.ArgumentTable>
+    render_width: u32
+    render_height: u32
+    compute_enc: Option<port_metal4.ComputeEncoder>
+    compute_arg_tbl: Option<port_metal4.ArgumentTable>
+    compute_dirty: bool
+    compute_wrote: bool
+    render_wrote: bool
+    pending_queue_after: u64
+    // Active render pass state (for `vkCmdNextSubpass`)
+    active_rp: vulkan_types.VkRenderPass
+    active_fb: vulkan_types.VkFramebuffer
+    active_subpass: u32
+    active_render_area: vulkan_types.VkRect2D
+    active_clear_values: Vec<ClearValue>
+    // Bound graphics & compute state
+    gfx_pipeline: Option<vulkan_types.VkPipeline>
+    comp_pipeline: Option<vulkan_types.VkPipeline>
+    gfx_sets: Map<u32, BoundDescriptorSet>
+    comp_sets: Map<u32, BoundDescriptorSet>
+    vertex_buffers: Map<u32, BoundVertexBuffer>
+    index_buffer: Option<(u64, u64, u32)> // (gpu_addr, remaining_bytes, index_type)
+    push_constants: Vec<u8>
+    push_const_high_water: u32
+    push_const_uploaded_len: u32
+    push_const_gpu_addr: u64
+    push_const_dirty: bool
+    // Dynamic graphics state overrides
+    dyn_viewports: Vec<vulkan_types.VkViewport>
+    dyn_scissors: Vec<vulkan_types.VkRect2D>
+    dyn_blend_constants: Option<[f32; 4]>
+    dyn_front_stencil_ref: Option<u32>
+    dyn_back_stencil_ref: Option<u32>
+    dyn_cull_mode: Option<u32>
+    dyn_front_face: Option<u32>
+    dyn_topology: Option<u32>
+    gfx_state_dirty: bool
+    comp_state_dirty: bool
+}
+
+priv fn LowerCtx.new(
+    dev: vulkan_resources.VulkanDevice,
+) -> LowerCtx needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let alloc = try { port_metal4.CommandAllocator.new(dev.mtl.dev)? } catch {
+        _ => fail vulkan_resources.err_out_of_host_memory()
+    }
+    let cb = match (try port_metal4.CommandBuffer.new(dev.mtl.dev)) {
+        .Ok(c) => c
+        .Err(_) => {
+            port_metal4.release(alloc.handle())
+            fail vulkan_resources.err_out_of_host_memory()
+        }
+    }
+    cb.begin(alloc)
+    let pc: Vec<u8> = Vec.with_capacity(MAX_PUSH_CONSTANTS_SIZE.to_u64())
+    for _ in 0u32..MAX_PUSH_CONSTANTS_SIZE {
+        pc.push(0u8)
+    }
+    LowerCtx {
+        cb: cb
+        allocator: alloc
+        keep_alive: []
+        staging_buffers: []
+        stage_cur_buf: .None
+        stage_cur_pos: 0
+        stage_cur_cap: 0
+        render_enc: .None
+        render_arg_tbl: .None
+        render_width: 0
+        render_height: 0
+        compute_enc: .None
+        compute_arg_tbl: .None
+        compute_dirty: false
+        compute_wrote: false
+        render_wrote: false
+        pending_queue_after: MTL_ALL_ACTIVE_STAGES
+        active_rp: vulkan_types.VkRenderPass { raw: 0 }
+        active_fb: vulkan_types.VkFramebuffer { raw: 0 }
+        active_subpass: 0
+        active_render_area: vulkan_types.VkRect2D {}
+        active_clear_values: []
+        gfx_pipeline: .None
+        comp_pipeline: .None
+        gfx_sets: Map.new()
+        comp_sets: Map.new()
+        vertex_buffers: Map.new()
+        index_buffer: .None
+        push_constants: move pc
+        push_const_high_water: 0
+        push_const_uploaded_len: 0
+        push_const_gpu_addr: 0
+        push_const_dirty: false
+        dyn_viewports: []
+        dyn_scissors: []
+        dyn_blend_constants: .None
+        dyn_front_stencil_ref: .None
+        dyn_back_stencil_ref: .None
+        dyn_cull_mode: .None
+        dyn_front_face: .None
+        dyn_topology: .None
+        gfx_state_dirty: true
+        comp_state_dirty: true
+    }
+}
+
+priv fn LowerCtx.stage_bytes(
+    mut ctx: LowerCtx,
+    dev: vulkan_resources.VulkanDevice,
+    bytes: [u8],
+    align: u64,
+) -> (port_metal4.Buffer, u64, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let need = std.num.max(bytes.len(), 16u64)
+    let eff_align = std.num.max(align, 16u64)
+    let fits = if ctx.stage_cur_buf.is_some() {
+        let off = vulkan_resources.align_up_u64(ctx.stage_cur_pos, eff_align)?
+        checked_add_u64(off, need)? <= ctx.stage_cur_cap
+    } else {
+        false
+    }
+    if !fits {
+        let cap = std.num.max(need, STAGING_CHUNK_MIN_BYTES)
+        let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+        let buf = try { port_metal4.Buffer.new(dev.mtl.dev, cap, opts, "vk-cmd-staging")? } catch {
+            _ => fail vulkan_resources.err_out_of_device_memory()
+        }
+        dev.mtl.add_resident(buf.handle())
+        ctx.staging_buffers.push(buf)
+        ctx.stage_cur_buf = .Some(buf)
+        ctx.stage_cur_pos = 0
+        ctx.stage_cur_cap = buf.length()
+    }
+    let .Some(buf) = ctx.stage_cur_buf else {
+        fail vulkan_resources.err_out_of_device_memory()
+    }
+    let off = vulkan_resources.align_up_u64(ctx.stage_cur_pos, eff_align)?
+    ctx.stage_cur_pos = checked_add_u64(off, need)?
+    if !bytes.is_empty() {
+        try { buf.write(off, bytes)? } catch {
+            e => fail vulkan_resources.err_from_metal(e)
+        }
+    }
+    let va = checked_add_u64(buf.gpu_address(), off)?
+    (buf, off, va)
+}
+
+priv fn LowerCtx.close_compute_encoder(mut ctx: LowerCtx) needs { port_metal4.Metal4Ffi } {
+    if ctx.compute_enc is .Some(ce) {
+        if ctx.compute_wrote {
+            port_metal4.encoder_barrier_after_stages(
+                ce.handle(), MTL_COMPUTE_BARRIER_STAGES, MTL_ALL_ACTIVE_STAGES,
+                port_metal4.VISIBILITY_DEVICE,
+            )
+            ctx.pending_queue_after |= MTL_COMPUTE_BARRIER_STAGES
+        }
+        ce.end()
+        port_metal4.release(ce.handle())
+        ctx.compute_enc = .None
+        ctx.compute_dirty = false
+        ctx.compute_wrote = false
+        ctx.comp_state_dirty = true
+    }
+}
+
+priv fn LowerCtx.close_render_encoder(mut ctx: LowerCtx) needs { port_metal4.Metal4Ffi } {
+    if ctx.render_enc is .Some(re) {
+        if ctx.render_wrote {
+            port_metal4.encoder_barrier_after_stages(
+                re.handle(), port_metal4.STAGE_FRAGMENT, MTL_ALL_ACTIVE_STAGES,
+                port_metal4.VISIBILITY_DEVICE,
+            )
+            ctx.pending_queue_after |= port_metal4.STAGE_FRAGMENT
+        }
+        re.end()
+        port_metal4.release(re.handle())
+        ctx.render_enc = .None
+        ctx.render_wrote = false
+        ctx.gfx_state_dirty = true
+    }
+}
+
+priv fn LowerCtx.close_active_encoders(mut ctx: LowerCtx) needs { port_metal4.Metal4Ffi } {
+    ctx.close_compute_encoder()
+    ctx.close_render_encoder()
+}
+
+/// Ensure a compute encoder is open and insert an explicit intra-encoder barrier
+/// if a prior compute/blit op executed in the same encoder without an intervening barrier.
+priv fn LowerCtx.ensure_compute_for_op(
+    mut ctx: LowerCtx,
+) -> port_metal4.ComputeEncoder needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    ctx.close_render_encoder()
+    if ctx.compute_enc is .Some(ce) {
+        if ctx.compute_dirty {
+            port_metal4.encoder_barrier_after_encoder_stages(
+                ce.handle(), MTL_COMPUTE_BARRIER_STAGES, MTL_COMPUTE_BARRIER_STAGES,
+                port_metal4.VISIBILITY_DEVICE,
+            )
+            ctx.compute_dirty = false
+        }
+        ctx.compute_wrote = true
+        return ce
+    }
+    let ce = try { ctx.cb.compute_encoder()? } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    if ctx.pending_queue_after != 0 {
+        port_metal4.encoder_barrier_after_queue_stages(
+            ce.handle(), ctx.pending_queue_after, MTL_COMPUTE_BARRIER_STAGES,
+            port_metal4.VISIBILITY_DEVICE,
+        )
+        ctx.pending_queue_after = 0
+    }
+    ctx.compute_enc = .Some(ce)
+    ctx.compute_dirty = false
+    ctx.compute_wrote = true
+    ctx.comp_state_dirty = true
+    ce
+}
+
+priv fn LowerCtx.ensure_render_arg_table(
+    mut ctx: LowerCtx,
+    dev: vulkan_resources.VulkanDevice,
+) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if ctx.render_arg_tbl is .Some(tbl) {
+        return tbl
+    }
+    let tflags = port_metal4.ArgumentTableFlags {
+        init_bindings: true
+        support_attr_strides: false
+    }
+    let tbl = try {
+        port_metal4.ArgumentTable.new_v2(
+            dev.mtl.dev,
+            vulkan_resources.MAX_ARG_TABLE_BUFFERS,
+            vulkan_resources.MAX_ARG_TABLE_TEXTURES,
+            vulkan_resources.MAX_ARG_TABLE_SAMPLERS,
+            tflags,
+            "vk-gfx-argtbl",
+        )?
+    } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    ctx.keep_alive.push(tbl.handle())
+    ctx.render_arg_tbl = .Some(tbl)
+    tbl
+}
+
+priv fn LowerCtx.ensure_compute_arg_table(
+    mut ctx: LowerCtx,
+    dev: vulkan_resources.VulkanDevice,
+) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if ctx.compute_arg_tbl is .Some(tbl) {
+        return tbl
+    }
+    let tflags = port_metal4.ArgumentTableFlags {
+        init_bindings: true
+        support_attr_strides: false
+    }
+    let tbl = try {
+        port_metal4.ArgumentTable.new_v2(
+            dev.mtl.dev,
+            vulkan_resources.MAX_ARG_TABLE_BUFFERS,
+            vulkan_resources.MAX_ARG_TABLE_TEXTURES,
+            vulkan_resources.MAX_ARG_TABLE_SAMPLERS,
+            tflags,
+            "vk-comp-argtbl",
+        )?
+    } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    ctx.keep_alive.push(tbl.handle())
+    ctx.compute_arg_tbl = .Some(tbl)
+    tbl
+}
+
+priv fn LowerCtx.flush_push_constants(
+    mut ctx: LowerCtx,
+    dev: vulkan_resources.VulkanDevice,
+    min_len: u32,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let want = std.num.max(ctx.push_const_high_water, min_len)
+    if want == 0 {
+        return 0
+    }
+    if ctx.push_const_dirty || ctx.push_const_gpu_addr == 0 || want > ctx.push_const_uploaded_len {
+        let len_u64 = want.to_u64()
+        let (_, _, va) = ctx.stage_bytes(dev, ctx.push_constants[0..len_u64], 16)?
+        ctx.push_const_gpu_addr = va
+        ctx.push_const_uploaded_len = want
+        ctx.push_const_dirty = false
+    }
+    ctx.push_const_gpu_addr
+}
+
+priv fn retain_descriptor_set_resources(
+    dev: vulkan_resources.VulkanDevice,
+    set: vulkan_types.VkDescriptorSet,
+    mut keep_alive: Vec<port_metal4.MtlHandle>,
+) needs { port_metal4.Metal4Ffi } {
+    let .Some(ds) = dev.descriptor_sets.get_view(set.raw) else {
+        return
+    }
+    let vals = ds.entries.values_view()
+    for i in 0u64..vals.len() {
+        let e = vals[i]
+        if !e.buffer_mtl.is_null() { keep_alive.push(port_metal4.retain(e.buffer_mtl.handle())) }
+        if !e.texture_mtl.is_null() { keep_alive.push(port_metal4.retain(e.texture_mtl.handle())) }
+        if !e.sampler_mtl.is_null() { keep_alive.push(port_metal4.retain(e.sampler_mtl.handle())) }
+    }
+}
+
+priv fn open_render_pass_subpass(
+    state: VulkanPipelineState,
+    mut ctx: LowerCtx,
+    rp_h: vulkan_types.VkRenderPass,
+    fb_h: vulkan_types.VkFramebuffer,
+    subpass_idx: u32,
+    render_area: vulkan_types.VkRect2D,
+    clear_values: [ClearValue],
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    ctx.close_active_encoders()
+    let rp = state.render_passes.get_checked_view(rp_h.raw)?
+    let fb = state.framebuffers.get_checked_view(fb_h.raw)?
+    let sp = rp.subpasses[subpass_idx.to_u64()]
+
+    let colors: Vec<port_metal4.RenderPassColorDescV2> = Vec.with_capacity(sp.color_attachments.len())
+    for ci in 0u64..sp.color_attachments.len() {
+        let att_idx = sp.color_attachments[ci]
+        if att_idx == vulkan_types.VK_ATTACHMENT_UNUSED {
+            colors.push(port_metal4.RenderPassColorDescV2 {
+                texture: port_metal4.Texture.null()
+                level: 0
+                slice: 0
+                depth_plane: 0
+                load_action: port_metal4.LOAD_ACTION_DONT_CARE
+                store_action: port_metal4.STORE_ACTION_DONT_CARE
+                _pad: 0
+                resolve_texture: port_metal4.Texture.null()
+                resolve_level: 0
+                resolve_slice: 0
+                resolve_depth_plane: 0
+                _pad2: 0
+                clear_r: 0.0
+                clear_g: 0.0
+                clear_b: 0.0
+                clear_a: 0.0
+            })
+            continue
+        }
+        let ad = rp.attachments[att_idx.to_u64()]
+        let fba = fb.attachments[att_idx.to_u64()]
+        ctx.keep_alive.push(port_metal4.retain(fba.texture.handle()))
+        let first_use = rp.is_first_use(att_idx, subpass_idx)
+        let after_use = rp.used_after(att_idx, subpass_idx)
+        let load_act = if first_use {
+            vulkan_types.vk_load_op(ad.load_op)
+        } else {
+            port_metal4.LOAD_ACTION_LOAD
+        }
+        let res_tex = if ci < sp.resolve_attachments.len() && sp.resolve_attachments[ci] != vulkan_types.VK_ATTACHMENT_UNUSED {
+            let r_fba = fb.attachments[sp.resolve_attachments[ci].to_u64()]
+            ctx.keep_alive.push(port_metal4.retain(r_fba.texture.handle()))
+            r_fba.texture
+        } else {
+            port_metal4.Texture.null()
+        }
+        let has_res = !res_tex.is_null()
+        let eff_store_vk = if after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.store_op }
+        let store_act = resolve_store_action(eff_store_vk, fba.storage_mode, has_res)
+        let (cr, cg, cb_v, ca_v): (f64, f64, f64, f64) = if load_act == port_metal4.LOAD_ACTION_CLEAR && att_idx.to_u64() < clear_values.len() {
+            match clear_values[att_idx.to_u64()] {
+                .Color(cc) => clear_color_to_f64(cc, ad.format)
+                .DepthStencil { .. } => (0.0, 0.0, 0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        }
+        colors.push(port_metal4.RenderPassColorDescV2 {
+            texture: fba.texture
+            level: 0
+            slice: 0
+            depth_plane: 0
+            load_action: load_act
+            store_action: store_act
+            _pad: 0
+            resolve_texture: res_tex
+            resolve_level: 0
+            resolve_slice: 0
+            resolve_depth_plane: 0
+            _pad2: 0
+            clear_r: cr
+            clear_g: cg
+            clear_b: cb_v
+            clear_a: ca_v
+        })
+    }
+
+    let depth_opt: Option<port_metal4.RenderPassDepthDesc> = .None
+    let stencil_opt: Option<port_metal4.RenderPassStencilDesc> = .None
+    if sp.depth_stencil_attachment is .Some(ds_idx) {
+        let ad = rp.attachments[ds_idx.to_u64()]
+        let fba = fb.attachments[ds_idx.to_u64()]
+        ctx.keep_alive.push(port_metal4.retain(fba.texture.handle()))
+        let first_use = rp.is_first_use(ds_idx, subpass_idx)
+        let after_use = rp.used_after(ds_idx, subpass_idx)
+        if vulkan_types.vk_is_depth_format(ad.format) {
+            let load_act = if first_use { vulkan_types.vk_load_op(ad.load_op) } else { port_metal4.LOAD_ACTION_LOAD }
+            let eff_store_vk = if after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.store_op }
+            let store_act = resolve_store_action(eff_store_vk, fba.storage_mode, false)
+            let cd = if load_act == port_metal4.LOAD_ACTION_CLEAR && ds_idx.to_u64() < clear_values.len() {
+                match clear_values[ds_idx.to_u64()] {
+                    .DepthStencil { depth, .. } => depth.to_f64()
+                    .Color(_) => 1.0
+                }
+            } else {
+                1.0
+            }
+            depth_opt = .Some(port_metal4.RenderPassDepthDesc {
+                texture: fba.texture
+                level: 0
+                slice: 0
+                depth_plane: 0
+                load_action: load_act
+                store_action: store_act
+                resolve_filter: port_metal4.DEPTH_RESOLVE_SAMPLE0
+                resolve_texture: port_metal4.Texture.null()
+                resolve_level: 0
+                resolve_slice: 0
+                resolve_depth_plane: 0
+                _pad: 0
+                clear_depth: cd
+            })
+        }
+        if vulkan_types.vk_is_stencil_format(ad.format) {
+            let load_act = if first_use { vulkan_types.vk_load_op(ad.stencil_load_op) } else { port_metal4.LOAD_ACTION_LOAD }
+            let eff_store_vk = if after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.stencil_store_op }
+            let store_act = resolve_store_action(eff_store_vk, fba.storage_mode, false)
+            let cs = if load_act == port_metal4.LOAD_ACTION_CLEAR && ds_idx.to_u64() < clear_values.len() {
+                match clear_values[ds_idx.to_u64()] {
+                    .DepthStencil { stencil, .. } => stencil
+                    .Color(_) => 0u32
+                }
+            } else {
+                0u32
+            }
+            stencil_opt = .Some(port_metal4.RenderPassStencilDesc {
+                texture: fba.texture
+                level: 0
+                slice: 0
+                depth_plane: 0
+                load_action: load_act
+                store_action: store_act
+                resolve_filter: port_metal4.STENCIL_RESOLVE_SAMPLE0
+                resolve_texture: port_metal4.Texture.null()
+                resolve_level: 0
+                resolve_slice: 0
+                resolve_depth_plane: 0
+                clear_stencil: cs
+            })
+        }
+    }
+
+    let rp_desc = port_metal4.RenderPassDesc.defaults()
+    let has_any_att = !colors.is_empty() || depth_opt.is_some() || stencil_opt.is_some()
+    if !has_any_att {
+        rp_desc.render_target_width = fb.width
+        rp_desc.render_target_height = fb.height
+        rp_desc.default_raster_sample_count = sp.samples
+    }
+    if fb.layers > 1 {
+        rp_desc.render_target_array_length = fb.layers
+    }
+    let re = try {
+        ctx.cb.render_encoder_v2(colors, depth_opt, stencil_opt, .Some(rp_desc), [], "vk-render-pass")?
+    } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    if ctx.pending_queue_after != 0 {
+        port_metal4.encoder_barrier_after_queue_stages(
+            re.handle(), ctx.pending_queue_after, MTL_RENDER_BARRIER_STAGES,
+            port_metal4.VISIBILITY_DEVICE,
+        )
+        ctx.pending_queue_after = 0
+    }
+    // Clamp initial scissor to renderArea.
+    re.set_scissor(
+        render_area.offset.x.to_u32(), render_area.offset.y.to_u32(),
+        render_area.extent.width, render_area.extent.height,
+    )
+    ctx.render_enc = .Some(re)
+    ctx.render_width = fb.width
+    ctx.render_height = fb.height
+    ctx.render_wrote = true
+    ctx.gfx_state_dirty = true
+}
+
+priv fn open_dynamic_rendering(
+    dev: vulkan_resources.VulkanDevice,
+    mut ctx: LowerCtx,
+    info: RenderingInfo,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    ctx.close_active_encoders()
+    let colors: Vec<port_metal4.RenderPassColorDescV2> = Vec.with_capacity(info.color_attachments.len())
+    let rt_w = info.render_area.offset.x.to_u32() + info.render_area.extent.width
+    let rt_h = info.render_area.offset.y.to_u32() + info.render_area.extent.height
+    for i in 0u64..info.color_attachments.len() {
+        let ca = info.color_attachments[i]
+        if ca.image_view.raw == vulkan_types.VK_NULL_HANDLE {
+            colors.push(port_metal4.RenderPassColorDescV2 {
+                texture: port_metal4.Texture.null()
+                level: 0
+                slice: 0
+                depth_plane: 0
+                load_action: port_metal4.LOAD_ACTION_DONT_CARE
+                store_action: port_metal4.STORE_ACTION_DONT_CARE
+                _pad: 0
+                resolve_texture: port_metal4.Texture.null()
+                resolve_level: 0
+                resolve_slice: 0
+                resolve_depth_plane: 0
+                _pad2: 0
+                clear_r: 0.0
+                clear_g: 0.0
+                clear_b: 0.0
+                clear_a: 0.0
+            })
+            continue
+        }
+        let rv = resolve_view_for_attachment(dev, ca.image_view)?
+        rt_w = rv.width
+        rt_h = rv.height
+        ctx.keep_alive.push(port_metal4.retain(rv.texture.handle()))
+        let res_tex = if ca.resolve_mode != VK_RESOLVE_MODE_NONE {
+            let rsv = resolve_view_for_attachment(dev, ca.resolve_image_view)?
+            ctx.keep_alive.push(port_metal4.retain(rsv.texture.handle()))
+            rsv.texture
+        } else {
+            port_metal4.Texture.null()
+        }
+        let load_act = vulkan_types.vk_load_op(ca.load_op)
+        let store_act = resolve_store_action(ca.store_op, rv.storage_mode, !res_tex.is_null())
+        let (cr, cg, cb_v, ca_v): (f64, f64, f64, f64) = if load_act == port_metal4.LOAD_ACTION_CLEAR {
+            match ca.clear_value {
+                .Color(cc) => clear_color_to_f64(cc, rv.format)
+                .DepthStencil { .. } => (0.0, 0.0, 0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        }
+        colors.push(port_metal4.RenderPassColorDescV2 {
+            texture: rv.texture
+            level: 0
+            slice: 0
+            depth_plane: 0
+            load_action: load_act
+            store_action: store_act
+            _pad: 0
+            resolve_texture: res_tex
+            resolve_level: 0
+            resolve_slice: 0
+            resolve_depth_plane: 0
+            _pad2: 0
+            clear_r: cr
+            clear_g: cg
+            clear_b: cb_v
+            clear_a: ca_v
+        })
+    }
+    let depth_opt: Option<port_metal4.RenderPassDepthDesc> = .None
+    if info.depth_attachment is .Some(da) && da.image_view.raw != vulkan_types.VK_NULL_HANDLE {
+        let rv = resolve_view_for_attachment(dev, da.image_view)?
+        rt_w = rv.width
+        rt_h = rv.height
+        ctx.keep_alive.push(port_metal4.retain(rv.texture.handle()))
+        let res_tex = if da.resolve_mode != VK_RESOLVE_MODE_NONE {
+            let rsv = resolve_view_for_attachment(dev, da.resolve_image_view)?
+            ctx.keep_alive.push(port_metal4.retain(rsv.texture.handle()))
+            rsv.texture
+        } else {
+            port_metal4.Texture.null()
+        }
+        let load_act = vulkan_types.vk_load_op(da.load_op)
+        let store_act = resolve_store_action(da.store_op, rv.storage_mode, !res_tex.is_null())
+        let cd = if load_act == port_metal4.LOAD_ACTION_CLEAR {
+            match da.clear_value {
+                .DepthStencil { depth, .. } => depth.to_f64()
+                .Color(_) => 1.0
+            }
+        } else {
+            1.0
+        }
+        depth_opt = .Some(port_metal4.RenderPassDepthDesc {
+            texture: rv.texture
+            level: 0
+            slice: 0
+            depth_plane: 0
+            load_action: load_act
+            store_action: store_act
+            resolve_filter: depth_resolve_filter_to_mtl(da.resolve_mode)
+            resolve_texture: res_tex
+            resolve_level: 0
+            resolve_slice: 0
+            resolve_depth_plane: 0
+            _pad: 0
+            clear_depth: cd
+        })
+    }
+    let stencil_opt: Option<port_metal4.RenderPassStencilDesc> = .None
+    if info.stencil_attachment is .Some(sa) && sa.image_view.raw != vulkan_types.VK_NULL_HANDLE {
+        let rv = resolve_view_for_attachment(dev, sa.image_view)?
+        rt_w = rv.width
+        rt_h = rv.height
+        ctx.keep_alive.push(port_metal4.retain(rv.texture.handle()))
+        let res_tex = if sa.resolve_mode != VK_RESOLVE_MODE_NONE {
+            let rsv = resolve_view_for_attachment(dev, sa.resolve_image_view)?
+            ctx.keep_alive.push(port_metal4.retain(rsv.texture.handle()))
+            rsv.texture
+        } else {
+            port_metal4.Texture.null()
+        }
+        let load_act = vulkan_types.vk_load_op(sa.load_op)
+        let store_act = resolve_store_action(sa.store_op, rv.storage_mode, !res_tex.is_null())
+        let cs = if load_act == port_metal4.LOAD_ACTION_CLEAR {
+            match sa.clear_value {
+                .DepthStencil { stencil, .. } => stencil
+                .Color(_) => 0u32
+            }
+        } else {
+            0u32
+        }
+        stencil_opt = .Some(port_metal4.RenderPassStencilDesc {
+            texture: rv.texture
+            level: 0
+            slice: 0
+            depth_plane: 0
+            load_action: load_act
+            store_action: store_act
+            resolve_filter: port_metal4.STENCIL_RESOLVE_SAMPLE0
+            resolve_texture: res_tex
+            resolve_level: 0
+            resolve_slice: 0
+            resolve_depth_plane: 0
+            clear_stencil: cs
+        })
+    }
+    let rp_desc = port_metal4.RenderPassDesc.defaults()
+    if colors.is_empty() && depth_opt.is_none() && stencil_opt.is_none() {
+        rp_desc.render_target_width = rt_w
+        rp_desc.render_target_height = rt_h
+        rp_desc.default_raster_sample_count = 1
+    }
+    if info.layer_count > 1 {
+        rp_desc.render_target_array_length = info.layer_count
+    }
+    if (info.flags & VK_RENDERING_SUSPENDING_BIT) != 0 {
+        rp_desc.encoder_options |= port_metal4.RENDER_ENC_OPT_SUSPENDING
+    }
+    if (info.flags & VK_RENDERING_RESUMING_BIT) != 0 {
+        rp_desc.encoder_options |= port_metal4.RENDER_ENC_OPT_RESUMING
+    }
+    let re = try {
+        ctx.cb.render_encoder_v2(colors, depth_opt, stencil_opt, .Some(rp_desc), [], "vk-dynamic-rendering")?
+    } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    if ctx.pending_queue_after != 0 {
+        port_metal4.encoder_barrier_after_queue_stages(
+            re.handle(), ctx.pending_queue_after, MTL_RENDER_BARRIER_STAGES,
+            port_metal4.VISIBILITY_DEVICE,
+        )
+        ctx.pending_queue_after = 0
+    }
+    re.set_scissor(
+        info.render_area.offset.x.to_u32(), info.render_area.offset.y.to_u32(),
+        info.render_area.extent.width, info.render_area.extent.height,
+    )
+    ctx.render_enc = .Some(re)
+    ctx.render_width = rt_w
+    ctx.render_height = rt_h
+    ctx.render_wrote = true
+    ctx.gfx_state_dirty = true
+}
+
+priv fn convert_viewport_to_mtl(vp: vulkan_types.VkViewport) -> port_metal4.Viewport {
+    if vp.height < 0.0f32 {
+        // VK_KHR_maintenance1 / Vulkan 1.1 negative viewport height flips Y;
+        // Metal requires strictly positive height.
+        port_metal4.Viewport {
+            x: vp.x.to_f64()
+            y: (vp.y + vp.height).to_f64()
+            w: vp.width.to_f64()
+            h: (-vp.height).to_f64()
+            znear: vp.min_depth.to_f64()
+            zfar: vp.max_depth.to_f64()
+        }
+    } else {
+        port_metal4.Viewport {
+            x: vp.x.to_f64()
+            y: vp.y.to_f64()
+            w: vp.width.to_f64()
+            h: vp.height.to_f64()
+            znear: vp.min_depth.to_f64()
+            zfar: vp.max_depth.to_f64()
+        }
+    }
+}
+
+priv fn clamp_scissor_to_rt(r: vulkan_types.VkRect2D, rt_w: u32, rt_h: u32) -> port_metal4.ScissorRect {
+    let x = std.num.min(r.offset.x.to_u32(), rt_w)
+    let y = std.num.min(r.offset.y.to_u32(), rt_h)
+    let w = std.num.min(r.extent.width, rt_w - x)
+    let h = std.num.min(r.extent.height, rt_h - y)
+    port_metal4.ScissorRect { x, y, w, h }
+}
+
+priv fn topology_is_triangle(topology: u32) -> bool {
+    topology == vulkan_types.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+        || topology == vulkan_types.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+}
+
+/// Apply bound graphics pipeline, descriptors, vertex buffers, push constants,
+/// and fixed/dynamic state to the open `MTL4RenderCommandEncoder`.
+/// Returns `(should_draw, mtl_primitive_type)`.
+priv fn prepare_graphics_draw(
+    state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    mut ctx: LowerCtx,
+    re: port_metal4.RenderEncoder,
+) -> (bool, u32) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let .Some(ph) = ctx.gfx_pipeline else {
+        fail .InvalidArgument
+    }
+    let p_view = state.pipelines.get_checked_view(ph.raw)?
+    let .Graphics(g) = p_view else {
+        fail .InvalidArgument
+    }
+    let eff_topo = if (g.dynamic_mask & vulkan_types.DYN_PRIMITIVE_TOPOLOGY) != 0 {
+        ctx.dyn_topology ?? g.topology
+    } else {
+        g.topology
+    }
+    let mtl_prim = validate_topology(eff_topo)?
+    let eff_cull = if (g.dynamic_mask & vulkan_types.DYN_CULL_MODE) != 0 {
+        ctx.dyn_cull_mode ?? g.rasterization.cull_mode
+    } else {
+        g.rasterization.cull_mode
+    }
+    // Vulkan spec: `VK_CULL_MODE_FRONT_AND_BACK` discards all triangles; Metal
+    // has no equivalent enum value, so skip triangle draws cleanly.
+    if eff_cull == vulkan_types.VK_CULL_MODE_FRONT_AND_BACK && topology_is_triangle(eff_topo) {
+        return (false, mtl_prim)
+    }
+
+    let tbl = ctx.ensure_render_arg_table(dev)?
+    if ctx.gfx_state_dirty {
+        ctx.keep_alive.push(port_metal4.retain(g.pso.handle()))
+        ctx.keep_alive.push(port_metal4.retain(g.depth_stencil.handle()))
+        re.set_pso(g.pso)
+        re.set_depth_stencil(g.depth_stencil)
+
+        let eff_ff = if (g.dynamic_mask & vulkan_types.DYN_FRONT_FACE) != 0 {
+            ctx.dyn_front_face ?? g.rasterization.front_face
+        } else {
+            g.rasterization.front_face
+        }
+        re.set_cull_winding(vulkan_types.vk_cull_mode(eff_cull), vulkan_types.vk_front_face(eff_ff))
+
+        let fill_mode = if g.rasterization.polygon_mode == vulkan_types.VK_POLYGON_MODE_LINE {
+            port_metal4.TRIANGLE_FILL_LINES
+        } else {
+            port_metal4.TRIANGLE_FILL_FILL
+        }
+        re.set_triangle_fill_mode(fill_mode)
+        if g.rasterization.depth_clamp_enable {
+            re.set_depth_clip_mode(port_metal4.DEPTH_CLIP_CLAMP)
+        } else {
+            re.set_depth_clip_mode(port_metal4.DEPTH_CLIP_CLIP)
+        }
+        if g.rasterization.depth_bias_enable {
+            re.set_depth_bias(
+                g.rasterization.depth_bias_constant_factor,
+                g.rasterization.depth_bias_slope_factor,
+                g.rasterization.depth_bias_clamp,
+            )
+        } else {
+            re.set_depth_bias(0.0f32, 0.0f32, 0.0f32)
+        }
+        let bc = if (g.dynamic_mask & vulkan_types.DYN_BLEND_CONSTANTS) != 0 {
+            ctx.dyn_blend_constants ?? g.blend_constants
+        } else {
+            g.blend_constants
+        }
+        re.set_blend_color(bc[0], bc[1], bc[2], bc[3])
+        let f_ref = if (g.dynamic_mask & vulkan_types.DYN_STENCIL_REFERENCE) != 0 {
+            ctx.dyn_front_stencil_ref ?? g.front_stencil_ref
+        } else {
+            g.front_stencil_ref
+        }
+        let b_ref = if (g.dynamic_mask & vulkan_types.DYN_STENCIL_REFERENCE) != 0 {
+            ctx.dyn_back_stencil_ref ?? g.back_stencil_ref
+        } else {
+            g.back_stencil_ref
+        }
+        re.set_stencil_ref_sep(f_ref, b_ref)
+
+        let vps_src = if (g.dynamic_mask & vulkan_types.DYN_VIEWPORT) != 0 {
+            ctx.dyn_viewports.view_of()
+        } else {
+            g.viewports.view_of()
+        }
+        if !vps_src.is_empty() {
+            let mtl_vps: Vec<port_metal4.Viewport> = Vec.with_capacity(vps_src.len())
+            for i in 0u64..vps_src.len() {
+                mtl_vps.push(convert_viewport_to_mtl(vps_src[i]))
+            }
+            try { re.set_viewports(mtl_vps)? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        }
+        let scs_src = if (g.dynamic_mask & vulkan_types.DYN_SCISSOR) != 0 {
+            ctx.dyn_scissors.view_of()
+        } else {
+            g.scissors.view_of()
+        }
+        if !scs_src.is_empty() {
+            let mtl_scs: Vec<port_metal4.ScissorRect> = Vec.with_capacity(scs_src.len())
+            for i in 0u64..scs_src.len() {
+                mtl_scs.push(clamp_scissor_to_rt(scs_src[i], ctx.render_width, ctx.render_height))
+            }
+            try { re.set_scissors(mtl_scs)? } catch { e => fail vulkan_resources.err_from_metal(e) }
+        }
+
+        // Bind vertex buffers at their assigned downward slots.
+        for vi in 0u64..g.vertex_slots.len() {
+            let vs = g.vertex_slots[vi]
+            if ctx.vertex_buffers.lookup(vs.binding) is .Some(bvb) {
+                tbl.set_address(bvb.gpu_addr, vs.slot)
+            }
+        }
+        // Bind descriptor sets via `vulkan_resources.vk_bind_descriptor_set_to_arg_table`.
+        for si in 0u64..g.layout.set_bases.len() {
+            let base = g.layout.set_bases[si]
+            if ctx.gfx_sets.get_view(si.to_u32()) is .Some(bds) {
+                vulkan_resources.vk_bind_descriptor_set_to_arg_table(
+                    dev, bds.set, tbl, bds.dynamic_offsets, base.buf, base.tex, base.smp,
+                )?
+                retain_descriptor_set_resources(dev, bds.set, mut ctx.keep_alive)
+            }
+        }
+        // Bind push constants at slot 30 if the layout or command buffer supplied any.
+        let pc_va = ctx.flush_push_constants(dev, g.layout.max_push_constant_end)?
+        if pc_va != 0 {
+            tbl.set_address(pc_va, PUSH_CONSTANT_BUFFER_INDEX)
+        }
+        re.set_arg_table(tbl, port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT)
+        ctx.gfx_state_dirty = false
+    } else if ctx.push_const_dirty && g.layout.max_push_constant_end > 0 {
+        let pc_va = ctx.flush_push_constants(dev, g.layout.max_push_constant_end)?
+        if pc_va != 0 {
+            tbl.set_address(pc_va, PUSH_CONSTANT_BUFFER_INDEX)
+        }
+        re.set_arg_table(tbl, port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT)
+    }
+    (true, mtl_prim)
+}
+
+priv fn encode_command(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    mut ctx: LowerCtx,
+    cmd: Cmd,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    match cmd {
+        .BeginRenderPass { render_pass, framebuffer, render_area, clear_values } => {
+            ctx.active_rp = render_pass
+            ctx.active_fb = framebuffer
+            ctx.active_subpass = 0
+            ctx.active_render_area = render_area
+            let cvs: Vec<ClearValue> = Vec.with_capacity(clear_values.len())
+            for i in 0u64..clear_values.len() { cvs.push(clear_values[i]) }
+            ctx.active_clear_values = move cvs
+            open_render_pass_subpass(state, mut ctx, render_pass, framebuffer, 0, render_area, clear_values)?
+        }
+        .NextSubpass => {
+            let next_sp = ctx.active_subpass + 1
+            ctx.active_subpass = next_sp
+            let rp_h = ctx.active_rp
+            let fb_h = ctx.active_fb
+            let area = ctx.active_render_area
+            let cvs = ctx.active_clear_values.clone()
+            open_render_pass_subpass(state, mut ctx, rp_h, fb_h, next_sp, area, cvs)?
+        }
+        .EndRenderPass | .EndRendering => {
+            ctx.close_render_encoder()
+        }
+        .BeginRendering { info } => {
+            open_dynamic_rendering(dev, mut ctx, info)?
+        }
+        .BindPipeline { bind_point, pipeline } => {
+            if bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS {
+                ctx.gfx_pipeline = .Some(pipeline)
+                ctx.gfx_state_dirty = true
+            } else {
+                ctx.comp_pipeline = .Some(pipeline)
+                ctx.comp_state_dirty = true
+            }
+        }
+        .BindDescriptorSets { bind_point, first_set, sets } => {
+            for i in 0u64..sets.len() {
+                let idx = first_set + i.to_u32()
+                let entry = BoundDescriptorSet {
+                    set: sets[i].set
+                    dynamic_offsets: sets[i].dynamic_offsets.clone()
+                }
+                if bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS {
+                    ctx.gfx_sets.insert(idx, move entry)
+                    ctx.gfx_state_dirty = true
+                } else {
+                    ctx.comp_sets.insert(idx, move entry)
+                    ctx.comp_state_dirty = true
+                }
+            }
+        }
+        .PushConstants { offset, data, .. } => {
+            for i in 0u64..data.len() {
+                ctx.push_constants[offset.to_u64() + i] = data[i]
+            }
+            let end = offset + data.len().to_u32()
+            if end > ctx.push_const_high_water {
+                ctx.push_const_high_water = end
+            }
+            ctx.push_const_dirty = true
+        }
+        .BindVertexBuffers { first_binding, buffers, offsets } => {
+            for i in 0u64..buffers.len() {
+                let b = dev.buffers.get_checked_view(buffers[i].raw)?
+                let .Some(mb) = b.mtl else { fail .InvalidArgument }
+                let va = checked_add_u64(b.gpu_address, offsets[i])?
+                ctx.keep_alive.push(port_metal4.retain(mb.handle()))
+                ctx.vertex_buffers.insert(first_binding + i.to_u32(), BoundVertexBuffer {
+                    buffer: buffers[i]
+                    offset: offsets[i]
+                    gpu_addr: va
+                })
+            }
+            ctx.gfx_state_dirty = true
+        }
+        .BindIndexBuffer { buffer, offset, index_type } => {
+            let b = dev.buffers.get_checked_view(buffer.raw)?
+            let .Some(mb) = b.mtl else { fail .InvalidArgument }
+            let va = checked_add_u64(b.gpu_address, offset)?
+            ctx.keep_alive.push(port_metal4.retain(mb.handle()))
+            ctx.index_buffer = .Some((va, b.size - offset, index_type))
+        }
+        .SetViewport { first_viewport, viewports } => {
+            let need = first_viewport.to_u64() + viewports.len()
+            if need > ctx.dyn_viewports.len() {
+                let extra = need - ctx.dyn_viewports.len()
+                ctx.dyn_viewports.reserve(extra)
+                for _ in 0u64..extra {
+                    ctx.dyn_viewports.push(vulkan_types.VkViewport { width: 1.0, height: 1.0, max_depth: 1.0 })
+                }
+            }
+            for i in 0u64..viewports.len() {
+                ctx.dyn_viewports[first_viewport.to_u64() + i] = viewports[i]
+            }
+            ctx.gfx_state_dirty = true
+        }
+        .SetScissor { first_scissor, scissors } => {
+            let need = first_scissor.to_u64() + scissors.len()
+            if need > ctx.dyn_scissors.len() {
+                let extra = need - ctx.dyn_scissors.len()
+                ctx.dyn_scissors.reserve(extra)
+                for _ in 0u64..extra {
+                    ctx.dyn_scissors.push(vulkan_types.VkRect2D {})
+                }
+            }
+            for i in 0u64..scissors.len() {
+                ctx.dyn_scissors[first_scissor.to_u64() + i] = scissors[i]
+            }
+            ctx.gfx_state_dirty = true
+        }
+        .SetBlendConstants { constants } => {
+            ctx.dyn_blend_constants = .Some(constants)
+            ctx.gfx_state_dirty = true
+        }
+        .SetStencilReference { face_mask, reference } => {
+            if (face_mask & VK_STENCIL_FACE_FRONT_BIT) != 0 {
+                ctx.dyn_front_stencil_ref = .Some(reference)
+            }
+            if (face_mask & VK_STENCIL_FACE_BACK_BIT) != 0 {
+                ctx.dyn_back_stencil_ref = .Some(reference)
+            }
+            ctx.gfx_state_dirty = true
+        }
+        .SetCullMode { cull_mode } => {
+            ctx.dyn_cull_mode = .Some(cull_mode)
+            ctx.gfx_state_dirty = true
+        }
+        .SetFrontFace { front_face } => {
+            ctx.dyn_front_face = .Some(front_face)
+            ctx.gfx_state_dirty = true
+        }
+        .SetPrimitiveTopology { topology } => {
+            ctx.dyn_topology = .Some(topology)
+            ctx.gfx_state_dirty = true
+        }
+        .Draw { vertex_count, instance_count, first_vertex, first_instance } => {
+            if vertex_count == 0 || instance_count == 0 {
+                return
+            }
+            let .Some(re) = ctx.render_enc else { fail .InvalidArgument }
+            let (should_draw, prim) = prepare_graphics_draw(state, dev, mut ctx, re)?
+            if should_draw {
+                re.draw_instanced(prim, first_vertex, vertex_count, instance_count, first_instance)
+            }
+        }
+        .DrawIndexed { index_count, instance_count, first_index, vertex_offset, first_instance } => {
+            if index_count == 0 || instance_count == 0 {
+                return
+            }
+            let .Some(re) = ctx.render_enc else { fail .InvalidArgument }
+            let .Some(ib) = ctx.index_buffer else { fail .InvalidArgument }
+            let (ib_va, ib_rem, idx_type) = ib
+            let elem_sz: u64 = if idx_type == vulkan_types.VK_INDEX_TYPE_UINT16 { 2 } else { 4 }
+            let byte_off = checked_mul_u64(first_index.to_u64(), elem_sz)?
+            let byte_len = checked_mul_u64(index_count.to_u64(), elem_sz)?
+            if checked_add_u64(byte_off, byte_len)? > ib_rem {
+                fail .InvalidArgument
+            }
+            let (should_draw, prim) = prepare_graphics_draw(state, dev, mut ctx, re)?
+            if should_draw {
+                let mtl_idx = if idx_type == vulkan_types.VK_INDEX_TYPE_UINT16 {
+                    port_metal4.INDEX_TYPE_UINT16
+                } else {
+                    port_metal4.INDEX_TYPE_UINT32
+                }
+                re.draw_indexed_instanced(
+                    prim, index_count, mtl_idx,
+                    ib_va + byte_off, ib_rem - byte_off,
+                    instance_count, vertex_offset, first_instance,
+                )
+            }
+        }
+        .Dispatch { group_count_x, group_count_y, group_count_z } => {
+            if group_count_x == 0 || group_count_y == 0 || group_count_z == 0 {
+                return
+            }
+            let .Some(ph) = ctx.comp_pipeline else { fail .InvalidArgument }
+            let (pso, local_size, set_bases, max_pc_end) = {
+                let pv = state.pipelines.get_checked_view(ph.raw)?
+                let .Compute(c) = pv else { fail .InvalidArgument }
+                (c.pso, c.local_size, c.layout.set_bases.clone(), c.layout.max_push_constant_end)
+            }
+            let ce = ctx.ensure_compute_for_op()?
+            let tbl = ctx.ensure_compute_arg_table(dev)?
+            if ctx.comp_state_dirty {
+                ctx.keep_alive.push(port_metal4.retain(pso.handle()))
+                ce.set_pso(pso)
+                for si in 0u64..set_bases.len() {
+                    let base = set_bases[si]
+                    if ctx.comp_sets.get_view(si.to_u32()) is .Some(bds) {
+                        vulkan_resources.vk_bind_descriptor_set_to_arg_table(
+                            dev, bds.set, tbl, bds.dynamic_offsets, base.buf, base.tex, base.smp,
+                        )?
+                        retain_descriptor_set_resources(dev, bds.set, mut ctx.keep_alive)
+                    }
+                }
+                let pc_va = ctx.flush_push_constants(dev, max_pc_end)?
+                if pc_va != 0 {
+                    tbl.set_address(pc_va, PUSH_CONSTANT_BUFFER_INDEX)
+                }
+                ce.set_arg_table(tbl)
+                ctx.comp_state_dirty = false
+            } else if ctx.push_const_dirty && max_pc_end > 0 {
+                let pc_va = ctx.flush_push_constants(dev, max_pc_end)?
+                if pc_va != 0 {
+                    tbl.set_address(pc_va, PUSH_CONSTANT_BUFFER_INDEX)
+                }
+                ce.set_arg_table(tbl)
+            }
+            ce.dispatch_threadgroups(
+                group_count_x, group_count_y, group_count_z,
+                local_size[0], local_size[1], local_size[2],
+            )
+            ctx.compute_dirty = true
+        }
+        .CopyBuffer { src, dst, regions } => {
+            let (s_buf, s_base) = {
+                let b = dev.buffers.get_checked_view(src.raw)?
+                let .Some(mb) = b.mtl else { fail .InvalidArgument }
+                (mb, b.mtl_offset)
+            }
+            let (d_buf, d_base) = {
+                let b = dev.buffers.get_checked_view(dst.raw)?
+                let .Some(mb) = b.mtl else { fail .InvalidArgument }
+                (mb, b.mtl_offset)
+            }
+            ctx.keep_alive.push(port_metal4.retain(s_buf.handle()))
+            ctx.keep_alive.push(port_metal4.retain(d_buf.handle()))
+            for i in 0u64..regions.len() {
+                let r = regions[i]
+                let s_off = checked_add_u64(s_base, r.src_offset)?
+                let d_off = checked_add_u64(d_base, r.dst_offset)?
+                let ce = ctx.ensure_compute_for_op()?
+                try {
+                    ce.copy_buffer(s_buf, s_off, d_buf, d_off, r.size)?
+                } catch {
+                    e => fail vulkan_resources.err_from_metal(e)
+                }
+                ctx.compute_dirty = true
+            }
+        }
+        .CopyBufferToImage { src, dst, regions } => {
+            let (s_buf, s_base, s_sz) = {
+                let b = dev.buffers.get_checked_view(src.raw)?
+                let .Some(mb) = b.mtl else { fail .InvalidArgument }
+                (mb, b.mtl_offset, b.size)
+            }
+            let d_tex = {
+                let img = dev.images.get_checked_view(dst.raw)?
+                let .Some(t) = img.texture else { fail .InvalidArgument }
+                t
+            }
+            ctx.keep_alive.push(port_metal4.retain(s_buf.handle()))
+            ctx.keep_alive.push(port_metal4.retain(d_tex.handle()))
+            for i in 0u64..regions.len() {
+                let r = regions[i]
+                let (layers, bpr, bpi, blit_opt) = {
+                    let img = dev.images.get_checked_view(dst.raw)?
+                    validate_buffer_image_copy_region(s_sz, img, r)?
+                }
+                let layer_stride = checked_mul_u64(bpi, r.image_extent.depth.to_u64())?
+                for li in 0u32..layers {
+                    let src_off = checked_add_u64(
+                        checked_add_u64(s_base, r.buffer_offset)?,
+                        checked_mul_u64(li.to_u64(), layer_stride)?,
+                    )?
+                    let ce = ctx.ensure_compute_for_op()?
+                    try {
+                        ce.copy_buffer_to_texture(
+                            s_buf, src_off, bpr, bpi,
+                            r.image_extent.width, r.image_extent.height, r.image_extent.depth,
+                            d_tex, r.image_subresource.base_array_layer + li, r.image_subresource.mip_level,
+                            r.image_offset.x.to_u32(), r.image_offset.y.to_u32(), r.image_offset.z.to_u32(),
+                            blit_opt,
+                        )?
+                    } catch {
+                        e => fail vulkan_resources.err_from_metal(e)
+                    }
+                    ctx.compute_dirty = true
+                }
+            }
+        }
+        .CopyImageToBuffer { src, dst, regions } => {
+            let s_tex = {
+                let img = dev.images.get_checked_view(src.raw)?
+                let .Some(t) = img.texture else { fail .InvalidArgument }
+                t
+            }
+            let (d_buf, d_base, d_sz) = {
+                let b = dev.buffers.get_checked_view(dst.raw)?
+                let .Some(mb) = b.mtl else { fail .InvalidArgument }
+                (mb, b.mtl_offset, b.size)
+            }
+            ctx.keep_alive.push(port_metal4.retain(s_tex.handle()))
+            ctx.keep_alive.push(port_metal4.retain(d_buf.handle()))
+            for i in 0u64..regions.len() {
+                let r = regions[i]
+                let (layers, bpr, bpi, blit_opt) = {
+                    let img = dev.images.get_checked_view(src.raw)?
+                    validate_buffer_image_copy_region(d_sz, img, r)?
+                }
+                let layer_stride = checked_mul_u64(bpi, r.image_extent.depth.to_u64())?
+                for li in 0u32..layers {
+                    let dst_off = checked_add_u64(
+                        checked_add_u64(d_base, r.buffer_offset)?,
+                        checked_mul_u64(li.to_u64(), layer_stride)?,
+                    )?
+                    let ce = ctx.ensure_compute_for_op()?
+                    try {
+                        ce.copy_texture_to_buffer(
+                            s_tex, r.image_subresource.base_array_layer + li, r.image_subresource.mip_level,
+                            r.image_offset.x.to_u32(), r.image_offset.y.to_u32(), r.image_offset.z.to_u32(),
+                            r.image_extent.width, r.image_extent.height, r.image_extent.depth,
+                            d_buf, dst_off, bpr, bpi, blit_opt,
+                        )?
+                    } catch {
+                        e => fail vulkan_resources.err_from_metal(e)
+                    }
+                    ctx.compute_dirty = true
+                }
+            }
+        }
+        .CopyImage { src, dst, regions } => {
+            let (s_tex, s_layers_total) = {
+                let img = dev.images.get_checked_view(src.raw)?
+                let .Some(t) = img.texture else { fail .InvalidArgument }
+                (t, img.array_layers)
+            }
+            let d_tex = {
+                let img = dev.images.get_checked_view(dst.raw)?
+                let .Some(t) = img.texture else { fail .InvalidArgument }
+                t
+            }
+            ctx.keep_alive.push(port_metal4.retain(s_tex.handle()))
+            ctx.keep_alive.push(port_metal4.retain(d_tex.handle()))
+            for i in 0u64..regions.len() {
+                let r = regions[i]
+                let layers = resolve_remaining_u32(
+                    s_layers_total, r.src_subresource.base_array_layer,
+                    r.src_subresource.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS,
+                )?
+                for li in 0u32..layers {
+                    let ce = ctx.ensure_compute_for_op()?
+                    try {
+                        ce.copy_texture(
+                            s_tex, r.src_subresource.base_array_layer + li, r.src_subresource.mip_level,
+                            r.src_offset.x.to_u32(), r.src_offset.y.to_u32(), r.src_offset.z.to_u32(),
+                            r.extent.width, r.extent.height, r.extent.depth,
+                            d_tex, r.dst_subresource.base_array_layer + li, r.dst_subresource.mip_level,
+                            r.dst_offset.x.to_u32(), r.dst_offset.y.to_u32(), r.dst_offset.z.to_u32(),
+                        )?
+                    } catch {
+                        e => fail vulkan_resources.err_from_metal(e)
+                    }
+                    ctx.compute_dirty = true
+                }
+            }
+        }
+        .FillBuffer { dst, dst_offset, size, data } => {
+            let (d_buf, d_base, d_va) = {
+                let b = dev.buffers.get_checked_view(dst.raw)?
+                let .Some(mb) = b.mtl else { fail .InvalidArgument }
+                (mb, b.mtl_offset, b.gpu_address)
+            }
+            ctx.keep_alive.push(port_metal4.retain(d_buf.handle()))
+            let b0 = (data & 0xFF).to_u8()
+            let b1 = ((data >> 8) & 0xFF).to_u8()
+            let b2 = ((data >> 16) & 0xFF).to_u8()
+            let b3 = ((data >> 24) & 0xFF).to_u8()
+            if b0 == b1 && b1 == b2 && b2 == b3 {
+                let fill_off = checked_add_u64(d_base, dst_offset)?
+                let ce = ctx.ensure_compute_for_op()?
+                try {
+                    ce.fill_buffer(d_buf, fill_off, size, b0)?
+                } catch {
+                    e => fail vulkan_resources.err_from_metal(e)
+                }
+                ctx.compute_dirty = true
+            } else {
+                // Arbitrary 32-bit pattern fill via cached internal `vk_fill_u32` compute kernel.
+                let word_count = size / 4
+                let pso = ensure_fill_u32_pipeline(mut state)?
+                ctx.keep_alive.push(port_metal4.retain(pso.handle()))
+                let tflags = port_metal4.ArgumentTableFlags {
+                    init_bindings: true
+                    support_attr_strides: false
+                }
+                let max_chunk_words: u64 = 65535u64 * FILL_WORKGROUP_SIZE.to_u64()
+                let done_words: u64 = 0
+                while done_words < word_count {
+                    let chunk = std.num.min(word_count - done_words, max_chunk_words)
+                    let chunk_u32 = chunk.to_u32()
+                    let params: [u8; 8] = [0; 8]
+                    std.bytes.store_u32_le_slice(mut params, 0, data)
+                    std.bytes.store_u32_le_slice(mut params, 4, chunk_u32)
+                    let (_, _, p_va) = ctx.stage_bytes(dev, params, 16)?
+                    let tbl = try {
+                        port_metal4.ArgumentTable.new_v2(dev.mtl.dev, 2, 0, 0, tflags, "vk-fill-argtbl")?
+                    } catch {
+                        e => fail vulkan_resources.err_from_metal(e)
+                    }
+                    let target_va = checked_add_u64(
+                        checked_add_u64(d_va, dst_offset)?,
+                        checked_mul_u64(done_words, 4)?,
+                    )?
+                    tbl.set_address(target_va, 0)
+                    tbl.set_address(p_va, 1)
+                    ctx.keep_alive.push(tbl.handle())
+                    let groups = ((chunk + FILL_WORKGROUP_SIZE.to_u64() - 1) / FILL_WORKGROUP_SIZE.to_u64()).to_u32()
+                    let ce = ctx.ensure_compute_for_op()?
+                    ce.set_pso(pso)
+                    ce.set_arg_table(tbl)
+                    ce.dispatch_threadgroups(groups, 1, 1, FILL_WORKGROUP_SIZE, 1, 1)
+                    ctx.compute_dirty = true
+                    ctx.comp_state_dirty = true
+                    done_words += chunk
+                }
+            }
+        }
+        .UpdateBuffer { dst, dst_offset, data } => {
+            let (d_buf, d_base) = {
+                let b = dev.buffers.get_checked_view(dst.raw)?
+                let .Some(mb) = b.mtl else { fail .InvalidArgument }
+                (mb, b.mtl_offset)
+            }
+            ctx.keep_alive.push(port_metal4.retain(d_buf.handle()))
+            let (s_buf, s_off, _) = ctx.stage_bytes(dev, data, 16)?
+            let d_off = checked_add_u64(d_base, dst_offset)?
+            let ce = ctx.ensure_compute_for_op()?
+            try {
+                ce.copy_buffer(s_buf, s_off, d_buf, d_off, data.len())?
+            } catch {
+                e => fail vulkan_resources.err_from_metal(e)
+            }
+            ctx.compute_dirty = true
+        }
+        .ClearColorImage { image, color, ranges } => {
+            let (tex, fmt, mips, layers_total, ext, img_type) = {
+                let img = dev.images.get_checked_view(image.raw)?
+                let .Some(t) = img.texture else { fail .InvalidArgument }
+                (t, img.format, img.mip_levels, img.array_layers, img.extent, img.image_type)
+            }
+            ctx.keep_alive.push(port_metal4.retain(tex.handle()))
+            let (cr, cg, cb_v, ca_v) = clear_color_to_f64(color, fmt)
+            for ri in 0u64..ranges.len() {
+                let r = ranges[ri]
+                let l_cnt = resolve_remaining_u32(mips, r.base_mip_level, r.level_count, vulkan_types.VK_REMAINING_MIP_LEVELS)?
+                let a_cnt = resolve_remaining_u32(layers_total, r.base_array_layer, r.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS)?
+                for mi in 0u32..l_cnt {
+                    let mip = r.base_mip_level + mi
+                    let d_cnt = if img_type == vulkan_types.VK_IMAGE_TYPE_3D {
+                        vulkan_types.vk_mip_extent(ext, mip).depth
+                    } else {
+                        1u32
+                    }
+                    for li in 0u32..a_cnt {
+                        for zi in 0u32..d_cnt {
+                            ctx.close_active_encoders()
+                            let ca = port_metal4.RenderPassColorDescV2 {
+                                texture: tex
+                                level: mip
+                                slice: r.base_array_layer + li
+                                depth_plane: zi
+                                load_action: port_metal4.LOAD_ACTION_CLEAR
+                                store_action: port_metal4.STORE_ACTION_STORE
+                                _pad: 0
+                                resolve_texture: port_metal4.Texture.null()
+                                resolve_level: 0
+                                resolve_slice: 0
+                                resolve_depth_plane: 0
+                                _pad2: 0
+                                clear_r: cr
+                                clear_g: cg
+                                clear_b: cb_v
+                                clear_a: ca_v
+                            }
+                            let re = try { ctx.cb.render_encoder_v2([ca], .None, .None, .None, [], "vk-clear-color")? } catch {
+                                e => fail vulkan_resources.err_from_metal(e)
+                            }
+                            if ctx.pending_queue_after != 0 {
+                                port_metal4.encoder_barrier_after_queue_stages(
+                                    re.handle(), ctx.pending_queue_after, MTL_RENDER_BARRIER_STAGES,
+                                    port_metal4.VISIBILITY_DEVICE,
+                                )
+                                ctx.pending_queue_after = 0
+                            }
+                            port_metal4.encoder_barrier_after_stages(
+                                re.handle(), port_metal4.STAGE_FRAGMENT, MTL_ALL_ACTIVE_STAGES,
+                                port_metal4.VISIBILITY_DEVICE,
+                            )
+                            re.end()
+                            port_metal4.release(re.handle())
+                            ctx.pending_queue_after |= port_metal4.STAGE_FRAGMENT
+                        }
+                    }
+                }
+            }
+        }
+        .ClearDepthStencilImage { image, depth_stencil, ranges } => {
+            let (tex, fmt, mips, layers_total) = {
+                let img = dev.images.get_checked_view(image.raw)?
+                let .Some(t) = img.texture else { fail .InvalidArgument }
+                (t, img.format, img.mip_levels, img.array_layers)
+            }
+            ctx.keep_alive.push(port_metal4.retain(tex.handle()))
+            let has_depth = vulkan_types.vk_is_depth_format(fmt)
+            let has_stencil = vulkan_types.vk_is_stencil_format(fmt)
+            for ri in 0u64..ranges.len() {
+                let r = ranges[ri]
+                let clr_d = has_depth && (r.aspect_mask & vulkan_types.VK_IMAGE_ASPECT_DEPTH_BIT) != 0
+                let clr_s = has_stencil && (r.aspect_mask & vulkan_types.VK_IMAGE_ASPECT_STENCIL_BIT) != 0
+                let l_cnt = resolve_remaining_u32(mips, r.base_mip_level, r.level_count, vulkan_types.VK_REMAINING_MIP_LEVELS)?
+                let a_cnt = resolve_remaining_u32(layers_total, r.base_array_layer, r.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS)?
+                for mi in 0u32..l_cnt {
+                    for li in 0u32..a_cnt {
+                        ctx.close_active_encoders()
+                        let d_opt: Option<port_metal4.RenderPassDepthDesc> = if has_depth {
+                            .Some(port_metal4.RenderPassDepthDesc {
+                                texture: tex
+                                level: r.base_mip_level + mi
+                                slice: r.base_array_layer + li
+                                depth_plane: 0
+                                load_action: if clr_d { port_metal4.LOAD_ACTION_CLEAR } else { port_metal4.LOAD_ACTION_LOAD }
+                                store_action: port_metal4.STORE_ACTION_STORE
+                                resolve_filter: port_metal4.DEPTH_RESOLVE_SAMPLE0
+                                resolve_texture: port_metal4.Texture.null()
+                                resolve_level: 0
+                                resolve_slice: 0
+                                resolve_depth_plane: 0
+                                _pad: 0
+                                clear_depth: depth_stencil.depth.to_f64()
+                            })
+                        } else {
+                            .None
+                        }
+                        let s_opt: Option<port_metal4.RenderPassStencilDesc> = if has_stencil {
+                            .Some(port_metal4.RenderPassStencilDesc {
+                                texture: tex
+                                level: r.base_mip_level + mi
+                                slice: r.base_array_layer + li
+                                depth_plane: 0
+                                load_action: if clr_s { port_metal4.LOAD_ACTION_CLEAR } else { port_metal4.LOAD_ACTION_LOAD }
+                                store_action: port_metal4.STORE_ACTION_STORE
+                                resolve_filter: port_metal4.STENCIL_RESOLVE_SAMPLE0
+                                resolve_texture: port_metal4.Texture.null()
+                                resolve_level: 0
+                                resolve_slice: 0
+                                resolve_depth_plane: 0
+                                clear_stencil: depth_stencil.stencil
+                            })
+                        } else {
+                            .None
+                        }
+                        let re = try { ctx.cb.render_encoder_v2([], d_opt, s_opt, .None, [], "vk-clear-ds")? } catch {
+                            e => fail vulkan_resources.err_from_metal(e)
+                        }
+                        if ctx.pending_queue_after != 0 {
+                            port_metal4.encoder_barrier_after_queue_stages(
+                                re.handle(), ctx.pending_queue_after, MTL_RENDER_BARRIER_STAGES,
+                                port_metal4.VISIBILITY_DEVICE,
+                            )
+                            ctx.pending_queue_after = 0
+                        }
+                        port_metal4.encoder_barrier_after_stages(
+                            re.handle(), port_metal4.STAGE_FRAGMENT, MTL_ALL_ACTIVE_STAGES,
+                            port_metal4.VISIBILITY_DEVICE,
+                        )
+                        re.end()
+                        port_metal4.release(re.handle())
+                        ctx.pending_queue_after |= port_metal4.STAGE_FRAGMENT
+                    }
+                }
+            }
+        }
+        .BlitImage { src, dst, regions, filter } => {
+            encode_blit_image(mut state, dev, mut ctx, src, dst, regions, filter)?
+        }
+        .PipelineBarrier { src_stage_mask, dst_stage_mask } => {
+            let src_mtl = resolve_vk_stage_mask_to_mtl(src_stage_mask)
+            let dst_mtl = resolve_vk_stage_mask_to_mtl(dst_stage_mask)
+            let eff_src = if src_mtl == 0 { MTL_ALL_ACTIVE_STAGES } else { src_mtl }
+            let eff_dst = if dst_mtl == 0 { MTL_ALL_ACTIVE_STAGES } else { dst_mtl }
+            if ctx.render_enc is .Some(re) {
+                let r_src = eff_src & MTL_RENDER_BARRIER_STAGES
+                let r_dst = eff_dst & MTL_RENDER_BARRIER_STAGES
+                if r_src != 0 && r_dst != 0 {
+                    port_metal4.encoder_barrier_after_encoder_stages(
+                        re.handle(), r_src, r_dst, port_metal4.VISIBILITY_DEVICE,
+                    )
+                }
+                ctx.pending_queue_after |= eff_src
+            } else if ctx.compute_enc is .Some(ce) {
+                port_metal4.encoder_barrier_after_encoder_stages(
+                    ce.handle(), MTL_COMPUTE_BARRIER_STAGES, MTL_COMPUTE_BARRIER_STAGES,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+                ctx.compute_dirty = false
+                ctx.pending_queue_after |= eff_src
+            } else {
+                ctx.pending_queue_after |= eff_src
+            }
+        }
+    }
+}
+
+priv fn release_lower_ctx_on_error(
+    mtl: metal_core.device.Device,
+    move ctx: LowerCtx,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if ctx.compute_enc is .Some(ce) {
+        ce.end()
+        port_metal4.release(ce.handle())
+    }
+    if ctx.render_enc is .Some(re) {
+        re.end()
+        port_metal4.release(re.handle())
+    }
+    if !ctx.cb.is_null() {
+        ctx.cb.end()
+    }
+    let enc = EncodedCommandBuffer {
+        cb: ctx.cb
+        allocator: ctx.allocator
+        keep_alive: move ctx.keep_alive
+        staging_buffers: move ctx.staging_buffers
+    }
+    release_encoded_cb(mtl, move enc)
+}
+
+priv fn lower_stage_bytes(
+    mut ctx: LowerCtx,
+    dev: vulkan_resources.VulkanDevice,
+    bytes: [u8],
+    align: u64,
+) -> (port_metal4.Buffer, u64, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ctx.stage_bytes(dev, bytes, align)?
+}
+
+priv fn lower_close_active_encoders(mut ctx: LowerCtx) needs { port_metal4.Metal4Ffi } {
+    ctx.close_active_encoders()
+}
+
+priv fn lower_ensure_compute_for_op(
+    mut ctx: LowerCtx,
+) -> port_metal4.ComputeEncoder needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    ctx.ensure_compute_for_op()?
+}
+
+/// Finish recording `cb` and lower its typed command stream onto a finished
+/// `MTL4CommandBuffer` with retained handles and explicit Metal 4 hazard barriers.
+///
+/// Fails (and transitions `cb` to `.Invalid`) if `cb` is not `.Recording`, if a
+/// render pass / dynamic rendering scope is still open, or if lowering fails.
+pub fn vk_end_command_buffer(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    let (st, in_rp) = {
+        let obj = state.command_buffers.get_checked_view(cb.raw)?
+        (obj.state, obj.in_render_pass)
+    }
+    if st != .Recording {
+        fail .InvalidArgument
+    }
+    if in_rp {
+        let _ = state.command_buffers.with_mut(cb.raw) { mut obj =>
+            clear_cb_recording_fields(mut obj)
+            obj.state = .Invalid
+        }
+        fail .InvalidArgument
+    }
+    let cmds: Vec<Cmd> = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        let empty: Vec<Cmd> = []
+        std.mem.replace(mut obj.commands, move empty)
+    } ?? []
+    let ctx = match (try LowerCtx.new(dev)) {
+        .Ok(c) => c
+        .Err(e) => {
+            let _ = state.command_buffers.with_mut(cb.raw) { mut obj =>
+                clear_cb_recording_fields(mut obj)
+                obj.state = .Invalid
+            }
+            fail e
+        }
+    }
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    for i in 0u64..cmds.len() {
+        let res = try encode_command(mut state, dev, mut ctx, cmds[i])
+        if res is .Err(e) {
+            release_lower_ctx_on_error(dev.mtl, move ctx)
+            let _ = state.command_buffers.with_mut(cb.raw) { mut obj =>
+                clear_cb_recording_fields(mut obj)
+                obj.state = .Invalid
+            }
+            fail e
+        }
+    }
+    ctx.close_active_encoders()
+    ctx.cb.end()
+    let encoded = EncodedCommandBuffer {
+        cb: ctx.cb
+        allocator: ctx.allocator
+        keep_alive: move ctx.keep_alive
+        staging_buffers: move ctx.staging_buffers
+    }
+    let enc_slot: Option<EncodedCommandBuffer> = .Some(move encoded)
+    let old_enc: Option<EncodedCommandBuffer> = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        obj.state = .Executable
+        let incoming = std.mem.replace(mut enc_slot, .None)
+        std.mem.replace(mut obj.encoded, move incoming)
+    } ?? .None
+    if old_enc is .Some(prev) {
+        release_encoded_cb(dev.mtl, move prev)
+    }
+}

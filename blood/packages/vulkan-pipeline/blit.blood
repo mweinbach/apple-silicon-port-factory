@@ -1,0 +1,672 @@
+/// Core Vulkan `vk_cmd_blit_image` (validation, 1:1 non-flipped fast-path
+/// `copy_texture`, and lazily compiled fullscreen MSL blit render pipelines
+/// supporting `NEAREST` / `LINEAR`, scaling, axis flips, and format conversion)
+/// plus the internal 32-bit pattern fill compute kernel used by `vk_cmd_fill_buffer`.
+namespace vulkan_pipeline
+
+priv const UTIL_BLIT_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct vk_blit_params {
+    float4 uv_rect; // (u0, v0, u1 - u0, v1 - v0)
+    float  slice_or_z;
+    float  mip;
+    uint   layer;
+    uint   _pad;
+};
+
+struct vk_blit_vs_out {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex vk_blit_vs_out vk_blit_vs(uint vid [[vertex_id]],
+                                 constant vk_blit_params& p [[buffer(0)]]) {
+    const float2 corners[3] = {
+        float2(0.0, 0.0),
+        float2(2.0, 0.0),
+        float2(0.0, 2.0),
+    };
+    float2 t = corners[vid];
+    vk_blit_vs_out o;
+    o.pos = float4(t.x * 2.0 - 1.0, 1.0 - t.y * 2.0, 0.0, 1.0);
+    o.uv  = p.uv_rect.xy + t * p.uv_rect.zw;
+    return o;
+}
+
+fragment float4 vk_blit_fs_2d_f_near(vk_blit_vs_out in [[stage_in]],
+                                     constant vk_blit_params& p [[buffer(0)]],
+                                     texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    return tex.sample(s, in.uv, level(p.mip));
+}
+
+fragment float4 vk_blit_fs_2d_f_lin(vk_blit_vs_out in [[stage_in]],
+                                    constant vk_blit_params& p [[buffer(0)]],
+                                    texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    return tex.sample(s, in.uv, level(p.mip));
+}
+
+fragment uint4 vk_blit_fs_2d_u(vk_blit_vs_out in [[stage_in]],
+                               constant vk_blit_params& p [[buffer(0)]],
+                               texture2d<uint> tex [[texture(0)]]) {
+    uint mip = uint(p.mip);
+    uint w = max(tex.get_width(mip), 1u);
+    uint h = max(tex.get_height(mip), 1u);
+    uint2 c = uint2(clamp(int(floor(in.uv.x * float(w))), 0, int(w) - 1),
+                    clamp(int(floor(in.uv.y * float(h))), 0, int(h) - 1));
+    return tex.read(c, mip);
+}
+
+fragment int4 vk_blit_fs_2d_i(vk_blit_vs_out in [[stage_in]],
+                              constant vk_blit_params& p [[buffer(0)]],
+                              texture2d<int> tex [[texture(0)]]) {
+    uint mip = uint(p.mip);
+    uint w = max(tex.get_width(mip), 1u);
+    uint h = max(tex.get_height(mip), 1u);
+    uint2 c = uint2(clamp(int(floor(in.uv.x * float(w))), 0, int(w) - 1),
+                    clamp(int(floor(in.uv.y * float(h))), 0, int(h) - 1));
+    return tex.read(c, mip);
+}
+
+fragment float4 vk_blit_fs_2da_f_near(vk_blit_vs_out in [[stage_in]],
+                                      constant vk_blit_params& p [[buffer(0)]],
+                                      texture2d_array<float> tex [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    return tex.sample(s, in.uv, p.layer, level(p.mip));
+}
+
+fragment float4 vk_blit_fs_2da_f_lin(vk_blit_vs_out in [[stage_in]],
+                                     constant vk_blit_params& p [[buffer(0)]],
+                                     texture2d_array<float> tex [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    return tex.sample(s, in.uv, p.layer, level(p.mip));
+}
+
+fragment float4 vk_blit_fs_3d_f_near(vk_blit_vs_out in [[stage_in]],
+                                     constant vk_blit_params& p [[buffer(0)]],
+                                     texture3d<float> tex [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    return tex.sample(s, float3(in.uv, p.slice_or_z), level(p.mip));
+}
+
+fragment float4 vk_blit_fs_3d_f_lin(vk_blit_vs_out in [[stage_in]],
+                                    constant vk_blit_params& p [[buffer(0)]],
+                                    texture3d<float> tex [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    return tex.sample(s, float3(in.uv, p.slice_or_z), level(p.mip));
+}
+
+struct vk_blit_depth_out {
+    float depth [[depth(any)]];
+};
+
+fragment vk_blit_depth_out vk_blit_fs_2d_depth(vk_blit_vs_out in [[stage_in]],
+                                               constant vk_blit_params& p [[buffer(0)]],
+                                               depth2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    vk_blit_depth_out o;
+    o.depth = tex.sample(s, in.uv, level(uint(p.mip)));
+    return o;
+}
+
+struct vk_fill_params {
+    uint value;
+    uint count;
+};
+
+kernel void vk_fill_u32(device uint* dst [[buffer(0)]],
+                        constant vk_fill_params& p [[buffer(1)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid < p.count) {
+        dst[gid] = p.value;
+    }
+}
+"""
+
+/// Lazily compiled internal utility pipelines owned by `VulkanPipelineState`.
+pub struct BlitCache {
+    pub library: port_metal4.Library
+    pub render_pipelines: Map<u64, port_metal4.RenderPipeline>
+    pub fill_pipeline: port_metal4.ComputePipeline
+    pub depth_write_dss: port_metal4.DepthStencilState
+}
+
+pub fn BlitCache.empty() -> BlitCache {
+    BlitCache {
+        library: port_metal4.Library.null()
+        render_pipelines: Map.new()
+        fill_pipeline: port_metal4.ComputePipeline.null()
+        depth_write_dss: port_metal4.DepthStencilState.null()
+    }
+}
+
+priv fn release_blit_cache(move bc: BlitCache) needs { port_metal4.Metal4Ffi } {
+    let ks = bc.render_pipelines.keys_view()
+    for i in 0u64..ks.len() {
+        if bc.render_pipelines.lookup(ks[i]) is .Some(p) {
+            port_metal4.release(p.handle())
+        }
+    }
+    if !bc.fill_pipeline.is_null() {
+        port_metal4.release(bc.fill_pipeline.handle())
+    }
+    if !bc.depth_write_dss.is_null() {
+        port_metal4.release(bc.depth_write_dss.handle())
+    }
+    if !bc.library.is_null() {
+        port_metal4.release(bc.library.handle())
+    }
+}
+
+priv fn ensure_util_library(
+    mut state: VulkanPipelineState,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if !state.blit_cache.library.is_null() {
+        return state.blit_cache.library
+    }
+    let lib = try {
+        state.compiler.library_from_source(
+            "vk-util-blit", UTIL_BLIT_MSL,
+            port_metal4.LANG_VERSION_DEFAULT, port_metal4.MATH_MODE_SAFE, false,
+        )?
+    } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    state.blit_cache.library = lib
+    lib
+}
+
+priv fn ensure_fill_u32_pipeline(
+    mut state: VulkanPipelineState,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if !state.blit_cache.fill_pipeline.is_null() {
+        return state.blit_cache.fill_pipeline
+    }
+    let lib = ensure_util_library(mut state)?
+    let pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            state.compiler,
+            port_metal4.Archive.null(),
+            port_metal4.PipelineSerializer.null(),
+            lib,
+            "vk_fill_u32",
+            port_metal4.ComputePipelineOpts.defaults(),
+            "vk-util-fill-u32",
+        )?
+    } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    state.blit_cache.fill_pipeline = pso
+    pso
+}
+
+priv fn ensure_blit_depth_dss(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+) -> port_metal4.DepthStencilState needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if !state.blit_cache.depth_write_dss.is_null() {
+        return state.blit_cache.depth_write_dss
+    }
+    let desc = port_metal4.DepthStencilDesc.depth_only(port_metal4.COMPARE_ALWAYS, true)
+    let dss = try {
+        port_metal4.DepthStencilState.new(dev.mtl.dev, desc, "vk-blit-depth-dss")?
+    } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    state.blit_cache.depth_write_dss = dss
+    dss
+}
+
+priv fn blit_variant(
+    src_tex_type: u32,
+    src_format: u32,
+    filter: u32,
+    is_depth: bool,
+) -> (u32, str) fails { vulkan_types.VkError } {
+    if is_depth {
+        if src_tex_type != port_metal4.TEXTURE_TYPE_2D {
+            fail vulkan_resources.err_feature_not_present()
+        }
+        return (9u32, "vk_blit_fs_2d_depth")
+    }
+    let linear = filter == vulkan_types.VK_FILTER_LINEAR
+    if src_tex_type == port_metal4.TEXTURE_TYPE_2D {
+        if vulkan_types.vk_is_uint_format(src_format) {
+            return (3u32, "vk_blit_fs_2d_u")
+        }
+        if vulkan_types.vk_is_sint_format(src_format) {
+            return (4u32, "vk_blit_fs_2d_i")
+        }
+        if linear {
+            return (2u32, "vk_blit_fs_2d_f_lin")
+        }
+        return (1u32, "vk_blit_fs_2d_f_near")
+    }
+    if src_tex_type == port_metal4.TEXTURE_TYPE_2D_ARRAY {
+        if vulkan_types.vk_is_integer_format(src_format) {
+            fail vulkan_resources.err_feature_not_present()
+        }
+        if linear {
+            return (6u32, "vk_blit_fs_2da_f_lin")
+        }
+        return (5u32, "vk_blit_fs_2da_f_near")
+    }
+    if src_tex_type == port_metal4.TEXTURE_TYPE_3D {
+        if vulkan_types.vk_is_integer_format(src_format) {
+            fail vulkan_resources.err_feature_not_present()
+        }
+        if linear {
+            return (8u32, "vk_blit_fs_3d_f_lin")
+        }
+        return (7u32, "vk_blit_fs_3d_f_near")
+    }
+    fail vulkan_resources.err_feature_not_present()
+}
+
+priv fn ensure_blit_pipeline(
+    mut state: VulkanPipelineState,
+    dst_mtl_format: u32,
+    variant_id: u32,
+    fs_name: str,
+    is_depth: bool,
+) -> port_metal4.RenderPipeline needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let key = (dst_mtl_format.to_u64() << 16) | variant_id.to_u64()
+    if state.blit_cache.render_pipelines.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let lib = ensure_util_library(mut state)?
+    let colors: Vec<port_metal4.ColorAttachmentDesc> = if is_depth {
+        []
+    } else {
+        [port_metal4.ColorAttachmentDesc.opaque(dst_mtl_format)]
+    }
+    let pso = try {
+        port_metal4.RenderPipeline.new_v2(
+            state.compiler,
+            port_metal4.Archive.null(),
+            port_metal4.PipelineSerializer.null(),
+            lib, "vk_blit_vs",
+            lib, fs_name,
+            [], [], colors,
+            port_metal4.RenderPipelineOpts.defaults(),
+            "vk-blit-pso",
+        )?
+    } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    state.blit_cache.render_pipelines.insert(key, pso)
+    pso
+}
+
+// ---------------------------------------------------------------------------
+// Blit validation and recording
+// ---------------------------------------------------------------------------
+
+priv fn abs_diff_i32(a: i32, b: i32) -> u32 {
+    if b >= a { (b - a).to_u32() } else { (a - b).to_u32() }
+}
+
+priv fn check_blit_axis(o0: i32, o1: i32, limit: u32) fails { vulkan_types.VkError } {
+    if o0 < 0 || o1 < 0 || o0 == o1 {
+        fail .InvalidArgument
+    }
+    if o0.to_u64() > limit.to_u64() || o1.to_u64() > limit.to_u64() {
+        fail .InvalidArgument
+    }
+}
+
+priv fn validate_blit_command(
+    dev: vulkan_resources.VulkanDevice,
+    src_image: vulkan_types.VkImage,
+    dst_image: vulkan_types.VkImage,
+    regions: [vulkan_types.VkImageBlit],
+    filter: u32,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if filter != vulkan_types.VK_FILTER_NEAREST && filter != vulkan_types.VK_FILTER_LINEAR {
+        fail .InvalidArgument
+    }
+    let src = dev.images.get_checked_view(src_image.raw)?
+    let dst = dev.images.get_checked_view(dst_image.raw)?
+    if src.texture.is_none() || dst.texture.is_none() {
+        fail .InvalidArgument
+    }
+    if src.samples != 1 || dst.samples != 1 {
+        fail .InvalidArgument
+    }
+    if vulkan_types.vk_is_compressed(src.format) || vulkan_types.vk_is_compressed(dst.format) {
+        fail vulkan_resources.err_format_not_supported()
+    }
+    let src_ds = vulkan_types.vk_is_depth_stencil(src.format)
+    let dst_ds = vulkan_types.vk_is_depth_stencil(dst.format)
+    if src_ds != dst_ds {
+        fail .InvalidArgument
+    }
+    if src_ds {
+        if src.format != dst.format || filter != vulkan_types.VK_FILTER_NEAREST {
+            fail .InvalidArgument
+        }
+    }
+    let src_u = vulkan_types.vk_is_uint_format(src.format)
+    let dst_u = vulkan_types.vk_is_uint_format(dst.format)
+    let src_i = vulkan_types.vk_is_sint_format(src.format)
+    let dst_i = vulkan_types.vk_is_sint_format(dst.format)
+    if src_u != dst_u || src_i != dst_i {
+        fail .InvalidArgument
+    }
+    if (src_u || src_i) && filter != vulkan_types.VK_FILTER_NEAREST {
+        fail .InvalidArgument
+    }
+    let src_fp = dev.format_properties(src.format)
+    let dst_fp = dev.format_properties(dst.format)
+    if (src_fp.optimal_tiling_features & vulkan_types.VK_FORMAT_FEATURE_BLIT_SRC_BIT) == 0
+        || (dst_fp.optimal_tiling_features & vulkan_types.VK_FORMAT_FEATURE_BLIT_DST_BIT) == 0 {
+        fail vulkan_resources.err_format_not_supported()
+    }
+    if filter == vulkan_types.VK_FILTER_LINEAR
+        && (src_fp.optimal_tiling_features & vulkan_types.VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0 {
+        fail vulkan_resources.err_format_not_supported()
+    }
+    let src_aspect_all = vulkan_types.vk_format_aspect_flags(src.format)
+    let dst_aspect_all = vulkan_types.vk_format_aspect_flags(dst.format)
+    for ri in 0u64..regions.len() {
+        let r = regions[ri]
+        let sa = r.src_subresource
+        let da = r.dst_subresource
+        if sa.aspect_mask == 0 || sa.aspect_mask != da.aspect_mask
+            || (sa.aspect_mask & (std.u32.MAX ^ src_aspect_all)) != 0
+            || (da.aspect_mask & (std.u32.MAX ^ dst_aspect_all)) != 0 {
+            fail .InvalidArgument
+        }
+        if (sa.aspect_mask & vulkan_types.VK_IMAGE_ASPECT_STENCIL_BIT) != 0 {
+            fail vulkan_resources.err_feature_not_present()
+        }
+        if sa.mip_level >= src.mip_levels || da.mip_level >= dst.mip_levels {
+            fail .InvalidArgument
+        }
+        let s_layers = resolve_remaining_u32(
+            src.array_layers, sa.base_array_layer, sa.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS,
+        )?
+        let d_layers = resolve_remaining_u32(
+            dst.array_layers, da.base_array_layer, da.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS,
+        )?
+        if s_layers != d_layers {
+            fail .InvalidArgument
+        }
+        let s_ext = vulkan_types.vk_mip_extent(src.extent, sa.mip_level)
+        let d_ext = vulkan_types.vk_mip_extent(dst.extent, da.mip_level)
+        check_blit_axis(r.src_offsets[0].x, r.src_offsets[1].x, s_ext.width)?
+        check_blit_axis(r.src_offsets[0].y, r.src_offsets[1].y, s_ext.height)?
+        check_blit_axis(r.src_offsets[0].z, r.src_offsets[1].z, s_ext.depth)?
+        check_blit_axis(r.dst_offsets[0].x, r.dst_offsets[1].x, d_ext.width)?
+        check_blit_axis(r.dst_offsets[0].y, r.dst_offsets[1].y, d_ext.height)?
+        check_blit_axis(r.dst_offsets[0].z, r.dst_offsets[1].z, d_ext.depth)?
+    }
+}
+
+/// Record a `vkCmdBlitImage` command onto `cb` (must be recording outside a render pass).
+///
+/// Validates formats, aspects, sample counts, filter compatibility, and bounds eagerly.
+/// During lowering on `vk_end_command_buffer`, 1:1 non-flipped same-format regions use
+/// `ComputeEncoder.copy_texture`; scaled, flipped, or format-converting regions use a
+/// cached fullscreen MSL blit render pipeline with explicit Metal 4 barriers.
+pub fn vk_cmd_blit_image(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    src_image: vulkan_types.VkImage,
+    _src_image_layout: u32,
+    dst_image: vulkan_types.VkImage,
+    _dst_image_layout: u32,
+    regions: [vulkan_types.VkImageBlit],
+    filter: u32,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    ensure_cb_recording(state, cb, false)?
+    validate_blit_command(dev, src_image, dst_image, regions, filter)?
+    if regions.is_empty() {
+        return
+    }
+    let regs: Vec<vulkan_types.VkImageBlit> = Vec.with_capacity(regions.len())
+    for i in 0u64..regions.len() {
+        regs.push(regions[i].clone())
+    }
+    push_cmd(mut state, cb, .BlitImage {
+        src: src_image
+        dst: dst_image
+        regions: move regs
+        filter: filter
+    })?
+}
+
+priv fn regions_overlap_same_subresource(
+    src_raw: u64,
+    dst_raw: u64,
+    sa: vulkan_types.VkImageSubresourceLayers,
+    da: vulkan_types.VkImageSubresourceLayers,
+    layers: u32,
+) -> bool {
+    if src_raw != dst_raw || sa.mip_level != da.mip_level {
+        return false
+    }
+    let s0 = sa.base_array_layer
+    let s1 = s0 + layers
+    let d0 = da.base_array_layer
+    let d1 = d0 + layers
+    s0 < d1 && d0 < s1
+}
+
+/// Encode a validated `BlitImage` command during `vk_end_command_buffer`.
+priv fn encode_blit_image(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    mut enc: LowerCtx,
+    src_image: vulkan_types.VkImage,
+    dst_image: vulkan_types.VkImage,
+    regions: [vulkan_types.VkImageBlit],
+    filter: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (src_tex, src_fmt, src_mtl_fmt, src_type, src_ext, src_layers_total) = {
+        let img = dev.images.get_checked_view(src_image.raw)?
+        let .Some(t) = img.texture else { fail .InvalidArgument }
+        (t, img.format, img.mtl_format, img.mtl_texture_type, img.extent, img.array_layers)
+    }
+    let (dst_tex, dst_fmt, dst_mtl_fmt, dst_ext) = {
+        let img = dev.images.get_checked_view(dst_image.raw)?
+        let .Some(t) = img.texture else { fail .InvalidArgument }
+        (t, img.format, img.mtl_format, img.extent)
+    }
+    enc.keep_alive.push(port_metal4.retain(src_tex.handle()))
+    enc.keep_alive.push(port_metal4.retain(dst_tex.handle()))
+    let is_depth = vulkan_types.vk_is_depth_format(src_fmt)
+
+    for ri in 0u64..regions.len() {
+        let r = regions[ri]
+        let sa = r.src_subresource
+        let da = r.dst_subresource
+        let layers = resolve_remaining_u32(
+            src_layers_total, sa.base_array_layer, sa.layer_count, vulkan_types.VK_REMAINING_ARRAY_LAYERS,
+        )?
+        let sx0 = r.src_offsets[0].x
+        let sy0 = r.src_offsets[0].y
+        let sz0 = r.src_offsets[0].z
+        let sx1 = r.src_offsets[1].x
+        let sy1 = r.src_offsets[1].y
+        let sz1 = r.src_offsets[1].z
+        let dx0 = r.dst_offsets[0].x
+        let dy0 = r.dst_offsets[0].y
+        let dz0 = r.dst_offsets[0].z
+        let dx1 = r.dst_offsets[1].x
+        let dy1 = r.dst_offsets[1].y
+        let dz1 = r.dst_offsets[1].z
+        let sw = abs_diff_i32(sx0, sx1)
+        let sh = abs_diff_i32(sy0, sy1)
+        let sd = abs_diff_i32(sz0, sz1)
+        let dw = abs_diff_i32(dx0, dx1)
+        let dh = abs_diff_i32(dy0, dy1)
+        let dd = abs_diff_i32(dz0, dz1)
+        let non_flipped = sx0 < sx1 && sy0 < sy1 && sz0 < sz1
+            && dx0 < dx1 && dy0 < dy1 && dz0 < dz1
+        let same_sub = regions_overlap_same_subresource(src_image.raw, dst_image.raw, sa, da, layers)
+
+        // Fast path: exact 1:1 non-flipped same-format copy on non-overlapping subresources.
+        if src_fmt == dst_fmt && src_mtl_fmt == dst_mtl_fmt
+            && non_flipped && sw == dw && sh == dh && sd == dd && !same_sub {
+            let ce = lower_ensure_compute_for_op(mut enc)?
+            for li in 0u32..layers {
+                if li > 0 {
+                    port_metal4.encoder_barrier_after_encoder_stages(
+                        ce.handle(), MTL_COMPUTE_BARRIER_STAGES, MTL_COMPUTE_BARRIER_STAGES,
+                        port_metal4.VISIBILITY_DEVICE,
+                    )
+                }
+                try {
+                    ce.copy_texture(
+                        src_tex, sa.base_array_layer + li, sa.mip_level,
+                        sx0.to_u32(), sy0.to_u32(), sz0.to_u32(),
+                        sw, sh, sd,
+                        dst_tex, da.base_array_layer + li, da.mip_level,
+                        dx0.to_u32(), dy0.to_u32(), dz0.to_u32(),
+                    )?
+                } catch {
+                    e => fail vulkan_resources.err_from_metal(e)
+                }
+            }
+            enc.compute_dirty = true
+            continue
+        }
+
+        if same_sub {
+            // Overlapping self-blit with scaling/flip is unsupported without a scratch copy.
+            fail vulkan_resources.err_feature_not_present()
+        }
+        let (variant_id, fs_name) = blit_variant(src_type, src_fmt, filter, is_depth)?
+        let pso = ensure_blit_pipeline(mut state, dst_mtl_fmt, variant_id, fs_name, is_depth)?
+        enc.keep_alive.push(port_metal4.retain(pso.handle()))
+        let depth_dss: Option<port_metal4.DepthStencilState> = if is_depth {
+            let d = ensure_blit_depth_dss(mut state, dev)?
+            enc.keep_alive.push(port_metal4.retain(d.handle()))
+            .Some(d)
+        } else {
+            .None
+        }
+
+        let s_mip_ext = vulkan_types.vk_mip_extent(src_ext, sa.mip_level)
+        let d_mip_ext = vulkan_types.vk_mip_extent(dst_ext, da.mip_level)
+        let inv_sw = 1.0f32 / s_mip_ext.width.to_f32()
+        let inv_sh = 1.0f32 / s_mip_ext.height.to_f32()
+        let u0 = sx0.to_f32() * inv_sw
+        let u1 = sx1.to_f32() * inv_sw
+        let v0 = sy0.to_f32() * inv_sh
+        let v1 = sy1.to_f32() * inv_sh
+        // Keep Metal viewport positive by swapping UV endpoints when destination is flipped.
+        let (eff_u0, eff_u1, vp_x) = if dx0 < dx1 { (u0, u1, dx0.to_u32()) } else { (u1, u0, dx1.to_u32()) }
+        let (eff_v0, eff_v1, vp_y) = if dy0 < dy1 { (v0, v1, dy0.to_u32()) } else { (v1, v0, dy1.to_u32()) }
+        let full_cover = vp_x == 0 && vp_y == 0 && dw == d_mip_ext.width && dh == d_mip_ext.height
+        let load_act = if full_cover { port_metal4.LOAD_ACTION_DONT_CARE } else { port_metal4.LOAD_ACTION_LOAD }
+        let src_rid = src_tex.gpu_resource_id()
+
+        let z_min = std.num.min(dz0, dz1)
+        let z_step: f32 = (sz1 - sz0).to_f32() / dd.to_f32()
+        let inv_sd = 1.0f32 / s_mip_ext.depth.to_f32()
+
+        for li in 0u32..layers {
+            for zi in 0u32..dd {
+                let dst_z = (z_min + zi.to_i32()).to_u32()
+                let t_z = if dz0 < dz1 { zi.to_f32() + 0.5f32 } else { (dd - 1 - zi).to_f32() + 0.5f32 }
+                let slice_z = (sz0.to_f32() + t_z * z_step) * inv_sd
+
+                let params: [u8; 32] = [0; 32]
+                std.bytes.store_u32_le_slice(mut params, 0, std.f32.to_bits(eff_u0))
+                std.bytes.store_u32_le_slice(mut params, 4, std.f32.to_bits(eff_v0))
+                std.bytes.store_u32_le_slice(mut params, 8, std.f32.to_bits(eff_u1 - eff_u0))
+                std.bytes.store_u32_le_slice(mut params, 12, std.f32.to_bits(eff_v1 - eff_v0))
+                std.bytes.store_u32_le_slice(mut params, 16, std.f32.to_bits(slice_z))
+                std.bytes.store_u32_le_slice(mut params, 20, std.f32.to_bits(sa.mip_level.to_f32()))
+                std.bytes.store_u32_le_slice(mut params, 24, sa.base_array_layer + li)
+                std.bytes.store_u32_le_slice(mut params, 28, 0u32)
+                let (_, _, params_va) = lower_stage_bytes(mut enc, dev, params, 16)?
+
+                lower_close_active_encoders(mut enc)
+                let tflags = port_metal4.ArgumentTableFlags {
+                    init_bindings: true
+                    support_attr_strides: false
+                }
+                let tbl = try {
+                    port_metal4.ArgumentTable.new_v2(dev.mtl.dev, 1, 1, 0, tflags, "vk-blit-argtbl")?
+                } catch {
+                    e => fail vulkan_resources.err_from_metal(e)
+                }
+                tbl.set_address(params_va, 0)
+                tbl.set_texture(src_rid, 0)
+                enc.keep_alive.push(tbl.handle())
+
+                let re_res = if is_depth {
+                    let dd_desc = port_metal4.RenderPassDepthDesc {
+                        texture: dst_tex
+                        level: da.mip_level
+                        slice: da.base_array_layer + li
+                        depth_plane: dst_z
+                        load_action: load_act
+                        store_action: port_metal4.STORE_ACTION_STORE
+                        resolve_filter: port_metal4.DEPTH_RESOLVE_SAMPLE0
+                        resolve_texture: port_metal4.Texture.null()
+                        resolve_level: 0
+                        resolve_slice: 0
+                        resolve_depth_plane: 0
+                        _pad: 0
+                        clear_depth: 1.0
+                    }
+                    try enc.cb.render_encoder_v2([], .Some(dd_desc), .None, .None, [], "vk-blit-depth-rp")
+                } else {
+                    let ca_desc = port_metal4.RenderPassColorDescV2 {
+                        texture: dst_tex
+                        level: da.mip_level
+                        slice: da.base_array_layer + li
+                        depth_plane: dst_z
+                        load_action: load_act
+                        store_action: port_metal4.STORE_ACTION_STORE
+                        _pad: 0
+                        resolve_texture: port_metal4.Texture.null()
+                        resolve_level: 0
+                        resolve_slice: 0
+                        resolve_depth_plane: 0
+                        _pad2: 0
+                        clear_r: 0.0
+                        clear_g: 0.0
+                        clear_b: 0.0
+                        clear_a: 0.0
+                    }
+                    try enc.cb.render_encoder_v2([ca_desc], .None, .None, .None, [], "vk-blit-color-rp")
+                }
+                let re = match re_res {
+                    .Ok(r_enc) => r_enc
+                    .Err(e) => fail vulkan_resources.err_from_metal(e)
+                }
+                // Wait for any prior compute/blit/render writes before sampling `src` or writing `dst`.
+                port_metal4.encoder_barrier_after_queue_stages(
+                    re.handle(), MTL_ALL_ACTIVE_STAGES, MTL_RENDER_BARRIER_STAGES,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+                re.set_pso(pso)
+                if depth_dss is .Some(d) {
+                    re.set_depth_stencil(d)
+                }
+                re.set_viewport(vp_x.to_f64(), vp_y.to_f64(), dw.to_f64(), dh.to_f64(), 0.0, 1.0)
+                re.set_scissor(vp_x, vp_y, dw, dh)
+                re.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_COUNTER_CLOCKWISE)
+                re.set_arg_table(tbl, port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT)
+                re.draw(port_metal4.PRIMITIVE_TRIANGLE, 0, 3)
+                port_metal4.encoder_barrier_after_stages(
+                    re.handle(), port_metal4.STAGE_FRAGMENT, MTL_ALL_ACTIVE_STAGES,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+                re.end()
+                port_metal4.release(re.handle())
+                enc.pending_queue_after |= port_metal4.STAGE_FRAGMENT
+            }
+        }
+    }
+}

@@ -1,0 +1,749 @@
+/// Vulkan 1.0-1.3 `VkRenderPass`, `VkFramebuffer`, and Vulkan 1.3 dynamic
+/// rendering descriptors (`RenderingInfo`, `RenderingAttachmentInfo`) with
+/// strict attachment format, extent, sample-count, MSAA resolve, and
+/// multi-subpass lifetime validation.
+namespace vulkan_pipeline
+
+// ---------------------------------------------------------------------------
+// Public descriptors (reusing `vulkan_types` ABI structs without raw pointers)
+// ---------------------------------------------------------------------------
+
+/// Typed `VkSubpassDescription`.
+pub struct SubpassDescription {
+    pub flags: u32 = 0
+    pub pipeline_bind_point: u32 = vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS
+    pub input_attachments: Vec<vulkan_types.VkAttachmentReference> = []
+    pub color_attachments: Vec<vulkan_types.VkAttachmentReference> = []
+    pub resolve_attachments: Vec<vulkan_types.VkAttachmentReference> = []
+    pub depth_stencil_attachment: Option<vulkan_types.VkAttachmentReference> = .None
+    pub preserve_attachments: Vec<u32> = []
+}
+
+/// Typed `VkSubpassDependency` (28 bytes).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct SubpassDependency {
+    pub src_subpass: u32 = 0
+    pub dst_subpass: u32 = 0
+    pub src_stage_mask: u32 = 0
+    pub dst_stage_mask: u32 = 0
+    pub src_access_mask: u32 = 0
+    pub dst_access_mask: u32 = 0
+    pub dependency_flags: u32 = 0
+}
+
+/// Typed `VkRenderPassCreateInfo`.
+pub struct RenderPassCreateInfo {
+    pub flags: u32 = 0
+    pub attachments: Vec<vulkan_types.VkAttachmentDescription> = []
+    pub subpasses: Vec<SubpassDescription> = []
+    pub dependencies: Vec<SubpassDependency> = []
+}
+
+/// Typed `VkFramebufferCreateInfo`.
+pub struct FramebufferCreateInfo {
+    pub flags: u32 = 0
+    pub render_pass: vulkan_types.VkRenderPass = vulkan_types.VkRenderPass { raw: 0 }
+    pub attachments: Vec<vulkan_types.VkImageView> = []
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub layers: u32 = 1
+}
+
+/// Typed `VkRenderPassBeginInfo`.
+pub struct RenderPassBeginInfo {
+    pub render_pass: vulkan_types.VkRenderPass = vulkan_types.VkRenderPass { raw: 0 }
+    pub framebuffer: vulkan_types.VkFramebuffer = vulkan_types.VkFramebuffer { raw: 0 }
+    pub render_area: vulkan_types.VkRect2D = vulkan_types.VkRect2D {}
+    pub clear_values: Vec<ClearValue> = []
+}
+
+/// Typed Vulkan 1.3 `VkRenderingAttachmentInfo` (<= 64 bytes).
+@derive(Copy, Eq)
+pub struct RenderingAttachmentInfo {
+    pub image_view: vulkan_types.VkImageView = vulkan_types.VkImageView { raw: 0 }
+    pub image_layout: u32 = vulkan_types.VK_IMAGE_LAYOUT_UNDEFINED
+    pub resolve_mode: u32 = VK_RESOLVE_MODE_NONE
+    pub resolve_image_view: vulkan_types.VkImageView = vulkan_types.VkImageView { raw: 0 }
+    pub resolve_image_layout: u32 = vulkan_types.VK_IMAGE_LAYOUT_UNDEFINED
+    pub load_op: u32 = vulkan_types.VK_ATTACHMENT_LOAD_OP_DONT_CARE
+    pub store_op: u32 = vulkan_types.VK_ATTACHMENT_STORE_OP_DONT_CARE
+    pub clear_value: ClearValue = ClearValue.Color(ClearColor.Float(0.0, 0.0, 0.0, 0.0))
+}
+
+/// Typed Vulkan 1.3 `VkRenderingInfo`.
+pub struct RenderingInfo {
+    pub flags: u32 = 0
+    pub render_area: vulkan_types.VkRect2D = vulkan_types.VkRect2D {}
+    pub layer_count: u32 = 1
+    pub view_mask: u32 = 0
+    pub color_attachments: Vec<RenderingAttachmentInfo> = []
+    pub depth_attachment: Option<RenderingAttachmentInfo> = .None
+    pub stencil_attachment: Option<RenderingAttachmentInfo> = .None
+}
+
+// ---------------------------------------------------------------------------
+// Owned internal records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct AttachmentLifetime {
+    pub first_subpass: u32
+    pub last_subpass: u32
+}
+
+pub struct SubpassRecord {
+    pub color_attachments: Vec<u32>
+    pub resolve_attachments: Vec<u32>
+    pub depth_stencil_attachment: Option<u32>
+    pub input_attachments: Vec<u32>
+    pub samples: u32
+}
+
+pub struct RenderPassObj {
+    pub attachments: Vec<vulkan_types.VkAttachmentDescription>
+    pub subpasses: Vec<SubpassRecord>
+    pub lifetimes: Vec<Option<AttachmentLifetime>>
+}
+
+pub fn RenderPassObj.is_first_use(rp: RenderPassObj, att_idx: u32, subpass_idx: u32) -> bool {
+    let idx = att_idx.to_u64()
+    if idx >= rp.lifetimes.len() {
+        return true
+    }
+    match rp.lifetimes[idx] {
+        .Some(lt) => lt.first_subpass == subpass_idx
+        .None => true
+    }
+}
+
+pub fn RenderPassObj.used_after(rp: RenderPassObj, att_idx: u32, subpass_idx: u32) -> bool {
+    let idx = att_idx.to_u64()
+    if idx >= rp.lifetimes.len() {
+        return false
+    }
+    match rp.lifetimes[idx] {
+        .Some(lt) => lt.last_subpass > subpass_idx
+        .None => false
+    }
+}
+
+/// Retained attachment snapshot owned by `FramebufferObj` (60 bytes; release `texture` on destroy).
+@derive(Copy)
+pub struct FramebufferAttachment {
+    pub view: vulkan_types.VkImageView
+    pub image: vulkan_types.VkImage
+    pub texture: port_metal4.Texture
+    pub format: u32
+    pub mtl_format: u32
+    pub samples: u32
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub layer_count: u32
+    pub image_type: u32
+    pub storage_mode: u32
+}
+
+pub struct FramebufferObj {
+    pub render_pass: vulkan_types.VkRenderPass
+    pub attachments: Vec<FramebufferAttachment>
+    pub width: u32
+    pub height: u32
+    pub layers: u32
+}
+
+priv fn release_framebuffer_obj(move fb: FramebufferObj) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..fb.attachments.len() {
+        port_metal4.release(fb.attachments[i].texture.handle())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_load_op(op: u32) fails { vulkan_types.VkError } {
+    if op > vulkan_types.VK_ATTACHMENT_LOAD_OP_DONT_CARE {
+        fail .InvalidArgument
+    }
+}
+
+priv fn validate_store_op(op: u32) fails { vulkan_types.VkError } {
+    if op != vulkan_types.VK_ATTACHMENT_STORE_OP_STORE
+        && op != vulkan_types.VK_ATTACHMENT_STORE_OP_DONT_CARE
+        && op != vulkan_types.VK_ATTACHMENT_STORE_OP_NONE {
+        fail .InvalidArgument
+    }
+}
+
+priv fn validate_samples(dev: vulkan_resources.VulkanDevice, samples: u32) -> u32 needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if samples == 0 || std.u32.popcount(samples) != 1 || !dev.mtl.supports_sample_count(samples) {
+        fail .InvalidArgument
+    }
+    samples
+}
+
+priv fn validate_clear_value_depth(cv: ClearValue) fails { vulkan_types.VkError } {
+    if cv is .DepthStencil { depth, .. } {
+        if !std.f32.is_finite(depth) || depth < 0.0f32 || depth > 1.0f32 {
+            fail .InvalidArgument
+        }
+    }
+}
+
+priv fn validate_resolve_mode_color(mode: u32) fails { vulkan_types.VkError } {
+    if mode != VK_RESOLVE_MODE_NONE
+        && mode != VK_RESOLVE_MODE_AVERAGE_BIT
+        && mode != VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+        fail .InvalidArgument
+    }
+}
+
+priv fn validate_resolve_mode_depth(mode: u32) fails { vulkan_types.VkError } {
+    if mode != VK_RESOLVE_MODE_NONE
+        && mode != VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+        && mode != VK_RESOLVE_MODE_MIN_BIT
+        && mode != VK_RESOLVE_MODE_MAX_BIT {
+        fail .InvalidArgument
+    }
+}
+
+priv fn validate_resolve_mode_stencil(mode: u32) fails { vulkan_types.VkError } {
+    if mode != VK_RESOLVE_MODE_NONE && mode != VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+        fail .InvalidArgument
+    }
+}
+
+priv fn validate_render_area_non_empty(area: vulkan_types.VkRect2D) -> (u64, u64) fails { vulkan_types.VkError } {
+    if area.offset.x < 0 || area.offset.y < 0
+        || area.extent.width == 0 || area.extent.height == 0 {
+        fail .InvalidArgument
+    }
+    let rx = checked_add_i32_to_u32(area.offset.x, area.extent.width)?
+    let ry = checked_add_i32_to_u32(area.offset.y, area.extent.height)?
+    (rx, ry)
+}
+
+/// Resolved Metal-ready snapshot of a single attachment view (unretained — caller retains).
+@derive(Copy)
+pub struct ResolvedViewAttachment {
+    pub texture: port_metal4.Texture
+    pub format: u32
+    pub mtl_format: u32
+    pub samples: u32
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub layer_count: u32
+    pub image_type: u32
+    pub storage_mode: u32
+    pub aspect_mask: u32
+}
+
+priv fn resolve_view_for_attachment(
+    dev: vulkan_resources.VulkanDevice,
+    view: vulkan_types.VkImageView,
+) -> ResolvedViewAttachment fails { vulkan_types.VkError } {
+    let iv = dev.image_views.get_checked_view(view.raw)?
+    let img = dev.images.get_checked_view(iv.image.raw)?
+    if img.texture.is_none() {
+        fail .InvalidArgument
+    }
+    // Vulkan spec: render pass / framebuffer / dynamic rendering views must target a single mip.
+    if iv.level_count != 1 {
+        fail .InvalidArgument
+    }
+    let identity_swizzle = port_metal4.pack_swizzle(
+        vulkan_types.MTL_TEXTURE_SWIZZLE_RED,
+        vulkan_types.MTL_TEXTURE_SWIZZLE_GREEN,
+        vulkan_types.MTL_TEXTURE_SWIZZLE_BLUE,
+        vulkan_types.MTL_TEXTURE_SWIZZLE_ALPHA,
+    )
+    if iv.swizzle_packed != identity_swizzle {
+        fail .InvalidArgument
+    }
+    let mip_ext = vulkan_types.vk_mip_extent(img.extent, iv.base_mip)
+    ResolvedViewAttachment {
+        texture: iv.texture
+        format: iv.format
+        mtl_format: iv.mtl_format
+        samples: img.samples
+        width: mip_ext.width
+        height: mip_ext.height
+        depth: mip_ext.depth
+        layer_count: iv.layer_count
+        image_type: img.image_type
+        storage_mode: img.storage_mode
+        aspect_mask: iv.aspect_mask
+    }
+}
+
+priv fn view_effective_layers(v: ResolvedViewAttachment) -> u32 {
+    if v.image_type == vulkan_types.VK_IMAGE_TYPE_3D {
+        v.depth
+    } else {
+        v.layer_count
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `vk_create_render_pass` / `vk_destroy_render_pass`
+// ---------------------------------------------------------------------------
+
+/// Create a Vulkan `VkRenderPass` with strict attachment, subpass, MSAA resolve,
+/// and acyclic dependency validation.
+pub fn vk_create_render_pass(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    info: RenderPassCreateInfo,
+) -> vulkan_types.VkRenderPass needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    if info.flags != 0 || info.subpasses.is_empty() {
+        fail .InvalidArgument
+    }
+    if info.subpasses.len() > std.u32.MAX.to_u64() {
+        fail .InvalidArgument
+    }
+    let att_count = info.attachments.len()
+    let atts: Vec<vulkan_types.VkAttachmentDescription> = Vec.with_capacity(att_count)
+    for i in 0u64..att_count {
+        let a = info.attachments[i]
+        if a.format == vulkan_types.VK_FORMAT_UNDEFINED {
+            fail vulkan_resources.err_format_not_supported()
+        }
+        if vulkan_types.vk_format_to_mtl_for(a.format, !dev.config.is_ios).is_none() {
+            fail vulkan_resources.err_format_not_supported()
+        }
+        if vulkan_types.vk_is_compressed(a.format) {
+            fail vulkan_resources.err_format_not_supported()
+        }
+        let _ = validate_samples(dev, a.samples)?
+        validate_load_op(a.load_op)?
+        validate_store_op(a.store_op)?
+        validate_load_op(a.stencil_load_op)?
+        validate_store_op(a.stencil_store_op)?
+        atts.push(a)
+    }
+
+    let lifetimes: Vec<Option<AttachmentLifetime>> = Vec.with_capacity(att_count)
+    for _ in 0u64..att_count {
+        lifetimes.push(.None)
+    }
+    let subpasses: Vec<SubpassRecord> = Vec.with_capacity(info.subpasses.len())
+    for sp_i in 0u64..info.subpasses.len() {
+        let sp = info.subpasses[sp_i]
+        let sp_u32 = sp_i.to_u32()
+        if sp.flags != 0 || sp.pipeline_bind_point != vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS {
+            fail .InvalidArgument
+        }
+        if sp.color_attachments.len() > MAX_COLOR_ATTACHMENTS.to_u64() {
+            fail .InvalidArgument
+        }
+        if !sp.resolve_attachments.is_empty() && sp.resolve_attachments.len() != sp.color_attachments.len() {
+            fail .InvalidArgument
+        }
+        let sp_samples: u32 = 0
+        let colors: Vec<u32> = Vec.with_capacity(sp.color_attachments.len())
+        for ci in 0u64..sp.color_attachments.len() {
+            let idx = sp.color_attachments[ci].attachment
+            colors.push(idx)
+            if idx != vulkan_types.VK_ATTACHMENT_UNUSED {
+                if idx.to_u64() >= att_count {
+                    fail .InvalidArgument
+                }
+                let desc = atts[idx.to_u64()]
+                if vulkan_types.vk_is_depth_stencil(desc.format) {
+                    fail .InvalidArgument
+                }
+                if sp_samples == 0 {
+                    sp_samples = desc.samples
+                } else if sp_samples != desc.samples {
+                    fail .InvalidArgument
+                }
+                lifetimes[idx.to_u64()] = match lifetimes[idx.to_u64()] {
+                    .Some(prev) => .Some(AttachmentLifetime { first_subpass: prev.first_subpass, last_subpass: sp_u32 })
+                    .None => .Some(AttachmentLifetime { first_subpass: sp_u32, last_subpass: sp_u32 })
+                }
+            }
+        }
+        let resolves: Vec<u32> = Vec.with_capacity(sp.resolve_attachments.len())
+        for ri in 0u64..sp.resolve_attachments.len() {
+            let r_idx = sp.resolve_attachments[ri].attachment
+            resolves.push(r_idx)
+            let c_idx = colors[ri]
+            if r_idx != vulkan_types.VK_ATTACHMENT_UNUSED {
+                if r_idx.to_u64() >= att_count {
+                    fail .InvalidArgument
+                }
+                if c_idx != vulkan_types.VK_ATTACHMENT_UNUSED {
+                    let c_desc = atts[c_idx.to_u64()]
+                    let r_desc = atts[r_idx.to_u64()]
+                    if c_desc.samples <= 1 || r_desc.samples != 1 || c_desc.format != r_desc.format {
+                        fail .InvalidArgument
+                    }
+                    if r_idx == c_idx {
+                        fail .InvalidArgument
+                    }
+                }
+                lifetimes[r_idx.to_u64()] = match lifetimes[r_idx.to_u64()] {
+                    .Some(prev) => .Some(AttachmentLifetime { first_subpass: prev.first_subpass, last_subpass: sp_u32 })
+                    .None => .Some(AttachmentLifetime { first_subpass: sp_u32, last_subpass: sp_u32 })
+                }
+            }
+        }
+        let ds_opt: Option<u32> = match sp.depth_stencil_attachment {
+            .Some(ref_ds) => {
+                if ref_ds.attachment == vulkan_types.VK_ATTACHMENT_UNUSED {
+                    .None
+                } else {
+                    if ref_ds.attachment.to_u64() >= att_count {
+                        fail .InvalidArgument
+                    }
+                    let d_desc = atts[ref_ds.attachment.to_u64()]
+                    if !vulkan_types.vk_is_depth_stencil(d_desc.format) {
+                        fail .InvalidArgument
+                    }
+                    if sp_samples == 0 {
+                        sp_samples = d_desc.samples
+                    } else if sp_samples != d_desc.samples {
+                        fail .InvalidArgument
+                    }
+                    lifetimes[ref_ds.attachment.to_u64()] = match lifetimes[ref_ds.attachment.to_u64()] {
+                        .Some(prev) => .Some(AttachmentLifetime { first_subpass: prev.first_subpass, last_subpass: sp_u32 })
+                        .None => .Some(AttachmentLifetime { first_subpass: sp_u32, last_subpass: sp_u32 })
+                    }
+                    .Some(ref_ds.attachment)
+                }
+            }
+            .None => .None
+        }
+        let inputs: Vec<u32> = Vec.with_capacity(sp.input_attachments.len())
+        for ii in 0u64..sp.input_attachments.len() {
+            let idx = sp.input_attachments[ii].attachment
+            inputs.push(idx)
+            if idx != vulkan_types.VK_ATTACHMENT_UNUSED {
+                if idx.to_u64() >= att_count {
+                    fail .InvalidArgument
+                }
+                lifetimes[idx.to_u64()] = match lifetimes[idx.to_u64()] {
+                    .Some(prev) => .Some(AttachmentLifetime { first_subpass: prev.first_subpass, last_subpass: sp_u32 })
+                    .None => .Some(AttachmentLifetime { first_subpass: sp_u32, last_subpass: sp_u32 })
+                }
+            }
+        }
+        for pi in 0u64..sp.preserve_attachments.len() {
+            if sp.preserve_attachments[pi].to_u64() >= att_count {
+                fail .InvalidArgument
+            }
+        }
+        subpasses.push(SubpassRecord {
+            color_attachments: move colors
+            resolve_attachments: move resolves
+            depth_stencil_attachment: ds_opt
+            input_attachments: move inputs
+            samples: if sp_samples == 0 { 1 } else { sp_samples }
+        })
+    }
+
+    let sp_count_u32 = subpasses.len().to_u32()
+    let allowed_dep_flags = VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT | VK_DEPENDENCY_VIEW_LOCAL_BIT
+    for di in 0u64..info.dependencies.len() {
+        let dep = info.dependencies[di]
+        if (dep.dependency_flags & (std.u32.MAX ^ allowed_dep_flags)) != 0 {
+            fail .InvalidArgument
+        }
+        let src_ext = dep.src_subpass == vulkan_types.VK_SUBPASS_EXTERNAL
+        let dst_ext = dep.dst_subpass == vulkan_types.VK_SUBPASS_EXTERNAL
+        if !src_ext && dep.src_subpass >= sp_count_u32 {
+            fail .InvalidArgument
+        }
+        if !dst_ext && dep.dst_subpass >= sp_count_u32 {
+            fail .InvalidArgument
+        }
+        // Vulkan spec: if both are internal subpasses, srcSubpass must be <= dstSubpass.
+        if !src_ext && !dst_ext && dep.src_subpass > dep.dst_subpass {
+            fail .InvalidArgument
+        }
+    }
+
+    let raw = state.render_passes.insert(RenderPassObj {
+        attachments: move atts
+        subpasses: move subpasses
+        lifetimes: move lifetimes
+    })?
+    vulkan_types.VkRenderPass { raw }
+}
+
+/// Destroy `render_pass` (`VK_NULL_HANDLE` is a valid no-op).
+pub fn vk_destroy_render_pass(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    render_pass: vulkan_types.VkRenderPass,
+) fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    if render_pass.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let _ = state.render_passes.remove_checked(render_pass.raw)?
+}
+
+// ---------------------------------------------------------------------------
+// `vk_create_framebuffer` / `vk_destroy_framebuffer`
+// ---------------------------------------------------------------------------
+
+/// Create a Vulkan `VkFramebuffer` after checking attachment count, format,
+/// sample count, identity swizzle, single mip level, and minimum extents/layers.
+pub fn vk_create_framebuffer(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    info: FramebufferCreateInfo,
+) -> vulkan_types.VkFramebuffer needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    if info.flags != 0 {
+        fail .InvalidArgument
+    }
+    if info.width == 0 || info.height == 0 || info.layers == 0
+        || info.width > MAX_FRAMEBUFFER_DIM || info.height > MAX_FRAMEBUFFER_DIM
+        || info.layers > MAX_FRAMEBUFFER_LAYERS {
+        fail .InvalidArgument
+    }
+    let expected_atts: Vec<(u32, u32)> = {
+        let rp = state.render_passes.get_checked_view(info.render_pass.raw)?
+        let out: Vec<(u32, u32)> = Vec.with_capacity(rp.attachments.len())
+        for i in 0u64..rp.attachments.len() {
+            out.push((rp.attachments[i].format, rp.attachments[i].samples))
+        }
+        out
+    }
+    if info.attachments.len() != expected_atts.len() {
+        fail .InvalidArgument
+    }
+    let resolved: Vec<ResolvedViewAttachment> = Vec.with_capacity(info.attachments.len())
+    let images: Vec<vulkan_types.VkImage> = Vec.with_capacity(info.attachments.len())
+    for i in 0u64..info.attachments.len() {
+        let vh = info.attachments[i]
+        let (exp_fmt, exp_samples) = expected_atts[i]
+        let rv = resolve_view_for_attachment(dev, vh)?
+        if rv.format != exp_fmt || rv.samples != exp_samples {
+            fail .InvalidArgument
+        }
+        if rv.width < info.width || rv.height < info.height {
+            fail .InvalidArgument
+        }
+        if view_effective_layers(rv) < info.layers {
+            fail .InvalidArgument
+        }
+        let iv = dev.image_views.get_checked_view(vh.raw)?
+        images.push(iv.image)
+        resolved.push(rv)
+    }
+    let fb_atts: Vec<FramebufferAttachment> = Vec.with_capacity(resolved.len())
+    for i in 0u64..resolved.len() {
+        let rv = resolved[i]
+        fb_atts.push(FramebufferAttachment {
+            view: info.attachments[i]
+            image: images[i]
+            texture: rv.texture.retain()
+            format: rv.format
+            mtl_format: rv.mtl_format
+            samples: rv.samples
+            width: rv.width
+            height: rv.height
+            depth: rv.depth
+            layer_count: rv.layer_count
+            image_type: rv.image_type
+            storage_mode: rv.storage_mode
+        })
+    }
+    let raw = state.framebuffers.insert(FramebufferObj {
+        render_pass: info.render_pass
+        attachments: move fb_atts
+        width: info.width
+        height: info.height
+        layers: info.layers
+    })?
+    vulkan_types.VkFramebuffer { raw }
+}
+
+/// Destroy `framebuffer` (`VK_NULL_HANDLE` is a valid no-op).
+pub fn vk_destroy_framebuffer(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    framebuffer: vulkan_types.VkFramebuffer,
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    if framebuffer.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let fb = state.framebuffers.remove_checked(framebuffer.raw)?
+    release_framebuffer_obj(move fb)
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan 1.3 dynamic rendering validation
+// ---------------------------------------------------------------------------
+
+/// Validate `RenderingInfo` (render area, layer count, attachment formats,
+/// extents, sample counts, load/store ops, memoryless constraints, and MSAA resolve).
+pub fn validate_rendering_info(
+    dev: vulkan_resources.VulkanDevice,
+    info: RenderingInfo,
+) -> (Vec<u32>, u32, u32, u32) fails { vulkan_types.VkError } {
+    let allowed_flags = VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT
+    if (info.flags & (std.u32.MAX ^ allowed_flags)) != 0 {
+        fail .InvalidArgument
+    }
+    if info.view_mask != 0 {
+        fail vulkan_resources.err_feature_not_present()
+    }
+    if info.layer_count == 0 || info.layer_count > MAX_FRAMEBUFFER_LAYERS {
+        fail .InvalidArgument
+    }
+    let (rx, ry) = validate_render_area_non_empty(info.render_area)?
+    if info.color_attachments.len() > MAX_COLOR_ATTACHMENTS.to_u64() {
+        fail .InvalidArgument
+    }
+    let common_samples: u32 = 0
+    let color_formats: Vec<u32> = Vec.with_capacity(info.color_attachments.len())
+    for i in 0u64..info.color_attachments.len() {
+        let ca = info.color_attachments[i]
+        if ca.image_view.raw == vulkan_types.VK_NULL_HANDLE {
+            color_formats.push(vulkan_types.VK_FORMAT_UNDEFINED)
+            continue
+        }
+        validate_load_op(ca.load_op)?
+        validate_store_op(ca.store_op)?
+        validate_resolve_mode_color(ca.resolve_mode)?
+        let rv = resolve_view_for_attachment(dev, ca.image_view)?
+        if vulkan_types.vk_is_depth_stencil(rv.format) || vulkan_types.vk_is_compressed(rv.format) {
+            fail .InvalidArgument
+        }
+        if rv.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS
+            && ca.load_op == vulkan_types.VK_ATTACHMENT_LOAD_OP_LOAD {
+            fail .InvalidArgument
+        }
+        if rv.width.to_u64() < rx || rv.height.to_u64() < ry || view_effective_layers(rv) < info.layer_count {
+            fail .InvalidArgument
+        }
+        if common_samples == 0 {
+            common_samples = rv.samples
+        } else if common_samples != rv.samples {
+            fail .InvalidArgument
+        }
+        if ca.resolve_mode != VK_RESOLVE_MODE_NONE {
+            if ca.resolve_image_view.raw == vulkan_types.VK_NULL_HANDLE || ca.resolve_image_view.raw == ca.image_view.raw {
+                fail .InvalidArgument
+            }
+            let resv = resolve_view_for_attachment(dev, ca.resolve_image_view)?
+            if rv.samples <= 1 || resv.samples != 1 || resv.format != rv.format {
+                fail .InvalidArgument
+            }
+            if resv.width.to_u64() < rx || resv.height.to_u64() < ry || view_effective_layers(resv) < info.layer_count {
+                fail .InvalidArgument
+            }
+        }
+        color_formats.push(rv.format)
+    }
+
+    let depth_fmt: u32 = vulkan_types.VK_FORMAT_UNDEFINED
+    if info.depth_attachment is .Some(da) && da.image_view.raw != vulkan_types.VK_NULL_HANDLE {
+        validate_load_op(da.load_op)?
+        validate_store_op(da.store_op)?
+        validate_resolve_mode_depth(da.resolve_mode)?
+        if da.load_op == vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR {
+            validate_clear_value_depth(da.clear_value)?
+        }
+        let rv = resolve_view_for_attachment(dev, da.image_view)?
+        if !vulkan_types.vk_is_depth_format(rv.format) {
+            fail .InvalidArgument
+        }
+        if rv.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS
+            && da.load_op == vulkan_types.VK_ATTACHMENT_LOAD_OP_LOAD {
+            fail .InvalidArgument
+        }
+        if rv.width.to_u64() < rx || rv.height.to_u64() < ry || view_effective_layers(rv) < info.layer_count {
+            fail .InvalidArgument
+        }
+        if common_samples == 0 {
+            common_samples = rv.samples
+        } else if common_samples != rv.samples {
+            fail .InvalidArgument
+        }
+        if da.resolve_mode != VK_RESOLVE_MODE_NONE {
+            if da.resolve_image_view.raw == vulkan_types.VK_NULL_HANDLE || da.resolve_image_view.raw == da.image_view.raw {
+                fail .InvalidArgument
+            }
+            let resv = resolve_view_for_attachment(dev, da.resolve_image_view)?
+            if rv.samples <= 1 || resv.samples != 1 || resv.format != rv.format {
+                fail .InvalidArgument
+            }
+            if resv.width.to_u64() < rx || resv.height.to_u64() < ry || view_effective_layers(resv) < info.layer_count {
+                fail .InvalidArgument
+            }
+        }
+        depth_fmt = rv.format
+    }
+
+    let stencil_fmt: u32 = vulkan_types.VK_FORMAT_UNDEFINED
+    if info.stencil_attachment is .Some(sa) && sa.image_view.raw != vulkan_types.VK_NULL_HANDLE {
+        validate_load_op(sa.load_op)?
+        validate_store_op(sa.store_op)?
+        validate_resolve_mode_stencil(sa.resolve_mode)?
+        let rv = resolve_view_for_attachment(dev, sa.image_view)?
+        if !vulkan_types.vk_is_stencil_format(rv.format) {
+            fail .InvalidArgument
+        }
+        if rv.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS
+            && sa.load_op == vulkan_types.VK_ATTACHMENT_LOAD_OP_LOAD {
+            fail .InvalidArgument
+        }
+        if rv.width.to_u64() < rx || rv.height.to_u64() < ry || view_effective_layers(rv) < info.layer_count {
+            fail .InvalidArgument
+        }
+        if common_samples == 0 {
+            common_samples = rv.samples
+        } else if common_samples != rv.samples {
+            fail .InvalidArgument
+        }
+        if sa.resolve_mode != VK_RESOLVE_MODE_NONE {
+            if sa.resolve_image_view.raw == vulkan_types.VK_NULL_HANDLE || sa.resolve_image_view.raw == sa.image_view.raw {
+                fail .InvalidArgument
+            }
+            let resv = resolve_view_for_attachment(dev, sa.resolve_image_view)?
+            if rv.samples <= 1 || resv.samples != 1 || resv.format != rv.format {
+                fail .InvalidArgument
+            }
+            if resv.width.to_u64() < rx || resv.height.to_u64() < ry || view_effective_layers(resv) < info.layer_count {
+                fail .InvalidArgument
+            }
+        }
+        stencil_fmt = rv.format
+    }
+
+    (move color_formats, depth_fmt, stencil_fmt, if common_samples == 0 { 1 } else { common_samples })
+}
+
+priv fn resolve_store_action(vk_store: u32, storage_mode: u32, has_resolve: bool) -> u32 {
+    let base = vulkan_types.vk_store_op(vk_store)
+    let want_store = base == port_metal4.STORE_ACTION_STORE
+        && storage_mode != port_metal4.STORAGE_MODE_MEMORYLESS
+    if has_resolve {
+        if want_store {
+            port_metal4.STORE_ACTION_STORE_AND_RESOLVE
+        } else {
+            port_metal4.STORE_ACTION_MULTISAMPLE_RESOLVE
+        }
+    } else if want_store {
+        port_metal4.STORE_ACTION_STORE
+    } else {
+        port_metal4.STORE_ACTION_DONT_CARE
+    }
+}
+
+priv fn depth_resolve_filter_to_mtl(mode: u32) -> u32 {
+    match mode {
+        4 => port_metal4.DEPTH_RESOLVE_MIN
+        8 => port_metal4.DEPTH_RESOLVE_MAX
+        _ => port_metal4.DEPTH_RESOLVE_SAMPLE0
+    }
+}

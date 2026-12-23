@@ -1,0 +1,809 @@
+/// Core Vulkan 1.0-1.3 entrypoint catalog (`ProcId`, `VULKAN_CORE_PROC_NAMES`,
+/// `vk_get_instance_proc_name`, `vk_get_device_proc_name`).
+///
+/// Only entrypoints genuinely implemented across `vulkan_resources` and
+/// `vulkan_pipeline` are returned. Deferred ray tracing, mesh shaders, query
+/// pools, sparse binding, YCbCr conversion, indirect draw/dispatch, secondary
+/// command buffers, and disabled extensions honestly return `.None`.
+namespace vulkan_pipeline
+
+/// Dispatch lookup scope matching the Vulkan 1.0-1.3 loader specification.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProcScope {
+    Global
+    Instance
+    Device
+}
+
+/// Canonical identifier for every supported Vulkan 1.0-1.3 entrypoint.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProcId {
+    // Global (valid when `instance == VK_NULL_HANDLE`)
+    GetInstanceProcAddr
+    EnumerateInstanceVersion
+    EnumerateInstanceExtensionProperties
+    EnumerateInstanceLayerProperties
+    CreateInstance
+
+    // Instance
+    DestroyInstance
+    EnumeratePhysicalDevices
+    GetPhysicalDeviceProperties
+    GetPhysicalDeviceProperties2
+    GetPhysicalDeviceFeatures
+    GetPhysicalDeviceFeatures2
+    GetPhysicalDeviceMemoryProperties
+    GetPhysicalDeviceMemoryProperties2
+    GetPhysicalDeviceQueueFamilyProperties
+    GetPhysicalDeviceQueueFamilyProperties2
+    GetPhysicalDeviceFormatProperties
+    GetPhysicalDeviceFormatProperties2
+    EnumerateDeviceExtensionProperties
+    CreateDevice
+    GetDeviceProcAddr
+    CreateMetalSurfaceExt
+    DestroySurfaceKhr
+    GetPhysicalDeviceSurfaceSupportKhr
+    GetPhysicalDeviceSurfaceCapabilitiesKhr
+    GetPhysicalDeviceSurfaceFormatsKhr
+    GetPhysicalDeviceSurfacePresentModesKhr
+
+    // Device & queue
+    DestroyDevice
+    DeviceWaitIdle
+    GetDeviceQueue
+    QueueWaitIdle
+    QueueSubmit
+    QueueSubmit2
+
+    // Memory
+    AllocateMemory
+    FreeMemory
+    MapMemory
+    MapMemory2
+    UnmapMemory
+    UnmapMemory2
+    FlushMappedMemoryRanges
+    InvalidateMappedMemoryRanges
+    GetDeviceMemoryCommitment
+
+    // Buffers, images, views, samplers
+    CreateBuffer
+    DestroyBuffer
+    GetBufferMemoryRequirements
+    GetBufferMemoryRequirements2
+    GetDeviceBufferMemoryRequirements
+    BindBufferMemory
+    BindBufferMemory2
+    GetBufferDeviceAddress
+    CreateImage
+    DestroyImage
+    GetImageMemoryRequirements
+    GetImageMemoryRequirements2
+    GetDeviceImageMemoryRequirements
+    BindImageMemory
+    BindImageMemory2
+    GetImageSubresourceLayout
+    CreateBufferView
+    DestroyBufferView
+    CreateImageView
+    DestroyImageView
+    CreateSampler
+    DestroySampler
+
+    // Descriptors & pipeline layouts
+    CreateDescriptorSetLayout
+    DestroyDescriptorSetLayout
+    CreatePipelineLayout
+    DestroyPipelineLayout
+    CreateDescriptorPool
+    DestroyDescriptorPool
+    ResetDescriptorPool
+    AllocateDescriptorSets
+    FreeDescriptorSets
+    UpdateDescriptorSets
+
+    // Sync
+    CreateFence
+    DestroyFence
+    ResetFences
+    GetFenceStatus
+    WaitForFences
+    CreateSemaphore
+    DestroySemaphore
+    GetSemaphoreCounterValue
+    SignalSemaphore
+    WaitSemaphores
+    CreateEvent
+    DestroyEvent
+    GetEventStatus
+    SetEvent
+    ResetEvent
+
+    // Shaders, caches, render passes, framebuffers, pipelines
+    CreateShaderModule
+    DestroyShaderModule
+    CreatePipelineCache
+    DestroyPipelineCache
+    GetPipelineCacheData
+    MergePipelineCaches
+    CreateRenderPass
+    DestroyRenderPass
+    CreateFramebuffer
+    DestroyFramebuffer
+    CreateComputePipelines
+    CreateGraphicsPipelines
+    DestroyPipeline
+
+    // Command pools & command buffers
+    CreateCommandPool
+    DestroyCommandPool
+    ResetCommandPool
+    AllocateCommandBuffers
+    FreeCommandBuffers
+    BeginCommandBuffer
+    EndCommandBuffer
+    ResetCommandBuffer
+
+    // Command recording
+    CmdBeginRenderPass
+    CmdNextSubpass
+    CmdEndRenderPass
+    CmdBeginRendering
+    CmdEndRendering
+    CmdBindPipeline
+    CmdBindDescriptorSets
+    CmdPushConstants
+    CmdBindVertexBuffers
+    CmdBindIndexBuffer
+    CmdSetViewport
+    CmdSetScissor
+    CmdSetBlendConstants
+    CmdSetStencilReference
+    CmdSetCullMode
+    CmdSetFrontFace
+    CmdSetPrimitiveTopology
+    CmdDraw
+    CmdDrawIndexed
+    CmdDispatch
+    CmdCopyBuffer
+    CmdCopyImage
+    CmdCopyBufferToImage
+    CmdCopyImageToBuffer
+    CmdBlitImage
+    CmdFillBuffer
+    CmdUpdateBuffer
+    CmdClearColorImage
+    CmdClearDepthStencilImage
+    CmdPipelineBarrier
+    CmdPipelineBarrier2
+
+    // Swapchain (`VK_KHR_swapchain`)
+    CreateSwapchainKhr
+    DestroySwapchainKhr
+    GetSwapchainImagesKhr
+    AcquireNextImageKhr
+    QueuePresentKhr
+}
+
+/// Canonical Vulkan 1.0-1.3 entrypoint names (145 entries, excluding deferred
+/// RT/mesh/query/sparse/YCbCr/indirect entrypoints and KHR/EXT aliases).
+pub const VULKAN_CORE_PROC_NAMES: [str; 145] = [
+    "vkGetInstanceProcAddr",
+    "vkEnumerateInstanceVersion",
+    "vkEnumerateInstanceExtensionProperties",
+    "vkEnumerateInstanceLayerProperties",
+    "vkCreateInstance",
+    "vkDestroyInstance",
+    "vkEnumeratePhysicalDevices",
+    "vkGetPhysicalDeviceProperties",
+    "vkGetPhysicalDeviceProperties2",
+    "vkGetPhysicalDeviceFeatures",
+    "vkGetPhysicalDeviceFeatures2",
+    "vkGetPhysicalDeviceMemoryProperties",
+    "vkGetPhysicalDeviceMemoryProperties2",
+    "vkGetPhysicalDeviceQueueFamilyProperties",
+    "vkGetPhysicalDeviceQueueFamilyProperties2",
+    "vkGetPhysicalDeviceFormatProperties",
+    "vkGetPhysicalDeviceFormatProperties2",
+    "vkEnumerateDeviceExtensionProperties",
+    "vkCreateDevice",
+    "vkGetDeviceProcAddr",
+    "vkCreateMetalSurfaceEXT",
+    "vkDestroySurfaceKHR",
+    "vkGetPhysicalDeviceSurfaceSupportKHR",
+    "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+    "vkGetPhysicalDeviceSurfaceFormatsKHR",
+    "vkGetPhysicalDeviceSurfacePresentModesKHR",
+    "vkDestroyDevice",
+    "vkDeviceWaitIdle",
+    "vkGetDeviceQueue",
+    "vkQueueWaitIdle",
+    "vkQueueSubmit",
+    "vkQueueSubmit2",
+    "vkAllocateMemory",
+    "vkFreeMemory",
+    "vkMapMemory",
+    "vkMapMemory2",
+    "vkUnmapMemory",
+    "vkUnmapMemory2",
+    "vkFlushMappedMemoryRanges",
+    "vkInvalidateMappedMemoryRanges",
+    "vkGetDeviceMemoryCommitment",
+    "vkCreateBuffer",
+    "vkDestroyBuffer",
+    "vkGetBufferMemoryRequirements",
+    "vkGetBufferMemoryRequirements2",
+    "vkGetDeviceBufferMemoryRequirements",
+    "vkBindBufferMemory",
+    "vkBindBufferMemory2",
+    "vkGetBufferDeviceAddress",
+    "vkCreateImage",
+    "vkDestroyImage",
+    "vkGetImageMemoryRequirements",
+    "vkGetImageMemoryRequirements2",
+    "vkGetDeviceImageMemoryRequirements",
+    "vkBindImageMemory",
+    "vkBindImageMemory2",
+    "vkGetImageSubresourceLayout",
+    "vkCreateBufferView",
+    "vkDestroyBufferView",
+    "vkCreateImageView",
+    "vkDestroyImageView",
+    "vkCreateSampler",
+    "vkDestroySampler",
+    "vkCreateDescriptorSetLayout",
+    "vkDestroyDescriptorSetLayout",
+    "vkCreatePipelineLayout",
+    "vkDestroyPipelineLayout",
+    "vkCreateDescriptorPool",
+    "vkDestroyDescriptorPool",
+    "vkResetDescriptorPool",
+    "vkAllocateDescriptorSets",
+    "vkFreeDescriptorSets",
+    "vkUpdateDescriptorSets",
+    "vkCreateFence",
+    "vkDestroyFence",
+    "vkResetFences",
+    "vkGetFenceStatus",
+    "vkWaitForFences",
+    "vkCreateSemaphore",
+    "vkDestroySemaphore",
+    "vkGetSemaphoreCounterValue",
+    "vkSignalSemaphore",
+    "vkWaitSemaphores",
+    "vkCreateEvent",
+    "vkDestroyEvent",
+    "vkGetEventStatus",
+    "vkSetEvent",
+    "vkResetEvent",
+    "vkCreateShaderModule",
+    "vkDestroyShaderModule",
+    "vkCreatePipelineCache",
+    "vkDestroyPipelineCache",
+    "vkGetPipelineCacheData",
+    "vkMergePipelineCaches",
+    "vkCreateRenderPass",
+    "vkDestroyRenderPass",
+    "vkCreateFramebuffer",
+    "vkDestroyFramebuffer",
+    "vkCreateComputePipelines",
+    "vkCreateGraphicsPipelines",
+    "vkDestroyPipeline",
+    "vkCreateCommandPool",
+    "vkDestroyCommandPool",
+    "vkResetCommandPool",
+    "vkAllocateCommandBuffers",
+    "vkFreeCommandBuffers",
+    "vkBeginCommandBuffer",
+    "vkEndCommandBuffer",
+    "vkResetCommandBuffer",
+    "vkCmdBeginRenderPass",
+    "vkCmdNextSubpass",
+    "vkCmdEndRenderPass",
+    "vkCmdBeginRendering",
+    "vkCmdEndRendering",
+    "vkCmdBindPipeline",
+    "vkCmdBindDescriptorSets",
+    "vkCmdPushConstants",
+    "vkCmdBindVertexBuffers",
+    "vkCmdBindIndexBuffer",
+    "vkCmdSetViewport",
+    "vkCmdSetScissor",
+    "vkCmdSetBlendConstants",
+    "vkCmdSetStencilReference",
+    "vkCmdSetCullMode",
+    "vkCmdSetFrontFace",
+    "vkCmdSetPrimitiveTopology",
+    "vkCmdDraw",
+    "vkCmdDrawIndexed",
+    "vkCmdDispatch",
+    "vkCmdCopyBuffer",
+    "vkCmdCopyImage",
+    "vkCmdCopyBufferToImage",
+    "vkCmdCopyImageToBuffer",
+    "vkCmdBlitImage",
+    "vkCmdFillBuffer",
+    "vkCmdUpdateBuffer",
+    "vkCmdClearColorImage",
+    "vkCmdClearDepthStencilImage",
+    "vkCmdPipelineBarrier",
+    "vkCmdPipelineBarrier2",
+    "vkCreateSwapchainKHR",
+    "vkDestroySwapchainKHR",
+    "vkGetSwapchainImagesKHR",
+    "vkAcquireNextImageKHR",
+    "vkQueuePresentKHR",
+]
+
+priv fn ext_enabled(enabled: [str], needle: str) -> bool {
+    for i in 0u64..enabled.len() {
+        if enabled[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Return the canonical Vulkan entrypoint name for `id`.
+pub fn ProcId.name(id: ProcId) -> str {
+    match id {
+        .GetInstanceProcAddr => "vkGetInstanceProcAddr"
+        .EnumerateInstanceVersion => "vkEnumerateInstanceVersion"
+        .EnumerateInstanceExtensionProperties => "vkEnumerateInstanceExtensionProperties"
+        .EnumerateInstanceLayerProperties => "vkEnumerateInstanceLayerProperties"
+        .CreateInstance => "vkCreateInstance"
+        .DestroyInstance => "vkDestroyInstance"
+        .EnumeratePhysicalDevices => "vkEnumeratePhysicalDevices"
+        .GetPhysicalDeviceProperties => "vkGetPhysicalDeviceProperties"
+        .GetPhysicalDeviceProperties2 => "vkGetPhysicalDeviceProperties2"
+        .GetPhysicalDeviceFeatures => "vkGetPhysicalDeviceFeatures"
+        .GetPhysicalDeviceFeatures2 => "vkGetPhysicalDeviceFeatures2"
+        .GetPhysicalDeviceMemoryProperties => "vkGetPhysicalDeviceMemoryProperties"
+        .GetPhysicalDeviceMemoryProperties2 => "vkGetPhysicalDeviceMemoryProperties2"
+        .GetPhysicalDeviceQueueFamilyProperties => "vkGetPhysicalDeviceQueueFamilyProperties"
+        .GetPhysicalDeviceQueueFamilyProperties2 => "vkGetPhysicalDeviceQueueFamilyProperties2"
+        .GetPhysicalDeviceFormatProperties => "vkGetPhysicalDeviceFormatProperties"
+        .GetPhysicalDeviceFormatProperties2 => "vkGetPhysicalDeviceFormatProperties2"
+        .EnumerateDeviceExtensionProperties => "vkEnumerateDeviceExtensionProperties"
+        .CreateDevice => "vkCreateDevice"
+        .GetDeviceProcAddr => "vkGetDeviceProcAddr"
+        .CreateMetalSurfaceExt => "vkCreateMetalSurfaceEXT"
+        .DestroySurfaceKhr => "vkDestroySurfaceKHR"
+        .GetPhysicalDeviceSurfaceSupportKhr => "vkGetPhysicalDeviceSurfaceSupportKHR"
+        .GetPhysicalDeviceSurfaceCapabilitiesKhr => "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
+        .GetPhysicalDeviceSurfaceFormatsKhr => "vkGetPhysicalDeviceSurfaceFormatsKHR"
+        .GetPhysicalDeviceSurfacePresentModesKhr => "vkGetPhysicalDeviceSurfacePresentModesKHR"
+        .DestroyDevice => "vkDestroyDevice"
+        .DeviceWaitIdle => "vkDeviceWaitIdle"
+        .GetDeviceQueue => "vkGetDeviceQueue"
+        .QueueWaitIdle => "vkQueueWaitIdle"
+        .QueueSubmit => "vkQueueSubmit"
+        .QueueSubmit2 => "vkQueueSubmit2"
+        .AllocateMemory => "vkAllocateMemory"
+        .FreeMemory => "vkFreeMemory"
+        .MapMemory => "vkMapMemory"
+        .MapMemory2 => "vkMapMemory2"
+        .UnmapMemory => "vkUnmapMemory"
+        .UnmapMemory2 => "vkUnmapMemory2"
+        .FlushMappedMemoryRanges => "vkFlushMappedMemoryRanges"
+        .InvalidateMappedMemoryRanges => "vkInvalidateMappedMemoryRanges"
+        .GetDeviceMemoryCommitment => "vkGetDeviceMemoryCommitment"
+        .CreateBuffer => "vkCreateBuffer"
+        .DestroyBuffer => "vkDestroyBuffer"
+        .GetBufferMemoryRequirements => "vkGetBufferMemoryRequirements"
+        .GetBufferMemoryRequirements2 => "vkGetBufferMemoryRequirements2"
+        .GetDeviceBufferMemoryRequirements => "vkGetDeviceBufferMemoryRequirements"
+        .BindBufferMemory => "vkBindBufferMemory"
+        .BindBufferMemory2 => "vkBindBufferMemory2"
+        .GetBufferDeviceAddress => "vkGetBufferDeviceAddress"
+        .CreateImage => "vkCreateImage"
+        .DestroyImage => "vkDestroyImage"
+        .GetImageMemoryRequirements => "vkGetImageMemoryRequirements"
+        .GetImageMemoryRequirements2 => "vkGetImageMemoryRequirements2"
+        .GetDeviceImageMemoryRequirements => "vkGetDeviceImageMemoryRequirements"
+        .BindImageMemory => "vkBindImageMemory"
+        .BindImageMemory2 => "vkBindImageMemory2"
+        .GetImageSubresourceLayout => "vkGetImageSubresourceLayout"
+        .CreateBufferView => "vkCreateBufferView"
+        .DestroyBufferView => "vkDestroyBufferView"
+        .CreateImageView => "vkCreateImageView"
+        .DestroyImageView => "vkDestroyImageView"
+        .CreateSampler => "vkCreateSampler"
+        .DestroySampler => "vkDestroySampler"
+        .CreateDescriptorSetLayout => "vkCreateDescriptorSetLayout"
+        .DestroyDescriptorSetLayout => "vkDestroyDescriptorSetLayout"
+        .CreatePipelineLayout => "vkCreatePipelineLayout"
+        .DestroyPipelineLayout => "vkDestroyPipelineLayout"
+        .CreateDescriptorPool => "vkCreateDescriptorPool"
+        .DestroyDescriptorPool => "vkDestroyDescriptorPool"
+        .ResetDescriptorPool => "vkResetDescriptorPool"
+        .AllocateDescriptorSets => "vkAllocateDescriptorSets"
+        .FreeDescriptorSets => "vkFreeDescriptorSets"
+        .UpdateDescriptorSets => "vkUpdateDescriptorSets"
+        .CreateFence => "vkCreateFence"
+        .DestroyFence => "vkDestroyFence"
+        .ResetFences => "vkResetFences"
+        .GetFenceStatus => "vkGetFenceStatus"
+        .WaitForFences => "vkWaitForFences"
+        .CreateSemaphore => "vkCreateSemaphore"
+        .DestroySemaphore => "vkDestroySemaphore"
+        .GetSemaphoreCounterValue => "vkGetSemaphoreCounterValue"
+        .SignalSemaphore => "vkSignalSemaphore"
+        .WaitSemaphores => "vkWaitSemaphores"
+        .CreateEvent => "vkCreateEvent"
+        .DestroyEvent => "vkDestroyEvent"
+        .GetEventStatus => "vkGetEventStatus"
+        .SetEvent => "vkSetEvent"
+        .ResetEvent => "vkResetEvent"
+        .CreateShaderModule => "vkCreateShaderModule"
+        .DestroyShaderModule => "vkDestroyShaderModule"
+        .CreatePipelineCache => "vkCreatePipelineCache"
+        .DestroyPipelineCache => "vkDestroyPipelineCache"
+        .GetPipelineCacheData => "vkGetPipelineCacheData"
+        .MergePipelineCaches => "vkMergePipelineCaches"
+        .CreateRenderPass => "vkCreateRenderPass"
+        .DestroyRenderPass => "vkDestroyRenderPass"
+        .CreateFramebuffer => "vkCreateFramebuffer"
+        .DestroyFramebuffer => "vkDestroyFramebuffer"
+        .CreateComputePipelines => "vkCreateComputePipelines"
+        .CreateGraphicsPipelines => "vkCreateGraphicsPipelines"
+        .DestroyPipeline => "vkDestroyPipeline"
+        .CreateCommandPool => "vkCreateCommandPool"
+        .DestroyCommandPool => "vkDestroyCommandPool"
+        .ResetCommandPool => "vkResetCommandPool"
+        .AllocateCommandBuffers => "vkAllocateCommandBuffers"
+        .FreeCommandBuffers => "vkFreeCommandBuffers"
+        .BeginCommandBuffer => "vkBeginCommandBuffer"
+        .EndCommandBuffer => "vkEndCommandBuffer"
+        .ResetCommandBuffer => "vkResetCommandBuffer"
+        .CmdBeginRenderPass => "vkCmdBeginRenderPass"
+        .CmdNextSubpass => "vkCmdNextSubpass"
+        .CmdEndRenderPass => "vkCmdEndRenderPass"
+        .CmdBeginRendering => "vkCmdBeginRendering"
+        .CmdEndRendering => "vkCmdEndRendering"
+        .CmdBindPipeline => "vkCmdBindPipeline"
+        .CmdBindDescriptorSets => "vkCmdBindDescriptorSets"
+        .CmdPushConstants => "vkCmdPushConstants"
+        .CmdBindVertexBuffers => "vkCmdBindVertexBuffers"
+        .CmdBindIndexBuffer => "vkCmdBindIndexBuffer"
+        .CmdSetViewport => "vkCmdSetViewport"
+        .CmdSetScissor => "vkCmdSetScissor"
+        .CmdSetBlendConstants => "vkCmdSetBlendConstants"
+        .CmdSetStencilReference => "vkCmdSetStencilReference"
+        .CmdSetCullMode => "vkCmdSetCullMode"
+        .CmdSetFrontFace => "vkCmdSetFrontFace"
+        .CmdSetPrimitiveTopology => "vkCmdSetPrimitiveTopology"
+        .CmdDraw => "vkCmdDraw"
+        .CmdDrawIndexed => "vkCmdDrawIndexed"
+        .CmdDispatch => "vkCmdDispatch"
+        .CmdCopyBuffer => "vkCmdCopyBuffer"
+        .CmdCopyImage => "vkCmdCopyImage"
+        .CmdCopyBufferToImage => "vkCmdCopyBufferToImage"
+        .CmdCopyImageToBuffer => "vkCmdCopyImageToBuffer"
+        .CmdBlitImage => "vkCmdBlitImage"
+        .CmdFillBuffer => "vkCmdFillBuffer"
+        .CmdUpdateBuffer => "vkCmdUpdateBuffer"
+        .CmdClearColorImage => "vkCmdClearColorImage"
+        .CmdClearDepthStencilImage => "vkCmdClearDepthStencilImage"
+        .CmdPipelineBarrier => "vkCmdPipelineBarrier"
+        .CmdPipelineBarrier2 => "vkCmdPipelineBarrier2"
+        .CreateSwapchainKhr => "vkCreateSwapchainKHR"
+        .DestroySwapchainKhr => "vkDestroySwapchainKHR"
+        .GetSwapchainImagesKhr => "vkGetSwapchainImagesKHR"
+        .AcquireNextImageKhr => "vkAcquireNextImageKHR"
+        .QueuePresentKhr => "vkQueuePresentKHR"
+    }
+}
+
+/// Return the dispatch scope (`Global`, `Instance`, or `Device`) of `id`.
+pub fn ProcId.scope(id: ProcId) -> ProcScope {
+    match id {
+        .GetInstanceProcAddr
+            | .EnumerateInstanceVersion
+            | .EnumerateInstanceExtensionProperties
+            | .EnumerateInstanceLayerProperties
+            | .CreateInstance => .Global
+        .DestroyInstance
+            | .EnumeratePhysicalDevices
+            | .GetPhysicalDeviceProperties
+            | .GetPhysicalDeviceProperties2
+            | .GetPhysicalDeviceFeatures
+            | .GetPhysicalDeviceFeatures2
+            | .GetPhysicalDeviceMemoryProperties
+            | .GetPhysicalDeviceMemoryProperties2
+            | .GetPhysicalDeviceQueueFamilyProperties
+            | .GetPhysicalDeviceQueueFamilyProperties2
+            | .GetPhysicalDeviceFormatProperties
+            | .GetPhysicalDeviceFormatProperties2
+            | .EnumerateDeviceExtensionProperties
+            | .CreateDevice
+            | .GetDeviceProcAddr
+            | .CreateMetalSurfaceExt
+            | .DestroySurfaceKhr
+            | .GetPhysicalDeviceSurfaceSupportKhr
+            | .GetPhysicalDeviceSurfaceCapabilitiesKhr
+            | .GetPhysicalDeviceSurfaceFormatsKhr
+            | .GetPhysicalDeviceSurfacePresentModesKhr => .Instance
+        _ => .Device
+    }
+}
+
+priv fn lookup_global_proc(name: str) -> Option<ProcId> {
+    match name {
+        "vkGetInstanceProcAddr" => .Some(.GetInstanceProcAddr)
+        "vkEnumerateInstanceVersion" => .Some(.EnumerateInstanceVersion)
+        "vkEnumerateInstanceExtensionProperties" => .Some(.EnumerateInstanceExtensionProperties)
+        "vkEnumerateInstanceLayerProperties" => .Some(.EnumerateInstanceLayerProperties)
+        "vkCreateInstance" => .Some(.CreateInstance)
+        _ => .None
+    }
+}
+
+priv fn lookup_instance_proc(name: str, check_exts: bool, enabled_exts: [str]) -> Option<ProcId> {
+    match name {
+        "vkDestroyInstance" => .Some(.DestroyInstance)
+        "vkEnumeratePhysicalDevices" => .Some(.EnumeratePhysicalDevices)
+        "vkGetPhysicalDeviceProperties" => .Some(.GetPhysicalDeviceProperties)
+        "vkGetPhysicalDeviceProperties2" | "vkGetPhysicalDeviceProperties2KHR" =>
+            .Some(.GetPhysicalDeviceProperties2)
+        "vkGetPhysicalDeviceFeatures" => .Some(.GetPhysicalDeviceFeatures)
+        "vkGetPhysicalDeviceFeatures2" | "vkGetPhysicalDeviceFeatures2KHR" =>
+            .Some(.GetPhysicalDeviceFeatures2)
+        "vkGetPhysicalDeviceMemoryProperties" => .Some(.GetPhysicalDeviceMemoryProperties)
+        "vkGetPhysicalDeviceMemoryProperties2" | "vkGetPhysicalDeviceMemoryProperties2KHR" =>
+            .Some(.GetPhysicalDeviceMemoryProperties2)
+        "vkGetPhysicalDeviceQueueFamilyProperties" => .Some(.GetPhysicalDeviceQueueFamilyProperties)
+        "vkGetPhysicalDeviceQueueFamilyProperties2" | "vkGetPhysicalDeviceQueueFamilyProperties2KHR" =>
+            .Some(.GetPhysicalDeviceQueueFamilyProperties2)
+        "vkGetPhysicalDeviceFormatProperties" => .Some(.GetPhysicalDeviceFormatProperties)
+        "vkGetPhysicalDeviceFormatProperties2" | "vkGetPhysicalDeviceFormatProperties2KHR" =>
+            .Some(.GetPhysicalDeviceFormatProperties2)
+        "vkEnumerateDeviceExtensionProperties" => .Some(.EnumerateDeviceExtensionProperties)
+        "vkCreateDevice" => .Some(.CreateDevice)
+        "vkGetDeviceProcAddr" => .Some(.GetDeviceProcAddr)
+        "vkCreateMetalSurfaceEXT" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_EXT_metal_surface") {
+                .Some(.CreateMetalSurfaceExt)
+            } else {
+                .None
+            }
+        }
+        "vkDestroySurfaceKHR" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_KHR_surface") {
+                .Some(.DestroySurfaceKhr)
+            } else {
+                .None
+            }
+        }
+        "vkGetPhysicalDeviceSurfaceSupportKHR" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_KHR_surface") {
+                .Some(.GetPhysicalDeviceSurfaceSupportKhr)
+            } else {
+                .None
+            }
+        }
+        "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_KHR_surface") {
+                .Some(.GetPhysicalDeviceSurfaceCapabilitiesKhr)
+            } else {
+                .None
+            }
+        }
+        "vkGetPhysicalDeviceSurfaceFormatsKHR" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_KHR_surface") {
+                .Some(.GetPhysicalDeviceSurfaceFormatsKhr)
+            } else {
+                .None
+            }
+        }
+        "vkGetPhysicalDeviceSurfacePresentModesKHR" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_KHR_surface") {
+                .Some(.GetPhysicalDeviceSurfacePresentModesKhr)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn lookup_device_proc(name: str, check_exts: bool, enabled_exts: [str]) -> Option<ProcId> {
+    match name {
+        "vkDestroyDevice" => .Some(.DestroyDevice)
+        "vkDeviceWaitIdle" => .Some(.DeviceWaitIdle)
+        "vkGetDeviceQueue" => .Some(.GetDeviceQueue)
+        "vkQueueWaitIdle" => .Some(.QueueWaitIdle)
+        "vkQueueSubmit" => .Some(.QueueSubmit)
+        "vkQueueSubmit2" | "vkQueueSubmit2KHR" => .Some(.QueueSubmit2)
+        "vkAllocateMemory" => .Some(.AllocateMemory)
+        "vkFreeMemory" => .Some(.FreeMemory)
+        "vkMapMemory" => .Some(.MapMemory)
+        "vkMapMemory2" | "vkMapMemory2KHR" => .Some(.MapMemory2)
+        "vkUnmapMemory" => .Some(.UnmapMemory)
+        "vkUnmapMemory2" | "vkUnmapMemory2KHR" => .Some(.UnmapMemory2)
+        "vkFlushMappedMemoryRanges" => .Some(.FlushMappedMemoryRanges)
+        "vkInvalidateMappedMemoryRanges" => .Some(.InvalidateMappedMemoryRanges)
+        "vkGetDeviceMemoryCommitment" => .Some(.GetDeviceMemoryCommitment)
+        "vkCreateBuffer" => .Some(.CreateBuffer)
+        "vkDestroyBuffer" => .Some(.DestroyBuffer)
+        "vkGetBufferMemoryRequirements" => .Some(.GetBufferMemoryRequirements)
+        "vkGetBufferMemoryRequirements2" | "vkGetBufferMemoryRequirements2KHR" =>
+            .Some(.GetBufferMemoryRequirements2)
+        "vkGetDeviceBufferMemoryRequirements" | "vkGetDeviceBufferMemoryRequirementsKHR" =>
+            .Some(.GetDeviceBufferMemoryRequirements)
+        "vkBindBufferMemory" => .Some(.BindBufferMemory)
+        "vkBindBufferMemory2" | "vkBindBufferMemory2KHR" => .Some(.BindBufferMemory2)
+        "vkGetBufferDeviceAddress" | "vkGetBufferDeviceAddressKHR" => .Some(.GetBufferDeviceAddress)
+        "vkCreateImage" => .Some(.CreateImage)
+        "vkDestroyImage" => .Some(.DestroyImage)
+        "vkGetImageMemoryRequirements" => .Some(.GetImageMemoryRequirements)
+        "vkGetImageMemoryRequirements2" | "vkGetImageMemoryRequirements2KHR" =>
+            .Some(.GetImageMemoryRequirements2)
+        "vkGetDeviceImageMemoryRequirements" | "vkGetDeviceImageMemoryRequirementsKHR" =>
+            .Some(.GetDeviceImageMemoryRequirements)
+        "vkBindImageMemory" => .Some(.BindImageMemory)
+        "vkBindImageMemory2" | "vkBindImageMemory2KHR" => .Some(.BindImageMemory2)
+        "vkGetImageSubresourceLayout" => .Some(.GetImageSubresourceLayout)
+        "vkCreateBufferView" => .Some(.CreateBufferView)
+        "vkDestroyBufferView" => .Some(.DestroyBufferView)
+        "vkCreateImageView" => .Some(.CreateImageView)
+        "vkDestroyImageView" => .Some(.DestroyImageView)
+        "vkCreateSampler" => .Some(.CreateSampler)
+        "vkDestroySampler" => .Some(.DestroySampler)
+        "vkCreateDescriptorSetLayout" => .Some(.CreateDescriptorSetLayout)
+        "vkDestroyDescriptorSetLayout" => .Some(.DestroyDescriptorSetLayout)
+        "vkCreatePipelineLayout" => .Some(.CreatePipelineLayout)
+        "vkDestroyPipelineLayout" => .Some(.DestroyPipelineLayout)
+        "vkCreateDescriptorPool" => .Some(.CreateDescriptorPool)
+        "vkDestroyDescriptorPool" => .Some(.DestroyDescriptorPool)
+        "vkResetDescriptorPool" => .Some(.ResetDescriptorPool)
+        "vkAllocateDescriptorSets" => .Some(.AllocateDescriptorSets)
+        "vkFreeDescriptorSets" => .Some(.FreeDescriptorSets)
+        "vkUpdateDescriptorSets" => .Some(.UpdateDescriptorSets)
+        "vkCreateFence" => .Some(.CreateFence)
+        "vkDestroyFence" => .Some(.DestroyFence)
+        "vkResetFences" => .Some(.ResetFences)
+        "vkGetFenceStatus" => .Some(.GetFenceStatus)
+        "vkWaitForFences" => .Some(.WaitForFences)
+        "vkCreateSemaphore" => .Some(.CreateSemaphore)
+        "vkDestroySemaphore" => .Some(.DestroySemaphore)
+        "vkGetSemaphoreCounterValue" | "vkGetSemaphoreCounterValueKHR" =>
+            .Some(.GetSemaphoreCounterValue)
+        "vkSignalSemaphore" | "vkSignalSemaphoreKHR" => .Some(.SignalSemaphore)
+        "vkWaitSemaphores" | "vkWaitSemaphoresKHR" => .Some(.WaitSemaphores)
+        "vkCreateEvent" => .Some(.CreateEvent)
+        "vkDestroyEvent" => .Some(.DestroyEvent)
+        "vkGetEventStatus" => .Some(.GetEventStatus)
+        "vkSetEvent" => .Some(.SetEvent)
+        "vkResetEvent" => .Some(.ResetEvent)
+        "vkCreateShaderModule" => .Some(.CreateShaderModule)
+        "vkDestroyShaderModule" => .Some(.DestroyShaderModule)
+        "vkCreatePipelineCache" => .Some(.CreatePipelineCache)
+        "vkDestroyPipelineCache" => .Some(.DestroyPipelineCache)
+        "vkGetPipelineCacheData" => .Some(.GetPipelineCacheData)
+        "vkMergePipelineCaches" => .Some(.MergePipelineCaches)
+        "vkCreateRenderPass" => .Some(.CreateRenderPass)
+        "vkDestroyRenderPass" => .Some(.DestroyRenderPass)
+        "vkCreateFramebuffer" => .Some(.CreateFramebuffer)
+        "vkDestroyFramebuffer" => .Some(.DestroyFramebuffer)
+        "vkCreateComputePipelines" => .Some(.CreateComputePipelines)
+        "vkCreateGraphicsPipelines" => .Some(.CreateGraphicsPipelines)
+        "vkDestroyPipeline" => .Some(.DestroyPipeline)
+        "vkCreateCommandPool" => .Some(.CreateCommandPool)
+        "vkDestroyCommandPool" => .Some(.DestroyCommandPool)
+        "vkResetCommandPool" => .Some(.ResetCommandPool)
+        "vkAllocateCommandBuffers" => .Some(.AllocateCommandBuffers)
+        "vkFreeCommandBuffers" => .Some(.FreeCommandBuffers)
+        "vkBeginCommandBuffer" => .Some(.BeginCommandBuffer)
+        "vkEndCommandBuffer" => .Some(.EndCommandBuffer)
+        "vkResetCommandBuffer" => .Some(.ResetCommandBuffer)
+        "vkCmdBeginRenderPass" => .Some(.CmdBeginRenderPass)
+        "vkCmdNextSubpass" => .Some(.CmdNextSubpass)
+        "vkCmdEndRenderPass" => .Some(.CmdEndRenderPass)
+        "vkCmdBeginRendering" | "vkCmdBeginRenderingKHR" => .Some(.CmdBeginRendering)
+        "vkCmdEndRendering" | "vkCmdEndRenderingKHR" => .Some(.CmdEndRendering)
+        "vkCmdBindPipeline" => .Some(.CmdBindPipeline)
+        "vkCmdBindDescriptorSets" => .Some(.CmdBindDescriptorSets)
+        "vkCmdPushConstants" => .Some(.CmdPushConstants)
+        "vkCmdBindVertexBuffers" => .Some(.CmdBindVertexBuffers)
+        "vkCmdBindIndexBuffer" => .Some(.CmdBindIndexBuffer)
+        "vkCmdSetViewport" => .Some(.CmdSetViewport)
+        "vkCmdSetScissor" => .Some(.CmdSetScissor)
+        "vkCmdSetBlendConstants" => .Some(.CmdSetBlendConstants)
+        "vkCmdSetStencilReference" => .Some(.CmdSetStencilReference)
+        "vkCmdSetCullMode" | "vkCmdSetCullModeEXT" => .Some(.CmdSetCullMode)
+        "vkCmdSetFrontFace" | "vkCmdSetFrontFaceEXT" => .Some(.CmdSetFrontFace)
+        "vkCmdSetPrimitiveTopology" | "vkCmdSetPrimitiveTopologyEXT" =>
+            .Some(.CmdSetPrimitiveTopology)
+        "vkCmdDraw" => .Some(.CmdDraw)
+        "vkCmdDrawIndexed" => .Some(.CmdDrawIndexed)
+        "vkCmdDispatch" => .Some(.CmdDispatch)
+        "vkCmdCopyBuffer" => .Some(.CmdCopyBuffer)
+        "vkCmdCopyImage" => .Some(.CmdCopyImage)
+        "vkCmdCopyBufferToImage" => .Some(.CmdCopyBufferToImage)
+        "vkCmdCopyImageToBuffer" => .Some(.CmdCopyImageToBuffer)
+        "vkCmdBlitImage" => .Some(.CmdBlitImage)
+        "vkCmdFillBuffer" => .Some(.CmdFillBuffer)
+        "vkCmdUpdateBuffer" => .Some(.CmdUpdateBuffer)
+        "vkCmdClearColorImage" => .Some(.CmdClearColorImage)
+        "vkCmdClearDepthStencilImage" => .Some(.CmdClearDepthStencilImage)
+        "vkCmdPipelineBarrier" => .Some(.CmdPipelineBarrier)
+        "vkCmdPipelineBarrier2" | "vkCmdPipelineBarrier2KHR" => .Some(.CmdPipelineBarrier2)
+        "vkCreateSwapchainKHR" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_KHR_swapchain") {
+                .Some(.CreateSwapchainKhr)
+            } else {
+                .None
+            }
+        }
+        "vkDestroySwapchainKHR" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_KHR_swapchain") {
+                .Some(.DestroySwapchainKhr)
+            } else {
+                .None
+            }
+        }
+        "vkGetSwapchainImagesKHR" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_KHR_swapchain") {
+                .Some(.GetSwapchainImagesKhr)
+            } else {
+                .None
+            }
+        }
+        "vkAcquireNextImageKHR" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_KHR_swapchain") {
+                .Some(.AcquireNextImageKhr)
+            } else {
+                .None
+            }
+        }
+        "vkQueuePresentKHR" => {
+            if !check_exts || ext_enabled(enabled_exts, "VK_KHR_swapchain") {
+                .Some(.QueuePresentKhr)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Resolve a Vulkan entrypoint matching `vkGetInstanceProcAddr` semantics.
+///
+/// - When `instance.raw == VK_NULL_HANDLE`, only global commands resolve (Vulkan 1.0-1.3).
+/// - When `instance.raw != VK_NULL_HANDLE`, global, enabled-instance, and core
+///   dispatchable device commands resolve.
+/// - Deferred RT, mesh, query, sparse, YCbCr, and unknown names return `.None`.
+pub fn vk_get_instance_proc_name(
+    instance: vulkan_types.VkInstance,
+    enabled_instance_exts: [str],
+    name: str,
+) -> Option<ProcId> {
+    if lookup_global_proc(name) is .Some(id) {
+        return .Some(id)
+    }
+    if instance.raw == vulkan_types.VK_NULL_HANDLE {
+        return .None
+    }
+    if lookup_instance_proc(name, true, enabled_instance_exts) is .Some(id) {
+        return .Some(id)
+    }
+    lookup_device_proc(name, false, [])
+}
+
+/// Resolve a Vulkan device entrypoint matching `vkGetDeviceProcAddr` semantics.
+///
+/// Returns `.None` when `device.raw == VK_NULL_HANDLE`, for global/instance
+/// commands, for disabled device extensions (such as `VK_KHR_swapchain`), or
+/// for deferred RT, mesh, query, sparse, and YCbCr commands.
+pub fn vk_get_device_proc_name(
+    device: vulkan_types.VkDevice,
+    enabled_device_exts: [str],
+    name: str,
+) -> Option<ProcId> {
+    if device.raw == vulkan_types.VK_NULL_HANDLE {
+        return .None
+    }
+    lookup_device_proc(name, true, enabled_device_exts)
+}

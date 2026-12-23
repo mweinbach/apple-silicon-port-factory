@@ -1,0 +1,535 @@
+/// Core constants, `SpirvTranslator` service, `ShaderCode`, typed clear values,
+/// owned `VulkanPipelineState`, cached `DepthStencilState` management, and
+/// shared validation/arithmetic helpers for `vulkan_pipeline`.
+namespace vulkan_pipeline
+
+pub const ABI_VERSION: u32 = 1
+
+// ---------------------------------------------------------------------------
+// Metal 4 argument-table slot convention (matching Vulkan-on-Metal 4 ABI)
+// ---------------------------------------------------------------------------
+
+/// Reserved `MTL4ArgumentTable` buffer index for Vulkan push constants.
+pub const PUSH_CONSTANT_BUFFER_INDEX: u32 = 30
+/// Reserved `MTL4ArgumentTable` buffer index for runtime-array byte lengths.
+pub const SIZES_BUFFER_INDEX: u32 = 29
+/// Exclusive upper bound for descriptor and vertex buffer slots (`0..29`).
+pub const MAX_GENERAL_BUFFERS: u32 = 29
+/// Highest `MTL4ArgumentTable` buffer slot assigned to vertex bindings
+/// (unique sorted Vulkan vertex bindings allocate downward: `28, 27, ...`).
+pub const VERTEX_BUFFER_TOP_SLOT: u32 = 28
+
+pub const MAX_VERTEX_BINDINGS: u32 = 16
+pub const MAX_VERTEX_ATTRIBUTES: u32 = 31
+pub const MAX_COLOR_ATTACHMENTS: u32 = 8
+pub const MAX_BOUND_DESCRIPTOR_SETS: u32 = 8
+pub const MAX_PUSH_CONSTANTS_SIZE: u32 = 4096
+pub const MAX_UPDATE_BUFFER_SIZE: u64 = 65536
+pub const MAX_VIEWPORTS: u32 = 16
+pub const MAX_SCISSORS: u32 = 16
+pub const MAX_FRAMEBUFFER_DIM: u32 = 16384
+pub const MAX_FRAMEBUFFER_LAYERS: u32 = 2048
+
+// ---------------------------------------------------------------------------
+// Supplementary Vulkan 1.0-1.3 constants (not present in `vulkan_types`)
+// ---------------------------------------------------------------------------
+
+/// `VK_ERROR_INVALID_SHADER_NV` (`VK_NV_glsl_shader`, `-1000012000`).
+pub const VK_ERROR_INVALID_SHADER_NV: i32 = -1_000_012_000
+/// `VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT` (`VK_EXT_shader_object`, `-1000482000`).
+pub const VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT: i32 = -1_000_482_000
+
+pub const VK_COMMAND_POOL_CREATE_TRANSIENT_BIT: u32 = 0x0000_0001
+pub const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x0000_0002
+pub const VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT: u32 = 0x0000_0001
+pub const VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT: u32 = 0x0000_0001
+
+pub const VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT: u32 = 0x0000_0002
+pub const VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: u32 = 0x0000_0004
+
+pub const VK_SUBPASS_CONTENTS_INLINE: u32 = 0
+pub const VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS: u32 = 1
+
+pub const VK_STENCIL_FACE_FRONT_BIT: u32 = 0x0000_0001
+pub const VK_STENCIL_FACE_BACK_BIT: u32 = 0x0000_0002
+pub const VK_STENCIL_FACE_FRONT_AND_BACK: u32 = 0x0000_0003
+
+pub const VK_RESOLVE_MODE_NONE: u32 = 0
+pub const VK_RESOLVE_MODE_SAMPLE_ZERO_BIT: u32 = 0x0000_0001
+pub const VK_RESOLVE_MODE_AVERAGE_BIT: u32 = 0x0000_0002
+pub const VK_RESOLVE_MODE_MIN_BIT: u32 = 0x0000_0004
+pub const VK_RESOLVE_MODE_MAX_BIT: u32 = 0x0000_0008
+
+pub const VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT: u32 = 0x0000_0001
+pub const VK_RENDERING_SUSPENDING_BIT: u32 = 0x0000_0002
+pub const VK_RENDERING_RESUMING_BIT: u32 = 0x0000_0004
+
+pub const VK_DEPENDENCY_BY_REGION_BIT: u32 = 0x0000_0001
+pub const VK_DEPENDENCY_DEVICE_GROUP_BIT: u32 = 0x0000_0004
+pub const VK_DEPENDENCY_VIEW_LOCAL_BIT: u32 = 0x0000_0002
+
+pub const VK_PIPELINE_STAGE_NONE: u32 = 0x0000_0000
+pub const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x0000_0001
+pub const VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT: u32 = 0x0000_0002
+pub const VK_PIPELINE_STAGE_VERTEX_INPUT_BIT: u32 = 0x0000_0004
+pub const VK_PIPELINE_STAGE_VERTEX_SHADER_BIT: u32 = 0x0000_0008
+pub const VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT: u32 = 0x0000_0080
+pub const VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT: u32 = 0x0000_0100
+pub const VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT: u32 = 0x0000_0200
+pub const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 0x0000_0400
+pub const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0000_0800
+pub const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x0000_1000
+pub const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x0000_2000
+pub const VK_PIPELINE_STAGE_HOST_BIT: u32 = 0x0000_4000
+pub const VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT: u32 = 0x0000_8000
+pub const VK_PIPELINE_STAGE_ALL_COMMANDS_BIT: u32 = 0x0001_0000
+
+pub const VK_PIPELINE_STAGE_2_NONE: u64 = 0
+pub const VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT: u64 = 1u64 << 0
+pub const VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT: u64 = 1u64 << 2
+pub const VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT: u64 = 1u64 << 3
+pub const VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT: u64 = 1u64 << 7
+pub const VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT: u64 = 1u64 << 8
+pub const VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT: u64 = 1u64 << 9
+pub const VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT: u64 = 1u64 << 10
+pub const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: u64 = 1u64 << 11
+pub const VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT: u64 = 1u64 << 12
+pub const VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT: u64 = 1u64 << 13
+pub const VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT: u64 = 1u64 << 15
+pub const VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT: u64 = 1u64 << 16
+pub const VK_PIPELINE_STAGE_2_COPY_BIT: u64 = 1u64 << 32
+pub const VK_PIPELINE_STAGE_2_RESOLVE_BIT: u64 = 1u64 << 33
+pub const VK_PIPELINE_STAGE_2_BLIT_BIT: u64 = 1u64 << 34
+pub const VK_PIPELINE_STAGE_2_CLEAR_BIT: u64 = 1u64 << 35
+
+pub const VK_PIPELINE_CACHE_HEADER_VERSION_ONE: u32 = 1
+
+/// Valid Metal 4 stages for `MTL4RenderCommandEncoder` barriers.
+pub const MTL_RENDER_BARRIER_STAGES: u64 = port_metal4.STAGE_VERTEX | port_metal4.STAGE_FRAGMENT
+/// Valid Metal 4 stages for `MTL4ComputeCommandEncoder` barriers.
+pub const MTL_COMPUTE_BARRIER_STAGES: u64 = port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT
+/// Union of active Metal 4 render, compute, and blit stages.
+pub const MTL_ALL_ACTIVE_STAGES: u64 = MTL_RENDER_BARRIER_STAGES | MTL_COMPUTE_BARRIER_STAGES
+
+/// Canonical error text returned by `SpirvTranslator.Unavailable`.
+pub const SPIRV_TRANSLATOR_UNAVAILABLE_MSG: str = "SPIR-V translator not attached"
+
+// ---------------------------------------------------------------------------
+// Optional `SpirvTranslator` service (default fails closed honestly)
+// ---------------------------------------------------------------------------
+
+/// Hook translating validated little-endian SPIR-V words for `(entry, stage)`
+/// into Metal Shading Language source.
+pub service SpirvTranslator default SpirvTranslator.Unavailable {
+    fn translate(words: [u32], entry: str, stage: u32) -> Result<str, str>
+}
+
+/// Default fail-closed `SpirvTranslator` when no SPIR-V-to-MSL backend is wired.
+pub layer SpirvTranslator.Unavailable: SpirvTranslator {
+    fn translate(_words: [u32], _entry: str, _stage: u32) -> Result<str, str> {
+        .Err(SPIRV_TRANSLATOR_UNAVAILABLE_MSG.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ShaderCode` and safe typed clear values
+// ---------------------------------------------------------------------------
+
+/// Shader module payload accepted by `vk_create_shader_module`.
+pub enum ShaderCode {
+    /// Metal Shading Language source compiled at pipeline creation.
+    Msl(str)
+    /// Precompiled Metal library bytes (`MTLLibrary`).
+    Metallib(std.bytes.Bytes)
+    /// Validated little-endian SPIR-V word stream, lowered via `SpirvTranslator`.
+    Spirv(Vec<u32>)
+}
+
+/// Safe tagged clear color value (avoids reading `VkClearColorValue` union fields).
+@derive(Copy, Eq)
+pub enum ClearColor {
+    Float(f32, f32, f32, f32)
+    Int(i32, i32, i32, i32)
+    Uint(u32, u32, u32, u32)
+}
+
+/// Convert `c` to Metal's `(r, g, b, a)` `f64` `MTLClearColor` tuple for `vk_format`.
+pub fn clear_color_to_f64(c: ClearColor, vk_format: u32) -> (f64, f64, f64, f64) {
+    if vulkan_types.vk_is_uint_format(vk_format) {
+        match c {
+            .Uint(r, g, b, a) => (r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+            .Int(r, g, b, a) => (r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+            .Float(r, g, b, a) => (r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+        }
+    } else if vulkan_types.vk_is_sint_format(vk_format) {
+        match c {
+            .Int(r, g, b, a) => (r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+            .Uint(r, g, b, a) => (r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+            .Float(r, g, b, a) => (r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+        }
+    } else {
+        match c {
+            .Float(r, g, b, a) => (r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+            .Uint(r, g, b, a) => (r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+            .Int(r, g, b, a) => (r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+        }
+    }
+}
+
+/// Safe tagged clear value for render pass and dynamic rendering attachments.
+@derive(Copy, Eq)
+pub enum ClearValue {
+    Color(ClearColor)
+    DepthStencil { depth: f32, stencil: u32 }
+}
+
+pub fn ClearValue.color_f32(r: f32, g: f32, b: f32, a: f32) -> ClearValue {
+    .Color(.Float(r, g, b, a))
+}
+
+pub fn ClearValue.color_u32(r: u32, g: u32, b: u32, a: u32) -> ClearValue {
+    .Color(.Uint(r, g, b, a))
+}
+
+pub fn ClearValue.color_i32(r: i32, g: i32, b: i32, a: i32) -> ClearValue {
+    .Color(.Int(r, g, b, a))
+}
+
+pub fn ClearValue.depth_stencil(depth: f32, stencil: u32) -> ClearValue {
+    .DepthStencil { depth, stencil }
+}
+
+// ---------------------------------------------------------------------------
+// Shared error, arithmetic, and stage-mapping helpers
+// ---------------------------------------------------------------------------
+
+pub fn err_invalid_shader() -> vulkan_types.VkError {
+    vulkan_resources.err_code(VK_ERROR_INVALID_SHADER_NV)
+}
+
+pub fn err_incompatible_shader_binary() -> vulkan_types.VkError {
+    vulkan_resources.err_code(VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT)
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { vulkan_types.VkError } {
+    vulkan_resources.checked_add_u64(a, b)?
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> u64 fails { vulkan_types.VkError } {
+    vulkan_resources.checked_mul_u64(a, b)?
+}
+
+priv fn checked_add_u32(a: u32, b: u32) -> u32 fails { vulkan_types.VkError } {
+    vulkan_resources.checked_add_u32(a, b)?
+}
+
+priv fn checked_add_i32_to_u32(base: i32, len: u32) -> u64 fails { vulkan_types.VkError } {
+    if base < 0 {
+        fail .InvalidArgument
+    }
+    checked_add_u64(base.to_u64(), len.to_u64())?
+}
+
+priv fn non_empty_label(label: str, fallback: str) -> str {
+    if label.is_empty() { fallback.clone() } else { label.clone() }
+}
+
+priv fn resolve_remaining_u32(total: u32, base: u32, count: u32, sentinel: u32) -> u32 fails { vulkan_types.VkError } {
+    if base >= total {
+        fail .InvalidArgument
+    }
+    let resolved = if count == sentinel { total - base } else { count }
+    if resolved == 0 {
+        fail .InvalidArgument
+    }
+    let end = checked_add_u32(base, resolved)?
+    if end > total {
+        fail .InvalidArgument
+    }
+    resolved
+}
+
+priv fn resolve_vk_stage_mask_to_mtl(mask: u64) -> u64 {
+    if mask == 0 {
+        return 0
+    }
+    let all_bits = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+        | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT
+        | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+    if (mask & all_bits) != 0 {
+        return MTL_ALL_ACTIVE_STAGES
+    }
+    let out: u64 = 0
+    let vtx_bits = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+        | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+    if (mask & vtx_bits) != 0 {
+        out |= port_metal4.STAGE_VERTEX
+    }
+    let frag_bits = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+        | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+        | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+        | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+    if (mask & frag_bits) != 0 {
+        out |= port_metal4.STAGE_FRAGMENT
+    }
+    if (mask & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) != 0 {
+        out |= port_metal4.STAGE_DISPATCH
+    }
+    let xfer_bits = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+        | VK_PIPELINE_STAGE_2_COPY_BIT
+        | VK_PIPELINE_STAGE_2_RESOLVE_BIT
+        | VK_PIPELINE_STAGE_2_BLIT_BIT
+        | VK_PIPELINE_STAGE_2_CLEAR_BIT
+    if (mask & xfer_bits) != 0 {
+        out |= port_metal4.STAGE_BLIT
+        if (mask & (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+            | VK_PIPELINE_STAGE_2_BLIT_BIT
+            | VK_PIPELINE_STAGE_2_CLEAR_BIT)) != 0 {
+            out |= port_metal4.STAGE_DISPATCH | port_metal4.STAGE_FRAGMENT
+        }
+    }
+    out
+}
+
+priv fn ensure_state_device(
+    state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+) fails { vulkan_types.VkError } {
+    if state.destroyed || state.device_handle.raw != dev.handle.raw {
+        fail .InvalidHandle
+    }
+}
+
+priv fn ensure_state_alive(state: VulkanPipelineState) fails { vulkan_types.VkError } {
+    if state.destroyed {
+        fail .InvalidHandle
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cached `MTLDepthStencilState` key (64 bytes, exact equality)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub struct StencilStateKey {
+    pub compare_fn: u32
+    pub stencil_fail_op: u32
+    pub depth_fail_op: u32
+    pub depth_stencil_pass_op: u32
+    pub read_mask: u32
+    pub write_mask: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct DepthStencilKey {
+    pub depth_compare_fn: u32
+    pub depth_write_enable: u32
+    pub has_front_stencil: u32
+    pub has_back_stencil: u32
+    pub front: StencilStateKey
+    pub back: StencilStateKey
+}
+
+pub fn depth_stencil_key_from_desc(d: port_metal4.DepthStencilDesc) -> DepthStencilKey {
+    DepthStencilKey {
+        depth_compare_fn: d.depth_compare_fn
+        depth_write_enable: d.depth_write_enable
+        has_front_stencil: d.has_front_stencil
+        has_back_stencil: d.has_back_stencil
+        front: StencilStateKey {
+            compare_fn: d.front.compare_fn
+            stencil_fail_op: d.front.stencil_fail_op
+            depth_fail_op: d.front.depth_fail_op
+            depth_stencil_pass_op: d.front.depth_stencil_pass_op
+            read_mask: d.front.read_mask
+            write_mask: d.front.write_mask
+        }
+        back: StencilStateKey {
+            compare_fn: d.back.compare_fn
+            stencil_fail_op: d.back.stencil_fail_op
+            depth_fail_op: d.back.depth_fail_op
+            depth_stencil_pass_op: d.back.depth_stencil_pass_op
+            read_mask: d.back.read_mask
+            write_mask: d.back.write_mask
+        }
+    }
+}
+
+/// Fetch or create (and cache) an `MTLDepthStencilState` for `desc`.
+/// Always passes a non-empty label to avoid `aspf_mtl_depth_stencil_new` aborts.
+pub fn get_or_create_depth_stencil_state(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    desc: port_metal4.DepthStencilDesc,
+) -> port_metal4.DepthStencilState needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    let key = depth_stencil_key_from_desc(desc)
+    if state.depth_stencil_cache.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let dss = try {
+        port_metal4.DepthStencilState.new(dev.mtl.dev, desc, "vk-depth-stencil")?
+    } catch {
+        e => fail vulkan_resources.err_from_metal(e)
+    }
+    state.depth_stencil_cache.insert(key, dss)
+    dss
+}
+
+// ---------------------------------------------------------------------------
+// Owned `VulkanPipelineState` (zero global/TLS slots; idempotent `.destroy()`)
+// ---------------------------------------------------------------------------
+
+/// Snapshot of live handle-table and cache entry counts inside `VulkanPipelineState`.
+@derive(Default, Eq, Show)
+pub struct LivePipelineCounts {
+    pub shader_modules: u64 = 0
+    pub render_passes: u64 = 0
+    pub framebuffers: u64 = 0
+    pub pipelines: u64 = 0
+    pub pipeline_caches: u64 = 0
+    pub command_pools: u64 = 0
+    pub command_buffers: u64 = 0
+    pub depth_stencil_states: u64 = 0
+    pub blit_pipelines: u64 = 0
+}
+
+pub fn LivePipelineCounts.total(c: LivePipelineCounts) -> u64 {
+    c.shader_modules + c.render_passes + c.framebuffers + c.pipelines
+        + c.pipeline_caches + c.command_pools + c.command_buffers
+        + c.depth_stencil_states + c.blit_pipelines
+}
+
+/// Owned container holding all `vulkan_pipeline` handle tables, the Metal 4
+/// shader/pipeline compiler, cached `DepthStencilState`s, and internal blit/fill
+/// helper pipelines.
+///
+/// Call `state.destroy()` (idempotent) before `dev.destroy()`.
+pub struct VulkanPipelineState {
+    pub device_handle: vulkan_types.VkDevice
+    pub compiler: port_metal4.Compiler
+    pub shader_modules: vulkan_types.HandleTable<ShaderModuleObj>
+    pub render_passes: vulkan_types.HandleTable<RenderPassObj>
+    pub framebuffers: vulkan_types.HandleTable<FramebufferObj>
+    pub pipelines: vulkan_types.HandleTable<PipelineObj>
+    pub pipeline_caches: vulkan_types.HandleTable<PipelineCacheObj>
+    pub command_pools: vulkan_types.HandleTable<CommandPoolObj>
+    pub command_buffers: vulkan_types.HandleTable<CommandBufferObj>
+    pub depth_stencil_cache: Map<DepthStencilKey, port_metal4.DepthStencilState>
+    pub blit_cache: BlitCache
+    priv mtl: metal_core.device.Device
+    priv destroyed: bool
+}
+
+/// Create a fresh `VulkanPipelineState` bound to `dev`.
+pub fn VulkanPipelineState.new(
+    dev: vulkan_resources.VulkanDevice,
+) -> VulkanPipelineState needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let compiler = try { port_metal4.Compiler.new(dev.mtl.dev)? } catch {
+        _ => fail vulkan_resources.err_init_failed()
+    }
+    VulkanPipelineState {
+        device_handle: dev.handle
+        compiler: compiler
+        shader_modules: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SHADER_MODULE)
+        render_passes: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_RENDER_PASS)
+        framebuffers: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_FRAMEBUFFER)
+        pipelines: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_PIPELINE)
+        pipeline_caches: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_PIPELINE_CACHE)
+        command_pools: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_COMMAND_POOL)
+        command_buffers: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_COMMAND_BUFFER)
+        depth_stencil_cache: Map.new()
+        blit_cache: BlitCache.empty()
+        mtl: dev.mtl.clone()
+        destroyed: false
+    }
+}
+
+/// Return true after `VulkanPipelineState.destroy` has been called.
+pub fn VulkanPipelineState.is_destroyed(state: VulkanPipelineState) -> bool {
+    state.destroyed
+}
+
+/// Return counts of all currently live tracked objects in `state`.
+pub fn VulkanPipelineState.live_object_counts(state: VulkanPipelineState) -> LivePipelineCounts {
+    LivePipelineCounts {
+        shader_modules: state.shader_modules.len()
+        render_passes: state.render_passes.len()
+        framebuffers: state.framebuffers.len()
+        pipelines: state.pipelines.len()
+        pipeline_caches: state.pipeline_caches.len()
+        command_pools: state.command_pools.len()
+        command_buffers: state.command_buffers.len()
+        depth_stencil_states: state.depth_stencil_cache.len()
+        blit_pipelines: state.blit_cache.render_pipelines.len()
+    }
+}
+
+/// Idempotently release every Metal handle and handle-table entry owned by `state`.
+/// Must be called before `VulkanDevice.destroy` while the device is still alive
+/// and idle (or after any submitted command buffers have finished executing).
+pub fn VulkanPipelineState.destroy(
+    mut state: VulkanPipelineState,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+
+    let cbs = state.command_buffers.handles()
+    for i in 0u64..cbs.len() {
+        if state.command_buffers.remove(cbs[i]) is .Some(cb) {
+            release_command_buffer_obj(state.mtl, move cb)
+        }
+    }
+    state.command_pools.clear()
+
+    let ps = state.pipelines.handles()
+    for i in 0u64..ps.len() {
+        if state.pipelines.remove(ps[i]) is .Some(p) {
+            release_pipeline_obj(move p)
+        }
+    }
+    let pcs = state.pipeline_caches.handles()
+    for i in 0u64..pcs.len() {
+        if state.pipeline_caches.remove(pcs[i]) is .Some(pc) {
+            release_pipeline_cache_obj(move pc)
+        }
+    }
+    let sms = state.shader_modules.handles()
+    for i in 0u64..sms.len() {
+        if state.shader_modules.remove(sms[i]) is .Some(sm) {
+            release_shader_module_obj(move sm)
+        }
+    }
+    let fbs = state.framebuffers.handles()
+    for i in 0u64..fbs.len() {
+        if state.framebuffers.remove(fbs[i]) is .Some(fb) {
+            release_framebuffer_obj(move fb)
+        }
+    }
+    state.render_passes.clear()
+
+    let dsks = state.depth_stencil_cache.keys_view()
+    let ds_list: Vec<port_metal4.DepthStencilState> = Vec.with_capacity(dsks.len())
+    for i in 0u64..dsks.len() {
+        if state.depth_stencil_cache.lookup(dsks[i]) is .Some(dss) {
+            ds_list.push(dss)
+        }
+    }
+    let empty_ds: Map<DepthStencilKey, port_metal4.DepthStencilState> = Map.new()
+    state.depth_stencil_cache = move empty_ds
+    for i in 0u64..ds_list.len() {
+        port_metal4.release(ds_list[i].handle())
+    }
+
+    let bc = std.mem.replace(mut state.blit_cache, BlitCache.empty())
+    release_blit_cache(move bc)
+
+    if !state.compiler.is_null() {
+        port_metal4.release(state.compiler.handle())
+        state.compiler = port_metal4.Compiler.null()
+    }
+    state.mtl.commit_residency()
+}

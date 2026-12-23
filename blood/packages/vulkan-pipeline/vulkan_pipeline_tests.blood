@@ -1,0 +1,1316 @@
+/// Unit and live Metal 4 GPU tests for `vulkan_pipeline` using
+/// `vulkan_resources.VulkanDevice.open_default()`, `vk_queue_submit`,
+/// `vk_wait_for_fences`, and exact CPU readback.
+namespace vulkan_pipeline
+
+priv fn assert_err_code<T>(res: Result<T, vulkan_types.VkError>, expected: i32) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.to_vk_result() == expected
+    }
+}
+
+priv fn assert_err<T>(res: Result<T, vulkan_types.VkError>) {
+    assert res.is_err()
+}
+
+priv fn alloc_host_buffer(
+    mut dev: vulkan_resources.VulkanDevice,
+    size: u64,
+    usage: u32,
+) -> (vulkan_types.VkBuffer, vulkan_types.VkDeviceMemory) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let buf = vulkan_resources.vk_create_buffer(mut dev, vulkan_types.VkBufferCreateInfo {
+        size: size
+        usage: usage
+    })?
+    let req = vulkan_resources.vk_get_buffer_memory_requirements(dev, buf)?
+    let mem = vulkan_resources.vk_allocate_memory(mut dev, vulkan_types.VkMemoryAllocateInfo {
+        allocation_size: req.size
+        memory_type_index: vulkan_resources.MEM_TYPE_HOST_COHERENT
+    })?
+    vulkan_resources.vk_bind_buffer_memory(mut dev, buf, mem, 0)?
+    (buf, mem)
+}
+
+priv fn alloc_image_2d(
+    mut dev: vulkan_resources.VulkanDevice,
+    format: u32,
+    width: u32,
+    height: u32,
+    usage: u32,
+    aspect_mask: u32,
+    samples: u32,
+) -> (vulkan_types.VkImage, vulkan_types.VkDeviceMemory, vulkan_types.VkImageView) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let img = vulkan_resources.vk_create_image(mut dev, vulkan_types.VkImageCreateInfo {
+        image_type: vulkan_types.VK_IMAGE_TYPE_2D
+        format: format
+        extent: vulkan_types.VkExtent3D { width, height, depth: 1 }
+        mip_levels: 1
+        array_layers: 1
+        samples: samples
+        tiling: vulkan_types.VK_IMAGE_TILING_OPTIMAL
+        usage: usage
+    })?
+    let req = vulkan_resources.vk_get_image_memory_requirements(dev, img)?
+    let mem = vulkan_resources.vk_allocate_memory(mut dev, vulkan_types.VkMemoryAllocateInfo {
+        allocation_size: req.size
+        memory_type_index: vulkan_resources.MEM_TYPE_PRIVATE
+    })?
+    vulkan_resources.vk_bind_image_memory(mut dev, img, mem, 0)?
+    let view = vulkan_resources.vk_create_image_view(mut dev, vulkan_types.VkImageViewCreateInfo {
+        image: img.raw
+        view_type: vulkan_types.VK_IMAGE_VIEW_TYPE_2D
+        format: format
+        subresource_range: vulkan_types.VkImageSubresourceRange {
+            aspect_mask: aspect_mask
+            base_mip_level: 0
+            level_count: 1
+            base_array_layer: 0
+            layer_count: 1
+        }
+    })?
+    (img, mem, view)
+}
+
+priv fn submit_and_wait(
+    mut state: VulkanPipelineState,
+    mut dev: vulkan_resources.VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    cb: vulkan_types.VkCommandBuffer,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let fence = vulkan_resources.vk_create_fence(mut dev, vulkan_types.VkFenceCreateInfo {})?
+    vk_queue_submit_command_buffers(mut state, mut dev, queue, [], [cb], [], fence)?
+    let wait_res = vulkan_resources.vk_wait_for_fences(mut dev, [fence], true, 10_000_000_000u64)?
+    assert wait_res.raw == vulkan_types.VK_SUCCESS
+    vulkan_resources.vk_destroy_fence(mut dev, fence)?
+}
+
+priv fn pack_f32_le(mut out: Vec<u8>, v: f32) {
+    let bits = std.f32.to_bits(v)
+    out.push((bits & 0xFF).to_u8())
+    out.push(((bits >> 8) & 0xFF).to_u8())
+    out.push(((bits >> 16) & 0xFF).to_u8())
+    out.push(((bits >> 24) & 0xFF).to_u8())
+}
+
+priv fn pack_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn pack_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn pixel_at(buf: [u8], width: u64, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let off = (y * width + x) * 4
+    (buf[off], buf[off + 1], buf[off + 2], buf[off + 3])
+}
+
+priv fn make_stage_test_gfx(
+    sm: vulkan_types.VkShaderModule,
+    pl: vulkan_types.VkPipelineLayout,
+    stage: u32,
+) -> GraphicsPipelineCreateInfo {
+    GraphicsPipelineCreateInfo {
+        stages: [
+            ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, module: sm, entry: "vs" },
+            ShaderStageCreateInfo { stage: stage, module: sm, entry: "fs" },
+        ]
+        color_blend: ColorBlendState { attachments: [color_blend_attachment_opaque()] }
+        dynamic_states: [vulkan_types.VK_DYNAMIC_STATE_VIEWPORT, vulkan_types.VK_DYNAMIC_STATE_SCISSOR]
+        layout: pl
+        rendering: .Some(PipelineRenderingInfo { color_attachment_formats: [vulkan_types.VK_FORMAT_R8G8B8A8_UNORM] })
+    }
+}
+
+priv fn push_vtx_2d_rgba(mut out: Vec<u8>, x: f32, y: f32, r: u8, g: u8, b: u8, a: u8) {
+    pack_f32_le(mut out, x)
+    pack_f32_le(mut out, y)
+    out.push(r)
+    out.push(g)
+    out.push(b)
+    out.push(a)
+}
+
+priv fn make_f32x4_bytes(a: f32, b: f32, c: f32, d: f32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    pack_f32_le(mut out, a)
+    pack_f32_le(mut out, b)
+    pack_f32_le(mut out, c)
+    pack_f32_le(mut out, d)
+    out
+}
+
+priv fn make_color_copy_region(width: u32, height: u32, buf_offset: u64) -> vulkan_types.VkBufferImageCopy {
+    vulkan_types.VkBufferImageCopy {
+        buffer_offset: buf_offset
+        buffer_row_length: 0
+        buffer_image_height: 0
+        image_subresource: vulkan_types.VkImageSubresourceLayers {
+            aspect_mask: vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT
+            mip_level: 0
+            base_array_layer: 0
+            layer_count: 1
+        }
+        image_offset: vulkan_types.VkOffset3D {}
+        image_extent: vulkan_types.VkExtent3D { width, height, depth: 1 }
+    }
+}
+
+priv layer MockComputeTranslator: SpirvTranslator {
+    fn translate(words: [u32], entry: str, stage: u32) -> Result<str, str> {
+        if words.is_empty() || stage != vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT {
+            return .Err("unexpected stage")
+        }
+        .Ok("""
+#include <metal_stdlib>
+using namespace metal;
+kernel void $entry(device uint* out [[buffer(0)]],
+                   uint gid [[thread_position_in_grid]]) {
+    out[gid] = 0xCAFE0000u + gid * 7u;
+}
+""")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Live GPU compute dispatch: storage buffer + dynamic SSBO + push constants
+// ---------------------------------------------------------------------------
+
+test "live gpu compute dispatch with descriptor set and push constants" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, SpirvTranslator.Unavailable } {
+        assert ABI_VERSION == 1
+        let dev = vulkan_resources.VulkanDevice.open_default()?
+        let state = VulkanPipelineState.new(dev)?
+        let queue = dev.get_queue(0, 0)?
+
+        let count: u64 = 64
+        let byte_len = count * 4
+        let (in_buf, in_mem) = alloc_host_buffer(
+            mut dev, byte_len * 2,
+            vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        )?
+        let (out_buf, out_mem) = alloc_host_buffer(
+            mut dev, byte_len,
+            vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vulkan_types.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        )?
+        // Place input data at offset 256 (second half) to exercise dynamic descriptor offset.
+        let init_bytes: Vec<u8> = []
+        for i in 0u32..64u32 {
+            pack_u32_le(mut init_bytes, i + 10u32)
+        }
+        vulkan_resources.vk_write_buffer(dev, in_buf, 256, init_bytes)?
+
+        let dsl = vulkan_resources.vk_create_descriptor_set_layout(mut dev, 0, [
+            vulkan_resources.LayoutBindingSpec {
+                binding: 0
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+                descriptor_count: 1
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            },
+            vulkan_resources.LayoutBindingSpec {
+                binding: 1
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                descriptor_count: 1
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            },
+        ])?
+        let pl = vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [dsl], [
+            vulkan_types.VkPushConstantRange {
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+                offset: 0
+                size: 16
+            },
+        ])?
+        let pool = vulkan_resources.vk_create_descriptor_pool(mut dev, 0, 1, [
+            vulkan_resources.VkDescriptorPoolSize {
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+                descriptor_count: 1
+            },
+            vulkan_resources.VkDescriptorPoolSize {
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                descriptor_count: 1
+            },
+        ])?
+        let sets = vulkan_resources.vk_allocate_descriptor_sets(mut dev, pool, [dsl], [])?
+        let ds = sets[0]
+        vulkan_resources.vk_update_descriptor_sets(mut dev, [
+            vulkan_resources.DescriptorWrite {
+                dst_set: ds
+                dst_binding: 0
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+                buffers: [vulkan_types.VkDescriptorBufferInfo {
+                    buffer: in_buf.raw
+                    offset: 0
+                    range: byte_len
+                }]
+            },
+            vulkan_resources.DescriptorWrite {
+                dst_set: ds
+                dst_binding: 1
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                buffers: [vulkan_types.VkDescriptorBufferInfo {
+                    buffer: out_buf.raw
+                    offset: 0
+                    range: byte_len
+                }]
+            },
+        ], [])?
+
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct PushParams {
+    uint mul;
+    uint add;
+    uint count;
+    uint _pad;
+};
+kernel void cs_mad(const device uint* src [[buffer(0)]],
+                   device uint* dst [[buffer(1)]],
+                   constant PushParams& pc [[buffer(30)]],
+                   uint gid [[thread_position_in_grid]]) {
+    if (gid < pc.count) {
+        dst[gid] = src[gid] * pc.mul + pc.add;
+    }
+}
+"""
+        let sm = vk_create_shader_module(mut state, dev, .Msl(msl))?
+        let cache = vk_create_pipeline_cache(mut state, dev, PipelineCacheCreateInfo {})?
+        let cinfo = ComputePipelineCreateInfo {
+            stage: ShaderStageCreateInfo {
+                stage: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+                module: sm
+                entry: "cs_mad"
+            }
+            layout: pl
+            local_size: [32, 1, 1]
+            label: "test-cs-mad"
+        }
+        let pipes = vk_create_compute_pipelines(mut state, dev, cache, [cinfo])?
+        let pso = pipes[0]
+        // Second identical create hits the pipeline cache.
+        let pipes2 = vk_create_compute_pipelines(mut state, dev, cache, [
+            ComputePipelineCreateInfo {
+                stage: ShaderStageCreateInfo {
+                    stage: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+                    module: sm
+                    entry: "cs_mad"
+                }
+                layout: pl
+                local_size: [32, 1, 1]
+                label: "test-cs-mad-2"
+            },
+        ])?
+        let (hits, misses) = pipeline_cache_stats(state, cache)?
+        assert hits == 1 && misses == 1
+        vk_destroy_pipeline(mut state, dev, pipes2[0])?
+
+        let cdata = vk_get_pipeline_cache_data(state, dev, cache)?
+        assert cdata.len() >= 56
+        assert std.bytes.load_u32_le(cdata, 0) == 32u32
+        assert std.bytes.load_u32_le(cdata, 4) == VK_PIPELINE_CACHE_HEADER_VERSION_ONE
+        assert std.bytes.load_u32_le(cdata, 8) == vulkan_resources.APPLE_VENDOR_ID
+
+        let cache_dst = vk_create_pipeline_cache(mut state, dev, PipelineCacheCreateInfo {})?
+        assert_err(try vk_merge_pipeline_caches(mut state, dev, cache_dst, [cache_dst]))
+        vk_merge_pipeline_caches(mut state, dev, cache_dst, [cache])?
+        let merged_data = vk_get_pipeline_cache_data(state, dev, cache_dst)?
+        assert std.bytes.load_u32_le(merged_data, 32) == 1u32
+        vk_destroy_pipeline_cache(mut state, dev, cache_dst)?
+        vk_destroy_pipeline_cache(mut state, dev, cache)?
+
+        let cpool = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {
+            flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+        })?
+        let cbs = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: cpool
+            command_buffer_count: 1
+        })?
+        let cb = cbs[0]
+
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        vk_cmd_bind_pipeline(mut state, cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, pso)?
+        vk_cmd_bind_descriptor_sets(
+            mut state, dev, cb,
+            vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, [ds], [256u32],
+        )?
+        let pc_bytes: Vec<u8> = []
+        pack_u32_le(mut pc_bytes, 5u32)
+        pack_u32_le(mut pc_bytes, 100u32)
+        pack_u32_le(mut pc_bytes, 64u32)
+        pack_u32_le(mut pc_bytes, 0u32)
+        vk_cmd_push_constants(mut state, dev, cb, pl, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes)?
+        // Out-of-range / wrong-stage push constant rejected.
+        assert_err(try vk_cmd_push_constants(mut state, dev, cb, pl, vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, 0, pc_bytes))
+        assert_err(try vk_cmd_push_constants(mut state, dev, cb, pl, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT, 12, pc_bytes))
+        vk_cmd_dispatch(mut state, cb, 2, 1, 1)?
+        vk_end_command_buffer(mut state, dev, cb)?
+
+        submit_and_wait(mut state, mut dev, queue, cb)?
+
+        let readback: Vec<u8> = []
+        for _ in 0u64..byte_len { readback.push(0u8) }
+        vulkan_resources.vk_read_buffer(dev, out_buf, 0, mut readback)?
+        for i in 0u32..64u32 {
+            let got = std.bytes.load_u32_le(readback, i.to_u64() * 4)
+            let want = (i + 10u32) * 5u32 + 100u32
+            assert got == want
+        }
+
+        vk_destroy_command_pool(mut state, dev, cpool)?
+        vk_destroy_pipeline(mut state, dev, pso)?
+        vk_destroy_shader_module(mut state, dev, sm)?
+        assert state.live_object_counts().total() == 0
+        state.destroy()
+        vulkan_resources.vk_destroy_buffer(mut dev, in_buf)?
+        vulkan_resources.vk_free_memory(mut dev, in_mem)?
+        vulkan_resources.vk_destroy_buffer(mut dev, out_buf)?
+        vulkan_resources.vk_free_memory(mut dev, out_mem)?
+        dev.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live GPU graphics draw via `vk_cmd_begin_rendering` (clear + tri + quad)
+// ---------------------------------------------------------------------------
+
+test "live gpu dynamic rendering clear vertex triangle and indexed quad" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, SpirvTranslator.Unavailable } {
+        let dev = vulkan_resources.VulkanDevice.open_default()?
+        let state = VulkanPipelineState.new(dev)?
+        let queue = dev.get_queue(0, 0)?
+
+        let w: u32 = 16
+        let h: u32 = 16
+        let (img, _imem, view) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, w, h,
+            vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1,
+        )?
+        let (rb_buf, _rb_mem) = alloc_host_buffer(
+            mut dev, (w * h * 4).to_u64(),
+            vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        )?
+
+        // Vertex layout: float2 pos (8 B) + uchar4_norm color (4 B) = 12 B stride.
+        // Triangle covers top-left quadrant (NDC x in [-1, 0], y in [0, 1]) in solid red.
+        // Indexed quad covers bottom-right quadrant (NDC x in [0, 1], y in [-1, 0]) in solid green.
+        let vdata: Vec<u8> = []
+        // Tri (verts 0..3): (-1, 1), (0, 1), (-1, 0) -> covers pixel (2, 2)
+        push_vtx_2d_rgba(mut vdata, -1.0f32, 1.0f32, 255u8, 0u8, 0u8, 255u8)
+        push_vtx_2d_rgba(mut vdata, 0.0f32, 1.0f32, 255u8, 0u8, 0u8, 255u8)
+        push_vtx_2d_rgba(mut vdata, -1.0f32, 0.0f32, 255u8, 0u8, 0u8, 255u8)
+        // Quad (verts 3..7): (0, 0), (1, 0), (1, -1), (0, -1) -> covers pixel (12, 12)
+        push_vtx_2d_rgba(mut vdata, 0.0f32, 0.0f32, 0u8, 255u8, 0u8, 255u8)
+        push_vtx_2d_rgba(mut vdata, 1.0f32, 0.0f32, 0u8, 255u8, 0u8, 255u8)
+        push_vtx_2d_rgba(mut vdata, 1.0f32, -1.0f32, 0u8, 255u8, 0u8, 255u8)
+        push_vtx_2d_rgba(mut vdata, 0.0f32, -1.0f32, 0u8, 255u8, 0u8, 255u8)
+
+        let (vbuf, _vmem) = alloc_host_buffer(mut dev, vdata.len(), vulkan_types.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)?
+        vulkan_resources.vk_write_buffer(dev, vbuf, 0, vdata)?
+
+        let idata: Vec<u8> = []
+        pack_u16_le(mut idata, 0u16)
+        pack_u16_le(mut idata, 1u16)
+        pack_u16_le(mut idata, 2u16)
+        pack_u16_le(mut idata, 0u16)
+        pack_u16_le(mut idata, 2u16)
+        pack_u16_le(mut idata, 3u16)
+        let (ibuf, _imem2) = alloc_host_buffer(mut dev, 16, vulkan_types.VK_BUFFER_USAGE_INDEX_BUFFER_BIT)?
+        vulkan_resources.vk_write_buffer(dev, ibuf, 0, idata)?
+
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct Vin {
+    float2 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+};
+struct Vout {
+    float4 pos [[position]];
+    float4 col;
+};
+vertex Vout vs_col(Vin in [[stage_in]]) {
+    Vout o;
+    o.pos = float4(in.pos, 0.5, 1.0);
+    o.col = in.col;
+    return o;
+}
+fragment float4 fs_col(Vout in [[stage_in]]) {
+    return in.col;
+}
+"""
+        let sm = vk_create_shader_module(mut state, dev, .Msl(msl))?
+        let pl = vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [], [])?
+        let ginfo = GraphicsPipelineCreateInfo {
+            stages: [
+                ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, module: sm, entry: "vs_col" },
+                ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_FRAGMENT_BIT, module: sm, entry: "fs_col" },
+            ]
+            vertex_input: VertexInputState {
+                bindings: [vulkan_types.VkVertexInputBindingDescription {
+                    binding: 0
+                    stride: 12
+                    input_rate: vulkan_types.VK_VERTEX_INPUT_RATE_VERTEX
+                }]
+                attributes: [
+                    vulkan_types.VkVertexInputAttributeDescription {
+                        location: 0, binding: 0, format: vulkan_types.VK_FORMAT_R32G32_SFLOAT, offset: 0
+                    },
+                    vulkan_types.VkVertexInputAttributeDescription {
+                        location: 1, binding: 0, format: vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, offset: 8
+                    },
+                ]
+            }
+            color_blend: ColorBlendState { attachments: [color_blend_attachment_opaque()] }
+            dynamic_states: [
+                vulkan_types.VK_DYNAMIC_STATE_VIEWPORT,
+                vulkan_types.VK_DYNAMIC_STATE_SCISSOR,
+                vulkan_types.VK_DYNAMIC_STATE_CULL_MODE,
+            ]
+            layout: pl
+            rendering: .Some(PipelineRenderingInfo {
+                color_attachment_formats: [vulkan_types.VK_FORMAT_R8G8B8A8_UNORM]
+            })
+            label: "test-dyn-gfx"
+        }
+        let pipes = vk_create_graphics_pipelines(mut state, dev, vulkan_types.VkPipelineCache { raw: 0 }, [ginfo])?
+        let pso = pipes[0]
+        assert pipeline_vertex_buffer_slot(state, pso, 0) == .Some(VERTEX_BUFFER_TOP_SLOT)
+
+        let cpool = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {})?
+        let cbs = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: cpool, command_buffer_count: 1
+        })?
+        let cb = cbs[0]
+
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        vk_cmd_begin_rendering(mut state, dev, cb, RenderingInfo {
+            render_area: vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: w, height: h } }
+            layer_count: 1
+            color_attachments: [RenderingAttachmentInfo {
+                image_view: view
+                image_layout: vulkan_types.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR
+                store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_STORE
+                clear_value: ClearValue.color_f32(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+            }]
+        })?
+        vk_cmd_bind_pipeline(mut state, cb, vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS, pso)?
+        vk_cmd_set_viewport(mut state, cb, 0, [vulkan_types.VkViewport {
+            x: 0.0f32, y: 0.0f32, width: 16.0f32, height: 16.0f32, min_depth: 0.0f32, max_depth: 1.0f32
+        }])?
+        vk_cmd_set_scissor(mut state, cb, 0, [vulkan_types.VkRect2D {
+            extent: vulkan_types.VkExtent2D { width: w, height: h }
+        }])?
+        vk_cmd_set_cull_mode(mut state, cb, vulkan_types.VK_CULL_MODE_NONE)?
+        vk_cmd_bind_vertex_buffers(mut state, dev, cb, 0, [vbuf], [0u64])?
+        vk_cmd_draw(mut state, cb, 3, 1, 0, 0)?
+        // Indexed quad using `vertex_offset = 3`.
+        vk_cmd_bind_index_buffer(mut state, dev, cb, ibuf, 0, vulkan_types.VK_INDEX_TYPE_UINT16)?
+        vk_cmd_draw_indexed(mut state, cb, 6, 1, 0, 3, 0)?
+        // Spec-first check: FRONT_AND_BACK must discard all triangles without disturbing pixels.
+        vk_cmd_set_cull_mode(mut state, cb, vulkan_types.VK_CULL_MODE_FRONT_AND_BACK)?
+        vk_cmd_draw(mut state, cb, 3, 1, 0, 0)?
+        vk_cmd_end_rendering(mut state, cb)?
+        vk_cmd_pipeline_barrier(
+            mut state, cb,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+        )?
+        vk_cmd_copy_image_to_buffer(
+            mut state, dev, cb, img, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            rb_buf, [make_color_copy_region(w, h, 0)],
+        )?
+        vk_end_command_buffer(mut state, dev, cb)?
+
+        submit_and_wait(mut state, mut dev, queue, cb)?
+
+        let px: Vec<u8> = []
+        for _ in 0u64..(w * h * 4).to_u64() { px.push(0u8) }
+        vulkan_resources.vk_read_buffer(dev, rb_buf, 0, mut px)?
+
+        // Top-left triangle interior: red
+        assert pixel_at(px, 16, 2, 2) == (255u8, 0u8, 0u8, 255u8)
+        // Bottom-right indexed quad interior: green
+        assert pixel_at(px, 16, 12, 12) == (0u8, 255u8, 0u8, 255u8)
+        // Top-right untouched background: blue clear
+        assert pixel_at(px, 16, 12, 2) == (0u8, 0u8, 255u8, 255u8)
+        // Bottom-left untouched background: blue clear
+        assert pixel_at(px, 16, 2, 12) == (0u8, 0u8, 255u8, 255u8)
+
+        state.destroy()
+        dev.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live GPU `VkRenderPass` + `VkFramebuffer` with `Depth32Float` depth test
+// ---------------------------------------------------------------------------
+
+test "live gpu render pass framebuffer with depth32float test" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, SpirvTranslator.Unavailable } {
+        let dev = vulkan_resources.VulkanDevice.open_default()?
+        let state = VulkanPipelineState.new(dev)?
+        let queue = dev.get_queue(0, 0)?
+
+        let w: u32 = 16
+        let h: u32 = 16
+        let (c_img, _cm, c_view) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, w, h,
+            vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1,
+        )?
+        let (_d_img, _dm, d_view) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_D32_SFLOAT, w, h,
+            vulkan_types.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            vulkan_types.VK_IMAGE_ASPECT_DEPTH_BIT, 1,
+        )?
+        let (rb_buf, _rm) = alloc_host_buffer(mut dev, (w * h * 4).to_u64(), vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT)?
+
+        let rp = vk_create_render_pass(mut state, dev, RenderPassCreateInfo {
+            attachments: [
+                vulkan_types.VkAttachmentDescription {
+                    format: vulkan_types.VK_FORMAT_R8G8B8A8_UNORM
+                    samples: vulkan_types.VK_SAMPLE_COUNT_1_BIT
+                    load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR
+                    store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_STORE
+                    stencil_load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                    stencil_store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_DONT_CARE
+                },
+                vulkan_types.VkAttachmentDescription {
+                    format: vulkan_types.VK_FORMAT_D32_SFLOAT
+                    samples: vulkan_types.VK_SAMPLE_COUNT_1_BIT
+                    load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR
+                    store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_DONT_CARE
+                    stencil_load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                    stencil_store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_DONT_CARE
+                },
+            ]
+            subpasses: [SubpassDescription {
+                color_attachments: [vulkan_types.VkAttachmentReference {
+                    attachment: 0
+                    layout: vulkan_types.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                }]
+                depth_stencil_attachment: .Some(vulkan_types.VkAttachmentReference {
+                    attachment: 1
+                    layout: vulkan_types.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                })
+            }]
+        })?
+        let fb = vk_create_framebuffer(mut state, dev, FramebufferCreateInfo {
+            render_pass: rp
+            attachments: [c_view, d_view]
+            width: w
+            height: h
+            layers: 1
+        })?
+
+        // Draw order tests both rejection (farther red after near green) and acceptance (nearest blue).
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct Vout {
+    float4 pos [[position]];
+    float4 col;
+};
+vertex Vout vs_z(uint vid [[vertex_id]], constant float4& pc [[buffer(30)]]) {
+    // pc = (r, g, b, z)
+    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    Vout o;
+    o.pos = float4(p[vid], pc.w, 1.0);
+    o.col = float4(pc.xyz, 1.0);
+    return o;
+}
+fragment float4 fs_z(Vout in [[stage_in]]) { return in.col; }
+"""
+        let sm = vk_create_shader_module(mut state, dev, .Msl(msl))?
+        let pl = vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [], [
+            vulkan_types.VkPushConstantRange {
+                stage_flags: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT
+                offset: 0
+                size: 16
+            },
+        ])?
+        let ginfo = GraphicsPipelineCreateInfo {
+            stages: [
+                ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, module: sm, entry: "vs_z" },
+                ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_FRAGMENT_BIT, module: sm, entry: "fs_z" },
+            ]
+            viewport_state: .Some(ViewportState {
+                viewports: [vulkan_types.VkViewport {
+                    width: 16.0f32, height: 16.0f32, min_depth: 0.0f32, max_depth: 1.0f32
+                }]
+            })
+            depth_stencil: .Some(DepthStencilStateInfo {
+                depth_test_enable: true
+                depth_write_enable: true
+                depth_compare_op: vulkan_types.VK_COMPARE_OP_LESS
+            })
+            color_blend: ColorBlendState { attachments: [color_blend_attachment_opaque()] }
+            dynamic_states: [vulkan_types.VK_DYNAMIC_STATE_SCISSOR]
+            layout: pl
+            render_pass: rp
+            subpass: 0
+            label: "test-depth-rp"
+        }
+        let pipes = vk_create_graphics_pipelines(mut state, dev, vulkan_types.VkPipelineCache { raw: 0 }, [ginfo])?
+        let pso = pipes[0]
+
+        let cpool = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {})?
+        let cbs = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: cpool, command_buffer_count: 1
+        })?
+        let cb = cbs[0]
+
+        let pc_green = make_f32x4_bytes(0.0f32, 1.0f32, 0.0f32, 0.25f32)
+        let pc_red = make_f32x4_bytes(1.0f32, 0.0f32, 0.0f32, 0.75f32)
+        let pc_blue = make_f32x4_bytes(0.0f32, 0.0f32, 1.0f32, 0.1f32)
+
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        vk_cmd_begin_render_pass(mut state, dev, cb, RenderPassBeginInfo {
+            render_pass: rp
+            framebuffer: fb
+            render_area: vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: w, height: h } }
+            clear_values: [
+                ClearValue.color_f32(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+                ClearValue.depth_stencil(1.0f32, 0u32),
+            ]
+        }, VK_SUBPASS_CONTENTS_INLINE)?
+        vk_cmd_bind_pipeline(mut state, cb, vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS, pso)?
+        // 1) Left half [0..8, 0..16]: green at z = 0.25.
+        vk_cmd_set_scissor(mut state, cb, 0, [vulkan_types.VkRect2D {
+            extent: vulkan_types.VkExtent2D { width: 8, height: 16 }
+        }])?
+        vk_cmd_push_constants(mut state, dev, cb, pl, vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, 0, pc_green)?
+        vk_cmd_draw(mut state, cb, 3, 1, 0, 0)?
+        // 2) Full screen: red at z = 0.75 (rejected on left half, accepted on right half).
+        vk_cmd_set_scissor(mut state, cb, 0, [vulkan_types.VkRect2D {
+            extent: vulkan_types.VkExtent2D { width: 16, height: 16 }
+        }])?
+        vk_cmd_push_constants(mut state, dev, cb, pl, vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, 0, pc_red)?
+        vk_cmd_draw(mut state, cb, 3, 1, 0, 0)?
+        // 3) Center patch [4..12, 4..12]: blue at z = 0.10 (accepted over both green and red).
+        vk_cmd_set_scissor(mut state, cb, 0, [vulkan_types.VkRect2D {
+            offset: vulkan_types.VkOffset2D { x: 4, y: 4 }
+            extent: vulkan_types.VkExtent2D { width: 8, height: 8 }
+        }])?
+        vk_cmd_push_constants(mut state, dev, cb, pl, vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, 0, pc_blue)?
+        vk_cmd_draw(mut state, cb, 3, 1, 0, 0)?
+        vk_cmd_end_render_pass(mut state, cb)?
+        vk_cmd_pipeline_barrier2(mut state, cb, DependencyInfo {
+            memory_barriers: [MemoryBarrier2 {
+                src_stage_mask: VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                dst_stage_mask: VK_PIPELINE_STAGE_2_COPY_BIT
+            }]
+        })?
+        vk_cmd_copy_image_to_buffer(
+            mut state, dev, cb, c_img, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            rb_buf, [make_color_copy_region(w, h, 0)],
+        )?
+        vk_end_command_buffer(mut state, dev, cb)?
+
+        submit_and_wait(mut state, mut dev, queue, cb)?
+
+        let px: Vec<u8> = []
+        for _ in 0u64..(w * h * 4).to_u64() { px.push(0u8) }
+        vulkan_resources.vk_read_buffer(dev, rb_buf, 0, mut px)?
+        assert pixel_at(px, 16, 1, 1) == (0u8, 255u8, 0u8, 255u8)   // green kept over farther red
+        assert pixel_at(px, 16, 14, 1) == (255u8, 0u8, 0u8, 255u8)  // red accepted over clear z=1.0
+        assert pixel_at(px, 16, 6, 8) == (0u8, 0u8, 255u8, 255u8)   // nearer blue beat green
+        assert pixel_at(px, 16, 10, 8) == (0u8, 0u8, 255u8, 255u8)  // nearer blue beat red
+
+        state.destroy()
+        dev.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live GPU fill -> barrier -> copy -> buf2img -> blit -> img2buf readback
+// ---------------------------------------------------------------------------
+
+test "live gpu fill copy blit and clear pipeline" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, SpirvTranslator.Unavailable } {
+        let dev = vulkan_resources.VulkanDevice.open_default()?
+        let state = VulkanPipelineState.new(dev)?
+        let queue = dev.get_queue(0, 0)?
+
+        // 4x4 RGBA8 = 64 bytes; scaled 8x8 RGBA8 = 256 bytes.
+        let (buf_a, _ma) = alloc_host_buffer(
+            mut dev, 64,
+            vulkan_types.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                | vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        )?
+        let (buf_b, _mb) = alloc_host_buffer(
+            mut dev, 64,
+            vulkan_types.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        )?
+        let (rb_same, _mr1) = alloc_host_buffer(mut dev, 64, vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT)?
+        let (rb_big, _mr2) = alloc_host_buffer(mut dev, 256, vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT)?
+        let (rb_clr, _mr3) = alloc_host_buffer(mut dev, 64, vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT)?
+
+        let img_usage = vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+            | vulkan_types.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            | vulkan_types.VK_IMAGE_USAGE_SAMPLED_BIT
+            | vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+        let (img_src, _is_m, _) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 4, 4, img_usage,
+            vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1,
+        )?
+        let (img_same, _im_m, _) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 4, 4, img_usage,
+            vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1,
+        )?
+        let (img_big, _ib_m, _) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 8, 8, img_usage,
+            vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1,
+        )?
+        let (img_copy, _ic_m, _) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 4, 4, img_usage,
+            vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1,
+        )?
+        let (img_lin, _il_m, _) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 8, 8, img_usage,
+            vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1,
+        )?
+        let (rb_copy, _mrc) = alloc_host_buffer(mut dev, 64, vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT)?
+        let (rb_lin, _mrl) = alloc_host_buffer(mut dev, 256, vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT)?
+
+        let cpool = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {})?
+        let cbs = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: cpool, command_buffer_count: 1
+        })?
+        let cb = cbs[0]
+
+        let sub_layers = vulkan_types.VkImageSubresourceLayers {
+            aspect_mask: vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT
+            mip_level: 0
+            base_array_layer: 0
+            layer_count: 1
+        }
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        // Fill first half with non-uniform 32-bit pattern (RGBA = 0x11, 0x22, 0x33, 0xFF)
+        // and second half with uniform byte pattern (0x77).
+        vk_cmd_fill_buffer(mut state, dev, cb, buf_a, 0, 32, 0xFF33_2211u32)?
+        vk_cmd_fill_buffer(mut state, dev, cb, buf_a, 32, 32, 0x7777_7777u32)?
+        // Overwrite pixel (0, 0) via `vk_cmd_update_buffer`.
+        vk_cmd_update_buffer(mut state, dev, cb, buf_a, 0, [0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8])?
+        vk_cmd_pipeline_barrier(mut state, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0)?
+        vk_cmd_copy_buffer(mut state, dev, cb, buf_a, buf_b, [vulkan_types.VkBufferCopy { size: 64 }])?
+        vk_cmd_copy_buffer_to_image(
+            mut state, dev, cb, buf_b, img_src, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            [make_color_copy_region(4, 4, 0)],
+        )?
+        // 1:1 non-flipped fast-path blit.
+        vk_cmd_blit_image(
+            mut state, dev, cb,
+            img_src, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            img_same, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            [vulkan_types.VkImageBlit {
+                src_subresource: sub_layers
+                src_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+                dst_subresource: sub_layers
+                dst_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+            }],
+            vulkan_types.VK_FILTER_NEAREST,
+        )?
+        // 2x scaled Y-flipped shader blit (src row 0 -> dst rows 6..7).
+        vk_cmd_blit_image(
+            mut state, dev, cb,
+            img_src, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            img_big, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            [vulkan_types.VkImageBlit {
+                src_subresource: sub_layers
+                src_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+                dst_subresource: sub_layers
+                dst_offsets: [vulkan_types.VkOffset3D { x: 0, y: 8, z: 0 }, vulkan_types.VkOffset3D { x: 8, y: 0, z: 1 }]
+            }],
+            vulkan_types.VK_FILTER_NEAREST,
+        )?
+        vk_cmd_copy_image_to_buffer(
+            mut state, dev, cb, img_same, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            rb_same, [make_color_copy_region(4, 4, 0)],
+        )?
+        vk_cmd_copy_image_to_buffer(
+            mut state, dev, cb, img_big, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            rb_big, [make_color_copy_region(8, 8, 0)],
+        )?
+        // Clear `img_same` and read back to verify `vk_cmd_clear_color_image`.
+        vk_cmd_clear_color_image(
+            mut state, dev, cb, img_same, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .Float(1.0f32, 0.0f32, 1.0f32, 1.0f32),
+            [vulkan_types.VkImageSubresourceRange {
+                aspect_mask: vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT
+                base_mip_level: 0
+                level_count: 1
+                base_array_layer: 0
+                layer_count: 1
+            }],
+        )?
+        vk_cmd_copy_image_to_buffer(
+            mut state, dev, cb, img_same, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            rb_clr, [make_color_copy_region(4, 4, 0)],
+        )?
+        vk_cmd_copy_image(
+            mut state, dev, cb,
+            img_src, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            img_copy, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            [vulkan_types.VkImageCopy {
+                src_subresource: sub_layers
+                dst_subresource: sub_layers
+                extent: vulkan_types.VkExtent3D { width: 4, height: 4, depth: 1 }
+            }],
+        )?
+        vk_cmd_blit_image(
+            mut state, dev, cb,
+            img_src, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            img_lin, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            [vulkan_types.VkImageBlit {
+                src_subresource: sub_layers
+                src_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+                dst_subresource: sub_layers
+                dst_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 8, y: 8, z: 1 }]
+            }],
+            vulkan_types.VK_FILTER_LINEAR,
+        )?
+        vk_cmd_copy_image_to_buffer(
+            mut state, dev, cb, img_copy, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            rb_copy, [make_color_copy_region(4, 4, 0)],
+        )?
+        vk_cmd_copy_image_to_buffer(
+            mut state, dev, cb, img_lin, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            rb_lin, [make_color_copy_region(8, 8, 0)],
+        )?
+        vk_end_command_buffer(mut state, dev, cb)?
+
+        submit_and_wait(mut state, mut dev, queue, cb)?
+
+        let out_same: Vec<u8> = []
+        for _ in 0u64..64 { out_same.push(0u8) }
+        vulkan_resources.vk_read_buffer(dev, rb_same, 0, mut out_same)?
+        assert pixel_at(out_same, 4, 0, 0) == (0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8)
+        assert pixel_at(out_same, 4, 1, 0) == (0x11u8, 0x22u8, 0x33u8, 0xFFu8)
+        assert pixel_at(out_same, 4, 0, 2) == (0x77u8, 0x77u8, 0x77u8, 0x77u8)
+
+        let out_big: Vec<u8> = []
+        for _ in 0u64..256 { out_big.push(0u8) }
+        vulkan_resources.vk_read_buffer(dev, rb_big, 0, mut out_big)?
+        // Y-flipped: src (0, 0) lands at dst (0..1, 6..7); src (0, 3) lands at dst (0..1, 0..1).
+        assert pixel_at(out_big, 8, 0, 7) == (0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8)
+        assert pixel_at(out_big, 8, 2, 7) == (0x11u8, 0x22u8, 0x33u8, 0xFFu8)
+        assert pixel_at(out_big, 8, 0, 0) == (0x77u8, 0x77u8, 0x77u8, 0x77u8)
+
+        let out_clr: Vec<u8> = []
+        for _ in 0u64..64 { out_clr.push(0u8) }
+        vulkan_resources.vk_read_buffer(dev, rb_clr, 0, mut out_clr)?
+        assert pixel_at(out_clr, 4, 3, 3) == (255u8, 0u8, 255u8, 255u8)
+
+        let out_copy: Vec<u8> = []
+        for _ in 0u64..64 { out_copy.push(0u8) }
+        vulkan_resources.vk_read_buffer(dev, rb_copy, 0, mut out_copy)?
+        assert pixel_at(out_copy, 4, 0, 0) == (0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8)
+        assert pixel_at(out_copy, 4, 0, 2) == (0x77u8, 0x77u8, 0x77u8, 0x77u8)
+
+        let out_lin: Vec<u8> = []
+        for _ in 0u64..256 { out_lin.push(0u8) }
+        vulkan_resources.vk_read_buffer(dev, rb_lin, 0, mut out_lin)?
+        // Bottom-right corner of 8x8 linear blit samples uniform 0x77 region.
+        assert pixel_at(out_lin, 8, 7, 7) == (0x77u8, 0x77u8, 0x77u8, 0x77u8)
+        // Top-left corner (0, 0) lies inside src texel (0, 0) (clamped to edge).
+        assert pixel_at(out_lin, 8, 0, 0) == (0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8)
+        // Transition pixel (1, 0) blends between 0xAA and 0x11 (strictly between them).
+        let (lr, _, _, _) = pixel_at(out_lin, 8, 1, 0)
+        assert lr > 0x11u8 && lr < 0xAAu8
+
+        state.destroy()
+        dev.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. SPIR-V validation & `SpirvTranslator` service (unavailable + custom mock)
+// ---------------------------------------------------------------------------
+
+test "spirv validation unavailable translator and custom mock translator" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = vulkan_resources.VulkanDevice.open_default()?
+        let state = VulkanPipelineState.new(dev)?
+        let queue = dev.get_queue(0, 0)?
+
+        // Corrupt SPIR-V magic, truncated header, bad instruction framing, unaligned bytes.
+        assert_err_code(
+            try vk_create_shader_module(mut state, dev, .Spirv([0xDEAD_BEEFu32, 0x0001_0000, 0, 4, 0])),
+            VK_ERROR_INVALID_SHADER_NV,
+        )
+        assert_err_code(
+            try vk_create_shader_module(mut state, dev, .Spirv([0x0723_0203u32, 0x0001_0000])),
+            VK_ERROR_INVALID_SHADER_NV,
+        )
+        assert_err_code(
+            try vk_create_shader_module(mut state, dev, .Spirv([0x0723_0203u32, 0x0001_0000, 0, 4, 0, 0x0009_0011u32])),
+            VK_ERROR_INVALID_SHADER_NV,
+        )
+        assert_err_code(
+            try vk_create_shader_module_spirv_bytes(mut state, dev, [0x03u8, 0x02u8, 0x23u8]),
+            VK_ERROR_INVALID_SHADER_NV,
+        )
+        assert_err_code(try vk_create_shader_module(mut state, dev, .Msl("")), VK_ERROR_INVALID_SHADER_NV)
+        assert_err_code(try vk_create_shader_module(mut state, dev, .Metallib(std.bytes.Bytes.new())), VK_ERROR_INVALID_SHADER_NV)
+
+        // Valid SPIR-V module creates cleanly.
+        let spv_bytes = spirv_decode.sample_vulkan_compute_spirv()
+        let sm = vk_create_shader_module_spirv_bytes(mut state, dev, spv_bytes)?
+
+        let dsl = vulkan_resources.vk_create_descriptor_set_layout(mut dev, 0, [
+            vulkan_resources.LayoutBindingSpec {
+                binding: 0
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                descriptor_count: 1
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            },
+        ])?
+        let pl = vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [dsl], [])?
+
+        // Default `SpirvTranslator.Unavailable` fails honestly with `VK_ERROR_FEATURE_NOT_PRESENT`.
+        provide { SpirvTranslator.Unavailable } {
+            assert_err_code(
+                try vk_create_compute_pipelines(mut state, dev, vulkan_types.VkPipelineCache { raw: 0 }, [
+                    ComputePipelineCreateInfo {
+                        stage: ShaderStageCreateInfo {
+                            stage: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+                            module: sm
+                            entry: "main_spv"
+                        }
+                        layout: pl
+                        local_size: [8, 1, 1]
+                    },
+                ]),
+                vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT,
+            )
+            // Corrupt metallib fails with `VK_ERROR_INVALID_SHADER_NV`.
+            let bad_mb = std.bytes.Bytes.new()
+            bad_mb.push_str("not-a-metallib")
+            let bad_sm = vk_create_shader_module(mut state, dev, .Metallib(move bad_mb))?
+            assert_err_code(
+                try vk_create_compute_pipelines(mut state, dev, vulkan_types.VkPipelineCache { raw: 0 }, [
+                    ComputePipelineCreateInfo {
+                        stage: ShaderStageCreateInfo {
+                            stage: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+                            module: bad_sm
+                            entry: "main"
+                        }
+                        layout: pl
+                        local_size: [1, 1, 1]
+                    },
+                ]),
+                VK_ERROR_INVALID_SHADER_NV,
+            )
+            vk_destroy_shader_module(mut state, dev, bad_sm)?
+        }
+
+        // Custom mock `SpirvTranslator` compiles and executes live on GPU!
+        let pso = provide { MockComputeTranslator } {
+            let ps = vk_create_compute_pipelines(mut state, dev, vulkan_types.VkPipelineCache { raw: 0 }, [
+                ComputePipelineCreateInfo {
+                    stage: ShaderStageCreateInfo {
+                        stage: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+                        module: sm
+                        entry: "main_spv"
+                    }
+                    layout: pl
+                    local_size: [8, 1, 1]
+                },
+            ])?
+            ps[0]
+        }
+        let (out_buf, _om) = alloc_host_buffer(mut dev, 32, vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?
+        let pool = vulkan_resources.vk_create_descriptor_pool(mut dev, 0, 1, [
+            vulkan_resources.VkDescriptorPoolSize {
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                descriptor_count: 1
+            },
+        ])?
+        let ds = vulkan_resources.vk_allocate_descriptor_sets(mut dev, pool, [dsl], [])?[0]
+        vulkan_resources.vk_update_descriptor_sets(mut dev, [
+            vulkan_resources.DescriptorWrite {
+                dst_set: ds
+                dst_binding: 0
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                buffers: [vulkan_types.VkDescriptorBufferInfo { buffer: out_buf.raw, offset: 0, range: 32 }]
+            },
+        ], [])?
+        let cpool = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {})?
+        let cb = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: cpool, command_buffer_count: 1
+        })?[0]
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        vk_cmd_bind_pipeline(mut state, cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, pso)?
+        vk_cmd_bind_descriptor_sets(mut state, dev, cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, [ds], [])?
+        vk_cmd_dispatch(mut state, cb, 1, 1, 1)?
+        vk_end_command_buffer(mut state, dev, cb)?
+        submit_and_wait(mut state, mut dev, queue, cb)?
+
+        let got: [u8; 32] = [0; 32]
+        vulkan_resources.vk_read_buffer(dev, out_buf, 0, mut got)?
+        for i in 0u32..8u32 {
+            assert std.bytes.load_u32_le(got, i.to_u64() * 4) == 0xCAFE_0000u32 + i * 7u32
+        }
+
+        state.destroy()
+        dev.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Deferred stage rejection, validation, state machine, dispatch, teardown
+// ---------------------------------------------------------------------------
+
+test "deferred stages validation command buffer state machine and teardown" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, SpirvTranslator.Unavailable } {
+        let dev = vulkan_resources.VulkanDevice.open_default()?
+        let state = VulkanPipelineState.new(dev)?
+        let queue = dev.get_queue(0, 0)?
+
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs() { return float4(0); }\nfragment float4 fs() { return float4(1); }\n"
+        let sm = vk_create_shader_module(mut state, dev, .Msl(msl))?
+        let pl = vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [], [])?
+        let null_cache = vulkan_types.VkPipelineCache { raw: 0 }
+
+        // Deferred RT / mesh / task / tessellation / geometry stages rejected honestly.
+        assert_err_code(try vk_create_graphics_pipelines(mut state, dev, null_cache, [make_stage_test_gfx(sm, pl, vulkan_types.VK_SHADER_STAGE_RAYGEN_BIT_KHR)]), vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+        assert_err_code(try vk_create_graphics_pipelines(mut state, dev, null_cache, [make_stage_test_gfx(sm, pl, vulkan_types.VK_SHADER_STAGE_MESH_BIT_EXT)]), vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+        assert_err_code(try vk_create_graphics_pipelines(mut state, dev, null_cache, [make_stage_test_gfx(sm, pl, vulkan_types.VK_SHADER_STAGE_TASK_BIT_EXT)]), vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+        assert_err_code(try vk_create_graphics_pipelines(mut state, dev, null_cache, [make_stage_test_gfx(sm, pl, vulkan_types.VK_SHADER_STAGE_GEOMETRY_BIT)]), vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT)
+        assert_err_code(try vk_create_graphics_pipelines(mut state, dev, null_cache, [make_stage_test_gfx(sm, pl, vulkan_types.VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)]), vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT)
+        assert_err_code(try vk_create_ray_tracing_pipelines_khr(state, dev), vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+
+        // Unsupported features: depth bounds, patch list, point fill mode.
+        assert_err_code(try vk_create_graphics_pipelines(mut state, dev, null_cache, [GraphicsPipelineCreateInfo {
+            stages: [ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, module: sm, entry: "vs" }]
+            depth_stencil: .Some(DepthStencilStateInfo { depth_bounds_test_enable: true })
+            dynamic_states: [vulkan_types.VK_DYNAMIC_STATE_VIEWPORT, vulkan_types.VK_DYNAMIC_STATE_SCISSOR]
+            layout: pl
+            rendering: .Some(PipelineRenderingInfo {})
+        }]), vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT)
+        assert_err_code(try vk_create_graphics_pipelines(mut state, dev, null_cache, [GraphicsPipelineCreateInfo {
+            stages: [ShaderStageCreateInfo { stage: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, module: sm, entry: "vs" }]
+            input_assembly: InputAssemblyState { topology: vulkan_types.VK_PRIMITIVE_TOPOLOGY_PATCH_LIST }
+            dynamic_states: [vulkan_types.VK_DYNAMIC_STATE_VIEWPORT, vulkan_types.VK_DYNAMIC_STATE_SCISSOR]
+            layout: pl
+            rendering: .Some(PipelineRenderingInfo {})
+        }]), vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT)
+
+        // Render pass validation: MSAA resolve mismatch & cyclic subpass dependency.
+        assert_err(try vk_create_render_pass(mut state, dev, RenderPassCreateInfo {
+            attachments: [
+                vulkan_types.VkAttachmentDescription { format: vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, samples: 1 },
+                vulkan_types.VkAttachmentDescription { format: vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, samples: 1 },
+            ]
+            subpasses: [SubpassDescription {
+                color_attachments: [vulkan_types.VkAttachmentReference { attachment: 0 }]
+                resolve_attachments: [vulkan_types.VkAttachmentReference { attachment: 1 }]
+            }]
+        }))
+        assert_err(try vk_create_render_pass(mut state, dev, RenderPassCreateInfo {
+            subpasses: [SubpassDescription {}, SubpassDescription {}]
+            dependencies: [SubpassDependency { src_subpass: 1, dst_subpass: 0 }]
+        }))
+
+        // Command pool & command buffer state machine checks.
+        let pool_no_reset = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {})?
+        let pool_reset = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {
+            flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+        })?
+        // Secondary command buffers rejected honestly.
+        assert_err_code(try vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: pool_reset
+            level: vulkan_types.VK_COMMAND_BUFFER_LEVEL_SECONDARY
+            command_buffer_count: 1
+        }), vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT)
+
+        let cb_nr = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: pool_no_reset, command_buffer_count: 1
+        })?[0]
+        let cb = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: pool_reset, command_buffer_count: 1
+        })?[0]
+        assert vk_command_buffer_state(mut state, dev, cb)? == .Initial
+        assert_err(try vk_reset_command_buffer(mut state, dev, cb_nr, 0))
+        assert_err(try vk_end_command_buffer(mut state, dev, cb))
+
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        assert vk_command_buffer_state(mut state, dev, cb)? == .Recording
+        // Double begin, reset while recording, draw outside render pass.
+        assert_err(try vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {}))
+        assert_err(try vk_reset_command_buffer(mut state, dev, cb, 0))
+        assert_err(try vk_cmd_draw(mut state, cb, 3, 1, 0, 0))
+        assert_err(try vk_cmd_end_render_pass(mut state, cb))
+        assert_err(try vk_cmd_end_rendering(mut state, cb))
+        // Deferred commands fail honestly.
+        assert_err_code(try vk_cmd_draw_mesh_tasks_ext(state, cb, 1, 1, 1), vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+        assert_err_code(try vk_cmd_trace_rays_khr(state, cb, 1, 1, 1), vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+        assert_err_code(try vk_cmd_build_acceleration_structures_khr(state, cb), vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+        assert_err_code(try vk_cmd_begin_query(state, cb, vulkan_types.VkQueryPool { raw: 0 }, 0, 0), vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT)
+        vk_end_command_buffer(mut state, dev, cb)?
+        assert vk_command_buffer_state(mut state, dev, cb)? == .Executable
+
+        // Also verify `vk_reset_command_buffer`, `vk_reset_command_pool`, `vk_free_command_buffers`,
+        // framebuffer validation, `VK_FILTER_LINEAR` on integer blit rejection, and `vk_queue_submit` directly.
+        let (c_img_v, _cmv, c_view_v) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 4, 4,
+            vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1,
+        )?
+        let (u_img_v, _umv, u_view_v) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_R32_UINT, 4, 4,
+            vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | vulkan_types.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                | vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1,
+        )?
+        let (d_img_v, _dmv, d_view_v) = alloc_image_2d(
+            mut dev, vulkan_types.VK_FORMAT_D32_SFLOAT, 4, 4,
+            vulkan_types.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | vulkan_types.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            vulkan_types.VK_IMAGE_ASPECT_DEPTH_BIT, 1,
+        )?
+        let bad_swiz_view = vulkan_resources.vk_create_image_view(mut dev, vulkan_types.VkImageViewCreateInfo {
+            image: c_img_v.raw
+            view_type: vulkan_types.VK_IMAGE_VIEW_TYPE_2D
+            format: vulkan_types.VK_FORMAT_R8G8B8A8_UNORM
+            components: vulkan_types.VkComponentMapping {
+                r: vulkan_types.VK_COMPONENT_SWIZZLE_B
+                g: vulkan_types.VK_COMPONENT_SWIZZLE_G
+                b: vulkan_types.VK_COMPONENT_SWIZZLE_R
+                a: vulkan_types.VK_COMPONENT_SWIZZLE_A
+            }
+            subresource_range: vulkan_types.VkImageSubresourceRange {
+                aspect_mask: vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT
+                base_mip_level: 0
+                level_count: 1
+                base_array_layer: 0
+                layer_count: 1
+            }
+        })?
+        let rp_ok = vk_create_render_pass(mut state, dev, RenderPassCreateInfo {
+            attachments: [
+                vulkan_types.VkAttachmentDescription { format: vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, samples: 1 },
+            ]
+            subpasses: [SubpassDescription {
+                color_attachments: [vulkan_types.VkAttachmentReference { attachment: 0 }]
+            }]
+        })?
+        // Wrong format, oversized extent, wrong attachment count, non-identity swizzle all rejected.
+        assert_err(try vk_create_framebuffer(mut state, dev, FramebufferCreateInfo {
+            render_pass: rp_ok, attachments: [u_view_v], width: 4, height: 4, layers: 1
+        }))
+        assert_err(try vk_create_framebuffer(mut state, dev, FramebufferCreateInfo {
+            render_pass: rp_ok, attachments: [c_view_v], width: 8, height: 4, layers: 1
+        }))
+        assert_err(try vk_create_framebuffer(mut state, dev, FramebufferCreateInfo {
+            render_pass: rp_ok, attachments: [], width: 4, height: 4, layers: 1
+        }))
+        assert_err(try vk_create_framebuffer(mut state, dev, FramebufferCreateInfo {
+            render_pass: rp_ok, attachments: [bad_swiz_view], width: 4, height: 4, layers: 1
+        }))
+        vk_destroy_render_pass(mut state, dev, rp_ok)?
+
+        let cb2 = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: pool_reset, command_buffer_count: 1
+        })?[0]
+        vk_begin_command_buffer(mut state, dev, cb2, CommandBufferBeginInfo {})?
+        // Invalid `LINEAR` blit on integer format & OOB blit rejected.
+        let sl_c = vulkan_types.VkImageSubresourceLayers {
+            aspect_mask: vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, mip_level: 0, base_array_layer: 0, layer_count: 1
+        }
+        assert_err(try vk_cmd_blit_image(mut state, dev, cb2, u_img_v, 0, u_img_v, 0, [vulkan_types.VkImageBlit {
+            src_subresource: sl_c
+            src_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+            dst_subresource: sl_c
+            dst_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+        }], vulkan_types.VK_FILTER_LINEAR))
+        assert_err(try vk_cmd_blit_image(mut state, dev, cb2, c_img_v, 0, u_img_v, 0, [vulkan_types.VkImageBlit {
+            src_subresource: sl_c
+            src_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+            dst_subresource: sl_c
+            dst_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+        }], vulkan_types.VK_FILTER_NEAREST))
+        // `vk_cmd_clear_depth_stencil_image` + dynamic rendering + dispatch-inside-RP rejection.
+        vk_cmd_clear_depth_stencil_image(
+            mut state, dev, cb2, d_img_v, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            vulkan_types.VkClearDepthStencilValue { depth: 0.5f32, stencil: 0 },
+            [vulkan_types.VkImageSubresourceRange {
+                aspect_mask: vulkan_types.VK_IMAGE_ASPECT_DEPTH_BIT, base_mip_level: 0, level_count: 1,
+                base_array_layer: 0, layer_count: 1
+            }],
+        )?
+        vk_cmd_begin_rendering(mut state, dev, cb2, RenderingInfo {
+            render_area: vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: 4, height: 4 } }
+            layer_count: 1
+            depth_attachment: .Some(RenderingAttachmentInfo {
+                image_view: d_view_v
+                load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_LOAD
+                store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_STORE
+            })
+        })?
+        assert_err(try vk_cmd_dispatch(mut state, cb2, 1, 1, 1))
+        vk_cmd_end_rendering(mut state, cb2)?
+        vk_end_command_buffer(mut state, dev, cb2)?
+        // Submit directly via `vulkan_resources.vk_queue_submit` + `vk_command_buffer_submit_info`.
+        let scb = vk_command_buffer_submit_info(mut state, dev, cb2)?
+        let fence2 = vulkan_resources.vk_create_fence(mut dev, vulkan_types.VkFenceCreateInfo {})?
+        vulkan_resources.vk_queue_submit(mut dev, queue, [vulkan_resources.SubmitBatch {
+            command_buffers: [move scb]
+        }], fence2)?
+        assert vulkan_resources.vk_wait_for_fences(mut dev, [fence2], true, 10_000_000_000u64)?.raw == vulkan_types.VK_SUCCESS
+        vulkan_resources.vk_destroy_fence(mut dev, fence2)?
+        // Reset & free `cb2` cleanly after GPU completion.
+        vk_reset_command_buffer(mut state, dev, cb2, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)?
+        assert vk_command_buffer_state(mut state, dev, cb2)? == .Initial
+        vk_free_command_buffers(mut state, dev, pool_reset, [cb2])?
+        vk_reset_command_pool(mut state, dev, pool_no_reset, VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT)?
+
+        // Reset/begin rejected while in-flight (pending on unsatisfied future timeline seq).
+        vk_command_buffer_mark_pending(mut state, dev, cb, queue, 999_999u64)?
+        assert vk_command_buffer_state(mut state, dev, cb)? == .Pending
+        assert_err(try vk_reset_command_buffer(mut state, dev, cb, 0))
+        assert_err(try vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {}))
+        assert_err(try vk_reset_command_pool(mut state, dev, pool_reset, 0))
+
+        // Dispatch catalog checks.
+        let null_inst = vulkan_types.VkInstance { raw: 0 }
+        let fake_inst = vulkan_types.VkInstance { raw: 1 }
+        let null_dev = vulkan_types.VkDevice { raw: 0 }
+        assert vk_get_instance_proc_name(null_inst, [], "vkCreateInstance") == .Some(.CreateInstance)
+        assert vk_get_instance_proc_name(null_inst, [], "vkCmdDraw") == .None
+        assert vk_get_instance_proc_name(fake_inst, [], "vkCreateMetalSurfaceEXT") == .None
+        assert vk_get_instance_proc_name(fake_inst, ["VK_EXT_metal_surface"], "vkCreateMetalSurfaceEXT") == .Some(.CreateMetalSurfaceExt)
+        assert vk_get_instance_proc_name(fake_inst, [], "vkCmdDraw") == .Some(.CmdDraw)
+        assert vk_get_device_proc_name(null_dev, [], "vkCmdDraw") == .None
+        assert vk_get_device_proc_name(dev.handle, [], "vkCreateInstance") == .None
+        assert vk_get_device_proc_name(dev.handle, [], "vkCmdBeginRenderingKHR") == .Some(.CmdBeginRendering)
+        assert vk_get_device_proc_name(dev.handle, [], "vkCreateSwapchainKHR") == .None
+        assert vk_get_device_proc_name(dev.handle, ["VK_KHR_swapchain"], "vkCreateSwapchainKHR") == .Some(.CreateSwapchainKhr)
+        assert vk_get_device_proc_name(dev.handle, [], "vkCmdTraceRaysKHR") == .None
+        assert vk_get_device_proc_name(dev.handle, [], "vkCmdDrawMeshTasksEXT") == .None
+        assert vk_get_device_proc_name(dev.handle, [], "vkCreateQueryPool") == .None
+        assert vk_get_device_proc_name(dev.handle, [], "vkQueueBindSparse") == .None
+        assert vk_get_device_proc_name(dev.handle, [], "vkCreateSamplerYcbcrConversion") == .None
+        // Every entry in `VULKAN_CORE_PROC_NAMES` resolves with full instance extensions.
+        for i in 0u64..VULKAN_CORE_PROC_NAMES.len() {
+            let nm = VULKAN_CORE_PROC_NAMES[i]
+            let got = vk_get_instance_proc_name(fake_inst, ["VK_KHR_surface", "VK_EXT_metal_surface"], nm)
+            assert got.is_some()
+        }
+
+        // Idempotent teardown.
+        state.destroy()
+        assert state.is_destroyed()
+        assert state.live_object_counts().total() == 0
+        state.destroy()
+        dev.destroy()
+    }
+}
