@@ -1,0 +1,972 @@
+/// Unit, edge-case, unaligned-buffer, and Win64 dispatch tests for `win32_vcomp`.
+namespace win32_vcomp
+
+priv fn assert_register_err(res: Result<(), RegisterError>, expected: RegisterError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err == expected
+    }
+}
+
+priv fn alloc_test_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0 { 4096 } else { ps }
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+@derive(Eq, Show)
+priv struct RecordedFork {
+    pub fn_va: u64
+    pub args: Vec<u64>
+    pub in_parallel: i32
+    pub level: i32
+    pub active_level: i32
+    pub num_threads: i32
+    pub thread_num: i32
+    pub requested_threads: i32
+}
+
+priv layer OmpForkRunner.Recording(
+    move log: std.sync.Shared<std.sync.Mutex<Vec<RecordedFork>>>,
+): OmpForkRunner {
+    fn call_outlined(fn_va: u64, args: [u64]) -> () {
+        let copied: Vec<u64> = Vec.new()
+        for i in 0..args.len() {
+            copied.push(args[i])
+        }
+        log.with_mutex { mut v =>
+            v.push(RecordedFork {
+                fn_va
+                args: move copied
+                in_parallel: -1
+                level: -1
+                active_level: -1
+                num_threads: -1
+                thread_num: -1
+                requested_threads: -1
+            })
+        }
+    }
+}
+
+priv layer OmpForkRunner.Reentrant(
+    move state_ref: std.sync.Shared<std.sync.Mutex<VcompState>>,
+    move log: std.sync.Shared<std.sync.Mutex<Vec<RecordedFork>>>,
+): OmpForkRunner {
+    fn call_outlined(fn_va: u64, args: [u64]) -> () {
+        let snap = state_ref.with_mutex { mut st =>
+            (
+                omp_in_parallel(st),
+                omp_get_level(st),
+                omp_get_active_level(st),
+                omp_get_num_threads(st),
+                omp_get_thread_num(st),
+                st.current_requested_threads(),
+            )
+        }
+        let copied: Vec<u64> = Vec.new()
+        for i in 0..args.len() {
+            copied.push(args[i])
+        }
+        log.with_mutex { mut v =>
+            v.push(RecordedFork {
+                fn_va
+                args: move copied
+                in_parallel: snap.0
+                level: snap.1
+                active_level: snap.2
+                num_threads: snap.3
+                thread_num: snap.4
+                requested_threads: snap.5
+            })
+        }
+        // Trigger one nested fork when invoked with the sentinel `0x2000_0001`.
+        if fn_va == 0x2000_0001 {
+            let s2 = state_ref.share()
+            let l2 = log.share()
+            let nested_args: [u64; 1] = [0xBEEF]
+            provide { OmpForkRunner.Reentrant(move s2, move l2) } {
+                vcomp_fork_shared(state_ref, 1, 0x2000_0002, nested_args)
+            }
+        }
+    }
+}
+
+test "vcomp constants and defaults match OpenMP 2.0/2.5 contract" {
+    assert ABI_VERSION == 1
+    assert DISPATCH_BASE == 0xFFFF_5643_4D00_0000
+    assert DISPATCH_STRIDE == 16
+    assert VCOMP_EXPORT_COUNT == 113
+    assert VCOMP_EXPORT_NAMES.len() == VCOMP_EXPORT_COUNT
+    assert MAX_FORK_ARGS == 32
+
+    let st = VcompState.with_clock(0, 100, 24_000_000)
+    assert omp_get_num_procs(st) == 1
+    assert omp_get_max_threads(st) == 1
+    assert omp_get_num_threads(st) == 1
+    assert omp_get_thread_num(st) == 0
+    assert vcomp_get_thread_num(st) == 0
+    assert omp_in_parallel(st) == 0
+    assert omp_get_level(st) == 0
+    assert omp_get_active_level(st) == 0
+    assert omp_get_dynamic(st) == 0
+    assert omp_get_nested(st) == 0
+    assert st.origin_ticks() == 100
+    assert st.freq_hz() == 24_000_000
+    assert !st.is_destroyed()
+
+    let st4 = VcompState.with_clock(4, 0, 1_000_000)
+    assert omp_get_num_procs(st4) == 4
+    assert omp_get_max_threads(st4) == 4
+    omp_set_num_threads(mut st4, 0)
+    omp_set_num_threads(mut st4, -5)
+    assert omp_get_max_threads(st4) == 4
+    omp_set_num_threads(mut st4, 8)
+    assert omp_get_max_threads(st4) == 8
+
+    omp_set_dynamic(mut st4, 7)
+    assert omp_get_dynamic(st4) == 1
+    omp_set_dynamic(mut st4, 0)
+    assert omp_get_dynamic(st4) == 0
+
+    omp_set_nested(mut st4, -1)
+    assert omp_get_nested(st4) == 1
+    omp_set_nested(mut st4, 0)
+    assert omp_get_nested(st4) == 0
+}
+
+test "one-shot vcomp_set_num_threads override is per-thread and consumed once" {
+    let st = VcompState.with_clock(4, 0, 1_000_000)
+    omp_set_num_threads(mut st, 3)
+
+    // Non-positive values are ignored.
+    vcomp_set_num_threads(mut st, 0)
+    vcomp_set_num_threads(mut st, -2)
+    assert st.pending_num_threads().is_none()
+
+    vcomp_set_num_threads(mut st, 6)
+    assert st.pending_num_threads() == .Some(6)
+    // Does not alter `omp_get_max_threads`.
+    assert omp_get_max_threads(st) == 3
+
+    // Separate logical thread keeps its own team stack and pending override.
+    st.set_active_thread(2)
+    assert st.active_thread() == 2
+    assert st.pending_num_threads().is_none()
+    vcomp_set_num_threads(mut st, 9)
+    assert st.pending_num_threads() == .Some(9)
+
+    st.set_active_thread(1)
+    assert st.pending_num_threads() == .Some(6)
+    assert vcomp_fork_enter(mut st, 1)
+    assert st.pending_num_threads().is_none()
+    assert st.current_requested_threads() == 6
+    assert omp_get_num_threads(st) == 1
+    assert omp_in_parallel(st) == 1
+    vcomp_fork_leave(mut st)
+
+    // Second fork falls back to `max_threads` (3).
+    assert vcomp_fork_enter(mut st, 1)
+    assert st.current_requested_threads() == 3
+    vcomp_fork_leave(mut st)
+
+    // `fn_va == 0` still consumes a pending override without calling the runner.
+    vcomp_set_num_threads(mut st, 5)
+    let empty: [u64] = []
+    provide { OmpForkRunner.SingleThread } {
+        vcomp_fork(mut st, 1, 0, empty)
+    }
+    assert st.pending_num_threads().is_none()
+    assert omp_in_parallel(st) == 0
+
+    // `ifval == 0` forces 1 requested thread and inactive frame.
+    vcomp_set_num_threads(mut st, 5)
+    assert vcomp_fork_enter(mut st, 0)
+    assert st.pending_num_threads().is_none()
+    assert st.current_requested_threads() == 1
+    assert omp_in_parallel(st) == 0
+    assert omp_get_level(st) == 1
+    vcomp_fork_leave(mut st)
+    assert omp_get_level(st) == 0
+
+    // Thread 2 override remained untouched.
+    st.set_active_thread(2)
+    assert st.pending_num_threads() == .Some(9)
+}
+
+test "vcomp_fork_shared forwards 0, 1, 4, 8 args and tracks nested parallel state" {
+    let base_st = VcompState.with_clock(4, 0, 1_000_000)
+    omp_set_num_threads(mut base_st, 4)
+    let shared = std.sync.Shared.new_mutex(move base_st)
+    defer { shared.release_mutex() }
+    let log = std.sync.Shared.new_mutex(Vec.new())
+    defer { log.release_mutex() }
+
+    let s_arg = shared.share()
+    let l_arg = log.share()
+    provide { OmpForkRunner.Reentrant(move s_arg, move l_arg) } {
+        let a0: [u64] = []
+        let a1: [u64; 1] = [11]
+        let a4: [u64; 4] = [1, 2, 3, 4]
+        let a8: [u64; 8] = [10, 20, 30, 40, 50, 60, 70, 80]
+
+        assert shared.with_mutex { mut st => omp_in_parallel(st) } == 0
+        shared.with_mutex { mut st => vcomp_set_num_threads(mut st, 7) }
+        vcomp_fork_shared(shared, 1, 0x1000, a0)
+        assert shared.with_mutex { mut st => omp_in_parallel(st) } == 0
+
+        vcomp_fork_shared(shared, 1, 0x1001, a1)
+        vcomp_fork_shared(shared, 1, 0x1004, a4)
+        vcomp_fork_shared(shared, 0, 0x1008, a8)
+
+        // Nested fork with nested = false: level 2, active_level 1, in_parallel 1.
+        vcomp_fork_shared(shared, 1, 0x2000_0001, a0)
+
+        // Nested fork with nested = true: level 2, active_level 2, in_parallel 1.
+        shared.with_mutex { mut st => omp_set_nested(mut st, 1) }
+        vcomp_fork_shared(shared, 1, 0x2000_0001, a0)
+        assert shared.with_mutex { mut st => omp_get_level(st) } == 0
+        assert shared.with_mutex { mut st => omp_in_parallel(st) } == 0
+    }
+
+    let entries = log.with_mutex { mut v => v.clone() }
+    assert entries.len() == 8
+    assert entries[0].fn_va == 0x1000 && entries[0].args.len() == 0
+    assert entries[0].in_parallel == 1 && entries[0].level == 1 && entries[0].active_level == 1
+    assert entries[0].num_threads == 1 && entries[0].thread_num == 0 && entries[0].requested_threads == 7
+
+    assert entries[1].fn_va == 0x1001 && entries[1].args.len() == 1 && entries[1].args[0] == 11
+    assert entries[1].requested_threads == 4
+
+    assert entries[2].fn_va == 0x1004 && entries[2].args.len() == 4
+    assert entries[2].args[0] == 1 && entries[2].args[3] == 4
+
+    assert entries[3].fn_va == 0x1008 && entries[3].args.len() == 8
+    assert entries[3].args[0] == 10 && entries[3].args[7] == 80
+    assert entries[3].in_parallel == 0 && entries[3].level == 1 && entries[3].requested_threads == 1
+
+    // Nested disabled.
+    assert entries[4].fn_va == 0x2000_0001 && entries[4].level == 1 && entries[4].active_level == 1
+    assert entries[5].fn_va == 0x2000_0002 && entries[5].level == 2 && entries[5].active_level == 1
+    assert entries[5].in_parallel == 1 && entries[5].requested_threads == 1 && entries[5].args[0] == 0xBEEF
+
+    // Nested enabled.
+    assert entries[6].fn_va == 0x2000_0001 && entries[6].level == 1 && entries[6].active_level == 1
+    assert entries[7].fn_va == 0x2000_0002 && entries[7].level == 2 && entries[7].active_level == 2
+    assert entries[7].in_parallel == 1 && entries[7].requested_threads == 4
+}
+
+test "omp_lock and omp_nest_lock semantics on unaligned guest pointers" {
+    provide { port_guest_mem.GuestMemSys, OmpForkRunner.SingleThread } {
+        let (page, len) = alloc_test_page()?
+        defer { let _ = try port_guest_mem.vm_free(page, len) }
+        port_guest_mem.zero(page, len)?
+
+        let st = VcompState.with_clock(2, 0, 1_000_000)
+        let lock_va = page + 1
+        let nest_va = page + 17
+
+        // Null pointer guards and uninitialized queries.
+        omp_init_lock(mut st, 0)
+        assert omp_test_lock(mut st, 0) == 0
+        assert omp_test_lock(mut st, lock_va) == 0
+        omp_set_lock(mut st, 0)
+        omp_unset_lock(mut st, 0)
+        omp_destroy_lock(mut st, 0)
+        assert st.lock_count() == 0
+
+        // Simple lock (non-nestable).
+        omp_init_lock(mut st, lock_va)
+        assert st.lock_count() == 1
+        let tok = port_guest_mem.rd_u64(lock_va)?
+        assert tok != 0
+        assert omp_test_lock(mut st, lock_va) == 1
+        // Already held by same thread -> simple lock returns 0.
+        assert omp_test_lock(mut st, lock_va) == 0
+        // Cross-type call with simple lock token fails safely.
+        assert omp_test_nest_lock(mut st, lock_va) == 0
+        // Another thread cannot unlock or acquire.
+        st.set_active_thread(2)
+        assert omp_test_lock(mut st, lock_va) == 0
+        omp_unset_lock(mut st, lock_va)
+        assert st.lock_state(tok) == .Some(LockEntry { owner: .Some(1), depth: 1 })
+        // Owner releases; thread 2 can then acquire via `omp_set_lock`.
+        st.set_active_thread(1)
+        omp_unset_lock(mut st, lock_va)
+        st.set_active_thread(2)
+        omp_set_lock(mut st, lock_va)
+        assert omp_test_lock(mut st, lock_va) == 0
+        omp_unset_lock(mut st, lock_va)
+        omp_destroy_lock(mut st, lock_va)
+        assert port_guest_mem.rd_u64(lock_va)? == 0
+        assert st.lock_count() == 0
+
+        // Nestable lock (recursive depth + thread ownership).
+        st.set_active_thread(1)
+        omp_init_nest_lock(mut st, nest_va)
+        assert st.nest_lock_count() == 1
+        let ntok = port_guest_mem.rd_u64(nest_va)?
+        assert ntok != 0 && ntok != tok
+        assert omp_test_nest_lock(mut st, nest_va) == 1
+        omp_set_nest_lock(mut st, nest_va)
+        assert omp_test_nest_lock(mut st, nest_va) == 3
+        assert st.nest_lock_state(ntok) == .Some(LockEntry { owner: .Some(1), depth: 3 })
+
+        st.set_active_thread(2)
+        assert omp_test_nest_lock(mut st, nest_va) == 0
+        omp_set_nest_lock(mut st, nest_va)
+        omp_unset_nest_lock(mut st, nest_va)
+        assert st.nest_lock_state(ntok) == .Some(LockEntry { owner: .Some(1), depth: 3 })
+
+        st.set_active_thread(1)
+        omp_unset_nest_lock(mut st, nest_va)
+        omp_unset_nest_lock(mut st, nest_va)
+        assert st.nest_lock_state(ntok) == .Some(LockEntry { owner: .Some(1), depth: 1 })
+        omp_unset_nest_lock(mut st, nest_va)
+        assert st.nest_lock_state(ntok) == .Some(LockEntry { owner: .None, depth: 0 })
+
+        st.set_active_thread(2)
+        assert omp_test_nest_lock(mut st, nest_va) == 1
+        omp_destroy_nest_lock(mut st, nest_va)
+        assert port_guest_mem.rd_u64(nest_va)? == 0
+        assert st.nest_lock_count() == 0
+    }
+}
+
+test "static simple loops cover single-thread, multi-thread, unsigned, descending, and step 0" {
+    provide { port_guest_mem.GuestMemSys, OmpForkRunner.SingleThread } {
+        let (page, len) = alloc_test_page()?
+        defer { let _ = try port_guest_mem.vm_free(page, len) }
+        port_guest_mem.zero(page, len)?
+
+        let st = VcompState.with_clock(4, 0, 1_000_000)
+        let b32 = page + 1
+        let e32 = page + 9
+        let b64 = page + 33
+        let e64 = page + 49
+
+        // Single-thread ascending, descending, and empty `first > last`.
+        vcomp_for_static_simple_init(st, 2, 10, 2, 1, b32, e32)
+        assert port_guest_mem.rd_u32(b32)? == 2 && port_guest_mem.rd_u32(e32)? == 10
+
+        vcomp_for_static_simple_init(st, 10, 2, 2, 0, b32, e32)
+        assert port_guest_mem.rd_u32(b32)? == 10 && port_guest_mem.rd_u32(e32)? == 2
+
+        vcomp_for_static_simple_init(st, 10, 5, 1, 1, b32, e32)
+        assert port_guest_mem.rd_u32(b32)? == 10 && port_guest_mem.rd_u32(e32)? == 5
+
+        // Unsigned 32-bit values above `i32.MAX`.
+        vcomp_for_static_simple_init(st, 0x8000_0000u32, 0x8000_000Au32, 2, 1, b32, e32)
+        assert port_guest_mem.rd_u32(b32)? == 0x8000_0000u32
+        assert port_guest_mem.rd_u32(e32)? == 0x8000_000Au32
+
+        // `step == 0` guard (empty sentinel valid for signed & unsigned).
+        vcomp_for_static_simple_init(st, 0, 100, 0, 1, b32, e32)
+        assert port_guest_mem.rd_u32(b32)? == 1 && port_guest_mem.rd_u32(e32)? == 0
+        vcomp_for_static_simple_init(st, 100, 0, -1, 0, b32, e32)
+        assert port_guest_mem.rd_u32(b32)? == 0 && port_guest_mem.rd_u32(e32)? == 1
+
+        // Multi-thread 32-bit: 10 iterations [0..9] across 4 threads -> 3, 3, 2, 2.
+        let expected_b: [u32; 4] = [0, 3, 6, 8]
+        let expected_e: [u32; 4] = [2, 5, 7, 9]
+        for t in 0..4 {
+            assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(4, 4, t.to_i32(), true))
+            vcomp_for_static_simple_init(st, 0, 9, 1, 1, b32, e32)
+            assert port_guest_mem.rd_u32(b32)? == expected_b[t]
+            assert port_guest_mem.rd_u32(e32)? == expected_e[t]
+            vcomp_fork_leave(mut st)
+        }
+
+        // Multi-thread 32-bit descending: 20, 18, 16, 14, 12 (5 iters) across 2 threads -> 3, 2.
+        assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(2, 2, 0, true))
+        vcomp_for_static_simple_init(st, 20, 12, 2, 0, b32, e32)
+        assert port_guest_mem.rd_u32(b32)? == 20 && port_guest_mem.rd_u32(e32)? == 16
+        vcomp_fork_leave(mut st)
+        assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(2, 2, 1, true))
+        vcomp_for_static_simple_init(st, 20, 12, 2, 0, b32, e32)
+        assert port_guest_mem.rd_u32(b32)? == 14 && port_guest_mem.rd_u32(e32)? == 12
+        vcomp_fork_leave(mut st)
+
+        // 64-bit full `2^64` span split across 2 threads (no overflow!).
+        assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(2, 2, 0, true))
+        vcomp_for_static_simple_init_i8(st, 0, std.u64.MAX, 1, 1, b64, e64)
+        assert port_guest_mem.rd_u64(b64)? == 0 && port_guest_mem.rd_u64(e64)? == 0x7FFF_FFFF_FFFF_FFFF
+        vcomp_fork_leave(mut st)
+        assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(2, 2, 1, true))
+        vcomp_for_static_simple_init_i8(st, 0, std.u64.MAX, 1, 1, b64, e64)
+        assert port_guest_mem.rd_u64(b64)? == 0x8000_0000_0000_0000 && port_guest_mem.rd_u64(e64)? == std.u64.MAX
+        vcomp_fork_leave(mut st)
+
+        // Excess thread (`tid >= iters`): 2 iterations across 4 threads -> thread 2 gets empty slice.
+        assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(4, 4, 2, true))
+        vcomp_for_static_simple_init(st, 5, 6, 1, 1, b32, e32)
+        assert port_guest_mem.rd_u32(b32)? == 5 && port_guest_mem.rd_u32(e32)? == 4
+        vcomp_fork_leave(mut st)
+
+        // 64-bit signed `step == 0` guard.
+        vcomp_for_static_simple_init_i8(st, 0, 10, 0, 1, b64, e64)
+        assert port_guest_mem.rd_u64(b64)? == 1 && port_guest_mem.rd_u64(e64)? == 0
+        vcomp_for_static_end()
+    }
+}
+
+test "static chunked loops compute loops, begin, end, next, and lastchunk" {
+    provide { port_guest_mem.GuestMemSys, OmpForkRunner.SingleThread } {
+        let (page, len) = alloc_test_page()?
+        defer { let _ = try port_guest_mem.vm_free(page, len) }
+        port_guest_mem.zero(page, len)?
+
+        let st = VcompState.with_clock(4, 0, 1_000_000)
+        let pl = page + 1
+        let pb = page + 9
+        let pe = page + 17
+        let pn = page + 25
+        let plc = page + 33
+
+        // Single-thread chunksize > 1 collapses to 1 whole chunk with lastchunk == first.
+        vcomp_for_static_init(st, 0, 19, 1, 4, pl, pb, pe, pn, plc)
+        assert port_guest_mem.rd_u32(pl)? == 1
+        assert port_guest_mem.rd_u32(pb)? == 0
+        assert port_guest_mem.rd_u32(pe)? == 19
+        assert port_guest_mem.rd_u32(pn)? == 0
+        assert port_guest_mem.rd_u32(plc)? == 0
+
+        // Single-thread chunksize == 1 emits one loop per iteration (ordered static).
+        vcomp_for_static_init(st, 0, 4, 2, 1, pl, pb, pe, pn, plc)
+        assert port_guest_mem.rd_u32(pl)? == 3
+        assert port_guest_mem.rd_u32(pb)? == 0
+        assert port_guest_mem.rd_u32(pe)? == 0
+        assert port_guest_mem.rd_u32(pn)? == 2
+        assert port_guest_mem.rd_u32(plc)? == 4
+
+        // Multi-thread (2 threads) ascending [0..9], step 1, chunk 4 -> 3 chunks (0..3, 4..7, 8..9).
+        assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(2, 2, 0, true))
+        vcomp_for_static_init(st, 0, 9, 1, 4, pl, pb, pe, pn, plc)
+        assert port_guest_mem.rd_u32(pl)? == 2
+        assert port_guest_mem.rd_u32(pb)? == 0 && port_guest_mem.rd_u32(pe)? == 3
+        assert port_guest_mem.rd_u32(pn)? == 8 && port_guest_mem.rd_u32(plc)? == 8
+        vcomp_fork_leave(mut st)
+
+        assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(2, 2, 1, true))
+        vcomp_for_static_init(st, 0, 9, 1, 4, pl, pb, pe, pn, plc)
+        assert port_guest_mem.rd_u32(pl)? == 1
+        assert port_guest_mem.rd_u32(pb)? == 4 && port_guest_mem.rd_u32(pe)? == 7
+        assert port_guest_mem.rd_u32(pn)? == 8 && port_guest_mem.rd_u32(plc)? == 8
+        vcomp_fork_leave(mut st)
+
+        // Descending 64-bit: first > last inferred automatically, plus `step == 0` guard.
+        let pl8 = page + 65
+        let pb8 = page + 73
+        let pe8 = page + 81
+        let pn8 = page + 89
+        let plc8 = page + 97
+        vcomp_for_static_init_i8(st, 100, 92, 2, 1, pl8, pb8, pe8, pn8, plc8)
+        assert port_guest_mem.rd_u64(pl8)? == 5
+        assert port_guest_mem.rd_u64(pb8)? == 100 && port_guest_mem.rd_u64(pe8)? == 100
+        assert port_guest_mem.rd_u64(pn8)?.cast_signed() == -2
+        assert port_guest_mem.rd_u64(plc8)? == 92
+
+        // Full signed 64-bit span across 2 threads without overflow.
+        assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(2, 2, 0, true))
+        vcomp_for_static_init_i8(st, std.i64.MIN, std.i64.MAX, 1, 1, pl8, pb8, pe8, pn8, plc8)
+        assert port_guest_mem.rd_u64(pl8)? == 0x8000_0000_0000_0000
+        vcomp_fork_leave(mut st)
+
+        vcomp_for_static_init(st, 0, 10, 0, 2, pl, pb, pe, pn, plc)
+        assert port_guest_mem.rd_u32(pl)? == 0
+        vcomp_for_static_init_i8(st, 0, 10, 0, 2, pl8, pb8, pe8, pn8, plc8)
+        assert port_guest_mem.rd_u64(pl8)? == 0
+    }
+}
+
+test "dynamic, static-flag, and guided loops iterate cleanly and match win32_bindings contract" {
+    provide { port_guest_mem.GuestMemSys, OmpForkRunner.SingleThread } {
+        let (page, len) = alloc_test_page()?
+        defer { let _ = try port_guest_mem.vm_free(page, len) }
+        port_guest_mem.zero(page, len)?
+
+        let st = VcompState.with_clock(1, 0, 1_000_000)
+        let lo_va = page + 1
+        let hi_va = page + 17
+
+        // Exact 64-bit chunked case from `win32_bindings.c`: flags=0x62, step=3, chunk=4.
+        let first: u64 = 0x1_0000_0003
+        let last: u64 = first + 24
+        vcomp_for_dynamic_init_i8(mut st, 0x62, first, last, 3, 4)
+        assert vcomp_for_dynamic_next_i8(mut st, lo_va, hi_va) == 1
+        assert port_guest_mem.rd_u64(lo_va)? == first && port_guest_mem.rd_u64(hi_va)? == first + 9
+        assert vcomp_for_dynamic_next_i8(mut st, lo_va, hi_va) == 1
+        assert port_guest_mem.rd_u64(lo_va)? == first + 12 && port_guest_mem.rd_u64(hi_va)? == first + 21
+        assert vcomp_for_dynamic_next_i8(mut st, lo_va, hi_va) == 1
+        assert port_guest_mem.rd_u64(lo_va)? == last && port_guest_mem.rd_u64(hi_va)? == last
+        // Exhausted: returns 0 and preserves previous outputs!
+        assert vcomp_for_dynamic_next_i8(mut st, lo_va, hi_va) == 0
+        assert port_guest_mem.rd_u64(lo_va)? == last && port_guest_mem.rd_u64(hi_va)? == last
+
+        // 32-bit descending chunked (`0x02`, no increment bit): 20..=2 step 2 chunk 3.
+        vcomp_for_dynamic_init(mut st, VCOMP_DYNAMIC_FLAGS_CHUNKED, 20, 2, 2, 3)
+        let chunks: u32 = 0
+        while vcomp_for_dynamic_next(mut st, lo_va, hi_va) != 0 {
+            chunks = chunks + 1
+        }
+        assert chunks == 4
+        assert port_guest_mem.rd_u32(lo_va)? == 2 && port_guest_mem.rd_u32(hi_va)? == 2
+
+        // Static flag (`0x41`): yields single slice then 0.
+        vcomp_for_dynamic_init(mut st, VCOMP_DYNAMIC_FLAGS_INCREMENT | VCOMP_DYNAMIC_FLAGS_STATIC, 5, 15, 5, 1)
+        assert vcomp_for_dynamic_next(mut st, lo_va, hi_va) == 1
+        assert port_guest_mem.rd_u32(lo_va)? == 5 && port_guest_mem.rd_u32(hi_va)? == 15
+        assert vcomp_for_dynamic_next(mut st, lo_va, hi_va) == 0
+
+        // Guided flag (`0x43`) on 4-thread team: 10 iters, min chunk 2 -> 3, 2, 2, 2, 1.
+        assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(4, 4, 0, true))
+        vcomp_for_dynamic_init(mut st, VCOMP_DYNAMIC_FLAGS_INCREMENT | VCOMP_DYNAMIC_FLAGS_GUIDED, 0, 9, 1, 2)
+        let guided_counts: Vec<u32> = Vec.new()
+        while vcomp_for_dynamic_next(mut st, lo_va, hi_va) != 0 {
+            let b = port_guest_mem.rd_u32(lo_va)?
+            let e = port_guest_mem.rd_u32(hi_va)?
+            guided_counts.push((e - b) + 1)
+        }
+        assert guided_counts.len() == 5
+        assert guided_counts[0] == 3 && guided_counts[1] == 2 && guided_counts[4] == 1
+        vcomp_fork_leave(mut st)
+
+        // Full `2^64` guided loop on 1 thread completes in one chunk without overflow.
+        vcomp_for_dynamic_init_i8(mut st, 0x43, 0, std.u64.MAX, 1, 1)
+        assert vcomp_for_dynamic_next_i8(mut st, lo_va, hi_va) == 1
+        assert port_guest_mem.rd_u64(lo_va)? == 0 && port_guest_mem.rd_u64(hi_va)? == std.u64.MAX
+        assert vcomp_for_dynamic_next_i8(mut st, lo_va, hi_va) == 0
+
+        // `step <= 0` yields 0 immediately.
+        vcomp_for_dynamic_init(mut st, 0x42, 0, 10, 0, 2)
+        assert vcomp_for_dynamic_next(mut st, lo_va, hi_va) == 0
+    }
+}
+
+test "sections, single, master, ordered, copyprivate, and critsect work properly" {
+    provide { port_guest_mem.GuestMemSys, OmpForkRunner.SingleThread } {
+        let (page, len) = alloc_test_page()?
+        defer { let _ = try port_guest_mem.vm_free(page, len) }
+        port_guest_mem.zero(page, len)?
+
+        let st = VcompState.with_clock(2, 0, 1_000_000)
+
+        // Sections.
+        vcomp_sections_init(mut st, 3)
+        assert vcomp_sections_next(mut st) == 0
+        assert vcomp_sections_next(mut st) == 1
+        assert vcomp_sections_next(mut st) == 2
+        assert vcomp_sections_next(mut st) == -1
+        assert vcomp_sections_next(mut st) == -1
+        vcomp_sections_init(mut st, -4)
+        assert vcomp_sections_next(mut st) == -1
+
+        // Single, master, ordered, copyprivate, barrier/flush.
+        assert vcomp_single_begin(mut st, 0) == 1
+        assert st.current_frame().single_counter == 1
+        vcomp_single_end()
+        assert vcomp_master_begin(st) == 1
+        vcomp_master_end()
+        vcomp_barrier()
+        vcomp_flush()
+        vcomp_master_barrier()
+
+        vcomp_copyprivate_broadcast(mut st, 0xCAFE_BABE_1234_5678)
+        assert vcomp_copyprivate_receive(st) == 0xCAFE_BABE_1234_5678
+
+        vcomp_ordered_begin(mut st)
+        assert st.current_frame().ordered_active
+        vcomp_ordered_end(mut st)
+        assert !st.current_frame().ordered_active && st.current_frame().ordered_next == 0
+        vcomp_ordered_loop_end(mut st)
+
+        // Non-zero thread_num fails `master_begin`.
+        assert vcomp_fork_enter_team(mut st, TeamFrame.for_team(2, 2, 1, true))
+        assert vcomp_master_begin(st) == 0
+        vcomp_fork_leave(mut st)
+
+        // Critical section lazy initialization on unaligned `+1` pointer-to-pointer.
+        let cs_pp = page + 1
+        vcomp_enter_critsect(mut st, 0)
+        assert st.critsect_count() == 0
+        vcomp_enter_critsect(mut st, cs_pp)
+        assert st.critsect_count() == 1
+        let cs_tok = port_guest_mem.rd_u64(cs_pp)?
+        assert cs_tok != 0
+        assert st.critsect_state(cs_tok) == .Some(LockEntry { owner: .Some(1), depth: 1 })
+        // Re-entry by same thread increments depth; leave twice releases without removing token.
+        vcomp_enter_critsect(mut st, cs_pp)
+        assert st.critsect_state(cs_tok) == .Some(LockEntry { owner: .Some(1), depth: 2 })
+        vcomp_leave_critsect(mut st, cs_tok)
+        assert st.critsect_state(cs_tok) == .Some(LockEntry { owner: .Some(1), depth: 1 })
+        vcomp_leave_critsect(mut st, cs_tok)
+        assert st.critsect_state(cs_tok) == .Some(LockEntry { owner: .None, depth: 0 })
+        // Second critical section gets distinct token.
+        let cs_pp2 = page + 17
+        vcomp_enter_critsect(mut st, cs_pp2)
+        let cs_tok2 = port_guest_mem.rd_u64(cs_pp2)?
+        assert cs_tok2 != 0 && cs_tok2 != cs_tok
+        assert st.critsect_count() == 2
+
+        // Idempotent `.destroy()` clears all tables.
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.critsect_count() == 0
+        assert vcomp_single_begin(mut st, 0) == 0
+        assert vcomp_sections_next(mut st) == -1
+        st.destroy()
+        assert st.is_destroyed()
+    }
+}
+
+test "integer and float atomics and reductions handle unaligned buffers and edge cases" {
+    provide { port_guest_mem.GuestMemSys, OmpForkRunner.SingleThread } {
+        let (page, len) = alloc_test_page()?
+        defer { let _ = try port_guest_mem.vm_free(page, len) }
+        port_guest_mem.zero(page, len)?
+
+        let p1 = page + 1
+        let p2 = page + 5
+        let p4 = page + 17
+        let p8 = page + 33
+        let pf4 = page + 65
+        let pf8 = page + 81
+
+        // Null pointer guards do not trap.
+        vcomp_atomic_add_i4(0, 1)
+        vcomp_atomic_div_i4(0, 0)
+        vcomp_atomic_add_r8(0, 1.0)
+        vcomp_reduction_i4(0, 0, 1)
+
+        // i1 / ui1 (including `xor_i1`, `i8.MIN / -1`, div-by-zero, arithmetic vs logical shift).
+        port_guest_mem.wr_u8(p1, 0xA5u8)?
+        vcomp_atomic_xor_i1(p1, 0x0Fu8.to_i8())
+        assert port_guest_mem.rd_u8(p1)? == 0xAAu8
+        port_guest_mem.wr_u8(p1, std.i8.MIN.to_u8())?
+        vcomp_atomic_div_i1(p1, -1i8)
+        assert port_guest_mem.rd_u8(p1)? == std.i8.MIN.to_u8()
+        vcomp_atomic_div_i1(p1, 0i8)
+        assert port_guest_mem.rd_u8(p1)? == std.i8.MIN.to_u8()
+        port_guest_mem.wr_u8(p1, 200u8)?
+        vcomp_atomic_div_ui1(p1, 10u8)
+        assert port_guest_mem.rd_u8(p1)? == 20u8
+        port_guest_mem.wr_u8(p1, 0xF8u8)?
+        vcomp_atomic_shr_i1(p1, 1)
+        assert port_guest_mem.rd_u8(p1)? == 0xFCu8
+        port_guest_mem.wr_u8(p1, 0xF8u8)?
+        vcomp_atomic_shr_ui1(p1, 1)
+        assert port_guest_mem.rd_u8(p1)? == 0x7Cu8
+
+        // i2 / ui2.
+        port_guest_mem.wr_u16(p2, 12u16)?
+        vcomp_atomic_mul_i2(p2, 3i16)
+        vcomp_atomic_shl_i2(p2, 1)
+        assert port_guest_mem.rd_u16(p2)? == 72u16
+        vcomp_atomic_div_ui2(p2, 9u16)
+        assert port_guest_mem.rd_u16(p2)? == 8u16
+
+        // i4 / ui4 (`add_i4`, `i32.MIN / -1`, bitwise, wrapping).
+        port_guest_mem.wr_u32(p4, 100u32)?
+        vcomp_atomic_add_i4(p4, -35i32)
+        assert port_guest_mem.rd_u32(p4)? == 65u32
+        vcomp_atomic_or_i4(p4, 0x10i32)
+        vcomp_atomic_and_i4(p4, 0x50i32)
+        assert port_guest_mem.rd_u32(p4)? == 0x50u32
+        port_guest_mem.wr_u32(p4, std.i32.MIN.cast_unsigned())?
+        vcomp_atomic_div_i4(p4, -1i32)
+        assert port_guest_mem.rd_u32(p4)? == std.i32.MIN.cast_unsigned()
+        port_guest_mem.wr_u32(p4, 0xFFFF_FFF0u32)?
+        vcomp_atomic_shr_ui4(p4, 4)
+        assert port_guest_mem.rd_u32(p4)? == 0x0FFF_FFFFu32
+
+        // i8 / ui8 (`sub_i8`, wrapping).
+        port_guest_mem.wr_u64(p8, 10u64)?
+        vcomp_atomic_sub_i8(p8, 25i64)
+        assert port_guest_mem.rd_u64(p8)?.cast_signed() == -15i64
+        vcomp_atomic_mul_i8(p8, -2i64)
+        assert port_guest_mem.rd_u64(p8)? == 30u64
+        port_guest_mem.wr_u64(p8, std.i64.MIN.cast_unsigned())?
+        vcomp_atomic_div_i8(p8, -1i64)
+        assert port_guest_mem.rd_u64(p8)? == std.i64.MIN.cast_unsigned()
+
+        // r4 (`add_r4`, `div_r4`) and r8 (`mul_r8`, `sub_r8`) on `+1` unaligned buffers.
+        port_guest_mem.wr_f32(pf4, 1.5f32)?
+        vcomp_atomic_add_r4(pf4, 2.25f32)
+        assert port_guest_mem.rd_f32(pf4)? == 3.75f32
+        vcomp_atomic_div_r4(pf4, 1.5f32)
+        assert port_guest_mem.rd_f32(pf4)? == 2.5f32
+
+        port_guest_mem.wr_f64(pf8, 3.5)?
+        vcomp_atomic_mul_r8(pf8, 4.0)
+        vcomp_atomic_sub_r8(pf8, 1.5)
+        assert port_guest_mem.rd_f64(pf8)? == 12.5
+
+        // Reductions across add/sub/mul/and/or/xor/&&/|| and unknown opcode.
+        port_guest_mem.wr_u32(p4, 10u32)?
+        vcomp_reduction_i4(VCOMP_REDUCTION_ADD << 8u32, p4, 5i32)
+        vcomp_reduction_i4(VCOMP_REDUCTION_SUB << 8u32, p4, -3i32)
+        assert port_guest_mem.rd_u32(p4)? == 12u32
+        vcomp_reduction_u4(VCOMP_REDUCTION_MUL << 8u32, p4, 2u32)
+        assert port_guest_mem.rd_u32(p4)? == 24u32
+        vcomp_reduction_i4(VCOMP_REDUCTION_LOG_AND << 8u32, p4, 0i32)
+        assert port_guest_mem.rd_u32(p4)? == 0u32
+        vcomp_reduction_i4(VCOMP_REDUCTION_LOG_OR << 8u32, p4, 7i32)
+        assert port_guest_mem.rd_u32(p4)? == 1u32
+        vcomp_reduction_i4(0x9u32 << 8u32, p4, 99i32)
+        assert port_guest_mem.rd_u32(p4)? == 1u32
+
+        port_guest_mem.wr_f64(pf8, 2.0)?
+        vcomp_reduction_r8(VCOMP_REDUCTION_ADD << 8u32, pf8, 3.5)
+        vcomp_reduction_r8(VCOMP_REDUCTION_MUL << 8u32, pf8, 2.0)
+        assert port_guest_mem.rd_f64(pf8)? == 11.0
+        vcomp_reduction_r8(VCOMP_REDUCTION_LOG_AND << 8u32, pf8, 0.0)
+        assert port_guest_mem.rd_f64(pf8)? == 0.0
+    }
+}
+
+test "omp_get_wtime and omp_get_wtick are monotonic and handle wraparound" {
+    let st = VcompState.with_clock(1, std.u64.MAX - 99, 1_000_000)
+    assert omp_get_wtick(st) == 0.000001
+    let t0 = omp_get_wtime_at(st, std.u64.MAX - 99)
+    let t1 = omp_get_wtime_at(st, std.u64.MAX)
+    let t2 = omp_get_wtime_at(st, 900)
+    assert t0 == 0.0
+    assert t1 > t0
+    assert t2 == 0.001
+
+    let zero_freq = VcompState.with_clock(1, 0, 0)
+    assert omp_get_wtime_at(zero_freq, 50) == 0.0
+    assert omp_get_wtick(zero_freq) == 0.0
+
+    provide { port_guest_mem.GuestMemSys, OmpForkRunner.SingleThread } {
+        let live = VcompState.new()
+        assert omp_get_wtick(live) > 0.0
+        let a = omp_get_wtime(live)
+        let b = omp_get_wtime(live)
+        assert b >= a
+        assert a >= 0.0
+    }
+}
+
+test "registry registration, aliases, sorted catalog, and Win64 stack/XMM dispatch" {
+    // Export catalog is strictly sorted (hence all 113 names are unique).
+    for i in 1..VCOMP_EXPORT_COUNT {
+        assert VCOMP_EXPORT_NAMES[i - 1] < VCOMP_EXPORT_NAMES[i]
+    }
+    for i in 0..VCOMP_EXPORT_COUNT {
+        let name = VCOMP_EXPORT_NAMES[i]
+        let tok = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        assert export_index_by_name(name) == .Some(i)
+        assert export_id_by_name(name) == .Some(tok)
+        assert export_index_by_id(tok) == .Some(i)
+        assert export_name_by_id(tok) == .Some(name)
+    }
+    assert export_index_by_id(DISPATCH_BASE - DISPATCH_STRIDE).is_none()
+    assert export_index_by_id(DISPATCH_BASE + 1).is_none()
+    assert export_index_by_id(DISPATCH_END).is_none()
+    assert export_index_by_name("not_an_export").is_none()
+
+    // Register on `vcomp140.dll` + verify aliases resolve identically.
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    let fork_tok = export_id_by_name("_vcomp_fork") ?? 0
+    assert fork_tok != 0
+    let dlls: [str; 7] = [
+        "vcomp.dll"
+        "vcomp90.dll"
+        "vcomp100.dll"
+        "vcomp110.dll"
+        "vcomp120.dll"
+        "vcomp140.dll"
+        "vcomp140d.dll"
+    ]
+    for i in 0..7 {
+        let resolved = reg.resolve_name(dlls[i], "_vcomp_fork")?
+        assert resolved == .FnPtr(fork_tok)
+    }
+
+    // `register_exports_at` validates atomically before mutating, and succeeds on valid range.
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert_register_err(try register_exports_at(mut bad_reg, 0, 16), .NullBase)
+    assert_register_err(try register_exports_at(mut bad_reg, 0x1000, 0), .ZeroStride)
+    assert_register_err(try register_exports_at(mut bad_reg, std.u64.MAX - 16, 16), .AddressOverflow)
+    assert bad_reg.builtin_count() == 0
+    register_exports_at(mut bad_reg, 0x1000_0000, 32)?
+    assert bad_reg.resolve_name("vcomp110.dll", "C2VectParallel")? == .FnPtr(0x1000_0000)
+
+    provide { port_guest_mem.GuestMemSys, OmpForkRunner.SingleThread } {
+        let (page, len) = alloc_test_page()?
+        defer { let _ = try port_guest_mem.vm_free(page, len) }
+        port_guest_mem.zero(page, len)?
+
+        // Smoke-dispatch all 113 exports with zero args (all handled, none crash).
+        let smoke = VcompState.with_clock(2, 0, 1_000_000)
+        for i in 0..VCOMP_EXPORT_COUNT {
+            let res = dispatch_vcomp(mut smoke, VCOMP_EXPORT_NAMES[i], Win64Args.default())
+            assert res.is_some()
+        }
+        assert dispatch_vcomp(mut smoke, "nonexistent", Win64Args.default()).is_none()
+        assert dispatch_vcomp_id(mut smoke, DISPATCH_BASE + 1, Win64Args.default()).is_none()
+
+        // Odd-aligned RSP (`page + 0x101`) with 5th+ stack args at `[rsp + 0x20 + k*8]`.
+        let rsp = page + 0x101
+        let lo_va = page + 0x201
+        let hi_va = page + 0x211
+        let first: u64 = 0x1_0000_0003
+        let last: u64 = first + 24
+        port_guest_mem.wr_u64(rsp + 0x20, 4)? // 5th arg: chunksize = 4
+        let st = VcompState.with_clock(2, 0, 1_000_000)
+        assert dispatch_vcomp(
+            mut st,
+            "_vcomp_for_dynamic_init_i8",
+            Win64Args.from_host_call(0x62, first, last, 3, rsp),
+        ).is_some()
+        let next_res = dispatch_vcomp(
+            mut st,
+            "_vcomp_for_dynamic_next_i8",
+            Win64Args.from_host_call(lo_va, hi_va, 0, 0, rsp),
+        )
+        assert next_res == .Some(DispatchResult.from_i32(1))
+        assert port_guest_mem.rd_u64(lo_va)? == first && port_guest_mem.rd_u64(hi_va)? == first + 9
+
+        // 9-arg `_vcomp_for_static_init` via `[rsp + 0x20..0x48]`.
+        let pl = page + 0x301
+        let pb = page + 0x309
+        let pe = page + 0x311
+        let pn = page + 0x319
+        let plc = page + 0x321
+        port_guest_mem.wr_u64(rsp + 0x20, pl)?
+        port_guest_mem.wr_u64(rsp + 0x28, pb)?
+        port_guest_mem.wr_u64(rsp + 0x30, pe)?
+        port_guest_mem.wr_u64(rsp + 0x38, pn)?
+        port_guest_mem.wr_u64(rsp + 0x40, plc)?
+        assert dispatch_vcomp(
+            mut st,
+            "_vcomp_for_static_init",
+            Win64Args.from_host_call(1, 5, 2, 1, rsp),
+        ).is_some()
+        assert port_guest_mem.rd_u32(pl)? == 3
+        assert port_guest_mem.rd_u32(plc)? == 5
+
+        // Win64 XMM1 for `_vcomp_atomic_add_r4` / `_vcomp_atomic_mul_r8` and XMM2 for `_vcomp_reduction_r8`.
+        let f4_va = page + 0x401
+        let f8_va = page + 0x411
+        port_guest_mem.wr_f32(f4_va, 2.0f32)?
+        port_guest_mem.wr_f64(f8_va, 3.0)?
+        // Put decoy non-zero bits in `rdx` and `xmm0` to verify `xmm1` is read strictly.
+        let r4_args = Win64Args.from_regs(
+            [f4_va, 0xDEAD_BEEF, 0, 0],
+            [99.0f32.to_bits().to_u64(), 4.5f32.to_bits().to_u64(), 0, 0],
+            rsp,
+        )
+        assert dispatch_vcomp(mut st, "_vcomp_atomic_add_r4", r4_args).is_some()
+        assert port_guest_mem.rd_f32(f4_va)? == 6.5f32
+
+        let r8_args = Win64Args.from_regs(
+            [f8_va, 0xDEAD_BEEF, 0, 0],
+            [0, 5.0f64.to_bits(), 0, 0],
+            rsp,
+        )
+        assert dispatch_vcomp(mut st, "_vcomp_atomic_mul_r8", r8_args).is_some()
+        assert port_guest_mem.rd_f64(f8_va)? == 15.0
+
+        let red_args = Win64Args.from_regs(
+            [(VCOMP_REDUCTION_ADD << 8u32).to_u64(), f8_va, 0xBAD, 0],
+            [0, 0, 2.5f64.to_bits(), 0],
+            rsp,
+        )
+        assert dispatch_vcomp(mut st, "_vcomp_reduction_r8", red_args).is_some()
+        assert port_guest_mem.rd_f64(f8_va)? == 17.5
+
+        // `omp_get_wtick` writes IEEE-754 `f64` into `xmm0` (`returns_xmm0 = true`).
+        let tick_res = dispatch_vcomp(mut st, "omp_get_wtick", Win64Args.default())
+        assert tick_res == .Some(DispatchResult.from_f64(0.000001))
+
+        // `CallFrame` dispatch writes `xmm[0]` for `f64` and reads `stack_args[0]` for 5th arg.
+        let frame = port_guest_mem.CallFrame.zero()
+        assert dispatch_vcomp_frame(mut st, "omp_get_wtick", mut frame)
+        assert frame.xmm[0] == 0.000001f64.to_bits()
+        frame.gpr[0] = 0x62
+        frame.gpr[1] = first
+        frame.gpr[2] = last
+        frame.gpr[3] = 3
+        frame.stack_args[0] = 4
+        assert dispatch_vcomp_frame(mut st, "_vcomp_for_dynamic_init_i8", mut frame)
+        assert vcomp_for_dynamic_next_i8(mut st, lo_va, hi_va) == 1
+        assert port_guest_mem.rd_u64(lo_va)? == first && port_guest_mem.rd_u64(hi_va)? == first + 9
+        assert !dispatch_vcomp_frame(mut st, "missing", mut frame)
+
+        // Callee-entry convention reads 5th arg at `[rsp + 0x28]`; wrapping `rsp` yields 0 safely.
+        port_guest_mem.wr_u64(rsp + 0x28, 0x55AA)?
+        let ce = Win64Args.from_callee_entry([0, 0, 0, 0], [0, 0, 0, 0], rsp)
+        assert ce.arg(4) == 0x55AA
+        assert Win64Args.from_host_call(0, 0, 0, 0, std.u64.MAX).arg(4) == 0
+        assert Win64Args.from_host_call(0, 0, 0, 0, 0).arg(4) == 0
+
+        // `Context` dispatch reads `XMM1` and writes `RAX` / `XMM0`.
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.gpr[win32_abi_core.RCX] = f8_va
+        ctx.set_xmm(1, win32_abi_core.M128A.from_parts(0.5f64.to_bits(), 0))
+        assert dispatch_vcomp_context(mut st, "_vcomp_atomic_add_r8", mut ctx)
+        assert port_guest_mem.rd_f64(f8_va)? == 18.0
+        assert dispatch_vcomp_context(mut st, "omp_get_wtick", mut ctx)
+        assert ctx.xmm(0).low == 0.000001f64.to_bits()
+
+        // `_vcomp_fork` dispatch with 8 variadic args (`r9` + `[rsp + 0x20..0x58]`).
+        let log = std.sync.Shared.new_mutex(Vec.new())
+        defer { log.release_mutex() }
+        for k in 1..8 {
+            port_guest_mem.wr_u64(rsp + 0x20 + ((k - 1) * 8), 100 + k)?
+        }
+        let l_arg = log.share()
+        provide { OmpForkRunner.Recording(move l_arg) } {
+            let fork_args = Win64Args.from_host_call(1, 8, 0x7777, 100, rsp)
+            assert dispatch_vcomp_id(mut st, fork_tok, fork_args).is_some()
+
+            // Negative `nargs` forwards 0 args; `nargs > MAX_FORK_ARGS` clamps safely to `MAX_FORK_ARGS`.
+            assert dispatch_vcomp(mut st, "_vcomp_fork", Win64Args.from_host_call(1, 0xFFFF_FFFF, 0x7778, 9, rsp)).is_some()
+            assert dispatch_vcomp(mut st, "_vcomp_fork", Win64Args.from_host_call(1, 100, 0x7779, 9, 0)).is_some()
+
+            // `C2VectParallel` with 1 extra arg (`nargs = 3`): `(start, end, extra[0])`.
+            port_guest_mem.wr_u64(rsp + 0x20, 4)? // thread_count
+            port_guest_mem.wr_u64(rsp + 0x28, 0)? // dynamic_dist
+            port_guest_mem.wr_u64(rsp + 0x30, 0x8888)? // func
+            port_guest_mem.wr_u64(rsp + 0x38, 3)? // nargs (2 + 1 extra)
+            port_guest_mem.wr_u64(rsp + 0x40, 0xABCD)? // extra[0]
+            let c2_args = Win64Args.from_host_call(0, 16, 1, 0, rsp)
+            assert dispatch_vcomp(mut st, "C2VectParallel", c2_args).is_some()
+
+            // Empty `C2VectParallel` range and `step == 0` do not invoke callback.
+            assert dispatch_vcomp(mut st, "C2VectParallel", Win64Args.from_host_call(16, 16, 1, 0, rsp)).is_some()
+            assert dispatch_vcomp(mut st, "C2VectParallel", Win64Args.from_host_call(0, 16, 0, 1, rsp)).is_some()
+        }
+        let rec = log.with_mutex { mut v => v.clone() }
+        assert rec.len() == 4
+        assert rec[0].fn_va == 0x7777 && rec[0].args.len() == 8
+        for k in 0..8 {
+            assert rec[0].args[k] == 100 + k
+        }
+        assert rec[1].fn_va == 0x7778 && rec[1].args.len() == 0
+        assert rec[2].fn_va == 0x7779 && rec[2].args.len() == MAX_FORK_ARGS && rec[2].args[0] == 9
+        assert rec[3].fn_va == 0x8888 && rec[3].args.len() == 3
+        assert rec[3].args[0] == 0 && rec[3].args[1] == 16 && rec[3].args[2] == 0xABCD
+
+        // Re-entrant `dispatch_vcomp_shared` observes `omp_in_parallel() == 1` inside `_vcomp_fork`.
+        let shared = std.sync.Shared.new_mutex(VcompState.with_clock(2, 0, 1_000_000))
+        defer { shared.release_mutex() }
+        let rlog = std.sync.Shared.new_mutex(Vec.new())
+        defer { rlog.release_mutex() }
+        let s_ref = shared.share()
+        let rl_ref = rlog.share()
+        provide { OmpForkRunner.Reentrant(move s_ref, move rl_ref) } {
+            assert dispatch_vcomp_shared(
+                shared,
+                "_vcomp_fork",
+                Win64Args.from_host_call(1, 0, 0x9999, 0, rsp),
+            ).is_some()
+        }
+        let rrec = rlog.with_mutex { mut v => v.clone() }
+        assert rrec.len() == 1 && rrec[0].fn_va == 0x9999 && rrec[0].in_parallel == 1
+    }
+}

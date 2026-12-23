@@ -1,0 +1,892 @@
+/// Export registry registration and Win64 ABI dispatch for `vcomp140.dll`.
+///
+/// # Win64 calling convention (`RSP` and `XMM0..XMM3`)
+/// - Integer/pointer arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, `r9`.
+/// - Floating-point arguments `0..=3` arrive in the matching positional vector
+///   register's low 32/64 bits (`xmm0..xmm3`):
+///   - `_vcomp_atomic_{add,sub,mul,div}_r4(float *dest, float val)`:
+///     `dest` in `rcx`, `val` in low 32 bits of **`xmm1`**.
+///   - `_vcomp_atomic_{add,sub,mul,div}_r8(double *dest, double val)`:
+///     `dest` in `rcx`, `val` in low 64 bits of **`xmm1`**.
+///   - `_vcomp_reduction_r4(u32 flags, float *dest, float val)`:
+///     `flags` in `rcx`, `dest` in `rdx`, `val` in low 32 bits of **`xmm2`**.
+///   - `_vcomp_reduction_r8(u32 flags, double *dest, double val)`:
+///     `flags` in `rcx`, `dest` in `rdx`, `val` in low 64 bits of **`xmm2`**.
+///   - `omp_get_wtime() -> double` and `omp_get_wtick() -> double`:
+///     IEEE-754 bits returned in **`DispatchResult.xmm0`** (`returns_xmm0 = true`).
+/// - Stack arguments `4 + k` (`k >= 0`) are read unaligned (`align 1`) from
+///   `[rsp + 0x20 + k * 8]` under `x86_interp.InterpStop.HostCall` (`from_host_call`
+///   / `from_regs`), or `[rsp + 0x28 + k * 8]` when a pushed return address sits
+///   at `[rsp]` (`from_callee_entry`).
+///
+/// # DLL version aliases
+/// `register_exports` binds all 113 MSVC exports on `vcomp140.dll` and adds
+/// explicit aliases for `vcomp100.dll`, `vcomp110.dll`, and `vcomp120.dll`
+/// (absent from `blood/data/versioned_forwards.tsv`). `port_manifest.dll_map`
+/// also canonicalizes `vcomp.dll`, `vcomp90.dll`, and `vcomp140d.dll` to
+/// `vcomp140.dll`.
+namespace win32_vcomp
+
+/// Canonical DLL module name owning the MSVC OpenMP exports.
+pub const VCOMP_DLL: str = "vcomp140.dll"
+
+/// Legacy MSVC OpenMP DLL names explicitly aliased to `vcomp140.dll`.
+pub const VCOMP_ALIAS_DLLS: [str; 3] = [
+    "vcomp100.dll"
+    "vcomp110.dll"
+    "vcomp120.dll"
+]
+
+/// Exact number of MSVC `vcomp140.dll` exports implemented by this package.
+pub const VCOMP_EXPORT_COUNT: u64 = 113
+
+/// Default tagged `FnPtr` base used by `register_exports` (high non-user address
+/// tagged with ASCII `"VCM"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_5643_4D00_0000
+
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Exclusive upper bound of the default dispatch token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (VCOMP_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `RSP` to the 5th Win64 argument under `InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+/// Offset from `RSP` to the 5th Win64 argument on raw Win64 callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28
+
+/// Exact, case-sensitive MSVC `vcomp140.dll` export names in canonical ASCII
+/// sort order (matching `db/win32_apis.tsv`).
+pub const VCOMP_EXPORT_NAMES: [str; 113] = [
+    "C2VectParallel"
+    "_vcomp_atomic_add_i1"
+    "_vcomp_atomic_add_i2"
+    "_vcomp_atomic_add_i4"
+    "_vcomp_atomic_add_i8"
+    "_vcomp_atomic_add_r4"
+    "_vcomp_atomic_add_r8"
+    "_vcomp_atomic_and_i1"
+    "_vcomp_atomic_and_i2"
+    "_vcomp_atomic_and_i4"
+    "_vcomp_atomic_and_i8"
+    "_vcomp_atomic_div_i1"
+    "_vcomp_atomic_div_i2"
+    "_vcomp_atomic_div_i4"
+    "_vcomp_atomic_div_i8"
+    "_vcomp_atomic_div_r4"
+    "_vcomp_atomic_div_r8"
+    "_vcomp_atomic_div_ui1"
+    "_vcomp_atomic_div_ui2"
+    "_vcomp_atomic_div_ui4"
+    "_vcomp_atomic_div_ui8"
+    "_vcomp_atomic_mul_i1"
+    "_vcomp_atomic_mul_i2"
+    "_vcomp_atomic_mul_i4"
+    "_vcomp_atomic_mul_i8"
+    "_vcomp_atomic_mul_r4"
+    "_vcomp_atomic_mul_r8"
+    "_vcomp_atomic_or_i1"
+    "_vcomp_atomic_or_i2"
+    "_vcomp_atomic_or_i4"
+    "_vcomp_atomic_or_i8"
+    "_vcomp_atomic_shl_i1"
+    "_vcomp_atomic_shl_i2"
+    "_vcomp_atomic_shl_i4"
+    "_vcomp_atomic_shl_i8"
+    "_vcomp_atomic_shr_i1"
+    "_vcomp_atomic_shr_i2"
+    "_vcomp_atomic_shr_i4"
+    "_vcomp_atomic_shr_i8"
+    "_vcomp_atomic_shr_ui1"
+    "_vcomp_atomic_shr_ui2"
+    "_vcomp_atomic_shr_ui4"
+    "_vcomp_atomic_shr_ui8"
+    "_vcomp_atomic_sub_i1"
+    "_vcomp_atomic_sub_i2"
+    "_vcomp_atomic_sub_i4"
+    "_vcomp_atomic_sub_i8"
+    "_vcomp_atomic_sub_r4"
+    "_vcomp_atomic_sub_r8"
+    "_vcomp_atomic_xor_i1"
+    "_vcomp_atomic_xor_i2"
+    "_vcomp_atomic_xor_i4"
+    "_vcomp_atomic_xor_i8"
+    "_vcomp_barrier"
+    "_vcomp_copyprivate_broadcast"
+    "_vcomp_copyprivate_receive"
+    "_vcomp_enter_critsect"
+    "_vcomp_flush"
+    "_vcomp_for_dynamic_init"
+    "_vcomp_for_dynamic_init_i8"
+    "_vcomp_for_dynamic_next"
+    "_vcomp_for_dynamic_next_i8"
+    "_vcomp_for_static_end"
+    "_vcomp_for_static_init"
+    "_vcomp_for_static_init_i8"
+    "_vcomp_for_static_simple_init"
+    "_vcomp_for_static_simple_init_i8"
+    "_vcomp_fork"
+    "_vcomp_get_thread_num"
+    "_vcomp_leave_critsect"
+    "_vcomp_master_barrier"
+    "_vcomp_master_begin"
+    "_vcomp_master_end"
+    "_vcomp_ordered_begin"
+    "_vcomp_ordered_end"
+    "_vcomp_ordered_loop_end"
+    "_vcomp_reduction_i1"
+    "_vcomp_reduction_i2"
+    "_vcomp_reduction_i4"
+    "_vcomp_reduction_i8"
+    "_vcomp_reduction_r4"
+    "_vcomp_reduction_r8"
+    "_vcomp_reduction_u1"
+    "_vcomp_reduction_u2"
+    "_vcomp_reduction_u4"
+    "_vcomp_reduction_u8"
+    "_vcomp_sections_init"
+    "_vcomp_sections_next"
+    "_vcomp_set_num_threads"
+    "_vcomp_single_begin"
+    "_vcomp_single_end"
+    "omp_destroy_lock"
+    "omp_destroy_nest_lock"
+    "omp_get_dynamic"
+    "omp_get_max_threads"
+    "omp_get_nested"
+    "omp_get_num_procs"
+    "omp_get_num_threads"
+    "omp_get_thread_num"
+    "omp_get_wtick"
+    "omp_get_wtime"
+    "omp_in_parallel"
+    "omp_init_lock"
+    "omp_init_nest_lock"
+    "omp_set_dynamic"
+    "omp_set_lock"
+    "omp_set_nest_lock"
+    "omp_set_nested"
+    "omp_set_num_threads"
+    "omp_test_lock"
+    "omp_test_nest_lock"
+    "omp_unset_lock"
+    "omp_unset_nest_lock"
+]
+
+/// Errors returned by `register_exports_at` on an invalid target range.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Snapshot of Win64 integer (`rcx..r9`), vector low-64 (`xmm0..xmm3`), and
+/// stack argument source for a single inbound call.
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Low 64 bits of `XMM0..XMM3` (positional Win64 floating-point slots).
+    pub xmm0: u64 = 0
+    pub xmm1: u64 = 0
+    pub xmm2: u64 = 0
+    pub xmm3: u64 = 0
+    /// Guest VA of the 5th argument (`0` if unavailable or overflowed).
+    pub stack_args_va: u64 = 0
+    /// Optional inline stack-argument buffer used by `dispatch_vcomp_frame`.
+    pub use_inline_stack: bool = false
+    pub inline_stack: [u64; 8] = [0; 8]
+}
+
+priv fn stack_base(rsp: u64, offset: u64) -> u64 {
+    if rsp == 0 {
+        return 0
+    }
+    checked_add_u64(rsp, offset) ?? 0
+}
+
+/// Construct `Win64Args` from `InterpStop.HostCall` integer registers and `rsp`
+/// (`5th arg = [rsp + 0x20]`). Sets `xmm0..xmm3` to `0`.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        xmm0: 0
+        xmm1: 0
+        xmm2: 0
+        xmm3: 0
+        stack_args_va: stack_base(rsp, WIN64_HOST_CALL_STACK_OFFSET)
+        use_inline_stack: false
+        inline_stack: [0; 8]
+    }
+}
+
+/// Construct `Win64Args` from `InterpStop.HostCall` integer and `XMM0..XMM3`
+/// low-64-bit registers plus `rsp` (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_regs(gpr: [u64; 4], xmm: [u64; 4], rsp: u64) -> Win64Args {
+    Win64Args {
+        rcx: gpr[0]
+        rdx: gpr[1]
+        r8: gpr[2]
+        r9: gpr[3]
+        xmm0: xmm[0]
+        xmm1: xmm[1]
+        xmm2: xmm[2]
+        xmm3: xmm[3]
+        stack_args_va: stack_base(rsp, WIN64_HOST_CALL_STACK_OFFSET)
+        use_inline_stack: false
+        inline_stack: [0; 8]
+    }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame where the return
+/// address is still pushed at `[rsp]` (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(gpr: [u64; 4], xmm: [u64; 4], rsp: u64) -> Win64Args {
+    Win64Args {
+        rcx: gpr[0]
+        rdx: gpr[1]
+        r8: gpr[2]
+        r9: gpr[3]
+        xmm0: xmm[0]
+        xmm1: xmm[1]
+        xmm2: xmm[2]
+        xmm3: xmm[3]
+        stack_args_va: stack_base(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET)
+        use_inline_stack: false
+        inline_stack: [0; 8]
+    }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` using the `HostCall`
+/// convention (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_regs(
+        [
+            ctx.gpr[win32_abi_core.RCX]
+            ctx.gpr[win32_abi_core.RDX]
+            ctx.gpr[win32_abi_core.R8]
+            ctx.gpr[win32_abi_core.R9]
+        ],
+        [
+            ctx.xmm(0).low
+            ctx.xmm(1).low
+            ctx.xmm(2).low
+            ctx.xmm(3).low
+        ],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Construct `Win64Args` from a `port_guest_mem.CallFrame` (`xmm` holds
+/// `q0..q3` as four `(lo, hi)` `u64` pairs; `stack_args` supplies args `4..12`).
+pub fn Win64Args.from_call_frame(frame: port_guest_mem.CallFrame) -> Win64Args {
+    Win64Args {
+        rcx: frame.gpr[0]
+        rdx: frame.gpr[1]
+        r8: frame.gpr[2]
+        r9: frame.gpr[3]
+        xmm0: frame.xmm[0]
+        xmm1: frame.xmm[2]
+        xmm2: frame.xmm[4]
+        xmm3: frame.xmm[6]
+        stack_args_va: 0
+        use_inline_stack: true
+        inline_stack: frame.stack_args
+    }
+}
+
+/// Read the raw 64-bit Win64 integer/pointer argument at 0-based `index`.
+/// Returns `0` when a stack slot lies at a null or wrapping guest address (or
+/// past the 8-slot inline buffer of `from_call_frame`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            let slot = index - 4
+            if a.use_inline_stack {
+                return if slot < 8 { a.inline_stack[slot] } else { 0 }
+            }
+            if a.stack_args_va == 0 {
+                return 0
+            }
+            let .Some(off) = checked_mul_u64(slot, 8) else {
+                return 0
+            }
+            let .Some(va) = checked_add_u64(a.stack_args_va, off) else {
+                return 0
+            }
+            guest_rd_u64(va) ?? 0
+        }
+    }
+}
+
+/// Read positional `f32` argument from the low 32 bits of `XMM0..XMM3`.
+pub fn Win64Args.f32_reg(a: Win64Args, index: u64) -> f32 {
+    let raw = match index {
+        0 => a.xmm0
+        1 => a.xmm1
+        2 => a.xmm2
+        3 => a.xmm3
+        _ => 0
+    }
+    std.f32.from_bits((raw & 0xFFFF_FFFF).to_u32())
+}
+
+/// Read positional `f64` argument from the low 64 bits of `XMM0..XMM3`.
+pub fn Win64Args.f64_reg(a: Win64Args, index: u64) -> f64 {
+    let raw = match index {
+        0 => a.xmm0
+        1 => a.xmm1
+        2 => a.xmm2
+        3 => a.xmm3
+        _ => 0
+    }
+    std.f64.from_bits(raw)
+}
+
+priv fn arg_u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFF).to_u8()
+}
+
+priv fn arg_i8(a: Win64Args, index: u64) -> i8 needs { port_guest_mem.GuestMemSys } {
+    arg_u8(a, index).to_i8()
+}
+
+priv fn arg_u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF).to_u16()
+}
+
+priv fn arg_i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    arg_u16(a, index).to_i16()
+}
+
+priv fn arg_u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFF).to_u32()
+}
+
+priv fn arg_i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    arg_u32(a, index).cast_signed()
+}
+
+priv fn arg_i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+/// Return value produced by dispatching one `vcomp140.dll` export.
+/// When `returns_xmm0` is `true` (`omp_get_wtime`, `omp_get_wtick`), the
+/// IEEE-754 `f64` bit pattern resides in `xmm0` and `rax` is `0`.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0
+    pub xmm0: u64 = 0
+    pub returns_xmm0: bool = false
+}
+
+/// Construct an integer/pointer `DispatchResult`.
+pub fn DispatchResult.from_u64(rax: u64) -> DispatchResult {
+    DispatchResult { rax, xmm0: 0, returns_xmm0: false }
+}
+
+/// Construct a zero-extended 32-bit `int` `DispatchResult`.
+pub fn DispatchResult.from_i32(val: i32) -> DispatchResult {
+    DispatchResult { rax: val.cast_unsigned().to_u64(), xmm0: 0, returns_xmm0: false }
+}
+
+/// Construct an `XMM0` `f64` `DispatchResult`.
+pub fn DispatchResult.from_f64(val: f64) -> DispatchResult {
+    DispatchResult { rax: 0, xmm0: val.to_bits(), returns_xmm0: true }
+}
+
+// ---------------------------------------------------------------------------
+// Export lookup & `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+/// Look up the zero-based index (`0..VCOMP_EXPORT_COUNT`) of an exact export name.
+pub fn export_index_by_name(name: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = VCOMP_EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2)
+        let cur = VCOMP_EXPORT_NAMES[mid]
+        if cur == name {
+            return .Some(mid)
+        }
+        if cur < name {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic `FnPtr` token assigned to `name`, if exported.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    let .Some(idx) = export_index_by_name(name) else {
+        return .None
+    }
+    .Some(DISPATCH_BASE + (idx * DISPATCH_STRIDE))
+}
+
+/// Decode a default synthetic `FnPtr` token back to its zero-based export index.
+pub fn export_index_by_id(id: u64) -> Option<u64> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    let offset = id - DISPATCH_BASE
+    if (offset % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    .Some(offset / DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to its exact export name.
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    let .Some(idx) = export_index_by_id(id) else {
+        return .None
+    }
+    .Some(VCOMP_EXPORT_NAMES[idx])
+}
+
+/// Register all 113 MSVC OpenMP exports on `vcomp140.dll` in `reg` using their
+/// default 16-byte-aligned synthetic `FnPtr` tokens, plus explicit aliases for
+/// `vcomp100.dll`, `vcomp110.dll`, and `vcomp120.dll`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0..VCOMP_EXPORT_COUNT {
+        let name = VCOMP_EXPORT_NAMES[i]
+        let target = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        reg.register_export(VCOMP_DLL, .Name(name.clone()), .FnPtr(target))
+    }
+    for j in 0..3 {
+        reg.register_alias(VCOMP_ALIAS_DLLS[j], VCOMP_DLL)
+    }
+}
+
+/// Register all 113 MSVC OpenMP exports on `vcomp140.dll` at `base + i * stride`
+/// (in `VCOMP_EXPORT_NAMES` order), validating the full address range before
+/// mutating `reg`. Also registers `vcomp{100,110,120}.dll` aliases.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    let .Some(span) = checked_mul_u64(VCOMP_EXPORT_COUNT - 1, stride) else {
+        fail .AddressOverflow
+    }
+    let .Some(_) = checked_add_u64(base, span) else {
+        fail .AddressOverflow
+    }
+    for i in 0..VCOMP_EXPORT_COUNT {
+        let name = VCOMP_EXPORT_NAMES[i]
+        let target = base + (i * stride)
+        reg.register_export(VCOMP_DLL, .Name(name.clone()), .FnPtr(target))
+    }
+    for j in 0..3 {
+        reg.register_alias(VCOMP_ALIAS_DLLS[j], VCOMP_DLL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Variadic argument extraction & category dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn read_varargs(args: Win64Args, first_idx: u64, raw_count: i32, cap: u64) -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let out: Vec<u64> = Vec.new()
+    if raw_count <= 0 {
+        return out
+    }
+    let want = raw_count.cast_unsigned().to_u64()
+    let count = if want > cap { cap } else { want }
+    for i in 0..count {
+        out.push(args.arg(first_idx + i))
+    }
+    out
+}
+
+priv fn dispatch_atomic(name: str, args: Win64Args) -> Option<DispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let ok: Option<DispatchResult> = .Some(DispatchResult.from_u64(0))
+    let d = args.rcx
+    match name {
+        "_vcomp_atomic_add_i1" => { vcomp_atomic_add_i1(d, arg_i8(args, 1)); ok }
+        "_vcomp_atomic_sub_i1" => { vcomp_atomic_sub_i1(d, arg_i8(args, 1)); ok }
+        "_vcomp_atomic_mul_i1" => { vcomp_atomic_mul_i1(d, arg_i8(args, 1)); ok }
+        "_vcomp_atomic_div_i1" => { vcomp_atomic_div_i1(d, arg_i8(args, 1)); ok }
+        "_vcomp_atomic_div_ui1" => { vcomp_atomic_div_ui1(d, arg_u8(args, 1)); ok }
+        "_vcomp_atomic_and_i1" => { vcomp_atomic_and_i1(d, arg_i8(args, 1)); ok }
+        "_vcomp_atomic_or_i1" => { vcomp_atomic_or_i1(d, arg_i8(args, 1)); ok }
+        "_vcomp_atomic_xor_i1" => { vcomp_atomic_xor_i1(d, arg_i8(args, 1)); ok }
+        "_vcomp_atomic_shl_i1" => { vcomp_atomic_shl_i1(d, arg_u32(args, 1)); ok }
+        "_vcomp_atomic_shr_i1" => { vcomp_atomic_shr_i1(d, arg_u32(args, 1)); ok }
+        "_vcomp_atomic_shr_ui1" => { vcomp_atomic_shr_ui1(d, arg_u32(args, 1)); ok }
+
+        "_vcomp_atomic_add_i2" => { vcomp_atomic_add_i2(d, arg_i16(args, 1)); ok }
+        "_vcomp_atomic_sub_i2" => { vcomp_atomic_sub_i2(d, arg_i16(args, 1)); ok }
+        "_vcomp_atomic_mul_i2" => { vcomp_atomic_mul_i2(d, arg_i16(args, 1)); ok }
+        "_vcomp_atomic_div_i2" => { vcomp_atomic_div_i2(d, arg_i16(args, 1)); ok }
+        "_vcomp_atomic_div_ui2" => { vcomp_atomic_div_ui2(d, arg_u16(args, 1)); ok }
+        "_vcomp_atomic_and_i2" => { vcomp_atomic_and_i2(d, arg_i16(args, 1)); ok }
+        "_vcomp_atomic_or_i2" => { vcomp_atomic_or_i2(d, arg_i16(args, 1)); ok }
+        "_vcomp_atomic_xor_i2" => { vcomp_atomic_xor_i2(d, arg_i16(args, 1)); ok }
+        "_vcomp_atomic_shl_i2" => { vcomp_atomic_shl_i2(d, arg_u32(args, 1)); ok }
+        "_vcomp_atomic_shr_i2" => { vcomp_atomic_shr_i2(d, arg_u32(args, 1)); ok }
+        "_vcomp_atomic_shr_ui2" => { vcomp_atomic_shr_ui2(d, arg_u32(args, 1)); ok }
+
+        "_vcomp_atomic_add_i4" => { vcomp_atomic_add_i4(d, arg_i32(args, 1)); ok }
+        "_vcomp_atomic_sub_i4" => { vcomp_atomic_sub_i4(d, arg_i32(args, 1)); ok }
+        "_vcomp_atomic_mul_i4" => { vcomp_atomic_mul_i4(d, arg_i32(args, 1)); ok }
+        "_vcomp_atomic_div_i4" => { vcomp_atomic_div_i4(d, arg_i32(args, 1)); ok }
+        "_vcomp_atomic_div_ui4" => { vcomp_atomic_div_ui4(d, arg_u32(args, 1)); ok }
+        "_vcomp_atomic_and_i4" => { vcomp_atomic_and_i4(d, arg_i32(args, 1)); ok }
+        "_vcomp_atomic_or_i4" => { vcomp_atomic_or_i4(d, arg_i32(args, 1)); ok }
+        "_vcomp_atomic_xor_i4" => { vcomp_atomic_xor_i4(d, arg_i32(args, 1)); ok }
+        "_vcomp_atomic_shl_i4" => { vcomp_atomic_shl_i4(d, arg_u32(args, 1)); ok }
+        "_vcomp_atomic_shr_i4" => { vcomp_atomic_shr_i4(d, arg_u32(args, 1)); ok }
+        "_vcomp_atomic_shr_ui4" => { vcomp_atomic_shr_ui4(d, arg_u32(args, 1)); ok }
+
+        "_vcomp_atomic_add_i8" => { vcomp_atomic_add_i8(d, arg_i64(args, 1)); ok }
+        "_vcomp_atomic_sub_i8" => { vcomp_atomic_sub_i8(d, arg_i64(args, 1)); ok }
+        "_vcomp_atomic_mul_i8" => { vcomp_atomic_mul_i8(d, arg_i64(args, 1)); ok }
+        "_vcomp_atomic_div_i8" => { vcomp_atomic_div_i8(d, arg_i64(args, 1)); ok }
+        "_vcomp_atomic_div_ui8" => { vcomp_atomic_div_ui8(d, args.rdx); ok }
+        "_vcomp_atomic_and_i8" => { vcomp_atomic_and_i8(d, arg_i64(args, 1)); ok }
+        "_vcomp_atomic_or_i8" => { vcomp_atomic_or_i8(d, arg_i64(args, 1)); ok }
+        "_vcomp_atomic_xor_i8" => { vcomp_atomic_xor_i8(d, arg_i64(args, 1)); ok }
+        "_vcomp_atomic_shl_i8" => { vcomp_atomic_shl_i8(d, arg_u32(args, 1)); ok }
+        "_vcomp_atomic_shr_i8" => { vcomp_atomic_shr_i8(d, arg_u32(args, 1)); ok }
+        "_vcomp_atomic_shr_ui8" => { vcomp_atomic_shr_ui8(d, arg_u32(args, 1)); ok }
+
+        // Per Win64 ABI, parameter 1 (`float`/`double`) arrives in `XMM1`.
+        "_vcomp_atomic_add_r4" => { vcomp_atomic_add_r4(d, args.f32_reg(1)); ok }
+        "_vcomp_atomic_sub_r4" => { vcomp_atomic_sub_r4(d, args.f32_reg(1)); ok }
+        "_vcomp_atomic_mul_r4" => { vcomp_atomic_mul_r4(d, args.f32_reg(1)); ok }
+        "_vcomp_atomic_div_r4" => { vcomp_atomic_div_r4(d, args.f32_reg(1)); ok }
+        "_vcomp_atomic_add_r8" => { vcomp_atomic_add_r8(d, args.f64_reg(1)); ok }
+        "_vcomp_atomic_sub_r8" => { vcomp_atomic_sub_r8(d, args.f64_reg(1)); ok }
+        "_vcomp_atomic_mul_r8" => { vcomp_atomic_mul_r8(d, args.f64_reg(1)); ok }
+        "_vcomp_atomic_div_r8" => { vcomp_atomic_div_r8(d, args.f64_reg(1)); ok }
+        _ => .None
+    }
+}
+
+priv fn dispatch_reduction(name: str, args: Win64Args) -> Option<DispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let ok: Option<DispatchResult> = .Some(DispatchResult.from_u64(0))
+    let flags = arg_u32(args, 0)
+    let d = args.rdx
+    match name {
+        "_vcomp_reduction_i1" => { vcomp_reduction_i1(flags, d, arg_i8(args, 2)); ok }
+        "_vcomp_reduction_i2" => { vcomp_reduction_i2(flags, d, arg_i16(args, 2)); ok }
+        "_vcomp_reduction_i4" => { vcomp_reduction_i4(flags, d, arg_i32(args, 2)); ok }
+        "_vcomp_reduction_i8" => { vcomp_reduction_i8(flags, d, arg_i64(args, 2)); ok }
+        "_vcomp_reduction_u1" => { vcomp_reduction_u1(flags, d, arg_u8(args, 2)); ok }
+        "_vcomp_reduction_u2" => { vcomp_reduction_u2(flags, d, arg_u16(args, 2)); ok }
+        "_vcomp_reduction_u4" => { vcomp_reduction_u4(flags, d, arg_u32(args, 2)); ok }
+        "_vcomp_reduction_u8" => { vcomp_reduction_u8(flags, d, args.r8); ok }
+        // Per Win64 ABI, parameter 2 (`float`/`double`) arrives in `XMM2`.
+        "_vcomp_reduction_r4" => { vcomp_reduction_r4(flags, d, args.f32_reg(2)); ok }
+        "_vcomp_reduction_r8" => { vcomp_reduction_r8(flags, d, args.f64_reg(2)); ok }
+        _ => .None
+    }
+}
+
+priv fn dispatch_omp(
+    mut state: VcompState,
+    name: str,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    let ok: Option<DispatchResult> = .Some(DispatchResult.from_u64(0))
+    match name {
+        "omp_set_num_threads" => { omp_set_num_threads(mut state, arg_i32(args, 0)); ok }
+        "omp_get_num_threads" => .Some(DispatchResult.from_i32(omp_get_num_threads(state)))
+        "omp_get_max_threads" => .Some(DispatchResult.from_i32(omp_get_max_threads(state)))
+        "omp_get_thread_num" => .Some(DispatchResult.from_i32(omp_get_thread_num(state)))
+        "omp_get_num_procs" => .Some(DispatchResult.from_i32(omp_get_num_procs(state)))
+        "omp_in_parallel" => .Some(DispatchResult.from_i32(omp_in_parallel(state)))
+        "omp_set_dynamic" => { omp_set_dynamic(mut state, arg_i32(args, 0)); ok }
+        "omp_get_dynamic" => .Some(DispatchResult.from_i32(omp_get_dynamic(state)))
+        "omp_set_nested" => { omp_set_nested(mut state, arg_i32(args, 0)); ok }
+        "omp_get_nested" => .Some(DispatchResult.from_i32(omp_get_nested(state)))
+        "omp_get_wtime" => .Some(DispatchResult.from_f64(omp_get_wtime(state)))
+        "omp_get_wtick" => .Some(DispatchResult.from_f64(omp_get_wtick(state)))
+        "omp_init_lock" => { omp_init_lock(mut state, args.rcx); ok }
+        "omp_destroy_lock" => { omp_destroy_lock(mut state, args.rcx); ok }
+        "omp_set_lock" => { omp_set_lock(mut state, args.rcx); ok }
+        "omp_unset_lock" => { omp_unset_lock(mut state, args.rcx); ok }
+        "omp_test_lock" => .Some(DispatchResult.from_i32(omp_test_lock(mut state, args.rcx)))
+        "omp_init_nest_lock" => { omp_init_nest_lock(mut state, args.rcx); ok }
+        "omp_destroy_nest_lock" => { omp_destroy_nest_lock(mut state, args.rcx); ok }
+        "omp_set_nest_lock" => { omp_set_nest_lock(mut state, args.rcx); ok }
+        "omp_unset_nest_lock" => { omp_unset_nest_lock(mut state, args.rcx); ok }
+        "omp_test_nest_lock" => .Some(DispatchResult.from_i32(omp_test_nest_lock(mut state, args.rcx)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_runtime(
+    mut state: VcompState,
+    name: str,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    let ok: Option<DispatchResult> = .Some(DispatchResult.from_u64(0))
+    match name {
+        "_vcomp_get_thread_num" => .Some(DispatchResult.from_i32(vcomp_get_thread_num(state)))
+        "_vcomp_set_num_threads" => { vcomp_set_num_threads(mut state, arg_i32(args, 0)); ok }
+        "_vcomp_barrier" => { vcomp_barrier(); ok }
+        "_vcomp_flush" => { vcomp_flush(); ok }
+        "_vcomp_master_barrier" => { vcomp_master_barrier(); ok }
+        "_vcomp_enter_critsect" => { vcomp_enter_critsect(mut state, args.rcx); ok }
+        "_vcomp_leave_critsect" => { vcomp_leave_critsect(mut state, args.rcx); ok }
+        "_vcomp_ordered_begin" => { vcomp_ordered_begin(mut state); ok }
+        "_vcomp_ordered_end" => { vcomp_ordered_end(mut state); ok }
+        "_vcomp_ordered_loop_end" => { vcomp_ordered_loop_end(mut state); ok }
+        "_vcomp_single_begin" => .Some(DispatchResult.from_i32(vcomp_single_begin(mut state, arg_i32(args, 0))))
+        "_vcomp_single_end" => { vcomp_single_end(); ok }
+        "_vcomp_master_begin" => .Some(DispatchResult.from_i32(vcomp_master_begin(state)))
+        "_vcomp_master_end" => { vcomp_master_end(); ok }
+        "_vcomp_sections_init" => { vcomp_sections_init(mut state, arg_i32(args, 0)); ok }
+        "_vcomp_sections_next" => .Some(DispatchResult.from_i32(vcomp_sections_next(mut state)))
+        "_vcomp_copyprivate_broadcast" => { vcomp_copyprivate_broadcast(mut state, args.rcx); ok }
+        "_vcomp_copyprivate_receive" => .Some(DispatchResult.from_u64(vcomp_copyprivate_receive(state)))
+        "_vcomp_for_static_simple_init" => {
+            vcomp_for_static_simple_init(
+                state,
+                arg_u32(args, 0),
+                arg_u32(args, 1),
+                arg_i32(args, 2),
+                arg_i32(args, 3),
+                args.arg(4),
+                args.arg(5),
+            )
+            ok
+        }
+        "_vcomp_for_static_simple_init_i8" => {
+            vcomp_for_static_simple_init_i8(
+                state,
+                args.rcx,
+                args.rdx,
+                arg_i64(args, 2),
+                arg_i32(args, 3),
+                args.arg(4),
+                args.arg(5),
+            )
+            ok
+        }
+        "_vcomp_for_static_init" => {
+            vcomp_for_static_init(
+                state,
+                arg_i32(args, 0),
+                arg_i32(args, 1),
+                arg_i32(args, 2),
+                arg_i32(args, 3),
+                args.arg(4),
+                args.arg(5),
+                args.arg(6),
+                args.arg(7),
+                args.arg(8),
+            )
+            ok
+        }
+        "_vcomp_for_static_init_i8" => {
+            vcomp_for_static_init_i8(
+                state,
+                arg_i64(args, 0),
+                arg_i64(args, 1),
+                arg_i64(args, 2),
+                arg_i64(args, 3),
+                args.arg(4),
+                args.arg(5),
+                args.arg(6),
+                args.arg(7),
+                args.arg(8),
+            )
+            ok
+        }
+        "_vcomp_for_static_end" => { vcomp_for_static_end(); ok }
+        "_vcomp_for_dynamic_init" => {
+            vcomp_for_dynamic_init(
+                mut state,
+                arg_u32(args, 0),
+                arg_u32(args, 1),
+                arg_u32(args, 2),
+                arg_i32(args, 3),
+                arg_u32(args, 4),
+            )
+            ok
+        }
+        "_vcomp_for_dynamic_init_i8" => {
+            vcomp_for_dynamic_init_i8(
+                mut state,
+                arg_u32(args, 0),
+                args.rdx,
+                args.r8,
+                arg_i64(args, 3),
+                args.arg(4),
+            )
+            ok
+        }
+        "_vcomp_for_dynamic_next" => {
+            .Some(DispatchResult.from_i32(vcomp_for_dynamic_next(mut state, args.rcx, args.rdx)))
+        }
+        "_vcomp_for_dynamic_next_i8" => {
+            .Some(DispatchResult.from_i32(vcomp_for_dynamic_next_i8(mut state, args.rcx, args.rdx)))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_non_fork(
+    mut state: VcompState,
+    name: str,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    if dispatch_omp(mut state, name, args) is .Some(res) {
+        return .Some(res)
+    }
+    if dispatch_runtime(mut state, name, args) is .Some(res) {
+        return .Some(res)
+    }
+    if dispatch_atomic(name, args) is .Some(res) {
+        return .Some(res)
+    }
+    dispatch_reduction(name, args)
+}
+
+/// Dispatch a `vcomp140.dll` export by exact symbol name. Returns `.None` when
+/// `name` is not one of the 113 implemented exports.
+pub fn dispatch_vcomp(
+    mut state: VcompState,
+    name: str,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, OmpForkRunner } {
+    if name == "_vcomp_fork" {
+        let ifval = arg_i32(args, 0)
+        let nargs = arg_i32(args, 1)
+        let fn_va = args.r8
+        let fwd = read_varargs(args, 3, nargs, MAX_FORK_ARGS)
+        vcomp_fork(mut state, ifval, fn_va, fwd)
+        return .Some(DispatchResult.from_u64(0))
+    }
+    if name == "C2VectParallel" {
+        let start = arg_i32(args, 0)
+        let end = arg_i32(args, 1)
+        let step = arg_i32(args, 2)
+        let end_inc = arg_i32(args, 3)
+        let tc = arg_i32(args, 4)
+        let dyn_dist = arg_i32(args, 5)
+        let fn_va = args.arg(6)
+        let nargs = arg_i32(args, 7)
+        let extra_cnt = if nargs > 2 { nargs - 2 } else { 0 }
+        let extra = read_varargs(args, 8, extra_cnt, MAX_FORK_ARGS - 2)
+        if !state.destroyed {
+            vcomp_c2_vect_parallel(start, end, step, end_inc, tc, dyn_dist, fn_va, extra)
+        }
+        return .Some(DispatchResult.from_u64(0))
+    }
+    dispatch_non_fork(mut state, name, args)
+}
+
+/// Re-entrant dispatcher backed by `Shared<Mutex<VcompState>>`. Drops the mutex
+/// while `OmpForkRunner.call_outlined` executes `_vcomp_fork` or `C2VectParallel`.
+pub fn dispatch_vcomp_shared(
+    shared: view std.sync.Shared<std.sync.Mutex<VcompState>>,
+    name: str,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, OmpForkRunner } {
+    if name == "_vcomp_fork" {
+        let ifval = arg_i32(args, 0)
+        let nargs = arg_i32(args, 1)
+        let fn_va = args.r8
+        let fwd = read_varargs(args, 3, nargs, MAX_FORK_ARGS)
+        vcomp_fork_shared(shared, ifval, fn_va, fwd)
+        return .Some(DispatchResult.from_u64(0))
+    }
+    if name == "C2VectParallel" {
+        let start = arg_i32(args, 0)
+        let end = arg_i32(args, 1)
+        let step = arg_i32(args, 2)
+        let end_inc = arg_i32(args, 3)
+        let tc = arg_i32(args, 4)
+        let dyn_dist = arg_i32(args, 5)
+        let fn_va = args.arg(6)
+        let nargs = arg_i32(args, 7)
+        let extra_cnt = if nargs > 2 { nargs - 2 } else { 0 }
+        let extra = read_varargs(args, 8, extra_cnt, MAX_FORK_ARGS - 2)
+        let destroyed = shared.with_mutex { mut st => st.destroyed }
+        if !destroyed {
+            vcomp_c2_vect_parallel(start, end, step, end_inc, tc, dyn_dist, fn_va, extra)
+        }
+        return .Some(DispatchResult.from_u64(0))
+    }
+    shared.with_mutex { mut st => dispatch_non_fork(mut st, name, args) }
+}
+
+/// Dispatch a `vcomp140.dll` export by its default `register_exports` `FnPtr` token.
+pub fn dispatch_vcomp_id(
+    mut state: VcompState,
+    id: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, OmpForkRunner } {
+    let .Some(name) = export_name_by_id(id) else {
+        return .None
+    }
+    dispatch_vcomp(mut state, name, args)
+}
+
+/// Dispatch a `vcomp140.dll` export against a `port_guest_mem.CallFrame`, writing
+/// the result into `frame.gpr[0]` (or `frame.xmm[0..2]` for `f64` returns).
+/// Returns `false` without modifying `frame` if `name` is unknown.
+pub fn dispatch_vcomp_frame(
+    mut state: VcompState,
+    name: str,
+    mut frame: port_guest_mem.CallFrame,
+) -> bool needs { port_guest_mem.GuestMemSys, OmpForkRunner } {
+    let .Some(res) = dispatch_vcomp(mut state, name, Win64Args.from_call_frame(frame)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        frame.xmm[0] = res.xmm0
+        frame.xmm[1] = 0
+    } else {
+        frame.gpr[0] = res.rax
+    }
+    true
+}
+
+/// Dispatch a `vcomp140.dll` export against a `win32_abi_core.Context` using the
+/// `HostCall` stack convention (`5th arg = [rsp + 0x20]`). Writes `RAX` or
+/// `XMM0` on match; returns `false` without modifying `ctx` if `name` is unknown.
+pub fn dispatch_vcomp_context(
+    mut state: VcompState,
+    name: str,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, OmpForkRunner } {
+    let .Some(res) = dispatch_vcomp(mut state, name, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0, win32_abi_core.M128A.from_parts(res.xmm0, 0))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
+}

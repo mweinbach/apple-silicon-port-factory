@@ -1,0 +1,1598 @@
+/// Clean-room MIT/Apache-2.0 implementation of the MSVC `vcomp140.dll` OpenMP
+/// 2.0/2.5 runtime routines.
+///
+/// Covers:
+/// - `omp_*` environment/ICV queries, monotonic wall-clock timers, simple locks,
+///   and nestable locks.
+/// - `_vcomp_fork`, `_vcomp_set_num_threads`, and `C2VectParallel` (deterministic
+///   single-thread execution with exact nested team-frame tracking and synchronous
+///   invocation of the guest outlined function via `OmpForkRunner`).
+/// - Static simple, static chunked, dynamic, and guided loop schedulers (32-bit
+///   and 64-bit) using `IterCount` so the full `2^64` iteration space never
+///   overflows and `step <= 0` is safely guarded.
+/// - Barriers, flushes, critical sections, ordered loops, master/single/sections,
+///   and copyprivate handoff.
+/// - Integer (`i1/i2/i4/i8`, `ui1/ui2/ui4/ui8`) and IEEE-754 float (`r4/r8`)
+///   atomics and reductions using `port_guest_mem` unaligned-safe atomics/CAS
+///   (C11 atomics when naturally aligned; striped mutex + `memcpy` when unaligned).
+namespace win32_vcomp
+
+priv const ORD_ACQUIRE: u32 = 1
+priv const ORD_ACQ_REL: u32 = 3
+priv const ORD_SEQ_CST: u32 = 4
+
+priv const RMW_ADD: u32 = 1
+priv const RMW_SUB: u32 = 2
+priv const RMW_AND: u32 = 3
+priv const RMW_OR: u32 = 4
+priv const RMW_XOR: u32 = 5
+
+@derive(Copy)
+priv enum CasOp {
+    Mul
+    DivS
+    DivU
+    Shl
+    ShrS
+    ShrU
+    LogAnd
+    LogOr
+}
+
+@derive(Copy)
+priv enum FloatOp {
+    Add
+    Sub
+    Mul
+    Div
+    LogAnd
+    LogOr
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory access helpers
+// ---------------------------------------------------------------------------
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(addr, 4) {
+        return .None
+    }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(addr, 8) {
+        return .None
+    }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(addr, 4) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(addr, 8) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. OpenMP runtime environment, ICVs, and wall-clock timers
+// ---------------------------------------------------------------------------
+
+/// Set the default thread count (`nthreads-var`) for subsequent parallel regions.
+/// Non-positive values are ignored per OpenMP 2.0/2.5.
+pub fn omp_set_num_threads(mut state: VcompState, num_threads: i32) {
+    if state.destroyed || num_threads < 1 {
+        return
+    }
+    state.max_threads = num_threads
+}
+
+/// Return the number of threads in the active team (`1` outside parallel regions
+/// and in deterministic single-thread parallel regions).
+pub fn omp_get_num_threads(state: VcompState) -> i32 {
+    current_frame_copy(state).num_threads
+}
+
+/// Return the upper bound on the number of threads for a new parallel region.
+pub fn omp_get_max_threads(state: VcompState) -> i32 {
+    if state.destroyed { 1 } else { state.max_threads }
+}
+
+/// Return the zero-based thread number within the active team.
+pub fn omp_get_thread_num(state: VcompState) -> i32 {
+    current_frame_copy(state).thread_num
+}
+
+/// MSVC internal alias returning the active thread number (`_vcomp_get_thread_num`).
+pub fn vcomp_get_thread_num(state: VcompState) -> i32 {
+    omp_get_thread_num(state)
+}
+
+/// Return the number of processors configured for this runtime instance (`>= 1`).
+pub fn omp_get_num_procs(state: VcompState) -> i32 {
+    if state.destroyed { 1 } else { state.num_procs }
+}
+
+/// Return the total number of enclosing parallel regions (active or inactive).
+/// Exposed as a Blood helper alongside OpenMP 2.0/2.5 exports.
+pub fn omp_get_level(state: VcompState) -> i32 {
+    if state.destroyed {
+        return 0
+    }
+    let .Some(ctx) = state.threads.get_view(state.active_tid) else {
+        return 0
+    }
+    let n = ctx.team_stack.len()
+    if n > std.i32.MAX.to_u64() { std.i32.MAX } else { n.to_i32() }
+}
+
+/// Return the number of enclosing *active* parallel regions.
+pub fn omp_get_active_level(state: VcompState) -> i32 {
+    if state.destroyed {
+        return 0
+    }
+    let .Some(ctx) = state.threads.get_view(state.active_tid) else {
+        return 0
+    }
+    let count: u64 = 0
+    for i in 0..ctx.team_stack.len() {
+        if ctx.team_stack[i].active {
+            count = count + 1
+        }
+    }
+    if count > std.i32.MAX.to_u64() { std.i32.MAX } else { count.to_i32() }
+}
+
+/// Return `1` if the active thread is enclosed by at least one active parallel
+/// region, or `0` otherwise (OpenMP 2.0/2.5).
+pub fn omp_in_parallel(state: VcompState) -> i32 {
+    if omp_get_active_level(state) > 0 { 1 } else { 0 }
+}
+
+/// Enable or disable dynamic adjustment of team sizes (`dyn-var`).
+pub fn omp_set_dynamic(mut state: VcompState, dynamic_threads: i32) {
+    if state.destroyed {
+        return
+    }
+    state.dynamic = dynamic_threads != 0
+}
+
+/// Return `1` if dynamic thread adjustment is enabled, or `0` otherwise.
+pub fn omp_get_dynamic(state: VcompState) -> i32 {
+    if !state.destroyed && state.dynamic { 1 } else { 0 }
+}
+
+/// Enable or disable nested parallelism (`nest-var`).
+pub fn omp_set_nested(mut state: VcompState, nested: i32) {
+    if state.destroyed {
+        return
+    }
+    state.nested = nested != 0
+}
+
+/// Return `1` if nested parallelism is enabled, or `0` otherwise.
+pub fn omp_get_nested(state: VcompState) -> i32 {
+    if !state.destroyed && state.nested { 1 } else { 0 }
+}
+
+/// Pure form of `omp_get_wtime` evaluated at an explicit `now_ticks` counter value.
+/// Uses wrapping 64-bit subtraction so hardware counter rollover remains continuous.
+@overflow(wrap)
+pub fn omp_get_wtime_at(state: VcompState, now_ticks: u64) -> f64 {
+    if state.freq_hz == 0 {
+        return 0.0
+    }
+    let delta = now_ticks - state.origin_ticks
+    let whole_secs = delta / state.freq_hz
+    let rem_ticks = delta % state.freq_hz
+    whole_secs.to_f64() + (rem_ticks.to_f64() / state.freq_hz.to_f64())
+}
+
+/// Return elapsed monotonic wall-clock seconds since `state` was created.
+/// Uses `port_guest_mem.cntvct_ordered()` so reads cannot hoist past prior work.
+pub fn omp_get_wtime(state: VcompState) -> f64 needs { port_guest_mem.GuestMemSys } {
+    omp_get_wtime_at(state, port_guest_mem.cntvct_ordered())
+}
+
+/// Return the precision (tick period in seconds) of `omp_get_wtime`, or `0.0`
+/// if `state.freq_hz == 0`.
+pub fn omp_get_wtick(state: VcompState) -> f64 {
+    if state.freq_hz == 0 {
+        return 0.0
+    }
+    1.0 / state.freq_hz.to_f64()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Simple and nestable OpenMP locks
+// ---------------------------------------------------------------------------
+
+/// Initialize a simple OpenMP lock (`omp_lock_t *`).
+pub fn omp_init_lock(mut state: VcompState, lock_ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !is_valid_guest_range(lock_ptr, 8) {
+        return
+    }
+    let .Some(token) = alloc_lock_token(mut state) else {
+        return
+    }
+    state.locks.insert(token, LockEntry.default())
+    let _ = guest_wr_u64(lock_ptr, token)
+}
+
+/// Destroy a simple OpenMP lock (`omp_lock_t *`) and clear `*lock_ptr` to `0`.
+pub fn omp_destroy_lock(mut state: VcompState, lock_ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !is_valid_guest_range(lock_ptr, 8) {
+        return
+    }
+    let .Some(token) = guest_rd_u64(lock_ptr) else {
+        return
+    }
+    let _ = state.locks.remove(token)
+    let _ = guest_wr_u64(lock_ptr, 0)
+}
+
+/// Acquire a simple OpenMP lock if unlocked. In single-owner `VcompState` mode,
+/// calling `omp_set_lock` on an already-held lock leaves ownership intact rather
+/// than spinning indefinitely.
+pub fn omp_set_lock(mut state: VcompState, lock_ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = omp_test_lock(mut state, lock_ptr)
+}
+
+/// Release a simple OpenMP lock held by the active thread.
+pub fn omp_unset_lock(mut state: VcompState, lock_ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    let .Some(token) = guest_rd_u64(lock_ptr) else {
+        return
+    }
+    let .Some(entry) = state.locks.lookup(token) else {
+        return
+    }
+    if entry.owner == .Some(state.active_tid) {
+        state.locks.insert(token, LockEntry.default())
+    }
+}
+
+/// Attempt to acquire a simple (non-nestable) OpenMP lock without blocking.
+/// Returns `1` on acquisition, or `0` if already held (including by the same
+/// thread) or uninitialized.
+pub fn omp_test_lock(mut state: VcompState, lock_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0
+    }
+    let .Some(token) = guest_rd_u64(lock_ptr) else {
+        return 0
+    }
+    let .Some(entry) = state.locks.lookup(token) else {
+        return 0
+    }
+    if entry.owner.is_some() || entry.depth != 0 {
+        return 0
+    }
+    state.locks.insert(token, LockEntry { owner: .Some(state.active_tid), depth: 1 })
+    1
+}
+
+/// Initialize a nestable OpenMP lock (`omp_nest_lock_t *`).
+pub fn omp_init_nest_lock(mut state: VcompState, lock_ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !is_valid_guest_range(lock_ptr, 8) {
+        return
+    }
+    let .Some(token) = alloc_nest_lock_token(mut state) else {
+        return
+    }
+    state.nest_locks.insert(token, LockEntry.default())
+    let _ = guest_wr_u64(lock_ptr, token)
+}
+
+/// Destroy a nestable OpenMP lock (`omp_nest_lock_t *`) and clear `*lock_ptr` to `0`.
+pub fn omp_destroy_nest_lock(mut state: VcompState, lock_ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !is_valid_guest_range(lock_ptr, 8) {
+        return
+    }
+    let .Some(token) = guest_rd_u64(lock_ptr) else {
+        return
+    }
+    let _ = state.nest_locks.remove(token)
+    let _ = guest_wr_u64(lock_ptr, 0)
+}
+
+/// Acquire or recursively increment a nestable OpenMP lock for the active thread.
+pub fn omp_set_nest_lock(mut state: VcompState, lock_ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = omp_test_nest_lock(mut state, lock_ptr)
+}
+
+/// Decrement a nestable OpenMP lock held by the active thread, releasing ownership
+/// when the nesting count reaches `0`.
+pub fn omp_unset_nest_lock(mut state: VcompState, lock_ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    let .Some(token) = guest_rd_u64(lock_ptr) else {
+        return
+    }
+    let .Some(entry) = state.nest_locks.lookup(token) else {
+        return
+    }
+    if entry.owner != .Some(state.active_tid) || entry.depth == 0 {
+        return
+    }
+    let next_depth = entry.depth - 1
+    let next_owner: Option<u64> = if next_depth == 0 { .None } else { entry.owner }
+    state.nest_locks.insert(token, LockEntry { owner: next_owner, depth: next_depth })
+}
+
+/// Attempt to acquire (or re-enter on the owning thread) a nestable OpenMP lock.
+/// Returns the new positive nesting count on success, or `0` if held by a
+/// different thread or uninitialized (OpenMP 2.0/2.5).
+pub fn omp_test_nest_lock(mut state: VcompState, lock_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0
+    }
+    let .Some(token) = guest_rd_u64(lock_ptr) else {
+        return 0
+    }
+    let .Some(entry) = state.nest_locks.lookup(token) else {
+        return 0
+    }
+    let tid = state.active_tid
+    match entry.owner {
+        .None => {
+            state.nest_locks.insert(token, LockEntry { owner: .Some(tid), depth: 1 })
+            1
+        }
+        .Some(owner) => {
+            if owner != tid {
+                return 0
+            }
+            let max_depth = std.i32.MAX.cast_unsigned()
+            if entry.depth >= max_depth {
+                return 0
+            }
+            let next_depth = entry.depth + 1
+            state.nest_locks.insert(token, LockEntry { owner: .Some(tid), depth: next_depth })
+            next_depth.cast_signed()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Parallel fork (`_vcomp_fork`, `_vcomp_set_num_threads`, `C2VectParallel`)
+// ---------------------------------------------------------------------------
+
+/// Record a one-shot `num_threads(n)` override consumed by the next `_vcomp_fork`
+/// on the active thread (`_vcomp_set_num_threads`). Non-positive values are ignored.
+pub fn vcomp_set_num_threads(mut state: VcompState, num_threads: i32) {
+    if state.destroyed || num_threads < 1 {
+        return
+    }
+    let ctx = take_thread_ctx(mut state)
+    ctx.pending_num_threads = .Some(num_threads)
+    put_thread_ctx(mut state, move ctx)
+}
+
+/// Push a new deterministic 1-thread `TeamFrame` onto the active thread's stack,
+/// consuming any pending one-shot `num_threads(n)` override.
+///
+/// The frame is marked `active` iff `ifval != 0` and either the thread is not
+/// currently inside an active parallel region or `omp_get_nested(state) != 0`.
+/// Returns `true` if a frame was pushed (always paired with `vcomp_fork_leave`).
+pub fn vcomp_fork_enter(mut state: VcompState, ifval: i32) -> bool {
+    if state.destroyed {
+        return false
+    }
+    let was_parallel = omp_in_parallel(state) != 0
+    let ctx = take_thread_ctx(mut state)
+    let requested = ctx.pending_num_threads ?? state.max_threads
+    ctx.pending_num_threads = .None
+    let active = (ifval != 0) && (!was_parallel || state.nested)
+    let eff_requested = if active { requested } else { 1 }
+    ctx.team_stack.push(TeamFrame.for_team(1, eff_requested, 0, active))
+    put_thread_ctx(mut state, move ctx)
+    true
+}
+
+/// Push an explicit `TeamFrame` (useful for multi-thread executors or tests
+/// exercising multi-thread loop partitioning).
+pub fn vcomp_fork_enter_team(mut state: VcompState, frame: TeamFrame) -> bool {
+    if state.destroyed {
+        return false
+    }
+    let ctx = take_thread_ctx(mut state)
+    ctx.team_stack.push(frame.clone())
+    put_thread_ctx(mut state, move ctx)
+    true
+}
+
+/// Pop the top `TeamFrame` pushed by `vcomp_fork_enter` or `vcomp_fork_enter_team`.
+pub fn vcomp_fork_leave(mut state: VcompState) {
+    if state.destroyed {
+        return
+    }
+    let ctx = take_thread_ctx(mut state)
+    let .Ok(_) = try ctx.team_stack.pop() else {
+        put_thread_ctx(mut state, move ctx)
+        return
+    }
+    put_thread_ctx(mut state, move ctx)
+}
+
+priv fn clamp_fork_args(args: [u64]) -> Vec<u64> {
+    let n = if args.len() > MAX_FORK_ARGS { MAX_FORK_ARGS } else { args.len() }
+    let out: Vec<u64> = Vec.new()
+    for i in 0..n {
+        out.push(args[i])
+    }
+    out
+}
+
+/// Execute `_vcomp_fork(ifval, nargs, fn_va, ...)` synchronously on a single
+/// thread, invoking `OmpForkRunner.call_outlined` with `args` (capped at
+/// `MAX_FORK_ARGS`) while the new `TeamFrame` is active on the stack.
+///
+/// Always consumes any pending one-shot `vcomp_set_num_threads` override even
+/// when `fn_va == 0`.
+pub fn vcomp_fork(
+    mut state: VcompState,
+    ifval: i32,
+    fn_va: u64,
+    args: [u64],
+) needs { OmpForkRunner } {
+    if !vcomp_fork_enter(mut state, ifval) {
+        return
+    }
+    if fn_va != 0 {
+        let forwarded = clamp_fork_args(args)
+        OmpForkRunner.call_outlined(fn_va, forwarded)
+    }
+    vcomp_fork_leave(mut state)
+}
+
+/// Re-entrant form of `vcomp_fork` backed by a `Shared<Mutex<VcompState>>`.
+/// Releases the mutex across `OmpForkRunner.call_outlined` so the outlined
+/// guest callback can re-enter `omp_in_parallel`, `omp_get_level`, nested
+/// `_vcomp_fork`, or loop/sync routines without deadlocking.
+pub fn vcomp_fork_shared(
+    shared: view std.sync.Shared<std.sync.Mutex<VcompState>>,
+    ifval: i32,
+    fn_va: u64,
+    args: [u64],
+) needs { OmpForkRunner } {
+    let entered = shared.with_mutex { mut st => vcomp_fork_enter(mut st, ifval) }
+    if !entered {
+        return
+    }
+    if fn_va != 0 {
+        let forwarded = clamp_fork_args(args)
+        OmpForkRunner.call_outlined(fn_va, forwarded)
+    }
+    shared.with_mutex { mut st => vcomp_fork_leave(mut st) }
+}
+
+/// Execute MSVC auto-parallelizer `C2VectParallel` synchronously as a single
+/// slice `(start, end, extra...)` via `OmpForkRunner.call_outlined`.
+/// Guards `fn_va == 0`, `step == 0`, and empty ranges using widened `i64`
+/// comparisons so `i32.MIN..=i32.MAX` bounds never overflow.
+pub fn vcomp_c2_vect_parallel(
+    start: i32,
+    end: i32,
+    step: i32,
+    end_included: i32,
+    _thread_count: i32,
+    _dynamic_dist: i32,
+    fn_va: u64,
+    extra: [u64],
+) needs { OmpForkRunner } {
+    if fn_va == 0 || step == 0 {
+        return
+    }
+    let s = start.to_i64()
+    let e = end.to_i64()
+    let inc = end_included != 0
+    if step > 0 {
+        if (inc && s > e) || (!inc && s >= e) {
+            return
+        }
+    } else {
+        if (inc && s < e) || (!inc && s <= e) {
+            return
+        }
+    }
+    let call_args: Vec<u64> = Vec.new()
+    call_args.push(start.cast_unsigned().to_u64())
+    call_args.push(end.cast_unsigned().to_u64())
+    let max_extra = MAX_FORK_ARGS - 2
+    let n = if extra.len() > max_extra { max_extra } else { extra.len() }
+    for i in 0..n {
+        call_args.push(extra[i])
+    }
+    OmpForkRunner.call_outlined(fn_va, call_args)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Static loop schedulers (32-bit and 64-bit)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn neg_u32(v: u32) -> u32 {
+    0u32 - v
+}
+
+@overflow(wrap)
+priv fn neg_u64(v: u64) -> u64 {
+    0u64 - v
+}
+
+@overflow(wrap)
+priv fn add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn mul_u32(a: u32, b: u32) -> u32 {
+    a * b
+}
+
+@overflow(wrap)
+priv fn add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn sub_u64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn mul_u64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+/// Partition an inclusive 32-bit loop `[first, last]` evenly across the active
+/// team (`_vcomp_for_static_simple_init`).
+///
+/// `step` is the positive step magnitude; `increment != 0` selects ascending
+/// order and `increment == 0` selects descending order. Both signed and unsigned
+/// 32-bit loops share this entry point via modular distance. If `step <= 0`, an
+/// empty sentinel (`(1, 0)` ascending, `(0, 1)` descending) is written so
+/// neither signed nor unsigned callers execute an iteration.
+pub fn vcomp_for_static_simple_init(
+    state: VcompState,
+    first: u32,
+    last: u32,
+    step: i32,
+    increment: i32,
+    p_begin: u64,
+    p_end: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let asc = increment != 0
+    if step <= 0 {
+        let _ = guest_wr_u32(p_begin, if asc { 1u32 } else { 0u32 })
+        let _ = guest_wr_u32(p_end, if asc { 0u32 } else { 1u32 })
+        return
+    }
+    let frame = current_frame_copy(state)
+    let nt = frame.num_threads.cast_unsigned().to_u64()
+    let tid = frame.thread_num.cast_unsigned().to_u64()
+    if nt <= 1 {
+        let _ = guest_wr_u32(p_begin, first)
+        let _ = guest_wr_u32(p_end, last)
+        return
+    }
+    let step_u = step.cast_unsigned()
+    let span = (if asc { sub_u32(last, first) } else { sub_u32(first, last) }).to_u64()
+    let signed_step = if asc { step_u } else { neg_u32(step_u) }
+    let iters = 1u64 + (span / step_u.to_u64())
+    let base = iters / nt
+    let rem = iters % nt
+    if tid < rem {
+        let count = base + 1
+        let start_idx = (tid * count).to_u32()
+        let b = add_u32(first, mul_u32(start_idx, signed_step))
+        let e = add_u32(b, mul_u32((count - 1).to_u32(), signed_step))
+        let _ = guest_wr_u32(p_begin, b)
+        let _ = guest_wr_u32(p_end, e)
+    } else if base > 0 {
+        let start_idx = (rem * (base + 1) + (tid - rem) * base).to_u32()
+        let b = add_u32(first, mul_u32(start_idx, signed_step))
+        let e = add_u32(b, mul_u32((base - 1).to_u32(), signed_step))
+        let _ = guest_wr_u32(p_begin, b)
+        let _ = guest_wr_u32(p_end, e)
+    } else {
+        let _ = guest_wr_u32(p_begin, first)
+        let _ = guest_wr_u32(p_end, sub_u32(first, signed_step))
+    }
+}
+
+/// Partition an inclusive 64-bit loop `[first, last]` evenly across the active
+/// team (`_vcomp_for_static_simple_init_i8`). Handles the full `2^64` iteration
+/// span via `IterCount`.
+pub fn vcomp_for_static_simple_init_i8(
+    state: VcompState,
+    first: u64,
+    last: u64,
+    step: i64,
+    increment: i32,
+    p_begin: u64,
+    p_end: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let asc = increment != 0
+    if step <= 0 {
+        let _ = guest_wr_u64(p_begin, if asc { 1u64 } else { 0u64 })
+        let _ = guest_wr_u64(p_end, if asc { 0u64 } else { 1u64 })
+        return
+    }
+    let frame = current_frame_copy(state)
+    let nt = frame.num_threads.to_u64()
+    let tid = frame.thread_num.to_u64()
+    if nt <= 1 {
+        let _ = guest_wr_u64(p_begin, first)
+        let _ = guest_wr_u64(p_end, last)
+        return
+    }
+    let step_u = step.cast_unsigned()
+    let span = if asc { sub_u64(last, first) } else { sub_u64(first, last) }
+    let signed_step = if asc { step_u } else { neg_u64(step_u) }
+    let iters = IterCount.from_span(span, step_u)
+    // Since `nt >= 2`, `base_ic <= 2^63`, so `base` and `base + 1` fit in `u64`.
+    let (base_ic, rem) = iters.div_rem_u64(nt)
+    let base = base_ic.lo
+    if tid < rem {
+        let count = base + 1
+        let start_idx = mul_u64(tid, count)
+        let b = add_u64(first, mul_u64(start_idx, signed_step))
+        let e = add_u64(b, mul_u64(count - 1, signed_step))
+        let _ = guest_wr_u64(p_begin, b)
+        let _ = guest_wr_u64(p_end, e)
+    } else if base > 0 {
+        let start_idx = add_u64(mul_u64(rem, base + 1), mul_u64(tid - rem, base))
+        let b = add_u64(first, mul_u64(start_idx, signed_step))
+        let e = add_u64(b, mul_u64(base - 1, signed_step))
+        let _ = guest_wr_u64(p_begin, b)
+        let _ = guest_wr_u64(p_end, e)
+    } else {
+        let _ = guest_wr_u64(p_begin, first)
+        let _ = guest_wr_u64(p_end, sub_u64(first, signed_step))
+    }
+}
+
+/// Initialize a chunked signed 32-bit static loop (`_vcomp_for_static_init`).
+///
+/// Direction is inferred from `first` vs `last` (ascending if `first < last`,
+/// descending if `first > last`); `step` is the positive step magnitude.
+/// Writes `p_loops`, `p_begin`, `p_end`, `p_next`, and `p_lastchunk` (start of
+/// the final chunk, matching the MSVC 9-argument ABI). Writes `*p_loops = 0`
+/// when `step <= 0`.
+pub fn vcomp_for_static_init(
+    state: VcompState,
+    first: i32,
+    last: i32,
+    step: i32,
+    chunksize: i32,
+    p_loops: u64,
+    p_begin: u64,
+    p_end: u64,
+    p_next: u64,
+    p_lastchunk: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if step <= 0 {
+        let _ = guest_wr_u32(p_loops, 0)
+        return
+    }
+    let frame = current_frame_copy(state)
+    let nt = frame.num_threads.to_u64()
+    let tid = frame.thread_num.to_u64()
+    let f_u = first.cast_unsigned()
+    let l_u = last.cast_unsigned()
+    if nt <= 1 && chunksize != 1 {
+        let _ = guest_wr_u32(p_loops, 1)
+        let _ = guest_wr_u32(p_begin, f_u)
+        let _ = guest_wr_u32(p_end, l_u)
+        let _ = guest_wr_u32(p_next, 0)
+        let _ = guest_wr_u32(p_lastchunk, f_u)
+        return
+    }
+    if first == last {
+        let _ = guest_wr_u32(p_loops, if tid == 0 { 1u32 } else { 0u32 })
+        if tid == 0 {
+            let _ = guest_wr_u32(p_begin, f_u)
+            let _ = guest_wr_u32(p_end, l_u)
+            let _ = guest_wr_u32(p_next, 0)
+            let _ = guest_wr_u32(p_lastchunk, f_u)
+        }
+        return
+    }
+    let asc = first < last
+    let diff = if asc {
+        (last.to_i64() - first.to_i64()).cast_unsigned()
+    } else {
+        (first.to_i64() - last.to_i64()).cast_unsigned()
+    }
+    let step_u = step.cast_unsigned()
+    let signed_step = if asc { step_u } else { neg_u32(step_u) }
+    let cs = (if chunksize < 1 { 1i32 } else { chunksize }).cast_unsigned().to_u64()
+    let iters = 1u64 + (diff / step_u.to_u64())
+    let num_chunks = 1u64 + ((iters - 1) / cs)
+    let per_thread = num_chunks / nt
+    let rem = num_chunks % nt
+    let thread_loops = per_thread + (if tid < rem { 1u64 } else { 0u64 })
+    let loops_out = if thread_loops > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        thread_loops.to_u32()
+    }
+    let cs_u = cs.to_u32()
+    let b = add_u32(f_u, mul_u32(mul_u32(tid.to_u32(), cs_u), signed_step))
+    let e = add_u32(b, mul_u32(sub_u32(cs_u, 1u32), signed_step))
+    let nx = mul_u32(mul_u32(cs_u, nt.to_u32()), signed_step)
+    let lc = add_u32(f_u, mul_u32(mul_u32((num_chunks - 1).to_u32(), cs_u), signed_step))
+    let _ = guest_wr_u32(p_loops, loops_out)
+    let _ = guest_wr_u32(p_begin, b)
+    let _ = guest_wr_u32(p_end, e)
+    let _ = guest_wr_u32(p_next, nx)
+    let _ = guest_wr_u32(p_lastchunk, lc)
+}
+
+/// Initialize a chunked signed 64-bit static loop (`_vcomp_for_static_init_i8`).
+/// Uses `IterCount` so `i64.MIN..=i64.MAX` ranges never overflow.
+pub fn vcomp_for_static_init_i8(
+    state: VcompState,
+    first: i64,
+    last: i64,
+    step: i64,
+    chunksize: i64,
+    p_loops: u64,
+    p_begin: u64,
+    p_end: u64,
+    p_next: u64,
+    p_lastchunk: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if step <= 0 {
+        let _ = guest_wr_u64(p_loops, 0)
+        return
+    }
+    let frame = current_frame_copy(state)
+    let nt = frame.num_threads.to_u64()
+    let tid = frame.thread_num.to_u64()
+    let f_u = first.cast_unsigned()
+    let l_u = last.cast_unsigned()
+    if nt <= 1 && chunksize != 1 {
+        let _ = guest_wr_u64(p_loops, 1)
+        let _ = guest_wr_u64(p_begin, f_u)
+        let _ = guest_wr_u64(p_end, l_u)
+        let _ = guest_wr_u64(p_next, 0)
+        let _ = guest_wr_u64(p_lastchunk, f_u)
+        return
+    }
+    if first == last {
+        let _ = guest_wr_u64(p_loops, if tid == 0 { 1u64 } else { 0u64 })
+        if tid == 0 {
+            let _ = guest_wr_u64(p_begin, f_u)
+            let _ = guest_wr_u64(p_end, l_u)
+            let _ = guest_wr_u64(p_next, 0)
+            let _ = guest_wr_u64(p_lastchunk, f_u)
+        }
+        return
+    }
+    let asc = first < last
+    let span = if asc { sub_u64(l_u, f_u) } else { sub_u64(f_u, l_u) }
+    let step_u = step.cast_unsigned()
+    let signed_step = if asc { step_u } else { neg_u64(step_u) }
+    let cs = (if chunksize < 1 { 1i64 } else { chunksize }).cast_unsigned()
+    let iters = IterCount.from_span(span, step_u)
+    let num_chunks = iters.div_ceil_u64(cs)
+    let (per_thread, rem) = num_chunks.div_rem_u64(nt)
+    let thread_loops = if tid < rem {
+        if per_thread.lo == std.u64.MAX {
+            IterCount { hi: per_thread.hi + 1, lo: 0 }
+        } else {
+            IterCount { hi: per_thread.hi, lo: per_thread.lo + 1 }
+        }
+    } else {
+        per_thread
+    }
+    let last_chunk_idx = num_chunks.sub_u64(1).lo
+    let b = add_u64(f_u, mul_u64(mul_u64(tid, cs), signed_step))
+    let e = add_u64(b, mul_u64(sub_u64(cs, 1u64), signed_step))
+    let nx = mul_u64(mul_u64(cs, nt), signed_step)
+    let lc = add_u64(f_u, mul_u64(mul_u64(last_chunk_idx, cs), signed_step))
+    let _ = guest_wr_u64(p_loops, thread_loops.sat_u64())
+    let _ = guest_wr_u64(p_begin, b)
+    let _ = guest_wr_u64(p_end, e)
+    let _ = guest_wr_u64(p_next, nx)
+    let _ = guest_wr_u64(p_lastchunk, lc)
+}
+
+/// Finalize a static loop (`_vcomp_for_static_end`, no-op).
+pub fn vcomp_for_static_end() {}
+
+// ---------------------------------------------------------------------------
+// 5. Dynamic / guided / runtime loop schedulers (32-bit and 64-bit)
+// ---------------------------------------------------------------------------
+
+priv fn decode_dynamic_kind(flags: u32) -> u32 {
+    let raw = flags & (std.u32.MAX ^ VCOMP_DYNAMIC_FLAGS_INCREMENT)
+    if raw == (VCOMP_DYNAMIC_FLAGS_DYNAMIC | VCOMP_DYNAMIC_FLAGS_CHUNKED) {
+        return VCOMP_DYNAMIC_FLAGS_CHUNKED
+    }
+    if raw == VCOMP_DYNAMIC_FLAGS_STATIC || raw == VCOMP_DYNAMIC_FLAGS_CHUNKED {
+        return raw
+    }
+    VCOMP_DYNAMIC_FLAGS_GUIDED
+}
+
+priv fn init_dynamic_common(
+    mut state: VcompState,
+    flags: u32,
+    first: u64,
+    last: u64,
+    span: u64,
+    step: i64,
+    chunksize: u64,
+    is_64: bool,
+) {
+    if state.destroyed {
+        return
+    }
+    let frame = current_frame_copy(state)
+    let dl = DynamicLoopState.default()
+    if step <= 0 {
+        frame.dynamic_loop = move dl
+        set_current_frame(mut state, move frame)
+        return
+    }
+    let asc = (flags & VCOMP_DYNAMIC_FLAGS_INCREMENT) != 0
+    let step_u = step.cast_unsigned()
+    let signed_step = if asc { step_u } else { neg_u64(step_u) }
+    let iters = IterCount.from_span(span, step_u)
+    let kind = decode_dynamic_kind(flags)
+    if kind == VCOMP_DYNAMIC_FLAGS_STATIC {
+        let nt = frame.num_threads.to_u64()
+        let tid = frame.thread_num.to_u64()
+        if nt <= 1 {
+            dl.active = true
+            dl.kind = kind
+            dl.is_64 = is_64
+            dl.static_begin = first
+            dl.static_end = last
+        } else {
+            let (base_ic, rem) = iters.div_rem_u64(nt)
+            let base = base_ic.lo
+            if tid < rem {
+                let count = base + 1
+                let start_idx = mul_u64(tid, count)
+                dl.active = true
+                dl.kind = kind
+                dl.is_64 = is_64
+                dl.static_begin = add_u64(first, mul_u64(start_idx, signed_step))
+                dl.static_end = add_u64(dl.static_begin, mul_u64(count - 1, signed_step))
+            } else if base > 0 {
+                let start_idx = add_u64(mul_u64(rem, base + 1), mul_u64(tid - rem, base))
+                dl.active = true
+                dl.kind = kind
+                dl.is_64 = is_64
+                dl.static_begin = add_u64(first, mul_u64(start_idx, signed_step))
+                dl.static_end = add_u64(dl.static_begin, mul_u64(base - 1, signed_step))
+            }
+        }
+    } else {
+        dl.active = true
+        dl.kind = kind
+        dl.is_64 = is_64
+        dl.current = first
+        dl.last = last
+        dl.remaining = iters
+        dl.signed_step = signed_step
+        dl.chunksize = if chunksize >= 1 { chunksize } else { 1 }
+    }
+    frame.dynamic_loop = move dl
+    set_current_frame(mut state, move frame)
+}
+
+priv fn next_dynamic_common(mut state: VcompState) -> Option<(u64, u64)> {
+    if state.destroyed {
+        return .None
+    }
+    let frame = current_frame_copy(state)
+    let dl = frame.dynamic_loop.clone()
+    if !dl.active {
+        return .None
+    }
+    if dl.kind == VCOMP_DYNAMIC_FLAGS_STATIC {
+        let b = dl.static_begin
+        let e = dl.static_end
+        dl.active = false
+        frame.dynamic_loop = move dl
+        set_current_frame(mut state, move frame)
+        return .Some((b, e))
+    }
+    if dl.remaining.is_zero() {
+        dl.active = false
+        frame.dynamic_loop = move dl
+        set_current_frame(mut state, move frame)
+        return .None
+    }
+    let nt = frame.num_threads.to_u64()
+    if dl.kind == VCOMP_DYNAMIC_FLAGS_GUIDED && dl.remaining.hi > 0 && nt <= 1 {
+        let b = dl.current
+        let e = dl.last
+        dl.remaining = IterCount.zero()
+        dl.active = false
+        frame.dynamic_loop = move dl
+        set_current_frame(mut state, move frame)
+        return .Some((b, e))
+    }
+    let take: u64 = if dl.kind == VCOMP_DYNAMIC_FLAGS_GUIDED {
+        let share = dl.remaining.div_ceil_u64(nt)
+        if share.hi > 0 {
+            std.u64.MAX
+        } else {
+            let want = if share.lo > dl.chunksize { share.lo } else { dl.chunksize }
+            dl.remaining.min_u64(want)
+        }
+    } else {
+        dl.remaining.min_u64(dl.chunksize)
+    }
+    let b = dl.current
+    let next_rem = dl.remaining.sub_u64(take)
+    let e = if next_rem.is_zero() {
+        dl.last
+    } else {
+        add_u64(b, mul_u64(take - 1, dl.signed_step))
+    }
+    dl.current = add_u64(dl.current, mul_u64(take, dl.signed_step))
+    dl.remaining = next_rem
+    if dl.remaining.is_zero() {
+        dl.active = false
+    }
+    frame.dynamic_loop = move dl
+    set_current_frame(mut state, move frame)
+    .Some((b, e))
+}
+
+/// Initialize a 32-bit dynamic/guided/runtime loop (`_vcomp_for_dynamic_init`).
+pub fn vcomp_for_dynamic_init(
+    mut state: VcompState,
+    flags: u32,
+    first: u32,
+    last: u32,
+    step: i32,
+    chunksize: u32,
+) {
+    let asc = (flags & VCOMP_DYNAMIC_FLAGS_INCREMENT) != 0
+    let span = (if asc { sub_u32(last, first) } else { sub_u32(first, last) }).to_u64()
+    init_dynamic_common(
+        mut state,
+        flags,
+        first.to_u64(),
+        last.to_u64(),
+        span,
+        step.to_i64(),
+        chunksize.to_u64(),
+        false,
+    )
+}
+
+/// Initialize a 64-bit dynamic/guided/runtime loop (`_vcomp_for_dynamic_init_i8`).
+pub fn vcomp_for_dynamic_init_i8(
+    mut state: VcompState,
+    flags: u32,
+    first: u64,
+    last: u64,
+    step: i64,
+    chunksize: u64,
+) {
+    let asc = (flags & VCOMP_DYNAMIC_FLAGS_INCREMENT) != 0
+    let span = if asc { sub_u64(last, first) } else { sub_u64(first, last) }
+    init_dynamic_common(mut state, flags, first, last, span, step, chunksize, true)
+}
+
+/// Claim the next 32-bit chunk of the active dynamic loop (`_vcomp_for_dynamic_next`).
+/// Returns `1` and writes `*p_begin` / `*p_end` when work remains, or returns `0`
+/// without modifying `*p_begin` / `*p_end` once exhausted.
+pub fn vcomp_for_dynamic_next(
+    mut state: VcompState,
+    p_begin: u64,
+    p_end: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((b, e)) = next_dynamic_common(mut state) else {
+        return 0
+    }
+    let _ = guest_wr_u32(p_begin, (b & 0xFFFF_FFFF).to_u32())
+    let _ = guest_wr_u32(p_end, (e & 0xFFFF_FFFF).to_u32())
+    1
+}
+
+/// Claim the next 64-bit chunk of the active dynamic loop (`_vcomp_for_dynamic_next_i8`).
+/// Returns `1` and writes `*p_begin` / `*p_end` when work remains, or returns `0`
+/// without modifying `*p_begin` / `*p_end` once exhausted.
+pub fn vcomp_for_dynamic_next_i8(
+    mut state: VcompState,
+    p_begin: u64,
+    p_end: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((b, e)) = next_dynamic_common(mut state) else {
+        return 0
+    }
+    let _ = guest_wr_u64(p_begin, b)
+    let _ = guest_wr_u64(p_end, e)
+    1
+}
+
+// ---------------------------------------------------------------------------
+// 6. Synchronization and worksharing constructs
+// ---------------------------------------------------------------------------
+
+/// Barrier synchronization across the active team (`_vcomp_barrier`).
+/// Issues a sequentially-consistent memory fence; completes immediately for a
+/// 1-thread team.
+pub fn vcomp_barrier() needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.fence(ORD_SEQ_CST)
+}
+
+/// Full sequentially-consistent OpenMP memory flush (`_vcomp_flush`).
+pub fn vcomp_flush() needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.fence(ORD_SEQ_CST)
+}
+
+/// Barrier at the end of a master construct (`_vcomp_master_barrier`).
+pub fn vcomp_master_barrier() needs { port_guest_mem.GuestMemSys } {
+    vcomp_barrier()
+}
+
+/// Enter a critical section (`_vcomp_enter_critsect(CRITICAL_SECTION **pp)`).
+///
+/// If `*critsect_pp == 0`, lazily publishes a fresh non-zero tagged token using
+/// an unaligned-safe 64-bit CAS so concurrent callers observe a single handle.
+pub fn vcomp_enter_critsect(
+    mut state: VcompState,
+    critsect_pp: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !is_valid_guest_range(critsect_pp, 8) {
+        return
+    }
+    let cur = port_guest_mem.GuestMemSys.atomic_load_u64(critsect_pp, ORD_ACQUIRE)
+    if cur == 0 {
+        let .Some(token) = alloc_critsect_token(mut state) else {
+            return
+        }
+        state.critsects.insert(token, LockEntry.default())
+        let exp: u64 = 0
+        if port_guest_mem.GuestMemSys.atomic_cas_u64(
+            critsect_pp,
+            mut exp,
+            token,
+            ORD_ACQ_REL,
+            ORD_ACQUIRE,
+        ) != 0 {
+            cur = token
+        } else {
+            let _ = state.critsects.remove(token)
+            cur = exp
+        }
+    }
+    if cur == 0 {
+        return
+    }
+    let tid = state.active_tid
+    let entry = state.critsects.lookup(cur) ?? LockEntry.default()
+    match entry.owner {
+        .None => {
+            state.critsects.insert(cur, LockEntry { owner: .Some(tid), depth: 1 })
+        }
+        .Some(owner) => {
+            if owner == tid && entry.depth < std.u32.MAX {
+                state.critsects.insert(cur, LockEntry { owner: .Some(tid), depth: entry.depth + 1 })
+            }
+        }
+    }
+}
+
+/// Leave a critical section (`_vcomp_leave_critsect(CRITICAL_SECTION *p)`).
+/// Note that MSVC passes the handle value `*pp`, not `pp` itself.
+pub fn vcomp_leave_critsect(mut state: VcompState, critsect: u64) {
+    if state.destroyed || critsect == 0 {
+        return
+    }
+    let .Some(entry) = state.critsects.lookup(critsect) else {
+        return
+    }
+    if entry.owner != .Some(state.active_tid) || entry.depth == 0 {
+        return
+    }
+    let next_depth = entry.depth - 1
+    let next_owner: Option<u64> = if next_depth == 0 { .None } else { entry.owner }
+    state.critsects.insert(critsect, LockEntry { owner: next_owner, depth: next_depth })
+}
+
+/// Enter an `#pragma omp ordered` block (`_vcomp_ordered_begin`).
+pub fn vcomp_ordered_begin(mut state: VcompState) {
+    if state.destroyed {
+        return
+    }
+    let frame = current_frame_copy(state)
+    frame.ordered_active = true
+    set_current_frame(mut state, move frame)
+}
+
+/// Leave an `#pragma omp ordered` block (`_vcomp_ordered_end`).
+pub fn vcomp_ordered_end(mut state: VcompState) {
+    if state.destroyed {
+        return
+    }
+    let frame = current_frame_copy(state)
+    frame.ordered_active = false
+    let nt = if frame.num_threads >= 1 { frame.num_threads } else { 1 }
+    let next = frame.ordered_next.to_i64() + 1
+    frame.ordered_next = (next % nt.to_i64()).to_i32()
+    set_current_frame(mut state, move frame)
+}
+
+/// Reset ordered-loop state at the end of a loop with an `ordered` clause
+/// (`_vcomp_ordered_loop_end`).
+pub fn vcomp_ordered_loop_end(mut state: VcompState) {
+    if state.destroyed {
+        return
+    }
+    let frame = current_frame_copy(state)
+    frame.ordered_active = false
+    frame.ordered_next = 0
+    set_current_frame(mut state, move frame)
+}
+
+/// Claim an `#pragma omp single` construct (`_vcomp_single_begin`).
+/// Advances the per-frame single counter and returns `1` for the calling thread
+/// in deterministic single-thread execution (or `0` if `state` is destroyed).
+@overflow(wrap)
+pub fn vcomp_single_begin(mut state: VcompState, _flags: i32) -> i32 {
+    if state.destroyed {
+        return 0
+    }
+    let frame = current_frame_copy(state)
+    frame.single_counter = frame.single_counter + 1u32
+    set_current_frame(mut state, move frame)
+    1
+}
+
+/// Finalize an `#pragma omp single` construct (`_vcomp_single_end`, no-op).
+pub fn vcomp_single_end() {}
+
+/// Enter an `#pragma omp master` construct (`_vcomp_master_begin`).
+/// Returns `1` iff `omp_get_thread_num(state) == 0`, else `0`.
+pub fn vcomp_master_begin(state: VcompState) -> i32 {
+    if !state.destroyed && current_frame_copy(state).thread_num == 0 { 1 } else { 0 }
+}
+
+/// Finalize an `#pragma omp master` construct (`_vcomp_master_end`, no-op).
+pub fn vcomp_master_end() {}
+
+/// Initialize an `#pragma omp sections` construct with `count` sections
+/// (`_vcomp_sections_init`). Negative counts are clamped to `0`.
+@overflow(wrap)
+pub fn vcomp_sections_init(mut state: VcompState, count: i32) {
+    if state.destroyed {
+        return
+    }
+    let frame = current_frame_copy(state)
+    frame.sections_gen = frame.sections_gen + 1u32
+    frame.sections_total = if count > 0 { count } else { 0 }
+    frame.sections_next = 0
+    set_current_frame(mut state, move frame)
+}
+
+/// Claim the next zero-based section index (`_vcomp_sections_next`), or return
+/// `-1` once all sections have been dispatched.
+pub fn vcomp_sections_next(mut state: VcompState) -> i32 {
+    if state.destroyed {
+        return -1
+    }
+    let frame = current_frame_copy(state)
+    if frame.sections_next >= frame.sections_total {
+        return -1
+    }
+    let idx = frame.sections_next
+    frame.sections_next = idx + 1
+    set_current_frame(mut state, move frame)
+    idx
+}
+
+/// Publish a `copyprivate` source pointer on the active team frame
+/// (`_vcomp_copyprivate_broadcast`).
+pub fn vcomp_copyprivate_broadcast(
+    mut state: VcompState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    let frame = current_frame_copy(state)
+    frame.copyprivate_ptr = ptr
+    set_current_frame(mut state, move frame)
+    port_guest_mem.GuestMemSys.fence(ORD_SEQ_CST)
+}
+
+/// Retrieve the `copyprivate` pointer published on the active team frame
+/// (`_vcomp_copyprivate_receive`).
+pub fn vcomp_copyprivate_receive(state: VcompState) -> u64 {
+    current_frame_copy(state).copyprivate_ptr
+}
+
+// ---------------------------------------------------------------------------
+// 7. Unaligned-safe atomic RMW helpers (integer & IEEE-754 float)
+// ---------------------------------------------------------------------------
+
+priv fn rmw_u8(dest: u64, op: u32, val: u8) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(dest, 1) { return }
+    let _ = port_guest_mem.GuestMemSys.atomic_rmw_u8(dest, op, val, ORD_SEQ_CST)
+}
+
+priv fn rmw_u16(dest: u64, op: u32, val: u16) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(dest, 2) { return }
+    let _ = port_guest_mem.GuestMemSys.atomic_rmw_u16(dest, op, val, ORD_SEQ_CST)
+}
+
+priv fn rmw_u32(dest: u64, op: u32, val: u32) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(dest, 4) { return }
+    let _ = port_guest_mem.GuestMemSys.atomic_rmw_u32(dest, op, val, ORD_SEQ_CST)
+}
+
+priv fn rmw_u64(dest: u64, op: u32, val: u64) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(dest, 8) { return }
+    let _ = port_guest_mem.GuestMemSys.atomic_rmw_u64(dest, op, val, ORD_SEQ_CST)
+}
+
+@overflow(wrap)
+priv fn eval_u8(op: CasOp, old: u8, val: u8, shift: u32) -> u8 {
+    match op {
+        .Mul => old * val
+        .DivS => {
+            let a = old.to_i8()
+            let b = val.to_i8()
+            if b == 0i8 || (a == std.i8.MIN && b == -1i8) { old } else { (a / b).to_u8() }
+        }
+        .DivU => if val == 0u8 { old } else { old / val }
+        .Shl => old << (shift & 7u32).to_u8()
+        .ShrS => (old.to_i8() >> (shift & 7u32).to_i8()).to_u8()
+        .ShrU => old >> (shift & 7u32).to_u8()
+        .LogAnd => if old != 0u8 && val != 0u8 { 1u8 } else { 0u8 }
+        .LogOr => if old != 0u8 { old } else if val != 0u8 { 1u8 } else { 0u8 }
+    }
+}
+
+@overflow(wrap)
+priv fn eval_u16(op: CasOp, old: u16, val: u16, shift: u32) -> u16 {
+    match op {
+        .Mul => old * val
+        .DivS => {
+            let a = old.to_i16()
+            let b = val.to_i16()
+            if b == 0i16 || (a == std.i16.MIN && b == -1i16) { old } else { (a / b).to_u16() }
+        }
+        .DivU => if val == 0u16 { old } else { old / val }
+        .Shl => old << (shift & 15u32).to_u16()
+        .ShrS => (old.to_i16() >> (shift & 15u32).to_i16()).to_u16()
+        .ShrU => old >> (shift & 15u32).to_u16()
+        .LogAnd => if old != 0u16 && val != 0u16 { 1u16 } else { 0u16 }
+        .LogOr => if old != 0u16 { old } else if val != 0u16 { 1u16 } else { 0u16 }
+    }
+}
+
+@overflow(wrap)
+priv fn eval_u32(op: CasOp, old: u32, val: u32, shift: u32) -> u32 {
+    match op {
+        .Mul => old * val
+        .DivS => {
+            let a = old.cast_signed()
+            let b = val.cast_signed()
+            if b == 0i32 || (a == std.i32.MIN && b == -1i32) { old } else { (a / b).cast_unsigned() }
+        }
+        .DivU => if val == 0u32 { old } else { old / val }
+        .Shl => old << (shift & 31u32)
+        .ShrS => (old.cast_signed() >> (shift & 31u32).cast_signed()).cast_unsigned()
+        .ShrU => old >> (shift & 31u32)
+        .LogAnd => if old != 0u32 && val != 0u32 { 1u32 } else { 0u32 }
+        .LogOr => if old != 0u32 { old } else if val != 0u32 { 1u32 } else { 0u32 }
+    }
+}
+
+@overflow(wrap)
+priv fn eval_u64(op: CasOp, old: u64, val: u64, shift: u32) -> u64 {
+    match op {
+        .Mul => old * val
+        .DivS => {
+            let a = old.cast_signed()
+            let b = val.cast_signed()
+            if b == 0i64 || (a == std.i64.MIN && b == -1i64) { old } else { (a / b).cast_unsigned() }
+        }
+        .DivU => if val == 0u64 { old } else { old / val }
+        .Shl => old << (shift & 63u32).to_u64()
+        .ShrS => (old.cast_signed() >> (shift & 63u32).to_i64()).cast_unsigned()
+        .ShrU => old >> (shift & 63u32).to_u64()
+        .LogAnd => if old != 0u64 && val != 0u64 { 1u64 } else { 0u64 }
+        .LogOr => if old != 0u64 { old } else if val != 0u64 { 1u64 } else { 0u64 }
+    }
+}
+
+priv fn cas_u8(dest: u64, op: CasOp, val: u8, shift: u32) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(dest, 1) { return }
+    let cur = port_guest_mem.GuestMemSys.atomic_load_u8(dest, ORD_ACQUIRE)
+    loop {
+        let next = eval_u8(op, cur, val, shift)
+        let exp = cur
+        if port_guest_mem.GuestMemSys.atomic_cas_u8(dest, mut exp, next, ORD_SEQ_CST, ORD_ACQUIRE) != 0 {
+            return
+        }
+        cur = exp
+    }
+}
+
+priv fn cas_u16(dest: u64, op: CasOp, val: u16, shift: u32) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(dest, 2) { return }
+    let cur = port_guest_mem.GuestMemSys.atomic_load_u16(dest, ORD_ACQUIRE)
+    loop {
+        let next = eval_u16(op, cur, val, shift)
+        let exp = cur
+        if port_guest_mem.GuestMemSys.atomic_cas_u16(dest, mut exp, next, ORD_SEQ_CST, ORD_ACQUIRE) != 0 {
+            return
+        }
+        cur = exp
+    }
+}
+
+priv fn cas_u32(dest: u64, op: CasOp, val: u32, shift: u32) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(dest, 4) { return }
+    let cur = port_guest_mem.GuestMemSys.atomic_load_u32(dest, ORD_ACQUIRE)
+    loop {
+        let next = eval_u32(op, cur, val, shift)
+        let exp = cur
+        if port_guest_mem.GuestMemSys.atomic_cas_u32(dest, mut exp, next, ORD_SEQ_CST, ORD_ACQUIRE) != 0 {
+            return
+        }
+        cur = exp
+    }
+}
+
+priv fn cas_u64(dest: u64, op: CasOp, val: u64, shift: u32) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(dest, 8) { return }
+    let cur = port_guest_mem.GuestMemSys.atomic_load_u64(dest, ORD_ACQUIRE)
+    loop {
+        let next = eval_u64(op, cur, val, shift)
+        let exp = cur
+        if port_guest_mem.GuestMemSys.atomic_cas_u64(dest, mut exp, next, ORD_SEQ_CST, ORD_ACQUIRE) != 0 {
+            return
+        }
+        cur = exp
+    }
+}
+
+priv fn eval_f32(op: FloatOp, old_bits: u32, val: f32) -> u32 {
+    let old = std.f32.from_bits(old_bits)
+    let res: f32 = match op {
+        .Add => old + val
+        .Sub => old - val
+        .Mul => old * val
+        .Div => old / val
+        .LogAnd => if old != 0.0f32 && val != 0.0f32 { 1.0f32 } else { 0.0f32 }
+        .LogOr => if old != 0.0f32 { old } else if val != 0.0f32 { 1.0f32 } else { 0.0f32 }
+    }
+    res.to_bits()
+}
+
+priv fn eval_f64(op: FloatOp, old_bits: u64, val: f64) -> u64 {
+    let old = std.f64.from_bits(old_bits)
+    let res: f64 = match op {
+        .Add => old + val
+        .Sub => old - val
+        .Mul => old * val
+        .Div => old / val
+        .LogAnd => if old != 0.0 && val != 0.0 { 1.0 } else { 0.0 }
+        .LogOr => if old != 0.0 { old } else if val != 0.0 { 1.0 } else { 0.0 }
+    }
+    res.to_bits()
+}
+
+priv fn cas_f32(dest: u64, op: FloatOp, val: f32) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(dest, 4) { return }
+    let cur = port_guest_mem.GuestMemSys.atomic_load_u32(dest, ORD_ACQUIRE)
+    loop {
+        let next = eval_f32(op, cur, val)
+        let exp = cur
+        if port_guest_mem.GuestMemSys.atomic_cas_u32(dest, mut exp, next, ORD_SEQ_CST, ORD_ACQUIRE) != 0 {
+            return
+        }
+        cur = exp
+    }
+}
+
+priv fn cas_f64(dest: u64, op: FloatOp, val: f64) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(dest, 8) { return }
+    let cur = port_guest_mem.GuestMemSys.atomic_load_u64(dest, ORD_ACQUIRE)
+    loop {
+        let next = eval_f64(op, cur, val)
+        let exp = cur
+        if port_guest_mem.GuestMemSys.atomic_cas_u64(dest, mut exp, next, ORD_SEQ_CST, ORD_ACQUIRE) != 0 {
+            return
+        }
+        cur = exp
+    }
+}
+
+// --- 8-bit integer atomics ---
+pub fn vcomp_atomic_add_i1(dest: u64, val: i8) needs { port_guest_mem.GuestMemSys } { rmw_u8(dest, RMW_ADD, val.to_u8()) }
+pub fn vcomp_atomic_sub_i1(dest: u64, val: i8) needs { port_guest_mem.GuestMemSys } { rmw_u8(dest, RMW_SUB, val.to_u8()) }
+pub fn vcomp_atomic_mul_i1(dest: u64, val: i8) needs { port_guest_mem.GuestMemSys } { cas_u8(dest, .Mul, val.to_u8(), 0) }
+pub fn vcomp_atomic_div_i1(dest: u64, val: i8) needs { port_guest_mem.GuestMemSys } { if val != 0i8 { cas_u8(dest, .DivS, val.to_u8(), 0) } }
+pub fn vcomp_atomic_div_ui1(dest: u64, val: u8) needs { port_guest_mem.GuestMemSys } { if val != 0u8 { cas_u8(dest, .DivU, val, 0) } }
+pub fn vcomp_atomic_and_i1(dest: u64, val: i8) needs { port_guest_mem.GuestMemSys } { rmw_u8(dest, RMW_AND, val.to_u8()) }
+pub fn vcomp_atomic_or_i1(dest: u64, val: i8) needs { port_guest_mem.GuestMemSys } { rmw_u8(dest, RMW_OR, val.to_u8()) }
+pub fn vcomp_atomic_xor_i1(dest: u64, val: i8) needs { port_guest_mem.GuestMemSys } { rmw_u8(dest, RMW_XOR, val.to_u8()) }
+pub fn vcomp_atomic_shl_i1(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u8(dest, .Shl, 0, shift) }
+pub fn vcomp_atomic_shr_i1(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u8(dest, .ShrS, 0, shift) }
+pub fn vcomp_atomic_shr_ui1(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u8(dest, .ShrU, 0, shift) }
+
+// --- 16-bit integer atomics ---
+pub fn vcomp_atomic_add_i2(dest: u64, val: i16) needs { port_guest_mem.GuestMemSys } { rmw_u16(dest, RMW_ADD, val.to_u16()) }
+pub fn vcomp_atomic_sub_i2(dest: u64, val: i16) needs { port_guest_mem.GuestMemSys } { rmw_u16(dest, RMW_SUB, val.to_u16()) }
+pub fn vcomp_atomic_mul_i2(dest: u64, val: i16) needs { port_guest_mem.GuestMemSys } { cas_u16(dest, .Mul, val.to_u16(), 0) }
+pub fn vcomp_atomic_div_i2(dest: u64, val: i16) needs { port_guest_mem.GuestMemSys } { if val != 0i16 { cas_u16(dest, .DivS, val.to_u16(), 0) } }
+pub fn vcomp_atomic_div_ui2(dest: u64, val: u16) needs { port_guest_mem.GuestMemSys } { if val != 0u16 { cas_u16(dest, .DivU, val, 0) } }
+pub fn vcomp_atomic_and_i2(dest: u64, val: i16) needs { port_guest_mem.GuestMemSys } { rmw_u16(dest, RMW_AND, val.to_u16()) }
+pub fn vcomp_atomic_or_i2(dest: u64, val: i16) needs { port_guest_mem.GuestMemSys } { rmw_u16(dest, RMW_OR, val.to_u16()) }
+pub fn vcomp_atomic_xor_i2(dest: u64, val: i16) needs { port_guest_mem.GuestMemSys } { rmw_u16(dest, RMW_XOR, val.to_u16()) }
+pub fn vcomp_atomic_shl_i2(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u16(dest, .Shl, 0, shift) }
+pub fn vcomp_atomic_shr_i2(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u16(dest, .ShrS, 0, shift) }
+pub fn vcomp_atomic_shr_ui2(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u16(dest, .ShrU, 0, shift) }
+
+// --- 32-bit integer atomics ---
+pub fn vcomp_atomic_add_i4(dest: u64, val: i32) needs { port_guest_mem.GuestMemSys } { rmw_u32(dest, RMW_ADD, val.cast_unsigned()) }
+pub fn vcomp_atomic_sub_i4(dest: u64, val: i32) needs { port_guest_mem.GuestMemSys } { rmw_u32(dest, RMW_SUB, val.cast_unsigned()) }
+pub fn vcomp_atomic_mul_i4(dest: u64, val: i32) needs { port_guest_mem.GuestMemSys } { cas_u32(dest, .Mul, val.cast_unsigned(), 0) }
+pub fn vcomp_atomic_div_i4(dest: u64, val: i32) needs { port_guest_mem.GuestMemSys } { if val != 0i32 { cas_u32(dest, .DivS, val.cast_unsigned(), 0) } }
+pub fn vcomp_atomic_div_ui4(dest: u64, val: u32) needs { port_guest_mem.GuestMemSys } { if val != 0u32 { cas_u32(dest, .DivU, val, 0) } }
+pub fn vcomp_atomic_and_i4(dest: u64, val: i32) needs { port_guest_mem.GuestMemSys } { rmw_u32(dest, RMW_AND, val.cast_unsigned()) }
+pub fn vcomp_atomic_or_i4(dest: u64, val: i32) needs { port_guest_mem.GuestMemSys } { rmw_u32(dest, RMW_OR, val.cast_unsigned()) }
+pub fn vcomp_atomic_xor_i4(dest: u64, val: i32) needs { port_guest_mem.GuestMemSys } { rmw_u32(dest, RMW_XOR, val.cast_unsigned()) }
+pub fn vcomp_atomic_shl_i4(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u32(dest, .Shl, 0, shift) }
+pub fn vcomp_atomic_shr_i4(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u32(dest, .ShrS, 0, shift) }
+pub fn vcomp_atomic_shr_ui4(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u32(dest, .ShrU, 0, shift) }
+
+// --- 64-bit integer atomics ---
+pub fn vcomp_atomic_add_i8(dest: u64, val: i64) needs { port_guest_mem.GuestMemSys } { rmw_u64(dest, RMW_ADD, val.cast_unsigned()) }
+pub fn vcomp_atomic_sub_i8(dest: u64, val: i64) needs { port_guest_mem.GuestMemSys } { rmw_u64(dest, RMW_SUB, val.cast_unsigned()) }
+pub fn vcomp_atomic_mul_i8(dest: u64, val: i64) needs { port_guest_mem.GuestMemSys } { cas_u64(dest, .Mul, val.cast_unsigned(), 0) }
+pub fn vcomp_atomic_div_i8(dest: u64, val: i64) needs { port_guest_mem.GuestMemSys } { if val != 0i64 { cas_u64(dest, .DivS, val.cast_unsigned(), 0) } }
+pub fn vcomp_atomic_div_ui8(dest: u64, val: u64) needs { port_guest_mem.GuestMemSys } { if val != 0u64 { cas_u64(dest, .DivU, val, 0) } }
+pub fn vcomp_atomic_and_i8(dest: u64, val: i64) needs { port_guest_mem.GuestMemSys } { rmw_u64(dest, RMW_AND, val.cast_unsigned()) }
+pub fn vcomp_atomic_or_i8(dest: u64, val: i64) needs { port_guest_mem.GuestMemSys } { rmw_u64(dest, RMW_OR, val.cast_unsigned()) }
+pub fn vcomp_atomic_xor_i8(dest: u64, val: i64) needs { port_guest_mem.GuestMemSys } { rmw_u64(dest, RMW_XOR, val.cast_unsigned()) }
+pub fn vcomp_atomic_shl_i8(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u64(dest, .Shl, 0, shift) }
+pub fn vcomp_atomic_shr_i8(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u64(dest, .ShrS, 0, shift) }
+pub fn vcomp_atomic_shr_ui8(dest: u64, shift: u32) needs { port_guest_mem.GuestMemSys } { cas_u64(dest, .ShrU, 0, shift) }
+
+// --- IEEE-754 floating-point atomics ---
+pub fn vcomp_atomic_add_r4(dest: u64, val: f32) needs { port_guest_mem.GuestMemSys } { cas_f32(dest, .Add, val) }
+pub fn vcomp_atomic_sub_r4(dest: u64, val: f32) needs { port_guest_mem.GuestMemSys } { cas_f32(dest, .Sub, val) }
+pub fn vcomp_atomic_mul_r4(dest: u64, val: f32) needs { port_guest_mem.GuestMemSys } { cas_f32(dest, .Mul, val) }
+pub fn vcomp_atomic_div_r4(dest: u64, val: f32) needs { port_guest_mem.GuestMemSys } { cas_f32(dest, .Div, val) }
+
+pub fn vcomp_atomic_add_r8(dest: u64, val: f64) needs { port_guest_mem.GuestMemSys } { cas_f64(dest, .Add, val) }
+pub fn vcomp_atomic_sub_r8(dest: u64, val: f64) needs { port_guest_mem.GuestMemSys } { cas_f64(dest, .Sub, val) }
+pub fn vcomp_atomic_mul_r8(dest: u64, val: f64) needs { port_guest_mem.GuestMemSys } { cas_f64(dest, .Mul, val) }
+pub fn vcomp_atomic_div_r8(dest: u64, val: f64) needs { port_guest_mem.GuestMemSys } { cas_f64(dest, .Div, val) }
+
+// ---------------------------------------------------------------------------
+// 8. Reductions (`_vcomp_reduction_*`)
+// ---------------------------------------------------------------------------
+
+priv fn reduction_op(flags: u32) -> u32 {
+    (flags >> 8u32) & 0xFu32
+}
+
+/// Apply an OpenMP 2.0/2.5 reduction to an 8-bit integer at `dest`.
+/// Unknown opcode nibbles (`>= 8`) are ignored safely without mutating `dest`.
+pub fn vcomp_reduction_i1(flags: u32, dest: u64, val: i8) needs { port_guest_mem.GuestMemSys } {
+    let v = val.to_u8()
+    match reduction_op(flags) {
+        0u32 | 1u32 => rmw_u8(dest, RMW_ADD, v)
+        2u32 => cas_u8(dest, .Mul, v, 0)
+        3u32 => rmw_u8(dest, RMW_AND, v)
+        4u32 => rmw_u8(dest, RMW_OR, v)
+        5u32 => rmw_u8(dest, RMW_XOR, v)
+        6u32 => cas_u8(dest, .LogAnd, v, 0)
+        7u32 => cas_u8(dest, .LogOr, v, 0)
+        _ => {}
+    }
+}
+
+pub fn vcomp_reduction_u1(flags: u32, dest: u64, val: u8) needs { port_guest_mem.GuestMemSys } {
+    vcomp_reduction_i1(flags, dest, val.to_i8())
+}
+
+pub fn vcomp_reduction_i2(flags: u32, dest: u64, val: i16) needs { port_guest_mem.GuestMemSys } {
+    let v = val.to_u16()
+    match reduction_op(flags) {
+        0u32 | 1u32 => rmw_u16(dest, RMW_ADD, v)
+        2u32 => cas_u16(dest, .Mul, v, 0)
+        3u32 => rmw_u16(dest, RMW_AND, v)
+        4u32 => rmw_u16(dest, RMW_OR, v)
+        5u32 => rmw_u16(dest, RMW_XOR, v)
+        6u32 => cas_u16(dest, .LogAnd, v, 0)
+        7u32 => cas_u16(dest, .LogOr, v, 0)
+        _ => {}
+    }
+}
+
+pub fn vcomp_reduction_u2(flags: u32, dest: u64, val: u16) needs { port_guest_mem.GuestMemSys } {
+    vcomp_reduction_i2(flags, dest, val.to_i16())
+}
+
+pub fn vcomp_reduction_i4(flags: u32, dest: u64, val: i32) needs { port_guest_mem.GuestMemSys } {
+    let v = val.cast_unsigned()
+    match reduction_op(flags) {
+        0u32 | 1u32 => rmw_u32(dest, RMW_ADD, v)
+        2u32 => cas_u32(dest, .Mul, v, 0)
+        3u32 => rmw_u32(dest, RMW_AND, v)
+        4u32 => rmw_u32(dest, RMW_OR, v)
+        5u32 => rmw_u32(dest, RMW_XOR, v)
+        6u32 => cas_u32(dest, .LogAnd, v, 0)
+        7u32 => cas_u32(dest, .LogOr, v, 0)
+        _ => {}
+    }
+}
+
+pub fn vcomp_reduction_u4(flags: u32, dest: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    vcomp_reduction_i4(flags, dest, val.cast_signed())
+}
+
+pub fn vcomp_reduction_i8(flags: u32, dest: u64, val: i64) needs { port_guest_mem.GuestMemSys } {
+    let v = val.cast_unsigned()
+    match reduction_op(flags) {
+        0u32 | 1u32 => rmw_u64(dest, RMW_ADD, v)
+        2u32 => cas_u64(dest, .Mul, v, 0)
+        3u32 => rmw_u64(dest, RMW_AND, v)
+        4u32 => rmw_u64(dest, RMW_OR, v)
+        5u32 => rmw_u64(dest, RMW_XOR, v)
+        6u32 => cas_u64(dest, .LogAnd, v, 0)
+        7u32 => cas_u64(dest, .LogOr, v, 0)
+        _ => {}
+    }
+}
+
+pub fn vcomp_reduction_u8(flags: u32, dest: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    vcomp_reduction_i8(flags, dest, val.cast_signed())
+}
+
+pub fn vcomp_reduction_r4(flags: u32, dest: u64, val: f32) needs { port_guest_mem.GuestMemSys } {
+    match reduction_op(flags) {
+        0u32 | 1u32 => cas_f32(dest, .Add, val)
+        2u32 => cas_f32(dest, .Mul, val)
+        6u32 => cas_f32(dest, .LogAnd, val)
+        7u32 => cas_f32(dest, .LogOr, val)
+        _ => {}
+    }
+}
+
+pub fn vcomp_reduction_r8(flags: u32, dest: u64, val: f64) needs { port_guest_mem.GuestMemSys } {
+    match reduction_op(flags) {
+        0u32 | 1u32 => cas_f64(dest, .Add, val)
+        2u32 => cas_f64(dest, .Mul, val)
+        6u32 => cas_f64(dest, .LogAnd, val)
+        7u32 => cas_f64(dest, .LogOr, val)
+        _ => {}
+    }
+}

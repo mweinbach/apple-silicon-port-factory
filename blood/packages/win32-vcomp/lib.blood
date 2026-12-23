@@ -1,0 +1,529 @@
+/// Clean-room MIT/Apache-2.0 core state and host-callback contract for the
+/// Microsoft Visual C++ OpenMP 2.0/2.5 runtime (`vcomp140.dll`).
+///
+/// All mutable runtime state lives inside an owned `VcompState` value keyed by
+/// logical thread ID — zero process globals, zero new `port_guest_mem` TLS or
+/// global slots, and zero guest-heap allocations are created by this package.
+///
+/// Execution of outlined parallel regions (`_vcomp_fork` and `C2VectParallel`)
+/// is decoupled from `x86_exec` / `port-runner` through `OmpForkRunner`. The
+/// default `OmpForkRunner.SingleThread` layer is a no-op so standalone packages
+/// and tests can link cleanly without a guest executor; `port-runner` binds a
+/// concrete layer to invoke the guest function synchronously with all forwarded
+/// arguments (capped at `MAX_FORK_ARGS`).
+namespace win32_vcomp
+
+/// Package contract version for `win32_vcomp`.
+pub const ABI_VERSION: u32 = 1
+
+/// Default processor count reported by `VcompState.new()`.
+pub const DEFAULT_NUM_PROCS: i32 = 1
+
+/// Default logical thread ID assigned to a newly constructed `VcompState`.
+pub const DEFAULT_THREAD_ID: u64 = 1
+
+/// Maximum number of `u64` variadic arguments forwarded by `_vcomp_fork`
+/// (and total arguments forwarded by `C2VectParallel`).
+pub const MAX_FORK_ARGS: u64 = 32
+
+/// Dynamic loop flag selecting a single static partition.
+pub const VCOMP_DYNAMIC_FLAGS_STATIC: u32 = 0x01
+/// Dynamic loop flag selecting fixed-size chunks.
+pub const VCOMP_DYNAMIC_FLAGS_CHUNKED: u32 = 0x02
+/// Dynamic loop flag selecting guided scheduling.
+pub const VCOMP_DYNAMIC_FLAGS_GUIDED: u32 = 0x03
+/// Dynamic loop flag modifier combined with `CHUNKED` (`0x22`) by MSVC codegen.
+pub const VCOMP_DYNAMIC_FLAGS_DYNAMIC: u32 = 0x20
+/// Dynamic loop flag bit indicating an ascending loop (`0` = descending).
+pub const VCOMP_DYNAMIC_FLAGS_INCREMENT: u32 = 0x40
+
+/// Reduction opcode nibble (`(flags >> 8) & 0xF`) for addition (`+`).
+pub const VCOMP_REDUCTION_ADD: u32 = 0
+/// Reduction opcode nibble for subtraction (`-`), which combines via addition per OpenMP 2.0/2.5.
+pub const VCOMP_REDUCTION_SUB: u32 = 1
+/// Reduction opcode nibble for multiplication (`*`).
+pub const VCOMP_REDUCTION_MUL: u32 = 2
+/// Reduction opcode nibble for bitwise AND (`&`).
+pub const VCOMP_REDUCTION_BIT_AND: u32 = 3
+/// Reduction opcode nibble for bitwise OR (`|`).
+pub const VCOMP_REDUCTION_BIT_OR: u32 = 4
+/// Reduction opcode nibble for bitwise XOR (`^`).
+pub const VCOMP_REDUCTION_BIT_XOR: u32 = 5
+/// Reduction opcode nibble for logical AND (`&&`).
+pub const VCOMP_REDUCTION_LOG_AND: u32 = 6
+/// Reduction opcode nibble for logical OR (`||`).
+pub const VCOMP_REDUCTION_LOG_OR: u32 = 7
+
+// Tagged opaque 64-bit tokens stored into guest `omp_lock_t`, `omp_nest_lock_t`,
+// and `CRITICAL_SECTION *` slots. Distinct high-32-bit ASCII tags prevent
+// cross-type confusion and stay disjoint from `0` and user-space pointers.
+priv const CRITSEC_TOKEN_TAG: u64 = 0x5643_4353_0000_0000
+priv const LOCK_TOKEN_TAG: u64 = 0x5643_4C4B_0000_0000
+priv const NEST_LOCK_TOKEN_TAG: u64 = 0x5643_4E4C_0000_0000
+priv const MAX_TOKEN_ID: u64 = 0xFFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Outlined parallel-region execution hook
+// ---------------------------------------------------------------------------
+
+/// Host hook invoked by `_vcomp_fork` and `C2VectParallel` to execute an
+/// outlined guest x86-64 function with forwarded 64-bit arguments.
+///
+/// `args` contains the positional Win64 arguments (`0..4` map to
+/// `rcx, rdx, r8, r9`, `4+k` to `[rsp + 0x20 + k * 8]`), capped at
+/// `MAX_FORK_ARGS`.
+pub service OmpForkRunner default OmpForkRunner.SingleThread {
+    fn call_outlined(fn_va: u64, args: [u64]) -> ()
+}
+
+/// Default no-op `OmpForkRunner` used when no guest executor is attached.
+pub layer OmpForkRunner.SingleThread: OmpForkRunner {
+    fn call_outlined(_fn_va: u64, _args: [u64]) -> () {}
+}
+
+// ---------------------------------------------------------------------------
+// Overflow-safe 65-bit iteration count (represents `0..=2^64`)
+// ---------------------------------------------------------------------------
+
+/// Unsigned count supporting the exact `[0, 2^64]` range needed when a 64-bit
+/// inclusive loop spans `0..=u64.MAX` (or `i64.MIN..=i64.MAX`) with `step == 1`.
+@derive(Copy, Default, Eq, Show)
+pub struct IterCount {
+    pub hi: u64 = 0
+    pub lo: u64 = 0
+}
+
+/// Return a zero `IterCount`.
+pub fn IterCount.zero() -> IterCount {
+    IterCount { hi: 0, lo: 0 }
+}
+
+/// Compute `1 + floor(span / step)` for `step > 0` without overflowing at `2^64`.
+pub fn IterCount.from_span(span: u64, step: u64) -> IterCount {
+    if step == 0 {
+        return IterCount.zero()
+    }
+    let q = span / step
+    if q == std.u64.MAX {
+        IterCount { hi: 1, lo: 0 }
+    } else {
+        IterCount { hi: 0, lo: q + 1 }
+    }
+}
+
+/// Return `true` iff `c == 0`.
+pub fn IterCount.is_zero(c: IterCount) -> bool {
+    c.hi == 0 && c.lo == 0
+}
+
+/// Divide `c` (`<= 2^64`) by `d > 0`, returning `(quotient, remainder)`.
+pub fn IterCount.div_rem_u64(c: IterCount, d: u64) -> (IterCount, u64) {
+    if d == 0 {
+        return (IterCount.zero(), 0)
+    }
+    if c.hi == 0 {
+        return (IterCount { hi: 0, lo: c.lo / d }, c.lo % d)
+    }
+    if d == 1 {
+        return (c, 0)
+    }
+    // For `c <= 2^64` and `d >= 2`, `c / d <= 2^63 < 2^64`, so the quotient fits in `u64`.
+    let wide = std.u64.Wide { hi: c.hi, lo: c.lo }
+    let (q, r): (u64, u64) = std.u64.div_rem_wide(wide, d) catch {
+        std.DivByZero { .. } => (0, 0)
+        std.Overflow { .. } => (std.u64.MAX, 0)
+    }
+    (IterCount { hi: 0, lo: q }, r)
+}
+
+/// Compute `ceil(c / d)` for `c <= 2^64` and `d > 0`.
+pub fn IterCount.div_ceil_u64(c: IterCount, d: u64) -> IterCount {
+    let (q, r) = c.div_rem_u64(d)
+    if r == 0 {
+        return q
+    }
+    if q.lo == std.u64.MAX {
+        IterCount { hi: q.hi + 1, lo: 0 }
+    } else {
+        IterCount { hi: q.hi, lo: q.lo + 1 }
+    }
+}
+
+/// Return `min(c, limit)`.
+pub fn IterCount.min_u64(c: IterCount, limit: u64) -> u64 {
+    if c.hi > 0 || c.lo > limit { limit } else { c.lo }
+}
+
+/// Return `c - take`, saturating at `0` if `take > c`.
+@overflow(wrap)
+pub fn IterCount.sub_u64(c: IterCount, take: u64) -> IterCount {
+    if take <= c.lo {
+        return IterCount { hi: c.hi, lo: c.lo - take }
+    }
+    if c.hi == 0 {
+        return IterCount.zero()
+    }
+    IterCount { hi: c.hi - 1, lo: c.lo - take }
+}
+
+/// Saturate `c` into `u64`.
+pub fn IterCount.sat_u64(c: IterCount) -> u64 {
+    if c.hi > 0 { std.u64.MAX } else { c.lo }
+}
+
+/// Saturate `c` into `u32`.
+pub fn IterCount.sat_u32(c: IterCount) -> u32 {
+    if c.hi > 0 || c.lo > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        c.lo.to_u32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-team, per-thread, and synchronization table records
+// ---------------------------------------------------------------------------
+
+/// Active dynamic/guided/runtime loop state bound to a `TeamFrame`.
+@derive(Default, Eq, Show)
+pub struct DynamicLoopState {
+    pub active: bool = false
+    pub kind: u32 = 0
+    pub is_64: bool = false
+    pub current: u64 = 0
+    pub last: u64 = 0
+    pub remaining: IterCount = IterCount { hi: 0, lo: 0 }
+    pub signed_step: u64 = 1
+    pub chunksize: u64 = 1
+    pub static_begin: u64 = 0
+    pub static_end: u64 = 0
+}
+
+/// Execution frame representing one implicit or explicit OpenMP team level.
+@derive(Default, Eq, Show)
+pub struct TeamFrame {
+    /// Actual number of threads executing in this team (`>= 1`).
+    pub num_threads: i32 = 1
+    /// Thread count requested by `num_threads(n)` or `omp_set_num_threads` (`>= 1`).
+    pub requested_threads: i32 = 1
+    /// Zero-based thread index within this team (`0 <= thread_num < num_threads`).
+    pub thread_num: i32 = 0
+    /// Whether this frame represents an active parallel region (`if != 0` and allowed to nest).
+    pub active: bool = false
+    /// Number of `#pragma omp single` constructs entered on this frame.
+    pub single_counter: u32 = 0
+    pub sections_gen: u32 = 0
+    pub sections_total: i32 = 0
+    pub sections_next: i32 = 0
+    pub dynamic_loop: DynamicLoopState = DynamicLoopState {
+        active: false
+        kind: 0
+        is_64: false
+        current: 0
+        last: 0
+        remaining: IterCount { hi: 0, lo: 0 }
+        signed_step: 1
+        chunksize: 1
+        static_begin: 0
+        static_end: 0
+    }
+    pub copyprivate_ptr: u64 = 0
+    pub ordered_active: bool = false
+    pub ordered_next: i32 = 0
+}
+
+/// Construct a default single-threaded root (non-parallel) `TeamFrame`.
+pub fn TeamFrame.root() -> TeamFrame {
+    TeamFrame {
+        num_threads: 1
+        requested_threads: 1
+        thread_num: 0
+        active: false
+        single_counter: 0
+        sections_gen: 0
+        sections_total: 0
+        sections_next: 0
+        dynamic_loop: DynamicLoopState.default()
+        copyprivate_ptr: 0
+        ordered_active: false
+        ordered_next: 0
+    }
+}
+
+/// Construct a `TeamFrame` for a team of `num_threads` workers at index `thread_num`.
+pub fn TeamFrame.for_team(
+    num_threads: i32,
+    requested_threads: i32,
+    thread_num: i32,
+    active: bool,
+) -> TeamFrame {
+    let nt = if num_threads >= 1 { num_threads } else { 1 }
+    let req = if requested_threads >= 1 { requested_threads } else { 1 }
+    let tid = if thread_num >= 0 && thread_num < nt { thread_num } else { 0 }
+    let frame = TeamFrame.root()
+    frame.num_threads = nt
+    frame.requested_threads = req
+    frame.thread_num = tid
+    frame.active = active
+    frame
+}
+
+/// Per-thread OpenMP team stack and one-shot `num_threads(n)` override.
+@derive(Eq, Show)
+pub struct ThreadContext {
+    pub root: TeamFrame
+    pub team_stack: Vec<TeamFrame>
+    pub pending_num_threads: Option<i32>
+}
+
+/// Construct an initial `ThreadContext` outside any parallel region.
+pub fn ThreadContext.new() -> ThreadContext {
+    ThreadContext {
+        root: TeamFrame.root()
+        team_stack: Vec.new()
+        pending_num_threads: .None
+    }
+}
+
+/// Ownership state for a simple lock, nestable lock, or critical section.
+@derive(Copy, Default, Eq, Show)
+pub struct LockEntry {
+    pub owner: Option<u64> = .None
+    pub depth: u32 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Owned runtime state
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free state for one guest `vcomp140.dll` OpenMP runtime instance.
+pub struct VcompState {
+    priv num_procs: i32
+    priv max_threads: i32
+    priv dynamic: bool
+    priv nested: bool
+    priv origin_ticks: u64
+    priv freq_hz: u64
+    priv active_tid: u64
+    priv threads: Map<u64, ThreadContext>
+    priv critsects: Map<u64, LockEntry>
+    priv locks: Map<u64, LockEntry>
+    priv nest_locks: Map<u64, LockEntry>
+    priv next_critsect_id: u64
+    priv next_lock_id: u64
+    priv next_nest_lock_id: u64
+    priv destroyed: bool
+}
+
+/// Create a `VcompState` anchored at the current monotonic hardware counter
+/// (`cntvct_el0`) and counter frequency (`cntfrq_el0`) with `DEFAULT_NUM_PROCS`.
+pub fn VcompState.new() -> VcompState needs { port_guest_mem.GuestMemSys } {
+    VcompState.with_num_procs(DEFAULT_NUM_PROCS)
+}
+
+/// Create a `VcompState` with an explicit processor count `num_procs` (clamped
+/// to `>= 1`) anchored at the current monotonic hardware counter.
+pub fn VcompState.with_num_procs(num_procs: i32) -> VcompState needs { port_guest_mem.GuestMemSys } {
+    VcompState.with_clock(num_procs, port_guest_mem.cntvct_ordered(), port_guest_mem.cntfrq())
+}
+
+/// Pure constructor taking explicit `num_procs`, starting tick count, and
+/// counter frequency (Hz) for deterministic tests and replay harnesses.
+pub fn VcompState.with_clock(num_procs: i32, origin_ticks: u64, freq_hz: u64) -> VcompState {
+    let procs = if num_procs >= 1 { num_procs } else { 1 }
+    VcompState {
+        num_procs: procs
+        max_threads: procs
+        dynamic: false
+        nested: false
+        origin_ticks
+        freq_hz
+        active_tid: DEFAULT_THREAD_ID
+        threads: Map.new()
+        critsects: Map.new()
+        locks: Map.new()
+        nest_locks: Map.new()
+        next_critsect_id: 1
+        next_lock_id: 1
+        next_nest_lock_id: 1
+        destroyed: false
+    }
+}
+
+/// Select the logical thread ID used for subsequent per-thread stack and lock
+/// operations (for example `port_guest_mem.thr_self_id()` in `port-runner`).
+pub fn VcompState.set_active_thread(mut state: VcompState, tid: u64) {
+    if state.destroyed {
+        return
+    }
+    state.active_tid = tid
+}
+
+/// Return the currently selected logical thread ID.
+pub fn VcompState.active_thread(state: VcompState) -> u64 {
+    state.active_tid
+}
+
+/// Return the starting monotonic tick count recorded when `state` was created.
+pub fn VcompState.origin_ticks(state: VcompState) -> u64 {
+    state.origin_ticks
+}
+
+/// Return the counter frequency in ticks per second (Hz) used by `state`.
+pub fn VcompState.freq_hz(state: VcompState) -> u64 {
+    state.freq_hz
+}
+
+/// Return `true` after `destroy` has been called on `state`.
+pub fn VcompState.is_destroyed(state: VcompState) -> bool {
+    state.destroyed
+}
+
+/// Return the pending one-shot `num_threads(n)` override on the active thread, if any.
+pub fn VcompState.pending_num_threads(state: VcompState) -> Option<i32> {
+    if state.destroyed {
+        return .None
+    }
+    let .Some(ctx) = state.threads.get_view(state.active_tid) else {
+        return .None
+    }
+    ctx.pending_num_threads
+}
+
+/// Return the `requested_threads` recorded for the active team frame.
+pub fn VcompState.current_requested_threads(state: VcompState) -> i32 {
+    current_frame_copy(state).requested_threads
+}
+
+/// Return the current active `TeamFrame` snapshot for the active thread.
+pub fn VcompState.current_frame(state: VcompState) -> TeamFrame {
+    current_frame_copy(state)
+}
+
+/// Return the number of tracked critical section entries.
+pub fn VcompState.critsect_count(state: VcompState) -> u64 {
+    state.critsects.len()
+}
+
+/// Return the number of initialized simple OpenMP locks.
+pub fn VcompState.lock_count(state: VcompState) -> u64 {
+    state.locks.len()
+}
+
+/// Return the number of initialized nestable OpenMP locks.
+pub fn VcompState.nest_lock_count(state: VcompState) -> u64 {
+    state.nest_locks.len()
+}
+
+/// Inspect a tracked critical section entry by its handle token.
+pub fn VcompState.critsect_state(state: VcompState, token: u64) -> Option<LockEntry> {
+    state.critsects.lookup(token)
+}
+
+/// Inspect a tracked simple lock entry by its handle token.
+pub fn VcompState.lock_state(state: VcompState, token: u64) -> Option<LockEntry> {
+    state.locks.lookup(token)
+}
+
+/// Inspect a tracked nestable lock entry by its handle token.
+pub fn VcompState.nest_lock_state(state: VcompState, token: u64) -> Option<LockEntry> {
+    state.nest_locks.lookup(token)
+}
+
+/// Release all per-thread team stacks, lock tables, and critical section
+/// entries. Safe to call more than once (idempotent).
+pub fn VcompState.destroy(mut state: VcompState) {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.threads.clear()
+    state.critsects.clear()
+    state.locks.clear()
+    state.nest_locks.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers shared with `api.blood` and `dispatch.blood`
+// ---------------------------------------------------------------------------
+
+priv fn take_thread_ctx(mut state: VcompState) -> ThreadContext {
+    state.threads.remove(state.active_tid) ?? ThreadContext.new()
+}
+
+priv fn put_thread_ctx(mut state: VcompState, move ctx: ThreadContext) {
+    state.threads.insert(state.active_tid, move ctx)
+}
+
+priv fn current_frame_copy(state: VcompState) -> TeamFrame {
+    if state.destroyed {
+        return TeamFrame.root()
+    }
+    let .Some(ctx) = state.threads.get_view(state.active_tid) else {
+        return TeamFrame.root()
+    }
+    let n = ctx.team_stack.len()
+    if n == 0 { ctx.root.clone() } else { ctx.team_stack[n - 1].clone() }
+}
+
+priv fn set_current_frame(mut state: VcompState, move frame: TeamFrame) {
+    if state.destroyed {
+        return
+    }
+    let ctx = take_thread_ctx(mut state)
+    let n = ctx.team_stack.len()
+    if n == 0 {
+        ctx.root = move frame
+    } else {
+        ctx.team_stack[n - 1] = move frame
+    }
+    put_thread_ctx(mut state, move ctx)
+}
+
+priv fn alloc_critsect_token(mut state: VcompState) -> Option<u64> {
+    if state.next_critsect_id > MAX_TOKEN_ID {
+        return .None
+    }
+    let id = state.next_critsect_id
+    state.next_critsect_id = id + 1
+    .Some(CRITSEC_TOKEN_TAG | id)
+}
+
+priv fn alloc_lock_token(mut state: VcompState) -> Option<u64> {
+    if state.next_lock_id > MAX_TOKEN_ID {
+        return .None
+    }
+    let id = state.next_lock_id
+    state.next_lock_id = id + 1
+    .Some(LOCK_TOKEN_TAG | id)
+}
+
+priv fn alloc_nest_lock_token(mut state: VcompState) -> Option<u64> {
+    if state.next_nest_lock_id > MAX_TOKEN_ID {
+        return .None
+    }
+    let id = state.next_nest_lock_id
+    state.next_nest_lock_id = id + 1
+    .Some(NEST_LOCK_TOKEN_TAG | id)
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    let res = try std.u64.checked_add(a, b)
+    res.ok()
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    let res = try std.u64.checked_mul(a, b)
+    res.ok()
+}
+
+/// Return `true` iff `[addr, addr + size)` is non-null and does not wrap `u64`.
+priv fn is_valid_guest_range(addr: u64, size: u64) -> bool {
+    if addr == 0 {
+        return false
+    }
+    if size == 0 {
+        return true
+    }
+    checked_add_u64(addr, size - 1).is_some()
+}
