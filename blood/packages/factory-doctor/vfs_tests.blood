@@ -1,0 +1,89 @@
+namespace factory_doctor.vfs
+
+test "vfs normalizes paths and rejects traversal and invalid prefixes" {
+    assert normalize_win_path("c:/Games/./App/../Data/file.bin")? == "C:\\Games\\Data\\file.bin"
+    assert normalize_win_path("C:\\")? == "C:\\"
+    assert normalize_win_path("\\\\?\\d:/Assets/tex.dds")? == "D:\\Assets\\tex.dds"
+    assert normalize_win_path("sub/dir/../a")? == "sub\\a"
+
+    // Reject '..' escaping drive root or relative root.
+    assert (try normalize_win_path("C:\\..\\Windows")) is .Err(.PathTraversal { .. })
+    assert (try normalize_win_path("C:\\a\\..\\..\\b")) is .Err(.PathTraversal { .. })
+    assert (try normalize_win_path("..\\escape")) is .Err(.PathTraversal { .. })
+    assert (try normalize_win_path("a\\..\\..\\escape")) is .Err(.PathTraversal { .. })
+
+    // Reject invalid drive letters, stacked device prefixes, and NUL bytes.
+    assert (try normalize_win_path("1:\\foo")) is .Err(.InvalidPath { .. })
+    assert (try normalize_win_path("\\\\?\\\\\\?\\C:\\foo")) is .Err(.InvalidPath { .. })
+    assert (try normalize_win_path("C:\\bad\0name")) is .Err(.InvalidPath { .. })
+
+    assert (try normalize_posix_path("/a/../../etc/passwd")) is .Err(.PathTraversal { .. })
+    assert normalize_posix_path("/a/b/../c/")? == "/a/c"
+    assert normalize_posix_path("/")? == "/"
+}
+
+test "vfs resolves translator root and shader cache fallbacks skipping empty vars" {
+    assert resolve_translator_root(.Some("/opt/tr"), .Some("/legacy"), .Some("/home/u")) == "/opt/tr"
+    assert resolve_translator_root(.Some(""), .Some("/legacy"), .Some("/home/u")) == "/legacy"
+    assert resolve_translator_root(.None, .Some(""), .Some("/home/u")) == "/home/u/Translator"
+    assert resolve_translator_root(.None, .None, .None) == "/tmp/Translator"
+
+    assert resolve_shader_cache_dir(.Some("/cache"), .None, .None, .None, .Some("/home/u")) == "/cache"
+    assert resolve_shader_cache_dir(.Some("off"), .Some("/leg_c"), .None, .None, .Some("/home/u")) == "/leg_c"
+    assert resolve_shader_cache_dir(.Some("0"), .Some(""), .None, .None, .Some("/home/u")) == "/home/u/Translator/ShaderCache"
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("TRANSLATOR_HOME", "")
+        std.sys.Env.Test.set("AW2_DRIVE_C", "/srv/tr")
+        assert default_translator_root() == "/srv/tr"
+        std.sys.Env.Test.unset("AW2_DRIVE_C")
+        assert default_translator_root() == "/home/tester/Translator"
+        assert default_shader_cache_dir() == "/home/tester/Translator/ShaderCache"
+    }
+}
+
+test "vfs resolves drives env vars case insensitive paths and rejects escape" {
+    provide { std.sys.MemFs } {
+        let tr = "/tmp/vfs_test/Translator"
+        let app = "/tmp/vfs_test/app_root"
+        std.sys.Fs.make_dir_all("$app/Shaders/Cache")?
+        ensure_drive_c_dirs(tr)?
+        assert port_manifest.is_directory("$tr/Windows/System32")
+        assert port_manifest.is_directory("$tr/AppData/Roaming")
+
+        let vfs = WinFs.with_standard_layout_for_user(tr, "player", .Some(app.clone()), .Some("C:\\Games\\TestApp"))?
+        vfs.add_mount_spec("D:\\Assets=$app")?
+        assert (try vfs.add_mount_spec("bad_no_equals")) is .Err(.InvalidPath { .. })
+        assert (try vfs.add_mount_spec("D:\\Empty=")) is .Err(.InvalidPath { .. })
+        assert (try vfs.add_mount("1:\\Bad", "/tmp", "bad")) is .Err(.InvalidPath { .. })
+
+        let r1 = vfs.to_host("shaders\\cache\\test.bin")?
+        assert r1 is .Some(h) && h.host_path == "$app/Shaders/Cache/test.bin"
+
+        let r2 = vfs.to_host("d:/assets/shaders/cache")?
+        assert r2 is .Some(h) && h.host_path == "$app/Shaders/Cache"
+
+        let r3 = vfs.to_host_lexical("%APPDATA%\\MyApp\\settings.ini")?
+        assert r3 is .Some(h) && h.host_path == "$tr/AppData/Roaming/MyApp/settings.ini"
+
+        let r4 = vfs.to_host_lexical("%userprofile%\\Documents\\save1.sav")?
+        assert r4 is .Some(h) && h.host_path == "$tr/Documents/save1.sav"
+
+        let r5 = vfs.to_host_lexical("%TEMP%\\compile.tmp")?
+        assert r5 is .Some(h) && h.host_path == "$tr/Temp/compile.tmp"
+
+        // Escaping past C:\ from C:\Games\TestApp must fail.
+        assert (try vfs.to_host("..\\..\\..\\etc\\passwd")) is .Err(.PathTraversal { .. })
+        assert (try vfs.to_host_lexical("C:\\..\\..\\etc\\passwd")) is .Err(.PathTraversal { .. })
+
+        // Unmounted drive returns None.
+        assert (vfs.to_host_lexical("Q:\\missing.txt")?).is_none()
+
+        // POSIX -> Windows round-trip respects segment boundaries.
+        assert vfs.to_win("$app/Shaders/Cache")? == .Some("C:\\Games\\TestApp\\Shaders\\Cache")
+        assert vfs.to_win("${app}2/other")? == .Some("Z:\\tmp\\vfs_test\\app_root2\\other")
+        assert vfs.to_win("$tr/Documents/a.txt")? == .Some("C:\\users\\player\\Documents\\a.txt")
+        assert vfs.to_win("/")? == .Some("Z:\\")
+    }
+}

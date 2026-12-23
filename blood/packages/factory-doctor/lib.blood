@@ -1,0 +1,317 @@
+/// Shared error type and small utility helpers for `factory_doctor`.
+///
+/// Submodules:
+/// - `factory_doctor.doctor`: canonical `db/*.tsv` and docs drift detection & fixes
+/// - `factory_doctor.report_diff`: structured diff between `port-runner` JSON boot reports
+/// - `factory_doctor.vfs`: Win32 virtual filesystem mount table and path router
+/// - `factory_doctor.dotnet`: .NET / CLR / Unity Mono / IL2CPP static inspection & R2R strip
+/// - `factory_doctor.readiness`: static PE import readiness over `Win32Database` & `DllRoutingTable`
+/// - `factory_doctor.anticheat`: static PE-import, section-entropy, and signature-path auditor
+/// - `factory_doctor.plist_xml`: strict Apple XML Property List 1.0 parser & emitter
+/// - `factory_doctor.ustar`: POSIX ustar / PAX tar reader, writer, and safe extractor
+/// - `factory_doctor.msi_cab`: MSI compound-file table reader and MS-CAB extractor
+namespace factory_doctor
+
+/// Typed error returned across `factory_doctor` submodules.
+@derive(Eq)
+pub enum DoctorError {
+    Io { path: str, message: str }
+    Catalog { message: str }
+    Json { message: str }
+    Pe { message: str }
+    Cfb { message: str }
+    Zlib { message: str }
+    InvalidPath { path: str, reason: str }
+    PathTraversal { path: str, reason: str }
+    InvalidPlist { message: str }
+    UnsupportedFormat { message: str }
+    InvalidArchive { message: str }
+    ChecksumMismatch { context: str, expected: u64, actual: u64 }
+    UnsupportedCompression { kind: u16, name: str }
+    LimitExceeded { context: str, actual: u64, limit: u64 }
+    NotFound { item: str }
+    FixBlocked { reason: str }
+}
+
+/// Format a `DoctorError` as a human-readable diagnostic string.
+pub fn DoctorError.to_string(err: DoctorError) -> str {
+    match err {
+        .Io { path, message } => {
+            if path.is_empty() { "I/O error: $message" } else { "$path: $message" }
+        }
+        .Catalog { message } => "catalog error: $message"
+        .Json { message } => "JSON error: $message"
+        .Pe { message } => "PE error: $message"
+        .Cfb { message } => "MS-CFB error: $message"
+        .Zlib { message } => "zlib error: $message"
+        .InvalidPath { path, reason } => "invalid path '$path': $reason"
+        .PathTraversal { path, reason } => "path traversal rejected '$path': $reason"
+        .InvalidPlist { message } => "invalid plist XML: $message"
+        .UnsupportedFormat { message } => "unsupported format: $message"
+        .InvalidArchive { message } => "invalid archive: $message"
+        .ChecksumMismatch { context, expected, actual } => {
+            "$context checksum mismatch (expected $expected, got $actual)"
+        }
+        .UnsupportedCompression { kind, name } => {
+            "unsupported compression type $kind ($name)"
+        }
+        .LimitExceeded { context, actual, limit } => {
+            "$context limit exceeded ($actual > $limit)"
+        }
+        .NotFound { item } => "not found: $item"
+        .FixBlocked { reason } => "fix blocked: $reason"
+    }
+}
+
+impl std.Show for DoctorError {
+    fn show(x: DoctorError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Convert `std.sys.IoKind` into a concise diagnostic label.
+pub fn io_kind_str(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected EOF"
+        .WouldBlock => "would block"
+        .Other { code } => "OS error $code"
+    }
+}
+
+/// True when `err` represents a missing filesystem entry.
+pub fn io_is_not_found(err: std.sys.IoError) -> bool {
+    err.kind is .NotFound
+}
+
+/// Map `std.sys.IoError` into `DoctorError.Io`.
+pub fn map_io_err(path: str, action: str, err: std.sys.IoError) -> DoctorError {
+    DoctorError.Io { path: path.clone(), message: "$action: ${io_kind_str(err.kind)}" }
+}
+
+/// Map `factory_catalogs.CatalogError` into `DoctorError.Catalog`.
+pub fn map_catalog_err(err: factory_catalogs.CatalogError) -> DoctorError {
+    DoctorError.Catalog { message: err.message.clone() }
+}
+
+/// Map `pe_image.PeError` into `DoctorError.Pe`.
+pub fn map_pe_err(err: pe_image.PeError) -> DoctorError {
+    DoctorError.Pe { message: err.to_string() }
+}
+
+/// Map `ms_cfb.CfbError` into `DoctorError.Cfb`.
+pub fn map_cfb_err(context: str, err: ms_cfb.CfbError) -> DoctorError {
+    let b = std.text.Builder.new()
+    if !context.is_empty() {
+        b.push_str(context)
+        b.push_str(": ")
+    }
+    b.push_show(err)
+    DoctorError.Cfb { message: b.finish() }
+}
+
+/// Map `port_bytes.BytesError` into `DoctorError.InvalidArchive`.
+pub fn map_bytes_err(context: str, err: port_bytes.BytesError) -> DoctorError {
+    let label = match err {
+        .UnexpectedEof => "unexpected EOF"
+        .InvalidUtf8 => "invalid UTF-8"
+        .InvalidUtf16 => "invalid UTF-16"
+        .InvalidGuid => "invalid GUID"
+        .InvalidAlignment => "invalid alignment"
+        .OutOfBounds => "out of bounds"
+        .Overflow => "integer overflow"
+    }
+    DoctorError.InvalidArchive { message: "$context: $label" }
+}
+
+/// Map `port_zlib.ZlibError` into `DoctorError.Zlib`.
+pub fn map_zlib_err(context: str, err: port_zlib.ZlibError) -> DoctorError {
+    let label = match err {
+        .StreamError => "stream error"
+        .DataError => "data error"
+        .MemError => "out of memory"
+        .BufError => "buffer error"
+        .VersionError => "version mismatch"
+        .NeedDict => "preset dictionary required"
+        .InvalidHandle => "invalid stream handle"
+    }
+    DoctorError.Zlib { message: "$context: $label" }
+}
+
+/// Return `true` when `s` contains an embedded NUL byte.
+pub fn contains_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0, s.len(), 0u8) < s.len()
+}
+
+/// Return `true` when two byte slices are byte-for-byte identical.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Append `val` zero-padded on the left to at least `width` decimal digits.
+pub fn push_u64_zero_pad(mut b: std.text.Builder, val: u64, width: u64) {
+    let digits = std.text.decimal_len(val)
+    if digits < width {
+        for _ in 0..(width - digits) {
+            b.push_byte('0')
+        }
+    }
+    b.push_u64(val)
+}
+
+/// Format `"before -> after (+d)"` with exact full-range `u64` arithmetic.
+pub fn fmt_delta_u64(before: u64, after: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_u64(before)
+    b.push_str(" -> ")
+    b.push_u64(after)
+    b.push_str(" (")
+    factory_catalogs.push_signed_delta_u64(mut b, before, after)
+    b.push_byte(')')
+    b.finish()
+}
+
+/// Split `s` on the first occurrence of ASCII byte `ch`, returning views `(left, right)`.
+pub fn split_once_byte_view(s: str, ch: u8) -> Option<(view str, view str)> from { s } {
+    let n = s.len()
+    let idx = std.text.find_byte_in(s, 0, n, ch)
+    if idx >= n { return .None }
+    .Some((s[0..idx], s[idx + 1..n]))
+}
+
+/// Split `s` on the last occurrence of `sep`, returning views `(left, right)`.
+pub fn rsplit_once_view(s: str, sep: str) -> Option<(view str, view str)> from { s } {
+    let sep_len = sep.len()
+    let n = s.len()
+    if sep_len == 0 || sep_len > n { return .None }
+    let pos: u64 = 0
+    let last: Option<u64> = .None
+    while pos + sep_len <= n {
+        let .Some(found) = std.text.find_sub_in(s, pos, n, sep) else { break }
+        last = .Some(found)
+        pos = found + 1
+    }
+    match last {
+        .Some(idx) => .Some((s[0..idx], s[idx + sep_len..n]))
+        .None => .None
+    }
+}
+
+/// Ensure parent directories exist for `path` (when `path` has a non-trivial parent).
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { DoctorError } {
+    if std.path.parent_view(path) is .Some(parent) && !parent.is_empty() && parent != "." && parent != "/" {
+        let dir = parent.to_owned()
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => fail map_io_err(dir, "create parent directory", e)
+        }
+    }
+}
+
+/// Read a file as raw bytes, returning `DoctorError.Io` on failure.
+pub fn read_bytes_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { DoctorError } {
+    if contains_nul(path) {
+        fail DoctorError.InvalidPath { path: path.clone(), reason: "contains NUL byte" }
+    }
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail map_io_err(path, "read", e)
+    }
+}
+
+/// Read a UTF-8 text file, returning `DoctorError.Io` on I/O or UTF-8 failure.
+pub fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { DoctorError } {
+    if contains_nul(path) {
+        fail DoctorError.InvalidPath { path: path.clone(), reason: "contains NUL byte" }
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail DoctorError.Io { path: path.clone(), message: "read: ${io_kind_str(kind)}" }
+        }
+        std.Malformed { .. } => {
+            fail DoctorError.Io { path: path.clone(), message: "read: invalid UTF-8" }
+        }
+    }
+}
+
+/// Write `bytes` to `path`, creating parent directories when needed.
+pub fn write_bytes_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { DoctorError } {
+    if path.is_empty() || contains_nul(path) {
+        fail DoctorError.InvalidPath { path: path.clone(), reason: "empty or contains NUL byte" }
+    }
+    ensure_parent_dir(path)?
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        e => fail map_io_err(path, "write", e)
+    }
+}
+
+/// Return the `FileKind` of `path` without following a trailing symlink (`.None` on error).
+pub fn lstat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => .Some(st.kind)
+        .Err(_) => .None
+    }
+}
+
+/// Count lines with Rust `str::lines().count()` semantics (`\n` or `\r\n`, omitting one trailing newline).
+pub fn count_lines(s: str) -> u64 {
+    let n = s.len()
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(s, pos, n, '\n')
+        count += 1
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    count
+}
+
+/// Copy a byte slice into a newly allocated `Vec<u8>`.
+pub fn slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Lowercase a single ASCII byte.
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Uppercase a single ASCII byte.
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+/// Deduplicate an already-sorted `Vec<str>` in place.
+pub fn dedup_sorted_strs(mut xs: Vec<str>) {
+    if xs.len() <= 1 { return }
+    let write: u64 = 1
+    for read in 1..xs.len() {
+        if xs[read] != xs[write - 1] {
+            if write != read {
+                xs[write] = xs[read].clone()
+            }
+            write += 1
+        }
+    }
+    xs.truncate(write)
+}

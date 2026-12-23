@@ -1,0 +1,853 @@
+/// Read-only MSI (Microsoft Installer) table reader and MS-CAB extractor.
+///
+/// Reuses:
+/// - `ms_cfb.CompoundFile` for OLE2 / MS-CFB container parsing
+/// - `port_bytes` for bounds-checked little-endian reads/writes and checked arithmetic
+/// - `std.compress.deflate` for plain non-dictionary raw DEFLATE (first MSZIP block)
+/// - `port_zlib` (`needs { port_zlib.Zlib }`) strictly for MSZIP 32 KiB cross-block
+///   preset-dictionary raw DEFLATE inflate (subsequent MSZIP blocks)
+///
+/// Returns `DoctorError.UnsupportedCompression` honestly for `Quantum` (2),
+/// `LZX` (3), and any other unknown `TCOMP_TYPE_*` — never fakes decompression.
+namespace factory_doctor.msi_cab
+
+pub const TCOMP_MASK_TYPE: u16 = 0x000F
+pub const TCOMP_TYPE_NONE: u16 = 0x0000
+pub const TCOMP_TYPE_MSZIP: u16 = 0x0001
+pub const TCOMP_TYPE_QUANTUM: u16 = 0x0002
+pub const TCOMP_TYPE_LZX: u16 = 0x0003
+
+priv const LONG_STRING_REFS_BIT: u32 = 0x8000_0000
+priv const TABLE_PREFIX_SCALAR: u32 = 0x4840
+priv const MSI_B64_ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
+priv const MSZIP_WINDOW_LEN: u64 = 32_768
+priv const MAX_MSI_ROWS: u64 = 65_536
+priv const CAB_IFOLDER_CONTINUED_FROM_PREV: u16 = 0xFFFD
+priv const CAB_IFOLDER_CONTINUED_TO_NEXT: u16 = 0xFFFE
+priv const CAB_IFOLDER_CONTINUED_PREV_AND_NEXT: u16 = 0xFFFF
+
+/// Return a human-readable name for an MS-CAB `TCOMP_TYPE_*` value (`ctype & 0xF`).
+pub fn compression_type_name(kind: u16) -> str {
+    match kind {
+        TCOMP_TYPE_NONE => "None"
+        TCOMP_TYPE_MSZIP => "MSZIP"
+        TCOMP_TYPE_QUANTUM => "Quantum"
+        TCOMP_TYPE_LZX => "LZX"
+        _ => "Unknown"
+    }
+}
+
+priv fn to_msi_b64(b: u8) -> Option<u32> {
+    let idx = std.text.find_byte_in(MSI_B64_ALPHABET, 0, 64, b)
+    if idx >= 64 { .None } else { .Some(idx.to_u32()) }
+}
+
+/// Encode an MSI table or stream name into its MS-CFB compressed-Unicode stream path.
+pub fn encode_stream_name(name: str, is_table: bool) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('/')
+    if is_table {
+        let _ = out.push_scalar(TABLE_PREFIX_SCALAR)
+    }
+    let chars: Vec<u32> = []
+    for cp in name.chars() {
+        let code: u32 = cp
+        chars.push(code)
+    }
+    let i: u64 = 0
+    while i < chars.len() {
+        let c1 = chars[i]
+        i += 1
+        if c1 < 128 {
+            if to_msi_b64(c1.to_u8()) is .Some(v1) {
+                if i < chars.len() && chars[i] < 128 {
+                    if to_msi_b64(chars[i].to_u8()) is .Some(v2) {
+                        let _ = out.push_scalar(0x3800u32 + (v2 << 6) + v1)
+                        i += 1
+                        continue
+                    }
+                }
+                let _ = out.push_scalar(0x4800u32 + v1)
+                continue
+            }
+        }
+        let _ = out.push_scalar(c1)
+    }
+    out.finish()
+}
+
+/// Decode MSI/CAB bytes as UTF-8 (when `codepage == 65001` or valid UTF-8),
+/// falling back to Windows-1252 via `std.text.push_windows_1252`.
+pub fn decode_msi_bytes(codepage: u32, bytes: [u8]) -> str {
+    if codepage == 65001 {
+        return std.text.from_utf8_lossy(bytes)
+    }
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(s) {
+        return s
+    }
+    let out: str = ""
+    std.text.push_windows_1252(mut out, bytes)
+    out
+}
+
+priv fn rd_u8(d: [u8], o: u64) -> u8 fails { factory_doctor.DoctorError } {
+    try { port_bytes.read_u8(d, o)? } catch { e => fail factory_doctor.map_bytes_err("MSI/CAB read_u8", e) }
+}
+
+priv fn rd_u16(d: [u8], o: u64) -> u16 fails { factory_doctor.DoctorError } {
+    try { port_bytes.read_u16_le(d, o)? } catch { e => fail factory_doctor.map_bytes_err("MSI/CAB read_u16", e) }
+}
+
+priv fn rd_u32(d: [u8], o: u64) -> u32 fails { factory_doctor.DoctorError } {
+    try { port_bytes.read_u32_le(d, o)? } catch { e => fail factory_doctor.map_bytes_err("MSI/CAB read_u32", e) }
+}
+
+priv fn chk_add(a: u64, b: u64, ctx: str) -> u64 fails { factory_doctor.DoctorError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { e => fail factory_doctor.map_bytes_err(ctx, e) }
+}
+
+@derive(Copy, Eq)
+priv enum ColType {
+    Int16
+    Int32
+    Str
+    Binary
+}
+
+priv fn col_type_from_bits(bits: i32) -> ColType fails { factory_doctor.DoctorError } {
+    let size = (bits & 0xFF)
+    let masked = bits & (std.i32.MAX ^ 0x1000)
+    if (bits & (std.i32.MAX ^ 0x1000)) == 0x0900 && bits >= 0 {
+        .Binary
+    } else if (bits & 0x0800) != 0 {
+        .Str
+    } else if size == 4 {
+        if (bits & 0x0400) == 0 { .Int32 } else { .Binary }
+    } else if size >= 0 && size <= 2 && masked >= 0 {
+        .Int16
+    } else {
+        fail factory_doctor.DoctorError.InvalidArchive {
+            message: "unsupported MSI column type bits $bits"
+        }
+    }
+}
+
+priv fn col_type_width(ty: ColType, long_refs: bool) -> u64 {
+    match ty {
+        .Int16 | .Binary => 2
+        .Int32 => 4
+        .Str => if long_refs { 3 } else { 2 }
+    }
+}
+
+/// One typed cell decoded from an MSI database table.
+@derive(Eq, Show)
+pub enum MsiCell {
+    Null
+    Int(i32)
+    Str(str)
+}
+
+pub fn MsiCell.as_str(c: MsiCell) -> Option<view str> from { c } {
+    match c {
+        .Str(s) => .Some(s)
+        _ => .None
+    }
+}
+
+pub fn MsiCell.as_int(c: MsiCell) -> Option<i32> {
+    match c {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv struct MsiColumn {
+    pub table: str
+    pub num: i32
+    pub name: str
+    pub ty: ColType
+}
+
+/// Read-only MSI compound-file package.
+pub struct MsiPackage {
+    priv cfb: ms_cfb.CompoundFile<ms_cfb.Buffer>
+    priv long_refs: bool
+    priv strings: Vec<str>
+    priv columns: Vec<MsiColumn>
+}
+
+priv fn read_cfb_stream(
+    cfb: ms_cfb.CompoundFile<ms_cfb.Buffer>,
+    name: str,
+    is_table: bool,
+) -> Vec<u8> fails { factory_doctor.DoctorError } {
+    let encoded = encode_stream_name(name, is_table)
+    let stream = try {
+        cfb.open_stream(encoded)?
+    } catch {
+        e => {
+            if e is .NotFound {
+                fail factory_doctor.DoctorError.NotFound { item: "MSI stream $name" }
+            }
+            fail factory_doctor.map_cfb_err("open MSI stream $name", e)
+        }
+    }
+    let out: Vec<u8> = []
+    let _ = try {
+        stream.read_to_end(mut out)?
+    } catch {
+        e => fail factory_doctor.map_cfb_err("read MSI stream $name", e)
+    }
+    out
+}
+
+priv fn decode_table(
+    data: [u8],
+    schema: [ColType],
+    long_refs: bool,
+    strings: [str],
+) -> Vec<Vec<MsiCell>> fails { factory_doctor.DoctorError } {
+    let row_width: u64 = 0
+    for ty in schema {
+        row_width = chk_add(row_width, col_type_width(ty, long_refs), "MSI row width")?
+    }
+    if row_width == 0 || data.is_empty() {
+        return []
+    }
+    if (data.len() % row_width) != 0 {
+        fail factory_doctor.DoctorError.InvalidArchive {
+            message: "invalid MSI table stream size (${data.len()} bytes, row width $row_width)"
+        }
+    }
+    let num_rows = data.len() / row_width
+    if num_rows > MAX_MSI_ROWS {
+        fail factory_doctor.DoctorError.LimitExceeded {
+            context: "MSI table row count"
+            actual: num_rows
+            limit: MAX_MSI_ROWS
+        }
+    }
+    let rows: Vec<Vec<MsiCell>> = Vec.with_capacity(num_rows)
+    for _ in 0..num_rows {
+        let row: Vec<MsiCell> = Vec.with_capacity(schema.len())
+        for _ in 0..schema.len() {
+            row.push(.Null)
+        }
+        rows.push(move row)
+    }
+    let pos: u64 = 0
+    for ci in 0..schema.len() {
+        let ty = schema[ci]
+        for ri in 0..num_rows {
+            rows[ri][ci] = match ty {
+                .Int16 => {
+                    let v = rd_u16(data, pos)?
+                    pos = chk_add(pos, 2, "MSI int16")?
+                    if v == 0 { .Null } else { .Int((v ^ 0x8000u16).to_i16().to_i32()) }
+                }
+                .Int32 => {
+                    let v = rd_u32(data, pos)?
+                    pos = chk_add(pos, 4, "MSI int32")?
+                    if v == 0 { .Null } else { .Int((v ^ 0x8000_0000u32).to_i32()) }
+                }
+                .Str => {
+                    let idx = rd_u16(data, pos)?.to_u32()
+                    pos = chk_add(pos, 2, "MSI str ref")?
+                    if long_refs {
+                        let hi = rd_u8(data, pos)?.to_u32()
+                        idx |= hi << 16
+                        pos = chk_add(pos, 1, "MSI long str ref")?
+                    }
+                    if idx == 0 {
+                        .Null
+                    } else {
+                        let si = (idx - 1).to_u64()
+                        if si >= strings.len() {
+                            fail factory_doctor.DoctorError.InvalidArchive {
+                                message: "MSI string ref $idx out of bounds"
+                            }
+                        }
+                        .Str(strings[si].clone())
+                    }
+                }
+                .Binary => {
+                    pos = chk_add(pos, 2, "MSI binary ref")?
+                    .Null
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Open an MSI package from owned in-memory bytes (pure).
+pub fn MsiPackage.from_bytes(move data: Vec<u8>) -> MsiPackage fails { factory_doctor.DoctorError } {
+    let cfb = try {
+        ms_cfb.CompoundFile.open(ms_cfb.Buffer.from_vec(move data))?
+    } catch {
+        e => fail factory_doctor.map_cfb_err("open MSI compound file", e)
+    }
+    let pool = read_cfb_stream(cfb, "_StringPool", true)?
+    let sdata = read_cfb_stream(cfb, "_StringData", true)?
+    let hdr = rd_u32(pool, 0)?
+    let long_refs = (hdr & LONG_STRING_REFS_BIT) != 0
+    let codepage = hdr & (std.u32.MAX ^ LONG_STRING_REFS_BIT)
+    let pos: u64 = 4
+    let data_pos: u64 = 0
+    let strings: Vec<str> = []
+    while pos < pool.len() {
+        if pool.len() - pos < 4 {
+            fail factory_doctor.DoctorError.InvalidArchive {
+                message: "truncated trailing bytes in MSI _StringPool"
+            }
+        }
+        let len = rd_u16(pool, pos)?.to_u32()
+        let refcount = rd_u16(pool, pos + 2)?
+        pos += 4
+        if len == 0 && refcount > 0 {
+            len = rd_u32(pool, pos)?
+            pos += 4
+        }
+        let end = chk_add(data_pos, len.to_u64(), "MSI _StringData offset")?
+        if end > sdata.len() {
+            fail factory_doctor.DoctorError.InvalidArchive {
+                message: "MSI _StringData slice out of bounds"
+            }
+        }
+        strings.push(decode_msi_bytes(codepage, sdata[data_pos..end]))
+        data_pos = end
+    }
+    let col_bytes = read_cfb_stream(cfb, "_Columns", true)?
+    let col_schema: [ColType; 4] = [.Str, .Int16, .Str, .Int16]
+    let raw_cols = decode_table(col_bytes, col_schema, long_refs, strings)?
+    let columns: Vec<MsiColumn> = Vec.with_capacity(raw_cols.len())
+    for row in raw_cols {
+        let .Some(t) = row[0].as_str() else {
+            fail factory_doctor.DoctorError.InvalidArchive { message: "null _Columns.Table" }
+        }
+        let .Some(num) = row[1].as_int() else {
+            fail factory_doctor.DoctorError.InvalidArchive { message: "null _Columns.Number" }
+        }
+        let .Some(cname) = row[2].as_str() else {
+            fail factory_doctor.DoctorError.InvalidArchive { message: "null _Columns.Name" }
+        }
+        let .Some(bits) = row[3].as_int() else {
+            fail factory_doctor.DoctorError.InvalidArchive { message: "null _Columns.Type" }
+        }
+        columns.push(MsiColumn {
+            table: t.to_owned()
+            num
+            name: cname.to_owned()
+            ty: col_type_from_bits(bits)?
+        })
+    }
+    MsiPackage { cfb: move cfb, long_refs, strings: move strings, columns: move columns }
+}
+
+/// Open an MSI package from disk via `std.sys.Fs`.
+pub fn MsiPackage.open(path: str) -> MsiPackage needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let bytes = factory_doctor.read_bytes_file(path)?
+    MsiPackage.from_bytes(move bytes)?
+}
+
+/// Query `wanted` columns from `table` in column-number schema order.
+pub fn MsiPackage.select(
+    pkg: MsiPackage,
+    table: str,
+    wanted: [str],
+) -> Vec<Vec<MsiCell>> fails { factory_doctor.DoctorError } {
+    let cols: Vec<(i32, str, ColType)> = []
+    for c in pkg.columns {
+        if c.table == table {
+            cols.push((c.num, c.name.clone(), c.ty))
+        }
+    }
+    if cols.is_empty() {
+        fail factory_doctor.DoctorError.NotFound { item: "MSI table $table" }
+    }
+    cols.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let indices: Vec<u64> = Vec.with_capacity(wanted.len())
+    for w in wanted {
+        let found: Option<u64> = .None
+        for i in 0..cols.len() {
+            if cols[i].1 == w {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail factory_doctor.DoctorError.NotFound { item: "MSI column $table.$w" }
+        }
+        indices.push(idx)
+    }
+    let schema: Vec<ColType> = Vec.with_capacity(cols.len())
+    for c in cols { schema.push(c.2) }
+    let bytes = read_cfb_stream(pkg.cfb, table, true)?
+    let rows = decode_table(bytes, schema, pkg.long_refs, pkg.strings)?
+    let out: Vec<Vec<MsiCell>> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let proj: Vec<MsiCell> = Vec.with_capacity(indices.len())
+        for idx in indices {
+            proj.push(row[idx].clone())
+        }
+        out.push(move proj)
+    }
+    out
+}
+
+/// Read a non-table embedded stream (such as an embedded `.cab`) from the MSI.
+pub fn MsiPackage.read_stream(pkg: MsiPackage, name: str) -> Vec<u8> fails { factory_doctor.DoctorError } {
+    read_cfb_stream(pkg.cfb, name, false)?
+}
+
+/// Return sorted distinct table names defined in `_Columns`.
+pub fn MsiPackage.tables(pkg: MsiPackage) -> Vec<str> {
+    let set: Set<str> = Set.new()
+    for c in pkg.columns {
+        let _ = set.insert_str_view(c.table)
+    }
+    port_manifest.sorted_set_items(set)
+}
+
+/// Extract a member from an embedded CAB stream inside this MSI (stripping any leading `#`).
+pub fn MsiPackage.extract_embedded_cab_file(
+    pkg: MsiPackage,
+    stream_name: str,
+    member_name: str,
+    max_size: u64,
+) -> Vec<u8> needs { port_zlib.Zlib } fails { factory_doctor.DoctorError } {
+    let clean = port_manifest.strip_prefix_view(stream_name, "#") ?? stream_name[0..stream_name.len()]
+    let cab = pkg.read_stream(clean)?
+    extract_cab_file(cab, member_name, max_size)?
+}
+
+// ---------------------------------------------------------------------------
+// MS-CAB
+// ---------------------------------------------------------------------------
+
+/// Compute the MS-CAB `CFDATA` XOR checksum over `data` (MS-CAB §2.1 `CSUMCompute`).
+pub fn cab_checksum(data: [u8]) -> u32 {
+    let csum: u32 = 0
+    let n = data.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        csum ^= std.bytes.load_u32_le(data, i)
+        i += 4
+    }
+    let rem = n - i
+    let tail: u32 = match rem {
+        3 => (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8) | data[i + 2].to_u32()
+        2 => (data[i].to_u32() << 8) | data[i + 1].to_u32()
+        1 => data[i].to_u32()
+        _ => 0
+    }
+    csum ^ tail
+}
+
+priv fn read_cstr(data: [u8], mut pos: u64) -> [u8] from { data } fails { factory_doctor.DoctorError } {
+    if pos > data.len() {
+        fail factory_doctor.DoctorError.InvalidArchive { message: "truncated CAB string" }
+    }
+    let nul = std.bytes.find_byte(data, pos, data.len(), 0u8)
+    if nul >= data.len() {
+        fail factory_doctor.DoctorError.InvalidArchive { message: "unterminated CAB string" }
+    }
+    let out = data[pos..nul]
+    pos = nul + 1
+    out
+}
+
+@derive(Copy, Eq)
+priv struct CabFolder {
+    pub data_offset: u64
+    pub num_blocks: u64
+    pub ctype: u16
+}
+
+priv struct ParsedCab {
+    pub cb_data_reserve: u64
+    pub folders: Vec<CabFolder>
+    pub files: Vec<CabFileEntry>
+}
+
+/// Metadata for a single file entry inside an MS-CAB archive.
+@derive(Eq, Show)
+pub struct CabFileEntry {
+    pub name: str
+    pub size: u32
+    pub folder_offset: u32
+    pub folder_index: u16
+    pub date: u16
+    pub time: u16
+    pub attribs: u16
+    pub compression_type: u16
+}
+
+priv fn parse_cab(cab: [u8]) -> ParsedCab fails { factory_doctor.DoctorError } {
+    if cab.len() < 36 || !factory_doctor.bytes_eq(cab[0..4], b"MSCF") {
+        fail factory_doctor.DoctorError.InvalidArchive { message: "invalid CAB signature" }
+    }
+    let cb_cabinet = rd_u32(cab, 8)?.to_u64()
+    if cb_cabinet < 36 || cb_cabinet > cab.len() {
+        fail factory_doctor.DoctorError.InvalidArchive {
+            message: "invalid or truncated CAB cbCabinet ($cb_cabinet bytes vs ${cab.len()} available)"
+        }
+    }
+    let coff_files = rd_u32(cab, 16)?.to_u64()
+    let ver_minor = rd_u8(cab, 24)?
+    let ver_major = rd_u8(cab, 25)?
+    if ver_major != 1 || ver_minor != 3 {
+        fail factory_doctor.DoctorError.UnsupportedFormat {
+            message: "unsupported CAB version $ver_major.$ver_minor (expected 1.3)"
+        }
+    }
+    let num_folders = rd_u16(cab, 26)?.to_u64()
+    let num_files = rd_u16(cab, 28)?.to_u64()
+    let flags = rd_u16(cab, 30)?
+
+    let pos: u64 = 36
+    let cb_folder: u64 = 0
+    let cb_data: u64 = 0
+    if (flags & 0x0004) != 0 {
+        let cb_header = rd_u16(cab, pos)?.to_u64()
+        cb_folder = rd_u8(cab, pos + 2)?.to_u64()
+        cb_data = rd_u8(cab, pos + 3)?.to_u64()
+        pos = chk_add(pos, chk_add(4, cb_header, "CAB header reserve")?, "CAB header reserve")?
+        if pos > cb_cabinet {
+            fail factory_doctor.DoctorError.InvalidArchive { message: "CAB header reserve out of bounds" }
+        }
+    }
+    if (flags & 0x0001) != 0 {
+        let _ = read_cstr(cab, mut pos)?
+        let _ = read_cstr(cab, mut pos)?
+    }
+    if (flags & 0x0002) != 0 {
+        let _ = read_cstr(cab, mut pos)?
+        let _ = read_cstr(cab, mut pos)?
+    }
+
+    let folder_stride = chk_add(8, cb_folder, "CAB folder stride")?
+    let folders: Vec<CabFolder> = Vec.with_capacity(std.num.min(num_folders, 1024))
+    for _ in 0..num_folders {
+        let next_pos = chk_add(pos, folder_stride, "CAB folder entry")?
+        if next_pos > cb_cabinet {
+            fail factory_doctor.DoctorError.InvalidArchive { message: "CAB folder entry out of bounds" }
+        }
+        let start = rd_u32(cab, pos)?.to_u64()
+        let blocks = rd_u16(cab, pos + 4)?.to_u64()
+        let ctype = rd_u16(cab, pos + 6)?
+        folders.push(CabFolder { data_offset: start, num_blocks: blocks, ctype })
+        pos = next_pos
+    }
+
+    let fpos = coff_files
+    let files: Vec<CabFileEntry> = Vec.with_capacity(std.num.min(num_files, 1024))
+    for _ in 0..num_files {
+        let hdr_end = chk_add(fpos, 16, "CAB CFFILE header")?
+        if hdr_end > cb_cabinet {
+            fail factory_doctor.DoctorError.InvalidArchive { message: "CAB CFFILE header out of bounds" }
+        }
+        let cb_file = rd_u32(cab, fpos)?
+        let uoff = rd_u32(cab, fpos + 4)?
+        let ifolder = rd_u16(cab, fpos + 8)?
+        let date = rd_u16(cab, fpos + 10)?
+        let time = rd_u16(cab, fpos + 12)?
+        let attribs = rd_u16(cab, fpos + 14)?
+        fpos = hdr_end
+        let name_bytes = read_cstr(cab[0..cb_cabinet], mut fpos)?
+        let cp: u32 = if (attribs & 0x0080) != 0 { 65001 } else { 1252 }
+        let name = decode_msi_bytes(cp, name_bytes)
+        let ctype: u16 = if ifolder.to_u64() < folders.len() {
+            folders[ifolder.to_u64()].ctype & TCOMP_MASK_TYPE
+        } else {
+            0xFFFF
+        }
+        files.push(CabFileEntry {
+            name: move name
+            size: cb_file
+            folder_offset: uoff
+            folder_index: ifolder
+            date
+            time
+            attribs
+            compression_type: ctype
+        })
+    }
+
+    ParsedCab { cb_data_reserve: cb_data, folders: move folders, files: move files }
+}
+
+/// List all file entries inside an in-memory MS-CAB archive (pure, no decompression).
+pub fn list_cab_files(cab: [u8]) -> Vec<CabFileEntry> fails { factory_doctor.DoctorError } {
+    parse_cab(cab)?.files
+}
+
+priv fn find_cab_target(
+    parsed: ParsedCab,
+    wanted: str,
+    max_size: u64,
+) -> (u64, u64, CabFolder) fails { factory_doctor.DoctorError } {
+    let found: Option<u64> = .None
+    for i in 0..parsed.files.len() {
+        if parsed.files[i].name == wanted {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        fail factory_doctor.DoctorError.NotFound { item: "CAB member '$wanted'" }
+    }
+    let ent = parsed.files[idx]
+    let cb_file = ent.size.to_u64()
+    let uoff = ent.folder_offset.to_u64()
+    if cb_file > max_size {
+        fail factory_doctor.DoctorError.LimitExceeded {
+            context: "CAB member '$wanted'"
+            actual: cb_file
+            limit: max_size
+        }
+    }
+    if ent.folder_index == CAB_IFOLDER_CONTINUED_FROM_PREV
+        || ent.folder_index == CAB_IFOLDER_CONTINUED_TO_NEXT
+        || ent.folder_index == CAB_IFOLDER_CONTINUED_PREV_AND_NEXT
+    {
+        fail factory_doctor.DoctorError.UnsupportedFormat {
+            message: "multi-volume CAB folder continuation (${ent.folder_index}) is not supported"
+        }
+    }
+    let fi = ent.folder_index.to_u64()
+    if fi >= parsed.folders.len() {
+        fail factory_doctor.DoctorError.InvalidArchive {
+            message: "CAB member '$wanted' references out-of-range folder $fi"
+        }
+    }
+    (cb_file, uoff, parsed.folders[fi])
+}
+
+priv fn verify_cfdata_block(
+    cab: [u8],
+    bpos: u64,
+    cb_data: u64,
+) -> ([u8], u64, u64) from { cab } fails { factory_doctor.DoctorError } {
+    let csum = rd_u32(cab, bpos)?
+    let comp_len = rd_u16(cab, bpos + 4)?.to_u64()
+    let uncomp_len = rd_u16(cab, bpos + 6)?.to_u64()
+    let res_start = chk_add(bpos, 8, "CAB CFDATA header")?
+    let data_start = chk_add(res_start, cb_data, "CAB CFDATA reserve")?
+    let data_end = chk_add(data_start, comp_len, "CAB CFDATA payload")?
+    if data_end > cab.len() {
+        fail factory_doctor.DoctorError.InvalidArchive { message: "CAB CFDATA payload out of bounds" }
+    }
+    if csum != 0 {
+        let actual = cab_checksum(cab[res_start..data_end]) ^ (comp_len.to_u32() | (uncomp_len.to_u32() << 16))
+        if actual != csum {
+            fail factory_doctor.DoctorError.ChecksumMismatch {
+                context: "CAB CFDATA"
+                expected: csum.to_u64()
+                actual: actual.to_u64()
+            }
+        }
+    }
+    (cab[data_start..data_end], uncomp_len, data_end)
+}
+
+priv fn inflate_raw_with_dict(
+    payload: [u8],
+    dict: [u8],
+    expected: u64,
+) -> Vec<u8> needs { port_zlib.Zlib } fails { factory_doctor.DoctorError } {
+    if dict.is_empty() {
+        // Plain non-dictionary raw DEFLATE: use std.compress.deflate directly.
+        let out = try {
+            std.compress.deflate.inflate_raw(payload, expected)?
+        } catch {
+            e => {
+                let msg = match e {
+                    .OutputTooLarge => "MSZIP block exceeded expected uncompressed size"
+                    .Truncated => "truncated MSZIP raw deflate block"
+                    .Malformed => "malformed MSZIP raw deflate block"
+                    .ChecksumMismatch => "MSZIP deflate checksum mismatch"
+                    .BlockLimit => "MSZIP deflate block limit exceeded"
+                    .UnsupportedDictionary => "unexpected deflate dictionary"
+                }
+                fail factory_doctor.DoctorError.InvalidArchive { message: msg }
+            }
+        }
+        if out.len() != expected {
+            fail factory_doctor.DoctorError.InvalidArchive {
+                message: "MSZIP block size mismatch (got ${out.len()}, expected $expected)"
+            }
+        }
+        return out
+    }
+
+    // Cross-block 32 KiB preset-dictionary raw DEFLATE via port_zlib.
+    let inf = try {
+        port_zlib.Inflater.new(port_zlib.WINDOW_BITS_RAW)?
+    } catch {
+        e => fail factory_doctor.map_zlib_err("MSZIP inflate_new", e)
+    }
+    let res = try {
+        inf.set_dictionary(dict)?
+        let out = std.bytes.Bytes.zeroed(expected + 1)
+        let in_off: u64 = 0
+        let out_off: u64 = 0
+        loop {
+            let dst = out.slice_mut(out_off, expected + 1)
+            let r = inf.step(payload[in_off..payload.len()], mut dst, .NoFlush)?
+            in_off += r.consumed
+            out_off += r.written
+            if out_off > expected {
+                fail port_zlib.ZlibError.BufError
+            }
+            match r.status {
+                .StreamEnd => break
+                .NeedDict => fail port_zlib.ZlibError.NeedDict
+                .Ok => {
+                    if r.consumed == 0 && r.written == 0 {
+                        fail port_zlib.ZlibError.BufError
+                    }
+                }
+            }
+        }
+        let vec = std.bytes.Bytes.into_vec(move out)
+        vec.truncate(out_off)
+        vec
+    }
+    match res {
+        .Ok(vec) => {
+            try { inf.close()? } catch { e => fail factory_doctor.map_zlib_err("MSZIP inflate_close", e) }
+            if vec.len() != expected {
+                fail factory_doctor.DoctorError.InvalidArchive {
+                    message: "MSZIP block size mismatch (got ${vec.len()}, expected $expected)"
+                }
+            }
+            vec
+        }
+        .Err(e) => {
+            inf.release()
+            fail factory_doctor.map_zlib_err("MSZIP inflate", e)
+        }
+    }
+}
+
+priv fn update_history(mut history: Vec<u8>, block: [u8]) {
+    if block.len() >= MSZIP_WINDOW_LEN {
+        let start = block.len() - MSZIP_WINDOW_LEN
+        history = factory_doctor.slice_to_vec(block[start..block.len()])
+        return
+    }
+    let combined = history.len() + block.len()
+    let drop = if combined > MSZIP_WINDOW_LEN { combined - MSZIP_WINDOW_LEN } else { 0 }
+    let next = std.bytes.Bytes.with_capacity(combined - drop)
+    if drop < history.len() {
+        next.push_bytes(history[drop..history.len()])
+    }
+    next.push_bytes(block)
+    history = std.bytes.Bytes.into_vec(move next)
+}
+
+priv fn append_overlap(
+    mut out: std.bytes.Bytes,
+    block: [u8],
+    folder_off: u64,
+    uoff: u64,
+    want_end: u64,
+) {
+    let block_end = folder_off + block.len()
+    if block_end > uoff && folder_off < want_end {
+        let lo = if uoff > folder_off { uoff - folder_off } else { 0 }
+        let hi = std.num.min(want_end, block_end) - folder_off
+        out.push_bytes(block[lo..hi])
+    }
+}
+
+/// Extract an uncompressed (`TCOMP_TYPE_NONE`) member from an in-memory MS-CAB
+/// archive without requiring `port_zlib.Zlib` (pure).
+pub fn extract_cab_file_uncompressed(
+    cab: [u8],
+    wanted: str,
+    max_size: u64,
+) -> Vec<u8> fails { factory_doctor.DoctorError } {
+    let parsed = parse_cab(cab)?
+    let (cb_file, uoff, folder) = find_cab_target(parsed, wanted, max_size)?
+    let kind = folder.ctype & TCOMP_MASK_TYPE
+    if kind != TCOMP_TYPE_NONE {
+        fail factory_doctor.DoctorError.UnsupportedCompression {
+            kind
+            name: compression_type_name(kind)
+        }
+    }
+    let want_end = chk_add(uoff, cb_file, "CAB member offset")?
+    let out = std.bytes.Bytes.with_capacity(cb_file)
+    let bpos = folder.data_offset
+    let folder_off: u64 = 0
+    for _ in 0..folder.num_blocks {
+        if out.len() == cb_file { break }
+        let (payload, uncomp_len, next_bpos) = verify_cfdata_block(cab, bpos, parsed.cb_data_reserve)?
+        if payload.len() != uncomp_len {
+            fail factory_doctor.DoctorError.InvalidArchive { message: "CAB uncompressed block size mismatch" }
+        }
+        append_overlap(mut out, payload, folder_off, uoff, want_end)
+        folder_off = chk_add(folder_off, uncomp_len, "CAB folder offset")?
+        bpos = next_bpos
+    }
+    if out.len() != cb_file {
+        fail factory_doctor.DoctorError.InvalidArchive { message: "truncated CAB folder for '$wanted'" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Extract a single named member from an in-memory MS-CAB archive supporting
+/// `TCOMP_TYPE_NONE` (uncompressed) and `TCOMP_TYPE_MSZIP` (with 32 KiB
+/// cross-block preset-dictionary sliding window).
+///
+/// Fails with `DoctorError.UnsupportedCompression` for `Quantum`, `LZX`, or
+/// any unknown compression type.
+pub fn extract_cab_file(
+    cab: [u8],
+    wanted: str,
+    max_size: u64,
+) -> Vec<u8> needs { port_zlib.Zlib } fails { factory_doctor.DoctorError } {
+    let parsed = parse_cab(cab)?
+    let (cb_file, uoff, folder) = find_cab_target(parsed, wanted, max_size)?
+    let kind = folder.ctype & TCOMP_MASK_TYPE
+    if kind == TCOMP_TYPE_NONE {
+        return extract_cab_file_uncompressed(cab, wanted, max_size)?
+    }
+    if kind != TCOMP_TYPE_MSZIP {
+        fail factory_doctor.DoctorError.UnsupportedCompression {
+            kind
+            name: compression_type_name(kind)
+        }
+    }
+    let want_end = chk_add(uoff, cb_file, "CAB member offset")?
+    let out = std.bytes.Bytes.with_capacity(cb_file)
+    let history: Vec<u8> = []
+    let bpos = folder.data_offset
+    let folder_off: u64 = 0
+    for _ in 0..folder.num_blocks {
+        if out.len() == cb_file { break }
+        let (payload, uncomp_len, next_bpos) = verify_cfdata_block(cab, bpos, parsed.cb_data_reserve)?
+        if uncomp_len > MSZIP_WINDOW_LEN {
+            fail factory_doctor.DoctorError.InvalidArchive {
+                message: "MSZIP CFDATA uncompressed length $uncomp_len exceeds 32768"
+            }
+        }
+        if payload.len() < 2 || payload[0] != 'C' || payload[1] != 'K' {
+            fail factory_doctor.DoctorError.InvalidArchive { message: "missing MSZIP 'CK' signature" }
+        }
+        let block = inflate_raw_with_dict(payload[2..payload.len()], history, uncomp_len)?
+        update_history(mut history, block)
+        append_overlap(mut out, block, folder_off, uoff, want_end)
+        folder_off = chk_add(folder_off, uncomp_len, "CAB folder offset")?
+        bpos = next_bpos
+    }
+    if out.len() != cb_file {
+        fail factory_doctor.DoctorError.InvalidArchive { message: "truncated CAB folder for '$wanted'" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

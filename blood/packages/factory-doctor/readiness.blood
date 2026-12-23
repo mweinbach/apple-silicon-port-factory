@@ -1,0 +1,569 @@
+/// Static PE32+ import readiness resolver over `pe_image`,
+/// `factory_catalogs.win32_db.Win32Database`, `factory_catalogs.stub_inventory`,
+/// and `port_manifest.dll_map.DllRoutingTable`.
+///
+/// Mirrors `crates/port-factory/src/readiness/imports.rs` (plus the import-level
+/// package/module lookup helpers from `readiness/mod.rs`). CPU instruction
+/// scanning is not yet ported (`cpu_scan_performed: false`).
+namespace factory_doctor.readiness
+
+/// Maximum number of PE export forwarder hops followed before failing resolution.
+pub const FORWARDER_LIMIT: u64 = 8
+
+/// Ranked finding class (lower `rank()` = higher severity).
+@derive(Copy, Eq, Hash, Show)
+pub enum Finding {
+    Unimplemented
+    Missing
+    Failing
+    Stub
+    Partial
+    UnverifiedForm
+    Interpreter
+    GuestBoundary
+    Shipped
+    Real
+}
+
+pub fn Finding.rank(f: Finding) -> u64 {
+    match f {
+        .Unimplemented => 0
+        .Missing => 1
+        .Failing => 2
+        .Stub => 3
+        .Partial => 4
+        .UnverifiedForm => 5
+        .Interpreter => 6
+        .GuestBoundary => 7
+        .Shipped => 8
+        .Real => 9
+    }
+}
+
+pub fn Finding.cmp(a: Finding, b: Finding) -> Ordering {
+    factory_catalogs.cmp_u64(a.rank(), b.rank())
+}
+
+pub fn Finding.label(f: Finding) -> str {
+    match f {
+        .Unimplemented => "unimplemented"
+        .Missing => "missing"
+        .Failing => "failing"
+        .Stub => "stub"
+        .Partial => "partial"
+        .UnverifiedForm => "unverified_form"
+        .Interpreter => "interpreter_only"
+        .GuestBoundary => "guest_boundary"
+        .Shipped => "shipped"
+        .Real => "real"
+    }
+}
+
+/// Resolution result for one PE import symbol.
+@derive(Eq, Show)
+pub struct ImportBinding {
+    pub finding: Finding
+    pub provider: str
+    pub sites: Vec<factory_catalogs.stub_inventory.StubInventoryEntry>
+}
+
+/// Parsed import/export metadata for one shipped PE module.
+pub struct ImportModule {
+    pub imports: Vec<pe_image.ImportDll>
+    pub exports: pe_image.Exports
+}
+
+/// Parse a raw PE32+ byte buffer into an `ImportModule`.
+pub fn ImportModule.from_bytes(data: [u8]) -> ImportModule fails { factory_doctor.DoctorError } {
+    let pe = try { pe_image.Pe.parse(data)? } catch { e => fail factory_doctor.map_pe_err(e) }
+    let imports = try { pe.imports()? } catch { e => fail factory_doctor.map_pe_err(e) }
+    let delay = try { pe.delay_imports()? } catch { e => fail factory_doctor.map_pe_err(e) }
+    imports.append_move(move delay)
+    let exports = try { pe.exports()? } catch { e => fail factory_doctor.map_pe_err(e) }
+    ImportModule { imports: move imports, exports: move exports }
+}
+
+/// Read and parse a PE32+ file via `std.sys.Fs`.
+pub fn ImportModule.read(path: str) -> ImportModule needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let data = factory_doctor.read_bytes_file(path)?
+    ImportModule.from_bytes(data)?
+}
+
+/// Indexed collection of shipped files and parsed PE modules within one package root.
+pub struct ImportPackage {
+    /// Maps `"<rel_dir>\0<lowercase_basename>"` -> canonical package-relative path.
+    pub files: Map<str, str>
+    pub modules: Map<str, ImportModule>
+    pub skipped: Map<str, str>
+}
+
+priv fn file_index_key(dir: str, lower_name: str) -> str {
+    let b = std.text.Builder.with_capacity(dir.len() + 1 + lower_name.len())
+    b.push_str(dir)
+    b.push_byte(0u8)
+    b.push_str(lower_name)
+    b.finish()
+}
+
+priv fn rel_dir_of(rel_path: str) -> str {
+    let norm = std.text.replace_ascii_byte(rel_path, '\\', '/')
+    match port_manifest.rfind_byte(norm, 0, norm.len(), '/') {
+        .Some(slash) => {
+            let seg: view str = norm[0..slash]
+            seg.to_owned()
+        }
+        .None => ""
+    }
+}
+
+priv fn rel_base_of(rel_path: str) -> str {
+    let norm = std.text.replace_ascii_byte(rel_path, '\\', '/')
+    match port_manifest.rfind_byte(norm, 0, norm.len(), '/') {
+        .Some(slash) => {
+            let seg: view str = norm[slash + 1..norm.len()]
+            seg.to_owned()
+        }
+        .None => norm
+    }
+}
+
+pub fn ImportPackage.new() -> ImportPackage {
+    ImportPackage {
+        files: Map.new()
+        modules: Map.new()
+        skipped: Map.new()
+    }
+}
+
+/// Register a file path in the case-insensitive directory index, rejecting collisions.
+pub fn ImportPackage.register_file(mut pkg: ImportPackage, rel_path: str) fails { factory_doctor.DoctorError } {
+    let norm = std.text.replace_ascii_byte(rel_path, '\\', '/')
+    let dir = rel_dir_of(norm)
+    let base = port_manifest.to_ascii_lower(rel_base_of(norm))
+    let key = file_index_key(dir, base)
+    if pkg.files.contains_str(key) {
+        fail factory_doctor.DoctorError.InvalidPath {
+            path: rel_path.clone()
+            reason: "ambiguous case-insensitive filename"
+        }
+    }
+    pkg.files.insert(move key, move norm)
+}
+
+/// Register a shipped module (and its file index entry) in `pkg`.
+pub fn ImportPackage.add_module(
+    mut pkg: ImportPackage,
+    rel_path: str,
+    move module: ImportModule,
+) fails { factory_doctor.DoctorError } {
+    pkg.register_file(rel_path)?
+    let norm = std.text.replace_ascii_byte(rel_path, '\\', '/')
+    pkg.modules.insert(move norm, move module)
+}
+
+/// Locate `dll` next to `requester`, falling back to the package root (Windows DLL lookup order).
+pub fn ImportPackage.neighbor(pkg: ImportPackage, requester: str, dll: str) -> Option<str> {
+    let name = pe_image.normalize_dll_name(dll)
+    let dir = rel_dir_of(requester)
+    if pkg.files.get_cloned_str(file_index_key(dir, name)) is .Some(hit) {
+        return .Some(hit)
+    }
+    pkg.files.get_cloned_str(file_index_key("", name))
+}
+
+/// Discover shipped PE files under `root` (or the dependency closure of `single`).
+pub fn ImportPackage.discover(
+    root: str,
+    single: Option<str>,
+    catalog: ImportCatalog,
+) -> ImportPackage needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    if single is .Some(s) {
+        if s.is_empty() || s.starts_with("/") || s.starts_with("\\") || s.contains("..") || factory_doctor.contains_nul(s) {
+            fail factory_doctor.DoctorError.PathTraversal {
+                path: s.clone()
+                reason: "single target must be a safe relative path under package root"
+            }
+        }
+    }
+    let pkg = ImportPackage.new()
+    let dirs: Vec<str> = [""]
+    let pending: Vec<(str, Option<(pe_image.ImportName, u64)>)> = []
+
+    while !dirs.is_empty() {
+        let .Ok(dir) = try dirs.pop() else { break }
+        let entries = if dir.is_empty() {
+            try {
+                std.sys.Fs.list(root)?
+            } catch {
+                e => fail factory_doctor.map_io_err(root, "list directory", e)
+            }
+        } else {
+            let host_dir = std.path.join(root, dir)
+            try {
+                std.sys.Fs.list(host_dir)?
+            } catch {
+                e => fail factory_doctor.map_io_err(host_dir, "list directory", e)
+            }
+        }
+        entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+        for ent in entries {
+            let rel = if dir.is_empty() { ent.name.clone() } else { "$dir/${ent.name}" }
+            match ent.kind {
+                .Symlink => {
+                    pkg.skipped.insert(move rel, "symlink skipped")
+                }
+                .Dir => {
+                    if single.is_none() {
+                        dirs.push(move rel)
+                    }
+                }
+                .File => {
+                    let host_file = std.path.join(root, rel)
+                    if single.is_none() {
+                        let is_pe = port_manifest.plugins.has_pe_extension(rel)
+                        if !is_pe {
+                            if (try std.sys.Fs.read_regular_bounded(host_file, 2)) is .Ok(hdr) {
+                                let v = hdr.view_of()
+                                if v.len() == 2 && v[0] == 'M' && v[1] == 'Z' {
+                                    is_pe = true
+                                }
+                            }
+                        }
+                        if !is_pe { continue }
+                        pending.push((rel.clone(), .None))
+                    }
+                    pkg.register_file(rel)?
+                }
+                .Other => {}
+            }
+        }
+    }
+
+    if single is .Some(s) {
+        pending.push((std.text.replace_ascii_byte(s, '\\', '/'), .None))
+    }
+    if pending.is_empty() {
+        fail factory_doctor.DoctorError.NotFound { item: "no PE candidates found under $root" }
+    }
+
+    while !pending.is_empty() {
+        let .Ok((rel, request)) = try pending.pop() else { break }
+        if pkg.skipped.contains_str(rel) { continue }
+        if !pkg.modules.contains_str(rel) {
+            let host_file = std.path.join(root, rel)
+            match (try ImportModule.read(host_file)) {
+                .Ok(module) => {
+                    if single.is_some() {
+                        for imp in module.imports {
+                            if catalog.shipped_path(pkg, rel, imp.dll) is .Some(dep_path) {
+                                for entry in imp.entries {
+                                    pending.push((dep_path.clone(), .Some((entry.name.clone(), 0))))
+                                }
+                            }
+                        }
+                    }
+                    pkg.modules.insert(rel.clone(), move module)
+                }
+                .Err(e) => {
+                    pkg.skipped.insert(rel.clone(), e.to_string())
+                    continue
+                }
+            }
+        }
+        let .Some((symbol, depth)) = request else { continue }
+        if depth >= FORWARDER_LIMIT { continue }
+        let fwd_target: Option<str> = if pkg.modules.get_view_str(rel) is .Some(m) {
+            match m.exports.lookup(symbol) {
+                .Some(exp) => {
+                    if exp.target is .Forwarder(t) { .Some(t.clone()) } else { .None }
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        let .Some(target) = fwd_target else { continue }
+        let .Some((dll, next_sym)) = parse_forwarder(target) else { continue }
+        if catalog.shipped_path(pkg, rel, dll) is .Some(next_path) {
+            pending.push((move next_path, .Some((move next_sym, depth + 1))))
+        }
+    }
+    pkg
+}
+
+/// Combined Win32 API catalog, stub-site index, and DLL routing policy.
+pub struct ImportCatalog {
+    pub apis: factory_catalogs.win32_db.Win32Database
+    pub sites: Map<str, Vec<factory_catalogs.stub_inventory.StubInventoryEntry>>
+    pub routes: port_manifest.dll_map.DllRoutingTable
+}
+
+/// Construct an `ImportCatalog` from pre-loaded components, joining `stubs` by `rust_path`.
+pub fn ImportCatalog.from_parts(
+    move apis: factory_catalogs.win32_db.Win32Database,
+    stubs: [factory_catalogs.stub_inventory.StubInventoryEntry],
+    move routes: port_manifest.dll_map.DllRoutingTable,
+) -> ImportCatalog {
+    let targets: Map<str, str> = Map.with_capacity(apis.entries.len())
+    for e in apis.entries {
+        let key = file_index_key(e.dll, e.symbol)
+        targets.insert(move key, e.rust_path.clone())
+    }
+    let sites: Map<str, Vec<factory_catalogs.stub_inventory.StubInventoryEntry>> = Map.new()
+    for site in stubs {
+        let key = file_index_key(site.dll, site.api)
+        if targets.get_cloned_str(key) is .Some(rust_path) {
+            let slot = sites.ensure_str(rust_path, [])
+            let vals = sites.values_view_mut()
+            vals[slot].push(site.clone())
+        }
+    }
+    ImportCatalog { apis: move apis, sites: move sites, routes: move routes }
+}
+
+/// Parse an `ImportCatalog` directly from `win32_apis.tsv` and `stub_inventory.tsv` contents.
+pub fn ImportCatalog.from_tsv(
+    win32_tsv: str,
+    stub_inventory_tsv: str,
+) -> ImportCatalog fails { factory_doctor.DoctorError } {
+    let apis = try {
+        factory_catalogs.win32_db.Win32Database.from_tsv(win32_tsv)?
+    } catch {
+        e => fail factory_doctor.map_catalog_err(e)
+    }
+    let first_nl = std.text.find_byte_in(stub_inventory_tsv, 0, stub_inventory_tsv.len(), '\n')
+    let first_end = if first_nl > 0 && stub_inventory_tsv.byte(first_nl - 1) == '\r' { first_nl - 1 } else { first_nl }
+    if stub_inventory_tsv.is_empty() || stub_inventory_tsv[0..first_end] != factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER {
+        fail factory_doctor.DoctorError.Catalog { message: "invalid stub_inventory.tsv header" }
+    }
+    let stubs = factory_catalogs.stub_inventory.parse_inventory_tsv(stub_inventory_tsv)
+    ImportCatalog.from_parts(move apis, stubs, port_manifest.dll_map.DllRoutingTable.new())
+}
+
+/// Read `win32_apis.tsv` and `stub_inventory.tsv` from `db_dir`.
+pub fn ImportCatalog.from_db_dir(db_dir: str) -> ImportCatalog needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let apis_raw = factory_doctor.read_text_file(std.path.join(db_dir, "win32_apis.tsv"))?
+    let inv_raw = factory_doctor.read_text_file(std.path.join(db_dir, "stub_inventory.tsv"))?
+    ImportCatalog.from_tsv(apis_raw, inv_raw)?
+}
+
+/// Return a catalog with `routes` replaced.
+pub fn ImportCatalog.with_routes(
+    move cat: ImportCatalog,
+    move routes: port_manifest.dll_map.DllRoutingTable,
+) -> ImportCatalog {
+    cat.routes = move routes
+    cat
+}
+
+/// Return the shipped package-relative path for `dll` unless it is an API set,
+/// disabled, or overridden to a native builtin.
+pub fn ImportCatalog.shipped_path(
+    cat: ImportCatalog,
+    pkg: ImportPackage,
+    requester: str,
+    dll: str,
+) -> Option<str> {
+    let norm = pe_image.normalize_dll_name(dll)
+    if norm.starts_with("api-ms-win-")
+        || norm.starts_with("ext-ms-win-")
+        || cat.routes.is_builtin_override(norm)
+        || cat.routes.is_disabled(norm)
+    {
+        return .None
+    }
+    pkg.neighbor(requester, norm)
+}
+
+/// Parse a PE export forwarder string (`"OTHERDLL.Function"` or `"OTHERDLL.#12"`).
+/// Rejects empty DLL/symbol names, whitespace, ordinal 0, and non-canonical ordinals (`#012`, `#+1`).
+pub fn parse_forwarder(s: str) -> Option<(str, pe_image.ImportName)> {
+    let .Some((dll_v, sym_v)) = factory_doctor.rsplit_once_view(s, ".") else { return .None }
+    if dll_v.is_empty() || sym_v.is_empty() { return .None }
+    if std.text.trim_view(dll_v).len() != dll_v.len() || std.text.trim_view(sym_v).len() != sym_v.len() {
+        return .None
+    }
+    let name: pe_image.ImportName = if port_manifest.strip_prefix_view(sym_v, "#") is .Some(num) {
+        if num.is_empty() || num.starts_with("0") || num.starts_with("+") { return .None }
+        let .Some(ord) = port_manifest.parse_u16_strict(num) else { return .None }
+        if ord == 0 { return .None }
+        .Ordinal(ord)
+    } else {
+        .Name { hint: 0, name: sym_v.to_owned() }
+    }
+    .Some((dll_v.to_owned(), move name))
+}
+
+priv fn missing_binding(reason: str) -> ImportBinding {
+    ImportBinding { finding: .Missing, provider: reason.clone(), sites: [] }
+}
+
+priv fn resolve_at(
+    cat: ImportCatalog,
+    pkg: ImportPackage,
+    requester: str,
+    dll: str,
+    name: pe_image.ImportName,
+    depth: u64,
+    mut visited: Set<str>,
+) -> ImportBinding {
+    if depth > FORWARDER_LIMIT {
+        return missing_binding("forwarder chain exceeded loader limit")
+    }
+    let norm_dll = pe_image.normalize_dll_name(dll)
+    if cat.routes.is_disabled(norm_dll) {
+        return missing_binding("disabled by DLL routing table")
+    }
+    if cat.shipped_path(pkg, requester, dll) is .Some(path) {
+        let visit_key = file_index_key(path, name.to_string())
+        if !visited.insert(move visit_key) {
+            return missing_binding("forwarder cycle detected at $path!${name.to_string()}")
+        }
+        let .Some(module) = pkg.modules.get_view_str(path) else {
+            return missing_binding("unreadable shipped module $path")
+        }
+        match module.exports.lookup(name) {
+            .Some(exp) => {
+                match exp.target {
+                    .Rva(rva) => {
+                        if rva != 0 {
+                            return ImportBinding {
+                                finding: .Shipped
+                                provider: "$path!${name.to_string()}"
+                                sites: []
+                            }
+                        }
+                        return missing_binding("absent from $path")
+                    }
+                    .Forwarder(target) => {
+                        let target_owned = target.clone()
+                        match parse_forwarder(target_owned) {
+                            .Some((next_dll, next_name)) => {
+                                return resolve_at(cat, pkg, path, next_dll, next_name, depth + 1, mut visited)
+                            }
+                            .None => return missing_binding("invalid forwarder $target_owned")
+                        }
+                    }
+                }
+            }
+            .None => return missing_binding("absent from $path")
+        }
+    }
+    match cat.apis.resolve(dll, name) {
+        .Some(hit) => {
+            let finding: Finding = match hit.impl_kind {
+                .Failing => .Failing
+                .Stub => .Stub
+                .Partial => .Partial
+                .Real => .Real
+            }
+            let found_sites: Vec<factory_catalogs.stub_inventory.StubInventoryEntry> =
+                if cat.sites.get_view_str(hit.rust_path) is .Some(list) {
+                    list.to_owned()
+                } else {
+                    []
+                }
+            ImportBinding {
+                finding
+                provider: "${hit.dll}!${hit.symbol} (${hit.source_file})"
+                sites: move found_sites
+            }
+        }
+        .None => missing_binding("no catalog or package binding")
+    }
+}
+
+/// Resolve an import `(dll, name)` requested by `requester` against `pkg` and `cat`.
+pub fn ImportCatalog.resolve(
+    cat: ImportCatalog,
+    pkg: ImportPackage,
+    requester: str,
+    dll: str,
+    name: pe_image.ImportName,
+) -> ImportBinding {
+    let visited: Set<str> = Set.new()
+    resolve_at(cat, pkg, requester, dll, name, 0, mut visited)
+}
+
+/// Ranked static finding aggregated across one or more modules.
+@derive(Eq, Show)
+pub struct RankedImportFinding {
+    pub kind: Finding
+    pub item: str
+    pub sites: u64
+    pub images: Vec<str>
+}
+
+/// Import-level static readiness report (honestly reporting `cpu_scan_performed: false`).
+@derive(Eq, Show)
+pub struct ImportReadinessReport {
+    pub cpu_scan_performed: bool
+    pub ranked_findings: Vec<RankedImportFinding>
+    pub unscanned: Vec<(str, str)>
+    pub modules_scanned: u64
+}
+
+/// Analyze all imports in `pkg` against `cat`, returning ranked non-real/non-shipped findings.
+pub fn analyze_package_imports(pkg: ImportPackage, cat: ImportCatalog) -> ImportReadinessReport {
+    let counts: Map<str, u64> = Map.new()
+    let kinds: Map<str, Finding> = Map.new()
+    let labels: Map<str, str> = Map.new()
+    let files_by_key: Map<str, Set<str>> = Map.new()
+
+    let mod_paths = port_manifest.sorted_map_keys(pkg.modules)
+    for path in mod_paths {
+        let .Some(module) = pkg.modules.get_view_str(path) else { continue }
+        for dll in module.imports {
+            let norm_dll = pe_image.normalize_dll_name(dll.dll)
+            for entry in dll.entries {
+                let binding = cat.resolve(pkg, path, dll.dll, entry.name)
+                if binding.finding is .Shipped | .Real { continue }
+                let label = "$norm_dll!${entry.name.to_string()}"
+                let key = file_index_key(binding.finding.label(), label)
+                let prev = counts.get_cloned_str(key) ?? 0
+                counts.insert(key.clone(), prev + 1)
+                if prev == 0 {
+                    kinds.insert(key.clone(), binding.finding)
+                    labels.insert(key.clone(), move label)
+                }
+                let slot = files_by_key.ensure_str(key, Set.new())
+                let vals = files_by_key.values_view_mut()
+                let _ = vals[slot].insert_str_view(path)
+            }
+        }
+    }
+
+    let ranked: Vec<RankedImportFinding> = []
+    for key in counts.keys_view() {
+        let k = kinds.get_cloned_str(key) ?? .Missing
+        let lbl = labels.get_cloned_str(key) ?? ""
+        let c = counts.get_cloned_str(key) ?? 0
+        let imgs: Vec<str> = if files_by_key.get_view_str(key) is .Some(s) {
+            let out: Vec<str> = []
+            for item in s.items_view() { out.push(item.clone()) }
+            out.sort()
+            out
+        } else {
+            []
+        }
+        ranked.push(RankedImportFinding { kind: k, item: move lbl, sites: c, images: move imgs })
+    }
+    ranked.sort_by { a, b =>
+        let by_kind = Finding.cmp(a.kind, b.kind)
+        let by_cnt = factory_catalogs.cmp_u64(b.sites, a.sites)
+        factory_catalogs.then_cmp(by_kind, factory_catalogs.then_cmp(by_cnt, std.text.cmp(a.item, b.item)))
+    }
+
+    let unscanned: Vec<(str, str)> = []
+    let skip_keys = port_manifest.sorted_map_keys(pkg.skipped)
+    for k in skip_keys {
+        unscanned.push((k.clone(), pkg.skipped.get_cloned_str(k) ?? ""))
+    }
+
+    ImportReadinessReport {
+        cpu_scan_performed: false
+        ranked_findings: move ranked
+        unscanned: move unscanned
+        modules_scanned: mod_paths.len()
+    }
+}

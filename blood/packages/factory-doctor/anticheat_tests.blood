@@ -1,0 +1,65 @@
+namespace factory_doctor.anticheat
+
+test "anticheat ssn lookup entropy import classification and honest instruction flag" {
+    assert lookup_ssn_name(0x0019) == .Some("NtQueryInformationProcess")
+    assert lookup_ssn_name(0x0023) == .Some("NtQueryVirtualMemory")
+    assert lookup_ssn_name(0x0036) == .Some("NtQuerySystemInformation")
+    assert lookup_ssn_name(0x0050) == .Some("NtProtectVirtualMemory")
+    assert lookup_ssn_name(0x00F2) == .Some("NtGetContextThread")
+    assert lookup_ssn_name(0x9999).is_none()
+
+    assert shannon_entropy(b"") == 0.0
+    assert shannon_entropy(b"AAAAAAAAAAAAAAAA") == 0.0
+    let uniform = std.bytes.Bytes.with_capacity(256)
+    for i in 0u64..256 { uniform.push_byte(i.to_u8()) }
+    assert shannon_entropy(uniform.view_of()) > 7.99
+
+    // Clean PE.
+    let clean_pe = factory_doctor.test_make_pe(b"\x90\xC3", [("kernel32.dll", ["ExitProcess"])], [], factory_doctor.TestPeFlags {})?
+    let clean = audit_pe_anticheat_bytes("clean.exe", clean_pe)?
+    assert clean.verdict == .CompatibleClean
+    assert !clean.instruction_scan_performed
+    let txt = format_anticheat_report(clean)
+    assert txt.contains("NOT PERFORMED")
+
+    // User-mode anti-debug / VEH imports.
+    let um_pe = factory_doctor.test_make_pe(
+        b"\x90\xC3",
+        [("kernel32.dll", ["IsDebuggerPresent", "AddVectoredExceptionHandler"])],
+        [],
+        factory_doctor.TestPeFlags {},
+    )?
+    let um = audit_pe_anticheat_bytes("um.exe", um_pe)?
+    assert um.verdict == .CompatibleUserModeAc
+    assert !um.anti_debug_imports.is_empty()
+    assert !um.veh_seh_imports.is_empty()
+
+    // RWX section -> runtime unpack verdict.
+    let rwx_pe = factory_doctor.test_make_pe(b"\x90\xC3", [], [], factory_doctor.TestPeFlags { rwx_text: true })?
+    let rwx = audit_pe_anticheat_bytes("packed.exe", rwx_pe)?
+    assert rwx.verdict == .CompatibleViaRuntimeUnpack
+
+    // Kernel driver import & .sys module import.
+    let kd_pe = factory_doctor.test_make_pe(
+        b"\xC3",
+        [("advapi32.dll", ["CreateServiceW"]), ("ntoskrnl.sys", ["IoCreateDevice"])],
+        [],
+        factory_doctor.TestPeFlags {},
+    )?
+    let kd = audit_pe_anticheat_bytes("driver.exe", kd_pe)?
+    assert kd.verdict == .RequiresKernelDriverFallback
+    assert kd.kernel_driver_imports == ["advapi32.dll!CreateServiceW"]
+    assert kd.sys_imports == ["ntoskrnl.sys"]
+
+    // Static filename/directory signatures.
+    let hits = scan_anticheat_entries([
+        ("EasyAntiCheat", true),
+        ("EasyAntiCheat/EasyAntiCheat_EOS.sys", false),
+        ("BattlEye/BEDaisy.sys", false),
+        ("bin/normal.dll", false),
+    ])
+    assert hits.len() == 3
+    assert hits[0].family == "BattlEye" && hits[0].is_kernel_driver
+    assert hits[1].family == "EasyAntiCheat" && hits[1].kind == "directory"
+    assert hits[2].family == "EasyAntiCheat" && hits[2].is_kernel_driver
+}

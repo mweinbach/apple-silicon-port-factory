@@ -1,0 +1,772 @@
+/// POSIX.1-1988 ustar / POSIX.1-2001 PAX (plus GNU `L` longname) tar reader,
+/// writer, and safe extractor.
+///
+/// Mirrors `crates/port-factory/src/ustar.rs` with spec-first fixes:
+/// - Base-256 overflow check inspects `(v >> 56) != 0` before shifting (fixing
+///   Rust's `checked_shl(8)` which only checks shift count `< 64`).
+/// - Octal parsing rejects `+`/`-`, digits `8`/`9`, overflow, and all-blank
+///   checksum fields.
+/// - Unsigned POSIX header checksum verified by default (legacy signed sum is
+///   opt-in via `TarReadOptions.allow_signed_checksum`).
+/// - Strict PAX parsing rejects non-UTF-8 records, missing `=`, non-canonical
+///   lengths, and invalid/overflowing `size`.
+/// - Rejects path traversal (`..`), leading `/` or `\`, backslashes, Windows
+///   drive prefixes, NUL bytes, non-empty directories, and duplicate extracted paths.
+/// - Writer automatically emits PAX `'x'` headers when a path exceeds ustar
+///   `prefix` (155) + `name` (100) limits or `size >= 8 GiB`.
+namespace factory_doctor.ustar
+
+/// Standard 512-byte POSIX tar block size.
+pub const BLOCK_SIZE: u64 = 512
+/// Maximum file size encodable directly in an 11-digit octal ustar header field.
+pub const MAX_USTAR_OCTAL_SIZE: u64 = 0o77_777_777_777
+
+/// Tar entry type classification.
+@derive(Copy, Eq, Show)
+pub enum TarEntryKind {
+    File
+    Directory
+    Symlink
+    HardLink
+    Other(u8)
+}
+
+/// Decoded tar archive member.
+@derive(Eq)
+pub struct TarEntry {
+    pub path: str
+    pub kind: TarEntryKind
+    pub mode: u32
+    pub uid: u64
+    pub gid: u64
+    pub mtime: u64
+    pub size: u64
+    pub linkname: str
+    pub data: Vec<u8>
+}
+
+/// Limits and policy flags governing `read_archive_with_options`.
+@derive(Copy, Eq, Show)
+pub struct TarReadOptions {
+    pub max_entries: u64 = 65_536
+    pub max_entry_size: u64 = 268_435_456
+    pub max_total_size: u64 = 536_870_912
+    pub max_ext_header_size: u64 = 4_194_304
+    pub require_safe_paths: bool = true
+    pub reject_links: bool = false
+    pub allow_signed_checksum: bool = false
+}
+
+pub fn TarReadOptions.default() -> TarReadOptions {
+    TarReadOptions {}
+}
+
+/// Options governing `extract_archive`.
+@derive(Eq, Show)
+pub struct TarExtractOptions {
+    pub read: TarReadOptions
+    /// When `.Some(prefix)`, every entry must equal `prefix` or start with `"<prefix>/"`.
+    pub required_prefix: Option<str>
+    /// Reject symlink and hardlink entries (default `true`).
+    pub reject_links: bool = true
+    /// Reject non-file/non-directory entries such as FIFOs and device nodes (default `true`).
+    pub reject_special: bool = true
+    /// Reject archives containing duplicate normalized file paths (default `true`).
+    pub reject_duplicates: bool = true
+}
+
+pub fn TarExtractOptions.default() -> TarExtractOptions {
+    TarExtractOptions {
+        read: TarReadOptions.default()
+        required_prefix: .None
+        reject_links: true
+        reject_special: true
+        reject_duplicates: true
+    }
+}
+
+priv fn tar_err(msg: str) -> factory_doctor.DoctorError {
+    factory_doctor.DoctorError.InvalidArchive { message: msg.clone() }
+}
+
+priv fn is_all_zero(block: [u8]) -> bool {
+    for i in 0..block.len() {
+        if block[i] != 0 { return false }
+    }
+    true
+}
+
+/// Parse a POSIX octal or GNU/star unsigned base-256 tar header numeric field.
+/// When `allow_empty` is `false`, an all-NUL/all-space field is rejected.
+pub fn parse_number(field: [u8], allow_empty: bool) -> u64 fails { factory_doctor.DoctorError } {
+    if field.is_empty() {
+        if allow_empty { return 0 }
+        fail tar_err("empty tar numeric field")
+    }
+    if (field[0] & 0x80) != 0 {
+        if (field[0] & 0x40) != 0 {
+            fail tar_err("negative tar base-256 numeric field")
+        }
+        let v = (field[0] & 0x7F).to_u64()
+        for i in 1..field.len() {
+            if (v >> 56) != 0 {
+                fail tar_err("tar base-256 numeric field overflow")
+            }
+            v = (v << 8) | field[i].to_u64()
+        }
+        return v
+    }
+    let nul = std.bytes.find_byte(field, 0, field.len(), 0u8)
+    // After the first NUL, only NUL or ASCII space may appear in a valid octal field.
+    for i in nul..field.len() {
+        if field[i] != 0 && field[i] != ' ' {
+            fail tar_err("trailing non-padding byte after NUL in tar octal field")
+        }
+    }
+    let lo: u64 = 0
+    while lo < nul && field[lo] == ' ' { lo += 1 }
+    let hi = nul
+    while hi > lo && field[hi - 1] == ' ' { hi -= 1 }
+    if lo == hi {
+        if allow_empty { return 0 }
+        fail tar_err("blank tar octal field")
+    }
+    let acc: u64 = 0
+    for i in lo..hi {
+        let b = field[i]
+        if b < '0' || b > '7' {
+            fail tar_err("invalid byte in tar octal field")
+        }
+        if acc > (std.u64.MAX >> 3) {
+            fail tar_err("tar octal field overflow")
+        }
+        acc = (acc << 3) | (b - '0').to_u64()
+    }
+    acc
+}
+
+/// Compute `(unsigned_sum, signed_sum)` of a 512-byte tar header treating bytes
+/// `148..156` as ASCII spaces.
+pub fn header_checksums(hdr: [u8]) -> (u64, i64) requires hdr.len() == BLOCK_SIZE {
+    let unsigned: u64 = 0
+    let signed: i64 = 0
+    for i in 0u64..BLOCK_SIZE {
+        let v: u8 = if i >= 148 && i < 156 { ' ' } else { hdr[i] }
+        unsigned += v.to_u64()
+        signed += v.to_i8().to_i64()
+    }
+    (unsigned, signed)
+}
+
+/// Verify the checksum of a 512-byte tar header block.
+pub fn verify_checksum(hdr: [u8], allow_signed: bool) fails { factory_doctor.DoctorError } {
+    if hdr.len() != BLOCK_SIZE {
+        fail tar_err("tar header must be 512 bytes")
+    }
+    let expected = parse_number(hdr[148..156], false)?
+    let (unsigned, signed) = header_checksums(hdr)
+    if expected == unsigned {
+        return
+    }
+    if allow_signed && signed >= 0 && expected == signed.to_u64() {
+        return
+    }
+    fail factory_doctor.DoctorError.ChecksumMismatch {
+        context: "ustar header"
+        expected
+        actual: unsigned
+    }
+}
+
+priv fn cstr_utf8(field: [u8], label: str) -> str fails { factory_doctor.DoctorError } {
+    let nul = std.bytes.find_byte(field, 0, field.len(), 0u8)
+    try {
+        std.text.from_utf8_slice(field[0..nul])?
+    } catch {
+        std.Malformed { .. } => fail tar_err("non-UTF-8 tar $label")
+    }
+}
+
+priv struct PaxOverrides {
+    pub path: Option<str> = .None
+    pub linkpath: Option<str> = .None
+    pub size: Option<u64> = .None
+    pub uid: Option<u64> = .None
+    pub gid: Option<u64> = .None
+}
+
+priv fn clone_pax(p: PaxOverrides) -> PaxOverrides {
+    PaxOverrides {
+        path: p.path.clone()
+        linkpath: p.linkpath.clone()
+        size: p.size
+        uid: p.uid
+        gid: p.gid
+    }
+}
+
+priv fn parse_pax(data: [u8], mut out: PaxOverrides) fails { factory_doctor.DoctorError } {
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        let sp = std.bytes.find_byte(data, pos, n, ' ')
+        if sp >= n || sp == pos {
+            fail tar_err("malformed PAX record header")
+        }
+        let len_str = try {
+            std.text.from_utf8_slice(data[pos..sp])?
+        } catch {
+            std.Malformed { .. } => fail tar_err("non-UTF-8 PAX record length")
+        }
+        if len_str.starts_with("0") || len_str.starts_with("+") {
+            fail tar_err("non-canonical PAX record length '$len_str'")
+        }
+        let .Some(rec_len) = port_manifest.parse_u64_strict(len_str) else {
+            fail tar_err("invalid PAX record length '$len_str'")
+        }
+        let header_prefix = (sp - pos) + 1
+        if rec_len <= header_prefix {
+            fail tar_err("PAX record length too short")
+        }
+        let end = try {
+            port_bytes.checked_add_u64(pos, rec_len)?
+        } catch {
+            e => fail factory_doctor.map_bytes_err("PAX record length", e)
+        }
+        if end > n {
+            fail tar_err("PAX record length out of bounds")
+        }
+        if data[end - 1] != '\n' {
+            fail tar_err("PAX record missing trailing newline")
+        }
+        let rec_str = try {
+            std.text.from_utf8_slice(data[sp + 1..end - 1])?
+        } catch {
+            std.Malformed { .. } => fail tar_err("non-UTF-8 PAX record payload")
+        }
+        let .Some((k, v)) = factory_doctor.split_once_byte_view(rec_str, '=') else {
+            fail tar_err("PAX record missing '=' separator")
+        }
+        if k.is_empty() {
+            fail tar_err("PAX record has empty key")
+        }
+        if k == "path" {
+            out.path = .Some(v.to_owned())
+        } else if k == "linkpath" {
+            out.linkpath = .Some(v.to_owned())
+        } else if k == "size" {
+            let .Some(sz) = port_manifest.parse_u64_strict(v) else {
+                fail tar_err("invalid PAX size '$v'")
+            }
+            out.size = .Some(sz)
+        } else if k == "uid" {
+            let .Some(u) = port_manifest.parse_u64_strict(v) else {
+                fail tar_err("invalid PAX uid '$v'")
+            }
+            out.uid = .Some(u)
+        } else if k == "gid" {
+            let .Some(g) = port_manifest.parse_u64_strict(v) else {
+                fail tar_err("invalid PAX gid '$v'")
+            }
+            out.gid = .Some(g)
+        }
+        pos = end
+    }
+}
+
+/// Validate a tar member path and return its normalized relative form (with a single
+/// optional trailing `/` stripped for directories).
+///
+/// Rejects empty paths, NUL bytes, leading `/` or `\`, backslashes, Windows drive
+/// prefixes, `.` and `..` segments, and empty intermediate segments (`a//b`).
+pub fn validate_archive_path(raw: str, is_dir: bool) -> str fails { factory_doctor.DoctorError } {
+    if raw.is_empty() || factory_doctor.contains_nul(raw) {
+        fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "empty or contains NUL byte" }
+    }
+    if raw.starts_with("/") || raw.starts_with("\\") {
+        fail factory_doctor.DoctorError.PathTraversal { path: raw.clone(), reason: "leading slash not allowed" }
+    }
+    if std.text.find_byte_in(raw, 0, raw.len(), '\\') < raw.len() {
+        fail factory_doctor.DoctorError.PathTraversal { path: raw.clone(), reason: "backslash not allowed in archive path" }
+    }
+    if raw.len() >= 2 && raw.byte(1) == ':' {
+        fail factory_doctor.DoctorError.PathTraversal { path: raw.clone(), reason: "drive prefix not allowed in archive path" }
+    }
+    let body: view str = if is_dir && raw.ends_with("/") {
+        raw[0..raw.len() - 1]
+    } else {
+        raw[0..raw.len()]
+    }
+    if body.is_empty() || body.ends_with("/") {
+        fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "empty archive path or double trailing slash" }
+    }
+    let n = body.len()
+    let pos: u64 = 0
+    while pos <= n {
+        let sep = std.text.find_byte_in(body, pos, n, '/')
+        let seg: view str = body[pos..sep]
+        if seg.is_empty() {
+            fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "empty path component" }
+        }
+        if seg == ".." || seg == "." {
+            fail factory_doctor.DoctorError.PathTraversal { path: raw.clone(), reason: "dot or parent-directory segment not allowed" }
+        }
+        if sep >= n { break }
+        pos = sep + 1
+    }
+    body.to_owned()
+}
+
+priv fn padded_size(size: u64) -> u64 fails { factory_doctor.DoctorError } {
+    try {
+        port_bytes.align_up_u64(size, BLOCK_SIZE)?
+    } catch {
+        e => fail factory_doctor.map_bytes_err("tar entry padding", e)
+    }
+}
+
+/// Read and validate all entries from an in-memory tar archive using default options.
+pub fn read_archive(data: [u8]) -> Vec<TarEntry> fails { factory_doctor.DoctorError } {
+    read_archive_with_options(data, TarReadOptions.default())?
+}
+
+/// Read and validate all entries from an in-memory tar archive.
+pub fn read_archive_with_options(
+    data: [u8],
+    opts: TarReadOptions,
+) -> Vec<TarEntry> fails { factory_doctor.DoctorError } {
+    let entries: Vec<TarEntry> = []
+    let global_pax = PaxOverrides {}
+    let next_pax: Option<PaxOverrides> = .None
+    let gnu_longname: Option<str> = .None
+    let gnu_longlink: Option<str> = .None
+    let total_payload: u64 = 0
+    let pos: u64 = 0
+    let total = data.len()
+
+    while pos < total {
+        if total - pos < BLOCK_SIZE {
+            fail tar_err("truncated tar header at byte $pos")
+        }
+        let hdr = data[pos..pos + BLOCK_SIZE]
+        pos += BLOCK_SIZE
+        if is_all_zero(hdr) {
+            // Optional second zero terminator block (standard EOF is 2 zero blocks).
+            if total - pos >= BLOCK_SIZE && is_all_zero(data[pos..pos + BLOCK_SIZE]) {
+                pos += BLOCK_SIZE
+            }
+            break
+        }
+        verify_checksum(hdr, opts.allow_signed_checksum)?
+        let typeflag = hdr[156]
+        let raw_size = parse_number(hdr[124..136], true)?
+
+        if typeflag == 'x' || typeflag == 'g' || typeflag == 'L' || typeflag == 'K' {
+            if raw_size > opts.max_ext_header_size {
+                fail factory_doctor.DoctorError.LimitExceeded {
+                    context: "tar extended header"
+                    actual: raw_size
+                    limit: opts.max_ext_header_size
+                }
+            }
+            let span = padded_size(raw_size)?
+            if total - pos < span {
+                fail tar_err("truncated tar extended header payload")
+            }
+            let payload = data[pos..pos + raw_size]
+            pos += span
+            if typeflag == 'g' {
+                parse_pax(payload, mut global_pax)?
+            } else if typeflag == 'x' {
+                let cur = match next_pax {
+                    .Some(p) => p
+                    .None => clone_pax(global_pax)
+                }
+                parse_pax(payload, mut cur)?
+                next_pax = .Some(move cur)
+            } else if typeflag == 'L' {
+                gnu_longname = .Some(cstr_utf8(payload, "GNU longname")?)
+            } else {
+                gnu_longlink = .Some(cstr_utf8(payload, "GNU longlink")?)
+            }
+            continue
+        }
+
+        if entries.len() >= opts.max_entries {
+            fail factory_doctor.DoctorError.LimitExceeded {
+                context: "tar entry count"
+                actual: entries.len() + 1
+                limit: opts.max_entries
+            }
+        }
+
+        let pax = match next_pax {
+            .Some(p) => p
+            .None => clone_pax(global_pax)
+        }
+        next_pax = .None
+        let long_name = gnu_longname
+        gnu_longname = .None
+        let long_link = gnu_longlink
+        gnu_longlink = .None
+
+        let size = pax.size ?? raw_size
+        if size > opts.max_entry_size {
+            fail factory_doctor.DoctorError.LimitExceeded {
+                context: "tar entry size"
+                actual: size
+                limit: opts.max_entry_size
+            }
+        }
+        let next_total = try {
+            port_bytes.checked_add_u64(total_payload, size)?
+        } catch {
+            e => fail factory_doctor.map_bytes_err("tar total size", e)
+        }
+        if next_total > opts.max_total_size {
+            fail factory_doctor.DoctorError.LimitExceeded {
+                context: "tar total size"
+                actual: next_total
+                limit: opts.max_total_size
+            }
+        }
+        total_payload = next_total
+
+        let raw_path = if pax.path is .Some(p) {
+            p
+        } else if long_name is .Some(p) {
+            p
+        } else {
+            let name = cstr_utf8(hdr[0..100], "name")?
+            let prefix = if factory_doctor.bytes_eq(hdr[257..262], b"ustar") {
+                cstr_utf8(hdr[345..500], "prefix")?
+            } else {
+                ""
+            }
+            if prefix.is_empty() { name } else { "$prefix/$name" }
+        }
+        let linkname = if pax.linkpath is .Some(l) {
+            l
+        } else if long_link is .Some(l) {
+            l
+        } else {
+            cstr_utf8(hdr[157..257], "linkname")?
+        }
+
+        let kind: TarEntryKind = if typeflag == '5' || (typeflag == 0 && raw_path.ends_with("/")) {
+            .Directory
+        } else if typeflag == '0' || typeflag == 0 {
+            .File
+        } else if typeflag == '2' {
+            .Symlink
+        } else if typeflag == '1' {
+            .HardLink
+        } else {
+            .Other(typeflag)
+        }
+
+        if opts.reject_links && (kind is .Symlink | .HardLink) {
+            fail factory_doctor.DoctorError.PathTraversal {
+                path: raw_path.clone()
+                reason: "symlink/hardlink entries are rejected"
+            }
+        }
+
+        let is_dir = kind is .Directory
+        let final_path = if opts.require_safe_paths {
+            validate_archive_path(raw_path, is_dir)?
+        } else {
+            raw_path
+        }
+
+        if is_dir && size > 0 {
+            fail tar_err("non-empty directory entry '$final_path'")
+        }
+        let span = padded_size(size)?
+        if total - pos < span {
+            fail tar_err("truncated tar entry '$final_path'")
+        }
+        let payload_vec = factory_doctor.slice_to_vec(data[pos..pos + size])
+        pos += span
+
+        let mode = (parse_number(hdr[100..108], true)? & 0xFFFF_FFFF).to_u32()
+        let uid = pax.uid ?? parse_number(hdr[108..116], true)?
+        let gid = pax.gid ?? parse_number(hdr[116..124], true)?
+        let mtime = parse_number(hdr[136..148], true)?
+
+        entries.push(TarEntry {
+            path: move final_path
+            kind
+            mode
+            uid
+            gid
+            mtime
+            size
+            linkname: move linkname
+            data: move payload_vec
+        })
+    }
+
+    entries
+}
+
+/// Extract an in-memory tar archive into `dest` via `std.sys.Fs`, enforcing
+/// `opts` path-safety, link, duplicate, and prefix policies.
+pub fn extract_archive(
+    data: [u8],
+    dest: str,
+    opts: TarExtractOptions,
+) -> Vec<str> needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let entries = read_archive_with_options(data, opts.read)?
+    let written: Vec<str> = []
+    let seen_files: Set<str> = Set.new()
+
+    for entry in entries {
+        let is_dir = entry.kind is .Directory
+        let safe_rel = validate_archive_path(entry.path, is_dir)?
+        if opts.required_prefix is .Some(prefix) {
+            let clean_pref = factory_catalogs.trim_end_byte_view(prefix, '/')
+            let ok = safe_rel == clean_pref
+                || (safe_rel.len() > clean_pref.len() && safe_rel.starts_with(clean_pref) && safe_rel.byte(clean_pref.len()) == '/')
+            if !ok {
+                fail factory_doctor.DoctorError.PathTraversal {
+                    path: safe_rel.clone()
+                    reason: "entry lies outside required prefix '$clean_pref'"
+                }
+            }
+        }
+        match entry.kind {
+            .Symlink | .HardLink => {
+                if opts.reject_links {
+                    fail factory_doctor.DoctorError.PathTraversal {
+                        path: safe_rel.clone()
+                        reason: "link entries are disallowed during extraction"
+                    }
+                }
+                continue
+            }
+            .Other(tf) => {
+                if opts.reject_special {
+                    fail factory_doctor.DoctorError.InvalidArchive {
+                        message: "unsupported tar entry typeflag $tf for '$safe_rel'"
+                    }
+                }
+                continue
+            }
+            .Directory => {
+                let out_dir = std.path.join(dest, safe_rel)
+                try {
+                    std.sys.Fs.make_dir_all(out_dir)?
+                } catch {
+                    e => fail factory_doctor.map_io_err(out_dir, "create directory", e)
+                }
+            }
+            .File => {
+                if opts.reject_duplicates && !seen_files.insert_str_view(safe_rel) {
+                    fail factory_doctor.DoctorError.InvalidArchive {
+                        message: "duplicate tar entry '$safe_rel'"
+                    }
+                }
+                let out_file = std.path.join(dest, safe_rel)
+                let exists = try {
+                    std.sys.Fs.exists(out_file)?
+                } catch {
+                    e => fail factory_doctor.map_io_err(out_file, "stat", e)
+                }
+                if opts.reject_duplicates && exists {
+                    fail factory_doctor.DoctorError.InvalidArchive {
+                        message: "refusing to overwrite existing file '$out_file'"
+                    }
+                }
+                factory_doctor.ensure_parent_dir(out_file)?
+                factory_doctor.write_bytes_file(out_file, factory_doctor.slice_to_vec(entry.data))?
+                written.push(move out_file)
+            }
+        }
+    }
+    written
+}
+
+/// Extract a Runtime SDK tar archive, allowing only regular files and directories
+/// under `Runtime/` (matching Rust `ustar::extract_runtime`).
+pub fn extract_runtime(data: [u8], stage: str) -> Vec<str> needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let opts = TarExtractOptions.default()
+    opts.required_prefix = .Some("Runtime")
+    extract_archive(data, stage, opts)?
+}
+
+// ---------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------
+
+priv fn write_octal(mut dst: [u8], val: u64, digits: u64) fails { factory_doctor.DoctorError } {
+    let rem = val
+    let i = digits
+    while i > 0 {
+        i -= 1
+        dst[i] = (48u64 + (rem & 7)).to_u8()
+        rem >>= 3
+    }
+    if rem != 0 {
+        fail tar_err("value $val does not fit in $digits octal digits")
+    }
+}
+
+priv fn format_pax_record(key: str, val: str) -> Vec<u8> {
+    let body_len = 1 + key.len() + 1 + val.len() + 1 // " key=val\n"
+    let total = body_len + std.text.decimal_len(body_len)
+    loop {
+        let needed = body_len + std.text.decimal_len(total)
+        if needed == total { break }
+        total = needed
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u64(total)
+    out.push_byte(' ')
+    out.push_str(key)
+    out.push_byte('=')
+    out.push_str(val)
+    out.push_byte('\n')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn find_ustar_split(path: [u8]) -> Option<u64> {
+    if path.len() <= 100 { return .None }
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path[i] == '/' {
+            let prefix_len = i
+            let name_len = path.len() - i - 1
+            if prefix_len > 0 && prefix_len <= 155 && name_len > 0 && name_len <= 100 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn append_raw_block(
+    mut out: std.bytes.Bytes,
+    name: [u8],
+    prefix: [u8],
+    typeflag: u8,
+    mode: u32,
+    uid: u64,
+    gid: u64,
+    mtime: u64,
+    linkname: [u8],
+    data: [u8],
+) fails { factory_doctor.DoctorError } {
+    if name.len() > 100 || prefix.len() > 155 || linkname.len() > 100 {
+        fail tar_err("raw ustar field exceeds header capacity")
+    }
+    let hdr = std.bytes.Bytes.zeroed(BLOCK_SIZE)
+    let h = hdr.slice_mut(0, BLOCK_SIZE)
+    for i in 0..name.len() { h[i] = name[i] }
+    for i in 0..prefix.len() { h[345 + i] = prefix[i] }
+    for i in 0..linkname.len() { h[157 + i] = linkname[i] }
+    write_octal(mut h[100..107], (mode & 0o7777).to_u64(), 7)?
+    write_octal(mut h[108..115], uid & 0o7_777_777, 7)?
+    write_octal(mut h[116..123], gid & 0o7_777_777, 7)?
+    write_octal(mut h[124..135], data.len(), 11)?
+    write_octal(mut h[136..147], mtime & 0o77_777_777_777, 11)?
+    h[156] = typeflag
+    let magic = b"ustar"
+    for i in 0..5 { h[257 + i] = magic[i] }
+    h[262] = 0
+    h[263] = '0'
+    h[264] = '0'
+    for i in 148..156 { h[i] = ' ' }
+    let (sum, _) = header_checksums(h)
+    write_octal(mut h[148..154], sum, 6)?
+    h[154] = 0
+    h[155] = ' '
+    out.push_bytes(hdr.view_of())
+    out.push_bytes(data)
+    let rem = data.len() % BLOCK_SIZE
+    if rem != 0 {
+        let pad = std.bytes.Bytes.zeroed(BLOCK_SIZE - rem)
+        out.push_bytes(pad.view_of())
+    }
+}
+
+/// Incremental POSIX ustar/PAX archive writer.
+pub struct TarWriter {
+    priv buf: std.bytes.Bytes
+}
+
+pub fn TarWriter.new() -> TarWriter {
+    TarWriter { buf: std.bytes.Bytes.new() }
+}
+
+/// Append a single entry, emitting a PAX `'x'` extended header automatically when
+/// `path` does not fit in ustar `prefix`/`name` fields or `linkname` exceeds 100 bytes.
+pub fn TarWriter.append(
+    mut w: TarWriter,
+    path: str,
+    typeflag: u8,
+    mode: u32,
+    linkname: str,
+    data: [u8],
+) fails { factory_doctor.DoctorError } {
+    if factory_doctor.contains_nul(path) || factory_doctor.contains_nul(linkname) {
+        fail factory_doctor.DoctorError.InvalidPath { path: path.clone(), reason: "contains NUL byte" }
+    }
+    let path_bytes = std.bytes.of_str(path)
+    let link_bytes = std.bytes.of_str(linkname)
+    let pax = std.bytes.Bytes.new()
+    let short_name: Vec<u8> = []
+    let short_prefix: Vec<u8> = []
+    let needs_pax = false
+
+    if path_bytes.len() <= 100 {
+        short_name = factory_doctor.slice_to_vec(path_bytes)
+    } else if find_ustar_split(path_bytes) is .Some(split) {
+        short_prefix = factory_doctor.slice_to_vec(path_bytes[0..split])
+        short_name = factory_doctor.slice_to_vec(path_bytes[split + 1..path_bytes.len()])
+    } else {
+        needs_pax = true
+        pax.push_bytes(format_pax_record("path", path))
+        let cap = std.num.min(path_bytes.len(), 100)
+        short_name = factory_doctor.slice_to_vec(path_bytes[0..cap])
+    }
+
+    let short_link: Vec<u8> = if link_bytes.len() <= 100 {
+        factory_doctor.slice_to_vec(link_bytes)
+    } else {
+        needs_pax = true
+        pax.push_bytes(format_pax_record("linkpath", linkname))
+        factory_doctor.slice_to_vec(link_bytes[0..100])
+    }
+
+    if data.len() > MAX_USTAR_OCTAL_SIZE {
+        fail factory_doctor.DoctorError.LimitExceeded {
+            context: "tar writer entry size"
+            actual: data.len()
+            limit: MAX_USTAR_OCTAL_SIZE
+        }
+    }
+
+    if needs_pax {
+        append_raw_block(mut w.buf, b"PaxHeader", b"", 'x', 0o644, 0, 0, 0, b"", pax.view_of())?
+    }
+    append_raw_block(mut w.buf, short_name, short_prefix, typeflag, mode, 0, 0, 0, short_link, data)?
+}
+
+/// Append a regular file entry (`typeflag = '0'`).
+pub fn TarWriter.append_file(mut w: TarWriter, path: str, mode: u32, data: [u8]) fails { factory_doctor.DoctorError } {
+    w.append(path, '0', mode, "", data)?
+}
+
+/// Append a directory entry (`typeflag = '5'`).
+pub fn TarWriter.append_dir(mut w: TarWriter, path: str, mode: u32) fails { factory_doctor.DoctorError } {
+    w.append(path, '5', mode, "", b"")?
+}
+
+/// Finalize the archive by appending the two mandatory 512-byte zero EOF blocks.
+pub fn TarWriter.finish(move w: TarWriter) -> Vec<u8> {
+    let eof = std.bytes.Bytes.zeroed(BLOCK_SIZE * 2)
+    w.buf.push_bytes(eof.view_of())
+    std.bytes.Bytes.into_vec(move w.buf)
+}

@@ -1,0 +1,484 @@
+/// Structured diff between two `port-runner --report-json` boot reports.
+///
+/// Mirrors `crates/port-factory/src/report_diff.rs` over `std.json.Doc` (strict
+/// RFC 8259 parsing) and reuses `factory_catalogs.stub_inventory`'s
+/// `RuntimeStubSnapshot` parser and diff formatter.
+namespace factory_doctor.report_diff
+
+/// One ranked blocker entry from a boot report.
+@derive(Eq, Show)
+pub struct BlockerEntry {
+    pub severity: str
+    pub category: str
+    pub symbol: str
+    pub count: u64
+}
+
+/// AOT fallback counters and top-offender maps extracted from a boot report.
+@derive(Eq)
+pub struct AotFallbackDiffData {
+    pub present: bool = false
+    pub strict_mode: str = ""
+    pub aot_insns: u64 = 0
+    pub runtime_jit_insns: u64 = 0
+    pub runtime_jit_compiles: u64 = 0
+    pub interp_fast_steps: u64 = 0
+    pub interp_generic_steps: u64 = 0
+    pub interp_mmx_steps: u64 = 0
+    pub interp_trap_steps: u64 = 0
+    pub soft_fp_steps: u64 = 0
+    pub total_fallbacks: u64 = 0
+    pub top_mnemonics: Map<str, u64> = Map.new()
+    pub top_sites: Map<str, u64> = Map.new()
+    pub top_jit_compiles: Map<str, u64> = Map.new()
+}
+
+/// Construct an empty `AotFallbackDiffData`.
+pub fn AotFallbackDiffData.empty() -> AotFallbackDiffData {
+    AotFallbackDiffData {
+        present: false
+        strict_mode: ""
+        aot_insns: 0
+        runtime_jit_insns: 0
+        runtime_jit_compiles: 0
+        interp_fast_steps: 0
+        interp_generic_steps: 0
+        interp_mmx_steps: 0
+        interp_trap_steps: 0
+        soft_fp_steps: 0
+        total_fallbacks: 0
+        top_mnemonics: Map.new()
+        top_sites: Map.new()
+        top_jit_compiles: Map.new()
+    }
+}
+
+/// Parsed fields of a `port-runner --report-json` boot report.
+@derive(Eq)
+pub struct BootReport {
+    pub exe: str
+    pub exit_kind: str
+    pub exit_code: Option<u64>
+    pub exit_detail: str
+    pub elapsed_ms: u64
+    pub frames_presented: u64
+    pub graphics_api: str
+    pub blockers: Vec<BlockerEntry>
+    pub stubs: factory_catalogs.stub_inventory.RuntimeStubSnapshot
+    pub exec_mode: str
+    pub decoded_interp_blocks: u64
+    pub jit_blocks_compiled: u64
+    pub aot_active: bool
+    pub aot_kills: u64
+    pub aot_revived: u64
+    pub static_aot_blocks: u64
+    pub aot_fallbacks: AotFallbackDiffData
+    pub tier1_memory_hits: u64
+    pub tier1_disk_hits: u64
+    pub tier1_compiles: u64
+    pub tier1_failures: u64
+    pub tier1_compile_ms: u64
+    pub pso_memory_hits: u64
+    pub pso_archive_hits: u64
+    pub pso_compiles: u64
+    pub pso_failures: u64
+    pub pso_compile_ms: u64
+    pub unresolved_imports: Vec<str>
+}
+
+/// Construct an empty `BootReport`.
+pub fn BootReport.empty() -> BootReport {
+    BootReport {
+        exe: ""
+        exit_kind: ""
+        exit_code: .None
+        exit_detail: ""
+        elapsed_ms: 0
+        frames_presented: 0
+        graphics_api: ""
+        blockers: []
+        stubs: factory_catalogs.stub_inventory.RuntimeStubSnapshot {}
+        exec_mode: ""
+        decoded_interp_blocks: 0
+        jit_blocks_compiled: 0
+        aot_active: false
+        aot_kills: 0
+        aot_revived: 0
+        static_aot_blocks: 0
+        aot_fallbacks: AotFallbackDiffData.empty()
+        tier1_memory_hits: 0
+        tier1_disk_hits: 0
+        tier1_compiles: 0
+        tier1_failures: 0
+        tier1_compile_ms: 0
+        pso_memory_hits: 0
+        pso_archive_hits: 0
+        pso_compiles: 0
+        pso_failures: 0
+        pso_compile_ms: 0
+        unresolved_imports: []
+    }
+}
+
+/// Structured diff between two `BootReport` snapshots.
+@derive(Eq, Show)
+pub struct BootReportDiff {
+    pub new_fatal_blockers: Vec<str>
+    pub fixed_fatal_blockers: Vec<str>
+    pub new_unresolved_imports: Vec<str>
+    pub fixed_unresolved_imports: Vec<str>
+    pub new_mnemonics: Vec<(str, u64)>
+    pub gone_mnemonics: Vec<(str, u64)>
+    pub changed_mnemonics: Vec<(str, u64, u64)>
+    pub new_fallback_sites: Vec<(str, u64)>
+    pub gone_fallback_sites: Vec<(str, u64)>
+    pub new_jit_compiles: Vec<(str, u64)>
+    pub gone_jit_compiles: Vec<(str, u64)>
+}
+
+priv fn node_u64(obj: std.json.DocNode, key: str) -> u64 {
+    let .Some(v) = obj.get(key) else { return 0 }
+    v.as_u64() ?? 0
+}
+
+priv fn node_str(obj: std.json.DocNode, key: str) -> str {
+    let .Some(v) = obj.get(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn node_bool(obj: std.json.DocNode, key: str) -> bool {
+    let .Some(v) = obj.get(key) else { return false }
+    v.as_bool() ?? false
+}
+
+/// Parse a `port-runner --report-json` document into a `BootReport`.
+pub fn parse_boot_report(raw: str) -> BootReport fails { factory_doctor.DoctorError } {
+    let doc = try {
+        std.json.Doc.parse(raw)?
+    } catch {
+        e => fail factory_doctor.DoctorError.Json { message: e.format() }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail factory_doctor.DoctorError.Json { message: "boot report root must be a JSON object" }
+    }
+
+    let r = BootReport.empty()
+    if root.get("target") is .Some(target) && target.is_object() {
+        r.exe = node_str(target, "exe")
+    }
+    if root.get("exit") is .Some(exit_obj) && exit_obj.is_object() {
+        r.exit_kind = node_str(exit_obj, "kind")
+        if exit_obj.get("code") is .Some(code_node) && !code_node.is_null() {
+            let .Some(code_val) = code_node.as_u64() else {
+                fail factory_doctor.DoctorError.Json { message: "exit.code must be a non-negative integer or null" }
+            }
+            r.exit_code = .Some(code_val)
+        }
+        r.exit_detail = node_str(exit_obj, "detail")
+        r.elapsed_ms = node_u64(exit_obj, "elapsed_ms")
+        r.frames_presented = node_u64(exit_obj, "frames_presented")
+        r.graphics_api = node_str(exit_obj, "graphics_api")
+    }
+    if root.get("ranked_blockers") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if arr.at(i) is .Some(b) && b.is_object() {
+                r.blockers.push(BlockerEntry {
+                    severity: node_str(b, "severity")
+                    category: node_str(b, "category")
+                    symbol: node_str(b, "symbol")
+                    count: node_u64(b, "count")
+                })
+            }
+        }
+    }
+    if root.get("stubs") is .Some(_) {
+        r.stubs = try {
+            factory_catalogs.stub_inventory.parse_runtime_stub_snapshot(raw)?
+        } catch {
+            e => fail factory_doctor.map_catalog_err(e)
+        }
+    }
+    if root.get("tiers") is .Some(t) && t.is_object() {
+        r.exec_mode = node_str(t, "exec_mode")
+        r.decoded_interp_blocks = node_u64(t, "decoded_interp_blocks")
+        r.jit_blocks_compiled = node_u64(t, "jit_blocks_compiled")
+        r.aot_active = node_bool(t, "aot_active")
+        r.aot_kills = node_u64(t, "aot_kills")
+        r.aot_revived = node_u64(t, "aot_revived")
+        r.static_aot_blocks = node_u64(t, "static_aot_blocks")
+    }
+    if root.get("aot_fallbacks") is .Some(af) && af.is_object() {
+        r.aot_fallbacks.present = true
+        r.aot_fallbacks.strict_mode = node_str(af, "strict_mode")
+        r.aot_fallbacks.aot_insns = node_u64(af, "aot_insns")
+        r.aot_fallbacks.runtime_jit_insns = node_u64(af, "runtime_jit_insns")
+        r.aot_fallbacks.runtime_jit_compiles = node_u64(af, "runtime_jit_compiles")
+        r.aot_fallbacks.interp_fast_steps = node_u64(af, "interp_fast_steps")
+        r.aot_fallbacks.interp_generic_steps = node_u64(af, "interp_generic_steps")
+        r.aot_fallbacks.interp_mmx_steps = node_u64(af, "interp_mmx_steps")
+        r.aot_fallbacks.interp_trap_steps = node_u64(af, "interp_trap_steps")
+        r.aot_fallbacks.soft_fp_steps = node_u64(af, "soft_fp_steps")
+        r.aot_fallbacks.total_fallbacks = node_u64(af, "total_fallbacks")
+        if af.get("top_mnemonics") is .Some(arr) && arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at(i) is .Some(m) && m.is_object() {
+                    let name = node_str(m, "mnemonic")
+                    if !name.is_empty() {
+                        r.aot_fallbacks.top_mnemonics.insert(move name, node_u64(m, "count"))
+                    }
+                }
+            }
+        }
+        if af.get("top_sites") is .Some(arr) && arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at(i) is .Some(s) && s.is_object() {
+                    let loc = node_str(s, "location")
+                    if !loc.is_empty() {
+                        let kind = node_str(s, "kind")
+                        let mn = node_str(s, "mnemonic")
+                        r.aot_fallbacks.top_sites.insert("[$kind:$mn] $loc", node_u64(s, "count"))
+                    }
+                }
+            }
+        }
+        if af.get("top_jit_compiles") is .Some(arr) && arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at(i) is .Some(s) && s.is_object() {
+                    let loc = node_str(s, "location")
+                    if !loc.is_empty() {
+                        let reason = node_str(s, "reason")
+                        r.aot_fallbacks.top_jit_compiles.insert("[$reason] $loc", node_u64(s, "count"))
+                    }
+                }
+            }
+        }
+    }
+    if root.get("shaders") is .Some(s) && s.is_object() {
+        r.tier1_memory_hits = node_u64(s, "tier1_memory_hits")
+        r.tier1_disk_hits = node_u64(s, "tier1_disk_hits")
+        r.tier1_compiles = node_u64(s, "tier1_compiles")
+        r.tier1_failures = node_u64(s, "tier1_failures")
+        r.tier1_compile_ms = node_u64(s, "tier1_compile_ms")
+        r.pso_memory_hits = node_u64(s, "pso_memory_hits")
+        r.pso_archive_hits = node_u64(s, "pso_archive_hits")
+        r.pso_compiles = node_u64(s, "pso_compiles")
+        r.pso_failures = node_u64(s, "pso_failures")
+        r.pso_compile_ms = node_u64(s, "pso_compile_ms")
+    }
+    if root.get("unresolved_imports") is .Some(arr) && arr.is_array() {
+        let seen: Set<str> = Set.new()
+        for i in 0..arr.len() {
+            if arr.at(i) is .Some(item) {
+                if item.as_str() is .Some(sym) {
+                    let _ = seen.insert(move sym)
+                }
+            }
+        }
+        r.unresolved_imports = port_manifest.sorted_set_items(seen)
+    }
+    r
+}
+
+/// Format `"before -> after (+d)"` using exact full-range `u64` arithmetic.
+pub fn fmt_delta(before: u64, after: u64) -> str {
+    factory_doctor.fmt_delta_u64(before, after)
+}
+
+priv fn fatal_blocker_set(r: BootReport) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for b in r.blockers {
+        if b.severity == "fatal" || b.severity == "error" {
+            let _ = s.insert("[${b.severity}:${b.category}] ${b.symbol}")
+        }
+    }
+    s
+}
+
+priv fn sorted_set_diff(a: Set<str>, b: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in a.items_view() {
+        if !b.contains_str(k) {
+            out.push(k.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn diff_map_added_removed(
+    before: Map<str, u64>,
+    after: Map<str, u64>,
+) -> (Vec<(str, u64)>, Vec<(str, u64)>, Vec<(str, u64, u64)>) {
+    let added: Vec<(str, u64)> = []
+    let removed: Vec<(str, u64)> = []
+    let changed: Vec<(str, u64, u64)> = []
+
+    let after_keys = port_manifest.sorted_map_keys(after)
+    for k in after_keys {
+        let av = after.get_cloned_str(k) ?? 0
+        match before.get_cloned_str(k) {
+            .None => added.push((k.clone(), av))
+            .Some(bv) => {
+                if bv != av {
+                    changed.push((k.clone(), bv, av))
+                }
+            }
+        }
+    }
+    let before_keys = port_manifest.sorted_map_keys(before)
+    for k in before_keys {
+        if !after.contains_str(k) {
+            removed.push((k.clone(), before.get_cloned_str(k) ?? 0))
+        }
+    }
+    (added, removed, changed)
+}
+
+/// Compute the structured diff between `before` and `after`.
+pub fn diff_boot_reports(before: BootReport, after: BootReport) -> BootReportDiff {
+    let bf = fatal_blocker_set(before)
+    let af = fatal_blocker_set(after)
+    let bu: Set<str> = Set.new()
+    for s in before.unresolved_imports { let _ = bu.insert_str_view(s) }
+    let au: Set<str> = Set.new()
+    for s in after.unresolved_imports { let _ = au.insert_str_view(s) }
+
+    let (new_mn, gone_mn, changed_mn) = diff_map_added_removed(
+        before.aot_fallbacks.top_mnemonics,
+        after.aot_fallbacks.top_mnemonics,
+    )
+    let (new_sites, gone_sites, _) = diff_map_added_removed(
+        before.aot_fallbacks.top_sites,
+        after.aot_fallbacks.top_sites,
+    )
+    let (new_jit, gone_jit, _) = diff_map_added_removed(
+        before.aot_fallbacks.top_jit_compiles,
+        after.aot_fallbacks.top_jit_compiles,
+    )
+
+    BootReportDiff {
+        new_fatal_blockers: sorted_set_diff(af, bf)
+        fixed_fatal_blockers: sorted_set_diff(bf, af)
+        new_unresolved_imports: sorted_set_diff(au, bu)
+        fixed_unresolved_imports: sorted_set_diff(bu, au)
+        new_mnemonics: move new_mn
+        gone_mnemonics: move gone_mn
+        changed_mnemonics: move changed_mn
+        new_fallback_sites: move new_sites
+        gone_fallback_sites: move gone_sites
+        new_jit_compiles: move new_jit
+        gone_jit_compiles: move gone_jit
+    }
+}
+
+priv fn fmt_opt_u64(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => "Some($n)"
+        .None => "None"
+    }
+}
+
+/// Format a human-readable diff between `before` and `after`.
+pub fn format_boot_report_diff(before: BootReport, after: BootReport) -> str {
+    let diff = diff_boot_reports(before, after)
+    let out = std.text.Builder.new()
+    out.push_line("=== Boot Report Diff ===")
+    out.push_line("  Target           : ${before.exe} -> ${after.exe}")
+    out.push_line("  Exit Kind        : ${before.exit_kind} (code ${fmt_opt_u64(before.exit_code)}) -> ${after.exit_kind} (code ${fmt_opt_u64(after.exit_code)})")
+    if before.exit_detail != after.exit_detail && (!before.exit_detail.is_empty() || !after.exit_detail.is_empty()) {
+        let bq = std.json.encode(before.exit_detail)
+        let aq = std.json.encode(after.exit_detail)
+        out.push_line("  Exit Detail      : $bq -> $aq")
+    }
+    out.push_line("  Frames Presented : ${fmt_delta(before.frames_presented, after.frames_presented)}  (API: ${before.graphics_api} -> ${after.graphics_api})")
+    out.push_line("  Elapsed (ms)     : ${fmt_delta(before.elapsed_ms, after.elapsed_ms)}")
+
+    if !diff.new_fatal_blockers.is_empty() || !diff.fixed_fatal_blockers.is_empty() {
+        out.push_byte('\n')
+        out.push_line("Fatal/Error Blockers:")
+        for b in diff.new_fatal_blockers { out.push_line("  + $b") }
+        for b in diff.fixed_fatal_blockers { out.push_line("  - $b") }
+    }
+
+    if !diff.new_unresolved_imports.is_empty() || !diff.fixed_unresolved_imports.is_empty() {
+        out.push_byte('\n')
+        out.push_line("Unresolved Imports: ${fmt_delta(before.unresolved_imports.len(), after.unresolved_imports.len())}")
+        for s in diff.new_unresolved_imports { out.push_line("  + $s") }
+        for s in diff.fixed_unresolved_imports { out.push_line("  - $s") }
+    }
+
+    out.push_byte('\n')
+    out.push_line("Execution Tiers:")
+    out.push_line("  exec_mode             : ${before.exec_mode} -> ${after.exec_mode}")
+    out.push_line("  decoded_interp_blocks : ${fmt_delta(before.decoded_interp_blocks, after.decoded_interp_blocks)}")
+    out.push_line("  jit_blocks_compiled   : ${fmt_delta(before.jit_blocks_compiled, after.jit_blocks_compiled)}")
+    out.push_line("  aot_active            : ${before.aot_active} -> ${after.aot_active} (kills: ${fmt_delta(before.aot_kills, after.aot_kills)}, revived: ${fmt_delta(before.aot_revived, after.aot_revived)}, static_blocks: ${fmt_delta(before.static_aot_blocks, after.static_aot_blocks)})")
+
+    if before.aot_fallbacks.present || after.aot_fallbacks.present {
+        let bf = before.aot_fallbacks
+        let af = after.aot_fallbacks
+        out.push_byte('\n')
+        out.push_line("AOT Fallbacks:")
+        out.push_line("  strict_mode           : ${bf.strict_mode} -> ${af.strict_mode}")
+        out.push_line("  aot_insns             : ${fmt_delta(bf.aot_insns, af.aot_insns)}")
+        out.push_line("  runtime_jit_insns     : ${fmt_delta(bf.runtime_jit_insns, af.runtime_jit_insns)}")
+        out.push_line("  runtime_jit_compiles  : ${fmt_delta(bf.runtime_jit_compiles, af.runtime_jit_compiles)}")
+        out.push_line("  interp_fast_steps     : ${fmt_delta(bf.interp_fast_steps, af.interp_fast_steps)}")
+        out.push_line("  interp_generic_steps  : ${fmt_delta(bf.interp_generic_steps, af.interp_generic_steps)}")
+        out.push_line("  interp_mmx_steps      : ${fmt_delta(bf.interp_mmx_steps, af.interp_mmx_steps)}")
+        out.push_line("  interp_trap_steps     : ${fmt_delta(bf.interp_trap_steps, af.interp_trap_steps)}")
+        out.push_line("  soft_fp_steps         : ${fmt_delta(bf.soft_fp_steps, af.soft_fp_steps)}")
+        out.push_line("  total_fallbacks       : ${fmt_delta(bf.total_fallbacks, af.total_fallbacks)}")
+        let cap_mn = std.num.min(diff.new_mnemonics.len(), 15)
+        for i in 0..cap_mn {
+            out.push_line("  + fallback mnemonic ${diff.new_mnemonics[i].0} (${diff.new_mnemonics[i].1})")
+        }
+        let cap_gmn = std.num.min(diff.gone_mnemonics.len(), 15)
+        for i in 0..cap_gmn {
+            out.push_line("  - fallback mnemonic ${diff.gone_mnemonics[i].0} (${diff.gone_mnemonics[i].1})")
+        }
+        let cap_cmn = std.num.min(diff.changed_mnemonics.len(), 15)
+        for i in 0..cap_cmn {
+            let e = diff.changed_mnemonics[i]
+            out.push_line("  ~ fallback mnemonic ${e.0}: ${fmt_delta(e.1, e.2)}")
+        }
+        let cap_ns = std.num.min(diff.new_fallback_sites.len(), 15)
+        for i in 0..cap_ns {
+            out.push_line("  + fallback site ${diff.new_fallback_sites[i].0} (${diff.new_fallback_sites[i].1})")
+        }
+        let cap_gs = std.num.min(diff.gone_fallback_sites.len(), 15)
+        for i in 0..cap_gs {
+            out.push_line("  - fallback site ${diff.gone_fallback_sites[i].0} (${diff.gone_fallback_sites[i].1})")
+        }
+        let cap_nj = std.num.min(diff.new_jit_compiles.len(), 15)
+        for i in 0..cap_nj {
+            out.push_line("  + runtime-jit ${diff.new_jit_compiles[i].0} (${diff.new_jit_compiles[i].1})")
+        }
+        let cap_gj = std.num.min(diff.gone_jit_compiles.len(), 15)
+        for i in 0..cap_gj {
+            out.push_line("  - runtime-jit ${diff.gone_jit_compiles[i].0} (${diff.gone_jit_compiles[i].1})")
+        }
+    }
+
+    out.push_byte('\n')
+    out.push_line("Shaders & PSOs:")
+    out.push_line("  Tier-1 compiles       : ${fmt_delta(before.tier1_compiles, after.tier1_compiles)} (failures: ${fmt_delta(before.tier1_failures, after.tier1_failures)}, disk_hits: ${fmt_delta(before.tier1_disk_hits, after.tier1_disk_hits)}, mem_hits: ${fmt_delta(before.tier1_memory_hits, after.tier1_memory_hits)}, ms: ${fmt_delta(before.tier1_compile_ms, after.tier1_compile_ms)})")
+    out.push_line("  Tier-2 PSO compiles   : ${fmt_delta(before.pso_compiles, after.pso_compiles)} (failures: ${fmt_delta(before.pso_failures, after.pso_failures)}, archive_hits: ${fmt_delta(before.pso_archive_hits, after.pso_archive_hits)}, mem_hits: ${fmt_delta(before.pso_memory_hits, after.pso_memory_hits)}, ms: ${fmt_delta(before.pso_compile_ms, after.pso_compile_ms)})")
+
+    out.push_byte('\n')
+    out.push_str(factory_catalogs.stub_inventory.format_runtime_stub_diff(before.stubs, after.stubs))
+    out.finish()
+}
+
+/// Read two boot-report JSON files via `std.sys.Fs` and format their diff.
+pub fn diff_boot_report_files(
+    before_path: str,
+    after_path: str,
+) -> str needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let b_raw = factory_doctor.read_text_file(before_path)?
+    let a_raw = factory_doctor.read_text_file(after_path)?
+    let before = parse_boot_report(b_raw)?
+    let after = parse_boot_report(a_raw)?
+    format_boot_report_diff(before, after)
+}

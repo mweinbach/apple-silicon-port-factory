@@ -1,0 +1,581 @@
+/// Static Anti-Cheat, Anti-Tamper & Packer Compatibility Analyzer.
+///
+/// Mirrors `crates/port-factory/src/anticheat.rs` for:
+/// - Known Windows 10 22H2 (Build 19045) x64 SSN lookup table
+/// - Section Shannon entropy (`0.0..=8.0` bits/byte) and RWX / packed detection
+/// - Static PE import & delay-import classification (anti-debug, VEH/SEH,
+///   memory-unpack/RWX, kernel-driver service APIs, and `.sys` module imports)
+/// - Generic filename/directory anti-cheat runtime signature detection
+///
+/// The `iced_x86` instruction-level disassembly scan (direct `syscall`, `ud2`,
+/// `int3`, `cpuid`, `rdtsc`, `xgetbv`, `gs:` TEB/PEB, `KUSER_SHARED_DATA`) is
+/// not yet ported; every report sets `instruction_scan_performed: false`
+/// honestly rather than claiming instructions were scanned.
+namespace factory_doctor.anticheat
+
+/// Shannon entropy threshold (bits/byte) above which an executable section is
+/// flagged as likely packed or encrypted.
+pub const PACKED_ENTROPY_THRESHOLD: f64 = 7.25
+
+/// Known Windows 10 22H2 (Build 19045) x64 System Service Numbers (`SSNs`).
+pub const KNOWN_WIN10_SSNS: [(u32, str); 42] = [
+    (0x0000, "NtAccessCheck"),
+    (0x0004, "NtWaitForSingleObject"),
+    (0x0006, "NtReadFile"),
+    (0x0007, "NtDeviceIoControlFile"),
+    (0x0008, "NtWriteFile"),
+    (0x0009, "NtRemoveIoCompletion"),
+    (0x000A, "NtReleaseSemaphore"),
+    (0x000D, "NtSetInformationThread"),
+    (0x000E, "NtSetEvent"),
+    (0x000F, "NtClose"),
+    (0x0012, "NtOpenKey"),
+    (0x0018, "NtAllocateVirtualMemory"),
+    (0x0019, "NtQueryInformationProcess"),
+    (0x001C, "NtSetInformationProcess"),
+    (0x001E, "NtFreeVirtualMemory"),
+    (0x0023, "NtQueryVirtualMemory"),
+    (0x0025, "NtQueryInformationThread"),
+    (0x0026, "NtOpenProcess"),
+    (0x0028, "NtMapViewOfSection"),
+    (0x002A, "NtUnmapViewOfSection"),
+    (0x002C, "NtTerminateProcess"),
+    (0x002E, "NtClearEvent"),
+    (0x0031, "NtQueryPerformanceCounter"),
+    (0x0033, "NtOpenFile"),
+    (0x0034, "NtDelayExecution"),
+    (0x0036, "NtQuerySystemInformation"),
+    (0x003A, "NtWriteVirtualMemory"),
+    (0x003C, "NtDuplicateObject"),
+    (0x003F, "NtReadVirtualMemory"),
+    (0x0043, "NtContinue"),
+    (0x0046, "NtYieldExecution"),
+    (0x0048, "NtCreateEvent"),
+    (0x0050, "NtProtectVirtualMemory"),
+    (0x0055, "NtCreateFile"),
+    (0x005B, "NtWaitForMultipleObjects"),
+    (0x00B5, "NtFlushInstructionCache"),
+    (0x00F2, "NtGetContextThread"),
+    (0x012E, "NtOpenThread"),
+    (0x0158, "NtQueryTimerResolution"),
+    (0x016E, "NtRaiseException"),
+    (0x018B, "NtSetContextThread"),
+    (0x01B2, "NtSetTimerResolution"),
+]
+
+/// Look up the Windows 10 22H2 x64 syscall name for `ssn`.
+pub fn lookup_ssn_name(ssn: u32) -> Option<str> {
+    for pair in KNOWN_WIN10_SSNS {
+        if pair.0 == ssn {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// High-level static anti-cheat compatibility verdict.
+@derive(Copy, Eq, Show)
+pub enum AntiCheatVerdict {
+    /// No packer, kernel driver, or user-mode anti-cheat imports/sections detected
+    /// (subject to `instruction_scan_performed` when evaluating completeness).
+    CompatibleClean
+    /// Imports user-mode anti-debug or VEH/SEH APIs.
+    CompatibleUserModeAc
+    /// Contains high-entropy (`>= 7.25`) or RWX executable sections.
+    CompatibleViaRuntimeUnpack
+    /// Imports kernel driver service APIs or `.sys` modules (or kernel driver files present).
+    RequiresKernelDriverFallback
+}
+
+pub fn AntiCheatVerdict.as_str(v: AntiCheatVerdict) -> str {
+    match v {
+        .CompatibleClean => "COMPATIBLE (Clean Native PE — Static Imports/Sections Only)"
+        .CompatibleUserModeAc => "COMPATIBLE (User-Mode Anti-Cheat / Integrity / VEH)"
+        .CompatibleViaRuntimeUnpack => "COMPATIBLE VIA RUNTIME JIT UNPACK (Packed / Self-Modifying Sections)"
+        .RequiresKernelDriverFallback => "REQUIRES USER-MODE FALLBACK (Imports Ring-0 Kernel Service/Driver APIs)"
+    }
+}
+
+/// Security-relevant attributes for one PE section.
+pub struct SectionSecurityInfo {
+    pub name: str
+    pub virtual_size: u32
+    pub raw_size: u32
+    pub entropy: f64
+    pub is_exec: bool
+    pub is_write: bool
+}
+
+/// Static filename or directory signature match for an anti-cheat middleware package.
+@derive(Eq, Show)
+pub struct AntiCheatSignature {
+    pub family: str
+    pub kind: str
+    pub is_kernel_driver: bool
+}
+
+/// One detected anti-cheat artifact path within a scanned directory tree.
+@derive(Eq, Show)
+pub struct AntiCheatArtifactHit {
+    pub family: str
+    pub kind: str
+    pub is_kernel_driver: bool
+    pub rel_path: str
+}
+
+/// Static anti-cheat audit report for a single PE32+ image.
+pub struct AntiCheatAuditReport {
+    pub binary_name: str
+    pub verdict: AntiCheatVerdict
+    /// Always `false` until an x86-64 instruction decoder is wired in Blood.
+    pub instruction_scan_performed: bool
+    pub sections: Vec<SectionSecurityInfo>
+    pub direct_syscalls: u64
+    pub decoded_ssns: Vec<(u32, u64)>
+    pub ud2_count: u64
+    pub int3_count: u64
+    pub cpuid_count: u64
+    pub rdtsc_count: u64
+    pub xgetbv_count: u64
+    pub gs_teb_peb_reads: u64
+    pub kuser_shared_reads: u64
+    pub anti_debug_imports: Vec<str>
+    pub veh_seh_imports: Vec<str>
+    pub memory_unpack_imports: Vec<str>
+    pub kernel_driver_imports: Vec<str>
+    pub sys_imports: Vec<str>
+    pub artifact_hits: Vec<AntiCheatArtifactHit>
+}
+
+/// Compute Shannon entropy (`0.0..=8.0` bits/byte) of a byte slice.
+pub fn shannon_entropy(bytes: [u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0
+    }
+    let counts: [u64; 256] = [0; 256]
+    for i in 0..bytes.len() {
+        let idx = bytes[i].to_u64()
+        counts[idx] += 1
+    }
+    let len = bytes.len().to_f64()
+    let ent: f64 = 0.0
+    for i in 0u64..256 {
+        let c = counts[i]
+        if c > 0 {
+            let p = c.to_f64() / len
+            ent -= p * std.f64.log2(p)
+        }
+    }
+    if ent < 0.0 { 0.0 } else { ent }
+}
+
+/// Classify a single lowercase or mixed-case filename or directory name against
+/// known generic anti-cheat middleware signatures.
+pub fn classify_anticheat_name(name: str, is_dir: bool) -> Option<AntiCheatSignature> {
+    let lower = port_manifest.to_ascii_lower(name)
+    if is_dir {
+        return match lower {
+            "easyanticheat" | "easyanticheat_eos" => {
+                .Some(AntiCheatSignature { family: "EasyAntiCheat", kind: "directory", is_kernel_driver: false })
+            }
+            "battleye" => {
+                .Some(AntiCheatSignature { family: "BattlEye", kind: "directory", is_kernel_driver: false })
+            }
+            "gameguard" => {
+                .Some(AntiCheatSignature { family: "nProtect GameGuard", kind: "directory", is_kernel_driver: false })
+            }
+            "xigncode" => {
+                .Some(AntiCheatSignature { family: "XIGNCODE3", kind: "directory", is_kernel_driver: false })
+            }
+            "eaanticheat" => {
+                .Some(AntiCheatSignature { family: "EA AntiCheat", kind: "directory", is_kernel_driver: false })
+            }
+            "anticheatexpert" => {
+                .Some(AntiCheatSignature { family: "AntiCheatExpert", kind: "directory", is_kernel_driver: false })
+            }
+            "pb" => {
+                .Some(AntiCheatSignature { family: "PunkBuster", kind: "directory", is_kernel_driver: false })
+            }
+            _ => .None
+        }
+    }
+    match lower {
+        "easyanticheat.sys" | "easyanticheat_eos.sys" => {
+            .Some(AntiCheatSignature { family: "EasyAntiCheat", kind: "kernel_driver", is_kernel_driver: true })
+        }
+        "easyanticheat_x64.dll"
+        | "easyanticheat_x86.dll"
+        | "easyanticheat_eos_setup.exe"
+        | "easyanticheat_launcher.exe"
+        | "start_protected_game.exe" => {
+            .Some(AntiCheatSignature { family: "EasyAntiCheat", kind: "user_mode", is_kernel_driver: false })
+        }
+        "bedaisy.sys" => {
+            .Some(AntiCheatSignature { family: "BattlEye", kind: "kernel_driver", is_kernel_driver: true })
+        }
+        "beclient.dll"
+        | "beclient_x64.dll"
+        | "beservice.exe"
+        | "beservice_x64.exe"
+        | "belauncher.exe" => {
+            .Some(AntiCheatSignature { family: "BattlEye", kind: "user_mode", is_kernel_driver: false })
+        }
+        "vgk.sys" => {
+            .Some(AntiCheatSignature { family: "Vanguard", kind: "kernel_driver", is_kernel_driver: true })
+        }
+        "vgc.exe" | "vgtray.exe" => {
+            .Some(AntiCheatSignature { family: "Vanguard", kind: "user_mode", is_kernel_driver: false })
+        }
+        "xhunter1.sys" => {
+            .Some(AntiCheatSignature { family: "XIGNCODE3", kind: "kernel_driver", is_kernel_driver: true })
+        }
+        "x3.xem" | "xcorona.xem" | "xcorona_x64.xem" => {
+            .Some(AntiCheatSignature { family: "XIGNCODE3", kind: "user_mode", is_kernel_driver: false })
+        }
+        "gamemon.des" | "gamemon64.des" | "npggnt.des" | "npggnt64.des" | "gameguard.des" => {
+            .Some(AntiCheatSignature { family: "nProtect GameGuard", kind: "user_mode", is_kernel_driver: false })
+        }
+        "denuvo-anti-cheat.sys" => {
+            .Some(AntiCheatSignature { family: "Denuvo Anti-Cheat", kind: "kernel_driver", is_kernel_driver: true })
+        }
+        "denuvo-anti-cheat-update-service.exe" | "denuvo-anti-cheat-runtime.dll" => {
+            .Some(AntiCheatSignature { family: "Denuvo Anti-Cheat", kind: "user_mode", is_kernel_driver: false })
+        }
+        "randgrid.sys" => {
+            .Some(AntiCheatSignature { family: "RICOCHET", kind: "kernel_driver", is_kernel_driver: true })
+        }
+        "eaanticheat.sys" => {
+            .Some(AntiCheatSignature { family: "EA AntiCheat", kind: "kernel_driver", is_kernel_driver: true })
+        }
+        "eaanticheat.gameservice.exe" | "eaanticheat.gameservicelauncher.exe" => {
+            .Some(AntiCheatSignature { family: "EA AntiCheat", kind: "user_mode", is_kernel_driver: false })
+        }
+        "faceit.sys" => {
+            .Some(AntiCheatSignature { family: "FACEIT", kind: "kernel_driver", is_kernel_driver: true })
+        }
+        "ace-base.sys" | "ace-game.sys" | "ace-boot.sys" | "sguard64.exe" => {
+            .Some(AntiCheatSignature {
+                family: "AntiCheatExpert"
+                kind: if lower.ends_with(".sys") { "kernel_driver" } else { "user_mode" }
+                is_kernel_driver: lower.ends_with(".sys")
+            })
+        }
+        "pbcl.dll" | "pnkbstra.exe" | "pnkbstrb.exe" => {
+            .Some(AntiCheatSignature { family: "PunkBuster", kind: "user_mode", is_kernel_driver: false })
+        }
+        "mhyprot2.sys" | "mhyprot3.sys" | "hoyokprotect.sys" => {
+            .Some(AntiCheatSignature { family: "Kernel Protect", kind: "kernel_driver", is_kernel_driver: true })
+        }
+        _ => .None
+    }
+}
+
+/// Pure helper scanning `(rel_path, is_dir)` pairs for anti-cheat artifact signatures.
+pub fn scan_anticheat_entries(entries: [(str, bool)]) -> Vec<AntiCheatArtifactHit> {
+    let hits: Vec<AntiCheatArtifactHit> = []
+    for pair in entries {
+        let rel = std.text.replace_ascii_byte(pair.0, '\\', '/')
+        let trimmed = factory_catalogs.trim_end_byte_view(rel, '/')
+        if trimmed.is_empty() { continue }
+        let base: str = match port_manifest.rfind_byte(trimmed, 0, trimmed.len(), '/') {
+            .Some(slash) => {
+                let seg: view str = trimmed[slash + 1..trimmed.len()]
+                seg.to_owned()
+            }
+            .None => trimmed.to_owned()
+        }
+        if classify_anticheat_name(base, pair.1) is .Some(sig) {
+            hits.push(AntiCheatArtifactHit {
+                family: sig.family
+                kind: sig.kind
+                is_kernel_driver: sig.is_kernel_driver
+                rel_path: trimmed.to_owned()
+            })
+        }
+    }
+    hits.sort_by { a, b =>
+        let by_path = std.text.cmp(a.rel_path, b.rel_path)
+        factory_catalogs.then_cmp(by_path, std.text.cmp(a.family, b.family))
+    }
+    hits
+}
+
+priv fn walk_anticheat_dir(
+    root: str,
+    rel_dir: str,
+    mut hits: Vec<AntiCheatArtifactHit>,
+) needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let host_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = try {
+        std.sys.Fs.list(host_dir)?
+    } catch {
+        e => fail factory_doctor.map_io_err(host_dir, "list directory", e)
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for ent in entries {
+        if ent.kind is .Symlink | .Other { continue }
+        let is_dir = ent.kind is .Dir
+        let rel = if rel_dir.is_empty() { ent.name.clone() } else { "$rel_dir/${ent.name}" }
+        if classify_anticheat_name(ent.name, is_dir) is .Some(sig) {
+            hits.push(AntiCheatArtifactHit {
+                family: sig.family
+                kind: sig.kind
+                is_kernel_driver: sig.is_kernel_driver
+                rel_path: rel.clone()
+            })
+        }
+        if is_dir {
+            walk_anticheat_dir(root, rel, mut hits)?
+        }
+    }
+}
+
+/// Recursively scan `root` (skipping symlinks) for anti-cheat filenames and directories.
+pub fn scan_anticheat_dir(root: str) -> Vec<AntiCheatArtifactHit> needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let hits: Vec<AntiCheatArtifactHit> = []
+    if port_manifest.is_directory(root) {
+        walk_anticheat_dir(root, "", mut hits)?
+    }
+    hits
+}
+
+priv fn classify_import_list(
+    dlls: [pe_image.ImportDll],
+    mut anti_debug: Set<str>,
+    mut veh_seh: Set<str>,
+    mut mem_unpack: Set<str>,
+    mut kernel_drv: Set<str>,
+    mut sys_mods: Set<str>,
+) {
+    for imp in dlls {
+        let dll_lower = port_manifest.to_ascii_lower(imp.dll)
+        if dll_lower.ends_with(".sys") {
+            let _ = sys_mods.insert(move dll_lower)
+        }
+        for ent in imp.entries {
+            let .Name { name, .. } = ent.name else { continue }
+            match name {
+                "IsDebuggerPresent"
+                | "CheckRemoteDebuggerPresent"
+                | "OutputDebugStringA"
+                | "OutputDebugStringW"
+                | "NtQueryInformationProcess"
+                | "ZwQueryInformationProcess"
+                | "NtQuerySystemInformation"
+                | "ZwQuerySystemInformation"
+                | "NtSetInformationThread"
+                | "ZwSetInformationThread"
+                | "NtGetContextThread"
+                | "ZwGetContextThread"
+                | "NtSetContextThread"
+                | "ZwSetContextThread"
+                | "GetThreadContext"
+                | "SetThreadContext" => {
+                    let _ = anti_debug.insert("${imp.dll}!$name")
+                }
+                "AddVectoredExceptionHandler"
+                | "RemoveVectoredExceptionHandler"
+                | "RtlAddVectoredExceptionHandler"
+                | "SetUnhandledExceptionFilter"
+                | "RaiseException"
+                | "RtlCaptureContext"
+                | "RtlVirtualUnwind" => {
+                    let _ = veh_seh.insert("${imp.dll}!$name")
+                }
+                "VirtualProtect"
+                | "VirtualProtectEx"
+                | "NtProtectVirtualMemory"
+                | "ZwProtectVirtualMemory"
+                | "FlushInstructionCache"
+                | "NtFlushInstructionCache"
+                | "WriteProcessMemory"
+                | "NtWriteVirtualMemory" => {
+                    let _ = mem_unpack.insert("${imp.dll}!$name")
+                }
+                "OpenSCManagerA"
+                | "OpenSCManagerW"
+                | "CreateServiceA"
+                | "CreateServiceW"
+                | "StartServiceA"
+                | "StartServiceW"
+                | "NtLoadDriver"
+                | "ZwLoadDriver" => {
+                    let _ = kernel_drv.insert("${imp.dll}!$name")
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Audit an already-parsed PE32+ image for anti-cheat imports and section permissions/entropy.
+/// Sets `instruction_scan_performed: false` (no x86-64 disassembly scan is executed).
+pub fn audit_pe_anticheat_parsed(binary_name: str, pe: pe_image.Pe) -> AntiCheatAuditReport {
+    let sections: Vec<SectionSecurityInfo> = Vec.with_capacity(pe.sections.len())
+    let has_rwx_or_packed = false
+    for sec in pe.sections {
+        let len = std.num.min(sec.raw_size, sec.mem_size()).to_u64()
+        let ent: f64 = if len > 0 {
+            match (try pe.bytes_at(sec.rva, len)) {
+                .Ok(raw_slice) => shannon_entropy(raw_slice)
+                .Err(_) => 0.0
+            }
+        } else {
+            0.0
+        }
+        let is_exec = sec.is_exec() || (sec.characteristics & pe_image.consts.IMAGE_SCN_CNT_CODE) != 0
+        let is_write = sec.is_write()
+        if is_exec && (is_write || ent >= PACKED_ENTROPY_THRESHOLD) {
+            has_rwx_or_packed = true
+        }
+        sections.push(SectionSecurityInfo {
+            name: sec.name.clone()
+            virtual_size: sec.mem_size()
+            raw_size: sec.raw_size
+            entropy: ent
+            is_exec
+            is_write
+        })
+    }
+
+    let anti_debug: Set<str> = Set.new()
+    let veh_seh: Set<str> = Set.new()
+    let mem_unpack: Set<str> = Set.new()
+    let kernel_drv: Set<str> = Set.new()
+    let sys_mods: Set<str> = Set.new()
+
+    if (try pe.imports()) is .Ok(imps) {
+        classify_import_list(imps, mut anti_debug, mut veh_seh, mut mem_unpack, mut kernel_drv, mut sys_mods)
+    }
+    if (try pe.delay_imports()) is .Ok(dels) {
+        classify_import_list(dels, mut anti_debug, mut veh_seh, mut mem_unpack, mut kernel_drv, mut sys_mods)
+    }
+
+    let verdict: AntiCheatVerdict = if !kernel_drv.is_empty() || !sys_mods.is_empty() {
+        .RequiresKernelDriverFallback
+    } else if has_rwx_or_packed {
+        .CompatibleViaRuntimeUnpack
+    } else if !anti_debug.is_empty() || !veh_seh.is_empty() {
+        .CompatibleUserModeAc
+    } else {
+        .CompatibleClean
+    }
+
+    AntiCheatAuditReport {
+        binary_name: binary_name.clone()
+        verdict
+        instruction_scan_performed: false
+        sections: move sections
+        direct_syscalls: 0
+        decoded_ssns: []
+        ud2_count: 0
+        int3_count: 0
+        cpuid_count: 0
+        rdtsc_count: 0
+        xgetbv_count: 0
+        gs_teb_peb_reads: 0
+        kuser_shared_reads: 0
+        anti_debug_imports: port_manifest.sorted_set_items(anti_debug)
+        veh_seh_imports: port_manifest.sorted_set_items(veh_seh)
+        memory_unpack_imports: port_manifest.sorted_set_items(mem_unpack)
+        kernel_driver_imports: port_manifest.sorted_set_items(kernel_drv)
+        sys_imports: port_manifest.sorted_set_items(sys_mods)
+        artifact_hits: []
+    }
+}
+
+/// Audit raw PE32+ bytes for anti-cheat patterns (pure).
+pub fn audit_pe_anticheat_bytes(
+    binary_name: str,
+    data: [u8],
+) -> AntiCheatAuditReport fails { factory_doctor.DoctorError } {
+    let pe = try { pe_image.Pe.parse(data)? } catch { e => fail factory_doctor.map_pe_err(e) }
+    audit_pe_anticheat_parsed(binary_name, pe)
+}
+
+/// Audit a PE32+ file on disk via `std.sys.Fs`.
+pub fn audit_pe_anticheat(path: str) -> AntiCheatAuditReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let bytes = factory_doctor.read_bytes_file(path)?
+    let name = (std.path.file_name_view(path) ?? "unknown.pe").to_owned()
+    audit_pe_anticheat_bytes(name, bytes)?
+}
+
+priv fn push_str_list(mut b: std.text.Builder, items: [str]) {
+    b.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(items[i])
+    }
+    b.push_byte(']')
+}
+
+/// Format a human-readable anti-cheat & anti-tamper compatibility report.
+pub fn format_anticheat_report(r: AntiCheatAuditReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("=== Anti-Cheat & Anti-Tamper Audit: ${r.binary_name} ===")
+    out.push_line("  Verdict              : ${r.verdict.as_str()}")
+    if !r.instruction_scan_performed {
+        out.push_line("  Instruction Scan     : NOT PERFORMED (x86-64 disassembly not yet ported; syscall/VEH-trap/probe counts unavailable)")
+    } else {
+        out.push_line("  Instruction Scan     : performed")
+        out.push_line("  Direct Syscalls      : ${r.direct_syscalls} (${r.decoded_ssns.len()} distinct SSNs decoded)")
+        for pair in r.decoded_ssns {
+            let (name, tag) = match lookup_ssn_name(pair.0) {
+                .Some(n) => (n, "MAPPED")
+                .None => ("Custom/Dynamic SSN", "UNKNOWN")
+            }
+            out.push_str("    SSN 0x")
+            out.push_hex(pair.0.to_u64(), 4, .Upper)
+            out.push_str(" (")
+            factory_catalogs.push_pad_right(mut out, name, 28)
+            out.push_line(") : ${pair.1} sites [$tag]")
+        }
+        out.push_line("  Trap / VEH Sites     : ud2=${r.ud2_count}, int3=${r.int3_count}")
+        out.push_line("  Hardware / OS Probes : cpuid=${r.cpuid_count}, rdtsc/p=${r.rdtsc_count}, xgetbv=${r.xgetbv_count}, gs:[TEB/PEB]=${r.gs_teb_peb_reads}, KUSER_SHARED_DATA=${r.kuser_shared_reads}")
+    }
+    out.push_str("  VEH / SEH Imports    : ")
+    push_str_list(mut out, r.veh_seh_imports)
+    out.push_byte('\n')
+    out.push_str("  Anti-Debug Imports   : ")
+    push_str_list(mut out, r.anti_debug_imports)
+    out.push_byte('\n')
+    out.push_str("  Unpacker / RWX APIs  : ")
+    push_str_list(mut out, r.memory_unpack_imports)
+    out.push_byte('\n')
+    if !r.kernel_driver_imports.is_empty() {
+        out.push_str("  Kernel Driver APIs   : ")
+        push_str_list(mut out, r.kernel_driver_imports)
+        out.push_byte('\n')
+    }
+    if !r.sys_imports.is_empty() {
+        out.push_str("  Kernel .sys Imports  : ")
+        push_str_list(mut out, r.sys_imports)
+        out.push_byte('\n')
+    }
+    if !r.artifact_hits.is_empty() {
+        out.push_line("  Detected Artifacts:")
+        for hit in r.artifact_hits {
+            out.push_line("    ${hit.rel_path} [${hit.family}, ${hit.kind}]")
+        }
+    }
+    out.push_line("  Section Entropy & Permissions:")
+    for s in r.sections {
+        out.push_str("    ")
+        factory_catalogs.push_pad_right(mut out, s.name, 10)
+        out.push_str(" R")
+        out.push_byte(if s.is_write { 'W' } else { '-' })
+        out.push_byte(if s.is_exec { 'X' } else { '-' })
+        out.push_str("  size=0x")
+        out.push_hex(s.virtual_size.to_u64(), 8, .Upper)
+        out.push_str(" entropy=")
+        out.push_str(std.text.fmt_f64_fixed_ties_even(s.entropy, 2))
+        out.push_str(" bits/byte")
+        if s.is_exec && s.is_write {
+            out.push_str(" [RWX SELF-MODIFYING/PACKED]")
+        } else if s.is_exec && s.entropy >= PACKED_ENTROPY_THRESHOLD {
+            out.push_str(" [HIGH ENTROPY PACKED CODE]")
+        }
+        out.push_byte('\n')
+    }
+    out.finish()
+}

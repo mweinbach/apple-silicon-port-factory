@@ -1,0 +1,160 @@
+namespace factory_doctor
+
+/// Flags for constructing a synthetic PE32+ fixture in tests.
+@derive(Copy, Eq)
+pub struct TestPeFlags {
+    pub is_dll: bool = false
+    pub rwx_text: bool = false
+}
+
+/// Helper to build a minimal valid PE32+ image for unit tests, with optional
+/// imports, exports (including forwarders when `rva == 0` and `fwd` is non-empty),
+/// and flags.
+pub fn test_make_pe(
+    code: [u8],
+    imports: [(str, Vec<str>)],
+    exports: [(str, u32, str)],
+    flags: TestPeFlags,
+) -> Vec<u8> fails { port_bytes.BytesError } {
+    let text_raw_size = port_bytes.align_up_u64(std.num.max(code.len(), 1), 0x200)?
+    let text_rva: u32 = 0x1000
+    let text_raw_off: u64 = 0x200
+    let rdata_rva: u32 = text_rva + port_bytes.align_up_u64(text_raw_size, 0x1000)?.to_u32()
+    let rdata_raw_off: u64 = text_raw_off + text_raw_size
+
+    let rdata = std.bytes.Bytes.new()
+    let import_dir_rva: u32 = 0
+    let import_dir_size: u32 = 0
+    if !imports.is_empty() {
+        import_dir_rva = rdata_rva
+        let desc_bytes = (imports.len() + 1) * 20
+        rdata.resize(desc_bytes, 0)
+        import_dir_size = desc_bytes.to_u32()
+        for idx in 0..imports.len() {
+            let dll = imports[idx].0
+            let syms = imports[idx].1
+            while (rdata.len() % 8) != 0 { rdata.push_byte(0) }
+            let int_off = rdata.len()
+            let int_rva = rdata_rva + int_off.to_u32()
+            rdata.resize(rdata.len() + (syms.len() + 1) * 8, 0)
+            let iat_off = rdata.len()
+            let iat_rva = rdata_rva + iat_off.to_u32()
+            rdata.resize(rdata.len() + (syms.len() + 1) * 8, 0)
+            let name_rva = rdata_rva + rdata.len().to_u32()
+            rdata.push_str(dll)
+            rdata.push_byte(0)
+            for si in 0..syms.len() {
+                if (rdata.len() % 2) != 0 { rdata.push_byte(0) }
+                let ibn_rva = rdata_rva + rdata.len().to_u32()
+                rdata.push_u16_le(0)
+                rdata.push_str(syms[si])
+                rdata.push_byte(0)
+                rdata.put_u64_le(int_off + si * 8, ibn_rva.to_u64())
+                rdata.put_u64_le(iat_off + si * 8, ibn_rva.to_u64())
+            }
+            let d = idx * 20
+            rdata.put_u32_le(d, int_rva)
+            rdata.put_u32_le(d + 12, name_rva)
+            rdata.put_u32_le(d + 16, iat_rva)
+        }
+    }
+
+    let export_dir_rva: u32 = 0
+    let export_dir_size: u32 = 0
+    if !exports.is_empty() {
+        while (rdata.len() % 4) != 0 { rdata.push_byte(0) }
+        let exp_off = rdata.len()
+        export_dir_rva = rdata_rva + exp_off.to_u32()
+        rdata.resize(exp_off + 40, 0)
+        let n_exp = exports.len()
+        let eat_off = rdata.len()
+        rdata.resize(eat_off + n_exp * 4, 0)
+        let npt_off = rdata.len()
+        rdata.resize(npt_off + n_exp * 4, 0)
+        let eot_off = rdata.len()
+        rdata.resize(eot_off + n_exp * 2, 0)
+        let dll_name_rva = rdata_rva + rdata.len().to_u32()
+        rdata.push_str("test.dll")
+        rdata.push_byte(0)
+
+        for i in 0..n_exp {
+            let sym = exports[i].0
+            let rva = exports[i].1
+            let fwd = exports[i].2
+            let sym_rva = rdata_rva + rdata.len().to_u32()
+            rdata.push_str(sym)
+            rdata.push_byte(0)
+            let slot_rva = if !fwd.is_empty() {
+                let fr = rdata_rva + rdata.len().to_u32()
+                rdata.push_str(fwd)
+                rdata.push_byte(0)
+                fr
+            } else {
+                rva
+            }
+            rdata.put_u32_le(eat_off + i * 4, slot_rva)
+            rdata.put_u32_le(npt_off + i * 4, sym_rva)
+            rdata.put_u16_le(eot_off + i * 2, i.to_u16())
+        }
+        rdata.put_u32_le(exp_off + 12, dll_name_rva)
+        rdata.put_u32_le(exp_off + 16, 1) // Base ordinal
+        rdata.put_u32_le(exp_off + 20, n_exp.to_u32())
+        rdata.put_u32_le(exp_off + 24, n_exp.to_u32())
+        rdata.put_u32_le(exp_off + 28, rdata_rva + eat_off.to_u32())
+        rdata.put_u32_le(exp_off + 32, rdata_rva + npt_off.to_u32())
+        rdata.put_u32_le(exp_off + 36, rdata_rva + eot_off.to_u32())
+        export_dir_size = (rdata.len() - exp_off).to_u32()
+    }
+
+    let rdata_raw_size = port_bytes.align_up_u64(std.num.max(rdata.len(), 0x200), 0x200)?
+    let rdata_vsize = port_bytes.align_up_u64(rdata_raw_size, 0x1000)?.to_u32()
+    let size_of_image = rdata_rva + rdata_vsize
+    let total_file_size = rdata_raw_off + rdata_raw_size
+
+    let buf = std.bytes.Bytes.zeroed(total_file_size)
+    let img = buf.slice_mut(0, total_file_size)
+    port_bytes.write_bytes(mut img, 0, b"MZ")?
+    let pe: u64 = 0x80
+    port_bytes.write_u32_le(mut img, 0x3C, pe.to_u32())?
+    port_bytes.write_u32_le(mut img, pe, 0x0000_4550)?
+    port_bytes.write_u16_le(mut img, pe + 4, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, pe + 6, 2)?
+    port_bytes.write_u16_le(mut img, pe + 20, 240)?
+    port_bytes.write_u16_le(mut img, pe + 22, if flags.is_dll { 0x2022 } else { 0x0022 })?
+
+    let opt = pe + 24
+    port_bytes.write_u16_le(mut img, opt, 0x20B)?
+    port_bytes.write_u32_le(mut img, opt + 16, text_rva)?
+    port_bytes.write_u64_le(mut img, opt + 24, 0x1_4000_0000)?
+    port_bytes.write_u32_le(mut img, opt + 32, 0x1000)?
+    port_bytes.write_u32_le(mut img, opt + 36, 0x200)?
+    port_bytes.write_u32_le(mut img, opt + 56, size_of_image)?
+    port_bytes.write_u32_le(mut img, opt + 60, 0x200)?
+    port_bytes.write_u16_le(mut img, opt + 68, 3)?
+    port_bytes.write_u32_le(mut img, opt + 108, 16)?
+    port_bytes.write_u32_le(mut img, opt + 112, export_dir_rva)?
+    port_bytes.write_u32_le(mut img, opt + 116, export_dir_size)?
+    port_bytes.write_u32_le(mut img, opt + 120, import_dir_rva)?
+    port_bytes.write_u32_le(mut img, opt + 124, import_dir_size)?
+
+    let s0 = opt + 240
+    port_bytes.write_bytes(mut img, s0, b".text")?
+    port_bytes.write_u32_le(mut img, s0 + 8, std.num.max(code.len(), 1).to_u32())?
+    port_bytes.write_u32_le(mut img, s0 + 12, text_rva)?
+    port_bytes.write_u32_le(mut img, s0 + 16, text_raw_size.to_u32())?
+    port_bytes.write_u32_le(mut img, s0 + 20, text_raw_off.to_u32())?
+    let t_chars: u32 = if flags.rwx_text { 0xE000_0020 } else { 0x6000_0020 }
+    port_bytes.write_u32_le(mut img, s0 + 36, t_chars)?
+
+    let s1 = s0 + 40
+    port_bytes.write_bytes(mut img, s1, b".rdata")?
+    port_bytes.write_u32_le(mut img, s1 + 8, rdata_raw_size.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 12, rdata_rva)?
+    port_bytes.write_u32_le(mut img, s1 + 16, rdata_raw_size.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 20, rdata_raw_off.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 36, 0x4000_0040)?
+
+    port_bytes.write_bytes(mut img, text_raw_off, code)?
+    port_bytes.write_bytes(mut img, rdata_raw_off, rdata.view_of())?
+    std.bytes.Bytes.into_vec(move buf)
+}

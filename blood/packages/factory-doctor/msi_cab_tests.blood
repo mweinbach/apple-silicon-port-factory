@@ -1,0 +1,287 @@
+namespace factory_doctor.msi_cab
+
+priv fn make_test_pattern(n: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let k = i + seed
+        let v = ((k * 31) ^ (k >> 5)) & 0xFF
+        out.push_byte(v.to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_cab_with_ctype(files: [(str, Vec<u8>)], blocks: [(Vec<u8>, u16)], ctype: u16) -> Vec<u8> {
+    let file_entries = std.bytes.Bytes.new()
+    let uoff: u32 = 0
+    for f in files {
+        let len = f.1.len().to_u32()
+        file_entries.push_u32_le(len)
+        file_entries.push_u32_le(uoff)
+        file_entries.push_u16_le(0) // iFolder
+        file_entries.push_u16_le(0) // date
+        file_entries.push_u16_le(0) // time
+        file_entries.push_u16_le(0x0080) // _A_NAME_IS_UTF
+        file_entries.push_str(f.0)
+        file_entries.push_byte(0)
+        uoff += len
+    }
+    let block_bytes = std.bytes.Bytes.new()
+    for blk in blocks {
+        let payload = blk.0
+        let uncomp = blk.1
+        let csum = cab_checksum(payload) ^ (payload.len().to_u32() | (uncomp.to_u32() << 16))
+        block_bytes.push_u32_le(csum)
+        block_bytes.push_u16_le(payload.len().to_u16())
+        block_bytes.push_u16_le(uncomp)
+        block_bytes.push_bytes(payload)
+    }
+    let coff_files: u32 = 36 + 8
+    let coff_cab_start = coff_files + file_entries.len().to_u32()
+    let cb_cabinet = coff_cab_start + block_bytes.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(cb_cabinet.to_u64())
+    out.push_bytes(b"MSCF")
+    out.push_u32_le(0)
+    out.push_u32_le(cb_cabinet)
+    out.push_u32_le(0)
+    out.push_u32_le(coff_files)
+    out.push_u32_le(0)
+    out.push_byte(3) // minor
+    out.push_byte(1) // major
+    out.push_u16_le(1) // cFolders
+    out.push_u16_le(files.len().to_u16())
+    out.push_u16_le(0) // flags
+    out.push_u16_le(0) // setID
+    out.push_u16_le(0) // iCabinet
+    out.push_u32_le(coff_cab_start)
+    out.push_u16_le(blocks.len().to_u16())
+    out.push_u16_le(ctype)
+    out.push_bytes(file_entries.view_of())
+    out.push_bytes(block_bytes.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn deflate_raw_with_dict(src: [u8], dict: [u8]) -> Vec<u8> needs { port_zlib.Zlib } fails { port_zlib.ZlibError } {
+    let def = port_zlib.Deflater.new(6, port_zlib.WINDOW_BITS_RAW)?
+    defer def.close()?
+    if !dict.is_empty() {
+        def.set_dictionary(dict)?
+    }
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(16_384)
+    let in_off: u64 = 0
+    loop {
+        let dst = scratch.slice_mut(0, 16_384)
+        let r = def.step(src[in_off..src.len()], mut dst, .Finish)?
+        in_off += r.consumed
+        if r.written > 0 {
+            out.push_bytes(scratch.view_range(0, r.written))
+        }
+        if r.status == .StreamEnd { break }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_mszip_cab_with_dict(files: [(str, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) needs { port_zlib.Zlib } fails { port_zlib.ZlibError } {
+    let folder = std.bytes.Bytes.new()
+    for f in files {
+        folder.push_bytes(f.1)
+    }
+    let flat = folder.view_of()
+    let blocks: Vec<(Vec<u8>, u16)> = []
+    let history: Vec<u8> = []
+    let block1_raw: Vec<u8> = []
+    let off: u64 = 0
+    while off < flat.len() {
+        let end = std.num.min(off + 32_768, flat.len())
+        let chunk = flat[off..end]
+        let comp = if history.is_empty() {
+            std.compress.deflate.deflate(chunk)
+        } else {
+            deflate_raw_with_dict(chunk, history)?
+        }
+        if off == 32_768 {
+            block1_raw = factory_doctor.slice_to_vec(comp)
+        }
+        let payload = std.bytes.Bytes.with_capacity(2 + comp.len())
+        payload.push_byte('C')
+        payload.push_byte('K')
+        payload.push_bytes(comp)
+        blocks.push((std.bytes.Bytes.into_vec(move payload), chunk.len().to_u16()))
+        // Retain last 32 KiB as preset dictionary for the next block.
+        let combined = history.len() + chunk.len()
+        let drop = if combined > 32_768 { combined - 32_768 } else { 0 }
+        let next_h = std.bytes.Bytes.with_capacity(combined - drop)
+        if drop < history.len() {
+            next_h.push_bytes(history[drop..history.len()])
+        }
+        next_h.push_bytes(chunk)
+        history = std.bytes.Bytes.into_vec(move next_h)
+        off = end
+    }
+    (build_cab_with_ctype(files, blocks, TCOMP_TYPE_MSZIP), move block1_raw)
+}
+
+test "cab extracts uncompressed and rejects lzx quantum and bad checksum" {
+    let b1 = factory_doctor.slice_to_vec(b"hello")
+    let b2 = make_test_pattern(40_000, 7)
+    let raw_folder = std.bytes.Bytes.new()
+    raw_folder.push_bytes(b1)
+    raw_folder.push_bytes(b2)
+    let flat = raw_folder.view_of()
+    let blocks: Vec<(Vec<u8>, u16)> = [
+        (factory_doctor.slice_to_vec(flat[0..32_768]), 32_768u16),
+        (factory_doctor.slice_to_vec(flat[32_768..flat.len()]), (flat.len() - 32_768).to_u16()),
+    ]
+    let files: Vec<(str, Vec<u8>)> = [("first", b1.clone()), ("second", b2.clone())]
+    let cab = build_cab_with_ctype(files, blocks, TCOMP_TYPE_NONE)
+
+    let listed = list_cab_files(cab)?
+    assert listed.len() == 2 && listed[0].name == "first" && listed[1].size == 40_000
+
+    let got1 = extract_cab_file_uncompressed(cab, "first", 16)?
+    let got2 = extract_cab_file_uncompressed(cab, "second", 40_000)?
+    assert factory_doctor.bytes_eq(got1, b1)
+    assert factory_doctor.bytes_eq(got2, b2)
+
+    // Size cap enforced.
+    assert (try extract_cab_file_uncompressed(cab, "second", 100)) is .Err(.LimitExceeded { .. })
+
+    // Corrupted checksum rejected.
+    let bad = cab.clone()
+    bad[bad.len() - 1] ^= 0xFF
+    assert (try extract_cab_file_uncompressed(bad, "second", 40_000)) is .Err(.ChecksumMismatch { .. })
+
+    // Truncated cbCabinet rejected.
+    let trunc = factory_doctor.slice_to_vec(cab[0..cab.len() - 1])
+    assert (try list_cab_files(trunc)) is .Err(.InvalidArchive { .. })
+
+    // Windows-1252 fallback decodes Euro sign (0x80).
+    assert decode_msi_bytes(1252, [0x80, 0x35]) == "\u{20AC}5"
+
+    // LZX (ctype = 0x0F03 -> window 15, type 3) and Quantum (2) fail honestly.
+    let lzx_cab = build_cab_with_ctype([("a", factory_doctor.slice_to_vec(b"x"))], [(factory_doctor.slice_to_vec(b"x"), 1u16)], 0x0F03)
+    let q_cab = build_cab_with_ctype([("a", factory_doctor.slice_to_vec(b"x"))], [(factory_doctor.slice_to_vec(b"x"), 1u16)], TCOMP_TYPE_QUANTUM)
+    provide { port_zlib.Zlib } {
+        assert (try extract_cab_file(lzx_cab, "a", 16)) is .Err(.UnsupportedCompression { kind: 3, .. })
+        assert (try extract_cab_file(q_cab, "a", 16)) is .Err(.UnsupportedCompression { kind: 2, .. })
+    }
+}
+
+test "cab extracts multi block mszip with genuine 32 KiB cross block preset dictionary" {
+    // Block 0 is a full 32 KiB pseudo-random pattern; block 1 copies long slices
+    // from block 0 so raw DEFLATE emits real cross-block back-references.
+    let block0 = make_test_pattern(32_768, 101)
+    let block1_b = std.bytes.Bytes.with_capacity(4096)
+    block1_b.push_bytes(block0[512..2048])
+    block1_b.push_str("::cross-block-bridge::")
+    block1_b.push_bytes(block0[18_000..20_000])
+    let block1 = std.bytes.Bytes.into_vec(move block1_b)
+
+    let combined_b = std.bytes.Bytes.with_capacity(block0.len() + block1.len())
+    combined_b.push_bytes(block0)
+    combined_b.push_bytes(block1)
+    let combined = std.bytes.Bytes.into_vec(move combined_b)
+
+    provide { port_zlib.Zlib } {
+        let (cab, comp1) = build_mszip_cab_with_dict([("payload.bin", combined.clone())])?
+        // Confirm block 1 genuinely depends on block 0's 32 KiB dictionary!
+        assert comp1.len() < 128
+        assert (try std.compress.deflate.inflate_raw(comp1, block1.len())).is_err()
+
+        let extracted = extract_cab_file(cab, "payload.bin", combined.len())?
+        assert factory_doctor.bytes_eq(extracted, combined)
+    }
+}
+
+priv fn push_msi_ref(mut b: std.bytes.Bytes, idx: u32, long_refs: bool) {
+    b.push_u16_le((idx & 0xFFFF).to_u16())
+    if long_refs {
+        b.push_byte(((idx >> 16) & 0xFF).to_u8())
+    }
+}
+
+priv fn push_msi_i16(mut b: std.bytes.Bytes, v: i16) {
+    b.push_u16_le(v.to_u16() ^ 0x8000u16)
+}
+
+test "msi reads tables with long string refs and embedded cab" {
+    let pool: Vec<str> = [
+        "Property", "Value", "File", "FileName", "Sequence",
+        "ProductVersion", "9.9.9", "k1", "a.dll",
+    ]
+    // 1-based indices: Property=1, Value=2, File=3, FileName=4, Sequence=5,
+    // ProductVersion=6, 9.9.9=7, k1=8, a.dll=9.
+    let cols = std.bytes.Bytes.new()
+    // Table column
+    push_msi_ref(mut cols, 1, true)
+    push_msi_ref(mut cols, 1, true)
+    push_msi_ref(mut cols, 3, true)
+    push_msi_ref(mut cols, 3, true)
+    push_msi_ref(mut cols, 3, true)
+    // Number column
+    push_msi_i16(mut cols, 1)
+    push_msi_i16(mut cols, 2)
+    push_msi_i16(mut cols, 1)
+    push_msi_i16(mut cols, 2)
+    push_msi_i16(mut cols, 3)
+    // Name column
+    push_msi_ref(mut cols, 1, true)
+    push_msi_ref(mut cols, 2, true)
+    push_msi_ref(mut cols, 3, true)
+    push_msi_ref(mut cols, 4, true)
+    push_msi_ref(mut cols, 5, true)
+    // Type column
+    push_msi_i16(mut cols, 0x2840)
+    push_msi_i16(mut cols, 0x0840)
+    push_msi_i16(mut cols, 0x2840)
+    push_msi_i16(mut cols, 0x0840)
+    push_msi_i16(mut cols, 0x0002)
+
+    let prop = std.bytes.Bytes.new()
+    push_msi_ref(mut prop, 6, true)
+    push_msi_ref(mut prop, 7, true)
+
+    let file_tbl = std.bytes.Bytes.new()
+    push_msi_ref(mut file_tbl, 8, true)
+    push_msi_ref(mut file_tbl, 9, true)
+    push_msi_i16(mut file_tbl, 1)
+
+    let sp = std.bytes.Bytes.new()
+    let sd = std.bytes.Bytes.new()
+    sp.push_u32_le(1252u32 | 0x8000_0000u32)
+    for s in pool {
+        sp.push_u16_le(s.len().to_u16())
+        sp.push_u16_le(1u16)
+        sd.push_str(s)
+    }
+
+    let cab = build_cab_with_ctype(
+        [("k1", factory_doctor.slice_to_vec(b"embedded-ok"))],
+        [(factory_doctor.slice_to_vec(b"embedded-ok"), 11u16)],
+        TCOMP_TYPE_NONE,
+    )
+
+    let cf = ms_cfb.CompoundFile.create(ms_cfb.Buffer.new())?
+    cf.write_stream(encode_stream_name("_StringPool", true), sp.view_of())?
+    cf.write_stream(encode_stream_name("_StringData", true), sd.view_of())?
+    cf.write_stream(encode_stream_name("_Columns", true), cols.view_of())?
+    cf.write_stream(encode_stream_name("Property", true), prop.view_of())?
+    cf.write_stream(encode_stream_name("File", true), file_tbl.view_of())?
+    cf.write_stream(encode_stream_name("disk1.cab", false), cab)?
+    cf.flush()?
+    let msi_bytes = ms_cfb.Buffer.into_vec(ms_cfb.CompoundFile.into_inner(move cf))
+
+    let pkg = MsiPackage.from_bytes(move msi_bytes)?
+    assert pkg.tables() == ["File", "Property"]
+    let rows = pkg.select("Property", ["Value", "Property"])?
+    assert rows.len() == 1
+    assert rows[0][0].as_str() == .Some("9.9.9")
+    assert rows[0][1].as_str() == .Some("ProductVersion")
+    let frows = pkg.select("File", ["File", "FileName", "Sequence"])?
+    assert frows.len() == 1 && frows[0][2].as_int() == .Some(1)
+
+    provide { port_zlib.Zlib } {
+        let extracted = pkg.extract_embedded_cab_file("#disk1.cab", "k1", 64)?
+        assert factory_doctor.bytes_eq(extracted, b"embedded-ok")
+    }
+}

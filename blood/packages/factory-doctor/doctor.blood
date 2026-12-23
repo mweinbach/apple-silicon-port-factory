@@ -1,0 +1,1229 @@
+/// Drift detection and synchronization for `port-factory`'s canonical TSV
+/// databases and published catalog summaries, reusing `factory_catalogs`
+/// directly (zero duplicated scanner logic).
+///
+/// Mirrors `crates/port-factory/src/doctor.rs` while reporting structured
+/// `DoctorCheck` records and explicit `CheckStatus.Skipped { reason }` entries
+/// for catalogs whose canonical generators are not yet ported to Blood
+/// (`db/shader_formats.tsv` and `db/isa_coverage.tsv`), plus `docs/stub-backlog.md`
+/// parity using `factory_catalogs.stub_inventory.render_stub_backlog_md`.
+namespace factory_doctor.doctor
+
+/// Marker opening the generated catalog totals block in `docs/STATUS.md`.
+pub const COUNTS_START: str = "<!-- opsdb:catalog -->"
+/// Marker closing the generated catalog totals block in `docs/STATUS.md`.
+pub const COUNTS_END: str = "<!-- /opsdb:catalog -->"
+
+priv const SHADER_FORMATS_HDR_1: str = "# Standardized Shader File Format & Native Metal Conversion Pipeline Database"
+priv const SHADER_FORMATS_HDR_2: str = "# format_code\tfamily\textensions\tmagic_signature\theader_layout\tinner_chunks_or_sections\tnative_metal_pipeline\tstatus"
+priv const ISA_COVERAGE_HDR: str = "code\tvariant\tmnemonic\tencoding\tcpuid_features\tcatalog_family\tlowering\tadvertised\texclusion_reason"
+priv const MAX_SAMPLE_DIFFS: u64 = 6
+
+/// Status of an individual doctor check.
+@derive(Eq, Show)
+pub enum CheckStatus {
+    /// Checked and in sync / valid.
+    Ok
+    /// Updated on disk by `apply_fixes` or `fix = true`.
+    Fixed
+    /// Target file is missing on disk.
+    Missing { expected_lines: u64 }
+    /// Target file differs from its canonical generated content.
+    Drifted {
+        disk_lines: u64
+        expected_lines: u64
+        added_lines: u64
+        removed_lines: u64
+        first_diff_line: u64
+        sample_diffs: Vec<str>
+    }
+    /// Check failed due to invalid schema, broken source link, or policy violation.
+    Failed
+    /// Check could not be fully performed; `reason` states why honestly.
+    Skipped { reason: str }
+}
+
+pub fn CheckStatus.is_drift(s: CheckStatus) -> bool {
+    s is .Missing { .. } | .Drifted { .. }
+}
+
+pub fn CheckStatus.is_failure(s: CheckStatus) -> bool {
+    s is .Missing { .. } | .Drifted { .. } | .Failed
+}
+
+pub fn CheckStatus.is_skipped(s: CheckStatus) -> bool {
+    s is .Skipped { .. }
+}
+
+/// Structured outcome of a single workspace doctor check.
+@derive(Eq, Show)
+pub struct DoctorCheck {
+    pub name: str
+    pub label: str
+    pub ok: bool
+    pub status: CheckStatus
+    pub detail: str
+    pub message: str
+    pub fix_cmd: str
+    pub fix_path: Option<str>
+    pub expected_bytes: Option<Vec<u8>>
+    pub blocking: bool
+}
+
+/// Aggregated report across all checks executed by `doctor`.
+@derive(Eq, Show)
+pub struct DoctorReport {
+    pub checks: Vec<DoctorCheck>
+    pub catalog_errors: Vec<str>
+}
+
+/// Controls which optional workspace checks `check_catalogs` runs.
+@derive(Copy, Eq, Show)
+pub struct DoctorOptions {
+    pub check_source_links: bool = true
+    pub check_compatibility: bool = true
+    pub check_status_doc: bool = true
+    pub check_stub_backlog: bool = true
+}
+
+pub fn DoctorOptions.workspace() -> DoctorOptions {
+    DoctorOptions {
+        check_source_links: true
+        check_compatibility: true
+        check_status_doc: true
+        check_stub_backlog: true
+    }
+}
+
+pub fn DoctorOptions.db_only() -> DoctorOptions {
+    DoctorOptions {
+        check_source_links: true
+        check_compatibility: false
+        check_status_doc: false
+        check_stub_backlog: false
+    }
+}
+
+/// Result of checking the `<!-- opsdb:catalog -->` section in `docs/STATUS.md`.
+@derive(Eq, Show)
+pub enum StatusCountsCheck {
+    InSync
+    Drifted { updated: str }
+    MissingMarkers
+    AmbiguousMarkers
+}
+
+pub fn DoctorReport.has_drift(r: DoctorReport) -> bool {
+    if !r.catalog_errors.is_empty() { return true }
+    for c in r.checks {
+        if c.status.is_failure() { return true }
+    }
+    false
+}
+
+pub fn DoctorReport.has_blocking_errors(r: DoctorReport) -> bool {
+    for c in r.checks {
+        if c.blocking && c.status.is_failure() { return true }
+    }
+    false
+}
+
+pub fn DoctorReport.passed_count(r: DoctorReport) -> u64 {
+    let n: u64 = 0
+    for c in r.checks {
+        if c.status is .Ok | .Fixed { n += 1 }
+    }
+    n
+}
+
+pub fn DoctorReport.skipped_count(r: DoctorReport) -> u64 {
+    let n: u64 = 0
+    for c in r.checks {
+        if c.status.is_skipped() { n += 1 }
+    }
+    n
+}
+
+pub fn DoctorReport.failed_count(r: DoctorReport) -> u64 {
+    let n: u64 = 0
+    for c in r.checks {
+        if c.status.is_failure() { n += 1 }
+    }
+    n
+}
+
+pub fn DoctorReport.drifted_names(r: DoctorReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in r.checks {
+        if c.status.is_drift() {
+            out.push(c.name.clone())
+        }
+    }
+    out
+}
+
+pub fn DoctorReport.find_check(r: DoctorReport, name: str) -> Option<view DoctorCheck> from { r } {
+    for i in 0..r.checks.len() {
+        if r.checks[i].name == name {
+            return r.checks.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Fail with `DoctorError.Catalog` if any check failed, drifted, or is missing.
+pub fn DoctorReport.ensure_clean(r: DoctorReport) fails { factory_doctor.DoctorError } {
+    let msgs: Vec<str> = []
+    for c in r.checks {
+        if c.status is .Failed {
+            msgs.push("${c.name}: ${c.message}")
+        } else if c.status is .Missing { .. } {
+            msgs.push("${c.name} (missing)")
+        } else if c.status is .Drifted { added_lines, removed_lines, .. } {
+            msgs.push("${c.name} (+$added_lines/-$removed_lines)")
+        }
+    }
+    if msgs.is_empty() { return }
+    let b = std.text.Builder.new()
+    b.push_str("doctor found ")
+    b.push_u64(msgs.len())
+    b.push_str(" issue(s): ")
+    for i in 0..msgs.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(msgs[i])
+    }
+    fail factory_doctor.DoctorError.Catalog { message: b.finish() }
+}
+
+/// Format a concise, human-readable summary of every check in `r`.
+pub fn format_report(r: DoctorReport) -> str {
+    let b = std.text.Builder.new()
+    for c in r.checks {
+        let tag = match c.status {
+            .Ok => "  [OK]      "
+            .Fixed => "  [FIXED]   "
+            .Missing { .. } => "  [MISSING] "
+            .Drifted { .. } => "  [DRIFT]   "
+            .Failed => "  [FAIL]    "
+            .Skipped { .. } => "  [SKIPPED] "
+        }
+        b.push_str(tag)
+        factory_catalogs.push_pad_right(mut b, c.label, 18)
+        b.push_str(" : ")
+        b.push_line(c.message)
+        if c.status is .Drifted { sample_diffs, .. } {
+            for sample in sample_diffs {
+                b.push_str("                ")
+                b.push_line(sample)
+            }
+        }
+    }
+    b.push_str("Summary: ")
+    b.push_u64(r.passed_count())
+    b.push_str(" ok, ")
+    b.push_u64(r.failed_count())
+    b.push_str(" failed/drifted, ")
+    b.push_u64(r.skipped_count())
+    b.push_line(" skipped")
+    b.finish()
+}
+
+pub fn DoctorReport.format_summary(r: DoctorReport) -> str {
+    format_report(r)
+}
+
+priv fn truncate_preview(line: str, max_chars: u64) -> str {
+    if factory_catalogs.char_count(line) <= max_chars {
+        return line.clone()
+    }
+    let keep = if max_chars > 3 { max_chars - 3 } else { 0 }
+    let head = factory_catalogs.take_chars_view(line, keep)
+    "$head..."
+}
+
+priv fn inc_line_count(mut map: Map<str, u64>, line: str) {
+    let cur = map.get_cloned_str(line) ?? 0
+    map.insert(line.clone(), cur + 1)
+}
+
+/// Compute a multiset line diff and first differing line between `disk` and `expected`.
+pub fn compute_tsv_diff(disk: str, expected: str) -> CheckStatus {
+    let disk_lines = factory_catalogs.split_lines(disk)
+    let exp_lines = factory_catalogs.split_lines(expected)
+
+    let disk_counts: Map<str, u64> = Map.with_capacity(disk_lines.len())
+    for l in disk_lines {
+        inc_line_count(mut disk_counts, l)
+    }
+    let exp_counts: Map<str, u64> = Map.with_capacity(exp_lines.len())
+    for l in exp_lines {
+        inc_line_count(mut exp_counts, l)
+    }
+
+    let added_lines: u64 = 0
+    let removed_lines: u64 = 0
+    let added_keys: Vec<str> = []
+    let removed_keys: Vec<str> = []
+
+    for k in exp_counts.keys_view() {
+        let ec = exp_counts.get_cloned_str(k) ?? 0
+        let dc = disk_counts.get_cloned_str(k) ?? 0
+        if ec > dc {
+            added_lines += ec - dc
+            added_keys.push(k.clone())
+        }
+    }
+    for k in disk_counts.keys_view() {
+        let dc = disk_counts.get_cloned_str(k) ?? 0
+        let ec = exp_counts.get_cloned_str(k) ?? 0
+        if dc > ec {
+            removed_lines += dc - ec
+            removed_keys.push(k.clone())
+        }
+    }
+    added_keys.sort()
+    removed_keys.sort()
+
+    let samples: Vec<str> = []
+    for line in added_keys {
+        if samples.len() >= MAX_SAMPLE_DIFFS { break }
+        samples.push("+ ${truncate_preview(line, 110)}")
+    }
+    for line in removed_keys {
+        if samples.len() >= MAX_SAMPLE_DIFFS { break }
+        samples.push("- ${truncate_preview(line, 110)}")
+    }
+
+    let min_len = std.num.min(disk_lines.len(), exp_lines.len())
+    let first_diff_line = min_len + 1
+    for i in 0..min_len {
+        if disk_lines[i] != exp_lines[i] {
+            first_diff_line = i + 1
+            break
+        }
+    }
+
+    if samples.is_empty() {
+        let d_sample = if first_diff_line - 1 < disk_lines.len() {
+            disk_lines[first_diff_line - 1]
+        } else {
+            "<EOF>"
+        }
+        let e_sample = if first_diff_line - 1 < exp_lines.len() {
+            exp_lines[first_diff_line - 1]
+        } else {
+            "<EOF>"
+        }
+        samples.push("line $first_diff_line differs: disk=${truncate_preview(d_sample, 50)} vs expected=${truncate_preview(e_sample, 50)}")
+    }
+
+    CheckStatus.Drifted {
+        disk_lines: disk_lines.len()
+        expected_lines: exp_lines.len()
+        added_lines
+        removed_lines
+        first_diff_line
+        sample_diffs: move samples
+    }
+}
+
+priv fn is_safe_workspace_rel_path(rel: str) -> bool {
+    if rel.is_empty() || factory_doctor.contains_nul(rel) { return false }
+    if rel.starts_with("/") || rel.starts_with("\\") { return false }
+    if rel.len() >= 2 && rel.byte(1) == ':' { return false }
+    let n = rel.len()
+    if std.text.find_byte_in(rel, 0, n, '\\') < n { return false }
+    let pos: u64 = 0
+    while pos <= n {
+        let slash = std.text.find_byte_in(rel, pos, n, '/')
+        let seg: view str = rel[pos..slash]
+        if seg == ".." { return false }
+        if slash >= n { break }
+        pos = slash + 1
+    }
+    true
+}
+
+priv fn is_valid_rust_module_path(module: str) -> bool {
+    if module.is_empty() { return false }
+    let n = module.len()
+    let pos: u64 = 0
+    loop {
+        let next = std.text.find_sub_in(module, pos, n, "::")
+        let end = next ?? n
+        if end == pos { return false }
+        for i in pos..end {
+            if !factory_catalogs.is_ident_byte(module.byte(i)) { return false }
+        }
+        if next.is_none() { break }
+        pos = end + 2
+        if pos >= n { return false }
+    }
+    true
+}
+
+priv fn module_to_rel_dir(module: str) -> str {
+    let b = std.text.Builder.with_capacity(module.len())
+    let n = module.len()
+    let pos: u64 = 0
+    while pos < n {
+        if pos + 1 < n && module.byte(pos) == ':' && module.byte(pos + 1) == ':' {
+            b.push_byte('/')
+            pos += 2
+        } else {
+            let ch = module.byte(pos)
+            if ch < 128 { b.push_byte(ch) }
+            pos += 1
+        }
+    }
+    b.finish()
+}
+
+priv fn load_module_items(root: str, module: str) -> Set<str> needs { std.sys.Fs } {
+    let rel = module_to_rel_dir(module)
+    let base = std.path.join(std.path.join(root, "crates/win32-rt/src"), rel)
+    let file_rs = "$base.rs"
+    let mod_rs = std.path.join(base, "mod.rs")
+    let src = factory_catalogs.read_text_opt(file_rs) ?? (factory_catalogs.read_text_opt(mod_rs) ?? "")
+    let stripped = factory_catalogs.stub_inventory.strip_cfg_test_items(src)
+    let items = factory_catalogs.win32_db.catalog_rust_items(stripped, base)
+    let out: Set<str> = Set.with_capacity(items.len())
+    for item in items {
+        let _ = out.insert_str_view(item)
+    }
+    out
+}
+
+/// Verify that every catalog `source_file` resolves inside `root` and every
+/// Win32 `rust_path` maps to a real non-test item in `crates/win32-rt/src`.
+pub fn catalog_source_errors(
+    root: str,
+    source_files: [str],
+    rust_paths: [str],
+) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+
+    let seen_files: Set<str> = Set.new()
+    for f in source_files {
+        let _ = seen_files.insert_str_view(f)
+    }
+    let sorted_files = port_manifest.sorted_set_items(seen_files)
+    for file in sorted_files {
+        if !is_safe_workspace_rel_path(file) {
+            errors.push("catalog source_file escapes workspace or is invalid: $file")
+        } else {
+            let full = std.path.join(root, file)
+            if !port_manifest.is_regular_file(full) {
+                errors.push("catalog source_file does not resolve in the workspace: $file")
+            }
+        }
+    }
+
+    let seen_paths: Set<str> = Set.new()
+    for p in rust_paths {
+        let _ = seen_paths.insert_str_view(p)
+    }
+    let sorted_paths = port_manifest.sorted_set_items(seen_paths)
+
+    let modules: Map<str, Set<str>> = Map.new()
+    for path in sorted_paths {
+        let bracket = std.text.find_byte_in(path, 0, path.len(), '[')
+        let item: view str = path[0..bracket]
+        let .Some(after_crate) = port_manifest.strip_prefix_view(item, "win32_rt::") else {
+            errors.push("invalid Win32 rust_path: $path")
+            continue
+        }
+        let .Some((module_view, _)) = factory_doctor.rsplit_once_view(after_crate, "::") else {
+            errors.push("invalid Win32 rust_path: $path")
+            continue
+        }
+        if !is_valid_rust_module_path(module_view) {
+            errors.push("invalid Win32 rust_path module segment: $path")
+            continue
+        }
+        let module = module_view.to_owned()
+        if !modules.contains_str(module) {
+            let loaded = load_module_items(root, module)
+            modules.insert(module.clone(), move loaded)
+        }
+        let name_start = 10 + module.len() + 2
+        let name: view str = path[name_start..path.len()]
+        let found = if modules.get_view_str(module) is .Some(set) {
+            set.contains_str(name)
+        } else {
+            false
+        }
+        if !found {
+            errors.push("Win32 rust_path has no matching source item: $path")
+        }
+    }
+
+    errors
+}
+
+/// Check the single `<!-- opsdb:catalog --> ... <!-- /opsdb:catalog -->` region in `text`.
+pub fn check_status_counts_text(text: str, counts: str) -> StatusCountsCheck {
+    let .Some((before, rest)) = port_manifest.split_once_opt(text, COUNTS_START) else {
+        return .MissingMarkers
+    }
+    let .Some((old, after)) = port_manifest.split_once_opt(rest, COUNTS_END) else {
+        return .MissingMarkers
+    }
+    if before.contains(COUNTS_START) || before.contains(COUNTS_END)
+        || old.contains(COUNTS_START) || old.contains(COUNTS_END)
+        || after.contains(COUNTS_START) || after.contains(COUNTS_END)
+    {
+        return .AmbiguousMarkers
+    }
+    if old == counts {
+        return .InSync
+    }
+    let b = std.text.Builder.with_capacity(before.len() + COUNTS_START.len() + counts.len() + COUNTS_END.len() + after.len())
+    b.push_str(before)
+    b.push_str(COUNTS_START)
+    b.push_str(counts)
+    b.push_str(COUNTS_END)
+    b.push_str(after)
+    .Drifted { updated: b.finish() }
+}
+
+priv struct GeneratedFileSpec {
+    pub name: str
+    pub abs_path: str
+    pub label: str
+    pub detail: str
+    pub fix_cmd: str
+}
+
+priv fn check_generated_file(
+    spec: GeneratedFileSpec,
+    expected: str,
+    allow_fix: bool,
+) -> DoctorCheck needs { std.sys.Fs } {
+    let name = spec.name
+    let abs_path = spec.abs_path
+    let label = spec.label
+    let detail = spec.detail
+    let fix_cmd = spec.fix_cmd
+    let expected_lines = factory_doctor.count_lines(expected)
+    let disk = try {
+        std.sys.Fs.read_text(abs_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return DoctorCheck {
+                    name: name.clone()
+                    label: label.clone()
+                    ok: false
+                    status: .Missing { expected_lines }
+                    detail: detail.clone()
+                    message: "$abs_path is missing on disk (expected $expected_lines lines; fix with `$fix_cmd`)"
+                    fix_cmd: fix_cmd.clone()
+                    fix_path: .Some(abs_path.clone())
+                    expected_bytes: if allow_fix { .Some(std.bytes.of_str(expected)) } else { .None }
+                    blocking: false
+                }
+            }
+            return DoctorCheck {
+                name: name.clone()
+                label: label.clone()
+                ok: false
+                status: .Failed
+                detail: detail.clone()
+                message: "reading $abs_path failed: ${factory_doctor.io_kind_str(kind)}"
+                fix_cmd: fix_cmd.clone()
+                fix_path: .None
+                expected_bytes: .None
+                blocking: true
+            }
+        }
+        std.Malformed { .. } => {
+            return DoctorCheck {
+                name: name.clone()
+                label: label.clone()
+                ok: false
+                status: .Failed
+                detail: detail.clone()
+                message: "$abs_path is not valid UTF-8"
+                fix_cmd: fix_cmd.clone()
+                fix_path: .None
+                expected_bytes: .None
+                blocking: true
+            }
+        }
+    }
+    if disk == expected {
+        return DoctorCheck {
+            name: name.clone()
+            label: label.clone()
+            ok: true
+            status: .Ok
+            detail: detail.clone()
+            message: "$detail -> $abs_path ($expected_lines lines, in sync)"
+            fix_cmd: fix_cmd.clone()
+            fix_path: .Some(abs_path.clone())
+            expected_bytes: .None
+            blocking: false
+        }
+    }
+    let diff = compute_tsv_diff(disk, expected)
+    let msg = match diff {
+        .Drifted { disk_lines, expected_lines: exp_l, added_lines, removed_lines, first_diff_line, .. } => {
+            "$abs_path out of sync (disk=$disk_lines lines, expected=$exp_l lines, +$added_lines/-$removed_lines, first diff at line $first_diff_line; fix with `$fix_cmd`)"
+        }
+        _ => "$abs_path out of sync"
+    }
+    DoctorCheck {
+        name: name.clone()
+        label: label.clone()
+        ok: false
+        status: move diff
+        detail: detail.clone()
+        message: move msg
+        fix_cmd: fix_cmd.clone()
+        fix_path: .Some(abs_path.clone())
+        expected_bytes: if allow_fix { .Some(std.bytes.of_str(expected)) } else { .None }
+        blocking: false
+    }
+}
+
+priv fn count_tabs(s: str, from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    let pos = from
+    while pos < to {
+        let tab = std.text.find_byte_in(s, pos, to, '\t')
+        if tab >= to { break }
+        count += 1
+        pos = tab + 1
+    }
+    count
+}
+
+priv fn check_shader_formats_tsv(abs_path: str) -> DoctorCheck needs { std.sys.Fs } {
+    let missing_reason = "file absent; dxil_metal::formats::SHADER_FORMAT_CATALOG is not yet ported to Blood"
+    let text = try {
+        std.sys.Fs.read_text(abs_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return DoctorCheck {
+                    name: "shader_formats.tsv", label: "Shader Formats", ok: true,
+                    status: .Skipped { reason: missing_reason.clone() }, detail: "",
+                    message: missing_reason, fix_cmd: "cargo opsdb -- shader-formats --sync",
+                    fix_path: .None, expected_bytes: .None, blocking: false,
+                }
+            }
+            return DoctorCheck {
+                name: "shader_formats.tsv", label: "Shader Formats", ok: false,
+                status: .Failed, detail: "",
+                message: "reading $abs_path failed: ${factory_doctor.io_kind_str(kind)}",
+                fix_cmd: "cargo opsdb -- shader-formats --sync",
+                fix_path: .None, expected_bytes: .None, blocking: true,
+            }
+        }
+        std.Malformed { .. } => {
+            return DoctorCheck {
+                name: "shader_formats.tsv", label: "Shader Formats", ok: false,
+                status: .Failed, detail: "",
+                message: "$abs_path is not valid UTF-8",
+                fix_cmd: "cargo opsdb -- shader-formats --sync",
+                fix_path: .None, expected_bytes: .None, blocking: true,
+            }
+        }
+    }
+    let lines = factory_catalogs.split_lines(text)
+    if lines.len() < 2 || lines[0] != SHADER_FORMATS_HDR_1 || lines[1] != SHADER_FORMATS_HDR_2 {
+        return DoctorCheck {
+            name: "shader_formats.tsv", label: "Shader Formats", ok: false,
+            status: .Failed, detail: "",
+            message: "$abs_path has invalid canonical 2-line header",
+            fix_cmd: "cargo opsdb -- shader-formats --sync",
+            fix_path: .None, expected_bytes: .None, blocking: true,
+        }
+    }
+    let seen_codes: Set<str> = Set.new()
+    let rows: u64 = 0
+    for i in 2..lines.len() {
+        let line = lines[i]
+        let tabs = count_tabs(line, 0, line.len())
+        if tabs != 7 {
+            let line_no = i + 1
+            let cols = tabs + 1
+            return DoctorCheck {
+                name: "shader_formats.tsv", label: "Shader Formats", ok: false,
+                status: .Failed, detail: "",
+                message: "$abs_path line $line_no has $cols column(s), expected 8",
+                fix_cmd: "cargo opsdb -- shader-formats --sync",
+                fix_path: .None, expected_bytes: .None, blocking: true,
+            }
+        }
+        let first_tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+        let code: view str = line[0..first_tab]
+        if code.is_empty() || !seen_codes.insert_str_view(code) {
+            let line_no = i + 1
+            return DoctorCheck {
+                name: "shader_formats.tsv", label: "Shader Formats", ok: false,
+                status: .Failed, detail: "",
+                message: "$abs_path line $line_no has empty or duplicate format_code '$code'",
+                fix_cmd: "cargo opsdb -- shader-formats --sync",
+                fix_path: .None, expected_bytes: .None, blocking: true,
+            }
+        }
+        rows += 1
+    }
+    let reason = "canonical generator dxil_metal::formats::SHADER_FORMAT_CATALOG is not yet ported to Blood; structural header and 8-column schema verified ($rows formats)"
+    DoctorCheck {
+        name: "shader_formats.tsv"
+        label: "Shader Formats"
+        ok: true
+        status: .Skipped { reason: reason.clone() }
+        detail: "$rows formats (schema only)"
+        message: move reason
+        fix_cmd: "cargo opsdb -- shader-formats --sync"
+        fix_path: .None
+        expected_bytes: .None
+        blocking: false
+    }
+}
+
+priv fn check_isa_coverage_tsv(abs_path: str) -> DoctorCheck needs { std.sys.Fs } {
+    let missing_reason = "file absent; isa_coverage::analyze_isa_coverage requires iced_x86 and the ARM64 lowerer (not yet ported to Blood)"
+    let text = try {
+        std.sys.Fs.read_text(abs_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return DoctorCheck {
+                    name: "isa_coverage.tsv", label: "ISA Coverage", ok: true,
+                    status: .Skipped { reason: missing_reason.clone() }, detail: "",
+                    message: missing_reason, fix_cmd: "cargo opsdb -- isa-coverage --sync",
+                    fix_path: .None, expected_bytes: .None, blocking: false,
+                }
+            }
+            return DoctorCheck {
+                name: "isa_coverage.tsv", label: "ISA Coverage", ok: false,
+                status: .Failed, detail: "",
+                message: "reading $abs_path failed: ${factory_doctor.io_kind_str(kind)}",
+                fix_cmd: "cargo opsdb -- isa-coverage --sync",
+                fix_path: .None, expected_bytes: .None, blocking: true,
+            }
+        }
+        std.Malformed { .. } => {
+            return DoctorCheck {
+                name: "isa_coverage.tsv", label: "ISA Coverage", ok: false,
+                status: .Failed, detail: "",
+                message: "$abs_path is not valid UTF-8",
+                fix_cmd: "cargo opsdb -- isa-coverage --sync",
+                fix_path: .None, expected_bytes: .None, blocking: true,
+            }
+        }
+    }
+    let n = text.len()
+    let first_nl = std.text.find_byte_in(text, 0, n, '\n')
+    let first_end = if first_nl > 0 && text.byte(first_nl - 1) == '\r' { first_nl - 1 } else { first_nl }
+    let hdr: view str = text[0..first_end]
+    if n == 0 || hdr != ISA_COVERAGE_HDR {
+        return DoctorCheck {
+            name: "isa_coverage.tsv", label: "ISA Coverage", ok: false,
+            status: .Failed, detail: "",
+            message: "$abs_path has invalid canonical header",
+            fix_cmd: "cargo opsdb -- isa-coverage --sync",
+            fix_path: .None, expected_bytes: .None, blocking: true,
+        }
+    }
+    let pos = if first_nl < n { first_nl + 1 } else { n }
+    let rows: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(text, pos, n, '\n')
+        let end = if nl > pos && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let tabs = count_tabs(text, pos, end)
+        if tabs != 8 {
+            let line_no = rows + 2
+            let cols = tabs + 1
+            return DoctorCheck {
+                name: "isa_coverage.tsv", label: "ISA Coverage", ok: false,
+                status: .Failed, detail: "",
+                message: "$abs_path line $line_no has $cols column(s), expected 9",
+                fix_cmd: "cargo opsdb -- isa-coverage --sync",
+                fix_path: .None, expected_bytes: .None, blocking: true,
+            }
+        }
+        rows += 1
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    let reason = "canonical generator isa_coverage::analyze_isa_coverage requires iced_x86 and the ARM64 lowerer (not yet ported to Blood); structural header and 9-column schema verified ($rows forms)"
+    DoctorCheck {
+        name: "isa_coverage.tsv"
+        label: "ISA Coverage"
+        ok: true
+        status: .Skipped { reason: reason.clone() }
+        detail: "$rows forms (schema only)"
+        message: move reason
+        fix_cmd: "cargo opsdb -- isa-coverage --sync"
+        fix_path: .None
+        expected_bytes: .None
+        blocking: false
+    }
+}
+
+priv fn format_ops_tiers(records: [factory_catalogs.ops_db.OpRecord]) -> str {
+    let counts: Map<str, u64> = Map.new()
+    for row in records {
+        let key = row.tier.as_str()
+        let cur = counts.get_cloned_str(key) ?? 0
+        counts.insert(key.clone(), cur + 1)
+    }
+    let keys = port_manifest.sorted_map_keys(counts)
+    let b = std.text.Builder.new()
+    for i in 0..keys.len() {
+        if i > 0 { b.push_str(", ") }
+        let k = keys[i]
+        b.push_u64(counts.get_cloned_str(k) ?? 0)
+        b.push_byte(' ')
+        b.push_str(k)
+    }
+    b.finish()
+}
+
+priv fn read_tsv_data_rows(path: str) -> u64 needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let text = factory_doctor.read_text_file(path)?
+    let total = factory_doctor.count_lines(text)
+    if total == 0 { 0 } else { total - 1 }
+}
+
+priv struct StatusDocSpec {
+    pub status_path: str
+    pub db_dir: str
+    pub ops_detail: str
+    pub win_detail: str
+    pub stub_detail: str
+}
+
+priv fn check_status_doc_file(
+    spec: StatusDocSpec,
+    allow_fix: bool,
+) -> DoctorCheck needs { std.sys.Fs } {
+    let status_path = spec.status_path
+    let db_dir = spec.db_dir
+    let ops_detail = spec.ops_detail
+    let win_detail = spec.win_detail
+    let stub_detail = spec.stub_detail
+    if !port_manifest.is_regular_file(status_path) {
+        return DoctorCheck {
+            name: "docs/STATUS.md", label: "Status Doc", ok: false,
+            status: .Failed, detail: "",
+            message: "$status_path is missing",
+            fix_cmd: "cargo opsdb -- doctor --fix",
+            fix_path: .None, expected_bytes: .None, blocking: true,
+        }
+    }
+    let text = match (try factory_doctor.read_text_file(status_path)) {
+        .Ok(t) => t
+        .Err(e) => {
+            return DoctorCheck {
+                name: "docs/STATUS.md", label: "Status Doc", ok: false,
+                status: .Failed, detail: "",
+                message: e.to_string(),
+                fix_cmd: "cargo opsdb -- doctor --fix",
+                fix_path: .None, expected_bytes: .None, blocking: true,
+            }
+        }
+    }
+    let matches_path = std.path.join(db_dir, "a64_emitter_matches.tsv")
+    let enc_path = std.path.join(db_dir, "a64_encodings.tsv")
+    let match_rows = match (try read_tsv_data_rows(matches_path)) {
+        .Ok(n) => n
+        .Err(e) => {
+            return DoctorCheck {
+                name: "docs/STATUS.md", label: "Status Doc", ok: false,
+                status: .Failed, detail: "",
+                message: e.to_string(),
+                fix_cmd: "cargo opsdb -- doctor --fix",
+                fix_path: .None, expected_bytes: .None, blocking: true,
+            }
+        }
+    }
+    let enc_rows = match (try read_tsv_data_rows(enc_path)) {
+        .Ok(n) => n
+        .Err(e) => {
+            return DoctorCheck {
+                name: "docs/STATUS.md", label: "Status Doc", ok: false,
+                status: .Failed, detail: "",
+                message: e.to_string(),
+                fix_cmd: "cargo opsdb -- doctor --fix",
+                fix_path: .None, expected_bytes: .None, blocking: true,
+            }
+        }
+    }
+    let counts = "\n\n- x86-64 operations — $ops_detail.\n- Win32 — $win_detail.\n- Stub inventory — $stub_detail.\n- A64 emitter — $match_rows test words checked against $enc_rows encoding forms.\n\n"
+    match check_status_counts_text(text, counts) {
+        .InSync => DoctorCheck {
+            name: "docs/STATUS.md", label: "Status Doc", ok: true,
+            status: .Ok, detail: "$match_rows matches / $enc_rows encodings",
+            message: "$status_path opsdb:catalog counts in sync",
+            fix_cmd: "cargo opsdb -- doctor --fix",
+            fix_path: .Some(status_path.clone()), expected_bytes: .None, blocking: false,
+        }
+        .Drifted { updated } => DoctorCheck {
+            name: "docs/STATUS.md", label: "Status Doc", ok: false,
+            status: compute_tsv_diff(text, updated),
+            detail: "",
+            message: "docs/STATUS.md catalog counts drifted; run `cargo opsdb -- doctor --fix`",
+            fix_cmd: "cargo opsdb -- doctor --fix",
+            fix_path: .Some(status_path.clone()),
+            expected_bytes: if allow_fix { .Some(std.bytes.of_str(updated)) } else { .None },
+            blocking: false,
+        }
+        .MissingMarkers => DoctorCheck {
+            name: "docs/STATUS.md", label: "Status Doc", ok: false,
+            status: .Failed, detail: "",
+            message: "docs/STATUS.md is missing its opsdb:catalog markers",
+            fix_cmd: "cargo opsdb -- doctor --fix",
+            fix_path: .None, expected_bytes: .None, blocking: true,
+        }
+        .AmbiguousMarkers => DoctorCheck {
+            name: "docs/STATUS.md", label: "Status Doc", ok: false,
+            status: .Failed, detail: "",
+            message: "docs/STATUS.md has ambiguous opsdb:catalog markers",
+            fix_cmd: "cargo opsdb -- doctor --fix",
+            fix_path: .None, expected_bytes: .None, blocking: true,
+        }
+    }
+}
+
+/// Run the full workspace doctor check (read-only) against `root`.
+pub fn check_workspace_catalogs(root: str) -> DoctorReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    check_catalogs(root, std.path.join(root, "db"), DoctorOptions.workspace())?
+}
+
+/// Check only the canonical TSV databases in `db_dir` against sources under `root` (read-only).
+pub fn check_db_tsvs(root: str, db_dir: str) -> DoctorReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    check_catalogs(root, db_dir, DoctorOptions.db_only())?
+}
+
+/// Run configured doctor checks in read-only mode against `workspace_root` and `db_dir`.
+pub fn check_catalogs(
+    workspace_root: str,
+    db_dir: str,
+    opts: DoctorOptions,
+) -> DoctorReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let win_db = try {
+        factory_catalogs.win32_db.Win32Database.from_workspace_src(workspace_root)?
+    } catch {
+        e => fail factory_doctor.map_catalog_err(e)
+    }
+    let stubs = try {
+        factory_catalogs.stub_inventory.scan_workspace_stubs(workspace_root)?
+    } catch {
+        e => fail factory_doctor.map_catalog_err(e)
+    }
+    let ops_records = factory_catalogs.ops_db.ops_catalog()
+
+    let checks: Vec<DoctorCheck> = []
+    let catalog_errors: Vec<str> = []
+
+    // 1. Source file links and Win32 rust_path targets
+    if opts.check_source_links {
+        let src_files: Vec<str> = Vec.with_capacity(ops_records.len() + win_db.entries.len() + stubs.len())
+        for r in ops_records { src_files.push(r.source_file.clone()) }
+        for e in win_db.entries { src_files.push(e.source_file.clone()) }
+        for s in stubs { src_files.push(s.file.clone()) }
+        let rust_paths: Vec<str> = Vec.with_capacity(win_db.entries.len())
+        for e in win_db.entries { rust_paths.push(e.rust_path.clone()) }
+
+        let errs = catalog_source_errors(workspace_root, src_files, rust_paths)
+        if errs.is_empty() {
+            checks.push(DoctorCheck {
+                name: "source_links", label: "Source Links", ok: true,
+                status: .Ok, detail: "${win_db.entries.len()} rust_paths verified",
+                message: "all catalog source_file and win32_rt rust_path references resolve",
+                fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: false,
+            })
+        } else {
+            let count = errs.len()
+            let first = errs[0].clone()
+            for e in errs { catalog_errors.push(e.clone()) }
+            checks.push(DoctorCheck {
+                name: "source_links", label: "Source Links", ok: false,
+                status: .Failed, detail: "$count broken reference(s)",
+                message: "$count broken catalog source reference(s); first: $first",
+                fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: true,
+            })
+        }
+    }
+
+    // 2. db/compatibility.tsv schema validation
+    if opts.check_compatibility {
+        let compat_path = std.path.join(db_dir, "compatibility.tsv")
+        match (try factory_doctor.read_text_file(compat_path)) {
+            .Ok(raw) => {
+                match (try factory_catalogs.compatibility.validate_catalog(raw)) {
+                    .Ok(_) => {
+                        let total = factory_doctor.count_lines(raw)
+                        let rows = if total > 0 { total - 1 } else { 0 }
+                        checks.push(DoctorCheck {
+                            name: "compatibility.tsv", label: "Compatibility", ok: true,
+                            status: .Ok, detail: "$rows records",
+                            message: "$compat_path valid ($rows records)",
+                            fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: false,
+                        })
+                    }
+                    .Err(e) => {
+                        catalog_errors.push(e.message.clone())
+                        checks.push(DoctorCheck {
+                            name: "compatibility.tsv", label: "Compatibility", ok: false,
+                            status: .Failed, detail: "",
+                            message: "$compat_path invalid: ${e.message}",
+                            fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: true,
+                        })
+                    }
+                }
+            }
+            .Err(e) => {
+                let msg = e.to_string()
+                catalog_errors.push(msg.clone())
+                checks.push(DoctorCheck {
+                    name: "compatibility.tsv", label: "Compatibility", ok: false,
+                    status: .Failed, detail: "", message: move msg,
+                    fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: true,
+                })
+            }
+        }
+    }
+
+    let source_ok = catalog_errors.is_empty()
+
+    // 3. db/ops_x86_to_arm64.tsv
+    let ops_expected = factory_catalogs.ops_db.format_tsv()
+    let st = factory_catalogs.ops_db.stats_for_records(ops_records)
+    let tiers = format_ops_tiers(ops_records)
+    let ops_detail = "${st.total_records} families ($tiers), ${st.total_mnemonics} distinct mnemonics, ${st.total_verified_vectors} cataloged vectors"
+    checks.push(check_generated_file(
+        GeneratedFileSpec {
+            name: "ops_x86_to_arm64.tsv"
+            abs_path: std.path.join(db_dir, "ops_x86_to_arm64.tsv")
+            label: "Ops Database"
+            detail: ops_detail.clone()
+            fix_cmd: "cargo opsdb -- sync"
+        },
+        ops_expected,
+        source_ok,
+    ))
+
+    // 4. db/win32_apis.tsv
+    let win_expected = win_db.format_tsv()
+    let dll_set: Set<str> = Set.new()
+    for e in win_db.entries {
+        let _ = dll_set.insert_str_view(e.dll)
+    }
+    let kind_counts = win_db.impl_kind_counts()
+    let n_real = kind_counts.get_cloned(.Real) ?? 0
+    let n_partial = kind_counts.get_cloned(.Partial) ?? 0
+    let n_stub = kind_counts.get_cloned(.Stub) ?? 0
+    let n_failing = kind_counts.get_cloned(.Failing) ?? 0
+    let win_detail = "${win_db.entries.len()} exports across ${dll_set.len()} DLLs ($n_real real, $n_partial partial, $n_stub stub, $n_failing failing)"
+    checks.push(check_generated_file(
+        GeneratedFileSpec {
+            name: "win32_apis.tsv"
+            abs_path: std.path.join(db_dir, "win32_apis.tsv")
+            label: "Win32 Database"
+            detail: win_detail.clone()
+            fix_cmd: "cargo opsdb -- win32-sync"
+        },
+        win_expected,
+        source_ok,
+    ))
+
+    // 5. db/shader_formats.tsv (generator still in Rust dxil-metal; schema verified + Skipped)
+    checks.push(check_shader_formats_tsv(std.path.join(db_dir, "shader_formats.tsv")))
+
+    // 6. db/game_profiles.tsv
+    let gp_expected = factory_catalogs.game_profiles.format_game_profiles_tsv()
+    let gp_audits = factory_catalogs.game_profiles.audit_all_game_profiles(win_db)
+    let gp_ready: u64 = 0
+    for a in gp_audits {
+        if a.missing_dlls.is_empty() { gp_ready += 1 }
+    }
+    let gp_detail = "$gp_ready/${gp_audits.len()} engine profiles 100% DLL-ready"
+    checks.push(check_generated_file(
+        GeneratedFileSpec {
+            name: "game_profiles.tsv"
+            abs_path: std.path.join(db_dir, "game_profiles.tsv")
+            label: "Game Profiles"
+            detail: gp_detail
+            fix_cmd: "cargo opsdb -- game-profiles --sync"
+        },
+        gp_expected,
+        source_ok,
+    ))
+
+    // 7. Zero-new-stub regression guard + db/stub_inventory.tsv
+    let stub_tsv_path = std.path.join(db_dir, "stub_inventory.tsv")
+    let stubs_ok = true
+    match (try factory_catalogs.stub_inventory.check_no_new_stubs_against_file(stub_tsv_path, stubs)) {
+        .Ok(_) => {
+            checks.push(DoctorCheck {
+                name: "stub_policy", label: "Zero-Stub Policy", ok: true,
+                status: .Ok, detail: "${stubs.len()} site(s)",
+                message: "no new stub!/failing! sites beyond $stub_tsv_path",
+                fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: false,
+            })
+        }
+        .Err(e) => {
+            stubs_ok = false
+            catalog_errors.push(e.message.clone())
+            checks.push(DoctorCheck {
+                name: "stub_policy", label: "Zero-Stub Policy", ok: false,
+                status: .Failed, detail: "",
+                message: e.message.clone(),
+                fix_cmd: "", fix_path: .None, expected_bytes: .None, blocking: true,
+            })
+        }
+    }
+    let stub_expected = factory_catalogs.stub_inventory.format_inventory_tsv(stubs)
+    let stub_dlls: Set<str> = Set.new()
+    for s in stubs {
+        let _ = stub_dlls.insert_str_view(s.dll)
+    }
+    let stub_detail = "${stubs.len()} sites across ${stub_dlls.len()} DLLs"
+    checks.push(check_generated_file(
+        GeneratedFileSpec {
+            name: "stub_inventory.tsv"
+            abs_path: stub_tsv_path
+            label: "Stub Inventory"
+            detail: stub_detail.clone()
+            fix_cmd: "cargo opsdb -- stub-sync"
+        },
+        stub_expected,
+        source_ok && stubs_ok,
+    ))
+
+    // 8. docs/STATUS.md `<!-- opsdb:catalog -->` section
+    if opts.check_status_doc {
+        checks.push(check_status_doc_file(
+            StatusDocSpec {
+                status_path: std.path.join(workspace_root, "docs/STATUS.md")
+                db_dir: db_dir.clone()
+                ops_detail: ops_detail.clone()
+                win_detail: win_detail.clone()
+                stub_detail: stub_detail.clone()
+            },
+            source_ok && stubs_ok,
+        ))
+    }
+
+    // 9. docs/stub-backlog.md index
+    if opts.check_stub_backlog {
+        let backlog_path = std.path.join(workspace_root, "docs/stub-backlog.md")
+        match (try factory_catalogs.stub_inventory.render_stub_backlog_md(workspace_root, stubs)) {
+            .Ok(backlog_expected) => {
+                checks.push(check_generated_file(
+                    GeneratedFileSpec {
+                        name: "docs/stub-backlog.md"
+                        abs_path: backlog_path
+                        label: "Stub Backlog Doc"
+                        detail: stub_detail.clone()
+                        fix_cmd: "cargo opsdb -- stub-backlog --write"
+                    },
+                    backlog_expected,
+                    source_ok && stubs_ok,
+                ))
+            }
+            .Err(e) => {
+                catalog_errors.push(e.message.clone())
+                checks.push(DoctorCheck {
+                    name: "docs/stub-backlog.md", label: "Stub Backlog Doc", ok: false,
+                    status: .Failed, detail: "",
+                    message: "rendering stub-backlog.md failed: ${e.message}",
+                    fix_cmd: "cargo opsdb -- stub-backlog --write",
+                    fix_path: .None, expected_bytes: .None, blocking: true,
+                })
+            }
+        }
+    }
+
+    // 10. db/isa_coverage.tsv (generator requires iced_x86 + ARM64 lowerer; schema verified + Skipped)
+    checks.push(check_isa_coverage_tsv(std.path.join(db_dir, "isa_coverage.tsv")))
+
+    DoctorReport { checks: move checks, catalog_errors: move catalog_errors }
+}
+
+/// Write `expected_bytes` to `fix_path` for every missing or drifted check in `report`.
+///
+/// Refuses to write any file if `report.has_blocking_errors()` is true (for example,
+/// broken source references, invalid `compatibility.tsv`, or a zero-stub policy violation).
+/// Returns the list of paths written.
+pub fn apply_fixes(report: DoctorReport) -> Vec<str> needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    if report.has_blocking_errors() {
+        let b = std.text.Builder.new()
+        let first = true
+        for c in report.checks {
+            if c.blocking && c.status.is_failure() {
+                if !first { b.push_str("; ") }
+                first = false
+                b.push_str(c.message)
+            }
+        }
+        fail factory_doctor.DoctorError.FixBlocked { reason: b.finish() }
+    }
+    let written: Vec<str> = []
+    for c in report.checks {
+        if !(c.status.is_drift()) { continue }
+        let .Some(path) = c.fix_path else { continue }
+        let .Some(bytes) = c.expected_bytes else { continue }
+        let copy = factory_doctor.slice_to_vec(bytes)
+        factory_doctor.write_bytes_file(path, move copy)?
+        written.push(path.clone())
+    }
+    written
+}
+
+priv fn mark_written_fixed(mut report: DoctorReport, written: [str]) {
+    let set: Set<str> = Set.new()
+    for p in written {
+        let _ = set.insert_str_view(p)
+    }
+    for i in 0..report.checks.len() {
+        let is_fixed = if report.checks[i].fix_path is .Some(p) {
+            set.contains_str(p)
+        } else {
+            false
+        }
+        if is_fixed {
+            let p_str = report.checks[i].fix_path.clone() ?? report.checks[i].name.clone()
+            let lines = match report.checks[i].expected_bytes {
+                .Some(b) => {
+                    match (try std.text.from_utf8_slice(b)) {
+                        .Ok(s) => factory_doctor.count_lines(s)
+                        .Err(_) => 0
+                    }
+                }
+                .None => 0
+            }
+            report.checks[i].ok = true
+            report.checks[i].status = .Fixed
+            report.checks[i].message = "$p_str ($lines lines updated)"
+            report.checks[i].expected_bytes = .None
+        }
+    }
+}
+
+/// Check the full workspace and, when `fix` is true, apply all safe fixes in place.
+pub fn check_or_fix_workspace_catalogs(root: str, fix: bool) -> DoctorReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let report = check_workspace_catalogs(root)?
+    if fix {
+        let written = apply_fixes(report)?
+        mark_written_fixed(mut report, written)
+    }
+    report
+}
+
+/// Check `db_dir` against `root` and, when `fix` is true, apply all safe fixes in place.
+pub fn check_or_fix_db_tsvs(root: str, db_dir: str, fix: bool) -> DoctorReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let report = check_db_tsvs(root, db_dir)?
+    if fix {
+        let written = apply_fixes(report)?
+        mark_written_fixed(mut report, written)
+    }
+    report
+}

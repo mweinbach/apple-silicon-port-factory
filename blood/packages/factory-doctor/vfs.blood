@@ -1,0 +1,676 @@
+/// Wine-style Windows Virtual Filesystem (VFS) & Path Router.
+///
+/// Mirrors `crates/port-factory/src/vfs.rs` with strict Win32 path validation:
+/// - Rejects `..` traversal escaping a drive root (or relative/POSIX root) with
+///   `DoctorError.PathTraversal` instead of silently clamping at the root.
+/// - Rejects embedded NUL bytes, non-ASCII-letter drive designators (e.g. `1:`),
+///   and stacked device prefixes (`\\?\\\?\`).
+/// - Strictly game-agnostic (omits the legacy per-game directory copy side effect).
+/// - Deterministic case-insensitive directory resolution (sorted `Fs.list`).
+namespace factory_doctor.vfs
+
+/// A single Windows prefix -> host POSIX directory mount entry.
+@derive(Eq, Show)
+pub struct FsMount {
+    /// Normalized uppercase key without trailing backslash (e.g. `C:\GAMES\APP` or `C:`).
+    pub key: str
+    /// Original-case normalized Windows prefix (`C:\Games\App` or `C:`).
+    pub display: str
+    /// Normalized backing host POSIX directory.
+    pub host: str
+    /// Human-readable description.
+    pub description: str
+}
+
+/// Result of resolving a Windows path to a host POSIX path.
+@derive(Eq, Show)
+pub struct ResolvedHostPath {
+    pub host_path: str
+    pub mount_key: str
+    pub mount_display: str
+    pub mount_host: str
+}
+
+/// Configurable Windows Virtual Filesystem (`WinFs`).
+@derive(Eq)
+pub struct WinFs {
+    priv mounts: Vec<FsMount>
+    priv cwd: str
+    priv env_vars: Map<str, str>
+}
+
+priv const STANDARD_DRIVE_C_DIRS: [str; 36] = [
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Saved Games",
+    "ShaderCache",
+    "Pictures/Screenshots",
+    "Music",
+    "Videos/Captures",
+    "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+    "AppData/Roaming/Microsoft/Windows/Recent",
+    "AppData/Roaming/Microsoft/Windows/Templates",
+    "AppData/Local/Temp",
+    "AppData/Local/Microsoft/Windows/INetCache",
+    "AppData/Local/Microsoft/Windows/INetCookies",
+    "AppData/LocalLow",
+    "Temp",
+    "ProgramData",
+    "Program Files/Common Files",
+    "Program Files/dotnet/host/fxr/8.0.0",
+    "Program Files/dotnet/shared/Microsoft.NETCore.App/8.0.0",
+    "Program Files/dotnet/shared/Microsoft.WindowsDesktop.App/8.0.0",
+    "Program Files (x86)/Common Files",
+    "Public/Documents",
+    "Public/Desktop",
+    "Public/Downloads",
+    "Public/Pictures",
+    "Public/Music",
+    "Public/Videos",
+    "Windows/System32",
+    "Windows/SysWOW64",
+    "Windows/Fonts",
+    "Windows/Temp",
+    "Windows/Microsoft.NET/Framework64/v4.0.30319",
+    "Windows/Microsoft.NET/Framework/v4.0.30319",
+    "Profile/Favorites",
+    "drive_c",
+]
+
+priv fn non_empty_opt(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) }
+        .None => .None
+    }
+}
+
+priv fn has_valid_drive_prefix(s: str) -> bool {
+    s.len() >= 2 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == ':'
+}
+
+priv fn strip_single_device_prefix(s: str) -> view str from { s } {
+    if port_manifest.strip_prefix_view(s, "\\\\?\\") is .Some(r) { return r }
+    if port_manifest.strip_prefix_view(s, "\\??\\") is .Some(r) { return r }
+    if port_manifest.strip_prefix_view(s, "\\\\.\\") is .Some(r) { return r }
+    s[0..s.len()]
+}
+
+/// Normalize a Windows path's separators (`/` -> `\`) and resolve `.` / `..`.
+///
+/// Fails with `DoctorError.PathTraversal` if `..` attempts to escape past the
+/// drive root or above the start of a relative path, or `DoctorError.InvalidPath`
+/// for embedded NUL bytes, non-letter drive prefixes, or stacked device prefixes.
+pub fn normalize_win_path(raw: str) -> str fails { factory_doctor.DoctorError } {
+    if factory_doctor.contains_nul(raw) {
+        fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "contains NUL byte" }
+    }
+    let slashed = std.text.replace_ascii_byte(raw, '/', '\\')
+    let stripped = strip_single_device_prefix(slashed)
+    if stripped.starts_with("\\\\?\\") || stripped.starts_with("\\??\\") || stripped.starts_with("\\\\.\\") {
+        fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "stacked Win32 device prefix" }
+    }
+    if stripped.len() >= 2 && stripped.byte(1) == ':' && !std.text.is_ascii_alpha(stripped.byte(0)) {
+        fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "drive letter must be ASCII A-Z" }
+    }
+    let prefix: str = ""
+    let rest_start: u64 = 0
+    if has_valid_drive_prefix(stripped) {
+        let pb = std.text.Builder.with_capacity(2)
+        let drive_ch = factory_doctor.ascii_upper_byte(stripped.byte(0))
+        if drive_ch >= 'A' && drive_ch <= 'Z' {
+            pb.push_byte(drive_ch)
+        }
+        pb.push_byte(':')
+        prefix = pb.finish()
+        rest_start = 2
+    }
+    let rest: view str = stripped[rest_start..stripped.len()]
+    let absolute = rest.starts_with("\\")
+    let parts: Vec<str> = []
+    let n = rest.len()
+    let pos: u64 = 0
+    while pos <= n {
+        let sep = std.text.find_byte_in(rest, pos, n, '\\')
+        let seg: view str = rest[pos..sep]
+        if seg.is_empty() || seg == "." {
+            // collapse empty / current-dir segments
+        } else if seg == ".." {
+            if parts.is_empty() {
+                fail factory_doctor.DoctorError.PathTraversal {
+                    path: raw.clone()
+                    reason: "'..' escapes drive or base root"
+                }
+            }
+            let _ = parts.try_pop()
+        } else {
+            parts.push(seg.to_owned())
+        }
+        if sep >= n { break }
+        pos = sep + 1
+    }
+
+    let out = std.text.Builder.with_capacity(raw.len() + 1)
+    out.push_str(prefix)
+    if absolute {
+        out.push_byte('\\')
+    }
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('\\') }
+        out.push_str(parts[i])
+    }
+    out.finish()
+}
+
+/// Normalize a POSIX host path lexically, rejecting NUL bytes and `..` escaping `/`.
+pub fn normalize_posix_path(raw: str) -> str fails { factory_doctor.DoctorError } {
+    if raw.is_empty() || factory_doctor.contains_nul(raw) {
+        fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "empty or contains NUL byte" }
+    }
+    let absolute = raw.starts_with("/")
+    let parts: Vec<str> = []
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos <= n {
+        let sep = std.text.find_byte_in(raw, pos, n, '/')
+        let seg: view str = raw[pos..sep]
+        if seg.is_empty() || seg == "." {
+            // skip
+        } else if seg == ".." {
+            if parts.is_empty() {
+                fail factory_doctor.DoctorError.PathTraversal {
+                    path: raw.clone()
+                    reason: "'..' escapes POSIX root"
+                }
+            }
+            let _ = parts.try_pop()
+        } else {
+            parts.push(seg.to_owned())
+        }
+        if sep >= n { break }
+        pos = sep + 1
+    }
+    if parts.is_empty() {
+        return if absolute { "/" } else { "." }
+    }
+    let out = std.text.Builder.with_capacity(raw.len())
+    if absolute { out.push_byte('/') }
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('/') }
+        out.push_str(parts[i])
+    }
+    out.finish()
+}
+
+priv fn posix_component_count(norm: str) -> u64 {
+    if norm == "/" { return 0 }
+    let count: u64 = 1
+    let n = norm.len()
+    let pos: u64 = if norm.starts_with("/") { 1 } else { 0 }
+    while pos < n {
+        let sep = std.text.find_byte_in(norm, pos, n, '/')
+        if sep >= n { break }
+        count += 1
+        pos = sep + 1
+    }
+    count
+}
+
+priv fn join_posix(base: str, comp: str) -> str {
+    if base == "/" { "/$comp" } else { "$base/$comp" }
+}
+
+/// Pure helper resolving the default Translator root from environment values
+/// (`TRANSLATOR_HOME` > `AW2_DRIVE_C` > `$HOME/Translator` > `/tmp/Translator`).
+pub fn resolve_translator_root(
+    translator_home: Option<str>,
+    legacy_drive_c: Option<str>,
+    home: Option<str>,
+) -> str {
+    if non_empty_opt(translator_home) is .Some(p) { return p }
+    if non_empty_opt(legacy_drive_c) is .Some(p) { return p }
+    let h = non_empty_opt(home) ?? "/tmp"
+    join_posix(factory_catalogs.trim_end_byte_view(h, '/').to_owned(), "Translator")
+}
+
+/// Default standardized Translator root (`~/Translator`), overridable via
+/// non-empty `TRANSLATOR_HOME` or `AW2_DRIVE_C`.
+pub fn default_translator_root() -> str needs { std.sys.Env } {
+    resolve_translator_root(
+        std.sys.Env.var("TRANSLATOR_HOME"),
+        std.sys.Env.var("AW2_DRIVE_C"),
+        std.sys.Env.var("HOME"),
+    )
+}
+
+priv fn shader_cache_override(v: Option<str>) -> Option<str> {
+    let .Some(s) = non_empty_opt(v) else { return .None }
+    if s == "0" || std.text.eq_ignore_ascii_case(s, "off") { return .None }
+    .Some(s)
+}
+
+/// Pure helper resolving the shader cache directory from environment values.
+pub fn resolve_shader_cache_dir(
+    port_cache: Option<str>,
+    legacy_cache: Option<str>,
+    translator_home: Option<str>,
+    legacy_drive_c: Option<str>,
+    home: Option<str>,
+) -> str {
+    if shader_cache_override(port_cache) is .Some(p) { return p }
+    if shader_cache_override(legacy_cache) is .Some(p) { return p }
+    let root = resolve_translator_root(translator_home, legacy_drive_c, home)
+    std.path.join(root, "ShaderCache")
+}
+
+/// Default AOT & runtime Metal shader cache directory.
+pub fn default_shader_cache_dir() -> str needs { std.sys.Env } {
+    resolve_shader_cache_dir(
+        std.sys.Env.var("PORT_SHADER_CACHE"),
+        std.sys.Env.var("AW2_SHADER_CACHE"),
+        std.sys.Env.var("TRANSLATOR_HOME"),
+        std.sys.Env.var("AW2_DRIVE_C"),
+        std.sys.Env.var("HOME"),
+    )
+}
+
+/// Ensure the standardized `Translator` subdirectories exist under `translator_root`.
+pub fn ensure_drive_c_dirs(translator_root: str) needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    if translator_root.is_empty() || factory_doctor.contains_nul(translator_root) {
+        fail factory_doctor.DoctorError.InvalidPath { path: translator_root.clone(), reason: "empty or contains NUL byte" }
+    }
+    for rel in STANDARD_DRIVE_C_DIRS {
+        let dir = std.path.join(translator_root, rel)
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => fail factory_doctor.map_io_err(dir, "create directory", e)
+        }
+    }
+}
+
+/// Create an empty `WinFs` rooted at `C:\`.
+pub fn WinFs.new() -> WinFs {
+    WinFs {
+        mounts: []
+        cwd: "C:\\"
+        env_vars: Map.new()
+    }
+}
+
+/// Create the standardized `Translator` layout using an explicit Windows username (pure).
+pub fn WinFs.with_standard_layout_for_user(
+    translator_root: str,
+    user: str,
+    app_host_dir: Option<str>,
+    app_win_dir: Option<str>,
+) -> WinFs fails { factory_doctor.DoctorError } {
+    if user.is_empty() || user == "." || user == ".."
+        || factory_doctor.contains_nul(user)
+        || std.text.find_byte_in(user, 0, user.len(), '/') < user.len()
+        || std.text.find_byte_in(user, 0, user.len(), '\\') < user.len()
+    {
+        fail factory_doctor.DoctorError.InvalidPath { path: user.clone(), reason: "invalid username segment" }
+    }
+    let fs = WinFs.new()
+    let u_base = "C:\\users\\$user"
+
+    fs.add_mount("Z:\\", "/", "Host root filesystem (Wine Z: drive)")?
+    fs.add_mount("C:\\", std.path.join(translator_root, "drive_c"), "Fallback Windows C: drive root")?
+    fs.add_mount("C:\\Windows", std.path.join(translator_root, "Windows"), "Windows system directory")?
+    fs.add_mount("C:\\Windows\\Temp", std.path.join(translator_root, "Temp"), "Windows system temp directory")?
+    fs.add_mount("C:\\ProgramData", std.path.join(translator_root, "ProgramData"), "Shared application data")?
+    fs.add_mount("C:\\Program Files", std.path.join(translator_root, "Program Files"), "64-bit Program Files")?
+    fs.add_mount("C:\\Program Files (x86)", std.path.join(translator_root, "Program Files (x86)"), "32-bit Program Files")?
+    fs.add_mount("C:\\users\\Public", std.path.join(translator_root, "Public"), "Public shared user folders")?
+    fs.add_mount(u_base, std.path.join(translator_root, "Profile"), "User profile root")?
+    fs.add_mount("$u_base\\Documents", std.path.join(translator_root, "Documents"), "Windows Documents")?
+    fs.add_mount("$u_base\\Desktop", std.path.join(translator_root, "Desktop"), "Windows Desktop")?
+    fs.add_mount("$u_base\\Downloads", std.path.join(translator_root, "Downloads"), "Windows Downloads")?
+    fs.add_mount("$u_base\\Saved Games", std.path.join(translator_root, "Saved Games"), "Windows Saved Games")?
+    fs.add_mount("$u_base\\Pictures", std.path.join(translator_root, "Pictures"), "Windows Pictures")?
+    fs.add_mount("$u_base\\Music", std.path.join(translator_root, "Music"), "Windows Music")?
+    fs.add_mount("$u_base\\Videos", std.path.join(translator_root, "Videos"), "Windows Videos")?
+    fs.add_mount("$u_base\\AppData", std.path.join(translator_root, "AppData"), "Windows AppData root")?
+    fs.add_mount("$u_base\\AppData\\Roaming", std.path.join(translator_root, "AppData/Roaming"), "Windows Roaming AppData")?
+    fs.add_mount("$u_base\\AppData\\Local", std.path.join(translator_root, "AppData/Local"), "Windows Local AppData")?
+    fs.add_mount("$u_base\\AppData\\LocalLow", std.path.join(translator_root, "AppData/LocalLow"), "Windows LocalLow AppData")?
+    fs.add_mount("$u_base\\AppData\\Local\\Temp", std.path.join(translator_root, "Temp"), "Windows Temp directory")?
+    fs.add_mount("C:\\ProgramData\\ShaderCache", std.path.join(translator_root, "ShaderCache"), "Pre-converted Metal shader cache")?
+    fs.add_mount("C:\\Windows\\Microsoft.NET", std.path.join(translator_root, "Windows/Microsoft.NET"), ".NET Framework 4.x runtime root")?
+    fs.add_mount("C:\\Program Files\\dotnet", std.path.join(translator_root, "Program Files/dotnet"), ".NET Core / .NET 6-9 runtime root")?
+
+    let win_dir = app_win_dir ?? "C:\\App"
+    if app_host_dir is .Some(app_dir) {
+        fs.add_mount(win_dir, app_dir, "Application root directory")?
+        fs.set_cwd(win_dir)?
+    }
+
+    fs.env_vars.insert("ALLUSERSPROFILE", "C:\\ProgramData")
+    fs.env_vars.insert("SystemDrive", "C:")
+    fs.env_vars.insert("SystemRoot", "C:\\Windows")
+    fs.env_vars.insert("windir", "C:\\Windows")
+    fs.env_vars.insert("ProgramData", "C:\\ProgramData")
+    fs.env_vars.insert("ProgramFiles", "C:\\Program Files")
+    fs.env_vars.insert("ProgramFiles(x86)", "C:\\Program Files (x86)")
+    fs.env_vars.insert("ProgramW6432", "C:\\Program Files")
+    fs.env_vars.insert("CommonProgramFiles", "C:\\Program Files\\Common Files")
+    fs.env_vars.insert("CommonProgramFiles(x86)", "C:\\Program Files (x86)\\Common Files")
+    fs.env_vars.insert("PUBLIC", "C:\\users\\Public")
+    fs.env_vars.insert("HOMEDRIVE", "C:")
+    fs.env_vars.insert("HOMEPATH", "\\users\\$user")
+    fs.env_vars.insert("USERPROFILE", u_base.clone())
+    fs.env_vars.insert("APPDATA", "$u_base\\AppData\\Roaming")
+    fs.env_vars.insert("LOCALAPPDATA", "$u_base\\AppData\\Local")
+    fs.env_vars.insert("TEMP", "$u_base\\AppData\\Local\\Temp")
+    fs.env_vars.insert("TMP", "$u_base\\AppData\\Local\\Temp")
+    fs.env_vars.insert("DOTNET_ROOT", "C:\\Program Files\\dotnet")
+    fs
+}
+
+/// Create the standardized `Translator` layout reading `USER` from `std.sys.Env` (default `"player"`).
+pub fn WinFs.with_standard_layout(
+    translator_root: str,
+    app_host_dir: Option<str>,
+    app_win_dir: Option<str>,
+) -> WinFs needs { std.sys.Env } fails { factory_doctor.DoctorError } {
+    let user = non_empty_opt(std.sys.Env.var("USER")) ?? "player"
+    WinFs.with_standard_layout_for_user(translator_root, user, app_host_dir, app_win_dir)?
+}
+
+/// Parse and register a `WIN_PREFIX=HOST_PATH` mount specification.
+pub fn WinFs.add_mount_spec(mut fs: WinFs, spec: str) fails { factory_doctor.DoctorError } {
+    let .Some((win_raw, host_raw)) = factory_doctor.split_once_byte_view(spec, '=') else {
+        fail factory_doctor.DoctorError.InvalidPath {
+            path: spec.clone()
+            reason: "expected WIN_PATH=HOST_PATH"
+        }
+    }
+    let win = std.text.trim_view(win_raw).to_owned()
+    let host = std.text.trim_view(host_raw).to_owned()
+    if win.is_empty() || host.is_empty() {
+        fail factory_doctor.DoctorError.InvalidPath {
+            path: spec.clone()
+            reason: "empty Windows prefix or host path"
+        }
+    }
+    fs.add_mount(win, host, "User-configured mount")?
+}
+
+/// Register (or replace) a Windows prefix -> host directory mount.
+/// Longest prefix wins; ties break deterministically by `key`.
+pub fn WinFs.add_mount(
+    mut fs: WinFs,
+    win_prefix: str,
+    host: str,
+    description: str,
+) fails { factory_doctor.DoctorError } {
+    let norm = normalize_win_path(win_prefix)?
+    if !has_valid_drive_prefix(norm) {
+        fail factory_doctor.DoctorError.InvalidPath {
+            path: win_prefix.clone()
+            reason: "mount prefix must start with a Windows drive letter (e.g. C:\\)"
+        }
+    }
+    let display = factory_catalogs.trim_end_byte_view(norm, '\\').to_owned()
+    let key = port_manifest.to_ascii_upper(display)
+    let norm_host = normalize_posix_path(host)?
+
+    let kept: Vec<FsMount> = Vec.with_capacity(fs.mounts.len() + 1)
+    for m in fs.mounts {
+        if m.key != key {
+            kept.push(m.clone())
+        }
+    }
+    kept.push(FsMount {
+        key: move key
+        display: move display
+        host: move norm_host
+        description: description.clone()
+    })
+    kept.sort_by { a, b =>
+        let by_len = factory_catalogs.cmp_u64(b.key.len(), a.key.len())
+        factory_catalogs.then_cmp(by_len, std.text.cmp(a.key, b.key))
+    }
+    fs.mounts = move kept
+}
+
+pub fn WinFs.mounts(fs: WinFs) -> [FsMount] from { fs } {
+    fs.mounts
+}
+
+pub fn WinFs.set_cwd(mut fs: WinFs, win_cwd: str) fails { factory_doctor.DoctorError } {
+    let abs = fs.absolute_win_path(win_cwd)?
+    fs.cwd = move abs
+}
+
+pub fn WinFs.cwd(fs: WinFs) -> view str from { fs } {
+    fs.cwd
+}
+
+pub fn WinFs.set_env(mut fs: WinFs, key: str, value: str) {
+    fs.env_vars.insert(key.clone(), value.clone())
+}
+
+pub fn WinFs.get_env(fs: WinFs, key: str) -> Option<str> {
+    if fs.env_vars.get_cloned_str(key) is .Some(v) { return .Some(v) }
+    for k in fs.env_vars.keys_view() {
+        if std.text.eq_ignore_ascii_case(k, key) {
+            return fs.env_vars.get_cloned_str(k)
+        }
+    }
+    .None
+}
+
+/// Expand single-pass `%VAR%` environment placeholders (case-insensitive ASCII lookup).
+pub fn WinFs.expand_env_vars(fs: WinFs, input: str) -> str {
+    let n = input.len()
+    let out = std.text.Builder.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let pct = std.text.find_byte_in(input, pos, n, '%')
+        out.push_str(input[pos..pct])
+        if pct >= n { break }
+        let close = std.text.find_byte_in(input, pct + 1, n, '%')
+        if close < n && close > pct + 1 {
+            let name: view str = input[pct + 1..close]
+            if fs.get_env(name) is .Some(val) {
+                out.push_str(val)
+                pos = close + 1
+                continue
+            }
+        }
+        if close < n {
+            out.push_str(input[pct..close + 1])
+            pos = close + 1
+        } else {
+            out.push_str(input[pct..n])
+            break
+        }
+    }
+    out.finish()
+}
+
+/// Convert a relative, drive-relative, or absolute Windows path into a normalized
+/// absolute Windows path, rejecting `..` escaping the drive root.
+pub fn WinFs.absolute_win_path(fs: WinFs, raw: str) -> str fails { factory_doctor.DoctorError } {
+    if factory_doctor.contains_nul(raw) {
+        fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "contains NUL byte" }
+    }
+    let expanded = fs.expand_env_vars(raw)
+    if factory_doctor.contains_nul(expanded) {
+        fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "expanded path contains NUL byte" }
+    }
+    let slashed = std.text.replace_ascii_byte(expanded, '/', '\\')
+    let p_view = strip_single_device_prefix(slashed)
+    if p_view.starts_with("\\\\?\\") || p_view.starts_with("\\??\\") || p_view.starts_with("\\\\.\\") {
+        fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "stacked Win32 device prefix" }
+    }
+    let full = if p_view.len() >= 3 && has_valid_drive_prefix(p_view) && p_view.byte(2) == '\\' {
+        p_view.to_owned()
+    } else if has_valid_drive_prefix(p_view) {
+        let drive: view str = p_view[0..2]
+        let tail: view str = p_view[2..p_view.len()]
+        if fs.cwd.len() >= 2 && std.text.eq_ignore_ascii_case(fs.cwd[0..2], drive) {
+            "${fs.cwd}\\$tail"
+        } else {
+            "$drive\\$tail"
+        }
+    } else if p_view.len() >= 2 && p_view.byte(1) == ':' {
+        fail factory_doctor.DoctorError.InvalidPath { path: raw.clone(), reason: "drive letter must be ASCII A-Z" }
+    } else if p_view.starts_with("\\") {
+        let drive: view str = fs.cwd[0..std.num.min(2, fs.cwd.len())]
+        "$drive$p_view"
+    } else {
+        "${fs.cwd}\\$p_view"
+    }
+    normalize_win_path(full)?
+}
+
+priv fn match_mount_and_rest(
+    fs: WinFs,
+    win_path: str,
+) -> Option<(u64, Vec<str>)> fails { factory_doctor.DoctorError } {
+    let full = fs.absolute_win_path(win_path)?
+    let up = port_manifest.to_ascii_upper(full)
+    for i in 0..fs.mounts.len() {
+        let m = fs.mounts[i]
+        let klen = m.key.len()
+        let matches = up == m.key
+            || (up.len() > klen && up.starts_with(m.key) && up.byte(klen) == '\\')
+        if matches {
+            let rest = factory_catalogs.trim_start_byte_view(full[klen..full.len()], '\\')
+            let comps: Vec<str> = []
+            let n = rest.len()
+            let pos: u64 = 0
+            while pos < n {
+                let sep = std.text.find_byte_in(rest, pos, n, '\\')
+                if sep > pos {
+                    let seg: view str = rest[pos..sep]
+                    comps.push(seg.to_owned())
+                }
+                if sep >= n { break }
+                pos = sep + 1
+            }
+            return .Some((i, move comps))
+        }
+    }
+    .None
+}
+
+/// Resolve a Windows path lexically (no host filesystem reads) to its backing POSIX path.
+pub fn WinFs.to_host_lexical(
+    fs: WinFs,
+    win_path: str,
+) -> Option<ResolvedHostPath> fails { factory_doctor.DoctorError } {
+    let .Some((idx, comps)) = match_mount_and_rest(fs, win_path)? else { return .None }
+    let m = fs.mounts[idx]
+    let cur = m.host.clone()
+    for c in comps {
+        cur = join_posix(cur, c)
+    }
+    .Some(ResolvedHostPath {
+        host_path: move cur
+        mount_key: m.key.clone()
+        mount_display: m.display.clone()
+        mount_host: m.host.clone()
+    })
+}
+
+priv fn ci_resolve_host(base: str, comps: [str]) -> str needs { std.sys.Fs } {
+    let cur = base.clone()
+    for i in 0..comps.len() {
+        let target = comps[i]
+        let .Ok(entries) = try std.sys.Fs.list(cur) else {
+            for j in i..comps.len() {
+                cur = join_posix(cur, comps[j])
+            }
+            return cur
+        }
+        let names: Vec<str> = Vec.with_capacity(entries.len())
+        for e in entries {
+            names.push(e.name.clone())
+        }
+        names.sort()
+        let exact: Option<str> = .None
+        let ci: Option<str> = .None
+        for name in names {
+            if name == target {
+                exact = .Some(name.clone())
+                break
+            }
+            if ci.is_none() && std.text.eq_ignore_ascii_case(name, target) {
+                ci = .Some(name.clone())
+            }
+        }
+        let chosen: Option<str> = if exact is .Some(e) { .Some(e.clone()) } else { ci.clone() }
+        match chosen {
+            .Some(matched) => cur = join_posix(cur, matched)
+            .None => {
+                for j in i..comps.len() {
+                    cur = join_posix(cur, comps[j])
+                }
+                return cur
+            }
+        }
+    }
+    cur
+}
+
+/// Resolve a Windows path to a host POSIX path with deterministic case-insensitive
+/// component matching against `std.sys.Fs`.
+pub fn WinFs.to_host(
+    fs: WinFs,
+    win_path: str,
+) -> Option<ResolvedHostPath> needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let .Some((idx, comps)) = match_mount_and_rest(fs, win_path)? else { return .None }
+    let m = fs.mounts[idx]
+    let resolved = ci_resolve_host(m.host, comps)
+    .Some(ResolvedHostPath {
+        host_path: move resolved
+        mount_key: m.key.clone()
+        mount_display: m.display.clone()
+        mount_host: m.host.clone()
+    })
+}
+
+/// Map a host POSIX path back to the most specific mounted Windows path.
+pub fn WinFs.to_win(fs: WinFs, host_path: str) -> Option<str> fails { factory_doctor.DoctorError } {
+    let norm = normalize_posix_path(host_path)?
+    let has_best = false
+    let best_depth: u64 = 0
+    let best_path: str = ""
+    for m in fs.mounts {
+        let mh = m.host
+        let matched = false
+        let tail_start: u64 = 0
+        if mh == "/" && norm.starts_with("/") {
+            matched = true
+            tail_start = 1
+        } else if norm == mh {
+            matched = true
+            tail_start = norm.len()
+        } else if norm.len() > mh.len() && norm.starts_with(mh) && norm.byte(mh.len()) == '/' {
+            matched = true
+            tail_start = mh.len() + 1
+        }
+        if !matched { continue }
+        let depth = posix_component_count(mh)
+        if !has_best || depth > best_depth || (depth == best_depth && m.display.len() > best_path.len()) {
+            let b = std.text.Builder.new()
+            b.push_str(m.display)
+            let tail_v: view str = norm[tail_start..norm.len()]
+            let tail = tail_v.to_owned()
+            if !tail.is_empty() {
+                b.push_byte('\\')
+                b.push_str(std.text.replace_ascii_byte(tail, '/', '\\'))
+            } else if m.display.len() == 2 && m.display.byte(1) == ':' {
+                b.push_byte('\\')
+            }
+            has_best = true
+            best_depth = depth
+            best_path = b.finish()
+        }
+    }
+    if has_best { .Some(best_path) } else { .None }
+}

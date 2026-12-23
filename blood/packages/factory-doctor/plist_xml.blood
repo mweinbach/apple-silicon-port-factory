@@ -1,0 +1,932 @@
+/// Strict Apple XML Property List 1.0 parser and serializer.
+///
+/// Mirrors `crates/port-factory/src/plist_xml.rs` without spawning `/usr/bin/plutil`
+/// (binary `bplist` inputs return `DoctorError.UnsupportedFormat` honestly so the
+/// package stays `caps: []`). Hardens XML 1.0 compliance:
+/// - Rejects trailing non-whitespace/non-comment tokens after `</plist>`.
+/// - Rejects whitespace between `<`/`</` and the tag name.
+/// - Rejects `--` inside XML comments, `]]>` inside text, and `<!DOCTYPE ... [...]>`
+///   internal subsets / `<!ENTITY` declarations (no XXE/entity expansion).
+/// - Validates attribute syntax (`name="value"` or `name='value'`) and rejects `<`
+///   inside tags or unescaped `<`/`&` inside text.
+/// - Rejects illegal XML 1.0 control characters and invalid character references
+///   (`&#0;`, surrogates, `0xFFFE`, `0xFFFF`, `> 0x10FFFF`).
+/// - Validates exact Gregorian calendar days-in-month (including leap years) and
+///   timezone offset ranges (`00..=23`, `00..=59`), and formats pre-1970 dates accurately.
+namespace factory_doctor.plist_xml
+
+/// Maximum supported `<dict>` / `<array>` nesting depth.
+pub const MAX_DEPTH: u64 = 64
+
+/// Timestamp in signed seconds since 1970-01-01T00:00:00Z plus nanoseconds (`0..1_000_000_000`).
+@derive(Copy, Eq, Show)
+pub struct PlistDate {
+    pub unix_secs: i64
+    pub nanos: u32 = 0
+}
+
+/// Property list dictionary storing sorted/unique `(key, value)` pairs.
+pub struct PlistDict {
+    pub entries: Vec<(str, PlistValue)>
+}
+
+/// Apple XML Property List 1.0 value.
+pub enum PlistValue {
+    Dictionary(PlistDict)
+    Array(Vec<PlistValue>)
+    String(str)
+    Data(Vec<u8>)
+    Date(PlistDate)
+    Integer(i64)
+    Real(f64)
+    Boolean(bool)
+}
+
+pub fn PlistDict.new() -> PlistDict {
+    PlistDict { entries: [] }
+}
+
+pub fn PlistDict.len(d: PlistDict) -> u64 {
+    d.entries.len()
+}
+
+pub fn PlistDict.is_empty(d: PlistDict) -> bool {
+    d.entries.is_empty()
+}
+
+/// Insert or replace `key` (keeping `entries` in ascending lexicographic key order).
+pub fn PlistDict.insert(mut d: PlistDict, move key: str, move value: PlistValue) {
+    let lo: u64 = 0
+    let hi = d.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.text.cmp(d.entries[mid].0, key) {
+            .Equal => {
+                d.entries[mid].1 = move value
+                return
+            }
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    let insert_at = d.entries.len()
+    d.entries.push((move key, move value))
+    while insert_at > lo {
+        d.entries.swap(insert_at, insert_at - 1)
+        insert_at -= 1
+    }
+}
+
+/// Look up `key` in `d`.
+pub fn PlistDict.get(d: PlistDict, key: str) -> Option<view PlistValue> from { d } {
+    let lo: u64 = 0
+    let hi = d.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.text.cmp(d.entries[mid].0, key) {
+            .Equal => {
+                if d.entries.get_view(mid) is .Some(pair) {
+                    return .Some(pair.1)
+                }
+                return .None
+            }
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+/// Structural equality for `PlistValue` (comparing `Real` by IEEE-754 bit pattern).
+pub fn PlistValue.equals(a: PlistValue, b: PlistValue) -> bool {
+    match (a, b) {
+        (.Boolean(x), .Boolean(y)) => x == y
+        (.Integer(x), .Integer(y)) => x == y
+        (.Real(x), .Real(y)) => std.f64.to_bits(x) == std.f64.to_bits(y)
+        (.String(x), .String(y)) => x == y
+        (.Data(x), .Data(y)) => factory_doctor.bytes_eq(x, y)
+        (.Date(x), .Date(y)) => x == y
+        (.Array(xs), .Array(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !xs[i].equals(ys[i]) { return false }
+            }
+            true
+        }
+        (.Dictionary(dx), .Dictionary(dy)) => {
+            if dx.entries.len() != dy.entries.len() { return false }
+            for i in 0..dx.entries.len() {
+                if dx.entries[i].0 != dy.entries[i].0 { return false }
+                if !dx.entries[i].1.equals(dy.entries[i].1) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn PlistValue.as_dict(v: PlistValue) -> Option<view PlistDict> from { v } {
+    match v {
+        .Dictionary(d) => .Some(d)
+        _ => .None
+    }
+}
+
+pub fn PlistValue.as_array(v: PlistValue) -> Option<[PlistValue]> from { v } {
+    match v {
+        .Array(a) => .Some(a)
+        _ => .None
+    }
+}
+
+pub fn PlistValue.as_str(v: PlistValue) -> Option<view str> from { v } {
+    match v {
+        .String(s) => .Some(s)
+        _ => .None
+    }
+}
+
+pub fn PlistValue.as_data(v: PlistValue) -> Option<[u8]> from { v } {
+    match v {
+        .Data(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn PlistValue.as_date(v: PlistValue) -> Option<PlistDate> {
+    match v {
+        .Date(d) => .Some(d)
+        _ => .None
+    }
+}
+
+pub fn PlistValue.as_int(v: PlistValue) -> Option<i64> {
+    match v {
+        .Integer(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn PlistValue.as_real(v: PlistValue) -> Option<f64> {
+    match v {
+        .Real(x) => .Some(x)
+        _ => .None
+    }
+}
+
+pub fn PlistValue.as_bool(v: PlistValue) -> Option<bool> {
+    match v {
+        .Boolean(b) => .Some(b)
+        _ => .None
+    }
+}
+
+priv fn plist_err(msg: str) -> factory_doctor.DoctorError {
+    factory_doctor.DoctorError.InvalidPlist { message: msg.clone() }
+}
+
+/// True iff `cp` is an XML 1.0 (Fifth Edition) legal `Char` scalar value.
+pub fn is_valid_xml_char(cp: u32) -> bool {
+    cp == 0x09u32
+        || cp == 0x0Au32
+        || cp == 0x0Du32
+        || (cp >= 0x20u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xE000u32 && cp <= 0xFFFDu32)
+        || (cp >= 0x1_0000u32 && cp <= 0x10_FFFFu32)
+}
+
+priv fn is_xml_ws_byte(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+}
+
+priv fn is_xml_name_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_' || b == ':'
+}
+
+priv fn is_xml_name_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == ':' || b == '-' || b == '.'
+}
+
+priv fn write_escaped(mut out: std.text.Builder, s: str) {
+    for cp in s.chars() {
+        match cp {
+            0x26u32 => out.push_str("&amp;")
+            0x3Cu32 => out.push_str("&lt;")
+            0x3Eu32 => out.push_str("&gt;")
+            0x22u32 => out.push_str("&quot;")
+            0x27u32 => out.push_str("&apos;")
+            0x0Du32 => out.push_str("&#xD;")
+            _ => {
+                let _ = out.push_scalar(cp)
+            }
+        }
+    }
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let acc: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u32()
+        } else {
+            return .None
+        }
+        if acc > 0x0FFF_FFFFu32 { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        if (acc >> 60) != 0 { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn unescape_xml(raw: str) -> str fails { factory_doctor.DoctorError } {
+    if raw.contains("]]>") {
+        fail plist_err("unescaped ']]>' in character data")
+    }
+    for cp in raw.chars() {
+        if !is_valid_xml_char(cp) {
+            let code: u32 = cp
+            fail plist_err("illegal XML 1.0 character U+$code")
+        }
+    }
+    let n = raw.len()
+    if std.text.find_byte_in(raw, 0, n, '&') >= n {
+        return raw.clone()
+    }
+    let out = std.text.Builder.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let amp = std.text.find_byte_in(raw, pos, n, '&')
+        out.push_str(raw[pos..amp])
+        if amp >= n { break }
+        let semi = std.text.find_byte_in(raw, amp + 1, n, ';')
+        if semi >= n {
+            fail plist_err("unterminated XML entity")
+        }
+        let ent: view str = raw[amp + 1..semi]
+        if ent == "amp" {
+            out.push_byte('&')
+        } else if ent == "lt" {
+            out.push_byte('<')
+        } else if ent == "gt" {
+            out.push_byte('>')
+        } else if ent == "quot" {
+            out.push_byte('"')
+        } else if ent == "apos" {
+            out.push_byte('\'')
+        } else if ent.starts_with("#x") || ent.starts_with("#X") {
+            let .Some(cp) = parse_hex_u32(ent[2..ent.len()]) else {
+                fail plist_err("invalid hex XML character reference '&$ent;'")
+            }
+            if !is_valid_xml_char(cp) {
+                fail plist_err("disallowed XML 1.0 character reference '&$ent;'")
+            }
+            let _ = out.push_scalar(cp)
+        } else if ent.starts_with("#") {
+            let .Some(cp) = port_manifest.parse_u32_strict(ent[1..ent.len()]) else {
+                fail plist_err("invalid decimal XML character reference '&$ent;'")
+            }
+            if !is_valid_xml_char(cp) {
+                fail plist_err("disallowed XML 1.0 character reference '&$ent;'")
+            }
+            let _ = out.push_scalar(cp)
+        } else {
+            fail plist_err("unknown XML entity '&$ent;'")
+        }
+        pos = semi + 1
+    }
+    out.finish()
+}
+
+priv fn floor_div_i64(a: i64, b: i64) -> i64 requires b > 0 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    let m4 = ((y % 4) + 4) % 4
+    let m100 = ((y % 100) + 100) % 100
+    let m400 = ((y % 400) + 400) % 400
+    m4 == 0 && (m100 != 0 || m400 == 0)
+}
+
+priv fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap_year(y) { 29 } else { 28 }
+        _ => 0
+    }
+}
+
+priv fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div_i64(y, 400)
+    let yoe = (y - era * 400).to_u64()
+    let m = month.to_u64()
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day.to_u64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe.to_i64() - 719_468
+}
+
+/// Parse an ISO-8601 UTC or offset plist date string (e.g. `2026-01-06T01:20:42Z`).
+pub fn parse_iso_date(raw: str) -> PlistDate fails { factory_doctor.DoctorError } {
+    let s = std.text.trim_view(raw)
+    if s.len() < 20 {
+        fail plist_err("invalid plist date '$s'")
+    }
+    if s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' {
+        fail plist_err("invalid plist date '$s'")
+    }
+    let .Some(yu) = port_manifest.parse_u32_strict(s[0..4]) else { fail plist_err("invalid year in date '$s'") }
+    let .Some(mo) = port_manifest.parse_u32_strict(s[5..7]) else { fail plist_err("invalid month in date '$s'") }
+    let .Some(d) = port_manifest.parse_u32_strict(s[8..10]) else { fail plist_err("invalid day in date '$s'") }
+    let .Some(h) = port_manifest.parse_u64_strict(s[11..13]) else { fail plist_err("invalid hour in date '$s'") }
+    let .Some(mi) = port_manifest.parse_u64_strict(s[14..16]) else { fail plist_err("invalid minute in date '$s'") }
+    let .Some(se) = port_manifest.parse_u64_strict(s[17..19]) else { fail plist_err("invalid second in date '$s'") }
+    let y = yu.to_i64()
+    if mo < 1 || mo > 12 || d < 1 || d > days_in_month(y, mo) || h >= 24 || mi >= 60 || se > 60 {
+        fail plist_err("out-of-range plist date '$s'")
+    }
+    let pos: u64 = 19
+    let nanos: u32 = 0
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1
+        let start = pos
+        let scale: u32 = 100_000_000
+        while pos < s.len() && std.text.is_ascii_digit(s.byte(pos)) {
+            if scale > 0 {
+                nanos += (s.byte(pos) - '0').to_u32() * scale
+                scale /= 10
+            }
+            pos += 1
+        }
+        if pos == start {
+            fail plist_err("invalid fractional seconds in plist date '$s'")
+        }
+    }
+    let tail: view str = s[pos..s.len()]
+    let offset_secs: i64 = 0
+    if tail == "Z" {
+        offset_secs = 0
+    } else if tail.len() == 6 && (tail.byte(0) == '+' || tail.byte(0) == '-') && tail.byte(3) == ':' {
+        let .Some(oh) = port_manifest.parse_u64_strict(tail[1..3]) else {
+            fail plist_err("invalid timezone hour in plist date '$s'")
+        }
+        let .Some(om) = port_manifest.parse_u64_strict(tail[4..6]) else {
+            fail plist_err("invalid timezone minute in plist date '$s'")
+        }
+        if oh >= 24 || om >= 60 {
+            fail plist_err("out-of-range timezone offset in plist date '$s'")
+        }
+        let mag = (oh * 3600 + om * 60).to_i64()
+        offset_secs = if tail.byte(0) == '-' { -mag } else { mag }
+    } else {
+        fail plist_err("invalid timezone in plist date '$s'")
+    }
+    let secs = days_from_civil(y, mo, d) * 86_400 + (h * 3600 + mi * 60 + se).to_i64() - offset_secs
+    PlistDate { unix_secs: secs, nanos }
+}
+
+/// Format a `PlistDate` as canonical RFC 3339 / Apple plist UTC (`YYYY-MM-DDTHH:MM:SSZ`),
+/// supporting both pre-1970 and post-1970 dates accurately.
+pub fn PlistDate.to_iso8601(dt: PlistDate) -> str {
+    let days = floor_div_i64(dt.unix_secs, 86_400)
+    let sod = (dt.unix_secs - days * 86_400).to_u64()
+    let z = days + 719_468
+    let era = floor_div_i64(z, 146_097)
+    let doe = (z - era * 146_097).to_u64()
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let y0 = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = if m <= 2 { y0 + 1 } else { y0 }
+    let b = std.text.Builder.with_capacity(20)
+    if y < 0 {
+        b.push_byte('-')
+        factory_doctor.push_u64_zero_pad(mut b, (-y).to_u64(), 4)
+    } else {
+        factory_doctor.push_u64_zero_pad(mut b, y.to_u64(), 4)
+    }
+    b.push_byte('-')
+    factory_doctor.push_u64_zero_pad(mut b, m, 2)
+    b.push_byte('-')
+    factory_doctor.push_u64_zero_pad(mut b, d, 2)
+    b.push_byte('T')
+    factory_doctor.push_u64_zero_pad(mut b, sod / 3_600, 2)
+    b.push_byte(':')
+    factory_doctor.push_u64_zero_pad(mut b, (sod % 3_600) / 60, 2)
+    b.push_byte(':')
+    factory_doctor.push_u64_zero_pad(mut b, sod % 60, 2)
+    b.push_byte('Z')
+    b.finish()
+}
+
+priv fn push_indent(mut out: std.text.Builder, depth: u64) {
+    for _ in 0..depth {
+        out.push_byte('\t')
+    }
+}
+
+priv fn write_value_xml(v: PlistValue, mut out: std.text.Builder, depth: u64) fails { factory_doctor.DoctorError } {
+    push_indent(mut out, depth)
+    match v {
+        .Dictionary(d) => {
+            if d.entries.is_empty() {
+                out.push_line("<dict/>")
+                return
+            }
+            out.push_line("<dict>")
+            for i in 0..d.entries.len() {
+                for cp in d.entries[i].0.chars() {
+                    if !is_valid_xml_char(cp) {
+                        let code: u32 = cp
+                        fail plist_err("dictionary key contains illegal XML 1.0 character U+$code")
+                    }
+                }
+                push_indent(mut out, depth + 1)
+                out.push_str("<key>")
+                write_escaped(mut out, d.entries[i].0)
+                out.push_line("</key>")
+                write_value_xml(d.entries[i].1, mut out, depth + 1)?
+            }
+            push_indent(mut out, depth)
+            out.push_line("</dict>")
+        }
+        .Array(items) => {
+            if items.is_empty() {
+                out.push_line("<array/>")
+                return
+            }
+            out.push_line("<array>")
+            for i in 0..items.len() {
+                write_value_xml(items[i], mut out, depth + 1)?
+            }
+            push_indent(mut out, depth)
+            out.push_line("</array>")
+        }
+        .String(s) => {
+            for cp in s.chars() {
+                if !is_valid_xml_char(cp) {
+                    let code: u32 = cp
+                    fail plist_err("string value contains illegal XML 1.0 character U+$code")
+                }
+            }
+            out.push_str("<string>")
+            write_escaped(mut out, s)
+            out.push_line("</string>")
+        }
+        .Data(b) => {
+            out.push_str("<data>")
+            out.push_str(std.enc.base64_str(b, .Standard))
+            out.push_line("</data>")
+        }
+        .Date(dt) => {
+            out.push_str("<date>")
+            out.push_str(dt.to_iso8601())
+            out.push_line("</date>")
+        }
+        .Integer(n) => {
+            out.push_str("<integer>")
+            out.push_i64(n)
+            out.push_line("</integer>")
+        }
+        .Real(x) => {
+            out.push_str("<real>")
+            if std.f64.is_nan(x) {
+                out.push_str("nan")
+            } else if std.f64.is_infinite(x) {
+                out.push_str(if x < 0.0 { "-infinity" } else { "+infinity" })
+            } else {
+                out.push_show(x)
+            }
+            out.push_line("</real>")
+        }
+        .Boolean(true) => out.push_line("<true/>")
+        .Boolean(false) => out.push_line("<false/>")
+    }
+}
+
+/// Serialize `v` as a canonical Apple XML Property List 1.0 document.
+/// Fails with `DoctorError.InvalidPlist` if any string/key contains a disallowed XML 1.0 control char.
+pub fn PlistValue.to_xml_string(v: PlistValue) -> str fails { factory_doctor.DoctorError } {
+    let out = std.text.Builder.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n")
+    write_value_xml(v, mut out, 0)?
+    out.push_str("</plist>\n")
+    out.finish()
+}
+
+/// Write `v` as XML plist to `path` via `std.sys.Fs`.
+pub fn PlistValue.to_file_xml(v: PlistValue, path: str) needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let xml = v.to_xml_string()?
+    factory_doctor.write_bytes_file(path, std.bytes.of_str(xml))?
+}
+
+priv struct Parser {
+    pub src: str
+    pub pos: u64
+}
+
+priv fn p_skip_ws(mut p: Parser) {
+    let n = p.src.len()
+    while p.pos < n && is_xml_ws_byte(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+}
+
+priv fn p_starts_with(p: Parser, lit: str) -> bool {
+    let n = p.src.len()
+    if lit.len() > n - p.pos { return false }
+    p.src[p.pos..p.pos + lit.len()] == lit
+}
+
+priv fn p_skip_ws_and_comments(mut p: Parser) fails { factory_doctor.DoctorError } {
+    loop {
+        p_skip_ws(mut p)
+        if p_starts_with(p, "<!--") {
+            let body_start = p.pos + 4
+            let .Some(end) = std.text.find_sub_in(p.src, body_start, p.src.len(), "-->") else {
+                fail plist_err("unterminated XML comment")
+            }
+            let body: view str = p.src[body_start..end]
+            if body.contains("--") {
+                fail plist_err("illegal '--' inside XML comment")
+            }
+            p.pos = end + 3
+        } else {
+            return
+        }
+    }
+}
+
+priv fn p_skip_prolog(mut p: Parser) fails { factory_doctor.DoctorError } {
+    let saw_doctype = false
+    loop {
+        p_skip_ws_and_comments(mut p)?
+        if p_starts_with(p, "<?") {
+            let .Some(end) = std.text.find_sub_in(p.src, p.pos + 2, p.src.len(), "?>") else {
+                fail plist_err("unterminated XML processing instruction")
+            }
+            p.pos = end + 2
+        } else if p_starts_with(p, "<!DOCTYPE") {
+            if saw_doctype {
+                fail plist_err("duplicate DOCTYPE declaration")
+            }
+            saw_doctype = true
+            let cur = p.pos + 9
+            let n = p.src.len()
+            let quote: u8 = 0
+            let closed = false
+            while cur < n {
+                let b = p.src.byte(cur)
+                if quote != 0 {
+                    if b == quote { quote = 0 }
+                } else if b == '"' || b == '\'' {
+                    quote = b
+                } else if b == '[' || b == '<' {
+                    fail plist_err("DOCTYPE internal subsets and declarations are disallowed")
+                } else if b == '>' {
+                    cur += 1
+                    closed = true
+                    break
+                }
+                cur += 1
+            }
+            if !closed {
+                fail plist_err("unterminated DOCTYPE declaration")
+            }
+            p.pos = cur
+        } else {
+            return
+        }
+    }
+}
+
+priv fn p_read_open_tag(mut p: Parser) -> (str, bool) fails { factory_doctor.DoctorError } {
+    p_skip_ws_and_comments(mut p)?
+    let n = p.src.len()
+    if p.pos >= n || p.src.byte(p.pos) != '<' {
+        fail plist_err("expected '<' at byte ${p.pos}")
+    }
+    p.pos += 1
+    if p.pos >= n {
+        fail plist_err("unterminated XML tag")
+    }
+    if p.src.byte(p.pos) == '/' {
+        fail plist_err("unexpected closing tag at byte ${p.pos - 1}")
+    }
+    if p.src.byte(p.pos) == '!' || p.src.byte(p.pos) == '?' {
+        fail plist_err("unexpected XML markup declaration at byte ${p.pos - 1}")
+    }
+    if !is_xml_name_start(p.src.byte(p.pos)) {
+        fail plist_err("invalid or empty XML tag name at byte ${p.pos}")
+    }
+    let name_start = p.pos
+    while p.pos < n && is_xml_name_char(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+    let name_view: view str = p.src[name_start..p.pos]
+    let name = name_view.to_owned()
+
+    let seen_attrs: Set<str> = Set.new()
+    loop {
+        let had_ws = false
+        while p.pos < n && is_xml_ws_byte(p.src.byte(p.pos)) {
+            had_ws = true
+            p.pos += 1
+        }
+        if p.pos >= n {
+            fail plist_err("unterminated <$name> open tag")
+        }
+        let b = p.src.byte(p.pos)
+        if b == '>' {
+            p.pos += 1
+            return (move name, false)
+        }
+        if b == '/' {
+            p.pos += 1
+            if p.pos >= n || p.src.byte(p.pos) != '>' {
+                fail plist_err("expected '>' after '/' in <$name/>")
+            }
+            p.pos += 1
+            return (move name, true)
+        }
+        if !had_ws || !is_xml_name_start(b) {
+            fail plist_err("malformed attribute in <$name> at byte ${p.pos}")
+        }
+        let a_start = p.pos
+        while p.pos < n && is_xml_name_char(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        let a_name: view str = p.src[a_start..p.pos]
+        if !seen_attrs.insert_str_view(a_name) {
+            fail plist_err("duplicate attribute '$a_name' in <$name>")
+        }
+        p_skip_ws(mut p)
+        if p.pos >= n || p.src.byte(p.pos) != '=' {
+            fail plist_err("expected '=' after attribute '$a_name' in <$name>")
+        }
+        p.pos += 1
+        p_skip_ws(mut p)
+        if p.pos >= n || (p.src.byte(p.pos) != '"' && p.src.byte(p.pos) != '\'') {
+            fail plist_err("expected quoted attribute value for '$a_name' in <$name>")
+        }
+        let q = p.src.byte(p.pos)
+        p.pos += 1
+        while p.pos < n && p.src.byte(p.pos) != q {
+            if p.src.byte(p.pos) == '<' {
+                fail plist_err("unescaped '<' inside attribute '$a_name'")
+            }
+            p.pos += 1
+        }
+        if p.pos >= n {
+            fail plist_err("unterminated attribute value for '$a_name'")
+        }
+        p.pos += 1
+    }
+}
+
+priv fn p_expect_close_tag(mut p: Parser, expected: str) fails { factory_doctor.DoctorError } {
+    if !p_starts_with(p, "</") {
+        fail plist_err("expected </$expected> at byte ${p.pos}")
+    }
+    p.pos += 2
+    let n = p.src.len()
+    if p.pos >= n || !is_xml_name_start(p.src.byte(p.pos)) {
+        fail plist_err("malformed closing tag at byte ${p.pos}")
+    }
+    let start = p.pos
+    while p.pos < n && is_xml_name_char(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+    let actual: view str = p.src[start..p.pos]
+    p_skip_ws(mut p)
+    if p.pos >= n || p.src.byte(p.pos) != '>' {
+        fail plist_err("expected '>' closing </$actual>")
+    }
+    if actual != expected {
+        fail plist_err("mismatched closing tag: expected </$expected>, got </$actual>")
+    }
+    p.pos += 1
+}
+
+priv fn p_read_text(mut p: Parser, tag: str) -> str fails { factory_doctor.DoctorError } {
+    let n = p.src.len()
+    let lt = std.text.find_byte_in(p.src, p.pos, n, '<')
+    if lt >= n {
+        fail plist_err("unterminated <$tag>")
+    }
+    let raw_view: view str = p.src[p.pos..lt]
+    let raw = raw_view.to_owned()
+    p.pos = lt
+    p_expect_close_tag(mut p, tag)?
+    unescape_xml(raw)?
+}
+
+priv fn decode_plist_base64(raw: str) -> Vec<u8> fails { factory_doctor.DoctorError } {
+    let clean = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_space(b) {
+            clean.push_byte(b)
+        }
+    }
+    try {
+        std.enc.base64_decode_vec(clean.view_of(), .Standard)?
+    } catch {
+        std.Malformed { .. } => fail plist_err("invalid base64 in <data>")
+    }
+}
+
+priv fn parse_plist_int(raw: str) -> i64 fails { factory_doctor.DoctorError } {
+    let t = std.text.trim(raw)
+    if t.is_empty() {
+        fail plist_err("empty <integer> value")
+    }
+    if t.starts_with("0x") || t.starts_with("0X") {
+        let .Some(u) = parse_hex_u64(t[2..t.len()]) else {
+            fail plist_err("invalid hexadecimal <integer> '$t'")
+        }
+        return u.to_i64()
+    }
+    try {
+        std.text.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } => fail plist_err("invalid <integer> '$t'")
+        std.Overflow { .. } => fail plist_err("<integer> overflow '$t'")
+    }
+}
+
+priv fn parse_plist_real(raw: str) -> f64 fails { factory_doctor.DoctorError } {
+    let t = std.text.trim(raw)
+    if t.is_empty() {
+        fail plist_err("empty <real> value")
+    }
+    let lower = port_manifest.to_ascii_lower(t)
+    if lower == "nan" || lower == "+nan" || lower == "-nan" {
+        return std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    }
+    if lower == "inf" || lower == "+inf" || lower == "infinity" || lower == "+infinity" {
+        return std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+    }
+    if lower == "-inf" || lower == "-infinity" {
+        return std.f64.from_bits(0xFFF0_0000_0000_0000u64)
+    }
+    try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => fail plist_err("invalid <real> '$t'")
+    }
+}
+
+priv fn p_parse_value(mut p: Parser, depth: u64) -> PlistValue fails { factory_doctor.DoctorError } {
+    if depth >= MAX_DEPTH {
+        fail plist_err("plist nesting depth exceeded $MAX_DEPTH")
+    }
+    let (tag, self_close) = p_read_open_tag(mut p)?
+    match tag {
+        "true" => {
+            if !self_close { fail plist_err("<true> must be self-closing") }
+            .Boolean(true)
+        }
+        "false" => {
+            if !self_close { fail plist_err("<false> must be self-closing") }
+            .Boolean(false)
+        }
+        "string" => {
+            if self_close { .String("") } else { .String(p_read_text(mut p, "string")?) }
+        }
+        "data" => {
+            if self_close {
+                .Data([])
+            } else {
+                let text = p_read_text(mut p, "data")?
+                .Data(decode_plist_base64(text)?)
+            }
+        }
+        "date" => {
+            if self_close { fail plist_err("empty <date/>") }
+            .Date(parse_iso_date(p_read_text(mut p, "date")?)?)
+        }
+        "integer" => {
+            if self_close { fail plist_err("empty <integer/>") }
+            .Integer(parse_plist_int(p_read_text(mut p, "integer")?)?)
+        }
+        "real" => {
+            if self_close { fail plist_err("empty <real/>") }
+            .Real(parse_plist_real(p_read_text(mut p, "real")?)?)
+        }
+        "array" => {
+            if self_close { return .Array([]) }
+            let items: Vec<PlistValue> = []
+            loop {
+                p_skip_ws_and_comments(mut p)?
+                if p_starts_with(p, "</") {
+                    p_expect_close_tag(mut p, "array")?
+                    return .Array(move items)
+                }
+                items.push(p_parse_value(mut p, depth + 1)?)
+            }
+        }
+        "dict" => {
+            if self_close { return .Dictionary(PlistDict.new()) }
+            let dict = PlistDict.new()
+            loop {
+                p_skip_ws_and_comments(mut p)?
+                if p_starts_with(p, "</") {
+                    p_expect_close_tag(mut p, "dict")?
+                    return .Dictionary(move dict)
+                }
+                let (kt, kself) = p_read_open_tag(mut p)?
+                if kt != "key" {
+                    fail plist_err("expected <key> inside <dict>, got <$kt>")
+                }
+                let key = if kself { "" } else { p_read_text(mut p, "key")? }
+                p_skip_ws_and_comments(mut p)?
+                if p_starts_with(p, "</") {
+                    fail plist_err("missing value for <key>$key</key> inside <dict>")
+                }
+                let val = p_parse_value(mut p, depth + 1)?
+                dict.insert(move key, move val)
+            }
+        }
+        other => fail plist_err("unsupported plist tag <$other>")
+    }
+}
+
+/// Parse an XML plist from raw UTF-8 bytes (stripping an optional UTF-8 BOM).
+/// Returns `DoctorError.UnsupportedFormat` for binary `bplist` inputs.
+pub fn parse_bytes(bytes: [u8]) -> PlistValue fails { factory_doctor.DoctorError } {
+    if bytes.len() >= 6 && factory_doctor.bytes_eq(bytes[0..6], b"bplist") {
+        fail factory_doctor.DoctorError.UnsupportedFormat {
+            message: "binary plist (bplist) is not supported without plutil conversion"
+        }
+    }
+    let slice = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        bytes[3..bytes.len()]
+    } else {
+        bytes
+    }
+    let text = try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail plist_err("plist XML is not valid UTF-8")
+    }
+    parse_xml(text)?
+}
+
+/// Parse an XML plist from a UTF-8 string.
+pub fn parse_xml(src: str) -> PlistValue fails { factory_doctor.DoctorError } {
+    let p = Parser { src: src.clone(), pos: 0 }
+    p_skip_prolog(mut p)?
+    let (root_tag, self_close) = p_read_open_tag(mut p)?
+    if root_tag != "plist" {
+        fail plist_err("expected <plist>, got <$root_tag>")
+    }
+    if self_close {
+        fail plist_err("empty <plist/> element")
+    }
+    p_skip_ws_and_comments(mut p)?
+    let val = p_parse_value(mut p, 0)?
+    p_skip_ws_and_comments(mut p)?
+    p_expect_close_tag(mut p, "plist")?
+    p_skip_ws_and_comments(mut p)?
+    if p.pos < p.src.len() {
+        fail plist_err("unexpected trailing content after </plist> at byte ${p.pos}")
+    }
+    val
+}
+
+/// Read and parse an XML plist file via `std.sys.Fs`.
+pub fn parse_file(path: str) -> PlistValue needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let bytes = factory_doctor.read_bytes_file(path)?
+    parse_bytes(bytes)?
+}

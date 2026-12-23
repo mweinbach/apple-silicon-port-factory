@@ -1,0 +1,103 @@
+namespace factory_doctor.ustar
+
+test "ustar writer and reader round trip short prefix split and pax long paths" {
+    let w = TarWriter.new()
+    w.append_dir("Runtime", 0o755)?
+    w.append_file("Runtime/hello.txt", 0o644, b"world")?
+
+    // Path > 100 bytes that splits cleanly across ustar prefix + name.
+    let dir_part = "Runtime/sub_directory_segment_with_many_characters_0123456789/another_segment_0123456789"
+    let split_path = "$dir_part/leaf_file_name_0123456789.bin"
+    assert split_path.len() > 100
+    w.append_file(split_path, 0o755, b"split-payload")?
+
+    // Single filename > 100 bytes forces automatic PAX 'x' extended header.
+    let long_seg = std.text.Builder.new()
+    long_seg.push_str("Runtime/")
+    for _ in 0..120 { long_seg.push_byte('a') }
+    long_seg.push_str(".txt")
+    let pax_path = long_seg.finish()
+    w.append_file(pax_path, 0o644, b"pax-payload")?
+
+    let archive = w.finish()
+    assert (archive.len() % BLOCK_SIZE) == 0
+
+    let entries = read_archive(archive)?
+    assert entries.len() == 4
+    assert entries[0].path == "Runtime" && entries[0].kind == .Directory
+    assert entries[1].path == "Runtime/hello.txt" && factory_doctor.bytes_eq(entries[1].data, b"world")
+    assert entries[2].path == split_path && factory_doctor.bytes_eq(entries[2].data, b"split-payload")
+    assert entries[3].path == pax_path && factory_doctor.bytes_eq(entries[3].data, b"pax-payload")
+
+    provide { std.sys.MemFs } {
+        let written = extract_runtime(archive, "/stage")?
+        assert written.len() == 3
+        assert std.sys.Fs.read_text("/stage/Runtime/hello.txt")? == "world"
+        assert std.sys.Fs.read_text("/stage/$pax_path")? == "pax-payload"
+    }
+}
+
+test "ustar rejects bad checksums traversal links duplicates and invalid numbers" {
+    // Corrupted checksum rejected.
+    let w = TarWriter.new()
+    w.append_file("Runtime/ok.txt", 0o644, b"x")?
+    let corrupt = w.finish()
+    corrupt[0] ^= 0x01
+    assert (try read_archive(corrupt)) is .Err(.ChecksumMismatch { .. })
+
+    // Path traversal, leading slash, backslash, and drive letter rejected.
+    let bad_paths: [str; 6] = [
+        "../escape.txt",
+        "Runtime/../../escape.txt",
+        "/etc/passwd",
+        "Runtime\\win.txt",
+        "C:drive.txt",
+        "Runtime/./dot.txt",
+    ]
+    for bp in bad_paths {
+        let bw = TarWriter.new()
+        bw.append_file(bp, 0o644, b"no")?
+        let raw = bw.finish()
+        assert (try read_archive(raw)) is .Err(.PathTraversal { .. })
+    }
+
+    // Outside Runtime/ prefix rejected by extract_runtime.
+    let ow = TarWriter.new()
+    ow.append_file("Other/file.txt", 0o644, b"no")?
+    let outside = ow.finish()
+    provide { std.sys.MemFs } {
+        assert (try extract_runtime(outside, "/stage")) is .Err(.PathTraversal { .. })
+    }
+
+    // Symlink rejected on extract_runtime.
+    let sw = TarWriter.new()
+    sw.append("Runtime/link", '2', 0o777, "target", b"")?
+    let sym_tar = sw.finish()
+    provide { std.sys.MemFs } {
+        assert (try extract_runtime(sym_tar, "/stage")) is .Err(.PathTraversal { .. })
+    }
+
+    // Duplicate file rejected on extract.
+    let dw = TarWriter.new()
+    dw.append_file("Runtime/dup.txt", 0o644, b"1")?
+    dw.append_file("Runtime/dup.txt", 0o644, b"2")?
+    let dup_tar = dw.finish()
+    provide { std.sys.MemFs } {
+        assert (try extract_runtime(dup_tar, "/stage")) is .Err(.InvalidArchive { .. })
+    }
+
+    // Octal & base-256 validation (including base-256 overflow & '+' rejection).
+    assert parse_number(b"0000644\0", false)? == 0o644
+    assert parse_number(b" 0123 \0 ", false)? == 0o123
+    assert parse_number(b"\0\0\0\0", true)? == 0
+    assert (try parse_number(b"\0\0\0\0", false)) is .Err(.InvalidArchive { .. })
+    assert (try parse_number(b"+000123\0", false)) is .Err(.InvalidArchive { .. })
+    assert (try parse_number(b"-000123\0", false)) is .Err(.InvalidArchive { .. })
+    assert (try parse_number(b"0000800\0", false)) is .Err(.InvalidArchive { .. })
+    // Negative base-256 (0xC0).
+    assert (try parse_number([0xC0, 0x00, 0x00, 0x01], false)) is .Err(.InvalidArchive { .. })
+    // Overflowing base-256 (> u64.MAX, e.g. 12 bytes with high non-zero byte).
+    assert (try parse_number([0x80, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], false)) is .Err(.InvalidArchive { .. })
+    // Valid base-256 exact u64.MAX.
+    assert parse_number([0x80, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], false)? == std.u64.MAX
+}

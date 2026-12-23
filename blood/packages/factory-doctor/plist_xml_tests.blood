@@ -1,0 +1,90 @@
+namespace factory_doctor.plist_xml
+
+test "plist xml round trips all value types and escaping" {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <!-- comment -->\n  <key>App</key><string>A &amp; B &lt;1&gt; &quot;q&quot; &apos;s&apos; &#65; &#x42;</string>\n  <key>Empty</key><string/>\n  <key>Flag</key><true/>\n  <key>Off</key><false/>\n  <key>Num</key><integer>-42</integer>\n  <key>Hex</key><integer>0x10</integer>\n  <key>Pi</key><real>3.25</real>\n  <key>Data</key><data>\n    aGVsbG8=\n  </data>\n  <key>When</key><date>2026-01-06T01:20:42Z</date>\n  <key>PreEpoch</key><date>1969-12-31T23:59:59Z</date>\n  <key>List</key><array><string>x</string><dict/><array/></array>\n</dict>\n</plist>\n"
+    let v = parse_xml(xml)?
+    let .Some(d) = v.as_dict() else { assert false; return }
+    assert d.get("App") is .Some(x) && x.as_str() == .Some("A & B <1> \"q\" 's' A B")
+    assert d.get("Empty") is .Some(x) && x.as_str() == .Some("")
+    assert d.get("Flag") is .Some(x) && x.as_bool() == .Some(true)
+    assert d.get("Off") is .Some(x) && x.as_bool() == .Some(false)
+    assert d.get("Num") is .Some(x) && x.as_int() == .Some(-42)
+    assert d.get("Hex") is .Some(x) && x.as_int() == .Some(16)
+    assert d.get("Pi") is .Some(x) && x.as_real() == .Some(3.25)
+    assert d.get("Data") is .Some(x) && x.as_data() is .Some(b) && factory_doctor.bytes_eq(b, b"hello")
+    assert d.get("When") is .Some(x) && x.as_date() == .Some(PlistDate { unix_secs: 1_767_662_442, nanos: 0 })
+    assert d.get("PreEpoch") is .Some(x) && x.as_date() == .Some(PlistDate { unix_secs: -1, nanos: 0 })
+    assert d.get("List") is .Some(x) && x.as_array() is .Some(arr) && arr.len() == 3
+
+    let emitted = v.to_xml_string()?
+    assert emitted.contains("1969-12-31T23:59:59Z")
+    assert emitted.contains("A &amp; B &lt;1&gt; &quot;q&quot; &apos;s&apos; A B")
+    let re = parse_xml(emitted)?
+    assert re.equals(v)
+
+    // UTF-8 BOM stripped cleanly; bplist rejected honestly as UnsupportedFormat.
+    let bom_buf = std.bytes.Bytes.new()
+    bom_buf.push_bytes([0xEF, 0xBB, 0xBF])
+    bom_buf.push_str("<plist version=\"1.0\"><true/></plist>")
+    assert parse_bytes(bom_buf.view_of())?.as_bool() == .Some(true)
+    assert (try parse_bytes(b"bplist00")) is .Err(.UnsupportedFormat { .. })
+}
+
+test "plist xml rejects malformed tags nesting entities and invalid dates" {
+    let bad_inputs: [str; 18] = [
+        "<plist><string>hi</key></plist>",
+        "<plist><dict><key>only</key></dict></plist>",
+        "<plist><dict><string>no key</string></dict></plist>",
+        "<plist><true>1</true></plist>",
+        "<plist><false></false></plist>",
+        "<plist><integer/></plist>",
+        "<plist><real/></plist>",
+        "<plist><date/></plist>",
+        "<plist>< string>x</string></plist>",
+        "<plist><string>x</ string></plist>",
+        "<plist><true/></plist><trailing/>",
+        "<plist><!-- bad -- comment --><true/></plist>",
+        "<plist><string>a &unknown; b</string></plist>",
+        "<plist><string>a &amp b</string></plist>",
+        "<plist><string>&#0;</string></plist>",
+        "<plist><string>]]&gt;ok ]]></string></plist>",
+        "<!DOCTYPE plist [<!ENTITY x \"y\">]><plist><true/></plist>",
+        "<plist><data>not!valid!base64</data></plist>",
+    ]
+    for input in bad_inputs {
+        assert (try parse_xml(input)) is .Err(.InvalidPlist { .. })
+    }
+
+    // Calendar & timezone validation.
+    assert (try parse_iso_date("2024-02-29T12:00:00Z")) is .Ok(_)
+    assert (try parse_iso_date("2025-02-29T12:00:00Z")) is .Err(.InvalidPlist { .. })
+    assert (try parse_iso_date("2026-04-31T00:00:00Z")) is .Err(.InvalidPlist { .. })
+    assert (try parse_iso_date("2026-01-01T00:00:00+25:00")) is .Err(.InvalidPlist { .. })
+    assert (try parse_iso_date("2026-01-01T00:00:00+00:60")) is .Err(.InvalidPlist { .. })
+
+    // Emitter preserves CR via &#xD; and round-trips special reals (nan/+infinity/-infinity) and TZ offsets.
+    let cr_val = PlistValue.String("line1\r\nline2")
+    let cr_xml = cr_val.to_xml_string()?
+    assert cr_xml.contains("&#xD;")
+    assert parse_xml(cr_xml)?.equals(cr_val)
+    let inf_val = parse_xml("<plist><real>+infinity</real></plist>")?
+    assert inf_val.as_real() is .Some(x) && std.f64.is_infinite(x) && x > 0.0
+    assert inf_val.to_xml_string()?.contains("+infinity")
+    let nan_val = parse_xml("<plist><real>nan</real></plist>")?
+    assert nan_val.as_real() is .Some(x) && std.f64.is_nan(x)
+    assert nan_val.to_xml_string()?.contains("nan")
+    assert parse_iso_date("2026-01-06T03:20:42+02:00")? == PlistDate { unix_secs: 1_767_662_442, nanos: 0 }
+
+    // Emitter rejects illegal XML 1.0 control characters.
+    let bad_val = PlistValue.String("bad\x01ctrl")
+    assert (try bad_val.to_xml_string()) is .Err(.InvalidPlist { .. })
+
+    // Excessive nesting rejected.
+    let deep = std.text.Builder.new()
+    deep.push_str("<plist>")
+    for _ in 0..70 { deep.push_str("<array>") }
+    deep.push_str("<true/>")
+    for _ in 0..70 { deep.push_str("</array>") }
+    deep.push_str("</plist>")
+    assert (try parse_xml(deep.finish())) is .Err(.InvalidPlist { .. })
+}

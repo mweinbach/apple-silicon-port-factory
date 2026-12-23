@@ -1,0 +1,189 @@
+namespace factory_doctor.doctor
+
+priv fn write_txt(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(p) && !p.is_empty() && p != "/" {
+        let dir = p.to_owned()
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.write_text(path, body)?
+}
+
+priv fn seed_minimal_ws(ws: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = std.path.join(ws, "crates/win32-rt/src")
+    write_txt("$src/kernel32/file.rs", "pub unsafe extern \"win64\" fn CreateFileW() -> usize { 1 }\n")?
+    write_txt("$src/ntdll.rs", "pub unsafe extern \"win64\" fn NtClose() -> i32 { 0 }\n")?
+    write_txt("$src/advapi32.rs", "pub unsafe extern \"win64\" fn CreateServiceW() -> usize { 1 }\n")?
+    write_txt("$src/d3d12/mod.rs", "pub static EXPORTS: &[crate::Export] = exports![D3D12CreateDevice];\npub unsafe extern \"win64\" fn D3D12CreateDevice() -> i32 { 0 }\n")?
+    write_txt("$src/d3d11/mod.rs", "pub static EXPORTS: &[crate::Export] = exports![D3D11CreateDevice];\npub unsafe extern \"win64\" fn D3D11CreateDevice() -> i32 { 0 }\n")?
+    write_txt("$src/slstub.rs", "pub static EXPORTS: &[crate::Export] = exports![slInit];\npub unsafe extern \"win64\" fn slInit() -> i32 { 0 }\n")?
+    write_txt("$src/misc/demo.rs", "pub static EXTRA_EXPORTS: &[crate::Export] = &[];\npub static ORDINALS: &[(u16, &str)] = &[];\npub extern \"win64\" fn demo_fn() -> usize { 1 }\n")?
+    // Seed placeholder source files referenced by ops_catalog() so check_source_links passes.
+    for rec in factory_catalogs.ops_db.ops_catalog() {
+        let p = std.path.join(ws, rec.source_file)
+        if !port_manifest.is_regular_file(p) {
+            write_txt(p, "// placeholder\n")?
+        }
+    }
+    let db = std.path.join(ws, "db")
+    write_txt("$db/compatibility.tsv", "${factory_catalogs.compatibility.COMPATIBILITY_TSV_HEADER}\n")?
+    write_txt("$db/a64_emitter_matches.tsv", "word\n0x1\n0x2\n")?
+    write_txt("$db/a64_encodings.tsv", "enc\nADD\nSUB\nMOV\n")?
+    write_txt(std.path.join(ws, "docs/STATUS.md"), "before\n$COUNTS_START\nstale\n$COUNTS_END\nafter\n")?
+}
+
+test "catalog source errors checks files traversal rust paths and cfg test" {
+    provide { std.sys.MemFs } {
+        let ws = "/ws"
+        let src = "crates/win32-rt/src/example/mod.rs"
+        write_txt(
+            "$ws/$src",
+            "fn Working() { Removed(); } // Removed\nexports![Removed];\nstatic EXTRA_EXPORTS: &[Export] = &[Export { name: \"?decorated\", ptr: Working }];\n#[cfg(test)]\npub fn TestOnly() {}\n",
+        )?
+        write_txt("$ws/crates/win32-rt/src/example/child.rs", "pub fn Public() {}\nfn Private() {}\n")?
+
+        let errs = catalog_source_errors(
+            ws,
+            [src, "crates/deleted.rs", "../outside.rs", "/etc/passwd"],
+            [
+                "win32_rt::example::Working",
+                "win32_rt::example::EXTRA_EXPORTS[?decorated]",
+                "win32_rt::example::EXTRA_EXPORTS[missing]",
+                "win32_rt::example::Removed",
+                "win32_rt::example::TestOnly",
+                "win32_rt::old_module::Working",
+                "win32_rt::../bad::Working",
+            ],
+        )
+        assert errs.len() == 8
+    }
+}
+
+test "status counts helper preserves prose and rejects missing or ambiguous markers" {
+    let original = "before\n$COUNTS_START\nstale\n$COUNTS_END\nafter\n"
+    let counts = "\ncurrent\n"
+    let drifted = check_status_counts_text(original, counts)
+    assert drifted is .Drifted { updated } && updated == "before\n$COUNTS_START\ncurrent\n$COUNTS_END\nafter\n"
+    assert check_status_counts_text("before\n$COUNTS_START\ncurrent\n$COUNTS_END\nafter\n", counts) == .InSync
+    assert check_status_counts_text("before\n$COUNTS_START\nstale\nafter\n", counts) == .MissingMarkers
+    assert check_status_counts_text("$original$original", counts) == .AmbiguousMarkers
+}
+
+test "compute tsv diff counts added removed and ordering changes" {
+    let d1 = compute_tsv_diff("a\nb\n", "a\nc\nd\n")
+    assert d1 is .Drifted { added_lines: 2, removed_lines: 1, first_diff_line: 2, .. }
+
+    let d2 = compute_tsv_diff("a\nb\n", "b\na\n")
+    assert d2 is .Drifted { added_lines: 0, removed_lines: 0, first_diff_line: 1, sample_diffs, .. }
+        && sample_diffs.len() == 1
+        && sample_diffs[0].contains("line 1 differs")
+}
+
+test "doctor detects synthetic drift applies fixes and blocks new stubs in MemFs" {
+    provide { std.sys.MemFs } {
+        let ws = "/ws"
+        seed_minimal_ws(ws)?
+
+        // 1. Missing generated files and drifted STATUS.md detected without modifying disk.
+        let r_missing = check_workspace_catalogs(ws)?
+        assert r_missing.has_drift()
+        assert !r_missing.has_blocking_errors()
+        assert r_missing.find_check("ops_x86_to_arm64.tsv") is .Some(c) && c.status is .Missing { .. }
+        assert r_missing.find_check("win32_apis.tsv") is .Some(c) && c.status is .Missing { .. }
+        assert r_missing.find_check("game_profiles.tsv") is .Some(c) && c.status is .Missing { .. }
+        assert r_missing.find_check("stub_inventory.tsv") is .Some(c) && c.status is .Missing { .. }
+        assert r_missing.find_check("docs/stub-backlog.md") is .Some(c) && c.status is .Missing { .. }
+        assert r_missing.find_check("docs/STATUS.md") is .Some(c) && c.status is .Drifted { .. }
+        assert r_missing.find_check("shader_formats.tsv") is .Some(c) && c.status is .Skipped { .. }
+        assert r_missing.find_check("isa_coverage.tsv") is .Some(c) && c.status is .Skipped { .. }
+        assert !std.sys.Fs.exists("$ws/db/ops_x86_to_arm64.tsv")?
+
+        // 2. apply_fixes writes all 6 fixable files; re-check passes with 0 drift.
+        let written = apply_fixes(r_missing)?
+        assert written.len() == 6
+        let r_clean = check_workspace_catalogs(ws)?
+        assert !r_clean.has_drift()
+        r_clean.ensure_clean()?
+        assert r_clean.passed_count() == 9
+        assert r_clean.skipped_count() == 2
+        assert r_clean.failed_count() == 0
+
+        // 3. Synthetic drift in ops_x86_to_arm64.tsv is detected read-only and repaired.
+        let ops_path = "$ws/db/ops_x86_to_arm64.tsv"
+        let orig_ops = std.sys.Fs.read_text(ops_path)?
+        let mutated_ops = "${orig_ops}STALE_DRIFT_SENTINEL\tdummy\n"
+        write_txt(ops_path, mutated_ops)?
+        let r_drift = check_workspace_catalogs(ws)?
+        assert r_drift.drifted_names() == ["ops_x86_to_arm64.tsv"]
+        assert std.sys.Fs.read_text(ops_path)? == mutated_ops
+        assert r_drift.format_summary().contains("STALE_DRIFT_SENTINEL")
+        let fixed = apply_fixes(r_drift)?
+        assert fixed == [ops_path.clone()]
+        assert std.sys.Fs.read_text(ops_path)? == orig_ops
+
+        // 4. Malformed shader_formats.tsv, isa_coverage.tsv, and compatibility.tsv fail cleanly.
+        write_txt("$ws/db/shader_formats.tsv", "wrong header\n")?
+        let r_bad_sf = check_workspace_catalogs(ws)?
+        assert r_bad_sf.find_check("shader_formats.tsv") is .Some(c) && c.status is .Failed
+        assert (try apply_fixes(r_bad_sf)) is .Err(.FixBlocked { .. })
+        std.sys.Fs.remove("$ws/db/shader_formats.tsv")?
+
+        write_txt("$ws/db/isa_coverage.tsv", "code\tvariant\tmnemonic\tencoding\tcpuid_features\tcatalog_family\tlowering\tadvertised\texclusion_reason\nonly_two\tcols\n")?
+        let r_bad_isa = check_workspace_catalogs(ws)?
+        assert r_bad_isa.find_check("isa_coverage.tsv") is .Some(c) && c.status is .Failed
+        std.sys.Fs.remove("$ws/db/isa_coverage.tsv")?
+
+        // 4b. Drift in docs/STATUS.md and docs/stub-backlog.md is detected and repaired.
+        let status_path = "$ws/docs/STATUS.md"
+        let orig_status = std.sys.Fs.read_text(status_path)?
+        write_txt(status_path, "before\n$COUNTS_START\nwrong\n$COUNTS_END\nafter\n")?
+        let backlog_path = "$ws/docs/stub-backlog.md"
+        let orig_backlog = std.sys.Fs.read_text(backlog_path)?
+        write_txt(backlog_path, "# stale backlog\n")?
+        let r_docs = check_workspace_catalogs(ws)?
+        assert r_docs.drifted_names().len() == 2
+        let fixed_docs = apply_fixes(r_docs)?
+        assert fixed_docs.len() == 2
+        assert std.sys.Fs.read_text(status_path)? == orig_status
+        assert std.sys.Fs.read_text(backlog_path)? == orig_backlog
+
+        // 5. Introducing a new stub!() blocks apply_fixes and leaves stub_inventory.tsv untouched.
+        let stub_path = "$ws/db/stub_inventory.tsv"
+        let baseline_stub = std.sys.Fs.read_text(stub_path)?
+        write_txt("$ws/crates/synth-probe/src/lib.rs", "pub fn new_bad_stub() {\n    stub!(\"forbidden\");\n}\n")?
+        let r_stub = check_workspace_catalogs(ws)?
+        assert r_stub.find_check("stub_policy") is .Some(c) && c.status is .Failed && c.blocking
+        assert (try apply_fixes(r_stub)) is .Err(.FixBlocked { .. })
+        assert std.sys.Fs.read_text(stub_path)? == baseline_stub
+    }
+}
+
+test "doctor verifies live repository catalogs with zero drift" {
+    provide { std.sys.SystemFs } {
+        let report = check_workspace_catalogs("..")?
+        let summary = report.format_summary()
+        std.r#test.assert_msg(!report.has_drift(), "live repo doctor reported drift:\n$summary")
+        report.ensure_clean()?
+
+        let expected_ok: [str; 9] = [
+            "source_links",
+            "compatibility.tsv",
+            "ops_x86_to_arm64.tsv",
+            "win32_apis.tsv",
+            "game_profiles.tsv",
+            "stub_policy",
+            "stub_inventory.tsv",
+            "docs/STATUS.md",
+            "docs/stub-backlog.md",
+        ]
+        for name in expected_ok {
+            let is_ok = report.find_check(name) is .Some(c) && c.status is .Ok
+            std.r#test.assert_msg(is_ok, "expected live check '$name' to be Ok:\n$summary")
+        }
+
+        assert report.find_check("shader_formats.tsv") is .Some(sf) && sf.status is .Skipped { reason } && reason.contains("15 formats")
+        assert report.find_check("isa_coverage.tsv") is .Some(ic) && ic.status is .Skipped { reason } && reason.contains("7999 forms")
+        assert report.passed_count() == 9
+        assert report.skipped_count() == 2
+        assert report.failed_count() == 0
+    }
+}

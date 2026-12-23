@@ -1,0 +1,125 @@
+namespace factory_doctor.dotnet
+
+priv fn build_synthetic_dotnet_pe(with_r2r: bool) -> Vec<u8> fails { port_bytes.BytesError } {
+    let buf = std.bytes.Bytes.zeroed(0x1000)
+    let img = buf.slice_mut(0, 0x1000)
+    port_bytes.write_bytes(mut img, 0, b"MZ")?
+    let pe: u64 = 0x80
+    port_bytes.write_u32_le(mut img, 0x3C, pe.to_u32())?
+    port_bytes.write_bytes(mut img, pe, b"PE\0\0")?
+    port_bytes.write_u16_le(mut img, pe + 4, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, pe + 6, 1)?
+    port_bytes.write_u16_le(mut img, pe + 20, 0xF0)?
+    port_bytes.write_u16_le(mut img, pe + 22, 0x2022)?
+
+    let opt = pe + 24
+    port_bytes.write_u16_le(mut img, opt, 0x20B)?
+    port_bytes.write_u32_le(mut img, opt + 16, 0x200)?
+    port_bytes.write_u64_le(mut img, opt + 24, 0x1_4000_0000)?
+    port_bytes.write_u32_le(mut img, opt + 32, 0x200)?
+    port_bytes.write_u32_le(mut img, opt + 36, 0x200)?
+    port_bytes.write_u32_le(mut img, opt + 56, 0x1000)?
+    port_bytes.write_u32_le(mut img, opt + 60, 0x200)?
+    port_bytes.write_u16_le(mut img, opt + 68, 3)?
+    port_bytes.write_u32_le(mut img, opt + 108, 16)?
+
+    let clr_dd = opt + 112 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR * 8
+    port_bytes.write_u32_le(mut img, clr_dd, 0x200)?
+    port_bytes.write_u32_le(mut img, clr_dd + 4, 72)?
+
+    let sec = opt + 240
+    port_bytes.write_bytes(mut img, sec, b".text")?
+    port_bytes.write_u32_le(mut img, sec + 8, 0x600)?
+    port_bytes.write_u32_le(mut img, sec + 12, 0x200)?
+    port_bytes.write_u32_le(mut img, sec + 16, 0x600)?
+    port_bytes.write_u32_le(mut img, sec + 20, 0x200)?
+    port_bytes.write_u32_le(mut img, sec + 36, 0x6000_0020)?
+
+    let cor: u64 = 0x200
+    port_bytes.write_u32_le(mut img, cor, 72)?
+    port_bytes.write_u16_le(mut img, cor + 4, 2)?
+    port_bytes.write_u16_le(mut img, cor + 6, 5)?
+    port_bytes.write_u32_le(mut img, cor + 8, 0x280)?
+    port_bytes.write_u32_le(mut img, cor + 12, 0x80)?
+    let flags = if with_r2r {
+        pe_image.consts.COMIMAGE_FLAGS_ILONLY | pe_image.consts.COMIMAGE_FLAGS_IL_LIBRARY
+    } else {
+        pe_image.consts.COMIMAGE_FLAGS_ILONLY
+    }
+    port_bytes.write_u32_le(mut img, cor + 16, flags)?
+    port_bytes.write_u32_le(mut img, cor + 20, 0x0600_0001)?
+    if with_r2r {
+        port_bytes.write_u32_le(mut img, cor + 64, 0x400)?
+        port_bytes.write_u32_le(mut img, cor + 68, 0x100)?
+    }
+
+    let md: u64 = 0x280
+    port_bytes.write_u32_le(mut img, md, pe_image.consts.CLR_METADATA_SIGNATURE_BSJB)?
+    port_bytes.write_u16_le(mut img, md + 4, 1)?
+    port_bytes.write_u16_le(mut img, md + 6, 1)?
+    port_bytes.write_u32_le(mut img, md + 12, 12)?
+    port_bytes.write_bytes(mut img, md + 16, b"v4.0.30319\0\0")?
+    port_bytes.write_u16_le(mut img, md + 30, 1)?
+    port_bytes.write_u32_le(mut img, md + 32, 0x40)?
+    port_bytes.write_u32_le(mut img, md + 36, 0x20)?
+    port_bytes.write_bytes(mut img, md + 40, b"#~\0\0")?
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "dotnet inspects and strips ready to run assembly" {
+    let pe_bytes = build_synthetic_dotnet_pe(true)?
+    let rep = inspect_pe_dotnet_bytes("TestApp.dll", pe_bytes)?
+    assert rep.kind == .ModernCoreClrManaged
+    assert rep.clr_mode == .Some(.ReadyToRunHybrid)
+    assert rep.is_ready_to_run
+    assert rep.metadata_version == .Some("v4.0.30319")
+    assert rep.metadata_streams == ["#\x7E"]
+
+    assert strip_ready_to_run_bytes(mut pe_bytes)?
+    let after = inspect_pe_dotnet_bytes("TestApp.dll", pe_bytes)?
+    assert after.clr_mode == .Some(.PureIlAnyCpu)
+    assert !after.is_ready_to_run
+    assert !strip_ready_to_run_bytes(mut pe_bytes)?
+
+    // Native PE32 (0x10b) reports is_pe32_plus == false accurately.
+    let buf = std.bytes.Bytes.zeroed(0x400)
+    let img = buf.slice_mut(0, 0x400)
+    port_bytes.write_bytes(mut img, 0, b"MZ")?
+    port_bytes.write_u32_le(mut img, 0x3C, 0x80)?
+    port_bytes.write_bytes(mut img, 0x80, b"PE\0\0")?
+    port_bytes.write_u16_le(mut img, 0x84, pe_image.consts.IMAGE_FILE_MACHINE_I386)?
+    port_bytes.write_u16_le(mut img, 0x94, 0xE0)?
+    port_bytes.write_u16_le(mut img, 0x98, pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC)?
+    port_bytes.write_u32_le(mut img, 0x98 + 92, 16)?
+    let pe32 = inspect_pe_dotnet_bytes("legacy.dll", buf.view_of())?
+    assert !pe32.is_pe32_plus
+    assert pe32.machine == pe_image.consts.IMAGE_FILE_MACHINE_I386
+    assert pe32.kind == .NativeNonDotNet
+
+    // IL2CPP export detection & numeric version comparison.
+    let il2 = factory_doctor.test_make_pe(b"\xC3", [], [("il2cpp_init", 0x1000, "")], factory_doctor.TestPeFlags { is_dll: true })?
+    let il2_rep = inspect_pe_dotnet_bytes("GameAssembly.dll", il2)?
+    assert il2_rep.kind == .UnityIl2CppNative && il2_rep.il2cpp_exports == 1
+
+    assert cmp_version_strings("10.0.0", "8.0.12") == .Greater
+    assert cmp_version_strings("8.0.2", "8.0.10") == .Less
+}
+
+test "dotnet audits directory and reports corrupt pe in skipped" {
+    provide { std.sys.MemFs } {
+        let r2r = build_synthetic_dotnet_pe(true)?
+        std.sys.Fs.make_dir_all("/app/bin")?
+        std.sys.Fs.write("/app/bin/Mod.dll", r2r)?
+        std.sys.write_text("/app/bin/Mod.runtimeconfig.json", "{}")?
+        std.sys.Fs.write("/app/bin/broken.dll", factory_doctor.slice_to_vec(b"not a pe"))?
+        std.sys.Fs.write("/app/global-metadata.dat", factory_doctor.slice_to_vec(b"meta"))?
+
+        let summary = audit_dotnet_paths(["/app"], .None)?
+        assert summary.binaries.len() == 1
+        assert summary.r2r_count == 1
+        assert summary.binaries[0].runtime_config_json == .Some("/app/bin/Mod.runtimeconfig.json")
+        assert summary.skipped.len() == 1 && summary.skipped[0].0 == "/app/bin/broken.dll"
+        assert summary.runtime_configs == ["/app/bin/Mod.runtimeconfig.json"]
+        assert summary.global_metadata_dat == ["/app/global-metadata.dat"]
+    }
+}

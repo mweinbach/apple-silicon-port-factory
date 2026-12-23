@@ -1,0 +1,520 @@
+/// `.NET` / CLR / Unity Mono / `IL2CPP` Dependency & Runtime Analyzer.
+///
+/// Reuses `pe_image.inspect_clr_bytes`, `pe_image.strip_ready_to_run_header`,
+/// `pe_image.probe_pe_arch_bytes`, and `pe_image.Pe`.
+namespace factory_doctor.dotnet
+
+/// High-level `.NET` / C# runtime architecture detected for a PE binary.
+@derive(Copy, Eq, Show)
+pub enum DotNetRuntimeKind {
+    /// Native C/C++/Rust PE binary with no CLR header or `.NET` host imports.
+    NativeNonDotNet
+    /// Classic `.NET Framework` (`v2.0.50727` / `v4.0.30319`) managed assembly (`mscoree.dll`).
+    NetFrameworkManaged
+    /// Modern `.NET Core` / `.NET 5+` managed assembly (`System.Runtime` / `BSJB`).
+    ModernCoreClrManaged
+    /// Modern `.NET` native apphost / launcher (`hostfxr.dll` / `coreclr.dll` importer).
+    DotNetAppHostLauncher
+    /// Unity Mono embedding runtime (`mono-2.0-bdwgc.dll` / `mono.dll`).
+    UnityMonoRuntime
+    /// Unity `IL2CPP` AOT-compiled C# binary (`GameAssembly.dll` / `il2cpp_*` exports).
+    UnityIl2CppNative
+}
+
+pub fn DotNetRuntimeKind.as_str(k: DotNetRuntimeKind) -> str {
+    match k {
+        .NativeNonDotNet => "Native (Non-.NET)"
+        .NetFrameworkManaged => ".NET Framework Managed Assembly (CLR v2/v4)"
+        .ModernCoreClrManaged => "Modern .NET Core / .NET 5+ Managed Assembly"
+        .DotNetAppHostLauncher => ".NET AppHost / Native Host (hostfxr/coreclr)"
+        .UnityMonoRuntime => "Unity Mono Embedding Runtime (mono-2.0-bdwgc)"
+        .UnityIl2CppNative => "Unity IL2CPP Native x86-64 (GameAssembly.dll -> ARM64 AOT)"
+    }
+}
+
+/// Audit report for a single PE binary (`.exe` or `.dll`).
+@derive(Eq, Show)
+pub struct DotNetBinaryReport {
+    pub path: str
+    pub file_name: str
+    pub is_pe32_plus: bool
+    pub machine: u16
+    pub kind: DotNetRuntimeKind
+    pub clr_mode: Option<pe_image.ClrExecutionMode>
+    pub metadata_version: Option<str>
+    pub metadata_streams: Vec<str>
+    pub clr_flags: u32
+    pub is_ready_to_run: bool
+    pub is_strong_name_signed: bool
+    pub imports_mscoree: bool
+    pub imports_hostfxr: bool
+    pub imports_coreclr: bool
+    pub imports_mono: bool
+    pub il2cpp_exports: u64
+    pub runtime_config_json: Option<str>
+    pub recommendation: str
+}
+
+/// Discovered host native `.NET` / Mono runtime dylibs.
+@derive(Eq, Show)
+pub struct HostDotNetRuntimes {
+    pub coreclr_dylib: Option<str>
+    pub hostfxr_dylib: Option<str>
+    pub mono_dylib: Option<str>
+}
+
+/// Summary report across one or more PE files or directories.
+@derive(Eq, Show)
+pub struct DotNetAuditSummary {
+    pub binaries: Vec<DotNetBinaryReport>
+    pub skipped: Vec<(str, str)>
+    pub runtime_configs: Vec<str>
+    pub global_metadata_dat: Vec<str>
+    pub pure_il_count: u64
+    pub r2r_count: u64
+    pub mixed_mode_count: u64
+    pub apphost_count: u64
+    pub unity_mono_count: u64
+    pub unity_il2cpp_count: u64
+    pub native_non_dotnet_count: u64
+    pub host_coreclr_dylib: Option<str>
+    pub host_hostfxr_dylib: Option<str>
+    pub host_mono_dylib: Option<str>
+}
+
+@derive(Copy, Eq)
+priv struct ImportFlags {
+    pub mscoree: bool = false
+    pub hostfxr: bool = false
+    pub coreclr: bool = false
+    pub mono: bool = false
+}
+
+priv fn scan_import_dlls(dlls: [pe_image.ImportDll], mut flags: ImportFlags) {
+    for dll in dlls {
+        let d = port_manifest.to_ascii_lower(dll.dll)
+        if d.contains("mscoree") || d.contains("mscoreei") {
+            flags.mscoree = true
+        }
+        if d.contains("hostfxr") {
+            flags.hostfxr = true
+        }
+        if d.contains("coreclr") {
+            flags.coreclr = true
+        }
+        if d.contains("mono-2.0") || d == "mono.dll" || d.contains("monobdwgc") {
+            flags.mono = true
+        }
+    }
+}
+
+/// Pure inspection of raw PE bytes (without touching the host filesystem).
+pub fn inspect_pe_dotnet_bytes(path: str, data: [u8]) -> DotNetBinaryReport fails { factory_doctor.DoctorError } {
+    inspect_pe_dotnet_bytes_with_config(path, data, .None)?
+}
+
+/// Pure inspection of raw PE bytes with an optional caller-supplied sibling
+/// `<stem>.runtimeconfig.json` path.
+pub fn inspect_pe_dotnet_bytes_with_config(
+    path: str,
+    data: [u8],
+    runtime_config_json: Option<str>,
+) -> DotNetBinaryReport fails { factory_doctor.DoctorError } {
+    match (try pe_image.Pe.parse(data)) {
+        .Ok(pe) => inspect_pe_dotnet_parsed(path, .Some(pe), data, runtime_config_json)?
+        .Err(_) => inspect_pe_dotnet_parsed(path, .None, data, runtime_config_json)?
+    }
+}
+
+/// Pure inspection of an already-parsed PE32+ image (if any) and its raw bytes.
+pub fn inspect_pe_dotnet_parsed(
+    path: str,
+    pe_opt: Option<pe_image.Pe>,
+    data: [u8],
+    runtime_config_json: Option<str>,
+) -> DotNetBinaryReport fails { factory_doctor.DoctorError } {
+    let file_name = (std.path.file_name_view(path) ?? path).to_owned()
+    let lower_name = port_manifest.to_ascii_lower(file_name)
+
+    let clr_opt = try {
+        pe_image.inspect_clr_bytes(data)?
+    } catch {
+        e => fail factory_doctor.map_pe_err(e)
+    }
+
+    let flags = ImportFlags {}
+    let il2cpp_exports: u64 = 0
+    let is_pe32_plus = false
+    let machine: u16 = 0
+
+    match pe_image.probe_pe_arch_bytes(data) {
+        .Amd64Pe32Plus => {
+            is_pe32_plus = true
+            machine = pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+        }
+        .WrongArch(w) => {
+            is_pe32_plus = w.magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC
+            machine = w.machine
+        }
+        .NotPe => {
+            if clr_opt is .Some(c) {
+                is_pe32_plus = c.is_pe32_plus
+                machine = c.machine
+            }
+        }
+    }
+
+    if pe_opt is .Some(pe) {
+        is_pe32_plus = true
+        machine = pe.headers.machine
+        if (try pe.imports()) is .Ok(imps) {
+            scan_import_dlls(imps, mut flags)
+        }
+        if (try pe.delay_imports()) is .Ok(dels) {
+            scan_import_dlls(dels, mut flags)
+        }
+        if (try pe.exports()) is .Ok(exps) {
+            for e in exps.entries {
+                if e.name is .Some(n) {
+                    if n.starts_with("il2cpp_") {
+                        il2cpp_exports += 1
+                    }
+                    if n.starts_with("mono_jit_") || n == "mono_domain_assembly_open" {
+                        flags.mono = true
+                    }
+                }
+            }
+        }
+    }
+
+    if clr_opt is .Some(clr) {
+        let ver = match clr.metadata {
+            .Some(m) => m.version_string.clone()
+            .None => "CLR ${clr.header.major_runtime_version}.${clr.header.minor_runtime_version}"
+        }
+        let streams: Vec<str> = match clr.metadata {
+            .Some(m) => m.streams.clone()
+            .None => []
+        }
+        let is_modern = runtime_config_json.is_some()
+            || flags.hostfxr
+            || flags.coreclr
+            || clr.header.is_ready_to_run()
+            || !flags.mscoree
+        let kind: DotNetRuntimeKind = if is_modern { .ModernCoreClrManaged } else { .NetFrameworkManaged }
+        let rec = match clr.mode {
+            .PureIlAnyCpu => "Pure CIL bytecode (ILONLY): execute directly via native ARM64 CoreCLR/Mono or mscoree/hostfxr bridge"
+            .ReadyToRunHybrid => "ReadyToRun (CIL + x86-64 ManagedNativeHeader): strip R2R header for native ARM64 CoreCLR JIT or AOT-translate x86-64 R2R"
+            .MixedModeX64 => "Mixed-Mode C++/CLI (x86-64 + CIL): run native code through port-factory ARM64 AOT + mscoree/coreclr bridge"
+            .Il32BitOnly => "32-bit ILONLY assembly: clear COMIMAGE_FLAGS_32BITREQUIRED to run in 64-bit CoreCLR/Mono unless 32-bit P/Invoke DLLs are required"
+        }
+        return DotNetBinaryReport {
+            path: path.clone()
+            file_name: move file_name
+            is_pe32_plus
+            machine
+            kind
+            clr_mode: .Some(clr.mode)
+            metadata_version: .Some(ver)
+            metadata_streams: move streams
+            clr_flags: clr.header.flags
+            is_ready_to_run: clr.header.is_ready_to_run()
+            is_strong_name_signed: clr.header.is_strong_name_signed()
+            imports_mscoree: flags.mscoree
+            imports_hostfxr: flags.hostfxr
+            imports_coreclr: flags.coreclr
+            imports_mono: flags.mono
+            il2cpp_exports
+            runtime_config_json: runtime_config_json.clone()
+            recommendation: rec
+        }
+    }
+
+    let kind: DotNetRuntimeKind = if il2cpp_exports > 0 || lower_name == "gameassembly.dll" {
+        .UnityIl2CppNative
+    } else if flags.mono || lower_name.contains("mono-2.0") || lower_name == "mono.dll" || lower_name == "unityplayer.dll" {
+        .UnityMonoRuntime
+    } else if flags.hostfxr || flags.coreclr || runtime_config_json.is_some() {
+        .DotNetAppHostLauncher
+    } else if flags.mscoree {
+        .NetFrameworkManaged
+    } else {
+        .NativeNonDotNet
+    }
+    let rec = match kind {
+        .UnityIl2CppNative => "Unity IL2CPP native x86-64 binary ($il2cpp_exports il2cpp_* exports): compile directly to ARM64 via AOT (no CLR JIT needed)"
+        .UnityMonoRuntime => "Unity / Mono host or runtime: bridged via builtin `mono_2_0_bdwgc.dll` + native ARM64 `libmonobdwgc-2.0.dylib`"
+        .DotNetAppHostLauncher => "Modern .NET AppHost launcher: bridged via builtin `hostfxr.dll` / `coreclr.dll`"
+        .NetFrameworkManaged => "Native binary importing `mscoree.dll` (COM CLR host): bridged via builtin `mscoree.dll`"
+        .NativeNonDotNet => "Pure native PE: translate directly via ARM64 AOT (PE32+ required)"
+        .ModernCoreClrManaged => "Modern .NET managed assembly"
+    }
+
+    DotNetBinaryReport {
+        path: path.clone()
+        file_name: move file_name
+        is_pe32_plus
+        machine
+        kind
+        clr_mode: .None
+        metadata_version: .None
+        metadata_streams: []
+        clr_flags: 0
+        is_ready_to_run: false
+        is_strong_name_signed: false
+        imports_mscoree: flags.mscoree
+        imports_hostfxr: flags.hostfxr
+        imports_coreclr: flags.coreclr
+        imports_mono: flags.mono
+        il2cpp_exports
+        runtime_config_json: runtime_config_json.clone()
+        recommendation: move rec
+    }
+}
+
+/// Inspect a single PE file on disk, also checking for a sibling `<stem>.runtimeconfig.json`.
+pub fn inspect_pe_dotnet(path: str) -> DotNetBinaryReport needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let data = factory_doctor.read_bytes_file(path)?
+    let stem = factory_catalogs.file_stem(path)
+    let rc_opt: Option<str> = if std.path.parent_view(path) is .Some(dir) && !dir.is_empty() {
+        let dir_owned = dir.to_owned()
+        let cand = std.path.join(dir_owned, "$stem.runtimeconfig.json")
+        if port_manifest.is_regular_file(cand) { .Some(cand) } else { .None }
+    } else {
+        let cand = "$stem.runtimeconfig.json"
+        if port_manifest.is_regular_file(cand) { .Some(cand) } else { .None }
+    }
+    inspect_pe_dotnet_bytes_with_config(path, data, rc_opt)?
+}
+
+/// Strip the ReadyToRun `ManagedNativeHeader` in place, returning `true` if modified.
+pub fn strip_ready_to_run_bytes(mut data: Vec<u8>) -> bool fails { factory_doctor.DoctorError } {
+    let slice = data.view_of_mut()
+    try {
+        pe_image.strip_ready_to_run_header(mut slice)?
+    } catch {
+        e => fail factory_doctor.map_pe_err(e)
+    }
+}
+
+/// Strip the ReadyToRun header from `input_path` and write the output to `output_path`.
+pub fn strip_ready_to_run_file(
+    input_path: str,
+    output_path: str,
+) -> bool needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let data = factory_doctor.read_bytes_file(input_path)?
+    let stripped = strip_ready_to_run_bytes(mut data)?
+    factory_doctor.write_bytes_file(output_path, move data)?
+    stripped
+}
+
+/// Recursively collect `.exe`/`.dll`, `.runtimeconfig.json`, and `global-metadata.dat`
+/// paths while skipping symlinks to avoid cycles.
+pub fn collect_dotnet_artifacts(
+    path: str,
+    mut pe_files: Vec<str>,
+    mut runtime_configs: Vec<str>,
+    mut global_metadata: Vec<str>,
+) needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let .Some(kind) = factory_doctor.lstat_kind(path) else {
+        if port_manifest.is_directory(path) {
+            collect_dir_children(path, mut pe_files, mut runtime_configs, mut global_metadata)?
+        } else if port_manifest.is_regular_file(path) {
+            classify_artifact_file(path, mut pe_files, mut runtime_configs, mut global_metadata)
+        }
+        return
+    }
+    match kind {
+        .Symlink => {}
+        .File => classify_artifact_file(path, mut pe_files, mut runtime_configs, mut global_metadata)
+        .Dir => collect_dir_children(path, mut pe_files, mut runtime_configs, mut global_metadata)?
+        .Other => {}
+    }
+}
+
+priv fn classify_artifact_file(
+    path: str,
+    mut pe_files: Vec<str>,
+    mut runtime_configs: Vec<str>,
+    mut global_metadata: Vec<str>,
+) {
+    let base = (std.path.file_name_view(path) ?? path).to_owned()
+    let name = port_manifest.to_ascii_lower(base)
+    if name.ends_with(".exe") || name.ends_with(".dll") {
+        pe_files.push(path.clone())
+    } else if name.ends_with(".runtimeconfig.json") {
+        runtime_configs.push(path.clone())
+    } else if name == "global-metadata.dat" {
+        global_metadata.push(path.clone())
+    }
+}
+
+priv fn collect_dir_children(
+    dir: str,
+    mut pe_files: Vec<str>,
+    mut runtime_configs: Vec<str>,
+    mut global_metadata: Vec<str>,
+) needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail factory_doctor.map_io_err(dir, "list directory", e)
+    }
+    let children: Vec<(str, std.sys.FileKind)> = Vec.with_capacity(entries.len())
+    for e in entries {
+        children.push((std.path.join(dir, e.name), e.kind))
+    }
+    children.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for pair in children {
+        if pair.1 is .Symlink { continue }
+        if pair.1 is .Dir {
+            collect_dir_children(pair.0, mut pe_files, mut runtime_configs, mut global_metadata)?
+        } else if pair.1 is .File {
+            classify_artifact_file(pair.0, mut pe_files, mut runtime_configs, mut global_metadata)
+        }
+    }
+}
+
+/// Compare two dotted version strings numerically component-by-component
+/// (so `"10.0.0"` sorts after `"8.0.0"`), falling back to lexicographic order.
+pub fn cmp_version_strings(a: str, b: str) -> Ordering {
+    let pa = a.split(".")
+    let pb = b.split(".")
+    let limit = std.num.min(pa.len(), pb.len())
+    for i in 0..limit {
+        let sa = pa[i]
+        let sb = pb[i]
+        let c = match (port_manifest.parse_u64_strict(sa), port_manifest.parse_u64_strict(sb)) {
+            (.Some(na), .Some(nb)) => factory_catalogs.cmp_u64(na, nb)
+            _ => std.text.cmp(sa, sb)
+        }
+        if !(c is .Equal) { return c }
+    }
+    factory_catalogs.cmp_u64(pa.len(), pb.len())
+}
+
+priv fn find_latest_dylib_in_roots(roots: [str], dylib_name: str) -> Option<str> needs { std.sys.Fs } {
+    for root in roots {
+        let .Ok(entries) = try std.sys.Fs.list(root) else { continue }
+        let versions: Vec<str> = []
+        for e in entries {
+            let cand = std.path.join(std.path.join(root, e.name), dylib_name)
+            if port_manifest.is_regular_file(cand) {
+                versions.push(e.name.clone())
+            }
+        }
+        if !versions.is_empty() {
+            versions.sort_by { a, b => cmp_version_strings(a, b) }
+            let best = versions[versions.len() - 1]
+            return .Some(std.path.join(std.path.join(root, best), dylib_name))
+        }
+    }
+    .None
+}
+
+/// Probe standard macOS installation paths for native ARM64 CoreCLR, hostfxr, and Mono dylibs.
+pub fn find_host_runtimes(home: Option<str>) -> HostDotNetRuntimes needs { std.sys.Fs } {
+    let core_roots: Vec<str> = [
+        "/usr/local/share/dotnet/shared/Microsoft.NETCore.App",
+        "/opt/homebrew/share/dotnet/shared/Microsoft.NETCore.App",
+    ]
+    let fxr_roots: Vec<str> = [
+        "/usr/local/share/dotnet/host/fxr",
+        "/opt/homebrew/share/dotnet/host/fxr",
+    ]
+    if home is .Some(h) && !h.is_empty() {
+        core_roots.push(std.path.join(h, ".dotnet/shared/Microsoft.NETCore.App"))
+        fxr_roots.push(std.path.join(h, ".dotnet/host/fxr"))
+    }
+    let mono_candidates: [str; 5] = [
+        "/opt/homebrew/lib/libmonobdwgc-2.0.dylib",
+        "/opt/homebrew/lib/libmono-2.0.dylib",
+        "/usr/local/lib/libmonobdwgc-2.0.dylib",
+        "/usr/local/lib/libmono-2.0.dylib",
+        "/Library/Frameworks/Mono.framework/Versions/Current/lib/libmonobdwgc-2.0.dylib",
+    ]
+    let mono: Option<str> = .None
+    for c in mono_candidates {
+        if port_manifest.is_regular_file(c) {
+            mono = .Some(c.clone())
+            break
+        }
+    }
+    HostDotNetRuntimes {
+        coreclr_dylib: find_latest_dylib_in_roots(core_roots, "libcoreclr.dylib")
+        hostfxr_dylib: find_latest_dylib_in_roots(fxr_roots, "libhostfxr.dylib")
+        mono_dylib: move mono
+    }
+}
+
+/// Audit a list of PE files or directories recursively.
+pub fn audit_dotnet_paths(
+    paths: [str],
+    home: Option<str>,
+) -> DotNetAuditSummary needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let runtimes = find_host_runtimes(home)
+    let pe_files: Vec<str> = []
+    let runtime_configs: Vec<str> = []
+    let global_metadata_dat: Vec<str> = []
+    for p in paths {
+        collect_dotnet_artifacts(p, mut pe_files, mut runtime_configs, mut global_metadata_dat)?
+    }
+    pe_files.sort()
+    factory_doctor.dedup_sorted_strs(mut pe_files)
+    runtime_configs.sort()
+    factory_doctor.dedup_sorted_strs(mut runtime_configs)
+    global_metadata_dat.sort()
+    factory_doctor.dedup_sorted_strs(mut global_metadata_dat)
+
+    let binaries: Vec<DotNetBinaryReport> = []
+    let skipped: Vec<(str, str)> = []
+    let pure_il_count: u64 = 0
+    let r2r_count: u64 = 0
+    let mixed_mode_count: u64 = 0
+    let apphost_count: u64 = 0
+    let unity_mono_count: u64 = 0
+    let unity_il2cpp_count: u64 = 0
+    let native_non_dotnet_count: u64 = 0
+
+    for pe_path in pe_files {
+        match (try inspect_pe_dotnet(pe_path)) {
+            .Ok(rep) => {
+                match rep.clr_mode {
+                    .Some(.PureIlAnyCpu) | .Some(.Il32BitOnly) => pure_il_count += 1
+                    .Some(.ReadyToRunHybrid) => r2r_count += 1
+                    .Some(.MixedModeX64) => mixed_mode_count += 1
+                    .None => {
+                        match rep.kind {
+                            .DotNetAppHostLauncher => apphost_count += 1
+                            .UnityMonoRuntime => unity_mono_count += 1
+                            .UnityIl2CppNative => unity_il2cpp_count += 1
+                            .NetFrameworkManaged | .ModernCoreClrManaged => mixed_mode_count += 1
+                            .NativeNonDotNet => native_non_dotnet_count += 1
+                        }
+                    }
+                }
+                binaries.push(move rep)
+            }
+            .Err(e) => {
+                skipped.push((pe_path.clone(), e.to_string()))
+            }
+        }
+    }
+
+    DotNetAuditSummary {
+        binaries: move binaries
+        skipped: move skipped
+        runtime_configs: move runtime_configs
+        global_metadata_dat: move global_metadata_dat
+        pure_il_count
+        r2r_count
+        mixed_mode_count
+        apphost_count
+        unity_mono_count
+        unity_il2cpp_count
+        native_non_dotnet_count
+        host_coreclr_dylib: runtimes.coreclr_dylib
+        host_hostfxr_dylib: runtimes.hostfxr_dylib
+        host_mono_dylib: runtimes.mono_dylib
+    }
+}

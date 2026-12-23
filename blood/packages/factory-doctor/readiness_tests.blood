@@ -1,0 +1,74 @@
+namespace factory_doctor.readiness
+
+test "readiness parses forwarders strictly and resolves shipped catalog and cycles" {
+    assert parse_forwarder("KERNELBASE.CreateFileW") == .Some(("KERNELBASE", .Name { hint: 0, name: "CreateFileW" }))
+    assert parse_forwarder("user32.#42") == .Some(("user32", .Ordinal(42)))
+    assert parse_forwarder("no_dot").is_none()
+    assert parse_forwarder(".MissingDll").is_none()
+    assert parse_forwarder("MissingSym.").is_none()
+    assert parse_forwarder("dll.#0").is_none()
+    assert parse_forwarder("dll.#012").is_none()
+    assert parse_forwarder("dll.#+1").is_none()
+
+    let win32_tsv = "dll\tsymbol\tordinal\tcategory\timpl_kind\trust_path\tsource_file\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::k32::CreateFileW\tcrates/win32-rt/src/k32.rs\nkernel32.dll\tStubApi\t-\tCORE_OS\tstub\twin32_rt::k32::StubApi\tcrates/win32-rt/src/k32.rs\n"
+    let stub_tsv = "dll\tapi\tkind\tfile\tline\tdetail\nkernel32.dll\tStubApi\tstub\tcrates/win32-rt/src/k32.rs\t10\t\"todo\"\n"
+    let cat = ImportCatalog.from_tsv(win32_tsv, stub_tsv)?
+
+    let helper_pe = factory_doctor.test_make_pe(
+        b"\xC3",
+        [],
+        [
+            ("CycleA", 0, "helper.CycleA"),
+            ("FwdReal", 0, "kernel32.CreateFileW"),
+            ("LocalFn", 0x1000, ""),
+        ],
+        factory_doctor.TestPeFlags { is_dll: true },
+    )?
+    let app_pe = factory_doctor.test_make_pe(
+        b"\xC3",
+        [
+            ("helper.dll", ["LocalFn", "FwdReal", "CycleA", "MissingLocal"]),
+            ("KERNEL32.dll", ["CreateFileW", "StubApi"]),
+            ("unknown.dll", ["Nope"]),
+        ],
+        [],
+        factory_doctor.TestPeFlags {},
+    )?
+
+    let pkg = ImportPackage.new()
+    pkg.add_module("helper.dll", ImportModule.from_bytes(helper_pe)?)?
+    pkg.add_module("app.exe", ImportModule.from_bytes(app_pe)?)?
+
+    assert cat.resolve(pkg, "app.exe", "helper.dll", .Name { hint: 0, name: "LocalFn" }).finding == .Shipped
+    assert cat.resolve(pkg, "app.exe", "helper.dll", .Name { hint: 0, name: "FwdReal" }).finding == .Real
+    let cyc = cat.resolve(pkg, "app.exe", "helper.dll", .Name { hint: 0, name: "CycleA" })
+    assert cyc.finding == .Missing && cyc.provider.contains("cycle")
+    let stub = cat.resolve(pkg, "app.exe", "KERNEL32.dll", .Name { hint: 0, name: "StubApi" })
+    assert stub.finding == .Stub && stub.sites.len() == 1 && stub.sites[0].line == 10
+    assert cat.resolve(pkg, "app.exe", "unknown.dll", .Name { hint: 0, name: "Nope" }).finding == .Missing
+
+    // Disabled DLL route resolves to Missing even when shipped.
+    let routes = port_manifest.dll_map.DllRoutingTable.from_legacy_override_spec(.Some("helper.dll=disabled"))
+    let cat_dis = cat.with_routes(move routes)
+    let dis = cat_dis.resolve(pkg, "app.exe", "helper.dll", .Name { hint: 0, name: "LocalFn" })
+    assert dis.finding == .Missing && dis.provider.contains("disabled")
+
+    let report = analyze_package_imports(pkg, cat_dis)
+    assert !report.cpu_scan_performed
+    assert report.modules_scanned == 2
+    assert !report.ranked_findings.is_empty()
+
+    // Builtin override bypasses shipped DLL; discover rejects traversal in `single`.
+    let d3d_cat = ImportCatalog.from_tsv(win32_tsv, stub_tsv)?
+    let d3d_pkg = ImportPackage.new()
+    d3d_pkg.register_file("d3d12.dll")?
+    assert d3d_cat.shipped_path(d3d_pkg, "app.exe", "d3d12.dll").is_none()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.Fs.write("/pkg/app.exe", app_pe)?
+        std.sys.Fs.write("/pkg/helper.dll", helper_pe)?
+        assert (try ImportPackage.discover("/pkg", .Some("../evil.exe"), d3d_cat)) is .Err(.PathTraversal { .. })
+        let disc = ImportPackage.discover("/pkg", .None, d3d_cat)?
+        assert disc.modules.len() == 2
+    }
+}
