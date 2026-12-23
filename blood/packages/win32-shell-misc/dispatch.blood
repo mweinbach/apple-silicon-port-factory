@@ -1,0 +1,937 @@
+/// `DllRegistry` registration and Win64 ABI dispatch across all 7 DLLs:
+/// - `comctl32.dll` (19 exports: 18 named + 12 dual ordinals + 1 ordinal-only #414)
+/// - `shcore.dll`   (21 named exports)
+/// - `userenv.dll`  (15 named exports; intentionally omits `RegOpenKeyExW`)
+/// - `uxtheme.dll`  (16 `FnPtr` exports: 12 named + dual ordinal #61 +
+///                   4 ordinal-only dark-mode #132/#133/#135/#136, plus
+///                   1 ordinal-only `WineStub` at #17)
+/// - `dwmapi.dll`   (8 named exports)
+/// - `iphlpapi.dll` (14 named exports)
+/// - `psapi.dll`    (14 named exports)
+/// Total: `107` unique dispatched `FnPtr` exports (`0..107`) plus `1`
+/// ordinal-only `WineStub` (`uxtheme.dll!#17`).
+///
+/// # Win64 `x86_interp.HostCall` stack-argument convention
+/// Arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, and `r9`. Because
+/// `x86_interp.HostCall` leaves `rsp` pointing at the 32-byte Win64 shadow
+/// space (no return address remains at `[rsp]`), the 5th+ arguments (`4 + k`,
+/// `k >= 0`) reside at `[rsp + 0x20 + k * 8]`. All stack reads use overflow-
+/// checked arithmetic and unaligned-safe `port_guest_mem` (`align 1`) loads.
+namespace win32_shell_misc
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`x86_interp.HostCall`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Per-DLL unique dispatched export counts.
+pub const COMCTL32_EXPORT_COUNT: u64 = 19
+pub const SHCORE_EXPORT_COUNT: u64 = 21
+pub const USERENV_EXPORT_COUNT: u64 = 15
+pub const UXTHEME_EXPORT_COUNT: u64 = 16
+pub const DWMAPI_EXPORT_COUNT: u64 = 8
+pub const IPHLPAPI_EXPORT_COUNT: u64 = 14
+pub const PSAPI_EXPORT_COUNT: u64 = 14
+
+/// Total unique dispatched `FnPtr` export IDs (`0..107`).
+pub const TOTAL_EXPORT_COUNT: u64 = 107
+
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base address for internal COM vtable dispatch tokens (`ThreadRef` & `MemStream`).
+pub const DISPATCH_COM_BASE: u64 = DISPATCH_BASE + 0x1000
+/// Exclusive upper bound of internal COM vtable dispatch tokens.
+pub const DISPATCH_COM_END: u64 = DISPATCH_COM_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+
+// Notable Windows PE ordinals.
+pub const ORD_INIT_COMMON_CONTROLS: u16 = 17
+pub const ORD_DPA_CREATE: u16 = 328
+pub const ORD_DPA_DESTROY: u16 = 329
+pub const ORD_DPA_GET_PTR: u16 = 332
+pub const ORD_DPA_INSERT_PTR: u16 = 334
+pub const ORD_DPA_SORT: u16 = 338
+pub const ORD_TASK_DIALOG: u16 = 344
+pub const ORD_TASK_DIALOG_INDIRECT: u16 = 345
+pub const ORD_SET_WINDOW_SUBCLASS: u16 = 410
+pub const ORD_GET_WINDOW_SUBCLASS: u16 = 411
+pub const ORD_REMOVE_WINDOW_SUBCLASS: u16 = 412
+pub const ORD_DEF_SUBCLASS_PROC: u16 = 413
+pub const ORD_MIRROR_ICON: u16 = 414
+
+pub const ORD_UXTHEME_NONAME_17: u16 = 17
+pub const ORD_OPEN_THEME_DATA_EX: u16 = 61
+pub const ORD_SHOULD_APPS_USE_DARK_MODE: u16 = 132
+pub const ORD_ALLOW_DARK_MODE_FOR_WINDOW: u16 = 133
+pub const ORD_SET_PREFERRED_APP_MODE: u16 = 135
+pub const ORD_FLUSH_MENU_THEMES: u16 = 136
+
+// Dense zero-based export IDs (`0..107`).
+// comctl32.dll (0..19)
+pub const EXP_INIT_COMMON_CONTROLS: u32 = 0
+pub const EXP_INIT_COMMON_CONTROLS_EX: u32 = 1
+pub const EXP_DLL_GET_VERSION: u32 = 2
+pub const EXP_TASK_DIALOG: u32 = 3
+pub const EXP_TASK_DIALOG_INDIRECT: u32 = 4
+pub const EXP_SET_WINDOW_SUBCLASS: u32 = 5
+pub const EXP_GET_WINDOW_SUBCLASS: u32 = 6
+pub const EXP_REMOVE_WINDOW_SUBCLASS: u32 = 7
+pub const EXP_DEF_SUBCLASS_PROC: u32 = 8
+pub const EXP_IMAGE_LIST_CREATE: u32 = 9
+pub const EXP_IMAGE_LIST_DESTROY: u32 = 10
+pub const EXP_IMAGE_LIST_GET_IMAGE_COUNT: u32 = 11
+pub const EXP_IMAGE_LIST_GET_ICON_SIZE: u32 = 12
+pub const EXP_DPA_CREATE: u32 = 13
+pub const EXP_DPA_DESTROY: u32 = 14
+pub const EXP_DPA_GET_PTR: u32 = 15
+pub const EXP_DPA_INSERT_PTR: u32 = 16
+pub const EXP_DPA_SORT: u32 = 17
+pub const EXP_MIRROR_ICON: u32 = 18
+
+// shcore.dll (19..40)
+pub const EXP_SET_PROCESS_DPI_AWARENESS: u32 = 19
+pub const EXP_GET_PROCESS_DPI_AWARENESS: u32 = 20
+pub const EXP_GET_DPI_FOR_MONITOR: u32 = 21
+pub const EXP_GET_SCALE_FACTOR_FOR_MONITOR: u32 = 22
+pub const EXP_GET_SCALE_FACTOR_FOR_DEVICE: u32 = 23
+pub const EXP_SH_CREATE_STREAM_ON_FILE_EX: u32 = 24
+pub const EXP_IUNKNOWN_QUERY_SERVICE: u32 = 25
+pub const EXP_IUNKNOWN_ATOMIC_RELEASE: u32 = 26
+pub const EXP_IUNKNOWN_SET: u32 = 27
+pub const EXP_SH_CREATE_THREAD_REF: u32 = 28
+pub const EXP_SH_SET_THREAD_REF: u32 = 29
+pub const EXP_SH_GET_THREAD_REF: u32 = 30
+pub const EXP_SH_RELEASE_THREAD_REF: u32 = 31
+pub const EXP_SET_PROCESS_REFERENCE: u32 = 32
+pub const EXP_GET_PROCESS_REFERENCE: u32 = 33
+pub const EXP_SH_CREATE_THREAD_WITH_HANDLE: u32 = 34
+pub const EXP_SH_CREATE_MEM_STREAM: u32 = 35
+pub const EXP_ISTREAM_READ: u32 = 36
+pub const EXP_ISTREAM_WRITE: u32 = 37
+pub const EXP_ISTREAM_RESET: u32 = 38
+pub const EXP_ISTREAM_SIZE: u32 = 39
+
+// userenv.dll (40..55)
+pub const EXP_GET_USER_PROFILE_DIR_A: u32 = 40
+pub const EXP_GET_USER_PROFILE_DIR_W: u32 = 41
+pub const EXP_GET_PROFILES_DIR_A: u32 = 42
+pub const EXP_GET_PROFILES_DIR_W: u32 = 43
+pub const EXP_GET_ALL_USERS_PROFILE_DIR_A: u32 = 44
+pub const EXP_GET_ALL_USERS_PROFILE_DIR_W: u32 = 45
+pub const EXP_GET_DEFAULT_USER_PROFILE_DIR_A: u32 = 46
+pub const EXP_GET_DEFAULT_USER_PROFILE_DIR_W: u32 = 47
+pub const EXP_CREATE_ENVIRONMENT_BLOCK: u32 = 48
+pub const EXP_DESTROY_ENVIRONMENT_BLOCK: u32 = 49
+pub const EXP_EXPAND_ENV_STRINGS_FOR_USER_A: u32 = 50
+pub const EXP_EXPAND_ENV_STRINGS_FOR_USER_W: u32 = 51
+pub const EXP_LOAD_USER_PROFILE_A: u32 = 52
+pub const EXP_LOAD_USER_PROFILE_W: u32 = 53
+pub const EXP_UNLOAD_USER_PROFILE: u32 = 54
+
+// uxtheme.dll (55..71)
+pub const EXP_IS_THEME_ACTIVE: u32 = 55
+pub const EXP_IS_APP_THEMED: u32 = 56
+pub const EXP_GET_THEME_APP_PROPERTIES: u32 = 57
+pub const EXP_SET_THEME_APP_PROPERTIES: u32 = 58
+pub const EXP_SET_WINDOW_THEME: u32 = 59
+pub const EXP_ENABLE_THEME_DIALOG_TEXTURE: u32 = 60
+pub const EXP_IS_THEME_DIALOG_TEXTURE_ENABLED: u32 = 61
+pub const EXP_OPEN_THEME_DATA: u32 = 62
+pub const EXP_OPEN_THEME_DATA_EX: u32 = 63
+pub const EXP_OPEN_THEME_DATA_FOR_DPI: u32 = 64
+pub const EXP_CLOSE_THEME_DATA: u32 = 65
+pub const EXP_IS_COMPOSITION_ACTIVE: u32 = 66
+pub const EXP_SHOULD_APPS_USE_DARK_MODE: u32 = 67
+pub const EXP_ALLOW_DARK_MODE_FOR_WINDOW: u32 = 68
+pub const EXP_SET_PREFERRED_APP_MODE: u32 = 69
+pub const EXP_FLUSH_MENU_THEMES: u32 = 70
+
+// dwmapi.dll (71..79)
+pub const EXP_DWM_IS_COMPOSITION_ENABLED: u32 = 71
+pub const EXP_DWM_GET_WINDOW_ATTRIBUTE: u32 = 72
+pub const EXP_DWM_SET_WINDOW_ATTRIBUTE: u32 = 73
+pub const EXP_DWM_FLUSH: u32 = 74
+pub const EXP_DWM_EXTEND_FRAME_INTO_CLIENT_AREA: u32 = 75
+pub const EXP_DWM_ENABLE_COMPOSITION: u32 = 76
+pub const EXP_DWM_GET_COLORIZATION_COLOR: u32 = 77
+pub const EXP_DWM_GET_COMPOSITION_TIMING_INFO: u32 = 78
+
+// iphlpapi.dll (79..93)
+pub const EXP_GET_ADAPTERS_ADDRESSES: u32 = 79
+pub const EXP_GET_ADAPTERS_INFO: u32 = 80
+pub const EXP_GET_IF_TABLE: u32 = 81
+pub const EXP_GET_IF_TABLE2: u32 = 82
+pub const EXP_GET_BEST_INTERFACE: u32 = 83
+pub const EXP_GET_BEST_INTERFACE_EX: u32 = 84
+pub const EXP_GET_NETWORK_PARAMS: u32 = 85
+pub const EXP_GET_IP_ADDR_TABLE: u32 = 86
+pub const EXP_GET_NUMBER_OF_INTERFACES: u32 = 87
+pub const EXP_CONVERT_LUID_TO_NAME_A: u32 = 88
+pub const EXP_CONVERT_LUID_TO_NAME_W: u32 = 89
+pub const EXP_CONVERT_NAME_TO_LUID_A: u32 = 90
+pub const EXP_CONVERT_NAME_TO_LUID_W: u32 = 91
+pub const EXP_FREE_MIB_TABLE: u32 = 92
+
+// psapi.dll (93..107)
+pub const EXP_GET_PROCESS_MEMORY_INFO: u32 = 93
+pub const EXP_ENUM_PROCESSES: u32 = 94
+pub const EXP_ENUM_PROCESS_MODULES: u32 = 95
+pub const EXP_ENUM_PROCESS_MODULES_EX: u32 = 96
+pub const EXP_GET_MODULE_INFORMATION: u32 = 97
+pub const EXP_GET_MODULE_BASE_NAME_A: u32 = 98
+pub const EXP_GET_MODULE_BASE_NAME_W: u32 = 99
+pub const EXP_GET_MODULE_FILE_NAME_EX_A: u32 = 100
+pub const EXP_GET_MODULE_FILE_NAME_EX_W: u32 = 101
+pub const EXP_GET_PROCESS_IMAGE_FILE_NAME_A: u32 = 102
+pub const EXP_GET_PROCESS_IMAGE_FILE_NAME_W: u32 = 103
+pub const EXP_QUERY_WORKING_SET_EX: u32 = 104
+pub const EXP_EMPTY_WORKING_SET: u32 = 105
+pub const EXP_GET_PERFORMANCE_INFO: u32 = 106
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Exact export symbol names indexed by `EXP_*` (`0..107`).
+/// Note: `MirrorIcon` (#414) and `uxtheme` #132/#133/#135/#136 are registered
+/// in `DllRegistry` **by ordinal only**, matching the real Windows PE32+
+/// export tables.
+pub const EXPORT_NAMES: [str; 107] = [
+    // comctl32.dll (0..19)
+    "InitCommonControls"
+    "InitCommonControlsEx"
+    "DllGetVersion"
+    "TaskDialog"
+    "TaskDialogIndirect"
+    "SetWindowSubclass"
+    "GetWindowSubclass"
+    "RemoveWindowSubclass"
+    "DefSubclassProc"
+    "ImageList_Create"
+    "ImageList_Destroy"
+    "ImageList_GetImageCount"
+    "ImageList_GetIconSize"
+    "DPA_Create"
+    "DPA_Destroy"
+    "DPA_GetPtr"
+    "DPA_InsertPtr"
+    "DPA_Sort"
+    "MirrorIcon"
+    // shcore.dll (19..40)
+    "SetProcessDpiAwareness"
+    "GetProcessDpiAwareness"
+    "GetDpiForMonitor"
+    "GetScaleFactorForMonitor"
+    "GetScaleFactorForDevice"
+    "SHCreateStreamOnFileEx"
+    "IUnknown_QueryService"
+    "IUnknown_AtomicRelease"
+    "IUnknown_Set"
+    "SHCreateThreadRef"
+    "SHSetThreadRef"
+    "SHGetThreadRef"
+    "SHReleaseThreadRef"
+    "SetProcessReference"
+    "GetProcessReference"
+    "SHCreateThreadWithHandle"
+    "SHCreateMemStream"
+    "IStream_Read"
+    "IStream_Write"
+    "IStream_Reset"
+    "IStream_Size"
+    // userenv.dll (40..55)
+    "GetUserProfileDirectoryA"
+    "GetUserProfileDirectoryW"
+    "GetProfilesDirectoryA"
+    "GetProfilesDirectoryW"
+    "GetAllUsersProfileDirectoryA"
+    "GetAllUsersProfileDirectoryW"
+    "GetDefaultUserProfileDirectoryA"
+    "GetDefaultUserProfileDirectoryW"
+    "CreateEnvironmentBlock"
+    "DestroyEnvironmentBlock"
+    "ExpandEnvironmentStringsForUserA"
+    "ExpandEnvironmentStringsForUserW"
+    "LoadUserProfileA"
+    "LoadUserProfileW"
+    "UnloadUserProfile"
+    // uxtheme.dll (55..71)
+    "IsThemeActive"
+    "IsAppThemed"
+    "GetThemeAppProperties"
+    "SetThemeAppProperties"
+    "SetWindowTheme"
+    "EnableThemeDialogTexture"
+    "IsThemeDialogTextureEnabled"
+    "OpenThemeData"
+    "OpenThemeDataEx"
+    "OpenThemeDataForDpi"
+    "CloseThemeData"
+    "IsCompositionActive"
+    "ShouldAppsUseDarkMode"
+    "AllowDarkModeForWindow"
+    "SetPreferredAppMode"
+    "FlushMenuThemes"
+    // dwmapi.dll (71..79)
+    "DwmIsCompositionEnabled"
+    "DwmGetWindowAttribute"
+    "DwmSetWindowAttribute"
+    "DwmFlush"
+    "DwmExtendFrameIntoClientArea"
+    "DwmEnableComposition"
+    "DwmGetColorizationColor"
+    "DwmGetCompositionTimingInfo"
+    // iphlpapi.dll (79..93)
+    "GetAdaptersAddresses"
+    "GetAdaptersInfo"
+    "GetIfTable"
+    "GetIfTable2"
+    "GetBestInterface"
+    "GetBestInterfaceEx"
+    "GetNetworkParams"
+    "GetIpAddrTable"
+    "GetNumberOfInterfaces"
+    "ConvertInterfaceLuidToNameA"
+    "ConvertInterfaceLuidToNameW"
+    "ConvertInterfaceNameToLuidA"
+    "ConvertInterfaceNameToLuidW"
+    "FreeMibTable"
+    // psapi.dll (93..107)
+    "GetProcessMemoryInfo"
+    "EnumProcesses"
+    "EnumProcessModules"
+    "EnumProcessModulesEx"
+    "GetModuleInformation"
+    "GetModuleBaseNameA"
+    "GetModuleBaseNameW"
+    "GetModuleFileNameExA"
+    "GetModuleFileNameExW"
+    "GetProcessImageFileNameA"
+    "GetProcessImageFileNameW"
+    "QueryWorkingSetEx"
+    "EmptyWorkingSet"
+    "GetPerformanceInfo"
+]
+
+/// Return the canonical DLL name owning export `id`, or `.None` if out of range.
+pub fn dll_for_export_id(id: u32) -> Option<str> {
+    if id < 19u32 { return .Some(DLL_COMCTL32) }
+    if id < 40u32 { return .Some(DLL_SHCORE) }
+    if id < 55u32 { return .Some(DLL_USERENV) }
+    if id < 71u32 { return .Some(DLL_UXTHEME) }
+    if id < 79u32 { return .Some(DLL_DWMAPI) }
+    if id < 93u32 { return .Some(DLL_IPHLPAPI) }
+    if id < 107u32 { return .Some(DLL_PSAPI) }
+    .None
+}
+
+/// Return the PE32+ ordinal associated with `id` when one is registered.
+pub fn ordinal_for_export_id(id: u32) -> Option<u16> {
+    match id {
+        EXP_INIT_COMMON_CONTROLS => .Some(ORD_INIT_COMMON_CONTROLS)
+        EXP_DPA_CREATE => .Some(ORD_DPA_CREATE)
+        EXP_DPA_DESTROY => .Some(ORD_DPA_DESTROY)
+        EXP_DPA_GET_PTR => .Some(ORD_DPA_GET_PTR)
+        EXP_DPA_INSERT_PTR => .Some(ORD_DPA_INSERT_PTR)
+        EXP_DPA_SORT => .Some(ORD_DPA_SORT)
+        EXP_TASK_DIALOG => .Some(ORD_TASK_DIALOG)
+        EXP_TASK_DIALOG_INDIRECT => .Some(ORD_TASK_DIALOG_INDIRECT)
+        EXP_SET_WINDOW_SUBCLASS => .Some(ORD_SET_WINDOW_SUBCLASS)
+        EXP_GET_WINDOW_SUBCLASS => .Some(ORD_GET_WINDOW_SUBCLASS)
+        EXP_REMOVE_WINDOW_SUBCLASS => .Some(ORD_REMOVE_WINDOW_SUBCLASS)
+        EXP_DEF_SUBCLASS_PROC => .Some(ORD_DEF_SUBCLASS_PROC)
+        EXP_MIRROR_ICON => .Some(ORD_MIRROR_ICON)
+        EXP_OPEN_THEME_DATA_EX => .Some(ORD_OPEN_THEME_DATA_EX)
+        EXP_SHOULD_APPS_USE_DARK_MODE => .Some(ORD_SHOULD_APPS_USE_DARK_MODE)
+        EXP_ALLOW_DARK_MODE_FOR_WINDOW => .Some(ORD_ALLOW_DARK_MODE_FOR_WINDOW)
+        EXP_SET_PREFERRED_APP_MODE => .Some(ORD_SET_PREFERRED_APP_MODE)
+        EXP_FLUSH_MENU_THEMES => .Some(ORD_FLUSH_MENU_THEMES)
+        _ => .None
+    }
+}
+
+/// True iff `id` is exported by ordinal only (no PE32+ name entry).
+pub fn is_ordinal_only_export(id: u32) -> bool {
+    id == EXP_MIRROR_ICON
+        || id == EXP_SHOULD_APPS_USE_DARK_MODE
+        || id == EXP_ALLOW_DARK_MODE_FOR_WINDOW
+        || id == EXP_SET_PREFERRED_APP_MODE
+        || id == EXP_FLUSH_MENU_THEMES
+}
+
+/// Look up the dense export ID (`0..107`) for an exact symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..TOTAL_EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(low_u32(i))
+        }
+    }
+    .None
+}
+
+/// Look up the dense export ID for `(dll, ordinal)`.
+pub fn export_id_by_ordinal(dll: str, ordinal: u16) -> Option<u32> {
+    let norm = ascii_lower_str(dll)
+    if norm == "comctl32" || norm == DLL_COMCTL32 {
+        return match ordinal {
+            ORD_INIT_COMMON_CONTROLS => .Some(EXP_INIT_COMMON_CONTROLS)
+            ORD_DPA_CREATE => .Some(EXP_DPA_CREATE)
+            ORD_DPA_DESTROY => .Some(EXP_DPA_DESTROY)
+            ORD_DPA_GET_PTR => .Some(EXP_DPA_GET_PTR)
+            ORD_DPA_INSERT_PTR => .Some(EXP_DPA_INSERT_PTR)
+            ORD_DPA_SORT => .Some(EXP_DPA_SORT)
+            ORD_TASK_DIALOG => .Some(EXP_TASK_DIALOG)
+            ORD_TASK_DIALOG_INDIRECT => .Some(EXP_TASK_DIALOG_INDIRECT)
+            ORD_SET_WINDOW_SUBCLASS => .Some(EXP_SET_WINDOW_SUBCLASS)
+            ORD_GET_WINDOW_SUBCLASS => .Some(EXP_GET_WINDOW_SUBCLASS)
+            ORD_REMOVE_WINDOW_SUBCLASS => .Some(EXP_REMOVE_WINDOW_SUBCLASS)
+            ORD_DEF_SUBCLASS_PROC => .Some(EXP_DEF_SUBCLASS_PROC)
+            ORD_MIRROR_ICON => .Some(EXP_MIRROR_ICON)
+            _ => .None
+        }
+    }
+    if norm == "uxtheme" || norm == DLL_UXTHEME {
+        return match ordinal {
+            ORD_OPEN_THEME_DATA_EX => .Some(EXP_OPEN_THEME_DATA_EX)
+            ORD_SHOULD_APPS_USE_DARK_MODE => .Some(EXP_SHOULD_APPS_USE_DARK_MODE)
+            ORD_ALLOW_DARK_MODE_FOR_WINDOW => .Some(EXP_ALLOW_DARK_MODE_FOR_WINDOW)
+            ORD_SET_PREFERRED_APP_MODE => .Some(EXP_SET_PREFERRED_APP_MODE)
+            ORD_FLUSH_MENU_THEMES => .Some(EXP_FLUSH_MENU_THEMES)
+            _ => .None
+        }
+    }
+    .None
+}
+
+/// Decode a dispatch VA registered with `(base, stride)` back to its dense export ID (`0..107`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0 || stride == 0 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= TOTAL_EXPORT_COUNT {
+        return .None
+    }
+    .Some(low_u32(idx))
+}
+
+/// Return the default dispatch token VA for export `id`.
+pub fn export_token(id: u32) -> u64 {
+    DISPATCH_BASE + (id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Register all exports across all 7 DLLs into `reg` at `base + id * stride`
+/// (plus the ordinal-only noname stub `uxtheme.dll!#17`). Validates the thunk
+/// address range atomically before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(TOTAL_EXPORT_COUNT - 1, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    for i in 0u64..TOTAL_EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(dll) = dll_for_export_id(id) else { continue }
+        let fn_va = base + (i * stride)
+        if !is_ordinal_only_export(id) {
+            let name = EXPORT_NAMES[i].clone()
+            reg.register_export(dll, .Name(move name), .FnPtr(fn_va))
+        }
+        if ordinal_for_export_id(id) is .Some(ord) {
+            reg.register_export(dll, .Ordinal(ord), .FnPtr(fn_va))
+        }
+    }
+    // Noname ordinal 17 on `uxtheme.dll`: reachable only by ordinal, never by name.
+    reg.register_export(
+        DLL_UXTHEME,
+        .Ordinal(ORD_UXTHEME_NONAME_17),
+        .WineStub {
+            module: DLL_UXTHEME.clone()
+            key: .Ordinal(ORD_UXTHEME_NONAME_17)
+            syscall: false
+        },
+    )
+}
+
+/// Register all exports using the default `DISPATCH_BASE` and `DISPATCH_STRIDE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> bool {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Win64 `HostCall` argument reader (`[rsp + 0x20 + k * 8]`)
+// ---------------------------------------------------------------------------
+
+/// Snapshot of Win64 integer/pointer arguments at an `x86_interp.HostCall` stop.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest `rsp` pointing at the 32-byte shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `x86_interp.HostCall` register values.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Compute `[rsp + 0x20 + k * 8]` with overflow and null-`rsp` checking.
+pub fn win64_stack_arg_va(rsp: u64, k: u64) -> Option<u64> {
+    if rsp == 0 { return .None }
+    let .Some(slot_off) = checked_mul64(k, 8) else { return .None }
+    let .Some(total_off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot_off) else { return .None }
+    let .Some(addr) = checked_add64(rsp, total_off) else { return .None }
+    if !checked_va_span(addr, 8) { return .None }
+    .Some(addr)
+}
+
+/// Read stack argument `k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn read_win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = win64_stack_arg_va(rsp, k) else { return .None }
+    guest_read_u64(addr)
+}
+
+/// Write stack argument `k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn write_win64_stack_arg(rsp: u64, k: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = win64_stack_arg_va(rsp, k) else { return false }
+    guest_write_u64(addr, value)
+}
+
+/// Read 0-based Win64 argument `index` (`0..=3` registers, `4 + k` stack slots).
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => .Some(a.rcx)
+        1 => .Some(a.rdx)
+        2 => .Some(a.r8)
+        3 => .Some(a.r9)
+        _ => read_win64_stack_arg(a.rsp, index - 4)
+    }
+}
+
+priv fn fail_bad_stack_arg_bool() -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_INVALID_PARAMETER)
+    .Some(0)
+}
+
+// ---------------------------------------------------------------------------
+// Unified Win64 ABI dispatchers
+// ---------------------------------------------------------------------------
+
+/// Dispatch an export by dense ID (`0..107`) using Win64 `HostCall` arguments
+/// (`[rsp + 0x20 + k * 8]` for 5th+ arguments). Returns `.Some(rax)` when
+/// handled or `.None` if `id` is out of range.
+pub fn dispatch_shell_misc_id(
+    mut state: ShellMiscState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    ProcessQueryHook,
+    SubclassCallback,
+    GuestCallHook,
+    ShellHostHook,
+} {
+    match id {
+        // comctl32.dll
+        EXP_INIT_COMMON_CONTROLS => {
+            init_common_controls()
+            .Some(0)
+        }
+        EXP_INIT_COMMON_CONTROLS_EX => .Some(i32_to_rax(init_common_controls_ex(a.rcx)))
+        EXP_DLL_GET_VERSION => .Some(i32_to_rax(dll_get_version(a.rcx)))
+        EXP_TASK_DIALOG => {
+            let .Some(s0) = a.try_arg(4) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(s1) = a.try_arg(5) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(s2) = a.try_arg(6) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(s3) = a.try_arg(7) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(task_dialog(a.rcx, a.rdx, a.r8, a.r9, s0, low_u32(s1), s2, s3)))
+        }
+        EXP_TASK_DIALOG_INDIRECT => {
+            .Some(i32_to_rax(task_dialog_indirect(a.rcx, a.rdx, a.r8, a.r9)))
+        }
+        EXP_SET_WINDOW_SUBCLASS => {
+            .Some(i32_to_rax(set_window_subclass(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        }
+        EXP_GET_WINDOW_SUBCLASS => {
+            .Some(i32_to_rax(get_window_subclass(state, a.rcx, a.rdx, a.r8, a.r9)))
+        }
+        EXP_REMOVE_WINDOW_SUBCLASS => {
+            .Some(i32_to_rax(remove_window_subclass(mut state, a.rcx, a.rdx, a.r8)))
+        }
+        EXP_DEF_SUBCLASS_PROC => {
+            .Some(def_subclass_proc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        }
+        EXP_IMAGE_LIST_CREATE => {
+            let .Some(grow_raw) = a.try_arg(4) else { return fail_bad_stack_arg_bool() }
+            .Some(image_list_create(
+                mut state,
+                low_u32(a.rcx).cast_signed(),
+                low_u32(a.rdx).cast_signed(),
+                low_u32(a.r8),
+                low_u32(a.r9).cast_signed(),
+                low_u32(grow_raw).cast_signed(),
+            ))
+        }
+        EXP_IMAGE_LIST_DESTROY => .Some(i32_to_rax(image_list_destroy(mut state, a.rcx)))
+        EXP_IMAGE_LIST_GET_IMAGE_COUNT => .Some(i32_to_rax(image_list_get_image_count(state, a.rcx)))
+        EXP_IMAGE_LIST_GET_ICON_SIZE => {
+            .Some(i32_to_rax(image_list_get_icon_size(state, a.rcx, a.rdx, a.r8)))
+        }
+        EXP_DPA_CREATE => .Some(dpa_create(mut state, low_u32(a.rcx).cast_signed()))
+        EXP_DPA_DESTROY => .Some(i32_to_rax(dpa_destroy(mut state, a.rcx)))
+        EXP_DPA_GET_PTR => .Some(dpa_get_ptr(state, a.rcx, a.rdx.cast_signed()))
+        EXP_DPA_INSERT_PTR => {
+            .Some(i32_to_rax(dpa_insert_ptr(mut state, a.rcx, low_u32(a.rdx).cast_signed(), a.r8)))
+        }
+        EXP_DPA_SORT => .Some(i32_to_rax(dpa_sort(mut state, a.rcx, a.rdx, a.r8)))
+        EXP_MIRROR_ICON => .Some(i32_to_rax(mirror_icon(a.rcx, a.rdx)))
+
+        // shcore.dll
+        EXP_SET_PROCESS_DPI_AWARENESS => {
+            .Some(i32_to_rax(set_process_dpi_awareness(mut state, low_u32(a.rcx))))
+        }
+        EXP_GET_PROCESS_DPI_AWARENESS => {
+            .Some(i32_to_rax(get_process_dpi_awareness(state, a.rcx, a.rdx)))
+        }
+        EXP_GET_DPI_FOR_MONITOR => {
+            .Some(i32_to_rax(get_dpi_for_monitor(state, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        }
+        EXP_GET_SCALE_FACTOR_FOR_MONITOR => {
+            .Some(i32_to_rax(get_scale_factor_for_monitor(state, a.rcx, a.rdx)))
+        }
+        EXP_GET_SCALE_FACTOR_FOR_DEVICE => {
+            .Some(get_scale_factor_for_device(state, low_u32(a.rcx)).to_u64())
+        }
+        EXP_SH_CREATE_STREAM_ON_FILE_EX => {
+            let .Some(tmpl) = a.try_arg(4) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(ppstm) = a.try_arg(5) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(sh_create_stream_on_file_ex(
+                a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9).cast_signed(), tmpl, ppstm,
+            )))
+        }
+        EXP_IUNKNOWN_QUERY_SERVICE => {
+            .Some(i32_to_rax(iunknown_query_service(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        }
+        EXP_IUNKNOWN_ATOMIC_RELEASE => {
+            iunknown_atomic_release(mut state, a.rcx)
+            .Some(0)
+        }
+        EXP_IUNKNOWN_SET => {
+            iunknown_set(mut state, a.rcx, a.rdx)
+            .Some(0)
+        }
+        EXP_SH_CREATE_THREAD_REF => {
+            .Some(i32_to_rax(sh_create_thread_ref(mut state, a.rcx, a.rdx)))
+        }
+        EXP_SH_SET_THREAD_REF => .Some(i32_to_rax(sh_set_thread_ref(mut state, a.rcx)))
+        EXP_SH_GET_THREAD_REF => .Some(i32_to_rax(sh_get_thread_ref(mut state, a.rcx)))
+        EXP_SH_RELEASE_THREAD_REF => .Some(i32_to_rax(sh_release_thread_ref(mut state)))
+        EXP_SET_PROCESS_REFERENCE => {
+            set_process_reference(mut state, a.rcx)
+            .Some(0)
+        }
+        EXP_GET_PROCESS_REFERENCE => .Some(i32_to_rax(get_process_reference(mut state, a.rcx)))
+        EXP_SH_CREATE_THREAD_WITH_HANDLE => {
+            let .Some(p_handle) = a.try_arg(4) else { return fail_bad_stack_arg_bool() }
+            .Some(i32_to_rax(sh_create_thread_with_handle(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, p_handle,
+            )))
+        }
+        EXP_SH_CREATE_MEM_STREAM => {
+            .Some(sh_create_mem_stream(mut state, a.rcx, low_u32(a.rdx)))
+        }
+        EXP_ISTREAM_READ => .Some(i32_to_rax(istream_read(mut state, a.rcx, a.rdx, low_u32(a.r8))))
+        EXP_ISTREAM_WRITE => .Some(i32_to_rax(istream_write(mut state, a.rcx, a.rdx, low_u32(a.r8))))
+        EXP_ISTREAM_RESET => .Some(i32_to_rax(istream_reset(mut state, a.rcx)))
+        EXP_ISTREAM_SIZE => .Some(i32_to_rax(istream_size(mut state, a.rcx, a.rdx)))
+
+        // userenv.dll
+        EXP_GET_USER_PROFILE_DIR_A => {
+            .Some(i32_to_rax(get_user_profile_directory_a(state, a.rcx, a.rdx, a.r8)))
+        }
+        EXP_GET_USER_PROFILE_DIR_W => {
+            .Some(i32_to_rax(get_user_profile_directory_w(state, a.rcx, a.rdx, a.r8)))
+        }
+        EXP_GET_PROFILES_DIR_A => .Some(i32_to_rax(get_profiles_directory_a(state, a.rcx, a.rdx)))
+        EXP_GET_PROFILES_DIR_W => .Some(i32_to_rax(get_profiles_directory_w(state, a.rcx, a.rdx)))
+        EXP_GET_ALL_USERS_PROFILE_DIR_A => {
+            .Some(i32_to_rax(get_all_users_profile_directory_a(state, a.rcx, a.rdx)))
+        }
+        EXP_GET_ALL_USERS_PROFILE_DIR_W => {
+            .Some(i32_to_rax(get_all_users_profile_directory_w(state, a.rcx, a.rdx)))
+        }
+        EXP_GET_DEFAULT_USER_PROFILE_DIR_A => {
+            .Some(i32_to_rax(get_default_user_profile_directory_a(state, a.rcx, a.rdx)))
+        }
+        EXP_GET_DEFAULT_USER_PROFILE_DIR_W => {
+            .Some(i32_to_rax(get_default_user_profile_directory_w(state, a.rcx, a.rdx)))
+        }
+        EXP_CREATE_ENVIRONMENT_BLOCK => {
+            .Some(i32_to_rax(create_environment_block(
+                mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(),
+            )))
+        }
+        EXP_DESTROY_ENVIRONMENT_BLOCK => {
+            .Some(i32_to_rax(destroy_environment_block(mut state, a.rcx)))
+        }
+        EXP_EXPAND_ENV_STRINGS_FOR_USER_A => {
+            .Some(i32_to_rax(expand_environment_strings_for_user_a(
+                state, a.rcx, a.rdx, a.r8, low_u32(a.r9),
+            )))
+        }
+        EXP_EXPAND_ENV_STRINGS_FOR_USER_W => {
+            .Some(i32_to_rax(expand_environment_strings_for_user_w(
+                state, a.rcx, a.rdx, a.r8, low_u32(a.r9),
+            )))
+        }
+        EXP_LOAD_USER_PROFILE_A => .Some(i32_to_rax(load_user_profile_a(a.rcx, a.rdx)))
+        EXP_LOAD_USER_PROFILE_W => .Some(i32_to_rax(load_user_profile_w(a.rcx, a.rdx)))
+        EXP_UNLOAD_USER_PROFILE => .Some(i32_to_rax(unload_user_profile(a.rcx, a.rdx)))
+
+        // uxtheme.dll
+        EXP_IS_THEME_ACTIVE => .Some(i32_to_rax(is_theme_active(state)))
+        EXP_IS_APP_THEMED => .Some(i32_to_rax(is_app_themed(state)))
+        EXP_GET_THEME_APP_PROPERTIES => .Some(get_theme_app_properties(state).to_u64())
+        EXP_SET_THEME_APP_PROPERTIES => {
+            set_theme_app_properties(mut state, low_u32(a.rcx))
+            .Some(0)
+        }
+        EXP_SET_WINDOW_THEME => .Some(i32_to_rax(set_window_theme(mut state, a.rcx, a.rdx, a.r8)))
+        EXP_ENABLE_THEME_DIALOG_TEXTURE => {
+            .Some(i32_to_rax(enable_theme_dialog_texture(mut state, a.rcx, low_u32(a.rdx))))
+        }
+        EXP_IS_THEME_DIALOG_TEXTURE_ENABLED => {
+            .Some(i32_to_rax(is_theme_dialog_texture_enabled(state, a.rcx)))
+        }
+        EXP_OPEN_THEME_DATA => .Some(open_theme_data(mut state, a.rcx, a.rdx))
+        EXP_OPEN_THEME_DATA_EX => .Some(open_theme_data_ex(mut state, a.rcx, a.rdx, low_u32(a.r8)))
+        EXP_OPEN_THEME_DATA_FOR_DPI => {
+            .Some(open_theme_data_for_dpi(mut state, a.rcx, a.rdx, low_u32(a.r8)))
+        }
+        EXP_CLOSE_THEME_DATA => .Some(i32_to_rax(close_theme_data(mut state, a.rcx)))
+        EXP_IS_COMPOSITION_ACTIVE => .Some(i32_to_rax(is_composition_active(state)))
+        EXP_SHOULD_APPS_USE_DARK_MODE => .Some(should_apps_use_dark_mode(state).to_u64())
+        EXP_ALLOW_DARK_MODE_FOR_WINDOW => {
+            .Some(allow_dark_mode_for_window(mut state, a.rcx, (a.rdx & 0xFF) != 0).to_u64())
+        }
+        EXP_SET_PREFERRED_APP_MODE => {
+            .Some(i32_to_rax(set_preferred_app_mode(mut state, low_u32(a.rcx).cast_signed())))
+        }
+        EXP_FLUSH_MENU_THEMES => {
+            flush_menu_themes(mut state)
+            .Some(0)
+        }
+
+        // dwmapi.dll
+        EXP_DWM_IS_COMPOSITION_ENABLED => {
+            .Some(i32_to_rax(dwm_is_composition_enabled(state, a.rcx)))
+        }
+        EXP_DWM_GET_WINDOW_ATTRIBUTE => {
+            .Some(i32_to_rax(dwm_get_window_attribute(
+                state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9),
+            )))
+        }
+        EXP_DWM_SET_WINDOW_ATTRIBUTE => {
+            .Some(i32_to_rax(dwm_set_window_attribute(
+                mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9),
+            )))
+        }
+        EXP_DWM_FLUSH => .Some(i32_to_rax(dwm_flush(mut state)))
+        EXP_DWM_EXTEND_FRAME_INTO_CLIENT_AREA => {
+            .Some(i32_to_rax(dwm_extend_frame_into_client_area(a.rcx, a.rdx)))
+        }
+        EXP_DWM_ENABLE_COMPOSITION => .Some(i32_to_rax(dwm_enable_composition(low_u32(a.rcx))))
+        EXP_DWM_GET_COLORIZATION_COLOR => {
+            .Some(i32_to_rax(dwm_get_colorization_color(state, a.rcx, a.rdx)))
+        }
+        EXP_DWM_GET_COMPOSITION_TIMING_INFO => {
+            .Some(i32_to_rax(dwm_get_composition_timing_info(state, a.rcx, a.rdx)))
+        }
+
+        // iphlpapi.dll
+        EXP_GET_ADAPTERS_ADDRESSES => {
+            let .Some(size_ptr) = a.try_arg(4) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            .Some(get_adapters_addresses(
+                state, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, size_ptr,
+            ).to_u64())
+        }
+        EXP_GET_ADAPTERS_INFO => .Some(get_adapters_info(state, a.rcx, a.rdx).to_u64())
+        EXP_GET_IF_TABLE => {
+            .Some(get_if_table(state, a.rcx, a.rdx, low_u32(a.r8).cast_signed()).to_u64())
+        }
+        EXP_GET_IF_TABLE2 => .Some(get_if_table2(mut state, a.rcx).to_u64())
+        EXP_GET_BEST_INTERFACE => .Some(get_best_interface(state, low_u32(a.rcx), a.rdx).to_u64())
+        EXP_GET_BEST_INTERFACE_EX => .Some(get_best_interface_ex(state, a.rcx, a.rdx).to_u64())
+        EXP_GET_NETWORK_PARAMS => .Some(get_network_params(state, a.rcx, a.rdx).to_u64())
+        EXP_GET_IP_ADDR_TABLE => {
+            .Some(get_ip_addr_table(state, a.rcx, a.rdx, low_u32(a.r8).cast_signed()).to_u64())
+        }
+        EXP_GET_NUMBER_OF_INTERFACES => .Some(get_number_of_interfaces(state, a.rcx).to_u64())
+        EXP_CONVERT_LUID_TO_NAME_A => {
+            .Some(convert_interface_luid_to_name_a(state, a.rcx, a.rdx, a.r8).to_u64())
+        }
+        EXP_CONVERT_LUID_TO_NAME_W => {
+            .Some(convert_interface_luid_to_name_w(state, a.rcx, a.rdx, a.r8).to_u64())
+        }
+        EXP_CONVERT_NAME_TO_LUID_A => {
+            .Some(convert_interface_name_to_luid_a(state, a.rcx, a.rdx).to_u64())
+        }
+        EXP_CONVERT_NAME_TO_LUID_W => {
+            .Some(convert_interface_name_to_luid_w(state, a.rcx, a.rdx).to_u64())
+        }
+        EXP_FREE_MIB_TABLE => {
+            free_mib_table(mut state, a.rcx)
+            .Some(0)
+        }
+
+        // psapi.dll
+        EXP_GET_PROCESS_MEMORY_INFO => {
+            .Some(i32_to_rax(get_process_memory_info(state, a.rcx, a.rdx, low_u32(a.r8))))
+        }
+        EXP_ENUM_PROCESSES => {
+            .Some(i32_to_rax(enum_processes(state, a.rcx, low_u32(a.rdx), a.r8)))
+        }
+        EXP_ENUM_PROCESS_MODULES => {
+            .Some(i32_to_rax(enum_process_modules(state, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        }
+        EXP_ENUM_PROCESS_MODULES_EX => {
+            let .Some(filt) = a.try_arg(4) else { return fail_bad_stack_arg_bool() }
+            .Some(i32_to_rax(enum_process_modules_ex(
+                state, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(filt),
+            )))
+        }
+        EXP_GET_MODULE_INFORMATION => {
+            .Some(i32_to_rax(get_module_information(state, a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        }
+        EXP_GET_MODULE_BASE_NAME_A => {
+            .Some(get_module_base_name_a(state, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        }
+        EXP_GET_MODULE_BASE_NAME_W => {
+            .Some(get_module_base_name_w(state, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        }
+        EXP_GET_MODULE_FILE_NAME_EX_A => {
+            .Some(get_module_file_name_ex_a(state, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        }
+        EXP_GET_MODULE_FILE_NAME_EX_W => {
+            .Some(get_module_file_name_ex_w(state, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        }
+        EXP_GET_PROCESS_IMAGE_FILE_NAME_A => {
+            .Some(get_process_image_file_name_a(state, a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        }
+        EXP_GET_PROCESS_IMAGE_FILE_NAME_W => {
+            .Some(get_process_image_file_name_w(state, a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        }
+        EXP_QUERY_WORKING_SET_EX => {
+            .Some(i32_to_rax(query_working_set_ex(a.rcx, a.rdx, low_u32(a.r8))))
+        }
+        EXP_EMPTY_WORKING_SET => .Some(i32_to_rax(empty_working_set(a.rcx)))
+        EXP_GET_PERFORMANCE_INFO => {
+            .Some(i32_to_rax(get_performance_info(state, a.rcx, low_u32(a.rdx))))
+        }
+
+        _ => .None
+    }
+}
+
+/// Dispatch an export registered at `(base, stride, va)` (also dispatching
+/// internal COM vtable tokens in `[DISPATCH_COM_BASE, DISPATCH_COM_END)`).
+pub fn dispatch_shell_misc_va(
+    mut state: ShellMiscState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    ProcessQueryHook,
+    SubclassCallback,
+    GuestCallHook,
+    ShellHostHook,
+} {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_shell_misc_id(mut state, id, a)
+    }
+    if va >= DISPATCH_COM_BASE && va < DISPATCH_COM_END {
+        let delta = va - DISPATCH_COM_BASE
+        if (delta % DISPATCH_STRIDE) == 0 {
+            let slot = low_u32(delta / DISPATCH_STRIDE)
+            return dispatch_owned_com_method(mut state, slot, a)
+        }
+    }
+    .None
+}
+
+/// Dispatch a token from the default `DISPATCH_BASE` / `DISPATCH_STRIDE` table
+/// (or an owned COM vtable method token) using `x86_interp.HostCall` registers
+/// and `[rsp + 0x20 + k * 8]` stack arguments.
+pub fn dispatch_shell_misc(
+    mut state: ShellMiscState,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    ProcessQueryHook,
+    SubclassCallback,
+    GuestCallHook,
+    ShellHostHook,
+} {
+    dispatch_shell_misc_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, args)
+}
+
+/// Dispatch an export by `(dll, key)` (supporting both named symbols and
+/// `comctl32` / `uxtheme` ordinals).
+pub fn dispatch_shell_misc_export(
+    mut state: ShellMiscState,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+    args: Win64Args,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    ProcessQueryHook,
+    SubclassCallback,
+    GuestCallHook,
+    ShellHostHook,
+} {
+    match key {
+        .Ordinal(ord) => {
+            let .Some(id) = export_id_by_ordinal(dll, ord) else { return .None }
+            dispatch_shell_misc_id(mut state, id, args)
+        }
+        .Name(sym) => {
+            let .Some(id) = export_id_by_name(sym) else { return .None }
+            let .Some(owner) = dll_for_export_id(id) else { return .None }
+            let norm = ascii_lower_str(dll)
+            let want = if norm.ends_with(".dll") { norm } else {
+                let s = norm
+                s.push(".dll")
+                s
+            }
+            if want != owner { return .None }
+            dispatch_shell_misc_id(mut state, id, args)
+        }
+    }
+}

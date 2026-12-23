@@ -1,0 +1,485 @@
+/// Clean-room MIT/Apache-2.0 `userenv.dll` core exports per Microsoft Learn:
+/// - `GetUserProfileDirectory{A,W}`
+/// - `GetProfilesDirectory{A,W}`
+/// - `GetAllUsersProfileDirectory{A,W}`
+/// - `GetDefaultUserProfileDirectory{A,W}`
+/// - `CreateEnvironmentBlock` / `DestroyEnvironmentBlock` (sorted double-NUL
+///   UTF-16LE block allocated from `ShellMiscState`'s lazy `GuestHeap`)
+/// - `ExpandEnvironmentStringsForUser{A,W}`
+/// - `LoadUserProfile{A,W}` / `UnloadUserProfile` (honest `ERROR_NOT_SUPPORTED`)
+///
+/// All default paths and account names are strictly game-agnostic and never
+/// expose the host machine's username or filesystem layout. `userenv.dll`
+/// intentionally does not export `RegOpenKeyExW` or other `advapi32` symbols.
+namespace win32_shell_misc
+
+/// Exact byte size of Win64 `PROFILEINFOA` / `PROFILEINFOW` (`56` bytes).
+pub const PROFILEINFO_SIZE: u32 = 56
+
+// ---------------------------------------------------------------------------
+// Profile directory queries (two-call sizing, `*lpcchSize` includes NUL)
+// ---------------------------------------------------------------------------
+
+priv fn copy_profile_dir_w(
+    dir: str,
+    buf_va: u64,
+    lpcch_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpcch_size_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(cap_u32) = guest_read_u32(lpcch_size_va) else {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let required = utf16_len(dir) + 1
+    let req_u32 = saturating_u32(required)
+    if buf_va == 0 || cap_u32.to_u64() < required {
+        let _ = guest_write_u32(lpcch_size_va, req_u32)
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    match (try win32_rt_base.write_wstr_u16(buf_va, cap_u32.to_u64(), dir)) {
+        .Ok(_) => {
+            let _ = guest_write_u32(lpcch_size_va, req_u32)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn copy_profile_dir_a(
+    dir: str,
+    buf_va: u64,
+    lpcch_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpcch_size_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(cap_u32) = guest_read_u32(lpcch_size_va) else {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let required = dir.len() + 1
+    let req_u32 = saturating_u32(required)
+    if buf_va == 0 || cap_u32.to_u64() < required {
+        let _ = guest_write_u32(lpcch_size_va, req_u32)
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    match (try win32_rt_base.write_cstr_u8(buf_va, cap_u32.to_u64(), dir)) {
+        .Ok(_) => {
+            let _ = guest_write_u32(lpcch_size_va, req_u32)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `GetUserProfileDirectoryA(hToken, lpProfileDir, lpcchSize) -> BOOL`.
+pub fn get_user_profile_directory_a(
+    state: ShellMiscState,
+    h_token: u64,
+    buf_va: u64,
+    lpcch_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_token == 0 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    copy_profile_dir_a(state.config.profile_dir, buf_va, lpcch_size_va)
+}
+
+/// `GetUserProfileDirectoryW(hToken, lpProfileDir, lpcchSize) -> BOOL`.
+pub fn get_user_profile_directory_w(
+    state: ShellMiscState,
+    h_token: u64,
+    buf_va: u64,
+    lpcch_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_token == 0 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    copy_profile_dir_w(state.config.profile_dir, buf_va, lpcch_size_va)
+}
+
+/// `GetProfilesDirectoryA(lpProfileDir, lpcchSize) -> BOOL`.
+pub fn get_profiles_directory_a(
+    state: ShellMiscState,
+    buf_va: u64,
+    lpcch_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    copy_profile_dir_a(state.config.profiles_dir, buf_va, lpcch_size_va)
+}
+
+/// `GetProfilesDirectoryW(lpProfileDir, lpcchSize) -> BOOL`.
+pub fn get_profiles_directory_w(
+    state: ShellMiscState,
+    buf_va: u64,
+    lpcch_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    copy_profile_dir_w(state.config.profiles_dir, buf_va, lpcch_size_va)
+}
+
+/// `GetAllUsersProfileDirectoryA(lpProfileDir, lpcchSize) -> BOOL`.
+pub fn get_all_users_profile_directory_a(
+    state: ShellMiscState,
+    buf_va: u64,
+    lpcch_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    copy_profile_dir_a(state.config.all_users_profile_dir, buf_va, lpcch_size_va)
+}
+
+/// `GetAllUsersProfileDirectoryW(lpProfileDir, lpcchSize) -> BOOL`.
+pub fn get_all_users_profile_directory_w(
+    state: ShellMiscState,
+    buf_va: u64,
+    lpcch_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    copy_profile_dir_w(state.config.all_users_profile_dir, buf_va, lpcch_size_va)
+}
+
+/// `GetDefaultUserProfileDirectoryA(lpProfileDir, lpcchSize) -> BOOL`.
+pub fn get_default_user_profile_directory_a(
+    state: ShellMiscState,
+    buf_va: u64,
+    lpcch_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    copy_profile_dir_a(state.config.default_user_profile_dir, buf_va, lpcch_size_va)
+}
+
+/// `GetDefaultUserProfileDirectoryW(lpProfileDir, lpcchSize) -> BOOL`.
+pub fn get_default_user_profile_directory_w(
+    state: ShellMiscState,
+    buf_va: u64,
+    lpcch_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    copy_profile_dir_w(state.config.default_user_profile_dir, buf_va, lpcch_size_va)
+}
+
+// ---------------------------------------------------------------------------
+// Environment block creation, destruction, and expansion
+// ---------------------------------------------------------------------------
+
+priv fn join_win_path(base: str, suffix: str) -> str {
+    let out: str = base.clone()
+    if !out.ends_with("\\") && !out.ends_with("/") {
+        out.push("\\")
+    }
+    out.push(suffix)
+    out
+}
+
+priv fn split_drive_and_path(profile_dir: str) -> (str, str) {
+    if profile_dir.len() >= 2 && profile_dir.byte(1) == ':' {
+        let drive = profile_dir[0..2].clone()
+        let rest = if profile_dir.len() > 2 { profile_dir[2..profile_dir.len()].clone() } else { "\\" }
+        return (drive, rest)
+    }
+    ("C:", profile_dir.clone())
+}
+
+priv fn upsert_env_entry(mut entries: Vec<(str, str)>, key: str, value: str, overwrite: bool) {
+    if key.is_empty() { return }
+    for i in 0..entries.len() {
+        if win32_rt_base.ascii_eq_ignore_case(entries[i].0, key) {
+            if overwrite {
+                entries[i] = (key.clone(), value.clone())
+            }
+            return
+        }
+    }
+    entries.push((key.clone(), value.clone()))
+}
+
+priv fn build_user_env(
+    state: ShellMiscState,
+    include_user: bool,
+    inherit: bool,
+) -> Vec<(str, str)> needs { ProcessQueryHook } {
+    let entries: Vec<(str, str)> = Vec.with_capacity(24)
+    if inherit {
+        for i in 0..state.process_env.len() {
+            upsert_env_entry(mut entries, state.process_env[i].0, state.process_env[i].1, true)
+        }
+        let hooked = ProcessQueryHook.snapshot_env()
+        for i in 0..hooked.len() {
+            upsert_env_entry(mut entries, hooked[i].0, hooked[i].1, true)
+        }
+    }
+    let cfg = state.config
+    let (home_drive, home_path) = split_drive_and_path(cfg.profile_dir)
+    upsert_env_entry(mut entries, "ALLUSERSPROFILE", cfg.all_users_profile_dir, false)
+    upsert_env_entry(mut entries, "COMPUTERNAME", cfg.computer_name, false)
+    upsert_env_entry(mut entries, "OS", "Windows_NT", false)
+    upsert_env_entry(mut entries, "PUBLIC", join_win_path(cfg.profiles_dir, "Public"), false)
+    upsert_env_entry(mut entries, "SYSTEMDRIVE", "C:", false)
+    upsert_env_entry(mut entries, "SYSTEMROOT", "C:\\Windows", false)
+    upsert_env_entry(mut entries, "WINDIR", "C:\\Windows", false)
+    if include_user {
+        let local_app = join_win_path(cfg.profile_dir, "AppData\\Local")
+        let temp_dir = join_win_path(local_app, "Temp")
+        upsert_env_entry(mut entries, "APPDATA", join_win_path(cfg.profile_dir, "AppData\\Roaming"), false)
+        upsert_env_entry(mut entries, "HOMEDRIVE", home_drive, false)
+        upsert_env_entry(mut entries, "HOMEPATH", home_path, false)
+        upsert_env_entry(mut entries, "LOCALAPPDATA", local_app, false)
+        upsert_env_entry(mut entries, "TEMP", temp_dir, false)
+        upsert_env_entry(mut entries, "TMP", temp_dir, false)
+        upsert_env_entry(mut entries, "USERNAME", cfg.username, false)
+        upsert_env_entry(mut entries, "USERPROFILE", cfg.profile_dir, false)
+    } else {
+        upsert_env_entry(mut entries, "TEMP", "C:\\Windows\\TEMP", false)
+        upsert_env_entry(mut entries, "TMP", "C:\\Windows\\TEMP", false)
+    }
+    // Sort ascending by ASCII case-insensitive variable name (insertion sort).
+    let n = entries.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && ascii_cmp_ignore_case(entries[j - 1].0, entries[j].0) > 0 {
+            let tmp = entries[j - 1].clone()
+            entries[j - 1] = entries[j].clone()
+            entries[j] = move tmp
+            j -= 1
+        }
+        i += 1
+    }
+    entries
+}
+
+/// `CreateEnvironmentBlock(LPVOID *lpEnvironment, HANDLE hToken, BOOL bInherit) -> BOOL`.
+/// Allocates a sorted, double-NUL-terminated UTF-16LE block from `ShellMiscState`'s
+/// owned `GuestHeap`. Call `DestroyEnvironmentBlock` to release it.
+pub fn create_environment_block(
+    mut state: ShellMiscState,
+    lp_environment_va: u64,
+    _h_token: u64,
+    b_inherit: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if lp_environment_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = guest_write_u64(lp_environment_va, 0)
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let entries = build_user_env(state, true, b_inherit != 0)
+    let out = std.bytes.Bytes.new()
+    if entries.is_empty() {
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+    } else {
+        for i in 0..entries.len() {
+            port_bytes.encode_utf16_le_into(entries[i].0, mut out)
+            out.push_u16_le(0x003Du16) // '='
+            port_bytes.encode_utf16_le_into(entries[i].1, mut out)
+            out.push_u16_le(0u16)
+        }
+        out.push_u16_le(0u16)
+    }
+    let .Some(va) = state_heap_alloc(mut state, out.len(), false) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if !guest_write_exact(va, out.view_of()) {
+        let _ = state_heap_free(mut state, va)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let _ = state.env_blocks.insert(va)
+    if !guest_write_u64(lp_environment_va, va) {
+        let _ = state.env_blocks.remove(va)
+        let _ = state_heap_free(mut state, va)
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `DestroyEnvironmentBlock(LPVOID lpEnvironment) -> BOOL`.
+pub fn destroy_environment_block(
+    mut state: ShellMiscState,
+    lp_environment_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || lp_environment_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !state.env_blocks.remove(lp_environment_va) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = state_heap_free(mut state, lp_environment_va)
+    WIN32_TRUE
+}
+
+priv fn lookup_env_value(entries: [(str, str)], name: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if win32_rt_base.ascii_eq_ignore_case(entries[i].0, name) {
+            return .Some(entries[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Expand `%VAR%` references using ASCII case-insensitive lookup; `%%`, unclosed
+/// `%`, and unknown `%NAME%` spans are preserved verbatim per Microsoft Learn.
+priv fn expand_env_text(src: str, entries: [(str, str)]) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '%' {
+            let close = std.text.find_byte_in(src, i + 1, n, '%')
+            if close < n {
+                if close == i + 1 {
+                    out.push_byte('%')
+                    out.push_byte('%')
+                } else {
+                    let key = src[i + 1..close]
+                    match lookup_env_value(entries, key) {
+                        .Some(val) => out.push_str(val)
+                        .None => out.push_str(src[i..close + 1])
+                    }
+                }
+                i = close + 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? src.clone()
+}
+
+/// `ExpandEnvironmentStringsForUserW(hToken, lpSrc, lpDest, dwSize) -> BOOL`.
+/// Sets `ERROR_INSUFFICIENT_BUFFER` and returns `FALSE` when `dwSize` is smaller
+/// than the expanded UTF-16 code-unit length plus terminating NUL.
+pub fn expand_environment_strings_for_user_w(
+    state: ShellMiscState,
+    h_token: u64,
+    src_va: u64,
+    dest_va: u64,
+    dw_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if src_va == 0 || (dest_va == 0 && dw_size > 0u32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(src) = guest_read_wstr(src_va) else {
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let entries = build_user_env(state, h_token != 0, true)
+    let expanded = expand_env_text(src, entries.view_of())
+    let required = utf16_len(expanded) + 1
+    if dest_va == 0 || dw_size.to_u64() < required {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    match (try win32_rt_base.write_wstr_u16(dest_va, dw_size.to_u64(), expanded)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `ExpandEnvironmentStringsForUserA(hToken, lpSrc, lpDest, dwSize) -> BOOL`.
+pub fn expand_environment_strings_for_user_a(
+    state: ShellMiscState,
+    h_token: u64,
+    src_va: u64,
+    dest_va: u64,
+    dw_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if src_va == 0 || (dest_va == 0 && dw_size > 0u32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(src) = guest_read_cstr(src_va) else {
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let entries = build_user_env(state, h_token != 0, true)
+    let expanded = expand_env_text(src, entries.view_of())
+    let required = expanded.len() + 1
+    if dest_va == 0 || dw_size.to_u64() < required {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    match (try win32_rt_base.write_cstr_u8(dest_va, dw_size.to_u64(), expanded)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            WIN32_FALSE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Profile hive load/unload (honest `ERROR_NOT_SUPPORTED`)
+// ---------------------------------------------------------------------------
+
+priv fn load_user_profile_common(
+    h_token: u64,
+    profile_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_token == 0 || profile_info_va == 0 || !checked_va_span(profile_info_va, PROFILEINFO_SIZE.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(dw_size) = guest_read_u32(profile_info_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if dw_size != PROFILEINFO_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = guest_write_u64(profile_info_va + 48, 0)
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+/// `LoadUserProfileA(hToken, lpProfileInfo) -> BOOL` (honest `ERROR_NOT_SUPPORTED`).
+pub fn load_user_profile_a(
+    h_token: u64,
+    profile_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    load_user_profile_common(h_token, profile_info_va)
+}
+
+/// `LoadUserProfileW(hToken, lpProfileInfo) -> BOOL` (honest `ERROR_NOT_SUPPORTED`).
+pub fn load_user_profile_w(
+    h_token: u64,
+    profile_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    load_user_profile_common(h_token, profile_info_va)
+}
+
+/// `UnloadUserProfile(hToken, hProfile) -> BOOL` (honest `ERROR_NOT_SUPPORTED`).
+pub fn unload_user_profile(
+    h_token: u64,
+    h_profile: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_token == 0 || h_profile == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}

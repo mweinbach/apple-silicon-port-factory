@@ -1,0 +1,1331 @@
+/// Comprehensive unit, unaligned-buffer (`+1`), and Win64 ABI dispatch tests
+/// for `win32_shell_misc` covering all 7 DLLs (`comctl32`, `shcore`, `userenv`,
+/// `uxtheme`, `dwmapi`, `iphlpapi`, `psapi`) plus assertions mirroring every
+/// relevant probe in `crates/port-loader/tests/os_guests/win32_services.c` and
+/// `win32_bindings.c`.
+///
+/// Every test frees all allocated guest pages, calls `ShellMiscState.destroy()`,
+/// and restores `win32_rt_base`'s `TLS_SLOT_LAST_ERROR` (slot `3`).
+namespace win32_shell_misc
+
+priv const SENTINEL: u8 = 0x5Au8
+priv const PAGE_MIN: u64 = 16 * 1024
+
+priv fn alloc_test_region(min_bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0 { 4096 } else { ps }
+    let aligned = (try port_bytes.align_up_u64(if min_bytes == 0 { eff_ps } else { min_bytes }, eff_ps)).ok() ?? eff_ps
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0, aligned, port_guest_mem.PROT_RW, 0)
+    assert base != 0
+    port_guest_mem.GuestMemSys.fill(base, SENTINEL, aligned)
+    (base, aligned)
+}
+
+priv fn free_test_region(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if base != 0 && len != 0 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(base, len)
+    }
+}
+
+priv fn rd_u8_raw(va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(va)
+}
+
+priv fn wr_u8_raw(va: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(va, v)
+}
+
+priv fn write_wstr_test(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    assert guest_write_exact(va, enc.view_of())
+}
+
+priv fn write_cstr_test(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > 0 {
+        assert guest_write_exact(va, raw.view_of())
+    }
+    wr_u8_raw(va + raw.len(), 0u8)
+}
+
+priv fn assert_resolve_fn(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+) -> u64 {
+    match (try reg.resolve(dll, key)) {
+        .Ok(.FnPtr(va)) => va
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn assert_not_found_export(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+) {
+    match (try reg.resolve(dll, key)) {
+        .Err(.NotFound) => {}
+        _ => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test service layers
+// ---------------------------------------------------------------------------
+
+priv const TEST_SUBCLASS_PFN1: u64 = 0x1_4000_1100
+priv const TEST_SUBCLASS_PFN2: u64 = 0x1_4000_2200
+priv const TEST_DPA_CMP_PFN: u64 = 0x1_4000_3300
+priv const TEST_DPA_COOKIE: u64 = 0x1234_0000_89AB_CDEF
+priv const TEST_COM_QI: u64 = 0x1_4000_4400
+priv const TEST_COM_ADDREF: u64 = 0x1_4000_4410
+priv const TEST_COM_RELEASE: u64 = 0x1_4000_4420
+priv const TEST_COM_QS: u64 = 0x1_4000_4430
+priv const TEST_THREAD_PROC: u64 = 0x1_4000_5500
+priv const TEST_ABORT_CB: u64 = 0x1_4000_5510
+priv const TEST_START_CB: u64 = 0x1_4000_5520
+priv const TEST_BAD_ICON: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const TEST_PROC_HANDLE: u64 = 0x0000_0000_0000_0444
+
+priv const SERVICE_ID_BYTES: [u8; 16] = [
+    0x45, 0x23, 0x00, 0x00, 0x34, 0x12, 0x78, 0x56,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+]
+priv const PROVIDER_ID_BYTES: [u8; 16] = [
+    0xC1, 0x40, 0x51, 0x6D, 0x36, 0x74, 0xCE, 0x11,
+    0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA,
+]
+
+priv layer TestSubclassLayer: SubclassCallback {
+    fn call_subclass(
+        pfn_va: u64,
+        _hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        uid: u64,
+        ref_data: u64,
+    ) -> u64 {
+        pfn_va + msg.to_u64() + wparam + lparam + uid + ref_data
+    }
+    fn call_def_wnd_proc(_hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
+        0xDEAD_0000 + msg.to_u64() + wparam + lparam
+    }
+}
+
+/// Guest callback layer supporting `DPA_Sort` integer comparison and the
+/// `win32_services.c` `service_provider` mock COM object layout:
+///   [0..8]   vtbl
+///   [8..12]  refs (u32)
+///   [12..16] reentered (u32)
+///   [16..24] slot_va (u64)
+priv layer TestGuestCallLayer: GuestCallHook needs { port_guest_mem.GuestMemSys } {
+    fn call4(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        if fn_va == TEST_DPA_CMP_PFN {
+            if a2 != TEST_DPA_COOKIE {
+                return .Some(0)
+            }
+            let va = (guest_read_u32(a0) ?? 0u32).cast_signed()
+            let vb = (guest_read_u32(a1) ?? 0u32).cast_signed()
+            let diff = va - vb
+            return .Some(diff.cast_unsigned().to_u64())
+        }
+        if fn_va == TEST_COM_ADDREF {
+            let cur = guest_read_u32(a0 + 8) ?? 0u32
+            let next = cur + 1u32
+            let _ = guest_write_u32(a0 + 8, next)
+            return .Some(next.to_u64())
+        }
+        if fn_va == TEST_COM_RELEASE {
+            let slot = guest_read_u64(a0 + 16) ?? 0
+            if slot != 0 {
+                let cur_ptr = guest_read_u64(slot) ?? 1
+                if cur_ptr == 0 {
+                    let _ = guest_write_u32(a0 + 12, 1u32)
+                }
+            }
+            let cur = guest_read_u32(a0 + 8) ?? 0u32
+            let next = if cur > 0u32 { cur - 1u32 } else { 0u32 }
+            let _ = guest_write_u32(a0 + 8, next)
+            return .Some(next.to_u64())
+        }
+        if fn_va == TEST_COM_QI {
+            let _ = guest_write_u64(a2, 0)
+            let .Some(iid) = read_guest_guid16(a1) else { return .Some(i32_to_rax(E_NOINTERFACE)) }
+            if !guid_eq_bytes(iid, PROVIDER_ID_BYTES) {
+                return .Some(i32_to_rax(E_NOINTERFACE))
+            }
+            let _ = guest_write_u64(a2, a0)
+            let cur = guest_read_u32(a0 + 8) ?? 0u32
+            let _ = guest_write_u32(a0 + 8, cur + 1u32)
+            return .Some(i32_to_rax(S_OK))
+        }
+        if fn_va == TEST_COM_QS {
+            let _ = guest_write_u64(a3, 0)
+            let .Some(sid) = read_guest_guid16(a1) else { return .Some(i32_to_rax(E_NOINTERFACE)) }
+            if !guid_eq_bytes(sid, SERVICE_ID_BYTES) {
+                return .Some(i32_to_rax(E_NOINTERFACE))
+            }
+            let .Some(iid) = read_guest_guid16(a2) else { return .Some(i32_to_rax(E_NOINTERFACE)) }
+            if !guid_eq_bytes(iid, PROVIDER_ID_BYTES) {
+                return .Some(i32_to_rax(E_NOINTERFACE))
+            }
+            let _ = guest_write_u64(a3, a0)
+            let cur = guest_read_u32(a0 + 8) ?? 0u32
+            let _ = guest_write_u32(a0 + 8, cur + 1u32)
+            return .Some(i32_to_rax(S_OK))
+        }
+        .None
+    }
+}
+
+priv layer TestShellHostLayer: ShellHostHook needs { port_guest_mem.GuestMemSys } {
+    fn spawn_shell_thread(
+        _thread_proc: u64,
+        param: u64,
+        _flags: u32,
+        sync_callback: u64,
+        _inherited_thread_ref: u64,
+        _inherited_process_ref: u64,
+    ) -> Option<u64> {
+        if sync_callback == TEST_ABORT_CB {
+            return .None
+        }
+        if param != 0 {
+            // Record `phase = 1` at `param` to mimic `start_worker`.
+            let _ = guest_write_u32(param, 1u32)
+        }
+        .Some(0x0000_0000_0000_0774)
+    }
+    fn mirror_icon(hicon: u64) -> Option<u64> {
+        if hicon == 0 || hicon == TEST_BAD_ICON {
+            return .None
+        }
+        .Some(hicon ^ 0x0000_0000_0000_0080)
+    }
+    fn destroy_icon(_hicon: u64) {}
+}
+
+priv layer TestProcessQueryLayer: ProcessQueryHook {
+    fn query_memory(process_handle: u64) -> Option<ProcessMemorySnapshot> {
+        if process_handle != TEST_PROC_HANDLE { return .None }
+        .Some(ProcessMemorySnapshot {
+            page_fault_count: 42
+            peak_working_set_size: 9_000
+            working_set_size: 8_000
+            quota_peak_paged_pool_usage: 700
+            quota_paged_pool_usage: 600
+            quota_peak_non_paged_pool_usage: 500
+            quota_non_paged_pool_usage: 400
+            pagefile_usage: 3_000
+            peak_pagefile_usage: 4_000
+            private_usage: 2_500
+        })
+    }
+    fn enum_processes() -> Option<Vec<u32>> {
+        .Some([100u32, 200u32, 300u32])
+    }
+    fn enum_modules(process_handle: u64, filter_flag: u32) -> Option<Vec<ModuleSnapshot>> {
+        if process_handle != TEST_PROC_HANDLE { return .None }
+        let m64 = ModuleSnapshot {
+            base_of_dll: 0x1_4000_0000
+            size_of_image: 0x2_0000
+            entry_point: 0x1_4000_1200
+            is_32bit: false
+            base_name: "host.exe"
+            file_name: "C:\\bin\\host.exe"
+            nt_image_path: "\\Device\\HarddiskVolume2\\bin\\host.exe"
+        }
+        let m32 = ModuleSnapshot {
+            base_of_dll: 0x0_7000_0000
+            size_of_image: 0x1_0000
+            entry_point: 0x0_7000_0500
+            is_32bit: true
+            base_name: "plug32.dll"
+            file_name: "C:\\bin\\plug32.dll"
+            nt_image_path: "\\Device\\HarddiskVolume2\\bin\\plug32.dll"
+        }
+        match filter_flag {
+            LIST_MODULES_32BIT => .Some([m32])
+            LIST_MODULES_64BIT => .Some([m64])
+            _ => .Some([m64, m32])
+        }
+    }
+    fn query_performance() -> Option<PerformanceSnapshot> {
+        .Some(PerformanceSnapshot {
+            commit_total: 11
+            commit_limit: 22
+            commit_peak: 33
+            physical_total: 44
+            physical_available: 55
+            system_cache: 66
+            kernel_total: 77
+            kernel_paged: 88
+            kernel_nonpaged: 99
+            page_size: 4096
+            handle_count: 123
+            process_count: 3
+            thread_count: 9
+        })
+    }
+    fn is_valid_process_handle(process_handle: u64) -> Option<bool> {
+        .Some(process_handle == TEST_PROC_HANDLE || process_handle == CURRENT_PROCESS_HANDLE)
+    }
+    fn snapshot_env() -> Vec<(str, str)> {
+        [("HookedVar", "hook_val")]
+    }
+}
+
+priv fn make_synthetic_eth() -> NetworkAdapterConfig {
+    let mac: [u8; 8] = [0x02u8, 0x00u8, 0x5Eu8, 0x00u8, 0x53u8, 0x01u8, 0x00u8, 0x00u8]
+    NetworkAdapterConfig {
+        if_index: 7
+        if_type: IF_TYPE_ETHERNET_CSMACD
+        net_luid_index: 32768
+        luid_name: "ethernet_32768"
+        adapter_name: "{00000000-0000-0000-0000-000000000007}"
+        description: "Synthetic Ethernet Adapter"
+        friendly_name: "Ethernet"
+        dns_suffix: "example.invalid"
+        phys_addr: mac
+        phys_addr_len: 6
+        mtu: 1500
+        oper_status: IF_OPER_STATUS_UP
+        admin_status: 1
+        link_speed_bps: 1_000_000_000
+        metric: 25
+        dhcp_enabled: true
+        has_ipv4: true
+        ipv4_addr: [192u8, 0u8, 2u8, 10u8]
+        ipv4_mask: [255u8, 255u8, 255u8, 0u8]
+        ipv4_prefix_len: 24u8
+        ipv4_gateway: [192u8, 0u8, 2u8, 1u8]
+        has_ipv6: false
+        ipv6_addr: [0u8; 16]
+        ipv6_prefix_len: 0u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Registry, constants, ordinals, and API-set redirection
+// ---------------------------------------------------------------------------
+
+test "registry covers all seven dlls ordinals and api sets" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_5348_4D00_0000
+    assert DISPATCH_STRIDE == 16
+    assert COMCTL32_EXPORT_COUNT + SHCORE_EXPORT_COUNT + USERENV_EXPORT_COUNT
+        + UXTHEME_EXPORT_COUNT + DWMAPI_EXPORT_COUNT + IPHLPAPI_EXPORT_COUNT
+        + PSAPI_EXPORT_COUNT == TOTAL_EXPORT_COUNT
+    assert TOTAL_EXPORT_COUNT == 107
+
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0, 16)) is .Err(.NullBase)
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 8, 16)) is .Err(.AddressOverflow)
+    assert bad_reg.builtin_count() == 0
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg)
+    assert reg.dll_count() == 7
+
+    // Every non-ordinal-only export resolves uniquely with matching ID round-trip.
+    for i in 0u64..TOTAL_EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(dll) = dll_for_export_id(id) else { assert false; continue }
+        let expected_va = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, expected_va) == .Some(id)
+        if !is_ordinal_only_export(id) {
+            let va = assert_resolve_fn(reg, dll, .Name(EXPORT_NAMES[i].clone()))
+            assert va == expected_va
+        } else {
+            assert_not_found_export(reg, dll, .Name(EXPORT_NAMES[i].clone()))
+        }
+        if ordinal_for_export_id(id) is .Some(ord) {
+            let va = assert_resolve_fn(reg, dll, .Ordinal(ord))
+            assert va == expected_va
+        }
+    }
+
+    // win32_services.c: API sets and ordinal identities.
+    let dpa_create_contract = assert_resolve_fn(reg, "ext-ms-win-shell-comctl32-da-l1-1-0.dll", .Name("DPA_Create"))
+    let dpa_create_ord = assert_resolve_fn(reg, "comctl32.dll", .Ordinal(328))
+    assert dpa_create_contract == dpa_create_ord
+    assert assert_resolve_fn(reg, "comctl32.dll", .Name("DPA_Sort"))
+        == assert_resolve_fn(reg, "comctl32.dll", .Ordinal(338))
+    assert assert_resolve_fn(reg, "api-ms-win-shcore-comhelpers-l1-1-0.dll", .Name("IUnknown_QueryService"))
+        == assert_resolve_fn(reg, "shcore.dll", .Name("IUnknown_QueryService"))
+
+    // win32_services.c: userenv.dll must not export RegOpenKeyExW.
+    assert_not_found_export(reg, "userenv.dll", .Name("RegOpenKeyExW"))
+
+    // win32_services.c: uxtheme.dll ordinal 61 == OpenThemeDataEx; #17 is noname stub only.
+    let open_ex = assert_resolve_fn(reg, "uxtheme.dll", .Name("OpenThemeDataEx"))
+    assert assert_resolve_fn(reg, "uxtheme.dll", .Ordinal(61)) == open_ex
+    assert_not_found_export(reg, "uxtheme.dll", .Ordinal(2521))
+    assert_not_found_export(reg, "uxtheme.dll", .Name("OpenThemeFileFromData"))
+    assert_not_found_export(reg, "uxtheme.dll", .Name("#17"))
+    match (try reg.resolve_ordinal("uxtheme.dll", 17)) {
+        .Ok(.WineStub { module, key, syscall }) => {
+            assert module == "uxtheme.dll"
+            assert key == .Ordinal(17)
+            assert !syscall
+        }
+        _ => assert false
+    }
+
+    // Dark-mode ordinals 132/133/135/136 are ordinal-only and distinct.
+    let o132 = assert_resolve_fn(reg, "uxtheme.dll", .Ordinal(132))
+    let o133 = assert_resolve_fn(reg, "uxtheme.dll", .Ordinal(133))
+    let o135 = assert_resolve_fn(reg, "uxtheme.dll", .Ordinal(135))
+    let o136 = assert_resolve_fn(reg, "uxtheme.dll", .Ordinal(136))
+    assert o132 != o133 && o133 != o135 && o135 != o136
+    assert_not_found_export(reg, "uxtheme.dll", .Name("ShouldAppsUseDarkMode"))
+
+    // Boundary checks on export_id_from_va.
+    assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE - DISPATCH_STRIDE).is_none()
+    assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE + 1).is_none()
+    assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_END).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 2. comctl32.dll tests
+// ---------------------------------------------------------------------------
+
+test "comctl32 init version taskdialog subclass imagelist and unaligned buffers" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let saved_err = get_last_error()
+        set_last_error(0)
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        let st = ShellMiscState.default_state()
+
+        // InitCommonControls / InitCommonControlsEx at unaligned +1.
+        init_common_controls()
+        assert init_common_controls_ex(0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        let icc_va = base + 1
+        assert guest_write_u32(icc_va, 12u32)
+        assert init_common_controls_ex(icc_va) == WIN32_FALSE
+        assert guest_write_u32(icc_va, 8u32)
+        assert guest_write_u32(icc_va + 4, 0xFFFFu32)
+        assert init_common_controls_ex(icc_va) == WIN32_TRUE
+        assert rd_u8_raw(base) == SENTINEL && rd_u8_raw(icc_va + 8) == SENTINEL
+
+        // DllGetVersion: 20 B and 32 B at unaligned +1.
+        assert dll_get_version(0) == E_INVALIDARG
+        let dvi_va = base + 65
+        assert guest_write_u32(dvi_va, 16u32)
+        assert dll_get_version(dvi_va) == E_INVALIDARG
+        assert guest_write_u32(dvi_va, 20u32)
+        assert dll_get_version(dvi_va) == S_OK
+        assert guest_read_u32(dvi_va + 4) == .Some(6u32)
+        assert guest_read_u32(dvi_va + 8) == .Some(10u32)
+        assert guest_read_u32(dvi_va + 16) == .Some(DLLVER_PLATFORM_NT)
+        assert rd_u8_raw(dvi_va - 1) == SENTINEL && rd_u8_raw(dvi_va + 20) == SENTINEL
+
+        assert guest_write_u32(dvi_va, 32u32)
+        assert dll_get_version(dvi_va) == S_OK
+        assert guest_read_u32(dvi_va + 20) == .Some(0u32)
+        let expected_ull: u64 = (6u64 << 48) | (10u64 << 32) | (COMCTL32_BUILD_NUMBER.to_u64() << 16)
+        assert guest_read_u64(dvi_va + 24) == .Some(expected_ull)
+        assert rd_u8_raw(dvi_va + 32) == SENTINEL
+
+        // TaskDialog (8 args via [rsp + 0x20 + k*8]) and TaskDialogIndirect.
+        let rsp = base + 0x200
+        assert write_win64_stack_arg(rsp, 0, 0)
+        assert write_win64_stack_arg(rsp, 1, 1)
+        assert write_win64_stack_arg(rsp, 2, 0)
+        assert write_win64_stack_arg(rsp, 3, base + 0x301)
+        let td_args = Win64Args.from_host_call(0, 0, 0, 0, rsp)
+        assert dispatch_shell_misc(mut st, export_token(EXP_TASK_DIALOG), td_args) == .Some(i32_to_rax(E_NOTIMPL))
+        assert task_dialog_indirect(0, 0, 0, 0) == E_INVALIDARG
+        assert task_dialog_indirect(base + 0x100, 0, 0, 0) == E_NOTIMPL
+
+        // SetWindowSubclass / GetWindowSubclass / RemoveWindowSubclass / DefSubclassProc.
+        let hwnd: u64 = 0x5700_0000_0000_0100
+        let ref_out_va = base + 0x401
+        assert set_window_subclass(mut st, 0, TEST_SUBCLASS_PFN1, 1, 10) == WIN32_FALSE
+        assert set_window_subclass(mut st, hwnd, TEST_SUBCLASS_PFN1, 1, 111) == WIN32_TRUE
+        assert set_window_subclass(mut st, hwnd, TEST_SUBCLASS_PFN2, 2, 222) == WIN32_TRUE
+        // Update ref_data in place.
+        assert set_window_subclass(mut st, hwnd, TEST_SUBCLASS_PFN1, 1, 333) == WIN32_TRUE
+        assert get_window_subclass(st, hwnd, TEST_SUBCLASS_PFN1, 1, ref_out_va) == WIN32_TRUE
+        assert guest_read_u64(ref_out_va) == .Some(333)
+        assert rd_u8_raw(ref_out_va - 1) == SENTINEL && rd_u8_raw(ref_out_va + 8) == SENTINEL
+        // Missing subclass zeroes *pdwRefData.
+        assert get_window_subclass(st, hwnd, TEST_SUBCLASS_PFN1, 99, ref_out_va) == WIN32_FALSE
+        assert guest_read_u64(ref_out_va) == .Some(0)
+        // Default SubclassCallback returns 0; custom layer computes value.
+        assert def_subclass_proc(mut st, hwnd, 0x0010u32, 1, 2) == 0
+        provide { TestSubclassLayer } {
+            assert dispatch_subclass_message(mut st, hwnd, 5u32, 10, 20)
+                == TEST_SUBCLASS_PFN2 + 5 + 10 + 20 + 2 + 222
+            assert def_subclass_proc(mut st, hwnd, 7u32, 1, 2) == 0xDEAD_0000 + 7 + 1 + 2
+        }
+        assert remove_window_subclass(mut st, hwnd, TEST_SUBCLASS_PFN1, 1) == WIN32_TRUE
+        assert remove_window_subclass(mut st, hwnd, TEST_SUBCLASS_PFN1, 1) == WIN32_FALSE
+        assert get_window_subclass(st, hwnd, TEST_SUBCLASS_PFN2, 2, ref_out_va) == WIN32_TRUE
+        assert guest_read_u64(ref_out_va) == .Some(222)
+        assert remove_window_subclass(mut st, hwnd, TEST_SUBCLASS_PFN2, 2) == WIN32_TRUE
+
+        // ImageList_* (5th arg cGrow via dispatch_shell_misc stack slot 0).
+        assert image_list_create(mut st, 0, 16, 0, 1, 1) == 0
+        assert image_list_create(mut st, 16, -1, 0, 1, 1) == 0
+        assert write_win64_stack_arg(rsp, 0, 4)
+        let il_args = Win64Args.from_host_call(24, 32, 0x20, 2, rsp)
+        let .Some(himl) = dispatch_shell_misc(mut st, export_token(EXP_IMAGE_LIST_CREATE), il_args) else {
+            assert false
+            return
+        }
+        assert himl != 0 && has_handle_tag(himl, IMAGELIST_HANDLE_TAG)
+        assert st.live_image_list_count() == 1
+        assert image_list_get_image_count(st, himl) == 0
+        let cx_va = base + 0x501
+        let cy_va = base + 0x509
+        assert image_list_get_icon_size(st, himl, cx_va, cy_va) == WIN32_TRUE
+        assert guest_read_u32(cx_va) == .Some(24u32)
+        assert guest_read_u32(cy_va) == .Some(32u32)
+        assert image_list_destroy(mut st, himl) == WIN32_TRUE
+        assert image_list_destroy(mut st, himl) == WIN32_FALSE
+        assert image_list_get_icon_size(st, himl, cx_va, cy_va) == WIN32_FALSE
+        let himl2 = image_list_create(mut st, 16, 16, 0, 0, 0)
+        assert himl2 != 0 && himl2 != himl
+
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.live_image_list_count() == 0
+        free_test_region(base, len)
+        set_last_error(saved_err)
+    }
+}
+
+test "comctl32 dpa stable sort and mirror icon mirror win32 services" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let saved_err = get_last_error()
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        let st = ShellMiscState.default_state()
+
+        // Mirrors `common_controls()` in win32_services.c: {4, -1, 2, -1}.
+        let v0 = base + 0x101
+        let v1 = base + 0x105
+        let v2 = base + 0x109
+        let v3 = base + 0x10D
+        assert guest_write_u32(v0, 4u32)
+        assert guest_write_u32(v1, (-1i32).cast_unsigned())
+        assert guest_write_u32(v2, 2u32)
+        assert guest_write_u32(v3, (-1i32).cast_unsigned())
+
+        let arr = dpa_create(mut st, 4)
+        assert arr != 0 && has_handle_tag(arr, DPA_HANDLE_TAG)
+        assert dpa_insert_ptr(mut st, arr, 0, v0) == 0
+        assert dpa_insert_ptr(mut st, arr, 1, v1) == 1
+        assert dpa_insert_ptr(mut st, arr, 2, v2) == 2
+        assert dpa_insert_ptr(mut st, arr, 3, v3) == 3
+
+        // Unavailable callback hook fails honestly and preserves order.
+        assert dpa_sort(mut st, arr, TEST_DPA_CMP_PFN, TEST_DPA_COOKIE) == WIN32_FALSE
+        assert dpa_get_ptr(st, arr, 0) == v0
+
+        provide { TestGuestCallLayer } {
+            assert dpa_sort(mut st, arr, TEST_DPA_CMP_PFN, TEST_DPA_COOKIE) == WIN32_TRUE
+        }
+        assert dpa_get_ptr(st, arr, 0) == v1
+        assert dpa_get_ptr(st, arr, 1) == v3
+        assert dpa_get_ptr(st, arr, 2) == v2
+        assert dpa_get_ptr(st, arr, 3) == v0
+        assert dpa_get_ptr(st, arr, 4) == 0
+        assert dpa_destroy(mut st, arr) == WIN32_TRUE
+        assert dpa_destroy(mut st, arr) == WIN32_FALSE
+        assert dpa_destroy(mut st, 0) == WIN32_TRUE
+
+        // Mirrors atomic rollback contract of `mirrored_icon()` (ordinal 414).
+        let icon_va = base + 0x201
+        let bad_va = base + 0x211
+        assert guest_write_u64(icon_va, 0x1004)
+        assert guest_write_u64(bad_va, TEST_BAD_ICON)
+        assert mirror_icon(icon_va, 0) == WIN32_FALSE
+        provide { TestShellHostLayer } {
+            assert mirror_icon(icon_va, bad_va) == WIN32_FALSE
+            assert guest_read_u64(icon_va) == .Some(0x1004)
+            assert mirror_icon(icon_va, 0) == WIN32_TRUE
+            assert guest_read_u64(icon_va) == .Some(0x1084)
+            assert mirror_icon(icon_va, 0) == WIN32_TRUE
+            assert guest_read_u64(icon_va) == .Some(0x1004)
+        }
+
+        assert st.live_dpa_count() == 0
+        st.destroy()
+        free_test_region(base, len)
+        set_last_error(saved_err)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. shcore.dll tests
+// ---------------------------------------------------------------------------
+
+test "shcore dpi awareness monitor dpi scaling and file stream" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        let st96 = ShellMiscState.default_state()
+        assert get_scale_factor_for_device(st96, DEVICE_PRIMARY) == SCALE_100_PERCENT
+        assert get_scale_factor_for_device(st96, 9u32) == DEVICE_SCALE_FACTOR_INVALID
+        st96.destroy()
+
+        let st = ShellMiscState.new(ShellMiscConfig.with_dpi(192u32))
+        let aw_va = base + 1
+        assert get_process_dpi_awareness(st, 0, aw_va) == S_OK
+        assert guest_read_u32(aw_va) == .Some(PROCESS_DPI_UNAWARE)
+        assert get_process_dpi_awareness(st, 0x1234, aw_va) == E_HANDLE
+        assert set_process_dpi_awareness(mut st, 3u32) == E_INVALIDARG
+
+        // Unaware process gets 96 for MDT_EFFECTIVE_DPI and 192 for MDT_RAW_DPI.
+        let dx_va = base + 17
+        let dy_va = base + 25
+        let mon: u64 = 0x10001
+        assert get_dpi_for_monitor(st, 0, MDT_EFFECTIVE_DPI, dx_va, dy_va) == E_INVALIDARG
+        assert get_dpi_for_monitor(st, mon, 3u32, dx_va, dy_va) == E_INVALIDARG
+        assert get_dpi_for_monitor(st, mon, MDT_EFFECTIVE_DPI, dx_va, dy_va) == S_OK
+        assert guest_read_u32(dx_va) == .Some(96u32) && guest_read_u32(dy_va) == .Some(96u32)
+        assert get_dpi_for_monitor(st, mon, MDT_RAW_DPI, dx_va, dy_va) == S_OK
+        assert guest_read_u32(dx_va) == .Some(192u32) && guest_read_u32(dy_va) == .Some(192u32)
+
+        assert set_process_dpi_awareness(mut st, PROCESS_PER_MONITOR_DPI_AWARE) == S_OK
+        assert set_process_dpi_awareness(mut st, PROCESS_SYSTEM_DPI_AWARE) == E_ACCESSDENIED
+        assert get_process_dpi_awareness(st, CURRENT_PROCESS_HANDLE, aw_va) == S_OK
+        assert guest_read_u32(aw_va) == .Some(PROCESS_PER_MONITOR_DPI_AWARE)
+        assert get_dpi_for_monitor(st, mon, MDT_EFFECTIVE_DPI, dx_va, dy_va) == S_OK
+        assert guest_read_u32(dx_va) == .Some(192u32) && guest_read_u32(dy_va) == .Some(192u32)
+
+        let sf_va = base + 33
+        assert get_scale_factor_for_monitor(st, mon, sf_va) == S_OK
+        assert guest_read_u32(sf_va) == .Some(SCALE_200_PERCENT)
+        assert get_scale_factor_for_device(st, DEVICE_IMMERSIVE) == SCALE_200_PERCENT
+
+        // SHCreateStreamOnFileEx (6 args via stack slots k=0, 1).
+        let rsp = base + 0x100
+        let ppstm_va = base + 0x201
+        let path_va = base + 0x221
+        assert guest_write_u64(ppstm_va, 0xCAFE)
+        write_wstr_test(path_va, "C:\\test.bin")
+        assert write_win64_stack_arg(rsp, 0, 0)
+        assert write_win64_stack_arg(rsp, 1, ppstm_va)
+        let args = Win64Args.from_host_call(path_va, 0, 0, 0, rsp)
+        assert dispatch_shell_misc(mut st, export_token(EXP_SH_CREATE_STREAM_ON_FILE_EX), args)
+            == .Some(i32_to_rax(E_NOTIMPL))
+        assert guest_read_u64(ppstm_va) == .Some(0)
+
+        st.destroy()
+        free_test_region(base, len)
+    }
+}
+
+test "shcore com helpers thread refs and mem stream mirror guest tests" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        let st = ShellMiscState.default_state()
+
+        // 1. Mirrors `service_provider()` in win32_services.c (unaligned +1 slot).
+        let vtbl_va = base + 0x100
+        assert guest_write_u64(vtbl_va + 0, TEST_COM_QI)
+        assert guest_write_u64(vtbl_va + 8, TEST_COM_ADDREF)
+        assert guest_write_u64(vtbl_va + 16, TEST_COM_RELEASE)
+        assert guest_write_u64(vtbl_va + 24, TEST_COM_QS)
+        let obj_va = base + 0x140
+        assert guest_write_u64(obj_va + 0, vtbl_va)
+        assert guest_write_u32(obj_va + 8, 1u32)  // refs
+        assert guest_write_u32(obj_va + 12, 0u32) // reentered
+        assert guest_write_u64(obj_va + 16, 0)    // slot
+        let prov_guid_va = base + 0x181
+        let svc_guid_va = base + 0x1A1
+        assert guest_write_exact(prov_guid_va, PROVIDER_ID_BYTES)
+        assert guest_write_exact(svc_guid_va, SERVICE_ID_BYTES)
+        let out_va = base + 0x1C1
+        assert guest_write_u64(out_va, obj_va)
+
+        provide { TestGuestCallLayer } {
+            assert iunknown_query_service(mut st, obj_va, prov_guid_va, prov_guid_va, out_va) == E_NOINTERFACE
+            assert guest_read_u64(out_va) == .Some(0) && guest_read_u32(obj_va + 8) == .Some(1u32)
+            assert iunknown_query_service(mut st, obj_va, svc_guid_va, prov_guid_va, out_va) == S_OK
+            assert guest_read_u64(out_va) == .Some(obj_va) && guest_read_u32(obj_va + 8) == .Some(2u32)
+            iunknown_atomic_release(mut st, out_va)
+            assert guest_read_u64(out_va) == .Some(0) && guest_read_u32(obj_va + 8) == .Some(1u32)
+
+            let slot_va = base + 0x201
+            assert guest_write_u64(slot_va, 0)
+            assert guest_write_u64(obj_va + 16, slot_va)
+            iunknown_set(mut st, slot_va, obj_va)
+            iunknown_set(mut st, slot_va, obj_va)
+            assert guest_read_u32(obj_va + 8) == .Some(2u32) && guest_read_u32(obj_va + 12) == .Some(0u32)
+            iunknown_atomic_release(mut st, slot_va)
+            assert guest_read_u64(slot_va) == .Some(0)
+            assert guest_read_u32(obj_va + 8) == .Some(1u32) && guest_read_u32(obj_va + 12) == .Some(1u32)
+            assert rd_u8_raw(slot_va - 1) == SENTINEL && rd_u8_raw(slot_va + 8) == SENTINEL
+        }
+
+        // 2. Mirrors `shell_workers()` in win32_services.c.
+        let count_va = base + 0x300
+        let ref_slot_va = base + 0x311
+        let phase_va = base + 0x320
+        let handle_va = base + 0x331
+        assert guest_write_u32(count_va, 0u32)
+        assert guest_write_u32(phase_va, 0u32)
+        assert sh_create_thread_ref(mut st, count_va, ref_slot_va) == S_OK
+        let ref_ptr = guest_read_u64(ref_slot_va) ?? 0
+        assert ref_ptr != 0 && guest_read_u32(count_va) == .Some(1u32)
+        assert sh_set_thread_ref(mut st, ref_ptr) == S_OK
+        set_process_reference(mut st, ref_ptr)
+        assert guest_read_u32(count_va) == .Some(1u32)
+        let got_ref_va = base + 0x329
+        assert sh_get_thread_ref(mut st, got_ref_va) == S_OK && guest_read_u64(got_ref_va) == .Some(ref_ptr)
+        assert get_process_reference(mut st, got_ref_va) == S_OK && guest_read_u64(got_ref_va) == .Some(ref_ptr)
+        assert guest_read_u32(count_va) == .Some(3u32)
+        assert com_release(mut st, ref_ptr) == 2u32
+        assert com_release(mut st, ref_ptr) == 1u32
+
+        let rsp = base + 0x380
+        assert write_win64_stack_arg(rsp, 0, handle_va)
+        provide { TestShellHostLayer } {
+            assert guest_write_u64(handle_va, CURRENT_PROCESS_HANDLE)
+            let abort_args = Win64Args.from_host_call(
+                TEST_THREAD_PROC, phase_va, (CTF_THREAD_REF | CTF_PROCESS_REF | CTF_COINIT_STA).to_u64(), TEST_ABORT_CB, rsp,
+            )
+            assert dispatch_shell_misc(mut st, export_token(EXP_SH_CREATE_THREAD_WITH_HANDLE), abort_args) == .Some(0)
+            assert guest_read_u64(handle_va) == .Some(0)
+            assert guest_read_u32(count_va) == .Some(1u32)
+            assert guest_read_u32(phase_va) == .Some(0u32)
+
+            let ok_args = Win64Args.from_host_call(
+                TEST_THREAD_PROC, phase_va, (CTF_THREAD_REF | CTF_PROCESS_REF | CTF_COINIT_STA).to_u64(), TEST_START_CB, rsp,
+            )
+            assert dispatch_shell_misc(mut st, export_token(EXP_SH_CREATE_THREAD_WITH_HANDLE), ok_args) == .Some(1)
+            assert (guest_read_u64(handle_va) ?? 0) != 0
+            assert guest_read_u32(phase_va) == .Some(1u32)
+            assert guest_read_u32(count_va) == .Some(3u32)
+        }
+        let tid = current_tid()
+        begin_worker_thread_ref(mut st, tid, ref_ptr)
+        assert sh_release_thread_ref(mut st) == S_OK
+        assert sh_release_thread_ref(mut st) == E_NOINTERFACE
+        finish_worker_thread_refs(mut st, tid, ref_ptr)
+        assert guest_read_u32(count_va) == .Some(1u32)
+        set_process_reference(mut st, 0)
+        assert sh_set_thread_ref(mut st, 0) == S_OK
+        iunknown_atomic_release(mut st, ref_slot_va)
+        assert guest_read_u64(ref_slot_va) == .Some(0) && guest_read_u32(count_va) == .Some(0u32)
+        assert st.live_thread_ref_count() == 0
+
+        // 3. Mirrors `shell_stream()` in win32_bindings.c.
+        let stm = sh_create_mem_stream(mut st, 0, 0u32)
+        assert stm != 0 && st.live_mem_stream_count() == 1
+        let sent_va = base + 0x401
+        let recv_va = base + 0x411
+        let size_va = base + 0x421
+        let sent: [u8; 4] = [0x55u8, 0x80u8, 0x00u8, 0xFFu8]
+        assert guest_write_exact(sent_va, sent)
+        assert guest_zero(recv_va, 5)
+        assert istream_write(mut st, stm, sent_va, 4u32) == S_OK
+        assert istream_size(mut st, stm, size_va) == S_OK
+        assert guest_read_u64(size_va) == .Some(4)
+        assert istream_reset(mut st, stm) == S_OK
+        assert istream_read(mut st, stm, recv_va, 5u32) == E_FAIL
+        assert rd_u8_raw(recv_va + 0) == 0x55u8
+        assert rd_u8_raw(recv_va + 1) == 0x80u8
+        assert rd_u8_raw(recv_va + 2) == 0x00u8
+        assert rd_u8_raw(recv_va + 3) == 0xFFu8
+        assert rd_u8_raw(recv_va + 4) == 0x00u8
+        assert istream_reset(mut st, stm) == S_OK
+        assert istream_read(mut st, stm, recv_va, 4u32) == S_OK
+        let stm_slot = base + 0x431
+        assert guest_write_u64(stm_slot, stm)
+        iunknown_atomic_release(mut st, stm_slot)
+        assert guest_read_u64(stm_slot) == .Some(0) && st.live_mem_stream_count() == 0
+
+        // Owned MemStream vtable dispatch via dispatch_shell_misc (Stat / Seek / Release).
+        let stm2 = sh_create_mem_stream(mut st, sent_va, 4u32)
+        assert stm2 != 0
+        let stm2_vtbl = guest_read_u64(stm2) ?? 0
+        assert stm2_vtbl != 0
+        let stat_tok = guest_read_u64(stm2_vtbl + 96) ?? 0
+        let stat_va = base + 0x461
+        assert dispatch_shell_misc(mut st, stat_tok, Win64Args.from_host_call(stm2, stat_va, 1, 0, 0))
+            == .Some(i32_to_rax(S_OK))
+        assert guest_read_u32(stat_va + 8) == .Some(STGTY_STREAM)
+        assert guest_read_u64(stat_va + 16) == .Some(4)
+        let seek_tok = guest_read_u64(stm2_vtbl + 40) ?? 0
+        let new_pos_va = base + 0x4E1
+        assert dispatch_shell_misc(
+            mut st, seek_tok, Win64Args.from_host_call(stm2, 2, STREAM_SEEK_SET.to_u64(), new_pos_va, 0),
+        ) == .Some(i32_to_rax(S_OK))
+        assert guest_read_u64(new_pos_va) == .Some(2)
+        let rel_tok = guest_read_u64(stm2_vtbl + 16) ?? 0
+        assert dispatch_shell_misc(mut st, rel_tok, Win64Args.from_host_call(stm2, 0, 0, 0, 0)) == .Some(0)
+        assert st.live_mem_stream_count() == 0
+
+        st.destroy()
+        free_test_region(base, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. userenv.dll tests
+// ---------------------------------------------------------------------------
+
+test "userenv profile dirs env blocks expansion and load profile" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let saved_err = get_last_error()
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        let st = ShellMiscState.default_state()
+
+        let tok: u64 = 0x5400_0000_0000_0100
+        let cch_va = base + 1
+        let buf_va = base + 17
+        assert guest_write_u32(cch_va, 0u32)
+
+        // Null token rejected on GetUserProfileDirectoryW.
+        assert get_user_profile_directory_w(st, 0, buf_va, cch_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        // Two-call sizing for GetUserProfileDirectoryW at unaligned +1.
+        assert get_user_profile_directory_w(st, tok, 0, cch_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        let need_w = guest_read_u32(cch_va) ?? 0u32
+        assert need_w == 14u32 // "C:\\users\\user" (13) + NUL
+        assert get_user_profile_directory_w(st, tok, buf_va, cch_va) == WIN32_TRUE
+        assert guest_read_wstr(buf_va) == .Some("C:\\users\\user")
+        assert rd_u8_raw(buf_va - 1) == SENTINEL && rd_u8_raw(buf_va + 28) == SENTINEL
+
+        // Narrow & remaining profile directory variants.
+        assert guest_write_u32(cch_va, 64u32)
+        assert get_user_profile_directory_a(st, tok, buf_va, cch_va) == WIN32_TRUE
+        assert guest_read_cstr(buf_va) == .Some("C:\\users\\user")
+        assert get_profiles_directory_w(st, buf_va, cch_va) == WIN32_TRUE
+        assert guest_read_wstr(buf_va) == .Some("C:\\users")
+        assert guest_write_u32(cch_va, 64u32)
+        assert get_profiles_directory_a(st, buf_va, cch_va) == WIN32_TRUE
+        assert guest_read_cstr(buf_va) == .Some("C:\\users")
+        assert guest_write_u32(cch_va, 64u32)
+        assert get_all_users_profile_directory_a(st, buf_va, cch_va) == WIN32_TRUE
+        assert guest_read_cstr(buf_va) == .Some("C:\\ProgramData")
+        assert guest_write_u32(cch_va, 64u32)
+        assert get_all_users_profile_directory_w(st, buf_va, cch_va) == WIN32_TRUE
+        assert guest_read_wstr(buf_va) == .Some("C:\\ProgramData")
+        assert guest_write_u32(cch_va, 64u32)
+        assert get_default_user_profile_directory_w(st, buf_va, cch_va) == WIN32_TRUE
+        assert guest_read_wstr(buf_va) == .Some("C:\\users\\Default")
+        assert guest_write_u32(cch_va, 64u32)
+        assert get_default_user_profile_directory_a(st, buf_va, cch_va) == WIN32_TRUE
+        assert guest_read_cstr(buf_va) == .Some("C:\\users\\Default")
+
+        // Mirrors `profile_block()` in win32_services.c + sorting & bInherit=FALSE.
+        st.set_env("PortGuestProfileTest", "seed")
+        let blk_ptr_va = base + 0x201
+        assert create_environment_block(mut st, blk_ptr_va, 0, 1) == WIN32_TRUE
+        let blk_va = guest_read_u64(blk_ptr_va) ?? 0
+        assert blk_va != 0 && st.live_env_block_count() == 1
+        st.unset_env("PortGuestProfileTest")
+
+        let cur = blk_va
+        let found: u32 = 0
+        let prev_name: str = ""
+        loop {
+            let .Some(item) = guest_read_wstr(cur) else { assert false; break }
+            if item.is_empty() { break }
+            if item == "PortGuestProfileTest=seed" { found += 1u32 }
+            let eq = std.text.find_byte_in(item, 0, item.len(), '=')
+            let name = item[0..eq].clone()
+            if !prev_name.is_empty() {
+                assert ascii_cmp_ignore_case(prev_name, name) < 0
+            }
+            prev_name = move name
+            cur += (utf16_len(item) + 1) * 2
+        }
+        assert found == 1u32
+        assert destroy_environment_block(mut st, blk_va) == WIN32_TRUE
+        assert destroy_environment_block(mut st, blk_va) == WIN32_FALSE
+        assert destroy_environment_block(mut st, 0) == WIN32_FALSE
+        assert destroy_environment_block(mut st, base) == WIN32_FALSE
+        assert st.live_env_block_count() == 0
+
+        // bInherit = FALSE omits inherited process environment variables.
+        st.set_env("SecretInherited", "yes")
+        assert create_environment_block(mut st, blk_ptr_va, 0, 0) == WIN32_TRUE
+        let blk2_va = guest_read_u64(blk_ptr_va) ?? 0
+        assert blk2_va != 0
+        let cur2 = blk2_va
+        loop {
+            let .Some(item) = guest_read_wstr(cur2) else { assert false; break }
+            if item.is_empty() { break }
+            assert !item.starts_with("SecretInherited=")
+            cur2 += (utf16_len(item) + 1) * 2
+        }
+        assert destroy_environment_block(mut st, blk2_va) == WIN32_TRUE
+        st.unset_env("SecretInherited")
+
+        // ExpandEnvironmentStringsForUser{W,A} + ERROR_INSUFFICIENT_BUFFER.
+        let src_va = base + 0x301
+        let dst_va = base + 0x401
+        write_wstr_test(src_va, "%userprofile%\\saves\\%% %NO_SUCH% %OPEN")
+        assert expand_environment_strings_for_user_w(st, tok, src_va, dst_va, 8u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert expand_environment_strings_for_user_w(st, tok, src_va, dst_va, 128u32) == WIN32_TRUE
+        assert guest_read_wstr(dst_va) == .Some("C:\\users\\user\\saves\\%% %NO_SUCH% %OPEN")
+
+        provide { TestProcessQueryLayer } {
+            write_cstr_test(src_va, "%HookedVar%!")
+            assert expand_environment_strings_for_user_a(st, tok, src_va, dst_va, 64u32) == WIN32_TRUE
+            assert guest_read_cstr(dst_va) == .Some("hook_val!")
+        }
+
+        // LoadUserProfile{A,W} / UnloadUserProfile -> honest ERROR_NOT_SUPPORTED.
+        let pi_va = base + 0x501
+        assert guest_write_u32(pi_va, 40u32)
+        assert load_user_profile_w(tok, pi_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert guest_write_u32(pi_va, PROFILEINFO_SIZE)
+        assert load_user_profile_w(tok, pi_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert load_user_profile_a(tok, pi_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert unload_user_profile(tok, 0x100) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        assert st.live_dpa_count() == 0
+        st.destroy()
+        free_test_region(base, len)
+        set_last_error(saved_err)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. uxtheme.dll and dwmapi.dll tests
+// ---------------------------------------------------------------------------
+
+test "uxtheme classic and enabled handles plus dark mode ordinals" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        let cls_va = base + 1
+        write_wstr_test(cls_va, "BUTTON")
+
+        // Default classic desktop mode (mirrors win32_services.c desktop_ordinals).
+        let st = ShellMiscState.default_state()
+        assert is_theme_active(st) == WIN32_FALSE
+        assert is_app_themed(st) == WIN32_FALSE
+        assert is_composition_active(st) == WIN32_TRUE
+        assert open_theme_data_ex(mut st, 0, cls_va, 0u32) == 0
+
+        // Enable themes -> generational 'X'-tagged handles.
+        st.themes_enabled = true
+        assert is_theme_active(st) == WIN32_TRUE
+        assert is_app_themed(st) == WIN32_TRUE
+        assert get_theme_app_properties(st) == (STAP_ALLOW_NONCLIENT | STAP_ALLOW_CONTROLS | STAP_ALLOW_WEBCONTENT)
+        set_theme_app_properties(mut st, STAP_ALLOW_NONCLIENT)
+        assert is_app_themed(st) == WIN32_FALSE
+        set_theme_app_properties(mut st, STAP_ALLOW_CONTROLS)
+
+        let h1 = open_theme_data(mut st, 0x100, cls_va)
+        assert h1 != 0 && has_handle_tag(h1, THEME_HANDLE_TAG)
+        assert (h1 >> 56) == 0x58
+        assert close_theme_data(mut st, h1) == S_OK
+        assert close_theme_data(mut st, h1) == E_HANDLE
+        let h2 = open_theme_data_for_dpi(mut st, 0x100, cls_va, 144u32)
+        assert h2 != 0 && h2 != h1 && has_handle_tag(h2, THEME_HANDLE_TAG)
+
+        // SetWindowTheme & dialog textures.
+        assert set_window_theme(mut st, 0, cls_va, 0) == E_HANDLE
+        assert set_window_theme(mut st, 0x100, cls_va, 0) == S_OK
+        assert is_theme_dialog_texture_enabled(st, 0x100) == WIN32_FALSE
+        assert enable_theme_dialog_texture(mut st, 0x100, ETDT_ENABLETAB) == S_OK
+        assert is_theme_dialog_texture_enabled(st, 0x100) == WIN32_TRUE
+        assert enable_theme_dialog_texture(mut st, 0x100, ETDT_DISABLE) == S_OK
+        assert is_theme_dialog_texture_enabled(st, 0x100) == WIN32_FALSE
+
+        // Dark-mode ordinals 132/133/135/136 via dispatch_shell_misc_export.
+        let z = Win64Args.default()
+        assert dispatch_shell_misc_export(mut st, "uxtheme.dll", .Ordinal(132), z) == .Some(0)
+        st.dark_mode = true
+        assert dispatch_shell_misc_export(mut st, "uxtheme.dll", .Ordinal(132), z) == .Some(1)
+        let allow_args = Win64Args.from_host_call(0x200, 1, 0, 0, 0)
+        assert dispatch_shell_misc_export(mut st, "uxtheme.dll", .Ordinal(133), allow_args) == .Some(1)
+        assert is_dark_mode_allowed_for_window(st, 0x200)
+        let mode_args = Win64Args.from_host_call(2, 0, 0, 0, 0)
+        assert dispatch_shell_misc_export(mut st, "uxtheme.dll", .Ordinal(135), mode_args) == .Some(0)
+        assert st.preferred_app_mode == 2
+        let mode_args2 = Win64Args.from_host_call(1, 0, 0, 0, 0)
+        assert dispatch_shell_misc_export(mut st, "uxtheme.dll", .Ordinal(135), mode_args2) == .Some(2)
+        assert dispatch_shell_misc_export(mut st, "uxtheme.dll", .Ordinal(136), z) == .Some(0)
+        assert st.menu_theme_flush_count == 1
+
+        st.destroy()
+        free_test_region(base, len)
+    }
+}
+
+test "dwmapi composition attributes colorization and 292 byte timing info" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        let st = ShellMiscState.default_state()
+        let out_va = base + 1
+        assert dwm_is_composition_enabled(st, out_va) == S_OK
+        assert guest_read_u32(out_va) == .Some(1u32)
+        assert dwm_enable_composition(DWM_EC_DISABLECOMPOSITION) == S_OK
+        assert dwm_is_composition_enabled(st, out_va) == S_OK
+        assert guest_read_u32(out_va) == .Some(1u32) // Win8+ keeps composition enabled
+        assert dwm_enable_composition(99u32) == E_INVALIDARG
+        assert dwm_flush(mut st) == S_OK && st.dwm_flush_count == 1
+        assert dwm_extend_frame_into_client_area(0, base + 32) == E_HANDLE
+        assert dwm_extend_frame_into_client_area(0x100, 0) == E_INVALIDARG
+        assert dwm_extend_frame_into_client_area(0x100, base + 33) == S_OK
+
+        // Per-HWND attributes at unaligned +1.
+        let h1: u64 = 0x5700_0000_0000_0100
+        let h2: u64 = 0x5700_0000_0000_0104
+        assert dwm_get_window_attribute(st, h1, DWMWA_NCRENDERING_ENABLED, out_va, 4u32) == S_OK
+        assert guest_read_u32(out_va) == .Some(1u32)
+        assert guest_write_u32(out_va, 1u32)
+        assert dwm_set_window_attribute(mut st, h1, DWMWA_NCRENDERING_ENABLED, out_va, 4u32) == E_INVALIDARG
+        assert dwm_set_window_attribute(mut st, h1, DWMWA_USE_IMMERSIVE_DARK_MODE, out_va, 4u32) == S_OK
+        assert dwm_set_window_attribute(mut st, h1, DWMWA_CLOAK, out_va, 4u32) == S_OK
+        assert guest_write_u32(out_va, 2u32)
+        assert dwm_set_window_attribute(mut st, h1, DWMWA_SYSTEMBACKDROP_TYPE, out_va, 4u32) == S_OK
+
+        assert dwm_get_window_attribute(st, h1, DWMWA_USE_IMMERSIVE_DARK_MODE, out_va, 4u32) == S_OK
+        assert guest_read_u32(out_va) == .Some(1u32)
+        assert dwm_get_window_attribute(st, h2, DWMWA_USE_IMMERSIVE_DARK_MODE, out_va, 4u32) == S_OK
+        assert guest_read_u32(out_va) == .Some(0u32)
+        assert dwm_get_window_attribute(st, h1, DWMWA_CLOAKED, out_va, 4u32) == S_OK
+        assert guest_read_u32(out_va) == .Some(DWM_CLOAKED_APP)
+        assert dwm_get_window_attribute(st, h1, DWMWA_SYSTEMBACKDROP_TYPE, out_va, 4u32) == S_OK
+        assert guest_read_u32(out_va) == .Some(2u32)
+
+        st.set_window_frame_bounds(h1, Rect.new(10, 20, 810, 620))
+        let rc_va = base + 65
+        assert dwm_get_window_attribute(st, h1, DWMWA_EXTENDED_FRAME_BOUNDS, rc_va, 12u32) == E_INVALIDARG
+        assert dwm_get_window_attribute(st, h1, DWMWA_EXTENDED_FRAME_BOUNDS, rc_va, 16u32) == S_OK
+        assert guest_read_u32(rc_va + 0) == .Some(10u32)
+        assert guest_read_u32(rc_va + 4) == .Some(20u32)
+        assert guest_read_u32(rc_va + 8) == .Some(810u32)
+        assert guest_read_u32(rc_va + 12) == .Some(620u32)
+
+        let col_va = base + 97
+        let opq_va = base + 105
+        assert dwm_get_colorization_color(st, col_va, opq_va) == S_OK
+        assert guest_read_u32(col_va) == .Some(DEFAULT_COLORIZATION_ARGB)
+        assert guest_read_u32(opq_va) == .Some(1u32)
+
+        // DwmGetCompositionTimingInfo (exact 292 B, hwnd == NULL).
+        let ti_va = base + 0x201
+        assert guest_write_u32(ti_va, 292u32)
+        assert dwm_get_composition_timing_info(st, h1, ti_va) == E_INVALIDARG
+        assert guest_write_u32(ti_va, 288u32)
+        assert dwm_get_composition_timing_info(st, 0, ti_va) == MILERR_MISMATCHED_SIZE
+        assert guest_write_u32(ti_va, 296u32)
+        assert dwm_get_composition_timing_info(st, 0, ti_va) == MILERR_MISMATCHED_SIZE
+        assert guest_write_u32(ti_va, 292u32)
+        assert dwm_get_composition_timing_info(st, 0, ti_va) == S_OK
+        assert guest_read_u32(ti_va + 4) == .Some(60u32)
+        assert guest_read_u32(ti_va + 8) == .Some(1u32)
+        assert (guest_read_u64(ti_va + 12) ?? 0) > 0
+        assert rd_u8_raw(ti_va - 1) == SENTINEL && rd_u8_raw(ti_va + 292) == SENTINEL
+
+        st.destroy()
+        free_test_region(base, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. iphlpapi.dll tests
+// ---------------------------------------------------------------------------
+
+test "iphlpapi loopback adapters two call overflow tables and luid conversion" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        let cfg = ShellMiscConfig.default_config()
+        cfg.adapters.push(make_synthetic_eth())
+        let st = ShellMiscState.new(move cfg)
+
+        let num_va = base + 1
+        assert get_number_of_interfaces(st, num_va) == ERROR_SUCCESS
+        assert guest_read_u32(num_va) == .Some(2u32)
+
+        // GetAdaptersAddresses via dispatch_shell_misc (5th arg SizePointer at [rsp + 0x20]).
+        let rsp = base + 0x40
+        let sz_va = base + 0x101
+        let buf_va = base + 0x201
+        assert guest_write_u32(sz_va, 0u32)
+        assert write_win64_stack_arg(rsp, 0, sz_va)
+        let probe_args = Win64Args.from_host_call(AF_UNSPEC.to_u64(), 0, 0, buf_va, rsp)
+        assert dispatch_shell_misc(mut st, export_token(EXP_GET_ADAPTERS_ADDRESSES), probe_args)
+            == .Some(ERROR_BUFFER_OVERFLOW.to_u64())
+        let need = guest_read_u32(sz_va) ?? 0u32
+        assert need >= (IP_ADAPTER_ADDRESSES_SIZE * 2).to_u32()
+
+        let fill_args = Win64Args.from_host_call(AF_UNSPEC.to_u64(), 0, 0, buf_va, rsp)
+        assert dispatch_shell_misc(mut st, export_token(EXP_GET_ADAPTERS_ADDRESSES), fill_args)
+            == .Some(ERROR_SUCCESS.to_u64())
+        assert rd_u8_raw(buf_va - 1) == SENTINEL && rd_u8_raw(buf_va + need.to_u64()) == SENTINEL
+        assert guest_read_u32(buf_va + 0) == .Some(448u32)
+        assert guest_read_u32(buf_va + 4) == .Some(1u32)
+        assert guest_read_u32(buf_va + 88) == .Some(0u32) // loopback MAC len 0
+        assert guest_read_u32(buf_va + 100) == .Some(IF_TYPE_SOFTWARE_LOOPBACK)
+        let uni_va = guest_read_u64(buf_va + 24) ?? 0
+        assert uni_va >= buf_va && uni_va < buf_va + need.to_u64()
+        let sa_va = guest_read_u64(uni_va + 16) ?? 0
+        assert guest_read_u16(sa_va) == .Some(2u16)
+        assert rd_u8_raw(sa_va + 4) == 127u8 && rd_u8_raw(sa_va + 7) == 1u8
+        let next_va = guest_read_u64(buf_va + 8) ?? 0
+        assert next_va == buf_va + 448
+        assert guest_read_u32(next_va + 4) == .Some(7u32)
+        assert guest_read_u32(next_va + 88) == .Some(6u32)
+
+        // GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_FRIENDLY_NAME zeroes both pointers.
+        let skip_flags = (GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_FRIENDLY_NAME).to_u64()
+        let skip_args = Win64Args.from_host_call(AF_INET.to_u64(), skip_flags, 0, buf_va, rsp)
+        assert dispatch_shell_misc(mut st, export_token(EXP_GET_ADAPTERS_ADDRESSES), skip_args)
+            == .Some(ERROR_SUCCESS.to_u64())
+        assert guest_read_u64(buf_va + 24) == .Some(0)
+        assert guest_read_u64(buf_va + 72) == .Some(0)
+
+        // GetAdaptersInfo (2 * 704 = 1408 B).
+        let ai_va = base + 0x1001
+        assert guest_write_u32(sz_va, 0u32)
+        assert get_adapters_info(st, ai_va, sz_va) == ERROR_BUFFER_OVERFLOW
+        assert guest_read_u32(sz_va) == .Some(1408u32)
+        assert get_adapters_info(st, ai_va, sz_va) == ERROR_SUCCESS
+        assert guest_read_cstr(ai_va + 448) == .Some("127.0.0.1")
+        assert guest_read_cstr(ai_va + 704 + 448) == .Some("192.0.2.10")
+
+        // GetIfTable (4 + 2 * 860 = 1724 B).
+        let if_va = base + 0x1801
+        assert guest_write_u32(sz_va, 0u32)
+        assert get_if_table(st, if_va, sz_va, 1) == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(sz_va) == .Some(1724u32)
+        assert get_if_table(st, if_va, sz_va, 1) == ERROR_SUCCESS
+        assert guest_read_u32(if_va) == .Some(2u32)
+        assert guest_read_u32(if_va + 4 + 512) == .Some(1u32)
+        assert guest_read_u32(if_va + 4 + 860 + 512) == .Some(7u32)
+
+        // GetIfTable2 + FreeMibTable.
+        let t2_ptr_va = base + 0x2201
+        assert get_if_table2(mut st, t2_ptr_va) == ERROR_SUCCESS
+        let t2_va = guest_read_u64(t2_ptr_va) ?? 0
+        assert t2_va != 0 && st.live_mib_table_count() == 1
+        assert guest_read_u32(t2_va) == .Some(2u32)
+        assert guest_read_u32(t2_va + 8 + 8) == .Some(1u32)
+        assert guest_read_u32(t2_va + 8 + MIB_IF_ROW2_SIZE + 8) == .Some(7u32)
+        free_mib_table(mut st, t2_va)
+        assert st.live_mib_table_count() == 0
+
+        // GetNetworkParams (600 B).
+        let np_va = base + 0x2401
+        assert guest_write_u32(sz_va, 0u32)
+        assert get_network_params(st, np_va, sz_va) == ERROR_BUFFER_OVERFLOW
+        assert guest_read_u32(sz_va) == .Some(600u32)
+        assert get_network_params(st, np_va, sz_va) == ERROR_SUCCESS
+        assert guest_read_cstr(np_va) == .Some(DEFAULT_COMPUTER_NAME)
+
+        // GetIpAddrTable (4 + 2 * 24 = 52 B).
+        let ip_va = base + 0x2801
+        assert guest_write_u32(sz_va, 0u32)
+        assert get_ip_addr_table(st, ip_va, sz_va, 1) == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(sz_va) == .Some(52u32)
+        assert get_ip_addr_table(st, ip_va, sz_va, 1) == ERROR_SUCCESS
+        assert guest_read_u32(ip_va) == .Some(2u32)
+        assert rd_u8_raw(ip_va + 4) == 127u8 && rd_u8_raw(ip_va + 28) == 192u8
+
+        // GetBestInterface & GetBestInterfaceEx.
+        let best_va = base + 0x2901
+        assert get_best_interface(st, 0x0100_007Fu32, best_va) == ERROR_SUCCESS // 127.0.0.1
+        assert guest_read_u32(best_va) == .Some(1u32)
+        assert get_best_interface(st, 0x0102_00C0u32, best_va) == ERROR_SUCCESS // 192.0.2.1
+        assert guest_read_u32(best_va) == .Some(7u32)
+        let sa6_va = base + 0x2921
+        assert guest_zero(sa6_va, 28)
+        assert guest_write_u16(sa6_va, 23u16)
+        wr_u8_raw(sa6_va + 23, 1u8)
+        assert get_best_interface_ex(st, sa6_va, best_va) == ERROR_SUCCESS
+        assert guest_read_u32(best_va) == .Some(1u32)
+
+        // ConvertInterfaceLuidToName{A,W} <-> ConvertInterfaceNameToLuid{A,W}.
+        let luid_va = base + 0x2A01
+        let luid_out_va = base + 0x2A11
+        let name_va = base + 0x2A21
+        let lo_luid = encode_net_luid(24u16, 0u32)
+        assert guest_write_u64(luid_va, lo_luid)
+        assert convert_interface_luid_to_name_w(st, luid_va, name_va, 4) == ERROR_NOT_ENOUGH_MEMORY
+        assert convert_interface_luid_to_name_w(st, luid_va, name_va, 32) == ERROR_SUCCESS
+        assert guest_read_wstr(name_va) == .Some("loopback_0")
+        assert convert_interface_name_to_luid_w(st, name_va, luid_out_va) == ERROR_SUCCESS
+        assert guest_read_u64(luid_out_va) == .Some(lo_luid)
+        assert convert_interface_luid_to_name_a(st, luid_va, name_va, 32) == ERROR_SUCCESS
+        assert guest_read_cstr(name_va) == .Some("loopback_0")
+        assert convert_interface_name_to_luid_a(st, name_va, luid_out_va) == ERROR_SUCCESS
+        assert guest_read_u64(luid_out_va) == .Some(lo_luid)
+
+        st.destroy()
+        free_test_region(base, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. psapi.dll tests (default config + ProcessQueryHook override)
+// ---------------------------------------------------------------------------
+
+test "psapi memory modules names performance and process query hook" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let saved_err = get_last_error()
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        let st = ShellMiscState.default_state()
+
+        // Default config fallback.
+        let mem_va = base + 1
+        assert get_process_memory_info(st, 0, mem_va, 80u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert get_process_memory_info(st, CURRENT_PROCESS_HANDLE, mem_va, 71u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert get_process_memory_info(st, CURRENT_PROCESS_HANDLE, mem_va, 72u32) == WIN32_TRUE
+        assert guest_read_u32(mem_va) == .Some(72u32)
+        assert rd_u8_raw(mem_va + 72) == SENTINEL
+        assert get_process_memory_info(st, CURRENT_PROCESS_HANDLE, mem_va, 80u32) == WIN32_TRUE
+        assert guest_read_u32(mem_va) == .Some(80u32)
+        assert guest_read_u64(mem_va + 72) == .Some(64 * 1024 * 1024)
+        assert rd_u8_raw(mem_va + 80) == SENTINEL
+
+        assert empty_working_set(CURRENT_PROCESS_HANDLE) == WIN32_TRUE
+        assert query_working_set_ex(CURRENT_PROCESS_HANDLE, base + 0x100, 16u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // Hooked live queries via `ProcessQueryHook`.
+        provide { TestProcessQueryLayer } {
+            assert get_process_memory_info(st, TEST_PROC_HANDLE, mem_va, 80u32) == WIN32_TRUE
+            assert guest_read_u32(mem_va + 4) == .Some(42u32)
+            assert guest_read_u64(mem_va + 16) == .Some(8_000)
+            assert guest_read_u64(mem_va + 72) == .Some(2_500)
+
+            let pids_va = base + 0x101
+            let needed_va = base + 0x141
+            assert enum_processes(st, pids_va, 8u32, needed_va) == WIN32_TRUE
+            assert guest_read_u32(needed_va) == .Some(8u32)
+            assert guest_read_u32(pids_va) == .Some(100u32)
+            assert guest_read_u32(pids_va + 4) == .Some(200u32)
+
+            // EnumProcessModules two-call sizing & EnumProcessModulesEx (5th arg at [rsp + 0x20]).
+            let mods_va = base + 0x181
+            assert enum_process_modules(st, TEST_PROC_HANDLE, mods_va, 8u32, needed_va) == WIN32_TRUE
+            assert guest_read_u32(needed_va) == .Some(16u32)
+            assert guest_read_u64(mods_va) == .Some(0x1_4000_0000)
+
+            let rsp = base + 0x200
+            assert write_win64_stack_arg(rsp, 0, LIST_MODULES_32BIT.to_u64())
+            let ex_args = Win64Args.from_host_call(TEST_PROC_HANDLE, mods_va, 16, needed_va, rsp)
+            assert dispatch_shell_misc(mut st, export_token(EXP_ENUM_PROCESS_MODULES_EX), ex_args) == .Some(1)
+            assert guest_read_u32(needed_va) == .Some(8u32)
+            assert guest_read_u64(mods_va) == .Some(0x0_7000_0000)
+
+            // GetModuleInformation (24 B at unaligned +1).
+            let mi_va = base + 0x281
+            assert get_module_information(st, TEST_PROC_HANDLE, 0x1_4000_0000, mi_va, 24u32) == WIN32_TRUE
+            assert guest_read_u64(mi_va + 0) == .Some(0x1_4000_0000)
+            assert guest_read_u32(mi_va + 8) == .Some(0x2_0000u32)
+            assert guest_read_u64(mi_va + 16) == .Some(0x1_4000_1200)
+            assert rd_u8_raw(mi_va + 24) == SENTINEL
+
+            // GetModuleBaseName{A,W}, GetModuleFileNameEx{A,W}, GetProcessImageFileName{A,W}.
+            let str_va = base + 0x301
+            assert get_module_base_name_w(st, TEST_PROC_HANDLE, 0, str_va, 32u32) == 8u32
+            assert guest_read_wstr(str_va) == .Some("host.exe")
+            assert get_module_base_name_a(st, TEST_PROC_HANDLE, 0x0_7000_0000, str_va, 5u32) == 4u32
+            assert guest_read_cstr(str_va) == .Some("plug")
+            assert get_module_file_name_ex_w(st, TEST_PROC_HANDLE, 0, str_va, 64u32) == 15u32
+            assert guest_read_wstr(str_va) == .Some("C:\\bin\\host.exe")
+            assert get_module_file_name_ex_a(st, TEST_PROC_HANDLE, 0, str_va, 5u32) == 4u32
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert guest_read_cstr(str_va) == .Some("C:\\b")
+            assert get_process_image_file_name_w(st, TEST_PROC_HANDLE, str_va, 64u32) == 36u32
+            assert guest_read_wstr(str_va) == .Some("\\Device\\HarddiskVolume2\\bin\\host.exe")
+            assert get_process_image_file_name_a(st, TEST_PROC_HANDLE, str_va, 64u32) == 36u32
+            assert guest_read_cstr(str_va) == .Some("\\Device\\HarddiskVolume2\\bin\\host.exe")
+
+            // GetPerformanceInfo (104 B at unaligned +1).
+            let pf_va = base + 0x401
+            assert get_performance_info(st, pf_va, 100u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_BAD_LENGTH
+            assert get_performance_info(st, pf_va, 104u32) == WIN32_TRUE
+            assert guest_read_u32(pf_va + 0) == .Some(104u32)
+            assert guest_read_u64(pf_va + 8) == .Some(11)
+            assert guest_read_u64(pf_va + 80) == .Some(4096)
+            assert guest_read_u32(pf_va + 88) == .Some(123u32)
+            assert guest_read_u32(pf_va + 92) == .Some(3u32)
+            assert guest_read_u32(pf_va + 96) == .Some(9u32)
+            assert rd_u8_raw(pf_va + 104) == SENTINEL
+        }
+
+        // Destroy is idempotent even when called twice after live allocations.
+        let stray_ptr_va = base + 0x500
+        assert get_if_table2(mut st, stray_ptr_va) == ERROR_SUCCESS
+        assert st.live_mib_table_count() == 1
+        st.destroy()
+        assert st.is_destroyed() && st.live_mib_table_count() == 0
+        st.destroy()
+        free_test_region(base, len)
+        set_last_error(saved_err)
+    }
+}

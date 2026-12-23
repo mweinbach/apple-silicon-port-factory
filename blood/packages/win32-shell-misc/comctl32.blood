@@ -1,0 +1,635 @@
+/// Clean-room MIT/Apache-2.0 `comctl32.dll` core exports per Microsoft Learn:
+/// - `InitCommonControls`, `InitCommonControlsEx`, `DllGetVersion` (v6.10)
+/// - `TaskDialog`, `TaskDialogIndirect` (honest `E_NOTIMPL` in headless mode;
+///   no native modal UI exists in pure `win32_shell_misc`)
+/// - `SetWindowSubclass`, `GetWindowSubclass`, `RemoveWindowSubclass`,
+///   `DefSubclassProc` (delegating to `SubclassCallback` service, default `0`)
+/// - `ImageList_Create`, `ImageList_Destroy`, `ImageList_GetImageCount`,
+///   `ImageList_GetIconSize` (generational `'I'`-tagged `HIMAGELIST` handles)
+/// - `DPA_Create` (#328), `DPA_Destroy` (#329), `DPA_GetPtr` (#332),
+///   `DPA_InsertPtr` (#334), `DPA_Sort` (#338, stable merge sort via
+///   `GuestCallHook`)
+/// - `MirrorIcon` (ordinal-only #414, atomic two-icon rollback via `ShellHostHook`)
+namespace win32_shell_misc
+
+/// Exact byte size of Win64 `INITCOMMONCONTROLSEX` (`dwSize` + `dwICC`).
+pub const INITCOMMONCONTROLSEX_SIZE: u32 = 8
+/// Exact byte size of `DLLVERSIONINFO`.
+pub const DLLVERSIONINFO_SIZE: u32 = 20
+/// Exact byte size of `DLLVERSIONINFO2`.
+pub const DLLVERSIONINFO2_SIZE: u32 = 32
+/// `DLLVER_PLATFORM_NT` (`2`).
+pub const DLLVER_PLATFORM_NT: u32 = 2
+
+/// Reported `comctl32.dll` version (`6.10.19041.0`).
+pub const COMCTL32_MAJOR_VERSION: u32 = 6
+pub const COMCTL32_MINOR_VERSION: u32 = 10
+pub const COMCTL32_BUILD_NUMBER: u32 = 19041
+
+/// Error sentinel returned by `DPA_InsertPtr` on failure (`DPA_ERR`).
+pub const DPA_ERR: i32 = -1
+/// Append sentinel accepted by `DPA_InsertPtr` (`DA_LAST`).
+pub const DA_LAST: i32 = 0x7FFF_FFFF
+/// Default growth increment for `DPA_Create` when `cpGrow <= 0`.
+priv const DPA_DEFAULT_GROW: i32 = 8
+
+/// `InitCommonControls()` — legacy no-op ensuring common controls are registered.
+pub fn init_common_controls() {}
+
+/// `InitCommonControlsEx(const INITCOMMONCONTROLSEX *picce) -> BOOL`.
+/// Validates `picce != NULL` and `picce->dwSize == 8`.
+pub fn init_common_controls_ex(picce_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if picce_va == 0 || !checked_va_span(picce_va, 8) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(dw_size) = guest_read_u32(picce_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if dw_size != INITCOMMONCONTROLSEX_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `DllGetVersion(DLLVERSIONINFO *pdvi) -> HRESULT`.
+/// Accepts `DLLVERSIONINFO` (`20` B) and `DLLVERSIONINFO2` (`32` B), reporting
+/// `comctl32.dll` version `6.10.19041.0` (`DLLVER_PLATFORM_NT`).
+pub fn dll_get_version(pdvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pdvi_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(cb_size) = guest_read_u32(pdvi_va) else {
+        return E_INVALIDARG
+    }
+    if cb_size != DLLVERSIONINFO_SIZE && cb_size != DLLVERSIONINFO2_SIZE {
+        return E_INVALIDARG
+    }
+    let len = cb_size.to_u64()
+    if !checked_va_span(pdvi_va, len) {
+        return E_INVALIDARG
+    }
+    let buf: [u8; 32] = [0u8; 32]
+    put_u32(mut buf, 0, cb_size)
+    put_u32(mut buf, 4, COMCTL32_MAJOR_VERSION)
+    put_u32(mut buf, 8, COMCTL32_MINOR_VERSION)
+    put_u32(mut buf, 12, COMCTL32_BUILD_NUMBER)
+    put_u32(mut buf, 16, DLLVER_PLATFORM_NT)
+    if cb_size == DLLVERSIONINFO2_SIZE {
+        let ull_version: u64 = (COMCTL32_MAJOR_VERSION.to_u64() << 48)
+            | (COMCTL32_MINOR_VERSION.to_u64() << 32)
+            | (COMCTL32_BUILD_NUMBER.to_u64() << 16)
+        put_u32(mut buf, 20, 0u32)
+        put_u64(mut buf, 24, ull_version)
+    }
+    if !guest_write_exact(pdvi_va, buf[0..len]) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `TaskDialog(...) -> HRESULT`.
+/// Honest `E_NOTIMPL`: headless `win32_shell_misc` provides no native modal UI.
+pub fn task_dialog(
+    _hwnd_owner: u64,
+    _hinstance: u64,
+    _title_va: u64,
+    _main_instruction_va: u64,
+    _content_va: u64,
+    _common_buttons: u32,
+    _icon_va: u64,
+    _pn_button_va: u64,
+) -> i32 {
+    E_NOTIMPL
+}
+
+/// `TaskDialogIndirect(const TASKDIALOGCONFIG *pTaskConfig, ...) -> HRESULT`.
+/// Rejects `NULL` `pTaskConfig` with `E_INVALIDARG`; otherwise returns honest
+/// `E_NOTIMPL` in headless mode.
+pub fn task_dialog_indirect(
+    task_config_va: u64,
+    _pn_button_va: u64,
+    _pn_radio_button_va: u64,
+    _pf_verification_va: u64,
+) -> i32 {
+    if task_config_va == 0 {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// Window subclassing (ordinals 410..413)
+// ---------------------------------------------------------------------------
+
+/// `SetWindowSubclass(hWnd, pfnSubclass, uIdSubclass, dwRefData) -> BOOL`.
+/// Installs a subclass entry keyed by `(hWnd, pfnSubclass, uIdSubclass)`, or
+/// replaces `dwRefData` in place when that pair is already installed.
+pub fn set_window_subclass(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    pfn_subclass: u64,
+    uid_subclass: u64,
+    ref_data: u64,
+) -> i32 {
+    if state.destroyed || hwnd == 0 || pfn_subclass == 0 {
+        return WIN32_FALSE
+    }
+    let chain = match state.subclasses.remove(hwnd) {
+        .Some(existing) => move existing
+        .None => []
+    }
+    let updated = for i in 0..chain.len() {
+        if chain[i].pfn == pfn_subclass && chain[i].uid == uid_subclass {
+            chain[i].ref_data = ref_data
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        chain.push(SubclassEntry { pfn: pfn_subclass, uid: uid_subclass, ref_data })
+    }
+    state.subclasses.insert(hwnd, move chain)
+    WIN32_TRUE
+}
+
+/// `GetWindowSubclass(hWnd, pfnSubclass, uIdSubclass, pdwRefData) -> BOOL`.
+/// Writes `dwRefData` when found; zeroes `*pdwRefData` (if non-null) when absent.
+pub fn get_window_subclass(
+    state: ShellMiscState,
+    hwnd: u64,
+    pfn_subclass: u64,
+    uid_subclass: u64,
+    pdw_ref_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pdw_ref_data_va != 0 {
+        if !guest_write_u64(pdw_ref_data_va, 0) {
+            return WIN32_FALSE
+        }
+    }
+    if state.destroyed || hwnd == 0 || pfn_subclass == 0 {
+        return WIN32_FALSE
+    }
+    let .Some(chain) = state.subclasses.get_view(hwnd) else {
+        return WIN32_FALSE
+    }
+    for i in 0..chain.len() {
+        if chain[i].pfn == pfn_subclass && chain[i].uid == uid_subclass {
+            if pdw_ref_data_va != 0 {
+                let _ = guest_write_u64(pdw_ref_data_va, chain[i].ref_data)
+            }
+            return WIN32_TRUE
+        }
+    }
+    WIN32_FALSE
+}
+
+/// `RemoveWindowSubclass(hWnd, pfnSubclass, uIdSubclass) -> BOOL`.
+/// Removes the matching `(pfnSubclass, uIdSubclass)` entry while preserving
+/// the relative order of remaining entries in `hWnd`'s chain.
+pub fn remove_window_subclass(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    pfn_subclass: u64,
+    uid_subclass: u64,
+) -> i32 {
+    if state.destroyed || hwnd == 0 || pfn_subclass == 0 {
+        return WIN32_FALSE
+    }
+    let .Some(chain) = state.subclasses.remove(hwnd) else {
+        return WIN32_FALSE
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..chain.len() {
+        if chain[i].pfn == pfn_subclass && chain[i].uid == uid_subclass {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        state.subclasses.insert(hwnd, move chain)
+        return WIN32_FALSE
+    }
+    let n = chain.len()
+    let j = idx
+    while j + 1 < n {
+        chain[j] = chain[j + 1]
+        j += 1
+    }
+    let _ = chain.try_pop()
+    if !chain.is_empty() {
+        state.subclasses.insert(hwnd, move chain)
+    }
+    WIN32_TRUE
+}
+
+/// `DefSubclassProc(hWnd, uMsg, wParam, lParam) -> LRESULT`.
+/// When invoked inside `dispatch_subclass_message`, forwards to the next older
+/// subclass procedure in the chain; otherwise calls `SubclassCallback.call_def_wnd_proc`.
+pub fn def_subclass_proc(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+) -> u64 needs { SubclassCallback } {
+    if hwnd == 0 || state.destroyed {
+        return 0
+    }
+    let depth = state.subclass_stack.len()
+    if depth > 0 {
+        let top = state.subclass_stack[depth - 1]
+        if top.hwnd == hwnd && top.active_index > 0 {
+            let next_idx = top.active_index - 1
+            let entry: Option<SubclassEntry> = match state.subclasses.get_view(hwnd) {
+                .Some(chain) => if next_idx < chain.len() { .Some(chain[next_idx]) } else { .None }
+                .None => .None
+            }
+            if entry is .Some(e) {
+                state.subclass_stack.push(SubclassFrame { hwnd, active_index: next_idx })
+                let res = SubclassCallback.call_subclass(
+                    e.pfn, hwnd, msg, wparam, lparam, e.uid, e.ref_data,
+                )
+                let _ = state.subclass_stack.try_pop()
+                return res
+            }
+        }
+    }
+    SubclassCallback.call_def_wnd_proc(hwnd, msg, wparam, lparam)
+}
+
+/// Invoke the newest installed subclass procedure for `hwnd` (or
+/// `SubclassCallback.call_def_wnd_proc` when none are installed).
+pub fn dispatch_subclass_message(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+) -> u64 needs { SubclassCallback } {
+    if hwnd == 0 || state.destroyed {
+        return 0
+    }
+    let top_info: Option<(u64, SubclassEntry)> = match state.subclasses.get_view(hwnd) {
+        .Some(chain) => {
+            if chain.is_empty() {
+                .None
+            } else {
+                let idx = chain.len() - 1
+                .Some((idx, chain[idx]))
+            }
+        }
+        .None => .None
+    }
+    if top_info is .Some((idx, entry)) {
+        state.subclass_stack.push(SubclassFrame { hwnd, active_index: idx })
+        let res = SubclassCallback.call_subclass(
+            entry.pfn, hwnd, msg, wparam, lparam, entry.uid, entry.ref_data,
+        )
+        let _ = state.subclass_stack.try_pop()
+        return res
+    }
+    SubclassCallback.call_def_wnd_proc(hwnd, msg, wparam, lparam)
+}
+
+// ---------------------------------------------------------------------------
+// Image lists (generational `'I'`-tagged `HIMAGELIST` handles)
+// ---------------------------------------------------------------------------
+
+/// `ImageList_Create(cx, cy, flags, cInitial, cGrow) -> HIMAGELIST`.
+pub fn image_list_create(
+    mut state: ShellMiscState,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+    c_initial: i32,
+    c_grow: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || cx <= 0 || cy <= 0 || c_initial < 0 || c_grow < 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let eff_grow = if c_grow == 0 { 1 } else { c_grow }
+    let data = ImageListData { cx, cy, flags, count: 0, grow: eff_grow }
+    let raw = match (try state.image_lists.insert(.Other, data)) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return 0
+        }
+    }
+    tag_handle(IMAGELIST_HANDLE_TAG, raw)
+}
+
+/// `ImageList_Destroy(himl) -> BOOL`.
+pub fn image_list_destroy(
+    mut state: ShellMiscState,
+    himl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(raw) = untag_handle(himl, IMAGELIST_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match (try state.image_lists.close(raw)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `ImageList_GetImageCount(himl) -> int`.
+pub fn image_list_get_image_count(state: ShellMiscState, himl: u64) -> i32 {
+    if state.destroyed { return 0 }
+    let .Some(raw) = untag_handle(himl, IMAGELIST_HANDLE_TAG) else { return 0 }
+    match state.image_lists.get(raw) {
+        .Some(il) => il.count
+        .None => 0
+    }
+}
+
+/// `ImageList_GetIconSize(himl, cx, cy) -> BOOL`.
+pub fn image_list_get_icon_size(
+    state: ShellMiscState,
+    himl: u64,
+    cx_va: u64,
+    cy_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || cx_va == 0 || cy_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(raw) = untag_handle(himl, IMAGELIST_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(il) = state.image_lists.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if !guest_write_u32(cx_va, il.cx.cast_unsigned())
+        || !guest_write_u32(cy_va, il.cy.cast_unsigned())
+    {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Pointer Arrays (`DPA_*`, ordinals 328/329/332/334/338)
+// ---------------------------------------------------------------------------
+
+/// `DPA_Create(int cpGrow) -> HDPA` (ordinal `328`).
+pub fn dpa_create(
+    mut state: ShellMiscState,
+    cp_grow: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let grow = if cp_grow <= 0 { DPA_DEFAULT_GROW } else { cp_grow }
+    let data = DpaData { items: Vec.with_capacity(grow.cast_unsigned().to_u64()), grow }
+    let raw = match (try state.dpas.insert(.Other, move data)) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return 0
+        }
+    }
+    tag_handle(DPA_HANDLE_TAG, raw)
+}
+
+/// `DPA_Destroy(HDPA hdpa) -> BOOL` (ordinal `329`).
+/// Per Microsoft Learn, `DPA_Destroy(NULL)` returns `TRUE`.
+pub fn dpa_destroy(
+    mut state: ShellMiscState,
+    hdpa: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hdpa == 0 {
+        return WIN32_TRUE
+    }
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(raw) = untag_handle(hdpa, DPA_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match (try state.dpas.close(raw)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `DPA_GetPtr(HDPA hdpa, INT_PTR i) -> PVOID` (ordinal `332`).
+pub fn dpa_get_ptr(state: ShellMiscState, hdpa: u64, index: i64) -> u64 {
+    if state.destroyed || index < 0 { return 0 }
+    let .Some(raw) = untag_handle(hdpa, DPA_HANDLE_TAG) else { return 0 }
+    let .Some(dpa) = state.dpas.get(raw) else { return 0 }
+    let idx = index.cast_unsigned()
+    if idx >= dpa.items.len() { return 0 }
+    dpa.items[idx]
+}
+
+/// `DPA_InsertPtr(HDPA hdpa, int i, void *p) -> int` (ordinal `334`).
+/// Indices `>= count` (including `DA_LAST`) append to the end; negative indices
+/// return `DPA_ERR` (`-1`).
+pub fn dpa_insert_ptr(
+    mut state: ShellMiscState,
+    hdpa: u64,
+    index: i32,
+    ptr_val: u64,
+) -> i32 {
+    if state.destroyed || index < 0 { return DPA_ERR }
+    let .Some(raw) = untag_handle(hdpa, DPA_HANDLE_TAG) else { return DPA_ERR }
+    let req = index.cast_unsigned().to_u64()
+    let res = state.dpas.get_mut(raw) { mut dpa =>
+        let len = dpa.items.len()
+        if len >= std.i32.MAX.cast_unsigned().to_u64() {
+            DPA_ERR
+        } else {
+            let pos = if req >= len { len } else { req }
+            dpa.items.push(ptr_val)
+            let cur = len
+            while cur > pos {
+                dpa.items[cur] = dpa.items[cur - 1]
+                cur -= 1
+            }
+            dpa.items[pos] = ptr_val
+            low_u32(pos).cast_signed()
+        }
+    }
+    res ?? DPA_ERR
+}
+
+priv fn stable_merge_sort_u64(
+    items: [u64],
+    pfn_cmp: u64,
+    lparam: u64,
+) -> Option<Vec<u64>> needs { GuestCallHook } {
+    let n = items.len()
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(items[i])
+    }
+    if n <= 1 {
+        return .Some(move out)
+    }
+    let scratch: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        scratch.push(0)
+    }
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = left + width
+            if mid > n { mid = n }
+            let right = left + (width * 2)
+            if right > n { right = n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                let .Some(cmp_raw) = GuestCallHook.call4(pfn_cmp, out[i], out[j], lparam, 0) else {
+                    return .None
+                }
+                let cmp = low_u32(cmp_raw).cast_signed()
+                if cmp <= 0 {
+                    scratch[k] = out[i]
+                    i += 1
+                } else {
+                    scratch[k] = out[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                scratch[k] = out[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                scratch[k] = out[j]
+                j += 1
+                k += 1
+            }
+            left += width * 2
+        }
+        for t in 0..n {
+            out[t] = scratch[t]
+        }
+        width *= 2
+    }
+    .Some(move out)
+}
+
+/// `DPA_Sort(HDPA hdpa, PFNDACOMP pfnCmp, LPARAM lParam) -> BOOL` (ordinal `338`).
+/// Performs a deterministic **stable** merge sort using `GuestCallHook.call4`.
+/// Returns `FALSE` (leaving the array untouched) when `hdpa` is invalid,
+/// `pfnCmp == 0`, or nested guest callback invocation is unavailable.
+pub fn dpa_sort(
+    mut state: ShellMiscState,
+    hdpa: u64,
+    pfn_cmp: u64,
+    lparam: u64,
+) -> i32 needs { GuestCallHook } {
+    if state.destroyed || pfn_cmp == 0 {
+        return WIN32_FALSE
+    }
+    let .Some(raw) = untag_handle(hdpa, DPA_HANDLE_TAG) else {
+        return WIN32_FALSE
+    }
+    let snapshot: Option<Vec<u64>> = match state.dpas.get(raw) {
+        .Some(dpa) => {
+            let copy: Vec<u64> = Vec.with_capacity(dpa.items.len())
+            for i in 0..dpa.items.len() {
+                copy.push(dpa.items[i])
+            }
+            .Some(move copy)
+        }
+        .None => .None
+    }
+    let .Some(items) = snapshot else { return WIN32_FALSE }
+    let .Some(sorted) = stable_merge_sort_u64(items.view_of(), pfn_cmp, lparam) else {
+        return WIN32_FALSE
+    }
+    let .Some(_) = state.dpas.get_mut(raw) { mut dpa =>
+        dpa.items = sorted.clone()
+    } else {
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `MirrorIcon` (ordinal-only `414`)
+// ---------------------------------------------------------------------------
+
+/// `MirrorIcon(HICON *phiconSmall, HICON *phiconLarge) -> BOOL` (ordinal `414`).
+/// Delegates pixel/mask mirroring to `ShellHostHook` and commits both pointers
+/// atomically (if mirroring the second icon fails, the first mirrored copy is
+/// destroyed and neither caller slot is modified).
+pub fn mirror_icon(
+    phicon_small_va: u64,
+    phicon_large_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShellHostHook } {
+    let old_small: u64 = 0
+    if phicon_small_va != 0 {
+        let .Some(v) = guest_read_u64(phicon_small_va) else {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        old_small = v
+    }
+    let old_large: u64 = 0
+    if phicon_large_va != 0 {
+        let .Some(v) = guest_read_u64(phicon_large_va) else {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        old_large = v
+    }
+    let new_small: u64 = 0
+    if phicon_small_va != 0 && old_small != 0 {
+        let .Some(m) = ShellHostHook.mirror_icon(old_small) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        new_small = m
+    }
+    let new_large: u64 = 0
+    if phicon_large_va != 0 && old_large != 0 {
+        let .Some(m) = ShellHostHook.mirror_icon(old_large) else {
+            if new_small != 0 {
+                ShellHostHook.destroy_icon(new_small)
+            }
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        new_large = m
+    }
+    if phicon_small_va != 0 && old_small != 0 {
+        let _ = guest_write_u64(phicon_small_va, new_small)
+        ShellHostHook.destroy_icon(old_small)
+    }
+    if phicon_large_va != 0 && old_large != 0 {
+        let _ = guest_write_u64(phicon_large_va, new_large)
+        ShellHostHook.destroy_icon(old_large)
+    }
+    WIN32_TRUE
+}

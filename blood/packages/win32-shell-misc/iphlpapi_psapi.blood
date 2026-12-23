@@ -1,0 +1,1337 @@
+/// Clean-room MIT/Apache-2.0 `iphlpapi.dll` and `psapi.dll` core exports per
+/// Microsoft Learn:
+/// - `iphlpapi.dll`: `GetAdaptersAddresses`, `GetAdaptersInfo`, `GetIfTable`,
+///   `GetIfTable2`, `GetBestInterface`, `GetBestInterfaceEx`, `GetNetworkParams`,
+///   `GetIpAddrTable`, `GetNumberOfInterfaces`, `ConvertInterfaceLuidToName{A,W}`,
+///   `ConvertInterfaceNameToLuid{A,W}`, `FreeMibTable`.
+///   Serves strictly synthetic adapters (default loopback `127.0.0.1` / `::1`)
+///   and never reads or exposes real host MAC or IP addresses.
+/// - `psapi.dll`: `GetProcessMemoryInfo` (`72` B / `EX` `80` B on Win64),
+///   `EnumProcesses`, `EnumProcessModules{,Ex}`, `GetModuleInformation` (`24` B),
+///   `GetModuleBaseName{A,W}`, `GetModuleFileNameEx{A,W}`,
+///   `GetProcessImageFileName{A,W}`, `QueryWorkingSetEx` (honest
+///   `ERROR_NOT_SUPPORTED`), `EmptyWorkingSet`, `GetPerformanceInfo` (`104` B).
+///   Delegates live queries to `ProcessQueryHook` with `ShellMiscConfig` fallback.
+namespace win32_shell_misc
+
+// ---------------------------------------------------------------------------
+// `iphlpapi.dll` ABI constants and Win64 struct sizes
+// ---------------------------------------------------------------------------
+
+pub const AF_UNSPEC: u32 = 0
+pub const AF_INET: u32 = 2
+pub const AF_INET6: u32 = 23
+
+pub const IF_TYPE_OTHER: u32 = 1
+pub const IF_TYPE_ETHERNET_CSMACD: u32 = 6
+pub const IF_TYPE_PPP: u32 = 23
+pub const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24
+pub const IF_TYPE_IEEE80211: u32 = 71
+pub const IF_TYPE_TUNNEL: u32 = 131
+
+pub const IF_OPER_STATUS_UP: u32 = 1
+pub const IF_OPER_STATUS_DOWN: u32 = 2
+
+pub const GAA_FLAG_SKIP_UNICAST: u32 = 0x0000_0001
+pub const GAA_FLAG_SKIP_FRIENDLY_NAME: u32 = 0x0000_0020
+
+pub const IP_ADAPTER_DHCP_ENABLED: u32 = 0x0000_0004
+pub const IP_ADAPTER_IPV4_ENABLED: u32 = 0x0000_0080
+pub const IP_ADAPTER_IPV6_ENABLED: u32 = 0x0000_0100
+
+pub const IP_PREFIX_ORIGIN_MANUAL: u32 = 1
+pub const IP_PREFIX_ORIGIN_WELL_KNOWN: u32 = 2
+pub const IP_SUFFIX_ORIGIN_MANUAL: u32 = 1
+pub const IP_SUFFIX_ORIGIN_WELL_KNOWN: u32 = 2
+pub const IP_DAD_STATE_PREFERRED: u32 = 4
+
+pub const MIB_IPADDR_PRIMARY: u16 = 0x0001
+pub const BROADCAST_NODETYPE: u32 = 1
+
+/// Exact Win64 `sizeof(IP_ADAPTER_ADDRESSES_LH)` (`0x1C0`).
+pub const IP_ADAPTER_ADDRESSES_SIZE: u64 = 448
+/// Exact Win64 `sizeof(IP_ADAPTER_UNICAST_ADDRESS_LH)`.
+pub const IP_ADAPTER_UNICAST_SIZE: u64 = 64
+/// Exact Win64 `sizeof(SOCKADDR_IN)`.
+pub const SOCKADDR_IN_SIZE: u64 = 16
+/// Exact Win64 `sizeof(SOCKADDR_IN6)`.
+pub const SOCKADDR_IN6_SIZE: u64 = 28
+/// Exact Win64 `sizeof(IP_ADAPTER_INFO)` (`0x2C0`).
+pub const IP_ADAPTER_INFO_SIZE: u64 = 704
+/// Exact Win64 `sizeof(MIB_IFROW)`.
+pub const MIB_IFROW_SIZE: u64 = 860
+/// Exact Win64 `sizeof(MIB_IF_ROW2)` (`0x548`).
+pub const MIB_IF_ROW2_SIZE: u64 = 1352
+/// Exact Win64 `sizeof(FIXED_INFO_W2KSP1)` (`0x258`).
+pub const FIXED_INFO_SIZE: u64 = 600
+/// Exact Win64 `sizeof(MIB_IPADDRROW_XP)`.
+pub const MIB_IPADDRROW_SIZE: u64 = 24
+
+// ---------------------------------------------------------------------------
+// `psapi.dll` ABI constants and Win64 struct sizes
+// ---------------------------------------------------------------------------
+
+pub const PROCESS_MEMORY_COUNTERS_SIZE: u32 = 72
+pub const PROCESS_MEMORY_COUNTERS_EX_SIZE: u32 = 80
+pub const MODULEINFO_SIZE: u32 = 24
+pub const PERFORMANCE_INFORMATION_SIZE: u32 = 104
+
+pub const LIST_MODULES_DEFAULT: u32 = 0
+pub const LIST_MODULES_32BIT: u32 = 1
+pub const LIST_MODULES_64BIT: u32 = 2
+pub const LIST_MODULES_ALL: u32 = 3
+
+// ---------------------------------------------------------------------------
+// `iphlpapi.dll` helpers & exports
+// ---------------------------------------------------------------------------
+
+priv fn adapter_matches_family(a: NetworkAdapterConfig, family: u32) -> bool {
+    match family {
+        AF_UNSPEC => a.has_ipv4 || a.has_ipv6
+        AF_INET => a.has_ipv4
+        AF_INET6 => a.has_ipv6
+        _ => false
+    }
+}
+
+priv fn adapter_includes_v4(a: NetworkAdapterConfig, family: u32) -> bool {
+    a.has_ipv4 && (family == AF_UNSPEC || family == AF_INET)
+}
+
+priv fn adapter_includes_v6(a: NetworkAdapterConfig, family: u32) -> bool {
+    a.has_ipv6 && (family == AF_UNSPEC || family == AF_INET6)
+}
+
+priv fn push_aligned_pad_vec(mut out: Vec<u8>, align: u64) -> u64 {
+    let rem = out.len() % align
+    if rem != 0 {
+        let pad = align - rem
+        for _ in 0..pad {
+            out.push(0u8)
+        }
+    }
+    out.len()
+}
+
+priv fn push_str_z_vec(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() {
+        out.push(text.byte(i))
+    }
+    out.push(0u8)
+}
+
+priv fn push_wstr_z_vec(mut out: Vec<u8>, text: str) {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    for i in 0..enc.len() {
+        out.push(enc[i])
+    }
+}
+
+priv fn push_zeros_vec(mut out: Vec<u8>, count: u64) {
+    for _ in 0..count {
+        out.push(0u8)
+    }
+}
+
+priv fn serialize_adapters_addresses(
+    adapters: [NetworkAdapterConfig],
+    family: u32,
+    flags: u32,
+    base_va: u64,
+) -> Option<Vec<u8>> {
+    let selected: Vec<u64> = []
+    for i in 0..adapters.len() {
+        if adapter_matches_family(adapters[i], family) {
+            selected.push(i)
+        }
+    }
+    let count = selected.len()
+    let .Some(headers_bytes) = checked_mul64(count, IP_ADAPTER_ADDRESSES_SIZE) else { return .None }
+    let out = Vec.zeroed_u8(headers_bytes)
+
+    let skip_unicast = (flags & GAA_FLAG_SKIP_UNICAST) != 0u32
+    let skip_friendly = (flags & GAA_FLAG_SKIP_FRIENDLY_NAME) != 0u32
+
+    for s in 0..count {
+        let a = adapters[selected[s]]
+        let hdr_off = s * IP_ADAPTER_ADDRESSES_SIZE
+
+        // AdapterName (ASCII NUL-terminated).
+        let name_off = push_aligned_pad_vec(mut out, 1)
+        push_str_z_vec(mut out, a.adapter_name)
+
+        // DnsSuffix, Description, FriendlyName (UTF-16LE NUL-terminated, 2-byte aligned).
+        let dns_off = push_aligned_pad_vec(mut out, 2)
+        push_wstr_z_vec(mut out, a.dns_suffix)
+
+        let desc_off = push_aligned_pad_vec(mut out, 2)
+        push_wstr_z_vec(mut out, a.description)
+
+        let friendly_off: u64 = 0
+        if !skip_friendly {
+            friendly_off = push_aligned_pad_vec(mut out, 2)
+            push_wstr_z_vec(mut out, a.friendly_name)
+        }
+
+        // Unicast addresses (IPv4 and/or IPv6).
+        let first_uni_off: u64 = 0
+        let prev_uni_off: u64 = 0
+        if !skip_unicast {
+            let is_lo = a.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+            let p_orig = if is_lo { IP_PREFIX_ORIGIN_WELL_KNOWN } else { IP_PREFIX_ORIGIN_MANUAL }
+            let s_orig = if is_lo { IP_SUFFIX_ORIGIN_WELL_KNOWN } else { IP_SUFFIX_ORIGIN_MANUAL }
+            if adapter_includes_v4(a, family) {
+                let sa_off = push_aligned_pad_vec(mut out, 8)
+                push_zeros_vec(mut out, SOCKADDR_IN_SIZE)
+                let uni_off = push_aligned_pad_vec(mut out, 8)
+                push_zeros_vec(mut out, IP_ADAPTER_UNICAST_SIZE)
+                let v = out.view_of_mut()
+                put_u16(mut v, sa_off, low_u16(AF_INET.to_u64()))
+                put_bytes(mut v, sa_off + 4, a.ipv4_addr)
+                put_u32(mut v, uni_off, low_u32(IP_ADAPTER_UNICAST_SIZE))
+                put_u64(mut v, uni_off + 16, base_va + sa_off)
+                put_u32(mut v, uni_off + 24, low_u32(SOCKADDR_IN_SIZE))
+                put_u32(mut v, uni_off + 32, p_orig)
+                put_u32(mut v, uni_off + 36, s_orig)
+                put_u32(mut v, uni_off + 40, IP_DAD_STATE_PREFERRED)
+                put_u32(mut v, uni_off + 44, 0xFFFF_FFFFu32)
+                put_u32(mut v, uni_off + 48, 0xFFFF_FFFFu32)
+                put_u8(mut v, uni_off + 56, a.ipv4_prefix_len)
+                first_uni_off = uni_off
+                prev_uni_off = uni_off
+            }
+            if adapter_includes_v6(a, family) {
+                let sa_off = push_aligned_pad_vec(mut out, 8)
+                push_zeros_vec(mut out, SOCKADDR_IN6_SIZE)
+                let uni_off = push_aligned_pad_vec(mut out, 8)
+                push_zeros_vec(mut out, IP_ADAPTER_UNICAST_SIZE)
+                let v = out.view_of_mut()
+                put_u16(mut v, sa_off, low_u16(AF_INET6.to_u64()))
+                put_bytes(mut v, sa_off + 8, a.ipv6_addr)
+                put_u32(mut v, uni_off, low_u32(IP_ADAPTER_UNICAST_SIZE))
+                put_u64(mut v, uni_off + 16, base_va + sa_off)
+                put_u32(mut v, uni_off + 24, low_u32(SOCKADDR_IN6_SIZE))
+                put_u32(mut v, uni_off + 32, p_orig)
+                put_u32(mut v, uni_off + 36, s_orig)
+                put_u32(mut v, uni_off + 40, IP_DAD_STATE_PREFERRED)
+                put_u32(mut v, uni_off + 44, 0xFFFF_FFFFu32)
+                put_u32(mut v, uni_off + 48, 0xFFFF_FFFFu32)
+                put_u8(mut v, uni_off + 56, a.ipv6_prefix_len)
+                if first_uni_off == 0 {
+                    first_uni_off = uni_off
+                } else {
+                    put_u64(mut v, prev_uni_off + 8, base_va + uni_off)
+                }
+            }
+        }
+
+        // Populate `IP_ADAPTER_ADDRESSES_LH` header fields.
+        let v = out.view_of_mut()
+        put_u32(mut v, hdr_off + 0, low_u32(IP_ADAPTER_ADDRESSES_SIZE))
+        put_u32(mut v, hdr_off + 4, a.if_index)
+        if s + 1 < count {
+            let next_va = base_va + ((s + 1) * IP_ADAPTER_ADDRESSES_SIZE)
+            put_u64(mut v, hdr_off + 8, next_va)
+        }
+        put_u64(mut v, hdr_off + 16, base_va + name_off)
+        if first_uni_off != 0 {
+            put_u64(mut v, hdr_off + 24, base_va + first_uni_off)
+        }
+        put_u64(mut v, hdr_off + 56, base_va + dns_off)
+        put_u64(mut v, hdr_off + 64, base_va + desc_off)
+        if !skip_friendly {
+            put_u64(mut v, hdr_off + 72, base_va + friendly_off)
+        }
+        let phys_len = if a.phys_addr_len > 8u32 { 8u32 } else { a.phys_addr_len }
+        put_bytes(mut v, hdr_off + 80, a.phys_addr)
+        put_u32(mut v, hdr_off + 88, phys_len)
+        let a_flags: u32 = (if a.dhcp_enabled { IP_ADAPTER_DHCP_ENABLED } else { 0u32 })
+            | (if a.has_ipv4 { IP_ADAPTER_IPV4_ENABLED } else { 0u32 })
+            | (if a.has_ipv6 { IP_ADAPTER_IPV6_ENABLED } else { 0u32 })
+        put_u32(mut v, hdr_off + 92, a_flags)
+        put_u32(mut v, hdr_off + 96, a.mtu)
+        put_u32(mut v, hdr_off + 100, a.if_type)
+        put_u32(mut v, hdr_off + 104, a.oper_status)
+        if a.has_ipv6 {
+            put_u32(mut v, hdr_off + 108, a.if_index)
+        }
+        for z in 0u64..16u64 {
+            put_u32(mut v, hdr_off + 112 + (z * 4), a.if_index)
+        }
+        put_u64(mut v, hdr_off + 184, a.link_speed_bps)
+        put_u64(mut v, hdr_off + 192, a.link_speed_bps)
+        put_u32(mut v, hdr_off + 216, a.metric)
+        put_u32(mut v, hdr_off + 220, a.metric)
+        put_u64(mut v, hdr_off + 224, a.luid())
+        put_u32(mut v, hdr_off + 248, 1u32) // Primary compartment
+        put_u32(mut v, hdr_off + 268, 1u32) // Dedicated connection
+    }
+
+    let _ = push_aligned_pad_vec(mut out, 8)
+    .Some(move out)
+}
+
+/// `GetAdaptersAddresses(Family, Flags, Reserved, AdapterAddresses, SizePointer) -> ULONG`.
+pub fn get_adapters_addresses(
+    state: ShellMiscState,
+    family: u32,
+    flags: u32,
+    _reserved: u64,
+    adapter_addresses_va: u64,
+    size_pointer_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if size_pointer_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if family != AF_UNSPEC && family != AF_INET && family != AF_INET6 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(cap_u32) = guest_read_u32(size_pointer_va) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    // Compute exact required size with `base_va = 0` first so wrapping caller
+    // pointers cannot overflow embedded pointer arithmetic before span validation.
+    let .Some(sized) = serialize_adapters_addresses(
+        state.config.adapters.view_of(), family, flags, 0,
+    ) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if sized.is_empty() {
+        let _ = guest_write_u32(size_pointer_va, 0u32)
+        return ERROR_NO_DATA
+    }
+    let req = sized.len()
+    if req > std.u32.MAX.to_u64() {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if adapter_addresses_va == 0 || cap_u32.to_u64() < req {
+        let _ = guest_write_u32(size_pointer_va, low_u32(req))
+        return ERROR_BUFFER_OVERFLOW
+    }
+    if !checked_va_span(adapter_addresses_va, req) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(payload) = serialize_adapters_addresses(
+        state.config.adapters.view_of(), family, flags, adapter_addresses_va,
+    ) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if !guest_write_exact(adapter_addresses_va, payload.view_of()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// `GetAdaptersInfo(AdapterInfo, SizePointer) -> ULONG`.
+pub fn get_adapters_info(
+    state: ShellMiscState,
+    adapter_info_va: u64,
+    size_pointer_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if size_pointer_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(cap_u32) = guest_read_u32(size_pointer_va) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let selected: Vec<u64> = []
+    for i in 0..state.config.adapters.len() {
+        if state.config.adapters[i].has_ipv4 {
+            selected.push(i)
+        }
+    }
+    let count = selected.len()
+    if count == 0 {
+        let _ = guest_write_u32(size_pointer_va, 0u32)
+        return ERROR_NO_DATA
+    }
+    let .Some(req) = checked_mul64(count, IP_ADAPTER_INFO_SIZE) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if req > std.u32.MAX.to_u64() {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if adapter_info_va == 0 || cap_u32.to_u64() < req {
+        let _ = guest_write_u32(size_pointer_va, low_u32(req))
+        return ERROR_BUFFER_OVERFLOW
+    }
+    if !checked_va_span(adapter_info_va, req) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let buf = Vec.zeroed_u8(req)
+    for s in 0..count {
+        let a = state.config.adapters[selected[s]]
+        let off = s * IP_ADAPTER_INFO_SIZE
+        let v = buf.view_of_mut()
+        if s + 1 < count {
+            put_u64(mut v, off + 0, adapter_info_va + ((s + 1) * IP_ADAPTER_INFO_SIZE))
+        }
+        let _ = write_fixed_cstr(mut v, off + 12, 260, a.adapter_name)
+        let _ = write_fixed_cstr(mut v, off + 272, 132, a.description)
+        let phys_len = if a.phys_addr_len > 8u32 { 8u32 } else { a.phys_addr_len }
+        put_u32(mut v, off + 404, phys_len)
+        put_bytes(mut v, off + 408, a.phys_addr)
+        put_u32(mut v, off + 416, a.if_index)
+        put_u32(mut v, off + 420, a.if_type)
+        put_u32(mut v, off + 424, if a.dhcp_enabled { 1u32 } else { 0u32 })
+        // IpAddressList at offset 440 (Next=0, IpAddress at +8, IpMask at +24).
+        let _ = write_fixed_cstr(mut v, off + 448, 16, format_ipv4(a.ipv4_addr))
+        let _ = write_fixed_cstr(mut v, off + 464, 16, format_ipv4(a.ipv4_mask))
+        // GatewayList at offset 488.
+        let _ = write_fixed_cstr(mut v, off + 496, 16, format_ipv4(a.ipv4_gateway))
+        let _ = write_fixed_cstr(mut v, off + 512, 16, "255.255.255.255")
+    }
+    if !guest_write_exact(adapter_info_va, buf.view_of()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// `GetIfTable(PMIB_IFTABLE pIfTable, PULONG pdwSize, BOOL bOrder) -> DWORD`.
+pub fn get_if_table(
+    state: ShellMiscState,
+    table_va: u64,
+    pdw_size_va: u64,
+    b_order: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pdw_size_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(cap_u32) = guest_read_u32(pdw_size_va) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let count = state.config.adapters.len()
+    let .Some(rows_bytes) = checked_mul64(count, MIB_IFROW_SIZE) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let .Some(req) = checked_add64(4, rows_bytes) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if table_va == 0 || cap_u32.to_u64() < req {
+        let _ = guest_write_u32(pdw_size_va, saturating_u32(req))
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { order.push(i) }
+    if b_order != 0 && count > 1 {
+        let i: u64 = 1
+        while i < count {
+            let j = i
+            while j > 0 && state.config.adapters[order[j - 1]].if_index > state.config.adapters[order[j]].if_index {
+                let tmp = order[j - 1]
+                order[j - 1] = order[j]
+                order[j] = tmp
+                j -= 1
+            }
+            i += 1
+        }
+    }
+    let buf = Vec.zeroed_u8(req)
+    put_u32(mut buf.view_of_mut(), 0, low_u32(count))
+    for s in 0..count {
+        let a = state.config.adapters[order[s]]
+        let off = 4 + (s * MIB_IFROW_SIZE)
+        let v = buf.view_of_mut()
+        let _ = write_fixed_wstr(mut v, off + 0, 256, a.adapter_name)
+        put_u32(mut v, off + 512, a.if_index)
+        put_u32(mut v, off + 516, a.if_type)
+        put_u32(mut v, off + 520, a.mtu)
+        put_u32(mut v, off + 524, saturating_u32(a.link_speed_bps))
+        let phys_len = if a.phys_addr_len > 8u32 { 8u32 } else { a.phys_addr_len }
+        put_u32(mut v, off + 528, phys_len)
+        put_bytes(mut v, off + 532, a.phys_addr)
+        put_u32(mut v, off + 540, a.admin_status)
+        put_u32(mut v, off + 544, a.oper_status)
+        let dlen = write_fixed_cstr(mut v, off + 604, 256, a.description)
+        put_u32(mut v, off + 600, low_u32(dlen + 1))
+    }
+    if !guest_write_exact(table_va, buf.view_of()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// `GetIfTable2(PMIB_IF_TABLE2 *Table) -> NETIOAPI_API`.
+/// Allocates a `MIB_IF_TABLE2` (`8 + n * 1352` bytes on Win64) from the owned
+/// `GuestHeap`; release with `FreeMibTable`.
+pub fn get_if_table2(
+    mut state: ShellMiscState,
+    table_ptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if table_ptr_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(table_ptr_va, 0)
+    if state.destroyed {
+        return ERROR_INVALID_PARAMETER
+    }
+    let count = state.config.adapters.len()
+    let .Some(rows_bytes) = checked_mul64(count, MIB_IF_ROW2_SIZE) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let .Some(total) = checked_add64(8, rows_bytes) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let .Some(va) = state_heap_alloc(mut state, total, true) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let buf = Vec.zeroed_u8(total)
+    put_u32(mut buf.view_of_mut(), 0, low_u32(count))
+    for s in 0..count {
+        let a = state.config.adapters[s]
+        let off = 8 + (s * MIB_IF_ROW2_SIZE)
+        let v = buf.view_of_mut()
+        put_u64(mut v, off + 0, a.luid())
+        put_u32(mut v, off + 8, a.if_index)
+        let _ = write_fixed_wstr(mut v, off + 28, 257, a.friendly_name)
+        let _ = write_fixed_wstr(mut v, off + 542, 257, a.description)
+        let phys_len = if a.phys_addr_len > 8u32 { 8u32 } else { a.phys_addr_len }
+        put_u32(mut v, off + 1056, phys_len)
+        put_bytes(mut v, off + 1060, a.phys_addr)
+        put_bytes(mut v, off + 1092, a.phys_addr)
+        put_u32(mut v, off + 1124, a.mtu)
+        put_u32(mut v, off + 1128, a.if_type)
+        let access: u32 = if a.if_type == IF_TYPE_SOFTWARE_LOOPBACK { 1u32 } else { 2u32 }
+        put_u32(mut v, off + 1144, access)
+        put_u32(mut v, off + 1156, a.oper_status)
+        put_u32(mut v, off + 1160, a.admin_status)
+        let conn: u32 = if a.oper_status == IF_OPER_STATUS_UP { 1u32 } else { 2u32 }
+        put_u32(mut v, off + 1164, conn)
+        put_u32(mut v, off + 1184, 1u32) // Dedicated
+        put_u64(mut v, off + 1192, a.link_speed_bps)
+        put_u64(mut v, off + 1200, a.link_speed_bps)
+    }
+    if !guest_write_exact(va, buf.view_of()) {
+        let _ = state_heap_free(mut state, va)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let _ = state.mib_tables.insert(va)
+    if !guest_write_u64(table_ptr_va, va) {
+        let _ = state.mib_tables.remove(va)
+        let _ = state_heap_free(mut state, va)
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// `FreeMibTable(PVOID Memory)`.
+pub fn free_mib_table(
+    mut state: ShellMiscState,
+    memory_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || memory_va == 0 {
+        return
+    }
+    if state.mib_tables.remove(memory_va) {
+        let _ = state_heap_free(mut state, memory_va)
+    }
+}
+
+priv fn pick_best_v4_interface(adapters: [NetworkAdapterConfig], first_octet: u8) -> Option<u32> {
+    let want_lo = first_octet == 127u8 || first_octet == 0u8
+    let fallback: Option<u32> = .None
+    for i in 0..adapters.len() {
+        let a = adapters[i]
+        if !a.has_ipv4 { continue }
+        let is_lo = a.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+        if want_lo && is_lo {
+            return .Some(a.if_index)
+        }
+        if !want_lo && !is_lo {
+            return .Some(a.if_index)
+        }
+        if fallback.is_none() {
+            fallback = .Some(a.if_index)
+        }
+    }
+    fallback
+}
+
+priv fn pick_best_v6_interface(adapters: [NetworkAdapterConfig], addr: [u8; 16]) -> Option<u32> {
+    let is_v6_lo = true
+    for i in 0u64..15u64 {
+        if addr[i] != 0u8 { is_v6_lo = false }
+    }
+    if addr[15] != 1u8 && addr[15] != 0u8 { is_v6_lo = false }
+    let fallback: Option<u32> = .None
+    for i in 0..adapters.len() {
+        let a = adapters[i]
+        if !a.has_ipv6 { continue }
+        let is_lo = a.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+        if is_v6_lo && is_lo {
+            return .Some(a.if_index)
+        }
+        if !is_v6_lo && !is_lo {
+            return .Some(a.if_index)
+        }
+        if fallback.is_none() {
+            fallback = .Some(a.if_index)
+        }
+    }
+    fallback
+}
+
+/// `GetBestInterface(IPAddr dwDestAddr, PDWORD pdwBestIfIndex) -> DWORD`.
+pub fn get_best_interface(
+    state: ShellMiscState,
+    dw_dest_addr: u32,
+    best_idx_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if best_idx_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    // `IPAddr` is network-byte-order on little-endian x64, so octet 0 is the low byte.
+    let first_octet = (dw_dest_addr & 0xFFu32).to_u8()
+    let .Some(idx) = pick_best_v4_interface(state.config.adapters.view_of(), first_octet) else {
+        return ERROR_NETWORK_UNREACHABLE
+    }
+    if !guest_write_u32(best_idx_va, idx) {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// `GetBestInterfaceEx(struct sockaddr *pDestAddr, PDWORD pdwBestIfIndex) -> DWORD`.
+pub fn get_best_interface_ex(
+    state: ShellMiscState,
+    dest_addr_va: u64,
+    best_idx_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dest_addr_va == 0 || best_idx_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(fam_u16) = guest_read_u16(dest_addr_va) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let fam = fam_u16.to_u32()
+    let chosen: Option<u32> = if fam == AF_INET {
+        if !checked_va_span(dest_addr_va, SOCKADDR_IN_SIZE) { return ERROR_INVALID_PARAMETER }
+        let .Some(addr) = guest_read_u32(dest_addr_va + 4) else { return ERROR_INVALID_PARAMETER }
+        pick_best_v4_interface(state.config.adapters.view_of(), (addr & 0xFFu32).to_u8())
+    } else if fam == AF_INET6 {
+        if !checked_va_span(dest_addr_va, SOCKADDR_IN6_SIZE) { return ERROR_INVALID_PARAMETER }
+        let v6: [u8; 16] = [0u8; 16]
+        if !guest_read_exact(dest_addr_va + 8, mut v6) { return ERROR_INVALID_PARAMETER }
+        pick_best_v6_interface(state.config.adapters.view_of(), v6)
+    } else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(idx) = chosen else {
+        return ERROR_NETWORK_UNREACHABLE
+    }
+    if !guest_write_u32(best_idx_va, idx) {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// `GetNetworkParams(PFIXED_INFO pFixedInfo, PULONG pOutBufLen) -> DWORD`.
+pub fn get_network_params(
+    state: ShellMiscState,
+    fixed_info_va: u64,
+    out_buf_len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_buf_len_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(cap_u32) = guest_read_u32(out_buf_len_va) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if fixed_info_va == 0 || cap_u32.to_u64() < FIXED_INFO_SIZE {
+        let _ = guest_write_u32(out_buf_len_va, low_u32(FIXED_INFO_SIZE))
+        return ERROR_BUFFER_OVERFLOW
+    }
+    let buf: [u8; 600] = [0u8; 600]
+    let _ = write_fixed_cstr(mut buf, 0, 132, state.config.computer_name)
+    let _ = write_fixed_cstr(mut buf, 132, 132, "")
+    let _ = write_fixed_cstr(mut buf, 280, 16, "127.0.0.1")
+    let _ = write_fixed_cstr(mut buf, 296, 16, "255.0.0.0")
+    put_u32(mut buf, 320, BROADCAST_NODETYPE)
+    put_u32(mut buf, 592, 0u32) // EnableDns
+    if !guest_write_exact(fixed_info_va, buf) {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// `GetIpAddrTable(PMIB_IPADDRTABLE pIpAddrTable, PULONG pdwSize, BOOL bOrder) -> DWORD`.
+pub fn get_ip_addr_table(
+    state: ShellMiscState,
+    table_va: u64,
+    pdw_size_va: u64,
+    b_order: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pdw_size_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(cap_u32) = guest_read_u32(pdw_size_va) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let selected: Vec<u64> = []
+    for i in 0..state.config.adapters.len() {
+        if state.config.adapters[i].has_ipv4 {
+            selected.push(i)
+        }
+    }
+    let count = selected.len()
+    let .Some(rows_bytes) = checked_mul64(count, MIB_IPADDRROW_SIZE) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let .Some(req) = checked_add64(4, rows_bytes) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if table_va == 0 || cap_u32.to_u64() < req {
+        let _ = guest_write_u32(pdw_size_va, saturating_u32(req))
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if b_order != 0 && count > 1 {
+        let i: u64 = 1
+        while i < count {
+            let j = i
+            while j > 0 {
+                let a = state.config.adapters[selected[j - 1]].ipv4_addr
+                let b = state.config.adapters[selected[j]].ipv4_addr
+                let ka = std.bytes.load_u32_be(a, 0)
+                let kb = std.bytes.load_u32_be(b, 0)
+                if ka <= kb { break }
+                let tmp = selected[j - 1]
+                selected[j - 1] = selected[j]
+                selected[j] = tmp
+                j -= 1
+            }
+            i += 1
+        }
+    }
+    let buf = Vec.zeroed_u8(req)
+    put_u32(mut buf.view_of_mut(), 0, low_u32(count))
+    for s in 0..count {
+        let a = state.config.adapters[selected[s]]
+        let off = 4 + (s * MIB_IPADDRROW_SIZE)
+        let v = buf.view_of_mut()
+        put_bytes(mut v, off + 0, a.ipv4_addr)
+        put_u32(mut v, off + 4, a.if_index)
+        put_bytes(mut v, off + 8, a.ipv4_mask)
+        put_u32(mut v, off + 12, 1u32)
+        put_u32(mut v, off + 16, 65535u32)
+        put_u16(mut v, off + 22, MIB_IPADDR_PRIMARY)
+    }
+    if !guest_write_exact(table_va, buf.view_of()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// `GetNumberOfInterfaces(PDWORD pdwNumIf) -> DWORD`.
+pub fn get_number_of_interfaces(
+    state: ShellMiscState,
+    num_if_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if num_if_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !guest_write_u32(num_if_va, saturating_u32(state.config.adapters.len())) {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+priv fn if_type_prefix(if_type: u16) -> str {
+    match if_type.to_u32() {
+        IF_TYPE_SOFTWARE_LOOPBACK => "loopback"
+        IF_TYPE_ETHERNET_CSMACD => "ethernet"
+        IF_TYPE_IEEE80211 => "wireless"
+        IF_TYPE_PPP => "ppp"
+        IF_TYPE_TUNNEL => "tunnel"
+        IF_TYPE_OTHER => "other"
+        _ => {
+            let s: str = "iftype"
+            std.text.push_u64(mut s, if_type.to_u64())
+            s
+        }
+    }
+}
+
+priv fn prefix_to_if_type(prefix: str) -> Option<u16> {
+    let low = ascii_lower_str(prefix)
+    match low {
+        "loopback" => .Some(low_u16(IF_TYPE_SOFTWARE_LOOPBACK.to_u64()))
+        "ethernet" => .Some(low_u16(IF_TYPE_ETHERNET_CSMACD.to_u64()))
+        "wireless" => .Some(low_u16(IF_TYPE_IEEE80211.to_u64()))
+        "ppp" => .Some(low_u16(IF_TYPE_PPP.to_u64()))
+        "tunnel" => .Some(low_u16(IF_TYPE_TUNNEL.to_u64()))
+        "other" => .Some(low_u16(IF_TYPE_OTHER.to_u64()))
+        _ => {
+            if low.starts_with("iftype") && low.len() > 6 {
+                let .Some(t) = parse_u32_decimal(low[6..low.len()]) else { return .None }
+                if t == 0u32 || t > 0xFFFFu32 { return .None }
+                return .Some(low_u16(t.to_u64()))
+            }
+            .None
+        }
+    }
+}
+
+priv fn luid_to_name_str(state: ShellMiscState, luid: u64) -> Option<str> {
+    if (luid & 0x00FF_FFFF) != 0 {
+        return .None
+    }
+    let if_type = low_u16(luid >> 48)
+    if if_type == 0u16 {
+        return .None
+    }
+    for i in 0..state.config.adapters.len() {
+        let a = state.config.adapters[i]
+        if a.luid() == luid && !a.luid_name.is_empty() {
+            return .Some(a.luid_name.clone())
+        }
+    }
+    let idx = (luid >> 24) & 0x00FF_FFFF
+    let s = if_type_prefix(if_type)
+    s.push("_")
+    std.text.push_u64(mut s, idx)
+    .Some(s)
+}
+
+priv fn name_str_to_luid(state: ShellMiscState, name: str) -> Option<u64> {
+    for i in 0..state.config.adapters.len() {
+        let a = state.config.adapters[i]
+        if !a.luid_name.is_empty() && win32_rt_base.ascii_eq_ignore_case(a.luid_name, name) {
+            return .Some(a.luid())
+        }
+    }
+    let n = name.len()
+    let sep = std.text.find_byte_in(name, 0, n, '_')
+    if sep == 0 || sep + 1 >= n {
+        return .None
+    }
+    let .Some(if_type) = prefix_to_if_type(name[0..sep]) else { return .None }
+    let .Some(idx) = parse_u32_decimal(name[sep + 1..n]) else { return .None }
+    if idx > 0x00FF_FFFFu32 { return .None }
+    .Some(encode_net_luid(if_type, idx))
+}
+
+/// `ConvertInterfaceLuidToNameA(const NET_LUID *InterfaceLuid, PSTR InterfaceName, SIZE_T Length) -> NETIOAPI_API`.
+pub fn convert_interface_luid_to_name_a(
+    state: ShellMiscState,
+    luid_va: u64,
+    name_va: u64,
+    length: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if luid_va == 0 || name_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(luid) = guest_read_u64(luid_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(name) = luid_to_name_str(state, luid) else { return ERROR_INVALID_PARAMETER }
+    let req = name.len() + 1
+    if length < req {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    match (try win32_rt_base.write_cstr_u8(name_va, length, name)) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(_) => ERROR_INVALID_PARAMETER
+    }
+}
+
+/// `ConvertInterfaceLuidToNameW(const NET_LUID *InterfaceLuid, PWSTR InterfaceName, SIZE_T Length) -> NETIOAPI_API`.
+pub fn convert_interface_luid_to_name_w(
+    state: ShellMiscState,
+    luid_va: u64,
+    name_va: u64,
+    length: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if luid_va == 0 || name_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(luid) = guest_read_u64(luid_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(name) = luid_to_name_str(state, luid) else { return ERROR_INVALID_PARAMETER }
+    let req = utf16_len(name) + 1
+    if length < req {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    match (try win32_rt_base.write_wstr_u16(name_va, length, name)) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(_) => ERROR_INVALID_PARAMETER
+    }
+}
+
+/// `ConvertInterfaceNameToLuidA(const CHAR *InterfaceName, NET_LUID *InterfaceLuid) -> NETIOAPI_API`.
+pub fn convert_interface_name_to_luid_a(
+    state: ShellMiscState,
+    name_va: u64,
+    luid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 || luid_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(name) = guest_read_cstr(name_va) else { return ERROR_INVALID_NAME }
+    let .Some(luid) = name_str_to_luid(state, name) else { return ERROR_INVALID_NAME }
+    if !guest_write_u64(luid_va, luid) { return ERROR_INVALID_PARAMETER }
+    ERROR_SUCCESS
+}
+
+/// `ConvertInterfaceNameToLuidW(const WCHAR *InterfaceName, NET_LUID *InterfaceLuid) -> NETIOAPI_API`.
+pub fn convert_interface_name_to_luid_w(
+    state: ShellMiscState,
+    name_va: u64,
+    luid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 || luid_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(name) = guest_read_wstr(name_va) else { return ERROR_INVALID_NAME }
+    let .Some(luid) = name_str_to_luid(state, name) else { return ERROR_INVALID_NAME }
+    if !guest_write_u64(luid_va, luid) { return ERROR_INVALID_PARAMETER }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// `psapi.dll` helpers & exports
+// ---------------------------------------------------------------------------
+
+priv fn check_process_handle(h_process: u64) -> bool needs { ProcessQueryHook } {
+    if h_process == CURRENT_PROCESS_HANDLE {
+        return true
+    }
+    if h_process == 0 {
+        return false
+    }
+    match ProcessQueryHook.is_valid_process_handle(h_process) {
+        .Some(ok) => ok
+        .None => false
+    }
+}
+
+priv fn resolve_modules(
+    state: ShellMiscState,
+    h_process: u64,
+    filter_flag: u32,
+) -> Vec<ModuleSnapshot> needs { ProcessQueryHook } {
+    if ProcessQueryHook.enum_modules(h_process, filter_flag) is .Some(mods) {
+        return move mods
+    }
+    let out: Vec<ModuleSnapshot> = []
+    for i in 0..state.config.modules.len() {
+        let m = state.config.modules[i]
+        let keep = match filter_flag {
+            LIST_MODULES_32BIT => m.is_32bit
+            LIST_MODULES_64BIT => !m.is_32bit
+            _ => true
+        }
+        if keep {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+priv fn find_module(
+    state: ShellMiscState,
+    h_process: u64,
+    h_module: u64,
+) -> Option<ModuleSnapshot> needs { ProcessQueryHook } {
+    let mods = resolve_modules(state, h_process, LIST_MODULES_ALL)
+    if mods.is_empty() { return .None }
+    if h_module == 0 {
+        return .Some(mods[0].clone())
+    }
+    for i in 0..mods.len() {
+        if mods[i].base_of_dll == h_module {
+            return .Some(mods[i].clone())
+        }
+    }
+    .None
+}
+
+/// `GetProcessMemoryInfo(Process, ppsmemCounters, cb) -> BOOL`.
+/// Supports Win64 `PROCESS_MEMORY_COUNTERS` (`72` B) and
+/// `PROCESS_MEMORY_COUNTERS_EX` (`80` B).
+pub fn get_process_memory_info(
+    state: ShellMiscState,
+    h_process: u64,
+    counters_va: u64,
+    cb: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if counters_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if cb < PROCESS_MEMORY_COUNTERS_SIZE {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let write_ex = cb >= PROCESS_MEMORY_COUNTERS_EX_SIZE
+    let out_cb = if write_ex { PROCESS_MEMORY_COUNTERS_EX_SIZE } else { PROCESS_MEMORY_COUNTERS_SIZE }
+    let snap = ProcessQueryHook.query_memory(h_process) ?? state.config.memory
+    let buf: [u8; 80] = [0u8; 80]
+    put_u32(mut buf, 0, out_cb)
+    put_u32(mut buf, 4, snap.page_fault_count)
+    put_u64(mut buf, 8, snap.peak_working_set_size)
+    put_u64(mut buf, 16, snap.working_set_size)
+    put_u64(mut buf, 24, snap.quota_peak_paged_pool_usage)
+    put_u64(mut buf, 32, snap.quota_paged_pool_usage)
+    put_u64(mut buf, 40, snap.quota_peak_non_paged_pool_usage)
+    put_u64(mut buf, 48, snap.quota_non_paged_pool_usage)
+    put_u64(mut buf, 56, snap.pagefile_usage)
+    put_u64(mut buf, 64, snap.peak_pagefile_usage)
+    if write_ex {
+        put_u64(mut buf, 72, snap.private_usage)
+    }
+    let out_len = out_cb.to_u64()
+    if !guest_write_exact(counters_va, buf[0..out_len]) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `EnumProcesses(DWORD *lpidProcess, DWORD cb, LPDWORD lpcbNeeded) -> BOOL`.
+/// Per Microsoft Learn, `*lpcbNeeded` receives the number of bytes **returned**.
+pub fn enum_processes(
+    state: ShellMiscState,
+    pids_va: u64,
+    cb: u32,
+    needed_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if needed_va == 0 || (pids_va == 0 && cb > 0u32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let pids: Vec<u32> = match ProcessQueryHook.enum_processes() {
+        .Some(v) => move v
+        .None => [state.config.process_id]
+    }
+    let cap_elems = (cb / 4u32).to_u64()
+    let take = if pids.len() < cap_elems { pids.len() } else { cap_elems }
+    if take > 0 && pids_va != 0 {
+        if !checked_va_span(pids_va, take * 4) {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        for i in 0..take {
+            if !guest_write_u32(pids_va + (i * 4), pids[i]) {
+                set_last_error(ERROR_NOACCESS)
+                return WIN32_FALSE
+            }
+        }
+    }
+    let _ = guest_write_u32(needed_va, saturating_u32(take * 4))
+    WIN32_TRUE
+}
+
+/// `EnumProcessModulesEx(hProcess, lphModule, cb, lpcbNeeded, dwFilterFlag) -> BOOL`.
+/// Per Microsoft Learn, `*lpcbNeeded` receives total bytes **required** to hold
+/// all matching module handles and returns `TRUE` even when `cb < *lpcbNeeded`.
+pub fn enum_process_modules_ex(
+    state: ShellMiscState,
+    h_process: u64,
+    modules_va: u64,
+    cb: u32,
+    needed_va: u64,
+    filter_flag: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if needed_va == 0 || (modules_va == 0 && cb > 0u32) || filter_flag > LIST_MODULES_ALL {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let mods = resolve_modules(state, h_process, filter_flag)
+    let total_bytes = mods.len() * 8
+    let cap_elems = (cb / 8u32).to_u64()
+    let take = if mods.len() < cap_elems { mods.len() } else { cap_elems }
+    if take > 0 && modules_va != 0 {
+        if !checked_va_span(modules_va, take * 8) {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        for i in 0..take {
+            if !guest_write_u64(modules_va + (i * 8), mods[i].base_of_dll) {
+                set_last_error(ERROR_NOACCESS)
+                return WIN32_FALSE
+            }
+        }
+    }
+    let _ = guest_write_u32(needed_va, saturating_u32(total_bytes))
+    WIN32_TRUE
+}
+
+/// `EnumProcessModules(hProcess, lphModule, cb, lpcbNeeded) -> BOOL`.
+pub fn enum_process_modules(
+    state: ShellMiscState,
+    h_process: u64,
+    modules_va: u64,
+    cb: u32,
+    needed_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    enum_process_modules_ex(state, h_process, modules_va, cb, needed_va, LIST_MODULES_DEFAULT)
+}
+
+/// `GetModuleInformation(hProcess, hModule, lpmodinfo, cb) -> BOOL`.
+/// Exact Win64 `MODULEINFO` size is `24` bytes (`lpBaseOfDll`, `SizeOfImage`,
+/// `pad`, `EntryPoint`).
+pub fn get_module_information(
+    state: ShellMiscState,
+    h_process: u64,
+    h_module: u64,
+    modinfo_va: u64,
+    cb: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if modinfo_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if cb < MODULEINFO_SIZE {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let .Some(m) = find_module(state, h_process, h_module) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let buf: [u8; 24] = [0u8; 24]
+    put_u64(mut buf, 0, m.base_of_dll)
+    put_u32(mut buf, 8, m.size_of_image)
+    put_u64(mut buf, 16, m.entry_point)
+    if !guest_write_exact(modinfo_va, buf) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn write_psapi_string_a(
+    text: str,
+    buf_va: u64,
+    n_size: u32,
+    set_err_on_trunc: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if buf_va == 0 || n_size == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    match (try win32_rt_base.write_cstr_u8_trunc(buf_va, n_size.to_u64(), text)) {
+        .Ok(outcome) => {
+            if outcome.truncated && set_err_on_trunc {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            }
+            saturating_u32(outcome.written)
+        }
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            0u32
+        }
+    }
+}
+
+priv fn write_psapi_string_w(
+    text: str,
+    buf_va: u64,
+    n_size: u32,
+    set_err_on_trunc: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if buf_va == 0 || n_size == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    match (try win32_rt_base.write_wstr_u16_trunc(buf_va, n_size.to_u64(), text)) {
+        .Ok(outcome) => {
+            if outcome.truncated && set_err_on_trunc {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            }
+            saturating_u32(outcome.written)
+        }
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            0u32
+        }
+    }
+}
+
+/// `GetModuleBaseNameA(hProcess, hModule, lpBaseName, nSize) -> DWORD`.
+pub fn get_module_base_name_a(
+    state: ShellMiscState,
+    h_process: u64,
+    h_module: u64,
+    buf_va: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(m) = find_module(state, h_process, h_module) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    write_psapi_string_a(m.base_name, buf_va, n_size, false)
+}
+
+/// `GetModuleBaseNameW(hProcess, hModule, lpBaseName, nSize) -> DWORD`.
+pub fn get_module_base_name_w(
+    state: ShellMiscState,
+    h_process: u64,
+    h_module: u64,
+    buf_va: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(m) = find_module(state, h_process, h_module) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    write_psapi_string_w(m.base_name, buf_va, n_size, false)
+}
+
+/// `GetModuleFileNameExA(hProcess, hModule, lpFilename, nSize) -> DWORD`.
+pub fn get_module_file_name_ex_a(
+    state: ShellMiscState,
+    h_process: u64,
+    h_module: u64,
+    buf_va: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(m) = find_module(state, h_process, h_module) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    write_psapi_string_a(m.file_name, buf_va, n_size, true)
+}
+
+/// `GetModuleFileNameExW(hProcess, hModule, lpFilename, nSize) -> DWORD`.
+pub fn get_module_file_name_ex_w(
+    state: ShellMiscState,
+    h_process: u64,
+    h_module: u64,
+    buf_va: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(m) = find_module(state, h_process, h_module) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    write_psapi_string_w(m.file_name, buf_va, n_size, true)
+}
+
+/// `GetProcessImageFileNameA(hProcess, lpImageFileName, nSize) -> DWORD`.
+pub fn get_process_image_file_name_a(
+    state: ShellMiscState,
+    h_process: u64,
+    buf_va: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let path = match find_module(state, h_process, 0) {
+        .Some(m) => if !m.nt_image_path.is_empty() { m.nt_image_path } else { DEFAULT_MODULE_NT_PATH }
+        .None => DEFAULT_MODULE_NT_PATH
+    }
+    write_psapi_string_a(path, buf_va, n_size, true)
+}
+
+/// `GetProcessImageFileNameW(hProcess, lpImageFileName, nSize) -> DWORD`.
+pub fn get_process_image_file_name_w(
+    state: ShellMiscState,
+    h_process: u64,
+    buf_va: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let path = match find_module(state, h_process, 0) {
+        .Some(m) => if !m.nt_image_path.is_empty() { m.nt_image_path } else { DEFAULT_MODULE_NT_PATH }
+        .None => DEFAULT_MODULE_NT_PATH
+    }
+    write_psapi_string_w(path, buf_va, n_size, true)
+}
+
+/// `QueryWorkingSetEx(hProcess, pv, cb) -> BOOL` (honest `ERROR_NOT_SUPPORTED`).
+pub fn query_working_set_ex(
+    h_process: u64,
+    pv_va: u64,
+    cb: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if pv_va == 0 || cb == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+/// `EmptyWorkingSet(hProcess) -> BOOL`.
+pub fn empty_working_set(
+    h_process: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `GetPerformanceInfo(pPerformanceInformation, cb) -> BOOL`.
+/// Exact Win64 `PERFORMANCE_INFORMATION` size is `104` bytes.
+pub fn get_performance_info(
+    state: ShellMiscState,
+    perf_va: u64,
+    cb: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
+    if perf_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if cb < PERFORMANCE_INFORMATION_SIZE {
+        set_last_error(ERROR_BAD_LENGTH)
+        return WIN32_FALSE
+    }
+    let snap = ProcessQueryHook.query_performance() ?? state.config.performance
+    let buf: [u8; 104] = [0u8; 104]
+    put_u32(mut buf, 0, PERFORMANCE_INFORMATION_SIZE)
+    put_u64(mut buf, 8, snap.commit_total)
+    put_u64(mut buf, 16, snap.commit_limit)
+    put_u64(mut buf, 24, snap.commit_peak)
+    put_u64(mut buf, 32, snap.physical_total)
+    put_u64(mut buf, 40, snap.physical_available)
+    put_u64(mut buf, 48, snap.system_cache)
+    put_u64(mut buf, 56, snap.kernel_total)
+    put_u64(mut buf, 64, snap.kernel_paged)
+    put_u64(mut buf, 72, snap.kernel_nonpaged)
+    put_u64(mut buf, 80, snap.page_size)
+    put_u32(mut buf, 88, snap.handle_count)
+    put_u32(mut buf, 92, snap.process_count)
+    put_u32(mut buf, 96, snap.thread_count)
+    if !guest_write_exact(perf_va, buf) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}

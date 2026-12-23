@@ -1,0 +1,1145 @@
+/// Clean-room MIT/Apache-2.0 shared primitives for `win32_shell_misc`:
+/// - `ABI_VERSION`, `DISPATCH_BASE`, `DISPATCH_STRIDE`, and canonical DLL names
+/// - `ShellMiscConfig` (reusing `win32_user_gdi_advapi.DisplayMetrics`) and
+///   global-free owned `ShellMiscState` with explicit `.destroy()` teardown
+/// - Disjoint generational handle tags (`'X'` theme, `'I'` image list, `'A'` DPA)
+/// - Optional pluggable `pub service` hooks (`ProcessQueryHook`,
+///   `SubclassCallback`, `GuestCallHook`, `ShellHostHook`) with default layers
+/// - Overflow-checked, unaligned-safe (`align 1`) guest memory and UTF-16LE /
+///   UTF-8 string helpers backed by `port_guest_mem`, `port_bytes`, and
+///   `win32_rt_base`
+///
+/// Zero process globals and zero new `port_guest_mem` TLS slots are reserved
+/// (Win32 `LastError` delegates exclusively to `win32_rt_base.tls_set_last_error`
+/// on fast TLS slot `3`; current TID reads TEB slot `0` or `thr_self_id()`).
+namespace win32_shell_misc
+
+/// Package ABI contract version for `win32_shell_misc`.
+pub const ABI_VERSION: u32 = 1
+
+/// Default tagged `FnPtr` base for `register_exports` (high non-user canonical
+/// address tagged with ASCII `"SHM"`, 16-byte stride).
+pub const DISPATCH_BASE: u64 = 0xFFFF_5348_4D00_0000
+/// Default byte stride between adjacent dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Canonical lowercase DLL module names covered by `win32_shell_misc`.
+pub const DLL_COMCTL32: str = "comctl32.dll"
+pub const DLL_SHCORE: str = "shcore.dll"
+pub const DLL_USERENV: str = "userenv.dll"
+pub const DLL_UXTHEME: str = "uxtheme.dll"
+pub const DLL_DWMAPI: str = "dwmapi.dll"
+pub const DLL_IPHLPAPI: str = "iphlpapi.dll"
+pub const DLL_PSAPI: str = "psapi.dll"
+
+// ---------------------------------------------------------------------------
+// Disjoint generational handle tags (bits 56..63)
+//
+// Disjoint from untagged kernel handles (`0x00`), pseudo-handles (`0xFF`),
+// `user32` `'W'` (`0x57`), `gdi32` `'D'` (`0x44`), `advapi32` `'T'` (`0x54`),
+// registry `'R'` (`0x52`), HID device `'H'` (`0x48`), and HID preparsed `'P'`
+// (`0x50`).
+// ---------------------------------------------------------------------------
+
+/// Mask selecting the 8-bit handle subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Mask selecting the underlying 56-bit `win32_rt_base.HandleTable` handle.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// Tag for `uxtheme` `HTHEME` handles (`'X' << 56`).
+pub const THEME_HANDLE_TAG: u64 = 0x5800_0000_0000_0000
+/// Tag for `comctl32` `HIMAGELIST` handles (`'I' << 56`).
+pub const IMAGELIST_HANDLE_TAG: u64 = 0x4900_0000_0000_0000
+/// Tag for `comctl32` `HDPA` handles (`'A' << 56`).
+pub const DPA_HANDLE_TAG: u64 = 0x4100_0000_0000_0000
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, handles, error codes, and HRESULTs (`winerror.h`)
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_HANDLE: i32 = win32_abi_core.E_HANDLE
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+/// `STG_E_INVALIDFUNCTION` (`0x8003_0001`).
+pub const STG_E_INVALIDFUNCTION: i32 = -0x7FFC_FFFF
+/// `STG_E_INVALIDPOINTER` (`0x8003_0009`).
+pub const STG_E_INVALIDPOINTER: i32 = -0x7FFC_FFF7
+/// `DWM_E_COMPOSITIONDISABLED` (`0x8026_3001`).
+pub const DWM_E_COMPOSITIONDISABLED: i32 = -0x7FD9_CFFF
+/// `MILERR_MISMATCHED_SIZE` (`0x8898_0090`).
+pub const MILERR_MISMATCHED_SIZE: i32 = -0x7767_FF70
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_BAD_LENGTH: u32 = win32_abi_core.ERROR_BAD_LENGTH
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+/// `ERROR_BUFFER_OVERFLOW` (`111`, returned by `GetAdaptersAddresses`, `GetAdaptersInfo`, `GetNetworkParams`).
+pub const ERROR_BUFFER_OVERFLOW: u32 = 111
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+/// `ERROR_NO_DATA` (`232`, returned when no matching adapters exist).
+pub const ERROR_NO_DATA: u32 = 232
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+/// `ERROR_NETWORK_UNREACHABLE` (`1231`).
+pub const ERROR_NETWORK_UNREACHABLE: u32 = 1231
+
+/// Default Win32 `DPI` (`96`).
+pub const DEFAULT_DPI: u32 = win32_user_gdi_advapi.DEFAULT_DISPLAY_DPI
+/// Default game-agnostic synthetic user profile directory.
+pub const DEFAULT_PROFILE_DIR: str = "C:\\users\\user"
+/// Default game-agnostic synthetic profiles root directory.
+pub const DEFAULT_PROFILES_DIR: str = "C:\\users"
+/// Default game-agnostic all-users profile directory (`ProgramData`).
+pub const DEFAULT_ALL_USERS_PROFILE_DIR: str = "C:\\ProgramData"
+/// Default game-agnostic default-user profile template directory.
+pub const DEFAULT_USER_PROFILE_TEMPLATE_DIR: str = "C:\\users\\Default"
+/// Default game-agnostic synthetic username.
+pub const DEFAULT_USERNAME: str = "user"
+/// Default game-agnostic synthetic computer name.
+pub const DEFAULT_COMPUTER_NAME: str = "WIN64PORT"
+/// Default DWM colorization ARGB (opaque Windows accent blue `0xFF0078D7`).
+pub const DEFAULT_COLORIZATION_ARGB: u32 = 0xFF00_78D7
+/// Default synthetic guest process identifier.
+pub const DEFAULT_PROCESS_ID: u32 = 1000
+/// Default synthetic main image base address.
+pub const DEFAULT_IMAGE_BASE: u64 = 0x0000_0001_4000_0000
+/// Default synthetic main image size in bytes.
+pub const DEFAULT_IMAGE_SIZE: u32 = 0x0001_0000
+/// Default synthetic main image entry point.
+pub const DEFAULT_IMAGE_ENTRY: u64 = 0x0000_0001_4000_1000
+/// Default synthetic guest executable base name.
+pub const DEFAULT_MODULE_BASE_NAME: str = "app.exe"
+/// Default synthetic guest executable full Win32 path.
+pub const DEFAULT_MODULE_FILE_NAME: str = "C:\\app.exe"
+/// Default synthetic guest executable NT device path.
+pub const DEFAULT_MODULE_NT_PATH: str = "\\Device\\HarddiskVolume1\\app.exe"
+
+/// Upper bound on scanned NUL-terminated UTF-16 code units.
+priv const MAX_GUEST_WSTR_UNITS: u64 = 32_768
+/// Upper bound on scanned NUL-terminated narrow/ANSI bytes.
+priv const MAX_GUEST_CSTR_BYTES: u64 = 65_536
+/// Initial `GuestHeap` segment size when lazily allocated (64 KiB, growable).
+priv const INITIAL_HEAP_BYTES: u64 = 64 * 1024
+
+// ---------------------------------------------------------------------------
+// Configuration, snapshots, and geometry records
+// ---------------------------------------------------------------------------
+
+/// Win32 `RECT` (`16` bytes: four signed 32-bit coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+/// Construct a `Rect` from edge coordinates.
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+/// Synthetic network adapter descriptor exposed by `iphlpapi.dll`.
+/// Never populated from real host interfaces, MAC addresses, or IPs.
+@derive(Eq, Show)
+pub struct NetworkAdapterConfig {
+    pub if_index: u32
+    pub if_type: u32
+    pub net_luid_index: u32
+    /// Canonical `ConvertInterfaceLuidToName` string (e.g. `"loopback_0"`).
+    pub luid_name: str
+    /// ANSI adapter identifier string (e.g. `"{00000000-0000-0000-0000-000000000001}"`).
+    pub adapter_name: str
+    pub description: str
+    pub friendly_name: str
+    pub dns_suffix: str
+    /// Up to 8 bytes of synthetic physical address (length `0` for loopback).
+    pub phys_addr: [u8; 8]
+    pub phys_addr_len: u32
+    pub mtu: u32
+    pub oper_status: u32
+    pub admin_status: u32
+    pub link_speed_bps: u64
+    pub metric: u32
+    pub dhcp_enabled: bool
+    pub has_ipv4: bool
+    pub ipv4_addr: [u8; 4]
+    pub ipv4_mask: [u8; 4]
+    pub ipv4_prefix_len: u8
+    pub ipv4_gateway: [u8; 4]
+    pub has_ipv6: bool
+    pub ipv6_addr: [u8; 16]
+    pub ipv6_prefix_len: u8
+}
+
+/// Encode a Windows `NET_LUID` (`Reserved:24 | NetLuidIndex:24 | IfType:16`).
+pub fn encode_net_luid(if_type: u16, net_luid_index: u32) -> u64 {
+    let idx = (net_luid_index & 0x00FF_FFFFu32).to_u64()
+    (if_type.to_u64() << 48) | (idx << 24)
+}
+
+/// Return the encoded `NET_LUID` for `adapter`.
+pub fn NetworkAdapterConfig.luid(adapter: NetworkAdapterConfig) -> u64 {
+    encode_net_luid(low_u16(adapter.if_type.to_u64()), adapter.net_luid_index)
+}
+
+/// Return the default clean synthetic IPv4/IPv6 loopback adapter (`127.0.0.1/8`, `::1/128`).
+pub fn NetworkAdapterConfig.default_loopback() -> NetworkAdapterConfig {
+    let v6: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    NetworkAdapterConfig {
+        if_index: 1
+        if_type: IF_TYPE_SOFTWARE_LOOPBACK
+        net_luid_index: 0
+        luid_name: "loopback_0"
+        adapter_name: "{00000000-0000-0000-0000-000000000001}"
+        description: "Software Loopback Interface 1"
+        friendly_name: "Loopback Pseudo-Interface 1"
+        dns_suffix: ""
+        phys_addr: [0u8; 8]
+        phys_addr_len: 0
+        mtu: 0xFFFF_FFFFu32
+        oper_status: IF_OPER_STATUS_UP
+        admin_status: 1
+        link_speed_bps: 1_073_741_824
+        metric: 75
+        dhcp_enabled: false
+        has_ipv4: true
+        ipv4_addr: [127u8, 0u8, 0u8, 1u8]
+        ipv4_mask: [255u8, 0u8, 0u8, 0u8]
+        ipv4_prefix_len: 8u8
+        ipv4_gateway: [0u8, 0u8, 0u8, 0u8]
+        has_ipv6: true
+        ipv6_addr: v6
+        ipv6_prefix_len: 128u8
+    }
+}
+
+/// Process memory counters snapshot (`PROCESS_MEMORY_COUNTERS[_EX]`).
+@derive(Default, Eq, Show)
+pub struct ProcessMemorySnapshot {
+    pub page_fault_count: u32 = 0
+    pub peak_working_set_size: u64 = 0
+    pub working_set_size: u64 = 0
+    pub quota_peak_paged_pool_usage: u64 = 0
+    pub quota_paged_pool_usage: u64 = 0
+    pub quota_peak_non_paged_pool_usage: u64 = 0
+    pub quota_non_paged_pool_usage: u64 = 0
+    pub pagefile_usage: u64 = 0
+    pub peak_pagefile_usage: u64 = 0
+    pub private_usage: u64 = 0
+}
+
+/// Return a modest, deterministic default `ProcessMemorySnapshot`.
+pub fn ProcessMemorySnapshot.default_snapshot() -> ProcessMemorySnapshot {
+    let ws: u64 = 64 * 1024 * 1024
+    ProcessMemorySnapshot {
+        page_fault_count: 1024
+        peak_working_set_size: ws
+        working_set_size: ws
+        quota_peak_paged_pool_usage: 256 * 1024
+        quota_paged_pool_usage: 128 * 1024
+        quota_peak_non_paged_pool_usage: 64 * 1024
+        quota_non_paged_pool_usage: 32 * 1024
+        pagefile_usage: ws
+        peak_pagefile_usage: ws
+        private_usage: ws
+    }
+}
+
+/// Loaded module descriptor snapshot returned by `psapi.dll` queries.
+@derive(Eq, Show)
+pub struct ModuleSnapshot {
+    pub base_of_dll: u64
+    pub size_of_image: u32
+    pub entry_point: u64
+    pub is_32bit: bool
+    pub base_name: str
+    pub file_name: str
+    pub nt_image_path: str
+}
+
+/// Return the default synthetic main executable module snapshot.
+pub fn ModuleSnapshot.default_main() -> ModuleSnapshot {
+    ModuleSnapshot {
+        base_of_dll: DEFAULT_IMAGE_BASE
+        size_of_image: DEFAULT_IMAGE_SIZE
+        entry_point: DEFAULT_IMAGE_ENTRY
+        is_32bit: false
+        base_name: DEFAULT_MODULE_BASE_NAME
+        file_name: DEFAULT_MODULE_FILE_NAME
+        nt_image_path: DEFAULT_MODULE_NT_PATH
+    }
+}
+
+/// System-wide performance counters snapshot (`PERFORMANCE_INFORMATION`, 104 B).
+@derive(Default, Eq, Show)
+pub struct PerformanceSnapshot {
+    pub commit_total: u64 = 0
+    pub commit_limit: u64 = 0
+    pub commit_peak: u64 = 0
+    pub physical_total: u64 = 0
+    pub physical_available: u64 = 0
+    pub system_cache: u64 = 0
+    pub kernel_total: u64 = 0
+    pub kernel_paged: u64 = 0
+    pub kernel_nonpaged: u64 = 0
+    pub page_size: u64 = 4096
+    pub handle_count: u32 = 0
+    pub process_count: u32 = 0
+    pub thread_count: u32 = 0
+}
+
+/// Return a deterministic default `PerformanceSnapshot` (16 GiB @ 4 KiB pages).
+pub fn PerformanceSnapshot.default_snapshot() -> PerformanceSnapshot {
+    let total_pages: u64 = 4_194_304
+    PerformanceSnapshot {
+        commit_total: 16_384
+        commit_limit: total_pages
+        commit_peak: 16_384
+        physical_total: total_pages
+        physical_available: total_pages - 16_384
+        system_cache: 0
+        kernel_total: 0
+        kernel_paged: 0
+        kernel_nonpaged: 0
+        page_size: 4096
+        handle_count: 16
+        process_count: 1
+        thread_count: 1
+    }
+}
+
+/// Configuration for a `ShellMiscState` instance.
+@derive(Eq, Show)
+pub struct ShellMiscConfig {
+    /// Shared display geometry, DPI (default `96`), and refresh rate (default `60 Hz`).
+    pub display: win32_user_gdi_advapi.DisplayMetrics
+    /// User profile directory (default `"C:\\users\\user"`).
+    pub profile_dir: str
+    /// Profiles root directory (default `"C:\\users"`).
+    pub profiles_dir: str
+    /// All-users profile directory (default `"C:\\ProgramData"`).
+    pub all_users_profile_dir: str
+    /// Default-user template directory (default `"C:\\users\\Default"`).
+    pub default_user_profile_dir: str
+    /// Synthetic account name (default `"user"`).
+    pub username: str
+    /// Synthetic computer name (default `"WIN64PORT"`).
+    pub computer_name: str
+    /// Initial `ShouldAppsUseDarkMode` preference (default `false`).
+    pub dark_mode: bool
+    /// Whether `uxtheme` visual styles are active (default `false`, classic headless mode).
+    pub themes_enabled: bool
+    /// Initial DWM composition state (default `true`).
+    pub composition_enabled: bool
+    /// Default DWM colorization ARGB returned by `DwmGetColorizationColor`.
+    pub colorization_argb: u32
+    /// Configured synthetic network adapters (default: single loopback `127.0.0.1` / `::1`).
+    pub adapters: Vec<NetworkAdapterConfig>
+    /// Synthetic guest process ID returned when `ProcessQueryHook` supplies none.
+    pub process_id: u32
+    /// Fallback memory snapshot returned when `ProcessQueryHook` supplies none.
+    pub memory: ProcessMemorySnapshot
+    /// Fallback module list returned when `ProcessQueryHook` supplies none.
+    pub modules: Vec<ModuleSnapshot>
+    /// Fallback performance snapshot returned when `ProcessQueryHook` supplies none.
+    pub performance: PerformanceSnapshot
+}
+
+/// Construct a `ShellMiscConfig` with clean, game-agnostic defaults.
+pub fn ShellMiscConfig.default_config() -> ShellMiscConfig {
+    let adapters: Vec<NetworkAdapterConfig> = [NetworkAdapterConfig.default_loopback()]
+    let modules: Vec<ModuleSnapshot> = [ModuleSnapshot.default_main()]
+    ShellMiscConfig {
+        display: win32_user_gdi_advapi.DisplayMetrics.default_metrics()
+        profile_dir: DEFAULT_PROFILE_DIR
+        profiles_dir: DEFAULT_PROFILES_DIR
+        all_users_profile_dir: DEFAULT_ALL_USERS_PROFILE_DIR
+        default_user_profile_dir: DEFAULT_USER_PROFILE_TEMPLATE_DIR
+        username: DEFAULT_USERNAME
+        computer_name: DEFAULT_COMPUTER_NAME
+        dark_mode: false
+        themes_enabled: false
+        composition_enabled: true
+        colorization_argb: DEFAULT_COLORIZATION_ARGB
+        adapters: move adapters
+        process_id: DEFAULT_PROCESS_ID
+        memory: ProcessMemorySnapshot.default_snapshot()
+        modules: move modules
+        performance: PerformanceSnapshot.default_snapshot()
+    }
+}
+
+impl std.Default for ShellMiscConfig {
+    fn default() -> ShellMiscConfig {
+        ShellMiscConfig.default_config()
+    }
+}
+
+/// Construct a `ShellMiscConfig` with default settings and a custom DPI.
+pub fn ShellMiscConfig.with_dpi(dpi: u32) -> ShellMiscConfig {
+    let cfg = ShellMiscConfig.default_config()
+    cfg.display.dpi = dpi
+    cfg
+}
+
+/// Return the configured display DPI (normalizing `0` to `DEFAULT_DPI`).
+pub fn ShellMiscConfig.effective_dpi(cfg: ShellMiscConfig) -> u32 {
+    if cfg.display.dpi == 0u32 { DEFAULT_DPI } else { cfg.display.dpi }
+}
+
+// ---------------------------------------------------------------------------
+// Optional pluggable host/runtime service hooks
+// ---------------------------------------------------------------------------
+
+/// Optional hook for live process memory, module, PID, performance, handle,
+/// and environment-variable queries from a host runtime (e.g. `port-runner`).
+/// Returning `.None` falls back to `ShellMiscConfig` / `ShellMiscState`.
+pub service ProcessQueryHook default ProcessQueryHook.ConfigFallback {
+    fn query_memory(process_handle: u64) -> Option<ProcessMemorySnapshot>
+    fn enum_processes() -> Option<Vec<u32>>
+    fn enum_modules(process_handle: u64, filter_flag: u32) -> Option<Vec<ModuleSnapshot>>
+    fn query_performance() -> Option<PerformanceSnapshot>
+    fn is_valid_process_handle(process_handle: u64) -> Option<bool>
+    fn snapshot_env() -> Vec<(str, str)>
+}
+
+/// Default `ProcessQueryHook` layer delegating to `ShellMiscConfig` snapshots.
+pub layer ProcessQueryHook.ConfigFallback: ProcessQueryHook {
+    fn query_memory(_process_handle: u64) -> Option<ProcessMemorySnapshot> { .None }
+    fn enum_processes() -> Option<Vec<u32>> { .None }
+    fn enum_modules(_process_handle: u64, _filter_flag: u32) -> Option<Vec<ModuleSnapshot>> { .None }
+    fn query_performance() -> Option<PerformanceSnapshot> { .None }
+    fn is_valid_process_handle(_process_handle: u64) -> Option<bool> { .None }
+    fn snapshot_env() -> Vec<(str, str)> { [] }
+}
+
+/// Optional callback service invoked by `comctl32!DefSubclassProc` (and
+/// `dispatch_subclass_message`) to chain into installed guest subclass procs
+/// or the base window procedure.
+pub service SubclassCallback default SubclassCallback.Zero {
+    fn call_subclass(
+        pfn_va: u64,
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        uid_subclass: u64,
+        ref_data: u64,
+    ) -> u64
+    fn call_def_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64
+}
+
+/// Default `SubclassCallback` layer returning `0` without calling guest code.
+pub layer SubclassCallback.Zero: SubclassCallback {
+    fn call_subclass(
+        _pfn_va: u64,
+        _hwnd: u64,
+        _msg: u32,
+        _wparam: u64,
+        _lparam: u64,
+        _uid_subclass: u64,
+        _ref_data: u64,
+    ) -> u64 {
+        0
+    }
+    fn call_def_wnd_proc(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> u64 {
+        0
+    }
+}
+
+/// Optional callback service for invoking guest Win64 function pointers up to
+/// 4 register arguments (used by `DPA_Sort` comparators and external guest COM
+/// vtable calls in `IUnknown_*` / `IStream_*`). Returning `.None` signals that
+/// nested guest execution is unavailable.
+pub service GuestCallHook default GuestCallHook.Unavailable {
+    fn call4(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64>
+}
+
+/// Default fail-closed `GuestCallHook` returning `.None`.
+pub layer GuestCallHook.Unavailable: GuestCallHook {
+    fn call4(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> Option<u64> {
+        .None
+    }
+}
+
+/// Optional hook for cross-subsystem operations that require `kernel32` thread
+/// creation (`SHCreateThreadWithHandle`) or `user32`/`gdi32` icon bitmap access
+/// (`comctl32` ordinal `414` `MirrorIcon`).
+pub service ShellHostHook default ShellHostHook.Unavailable {
+    /// Spawn a guest worker thread, synchronously invoking `sync_callback(param)`
+    /// when non-zero before returning `.Some(thread_handle)`. Returning `.None`
+    /// causes `SHCreateThreadWithHandle` to release any acquired inherited refs
+    /// and return `FALSE`.
+    fn spawn_shell_thread(
+        thread_proc: u64,
+        param: u64,
+        flags: u32,
+        sync_callback: u64,
+        inherited_thread_ref: u64,
+        inherited_process_ref: u64,
+    ) -> Option<u64>
+    /// Horizontally mirror a single `HICON`, returning `.Some(new_hicon)` on success.
+    fn mirror_icon(hicon: u64) -> Option<u64>
+    /// Destroy an `HICON` produced by `mirror_icon` (or replaced upon commit).
+    fn destroy_icon(hicon: u64)
+}
+
+/// Default fail-closed `ShellHostHook` reporting operations unavailable.
+pub layer ShellHostHook.Unavailable: ShellHostHook {
+    fn spawn_shell_thread(
+        _thread_proc: u64,
+        _param: u64,
+        _flags: u32,
+        _sync_callback: u64,
+        _inherited_thread_ref: u64,
+        _inherited_process_ref: u64,
+    ) -> Option<u64> {
+        .None
+    }
+    fn mirror_icon(_hicon: u64) -> Option<u64> { .None }
+    fn destroy_icon(_hicon: u64) {}
+}
+
+// ---------------------------------------------------------------------------
+// Internal subsystem record types stored inside `ShellMiscState`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct SubclassEntry {
+    pfn: u64
+    uid: u64
+    ref_data: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SubclassFrame {
+    hwnd: u64
+    /// Index of the currently executing subclass in the window's chain (`0` = oldest).
+    active_index: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ImageListData {
+    cx: i32
+    cy: i32
+    flags: u32
+    count: i32
+    grow: i32
+}
+
+@derive(Eq, Show)
+priv struct DpaData {
+    items: Vec<u64>
+    grow: i32
+}
+
+@derive(Eq, Show)
+priv struct ThemeData {
+    hwnd: u64
+    class_list: str
+    dpi: u32
+    flags: u32
+}
+
+@derive(Eq, Show)
+priv struct MemStreamData {
+    refcount: u32
+    data: Vec<u8>
+    pos: u64
+}
+
+@derive(Eq, Show)
+priv struct DwmWindowAttrs {
+    nc_rendering_policy: u32
+    use_immersive_dark_mode: bool
+    systembackdrop_type: u32
+    cloaked: u32
+    has_frame_bounds: bool
+    frame_bounds: Rect
+    corner_preference: u32
+    border_color: u32
+    caption_color: u32
+    text_color: u32
+    extra_u32: Map<u32, u32>
+}
+
+priv fn empty_dwm_window_attrs() -> DwmWindowAttrs {
+    DwmWindowAttrs {
+        nc_rendering_policy: 0
+        use_immersive_dark_mode: false
+        systembackdrop_type: 0
+        cloaked: 0
+        has_frame_bounds: false
+        frame_bounds: Rect {}
+        corner_preference: 0
+        border_color: 0xFFFF_FFFFu32
+        caption_color: 0xFFFF_FFFFu32
+        text_color: 0xFFFF_FFFFu32
+        extra_u32: Map.new()
+    }
+}
+
+/// Owned, global-free runtime state backing all 7 DLLs in `win32_shell_misc`.
+/// Call `.destroy()` to release the lazily created `GuestHeap` (backing
+/// environment blocks, `GetIfTable2` MIB tables, and owned COM objects).
+pub struct ShellMiscState {
+    pub config: ShellMiscConfig
+    /// Current `PROCESS_DPI_AWARENESS` (`0` = unaware, `1` = system, `2` = per-monitor).
+    pub dpi_awareness: u32
+    /// `true` once `SetProcessDpiAwareness` has succeeded (second call returns `E_ACCESSDENIED`).
+    pub dpi_awareness_set: bool
+    /// Current `ShouldAppsUseDarkMode` state.
+    pub dark_mode: bool
+    /// Current `PreferredAppMode` (`0`..=`3`, set via `uxtheme` ordinal `135`).
+    pub preferred_app_mode: i32
+    /// Count of `FlushMenuThemes` (`uxtheme` ordinal `136`) calls.
+    pub menu_theme_flush_count: u64
+    /// Whether `uxtheme` visual styles are active (`false` in classic headless mode).
+    pub themes_enabled: bool
+    /// Current `uxtheme` application properties bitmask (`STAP_*`).
+    pub theme_app_properties: u32
+    /// Whether DWM desktop composition is enabled.
+    pub composition_enabled: bool
+    /// Count of `DwmFlush` calls.
+    pub dwm_flush_count: u64
+    /// Optional local process environment entries merged when `bInherit != 0`.
+    pub process_env: Vec<(str, str)>
+
+    /// Lazily initialized 0-or-1-element `GuestHeap` for guest-visible allocations.
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    /// Live `CreateEnvironmentBlock` pointers allocated from `heaps[0]`.
+    priv env_blocks: Set<u64>
+    /// Live `GetIfTable2` table pointers allocated from `heaps[0]`.
+    priv mib_tables: Set<u64>
+    /// Shared guest vtable VA for `SHCreateThreadRef` objects (3 slots, 24 bytes).
+    priv thread_ref_vtbl_va: u64
+    /// Shared guest vtable VA for `SHCreateMemStream` objects (14 slots, 112 bytes).
+    priv mem_stream_vtbl_va: u64
+    /// Cached 16-byte `IID_IServiceProvider` GUID inside guest heap.
+    priv iid_sp_va: u64
+    /// Owned `SHCreateThreadRef` objects (`obj_va -> pcRef_va`).
+    priv thread_ref_objects: Map<u64, u64>
+    /// Per-thread reference stored via `SHSetThreadRef` (`tid -> punk`).
+    priv thread_refs: Map<u64, u64>
+    /// Per-worker inherited thread reference released by `SHReleaseThreadRef` (`tid -> punk`).
+    priv inherited_thread_refs: Map<u64, u64>
+    /// Process-wide reference stored via `SetProcessReference`.
+    priv process_ref: u64
+    /// Owned `SHCreateMemStream` objects (`obj_va -> MemStreamData`).
+    priv mem_streams: Map<u64, MemStreamData>
+    /// Generational `'X'`-tagged `uxtheme` theme handles.
+    priv theme_handles: win32_rt_base.HandleTable<ThemeData>
+    /// Per-HWND `SetWindowTheme` overrides (`hwnd -> (sub_app, sub_id)`).
+    priv window_themes: Map<u64, (str, str)>
+    /// Per-HWND `EnableThemeDialogTexture` flags.
+    priv dialog_texture_flags: Map<u64, u32>
+    /// Per-HWND `AllowDarkModeForWindow` (`uxtheme` ordinal `133`) flags.
+    priv window_dark_mode: Map<u64, bool>
+    /// Per-HWND DWM window attributes.
+    priv dwm_attrs: Map<u64, DwmWindowAttrs>
+    /// Per-HWND `comctl32` subclass chains (oldest first, newest last).
+    priv subclasses: Map<u64, Vec<SubclassEntry>>
+    /// Active subclass dispatch frames for nested `DefSubclassProc` chaining.
+    priv subclass_stack: Vec<SubclassFrame>
+    /// Generational `'I'`-tagged `HIMAGELIST` handles.
+    priv image_lists: win32_rt_base.HandleTable<ImageListData>
+    /// Generational `'A'`-tagged `HDPA` handles.
+    priv dpas: win32_rt_base.HandleTable<DpaData>
+    priv destroyed: bool
+}
+
+/// Construct a new `ShellMiscState` from `config`.
+pub fn ShellMiscState.new(move config: ShellMiscConfig) -> ShellMiscState {
+    let dark_mode = config.dark_mode
+    let themes_enabled = config.themes_enabled
+    let composition_enabled = config.composition_enabled
+    ShellMiscState {
+        config: move config
+        dpi_awareness: PROCESS_DPI_UNAWARE
+        dpi_awareness_set: false
+        dark_mode
+        preferred_app_mode: 0
+        menu_theme_flush_count: 0
+        themes_enabled
+        theme_app_properties: STAP_ALLOW_NONCLIENT | STAP_ALLOW_CONTROLS | STAP_ALLOW_WEBCONTENT
+        composition_enabled
+        dwm_flush_count: 0
+        process_env: []
+        heaps: []
+        env_blocks: Set.new()
+        mib_tables: Set.new()
+        thread_ref_vtbl_va: 0
+        mem_stream_vtbl_va: 0
+        iid_sp_va: 0
+        thread_ref_objects: Map.new()
+        thread_refs: Map.new()
+        inherited_thread_refs: Map.new()
+        process_ref: 0
+        mem_streams: Map.new()
+        theme_handles: win32_rt_base.HandleTable.with_capacity(8)
+        window_themes: Map.new()
+        dialog_texture_flags: Map.new()
+        window_dark_mode: Map.new()
+        dwm_attrs: Map.new()
+        subclasses: Map.new()
+        subclass_stack: []
+        image_lists: win32_rt_base.HandleTable.with_capacity(8)
+        dpas: win32_rt_base.HandleTable.with_capacity(8)
+        destroyed: false
+    }
+}
+
+/// Construct a new `ShellMiscState` using `ShellMiscConfig.default_config()`.
+pub fn ShellMiscState.default_state() -> ShellMiscState {
+    ShellMiscState.new(ShellMiscConfig.default_config())
+}
+
+/// Return `true` after `ShellMiscState.destroy()` has run.
+pub fn ShellMiscState.is_destroyed(state: ShellMiscState) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently live environment blocks allocated via `CreateEnvironmentBlock`.
+pub fn ShellMiscState.live_env_block_count(state: ShellMiscState) -> u64 {
+    state.env_blocks.len()
+}
+
+/// Return the number of currently live MIB tables allocated via `GetIfTable2`.
+pub fn ShellMiscState.live_mib_table_count(state: ShellMiscState) -> u64 {
+    state.mib_tables.len()
+}
+
+/// Return the number of currently live `'X'`-tagged `HTHEME` handles.
+pub fn ShellMiscState.live_theme_count(state: ShellMiscState) -> u64 {
+    state.theme_handles.handle_count()
+}
+
+/// Return the number of currently live `HIMAGELIST` handles.
+pub fn ShellMiscState.live_image_list_count(state: ShellMiscState) -> u64 {
+    state.image_lists.handle_count()
+}
+
+/// Return the number of currently live `HDPA` handles.
+pub fn ShellMiscState.live_dpa_count(state: ShellMiscState) -> u64 {
+    state.dpas.handle_count()
+}
+
+/// Return the number of currently live `SHCreateMemStream` objects.
+pub fn ShellMiscState.live_mem_stream_count(state: ShellMiscState) -> u64 {
+    state.mem_streams.len()
+}
+
+/// Return the number of currently live `SHCreateThreadRef` objects.
+pub fn ShellMiscState.live_thread_ref_count(state: ShellMiscState) -> u64 {
+    state.thread_ref_objects.len()
+}
+
+/// Insert or replace a local process environment entry (ASCII case-insensitive key).
+pub fn ShellMiscState.set_env(mut state: ShellMiscState, key: str, value: str) {
+    for i in 0..state.process_env.len() {
+        if win32_rt_base.ascii_eq_ignore_case(state.process_env[i].0, key) {
+            state.process_env[i] = (key.clone(), value.clone())
+            return
+        }
+    }
+    state.process_env.push((key.clone(), value.clone()))
+}
+
+/// Remove a local process environment entry (ASCII case-insensitive key).
+pub fn ShellMiscState.unset_env(mut state: ShellMiscState, key: str) {
+    for i in 0..state.process_env.len() {
+        if win32_rt_base.ascii_eq_ignore_case(state.process_env[i].0, key) {
+            if (try state.process_env.swap_remove(i)) is .Ok(_) {
+                return
+            }
+            return
+        }
+    }
+}
+
+/// Configure per-HWND extended frame bounds returned by `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`.
+pub fn ShellMiscState.set_window_frame_bounds(mut state: ShellMiscState, hwnd: u64, bounds: Rect) {
+    if hwnd == 0 { return }
+    let entry = match state.dwm_attrs.remove(hwnd) {
+        .Some(existing) => move existing
+        .None => empty_dwm_window_attrs()
+    }
+    entry.has_frame_bounds = true
+    entry.frame_bounds = bounds
+    state.dwm_attrs.insert(hwnd, move entry)
+}
+
+/// Release the lazily allocated `GuestHeap` (unmapping all backing pages) and
+/// clear every tracked handle, block, stream, subclass, and attribute table.
+/// Idempotent.
+pub fn ShellMiscState.destroy(mut state: ShellMiscState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.env_blocks.clear()
+    state.mib_tables.clear()
+    state.thread_ref_objects.clear()
+    state.thread_refs.clear()
+    state.inherited_thread_refs.clear()
+    state.process_ref = 0
+    state.mem_streams.clear()
+    state.thread_ref_vtbl_va = 0
+    state.mem_stream_vtbl_va = 0
+    state.iid_sp_va = 0
+    state.theme_handles = win32_rt_base.HandleTable.new()
+    state.window_themes.clear()
+    state.dialog_texture_flags.clear()
+    state.window_dark_mode.clear()
+    state.dwm_attrs.clear()
+    state.subclasses.clear()
+    state.subclass_stack.clear()
+    state.image_lists = win32_rt_base.HandleTable.new()
+    state.dpas = win32_rt_base.HandleTable.new()
+    while state.heaps.try_pop() is .Some(heap) {
+        if (try heap.destroy()) is .Err(e) {
+            set_last_error(e.win32_code())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal lazy `GuestHeap` helpers
+// ---------------------------------------------------------------------------
+
+priv fn state_heap_alloc(
+    mut state: ShellMiscState,
+    size: u64,
+    zero: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return .None }
+    if state.heaps.is_empty() {
+        let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0, INITIAL_HEAP_BYTES, 0)) else {
+            return .None
+        }
+        state.heaps.push(move heap)
+    }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    (try state.heaps[0].alloc(flags, size)).ok()
+}
+
+priv fn state_heap_free(
+    mut state: ShellMiscState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0 || state.destroyed || state.heaps.is_empty() {
+        return false
+    }
+    (try state.heaps[0].free(ptr)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Shared scalar, handle-tag, TLS, and unaligned guest-memory helpers
+// ---------------------------------------------------------------------------
+
+/// Truncate a `u64` to its low 32 bits.
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+/// Truncate a `u64` to its low 16 bits.
+pub fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFF).to_u16()
+}
+
+/// Encode a 32-bit `HRESULT` or `BOOL` / `int` into zero-extended Win64 `RAX`.
+pub fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+/// Set the calling thread's Win32 `LastError` via `win32_rt_base` slot `3`.
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read the calling thread's Win32 `LastError` via `win32_rt_base` slot `3`.
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Return the calling thread's logical Win64 TID (TEB `ClientId.UniqueThread`
+/// if installed and non-zero, otherwise OS `thr_self_id()`, normalized non-zero).
+pub fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        if checked_add64(teb_va, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(tid_va) {
+            if guest_read_u64(tid_va) is .Some(tid) && tid != 0 {
+                return tid
+            }
+        }
+    }
+    let os_tid = port_guest_mem.thr_self_id()
+    if os_tid == 0 || os_tid == std.u64.MAX { 1 } else { os_tid }
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+/// Return `true` iff `[base, base + len)` is non-null (when `len > 0`) and
+/// does not wrap `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0 { return true }
+    if base == 0 { return false }
+    checked_add64(base, len - 1).is_some()
+}
+
+/// Attach subsystem `tag` (bits `56..63`) to a raw `HandleTable` handle.
+pub fn tag_handle(tag: u64, raw: u64) -> u64 {
+    tag | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+/// Return `true` iff `h` carries `tag` and valid `HandleTable` payload bits.
+pub fn has_handle_tag(h: u64, tag: u64) -> bool {
+    (h & HANDLE_TAG_MASK) == tag
+        && win32_rt_base.is_valid_handle_bits(h & HANDLE_PAYLOAD_MASK)
+}
+
+/// Strip `tag` from `h` and return the underlying `HandleTable` handle if valid.
+pub fn untag_handle(h: u64, tag: u64) -> Option<u64> {
+    if !has_handle_tag(h, tag) { return .None }
+    .Some(h & HANDLE_PAYLOAD_MASK)
+}
+
+/// Read `dst.len()` bytes from unaligned guest address `va` (`align 1`).
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if !checked_va_span(va, n) { return false }
+    if n > 0 {
+        port_guest_mem.GuestMemSys.read_into(va, mut dst, n)
+    }
+    true
+}
+
+/// Write `src` bytes to unaligned guest address `va` (`align 1`).
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !checked_va_span(va, n) { return false }
+    if n > 0 {
+        port_guest_mem.GuestMemSys.write_from(va, src, n)
+    }
+    true
+}
+
+/// Zero `len` bytes starting at unaligned guest address `va`.
+pub fn guest_zero(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, len) { return false }
+    if len > 0 {
+        port_guest_mem.GuestMemSys.zero(va, len)
+    }
+    true
+}
+
+/// Read an unaligned little-endian `u16` from guest address `va`.
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 2) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(va))
+}
+
+/// Read an unaligned little-endian `u32` from guest address `va`.
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(va))
+}
+
+/// Read an unaligned little-endian `u64` from guest address `va`.
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(va))
+}
+
+/// Write an unaligned little-endian `u16` to guest address `va`.
+pub fn guest_write_u16(va: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 2) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(va, val)
+    true
+}
+
+/// Write an unaligned little-endian `u32` to guest address `va`.
+pub fn guest_write_u32(va: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(va, val)
+    true
+}
+
+/// Write an unaligned little-endian `u64` to guest address `va`.
+pub fn guest_write_u64(va: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(va, val)
+    true
+}
+
+/// Read a bounded NUL-terminated UTF-16LE string from unaligned guest VA `va` (lossy).
+pub fn guest_read_wstr(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(va, MAX_GUEST_WSTR_UNITS)).ok()
+}
+
+/// Read a bounded NUL-terminated narrow/UTF-8 string from unaligned guest VA `va` (lossy).
+pub fn guest_read_cstr(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return .None }
+    (try win32_rt_base.read_cstr_u8_lossy(va, MAX_GUEST_CSTR_BYTES)).ok()
+}
+
+/// Return the number of UTF-16 code units needed for `text` (excluding NUL).
+pub fn utf16_len(text: str) -> u64 {
+    win32_rt_base.utf16_code_unit_len(text)
+}
+
+/// Overflow-checked, `align 1` slice writer helpers (no-op if out of bounds).
+priv fn put_u8(mut dst: [u8], off: u64, v: u8) {
+    if off < dst.len() {
+        dst[off] = v
+    }
+}
+
+priv fn put_u16(mut dst: [u8], off: u64, v: u16) {
+    if off <= dst.len() && (dst.len() - off) >= 2 {
+        std.bytes.store_u16_le_slice(mut dst, off, v)
+    }
+}
+
+priv fn put_u32(mut dst: [u8], off: u64, v: u32) {
+    if off <= dst.len() && (dst.len() - off) >= 4 {
+        std.bytes.store_u32_le_slice(mut dst, off, v)
+    }
+}
+
+priv fn put_u64(mut dst: [u8], off: u64, v: u64) {
+    if off <= dst.len() && (dst.len() - off) >= 8 {
+        std.bytes.store_u64_le_slice(mut dst, off, v)
+    }
+}
+
+priv fn put_bytes(mut dst: [u8], off: u64, src: [u8]) {
+    let n = src.len()
+    if off <= dst.len() && (dst.len() - off) >= n {
+        for i in 0..n {
+            dst[off + i] = src[i]
+        }
+    }
+}
+
+/// Write `text` as UTF-16LE plus trailing NUL into `dst[offset..offset + max_units * 2]`,
+/// truncating cleanly without splitting a surrogate pair. Returns units written excluding NUL.
+priv fn write_fixed_wstr(mut dst: [u8], offset: u64, max_units: u64, text: str) -> u64 {
+    if max_units == 0 { return 0 }
+    let encoded = win32_rt_base.utf8_to_utf16le(text)
+    let total_units = encoded.len() >> 1
+    let take = if total_units < max_units { total_units } else { max_units - 1 }
+    if take > 0 && take < total_units {
+        let last = std.bytes.load_u16_le(encoded.view_of(), (take - 1) * 2)
+        if last >= 0xD800u16 && last <= 0xDBFFu16 {
+            take -= 1
+        }
+    }
+    let byte_len = take * 2
+    if byte_len > 0 {
+        put_bytes(mut dst, offset, encoded.view_range(0, byte_len))
+    }
+    put_u16(mut dst, offset + byte_len, 0u16)
+    take
+}
+
+/// Write `text` as NUL-terminated UTF-8/ASCII into `dst[offset..offset + max_bytes]`,
+/// truncating on a valid UTF-8 boundary. Returns bytes written excluding NUL.
+priv fn write_fixed_cstr(mut dst: [u8], offset: u64, max_bytes: u64, text: str) -> u64 {
+    if max_bytes == 0 { return 0 }
+    let n = text.len()
+    let take = if n < max_bytes { n } else { text.floor_char_boundary(max_bytes - 1) }
+    if take > 0 {
+        let raw = std.bytes.of_str(text[0..take])
+        put_bytes(mut dst, offset, raw.view_of())
+    }
+    put_u8(mut dst, offset + take, 0u8)
+    take
+}
+
+/// ASCII case-insensitive three-way ordering (`-1`, `0`, `1`).
+priv fn ascii_cmp_ignore_case(a: str, b: str) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    for i in 0..lim {
+        let ca = std.text.ascii_lower(a.byte(i))
+        let cb = std.text.ascii_lower(b.byte(i))
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    0
+}
+
+/// Lowercase ASCII bytes of `s` while keeping non-ASCII bytes intact.
+priv fn ascii_lower_str(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? s.clone()
+}
+
+/// Format an IPv4 4-byte address in dotted-quad ASCII (e.g. `"127.0.0.1"`).
+priv fn format_ipv4(ip: [u8; 4]) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, ip[0].to_u64())
+    s.push(".")
+    std.text.push_u64(mut s, ip[1].to_u64())
+    s.push(".")
+    std.text.push_u64(mut s, ip[2].to_u64())
+    s.push(".")
+    std.text.push_u64(mut s, ip[3].to_u64())
+    s
+}
+
+/// Parse an unsigned base-10 integer strictly (no sign, non-empty, digits only).
+priv fn parse_u32_decimal(raw: str) -> Option<u32> {
+    let n = raw.len()
+    if n == 0 || n > 10 { return .None }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = (acc * 10) + (b - '0').to_u64()
+        if acc > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(low_u32(acc))
+}
+
+/// Clamp `v` to `u32.MAX`.
+priv fn saturating_u32(v: u64) -> u32 {
+    if v > std.u32.MAX.to_u64() { std.u32.MAX } else { low_u32(v) }
+}

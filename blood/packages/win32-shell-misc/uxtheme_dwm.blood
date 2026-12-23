@@ -1,0 +1,556 @@
+/// Clean-room MIT/Apache-2.0 `uxtheme.dll` and `dwmapi.dll` core exports per
+/// Microsoft Learn:
+/// - `uxtheme.dll`: `IsThemeActive`, `IsAppThemed`, `GetThemeAppProperties`,
+///   `SetThemeAppProperties`, `SetWindowTheme`, `EnableThemeDialogTexture`,
+///   `IsThemeDialogTextureEnabled`, `OpenThemeData`, `OpenThemeDataEx` (also
+///   ordinal `61`), `OpenThemeDataForDpi`, `CloseThemeData`,
+///   `IsCompositionActive`, plus ordinal-only dark-mode exports
+///   `ShouldAppsUseDarkMode` (#132), `AllowDarkModeForWindow` (#133),
+///   `SetPreferredAppMode` (#135), and `FlushMenuThemes` (#136).
+///   (Default `themes_enabled = false` returns `NULL` from `OpenThemeData*` for
+///   classic headless mode; when enabled, issues generational `'X'`-tagged
+///   `HTHEME` handles.)
+/// - `dwmapi.dll`: `DwmIsCompositionEnabled`, `DwmGetWindowAttribute`,
+///   `DwmSetWindowAttribute`, `DwmFlush`, `DwmExtendFrameIntoClientArea`,
+///   `DwmEnableComposition` (Windows 8+ semantics: validates `0`/`1`, returns
+///   `S_OK` without disabling composition), `DwmGetColorizationColor`, and
+///   `DwmGetCompositionTimingInfo` (exact 292-byte `#pragma pack(1)`
+///   `DWM_TIMING_INFO`, validating `hwnd == NULL` and `cbSize == 292`).
+namespace win32_shell_misc
+
+// ---------------------------------------------------------------------------
+// `uxtheme.dll` constants (`uxtheme.h`)
+// ---------------------------------------------------------------------------
+
+pub const STAP_ALLOW_NONCLIENT: u32 = 0x0000_0001
+pub const STAP_ALLOW_CONTROLS: u32 = 0x0000_0002
+pub const STAP_ALLOW_WEBCONTENT: u32 = 0x0000_0004
+
+pub const ETDT_DISABLE: u32 = 0x0000_0001
+pub const ETDT_ENABLE: u32 = 0x0000_0002
+pub const ETDT_USETABTEXTURE: u32 = 0x0000_0004
+pub const ETDT_ENABLETAB: u32 = ETDT_ENABLE | ETDT_USETABTEXTURE
+
+/// `PreferredAppMode` values for `uxtheme` ordinal `135`.
+pub const PREFERRED_APP_MODE_DEFAULT: i32 = 0
+pub const PREFERRED_APP_MODE_ALLOW_DARK: i32 = 1
+pub const PREFERRED_APP_MODE_FORCE_DARK: i32 = 2
+pub const PREFERRED_APP_MODE_FORCE_LIGHT: i32 = 3
+pub const PREFERRED_APP_MODE_MAX: i32 = 4
+
+// ---------------------------------------------------------------------------
+// `dwmapi.dll` constants (`dwmapi.h`, packed with `pshpack1.h`)
+// ---------------------------------------------------------------------------
+
+pub const DWM_EC_DISABLECOMPOSITION: u32 = 0
+pub const DWM_EC_ENABLECOMPOSITION: u32 = 1
+
+pub const DWMWA_NCRENDERING_ENABLED: u32 = 1
+pub const DWMWA_NCRENDERING_POLICY: u32 = 2
+pub const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3
+pub const DWMWA_ALLOW_NCPAINT: u32 = 4
+pub const DWMWA_CAPTION_BUTTON_BOUNDS: u32 = 5
+pub const DWMWA_NONCLIENT_RTL_LAYOUT: u32 = 6
+pub const DWMWA_FORCE_ICONIC_REPRESENTATION: u32 = 7
+pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9
+pub const DWMWA_CLOAK: u32 = 13
+pub const DWMWA_CLOAKED: u32 = 14
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20
+pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33
+pub const DWMWA_BORDER_COLOR: u32 = 34
+pub const DWMWA_CAPTION_COLOR: u32 = 35
+pub const DWMWA_TEXT_COLOR: u32 = 36
+pub const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38
+
+pub const DWMNCRP_USEWINDOWSTYLE: u32 = 0
+pub const DWMNCRP_DISABLED: u32 = 1
+pub const DWMNCRP_ENABLED: u32 = 2
+
+pub const DWM_CLOAKED_APP: u32 = 0x0000_0001
+pub const DWMSBT_AUTO: u32 = 0
+
+/// Exact byte size of `MARGINS` (4 signed 32-bit ints).
+pub const DWM_MARGINS_SIZE: u64 = 16
+/// Exact byte size of Win64 `DWM_TIMING_INFO` (`pshpack1.h`: 7 x 4 B + 33 x 8 B = 292 B).
+pub const DWM_TIMING_INFO_SIZE: u32 = 292
+
+// ---------------------------------------------------------------------------
+// `uxtheme.dll` exports
+// ---------------------------------------------------------------------------
+
+/// `IsThemeActive() -> BOOL`.
+pub fn is_theme_active(state: ShellMiscState) -> i32 {
+    if state.themes_enabled { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `IsAppThemed() -> BOOL`.
+pub fn is_app_themed(state: ShellMiscState) -> i32 {
+    if state.themes_enabled && (state.theme_app_properties & STAP_ALLOW_CONTROLS) != 0u32 {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+/// `GetThemeAppProperties() -> DWORD`.
+pub fn get_theme_app_properties(state: ShellMiscState) -> u32 {
+    state.theme_app_properties
+}
+
+/// `SetThemeAppProperties(DWORD dwFlags)`.
+pub fn set_theme_app_properties(mut state: ShellMiscState, flags: u32) {
+    state.theme_app_properties = flags
+}
+
+/// `SetWindowTheme(HWND hwnd, LPCWSTR pszSubAppName, LPCWSTR pszSubIdList) -> HRESULT`.
+pub fn set_window_theme(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    sub_app_va: u64,
+    sub_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hwnd == 0 || state.destroyed {
+        return E_HANDLE
+    }
+    let sub_app: str = if sub_app_va != 0 { guest_read_wstr(sub_app_va) ?? "" } else { "" }
+    let sub_id: str = if sub_id_va != 0 { guest_read_wstr(sub_id_va) ?? "" } else { "" }
+    state.window_themes.insert(hwnd, (move sub_app, move sub_id))
+    S_OK
+}
+
+/// `EnableThemeDialogTexture(HWND hwnd, DWORD dwFlags) -> HRESULT`.
+pub fn enable_theme_dialog_texture(mut state: ShellMiscState, hwnd: u64, flags: u32) -> i32 {
+    if hwnd == 0 || state.destroyed {
+        return E_HANDLE
+    }
+    state.dialog_texture_flags.insert(hwnd, flags)
+    S_OK
+}
+
+/// `IsThemeDialogTextureEnabled(HWND hwnd) -> BOOL`.
+pub fn is_theme_dialog_texture_enabled(state: ShellMiscState, hwnd: u64) -> i32 {
+    if hwnd == 0 || state.destroyed {
+        return WIN32_FALSE
+    }
+    let .Some(flags) = state.dialog_texture_flags.get_cloned(hwnd) else {
+        return WIN32_FALSE
+    }
+    if (flags & ETDT_ENABLE) != 0u32 && (flags & ETDT_DISABLE) == 0u32 {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+priv fn open_theme_data_inner(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    class_list_va: u64,
+    flags: u32,
+    dpi: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || class_list_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(class_list) = guest_read_wstr(class_list_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if class_list.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if !state.themes_enabled {
+        return 0
+    }
+    let eff_dpi = if dpi == 0u32 { state.config.effective_dpi() } else { dpi }
+    let data = ThemeData { hwnd, class_list: move class_list, dpi: eff_dpi, flags }
+    let raw = match (try state.theme_handles.insert(.Other, move data)) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return 0
+        }
+    }
+    tag_handle(THEME_HANDLE_TAG, raw)
+}
+
+/// `OpenThemeData(HWND hwnd, LPCWSTR pszClassList) -> HTHEME`.
+pub fn open_theme_data(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    class_list_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    open_theme_data_inner(mut state, hwnd, class_list_va, 0u32, 0u32)
+}
+
+/// `OpenThemeDataEx(HWND hwnd, LPCWSTR pszClassList, DWORD dwFlags) -> HTHEME` (also ordinal `61`).
+pub fn open_theme_data_ex(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    class_list_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    open_theme_data_inner(mut state, hwnd, class_list_va, flags, 0u32)
+}
+
+/// `OpenThemeDataForDpi(HWND hwnd, LPCWSTR pszClassList, UINT dpi) -> HTHEME`.
+pub fn open_theme_data_for_dpi(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    class_list_va: u64,
+    dpi: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    open_theme_data_inner(mut state, hwnd, class_list_va, 0u32, dpi)
+}
+
+/// `CloseThemeData(HTHEME hTheme) -> HRESULT`.
+pub fn close_theme_data(mut state: ShellMiscState, h_theme: u64) -> i32 {
+    if state.destroyed {
+        return E_HANDLE
+    }
+    let .Some(raw) = untag_handle(h_theme, THEME_HANDLE_TAG) else {
+        return E_HANDLE
+    }
+    match (try state.theme_handles.close(raw)) {
+        .Ok(_) => S_OK
+        .Err(_) => E_HANDLE
+    }
+}
+
+/// `IsCompositionActive() -> BOOL`.
+pub fn is_composition_active(state: ShellMiscState) -> i32 {
+    if state.composition_enabled { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `ShouldAppsUseDarkMode() -> BOOLEAN` (`uxtheme.dll` ordinal `132`).
+pub fn should_apps_use_dark_mode(state: ShellMiscState) -> u8 {
+    if state.dark_mode { 1u8 } else { 0u8 }
+}
+
+/// `AllowDarkModeForWindow(HWND hwnd, BOOLEAN allow) -> BOOLEAN` (`uxtheme.dll` ordinal `133`).
+pub fn allow_dark_mode_for_window(mut state: ShellMiscState, hwnd: u64, allow: bool) -> u8 {
+    if hwnd == 0 || state.destroyed {
+        return 0u8
+    }
+    state.window_dark_mode.insert(hwnd, allow)
+    if allow { 1u8 } else { 0u8 }
+}
+
+/// Query the tracked `AllowDarkModeForWindow` state for `hwnd`.
+pub fn is_dark_mode_allowed_for_window(state: ShellMiscState, hwnd: u64) -> bool {
+    state.window_dark_mode.get_cloned(hwnd) ?? false
+}
+
+/// `SetPreferredAppMode(PreferredAppMode appMode) -> PreferredAppMode` (`uxtheme.dll` ordinal `135`).
+/// Returns the previous `PreferredAppMode` value.
+pub fn set_preferred_app_mode(mut state: ShellMiscState, app_mode: i32) -> i32 {
+    let prev = state.preferred_app_mode
+    if app_mode >= PREFERRED_APP_MODE_DEFAULT && app_mode < PREFERRED_APP_MODE_MAX {
+        state.preferred_app_mode = app_mode
+    }
+    prev
+}
+
+/// `FlushMenuThemes()` (`uxtheme.dll` ordinal `136`).
+pub fn flush_menu_themes(mut state: ShellMiscState) {
+    state.menu_theme_flush_count += 1
+}
+
+// ---------------------------------------------------------------------------
+// `dwmapi.dll` exports
+// ---------------------------------------------------------------------------
+
+/// `DwmIsCompositionEnabled(BOOL *pfEnabled) -> HRESULT`.
+pub fn dwm_is_composition_enabled(
+    state: ShellMiscState,
+    pf_enabled_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pf_enabled_va == 0 {
+        return E_INVALIDARG
+    }
+    let val: u32 = if state.composition_enabled { 1u32 } else { 0u32 }
+    if !guest_write_u32(pf_enabled_va, val) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+priv fn get_dwm_attrs_or_default(state: ShellMiscState, hwnd: u64) -> DwmWindowAttrs {
+    match state.dwm_attrs.get_cloned(hwnd) {
+        .Some(a) => move a
+        .None => empty_dwm_window_attrs()
+    }
+}
+
+priv fn default_frame_bounds(state: ShellMiscState) -> Rect {
+    Rect {
+        left: 0
+        top: 0
+        right: win32_user_gdi_advapi.clamp_u32_to_i32(state.config.display.width)
+        bottom: win32_user_gdi_advapi.clamp_u32_to_i32(state.config.display.height)
+    }
+}
+
+/// `DwmGetWindowAttribute(HWND hwnd, DWORD dwAttribute, PVOID pvAttribute, DWORD cbAttribute) -> HRESULT`.
+pub fn dwm_get_window_attribute(
+    state: ShellMiscState,
+    hwnd: u64,
+    dw_attribute: u32,
+    pv_attribute_va: u64,
+    cb_attribute: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_attribute_va == 0 {
+        return E_INVALIDARG
+    }
+    if hwnd == 0 || state.destroyed {
+        return E_HANDLE
+    }
+    let attrs = get_dwm_attrs_or_default(state, hwnd)
+    match dw_attribute {
+        DWMWA_NCRENDERING_ENABLED => {
+            if cb_attribute != 4u32 { return E_INVALIDARG }
+            let enabled = state.composition_enabled && attrs.nc_rendering_policy != DWMNCRP_DISABLED
+            if !guest_write_u32(pv_attribute_va, if enabled { 1u32 } else { 0u32 }) { return E_INVALIDARG }
+            S_OK
+        }
+        DWMWA_EXTENDED_FRAME_BOUNDS | DWMWA_CAPTION_BUTTON_BOUNDS => {
+            if cb_attribute != 16u32 { return E_INVALIDARG }
+            let r = if dw_attribute == DWMWA_EXTENDED_FRAME_BOUNDS {
+                if attrs.has_frame_bounds { attrs.frame_bounds } else { default_frame_bounds(state) }
+            } else {
+                Rect {}
+            }
+            let buf: [u8; 16] = [0u8; 16]
+            put_u32(mut buf, 0, r.left.cast_unsigned())
+            put_u32(mut buf, 4, r.top.cast_unsigned())
+            put_u32(mut buf, 8, r.right.cast_unsigned())
+            put_u32(mut buf, 12, r.bottom.cast_unsigned())
+            if !guest_write_exact(pv_attribute_va, buf) { return E_INVALIDARG }
+            S_OK
+        }
+        DWMWA_CLOAKED => {
+            if cb_attribute != 4u32 { return E_INVALIDARG }
+            if !guest_write_u32(pv_attribute_va, attrs.cloaked) { return E_INVALIDARG }
+            S_OK
+        }
+        DWMWA_USE_IMMERSIVE_DARK_MODE | DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 => {
+            if cb_attribute != 4u32 { return E_INVALIDARG }
+            let v: u32 = if attrs.use_immersive_dark_mode { 1u32 } else { 0u32 }
+            if !guest_write_u32(pv_attribute_va, v) { return E_INVALIDARG }
+            S_OK
+        }
+        DWMWA_SYSTEMBACKDROP_TYPE => {
+            if cb_attribute != 4u32 { return E_INVALIDARG }
+            if !guest_write_u32(pv_attribute_va, attrs.systembackdrop_type) { return E_INVALIDARG }
+            S_OK
+        }
+        DWMWA_WINDOW_CORNER_PREFERENCE => {
+            if cb_attribute != 4u32 { return E_INVALIDARG }
+            if !guest_write_u32(pv_attribute_va, attrs.corner_preference) { return E_INVALIDARG }
+            S_OK
+        }
+        DWMWA_BORDER_COLOR => {
+            if cb_attribute != 4u32 { return E_INVALIDARG }
+            if !guest_write_u32(pv_attribute_va, attrs.border_color) { return E_INVALIDARG }
+            S_OK
+        }
+        DWMWA_CAPTION_COLOR => {
+            if cb_attribute != 4u32 { return E_INVALIDARG }
+            if !guest_write_u32(pv_attribute_va, attrs.caption_color) { return E_INVALIDARG }
+            S_OK
+        }
+        DWMWA_TEXT_COLOR => {
+            if cb_attribute != 4u32 { return E_INVALIDARG }
+            if !guest_write_u32(pv_attribute_va, attrs.text_color) { return E_INVALIDARG }
+            S_OK
+        }
+        DWMWA_NCRENDERING_POLICY
+        | DWMWA_TRANSITIONS_FORCEDISABLED
+        | DWMWA_ALLOW_NCPAINT
+        | DWMWA_NONCLIENT_RTL_LAYOUT
+        | DWMWA_FORCE_ICONIC_REPRESENTATION => {
+            if cb_attribute != 4u32 { return E_INVALIDARG }
+            let v = if dw_attribute == DWMWA_NCRENDERING_POLICY {
+                attrs.nc_rendering_policy
+            } else {
+                attrs.extra_u32.get_cloned(dw_attribute) ?? 0u32
+            }
+            if !guest_write_u32(pv_attribute_va, v) { return E_INVALIDARG }
+            S_OK
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+/// `DwmSetWindowAttribute(HWND hwnd, DWORD dwAttribute, LPCVOID pvAttribute, DWORD cbAttribute) -> HRESULT`.
+pub fn dwm_set_window_attribute(
+    mut state: ShellMiscState,
+    hwnd: u64,
+    dw_attribute: u32,
+    pv_attribute_va: u64,
+    cb_attribute: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_attribute_va == 0 {
+        return E_INVALIDARG
+    }
+    if hwnd == 0 || state.destroyed {
+        return E_HANDLE
+    }
+    // Reject read-only attributes per Microsoft Learn.
+    if dw_attribute == DWMWA_NCRENDERING_ENABLED
+        || dw_attribute == DWMWA_CAPTION_BUTTON_BOUNDS
+        || dw_attribute == DWMWA_EXTENDED_FRAME_BOUNDS
+        || dw_attribute == DWMWA_CLOAKED
+    {
+        return E_INVALIDARG
+    }
+    if cb_attribute != 4u32 {
+        return E_INVALIDARG
+    }
+    let .Some(val) = guest_read_u32(pv_attribute_va) else {
+        return E_INVALIDARG
+    }
+    let attrs = match state.dwm_attrs.remove(hwnd) {
+        .Some(existing) => move existing
+        .None => empty_dwm_window_attrs()
+    }
+    let ok = true
+    match dw_attribute {
+        DWMWA_NCRENDERING_POLICY => {
+            if val <= DWMNCRP_ENABLED { attrs.nc_rendering_policy = val } else { ok = false }
+        }
+        DWMWA_CLOAK => {
+            attrs.cloaked = if val != 0u32 { DWM_CLOAKED_APP } else { 0u32 }
+        }
+        DWMWA_USE_IMMERSIVE_DARK_MODE | DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 => {
+            attrs.use_immersive_dark_mode = val != 0u32
+        }
+        DWMWA_SYSTEMBACKDROP_TYPE => {
+            if val <= 4u32 { attrs.systembackdrop_type = val } else { ok = false }
+        }
+        DWMWA_WINDOW_CORNER_PREFERENCE => {
+            if val <= 3u32 { attrs.corner_preference = val } else { ok = false }
+        }
+        DWMWA_BORDER_COLOR => { attrs.border_color = val }
+        DWMWA_CAPTION_COLOR => { attrs.caption_color = val }
+        DWMWA_TEXT_COLOR => { attrs.text_color = val }
+        DWMWA_TRANSITIONS_FORCEDISABLED
+        | DWMWA_ALLOW_NCPAINT
+        | DWMWA_NONCLIENT_RTL_LAYOUT
+        | DWMWA_FORCE_ICONIC_REPRESENTATION => {
+            attrs.extra_u32.insert(dw_attribute, if val != 0u32 { 1u32 } else { 0u32 })
+        }
+        _ => { ok = false }
+    }
+    state.dwm_attrs.insert(hwnd, move attrs)
+    if ok { S_OK } else { E_INVALIDARG }
+}
+
+/// `DwmFlush() -> HRESULT`.
+pub fn dwm_flush(mut state: ShellMiscState) -> i32 {
+    state.dwm_flush_count += 1
+    S_OK
+}
+
+/// `DwmExtendFrameIntoClientArea(HWND hWnd, const MARGINS *pMarInset) -> HRESULT`.
+pub fn dwm_extend_frame_into_client_area(hwnd: u64, mar_inset_va: u64) -> i32 {
+    if hwnd == 0 {
+        return E_HANDLE
+    }
+    if mar_inset_va == 0 || !checked_va_span(mar_inset_va, DWM_MARGINS_SIZE) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `DwmEnableComposition(UINT uCompositionAction) -> HRESULT`.
+/// Follows Windows 8+ Microsoft Learn semantics: rejects actions other than
+/// `DWM_EC_DISABLECOMPOSITION` (`0`) and `DWM_EC_ENABLECOMPOSITION` (`1`) with
+/// `E_INVALIDARG`, and returns `S_OK` without disabling composition.
+pub fn dwm_enable_composition(action: u32) -> i32 {
+    if action != DWM_EC_DISABLECOMPOSITION && action != DWM_EC_ENABLECOMPOSITION {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `DwmGetColorizationColor(DWORD *pcrColorization, BOOL *pfOpaqueBlend) -> HRESULT`.
+pub fn dwm_get_colorization_color(
+    state: ShellMiscState,
+    pcr_va: u64,
+    pf_opaque_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcr_va == 0 || pf_opaque_va == 0 {
+        return E_INVALIDARG
+    }
+    let opaque: u32 = if (state.config.colorization_argb >> 24) == 0xFFu32 { 1u32 } else { 0u32 }
+    if !guest_write_u32(pcr_va, state.config.colorization_argb)
+        || !guest_write_u32(pf_opaque_va, opaque)
+    {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `DwmGetCompositionTimingInfo(HWND hwnd, DWM_TIMING_INFO *pTimingInfo) -> HRESULT`.
+/// Enforces Windows 8.1+ `hwnd == NULL` (`E_INVALIDARG`) and exact 292-byte
+/// `DWM_TIMING_INFO.cbSize` (`MILERR_MISMATCHED_SIZE`, `0x8898_0090`).
+pub fn dwm_get_composition_timing_info(
+    state: ShellMiscState,
+    hwnd: u64,
+    timing_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if timing_va == 0 || hwnd != 0 {
+        return E_INVALIDARG
+    }
+    if !checked_va_span(timing_va, DWM_TIMING_INFO_SIZE.to_u64()) {
+        return E_INVALIDARG
+    }
+    let .Some(cb_size) = guest_read_u32(timing_va) else {
+        return E_INVALIDARG
+    }
+    if cb_size != DWM_TIMING_INFO_SIZE {
+        return MILERR_MISMATCHED_SIZE
+    }
+    if !state.composition_enabled {
+        return DWM_E_COMPOSITIONDISABLED
+    }
+    let refresh_hz = if state.config.display.refresh_hz == 0u32 {
+        win32_user_gdi_advapi.DEFAULT_DISPLAY_REFRESH_HZ
+    } else {
+        state.config.display.refresh_hz
+    }
+    let raw_freq = port_guest_mem.cntfrq()
+    let freq = if raw_freq == 0 { 10_000_000 } else { raw_freq }
+    let period = freq / refresh_hz.to_u64()
+    let now = port_guest_mem.cntvct()
+    let c_refresh = if period > 0 { now / period } else { 0 }
+    let qpc_vblank = if period > 0 { c_refresh * period } else { now }
+
+    // `DWM_TIMING_INFO` is 1-byte packed (`pshpack1.h`), total 292 bytes:
+    //   0: cbSize (u32)
+    //   4: rateRefresh (u32 num, u32 den)
+    //  12: qpcRefreshPeriod (u64)
+    //  20: rateCompose (u32 num, u32 den)
+    //  28: qpcVBlank (u64)
+    //  36: cRefresh (u64)
+    //  44: cDXRefresh (u32)
+    //  48: qpcCompose (u64)
+    let buf: [u8; 292] = [0u8; 292]
+    put_u32(mut buf, 0, DWM_TIMING_INFO_SIZE)
+    put_u32(mut buf, 4, refresh_hz)
+    put_u32(mut buf, 8, 1u32)
+    put_u64(mut buf, 12, period)
+    put_u32(mut buf, 20, refresh_hz)
+    put_u32(mut buf, 24, 1u32)
+    put_u64(mut buf, 28, qpc_vblank)
+    put_u64(mut buf, 36, c_refresh)
+    put_u64(mut buf, 48, qpc_vblank)
+    if !guest_write_exact(timing_va, buf) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
