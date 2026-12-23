@@ -647,7 +647,7 @@ mod tests {
 
     #[test]
     fn detects_integer_rt_blend_attachmentless_and_dxr_collision() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::bundle_common::TempDirGuard::create_private("port-gpu-pso").unwrap();
         let mut rt_state = RayStateRecipe {
             ty: 4,
             ..Default::default()

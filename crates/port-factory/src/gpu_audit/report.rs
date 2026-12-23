@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn flags_pso_failures_and_hazard_audit_in_boot_report() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::bundle_common::TempDirGuard::create_private("port-gpu-report").unwrap();
         let p = dir.path().join("report.json");
         std::fs::write(
             &p,

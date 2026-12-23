@@ -1,5 +1,7 @@
 //! Runtime inventory checks consistency. Distribution must independently authenticate the SDK.
 use crate::bundle_codesign::{hex_encode, sha256_file};
+use crate::bundle_common::TempFileGuard;
+use crate::updates::SemVer;
 use anyhow::{bail, ensure, Context, Result};
 use dxil_metal::native::{recorded_native_namespace, COMPILER_ID, SDK_SHADER_ABI};
 use serde::{Deserialize, Serialize};
@@ -102,7 +104,7 @@ impl Manifest {
         let m: Self = serde_json::from_slice(&bytes).context("invalid sdk-manifest.json")?;
         ensure!(
             m.schema_version == 1
-                && semver::Version::parse(&m.sdk_version).is_ok()
+                && SemVer::parse(&m.sdk_version).is_ok()
                 && m.git_commit.len() == 40
                 && m.git_commit.bytes().all(|c| c.is_ascii_hexdigit())
                 && m.min_macos == "27.0"
@@ -185,9 +187,9 @@ pub fn verify(root: &Path) -> Result<Manifest> {
 
 pub fn refresh(root: &Path) -> Result<Value> {
     let m = validate(root, true)?;
-    let mut temp = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer_pretty(&mut temp, &m)?;
-    temp.as_file()
+    let mut temp = TempFileGuard::create_in(root, ".sdk-manifest")?;
+    serde_json::to_writer_pretty(temp.file_mut(), &m)?;
+    temp.file()
         .set_permissions(fs::metadata(root.join(MANIFEST))?.permissions())?;
     temp.persist(root.join(MANIFEST))?;
     Ok(
@@ -393,7 +395,7 @@ mod tests {
     #[test]
     fn refresh_and_install() -> Result<()> {
         // Small arm64 fixture with real build-version commands and ABI markers.
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::bundle_common::TempDirGuard::create_private("port-sdk-test")?;
         let root = tmp.path().join("Runtime");
         let source = tmp.path().join("fixture.c");
         let version = x86_runtime::emu::exec_mem::STATIC_AOT_DESC_VERSION;

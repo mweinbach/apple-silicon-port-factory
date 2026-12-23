@@ -108,6 +108,53 @@ impl TempDirGuard {
         Ok(Self(dir))
     }
 
+    /// Create a fresh private (`0o700` on Unix, exclusive) directory under `std::env::temp_dir()`.
+    pub(crate) fn create_private(prefix: &str) -> Result<Self> {
+        Self::create_private_in(&std::env::temp_dir(), prefix)
+    }
+
+    /// Create a fresh private (`0o700` on Unix, exclusive) directory directly inside `parent`.
+    pub(crate) fn create_private_in(parent: &Path, prefix: &str) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let template = parent.join(format!("{prefix}.XXXXXX"));
+            let mut buf = CString::new(template.as_os_str().as_bytes())
+                .context("temp directory template contains NUL byte")?
+                .into_bytes_with_nul();
+            let ptr = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast::<libc::c_char>()) };
+            if ptr.is_null() {
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!("creating private temp directory in {}", parent.display())
+                });
+            }
+            buf.pop();
+            Ok(Self::new(PathBuf::from(OsString::from_vec(buf))))
+        }
+        #[cfg(not(unix))]
+        {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            for _ in 0..64 {
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let dir = parent.join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+                match fs::create_dir(&dir) {
+                    Ok(()) => return Ok(Self::new(dir)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("creating private temp directory in {}", parent.display())
+                        });
+                    }
+                }
+            }
+            bail!("exhausted retries creating temp directory in {}", parent.display());
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -152,6 +199,93 @@ pub(crate) fn publish_directory(staged: &Path, output: &Path) -> Result<()> {
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Exclusive private temporary file (`0o600` on Unix) that is unlinked on drop unless persisted.
+pub(crate) struct TempFileGuard {
+    file: Option<fs::File>,
+    path: PathBuf,
+    persisted: bool,
+}
+
+impl TempFileGuard {
+    pub(crate) fn create_in(parent: &Path, prefix: &str) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            use std::os::unix::io::FromRawFd;
+            let template = parent.join(format!("{prefix}.XXXXXX"));
+            let mut buf = CString::new(template.as_os_str().as_bytes())
+                .context("temp file template contains NUL byte")?
+                .into_bytes_with_nul();
+            let fd = unsafe { libc::mkstemp(buf.as_mut_ptr().cast::<libc::c_char>()) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("creating temp file in {}", parent.display()));
+            }
+            let file = unsafe { fs::File::from_raw_fd(fd) };
+            buf.pop();
+            Ok(Self {
+                file: Some(file),
+                path: PathBuf::from(OsString::from_vec(buf)),
+                persisted: false,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            for _ in 0..64 {
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let path = parent.join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+                match fs::File::create_new(&path) {
+                    Ok(file) => {
+                        return Ok(Self {
+                            file: Some(file),
+                            path,
+                            persisted: false,
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("creating temp file in {}", parent.display()));
+                    }
+                }
+            }
+            bail!("exhausted retries creating temp file in {}", parent.display());
+        }
+    }
+
+    pub(crate) fn file(&self) -> &fs::File {
+        self.file.as_ref().expect("temp file still open")
+    }
+
+    pub(crate) fn file_mut(&mut self) -> &mut fs::File {
+        self.file.as_mut().expect("temp file still open")
+    }
+
+    pub(crate) fn persist(mut self, dest: impl AsRef<Path>) -> Result<()> {
+        let dest = dest.as_ref();
+        drop(self.file.take());
+        fs::rename(&self.path, dest).with_context(|| {
+            format!("renaming {} -> {}", self.path.display(), dest.display())
+        })?;
+        self.persisted = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.persisted {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -2269,5 +2403,41 @@ pub(crate) mod tests {
             volume_supports_native_xattrs(root.path()),
             "macOS temp dir on APFS should report native xattr support"
         );
+    }
+
+    #[test]
+    fn private_temp_dir_and_file_guards_clean_up_and_persist() {
+        use std::io::Write;
+        let dir = TempDirGuard::create_private("port-guard-test").unwrap();
+        let dir_path = dir.path().to_owned();
+        assert!(dir_path.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let dropped_file_path = {
+            let mut tf = TempFileGuard::create_in(&dir_path, ".discard").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(tf.file().metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            tf.file_mut().write_all(b"temp").unwrap();
+            tf.path.clone()
+        };
+        assert!(!dropped_file_path.exists());
+
+        let dest = dir_path.join("final.txt");
+        fs::write(&dest, b"old").unwrap();
+        let mut tf = TempFileGuard::create_in(&dir_path, ".replace").unwrap();
+        let staged_path = tf.path.clone();
+        tf.file_mut().write_all(b"new").unwrap();
+        tf.persist(&dest).unwrap();
+        assert!(!staged_path.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+
+        drop(dir);
+        assert!(!dir_path.exists());
     }
 }

@@ -1,9 +1,9 @@
 use super::{device::checked, IosBundleOptions, IosTarget};
+use crate::bundle_codesign::{hex_encode, sha1_bytes};
 use crate::bundle_common::{codesign_with_identity, TempDirGuard};
 use anyhow::{ensure, Context, Result};
 use plist::{Dictionary, Value};
 use serde::Serialize;
-use sha1::{Digest, Sha1};
 use std::{fs, path::Path, process::Command, time::SystemTime};
 
 const APP: &str = "application-identifier";
@@ -90,7 +90,7 @@ pub(super) fn team_id(p: &Dictionary) -> Option<&str> {
     p.get("TeamIdentifier")?.as_array()?.first()?.as_string()
 }
 fn fingerprint(cert: &[u8]) -> String {
-    format!("{:X}", Sha1::digest(cert))
+    hex_encode(&sha1_bytes(cert)).to_ascii_uppercase()
 }
 fn has_cert(p: &Dictionary, sha: &str) -> bool {
     p.get("DeveloperCertificates")
@@ -326,6 +326,16 @@ pub(super) fn sign(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fingerprint_matches_sha1_vectors() {
+        assert_eq!(fingerprint(b""), "DA39A3EE5E6B4B0D3255BFEF95601890AFD80709");
+        assert_eq!(fingerprint(b"abc"), "A9993E364706816ABA3E25717850C26C9CD0D89D");
+        assert_eq!(
+            fingerprint(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983E441C3BD26EBAAE4AA1F95129E5E54670F1"
+        );
+    }
+
     #[test]
     fn identities_and_provisioning() {
         let sha = fingerprint(b"cert");

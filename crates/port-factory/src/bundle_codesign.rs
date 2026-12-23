@@ -278,6 +278,74 @@ mod sha256_impl {
 
 pub use sha256_impl::{sha256_bytes, sha256_file};
 
+/// Compute the SHA-1 digest of `data` (used only for Apple signing certificate fingerprints).
+pub(crate) fn sha1_bytes(data: &[u8]) -> [u8; 20] {
+    let mut h = [
+        0x6745_2301_u32,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    let compress = |h: &mut [u32; 5], block: &[u8]| {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[4 * i],
+                block[4 * i + 1],
+                block[4 * i + 2],
+                block[4 * i + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999_u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    };
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    for block in chunks {
+        compress(&mut h, block);
+    }
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total = if rem.len() < 56 { 64 } else { 128 };
+    let bit_len = (data.len() as u64) << 3;
+    tail[total - 8..total].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, &tail[..64]);
+    if total == 128 {
+        compress(&mut h, &tail[64..128]);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -516,6 +584,84 @@ fn xml_unescape(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    let chunks = data.chunks_exact(3);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+    }
+    match rem {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push_str("==");
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Strictly decode RFC 4648 URL-safe base64 without padding (`-` and `_`, no whitespace or `=`).
+pub(crate) fn base64_url_decode_no_pad(raw: &str) -> Result<Vec<u8>> {
+    let bytes = raw.as_bytes();
+    if bytes.len() % 4 == 1 {
+        bail!("invalid base64url length");
+    }
+    let val = |b: u8| -> Result<u8> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'-' => Ok(62),
+            b'_' => Ok(63),
+            other => bail!("invalid base64url byte 0x{other:02x}"),
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let chunks = bytes.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let (a, b, c2, d) = (val(c[0])?, val(c[1])?, val(c[2])?, val(c[3])?);
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c2 >> 2));
+        out.push((c2 << 6) | d);
+    }
+    match rem {
+        [] => {}
+        [x, y] => {
+            let (a, b) = (val(*x)?, val(*y)?);
+            if b & 0x0f != 0 {
+                bail!("invalid trailing base64url bits");
+            }
+            out.push((a << 2) | (b >> 4));
+        }
+        [x, y, z] => {
+            let (a, b, c2) = (val(*x)?, val(*y)?, val(*z)?);
+            if c2 & 0x03 != 0 {
+                bail!("invalid trailing base64url bits");
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c2 >> 2));
+        }
+        _ => unreachable!(),
+    }
+    Ok(out)
 }
 
 fn base64_decode(raw: &str) -> Result<Vec<u8>> {

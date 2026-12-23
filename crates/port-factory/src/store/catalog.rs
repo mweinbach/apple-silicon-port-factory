@@ -1,7 +1,7 @@
 //! SteamKit in DepotDownloader owns QR challenge creation and polling.
 //! Decode only its dedicated profile's documented LoginTokens map (field 4).
 use super::*;
-use base64::prelude::*;
+use crate::bundle_codesign::{base64_encode, base64_url_decode_no_pad};
 use std::io::Read;
 
 fn varint(data: &mut &[u8]) -> Option<usize> {
@@ -70,9 +70,7 @@ pub fn credentials(profile: &Path, user: &str) -> Option<(String, String)> {
     None
 }
 pub fn subject(token: &str) -> Option<String> {
-    let body = BASE64_URL_SAFE_NO_PAD
-        .decode(token.split('.').nth(1)?)
-        .ok()?;
+    let body = base64_url_decode_no_pad(token.split('.').nth(1)?).ok()?;
     let val: Value = serde_json::from_slice(&body).ok()?;
     Some(val["sub"].as_str()?.parse::<u64>().ok()?.to_string())
 }
@@ -106,7 +104,7 @@ impl SteamCatalogProvider<'_> {
             subject(token).as_deref() == Some(self.steam_id),
             "SteamID does not match this session"
         );
-        let encoded = BASE64_STANDARD.encode(generate_request(token, self.steam_id.parse()?));
+        let encoded = base64_encode(&generate_request(token, self.steam_id.parse()?));
         let data = output(
             curl().args([
                 "--data-urlencode",
@@ -232,6 +230,26 @@ mod tests {
                 .contains(&format!("steamid={steam_id}&include_appinfo=1")));
         }
     }
+    #[test]
+    fn base64_and_jwt_subject() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"\xfb\xff\xfe"), "+//+");
+        assert_eq!(base64_url_decode_no_pad("").unwrap(), b"");
+        assert_eq!(base64_url_decode_no_pad("Zg").unwrap(), b"f");
+        assert_eq!(base64_url_decode_no_pad("Zm8").unwrap(), b"fo");
+        assert_eq!(base64_url_decode_no_pad("-__-").unwrap(), b"\xfb\xff\xfe");
+        assert!(base64_url_decode_no_pad("Zg==").is_err());
+        assert!(base64_url_decode_no_pad("Z").is_err());
+        assert!(base64_url_decode_no_pad("Zh").is_err());
+        assert!(base64_url_decode_no_pad("Zm 8").is_err());
+        assert!(base64_url_decode_no_pad("+//+").is_err());
+        // {"sub":"7"} -> eyJzdWIiOiI3In0 (unpadded, exercises 3-char remainder)
+        assert_eq!(subject("hdr.eyJzdWIiOiI3In0.sig").as_deref(), Some("7"));
+    }
+
     #[test]
     fn owned_response() {
         assert!(parse_games(&json!({"response":{}})).is_err());

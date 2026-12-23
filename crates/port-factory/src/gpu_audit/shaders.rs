@@ -1834,7 +1834,7 @@ mod tests {
 
     #[test]
     fn flags_sfi0_wave64_sm68_and_bad_checksum() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::bundle_common::TempDirGuard::create_private("port-gpu-shaders").unwrap();
         // bit 0 = Doubles, bit 12 = ROVs
         let p = dir.path().join("test.dxil");
         std::fs::write(&p, make_dxbc(5, 6, 8, (1 << 0) | (1 << 12), 64, true)).unwrap();

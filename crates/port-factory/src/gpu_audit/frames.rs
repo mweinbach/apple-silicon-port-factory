@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn detects_flickering_and_isolated_black_tile_and_ab_diff() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::bundle_common::TempDirGuard::create_private("port-gpu-frames").unwrap();
         let (w, h) = (48u32, 48u32);
         let mut f0 = vec![180u8; (w * h * 3) as usize];
         // Slight per-channel variation so the frame isn't flagged as solid/stuck.

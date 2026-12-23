@@ -1,20 +1,117 @@
 //! Updates are explicit. A trusted caller supplies the expected digest independently.
 use crate::{
     bundle_codesign::{hex_encode, sha256_file},
+    bundle_common::TempDirGuard,
     runtime_sdk::{self, Manifest},
 };
 use anyhow::{ensure, Context, Result};
-use semver::Version;
 use serde_json::{json, Value};
 use std::{
+    cmp::Ordering,
     fs,
     path::{Component, Path},
     process::Command,
 };
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<String>,
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+
+fn is_numeric_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl SemVer {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        let (rest, build) = match raw.split_once('+') {
+            Some((a, b)) => (a, Some(b)),
+            None => (raw, None),
+        };
+        if let Some(b) = build {
+            ensure!(
+                !b.is_empty()
+                    && b.split('.')
+                        .all(|id| !id.is_empty() && id.bytes().all(is_ident_byte)),
+                "invalid semver build metadata: {raw}"
+            );
+        }
+        let (core, pre_raw) = match rest.split_once('-') {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest, None),
+        };
+        let mut nums = core.split('.');
+        let mut next_u64 = || -> Result<u64> {
+            let p = nums.next().with_context(|| format!("invalid semver: {raw}"))?;
+            ensure!(
+                is_numeric_ident(p) && !(p.len() > 1 && p.starts_with('0')),
+                "invalid semver component: {raw}"
+            );
+            p.parse::<u64>()
+                .with_context(|| format!("semver component overflow: {raw}"))
+        };
+        let (major, minor, patch) = (next_u64()?, next_u64()?, next_u64()?);
+        ensure!(nums.next().is_none(), "invalid semver: {raw}");
+        let mut pre = Vec::new();
+        if let Some(p) = pre_raw {
+            ensure!(!p.is_empty(), "invalid semver pre-release: {raw}");
+            for id in p.split('.') {
+                ensure!(
+                    !id.is_empty() && id.bytes().all(is_ident_byte),
+                    "invalid semver pre-release: {raw}"
+                );
+                if is_numeric_ident(id) {
+                    ensure!(
+                        !(id.len() > 1 && id.starts_with('0')),
+                        "invalid semver numeric pre-release: {raw}"
+                    );
+                }
+                pre.push(id.to_owned());
+            }
+        }
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+
+    pub(crate) fn cmp_precedence(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(&other.pre) {
+                        let ord = match (is_numeric_ident(a), is_numeric_ident(b)) {
+                            (true, true) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+                            (true, false) => Ordering::Less,
+                            (false, true) => Ordering::Greater,
+                            (false, false) => a.cmp(b),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
+}
+
 fn newer(latest: &str, current: &str) -> Result<bool> {
-    Ok(Version::parse(latest)?
-        .cmp_precedence(&Version::parse(current)?)
+    Ok(SemVer::parse(latest)?
+        .cmp_precedence(&SemVer::parse(current)?)
         .is_gt())
 }
 
@@ -35,7 +132,7 @@ fn report(
             let v = runtime["sdk_version"]
                 .as_str()
                 .context("missing sdk_version")?;
-            Version::parse(v)?;
+            SemVer::parse(v)?;
             match sdk {
                 Some((current, _)) => newer(v, current)?,
                 None => true,
@@ -60,7 +157,7 @@ pub fn check(
     url: Option<&str>,
     file: Option<&str>,
 ) -> Result<Value> {
-    Version::parse(app)?;
+    SemVer::parse(app)?;
     let manifest = root
         .filter(|path| runtime_sdk::is_sdk(path))
         .map(Manifest::read)
@@ -141,7 +238,7 @@ pub fn install(archive: &Path, expected: &str, dest: Option<&Path>) -> Result<Va
         "expected 64 hex SHA-256 digits"
     );
     // Hash and extract the same private snapshot even if the download changes.
-    let temp = tempfile::tempdir()?;
+    let temp = TempDirGuard::create_private("port-update")?;
     let snapshot = temp.path().join("archive");
     crate::bundle_common::clone_or_copy(archive, &snapshot)?;
     ensure!(
@@ -158,7 +255,7 @@ pub fn install(archive: &Path, expected: &str, dest: Option<&Path>) -> Result<Va
             .join("Library/Application Support/PortFactory/Runtime"),
     };
     fs::create_dir_all(&base)?;
-    let stage = tempfile::tempdir_in(&base)?;
+    let stage = TempDirGuard::create_private_in(&base, ".port-update-stage")?;
     extract(&snapshot, stage.path())?;
     let runtime = stage.path().join("Runtime");
     let m = runtime_sdk::verify(&runtime)?;
@@ -205,11 +302,29 @@ mod tests {
             report("1.0.0", None, None, "not_configured").unwrap()["status"],
             "not_configured"
         );
+        let chain = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in chain.windows(2) {
+            assert!(newer(pair[1], pair[0]).unwrap(), "{} > {}", pair[1], pair[0]);
+            assert!(!newer(pair[0], pair[1]).unwrap(), "{} < {}", pair[0], pair[1]);
+        }
+        assert!(!newer("1.0.0+build.2", "1.0.0+build.1").unwrap());
+        for bad in ["", "1.0", "01.0.0", "1.02.0", "1.0.0-", "1.0.0+", "1.0.0-01", "1.0.0-a..b"] {
+            assert!(SemVer::parse(bad).is_err(), "expected invalid semver: {bad}");
+        }
     }
 
     #[test]
     fn reject_parent_before_writing() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
+        let tmp = TempDirGuard::create_private("port-update-test")?;
         let archive = tmp.path().join("test.tar.gz");
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
             fs::File::create(&archive)?,
