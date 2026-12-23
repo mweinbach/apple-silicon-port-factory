@@ -616,19 +616,22 @@ test "VS and PS signature projection, link_pixel_writes, StageEmitConfig, and Op
 }
 
 test "excluded stages and features fail honestly with Unsupported" {
-    let excluded: [dxbc_core.ProgramKind; 7] = [
-        .Hull, .Domain, .Geometry, .Mesh, .Amplification, .Library, .Node
+    let excluded: [dxbc_core.ProgramKind; 6] = [
+        .Hull, .Domain, .Mesh, .Amplification, .Library, .Node
     ]
     for kind in excluded {
         assert (try check_program_kind(kind)) is .Err(.Unsupported(_))
     }
+    assert check_program_kind(.Geometry)? == .Geometry
+    assert stage_visibility(.Geometry)? == 4u32
+    assert default_entry_name(.Geometry) == "port_geometry"
 
     let opts = shader_types.CompileOptions.default()
     // SM 6.7 rejected.
     let sm67 = make_cs(7u8, [1u32, 1u32, 1u32])
     assert (try plan_shader(sm67, .None, opts)) is .Err(.Unsupported(_))
 
-    // ray_query flag rejected.
+    // Bare raytracing tier 1.1 flag without TLAS or RayQuery op stays rejected.
     let rq = make_cs(6u8, [1u32, 1u32, 1u32])
     rq.shader_flags = SHADER_FLAG_RAYTRACING_TIER_1_1
     assert (try plan_shader(rq, .None, opts)) is .Err(.Unsupported(m)) && m.contains("ray_query")
@@ -710,10 +713,56 @@ test "excluded stages and features fail honestly with Unsupported" {
     a64.shader_flags = SHADER_FLAG_ATOMIC_INT64_TYPED
     assert (try plan_shader(a64, .None, opts)) is .Err(.Unsupported(m)) && m.contains("64-bit")
 
-    // Acceleration structure resource rejected.
+    // Acceleration structure SRV is accepted with a covering root signature on SM 6.6
+    // and rejected without a root signature or on SM < 6.5.
     let tlas = make_cs(6u8, [1u32, 1u32, 1u32])
     tlas.resources.push(make_resource(.Srv, 0u32, 0u32, 0u32, .Some(0u32), .AccelerationStructure, "scene"))
-    assert (try plan_shader(tlas, .None, opts)) is .Err(.Unsupported(m)) && m.contains("ray_query")
+    let tlas_rs = covering_root_signature(tlas, 0u32)?
+    let tlas_plan = plan_shader(tlas, .Some(tlas_rs), opts)?
+    assert tlas_plan.access.len() == 1u64
+    let tlas_acc = tlas_plan.access[0]
+    assert tlas_acc.kind == .AccelerationStructure
+    // Descriptor check accepts 256-byte-aligned TLAS VA and null (0); rejects unaligned VA.
+    assert (try tlas_acc.check_descriptor(dxbc_core.DescriptorTableEntry.null())).is_ok()
+    assert (try tlas_acc.check_descriptor(dxbc_core.DescriptorTableEntry {
+        gpu_va: 0x1000u64, texture_view_id: 0u64, metadata: 0u64
+    })).is_ok()
+    assert (try tlas_acc.check_descriptor(dxbc_core.DescriptorTableEntry {
+        gpu_va: 0x1004u64, texture_view_id: 0u64, metadata: 0u64
+    })) is .Err(.Unsupported(_))
+
+    let tlas_64 = make_cs(4u8, [1u32, 1u32, 1u32])
+    tlas_64.resources.push(make_resource(.Srv, 0u32, 0u32, 0u32, .Some(0u32), .AccelerationStructure, "scene"))
+    assert (try check_excluded_features(tlas_64)) is .Err(.Invalid(_))
+
+    // DXR ray-stage and SM 6.9 SER/DXR 1.2 opcodes stay rejected.
+    let bad_ray_ops: [u32; 7] = [145u32, 157u32, 158u32, 159u32, 213u32, 258u32, 262u32]
+    for rop in bad_ray_ops {
+        let rsh = make_cs(6u8, [1u32, 1u32, 1u32])
+        let rf = push_val(mut rsh, .Other, .Function("dx.op.ray"))
+        rsh.blocks[0] = dxil_parse.Block {
+            code: [dxil_parse.Inst { loc: loc0(0), result: .None, op: .Dx { opcode: rop, callee: rf }, args: [] }]
+            exit: .Return
+        }
+        assert (try check_excluded_features(rsh)) is .Err(.Unsupported(m)) && m.contains("ray_query")
+    }
+
+    // Geometry adjacency and over-limit vertex counts stay rejected; missing GeometryState is Invalid.
+    let gs_adj = dxil_parse.Shader.new()
+    gs_adj.entry = "gs"
+    gs_adj.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Geometry, 6u8, 6u8)), size: .None, declared: false }
+    gs_adj.geometry = .Some(dxil_parse.GeometryState { input: 7u32, max_vertices: 1u32, topology: 1u32, instances: 1u32 })
+    gs_adj.graphics = .Some(dxil_parse.GraphicsInterface { vertex: false, early_depth: false, inputs: [], outputs: [] })
+    gs_adj.blocks.push(dxil_parse.Block.empty())
+    assert (try plan_shader(gs_adj, .None, opts)) is .Err(.Unsupported(m)) && m.contains("adjacency")
+
+    let gs_big = gs_adj.clone()
+    gs_big.geometry = .Some(dxil_parse.GeometryState { input: 1u32, max_vertices: 257u32, topology: 1u32, instances: 1u32 })
+    assert (try plan_shader(gs_big, .None, opts)) is .Err(.Unsupported(m)) && m.contains("256")
+
+    let gs_missing = gs_adj.clone()
+    gs_missing.geometry = .None
+    assert (try detect_shader_stage(gs_missing)) is .Err(.Invalid(_))
 
     // CompileOptions native_ordered_routing rejected.
     let ro_opts = opts.clone()

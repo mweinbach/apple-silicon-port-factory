@@ -4,10 +4,10 @@ namespace dxil_opt
 // `../crates/dxil-metal/tests/fixtures/` (85) and `../crates/dxil-metal/src/` (307).
 //
 // Runs `dxil_parse -> dxil_bind -> dxil_opt.optimize_default` and `optimize_none`
-// on every fixture accepted by `dxil_bind` (327 Ok: 44 in `tests/fixtures`,
+// on every fixture accepted by `dxil_bind` (338 Ok: 55 in `tests/fixtures`,
 // 283 in `src/`), verifying:
 // - 0 traps across all 392 fixtures.
-// - 0 `Invalid` errors across all 327 bound fixtures.
+// - 0 `Invalid` errors across all 338 bound fixtures.
 // - Every `Ok` output passes `dxil_parse.verify_ordinary` cleanly (and
 //   `dxil_parse.verify_check` whenever `undef_phi_edges` is empty),
 //   `res.plan.hints == res.hints`, `res.stats.rounds <= MAX_OPT_ROUNDS`,
@@ -81,7 +81,11 @@ priv fn sweep_dir(root: str) -> OptSweepReport needs { std.sys.Fs } fails { std.
         let data = std.sys.Fs.read(path)?
         if (try dxbc_core.Container.parse(data)) is .Ok(c) {
             if c.program() is .Some(prof) {
-                if prof.kind != .Compute && prof.kind != .Vertex && prof.kind != .Pixel {
+                if prof.kind != .Compute
+                    && prof.kind != .Vertex
+                    && prof.kind != .Pixel
+                    && prof.kind != .Geometry
+                {
                     rep.non_csvsps += 1u64
                     continue
                 }
@@ -179,14 +183,14 @@ test "optimizes all 392 tracked dxil fixtures with zero traps and exact counts" 
     provide { std.sys.SystemFs } {
         let t = sweep_dir("../crates/dxil-metal/tests/fixtures")?
         assert t.total == 85u64
-        assert t.non_csvsps == 30u64
-        assert t.parse_err == 0u64
-        assert t.bind_ok == 44u64
-        assert t.bind_err == 11u64
-        assert t.opt_ok == 44u64
+        assert t.non_csvsps == 14u64
+        assert t.parse_err == 1u64
+        assert t.bind_ok == 55u64
+        assert t.bind_err == 15u64
+        assert t.opt_ok == 55u64
         assert t.opt_unsup == 0u64
         assert t.opt_inv == 0u64
-        assert t.none_ok == 44u64
+        assert t.none_ok == 55u64
         assert t.none_unsup == 0u64
         assert t.none_inv == 0u64
         assert t.unsup_undef_phi == 0u64
@@ -213,22 +217,22 @@ test "optimizes all 392 tracked dxil fixtures with zero traps and exact counts" 
         assert s.refined_shaders == 5u64
         assert s.guarded_unobs_shaders == 5u64
 
-        // Combined totals across all 392 tracked `.dxil` fixtures (327 `dxil_bind` Ok).
+        // Combined totals across all 392 tracked `.dxil` fixtures (338 `dxil_bind` Ok).
         assert t.total + s.total == 392u64
-        assert t.bind_ok + s.bind_ok == 327u64
-        assert t.opt_ok + s.opt_ok == 313u64
+        assert t.bind_ok + s.bind_ok == 338u64
+        assert t.opt_ok + s.opt_ok == 324u64
         assert t.opt_unsup + s.opt_unsup == 14u64
         assert t.opt_inv + s.opt_inv == 0u64
 
         let combined = OptStats.zero()
         combined.add(t.stats)
         combined.add(s.stats)
-        assert combined.rounds == 422u64
+        assert combined.rounds == 433u64
         assert combined.simplify == 180u64
         assert combined.prune_control_flow == 0u64
         assert combined.common_expressions == 22u64
         assert combined.dead_values == 1u64
-        assert combined.narrow_reads == 305u64
+        assert combined.narrow_reads == 311u64
         assert combined.terminal_texture_writes == 3u64
         assert combined.eliminated_values == 203u64
         assert combined.eliminated_blocks == 0u64

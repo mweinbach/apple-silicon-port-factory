@@ -550,8 +550,13 @@ pub fn emit_gs_runtime(cfg: GsConfig) -> str fails { StageError } {
     bytes_to_str(move out)?
 }
 
-/// Emit the Metal 4 `[[mesh]]` entry signature header for a geometry shader (without `{`).
-pub fn emit_gs_signature(cfg: GsConfig) -> str fails { StageError } {
+/// Emit the Metal 4 `[[mesh]]` entry signature header for a geometry shader
+/// (without trailing `{`), inserting any caller-supplied `extra_params` (such
+/// as direct resource/sampler heap buffers) before `group`.
+pub fn emit_gs_signature_with_params(
+    cfg: GsConfig,
+    extra_params: [str],
+) -> str fails { StageError } {
     cfg.validate()?
     let params: Vec<str> = []
     params.push("PFGsMesh out_mesh")
@@ -562,19 +567,24 @@ pub fn emit_gs_signature(cfg: GsConfig) -> str fails { StageError } {
     if cfg.uses_view_id {
         params.push("constant uint& pf_view_id [[buffer($UNIFORMS_BUFFER_SLOT)]]")
     }
+    for ep in extra_params {
+        validate_msl_expr(ep, "geometry extra parameter")?
+        params.push(ep.clone())
+    }
     params.push("uint3 group [[threadgroup_position_in_grid]]")
     "[[mesh, host_name(\"${cfg.entry_name}\"), max_total_threads_per_threadgroup(1)]]\nvoid pf_gs_main(${join_comma(params)})"
 }
 
-/// Emit a complete, standalone MSL 4.0 mesh-emulated geometry shader.
-pub fn emit_gs_shader(cfg: GsConfig, body_msl: str) -> str fails { StageError } {
+/// Emit the Metal 4 `[[mesh]]` entry signature header for a geometry shader (without `{`).
+pub fn emit_gs_signature(cfg: GsConfig) -> str fails { StageError } {
+    emit_gs_signature_with_params(cfg, [])?
+}
+
+/// Emit the indented body prologue for `pf_gs_main` (instance-count guard,
+/// `primitive_id`, `pf_stream`, `cur_v`, and optional `cur_p`).
+pub fn emit_gs_prologue(cfg: GsConfig) -> str fails { StageError } {
     cfg.validate()?
     let out = std.bytes.Bytes.new()
-    out.push_str(MSL_HEADER)
-    out.push_str(POS_F32X4_MSL)
-    out.push_str(emit_gs_runtime(cfg)?)
-    out.push_str(emit_gs_signature(cfg)?)
-    out.push_str(" {\n")
     out.push_str("  uint gs_instance_id = group.x;\n")
     out.push_str("  if (gs_instance_id >= ${cfg.instance_count}u) {\n")
     out.push_str("    out_mesh.set_primitive_count(0u);\n")
@@ -587,6 +597,19 @@ pub fn emit_gs_shader(cfg: GsConfig, body_msl: str) -> str fails { StageError } 
     if cfg.has_primitive_outputs() {
         out.push_str("  PFGsPrimOut cur_p = {};\n")
     }
+    bytes_to_str(move out)?
+}
+
+/// Emit a complete, standalone MSL 4.0 mesh-emulated geometry shader.
+pub fn emit_gs_shader(cfg: GsConfig, body_msl: str) -> str fails { StageError } {
+    cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(MSL_HEADER)
+    out.push_str(POS_F32X4_MSL)
+    out.push_str(emit_gs_runtime(cfg)?)
+    out.push_str(emit_gs_signature(cfg)?)
+    out.push_str(" {\n")
+    out.push_str(emit_gs_prologue(cfg)?)
     push_indented(mut out, body_msl, 1u64)
     out.push_str("  out_mesh.set_primitive_count(pf_stream.primitives);\n")
     out.push_str("}\n")

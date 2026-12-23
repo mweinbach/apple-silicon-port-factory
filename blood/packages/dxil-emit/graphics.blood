@@ -581,3 +581,177 @@ priv fn emit_graphics_intrinsic(
         _ => fail .Unsupported("graphics intrinsic opcode $op")
     }
 }
+
+priv fn build_gs_config(
+    g: dxil_parse.GraphicsInterface,
+    gs: dxil_parse.GeometryState,
+    entry_name: str,
+    include_root_buffer: bool,
+    uses_view_id: bool,
+) -> dxil_stages.GsConfig fails { EmitError } {
+    let cfg = try {
+        dxil_stages.GsConfig.from_geometry_state(gs)?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    cfg.entry_name = entry_name.clone()
+    cfg.include_root_buffer = include_root_buffer
+    cfg.uses_view_id = uses_view_id
+    for f in g.inputs {
+        if f.semantic == .PrimitiveId {
+            continue
+        }
+        if f.row != 0u32 {
+            fail .Unsupported("geometry input ${f.name} with non-zero row ${f.row}")
+        }
+        cfg.inputs.push(dxil_stages.GsInputAttr {
+            id: f.id
+            name: f.name.clone()
+            index: f.index
+            field: dxil_stages.signature_field_member(f)
+            component: f.component
+            width: f.width
+        })
+    }
+    for f in g.outputs {
+        if f.row != 0u32 {
+            fail .Unsupported("geometry output ${f.name} with non-zero row ${f.row}")
+        }
+        let sem: dxil_stages.GsOutputSemantic = match f.semantic {
+            .Position => .Position
+            .Varying => .Varying
+            .Layer => .Layer
+            .Viewport => .Viewport
+            .PrimitiveId => .PrimitiveId
+            _ => fail .Unsupported("geometry output semantic ${f.name}${f.index}")
+        }
+        cfg.outputs.push(dxil_stages.GsOutputAttr {
+            id: f.id
+            name: f.name.clone()
+            index: f.index
+            field: dxil_stages.signature_field_member(f)
+            semantic: sem
+            component: f.component
+            width: f.width
+            register: f.register
+            interpolation: f.interpolation
+        })
+    }
+    try {
+        cfg.validate()?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    cfg
+}
+
+priv fn emit_geometry_stage(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    entry_name: str,
+) -> shader_types.StageInfo fails { EmitError } {
+    let .Some(g) = shader.graphics else {
+        fail .Invalid("geometry shader missing GraphicsInterface")
+    }
+    let .Some(gs) = shader.geometry else {
+        fail .Invalid("geometry shader missing GeometryState")
+    }
+    let include_root = plan.needs_root_buffer() || !shader.resources.is_empty()
+    let uses_view_id = dxil_bind.shader_uses_opcode(shader, dxil_stages.OP_VIEW_ID)
+    let gs_cfg = build_gs_config(g, gs, entry_name, include_root, uses_view_id)?
+    let info = try {
+        gs_cfg.stage_info()?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    st.flags.need_pos_f32x4 = true
+    st.gs_config = .Some(gs_cfg.clone())
+
+    let lut_scope = "g_$entry_name"
+    emit_constant_declarations(mut out, shader, plan, lut_scope)?
+    let runtime = try {
+        dxil_stages.emit_gs_runtime(gs_cfg)?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    out.push_str(runtime)
+    let sig = try {
+        dxil_stages.emit_gs_signature_with_params(gs_cfg, heap_parameters(plan))?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    let prologue = try {
+        dxil_stages.emit_gs_prologue(gs_cfg)?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    let body_buf = std.bytes.Bytes.with_capacity(2048u64)
+    body_buf.push_str(prologue)
+    let _ = emit_common_body(
+        mut body_buf,
+        shader,
+        plan,
+        hints,
+        cfg,
+        mut st,
+        "out_mesh.set_primitive_count(pf_stream.primitives); return;",
+        lut_scope,
+    )?
+    out.push_str("$sig {\n")
+    out.push_bytes(body_buf.view_of())
+    out.push_str("}\n")
+    info
+}
+
+priv fn emit_geometry_intrinsic(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    op: u32,
+    st: EmitState,
+) fails { EmitError } {
+    let .Some(gs_cfg) = st.gs_config else {
+        fail .Invalid("geometry intrinsic outside geometry stage")
+    }
+    if op == dxil_stages.OP_LOAD_INPUT {
+        let a = inst.args
+        if a.len() < 4u64 {
+            fail .Invalid("gs loadInput expects 4 operands")
+        }
+        let id = shader_uint(shader, a[0])?
+        if shader_value(shader, a[1])?.data is .Result {
+            fail .Unsupported("dynamic row in gs loadInput")
+        }
+        let row = shader_uint(shader, a[1])?
+        if row != 0u32 {
+            fail .Unsupported("non-zero row $row in gs loadInput")
+        }
+        let col = shader_uint(shader, a[2])?
+        let vidx = value_str(shader, a[3])?
+        let access = try {
+            dxil_stages.lower_gs_load_input(gs_cfg, id, col, vidx)?
+        } catch {
+            e => fail emit_err_from_stage(e)
+        }
+        let is_int = for attr in gs_cfg.inputs {
+            if attr.id == id {
+                break attr.component == .Int
+            }
+        } else {
+            false
+        }
+        let rhs = if is_int { "as_type<uint>($access)" } else { access }
+        emit_assign(mut out, inst, rhs)?
+        return
+    }
+    let stmt = try {
+        dxil_stages.lower_gs_ir_inst(gs_cfg, shader, inst)?
+    } catch {
+        e => fail emit_err_from_stage(e)
+    }
+    out.push_str("  $stmt\n")
+}

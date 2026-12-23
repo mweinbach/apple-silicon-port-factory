@@ -852,7 +852,7 @@ pub fn shader_uses_opcode(shader: dxil_parse.Shader, opcode: u32) -> bool {
 
 /// Return `true` iff `shader` is a graphics shader executing implicit-derivative ops.
 pub fn shader_uses_derivatives(shader: dxil_parse.Shader) -> bool {
-    if shader.graphics.is_none() {
+    if shader.graphics.is_none() || shader.geometry.is_some() {
         return false
     }
     for b in shader.blocks {
@@ -925,4 +925,231 @@ pub fn graphics_stage_info(
         }
     }
     .Fragment { num_render_targets, rt_index_int, discards }
+}
+
+// --- Geometry shader validation & reflection (acyclic, without importing `dxil_stages`) ---
+
+priv const DXIL_MAX_GS_INSTANCES: u32 = 32u32
+priv const DXIL_MAX_GS_TOTAL_VERTICES: u32 = 1024u32
+priv const DXIL_MAX_GS_OUTPUT_COMPONENTS: u32 = 1024u32
+priv const METAL_MAX_GS_VERTICES: u32 = 256u32
+
+priv fn check_geometry_state(gs: dxil_parse.GeometryState) fails { BindError } {
+    if gs.input == 6u32 {
+        fail .Unsupported("geometry adjacency input primitive LineAdj is not yet mapped")
+    }
+    if gs.input == 7u32 {
+        fail .Unsupported("geometry adjacency input primitive TriangleAdj is not yet mapped")
+    }
+    if gs.input != 1u32 && gs.input != 2u32 && gs.input != 3u32 {
+        fail .Unsupported("unsupported DXIL geometry input primitive ${gs.input}")
+    }
+    if gs.topology != 1u32 && gs.topology != 3u32 && gs.topology != 5u32 {
+        fail .Unsupported("unsupported DXIL geometry output topology ${gs.topology}")
+    }
+    if gs.instances == 0u32 || gs.instances > DXIL_MAX_GS_INSTANCES {
+        fail .Invalid("geometry instance_count ${gs.instances} outside 1..=$DXIL_MAX_GS_INSTANCES")
+    }
+    if gs.max_vertices == 0u32 || gs.max_vertices > DXIL_MAX_GS_TOTAL_VERTICES {
+        fail .Invalid("geometry max_vertex_count ${gs.max_vertices} outside 1..=$DXIL_MAX_GS_TOTAL_VERTICES")
+    }
+    if gs.max_vertices.to_u64() * gs.instances.to_u64() > DXIL_MAX_GS_TOTAL_VERTICES.to_u64() {
+        fail .Invalid(
+            "geometry instance_count (${gs.instances}) * max_vertex_count (${gs.max_vertices}) exceeds $DXIL_MAX_GS_TOTAL_VERTICES",
+        )
+    }
+    if gs.max_vertices > METAL_MAX_GS_VERTICES {
+        fail .Unsupported(
+            "geometry max_vertex_count ${gs.max_vertices} exceeds Metal 4 mesh limit of $METAL_MAX_GS_VERTICES",
+        )
+    }
+}
+
+priv fn validate_geometry_interface(
+    g: dxil_parse.GraphicsInterface,
+    gs: dxil_parse.GeometryState,
+) fails { BindError } {
+    check_geometry_state(gs)?
+    if g.vertex {
+        fail .Invalid("geometry shader carries a vertex graphics interface")
+    }
+    if g.early_depth {
+        fail .Invalid("geometry shader cannot enable early depth tests")
+    }
+    let in_names: Set<str> = Set.new()
+    let in_ids: Set<u32> = Set.new()
+    let in_occ: [u32; 32] = [0u32; 32]
+    for f in g.inputs {
+        let upper = std.text.ascii_upper_str(f.name)
+        if f.row != 0u32 {
+            fail .Unsupported("geometry input $upper with non-zero row ${f.row}")
+        }
+        if f.width < 1u32 || f.width > 4u32 {
+            fail .Invalid("$upper${f.index} signature width ${f.width} outside 1..=4")
+        }
+        if !in_names.insert("$upper${f.index}") {
+            fail .Invalid("duplicate geometry input semantic $upper${f.index}")
+        }
+        match f.semantic {
+            .PrimitiveId => {
+                if f.component != .Uint || f.width != 1u32 || f.index != 0u32 {
+                    fail .Invalid("geometry SV_PrimitiveID input must be scalar uint with semantic index 0")
+                }
+                if f.register != std.u32.MAX || f.mask != 1u32 {
+                    fail .Invalid("allocated special geometry input $upper")
+                }
+                continue
+            }
+            .Position => {
+                if f.component != .Float || f.width != 4u32 || f.index != 0u32 {
+                    fail .Invalid("geometry SV_Position input must be float4 with semantic index 0")
+                }
+            }
+            .Varying => {}
+            _ => fail .Unsupported("geometry input semantic $upper${f.index}")
+        }
+        if !in_ids.insert(f.id) {
+            fail .Invalid("duplicate geometry input id ${f.id}")
+        }
+        if f.register >= 32u32 || f.mask == 0u32 || f.mask > 15u32 {
+            fail .Invalid("geometry input $upper register or mask out of range")
+        }
+        let reg = f.register.to_u64()
+        if (in_occ[reg] & f.mask) != 0u32 {
+            fail .Invalid("overlapping geometry input semantic $upper${f.index}")
+        }
+        in_occ[reg] |= f.mask
+    }
+
+    let out_names: Set<str> = Set.new()
+    let out_ids: Set<u32> = Set.new()
+    let out_occ: [u32; 32] = [0u32; 32]
+    let has_pos = false
+    let comp_sum: u64 = 0u64
+    for f in g.outputs {
+        let upper = std.text.ascii_upper_str(f.name)
+        if f.row != 0u32 {
+            fail .Unsupported("geometry output $upper with non-zero row ${f.row}")
+        }
+        if f.width < 1u32 || f.width > 4u32 {
+            fail .Invalid("$upper${f.index} signature width ${f.width} outside 1..=4")
+        }
+        if !out_ids.insert(f.id) {
+            fail .Invalid("duplicate geometry output id ${f.id}")
+        }
+        if !out_names.insert("$upper${f.index}") {
+            fail .Invalid("duplicate geometry output semantic $upper${f.index}")
+        }
+        comp_sum += f.width.to_u64()
+        match f.semantic {
+            .Position => {
+                if f.component != .Float || f.width != 4u32 || f.index != 0u32 {
+                    fail .Invalid("geometry SV_Position must be float4 with semantic index 0")
+                }
+                if has_pos {
+                    fail .Invalid("duplicate geometry SV_Position output")
+                }
+                has_pos = true
+            }
+            .Layer | .Viewport | .PrimitiveId => {
+                if f.component != .Uint || f.width != 1u32 || f.index != 0u32 {
+                    fail .Invalid("geometry $upper must be scalar uint with semantic index 0")
+                }
+            }
+            .Varying => {
+                let _ = varying_user_name(f.name, f.index)?
+            }
+            _ => fail .Unsupported("geometry output semantic $upper${f.index}")
+        }
+        if f.register >= 32u32 || f.mask == 0u32 || f.mask > 15u32 {
+            fail .Invalid("geometry output $upper register or mask out of range")
+        }
+        let reg = f.register.to_u64()
+        if (out_occ[reg] & f.mask) != 0u32 {
+            fail .Invalid("overlapping geometry output semantic $upper${f.index}")
+        }
+        out_occ[reg] |= f.mask
+    }
+    if comp_sum * gs.max_vertices.to_u64() > DXIL_MAX_GS_OUTPUT_COMPONENTS.to_u64() {
+        fail .Invalid(
+            "geometry output exceeds D3D12 limit of $DXIL_MAX_GS_OUTPUT_COMPONENTS scalar components per invocation",
+        )
+    }
+    if !has_pos {
+        fail .Unsupported("raster geometry shader requires an SV_Position output")
+    }
+}
+
+priv fn geometry_payload_approx_bytes(
+    g: dxil_parse.GraphicsInterface,
+    gs: dxil_parse.GeometryState,
+) -> u32 {
+    let per_v: u64 = 0u64
+    let max_align: u64 = 4u64
+    for f in g.inputs {
+        if f.semantic == .PrimitiveId {
+            continue
+        }
+        let align: u64 = match f.width {
+            1 => 4u64
+            2 => 8u64
+            _ => 16u64
+        }
+        if align > max_align {
+            max_align = align
+        }
+        let rem = per_v % align
+        if rem != 0u64 {
+            per_v += align - rem
+        }
+        per_v += align
+    }
+    let v_tail = per_v % max_align
+    if v_tail != 0u64 {
+        per_v += max_align - v_tail
+    }
+    let total = per_v * gs.input.to_u64() + 4u64
+    let rem = total % max_align
+    (if rem == 0u64 { total } else { total + (max_align - rem) }).to_u32()
+}
+
+priv fn geometry_stage_info(
+    g: dxil_parse.GraphicsInterface,
+    gs: dxil_parse.GeometryState,
+    opts: shader_types.CompileOptions,
+) -> shader_types.StageInfo fails { BindError } {
+    if opts.geometry_tessellation_emulation
+        || opts.input_topology.is_some()
+        || opts.stage_in_mode != .MetalVertexFetch
+        || opts.dual_source_blending == .ForceEnabled
+        || opts.depth_feedback == .ForceEnabled
+        || opts.sample_mask.is_some()
+    {
+        fail .Unsupported("unsupported graphics compile options")
+    }
+    let outputs: Vec<shader_types.VertexAttribute> = []
+    let rt_id: i32 = -1i32
+    let vp_id: i32 = -1i32
+    for i in 0u64..g.outputs.len() {
+        let f = g.outputs[i]
+        if f.semantic == .Layer {
+            rt_id = i.to_i32()
+        } else if f.semantic == .Viewport {
+            vp_id = i.to_i32()
+        }
+        outputs.push(shader_types.VertexAttribute {
+            name: "${f.name}${f.index}"
+            attribute_index: f.register.to_u8()
+        })
+    }
+    .Geometry {
+        outputs
+        is_passthrough: false
+        rt_array_index_record_id: rt_id
+        viewport_array_index_record_id: vp_id
+        input_primitive: gs.input
+        max_input_primitives_per_mesh_threadgroup: 1u32
+        max_payload_size_in_bytes: geometry_payload_approx_bytes(g, gs)
+        instance_count: gs.instances
+    }
 }

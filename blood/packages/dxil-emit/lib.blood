@@ -1,16 +1,16 @@
 namespace dxil_emit
 
 // Top-level facade, typed errors, shared emitter state, formatting helpers, and
-// descriptor-table indexing for the minimal SM 6.0-6.6 CS/VS/PS DXIL-to-MSL 4
-// emitter.
+// descriptor-table indexing for the SM 6.0-6.6 CS/VS/PS/GS DXIL-to-MSL 4
+// emitter (including inline `RayQuery` SM 6.5-6.6 via `dxil_ray`).
 //
 // Consumes `dxil_parse.Shader`, `dxil_bind.BindingPlan`, `dxil_bind.OptHints`,
 // and `dxil_bind.StageEmitConfig` without depending on any optimizer package.
-// Out-of-scope stages (HS/DS/GS/MS/AS/Library/Node/raytracing), SM 6.7+,
-// raytracing/ray query, unsupported wave/quad ops (WaveMatch, WaveMultiPrefix*,
-// IsHelperLane, QuadVote), 64-bit UAV/shared atomics, raster order views,
-// tiled/sparse residency, packed filter, and heap LOD fail honestly with
-// `EmitError.Unsupported`.
+// Out-of-scope stages (HS/DS/MS/AS/Library/Node/raytracing), adjacency or
+// multi-stream geometry, SM 6.7+, DXR raytracing library ops, unsupported
+// wave/quad ops (WaveMatch, WaveMultiPrefix*, IsHelperLane, QuadVote), 64-bit
+// UAV/shared atomics, raster order views, tiled/sparse residency, packed
+// filter, and heap LOD fail honestly with `EmitError.Unsupported`.
 //
 // Pure `caps: []`, zero FFI, zero `.Process`, 100% game-agnostic.
 
@@ -90,6 +90,20 @@ priv fn emit_err_from_wave(e: dxil_wave.WaveError) -> EmitError {
     }
 }
 
+priv fn emit_err_from_stage(e: dxil_stages.StageError) -> EmitError {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+priv fn emit_err_from_ray(e: dxil_ray.RayError) -> EmitError {
+    match e {
+        .Invalid(s) | .InvalidStage(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
 /// Control-flow reconstruction strategy selected for a shader body.
 @derive(Copy, Eq, Show)
 pub enum ControlFlow {
@@ -149,6 +163,10 @@ priv struct EmitState {
     pub scalar_offsets: Map<u64, u32>
     /// Active pixel output plan (set for fragment stage).
     pub pixel_plan: Option<dxil_bind.PixelOutputPlan>
+    /// Active geometry shader lowering config (set for geometry stage).
+    pub gs_config: Option<dxil_stages.GsConfig>
+    /// SSA result IDs produced by `dx.op.allocateRayQuery` (declared at function scope).
+    pub ray_queries: Set<u64>
     /// Effective `OptHints` passed to `emit_shader`.
     pub native_half: bool
 }
@@ -162,6 +180,8 @@ priv fn EmitState.new(native_half: bool) -> EmitState {
         scalar_allocas: Map.new()
         scalar_offsets: Map.new()
         pixel_plan: .None
+        gs_config: .None
+        ray_queries: Set.new()
         native_half
     }
 }
@@ -366,9 +386,6 @@ priv fn validate_stage_and_features(
     plan: dxil_bind.BindingPlan,
     cfg: dxil_bind.StageEmitConfig,
 ) -> shader_types.ShaderStage fails { EmitError } {
-    if shader.geometry.is_some() {
-        fail .Unsupported("excluded stage: geometry shader")
-    }
     if shader.wave.profile is .Some(prof) {
         let _ = try { dxil_bind.check_program_kind(prof.kind)? } catch { e => fail EmitError.from_bind(e) }
         if prof.major != 6u8 || prof.minor > 6u8 {
@@ -526,7 +543,27 @@ priv fn emit_common_body(
             if is_value_omitted(plan, hints, inst) {
                 continue
             }
-            if inst.result is .Some(id) {
+            if inst.op is .Dx { opcode: 178u32, callee: _ } {
+                let .Some(id) = inst.result else {
+                    fail EmitError.Invalid("allocateRayQuery missing result").at(inst.loc.to_string())
+                }
+                if inst.args.is_empty() {
+                    fail EmitError.Invalid("allocateRayQuery expects 1 operand").at(inst.loc.to_string())
+                }
+                let const_flags = try {
+                    shader_uint(shader, inst.args[0])?
+                } catch {
+                    e => fail e.at(inst.loc.to_string())
+                }
+                let decl = try {
+                    dxil_ray.lower_allocate_ray_query(id, const_flags)?
+                } catch {
+                    e => fail emit_err_from_ray(e).at(inst.loc.to_string())
+                }
+                st.flags.need_ray_query = true
+                let _ = st.ray_queries.insert(id)
+                push_indented(mut out, decl, 1u64)
+            } else if inst.result is .Some(id) {
                 let ty = shader_ty(shader, id)?
                 let skip_decl = ty == .Handle
                     || ty == .Void
@@ -714,6 +751,12 @@ priv fn emit_dx_op(
         emit_assign(mut out, inst, "local_index")?
         return
     }
+    if plan.stage == .Geometry
+        && (op == 4u32 || op == 5u32 || (op >= 97u32 && op <= 100u32) || op == 108u32 || op == 138u32)
+    {
+        emit_geometry_intrinsic(mut out, shader, inst, op, st)?
+        return
+    }
     if op == 4u32 || op == 5u32 || op == 82u32 || op == 83u32 || op == 84u32
         || op == 85u32 || op == 86u32 || op == 87u32 || op == 88u32 || op == 89u32
         || op == 90u32 || op == 91u32 || op == 108u32 || op == 256u32 || op == 257u32
@@ -773,7 +816,102 @@ priv fn emit_dx_op(
         emit_wave_op(mut out, shader, plan.stage, inst, op, mut st)?
         return
     }
+    if dxil_ray.is_ray_query_opcode(op) {
+        emit_ray_query_op(mut out, shader, plan, inst, op, mut st)?
+        return
+    }
     fail .Unsupported("DXIL opcode $op")
+}
+
+priv fn emit_ray_query_op(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    inst: dxil_parse.Inst,
+    op: u32,
+    mut st: EmitState,
+) fails { EmitError } {
+    st.flags.need_ray_query = true
+    if op == dxil_ray.OP_ALLOCATE_RAY_QUERY {
+        return
+    }
+    let a = inst.args
+    if a.is_empty() {
+        fail .Invalid("RayQuery opcode $op missing query operand")
+    }
+    let qid = a[0]
+    if !st.ray_queries.contains(qid) {
+        fail .Invalid("RayQuery operand %$qid must come directly from allocateRayQuery")
+    }
+    let rq_op = try {
+        dxil_ray.RayQueryOp.from_opcode(op)?
+    } catch {
+        e => fail emit_err_from_ray(e)
+    }
+    let operands: Vec<str> = []
+    if op == dxil_ray.OP_RQ_TRACE_RAY_INLINE {
+        if a.len() != 12u64 {
+            fail .Invalid("rayQuery_TraceRayInline expects 12 operands")
+        }
+        let ridx = lookup_resource_idx(plan, a[1])?
+        let r = plan.access[ridx]
+        if r.class != .Srv || r.kind != .AccelerationStructure {
+            fail .Invalid("TraceRayInline requires an acceleration structure SRV")
+        }
+        let address: str = match r.binding {
+            .Root { offset } => {
+                if (offset % 4u32) != 0u32 {
+                    fail .Invalid("unaligned root acceleration structure offset $offset")
+                }
+                "reinterpret_cast<constant PFAddress*>(root + ${offset / 4u32})->data"
+            }
+            .Table { .. } | .Heap { .. } => "${table_expr(r, "PFBuffer")?}.data"
+            _ => fail .Unsupported(
+                "RayQuery requires a root, descriptor table, or direct heap acceleration structure SRV",
+            )
+        }
+        operands.push("reinterpret_cast<const device PFAccelerationStructure*>($address)")
+        for k in 2u64..12u64 {
+            operands.push(value_str(shader, a[k])?)
+        }
+    } else if op == dxil_ray.OP_RQ_COMMIT_PROCEDURAL_PRIMITIVE_HIT {
+        if a.len() != 2u64 {
+            fail .Invalid("rayQuery_CommitProceduralPrimitiveHit expects 2 operands")
+        }
+        operands.push(value_str(shader, a[1])?)
+    } else if op >= 186u32 && op <= 189u32 {
+        if a.len() != 3u64 {
+            fail .Invalid("rayQuery_StateMatrix expects 3 operands")
+        }
+        let row_s: str = if shader_value(shader, a[1])?.data is .Result {
+            value_str(shader, a[1])?
+        } else {
+            "${shader_uint(shader, a[1])?}u"
+        }
+        operands.push(row_s)
+        operands.push("${shader_uint(shader, a[2])?}u")
+    } else if op == 193u32 || op == 194u32 || op == 196u32 || op == 197u32
+        || op == 205u32 || op == 206u32 || op == 211u32 || op == 212u32
+    {
+        if a.len() != 2u64 {
+            fail .Invalid("rayQuery_StateVector expects 2 operands")
+        }
+        operands.push("${shader_uint(shader, a[1])?}u")
+    } else if a.len() != 1u64 {
+        fail .Invalid("RayQuery opcode $op expects 1 operand")
+    }
+    let lowered = try {
+        dxil_ray.lower_ray_query_op(qid, op, operands)?
+    } catch {
+        e => fail emit_err_from_ray(e)
+    }
+    if rq_op.result_kind() == .Void {
+        out.push_str("  $lowered\n")
+    } else if op == dxil_ray.OP_RQ_PROCEED && inst.result.is_none() {
+        out.push_str("  $lowered;\n")
+    } else {
+        emit_assign(mut out, inst, lowered)?
+    }
 }
 
 priv fn shader_uses_wave(shader: dxil_parse.Shader) -> bool {
@@ -1011,6 +1149,7 @@ pub fn emit_shader(
     prepare_scalar_allocas(shader, plan, hints, mut st)
 
     let stage_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let gs_info_opt: Option<shader_types.StageInfo> = .None
     let numthreads: [u32; 3] = match stage {
         .Compute => {
             emit_compute_stage(mut stage_buf, shader, plan, hints, cfg, mut st, entry_name)?
@@ -1018,6 +1157,10 @@ pub fn emit_shader(
         }
         .Vertex | .Fragment => {
             emit_graphics_stage(mut stage_buf, shader, plan, hints, cfg, mut st, entry_name)?
+            [0u32, 0u32, 0u32]
+        }
+        .Geometry => {
+            gs_info_opt = .Some(emit_geometry_stage(mut stage_buf, shader, plan, hints, cfg, mut st, entry_name)?)
             [0u32, 0u32, 0u32]
         }
         _ => fail .Unsupported("excluded stage: ${stage.as_str()}")
@@ -1044,6 +1187,9 @@ pub fn emit_shader(
 
     let refl = plan.reflection.clone()
     refl.function_name = entry_name.clone()
+    if gs_info_opt is .Some(gi) {
+        refl.info = gi
+    }
     let stage_info = refl.info.clone()
 
     EmittedShader {

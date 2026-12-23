@@ -7,9 +7,9 @@ namespace dxil_bind
 // Verifies:
 // - 0 traps across all 392 fixtures.
 // - 0 `Invalid` errors across all 392 fixtures (both `dxil-parse` and `dxil-bind`).
-// - All 34 non-CS/VS/PS fixtures (GS/HS/DS/MS/Library) are rejected honestly with
-//   `BindError.Unsupported` by `plan_container`.
-// - Every `Unsupported` result on decoded CS/VS/PS fixtures matches an exact,
+// - All 18 unported non-CS/VS/PS/GS fixtures (8 HS, 6 DS, 3 MS, 1 Library) are
+//   rejected honestly with `BindError.Unsupported` by `plan_container`.
+// - Every `Unsupported` result on decoded CS/VS/PS/GS fixtures matches an exact,
 //   genuinely deferred feature or stage contract (locked to deterministic counts).
 
 priv fn collect_dxil_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -43,6 +43,7 @@ priv struct FixtureReport {
     pub unsup_f64_binary: u64
     pub unsup_incomplete_target: u64
     pub unsup_cmp_gather: u64
+    pub unsup_gs_adjacency: u64
     pub unsup_unclassified: u64
     pub rts0_embedded_ok: u64
     pub rts0_embedded_unsup: u64
@@ -72,6 +73,7 @@ priv fn scan_fixtures(root: str) -> FixtureReport needs { std.sys.Fs } fails { s
         unsup_f64_binary: 0u64
         unsup_incomplete_target: 0u64
         unsup_cmp_gather: 0u64
+        unsup_gs_adjacency: 0u64
         unsup_unclassified: 0u64
         rts0_embedded_ok: 0u64
         rts0_embedded_unsup: 0u64
@@ -86,7 +88,11 @@ priv fn scan_fixtures(root: str) -> FixtureReport needs { std.sys.Fs } fails { s
         let data = std.sys.Fs.read(path)?
         if (try dxbc_core.Container.parse(data)) is .Ok(c) {
             if c.program() is .Some(prof) {
-                if prof.kind != .Compute && prof.kind != .Vertex && prof.kind != .Pixel {
+                if prof.kind != .Compute
+                    && prof.kind != .Vertex
+                    && prof.kind != .Pixel
+                    && prof.kind != .Geometry
+                {
                     rep.non_csvsps_stage += 1u64
                     if (try plan_container(data, .None, opts)) is .Err(.Unsupported(_)) {
                         rep.non_csvsps_unsup += 1u64
@@ -137,6 +143,8 @@ priv fn scan_fixtures(root: str) -> FixtureReport needs { std.sys.Fs } fails { s
                             rep.unsup_incomplete_target += 1u64
                         } else if msg.contains("comparison gather") {
                             rep.unsup_cmp_gather += 1u64
+                        } else if msg.contains("geometry adjacency input primitive") {
+                            rep.unsup_gs_adjacency += 1u64
                         } else {
                             rep.unsup_unclassified += 1u64
                         }
@@ -155,22 +163,23 @@ test "plans all 392 tracked dxil fixtures with zero traps and exact counts" {
     provide { std.sys.SystemFs } {
         let t = scan_fixtures("../crates/dxil-metal/tests/fixtures")?
         assert t.total == 85u64
-        assert t.non_csvsps_stage == 30u64
-        assert t.non_csvsps_unsup == 30u64
-        assert t.parse_unsupported == 0u64
+        assert t.non_csvsps_stage == 14u64
+        assert t.non_csvsps_unsup == 14u64
+        assert t.parse_unsupported == 1u64
         assert t.parse_invalid == 0u64
-        assert t.decoded_csvsps == 55u64
-        assert t.plan_ok == 44u64
+        assert t.decoded_csvsps == 70u64
+        assert t.plan_ok == 55u64
         assert t.undef_phi_shaders == 2u64
-        assert t.plan_unsupported == 11u64
+        assert t.plan_unsupported == 15u64
         assert t.plan_invalid == 0u64
         assert t.unsup_no_position_vs == 7u64
         assert t.unsup_raster_order == 1u64
         assert t.unsup_sm_gt_66 == 1u64
         assert t.unsup_f64_binary == 1u64
         assert t.unsup_incomplete_target == 1u64
+        assert t.unsup_gs_adjacency == 4u64
         assert t.unsup_unclassified == 0u64
-        assert t.rts0_embedded_ok == 5u64
+        assert t.rts0_embedded_ok == 8u64
         assert t.rts0_embedded_unsup == 3u64
         assert t.rts0_embedded_inv == 0u64
 
@@ -193,11 +202,11 @@ test "plans all 392 tracked dxil fixtures with zero traps and exact counts" {
         assert s.rts0_embedded_unsup == 0u64
         assert s.rts0_embedded_inv == 0u64
 
-        // Combined totals across all 392 tracked `.dxil` fixtures (352 decoded CS/VS/PS).
+        // Combined totals across all 392 tracked `.dxil` fixtures (367 decoded CS/VS/PS/GS).
         assert t.total + s.total == 392u64
-        assert t.decoded_csvsps + s.decoded_csvsps == 352u64
-        assert t.plan_ok + s.plan_ok == 327u64
-        assert t.plan_unsupported + s.plan_unsupported == 25u64
+        assert t.decoded_csvsps + s.decoded_csvsps == 367u64
+        assert t.plan_ok + s.plan_ok == 338u64
+        assert t.plan_unsupported + s.plan_unsupported == 29u64
         assert t.plan_invalid + s.plan_invalid == 0u64
 
         // Smoke-check `plan_container` and `analyze_dispatch_uses` on `dispatch_axis.cs.dxil`.

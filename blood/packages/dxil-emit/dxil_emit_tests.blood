@@ -832,8 +832,8 @@ test "emits vertex and pixel stages with semantics, interpolation, int_rt_mask, 
 }
 
 test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and residency with Unsupported" {
-    let bad_stages: [dxbc_core.ProgramKind; 7] = [
-        .Hull, .Domain, .Geometry, .Mesh, .Amplification, .Library, .Node,
+    let bad_stages: [dxbc_core.ProgramKind; 6] = [
+        .Hull, .Domain, .Mesh, .Amplification, .Library, .Node,
     ]
     for kind in bad_stages {
         let sh = dxil_parse.Shader.new()
@@ -1192,4 +1192,80 @@ test "lowers compute and fragment wave and quad ops via dxil_wave with helper gu
     let plain_em = emit_shader(plain, plain_plan, dxil_bind.OptHints.empty(), default_config())?
     assert !plain_em.msl.contains("pf_lane_idx")
     assert !plain_em.msl.contains("pf_wave_")
+    assert !plain_em.msl.contains("PFRayQuery")
+    assert !plain_em.msl.contains("PFGsMesh")
+}
+
+test "emits geometry signed-int input bitcast and rejects forged RayQuery handle" {
+    let gs = dxil_parse.Shader.new()
+    gs.entry = "gs_i32"
+    gs.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Geometry, 6u8, 6u8)), size: .None, declared: false }
+    gs.geometry = .Some(dxil_parse.GeometryState { input: 1u32, max_vertices: 1u32, topology: 1u32, instances: 1u32 })
+    gs.graphics = .Some(dxil_parse.GraphicsInterface {
+        vertex: false
+        early_depth: false
+        inputs: [
+            dxil_parse.SignatureField {
+                id: 0u32, row: 0u32, name: "VAL", index: 0u32, semantic: .Varying
+                component: .Int, width: 1u32, interpolation: .Undefined, register: 0u32, mask: 1u32
+            }
+        ]
+        outputs: [
+            dxil_parse.SignatureField {
+                id: 0u32, row: 0u32, name: "SV_POSITION", index: 0u32, semantic: .Position
+                component: .Float, width: 4u32, interpolation: .Undefined, register: 0u32, mask: 15u32
+            }
+            dxil_parse.SignatureField {
+                id: 1u32, row: 0u32, name: "OUT", index: 0u32, semantic: .Varying
+                component: .Int, width: 1u32, interpolation: .Undefined, register: 1u32, mask: 1u32
+            }
+        ]
+    })
+    let f_ld = push_val(mut gs, .Other, .Function("dx.op.loadInput.i32"))
+    let f_st = push_val(mut gs, .Other, .Function("dx.op.storeOutput.i32"))
+    let f_stf = push_val(mut gs, .Other, .Function("dx.op.storeOutput.f32"))
+    let f_em = push_val(mut gs, .Other, .Function("dx.op.emitStream"))
+    let u0 = push_val(mut gs, dxil_parse.UINT, .Zero)
+    let u1 = push_val(mut gs, dxil_parse.UINT, .Bits(1u64))
+    let b0 = push_val(mut gs, dxil_parse.BYTE, .Bits(0u64))
+    let b1 = push_val(mut gs, dxil_parse.BYTE, .Bits(1u64))
+    let b2 = push_val(mut gs, dxil_parse.BYTE, .Bits(2u64))
+    let b3 = push_val(mut gs, dxil_parse.BYTE, .Bits(3u64))
+    let f0 = push_val(mut gs, dxil_parse.FLOAT, .Zero)
+    let f1 = push_val(mut gs, dxil_parse.FLOAT, .Bits(0x3f800000u64))
+    let r = push_val(mut gs, dxil_parse.UINT, .Result)
+    gs.blocks = [dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(r), .Dx { opcode: 4u32, callee: f_ld }, [u0, u0, b0, u0]),
+            inst_of(0, 1, .None, .Dx { opcode: 5u32, callee: f_stf }, [u0, u0, b0, f0]),
+            inst_of(0, 2, .None, .Dx { opcode: 5u32, callee: f_stf }, [u0, u0, b1, f0]),
+            inst_of(0, 3, .None, .Dx { opcode: 5u32, callee: f_stf }, [u0, u0, b2, f0]),
+            inst_of(0, 4, .None, .Dx { opcode: 5u32, callee: f_stf }, [u0, u0, b3, f1]),
+            inst_of(0, 5, .None, .Dx { opcode: 5u32, callee: f_st }, [u1, u0, b0, r]),
+            inst_of(0, 6, .None, .Dx { opcode: 97u32, callee: f_em }, [b0]),
+        ]
+        exit: .Return
+    }]
+    let gplan = dxil_bind.plan_shader(gs, .None, shader_types.CompileOptions.default())?
+    let gem = emit_shader(gs, gplan, dxil_bind.OptHints.empty(), default_config())?
+    assert gem.stage == .Geometry
+    assert gem.entry_name == "port_geometry"
+    assert gem.msl.contains("as_type<uint>(payload.vertices[min(uint(0u), 0u)].s0_0)")
+    assert gem.msl.contains("cur_v.s1_0 = as_type<int>(v$r);")
+    assert gem.msl.contains("pf_gs_emit(out_mesh, pf_stream, cur_v);")
+    assert gem.msl.contains("out_mesh.set_primitive_count(pf_stream.primitives); return;")
+    assert gem.stage_info == gplan.reflection.info
+
+    // Calling RayQuery Proceed on a non-allocated handle fails closed as Invalid.
+    let bad_rq = make_cs(6u8, [1u32, 1u32, 1u32])
+    let f_pr = push_val(mut bad_rq, .Other, .Function("dx.op.rayQuery_Proceed.i1"))
+    let fake_q = push_val(mut bad_rq, dxil_parse.UINT, .Bits(0u64))
+    let res_b = push_val(mut bad_rq, dxil_parse.BOOL, .Result)
+    bad_rq.blocks = [dxil_parse.Block {
+        code: [inst_of(0, 0, .Some(res_b), .Dx { opcode: 180u32, callee: f_pr }, [fake_q])]
+        exit: .Return
+    }]
+    let bp = make_manual_plan(.Compute, bad_rq, [], Map.new())
+    assert (try emit_shader(bad_rq, bp, dxil_bind.OptHints.empty(), default_config()))
+        is .Err(.Invalid(m)) && m.contains("allocateRayQuery")
 }

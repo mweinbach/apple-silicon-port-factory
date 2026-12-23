@@ -417,7 +417,19 @@ priv fn check_descriptor_slot(
             }
         }
         .AccelerationStructure => {
-            fail .Unsupported("excluded feature: raytracing / ray_query (acceleration structure)")
+            let valid = a.class == .Srv
+                && !a.write
+                && !a.atomic
+                && !a.sampled
+                && !a.texel_load
+                && !a.comparison
+                && !a.zero_bias
+                && (slot.gpu_va % 256u64) == 0u64
+                && slot.texture_view_id == 0u64
+                && slot.metadata == 0u64
+            if !valid {
+                fail .Unsupported("descriptor encoding for AccelerationStructure")
+            }
         }
         .Sampler => {
             let bias = std.f32.from_bits(low)
@@ -1136,6 +1148,9 @@ priv fn accumulate_usage(
         access[tex].write = true
     } else if op == 72u32 {
         let n = require_resolved_handle(handles, a[0])?
+        access[n].read = true
+    } else if op == 179u32 && a.len() >= 2u64 {
+        let n = require_resolved_handle(handles, a[1])?
         access[n].read = true
     } else if op == 73u32 {
         let tex = require_resolved_handle(handles, a[0])?

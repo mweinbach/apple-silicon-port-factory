@@ -918,3 +918,20 @@ test "live metal4 compilation succeeds for all eleven stage kernels" {
         assert compiled == 11u64
     }
 }
+
+test "emit_gs_signature_with_params and emit_gs_prologue helpers" {
+    let gs_pt = sample_gs_point_cfg()
+    assert emit_gs_signature_with_params(gs_pt, [])? == emit_gs_signature(gs_pt)?
+    let with_heap = emit_gs_signature_with_params(
+        gs_pt,
+        ["constant ulong* pf_resource_heap [[buffer(0)]]"],
+    )?
+    assert with_heap.contains("constant ulong* pf_resource_heap [[buffer(0)]]")
+    assert (try emit_gs_signature_with_params(gs_pt, ["bad\nparam"])) is .Err(.Invalid(_))
+    let pro = emit_gs_prologue(gs_pt)?
+    assert pro.contains("uint gs_instance_id = group.x;")
+    assert pro.contains("PFGsStream pf_stream = {};")
+    assert !pro.contains("PFGsPrimOut cur_p")
+    let gs_tri = sample_gs_tri_strip_cfg()
+    assert emit_gs_prologue(gs_tri)?.contains("PFGsPrimOut cur_p = {};")
+}

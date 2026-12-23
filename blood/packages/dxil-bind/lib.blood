@@ -3,13 +3,15 @@ namespace dxil_bind
 // Top-level facade, typed errors, deferred stage/feature gates, and decoupling
 // side-structs (`StageEmitConfig`, `PhiRefinement`, `OptHints`) for `dxil_bind`.
 //
-// Scope: minimal SM 6.0-6.6 Compute, Vertex, and Pixel (Fragment) stages.
-// Excluded stages (Hull, Domain, Geometry, Mesh, Amplification, Library, Node,
-// raytracing stages) and excluded features (raytracing/ray_query, unsupported
-// wave/quad ops such as WaveMatch/WaveMultiPrefix*/IsHelperLane/QuadVote or
-// vertex/incompatible-WaveSize wave ops, raster_order, 64-bit UAV/shared
-// atomics, indexed/packed_filter metadata) are rejected honestly with
-// `BindError.Unsupported`.
+// Scope: SM 6.0-6.6 Compute, Vertex, Pixel (Fragment), and single-stream
+// non-adjacency Geometry stages, plus inline `RayQuery` (DXR 1.1, SM 6.5-6.6).
+// Excluded stages (Hull, Domain, Mesh, Amplification, Library, Node,
+// raytracing stages), adjacency/multi-stream geometry, and excluded features
+// (DXR raytracing library ops, SM 6.9 SER/DXR 1.2, unsupported wave/quad ops
+// such as WaveMatch/WaveMultiPrefix*/IsHelperLane/QuadVote or
+// vertex/geometry/incompatible-WaveSize wave ops, raster_order, 64-bit
+// UAV/shared atomics, indexed/packed_filter metadata) are rejected honestly
+// with `BindError.Unsupported`.
 //
 // Pure `caps: []`, zero FFI, 100% game-agnostic.
 
@@ -216,6 +218,7 @@ pub fn default_entry_name(stage: shader_types.ShaderStage) -> str {
         .Compute => "port_compute"
         .Vertex => "port_vertex"
         .Fragment => "port_fragment"
+        .Geometry => "port_geometry"
         _ => "port_shader"
     }
 }
@@ -463,15 +466,15 @@ pub fn OptHints.is_unobserved_edge(h: OptHints, phi: u64, predecessor: u64) -> b
 
 // --- Stage, shader-model, option, and feature admission ---
 
-/// Validate that a `dxbc_core.ProgramKind` is in the supported CS/VS/PS subset.
+/// Validate that a `dxbc_core.ProgramKind` is in the supported CS/VS/PS/GS subset.
 pub fn check_program_kind(kind: dxbc_core.ProgramKind) -> shader_types.ShaderStage fails { BindError } {
     match kind {
         .Compute => .Compute
         .Vertex => .Vertex
         .Pixel => .Fragment
+        .Geometry => .Geometry
         .Hull => fail .Unsupported("excluded stage: hull shader")
         .Domain => fail .Unsupported("excluded stage: domain shader")
-        .Geometry => fail .Unsupported("excluded stage: geometry shader")
         .Mesh => fail .Unsupported("excluded stage: mesh shader")
         .Amplification => fail .Unsupported("excluded stage: amplification shader")
         .Library => fail .Unsupported("excluded stage: library shader")
@@ -483,11 +486,11 @@ pub fn check_program_kind(kind: dxbc_core.ProgramKind) -> shader_types.ShaderSta
     }
 }
 
-/// Validate that a `shader_types.ShaderStage` is in the supported CS/VS/PS subset.
+/// Validate that a `shader_types.ShaderStage` is in the supported CS/VS/PS/GS subset.
 pub fn check_supported_stage(stage: shader_types.ShaderStage) fails { BindError } {
     match stage {
-        .Compute | .Vertex | .Fragment => {}
-        .Hull | .Domain | .Geometry | .Mesh | .Amplification => {
+        .Compute | .Vertex | .Fragment | .Geometry => {}
+        .Hull | .Domain | .Mesh | .Amplification => {
             fail .Unsupported("excluded stage: ${stage.as_str()}")
         }
         s if s.is_ray_tracing() => fail .Unsupported("excluded stage: raytracing (${s.as_str()})")
@@ -496,11 +499,12 @@ pub fn check_supported_stage(stage: shader_types.ShaderStage) fails { BindError 
 }
 
 /// Return the `D3D12_SHADER_VISIBILITY` integer for a supported stage
-/// (`0` = ALL for compute, `1` = VERTEX, `5` = PIXEL).
+/// (`0` = ALL for compute, `1` = VERTEX, `4` = GEOMETRY, `5` = PIXEL).
 pub fn stage_visibility(stage: shader_types.ShaderStage) -> u32 fails { BindError } {
     match stage {
         .Compute => 0u32
         .Vertex => 1u32
+        .Geometry => 4u32
         .Fragment => 5u32
         other => fail .Unsupported("excluded stage: ${other.as_str()}")
     }
@@ -508,19 +512,21 @@ pub fn stage_visibility(stage: shader_types.ShaderStage) -> u32 fails { BindErro
 
 /// Determine and validate the stage and SM 6.0-6.6 version of a decoded `Shader`.
 pub fn detect_shader_stage(shader: dxil_parse.Shader) -> shader_types.ShaderStage fails { BindError } {
-    if shader.geometry.is_some() {
-        fail .Unsupported("excluded stage: geometry shader")
-    }
     let stage: shader_types.ShaderStage = if shader.wave.profile is .Some(prof) {
         let st = check_program_kind(prof.kind)?
         if prof.major != 6u8 || prof.minor > 6u8 {
             fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.6)")
         }
         st
+    } else if shader.geometry.is_some() {
+        .Geometry
     } else if shader.graphics is .Some(g) {
         if g.vertex { .Vertex } else { .Fragment }
     } else {
         .Compute
+    }
+    if stage != .Geometry && shader.geometry.is_some() {
+        fail .Invalid("${stage.as_str()} shader carries geometry state")
     }
     match stage {
         .Compute => {
@@ -542,6 +548,17 @@ pub fn detect_shader_stage(shader: dxil_parse.Shader) -> shader_types.ShaderStag
             }
             if g.vertex {
                 fail .Invalid("pixel shader carries a vertex graphics interface")
+            }
+        }
+        .Geometry => {
+            if shader.geometry.is_none() {
+                fail .Invalid("geometry shader missing geometry state")
+            }
+            let .Some(g) = shader.graphics else {
+                fail .Invalid("geometry shader missing graphics interface")
+            }
+            if g.vertex {
+                fail .Invalid("geometry shader carries a vertex graphics interface")
             }
         }
         _ => {}
@@ -596,21 +613,23 @@ priv fn bind_err_from_wave(e: dxil_wave.WaveError) -> BindError {
     }
 }
 
-priv fn wave_stage_for_check(shader: dxil_parse.Shader) -> shader_types.ShaderStage fails { BindError } {
-    if shader.geometry.is_some() {
-        fail .Unsupported("excluded stage: geometry shader")
+priv fn bind_err_from_ray(e: dxil_ray.RayError) -> BindError {
+    match e {
+        .Invalid(s) | .InvalidStage(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
     }
+}
+
+priv fn stage_for_feature_check(shader: dxil_parse.Shader) -> shader_types.ShaderStage fails { BindError } {
     if shader.wave.profile is .Some(prof) {
         check_program_kind(prof.kind)?
+    } else if shader.geometry.is_some() {
+        .Geometry
     } else if shader.graphics is .Some(g) {
         if g.vertex { .Vertex } else { .Fragment }
     } else {
         .Compute
     }
-}
-
-priv fn is_ray_query_opcode(op: u32) -> bool {
-    (op >= 178u32 && op <= 212u32) || op == 214u32 || op == 215u32
 }
 
 priv fn is_raytracing_opcode(op: u32) -> bool {
@@ -652,17 +671,21 @@ priv fn property_basic_word(shader: dxil_parse.Shader, id: u64) -> Option<u32> {
     }
 }
 
-/// Reject deferred DXIL features (`raytracing`/`ray_query`, unsupported wave/quad
-/// ops or contexts, `raster_order`, 64-bit UAV/shared atomics, mesh/node
-/// intrinsics) honestly with `.Unsupported`.
+/// Reject deferred DXIL features (DXR raytracing library ops, SM 6.9 SER/DXR 1.2,
+/// unsupported wave/quad ops or contexts, adjacency/unsupported geometry state,
+/// `raster_order`, 64-bit UAV/shared atomics, mesh/node intrinsics) honestly
+/// with `.Unsupported`.
 pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
-    let flags = shader.shader_flags
-    if (flags & SHADER_FLAG_RAYTRACING_TIER_1_1) != 0u64 {
-        fail .Unsupported("excluded feature: raytracing / ray_query")
+    if shader.geometry is .Some(gs) {
+        check_geometry_state(gs)?
     }
+    let flags = shader.shader_flags
     if (flags & SHADER_FLAG_RASTER_ORDER) != 0u64 {
         fail .Unsupported("excluded feature: raster_order (ROV)")
     }
+    let has_rt11_flag = (flags & SHADER_FLAG_RAYTRACING_TIER_1_1) != 0u64
+    let has_tlas = false
+    let has_ray_query_op = false
     let has_wave_meta = (flags & SHADER_FLAG_WAVE_OPS) != 0u64
         || shader.wave.declared
         || shader.wave.size.is_some()
@@ -675,7 +698,10 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
     }
     for r in shader.resources {
         if r.kind == .AccelerationStructure {
-            fail .Unsupported("excluded feature: raytracing / ray_query (acceleration structure)")
+            if r.class != .Srv {
+                fail .Invalid("acceleration structure declaration must be an SRV")
+            }
+            has_tlas = true
         }
         if r.raster_ordered {
             fail .Unsupported("excluded feature: raster_order (ROV)")
@@ -684,7 +710,7 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
     for id in 0u64..shader.values.len() {
         if property_basic_word(shader, id) is .Some(basic) {
             if (basic & 255u32) == 16u32 {
-                fail .Unsupported("excluded feature: raytracing / ray_query (acceleration structure)")
+                has_tlas = true
             }
             if (basic & RESOURCE_PROP_RASTER_ORDER) != 0u32 {
                 fail .Unsupported("excluded feature: raster_order (ROV)")
@@ -696,8 +722,15 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
             let .Dx { opcode, callee } = inst.op else {
                 continue
             }
-            if is_ray_query_opcode(opcode) || is_raytracing_opcode(opcode) {
-                fail .Unsupported("excluded feature: raytracing / ray_query")
+            if dxil_ray.is_ray_query_opcode(opcode) {
+                has_ray_query_op = true
+            } else if dxil_ray.is_ray_trace_opcode(opcode)
+                || is_raytracing_opcode(opcode)
+                || opcode == dxil_ray.OP_ALLOCATE_RAY_QUERY_2
+                || opcode == dxil_ray.OP_HIT_OBJECT_TRACE_RAY
+                || opcode == dxil_ray.OP_MAYBE_REORDER_THREAD
+            {
+                fail .Unsupported("excluded feature: raytracing / ray_query (opcode $opcode)")
             }
             if dxil_wave.is_wave_opcode(opcode) {
                 has_wave_op = true
@@ -720,9 +753,12 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
                 fail .Unsupported("excluded feature: SM 6.8 extended barrier (opcode $opcode)")
             }
             if callee_name_opt(shader, callee) is .Some(name) {
-                if name.starts_with("dx.op.rayQuery_")
-                    || name.starts_with("dx.op.allocateRayQuery")
-                    || name.starts_with("dx.op.traceRay")
+                if dxil_ray.classify_unsupported_ray_op_name(name) is .Some(reason) {
+                    fail .Unsupported("excluded feature: raytracing / ray_query ($reason)")
+                }
+                if name.starts_with("dx.op.traceRay")
+                    || (name.starts_with("dx.op.rayQuery_") && !dxil_ray.is_ray_query_opcode(opcode))
+                    || (name.starts_with("dx.op.allocateRayQuery") && opcode != dxil_ray.OP_ALLOCATE_RAY_QUERY)
                 {
                     fail .Unsupported("excluded feature: raytracing / ray_query")
                 }
@@ -732,8 +768,26 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
             }
         }
     }
+    if has_rt11_flag || has_tlas || has_ray_query_op {
+        if has_rt11_flag && !has_tlas && !has_ray_query_op {
+            fail .Unsupported("excluded feature: raytracing / ray_query (tier 1.1 without acceleration structure or RayQuery)")
+        }
+        let rq_stage = stage_for_feature_check(shader)?
+        try {
+            dxil_ray.require_ray_query_stage(rq_stage)?
+        } catch {
+            e => fail bind_err_from_ray(e)
+        }
+        if shader.wave.profile is .Some(prof) {
+            try {
+                dxil_ray.validate_shader_model(prof.major, prof.minor, true)?
+            } catch {
+                e => fail bind_err_from_ray(e)
+            }
+        }
+    }
     if has_wave_meta || has_wave_op {
-        let wave_stage = wave_stage_for_check(shader)?
+        let wave_stage = stage_for_feature_check(shader)?
         if wave_stage != .Compute && wave_stage != .Fragment {
             fail .Unsupported("excluded feature: wave operations in ${wave_stage.as_str()} shader")
         }
@@ -822,9 +876,6 @@ pub fn plan_shader_with_profile(
 ) -> BindingPlan fails { BindError } {
     // Reject excluded stages/features before SM-version or verifier errors so
     // callers get accurate root-cause `.Unsupported` diagnostics.
-    if shader.geometry.is_some() {
-        fail .Unsupported("excluded stage: geometry shader")
-    }
     if shader.wave.profile is .Some(prof) {
         let _ = check_program_kind(prof.kind)?
     }
@@ -850,6 +901,14 @@ pub fn plan_shader_with_profile(
     )?
     if stage == .Compute {
         let _ = validate_numthreads(shader.threads)?
+    } else if stage == .Geometry {
+        let .Some(g) = shader.graphics else {
+            fail .Invalid("geometry shader missing graphics interface")
+        }
+        let .Some(gs) = shader.geometry else {
+            fail .Invalid("geometry shader missing geometry state")
+        }
+        validate_geometry_interface(g, gs)?
     } else if shader.graphics is .Some(g) {
         validate_graphics_interface(g)?
     }
@@ -913,6 +972,15 @@ pub fn plan_shader_with_profile(
             let st_info = graphics_stage_info(g, shader, .Some(pp.clone()), opts)?
             final_pixel = .Some(pp)
             st_info
+        }
+        .Geometry => {
+            let .Some(g) = shader.graphics else {
+                fail .Invalid("geometry shader missing graphics interface")
+            }
+            let .Some(gs) = shader.geometry else {
+                fail .Invalid("geometry shader missing geometry state")
+            }
+            geometry_stage_info(g, gs, opts)?
         }
         _ => fail .Unsupported("excluded stage: ${stage.as_str()}")
     }
