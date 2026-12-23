@@ -2,7 +2,7 @@ use super::{device::checked, IosBundleOptions, IosTarget};
 use crate::bundle_codesign::{hex_encode, sha1_bytes};
 use crate::bundle_common::{codesign_with_identity, TempDirGuard};
 use anyhow::{ensure, Context, Result};
-use plist::{Dictionary, Value};
+use crate::plist_xml::{Dictionary, Value};
 use serde::Serialize;
 use std::{fs, path::Path, process::Command, time::SystemTime};
 
@@ -66,7 +66,7 @@ pub fn identities() -> Result<Vec<Identity>> {
                             id.team_ids.push(team.into());
                         }
                         if let Some(date) = p.get("ExpirationDate").and_then(Value::as_date) {
-                            let value = format!("{team} · {}", date.to_xml_format());
+                            let value = format!("{team} · {}", crate::plist_xml::format_iso_date(date));
                             if !id.profile_expirations.contains(&value) {
                                 id.profile_expirations.push(value);
                             }

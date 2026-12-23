@@ -199,11 +199,11 @@ pub fn install(app: &Path, id: &str, launch: bool, bundle: Option<&str>) -> Resu
         "ios-install requires an .app directory"
     );
     tools()?;
-    let info = plist::Value::from_file(app.join("Info.plist"))?;
+    let info = crate::plist_xml::Value::from_file(app.join("Info.plist"))?;
     let min = info
         .as_dictionary()
         .and_then(|d| d.get("MinimumOSVersion"))
-        .and_then(plist::Value::as_string)
+        .and_then(crate::plist_xml::Value::as_string)
         .context("missing MinimumOSVersion")?;
     let dev = select(id, min, app)?;
     let rep = verify_ios_bundle(app)?;

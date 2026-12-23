@@ -20,8 +20,8 @@ pub struct Sources {
     pub pipelines: Vec<PathBuf>,
 }
 
-fn app_info(app: &Path) -> Result<plist::Dictionary> {
-    plist::Value::from_file(app.join("Contents/Info.plist"))?
+fn app_info(app: &Path) -> Result<crate::plist_xml::Dictionary> {
+    crate::plist_xml::Value::from_file(app.join("Contents/Info.plist"))?
         .into_dictionary()
         .context("invalid app plist")
 }
@@ -30,7 +30,7 @@ fn app_field(app: &Path, name: &str) -> Result<String> {
     let info = app_info(app)?;
     let s = info
         .get(name)
-        .and_then(plist::Value::as_string)
+        .and_then(crate::plist_xml::Value::as_string)
         .context("missing bundle identity")?;
     ensure!(
         !s.is_empty() && s != "." && s != ".." && !s.contains('/'),
@@ -350,9 +350,9 @@ mod tests {
         let app = t.path().join("Fixture.app");
         let seed = app.join("Contents/Resources/ShaderCache");
         fs::create_dir_all(&seed)?;
-        let mut info = plist::Dictionary::new();
+        let mut info = crate::plist_xml::Dictionary::new();
         info.insert("CFBundleIdentifier".into(), "org.test.capture".into());
-        plist::Value::Dictionary(info).to_file_xml(app.join("Contents/Info.plist"))?;
+        crate::plist_xml::Value::Dictionary(info).to_file_xml(app.join("Contents/Info.plist"))?;
         let user = container(&app, t.path())?;
         assert!(Sources::discover(&app, t.path()).is_err());
         for (dir, opt) in [(&seed, false), (&user, true)] {

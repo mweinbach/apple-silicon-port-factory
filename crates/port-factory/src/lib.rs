@@ -61,6 +61,7 @@ pub mod vfs;
 pub mod win32_db;
 
 mod launcher_metadata;
+pub mod plist_xml;
 pub mod runtime_sdk;
 pub mod updates;
 pub(crate) mod ustar;

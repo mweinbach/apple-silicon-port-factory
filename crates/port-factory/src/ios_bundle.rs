@@ -438,7 +438,7 @@ pub fn render_xcodegen_spec(
             if let Some(team) = signing::team_id(&p) {
                 signing.push_str(&format!("        DEVELOPMENT_TEAM: \"{team}\"\n"));
             }
-            if let Some(uuid) = p.get("UUID").and_then(plist::Value::as_string) {
+            if let Some(uuid) = p.get("UUID").and_then(crate::plist_xml::Value::as_string) {
                 signing.push_str(&format!("        PROVISIONING_PROFILE: \"{uuid}\"\n"));
             }
         }
@@ -1031,7 +1031,7 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         );
         plist = plist.replacen("<dict>", &pin, 1);
     }
-    let mut info = plist::Value::from_reader_xml(plist.as_bytes())?;
+    let mut info = crate::plist_xml::Value::from_reader_xml(plist.as_bytes())?;
     let dict = info
         .as_dictionary_mut()
         .context("invalid generated plist")?;

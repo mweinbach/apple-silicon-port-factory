@@ -664,7 +664,7 @@ pub(crate) fn base64_url_decode_no_pad(raw: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn base64_decode(raw: &str) -> Result<Vec<u8>> {
+pub(crate) fn base64_decode(raw: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len() * 3 / 4);
     let mut vals = [0u8; 4];
     let mut count = 0usize;

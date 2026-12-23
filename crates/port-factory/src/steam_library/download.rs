@@ -309,9 +309,9 @@ fn bundle_metadata(app: &Path) -> (String, String, String, usize) {
     let mac = app.join("Contents").is_dir();
     let info = if ipa {
         Command::new("/usr/bin/unzip").arg("-p").arg(app).arg("Payload/*.app/Info.plist")
-            .output().ok().and_then(|out| plist::Value::from_reader(std::io::Cursor::new(out.stdout)).ok())
+            .output().ok().and_then(|out| crate::plist_xml::Value::from_bytes(&out.stdout).ok())
     } else {
-        plist::Value::from_file(app.join(if mac { "Contents/Info.plist" } else { "Info.plist" })).ok()
+        crate::plist_xml::Value::from_file(app.join(if mac { "Contents/Info.plist" } else { "Info.plist" })).ok()
     };
     let key = |name: &str| info.as_ref()?.as_dictionary()?.get(name)?.as_string();
     let platform = if mac { "macOS" } else if key("DTPlatformName") == Some("iphonesimulator") {
