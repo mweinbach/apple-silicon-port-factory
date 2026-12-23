@@ -22,6 +22,8 @@ static SDK_LOADER_ABI: &str = if cfg!(target_os = "macos") {
     "aspf-loader-aot6:ios-device"
 };
 
+mod env_log;
+
 win64_abi::win64_mods! {
     mod builtin_image;
     mod hooks;
@@ -2196,8 +2198,7 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
     if args.prewarm_shaders || args.verify_pso_cache {
         // This path returns before the gameplay logger is installed. Preserve
         // stage, key and unsupported-feature diagnostics on stderr for builders.
-        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
-            .try_init();
+        env_log::init(log::LevelFilter::Warn, None, true);
         #[cfg(feature = "cli")]
         let msl_pipeline = shader_prewarm::start_msl_reuse(args.prewarm_shaders)?;
         #[cfg(feature = "cli")]
@@ -2466,24 +2467,13 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
         }
     }
     {
-        use std::io::Write;
         let child_stdio_mode = std::env::var_os("PORT_CHILD_STDIO").is_some_and(|v| v == "1");
         let child_log_stderr = std::env::var_os("PORT_CHILD_LOG_STDERR").is_some_and(|v| v == "1");
-        let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-        builder.format(move |buf, record| {
-            let ts = buf.timestamp_millis();
-            let line = format!("[{ts} {:5} {}] {}\n", record.level(), record.target(), record.args());
-            if let Some(m) = BOOT_LOG_TEE.get() {
-                if let Ok(mut f) = m.lock() {
-                    let _ = f.write_all(line.as_bytes());
-                }
-            }
-            if child_stdio_mode && !child_log_stderr {
-                return Ok(());
-            }
-            buf.write_all(line.as_bytes())
-        });
-        let _ = builder.try_init();
+        env_log::init(
+            log::LevelFilter::Info,
+            Some(&BOOT_LOG_TEE),
+            !child_stdio_mode || child_log_stderr,
+        );
     }
     if let Ok(cur_exe) = std::env::current_exe() {
         w::process::set_runner_exe(cur_exe);

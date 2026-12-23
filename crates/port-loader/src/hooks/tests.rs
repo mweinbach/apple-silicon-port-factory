@@ -271,7 +271,7 @@ fn registry_difftests_against_exe() {
         eprintln!("skipping: {} not found (set AW2_GAME_DIR)", exe.display());
         return;
     }
-    let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Info).try_init();
+    crate::env_log::init_test(log::LevelFilter::Info);
     let (base, pdata) = map_exe_for_difftest(&exe).unwrap();
     let lookup = move |addr: usize| -> Option<(usize, usize)> {
         let rva = u32::try_from(addr.checked_sub(base)?).ok()?;
@@ -545,7 +545,7 @@ unsafe extern "win64" fn fence_inner_handler(
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn fence_frame_catches_through_rust() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    crate::env_log::init_test(log::LevelFilter::Error);
     let outer = build_outer(fence_outer_handler as *const () as usize);
     let inner = build_inner(fence_inner_handler as *const () as usize);
     let shim = place_shim(&build_shim(fence_mid as *const () as usize, false, true));
@@ -661,7 +661,7 @@ fn build_cxx_thrower() -> (usize, usize) {
 #[test]
 fn try_call_catches_cxx_exceptions() {
     use x86_runtime::exe::try_call;
-    let _ = env_logger::builder().is_test(true).try_init();
+    crate::env_log::init_test(log::LevelFilter::Error);
     install_try_thunk();
     let (thrower, args) = build_cxx_thrower();
     let a = [raise_fn() as usize as u64, args as u64];
