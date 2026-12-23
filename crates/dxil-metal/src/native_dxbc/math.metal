@@ -69,6 +69,12 @@ inline uint4 pf_first_hi(uint4 x) {
 
 // Both conversion instructions and software views use the D3D narrowing
 // rules. Round finite values toward zero, preserve infinity and signed zero.
+// Keep under safe math so compat `-ffast-math` cannot perturb NaN/Inf/subnormals.
+#ifdef PF_DXBC_COMPAT
+#pragma METAL fp math_mode(safe)
+#pragma clang fp contract(off)
+#pragma METAL fp contract(off)
+#endif
 inline uint pf_ufloat(float f, uint mantissa) {
     uint inf = 31u << mantissa;
     if (isnan(f)) return inf | (1u << (mantissa - 1u));
@@ -80,6 +86,10 @@ inline uint pf_ufloat(float f, uint mantissa) {
     if (exponent > 142u) return inf - 1u;
     return ((exponent - 112u) << mantissa) | ((bits & 0x7fffffu) >> (23u - mantissa));
 }
+#ifdef PF_DXBC_COMPAT
+#pragma METAL fp math_mode(fast)
+#pragma clang fp contract(fast)
+#endif
 inline uint pf_pack_half(float f) {
 #ifdef PF_DXBC_RTZ_HALF
     return uint(as_type<ushort>(half(f)));

@@ -149,6 +149,11 @@ inline uint pf_const_load(constant uint* p, ulong size, ulong offset) {
 }
 "#;
 
+const SAFE_MATH_PRAGMA: &str =
+    "#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n";
+const FAST_MATH_PRAGMA: &str =
+    "#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n";
+
 fn common_preamble(
     half_widen: super::math::HalfWiden,
     half_narrow: bool,
@@ -157,17 +162,14 @@ fn common_preamble(
 ) -> String {
     let mut s = String::from(HEADER);
     if fast_math {
-        // Keep the strict fallback helpers compiled under safe math and no FP
+        // Keep all strict fallback helpers compiled under safe math and no FP
         // contraction even when the Metal compiler receives `-ffast-math -ffp-contract=fast`.
-        s.push_str("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n");
+        // Callers emit `FAST_MATH_PRAGMA` only after all shared helper preambles
+        // (typed buffers, packed filters, binary64, ray query) have been appended.
+        s.push_str(SAFE_MATH_PRAGMA);
     }
     super::math::append_helpers(&mut s, half_widen, half_narrow, predicated_scalars);
     s.push_str(super::memory::atomic::HELPERS);
-    if fast_math {
-        // Keep the strict fallback helpers above compiled under safe math so
-        // per-instruction `!dx.precise` scopes retain exact semantics.
-        s.push_str("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n");
-    }
     s
 }
 
@@ -182,6 +184,9 @@ pub(super) fn preamble_with_fast_math(fast_math: bool) -> String {
     s.push_str(super::packed_filter::LOD_MSL);
     s.push_str(super::packed_filter::CUBE_MSL);
     s.push_str(super::packed_filter::PACKED_MSL);
+    if fast_math {
+        s.push_str(FAST_MATH_PRAGMA);
+    }
     s
 }
 
@@ -447,6 +452,12 @@ pub(super) fn source_reporting(
         if plan.predicated_pages {
             super::indexed::draw::predicated_pages(&mut s, plan.conditional_page_address);
         }
+    }
+    if plan.fast_math {
+        // Switch to fast math only after every strict fallback helper (math,
+        // typed buffers, packed filters, binary64, ray query, indexed draw) has
+        // been emitted so their IEEE/NaN/Inf/nextafter semantics stay intact.
+        s.push_str(FAST_MATH_PRAGMA);
     }
     if let Some(m) = &ir.mesh {
         m.emit(&mut s, ir, plan, entry)?;

@@ -447,11 +447,24 @@ fn reject_ambiguous_or_denied_roots_and_unrepresentable_state() {
         assert!(!err.is_unsupported(), "{err}");
     }
     let root = RootSignature::new_deferred(root_desc());
+    // Static sample_mask is supported on fragment shaders (emits `[[sample_mask]]`)
+    // and rejected on vertex shaders.
+    let masked_ps = CompileOptions {
+        sample_mask: Some(3),
+        ..Default::default()
+    };
+    let ps_t = native_dxil::translate(&CompileRequest::new(PS, Some(&root), &masked_ps))
+        .expect("static sample_mask should translate on PS");
+    assert!(
+        ps_t.msl.contains("[[sample_mask]]") && ps_t.msl.contains("3u"),
+        "expected static sample_mask emission in PS MSL"
+    );
+    assert!(
+        native_dxil::translate(&CompileRequest::new(VS, Some(&root), &masked_ps))
+            .unwrap_err()
+            .is_unsupported()
+    );
     for opts in [
-        CompileOptions {
-            sample_mask: Some(3),
-            ..Default::default()
-        },
         CompileOptions {
             geometry_tessellation_emulation: true,
             ..Default::default()
@@ -464,11 +477,16 @@ fn reject_ambiguous_or_denied_roots_and_unrepresentable_state() {
             stage_in_mode: StageInMode::SeparateFunction,
             ..Default::default()
         },
+        CompileOptions {
+            compatibility_flags: compat::FORCE_TEXTURE_ARRAY,
+            ..Default::default()
+        },
     ] {
         assert!(
             native_dxil::translate(&CompileRequest::new(PS, Some(&root), &opts))
                 .unwrap_err()
-                .is_unsupported()
+                .is_unsupported(),
+            "expected unsupported for {opts:?}"
         );
     }
     assert!(!native_dxil::translate(

@@ -793,3 +793,24 @@ fn compat_scalar_local_select_promotes_const_written_small_alloca() {
     l_big.plan_scalar_locals(&ir_big, &mut Vec::new());
     assert!(l_big.scalar_locals.is_empty());
 }
+
+#[test]
+fn fast_math_pragma_follows_strict_shared_helpers() {
+    let pre = emit::preamble_with_fast_math(true);
+    let pragma = pre
+        .find("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n")
+        .expect("compat preamble must emit file-scope fast-math pragma");
+    for helper in ["inline uint pf_ftou(", "width_sw(", "pf_filter_lod("] {
+        let pos = pre
+            .find(helper)
+            .unwrap_or_else(|| panic!("missing helper {helper} in preamble"));
+        assert!(
+            pragma > pos,
+            "file-scope fast-math pragma at {pragma} must follow strict helper {helper} at {pos}"
+        );
+    }
+    let safe = pre
+        .find("#pragma METAL fp math_mode(safe)")
+        .expect("compat preamble must guard helpers with math_mode(safe)");
+    assert!(safe < pragma);
+}

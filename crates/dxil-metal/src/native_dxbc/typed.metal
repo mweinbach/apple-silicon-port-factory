@@ -1,3 +1,8 @@
+#ifdef PF_DXBC_COMPAT
+#pragma METAL fp math_mode(safe)
+#pragma clang fp contract(off)
+#pragma METAL fp contract(off)
+#endif
 enum PFKind { PF_UINT, PF_INT, PF_FLOAT, PF_UNORM, PF_SNORM, PF_SRGB };
 enum PFOrder { PF_RGBA, PF_BGRA, PF_BGRX, PF_ALPHA };
 struct PFLayout { uint bytes, bits; PFKind kind; PFOrder order; };
@@ -103,3 +108,7 @@ static __attribute__((noinline)) void pf_sw_write(device uchar *data, ulong meta
     }
     if (packed_view) pf_put(p, 4, word);
 }
+#ifdef PF_DXBC_COMPAT
+#pragma METAL fp math_mode(fast)
+#pragma clang fp contract(fast)
+#endif
