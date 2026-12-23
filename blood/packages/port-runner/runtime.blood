@@ -534,6 +534,7 @@ priv struct SharedMeta {
     init_cursor: u64
     thunk_map: Map<u64, u64>
     leaf_k32_thunks: Vec<(u64, u32)>
+    leaf_crt_thunks: Vec<(u64, u32)>
     d3d12_thunks: Vec<u64>
     trap_map: Map<u64, TrapInfo>
     unresolved_labels: Vec<str>
@@ -582,8 +583,10 @@ priv struct SharedMeta {
 priv struct RunnerJitSlot {
     eng: x86_exec.ExecEngine
     leaf_k32: Map<u64, u32>
+    leaf_crt: Map<u64, u32>
     d3d12_thunks: Set<u64>
     leaf_synced: u64
+    leaf_crt_synced: u64
     d3d12_synced: u64
 }
 
@@ -903,6 +906,11 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
                         let kid32 = kid.to_u32()
                         if is_fast_leaf_k32_id(kid32) {
                             meta.leaf_k32_thunks.push((pair.0, kid32))
+                        }
+                    } else if band_slot(pair.1, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
+                        let cid32 = cid.to_u32()
+                        if is_fast_leaf_crt_id(cid32) {
+                            meta.leaf_crt_thunks.push((pair.0, cid32))
                         }
                     } else if win32_d3d12_com.is_d3d12_va(pair.1) {
                         meta.d3d12_thunks.push(pair.0)
@@ -3220,8 +3228,10 @@ priv fn put_jit_engine(h: RunnerHandle, move eng: x86_exec.ExecEngine) needs { p
     put_jit_slot(h, RunnerJitSlot {
         eng: move eng
         leaf_k32: Map.new()
+        leaf_crt: Map.new()
         d3d12_thunks: Set.new()
         leaf_synced: 0u64
+        leaf_crt_synced: 0u64
         d3d12_synced: 0u64
     })
 }
@@ -3431,6 +3441,294 @@ priv fn is_fast_leaf_k32_id(id: u32) -> bool {
         || id == win32_kernel32.EXP_SWITCH_TO_THREAD
 }
 
+priv fn is_fast_leaf_crt_id(id: u32) -> bool {
+    id == win32_crt.EXP_STRNCPY_S
+        || id == win32_crt.EXP_TOLOWER
+        || id == win32_crt.EXP_TOUPPER
+        || id == win32_crt.EXP_WCSCPY_S
+        || id == win32_crt.EXP_WCSNCPY_S
+        || id == win32_crt.EXP_STRCPY_S
+        || id == win32_crt.EXP_CEIL
+        || id == win32_crt.EXP_CEILF
+        || id == win32_crt.EXP_FLOOR
+        || id == win32_crt.EXP_FLOORF
+        || id == win32_crt.EXP_FREE
+        || id == win32_crt.EXP_OP_DELETE
+        || id == win32_crt.EXP_OP_DELETE_SIZED
+        || id == win32_crt.EXP_OP_DELETE_ARR
+        || id == win32_crt.EXP_OP_DELETE_ARR_SIZED
+        || id == win32_crt.EXP_MALLOC
+        || id == win32_crt.EXP_OP_NEW
+        || id == win32_crt.EXP_OP_NEW_ARR
+        || id == win32_crt.EXP_CALLOC
+        || id == win32_crt.EXP_REALLOC
+        || id == win32_crt.EXP_STRCMP
+        || id == win32_crt.EXP_STRNCMP
+        || id == win32_crt.EXP_STRICMP
+        || id == win32_crt.EXP_STRNICMP
+        || id == win32_crt.EXP_STRNCPY
+        || id == win32_crt.EXP_STRCPY
+        || id == win32_crt.EXP_STRLEN
+        || id == win32_crt.EXP_STRNLEN
+        || id == win32_crt.EXP_STRCHR
+        || id == win32_crt.EXP_STRRCHR
+        || id == win32_crt.EXP_WCSLEN
+        || id == win32_crt.EXP_WCSCMP
+        || id == win32_crt.EXP_WCSCPY
+        || id == win32_crt.EXP_WCSNCMP
+        || id == win32_crt.EXP_WCSICMP
+        || id == win32_crt.EXP_MEMCPY
+        || id == win32_crt.EXP_MEMMOVE
+        || id == win32_crt.EXP_MEMSET
+        || id == win32_crt.EXP_MEMCMP
+        || id == win32_crt.EXP_MEMCHR
+        || id == win32_crt.EXP_LOCK_LOCALES
+        || id == win32_crt.EXP_UNLOCK_LOCALES
+}
+
+/// Execute the hottest lock-free, callback-free `ucrtbase`/`msvcrt` exports
+/// directly inside `run_guest_call_jit` without dropping `ExecEngine`, copying
+/// `x87`/`avx512`, or locking `h.meta` / `SLOT_CRT`. Returns `false` on any
+/// error path (OOM, `EINVAL`, `ERANGE`) so the full dispatcher sets `errno`.
+priv fn try_fast_leaf_crt(
+    id: u32,
+    mut cpu: x86_cpu.Cpu,
+) -> bool needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let rcx = cpu.gpr[x86_cpu.GPR_RCX]
+    let rdx = cpu.gpr[x86_cpu.GPR_RDX]
+    let r8 = cpu.gpr[x86_cpu.GPR_R8]
+    let r9 = cpu.gpr[x86_cpu.GPR_R9]
+    if id == win32_crt.EXP_STRNCPY_S {
+        if r9 == 0u64 && rcx == 0u64 && rdx == 0u64 {
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if rcx == 0u64 || rdx == 0u64 { return false }
+        if r9 == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u8(rcx, 0u8)
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if r8 == 0u64 { return false }
+        let truncate = r9 == win32_crt.CRT_TRUNCATE
+        let limit = if truncate { rdx } else { std.num.min(r9, rdx) }
+        let slen = win32_crt.crt_strnlen(r8, limit)
+        if slen < rdx {
+            let _ = win32_crt.crt_memmove(rcx, r8, slen)
+            port_guest_mem.GuestMemSys.wr_u8(rcx + slen, 0u8)
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if truncate {
+            let copy_n = rdx - 1u64
+            let _ = win32_crt.crt_memmove(rcx, r8, copy_n)
+            port_guest_mem.GuestMemSys.wr_u8(rcx + copy_n, 0u8)
+            cpu.write_gpr(.RAX, win32_crt.STRUNCATE.cast_unsigned().to_u64())
+            return true
+        }
+        return false
+    }
+    if id == win32_crt.EXP_TOLOWER {
+        cpu.write_gpr(.RAX, win32_crt.crt_tolower(rcx.to_u32().cast_signed()).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_TOUPPER {
+        cpu.write_gpr(.RAX, win32_crt.crt_toupper(rcx.to_u32().cast_signed()).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_WCSCPY_S {
+        if rcx == 0u64 || rdx == 0u64 || r8 == 0u64 { return false }
+        let slen = win32_crt.crt_wcsnlen(r8, rdx)
+        if slen >= rdx { return false }
+        let _ = win32_crt.crt_memmove(rcx, r8, slen * 2u64)
+        port_guest_mem.GuestMemSys.wr_u16(rcx + slen * 2u64, 0u16)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_WCSNCPY_S {
+        if r9 == 0u64 && rcx == 0u64 && rdx == 0u64 {
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if rcx == 0u64 || rdx == 0u64 { return false }
+        if r9 == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u16(rcx, 0u16)
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if r8 == 0u64 { return false }
+        let truncate = r9 == win32_crt.CRT_TRUNCATE
+        let limit = if truncate { rdx } else { std.num.min(r9, rdx) }
+        let slen = win32_crt.crt_wcsnlen(r8, limit)
+        if slen < rdx {
+            let _ = win32_crt.crt_memmove(rcx, r8, slen * 2u64)
+            port_guest_mem.GuestMemSys.wr_u16(rcx + slen * 2u64, 0u16)
+            cpu.write_gpr(.RAX, 0u64)
+            return true
+        }
+        if truncate {
+            let copy_n = rdx - 1u64
+            let _ = win32_crt.crt_memmove(rcx, r8, copy_n * 2u64)
+            port_guest_mem.GuestMemSys.wr_u16(rcx + copy_n * 2u64, 0u16)
+            cpu.write_gpr(.RAX, win32_crt.STRUNCATE.cast_unsigned().to_u64())
+            return true
+        }
+        return false
+    }
+    if id == win32_crt.EXP_STRCPY_S {
+        if rcx == 0u64 || rdx == 0u64 || r8 == 0u64 { return false }
+        let slen = win32_crt.crt_strnlen(r8, rdx)
+        if slen >= rdx { return false }
+        let _ = win32_crt.crt_memmove(rcx, r8, slen)
+        port_guest_mem.GuestMemSys.wr_u8(rcx + slen, 0u8)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_CEIL {
+        let bits = win32_crt.crt_ceil(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits()
+        cpu.xmm_set(0u8, bits, 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_CEILF {
+        let bits = win32_crt.crt_ceilf(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64()
+        cpu.xmm_set(0u8, bits, 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FLOOR {
+        let bits = win32_crt.crt_floor(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits()
+        cpu.xmm_set(0u8, bits, 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FLOORF {
+        let bits = win32_crt.crt_floorf(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64()
+        cpu.xmm_set(0u8, bits, 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FREE
+        || id == win32_crt.EXP_OP_DELETE
+        || id == win32_crt.EXP_OP_DELETE_SIZED
+        || id == win32_crt.EXP_OP_DELETE_ARR
+        || id == win32_crt.EXP_OP_DELETE_ARR_SIZED
+    {
+        win32_crt.crt_free(rcx)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_MALLOC || id == win32_crt.EXP_OP_NEW || id == win32_crt.EXP_OP_NEW_ARR {
+        let p = win32_crt.CrtAllocator.alloc(rcx, false)
+        if p == 0u64 { return false }
+        cpu.write_gpr(.RAX, p)
+        return true
+    }
+    if id == win32_crt.EXP_CALLOC {
+        let .Ok(total) = try port_bytes.checked_mul_u64(rcx, rdx) else { return false }
+        let p = win32_crt.CrtAllocator.alloc(total, true)
+        if p == 0u64 { return false }
+        cpu.write_gpr(.RAX, p)
+        return true
+    }
+    if id == win32_crt.EXP_REALLOC {
+        if rdx == 0u64 { return false }
+        let p = if rcx == 0u64 {
+            win32_crt.CrtAllocator.alloc(rdx, false)
+        } else {
+            win32_crt.CrtAllocator.realloc(rcx, rdx)
+        }
+        if p == 0u64 { return false }
+        cpu.write_gpr(.RAX, p)
+        return true
+    }
+    if id == win32_crt.EXP_STRCMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_strcmp(rcx, rdx).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_STRNCMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_strncmp(rcx, rdx, r8).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_STRICMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_stricmp(rcx, rdx).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_STRNICMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_strnicmp(rcx, rdx, r8).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_STRNCPY {
+        cpu.write_gpr(.RAX, win32_crt.crt_strncpy(rcx, rdx, r8))
+        return true
+    }
+    if id == win32_crt.EXP_STRCPY {
+        cpu.write_gpr(.RAX, win32_crt.crt_strcpy(rcx, rdx))
+        return true
+    }
+    if id == win32_crt.EXP_STRLEN {
+        cpu.write_gpr(.RAX, win32_crt.crt_strlen(rcx))
+        return true
+    }
+    if id == win32_crt.EXP_STRNLEN {
+        cpu.write_gpr(.RAX, win32_crt.crt_strnlen(rcx, rdx))
+        return true
+    }
+    if id == win32_crt.EXP_STRCHR {
+        cpu.write_gpr(.RAX, win32_crt.crt_strchr(rcx, rdx.to_u32().cast_signed()))
+        return true
+    }
+    if id == win32_crt.EXP_STRRCHR {
+        cpu.write_gpr(.RAX, win32_crt.crt_strrchr(rcx, rdx.to_u32().cast_signed()))
+        return true
+    }
+    if id == win32_crt.EXP_WCSLEN {
+        cpu.write_gpr(.RAX, win32_crt.crt_wcslen(rcx))
+        return true
+    }
+    if id == win32_crt.EXP_WCSCMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_wcscmp(rcx, rdx).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_WCSCPY {
+        cpu.write_gpr(.RAX, win32_crt.crt_wcscpy(rcx, rdx))
+        return true
+    }
+    if id == win32_crt.EXP_WCSNCMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_wcsncmp(rcx, rdx, r8).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_WCSICMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_wcsicmp(rcx, rdx).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_MEMCPY {
+        cpu.write_gpr(.RAX, win32_crt.crt_memcpy(rcx, rdx, r8))
+        return true
+    }
+    if id == win32_crt.EXP_MEMMOVE {
+        cpu.write_gpr(.RAX, win32_crt.crt_memmove(rcx, rdx, r8))
+        return true
+    }
+    if id == win32_crt.EXP_MEMSET {
+        cpu.write_gpr(.RAX, win32_crt.crt_memset(rcx, rdx.to_u32().cast_signed(), r8))
+        return true
+    }
+    if id == win32_crt.EXP_MEMCMP {
+        cpu.write_gpr(.RAX, win32_crt.crt_memcmp(rcx, rdx, r8).cast_unsigned().to_u64())
+        return true
+    }
+    if id == win32_crt.EXP_MEMCHR {
+        cpu.write_gpr(.RAX, win32_crt.crt_memchr(rcx, rdx.to_u32().cast_signed(), r8))
+        return true
+    }
+    if id == win32_crt.EXP_LOCK_LOCALES || id == win32_crt.EXP_UNLOCK_LOCALES {
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    false
+}
+
 priv fn run_guest_call_jit(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -3557,13 +3855,22 @@ priv fn run_guest_call_jit(
             }
         }
         if !verbose_mode {
-            let (need_leaf, need_d3d) = (jslot.leaf_synced, jslot.d3d12_synced)
-            let (leaf_delta, d3d_delta) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            let (need_leaf, need_crt, need_d3d) = (jslot.leaf_synced, jslot.leaf_crt_synced, jslot.d3d12_synced)
+            let (leaf_delta, crt_delta, d3d_delta) = std.sync.Shared.with_mutex(h.meta) { mut m =>
                 let ld: Vec<(u64, u32)> = if need_leaf < m.leaf_k32_thunks.len() {
                     let out: Vec<(u64, u32)> = Vec.with_capacity(m.leaf_k32_thunks.len() - need_leaf)
                     let i = need_leaf
                     while i < m.leaf_k32_thunks.len() {
                         out.push(m.leaf_k32_thunks[i])
+                        i += 1u64
+                    }
+                    out
+                } else { [] }
+                let cd: Vec<(u64, u32)> = if need_crt < m.leaf_crt_thunks.len() {
+                    let out: Vec<(u64, u32)> = Vec.with_capacity(m.leaf_crt_thunks.len() - need_crt)
+                    let i = need_crt
+                    while i < m.leaf_crt_thunks.len() {
+                        out.push(m.leaf_crt_thunks[i])
                         i += 1u64
                     }
                     out
@@ -3577,11 +3884,15 @@ priv fn run_guest_call_jit(
                     }
                     out
                 } else { [] }
-                (ld, dd)
+                (ld, cd, dd)
             }
             for pair in leaf_delta {
                 jslot.leaf_k32.insert(pair.0, pair.1)
                 jslot.leaf_synced += 1u64
+            }
+            for pair in crt_delta {
+                jslot.leaf_crt.insert(pair.0, pair.1)
+                jslot.leaf_crt_synced += 1u64
             }
             for va in d3d_delta {
                 let _ = jslot.d3d12_thunks.insert(va)
@@ -3712,20 +4023,36 @@ priv fn run_guest_call_jit(
                                 if is_fast_leaf_k32_id(k32) { .Some(k32) } else { .None }
                             } else { .None }
                         }
-                        let leaf_res: Option<u64> = if kid_opt is .Some(kid32) {
-                            try_fast_leaf_k32(kid32, cpu.gpr[x86_cpu.GPR_RCX])
+                        let handled = if kid_opt is .Some(kid32) {
+                            if try_fast_leaf_k32(kid32, cpu.gpr[x86_cpu.GPR_RCX]) is .Some(rax) {
+                                cpu.write_gpr(.RAX, rax)
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            .None
+                            let cid_opt: Option<u32> = match jslot.leaf_crt.lookup(target_va) {
+                                .Some(c) => .Some(c)
+                                .None => if band_slot(target_va, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
+                                    let c32 = cid.to_u32()
+                                    if is_fast_leaf_crt_id(c32) { .Some(c32) } else { .None }
+                                } else { .None }
+                            }
+                            if cid_opt is .Some(cid32) {
+                                try_fast_leaf_crt(cid32, mut cpu)
+                            } else {
+                                false
+                            }
                         }
-                        if leaf_res is .Some(rax) {
+                        if handled {
                             pending_steps += stats.steps
                             pending_calls += 1u64
-                            cpu.write_gpr(.RAX, rax)
                             cpu.rip = return_rip
                             if return_rip == sentinel {
+                                let ret_rax = cpu.gpr[x86_cpu.GPR_RAX]
                                 held_slot = .Some(move jslot)
                                 cpu.write_gpr(.RSP, orig_rsp)
-                                return .Returned { rax }
+                                return .Returned { rax: ret_rax }
                             }
                             if pending_calls >= 4096u64 || stats.steps >= rem {
                                 std.sync.Shared.with_mutex(h.meta) { mut m =>
@@ -4200,6 +4527,7 @@ priv fn make_empty_meta(
         init_cursor: 0u64
         thunk_map: Map.new()
         leaf_k32_thunks: []
+        leaf_crt_thunks: []
         d3d12_thunks: []
         trap_map: Map.new()
         unresolved_labels: []
