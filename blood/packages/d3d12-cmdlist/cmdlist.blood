@@ -2525,6 +2525,22 @@ priv fn resolve_copy_box(
     }
 }
 
+priv fn tex_block_dims(fmt: u32) -> (u32, u32) {
+    let fi = d3d12_types.format_info(fmt)
+    (std.num.max(fi.block_w, 1u32), std.num.max(fi.block_h, 1u32))
+}
+
+priv fn align_up_block_u32(dim: u32, block: u32, ctx: str) -> u32 fails { CmdError } {
+    if block <= 1u32 {
+        return dim
+    }
+    let aligned = align_up_u64(dim.to_u64(), block.to_u64(), ctx)?
+    if aligned > std.u32.MAX.to_u64() {
+        fail .Overflow { message: "$ctx overflows u32" }
+    }
+    aligned.to_u32()
+}
+
 priv fn check_dst_extent(
     dst_x: u32, dst_y: u32, dst_z: u32,
     w: u32, h: u32, d: u32,
@@ -2535,7 +2551,7 @@ priv fn check_dst_extent(
     let ey = checked_add_u32(dst_y, h, "$what Y")?
     let ez = checked_add_u32(dst_z, d, "$what Z")?
     if ex > max_w || ey > max_h || ez > max_d {
-        fail .OutOfBounds { message: "$what region exceeds destination extent ${max_w}x${max_h}x${max_d}" }
+        fail .OutOfBounds { message: "$what region (${dst_x},${dst_y},${dst_z}) ${w}x${h}x${d} exceeds destination extent ${max_w}x${max_h}x${max_d}" }
     }
 }
 
@@ -2650,16 +2666,27 @@ pub fn CmdRuntime.copy_texture_region(
                     fail .InvalidArg { message: "CopyTextureRegion SubresourceIndex destination must be a texture" }
                 }
                 let di = decode_subresource(dst_res.desc(), dst_sub)?
+                let (bw, bh) = tex_block_dims(dst_res.desc().format)
+                let dst_max_w = align_up_block_u32(di.w, bw, "CopyTextureRegion dst width")?
+                let dst_max_h = align_up_block_u32(di.h, bh, "CopyTextureRegion dst height")?
                 if resolve_copy_box(src_box, fp.width, fp.height, fp.depth)? is .Some((sx, sy, sz, w, h, d)) {
-                    check_dst_extent(dst_x, dst_y, dst_z, w, h, d, di.w, di.h, di.d, "CopyTextureRegion dst")?
+                    if (dst_x % bw) != 0u32 || (dst_y % bh) != 0u32 {
+                        fail .InvalidArg { message: "CopyTextureRegion block-compressed destination coordinates must be block-aligned" }
+                    }
+                    if dst_x >= di.w || dst_y >= di.h {
+                        fail .OutOfBounds { message: "CopyTextureRegion dst origin (${dst_x},${dst_y},${dst_z}) exceeds destination extent ${di.w}x${di.h}x${di.d}" }
+                    }
+                    check_dst_extent(dst_x, dst_y, dst_z, w, h, d, dst_max_w, dst_max_h, di.d, "CopyTextureRegion dst")?
                     let (eff_off, bpr, bpi) = validate_footprint_and_span(
                         fp, dst_res.desc(), di.plane, src_res.desc().width, sx, sy, sz, w, h, d,
                     )?
+                    let mtl_w = std.num.min(w, di.w - dst_x)
+                    let mtl_h = std.num.min(h, di.h - dst_y)
                     let bopt = blit_option_for_plane(di.planes, di.plane)
                     let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
                     try {
                         ce.copy_buffer_to_texture(
-                            sb, eff_off, bpr, bpi, w, h, d,
+                            sb, eff_off, bpr, bpi, mtl_w, mtl_h, d,
                             dt, di.slice, di.mip, dst_x, dst_y, dst_z, bopt,
                         )?
                     } catch {
@@ -2676,16 +2703,31 @@ pub fn CmdRuntime.copy_texture_region(
                     fail .InvalidArg { message: "CopyTextureRegion PlacedFootprint destination must be a buffer" }
                 }
                 let si = decode_subresource(src_res.desc(), src_sub)?
-                if resolve_copy_box(src_box, si.w, si.h, si.d)? is .Some((sx, sy, sz, w, h, d)) {
-                    check_dst_extent(dst_x, dst_y, dst_z, w, h, d, fp.width, fp.height, fp.depth, "CopyTextureRegion footprint")?
+                let (bw, bh) = tex_block_dims(src_res.desc().format)
+                let src_max_w = align_up_block_u32(si.w, bw, "CopyTextureRegion src width")?
+                let src_max_h = align_up_block_u32(si.h, bh, "CopyTextureRegion src height")?
+                let default_box_w = if src_box.is_none() { si.w } else { src_max_w }
+                let default_box_h = if src_box.is_none() { si.h } else { src_max_h }
+                if resolve_copy_box(src_box, default_box_w, default_box_h, si.d)? is .Some((sx, sy, sz, w, h, d)) {
+                    if (sx % bw) != 0u32 || (sy % bh) != 0u32 {
+                        fail .InvalidArg { message: "CopyTextureRegion block-compressed source coordinates must be block-aligned" }
+                    }
+                    if sx >= si.w || sy >= si.h {
+                        fail .OutOfBounds { message: "CopyTextureRegion source origin (${sx},${sy},${sz}) exceeds extent ${si.w}x${si.h}x${si.d}" }
+                    }
+                    let fp_max_w = align_up_block_u32(fp.width, bw, "CopyTextureRegion footprint width")?
+                    let fp_max_h = align_up_block_u32(fp.height, bh, "CopyTextureRegion footprint height")?
+                    check_dst_extent(dst_x, dst_y, dst_z, w, h, d, fp_max_w, fp_max_h, fp.depth, "CopyTextureRegion footprint")?
                     let (eff_off, bpr, bpi) = validate_footprint_and_span(
                         fp, src_res.desc(), si.plane, dst_res.desc().width, dst_x, dst_y, dst_z, w, h, d,
                     )?
+                    let mtl_w = std.num.min(w, si.w - sx)
+                    let mtl_h = std.num.min(h, si.h - sy)
                     let bopt = blit_option_for_plane(si.planes, si.plane)
                     let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
                     try {
                         ce.copy_texture_to_buffer(
-                            st, si.slice, si.mip, sx, sy, sz, w, h, d,
+                            st, si.slice, si.mip, sx, sy, sz, mtl_w, mtl_h, d,
                             db, eff_off, bpr, bpi, bopt,
                         )?
                     } catch {
@@ -2706,8 +2748,19 @@ pub fn CmdRuntime.copy_texture_region(
                 if si.plane != di.plane {
                     fail .InvalidArg { message: "CopyTextureRegion source and destination plane mismatch" }
                 }
-                if resolve_copy_box(src_box, si.w, si.h, si.d)? is .Some((sx, sy, sz, w, h, d)) {
-                    check_dst_extent(dst_x, dst_y, dst_z, w, h, d, di.w, di.h, di.d, "CopyTextureRegion dst")?
+                let (sbw, sbh) = tex_block_dims(src_res.desc().format)
+                let (dbw, dbh) = tex_block_dims(dst_res.desc().format)
+                let src_max_w = align_up_block_u32(si.w, sbw, "CopyTextureRegion src width")?
+                let src_max_h = align_up_block_u32(si.h, sbh, "CopyTextureRegion src height")?
+                let dst_max_w = align_up_block_u32(di.w, dbw, "CopyTextureRegion dst width")?
+                let dst_max_h = align_up_block_u32(di.h, dbh, "CopyTextureRegion dst height")?
+                let box_w = if src_box.is_none() { si.w } else { src_max_w }
+                let box_h = if src_box.is_none() { si.h } else { src_max_h }
+                if resolve_copy_box(src_box, box_w, box_h, si.d)? is .Some((sx, sy, sz, w, h, d)) {
+                    if sx >= si.w || sy >= si.h || dst_x >= di.w || dst_y >= di.h {
+                        fail .OutOfBounds { message: "CopyTextureRegion origin exceeds texture extent" }
+                    }
+                    check_dst_extent(dst_x, dst_y, dst_z, w, h, d, dst_max_w, dst_max_h, di.d, "CopyTextureRegion dst")?
                     if src.resource == dst.resource && src_sub == dst_sub {
                         let ox = sx < dst_x + w && dst_x < sx + w
                         let oy = sy < dst_y + h && dst_y < sy + h
@@ -2716,10 +2769,12 @@ pub fn CmdRuntime.copy_texture_region(
                             fail .InvalidArg { message: "CopyTextureRegion forbids overlapping subresource boxes" }
                         }
                     }
+                    let mtl_w = std.num.min(w, std.num.min(si.w - sx, di.w - dst_x))
+                    let mtl_h = std.num.min(h, std.num.min(si.h - sy, di.h - dst_y))
                     let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
                     try {
                         ce.copy_texture(
-                            st, si.slice, si.mip, sx, sy, sz, w, h, d,
+                            st, si.slice, si.mip, sx, sy, sz, mtl_w, mtl_h, d,
                             dt, di.slice, di.mip, dst_x, dst_y, dst_z,
                         )?
                     } catch {

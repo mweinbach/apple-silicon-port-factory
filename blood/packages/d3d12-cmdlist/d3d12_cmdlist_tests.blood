@@ -1612,3 +1612,82 @@ test "present_swapchain_blit attaches layer and blits RGBA8 back buffer" {
         try { dev.destroy_swapchain(sc)? } catch { e => fail CmdError.from_resource(e) }
     }
 }
+
+test "copy_texture_region allows block-aligned BC3 footprint on non-multiple mip" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "bc3-q")?
+        let a = rt.create_command_allocator(dev, .Direct)?
+        let c = rt.create_command_list(dev, .Direct, a, .None)?
+
+        let upload = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_upload(), d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.buffer_desc(1024u64, d3d12_types.RESOURCE_FLAG_NONE),
+                d3d12_resources.STATE_GENERIC_READ, .None, "bc3-up",
+            )?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        // BC3_UNORM (77), 16x10 -> aligned footprint is 16x12 (4x3 blocks, row_pitch=256).
+        let tex_desc = d3d12_resources.texture_2d_desc(77u32, 16u32, 10u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_NONE)
+        let tex = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_default(), d3d12_resources.HEAP_FLAG_NONE,
+                tex_desc, d3d12_resources.STATE_COPY_DEST, .None, "bc3-16x10",
+            )?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        let fp = d3d12_types.PlacedFootprint {
+            offset: 0u64
+            format: 77u32
+            width: 16u32
+            height: 12u32
+            depth: 1u32
+            row_pitch: 256u32
+        }
+        rt.copy_texture_region(
+            dev, c,
+            TextureCopyLocation.subresource(tex, 0u32), 0u32, 0u32, 0u32,
+            TextureCopyLocation.footprint(upload, fp), .None,
+        )?
+        rt.copy_texture_region(
+            dev, c,
+            TextureCopyLocation.subresource(tex, 0u32), 0u32, 0u32, 0u32,
+            TextureCopyLocation.footprint(upload, fp),
+            .Some(d3d12_resources.SubresourceBox { left: 0u32, top: 0u32, front: 0u32, right: 16u32, bottom: 12u32, back: 1u32 }),
+        )?
+        // Beyond the block-aligned height (16 > 12) must still fail.
+        let fp_big = d3d12_types.PlacedFootprint {
+            offset: 0u64
+            format: 77u32
+            width: 16u32
+            height: 16u32
+            depth: 1u32
+            row_pitch: 256u32
+        }
+        assert (try rt.copy_texture_region(
+            dev, c,
+            TextureCopyLocation.subresource(tex, 0u32), 0u32, 0u32, 0u32,
+            TextureCopyLocation.footprint(upload, fp_big), .None,
+        )) is .Err(.OutOfBounds { .. })
+
+        let _ = try rt.close_command_list(dev, c)
+        rt.reset_command_list(dev, c, a, .None)?
+        rt.copy_texture_region(
+            dev, c,
+            TextureCopyLocation.subresource(tex, 0u32), 0u32, 0u32, 0u32,
+            TextureCopyLocation.footprint(upload, fp), .None,
+        )?
+        rt.close_command_list(dev, c)?
+        rt.execute_command_lists(mut dev, q, [c])?
+        rt.queue_wait_idle(dev, q)?
+    }
+}
