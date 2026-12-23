@@ -1,0 +1,757 @@
+/// Streaming `libz` FFI wrapper and preset-dictionary support.
+///
+/// Use this package only for callers that require stateful `z_stream` stepping,
+/// `deflateSetHeader`, `deflateParams`, `compressBound`, or preset dictionaries
+/// (such as MSZIP 32 KiB cross-block sliding history). Pure-Blood callers doing
+/// standard one-shot deflate/zlib/gzip/zstd or CRC-32/Adler-32 should prefer
+/// `std.compress.{deflate,gzip,zstd}` and `std.hash.crc32` so their packages
+/// stay `caps: []` and `--emit staticlib`-compatible without linking `-lz`.
+///
+/// Opaque `Deflater` and `Inflater` handles are `linear`, so every created
+/// stream must be explicitly consumed via `close(move s)` or `release(move s)`.
+namespace port_zlib
+
+/// Default zlib compression level (`Z_DEFAULT_COMPRESSION`).
+pub const LEVEL_DEFAULT: i32 = -1
+/// No compression (`Z_NO_COMPRESSION`).
+pub const LEVEL_NONE: i32 = 0
+/// Fastest compression (`Z_BEST_SPEED`).
+pub const LEVEL_FASTEST: i32 = 1
+/// Maximum compression (`Z_BEST_COMPRESSION`).
+pub const LEVEL_BEST: i32 = 9
+/// Default zlib internal memory level (`MAX_MEM_LEVEL - 1`).
+pub const DEFAULT_MEM_LEVEL: i32 = 8
+
+/// Raw RFC 1951 DEFLATE with a 32 KiB window (no header or trailer).
+pub const WINDOW_BITS_RAW: i32 = -15
+/// Standard RFC 1950 zlib wrapper with a 32 KiB window.
+pub const WINDOW_BITS_ZLIB: i32 = 15
+/// Standard RFC 1952 gzip wrapper with a 32 KiB window (`15 + 16`).
+pub const WINDOW_BITS_GZIP: i32 = 31
+/// Auto-detect zlib or gzip wrapper on inflate (`15 + 32`).
+pub const WINDOW_BITS_AUTO: i32 = 47
+
+/// Initial seed for `crc32_from`.
+pub const CRC32_INIT: u32 = 0
+/// Initial seed for `adler32_from`.
+pub const ADLER32_INIT: u32 = 1
+/// Maximum 32 KiB sliding-window history retained by zlib preset dictionaries.
+pub const MAX_DICTIONARY_LEN: u64 = 32_768
+
+priv const Z_OK: i32 = 0
+priv const Z_STREAM_END: i32 = 1
+priv const Z_NEED_DICT: i32 = 2
+priv const Z_STREAM_ERROR: i32 = -2
+priv const Z_DATA_ERROR: i32 = -3
+priv const Z_MEM_ERROR: i32 = -4
+priv const Z_BUF_ERROR: i32 = -5
+priv const Z_VERSION_ERROR: i32 = -6
+
+priv const MAX_U32_U64: u64 = 4_294_967_295
+priv const STREAM_SCRATCH_LEN: u64 = 16_384
+
+/// Typed error mapping `libz` status codes and invalid stream handles.
+@derive(Copy, Eq, Show)
+pub enum ZlibError {
+    StreamError
+    DataError
+    MemError
+    BufError
+    VersionError
+    NeedDict
+    InvalidHandle
+}
+
+/// Non-error outcome returned by a streaming `Deflater.step` or `Inflater.step`.
+@derive(Copy, Eq, Show)
+pub enum StepStatus {
+    /// Progress made; supply more input/output and keep stepping.
+    Ok
+    /// End of stream reached (all input consumed and output flushed).
+    StreamEnd
+    /// Inflate encountered a preset-dictionary zlib stream (`FDICT`).
+    /// Advance input by `consumed`, inspect `adler`, call `set_dictionary`, and resume.
+    NeedDict
+}
+
+/// Outcome of a single streaming `deflate` or `inflate` call.
+@derive(Copy, Eq, Show)
+pub struct StepResult {
+    pub status: StepStatus
+    pub consumed: u64
+    pub written: u64
+    pub adler: u32
+}
+
+/// Outcome of `Deflater.set_params`.
+///
+/// When `needs_flush` is `true`, `libz` returned `Z_BUF_ERROR` after writing up
+/// to `written` pending bytes and has not yet applied the new parameters; drain
+/// output and call `set_params` again.
+@derive(Copy, Eq, Show)
+pub struct ParamsResult {
+    pub written: u64
+    pub needs_flush: bool
+}
+
+/// Running byte counters and checksum reported by a `Deflater` or `Inflater`.
+@derive(Copy, Eq, Show)
+pub struct StreamStats {
+    pub total_in: u64
+    pub total_out: u64
+    pub adler: u32
+}
+
+/// Compression tuning strategy matching `Z_*_STRATEGY` constants.
+@derive(Copy, Eq, Show)
+pub enum Strategy {
+    Default
+    Filtered
+    HuffmanOnly
+    Rle
+    Fixed
+}
+
+/// Convert a `Strategy` to its raw `libz` integer constant.
+pub fn Strategy.to_i32(s: Strategy) -> i32 {
+    match s {
+        .Default => 0
+        .Filtered => 1
+        .HuffmanOnly => 2
+        .Rle => 3
+        .Fixed => 4
+    }
+}
+
+/// Parse a raw `libz` strategy constant, failing with `StreamError` if unknown.
+pub fn Strategy.from_i32(raw: i32) -> Strategy fails { ZlibError } {
+    match raw {
+        0 => .Default
+        1 => .Filtered
+        2 => .HuffmanOnly
+        3 => .Rle
+        4 => .Fixed
+        _ => fail .StreamError
+    }
+}
+
+/// Flush mode matching `Z_*` flush constants passed to `deflate`/`inflate`.
+@derive(Copy, Eq, Show)
+pub enum Flush {
+    NoFlush
+    PartialFlush
+    SyncFlush
+    FullFlush
+    Finish
+    Block
+    Trees
+}
+
+/// Convert a `Flush` mode to its raw `libz` integer constant.
+pub fn Flush.to_i32(f: Flush) -> i32 {
+    match f {
+        .NoFlush => 0
+        .PartialFlush => 1
+        .SyncFlush => 2
+        .FullFlush => 3
+        .Finish => 4
+        .Block => 5
+        .Trees => 6
+    }
+}
+
+/// Parse a raw `libz` flush constant, failing with `StreamError` if unknown.
+pub fn Flush.from_i32(raw: i32) -> Flush fails { ZlibError } {
+    match raw {
+        0 => .NoFlush
+        1 => .PartialFlush
+        2 => .SyncFlush
+        3 => .FullFlush
+        4 => .Finish
+        5 => .Block
+        6 => .Trees
+        _ => fail .StreamError
+    }
+}
+
+/// Optional RFC 1952 gzip header metadata supplied to `Deflater.set_gzip_header`.
+pub struct GzipHeader {
+    pub text: bool = false
+    pub mtime: u32 = 0
+    pub os: i32 = 255
+    pub name: Option<str> = .None
+    pub comment: Option<str> = .None
+}
+
+/// Low-level FFI service backed by `native/zlib_shim.c` and system `libz`.
+///
+/// Consumers with `Dep { name: "port_zlib", allow_ffi: true }` must wire this
+/// explicitly via `provide { port_zlib.Zlib } { ... }`.
+pub extern service Zlib {
+    fn compress_bound(src_len: u64) -> u64 = "aspf_z_compress_bound"
+    fn compress2(@ptr mut dst: [u8], mut out_len: u64, @ptr src: [u8], src_len: u64, level: i32) -> i32 = "aspf_z_compress2"
+    fn uncompress(@ptr mut dst: [u8], mut out_len: u64, @ptr src: [u8], src_len: u64) -> i32 = "aspf_z_uncompress"
+    fn crc32(crc: u32, @ptr buf: [u8], len: u32) -> u32 = "aspf_z_crc32"
+    fn adler32(adler: u32, @ptr buf: [u8], len: u32) -> u32 = "aspf_z_adler32"
+    fn version() -> Option<str> = "aspf_z_version"
+
+    fn inflate_new(window_bits: i32, mut out_rc: i32) -> u64 = "aspf_z_inflate_new"
+    fn inflate_set_dict(strm: u64, @ptr dict: [u8], len: u32) -> i32 = "aspf_z_inflate_set_dict"
+    fn inflate_reset(strm: u64, window_bits: i32) -> i32 = "aspf_z_inflate_reset"
+    fn inflate_reset_keep(strm: u64) -> i32 = "aspf_z_inflate_reset_keep"
+    fn inflate_step(
+        strm: u64,
+        @ptr in_buf: [u8], in_len: u32, mut in_consumed: u32,
+        @ptr mut out_buf: [u8], out_len: u32, mut out_written: u32,
+        flush: i32, mut out_adler: u32
+    ) -> i32 = "aspf_z_inflate_step"
+    fn inflate_free(strm: u64) -> i32 = "aspf_z_inflate_free"
+
+    fn deflate_new(level: i32, window_bits: i32, mem_level: i32, strategy: i32, mut out_rc: i32) -> u64 = "aspf_z_deflate_new"
+    fn deflate_set_dict(strm: u64, @ptr dict: [u8], len: u32) -> i32 = "aspf_z_deflate_set_dict"
+    fn deflate_set_gzip_header(
+        strm: u64, text: i32, mtime: u32, os: i32,
+        @ptr name_z: Option<[u8]>, @ptr comment_z: Option<[u8]>
+    ) -> i32 = "aspf_z_deflate_set_gzip_header"
+    fn deflate_clear_gzip_header(strm: u64) -> i32 = "aspf_z_deflate_clear_gzip_header"
+    fn deflate_params(
+        strm: u64, level: i32, strategy: i32,
+        @ptr mut out_buf: [u8], out_len: u32, mut out_written: u32
+    ) -> i32 = "aspf_z_deflate_params"
+    fn deflate_reset(strm: u64) -> i32 = "aspf_z_deflate_reset"
+    fn deflate_step(
+        strm: u64,
+        @ptr in_buf: [u8], in_len: u32, mut in_consumed: u32,
+        @ptr mut out_buf: [u8], out_len: u32, mut out_written: u32,
+        flush: i32, mut out_adler: u32
+    ) -> i32 = "aspf_z_deflate_step"
+    fn deflate_free(strm: u64) -> i32 = "aspf_z_deflate_free"
+
+    fn stream_stats(strm: u64, mut total_in: u64, mut total_out: u64, mut adler: u32) -> i32 = "aspf_z_stream_stats"
+}
+
+/// Opaque, linearly owned streaming deflate context backed by host `z_stream`.
+pub linear struct Deflater {
+    priv raw: u64
+}
+
+/// Opaque, linearly owned streaming inflate context backed by host `z_stream`.
+pub linear struct Inflater {
+    priv raw: u64
+}
+
+priv fn map_error(rc: i32) -> ZlibError {
+    match rc {
+        Z_NEED_DICT => .NeedDict
+        Z_STREAM_ERROR => .StreamError
+        Z_DATA_ERROR => .DataError
+        Z_MEM_ERROR => .MemError
+        Z_BUF_ERROR => .BufError
+        Z_VERSION_ERROR => .VersionError
+        _ => .StreamError
+    }
+}
+
+priv fn check_ok(rc: i32) fails { ZlibError } {
+    if rc != Z_OK {
+        fail map_error(rc)
+    }
+}
+
+priv fn check_handle(raw: u64) fails { ZlibError } {
+    if raw == 0 {
+        fail .InvalidHandle
+    }
+}
+
+priv fn clamp_u32(n: u64) -> u32 {
+    if n > MAX_U32_U64 { MAX_U32_U64.to_u32() } else { n.to_u32() }
+}
+
+priv fn to_c_bytes_opt(opt: Option<str>) -> Option<Vec<u8>> fails { ZlibError } {
+    match opt {
+        .None => .None
+        .Some(s) => {
+            let n = s.len()
+            let buf: Vec<u8> = Vec.with_capacity(n + 1)
+            for i in 0..n {
+                let b = s.byte(i)
+                if b == 0 {
+                    fail .StreamError
+                }
+                buf.push(b)
+            }
+            buf.push(0)
+            .Some(buf)
+        }
+    }
+}
+
+priv fn map_step_result(rc: i32, consumed: u32, written: u32, adler: u32) -> StepResult fails { ZlibError } {
+    let status: StepStatus = match rc {
+        Z_OK => .Ok
+        Z_STREAM_END => .StreamEnd
+        Z_NEED_DICT => .NeedDict
+        _ => fail map_error(rc)
+    }
+    StepResult {
+        status: status
+        consumed: consumed.to_u64()
+        written: written.to_u64()
+        adler: adler
+    }
+}
+
+priv fn set_gzip_with_name(
+    raw: u64,
+    text: i32,
+    mtime: u32,
+    os: i32,
+    name: Option<[u8]>,
+    comment_buf: Option<Vec<u8>>
+) -> i32 needs { Zlib } {
+    match comment_buf {
+        .None => Zlib.deflate_set_gzip_header(raw, text, mtime, os, name, .None)
+        .Some(cb) => Zlib.deflate_set_gzip_header(raw, text, mtime, os, name, .Some(cb.view_of()))
+    }
+}
+
+priv fn query_stats(raw: u64) -> StreamStats needs { Zlib } fails { ZlibError } {
+    check_handle(raw)?
+    let total_in: u64 = 0
+    let total_out: u64 = 0
+    let adler: u32 = 0
+    let rc = Zlib.stream_stats(raw, mut total_in, mut total_out, mut adler)
+    check_ok(rc)?
+    StreamStats { total_in: total_in, total_out: total_out, adler: adler }
+}
+
+// ---------------------------------------------------------------------------
+// One-shot utilities & checksums
+// ---------------------------------------------------------------------------
+
+/// Return the linked host `libz` version string (for example `"1.2.12"`).
+pub fn version() -> str needs { Zlib } {
+    Zlib.version() ?? ""
+}
+
+/// Return an upper bound on the zlib-compressed size of `src_len` bytes.
+pub fn compress_bound(src_len: u64) -> u64 needs { Zlib } {
+    Zlib.compress_bound(src_len)
+}
+
+/// Compress `src` in zlib format into `dst`, returning the number of bytes written.
+pub fn compress2_into(src: [u8], mut dst: [u8], level: i32) -> u64 needs { Zlib } fails { ZlibError } {
+    let out_len = dst.len()
+    let rc = Zlib.compress2(mut dst, mut out_len, src, src.len(), level)
+    check_ok(rc)?
+    out_len
+}
+
+/// Compress `src` in zlib format into a newly allocated `Vec<u8>`.
+pub fn compress2(src: [u8], level: i32) -> Vec<u8> needs { Zlib } fails { ZlibError } {
+    let bound = compress_bound(src.len())
+    if bound == 0 && src.len() > 0 {
+        fail .BufError
+    }
+    let out = Vec.zeroed_u8(bound)
+    let written = compress2_into(src, mut out, level)?
+    out.truncate(written)
+    out
+}
+
+/// Decompress zlib-formatted `src` into `dst`, returning the number of bytes written.
+pub fn uncompress_into(src: [u8], mut dst: [u8]) -> u64 needs { Zlib } fails { ZlibError } {
+    let out_len = dst.len()
+    let rc = Zlib.uncompress(mut dst, mut out_len, src, src.len())
+    check_ok(rc)?
+    out_len
+}
+
+/// Compute the IEEE CRC-32 checksum of `data`.
+pub fn crc32(data: [u8]) -> u32 needs { Zlib } {
+    crc32_from(CRC32_INIT, data)
+}
+
+/// Update an existing IEEE CRC-32 checksum `crc` with `data`.
+pub fn crc32_from(crc: u32, data: [u8]) -> u32 needs { Zlib } {
+    let acc = crc
+    let off: u64 = 0
+    let total = data.len()
+    while off < total {
+        let chunk = clamp_u32(total - off)
+        let end = off + chunk.to_u64()
+        acc = Zlib.crc32(acc, data[off..end], chunk)
+        off = end
+    }
+    acc
+}
+
+/// Compute the Adler-32 checksum of `data`.
+pub fn adler32(data: [u8]) -> u32 needs { Zlib } {
+    adler32_from(ADLER32_INIT, data)
+}
+
+/// Update an existing Adler-32 checksum `adler` with `data`.
+pub fn adler32_from(adler: u32, data: [u8]) -> u32 needs { Zlib } {
+    let acc = adler
+    let off: u64 = 0
+    let total = data.len()
+    while off < total {
+        let chunk = clamp_u32(total - off)
+        let end = off + chunk.to_u64()
+        acc = Zlib.adler32(acc, data[off..end], chunk)
+        off = end
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Deflater
+// ---------------------------------------------------------------------------
+
+/// Create a streaming `Deflater` with `DEFAULT_MEM_LEVEL` and `Strategy.Default`.
+pub fn Deflater.new(level: i32, window_bits: i32) -> Deflater needs { Zlib } fails { ZlibError } {
+    Deflater.new_with(level, window_bits, DEFAULT_MEM_LEVEL, .Default)?
+}
+
+/// Create a streaming `Deflater` with explicit `mem_level` and `strategy`.
+pub fn Deflater.new_with(
+    level: i32,
+    window_bits: i32,
+    mem_level: i32,
+    strategy: Strategy
+) -> Deflater needs { Zlib } fails { ZlibError } {
+    let rc: i32 = 0
+    let raw = Zlib.deflate_new(level, window_bits, mem_level, strategy.to_i32(), mut rc)
+    if raw == 0 {
+        fail map_error(rc)
+    }
+    Deflater { raw: raw }
+}
+
+/// Wrap an opaque raw handle previously obtained from `Deflater.into_raw`.
+pub fn Deflater.from_raw(raw: u64) -> Deflater needs { std.Unsafe } {
+    Deflater { raw: raw }
+}
+
+/// Consume the `Deflater` and return its opaque handle without freeing it.
+pub fn Deflater.into_raw(move d: Deflater) -> u64 {
+    match d {
+        Deflater { raw } => raw
+    }
+}
+
+/// Return the underlying opaque handle value (`0` if invalid).
+pub fn Deflater.raw_handle(d: Deflater) -> u64 {
+    d.raw
+}
+
+/// Return `true` if the handle is non-zero.
+pub fn Deflater.is_valid(d: Deflater) -> bool {
+    d.raw != 0
+}
+
+/// Initialize the compression preset dictionary (must be called before any `step`).
+pub fn Deflater.set_dictionary(mut d: Deflater, dict: [u8]) needs { Zlib } fails { ZlibError } {
+    check_handle(d.raw)?
+    if dict.len() > MAX_U32_U64 {
+        fail .StreamError
+    }
+    let rc = Zlib.deflate_set_dict(d.raw, dict, dict.len().to_u32())
+    check_ok(rc)?
+}
+
+/// Configure (or clear with `.None`) the RFC 1952 gzip header on a gzip `Deflater`.
+///
+/// Copies `name` and `comment` into heap storage owned by the stream until the
+/// stream is reset, replaced, or freed. Fails with `StreamError` if `name` or
+/// `comment` contains an interior NUL byte or the stream is not gzip-framed.
+pub fn Deflater.set_gzip_header(mut d: Deflater, header: Option<GzipHeader>) needs { Zlib } fails { ZlibError } {
+    check_handle(d.raw)?
+    match header {
+        .None => {
+            let rc = Zlib.deflate_clear_gzip_header(d.raw)
+            check_ok(rc)?
+        }
+        .Some(h) => {
+            let name_buf = to_c_bytes_opt(h.name)?
+            let comment_buf = to_c_bytes_opt(h.comment)?
+            let text_flag: i32 = if h.text { 1 } else { 0 }
+            let rc = match name_buf {
+                .None => set_gzip_with_name(d.raw, text_flag, h.mtime, h.os, .None, comment_buf)
+                .Some(nb) => set_gzip_with_name(d.raw, text_flag, h.mtime, h.os, .Some(nb.view_of()), comment_buf)
+            }
+            check_ok(rc)?
+        }
+    }
+}
+
+/// Dynamically update compression `level` and `strategy`, flushing any pending
+/// block bytes into `output`.
+pub fn Deflater.set_params(
+    mut d: Deflater,
+    level: i32,
+    strategy: Strategy,
+    mut output: [u8]
+) -> ParamsResult needs { Zlib } fails { ZlibError } {
+    check_handle(d.raw)?
+    let out_len = clamp_u32(output.len())
+    let written: u32 = 0
+    let rc = Zlib.deflate_params(d.raw, level, strategy.to_i32(), mut output, out_len, mut written)
+    if rc == Z_OK {
+        return ParamsResult { written: written.to_u64(), needs_flush: false }
+    }
+    if rc == Z_BUF_ERROR {
+        return ParamsResult { written: written.to_u64(), needs_flush: true }
+    }
+    fail map_error(rc)
+}
+
+/// Reset the stream to compress a new payload without reallocating internal state.
+/// Any previously set gzip header is cleared.
+pub fn Deflater.reset(mut d: Deflater) needs { Zlib } fails { ZlibError } {
+    check_handle(d.raw)?
+    check_ok(Zlib.deflate_reset(d.raw))?
+}
+
+/// Run a single `deflate` step from `input` into `output`.
+pub fn Deflater.step(
+    mut d: Deflater,
+    input: [u8],
+    mut output: [u8],
+    flush: Flush
+) -> StepResult needs { Zlib } fails { ZlibError } {
+    check_handle(d.raw)?
+    let in_len = clamp_u32(input.len())
+    let out_len = clamp_u32(output.len())
+    let eff_flush = if in_len.to_u64() < input.len() { Flush.NoFlush.to_i32() } else { flush.to_i32() }
+    let consumed: u32 = 0
+    let written: u32 = 0
+    let adler: u32 = 0
+    let rc = Zlib.deflate_step(
+        d.raw,
+        input, in_len, mut consumed,
+        mut output, out_len, mut written,
+        eff_flush, mut adler
+    )
+    map_step_result(rc, consumed, written, adler)?
+}
+
+/// Return current `total_in`, `total_out`, and `adler` values for this stream.
+pub fn Deflater.stats(d: Deflater) -> StreamStats needs { Zlib } fails { ZlibError } {
+    query_stats(d.raw)?
+}
+
+/// Close and free the `Deflater`.
+///
+/// Underlying `libz` memory is always freed even if `close` fails with
+/// `DataError` (which `deflateEnd` returns when closing an unfinished stream).
+pub fn Deflater.close(move d: Deflater) needs { Zlib } fails { ZlibError } {
+    let raw = Deflater.into_raw(move d)
+    check_handle(raw)?
+    check_ok(Zlib.deflate_free(raw))?
+}
+
+/// Unconditionally release the `Deflater`, ignoring `DataError` and null handles.
+/// Intended for `defer` and `errdefer` cleanup paths.
+pub fn Deflater.release(move d: Deflater) needs { Zlib } {
+    let raw = Deflater.into_raw(move d)
+    if raw != 0 {
+        let _ = Zlib.deflate_free(raw)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inflater
+// ---------------------------------------------------------------------------
+
+/// Create a streaming `Inflater` (`WINDOW_BITS_RAW`, `WINDOW_BITS_ZLIB`,
+/// `WINDOW_BITS_GZIP`, or `WINDOW_BITS_AUTO`).
+pub fn Inflater.new(window_bits: i32) -> Inflater needs { Zlib } fails { ZlibError } {
+    let rc: i32 = 0
+    let raw = Zlib.inflate_new(window_bits, mut rc)
+    if raw == 0 {
+        fail map_error(rc)
+    }
+    Inflater { raw: raw }
+}
+
+/// Wrap an opaque raw handle previously obtained from `Inflater.into_raw`.
+pub fn Inflater.from_raw(raw: u64) -> Inflater needs { std.Unsafe } {
+    Inflater { raw: raw }
+}
+
+/// Consume the `Inflater` and return its opaque handle without freeing it.
+pub fn Inflater.into_raw(move i: Inflater) -> u64 {
+    match i {
+        Inflater { raw } => raw
+    }
+}
+
+/// Return the underlying opaque handle value (`0` if invalid).
+pub fn Inflater.raw_handle(i: Inflater) -> u64 {
+    i.raw
+}
+
+/// Return `true` if the handle is non-zero.
+pub fn Inflater.is_valid(i: Inflater) -> bool {
+    i.raw != 0
+}
+
+/// Supply a preset dictionary (immediately after init for raw DEFLATE, or after
+/// `StepStatus.NeedDict` for zlib streams).
+pub fn Inflater.set_dictionary(mut i: Inflater, dict: [u8]) needs { Zlib } fails { ZlibError } {
+    check_handle(i.raw)?
+    if dict.len() > MAX_U32_U64 {
+        fail .StreamError
+    }
+    let rc = Zlib.inflate_set_dict(i.raw, dict, dict.len().to_u32())
+    check_ok(rc)?
+}
+
+/// Reset the stream while keeping its current `window_bits`.
+pub fn Inflater.reset(mut i: Inflater) needs { Zlib } fails { ZlibError } {
+    check_handle(i.raw)?
+    check_ok(Zlib.inflate_reset_keep(i.raw))?
+}
+
+/// Reset the stream and reconfigure `window_bits` via `inflateReset2`.
+pub fn Inflater.reset_with_window(mut i: Inflater, window_bits: i32) needs { Zlib } fails { ZlibError } {
+    check_handle(i.raw)?
+    check_ok(Zlib.inflate_reset(i.raw, window_bits))?
+}
+
+/// Run a single `inflate` step from `input` into `output`.
+pub fn Inflater.step(
+    mut i: Inflater,
+    input: [u8],
+    mut output: [u8],
+    flush: Flush
+) -> StepResult needs { Zlib } fails { ZlibError } {
+    check_handle(i.raw)?
+    let in_len = clamp_u32(input.len())
+    let out_len = clamp_u32(output.len())
+    let consumed: u32 = 0
+    let written: u32 = 0
+    let adler: u32 = 0
+    let rc = Zlib.inflate_step(
+        i.raw,
+        input, in_len, mut consumed,
+        mut output, out_len, mut written,
+        flush.to_i32(), mut adler
+    )
+    map_step_result(rc, consumed, written, adler)?
+}
+
+/// Return current `total_in`, `total_out`, and `adler` values for this stream.
+pub fn Inflater.stats(i: Inflater) -> StreamStats needs { Zlib } fails { ZlibError } {
+    query_stats(i.raw)?
+}
+
+/// Close and free the `Inflater`.
+pub fn Inflater.close(move i: Inflater) needs { Zlib } fails { ZlibError } {
+    let raw = Inflater.into_raw(move i)
+    check_handle(raw)?
+    check_ok(Zlib.inflate_free(raw))?
+}
+
+/// Unconditionally release the `Inflater`, ignoring null handles.
+/// Intended for `defer` and `errdefer` cleanup paths.
+pub fn Inflater.release(move i: Inflater) needs { Zlib } {
+    let raw = Inflater.into_raw(move i)
+    if raw != 0 {
+        let _ = Zlib.inflate_free(raw)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One-shot streaming helpers
+// ---------------------------------------------------------------------------
+
+/// Compress all of `src` using the given `level` and `window_bits`.
+pub fn deflate_all(src: [u8], level: i32, window_bits: i32) -> Vec<u8> needs { Zlib } fails { ZlibError } {
+    let def = Deflater.new(level, window_bits)?
+    defer def.close()?
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(STREAM_SCRATCH_LEN)
+    let in_off: u64 = 0
+    let total = src.len()
+    loop {
+        let rem = total - in_off
+        let flush: Flush = if rem <= MAX_U32_U64 { .Finish } else { .NoFlush }
+        let dst = scratch.slice_mut(0, STREAM_SCRATCH_LEN)
+        let r = def.step(src[in_off..total], mut dst, flush)?
+        in_off += r.consumed
+        if r.written > 0 {
+            out.push_bytes(scratch.view_range(0, r.written))
+        }
+        match r.status {
+            .StreamEnd => break
+            .Ok => {
+                if r.consumed == 0 && r.written == 0 {
+                    fail .BufError
+                }
+            }
+            .NeedDict => fail .NeedDict
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decompress `src` into a fixed-size destination slice `dst`, returning the
+/// exact number of bytes written when `StreamEnd` is reached.
+pub fn inflate_into(src: [u8], mut dst: [u8], window_bits: i32) -> u64 needs { Zlib } fails { ZlibError } {
+    let inf = Inflater.new(window_bits)?
+    defer inf.close()?
+    let in_off: u64 = 0
+    let out_off: u64 = 0
+    let in_total = src.len()
+    let out_total = dst.len()
+    loop {
+        let rem_in = in_total - in_off
+        let rem_out = out_total - out_off
+        let flush: Flush = if rem_in <= MAX_U32_U64 && rem_out <= MAX_U32_U64 { .Finish } else { .NoFlush }
+        let r = inf.step(src[in_off..in_total], mut dst[out_off..out_total], flush)?
+        in_off += r.consumed
+        out_off += r.written
+        match r.status {
+            .StreamEnd => break
+            .NeedDict => fail .NeedDict
+            .Ok => {
+                if r.consumed == 0 && r.written == 0 {
+                    fail .BufError
+                }
+            }
+        }
+    }
+    out_off
+}
+
+/// Decompress all of `src` into a newly allocated `Vec<u8>`.
+pub fn inflate_all(src: [u8], window_bits: i32) -> Vec<u8> needs { Zlib } fails { ZlibError } {
+    let inf = Inflater.new(window_bits)?
+    defer inf.close()?
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(STREAM_SCRATCH_LEN)
+    let in_off: u64 = 0
+    let total = src.len()
+    loop {
+        let dst = scratch.slice_mut(0, STREAM_SCRATCH_LEN)
+        let r = inf.step(src[in_off..total], mut dst, .NoFlush)?
+        in_off += r.consumed
+        if r.written > 0 {
+            out.push_bytes(scratch.view_range(0, r.written))
+        }
+        match r.status {
+            .StreamEnd => break
+            .NeedDict => fail .NeedDict
+            .Ok => {
+                if r.consumed == 0 && r.written == 0 {
+                    fail .BufError
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,581 @@
+namespace port_zlib
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn make_pattern(n: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let k = i + seed
+        // Mix repeating runs with pseudo-random bytes so DEFLATE produces
+        // both back-references and literals across chunk boundaries.
+        let v = if (k & 31) < 20 {
+            (0x41 + ((k / 32 + (k & 7)) % 26)).to_u8()
+        } else {
+            ((k * 131 + (k / 17) * 17) & 0xFF).to_u8()
+        }
+        out.push_byte(v)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn deflate_chunked(
+    src: [u8],
+    level: i32,
+    window_bits: i32,
+    in_chunk: u64,
+    out_chunk: u64
+) -> Vec<u8> needs { Zlib } fails { ZlibError } {
+    let def = Deflater.new(level, window_bits)?
+    defer def.close()?
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(out_chunk)
+    let in_off: u64 = 0
+    let total = src.len()
+    loop {
+        let end = if total - in_off < in_chunk { total } else { in_off + in_chunk }
+        let flush: Flush = if end == total { .Finish } else { .NoFlush }
+        let dst = scratch.slice_mut(0, out_chunk)
+        let r = def.step(src[in_off..end], mut dst, flush)?
+        in_off += r.consumed
+        if r.written > 0 {
+            out.push_bytes(scratch.view_range(0, r.written))
+        }
+        if r.status == .StreamEnd {
+            break
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn inflate_chunked(
+    src: [u8],
+    window_bits: i32,
+    in_chunk: u64,
+    out_chunk: u64
+) -> Vec<u8> needs { Zlib } fails { ZlibError } {
+    let inf = Inflater.new(window_bits)?
+    defer inf.close()?
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(out_chunk)
+    let in_off: u64 = 0
+    let total = src.len()
+    loop {
+        let end = if total - in_off < in_chunk { total } else { in_off + in_chunk }
+        let dst = scratch.slice_mut(0, out_chunk)
+        let r = inf.step(src[in_off..end], mut dst, .NoFlush)?
+        in_off += r.consumed
+        if r.written > 0 {
+            out.push_bytes(scratch.view_range(0, r.written))
+        }
+        if r.status == .StreamEnd {
+            break
+        }
+        if r.status == .NeedDict {
+            fail .NeedDict
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn assert_zerr<T>(res: Result<T, ZlibError>, expected: ZlibError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+test "version compress bound and canonical checksums" {
+    provide { Zlib } {
+        let ver = version()
+        assert ver.len() >= 3
+        assert ver.starts_with("1.")
+
+        let b0 = compress_bound(0)
+        let b1 = compress_bound(1024)
+        let b2 = compress_bound(65_536)
+        assert b0 > 0
+        assert b1 >= 1024
+        assert b2 > b1
+
+        let digits = std.bytes.of_str("123456789")
+        let empty: Vec<u8> = []
+        assert crc32(empty) == 0u32
+        assert crc32_from(0x1234_5678u32, empty) == 0x1234_5678u32
+        assert crc32(digits) == 0xCBF4_3926u32
+        let crc_part = crc32_from(CRC32_INIT, digits.view_range(0, 4))
+        assert crc32_from(crc_part, digits.view_range(4, 9)) == 0xCBF4_3926u32
+
+        assert adler32(empty) == 1u32
+        assert adler32_from(0x1234_5678u32, empty) == 0x1234_5678u32
+        assert adler32(digits) == 0x091E_01DEu32
+        let adler_part = adler32_from(ADLER32_INIT, digits.view_range(0, 4))
+        assert adler32_from(adler_part, digits.view_range(4, 9)) == 0x091E_01DEu32
+    }
+}
+
+test "one-shot compress2 and uncompress round-trip" {
+    provide { Zlib } {
+        let payload = make_pattern(4096, 7)
+        let packed = compress2(payload, 6)?
+        assert packed.len() < payload.len()
+        assert packed.len() <= compress_bound(payload.len())
+
+        let unpacked = Vec.zeroed_u8(payload.len())
+        let n = uncompress_into(packed, mut unpacked)?
+        assert n == payload.len()
+        assert bytes_eq(unpacked, payload)
+
+        // Destination too small fails honestly with BufError.
+        let tiny = Vec.zeroed_u8(8)
+        assert_zerr(try uncompress_into(packed, mut tiny), .BufError)
+        assert_zerr(try compress2_into(payload, mut tiny, 6), .BufError)
+
+        // Empty payload round-trips cleanly.
+        let empty: Vec<u8> = []
+        let empty_packed = compress2(empty, LEVEL_DEFAULT)?
+        let empty_out: Vec<u8> = []
+        assert uncompress_into(empty_packed, mut empty_out)? == 0
+    }
+}
+
+test "streaming one-byte chunk round-trip across raw zlib and gzip" {
+    provide { Zlib } {
+        let payload = make_pattern(2500, 19)
+        let windows = [WINDOW_BITS_RAW, WINDOW_BITS_ZLIB, WINDOW_BITS_GZIP]
+        for wb in windows {
+            let compressed = deflate_chunked(payload, 6, wb, 1, 1)?
+            let restored = inflate_chunked(compressed, wb, 1, 1)?
+            assert bytes_eq(restored, payload)
+
+            // Cross-check against one-shot helper with 16 KiB scratch.
+            let one_shot = inflate_all(compressed, wb)?
+            assert bytes_eq(one_shot, payload)
+
+            let exact = Vec.zeroed_u8(payload.len())
+            assert inflate_into(compressed, mut exact, wb)? == payload.len()
+            assert bytes_eq(exact, payload)
+
+            let short = Vec.zeroed_u8(16)
+            assert_zerr(try inflate_into(compressed, mut short, wb), .BufError)
+        }
+
+        // Auto-detect zlib and gzip via WINDOW_BITS_AUTO.
+        let z_bytes = deflate_all(payload, 6, WINDOW_BITS_ZLIB)?
+        let g_bytes = deflate_all(payload, 6, WINDOW_BITS_GZIP)?
+        assert bytes_eq(inflate_all(z_bytes, WINDOW_BITS_AUTO)?, payload)
+        assert bytes_eq(inflate_all(g_bytes, WINDOW_BITS_AUTO)?, payload)
+
+        // Empty payload across all three framing modes.
+        let empty: Vec<u8> = []
+        for wb in windows {
+            let c = deflate_chunked(empty, LEVEL_DEFAULT, wb, 1, 1)?
+            let r = inflate_chunked(c, wb, 1, 1)?
+            assert r.is_empty()
+            let empty_dst: Vec<u8> = []
+            assert inflate_into(c, mut empty_dst, wb)? == 0
+        }
+    }
+}
+
+test "gzip header metadata and clear behavior" {
+    provide { Zlib } {
+        let payload = std.bytes.of_str("gzip header metadata verification payload")
+        let def = Deflater.new(6, WINDOW_BITS_GZIP)?
+        defer def.close()?
+
+        // Interior NUL is rejected before mutating the stream.
+        let bad_name = "bad\0name"
+        assert_zerr(
+            try def.set_gzip_header(.Some(GzipHeader { name: .Some(bad_name) })),
+            .StreamError
+        )
+
+        let hdr = GzipHeader {
+            text: true
+            mtime: 0x6543_210Fu32
+            os: 3
+            name: .Some("sample.txt")
+            comment: .Some("unit test")
+        }
+        def.set_gzip_header(.Some(hdr))?
+
+        let out = std.bytes.Bytes.new()
+        let scratch = std.bytes.Bytes.zeroed(512)
+        let in_off: u64 = 0
+        loop {
+            let dst = scratch.slice_mut(0, 512)
+            let r = def.step(payload.view_range(in_off, payload.len()), mut dst, .Finish)?
+            in_off += r.consumed
+            out.push_bytes(scratch.view_range(0, r.written))
+            if r.status == .StreamEnd { break }
+        }
+        let gz = std.bytes.Bytes.into_vec(move out)
+
+        // Verify RFC 1952 header wire bytes directly:
+        // ID1=0x1f ID2=0x8b CM=8 FLG=FTEXT(1)|FNAME(8)|FCOMMENT(16)=0x19
+        assert gz.len() > 10 + 11 + 10
+        assert gz[0] == 0x1F && gz[1] == 0x8B && gz[2] == 8
+        assert gz[3] == 0x19
+        assert std.bytes.load_u32_le(gz, 4) == 0x6543_210Fu32
+        assert gz[9] == 3
+        assert bytes_eq(gz.view_range(10, 20), std.bytes.of_str("sample.txt"))
+        assert gz[20] == 0
+        assert bytes_eq(gz.view_range(21, 30), std.bytes.of_str("unit test"))
+        assert gz[30] == 0
+
+        // Round-trips cleanly with inflate_all.
+        assert bytes_eq(inflate_all(gz, WINDOW_BITS_GZIP)?, payload)
+
+        // Reset + clear header reverts to default FLG=0 header.
+        def.reset()?
+        def.set_gzip_header(.None)?
+        let out2 = std.bytes.Bytes.zeroed(256)
+        let dst2 = out2.slice_mut(0, 256)
+        let r2 = def.step(payload, mut dst2, .Finish)?
+        assert r2.status == .StreamEnd
+        let gz2 = out2.view_range(0, r2.written)
+        assert gz2[0] == 0x1F && gz2[1] == 0x8B && gz2[3] == 0
+
+        // set_gzip_header on non-gzip stream fails with StreamError.
+        let raw_def = Deflater.new(6, WINDOW_BITS_ZLIB)?
+        defer raw_def.release()
+        assert_zerr(try raw_def.set_gzip_header(.Some(GzipHeader {})), .StreamError)
+    }
+}
+
+test "zlib preset dictionary triggers NeedDict and round-trips" {
+    provide { Zlib } {
+        let dict = std.bytes.of_str("common-dictionary-prefix-shared-across-payloads-0123456789abcdef")
+        let expected_adler = adler32(dict)
+        let payload = std.bytes.of_str(
+            "common-dictionary-prefix-shared-across-payloads-0123456789abcdef::tail"
+        )
+
+        let def = Deflater.new(9, WINDOW_BITS_ZLIB)?
+        defer def.close()?
+        def.set_dictionary(dict)?
+        assert def.stats()?.adler == expected_adler
+
+        let buf = std.bytes.Bytes.zeroed(512)
+        let dst = buf.slice_mut(0, 512)
+        let dr = def.step(payload, mut dst, .Finish)?
+        assert dr.status == .StreamEnd
+        let compressed = buf.view_range(0, dr.written)
+        assert compressed.len() < payload.len()
+
+        // One-shot inflate_all reports ZlibError.NeedDict honestly.
+        assert_zerr(try inflate_all(compressed, WINDOW_BITS_ZLIB), .NeedDict)
+
+        // Streaming inflate emits StepStatus.NeedDict with matching dictionary Adler-32.
+        let inf = Inflater.new(WINDOW_BITS_ZLIB)?
+        defer inf.close()?
+        let out = std.bytes.Bytes.zeroed(512)
+        let odst = out.slice_mut(0, 512)
+        let r1 = inf.step(compressed, mut odst, .NoFlush)?
+        assert r1.status == .NeedDict
+        assert r1.adler == expected_adler
+        assert r1.consumed == 6
+        assert r1.written == 0
+
+        // Wrong dictionary is rejected with DataError.
+        assert_zerr(try inf.set_dictionary(std.bytes.of_str("wrong-dict")), .DataError)
+
+        // Correct dictionary allows decompression of the remaining bytes.
+        inf.set_dictionary(dict)?
+        let r2 = inf.step(compressed[r1.consumed..compressed.len()], mut odst, .Finish)?
+        assert r2.status == .StreamEnd
+        assert r2.written == payload.len()
+        assert bytes_eq(out.view_range(0, r2.written), payload)
+
+        // Confirm Blood std.compress.deflate.inflate_zlib rejects preset dicts
+        // with UnsupportedDictionary (the exact reason port_zlib wraps libz).
+        let std_res = try std.compress.deflate.inflate_zlib(
+            compressed,
+            std.compress.deflate.Options.default()
+        )
+        match std_res {
+            .Ok(_) => assert false
+            .Err(e) => match e {
+                std.compress.deflate.Error.UnsupportedDictionary => assert true
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "mszip 32 KiB cross-block raw preset dictionary round-trip" {
+    provide { Zlib } {
+        // Block 0 is a full 32 KiB history window; block 1 copies slices from
+        // block 0 so raw DEFLATE emits real back-references into the dictionary.
+        let block0 = make_pattern(MAX_DICTIONARY_LEN, 101)
+        let block1_b = std.bytes.Bytes.with_capacity(4096)
+        block1_b.push_bytes(block0.view_range(512, 1536))
+        block1_b.push_str("::bridge::")
+        block1_b.push_bytes(block0.view_range(20_000, 22_000))
+        let block1 = std.bytes.Bytes.into_vec(move block1_b)
+
+        // Compress block 1 with raw DEFLATE (-15) seeded with block 0.
+        let def = Deflater.new(6, WINDOW_BITS_RAW)?
+        defer def.close()?
+        def.set_dictionary(block0)?
+        let cbuf = std.bytes.Bytes.zeroed(8192)
+        let cdst = cbuf.slice_mut(0, 8192)
+        let dr = def.step(block1, mut cdst, .Finish)?
+        assert dr.status == .StreamEnd
+        let comp1 = cbuf.view_range(0, dr.written)
+        // Must actually compress using the dictionary (far smaller than ~3 KiB).
+        assert comp1.len() < 128
+
+        // Without the dictionary, raw inflate cannot reconstruct block 1.
+        assert_zerr(try inflate_all(comp1, WINDOW_BITS_RAW), .DataError)
+
+        // Seed raw inflater with block 0 before stepping and decode in 3-byte chunks.
+        let inf = Inflater.new(WINDOW_BITS_RAW)?
+        defer inf.close()?
+        inf.set_dictionary(block0)?
+        let out = std.bytes.Bytes.new()
+        let scratch = std.bytes.Bytes.zeroed(7)
+        let off: u64 = 0
+        loop {
+            let end = if comp1.len() - off < 3 { comp1.len() } else { off + 3 }
+            let dst = scratch.slice_mut(0, 7)
+            let r = inf.step(comp1[off..end], mut dst, .NoFlush)?
+            off += r.consumed
+            if r.written > 0 {
+                out.push_bytes(scratch.view_range(0, r.written))
+            }
+            if r.status == .StreamEnd { break }
+        }
+        assert inf.stats()?.total_out == block1.len()
+        assert bytes_eq(out.view_of(), block1)
+    }
+}
+
+test "reset deflate params stats and errors" {
+    provide { Zlib } {
+        let p1 = make_pattern(3000, 1)
+        let p2 = make_pattern(1500, 999)
+
+        // Reuse one Deflater across reset() and one Inflater across reset_with_window().
+        let def = Deflater.new(6, WINDOW_BITS_ZLIB)?
+        defer def.close()?
+        let b1 = std.bytes.Bytes.zeroed(8192)
+        let d1 = b1.slice_mut(0, 8192)
+        let r1 = def.step(p1, mut d1, .Finish)?
+        assert r1.status == .StreamEnd
+        assert def.stats()?.total_in == p1.len()
+        assert def.stats()?.total_out == r1.written
+        let c1_b = std.bytes.Bytes.new()
+        c1_b.push_bytes(b1.view_range(0, r1.written))
+        let c1_vec = std.bytes.Bytes.into_vec(move c1_b)
+
+        def.reset()?
+        assert def.stats()?.total_in == 0
+        assert def.stats()?.total_out == 0
+
+        // Change level/strategy dynamically via set_params (including mid-stream).
+        let p2_out = std.bytes.Bytes.new()
+        let pr0_dst = b1.slice_mut(0, 8192)
+        let pr0 = def.set_params(1, .HuffmanOnly, mut pr0_dst)?
+        assert !pr0.needs_flush
+        if pr0.written > 0 {
+            p2_out.push_bytes(b1.view_range(0, pr0.written))
+        }
+        let s1_dst = b1.slice_mut(0, 8192)
+        let s1 = def.step(p2.view_range(0, 750), mut s1_dst, .NoFlush)?
+        if s1.written > 0 {
+            p2_out.push_bytes(b1.view_range(0, s1.written))
+        }
+        // Switch mid-stream to level 0 (stored): first with empty buffer to
+        // verify non-fatal needs_flush (Z_BUF_ERROR), then with space to finish.
+        let empty_dst: Vec<u8> = []
+        let pr_zero = def.set_params(0, .Default, mut empty_dst)?
+        assert pr_zero.written == 0
+        if pr_zero.needs_flush {
+            let pr1_dst = b1.slice_mut(0, 8192)
+            let pr1 = def.set_params(0, .Default, mut pr1_dst)?
+            if pr1.written > 0 {
+                p2_out.push_bytes(b1.view_range(0, pr1.written))
+            }
+            assert !pr1.needs_flush
+        }
+        // Invalid level fails with StreamError.
+        let bad_dst = b1.slice_mut(0, 8192)
+        assert_zerr(try def.set_params(42, .Default, mut bad_dst), .StreamError)
+
+        let s2_dst = b1.slice_mut(0, 8192)
+        let s2 = def.step(p2.view_range(s1.consumed, p2.len()), mut s2_dst, .Finish)?
+        assert s2.status == .StreamEnd
+        if s2.written > 0 {
+            p2_out.push_bytes(b1.view_range(0, s2.written))
+        }
+        let c2_vec = std.bytes.Bytes.into_vec(move p2_out)
+        let raw_c = deflate_all(p2, 6, WINDOW_BITS_RAW)?
+
+        let inf = Inflater.new(WINDOW_BITS_ZLIB)?
+        defer inf.close()?
+        let out = Vec.zeroed_u8(4096)
+        let ir1 = inf.step(c1_vec, mut out, .Finish)?
+        assert ir1.status == .StreamEnd
+        assert bytes_eq(out.view_range(0, ir1.written), p1)
+
+        inf.reset()?
+        assert inf.stats()?.total_out == 0
+        let ir2 = inf.step(c2_vec, mut out, .Finish)?
+        assert ir2.status == .StreamEnd
+        assert bytes_eq(out.view_range(0, ir2.written), p2)
+
+        inf.reset_with_window(WINDOW_BITS_RAW)?
+        let ir3 = inf.step(raw_c, mut out, .Finish)?
+        assert ir3.status == .StreamEnd
+        assert bytes_eq(out.view_range(0, ir3.written), p2)
+
+        // Invalid window_bits -> StreamError; corrupt input -> DataError; truncated -> BufError.
+        let bad_inf_res = try Inflater.new(99)
+        match bad_inf_res {
+            .Ok(bad_inf) => {
+                bad_inf.release()
+                assert false
+            }
+            .Err(e) => assert e == .StreamError
+        }
+        let bad_def_res = try Deflater.new(6, 99)
+        match bad_def_res {
+            .Ok(bad_def) => {
+                bad_def.release()
+                assert false
+            }
+            .Err(e) => assert e == .StreamError
+        }
+        assert_zerr(try Strategy.from_i32(99), .StreamError)
+        assert_zerr(try Flush.from_i32(-1), .StreamError)
+        let junk: Vec<u8> = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        assert_zerr(try inflate_all(junk, WINDOW_BITS_ZLIB), .DataError)
+        let trunc = c1_vec.view_range(0, c1_vec.len() / 2)
+        assert_zerr(try inflate_all(trunc, WINDOW_BITS_ZLIB), .BufError)
+
+        // Closing an unfinished Deflater after feeding data returns DataError
+        // while still freeing memory cleanly.
+        let unfinished = Deflater.new(6, WINDOW_BITS_ZLIB)?
+        let step_res = try unfinished.step(p1, mut out, .NoFlush)
+        match step_res {
+            .Ok(_) => assert_zerr(try unfinished.close(), .DataError)
+            .Err(_) => {
+                unfinished.release()
+                assert false
+            }
+        }
+
+        // Verify all ZlibError, Strategy, and Flush enum mappings.
+        assert map_error(Z_STREAM_ERROR) == .StreamError
+        assert map_error(Z_DATA_ERROR) == .DataError
+        assert map_error(Z_MEM_ERROR) == .MemError
+        assert map_error(Z_BUF_ERROR) == .BufError
+        assert map_error(Z_VERSION_ERROR) == .VersionError
+        assert map_error(Z_NEED_DICT) == .NeedDict
+        for s in 0..=4 {
+            assert Strategy.from_i32(s.to_i32())?.to_i32() == s.to_i32()
+        }
+        for f in 0..=6 {
+            assert Flush.from_i32(f.to_i32())?.to_i32() == f.to_i32()
+        }
+    }
+}
+
+test "invalid null handles fail cleanly and release is safe" {
+    provide { std.Unsafe } {
+        provide { Zlib } {
+            let null_def = Deflater.from_raw(0)
+            assert !null_def.is_valid()
+            assert null_def.raw_handle() == 0
+            let in_buf: Vec<u8> = [0, 0, 0, 0]
+            let out_buf: Vec<u8> = [0, 0, 0, 0]
+            assert_zerr(try null_def.step(in_buf, mut out_buf, .Finish), .InvalidHandle)
+            assert_zerr(try null_def.set_dictionary(in_buf), .InvalidHandle)
+            assert_zerr(try null_def.set_gzip_header(.None), .InvalidHandle)
+            assert_zerr(try null_def.set_params(1, .Default, mut out_buf), .InvalidHandle)
+            assert_zerr(try null_def.reset(), .InvalidHandle)
+            assert_zerr(try null_def.stats(), .InvalidHandle)
+            assert_zerr(try null_def.close(), .InvalidHandle)
+            Deflater.from_raw(0).release()
+
+            let null_inf = Inflater.from_raw(0)
+            assert !null_inf.is_valid()
+            assert null_inf.raw_handle() == 0
+            assert_zerr(try null_inf.step(in_buf, mut out_buf, .NoFlush), .InvalidHandle)
+            assert_zerr(try null_inf.set_dictionary(in_buf), .InvalidHandle)
+            assert_zerr(try null_inf.reset(), .InvalidHandle)
+            assert_zerr(try null_inf.reset_with_window(WINDOW_BITS_RAW), .InvalidHandle)
+            assert_zerr(try null_inf.stats(), .InvalidHandle)
+            assert_zerr(try null_inf.close(), .InvalidHandle)
+            Inflater.from_raw(0).release()
+
+            // Round-trip live handles through into_raw / from_raw.
+            let live_def = Deflater.new(6, WINDOW_BITS_ZLIB)?
+            let def_raw = live_def.into_raw()
+            assert def_raw != 0
+            let restored_def = Deflater.from_raw(def_raw)
+            assert restored_def.is_valid()
+            restored_def.close()?
+
+            let live_inf = Inflater.new(WINDOW_BITS_ZLIB)?
+            let inf_raw = live_inf.into_raw()
+            assert inf_raw != 0
+            let restored_inf = Inflater.from_raw(inf_raw)
+            assert restored_inf.is_valid()
+            restored_inf.close()?
+        }
+    }
+}
+
+test "cross-check std.compress and std.hash.crc32 parity" {
+    provide { Zlib } {
+        let payload = make_pattern(3500, 42)
+
+        // std.hash.crc32 & std.compress.deflate.adler32 match libz.
+        let digits = std.bytes.of_str("123456789")
+        assert std.hash.crc32(digits) == crc32(digits)
+        assert std.hash.crc32(payload) == crc32(payload)
+        assert std.compress.deflate.adler32(digits) == adler32(digits)
+        assert std.compress.deflate.adler32(payload) == adler32(payload)
+
+        // std.compress.deflate (raw and zlib) interop with port_zlib both ways.
+        let std_raw = std.compress.deflate.deflate(payload)
+        assert bytes_eq(inflate_all(std_raw, WINDOW_BITS_RAW)?, payload)
+        let libz_raw = deflate_all(payload, 6, WINDOW_BITS_RAW)?
+        let std_raw_dec = std.compress.deflate.inflate_raw(libz_raw, payload.len() + 16)?
+        assert bytes_eq(std_raw_dec, payload)
+
+        let std_zlib = std.compress.deflate.deflate_zlib(payload)
+        assert bytes_eq(inflate_all(std_zlib, WINDOW_BITS_ZLIB)?, payload)
+        let libz_zlib = compress2(payload, 6)?
+        let std_zlib_dec = std.compress.deflate.inflate_zlib(
+            libz_zlib,
+            std.compress.deflate.Options.default()
+        )?
+        assert bytes_eq(std_zlib_dec, payload)
+
+        // std.compress.gzip interop with port_zlib both ways.
+        let std_gz = std.compress.gzip.compress(payload)
+        assert bytes_eq(inflate_all(std_gz, WINDOW_BITS_GZIP)?, payload)
+        let libz_gz = deflate_all(payload, 6, WINDOW_BITS_GZIP)?
+        let std_gz_dec = std.compress.gzip.decompress(libz_gz, payload.len() + 16)?
+        assert bytes_eq(std_gz_dec, payload)
+
+        // std.compress.zstd compiles and round-trips (no libz equivalent).
+        let zstd_packed = std.compress.zstd.compress(payload)
+        assert zstd_packed.len() < payload.len()
+        let zstd_dec = std.compress.zstd.decompress(zstd_packed, payload.len() + 16)?
+        assert bytes_eq(zstd_dec, payload)
+    }
+}
