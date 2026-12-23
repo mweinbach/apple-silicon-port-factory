@@ -1,11 +1,9 @@
 //! PE32+ parsing helpers for the Alan Wake 2 hybrid loader.
 //!
-//! Built on top of `goblin` for the DOS/COFF/optional headers and the section
-//! table; the data directories that the loader needs (base relocations,
-//! imports, delay-load imports, exports incl. forwarders, TLS, `.pdata`, load
-//! config) are parsed here directly because goblin either does not expose them
-//! (delay imports, TLS callbacks, relocation blocks) or parses them eagerly in a
-//! way that fails on some real-world DLLs.
+//! Parses DOS/COFF/optional headers, the section table, and the data directories
+//! that the loader needs (base relocations, imports, delay-load imports, exports
+//! incl. forwarders, TLS, `.pdata`, load config) directly without eager parsing
+//! of unrelated tables.
 //!
 //! Everything here is pure data parsing: no memory mapping, no OS calls, so the
 //! crate builds and tests on any host (native arm64 included).
@@ -492,19 +490,172 @@ pub struct Pe<'a> {
 }
 
 fn rd_u16(d: &[u8], o: usize) -> Result<u16> {
-    d.get(o..o + 2)
+    o.checked_add(2)
+        .and_then(|end| d.get(o..end))
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .ok_or_else(|| anyhow!("read u16 out of bounds at 0x{o:x}"))
 }
 fn rd_u32(d: &[u8], o: usize) -> Result<u32> {
-    d.get(o..o + 4)
+    o.checked_add(4)
+        .and_then(|end| d.get(o..end))
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .ok_or_else(|| anyhow!("read u32 out of bounds at 0x{o:x}"))
 }
 fn rd_u64(d: &[u8], o: usize) -> Result<u64> {
-    d.get(o..o + 8)
+    o.checked_add(8)
+        .and_then(|end| d.get(o..end))
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
         .ok_or_else(|| anyhow!("read u64 out of bounds at 0x{o:x}"))
+}
+
+const SIZEOF_DOS_HEADER: usize = 0x40;
+const SIZEOF_COFF_HEADER: usize = 20;
+const SIZEOF_SECTION_HEADER: usize = 40;
+const SIZEOF_COFF_SYMBOL: usize = 18;
+
+struct ParsedCoff {
+    machine: u16,
+    number_of_sections: u16,
+    pointer_to_symbol_table: u32,
+    number_of_symbols: u32,
+    size_of_optional_header: u16,
+    characteristics: u16,
+    opt_off: usize,
+    opt_magic: Option<u16>,
+}
+
+fn parse_coff(data: &[u8]) -> Result<ParsedCoff> {
+    if data.len() < SIZEOF_DOS_HEADER || rd_u16(data, 0)? != 0x5a4d {
+        bail!("PE header: missing or truncated MZ DOS header");
+    }
+    let pe_off = rd_u32(data, 0x3c)? as usize;
+    if pe_off < SIZEOF_DOS_HEADER {
+        bail!("PE header: e_lfanew (0x{pe_off:x}) overlaps DOS header");
+    }
+    let sig = rd_u32(data, pe_off).context("PE header: truncated signature")?;
+    if sig != 0x0000_4550 {
+        bail!("PE header: invalid PE signature 0x{sig:08x}");
+    }
+    let coff_off = pe_off
+        .checked_add(4)
+        .ok_or_else(|| anyhow!("PE header: offset overflow"))?;
+    let opt_off = coff_off
+        .checked_add(SIZEOF_COFF_HEADER)
+        .ok_or_else(|| anyhow!("PE header: offset overflow"))?;
+    if opt_off > data.len() {
+        bail!("PE header: truncated COFF header");
+    }
+    let size_of_optional_header = rd_u16(data, coff_off + 16)?;
+    let opt_magic = if size_of_optional_header > 0 {
+        let magic = rd_u16(data, opt_off).context("PE header: truncated optional header magic")?;
+        if !matches!(
+            magic,
+            IMAGE_NT_OPTIONAL_HDR32_MAGIC | IMAGE_NT_OPTIONAL_HDR64_MAGIC
+        ) {
+            bail!("PE header: unsupported optional header magic 0x{magic:04x}");
+        }
+        let min_opt = if magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+            112
+        } else {
+            96
+        };
+        if opt_off.checked_add(min_opt).is_none_or(|end| end > data.len()) {
+            bail!("PE header: truncated optional header");
+        }
+        Some(magic)
+    } else {
+        None
+    };
+    Ok(ParsedCoff {
+        machine: rd_u16(data, coff_off)?,
+        number_of_sections: rd_u16(data, coff_off + 2)?,
+        pointer_to_symbol_table: rd_u32(data, coff_off + 8)?,
+        number_of_symbols: rd_u32(data, coff_off + 12)?,
+        size_of_optional_header,
+        characteristics: rd_u16(data, coff_off + 18)?,
+        opt_off,
+        opt_magic,
+    })
+}
+
+fn decode_coff_b64_offset(raw: &[u8]) -> Option<usize> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let mut acc = 0usize;
+    for &b in &raw[..end] {
+        let d = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as usize;
+        acc = acc.checked_shl(6)?.checked_add(d)?;
+    }
+    Some(acc)
+}
+
+fn parse_section_name(data: &[u8], raw: &[u8; 8], strtab_off: usize) -> Result<String> {
+    if raw[0] == b'/' && strtab_off != 0 {
+        let idx = if raw[1] == b'/' {
+            decode_coff_b64_offset(&raw[2..])
+                .ok_or_else(|| anyhow!("PE section table: invalid indirect section name"))?
+        } else {
+            let end = raw[1..].iter().position(|&b| b == 0).unwrap_or(7);
+            std::str::from_utf8(&raw[1..1 + end])
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| anyhow!("PE section table: invalid indirect section name"))?
+        };
+        let start = strtab_off
+            .checked_add(idx)
+            .ok_or_else(|| anyhow!("PE section table: string table offset overflow"))?;
+        let tail = data
+            .get(start..)
+            .ok_or_else(|| anyhow!("PE section table: string table offset out of bounds"))?;
+        let nul = tail
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| anyhow!("PE section table: unterminated string table entry"))?;
+        return Ok(String::from_utf8_lossy(&tail[..nul]).into_owned());
+    }
+    let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    Ok(String::from_utf8_lossy(&raw[..nul]).into_owned())
+}
+
+fn parse_sections(data: &[u8], coff: &ParsedCoff) -> Result<Vec<Section>> {
+    let nsections = coff.number_of_sections as usize;
+    let start = coff
+        .opt_off
+        .checked_add(coff.size_of_optional_header as usize)
+        .ok_or_else(|| anyhow!("PE section table: offset overflow"))?;
+    let total = nsections
+        .checked_mul(SIZEOF_SECTION_HEADER)
+        .ok_or_else(|| anyhow!("PE section table: size overflow"))?;
+    if start.checked_add(total).is_none_or(|end| end > data.len()) {
+        bail!("PE section table: truncated ({nsections} sections at 0x{start:x})");
+    }
+    let strtab_off = if coff.pointer_to_symbol_table != 0 {
+        (coff.pointer_to_symbol_table as usize).saturating_add(
+            (coff.number_of_symbols as usize).saturating_mul(SIZEOF_COFF_SYMBOL),
+        )
+    } else {
+        0
+    };
+    let mut sections = Vec::with_capacity(nsections);
+    for i in 0..nsections {
+        let o = start + i * SIZEOF_SECTION_HEADER;
+        let raw_name: [u8; 8] = data[o..o + 8].try_into().unwrap();
+        sections.push(Section {
+            name: parse_section_name(data, &raw_name, strtab_off)?,
+            virtual_size: rd_u32(data, o + 8)?,
+            rva: rd_u32(data, o + 12)?,
+            raw_size: rd_u32(data, o + 16)?,
+            raw_offset: rd_u32(data, o + 20)?,
+            characteristics: rd_u32(data, o + 36)?,
+        });
+    }
+    Ok(sections)
 }
 
 impl<'a> Pe<'a> {
@@ -519,29 +670,20 @@ impl<'a> Pe<'a> {
     }
 
     pub fn parse_with_layout(data: &'a [u8], layout: Layout) -> Result<Self> {
-        let hdr = goblin::pe::header::Header::parse(data).context("goblin: PE header")?;
-        let opt = hdr
-            .optional_header
+        let coff = parse_coff(data)?;
+        let magic = coff
+            .opt_magic
             .ok_or_else(|| anyhow!("PE has no optional header"))?;
-        if opt.standard_fields.magic != goblin::pe::optional_header::MAGIC_64 {
+        if magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || coff.machine != IMAGE_FILE_MACHINE_AMD64 {
             return Err(WrongArchError {
-                machine: hdr.coff_header.machine,
-                magic: opt.standard_fields.magic,
+                machine: coff.machine,
+                magic,
             }
             .into());
         }
-        if hdr.coff_header.machine != IMAGE_FILE_MACHINE_AMD64 {
-            return Err(WrongArchError {
-                machine: hdr.coff_header.machine,
-                magic: opt.standard_fields.magic,
-            }
-            .into());
-        }
-        let wf = &opt.windows_fields;
-        let pe_off = hdr.dos_header.pe_pointer as usize;
-        let opt_off = pe_off + 4 + goblin::pe::header::SIZEOF_COFF_HEADER;
+        let opt_off = coff.opt_off;
         // PE32+ optional header: data directories start at +112.
-        let nrva = (wf.number_of_rva_and_sizes as usize).min(16);
+        let nrva = (rd_u32(data, opt_off + 108)? as usize).min(16);
         let mut data_dirs = [DataDirectory::default(); 16];
         for (i, dd) in data_dirs.iter_mut().enumerate().take(nrva) {
             let o = opt_off + 112 + i * 8;
@@ -551,43 +693,25 @@ impl<'a> Pe<'a> {
             };
         }
         let headers = Headers {
-            machine: hdr.coff_header.machine,
-            characteristics: hdr.coff_header.characteristics,
-            image_base: wf.image_base as u64,
-            entry_rva: opt.standard_fields.address_of_entry_point as u32,
-            section_alignment: wf.section_alignment as u32,
-            file_alignment: wf.file_alignment as u32,
-            size_of_image: wf.size_of_image as u32,
-            size_of_headers: wf.size_of_headers as u32,
-            subsystem: wf.subsystem as u16,
-            dll_characteristics: wf.dll_characteristics as u16,
-            stack_reserve: wf.size_of_stack_reserve as u64,
-            stack_commit: wf.size_of_stack_commit as u64,
-            heap_reserve: wf.size_of_heap_reserve as u64,
-            heap_commit: wf.size_of_heap_commit as u64,
-            major_os_version: wf.major_operating_system_version as u16,
-            minor_os_version: wf.minor_operating_system_version as u16,
+            machine: coff.machine,
+            characteristics: coff.characteristics,
+            image_base: rd_u64(data, opt_off + 24)?,
+            entry_rva: rd_u32(data, opt_off + 16)?,
+            section_alignment: rd_u32(data, opt_off + 32)?,
+            file_alignment: rd_u32(data, opt_off + 36)?,
+            size_of_image: rd_u32(data, opt_off + 56)?,
+            size_of_headers: rd_u32(data, opt_off + 60)?,
+            subsystem: rd_u16(data, opt_off + 68)?,
+            dll_characteristics: rd_u16(data, opt_off + 70)?,
+            stack_reserve: rd_u64(data, opt_off + 72)?,
+            stack_commit: rd_u64(data, opt_off + 80)?,
+            heap_reserve: rd_u64(data, opt_off + 88)?,
+            heap_commit: rd_u64(data, opt_off + 96)?,
+            major_os_version: rd_u16(data, opt_off + 40)?,
+            minor_os_version: rd_u16(data, opt_off + 42)?,
             data_dirs,
         };
-        let mut off = opt_off + hdr.coff_header.size_of_optional_header as usize;
-        let goblin_sections = hdr
-            .coff_header
-            .sections(data, &mut off)
-            .context("goblin: section table")?;
-        let sections = goblin_sections
-            .iter()
-            .map(|s| Section {
-                name: s
-                    .name()
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&s.name).trim_end_matches('\0').to_string()),
-                rva: s.virtual_address,
-                virtual_size: s.virtual_size,
-                raw_offset: s.pointer_to_raw_data,
-                raw_size: s.size_of_raw_data,
-                characteristics: s.characteristics,
-            })
-            .collect();
+        let sections = parse_sections(data, &coff)?;
         Ok(Pe {
             data,
             layout,
@@ -1366,20 +1490,15 @@ pub struct ClrInspection {
 /// Inspect a raw PE file (supporting both 32-bit PE32 `0x10b` AnyCPU assemblies and
 /// 64-bit PE32+ `0x20b` assemblies) for a `.NET` / CLR `IMAGE_COR20_HEADER`.
 pub fn inspect_clr_bytes(data: &[u8]) -> Result<Option<ClrInspection>> {
-    let hdr = goblin::pe::header::Header::parse(data).context("goblin: PE header")?;
-    let Some(opt) = hdr.optional_header else {
+    let coff = parse_coff(data)?;
+    let Some(magic) = coff.opt_magic else {
         return Ok(None);
     };
-    let is_pe32_plus = match opt.standard_fields.magic {
-        goblin::pe::optional_header::MAGIC_64 => true,
-        goblin::pe::optional_header::MAGIC_32 => false,
-        _ => return Ok(None),
-    };
-    let pe_off = hdr.dos_header.pe_pointer as usize;
-    let opt_off = pe_off + 4 + goblin::pe::header::SIZEOF_COFF_HEADER;
+    let is_pe32_plus = magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    let opt_off = coff.opt_off;
     // Data directories start at +112 in PE32+ and +96 in PE32.
     let dd_base = opt_off + if is_pe32_plus { 112 } else { 96 };
-    let nrva = (opt.windows_fields.number_of_rva_and_sizes as usize).min(16);
+    let nrva = (rd_u32(data, dd_base - 4)? as usize).min(16);
     if nrva <= IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR {
         return Ok(None);
     }
@@ -1392,26 +1511,21 @@ pub fn inspect_clr_bytes(data: &[u8]) -> Result<Option<ClrInspection>> {
         return Ok(None);
     }
 
-    let mut sec_off = opt_off + hdr.coff_header.size_of_optional_header as usize;
-    let goblin_sections = hdr
-        .coff_header
-        .sections(data, &mut sec_off)
-        .context("goblin: section table")?;
-    let size_of_headers = opt.windows_fields.size_of_headers as u32;
+    let sections = parse_sections(data, &coff)?;
+    let size_of_headers = rd_u32(data, opt_off + 60)?;
 
     let rva_to_off = |rva: u32| -> Option<usize> {
         if rva < size_of_headers {
             return ((rva as usize) < data.len()).then_some(rva as usize);
         }
-        let s = goblin_sections.iter().find(|s| {
-            rva >= s.virtual_address
-                && rva < s.virtual_address + s.size_of_raw_data.max(s.virtual_size)
-        })?;
-        let delta = rva - s.virtual_address;
-        if delta >= s.size_of_raw_data {
+        let s = sections
+            .iter()
+            .find(|s| rva >= s.rva && rva < s.rva + s.raw_size.max(s.virtual_size))?;
+        let delta = rva - s.rva;
+        if delta >= s.raw_size {
             return None;
         }
-        Some(s.pointer_to_raw_data as usize + delta as usize)
+        Some(s.raw_offset as usize + delta as usize)
     };
 
     let clr_file_off = rva_to_off(clr_dir.rva)
@@ -1432,8 +1546,8 @@ pub fn inspect_clr_bytes(data: &[u8]) -> Result<Option<ClrInspection>> {
         None
     };
 
-    let machine = hdr.coff_header.machine;
-    let is_dll = hdr.coff_header.characteristics & IMAGE_FILE_DLL != 0;
+    let machine = coff.machine;
+    let is_dll = coff.characteristics & IMAGE_FILE_DLL != 0;
     let mode = header.execution_mode(machine);
 
     Ok(Some(ClrInspection {
@@ -1452,19 +1566,14 @@ pub fn inspect_clr_bytes(data: &[u8]) -> Result<Option<ClrInspection>> {
 /// instead of rejecting the x86-64 precompiled code. Returns `Ok(true)` if an R2R header was
 /// present and stripped.
 pub fn strip_ready_to_run_header(data: &mut [u8]) -> Result<bool> {
-    let hdr = goblin::pe::header::Header::parse(data).context("goblin: PE header")?;
-    let Some(opt) = hdr.optional_header else {
+    let coff = parse_coff(data)?;
+    let Some(magic) = coff.opt_magic else {
         return Ok(false);
     };
-    let is_pe32_plus = match opt.standard_fields.magic {
-        goblin::pe::optional_header::MAGIC_64 => true,
-        goblin::pe::optional_header::MAGIC_32 => false,
-        _ => return Ok(false),
-    };
-    let pe_off = hdr.dos_header.pe_pointer as usize;
-    let opt_off = pe_off + 4 + goblin::pe::header::SIZEOF_COFF_HEADER;
+    let is_pe32_plus = magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    let opt_off = coff.opt_off;
     let dd_base = opt_off + if is_pe32_plus { 112 } else { 96 };
-    let nrva = (opt.windows_fields.number_of_rva_and_sizes as usize).min(16);
+    let nrva = (rd_u32(data, dd_base - 4)? as usize).min(16);
     if nrva <= IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR {
         return Ok(false);
     }
@@ -1475,26 +1584,22 @@ pub fn strip_ready_to_run_header(data: &mut [u8]) -> Result<bool> {
         return Ok(false);
     }
 
-    let mut sec_off = opt_off + hdr.coff_header.size_of_optional_header as usize;
-    let goblin_sections = hdr
-        .coff_header
-        .sections(data, &mut sec_off)
-        .context("goblin: section table")?;
-    let size_of_headers = opt.windows_fields.size_of_headers as u32;
+    let sections = parse_sections(data, &coff)?;
+    let size_of_headers = rd_u32(data, opt_off + 60)?;
     let clr_file_off = if clr_rva < size_of_headers {
         clr_rva as usize
     } else {
-        let Some(s) = goblin_sections.iter().find(|s| {
-            clr_rva >= s.virtual_address
-                && clr_rva < s.virtual_address + s.size_of_raw_data.max(s.virtual_size)
-        }) else {
+        let Some(s) = sections
+            .iter()
+            .find(|s| clr_rva >= s.rva && clr_rva < s.rva + s.raw_size.max(s.virtual_size))
+        else {
             return Ok(false);
         };
-        let delta = clr_rva - s.virtual_address;
-        if delta >= s.size_of_raw_data {
+        let delta = clr_rva - s.rva;
+        if delta >= s.raw_size {
             return Ok(false);
         }
-        s.pointer_to_raw_data as usize + delta as usize
+        s.raw_offset as usize + delta as usize
     };
     if clr_file_off + 72 > data.len() {
         return Ok(false);
@@ -2120,5 +2225,40 @@ mod tests {
         assert_eq!(b.ordinal, 1);
         assert_eq!(a.target, ExportTarget::Rva(0x1040));
         assert_eq!(b.target, ExportTarget::Rva(0x1040));
+    }
+
+    #[test]
+    fn parse_rejects_bad_headers_and_resolves_long_section_name() {
+        let w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        assert!(Pe::parse(b"MZ").is_err());
+        let mut bad_lfanew = vec![0u8; 0x200];
+        bad_lfanew[0..2].copy_from_slice(b"MZ");
+        w32(&mut bad_lfanew, 0x3c, 0x20);
+        assert!(Pe::parse(&bad_lfanew).is_err());
+
+        let mut bad_sig = vec![0u8; 0x200];
+        bad_sig[0..2].copy_from_slice(b"MZ");
+        w32(&mut bad_sig, 0x3c, 0x80);
+        bad_sig[0x80..0x84].copy_from_slice(b"NE\0\0");
+        assert!(Pe::parse(&bad_sig).is_err());
+
+        let mut img = vec![0u8; 0x400];
+        img[0..2].copy_from_slice(b"MZ");
+        w32(&mut img, 0x3c, 0x80);
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        w16(&mut img, coff, IMAGE_FILE_MACHINE_AMD64);
+        w16(&mut img, coff + 2, 1);
+        w32(&mut img, coff + 8, 0x200); // pointer_to_symbol_table
+        w32(&mut img, coff + 12, 1); // number_of_symbols -> strtab at 0x212
+        w16(&mut img, coff + 16, 112); // size_of_optional_header (no data dirs)
+        let opt = coff + 20;
+        w16(&mut img, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        let sec = opt + 112;
+        img[sec..sec + 8].copy_from_slice(b"/4\0\0\0\0\0\0");
+        img[0x212 + 4..0x212 + 14].copy_from_slice(b".eh_frame\0");
+        let pe = Pe::parse(&img).unwrap();
+        assert_eq!(pe.sections[0].name, ".eh_frame");
     }
 }
