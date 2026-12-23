@@ -1,0 +1,542 @@
+namespace dxil_parse
+
+// Semantic verification beyond LLVM type equality (port of `native_dxil/verify.rs`).
+// Validates every instruction (including unreachable blocks that later passes
+// might drop). Unknown DXIL operations never become zeroes or ignored writes;
+// they fail honestly with `DxilParseError.Unsupported`.
+//
+// Scope boundary: `bindings.rs` (physical root-signature slot layout),
+// `guards.rs` (PHI undef edge proofs), `memory::layout` / `barrier::check_convergence`,
+// `optimize::select_lanes`, and `raster_order::Layout::check` stay deferred to
+// later packages. `verify_check` calls `verify_ordinary` and rejects any shader
+// carrying an unproved undef PHI edge (`Unsupported`) rather than loosening checks.
+
+/// Symbolic usage summary for one declared resource or direct-heap selection.
+@derive(Copy, Eq, Show)
+pub struct ResourceUsage {
+    pub class: dxbc_core.DescriptorRangeType
+    pub kind: ResourceKind
+    pub is_heap: bool
+    pub nonuniform: bool
+    pub read: bool
+    pub write: bool
+    pub atomic: bool
+    pub sampled: bool
+    pub texel_load: bool
+    pub raster_ordered: bool
+    pub globally_coherent: bool
+    pub counter: bool
+    pub comparison: bool
+}
+
+/// Unannotated handle provenance produced by `createHandleFromBinding` (217)
+/// or `createHandleFromHeap` (218).
+@derive(Copy, Eq, Show)
+pub enum PendingHandle {
+    Declared(u64)
+    Heap {
+        sampler: bool
+        nonuniform: bool
+    }
+}
+
+/// Record of an explicit `Undef` incoming operand observed on a `PHI` node.
+@derive(Copy, Eq, Show)
+pub struct UndefPhiEdge {
+    pub loc: Location
+    pub result: Option<u64>
+    pub predecessor: u64
+    pub value: u64
+}
+
+/// Symbolic verification output (lightweight front-end counterpart to `bindings::Plan`).
+pub struct VerifyPlan {
+    pub root_flags: Option<u32>
+    pub access: Vec<ResourceUsage>
+    pub handles: Map<u64, u64>
+    pub pending: Map<u64, PendingHandle>
+    pub counter_handles: Set<u64>
+    pub load_lanes: Map<u64, u32>
+    pub order: Vec<u64>
+    pub undef_phi_edges: Vec<UndefPhiEdge>
+}
+
+/// Initialize a `VerifyPlan` from `ir.resources` and optional root-signature flags.
+pub fn VerifyPlan.new(resources: [Resource], root_flags: Option<u32>) -> VerifyPlan {
+    let access: Vec<ResourceUsage> = Vec.with_capacity(resources.len())
+    for r in resources {
+        access.push(ResourceUsage {
+            class: r.class
+            kind: r.kind
+            is_heap: false
+            nonuniform: false
+            read: false
+            write: false
+            atomic: false
+            sampled: false
+            texel_load: false
+            raster_ordered: r.raster_ordered
+            globally_coherent: r.globally_coherent
+            counter: r.counter
+            comparison: r.comparison_sampler
+        })
+    }
+    VerifyPlan {
+        root_flags
+        access
+        handles: Map.new()
+        pending: Map.new()
+        counter_handles: Set.new()
+        load_lanes: Map.new()
+        order: []
+        undef_phi_edges: []
+    }
+}
+
+/// Return the `(Scalar, suffix)` overload for `i32` or `f32` scalar/resource/cbuffer types.
+pub fn verify_overload(ty: Ty) -> (Scalar, str) fails { DxilParseError } {
+    let sc: Scalar = match ty {
+        .Scalar(s) | .Resource(s) | .CBuffer(s) => s
+        _ => fail .Unsupported("overload ${ty_name(ty)}")
+    }
+    match sc {
+        .U32 => (.U32, "i32")
+        .F32 => (.F32, "f32")
+        _ => fail .Unsupported("overload ${scalar_name(sc)}")
+    }
+}
+
+/// Run full front-end semantic verification and reject any unproved `Undef` PHI
+/// incoming edge (since `guards::recheck` is deferred to a later package).
+pub fn verify_check(ir: Shader, root_flags: Option<u32>) -> VerifyPlan fails { DxilParseError } {
+    let plan = verify_ordinary(ir, root_flags)?
+    if !plan.undef_phi_edges.is_empty() {
+        let first = plan.undef_phi_edges[0]
+        fail err_unsupported("unproved undef PHI operand %${first.value} (guards pass deferred)")
+            .at(first.loc.to_string())
+    }
+    plan
+}
+
+/// Run CFG, SSA dominance, operand, intrinsic, UAV coherence, RayQuery, wave
+/// layout, graphics output-write, and resource-lane verification, mirroring
+/// `verify::ordinary` without requiring a physical root-signature layout.
+pub fn verify_ordinary(ir: Shader, root_flags: Option<u32>) -> VerifyPlan fails { DxilParseError } {
+    let plan = VerifyPlan.new(ir.resources, root_flags)
+    let rpo = cfg_verify(ir)?
+    let reachable: Vec<bool> = Vec.with_capacity(ir.blocks.len())
+    for _ in 0u64..ir.blocks.len() {
+        reachable.push(false)
+    }
+    let order: Vec<u64> = Vec.with_capacity(ir.blocks.len())
+    for b in rpo {
+        reachable[b] = true
+        order.push(b)
+    }
+    for b in 0u64..ir.blocks.len() {
+        if !reachable[b] {
+            order.push(b)
+        }
+    }
+    for b in order {
+        for inst in ir.blocks[b].code {
+            try {
+                verify_instruction(ir, inst, mut plan)?
+            } catch {
+                e => fail e.at(inst.loc.to_string())
+            }
+        }
+    }
+    let has_counter_or_coherent = false
+    let has_coherent = false
+    for r in plan.access {
+        if r.counter || r.globally_coherent {
+            has_counter_or_coherent = true
+        }
+        if r.globally_coherent {
+            has_coherent = true
+        }
+    }
+    let no_group = ir.threads[0] == 0u32 || ir.threads[1] == 0u32 || ir.threads[2] == 0u32
+    if has_counter_or_coherent && (no_group || ir.graphics.is_some() || ir.geometry.is_some()) {
+        fail .Unsupported("native UAV counters and device coherence require compute")
+    }
+    if has_coherent {
+        for r in plan.access {
+            uav_check_usage(r)?
+            if (r.atomic || r.counter) && !r.globally_coherent {
+                fail .Unsupported("unproved mixed coherent UAV and noncoherent interlocked access")
+            }
+        }
+    }
+    ray_query_verify_queries(ir, reachable)?
+    wave_check_layout(ir)?
+    let lanes: Vec<u32> = Vec.with_capacity(ir.values.len())
+    for _ in 0u64..ir.values.len() {
+        lanes.push(15u32)
+    }
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode: 139, callee: _ } {
+                if inst.result is .Some(rid) {
+                    lanes[rid] = ir.uint(inst.args[3])?
+                }
+            } else if inst.op is .Dx { opcode: 72, callee: _ } {
+                if inst.result is .Some(rid) {
+                    let h = require_handle(plan, inst.args[0], "unresolved handle %${inst.args[0]}")?
+                    lanes[rid] = texture_dimension_mask(plan.access[h])
+                }
+            }
+        }
+    }
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Extract(lane) {
+                if lane >= 32u32 || (lanes[inst.args[0]] & (1u32 << lane)) == 0u32 {
+                    fail err_invalid("extract of an unavailable resource lane")
+                        .at(inst.loc.to_string())
+                }
+            }
+        }
+    }
+    if ir.graphics is .Some(g) {
+        graphics_check_stage(g, ir)?
+    }
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode, callee: _ }
+                && (opcode == 59u32 || opcode == 68u32 || opcode == 139u32)
+            {
+                if inst.result is .Some(rid) {
+                    plan.load_lanes.insert(rid, lanes[rid])
+                }
+            }
+        }
+    }
+    plan.order = order
+    plan
+}
+
+priv fn verify_instruction(
+    ir: Shader,
+    inst: Inst,
+    mut plan: VerifyPlan,
+) fails { DxilParseError } {
+    let ty: Ty = if inst.result is .Some(rid) { ir.ty(rid)? } else { .Void }
+    let a = inst.args
+    let arity: u64 = match inst.op {
+        .Binary { .. } | .Compare { .. } => 2u64
+        .Cast(_) | .Extract(_) => 1u64
+        .Select => 3u64
+        .Phi(pred) => pred.len()
+        _ => a.len()
+    }
+    if a.len() != arity {
+        fail .Invalid("instruction operand count")
+    }
+    if !(inst.op is .Dx { .. }) {
+        for k in 0u64..a.len() {
+            let id = a[k]
+            if inst.op is .Phi(from) && ir.undef(id) {
+                plan.undef_phi_edges.push(UndefPhiEdge {
+                    loc: inst.loc
+                    result: inst.result
+                    predecessor: from[k]
+                    value: id
+                })
+                continue
+            }
+            ir.defined(id)?
+        }
+    }
+    match inst.op {
+        .Vector(_) => fail .Invalid("unexpanded vector instruction")
+        .Memory(mop) => memory_check(ir, inst, ty, mop)?
+        .Compare { predicate, flags } => {
+            let t = ir.ty(a[0])?
+            if ty != BOOL || ir.ty(a[1])? != t {
+                fail .Invalid("comparison type mismatch")
+            }
+            let ok = ((t == FLOAT || t == MIN_FLOAT) && predicate <= 15u32 && (flags & (~31u32)) == 0u32)
+                || (t == UINT && predicate >= 32u32 && predicate <= 41u32 && flags == 0u32)
+                || (t == ULONG && predicate >= 32u32 && predicate <= 37u32 && flags == 0u32)
+                || (t == BOOL && (predicate == 32u32 || predicate == 33u32) && flags == 0u32)
+            if !ok {
+                fail .Unsupported("comparison $predicate flags ${fmt_hex(flags.to_u64())} on ${ty_name(t)}")
+            }
+        }
+        .Select | .Phi(_) => {
+            let ty_ok = ty == BOOL || ty == UINT || ty == ULONG || ty == FLOAT
+                || ty == DOUBLE || ty == MIN_FLOAT || ty is .Pointer { .. }
+            if !ty_ok {
+                fail .Unsupported("select or phi on ${ty_name(ty)}")
+            }
+            let start: u64 = if inst.op is .Select {
+                if ir.ty(a[0])? != BOOL {
+                    fail .Invalid("select requires i1")
+                }
+                1u64
+            } else {
+                0u64
+            }
+            for k in start..a.len() {
+                if ir.ty(a[k])? != ty {
+                    fail .Invalid("select or phi operand type mismatch")
+                }
+            }
+        }
+        .Binary { code, flags } => {
+            if ir.ty(a[0])? != ty || ir.ty(a[1])? != ty {
+                fail .Invalid("binary operand type mismatch")
+            }
+            let ok = if ty == ULONG {
+                u64_binary_supported(code, flags)
+            } else if ty == UINT {
+                code <= 12u32 && (flags & (~3u32)) == 0u32
+            } else if ty == FLOAT {
+                (code <= 2u32 || code == 4u32 || code == 6u32) && (flags & (~31u32)) == 0u32
+            } else if ty == DOUBLE {
+                code == 2u32 && (flags & (~31u32)) == 0u32
+            } else if ty == MIN_FLOAT {
+                code <= 2u32 && (flags & (~31u32)) == 0u32
+            } else if ty == BOOL {
+                code >= 10u32 && code <= 12u32 && flags == 0u32
+            } else {
+                false
+            }
+            if !ok {
+                fail .Unsupported("binary $code flags ${fmt_hex(flags.to_u64())} on ${ty_name(ty)}")
+            }
+        }
+        .Cast(code) => {
+            let src = ir.ty(a[0])?
+            let ok = (code == 0u32 && src == UINT && ty == BOOL)
+                || (code == 0u32 && src == ULONG && (ty == UINT || ty == BOOL))
+                || (code == 1u32 && (src == UINT || src == BOOL) && ty == ULONG)
+                || ((code == 1u32 || code == 2u32) && src == BOOL && ty == UINT)
+                || ((code == 3u32 || code == 4u32 || code == 11u32) && src == FLOAT && ty == UINT)
+                || ((code == 5u32 || code == 6u32 || code == 11u32) && src == UINT && ty == FLOAT)
+                || (code == 5u32 && src == BOOL && ty == FLOAT)
+                || (code == 7u32 && src == DOUBLE && ty == FLOAT)
+                || (code == 8u32 && src == FLOAT && ty == DOUBLE)
+                || (code == 7u32 && src == FLOAT && ty == MIN_FLOAT)
+                || (code == 8u32 && src == MIN_FLOAT && ty == FLOAT)
+            if !ok {
+                fail .Unsupported("cast $code from ${ty_name(src)} to ${ty_name(ty)}")
+            }
+        }
+        .Extract(index) => {
+            let src_ty = ir.ty(a[0])?
+            if src_ty == .SplitDouble {
+                if index >= 2u32 || ty != UINT {
+                    fail .Invalid("splitDouble extraction requires word 0 or 1")
+                }
+            } else if src_ty == .Mask {
+                if index >= 4u32 || ty != UINT {
+                    fail .Invalid("wave mask extraction requires a word in 0..4")
+                }
+            } else if src_ty == .CompareExchange {
+                if !((index == 0u32 && ty == UINT) || (index == 1u32 && ty == BOOL)) {
+                    fail .Invalid("cmpxchg extraction must be i32 field 0 or i1 field 1")
+                }
+            } else {
+                if index >= 4u32 {
+                    fail .Unsupported("resource residency status")
+                }
+                let expected: Ty = match src_ty {
+                    .Resource(s) | .CBuffer(s) => .Scalar(s)
+                    .Dimensions => UINT
+                    _ => fail .Unsupported("aggregate extraction type")
+                }
+                if ty != expected {
+                    fail .Invalid("aggregate extraction result type")
+                }
+            }
+        }
+        .Dx { opcode, callee } => {
+            let name: str = match ir.value(callee)?.data {
+                .Function(fn_name) => fn_name.clone()
+                _ => fail .Invalid("bad callee")
+            }
+            try {
+                verify_dx(ir, inst, ty, opcode, name, mut plan)?
+            } catch {
+                e => fail e.at("$name opcode $opcode")
+            }
+        }
+    }
+}
+
+priv fn verify_dx(
+    ir: Shader,
+    inst: Inst,
+    ty: Ty,
+    op: u32,
+    name: str,
+    mut plan: VerifyPlan,
+) fails { DxilParseError } {
+    let a = inst.args
+    if math_signature(op) is .Some(msig) {
+        check_signature(ir, name, ty, a, msig.family, msig.ret, msig.params)?
+        for id in a {
+            ir.defined(id)?
+        }
+        return
+    }
+    if op == 101u32 || op == 102u32 {
+        if op == 101u32 {
+            check_signature(ir, name, ty, a, "makeDouble.f64", DOUBLE, [UINT, UINT])?
+        } else {
+            check_signature(ir, name, ty, a, "splitDouble.f64", .SplitDouble, [DOUBLE])?
+        }
+        for id in a {
+            ir.defined(id)?
+        }
+    } else if op >= 168u32 && op <= 173u32 {
+        fail .Unsupported("mesh instruction $name opcode $op (mesh stage deferred)")
+    } else if wave_is_opcode(op) {
+        wave_verify(ir, inst, op, name, ty)?
+    } else if ((op >= 97u32 && op <= 100u32) || op == 108u32) && ir.geometry.is_some() {
+        geometry_verify(ir, inst, op, name, ty)?
+    } else if graphics_handles(op) && ir.graphics.is_some() {
+        if ir.geometry.is_some() && op != 4u32 && op != 5u32 {
+            fail .Unsupported("non-geometry graphics intrinsic")
+        }
+        graphics_verify(ir, mut plan, inst, op, name, ty)?
+    } else if (op == 80u32 || (op >= 244u32 && op <= 246u32)) && ir.graphics.is_some() {
+        fail .Unsupported("barrier in vertex or pixel stage")
+    } else if op == 70u32 {
+        check_signature(ir, name, ty, a, "bufferUpdateCounter", UINT, [.Handle, BYTE])?
+        let n = require_handle(plan, a[0], "unresolved handle %${a[0]}")?
+        if !plan.access[n].counter || !plan.counter_handles.contains(a[0]) {
+            fail .Invalid("bufferUpdateCounter requires a structured UAV with a counter")
+        }
+        let _ = uav_increment(ir, inst)?
+        plan.access[n].read = true
+        plan.access[n].write = true
+    } else if op == 78u32 || op == 79u32 {
+        atomic_verify(ir, mut plan, inst, op, name, ty)?
+    } else if op == 80u32 || (op >= 244u32 && op <= 246u32) {
+        barrier_verify(ir, plan, inst, op, name, ty)?
+    } else if op == 57u32 || (op >= 216u32 && op <= 218u32) {
+        arrays_verify(ir, inst, mut plan, op, name, ty)?
+    } else if op >= 93u32 && op <= 96u32 {
+        if ir.graphics.is_some() {
+            fail .Invalid("compute invocation ID in a graphics shader")
+        }
+        let family = if op == 93u32 {
+            "threadId.i32"
+        } else if op == 94u32 {
+            "groupId.i32"
+        } else if op == 95u32 {
+            "threadIdInGroup.i32"
+        } else {
+            "flattenedThreadIdInGroup.i32"
+        }
+        let params: Vec<Ty> = if op == 96u32 { [] } else { [UINT] }
+        check_signature(ir, name, ty, a, family, UINT, params)?
+        if op != 96u32 && ir.uint(a[0])? > 2u32 {
+            fail .Invalid("thread id component")
+        }
+    } else if op == 59u32 {
+        let (s, suffix) = verify_overload(ty)?
+        check_signature(ir, name, ty, a, "cbufferLoadLegacy.$suffix", .CBuffer(s), [.Handle, UINT])?
+        let n = require_handle(plan, a[0], "unresolved handle %${a[0]}")?
+        if plan.access[n].class != .Cbv {
+            fail .Invalid("expected CBV")
+        }
+        ir.defined(a[1])?
+        plan.access[n].read = true
+    } else if op == 68u32 || op == 69u32 || op == 139u32 || op == 140u32 {
+        let load = op == 68u32 || op == 139u32
+        let raw = op >= 139u32
+        let t: Ty = if load {
+            ty
+        } else {
+            if a.len() <= 3 {
+                fail .Invalid("short buffer store")
+            }
+            ir.ty(a[3])?
+        }
+        let (s, suffix) = verify_overload(t)?
+        let family = if op == 68u32 {
+            "bufferLoad"
+        } else if op == 69u32 {
+            "bufferStore"
+        } else if op == 139u32 {
+            "rawBufferLoad"
+        } else {
+            "rawBufferStore"
+        }
+        let params: Vec<Ty> = [.Handle, UINT, UINT]
+        if !load {
+            params.push(.Scalar(s))
+            params.push(.Scalar(s))
+            params.push(.Scalar(s))
+            params.push(.Scalar(s))
+        }
+        if !load || raw {
+            params.push(BYTE)
+        }
+        if raw {
+            params.push(UINT)
+        }
+        let ret: Ty = if load { .Resource(s) } else { .Void }
+        check_signature(ir, name, ty, a, "$family.$suffix", ret, params)?
+        let n = require_handle(plan, a[0], "unresolved handle %${a[0]}")?
+        let r = plan.access[n]
+        if !load && r.class != .Uav {
+            fail .Invalid("store through non-UAV")
+        }
+        ir.defined(a[1])?
+        match r.kind {
+            .TypedBuffer { component } => {
+                typed_buffer_verify_access(ir, inst, op, component, s)?
+                if load {
+                    plan.access[n].texel_load = true
+                }
+            }
+            .Raw if ir.undef(a[2]) => {}
+            .Structured { .. } => ir.defined(a[2])?
+            _ => fail .Invalid("buffer kind or element offset")
+        }
+        let mask: u32 = if load && !raw {
+            15u32
+        } else {
+            ir.uint(a[if load { 3u64 } else { 7u64 }])?
+        }
+        if mask == 0u32 || mask > 15u32 {
+            fail .Invalid("invalid buffer component mask")
+        }
+        if raw {
+            let align = ir.uint(a[a.len() - 1u64])?
+            if align < 4u32 || !is_pow2_u32(align) {
+                fail .Unsupported("raw buffer alignment $align")
+            }
+        }
+        if load {
+            plan.access[n].read = true
+        } else {
+            for j in 0u32..4u32 {
+                if (mask & (1u32 << j)) != 0u32 {
+                    ir.defined(a[3u64 + j.to_u64()])?
+                }
+            }
+            plan.access[n].write = true
+        }
+    } else if op == 62u32 || op == 63u32 || (op >= 65u32 && op <= 67u32) || op == 72u32 || op == 73u32 {
+        texture_verify(ir, mut plan, inst, op, name, ty)?
+    } else if op == 74u32 {
+        fail .Unsupported(
+            "comparison gather requires D3D denormal handling on both reference and depth texels",
+        )
+    } else if op == 223u32 {
+        fail .Unsupported("raw texture gather")
+    } else if ray_query_is_opcode(op) {
+        ray_query_verify(ir, mut plan, inst, op, name, ty)?
+    } else if name.starts_with("dx.op.rayQuery_") || name.starts_with("dx.op.allocateRayQuery") {
+        fail .Unsupported("RayQuery operation outside the DXR 1.1 inline set")
+    } else {
+        fail .Unsupported("DXIL intrinsic")
+    }
+}

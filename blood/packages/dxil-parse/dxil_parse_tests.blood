@@ -1,0 +1,615 @@
+namespace dxil_parse
+
+// Unit tests ported from `decode.rs`, `decode/storage.rs`,
+// `decode/vector/dx/buffer.rs`, `arrays/properties.rs`, and `wave/admission.rs`,
+// plus direct unit coverage for `stream`, `metadata`, `cfg`, and `verify`.
+
+// --- decode.rs inline test ---
+
+test "separate hull namespaces and definition order" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil")?
+        let c = dxbc_core.Container.parse(bytes)?
+        let .Some(part) = c.part(dxbc_core.FOURCC_DXIL) else {
+            assert false
+            return
+        }
+        let bits = llvm_bitcode.dxil_part_bitcode(part)?
+        let m = parse_module(bits)?
+        let md = Metadata.parse(m)?
+        let r = Import.module(m)?
+        let entry = md.node(md.named("dx.entryPoints")?)?
+        let hull = md.value(entry[0])?
+        let props = md.properties(r.ir, entry[4])?
+        let .Some(p3) = props.get_cloned(3u32) else {
+            assert false
+            return
+        }
+        let patch = md.value(md.node(p3)?[0])?
+        assert r.definitions.len() == 2
+        assert r.definitions[0] == patch
+        assert r.definitions[1] == hull
+        assert (try r.definition_index(m, std.u64.MAX)).is_err()
+        let .Some(prof) = c.program() else {
+            assert false
+            return
+        }
+        let .Err(imp_err) = try import_shader(m, c, prof) else {
+            assert false
+            return
+        }
+        assert imp_err.is_unsupported()
+        let checks: [(u64, u32, u64); 2] = [(hull, 5u32, 6u64), (patch, 106u32, 4u64)]
+        for chk in checks {
+            let ir = Import.module(m)?.read_void(m, chk.0)?
+            let _ = cfg_verify(ir)?
+            let count: u64 = 0
+            for blk in ir.blocks {
+                for inst in blk.code {
+                    if inst.op is .Dx { opcode, callee: _ } && opcode == chk.1 {
+                        count += 1
+                    }
+                }
+            }
+            assert count == chk.2
+        }
+        let broken = m.clone()
+        for i in 0u64..broken.records.len() {
+            if broken.records[i].code == 8u64 && broken.records[i].data.len() >= 3 && broken.records[i].data[2] == 0u64 {
+                broken.records[i].data[2] = 1u64
+                break
+            }
+        }
+        let .Err(berr) = try Import.module(broken) else {
+            assert false
+            return
+        }
+        assert berr.is_invalid()
+    }
+}
+
+// --- decode/storage.rs inline tests ---
+
+test "minimum storage rejects reinterpretation but allows lifetime markers" {
+    let types: Vec<LlvmType> = [
+        .Plain(MIN_FLOAT),
+        .Array(0, 2),
+        .Pointer(1, ADDR_SPACE_PRIVATE),
+        .Plain(BYTE),
+        .Pointer(3, ADDR_SPACE_PRIVATE),
+        .Plain(UINT),
+        .Pointer(5, ADDR_SPACE_PRIVATE),
+        .Plain(FLOAT),
+        .Pointer(7, ADDR_SPACE_PRIVATE),
+        .Struct("", [1, 7]),
+        .Pointer(0, ADDR_SPACE_PRIVATE),
+    ]
+    let .Err(e9) = try storage_bytes(types, 9) else {
+        assert false
+        return
+    }
+    assert e9.is_unsupported()
+    let r = Import.with_types(move types, false)?
+    storage_check_cast(r.types, r.minimum, 2, 4)?
+    storage_check_cast(r.types, r.minimum, 6, 8)?
+    storage_check_cast(r.types, r.minimum, 2, 10)?
+    let bad_pairs: [(u64, u64); 3] = [(2, 6), (6, 2), (4, 6)]
+    for bp in bad_pairs {
+        let .Err(ce) = try storage_check_cast(r.types, r.minimum, bp.0, bp.1) else {
+            assert false
+            return
+        }
+        assert ce.is_unsupported()
+    }
+    let id = r.push(1, .Packed([0x8000, 1]))?
+    let words: Vec<u32> = []
+    r.flatten_initializer(1, id, mut words)?
+    assert words.len() == 2
+    assert words[0] == 0x8000_0000u32
+    assert words[1] == 0x3380_0000u32 // 2^-24 in binary32
+}
+
+test "array of vector constants preserves lane bits and checks shape" {
+    let r = Import.with_types(
+        [
+            .Plain(FLOAT),
+            .Vector(0, 2),
+            .Array(1, 3),
+            .Vector(0, 3),
+        ],
+        true,
+    )?
+    let neg_zero = r.push(0, .Bits(0x8000_0000))?
+    let nan = r.push(0, .Bits(0x7FC0_0123))?
+    let a = r.push(1, .Aggregate([neg_zero, nan]))?
+    let b = r.push(1, .Packed([0x3F80_0000, 1]))?
+    let z = r.push(1, .Zero)?
+    let all = r.push(2, .Aggregate([a, z, b]))?
+    let words: Vec<u32> = []
+    r.flatten_initializer(2, all, mut words)?
+    assert words == [0x8000_0000u32, 0x7FC0_0123u32, 0u32, 0u32, 0x3F80_0000u32, 1u32]
+    assert storage_bytes(r.types, 2)? == 24u32
+    let .Err(e3) = try storage_bytes(r.types, 3) else {
+        assert false
+        return
+    }
+    assert e3.is_unsupported()
+    let bad_vals: [Data; 3] = [
+        .Packed([1]),
+        .Packed([0, 1u64 << 32]),
+        .Aggregate([a, b]),
+    ]
+    for bv in bad_vals {
+        let id = r.push(1, bv.clone())?
+        let tmp: Vec<u32> = []
+        let .Err(ie) = try r.flatten_initializer(1, id, mut tmp) else {
+            assert false
+            return
+        }
+        assert !ie.is_unsupported()
+    }
+    let undef = r.push(1, .Undef)?
+    let tmp2: Vec<u32> = []
+    let .Err(ue) = try r.flatten_initializer(1, undef, mut tmp2) else {
+        assert false
+        return
+    }
+    assert ue.is_unsupported()
+}
+
+priv fn decode_atomic_helper(
+    code: u64,
+    words: [u64],
+    space: u32,
+    scalar: Ty,
+) -> (u64, Op, Vec<u64>) fails { DxilParseError } {
+    let types: Vec<LlvmType> = [
+        .Plain(scalar),
+        .Plain(BOOL),
+        .Pointer(0, space),
+        .Struct("", [0, 1]),
+    ]
+    let vtypes: Vec<u64> = [2, 0, 0]
+    let expected: Vec<ExpectedRef> = []
+    let c = OperandCursor { pos: 0, loc: Location { block: 0, instruction: 0 } }
+    let args: Vec<u64> = []
+    let (ty, op) = storage_instruction(types, Shader.new(), vtypes, mut expected, code, words, mut c, mut args)?
+    if op_remaining(words, c) != 0u64 {
+        fail .Invalid("trailing words")
+    }
+    (ty, op, args)
+}
+
+test "checks llvm atomic record fields before erasing types" {
+    let cmp: [u64; 8] = [3, 2, 1, 0, 6, 1, 6, 0]
+    let (ty, _, args) = decode_atomic_helper(46, cmp, ADDR_SPACE_SHARED, UINT)?
+    assert ty == 3u64
+    assert args == [0u64, 1u64, 2u64]
+    let cases: [(u64, u64, str); 5] = [
+        (3, 1, "volatile"),
+        (4, 1, "ordering"),
+        (5, 0, "scope"),
+        (6, 7, "ordering"),
+        (7, 1, "weak"),
+    ]
+    for cs in cases {
+        let words: Vec<u64> = [3, 2, 1, 0, 6, 1, 6, 0]
+        words[cs.0] = cs.1
+        let .Err(e) = try decode_atomic_helper(46, words, ADDR_SPACE_SHARED, UINT) else {
+            assert false
+            return
+        }
+        assert e.to_string().contains(cs.2)
+    }
+    let short_cmp: [u64; 7] = [3, 2, 1, 0, 6, 1, 6]
+    assert (try decode_atomic_helper(46, short_cmp, ADDR_SPACE_SHARED, UINT)).is_err()
+    let .Err(pe) = try decode_atomic_helper(46, cmp, ADDR_SPACE_PRIVATE, UINT) else {
+        assert false
+        return
+    }
+    assert pe.is_unsupported()
+    let .Err(ue) = try decode_atomic_helper(46, cmp, ADDR_SPACE_SHARED, ULONG) else {
+        assert false
+        return
+    }
+    assert ue.is_unsupported()
+    let bad_ops: [u64; 3] = [2, 4, 11]
+    for bop in bad_ops {
+        let .Err(oe) = try decode_atomic_helper(38, [3, 1, bop, 0, 2, 1], ADDR_SPACE_SHARED, UINT) else {
+            assert false
+            return
+        }
+        assert oe.is_unsupported()
+    }
+    let (_, aop, aargs) = decode_atomic_helper(38, [3, 1, 8, 0, 2, 1], ADDR_SPACE_SHARED, UINT)?
+    assert aop == .Memory(.Atomic(SharedAtomic { op: .Min, order: .Monotonic, failure: .None }))
+    assert aargs == [0u64, 2u64]
+}
+
+test "nested chain preserves signed indices and checks selected field" {
+    let types: Vec<LlvmType> = [
+        .Plain(UINT),
+        .Plain(FLOAT),
+        .Array(0, 3),
+        .Struct("S", [1, 2]),
+        .Array(3, 2),
+        .Pointer(4, ADDR_SPACE_SHARED),
+        .Pointer(0, ADDR_SPACE_SHARED),
+    ]
+    let ir = Shader.new()
+    ir.values.push(Value { ty: UINT, data: .Bits(std.u32.MAX.to_u64()) })
+    ir.values.push(Value { ty: UINT, data: .Bits(1) })
+    ir.values.push(Value { ty: UINT, data: .Result })
+    let pairs: Vec<(u64, u64)> = [(42, 5), (0, 0), (2, 0), (1, 0), (2, 0)]
+    let c = gep_chain(types, ir, .Some(4), pairs)?
+    assert c.ty == 6u64
+    assert c.bytes == std.u32.wrapping_sub(4u32, 32u32)
+    assert c.args == [42u64, 2u64, 2u64]
+    assert c.strides == [16u32, 4u32]
+    assert (try gep_chain(types, ir, .Some(3), pairs)).is_err()
+    pairs[3] = (2, 0)
+    assert (try gep_chain(types, ir, .Some(4), pairs)).is_err()
+    pairs[3] = (0, 0)
+    assert (try gep_chain(types, ir, .Some(4), pairs)).is_err()
+}
+
+test "rejects cyclic empty and overflowing storage" {
+    let types: Vec<LlvmType> = [
+        .Plain(UINT),
+        .Array(0, 0),
+        .Array(0, 1u64 << 30),
+        .Array(3, 1),
+    ]
+    assert (try storage_bytes(types, 1)).is_err()
+    assert (try storage_bytes(types, 2)).is_err()
+    assert (try storage_bytes(types, 3)).is_err()
+}
+
+// --- decode/vector/dx/buffer.rs inline tests ---
+
+test "chunk offsets preserve structured index and reduce alignment" {
+    let r = Import.with_types([.Plain(UINT)], false)?
+    let zero = r.push(0, .Zero)?
+    let align = r.push(0, .Bits(64))?
+    let off = r.push(0, .Bits(128))?
+    let index = r.push(0, .Result)?
+    let unused = r.push(0, .Undef)?
+    let steps: [(u32, u32); 3] = [(16u32, 16u32), (32u32, 32u32), (48u32, 16u32)]
+    for st in steps {
+        let s_addr: Vec<u64> = [zero, index, off]
+        let a = dx_buffer_advance(mut r, mut s_addr, align, st.0)?
+        assert s_addr[1] == index
+        assert r.ir.uint(s_addr[2])? == 128u32 + st.0
+        assert r.ir.uint(a)? == st.1
+        let r_addr: Vec<u64> = [zero, off, unused]
+        let _ = dx_buffer_advance(mut r, mut r_addr, align, st.0)?
+        assert r.ir.uint(r_addr[1])? == 128u32 + st.0
+        assert r_addr[2] == unused
+    }
+    let end = r.push(0, .Bits(0xFFFF_FFF0))?
+    let bads: [[u64; 3]; 3] = [
+        [zero, index, unused],
+        [zero, end, unused],
+        [zero, index, end],
+    ]
+    for ba in bads {
+        let addr: Vec<u64> = [ba[0], ba[1], ba[2]]
+        let .Err(e) = try dx_buffer_advance(mut r, mut addr, align, 16u32) else {
+            assert false
+            return
+        }
+        assert e.is_unsupported()
+    }
+}
+
+test "reject forged resource results and observed status" {
+    let r = Import.with_types(
+        [
+            .Plain(UINT),
+            .Plain(FLOAT),
+            .Vector(1, 3),
+            .Struct("dx.types.ResRet.v3i32", [2, 0]),
+            .Struct("dx.types.ResRet.v3f32", [2, 1]),
+        ],
+        false,
+    )?
+    let bad_ts: [u64; 2] = [3, 4]
+    for t in bad_ts {
+        let v = r.push(t, .Result)?
+        let .Err(e) = try dx_load_element(r, v) else {
+            assert false
+            return
+        }
+        assert !e.is_unsupported()
+    }
+    let inst = Inst {
+        loc: Location { block: 0, instruction: 0 }
+        result: .Some(1)
+        op: .Extract(1u32)
+        args: [0]
+    }
+    let out: Vec<Inst> = []
+    let .Err(ee) = try lanes_extract_load(VectorLanes.new(), inst, mut out) else {
+        assert false
+        return
+    }
+    assert ee.is_unsupported()
+    assert ee.to_string().contains("residency")
+}
+
+// --- properties & wave inline tests ---
+
+test "comparison mode is specific to sampler annotations" {
+    let sampler = 14u32 | SAMPLER_COMPARISON_BIT
+    let .Err(e1) = try properties_direct(sampler, 1u32) else {
+        assert false
+        return
+    }
+    assert e1.to_string().contains("malformed direct comparison sampler")
+    let .Err(e2) = try properties_direct(sampler | 0x1000u32, 0u32) else {
+        assert false
+        return
+    }
+    assert e2.to_string().contains("malformed direct comparison sampler")
+    let .Err(e3) = try properties_direct(2u32 | 0x1000u32 | SAMPLER_COMPARISON_BIT, 0x105u32) else {
+        assert false
+        return
+    }
+    assert e3.to_string().contains("counter requires a structured buffer")
+}
+
+test "checked wave size encodings and independent declaration check" {
+    assert wave_size(32u32, 0u32, 0u32)? == (32u32, 32u32)
+    assert wave_size(4u32, 128u32, 64u32)? == (4u32, 128u32)
+    let bad: [(u32, u32, u32); 9] = [
+        (0u32, 0u32, 0u32),
+        (2u32, 0u32, 0u32),
+        (24u32, 0u32, 0u32),
+        (32u32, 32u32, 0u32),
+        (32u32, 0u32, 32u32),
+        (64u32, 32u32, 0u32),
+        (32u32, 256u32, 0u32),
+        (16u32, 64u32, 24u32),
+        (16u32, 64u32, 128u32),
+    ]
+    for b in bad {
+        assert (try wave_size(b.0, b.1, b.2)).is_err()
+    }
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/waves.dxil")?
+        let c = dxbc_core.Container.parse(bytes)?
+        let .Some(part) = c.part(dxbc_core.FOURCC_DXIL) else {
+            assert false
+            return
+        }
+        let m = parse_module(llvm_bitcode.dxil_part_bitcode(part)?)?
+        let .Some(prof) = c.program() else {
+            assert false
+            return
+        }
+        let ir = import_shader(m, c, prof)?
+        ir.wave.declared = false
+        let .Err(e) = try wave_check_module(ir, c, m) else {
+            assert false
+            return
+        }
+        assert !e.is_unsupported()
+        assert e.to_string().contains("flags omit WaveOps")
+    }
+}
+
+// --- stream, metadata, cfg, and verify edge-case tests ---
+
+test "stream rejects malformed magic truncation and bad strings" {
+    let .Err(e1) = try parse_module([]) else {
+        assert false
+        return
+    }
+    assert e1.is_invalid()
+    assert e1.to_string().contains("magic")
+
+    // Valid magic, no MODULE_BLOCK
+    let .Err(e2) = try parse_module([0x42u8, 0x43u8, 0xC0u8, 0xDEu8]) else {
+        assert false
+        return
+    }
+    assert e2.is_invalid()
+
+    // Non-byte and invalid UTF-8 string
+    assert (try decode_bitcode_string([256u64])).is_err()
+    assert (try decode_bitcode_string([0xFFu64, 0xFEu64])).is_err()
+    assert decode_bitcode_string([0x63u64, 0x73u64])? == "cs"
+
+    // Subblock with absurd word length (must fail Invalid, never trap on overflow or OOM)
+    let w = llvm_bitcode.W.with_magic()
+    w.put(1, 2)?
+    w.vbr(llvm_bitcode.MODULE_BLOCK, 8)?
+    w.vbr(3, 4)?
+    w.align()?
+    w.put(0xFFFF_FFFFu64, 32)?
+    let .Err(e3) = try parse_module(w.out) else {
+        assert false
+        return
+    }
+    assert e3.is_invalid()
+
+    // Nesting limit > 32 -> Unsupported
+    let nw = llvm_bitcode.W.with_magic()
+    let lens: Vec<u64> = []
+    for _ in 0u64..34u64 {
+        lens.push(nw.enter(2u32, 99u64, 2u32)?)
+    }
+    while !lens.is_empty() {
+        let .Ok(at) = try lens.pop() else { break }
+        nw.end(2u32, at)?
+    }
+    let .Err(e4) = try parse_module(nw.out) else {
+        assert false
+        return
+    }
+    assert e4.is_unsupported()
+}
+
+test "metadata parses valver viewIdState and rejects unknown records" {
+    let r = Import.with_types([.Plain(UINT), .Array(0, 3)], false)?
+    let v1 = r.push(0, .Bits(1))?
+    let v7 = r.push(0, .Bits(7))?
+    let packed = r.push(1, .Packed([4, 2, 0]))?
+    let md_block = StreamBlock {
+        records: [
+            StreamRecord { code: 2, data: [0, v1] },
+            StreamRecord { code: 2, data: [0, v7] },
+            StreamRecord { code: 3, data: [1, 2] }, // !2 = !{i32 1, i32 7}
+            StreamRecord { code: 4, data: [100, 120, 46, 118, 97, 108, 118, 101, 114] }, // dx.valver
+            StreamRecord { code: 10, data: [2] },
+            StreamRecord { code: 2, data: [1, packed] },
+            StreamRecord { code: 3, data: [4] }, // !4 = !{[3 x i32] [4, 2, 0]}
+            StreamRecord {
+                code: 4
+                data: [100, 120, 46, 118, 105, 101, 119, 73, 100, 83, 116, 97, 116, 101]
+            }, // dx.viewIdState
+            StreamRecord { code: 10, data: [4] },
+        ]
+        children: []
+    }
+    let mod_blk = StreamBlock {
+        records: []
+        children: [ChildBlock { id: llvm_bitcode.METADATA_BLOCK, block: md_block }]
+    }
+    let md = Metadata.parse(mod_blk)?
+    assert md.valver(r.ir)? == .Some(DxilVersion { major: 1u32, minor: 7u32 })
+    assert md.view_id_state(r.ir)? == .Some([4u32, 2u32, 0u32])
+    assert md.contains("dx.valver")
+    assert md.contains("dx.viewIdState")
+    assert !md.contains("dx.shaderModel")
+
+    // Unknown metadata record code 99 -> Unsupported
+    let bad_md = StreamBlock {
+        records: [StreamRecord { code: 99, data: [] }]
+        children: []
+    }
+    let bad_mod = StreamBlock {
+        records: []
+        children: [ChildBlock { id: llvm_bitcode.METADATA_BLOCK, block: bad_md }]
+    }
+    let .Err(ue) = try Metadata.parse(bad_mod) else {
+        assert false
+        return
+    }
+    assert ue.is_unsupported()
+}
+
+test "cfg verifies dominance loops postdominators and rejects irreducible graphs" {
+    // Empty CFG -> Invalid
+    let empty = Shader.new()
+    assert (try cfg_verify(empty)).is_err()
+
+    // Incoming edge to entry -> Invalid
+    let loop_entry = Shader.new()
+    loop_entry.blocks.push(Block { code: [], exit: .Jump(0) })
+    assert (try cfg_verify(loop_entry)).is_err()
+
+    // Diamond: 0 -> (1, 2) -> 3
+    let ir = Shader.new()
+    ir.values.push(Value { ty: BOOL, data: .Bits(1) })
+    ir.blocks.push(Block { code: [], exit: .Branch { cond: 0, yes: 1, no: 2 } })
+    ir.blocks.push(Block { code: [], exit: .Jump(3) })
+    ir.blocks.push(Block { code: [], exit: .Jump(3) })
+    ir.blocks.push(Block { code: [], exit: .Return })
+    let order = cfg_verify(ir)?
+    assert order.len() == 4
+    let pred = cfg_predecessors(ir.blocks)?
+    let dom = cfg_dominators(order, pred)
+    assert dom[0] == .Some(0u64)
+    assert dom[1] == .Some(0u64)
+    assert dom[2] == .Some(0u64)
+    assert dom[3] == .Some(0u64)
+    assert cfg_dominates(dom, 0, 3)
+    assert !cfg_dominates(dom, 1, 3)
+    let pdom = cfg_joins(ir.blocks, pred)
+    assert pdom[0] == .Some(3u64)
+    let .Some(loops) = cfg_natural_loops(ir.blocks, order, pred) else {
+        assert false
+        return
+    }
+    assert loops.len() == 0
+
+    // Irreducible: 0 -> (1, 2), 1 -> (2, 3), 2 -> (1, 3), 3 -> ret
+    let irr = Shader.new()
+    irr.values.push(Value { ty: BOOL, data: .Bits(1) })
+    irr.blocks.push(Block { code: [], exit: .Branch { cond: 0, yes: 1, no: 2 } })
+    irr.blocks.push(Block { code: [], exit: .Branch { cond: 0, yes: 2, no: 3 } })
+    irr.blocks.push(Block { code: [], exit: .Branch { cond: 0, yes: 1, no: 3 } })
+    irr.blocks.push(Block { code: [], exit: .Return })
+    let iorder = cfg_order(irr.blocks)?
+    let ipred = cfg_predecessors(irr.blocks)?
+    assert cfg_natural_loops(irr.blocks, iorder, ipred).is_none()
+
+    // Duplicate switch case -> Invalid
+    let sw = Shader.new()
+    sw.values.push(Value { ty: UINT, data: .Bits(0) })
+    sw.blocks.push(Block {
+        code: []
+        exit: .Switch {
+            selector: 0
+            default_target: 1
+            cases: [SwitchCase { value: 7u32, target: 1 }, SwitchCase { value: 7u32, target: 1 }]
+        }
+    })
+    sw.blocks.push(Block.empty())
+    let .Err(swe) = try cfg_verify(sw) else {
+        assert false
+        return
+    }
+    assert swe.is_invalid()
+    assert swe.to_string().contains("duplicate switch case")
+}
+
+test "widen f16 and verify overload classify unsupported vs invalid" {
+    assert widen_f16(0x0000)? == 0x0000_0000u32
+    assert widen_f16(0x8000)? == 0x8000_0000u32
+    assert widen_f16(0x3C00)? == 0x3F80_0000u32 // 1.0
+    assert widen_f16(0x7C00)? == 0x7F80_0000u32 // +inf
+    assert widen_f16(0x7E01)? == 0x7FC0_2000u32 // qNaN payload
+    assert widen_f16(0x0001)? == 0x3380_0000u32 // min subnormal 2^-24
+    assert (try widen_f16(0x1_0000)).is_err()
+
+    assert verify_overload(UINT)? == (.U32, "i32")
+    assert verify_overload(FLOAT)? == (.F32, "f32")
+    let .Err(oe) = try verify_overload(DOUBLE) else {
+        assert false
+        return
+    }
+    assert oe.is_unsupported()
+
+    // Unproved undef PHI edge is recorded in verify_ordinary and rejected by verify_check.
+    let ir = Shader.new()
+    ir.threads = [1u32, 1u32, 1u32]
+    ir.values.push(Value { ty: BOOL, data: .Bits(1) })
+    ir.values.push(Value { ty: UINT, data: .Bits(5) })
+    ir.values.push(Value { ty: UINT, data: .Undef })
+    ir.values.push(Value { ty: UINT, data: .Result })
+    ir.blocks.push(Block { code: [], exit: .Branch { cond: 0, yes: 1, no: 2 } })
+    ir.blocks.push(Block { code: [], exit: .Jump(3) })
+    ir.blocks.push(Block { code: [], exit: .Jump(3) })
+    ir.blocks.push(Block {
+        code: [
+            Inst {
+                loc: Location { block: 3, instruction: 0 }
+                result: .Some(3)
+                op: .Phi([1, 2])
+                args: [1, 2]
+            },
+        ]
+        exit: .Return
+    })
+    let plan = verify_ordinary(ir, .None)?
+    assert plan.undef_phi_edges.len() == 1
+    let .Err(pe) = try verify_check(ir, .None) else {
+        assert false
+        return
+    }
+    assert pe.is_unsupported()
+    assert pe.to_string().contains("undef PHI")
+    assert ir.dump().contains("Phi(")
+}

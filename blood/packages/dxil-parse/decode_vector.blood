@@ -1,0 +1,463 @@
+namespace dxil_parse
+
+// Expand fixed LLVM vector expressions while element types are still known
+// (port of `native_dxil/decode/vector.rs`). Dominance is checked before
+// erasing inserts, extracts, or shuffles. Missing lanes stay `Undef` and must
+// pass the usual operand and edge checks if consumed.
+
+priv const MAX_VECTOR_LANES: u64 = 16
+
+priv fn vector_type_id(types: [LlvmType], elem: u64, width: u64) -> u64 fails { DxilParseError } {
+    for i in 0u64..types.len() {
+        if types[i] is .Vector(e, n) && e == elem && n == width {
+            return i
+        }
+    }
+    fail .Unsupported("implicit vector type absent from type table")
+}
+
+priv fn vector_instruction(
+    types: [LlvmType],
+    value_types: [u64],
+    mut expected: Vec<ExpectedRef>,
+    code: u64,
+    words: [u64],
+    mut c: OperandCursor,
+    mut args: Vec<u64>,
+) -> (u64, Op) fails { DxilParseError } {
+    let (v, t) = op_pair(words, value_types, mut expected, mut c)?
+    if t >= types.len() {
+        fail .Invalid("expected LLVM vector")
+    }
+    let .Vector(elem, _) = types[t] else {
+        fail .Invalid("expected LLVM vector")
+    }
+    args.push(v)
+    if code == 6u64 {
+        args.push(op_pair(words, value_types, mut expected, mut c)?.0)
+        (elem, .Vector(.Extract))
+    } else if code == 7u64 {
+        args.push(op_typed(words, value_types, mut expected, mut c, elem)?)
+        args.push(op_pair(words, value_types, mut expected, mut c)?.0)
+        (t, .Vector(.Insert))
+    } else if code == 8u64 {
+        args.push(op_typed(words, value_types, mut expected, mut c, t)?)
+        let (mask, m) = op_pair(words, value_types, mut expected, mut c)?
+        if m >= types.len() {
+            fail .Invalid("expected vector shuffle mask")
+        }
+        let .Vector(word, width) = types[m] else {
+            fail .Invalid("expected vector shuffle mask")
+        }
+        if word >= types.len() || types[word] != .Plain(UINT) {
+            fail .Invalid("expected i32 shuffle mask")
+        }
+        args.push(mask)
+        (vector_type_id(types, elem, width)?, .Vector(.Shuffle))
+    } else {
+        fail .Invalid("unexpected vector opcode $code")
+    }
+}
+
+priv fn vector_of(r: Import, id: u64) -> Option<(u64, u64)> {
+    if id >= r.value_types.len() {
+        return .None
+    }
+    let tid = r.value_types[id]
+    if tid >= r.types.len() {
+        return .None
+    }
+    if r.types[tid] is .Vector(elem, width) {
+        .Some((elem, width))
+    } else {
+        .None
+    }
+}
+
+priv fn vector_index(ir: Shader, id: u64, width: u64) -> u64 fails { DxilParseError } {
+    let t = ir.ty(id)?
+    if t != UINT && t != ULONG {
+        fail .Unsupported("vector index other than i32 or i64")
+    }
+    let .Ok(n) = try ir.bits(id) else {
+        fail .Unsupported("dynamic or undefined vector index")
+    }
+    if n >= width {
+        fail .Unsupported("out-of-range vector index")
+    }
+    n
+}
+
+/// Mutable state for typed lane expansion across one function body.
+pub struct VectorLanes {
+    pub ids: Map<u64, Vec<u64>>
+    pub aliases: Map<u64, u64>
+    /// Original `{ vector, status }` load result to ordinary `{ x, y, z, w, status }` chunks.
+    pub dx_loads: Map<u64, Vec<u64>>
+    pub dx_declarations: Map<str, u64>
+}
+
+/// Construct an empty `VectorLanes` table.
+pub fn VectorLanes.new() -> VectorLanes {
+    VectorLanes {
+        ids: Map.new()
+        aliases: Map.new()
+        dx_loads: Map.new()
+        dx_declarations: Map.new()
+    }
+}
+
+priv fn lanes_reserve(
+    mut lanes: VectorLanes,
+    mut r: Import,
+    id: u64,
+    elem: u64,
+    width: u64,
+) fails { DxilParseError } {
+    if lanes.ids.contains(id) {
+        return
+    }
+    let ty = r.shape(elem)?
+    if width < 1u64 || width > MAX_VECTOR_LANES || (ty != BOOL && ty != UINT && ty != FLOAT) {
+        fail .Unsupported("LLVM vector of $width ${ty_name(ty)} lanes")
+    }
+    let max_val: u64 = if ty == BOOL { 1u64 } else { std.u32.MAX.to_u64() }
+    let out: Vec<u64> = Vec.with_capacity(width)
+    let vdata = r.ir.value(id)?.data.clone()
+    match vdata {
+        .Aggregate(fields) if fields.len() == width => {
+            for field in fields {
+                if field >= r.value_types.len() || r.value_types[field] != elem {
+                    fail .Invalid("vector constant element")
+                }
+                let fdata = r.ir.value(field)?.data.clone()
+                let is_const = fdata is .Zero || fdata is .Undef || fdata is .Bits(_)
+                if !is_const || (!r.ir.undef(field) && r.ir.bits(field)? > max_val) {
+                    fail .Invalid("vector constant element")
+                }
+                out.push(field)
+            }
+        }
+        .Packed(bits) if bits.len() == width => {
+            for x in bits {
+                if x > max_val {
+                    fail .Invalid("oversized packed vector element")
+                }
+                out.push(r.push(elem, .Bits(x))?)
+            }
+        }
+        .Zero => {
+            for _ in 0u64..width {
+                out.push(r.push(elem, .Zero)?)
+            }
+        }
+        .Undef => {
+            for _ in 0u64..width {
+                out.push(r.push(elem, .Undef)?)
+            }
+        }
+        .Result => {
+            for _ in 0u64..width {
+                out.push(r.push(elem, .Result)?)
+            }
+        }
+        _ => fail .Invalid("vector constant shape")
+    }
+    lanes.ids.insert(id, move out)
+}
+
+priv fn lanes_resolve(mut lanes: VectorLanes, id: u64) -> u64 fails { DxilParseError } {
+    let cur = id
+    let path: Vec<u64> = []
+    let limit = lanes.aliases.len()
+    while lanes.aliases.get_cloned(cur) is .Some(next) {
+        if path.len() >= limit {
+            fail .Invalid("cyclic vector aliases")
+        }
+        path.push(cur)
+        cur = next
+    }
+    for v in path {
+        lanes.aliases.insert(v, cur)
+    }
+    cur
+}
+
+priv fn lanes_get(lanes: VectorLanes, id: u64) -> Vec<u64> fails { DxilParseError } {
+    let .Some(vs) = lanes.ids.get_cloned(id) else {
+        fail .Invalid("missing reserved vector lanes for %$id")
+    }
+    vs
+}
+
+priv fn lanes_rearrange(
+    mut lanes: VectorLanes,
+    mut r: Import,
+    inst: Inst,
+    vop: VectorOp,
+) fails { DxilParseError } {
+    let .Some(dst) = inst.result else {
+        fail .Invalid("void vector operation")
+    }
+    for n in 0u64..inst.args.len() {
+        let aid = inst.args[n]
+        let undef_ok = (vop == .Insert && n == 0u64) || (vop == .Shuffle && n == 1u64)
+        if r.ir.undef(aid) && !undef_ok {
+            fail .Unsupported("illegal undef vector operand")
+        }
+    }
+    let a = lanes_get(lanes, inst.args[0])?
+    match vop {
+        .Extract => {
+            let idx = vector_index(r.ir, inst.args[1], a.len())?
+            lanes.aliases.insert(dst, a[idx])
+        }
+        .Insert => {
+            let lane = vector_index(r.ir, inst.args[2], a.len())?
+            let dst_lanes = lanes_get(lanes, dst)?
+            for k in 0u64..dst_lanes.len() {
+                let target = if k == lane { inst.args[1] } else { a[k] }
+                lanes.aliases.insert(dst_lanes[k], target)
+            }
+        }
+        .Shuffle => {
+            let b = lanes_get(lanes, inst.args[1])?
+            let mask = inst.args[2]
+            if r.ir.value(mask)?.data is .Result {
+                fail .Invalid("nonconstant vector shuffle mask")
+            }
+            let dst_lanes = lanes_get(lanes, dst)?
+            let mask_lanes = lanes_get(lanes, mask)?
+            let count = std.num.min(dst_lanes.len(), mask_lanes.len())
+            let total = a.len() + b.len()
+            for idx in 0u64..count {
+                let v = dst_lanes[idx]
+                let m = mask_lanes[idx]
+                let src: u64 = if r.ir.undef(m) {
+                    r.push(r.value_types[v], .Undef)?
+                } else {
+                    let k = r.ir.uint(m)?.to_u64()
+                    if k >= total {
+                        fail .Invalid("shuffle mask lane")
+                    }
+                    if k < a.len() { a[k] } else { b[k - a.len()] }
+                }
+                lanes.aliases.insert(v, src)
+            }
+        }
+    }
+}
+
+priv fn lanes_memory(
+    lanes: VectorLanes,
+    mut r: Import,
+    inst: Inst,
+    mut out: Vec<Inst>,
+) fails { DxilParseError } {
+    let base = inst.args[0]
+    let value = inst.result ?? inst.args[1]
+    let ty = r.value_types[value]
+    let _ = storage_bytes(r.types, ty)?
+    let .Some((elem, _)) = vector_of(r, value) else {
+        fail .Invalid("expected vector memory operand")
+    }
+    let .Pointer { space, scalar: _ } = r.ir.ty(base)? else {
+        fail .Invalid("vector memory base")
+    }
+    let ptr = r.intern(.Pointer(elem, space))?
+    let vlanes = lanes_get(lanes, value)?
+    let is_load = inst.result.is_some()
+    for k in 0u64..vlanes.len() {
+        let v = vlanes[k]
+        let p = r.push(ptr, .Result)?
+        out.push(Inst {
+            loc: inst.loc
+            result: .Some(p)
+            op: .Memory(.Offset { bytes: 4u32 * k.to_u32(), strides: [] })
+            args: [base]
+        })
+        if is_load {
+            out.push(Inst {
+                loc: inst.loc
+                result: .Some(v)
+                op: .Memory(.Load)
+                args: [p]
+            })
+        } else {
+            out.push(Inst {
+                loc: inst.loc
+                result: .None
+                op: .Memory(.Store)
+                args: [p, v]
+            })
+        }
+    }
+}
+
+priv fn lanes_expand(
+    mut lanes: VectorLanes,
+    mut r: Import,
+    move inst: Inst,
+    mut out: Vec<Inst>,
+) fails { DxilParseError } {
+    let has_vector = false
+    if inst.result is .Some(rid) {
+        if vector_of(r, rid) is .Some((elem, width)) {
+            lanes_reserve(mut lanes, mut r, rid, elem, width)?
+            has_vector = true
+        }
+    }
+    for aid in inst.args {
+        if vector_of(r, aid) is .Some((elem, width)) {
+            lanes_reserve(mut lanes, mut r, aid, elem, width)?
+            has_vector = true
+        }
+    }
+    let uses_dx_load = for aid in inst.args {
+        if lanes.dx_loads.contains(aid) {
+            break true
+        }
+    } else {
+        false
+    }
+    if uses_dx_load {
+        lanes_extract_load(lanes, inst, mut out)?
+        return
+    }
+    let is_vec_buf = match inst.op {
+        .Dx { opcode: 303, callee: _ } | .Dx { opcode: 304, callee: _ } => true
+        _ => false
+    }
+    if !has_vector && !is_vec_buf {
+        out.push(move inst)
+        return
+    }
+    match inst.op {
+        .Vector(vop) => {
+            lanes_rearrange(mut lanes, mut r, inst, vop)?
+            return
+        }
+        .Memory(.Load) | .Memory(.Store) => {
+            lanes_memory(lanes, mut r, inst, mut out)?
+            return
+        }
+        .Dx { opcode, callee } => {
+            lanes_intrinsic(mut lanes, mut r, inst, opcode, callee, mut out)?
+            return
+        }
+        _ => {}
+    }
+    let .Some(dst) = inst.result else {
+        fail .Unsupported("vector operation without vector result")
+    }
+    let .Some(res_lanes) = lanes.ids.get_view(dst) else {
+        fail .Unsupported("vector operation without vector result")
+    }
+    let is_select = inst.op is .Select
+    for k in 0u64..res_lanes.len() {
+        let v = res_lanes[k]
+        let lane_op: Op = match inst.op {
+            .Binary { code, flags } => .Binary { code, flags }
+            .Compare { predicate, flags } => .Compare { predicate, flags }
+            .Cast(code) => .Cast(code)
+            .Select => .Select
+            .Phi(from) => .Phi(from.clone())
+            _ => fail .Unsupported("LLVM vector operation ${fmt_op(inst.op)}")
+        }
+        let lane_args: Vec<u64> = Vec.with_capacity(inst.args.len())
+        for n in 0u64..inst.args.len() {
+            let aid = inst.args[n]
+            if n == 0u64 && is_select && r.ir.ty(aid)? == BOOL {
+                lane_args.push(aid)
+            } else {
+                let .Some(alanes) = lanes.ids.get_view(aid) else {
+                    fail .Unsupported("vector operation changes lane count")
+                }
+                if alanes.len() != res_lanes.len() {
+                    fail .Unsupported("vector operation changes lane count")
+                }
+                lane_args.push(alanes[k])
+            }
+        }
+        out.push(Inst {
+            loc: inst.loc
+            result: .Some(v)
+            op: move lane_op
+            args: move lane_args
+        })
+    }
+}
+
+/// Lower all LLVM vector operations and DXIL 1.9 vector calls inside `r.ir` into
+/// scalar SSA, after verifying the original CFG and dominance.
+pub fn vector_lower(mut r: Import, module: StreamBlock) fails { DxilParseError } {
+    let uses_vectors = false
+    for b in r.ir.blocks {
+        for inst in b.code {
+            let is_vec_buf = match inst.op {
+                .Dx { opcode: 303, callee: _ } | .Dx { opcode: 304, callee: _ } => true
+                _ => false
+            }
+            if is_vec_buf {
+                uses_vectors = true
+                break
+            }
+            if inst.result is .Some(rid) && vector_of(r, rid).is_some() {
+                uses_vectors = true
+                break
+            }
+            for aid in inst.args {
+                if vector_of(r, aid).is_some() {
+                    uses_vectors = true
+                    break
+                }
+            }
+            if uses_vectors { break }
+        }
+        if uses_vectors { break }
+    }
+    if !uses_vectors {
+        return
+    }
+    let _ = cfg_verify(r.ir)?
+    let blocks = std.mem.replace(mut r.ir.blocks, [])
+    let lanes = VectorLanes.new()
+    lanes_dx_prepare(mut lanes, mut r, module, blocks)?
+    for bi in 0u64..blocks.len() {
+        let old_code = std.mem.replace(mut blocks[bi].code, [])
+        let new_code: Vec<Inst> = []
+        for inst in old_code {
+            let loc = inst.loc
+            try {
+                lanes_expand(mut lanes, mut r, inst.clone(), mut new_code)?
+            } catch {
+                e => {
+                    r.ir.blocks = blocks
+                    fail e.at(loc.to_string())
+                }
+            }
+        }
+        blocks[bi].code = move new_code
+    }
+    for bi in 0u64..blocks.len() {
+        for ni in 0u64..blocks[bi].code.len() {
+            blocks[bi].code[ni].loc.instruction = ni
+            for ai in 0u64..blocks[bi].code[ni].args.len() {
+                let resolved = lanes_resolve(mut lanes, blocks[bi].code[ni].args[ai])?
+                blocks[bi].code[ni].args[ai] = resolved
+            }
+        }
+        match blocks[bi].exit {
+            .Branch { cond, yes, no } => {
+                let resolved = lanes_resolve(mut lanes, cond)?
+                blocks[bi].exit = .Branch { cond: resolved, yes, no }
+            }
+            .Switch { selector, default_target, cases } => {
+                let resolved = lanes_resolve(mut lanes, selector)?
+                blocks[bi].exit = .Switch { selector: resolved, default_target, cases: cases.clone() }
+            }
+            .Return | .Jump(_) => {}
+        }
+    }
+    r.ir.blocks = blocks
+}

@@ -1,0 +1,798 @@
+namespace dxil_parse
+
+// Stage-independent SSA IR (port of `native_dxil/ir.rs`) together with the
+// pure front-end resource, storage-access, atomic, and stage-interface data
+// structures referenced directly by `metadata`, `decode`, `cfg`, and `verify`.
+//
+// IDs start as DXIL value numbers (including constants). Typed vector expansion
+// appends new scalar IDs after the original namespace. A void instruction has a
+// source position but consumes no value number. Integer values are bit patterns;
+// signed interpretation belongs to the op.
+
+/// LLVM address space for function-private allocas and immutable globals.
+pub const ADDR_SPACE_PRIVATE: u32 = 0
+/// LLVM address space for threadgroup-shared (TGSM) globals.
+pub const ADDR_SPACE_SHARED: u32 = 3
+
+/// Scalar IR element type.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Scalar {
+    Bool
+    U8
+    U32
+    U64
+    F32
+    F64
+    /// Legacy DXIL half with minimum precision and a four-byte allocation.
+    /// Native 16-bit values have a different arithmetic and storage contract.
+    MinFloat
+}
+
+priv fn scalar_name(s: Scalar) -> str {
+    match s {
+        .Bool => "Bool"
+        .U8 => "U8"
+        .U32 => "U32"
+        .U64 => "U64"
+        .F32 => "F32"
+        .F64 => "F64"
+        .MinFloat => "MinFloat"
+    }
+}
+
+impl std.Show for Scalar {
+    fn show(x: Scalar, mut s: str) {
+        s.push(scalar_name(x))
+    }
+}
+
+/// Erased stage-independent SSA value type.
+@derive(Copy, Eq)
+pub enum Ty {
+    Void
+    Scalar(Scalar)
+    /// Offsets in the original 32-bit address space. Aggregate layout and
+    /// index types are checked before erasing the LLVM type table.
+    Pointer {
+        space: u32
+        scalar: Option<Scalar>
+    }
+    Handle
+    Binding
+    Properties
+    /// The fifth resource-return field is a residency status, never a color.
+    Resource(Scalar)
+    CBuffer(Scalar)
+    Dimensions
+    /// DXIL's four-word wave mask. Never a resource result or a residency mask.
+    Mask
+    /// LLVM cmpxchg returns the old bits and a success predicate.
+    CompareExchange
+    /// `dx.op.splitDouble` returns the low and high words, in that order.
+    SplitDouble
+    /// An opaque declaration or metadata-only type. Cannot be executed.
+    Other
+}
+
+priv fn ty_name(t: Ty) -> str {
+    match t {
+        .Void => "Void"
+        .Scalar(sc) => "Scalar(${scalar_name(sc)})"
+        .Pointer { space, scalar } => {
+            if scalar is .Some(sc) {
+                "Pointer { space: $space, scalar: Some(${scalar_name(sc)}) }"
+            } else {
+                "Pointer { space: $space, scalar: None }"
+            }
+        }
+        .Handle => "Handle"
+        .Binding => "Binding"
+        .Properties => "Properties"
+        .Resource(sc) => "Resource(${scalar_name(sc)})"
+        .CBuffer(sc) => "CBuffer(${scalar_name(sc)})"
+        .Dimensions => "Dimensions"
+        .Mask => "Mask"
+        .CompareExchange => "CompareExchange"
+        .SplitDouble => "SplitDouble"
+        .Other => "Other"
+    }
+}
+
+impl std.Show for Ty {
+    fn show(x: Ty, mut s: str) {
+        s.push(ty_name(x))
+    }
+}
+
+pub const BOOL: Ty = .Scalar(.Bool)
+pub const BYTE: Ty = .Scalar(.U8)
+pub const UINT: Ty = .Scalar(.U32)
+pub const ULONG: Ty = .Scalar(.U64)
+pub const FLOAT: Ty = .Scalar(.F32)
+pub const DOUBLE: Ty = .Scalar(.F64)
+pub const MIN_FLOAT: Ty = .Scalar(.MinFloat)
+
+/// Value-table payload for a DXIL constant, function, external global, address,
+/// or instruction result.
+@derive(Eq)
+pub enum Data {
+    Function(str)
+    /// External resource symbol. Only a checked library binding may consume it.
+    External(str)
+    /// Typed metadata view of an external SM 6.6 handle global.
+    ExternalCast(u64)
+    /// Constant GEP into a library descriptor array, in elements.
+    ExternalElement {
+        symbol: u64
+        index: u32
+    }
+    Bits(u64)
+    Zero
+    Undef
+    Aggregate(Vec<u64>)
+    /// LLVM `CST_CODE_DATA` (for example `!dx.viewIdState`). Inline elements,
+    /// never value IDs.
+    Packed(Vec<u64>)
+    Address {
+        base: u64
+        bytes: u32
+    }
+    Result
+}
+
+/// One entry in `Shader.values`.
+@derive(Eq)
+pub struct Value {
+    pub ty: Ty
+    pub data: Data
+}
+
+/// Original block and instruction ordinal within a decoded function.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Location {
+    pub block: u64
+    pub instruction: u64
+}
+
+/// Format `loc` as `"block B instruction I"`.
+pub fn Location.to_string(loc: Location) -> str {
+    "block ${loc.block} instruction ${loc.instruction}"
+}
+
+impl std.Show for Location {
+    fn show(x: Location, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Atomic read-modify-write operation (LLVM `atomicrmw`/`cmpxchg` and DXIL interlocked).
+@derive(Copy, Eq, Hash, Show)
+pub enum AtomicOp {
+    Add
+    And
+    Or
+    Xor
+    Min
+    Max
+    UMin
+    UMax
+    Exchange
+    CompareExchange
+}
+
+/// Decode an LLVM bitcode `atomicrmw` operation code.
+pub fn AtomicOp.from_llvm(code: u32) -> AtomicOp fails { DxilParseError } {
+    match code {
+        0 => .Exchange
+        1 => .Add
+        3 => .And
+        5 => .Or
+        6 => .Xor
+        7 => .Max
+        8 => .Min
+        9 => .UMax
+        10 => .UMin
+        _ => fail .Unsupported("LLVM atomicrmw operation $code")
+    }
+}
+
+/// Decode a DXIL `dx.op.atomicBinOp` operation code.
+pub fn AtomicOp.from_dxil(code: u32) -> AtomicOp fails { DxilParseError } {
+    match code {
+        0 => .Add
+        1 => .And
+        2 => .Or
+        3 => .Xor
+        4 => .Min
+        5 => .Max
+        6 => .UMin
+        7 => .UMax
+        8 => .Exchange
+        _ => fail .Invalid("DXIL atomic operation $code")
+    }
+}
+
+/// Return `true` iff `op`'s min/max signedness agrees with `signed`.
+pub fn AtomicOp.matches_signedness(op: AtomicOp, signed: bool) -> bool {
+    match op {
+        .Min | .Max => signed
+        .UMin | .UMax => !signed
+        _ => true
+    }
+}
+
+/// Atomic memory ordering from LLVM bitcode.
+@derive(Copy, Eq, Hash, Show)
+pub enum AtomicOrder {
+    Monotonic
+    Acquire
+    Release
+    AcqRel
+    SeqCst
+}
+
+/// Decode an LLVM bitcode atomic ordering code.
+pub fn AtomicOrder.from_llvm(code: u32) -> AtomicOrder fails { DxilParseError } {
+    match code {
+        2 => .Monotonic
+        3 => .Acquire
+        4 => .Release
+        5 => .AcqRel
+        6 => .SeqCst
+        _ => fail .Invalid("LLVM RMW ordering $code")
+    }
+}
+
+/// Threadgroup-shared LLVM `atomicrmw` or `cmpxchg` descriptor.
+@derive(Copy, Eq, Show)
+pub struct SharedAtomic {
+    pub op: AtomicOp
+    pub order: AtomicOrder
+    pub failure: Option<AtomicOrder>
+}
+
+/// Storage instruction payload (port of `native_dxil::memory::Access`).
+@derive(Eq)
+pub enum Access {
+    /// Import only: logical descriptor index into an external library array.
+    DescriptorIndex
+    /// A checked library declaration and optional absolute register in SSA.
+    DescriptorLoad
+    Alloca {
+        words: u32
+    }
+    /// Base is `args[0]`. Each remaining `i32` operand has a byte stride.
+    Offset {
+        bytes: u32
+        strides: Vec<u32>
+    }
+    Bitcast
+    Load
+    Store
+    Atomic(SharedAtomic)
+    /// Checked `llvm.lifetime.start`/`end` marker.
+    Lifetime
+}
+
+/// Module-scope allocation (AS0 immutable constant table or AS3 TGSM global).
+@derive(Eq)
+pub struct Global {
+    pub name: str
+    pub words: u32
+    /// AS0 immutable data in emitted word representation. AS3 is `.None`.
+    pub initial: Option<Vec<u32>>
+}
+
+/// Only present between bitcode decoding and typed lane expansion.
+@derive(Copy, Eq, Show)
+pub enum VectorOp {
+    Extract
+    Insert
+    Shuffle
+}
+
+/// SSA instruction opcode.
+@derive(Eq)
+pub enum Op {
+    Vector(VectorOp)
+    Memory(Access)
+    Binary {
+        code: u32
+        flags: u32
+    }
+    Cast(u32)
+    Extract(u32)
+    Compare {
+        predicate: u32
+        flags: u32
+    }
+    /// Operands in condition, true, false order.
+    Select
+    /// One predecessor block index per operand. All copies on an edge are parallel.
+    Phi(Vec<u64>)
+    /// Opcode and declaration checked together against the intrinsic signature.
+    Dx {
+        opcode: u32
+        callee: u64
+    }
+}
+
+/// One SSA instruction inside a basic block.
+@derive(Eq)
+pub struct Inst {
+    pub loc: Location
+    pub result: Option<u64>
+    pub op: Op
+    pub args: Vec<u64>
+}
+
+/// One `(case_value, target_block)` arm of an `Exit.Switch`.
+@derive(Copy, Eq, Show)
+pub struct SwitchCase {
+    pub value: u32
+    pub target: u64
+}
+
+/// Basic-block terminator.
+@derive(Eq)
+pub enum Exit {
+    Return
+    Jump(u64)
+    Branch {
+        cond: u64
+        yes: u64
+        no: u64
+    }
+    Switch {
+        selector: u64
+        default_target: u64
+        cases: Vec<SwitchCase>
+    }
+}
+
+/// Return all outgoing target block indices of `e` (including duplicates).
+pub fn Exit.targets(e: Exit) -> Vec<u64> {
+    match e {
+        .Return => []
+        .Jump(to) => [to]
+        .Branch { cond: _, yes, no } => [yes, no]
+        .Switch { selector: _, default_target, cases } => {
+            let out: Vec<u64> = Vec.with_capacity(1 + cases.len())
+            out.push(default_target)
+            for c in cases {
+                out.push(c.target)
+            }
+            out
+        }
+    }
+}
+
+/// Return the branch condition or switch selector operand, if any.
+pub fn Exit.operand(e: Exit) -> Option<u64> {
+    match e {
+        .Branch { cond, yes: _, no: _ } => .Some(cond)
+        .Switch { selector, default_target: _, cases: _ } => .Some(selector)
+        .Return | .Jump(_) => .None
+    }
+}
+
+/// One basic block of SSA instructions and its terminator.
+@derive(Eq)
+pub struct Block {
+    pub code: Vec<Inst>
+    pub exit: Exit
+}
+
+/// Construct an empty basic block terminating in `Exit.Return`.
+pub fn Block.empty() -> Block {
+    Block { code: [], exit: .Return }
+}
+
+/// Logical DXIL resource shape and component/stride detail (port of `bindings::ResourceKind`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ResourceKind {
+    Raw
+    AccelerationStructure
+    Structured { stride: u32 }
+    ConstantBuffer { bytes: u32 }
+    Sampler
+    TypedBuffer { component: u32 }
+    Texture1d { component: u32 }
+    Texture1dArray { component: u32 }
+    Texture2d { component: u32 }
+    Texture2dArray { component: u32 }
+    Texture3d { component: u32 }
+    TextureCube { component: u32 }
+    TextureCubeArray { component: u32 }
+}
+
+/// Return `true` iff this resource kind can be used with depth comparison sampling.
+pub fn ResourceKind.supports_depth(k: ResourceKind) -> bool {
+    match k {
+        .Texture1d { component: 9 }
+        | .Texture1dArray { component: 9 }
+        | .Texture2d { component: 9 }
+        | .Texture2dArray { component: 9 } => true
+        _ => false
+    }
+}
+
+/// Return the DXIL component type for color texture kinds (`4` sint, `5` uint,
+/// `9` float, `13` snorm, `14` unorm), or `.None` for buffers/samplers/TLAS.
+pub fn ResourceKind.texture_component(k: ResourceKind) -> Option<u32> {
+    match k {
+        .Texture1d { component }
+        | .Texture1dArray { component }
+        | .Texture2d { component }
+        | .Texture2dArray { component }
+        | .Texture3d { component }
+        | .TextureCube { component }
+        | .TextureCubeArray { component } => .Some(component)
+        _ => .None
+    }
+}
+
+/// Return the `DXIL::ResourceKind` numeric tag.
+pub fn ResourceKind.dxil_code(k: ResourceKind) -> u32 {
+    match k {
+        .Texture1d { .. } => 1
+        .Texture2d { .. } => 2
+        .Texture3d { .. } => 4
+        .TextureCube { .. } => 5
+        .Texture1dArray { .. } => 6
+        .Texture2dArray { .. } => 7
+        .TextureCubeArray { .. } => 9
+        .TypedBuffer { .. } => 10
+        .Raw => 11
+        .Structured { .. } => 12
+        .ConstantBuffer { .. } => 13
+        .Sampler => 14
+        .AccelerationStructure => 16
+    }
+}
+
+/// One declared resource range from `!dx.resources`.
+@derive(Eq, Show)
+pub struct Resource {
+    pub class: dxbc_core.DescriptorRangeType
+    pub id: u32
+    pub space: u32
+    pub register: u32
+    /// Inclusive logical upper bound; `.None` marks an unbounded range.
+    pub upper: Option<u32>
+    pub kind: ResourceKind
+    pub comparison_sampler: bool
+    pub raster_ordered: bool
+    pub globally_coherent: bool
+    pub counter: bool
+    pub name: str
+}
+
+/// Wave metadata parsed from `!dx.entryPoints` (port of `wave::Context`).
+@derive(Copy, Eq, Show)
+pub struct WaveContext {
+    pub profile: Option<dxbc_core.ProgramInfo>
+    pub size: Option<(u32, u32)>
+    pub declared: bool
+}
+
+/// Construct an empty `WaveContext`.
+pub fn WaveContext.empty() -> WaveContext {
+    WaveContext { profile: .None, size: .None, declared: false }
+}
+
+/// A parsed `(kind, major, minor)` tuple from `!dx.shaderModel`.
+@derive(Eq, Show)
+pub struct ShaderModel {
+    pub kind: str
+    pub major: u32
+    pub minor: u32
+}
+
+/// A parsed `(major, minor)` version pair from `!dx.version` or `!dx.valver`.
+@derive(Copy, Eq, Show)
+pub struct DxilVersion {
+    pub major: u32
+    pub minor: u32
+}
+
+/// Raw entry-point tuple from `!dx.entryPoints`.
+@derive(Eq, Show)
+pub struct EntryPointRecord {
+    /// Function value ID, or `.None` for the null library entry.
+    pub function_id: Option<u64>
+    pub name: str
+    pub signatures_node: u64
+    pub resources_node: u64
+    pub props_node: u64
+}
+
+/// Raw DXIL signature row decoded from an `!dx.entryPoints` signature tuple.
+@derive(Eq, Show)
+pub struct SignatureRow {
+    pub id: u32
+    pub row: u32
+    pub name: str
+    pub index: u32
+    pub component: u32
+    pub kind: u32
+    pub interpolation: u32
+    pub width: u32
+    pub register: u32
+    pub column: u32
+    pub stream: u32
+    pub dynamic_mask: u32
+}
+
+/// Checked scalar component class for a graphics signature field.
+@derive(Copy, Eq, Show)
+pub enum SignatureComponent {
+    Float
+    Int
+    Uint
+}
+
+/// Depth output ordering variant for `SV_Depth*`.
+@derive(Copy, Eq, Show)
+pub enum DepthMode {
+    Any
+    Less
+    Greater
+}
+
+/// Checked semantic classification for a graphics signature field.
+@derive(Copy, Eq, Show)
+pub enum SignatureSemantic {
+    Attribute(u8)
+    Varying
+    VertexId
+    InstanceId
+    Position
+    Layer
+    Viewport
+    PrimitiveId
+    SampleIndex
+    FrontFace
+    Coverage
+    Target
+    Depth(DepthMode)
+}
+
+/// Checked interpolation mode for a graphics signature field.
+@derive(Copy, Eq, Show)
+pub enum InterpolationMode {
+    Undefined
+    Flat
+    CenterPerspective
+    CentroidPerspective
+    CenterNoPerspective
+    CentroidNoPerspective
+    SamplePerspective
+    SampleNoPerspective
+}
+
+/// One validated input or output element of a VS/PS/GS stage interface.
+@derive(Eq, Show)
+pub struct SignatureField {
+    pub id: u32
+    pub row: u32
+    pub name: str
+    pub index: u32
+    pub semantic: SignatureSemantic
+    pub component: SignatureComponent
+    pub width: u32
+    pub interpolation: InterpolationMode
+    pub register: u32
+    pub mask: u32
+}
+
+/// Checked VS/PS/GS entry signature metadata (port of `graphics::Interface`).
+@derive(Eq, Show)
+pub struct GraphicsInterface {
+    pub vertex: bool
+    pub early_depth: bool
+    pub inputs: Vec<SignatureField>
+    pub outputs: Vec<SignatureField>
+}
+
+/// Checked GS entry state metadata (port of `geometry::State`).
+@derive(Copy, Eq, Show)
+pub struct GeometryState {
+    pub input: u32
+    pub max_vertices: u32
+    pub topology: u32
+    pub instances: u32
+}
+
+/// Decoded DXIL shader module/function in stage-independent SSA form.
+pub struct Shader {
+    pub entry: str
+    pub wave: WaveContext
+    pub graphics: Option<GraphicsInterface>
+    pub geometry: Option<GeometryState>
+    pub shader_flags: u64
+    pub valver: Option<DxilVersion>
+    pub view_id_state: Option<Vec<u32>>
+    /// DXIL's `DisableOptimizations` flag (bit 0).
+    pub disable_optimizations: bool
+    /// DXIL's `DisableMathRefactoring` / `EnableStrictness` flag (bit 1).
+    pub disable_math_refactoring: bool
+    /// Original instruction locations tagged with `!dx.precise` metadata.
+    pub precise: Set<Location>
+    /// False unless compute refactoring permission is proved by `refactor`.
+    pub can_refactor_float: bool
+    /// False unless quantization permission is proved by `refactor`.
+    pub can_quantize: bool
+    pub threads: [u32; 3]
+    pub resources: Vec<Resource>
+    pub globals: Map<u64, Global>
+    pub values: Vec<Value>
+    pub refined_control_points: bool
+    pub blocks: Vec<Block>
+}
+
+/// Construct an empty default `Shader`.
+pub fn Shader.new() -> Shader {
+    Shader {
+        entry: ""
+        wave: WaveContext.empty()
+        graphics: .None
+        geometry: .None
+        shader_flags: 0
+        valver: .None
+        view_id_state: .None
+        disable_optimizations: false
+        disable_math_refactoring: false
+        precise: Set.new()
+        can_refactor_float: false
+        can_quantize: false
+        threads: [0u32, 0u32, 0u32]
+        resources: []
+        globals: Map.new()
+        values: []
+        refined_control_points: false
+        blocks: []
+    }
+}
+
+/// Borrow `ir.values[id]` or fail with `DxilParseError.Invalid`.
+pub fn Shader.value(ir: Shader, id: u64) -> view Value from { ir } fails { DxilParseError } {
+    if id >= ir.values.len() {
+        fail .Invalid("undefined value %$id")
+    }
+    ir.values[id]
+}
+
+/// Return the erased `Ty` of value `id`.
+pub fn Shader.ty(ir: Shader, id: u64) -> Ty fails { DxilParseError } {
+    ir.value(id)?.ty
+}
+
+/// Return the raw 64-bit constant bits of `id` (`Zero` => `0`, `Bits(x)` => `x`).
+pub fn Shader.bits(ir: Shader, id: u64) -> u64 fails { DxilParseError } {
+    match ir.value(id)?.data {
+        .Zero => 0u64
+        .Bits(x) => x
+        _ => fail .Invalid("expected constant %$id")
+    }
+}
+
+/// Return `id` as a `u32` constant, rejecting non-constants and values `> u32.MAX`.
+pub fn Shader.uint(ir: Shader, id: u64) -> u32 fails { DxilParseError } {
+    let b = ir.bits(id)?
+    if b > std.u32.MAX.to_u64() {
+        fail .Invalid("constant %$id exceeds u32")
+    }
+    b.to_u32()
+}
+
+/// Ensure `id` is an executable, defined operand (`Result`, `Bits`, `Zero`, `Address`).
+/// Rejects `Undef` and `Packed` as `Unsupported`, and non-executable kinds as `Invalid`.
+pub fn Shader.defined(ir: Shader, id: u64) fails { DxilParseError } {
+    match ir.value(id)?.data {
+        .Undef => fail .Unsupported("live undef %$id")
+        .Packed(items) => fail .Unsupported("live packed constant %$id (${items.len()} elements)")
+        .Result | .Bits(_) | .Zero | .Address { .. } => {}
+        _ => fail .Invalid("expected executable operand %$id")
+    }
+}
+
+/// Return `true` iff `id` is in bounds and holds `Data.Undef`.
+pub fn Shader.undef(ir: Shader, id: u64) -> bool {
+    if id >= ir.values.len() {
+        return false
+    }
+    ir.values[id].data is .Undef
+}
+
+priv fn fmt_data(d: Data) -> str {
+    match d {
+        .Function(n) => "Function(\"$n\")"
+        .External(n) => "External(\"$n\")"
+        .ExternalCast(id) => "ExternalCast($id)"
+        .ExternalElement { symbol, index } => "ExternalElement { symbol: $symbol, index: $index }"
+        .Bits(x) => "Bits($x)"
+        .Zero => "Zero"
+        .Undef => "Undef"
+        .Aggregate(ids) => "Aggregate(${ids.len()} items)"
+        .Packed(items) => "Packed(${items.len()} items)"
+        .Address { base, bytes } => "Address { base: $base, bytes: $bytes }"
+        .Result => "Result"
+    }
+}
+
+priv fn fmt_op(op: Op) -> str {
+    match op {
+        .Vector(v) => "Vector(${std.text.show(v)})"
+        .Memory(a) => match a {
+            .DescriptorIndex => "Memory(DescriptorIndex)"
+            .DescriptorLoad => "Memory(DescriptorLoad)"
+            .Alloca { words } => "Memory(Alloca { words: $words })"
+            .Offset { bytes, strides } => "Memory(Offset { bytes: $bytes, strides: ${strides.len()} })"
+            .Bitcast => "Memory(Bitcast)"
+            .Load => "Memory(Load)"
+            .Store => "Memory(Store)"
+            .Atomic(sa) => "Memory(Atomic(${std.text.show(sa)}))"
+            .Lifetime => "Memory(Lifetime)"
+        }
+        .Binary { code, flags } => "Binary { code: $code, flags: $flags }"
+        .Cast(c) => "Cast($c)"
+        .Extract(i) => "Extract($i)"
+        .Compare { predicate, flags } => "Compare { predicate: $predicate, flags: $flags }"
+        .Select => "Select"
+        .Phi(from) => "Phi(${from.len()} edges)"
+        .Dx { opcode, callee } => "Dx { opcode: $opcode, callee: $callee }"
+    }
+}
+
+priv fn fmt_exit(e: Exit) -> str {
+    match e {
+        .Return => "Return"
+        .Jump(to) => "Jump($to)"
+        .Branch { cond, yes, no } => "Branch { cond: $cond, yes: $yes, no: $no }"
+        .Switch { selector, default_target, cases } => {
+            "Switch { selector: $selector, default: $default_target, cases: ${cases.len()} }"
+        }
+    }
+}
+
+/// Produce a deterministic human-readable text dump of `ir`, mirroring `Shader::dump`.
+pub fn Shader.dump(ir: Shader) -> str {
+    let out: str = "entry \"${ir.entry}\" threads [${ir.threads[0]}, ${ir.threads[1]}, ${ir.threads[2]}] disable_optimizations=${ir.disable_optimizations}\n"
+    for r in ir.resources {
+        out.push("resource ${std.text.show(r)}\n")
+    }
+    let gkeys = ir.globals.keys_view()
+    let sorted_gkeys: Vec<u64> = Vec.with_capacity(gkeys.len())
+    for k in gkeys {
+        sorted_gkeys.push(k)
+    }
+    sorted_gkeys.sort()
+    for id in sorted_gkeys {
+        if ir.globals.get_view(id) is .Some(g) {
+            out.push("global %$id name=\"${g.name}\" words=${g.words}\n")
+        }
+    }
+    for id in 0u64..ir.values.len() {
+        if !(ir.values[id].data is .Result) {
+            out.push("%$id ${ty_name(ir.values[id].ty)} = ${fmt_data(ir.values[id].data)}\n")
+        }
+    }
+    for n in 0u64..ir.blocks.len() {
+        out.push("block $n\n")
+        for inst in ir.blocks[n].code {
+            out.push("  ")
+            if inst.result is .Some(rid) {
+                let rty = if rid < ir.values.len() { ty_name(ir.values[rid].ty) } else { "?" }
+                out.push("%$rid $rty = ")
+            }
+            out.push(fmt_op(inst.op))
+            for aid in inst.args {
+                out.push(" %$aid")
+            }
+            out.push("  // ${inst.loc.to_string()}\n")
+        }
+        out.push("  ${fmt_exit(ir.blocks[n].exit)}\n")
+    }
+    out
+}

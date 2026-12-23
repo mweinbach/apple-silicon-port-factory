@@ -1,0 +1,980 @@
+namespace dxil_parse
+
+// LLVM 3.7 DXIL dialect decoder (port of `native_dxil/decode.rs`).
+// Module constants precede function constants, and only non-void instructions
+// advance the relative value base. The LLVM type table stays intact until call
+// signatures, aggregate fields, storage layouts, and vector lanes are checked.
+
+/// Un-erased LLVM type table entry retained during decoding.
+@derive(Eq)
+pub enum LlvmType {
+    Plain(Ty)
+    Pointer(u64, u32)
+    Array(u64, u64)
+    Vector(u64, u64)
+    Struct(str, Vec<u64>)
+    Function(u64, Vec<u64>)
+    Other
+}
+
+/// Deferred forward-reference type expectation checked at end of function body.
+@derive(Copy, Eq, Show)
+pub struct ExpectedRef {
+    pub id: u64
+    pub ty: u64
+    pub loc: Location
+}
+
+/// Mode controlling which LLVM types and globals are accepted when opening a module.
+@derive(Copy, Eq, Show)
+pub enum ModuleKind {
+    Stage
+    Compute
+    Library
+}
+
+/// One function's value namespace. Construct a fresh `Import` from the same
+/// parsed `StreamBlock` for each function definition so local constants, forward
+/// references, and SSA IDs remain isolated.
+pub struct Import {
+    pub library: bool
+    pub minimum: bool
+    pub definitions: Vec<u64>
+    pub types: Vec<LlvmType>
+    pub shapes: Vec<Ty>
+    pub value_types: Vec<u64>
+    pub expected: Vec<ExpectedRef>
+    pub ir: Shader
+}
+
+priv fn decode_types(module: StreamBlock, compute: bool) -> Vec<LlvmType> fails { DxilParseError } {
+    let tb_idx = module.one_index(llvm_bitcode.TYPE_BLOCK_NEW)?
+    let recs = module.children[tb_idx].block.records
+    let out: Vec<LlvmType> = []
+    let pending_name: Option<str> = .None
+    let expected_count: Option<u64> = .None
+    for r in recs {
+        let code = r.code
+        let len = r.data.len()
+        if code == 1u64 && len == 1 {
+            expected_count = .Some(r.data[0])
+            continue
+        }
+        if code == 19u64 {
+            pending_name = .Some(decode_bitcode_string(r.data)?)
+            continue
+        }
+        let ty: LlvmType = if code == 2u64 && len == 0 {
+            .Plain(.Void)
+        } else if code == 3u64 && len == 0 {
+            .Plain(FLOAT)
+        } else if code == 4u64 && len == 0 && compute {
+            .Plain(DOUBLE)
+        } else if code == 10u64 && len == 0 && compute && storage_legacy_layout(module)? {
+            // The same LLVM half record denotes an exact 2-byte type under the
+            // native layout; leave it as `Other` (unsupported) in that case.
+            .Plain(MIN_FLOAT)
+        } else if code == 7u64 && len == 1 && r.data[0] == 1u64 {
+            .Plain(BOOL)
+        } else if code == 7u64 && len == 1 && r.data[0] == 8u64 {
+            .Plain(BYTE)
+        } else if code == 7u64 && len == 1 && r.data[0] == 32u64 {
+            .Plain(UINT)
+        } else if code == 7u64 && len == 1 && r.data[0] == 64u64 {
+            .Plain(ULONG)
+        } else if code == 8u64 && len == 2 {
+            let space = to_u32_checked(r.data[1], "address space")?
+            .Pointer(r.data[0], space)
+        } else if code == 11u64 && len == 2 {
+            .Array(r.data[1], r.data[0])
+        } else if code == 12u64 && len == 2 {
+            .Vector(r.data[1], r.data[0])
+        } else if (code == 18u64 || code == 20u64) && len >= 1 {
+            let sname: str = if code == 20u64 {
+                let taken = std.mem.take(mut pending_name)
+                let .Some(n) = taken else {
+                    fail .Invalid("unnamed identified struct")
+                }
+                move n
+            } else {
+                ""
+            }
+            let fields: Vec<u64> = Vec.with_capacity(len - 1)
+            for k in 1u64..len {
+                fields.push(r.data[k])
+            }
+            .Struct(move sname, move fields)
+        } else if code == 21u64 && len >= 2 && r.data[0] == 0u64 {
+            let args: Vec<u64> = Vec.with_capacity(len - 2)
+            for k in 2u64..len {
+                args.push(r.data[k])
+            }
+            .Function(r.data[1], move args)
+        } else if code == 4u64 || code == 5u64 || code == 7u64 || code == 10u64 || code == 12u64 || code == 16u64 {
+            .Other
+        } else {
+            fail .Unsupported("LLVM type record $code")
+        }
+        out.push(move ty)
+    }
+    if expected_count != .Some(out.len()) || pending_name.is_some() {
+        fail .Invalid("type table size mismatch")
+    }
+    out
+}
+
+priv fn plain_shape(types: [LlvmType], i: u64) -> Ty {
+    if i >= types.len() {
+        return .Other
+    }
+    match types[i] {
+        .Plain(t) => t
+        _ => .Other
+    }
+}
+
+priv fn decode_shape(types: [LlvmType], id: u64) -> Ty fails { DxilParseError } {
+    if id >= types.len() {
+        fail .Invalid("unknown type $id")
+    }
+    match types[id] {
+        .Plain(ty) => ty
+        .Pointer(elem, space) => {
+            if elem >= types.len() {
+                fail .Invalid("unknown type $elem")
+            }
+            let scalar: Option<Scalar> = match types[elem] {
+                .Plain(.Scalar(s)) => .Some(s)
+                _ => .None
+            }
+            .Pointer { space, scalar }
+        }
+        .Struct(name, fields) => {
+            if name.is_empty() && fields.len() == 2
+                && plain_shape(types, fields[0]) == UINT
+                && plain_shape(types, fields[1]) == BOOL
+            {
+                return .CompareExchange
+            }
+            if !name.starts_with("dx.types.") {
+                return .Other
+            }
+            let n = fields.len()
+            if name == "dx.types.Handle" && n == 1 {
+                let f0 = fields[0]
+                if f0 >= types.len() {
+                    fail .Invalid("unknown type $f0")
+                }
+                if types[f0] is .Pointer(p, 0) && plain_shape(types, p) == BYTE {
+                    return .Handle
+                }
+                return .Other
+            }
+            if name == "dx.types.ResBind" && n == 4
+                && plain_shape(types, fields[0]) == UINT
+                && plain_shape(types, fields[1]) == UINT
+                && plain_shape(types, fields[2]) == UINT
+                && plain_shape(types, fields[3]) == BYTE
+            {
+                return .Binding
+            }
+            if name == "dx.types.ResourceProperties" && n == 2
+                && plain_shape(types, fields[0]) == UINT
+                && plain_shape(types, fields[1]) == UINT
+            {
+                return .Properties
+            }
+            if name == "dx.types.ResRet.i32" && n == 5
+                && plain_shape(types, fields[0]) == UINT
+                && plain_shape(types, fields[1]) == UINT
+                && plain_shape(types, fields[2]) == UINT
+                && plain_shape(types, fields[3]) == UINT
+                && plain_shape(types, fields[4]) == UINT
+            {
+                return .Resource(.U32)
+            }
+            if name == "dx.types.ResRet.f32" && n == 5
+                && plain_shape(types, fields[0]) == FLOAT
+                && plain_shape(types, fields[1]) == FLOAT
+                && plain_shape(types, fields[2]) == FLOAT
+                && plain_shape(types, fields[3]) == FLOAT
+                && plain_shape(types, fields[4]) == UINT
+            {
+                return .Resource(.F32)
+            }
+            if name == "dx.types.CBufRet.i32" && n == 4
+                && plain_shape(types, fields[0]) == UINT
+                && plain_shape(types, fields[1]) == UINT
+                && plain_shape(types, fields[2]) == UINT
+                && plain_shape(types, fields[3]) == UINT
+            {
+                return .CBuffer(.U32)
+            }
+            if name == "dx.types.CBufRet.f32" && n == 4
+                && plain_shape(types, fields[0]) == FLOAT
+                && plain_shape(types, fields[1]) == FLOAT
+                && plain_shape(types, fields[2]) == FLOAT
+                && plain_shape(types, fields[3]) == FLOAT
+            {
+                return .CBuffer(.F32)
+            }
+            if name == "dx.types.Dimensions" && n == 4
+                && plain_shape(types, fields[0]) == UINT
+                && plain_shape(types, fields[1]) == UINT
+                && plain_shape(types, fields[2]) == UINT
+                && plain_shape(types, fields[3]) == UINT
+            {
+                return .Dimensions
+            }
+            if name == "dx.types.fouri32" && n == 4
+                && plain_shape(types, fields[0]) == UINT
+                && plain_shape(types, fields[1]) == UINT
+                && plain_shape(types, fields[2]) == UINT
+                && plain_shape(types, fields[3]) == UINT
+            {
+                return .Mask
+            }
+            if name == "dx.types.splitdouble" && n == 2
+                && plain_shape(types, fields[0]) == UINT
+                && plain_shape(types, fields[1]) == UINT
+            {
+                return .SplitDouble
+            }
+            .Other
+        }
+        .Array(_, _) | .Vector(_, _) | .Function(_, _) | .Other => .Other
+    }
+}
+
+priv fn decode_signed(x: u64) -> u64 {
+    if x == 1u64 {
+        1u64 << 63
+    } else if (x & 1u64) != 0u64 {
+        std.u64.wrapping_sub(0u64, x >> 1)
+    } else {
+        x >> 1
+    }
+}
+
+priv fn relative_id(base_len: u64, delta: u32) -> u64 {
+    let base32 = (base_len & 0xFFFF_FFFFu64).to_u32()
+    std.u32.wrapping_sub(base32, delta).to_u64()
+}
+
+/// Cursor over an instruction record's operand words.
+@derive(Copy, Eq)
+pub struct OperandCursor {
+    pub pos: u64
+    pub loc: Location
+}
+
+priv fn op_remaining(words: [u64], c: OperandCursor) -> u64 {
+    if c.pos >= words.len() { 0u64 } else { words.len() - c.pos }
+}
+
+priv fn op_word(words: [u64], mut c: OperandCursor) -> u64 fails { DxilParseError } {
+    if c.pos >= words.len() {
+        fail .Invalid("missing instruction operand")
+    }
+    let v = words[c.pos]
+    c.pos += 1
+    v
+}
+
+priv fn op_u32(words: [u64], mut c: OperandCursor) -> u32 fails { DxilParseError } {
+    to_u32_checked(op_word(words, mut c)?, "operand exceeds u32")?
+}
+
+priv fn op_relative(words: [u64], types_len: u64, mut c: OperandCursor) -> u64 fails { DxilParseError } {
+    relative_id(types_len, op_u32(words, mut c)?)
+}
+
+priv fn op_expect(
+    value_types: [u64],
+    mut expected: Vec<ExpectedRef>,
+    loc: Location,
+    id: u64,
+    ty: u64,
+) fails { DxilParseError } {
+    if id < value_types.len() {
+        if value_types[id] != ty {
+            fail .Invalid("operand %$id type mismatch")
+        }
+    } else {
+        expected.push(ExpectedRef { id, ty, loc })
+    }
+}
+
+priv fn op_typed(
+    words: [u64],
+    value_types: [u64],
+    mut expected: Vec<ExpectedRef>,
+    mut c: OperandCursor,
+    ty: u64,
+) -> u64 fails { DxilParseError } {
+    let id = op_relative(words, value_types.len(), mut c)?
+    op_expect(value_types, mut expected, c.loc, id, ty)?
+    id
+}
+
+priv fn op_pair(
+    words: [u64],
+    value_types: [u64],
+    mut expected: Vec<ExpectedRef>,
+    mut c: OperandCursor,
+) -> (u64, u64) fails { DxilParseError } {
+    let id = op_relative(words, value_types.len(), mut c)?
+    let ty = if id < value_types.len() {
+        value_types[id]
+    } else {
+        op_word(words, mut c)?
+    }
+    op_expect(value_types, mut expected, c.loc, id, ty)?
+    (id, ty)
+}
+
+/// Look up the erased `Ty` for LLVM type index `ty`.
+pub fn Import.shape(r: Import, ty: u64) -> Ty fails { DxilParseError } {
+    if ty >= r.shapes.len() {
+        fail .Invalid("unknown type $ty")
+    }
+    r.shapes[ty]
+}
+
+/// Append a new value of LLVM type `ty` and payload `data`, returning its `u64`.
+pub fn Import.push(mut r: Import, ty: u64, move data: Data) -> u64 fails { DxilParseError } {
+    let id = r.value_types.len()
+    let sh = r.shape(ty)?
+    r.ir.values.push(Value { ty: sh, data })
+    r.value_types.push(ty)
+    id
+}
+
+/// Intern `t` into `r.types` and return its type table index.
+pub fn Import.intern(mut r: Import, move t: LlvmType) -> u64 fails { DxilParseError } {
+    for i in 0u64..r.types.len() {
+        if r.types[i] == t {
+            return i
+        }
+    }
+    let id = r.types.len()
+    r.types.push(move t)
+    r.shapes.push(decode_shape(r.types, id)?)
+    id
+}
+
+/// Construct an `Import` seeded with a synthetic LLVM type table (used by tests and `open`).
+pub fn Import.with_types(move types: Vec<LlvmType>, library: bool) -> Import fails { DxilParseError } {
+    let shapes: Vec<Ty> = Vec.with_capacity(types.len())
+    let has_min = false
+    for i in 0u64..types.len() {
+        let sh = decode_shape(types, i)?
+        if sh == MIN_FLOAT {
+            has_min = true
+        }
+        shapes.push(sh)
+    }
+    Import {
+        library
+        minimum: has_min
+        definitions: []
+        types
+        shapes
+        value_types: []
+        expected: []
+        ir: Shader.new()
+    }
+}
+
+/// Open a parsed `MODULE_BLOCK` with the given `ModuleKind`.
+pub fn Import.open(module: StreamBlock, kind: ModuleKind) -> Import fails { DxilParseError } {
+    // PARAMATTR_GROUP strings are NUL-terminated byte operands.
+    let denorm: [u8; 17] = b"fp32-denorm-mode\0"
+    for child in module.children {
+        if child.id != PARAMATTR_GROUP_BLOCK {
+            continue
+        }
+        for rec in child.block.records {
+            let d = rec.data
+            if d.len() < denorm.len() {
+                continue
+            }
+            let limit = d.len() - denorm.len()
+            for i in 0u64..=limit {
+                let matched = for j in 0u64..denorm.len() {
+                    if d[i + j] != denorm[j].to_u64() {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    let after = i + denorm.len()
+                    let is_any = after + 4 <= d.len()
+                        && d[after] == 97u64
+                        && d[after + 1] == 110u64
+                        && d[after + 2] == 121u64
+                        && d[after + 3] == 0u64
+                    if !is_any {
+                        fail .Unsupported("explicit fp32-denorm-mode")
+                    }
+                }
+            }
+        }
+    }
+    let tys = decode_types(module, kind == .Compute)?
+    let reader = Import.with_types(move tys, kind == .Library)?
+    import_functions(mut reader, module)?
+    for child in module.children {
+        if child.id == llvm_bitcode.CONSTANTS_BLOCK {
+            reader.constants(child.block)?
+        }
+    }
+    import_initializers(mut reader, module)?
+    reader
+}
+
+/// Open a parsed `MODULE_BLOCK` as a non-compute stage (`ModuleKind.Stage`).
+pub fn Import.module(module: StreamBlock) -> Import fails { DxilParseError } {
+    Import.open(module, .Stage)?
+}
+
+/// Open a parsed `MODULE_BLOCK` as a shader library (`ModuleKind.Library`).
+pub fn Import.library(module: StreamBlock) -> Import fails { DxilParseError } {
+    Import.open(module, .Library)?
+}
+
+/// Decode all records in a `CONSTANTS_BLOCK`.
+pub fn Import.constants(mut r: Import, block: StreamBlock) fails { DxilParseError } {
+    let current: Option<u64> = .None
+    for rec in block.records {
+        let code = rec.code
+        let len = rec.data.len()
+        if code == 1u64 && len == 1 {
+            current = .Some(rec.data[0])
+            continue
+        }
+        let .Some(ty) = current else {
+            fail .Invalid("constant before SETTYPE")
+        }
+        let t = r.shape(ty)?
+        let data: Data = if code == 2u64 && len == 0 {
+            .Zero
+        } else if code == 3u64 && len == 0 {
+            .Undef
+        } else if code == 4u64 && len == 1 {
+            let s = decode_signed(rec.data[0])
+            if t == BOOL {
+                .Bits(s & 1u64)
+            } else if t == BYTE {
+                .Bits(s & 255u64)
+            } else if t == UINT {
+                .Bits(s & 0xFFFF_FFFFu64)
+            } else if t == ULONG || t == .Other {
+                .Bits(s)
+            } else {
+                fail .Invalid("integer constant type")
+            }
+        } else if code == 6u64 && len == 1 && t == FLOAT && rec.data[0] <= std.u32.MAX.to_u64() {
+            .Bits(rec.data[0])
+        } else if code == 6u64 && len == 1 && t == DOUBLE {
+            .Bits(rec.data[0])
+        } else if code == 6u64 && len == 1 && t == MIN_FLOAT {
+            .Bits(widen_f16(rec.data[0])?.to_u64())
+        } else if code == 7u64 {
+            .Aggregate(rec.data.clone())
+        } else if code == 22u64 && t == .Other {
+            .Packed(rec.data.clone())
+        } else if code == 11u64 || code == 12u64 || code == 20u64 {
+            import_constant_address(r, ty, rec)?
+        } else {
+            fail .Unsupported("constant record $code (${ty_name(t)})")
+        }
+        let _ = r.push(ty, move data)?
+    }
+}
+
+priv fn import_functions(mut r: Import, module: StreamBlock) fails { DxilParseError } {
+    let version: Option<u64> = .None
+    for rec in module.records {
+        let code = rec.code
+        let len = rec.data.len()
+        if code == 1u64 && len == 1 {
+            version = .Some(rec.data[0])
+        } else if code == 8u64 && len >= 3 {
+            let ty = rec.data[0]
+            if ty >= r.types.len() || !(r.types[ty] is .Function(_, _)) {
+                fail .Invalid("bad function type")
+            }
+            let id = r.push(ty, .Function(""))?
+            if rec.data[2] == 0u64 {
+                r.definitions.push(id)
+            }
+        } else if code == 7u64 {
+            let gid = r.value_types.len()
+            try {
+                import_global(mut r, rec.data)?
+            } catch {
+                e => fail e.at("global %$gid")
+            }
+        } else if (code >= 2u64 && code <= 6u64) || (code >= 11u64 && code <= 13u64) {
+            // target, data layout, section/GC names, attributes, VST offset
+        } else {
+            fail .Unsupported("module record $code")
+        }
+    }
+    if version != .Some(1u64) {
+        let vstr = if version is .Some(v) { "Some($v)" } else { "None" }
+        fail .Unsupported("LLVM module version $vstr")
+    }
+    let vst_idx = module.one_index(llvm_bitcode.VALUE_SYMTAB_BLOCK)?
+    for rec in module.children[vst_idx].block.records {
+        if rec.data.len() == 0 {
+            fail .Invalid("empty symbol")
+        }
+        if rec.code != 1u64 {
+            fail .Unsupported("symbol record ${rec.code}")
+        }
+        let id = rec.data[0]
+        let name_str = decode_bitcode_string(rec.data[1..rec.data.len()])?
+        if r.ir.globals.remove(id) is .Some(g) {
+            if !g.name.is_empty() {
+                r.ir.globals.insert(id, move g)
+                fail .Invalid("duplicate module symbol")
+            }
+            g.name = move name_str
+            r.ir.globals.insert(id, move g)
+        } else if id < r.ir.values.len() {
+            match r.ir.values[id].data {
+                .Function(existing) => {
+                    if !existing.is_empty() {
+                        fail .Invalid("duplicate module symbol")
+                    }
+                    r.ir.values[id].data = .Function(move name_str)
+                }
+                .External(existing) => {
+                    if !existing.is_empty() {
+                        fail .Invalid("duplicate module symbol")
+                    }
+                    r.ir.values[id].data = .External(move name_str)
+                }
+                _ => fail .Invalid("bad module symbol")
+            }
+        } else {
+            fail .Invalid("bad module symbol")
+        }
+    }
+    if r.definitions.is_empty() {
+        fail .Invalid("no defined function")
+    }
+    if module.child_count(llvm_bitcode.FUNCTION_BLOCK) != r.definitions.len() {
+        fail .Invalid("function declaration/body count mismatch")
+    }
+}
+
+/// Return the index into `module.children` of the `FUNCTION_BLOCK` body for `id`.
+pub fn Import.definition_index(r: Import, module: StreamBlock, id: u64) -> u64 fails { DxilParseError } {
+    let found_pos: Option<u64> = .None
+    for i in 0u64..r.definitions.len() {
+        if r.definitions[i] == id {
+            found_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(nth) = found_pos else {
+        fail .Invalid("no definition for function %$id")
+    }
+    let .Some(child_idx) = module.nth_index(llvm_bitcode.FUNCTION_BLOCK, nth) else {
+        fail .Invalid("no definition for function %$id")
+    }
+    child_idx
+}
+
+/// Decode a `void()` defined function `id` and return the completed `Shader`.
+pub fn Import.read_void(move r: Import, module: StreamBlock, id: u64) -> Shader fails { DxilParseError } {
+    let body_idx = r.definition_index(module, id)?
+    let fn_ty_idx = r.value_types[id]
+    let .Function(ret, args) = r.types[fn_ty_idx] else {
+        fail .Invalid("bad definition type")
+    }
+    if r.shape(ret)? != .Void || !args.is_empty() {
+        fail .Unsupported("non-void() entry signature")
+    }
+    r.body(module, module.children[body_idx].block)?
+    r.ir
+}
+
+priv fn import_find_bool(r: Import, msg: str) -> u64 fails { DxilParseError } {
+    for i in 0u64..r.shapes.len() {
+        if r.shapes[i] == BOOL {
+            return i
+        }
+    }
+    fail .Invalid(msg.clone())
+}
+
+/// Decode one non-terminator instruction record `rec` at `loc`.
+pub fn Import.instruction(mut r: Import, rec: StreamRecord, loc: Location) -> Inst fails { DxilParseError } {
+    let words: [u64] = rec.data
+    let c = OperandCursor { pos: 0u64, loc }
+    let args: Vec<u64> = []
+    let code = rec.code
+    let result_ty: u64 = 0u64
+    let op: Op = if code == 2u64 || code == 9u64 || code == 28u64 {
+        let (a, t) = op_pair(words, r.value_types, mut r.expected, mut c)?
+        let b = op_typed(words, r.value_types, mut r.expected, mut c, t)?
+        args.push(a)
+        args.push(b)
+        let opcode = op_u32(words, mut c)?
+        let flags: u32 = if op_remaining(words, c) == 0u64 { 0u32 } else { op_u32(words, mut c)? }
+        if code == 2u64 {
+            result_ty = t
+            .Binary { code: opcode, flags }
+        } else {
+            let bty = import_find_bool(r, "missing comparison i1")?
+            if t < r.types.len() {
+                if r.types[t] is .Vector(_, width) {
+                    bty = vector_type_id(r.types, bty, width)?
+                }
+            }
+            result_ty = bty
+            .Compare { predicate: opcode, flags }
+        }
+    } else if code == 3u64 {
+        let (id, src) = op_pair(words, r.value_types, mut r.expected, mut c)?
+        args.push(id)
+        let dest = op_word(words, mut c)?
+        let cast_code = op_u32(words, mut c)?
+        result_ty = dest
+        if cast_code == 11u32 && src < r.types.len() && r.types[src] is .Pointer(_, _) {
+            storage_check_cast(r.types, r.minimum, src, dest)?
+            .Memory(.Bitcast)
+        } else {
+            .Cast(cast_code)
+        }
+    } else if code == 4u64 || code == 19u64 || code == 20u64 || code == 24u64
+        || code == 30u64 || code == 38u64 || code == 43u64 || code == 44u64 || code == 46u64
+    {
+        let (ty, sop) = storage_instruction(
+            r.types,
+            r.ir,
+            r.value_types,
+            mut r.expected,
+            code,
+            words,
+            mut c,
+            mut args,
+        )?
+        result_ty = ty
+        move sop
+    } else if code == 5u64 || code == 29u64 {
+        let (yes, t) = op_pair(words, r.value_types, mut r.expected, mut c)?
+        let no = op_typed(words, r.value_types, mut r.expected, mut c, t)?
+        let cond = if code == 29u64 {
+            op_pair(words, r.value_types, mut r.expected, mut c)?.0
+        } else {
+            op_relative(words, r.value_types.len(), mut c)?
+        }
+        args.push(cond)
+        args.push(yes)
+        args.push(no)
+        result_ty = t
+        .Select
+    } else if code == 16u64 {
+        let t = op_word(words, mut c)?
+        let incoming: Vec<u64> = []
+        let base_u = r.value_types.len()
+        while op_remaining(words, c) > 0u64 {
+            // PHI alone encodes signed relative IDs with sign rotation.
+            let delta = std.u64.cast_signed(decode_signed(op_word(words, mut c)?))
+            if base_u > std.i64.cast_unsigned(std.i64.MAX) {
+                fail .Invalid("phi value id")
+            }
+            let diff = try {
+                std.i64.checked_sub(std.u64.cast_signed(base_u), delta)?
+            } catch {
+                _ => fail .Invalid("phi value id")
+            }
+            if diff < 0i64 {
+                fail .Invalid("phi value id")
+            }
+            let id = std.i64.cast_unsigned(diff)
+            op_expect(r.value_types, mut r.expected, c.loc, id, t)?
+            args.push(id)
+            incoming.push(op_word(words, mut c)?)
+        }
+        result_ty = t
+        .Phi(move incoming)
+    } else if code >= 6u64 && code <= 8u64 {
+        let (ty, vop) = vector_instruction(
+            r.types,
+            r.value_types,
+            mut r.expected,
+            code,
+            words,
+            mut c,
+            mut args,
+        )?
+        result_ty = ty
+        move vop
+    } else if code == 26u64 {
+        let (a, t) = op_pair(words, r.value_types, mut r.expected, mut c)?
+        args.push(a)
+        let index = op_u32(words, mut c)?
+        if t >= r.types.len() {
+            fail .Invalid("extract from non-struct")
+        }
+        let .Struct(_, fields) = r.types[t] else {
+            fail .Invalid("extract from non-struct")
+        }
+        if index.to_u64() >= fields.len() {
+            fail .Invalid("extract index")
+        }
+        result_ty = fields[index.to_u64()]
+        .Extract(index)
+    } else if code == 34u64 {
+        let _attributes = op_word(words, mut c)?
+        let cc = op_u32(words, mut c)?
+        if (cc & (~0x8001u32)) != 0u32 {
+            fail .Unsupported("calling convention ${fmt_hex(cc.to_u64())}")
+        }
+        let explicit: Option<u64> = if (cc & 0x8000u32) != 0u32 {
+            .Some(op_word(words, mut c)?)
+        } else {
+            .None
+        }
+        let (callee, signature) = op_pair(words, r.value_types, mut r.expected, mut c)?
+        if explicit is .Some(et) && et != signature {
+            fail .Invalid("call type mismatch")
+        }
+        if signature >= r.types.len() {
+            fail .Unsupported("indirect call")
+        }
+        let .Function(ret, params) = r.types[signature].clone() else {
+            fail .Unsupported("indirect call")
+        }
+        let name: str = match r.ir.value(callee)?.data {
+            .Function(n) => n.clone()
+            _ => fail .Invalid("non-function callee")
+        }
+        if name == "llvm.lifetime.start" || name == "llvm.lifetime.end" {
+            let (ty, lop) = storage_lifetime(
+                ret,
+                params,
+                r.value_types,
+                mut r.expected,
+                words,
+                mut c,
+                mut args,
+            )?
+            result_ty = ty
+            move lop
+        } else {
+            if !name.starts_with("dx.op.") {
+                fail .Unsupported("call $name")
+            }
+            if params.len() != op_remaining(words, c)
+                || params.is_empty()
+                || params[0] >= r.shapes.len()
+                || r.shapes[params[0]] != UINT
+            {
+                fail .Invalid("incorrect call signature for $name")
+            }
+            let opcode_id = op_typed(words, r.value_types, mut r.expected, mut c, params[0])?
+            let opcode = r.ir.uint(opcode_id)?
+            for k in 1u64..params.len() {
+                args.push(op_typed(words, r.value_types, mut r.expected, mut c, params[k])?)
+            }
+            result_ty = ret
+            .Dx { opcode, callee }
+        }
+    } else {
+        fail .Unsupported("LLVM instruction record $code")
+    }
+    if op_remaining(words, c) > 0u64 {
+        fail .Invalid("trailing operands in record $code")
+    }
+    let result: Option<u64> = if r.shape(result_ty)? == .Void {
+        .None
+    } else {
+        .Some(r.push(result_ty, .Result)?)
+    }
+    Inst { loc, result, op, args }
+}
+
+priv fn import_exit(mut r: Import, rec: StreamRecord, loc: Location) -> Exit fails { DxilParseError } {
+    let next = r.value_types.len()
+    let code = rec.code
+    let len = rec.data.len()
+    if code == 10u64 && len == 0 {
+        .Return
+    } else if code == 11u64 && len == 1 {
+        .Jump(rec.data[0])
+    } else if code == 11u64 && len == 3 {
+        let delta = to_u32_checked(rec.data[2], "bad value id")?
+        let cond = relative_id(next, delta)
+        let bty = import_find_bool(r, "missing i1 type")?
+        r.expected.push(ExpectedRef { id: cond, ty: bty, loc })
+        .Branch { cond, yes: rec.data[0], no: rec.data[1] }
+    } else if code == 12u64 && len >= 3 && ((len - 3) & 1u64) == 0u64 {
+        let ty = rec.data[0]
+        if (ty >> 16) == 0x4B5u64 {
+            fail .Unsupported("legacy switch ranges")
+        }
+        let delta = to_u32_checked(rec.data[1], "bad value id")?
+        let selector = relative_id(next, delta)
+        r.expected.push(ExpectedRef { id: selector, ty, loc })
+        let default_target = rec.data[2]
+        let cases: Vec<SwitchCase> = []
+        let i: u64 = 3
+        while i < len {
+            // Case constants are absolute, even in relative-ID modules.
+            let id = rec.data[i]
+            if id >= r.value_types.len() || r.value_types[id] != ty {
+                fail .Invalid("switch case type")
+            }
+            cases.push(SwitchCase { value: r.ir.uint(id)?, target: rec.data[i + 1] })
+            i += 2
+        }
+        .Switch { selector, default_target, cases }
+    } else {
+        fail .Invalid("malformed terminator")
+    }
+}
+
+/// Decode a `FUNCTION_BLOCK` body (local constants, instructions, forward refs,
+/// and typed vector expansion).
+pub fn Import.body(mut r: Import, module: StreamBlock, body: StreamBlock) fails { DxilParseError } {
+    for child in body.children {
+        if child.id == llvm_bitcode.CONSTANTS_BLOCK {
+            r.constants(child.block)?
+        }
+    }
+    if body.records.is_empty() {
+        fail .Invalid("empty function")
+    }
+    let count_rec = body.records[0]
+    if count_rec.code != 1u64 || count_rec.data.len() != 1 || count_rec.data[0] == 0u64 {
+        fail .Invalid("bad DECLAREBLOCKS")
+    }
+    let declared_blocks = count_rec.data[0]
+    let block = Block.empty()
+    for idx in 1u64..body.records.len() {
+        let rec = body.records[idx]
+        if rec.code == 33u64 || rec.code == 35u64 {
+            // Debug locations.
+            continue
+        }
+        let loc = Location {
+            block: r.ir.blocks.len()
+            instruction: block.code.len()
+        }
+        let last_is_hit_term = if !block.code.is_empty() {
+            match block.code[block.code.len() - 1].op {
+                .Dx { opcode: 155, callee: _ } | .Dx { opcode: 156, callee: _ } => true
+                _ => false
+            }
+        } else {
+            false
+        }
+        let terminates_hit = r.library && rec.code == 15u64 && rec.data.is_empty() && last_is_hit_term
+        if (rec.code >= 10u64 && rec.code <= 12u64) || terminates_hit {
+            block.exit = if terminates_hit {
+                .Return
+            } else {
+                try {
+                    import_exit(mut r, rec, loc)?
+                } catch {
+                    e => fail e.at(loc.to_string())
+                }
+            }
+            let finished = std.mem.replace(mut block, Block.empty())
+            r.ir.blocks.push(move finished)
+        } else {
+            let inst = try {
+                r.instruction(rec, loc)?
+            } catch {
+                e => fail e.at(loc.to_string())
+            }
+            block.code.push(move inst)
+        }
+    }
+    if !block.code.is_empty() || r.ir.blocks.len() != declared_blocks {
+        fail .Invalid("block count or terminator mismatch")
+    }
+    for exp in r.expected {
+        if exp.id >= r.value_types.len() || r.value_types[exp.id] != exp.ty {
+            fail err_invalid("missing or mistyped reference %${exp.id}").at(exp.loc.to_string())
+        }
+    }
+    vector_lower(mut r, module)?
+}
+
+/// Import a single-entry DXIL shader from `module` and `c`, mirroring `decode::import`.
+pub fn import_shader(
+    module: StreamBlock,
+    c: dxbc_core.Container,
+    profile: dxbc_core.ProgramInfo,
+) -> Shader fails { DxilParseError } {
+    import_shader_inner(module, c, profile, false)?
+}
+
+/// Import a single-entry DXIL shader with optional quantization flag check.
+/// Note: `can_refactor_float` and `can_quantize` remain `false` because the full
+/// `refactor::allowed` pass is deferred to a later package; `!dx.precise`
+/// locations are still collected faithfully.
+pub fn import_shader_inner(
+    module: StreamBlock,
+    c: dxbc_core.Container,
+    profile: dxbc_core.ProgramInfo,
+    check_bins: bool,
+) -> Shader fails { DxilParseError } {
+    let _ = check_bins
+    let reader = if profile.kind == .Compute {
+        Import.open(module, .Compute)?
+    } else {
+        Import.module(module)?
+    }
+    if reader.definitions.len() != 1 {
+        fail .Unsupported("multiple function bodies")
+    }
+    let function = reader.definitions[0]
+    let md = Metadata.parse(module)?
+    let flags = md.entry(mut reader.ir, profile, function)?
+    reader.ir.view_id_state = md.view_id_state(reader.ir)?
+    check_container(c, reader.ir)?
+    let ir = reader.read_void(module, function)?
+    ir.disable_math_refactoring = (flags & 2u64) != 0u64
+    ir.precise = precise_locations(module)
+    check_profile(ir, module, c, profile, flags)?
+    ir
+}
+
+/// Cross-check profile-level shader flags and SFI0 features against decoded IR,
+/// mirroring `decode::check_profile`.
+pub fn check_profile(
+    ir: Shader,
+    module: StreamBlock,
+    c: dxbc_core.Container,
+    profile: dxbc_core.ProgramInfo,
+    flags: u64,
+) fails { DxilParseError } {
+    u64_check_profile(ir, c, flags)?
+    if profile.kind == .Compute {
+        precision_check_profile(ir, c, flags)?
+    }
+    arrays_check_profile(ir, profile, c, flags)?
+    raster_order_check_profile(ir, profile, c, flags)?
+    wave_check_module(ir, c, module)?
+    ray_query_check_profile(ir, profile, c, flags)?
+    if profile.minor < 8u8 {
+        for b in ir.blocks {
+            for inst in b.code {
+                if inst.op is .Dx { opcode, callee: _ } && opcode >= 244u32 && opcode <= 246u32 {
+                    fail err_invalid("extended barrier requires shader model 6.8")
+                        .at(inst.loc.to_string())
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,335 @@
+namespace dxil_parse
+
+// Control-flow graph and SSA dominance checks (port of `native_dxil/cfg.rs`).
+// Independent of the shader stage. A PHI use occurs just before the predecessor
+// terminator, even for a back edge or a self reference.
+
+/// Reachable blocks in reverse postorder using an explicit stack (safe for
+/// adversarial input depth).
+pub fn cfg_order(blocks: [Block]) -> Vec<u64> fails { DxilParseError } {
+    let n = blocks.len()
+    let seen: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        seen.push(false)
+    }
+    let stack: Vec<(u64, bool)> = [(0u64, false)]
+    let result: Vec<u64> = []
+    while !stack.is_empty() {
+        let .Ok((b, finish)) = try stack.pop() else { break }
+        if finish {
+            result.push(b)
+            continue
+        }
+        if b >= n {
+            fail .Invalid("branch to missing block $b")
+        }
+        if seen[b] {
+            continue
+        }
+        seen[b] = true
+        stack.push((b, true))
+        for to in blocks[b].exit.targets() {
+            stack.push((to, false))
+        }
+    }
+    result.reverse()
+    result
+}
+
+/// Build sorted incoming-edge predecessor lists for each block.
+pub fn cfg_predecessors(blocks: [Block]) -> Vec<Vec<u64>> fails { DxilParseError } {
+    let n = blocks.len()
+    let pred: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        pred.push([])
+    }
+    for b in 0u64..n {
+        for to in blocks[b].exit.targets() {
+            if to >= n {
+                fail .Invalid("block $b targets missing block $to")
+            }
+            pred[to].push(b)
+        }
+    }
+    pred
+}
+
+/// Iterative Cooper-Harvey-Kennedy immediate dominators over RPO `order`.
+/// Unreachable blocks have `.None`; the entry block `order[0]` maps to `.Some(order[0])`.
+pub fn cfg_dominators(order: [u64], pred: [Vec<u64>]) -> Vec<Option<u64>> {
+    let n = pred.len()
+    let pos: Vec<u64> = Vec.with_capacity(n)
+    let parent: Vec<Option<u64>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        pos.push(std.u64.MAX)
+        parent.push(.None)
+    }
+    if order.is_empty() {
+        return parent
+    }
+    for i in 0u64..order.len() {
+        pos[order[i]] = i
+    }
+    parent[order[0]] = .Some(order[0])
+    loop {
+        let changed = false
+        for i in 1u64..order.len() {
+            let b = order[i]
+            let next: Option<u64> = .None
+            for p in pred[b] {
+                if parent[p].is_none() {
+                    continue
+                }
+                if next is .Some(cur) {
+                    let x = cur
+                    let y = p
+                    while x != y {
+                        if pos[x] > pos[y] {
+                            x = parent[x] ?? x
+                        } else {
+                            y = parent[y] ?? y
+                        }
+                    }
+                    next = .Some(x)
+                } else {
+                    next = .Some(p)
+                }
+            }
+            if parent[b] != next {
+                changed = true
+                parent[b] = next
+            }
+        }
+        if !changed {
+            return parent
+        }
+    }
+}
+
+/// Return `true` iff `def` dominates `block` under immediate-dominator table `parent`.
+pub fn cfg_dominates(parent: [Option<u64>], def: u64, block: u64) -> bool {
+    let b = block
+    while def != b {
+        let .Some(up) = parent[b] else {
+            return false
+        }
+        if up == b {
+            return false
+        }
+        b = up
+    }
+    true
+}
+
+/// Immediate postdominators (dominators of the reversed graph with synthetic
+/// exit node `blocks.len()`).
+pub fn cfg_joins(blocks: [Block], pred: [Vec<u64>]) -> Vec<Option<u64>> {
+    let end = blocks.len()
+    let incoming: Vec<Vec<u64>> = Vec.with_capacity(end + 1u64)
+    for b in 0u64..end {
+        if blocks[b].exit is .Return {
+            incoming.push([end])
+        } else {
+            incoming.push(blocks[b].exit.targets())
+        }
+    }
+    incoming.push([])
+    let stack: Vec<(u64, bool)> = [(end, false)]
+    let seen: Vec<bool> = Vec.with_capacity(end + 1u64)
+    for _ in 0u64..(end + 1u64) {
+        seen.push(false)
+    }
+    let rev_order: Vec<u64> = []
+    while !stack.is_empty() {
+        let .Ok((b, done)) = try stack.pop() else { break }
+        if done {
+            rev_order.push(b)
+            continue
+        }
+        if seen[b] {
+            continue
+        }
+        seen[b] = true
+        stack.push((b, true))
+        if b == end {
+            for i in 0u64..end {
+                if blocks[i].exit is .Return {
+                    stack.push((i, false))
+                }
+            }
+        } else {
+            for p in pred[b] {
+                stack.push((p, false))
+            }
+        }
+    }
+    rev_order.reverse()
+    cfg_dominators(rev_order, incoming)
+}
+
+/// Identify natural loops keyed by header block. Returns `.None` if the graph is
+/// irreducible (a backward RPO edge targets a non-dominating header) or nesting
+/// depth exceeds 64.
+pub fn cfg_natural_loops(
+    blocks: [Block],
+    order: [u64],
+    pred: [Vec<u64>],
+) -> Option<Map<u64, Set<u64>>> {
+    let parent = cfg_dominators(order, pred)
+    let n = blocks.len()
+    let seen: Vec<bool> = Vec.with_capacity(n)
+    let depth: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        seen.push(false)
+        depth.push(0u64)
+    }
+    let members: Map<u64, Set<u64>> = Map.new()
+    for b in order {
+        seen[b] = true
+        for h in blocks[b].exit.targets() {
+            if !seen[h] {
+                continue
+            }
+            if !cfg_dominates(parent, h, b) {
+                return .None
+            }
+            let set = members.remove(h) ?? Set.new()
+            let stack: Vec<u64> = [h, b]
+            while !stack.is_empty() {
+                let .Ok(cur) = try stack.pop() else { break }
+                if set.insert(cur) {
+                    depth[cur] += 1u64
+                    if depth[cur] > 64u64 {
+                        return .None
+                    }
+                    if cur != h {
+                        for p in pred[cur] {
+                            if parent[p].is_some() {
+                                stack.push(p)
+                            }
+                        }
+                    }
+                }
+            }
+            members.insert(h, move set)
+        }
+    }
+    .Some(members)
+}
+
+priv fn cfg_check_available(
+    ir: Shader,
+    defs: [Option<(u64, u64)>],
+    parent: [Option<u64>],
+    id: u64,
+    b: u64,
+    n: u64,
+) fails { DxilParseError } {
+    if ir.value(id)?.data is .Result {
+        let .Some((db, dn)) = defs[id] else {
+            fail .Invalid("missing definition %$id")
+        }
+        if (db == b && dn >= n) || (db != b && parent[b].is_some() && !cfg_dominates(parent, db, b)) {
+            fail .Invalid("%$id does not dominate its use in block $b")
+        }
+    }
+}
+
+/// Verify CFG well-formedness, single SSA definitions, dominance, PHI placement
+/// and edge agreement, duplicate switch cases, and terminator operand types.
+/// Returns the reachable blocks in RPO order.
+pub fn cfg_verify(ir: Shader) -> Vec<u64> fails { DxilParseError } {
+    if ir.blocks.len() > 4096u64 {
+        fail .Unsupported("more than 4096 basic blocks")
+    }
+    let pred = cfg_predecessors(ir.blocks)?
+    if pred.is_empty() || !pred[0].is_empty() {
+        fail .Invalid("missing entry or incoming edge to entry")
+    }
+    let order = cfg_order(ir.blocks)?
+    let parent = cfg_dominators(order, pred)
+    let defs: Vec<Option<(u64, u64)>> = Vec.with_capacity(ir.values.len())
+    for _ in 0u64..ir.values.len() {
+        defs.push(.None)
+    }
+    for b in 0u64..ir.blocks.len() {
+        let code = ir.blocks[b].code
+        for n in 0u64..code.len() {
+            if code[n].result is .Some(id) {
+                let is_res = ir.value(id)?.data is .Result
+                if !is_res || defs[id].is_some() {
+                    fail err_invalid("duplicate or non-SSA definition %$id")
+                        .at(code[n].loc.to_string())
+                }
+                defs[id] = .Some((b, n))
+            }
+        }
+    }
+    for b in 0u64..ir.blocks.len() {
+        let code = ir.blocks[b].code
+        let past_phi = false
+        for n in 0u64..code.len() {
+            let inst = code[n]
+            if inst.op is .Phi(from) {
+                let sorted = from.clone()
+                sorted.sort()
+                let preds_match = sorted.len() == pred[b].len()
+                if preds_match {
+                    for k in 0u64..sorted.len() {
+                        if sorted[k] != pred[b][k] {
+                            preds_match = false
+                            break
+                        }
+                    }
+                }
+                if past_phi || from.is_empty() || from.len() != inst.args.len() || !preds_match {
+                    fail err_invalid("phi placement or incoming edges do not match predecessors")
+                        .at(inst.loc.to_string())
+                }
+                let repeated: Map<u64, u64> = Map.new()
+                for k in 0u64..from.len() {
+                    let p = from[k]
+                    let id = inst.args[k]
+                    if repeated.get_cloned(p) is .Some(old) && old != id {
+                        fail err_invalid("conflicting phi copies from one predecessor")
+                            .at(inst.loc.to_string())
+                    }
+                    repeated.insert(p, id)
+                    try {
+                        cfg_check_available(ir, defs, parent, id, p, ir.blocks[p].code.len())?
+                    } catch {
+                        e => fail e.at(inst.loc.to_string())
+                    }
+                }
+            } else {
+                past_phi = true
+                for id in inst.args {
+                    try {
+                        cfg_check_available(ir, defs, parent, id, b, n)?
+                    } catch {
+                        e => fail e.at(inst.loc.to_string())
+                    }
+                }
+            }
+        }
+        if ir.blocks[b].exit.operand() is .Some(id) {
+            cfg_check_available(ir, defs, parent, id, b, code.len())?
+            ir.defined(id)?
+            let want: Ty = if ir.blocks[b].exit is .Switch { selector: _, default_target: _, cases } {
+                let seen: Set<u32> = Set.new()
+                for c in cases {
+                    if !seen.insert(c.value) {
+                        fail .Invalid("duplicate switch case in block $b")
+                    }
+                }
+                UINT
+            } else {
+                BOOL
+            }
+            if ir.ty(id)? != want {
+                fail .Invalid("incorrect terminator operand type in block $b")
+            }
+        }
+    }
+    order
+}

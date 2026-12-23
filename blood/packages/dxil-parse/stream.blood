@@ -1,0 +1,400 @@
+namespace dxil_parse
+
+// LLVM 3.7 bitstream framing (port of `native_dxil/stream.rs`).
+// Keep `BLOCKINFO` abbreviations, block boundaries, and allocation budgets
+// local to an import. A malformed abbreviation count never becomes a `Vec`
+// capacity before its bytes have been read and charged against `budget`.
+
+priv const STREAM_BUDGET: u64 = 8 * 1024 * 1024
+priv const STREAM_MAX_DEPTH: u64 = 32
+priv const STREAM_CHAR6_ALPHABET: [u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._"
+
+/// One decoded LLVM bitstream record (`code` and `u64` operand words).
+@derive(Eq)
+pub struct StreamRecord {
+    pub code: u64
+    pub data: Vec<u64>
+}
+
+/// One child subblock entry `(id, block)` inside a `StreamBlock`.
+@derive(Eq)
+pub struct ChildBlock {
+    pub id: u64
+    pub block: StreamBlock
+}
+
+/// A parsed LLVM bitstream block with ordered records and child subblocks.
+@derive(Eq)
+pub struct StreamBlock {
+    pub records: Vec<StreamRecord>
+    pub children: Vec<ChildBlock>
+}
+
+/// Construct an empty `StreamBlock`.
+pub fn StreamBlock.empty() -> StreamBlock {
+    StreamBlock { records: [], children: [] }
+}
+
+/// Return the number of direct child subblocks matching `id`.
+pub fn StreamBlock.child_count(b: StreamBlock, id: u64) -> u64 {
+    let count: u64 = 0
+    for c in b.children {
+        if c.id == id {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Return the index into `b.children` of the unique child with `id`, or fail
+/// with `DxilParseError.Invalid` if zero or more than one match.
+pub fn StreamBlock.one_index(b: StreamBlock, id: u64) -> u64 fails { DxilParseError } {
+    let found: Option<u64> = .None
+    for i in 0u64..b.children.len() {
+        if b.children[i].id == id {
+            if found.is_some() {
+                fail .Invalid("expected one bitcode block $id")
+            }
+            found = .Some(i)
+        }
+    }
+    let .Some(idx) = found else {
+        fail .Invalid("expected one bitcode block $id")
+    }
+    idx
+}
+
+/// Return the unique direct child subblock matching `id` as a borrowed view.
+pub fn StreamBlock.one_view(b: StreamBlock, id: u64) -> view StreamBlock from { b } fails { DxilParseError } {
+    let idx = b.one_index(id)?
+    b.children[idx].block
+}
+
+/// Return the index into `b.children` of the `nth` (0-based) child matching `id`.
+pub fn StreamBlock.nth_index(b: StreamBlock, id: u64, nth: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for i in 0u64..b.children.len() {
+        if b.children[i].id == id {
+            if seen == nth {
+                return .Some(i)
+            }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// Decode bitcode operand words as strict single-byte UTF-8, mirroring `stream::string`.
+pub fn decode_bitcode_string(words: [u64]) -> str fails { DxilParseError } {
+    let bytes = std.bytes.Bytes.with_capacity(words.len())
+    for w in words {
+        if w > 255u64 {
+            fail .Invalid("non-byte in bitcode string")
+        }
+        bytes.push_byte(w.to_u8())
+    }
+    try {
+        std.bytes.Bytes.into_str(move bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Invalid("invalid UTF-8 in bitcode name")
+    }
+}
+
+priv struct StreamReader {
+    pub bits: llvm_bitcode.Bits
+    pub inherited: Map<u64, Vec<llvm_bitcode.Abbrev>>
+    pub budget: u64
+    pub constants_only: bool
+}
+
+priv fn reader_read(mut r: StreamReader, n: u32) -> u64 fails { DxilParseError } {
+    try {
+        r.bits.read(n)?
+    } catch {
+        _ => fail .Invalid("truncated bitstream")
+    }
+}
+
+priv fn reader_align32(mut r: StreamReader) fails { DxilParseError } {
+    try {
+        r.bits.align32()?
+    } catch {
+        _ => fail .Invalid("truncated bitstream")
+    }
+}
+
+priv fn reader_vbr(mut r: StreamReader, n: u32) -> u64 fails { DxilParseError } {
+    if n < 2u32 || n > 32u32 {
+        fail .Invalid("bad VBR width")
+    }
+    let high = 1u64 << (n - 1u32)
+    let first = reader_read(mut r, n)?
+    if first < high {
+        return first
+    }
+    let mask = high - 1u64
+    let result = first & mask
+    let step = n - 1u32
+    let shift = step
+    while shift < 64u32 {
+        let part = reader_read(mut r, n)?
+        let low = part & mask
+        if low > (std.u64.MAX >> shift) {
+            break
+        }
+        result |= low << shift
+        if (part & high) == 0u64 {
+            return result
+        }
+        shift += step
+    }
+    fail .Invalid("VBR overflow")
+}
+
+priv fn reader_charge(mut r: StreamReader, count: u64) fails { DxilParseError } {
+    r.budget = try {
+        port_bytes.checked_sub_u64(r.budget, count)?
+    } catch {
+        _ => fail .Unsupported("bitcode expansion limit")
+    }
+}
+
+priv fn reader_abbrev(mut r: StreamReader) -> llvm_bitcode.Abbrev fails { DxilParseError } {
+    let n = reader_vbr(mut r, 5)?
+    reader_charge(mut r, n)?
+    let ops: Vec<llvm_bitcode.Op> = []
+    for _ in 0u64..n {
+        if reader_read(mut r, 1)? != 0u64 {
+            ops.push(.Literal(reader_vbr(mut r, 8)?))
+        } else {
+            let enc = reader_read(mut r, 3)?
+            match enc {
+                1 => {
+                    let w = to_u32_checked(reader_vbr(mut r, 5)?, "fixed width")?
+                    ops.push(.Fixed(w))
+                }
+                2 => {
+                    let w = to_u32_checked(reader_vbr(mut r, 5)?, "VBR width")?
+                    ops.push(.Vbr(w))
+                }
+                3 => ops.push(.Array)
+                4 => ops.push(.Char6)
+                5 => ops.push(.Blob)
+                _ => fail .Invalid("unknown abbreviation encoding")
+            }
+        }
+    }
+    llvm_bitcode.Abbrev.new(move ops)
+}
+
+priv fn reader_scalar(mut r: StreamReader, op: llvm_bitcode.Op) -> u64 fails { DxilParseError } {
+    match op {
+        .Literal(x) => x
+        .Fixed(n) => reader_read(mut r, n)?
+        .Vbr(n) => reader_vbr(mut r, n)?
+        .Char6 => {
+            let idx = reader_read(mut r, 6)?
+            STREAM_CHAR6_ALPHABET[idx & 63u64].to_u64()
+        }
+        .Array | .Blob => fail .Invalid("expected scalar abbreviation operand")
+    }
+}
+
+priv fn reader_record(mut r: StreamReader, ops: [llvm_bitcode.Op]) -> StreamRecord fails { DxilParseError } {
+    if ops.len() == 0 {
+        fail .Invalid("empty abbreviation")
+    }
+    let code = reader_scalar(mut r, ops[0])?
+    let rest_len = ops.len() - 1
+    let data: Vec<u64> = []
+    reader_charge(mut r, rest_len)?
+    let i: u64 = 1
+    while i < ops.len() {
+        let op = ops[i]
+        let tail_len = ops.len() - (i + 1)
+        match op {
+            .Array | .Blob => {
+                let n = reader_vbr(mut r, 6)?
+                reader_charge(mut r, n)?
+                if op is .Array && tail_len == 1 {
+                    let elt = ops[i + 1]
+                    for _ in 0u64..n {
+                        data.push(reader_scalar(mut r, elt)?)
+                    }
+                } else if op is .Blob && tail_len == 0 {
+                    reader_align32(mut r)?
+                    for _ in 0u64..n {
+                        data.push(reader_read(mut r, 8)?)
+                    }
+                    reader_align32(mut r)?
+                } else {
+                    fail .Invalid("malformed array/blob abbreviation")
+                }
+                break
+            }
+            _ => data.push(reader_scalar(mut r, op)?)
+        }
+        i += 1
+    }
+    StreamRecord { code, data }
+}
+
+priv fn reader_push_inherited(
+    mut r: StreamReader,
+    which: u64,
+    move abbrev: llvm_bitcode.Abbrev,
+) {
+    if r.inherited.remove(which) is .Some(list) {
+        list.push(move abbrev)
+        r.inherited.insert(which, move list)
+    } else {
+        let list: Vec<llvm_bitcode.Abbrev> = []
+        list.push(move abbrev)
+        r.inherited.insert(which, move list)
+    }
+}
+
+priv fn reader_block(
+    mut r: StreamReader,
+    id: Option<u64>,
+    width: u32,
+    end: u64,
+    depth: u64,
+) -> StreamBlock fails { DxilParseError } {
+    if depth > STREAM_MAX_DEPTH {
+        fail .Unsupported("bitcode nesting limit")
+    }
+    let block = StreamBlock.empty()
+    let local: Vec<llvm_bitcode.Abbrev> = []
+    let target: Option<u64> = .None
+    let is_blockinfo = id == .Some(llvm_bitcode.BLOCKINFO)
+    let is_function = id == .Some(llvm_bitcode.FUNCTION_BLOCK)
+    while r.bits.pos < end {
+        reader_charge(mut r, 4)?
+        let tag = reader_read(mut r, width)?
+        if r.constants_only && is_function && tag >= 3u64 && !block.records.is_empty() {
+            // DXC places local constants between DECLAREBLOCKS and the first
+            // instruction. The enclosing block length was checked on entry.
+            r.bits.pos = end
+            return block
+        }
+        if tag == 0u64 {
+            reader_align32(mut r)?
+            if id.is_none() || r.bits.pos != end {
+                fail .Invalid("premature END_BLOCK")
+            }
+            return block
+        } else if tag == 1u64 {
+            let child = reader_vbr(mut r, 8)?
+            let w = reader_vbr(mut r, 4)?
+            reader_align32(mut r)?
+            let words = reader_read(mut r, 32)?
+            let span = try {
+                port_bytes.checked_mul_u64(words, 32)?
+            } catch {
+                _ => fail .Invalid("invalid subblock extent or width")
+            }
+            let limit = try {
+                port_bytes.checked_add_u64(r.bits.pos, span)?
+            } catch {
+                _ => fail .Invalid("invalid subblock extent or width")
+            }
+            if limit > end || w < 2u64 || w > 32u64 {
+                fail .Invalid("invalid subblock extent or width")
+            }
+            let nested = reader_block(mut r, .Some(child), w.to_u32(), limit, depth + 1)?
+            block.children.push(ChildBlock { id: child, block: nested })
+            continue
+        } else if tag == 2u64 {
+            let a = reader_abbrev(mut r)?
+            if is_blockinfo {
+                let .Some(which) = target else {
+                    fail .Invalid("BLOCKINFO without SETBID")
+                }
+                reader_push_inherited(mut r, which, move a)
+            } else {
+                local.push(move a)
+            }
+            continue
+        }
+        let rec = if tag == 3u64 {
+            let code = reader_vbr(mut r, 6)?
+            let n = reader_vbr(mut r, 6)?
+            reader_charge(mut r, n)?
+            let data: Vec<u64> = []
+            for _ in 0u64..n {
+                data.push(reader_vbr(mut r, 6)?)
+            }
+            StreamRecord { code, data }
+        } else {
+            let index = tag - 4u64
+            let inh_len: u64 = 0
+            let chosen: Option<llvm_bitcode.Abbrev> = .None
+            if id is .Some(bid) {
+                if r.inherited.get_view(bid) is .Some(inh_list) {
+                    inh_len = inh_list.len()
+                    if index < inh_len {
+                        chosen = .Some(inh_list[index].clone())
+                    }
+                }
+            }
+            if chosen is .Some(ab) {
+                reader_record(mut r, ab.ops)?
+            } else {
+                let local_idx = index - inh_len
+                if local_idx >= local.len() {
+                    fail .Invalid("unknown abbreviation")
+                }
+                reader_record(mut r, local[local_idx].ops)?
+            }
+        }
+        if is_blockinfo && rec.code == 1u64 {
+            if rec.data.len() != 1 {
+                fail .Invalid("malformed SETBID")
+            }
+            target = .Some(rec.data[0])
+        } else {
+            block.records.push(move rec)
+        }
+    }
+    if id.is_some() || r.bits.pos != end {
+        fail .Invalid("missing END_BLOCK")
+    }
+    block
+}
+
+priv fn read_module(bytes: [u8], constants_only: bool) -> StreamBlock fails { DxilParseError } {
+    if !llvm_bitcode.has_bitcode_magic(bytes) {
+        fail .Invalid("missing LLVM bitcode magic")
+    }
+    let end_bits = try {
+        port_bytes.checked_mul_u64(bytes.len(), 8)?
+    } catch {
+        _ => fail .Invalid("bitstream length overflow")
+    }
+    let reader = StreamReader {
+        bits: llvm_bitcode.Bits.new(bytes, 32)
+        inherited: Map.new()
+        budget: STREAM_BUDGET
+        constants_only
+    }
+    let top = reader_block(mut reader, .None, 2u32, end_bits, 0)?
+    let idx = top.one_index(llvm_bitcode.MODULE_BLOCK)?
+    let taken = try {
+        top.children.swap_remove(idx)?
+    } catch {
+        _ => fail .Invalid("expected one bitcode block ${llvm_bitcode.MODULE_BLOCK}")
+    }
+    taken.block
+}
+
+/// Parse an LLVM 3.7 raw bitcode module into its unique `MODULE_BLOCK`.
+pub fn parse_module(bytes: [u8]) -> StreamBlock fails { DxilParseError } {
+    read_module(bytes, false)?
+}
+
+/// Retain module declarations and the constant prefix of each function block.
+/// Insufficient to import or validate instructions; matches `stream::constant_prefix`.
+pub fn parse_constant_prefix(bytes: [u8]) -> StreamBlock fails { DxilParseError } {
+    read_module(bytes, true)?
+}

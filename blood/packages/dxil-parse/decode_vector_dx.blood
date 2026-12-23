@@ -1,0 +1,423 @@
+namespace dxil_parse
+
+// DXIL 1.9 vector calls and masked 4-word vector buffer lowering
+// (port of `native_dxil/decode/vector/dx.rs` and `decode/vector/dx/buffer.rs`).
+// Validate the original overload before forming ordinary scalar intrinsics.
+
+priv fn dx_vec_width(n: u64) -> u64 fails { DxilParseError } {
+    if n >= 2u64 && n <= MAX_VECTOR_LANES {
+        n
+    } else {
+        fail .Unsupported("DXIL intrinsic vector width $n, expected 2 to $MAX_VECTOR_LANES")
+    }
+}
+
+priv fn dx_vec_overload(name: str, family: str, n: u64, suffix: str) fails { DxilParseError } {
+    let expected = "dx.op.$family.v$n$suffix"
+    if name != expected {
+        fail .Invalid("expected $expected, got $name")
+    }
+}
+
+/// Validate a `dx.types.ResRet.v<N><suffix>` vector load return struct and return
+/// `(elem_type_id, lane_count, status_type_id)`.
+pub fn dx_load_element(r: Import, id: u64) -> (u64, u64, u64) fails { DxilParseError } {
+    let .Struct(name, fields) = r.types[r.value_types[id]] else {
+        fail .Invalid("vector load result must be a resource return")
+    }
+    if fields.len() != 2 {
+        fail .Invalid("vector load fields")
+    }
+    let v = fields[0]
+    let status = fields[1]
+    if v >= r.types.len() {
+        fail .Invalid("vector load data field")
+    }
+    let .Vector(elem, n_raw) = r.types[v] else {
+        fail .Invalid("vector load data field")
+    }
+    let n = dx_vec_width(n_raw)?
+    let (_, suffix) = verify_overload(r.shape(elem)?)?
+    if name != "dx.types.ResRet.v$n$suffix" || r.shape(status)? != UINT {
+        fail .Invalid("vector load return overload or residency type")
+    }
+    (elem, n, status)
+}
+
+priv fn lanes_prepare_load(mut lanes: VectorLanes, mut r: Import, id: u64) fails { DxilParseError } {
+    let (elem, n, status) = dx_load_element(r, id)?
+    let (_, suffix) = verify_overload(r.shape(elem)?)?
+    let reply = r.intern(.Struct("dx.types.ResRet.$suffix", [elem, elem, elem, elem, status]))?
+    let chunk_count = (n + 3u64) / 4u64
+    let chunks: Vec<u64> = Vec.with_capacity(chunk_count)
+    for _ in 0u64..chunk_count {
+        chunks.push(r.push(reply, .Result)?)
+    }
+    lanes.dx_loads.insert(id, move chunks)
+}
+
+priv fn lanes_dx_prepare(
+    mut lanes: VectorLanes,
+    mut r: Import,
+    module: StreamBlock,
+    blocks: [Block],
+) fails { DxilParseError } {
+    let checked = false
+    for b in blocks {
+        for inst in b.code {
+            let .Dx { opcode, callee } = inst.op else {
+                continue
+            }
+            let touches_vec = opcode == 303u32 || opcode == 304u32
+            if !touches_vec && inst.result is .Some(rid) && vector_of(r, rid).is_some() {
+                touches_vec = true
+            }
+            if !touches_vec {
+                for aid in inst.args {
+                    if vector_of(r, aid).is_some() {
+                        touches_vec = true
+                        break
+                    }
+                }
+            }
+            if !touches_vec {
+                continue
+            }
+            if !checked {
+                let md = Metadata.parse(module)?
+                let ver = md.version(r.ir)?
+                if ver.major != 1u32 || ver.minor != 9u32 {
+                    fail err_unsupported("native vector intrinsics require DXIL 1.9")
+                        .at(inst.loc.to_string())
+                }
+                checked = true
+            }
+            if r.definitions.contains(callee) {
+                fail err_invalid("defined vector intrinsic").at(inst.loc.to_string())
+            }
+            if opcode == 303u32 {
+                let .Some(id) = inst.result else {
+                    fail .Invalid("void vector buffer load")
+                }
+                try {
+                    lanes_prepare_load(mut lanes, mut r, id)?
+                } catch {
+                    e => fail e.at(inst.loc.to_string())
+                }
+            }
+        }
+    }
+}
+
+priv fn lanes_dx_call(
+    mut lanes: VectorLanes,
+    mut r: Import,
+    loc: Location,
+    opcode: u32,
+    family: str,
+    result: Option<u64>,
+    move args: Vec<u64>,
+) -> Inst fails { DxilParseError } {
+    let callee: u64 = if lanes.dx_declarations.get_cloned_str(family) is .Some(existing) {
+        existing
+    } else {
+        let ret = if result is .Some(v) {
+            r.value_types[v]
+        } else {
+            r.intern(.Plain(.Void))?
+        }
+        let params: Vec<u64> = Vec.with_capacity(1 + args.len())
+        params.push(r.intern(.Plain(UINT))?)
+        for v in args {
+            params.push(r.value_types[v])
+        }
+        let fn_ty = r.intern(.Function(ret, move params))?
+        let id = r.push(fn_ty, .Function("dx.op.$family"))?
+        lanes.dx_declarations.insert(family.clone(), id)
+        id
+    }
+    Inst { loc, result, op: .Dx { opcode, callee }, args }
+}
+
+/// Lower extraction of field 0 (the vector payload) from a `rawBufferVectorLoad`
+/// result; rejects field 1 (residency status) or other aggregate uses.
+pub fn lanes_extract_load(
+    lanes: VectorLanes,
+    inst: Inst,
+    mut out: Vec<Inst>,
+) fails { DxilParseError } {
+    if !(inst.op is .Extract(0)) {
+        fail .Unsupported("vector buffer residency status or aggregate use")
+    }
+    let .Some(replies) = lanes.dx_loads.get_view(inst.args[0]) else {
+        fail .Invalid("missing lowered vector load replies")
+    }
+    let .Some(dst) = inst.result else {
+        fail .Invalid("void vector extraction")
+    }
+    let dst_lanes = lanes_get(lanes, dst)?
+    for k in 0u64..dst_lanes.len() {
+        out.push(Inst {
+            loc: inst.loc
+            result: .Some(dst_lanes[k])
+            op: .Extract((k % 4u64).to_u32())
+            args: [replies[k / 4u64]]
+        })
+    }
+}
+
+/// Advance the constant byte offset of a wide raw/structured buffer address
+/// (`[handle, index, element_offset]`) by `bytes` and reduce `alignment` accordingly.
+pub fn dx_buffer_advance(
+    mut r: Import,
+    mut address: Vec<u64>,
+    alignment: u64,
+    bytes: u32,
+) -> u64 fails { DxilParseError } {
+    if bytes == 0u32 {
+        return alignment
+    }
+    // DXIL raw buffers place the byte offset in `index` (slot 1) with `element_offset` undef.
+    let pos: u64 = if r.ir.undef(address[2]) { 1u64 } else { 2u64 }
+    let old = address[pos]
+    let .Ok(off_raw) = try r.ir.uint(old) else {
+        fail .Unsupported("wide vector needs a constant byte offset")
+    }
+    let off = try {
+        port_bytes.checked_add_u32(off_raw, bytes)?
+    } catch {
+        _ => fail .Unsupported("wide vector byte offset overflow")
+    }
+    let align_raw = r.ir.uint(alignment)?
+    if !is_pow2_u32(align_raw) || align_raw < 4u32 {
+        fail .Unsupported("wide vector alignment")
+    }
+    let step_align = 1u32 << std.u32.trailing_zeros(bytes)
+    let align = std.num.min(align_raw, step_align)
+    address[pos] = r.push(r.value_types[old], .Bits(off.to_u64()))?
+    r.push(r.value_types[alignment], .Bits(align.to_u64()))?
+}
+
+priv fn lanes_buffer(
+    mut lanes: VectorLanes,
+    mut r: Import,
+    inst: Inst,
+    load: bool,
+    callee: u64,
+    mut out: Vec<Inst>,
+) fails { DxilParseError } {
+    let elem: u64 = 0u64
+    let n: u64 = 0u64
+    if load {
+        if inst.args.len() != 4 {
+            fail .Invalid("vector buffer signature")
+        }
+        let .Some(rid) = inst.result else {
+            fail .Invalid("vector buffer signature")
+        }
+        let (e, cnt, _) = dx_load_element(r, rid)?
+        elem = e
+        n = cnt
+    } else {
+        if inst.result.is_some() || inst.args.len() != 5 {
+            fail .Invalid("vector buffer signature")
+        }
+        let .Some((e, cnt_raw)) = vector_of(r, inst.args[3]) else {
+            fail .Invalid("vector buffer signature")
+        }
+        elem = e
+        n = dx_vec_width(cnt_raw)?
+    }
+    let (_, suffix) = verify_overload(r.shape(elem)?)?
+    let name: str = match r.ir.value(callee)?.data {
+        .Function(fn_name) => fn_name.clone()
+        _ => fail .Invalid("vector buffer signature")
+    }
+    let opcode: u32 = if load { 139u32 } else { 140u32 }
+    let family = if load { "rawBufferLoad" } else { "rawBufferStore" }
+    let original = if load { "rawBufferVectorLoad" } else { "rawBufferVectorStore" }
+    dx_vec_overload(name, original, n, suffix)?
+    let byte_ty = r.intern(.Plain(BYTE))?
+    let last_align = inst.args[inst.args.len() - 1]
+    let start: u64 = 0u64
+    while start < n {
+        let count = std.num.min(n - start, 4u64)
+        let call_args: Vec<u64> = [inst.args[0], inst.args[1], inst.args[2]]
+        let align = dx_buffer_advance(mut r, mut call_args, last_align, start.to_u32() * 4u32)?
+        let res_id: Option<u64> = if load {
+            let .Some(rid) = inst.result else {
+                fail .Invalid("vector buffer signature")
+            }
+            let .Some(chunks) = lanes.dx_loads.get_view(rid) else {
+                fail .Invalid("missing lowered vector load chunks")
+            }
+            .Some(chunks[start / 4u64])
+        } else {
+            let val_lanes = lanes_get(lanes, inst.args[3])?
+            for k in 0u64..count {
+                call_args.push(val_lanes[start + k])
+            }
+            while call_args.len() < 7 {
+                call_args.push(r.push(elem, .Undef)?)
+            }
+            .None
+        }
+        let mask_bits = (1u64 << count.to_u32()) - 1u64
+        call_args.push(r.push(byte_ty, .Bits(mask_bits))?)
+        call_args.push(align)
+        let lowered = lanes_dx_call(
+            mut lanes,
+            mut r,
+            inst.loc,
+            opcode,
+            "$family.$suffix",
+            res_id,
+            move call_args,
+        )?
+        out.push(move lowered)
+        start += 4u64
+    }
+}
+
+priv fn is_supported_vec_math_op(opcode: u32) -> bool {
+    (opcode >= 6u32 && opcode <= 40u32)
+        || opcode == 46u32
+        || opcode == 48u32
+        || opcode == 49u32
+        || (opcode >= 51u32 && opcode <= 53u32)
+        || (opcode >= 309u32 && opcode <= 311u32)
+}
+
+/// Lower one DXIL 1.9 vector intrinsic call into ordinary scalar SSA instructions.
+pub fn lanes_intrinsic(
+    mut lanes: VectorLanes,
+    mut r: Import,
+    inst: Inst,
+    opcode: u32,
+    callee: u64,
+    mut out: Vec<Inst>,
+) fails { DxilParseError } {
+    let name: str = match r.ir.value(callee)?.data {
+        .Function(fn_name) => fn_name.clone()
+        _ => fail .Invalid("non-function vector intrinsic")
+    }
+    if opcode == 303u32 || opcode == 304u32 {
+        lanes_buffer(mut lanes, mut r, inst, opcode == 303u32, callee, mut out)?
+        return
+    }
+    if !is_supported_vec_math_op(opcode) {
+        fail .Unsupported("vector DXIL intrinsic $name (opcode $opcode)")
+    }
+    let .Some(dst) = inst.result else {
+        fail .Invalid("vector signature for opcode $opcode")
+    }
+    if inst.args.is_empty() {
+        fail .Invalid("vector signature for opcode $opcode")
+    }
+    let first = inst.args[0]
+    let .Some((elem, n_raw)) = vector_of(r, first) else {
+        fail .Invalid("vector signature for opcode $opcode")
+    }
+    let n = dx_vec_width(n_raw)?
+    let ty = r.shape(elem)?
+    let first_ty = r.value_types[first]
+    for v in inst.args {
+        if r.value_types[v] != first_ty {
+            fail .Invalid("vector signature for opcode $opcode")
+        }
+    }
+    if opcode == 309u32 || opcode == 310u32 {
+        if inst.args.len() != 1 || r.ir.ty(dst)? != ty {
+            fail .Invalid("vector signature for opcode $opcode")
+        }
+        if ty != BOOL {
+            fail .Unsupported("vector DXIL intrinsic $name (opcode $opcode)")
+        }
+        dx_vec_overload(name, "vectorReduce", n, "i1")?
+        let flanes = lanes_get(lanes, first)?
+        let acc = flanes[0]
+        let bin_code: u32 = if opcode == 309u32 { 10u32 } else { 11u32 }
+        for k in 1u64..flanes.len() {
+            let v = flanes[k]
+            let id = if k + 1u64 == n {
+                dst
+            } else {
+                r.push(elem, .Result)?
+            }
+            out.push(Inst {
+                loc: inst.loc
+                result: .Some(id)
+                op: .Binary { code: bin_code, flags: 0u32 }
+                args: [acc, v]
+            })
+            acc = id
+        }
+    } else if opcode == 311u32 {
+        if n > 4u64 {
+            fail .Unsupported("vector dot wider than four lanes")
+        }
+        if inst.args.len() != 2 || ty != FLOAT || r.ir.ty(dst)? != FLOAT {
+            fail .Invalid("vector signature for opcode $opcode")
+        }
+        dx_vec_overload(name, "dot", n, "f32")?
+        let call_args: Vec<u64> = Vec.with_capacity(n * 2u64)
+        for v in inst.args {
+            let vlanes = lanes_get(lanes, v)?
+            for l in vlanes {
+                call_args.push(l)
+            }
+        }
+        let lowered = lanes_dx_call(
+            mut lanes,
+            mut r,
+            inst.loc,
+            52u32 + n.to_u32(),
+            "dot$n.f32",
+            .Some(dst),
+            move call_args,
+        )?
+        out.push(move lowered)
+    } else {
+        let .Some(msig) = math_signature(opcode) else {
+            fail .Unsupported("vector DXIL intrinsic $name (opcode $opcode)")
+        }
+        let .Some((family, suffix)) = rsplit_once_dot(msig.family) else {
+            fail .Invalid("vector signature for opcode $opcode")
+        }
+        let .Some((res_elem, count)) = vector_of(r, dst) else {
+            fail .Invalid("vector signature for opcode $opcode")
+        }
+        let params_match = msig.params.len() == inst.args.len()
+        if params_match {
+            for pt in msig.params {
+                if pt != ty {
+                    params_match = false
+                    break
+                }
+            }
+        }
+        if count != n || r.shape(res_elem)? != msig.ret || !params_match {
+            fail .Invalid("vector signature for opcode $opcode")
+        }
+        dx_vec_overload(name, family, n, suffix)?
+        let dst_lanes = lanes_get(lanes, dst)?
+        for k in 0u64..dst_lanes.len() {
+            let v = dst_lanes[k]
+            let call_args: Vec<u64> = Vec.with_capacity(inst.args.len())
+            for aid in inst.args {
+                let alanes = lanes_get(lanes, aid)?
+                call_args.push(alanes[k])
+            }
+            let lowered = lanes_dx_call(
+                mut lanes,
+                mut r,
+                inst.loc,
+                opcode,
+                msig.family,
+                .Some(v),
+                move call_args,
+            )?
+            out.push(move lowered)
+        }
+    }
+}

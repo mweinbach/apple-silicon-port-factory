@@ -1,0 +1,349 @@
+namespace dxil_parse
+
+// Pure-Blood DXIL front end: LLVM 3.7 bitstream framing (`stream`), metadata
+// (`metadata`), stage-independent SSA IR (`ir`), DXIL dialect decoder with
+// storage and DXIL 1.9 vector expansion (`decode`, `decode_storage`,
+// `decode_vector`, `decode_vector_dx`), CFG dominance/loop/SSA checks (`cfg`),
+// profile/stage metadata cross-checks (`profile`), and semantic verification
+// (`verify`).
+//
+// Zero FFI, zero host capabilities in library code (`caps: []`), and 100%
+// game-agnostic. Root-signature physical
+// binding layout (`bindings.rs`), PHI undef edge proofs (`guards.rs`),
+// TGSM/alloca byte-range layout and barrier convergence (`memory::layout`),
+// optional optimization passes (`optimize/`), and MSL emission (`emit/`) stay
+// deferred to later packages; unsupported or unproved constructs fail honestly
+// with `DxilParseError.Unsupported`.
+
+/// Typed, recoverable DXIL front-end error preserving the `Invalid` vs
+/// `Unsupported` distinction of Rust `native_dxil::Error`.
+/// Only an explicit `Unsupported` decline is eligible for a fallback producer.
+@derive(Eq)
+pub enum DxilParseError {
+    Invalid(str)
+    Unsupported(str)
+}
+
+/// Return `true` iff `e` is `DxilParseError.Unsupported`.
+pub fn DxilParseError.is_unsupported(e: DxilParseError) -> bool {
+    e is .Unsupported(_)
+}
+
+/// Return `true` iff `e` is `DxilParseError.Invalid`.
+pub fn DxilParseError.is_invalid(e: DxilParseError) -> bool {
+    e is .Invalid(_)
+}
+
+/// Return the inner diagnostic message of `e`.
+pub fn DxilParseError.message(e: DxilParseError) -> str {
+    match e {
+        .Invalid(s) => s.clone()
+        .Unsupported(s) => s.clone()
+    }
+}
+
+/// Prefix `e`'s diagnostic message with `where_label`, preserving its variant.
+pub fn DxilParseError.at(e: DxilParseError, where_label: str) -> DxilParseError {
+    match e {
+        .Invalid(s) => .Invalid("$where_label: $s")
+        .Unsupported(s) => .Unsupported("$where_label: $s")
+    }
+}
+
+/// Format `e` matching Rust `native_dxil::Error`'s `Display` output.
+pub fn DxilParseError.to_string(e: DxilParseError) -> str {
+    match e {
+        .Invalid(s) => "invalid DXIL request: $s"
+        .Unsupported(s) => "unsupported native DXIL: $s"
+    }
+}
+
+impl std.Show for DxilParseError {
+    fn show(x: DxilParseError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+priv fn err_invalid(move msg: str) -> DxilParseError {
+    .Invalid(msg)
+}
+
+priv fn err_unsupported(move msg: str) -> DxilParseError {
+    .Unsupported(msg)
+}
+
+priv fn fmt_hex(value: u64) -> str {
+    if value == 0 {
+        return "0x0"
+    }
+    let full: str = ""
+    std.text.push_hex_u64(mut full, value, 16)
+    let raw: [u8] = full
+    let start: u64 = 0
+    while start < 15 && raw[start] == '0' {
+        start += 1
+    }
+    let s: str = "0x"
+    s.push(full[start..16])
+    s
+}
+
+priv fn to_u32_checked(v: u64, msg: str) -> u32 fails { DxilParseError } {
+    if v > std.u32.MAX.to_u64() {
+        fail .Invalid(msg.clone())
+    }
+    v.to_u32()
+}
+
+priv fn is_pow2_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn rsplit_once_dot(s: str) -> Option<(str, str)> {
+    let raw: [u8] = s
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw[i] == '.' {
+            return .Some((s[0..i].clone(), s[i + 1..raw.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) {
+        return .None
+    }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+/// Map a `dxbc_core.ProgramKind` to its `shader_types.ShaderStage`, or `.None`
+/// for library, node, and unknown program kinds.
+pub fn program_kind_to_stage(kind: dxbc_core.ProgramKind) -> Option<shader_types.ShaderStage> {
+    match kind {
+        .Pixel => .Some(.Fragment)
+        .Vertex => .Some(.Vertex)
+        .Compute => .Some(.Compute)
+        .Hull => .Some(.Hull)
+        .Domain => .Some(.Domain)
+        .Geometry => .Some(.Geometry)
+        .Mesh => .Some(.Mesh)
+        .Amplification => .Some(.Amplification)
+        .RayGeneration => .Some(.RayGeneration)
+        .Intersection => .Some(.Intersection)
+        .AnyHit => .Some(.AnyHit)
+        .ClosestHit => .Some(.ClosestHit)
+        .Miss => .Some(.Miss)
+        .Callable => .Some(.Callable)
+        .Library | .Node | .Unknown(_) => .None
+    }
+}
+
+/// Result of validating a DXBC container header and framing its `MODULE_BLOCK`.
+pub struct CheckedModule {
+    pub profile: dxbc_core.ProgramInfo
+    pub stage: shader_types.ShaderStage
+    pub module: StreamBlock
+}
+
+/// Validate container part layout (no overlapping parts or directory, single
+/// executable shader part, optional expected stage), mirroring `request::container`.
+pub fn check_request_container(
+    container: dxbc_core.Container,
+    expected: Option<shader_types.ShaderStage>,
+) fails { DxilParseError } {
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(container.parts.len())
+    for p in container.parts {
+        let end = try {
+            port_bytes.checked_add_u64(p.data_offset, p.data_len)?
+        } catch {
+            _ => fail .Invalid("overlapping DXBC parts or directory")
+        }
+        ranges.push((p.header_offset, end))
+    }
+    ranges.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let cur_end = 32 + 4 * container.parts.len()
+    for r in ranges {
+        if r.0 < cur_end {
+            fail .Invalid("overlapping DXBC parts or directory")
+        }
+        cur_end = r.1
+    }
+    let exec_count: u64 = 0
+    for p in container.parts {
+        if p.fourcc == dxbc_core.FOURCC_DXIL
+            || p.fourcc == dxbc_core.FOURCC_SHDR
+            || p.fourcc == dxbc_core.FOURCC_SHEX
+        {
+            exec_count += 1
+        }
+    }
+    if exec_count > 1 {
+        fail .Invalid("multiple executable shader parts")
+    }
+    let .Some(want) = expected else {
+        return
+    }
+    let .Some(profile) = container.program() else {
+        fail .Invalid("missing or malformed program header")
+    }
+    let .Some(actual) = program_kind_to_stage(profile.kind) else {
+        return
+    }
+    if want != actual {
+        fail .Invalid("expected ${std.text.show(want)}, got ${std.text.show(actual)}")
+    }
+}
+
+/// Validate a DXBC container's DXIL part header and parse its `MODULE_BLOCK`,
+/// mirroring `native_dxil::checked_module`.
+pub fn checked_module(
+    dxil_bytes: [u8],
+    expected_stage: Option<shader_types.ShaderStage>,
+) -> CheckedModule fails { DxilParseError } {
+    let container = try {
+        dxbc_core.Container.parse(dxil_bytes)?
+    } catch {
+        e => fail .Invalid(e.message())
+    }
+    check_request_container(container, expected_stage)?
+    if container.is_sm4_bytecode() {
+        fail .Unsupported("legacy SHDR/SHEX bytecode")
+    }
+    let unique_tags = [dxbc_core.FOURCC_PSV0, dxbc_core.FOURCC_SFI0, dxbc_core.FOURCC_RTS0]
+    for tag in unique_tags {
+        if container.count_parts(tag) > 1 {
+            fail .Invalid("duplicate ${dxbc_core.format_fourcc(tag)} part")
+        }
+    }
+    let .Some(part) = container.part(dxbc_core.FOURCC_DXIL) else {
+        fail .Invalid("missing DXIL part")
+    }
+    let .Some(profile) = dxbc_core.ProgramInfo.parse(part) else {
+        fail .Invalid("bad DXIL program header")
+    }
+    let stage: shader_types.ShaderStage = match profile.kind {
+        .Compute => .Compute
+        .Vertex => .Vertex
+        .Geometry => .Geometry
+        .Hull => .Hull
+        .Domain => .Domain
+        .Pixel => .Fragment
+        .Mesh => .Mesh
+        .Amplification => .Amplification
+        other => fail .Unsupported("shader stage ${std.text.show(other)}")
+    }
+    if expected_stage is .Some(want) && want != stage {
+        fail .Invalid("expected ${std.text.show(want)}, got ${std.text.show(stage)}")
+    }
+    if profile.major != 6u8 || profile.minor > 8u8 || (profile.dxil_version >> 8) != 1u32 {
+        fail .Unsupported("profile ${profile.profile()} DXIL ${fmt_hex(profile.dxil_version.to_u64())}")
+    }
+    if part.len() < 24 {
+        fail .Invalid("invalid DXIL program size or bitcode offset")
+    }
+    let size_words = std.bytes.load_u32_le(part, 4).to_u64()
+    let bc_off = std.bytes.load_u32_le(part, 16)
+    let size_bytes = try {
+        port_bytes.checked_mul_u64(size_words, 4)?
+    } catch {
+        _ => fail .Invalid("invalid DXIL program size or bitcode offset")
+    }
+    if size_bytes != part.len() || bc_off < 16u32 {
+        fail .Invalid("invalid DXIL program size or bitcode offset")
+    }
+    let bc = try {
+        llvm_bitcode.dxil_part_bitcode(part)?
+    } catch {
+        _ => fail .Invalid("truncated DXIL bitcode")
+    }
+    let module = parse_module(bc)?
+    CheckedModule { profile, stage, module }
+}
+
+/// Check that `!dx.entryPoints` names `requested`, mirroring `request::entry`.
+pub fn check_requested_entry(module: StreamBlock, requested: str) fails { DxilParseError } {
+    let md = Metadata.parse(module)?
+    let ep_id = md.named("dx.entryPoints")?
+    let fields = md.node(ep_id)?
+    if fields.len() != 5 {
+        fail .Invalid("bad !dx.entryPoints")
+    }
+    let actual = md.string(fields[1])?
+    if requested != actual {
+        fail .Invalid("requested entry \"$requested\", module defines \"$actual\"")
+    }
+}
+
+/// Parse a DXBC container and import its single-entry DXIL shader into SSA IR.
+pub fn parse_container(dxil_bytes: [u8]) -> Shader fails { DxilParseError } {
+    let container = try {
+        dxbc_core.Container.parse(dxil_bytes)?
+    } catch {
+        e => fail .Invalid(e.message())
+    }
+    let cm = checked_module(dxil_bytes, .None)?
+    import_shader(cm.module, container, cm.profile)?
+}
+
+/// Parse a DXBC container, import its single-entry DXIL shader, and run `verify_check`.
+pub fn parse_and_verify_container(
+    dxil_bytes: [u8],
+    root_flags: Option<u32>,
+) -> (Shader, VerifyPlan) fails { DxilParseError } {
+    let ir = parse_container(dxil_bytes)?
+    let plan = verify_check(ir, root_flags)?
+    (ir, plan)
+}
+
+/// Extract raw LLVM bitcode from a DXBC container and parse its `MODULE_BLOCK`
+/// without filtering by stage (useful for multi-entry hull/library inspection).
+pub fn parse_container_module(
+    dxil_bytes: [u8],
+) -> (dxbc_core.ProgramInfo, StreamBlock) fails { DxilParseError } {
+    let container = try {
+        dxbc_core.Container.parse(dxil_bytes)?
+    } catch {
+        e => fail .Invalid(e.message())
+    }
+    let .Some(part) = container.part(dxbc_core.FOURCC_DXIL) else {
+        fail .Invalid("missing DXIL part")
+    }
+    let .Some(profile) = dxbc_core.ProgramInfo.parse(part) else {
+        fail .Invalid("bad DXIL program header")
+    }
+    let bc = try {
+        llvm_bitcode.dxil_part_bitcode(part)?
+    } catch {
+        _ => fail .Invalid("truncated DXIL bitcode")
+    }
+    let module = parse_module(bc)?
+    (profile, module)
+}

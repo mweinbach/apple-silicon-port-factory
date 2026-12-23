@@ -1,0 +1,1131 @@
+namespace dxil_parse
+
+// Pure front-end profile, stage-metadata, and flag-consistency helpers directly
+// invoked by `metadata`, `decode`, and `verify`:
+// - `precision` (`precision.rs`)
+// - `unsigned64` (`unsigned64.rs`)
+// - `wave` admission/layout (`wave/admission.rs`, `wave/quad.rs`)
+// - `arrays` profile/fields/properties (`arrays.rs`, `arrays/properties.rs`)
+// - `raster_order` profile check (`raster_order.rs`)
+// - `ray_query` profile/state (`ray_query.rs`)
+// - `refactor::precise_locations` (`refactor.rs`)
+// - `graphics` signature parsing & container check (`graphics/signature.rs`)
+// - `geometry` state parsing & PSV check (`geometry/mod.rs`)
+
+priv const DOUBLE_FLAG: u64 = 1u64 << 2
+priv const DOUBLE_FEATURE: u64 = 1u64
+priv const LOW_PRECISION: u64 = 1u64 << 5
+priv const NATIVE_LAYOUT: u64 = 1u64 << 23
+priv const MIN_FEATURE: u64 = 1u64 << 4
+priv const PRECISION_FLAGS: u64 = DOUBLE_FLAG | LOW_PRECISION
+priv const PRECISION_FEATURES: u64 = DOUBLE_FEATURE | MIN_FEATURE
+
+priv const U64_SHADER_FLAG: u64 = 1u64 << 20
+priv const U64_FEATURE: u64 = 1u64 << 15
+
+priv const WAVE_WIDTH: u32 = 32
+priv const WAVE_SHADER_FLAG: u64 = 1u64 << 19
+priv const WAVE_FEATURE: u64 = 1u64 << 14
+
+priv const EARLY_DEPTH_FLAG: u64 = 1u64 << 3
+priv const VIEWPORT_OR_LAYER_FLAG: u64 = 1u64 << 9
+priv const TILED_RESOURCES_FLAG: u64 = 1u64 << 12
+priv const UAV_ALL_STAGES_FLAG: u64 = 1u64 << 16
+priv const EXTENDED_DRAW_FLAG: u64 = 1u64 << 38
+
+priv const PARAMATTR_GROUP_BLOCK: u64 = 10
+priv const METADATA_ATTACHMENT_BLOCK: u64 = 16
+priv const MD_ATTACHMENT_RECORD: u64 = 11
+
+// --- precision ---
+
+priv fn precision_check_profile(
+    ir: Shader,
+    c: dxbc_core.Container,
+    flags: u64,
+) fails { DxilParseError } {
+    if (flags & LOW_PRECISION) != 0u64 && (flags & NATIVE_LAYOUT) != 0u64 {
+        fail .Unsupported("native 16-bit operations require exact narrow types")
+    }
+    let used: u64 = 0u64
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.result is .Some(rid) {
+                let t = ir.ty(rid)?
+                if t == DOUBLE { used |= DOUBLE_FLAG }
+                else if t == MIN_FLOAT { used |= LOW_PRECISION }
+            }
+            for aid in inst.args {
+                let t = ir.ty(aid)?
+                if t == DOUBLE { used |= DOUBLE_FLAG }
+                else if t == MIN_FLOAT { used |= LOW_PRECISION }
+            }
+        }
+    }
+    let has_sfi0 = c.part(dxbc_core.FOURCC_SFI0).is_some()
+    let sfi0 = c.feature_flags()
+    let pairs: [(u64, u64, str); 2] = [
+        (DOUBLE_FLAG, DOUBLE_FEATURE, "Doubles"),
+        (LOW_PRECISION, MIN_FEATURE, "MinimumPrecision"),
+    ]
+    for p in pairs {
+        let declared = (flags & p.0) != 0u64
+        if has_sfi0 && declared != ((sfi0 & p.1) != 0u64) {
+            fail .Invalid("${p.2} entry flag and SFI0 disagree")
+        }
+        let is_used = (used & p.0) != 0u64
+        if is_used && !declared {
+            fail .Invalid("entry omits ${p.2}")
+        }
+        if declared && !is_used {
+            fail .Unsupported("${p.2} without a supported scalar use")
+        }
+    }
+}
+
+/// Widen IEEE 754 binary16 bits (stored in the low 16 bits of `bits`) to binary32
+/// bits exactly, mirroring `precision::widen`.
+pub fn widen_f16(bits: u64) -> u32 fails { DxilParseError } {
+    if bits > 0xFFFFu64 {
+        fail .Invalid("oversized half constant")
+    }
+    let h = bits.to_u32()
+    let sign = (h & 0x8000u32) << 16
+    let m = h & 0x3FFu32
+    let e = (h >> 10) & 31u32
+    if e == 0u32 {
+        if m == 0u32 {
+            sign
+        } else {
+            let shift = std.u32.leading_zeros(m) - 21u32
+            sign | ((113u32 - shift) << 23) | (((m << shift) & 0x3FFu32) << 13)
+        }
+    } else if e == 31u32 {
+        sign | 0x7F80_0000u32 | (m << 13)
+    } else {
+        sign | ((e + 112u32) << 23) | (m << 13)
+    }
+}
+
+// --- unsigned64 ---
+
+priv fn u64_check_profile(
+    ir: Shader,
+    c: dxbc_core.Container,
+    flags: u64,
+) fails { DxilParseError } {
+    let has_sfi0 = c.part(dxbc_core.FOURCC_SFI0).is_some()
+    let sfi0 = c.feature_flags()
+    for b in ir.blocks {
+        for inst in b.code {
+            let is_arith = match inst.op {
+                .Binary { .. } | .Cast(_) | .Compare { .. } | .Select | .Phi(_) => true
+                _ => false
+            }
+            if !is_arith {
+                continue
+            }
+            let uses_u64 = false
+            if inst.result is .Some(rid) && (try ir.ty(rid)) == .Ok(ULONG) {
+                uses_u64 = true
+            }
+            if !uses_u64 {
+                for aid in inst.args {
+                    if (try ir.ty(aid)) == .Ok(ULONG) {
+                        uses_u64 = true
+                        break
+                    }
+                }
+            }
+            if uses_u64 {
+                if (flags & U64_SHADER_FLAG) == 0u64 {
+                    fail err_invalid("entry omits Int64Ops").at(inst.loc.to_string())
+                }
+                if has_sfi0 && (sfi0 & U64_FEATURE) == 0u64 {
+                    fail err_invalid("SFI0 omits Int64Ops").at(inst.loc.to_string())
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn u64_binary_supported(code: u32, flags: u32) -> bool {
+    match code {
+        0 | 1 | 2 | 7 => (flags & (~3u32)) == 0u32
+        3 | 8 => (flags & (~1u32)) == 0u32
+        5 | 10 | 11 | 12 => flags == 0u32
+        _ => false
+    }
+}
+
+// --- arrays profile & aggregate field helpers ---
+
+priv fn constant_bit(ir: Shader, id: u64, name: str) -> bool fails { DxilParseError } {
+    let t = ir.ty(id)?
+    let .Ok(n) = try ir.uint(id) else {
+        fail .Invalid("$name must be a constant i1")
+    }
+    if t != BOOL || n > 1u32 {
+        fail .Invalid("$name must be a constant i1")
+    }
+    n != 0u32
+}
+
+priv fn arrays_fields_2(ir: Shader, id: u64, t0: Ty, t1: Ty) -> [u32; 2] fails { DxilParseError } {
+    match ir.value(id)?.data {
+        .Zero => [0u32, 0u32]
+        .Aggregate(fs) if fs.len() == 2 => {
+            if ir.ty(fs[0])? != t0 || ir.ty(fs[1])? != t1 {
+                fail .Invalid("binding constant field type")
+            }
+            [ir.uint(fs[0])?, ir.uint(fs[1])?]
+        }
+        _ => fail .Invalid("expected constant binding aggregate")
+    }
+}
+
+priv fn arrays_fields_4(
+    ir: Shader,
+    id: u64,
+    t0: Ty,
+    t1: Ty,
+    t2: Ty,
+    t3: Ty,
+) -> [u32; 4] fails { DxilParseError } {
+    match ir.value(id)?.data {
+        .Zero => [0u32, 0u32, 0u32, 0u32]
+        .Aggregate(fs) if fs.len() == 4 => {
+            if ir.ty(fs[0])? != t0 || ir.ty(fs[1])? != t1 || ir.ty(fs[2])? != t2 || ir.ty(fs[3])? != t3 {
+                fail .Invalid("binding constant field type")
+            }
+            [ir.uint(fs[0])?, ir.uint(fs[1])?, ir.uint(fs[2])?, ir.uint(fs[3])?]
+        }
+        _ => fail .Invalid("expected constant binding aggregate")
+    }
+}
+
+priv fn arrays_check_profile(
+    ir: Shader,
+    p: dxbc_core.ProgramInfo,
+    c: dxbc_core.Container,
+    flags: u64,
+) fails { DxilParseError } {
+    let has_sfi0 = c.part(dxbc_core.FOURCC_SFI0).is_some()
+    let sfi0 = c.feature_flags()
+    for b in ir.blocks {
+        for inst in b.code {
+            let .Dx { opcode, callee: _ } = inst.op else {
+                continue
+            }
+            if opcode < 216u32 || opcode > 218u32 {
+                continue
+            }
+            if p.major != 6u8 || p.minor < 6u8 || p.dxil_version < 0x106u32 {
+                fail err_invalid("binding, heap and annotated handles require SM 6.6 and DXIL 1.6")
+                    .at(inst.loc.to_string())
+            }
+            if opcode == 218u32 {
+                if inst.args.len() < 2 {
+                    fail err_invalid("short heap handle").at(inst.loc.to_string())
+                }
+                let is_sampler = try {
+                    constant_bit(ir, inst.args[1], "samplerHeap")?
+                } catch {
+                    e => fail e.at(inst.loc.to_string())
+                }
+                let shift: u32 = if is_sampler { 1u32 } else { 0u32 }
+                if (flags & (1u64 << (30u32 + shift))) == 0u64 {
+                    fail err_invalid("missing direct heap shader flag").at(inst.loc.to_string())
+                }
+                if has_sfi0 && (sfi0 & (1u64 << (25u32 + shift))) == 0u64 {
+                    fail err_invalid("missing direct heap SFI0 requirement").at(inst.loc.to_string())
+                }
+            }
+        }
+    }
+}
+
+// --- raster_order ---
+
+priv fn raster_order_annotated(ir: Shader) -> bool fails { DxilParseError } {
+    for id in 0u64..ir.values.len() {
+        if ir.values[id].ty == .Properties && ir.values[id].data is .Aggregate(_) {
+            let fs = arrays_fields_2(ir, id, UINT, UINT)?
+            if (fs[0] & RASTER_ORDER_ANNOTATION) != 0u32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn raster_order_check_profile(
+    ir: Shader,
+    p: dxbc_core.ProgramInfo,
+    c: dxbc_core.Container,
+    flags: u64,
+) fails { DxilParseError } {
+    let declared = for r in ir.resources {
+        if r.raster_ordered {
+            break true
+        }
+    } else {
+        false
+    }
+    let flagged = (flags & RASTER_ORDER_SHADER_FLAG) != 0u64
+    let feature = (c.feature_flags() & RASTER_ORDER_FEATURE) != 0u64
+    let annotation = p.minor >= 6u8 && raster_order_annotated(ir)?
+    if !(declared || flagged || feature || annotation) {
+        return
+    }
+    if p.kind != .Pixel {
+        fail .Invalid("rasterizer-ordered UAV outside the pixel shader")
+    }
+    if (declared && !flagged) || (c.part(dxbc_core.FOURCC_SFI0).is_some() && flagged != feature) {
+        fail .Invalid("inconsistent DXIL raster order declaration, shader flag or SFI0")
+    }
+    if !declared && !annotation {
+        fail .Invalid("raster order flag without an ordered declaration or annotation")
+    }
+    if !feature {
+        // Cross-check the fast constant-prefix scanner when SFI0 is absent or lacks bit 12.
+        let stripped = c.part(dxbc_core.FOURCC_SFI0).is_none()
+        if !stripped && (c.feature_flags() & (1u64 << 25)) == 0u64 {
+            fail .Invalid("raster order annotation without direct heap SFI0 feature")
+        }
+    }
+}
+
+// --- ray_query ---
+
+priv fn ray_query_has_scene(ir: Shader) -> bool {
+    for r in ir.resources {
+        if r.kind == .AccelerationStructure {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ray_query_is_opcode(op: u32) -> bool {
+    (op >= 178u32 && op <= 212u32) || op == 214u32 || op == 215u32
+}
+
+priv fn ray_query_uses(ir: Shader) -> bool {
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode, callee: _ } && ray_query_is_opcode(opcode) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ray_query_check_profile(
+    ir: Shader,
+    p: dxbc_core.ProgramInfo,
+    c: dxbc_core.Container,
+    flags: u64,
+) fails { DxilParseError } {
+    let tier = (flags & (1u64 << 25)) != 0u64
+    let feature = (c.feature_flags() & (1u64 << 20)) != 0u64
+    let has_trace = false
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode: 179, callee: _ } {
+                has_trace = true
+                break
+            }
+        }
+        if has_trace { break }
+    }
+    if (tier || feature) && !ray_query_has_scene(ir) && !has_trace {
+        fail .Unsupported(
+            "raytracing tier 1.1 without an acceleration structure declaration or TraceRayInline",
+        )
+    }
+    if !ray_query_uses(ir) {
+        return
+    }
+    if p.major != 6u8 || p.minor < 5u8 || p.dxil_version < 0x105u32 {
+        fail .Invalid("RayQuery requires shader model 6.5 and DXIL 1.5 or later")
+    }
+    if !tier {
+        fail .Invalid("RayQuery missing the raytracing tier 1.1 shader flag")
+    }
+    if c.part(dxbc_core.FOURCC_SFI0).is_some() && !feature {
+        fail .Invalid("RayQuery missing the SFI0 raytracing tier 1.1 requirement")
+    }
+}
+
+// --- wave admission & quad layout ---
+
+priv fn wave_is_opcode(op: u32) -> bool {
+    (op >= 110u32 && op <= 123u32)
+        || op == 135u32
+        || op == 136u32
+        || (op >= 165u32 && op <= 167u32)
+        || op == 221u32
+        || op == 222u32
+}
+
+priv fn wave_is_quad(op: u32) -> bool {
+    op == 122u32 || op == 123u32 || op == 222u32
+}
+
+priv fn wave_group_stage(kind: dxbc_core.ProgramKind) -> bool {
+    kind == .Compute || kind == .Mesh || kind == .Amplification
+}
+
+priv fn wave_valid_lane_count(n: u32) -> bool {
+    n >= 4u32 && n <= 128u32 && is_pow2_u32(n)
+}
+
+priv fn wave_size(min_v: u32, max_v: u32, preferred: u32) -> (u32, u32) fails { DxilParseError } {
+    if !wave_valid_lane_count(min_v)
+        || (max_v != 0u32 && (!wave_valid_lane_count(max_v) || max_v <= min_v))
+        || (preferred != 0u32 && (!wave_valid_lane_count(preferred) || preferred < min_v || preferred > max_v))
+    {
+        fail .Invalid("WaveSize($min_v, $max_v, $preferred)")
+    }
+    (min_v, std.num.max(min_v, max_v))
+}
+
+priv fn wave_md_word(m: Metadata, ir: Shader, id: u64) -> u32 fails { DxilParseError } {
+    let v = m.value(id)?
+    if ir.ty(v)? != UINT {
+        fail .Invalid("WaveSize requires constant i32 values")
+    }
+    ir.uint(v)?
+}
+
+priv fn wave_entry(
+    m: Metadata,
+    ir: Shader,
+    profile: dxbc_core.ProgramInfo,
+    mut props: Map<u32, u64>,
+) -> WaveContext fails { DxilParseError } {
+    let p11 = props.remove(11u32)
+    let p23 = props.remove(23u32)
+    let size: Option<(u32, u32)> = match (p11, p23) {
+        (.None, .None) => .None
+        (.Some(id), .None) if profile.minor == 6u8 || profile.minor == 7u8 => {
+            let fs = m.node(id)?
+            if fs.len() != 1 {
+                fail .Invalid("expected one WaveSize operand")
+            }
+            .Some(wave_size(wave_md_word(m, ir, fs[0])?, 0u32, 0u32)?)
+        }
+        (.None, .Some(id)) if profile.minor >= 8u8 => {
+            let fs = m.node(id)?
+            if fs.len() != 3 {
+                fail .Invalid("expected three ranged WaveSize operands")
+            }
+            .Some(wave_size(
+                wave_md_word(m, ir, fs[0])?,
+                wave_md_word(m, ir, fs[1])?,
+                wave_md_word(m, ir, fs[2])?,
+            )?)
+        }
+        _ => fail .Invalid("duplicate or profile-incompatible WaveSize metadata")
+    }
+    if size.is_some() && profile.kind != .Compute {
+        fail .Unsupported("WaveSize outside a compute entry")
+    }
+    let declared = if props.get_cloned(0u32) is .Some(fid) {
+        (ir.bits(m.value(fid)?)? & WAVE_SHADER_FLAG) != 0u64
+    } else {
+        false
+    }
+    WaveContext { profile: .Some(profile), size, declared }
+}
+
+priv fn words_contain_ascii(data: [u64], needle: [u8]) -> bool {
+    if needle.len() == 0 || data.len() < needle.len() {
+        return false
+    }
+    let limit = data.len() - needle.len()
+    for i in 0u64..=limit {
+        let matched = for j in 0u64..needle.len() {
+            if data[i + j] != needle[j].to_u64() {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wave_check_module(
+    ir: Shader,
+    c: dxbc_core.Container,
+    module: StreamBlock,
+) fails { DxilParseError } {
+    if c.part(dxbc_core.FOURCC_PSV0).is_some() {
+        let want = ir.wave.size ?? (0u32, std.u32.MAX)
+        if c.expected_wave_lane_count() != .Some(want) {
+            fail .Invalid("PSV0 and entry WaveSize disagree")
+        }
+    }
+    if ir.wave.size is .Some((min_v, max_v)) {
+        if WAVE_WIDTH < min_v || WAVE_WIDTH > max_v {
+            fail .Unsupported("WaveSize $min_v..=$max_v excludes the $WAVE_WIDTH-lane target")
+        }
+    }
+    // IsHelperLane (221) is a pixel query and does not require WaveOps.
+    let first_loc: Option<Location> = .None
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode, callee: _ } && wave_is_opcode(opcode) && opcode != 221u32 {
+                first_loc = .Some(inst.loc)
+                break
+            }
+        }
+        if first_loc.is_some() { break }
+    }
+    let .Some(loc) = first_loc else {
+        return
+    }
+    if !ir.wave.declared {
+        fail err_invalid("entry shader flags omit WaveOps").at(loc.to_string())
+    }
+    if c.part(dxbc_core.FOURCC_SFI0).is_some() && (c.feature_flags() & WAVE_FEATURE) == 0u64 {
+        fail err_invalid("SFI0 omits WaveOps").at(loc.to_string())
+    }
+    let include_helpers: [u8; 29] = b"waveops-include-helper-lanes\0"
+    for child in module.children {
+        if child.id != PARAMATTR_GROUP_BLOCK {
+            continue
+        }
+        for rec in child.block.records {
+            if words_contain_ascii(rec.data, include_helpers) {
+                fail err_unsupported("WaveOpsIncludeHelperLanes lifetime").at(loc.to_string())
+            }
+        }
+    }
+}
+
+priv fn wave_has_quad_layout(ir: Shader, profile: dxbc_core.ProgramInfo) -> bool {
+    let x = ir.threads[0]
+    let y = ir.threads[1]
+    let z = ir.threads[2]
+    let linear = y == 1u32 && z == 1u32 && (x % 4u32) == 0u32
+    let spatial = profile.minor >= 6u8 && (x % 2u32) == 0u32 && (y % 2u32) == 0u32
+    linear || spatial
+}
+
+priv fn wave_check_layout(ir: Shader) fails { DxilParseError } {
+    let .Some(profile) = ir.wave.profile else {
+        return
+    }
+    if profile.kind == .Pixel {
+        return
+    }
+    let has_any = false
+    let has_quad = false
+    let has_non_quad_non_count = false
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode, callee: _ } && wave_is_opcode(opcode) {
+                has_any = true
+                if wave_is_quad(opcode) {
+                    has_quad = true
+                } else if opcode != 112u32 {
+                    has_non_quad_non_count = true
+                }
+            }
+        }
+    }
+    let remap = has_quad
+        || (wave_group_stage(profile.kind) && profile.minor >= 6u8 && wave_has_quad_layout(ir, profile) && has_any)
+    if !remap {
+        return
+    }
+    if !wave_group_stage(profile.kind) {
+        fail .Unsupported("quad layout outside group or pixel stages")
+    }
+    let x = ir.threads[0]
+    let y = ir.threads[1]
+    let z = ir.threads[2]
+    let prod = std.u32.saturating_mul(std.u32.saturating_mul(x, y), z)
+    if (prod % 4u32) != 0u32 || (profile.minor >= 6u8 && !wave_has_quad_layout(ir, profile)) {
+        fail .Unsupported("unproven ${std.text.show(profile.kind)} quad layout [$x, $y, $z]")
+    }
+    if (prod % WAVE_WIDTH) != 0u32 && has_non_quad_non_count {
+        fail .Unsupported("observable wave and quad ordering needs complete SIMD groups")
+    }
+}
+
+// --- refactor::precise_locations ---
+
+priv fn precise_locations(module: StreamBlock) -> Set<Location> {
+    let out: Set<Location> = Set.new()
+    let needle: [u8; 10] = b"dx.precise"
+    let precise_kind: Option<u64> = .None
+    for child in module.children {
+        if child.id != llvm_bitcode.METADATA_BLOCK {
+            continue
+        }
+        for rec in child.block.records {
+            if rec.code != MD_KIND || rec.data.len() != 1 + needle.len() {
+                continue
+            }
+            let matched = for j in 0u64..needle.len() {
+                if rec.data[1 + j] != needle[j].to_u64() {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                precise_kind = .Some(rec.data[0])
+                break
+            }
+        }
+        if precise_kind.is_some() { break }
+    }
+    let .Some(kind_id) = precise_kind else {
+        return out
+    }
+    let .Ok(body_idx) = try module.one_index(llvm_bitcode.FUNCTION_BLOCK) else {
+        return out
+    }
+    let ordinals: Set<u64> = Set.new()
+    for sub in module.children[body_idx].block.children {
+        if sub.id != METADATA_ATTACHMENT_BLOCK {
+            continue
+        }
+        for rec in sub.block.records {
+            if rec.code != MD_ATTACHMENT_RECORD || rec.data.len() < 3 || (rec.data.len() & 1u64) == 0u64 {
+                continue
+            }
+            let i: u64 = 1
+            while i + 1 < rec.data.len() {
+                if rec.data[i] == kind_id {
+                    let _ = ordinals.insert(rec.data[0])
+                    break
+                }
+                i += 2
+            }
+        }
+    }
+    if ordinals.len() == 0 {
+        return out
+    }
+    let recs = module.children[body_idx].block.records
+    let block_idx: u64 = 0
+    let inst_idx: u64 = 0
+    let ord: u64 = 0
+    for i in 1u64..recs.len() {
+        let code = recs[i].code
+        if code == 33u64 || code == 35u64 {
+            continue
+        }
+        let is_term = code == 10u64 || code == 11u64 || code == 12u64 || code == 15u64
+        if !is_term && ordinals.contains(ord) {
+            let _ = out.insert(Location { block: block_idx, instruction: inst_idx })
+        }
+        ord += 1
+        if is_term {
+            block_idx += 1
+            inst_idx = 0
+        } else {
+            inst_idx += 1
+        }
+    }
+    out
+}
+
+// --- stage shader flag masks ---
+
+priv fn graphics_shader_flags(kind: dxbc_core.ProgramKind) -> u64 {
+    match kind {
+        .Vertex => VIEWPORT_OR_LAYER_FLAG | UAV_ALL_STAGES_FLAG | EXTENDED_DRAW_FLAG
+        .Pixel => {
+            EARLY_DEPTH_FLAG
+                | VIEWPORT_OR_LAYER_FLAG
+                | UAV_ALL_STAGES_FLAG
+                | TILED_RESOURCES_FLAG
+                | RASTER_ORDER_SHADER_FLAG
+        }
+        _ => 0u64
+    }
+}
+
+priv fn tessellation_shader_flags(kind: dxbc_core.ProgramKind) -> u64 {
+    match kind {
+        .Hull => UAV_ALL_STAGES_FLAG
+        .Domain => UAV_ALL_STAGES_FLAG | VIEWPORT_OR_LAYER_FLAG
+        _ => 0u64
+    }
+}
+
+priv fn mesh_shader_flags(kind: dxbc_core.ProgramKind) -> u64 {
+    match kind {
+        .Mesh | .Amplification => VIEWPORT_OR_LAYER_FLAG | UAV_ALL_STAGES_FLAG
+        _ => 0u64
+    }
+}
+
+// --- graphics signatures & geometry state ---
+
+/// Decode a DXIL signature list node into raw `SignatureRow` entries.
+pub fn parse_signature_rows(
+    m: Metadata,
+    ir: Shader,
+    list: u64,
+) -> Vec<SignatureRow> fails { DxilParseError } {
+    let out: Vec<SignatureRow> = []
+    if list == 0u64 {
+        return out
+    }
+    let ids: Set<u32> = Set.new()
+    for element in m.node(list)? {
+        let fs = m.node(element)?
+        if fs.len() != 11 {
+            fail .Invalid("bad DXIL signature element")
+        }
+        let id = m.uint(ir, fs[0])?
+        let name = m.string(fs[1])?
+        if !ids.insert(id) || name.is_empty() {
+            fail .Invalid("duplicate signature id $id or empty semantic")
+        }
+        let component = m.uint(ir, fs[2])?
+        let kind = m.uint(ir, fs[3])?
+        let indices = m.node(fs[4])?
+        let mode = m.uint(ir, fs[5])?
+        let rows = m.uint(ir, fs[6])?
+        let width = m.uint(ir, fs[7])?
+        let start = m.uint(ir, fs[8])?
+        let column = m.uint(ir, fs[9])?
+        if rows < 1u32 || rows > 32u32 || indices.len() != rows.to_u64() || width < 1u32 || width > 4u32 {
+            fail .Invalid("$name signature dimensions or indices")
+        }
+        let stream: u32 = 0u32
+        let dynamic_mask: u32 = 0u32
+        let props = m.properties(ir, fs[10])?
+        let width_limit = 1u32 << width
+        for key in props.keys_view() {
+            if props.get_cloned(key) is .Some(val_md) {
+                let v = m.uint(ir, val_md)?
+                if key == 0u32 {
+                    if v >= 4u32 { fail .Invalid("$name signature stream or mask") }
+                    stream = v
+                } else if key == 2u32 {
+                    if v >= width_limit { fail .Invalid("$name signature stream or mask") }
+                    dynamic_mask = v
+                } else if key == 3u32 {
+                    if v >= width_limit { fail .Invalid("$name signature stream or mask") }
+                } else {
+                    fail .Unsupported("$name signature property $key")
+                }
+            }
+        }
+        for row_u64 in 0u64..indices.len() {
+            let row = row_u64.to_u32()
+            let register = if start == std.u32.MAX {
+                start
+            } else {
+                try {
+                    port_bytes.checked_add_u32(start, row)?
+                } catch {
+                    _ => fail .Invalid("signature register overflow")
+                }
+            }
+            out.push(SignatureRow {
+                id
+                row
+                name: name.clone()
+                index: m.uint(ir, indices[row_u64])?
+                component
+                kind
+                interpolation: mode
+                width
+                register
+                column
+                stream
+                dynamic_mask
+            })
+        }
+    }
+    out
+}
+
+priv fn graphics_parse_fields(
+    m: Metadata,
+    ir: Shader,
+    list: u64,
+    stage: dxbc_core.ProgramKind,
+    input: bool,
+) -> Vec<SignatureField> fails { DxilParseError } {
+    let vertex = stage == .Vertex
+    let geometry = stage == .Geometry
+    let fields: Vec<SignatureField> = []
+    let names: Set<str> = Set.new()
+    let occupied: [u32; 32] = [0u32; 32]
+    let next_attribute: u8 = 0u8
+    for r in parse_signature_rows(m, ir, list)? {
+        let name = ascii_upper(r.name)
+        if r.stream != 0u32 || r.dynamic_mask != 0u32 {
+            fail .Unsupported("stream or dynamic signature indexing of $name")
+        }
+        let component: SignatureComponent = match r.component {
+            4 => .Int
+            5 => .Uint
+            9 => .Float
+            t => fail .Unsupported("$name signature component $t")
+        }
+        let interpolation: InterpolationMode = match r.interpolation {
+            0 => .Undefined
+            1 => .Flat
+            2 => .CenterPerspective
+            3 => .CentroidPerspective
+            4 => .CenterNoPerspective
+            5 => .CentroidNoPerspective
+            6 => .SamplePerspective
+            7 => .SampleNoPerspective
+            mode => fail .Unsupported("$name interpolation $mode")
+        }
+        let full_name = "$name${r.index}"
+        if !names.insert(full_name) {
+            fail .Invalid("duplicate semantic $name${r.index}")
+        }
+        let semantic: SignatureSemantic = if r.kind == 0u32 && name.starts_with("SV_") {
+            fail .Unsupported("arbitrary system semantic $name")
+        } else if vertex && input && r.kind == 0u32 {
+            if next_attribute >= 20u8 {
+                fail .Unsupported("more than 20 vertex attributes")
+            }
+            let attr = next_attribute
+            next_attribute += 1u8
+            .Attribute(attr)
+        } else if geometry {
+            if r.kind == 0u32 { .Varying }
+            else if r.kind == 3u32 && name == "SV_POSITION" { .Position }
+            else if !input && r.kind == 4u32 && name == "SV_RENDERTARGETARRAYINDEX" { .Layer }
+            else if !input && r.kind == 5u32 && name == "SV_VIEWPORTARRAYINDEX" { .Viewport }
+            else if r.kind == 10u32 && name == "SV_PRIMITIVEID" { .PrimitiveId }
+            else { fail .Unsupported("geometry semantic $name${r.index}") }
+        } else if ((vertex && !input) || (!vertex && input)) && r.kind == 0u32 {
+            .Varying
+        } else if vertex && input && r.kind == 1u32 && name == "SV_VERTEXID" {
+            .VertexId
+        } else if vertex && input && r.kind == 2u32 && name == "SV_INSTANCEID" {
+            .InstanceId
+        } else if vertex != input && r.kind == 3u32 && name == "SV_POSITION" {
+            .Position
+        } else if vertex != input && r.kind == 4u32 && name == "SV_RENDERTARGETARRAYINDEX" {
+            .Layer
+        } else if vertex != input && r.kind == 5u32 && name == "SV_VIEWPORTARRAYINDEX" {
+            .Viewport
+        } else if !vertex && input && r.kind == 10u32 && name == "SV_PRIMITIVEID" {
+            .PrimitiveId
+        } else if !vertex && input && r.kind == 12u32 && name == "SV_SAMPLEINDEX" {
+            .SampleIndex
+        } else if !vertex && input && r.kind == 13u32 && name == "SV_ISFRONTFACE" {
+            .FrontFace
+        } else if !vertex && !input && r.kind == 14u32 && name == "SV_COVERAGE" {
+            .Coverage
+        } else if !vertex && !input && r.kind == 16u32 && name == "SV_TARGET" && r.index < 8u32 {
+            .Target
+        } else if !vertex && !input && r.kind == 17u32 && name == "SV_DEPTH" {
+            .Depth(.Any)
+        } else if !vertex && !input && r.kind == 18u32 && name == "SV_DEPTHLESSEQUAL" {
+            .Depth(.Less)
+        } else if !vertex && !input && r.kind == 19u32 && name == "SV_DEPTHGREATEREQUAL" {
+            .Depth(.Greater)
+        } else {
+            fail .Unsupported("signature semantic $name${r.index} (kind ${r.kind})")
+        }
+        let is_indexed = semantic is .Attribute(_) || semantic == .Varying || semantic == .Target
+        let shape_ok = match semantic {
+            .Attribute(_) | .Varying | .Target => true
+            .Position => r.width == 4u32 && component == .Float
+            .Depth(_) => r.width == 1u32 && component == .Float
+            _ => r.width == 1u32 && component == .Uint
+        }
+        if !shape_ok || (!is_indexed && r.index != 0u32) {
+            fail .Unsupported("$name${r.index} signature type or index")
+        }
+        if stage == .Pixel && input {
+            if semantic == .Position && r.interpolation != 4u32 {
+                fail .Unsupported("SV_Position interpolation ${r.interpolation}")
+            }
+            if semantic == .Varying && (r.interpolation == 0u32 || (component != .Float && r.interpolation != 1u32)) {
+                fail .Invalid("$name fragment interpolation ${r.interpolation}")
+            }
+        }
+        let is_special = semantic is .Depth(_)
+            || semantic == .Coverage
+            || semantic == .SampleIndex
+            || (geometry && input && semantic == .PrimitiveId)
+        let register: u32 = 0u32
+        let mask: u32 = 0u32
+        if is_special {
+            if r.register != std.u32.MAX || r.column != 255u32 {
+                fail .Invalid("allocated special semantic $name")
+            }
+            register = std.u32.MAX
+            mask = 1u32
+        } else {
+            if r.register >= 32u32 || r.column >= 4u32 || r.column + r.width > 4u32 {
+                fail .Invalid("$name register or column out of range")
+            }
+            mask = ((1u32 << r.width) - 1u32) << r.column
+            let reg_idx = r.register.to_u64()
+            if (occupied[reg_idx] & mask) != 0u32
+                || (semantic == .Target && (r.register != r.index || r.column != 0u32))
+            {
+                fail .Invalid("overlapping or misplaced $name${r.index}")
+            }
+            occupied[reg_idx] |= mask
+            register = r.register
+        }
+        fields.push(SignatureField {
+            id: r.id
+            row: r.row
+            name
+            index: r.index
+            semantic
+            component
+            width: r.width
+            interpolation
+            register
+            mask
+        })
+    }
+    fields
+}
+
+priv fn graphics_parse_interface(
+    m: Metadata,
+    ir: Shader,
+    stage: dxbc_core.ProgramKind,
+    signatures: u64,
+    flags: u64,
+) -> GraphicsInterface fails { DxilParseError } {
+    let vertex = match stage {
+        .Vertex => true
+        .Pixel | .Geometry => false
+        _ => fail .Unsupported("graphics interface for ${std.text.show(stage)}")
+    }
+    let input_md: u64 = 0u64
+    let output_md: u64 = 0u64
+    if signatures != 0u64 {
+        let tup = m.node(signatures)?
+        if tup.len() != 3 {
+            fail .Invalid("expected input, output and patch signatures")
+        }
+        if tup[2] != 0u64 {
+            fail .Unsupported("patch signature on graphics entry")
+        }
+        input_md = tup[0]
+        output_md = tup[1]
+    }
+    let inputs = graphics_parse_fields(m, ir, input_md, stage, true)?
+    let outputs = graphics_parse_fields(m, ir, output_md, stage, false)?
+    if stage == .Geometry {
+        let has_pos = for f in outputs {
+            if f.semantic == .Position {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_pos {
+            fail .Unsupported("raster geometry entry needs SV_Position")
+        }
+    }
+    let early_depth = (flags & EARLY_DEPTH_FLAG) != 0u64
+    let depth_count: u64 = 0
+    for f in outputs {
+        if f.semantic is .Depth(_) {
+            depth_count += 1
+        }
+    }
+    if depth_count > 1 || (early_depth && depth_count != 0) {
+        fail .Invalid("conflicting depth outputs or early depth tests")
+    }
+    GraphicsInterface { vertex, early_depth, inputs, outputs }
+}
+
+priv fn graphics_check_packed(
+    c: dxbc_core.Container,
+    fields: [SignatureField],
+    kind: dxbc_core.SignatureKind,
+) fails { DxilParseError } {
+    let table = try {
+        dxbc_core.read_signature(c, kind)?
+    } catch {
+        e => fail .Invalid(e.message())
+    }
+    if table.len() != fields.len() {
+        fail .Invalid("packed signature size disagrees with DXIL")
+    }
+    let seen: Set<(u32, u32)> = Set.new()
+    for param in table {
+        if param.stream != 0u32 || param.min_precision != 0u32 {
+            fail .Unsupported("signature stream or minimum precision")
+        }
+        let found: Option<u64> = .None
+        for i in 0u64..fields.len() {
+            if param.matches(fields[i].name, fields[i].index) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail .Invalid("packed semantic disagrees with DXIL")
+        }
+        let f = fields[idx]
+        let component: u32 = match f.component {
+            .Uint => 1
+            .Int => 2
+            .Float => 3
+        }
+        let system: u32 = match f.semantic {
+            .Attribute(_) | .Varying => 0
+            .Position => 1
+            .Layer => 4
+            .Viewport => 5
+            .VertexId => 6
+            .PrimitiveId => 7
+            .InstanceId => 8
+            .FrontFace => 9
+            .SampleIndex => 10
+            .Target => 64
+            .Depth(.Any) => 65
+            .Coverage => 66
+            .Depth(.Greater) => 67
+            .Depth(.Less) => 68
+        }
+        if !seen.insert((f.id, f.row))
+            || param.system_value_type != system
+            || param.component_type != component
+            || param.register != f.register
+            || param.mask.to_u32() != f.mask
+        {
+            fail .Invalid("packed signature disagrees with DXIL for ${f.name}${f.index}")
+        }
+    }
+}
+
+priv fn graphics_check_signatures(c: dxbc_core.Container, g: GraphicsInterface) fails { DxilParseError } {
+    graphics_check_packed(c, g.inputs, .Input)?
+    graphics_check_packed(c, g.outputs, .Output)?
+}
+
+priv fn graphics_check_container(
+    c: dxbc_core.Container,
+    g: GraphicsInterface,
+) -> (u8, u64) fails { DxilParseError } {
+    graphics_check_signatures(c, g)?
+    if c.part(dxbc_core.FOURCC_PSV0) is .Some(psv) {
+        if psv.len() < 6 {
+            fail .Invalid("truncated graphics PSV0")
+        }
+        if g.vertex {
+            let has_pos = for f in g.outputs {
+                if f.semantic == .Position {
+                    break true
+                }
+            } else {
+                false
+            }
+            let want_b: u8 = if has_pos { 1u8 } else { 0u8 }
+            if psv[4] != want_b {
+                fail .Invalid("PSV0 disagrees with vertex position output")
+            }
+        } else {
+            let has_depth = for f in g.outputs {
+                if f.semantic is .Depth(_) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let has_sample = for f in g.inputs {
+                if f.semantic == .SampleIndex
+                    || f.interpolation == .SamplePerspective
+                    || f.interpolation == .SampleNoPerspective
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            let want_d: u8 = if has_depth { 1u8 } else { 0u8 }
+            let want_s: u8 = if has_sample { 1u8 } else { 0u8 }
+            if psv[4] != want_d || psv[5] != want_s {
+                fail .Invalid("PSV0 disagrees with fragment depth or sample frequency")
+            }
+        }
+    }
+    if g.vertex {
+        (1u8, 0x2004u64 | (1u64 << 32))
+    } else {
+        (0u8, 0x2004u64 | 0x100u64 | RASTER_ORDER_FEATURE)
+    }
+}
+
+priv fn geometry_parse_state(
+    m: Metadata,
+    ir: Shader,
+    property: Option<u64>,
+) -> GeometryState fails { DxilParseError } {
+    let .Some(pid) = property else {
+        fail .Invalid("missing geometry state")
+    }
+    let fs = m.node(pid)?
+    if fs.len() != 5 {
+        fail .Invalid("expected five geometry state fields")
+    }
+    let input = m.uint(ir, fs[0])?
+    let max_vertices = m.uint(ir, fs[1])?
+    let streams = m.uint(ir, fs[2])?
+    let topology = m.uint(ir, fs[3])?
+    let instances = m.uint(ir, fs[4])?
+    if streams != 1u32 {
+        fail .Unsupported("geometry stream mask ${fmt_hex(streams.to_u64())}, only raster stream 0 is supported")
+    }
+    if input != 1u32 && input != 2u32 && input != 3u32 && input != 6u32 && input != 7u32 {
+        fail .Unsupported("geometry input primitive $input")
+    }
+    if topology != 1u32 && topology != 3u32 && topology != 5u32 {
+        fail .Unsupported("geometry output topology $topology")
+    }
+    if instances < 1u32 || instances > 32u32 || max_vertices == 0u32 || max_vertices > 1024u32 {
+        fail .Invalid("geometry instance or maximum vertex count")
+    }
+    if std.u32.saturating_mul(instances, max_vertices) > 1024u32 {
+        fail .Invalid("geometry instances exceed 1024 output vertices per input primitive")
+    }
+    if max_vertices > 256u32 {
+        fail .Unsupported("geometry output exceeds the 256 vertex Metal mesh limit")
+    }
+    GeometryState { input, max_vertices, topology, instances }
+}
+
+priv fn geometry_check_psv(gs: GeometryState, p: [u8], size: u32) fails { DxilParseError } {
+    let w4 = std.bytes.load_u32_le(p, 4)
+    let w8 = std.bytes.load_u32_le(p, 8)
+    let w12 = std.bytes.load_u32_le(p, 12)
+    let max_v_mismatch = size >= 36u32 && std.bytes.load_u16_le(p, 30).to_u32() != gs.max_vertices
+    if w4 != gs.input || w8 != gs.topology || w12 != 1u32 || p[16] != 1u8 || max_v_mismatch {
+        fail .Invalid("PSV0 disagrees with geometry state or position output")
+    }
+}
+
+priv fn geometry_vertices(gs: GeometryState) -> u32 {
+    match gs.input {
+        6 => 4
+        7 => 6
+        n => n
+    }
+}

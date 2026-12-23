@@ -1,0 +1,242 @@
+namespace dxil_parse
+
+// Integration test scanning, decoding, and verifying all 392 tracked `.dxil`
+// fixtures under `../crates/dxil-metal/tests/fixtures/` (85) and
+// `../crates/dxil-metal/src/` (307), locking in exact decoded, verified, and
+// honestly-rejected (`Unsupported`) counts with zero `Invalid` errors or traps.
+
+priv fn collect_dxil_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind == .Dir {
+            collect_dxil_files(path, mut out)?
+        } else if entry.name.ends_with(".dxil") {
+            out.push(move path)
+        }
+    }
+}
+
+priv struct TreeReport {
+    pub total: u64
+    pub stream_ok: u64
+    pub prefix_ok: u64
+    pub md_ok: u64
+    pub has_valver: u64
+    pub has_view_id: u64
+    pub open_ok: u64
+    pub defs_decoded: u64
+    pub defs_cfg_ok: u64
+    pub import_ok: u64
+    pub import_unsupported: u64
+    pub import_invalid: u64
+    pub import_deferred_stage: u64
+    pub import_multi_fn: u64
+    pub verify_ordinary_none_ok: u64
+    pub verify_ordinary_none_unsup: u64
+    pub verify_ordinary_none_inv: u64
+    pub verify_heap_gate_unsup: u64
+    pub verify_check_none_ok: u64
+    pub verify_check_none_undef_phi: u64
+    pub verify_ordinary_heap_ok: u64
+    pub verify_ordinary_heap_unsup: u64
+    pub verify_ordinary_heap_inv: u64
+    pub verify_check_heap_ok: u64
+}
+
+priv fn scan_tree(root: str) -> TreeReport
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let files: Vec<str> = []
+    collect_dxil_files(root, mut files)?
+    files.sort()
+    let rep = TreeReport {
+        total: files.len()
+        stream_ok: 0
+        prefix_ok: 0
+        md_ok: 0
+        has_valver: 0
+        has_view_id: 0
+        open_ok: 0
+        defs_decoded: 0
+        defs_cfg_ok: 0
+        import_ok: 0
+        import_unsupported: 0
+        import_invalid: 0
+        import_deferred_stage: 0
+        import_multi_fn: 0
+        verify_ordinary_none_ok: 0
+        verify_ordinary_none_unsup: 0
+        verify_ordinary_none_inv: 0
+        verify_heap_gate_unsup: 0
+        verify_check_none_ok: 0
+        verify_check_none_undef_phi: 0
+        verify_ordinary_heap_ok: 0
+        verify_ordinary_heap_unsup: 0
+        verify_ordinary_heap_inv: 0
+        verify_check_heap_ok: 0
+    }
+    let heap_flags = dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+    for path in files {
+        let data = std.sys.Fs.read(path)?
+        if (try dxbc_core.Container.parse(data)) is .Ok(c) {
+            if c.part(dxbc_core.FOURCC_DXIL) is .Some(part) {
+                if (try llvm_bitcode.dxil_part_bitcode(part)) is .Ok(bc) {
+                    if (try parse_constant_prefix(bc)).is_ok() {
+                        rep.prefix_ok += 1
+                    }
+                }
+            }
+        }
+        if (try parse_container_module(data)) is .Ok((prof, module)) {
+            rep.stream_ok += 1
+            if (try Metadata.parse(module)) is .Ok(md) {
+                rep.md_ok += 1
+                if md.contains("dx.valver") {
+                    rep.has_valver += 1
+                }
+                if md.contains("dx.viewIdState") {
+                    rep.has_view_id += 1
+                }
+            }
+            let mk: ModuleKind = if prof.kind == .Compute {
+                .Compute
+            } else if prof.kind == .Library {
+                .Library
+            } else {
+                .Stage
+            }
+            if (try Import.open(module, mk)) is .Ok(base_r) {
+                rep.open_ok += 1
+                for def_id in base_r.definitions {
+                    if (try Import.open(module, mk)) is .Ok(fr) {
+                        if (try fr.read_void(module, def_id)) is .Ok(fir) {
+                            rep.defs_decoded += 1
+                            if (try cfg_verify(fir)).is_ok() {
+                                rep.defs_cfg_ok += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match (try parse_container(data)) {
+            .Ok(ir) => {
+                rep.import_ok += 1
+                match (try verify_ordinary(ir, .None)) {
+                    .Ok(plan) => {
+                        rep.verify_ordinary_none_ok += 1
+                        match (try verify_check(ir, .None)) {
+                            .Ok(_) => rep.verify_check_none_ok += 1
+                            .Err(.Unsupported(msg)) if msg.contains("undef PHI") => {
+                                if !plan.undef_phi_edges.is_empty() {
+                                    rep.verify_check_none_undef_phi += 1
+                                }
+                            }
+                            .Err(.Unsupported(_)) => {}
+                            .Err(.Invalid(_)) => rep.verify_ordinary_none_inv += 1
+                        }
+                    }
+                    .Err(.Unsupported(msg)) => {
+                        rep.verify_ordinary_none_unsup += 1
+                        if msg.contains("direct heap requires an explicit global root signature") {
+                            rep.verify_heap_gate_unsup += 1
+                        }
+                    }
+                    .Err(.Invalid(_)) => rep.verify_ordinary_none_inv += 1
+                }
+                match (try verify_ordinary(ir, .Some(heap_flags))) {
+                    .Ok(plan) => {
+                        rep.verify_ordinary_heap_ok += 1
+                        if plan.undef_phi_edges.is_empty() {
+                            rep.verify_check_heap_ok += 1
+                        }
+                    }
+                    .Err(.Unsupported(_)) => rep.verify_ordinary_heap_unsup += 1
+                    .Err(.Invalid(_)) => rep.verify_ordinary_heap_inv += 1
+                }
+            }
+            .Err(.Unsupported(msg)) => {
+                rep.import_unsupported += 1
+                if msg.contains("is deferred") {
+                    rep.import_deferred_stage += 1
+                }
+                if msg == "multiple function bodies" {
+                    rep.import_multi_fn += 1
+                }
+            }
+            .Err(.Invalid(_)) => rep.import_invalid += 1
+        }
+    }
+    rep
+}
+
+test "decodes and verifies all 392 tracked dxil fixtures" {
+    provide { std.sys.SystemFs } {
+        let t = scan_tree("../crates/dxil-metal/tests/fixtures")?
+        assert t.total == 85
+        assert t.stream_ok == 85
+        assert t.prefix_ok == 85
+        assert t.md_ok == 85
+        assert t.has_valver == 85
+        assert t.has_view_id == 58
+        assert t.open_ok == 85
+        assert t.defs_decoded == 92
+        assert t.defs_cfg_ok == 92
+        assert t.import_ok == 70
+        assert t.import_unsupported == 15
+        assert t.import_invalid == 0
+        assert t.import_multi_fn == 7
+        assert t.import_deferred_stage == 6
+        assert t.verify_ordinary_none_ok == 62
+        assert t.verify_ordinary_none_unsup == 8
+        assert t.verify_ordinary_none_inv == 0
+        assert t.verify_heap_gate_unsup == 6
+        assert t.verify_check_none_ok == 60
+        assert t.verify_check_none_undef_phi == 2
+        assert t.verify_ordinary_heap_ok == 68
+        assert t.verify_ordinary_heap_unsup == 2
+        assert t.verify_ordinary_heap_inv == 0
+        assert t.verify_check_heap_ok == 66
+
+        let s = scan_tree("../crates/dxil-metal/src")?
+        assert s.total == 307
+        assert s.stream_ok == 307
+        assert s.prefix_ok == 307
+        assert s.md_ok == 307
+        assert s.has_valver == 307
+        assert s.has_view_id == 118
+        assert s.open_ok == 306
+        assert s.defs_decoded == 307
+        assert s.defs_cfg_ok == 307
+        assert s.import_ok == 297
+        assert s.import_unsupported == 10
+        assert s.import_invalid == 0
+        assert s.import_multi_fn == 1
+        assert s.import_deferred_stage == 3
+        assert s.verify_ordinary_none_ok == 280
+        assert s.verify_ordinary_none_unsup == 17
+        assert s.verify_ordinary_none_inv == 0
+        assert s.verify_heap_gate_unsup == 13
+        assert s.verify_check_none_ok == 268
+        assert s.verify_check_none_undef_phi == 12
+        assert s.verify_ordinary_heap_ok == 293
+        assert s.verify_ordinary_heap_unsup == 4
+        assert s.verify_ordinary_heap_inv == 0
+        assert s.verify_check_heap_ok == 281
+
+        // Smoke-check `parse_and_verify_container` and `check_requested_entry` on a single fixture.
+        let sample = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let (ir, plan) = parse_and_verify_container(sample, .None)?
+        assert !ir.entry.is_empty()
+        assert !plan.order.is_empty()
+        let (_, m) = parse_container_module(sample)?
+        check_requested_entry(m, ir.entry)?
+        let .Err(mismatch) = try check_requested_entry(m, "no_such_entry") else {
+            assert false
+            return
+        }
+        assert mismatch.is_invalid()
+    }
+}

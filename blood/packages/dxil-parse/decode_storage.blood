@@ -1,0 +1,701 @@
+namespace dxil_parse
+
+// DXIL LLVM 3.7-style storage records (port of `native_dxil/decode/storage.rs`).
+// Exact LLVM type IDs and byte layouts are checked while the type table is live.
+// Both old and typed GEP forms share `gep_chain`.
+
+priv fn storage_get_type(types: [LlvmType], id: u64) -> LlvmType fails { DxilParseError } {
+    if id >= types.len() {
+        fail .Invalid("unknown storage type $id")
+    }
+    types[id].clone()
+}
+
+priv fn storage_pointer(types: [LlvmType], ty: u64) -> (u64, u32) fails { DxilParseError } {
+    match storage_get_type(types, ty)? {
+        .Pointer(elem, space) => (elem, space)
+        _ => fail .Invalid("expected pointer type $ty")
+    }
+}
+
+priv fn storage_pointer_to(types: [LlvmType], elem: u64, space: u32) -> u64 fails { DxilParseError } {
+    for i in 0u64..types.len() {
+        if types[i] is .Pointer(e, s) && e == elem && s == space {
+            return i
+        }
+    }
+    fail .Invalid("missing pointer to type $elem in address space $space")
+}
+
+@derive(Copy, Eq)
+priv struct StorageLayout {
+    pub bytes: u32
+    pub align: u32
+    pub minimum: bool
+}
+
+/// Compute the byte size of an aggregate/scalar/vector storage type `ty`.
+/// Rejects empty, padded-vector, mixed minimum-precision, recursive (`depth > 48`),
+/// and overflowing (`> u32.MAX`) storage types as `Unsupported`.
+pub fn storage_bytes(types: [LlvmType], ty: u64) -> u32 fails { DxilParseError } {
+    storage_layout(types, ty)?.bytes
+}
+
+priv fn storage_layout_rec(
+    types: [LlvmType],
+    t: u64,
+    depth: u64,
+    mut memo: Map<u64, StorageLayout>,
+) -> StorageLayout fails { DxilParseError } {
+    if depth > 48u64 {
+        fail .Unsupported("nested or recursive storage type")
+    }
+    if memo.get_cloned(t) is .Some(cached) {
+        return cached
+    }
+    let cur = storage_get_type(types, t)?
+    let n: StorageLayout = match cur {
+        .Plain(s) if s == UINT || s == FLOAT || s == MIN_FLOAT => StorageLayout {
+            bytes: 4u32
+            align: 4u32
+            minimum: s == MIN_FLOAT
+        }
+        .Vector(elem, count) if count == 2u64 || count == 4u64 => {
+            let et = storage_get_type(types, elem)?
+            if et != .Plain(UINT) && et != .Plain(FLOAT) {
+                fail .Unsupported("storage type $t, expected 32-bit words")
+            }
+            let bytes = count.to_u32() * 4u32
+            StorageLayout { bytes, align: bytes, minimum: false }
+        }
+        .Array(elem, count) => {
+            let e = storage_layout_rec(types, elem, depth + 1u64, mut memo)?
+            if count > std.u32.MAX.to_u64() {
+                fail .Unsupported("storage type exceeds 32-bit address space")
+            }
+            let total = try {
+                port_bytes.checked_mul_u32(e.bytes, count.to_u32())?
+            } catch {
+                _ => fail .Unsupported("storage type exceeds 32-bit address space")
+            }
+            StorageLayout { bytes: total, align: e.align, minimum: e.minimum }
+        }
+        .Struct(_, fields) => {
+            let total: u32 = 0u32
+            let align: u32 = 4u32
+            let minimum = false
+            for field in fields {
+                let f = storage_layout_rec(types, field, depth + 1u64, mut memo)?
+                if total != 0u32 && f.minimum != minimum {
+                    fail .Unsupported("mixed minimum-precision storage")
+                }
+                minimum = f.minimum
+                if (total % f.align) != 0u32 {
+                    fail .Unsupported("padded vector field")
+                }
+                align = std.num.max(align, f.align)
+                total = try {
+                    port_bytes.checked_add_u32(total, f.bytes)?
+                } catch {
+                    _ => fail .Unsupported("storage type exceeds 32-bit address space")
+                }
+            }
+            if (total % align) != 0u32 {
+                fail .Unsupported("padded vector record")
+            }
+            StorageLayout { bytes: total, align, minimum }
+        }
+        _ => fail .Unsupported("storage type $t, expected 32-bit words")
+    }
+    if n.bytes == 0u32 {
+        fail .Unsupported("empty storage type")
+    }
+    memo.insert(t, n)
+    n
+}
+
+priv fn storage_layout(types: [LlvmType], ty: u64) -> StorageLayout fails { DxilParseError } {
+    let memo: Map<u64, StorageLayout> = Map.new()
+    storage_layout_rec(types, ty, 0u64, mut memo)?
+}
+
+priv const LEGACY_DATA_LAYOUT: str = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+priv const NATIVE_DATA_LAYOUT: str = "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+
+/// Return `true` for DXIL's legacy 32-bit-allocated half layout, `false` for the
+/// native 16-bit layout, or fail on missing, duplicate, or unknown data layouts.
+pub fn storage_legacy_layout(module: StreamBlock) -> bool fails { DxilParseError } {
+    let found: Option<u64> = .None
+    for i in 0u64..module.records.len() {
+        if module.records[i].code == 3u64 {
+            if found.is_some() {
+                fail .Invalid("duplicate storage data layout")
+            }
+            found = .Some(i)
+        }
+    }
+    let .Some(idx) = found else {
+        fail .Invalid("missing storage data layout")
+    }
+    let layout_str = decode_bitcode_string(module.records[idx].data)?
+    if layout_str == LEGACY_DATA_LAYOUT {
+        true
+    } else if layout_str == NATIVE_DATA_LAYOUT {
+        false
+    } else {
+        fail .Unsupported("storage data layout \"$layout_str\"")
+    }
+}
+
+priv fn storage_alignment(encoded: u64) fails { DxilParseError } {
+    if encoded > 32u64 {
+        fail .Invalid("bad LLVM alignment")
+    }
+}
+
+/// Reject pointer bitcasts that reinterpret minimum-precision (`half`) storage
+/// as full-precision storage, while allowing casts to `i8*` for `llvm.lifetime`.
+pub fn storage_check_cast(
+    types: [LlvmType],
+    minimum: bool,
+    src: u64,
+    dest: u64,
+) fails { DxilParseError } {
+    if !minimum {
+        return
+    }
+    let (src_elem, _) = storage_pointer(types, src)?
+    let (dest_elem, _) = storage_pointer(types, dest)?
+    if storage_get_type(types, dest_elem)? != .Plain(BYTE)
+        && storage_layout(types, src_elem)?.minimum != storage_layout(types, dest_elem)?.minimum
+    {
+        fail .Unsupported("pointer reinterpretation of minimum-precision storage")
+    }
+}
+
+priv fn import_global(mut r: Import, fields: [u64]) fails { DxilParseError } {
+    if fields.len() < 6 {
+        fail .Invalid("short GLOBALVAR")
+    }
+    let t = fields[0]
+    let flags = fields[1]
+    let init = fields[2]
+    let link = fields[3]
+    let align = fields[4]
+    let section = fields[5]
+    let bad_rest = for i in 6u64..fields.len() {
+        let rest_idx = i - 6u64
+        let x = fields[i]
+        if x != 0u64 && !(rest_idx == 2u64 && x == 1u64) {
+            break true
+        }
+    } else {
+        false
+    }
+    if (link != 0u64 && link != 3u64 && link != 9u64) || section != 0u64 || bad_rest {
+        fail .Unsupported("global linkage, section or attributes")
+    }
+    storage_alignment(align)?
+    let ty: u64 = if (flags & 2u64) != 0u64 {
+        let space = to_u32_checked(flags >> 2, "global address space")?
+        storage_pointer_to(r.types, t, space)?
+    } else {
+        if flags > 1u64 {
+            fail .Invalid("implicit global address space flags")
+        }
+        t
+    }
+    let (elem, space) = storage_pointer(r.types, ty)?
+    let is_const = (flags & 1u64) != 0u64
+    if r.library && space == ADDR_SPACE_PRIVATE && is_const && init == 0u64 && link == 0u64 {
+        let id = r.push(ty, .External(""))?
+        r.ir.values[id].ty = .Other
+        return
+    }
+    let allowed = (space == ADDR_SPACE_SHARED && !is_const)
+        || (space == ADDR_SPACE_PRIVATE && is_const && init != 0u64 && (link == 3u64 || link == 9u64))
+    if !allowed {
+        let cbit: u64 = if is_const { 1u64 } else { 0u64 }
+        fail .Unsupported("global in address space $space, constant=$cbit, linkage=$link")
+    }
+    let words = storage_bytes(r.types, elem)? / 4u32
+    let base = r.ir.values.len()
+    let _ = r.push(ty, .Address { base, bytes: 0u32 })?
+    r.ir.globals.insert(base, Global { name: "", words, initial: .None })
+}
+
+priv fn module_has_alloca(module: StreamBlock) -> bool {
+    for child in module.children {
+        if child.id != llvm_bitcode.FUNCTION_BLOCK {
+            continue
+        }
+        for rec in child.block.records {
+            if rec.code == 19u64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn import_initializers(mut r: Import, module: StreamBlock) fails { DxilParseError } {
+    if !r.library && r.ir.globals.len() == 0 && !module_has_alloca(module) {
+        return
+    }
+    let _ = storage_legacy_layout(module)?
+    let remaining: u32 = 1u32 << 20
+    let base: u64 = 0u64
+    for rec in module.records {
+        if rec.code != 7u64 && rec.code != 8u64 {
+            continue
+        }
+        let cur_base = base
+        base += 1u64
+        if !r.ir.globals.contains(cur_base) {
+            continue
+        }
+        let init_ref = rec.data[2]
+        if init_ref == 0u64 {
+            continue
+        }
+        let id = init_ref - 1u64
+        let (elem, space) = storage_pointer(r.types, r.value_types[cur_base])?
+        if id >= r.value_types.len() || r.value_types[id] != elem {
+            fail .Invalid("initializer type of global %$cur_base")
+        }
+        if space == ADDR_SPACE_SHARED {
+            if !r.ir.undef(id) {
+                fail .Unsupported("initialized threadgroup global %$cur_base")
+            }
+        } else {
+            let .Some(g) = r.ir.globals.remove(cur_base) else {
+                continue
+            }
+            if g.words > remaining {
+                r.ir.globals.insert(cur_base, move g)
+                fail .Unsupported("constant storage expansion limit")
+            }
+            remaining -= g.words
+            let data: Vec<u32> = []
+            try {
+                r.flatten_initializer(elem, id, mut data)?
+            } catch {
+                e => {
+                    r.ir.globals.insert(cur_base, move g)
+                    fail e.at("initializer of global %$cur_base")
+                }
+            }
+            g.initial = .Some(move data)
+            r.ir.globals.insert(cur_base, move g)
+        }
+    }
+}
+
+/// Flatten a constant initializer `id` of LLVM type `ty` into 32-bit storage words.
+pub fn Import.flatten_initializer(r: Import, ty: u64, id: u64, mut out: Vec<u32>) fails { DxilParseError } {
+    if id >= r.value_types.len() || r.value_types[id] != ty {
+        fail .Invalid("initializer field type")
+    }
+    let val_data = r.ir.value(id)?.data.clone()
+    if val_data is .Zero {
+        let count = (storage_bytes(r.types, ty)? / 4u32).to_u64()
+        for _ in 0u64..count {
+            out.push(0u32)
+        }
+        return
+    }
+    if val_data is .Undef {
+        fail .Unsupported("undefined constant initializer")
+    }
+    let cur = storage_get_type(r.types, ty)?
+    match cur {
+        .Plain(s) if (s == UINT || s == FLOAT || s == MIN_FLOAT) && val_data is .Bits(_) => {
+            out.push(r.ir.uint(id)?)
+        }
+        .Array(elem, n) | .Vector(elem, n) => match val_data {
+            .Packed(words) if n == words.len() => {
+                let es = r.shape(elem)?
+                if es != UINT && es != FLOAT && es != MIN_FLOAT {
+                    fail .Invalid("initializer shape or constant kind")
+                }
+                for x in words {
+                    if es == MIN_FLOAT {
+                        out.push(widen_f16(x)?)
+                    } else {
+                        out.push(to_u32_checked(x, "oversized DATA word")?)
+                    }
+                }
+            }
+            .Aggregate(fields) if n == fields.len() => {
+                for v in fields {
+                    r.flatten_initializer(elem, v, mut out)?
+                }
+            }
+            _ => fail .Invalid("initializer shape or constant kind")
+        }
+        .Struct(_, field_types) => match val_data {
+            .Aggregate(fields) if field_types.len() == fields.len() => {
+                for i in 0u64..field_types.len() {
+                    r.flatten_initializer(field_types[i], fields[i], mut out)?
+                }
+            }
+            _ => fail .Invalid("initializer shape or constant kind")
+        }
+        _ => fail .Invalid("initializer shape or constant kind")
+    }
+}
+
+priv fn import_constant_address(r: Import, dest: u64, rec: StreamRecord) -> Data fails { DxilParseError } {
+    let ptr: u64 = 0u64
+    let bytes: u32 = 0u32
+    if rec.code == 11u64 {
+        if rec.data.len() != 3 || rec.data[0] != 11u64 {
+            fail .Unsupported("constant expression other than pointer bitcast")
+        }
+        let src = rec.data[1]
+        let id = rec.data[2]
+        if id >= r.value_types.len()
+            || r.value_types[id] != src
+            || storage_pointer(r.types, src)?.1 != storage_pointer(r.types, dest)?.1
+        {
+            fail .Invalid("constant pointer bitcast type or address space")
+        }
+        storage_check_cast(r.types, r.minimum, src, dest)?
+        if r.library && r.ir.value(id)?.data is .External(_) {
+            return .ExternalCast(id)
+        }
+        ptr = id
+        bytes = 0u32
+    } else {
+        let start: u64 = 0u64
+        let explicit: Option<u64> = .None
+        if (rec.data.len() & 1u64) != 0u64 {
+            explicit = .Some(rec.data[0])
+            start = 1u64
+        }
+        let pairs: Vec<(u64, u64)> = []
+        let i = start
+        while i + 1u64 < rec.data.len() {
+            let t = rec.data[i]
+            let id = rec.data[i + 1u64]
+            if id >= r.value_types.len() || r.value_types[id] != t {
+                fail .Invalid("constant GEP operand type or reference")
+            }
+            pairs.push((id, t))
+            i += 2u64
+        }
+        if descriptor_element(r.types, r.ir, explicit, pairs)? is .Some((ty, symbol, index)) {
+            if ty != dest {
+                fail .Invalid("constant descriptor GEP result type")
+            }
+            return .ExternalElement { symbol, index: r.ir.uint(index)? }
+        }
+        let c = gep_chain(r.types, r.ir, explicit, pairs)?
+        if c.ty != dest || !c.strides.is_empty() {
+            fail .Invalid("constant GEP result type or nonconstant index")
+        }
+        ptr = c.args[0]
+        bytes = c.bytes
+    }
+    let .Address { base, bytes: prior } = r.ir.value(ptr)?.data else {
+        fail .Unsupported("constant pointer without a global allocation")
+    }
+    .Address { base, bytes: std.u32.wrapping_add(prior, bytes) }
+}
+
+/// Decoded GEP byte offset, dynamic index operands, and byte strides.
+@derive(Eq, Show)
+pub struct GepChain {
+    pub ty: u64
+    pub args: Vec<u64>
+    pub bytes: u32
+    pub strides: Vec<u32>
+}
+
+priv fn descriptor_element(
+    types: [LlvmType],
+    ir: Shader,
+    explicit: Option<u64>,
+    pairs: [(u64, u64)],
+) -> Option<(u64, u64, u64)> fails { DxilParseError } {
+    if pairs.is_empty() {
+        return .None
+    }
+    let (symbol, ty) = pairs[0]
+    if symbol >= ir.values.len() || !(ir.values[symbol].data is .External(_)) {
+        return .None
+    }
+    let (array_ty, space) = storage_pointer(types, ty)?
+    if space != ADDR_SPACE_PRIVATE || (explicit is .Some(et) && et != array_ty) {
+        fail .Invalid("library descriptor GEP source")
+    }
+    let .Array(elem, _) = storage_get_type(types, array_ty)? else {
+        fail .Unsupported("GEP into a non-array library descriptor")
+    }
+    if pairs.len() != 3 {
+        fail .Unsupported("multidimensional library descriptor GEP")
+    }
+    let (zero, zty) = pairs[1]
+    let (index, ity) = pairs[2]
+    let z_llvm = storage_get_type(types, zty)?
+    let i_llvm = storage_get_type(types, ity)?
+    if (z_llvm != .Plain(UINT) && z_llvm != .Plain(ULONG))
+        || ir.bits(zero)? != 0u64
+        || i_llvm != .Plain(UINT)
+    {
+        fail .Unsupported("expected library descriptor GEP [0, i32 index]")
+    }
+    .Some((storage_pointer_to(types, elem, space)?, symbol, index))
+}
+
+/// Compute a GEP byte-offset chain from typed `(value_id, llvm_type_id)` pairs.
+pub fn gep_chain(
+    types: [LlvmType],
+    ir: Shader,
+    explicit: Option<u64>,
+    pairs: [(u64, u64)],
+) -> GepChain fails { DxilParseError } {
+    if pairs.is_empty() {
+        fail .Invalid("GEP missing base")
+    }
+    let (ptr, ptr_ty) = pairs[0]
+    if ptr < ir.values.len() {
+        if ir.values[ptr].data is .External(_) || ir.values[ptr].data is .ExternalCast(_) {
+            fail .Unsupported("indexed library resource requires descriptor array lowering")
+        }
+    }
+    let (elem, space) = storage_pointer(types, ptr_ty)?
+    if explicit is .Some(e) && e != elem {
+        fail .Invalid("GEP source element type")
+    }
+    let args: Vec<u64> = [ptr]
+    let bytes: u32 = 0u32
+    let strides: Vec<u32> = []
+    for n in 1u64..pairs.len() {
+        let (index, idx_ty) = pairs[n]
+        let idx_llvm = storage_get_type(types, idx_ty)?
+        let constant: Option<u32> = if idx_llvm == .Plain(UINT) {
+            if index < ir.values.len() {
+                match ir.values[index].data {
+                    .Zero | .Bits(_) => .Some(ir.uint(index)?)
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        } else if idx_llvm == .Plain(ULONG) {
+            let .Ok(b) = try ir.bits(index) else {
+                fail .Unsupported("dynamic i64 GEP index")
+            }
+            .Some((b & 0xFFFF_FFFFu64).to_u32())
+        } else {
+            fail .Unsupported("GEP index width")
+        }
+        if n != 1u64 {
+            match storage_get_type(types, elem)? {
+                .Array(et, _) | .Vector(et, _) => elem = et
+                .Struct(_, fields) => {
+                    if idx_llvm != .Plain(UINT) {
+                        fail .Invalid("structure index must be i32")
+                    }
+                    let .Some(field_u32) = constant else {
+                        fail .Invalid("dynamic structure index")
+                    }
+                    let field = field_u32.to_u64()
+                    if field >= fields.len() {
+                        fail .Invalid("structure index out of range")
+                    }
+                    for k in 0u64..field {
+                        bytes = std.u32.wrapping_add(bytes, storage_bytes(types, fields[k])?)
+                    }
+                    elem = fields[field]
+                    continue
+                }
+                _ => fail .Invalid("GEP descends into non-aggregate")
+            }
+        }
+        let stride = storage_bytes(types, elem)?
+        if constant is .Some(ci) {
+            bytes = std.u32.wrapping_add(bytes, std.u32.wrapping_mul(ci, stride))
+        } else {
+            args.push(index)
+            strides.push(stride)
+        }
+    }
+    let out_ty = storage_pointer_to(types, elem, space)?
+    GepChain { ty: out_ty, args, bytes, strides }
+}
+
+priv fn storage_lifetime(
+    ret: u64,
+    params: [u64],
+    value_types: [u64],
+    mut expected: Vec<ExpectedRef>,
+    words: [u64],
+    mut c: OperandCursor,
+    mut args: Vec<u64>,
+) -> (u64, Op) fails { DxilParseError } {
+    if params.len() != 2 {
+        fail .Invalid("lifetime signature")
+    }
+    args.push(op_typed(words, value_types, mut expected, mut c, params[0])?)
+    args.push(op_typed(words, value_types, mut expected, mut c, params[1])?)
+    (ret, .Memory(.Lifetime))
+}
+
+priv fn storage_find_void(types: [LlvmType]) -> u64 fails { DxilParseError } {
+    for i in 0u64..types.len() {
+        if types[i] == .Plain(.Void) {
+            return i
+        }
+    }
+    fail .Invalid("missing void type")
+}
+
+/// Decode a storage/memory LLVM instruction record (`4, 19, 20, 24, 30, 38, 43, 44, 46`).
+pub fn storage_instruction(
+    types: [LlvmType],
+    ir: Shader,
+    value_types: [u64],
+    mut expected: Vec<ExpectedRef>,
+    code: u64,
+    words: [u64],
+    mut c: OperandCursor,
+    mut args: Vec<u64>,
+) -> (u64, Op) fails { DxilParseError } {
+    if code == 4u64 || code == 30u64 || code == 43u64 {
+        let explicit: Option<u64> = if code == 43u64 {
+            if op_word(words, mut c)? > 1u64 {
+                fail .Invalid("GEP inbounds flag")
+            }
+            .Some(op_word(words, mut c)?)
+        } else {
+            .None
+        }
+        let pairs: Vec<(u64, u64)> = []
+        while op_remaining(words, c) > 0u64 {
+            pairs.push(op_pair(words, value_types, mut expected, mut c)?)
+        }
+        if descriptor_element(types, ir, explicit, pairs)? is .Some((ty, symbol, index)) {
+            args.push(symbol)
+            args.push(index)
+            return (ty, .Memory(.DescriptorIndex))
+        }
+        let ch = gep_chain(types, ir, explicit, pairs)?
+        args = ch.args
+        return (ch.ty, .Memory(.Offset { bytes: ch.bytes, strides: ch.strides }))
+    }
+    if code == 19u64 {
+        let t = op_word(words, mut c)?
+        let count_ty = op_word(words, mut c)?
+        let count_id = op_word(words, mut c)? // Absolute, even in relative-ID modules.
+        let flags = op_word(words, mut c)?
+        if (flags & (~0x5Fu64)) != 0u64 {
+            fail .Unsupported("inalloca or unknown alloca flags")
+        }
+        storage_alignment(flags & 31u64)?
+        if count_id >= value_types.len()
+            || value_types[count_id] != count_ty
+            || storage_get_type(types, count_ty)? != .Plain(UINT)
+        {
+            fail .Invalid("alloca count reference or type")
+        }
+        let .Ok(count) = try ir.uint(count_id) else {
+            fail .Unsupported("dynamic alloca count")
+        }
+        let ty = if (flags & 64u64) != 0u64 {
+            storage_pointer_to(types, t, ADDR_SPACE_PRIVATE)?
+        } else {
+            t
+        }
+        let (elem, space) = storage_pointer(types, ty)?
+        if space != ADDR_SPACE_PRIVATE {
+            fail .Invalid("alloca address space")
+        }
+        let bytes = try {
+            port_bytes.checked_mul_u32(storage_bytes(types, elem)?, count)?
+        } catch {
+            _ => fail .Unsupported("alloca size overflow")
+        }
+        return (ty, .Memory(.Alloca { words: bytes / 4u32 }))
+    }
+    if code == 20u64 || code == 24u64 || code == 44u64 {
+        let (id, ptr) = op_pair(words, value_types, mut expected, mut c)?
+        let (elem, _) = storage_pointer(types, ptr)?
+        args.push(id)
+        if code == 20u64 {
+            if op_remaining(words, c) == 3u64 && op_word(words, mut c)? != elem {
+                fail .Invalid("load type differs from pointee")
+            }
+        } else if code == 44u64 {
+            let (value, vty) = op_pair(words, value_types, mut expected, mut c)?
+            if vty != elem {
+                fail .Invalid("store type differs from pointee")
+            }
+            args.push(value)
+        } else {
+            args.push(op_typed(words, value_types, mut expected, mut c, elem)?)
+        }
+        storage_alignment(op_word(words, mut c)?)?
+        if op_word(words, mut c)? != 0u64 {
+            fail .Unsupported("volatile pointer load/store")
+        }
+        if code == 20u64 {
+            return (elem, .Memory(.Load))
+        }
+        return (storage_find_void(types)?, .Memory(.Store))
+    }
+    if code == 38u64 || code == 46u64 {
+        let (id, ptr) = op_pair(words, value_types, mut expected, mut c)?
+        let (elem, space) = storage_pointer(types, ptr)?
+        if space != ADDR_SPACE_SHARED || storage_get_type(types, elem)? != .Plain(UINT) {
+            fail .Unsupported("LLVM atomics require i32 addrspace(3)*")
+        }
+        args.push(id)
+        if code == 46u64 {
+            let (compare, cty) = op_pair(words, value_types, mut expected, mut c)?
+            if cty != elem {
+                fail .Invalid("cmpxchg comparison differs from pointee")
+            }
+            args.push(compare)
+        }
+        args.push(op_typed(words, value_types, mut expected, mut c, elem)?)
+        let aop: AtomicOp = if code == 38u64 {
+            AtomicOp.from_llvm(op_u32(words, mut c)?)?
+        } else {
+            AtomicOp.CompareExchange
+        }
+        if op_word(words, mut c)? != 0u64 {
+            fail .Unsupported("volatile LLVM atomic")
+        }
+        let order = AtomicOrder.from_llvm(op_u32(words, mut c)?)?
+        if op_word(words, mut c)? != 1u64 {
+            fail .Unsupported("LLVM atomic requires cross-thread scope")
+        }
+        if code == 46u64 {
+            let failure = AtomicOrder.from_llvm(op_u32(words, mut c)?)?
+            if op_word(words, mut c)? != 0u64 {
+                fail .Unsupported("weak LLVM cmpxchg")
+            }
+            let found_ty: Option<u64> = .None
+            for i in 0u64..types.len() {
+                if types[i] is .Struct(sname, fields)
+                    && sname.is_empty()
+                    && fields.len() == 2
+                    && fields[0] == elem
+                    && fields[1] < types.len()
+                    && types[fields[1]] == .Plain(BOOL)
+                {
+                    found_ty = .Some(i)
+                    break
+                }
+            }
+            let .Some(res_ty) = found_ty else {
+                fail .Invalid("missing {i32,i1} cmpxchg result type")
+            }
+            return (res_ty, .Memory(.Atomic(SharedAtomic { op: aop, order, failure: .Some(failure) })))
+        }
+        return (elem, .Memory(.Atomic(SharedAtomic { op: aop, order, failure: .None })))
+    }
+    fail .Unsupported("storage instruction record $code")
+}

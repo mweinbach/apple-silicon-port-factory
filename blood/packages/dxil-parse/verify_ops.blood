@@ -1,0 +1,1602 @@
+namespace dxil_parse
+
+// Per-family DXIL opcode and storage verification helpers invoked by `verify.blood`:
+// - `math_signature` (`math.rs`)
+// - `memory_check` and `shared_atomic_check` (`memory.rs`, `memory/atomic.rs`)
+// - `uav_increment` and `uav_check_usage` (`memory/uav.rs`)
+// - `arrays_verify` and `properties_{check,direct}` (`arrays.rs`, `arrays/properties.rs`)
+// - `typed_buffer_verify_access` (`typed_buffer.rs`)
+// - `atomic_verify` (`memory/atomic.rs`, `memory/atomic/texture.rs`)
+// - `barrier_verify` (`memory/barrier.rs`)
+// - `texture_shape`, `texture_dimension_mask`, `texture_verify` (`texture.rs`, `texture/{explicit,gather}.rs`)
+// - `wave_verify` (`wave.rs`, `wave/{quad,partition}.rs`)
+// - `ray_query_verify`, `ray_query_verify_queries` (`ray_query.rs`, `ray_query/state.rs`)
+// - `graphics_handles`, `graphics_verify`, `graphics_check_stage` (`graphics/intrinsic.rs`)
+// - `geometry_verify` (`geometry/mod.rs`)
+
+priv const SAMPLER_COMPARISON_BIT: u32 = 1u32 << 15
+
+/// Expected DXIL math intrinsic family name, return type, and parameter types.
+pub struct MathSig {
+    pub family: str
+    pub ret: Ty
+    pub params: Vec<Ty>
+}
+
+/// Look up the scalar DXIL math intrinsic signature for `op`, mirroring `math::signature`.
+pub fn math_signature(op: u32) -> Option<MathSig> {
+    if op == 6u32 || op == 7u32 || (op >= 12u32 && op <= 29u32) {
+        .Some(MathSig { family: "unary.f32", ret: FLOAT, params: [FLOAT] })
+    } else if op >= 8u32 && op <= 11u32 {
+        .Some(MathSig { family: "isSpecialFloat.f32", ret: BOOL, params: [FLOAT] })
+    } else if op == 30u32 {
+        .Some(MathSig { family: "unary.i32", ret: UINT, params: [UINT] })
+    } else if op >= 31u32 && op <= 34u32 {
+        .Some(MathSig { family: "unaryBits.i32", ret: UINT, params: [UINT] })
+    } else if op == 35u32 || op == 36u32 {
+        .Some(MathSig { family: "binary.f32", ret: FLOAT, params: [FLOAT, FLOAT] })
+    } else if op >= 37u32 && op <= 40u32 {
+        .Some(MathSig { family: "binary.i32", ret: UINT, params: [UINT, UINT] })
+    } else if op == 46u32 {
+        .Some(MathSig { family: "tertiary.f32", ret: FLOAT, params: [FLOAT, FLOAT, FLOAT] })
+    } else if op == 48u32 || op == 49u32 || op == 51u32 || op == 52u32 {
+        .Some(MathSig { family: "tertiary.i32", ret: UINT, params: [UINT, UINT, UINT] })
+    } else if op == 53u32 {
+        .Some(MathSig { family: "quaternary.i32", ret: UINT, params: [UINT, UINT, UINT, UINT] })
+    } else if op == 54u32 {
+        .Some(MathSig { family: "dot2.f32", ret: FLOAT, params: [FLOAT, FLOAT, FLOAT, FLOAT] })
+    } else if op == 55u32 {
+        .Some(MathSig { family: "dot3.f32", ret: FLOAT, params: [FLOAT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT] })
+    } else if op == 56u32 {
+        .Some(MathSig {
+            family: "dot4.f32"
+            ret: FLOAT
+            params: [FLOAT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT]
+        })
+    } else if op == 130u32 {
+        .Some(MathSig { family: "legacyF32ToF16", ret: UINT, params: [FLOAT] })
+    } else if op == 131u32 {
+        .Some(MathSig { family: "legacyF16ToF32", ret: FLOAT, params: [UINT] })
+    } else {
+        .None
+    }
+}
+
+priv fn check_signature(
+    ir: Shader,
+    name: str,
+    ty: Ty,
+    args: [u64],
+    family: str,
+    ret: Ty,
+    params: [Ty],
+) fails { DxilParseError } {
+    if rsplit_once_dot(family) is .Some((want, _)) {
+        if strip_prefix_str(name, "dx.op.") is .Some(stripped) {
+            if rsplit_once_dot(stripped) is .Some((got, suffix)) {
+                let is_narrow_or_wide = suffix == "i8"
+                    || suffix == "i16"
+                    || suffix == "i64"
+                    || suffix == "f16"
+                    || suffix == "f64"
+                if want == got && is_narrow_or_wide && family != "$got.$suffix" {
+                    fail .Unsupported("intrinsic overload $suffix")
+                }
+            }
+        }
+    }
+    if name != "dx.op.$family" || ty != ret || args.len() != params.len() {
+        fail .Invalid("expected dx.op.$family -> ${ty_name(ret)}")
+    }
+    for k in 0u64..args.len() {
+        let got = ir.ty(args[k])?
+        if got != params[k] {
+            fail .Invalid("%${args[k]} has type ${ty_name(got)}, expected ${ty_name(params[k])}")
+        }
+    }
+}
+
+priv fn require_handle(plan: VerifyPlan, id: u64, msg: str) -> u64 fails { DxilParseError } {
+    let .Some(idx) = plan.handles.get_cloned(id) else {
+        fail .Invalid(msg.clone())
+    }
+    idx
+}
+
+// --- memory & shared LLVM atomics ---
+
+priv fn storage_ptr_info(ty: Ty) -> (u32, Option<Scalar>) fails { DxilParseError } {
+    match ty {
+        .Pointer { space, scalar } if space == ADDR_SPACE_PRIVATE || space == ADDR_SPACE_SHARED => {
+            (space, scalar)
+        }
+        .Pointer { space, scalar: _ } => fail .Unsupported("pointer address space $space")
+        _ => fail .Invalid("expected storage pointer, got ${ty_name(ty)}")
+    }
+}
+
+priv fn shared_atomic_check(sa: SharedAtomic, ir: Shader, inst: Inst, ty: Ty) fails { DxilParseError } {
+    let compare = sa.op == .CompareExchange
+    let want_args: u64 = if compare { 3u64 } else { 2u64 }
+    let want_ty: Ty = if compare { .CompareExchange } else { UINT }
+    if inst.args.len() != want_args || ty != want_ty {
+        fail .Invalid("LLVM shared atomic pointer, arity or result")
+    }
+    let (space, scalar) = storage_ptr_info(ir.ty(inst.args[0])?)?
+    if space != ADDR_SPACE_SHARED || scalar != .Some(.U32) {
+        fail .Invalid("LLVM shared atomic pointer, arity or result")
+    }
+    for k in 1u64..inst.args.len() {
+        if ir.ty(inst.args[k])? != UINT {
+            fail .Invalid("LLVM shared atomic requires i32 operands")
+        }
+    }
+    let valid = match sa.failure {
+        .None => !compare
+        .Some(.Monotonic) => compare
+        .Some(.Acquire) => compare && (sa.order == .Acquire || sa.order == .AcqRel || sa.order == .SeqCst)
+        .Some(.SeqCst) => compare && sa.order == .SeqCst
+        .Some(.Release) | .Some(.AcqRel) => false
+    }
+    if !valid {
+        fail .Invalid("invalid cmpxchg failure ordering")
+    }
+}
+
+priv fn memory_check(ir: Shader, inst: Inst, ty: Ty, op: Access) fails { DxilParseError } {
+    let a = inst.args
+    match op {
+        .Alloca { words } => {
+            if a.len() != 0 {
+                fail .Invalid("storage operand or result type for Alloca")
+            }
+            if storage_ptr_info(ty)?.0 != ADDR_SPACE_PRIVATE {
+                fail .Invalid("storage operand or result type for Alloca")
+            }
+            if inst.loc.block != 0u64 || words == 0u32 {
+                fail .Unsupported("empty or non-entry alloca")
+            }
+        }
+        .Bitcast => {
+            if a.len() != 1 || storage_ptr_info(ty)?.0 != storage_ptr_info(ir.ty(a[0])?)?.0 {
+                fail .Invalid("storage operand or result type for Bitcast")
+            }
+        }
+        .Offset { bytes, strides } => {
+            if a.is_empty()
+                || storage_ptr_info(ty)?.0 != storage_ptr_info(ir.ty(a[0])?)?.0
+                || a.len() - 1u64 != strides.len()
+                || (bytes % 4u32) != 0u32
+            {
+                fail .Invalid("storage operand or result type for Offset")
+            }
+            for k in 0u64..strides.len() {
+                let stride = strides[k]
+                if ir.ty(a[1u64 + k])? != UINT || stride == 0u32 || (stride % 4u32) != 0u32 {
+                    fail .Invalid("storage operand or result type for Offset")
+                }
+            }
+        }
+        .Load => {
+            if a.len() != 1 {
+                fail .Invalid("storage operand or result type for Load")
+            }
+            let word: Ty = match storage_ptr_info(ir.ty(a[0])?)?.1 {
+                .Some(s) if s == .U32 || s == .F32 || s == .MinFloat => .Scalar(s)
+                _ => fail .Unsupported("unsupported storage pointee")
+            }
+            if ty != word {
+                fail .Invalid("storage operand or result type for Load")
+            }
+        }
+        .Store => {
+            if a.len() != 2 {
+                fail .Invalid("storage operand or result type for Store")
+            }
+            let word: Ty = match storage_ptr_info(ir.ty(a[0])?)?.1 {
+                .Some(s) if s == .U32 || s == .F32 || s == .MinFloat => .Scalar(s)
+                _ => fail .Unsupported("unsupported storage pointee")
+            }
+            if ty != .Void || ir.ty(a[1])? != word {
+                fail .Invalid("storage operand or result type for Store")
+            }
+        }
+        .Atomic(sa) => shared_atomic_check(sa, ir, inst, ty)?
+        .Lifetime => {
+            if a.len() != 2 || ty != .Void || ir.ty(a[0])? != ULONG {
+                fail .Invalid("storage operand or result type for Lifetime")
+            }
+            let (space, scalar) = storage_ptr_info(ir.ty(a[1])?)?
+            if space != ADDR_SPACE_PRIVATE || scalar != .Some(.U8) {
+                fail .Invalid("storage operand or result type for Lifetime")
+            }
+            let _ = ir.bits(a[0])?
+        }
+        .DescriptorIndex | .DescriptorLoad => {
+            fail .Invalid("storage operand or result type")
+        }
+    }
+}
+
+priv fn uav_increment(ir: Shader, inst: Inst) -> bool fails { DxilParseError } {
+    match ir.uint(inst.args[1])? {
+        1 => true
+        255 => false
+        _ => fail .Invalid("bufferUpdateCounter delta must be constant i8 +1 or -1")
+    }
+}
+
+priv fn uav_check_usage(r: ResourceUsage) fails { DxilParseError } {
+    uav_check(r.class, r.kind, r.globally_coherent, r.counter)?
+    if r.globally_coherent && r.kind.texture_component() is .Some(comp) {
+        if r.atomic && ((comp != 4u32 && comp != 5u32) || !r.read || !r.write || r.sampled) {
+            fail .Invalid("device-coherent texture atomic needs a read/write integer UAV")
+        }
+    }
+}
+
+// --- handles & ResourceProperties ---
+
+/// Validate a declared resource's `dx.types.ResourceProperties` annotation.
+pub fn properties_check(r: ResourceUsage, basic: u32, detail: u32) fails { DxilParseError } {
+    let flags: u32 = if r.class == .Uav {
+        let f: u32 = 1u32 << 12
+        if r.raster_ordered { f |= RASTER_ORDER_ANNOTATION }
+        if r.globally_coherent { f |= 1u32 << 14 }
+        if r.counter { f |= basic & (1u32 << 15) }
+        f
+    } else if r.kind == .Sampler && r.comparison {
+        SAMPLER_COMPARISON_BIT
+    } else {
+        0u32
+    }
+    let expected = r.kind.dxil_code() | flags
+    let mask: u32 = match r.kind {
+        .AccelerationStructure | .Sampler | .ConstantBuffer { .. } => 0u32
+        _ => 0xF00u32
+    }
+    let matches = match r.kind {
+        .ConstantBuffer { bytes } => detail == bytes
+        .Structured { stride } => detail == stride
+        .Sampler | .Raw | .AccelerationStructure => detail == 0u32
+        _ => {
+            let comp: Option<u32> = if r.kind is .TypedBuffer { component } {
+                .Some(component)
+            } else {
+                r.kind.texture_component()
+            }
+            let count = detail >> 8
+            comp == .Some(detail & 255u32) && count >= 1u32 && count <= 4u32
+        }
+    }
+    if (basic & (~mask)) != expected || !matches {
+        fail .Invalid("annotation (${fmt_hex(basic.to_u64())}, ${fmt_hex(detail.to_u64())}) disagrees with ${std.text.show(r.kind)}")
+    }
+}
+
+/// Validate a direct-heap `dx.types.ResourceProperties` annotation and return `(class, kind)`.
+pub fn properties_direct(
+    basic: u32,
+    detail: u32,
+) -> (dxbc_core.DescriptorRangeType, ResourceKind) fails { DxilParseError } {
+    if (basic & (~0x1FFFFu32)) != 0u32 {
+        fail .Invalid("reserved direct heap annotation bits")
+    }
+    let shape = basic & 255u32
+    if shape == 14u32 && (basic & SAMPLER_COMPARISON_BIT) != 0u32 {
+        if basic != (14u32 | SAMPLER_COMPARISON_BIT) || detail != 0u32 {
+            fail .Invalid("malformed direct comparison sampler annotation")
+        }
+        return (.Sampler, .Sampler)
+    }
+    if (basic & RASTER_ORDER_ANNOTATION) != 0u32 && (basic & (1u32 << 12)) == 0u32 {
+        fail .Invalid("raster order on a non-UAV heap handle")
+    }
+    if (basic & (1u32 << 16)) != 0u32 {
+        fail .Unsupported("reorder-coherent direct heap annotation")
+    }
+    let class: dxbc_core.DescriptorRangeType = if (basic & (1u32 << 12)) != 0u32 { .Uav } else { .Srv }
+    if shape == 13u32 {
+        if basic == 13u32 && detail >= 1u32 && detail <= 65536u32 {
+            return (.Cbv, .ConstantBuffer { bytes: detail })
+        }
+        fail .Invalid("malformed direct CBV or sampler annotation")
+    }
+    if shape == 14u32 {
+        if basic == 14u32 && detail == 0u32 {
+            return (.Sampler, .Sampler)
+        }
+        fail .Invalid("malformed direct CBV or sampler annotation")
+    }
+    if shape == 11u32 && detail != 0u32 {
+        fail .Invalid("unexpected raw buffer annotation payload")
+    }
+    if shape == 16u32 {
+        if basic == 16u32 && detail == 0u32 {
+            return (.Srv, .AccelerationStructure)
+        }
+        fail .Invalid("malformed direct acceleration structure SRV annotation")
+    }
+    let eff_detail = if shape == 1u32 || shape == 2u32 || shape == 4u32 || shape == 5u32
+        || shape == 6u32 || shape == 7u32 || shape == 9u32 || shape == 10u32
+    {
+        let cnt = detail >> 8
+        if cnt < 1u32 || cnt > 4u32 {
+            fail .Invalid("invalid direct typed component count or sample fields")
+        }
+        detail & 255u32
+    } else {
+        detail
+    }
+    let kind = view_kind(class, shape, eff_detail)?
+    uav_check(class, kind, (basic & (1u32 << 14)) != 0u32, (basic & (1u32 << 15)) != 0u32)?
+    (class, kind)
+}
+
+priv fn arrays_check_selection(
+    ir: Shader,
+    index: u64,
+    nonuniform_id: u64,
+    reg: u32,
+    upper_opt: Option<u32>,
+    class: dxbc_core.DescriptorRangeType,
+    space: u32,
+) -> bool fails { DxilParseError } {
+    let nonuniform = constant_bit(ir, nonuniform_id, "nonUniformIndex")?
+    ir.defined(index)?
+    let upper = upper_opt ?? std.u32.MAX
+    if !(ir.value(index)?.data is .Result) {
+        let idx_val = ir.uint(index)?
+        if idx_val < reg || idx_val > upper {
+            fail .Invalid("descriptor index outside ${std.text.show(class)} range $reg..=$upper space $space")
+        }
+    }
+    nonuniform
+}
+
+priv fn arrays_verify(
+    ir: Shader,
+    inst: Inst,
+    mut plan: VerifyPlan,
+    op: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    let a = inst.args
+    let .Some(id) = inst.result else {
+        fail .Invalid("missing handle result")
+    }
+    if op == 57u32 {
+        check_signature(ir, name, ty, a, "createHandle", .Handle, [BYTE, UINT, UINT, BOOL])?
+        let .Some(class) = dxbc_core.DescriptorRangeType.from_raw(ir.uint(a[0])?) else {
+            fail .Invalid("resource class")
+        }
+        let range = ir.uint(a[1])?
+        let found: Option<u64> = .None
+        for k in 0u64..ir.resources.len() {
+            if ir.resources[k].class == class && ir.resources[k].id == range {
+                found = .Some(k)
+                break
+            }
+        }
+        let .Some(n) = found else {
+            fail .Invalid("unknown ${std.text.show(class)} range $range")
+        }
+        let r = ir.resources[n]
+        let nonuniform = arrays_check_selection(ir, a[2], a[3], r.register, r.upper, r.class, r.space)?
+        if nonuniform {
+            plan.access[n].nonuniform = true
+        }
+        if plan.access[n].counter {
+            let _ = plan.counter_handles.insert(id)
+        }
+        plan.handles.insert(id, n)
+    } else if op == 217u32 {
+        check_signature(ir, name, ty, a, "createHandleFromBinding", .Handle, [.Binding, UINT, BOOL])?
+        let fs = arrays_fields_4(ir, a[0], UINT, UINT, UINT, BYTE)?
+        let lo = fs[0]
+        let hi = fs[1]
+        let space = fs[2]
+        let .Some(class) = dxbc_core.DescriptorRangeType.from_raw(fs[3]) else {
+            fail .Invalid("resource class")
+        }
+        let found: Option<u64> = .None
+        for k in 0u64..ir.resources.len() {
+            let r = ir.resources[k]
+            if r.class == class && r.space == space && r.register == lo && (r.upper ?? std.u32.MAX) == hi {
+                found = .Some(k)
+                break
+            }
+        }
+        let .Some(n) = found else {
+            fail .Invalid("unknown binding ${std.text.show(class)} $lo..=$hi space $space")
+        }
+        let r = ir.resources[n]
+        let nonuniform = arrays_check_selection(ir, a[1], a[2], r.register, r.upper, r.class, r.space)?
+        if nonuniform {
+            plan.access[n].nonuniform = true
+        }
+        plan.pending.insert(id, .Declared(n))
+    } else if op == 218u32 {
+        check_signature(ir, name, ty, a, "createHandleFromHeap", .Handle, [UINT, BOOL, BOOL])?
+        let sampler = constant_bit(ir, a[1], "samplerHeap")?
+        let required: u32 = if sampler {
+            dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+        } else {
+            dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        }
+        let .Some(rflags) = plan.root_flags else {
+            fail .Unsupported("direct heap requires an explicit global root signature")
+        }
+        if (rflags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0u32 || (rflags & required) == 0u32 {
+            fail .Invalid("direct heap requires global root flag ${fmt_hex(required.to_u64())}")
+        }
+        let nonuniform = constant_bit(ir, a[2], "nonUniformIndex")?
+        ir.defined(a[0])?
+        plan.pending.insert(id, .Heap { sampler, nonuniform })
+    } else if op == 216u32 {
+        check_signature(ir, name, ty, a, "annotateHandle", .Handle, [.Handle, .Properties])?
+        let .Some(origin) = plan.pending.get_cloned(a[0]) else {
+            fail .Invalid("annotation without a binding or heap handle")
+        }
+        let fs = arrays_fields_2(ir, a[1], UINT, UINT)?
+        let basic = fs[0]
+        let detail = fs[1]
+        let n: u64 = match origin {
+            .Declared(idx) => {
+                properties_check(plan.access[idx], basic, detail)?
+                idx
+            }
+            .Heap { sampler, nonuniform } => {
+                let (class, kind) = properties_direct(basic, detail)?
+                if sampler != (class == .Sampler) {
+                    fail .Invalid("annotation disagrees with selected heap")
+                }
+                let idx = plan.access.len()
+                plan.access.push(ResourceUsage {
+                    class
+                    kind
+                    is_heap: true
+                    nonuniform
+                    read: false
+                    write: false
+                    atomic: false
+                    sampled: false
+                    texel_load: false
+                    raster_ordered: (basic & RASTER_ORDER_ANNOTATION) != 0u32
+                    globally_coherent: (basic & (1u32 << 14)) != 0u32
+                    counter: class == .Uav && (basic & (1u32 << 15)) != 0u32
+                    comparison: sampler && (basic & SAMPLER_COMPARISON_BIT) != 0u32
+                })
+                idx
+            }
+        }
+        if plan.access[n].counter && (basic & (1u32 << 15)) != 0u32 {
+            let _ = plan.counter_handles.insert(id)
+        }
+        plan.handles.insert(id, n)
+    } else {
+        fail .Invalid("unknown handle opcode")
+    }
+}
+
+// --- typed buffers ---
+
+priv fn typed_buffer_verify_access(
+    ir: Shader,
+    inst: Inst,
+    op: u32,
+    component: u32,
+    scalar: Scalar,
+) fails { DxilParseError } {
+    if (op != 68u32 && op != 69u32) || !ir.undef(inst.args[2]) {
+        fail .Invalid("typed buffer requires bufferLoad/Store without a byte offset")
+    }
+    if !typed_buffer_channel_valid(component) {
+        fail .Unsupported("typed buffer component $component")
+    }
+    let expected: Scalar = if component == 4u32 || component == 5u32 { .U32 } else { .F32 }
+    if scalar != expected {
+        fail .Invalid("typed buffer overload disagrees with component type")
+    }
+    if op == 69u32 && ir.uint(inst.args[7])? != 15u32 {
+        fail .Invalid("typed buffer store requires all four lanes")
+    }
+}
+
+// --- DXIL UAV atomics & barriers ---
+
+priv fn atomic_texture_check(kind: ResourceKind, op: AtomicOp) -> u64 fails { DxilParseError } {
+    let .Some(comp) = kind.texture_component() else {
+        fail .Unsupported("texture atomics require R32Sint or R32Uint")
+    }
+    if comp != 4u32 && comp != 5u32 {
+        fail .Unsupported("texture atomics require R32Sint or R32Uint")
+    }
+    if !op.matches_signedness(comp == 4u32) {
+        fail .Unsupported("atomic min/max signedness differs from texture view")
+    }
+    match kind {
+        .Texture1d { .. } => 1u64
+        .Texture1dArray { .. } | .Texture2d { .. } => 2u64
+        .Texture2dArray { .. } | .Texture3d { .. } => 3u64
+        _ => fail .Unsupported("atomic texture dimension")
+    }
+}
+
+priv fn atomic_verify(
+    ir: Shader,
+    mut plan: VerifyPlan,
+    inst: Inst,
+    opcode: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    if ty == ULONG {
+        fail .Unsupported("64-bit UAV atomic")
+    }
+    let a = inst.args
+    let family = if opcode == 78u32 { "atomicBinOp.i32" } else { "atomicCompareExchange.i32" }
+    check_signature(ir, name, ty, a, family, UINT, [.Handle, UINT, UINT, UINT, UINT, UINT])?
+    let n = require_handle(plan, a[0], "unresolved atomic handle")?
+    let r = plan.access[n]
+    if r.class != .Uav {
+        fail .Invalid("interlocked operation requires a UAV")
+    }
+    let aop: AtomicOp = if opcode == 78u32 {
+        AtomicOp.from_dxil(ir.uint(a[1])?)?
+    } else {
+        .CompareExchange
+    }
+    let coords: [u64; 3] = if opcode == 78u32 {
+        [a[2], a[3], a[4]]
+    } else {
+        [a[1], a[2], a[3]]
+    }
+    let new_val = a[5]
+    let cmp_val: Option<u64> = if opcode == 78u32 { .None } else { .Some(a[4]) }
+    let count: u64 = match r.kind {
+        .Raw => 1u64
+        .TypedBuffer { component } if component == 4u32 || component == 5u32 => {
+            if !aop.matches_signedness(component == 4u32) {
+                fail .Unsupported("atomic min/max signedness differs from typed buffer view")
+            }
+            1u64
+        }
+        .Structured { stride } if stride >= 4u32 && (stride % 4u32) == 0u32 => 2u64
+        _ if r.kind.texture_component().is_some() => atomic_texture_check(r.kind, aop)?
+        _ => fail .Unsupported("atomic UAV view ${std.text.show(r.kind)}")
+    }
+    for k in 0u64..count {
+        ir.defined(coords[k])?
+    }
+    for k in count..3u64 {
+        if !ir.undef(coords[k]) {
+            fail .Invalid("unused atomic coordinates must be undef")
+        }
+    }
+    ir.defined(new_val)?
+    if cmp_val is .Some(cid) {
+        ir.defined(cid)?
+    }
+    let is_buf = r.kind == .Raw || r.kind is .Structured { .. }
+    let byte_id = coords[count - 1u64]
+    let is_const = ir.value(byte_id)?.data is .Bits(_) || ir.value(byte_id)?.data is .Zero
+    if is_buf && is_const {
+        let offset = ir.uint(byte_id)?
+        let bad_stride = if r.kind is .Structured { stride } { offset > stride - 4u32 } else { false }
+        if (offset % 4u32) != 0u32 || bad_stride {
+            fail .Unsupported("unaligned or out-of-element atomic byte offset $offset")
+        }
+    }
+    plan.access[n].read = true
+    plan.access[n].write = true
+    plan.access[n].atomic = true
+}
+
+priv fn barrier_verify(
+    ir: Shader,
+    plan: VerifyPlan,
+    inst: Inst,
+    op: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    let a = inst.args
+    if op == 80u32 {
+        check_signature(ir, name, ty, a, "barrier", .Void, [UINT])?
+    } else if op == 244u32 {
+        check_signature(ir, name, ty, a, "barrierByMemoryType", .Void, [UINT, UINT])?
+    } else if op == 245u32 {
+        check_signature(ir, name, ty, a, "barrierByMemoryHandle", .Void, [.Handle, UINT])?
+        let n = require_handle(plan, a[0], "unresolved barrier handle")?
+        if plan.access[n].class != .Uav {
+            fail .Invalid("memory handle barrier requires a UAV")
+        }
+    } else {
+        fail .Unsupported("node record barrier")
+    }
+    let sync = false
+    let shared = false
+    let group = false
+    let no_group = ir.threads[0] == 0u32 || ir.threads[1] == 0u32 || ir.threads[2] == 0u32
+    if op == 80u32 {
+        let mode = ir.uint(a[0])?
+        if (mode & (~15u32)) != 0u32 || (mode & 14u32) == 0u32 || (mode & 6u32) == 6u32 {
+            fail .Invalid("invalid barrier mode ${fmt_hex(mode.to_u64())}")
+        }
+        sync = (mode & 1u32) != 0u32
+        shared = (mode & 8u32) != 0u32
+        group = (mode & 12u32) != 0u32
+    } else {
+        let memory: u32 = if op == 245u32 { 1u32 } else { ir.uint(a[0])? }
+        let semantics = ir.uint(a[1])?
+        if (memory & (~15u32)) != 0u32 || (semantics & (~7u32)) != 0u32 {
+            fail .Invalid("unknown barrier flags ${fmt_hex(memory.to_u64())}/${fmt_hex(semantics.to_u64())}")
+        }
+        if memory == 15u32 {
+            memory = if no_group { 1u32 } else { 3u32 }
+        } else if (memory & 12u32) != 0u32 {
+            fail .Unsupported("node memory barrier")
+        }
+        if ((semantics & 4u32) != 0u32 && (memory & 1u32) == 0u32)
+            || ((semantics & 2u32) != 0u32 && memory == 0u32)
+        {
+            fail .Invalid("barrier scope without corresponding memory")
+        }
+        sync = (semantics & 1u32) != 0u32
+        shared = (memory & 2u32) != 0u32
+        group = (semantics & 2u32) != 0u32
+    }
+    if (sync || shared || group) && no_group {
+        fail .Unsupported("group barrier requires a stage with group dimensions")
+    }
+}
+
+// --- textures ---
+
+@derive(Copy, Eq)
+priv struct TextureShape {
+    pub axes: u64
+    pub array: bool
+    pub cube: bool
+}
+
+priv fn texture_shape(kind: ResourceKind) -> TextureShape fails { DxilParseError } {
+    match kind {
+        .Texture1d { .. } => TextureShape { axes: 1, array: false, cube: false }
+        .Texture1dArray { .. } => TextureShape { axes: 1, array: true, cube: false }
+        .Texture2d { .. } => TextureShape { axes: 2, array: false, cube: false }
+        .Texture2dArray { .. } => TextureShape { axes: 2, array: true, cube: false }
+        .Texture3d { .. } => TextureShape { axes: 3, array: false, cube: false }
+        .TextureCube { .. } => TextureShape { axes: 3, array: false, cube: true }
+        .TextureCubeArray { .. } => TextureShape { axes: 3, array: true, cube: true }
+        _ => fail .Invalid("expected a color texture")
+    }
+}
+
+priv fn texture_component_scalar(kind: ResourceKind) -> Scalar fails { DxilParseError } {
+    match kind.texture_component() {
+        .Some(4) | .Some(5) => .U32
+        .Some(9) | .Some(13) | .Some(14) => .F32
+        _ => fail .Invalid("expected a color texture")
+    }
+}
+
+priv fn texture_dimension_mask(r: ResourceUsage) -> u32 {
+    let .Ok(s) = try texture_shape(r.kind) else { return 1u32 }
+    let extents = (if s.cube { 2u32 } else { s.axes.to_u32() }) + (if s.array { 1u32 } else { 0u32 })
+    let mip_bit: u32 = if r.class == .Srv { 1u32 << 3 } else { 0u32 }
+    ((1u32 << extents) - 1u32) | mip_bit
+}
+
+priv fn texture_absent(ir: Shader, id: u64) fails { DxilParseError } {
+    if !ir.undef(id) {
+        fail .Invalid("unexpected coordinate, offset or mip %$id")
+    }
+}
+
+priv fn texture_check_coords(s: TextureShape, ir: Shader, ids: [u64]) fails { DxilParseError } {
+    let count = s.axes + (if s.array { 1u64 } else { 0u64 })
+    if count > ids.len() {
+        fail .Invalid("missing texture coordinate")
+    }
+    for k in 0u64..count {
+        ir.defined(ids[k])?
+    }
+    for k in count..ids.len() {
+        texture_absent(ir, ids[k])?
+    }
+}
+
+priv fn texture_check_offsets(s: TextureShape, ir: Shader, ids: [u64]) fails { DxilParseError } {
+    let count = if s.cube { 0u64 } else { s.axes }
+    if count > ids.len() {
+        fail .Invalid("missing texture offset")
+    }
+    for k in count..ids.len() {
+        texture_absent(ir, ids[k])?
+    }
+    let all_undef = for k in 0u64..count {
+        if !ir.undef(ids[k]) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_undef {
+        return
+    }
+    for k in 0u64..count {
+        let id = ids[k]
+        if ir.value(id)?.data is .Result {
+            fail .Unsupported("dynamic texture offset")
+        }
+        let n = std.u32.cast_signed(ir.uint(id)?)
+        if n < -8i32 || n > 7i32 {
+            fail .Unsupported("texture offset $n outside Metal range")
+        }
+    }
+}
+
+priv fn texture_verify(
+    ir: Shader,
+    mut plan: VerifyPlan,
+    inst: Inst,
+    op: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    let a = inst.args
+    if a.is_empty() {
+        fail .Invalid("missing handle")
+    }
+    let n = require_handle(plan, a[0], "unresolved handle %${a[0]}")?
+    let r = plan.access[n]
+    let srv = r.class == .Srv
+    let h: Ty = .Handle
+    if op == 60u32 || op == 61u32 || op == 62u32 {
+        let s = texture_shape(r.kind)?
+        let scalar = texture_component_scalar(r.kind)?
+        if scalar != .F32 {
+            fail .Unsupported("integer texture sampling")
+        }
+        let family = if op == 60u32 { "sample.f32" } else if op == 61u32 { "sampleBias.f32" } else { "sampleLevel.f32" }
+        let params: Vec<Ty> = [h, h, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT]
+        if op == 61u32 {
+            params.push(FLOAT)
+        }
+        check_signature(ir, name, ty, a, family, .Resource(scalar), params)?
+        if op != 60u32 {
+            ir.defined(a[9])?
+        }
+        if op != 62u32 && !ir.undef(a[params.len() - 1u64]) {
+            ir.defined(a[params.len() - 1u64])?
+        }
+        texture_check_offsets(s, ir, a[6..9])?
+        let sampler = require_handle(plan, a[1], "unresolved handle %${a[1]}")?
+        if !srv || plan.access[sampler].kind != .Sampler {
+            fail .Invalid("sampling requires an SRV and sampler")
+        }
+        texture_check_coords(s, ir, a[2..6])?
+        plan.access[n].read = true
+        plan.access[n].sampled = true
+        plan.access[sampler].read = true
+    } else if op == 63u32 || op == 64u32 || op == 65u32 {
+        let compare = op != 63u32
+        let family = if op == 63u32 { "sampleGrad.f32" } else if op == 64u32 { "sampleCmp.f32" } else { "sampleCmpLevelZero.f32" }
+        let params: Vec<Ty> = if op == 63u32 {
+            [h, h, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT]
+        } else if op == 64u32 {
+            [h, h, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT, FLOAT]
+        } else {
+            [h, h, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT]
+        }
+        check_signature(ir, name, ty, a, family, .Resource(.F32), params)?
+        let sampler = require_handle(plan, a[1], "unresolved sample handle %${a[1]}")?
+        let smp = plan.access[sampler]
+        if !srv || smp.kind != .Sampler || smp.comparison != compare {
+            fail .Invalid("sample requires an SRV and matching sampler type")
+        }
+        if compare && !r.kind.supports_depth() {
+            fail .Unsupported("depth comparisons require supported 1D or 2D float views")
+        }
+        if !compare && texture_component_scalar(r.kind)? != .F32 {
+            fail .Unsupported("integer texture sampling")
+        }
+        let dim = texture_shape(r.kind)?
+        texture_check_coords(dim, ir, a[2..6])?
+        texture_check_offsets(dim, ir, a[6..9])?
+        if compare {
+            ir.defined(a[9])?
+            if op == 64u32 && !ir.undef(a[10]) {
+                fail .Unsupported("SampleCmp with per-sample LOD clamp")
+            }
+            plan.access[n].comparison = true
+        } else {
+            for k in 0u64..dim.axes {
+                ir.defined(a[9u64 + k])?
+                ir.defined(a[12u64 + k])?
+            }
+            for k in dim.axes..3u64 {
+                texture_absent(ir, a[9u64 + k])?
+                texture_absent(ir, a[12u64 + k])?
+            }
+            if !ir.undef(a[15]) {
+                ir.defined(a[15])?
+            }
+        }
+        plan.access[n].read = true
+        plan.access[n].sampled = true
+        plan.access[sampler].read = true
+    } else if op == 66u32 {
+        let s = texture_shape(r.kind)?
+        if s.cube {
+            fail .Invalid("texel load from cube")
+        }
+        let scalar = texture_component_scalar(r.kind)?
+        let (_, suffix) = verify_overload(.Scalar(scalar))?
+        check_signature(
+            ir,
+            name,
+            ty,
+            a,
+            "textureLoad.$suffix",
+            .Resource(scalar),
+            [h, UINT, UINT, UINT, UINT, UINT, UINT, UINT],
+        )?
+        texture_check_coords(s, ir, a[2..5])?
+        if srv {
+            ir.defined(a[1])?
+            texture_check_offsets(s, ir, a[5..8])?
+        } else {
+            texture_absent(ir, a[1])?
+            texture_absent(ir, a[5])?
+            texture_absent(ir, a[6])?
+            texture_absent(ir, a[7])?
+        }
+        plan.access[n].read = true
+        plan.access[n].texel_load = true
+    } else if op == 67u32 {
+        let s = texture_shape(r.kind)?
+        let scalar = texture_component_scalar(r.kind)?
+        let t: Ty = .Scalar(scalar)
+        let (_, suffix) = verify_overload(t)?
+        check_signature(
+            ir,
+            name,
+            ty,
+            a,
+            "textureStore.$suffix",
+            .Void,
+            [h, UINT, UINT, UINT, t, t, t, t, BYTE],
+        )?
+        if r.class != .Uav || s.cube {
+            fail .Invalid("texture store requires UAV")
+        }
+        texture_check_coords(s, ir, a[1..4])?
+        if ir.uint(a[8])? != 15u32 {
+            fail .Unsupported("partial texture store")
+        }
+        for k in 4u64..8u64 {
+            ir.defined(a[k])?
+        }
+        plan.access[n].write = true
+    } else if op == 72u32 {
+        check_signature(ir, name, ty, a, "getDimensions", .Dimensions, [h, UINT])?
+        let is_buf = match r.kind {
+            .Raw | .Structured { .. } | .TypedBuffer { .. } => true
+            _ => false
+        }
+        if is_buf {
+            texture_absent(ir, a[1])?
+        } else {
+            let _ = texture_shape(r.kind)?
+            if srv {
+                ir.defined(a[1])?
+            } else if !ir.undef(a[1]) && ir.uint(a[1])? != 0u32 {
+                fail .Invalid("mip on UAV dimensions")
+            }
+        }
+        plan.access[n].read = true
+    } else if op == 73u32 {
+        let dim = texture_shape(r.kind)?
+        if dim.axes != 2u64 && !dim.cube {
+            fail .Invalid("gather requires a 2D or cube texture, optionally arrayed")
+        }
+        let scalar = texture_component_scalar(r.kind)?
+        let (_, suffix) = verify_overload(.Scalar(scalar))?
+        check_signature(
+            ir,
+            name,
+            ty,
+            a,
+            "textureGather.$suffix",
+            .Resource(scalar),
+            [h, h, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT],
+        )?
+        let sampler = require_handle(plan, a[1], "unresolved gather sampler")?
+        let smp = plan.access[sampler]
+        if !srv || smp.kind != .Sampler || smp.comparison {
+            fail .Invalid("gather requires an SRV and ordinary sampler")
+        }
+        texture_check_coords(dim, ir, a[2..6])?
+        if ir.uint(a[8])? > 3u32 {
+            fail .Invalid("gather channel")
+        }
+        if dim.cube {
+            texture_absent(ir, a[6])?
+            texture_absent(ir, a[7])?
+            if ir.graphics.is_some() && (r.nonuniform || smp.nonuniform) {
+                fail .Unsupported("nonuniform graphics cube gather")
+            }
+        } else if !(ir.undef(a[6]) && ir.undef(a[7])) {
+            ir.defined(a[6])?
+            ir.defined(a[7])?
+        }
+        plan.access[n].read = true
+        plan.access[n].sampled = true
+        plan.access[sampler].read = true
+    } else {
+        fail .Invalid("unknown texture operation")
+    }
+}
+
+// --- wave ---
+
+priv fn wave_overload(ir: Shader, inst: Inst) -> (Ty, str) fails { DxilParseError } {
+    if inst.args.is_empty() {
+        fail .Invalid("missing wave operand")
+    }
+    let t = ir.ty(inst.args[0])?
+    if t == BOOL {
+        (t, "i1")
+    } else if t == UINT {
+        (t, "i32")
+    } else if t == FLOAT {
+        (t, "f32")
+    } else {
+        fail .Unsupported("wave operand ${ty_name(t)}")
+    }
+}
+
+priv fn wave_imm(ir: Shader, id: u64, max_v: u32, what: str) -> u32 fails { DxilParseError } {
+    let v = try {
+        ir.uint(id)?
+    } catch {
+        e => fail e.at(what)
+    }
+    if v > max_v {
+        fail .Invalid("$what $v outside 0..=$max_v")
+    }
+    v
+}
+
+priv fn wave_verify(
+    ir: Shader,
+    inst: Inst,
+    op: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    let .Some(profile) = ir.wave.profile else {
+        fail .Unsupported("missing wave stage context")
+    }
+    if (profile.kind == .Mesh || profile.kind == .Amplification) && profile.minor < 5u8 {
+        fail .Invalid("mesh and amplification waves require SM 6.5")
+    }
+    if !wave_group_stage(profile.kind) && profile.kind != .Pixel {
+        fail .Unsupported("wave semantics for ${std.text.show(profile.kind)}")
+    }
+    let a = inst.args
+    if op == 110u32 {
+        check_signature(ir, name, ty, a, "waveIsFirstLane", BOOL, [])?
+    } else if op == 111u32 {
+        check_signature(ir, name, ty, a, "waveGetLaneIndex", UINT, [])?
+    } else if op == 112u32 {
+        check_signature(ir, name, ty, a, "waveGetLaneCount", UINT, [])?
+    } else if op == 113u32 {
+        check_signature(ir, name, ty, a, "waveAnyTrue", BOOL, [BOOL])?
+    } else if op == 114u32 {
+        check_signature(ir, name, ty, a, "waveAllTrue", BOOL, [BOOL])?
+    } else if op == 116u32 {
+        check_signature(ir, name, ty, a, "waveActiveBallot", .Mask, [BOOL])?
+    } else if op == 135u32 {
+        check_signature(ir, name, ty, a, "waveAllOp", UINT, [BOOL])?
+    } else if op == 136u32 {
+        check_signature(ir, name, ty, a, "wavePrefixOp", UINT, [BOOL])?
+    } else if op == 115u32 || op == 117u32 || op == 118u32 {
+        let (t, suffix) = wave_overload(ir, inst)?
+        if op == 115u32 {
+            check_signature(ir, name, ty, a, "waveActiveAllEqual.$suffix", BOOL, [t])?
+            if t == FLOAT {
+                fail .Unsupported("floating wave equality for signed zero and NaN")
+            }
+        } else if op == 117u32 {
+            check_signature(ir, name, ty, a, "waveReadLaneAt.$suffix", t, [t, UINT])?
+        } else {
+            check_signature(ir, name, ty, a, "waveReadLaneFirst.$suffix", t, [t])?
+        }
+    } else if op == 119u32 || op == 121u32 {
+        let (t, suffix) = wave_overload(ir, inst)?
+        let family = if op == 119u32 { "waveActiveOp" } else { "wavePrefixOp" }
+        check_signature(ir, name, ty, a, "$family.$suffix", t, [t, BYTE, BYTE])?
+        let max_kind: u32 = if op == 119u32 { 3u32 } else { 1u32 }
+        let _ = wave_imm(ir, a[1], max_kind, "wave arithmetic kind")?
+        let sign = wave_imm(ir, a[2], 1u32, "wave signedness")?
+        if t == BOOL || (t == FLOAT && sign != 0u32) {
+            fail .Invalid("invalid wave arithmetic type or signedness")
+        }
+    } else if op == 120u32 {
+        let (t, _) = wave_overload(ir, inst)?
+        if t != UINT {
+            fail .Invalid("wave bit operation needs an integer")
+        }
+        check_signature(ir, name, ty, a, "waveActiveBit.i32", UINT, [UINT, BYTE])?
+        let _ = wave_imm(ir, a[1], 2u32, "wave bit kind")?
+    } else if op == 221u32 {
+        if profile.kind != .Pixel || profile.minor < 6u8 {
+            fail .Invalid("IsHelperLane needs a pixel shader of SM 6.6 or newer")
+        }
+        check_signature(ir, name, ty, a, "isHelperLane.i1", BOOL, [])?
+    } else if op == 222u32 {
+        if profile.minor < 7u8 {
+            fail .Invalid("QuadVote requires SM 6.7")
+        }
+        check_signature(ir, name, ty, a, "quadVote.i1", BOOL, [BOOL, BYTE])?
+        let _ = wave_imm(ir, a[1], 1u32, "quad vote kind")?
+    } else if op == 122u32 || op == 123u32 {
+        let (t, suffix) = wave_overload(ir, inst)?
+        if op == 122u32 {
+            check_signature(ir, name, ty, a, "quadReadLaneAt.$suffix", t, [t, UINT])?
+            if ir.value(a[1])?.data is .Bits(_) || ir.value(a[1])?.data is .Zero {
+                let _ = wave_imm(ir, a[1], 3u32, "quad lane")?
+            }
+        } else {
+            check_signature(ir, name, ty, a, "quadOp.$suffix", t, [t, BYTE])?
+            let _ = wave_imm(ir, a[1], 2u32, "quad direction")?
+        }
+    } else if op >= 165u32 && op <= 167u32 {
+        if profile.minor < 5u8 {
+            fail .Invalid("partitioned wave operations require SM 6.5")
+        }
+        if op == 167u32 {
+            check_signature(ir, name, ty, a, "waveMultiPrefixBitCount", UINT, [BOOL, UINT, UINT, UINT, UINT])?
+        } else {
+            let (t, suffix) = wave_overload(ir, inst)?
+            if t == BOOL {
+                fail .Invalid("partitioned wave operation on i1")
+            }
+            if op == 165u32 {
+                check_signature(ir, name, ty, a, "waveMatch.$suffix", .Mask, [t])?
+                if t == FLOAT {
+                    fail .Unsupported("floating WaveMatch for signed zero and NaN")
+                }
+            } else {
+                check_signature(
+                    ir,
+                    name,
+                    ty,
+                    a,
+                    "waveMultiPrefixOp.$suffix",
+                    t,
+                    [t, UINT, UINT, UINT, UINT, BYTE, BYTE],
+                )?
+                let kind = wave_imm(ir, a[5], 4u32, "multi-prefix kind")?
+                let sign = wave_imm(ir, a[6], 1u32, "multi-prefix signedness")?
+                if t == FLOAT && (sign != 0u32 || (kind != 0u32 && kind != 4u32)) {
+                    fail .Invalid("invalid floating multi-prefix operation")
+                }
+            }
+        }
+    } else {
+        fail .Unsupported("wave or quad intrinsic")
+    }
+    for v in a {
+        ir.defined(v)?
+    }
+}
+
+// --- RayQuery ---
+
+priv fn ray_query_check_flags(flags: u32) fails { DxilParseError } {
+    if (flags & (~0x3FFu32)) != 0u32 {
+        fail .Unsupported("RayQuery flags outside DXR 1.1: ${fmt_hex(flags.to_u64())}")
+    }
+    if std.u32.popcount(flags & 0xC3u32) > 1u32
+        || std.u32.popcount(flags & 0x130u32) > 1u32
+        || std.u32.popcount(flags & 0x300u32) > 1u32
+    {
+        fail .Invalid("mutually exclusive RayQuery flags ${fmt_hex(flags.to_u64())}")
+    }
+}
+
+priv fn ray_query_check_ray(ir: Shader, ray: [u64]) fails { DxilParseError } {
+    let bmin: Option<f32> = .None
+    let bmax: Option<f32> = .None
+    for n in 0u64..ray.len() {
+        let id = ray[n]
+        if ir.value(id)?.data is .Result {
+            continue
+        }
+        let x = std.f32.from_bits(ir.uint(id)?)
+        if std.f32.is_nan(x) {
+            fail .Invalid("NaN in TraceRayInline ray")
+        }
+        if n == 3u64 || n == 7u64 {
+            if x < 0.0f32 {
+                fail .Invalid("negative TraceRayInline extent")
+            }
+            if n == 3u64 { bmin = .Some(x) } else { bmax = .Some(x) }
+        } else if !std.f32.is_finite(x) {
+            fail .Unsupported("non-finite TraceRayInline origin or direction")
+        }
+    }
+    if bmin is .Some(lo) && bmax is .Some(hi) && lo > hi {
+        fail .Invalid("TraceRayInline TMin exceeds TMax")
+    }
+}
+
+priv fn ray_query_index(ir: Shader, id: u64, count: u32, what: str) fails { DxilParseError } {
+    if ir.value(id)?.data is .Result {
+        fail .Unsupported("dynamic RayQuery $what")
+    }
+    let n = ir.uint(id)?
+    if n >= count {
+        fail .Invalid("RayQuery $what $n outside 0..$count")
+    }
+}
+
+priv fn ray_query_verify(
+    ir: Shader,
+    mut plan: VerifyPlan,
+    inst: Inst,
+    opcode: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    let a = inst.args
+    let vec_width: u32 = 0u32
+    let is_matrix = false
+    if opcode == 178u32 {
+        check_signature(ir, name, ty, a, "allocateRayQuery", UINT, [UINT])?
+    } else if opcode == 179u32 {
+        check_signature(
+            ir,
+            name,
+            ty,
+            a,
+            "rayQuery_TraceRayInline",
+            .Void,
+            [UINT, .Handle, UINT, UINT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT],
+        )?
+    } else if opcode == 180u32 {
+        check_signature(ir, name, ty, a, "rayQuery_Proceed.i1", BOOL, [UINT])?
+    } else if opcode == 181u32 {
+        check_signature(ir, name, ty, a, "rayQuery_Abort", .Void, [UINT])?
+    } else if opcode == 182u32 {
+        check_signature(ir, name, ty, a, "rayQuery_CommitNonOpaqueTriangleHit", .Void, [UINT])?
+    } else if opcode == 183u32 {
+        check_signature(ir, name, ty, a, "rayQuery_CommitProceduralPrimitiveHit", .Void, [UINT, FLOAT])?
+    } else if opcode == 184u32 || opcode == 185u32 || opcode == 195u32
+        || (opcode >= 201u32 && opcode <= 204u32)
+        || (opcode >= 207u32 && opcode <= 210u32)
+        || opcode == 214u32 || opcode == 215u32
+    {
+        check_signature(ir, name, ty, a, "rayQuery_StateScalar.i32", UINT, [UINT])?
+    } else if opcode == 190u32 || opcode == 191u32 || opcode == 192u32 {
+        check_signature(ir, name, ty, a, "rayQuery_StateScalar.i1", BOOL, [UINT])?
+    } else if opcode == 198u32 || opcode == 199u32 || opcode == 200u32 {
+        check_signature(ir, name, ty, a, "rayQuery_StateScalar.f32", FLOAT, [UINT])?
+    } else if opcode == 193u32 || opcode == 194u32 {
+        check_signature(ir, name, ty, a, "rayQuery_StateVector.f32", FLOAT, [UINT, BYTE])?
+        vec_width = 2u32
+    } else if opcode == 196u32 || opcode == 197u32 || opcode == 205u32 || opcode == 206u32
+        || opcode == 211u32 || opcode == 212u32
+    {
+        check_signature(ir, name, ty, a, "rayQuery_StateVector.f32", FLOAT, [UINT, BYTE])?
+        vec_width = 3u32
+    } else if opcode >= 186u32 && opcode <= 189u32 {
+        check_signature(ir, name, ty, a, "rayQuery_StateMatrix.f32", FLOAT, [UINT, UINT, BYTE])?
+        is_matrix = true
+    } else {
+        fail .Unsupported("unknown RayQuery opcode")
+    }
+    for id in a {
+        ir.defined(id)?
+    }
+    if opcode == 178u32 {
+        let .Ok(flags) = try ir.uint(a[0]) else {
+            fail .Invalid("RayQuery template flags must be constant")
+        }
+        ray_query_check_flags(flags)?
+    } else if opcode == 179u32 {
+        ray_query_check_ray(ir, a[4..12])?
+        let n = require_handle(plan, a[1], "unresolved or unannotated TraceRayInline scene")?
+        let r = plan.access[n]
+        if r.class != .Srv || r.kind != .AccelerationStructure {
+            fail .Invalid("TraceRayInline requires an acceleration structure SRV")
+        }
+        plan.access[n].read = true
+    } else if vec_width > 0u32 {
+        ray_query_index(ir, a[1], vec_width, "component")?
+    } else if is_matrix {
+        if !(ir.value(a[1])?.data is .Result) {
+            ray_query_index(ir, a[1], 3u32, "matrix row")?
+        }
+        ray_query_index(ir, a[2], 4u32, "matrix column")?
+    }
+}
+
+priv fn ray_query_op_of(inst: Inst) -> Option<u32> {
+    if inst.op is .Dx { opcode, callee: _ } && ray_query_is_opcode(opcode) {
+        .Some(opcode)
+    } else {
+        .None
+    }
+}
+
+priv fn ray_query_verify_init(ir: Shader, id: u64, start: u64) fails { DxilParseError } {
+    let allocated: u8 = 1u8
+    let traced: u8 = 2u8
+    let advanced: u8 = 4u8
+    let seen: Vec<u8> = Vec.with_capacity(ir.blocks.len())
+    for _ in 0u64..ir.blocks.len() {
+        seen.push(0u8)
+    }
+    let work: Vec<(u64, u8)> = [(start, allocated)]
+    while !work.is_empty() {
+        let .Ok((b, state)) = try work.pop() else { break }
+        if (seen[b] & state) != 0u8 {
+            continue
+        }
+        seen[b] |= state
+        for inst in ir.blocks[b].code {
+            if inst.result == .Some(id) {
+                state = allocated
+                continue
+            }
+            let .Some(op) = ray_query_op_of(inst) else {
+                continue
+            }
+            if inst.args[0] != id {
+                continue
+            }
+            if op == 179u32 {
+                state = traced
+            } else if state == allocated {
+                fail err_unsupported("RayQuery %$id opcode $op can execute before TraceRayInline")
+                    .at(inst.loc.to_string())
+            } else if op == 180u32 {
+                state = advanced
+            } else if op == 181u32 || op == 184u32 || (op >= 195u32 && op <= 198u32) || op == 200u32 {
+                // Valid immediately after TraceRayInline.
+            } else if state != advanced {
+                fail err_unsupported("RayQuery %$id opcode $op can execute before Proceed")
+                    .at(inst.loc.to_string())
+            }
+        }
+        for to in ir.blocks[b].exit.targets() {
+            work.push((to, state))
+        }
+    }
+}
+
+priv fn ray_query_verify_queries(ir: Shader, reachable: [bool]) fails { DxilParseError } {
+    if !ray_query_uses(ir) {
+        return
+    }
+    let allocations: Map<u64, (u64, u32)> = Map.new()
+    for b in 0u64..ir.blocks.len() {
+        for inst in ir.blocks[b].code {
+            if ray_query_op_of(inst) == .Some(178u32) {
+                let .Some(id) = inst.result else {
+                    fail .Invalid("RayQuery allocation without a result")
+                }
+                allocations.insert(id, (b, ir.uint(inst.args[0])?))
+            }
+        }
+    }
+    for b in 0u64..ir.blocks.len() {
+        for inst in ir.blocks[b].code {
+            let op = ray_query_op_of(inst)
+            for n in 0u64..inst.args.len() {
+                let arg = inst.args[n]
+                let is_query_arg = n == 0u64 && (if op is .Some(o) { o != 178u32 } else { false })
+                if is_query_arg {
+                    let .Some((_, fixed)) = allocations.get_cloned(arg) else {
+                        fail err_invalid("RayQuery operand %$arg must come directly from allocateRayQuery")
+                            .at(inst.loc.to_string())
+                    }
+                    if op == .Some(179u32) && !(ir.value(inst.args[2])?.data is .Result) {
+                        try {
+                            ray_query_check_flags(fixed | ir.uint(inst.args[2])?)?
+                        } catch {
+                            e => fail e.at(inst.loc.to_string())
+                        }
+                    }
+                } else if allocations.contains(arg) {
+                    fail err_unsupported("RayQuery %$arg escapes through ${fmt_op(inst.op)}")
+                        .at(inst.loc.to_string())
+                }
+            }
+        }
+        if ir.blocks[b].exit.operand() is .Some(id) && allocations.contains(id) {
+            fail .Invalid("RayQuery %$id used as a branch operand")
+        }
+    }
+    for id in allocations.keys_view() {
+        if allocations.get_cloned(id) is .Some((blk, _)) && reachable[blk] {
+            ray_query_verify_init(ir, id, blk)?
+        }
+    }
+}
+
+// --- graphics & geometry ---
+
+priv fn graphics_handles(op: u32) -> bool {
+    op == 4u32
+        || op == 5u32
+        || op == 60u32
+        || op == 61u32
+        || op == 64u32
+        || (op >= 82u32 && op <= 86u32)
+        || op == 90u32
+        || op == 91u32
+        || op == 256u32
+        || op == 257u32
+}
+
+priv fn graphics_find_field(
+    g: GraphicsInterface,
+    ir: Shader,
+    args: [u64],
+    load: bool,
+) -> (u64, u32) fails { DxilParseError } {
+    if args.len() != 4 {
+        fail .Invalid("expected signature id, row, column and value or vertex axis")
+    }
+    let id = ir.uint(args[0])?
+    if ir.value(args[1])?.data is .Result {
+        fail .Unsupported("dynamic row of signature element $id")
+    }
+    let row = ir.uint(args[1])?
+    let column = ir.uint(args[2])?
+    let fields: [SignatureField] = if load { g.inputs } else { g.outputs }
+    let found: Option<u64> = .None
+    for k in 0u64..fields.len() {
+        if fields[k].id == id && fields[k].row == row {
+            found = .Some(k)
+            break
+        }
+    }
+    let .Some(n) = found else {
+        fail .Invalid("unknown signature element $id row $row")
+    }
+    let f = fields[n]
+    if column >= f.width {
+        fail .Invalid("column $column outside ${f.name}${f.index}")
+    }
+    if load && f.semantic == .SampleIndex {
+        fail .Invalid("SV_SampleIndex requires dx.op.sampleIndex")
+    }
+    (n, column)
+}
+
+priv fn graphics_verify(
+    ir: Shader,
+    mut plan: VerifyPlan,
+    inst: Inst,
+    op: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    let .Some(g) = ir.graphics else {
+        fail .Invalid("missing graphics interface")
+    }
+    let a = inst.args
+    let is_vs_only = op == 256u32 || op == 257u32
+    if op != 4u32 && op != 5u32 && g.vertex != is_vs_only {
+        fail .Unsupported("intrinsic unavailable at this graphics stage")
+    }
+    if op == 4u32 || op == 5u32 {
+        let is_load = op == 4u32
+        let (idx, _) = graphics_find_field(g, ir, a, is_load)?
+        let f = if is_load { g.inputs[idx] } else { g.outputs[idx] }
+        let (fty, suffix) = if f.component == .Float { (FLOAT, "f32") } else { (UINT, "i32") }
+        if is_load {
+            check_signature(ir, name, ty, a, "loadInput.$suffix", fty, [UINT, UINT, BYTE, UINT])?
+            if ir.geometry is .Some(gs) {
+                if f.semantic == .PrimitiveId {
+                    fail .Invalid("SV_PrimitiveID requires dx.op.primitiveID")
+                }
+                ir.defined(a[3])?
+                if !(ir.value(a[3])?.data is .Result) && ir.uint(a[3])? >= geometry_vertices(gs) {
+                    fail .Invalid("geometry vertex axis outside input primitive")
+                }
+            } else if !ir.undef(a[3]) {
+                fail .Invalid("unexpected vertex axis")
+            }
+        } else {
+            check_signature(ir, name, ty, a, "storeOutput.$suffix", .Void, [UINT, UINT, BYTE, fty])?
+            ir.defined(a[3])?
+        }
+    } else if op == 60u32 || op == 61u32 || op == 64u32 {
+        texture_verify(ir, mut plan, inst, op, name, ty)?
+    } else if op == 82u32 {
+        check_signature(ir, name, ty, a, "discard", .Void, [BOOL])?
+        ir.defined(a[0])?
+    } else if op >= 83u32 && op <= 86u32 {
+        check_signature(ir, name, ty, a, "unary.f32", FLOAT, [FLOAT])?
+        ir.defined(a[0])?
+    } else if op == 90u32 {
+        check_signature(ir, name, ty, a, "sampleIndex.i32", UINT, [])?
+        let has_si = for f in g.inputs {
+            if f.semantic == .SampleIndex {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_si {
+            fail .Invalid("sampleIndex without SV_SampleIndex")
+        }
+    } else if op == 91u32 {
+        check_signature(ir, name, ty, a, "coverage.i32", UINT, [])?
+    } else if op == 256u32 {
+        check_signature(ir, name, ty, a, "startVertexLocation.i32", UINT, [])?
+    } else if op == 257u32 {
+        check_signature(ir, name, ty, a, "startInstanceLocation.i32", UINT, [])?
+    } else {
+        fail .Unsupported("graphics intrinsic")
+    }
+}
+
+priv fn graphics_check_complete(
+    g: GraphicsInterface,
+    b: u64,
+    set: [u8],
+    what: str,
+) fails { DxilParseError } {
+    for k in 0u64..g.outputs.len() {
+        let f = g.outputs[k]
+        let required = ((1u32 << f.width) - 1u32).to_u8()
+        let mask = set[k]
+        if (mask & required) != required {
+            fail .Unsupported(
+                "block $b may $what incomplete ${f.name}${f.index} (mask ${fmt_hex(mask.to_u64())}, need ${fmt_hex(required.to_u64())})",
+            )
+        }
+    }
+}
+
+priv fn graphics_check_stage(g: GraphicsInterface, ir: Shader) fails { DxilParseError } {
+    for k in ir.globals.keys_view() {
+        if ir.globals.get_view(k) is .Some(gl) && gl.initial.is_none() {
+            fail .Unsupported("threadgroup storage or barrier in graphics")
+        }
+    }
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode: 80, callee: _ } {
+                fail .Unsupported("threadgroup storage or barrier in graphics")
+            }
+        }
+    }
+    if g.outputs.is_empty() {
+        return
+    }
+    if ir.blocks.is_empty() {
+        fail .Invalid("missing entry block")
+    }
+    let incoming: Vec<Option<Vec<u8>>> = Vec.with_capacity(ir.blocks.len())
+    for _ in 0u64..ir.blocks.len() {
+        incoming.push(.None)
+    }
+    let init_set: Vec<u8> = Vec.with_capacity(g.outputs.len())
+    for _ in 0u64..g.outputs.len() {
+        init_set.push(0u8)
+    }
+    incoming[0] = .Some(move init_set)
+    let todo: Vec<u64> = [0u64]
+    let head: u64 = 0u64
+    while head < todo.len() {
+        let b = todo[head]
+        head += 1u64
+        let .Some(cur_set) = incoming[b].clone() else {
+            continue
+        }
+        let killed = for inst in ir.blocks[b].code {
+            if inst.op is .Dx { opcode: 82, callee: _ } {
+                if inst.args.len() != 1 {
+                    fail .Invalid("invalid discard operands")
+                }
+                if (try ir.bits(inst.args[0])) == .Ok(1u64) {
+                    break true
+                }
+            }
+            if inst.op is .Dx { opcode: 5, callee: _ } {
+                let (n, col) = graphics_find_field(g, ir, inst.args, false)?
+                cur_set[n] |= (1u32 << col).to_u8()
+            }
+            if ir.geometry.is_some()
+                && (inst.op is .Dx { opcode: 97, callee: _ } || inst.op is .Dx { opcode: 99, callee: _ })
+            {
+                graphics_check_complete(g, b, cur_set, "emit")?
+            }
+        } else {
+            false
+        }
+        if killed {
+            continue
+        }
+        if ir.geometry.is_none() && ir.blocks[b].exit is .Return {
+            graphics_check_complete(g, b, cur_set, "return")?
+        }
+        for next in ir.blocks[b].exit.targets() {
+            if next >= incoming.len() {
+                fail .Invalid("missing successor")
+            }
+            if incoming[next] is .Some(prev) {
+                let changed = false
+                let merged = prev.clone()
+                for k in 0u64..merged.len() {
+                    let after = merged[k] & cur_set[k]
+                    if after != merged[k] {
+                        merged[k] = after
+                        changed = true
+                    }
+                }
+                if changed {
+                    incoming[next] = .Some(move merged)
+                    todo.push(next)
+                }
+            } else {
+                incoming[next] = .Some(cur_set.clone())
+                todo.push(next)
+            }
+        }
+    }
+}
+
+priv fn geometry_verify(
+    ir: Shader,
+    inst: Inst,
+    op: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    let a = inst.args
+    if op >= 97u32 && op <= 99u32 {
+        let family = if op == 97u32 {
+            "emitStream"
+        } else if op == 98u32 {
+            "cutStream"
+        } else {
+            "emitThenCutStream"
+        }
+        check_signature(ir, name, ty, a, family, .Void, [BYTE])?
+        let stream = ir.uint(a[0])?
+        if stream != 0u32 {
+            fail .Unsupported("geometry output stream $stream")
+        }
+    } else if op == 100u32 {
+        check_signature(ir, name, ty, a, "gsInstanceID.i32", UINT, [])?
+    } else if op == 108u32 {
+        check_signature(ir, name, ty, a, "primitiveID.i32", UINT, [])?
+        let has_pid = false
+        if ir.graphics is .Some(g) {
+            for f in g.inputs {
+                if f.semantic == .PrimitiveId {
+                    has_pid = true
+                    break
+                }
+            }
+        }
+        if !has_pid {
+            fail .Invalid("primitiveID without SV_PrimitiveID input")
+        }
+    } else {
+        fail .Unsupported("geometry opcode $op")
+    }
+}

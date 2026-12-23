@@ -1,0 +1,834 @@
+namespace dxil_parse
+
+// DXIL named metadata (port of `native_dxil/metadata.rs`), plus explicit
+// helpers for `!dx.shaderModel`, `!dx.version`, `!dx.valver`,
+// `!dx.viewIdState`, and `!dx.entryPoints`, and DXBC container cross-checks.
+//
+// References inside `METADATA_NODE` records are 1-based (`0` = null).
+// `METADATA_NAMED_NODE` operands and `METADATA_VALUE`'s LLVM value number are
+// 0-based.
+
+priv const MD_STRING: u64 = 1
+priv const MD_VALUE: u64 = 2
+priv const MD_NODE: u64 = 3
+priv const MD_NAME: u64 = 4
+priv const MD_DISTINCT_NODE: u64 = 5
+priv const MD_KIND: u64 = 6
+priv const MD_NAMED_NODE: u64 = 10
+
+priv const ARRAYS_SHADER_FLAGS: u64 = 3u64 << 30
+priv const ARRAYS_FEATURES: u64 = 3u64 << 25
+priv const RASTER_ORDER_SHADER_FLAG: u64 = 1u64 << 18
+priv const RASTER_ORDER_FEATURE: u64 = 1u64 << 12
+priv const RASTER_ORDER_ANNOTATION: u32 = 1u32 << 13
+
+/// Parsed LLVM metadata tables owned independently of the `StreamBlock`.
+pub struct Metadata {
+    priv nodes: Vec<StreamRecord>
+    priv names: Map<str, Vec<u64>>
+}
+
+/// Parse all `METADATA_BLOCK` children of `module`, mirroring `Metadata::parse`.
+pub fn Metadata.parse(module: StreamBlock) -> Metadata fails { DxilParseError } {
+    let nodes: Vec<StreamRecord> = []
+    let names: Map<str, Vec<u64>> = Map.new()
+    for child in module.children {
+        if child.id != llvm_bitcode.METADATA_BLOCK {
+            continue
+        }
+        let recs = child.block.records
+        let i: u64 = 0
+        while i < recs.len() {
+            let code = recs[i].code
+            if code == MD_STRING || code == MD_VALUE || code == MD_NODE || code == MD_DISTINCT_NODE {
+                nodes.push(recs[i].clone())
+                i += 1
+            } else if code == MD_NAME {
+                let name = decode_bitcode_string(recs[i].data)?
+                if i + 1 >= recs.len() || recs[i + 1].code != MD_NAMED_NODE {
+                    fail .Invalid("missing named metadata")
+                }
+                if names.contains_str(name) {
+                    fail .Invalid("duplicate named metadata")
+                }
+                names.insert(move name, recs[i + 1].data.clone())
+                i += 2
+            } else if code == MD_KIND {
+                // Kind definitions do not allocate metadata IDs.
+                i += 1
+            } else {
+                fail .Unsupported("metadata record $code")
+            }
+        }
+    }
+    Metadata { nodes, names }
+}
+
+priv fn metadata_get_index(m: Metadata, id: u64) -> u64 fails { DxilParseError } {
+    if id == 0u64 {
+        fail .Invalid("bad metadata reference $id")
+    }
+    let idx = id - 1u64
+    if idx >= m.nodes.len() {
+        fail .Invalid("bad metadata reference $id")
+    }
+    idx
+}
+
+/// Return `true` iff a named metadata entry `!name` exists.
+pub fn Metadata.contains(m: Metadata, name: str) -> bool {
+    m.names.contains_str(name)
+}
+
+/// Return the number of allocated unnamed metadata records (1-based IDs `1..=len`).
+pub fn Metadata.node_count(m: Metadata) -> u64 {
+    m.nodes.len()
+}
+
+/// Return all named metadata keys in sorted order.
+pub fn Metadata.named_keys(m: Metadata) -> Vec<str> {
+    let ks = m.names.keys_view()
+    let out: Vec<str> = Vec.with_capacity(ks.len())
+    for k in ks {
+        out.push(k.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Return all 1-based node IDs attached to `!name`.
+pub fn Metadata.named_nodes(m: Metadata, name: str) -> Vec<u64> fails { DxilParseError } {
+    let .Some(raw) = m.names.get_view_str(name) else {
+        fail .Invalid("missing !$name")
+    }
+    let out: Vec<u64> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let one_based = try {
+            port_bytes.checked_add_u64(raw[i], 1u64)?
+        } catch {
+            _ => fail .Invalid("metadata id overflow")
+        }
+        out.push(one_based)
+    }
+    out
+}
+
+/// Return the unique 1-based node ID attached to `!name`.
+pub fn Metadata.named(m: Metadata, name: str) -> u64 fails { DxilParseError } {
+    let .Some(raw) = m.names.get_view_str(name) else {
+        fail .Invalid("missing !$name")
+    }
+    if raw.len() != 1 {
+        fail .Unsupported("multiple or empty !$name")
+    }
+    try {
+        port_bytes.checked_add_u64(raw[0], 1u64)?
+    } catch {
+        _ => fail .Invalid("metadata id overflow")
+    }
+}
+
+/// Borrow the 1-based child operand slice of a `METADATA_NODE` / `DISTINCT_NODE`.
+pub fn Metadata.node(m: Metadata, id: u64) -> [u64] from { m } fails { DxilParseError } {
+    let idx = metadata_get_index(m, id)?
+    let code = m.nodes[idx].code
+    if code != MD_NODE && code != MD_DISTINCT_NODE {
+        fail .Invalid("expected metadata node $id")
+    }
+    m.nodes[idx].data
+}
+
+/// Decode a `METADATA_STRING` record as strict UTF-8.
+pub fn Metadata.string(m: Metadata, id: u64) -> str fails { DxilParseError } {
+    let idx = metadata_get_index(m, id)?
+    if m.nodes[idx].code != MD_STRING {
+        fail .Invalid("expected metadata string")
+    }
+    decode_bitcode_string(m.nodes[idx].data)?
+}
+
+/// Extract the 0-based LLVM value number from a `METADATA_VALUE` record.
+pub fn Metadata.value(m: Metadata, id: u64) -> u64 fails { DxilParseError } {
+    let idx = metadata_get_index(m, id)?
+    if m.nodes[idx].code != MD_VALUE || m.nodes[idx].data.len() != 2 {
+        fail .Invalid("expected metadata value")
+    }
+    m.nodes[idx].data[1]
+}
+
+/// Read an integer (`i32`, `i1`, or `i8`) metadata value as a `u32`.
+pub fn Metadata.uint(m: Metadata, ir: Shader, id: u64) -> u32 fails { DxilParseError } {
+    let v = m.value(id)?
+    let t = ir.ty(v)?
+    if t != UINT && t != BOOL && t != BYTE {
+        fail .Invalid("expected integer metadata")
+    }
+    ir.uint(v)?
+}
+
+/// Decode a DXIL key/value property tuple (`id == 0` yields an empty map).
+pub fn Metadata.properties(m: Metadata, ir: Shader, id: u64) -> Map<u32, u64> fails { DxilParseError } {
+    let props: Map<u32, u64> = Map.new()
+    if id != 0u64 {
+        let fields = m.node(id)?
+        if (fields.len() & 1u64) != 0u64 {
+            fail .Invalid("unpaired DXIL property")
+        }
+        let i: u64 = 0
+        while i < fields.len() {
+            let key = m.uint(ir, fields[i])?
+            if props.contains(key) {
+                fail .Invalid("duplicate DXIL property")
+            }
+            props.insert(key, fields[i + 1])
+            i += 2
+        }
+    }
+    props
+}
+
+/// Parse `!dx.shaderModel` (`!{!"cs", i32 6, i32 6}`).
+pub fn Metadata.shader_model(m: Metadata, ir: Shader) -> ShaderModel fails { DxilParseError } {
+    let fields = m.node(m.named("dx.shaderModel")?)?
+    if fields.len() != 3 {
+        fail .Invalid("bad !dx.shaderModel")
+    }
+    ShaderModel {
+        kind: m.string(fields[0])?
+        major: m.uint(ir, fields[1])?
+        minor: m.uint(ir, fields[2])?
+    }
+}
+
+/// Parse `!dx.version` (`!{i32 1, i32 6}`).
+pub fn Metadata.version(m: Metadata, ir: Shader) -> DxilVersion fails { DxilParseError } {
+    let fields = m.node(m.named("dx.version")?)?
+    if fields.len() != 2 {
+        fail .Invalid("bad !dx.version")
+    }
+    DxilVersion {
+        major: m.uint(ir, fields[0])?
+        minor: m.uint(ir, fields[1])?
+    }
+}
+
+/// Parse optional `!dx.valver` (`!{i32 major, i32 minor}`). Returns `.None` when absent.
+pub fn Metadata.valver(m: Metadata, ir: Shader) -> Option<DxilVersion> fails { DxilParseError } {
+    if !m.contains("dx.valver") {
+        return .None
+    }
+    let fields = m.node(m.named("dx.valver")?)?
+    if fields.len() != 2 {
+        fail .Invalid("bad !dx.valver")
+    }
+    .Some(DxilVersion {
+        major: m.uint(ir, fields[0])?
+        minor: m.uint(ir, fields[1])?
+    })
+}
+
+/// Parse optional `!dx.viewIdState` (`!{!{[K x i32] [i32 ...]}}`).
+/// Returns `.None` when absent.
+pub fn Metadata.view_id_state(m: Metadata, ir: Shader) -> Option<Vec<u32>> fails { DxilParseError } {
+    if !m.contains("dx.viewIdState") {
+        return .None
+    }
+    let ids = m.named_nodes("dx.viewIdState")?
+    if ids.len() != 1 {
+        fail .Unsupported("multiple or empty !dx.viewIdState")
+    }
+    let node_fields = m.node(ids[0])?
+    let out: Vec<u32> = []
+    for fid in node_fields {
+        if fid == 0u64 {
+            fail .Invalid("null operand in !dx.viewIdState")
+        }
+        let vid = m.value(fid)?
+        match ir.value(vid)?.data {
+            .Packed(items) => {
+                for w in items {
+                    out.push(to_u32_checked(w, "oversized !dx.viewIdState word")?)
+                }
+            }
+            .Aggregate(elems) => {
+                for eid in elems {
+                    out.push(ir.uint(eid)?)
+                }
+            }
+            .Zero => {
+                // Zero-initialized `[K x i32]` constant without raw length here;
+                // callers needing the exact count may also inspect `Import.types`.
+            }
+            .Bits(_) => out.push(ir.uint(vid)?)
+            _ => fail .Invalid("bad !dx.viewIdState constant")
+        }
+    }
+    .Some(out)
+}
+
+/// Parse all 5-tuple entries in `!dx.entryPoints` (works for libraries and stages).
+pub fn Metadata.entry_points(m: Metadata) -> Vec<EntryPointRecord> fails { DxilParseError } {
+    let ids = m.named_nodes("dx.entryPoints")?
+    let out: Vec<EntryPointRecord> = Vec.with_capacity(ids.len())
+    for nid in ids {
+        let fields = m.node(nid)?
+        if fields.len() != 5 {
+            fail .Invalid("bad !dx.entryPoints")
+        }
+        let fn_id: Option<u64> = if fields[0] == 0u64 {
+            .None
+        } else {
+            .Some(m.value(fields[0])?)
+        }
+        out.push(EntryPointRecord {
+            function_id: fn_id
+            name: m.string(fields[1])?
+            signatures_node: fields[2]
+            resources_node: fields[3]
+            props_node: fields[4]
+        })
+    }
+    out
+}
+
+/// Compute the inclusive upper register bound for `(first, count)`, mirroring `arrays::layout::upper`.
+pub fn range_upper(first: u32, count: u32) -> Option<u32> fails { DxilParseError } {
+    if count == 0u32 {
+        fail .Invalid("empty descriptor range")
+    }
+    if count == dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED {
+        return .None
+    }
+    let end = try {
+        port_bytes.checked_add_u32(first, count - 1u32)?
+    } catch {
+        _ => fail .Invalid("descriptor register overflow")
+    }
+    .Some(end)
+}
+
+priv fn typed_buffer_channel_valid(component: u32) -> bool {
+    component == 4u32 || component == 5u32 || component == 9u32 || component == 13u32 || component == 14u32
+}
+
+priv fn view_kind(
+    class: dxbc_core.DescriptorRangeType,
+    shape: u32,
+    detail: u32,
+) -> ResourceKind fails { DxilParseError } {
+    match shape {
+        10 => {
+            if !typed_buffer_channel_valid(detail) {
+                fail .Unsupported("typed buffer component $detail")
+            }
+            .TypedBuffer { component: detail }
+        }
+        11 if detail == 0u32 => .Raw
+        12 if detail >= 4u32 && detail <= 2048u32 && (detail % 4u32) == 0u32 => {
+            .Structured { stride: detail }
+        }
+        12 => fail .Unsupported("structure stride $detail")
+        1 | 2 | 4 | 5 | 6 | 7 | 9 => {
+            if !typed_buffer_channel_valid(detail) {
+                fail .Unsupported("texture component $detail")
+            }
+            match shape {
+                1 => .Texture1d { component: detail }
+                2 => .Texture2d { component: detail }
+                4 => .Texture3d { component: detail }
+                6 => .Texture1dArray { component: detail }
+                7 => .Texture2dArray { component: detail }
+                5 if class == .Srv => .TextureCube { component: detail }
+                9 if class == .Srv => .TextureCubeArray { component: detail }
+                _ => fail .Invalid("cube UAV")
+            }
+        }
+        _ => fail .Unsupported("resource kind $shape")
+    }
+}
+
+priv fn uav_check(
+    class: dxbc_core.DescriptorRangeType,
+    kind: ResourceKind,
+    coherent: bool,
+    counter: bool,
+) fails { DxilParseError } {
+    if (coherent || counter) && class != .Uav {
+        fail .Invalid("UAV properties on a non-UAV")
+    }
+    if counter {
+        let .Structured { stride } = kind else {
+            fail .Invalid("a UAV counter requires a structured buffer")
+        }
+        if stride == 256u32 {
+            fail .Unsupported(
+                "256-byte counter UAV may encode NVAPI shader extensions (unknown extension slot)",
+            )
+        }
+        if stride < 4u32 || stride > 2048u32 || (stride % 4u32) != 0u32 {
+            fail .Invalid("invalid counter structure stride")
+        }
+    }
+    if coherent {
+        let coherent_ok = !counter && match kind {
+            .Raw | .Structured { .. } | .Texture2d { .. } | .Texture2dArray { .. } => true
+            _ => false
+        }
+        if !coherent_ok {
+            fail .Unsupported("device coherence for this UAV kind")
+        }
+    }
+}
+
+priv fn metadata_i1_flag(m: Metadata, ir: Shader, id: u64) -> bool fails { DxilParseError } {
+    let v = m.value(id)?
+    let t = ir.ty(v)?
+    let bit = m.uint(ir, id)?
+    if t != BOOL || bit > 1u32 {
+        fail .Invalid("UAV metadata flag must be a constant i1")
+    }
+    bit != 0u32
+}
+
+priv fn fmt_u32_keys(m: Map<u32, u64>) -> str {
+    let ks = m.keys_view()
+    let sorted: Vec<u32> = Vec.with_capacity(ks.len())
+    for k in ks {
+        sorted.push(k)
+    }
+    sorted.sort()
+    let out: str = "["
+    for i in 0u64..sorted.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${sorted[i]}")
+    }
+    out.push("]")
+    out
+}
+
+/// Parse one entry of a `!dx.resources` class list, mirroring `Metadata::resource`.
+pub fn Metadata.resource(
+    m: Metadata,
+    ir: Shader,
+    class: dxbc_core.DescriptorRangeType,
+    node: u64,
+) -> Resource fails { DxilParseError } {
+    let fields = m.node(node)?
+    if fields.len() < 7 {
+        fail .Invalid("short dx.resources record")
+    }
+    let id_md = fields[0]
+    let name_md = fields[2]
+    let space_md = fields[3]
+    let reg_md = fields[4]
+    let count_md = fields[5]
+    let shape_md = fields[6]
+    let rest_len = fields.len() - 7
+    let check_i32 = [id_md, space_md, reg_md, count_md]
+    for f in check_i32 {
+        if ir.ty(m.value(f)?)? != UINT {
+            fail .Invalid("resource id, space, register and count must be i32")
+        }
+    }
+    let register = m.uint(ir, reg_md)?
+    let upper = range_upper(register, m.uint(ir, count_md)?)?
+    let shape = m.uint(ir, shape_md)?
+    let globally_coherent = false
+    let counter = false
+    let raster_ordered = false
+    let extra: u64 = match class {
+        .Cbv | .Sampler => {
+            if rest_len != 1 {
+                fail .Invalid("bad resource fields")
+            }
+            fields[7]
+        }
+        .Srv => {
+            if rest_len != 2 {
+                fail .Invalid("bad resource fields")
+            }
+            if m.uint(ir, fields[7])? != 0u32 {
+                fail .Unsupported("multisample SRV")
+            }
+            fields[8]
+        }
+        .Uav => {
+            if rest_len != 4 {
+                fail .Invalid("bad resource fields")
+            }
+            globally_coherent = metadata_i1_flag(m, ir, fields[7])?
+            counter = metadata_i1_flag(m, ir, fields[8])?
+            raster_ordered = metadata_i1_flag(m, ir, fields[9])?
+            fields[10]
+        }
+    }
+    let props = m.properties(ir, extra)?
+    let kind: ResourceKind = match class {
+        .Cbv => {
+            if shape < 1u32 || shape > 65536u32 {
+                fail .Unsupported("cbuffer size $shape")
+            }
+            .ConstantBuffer { bytes: shape }
+        }
+        .Sampler => {
+            if shape > 1u32 {
+                fail .Unsupported("sampler kind $shape")
+            }
+            .Sampler
+        }
+        .Srv | .Uav => match shape {
+            11 => .Raw
+            16 => {
+                if class != .Srv {
+                    fail .Invalid("acceleration structure must be an SRV")
+                }
+                if props.remove(0u32) is .Some(comp_md) {
+                    if m.uint(ir, comp_md)? != 4u32 {
+                        fail .Invalid("acceleration structure component must be i32")
+                    }
+                }
+                .AccelerationStructure
+            }
+            1 | 2 | 4 | 5 | 6 | 7 | 9 | 10 | 12 => {
+                let prop_key = if shape == 12u32 { 1u32 } else { 0u32 }
+                let .Some(detail_md) = props.remove(prop_key) else {
+                    fail .Invalid("missing component type or structure stride")
+                }
+                view_kind(class, shape, m.uint(ir, detail_md)?)?
+            }
+            _ => fail .Unsupported("resource kind $shape")
+        }
+    }
+    if props.len() > 0 {
+        fail .Unsupported("resource properties ${fmt_u32_keys(props)}")
+    }
+    uav_check(class, kind, globally_coherent, counter)?
+    Resource {
+        class
+        id: m.uint(ir, id_md)?
+        space: m.uint(ir, space_md)?
+        register
+        upper
+        name: m.string(name_md)?
+        kind
+        comparison_sampler: class == .Sampler && shape == 1u32
+        raster_ordered
+        globally_coherent
+        counter
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SlotEntry {
+    pub class_idx: u32
+    pub space: u32
+    pub register: u32
+    pub upper: u32
+}
+
+/// Parse the 4-class `!dx.resources` tuple referenced by `id`, checking ID
+/// uniqueness and non-overlapping register ranges.
+pub fn Metadata.resources(m: Metadata, ir: Shader, id: u64) -> Vec<Resource> fails { DxilParseError } {
+    if m.contains("dx.resources") && m.named("dx.resources")? != id {
+        fail .Invalid("entry disagrees with !dx.resources")
+    }
+    if id == 0u64 {
+        return []
+    }
+    let classes = m.node(id)?
+    if classes.len() != 4 {
+        fail .Invalid("expected four resource classes")
+    }
+    let ids: Set<(u32, u32)> = Set.new()
+    let seen_slots: Set<(u32, u32, u32)> = Set.new()
+    let slots: Vec<SlotEntry> = []
+    let result: Vec<Resource> = []
+    for n in 0u64..4u64 {
+        let list = classes[n]
+        if list == 0u64 {
+            continue
+        }
+        let n_u32 = n.to_u32()
+        let .Some(class) = dxbc_core.DescriptorRangeType.from_raw(n_u32) else {
+            fail .Invalid("expected four resource classes")
+        }
+        for node in m.node(list)? {
+            let r = m.resource(ir, class, node)?
+            if !ids.insert((n_u32, r.id)) || !seen_slots.insert((n_u32, r.space, r.register)) {
+                fail .Invalid("duplicate resource id or register")
+            }
+            let hi = r.upper ?? std.u32.MAX
+            slots.push(SlotEntry { class_idx: n_u32, space: r.space, register: r.register, upper: hi })
+            result.push(move r)
+        }
+    }
+    slots.sort_by { (a: SlotEntry, b: SlotEntry) -> Ordering =>
+        if a.class_idx != b.class_idx {
+            if a.class_idx < b.class_idx { .Less } else { .Greater }
+        } else if a.space != b.space {
+            if a.space < b.space { .Less } else { .Greater }
+        } else if a.register != b.register {
+            if a.register < b.register { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    for i in 1u64..slots.len() {
+        let prev = slots[i - 1u64]
+        let cur = slots[i]
+        if prev.class_idx == cur.class_idx && prev.space == cur.space && cur.register <= prev.upper {
+            fail .Invalid("overlapping descriptor register ranges")
+        }
+    }
+    result
+}
+
+/// Cross-check `!dx.shaderModel` and `!dx.version` against `profile`.
+pub fn Metadata.profile(m: Metadata, ir: Shader, profile: dxbc_core.ProgramInfo) fails { DxilParseError } {
+    let sm = m.shader_model(ir)?
+    let ver = m.version(ir)?
+    if sm.kind != profile.kind.short_name()
+        || sm.major != profile.major.to_u32()
+        || sm.minor != profile.minor.to_u32()
+        || ver.major != (profile.dxil_version >> 8)
+        || ver.minor != (profile.dxil_version & 255u32)
+    {
+        fail .Invalid("program header disagrees with DXIL metadata")
+    }
+}
+
+priv fn metadata_numthreads(
+    m: Metadata,
+    mut ir: Shader,
+    mut props: Map<u32, u64>,
+) fails { DxilParseError } {
+    let .Some(size) = props.remove(4u32) else {
+        fail .Invalid("missing numthreads")
+    }
+    let dims = m.node(size)?
+    if dims.len() != 3 {
+        fail .Invalid("bad numthreads")
+    }
+    let x = m.uint(ir, dims[0])?
+    let y = m.uint(ir, dims[1])?
+    let z = m.uint(ir, dims[2])?
+    ir.threads = [x, y, z]
+    if x == 0u32 || y == 0u32 || z == 0u32 || z > 64u32
+        || std.u32.saturating_mul(std.u32.saturating_mul(x, y), z) > 1024u32
+    {
+        fail .Invalid("invalid compute group dimensions")
+    }
+}
+
+/// Populate `ir` from `!dx.shaderModel`, `!dx.version`, `!dx.valver`,
+/// `!dx.viewIdState`, and `!dx.entryPoints`, returning the shader flags word.
+pub fn Metadata.entry(
+    m: Metadata,
+    mut ir: Shader,
+    profile: dxbc_core.ProgramInfo,
+    function: u64,
+) -> u64 fails { DxilParseError } {
+    m.profile(ir, profile)?
+    ir.valver = m.valver(ir)?
+    let ep_fields = m.node(m.named("dx.entryPoints")?)?
+    if ep_fields.len() != 5 {
+        fail .Invalid("bad !dx.entryPoints")
+    }
+    let f = ep_fields[0]
+    let name = ep_fields[1]
+    let signatures = ep_fields[2]
+    let resources_id = ep_fields[3]
+    let props_id = ep_fields[4]
+    ir.entry = m.string(name)?
+    let fn_matches = match ir.value(function)?.data {
+        .Function(n) => n == ir.entry
+        _ => false
+    }
+    if m.value(f)? != function || ir.entry.is_empty() || str_contains_nul(ir.entry) || !fn_matches {
+        fail .Invalid("entry does not name the defined function")
+    }
+    ir.resources = m.resources(ir, resources_id)?
+    let props = m.properties(ir, props_id)?
+    ir.wave = wave_entry(m, ir, profile, mut props)?
+    let flags: u64 = 0u64
+    if props.remove(0u32) is .Some(flag_id) {
+        flags = ir.bits(m.value(flag_id)?)?
+        ir.disable_optimizations = (flags & 1u64) != 0u64
+        let known: u64 = 3u64
+            | 16u64
+            | 256u64
+            | (1u64 << 13)
+            | (1u64 << 15)
+            | (1u64 << 23)
+            | (1u64 << 33)
+            | ARRAYS_SHADER_FLAGS
+            | U64_SHADER_FLAG
+            | WAVE_SHADER_FLAG
+            | graphics_shader_flags(profile.kind)
+            | tessellation_shader_flags(profile.kind)
+            | mesh_shader_flags(profile.kind)
+        if profile.kind == .Compute {
+            known |= PRECISION_FLAGS
+        }
+        let resource_heap = profile.minor >= 6u8 && (flags & (1u64 << 30)) != 0u64
+        if profile.minor >= 5u8 && (ray_query_has_scene(ir) || resource_heap) {
+            known |= 1u64 << 25
+        }
+        let extra = flags & (~known)
+        if extra != 0u64 {
+            let detail = if (extra & (1u64 << 34)) != 0u64 {
+                " (AdvancedTextureOps, including raw gather)"
+            } else {
+                ""
+            }
+            fail .Unsupported("shader flags ${fmt_hex(extra)}$detail")
+        }
+    }
+    if profile.kind == .Compute {
+        if signatures != 0u64 {
+            fail .Unsupported("compute entry with signatures")
+        }
+        metadata_numthreads(m, mut ir, mut props)?
+    } else if profile.kind == .Hull || profile.kind == .Domain {
+        fail .Unsupported("tessellation stage interface (${profile.kind.short_name()}) is deferred")
+    } else if profile.kind == .Mesh || profile.kind == .Amplification {
+        fail .Unsupported("mesh/amplification stage interface (${profile.kind.short_name()}) is deferred")
+    } else {
+        if profile.kind == .Geometry {
+            ir.geometry = .Some(geometry_parse_state(m, ir, props.remove(1u32))?)
+        }
+        ir.graphics = .Some(graphics_parse_interface(m, ir, profile.kind, signatures, flags)?)
+    }
+    if props.len() > 0 {
+        fail .Unsupported("entry properties ${fmt_u32_keys(props)}")
+    }
+    ir.shader_flags = flags
+    flags
+}
+
+priv fn str_contains_nul(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn psv_word(p: [u8], i: u64) -> u32 fails { DxilParseError } {
+    try {
+        port_bytes.read_u32_le(p, i)?
+    } catch {
+        _ => fail .Invalid("truncated PSV0")
+    }
+}
+
+/// Cross-check DXBC `SFI0`, `ISGN`/`OSGN`, and `PSV0` against decoded `ir`,
+/// mirroring `metadata::check_container`.
+pub fn check_container(c: dxbc_core.Container, ir: Shader) fails { DxilParseError } {
+    if c.part(dxbc_core.FOURCC_SFI0) is .Some(d) && d.len() != 8 {
+        fail .Invalid("bad SFI0")
+    }
+    let stage: u8 = 5u8
+    let features: u64 = PRECISION_FEATURES
+    if ir.graphics is .Some(g) {
+        if ir.geometry.is_some() {
+            graphics_check_signatures(c, g)?
+            stage = 2u8
+            features = 0u64
+        } else {
+            let (st, ft) = graphics_check_container(c, g)?
+            stage = st
+            features = ft
+        }
+    } else if ir.geometry.is_some() {
+        fail .Invalid("geometry state without graphics interface")
+    }
+    let known: u64 = 0x808u64 | features | WAVE_FEATURE | ARRAYS_FEATURES | U64_FEATURE
+    if c.program() is .Some(p) {
+        let resource_heap = p.minor >= 6u8 && (c.feature_flags() & (1u64 << 25)) != 0u64
+        if p.minor >= 5u8 && (ray_query_has_scene(ir) || resource_heap) {
+            known |= 1u64 << 20
+        }
+    }
+    let extra = c.feature_flags() & (~known)
+    if extra != 0u64 {
+        let names = dxbc_core.feature_names(extra)
+        let joined = std.text.join(names, ", ")
+        fail .Unsupported("feature flags [$joined]")
+    }
+    let .Some(p) = c.part(dxbc_core.FOURCC_PSV0) else {
+        return
+    }
+    let size = psv_word(p, 0)?
+    let size_end = try {
+        port_bytes.checked_add_u64(size.to_u64(), 4u64)?
+    } catch {
+        _ => fail .Invalid("bad PSV0 runtime size")
+    }
+    if size < 24u32 || size_end > p.len() {
+        fail .Invalid("bad PSV0 runtime size")
+    }
+    if ir.geometry is .Some(gs) {
+        geometry_check_psv(gs, p, size)?
+    }
+    if size >= 36u32 && p[28] != stage {
+        fail .Invalid("PSV0 stage disagreement")
+    }
+    if stage == 5u8 && size >= 48u32 {
+        let tx = psv_word(p, 40)?
+        let ty = psv_word(p, 44)?
+        let tz = psv_word(p, 48)?
+        if tx != ir.threads[0] || ty != ir.threads[1] || tz != ir.threads[2] {
+            fail .Invalid("PSV0 group size disagreement")
+        }
+    }
+    let .Some(psv) = c.psv_resources() else {
+        fail .Invalid("bad PSV0 resources")
+    }
+    if size >= 52u32 && c.psv_entry_point() != .Some(ir.entry.clone()) {
+        fail .Invalid("PSV0 entry disagreement")
+    }
+    for r in ir.resources {
+        let ty: u32 = match r.class {
+            .Sampler => 1
+            .Cbv => 2
+            .Srv => match r.kind {
+                .Raw | .AccelerationStructure => 4
+                .Structured { .. } => 5
+                _ => 3
+            }
+            .Uav => match r.kind {
+                .Raw => 7
+                .Structured { .. } if r.counter => 9
+                .Structured { .. } => 8
+                _ => 6
+            }
+        }
+        let r_upper = r.upper ?? std.u32.MAX
+        let r_dxil = r.kind.dxil_code()
+        let found: Option<u64> = .None
+        for i in 0u64..psv.len() {
+            let entry = psv[i]
+            if entry.res_type == ty
+                && entry.space == r.space
+                && entry.lower_bound == r.register
+                && entry.upper_bound == r_upper
+                && (entry.kind == 0u32 || entry.kind == r_dxil)
+            {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail .Invalid("PSV0 disagrees with ${std.text.show(r)}")
+        }
+        let _ = try { psv.swap_remove(idx)? } catch { _ => fail .Invalid("PSV0 internal removal error") }
+    }
+    if !psv.is_empty() {
+        fail .Invalid("extra PSV0 resources")
+    }
+}

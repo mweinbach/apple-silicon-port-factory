@@ -1,0 +1,271 @@
+namespace dxil_parse
+
+// Port of `crates/dxil-metal/src/native_dxil/decode/vector/tests.rs` (all 6 tests).
+// Note: `emit::source` from the first Rust test is omitted because `emit/` is deferred.
+
+priv fn vec_test_lower(mut r: Import) fails { DxilParseError } {
+    vector_lower(mut r, StreamBlock.empty())?
+}
+
+priv fn vec_test_reader() -> Import fails { DxilParseError } {
+    let r = Import.with_types(
+        [
+            .Plain(UINT),
+            .Plain(BOOL),
+            .Plain(ULONG),
+            .Vector(0, 2),
+            .Vector(1, 2),
+            .Vector(0, 3),
+            .Pointer(3, 0),
+            .Plain(.Void),
+            .Plain(FLOAT),
+            .Vector(8, 2),
+        ],
+        false,
+    )?
+    r.ir.threads = [1u32, 1u32, 1u32]
+    r.ir.blocks.push(Block.empty())
+    r
+}
+
+priv fn vec_test_add(mut r: Import, b: u64, ty: u64, move op: Op, args: [u64]) -> u64 fails { DxilParseError } {
+    let result: Option<u64> = if ty != 7u64 { .Some(r.push(ty, .Result)?) } else { .None }
+    let inst_idx = r.ir.blocks[b].code.len()
+    let a: Vec<u64> = Vec.with_capacity(args.len())
+    for id in args {
+        a.push(id)
+    }
+    r.ir.blocks[b].code.push(Inst {
+        loc: Location { block: b, instruction: inst_idx }
+        result
+        op
+        args: move a
+    })
+    result ?? std.u64.MAX
+}
+
+priv fn vec_test_raw(mut r: Import, code: u64, operands: [u64], extra: [u64]) -> u64 fails { DxilParseError } {
+    let base = r.ir.values.len()
+    let data: Vec<u64> = Vec.with_capacity(operands.len() + extra.len())
+    for v in operands {
+        data.push(base - v)
+    }
+    for e in extra {
+        data.push(e)
+    }
+    let loc = Location { block: 0, instruction: r.ir.blocks[0].code.len() }
+    let inst = r.instruction(StreamRecord { code, data: move data }, loc)?
+    let result = inst.result ?? std.u64.MAX
+    r.ir.blocks[0].code.push(move inst)
+    result
+}
+
+priv fn vec_test_make_undef_case(move index_data: Data) -> Import fails { DxilParseError } {
+    let r = vec_test_reader()?
+    let empty = r.push(3, .Undef)?
+    let value = r.push(0, .Bits(42))?
+    let zero = r.push(0, .Zero)?
+    let index = r.push(2, move index_data)?
+    let v = vec_test_raw(mut r, 7, [empty, value, zero], [])?
+    let x = vec_test_raw(mut r, 6, [v, index], [])?
+    let _ = vec_test_raw(mut r, 2, [x, zero], [0])?
+    r
+}
+
+test "shuffle comparison select and memory use scalar verifier" {
+    let r = vec_test_reader()?
+    let a = r.push(3, .Packed([4, 8]))?
+    let b = r.push(3, .Packed([10, 12]))?
+    let mask = r.push(3, .Packed([3, 0]))?
+    let swap = vec_test_raw(mut r, 8, [a, b, mask], [])?
+    let cmp = vec_test_raw(mut r, 28, [swap, b], [34])?
+    assert r.value_types[cmp] == 4u64
+    let chosen = vec_test_raw(mut r, 29, [swap, b, cmp], [])?
+    let sum = vec_test_raw(mut r, 2, [chosen, a], [0, 1])?
+    let bits = vec_test_raw(mut r, 3, [sum], [9, 11])?
+    let value = vec_test_raw(mut r, 3, [bits], [3, 11])?
+    let ptr = vec_test_add(mut r, 0, 6, .Memory(.Alloca { words: 2u32 }), [])?
+    let _ = vec_test_add(mut r, 0, 7, .Memory(.Store), [ptr, value])?
+    let read = vec_test_add(mut r, 0, 3, .Memory(.Load), [ptr])?
+    let one = r.push(2, .Bits(1))?
+    let lane = vec_test_raw(mut r, 6, [read, one], [])?
+    let zero = r.push(0, .Zero)?
+    let _ = vec_test_raw(mut r, 2, [lane, zero], [0])?
+    vec_test_lower(mut r)?
+    let _ = verify_check(r.ir, .None)?
+    let code = r.ir.blocks[0].code
+    let pairs: Vec<(u32, u32)> = []
+    let add_count: u64 = 0
+    let off4_count: u64 = 0
+    let load_results: Vec<u64> = []
+    for inst in code {
+        if inst.op is .Compare { .. } {
+            pairs.push((r.ir.uint(inst.args[0])?, r.ir.uint(inst.args[1])?))
+        }
+        if inst.op is .Binary { code: 0, flags: 1 } {
+            add_count += 1
+        }
+        if inst.op is .Memory(.Offset { bytes: 4, .. }) {
+            off4_count += 1
+        }
+        if inst.op is .Memory(.Load) {
+            if inst.result is .Some(rid) {
+                load_results.push(rid)
+            }
+        }
+    }
+    assert pairs.len() == 2
+    assert pairs[0] == (12u32, 10u32)
+    assert pairs[1] == (4u32, 12u32)
+    assert add_count == 2
+    assert off4_count == 2
+    assert load_results.len() == 2
+    assert code[code.len() - 1].args[0] == load_results[1]
+}
+
+test "forward inserts in loop phis and extracted branch conditions" {
+    let r = vec_test_reader()?
+    let initial = r.push(3, .Zero)?
+    let one = r.push(0, .Bits(1))?
+    let limit = r.push(3, .Packed([2, 2]))?
+    r.ir.blocks[0].exit = .Jump(1)
+    r.ir.blocks.push(Block.empty())
+    r.ir.blocks.push(Block.empty())
+    let phi = vec_test_add(mut r, 1, 3, .Phi([0, 1]), [initial, 0])?
+    let cmp = vec_test_add(mut r, 1, 4, .Compare { predicate: 36u32, flags: 0u32 }, [phi, limit])?
+    let cond = vec_test_add(mut r, 1, 1, .Vector(.Extract), [cmp, one])?
+    let lane = vec_test_add(mut r, 1, 0, .Vector(.Extract), [phi, one])?
+    let inc = vec_test_add(mut r, 1, 0, .Binary { code: 0u32, flags: 0u32 }, [lane, one])?
+    let next = vec_test_add(mut r, 1, 3, .Vector(.Insert), [phi, inc, one])?
+    r.ir.blocks[1].code[0].args[1] = next
+    r.ir.blocks[1].exit = .Branch { cond, yes: 1, no: 2 }
+    vec_test_lower(mut r)?
+    let b = r.ir.blocks[1]
+    assert b.code[0].result == .Some(b.code[0].args[1])
+    assert b.code[1].args[1] == inc
+    assert b.exit.operand() == b.code[3].result
+    let _ = verify_check(r.ir, .None)?
+}
+
+test "undefined lanes survive until used and indices must be proven" {
+    let ok = vec_test_make_undef_case(.Zero)?
+    vec_test_lower(mut ok)?
+    let _ = verify_check(ok.ir, .None)?
+
+    let missing = vec_test_make_undef_case(.Bits(1))?
+    vec_test_lower(mut missing)?
+    let .Err(e) = try verify_check(missing.ir, .None) else {
+        assert false
+        return
+    }
+    assert e.is_unsupported()
+    assert e.to_string().contains("live undef")
+
+    let bad_indices: [Data; 3] = [.Bits(2), .Bits(1u64 << 32), .Undef]
+    for bi in bad_indices {
+        let m = vec_test_make_undef_case(bi.clone())?
+        let .Err(be) = try vec_test_lower(mut m) else {
+            assert false
+            return
+        }
+        assert be.is_unsupported()
+    }
+
+    let dynamic = vec_test_make_undef_case(.Zero)?
+    let zero = dynamic.push(2, .Zero)?
+    let index = vec_test_add(mut dynamic, 0, 2, .Binary { code: 0u32, flags: 0u32 }, [zero, zero])?
+    let last_inst = dynamic.ir.blocks[0].code.pop()?
+    dynamic.ir.blocks[0].code.insert(0, move last_inst)?
+    dynamic.ir.blocks[0].code[2].args[1] = index
+    let .Err(de) = try vec_test_lower(mut dynamic) else {
+        assert false
+        return
+    }
+    assert de.is_unsupported()
+}
+
+test "reject illegal undef before erasing a vector operand" {
+    let r = vec_test_reader()?
+    let v = r.push(3, .Zero)?
+    let missing = r.push(0, .Undef)?
+    let zero = r.push(0, .Zero)?
+    let _ = vec_test_raw(mut r, 7, [v, missing, zero], [])?
+    let .Err(e) = try vec_test_lower(mut r) else {
+        assert false
+        return
+    }
+    assert e.to_string().contains("illegal undef vector operand")
+}
+
+test "check original dominance mask and bitcast width before erasing vectors" {
+    let r = vec_test_reader()?
+    let a = r.push(3, .Zero)?
+    let mask = r.push(5, .Packed([1, 2, 0]))?
+    let v = vec_test_raw(mut r, 8, [a, a, mask], [])?
+    assert r.value_types[v] == 5u64
+    let zero = r.push(0, .Zero)?
+    let _ = vec_test_raw(mut r, 6, [v, zero], [])?
+    let first = r.ir.blocks[0].code[0].clone()
+    let second = r.ir.blocks[0].code[1].clone()
+    r.ir.blocks[0].code[0] = second
+    r.ir.blocks[0].code[1] = first
+    let .Err(dom_err) = try vec_test_lower(mut r) else {
+        assert false
+        return
+    }
+    assert dom_err.to_string().contains("dominate")
+    let a0 = r.ir.blocks[0].code[0].clone()
+    let a1 = r.ir.blocks[0].code[1].clone()
+    r.ir.blocks[0].code[0] = a1
+    r.ir.blocks[0].code[1] = a0
+    r.ir.values[mask].data = .Packed([1, 4, 0])
+    let .Err(mask_err) = try vec_test_lower(mut r) else {
+        assert false
+        return
+    }
+    assert mask_err.to_string().contains("mask")
+
+    let r2 = vec_test_reader()?
+    let a2 = r2.push(3, .Zero)?
+    let _ = vec_test_raw(mut r2, 3, [a2], [2, 11])?
+    let .Err(cast_err) = try vec_test_lower(mut r2) else {
+        assert false
+        return
+    }
+    assert cast_err.is_unsupported()
+}
+
+test "vector intrinsics require original profile name and result shape" {
+    let r = vec_test_reader()?
+    let a = r.push(9, .Packed([0, 0]))?
+    let result = r.push(9, .Result)?
+    let wrong = r.push(3, .Result)?
+    let ty = r.intern(.Function(9, [0, 9]))?
+    let callee = r.push(ty, .Function("dx.op.unary.v3f32"))?
+    let inst = Inst {
+        loc: Location { block: 0, instruction: 0 }
+        result: .Some(result)
+        op: .Dx { opcode: 26u32, callee }
+        args: [a]
+    }
+    let lanes = VectorLanes.new()
+    let out: Vec<Inst> = []
+    let .Err(e1) = try lanes_intrinsic(mut lanes, mut r, inst, 26u32, callee, mut out) else {
+        assert false
+        return
+    }
+    assert e1.to_string().contains("expected dx.op.unary.v2f32")
+    r.ir.values[callee].data = .Function("dx.op.unary.v2f32")
+    inst.result = .Some(wrong)
+    let .Err(e2) = try lanes_intrinsic(mut lanes, mut r, inst, 26u32, callee, mut out) else {
+        assert false
+        return
+    }
+    assert !e2.is_unsupported()
+    inst.result = .Some(result)
+    r.ir.blocks[0].code.push(move inst)
+    let .Err(_) = try vec_test_lower(mut r) else {
+        assert false
+        return
+    }
+}
