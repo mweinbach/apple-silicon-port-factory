@@ -687,50 +687,90 @@ priv fn cmd_isa_coverage(
 
 // ---------------------------------------------------------------------------
 // aot-coverage <PE_FILE> --aot <FILE.aot> [--aot-dir <DIR>]
-//              [--max-residuals N] [--strict] [--tsv] [--json]
+//              [--profile <PATH.tsv>] [--max-residuals N] [--strict]
+//              [--tsv] [--json]
 // ---------------------------------------------------------------------------
 
-/// Header-only nofollow peek of an arbitrary `.aot` file (at most
-/// `x86_aot_cache.PEEK_HEADER_BYTES` = 512 bytes), mirroring `AotStore.peek`
-/// for directory scans where the full `AotKey` is not yet known.
-priv fn peek_aot_header_nofollow(path: str) -> Option<aot_format.HeaderPeek> needs { std.sys.Fs } {
-    let .Ok(st) = try std.sys.Fs.lstat(path) else { return .None }
-    if st.kind != .File {
-        return .None
-    }
-    let opened: Result<std.os.Fd, std.sys.IoError> = try {
-        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    }
-    let fd = match move opened {
-        .Ok(f) => move f
-        .Err(_) => return .None
-    }
-    let read_res: Result<Vec<u8>, std.sys.IoError> = try {
-        let fst = std.sys.Fs.stat_fd(fd)?
-        if fst.kind != .File {
-            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
-        }
-        let want = std.num.min(fst.len, x86_aot_cache.PEEK_HEADER_BYTES)
-        let buf = std.bytes.Bytes.with_capacity(want)
-        let off: u64 = 0u64
-        while off < want {
-            let n = std.sys.Fs.read_at(fd, off, want - off, mut buf)?
-            if n == 0u64 {
-                break
+priv struct ProfileCoverageSummary {
+    path: str
+    total_rvas: u64
+    covered_rvas: u64
+    missing_rvas: u64
+    total_hits: u64
+    covered_hits: u64
+    missing_hits: u64
+    rva_coverage_pct: f64
+    hit_coverage_pct: f64
+    missing_sample: Vec<(u32, u64)>
+    missing_truncated: bool
+    rebuild_needed: bool
+}
+
+priv fn compute_profile_coverage(
+    path: str,
+    profile: x86_aot_cache.ProfileData,
+    decoded: aot_format.DecodedImage,
+    max_residuals: u64,
+) -> ProfileCoverageSummary {
+    let block_rvas: Set<u32> = Set.with_capacity(decoded.image.blocks.len())
+    let compiled_rvas: Vec<u32> = Vec.with_capacity(decoded.image.blocks.len())
+    let aot_base = decoded.key.image_base
+    for b in decoded.image.blocks {
+        if b.ip >= aot_base {
+            let rel = b.ip - aot_base
+            if rel <= std.u32.MAX.to_u64() {
+                let rva = rel.to_u32()
+                if block_rvas.insert(rva) {
+                    compiled_rvas.push(rva)
+                }
             }
-            off += n
         }
-        std.bytes.Bytes.into_vec(move buf)
     }
-    std.sys.Fs.close_quiet(move fd)
-    let .Ok(prefix) = move read_res else { return .None }
-    match (try aot_format.peek_header(prefix.view_of())) {
-        .Ok(hdr) => .Some(move hdr)
-        .Err(_) => .None
+    let entries = profile.sorted_entries()
+    let total_rvas = entries.len()
+    let covered_rvas: u64 = 0u64
+    let missing_rvas: u64 = 0u64
+    let total_hits: u64 = 0u64
+    let covered_hits: u64 = 0u64
+    let missing_hits: u64 = 0u64
+    let missing_sample: Vec<(u32, u64)> = []
+    let missing_truncated = false
+    for pair in entries {
+        let rva = pair.0
+        let hits = pair.1
+        total_hits = std.u64.saturating_add(total_hits, hits)
+        if block_rvas.contains(rva) {
+            covered_rvas += 1u64
+            covered_hits = std.u64.saturating_add(covered_hits, hits)
+        } else {
+            missing_rvas += 1u64
+            missing_hits = std.u64.saturating_add(missing_hits, hits)
+            if missing_sample.len() < max_residuals {
+                missing_sample.push((rva, hits))
+            } else {
+                missing_truncated = true
+            }
+        }
+    }
+    let rebuild_needed = x86_aot_cache.stale_rebuild_needed(profile, compiled_rvas.view_of())
+    ProfileCoverageSummary {
+        path: path.clone()
+        total_rvas
+        covered_rvas
+        missing_rvas
+        total_hits
+        covered_hits
+        missing_hits
+        rva_coverage_pct: x86_audit.ratio_pct(covered_rvas, total_rvas)
+        hit_coverage_pct: x86_audit.ratio_pct(covered_hits, total_hits)
+        missing_sample: move missing_sample
+        missing_truncated
+        rebuild_needed
     }
 }
 
 priv fn find_aot_for_pe_in_dir(aot_dir: str, pe_name: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(store) = try x86_aot_cache.AotStore.new(aot_dir) else { return .None }
     let .Ok(entries) = try std.sys.Fs.list(aot_dir) else { return .None }
     let names: Vec<str> = []
     for ent in entries {
@@ -741,7 +781,7 @@ priv fn find_aot_for_pe_in_dir(aot_dir: str, pe_name: str) -> Option<str> needs 
     names.sort()
     for n in names {
         let full = std.path.join(aot_dir, n)
-        if peek_aot_header_nofollow(full) is .Some(hdr) {
+        if (try store.peek_path(full)) is .Ok(hdr) {
             if std.text.eq_ignore_ascii_case(hdr.name, pe_name) {
                 return .Some(move full)
             }
@@ -755,6 +795,7 @@ priv fn cmd_aot_coverage(
     pe_path: str,
     aot_path_opt: Option<str>,
     aot_dir_opt: Option<str>,
+    profile_path_opt: Option<str>,
     max_residuals: u64,
     strict: bool,
     as_tsv: bool,
@@ -785,11 +826,31 @@ priv fn cmd_aot_coverage(
         e => fail map_audit(e)
     }
 
-    let has_gap = rep.uncovered_total > 0 || !rep.image_base_matches
+    let prof_missing: u64 = 0u64
+    let profile_cov: Option<ProfileCoverageSummary> = match profile_path_opt {
+        .Some(pp) => {
+            let resolved_prof = resolve_cli_read_path(pp)
+            let prof = try {
+                x86_aot_cache.load_profile_tsv(resolved_prof)?
+            } catch {
+                e => fail map_aot_cache(e)
+            }
+            let summary = compute_profile_coverage(pp, prof, decoded, max_residuals)
+            prof_missing = summary.missing_rvas
+            .Some(move summary)
+        }
+        .None => .None
+    }
+
+    let has_gap = rep.uncovered_total > 0 || !rep.image_base_matches || prof_missing > 0u64
     let failed = strict && has_gap
     let code = if failed { factory_json.exit_codes.VERIFICATION_FAILED } else { factory_json.exit_codes.OK }
     let err_msg: Option<str> = if failed {
-        .Some("AOT coverage incomplete: ${rep.uncovered_total} uncovered function(s), image_base_matches=${rep.image_base_matches} (--strict)")
+        if profile_path_opt.is_some() {
+            .Some("AOT coverage incomplete: ${rep.uncovered_total} uncovered function(s), image_base_matches=${rep.image_base_matches}, missing_profile_rvas=$prof_missing (--strict)")
+        } else {
+            .Some("AOT coverage incomplete: ${rep.uncovered_total} uncovered function(s), image_base_matches=${rep.image_base_matches} (--strict)")
+        }
     } else {
         .None
     }
@@ -799,7 +860,7 @@ priv fn cmd_aot_coverage(
         for rva in rep.uncovered_function_rvas {
             rvas.push(factory_json.fmt_hex_prefixed(rva.to_u64(), 1))
         }
-        let o = factory_json.JsonObj.with_capacity(15)
+        let o = factory_json.JsonObj.with_capacity(17)
         o.str("pe_path", pe_path)
         o.str("aot_path", aot_path)
         o.str("aot_name", rep.aot_name)
@@ -814,15 +875,82 @@ priv fn cmd_aot_coverage(
         o.f64("byte_coverage_pct", rep.byte_coverage_pct)
         o.bool("uncovered_truncated", rep.uncovered_truncated)
         o.str_array("uncovered_function_rvas", rvas)
+        o.opt_str("profile_path", profile_path_opt)
+        match move profile_cov {
+            .Some(pc) => {
+                let miss_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(pc.missing_sample.len())
+                for pair in pc.missing_sample {
+                    let mo = factory_json.JsonObj.with_capacity(2)
+                    mo.str("rva", factory_json.fmt_hex_prefixed(pair.0.to_u64(), 1))
+                    mo.u64("hits", pair.1)
+                    miss_arr.push(mo.build())
+                }
+                let po = factory_json.JsonObj.with_capacity(12)
+                po.str("path", pc.path)
+                po.u64("total_rvas", pc.total_rvas)
+                po.u64("covered_rvas", pc.covered_rvas)
+                po.u64("missing_rvas", pc.missing_rvas)
+                po.f64("rva_coverage_pct", pc.rva_coverage_pct)
+                po.u64("total_hits", pc.total_hits)
+                po.u64("covered_hits", pc.covered_hits)
+                po.u64("missing_hits", pc.missing_hits)
+                po.f64("hit_coverage_pct", pc.hit_coverage_pct)
+                po.bool("rebuild_needed", pc.rebuild_needed)
+                po.bool("missing_truncated", pc.missing_truncated)
+                po.val("missing_entries", .Array { items: move miss_arr })
+                o.val("profile", po.build())
+            }
+            .None => o.null("profile")
+        }
         return CliOutput.from_envelope(
             factory_json.JsonEnvelope.with_status("aot-coverage", code, o.build(), err_msg),
             opts.pretty,
         )
     }
     let body = if as_tsv {
-        x86_audit.format_aot_coverage_tsv(rep)
+        let base_tsv = x86_audit.format_aot_coverage_tsv(rep)
+        match move profile_cov {
+            .Some(pc) => {
+                let lines = base_tsv.lines()
+                if lines.len() >= 2u64 {
+                    "${lines[0u64]}\tprofile_total_rvas\tprofile_covered_rvas\tprofile_missing_rvas\tprofile_total_hits\tprofile_covered_hits\tprofile_missing_hits\n${lines[1u64]}\t${pc.total_rvas}\t${pc.covered_rvas}\t${pc.missing_rvas}\t${pc.total_hits}\t${pc.covered_hits}\t${pc.missing_hits}\n"
+                } else {
+                    move base_tsv
+                }
+            }
+            .None => move base_tsv
+        }
     } else {
-        x86_audit.format_aot_coverage_text(rep)
+        let base_txt = x86_audit.format_aot_coverage_text(rep)
+        match move profile_cov {
+            .Some(pc) => {
+                let b = std.text.Builder.with_capacity(base_txt.len() + 256u64)
+                b.push_str(base_txt)
+                b.push_str("  profile_rvas    : ${pc.covered_rvas} / ${pc.total_rvas} (")
+                factory_catalogs.push_f64_fixed_2(mut b, pc.rva_coverage_pct)
+                b.push_line("%, missing=${pc.missing_rvas})")
+                b.push_str("  profile_hits    : ${pc.covered_hits} / ${pc.total_hits} (")
+                factory_catalogs.push_f64_fixed_2(mut b, pc.hit_coverage_pct)
+                b.push_line("%, missing=${pc.missing_hits}, rebuild_needed=${pc.rebuild_needed})")
+                if !pc.missing_sample.is_empty() {
+                    b.push_str("  profile_missing : ")
+                    let limit = std.num.min(pc.missing_sample.len(), 16u64)
+                    for i in 0u64..limit {
+                        if i > 0u64 { b.push_str(", ") }
+                        let pair = pc.missing_sample[i]
+                        b.push_str("0x")
+                        b.push_hex(pair.0.to_u64(), 1u64, .Lower)
+                        b.push_str(" (${pair.1})")
+                    }
+                    if pc.missing_truncated || pc.missing_sample.len() > limit {
+                        b.push_str(" ... (${pc.missing_rvas} total)")
+                    }
+                    b.push_byte('\n')
+                }
+                b.finish()
+            }
+            .None => move base_txt
+        }
     }
     CliOutput.text(code, body, "")
 }

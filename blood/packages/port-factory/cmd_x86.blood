@@ -6,6 +6,46 @@ priv const MAX_X86_PE_BYTES: u64 = 512u64 << 20
 priv const DEFAULT_VERIFY_SEED: u64 = 0x5EED_CAFE_0000_0001u64
 priv const DEFAULT_VERIFY_PE_MAX_BLOCKS: u64 = 4096u64
 priv const MAX_VERIFY_PE_JSON_BLOCKS: u64 = 256u64
+priv const ENV_AOT_THREADS: str = "PORT_AOT_THREADS"
+priv const BYTES_PER_GIB: u64 = 1u64 << 30
+priv const SECS_PER_DAY: u64 = 24u64 * 3600u64
+priv const DEFAULT_AOT_SWEEP_MAX_GB: u64 = 4u64
+priv const DEFAULT_AOT_SWEEP_MAX_DAYS: u64 = 30u64
+
+priv fn resolve_env_aot_threads() -> Option<u32> needs { std.sys.Env } fails { CmdError } {
+    let .Some(raw) = std.sys.Env.var_non_empty(ENV_AOT_THREADS) else {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    match port_manifest.parse_u32_strict(trimmed) {
+        .Some(n) => .Some(n)
+        .None => fail usage_error("invalid $ENV_AOT_THREADS value '$raw' (expected unsigned 32-bit integer)")
+    }
+}
+
+priv fn normalize_aot_threads(n: u32) -> u32 needs { std.tasks.Tasks } {
+    if n == 0u32 {
+        x86_aot_cache.default_parallel_threads()
+    } else {
+        x86_aot_cache.clamp_prewarm_threads(n)
+    }
+}
+
+priv fn resolve_prewarm_aot_threads(
+    explicit: Option<u32>,
+    env_val: Option<u32>,
+) -> u32 needs { std.tasks.Tasks } {
+    match explicit {
+        .Some(n) => normalize_aot_threads(n)
+        .None => match env_val {
+            .Some(n) => normalize_aot_threads(n)
+            .None => x86_aot_cache.default_prewarm_threads()
+        }
+    }
+}
 
 priv fn map_aot_cache(e: x86_aot_cache.AotCacheError) -> CmdError {
     match e {
@@ -50,7 +90,8 @@ priv fn write_output_file_nofollow(dest: str, bytes: [u8]) needs { std.sys.Fs } 
 // ---------------------------------------------------------------------------
 // aot-prewarm <PE_FILE> [--out FILE.aot | --aot-dir DIR | --dry-run]
 //             [--max-blocks N] [--max-depth N] [--name NAME]
-//             [--mapped-base HEX] [--no-schedule] [--json]
+//             [--mapped-base HEX] [--aot-threads N] [--profile PATH.tsv]
+//             [--no-schedule] [--json]
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -63,13 +104,18 @@ priv struct AotPrewarmArgs {
     max_depth: Option<u32>
     module_name: Option<str>
     mapped_base: Option<u64>
+    aot_threads: Option<u32>
+    profile_path: Option<str>
     no_schedule: bool
 }
 
 priv fn cmd_aot_prewarm(
     opts: GlobalOptions,
     a: AotPrewarmArgs,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CmdError } {
+    let env_threads = resolve_env_aot_threads()?
+    let threads = resolve_prewarm_aot_threads(a.aot_threads, env_threads)
+
     let resolved_pe = resolve_cli_read_path(a.pe_path)
     match factory_doctor.lstat_kind(resolved_pe) {
         .None => fail usage_error("aot-prewarm: PE file not found: ${a.pe_path}")
@@ -91,20 +137,44 @@ priv fn cmd_aot_prewarm(
         x86_aot_cache.DEFAULT_MAX_AOT_CODE_BYTES,
         aot_format.MAX_CODE,
     )
+    pre_opts.threads = threads
     if a.max_blocks is .Some(mb) { pre_opts.max_blocks = mb }
     if a.max_depth is .Some(md) { pre_opts.max_closure_depth = md }
     if a.no_schedule { pre_opts.schedule_layout = false }
 
+    let profile_entries: u64 = 0u64
+    if a.profile_path is .Some(pp) {
+        let resolved_prof = resolve_cli_read_path(pp)
+        let prof = try {
+            x86_aot_cache.load_profile_tsv(resolved_prof)?
+        } catch {
+            e => fail map_aot_cache(e)
+        }
+        profile_entries = prof.len()
+        pre_opts.profile_roots = prof.sorted_rvas()
+    }
+
     let no_roots: [u64; 0] = []
     let res = try {
-        x86_aot_cache.prewarm_pe_bytes(
-            mod_name,
-            pe_bytes.view_of(),
-            .File,
-            a.mapped_base,
-            no_roots,
-            pre_opts,
-        )?
+        if threads > 1u32 {
+            x86_aot_cache.prewarm_pe_bytes_parallel(
+                mod_name,
+                pe_bytes.view_of(),
+                .File,
+                a.mapped_base,
+                no_roots,
+                pre_opts,
+            )?
+        } else {
+            x86_aot_cache.prewarm_pe_bytes(
+                mod_name,
+                pe_bytes.view_of(),
+                .File,
+                a.mapped_base,
+                no_roots,
+                pre_opts,
+            )?
+        }
     } catch {
         e => fail map_aot_cache(e)
     }
@@ -144,11 +214,14 @@ priv fn cmd_aot_prewarm(
     let key_id = x86_aot_cache.key_id_hex(res.key)
     let base_hex = factory_json.fmt_hex_prefixed(res.key.image_base, 16)
     if opts.json {
-        let o = factory_json.JsonObj.with_capacity(29)
+        let o = factory_json.JsonObj.with_capacity(33)
         o.str("pe_path", a.pe_path)
         o.str("module_name", res.name)
         o.str("key_id", key_id)
         o.str("image_base", base_hex)
+        o.u64("threads", threads.to_u64())
+        o.opt_str("profile_path", a.profile_path)
+        o.u64("profile_entries", profile_entries)
         o.u64("format_version", x86_aot_cache.EMITTED_VERSION.to_u64())
         o.bool("written", written)
         o.opt_str("output_path", output_path)
@@ -158,6 +231,7 @@ priv fn cmd_aot_prewarm(
         o.u64("roots_export", st.roots_export)
         o.u64("roots_pdata", st.roots_pdata)
         o.u64("roots_tls", st.roots_tls)
+        o.u64("roots_profile", st.roots_profile)
         o.u64("pdata_functions", st.pdata_functions)
         o.u64("blocks_visited", st.blocks_visited)
         o.u64("blocks_compiled", st.blocks_compiled)
@@ -178,15 +252,72 @@ priv fn cmd_aot_prewarm(
     }
 
     let b = std.text.Builder.with_capacity(512)
-    b.push_line("=== AOT Prewarm: ${res.name} (key=$key_id, base=$base_hex, v${x86_aot_cache.EMITTED_VERSION}) ===")
+    b.push_line("=== AOT Prewarm: ${res.name} (key=$key_id, base=$base_hex, v${x86_aot_cache.EMITTED_VERSION}, threads=$threads) ===")
     match output_path {
         .Some(p) => b.push_line("  Output              : $p (${res.bytes.len()} bytes)")
         .None => b.push_line("  Output              : (dry-run; ${res.bytes.len()} bytes encoded, not written)")
     }
-    b.push_line("  Roots discovered    : ${st.roots_discovered} (entry=${st.roots_entry}, export=${st.roots_export}, pdata=${st.roots_pdata}, tls=${st.roots_tls})")
+    b.push_line("  Roots discovered    : ${st.roots_discovered} (entry=${st.roots_entry}, export=${st.roots_export}, pdata=${st.roots_pdata}, tls=${st.roots_tls}, profile=${st.roots_profile})")
     b.push_line("  Blocks              : visited=${st.blocks_visited}, compiled=${st.blocks_compiled}, skipped=${st.blocks_skipped} (decode=${st.skipped_decode}, bailout=${st.skipped_bailout}, out_of_range=${st.skipped_out_of_range}, other=${st.skipped_other})")
     b.push_line("  Instructions        : compiled=${st.insns_compiled} (${st.guest_bytes_compiled} guest bytes -> ${st.host_code_words} ARM64 words)")
     b.push_line("  Layout              : links=${st.links_emitted}, scheduled_edges=${st.scheduled_edges}, stub_banks=${st.stub_banks}, truncated_by_limit=${st.truncated_by_limit}")
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// aot-sweep [--aot-dir DIR | DIR] [--max-gb N] [--max-days N] [--json]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct AotSweepArgs {
+    aot_dir: Option<str>
+    max_gb: u64
+    max_days: u64
+}
+
+priv fn cmd_aot_sweep(
+    opts: GlobalOptions,
+    a: AotSweepArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CmdError } {
+    let dir = match a.aot_dir {
+        .Some(d) => d.clone()
+        .None => try { x86_aot_cache.resolve_cache_dir()? } catch { e => fail map_aot_cache(e) }
+    }
+    let max_bytes = try {
+        port_bytes.checked_mul_u64(a.max_gb, BYTES_PER_GIB)?
+    } catch {
+        _ => fail usage_error("aot-sweep: --max-gb ${a.max_gb} overflows byte limit")
+    }
+    let max_age_secs = try {
+        port_bytes.checked_mul_u64(a.max_days, SECS_PER_DAY)?
+    } catch {
+        _ => fail usage_error("aot-sweep: --max-days ${a.max_days} overflows second limit")
+    }
+    let rep = try {
+        x86_aot_cache.sweep_cache_dir(dir, max_bytes, max_age_secs)?
+    } catch {
+        e => fail map_aot_cache(e)
+    }
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(11)
+        o.str("aot_dir", dir)
+        o.u64("max_gb", a.max_gb)
+        o.u64("max_bytes", max_bytes)
+        o.u64("max_days", a.max_days)
+        o.u64("max_age_secs", max_age_secs)
+        o.u64("removed_files", rep.removed_files)
+        o.u64("removed_bytes", rep.removed_bytes)
+        o.u64("kept_files", rep.kept_files)
+        o.u64("kept_bytes", rep.kept_bytes)
+        o.u64("removed_orphan_temps", rep.removed_orphan_temps)
+        o.u64("preserved_active_temps", rep.preserved_active_temps)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("aot-sweep", o.build()), opts.pretty)
+    }
+    let b = std.text.Builder.with_capacity(256)
+    b.push_line("=== AOT Cache Sweep: $dir ===")
+    b.push_line("  Limits  : max_gb=${a.max_gb} ($max_bytes bytes), max_days=${a.max_days} ($max_age_secs s)")
+    b.push_line("  Removed : ${rep.removed_files} file(s) (${rep.removed_bytes} bytes; orphan_temps=${rep.removed_orphan_temps})")
+    b.push_line("  Kept    : ${rep.kept_files} file(s) (${rep.kept_bytes} bytes; active_temps_preserved=${rep.preserved_active_temps})")
     CliOutput.ok_text(b.finish())
 }
 

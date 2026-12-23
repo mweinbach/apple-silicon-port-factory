@@ -26,6 +26,8 @@ priv struct BundleAppArgs {
     prewarm_aot: bool
     static_aot: bool
     aot_max_blocks: Option<u64>
+    aot_threads: Option<u32>
+    static_exe_base: Option<str>
     symlink_game: bool
     verify: bool
     codesign_verify: bool
@@ -266,6 +268,48 @@ priv fn effective_bundle_aot_max_blocks(explicit: Option<u64>) -> u64 {
     explicit ?? 0u64
 }
 
+/// Resolve the `--aot-threads` value to forward to `port-runner`: always forward when
+/// explicitly provided via CLI, or when `PORT_AOT_THREADS` resolves to `> 1`.
+priv fn effective_bundle_aot_threads(
+    explicit: Option<u32>,
+    env_val: Option<u32>,
+) -> Option<u32> needs { std.tasks.Tasks } {
+    match explicit {
+        .Some(n) => .Some(normalize_aot_threads(n))
+        .None => match env_val {
+            .Some(n) => {
+                let resolved = normalize_aot_threads(n)
+                if resolved > 1u32 { .Some(resolved) } else { .None }
+            }
+            .None => .None
+        }
+    }
+}
+
+/// Select the `--static-exe-base` for macOS `--static-aot` builds: honor an explicit
+/// override, otherwise query `factory_bundle.preferred_macos_exe_base_for_pe` (selecting
+/// `HIGH_MACOS_EXE_BASE` for large DIR64-relocatable EXEs, failing open to `.None`).
+priv fn resolve_bundle_static_exe_base(
+    static_aot: bool,
+    explicit: Option<str>,
+    primary_exe_path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if !static_aot {
+        return .None
+    }
+    if explicit is .Some(base) {
+        return .Some(base.clone())
+    }
+    let resolved = resolve_cli_read_path(primary_exe_path)
+    let .Ok(pe_bytes) = try shader_cache.read_regular_bytes(resolved, MAX_X86_PE_BYTES) else {
+        return .None
+    }
+    let .Ok(pe) = try pe_image.Pe.parse(pe_bytes.view_of()) else {
+        return .None
+    }
+    factory_bundle.preferred_macos_exe_base_for_pe(pe)
+}
+
 /// Build the `port-runner` CLI arguments for offline bundle AOT prewarm / static-o emission.
 priv fn build_bundle_prewarm_args(
     manifest_dst: str,
@@ -273,6 +317,8 @@ priv fn build_bundle_prewarm_args(
     scratch: str,
     static_aot: bool,
     aot_max_blocks: Option<u64>,
+    aot_threads: Option<u32>,
+    static_exe_base: Option<str>,
 ) -> Vec<str> {
     let rargs: Vec<str> = [
         "--manifest", manifest_dst.clone(),
@@ -283,6 +329,10 @@ priv fn build_bundle_prewarm_args(
         rargs.push(scratch.clone())
         rargs.push("--static-platform")
         rargs.push("macos")
+        if static_exe_base is .Some(base) {
+            rargs.push("--static-exe-base")
+            rargs.push(base.clone())
+        }
     } else {
         rargs.push("--prewarm-aot")
         rargs.push("--aot-dir")
@@ -291,6 +341,10 @@ priv fn build_bundle_prewarm_args(
     let max_blocks = effective_bundle_aot_max_blocks(aot_max_blocks)
     rargs.push("--aot-max-blocks")
     rargs.push("$max_blocks")
+    if aot_threads is .Some(n) {
+        rargs.push("--aot-threads")
+        rargs.push("$n")
+    }
     rargs
 }
 
@@ -330,7 +384,7 @@ priv fn build_static_aot_link_args(
 priv fn cmd_bundle_app(
     opts: GlobalOptions,
     a: BundleAppArgs,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, port_guest_mem.GuestMemSys } fails { CmdError } {
     let cmd_label = a.command_name
     if a.source.is_empty() || factory_doctor.contains_nul(a.source) {
         fail usage_error("$cmd_label: invalid source path")
@@ -511,8 +565,23 @@ priv fn cmd_bundle_app(
     // Offline AOT prewarm or static `.aot.o` -> `libaot_*.dylib` build in an external scratch dir.
     let aot_files_count: u64 = 0u64
     let static_dylib_count: u64 = 0u64
+    let resolved_aot_threads: Option<u32> = .None
+    let resolved_static_exe_base: Option<str> = .None
     let sign_id = a.sign_identity.clone() ?? "-"
     if a.prewarm_aot {
+        let env_threads = resolve_env_aot_threads()?
+        resolved_aot_threads = effective_bundle_aot_threads(a.aot_threads, env_threads)
+        let primary_exe_path = if src_is_dir {
+            std.path.join(src_canon, exe_rel.replace("\\", "/"))
+        } else {
+            src_canon.clone()
+        }
+        resolved_static_exe_base = resolve_bundle_static_exe_base(
+            a.static_aot,
+            a.static_exe_base,
+            primary_exe_path,
+        )
+
         let pid = std.sys.Process.pid()
         let scratch = std.path.join(std.sys.temp_dir(), "pf-aot-$pid")
         remove_tree_best_effort(scratch)
@@ -527,6 +596,8 @@ priv fn cmd_bundle_app(
             scratch,
             a.static_aot,
             a.aot_max_blocks,
+            resolved_aot_threads,
+            resolved_static_exe_base,
         )
         let _ = run_tool_checked(runner_dst, rargs.view_of(), "offline AOT prewarm")?
 
@@ -646,13 +717,18 @@ priv fn cmd_bundle_app(
     }
 
     if opts.json {
-        let d = factory_json.JsonObj.with_capacity(14)
+        let d = factory_json.JsonObj.with_capacity(16)
         d.str("app_path", out_norm)
         d.str("display_name", display_name)
         d.str("executable", exec_ident)
         d.str("bundle_id", bundle_id)
         d.str("exe", exe_rel)
         d.bool("static_aot", a.static_aot)
+        d.opt_str("static_exe_base", resolved_static_exe_base)
+        match resolved_aot_threads {
+            .Some(n) => d.u64("aot_threads", n.to_u64())
+            .None => d.null("aot_threads")
+        }
         d.bool("allow_jit_entitlement", !a.static_aot)
         d.u64("aot_files", aot_files_count)
         d.u64("static_aot_dylibs", static_dylib_count)
@@ -669,11 +745,17 @@ priv fn cmd_bundle_app(
     b.push_line("  Display name : $display_name ($bundle_id)")
     b.push_line("  Executable   : Contents/MacOS/$exec_ident -> Game/$exe_rel")
     if a.static_aot {
-        b.push_line("  AOT mode     : static ($static_dylib_count libaot_*.dylib, zero allow-jit)")
+        match resolved_static_exe_base {
+            .Some(base) => b.push_line("  AOT mode     : static ($static_dylib_count libaot_*.dylib, zero allow-jit, exe_base=$base)")
+            .None => b.push_line("  AOT mode     : static ($static_dylib_count libaot_*.dylib, zero allow-jit)")
+        }
     } else if a.prewarm_aot {
         b.push_line("  AOT mode     : disk cache ($aot_files_count .aot file(s) in Resources/AotCache)")
     } else {
         b.push_line("  AOT mode     : disabled (--no-prewarm-aot)")
+    }
+    if resolved_aot_threads is .Some(n) {
+        b.push_line("  AOT threads  : $n")
     }
     b.push_line("  Payload      : ${if a.symlink_game { "symlink" } else if used_cow { "APFS CoW clone" } else { "copy" }}")
     b.push_line("  Signed       : ${if signed { sign_id } else { "no (--no-sign)" }}")

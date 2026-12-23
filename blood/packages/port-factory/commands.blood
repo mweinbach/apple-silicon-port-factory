@@ -93,7 +93,7 @@ priv fn require_repo_root(explicit: Option<str>) -> str needs { std.sys.Fs, std.
 
 /// Parse and dispatch raw CLI arguments (excluding argv[0]), returning a
 /// complete `CliOutput` with canonical exit code, stdout, and stderr.
-pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } {
+pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys } {
     let parsed = match (try parse_args(args)) {
         .Ok(p) => p
         .Err(e) => {
@@ -115,7 +115,7 @@ pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.s
 }
 
 /// Dispatch an already-parsed CLI invocation.
-pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } {
+pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys } {
     let opts = parsed.opts
     match parsed.command {
         .Help { topic } => {
@@ -164,8 +164,8 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         .RuntimeAudit { paths, only } => finish_cmd("runtime-audit", opts, try cmd_runtime_audit(opts, paths, only))
         .AppAudit { paths } => finish_cmd("app-audit", opts, try cmd_app_audit(opts, paths))
         .IsaCoverage { paths, max_bytes, as_tsv } => finish_cmd("isa-coverage", opts, try cmd_isa_coverage(opts, paths, max_bytes, as_tsv))
-        .AotCoverage { pe_path, aot_path, aot_dir, max_residuals, strict, as_tsv } => {
-            finish_cmd("aot-coverage", opts, try cmd_aot_coverage(opts, pe_path, aot_path, aot_dir, max_residuals, strict, as_tsv))
+        .AotCoverage { pe_path, aot_path, aot_dir, profile_path, max_residuals, strict, as_tsv } => {
+            finish_cmd("aot-coverage", opts, try cmd_aot_coverage(opts, pe_path, aot_path, aot_dir, profile_path, max_residuals, strict, as_tsv))
         }
         .MachoInspect { paths, symbols, static_aot } => finish_cmd("macho-inspect", opts, try cmd_macho_inspect(opts, paths, symbols, static_aot))
         .AotStaticObj { input, out_path, platform, minos, chain_entry_offset } => {
@@ -201,6 +201,7 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         .StubDiff { before, after, check } => finish_cmd("stub-diff", opts, try cmd_stub_diff(opts, before, after, check))
         .GameProfiles { pe_paths, sync, check, tsv_path } => finish_cmd("game-profiles", opts, try cmd_game_profiles(opts, pe_paths, sync, check, tsv_path))
         .AotPrewarm { args } => finish_cmd("aot-prewarm", opts, try cmd_aot_prewarm(opts, args))
+        .AotSweep { args } => finish_cmd("aot-sweep", opts, try cmd_aot_sweep(opts, args))
         .VerifyX86 { args } => finish_cmd("verify-x86", opts, try cmd_verify_x86(opts, args))
     }
 }

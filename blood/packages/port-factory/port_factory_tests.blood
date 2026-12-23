@@ -175,7 +175,7 @@ test "cli parser rejects unknown flags missing values and invalid combinations" 
 }
 
 test "cli rejects unimplemented subcommands with non-zero exit and specific reason" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let cmds: [str; 8] = [
             "steam-port", "oracle", "steam-setup", "ios-devices",
             "ios-install", "accounts", "launcher", "bench",
@@ -223,7 +223,7 @@ test "cli rejects unimplemented subcommands with non-zero exit and specific reas
 }
 
 test "cli repo discovery fails honestly when no repo exists in MemFs" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let out = run_args(["stats", "--json"])
         assert out.exit_code == factory_json.exit_codes.USAGE_ERROR
         let env = factory_json.parse_error_envelope(out.stdout)?
@@ -243,7 +243,7 @@ test "cli repo discovery fails honestly when no repo exists in MemFs" {
 // ---------------------------------------------------------------------------
 
 test "doctor fix repairs clean drift and refuses when blocking error exists" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let ws = "/ws"
         seed_minimal_repo(ws)?
 
@@ -281,7 +281,7 @@ test "doctor fix repairs clean drift and refuses when blocking error exists" {
 }
 
 test "win32 audit and audit game on synthetic PE report resolved vs unresolved honestly" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let ws = "/repo"
         write_txt("$ws/Cargo.toml", "[workspace]\n")?
         let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\n"
@@ -332,7 +332,7 @@ test "win32 audit and audit game on synthetic PE report resolved vs unresolved h
 }
 
 test "report diff compares two synthetic boot reports in text and json" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let old_json = "{\"target\":{\"exe\":\"app.exe\"},\"exit\":{\"kind\":\"clean_exit\",\"code\":0,\"elapsed_ms\":100,\"frames_presented\":1,\"graphics_api\":\"d3d12\"},\"unresolved_imports\":[\"foo.dll!Bar\"]}"
         let new_json = "{\"target\":{\"exe\":\"app.exe\"},\"exit\":{\"kind\":\"clean_exit\",\"code\":0,\"elapsed_ms\":80,\"frames_presented\":5,\"graphics_api\":\"d3d12\"},\"unresolved_imports\":[]}"
         write_txt("/reports/old.json", old_json)?
@@ -353,7 +353,7 @@ test "report diff compares two synthetic boot reports in text and json" {
 }
 
 test "knobs outputs valid json envelope and filters case insensitively" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let r_all = run_args(["knobs", "--json"])
         assert r_all.exit_code == 0
         let env = factory_json.parse_envelope(r_all.stdout)?
@@ -374,7 +374,7 @@ test "knobs outputs valid json envelope and filters case insensitively" {
 // ---------------------------------------------------------------------------
 
 test "live repo doctor passes with 10 ok 1 skipped and 0 failed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let out = run_args(["doctor", "--json", "--repo", ".."])
         std.r#test.assert_msg(out.exit_code == 0, "live doctor failed: ${out.stdout}\n${out.stderr}")
         let env = factory_json.parse_envelope(out.stdout)?
@@ -386,7 +386,7 @@ test "live repo doctor passes with 10 ok 1 skipped and 0 failed" {
 }
 
 test "live repo compatibility stats status and check commands succeed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         // compatibility --json (catalog summary) round-trips via parse_compatibility_envelope.
         let c_out = run_args(["compatibility", "--json", "--repo", ".."])
         assert c_out.exit_code == 0
@@ -448,7 +448,7 @@ test "live repo compatibility stats status and check commands succeed" {
 }
 
 test "sync check commands detect drift and reject new stubs without writing" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let ws = "/ws"
         seed_minimal_repo(ws)?
         assert run_args(["doctor", "--fix", "--repo", ws.clone()]).exit_code == 0
@@ -549,7 +549,7 @@ priv fn make_minimal_arm64_exec(platform_id: u32) -> Vec<u8> {
 }
 
 test "x86-audit wired commands scan readiness runtime app isa and aot coverage" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let ws = "/repo"
         write_txt("$ws/Cargo.toml", "[workspace]\n")?
         let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\nd3d12.dll\tD3D12CreateDevice\t-\tGRAPHICS\treal\twin32_rt::d3d12::D3D12CreateDevice\tcrates/win32-rt/src/d3d12/mod.rs\n"
@@ -619,7 +619,7 @@ test "x86-audit wired commands scan readiness runtime app isa and aot coverage" 
 }
 
 test "factory-bundle wired commands aot-static-obj macho-inspect plan verify bundles" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         // aot-static-obj emits a valid ARM64 Mach-O .aot.o and rejects non-.aot input
         let aot_bytes = make_test_aot("sample.exe", 0x1_4000_0000u64)?
         write_bin("/work/sample.aot", move aot_bytes)?
@@ -708,7 +708,7 @@ test "factory-bundle wired commands aot-static-obj macho-inspect plan verify bun
 }
 
 test "factory-store wired commands steam-scan store list-installed status info vdf-inspect" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"42\"\n\t\"name\"\t\t\"Sample\"\n\t\"StateFlags\"\t\t\"4\"\n\t\"installdir\"\t\t\"Sample\"\n\t\"SizeOnDisk\"\t\t\"1024\"\n\t\"buildid\"\t\t\"7\"\n}\n"
         write_txt("/steam/steamapps/appmanifest_42.acf", acf)?
@@ -769,7 +769,7 @@ test "factory-store wired commands steam-scan store list-installed status info v
 }
 
 test "factory-report wired commands frame-report boot-triage gpu-audit estimate-storage" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         write_txt("/logs/base.log", "frame=1 dt_ms=10.0\nframe=2 dt_ms=11.0\n")?
         write_txt("/logs/cand.log", "frame=1 dt_ms=10.0\nframe=2 dt_ms=25.0\n")?
         let fr = run_args(["frame-report", "/logs/cand.log", "--baseline", "/logs/base.log", "--json"])
@@ -811,7 +811,7 @@ test "factory-report wired commands frame-report boot-triage gpu-audit estimate-
 }
 
 test "shader-cache wired commands shader-formats and shader-inspect" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         // shader-formats list needs no repo
         let sf = run_args(["shader-formats", "--json"])
         assert sf.exit_code == 0
@@ -949,7 +949,7 @@ priv fn sample_mobileprovision_bytes() -> Vec<u8> {
 }
 
 test "command registry status and help stay aligned with ported and unimplemented tables" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let seen: Set<str> = Set.new()
         for c in PORTED_COMMANDS {
             assert seen.insert(c.clone())
@@ -976,13 +976,13 @@ test "command registry status and help stay aligned with ported and unimplemente
         assert env.data.get("cli") is .Some(cli)
             && cli.get("ported_commands") is .Some(cp) && cp.as_u64() == .Some(PORTED_COMMANDS.len())
             && cli.get("unimplemented_commands") is .Some(cu) && cu.as_u64() == .Some(UNIMPLEMENTED_COMMANDS.len())
-        assert PORTED_COMMANDS.len() == 51
+        assert PORTED_COMMANDS.len() == 52
         assert UNIMPLEMENTED_COMMANDS.len() == 38
     }
 }
 
 test "catalog and vfs wired commands vfs-resolve list explain win32-stats stub-diff game-profiles" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("USER", "tester")
 
@@ -1084,7 +1084,7 @@ test "catalog and vfs wired commands vfs-resolve list explain win32-stats stub-d
 }
 
 test "aot-prewarm and verify-x86 wired commands" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         // `mov eax, 42; ret`
         let pe = make_test_pe_with_sections(b"\xB8\x2A\x00\x00\x00\xC3", b"")?
         write_bin("/bin/mini.exe", move pe)?
@@ -1119,9 +1119,10 @@ test "aot-prewarm and verify-x86 wired commands" {
         assert ap_lim_env.data.get("written") is .Some(w) && w.as_bool() == .Some(false)
         assert ap_lim_env.data.get("truncated_by_limit") is .Some(tl) && tl.as_bool() == .Some(true)
 
-        // Live-profile-only flags and mutually exclusive --out/--aot-dir exit 2.
+        // Live/PSO-only flags, missing profile TSV, and mutually exclusive --out/--aot-dir exit 2.
         assert run_args(["aot-prewarm", "/bin/mini.exe", "--with-pso-prewarm"]).exit_code == factory_json.exit_codes.USAGE_ERROR
-        assert run_args(["aot-prewarm", "/bin/mini.exe", "--profile", "live"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-prewarm", "/bin/mini.exe", "--live"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-prewarm", "/bin/mini.exe", "--profile", "/missing/profile.tsv"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["aot-prewarm", "/bin/mini.exe", "--out", "/a.aot", "--aot-dir", "/d"]).exit_code == factory_json.exit_codes.USAGE_ERROR
 
         // verify-x86 --corpus --tier 1 --json
@@ -1160,7 +1161,7 @@ test "aot-prewarm and verify-x86 wired commands" {
 }
 
 test "shader-convert precompile-shaders and pspc-inspect wired commands" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         std.sys.Env.Test.set("PORT_METAL_BIN", "/missing/metal")
         std.sys.Env.Test.set("PORT_METALLIB_BIN", "/missing/metallib")
 
@@ -1240,7 +1241,7 @@ test "shader-convert precompile-shaders and pspc-inspect wired commands" {
 }
 
 test "ios-bundle plan upgrade pso-prewarm plan and provisioning-inspect" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         write_bin("/p/dev.mobileprovision", sample_mobileprovision_bytes())?
         write_txt("/game/data.bin", "payload")?
 
@@ -1310,7 +1311,7 @@ test "ios-bundle plan upgrade pso-prewarm plan and provisioning-inspect" {
 }
 
 test "live repo catalog commands win32-stats list explain game-profiles and stub-diff" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let w32 = run_args(["win32-stats", "--repo", "..", "--json"])
         assert w32.exit_code == 0
         assert factory_json.parse_envelope(w32.stdout)?.data.get("total_apis") is .Some(v) && (v.as_u64() ?? 0) > 100
@@ -1460,7 +1461,7 @@ priv fn make_large_test_aot(name: str, image_base: u64) -> Vec<u8> fails { aot_f
 }
 
 test "aot-static-obj v7 descriptor chain_entry_offset and aot-to-o alias" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let cg: u64 = 0x1122_3344_5566_7788u64
         let raw = make_linked_test_aot("linked.dll", 0x1_4000_0000u64, cg)?
         write_bin("/w/linked.aot", move raw)?
@@ -1510,7 +1511,7 @@ test "aot-static-obj v7 descriptor chain_entry_offset and aot-to-o alias" {
 }
 
 test "aot-prewarm uses runner jit opts lowercase name store limits and mapped-base" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         assert x86_aot_cache.DEFAULT_MAX_AOT_BYTES == 2048u64 << 20
         assert x86_aot_cache.DEFAULT_MAX_AOT_CODE_BYTES == 1024u64 << 20
 
@@ -1571,23 +1572,29 @@ test "bundle-app prewarm defaults and macos static-aot v7 dylib link verify clea
     assert effective_bundle_aot_max_blocks(.Some(0u64)) == 0u64
     assert effective_bundle_aot_max_blocks(.Some(1234u64)) == 1234u64
 
-    let def_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", false, .None)
+    let def_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", false, .None, .None, .None)
     assert def_args.contains("--prewarm-aot")
+    assert !def_args.contains("--aot-threads")
+    assert !def_args.contains("--static-exe-base")
     assert def_args.contains("--aot-max-blocks")
     assert def_args[def_args.len() - 2] == "--aot-max-blocks"
     assert def_args[def_args.len() - 1] == "0"
 
-    let static_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", true, .Some(512u64))
+    let static_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", true, .Some(512u64), .Some(4u32), .Some(factory_bundle.HIGH_MACOS_EXE_BASE))
     assert static_args.contains("--emit-static-o")
-    assert static_args[static_args.len() - 2] == "--aot-max-blocks"
-    assert static_args[static_args.len() - 1] == "512"
+    assert static_args.contains("--static-exe-base")
+    assert static_args.contains("0x8140000000")
+    assert static_args[static_args.len() - 4] == "--aot-max-blocks"
+    assert static_args[static_args.len() - 3] == "512"
+    assert static_args[static_args.len() - 2] == "--aot-threads"
+    assert static_args[static_args.len() - 1] == "4"
 
     assert static_aot_dylib_min_macos() == "14.0"
     let link_args = build_static_aot_link_args("/s/a.aot.o", "/fw/libaot_a.dylib", "libaot_a.dylib")
     assert link_args.contains("-mmacosx-version-min=14.0")
     assert link_args.contains("-dynamiclib")
 
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let tmp = std.r#test.TempDir.with_prefix("port_factory_saot_link_")?
         let root = tmp.path().clone()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -1638,5 +1645,282 @@ test "bundle-app prewarm defaults and macos static-aot v7 dylib link verify clea
         std.r#test.assert_msg(bv.exit_code == 0, "bundle-verify failed: ${bv.stdout}\n${bv.stderr}")
         let bv_env = factory_json.parse_bundle_verify_envelope(bv.stdout)?
         assert bv_env.data is .Some(d) && d.passed_bundles == 1 && d.failed_bundles == 0
+    }
+}
+
+priv fn make_reloc_pe_for_base_test(
+    base: u64,
+    size_of_image: u32,
+    chars: u16,
+    dll_chars: u16,
+    reloc_entry: Option<u16>,
+) -> Vec<u8> fails { port_bytes.BytesError } {
+    let pe_off: u64 = 0x80u64
+    let opt_off = pe_off + 24u64
+    let opt_sz: u64 = 112u64 + 16u64 * 8u64
+    let sec_off = opt_off + opt_sz
+    let raw_off: u64 = 0x200u64
+    let buf = std.bytes.Bytes.zeroed(0x400u64)
+    let img = buf.slice_mut(0u64, 0x400u64)
+    port_bytes.write_bytes(mut img, 0u64, b"MZ")?
+    port_bytes.write_u32_le(mut img, 0x3Cu64, pe_off.to_u32())?
+    port_bytes.write_u32_le(mut img, pe_off, 0x0000_4550u32)?
+    port_bytes.write_u16_le(mut img, pe_off + 4u64, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, pe_off + 6u64, 1u16)?
+    port_bytes.write_u16_le(mut img, pe_off + 20u64, opt_sz.to_u16())?
+    port_bytes.write_u16_le(mut img, pe_off + 22u64, chars)?
+    port_bytes.write_u16_le(mut img, opt_off, 0x020Bu16)?
+    port_bytes.write_u64_le(mut img, opt_off + 24u64, base)?
+    port_bytes.write_u32_le(mut img, opt_off + 32u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, opt_off + 36u64, 0x200u32)?
+    port_bytes.write_u32_le(mut img, opt_off + 56u64, size_of_image)?
+    port_bytes.write_u32_le(mut img, opt_off + 60u64, raw_off.to_u32())?
+    port_bytes.write_u16_le(mut img, opt_off + 70u64, dll_chars)?
+    port_bytes.write_u32_le(mut img, opt_off + 108u64, 16u32)?
+    port_bytes.write_bytes(mut img, sec_off, b".reloc")?
+    port_bytes.write_u32_le(mut img, sec_off + 8u64, 0x200u32)?
+    port_bytes.write_u32_le(mut img, sec_off + 12u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, sec_off + 16u64, 0x200u32)?
+    port_bytes.write_u32_le(mut img, sec_off + 20u64, raw_off.to_u32())?
+    if reloc_entry is .Some(entry) {
+        let dir = opt_off + 112u64 + 5u64 * 8u64
+        port_bytes.write_u32_le(mut img, dir, 0x1000u32)?
+        port_bytes.write_u32_le(mut img, dir + 4u64, 12u32)?
+        port_bytes.write_u32_le(mut img, raw_off, 0x1000u32)?
+        port_bytes.write_u32_le(mut img, raw_off + 4u64, 12u32)?
+        port_bytes.write_u16_le(mut img, raw_off + 8u64, entry)?
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "aot-threads env default clamping parallel prewarm and bundle-app forwarding" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        // Default thread resolution when unset, via env, explicit CLI, zero (auto), and clamping.
+        assert resolve_env_aot_threads()?.is_none()
+        assert resolve_prewarm_aot_threads(.None, .None) == 1u32
+        assert resolve_prewarm_aot_threads(.None, .Some(4u32)) == 4u32
+        assert resolve_prewarm_aot_threads(.Some(1u32), .Some(4u32)) == 1u32
+        assert resolve_prewarm_aot_threads(.Some(999u32), .None) == x86_aot_cache.MAX_PREWARM_THREADS
+        let auto_t = resolve_prewarm_aot_threads(.Some(0u32), .None)
+        assert auto_t >= x86_aot_cache.MIN_PREWARM_THREADS && auto_t <= x86_aot_cache.MAX_PREWARM_THREADS
+
+        // bundle-app forwarding: omit when unset or env==1; forward when env>1 or explicit (even 1).
+        assert effective_bundle_aot_threads(.None, .None).is_none()
+        assert effective_bundle_aot_threads(.None, .Some(1u32)).is_none()
+        assert effective_bundle_aot_threads(.None, .Some(4u32)) == .Some(4u32)
+        assert effective_bundle_aot_threads(.None, .Some(200u32)) == .Some(x86_aot_cache.MAX_PREWARM_THREADS)
+        assert effective_bundle_aot_threads(.Some(1u32), .None) == .Some(1u32)
+        assert effective_bundle_aot_threads(.Some(1u32), .Some(8u32)) == .Some(1u32)
+        assert effective_bundle_aot_threads(.Some(0u32), .None) == .Some(auto_t)
+
+        // Sequential vs parallel aot-prewarm via CLI and PORT_AOT_THREADS produce identical .aot bytes.
+        // Place two disjoint functions in `.text`: entry at +0x1000 and unreferenced at +0x1010.
+        let code_buf = std.bytes.Bytes.new()
+        code_buf.resize(0x20u64, 0xCCu8)
+        let cs = code_buf.slice_mut(0u64, 0x20u64)
+        port_bytes.write_bytes(mut cs, 0x00u64, b"\xB8\x2A\x00\x00\x00\xC3")?
+        port_bytes.write_bytes(mut cs, 0x10u64, b"\xB8\x07\x00\x00\x00\xC3")?
+        write_bin("/bin/par.exe", make_test_pe_with_sections(code_buf.view_of(), b"")?)?
+        write_txt("/prof/par.tsv", "# comment\n0x1000\t10\n0x1010\t250\n0x99999\t5\n")?
+
+        let r1 = run_args(["aot-prewarm", "/bin/par.exe", "--out", "/out/t1.aot", "--aot-threads", "1", "--profile", "/prof/par.tsv", "--json"])
+        std.r#test.assert_msg(r1.exit_code == 0, "aot-prewarm t1 failed: ${r1.stdout}\n${r1.stderr}")
+        let e1 = factory_json.parse_envelope(r1.stdout)?
+        assert e1.data.get("threads") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert e1.data.get("profile_entries") is .Some(v) && v.as_u64() == .Some(3u64)
+        assert e1.data.get("roots_profile") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert e1.data.get("blocks_compiled") is .Some(v) && (v.as_u64() ?? 0u64) >= 2u64
+
+        // Confirm without --profile the second block at +0x1010 is not seeded as a profile root.
+        let r_np = run_args(["aot-prewarm", "/bin/par.exe", "--dry-run", "--json"])
+        assert r_np.exit_code == 0
+        let e_np = factory_json.parse_envelope(r_np.stdout)?
+        assert e_np.data.get("roots_profile") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert e_np.data.get("threads") is .Some(v) && v.as_u64() == .Some(1u64)
+
+        // Parallel invocation via --aot-threads 4.
+        let r4 = run_args(["aot-prewarm", "/bin/par.exe", "--out", "/out/t4.aot", "--aot-threads", "4", "--profile", "/prof/par.tsv", "--json"])
+        std.r#test.assert_msg(r4.exit_code == 0, "aot-prewarm t4 failed: ${r4.stdout}\n${r4.stderr}")
+        let e4 = factory_json.parse_envelope(r4.stdout)?
+        assert e4.data.get("threads") is .Some(v) && v.as_u64() == .Some(4u64)
+        assert std.sys.Fs.read("/out/t1.aot")? == std.sys.Fs.read("/out/t4.aot")?
+
+        // Parallel invocation via PORT_AOT_THREADS env default (and CLI override back to 1).
+        std.sys.Env.Test.set("PORT_AOT_THREADS", "3")
+        assert resolve_env_aot_threads()? == .Some(3u32)
+        let r_env = run_args(["aot-prewarm", "/bin/par.exe", "--out", "/out/tenv.aot", "--profile", "/prof/par.tsv", "--json"])
+        assert r_env.exit_code == 0
+        let e_env = factory_json.parse_envelope(r_env.stdout)?
+        assert e_env.data.get("threads") is .Some(v) && v.as_u64() == .Some(3u64)
+        assert std.sys.Fs.read("/out/t1.aot")? == std.sys.Fs.read("/out/tenv.aot")?
+
+        let r_ovr = run_args(["aot-prewarm", "/bin/par.exe", "--dry-run", "--aot-threads", "1", "--json"])
+        assert r_ovr.exit_code == 0
+        assert factory_json.parse_envelope(r_ovr.stdout)?.data.get("threads") is .Some(v) && v.as_u64() == .Some(1u64)
+
+        // Invalid PORT_AOT_THREADS, invalid/duplicate --aot-threads, and symlinked/duplicate --profile fail with exit 2.
+        std.sys.Env.Test.set("PORT_AOT_THREADS", "nope")
+        assert run_args(["aot-prewarm", "/bin/par.exe", "--dry-run"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        std.sys.Env.Test.set("PORT_AOT_THREADS", "")
+        assert run_args(["aot-prewarm", "/bin/par.exe", "--dry-run", "--aot-threads", "abc"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-prewarm", "/bin/par.exe", "--dry-run", "--aot-threads", "2", "--aot-threads", "4"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-prewarm", "/bin/par.exe", "--dry-run", "--profile", "/prof/par.tsv", "--profile", "/prof/par.tsv"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        std.sys.Fs.symlink("/prof/par.tsv", "/prof/link.tsv")?
+        assert run_args(["aot-prewarm", "/bin/par.exe", "--dry-run", "--profile", "/prof/link.tsv"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // Parse check for bundle-app --aot-threads (including duplicate).
+        let p_ba = parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--aot-threads", "6"])?
+        assert p_ba.command is .BundleApp { args: ba } && ba.aot_threads == .Some(6u32) && ba.static_exe_base.is_none()
+        assert (try parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--aot-threads", "2", "--aot-threads", "4"])).is_err()
+        assert (try parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--aot-threads", "bad"])).is_err()
+    }
+}
+
+test "bundle-app static-exe-base flag and preferred_macos_exe_base_for_pe wiring" {
+    // Parse and validation matching port-loader: 0x-prefixed, 64 KiB-aligned, [4 GiB, 128 TiB), requires --static-aot.
+    let p_ok = parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--static-aot", "--static-exe-base", "0X8140_000000"])?
+    assert p_ok.command is .BundleApp { args: ba } && ba.static_exe_base == .Some("0x8140000000")
+    // Flag order independence: --static-exe-base before --static-aot.
+    let p_rev = parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--static-exe-base", "0x100000000", "--static-aot"])?
+    assert p_rev.command is .BundleApp { args: ba_rev } && ba_rev.static_exe_base == .Some("0x100000000")
+    // Missing --static-aot, non-0x, unaligned, below 4 GiB, at/above 128 TiB, duplicate.
+    assert (try parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--static-exe-base", "0x8140000000"])).is_err()
+    assert (try parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--static-aot", "--static-exe-base", "555124523008"])).is_err()
+    assert (try parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--static-aot", "--static-exe-base", "0x8140001000"])).is_err()
+    assert (try parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--static-aot", "--static-exe-base", "0x80000000"])).is_err()
+    assert (try parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--static-aot", "--static-exe-base", "0x800000000000"])).is_err()
+    assert (try parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--static-aot", "--static-exe-base", "0x100000000", "--static-exe-base", "0x200000000"])).is_err()
+
+    provide { std.sys.MemFs } {
+        let big: u32 = 64u32 * 1024u32 * 1024u32
+        write_bin("/pe/big_ok.exe", make_reloc_pe_for_base_test(0x1_4000_0000u64, big, 0x0022u16, 0x0040u16, .Some(0xA010u16))?)?
+        write_bin("/pe/small.exe", make_reloc_pe_for_base_test(0x1_4000_0000u64, 16u32 * 1024u32 * 1024u32, 0x0022u16, 0x0040u16, .Some(0xA010u16))?)?
+        write_bin("/pe/non_dir64.exe", make_reloc_pe_for_base_test(0x1_4000_0000u64, big, 0x0022u16, 0x0040u16, .Some(0x3010u16))?)?
+        write_bin("/pe/already_high.exe", make_reloc_pe_for_base_test(0x81_4000_0000u64, big, 0x0022u16, 0x0040u16, .Some(0xA010u16))?)?
+
+        assert resolve_bundle_static_exe_base(true, .None, "/pe/big_ok.exe") == .Some(factory_bundle.HIGH_MACOS_EXE_BASE)
+        assert resolve_bundle_static_exe_base(false, .None, "/pe/big_ok.exe").is_none()
+        assert resolve_bundle_static_exe_base(true, .Some("0x9000000000"), "/pe/small.exe") == .Some("0x9000000000")
+        assert resolve_bundle_static_exe_base(true, .None, "/pe/small.exe").is_none()
+        assert resolve_bundle_static_exe_base(true, .None, "/pe/non_dir64.exe").is_none()
+        assert resolve_bundle_static_exe_base(true, .None, "/pe/already_high.exe").is_none()
+        assert resolve_bundle_static_exe_base(true, .None, "/pe/missing.exe").is_none()
+
+        // Non-static args never emit --static-exe-base even if passed to helper.
+        let disk_args = build_bundle_prewarm_args("/m.toml", "/g", "/s", false, .None, .Some(1u32), .Some("0x8140000000"))
+        assert !disk_args.contains("--static-exe-base")
+        assert disk_args.contains("--aot-threads") && disk_args[disk_args.len() - 1] == "1"
+    }
+}
+
+test "aot-coverage reports profile RVA and weighted-hit residuals" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        write_bin("/bin/cov.exe", make_test_pe_with_sections(b"\xB8\x01\x00\x00\x00\xC3", b"")?)?
+        write_bin("/aot/cov.aot", make_test_aot("cov.exe", 0x1_4000_0000u64)?)?
+        // 0x1000 is covered (70 hits); 0x2000 (25 hits) and 0x3000 (5 hits) are missing.
+        write_txt("/prof/cov.tsv", "0x1000\t70\n0x3000\t5\n0x2000\t25\n")?
+        write_txt("/prof/full.tsv", "0x1000\t42\n")?
+
+        let rj = run_args(["aot-coverage", "/bin/cov.exe", "--aot", "/aot/cov.aot", "--profile", "/prof/cov.tsv", "--max-residuals", "1", "--json"])
+        std.r#test.assert_msg(rj.exit_code == 0, "aot-coverage profile json failed: ${rj.stdout}\n${rj.stderr}")
+        let env = factory_json.parse_envelope(rj.stdout)?
+        assert env.data.get("profile_path") is .Some(v) && v.as_str() == .Some("/prof/cov.tsv")
+        assert env.data.get("profile") is .Some(po)
+            && po.get("total_rvas") is .Some(tr) && tr.as_u64() == .Some(3u64)
+            && po.get("covered_rvas") is .Some(cr) && cr.as_u64() == .Some(1u64)
+            && po.get("missing_rvas") is .Some(mr) && mr.as_u64() == .Some(2u64)
+            && po.get("total_hits") is .Some(th) && th.as_u64() == .Some(100u64)
+            && po.get("covered_hits") is .Some(ch) && ch.as_u64() == .Some(70u64)
+            && po.get("missing_hits") is .Some(mh) && mh.as_u64() == .Some(30u64)
+            && po.get("rebuild_needed") is .Some(rn) && rn.as_bool() == .Some(true)
+            && po.get("missing_truncated") is .Some(mt) && mt.as_bool() == .Some(true)
+            && po.get("missing_entries") is .Some(me) && me.as_array() is .Some(items)
+            && items.len() == 1u64
+            && items[0].get("rva") is .Some(hr) && hr.as_str() == .Some("0x2000")
+            && items[0].get("hits") is .Some(hh) && hh.as_u64() == .Some(25u64)
+
+        let rt = run_args(["aot-coverage", "/bin/cov.exe", "--aot", "/aot/cov.aot", "--profile", "/prof/cov.tsv"])
+        assert rt.exit_code == 0
+        assert rt.stdout.contains("profile_rvas    : 1 / 3")
+        assert rt.stdout.contains("profile_hits    : 70 / 100")
+        assert rt.stdout.contains("0x2000 (25)")
+
+        let rtsv = run_args(["aot-coverage", "/bin/cov.exe", "--aot", "/aot/cov.aot", "--profile", "/prof/cov.tsv", "--tsv"])
+        assert rtsv.exit_code == 0
+        let tlines = rtsv.stdout.lines()
+        assert tlines.len() >= 2u64
+        assert tlines[0].contains("profile_missing_hits")
+        assert tlines[1].ends_with("\t3\t1\t2\t100\t70\t30")
+
+        // --strict fails when profile has missing RVAs and succeeds when fully covered.
+        let r_strict_fail = run_args(["aot-coverage", "/bin/cov.exe", "--aot", "/aot/cov.aot", "--profile", "/prof/cov.tsv", "--strict", "--json"])
+        assert r_strict_fail.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert r_strict_fail.stdout.contains("missing_profile_rvas=2")
+        assert run_args(["aot-coverage", "/bin/cov.exe", "--aot", "/aot/cov.aot", "--profile", "/prof/full.tsv", "--strict"]).exit_code == 0
+
+        // Missing profile and duplicate --profile exit 2.
+        assert run_args(["aot-coverage", "/bin/cov.exe", "--aot", "/aot/cov.aot", "--profile", "/prof/nope.tsv"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-coverage", "/bin/cov.exe", "--aot", "/aot/cov.aot", "--profile", "/prof/full.tsv", "--profile", "/prof/cov.tsv"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+    }
+}
+
+test "aot-sweep evicts expired and over-cap files while preserving active temps" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        let day: i64 = 24i64 * 3600i64
+        let sec_ns: i64 = 1_000_000_000i64
+        let now_s: i64 = 100i64 * day
+        std.sys.Clock.TestControl.advance(std.time.seconds(now_s))
+
+        let dir = "/cache/aot"
+        let old_aot = "$dir/old.aot"
+        let fresh_aot = "$dir/fresh.aot"
+        let old_tsv = "$dir/profile/old.tsv"
+        let orphan_tmp = "$dir/orphan.aot.tmp-1-1"
+        let active_tmp = "$dir/active.aot.tmp-1-2"
+        write_txt(old_aot, "1234567890")?
+        write_txt(fresh_aot, "1234567890")?
+        write_txt(old_tsv, "0x1000\t1\n")?
+        write_txt(orphan_tmp, "12345")?
+        write_txt(active_tmp, "12345")?
+
+        let omit = std.sys.FileTime.Omit
+        std.sys.Fs.set_times_nofollow(old_aot, omit, .At { value: std.time.Timestamp { ns: (now_s - 31i64 * day) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(fresh_aot, omit, .At { value: std.time.Timestamp { ns: (now_s - 2i64 * day) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(old_tsv, omit, .At { value: std.time.Timestamp { ns: (now_s - 40i64 * day) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(orphan_tmp, omit, .At { value: std.time.Timestamp { ns: (now_s - 7200i64) * sec_ns } })?
+        std.sys.Fs.set_times_nofollow(active_tmp, omit, .At { value: std.time.Timestamp { ns: (now_s - 60i64) * sec_ns } })?
+
+        // Defaults (4 GiB, 30 days) with PORT_AOT_DIR resolution and alias sweep-aot.
+        std.sys.Env.Test.set("PORT_AOT_DIR", dir)
+        let r1 = run_args(["sweep-aot", "--json"])
+        std.r#test.assert_msg(r1.exit_code == 0, "aot-sweep failed: ${r1.stdout}\n${r1.stderr}")
+        let e1 = factory_json.parse_envelope(r1.stdout)?
+        assert e1.command == "aot-sweep"
+        assert e1.data.get("max_gb") is .Some(v) && v.as_u64() == .Some(4u64)
+        assert e1.data.get("max_bytes") is .Some(v) && v.as_u64() == .Some(x86_aot_cache.DEFAULT_LRU_MAX_BYTES)
+        assert e1.data.get("max_days") is .Some(v) && v.as_u64() == .Some(30u64)
+        assert e1.data.get("max_age_secs") is .Some(v) && v.as_u64() == .Some(x86_aot_cache.DEFAULT_LRU_MAX_AGE_SECS)
+        assert e1.data.get("removed_files") is .Some(v) && v.as_u64() == .Some(3u64)
+        assert e1.data.get("removed_orphan_temps") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert e1.data.get("preserved_active_temps") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert e1.data.get("kept_files") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert !std.sys.Fs.exists(old_aot)? && !std.sys.Fs.exists(old_tsv)? && !std.sys.Fs.exists(orphan_tmp)?
+        assert std.sys.Fs.exists(fresh_aot)? && std.sys.Fs.exists(active_tmp)?
+
+        // Explicit --aot-dir and --max-gb 0 evicts fresh_aot while still keeping active_tmp.
+        let r2 = run_args(["aot-sweep", "--aot-dir", dir.clone(), "--max-gb", "0", "--max-days", "7"])
+        assert r2.exit_code == 0
+        assert r2.stdout.contains("AOT Cache Sweep: /cache/aot")
+        assert r2.stdout.contains("active_temps_preserved=1")
+        assert !std.sys.Fs.exists(fresh_aot)?
+        assert std.sys.Fs.exists(active_tmp)?
+
+        // Symlinked cache dir, duplicate flags, and overflow fail with exit 2.
+        std.sys.Fs.symlink(dir, "/cache/sym")?
+        assert run_args(["aot-sweep", "/cache/sym"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-sweep", "--aot-dir", dir.clone(), dir.clone()]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-sweep", "--max-gb", "1", "--max-gb", "2"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-sweep", "--max-days", "1", "--max-days", "2"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-sweep", "--max-gb", "18446744073709551615"]).exit_code == factory_json.exit_codes.USAGE_ERROR
     }
 }
