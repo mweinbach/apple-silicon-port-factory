@@ -1,0 +1,975 @@
+/// `opengl32.dll` export registry registration and Win64 ABI dispatch for all
+/// 89 supported WGL (18) and Core OpenGL (71) procedures.
+///
+/// Under the `x86_interp.InterpStop.HostCall` convention:
+/// - Integer/pointer arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, `r9`.
+/// - Floating-point arguments `0..=3` arrive in `xmm0..xmm3` (low 32 bits for
+///   `GLfloat`, all 64 bits for `GLdouble`, e.g. `glClearColor` in `xmm0..3`,
+///   `glClearDepth` in `xmm0`, `glTexParameterf` in `xmm2`, `glUniform1f..4f`
+///   starting at `xmm1` with `glUniform4f`'s 5th parameter `v3` at `[rsp+0x20]`).
+/// - Stack argument `4 + k` (`k >= 0`) lives at `[rsp + 0x20 + k * 8]` and is
+///   read strictly unaligned via `port_guest_mem`.
+namespace win32_opengl32
+
+/// Canonical lowercase DLL module name registered in `win32_abi_core.DllRegistry`.
+pub const OPENGL32_DLL: str = "opengl32.dll"
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Total number of exported/resolvable WGL (18) and Core GL (71) procedures.
+pub const OPENGL32_EXPORT_COUNT: u64 = 89
+
+/// Exclusive upper bound of the default synthetic dispatch VA band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (OPENGL32_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exact case-sensitive export / `wglGetProcAddress` names (`0..89`).
+pub const OPENGL32_EXPORT_NAMES: [str; 89] = [
+    // WGL (0..18)
+    "wglCreateContext"
+    "wglCreateContextAttribsARB"
+    "wglDeleteContext"
+    "wglMakeCurrent"
+    "wglGetCurrentContext"
+    "wglGetCurrentDC"
+    "wglGetProcAddress"
+    "wglShareLists"
+    "wglSwapBuffers"
+    "wglSwapIntervalEXT"
+    "wglGetSwapIntervalEXT"
+    "wglChoosePixelFormatARB"
+    "wglGetPixelFormatAttribivARB"
+    "wglGetExtensionsStringARB"
+    "wglDescribePixelFormat"
+    "wglChoosePixelFormat"
+    "wglSetPixelFormat"
+    "wglGetPixelFormat"
+    // Core GL (18..89)
+    "glGetError"
+    "glGetString"
+    "glGetStringi"
+    "glGetIntegerv"
+    "glGetFloatv"
+    "glGetBooleanv"
+    "glViewport"
+    "glScissor"
+    "glClearColor"
+    "glClearDepth"
+    "glClear"
+    "glEnable"
+    "glDisable"
+    "glIsEnabled"
+    "glCullFace"
+    "glFrontFace"
+    "glBlendFunc"
+    "glBlendFuncSeparate"
+    "glDepthFunc"
+    "glDepthMask"
+    "glColorMask"
+    "glGenBuffers"
+    "glDeleteBuffers"
+    "glBindBuffer"
+    "glBufferData"
+    "glBufferSubData"
+    "glGenTextures"
+    "glDeleteTextures"
+    "glBindTexture"
+    "glActiveTexture"
+    "glTexImage2D"
+    "glTexSubImage2D"
+    "glTexParameteri"
+    "glTexParameterf"
+    "glPixelStorei"
+    "glReadPixels"
+    "glGenVertexArrays"
+    "glDeleteVertexArrays"
+    "glBindVertexArray"
+    "glVertexAttribPointer"
+    "glEnableVertexAttribArray"
+    "glDisableVertexAttribArray"
+    "glCreateShader"
+    "glDeleteShader"
+    "glShaderSource"
+    "glCompileShader"
+    "glGetShaderiv"
+    "glGetShaderInfoLog"
+    "glCreateProgram"
+    "glDeleteProgram"
+    "glAttachShader"
+    "glLinkProgram"
+    "glGetProgramiv"
+    "glGetProgramInfoLog"
+    "glUseProgram"
+    "glGetUniformLocation"
+    "glUniform1i"
+    "glUniform1f"
+    "glUniform2f"
+    "glUniform3f"
+    "glUniform4f"
+    "glUniform1fv"
+    "glUniform4fv"
+    "glUniformMatrix4fv"
+    "glBindBufferBase"
+    "glDrawArrays"
+    "glDrawElements"
+    "glDispatchCompute"
+    "glMemoryBarrier"
+    "glFlush"
+    "glFinish"
+]
+
+/// Errors returned by `register_exports_at` for invalid `(base, stride)` ranges.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Typed identifier for every export handled by `win32_opengl32`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Export {
+    WglCreateContext
+    WglCreateContextAttribsARB
+    WglDeleteContext
+    WglMakeCurrent
+    WglGetCurrentContext
+    WglGetCurrentDC
+    WglGetProcAddress
+    WglShareLists
+    WglSwapBuffers
+    WglSwapIntervalEXT
+    WglGetSwapIntervalEXT
+    WglChoosePixelFormatARB
+    WglGetPixelFormatAttribivARB
+    WglGetExtensionsStringARB
+    WglDescribePixelFormat
+    WglChoosePixelFormat
+    WglSetPixelFormat
+    WglGetPixelFormat
+    GlGetError
+    GlGetString
+    GlGetStringi
+    GlGetIntegerv
+    GlGetFloatv
+    GlGetBooleanv
+    GlViewport
+    GlScissor
+    GlClearColor
+    GlClearDepth
+    GlClear
+    GlEnable
+    GlDisable
+    GlIsEnabled
+    GlCullFace
+    GlFrontFace
+    GlBlendFunc
+    GlBlendFuncSeparate
+    GlDepthFunc
+    GlDepthMask
+    GlColorMask
+    GlGenBuffers
+    GlDeleteBuffers
+    GlBindBuffer
+    GlBufferData
+    GlBufferSubData
+    GlGenTextures
+    GlDeleteTextures
+    GlBindTexture
+    GlActiveTexture
+    GlTexImage2D
+    GlTexSubImage2D
+    GlTexParameteri
+    GlTexParameterf
+    GlPixelStorei
+    GlReadPixels
+    GlGenVertexArrays
+    GlDeleteVertexArrays
+    GlBindVertexArray
+    GlVertexAttribPointer
+    GlEnableVertexAttribArray
+    GlDisableVertexAttribArray
+    GlCreateShader
+    GlDeleteShader
+    GlShaderSource
+    GlCompileShader
+    GlGetShaderiv
+    GlGetShaderInfoLog
+    GlCreateProgram
+    GlDeleteProgram
+    GlAttachShader
+    GlLinkProgram
+    GlGetProgramiv
+    GlGetProgramInfoLog
+    GlUseProgram
+    GlGetUniformLocation
+    GlUniform1i
+    GlUniform1f
+    GlUniform2f
+    GlUniform3f
+    GlUniform4f
+    GlUniform1fv
+    GlUniform4fv
+    GlUniformMatrix4fv
+    GlBindBufferBase
+    GlDrawArrays
+    GlDrawElements
+    GlDispatchCompute
+    GlMemoryBarrier
+    GlFlush
+    GlFinish
+}
+
+/// Zero-based slot index (`0..89`) for `export`.
+pub fn Export.index(export: Export) -> u64 {
+    match export {
+        .WglCreateContext => 0u64
+        .WglCreateContextAttribsARB => 1u64
+        .WglDeleteContext => 2u64
+        .WglMakeCurrent => 3u64
+        .WglGetCurrentContext => 4u64
+        .WglGetCurrentDC => 5u64
+        .WglGetProcAddress => 6u64
+        .WglShareLists => 7u64
+        .WglSwapBuffers => 8u64
+        .WglSwapIntervalEXT => 9u64
+        .WglGetSwapIntervalEXT => 10u64
+        .WglChoosePixelFormatARB => 11u64
+        .WglGetPixelFormatAttribivARB => 12u64
+        .WglGetExtensionsStringARB => 13u64
+        .WglDescribePixelFormat => 14u64
+        .WglChoosePixelFormat => 15u64
+        .WglSetPixelFormat => 16u64
+        .WglGetPixelFormat => 17u64
+        .GlGetError => 18u64
+        .GlGetString => 19u64
+        .GlGetStringi => 20u64
+        .GlGetIntegerv => 21u64
+        .GlGetFloatv => 22u64
+        .GlGetBooleanv => 23u64
+        .GlViewport => 24u64
+        .GlScissor => 25u64
+        .GlClearColor => 26u64
+        .GlClearDepth => 27u64
+        .GlClear => 28u64
+        .GlEnable => 29u64
+        .GlDisable => 30u64
+        .GlIsEnabled => 31u64
+        .GlCullFace => 32u64
+        .GlFrontFace => 33u64
+        .GlBlendFunc => 34u64
+        .GlBlendFuncSeparate => 35u64
+        .GlDepthFunc => 36u64
+        .GlDepthMask => 37u64
+        .GlColorMask => 38u64
+        .GlGenBuffers => 39u64
+        .GlDeleteBuffers => 40u64
+        .GlBindBuffer => 41u64
+        .GlBufferData => 42u64
+        .GlBufferSubData => 43u64
+        .GlGenTextures => 44u64
+        .GlDeleteTextures => 45u64
+        .GlBindTexture => 46u64
+        .GlActiveTexture => 47u64
+        .GlTexImage2D => 48u64
+        .GlTexSubImage2D => 49u64
+        .GlTexParameteri => 50u64
+        .GlTexParameterf => 51u64
+        .GlPixelStorei => 52u64
+        .GlReadPixels => 53u64
+        .GlGenVertexArrays => 54u64
+        .GlDeleteVertexArrays => 55u64
+        .GlBindVertexArray => 56u64
+        .GlVertexAttribPointer => 57u64
+        .GlEnableVertexAttribArray => 58u64
+        .GlDisableVertexAttribArray => 59u64
+        .GlCreateShader => 60u64
+        .GlDeleteShader => 61u64
+        .GlShaderSource => 62u64
+        .GlCompileShader => 63u64
+        .GlGetShaderiv => 64u64
+        .GlGetShaderInfoLog => 65u64
+        .GlCreateProgram => 66u64
+        .GlDeleteProgram => 67u64
+        .GlAttachShader => 68u64
+        .GlLinkProgram => 69u64
+        .GlGetProgramiv => 70u64
+        .GlGetProgramInfoLog => 71u64
+        .GlUseProgram => 72u64
+        .GlGetUniformLocation => 73u64
+        .GlUniform1i => 74u64
+        .GlUniform1f => 75u64
+        .GlUniform2f => 76u64
+        .GlUniform3f => 77u64
+        .GlUniform4f => 78u64
+        .GlUniform1fv => 79u64
+        .GlUniform4fv => 80u64
+        .GlUniformMatrix4fv => 81u64
+        .GlBindBufferBase => 82u64
+        .GlDrawArrays => 83u64
+        .GlDrawElements => 84u64
+        .GlDispatchCompute => 85u64
+        .GlMemoryBarrier => 86u64
+        .GlFlush => 87u64
+        .GlFinish => 88u64
+    }
+}
+
+/// Resolve a zero-based slot index back to `Export`.
+pub fn Export.from_index(idx: u64) -> Option<Export> {
+    match idx {
+        0u64 => .Some(.WglCreateContext)
+        1u64 => .Some(.WglCreateContextAttribsARB)
+        2u64 => .Some(.WglDeleteContext)
+        3u64 => .Some(.WglMakeCurrent)
+        4u64 => .Some(.WglGetCurrentContext)
+        5u64 => .Some(.WglGetCurrentDC)
+        6u64 => .Some(.WglGetProcAddress)
+        7u64 => .Some(.WglShareLists)
+        8u64 => .Some(.WglSwapBuffers)
+        9u64 => .Some(.WglSwapIntervalEXT)
+        10u64 => .Some(.WglGetSwapIntervalEXT)
+        11u64 => .Some(.WglChoosePixelFormatARB)
+        12u64 => .Some(.WglGetPixelFormatAttribivARB)
+        13u64 => .Some(.WglGetExtensionsStringARB)
+        14u64 => .Some(.WglDescribePixelFormat)
+        15u64 => .Some(.WglChoosePixelFormat)
+        16u64 => .Some(.WglSetPixelFormat)
+        17u64 => .Some(.WglGetPixelFormat)
+        18u64 => .Some(.GlGetError)
+        19u64 => .Some(.GlGetString)
+        20u64 => .Some(.GlGetStringi)
+        21u64 => .Some(.GlGetIntegerv)
+        22u64 => .Some(.GlGetFloatv)
+        23u64 => .Some(.GlGetBooleanv)
+        24u64 => .Some(.GlViewport)
+        25u64 => .Some(.GlScissor)
+        26u64 => .Some(.GlClearColor)
+        27u64 => .Some(.GlClearDepth)
+        28u64 => .Some(.GlClear)
+        29u64 => .Some(.GlEnable)
+        30u64 => .Some(.GlDisable)
+        31u64 => .Some(.GlIsEnabled)
+        32u64 => .Some(.GlCullFace)
+        33u64 => .Some(.GlFrontFace)
+        34u64 => .Some(.GlBlendFunc)
+        35u64 => .Some(.GlBlendFuncSeparate)
+        36u64 => .Some(.GlDepthFunc)
+        37u64 => .Some(.GlDepthMask)
+        38u64 => .Some(.GlColorMask)
+        39u64 => .Some(.GlGenBuffers)
+        40u64 => .Some(.GlDeleteBuffers)
+        41u64 => .Some(.GlBindBuffer)
+        42u64 => .Some(.GlBufferData)
+        43u64 => .Some(.GlBufferSubData)
+        44u64 => .Some(.GlGenTextures)
+        45u64 => .Some(.GlDeleteTextures)
+        46u64 => .Some(.GlBindTexture)
+        47u64 => .Some(.GlActiveTexture)
+        48u64 => .Some(.GlTexImage2D)
+        49u64 => .Some(.GlTexSubImage2D)
+        50u64 => .Some(.GlTexParameteri)
+        51u64 => .Some(.GlTexParameterf)
+        52u64 => .Some(.GlPixelStorei)
+        53u64 => .Some(.GlReadPixels)
+        54u64 => .Some(.GlGenVertexArrays)
+        55u64 => .Some(.GlDeleteVertexArrays)
+        56u64 => .Some(.GlBindVertexArray)
+        57u64 => .Some(.GlVertexAttribPointer)
+        58u64 => .Some(.GlEnableVertexAttribArray)
+        59u64 => .Some(.GlDisableVertexAttribArray)
+        60u64 => .Some(.GlCreateShader)
+        61u64 => .Some(.GlDeleteShader)
+        62u64 => .Some(.GlShaderSource)
+        63u64 => .Some(.GlCompileShader)
+        64u64 => .Some(.GlGetShaderiv)
+        65u64 => .Some(.GlGetShaderInfoLog)
+        66u64 => .Some(.GlCreateProgram)
+        67u64 => .Some(.GlDeleteProgram)
+        68u64 => .Some(.GlAttachShader)
+        69u64 => .Some(.GlLinkProgram)
+        70u64 => .Some(.GlGetProgramiv)
+        71u64 => .Some(.GlGetProgramInfoLog)
+        72u64 => .Some(.GlUseProgram)
+        73u64 => .Some(.GlGetUniformLocation)
+        74u64 => .Some(.GlUniform1i)
+        75u64 => .Some(.GlUniform1f)
+        76u64 => .Some(.GlUniform2f)
+        77u64 => .Some(.GlUniform3f)
+        78u64 => .Some(.GlUniform4f)
+        79u64 => .Some(.GlUniform1fv)
+        80u64 => .Some(.GlUniform4fv)
+        81u64 => .Some(.GlUniformMatrix4fv)
+        82u64 => .Some(.GlBindBufferBase)
+        83u64 => .Some(.GlDrawArrays)
+        84u64 => .Some(.GlDrawElements)
+        85u64 => .Some(.GlDispatchCompute)
+        86u64 => .Some(.GlMemoryBarrier)
+        87u64 => .Some(.GlFlush)
+        88u64 => .Some(.GlFinish)
+        _ => .None
+    }
+}
+
+/// Return the exact case-sensitive PE32+ export / WGL proc name.
+pub fn Export.name(export: Export) -> str {
+    OPENGL32_EXPORT_NAMES[export.index()].clone()
+}
+
+/// Look up an `Export` by exact case-sensitive symbol name.
+pub fn Export.from_name(name: str) -> Option<Export> {
+    for i in 0u64..OPENGL32_EXPORT_COUNT {
+        if OPENGL32_EXPORT_NAMES[i] == name {
+            return Export.from_index(i)
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch thunk VA (`DISPATCH_BASE + index * 16`).
+pub fn Export.va(export: Export) -> u64 {
+    DISPATCH_BASE + (export.index() * DISPATCH_STRIDE)
+}
+
+/// Return the deterministic thunk VA for `name`, or `0` if unsupported.
+pub fn proc_va(name: str) -> u64 {
+    match Export.from_name(name) {
+        .Some(exp) => exp.va()
+        .None => 0u64
+    }
+}
+
+/// Decode a synthetic dispatch thunk VA back to `Export` (`.None` if out of
+/// range or not `DISPATCH_STRIDE`-aligned).
+pub fn Export.from_va(va: u64) -> Option<Export> {
+    if va < DISPATCH_BASE || va >= DISPATCH_END {
+        return .None
+    }
+    let delta = va - DISPATCH_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 {
+        return .None
+    }
+    Export.from_index(delta / DISPATCH_STRIDE)
+}
+
+/// Return `true` iff `va` is a valid aligned dispatch slot in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    Export.from_va(va).is_some()
+}
+
+/// Register all 89 `opengl32.dll` exports in `reg` at `base + i * stride`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let span = try { port_bytes.checked_mul_u64(OPENGL32_EXPORT_COUNT - 1u64, stride)? } catch {
+        _ => fail .AddressOverflow
+    }
+    let _ = try { port_bytes.checked_add_u64(base, span)? } catch {
+        _ => fail .AddressOverflow
+    }
+    for i in 0u64..OPENGL32_EXPORT_COUNT {
+        let name = OPENGL32_EXPORT_NAMES[i]
+        let target = base + (i * stride)
+        reg.register_export(OPENGL32_DLL, .Name(name.clone()), .FnPtr(target))
+    }
+}
+
+/// Register all 89 `opengl32.dll` exports in `reg` at `DISPATCH_BASE` (stride 16).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..OPENGL32_EXPORT_COUNT {
+        let name = OPENGL32_EXPORT_NAMES[i]
+        let target = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        reg.register_export(OPENGL32_DLL, .Name(name.clone()), .FnPtr(target))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 argument snapshot (72 bytes; intentionally non-`Copy`)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer call registers (`rcx..r9`, `rsp`) plus the low 64
+/// IEEE-754 bits of `xmm0..xmm3` (supports both `f32` and `f64` parameters).
+///
+/// Stack argument `4 + k` (`k >= 0`) lives at `[rsp + 0x20 + k * 8]`.
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+    pub xmm0: u64 = 0
+    pub xmm1: u64 = 0
+    pub xmm2: u64 = 0
+    pub xmm3: u64 = 0
+}
+
+/// Construct `Win64Args` from integer registers and `rsp` (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx: rcx, rdx: rdx, r8: r8, r9: r9, rsp: rsp }
+}
+
+/// Construct `Win64Args` with explicit low-64-bit `xmm0..xmm3` values.
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args {
+        rcx: rcx
+        rdx: rdx
+        r8: r8
+        r9: r9
+        rsp: rsp
+        xmm0: xmm0
+        xmm1: xmm1
+        xmm2: xmm2
+        xmm3: xmm3
+    }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 {
+        0u64
+    } else {
+        (try port_bytes.checked_add_u64(rsp, 8u64)).ok() ?? 0u64
+    }
+    Win64Args { rcx: rcx, rdx: rdx, r8: r8, r9: r9, rsp: adj }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` (capturing `xmm0..xmm3` low 64 bits).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn low_i32(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+priv fn low_u8(v: u64) -> u8 {
+    (v & 0xFFu64).to_u8()
+}
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+/// Read Win64 stack argument `4 + k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn Win64Args.try_stack_arg(a: Win64Args, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 {
+        return .None
+    }
+    let k_off = (try port_bytes.checked_mul_u64(k, 8u64)).ok()?
+    let disp = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, k_off)).ok()?
+    let va = (try port_bytes.checked_add_u64(a.rsp, disp)).ok()?
+    guest_rd_u64(va)
+}
+
+/// Read 0-based Win64 argument (`0..3` from `rcx..r9`, `4 + k` from `[rsp + 0x20 + k * 8]`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.try_stack_arg(index - 4u64) ?? 0u64
+    }
+}
+
+/// Decode the low 32 IEEE-754 bits of `xmm<reg>` (`0..=3`) as `f32`.
+pub fn Win64Args.xmm_f32(a: Win64Args, reg: u64) -> f32 {
+    let bits: u64 = match reg {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => 0u64
+    }
+    std.f32.from_bits(low_u32(bits))
+}
+
+/// Decode all 64 IEEE-754 bits of `xmm<reg>` (`0..=3`) as `f64`.
+pub fn Win64Args.xmm_f64(a: Win64Args, reg: u64) -> f64 {
+    let bits: u64 = match reg {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => 0u64
+    }
+    std.f64.from_bits(bits)
+}
+
+/// Decode the low 32 IEEE-754 bits of stack slot `4 + k` as `f32`.
+pub fn Win64Args.stack_f32(a: Win64Args, k: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    std.f32.from_bits(low_u32(a.try_stack_arg(k) ?? 0u64))
+}
+
+// ---------------------------------------------------------------------------
+// Export dispatch
+// ---------------------------------------------------------------------------
+
+/// Dispatch one `Export` with Win64 arguments and return the `RAX` value.
+pub fn dispatch_export_id(
+    mut st: OpenGl32State,
+    export: Export,
+    a: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, WglPresentHook } {
+    match export {
+        .WglCreateContext => wgl_create_context(mut st, a.rcx)
+        .WglCreateContextAttribsARB => wgl_create_context_attribs_arb(mut st, a.rcx, a.rdx, a.r8)
+        .WglDeleteContext => i32_to_rax(wgl_delete_context(mut st, a.rcx))
+        .WglMakeCurrent => i32_to_rax(wgl_make_current(mut st, a.rcx, a.rdx))
+        .WglGetCurrentContext => wgl_get_current_context(st)
+        .WglGetCurrentDC => wgl_get_current_dc(st)
+        .WglGetProcAddress => wgl_get_proc_address(st, a.rcx)
+        .WglShareLists => i32_to_rax(wgl_share_lists(mut st, a.rcx, a.rdx))
+        .WglSwapBuffers => i32_to_rax(wgl_swap_buffers(st, a.rcx))
+        .WglSwapIntervalEXT => i32_to_rax(wgl_swap_interval_ext(mut st, low_i32(a.rcx)))
+        .WglGetSwapIntervalEXT => i32_to_rax(wgl_get_swap_interval_ext(st))
+        .WglChoosePixelFormatARB => {
+            let formats_va = a.arg(4u64)
+            let num_va = a.arg(5u64)
+            i32_to_rax(wgl_choose_pixel_format_arb(a.rcx, a.rdx, a.r8, low_u32(a.r9), formats_va, num_va))
+        }
+        .WglGetPixelFormatAttribivARB => {
+            let attribs_va = a.arg(4u64)
+            let values_va = a.arg(5u64)
+            i32_to_rax(wgl_get_pixel_format_attribiv_arb(a.rcx, low_i32(a.rdx), low_i32(a.r8), low_u32(a.r9), attribs_va, values_va))
+        }
+        .WglGetExtensionsStringARB => wgl_get_extensions_string_arb(mut st, a.rcx)
+        .WglDescribePixelFormat => i32_to_rax(wgl_describe_pixel_format(a.rcx, low_i32(a.rdx), low_u32(a.r8), a.r9))
+        .WglChoosePixelFormat => i32_to_rax(wgl_choose_pixel_format(a.rcx, a.rdx))
+        .WglSetPixelFormat => i32_to_rax(wgl_set_pixel_format(mut st, a.rcx, low_i32(a.rdx), a.r8))
+        .WglGetPixelFormat => i32_to_rax(wgl_get_pixel_format(st, a.rcx))
+        .GlGetError => gl_get_error(mut st).to_u64()
+        .GlGetString => gl_get_string(mut st, low_u32(a.rcx))
+        .GlGetStringi => gl_get_stringi(mut st, low_u32(a.rcx), low_u32(a.rdx))
+        .GlGetIntegerv => {
+            gl_get_integerv(mut st, low_u32(a.rcx), a.rdx)
+            0u64
+        }
+        .GlGetFloatv => {
+            gl_get_floatv(mut st, low_u32(a.rcx), a.rdx)
+            0u64
+        }
+        .GlGetBooleanv => {
+            gl_get_booleanv(mut st, low_u32(a.rcx), a.rdx)
+            0u64
+        }
+        .GlViewport => {
+            gl_viewport(mut st, low_i32(a.rcx), low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9))
+            0u64
+        }
+        .GlScissor => {
+            gl_scissor(mut st, low_i32(a.rcx), low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9))
+            0u64
+        }
+        .GlClearColor => {
+            gl_clear_color(mut st, a.xmm_f32(0u64), a.xmm_f32(1u64), a.xmm_f32(2u64), a.xmm_f32(3u64))
+            0u64
+        }
+        .GlClearDepth => {
+            gl_clear_depth(mut st, a.xmm_f64(0u64))
+            0u64
+        }
+        .GlClear => {
+            gl_clear(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlEnable => {
+            gl_enable(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlDisable => {
+            gl_disable(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlIsEnabled => gl_is_enabled(mut st, low_u32(a.rcx)).to_u64()
+        .GlCullFace => {
+            gl_cull_face(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlFrontFace => {
+            gl_front_face(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlBlendFunc => {
+            gl_blend_func(mut st, low_u32(a.rcx), low_u32(a.rdx))
+            0u64
+        }
+        .GlBlendFuncSeparate => {
+            gl_blend_func_separate(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9))
+            0u64
+        }
+        .GlDepthFunc => {
+            gl_depth_func(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlDepthMask => {
+            gl_depth_mask(mut st, low_u8(a.rcx))
+            0u64
+        }
+        .GlColorMask => {
+            gl_color_mask(mut st, low_u8(a.rcx), low_u8(a.rdx), low_u8(a.r8), low_u8(a.r9))
+            0u64
+        }
+        .GlGenBuffers => {
+            gl_gen_buffers(mut st, low_i32(a.rcx), a.rdx)
+            0u64
+        }
+        .GlDeleteBuffers => {
+            gl_delete_buffers(mut st, low_i32(a.rcx), a.rdx)
+            0u64
+        }
+        .GlBindBuffer => {
+            gl_bind_buffer(mut st, low_u32(a.rcx), low_u32(a.rdx))
+            0u64
+        }
+        .GlBufferData => {
+            gl_buffer_data(mut st, low_u32(a.rcx), a.rdx.cast_signed(), a.r8, low_u32(a.r9))
+            0u64
+        }
+        .GlBufferSubData => {
+            gl_buffer_sub_data(mut st, low_u32(a.rcx), a.rdx.cast_signed(), a.r8.cast_signed(), a.r9)
+            0u64
+        }
+        .GlGenTextures => {
+            gl_gen_textures(mut st, low_i32(a.rcx), a.rdx)
+            0u64
+        }
+        .GlDeleteTextures => {
+            gl_delete_textures(mut st, low_i32(a.rcx), a.rdx)
+            0u64
+        }
+        .GlBindTexture => {
+            gl_bind_texture(mut st, low_u32(a.rcx), low_u32(a.rdx))
+            0u64
+        }
+        .GlActiveTexture => {
+            gl_active_texture(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlTexImage2D => {
+            let height = low_i32(a.arg(4u64))
+            let border = low_i32(a.arg(5u64))
+            let format = low_u32(a.arg(6u64))
+            let ty = low_u32(a.arg(7u64))
+            let data_va = a.arg(8u64)
+            gl_tex_image_2d(mut st, low_u32(a.rcx), low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9), height, border, format, ty, data_va)
+            0u64
+        }
+        .GlTexSubImage2D => {
+            let width = low_i32(a.arg(4u64))
+            let height = low_i32(a.arg(5u64))
+            let format = low_u32(a.arg(6u64))
+            let ty = low_u32(a.arg(7u64))
+            let pixels_va = a.arg(8u64)
+            gl_tex_sub_image_2d(mut st, low_u32(a.rcx), low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9), width, height, format, ty, pixels_va)
+            0u64
+        }
+        .GlTexParameteri => {
+            gl_tex_parameteri(mut st, low_u32(a.rcx), low_u32(a.rdx), low_i32(a.r8))
+            0u64
+        }
+        .GlTexParameterf => {
+            gl_tex_parameterf(mut st, low_u32(a.rcx), low_u32(a.rdx), a.xmm_f32(2u64))
+            0u64
+        }
+        .GlPixelStorei => {
+            gl_pixel_storei(mut st, low_u32(a.rcx), low_i32(a.rdx))
+            0u64
+        }
+        .GlReadPixels => {
+            let format = low_u32(a.arg(4u64))
+            let ty = low_u32(a.arg(5u64))
+            let data_va = a.arg(6u64)
+            gl_read_pixels(mut st, low_i32(a.rcx), low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9), format, ty, data_va)
+            0u64
+        }
+        .GlGenVertexArrays => {
+            gl_gen_vertex_arrays(mut st, low_i32(a.rcx), a.rdx)
+            0u64
+        }
+        .GlDeleteVertexArrays => {
+            gl_delete_vertex_arrays(mut st, low_i32(a.rcx), a.rdx)
+            0u64
+        }
+        .GlBindVertexArray => {
+            gl_bind_vertex_array(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlVertexAttribPointer => {
+            let stride = low_i32(a.arg(4u64))
+            let pointer = a.arg(5u64)
+            gl_vertex_attrib_pointer(mut st, low_u32(a.rcx), low_i32(a.rdx), low_u32(a.r8), low_u8(a.r9), stride, pointer)
+            0u64
+        }
+        .GlEnableVertexAttribArray => {
+            gl_enable_vertex_attrib_array(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlDisableVertexAttribArray => {
+            gl_disable_vertex_attrib_array(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlCreateShader => gl_create_shader(mut st, low_u32(a.rcx)).to_u64()
+        .GlDeleteShader => {
+            gl_delete_shader(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlShaderSource => {
+            gl_shader_source(mut st, low_u32(a.rcx), low_i32(a.rdx), a.r8, a.r9)
+            0u64
+        }
+        .GlCompileShader => {
+            gl_compile_shader(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlGetShaderiv => {
+            gl_get_shaderiv(mut st, low_u32(a.rcx), low_u32(a.rdx), a.r8)
+            0u64
+        }
+        .GlGetShaderInfoLog => {
+            gl_get_shader_info_log(mut st, low_u32(a.rcx), low_i32(a.rdx), a.r8, a.r9)
+            0u64
+        }
+        .GlCreateProgram => gl_create_program(mut st).to_u64()
+        .GlDeleteProgram => {
+            gl_delete_program(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlAttachShader => {
+            gl_attach_shader(mut st, low_u32(a.rcx), low_u32(a.rdx))
+            0u64
+        }
+        .GlLinkProgram => {
+            gl_link_program(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlGetProgramiv => {
+            gl_get_programiv(mut st, low_u32(a.rcx), low_u32(a.rdx), a.r8)
+            0u64
+        }
+        .GlGetProgramInfoLog => {
+            gl_get_program_info_log(mut st, low_u32(a.rcx), low_i32(a.rdx), a.r8, a.r9)
+            0u64
+        }
+        .GlUseProgram => {
+            gl_use_program(mut st, low_u32(a.rcx))
+            0u64
+        }
+        .GlGetUniformLocation => i32_to_rax(gl_get_uniform_location(mut st, low_u32(a.rcx), a.rdx))
+        .GlUniform1i => {
+            gl_uniform1i(mut st, low_i32(a.rcx), low_i32(a.rdx))
+            0u64
+        }
+        .GlUniform1f => {
+            gl_uniform1f(mut st, low_i32(a.rcx), a.xmm_f32(1u64))
+            0u64
+        }
+        .GlUniform2f => {
+            gl_uniform2f(mut st, low_i32(a.rcx), a.xmm_f32(1u64), a.xmm_f32(2u64))
+            0u64
+        }
+        .GlUniform3f => {
+            gl_uniform3f(mut st, low_i32(a.rcx), a.xmm_f32(1u64), a.xmm_f32(2u64), a.xmm_f32(3u64))
+            0u64
+        }
+        .GlUniform4f => {
+            let v3 = a.stack_f32(0u64)
+            gl_uniform4f(mut st, low_i32(a.rcx), a.xmm_f32(1u64), a.xmm_f32(2u64), a.xmm_f32(3u64), v3)
+            0u64
+        }
+        .GlUniform1fv => {
+            gl_uniform1fv(mut st, low_i32(a.rcx), low_i32(a.rdx), a.r8)
+            0u64
+        }
+        .GlUniform4fv => {
+            gl_uniform4fv(mut st, low_i32(a.rcx), low_i32(a.rdx), a.r8)
+            0u64
+        }
+        .GlUniformMatrix4fv => {
+            gl_uniform_matrix4fv(mut st, low_i32(a.rcx), low_i32(a.rdx), low_u8(a.r8), a.r9)
+            0u64
+        }
+        .GlBindBufferBase => {
+            gl_bind_buffer_base(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8))
+            0u64
+        }
+        .GlDrawArrays => {
+            gl_draw_arrays(mut st, low_u32(a.rcx), low_i32(a.rdx), low_i32(a.r8))
+            0u64
+        }
+        .GlDrawElements => {
+            gl_draw_elements(mut st, low_u32(a.rcx), low_i32(a.rdx), low_u32(a.r8), a.r9)
+            0u64
+        }
+        .GlDispatchCompute => {
+            gl_dispatch_compute(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8))
+            0u64
+        }
+        .GlMemoryBarrier => {
+            gl_memory_barrier(low_u32(a.rcx))
+            0u64
+        }
+        .GlFlush => {
+            gl_flush()
+            0u64
+        }
+        .GlFinish => {
+            gl_finish()
+            0u64
+        }
+    }
+}
+
+/// Dispatch an export by exact case-sensitive name (`.None` if unknown).
+pub fn dispatch_export(
+    mut st: OpenGl32State,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, WglPresentHook } {
+    let exp = Export.from_name(name)?
+    .Some(dispatch_export_id(mut st, exp, a))
+}
+
+/// Dispatch a synthetic thunk VA in `[DISPATCH_BASE, DISPATCH_END)` (`.None` if
+/// outside range or unaligned).
+pub fn dispatch_va(
+    mut st: OpenGl32State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, WglPresentHook } {
+    let exp = Export.from_va(va)?
+    .Some(dispatch_export_id(mut st, exp, a))
+}

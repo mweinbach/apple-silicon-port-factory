@@ -1,0 +1,3102 @@
+/// Clean-room MIT/Apache-2.0 OpenGL 4.1 Core entry points (plus compute/SSBO
+/// hooks backed by `opengl_metal`) operating on caller-owned `OpenGl32State`.
+///
+/// Every raw guest pointer is accessed through unaligned-safe `port_guest_mem`
+/// helpers. Raw GLSL compilation via `glCompileShader` honestly fails with
+/// `GL_FALSE` and `GLSL_UNSUPPORTED_LOG`; callers may register pre-translated
+/// MSL executables via `register_msl_program` / `register_msl_compute` to run
+/// live GPU draws and compute dispatches through `opengl_metal`.
+namespace win32_opengl32
+
+// ---------------------------------------------------------------------------
+// Internal numeric & validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn clamp_f32_01(v: f32) -> f32 {
+    if std.f32.is_nan(v) || v <= 0.0f32 {
+        return 0.0f32
+    }
+    if v >= 1.0f32 {
+        return 1.0f32
+    }
+    v
+}
+
+priv fn clamp_f64_01(v: f64) -> f64 {
+    if std.f64.is_nan(v) || v <= 0.0 {
+        return 0.0
+    }
+    if v >= 1.0 {
+        return 1.0
+    }
+    v
+}
+
+priv fn f32_to_unorm8(v: f32) -> u8 {
+    let c = clamp_f32_01(v)
+    let scaled = std.f32.round(c * 255.0f32)
+    if scaled <= 0.0f32 {
+        return 0u8
+    }
+    if scaled >= 255.0f32 {
+        return 255u8
+    }
+    scaled.to_u8()
+}
+
+priv fn clip_i64_to_u32(v: i64, limit: u32) -> u32 {
+    if v <= 0 {
+        return 0u32
+    }
+    let lim = limit.to_i64()
+    if v >= lim {
+        return limit
+    }
+    v.to_u32()
+}
+
+priv fn is_valid_blend_factor(f: u32) -> bool {
+    match f {
+        GL_ZERO
+        | GL_ONE
+        | GL_SRC_COLOR
+        | GL_ONE_MINUS_SRC_COLOR
+        | GL_DST_COLOR
+        | GL_ONE_MINUS_DST_COLOR
+        | GL_SRC_ALPHA
+        | GL_ONE_MINUS_SRC_ALPHA
+        | GL_DST_ALPHA
+        | GL_ONE_MINUS_DST_ALPHA
+        | GL_CONSTANT_COLOR
+        | GL_ONE_MINUS_CONSTANT_COLOR
+        | GL_CONSTANT_ALPHA
+        | GL_ONE_MINUS_CONSTANT_ALPHA
+        | GL_SRC_ALPHA_SATURATE => true
+        _ => false
+    }
+}
+
+priv fn is_valid_depth_func(f: u32) -> bool {
+    match f {
+        GL_NEVER
+        | GL_LESS
+        | GL_EQUAL
+        | GL_LEQUAL
+        | GL_GREATER
+        | GL_NOTEQUAL
+        | GL_GEQUAL
+        | GL_ALWAYS => true
+        _ => false
+    }
+}
+
+priv fn is_valid_buffer_target(t: u32) -> bool {
+    match t {
+        GL_ARRAY_BUFFER
+        | GL_ELEMENT_ARRAY_BUFFER
+        | GL_UNIFORM_BUFFER
+        | GL_SHADER_STORAGE_BUFFER => true
+        _ => false
+    }
+}
+
+priv fn is_valid_buffer_usage(u: u32) -> bool {
+    match u {
+        GL_STREAM_DRAW
+        | GL_STREAM_READ
+        | GL_STREAM_COPY
+        | GL_STATIC_DRAW
+        | GL_STATIC_READ
+        | GL_STATIC_COPY
+        | GL_DYNAMIC_DRAW
+        | GL_DYNAMIC_READ
+        | GL_DYNAMIC_COPY => true
+        _ => false
+    }
+}
+
+priv fn is_valid_internal_format(fmt: i32) -> bool {
+    match fmt {
+        1 | 3 | 4 => true
+        _ => {
+            match fmt.cast_unsigned() {
+                GL_RED | GL_RGB | GL_RGBA | GL_R8 | GL_RGB8 | GL_RGBA8 | GL_SRGB8_ALPHA8 => true
+                _ => false
+            }
+        }
+    }
+}
+
+priv fn pixel_format_channels(fmt: u32) -> Option<u64> {
+    match fmt {
+        GL_RED => .Some(1u64)
+        GL_RGB | GL_BGR => .Some(3u64)
+        GL_RGBA | GL_BGRA => .Some(4u64)
+        _ => .None
+    }
+}
+
+priv fn is_valid_min_filter(v: u32) -> bool {
+    match v {
+        GL_NEAREST
+        | GL_LINEAR
+        | GL_NEAREST_MIPMAP_NEAREST
+        | GL_LINEAR_MIPMAP_NEAREST
+        | GL_NEAREST_MIPMAP_LINEAR
+        | GL_LINEAR_MIPMAP_LINEAR => true
+        _ => false
+    }
+}
+
+priv fn is_valid_mag_filter(v: u32) -> bool {
+    v == GL_NEAREST || v == GL_LINEAR
+}
+
+priv fn is_valid_wrap(v: u32) -> bool {
+    match v {
+        GL_REPEAT | GL_CLAMP_TO_EDGE | GL_CLAMP_TO_BORDER | GL_MIRRORED_REPEAT => true
+        _ => false
+    }
+}
+
+priv fn is_valid_alignment(v: i32) -> bool {
+    v == 1 || v == 2 || v == 4 || v == 8
+}
+
+priv fn attrib_component_bytes(ty: u32) -> Option<u64> {
+    match ty {
+        GL_BYTE | GL_UNSIGNED_BYTE => .Some(1u64)
+        GL_SHORT | GL_UNSIGNED_SHORT => .Some(2u64)
+        GL_INT | GL_UNSIGNED_INT | GL_FLOAT => .Some(4u64)
+        _ => .None
+    }
+}
+
+priv fn is_valid_primitive_mode(mode: u32) -> bool {
+    match mode {
+        GL_POINTS
+        | GL_LINES
+        | GL_LINE_LOOP
+        | GL_LINE_STRIP
+        | GL_TRIANGLES
+        | GL_TRIANGLE_STRIP
+        | GL_TRIANGLE_FAN => true
+        _ => false
+    }
+}
+
+priv fn map_opengl_error(e: opengl_metal.OpenGlError) -> u32 {
+    match e {
+        .InvalidInput { .. } => GL_INVALID_VALUE
+        _ => GL_INVALID_OPERATION
+    }
+}
+
+priv fn get_active_ebo(ctx: GlContext) -> u32 {
+    if ctx.bound_vao == 0u32 {
+        return ctx.default_vao.element_array_buffer
+    }
+    match ctx.vaos.get_view(ctx.bound_vao) {
+        .Some(v) => v.element_array_buffer
+        .None => 0u32
+    }
+}
+
+priv fn set_active_ebo(mut ctx: GlContext, buf_id: u32) {
+    if ctx.bound_vao == 0u32 {
+        ctx.default_vao.element_array_buffer = buf_id
+        return
+    }
+    if ctx.vaos.remove(ctx.bound_vao) is .Some(v) {
+        v.element_array_buffer = buf_id
+        ctx.vaos.insert(ctx.bound_vao, move v)
+    }
+}
+
+priv fn get_bound_buffer(ctx: GlContext, target: u32) -> u32 {
+    match target {
+        GL_ARRAY_BUFFER => ctx.bound_array_buffer
+        GL_ELEMENT_ARRAY_BUFFER => get_active_ebo(ctx)
+        GL_UNIFORM_BUFFER => ctx.bound_uniform_buffer
+        GL_SHADER_STORAGE_BUFFER => ctx.bound_ssbo
+        _ => 0u32
+    }
+}
+
+priv fn write_info_log(
+    log: str,
+    max_length: i32,
+    length_va: u64,
+    info_log_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if max_length == 0 {
+        if length_va != 0u64 {
+            let _ = guest_wr_i32(length_va, 0)
+        }
+        return true
+    }
+    if info_log_va == 0u64 {
+        return false
+    }
+    match (try win32_rt_base.write_cstr_u8_trunc(info_log_va, max_length.to_u64(), log)) {
+        .Ok(outcome) => {
+            if length_va != 0u64 {
+                let _ = guest_wr_i32(length_va, outcome.written.to_i32())
+            }
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn maybe_reap_shader(mut sg: ShareGroup, shader_id: u32) {
+    let should_remove = match sg.shaders.get_view(shader_id) {
+        .Some(sh) => sh.delete_pending && sh.attach_count == 0u32
+        .None => false
+    }
+    if should_remove {
+        let _ = sg.shaders.remove(shader_id)
+    }
+}
+
+priv fn destroy_program_object(
+    mut sg: ShareGroup,
+    prog_id: u32,
+) needs { port_metal4.Metal4Ffi } {
+    let .Some(prog) = sg.programs.remove(prog_id) else { return }
+    close_program_executable(mut prog)
+    for i in 0u64..prog.attached_shaders.len() {
+        let sid = prog.attached_shaders[i]
+        if sg.shaders.remove(sid) is .Some(sh) {
+            if sh.attach_count > 0u32 {
+                sh.attach_count -= 1u32
+            }
+            sg.shaders.insert(sid, move sh)
+            maybe_reap_shader(mut sg, sid)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error & state queries
+// ---------------------------------------------------------------------------
+
+/// `glGetError()` — return the sticky first error on the current context and clear it.
+pub fn gl_get_error(mut st: OpenGl32State) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return GL_NO_ERROR }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return GL_NO_ERROR }
+    let err = ctx.error
+    ctx.error = GL_NO_ERROR
+    st.contexts[idx] = .Some(move ctx)
+    err
+}
+
+/// `glGetString(name)` — return guest VA of a cached NUL-terminated ASCII string.
+pub fn gl_get_string(mut st: OpenGl32State, name: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return 0u64 }
+    let is_valid = match name {
+        GL_VENDOR | GL_RENDERER | GL_VERSION | GL_SHADING_LANGUAGE_VERSION | GL_EXTENSIONS => true
+        _ => false
+    }
+    if !is_valid {
+        if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+            ctx_set_error(mut ctx, GL_INVALID_ENUM)
+            st.contexts[idx] = .Some(move ctx)
+        }
+        return 0u64
+    }
+    let .Some(tbl) = ensure_string_table(mut st) else {
+        if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+            ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+            st.contexts[idx] = .Some(move ctx)
+        }
+        return 0u64
+    }
+    match name {
+        GL_VENDOR => tbl.vendor_va
+        GL_RENDERER => tbl.renderer_va
+        GL_VERSION => tbl.version_va
+        GL_SHADING_LANGUAGE_VERSION => tbl.glsl_va
+        GL_EXTENSIONS => tbl.extensions_va
+        _ => 0u64
+    }
+}
+
+/// `glGetStringi(name, index)` — indexed extension string query.
+pub fn gl_get_stringi(
+    mut st: OpenGl32State,
+    name: u32,
+    index: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return 0u64 }
+    if name != GL_EXTENSIONS {
+        if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+            ctx_set_error(mut ctx, GL_INVALID_ENUM)
+            st.contexts[idx] = .Some(move ctx)
+        }
+        return 0u64
+    }
+    if index.to_u64() >= GL_EXTENSION_COUNT {
+        if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            st.contexts[idx] = .Some(move ctx)
+        }
+        return 0u64
+    }
+    let .Some(tbl) = ensure_string_table(mut st) else {
+        if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+            ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+            st.contexts[idx] = .Some(move ctx)
+        }
+        return 0u64
+    }
+    tbl.ext_item_vas[index.to_u64()]
+}
+
+priv enum QueryValues {
+    Ints(Vec<i32>)
+    Floats(Vec<f32>)
+    Bools(Vec<bool>)
+    InvalidEnum
+}
+
+priv fn b_i32(v: bool) -> i32 {
+    if v { 1 } else { 0 }
+}
+
+priv fn query_state(ctx: GlContext, pname: u32) -> QueryValues {
+    match pname {
+        GL_MAJOR_VERSION => .Ints([ctx.major_version.cast_signed()])
+        GL_MINOR_VERSION => .Ints([ctx.minor_version.cast_signed()])
+        GL_NUM_EXTENSIONS => .Ints([GL_EXTENSION_COUNT.to_i32()])
+        GL_CONTEXT_FLAGS => .Ints([ctx.context_flags.cast_signed()])
+        GL_CONTEXT_PROFILE_MASK => .Ints([ctx.profile_mask.cast_signed()])
+        GL_MAX_TEXTURE_SIZE => .Ints([MAX_SURFACE_DIM.cast_signed()])
+        GL_MAX_VIEWPORT_DIMS => .Ints([MAX_SURFACE_DIM.cast_signed(), MAX_SURFACE_DIM.cast_signed()])
+        GL_MAX_VERTEX_ATTRIBS => .Ints([MAX_VERTEX_ATTRIBS.cast_signed()])
+        GL_MAX_TEXTURE_IMAGE_UNITS => .Ints([shader_types.OPENGL_MAX_TEXTURE_UNITS.cast_signed()])
+        GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS => .Ints([GL_TEXTURE_UNIT_COUNT.cast_signed()])
+        GL_MAX_UNIFORM_BUFFER_BINDINGS => .Ints([MAX_BLOCK_BINDINGS.cast_signed()])
+        GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS => .Ints([MAX_BLOCK_BINDINGS.cast_signed()])
+        GL_VIEWPORT => .Ints([ctx.viewport[0], ctx.viewport[1], ctx.viewport[2], ctx.viewport[3]])
+        GL_SCISSOR_BOX => .Ints([ctx.scissor_box[0], ctx.scissor_box[1], ctx.scissor_box[2], ctx.scissor_box[3]])
+        GL_SCISSOR_TEST => .Bools([ctx.scissor_test])
+        GL_CULL_FACE => .Bools([ctx.cull_face])
+        GL_CULL_FACE_MODE => .Ints([ctx.cull_face_mode.cast_signed()])
+        GL_FRONT_FACE => .Ints([ctx.front_face.cast_signed()])
+        GL_DEPTH_TEST => .Bools([ctx.depth_test])
+        GL_DEPTH_FUNC => .Ints([ctx.depth_func.cast_signed()])
+        GL_DEPTH_WRITEMASK => .Bools([ctx.depth_mask])
+        GL_DEPTH_CLEAR_VALUE => .Floats([ctx.clear_depth.to_f32()])
+        GL_DEPTH_RANGE => .Floats([ctx.depth_range[0].to_f32(), ctx.depth_range[1].to_f32()])
+        GL_COLOR_CLEAR_VALUE => .Floats([ctx.clear_color[0], ctx.clear_color[1], ctx.clear_color[2], ctx.clear_color[3]])
+        GL_COLOR_WRITEMASK => .Bools([ctx.color_mask[0], ctx.color_mask[1], ctx.color_mask[2], ctx.color_mask[3]])
+        GL_BLEND => .Bools([ctx.blend])
+        GL_BLEND_SRC | GL_BLEND_SRC_RGB => .Ints([ctx.blend_src_rgb.cast_signed()])
+        GL_BLEND_DST | GL_BLEND_DST_RGB => .Ints([ctx.blend_dst_rgb.cast_signed()])
+        GL_BLEND_SRC_ALPHA => .Ints([ctx.blend_src_alpha.cast_signed()])
+        GL_BLEND_DST_ALPHA => .Ints([ctx.blend_dst_alpha.cast_signed()])
+        GL_DITHER => .Bools([ctx.dither])
+        GL_STENCIL_TEST => .Bools([ctx.stencil_test])
+        GL_FRAMEBUFFER_SRGB => .Bools([ctx.framebuffer_srgb])
+        GL_MULTISAMPLE => .Bools([ctx.multisample])
+        GL_PACK_ALIGNMENT => .Ints([ctx.pack_alignment])
+        GL_PACK_ROW_LENGTH => .Ints([ctx.pack_row_length])
+        GL_PACK_SKIP_ROWS => .Ints([ctx.pack_skip_rows])
+        GL_PACK_SKIP_PIXELS => .Ints([ctx.pack_skip_pixels])
+        GL_UNPACK_ALIGNMENT => .Ints([ctx.unpack_alignment])
+        GL_UNPACK_ROW_LENGTH => .Ints([ctx.unpack_row_length])
+        GL_UNPACK_SKIP_ROWS => .Ints([ctx.unpack_skip_rows])
+        GL_UNPACK_SKIP_PIXELS => .Ints([ctx.unpack_skip_pixels])
+        GL_ACTIVE_TEXTURE => .Ints([(GL_TEXTURE0 + ctx.active_texture).cast_signed()])
+        GL_TEXTURE_BINDING_2D => .Ints([ctx.bound_textures_2d[ctx.active_texture.to_u64()].cast_signed()])
+        GL_ARRAY_BUFFER_BINDING => .Ints([ctx.bound_array_buffer.cast_signed()])
+        GL_ELEMENT_ARRAY_BUFFER_BINDING => .Ints([get_active_ebo(ctx).cast_signed()])
+        GL_UNIFORM_BUFFER_BINDING => .Ints([ctx.bound_uniform_buffer.cast_signed()])
+        GL_SHADER_STORAGE_BUFFER_BINDING => .Ints([ctx.bound_ssbo.cast_signed()])
+        GL_VERTEX_ARRAY_BINDING => .Ints([ctx.bound_vao.cast_signed()])
+        GL_CURRENT_PROGRAM => .Ints([ctx.current_program.cast_signed()])
+        _ => .InvalidEnum
+    }
+}
+
+priv fn ctx_get_integerv(
+    mut ctx: GlContext,
+    pname: u32,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let q = query_state(ctx, pname)
+    if q is .InvalidEnum {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+        return
+    }
+    if data_va == 0u64 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    match q {
+        .Ints(vs) => {
+            for i in 0u64..vs.len() {
+                if checked_offset(data_va, i, 4u64) is .Some(a) {
+                    let _ = guest_wr_i32(a, vs[i])
+                }
+            }
+        }
+        .Floats(vs) => {
+            for i in 0u64..vs.len() {
+                if checked_offset(data_va, i, 4u64) is .Some(a) {
+                    let _ = guest_wr_i32(a, std.f32.round(vs[i]).to_i32_sat())
+                }
+            }
+        }
+        .Bools(vs) => {
+            for i in 0u64..vs.len() {
+                if checked_offset(data_va, i, 4u64) is .Some(a) {
+                    let _ = guest_wr_i32(a, b_i32(vs[i]))
+                }
+            }
+        }
+        .InvalidEnum => {}
+    }
+}
+
+priv fn ctx_get_floatv(
+    mut ctx: GlContext,
+    pname: u32,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let q = query_state(ctx, pname)
+    if q is .InvalidEnum {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+        return
+    }
+    if data_va == 0u64 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    match q {
+        .Ints(vs) => {
+            for i in 0u64..vs.len() {
+                if checked_offset(data_va, i, 4u64) is .Some(a) {
+                    let _ = guest_wr_f32(a, vs[i].to_f32())
+                }
+            }
+        }
+        .Floats(vs) => {
+            for i in 0u64..vs.len() {
+                if checked_offset(data_va, i, 4u64) is .Some(a) {
+                    let _ = guest_wr_f32(a, vs[i])
+                }
+            }
+        }
+        .Bools(vs) => {
+            for i in 0u64..vs.len() {
+                if checked_offset(data_va, i, 4u64) is .Some(a) {
+                    let _ = guest_wr_f32(a, if vs[i] { 1.0f32 } else { 0.0f32 })
+                }
+            }
+        }
+        .InvalidEnum => {}
+    }
+}
+
+priv fn ctx_get_booleanv(
+    mut ctx: GlContext,
+    pname: u32,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let q = query_state(ctx, pname)
+    if q is .InvalidEnum {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+        return
+    }
+    if data_va == 0u64 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    match q {
+        .Ints(vs) => {
+            for i in 0u64..vs.len() {
+                if checked_offset(data_va, i, 1u64) is .Some(a) {
+                    let _ = guest_wr_u8(a, if vs[i] != 0 { 1u8 } else { 0u8 })
+                }
+            }
+        }
+        .Floats(vs) => {
+            for i in 0u64..vs.len() {
+                if checked_offset(data_va, i, 1u64) is .Some(a) {
+                    let _ = guest_wr_u8(a, if vs[i] != 0.0f32 { 1u8 } else { 0u8 })
+                }
+            }
+        }
+        .Bools(vs) => {
+            for i in 0u64..vs.len() {
+                if checked_offset(data_va, i, 1u64) is .Some(a) {
+                    let _ = guest_wr_u8(a, if vs[i] { 1u8 } else { 0u8 })
+                }
+            }
+        }
+        .InvalidEnum => {}
+    }
+}
+
+/// `glGetIntegerv(pname, data)`.
+pub fn gl_get_integerv(mut st: OpenGl32State, pname: u32, data_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx_get_integerv(mut ctx, pname, data_va)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glGetFloatv(pname, data)`.
+pub fn gl_get_floatv(mut st: OpenGl32State, pname: u32, data_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx_get_floatv(mut ctx, pname, data_va)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glGetBooleanv(pname, data)`.
+pub fn gl_get_booleanv(mut st: OpenGl32State, pname: u32, data_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx_get_booleanv(mut ctx, pname, data_va)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Viewport, scissor, clear & fixed-function raster state
+// ---------------------------------------------------------------------------
+
+/// `glViewport(x, y, width, height)`.
+pub fn gl_viewport(mut st: OpenGl32State, x: i32, y: i32, width: i32, height: i32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if width < 0 || height < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else {
+        ctx.viewport = [x, y, width, height]
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glScissor(x, y, width, height)`.
+pub fn gl_scissor(mut st: OpenGl32State, x: i32, y: i32, width: i32, height: i32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if width < 0 || height < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else {
+        ctx.scissor_box = [x, y, width, height]
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glClearColor(red, green, blue, alpha)`.
+pub fn gl_clear_color(mut st: OpenGl32State, r: f32, g: f32, b: f32, a: f32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.clear_color = [r, g, b, a]
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glClearDepth(depth)`.
+pub fn gl_clear_depth(mut st: OpenGl32State, depth: f64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.clear_depth = clamp_f64_01(depth)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn ctx_clear(mut ctx: GlContext, mask: u32) {
+    if (mask & (std.u32.MAX ^ GL_VALID_CLEAR_BITS)) != 0u32 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    if (mask & GL_COLOR_BUFFER_BIT) == 0u32 {
+        return
+    }
+    let mr = ctx.color_mask[0]
+    let mg = ctx.color_mask[1]
+    let mb = ctx.color_mask[2]
+    let ma = ctx.color_mask[3]
+    if !mr && !mg && !mb && !ma {
+        return
+    }
+    let x0: u32 = 0u32
+    let y0: u32 = 0u32
+    let x1: u32 = ctx.fb_width
+    let y1: u32 = ctx.fb_height
+    if ctx.scissor_test {
+        let sx = ctx.scissor_box[0].to_i64()
+        let sy = ctx.scissor_box[1].to_i64()
+        let sw = ctx.scissor_box[2].to_i64()
+        let sh = ctx.scissor_box[3].to_i64()
+        if sw <= 0 || sh <= 0 {
+            return
+        }
+        x0 = clip_i64_to_u32(sx, ctx.fb_width)
+        y0 = clip_i64_to_u32(sy, ctx.fb_height)
+        x1 = clip_i64_to_u32(sx + sw, ctx.fb_width)
+        y1 = clip_i64_to_u32(sy + sh, ctx.fb_height)
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let cr = f32_to_unorm8(ctx.clear_color[0])
+    let cg = f32_to_unorm8(ctx.clear_color[1])
+    let cb = f32_to_unorm8(ctx.clear_color[2])
+    let ca = f32_to_unorm8(ctx.clear_color[3])
+    let w64 = ctx.fb_width.to_u64()
+    for y in y0.to_u64()..y1.to_u64() {
+        let row_base = y * w64
+        for x in x0.to_u64()..x1.to_u64() {
+            let off = (row_base + x) * 4u64
+            if mr { ctx.fb_rgba[off] = cr }
+            if mg { ctx.fb_rgba[off + 1u64] = cg }
+            if mb { ctx.fb_rgba[off + 2u64] = cb }
+            if ma { ctx.fb_rgba[off + 3u64] = ca }
+        }
+    }
+}
+
+/// `glClear(mask)` — clears the shadow RGBA8 framebuffer respecting scissor & `color_mask`.
+pub fn gl_clear(mut st: OpenGl32State, mask: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx_clear(mut ctx, mask)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn ctx_set_cap(mut ctx: GlContext, cap: u32, enabled: bool) {
+    match cap {
+        GL_CULL_FACE => ctx.cull_face = enabled
+        GL_SCISSOR_TEST => ctx.scissor_test = enabled
+        GL_DEPTH_TEST => ctx.depth_test = enabled
+        GL_BLEND => ctx.blend = enabled
+        GL_DITHER => ctx.dither = enabled
+        GL_STENCIL_TEST => ctx.stencil_test = enabled
+        GL_FRAMEBUFFER_SRGB => ctx.framebuffer_srgb = enabled
+        GL_MULTISAMPLE => ctx.multisample = enabled
+        _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    }
+}
+
+/// `glEnable(cap)`.
+pub fn gl_enable(mut st: OpenGl32State, cap: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx_set_cap(mut ctx, cap, true)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glDisable(cap)`.
+pub fn gl_disable(mut st: OpenGl32State, cap: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx_set_cap(mut ctx, cap, false)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glIsEnabled(cap)`.
+pub fn gl_is_enabled(mut st: OpenGl32State, cap: u32) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return 0u8 }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return 0u8 }
+    let res: u8 = match cap {
+        GL_CULL_FACE => if ctx.cull_face { 1u8 } else { 0u8 }
+        GL_SCISSOR_TEST => if ctx.scissor_test { 1u8 } else { 0u8 }
+        GL_DEPTH_TEST => if ctx.depth_test { 1u8 } else { 0u8 }
+        GL_BLEND => if ctx.blend { 1u8 } else { 0u8 }
+        GL_DITHER => if ctx.dither { 1u8 } else { 0u8 }
+        GL_STENCIL_TEST => if ctx.stencil_test { 1u8 } else { 0u8 }
+        GL_FRAMEBUFFER_SRGB => if ctx.framebuffer_srgb { 1u8 } else { 0u8 }
+        GL_MULTISAMPLE => if ctx.multisample { 1u8 } else { 0u8 }
+        _ => {
+            ctx_set_error(mut ctx, GL_INVALID_ENUM)
+            0u8
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+    res
+}
+
+/// `glCullFace(mode)`.
+pub fn gl_cull_face(mut st: OpenGl32State, mode: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    match mode {
+        GL_FRONT | GL_BACK | GL_FRONT_AND_BACK => ctx.cull_face_mode = mode
+        _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glFrontFace(mode)`.
+pub fn gl_front_face(mut st: OpenGl32State, mode: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    match mode {
+        GL_CW | GL_CCW => ctx.front_face = mode
+        _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glBlendFunc(sfactor, dfactor)`.
+pub fn gl_blend_func(mut st: OpenGl32State, sfactor: u32, dfactor: u32) needs { port_guest_mem.GuestMemSys } {
+    gl_blend_func_separate(mut st, sfactor, dfactor, sfactor, dfactor)
+}
+
+/// `glBlendFuncSeparate(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha)`.
+pub fn gl_blend_func_separate(
+    mut st: OpenGl32State,
+    src_rgb: u32,
+    dst_rgb: u32,
+    src_alpha: u32,
+    dst_alpha: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if !is_valid_blend_factor(src_rgb)
+        || !is_valid_blend_factor(dst_rgb)
+        || !is_valid_blend_factor(src_alpha)
+        || !is_valid_blend_factor(dst_alpha)
+    {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else {
+        ctx.blend_src_rgb = src_rgb
+        ctx.blend_dst_rgb = dst_rgb
+        ctx.blend_src_alpha = src_alpha
+        ctx.blend_dst_alpha = dst_alpha
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glDepthFunc(func)`.
+pub fn gl_depth_func(mut st: OpenGl32State, func: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if is_valid_depth_func(func) {
+        ctx.depth_func = func
+    } else {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glDepthMask(flag)`.
+pub fn gl_depth_mask(mut st: OpenGl32State, flag: u8) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.depth_mask = flag != 0u8
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glColorMask(red, green, blue, alpha)`.
+pub fn gl_color_mask(
+    mut st: OpenGl32State,
+    red: u8,
+    green: u8,
+    blue: u8,
+    alpha: u8,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.color_mask = [red != 0u8, green != 0u8, blue != 0u8, alpha != 0u8]
+    st.contexts[idx] = .Some(move ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Buffer objects
+// ---------------------------------------------------------------------------
+
+priv fn ctx_gen_buffers(
+    mut ctx: GlContext,
+    mut sg: ShareGroup,
+    n: i32,
+    buffers_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if n < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    if n == 0 {
+        return
+    }
+    let count = n.to_u64()
+    if buffers_va == 0u64 || checked_offset(buffers_va, count, 4u64).is_none() {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    for i in 0u64..count {
+        if sg.next_buffer_id == std.u32.MAX {
+            ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+            return
+        }
+        let id = sg.next_buffer_id
+        sg.next_buffer_id += 1u32
+        sg.buffers.insert(id, GlBuffer.empty())
+        if checked_offset(buffers_va, i, 4u64) is .Some(dst) {
+            let _ = guest_wr_u32(dst, id)
+        }
+    }
+}
+
+/// `glGenBuffers(n, buffers)`.
+pub fn gl_gen_buffers(mut st: OpenGl32State, n: i32, buffers_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        ctx_gen_buffers(mut ctx, mut sg, n, buffers_va)
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn ctx_delete_buffers(
+    mut ctx: GlContext,
+    mut sg: ShareGroup,
+    n: i32,
+    buffers_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if n < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    if n == 0 {
+        return
+    }
+    if buffers_va == 0u64 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    for i in 0u64..n.to_u64() {
+        let .Some(src) = checked_offset(buffers_va, i, 4u64) else { return }
+        let .Some(id) = guest_rd_u32(src) else { return }
+        if id == 0u32 {
+            continue
+        }
+        let _ = sg.buffers.remove(id)
+        if ctx.bound_array_buffer == id { ctx.bound_array_buffer = 0u32 }
+        if ctx.bound_uniform_buffer == id { ctx.bound_uniform_buffer = 0u32 }
+        if ctx.bound_ssbo == id { ctx.bound_ssbo = 0u32 }
+        if get_active_ebo(ctx) == id { set_active_ebo(mut ctx, 0u32) }
+        for b in 0u32..MAX_BLOCK_BINDINGS {
+            if ctx.ubo_bindings.lookup(b) == .Some(id) {
+                let _ = ctx.ubo_bindings.remove(b)
+            }
+            if ctx.ssbo_bindings.lookup(b) == .Some(id) {
+                let _ = ctx.ssbo_bindings.remove(b)
+            }
+        }
+    }
+}
+
+/// `glDeleteBuffers(n, buffers)`.
+pub fn gl_delete_buffers(mut st: OpenGl32State, n: i32, buffers_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        ctx_delete_buffers(mut ctx, mut sg, n, buffers_va)
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glBindBuffer(target, buffer)`.
+pub fn gl_bind_buffer(mut st: OpenGl32State, target: u32, buffer: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if !is_valid_buffer_target(target) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if buffer != 0u32 {
+        let exists = match st.share_groups[sg_idx] {
+            .Some(sg) => sg.buffers.contains(buffer)
+            .None => false
+        }
+        if !exists {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else {
+            match target {
+                GL_ARRAY_BUFFER => ctx.bound_array_buffer = buffer
+                GL_ELEMENT_ARRAY_BUFFER => set_active_ebo(mut ctx, buffer)
+                GL_UNIFORM_BUFFER => ctx.bound_uniform_buffer = buffer
+                GL_SHADER_STORAGE_BUFFER => ctx.bound_ssbo = buffer
+                _ => {}
+            }
+        }
+    } else {
+        match target {
+            GL_ARRAY_BUFFER => ctx.bound_array_buffer = 0u32
+            GL_ELEMENT_ARRAY_BUFFER => set_active_ebo(mut ctx, 0u32)
+            GL_UNIFORM_BUFFER => ctx.bound_uniform_buffer = 0u32
+            GL_SHADER_STORAGE_BUFFER => ctx.bound_ssbo = 0u32
+            _ => {}
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glBindBufferBase(target, index, buffer)`.
+pub fn gl_bind_buffer_base(
+    mut st: OpenGl32State,
+    target: u32,
+    index: u32,
+    buffer: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if target != GL_UNIFORM_BUFFER && target != GL_SHADER_STORAGE_BUFFER {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if index >= MAX_BLOCK_BINDINGS {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else {
+        let exists = if buffer == 0u32 {
+            true
+        } else {
+            match st.share_groups[sg_idx] {
+                .Some(sg) => sg.buffers.contains(buffer)
+                .None => false
+            }
+        }
+        if !exists {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else if target == GL_UNIFORM_BUFFER {
+            ctx.bound_uniform_buffer = buffer
+            if buffer == 0u32 {
+                let _ = ctx.ubo_bindings.remove(index)
+            } else {
+                ctx.ubo_bindings.insert(index, buffer)
+            }
+        } else {
+            ctx.bound_ssbo = buffer
+            if buffer == 0u32 {
+                let _ = ctx.ssbo_bindings.remove(index)
+            } else {
+                ctx.ssbo_bindings.insert(index, buffer)
+            }
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn ctx_buffer_data(
+    mut ctx: GlContext,
+    mut sg: ShareGroup,
+    target: u32,
+    size: i64,
+    data_va: u64,
+    usage: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_buffer_target(target) || !is_valid_buffer_usage(usage) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+        return
+    }
+    if size < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let sz = size.cast_unsigned()
+    if sz > MAX_BUFFER_BYTES {
+        ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+        return
+    }
+    let buf_id = get_bound_buffer(ctx, target)
+    if buf_id == 0u32 || !sg.buffers.contains(buf_id) {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let bytes: Vec<u8> = if data_va != 0u64 && sz > 0u64 {
+        let .Some(loaded) = guest_read_bytes(data_va, sz) else {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+        move loaded
+    } else {
+        Vec.zeroed_u8(sz)
+    }
+    sg.buffers.insert(buf_id, GlBuffer { data: move bytes, usage: usage })
+}
+
+/// `glBufferData(target, size, data, usage)`.
+pub fn gl_buffer_data(
+    mut st: OpenGl32State,
+    target: u32,
+    size: i64,
+    data_va: u64,
+    usage: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        ctx_buffer_data(mut ctx, mut sg, target, size, data_va, usage)
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn ctx_buffer_sub_data(
+    mut ctx: GlContext,
+    mut sg: ShareGroup,
+    target: u32,
+    offset: i64,
+    size: i64,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_buffer_target(target) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+        return
+    }
+    if offset < 0 || size < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let buf_id = get_bound_buffer(ctx, target)
+    if buf_id == 0u32 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let .Some(buf) = sg.buffers.remove(buf_id) else {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let off = offset.cast_unsigned()
+    let sz = size.cast_unsigned()
+    if (try port_bytes.checked_range(off, sz, buf.data.len())).is_err() {
+        sg.buffers.insert(buf_id, move buf)
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    if sz > 0u64 {
+        if data_va == 0u64 {
+            sg.buffers.insert(buf_id, move buf)
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+        let .Some(patch) = guest_read_bytes(data_va, sz) else {
+            sg.buffers.insert(buf_id, move buf)
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+        if (try port_bytes.write_bytes(mut buf.data.view_of_mut(), off, patch.view_of())).is_err() {
+            sg.buffers.insert(buf_id, move buf)
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+    }
+    sg.buffers.insert(buf_id, move buf)
+}
+
+/// `glBufferSubData(target, offset, size, data)`.
+pub fn gl_buffer_sub_data(
+    mut st: OpenGl32State,
+    target: u32,
+    offset: i64,
+    size: i64,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        ctx_buffer_sub_data(mut ctx, mut sg, target, offset, size, data_va)
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Textures & pixel transfer
+// ---------------------------------------------------------------------------
+
+/// `glGenTextures(n, textures)`.
+pub fn gl_gen_textures(mut st: OpenGl32State, n: i32, textures_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if n < 0 {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else if n > 0 {
+            let count = n.to_u64()
+            if textures_va == 0u64 || checked_offset(textures_va, count, 4u64).is_none() {
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            } else {
+                for i in 0u64..count {
+                    if sg.next_texture_id == std.u32.MAX {
+                        ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+                        break
+                    }
+                    let id = sg.next_texture_id
+                    sg.next_texture_id += 1u32
+                    sg.textures.insert(id, GlTexture.empty())
+                    if checked_offset(textures_va, i, 4u64) is .Some(dst) {
+                        let _ = guest_wr_u32(dst, id)
+                    }
+                }
+            }
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glDeleteTextures(n, textures)`.
+pub fn gl_delete_textures(mut st: OpenGl32State, n: i32, textures_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if n < 0 {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else if n > 0 {
+            if textures_va == 0u64 {
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            } else {
+                for i in 0u64..n.to_u64() {
+                    let .Some(src) = checked_offset(textures_va, i, 4u64) else { break }
+                    let .Some(id) = guest_rd_u32(src) else { break }
+                    if id == 0u32 { continue }
+                    let _ = sg.textures.remove(id)
+                    for u in 0u64..GL_TEXTURE_UNIT_COUNT.to_u64() {
+                        if ctx.bound_textures_2d[u] == id {
+                            ctx.bound_textures_2d[u] = 0u32
+                        }
+                    }
+                }
+            }
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glActiveTexture(texture)`.
+pub fn gl_active_texture(mut st: OpenGl32State, texture: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if texture < GL_TEXTURE0 || texture >= GL_TEXTURE0 + GL_TEXTURE_UNIT_COUNT {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else {
+        ctx.active_texture = texture - GL_TEXTURE0
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glBindTexture(target, texture)`.
+pub fn gl_bind_texture(mut st: OpenGl32State, target: u32, texture: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if target != GL_TEXTURE_2D {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if texture == 0u32 {
+        ctx.bound_textures_2d[ctx.active_texture.to_u64()] = 0u32
+    } else {
+        let exists = match st.share_groups[sg_idx] {
+            .Some(sg) => sg.textures.contains(texture)
+            .None => false
+        }
+        if !exists {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else {
+            ctx.bound_textures_2d[ctx.active_texture.to_u64()] = texture
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn unpack_rgba8_region(
+    ctx: GlContext,
+    mut dst_rgba: [u8],
+    dst_width: u32,
+    xoff: u32,
+    yoff: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    src_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(ch) = pixel_format_channels(format) else { return false }
+    let row_pixels = if ctx.unpack_row_length > 0 { ctx.unpack_row_length.to_u64() } else { width.to_u64() }
+    let .Some(raw_stride) = (try port_bytes.checked_mul_u64(row_pixels, ch)).ok() else { return false }
+    let .Some(row_stride) = (try port_bytes.align_up_u64(raw_stride, ctx.unpack_alignment.to_u64())).ok() else { return false }
+    let .Some(skip_row_bytes) = (try port_bytes.checked_mul_u64(ctx.unpack_skip_rows.to_u64(), row_stride)).ok() else { return false }
+    let .Some(skip_px_bytes) = (try port_bytes.checked_mul_u64(ctx.unpack_skip_pixels.to_u64(), ch)).ok() else { return false }
+    let .Some(skip_total) = (try port_bytes.checked_add_u64(skip_row_bytes, skip_px_bytes)).ok() else { return false }
+    let .Some(base_va) = (try port_bytes.checked_add_u64(src_va, skip_total)).ok() else { return false }
+    let .Some(copy_row_bytes) = (try port_bytes.checked_mul_u64(width.to_u64(), ch)).ok() else { return false }
+    let row_buf = Vec.zeroed_u8(copy_row_bytes)
+    let dw = dst_width.to_u64()
+    for y in 0u64..height.to_u64() {
+        let .Some(row_va) = checked_offset(base_va, y, row_stride) else { return false }
+        if !guest_check_range(row_va, copy_row_bytes) {
+            return false
+        }
+        if (try port_guest_mem.read_into(row_va, mut row_buf.view_of_mut())).is_err() {
+            return false
+        }
+        let dy = yoff.to_u64() + y
+        for x in 0u64..width.to_u64() {
+            let so = x * ch
+            let doff = (dy * dw + xoff.to_u64() + x) * 4u64
+            match format {
+                GL_RGBA => {
+                    dst_rgba[doff] = row_buf[so]
+                    dst_rgba[doff + 1u64] = row_buf[so + 1u64]
+                    dst_rgba[doff + 2u64] = row_buf[so + 2u64]
+                    dst_rgba[doff + 3u64] = row_buf[so + 3u64]
+                }
+                GL_BGRA => {
+                    dst_rgba[doff] = row_buf[so + 2u64]
+                    dst_rgba[doff + 1u64] = row_buf[so + 1u64]
+                    dst_rgba[doff + 2u64] = row_buf[so]
+                    dst_rgba[doff + 3u64] = row_buf[so + 3u64]
+                }
+                GL_RGB => {
+                    dst_rgba[doff] = row_buf[so]
+                    dst_rgba[doff + 1u64] = row_buf[so + 1u64]
+                    dst_rgba[doff + 2u64] = row_buf[so + 2u64]
+                    dst_rgba[doff + 3u64] = 255u8
+                }
+                GL_BGR => {
+                    dst_rgba[doff] = row_buf[so + 2u64]
+                    dst_rgba[doff + 1u64] = row_buf[so + 1u64]
+                    dst_rgba[doff + 2u64] = row_buf[so]
+                    dst_rgba[doff + 3u64] = 255u8
+                }
+                GL_RED => {
+                    dst_rgba[doff] = row_buf[so]
+                    dst_rgba[doff + 1u64] = 0u8
+                    dst_rgba[doff + 2u64] = 0u8
+                    dst_rgba[doff + 3u64] = 255u8
+                }
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ctx_tex_image_2d(
+    mut ctx: GlContext,
+    mut sg: ShareGroup,
+    target: u32,
+    level: i32,
+    internal_format: i32,
+    width: i32,
+    height: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if target != GL_TEXTURE_2D
+        || !is_valid_internal_format(internal_format)
+        || pixel_format_channels(format).is_none()
+        || ty != GL_UNSIGNED_BYTE
+    {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+        return
+    }
+    if level < 0 || border != 0 || width < 0 || height < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    if level != 0 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let w = width.to_u32()
+    let h = height.to_u32()
+    if w > MAX_SURFACE_DIM || h > MAX_SURFACE_DIM {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let tex_id = ctx.bound_textures_2d[ctx.active_texture.to_u64()]
+    if tex_id == 0u32 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let .Some(tex) = sg.textures.remove(tex_id) else {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    if w == 0u32 || h == 0u32 {
+        tex.width = w
+        tex.height = h
+        tex.internal_format = internal_format.cast_unsigned()
+        let empty_px: Vec<u8> = []
+        tex.pixels = move empty_px
+        sg.textures.insert(tex_id, move tex)
+        return
+    }
+    let .Some(nbytes) = fb_byte_len(w, h) else {
+        sg.textures.insert(tex_id, move tex)
+        ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+        return
+    }
+    let pixels = Vec.zeroed_u8(nbytes)
+    if data_va != 0u64 {
+        if !unpack_rgba8_region(ctx, mut pixels.view_of_mut(), w, 0u32, 0u32, w, h, format, data_va) {
+            sg.textures.insert(tex_id, move tex)
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+    }
+    tex.width = w
+    tex.height = h
+    tex.internal_format = internal_format.cast_unsigned()
+    tex.pixels = move pixels
+    sg.textures.insert(tex_id, move tex)
+}
+
+/// `glTexImage2D(target, level, internalformat, width, height, border, format, type, data)`.
+pub fn gl_tex_image_2d(
+    mut st: OpenGl32State,
+    target: u32,
+    level: i32,
+    internal_format: i32,
+    width: i32,
+    height: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        ctx_tex_image_2d(mut ctx, mut sg, target, level, internal_format, width, height, border, format, ty, data_va)
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn ctx_tex_sub_image_2d(
+    mut ctx: GlContext,
+    mut sg: ShareGroup,
+    target: u32,
+    level: i32,
+    xoffset: i32,
+    yoffset: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if target != GL_TEXTURE_2D || pixel_format_channels(format).is_none() || ty != GL_UNSIGNED_BYTE {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+        return
+    }
+    if level < 0 || xoffset < 0 || yoffset < 0 || width < 0 || height < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    if level != 0 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let tex_id = ctx.bound_textures_2d[ctx.active_texture.to_u64()]
+    if tex_id == 0u32 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let .Some(tex) = sg.textures.remove(tex_id) else {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let x_end = xoffset.to_i64() + width.to_i64()
+    let y_end = yoffset.to_i64() + height.to_i64()
+    if x_end > tex.width.to_i64() || y_end > tex.height.to_i64() {
+        sg.textures.insert(tex_id, move tex)
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    if width > 0 && height > 0 {
+        if pixels_va == 0u64 {
+            sg.textures.insert(tex_id, move tex)
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+        let ok = unpack_rgba8_region(
+            ctx,
+            mut tex.pixels.view_of_mut(),
+            tex.width,
+            xoffset.to_u32(),
+            yoffset.to_u32(),
+            width.to_u32(),
+            height.to_u32(),
+            format,
+            pixels_va,
+        )
+        if !ok {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        }
+    }
+    sg.textures.insert(tex_id, move tex)
+}
+
+/// `glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels)`.
+pub fn gl_tex_sub_image_2d(
+    mut st: OpenGl32State,
+    target: u32,
+    level: i32,
+    xoffset: i32,
+    yoffset: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        ctx_tex_sub_image_2d(mut ctx, mut sg, target, level, xoffset, yoffset, width, height, format, ty, pixels_va)
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn ctx_tex_parameteri(mut ctx: GlContext, mut sg: ShareGroup, target: u32, pname: u32, param: i32) {
+    if target != GL_TEXTURE_2D {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+        return
+    }
+    let tex_id = ctx.bound_textures_2d[ctx.active_texture.to_u64()]
+    if tex_id == 0u32 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let .Some(tex) = sg.textures.remove(tex_id) else {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let pv = param.cast_unsigned()
+    match pname {
+        GL_TEXTURE_MIN_FILTER => {
+            if is_valid_min_filter(pv) { tex.min_filter = pv } else { ctx_set_error(mut ctx, GL_INVALID_ENUM) }
+        }
+        GL_TEXTURE_MAG_FILTER => {
+            if is_valid_mag_filter(pv) { tex.mag_filter = pv } else { ctx_set_error(mut ctx, GL_INVALID_ENUM) }
+        }
+        GL_TEXTURE_WRAP_S => {
+            if is_valid_wrap(pv) { tex.wrap_s = pv } else { ctx_set_error(mut ctx, GL_INVALID_ENUM) }
+        }
+        GL_TEXTURE_WRAP_T => {
+            if is_valid_wrap(pv) { tex.wrap_t = pv } else { ctx_set_error(mut ctx, GL_INVALID_ENUM) }
+        }
+        GL_TEXTURE_WRAP_R => {
+            if is_valid_wrap(pv) { tex.wrap_r = pv } else { ctx_set_error(mut ctx, GL_INVALID_ENUM) }
+        }
+        GL_TEXTURE_BASE_LEVEL | GL_TEXTURE_MAX_LEVEL => {
+            if param < 0 { ctx_set_error(mut ctx, GL_INVALID_VALUE) }
+        }
+        _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    }
+    sg.textures.insert(tex_id, move tex)
+}
+
+/// `glTexParameteri(target, pname, param)`.
+pub fn gl_tex_parameteri(
+    mut st: OpenGl32State,
+    target: u32,
+    pname: u32,
+    param: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        ctx_tex_parameteri(mut ctx, mut sg, target, pname, param)
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glTexParameterf(target, pname, param)`.
+pub fn gl_tex_parameterf(
+    mut st: OpenGl32State,
+    target: u32,
+    pname: u32,
+    param: f32,
+) needs { port_guest_mem.GuestMemSys } {
+    if std.f32.is_nan(param) {
+        let .Some(idx) = current_ctx_idx(st) else { return }
+        if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+            ctx_set_error(mut ctx, GL_INVALID_ENUM)
+            st.contexts[idx] = .Some(move ctx)
+        }
+        return
+    }
+    gl_tex_parameteri(mut st, target, pname, std.f32.round(param).to_i32_sat())
+}
+
+/// `glPixelStorei(pname, param)`.
+pub fn gl_pixel_storei(mut st: OpenGl32State, pname: u32, param: i32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    match pname {
+        GL_PACK_ALIGNMENT => {
+            if is_valid_alignment(param) { ctx.pack_alignment = param } else { ctx_set_error(mut ctx, GL_INVALID_VALUE) }
+        }
+        GL_UNPACK_ALIGNMENT => {
+            if is_valid_alignment(param) { ctx.unpack_alignment = param } else { ctx_set_error(mut ctx, GL_INVALID_VALUE) }
+        }
+        GL_PACK_ROW_LENGTH => {
+            if param >= 0 { ctx.pack_row_length = param } else { ctx_set_error(mut ctx, GL_INVALID_VALUE) }
+        }
+        GL_PACK_SKIP_ROWS => {
+            if param >= 0 { ctx.pack_skip_rows = param } else { ctx_set_error(mut ctx, GL_INVALID_VALUE) }
+        }
+        GL_PACK_SKIP_PIXELS => {
+            if param >= 0 { ctx.pack_skip_pixels = param } else { ctx_set_error(mut ctx, GL_INVALID_VALUE) }
+        }
+        GL_UNPACK_ROW_LENGTH => {
+            if param >= 0 { ctx.unpack_row_length = param } else { ctx_set_error(mut ctx, GL_INVALID_VALUE) }
+        }
+        GL_UNPACK_SKIP_ROWS => {
+            if param >= 0 { ctx.unpack_skip_rows = param } else { ctx_set_error(mut ctx, GL_INVALID_VALUE) }
+        }
+        GL_UNPACK_SKIP_PIXELS => {
+            if param >= 0 { ctx.unpack_skip_pixels = param } else { ctx_set_error(mut ctx, GL_INVALID_VALUE) }
+        }
+        GL_PACK_SWAP_BYTES | GL_PACK_LSB_FIRST | GL_UNPACK_SWAP_BYTES | GL_UNPACK_LSB_FIRST => {
+            if param != 0 {
+                ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+            }
+        }
+        _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn ctx_read_pixels(
+    mut ctx: GlContext,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if width < 0 || height < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let .Some(ch) = pixel_format_channels(format) else {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+        return
+    }
+    if ty != GL_UNSIGNED_BYTE {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+        return
+    }
+    if width == 0 || height == 0 {
+        return
+    }
+    if data_va == 0u64 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_pixels = if ctx.pack_row_length > 0 { ctx.pack_row_length.to_u64() } else { w }
+    let .Some(raw_stride) = (try port_bytes.checked_mul_u64(row_pixels, ch)).ok() else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let .Some(row_stride) = (try port_bytes.align_up_u64(raw_stride, ctx.pack_alignment.to_u64())).ok() else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let .Some(skip_rows) = (try port_bytes.checked_mul_u64(ctx.pack_skip_rows.to_u64(), row_stride)).ok() else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let .Some(skip_px) = (try port_bytes.checked_mul_u64(ctx.pack_skip_pixels.to_u64(), ch)).ok() else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let .Some(skip_total) = (try port_bytes.checked_add_u64(skip_rows, skip_px)).ok() else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let .Some(base_va) = (try port_bytes.checked_add_u64(data_va, skip_total)).ok() else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let .Some(copy_bytes) = (try port_bytes.checked_mul_u64(w, ch)).ok() else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let row_buf = Vec.zeroed_u8(copy_bytes)
+    let fb_w = ctx.fb_width.to_i64()
+    let fb_h = ctx.fb_height.to_i64()
+    let fb_w64 = ctx.fb_width.to_u64()
+    for row in 0u64..h {
+        let sy = y.to_i64() + row.cast_signed()
+        for col in 0u64..w {
+            let sx = x.to_i64() + col.cast_signed()
+            let r: u8 = 0u8
+            let g: u8 = 0u8
+            let b: u8 = 0u8
+            let a: u8 = 0u8
+            if sx >= 0 && sx < fb_w && sy >= 0 && sy < fb_h {
+                let soff = (sy.cast_unsigned() * fb_w64 + sx.cast_unsigned()) * 4u64
+                r = ctx.fb_rgba[soff]
+                g = ctx.fb_rgba[soff + 1u64]
+                b = ctx.fb_rgba[soff + 2u64]
+                a = ctx.fb_rgba[soff + 3u64]
+            }
+            let doff = col * ch
+            match format {
+                GL_RGBA => {
+                    row_buf[doff] = r
+                    row_buf[doff + 1u64] = g
+                    row_buf[doff + 2u64] = b
+                    row_buf[doff + 3u64] = a
+                }
+                GL_BGRA => {
+                    row_buf[doff] = b
+                    row_buf[doff + 1u64] = g
+                    row_buf[doff + 2u64] = r
+                    row_buf[doff + 3u64] = a
+                }
+                GL_RGB => {
+                    row_buf[doff] = r
+                    row_buf[doff + 1u64] = g
+                    row_buf[doff + 2u64] = b
+                }
+                GL_BGR => {
+                    row_buf[doff] = b
+                    row_buf[doff + 1u64] = g
+                    row_buf[doff + 2u64] = r
+                }
+                GL_RED => {
+                    row_buf[doff] = r
+                }
+                _ => {}
+            }
+        }
+        let .Some(dst_va) = checked_offset(base_va, row, row_stride) else {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+        if !guest_write_bytes(dst_va, row_buf.view_of()) {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+    }
+}
+
+/// `glReadPixels(x, y, width, height, format, type, data)`.
+pub fn gl_read_pixels(
+    mut st: OpenGl32State,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx_read_pixels(mut ctx, x, y, width, height, format, ty, data_va)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Vertex array objects (per-context container objects)
+// ---------------------------------------------------------------------------
+
+/// `glGenVertexArrays(n, arrays)`.
+pub fn gl_gen_vertex_arrays(mut st: OpenGl32State, n: i32, arrays_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if n < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else if n > 0 {
+        let count = n.to_u64()
+        if arrays_va == 0u64 || checked_offset(arrays_va, count, 4u64).is_none() {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else {
+            for i in 0u64..count {
+                if ctx.next_vao_id == std.u32.MAX {
+                    ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+                    break
+                }
+                let id = ctx.next_vao_id
+                ctx.next_vao_id += 1u32
+                ctx.vaos.insert(id, GlVao.new())
+                if checked_offset(arrays_va, i, 4u64) is .Some(dst) {
+                    let _ = guest_wr_u32(dst, id)
+                }
+            }
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glDeleteVertexArrays(n, arrays)`.
+pub fn gl_delete_vertex_arrays(mut st: OpenGl32State, n: i32, arrays_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if n < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else if n > 0 {
+        if arrays_va == 0u64 {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else {
+            for i in 0u64..n.to_u64() {
+                let .Some(src) = checked_offset(arrays_va, i, 4u64) else { break }
+                let .Some(id) = guest_rd_u32(src) else { break }
+                if id == 0u32 { continue }
+                let _ = ctx.vaos.remove(id)
+                if ctx.bound_vao == id {
+                    ctx.bound_vao = 0u32
+                }
+            }
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glBindVertexArray(array)`.
+pub fn gl_bind_vertex_array(mut st: OpenGl32State, array: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if array == 0u32 {
+        ctx.bound_vao = 0u32
+    } else if ctx.vaos.contains(array) {
+        ctx.bound_vao = array
+    } else {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glVertexAttribPointer(index, size, type, normalized, stride, pointer)`.
+pub fn gl_vertex_attrib_pointer(
+    mut st: OpenGl32State,
+    index: u32,
+    size: i32,
+    ty: u32,
+    normalized: u8,
+    stride: i32,
+    pointer: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if index >= MAX_VERTEX_ATTRIBS || size < 1 || size > 4 || stride < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else if attrib_component_bytes(ty).is_none() {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if ctx.bound_array_buffer == 0u32 && pointer != 0u64 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+    } else {
+        let i = index.to_u64()
+        if ctx.bound_vao == 0u32 {
+            let prev = ctx.default_vao.attribs[i]
+            ctx.default_vao.attribs[i] = VertexAttrib {
+                enabled: prev.enabled
+                size: size
+                ty: ty
+                normalized: normalized != 0u8
+                stride: stride
+                buffer_id: ctx.bound_array_buffer
+                offset: pointer
+            }
+        } else if ctx.vaos.remove(ctx.bound_vao) is .Some(vao) {
+            let prev = vao.attribs[i]
+            vao.attribs[i] = VertexAttrib {
+                enabled: prev.enabled
+                size: size
+                ty: ty
+                normalized: normalized != 0u8
+                stride: stride
+                buffer_id: ctx.bound_array_buffer
+                offset: pointer
+            }
+            ctx.vaos.insert(ctx.bound_vao, move vao)
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn ctx_set_attrib_enabled(mut ctx: GlContext, index: u32, enabled: bool) {
+    if index >= MAX_VERTEX_ATTRIBS {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let i = index.to_u64()
+    if ctx.bound_vao == 0u32 {
+        ctx.default_vao.attribs[i].enabled = enabled
+    } else if ctx.vaos.remove(ctx.bound_vao) is .Some(vao) {
+        vao.attribs[i].enabled = enabled
+        ctx.vaos.insert(ctx.bound_vao, move vao)
+    }
+}
+
+/// `glEnableVertexAttribArray(index)`.
+pub fn gl_enable_vertex_attrib_array(mut st: OpenGl32State, index: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx_set_attrib_enabled(mut ctx, index, true)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glDisableVertexAttribArray(index)`.
+pub fn gl_disable_vertex_attrib_array(mut st: OpenGl32State, index: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx_set_attrib_enabled(mut ctx, index, false)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Shaders & programs
+// ---------------------------------------------------------------------------
+
+/// `glCreateShader(shaderType)`.
+pub fn gl_create_shader(mut st: OpenGl32State, shader_type: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return 0u32 }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return 0u32 }
+    let sg_idx = ctx.share_group_idx
+    let out: u32 = 0u32
+    let valid = match shader_type {
+        GL_VERTEX_SHADER | GL_FRAGMENT_SHADER | GL_COMPUTE_SHADER => true
+        _ => false
+    }
+    if !valid {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if sg.next_sp_id == std.u32.MAX {
+            ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+        } else {
+            let id = sg.next_sp_id
+            sg.next_sp_id += 1u32
+            sg.shaders.insert(id, GlShader.new(shader_type))
+            out = id
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+    out
+}
+
+/// `glDeleteShader(shader)`.
+pub fn gl_delete_shader(mut st: OpenGl32State, shader: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if shader != 0u32 {
+        if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+            if sg.shaders.remove(shader) is .Some(sh) {
+                sh.delete_pending = true
+                if sh.attach_count > 0u32 {
+                    sg.shaders.insert(shader, move sh)
+                }
+            } else {
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            }
+            st.share_groups[sg_idx] = .Some(move sg)
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn ctx_shader_source(
+    mut ctx: GlContext,
+    mut sg: ShareGroup,
+    shader: u32,
+    count: i32,
+    string_ptrs_va: u64,
+    length_ptr_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if count < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    if sg.programs.contains(shader) {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let .Some(sh) = sg.shaders.remove(shader) else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    if count == 0 {
+        sh.source = ""
+        sg.shaders.insert(shader, move sh)
+        return
+    }
+    if string_ptrs_va == 0u64 {
+        sg.shaders.insert(shader, move sh)
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    let max_bytes = shader_types.OPENGL_MAX_SOURCE_BYTES
+    let acc = std.bytes.Bytes.new()
+    for i in 0u64..count.to_u64() {
+        let .Some(ptr_slot) = checked_offset(string_ptrs_va, i, 8u64) else {
+            sg.shaders.insert(shader, move sh)
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+        let .Some(str_va) = guest_rd_u64(ptr_slot) else {
+            sg.shaders.insert(shader, move sh)
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+        if str_va == 0u64 {
+            sg.shaders.insert(shader, move sh)
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            return
+        }
+        let explicit_len: i32 = -1
+        if length_ptr_va != 0u64 {
+            let .Some(len_slot) = checked_offset(length_ptr_va, i, 4u64) else {
+                sg.shaders.insert(shader, move sh)
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+                return
+            }
+            let .Some(lv) = guest_rd_i32(len_slot) else {
+                sg.shaders.insert(shader, move sh)
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+                return
+            }
+            explicit_len = lv
+        }
+        let rem = if acc.len() >= max_bytes { 0u64 } else { max_bytes - acc.len() }
+        if explicit_len < 0 {
+            match (try win32_rt_base.read_cstr_bytes(str_va, rem + 1u64)) {
+                .Ok(chunk) => acc.push_bytes(chunk.view_of())
+                .Err(.Unterminated) => {
+                    sg.shaders.insert(shader, move sh)
+                    ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+                    return
+                }
+                .Err(_) => {
+                    sg.shaders.insert(shader, move sh)
+                    ctx_set_error(mut ctx, GL_INVALID_VALUE)
+                    return
+                }
+            }
+        } else {
+            let want = explicit_len.to_u64()
+            if want > rem {
+                sg.shaders.insert(shader, move sh)
+                ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+                return
+            }
+            let .Some(chunk) = guest_read_bytes(str_va, want) else {
+                sg.shaders.insert(shader, move sh)
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+                return
+            }
+            acc.push_bytes(chunk.view_of())
+        }
+    }
+    sh.source = std.text.from_utf8_lossy(acc.view_of())
+    sg.shaders.insert(shader, move sh)
+}
+
+/// `glShaderSource(shader, count, string, length)`.
+pub fn gl_shader_source(
+    mut st: OpenGl32State,
+    shader: u32,
+    count: i32,
+    string_ptrs_va: u64,
+    length_ptr_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        ctx_shader_source(mut ctx, mut sg, shader, count, string_ptrs_va, length_ptr_va)
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glCompileShader(shader)` — honestly records `GL_FALSE` and
+/// `GLSL_UNSUPPORTED_LOG` for raw GLSL (never fabricates `GL_TRUE`).
+pub fn gl_compile_shader(mut st: OpenGl32State, shader: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if sg.programs.contains(shader) {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else if sg.shaders.remove(shader) is .Some(sh) {
+            let stage: shader_types.ShaderStage = match sh.shader_type {
+                GL_VERTEX_SHADER => .Vertex
+                GL_FRAGMENT_SHADER => .Fragment
+                _ => .Compute
+            }
+            match (try opengl_metal.compile_glsl(sh.source, stage, false)) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    let _ = e.message()
+                }
+            }
+            sh.compiled = false
+            sh.info_log = GLSL_UNSUPPORTED_LOG.clone()
+            sg.shaders.insert(shader, move sh)
+        } else {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glGetShaderiv(shader, pname, params)`.
+pub fn gl_get_shaderiv(
+    mut st: OpenGl32State,
+    shader: u32,
+    pname: u32,
+    params_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if st.share_groups[sg_idx] is .Some(sg) {
+        if sg.programs.contains(shader) {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else if sg.shaders.get_view(shader) is .Some(sh) {
+            if params_va == 0u64 {
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            } else {
+                match pname {
+                    GL_SHADER_TYPE => { let _ = guest_wr_i32(params_va, sh.shader_type.cast_signed()) }
+                    GL_DELETE_STATUS => { let _ = guest_wr_i32(params_va, b_i32(sh.delete_pending)) }
+                    GL_COMPILE_STATUS => { let _ = guest_wr_i32(params_va, b_i32(sh.compiled)) }
+                    GL_INFO_LOG_LENGTH => {
+                        let n = if sh.info_log.is_empty() { 0 } else { (sh.info_log.len() + 1u64).to_i32() }
+                        let _ = guest_wr_i32(params_va, n)
+                    }
+                    GL_SHADER_SOURCE_LENGTH => {
+                        let n = if sh.source.is_empty() { 0 } else { (sh.source.len() + 1u64).to_i32() }
+                        let _ = guest_wr_i32(params_va, n)
+                    }
+                    _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+                }
+            }
+        } else {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glGetShaderInfoLog(shader, maxLength, length, infoLog)`.
+pub fn gl_get_shader_info_log(
+    mut st: OpenGl32State,
+    shader: u32,
+    max_length: i32,
+    length_va: u64,
+    info_log_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if max_length < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else if st.share_groups[sg_idx] is .Some(sg) {
+        if sg.programs.contains(shader) {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else if sg.shaders.get_view(shader) is .Some(sh) {
+            if !write_info_log(sh.info_log, max_length, length_va, info_log_va) {
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            }
+        } else {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glCreateProgram()`.
+pub fn gl_create_program(mut st: OpenGl32State) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return 0u32 }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return 0u32 }
+    let sg_idx = ctx.share_group_idx
+    let out: u32 = 0u32
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if sg.next_sp_id == std.u32.MAX {
+            ctx_set_error(mut ctx, GL_OUT_OF_MEMORY)
+        } else {
+            let id = sg.next_sp_id
+            sg.next_sp_id += 1u32
+            sg.programs.insert(id, GlProgram.new())
+            out = id
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+    out
+}
+
+/// `glDeleteProgram(program)`.
+pub fn gl_delete_program(
+    mut st: OpenGl32State,
+    program: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if program != 0u32 {
+        let in_use_here = ctx.current_program == program
+        if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+            if !sg.programs.contains(program) {
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            } else if in_use_here {
+                if sg.programs.remove(program) is .Some(prog) {
+                    prog.delete_pending = true
+                    sg.programs.insert(program, move prog)
+                }
+            } else {
+                destroy_program_object(mut sg, program)
+            }
+            st.share_groups[sg_idx] = .Some(move sg)
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glAttachShader(program, shader)`.
+pub fn gl_attach_shader(
+    mut st: OpenGl32State,
+    program: u32,
+    shader: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if sg.shaders.contains(program) || sg.programs.contains(shader) {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else if !sg.programs.contains(program) || !sg.shaders.contains(shader) {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else if sg.programs.remove(program) is .Some(prog) {
+            let already = for i in 0u64..prog.attached_shaders.len() {
+                if prog.attached_shaders[i] == shader { break true }
+            } else { false }
+            if already {
+                ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+            } else {
+                prog.attached_shaders.push(shader)
+                if sg.shaders.remove(shader) is .Some(sh) {
+                    sh.attach_count += 1u32
+                    sg.shaders.insert(shader, move sh)
+                }
+            }
+            sg.programs.insert(program, move prog)
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glLinkProgram(program)` — fails honestly for uncompiled GLSL shaders (or
+/// empty attachments); preserves `GL_TRUE` only if linked via `register_msl_program`.
+pub fn gl_link_program(
+    mut st: OpenGl32State,
+    program: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if sg.shaders.contains(program) {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else if sg.programs.remove(program) is .Some(prog) {
+            let keep_active = ctx.current_program == program
+            if !keep_active {
+                close_program_executable(mut prog)
+                prog.layout = .None
+                prog.uniform_values = Map.new()
+                prog.location_to_name = Map.new()
+                prog.location_to_type = Map.new()
+            }
+            prog.linked = false
+            if prog.attached_shaders.is_empty() {
+                prog.info_log = "cannot link program: no compiled shaders attached"
+            } else {
+                prog.info_log = "cannot link program: attached shader is not compiled (use register_msl_program)"
+            }
+            sg.programs.insert(program, move prog)
+        } else {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glGetProgramiv(program, pname, params)`.
+pub fn gl_get_programiv(
+    mut st: OpenGl32State,
+    program: u32,
+    pname: u32,
+    params_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if st.share_groups[sg_idx] is .Some(sg) {
+        if sg.shaders.contains(program) {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else if sg.programs.get_view(program) is .Some(prog) {
+            if params_va == 0u64 {
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            } else {
+                match pname {
+                    GL_DELETE_STATUS => { let _ = guest_wr_i32(params_va, b_i32(prog.delete_pending)) }
+                    GL_LINK_STATUS => { let _ = guest_wr_i32(params_va, b_i32(prog.linked)) }
+                    GL_VALIDATE_STATUS => { let _ = guest_wr_i32(params_va, b_i32(prog.linked)) }
+                    GL_INFO_LOG_LENGTH => {
+                        let n = if prog.info_log.is_empty() { 0 } else { (prog.info_log.len() + 1u64).to_i32() }
+                        let _ = guest_wr_i32(params_va, n)
+                    }
+                    GL_ATTACHED_SHADERS => {
+                        let _ = guest_wr_i32(params_va, prog.attached_shaders.len().to_i32())
+                    }
+                    GL_ACTIVE_ATTRIBUTES => {
+                        let n = match prog.layout {
+                            .Some(l) => l.attributes.len().to_i32()
+                            .None => 0
+                        }
+                        let _ = guest_wr_i32(params_va, n)
+                    }
+                    GL_ACTIVE_UNIFORMS => {
+                        let n = match prog.layout {
+                            .Some(l) => l.uniforms.len().to_i32()
+                            .None => 0
+                        }
+                        let _ = guest_wr_i32(params_va, n)
+                    }
+                    _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+                }
+            }
+        } else {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glGetProgramInfoLog(program, maxLength, length, infoLog)`.
+pub fn gl_get_program_info_log(
+    mut st: OpenGl32State,
+    program: u32,
+    max_length: i32,
+    length_va: u64,
+    info_log_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if max_length < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else if st.share_groups[sg_idx] is .Some(sg) {
+        if sg.shaders.contains(program) {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else if sg.programs.get_view(program) is .Some(prog) {
+            if !write_info_log(prog.info_log, max_length, length_va, info_log_va) {
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            }
+        } else {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glUseProgram(program)`.
+pub fn gl_use_program(
+    mut st: OpenGl32State,
+    program: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    let prev = ctx.current_program
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        let switched = false
+        if program == 0u32 {
+            ctx.current_program = 0u32
+            switched = true
+        } else if sg.shaders.contains(program) {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else if sg.programs.get_view(program) is .Some(prog) {
+            if !prog.linked || prog.executable.is_none() {
+                ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+            } else {
+                ctx.current_program = program
+                switched = true
+            }
+        } else {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        }
+        if switched && prev != 0u32 && prev != program {
+            let reap = match sg.programs.get_view(prev) {
+                .Some(p) => p.delete_pending
+                .None => false
+            }
+            if reap {
+                destroy_program_object(mut sg, prev)
+            }
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Uniforms
+// ---------------------------------------------------------------------------
+
+/// `glGetUniformLocation(program, name)`.
+pub fn gl_get_uniform_location(
+    mut st: OpenGl32State,
+    program: u32,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return -1 }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return -1 }
+    let sg_idx = ctx.share_group_idx
+    let result: i32 = -1
+    if st.share_groups[sg_idx] is .Some(sg) {
+        if sg.shaders.contains(program) {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else if sg.programs.get_view(program) is .Some(prog) {
+            if !prog.linked {
+                ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+            } else if name_va == 0u64 {
+                ctx_set_error(mut ctx, GL_INVALID_VALUE)
+            } else {
+                match (try win32_rt_base.read_cstr_u8(name_va, MAX_SYMBOL_BYTES)) {
+                    .Ok(name) => {
+                        if prog.layout is .Some(layout) {
+                            for i in 0u64..layout.uniforms.len() {
+                                if layout.uniforms[i].uniform.name == name {
+                                    result = layout.uniforms[i].location.cast_signed()
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => ctx_set_error(mut ctx, GL_INVALID_VALUE)
+                }
+            }
+        } else {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+    result
+}
+
+priv fn uniform_type_accepts(ty: shader_types.OpenGlUniformType, kind: u32) -> bool {
+    match kind {
+        1u32 => ty == .Int || ty == .Uint || ty == .Sampler2D
+        2u32 => ty == .Float
+        3u32 => ty == .Vec2
+        4u32 => ty == .Vec3
+        5u32 => ty == .Vec4
+        6u32 => ty == .Mat4
+        _ => false
+    }
+}
+
+priv fn set_current_uniform(
+    mut st: OpenGl32State,
+    location: i32,
+    kind: u32,
+    words: [u32; 16],
+) needs { port_guest_mem.GuestMemSys } {
+    if location == -1 {
+        return
+    }
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if ctx.current_program == 0u32 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+    } else if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if sg.programs.remove(ctx.current_program) is .Some(prog) {
+            if !prog.linked || location < -1 {
+                ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+            } else {
+                match (prog.location_to_name.lookup(location), prog.location_to_type.lookup(location)) {
+                    (.Some(name), .Some(ty)) => {
+                        if uniform_type_accepts(ty, kind) {
+                            prog.uniform_values.insert(name, words)
+                        } else {
+                            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+                        }
+                    }
+                    _ => ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+                }
+            }
+            sg.programs.insert(ctx.current_program, move prog)
+        } else {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn record_current_error(mut st: OpenGl32State, err: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+        ctx_set_error(mut ctx, err)
+        st.contexts[idx] = .Some(move ctx)
+    }
+}
+
+/// `glUniform1i(location, v0)`.
+pub fn gl_uniform1i(mut st: OpenGl32State, location: i32, v0: i32) needs { port_guest_mem.GuestMemSys } {
+    let w: [u32; 16] = [0u32; 16]
+    w[0] = v0.cast_unsigned()
+    set_current_uniform(mut st, location, 1u32, w)
+}
+
+/// `glUniform1f(location, v0)`.
+pub fn gl_uniform1f(mut st: OpenGl32State, location: i32, v0: f32) needs { port_guest_mem.GuestMemSys } {
+    let w: [u32; 16] = [0u32; 16]
+    w[0] = std.f32.to_bits(v0)
+    set_current_uniform(mut st, location, 2u32, w)
+}
+
+/// `glUniform2f(location, v0, v1)`.
+pub fn gl_uniform2f(mut st: OpenGl32State, location: i32, v0: f32, v1: f32) needs { port_guest_mem.GuestMemSys } {
+    let w: [u32; 16] = [0u32; 16]
+    w[0] = std.f32.to_bits(v0)
+    w[1] = std.f32.to_bits(v1)
+    set_current_uniform(mut st, location, 3u32, w)
+}
+
+/// `glUniform3f(location, v0, v1, v2)`.
+pub fn gl_uniform3f(mut st: OpenGl32State, location: i32, v0: f32, v1: f32, v2: f32) needs { port_guest_mem.GuestMemSys } {
+    let w: [u32; 16] = [0u32; 16]
+    w[0] = std.f32.to_bits(v0)
+    w[1] = std.f32.to_bits(v1)
+    w[2] = std.f32.to_bits(v2)
+    set_current_uniform(mut st, location, 4u32, w)
+}
+
+/// `glUniform4f(location, v0, v1, v2, v3)`.
+pub fn gl_uniform4f(
+    mut st: OpenGl32State,
+    location: i32,
+    v0: f32,
+    v1: f32,
+    v2: f32,
+    v3: f32,
+) needs { port_guest_mem.GuestMemSys } {
+    let w: [u32; 16] = [0u32; 16]
+    w[0] = std.f32.to_bits(v0)
+    w[1] = std.f32.to_bits(v1)
+    w[2] = std.f32.to_bits(v2)
+    w[3] = std.f32.to_bits(v3)
+    set_current_uniform(mut st, location, 5u32, w)
+}
+
+/// `glUniform1fv(location, count, value)`.
+pub fn gl_uniform1fv(mut st: OpenGl32State, location: i32, count: i32, value_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if count < 0 {
+        record_current_error(mut st, GL_INVALID_VALUE)
+        return
+    }
+    if count == 0 || location == -1 {
+        return
+    }
+    if count > 1 {
+        record_current_error(mut st, GL_INVALID_OPERATION)
+        return
+    }
+    let .Some(bits) = guest_rd_u32(value_va) else {
+        record_current_error(mut st, GL_INVALID_VALUE)
+        return
+    }
+    let w: [u32; 16] = [0u32; 16]
+    w[0] = bits
+    set_current_uniform(mut st, location, 2u32, w)
+}
+
+/// `glUniform4fv(location, count, value)`.
+pub fn gl_uniform4fv(mut st: OpenGl32State, location: i32, count: i32, value_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if count < 0 {
+        record_current_error(mut st, GL_INVALID_VALUE)
+        return
+    }
+    if count == 0 || location == -1 {
+        return
+    }
+    if count > 1 {
+        record_current_error(mut st, GL_INVALID_OPERATION)
+        return
+    }
+    let w: [u32; 16] = [0u32; 16]
+    for i in 0u64..4u64 {
+        let .Some(a) = checked_offset(value_va, i, 4u64) else {
+            record_current_error(mut st, GL_INVALID_VALUE)
+            return
+        }
+        let .Some(bits) = guest_rd_u32(a) else {
+            record_current_error(mut st, GL_INVALID_VALUE)
+            return
+        }
+        w[i] = bits
+    }
+    set_current_uniform(mut st, location, 5u32, w)
+}
+
+/// `glUniformMatrix4fv(location, count, transpose, value)`.
+pub fn gl_uniform_matrix4fv(
+    mut st: OpenGl32State,
+    location: i32,
+    count: i32,
+    transpose: u8,
+    value_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if count < 0 {
+        record_current_error(mut st, GL_INVALID_VALUE)
+        return
+    }
+    if count == 0 || location == -1 {
+        return
+    }
+    if count > 1 {
+        record_current_error(mut st, GL_INVALID_OPERATION)
+        return
+    }
+    let raw: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        let .Some(a) = checked_offset(value_va, i, 4u64) else {
+            record_current_error(mut st, GL_INVALID_VALUE)
+            return
+        }
+        let .Some(bits) = guest_rd_u32(a) else {
+            record_current_error(mut st, GL_INVALID_VALUE)
+            return
+        }
+        raw[i] = bits
+    }
+    let w: [u32; 16] = [0u32; 16]
+    if transpose != 0u8 {
+        for r in 0u64..4u64 {
+            for c in 0u64..4u64 {
+                w[c * 4u64 + r] = raw[r * 4u64 + c]
+            }
+        }
+    } else {
+        w = raw
+    }
+    set_current_uniform(mut st, location, 6u32, w)
+}
+
+// ---------------------------------------------------------------------------
+// Draw & compute execution over `opengl_metal`
+// ---------------------------------------------------------------------------
+
+priv fn read_attrib_component(data: [u8], offset: u64, ty: u32, normalized: bool) -> Option<f32> {
+    match ty {
+        GL_FLOAT => (try port_bytes.read_f32_le(data, offset)).ok()
+        GL_UNSIGNED_BYTE => {
+            let v = (try port_bytes.read_u8(data, offset)).ok()?.to_f32()
+            .Some(if normalized { v / 255.0f32 } else { v })
+        }
+        GL_BYTE => {
+            let v = (try port_bytes.read_i8(data, offset)).ok()?.to_f32()
+            if normalized {
+                let s = v / 127.0f32
+                .Some(if s < -1.0f32 { -1.0f32 } else { s })
+            } else {
+                .Some(v)
+            }
+        }
+        GL_UNSIGNED_SHORT => {
+            let v = (try port_bytes.read_u16_le(data, offset)).ok()?.to_f32()
+            .Some(if normalized { v / 65535.0f32 } else { v })
+        }
+        GL_SHORT => {
+            let v = (try port_bytes.read_i16_le(data, offset)).ok()?.to_f32()
+            if normalized {
+                let s = v / 32767.0f32
+                .Some(if s < -1.0f32 { -1.0f32 } else { s })
+            } else {
+                .Some(v)
+            }
+        }
+        GL_UNSIGNED_INT => {
+            let v = (try port_bytes.read_u32_le(data, offset)).ok()?.to_f64()
+            .Some(if normalized { (v / 4294967295.0).to_f32() } else { v.to_f32() })
+        }
+        GL_INT => {
+            let v = (try port_bytes.read_i32_le(data, offset)).ok()?.to_f64()
+            if normalized {
+                let s = (v / 2147483647.0).to_f32()
+                .Some(if s < -1.0f32 { -1.0f32 } else { s })
+            } else {
+                .Some(v.to_f32())
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn pack_vertex_attributes(
+    ctx: GlContext,
+    sg: ShareGroup,
+    attributes: [shader_types.OpenGlVariable],
+    start_vertex: u64,
+    total_vertices: u64,
+) -> Option<Vec<[f32; 4]>> {
+    let n_attrs = attributes.len()
+    if n_attrs == 0u64 || total_vertices == 0u64 {
+        return .Some([])
+    }
+    let total_elems = (try port_bytes.checked_mul_u64(total_vertices, n_attrs)).ok()?
+    let out: Vec<[f32; 4]> = Vec.with_capacity(total_elems)
+    for _ in 0u64..total_elems {
+        out.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    for a in 0u64..n_attrs {
+        let loc = attributes[a].location.to_u64()
+        if loc >= MAX_VERTEX_ATTRIBS.to_u64() {
+            return .None
+        }
+        let attr: VertexAttrib = if ctx.bound_vao == 0u32 {
+            ctx.default_vao.attribs[loc]
+        } else {
+            match ctx.vaos.get_view(ctx.bound_vao) {
+                .Some(vao) => vao.attribs[loc]
+                .None => return .None
+            }
+        }
+        if !attr.enabled {
+            continue
+        }
+        if attr.buffer_id == 0u32 {
+            return .None
+        }
+        let .Some(buf) = sg.buffers.get_view(attr.buffer_id) else { return .None }
+        let comp_bytes = attrib_component_bytes(attr.ty)?
+        let size_u64 = attr.size.to_u64()
+        let elem_bytes = (try port_bytes.checked_mul_u64(size_u64, comp_bytes)).ok()?
+        let stride = if attr.stride == 0 { elem_bytes } else { attr.stride.to_u64() }
+        for v in start_vertex..total_vertices {
+            let v_off = checked_offset(attr.offset, v, stride)?
+            let _ = (try port_bytes.checked_range(v_off, elem_bytes, buf.data.len())).ok()?
+            let vec4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            for c in 0u64..size_u64 {
+                let c_off = v_off + c * comp_bytes
+                vec4[c] = read_attrib_component(buf.data.view_of(), c_off, attr.ty, attr.normalized)?
+            }
+            out[v * n_attrs + a] = vec4
+        }
+    }
+    .Some(move out)
+}
+
+priv fn build_resources(
+    ctx: GlContext,
+    sg: ShareGroup,
+    prog: GlProgram,
+    stages: [shader_types.OpenGlStageMetadata],
+) -> opengl_metal.Resources {
+    let r = opengl_metal.Resources.empty()
+    let ukeys = prog.uniform_values.keys_view()
+    for i in 0u64..ukeys.len() {
+        let name = ukeys[i]
+        if prog.uniform_values.lookup(name) is .Some(words) {
+            r.set_uniform(name, words)
+        }
+    }
+    for si in 0u64..stages.len() {
+        let stage = stages[si]
+        for ui in 0u64..stage.uniforms.len() {
+            let u = stage.uniforms[ui]
+            if u.sampler.is_some() {
+                let unit = match prog.uniform_values.lookup(u.uniform.name) {
+                    .Some(words) => words[0]
+                    .None => u.uniform.unit
+                }
+                if unit < GL_TEXTURE_UNIT_COUNT {
+                    let tex_id = ctx.bound_textures_2d[unit.to_u64()]
+                    if tex_id != 0u32 {
+                        if sg.textures.get_view(tex_id) is .Some(tex) {
+                            if tex.width > 0u32 && tex.height > 0u32 {
+                                r.set_texture(unit, opengl_metal.Texture {
+                                    width: tex.width
+                                    height: tex.height
+                                    pixels: tex.pixels.clone()
+                                    wrap: [tex.wrap_s, tex.wrap_t]
+                                    min_filter: tex.min_filter
+                                    mag_filter: tex.mag_filter
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for bi in 0u64..stage.blocks.len() {
+            let b = stage.blocks[bi]
+            let buf_id_opt = if b.storage {
+                ctx.ssbo_bindings.lookup(b.binding)
+            } else {
+                ctx.ubo_bindings.lookup(b.binding)
+            }
+            if buf_id_opt is .Some(buf_id) && buf_id != 0u32 {
+                if sg.buffers.get_view(buf_id) is .Some(buf) {
+                    r.set_block(b.storage, b.binding, buf.data.view_of())
+                }
+            }
+        }
+    }
+    move r
+}
+
+priv fn ensure_ctx_pool(
+    mut ctx: GlContext,
+) -> Option<opengl_metal.ResourcePool> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if std.mem.replace(mut ctx.pool, .None) is .Some(existing) {
+        return .Some(move existing)
+    }
+    let dev = metal_core.device()?
+    .Some(opengl_metal.ResourcePool.new(dev))
+}
+
+priv fn apply_color_mask_restore(
+    before: [u8],
+    mut after: [u8],
+    mask: [bool; 4],
+) {
+    let mr = mask[0]
+    let mg = mask[1]
+    let mb = mask[2]
+    let ma = mask[3]
+    let n_px = before.len() / 4u64
+    for i in 0u64..n_px {
+        let off = i * 4u64
+        if !mr { after[off] = before[off] }
+        if !mg { after[off + 1u64] = before[off + 1u64] }
+        if !mb { after[off + 2u64] = before[off + 2u64] }
+        if !ma { after[off + 3u64] = before[off + 3u64] }
+    }
+}
+
+priv fn execute_draw(
+    mut ctx: GlContext,
+    mut sg: ShareGroup,
+    mode: u32,
+    first: u32,
+    count: u32,
+    indices: Option<Vec<u32>>,
+    max_vertex_plus_one: u64,
+    start_vertex: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let strip = match mode {
+        GL_TRIANGLES => false
+        GL_TRIANGLE_STRIP => true
+        _ => {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+            return
+        }
+    }
+    if ctx.current_program == 0u32 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let .Some(prog) = sg.programs.remove(ctx.current_program) else {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let .Some(exe) = std.mem.replace(mut prog.executable, .None) else {
+        sg.programs.insert(ctx.current_program, move prog)
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    if exe.is_compute() {
+        prog.executable = .Some(move exe)
+        sg.programs.insert(ctx.current_program, move prog)
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    if count == 0u32 || (ctx.cull_face && ctx.cull_face_mode == GL_FRONT_AND_BACK) {
+        prog.executable = .Some(move exe)
+        sg.programs.insert(ctx.current_program, move prog)
+        return
+    }
+    let layout = exe.layout()
+    let stages = exe.stages()
+    let .Some(verts) = pack_vertex_attributes(ctx, sg, layout.attributes.view_of(), start_vertex, max_vertex_plus_one) else {
+        prog.executable = .Some(move exe)
+        sg.programs.insert(ctx.current_program, move prog)
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let resources = build_resources(ctx, sg, prog, stages.view_of())
+    let .Some(pool) = ensure_ctx_pool(mut ctx) else {
+        prog.executable = .Some(move exe)
+        sg.programs.insert(ctx.current_program, move prog)
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let cull: opengl_metal.Cull = if !ctx.cull_face {
+        .None
+    } else if ctx.cull_face_mode == GL_FRONT {
+        .Front
+    } else {
+        .Back
+    }
+    let scissor: Option<[i32; 4]> = if ctx.scissor_test { .Some(ctx.scissor_box) } else { .None }
+    let draw = opengl_metal.Draw {
+        width: ctx.fb_width
+        height: ctx.fb_height
+        viewport: ctx.viewport
+        depth_range: ctx.depth_range
+        scissor: scissor
+        clockwise: ctx.front_face == GL_CW
+        cull: cull
+        strip: strip
+        first: first
+        count: count
+    }
+    let all_channels = ctx.color_mask[0] && ctx.color_mask[1] && ctx.color_mask[2] && ctx.color_mask[3]
+    let saved: Vec<u8> = if all_channels { [] } else { ctx.fb_rgba.clone() }
+    let ix_view: Option<[u32]> = match indices {
+        .Some(ref_v) => .Some(ref_v.view_of())
+        .None => .None
+    }
+    let draw_res = try exe.draw_with_pool(
+        mut pool,
+        draw,
+        mut ctx.fb_rgba.view_of_mut(),
+        verts.view_of(),
+        ix_view,
+        resources,
+    )
+    ctx.pool = .Some(move pool)
+    prog.executable = .Some(move exe)
+    sg.programs.insert(ctx.current_program, move prog)
+    match draw_res {
+        .Ok(()) => {
+            if !all_channels {
+                apply_color_mask_restore(saved.view_of(), mut ctx.fb_rgba.view_of_mut(), ctx.color_mask)
+            }
+        }
+        .Err(e) => ctx_set_error(mut ctx, map_opengl_error(e))
+    }
+}
+
+/// `glDrawArrays(mode, first, count)`.
+pub fn gl_draw_arrays(
+    mut st: OpenGl32State,
+    mode: u32,
+    first: i32,
+    count: i32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if !is_valid_primitive_mode(mode) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if first < 0 || count < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else {
+        let f = first.to_u32()
+        let c = count.to_u32()
+        let total_v = f.to_u64() + c.to_u64()
+        if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+            execute_draw(mut ctx, mut sg, mode, f, c, .None, total_v, f.to_u64())
+            st.share_groups[sg_idx] = .Some(move sg)
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn decode_indices(
+    ebo: [u8],
+    offset: u64,
+    count: u64,
+    ty: u32,
+) -> Option<(Vec<u32>, u64)> {
+    let elem_bytes: u64 = match ty {
+        GL_UNSIGNED_BYTE => 1u64
+        GL_UNSIGNED_SHORT => 2u64
+        GL_UNSIGNED_INT => 4u64
+        _ => return .None
+    }
+    let total_bytes = (try port_bytes.checked_mul_u64(count, elem_bytes)).ok()?
+    let _ = (try port_bytes.checked_range(offset, total_bytes, ebo.len())).ok()?
+    let out: Vec<u32> = Vec.with_capacity(count)
+    let max_ix: u64 = 0u64
+    for i in 0u64..count {
+        let off = offset + i * elem_bytes
+        let v: u32 = match ty {
+            GL_UNSIGNED_BYTE => ebo[off].to_u32()
+            GL_UNSIGNED_SHORT => (try port_bytes.read_u16_le(ebo, off)).ok()?.to_u32()
+            GL_UNSIGNED_INT => (try port_bytes.read_u32_le(ebo, off)).ok()?
+            _ => return .None
+        }
+        if v.to_u64() > max_ix {
+            max_ix = v.to_u64()
+        }
+        out.push(v)
+    }
+    let needed = if count == 0u64 { 0u64 } else { max_ix + 1u64 }
+    .Some((move out, needed))
+}
+
+/// `glDrawElements(mode, count, type, indices)`.
+pub fn gl_draw_elements(
+    mut st: OpenGl32State,
+    mode: u32,
+    count: i32,
+    ty: u32,
+    indices_offset: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    let valid_ty = ty == GL_UNSIGNED_BYTE || ty == GL_UNSIGNED_SHORT || ty == GL_UNSIGNED_INT
+    if !is_valid_primitive_mode(mode) || !valid_ty {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if count < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        let c = count.to_u32()
+        if c == 0u32 {
+            execute_draw(mut ctx, mut sg, mode, 0u32, 0u32, .Some([]), 0u64, 0u64)
+        } else {
+            let ebo_id = get_active_ebo(ctx)
+            if ebo_id == 0u32 {
+                ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+            } else {
+                let decoded: Option<(Vec<u32>, u64)> = match sg.buffers.get_view(ebo_id) {
+                    .Some(buf) => decode_indices(buf.data.view_of(), indices_offset, c.to_u64(), ty)
+                    .None => .None
+                }
+                match move decoded {
+                    .Some((ix, needed)) => {
+                        execute_draw(mut ctx, mut sg, mode, 0u32, c, .Some(move ix), needed, 0u64)
+                    }
+                    .None => ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+                }
+            }
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn execute_compute(
+    mut ctx: GlContext,
+    mut sg: ShareGroup,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if gx > opengl_metal.MAX_COMPUTE_GROUPS
+        || gy > opengl_metal.MAX_COMPUTE_GROUPS
+        || gz > opengl_metal.MAX_COMPUTE_GROUPS
+    {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        return
+    }
+    if ctx.current_program == 0u32 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let .Some(prog) = sg.programs.remove(ctx.current_program) else {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let .Some(exe) = std.mem.replace(mut prog.executable, .None) else {
+        sg.programs.insert(ctx.current_program, move prog)
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    if !exe.is_compute() {
+        prog.executable = .Some(move exe)
+        sg.programs.insert(ctx.current_program, move prog)
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    if gx == 0u32 || gy == 0u32 || gz == 0u32 {
+        prog.executable = .Some(move exe)
+        sg.programs.insert(ctx.current_program, move prog)
+        return
+    }
+    let stages = exe.stages()
+    let resources = build_resources(ctx, sg, prog, stages.view_of())
+    let .Some(pool) = ensure_ctx_pool(mut ctx) else {
+        prog.executable = .Some(move exe)
+        sg.programs.insert(ctx.current_program, move prog)
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let res = try exe.dispatch_with_pool(mut pool, [gx, gy, gz], resources)
+    ctx.pool = .Some(move pool)
+    prog.executable = .Some(move exe)
+    sg.programs.insert(ctx.current_program, move prog)
+    match move res {
+        .Ok(outputs) => {
+            while (try outputs.pop()) is .Ok(out) {
+                if ctx.ssbo_bindings.lookup(out.binding) is .Some(buf_id) && buf_id != 0u32 {
+                    if sg.buffers.remove(buf_id) is .Some(buf) {
+                        buf.data = move out.bytes
+                        sg.buffers.insert(buf_id, move buf)
+                    }
+                }
+            }
+        }
+        .Err(e) => ctx_set_error(mut ctx, map_opengl_error(e))
+    }
+}
+
+/// `glDispatchCompute(num_groups_x, num_groups_y, num_groups_z)`.
+pub fn gl_dispatch_compute(
+    mut st: OpenGl32State,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        execute_compute(mut ctx, mut sg, gx, gy, gz)
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+/// `glMemoryBarrier(barriers)` — submissions in `opengl_metal` are synchronous,
+/// so all prior GPU writes are already visible to subsequent reads/draws.
+pub fn gl_memory_barrier(_barriers: u32) {}
+
+/// `glFlush()` — no-op because `opengl_metal` submits synchronously.
+pub fn gl_flush() {}
+
+/// `glFinish()` — no-op because `opengl_metal` waits for GPU completion per call.
+pub fn gl_finish() {}

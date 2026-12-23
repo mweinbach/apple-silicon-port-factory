@@ -1,0 +1,1840 @@
+/// Clean-room MIT/Apache-2.0 `opengl32.dll` + WGL Win64 runtime shim layered
+/// over `opengl_metal` (with `metal_core.device()` solely to initialize
+/// per-context `opengl_metal.ResourcePool` instances).
+///
+/// All mutable context, share-group, framebuffer, pixel-format, per-thread
+/// binding, and cached static-string state lives inside caller-owned
+/// `OpenGl32State`. Zero new TLS or process-global slots are claimed from
+/// `port_guest_mem`; Win32 `LastError` reuses `win32_rt_base.tls_set_last_error`
+/// (slot 3) and the calling OS thread ID comes from `GuestMemSys.thr_self_id()`.
+///
+/// `HGLRC` handles are allocated through `win32_rt_base.HandleTable`
+/// (4-byte-aligned, generational) and tagged in bits `56..63` with `'G'`
+/// (`0x47 << 56`) so stale or foreign handles are rejected.
+namespace win32_opengl32
+
+/// Package contract version for `win32_opengl32`.
+pub const ABI_VERSION: u32 = 1
+
+/// Base synthetic dispatch thunk VA (ASCII `"OPG"`, 16-byte stride).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4F50_4700_0000
+/// Byte stride between adjacent synthetic dispatch thunk VAs.
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Mask selecting the 8-bit subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Mask selecting the 56-bit `win32_rt_base.HandleTable` payload.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+/// Distinct top-byte tag (`'G'`, `0x47 << 56`) for generational `HGLRC` handles.
+pub const HGLRC_HANDLE_TAG: u64 = 0x4700_0000_0000_0000
+
+/// Default CPU shadow framebuffer width (pixels) when no per-DC size is set.
+pub const DEFAULT_FB_WIDTH: u32 = 256
+/// Default CPU shadow framebuffer height (pixels) when no per-DC size is set.
+pub const DEFAULT_FB_HEIGHT: u32 = 256
+/// Maximum supported shadow framebuffer or texture dimension (texels).
+pub const MAX_SURFACE_DIM: u32 = opengl_metal.MAX_TEXTURE_DIM
+/// Maximum accepted single buffer object allocation (256 MiB).
+pub const MAX_BUFFER_BYTES: u64 = 256u64 << 20
+/// Maximum guest string bytes scanned for `wglGetProcAddress` / `glGetUniformLocation`.
+pub const MAX_SYMBOL_BYTES: u64 = 1024
+
+/// Maximum vertex attribute locations exposed per VAO (matches `shader_types`).
+pub const MAX_VERTEX_ATTRIBS: u32 = shader_types.OPENGL_MAX_ATTRIBUTES
+/// Maximum uniform / shader-storage block binding slots (matches `shader_types`).
+pub const MAX_BLOCK_BINDINGS: u32 = shader_types.OPENGL_MAX_BLOCK_BINDINGS
+
+/// Honest diagnostic recorded by `glCompileShader` for raw GLSL input.
+pub const GLSL_UNSUPPORTED_LOG: str = "GLSL compilation requires Naga frontend (not linked); use register_msl_program"
+
+/// Static ASCII strings served by `glGetString`, `glGetStringi`, and `wglGetExtensionsStringARB`.
+pub const VENDOR_STR: str = "Apple Silicon Port Factory"
+pub const RENDERER_STR: str = "ASPF opengl-metal"
+pub const VERSION_STR: str = "4.1 (ASPF opengl-metal)"
+pub const SHADING_LANG_STR: str = "4.10 (ASPF opengl-metal)"
+pub const GL_EXTENSION_COUNT: u64 = 6
+pub const GL_EXTENSION_NAMES: [str; 6] = [
+    "GL_ARB_vertex_array_object"
+    "GL_ARB_uniform_buffer_object"
+    "GL_ARB_shader_storage_buffer_object"
+    "GL_ARB_compute_shader"
+    "GL_ARB_explicit_attrib_location"
+    "GL_EXT_bgra"
+]
+pub const GL_EXTENSIONS_STR: str = "GL_ARB_vertex_array_object GL_ARB_uniform_buffer_object GL_ARB_shader_storage_buffer_object GL_ARB_compute_shader GL_ARB_explicit_attrib_location GL_EXT_bgra"
+pub const WGL_EXTENSIONS_STR: str = "WGL_ARB_extensions_string WGL_ARB_create_context WGL_ARB_create_context_profile WGL_ARB_pixel_format WGL_EXT_swap_control"
+
+priv const MAX_WGL_ATTRIB_PAIRS: u64 = 128
+
+// ---------------------------------------------------------------------------
+// Host presentation decoupling service
+// ---------------------------------------------------------------------------
+
+/// Optional host presentation hook called by `wglSwapBuffers` with tightly
+/// packed GL bottom-up RGBA8 pixels (`width * height * 4` bytes).
+pub service WglPresentHook default WglPresentHook.Headless {
+    fn present(hdc: u64, rgba_pixels: [u8], width: u32, height: u32) -> bool
+}
+
+/// Default headless presentation hook (accepts every swap without displaying).
+pub layer WglPresentHook.Headless: WglPresentHook {
+    fn present(_hdc: u64, _rgba_pixels: [u8], _width: u32, _height: u32) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory & Win32 error helpers
+// ---------------------------------------------------------------------------
+
+fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.thr_self_id()
+}
+
+fn guest_check_range(addr: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if addr == 0u64 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(addr, len)).is_ok()
+}
+
+fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_check_range(addr, 4u64) {
+        return .None
+    }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u32(addr) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_check_range(addr, 8u64) {
+        return .None
+    }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u32(addr) {
+        .Some(bits) => .Some(std.f32.from_bits(bits))
+        .None => .None
+    }
+}
+
+fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 {
+        return false
+    }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_check_range(addr, 4u64) {
+        return false
+    }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, std.f32.to_bits(v))
+}
+
+fn guest_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 {
+        return .Some([])
+    }
+    if !guest_check_range(addr, len) {
+        return .None
+    }
+    let out = Vec.zeroed_u8(len)
+    match (try port_guest_mem.read_into(addr, mut out.view_of_mut())) {
+        .Ok(()) => .Some(move out)
+        .Err(_) => .None
+    }
+}
+
+fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.is_empty() {
+        return true
+    }
+    if !guest_check_range(addr, src.len()) {
+        return false
+    }
+    (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+fn checked_offset(base: u64, index: u64, elem_size: u64) -> Option<u64> {
+    let delta = (try port_bytes.checked_mul_u64(index, elem_size)).ok()?
+    (try port_bytes.checked_add_u64(base, delta)).ok()
+}
+
+fn clamp_surface_dim(v: u32) -> u32 {
+    if v == 0u32 {
+        return 1u32
+    }
+    std.num.min(v, MAX_SURFACE_DIM)
+}
+
+fn fb_byte_len(width: u32, height: u32) -> Option<u64> {
+    if width == 0u32 || height == 0u32 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+        return .None
+    }
+    let row = (try port_bytes.checked_mul_u64(width.to_u64(), 4u64)).ok()?
+    (try port_bytes.checked_mul_u64(row, height.to_u64())).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Static read-only guest ASCII string page
+// ---------------------------------------------------------------------------
+
+struct StringTable {
+    page_va: u64
+    page_len: u64
+    vendor_va: u64
+    renderer_va: u64
+    version_va: u64
+    glsl_va: u64
+    extensions_va: u64
+    wgl_extensions_va: u64
+    ext_item_vas: [u64; 6]
+}
+
+priv fn free_vm_region(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 && len != 0u64 {
+        match (try port_guest_mem.vm_free(addr, len)) {
+            .Ok(()) => {}
+            .Err(e) => {
+                let _ = e
+            }
+        }
+    }
+}
+
+priv fn append_cstr(mut buf: std.bytes.Bytes, text: str) -> u64 {
+    let off = buf.len()
+    let raw = std.bytes.of_str(text)
+    buf.push_bytes(raw.view_of())
+    buf.push_byte(0u8)
+    off
+}
+
+fn ensure_string_table(
+    mut st: OpenGl32State,
+) -> Option<StringTable> needs { port_guest_mem.GuestMemSys } {
+    if st.strings is .Some(tbl) {
+        return .Some(tbl.clone())
+    }
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    let off_vendor = append_cstr(mut buf, VENDOR_STR)
+    let off_renderer = append_cstr(mut buf, RENDERER_STR)
+    let off_version = append_cstr(mut buf, VERSION_STR)
+    let off_glsl = append_cstr(mut buf, SHADING_LANG_STR)
+    let off_exts = append_cstr(mut buf, GL_EXTENSIONS_STR)
+    let off_wgl = append_cstr(mut buf, WGL_EXTENSIONS_STR)
+    let off_items: [u64; 6] = [0u64; 6]
+    for i in 0u64..GL_EXTENSION_COUNT {
+        off_items[i] = append_cstr(mut buf, GL_EXTENSION_NAMES[i])
+    }
+    let ps_raw = port_guest_mem.page_size()
+    let ps = if ps_raw == 0u64 { 4096u64 } else { ps_raw }
+    let page_len = (try port_bytes.align_up_u64(buf.len(), ps)).ok()?
+    let page_va = (try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)).ok()?
+    if !guest_write_bytes(page_va, buf.view_of()) {
+        free_vm_region(page_va, page_len)
+        return .None
+    }
+    // Seal read-only (strict W^X: never executable).
+    if (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_err() {
+        free_vm_region(page_va, page_len)
+        return .None
+    }
+    let item_vas: [u64; 6] = [0u64; 6]
+    for i in 0u64..GL_EXTENSION_COUNT {
+        item_vas[i] = page_va + off_items[i]
+    }
+    let tbl = StringTable {
+        page_va: page_va
+        page_len: page_len
+        vendor_va: page_va + off_vendor
+        renderer_va: page_va + off_renderer
+        version_va: page_va + off_version
+        glsl_va: page_va + off_glsl
+        extensions_va: page_va + off_exts
+        wgl_extensions_va: page_va + off_wgl
+        ext_item_vas: item_vas
+    }
+    st.strings = .Some(tbl.clone())
+    .Some(tbl)
+}
+
+// ---------------------------------------------------------------------------
+// Internal GL object & context state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct CurrentBinding {
+    pub hdc: u64 = 0
+    pub hglrc: u64 = 0
+}
+
+struct GlBuffer {
+    data: Vec<u8>
+    usage: u32
+}
+
+fn GlBuffer.empty() -> GlBuffer {
+    GlBuffer { data: [], usage: GL_STATIC_DRAW }
+}
+
+struct GlTexture {
+    width: u32
+    height: u32
+    internal_format: u32
+    /// Tightly packed RGBA8 texels (`width * height * 4` bytes).
+    pixels: Vec<u8>
+    min_filter: u32
+    mag_filter: u32
+    wrap_s: u32
+    wrap_t: u32
+    wrap_r: u32
+}
+
+fn GlTexture.empty() -> GlTexture {
+    GlTexture {
+        width: 0u32
+        height: 0u32
+        internal_format: GL_RGBA8
+        pixels: []
+        min_filter: GL_NEAREST_MIPMAP_LINEAR
+        mag_filter: GL_LINEAR
+        wrap_s: GL_REPEAT
+        wrap_t: GL_REPEAT
+        wrap_r: GL_REPEAT
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+struct VertexAttrib {
+    enabled: bool = false
+    size: i32 = 4
+    ty: u32 = GL_FLOAT
+    normalized: bool = false
+    stride: i32 = 0
+    buffer_id: u32 = 0
+    offset: u64 = 0
+}
+
+struct GlVao {
+    attribs: [VertexAttrib; 16]
+    element_array_buffer: u32
+}
+
+fn GlVao.new() -> GlVao {
+    GlVao {
+        attribs: [VertexAttrib {}; 16]
+        element_array_buffer: 0u32
+    }
+}
+
+struct GlShader {
+    shader_type: u32
+    source: str
+    compiled: bool
+    info_log: str
+    delete_pending: bool
+    attach_count: u32
+}
+
+fn GlShader.new(shader_type: u32) -> GlShader {
+    GlShader {
+        shader_type: shader_type
+        source: ""
+        compiled: false
+        info_log: ""
+        delete_pending: false
+        attach_count: 0u32
+    }
+}
+
+struct GlProgram {
+    attached_shaders: Vec<u32>
+    linked: bool
+    info_log: str
+    delete_pending: bool
+    executable: Option<opengl_metal.Program>
+    layout: Option<shader_types.OpenGlProgramLayout>
+    uniform_values: Map<str, [u32; 16]>
+    location_to_name: Map<i32, str>
+    location_to_type: Map<i32, shader_types.OpenGlUniformType>
+}
+
+fn GlProgram.new() -> GlProgram {
+    GlProgram {
+        attached_shaders: []
+        linked: false
+        info_log: ""
+        delete_pending: false
+        executable: .None
+        layout: .None
+        uniform_values: Map.new()
+        location_to_name: Map.new()
+        location_to_type: Map.new()
+    }
+}
+
+fn close_program_executable(mut prog: GlProgram) needs { port_metal4.Metal4Ffi } {
+    if std.mem.replace(mut prog.executable, .None) is .Some(exe) {
+        opengl_metal.Program.close(move exe)
+    }
+}
+
+/// Shareable GL object namespace (buffers, textures, shaders, programs).
+/// Container objects (VAOs) and pipeline state remain strictly per-context.
+struct ShareGroup {
+    refcount: u64
+    next_buffer_id: u32
+    buffers: Map<u32, GlBuffer>
+    next_texture_id: u32
+    textures: Map<u32, GlTexture>
+    next_sp_id: u32
+    shaders: Map<u32, GlShader>
+    programs: Map<u32, GlProgram>
+}
+
+fn ShareGroup.new() -> ShareGroup {
+    ShareGroup {
+        refcount: 1u64
+        next_buffer_id: 1u32
+        buffers: Map.new()
+        next_texture_id: 1u32
+        textures: Map.new()
+        next_sp_id: 1u32
+        shaders: Map.new()
+        programs: Map.new()
+    }
+}
+
+fn ShareGroup.is_empty_objects(sg: ShareGroup) -> bool {
+    sg.buffers.is_empty()
+        && sg.textures.is_empty()
+        && sg.shaders.is_empty()
+        && sg.programs.is_empty()
+}
+
+fn close_share_group(mut sg: ShareGroup) needs { port_metal4.Metal4Ffi } {
+    let keys = sg.programs.keys()
+    for i in 0u64..keys.len() {
+        if sg.programs.remove(keys[i]) is .Some(prog) {
+            close_program_executable(mut prog)
+        }
+    }
+}
+
+struct GlContext {
+    hglrc: u64
+    hdc: u64
+    share_group_idx: u64
+    major_version: u32
+    minor_version: u32
+    context_flags: u32
+    profile_mask: u32
+    swap_interval: i32
+    error: u32
+    fb_width: u32
+    fb_height: u32
+    fb_rgba: Vec<u8>
+    viewport: [i32; 4]
+    scissor_box: [i32; 4]
+    scissor_test: bool
+    clear_color: [f32; 4]
+    clear_depth: f64
+    depth_range: [f64; 2]
+    cull_face: bool
+    cull_face_mode: u32
+    front_face: u32
+    depth_test: bool
+    depth_func: u32
+    depth_mask: bool
+    blend: bool
+    blend_src_rgb: u32
+    blend_dst_rgb: u32
+    blend_src_alpha: u32
+    blend_dst_alpha: u32
+    color_mask: [bool; 4]
+    dither: bool
+    stencil_test: bool
+    framebuffer_srgb: bool
+    multisample: bool
+    pack_alignment: i32
+    pack_row_length: i32
+    pack_skip_rows: i32
+    pack_skip_pixels: i32
+    unpack_alignment: i32
+    unpack_row_length: i32
+    unpack_skip_rows: i32
+    unpack_skip_pixels: i32
+    bound_array_buffer: u32
+    bound_uniform_buffer: u32
+    bound_ssbo: u32
+    ubo_bindings: Map<u32, u32>
+    ssbo_bindings: Map<u32, u32>
+    active_texture: u32
+    bound_textures_2d: [u32; 32]
+    next_vao_id: u32
+    vaos: Map<u32, GlVao>
+    default_vao: GlVao
+    bound_vao: u32
+    current_program: u32
+    pool: Option<opengl_metal.ResourcePool>
+}
+
+fn GlContext.new(
+    hdc: u64,
+    share_group_idx: u64,
+    width: u32,
+    height: u32,
+    major: u32,
+    minor: u32,
+    flags: u32,
+    profile_mask: u32,
+) -> Option<GlContext> {
+    let nbytes = fb_byte_len(width, height)?
+    let wi = width.to_i32()
+    let hi = height.to_i32()
+    .Some(GlContext {
+        hglrc: 0u64
+        hdc: hdc
+        share_group_idx: share_group_idx
+        major_version: major
+        minor_version: minor
+        context_flags: flags
+        profile_mask: profile_mask
+        swap_interval: 1
+        error: GL_NO_ERROR
+        fb_width: width
+        fb_height: height
+        fb_rgba: Vec.zeroed_u8(nbytes)
+        viewport: [0, 0, wi, hi]
+        scissor_box: [0, 0, wi, hi]
+        scissor_test: false
+        clear_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        clear_depth: 1.0
+        depth_range: [0.0, 1.0]
+        cull_face: false
+        cull_face_mode: GL_BACK
+        front_face: GL_CCW
+        depth_test: false
+        depth_func: GL_LESS
+        depth_mask: true
+        blend: false
+        blend_src_rgb: GL_ONE
+        blend_dst_rgb: GL_ZERO
+        blend_src_alpha: GL_ONE
+        blend_dst_alpha: GL_ZERO
+        color_mask: [true, true, true, true]
+        dither: true
+        stencil_test: false
+        framebuffer_srgb: false
+        multisample: false
+        pack_alignment: 4
+        pack_row_length: 0
+        pack_skip_rows: 0
+        pack_skip_pixels: 0
+        unpack_alignment: 4
+        unpack_row_length: 0
+        unpack_skip_rows: 0
+        unpack_skip_pixels: 0
+        bound_array_buffer: 0u32
+        bound_uniform_buffer: 0u32
+        bound_ssbo: 0u32
+        ubo_bindings: Map.new()
+        ssbo_bindings: Map.new()
+        active_texture: 0u32
+        bound_textures_2d: [0u32; 32]
+        next_vao_id: 1u32
+        vaos: Map.new()
+        default_vao: GlVao.new()
+        bound_vao: 0u32
+        current_program: 0u32
+        pool: .None
+    })
+}
+
+fn ctx_set_error(mut ctx: GlContext, err: u32) {
+    if ctx.error == GL_NO_ERROR {
+        ctx.error = err
+    }
+}
+
+fn ctx_resize_fb(mut ctx: GlContext, width: u32, height: u32) -> bool {
+    let .Some(nbytes) = fb_byte_len(width, height) else { return false }
+    let old_w = ctx.fb_width.to_i32()
+    let old_h = ctx.fb_height.to_i32()
+    let new_w = width.to_i32()
+    let new_h = height.to_i32()
+    ctx.fb_width = width
+    ctx.fb_height = height
+    ctx.fb_rgba = Vec.zeroed_u8(nbytes)
+    if ctx.viewport[0] == 0 && ctx.viewport[1] == 0 && ctx.viewport[2] == old_w && ctx.viewport[3] == old_h {
+        ctx.viewport = [0, 0, new_w, new_h]
+    }
+    if ctx.scissor_box[0] == 0 && ctx.scissor_box[1] == 0 && ctx.scissor_box[2] == old_w && ctx.scissor_box[3] == old_h {
+        ctx.scissor_box = [0, 0, new_w, new_h]
+    }
+    true
+}
+
+fn close_ctx_pool(mut ctx: GlContext) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if std.mem.replace(mut ctx.pool, .None) is .Some(pool) {
+        opengl_metal.ResourcePool.close(move pool)
+        return true
+    }
+    false
+}
+
+/// Owned runtime container for `opengl32.dll` and WGL (zero TLS/global slots).
+///
+/// Call `OpenGl32State.destroy()` (idempotent) to close every remaining context
+/// `opengl_metal.ResourcePool`, every linked `opengl_metal.Program`, and the
+/// read-only guest static ASCII string page.
+pub struct OpenGl32State {
+    priv destroyed: bool
+    priv default_width: u32
+    priv default_height: u32
+    priv dc_pixel_formats: Map<u64, i32>
+    priv dc_sizes: Map<u64, (u32, u32)>
+    priv hglrc_table: win32_rt_base.HandleTable<u64>
+    contexts: Vec<Option<GlContext>>
+    priv free_ctx_slots: Vec<u64>
+    share_groups: Vec<Option<ShareGroup>>
+    priv free_sg_slots: Vec<u64>
+    priv current_by_tid: Map<u64, CurrentBinding>
+    strings: Option<StringTable>
+}
+
+/// Create a new `OpenGl32State` with default `256x256` shadow framebuffers.
+pub fn OpenGl32State.new() -> OpenGl32State {
+    OpenGl32State.with_framebuffer_size(DEFAULT_FB_WIDTH, DEFAULT_FB_HEIGHT)
+}
+
+/// Create a new `OpenGl32State` whose newly created contexts default to `(width, height)`.
+pub fn OpenGl32State.with_framebuffer_size(width: u32, height: u32) -> OpenGl32State {
+    OpenGl32State {
+        destroyed: false
+        default_width: clamp_surface_dim(width)
+        default_height: clamp_surface_dim(height)
+        dc_pixel_formats: Map.new()
+        dc_sizes: Map.new()
+        hglrc_table: win32_rt_base.HandleTable.new<u64>()
+        contexts: []
+        free_ctx_slots: []
+        share_groups: []
+        free_sg_slots: []
+        current_by_tid: Map.new()
+        strings: .None
+    }
+}
+
+/// Configure the shadow framebuffer dimensions associated with `hdc`.
+/// If a live context is currently bound to `hdc`, resizes it as well.
+pub fn OpenGl32State.set_dc_size(mut st: OpenGl32State, hdc: u64, width: u32, height: u32) -> bool {
+    if st.destroyed || hdc == 0u64 || fb_byte_len(width, height).is_none() {
+        return false
+    }
+    st.dc_sizes.insert(hdc, (width, height))
+    for slot in mut st.contexts {
+        if std.mem.replace(mut slot, .None) is .Some(ctx) {
+            if ctx.hdc == hdc {
+                let _ = ctx_resize_fb(mut ctx, width, height)
+            }
+            slot = .Some(move ctx)
+        }
+    }
+    true
+}
+
+/// Resize the shadow framebuffer owned by live context `hglrc`.
+pub fn OpenGl32State.resize_framebuffer(mut st: OpenGl32State, hglrc: u64, width: u32, height: u32) -> bool {
+    let .Some(idx) = resolve_hglrc_idx(st, hglrc) else { return false }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return false }
+    let ok = ctx_resize_fb(mut ctx, width, height)
+    st.contexts[idx] = .Some(move ctx)
+    ok
+}
+
+/// Return the number of currently live `HGLRC` contexts owned by `st`.
+pub fn OpenGl32State.live_context_count(st: OpenGl32State) -> u64 {
+    st.hglrc_table.handle_count()
+}
+
+/// Return `true` iff `hglrc` is live and has initialized its per-context `ResourcePool`.
+pub fn OpenGl32State.has_context_pool(st: OpenGl32State, hglrc: u64) -> bool {
+    let .Some(idx) = resolve_hglrc_idx(st, hglrc) else { return false }
+    match st.contexts[idx] {
+        .Some(ctx) => ctx.pool.is_some()
+        .None => false
+    }
+}
+
+/// Return `true` iff `hglrc` carries the `'G'` (`0x47 << 56`) tag.
+pub fn is_hglrc_tagged(hglrc: u64) -> bool {
+    (hglrc & HANDLE_TAG_MASK) == HGLRC_HANDLE_TAG
+}
+
+fn decode_hglrc_raw(hglrc: u64) -> Option<u64> {
+    if !is_hglrc_tagged(hglrc) {
+        return .None
+    }
+    let raw = hglrc & HANDLE_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(raw) {
+        return .None
+    }
+    .Some(raw)
+}
+
+fn resolve_hglrc_idx(st: OpenGl32State, hglrc: u64) -> Option<u64> {
+    if st.destroyed {
+        return .None
+    }
+    let raw = decode_hglrc_raw(hglrc)?
+    let .Some(slot_view) = st.hglrc_table.get(raw) else { return .None }
+    let idx: u64 = slot_view.to_owned()
+    if idx >= st.contexts.len() {
+        return .None
+    }
+    .Some(idx)
+}
+
+fn current_ctx_idx_on(st: OpenGl32State, tid: u64) -> Option<u64> {
+    if st.destroyed {
+        return .None
+    }
+    let binding = st.current_by_tid.lookup(tid)?
+    resolve_hglrc_idx(st, binding.hglrc)
+}
+
+fn current_ctx_idx(st: OpenGl32State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    current_ctx_idx_on(st, current_tid())
+}
+
+priv fn is_current_on_other_tid(st: OpenGl32State, hglrc: u64, self_tid: u64) -> bool {
+    let tids = st.current_by_tid.keys_view()
+    for i in 0u64..tids.len() {
+        let tid = tids[i]
+        if tid != self_tid {
+            if st.current_by_tid.lookup(tid) is .Some(b) && b.hglrc == hglrc {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn alloc_share_group(mut st: OpenGl32State) -> u64 {
+    if st.free_sg_slots.try_pop() is .Some(idx) {
+        st.share_groups[idx] = .Some(ShareGroup.new())
+        return idx
+    }
+    let idx = st.share_groups.len()
+    st.share_groups.push(.Some(ShareGroup.new()))
+    idx
+}
+
+priv fn release_share_group(
+    mut st: OpenGl32State,
+    sg_idx: u64,
+) needs { port_metal4.Metal4Ffi } {
+    if sg_idx >= st.share_groups.len() {
+        return
+    }
+    let .Some(sg) = std.mem.replace(mut st.share_groups[sg_idx], .None) else { return }
+    if sg.refcount > 1u64 {
+        sg.refcount -= 1u64
+        st.share_groups[sg_idx] = .Some(move sg)
+        return
+    }
+    close_share_group(mut sg)
+    st.free_sg_slots.push(sg_idx)
+}
+
+priv fn commit_residency_if_available() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if metal_core.device() is .Some(dev) {
+        dev.commit_residency()
+    }
+}
+
+/// Release every remaining context, per-context `ResourcePool`, linked
+/// `opengl_metal.Program`, and the cached guest string page. Idempotent.
+pub fn OpenGl32State.destroy(
+    mut st: OpenGl32State,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+
+    let closed_any_pool = false
+    let old_ctxs = std.mem.replace(mut st.contexts, [])
+    while (try old_ctxs.pop()) is .Ok(opt) {
+        if opt is .Some(ctx) {
+            if close_ctx_pool(mut ctx) {
+                closed_any_pool = true
+            }
+        }
+    }
+    if closed_any_pool {
+        commit_residency_if_available()
+    }
+
+    let old_sgs = std.mem.replace(mut st.share_groups, [])
+    while (try old_sgs.pop()) is .Ok(opt) {
+        if opt is .Some(sg) {
+            close_share_group(mut sg)
+        }
+    }
+
+    if std.mem.replace(mut st.strings, .None) is .Some(tbl) {
+        free_vm_region(tbl.page_va, tbl.page_len)
+    }
+
+    st.hglrc_table = win32_rt_base.HandleTable.new<u64>()
+    let empty_fc: Vec<u64> = []
+    st.free_ctx_slots = move empty_fc
+    let empty_fs: Vec<u64> = []
+    st.free_sg_slots = move empty_fs
+    let empty_cur: Map<u64, CurrentBinding> = Map.new()
+    st.current_by_tid = move empty_cur
+    let empty_pf: Map<u64, i32> = Map.new()
+    st.dc_pixel_formats = move empty_pf
+    let empty_sz: Map<u64, (u32, u32)> = Map.new()
+    st.dc_sizes = move empty_sz
+}
+
+// ---------------------------------------------------------------------------
+// Host helpers for registering pre-translated MSL programs (`Program.link_msl`)
+// ---------------------------------------------------------------------------
+
+priv fn make_msl_compiled_stage(
+    stage: shader_types.ShaderStage,
+    entry: str,
+    msl: str,
+    meta: shader_types.OpenGlStageMetadata,
+    info: shader_types.StageInfo,
+) -> shader_types.CompiledShader {
+    let raw = std.bytes.of_str(msl)
+    let key_hash = shader_types.hash128(raw.view_of())
+    let entry_raw = std.bytes.of_str(entry)
+    let key = shader_types.hash128(entry_raw.view_of())
+    let combined = shader_types.Hash128.from_u64(key_hash.lo ^ key.hi ^ stage.to_raw().to_u64())
+    shader_types.CompiledShader {
+        producer: .Msl
+        native_bindings: .Some(.OpenGl(Box.new(meta.clone())))
+        metallib: raw
+        function_name: entry.clone()
+        stage: stage
+        reflection: shader_types.ShaderReflection {
+            stage: stage
+            function_name: entry.clone()
+            resources: []
+            needs_function_constants: false
+            function_constants: []
+            info: info.clone()
+            json: "{}"
+        }
+        key: shader_types.Hash128 { lo: combined.lo ^ key_hash.hi, hi: key_hash.lo ^ key.lo }
+    }
+}
+
+priv fn install_linked_program(mut prog: GlProgram, move exe: opengl_metal.Program) {
+    let layout = exe.layout()
+    let uniform_values: Map<str, [u32; 16]> = Map.new()
+    let loc_to_name: Map<i32, str> = Map.new()
+    let loc_to_type: Map<i32, shader_types.OpenGlUniformType> = Map.new()
+    for i in 0u64..layout.uniforms.len() {
+        let entry = layout.uniforms[i]
+        let words: [u32; 16] = [0u32; 16]
+        if entry.uniform.ty == .Sampler2D {
+            words[0] = entry.uniform.unit
+        }
+        uniform_values.insert(entry.uniform.name.clone(), words)
+        let loc_i = entry.location.cast_signed()
+        loc_to_name.insert(loc_i, entry.uniform.name.clone())
+        loc_to_type.insert(loc_i, entry.uniform.ty)
+    }
+    prog.executable = .Some(move exe)
+    prog.layout = .Some(move layout)
+    prog.uniform_values = move uniform_values
+    prog.location_to_name = move loc_to_name
+    prog.location_to_type = move loc_to_type
+    prog.linked = true
+    prog.info_log = ""
+}
+
+/// Link pre-translated `shader_types.CompiledShader` stages (`[Vertex, Fragment]`
+/// or `[Compute]`) via `opengl_metal.Program.link_msl` into program object
+/// `prog_id` in the current context's share group.
+pub fn register_msl_stages(
+    mut st: OpenGl32State,
+    prog_id: u32,
+    stages: [shader_types.CompiledShader],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { opengl_metal.OpenGlError } {
+    let .Some(c_idx) = current_ctx_idx(st) else {
+        fail .InvalidInput { message: "register_msl_stages requires a current OpenGL context" }
+    }
+    let sg_idx: u64 = match st.contexts[c_idx] {
+        .Some(ctx) => ctx.share_group_idx
+        .None => fail .InvalidInput { message: "current OpenGL context missing" }
+    }
+    let has_prog = match st.share_groups[sg_idx] {
+        .Some(sg) => sg.programs.contains(prog_id)
+        .None => false
+    }
+    if !has_prog {
+        fail .InvalidInput { message: "unknown OpenGL program id $prog_id" }
+    }
+    let linked = opengl_metal.Program.link_msl(stages)?
+    let .Some(sg) = std.mem.replace(mut st.share_groups[sg_idx], .None) else {
+        opengl_metal.Program.close(move linked)
+        fail .InvalidInput { message: "share group missing" }
+    }
+    match sg.programs.remove(prog_id) {
+        .Some(prog) => {
+            close_program_executable(mut prog)
+            install_linked_program(mut prog, move linked)
+            sg.programs.insert(prog_id, move prog)
+        }
+        .None => {
+            opengl_metal.Program.close(move linked)
+            st.share_groups[sg_idx] = .Some(move sg)
+            fail .InvalidInput { message: "unknown OpenGL program id $prog_id" }
+        }
+    }
+    st.share_groups[sg_idx] = .Some(move sg)
+}
+
+/// Host helper wrapping `opengl_metal.Program.link_msl` for a graphics program
+/// whose vertex and fragment entry points reside in `msl`.
+///
+/// The fragment stage is configured with a single `vec4` color output at
+/// location `0` matching `opengl_metal`'s RGBA8 render-target contract.
+pub fn register_msl_program(
+    mut st: OpenGl32State,
+    prog_id: u32,
+    msl: str,
+    vs_entry: str,
+    fs_entry: str,
+    attributes: [shader_types.OpenGlVariable],
+    varyings: [shader_types.OpenGlVariable],
+    vs_uniforms: [shader_types.OpenGlUniformBinding],
+    fs_uniforms: [shader_types.OpenGlUniformBinding],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { opengl_metal.OpenGlError } {
+    let raw = std.bytes.of_str(msl)
+    let orig_hash = shader_types.hash128(raw.view_of())
+
+    let vs_in: Vec<shader_types.OpenGlVariable> = Vec.with_capacity(attributes.len())
+    for i in 0u64..attributes.len() {
+        vs_in.push(attributes[i].clone())
+    }
+    let vs_out: Vec<shader_types.OpenGlVariable> = Vec.with_capacity(varyings.len())
+    let fs_in: Vec<shader_types.OpenGlVariable> = Vec.with_capacity(varyings.len())
+    for i in 0u64..varyings.len() {
+        vs_out.push(varyings[i].clone())
+        fs_in.push(varyings[i].clone())
+    }
+    let vs_u: Vec<shader_types.OpenGlUniformBinding> = Vec.with_capacity(vs_uniforms.len())
+    for i in 0u64..vs_uniforms.len() {
+        vs_u.push(vs_uniforms[i].clone())
+    }
+    let fs_u: Vec<shader_types.OpenGlUniformBinding> = Vec.with_capacity(fs_uniforms.len())
+    for i in 0u64..fs_uniforms.len() {
+        fs_u.push(fs_uniforms[i].clone())
+    }
+    let fs_out: Vec<shader_types.OpenGlVariable> = [
+        shader_types.OpenGlVariable {
+            name: "rgba"
+            location: 0u32
+            explicit: true
+            lanes: 4u8
+            noperspective: false
+        }
+    ]
+    let vs_meta = shader_types.OpenGlStageMetadata {
+        build: .None
+        original_hash: orig_hash
+        optimize: false
+        inputs: move vs_in
+        outputs: move vs_out
+        uniforms: move vs_u
+        blocks: []
+        sizes_words: 0u32
+        threadgroup: []
+    }
+    let fs_meta = shader_types.OpenGlStageMetadata {
+        build: .None
+        original_hash: orig_hash
+        optimize: false
+        inputs: move fs_in
+        outputs: move fs_out
+        uniforms: move fs_u
+        blocks: []
+        sizes_words: 0u32
+        threadgroup: []
+    }
+    let vs_stage = make_msl_compiled_stage(.Vertex, vs_entry, msl, vs_meta, .None)
+    let fs_stage = make_msl_compiled_stage(.Fragment, fs_entry, msl, fs_meta, .None)
+    register_msl_stages(mut st, prog_id, [vs_stage, fs_stage])?
+}
+
+/// Host helper wrapping `opengl_metal.Program.link_msl` for a compute kernel.
+pub fn register_msl_compute(
+    mut st: OpenGl32State,
+    prog_id: u32,
+    msl: str,
+    entry: str,
+    local_size: [u32; 3],
+    uniforms: [shader_types.OpenGlUniformBinding],
+    blocks: [shader_types.OpenGlBlock],
+    sizes_words: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { opengl_metal.OpenGlError } {
+    let raw = std.bytes.of_str(msl)
+    let orig_hash = shader_types.hash128(raw.view_of())
+    let cs_u: Vec<shader_types.OpenGlUniformBinding> = Vec.with_capacity(uniforms.len())
+    for i in 0u64..uniforms.len() {
+        cs_u.push(uniforms[i].clone())
+    }
+    let cs_b: Vec<shader_types.OpenGlBlock> = Vec.with_capacity(blocks.len())
+    for i in 0u64..blocks.len() {
+        cs_b.push(blocks[i].clone())
+    }
+    let meta = shader_types.OpenGlStageMetadata {
+        build: .None
+        original_hash: orig_hash
+        optimize: false
+        inputs: []
+        outputs: []
+        uniforms: move cs_u
+        blocks: move cs_b
+        sizes_words: sizes_words
+        threadgroup: []
+    }
+    let cs_stage = make_msl_compiled_stage(
+        .Compute,
+        entry,
+        msl,
+        meta,
+        .Compute { threadgroup_size: local_size },
+    )
+    register_msl_stages(mut st, prog_id, [cs_stage])?
+}
+
+// ---------------------------------------------------------------------------
+// WGL entry points (18 functions)
+// ---------------------------------------------------------------------------
+
+priv fn create_context_internal(
+    mut st: OpenGl32State,
+    hdc: u64,
+    major: u32,
+    minor: u32,
+    flags: u32,
+    profile_mask: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let (w, h) = st.dc_sizes.lookup(hdc) ?? (st.default_width, st.default_height)
+    let sg_idx = alloc_share_group(mut st)
+    let .Some(ctx) = GlContext.new(hdc, sg_idx, w, h, major, minor, flags, profile_mask) else {
+        st.share_groups[sg_idx] = .None
+        st.free_sg_slots.push(sg_idx)
+        set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let (ctx_idx, was_reused): (u64, bool) = match st.free_ctx_slots.try_pop() {
+        .Some(i) => (i, true)
+        .None => (st.contexts.len(), false)
+    }
+    let raw_handle = match (try st.hglrc_table.insert(.Other, ctx_idx)) {
+        .Ok(h) => h
+        .Err(e) => {
+            if was_reused {
+                st.free_ctx_slots.push(ctx_idx)
+            }
+            st.share_groups[sg_idx] = .None
+            st.free_sg_slots.push(sg_idx)
+            set_last_error(e.win32_code())
+            return 0u64
+        }
+    }
+    let tagged = HGLRC_HANDLE_TAG | raw_handle
+    ctx.hglrc = tagged
+    if was_reused {
+        st.contexts[ctx_idx] = .Some(move ctx)
+    } else {
+        st.contexts.push(.Some(move ctx))
+    }
+    tagged
+}
+
+/// `wglCreateContext(hdc)` — create a new rendering context (default 4.1 Core).
+pub fn wgl_create_context(
+    mut st: OpenGl32State,
+    hdc: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_context_internal(mut st, hdc, 4u32, 1u32, 0u32, GL_CONTEXT_CORE_PROFILE_BIT)
+}
+
+/// `wglCreateContextAttribsARB(hdc, hShareContext, attribList)`.
+pub fn wgl_create_context_attribs_arb(
+    mut st: OpenGl32State,
+    hdc: u64,
+    share_hglrc: u64,
+    attrib_list_va: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.destroyed || hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let major: u32 = 4u32
+    let minor: u32 = 1u32
+    let flags: u32 = 0u32
+    let profile: u32 = WGL_CONTEXT_CORE_PROFILE_BIT_ARB
+    if attrib_list_va != 0u64 {
+        let terminated = for i in 0u64..MAX_WGL_ATTRIB_PAIRS {
+            let .Some(k_off) = checked_offset(attrib_list_va, i * 2u64, 4u64) else {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            let .Some(k_raw) = guest_rd_i32(k_off) else {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            if k_raw == 0 {
+                break true
+            }
+            let .Some(v_off) = checked_offset(attrib_list_va, i * 2u64 + 1u64, 4u64) else {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            let .Some(v_raw) = guest_rd_i32(v_off) else {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            let key = k_raw.cast_unsigned()
+            match key {
+                WGL_CONTEXT_MAJOR_VERSION_ARB => {
+                    if v_raw < 1 {
+                        set_last_error(ERROR_INVALID_VERSION_ARB)
+                        return 0u64
+                    }
+                    major = v_raw.cast_unsigned()
+                }
+                WGL_CONTEXT_MINOR_VERSION_ARB => {
+                    if v_raw < 0 {
+                        set_last_error(ERROR_INVALID_VERSION_ARB)
+                        return 0u64
+                    }
+                    minor = v_raw.cast_unsigned()
+                }
+                WGL_CONTEXT_LAYER_PLANE_ARB => {
+                    if v_raw != 0 {
+                        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                        return 0u64
+                    }
+                }
+                WGL_CONTEXT_FLAGS_ARB => {
+                    let f = v_raw.cast_unsigned()
+                    let allowed = WGL_CONTEXT_DEBUG_BIT_ARB | WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB
+                    if (f & (std.u32.MAX ^ allowed)) != 0u32 {
+                        set_last_error(win32_abi_core.ERROR_INVALID_FLAGS)
+                        return 0u64
+                    }
+                    flags = f
+                }
+                WGL_CONTEXT_PROFILE_MASK_ARB => {
+                    let p = v_raw.cast_unsigned()
+                    let valid = p == WGL_CONTEXT_CORE_PROFILE_BIT_ARB
+                        || p == WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB
+                    if !valid {
+                        set_last_error(ERROR_INVALID_PROFILE_ARB)
+                        return 0u64
+                    }
+                    profile = p
+                }
+                _ => {
+                    set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                    return 0u64
+                }
+            }
+        } else {
+            false
+        }
+        if !terminated {
+            set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    // Reject unsupported GL versions (> 4.1) and forward-compatible < 3.0.
+    let bad_ver = major > 4u32
+        || (major == 4u32 && minor > 1u32)
+        || (major == 3u32 && minor > 3u32)
+        || (major == 2u32 && minor > 1u32)
+        || (major == 1u32 && minor > 5u32)
+        || (major < 3u32 && (flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB) != 0u32)
+    if bad_ver {
+        set_last_error(ERROR_INVALID_VERSION_ARB)
+        return 0u64
+    }
+    if share_hglrc != 0u64 && resolve_hglrc_idx(st, share_hglrc).is_none() {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let hglrc = create_context_internal(mut st, hdc, major, minor, flags, profile)
+    if hglrc == 0u64 {
+        return 0u64
+    }
+    if share_hglrc != 0u64 && wgl_share_lists(mut st, share_hglrc, hglrc) == win32_abi_core.FALSE {
+        let _ = wgl_delete_context(mut st, hglrc)
+        return 0u64
+    }
+    hglrc
+}
+
+/// `wglDeleteContext(hglrc)` — release `hglrc` if current on the calling thread,
+/// close its `opengl_metal.ResourcePool`, and bump its generational handle slot.
+pub fn wgl_delete_context(
+    mut st: OpenGl32State,
+    hglrc: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    wgl_delete_context_on_tid(mut st, current_tid(), hglrc)
+}
+
+/// Internal/test variant of `wgl_delete_context` accepting an explicit thread ID.
+pub fn wgl_delete_context_on_tid(
+    mut st: OpenGl32State,
+    tid: u64,
+    hglrc: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    let .Some(raw) = decode_hglrc_raw(hglrc) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if !st.hglrc_table.is_live(raw) {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if is_current_on_other_tid(st, hglrc, tid) {
+        set_last_error(ERROR_BUSY)
+        return win32_abi_core.FALSE
+    }
+    if st.current_by_tid.lookup(tid) is .Some(b) && b.hglrc == hglrc {
+        let _ = st.current_by_tid.remove(tid)
+    }
+    let ctx_idx: u64 = match (try st.hglrc_table.close(raw)) {
+        .Ok(.Destroyed { value, .. }) => value
+        .Ok(.Released { .. }) => return win32_abi_core.TRUE
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return win32_abi_core.FALSE
+        }
+    }
+    if ctx_idx < st.contexts.len() {
+        if std.mem.replace(mut st.contexts[ctx_idx], .None) is .Some(ctx) {
+            let sg_idx = ctx.share_group_idx
+            let closed_pool = close_ctx_pool(mut ctx)
+            st.free_ctx_slots.push(ctx_idx)
+            release_share_group(mut st, sg_idx)
+            if closed_pool {
+                commit_residency_if_available()
+            }
+        }
+    }
+    win32_abi_core.TRUE
+}
+
+/// `wglMakeCurrent(hdc, hglrc)` for the calling OS thread.
+pub fn wgl_make_current(
+    mut st: OpenGl32State,
+    hdc: u64,
+    hglrc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wgl_make_current_on_tid(mut st, current_tid(), hdc, hglrc)
+}
+
+/// Explicit-TID variant of `wglMakeCurrent` for deterministic multi-thread tests.
+pub fn wgl_make_current_on_tid(
+    mut st: OpenGl32State,
+    tid: u64,
+    hdc: u64,
+    hglrc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if hglrc == 0u64 {
+        let _ = st.current_by_tid.remove(tid)
+        return win32_abi_core.TRUE
+    }
+    if hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    let .Some(idx) = resolve_hglrc_idx(st, hglrc) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if is_current_on_other_tid(st, hglrc, tid) {
+        set_last_error(ERROR_BUSY)
+        return win32_abi_core.FALSE
+    }
+    if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+        ctx.hdc = hdc
+        if st.dc_sizes.lookup(hdc) is .Some((w, h)) {
+            if w != ctx.fb_width || h != ctx.fb_height {
+                let _ = ctx_resize_fb(mut ctx, w, h)
+            }
+        }
+        st.contexts[idx] = .Some(move ctx)
+    } else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    st.current_by_tid.insert(tid, CurrentBinding { hdc: hdc, hglrc: hglrc })
+    win32_abi_core.TRUE
+}
+
+/// `wglGetCurrentContext()` for the calling OS thread.
+pub fn wgl_get_current_context(st: OpenGl32State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wgl_get_current_context_on_tid(st, current_tid())
+}
+
+/// Explicit-TID variant of `wglGetCurrentContext`.
+pub fn wgl_get_current_context_on_tid(st: OpenGl32State, tid: u64) -> u64 {
+    if st.destroyed {
+        return 0u64
+    }
+    match st.current_by_tid.lookup(tid) {
+        .Some(b) => b.hglrc
+        .None => 0u64
+    }
+}
+
+/// `wglGetCurrentDC()` for the calling OS thread.
+pub fn wgl_get_current_dc(st: OpenGl32State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wgl_get_current_dc_on_tid(st, current_tid())
+}
+
+/// Explicit-TID variant of `wglGetCurrentDC`.
+pub fn wgl_get_current_dc_on_tid(st: OpenGl32State, tid: u64) -> u64 {
+    if st.destroyed {
+        return 0u64
+    }
+    match st.current_by_tid.lookup(tid) {
+        .Some(b) => b.hdc
+        .None => 0u64
+    }
+}
+
+/// `wglGetProcAddress(lpszProc)` — returns the deterministic thunk VA for every
+/// supported `gl*`/`wgl*` export/extension when a context is current, or `0`
+/// for unknown names, null pointers, or when no context is current.
+pub fn wgl_get_proc_address(
+    st: OpenGl32State,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || wgl_get_current_context(st) == 0u64 {
+        set_last_error(win32_abi_core.ERROR_PROC_NOT_FOUND)
+        return 0u64
+    }
+    if name_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let name = match (try win32_rt_base.read_cstr_u8(name_va, MAX_SYMBOL_BYTES)) {
+        .Ok(s) => s
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return 0u64
+        }
+    }
+    let va = proc_va(name)
+    if va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_PROC_NOT_FOUND)
+    }
+    va
+}
+
+/// `wglShareLists(hglrc1, hglrc2)` — share `hglrc1`'s object namespace with `hglrc2`.
+/// Per Microsoft Learn WGL spec, `hglrc2` must not yet contain shared objects.
+pub fn wgl_share_lists(
+    mut st: OpenGl32State,
+    hglrc1: u64,
+    hglrc2: u64,
+) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(i1) = resolve_hglrc_idx(st, hglrc1) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    let .Some(i2) = resolve_hglrc_idx(st, hglrc2) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if i1 == i2 {
+        return win32_abi_core.TRUE
+    }
+    let sg1: u64 = match st.contexts[i1] {
+        .Some(c) => c.share_group_idx
+        .None => return win32_abi_core.FALSE
+    }
+    let sg2: u64 = match st.contexts[i2] {
+        .Some(c) => c.share_group_idx
+        .None => return win32_abi_core.FALSE
+    }
+    if sg1 == sg2 {
+        return win32_abi_core.TRUE
+    }
+    let empty2 = match st.share_groups[sg2] {
+        .Some(sg) => sg.is_empty_objects()
+        .None => false
+    }
+    if !empty2 {
+        set_last_error(ERROR_BUSY)
+        return win32_abi_core.FALSE
+    }
+    if std.mem.replace(mut st.share_groups[sg1], .None) is .Some(g1) {
+        g1.refcount += 1u64
+        st.share_groups[sg1] = .Some(move g1)
+    } else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if std.mem.replace(mut st.contexts[i2], .None) is .Some(c2) {
+        c2.share_group_idx = sg1
+        st.contexts[i2] = .Some(move c2)
+    }
+    release_share_group(mut st, sg2)
+    win32_abi_core.TRUE
+}
+
+/// `wglSwapBuffers(hdc)` — invoke `WglPresentHook.present` with the active
+/// shadow framebuffer bound to `hdc`.
+pub fn wgl_swap_buffers(
+    st: OpenGl32State,
+    hdc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WglPresentHook } {
+    if st.destroyed || hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if current_ctx_idx(st) is .Some(idx) {
+        if st.contexts[idx] is .Some(ctx) && ctx.hdc == hdc {
+            let ok = WglPresentHook.present(hdc, ctx.fb_rgba.view_of(), ctx.fb_width, ctx.fb_height)
+            if !ok {
+                set_last_error(win32_abi_core.ERROR_GEN_FAILURE)
+                return win32_abi_core.FALSE
+            }
+            return win32_abi_core.TRUE
+        }
+    }
+    for i in 0u64..st.contexts.len() {
+        if st.contexts[i] is .Some(ctx) && ctx.hdc == hdc {
+            let ok = WglPresentHook.present(hdc, ctx.fb_rgba.view_of(), ctx.fb_width, ctx.fb_height)
+            if !ok {
+                set_last_error(win32_abi_core.ERROR_GEN_FAILURE)
+                return win32_abi_core.FALSE
+            }
+            return win32_abi_core.TRUE
+        }
+    }
+    if st.dc_pixel_formats.contains(hdc) {
+        let ok = WglPresentHook.present(hdc, [], 0u32, 0u32)
+        if !ok {
+            set_last_error(win32_abi_core.ERROR_GEN_FAILURE)
+            return win32_abi_core.FALSE
+        }
+        return win32_abi_core.TRUE
+    }
+    set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+    win32_abi_core.FALSE
+}
+
+/// `wglSwapIntervalEXT(interval)`.
+pub fn wgl_swap_interval_ext(
+    mut st: OpenGl32State,
+    interval: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if interval < 0 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let .Some(idx) = current_ctx_idx(st) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+        ctx.swap_interval = interval
+        st.contexts[idx] = .Some(move ctx)
+        return win32_abi_core.TRUE
+    }
+    set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+    win32_abi_core.FALSE
+}
+
+/// `wglGetSwapIntervalEXT()`.
+pub fn wgl_get_swap_interval_ext(st: OpenGl32State) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return 0 }
+    match st.contexts[idx] {
+        .Some(ctx) => ctx.swap_interval
+        .None => 0
+    }
+}
+
+priv fn score_pixel_format(want: PixelFormatDescriptor, cand: PixelFormatDescriptor) -> i32 {
+    let score: i32 = 100
+    let want_dbl = (want.dw_flags & PFD_DOUBLEBUFFER) != 0u32
+    let cand_dbl = (cand.dw_flags & PFD_DOUBLEBUFFER) != 0u32
+    let dbl_dc = (want.dw_flags & PFD_DOUBLEBUFFER_DONTCARE) != 0u32
+    if !dbl_dc && want_dbl != cand_dbl {
+        score -= 50
+    }
+    let depth_dc = (want.dw_flags & PFD_DEPTH_DONTCARE) != 0u32
+    if !depth_dc {
+        if cand.c_depth_bits >= want.c_depth_bits {
+            score -= (cand.c_depth_bits - want.c_depth_bits).to_i32()
+        } else {
+            score -= 30 + (want.c_depth_bits - cand.c_depth_bits).to_i32()
+        }
+    }
+    if cand.c_stencil_bits >= want.c_stencil_bits {
+        score -= (cand.c_stencil_bits - want.c_stencil_bits).to_i32()
+    } else {
+        score -= 20 + (want.c_stencil_bits - cand.c_stencil_bits).to_i32()
+    }
+    score
+}
+
+/// `wglChoosePixelFormat(hdc, ppfd)` — returns best 1-based format index, or `0`.
+pub fn wgl_choose_pixel_format(
+    hdc: u64,
+    ppfd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Some(want) = PixelFormatDescriptor.read_guest(ppfd_va) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let best_idx: i32 = 1
+    let best_score: i32 = std.i32.MIN
+    for i in 1..=PIXEL_FORMAT_COUNT {
+        if standard_pixel_format(i) is .Some(cand) {
+            let s = score_pixel_format(want, cand)
+            if s > best_score {
+                best_score = s
+                best_idx = i
+            }
+        }
+    }
+    best_idx
+}
+
+/// `wglDescribePixelFormat(hdc, iPixelFormat, nBytes, ppfd)`.
+pub fn wgl_describe_pixel_format(
+    hdc: u64,
+    format: i32,
+    n_bytes: u32,
+    ppfd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if ppfd_va == 0u64 {
+        return PIXEL_FORMAT_COUNT
+    }
+    if n_bytes.to_u64() < PFD_SIZE {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(pfd) = standard_pixel_format(format) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if !pfd.write_guest(ppfd_va) {
+        set_last_error(win32_abi_core.ERROR_NOACCESS)
+        return 0
+    }
+    PIXEL_FORMAT_COUNT
+}
+
+/// `wglSetPixelFormat(hdc, format, ppfd)`.
+pub fn wgl_set_pixel_format(
+    mut st: OpenGl32State,
+    hdc: u64,
+    format: i32,
+    _ppfd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if format < 1 || format > PIXEL_FORMAT_COUNT {
+        set_last_error(ERROR_INVALID_PIXEL_FORMAT)
+        return win32_abi_core.FALSE
+    }
+    if st.dc_pixel_formats.lookup(hdc) is .Some(existing) && existing != format {
+        set_last_error(ERROR_INVALID_PIXEL_FORMAT)
+        return win32_abi_core.FALSE
+    }
+    st.dc_pixel_formats.insert(hdc, format)
+    win32_abi_core.TRUE
+}
+
+/// `wglGetPixelFormat(hdc)`.
+pub fn wgl_get_pixel_format(
+    st: OpenGl32State,
+    hdc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0
+    }
+    st.dc_pixel_formats.lookup(hdc) ?? 0
+}
+
+priv fn query_pfd_attrib(format: i32, attrib: u32) -> Option<i32> {
+    if attrib == WGL_NUMBER_PIXEL_FORMATS_ARB {
+        return .Some(PIXEL_FORMAT_COUNT)
+    }
+    let pfd = standard_pixel_format(format)?
+    let dbl = if (pfd.dw_flags & PFD_DOUBLEBUFFER) != 0u32 { 1 } else { 0 }
+    match attrib {
+        WGL_DRAW_TO_WINDOW_ARB => .Some(1)
+        WGL_DRAW_TO_BITMAP_ARB => .Some(0)
+        WGL_ACCELERATION_ARB => .Some(WGL_FULL_ACCELERATION_ARB.cast_signed())
+        WGL_SWAP_METHOD_ARB => .Some(WGL_SWAP_EXCHANGE_ARB.cast_signed())
+        WGL_SUPPORT_GDI_ARB => .Some(0)
+        WGL_SUPPORT_OPENGL_ARB => .Some(1)
+        WGL_DOUBLE_BUFFER_ARB => .Some(dbl)
+        WGL_STEREO_ARB => .Some(0)
+        WGL_PIXEL_TYPE_ARB => .Some(WGL_TYPE_RGBA_ARB.cast_signed())
+        WGL_COLOR_BITS_ARB => .Some(pfd.c_color_bits.to_i32())
+        WGL_RED_BITS_ARB => .Some(pfd.c_red_bits.to_i32())
+        WGL_RED_SHIFT_ARB => .Some(pfd.c_red_shift.to_i32())
+        WGL_GREEN_BITS_ARB => .Some(pfd.c_green_bits.to_i32())
+        WGL_GREEN_SHIFT_ARB => .Some(pfd.c_green_shift.to_i32())
+        WGL_BLUE_BITS_ARB => .Some(pfd.c_blue_bits.to_i32())
+        WGL_BLUE_SHIFT_ARB => .Some(pfd.c_blue_shift.to_i32())
+        WGL_ALPHA_BITS_ARB => .Some(pfd.c_alpha_bits.to_i32())
+        WGL_ALPHA_SHIFT_ARB => .Some(pfd.c_alpha_shift.to_i32())
+        WGL_ACCUM_BITS_ARB => .Some(0)
+        WGL_DEPTH_BITS_ARB => .Some(pfd.c_depth_bits.to_i32())
+        WGL_STENCIL_BITS_ARB => .Some(pfd.c_stencil_bits.to_i32())
+        WGL_AUX_BUFFERS_ARB => .Some(0)
+        WGL_SAMPLE_BUFFERS_ARB => .Some(0)
+        WGL_SAMPLES_ARB => .Some(0)
+        WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB => .Some(0)
+        _ => .None
+    }
+}
+
+/// `wglGetPixelFormatAttribivARB(hdc, iPixelFormat, iLayerPlane, nAttributes, piAttributes, piValues)`.
+pub fn wgl_get_pixel_format_attribiv_arb(
+    hdc: u64,
+    format: i32,
+    layer_plane: i32,
+    n_attributes: u32,
+    attribs_va: u64,
+    values_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if layer_plane != 0 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    if n_attributes == 0u32 {
+        return win32_abi_core.TRUE
+    }
+    if attribs_va == 0u64 || values_va == 0u64 || n_attributes.to_u64() > MAX_WGL_ATTRIB_PAIRS {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let out: Vec<i32> = Vec.with_capacity(n_attributes.to_u64())
+    for i in 0u64..n_attributes.to_u64() {
+        let .Some(a_va) = checked_offset(attribs_va, i, 4u64) else {
+            set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return win32_abi_core.FALSE
+        }
+        let .Some(attr) = guest_rd_u32(a_va) else {
+            set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return win32_abi_core.FALSE
+        }
+        let .Some(val) = query_pfd_attrib(format, attr) else {
+            set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return win32_abi_core.FALSE
+        }
+        out.push(val)
+    }
+    for i in 0u64..out.len() {
+        let .Some(v_va) = checked_offset(values_va, i, 4u64) else {
+            set_last_error(win32_abi_core.ERROR_NOACCESS)
+            return win32_abi_core.FALSE
+        }
+        if !guest_wr_i32(v_va, out[i]) {
+            set_last_error(win32_abi_core.ERROR_NOACCESS)
+            return win32_abi_core.FALSE
+        }
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn attrib_matches_format(format: i32, key: u32, want: i32) -> bool {
+    let .Some(actual) = query_pfd_attrib(format, key) else { return false }
+    match key {
+        WGL_COLOR_BITS_ARB
+        | WGL_RED_BITS_ARB
+        | WGL_GREEN_BITS_ARB
+        | WGL_BLUE_BITS_ARB
+        | WGL_ALPHA_BITS_ARB
+        | WGL_ACCUM_BITS_ARB
+        | WGL_DEPTH_BITS_ARB
+        | WGL_STENCIL_BITS_ARB
+        | WGL_AUX_BUFFERS_ARB
+        | WGL_SAMPLE_BUFFERS_ARB
+        | WGL_SAMPLES_ARB => actual >= want
+        _ => actual == want
+    }
+}
+
+/// `wglChoosePixelFormatARB(hdc, piAttribIList, pfAttribFList, nMaxFormats, piFormats, nNumFormats)`.
+pub fn wgl_choose_pixel_format_arb(
+    hdc: u64,
+    attrib_i_va: u64,
+    _attrib_f_va: u64,
+    max_formats: u32,
+    formats_va: u64,
+    num_formats_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if num_formats_va == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let pairs: Vec<(u32, i32)> = []
+    if attrib_i_va != 0u64 {
+        let terminated = for i in 0u64..MAX_WGL_ATTRIB_PAIRS {
+            let .Some(k_va) = checked_offset(attrib_i_va, i * 2u64, 4u64) else {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return win32_abi_core.FALSE
+            }
+            let .Some(k_raw) = guest_rd_i32(k_va) else {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return win32_abi_core.FALSE
+            }
+            if k_raw == 0 {
+                break true
+            }
+            let .Some(v_va) = checked_offset(attrib_i_va, i * 2u64 + 1u64, 4u64) else {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return win32_abi_core.FALSE
+            }
+            let .Some(v_raw) = guest_rd_i32(v_va) else {
+                set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return win32_abi_core.FALSE
+            }
+            pairs.push((k_raw.cast_unsigned(), v_raw))
+        } else {
+            false
+        }
+        if !terminated {
+            set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return win32_abi_core.FALSE
+        }
+    }
+    let matches: Vec<i32> = []
+    for fmt in 1..=PIXEL_FORMAT_COUNT {
+        let ok = for pi in 0u64..pairs.len() {
+            let (k, v) = pairs[pi]
+            if !attrib_matches_format(fmt, k, v) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            matches.push(fmt)
+        }
+    }
+    let total = matches.len().to_u32()
+    if formats_va == 0u64 || max_formats == 0u32 {
+        if !guest_wr_u32(num_formats_va, total) {
+            set_last_error(win32_abi_core.ERROR_NOACCESS)
+            return win32_abi_core.FALSE
+        }
+        return win32_abi_core.TRUE
+    }
+    let to_write = std.num.min(total, max_formats)
+    for i in 0u64..to_write.to_u64() {
+        let .Some(dst) = checked_offset(formats_va, i, 4u64) else {
+            set_last_error(win32_abi_core.ERROR_NOACCESS)
+            return win32_abi_core.FALSE
+        }
+        if !guest_wr_i32(dst, matches[i]) {
+            set_last_error(win32_abi_core.ERROR_NOACCESS)
+            return win32_abi_core.FALSE
+        }
+    }
+    if !guest_wr_u32(num_formats_va, to_write) {
+        set_last_error(win32_abi_core.ERROR_NOACCESS)
+        return win32_abi_core.FALSE
+    }
+    win32_abi_core.TRUE
+}
+
+/// `wglGetExtensionsStringARB(hdc)` — returns guest VA of NUL-terminated ASCII string.
+pub fn wgl_get_extensions_string_arb(
+    mut st: OpenGl32State,
+    hdc: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || hdc == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    match ensure_string_table(mut st) {
+        .Some(tbl) => tbl.wgl_extensions_va
+        .None => {
+            set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+            0u64
+        }
+    }
+}
