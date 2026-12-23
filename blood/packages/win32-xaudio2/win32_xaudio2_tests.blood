@@ -1,0 +1,1138 @@
+/// Unit and integration tests for `win32_xaudio2`.
+///
+/// Exercises packed Win64 struct offsets and unaligned `+1` guest accesses,
+/// COM vtable slot counts and `PROT_RW` allocation, `IUnknown` / `IXAudio2`
+/// lifecycle, `DllRegistry` export registration and Win64 `dispatch_va`
+/// (`[rsp + 0x20 + k * 8]` stack args and `xmm1` float args), PCM decoding
+/// (`U8`/`I16`/`I24`/`I32`/`F32` + NaN/Inf sanitization), linear resampling,
+/// `WAVEFORMATEXTENSIBLE`, `GetState`, callbacks, looping + `ExitLoop`,
+/// `FlushSourceBuffers`, 65th-buffer rejection, `SubmixVoice` stage-cycle
+/// rejection and 2-stage mixing, SVF/1-pole filtering, `CommitChanges`,
+/// stale-handle rejection after `DestroyVoice`, multi-engine advancement,
+/// planar output, and idempotent `XAudio2State.destroy()`.
+namespace win32_xaudio2
+
+priv const CB_PASS_START: u64 = 1
+priv const CB_BUFFER_START: u64 = 2
+priv const CB_BUFFER_END: u64 = 3
+priv const CB_LOOP_END: u64 = 4
+priv const CB_STREAM_END: u64 = 5
+
+priv const TEST_PAGE_LEN: u64 = 65_536
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let diff = a - b
+    let ad = if diff < 0.0f32 { -diff } else { diff }
+    ad <= eps
+}
+
+priv fn alloc_test_arena() -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.vm_alloc(0u64, TEST_PAGE_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+}
+
+priv fn free_test_arena(base: u64) needs { port_guest_mem.GuestMemSys } {
+    if base != 0u64 {
+        let _ = try port_guest_mem.vm_free(base, TEST_PAGE_LEN)
+    }
+}
+
+priv fn write_stack_arg(rsp: u64, k: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    let ok = guest_write_u64(rsp + WIN64_STACK_ARG_OFFSET + (k * 8u64), val)
+    assert ok
+}
+
+priv fn read_vtable_slot(obj_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = guest_read_u64(obj_va) ?? 0u64
+    assert vtbl != 0u64
+    guest_read_u64(vtbl + (slot * 8u64)) ?? 0u64
+}
+
+priv fn log_cb_event(log_va: u64, kind: u64, payload: u64) needs { port_guest_mem.GuestMemSys } {
+    let count = guest_read_u64(log_va) ?? 0u64
+    if count >= 256u64 {
+        return
+    }
+    let entry_va = log_va + 8u64 + (count * 16u64)
+    let _ = guest_write_u64(entry_va, kind)
+    let _ = guest_write_u64(entry_va + 8u64, payload)
+    let _ = guest_write_u64(log_va, count + 1u64)
+}
+
+priv fn cb_log_count(log_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_read_u64(log_va) ?? 0u64
+}
+
+priv fn cb_log_kind(log_va: u64, i: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_read_u64(log_va + 8u64 + (i * 16u64)) ?? 0u64
+}
+
+priv fn cb_log_payload(log_va: u64, i: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_read_u64(log_va + 8u64 + (i * 16u64) + 8u64) ?? 0u64
+}
+
+priv fn cb_log_reset(log_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u64(log_va, 0u64)
+}
+
+/// Recording callback layer backed by an unaligned-safe test `PROT_RW` page.
+priv layer RecordingCallbacks(log_va: u64, expect_cb_va: u64): XAudio2VoiceCallback needs { port_guest_mem.GuestMemSys } {
+    fn on_voice_processing_pass_start(callback_va: u64, bytes_required: u32) {
+        if expect_cb_va == 0u64 || callback_va == expect_cb_va {
+            log_cb_event(log_va, CB_PASS_START, bytes_required.to_u64())
+        }
+    }
+    fn on_buffer_start(callback_va: u64, buffer_context: u64) {
+        if expect_cb_va == 0u64 || callback_va == expect_cb_va {
+            log_cb_event(log_va, CB_BUFFER_START, buffer_context)
+        }
+    }
+    fn on_buffer_end(callback_va: u64, buffer_context: u64) {
+        if expect_cb_va == 0u64 || callback_va == expect_cb_va {
+            log_cb_event(log_va, CB_BUFFER_END, buffer_context)
+        }
+    }
+    fn on_loop_end(callback_va: u64, buffer_context: u64) {
+        if expect_cb_va == 0u64 || callback_va == expect_cb_va {
+            log_cb_event(log_va, CB_LOOP_END, buffer_context)
+        }
+    }
+    fn on_stream_end(callback_va: u64) {
+        if expect_cb_va == 0u64 || callback_va == expect_cb_va {
+            log_cb_event(log_va, CB_STREAM_END, callback_va)
+        }
+    }
+}
+
+priv fn write_i16_samples(va: u64, samples: [i16]) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.Bytes.with_capacity(samples.len() * 2u64)
+    for i in 0u64..samples.len() {
+        raw.push_u16_le(samples[i].to_u16())
+    }
+    assert guest_write_exact(va, raw.view_of())
+}
+
+priv fn write_f32_samples(va: u64, samples: [f32]) needs { port_guest_mem.GuestMemSys } {
+    assert guest_write_f32_slice(va, samples)
+}
+
+priv fn create_engine_and_master(
+    mut st: XAudio2State,
+    arena: u64,
+    channels: u32,
+    rate: u32,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let out_eng = arena + 0x100u64
+    let out_mst = arena + 0x108u64
+    assert xaudio2_create(mut st, out_eng, 0u32, 0u32) == S_OK
+    let eng = guest_read_u64(out_eng) ?? 0u64
+    assert eng != 0u64
+    assert xa2_create_mastering_voice(mut st, eng, out_mst, channels, rate, 0u32, 0u64, 0u64, 0u32) == S_OK
+    let mst = guest_read_u64(out_mst) ?? 0u64
+    assert mst != 0u64
+    (eng, mst)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Packed struct offsets, unaligned +1 access, constants, Copy size guard
+// ---------------------------------------------------------------------------
+
+test "constants and hresult encodings match xaudio2 2.9 spec" {
+    assert ABI_VERSION == 1u32
+    assert XAUDIO2_MAX_QUEUED_BUFFERS == 64u32
+    assert XAUDIO2_MAX_AUDIO_CHANNELS == 64u32
+    assert XAUDIO2_MIN_SAMPLE_RATE == 1000u32
+    assert XAUDIO2_MAX_SAMPLE_RATE == 200_000u32
+    assert XAUDIO2_MAX_FILTER_FREQUENCY == 1.0f32
+    assert XAUDIO2_MAX_FILTER_ONEOVERQ == 1.5f32
+    assert XAUDIO2_END_OF_STREAM == 0x0040u32
+    assert XAUDIO2_LOOP_INFINITE == 255u32
+    assert XAUDIO2_DEFAULT_FREQ_RATIO == 2.0f32
+    assert XAUDIO2_COMMIT_NOW == 0u32
+    assert XAUDIO2_PLAY_TAILS == 0x0020u32
+    assert XAUDIO2_VOICE_NOPITCH == 0x0002u32
+    assert XAUDIO2_VOICE_NOSRC == 0x0004u32
+    assert XAUDIO2_VOICE_USEFILTER == 0x0008u32
+    assert XAUDIO2_E_INVALID_CALL.cast_unsigned() == 0x8896_0001u32
+    assert XAUDIO2_E_XMA_DECODER_ERROR.cast_unsigned() == 0x8896_0002u32
+    assert XAUDIO2_E_XAPO_CREATION_FAILED.cast_unsigned() == 0x8896_0003u32
+    assert XAUDIO2_E_DEVICE_INVALIDATED.cast_unsigned() == 0x8896_0004u32
+    assert win32_abi_core.hresult_facility(XAUDIO2_E_INVALID_CALL) == FACILITY_XAUDIO2
+    assert win32_abi_core.failed(XAUDIO2_E_INVALID_CALL)
+    assert std.mem.size_of<Win64Args>() <= 64u64
+    assert std.mem.size_of<XAudio2Buffer>() <= 64u64
+    assert std.mem.size_of<XAudio2VoiceState>() <= 64u64
+    assert std.mem.size_of<WaveFormatEx>() <= 64u64
+    assert std.mem.size_of<XAudio2PerformanceData>() == 64u64
+}
+
+test "packed win64 struct offsets and unaligned plus-one guest roundtrip" {
+    assert WAVEFORMATEX_SIZE == 18u64
+    assert WAVEFORMATEXTENSIBLE_SIZE == 40u64
+    assert XAUDIO2_BUFFER_SIZE == 44u64
+    assert XBUF_OFF_CONTEXT == 36u64
+    assert XAUDIO2_VOICE_STATE_SIZE == 20u64
+    assert XVSTATE_OFF_SAMPLES_PLAYED == 12u64
+    assert XAUDIO2_VOICE_DETAILS_SIZE == 16u64
+    assert XAUDIO2_FILTER_PARAMETERS_SIZE == 12u64
+    assert XAUDIO2_SEND_DESCRIPTOR_SIZE == 12u64
+    assert XSEND_OFF_OUTPUT_VOICE == 4u64
+    assert XAUDIO2_VOICE_SENDS_SIZE == 12u64
+    assert XSENDS_OFF_SENDS == 4u64
+    assert XAUDIO2_PERFORMANCE_DATA_SIZE == 64u64
+
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        assert arena != 0u64
+
+        // Place `XAUDIO2_BUFFER` at an odd `+1` guest VA and inspect raw packed offsets.
+        let buf_va = arena + 1u64
+        let src_buf = XAudio2Buffer {
+            flags: XAUDIO2_END_OF_STREAM
+            audio_bytes: 512u32
+            p_audio_data: 0x0000_0001_2345_6789u64
+            play_begin: 4u32
+            play_length: 120u32
+            loop_begin: 8u32
+            loop_length: 32u32
+            loop_count: 3u32
+            p_context: 0xDEAD_BEEF_CAFE_BABEu64
+        }
+        assert src_buf.write_guest(buf_va)
+        assert guest_read_u32(buf_va + 0u64) == .Some(XAUDIO2_END_OF_STREAM)
+        assert guest_read_u32(buf_va + 4u64) == .Some(512u32)
+        assert guest_read_u64(buf_va + 8u64) == .Some(0x0000_0001_2345_6789u64)
+        assert guest_read_u32(buf_va + 16u64) == .Some(4u32)
+        assert guest_read_u32(buf_va + 20u64) == .Some(120u32)
+        assert guest_read_u32(buf_va + 24u64) == .Some(8u32)
+        assert guest_read_u32(buf_va + 28u64) == .Some(32u32)
+        assert guest_read_u32(buf_va + 32u64) == .Some(3u32)
+        assert guest_read_u64(buf_va + 36u64) == .Some(0xDEAD_BEEF_CAFE_BABEu64)
+        let round = XAudio2Buffer.read_guest(buf_va)
+        assert round == .Some(src_buf)
+
+        // `XAUDIO2_VOICE_STATE` at odd `+65` (`SamplesPlayed` at +12).
+        let vs_va = arena + 65u64
+        let vs = XAudio2VoiceState {
+            p_current_buffer_context: 0x1122_3344_5566_7788u64
+            buffers_queued: 7u32
+            samples_played: 0x99AA_BBCC_DDEE_FF01u64
+        }
+        assert vs.write_guest(vs_va, true)
+        assert guest_read_u64(vs_va + 12u64) == .Some(0x99AA_BBCC_DDEE_FF01u64)
+        assert XAudio2VoiceState.read_guest(vs_va) == .Some(vs)
+
+        // `XAUDIO2_VOICE_SENDS` and `XAUDIO2_SEND_DESCRIPTOR` at odd offsets.
+        let sends_va = arena + 99u64
+        let sends = XAudio2VoiceSends { send_count: 2u32, p_sends: 0x1111_2222_3333_4444u64 }
+        assert sends.write_guest(sends_va)
+        assert guest_read_u64(sends_va + 4u64) == .Some(0x1111_2222_3333_4444u64)
+        assert XAudio2VoiceSends.read_guest(sends_va) == .Some(sends)
+
+        let desc_va = arena + 115u64
+        let desc = XAudio2SendDescriptor { flags: XAUDIO2_SEND_USEFILTER, p_output_voice: 0xABCD_0123_4567_89EFu64 }
+        assert desc.write_guest(desc_va)
+        assert guest_read_u64(desc_va + 4u64) == .Some(0xABCD_0123_4567_89EFu64)
+        assert XAudio2SendDescriptor.read_guest(desc_va) == .Some(desc)
+
+        // `WAVEFORMATEX` and `XAUDIO2_PERFORMANCE_DATA` at odd offsets.
+        let wfx_va = arena + 131u64
+        let wfx = WaveFormatEx.pcm(WAVE_FORMAT_PCM, 2u16, 48_000u32, 16u16)
+        assert wfx.write_guest(wfx_va)
+        assert WaveFormatEx.read_guest(wfx_va) == .Some(wfx)
+
+        let perf_va = arena + 153u64
+        let perf = XAudio2PerformanceData {
+            audio_cycles_since_last_query: 100u64
+            total_cycles_since_last_query: 200u64
+            memory_usage_in_bytes: 4096u32
+            active_source_voice_count: 2u32
+            total_source_voice_count: 3u32
+            active_submix_voice_count: 1u32
+            active_xma_streams: 0u32
+        }
+        assert perf.write_guest(perf_va)
+        assert guest_read_u32(perf_va + 36u64) == .Some(2u32)
+        assert guest_read_u32(perf_va + 40u64) == .Some(3u32)
+        assert guest_read_u32(perf_va + 44u64) == .Some(1u32)
+        assert XAudio2PerformanceData.read_guest(perf_va) == .Some(perf)
+
+        // Null and overflow spans fail safely.
+        assert XAudio2Buffer.read_guest(0u64).is_none()
+        assert XAudio2Buffer.read_guest(std.u64.MAX - 10u64).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Registry, COM vtables, QueryInterface, AddRef/Release, dispatch_va
+// ---------------------------------------------------------------------------
+
+test "dll registry wiring and com vtable slot layout" {
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+
+    assert XAUDIO2_EXPORT_NAMES.len() == 6u64
+    let r_create = try reg.resolve_name(DLL_XAUDIO2_9REDIST, "XAudio2Create")
+    assert r_create == .Ok(.FnPtr(Export.XAudio2Create.va()))
+    let r_ord1 = try reg.resolve_ordinal(DLL_XAUDIO2_9REDIST, 1u16)
+    assert r_ord1 == .Ok(.FnPtr(Export.XAudio2Create.va()))
+    let r_reverb = try reg.resolve_name(DLL_XAUDIO2_9REDIST, "CreateAudioReverb")
+    assert r_reverb == .Ok(.FnPtr(Export.CreateAudioReverb.va()))
+    let r_meter = try reg.resolve_name(DLL_XAUDIO2_9REDIST, "CreateAudioVolumeMeter")
+    assert r_meter == .Ok(.FnPtr(Export.CreateAudioVolumeMeter.va()))
+
+    // Legacy `xaudio2_7.dll` canonicalizes to `xaudio2_9redist.dll`.
+    let r_27 = try reg.resolve_name("xaudio2_7.dll", "XAudio2Create")
+    assert r_27 == .Ok(.FnPtr(Export.XAudio2Create.va()))
+
+    // System `xaudio2_9.dll` and `xaudio2_8.dll` expose `XAudio2CreateWithVersionInfo`
+    // and swap ordinals 5 (`X3DAudioCalculate`) and 6 (`X3DAudioInitialize`).
+    let r_29_ver = try reg.resolve_ordinal(DLL_XAUDIO2_9, 7u16)
+    assert r_29_ver == .Ok(.FnPtr(Export.XAudio2CreateWithVersionInfo.va()))
+    let r_28_o5 = try reg.resolve_ordinal(DLL_XAUDIO2_8, 5u16)
+    assert r_28_o5 == .Ok(.FnPtr(Export.X3DAudioCalculate.va()))
+    let r_28_o6 = try reg.resolve_ordinal(DLL_XAUDIO2_8, 6u16)
+    assert r_28_o6 == .Ok(.FnPtr(Export.X3DAudioInitialize.va()))
+    let r_red_o5 = try reg.resolve_ordinal(DLL_XAUDIO2_9REDIST, 5u16)
+    assert r_red_o5 == .Ok(.FnPtr(Export.X3DAudioInitialize.va()))
+    let r_red_o6 = try reg.resolve_ordinal(DLL_XAUDIO2_9REDIST, 6u16)
+    assert r_red_o6 == .Ok(.FnPtr(Export.X3DAudioCalculate.va()))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        let st = XAudio2State.new()
+        defer st.destroy()
+
+        let rsp = arena + 0x1000u64
+        let out_eng = arena + 0x100u64
+        let out_mst = arena + 0x108u64
+        let out_sub = arena + 0x110u64
+        let out_src = arena + 0x118u64
+        let wfx_va = arena + 0x200u64
+
+        // Dispatch `XAudio2Create` via `dispatch_va`.
+        let c_ret = dispatch_va(
+            mut st,
+            Export.XAudio2Create.va(),
+            Win64Args.from_host_call(out_eng, 0u64, 0u64, 0u64, rsp),
+        )
+        assert c_ret == .Some(hresult_to_rax(S_OK))
+        let eng = guest_read_u64(out_eng) ?? 0u64
+        assert eng != 0u64
+
+        // Honest `E_NOTIMPL` on unimplemented XAPO factory exports.
+        let out_apo = arena + 0x120u64
+        assert guest_write_u64(out_apo, 0xCAFEu64)
+        assert dispatch_va(mut st, Export.CreateAudioReverb.va(), Win64Args.from_host_call(out_apo, 0u64, 0u64, 0u64, rsp))
+            == .Some(hresult_to_rax(E_NOTIMPL))
+        assert guest_read_u64(out_apo) == .Some(0u64)
+        assert dispatch_va(mut st, Export.CreateAudioVolumeMeter.va(), Win64Args.from_host_call(out_apo, 0u64, 0u64, 0u64, rsp))
+            == .Some(hresult_to_rax(E_NOTIMPL))
+        assert create_audio_reverb(0u64) == E_POINTER
+        assert create_audio_volume_meter(0u64) == E_POINTER
+
+        // `IXAudio2` vtable: 13 slots.
+        for i in 0u64..IXAUDIO2_VTBL_SLOTS {
+            assert read_vtable_slot(eng, i) == IXAUDIO2_VTBL_DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        }
+        assert dispatch_va(mut st, IXAUDIO2_VTBL_DISPATCH_BASE + (IXAUDIO2_VTBL_SLOTS * DISPATCH_STRIDE), Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)).is_none()
+
+        // Create mastering voice via vtable slot 7 using `[rsp + 0x20 + k * 8]` stack args.
+        write_stack_arg(rsp, 0u64, 0u64) // Flags
+        write_stack_arg(rsp, 1u64, 0u64) // szDeviceId
+        write_stack_arg(rsp, 2u64, 0u64) // pEffectChain
+        write_stack_arg(rsp, 3u64, 6u64) // StreamCategory (GameEffects)
+        let mst_fn = read_vtable_slot(eng, SLOT_XA2_CREATE_MASTERING_VOICE)
+        assert dispatch_va(mut st, mst_fn, Win64Args.from_host_call(eng, out_mst, 2u64, 48_000u64, rsp))
+            == .Some(hresult_to_rax(S_OK))
+        let mst = guest_read_u64(out_mst) ?? 0u64
+        assert mst != 0u64
+        for i in 0u64..IXAUDIO2_MASTERING_VOICE_VTBL_SLOTS {
+            assert read_vtable_slot(mst, i) == MASTERING_VOICE_VTBL_DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        }
+        // `GetChannelMask` is at slot 19 (`IXAudio2Voice` has 19 slots, no `IUnknown`).
+        let mask_va = arena + 0x130u64
+        let mask_fn = read_vtable_slot(mst, SLOT_MASTER_GET_CHANNEL_MASK)
+        assert dispatch_va(mut st, mask_fn, Win64Args.from_host_call(mst, mask_va, 0u64, 0u64, rsp))
+            == .Some(hresult_to_rax(S_OK))
+        assert guest_read_u32(mask_va) == .Some(SPEAKER_STEREO)
+
+        // Create submix voice via vtable slot 6.
+        write_stack_arg(rsp, 0u64, 0u64) // Flags
+        write_stack_arg(rsp, 1u64, 1u64) // ProcessingStage
+        write_stack_arg(rsp, 2u64, 0u64) // pSendList
+        write_stack_arg(rsp, 3u64, 0u64) // pEffectChain
+        let sub_fn = read_vtable_slot(eng, SLOT_XA2_CREATE_SUBMIX_VOICE)
+        assert dispatch_va(mut st, sub_fn, Win64Args.from_host_call(eng, out_sub, 2u64, 48_000u64, rsp))
+            == .Some(hresult_to_rax(S_OK))
+        let sub = guest_read_u64(out_sub) ?? 0u64
+        for i in 0u64..IXAUDIO2_SUBMIX_VOICE_VTBL_SLOTS {
+            assert read_vtable_slot(sub, i) == SUBMIX_VOICE_VTBL_DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        }
+
+        // Create source voice via vtable slot 5 with `MaxFrequencyRatio = 2.0f` on stack +0x20.
+        let wfx = WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 1u16, 48_000u32, 32u16)
+        assert wfx.write_guest(wfx_va)
+        write_stack_arg(rsp, 0u64, std.f32.to_bits(XAUDIO2_DEFAULT_FREQ_RATIO).to_u64())
+        write_stack_arg(rsp, 1u64, 0u64) // pCallback
+        write_stack_arg(rsp, 2u64, 0u64) // pSendList
+        write_stack_arg(rsp, 3u64, 0u64) // pEffectChain
+        let src_fn = read_vtable_slot(eng, SLOT_XA2_CREATE_SOURCE_VOICE)
+        assert dispatch_va(mut st, src_fn, Win64Args.from_host_call(eng, out_src, wfx_va, 0u64, rsp))
+            == .Some(hresult_to_rax(S_OK))
+        let src = guest_read_u64(out_src) ?? 0u64
+        for i in 0u64..IXAUDIO2_SOURCE_VOICE_VTBL_SLOTS {
+            assert read_vtable_slot(src, i) == SOURCE_VOICE_VTBL_DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        }
+
+        // `SetVolume` reads `float` from `xmm1` per Win64 ABI (slot 12).
+        let set_vol_fn = read_vtable_slot(src, SLOT_V_SET_VOLUME)
+        let vol_args = Win64Args {
+            rcx: src
+            rdx: 0xDEAD_BEEFu64
+            r8: 0u64
+            r9: 0u64
+            rsp
+            xmm0: 0u32
+            xmm1: std.f32.to_bits(0.25f32)
+            xmm2: 0u32
+            xmm3: 0u32
+        }
+        assert dispatch_va(mut st, set_vol_fn, vol_args) == .Some(hresult_to_rax(S_OK))
+        let vol_out = arena + 0x140u64
+        let get_vol_fn = read_vtable_slot(src, SLOT_V_GET_VOLUME)
+        assert dispatch_va(mut st, get_vol_fn, Win64Args.from_host_call(src, vol_out, 0u64, 0u64, rsp)) == .Some(0u64)
+        assert approx_eq(guest_read_f32(vol_out) ?? -1.0f32, 0.25f32, 1.0e-6f32)
+
+        // `SetEffectChain` returns `S_OK` for null and honest `E_NOTIMPL` for non-null.
+        assert voice_set_effect_chain(st, src, 0u64) == S_OK
+        assert voice_set_effect_chain(st, src, arena + 0x300u64) == E_NOTIMPL
+        assert voice_enable_effect(st, src, 0u32, 0u32) == XAUDIO2_E_INVALID_CALL
+
+        // Wrong-interface dispatch (`Start` on mastering voice, `GetChannelMask` on source voice).
+        assert source_start(mut st, mst, 0u32, 0u32) == XAUDIO2_E_INVALID_CALL
+        assert master_get_channel_mask(st, src, mask_va) == XAUDIO2_E_INVALID_CALL
+
+        // `QueryInterface` / `AddRef` / `Release`.
+        let iid_va = arena + 0x300u64
+        let qi_out = arena + 0x320u64
+        assert guest_write_exact(iid_va, iid_ixaudio2_29().to_le_bytes())
+        assert xa2_query_interface(mut st, eng, iid_va, qi_out) == S_OK
+        assert guest_read_u64(qi_out) == .Some(eng)
+        assert xa2_add_ref(mut st, eng) == 3u32
+        assert xa2_release(mut st, eng) == 2u32
+        assert xa2_release(mut st, eng) == 1u32
+
+        assert guest_write_exact(iid_va, port_bytes.Guid.nil().to_le_bytes())
+        assert xa2_query_interface(mut st, eng, iid_va, qi_out) == E_NOINTERFACE
+        assert guest_read_u64(qi_out) == .Some(0u64)
+
+        assert xa2_release(mut st, eng) == 0u32
+        assert st.live_object_count() == 0u64
+        assert xa2_start_engine(mut st, eng) == XAUDIO2_E_INVALID_CALL
+        assert source_start(mut st, src, 0u32, 0u32) == XAUDIO2_E_INVALID_CALL
+
+        // `destroy()` frees slabs and is idempotent.
+        assert st.slab_count() > 0u64
+        st.destroy()
+        assert st.slab_count() == 0u64
+        st.destroy()
+        assert st.slab_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. PCM decoders & NaN/Inf sanitization
+// ---------------------------------------------------------------------------
+
+test "pcm decoders convert all formats and sanitize non-finite floats" {
+    assert approx_eq(decode_pcm_u8(0u8), -1.0f32, 1.0e-6f32)
+    assert approx_eq(decode_pcm_u8(128u8), 0.0f32, 1.0e-6f32)
+    assert approx_eq(decode_pcm_u8(192u8), 0.5f32, 1.0e-6f32)
+
+    assert approx_eq(decode_pcm_i16(-32_768i16), -1.0f32, 1.0e-6f32)
+    assert approx_eq(decode_pcm_i16(0i16), 0.0f32, 1.0e-6f32)
+    assert approx_eq(decode_pcm_i16(16_384i16), 0.5f32, 1.0e-6f32)
+
+    assert approx_eq(decode_pcm_i24(0x00u8, 0x00u8, 0x80u8), -1.0f32, 1.0e-6f32)
+    assert approx_eq(decode_pcm_i24(0x00u8, 0x00u8, 0x00u8), 0.0f32, 1.0e-6f32)
+    assert approx_eq(decode_pcm_i24(0x00u8, 0x00u8, 0x40u8), 0.5f32, 1.0e-6f32)
+
+    assert approx_eq(decode_pcm_i32(-2_147_483_647i32 - 1i32), -1.0f32, 1.0e-6f32)
+    assert approx_eq(decode_pcm_i32(0i32), 0.0f32, 1.0e-6f32)
+    assert approx_eq(decode_pcm_i32(1_073_741_824i32), 0.5f32, 1.0e-6f32)
+
+    assert approx_eq(decode_ieee_f32(std.f32.to_bits(0.75f32)), 0.75f32, 1.0e-6f32)
+    assert decode_ieee_f32(std.f32.to_bits(std.f32.NAN)) == 0.0f32
+    assert decode_ieee_f32(std.f32.to_bits(std.f32.INFINITY)) == 0.0f32
+    assert decode_ieee_f32(std.f32.to_bits(std.f32.NEG_INFINITY)) == 0.0f32
+
+    // Standalone resampler accepts `0.0005` ratio cleanly.
+    let pcm = std.bytes.Bytes.new()
+    pcm.push_u32_le(std.f32.to_bits(0.0f32))
+    pcm.push_u32_le(std.f32.to_bits(1.0f32))
+    let res = resample_linear(pcm.view_of(), .IeeeF32, 1u32, 2u32, 0.0, 0.0005, 3u64)
+    assert res.len() == 3u64
+    assert approx_eq(res[0u64], 0.0f32, 1.0e-6f32)
+    assert approx_eq(res[1u64], 0.0005f32, 1.0e-6f32)
+    assert approx_eq(res[2u64], 0.001f32, 1.0e-6f32)
+}
+
+// ---------------------------------------------------------------------------
+// 4. End-to-end PCM I16 & IEEE F32 playback, stereo, resampling, matrix, planar
+// ---------------------------------------------------------------------------
+
+test "end to end pcm i16 and f32 render amplitude stereo and resampling" {
+    provide { port_guest_mem.GuestMemSys, XAudio2VoiceCallback.Noop } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        let st = XAudio2State.new()
+        defer st.destroy()
+
+        let (eng, _mst) = create_engine_and_master(mut st, arena, 2u32, 48_000u32)
+
+        // Source 1: mono PCM I16 (unaligned audio pointer `+1`) at 48 kHz.
+        let wfx_i16_va = arena + 0x201u64
+        let out_src1 = arena + 0x120u64
+        assert WaveFormatEx.pcm(WAVE_FORMAT_PCM, 1u16, 48_000u32, 16u16).write_guest(wfx_i16_va)
+        assert xa2_create_source_voice(mut st, eng, out_src1, wfx_i16_va, 0u32, 2.0f32, 0u64, 0u64, 0u64) == S_OK
+        let src1 = guest_read_u64(out_src1) ?? 0u64
+
+        let data1_va = arena + 0x401u64
+        write_i16_samples(data1_va, [16_384i16, -16_384i16, 8_192i16, 0i16])
+        let buf1_va = arena + 0x501u64
+        let b1 = XAudio2Buffer {
+            flags: XAUDIO2_END_OF_STREAM
+            audio_bytes: 8u32
+            p_audio_data: data1_va
+            p_context: 0xAA01u64
+        }
+        assert b1.write_guest(buf1_va)
+        assert source_submit_buffer(mut st, src1, buf1_va, 0u64) == S_OK
+
+        // Verify snapshot semantics: mutating guest memory after submit does not alter playback.
+        write_i16_samples(data1_va, [0i16, 0i16, 0i16, 0i16])
+
+        assert source_start(mut st, src1, 0u32, 0u32) == S_OK
+        let out: [f32; 8] = [0.0f32; 8]
+        assert render_frames(mut st, eng, mut out) == 4u32
+        // Mono -> stereo duplicates at 1.0 to L and R.
+        assert approx_eq(out[0u64], 0.5f32, 1.0e-5f32)
+        assert approx_eq(out[1u64], 0.5f32, 1.0e-5f32)
+        assert approx_eq(out[2u64], -0.5f32, 1.0e-5f32)
+        assert approx_eq(out[3u64], -0.5f32, 1.0e-5f32)
+        assert approx_eq(out[4u64], 0.25f32, 1.0e-5f32)
+        assert approx_eq(out[5u64], 0.25f32, 1.0e-5f32)
+        assert approx_eq(out[6u64], 0.0f32, 1.0e-5f32)
+        assert approx_eq(out[7u64], 0.0f32, 1.0e-5f32)
+
+        // Source 2: stereo IEEE F32 at 24 kHz (0.5x rate -> linear interp), containing NaN.
+        let wfx_f32_va = arena + 0x240u64
+        let out_src2 = arena + 0x128u64
+        assert WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 2u16, 24_000u32, 32u16).write_guest(wfx_f32_va)
+        assert xa2_create_source_voice(mut st, eng, out_src2, wfx_f32_va, 0u32, 4.0f32, 0u64, 0u64, 0u64) == S_OK
+        let src2 = guest_read_u64(out_src2) ?? 0u64
+
+        let data2_va = arena + 0x600u64
+        write_f32_samples(data2_va, [0.0f32, 1.0f32, 1.0f32, std.f32.NAN])
+        let buf2_va = arena + 0x700u64
+        let b2 = XAudio2Buffer { flags: 0u32, audio_bytes: 16u32, p_audio_data: data2_va, p_context: 0xBB02u64 }
+        assert b2.write_guest(buf2_va)
+        assert source_submit_buffer(mut st, src2, buf2_va, 0u64) == S_OK
+        assert source_start(mut st, src2, 0u32, 0u32) == S_OK
+
+        // Set custom output matrix swapping L and R (`[0, 1, 1, 0]`).
+        let mat_va = arena + 0x780u64
+        write_f32_samples(mat_va, [0.0f32, 1.0f32, 1.0f32, 0.0f32])
+        assert voice_set_output_matrix(mut st, src2, 0u64, 2u32, 2u32, mat_va, 0u32) == S_OK
+
+        // Render planar: 4 frames x 2 channels = 8 floats (`[L0, L1, L2, L3, R0, R1, R2, R3]`).
+        // Pre-swap src L: 0.0, 0.5, 1.0, 1.0; src R: 1.0, 0.5, 0.0, 0.0 (NaN -> 0.0).
+        // Post-swap out L = src R, out R = src L.
+        let planar: [f32; 8] = [0.0f32; 8]
+        assert render_frames_planar(mut st, eng, mut planar) == 4u32
+        assert approx_eq(planar[0u64], 1.0f32, 1.0e-5f32)
+        assert approx_eq(planar[1u64], 0.5f32, 1.0e-5f32)
+        assert approx_eq(planar[2u64], 0.0f32, 1.0e-5f32)
+        assert approx_eq(planar[3u64], 0.0f32, 1.0e-5f32)
+        assert approx_eq(planar[4u64], 0.0f32, 1.0e-5f32)
+        assert approx_eq(planar[5u64], 0.5f32, 1.0e-5f32)
+        assert approx_eq(planar[6u64], 1.0f32, 1.0e-5f32)
+        assert approx_eq(planar[7u64], 1.0f32, 1.0e-5f32)
+
+        // 2x pitch shift via `SetFrequencyRatio(2.0)` on 48 kHz -> skips every other sample.
+        assert source_set_sample_rate(mut st, src2, 48_000u32) == S_OK
+        assert source_set_frequency_ratio(mut st, src2, 2.0f32, 0u32) == S_OK
+        write_f32_samples(mat_va, [1.0f32, 0.0f32, 0.0f32, 1.0f32])
+        assert voice_set_output_matrix(mut st, src2, 0u64, 2u32, 2u32, mat_va, 0u32) == S_OK
+        write_f32_samples(data2_va, [0.1f32, 0.0f32, 0.2f32, 0.0f32, 0.3f32, 0.0f32, 0.4f32, 0.0f32])
+        let b3 = XAudio2Buffer { flags: 0u32, audio_bytes: 32u32, p_audio_data: data2_va, p_context: 3u64 }
+        assert b3.write_guest(buf2_va)
+        assert source_submit_buffer(mut st, src2, buf2_va, 0u64) == S_OK
+        let out2: [f32; 4] = [0.0f32; 4]
+        assert render_frames(mut st, eng, mut out2) == 2u32
+        assert approx_eq(out2[0u64], 0.1f32, 1.0e-5f32)
+        assert approx_eq(out2[2u64], 0.3f32, 1.0e-5f32)
+
+        // `WAVEFORMATEXTENSIBLE` with `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
+        let wfxe_va = arena + 0x280u64
+        let out_src3 = arena + 0x130u64
+        let wfxe = WaveFormatExtensible {
+            format: WaveFormatEx {
+                format_tag: WAVE_FORMAT_EXTENSIBLE
+                channels: 2u16
+                samples_per_sec: 48_000u32
+                avg_bytes_per_sec: 384_000u32
+                block_align: 8u16
+                bits_per_sample: 32u16
+                cb_size: 22u16
+            }
+            valid_bits_per_sample: 32u16
+            channel_mask: SPEAKER_STEREO
+            subformat: subtype_ieee_float()
+        }
+        assert wfxe.write_guest(wfxe_va)
+        assert xa2_create_source_voice(mut st, eng, out_src3, wfxe_va, 0u32, 1.0f32, 0u64, 0u64, 0u64) == S_OK
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. GetState, callbacks, looping (LoopCount = 2 & infinite + ExitLoop)
+// ---------------------------------------------------------------------------
+
+test "get state callbacks and looping with exit loop" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        let log_va = arena + 0x4000u64
+        let cb_token: u64 = 0x1234_5678u64
+
+        provide { RecordingCallbacks(log_va, cb_token) } {
+            let st = XAudio2State.new()
+            defer st.destroy()
+            let (eng, _mst) = create_engine_and_master(mut st, arena, 1u32, 48_000u32)
+
+            let wfx_va = arena + 0x200u64
+            let out_src = arena + 0x120u64
+            assert WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 1u16, 48_000u32, 32u16).write_guest(wfx_va)
+            assert xa2_create_source_voice(mut st, eng, out_src, wfx_va, 0u32, 2.0f32, cb_token, 0u64, 0u64) == S_OK
+            let src = guest_read_u64(out_src) ?? 0u64
+
+            let data_va = arena + 0x300u64
+            write_f32_samples(data_va, [0.2f32, 0.4f32, 0.6f32, 0.8f32])
+            let buf_va = arena + 0x380u64
+            let vs_va = arena + 0x3C1u64 // unaligned `+1`
+            let ctx1: u64 = 0xC001u64
+            let b = XAudio2Buffer {
+                flags: XAUDIO2_END_OF_STREAM
+                audio_bytes: 16u32
+                p_audio_data: data_va
+                loop_begin: 0u32
+                loop_length: 0u32
+                loop_count: 0u32
+                p_context: ctx1
+            }
+            assert b.write_guest(buf_va)
+            assert source_submit_buffer(mut st, src, buf_va, 0u64) == S_OK
+            assert source_start(mut st, src, 0u32, 0u32) == S_OK
+
+            // Render half the buffer (2 of 4 frames).
+            let out2: [f32; 2] = [0.0f32; 2]
+            assert render_frames(mut st, eng, mut out2) == 2u32
+            source_get_state(st, src, vs_va, 0u32)
+            let s_mid = XAudio2VoiceState.read_guest(vs_va) ?? XAudio2VoiceState {}
+            assert s_mid.buffers_queued == 1u32
+            assert s_mid.samples_played == 2u64
+            assert s_mid.p_current_buffer_context == ctx1
+
+            // `XAUDIO2_VOICE_NOSAMPLESPLAYED` leaves `SamplesPlayed` untouched.
+            assert guest_write_u64(vs_va + XVSTATE_OFF_SAMPLES_PLAYED, 0x7777u64)
+            source_get_state(st, src, vs_va, XAUDIO2_VOICE_NOSAMPLESPLAYED)
+            assert guest_read_u64(vs_va + XVSTATE_OFF_SAMPLES_PLAYED) == .Some(0x7777u64)
+
+            // Render remaining 2 frames + 2 extra silence frames.
+            let out4: [f32; 4] = [0.0f32; 4]
+            assert render_frames(mut st, eng, mut out4) == 4u32
+            assert approx_eq(out4[0u64], 0.6f32, 1.0e-5f32)
+            assert approx_eq(out4[1u64], 0.8f32, 1.0e-5f32)
+            assert out4[2u64] == 0.0f32
+            assert out4[3u64] == 0.0f32
+
+            source_get_state(st, src, vs_va, 0u32)
+            let s_end = XAudio2VoiceState.read_guest(vs_va) ?? XAudio2VoiceState {}
+            assert s_end.buffers_queued == 0u32
+            assert s_end.samples_played == 4u64
+            assert s_end.p_current_buffer_context == 0u64
+
+            // Callback sequence: pass_start, buf_start, pass_start(deficit=8B), buf_end, stream_end.
+            assert cb_log_count(log_va) == 5u64
+            assert cb_log_kind(log_va, 0u64) == CB_PASS_START
+            assert cb_log_payload(log_va, 0u64) == 0u64
+            assert cb_log_kind(log_va, 1u64) == CB_BUFFER_START
+            assert cb_log_payload(log_va, 1u64) == ctx1
+            assert cb_log_kind(log_va, 2u64) == CB_PASS_START
+            assert cb_log_payload(log_va, 2u64) == 8u64
+            assert cb_log_kind(log_va, 3u64) == CB_BUFFER_END
+            assert cb_log_payload(log_va, 3u64) == ctx1
+            assert cb_log_kind(log_va, 4u64) == CB_STREAM_END
+
+            // `LoopCount = 2` plays 3 passes (initial + 2 repeats) with 2 `on_loop_end` events.
+            cb_log_reset(log_va)
+            write_f32_samples(data_va, [0.1f32, 0.2f32, 0.3f32])
+            let bl = XAudio2Buffer {
+                flags: XAUDIO2_END_OF_STREAM
+                audio_bytes: 12u32
+                p_audio_data: data_va
+                loop_begin: 0u32
+                loop_length: 3u32
+                loop_count: 2u32
+                p_context: 0xC002u64
+            }
+            assert bl.write_guest(buf_va)
+            assert source_submit_buffer(mut st, src, buf_va, 0u64) == S_OK
+            let out9: [f32; 9] = [0.0f32; 9]
+            assert render_frames(mut st, eng, mut out9) == 9u32
+            for p in 0u64..3u64 {
+                assert approx_eq(out9[p * 3u64 + 0u64], 0.1f32, 1.0e-5f32)
+                assert approx_eq(out9[p * 3u64 + 1u64], 0.2f32, 1.0e-5f32)
+                assert approx_eq(out9[p * 3u64 + 2u64], 0.3f32, 1.0e-5f32)
+            }
+            source_get_state(st, src, vs_va, 0u32)
+            let s_loop = XAudio2VoiceState.read_guest(vs_va) ?? XAudio2VoiceState {}
+            assert s_loop.buffers_queued == 0u32
+            assert s_loop.samples_played == 9u64 // reset when new stream started after prior EOS
+
+            let loop_ends: u64 = 0u64
+            let buf_ends: u64 = 0u64
+            let stream_ends: u64 = 0u64
+            for i in 0u64..cb_log_count(log_va) {
+                let k = cb_log_kind(log_va, i)
+                if k == CB_LOOP_END { loop_ends += 1u64 }
+                if k == CB_BUFFER_END { buf_ends += 1u64 }
+                if k == CB_STREAM_END { stream_ends += 1u64 }
+            }
+            assert loop_ends == 2u64
+            assert buf_ends == 1u64
+            assert stream_ends == 1u64
+
+            // `XAUDIO2_LOOP_INFINITE` + `ExitLoop`.
+            cb_log_reset(log_va)
+            let binf = XAudio2Buffer {
+                flags: XAUDIO2_END_OF_STREAM
+                audio_bytes: 12u32
+                p_audio_data: data_va
+                loop_begin: 0u32
+                loop_length: 3u32
+                loop_count: XAUDIO2_LOOP_INFINITE
+                p_context: 0xC003u64
+            }
+            assert binf.write_guest(buf_va)
+            assert source_submit_buffer(mut st, src, buf_va, 0u64) == S_OK
+            let out5: [f32; 5] = [0.0f32; 5]
+            assert render_frames(mut st, eng, mut out5) == 5u32
+            source_get_state(st, src, vs_va, 0u32)
+            assert (XAudio2VoiceState.read_guest(vs_va) ?? XAudio2VoiceState {}).buffers_queued == 1u32
+
+            assert source_exit_loop(mut st, src, 0u32) == S_OK
+            // 1 frame left in current 3-frame iteration (`phase == 2.0`), then buffer ends.
+            let out3: [f32; 3] = [0.0f32; 3]
+            assert render_frames(mut st, eng, mut out3) == 3u32
+            assert approx_eq(out3[0u64], 0.3f32, 1.0e-5f32)
+            assert out3[1u64] == 0.0f32
+            source_get_state(st, src, vs_va, 0u32)
+            assert (XAudio2VoiceState.read_guest(vs_va) ?? XAudio2VoiceState {}).buffers_queued == 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. FlushSourceBuffers, 65th buffer rejection, PlayBegin/PlayLength, NOSRC
+// ---------------------------------------------------------------------------
+
+test "flush source buffers queue cap and flag validation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        let log_va = arena + 0x4000u64
+        let cb_token: u64 = 0x5555u64
+
+        provide { RecordingCallbacks(log_va, cb_token) } {
+            let st = XAudio2State.new()
+            defer st.destroy()
+            let (eng, _mst) = create_engine_and_master(mut st, arena, 1u32, 48_000u32)
+
+            let wfx_va = arena + 0x200u64
+            let out_src = arena + 0x120u64
+            assert WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 1u16, 48_000u32, 32u16).write_guest(wfx_va)
+            assert xa2_create_source_voice(mut st, eng, out_src, wfx_va, 0u32, 2.0f32, cb_token, 0u64, 0u64) == S_OK
+            let src = guest_read_u64(out_src) ?? 0u64
+
+            let data_va = arena + 0x300u64
+            write_f32_samples(data_va, [0.5f32, 0.5f32])
+            let buf_va = arena + 0x380u64
+            let vs_va = arena + 0x3C0u64
+
+            // Submit 64 buffers (all accepted), then 65th rejected.
+            for i in 0u32..XAUDIO2_MAX_QUEUED_BUFFERS {
+                let b = XAudio2Buffer { flags: 0u32, audio_bytes: 8u32, p_audio_data: data_va, p_context: 100u64 + i.to_u64() }
+                assert b.write_guest(buf_va)
+                assert source_submit_buffer(mut st, src, buf_va, 0u64) == S_OK
+            }
+            let b65 = XAudio2Buffer { flags: 0u32, audio_bytes: 8u32, p_audio_data: data_va, p_context: 999u64 }
+            assert b65.write_guest(buf_va)
+            assert source_submit_buffer(mut st, src, buf_va, 0u64) == XAUDIO2_E_INVALID_CALL
+
+            // Start playing: `FlushSourceBuffers` preserves the front buffer and drops 63 pending.
+            assert source_start(mut st, src, 0u32, 0u32) == S_OK
+            assert source_flush_buffers(mut st, src) == S_OK
+            source_get_state(st, src, vs_va, 0u32)
+            let s_play = XAudio2VoiceState.read_guest(vs_va) ?? XAudio2VoiceState {}
+            assert s_play.buffers_queued == 1u32
+            assert s_play.p_current_buffer_context == 100u64
+
+            // Stop playing: `FlushSourceBuffers` removes the remaining front buffer.
+            assert source_stop(mut st, src, 0u32, 0u32) == S_OK
+            assert source_flush_buffers(mut st, src) == S_OK
+            source_get_state(st, src, vs_va, 0u32)
+            assert (XAudio2VoiceState.read_guest(vs_va) ?? XAudio2VoiceState {}).buffers_queued == 0u32
+
+            // Next `render_frames` drains all 64 deferred flush `on_buffer_end` callbacks.
+            let out: [f32; 1] = [0.0f32; 1]
+            let _ = render_frames(mut st, eng, mut out)
+            assert cb_log_count(log_va) == 64u64
+            assert cb_log_kind(log_va, 0u64) == CB_BUFFER_END
+            assert cb_log_payload(log_va, 0u64) == 101u64
+            assert cb_log_payload(log_va, 63u64) == 100u64
+
+            // Reject misaligned byte count, null audio data with nonzero bytes, and WMA buffer.
+            let bad_align = XAudio2Buffer { audio_bytes: 6u32, p_audio_data: data_va }
+            assert bad_align.write_guest(buf_va)
+            assert source_submit_buffer(mut st, src, buf_va, 0u64) == XAUDIO2_E_INVALID_CALL
+            let bad_null = XAudio2Buffer { audio_bytes: 8u32, p_audio_data: 0u64 }
+            assert bad_null.write_guest(buf_va)
+            assert source_submit_buffer(mut st, src, buf_va, 0u64) == XAUDIO2_E_INVALID_CALL
+            assert source_submit_buffer(mut st, src, buf_va, arena + 0x500u64) == E_NOTIMPL
+
+            // `NOSRC` rejects mismatched sample rate and `SetFrequencyRatio != 1.0`.
+            let out_nosrc = arena + 0x128u64
+            assert WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 1u16, 44_100u32, 32u16).write_guest(wfx_va)
+            assert xa2_create_source_voice(mut st, eng, out_nosrc, wfx_va, XAUDIO2_VOICE_NOSRC, 1.0f32, 0u64, 0u64, 0u64)
+                == XAUDIO2_E_INVALID_CALL
+            assert WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 1u16, 48_000u32, 32u16).write_guest(wfx_va)
+            assert xa2_create_source_voice(mut st, eng, out_nosrc, wfx_va, XAUDIO2_VOICE_NOSRC, 1.0f32, 0u64, 0u64, 0u64) == S_OK
+            let nosrc = guest_read_u64(out_nosrc) ?? 0u64
+            assert source_set_frequency_ratio(mut st, nosrc, 1.5f32, 0u32) == XAUDIO2_E_INVALID_CALL
+            assert source_set_sample_rate(mut st, nosrc, 44_100u32) == XAUDIO2_E_INVALID_CALL
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. SubmixVoice stage cycle rejection & 2-stage topological mix
+// ---------------------------------------------------------------------------
+
+test "submix voice rejects stage cycles and mixes two stages in order" {
+    provide { port_guest_mem.GuestMemSys, XAudio2VoiceCallback.Noop } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        let st = XAudio2State.new()
+        defer st.destroy()
+
+        let (eng, mst) = create_engine_and_master(mut st, arena, 1u32, 48_000u32)
+
+        // Create stage 2 submix FIRST (higher index) and stage 0 submix SECOND (lower index)
+        // to verify mixing follows `processing_stage`, not allocation order.
+        let out_s2 = arena + 0x120u64
+        let out_s0 = arena + 0x128u64
+        let out_s0_dup = arena + 0x130u64
+        assert xa2_create_submix_voice(mut st, eng, out_s2, 1u32, 48_000u32, 0u32, 2u32, 0u64, 0u64) == S_OK
+        assert xa2_create_submix_voice(mut st, eng, out_s0, 1u32, 48_000u32, 0u32, 0u32, 0u64, 0u64) == S_OK
+        assert xa2_create_submix_voice(mut st, eng, out_s0_dup, 1u32, 48_000u32, 0u32, 0u32, 0u64, 0u64) == S_OK
+        let s2 = guest_read_u64(out_s2) ?? 0u64
+        let s0 = guest_read_u64(out_s0) ?? 0u64
+        let s0_dup = guest_read_u64(out_s0_dup) ?? 0u64
+
+        let desc_va = arena + 0x301u64
+        let sends_va = arena + 0x341u64
+
+        // Lower-stage send (`stage 2 -> stage 0`) must fail.
+        assert (XAudio2SendDescriptor { flags: 0u32, p_output_voice: s0 }).write_guest(desc_va)
+        assert (XAudio2VoiceSends { send_count: 1u32, p_sends: desc_va }).write_guest(sends_va)
+        assert voice_set_output_voices(mut st, s2, sends_va) == XAUDIO2_E_INVALID_CALL
+
+        // Equal-stage send (`stage 0 -> stage 0`) must fail.
+        assert (XAudio2SendDescriptor { flags: 0u32, p_output_voice: s0_dup }).write_guest(desc_va)
+        assert voice_set_output_voices(mut st, s0, sends_va) == XAUDIO2_E_INVALID_CALL
+
+        // Self-send and mastering-voice send must fail.
+        assert (XAudio2SendDescriptor { flags: 0u32, p_output_voice: s0 }).write_guest(desc_va)
+        assert voice_set_output_voices(mut st, s0, sends_va) == XAUDIO2_E_INVALID_CALL
+        assert voice_set_output_voices(mut st, mst, sends_va) == XAUDIO2_E_INVALID_CALL
+
+        // Valid ascending chain: `src -> s0 (gain 0.5) -> s2 (gain 0.25) -> mst (gain 2.0)`.
+        // Expected total gain: `1.0 * 0.5 * 0.25 * 2.0 = 0.25`.
+        assert (XAudio2SendDescriptor { flags: 0u32, p_output_voice: s2 }).write_guest(desc_va)
+        assert voice_set_output_voices(mut st, s0, sends_va) == S_OK
+        assert voice_set_volume(mut st, s0, 0.5f32, 0u32) == S_OK
+        assert voice_set_volume(mut st, s2, 0.25f32, 0u32) == S_OK
+        assert voice_set_volume(mut st, mst, 2.0f32, 0u32) == S_OK
+
+        let wfx_va = arena + 0x200u64
+        let out_src = arena + 0x140u64
+        assert WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 1u16, 48_000u32, 32u16).write_guest(wfx_va)
+        assert (XAudio2SendDescriptor { flags: 0u32, p_output_voice: s0 }).write_guest(desc_va)
+        assert xa2_create_source_voice(mut st, eng, out_src, wfx_va, 0u32, 1.0f32, 0u64, sends_va, 0u64) == S_OK
+        let src = guest_read_u64(out_src) ?? 0u64
+
+        let data_va = arena + 0x400u64
+        write_f32_samples(data_va, [0.8f32, -0.4f32])
+        let buf_va = arena + 0x440u64
+        assert (XAudio2Buffer { audio_bytes: 8u32, p_audio_data: data_va }).write_guest(buf_va)
+        assert source_submit_buffer(mut st, src, buf_va, 0u64) == S_OK
+        assert source_start(mut st, src, 0u32, 0u32) == S_OK
+
+        let out: [f32; 2] = [0.0f32; 2]
+        assert render_frames(mut st, eng, mut out) == 2u32
+        assert approx_eq(out[0u64], 0.2f32, 1.0e-5f32)
+        assert approx_eq(out[1u64], -0.1f32, 1.0e-5f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. SVF low-pass attenuates Nyquist & 1-pole filters + per-send filter
+// ---------------------------------------------------------------------------
+
+test "svf low pass attenuates nyquist and passes dc" {
+    provide { port_guest_mem.GuestMemSys, XAudio2VoiceCallback.Noop } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        let st = XAudio2State.new()
+        defer st.destroy()
+
+        let (eng, _mst) = create_engine_and_master(mut st, arena, 1u32, 48_000u32)
+        let wfx_va = arena + 0x200u64
+        let out_src = arena + 0x120u64
+        let out_nofilt = arena + 0x128u64
+        assert WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 1u16, 48_000u32, 32u16).write_guest(wfx_va)
+        assert xa2_create_source_voice(mut st, eng, out_src, wfx_va, XAUDIO2_VOICE_USEFILTER, 1.0f32, 0u64, 0u64, 0u64) == S_OK
+        assert xa2_create_source_voice(mut st, eng, out_nofilt, wfx_va, 0u32, 1.0f32, 0u64, 0u64, 0u64) == S_OK
+        let src = guest_read_u64(out_src) ?? 0u64
+        let nofilt = guest_read_u64(out_nofilt) ?? 0u64
+
+        let filt_va = arena + 0x301u64
+        let lp = XAudio2FilterParameters {
+            filter_type: .LowPass
+            frequency: cutoff_hz_to_radians(1000.0f32, 48_000u32)
+            one_over_q: 1.0f32
+        }
+        assert lp.write_guest(filt_va)
+        assert voice_set_filter_parameters(mut st, nofilt, filt_va, 0u32) == XAUDIO2_E_INVALID_CALL
+        assert voice_set_filter_parameters(mut st, src, filt_va, 0u32) == S_OK
+
+        // Invalid filter params rejected.
+        let bad = XAudio2FilterParameters { filter_type: .LowPass, frequency: 1.5f32, one_over_q: 1.0f32 }
+        assert bad.write_guest(filt_va)
+        assert voice_set_filter_parameters(mut st, src, filt_va, 0u32) == XAUDIO2_E_INVALID_CALL
+
+        // Feed 128 samples of alternating Nyquist square wave (`+1, -1, ...`).
+        let data_va = arena + 0x400u64
+        let nyq: [f32; 128] = [0.0f32; 128]
+        for i in 0u64..128u64 {
+            nyq[i] = if (i & 1u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+        }
+        write_f32_samples(data_va, nyq)
+        let buf_va = arena + 0x800u64
+        assert (XAudio2Buffer { audio_bytes: 512u32, p_audio_data: data_va }).write_guest(buf_va)
+        assert source_submit_buffer(mut st, src, buf_va, 0u64) == S_OK
+        assert source_start(mut st, src, 0u32, 0u32) == S_OK
+
+        let out_nyq: [f32; 128] = [0.0f32; 128]
+        assert render_frames(mut st, eng, mut out_nyq) == 128u32
+        // Steady-state Nyquist amplitude is heavily attenuated (< 0.02 vs 1.0 input).
+        let peak: f32 = 0.0f32
+        for i in 64u64..128u64 {
+            let v = if out_nyq[i] < 0.0f32 { -out_nyq[i] } else { out_nyq[i] }
+            if v > peak { peak = v }
+        }
+        assert peak < 0.02f32
+
+        // 1-pole low-pass and high-pass unit check at DC & Nyquist.
+        let lp1_st = SvfChannelState { ic1: 0.0f32, ic2: 0.0f32 }
+        let lp1_p = XAudio2FilterParameters { filter_type: .LowPassOnePole, frequency: 0.1f32, one_over_q: 1.0f32 }
+        let y_dc: f32 = 0.0f32
+        for _ in 0u64..200u64 {
+            y_dc = filter_process_sample(mut lp1_st, lp1_p, 48_000u32, 48_000u32, 1.0f32)
+        }
+        assert y_dc > 0.99f32
+
+        let hp1_st = SvfChannelState { ic1: 0.0f32, ic2: 0.0f32 }
+        let hp1_p = XAudio2FilterParameters { filter_type: .HighPassOnePole, frequency: 0.2f32, one_over_q: 1.0f32 }
+        let y_hp: f32 = 0.0f32
+        for _ in 0u64..200u64 {
+            y_hp = filter_process_sample(mut hp1_st, hp1_p, 48_000u32, 48_000u32, 1.0f32)
+        }
+        let abs_hp = if y_hp < 0.0f32 { -y_hp } else { y_hp }
+        assert abs_hp < 0.01f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. DestroyVoice stale rejection, CommitChanges, StopEngine, multi-engine
+// ---------------------------------------------------------------------------
+
+test "destroy voice rejects stale pointers and commit changes defers ops" {
+    provide { port_guest_mem.GuestMemSys, XAudio2VoiceCallback.Noop } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        let st = XAudio2State.new()
+        defer st.destroy()
+
+        let (eng1, mst1) = create_engine_and_master(mut st, arena, 1u32, 48_000u32)
+        let out_eng2 = arena + 0x150u64
+        let out_mst2 = arena + 0x158u64
+        assert xaudio2_create(mut st, out_eng2, 0u32, 0u32) == S_OK
+        let eng2 = guest_read_u64(out_eng2) ?? 0u64
+        assert xa2_create_mastering_voice(mut st, eng2, out_mst2, 1u32, 48_000u32, 0u32, 0u64, 0u64, 0u32) == S_OK
+
+        // Second mastering voice on same engine rejected.
+        assert xa2_create_mastering_voice(mut st, eng1, arena + 0x160u64, 2u32, 48_000u32, 0u32, 0u64, 0u64, 0u32)
+            == XAUDIO2_E_INVALID_CALL
+
+        let wfx_va = arena + 0x200u64
+        assert WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 1u16, 48_000u32, 32u16).write_guest(wfx_va)
+        let out_s1 = arena + 0x170u64
+        let out_s2 = arena + 0x178u64
+        assert xa2_create_source_voice(mut st, eng1, out_s1, wfx_va, 0u32, 2.0f32, 0u64, 0u64, 0u64) == S_OK
+        assert xa2_create_source_voice(mut st, eng2, out_s2, wfx_va, 0u32, 2.0f32, 0u64, 0u64, 0u64) == S_OK
+        let s1 = guest_read_u64(out_s1) ?? 0u64
+        let s2 = guest_read_u64(out_s2) ?? 0u64
+
+        // Deferred `OperationSet = 7` for `SetVolume`.
+        let vol_va = arena + 0x300u64
+        assert voice_set_volume(mut st, s1, 0.25f32, 7u32) == S_OK
+        voice_get_volume(st, s1, vol_va)
+        assert approx_eq(guest_read_f32(vol_va) ?? 0.0f32, 1.0f32, 1.0e-6f32)
+        assert xa2_commit_changes(mut st, eng1, 9u32) == S_OK
+        voice_get_volume(st, s1, vol_va)
+        assert approx_eq(guest_read_f32(vol_va) ?? 0.0f32, 1.0f32, 1.0e-6f32)
+        assert xa2_commit_changes(mut st, eng1, 7u32) == S_OK
+        voice_get_volume(st, s1, vol_va)
+        assert approx_eq(guest_read_f32(vol_va) ?? 0.0f32, 0.25f32, 1.0e-6f32)
+
+        // Multi-engine advancement: rendering `eng1` also advances started `eng2`.
+        let data_va = arena + 0x400u64
+        write_f32_samples(data_va, [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        let buf_va = arena + 0x440u64
+        assert (XAudio2Buffer { audio_bytes: 16u32, p_audio_data: data_va }).write_guest(buf_va)
+        assert source_submit_buffer(mut st, s1, buf_va, 0u64) == S_OK
+        assert source_submit_buffer(mut st, s2, buf_va, 0u64) == S_OK
+        assert source_start(mut st, s1, 0u32, 0u32) == S_OK
+        assert source_start(mut st, s2, 0u32, 0u32) == S_OK
+
+        let out: [f32; 4] = [0.0f32; 4]
+        assert render_frames(mut st, eng1, mut out) == 4u32
+        assert approx_eq(out[0u64], 0.25f32, 1.0e-5f32)
+        let vs_va = arena + 0x480u64
+        source_get_state(st, s2, vs_va, 0u32)
+        assert (XAudio2VoiceState.read_guest(vs_va) ?? XAudio2VoiceState {}).samples_played == 4u64
+
+        // `GetPerformanceData` reports live voice counts.
+        let perf_va = arena + 0x500u64
+        xa2_get_performance_data(mut st, eng1, perf_va)
+        let perf = XAudio2PerformanceData.read_guest(perf_va) ?? XAudio2PerformanceData {}
+        assert perf.total_source_voice_count == 1u32
+        assert perf.active_source_voice_count == 1u32
+
+        // `StopEngine` halts rendering until `StartEngine`.
+        xa2_stop_engine(mut st, eng1)
+        assert render_frames(mut st, eng1, mut out) == 0u32
+        assert xa2_start_engine(mut st, eng1) == S_OK
+        let h1 = st.engine_handle(eng1) ?? 0u64
+        assert h1 != 0u64
+        assert render_frames(mut st, h1, mut out) == 4u32
+
+        // `DestroyVoice` zeroes COM header and rejects stale calls.
+        voice_destroy(mut st, s1)
+        assert guest_read_u64(s1) == .Some(0u64)
+        assert source_start(mut st, s1, 0u32, 0u32) == XAUDIO2_E_INVALID_CALL
+        assert source_stop(mut st, s1, 0u32, 0u32) == XAUDIO2_E_INVALID_CALL
+        assert source_submit_buffer(mut st, s1, buf_va, 0u64) == XAUDIO2_E_INVALID_CALL
+        assert voice_set_volume(mut st, s1, 0.5f32, 0u32) == XAUDIO2_E_INVALID_CALL
+        voice_destroy(mut st, s1) // idempotent no-op
+
+        // Destroying mastering voice allows creating a replacement mastering voice.
+        voice_destroy(mut st, mst1)
+        assert master_get_channel_mask(st, mst1, arena + 0x600u64) == XAUDIO2_E_INVALID_CALL
+        assert xa2_create_mastering_voice(mut st, eng1, arena + 0x160u64, 0u32, 0u32, 0u32, 0u64, 0u64, 0u32) == S_OK
+    }
+}
+
+test "play region channel volumes output filter and voice details" {
+    provide { port_guest_mem.GuestMemSys, XAudio2VoiceCallback.Noop } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        let st = XAudio2State.new()
+        defer st.destroy()
+
+        let (eng, mst) = create_engine_and_master(mut st, arena, 2u32, 48_000u32)
+        let desc_va = arena + 0x100u64
+        let sends_va = arena + 0x120u64
+        assert (XAudio2SendDescriptor { flags: XAUDIO2_SEND_USEFILTER, p_output_voice: mst }).write_guest(desc_va)
+        assert (XAudio2VoiceSends { send_count: 1u32, p_sends: desc_va }).write_guest(sends_va)
+
+        let wfx_va = arena + 0x200u64
+        let out_src = arena + 0x180u64
+        assert WaveFormatEx.pcm(WAVE_FORMAT_IEEE_FLOAT, 2u16, 48_000u32, 32u16).write_guest(wfx_va)
+        assert xa2_create_source_voice(mut st, eng, out_src, wfx_va, 0u32, 2.0f32, 0u64, sends_va, 0u64) == S_OK
+        let src = guest_read_u64(out_src) ?? 0u64
+
+        // `GetVoiceDetails` reports exact flags, channels, and sample rate.
+        let det_va = arena + 0x241u64
+        voice_get_details(st, src, det_va)
+        let det = XAudio2VoiceDetails.read_guest(det_va) ?? XAudio2VoiceDetails {}
+        assert det.input_channels == 2u32
+        assert det.input_sample_rate == 48_000u32
+
+        // `SetChannelVolumes`: L = 0.5, R = -0.25 (negative gain is valid in XAudio2).
+        let cv_va = arena + 0x280u64
+        write_f32_samples(cv_va, [0.5f32, -0.25f32])
+        assert voice_set_channel_volumes(mut st, src, 2u32, cv_va, 0u32) == S_OK
+        assert voice_set_channel_volumes(mut st, src, 3u32, cv_va, 0u32) == XAUDIO2_E_INVALID_CALL
+
+        // `PlayBegin = 1, PlayLength = 2` on a 4-frame stereo buffer.
+        let data_va = arena + 0x300u64
+        write_f32_samples(data_va, [0.0f32, 0.0f32, 1.0f32, 0.8f32, 0.5f32, -0.4f32, 0.0f32, 0.0f32])
+        let buf_va = arena + 0x360u64
+        assert (XAudio2Buffer {
+            audio_bytes: 32u32
+            p_audio_data: data_va
+            play_begin: 1u32
+            play_length: 2u32
+        }).write_guest(buf_va)
+        assert source_submit_buffer(mut st, src, buf_va, 0u64) == S_OK
+        assert source_start(mut st, src, 0u32, 0u32) == S_OK
+
+        let out: [f32; 4] = [0.0f32; 4]
+        assert render_frames(mut st, eng, mut out) == 2u32
+        assert approx_eq(out[0u64], 0.5f32, 1.0e-5f32)
+        assert approx_eq(out[1u64], -0.2f32, 1.0e-5f32)
+        assert approx_eq(out[2u64], 0.25f32, 1.0e-5f32)
+        assert approx_eq(out[3u64], 0.1f32, 1.0e-5f32)
+
+        // Per-send output filter round-trip (`pDestinationVoice == 0` selects the single send).
+        let filt_va = arena + 0x3C0u64
+        let filt_out = arena + 0x3D0u64
+        let hp = XAudio2FilterParameters { filter_type: .HighPass, frequency: 0.25f32, one_over_q: 0.707f32 }
+        assert hp.write_guest(filt_va)
+        assert voice_set_output_filter_parameters(mut st, src, 0u64, filt_va, 0u32) == S_OK
+        voice_get_output_filter_parameters(st, src, 0u64, filt_out)
+        let got = XAudio2FilterParameters.read_guest(filt_out) ?? XAudio2FilterParameters.default_params()
+        assert got.filter_type == .HighPass
+        assert approx_eq(got.frequency, 0.25f32, 1.0e-6f32)
+
+        // Odd-sized planar output slice (`3` floats for 2 channels -> 1 frame, no OOB).
+        let odd: [f32; 3] = [0.0f32; 3]
+        assert render_frames_planar(mut st, eng, mut odd) == 1u32
+    }
+}

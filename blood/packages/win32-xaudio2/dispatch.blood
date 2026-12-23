@@ -1,0 +1,609 @@
+/// `DllRegistry` export registration and Win64 ABI dispatch for `xaudio2_9redist.dll`
+/// (with versioned forwarding/entry wiring for `xaudio2_9.dll` and `xaudio2_8.dll`)
+/// plus all four XAudio2 2.9 COM vtable interfaces (`IXAudio2`, `IXAudio2SourceVoice`,
+/// `IXAudio2SubmixVoice`, `IXAudio2MasteringVoice`).
+///
+/// # Win64 `RSP` & `XMM` convention
+/// Matches `x86_interp.InterpStop.HostCall` (`win32_ntdll.Win64Args.from_host_call`):
+/// - Arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, `r9` (and `f32` register args
+///   in the low 32 bits of `xmm0..xmm3`, e.g. `SetVolume`'s `Volume` in `xmm1` and
+///   `SetFrequencyRatio`'s `Ratio` in `xmm1`).
+/// - Stack argument `4 + k` (`k >= 0`) lives at `[rsp + 0x20 + k * 8]` (directly
+///   past the 32-byte Win64 shadow space; read strictly unaligned via `port_guest_mem`).
+namespace win32_xaudio2
+
+/// Canonical redistributable DLL name (`xaudio2_0..7.dll` canonicalize here via `port_manifest`).
+pub const DLL_XAUDIO2_9REDIST: str = "xaudio2_9redist.dll"
+/// System XAudio2 2.9 DLL name (distinct canonical key in `port_manifest`).
+pub const DLL_XAUDIO2_9: str = "xaudio2_9.dll"
+/// System XAudio2 2.8 DLL name (distinct canonical key in `port_manifest`).
+pub const DLL_XAUDIO2_8: str = "xaudio2_8.dll"
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`k = 0`) at host-call intercept.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+/// Byte offset from `rsp` to the 5th Win64 argument on raw callee entry (return address at `[rsp]`).
+pub const WIN64_CALLEE_STACK_ARG_OFFSET: u64 = 0x28
+
+/// Number of canonical exports on `xaudio2_9redist.dll` (ordinals `1..=6`).
+pub const XAUDIO2_EXPORT_COUNT: u64 = 6
+/// Total dispatchable DLL export slots including `XAudio2CreateWithVersionInfo` (slot `6`).
+pub const XAUDIO2_ALL_EXPORT_SLOTS: u64 = 7
+
+/// Exact export names on `xaudio2_9redist.dll` in ordinal order (`1..=6`).
+pub const XAUDIO2_EXPORT_NAMES: [str; 6] = [
+    "XAudio2Create"
+    "CreateAudioReverb"
+    "CreateAudioVolumeMeter"
+    "CreateFX"
+    "X3DAudioInitialize"
+    "X3DAudioCalculate"
+]
+
+/// Additional export present on system `xaudio2_8.dll` and `xaudio2_9.dll` (ordinal `7`).
+pub const EXPORT_NAME_CREATE_WITH_VERSION_INFO: str = "XAudio2CreateWithVersionInfo"
+
+/// Exclusive upper bound of the default synthetic dispatch range (exports + all 4 COM vtables).
+pub const DISPATCH_END: u64 = MASTERING_VOICE_VTBL_DISPATCH_BASE + (IXAUDIO2_MASTERING_VOICE_VTBL_SLOTS * DISPATCH_STRIDE)
+
+/// Typed identifier for every top-level DLL export handled by `win32_xaudio2`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Export {
+    XAudio2Create
+    CreateAudioReverb
+    CreateAudioVolumeMeter
+    CreateFX
+    X3DAudioInitialize
+    X3DAudioCalculate
+    XAudio2CreateWithVersionInfo
+}
+
+/// Errors returned by `register_exports_at` for invalid `(base, stride)` ranges.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Zero-based slot index (`0..XAUDIO2_ALL_EXPORT_SLOTS`) for `export`.
+pub fn Export.index(export: Export) -> u64 {
+    match export {
+        .XAudio2Create => 0u64
+        .CreateAudioReverb => 1u64
+        .CreateAudioVolumeMeter => 2u64
+        .CreateFX => 3u64
+        .X3DAudioInitialize => 4u64
+        .X3DAudioCalculate => 5u64
+        .XAudio2CreateWithVersionInfo => 6u64
+    }
+}
+
+/// Resolve a zero-based export slot index back to `Export`.
+pub fn Export.from_index(idx: u64) -> Option<Export> {
+    match idx {
+        0u64 => .Some(.XAudio2Create)
+        1u64 => .Some(.CreateAudioReverb)
+        2u64 => .Some(.CreateAudioVolumeMeter)
+        3u64 => .Some(.CreateFX)
+        4u64 => .Some(.X3DAudioInitialize)
+        5u64 => .Some(.X3DAudioCalculate)
+        6u64 => .Some(.XAudio2CreateWithVersionInfo)
+        _ => .None
+    }
+}
+
+/// Return the exact case-sensitive PE32+ export symbol name.
+pub fn Export.name(export: Export) -> str {
+    match export {
+        .XAudio2Create => "XAudio2Create"
+        .CreateAudioReverb => "CreateAudioReverb"
+        .CreateAudioVolumeMeter => "CreateAudioVolumeMeter"
+        .CreateFX => "CreateFX"
+        .X3DAudioInitialize => "X3DAudioInitialize"
+        .X3DAudioCalculate => "X3DAudioCalculate"
+        .XAudio2CreateWithVersionInfo => EXPORT_NAME_CREATE_WITH_VERSION_INFO
+    }
+}
+
+/// Look up an `Export` by exact case-sensitive PE32+ export name.
+pub fn Export.from_name(name: str) -> Option<Export> {
+    match name {
+        "XAudio2Create" => .Some(.XAudio2Create)
+        "CreateAudioReverb" => .Some(.CreateAudioReverb)
+        "CreateAudioVolumeMeter" => .Some(.CreateAudioVolumeMeter)
+        "CreateFX" => .Some(.CreateFX)
+        "X3DAudioInitialize" => .Some(.X3DAudioInitialize)
+        "X3DAudioCalculate" => .Some(.X3DAudioCalculate)
+        "XAudio2CreateWithVersionInfo" => .Some(.XAudio2CreateWithVersionInfo)
+        _ => .None
+    }
+}
+
+/// Return the default synthetic dispatch VA (`DISPATCH_BASE + index * 16`) for `export`.
+pub fn Export.va(export: Export) -> u64 {
+    DISPATCH_BASE + (export.index() * DISPATCH_STRIDE)
+}
+
+/// Return `true` iff `va` lies inside `[DISPATCH_BASE, DISPATCH_END)` on a 16-byte slot.
+pub fn is_dispatch_va(va: u64) -> bool {
+    if va < DISPATCH_BASE || va >= DISPATCH_END {
+        return false
+    }
+    ((va - DISPATCH_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+priv fn register_versioned_dll(
+    mut reg: win32_abi_core.DllRegistry,
+    dll: str,
+    create_va: u64,
+    create_ver_va: u64,
+) {
+    // Ordinals 1 and 7 are implemented directly; 2..6 forward to `xaudio2_9redist.dll`
+    // (note system 2.8/2.9 swap ordinals 5=X3DAudioCalculate and 6=X3DAudioInitialize).
+    reg.register_export(dll, .Name("XAudio2Create"), .FnPtr(create_va))
+    reg.register_export(dll, .Ordinal(1u16), .FnPtr(create_va))
+    reg.register_export(dll, .Name(EXPORT_NAME_CREATE_WITH_VERSION_INFO), .FnPtr(create_ver_va))
+    reg.register_export(dll, .Ordinal(7u16), .FnPtr(create_ver_va))
+
+    reg.register_forward(dll, .Name("CreateAudioReverb"), DLL_XAUDIO2_9REDIST, .Name("CreateAudioReverb"))
+    reg.register_forward(dll, .Ordinal(2u16), DLL_XAUDIO2_9REDIST, .Name("CreateAudioReverb"))
+    reg.register_forward(dll, .Name("CreateAudioVolumeMeter"), DLL_XAUDIO2_9REDIST, .Name("CreateAudioVolumeMeter"))
+    reg.register_forward(dll, .Ordinal(3u16), DLL_XAUDIO2_9REDIST, .Name("CreateAudioVolumeMeter"))
+    reg.register_forward(dll, .Name("CreateFX"), DLL_XAUDIO2_9REDIST, .Name("CreateFX"))
+    reg.register_forward(dll, .Ordinal(4u16), DLL_XAUDIO2_9REDIST, .Name("CreateFX"))
+    reg.register_forward(dll, .Name("X3DAudioCalculate"), DLL_XAUDIO2_9REDIST, .Name("X3DAudioCalculate"))
+    reg.register_forward(dll, .Ordinal(5u16), DLL_XAUDIO2_9REDIST, .Name("X3DAudioCalculate"))
+    reg.register_forward(dll, .Name("X3DAudioInitialize"), DLL_XAUDIO2_9REDIST, .Name("X3DAudioInitialize"))
+    reg.register_forward(dll, .Ordinal(6u16), DLL_XAUDIO2_9REDIST, .Name("X3DAudioInitialize"))
+}
+
+/// Register the 6 `xaudio2_9redist.dll` exports (by name and ordinal `1..=6`) at
+/// `base + i * stride`, plus matching direct/forwarded bindings on `xaudio2_9.dll`
+/// and `xaudio2_8.dll`. Validates the entire range atomically before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let span = std.u64.checked_mul(XAUDIO2_ALL_EXPORT_SLOTS - 1u64, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    for i in 0u64..XAUDIO2_EXPORT_COUNT {
+        let name = XAUDIO2_EXPORT_NAMES[i]
+        let target = base + (i * stride)
+        let ord = (i + 1u64).to_u16()
+        reg.register_export(DLL_XAUDIO2_9REDIST, .Name(name.clone()), .FnPtr(target))
+        reg.register_export(DLL_XAUDIO2_9REDIST, .Ordinal(ord), .FnPtr(target))
+    }
+    let create_va = base
+    let create_ver_va = base + (Export.XAudio2CreateWithVersionInfo.index() * stride)
+    register_versioned_dll(mut reg, DLL_XAUDIO2_9, create_va, create_ver_va)
+    register_versioned_dll(mut reg, DLL_XAUDIO2_8, create_va, create_ver_va)
+}
+
+/// Register all XAudio2 exports into `reg` using `DISPATCH_BASE` and `DISPATCH_STRIDE` (16).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..XAUDIO2_EXPORT_COUNT {
+        let name = XAUDIO2_EXPORT_NAMES[i]
+        let target = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        let ord = (i + 1u64).to_u16()
+        reg.register_export(DLL_XAUDIO2_9REDIST, .Name(name.clone()), .FnPtr(target))
+        reg.register_export(DLL_XAUDIO2_9REDIST, .Ordinal(ord), .FnPtr(target))
+    }
+    let create_va = DISPATCH_BASE
+    let create_ver_va = DISPATCH_BASE + (Export.XAudio2CreateWithVersionInfo.index() * DISPATCH_STRIDE)
+    register_versioned_dll(mut reg, DLL_XAUDIO2_9, create_va, create_ver_va)
+    register_versioned_dll(mut reg, DLL_XAUDIO2_8, create_va, create_ver_va)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 argument snapshot (56 bytes <= 64, safe for `Copy`)
+// ---------------------------------------------------------------------------
+
+/// Win64 call registers (`rcx`, `rdx`, `r8`, `r9`, `rsp`) plus the low 32 IEEE-754
+/// bits of `xmm0..xmm3` for `f32` register parameters (56 bytes total).
+///
+/// Stack argument `4 + k` (`k >= 0`) is read from `[rsp + 0x20 + k * 8]` via
+/// `port_guest_mem` (matching `x86_interp.InterpStop.HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+    pub xmm0: u32 = 0
+    pub xmm1: u32 = 0
+    pub xmm2: u32 = 0
+    pub xmm3: u32 = 0
+}
+
+/// Build `Win64Args` from integer registers and `rsp` (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u32, xmm1: 0u32, xmm2: 0u32, xmm3: 0u32 }
+}
+
+/// Build `Win64Args` from a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`),
+/// adjusting `rsp` by `+8` so `[rsp + 0x20 + k * 8]` selects the same slot.
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 {
+        0u64
+    } else {
+        (try port_bytes.checked_add_u64(rsp, 8u64)).ok() ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0u32, xmm1: 0u32, xmm2: 0u32, xmm3: 0u32 }
+}
+
+/// Build `Win64Args` from a `win32_abi_core.Context` (capturing `xmm0..xmm3` low 32 bits).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: low_u32(ctx.xmm(0u64).low)
+        xmm1: low_u32(ctx.xmm(1u64).low)
+        xmm2: low_u32(ctx.xmm(2u64).low)
+        xmm3: low_u32(ctx.xmm(3u64).low)
+    }
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Read Win64 stack argument `4 + k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn Win64Args.try_stack_arg(args: Win64Args, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if args.rsp == 0u64 {
+        return .None
+    }
+    let slot_off = (try port_bytes.checked_mul_u64(k, 8u64)).ok()?
+    let total_off = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, slot_off)).ok()?
+    let addr = (try port_bytes.checked_add_u64(args.rsp, total_off)).ok()?
+    guest_read_u64(addr)
+}
+
+/// Return the `f32` passed in `xmm1` (Win64 2nd float parameter).
+pub fn Win64Args.xmm1_f32(args: Win64Args) -> f32 {
+    std.f32.from_bits(args.xmm1)
+}
+
+// ---------------------------------------------------------------------------
+// Export and COM vtable dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn hr_some(hr: i32) -> Option<u64> {
+    .Some(hresult_to_rax(hr))
+}
+
+/// Dispatch one top-level `Export` with Win64 arguments.
+pub fn dispatch_export_id(
+    mut st: XAudio2State,
+    export: Export,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match export {
+        .XAudio2Create | .XAudio2CreateWithVersionInfo => {
+            hresult_to_rax(xaudio2_create(mut st, args.rcx, low_u32(args.rdx), low_u32(args.r8)))
+        }
+        .CreateAudioReverb => hresult_to_rax(create_audio_reverb(args.rcx))
+        .CreateAudioVolumeMeter => hresult_to_rax(create_audio_volume_meter(args.rcx))
+        .CreateFX => hresult_to_rax(create_fx(args.rcx, args.rdx, args.r8, low_u32(args.r9)))
+        .X3DAudioInitialize => hresult_to_rax(x3daudio_initialize(low_u32(args.rcx), args.xmm1_f32(), args.r8))
+        .X3DAudioCalculate => {
+            let dsp_va = args.try_stack_arg(0u64) ?? 0u64
+            x3daudio_calculate(args.rcx, args.rdx, args.r8, low_u32(args.r9), dsp_va)
+            0u64
+        }
+    }
+}
+
+/// Dispatch a top-level export by exact symbol name, returning `.None` if unknown.
+pub fn dispatch_export(
+    mut st: XAudio2State,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let export = Export.from_name(name)?
+    .Some(dispatch_export_id(mut st, export, args))
+}
+
+priv fn dispatch_ixaudio2(
+    mut st: XAudio2State,
+    slot: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let this_va = args.rcx
+    match slot {
+        SLOT_XA2_QUERY_INTERFACE => hr_some(xa2_query_interface(mut st, this_va, args.rdx, args.r8))
+        SLOT_XA2_ADD_REF => .Some(xa2_add_ref(mut st, this_va).to_u64())
+        SLOT_XA2_RELEASE => .Some(xa2_release(mut st, this_va).to_u64())
+        SLOT_XA2_REGISTER_FOR_CALLBACKS => hr_some(xa2_register_for_callbacks(mut st, this_va, args.rdx))
+        SLOT_XA2_UNREGISTER_FOR_CALLBACKS => {
+            xa2_unregister_for_callbacks(mut st, this_va, args.rdx)
+            .Some(0u64)
+        }
+        SLOT_XA2_CREATE_SOURCE_VOICE => {
+            let .Some(ratio_raw) = args.try_stack_arg(0u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let .Some(cb_va) = args.try_stack_arg(1u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let .Some(sends_va) = args.try_stack_arg(2u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let .Some(fx_va) = args.try_stack_arg(3u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let ratio = std.f32.from_bits(low_u32(ratio_raw))
+            hr_some(xa2_create_source_voice(
+                mut st,
+                this_va,
+                args.rdx,
+                args.r8,
+                low_u32(args.r9),
+                ratio,
+                cb_va,
+                sends_va,
+                fx_va,
+            ))
+        }
+        SLOT_XA2_CREATE_SUBMIX_VOICE => {
+            let .Some(flags_raw) = args.try_stack_arg(0u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let .Some(stage_raw) = args.try_stack_arg(1u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let .Some(sends_va) = args.try_stack_arg(2u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let .Some(fx_va) = args.try_stack_arg(3u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            hr_some(xa2_create_submix_voice(
+                mut st,
+                this_va,
+                args.rdx,
+                low_u32(args.r8),
+                low_u32(args.r9),
+                low_u32(flags_raw),
+                low_u32(stage_raw),
+                sends_va,
+                fx_va,
+            ))
+        }
+        SLOT_XA2_CREATE_MASTERING_VOICE => {
+            let .Some(flags_raw) = args.try_stack_arg(0u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let .Some(dev_va) = args.try_stack_arg(1u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let .Some(fx_va) = args.try_stack_arg(2u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let .Some(cat_raw) = args.try_stack_arg(3u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            hr_some(xa2_create_mastering_voice(
+                mut st,
+                this_va,
+                args.rdx,
+                low_u32(args.r8),
+                low_u32(args.r9),
+                low_u32(flags_raw),
+                dev_va,
+                fx_va,
+                low_u32(cat_raw),
+            ))
+        }
+        SLOT_XA2_START_ENGINE => hr_some(xa2_start_engine(mut st, this_va))
+        SLOT_XA2_STOP_ENGINE => {
+            xa2_stop_engine(mut st, this_va)
+            .Some(0u64)
+        }
+        SLOT_XA2_COMMIT_CHANGES => hr_some(xa2_commit_changes(mut st, this_va, low_u32(args.rdx)))
+        SLOT_XA2_GET_PERFORMANCE_DATA => {
+            xa2_get_performance_data(mut st, this_va, args.rdx)
+            .Some(0u64)
+        }
+        SLOT_XA2_SET_DEBUG_CONFIGURATION => {
+            xa2_set_debug_configuration(st, this_va, args.rdx, args.r8)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_voice_base(
+    mut st: XAudio2State,
+    slot: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let this_va = args.rcx
+    match slot {
+        SLOT_V_GET_VOICE_DETAILS => {
+            voice_get_details(st, this_va, args.rdx)
+            .Some(0u64)
+        }
+        SLOT_V_SET_OUTPUT_VOICES => hr_some(voice_set_output_voices(mut st, this_va, args.rdx))
+        SLOT_V_SET_EFFECT_CHAIN => hr_some(voice_set_effect_chain(st, this_va, args.rdx))
+        SLOT_V_ENABLE_EFFECT => hr_some(voice_enable_effect(st, this_va, low_u32(args.rdx), low_u32(args.r8)))
+        SLOT_V_DISABLE_EFFECT => hr_some(voice_disable_effect(st, this_va, low_u32(args.rdx), low_u32(args.r8)))
+        SLOT_V_GET_EFFECT_STATE => {
+            voice_get_effect_state(st, this_va, low_u32(args.rdx), args.r8)
+            .Some(0u64)
+        }
+        SLOT_V_SET_EFFECT_PARAMETERS => {
+            let .Some(op_raw) = args.try_stack_arg(0u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            hr_some(voice_set_effect_parameters(
+                st,
+                this_va,
+                low_u32(args.rdx),
+                args.r8,
+                low_u32(args.r9),
+                low_u32(op_raw),
+            ))
+        }
+        SLOT_V_GET_EFFECT_PARAMETERS => hr_some(voice_get_effect_parameters(
+            st,
+            this_va,
+            low_u32(args.rdx),
+            args.r8,
+            low_u32(args.r9),
+        ))
+        SLOT_V_SET_FILTER_PARAMETERS => hr_some(voice_set_filter_parameters(
+            mut st,
+            this_va,
+            args.rdx,
+            low_u32(args.r8),
+        ))
+        SLOT_V_GET_FILTER_PARAMETERS => {
+            voice_get_filter_parameters(st, this_va, args.rdx)
+            .Some(0u64)
+        }
+        SLOT_V_SET_OUTPUT_FILTER_PARAMETERS => hr_some(voice_set_output_filter_parameters(
+            mut st,
+            this_va,
+            args.rdx,
+            args.r8,
+            low_u32(args.r9),
+        ))
+        SLOT_V_GET_OUTPUT_FILTER_PARAMETERS => {
+            voice_get_output_filter_parameters(st, this_va, args.rdx, args.r8)
+            .Some(0u64)
+        }
+        SLOT_V_SET_VOLUME => hr_some(voice_set_volume(mut st, this_va, args.xmm1_f32(), low_u32(args.r8)))
+        SLOT_V_GET_VOLUME => {
+            voice_get_volume(st, this_va, args.rdx)
+            .Some(0u64)
+        }
+        SLOT_V_SET_CHANNEL_VOLUMES => hr_some(voice_set_channel_volumes(
+            mut st,
+            this_va,
+            low_u32(args.rdx),
+            args.r8,
+            low_u32(args.r9),
+        ))
+        SLOT_V_GET_CHANNEL_VOLUMES => {
+            voice_get_channel_volumes(st, this_va, low_u32(args.rdx), args.r8)
+            .Some(0u64)
+        }
+        SLOT_V_SET_OUTPUT_MATRIX => {
+            let .Some(mat_va) = args.try_stack_arg(0u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            let .Some(op_raw) = args.try_stack_arg(1u64) else { return hr_some(XAUDIO2_E_INVALID_CALL) }
+            hr_some(voice_set_output_matrix(
+                mut st,
+                this_va,
+                args.rdx,
+                low_u32(args.r8),
+                low_u32(args.r9),
+                mat_va,
+                low_u32(op_raw),
+            ))
+        }
+        SLOT_V_GET_OUTPUT_MATRIX => {
+            let .Some(out_va) = args.try_stack_arg(0u64) else { return .Some(0u64) }
+            voice_get_output_matrix(st, this_va, args.rdx, low_u32(args.r8), low_u32(args.r9), out_va)
+            .Some(0u64)
+        }
+        SLOT_V_DESTROY_VOICE => {
+            voice_destroy(mut st, this_va)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_source_voice(
+    mut st: XAudio2State,
+    slot: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if slot < IXAUDIO2_VOICE_VTBL_SLOTS {
+        return dispatch_voice_base(mut st, slot, args)
+    }
+    let this_va = args.rcx
+    match slot {
+        SLOT_SRC_START => hr_some(source_start(mut st, this_va, low_u32(args.rdx), low_u32(args.r8)))
+        SLOT_SRC_STOP => hr_some(source_stop(mut st, this_va, low_u32(args.rdx), low_u32(args.r8)))
+        SLOT_SRC_SUBMIT_SOURCE_BUFFER => hr_some(source_submit_buffer(mut st, this_va, args.rdx, args.r8))
+        SLOT_SRC_FLUSH_SOURCE_BUFFERS => hr_some(source_flush_buffers(mut st, this_va))
+        SLOT_SRC_DISCONTINUITY => hr_some(source_discontinuity(mut st, this_va))
+        SLOT_SRC_EXIT_LOOP => hr_some(source_exit_loop(mut st, this_va, low_u32(args.rdx)))
+        SLOT_SRC_GET_STATE => {
+            source_get_state(st, this_va, args.rdx, low_u32(args.r8))
+            .Some(0u64)
+        }
+        SLOT_SRC_SET_FREQUENCY_RATIO => hr_some(source_set_frequency_ratio(
+            mut st,
+            this_va,
+            args.xmm1_f32(),
+            low_u32(args.r8),
+        ))
+        SLOT_SRC_GET_FREQUENCY_RATIO => {
+            source_get_frequency_ratio(st, this_va, args.rdx)
+            .Some(0u64)
+        }
+        SLOT_SRC_SET_SOURCE_SAMPLE_RATE => hr_some(source_set_sample_rate(mut st, this_va, low_u32(args.rdx)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_mastering_voice(
+    mut st: XAudio2State,
+    slot: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if slot < IXAUDIO2_VOICE_VTBL_SLOTS {
+        return dispatch_voice_base(mut st, slot, args)
+    }
+    if slot == SLOT_MASTER_GET_CHANNEL_MASK {
+        return hr_some(master_get_channel_mask(st, args.rcx, args.rdx))
+    }
+    .None
+}
+
+priv fn slot_in_range(va: u64, base: u64, count: u64, stride: u64) -> Option<u64> {
+    if stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx < count { .Some(idx) } else { .None }
+}
+
+/// Dispatch any registered `win32_xaudio2` DLL export or COM vtable entry VA in
+/// the default `DISPATCH_BASE` (`0xFFFF_5841_3200_0000`, stride 16) space.
+///
+/// Returns `.Some(rax)` when `va` belongs to `win32_xaudio2`, or `.None` otherwise.
+pub fn dispatch_va(
+    mut st: XAudio2State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if slot_in_range(va, DISPATCH_BASE, XAUDIO2_ALL_EXPORT_SLOTS, DISPATCH_STRIDE) is .Some(idx) {
+        let exp = Export.from_index(idx)?
+        return .Some(dispatch_export_id(mut st, exp, args))
+    }
+    if slot_in_range(va, IXAUDIO2_VTBL_DISPATCH_BASE, IXAUDIO2_VTBL_SLOTS, DISPATCH_STRIDE) is .Some(slot) {
+        return dispatch_ixaudio2(mut st, slot, args)
+    }
+    if slot_in_range(va, SOURCE_VOICE_VTBL_DISPATCH_BASE, IXAUDIO2_SOURCE_VOICE_VTBL_SLOTS, DISPATCH_STRIDE) is .Some(slot) {
+        return dispatch_source_voice(mut st, slot, args)
+    }
+    if slot_in_range(va, SUBMIX_VOICE_VTBL_DISPATCH_BASE, IXAUDIO2_SUBMIX_VOICE_VTBL_SLOTS, DISPATCH_STRIDE) is .Some(slot) {
+        return dispatch_voice_base(mut st, slot, args)
+    }
+    if slot_in_range(va, MASTERING_VOICE_VTBL_DISPATCH_BASE, IXAUDIO2_MASTERING_VOICE_VTBL_SLOTS, DISPATCH_STRIDE) is .Some(slot) {
+        return dispatch_mastering_voice(mut st, slot, args)
+    }
+    .None
+}
+
+/// Dispatch a DLL export registered with a custom `(base, stride)` via `register_exports_at`.
+pub fn dispatch_va_at(
+    mut st: XAudio2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 {
+        return .None
+    }
+    let idx = slot_in_range(va, base, XAUDIO2_ALL_EXPORT_SLOTS, stride)?
+    let exp = Export.from_index(idx)?
+    .Some(dispatch_export_id(mut st, exp, args))
+}

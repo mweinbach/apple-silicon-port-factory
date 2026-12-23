@@ -1,0 +1,922 @@
+/// Pure-Blood `f32` software audio mixing engine for `win32_xaudio2`.
+///
+/// Implements:
+/// - Unaligned PCM decoders (`U8`, `I16`, `I24`, `I32`, `F32`) with NaN/Inf
+///   sanitized to `0.0`.
+/// - Unconditionally stable per-channel topology-preserving transform (TPT)
+///   state-variable filters (`LowPass`, `BandPass`, `HighPass`, `Notch`) and
+///   1-pole filters (`LowPassOnePole`, `HighPassOnePole`) driven directly by
+///   XAudio2's `Frequency = 2 * sin(pi * cutoff / sr)` and `OneOverQ` parameters.
+/// - Linear-interpolation fractional resampler (`f64` phase) supporting
+///   arbitrary positive `freq_ratio` (including `0.0005..=max_freq_ratio`),
+///   `PlayBegin`/`PlayLength`, `LoopBegin`/`LoopLength`/`LoopCount` (`0..=255`),
+///   `SamplesPlayed` accounting, seamless buffer chaining, and
+///   `XAUDIO2_END_OF_STREAM` tracking.
+/// - Per-channel volume, overall voice volume, default channel-mapping matrix
+///   generation, custom output matrix routing (`matrix[dst * src_ch + src]`),
+///   per-send output filtering, and topological execution order
+///   (`SourceVoice` -> `SubmixVoice` in ascending `processing_stage` -> `MasteringVoice`).
+namespace win32_xaudio2
+
+priv const NO_BUS: u64 = std.u64.MAX
+priv const PHASE_EPS: f64 = 1.0e-12
+priv const DENORMAL_FLOOR: f32 = 1.0e-20f32
+priv const INV_SQRT_2: f32 = 0.707_106_77f32
+
+// ---------------------------------------------------------------------------
+// Scalar sanitization & PCM decoding
+// ---------------------------------------------------------------------------
+
+/// Replace `NaN`, `+inf`, and `-inf` with `0.0f32`; leave finite values intact.
+pub fn sanitize_f32(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+priv fn flush_denormal(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    if x > -DENORMAL_FLOOR && x < DENORMAL_FLOOR {
+        0.0f32
+    } else {
+        x
+    }
+}
+
+/// Decode one unsigned 8-bit PCM sample (`0..=255`) into `[-1.0, 127/128]`.
+pub fn decode_pcm_u8(b: u8) -> f32 {
+    (b.to_f32() - 128.0f32) / 128.0f32
+}
+
+/// Decode one signed little-endian 16-bit PCM sample into `[-1.0, 32767/32768]`.
+pub fn decode_pcm_i16(s: i16) -> f32 {
+    s.to_f32() / 32_768.0f32
+}
+
+/// Decode one signed little-endian 24-bit PCM sample from 3 bytes into `[-1.0, 1.0)`.
+pub fn decode_pcm_i24(b0: u8, b1: u8, b2: u8) -> f32 {
+    let raw: u32 = b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32)
+    let signed: i32 = if (raw & 0x0080_0000u32) != 0u32 {
+        (raw | 0xFF00_0000u32).cast_signed()
+    } else {
+        raw.cast_signed()
+    }
+    signed.to_f32() / 8_388_608.0f32
+}
+
+/// Decode one signed little-endian 32-bit PCM sample into `[-1.0, 1.0)`.
+pub fn decode_pcm_i32(s: i32) -> f32 {
+    (s.to_f64() / 2_147_483_648.0).to_f32()
+}
+
+/// Decode one IEEE-754 `f32` sample from raw bits, sanitizing NaN/Inf to `0.0`.
+pub fn decode_ieee_f32(bits: u32) -> f32 {
+    sanitize_f32(std.f32.from_bits(bits))
+}
+
+/// Decode sample at byte offset `byte_off` from `data` using `fmt` (returns `0.0` if out of bounds).
+pub fn decode_sample_at(data: [u8], byte_off: u64, fmt: SampleFormat) -> f32 {
+    let n = data.len()
+    match fmt {
+        .PcmU8 => if byte_off < n { decode_pcm_u8(data[byte_off]) } else { 0.0f32 }
+        .PcmI16 => {
+            if byte_off <= n && n - byte_off >= 2u64 {
+                decode_pcm_i16(std.bytes.load_u16_le(data, byte_off).to_i16())
+            } else {
+                0.0f32
+            }
+        }
+        .PcmI24 => {
+            if byte_off <= n && n - byte_off >= 3u64 {
+                decode_pcm_i24(data[byte_off], data[byte_off + 1u64], data[byte_off + 2u64])
+            } else {
+                0.0f32
+            }
+        }
+        .PcmI32 => {
+            if byte_off <= n && n - byte_off >= 4u64 {
+                decode_pcm_i32(std.bytes.load_u32_le(data, byte_off).cast_signed())
+            } else {
+                0.0f32
+            }
+        }
+        .IeeeF32 => {
+            if byte_off <= n && n - byte_off >= 4u64 {
+                decode_ieee_f32(std.bytes.load_u32_le(data, byte_off))
+            } else {
+                0.0f32
+            }
+        }
+    }
+}
+
+priv fn read_frame_channel(
+    data: [u8],
+    frame: u32,
+    channel: u64,
+    block_align: u32,
+    fmt: SampleFormat,
+) -> f32 {
+    let bps = fmt.bytes_per_sample().to_u64()
+    let off = (frame.to_u64() * block_align.to_u64()) + (channel * bps)
+    decode_sample_at(data, off, fmt)
+}
+
+// ---------------------------------------------------------------------------
+// Per-channel TPT SVF & 1-pole filter
+// ---------------------------------------------------------------------------
+
+/// Integrator state for one channel of an XAudio2 SVF or 1-pole filter.
+@derive(Copy, Default, Show)
+pub struct SvfChannelState {
+    pub ic1: f32 = 0.0f32
+    pub ic2: f32 = 0.0f32
+}
+
+/// Per-voice or per-send multi-channel filter configuration and integrator state.
+pub struct VoiceFilterState {
+    pub enabled: bool
+    pub params: XAudio2FilterParameters
+    pub channels: Vec<SvfChannelState>
+}
+
+/// Create a zeroed `VoiceFilterState` for `channel_count` channels.
+pub fn VoiceFilterState.new(enabled: bool, channel_count: u64) -> VoiceFilterState {
+    let channels: Vec<SvfChannelState> = Vec.with_capacity(channel_count)
+    for _ in 0u64..channel_count {
+        channels.push(SvfChannelState { ic1: 0.0f32, ic2: 0.0f32 })
+    }
+    VoiceFilterState {
+        enabled
+        params: XAudio2FilterParameters.default_params()
+        channels
+    }
+}
+
+/// Clear all channel integrator delays to zero.
+pub fn VoiceFilterState.reset(mut f: VoiceFilterState) {
+    for elem in mut f.channels {
+        elem = SvfChannelState { ic1: 0.0f32, ic2: 0.0f32 }
+    }
+}
+
+priv fn filter_is_bypassed(p: XAudio2FilterParameters) -> bool {
+    match p.filter_type {
+        .LowPass => p.frequency >= XAUDIO2_MAX_FILTER_FREQUENCY && p.one_over_q == 1.0f32
+        .LowPassOnePole => p.frequency >= XAUDIO2_MAX_FILTER_FREQUENCY
+        .HighPassOnePole => p.frequency <= 0.0f32
+        .BandPass | .HighPass | .Notch => false
+    }
+}
+
+/// Convert XAudio2's `Frequency = 2 * sin(pi * fc / sr)` coefficient into TPT SVF
+/// `g = tan(pi * fc / sr)`, optionally adjusting for a `voice_rate / render_rate`
+/// ratio when a submix operates at a different sample rate than the render bus.
+priv fn svf_g_from_frequency(freq: f32, voice_rate: u32, render_rate: u32) -> f32 {
+    let clamped = std.f32.clamp(freq, 0.0f32, XAUDIO2_MAX_FILTER_FREQUENCY)
+    if clamped <= 0.0f32 {
+        return 0.0f32
+    }
+    let half = clamped * 0.5f32
+    let omega = std.f32.asin(std.f32.clamp(half, 0.0f32, 0.5f32))
+    let scaled_omega = if voice_rate != render_rate && render_rate > 0u32 {
+        let w = omega * (voice_rate.to_f32() / render_rate.to_f32())
+        std.f32.clamp(w, 0.0f32, 1.56f32)
+    } else {
+        omega
+    }
+    std.f32.tan(scaled_omega)
+}
+
+/// Process a single sample `input` through a channel's TPT SVF or 1-pole filter.
+pub fn filter_process_sample(
+    mut st: SvfChannelState,
+    params: XAudio2FilterParameters,
+    voice_rate: u32,
+    render_rate: u32,
+    input: f32,
+) -> f32 {
+    let x = sanitize_f32(input)
+    match params.filter_type {
+        .LowPassOnePole => {
+            let a = std.f32.clamp(params.frequency, 0.0f32, XAUDIO2_MAX_FILTER_FREQUENCY)
+            let next = flush_denormal(st.ic1 + a * (x - st.ic1))
+            st.ic1 = next
+            next
+        }
+        .HighPassOnePole => {
+            let a = std.f32.clamp(params.frequency, 0.0f32, XAUDIO2_MAX_FILTER_FREQUENCY)
+            let lp = flush_denormal(st.ic1 + a * (x - st.ic1))
+            st.ic1 = lp
+            x - lp
+        }
+        .LowPass | .BandPass | .HighPass | .Notch => {
+            let g = svf_g_from_frequency(params.frequency, voice_rate, render_rate)
+            let k = std.f32.clamp(params.one_over_q, 1.0e-6f32, XAUDIO2_MAX_FILTER_ONEOVERQ)
+            let a1 = 1.0f32 / (1.0f32 + g * (g + k))
+            let a2 = g * a1
+            let a3 = g * a2
+            let v3 = x - st.ic2
+            let v1 = a1 * st.ic1 + a2 * v3
+            let v2 = st.ic2 + a2 * st.ic1 + a3 * v3
+            st.ic1 = flush_denormal(2.0f32 * v1 - st.ic1)
+            st.ic2 = flush_denormal(2.0f32 * v2 - st.ic2)
+            match params.filter_type {
+                .LowPass => v2
+                .BandPass => v1
+                .HighPass => x - k * v1 - v2
+                .Notch => x - k * v1
+                .LowPassOnePole | .HighPassOnePole => v2
+            }
+        }
+    }
+}
+
+priv fn apply_filter_interleaved(
+    mut filt: VoiceFilterState,
+    frame_count: u64,
+    ch_count: u64,
+    voice_rate: u32,
+    render_rate: u32,
+    mut buf: [f32],
+) {
+    if !filt.enabled || filter_is_bypassed(filt.params) {
+        return
+    }
+    let p = filt.params
+    for f in 0u64..frame_count {
+        let base = f * ch_count
+        for c in 0u64..ch_count {
+            let cs = filt.channels[c]
+            let y = filter_process_sample(mut cs, p, voice_rate, render_rate, buf[base + c])
+            filt.channels[c] = cs
+            buf[base + c] = y
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Default output matrix generation (`matrix[dst * src_ch + src]`)
+// ---------------------------------------------------------------------------
+
+/// Build the default XAudio2 channel-mapping matrix of length `src_ch * dst_ch`,
+/// indexed as `matrix[dst * src_ch + src]`.
+///
+/// - Equal channel counts produce the identity matrix.
+/// - Mono (`1`) to `>= 2` channels sends full-scale `1.0` to front-left (`0`)
+///   and front-right (`1`), matching XAudio2's default mono-to-stereo rule.
+/// - Multi-channel to mono (`1`) averages channels with weight `1 / src_ch`.
+/// - 5.1 (`6`) / 7.1 (`8`) to stereo (`2`) folds center and surrounds at `1/sqrt(2)`.
+/// - All other unequal layouts copy `0..min(src_ch, dst_ch)` at `1.0`.
+pub fn default_output_matrix(src_ch: u32, dst_ch: u32) -> Vec<f32> {
+    let sc = src_ch.to_u64()
+    let dc = dst_ch.to_u64()
+    let total = sc * dc
+    let mat: Vec<f32> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        mat.push(0.0f32)
+    }
+    if sc == 0u64 || dc == 0u64 {
+        return mat
+    }
+    if sc == dc {
+        for c in 0u64..sc {
+            mat[c * sc + c] = 1.0f32
+        }
+        return mat
+    }
+    if sc == 1u64 && dc >= 2u64 {
+        mat[0u64] = 1.0f32
+        mat[1u64] = 1.0f32
+        return mat
+    }
+    if dc == 1u64 {
+        let w = 1.0f32 / sc.to_f32()
+        for s in 0u64..sc {
+            mat[s] = w
+        }
+        return mat
+    }
+    if dc == 2u64 && sc == 4u64 {
+        mat[0u64] = 1.0f32
+        mat[2u64] = 1.0f32
+        mat[4u64 + 1u64] = 1.0f32
+        mat[4u64 + 3u64] = 1.0f32
+        return mat
+    }
+    if dc == 2u64 && (sc == 6u64 || sc == 8u64) {
+        // FL -> L, FR -> R, FC -> L+R, LFE omitted, BL/BR -> L/R, SL/SR -> L/R.
+        mat[0u64] = 1.0f32
+        mat[2u64] = INV_SQRT_2
+        mat[4u64] = INV_SQRT_2
+        mat[sc + 1u64] = 1.0f32
+        mat[sc + 2u64] = INV_SQRT_2
+        mat[sc + 5u64] = INV_SQRT_2
+        if sc == 8u64 {
+            mat[6u64] = INV_SQRT_2
+            mat[sc + 7u64] = INV_SQRT_2
+        }
+        return mat
+    }
+    let common = if sc < dc { sc } else { dc }
+    for c in 0u64..common {
+        mat[c * sc + c] = 1.0f32
+    }
+    mat
+}
+
+// ---------------------------------------------------------------------------
+// Queued buffer, send, and pending callback structures
+// ---------------------------------------------------------------------------
+
+/// Owned snapshot of one submitted `XAUDIO2_BUFFER`.
+pub struct QueuedBuffer {
+    pub data: std.bytes.Bytes
+    pub flags: u32
+    pub total_frames: u32
+    pub play_begin: u32
+    pub play_end: u32
+    pub loop_begin: u32
+    pub loop_end: u32
+    pub loops_remaining: u32
+    pub context: u64
+    pub started: bool
+}
+
+/// One validated routing edge from a source or submix voice to a destination voice.
+pub struct VoiceSend {
+    pub dst_voice_idx: u64
+    pub dst_com_va: u64
+    pub dst_channels: u32
+    pub flags: u32
+    pub matrix: Vec<f32>
+    pub filter: VoiceFilterState
+}
+
+/// Deferred voice callback event collected during mixing and emitted afterward.
+@derive(Copy, Eq, Show)
+pub enum PendingCallback {
+    ProcessingPassStart { callback_va: u64, bytes_required: u32 }
+    BufferStart { callback_va: u64, context: u64 }
+    BufferEnd { callback_va: u64, context: u64 }
+    LoopEnd { callback_va: u64, context: u64 }
+    StreamEnd { callback_va: u64 }
+}
+
+/// Remove and return the front element of `q` without cloning `QueuedBuffer`.
+pub fn pop_front_buffer(mut q: Vec<QueuedBuffer>) -> Option<QueuedBuffer> {
+    if q.is_empty() {
+        return .None
+    }
+    q.reverse()
+    let item = q.try_pop()
+    q.reverse()
+    item
+}
+
+priv fn add_samples_played(mut v: Voice, delta: f64) {
+    if delta <= 0.0 {
+        return
+    }
+    let accum = v.samples_played_frac + delta
+    let whole_f = std.f64.floor(accum + PHASE_EPS)
+    if whole_f >= 1.0 {
+        let whole_u = whole_f.to_u64()
+        v.samples_played += whole_u
+        let rem = accum - whole_f
+        v.samples_played_frac = if rem > 0.0 { rem } else { 0.0 }
+    } else {
+        v.samples_played_frac = accum
+    }
+}
+
+priv fn estimate_queued_frames(v: Voice) -> u64 {
+    let n = v.queue.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let total: u64 = 0u64
+    for i in 0u64..n {
+        if v.queue[i].loops_remaining == XAUDIO2_LOOP_INFINITE {
+            return std.u64.MAX
+        }
+        let pb = v.queue[i].play_begin.to_u64()
+        let pe = v.queue[i].play_end.to_u64()
+        let span = if pe > pb { pe - pb } else { 0u64 }
+        let lb = v.queue[i].loop_begin.to_u64()
+        let le = v.queue[i].loop_end.to_u64()
+        let loop_span = if le > lb { le - lb } else { 0u64 }
+        let loops = v.queue[i].loops_remaining.to_u64()
+        let extra = loop_span * loops
+        let rem = if i == 0u64 && v.queue[0u64].started {
+            let cur = std.f64.floor(v.phase)
+            let cur_u = if cur > 0.0 { cur.to_u64() } else { 0u64 }
+            if cur_u < pe { (pe - cur_u) + extra } else { 0u64 }
+        } else {
+            span + extra
+        }
+        let sum = try port_bytes.checked_add_u64(total, rem)
+        total = match sum {
+            .Ok(s) => s
+            .Err(_) => return std.u64.MAX
+        }
+    }
+    total
+}
+
+/// Linearly interpolate one sample from the active front buffer (bridging to the
+/// loop head or next queued buffer when `idx1` crosses a boundary).
+priv fn sample_front_voice(v: Voice, idx0: u32, frac: f32, ch: u64) -> f32 {
+    let s0 = read_frame_channel(v.queue[0u64].data.view_of(), idx0, ch, v.block_align, v.sample_format)
+    if frac <= 0.0f32 {
+        return s0
+    }
+    let idx1 = idx0 + 1u32
+    let pb = v.queue[0u64].play_begin
+    let pe = v.queue[0u64].play_end
+    let lb = v.queue[0u64].loop_begin
+    let le = v.queue[0u64].loop_end
+    let loops = v.queue[0u64].loops_remaining
+    let s1 = if loops > 0u32 && idx0 >= lb && idx0 < le && idx1 >= le {
+        read_frame_channel(v.queue[0u64].data.view_of(), lb, ch, v.block_align, v.sample_format)
+    } else if idx1 < pe && idx1 >= pb {
+        read_frame_channel(v.queue[0u64].data.view_of(), idx1, ch, v.block_align, v.sample_format)
+    } else if v.queue.len() > 1u64 && v.queue[1u64].play_end > v.queue[1u64].play_begin {
+        read_frame_channel(
+            v.queue[1u64].data.view_of(),
+            v.queue[1u64].play_begin,
+            ch,
+            v.block_align,
+            v.sample_format,
+        )
+    } else {
+        s0
+    }
+    s0 + (s1 - s0) * frac
+}
+
+/// Render `frame_count` resampled frames of a started `SourceVoice` into `scratch`
+/// (zero-initialized, length `frame_count * v.channels`), queueing callbacks into `cbs`.
+priv fn render_source_voice(
+    mut v: Voice,
+    frame_count: u64,
+    render_rate: u32,
+    mut scratch: [f32],
+    mut cbs: Vec<PendingCallback>,
+) {
+    if !v.playing || render_rate == 0u32 {
+        return
+    }
+    let ch_count = v.channels.to_u64()
+    let raw_ratio = v.freq_ratio.to_f64()
+    let ratio = if std.f64.is_finite(raw_ratio) && raw_ratio >= XAUDIO2_RESAMPLER_MIN_FREQ_RATIO {
+        raw_ratio
+    } else {
+        XAUDIO2_RESAMPLER_MIN_FREQ_RATIO
+    }
+    let step = ratio * (v.sample_rate.to_f64() / render_rate.to_f64())
+    let cb_va = v.callback_va
+
+    if cb_va != 0u64 {
+        let needed_frames = std.f64.ceil(frame_count.to_f64() * step).to_u64()
+        let queued_frames = estimate_queued_frames(v)
+        let bytes_req: u32 = if queued_frames >= needed_frames {
+            0u32
+        } else {
+            let deficit = needed_frames - queued_frames
+            let bytes = deficit * v.block_align.to_u64()
+            if bytes > std.u32.MAX.to_u64() { std.u32.MAX } else { bytes.to_u32() }
+        }
+        cbs.push(.ProcessingPassStart { callback_va: cb_va, bytes_required: bytes_req })
+    }
+
+    for f in 0u64..frame_count {
+        // Drain any empty buffers at the head of the queue.
+        while !v.queue.is_empty() && v.queue[0u64].play_end <= v.queue[0u64].play_begin {
+            let ctx = v.queue[0u64].context
+            let was_started = v.queue[0u64].started
+            let is_eos = (v.queue[0u64].flags & XAUDIO2_END_OF_STREAM) != 0u32
+            if !was_started {
+                if v.stream_ended {
+                    v.samples_played = 0u64
+                    v.samples_played_frac = 0.0
+                    v.stream_ended = false
+                }
+                if cb_va != 0u64 {
+                    cbs.push(.BufferStart { callback_va: cb_va, context: ctx })
+                }
+            }
+            let _ = pop_front_buffer(mut v.queue)
+            if cb_va != 0u64 {
+                cbs.push(.BufferEnd { callback_va: cb_va, context: ctx })
+                if is_eos {
+                    cbs.push(.StreamEnd { callback_va: cb_va })
+                }
+            }
+            if is_eos {
+                v.stream_ended = true
+            }
+        }
+
+        if v.queue.is_empty() {
+            v.phase = 0.0
+            break
+        }
+
+        // Start the head buffer if it has not yet begun.
+        if !v.queue[0u64].started {
+            if v.stream_ended {
+                v.samples_played = 0u64
+                v.samples_played_frac = 0.0
+                v.stream_ended = false
+            }
+            v.queue[0u64].started = true
+            if v.phase < v.queue[0u64].play_begin.to_f64() {
+                v.phase = v.queue[0u64].play_begin.to_f64()
+            }
+            if cb_va != 0u64 {
+                cbs.push(.BufferStart { callback_va: cb_va, context: v.queue[0u64].context })
+            }
+        }
+
+        let pb = v.queue[0u64].play_begin
+        let pe = v.queue[0u64].play_end
+        let clamped_phase = if v.phase < pb.to_f64() { pb.to_f64() } else { v.phase }
+        let idx0_f = std.f64.floor(clamped_phase)
+        let idx0_raw = idx0_f.to_u64()
+        let idx0 = if idx0_raw >= pe.to_u64() { pe - 1u32 } else { idx0_raw.to_u32() }
+        let frac = std.f32.clamp((clamped_phase - idx0_f).to_f32(), 0.0f32, 1.0f32)
+        let out_base = f * ch_count
+        for c in 0u64..ch_count {
+            scratch[out_base + c] = sample_front_voice(v, idx0, frac, c)
+        }
+
+        // Advance phase by `step`, wrapping across loops and seamlessly chaining buffers.
+        let rem_step = step
+        while rem_step > 0.0 && !v.queue.is_empty() {
+            if !v.queue[0u64].started {
+                if v.stream_ended {
+                    v.samples_played = 0u64
+                    v.samples_played_frac = 0.0
+                    v.stream_ended = false
+                }
+                v.queue[0u64].started = true
+                v.phase = v.queue[0u64].play_begin.to_f64()
+                if cb_va != 0u64 {
+                    cbs.push(.BufferStart { callback_va: cb_va, context: v.queue[0u64].context })
+                }
+            }
+            let cur_pe = v.queue[0u64].play_end.to_f64()
+            let cur_lb = v.queue[0u64].loop_begin.to_f64()
+            let cur_le = v.queue[0u64].loop_end.to_f64()
+            let cur_loops = v.queue[0u64].loops_remaining
+            let loop_len = cur_le - cur_lb
+            let next_phase = v.phase + rem_step
+
+            if cur_loops > 0u32 && loop_len > 0.0 && v.phase < cur_le + PHASE_EPS && next_phase + PHASE_EPS >= cur_le {
+                let to_loop_end = if cur_le > v.phase { cur_le - v.phase } else { 0.0 }
+                let overshoot = next_phase - cur_le
+                add_samples_played(mut v, to_loop_end)
+                v.phase = cur_lb
+                if cur_loops != XAUDIO2_LOOP_INFINITE {
+                    v.queue[0u64].loops_remaining = cur_loops - 1u32
+                }
+                if cb_va != 0u64 {
+                    cbs.push(.LoopEnd { callback_va: cb_va, context: v.queue[0u64].context })
+                }
+                rem_step = if overshoot > PHASE_EPS { overshoot } else { 0.0 }
+            } else if next_phase + PHASE_EPS >= cur_pe {
+                let to_end = if cur_pe > v.phase { cur_pe - v.phase } else { 0.0 }
+                let overshoot = next_phase - cur_pe
+                add_samples_played(mut v, to_end)
+                let ctx = v.queue[0u64].context
+                let is_eos = (v.queue[0u64].flags & XAUDIO2_END_OF_STREAM) != 0u32
+                let _ = pop_front_buffer(mut v.queue)
+                if cb_va != 0u64 {
+                    cbs.push(.BufferEnd { callback_va: cb_va, context: ctx })
+                    if is_eos {
+                        cbs.push(.StreamEnd { callback_va: cb_va })
+                    }
+                }
+                if is_eos {
+                    v.stream_ended = true
+                }
+                if v.queue.is_empty() {
+                    v.phase = 0.0
+                    rem_step = 0.0
+                } else {
+                    v.phase = v.queue[0u64].play_begin.to_f64()
+                    rem_step = if overshoot > PHASE_EPS { overshoot } else { 0.0 }
+                }
+            } else {
+                add_samples_played(mut v, rem_step)
+                v.phase = next_phase
+                rem_step = 0.0
+            }
+        }
+    }
+}
+
+priv fn apply_voice_filter_and_gain(
+    mut v: Voice,
+    frame_count: u64,
+    render_rate: u32,
+    mut buf: [f32],
+) {
+    let ch_count = v.channels.to_u64()
+    apply_filter_interleaved(mut v.filter, frame_count, ch_count, v.sample_rate, render_rate, mut buf)
+    let master_gain = sanitize_f32(v.volume)
+    for f in 0u64..frame_count {
+        let base = f * ch_count
+        for c in 0u64..ch_count {
+            let cg = sanitize_f32(v.channel_volumes[c])
+            buf[base + c] = sanitize_f32(buf[base + c] * cg * master_gain)
+        }
+    }
+}
+
+priv fn route_voice_sends(
+    mut v: Voice,
+    frame_count: u64,
+    render_rate: u32,
+    src_buf: [f32],
+    bus_off: [u64],
+    mut bus_pool: [f32],
+) {
+    let src_ch = v.channels.to_u64()
+    let n_sends = v.sends.len()
+    let n_voices = bus_off.len()
+    for si in 0u64..n_sends {
+        let dst_idx = v.sends[si].dst_voice_idx
+        if dst_idx >= n_voices {
+            continue
+        }
+        let dst_base_off = bus_off[dst_idx]
+        if dst_base_off == NO_BUS {
+            continue
+        }
+        let dst_ch = v.sends[si].dst_channels.to_u64()
+        let need_filter = v.sends[si].filter.enabled && !filter_is_bypassed(v.sends[si].filter.params)
+        if need_filter {
+            let tmp_len = frame_count * dst_ch
+            let tmp: Vec<f32> = Vec.with_capacity(tmp_len)
+            for _ in 0u64..tmp_len {
+                tmp.push(0.0f32)
+            }
+            for f in 0u64..frame_count {
+                let s_base = f * src_ch
+                let d_base = f * dst_ch
+                for d in 0u64..dst_ch {
+                    let row = d * src_ch
+                    let sum: f32 = 0.0f32
+                    for s in 0u64..src_ch {
+                        sum += src_buf[s_base + s] * v.sends[si].matrix[row + s]
+                    }
+                    tmp[d_base + d] = sanitize_f32(sum)
+                }
+            }
+            apply_filter_interleaved(
+                mut v.sends[si].filter,
+                frame_count,
+                dst_ch,
+                render_rate,
+                render_rate,
+                mut tmp.slice_mut(0, tmp_len),
+            )
+            for i in 0u64..tmp_len {
+                bus_pool[dst_base_off + i] = sanitize_f32(bus_pool[dst_base_off + i] + tmp[i])
+            }
+        } else {
+            for f in 0u64..frame_count {
+                let s_base = f * src_ch
+                let d_base = dst_base_off + (f * dst_ch)
+                for d in 0u64..dst_ch {
+                    let row = d * src_ch
+                    let sum: f32 = 0.0f32
+                    for s in 0u64..src_ch {
+                        sum += src_buf[s_base + s] * v.sends[si].matrix[row + s]
+                    }
+                    bus_pool[d_base + d] = sanitize_f32(bus_pool[d_base + d] + sum)
+                }
+            }
+        }
+    }
+}
+
+/// Mix `frame_count` frames for `engine_idx` in topological order
+/// (`SourceVoice` -> `SubmixVoice` ascending `processing_stage` -> `MasteringVoice`).
+/// When `write_out` is `true`, writes interleaved `f32` PCM into `out_interleaved`.
+pub fn mix_engine(
+    mut st: XAudio2State,
+    engine_idx: u64,
+    frame_count: u64,
+    mut out_interleaved: [f32],
+    write_out: bool,
+    mut pending_cbs: Vec<PendingCallback>,
+) -> bool {
+    if engine_idx >= st.engines.len() || !st.engines[engine_idx].alive {
+        return false
+    }
+    let .Some(master_idx) = st.engines[engine_idx].master_voice else {
+        return false
+    }
+    if master_idx >= st.voices.len() || !st.voices[master_idx].alive {
+        return false
+    }
+
+    // Drain any queued callbacks generated by earlier `FlushSourceBuffers` calls.
+    if !st.engines[engine_idx].deferred_callbacks.is_empty() {
+        for cb in st.engines[engine_idx].deferred_callbacks {
+            pending_cbs.push(cb)
+        }
+        st.engines[engine_idx].deferred_callbacks.clear()
+    }
+
+    if !st.engines[engine_idx].started || frame_count == 0u64 {
+        return false
+    }
+
+    let master_ch = st.voices[master_idx].channels.to_u64()
+    let master_rate = st.voices[master_idx].sample_rate
+    let n_voices = st.voices.len()
+
+    let source_indices: Vec<u64> = []
+    let submix_indices: Vec<u64> = []
+    for i in 0u64..n_voices {
+        if !st.voices[i].alive || st.voices[i].engine_idx != engine_idx {
+            continue
+        }
+        match st.voices[i].kind {
+            .Source => source_indices.push(i)
+            .Submix => submix_indices.push(i)
+            .Mastering => {}
+        }
+    }
+
+    // Sort submix voices by ascending `(processing_stage, voice_idx)` (insertion sort).
+    let n_sub = submix_indices.len()
+    for i in 1u64..n_sub {
+        let key_idx = submix_indices[i]
+        let key_stage = st.voices[key_idx].processing_stage
+        let j = i
+        while j > 0u64 {
+            let prev_idx = submix_indices[j - 1u64]
+            let prev_stage = st.voices[prev_idx].processing_stage
+            if prev_stage > key_stage || (prev_stage == key_stage && prev_idx > key_idx) {
+                submix_indices[j] = prev_idx
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        submix_indices[j] = key_idx
+    }
+
+    // Allocate one flat zero-initialized bus pool for all submixes + mastering voice.
+    let bus_off: Vec<u64> = Vec.with_capacity(n_voices)
+    for _ in 0u64..n_voices {
+        bus_off.push(NO_BUS)
+    }
+    let pool_len: u64 = 0u64
+    for sidx in submix_indices {
+        bus_off[sidx] = pool_len
+        pool_len += frame_count * st.voices[sidx].channels.to_u64()
+    }
+    bus_off[master_idx] = pool_len
+    pool_len += frame_count * master_ch
+
+    let bus_pool: Vec<f32> = Vec.with_capacity(pool_len)
+    for _ in 0u64..pool_len {
+        bus_pool.push(0.0f32)
+    }
+
+    let scratch: Vec<f32> = []
+    let active_sources: u32 = 0u32
+    let active_resamplers: u32 = 0u32
+    let active_matrix_mixes: u32 = 0u32
+
+    // 1. Source voices.
+    for src_idx in source_indices {
+        if !st.voices[src_idx].playing {
+            continue
+        }
+        active_sources += 1u32
+        if st.voices[src_idx].sample_rate != master_rate || st.voices[src_idx].freq_ratio != 1.0f32 {
+            active_resamplers += 1u32
+        }
+        let sc = st.voices[src_idx].channels.to_u64()
+        let need = frame_count * sc
+        scratch.clear()
+        for _ in 0u64..need {
+            scratch.push(0.0f32)
+        }
+        render_source_voice(
+            mut st.voices[src_idx],
+            frame_count,
+            master_rate,
+            mut scratch.slice_mut(0, need),
+            mut pending_cbs,
+        )
+        apply_voice_filter_and_gain(
+            mut st.voices[src_idx],
+            frame_count,
+            master_rate,
+            mut scratch.slice_mut(0, need),
+        )
+        active_matrix_mixes += st.voices[src_idx].sends.len().to_u32()
+        route_voice_sends(
+            mut st.voices[src_idx],
+            frame_count,
+            master_rate,
+            scratch.view_of(),
+            bus_off.view_of(),
+            mut bus_pool.slice_mut(0, pool_len),
+        )
+    }
+
+    // 2. Submix voices in ascending `processing_stage` order.
+    for sub_idx in submix_indices {
+        let sc = st.voices[sub_idx].channels.to_u64()
+        let need = frame_count * sc
+        let off = bus_off[sub_idx]
+        scratch.clear()
+        for i in 0u64..need {
+            scratch.push(bus_pool[off + i])
+        }
+        apply_voice_filter_and_gain(
+            mut st.voices[sub_idx],
+            frame_count,
+            master_rate,
+            mut scratch.slice_mut(0, need),
+        )
+        active_matrix_mixes += st.voices[sub_idx].sends.len().to_u32()
+        route_voice_sends(
+            mut st.voices[sub_idx],
+            frame_count,
+            master_rate,
+            scratch.view_of(),
+            bus_off.view_of(),
+            mut bus_pool.slice_mut(0, pool_len),
+        )
+    }
+
+    // 3. Mastering voice.
+    let m_off = bus_off[master_idx]
+    let m_len = frame_count * master_ch
+    apply_voice_filter_and_gain(
+        mut st.voices[master_idx],
+        frame_count,
+        master_rate,
+        mut bus_pool.slice_mut(m_off, m_off + m_len),
+    )
+    if write_out {
+        for i in 0u64..m_len {
+            out_interleaved[i] = sanitize_f32(bus_pool[m_off + i])
+        }
+    }
+
+    st.engines[engine_idx].last_active_sources = active_sources
+    st.engines[engine_idx].last_active_resamplers = active_resamplers
+    st.engines[engine_idx].last_active_matrix_mixes = active_matrix_mixes
+    st.engines[engine_idx].last_quantum_frames = frame_count.to_u32()
+    st.engines[engine_idx].total_frames_rendered += frame_count
+    true
+}
+
+/// Pure standalone linear-resampler helper returning `out_frames` interpolated frames
+/// for a single `SampleFormat` buffer at `freq_ratio` (`>= 0.0005`), useful for DSP unit tests.
+pub fn resample_linear(
+    data: [u8],
+    fmt: SampleFormat,
+    channels: u32,
+    src_frames: u32,
+    start_phase: f64,
+    freq_ratio: f64,
+    out_frames: u64,
+) -> Vec<f32> {
+    let ch = channels.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(out_frames * ch)
+    if ch == 0u64 || src_frames == 0u32 || freq_ratio < XAUDIO2_RESAMPLER_MIN_FREQ_RATIO {
+        for _ in 0u64..(out_frames * ch) {
+            out.push(0.0f32)
+        }
+        return out
+    }
+    let block_align = channels * fmt.bytes_per_sample()
+    let phase = if start_phase < 0.0 { 0.0 } else { start_phase }
+    let max_idx = src_frames - 1u32
+    for _ in 0u64..out_frames {
+        let i0_f = std.f64.floor(phase)
+        let i0_u = i0_f.to_u64()
+        let i0 = if i0_u >= max_idx.to_u64() { max_idx } else { i0_u.to_u32() }
+        let i1 = if i0 < max_idx { i0 + 1u32 } else { max_idx }
+        let frac = std.f32.clamp((phase - i0_f).to_f32(), 0.0f32, 1.0f32)
+        for c in 0u64..ch {
+            let s0 = read_frame_channel(data, i0, c, block_align, fmt)
+            let s1 = read_frame_channel(data, i1, c, block_align, fmt)
+            out.push(s0 + (s1 - s0) * frac)
+        }
+        phase += freq_ratio
+    }
+    out
+}

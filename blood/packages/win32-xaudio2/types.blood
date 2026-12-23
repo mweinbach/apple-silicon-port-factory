@@ -1,0 +1,1022 @@
+/// Clean-room MIT/Apache-2.0 XAudio2 2.9 constants, `HRESULT`s, interface IDs,
+/// `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` definitions, packed (`#pragma pack(push, 1)`)
+/// Win64 structure layouts, and unaligned-safe (`align 1`) readers/writers.
+///
+/// All byte offsets match the Microsoft Windows SDK `xaudio2.h` and `mmreg.h`
+/// 1-byte-packed (`pshpack1.h`) Win64 ABI layouts. Raw guest-memory transfers
+/// go strictly through `port_guest_mem` with overflow-checked address spans so
+/// unaligned guest pointers never trigger aligned-load UB or `u64` wrap-around.
+namespace win32_xaudio2
+
+// ---------------------------------------------------------------------------
+// XAudio2 2.9 numeric limits and default constants
+// ---------------------------------------------------------------------------
+
+/// Maximum number of buffers simultaneously queued on a single source voice.
+pub const XAUDIO2_MAX_QUEUED_BUFFERS: u32 = 64
+/// Maximum byte length of a single submitted `XAUDIO2_BUFFER` (2 GiB).
+pub const XAUDIO2_MAX_BUFFER_BYTES: u32 = 0x8000_0000
+/// Maximum number of audio channels supported by any voice.
+pub const XAUDIO2_MAX_AUDIO_CHANNELS: u32 = 64
+/// Minimum sample rate in Hz supported by XAudio2 voices.
+pub const XAUDIO2_MIN_SAMPLE_RATE: u32 = 1000
+/// Maximum sample rate in Hz supported by XAudio2 voices.
+pub const XAUDIO2_MAX_SAMPLE_RATE: u32 = 200_000
+/// Maximum volume level magnitude (`2^24`, ~+144.5 dB).
+pub const XAUDIO2_MAX_VOLUME_LEVEL: f32 = 16_777_216.0f32
+/// Minimum frequency ratio allowed by `SetFrequencyRatio` (`1 / 1024`).
+pub const XAUDIO2_MIN_FREQ_RATIO: f32 = 1.0f32 / 1024.0f32
+/// Minimum frequency ratio accepted directly by the software resampler (`f64`).
+pub const XAUDIO2_RESAMPLER_MIN_FREQ_RATIO: f64 = 0.0005
+/// Maximum frequency ratio allowed by XAudio2.
+pub const XAUDIO2_MAX_FREQ_RATIO: f32 = 1024.0f32
+/// Default `MaxFrequencyRatio` argument for `CreateSourceVoice`.
+pub const XAUDIO2_DEFAULT_FREQ_RATIO: f32 = 2.0f32
+/// Maximum `XAUDIO2_FILTER_PARAMETERS.Frequency` coefficient (`1.0`).
+pub const XAUDIO2_MAX_FILTER_FREQUENCY: f32 = 1.0f32
+/// Maximum `XAUDIO2_FILTER_PARAMETERS.OneOverQ` damping coefficient (`1.5`).
+pub const XAUDIO2_MAX_FILTER_ONEOVERQ: f32 = 1.5f32
+/// Maximum finite `LoopCount` value (`254` repeats; `255` means infinite).
+pub const XAUDIO2_MAX_LOOP_COUNT: u32 = 254
+/// Sentinel `LoopCount` value indicating infinite looping until `ExitLoop`.
+pub const XAUDIO2_LOOP_INFINITE: u32 = 255
+/// Operation-set sentinel meaning apply immediately (no `CommitChanges` wait).
+pub const XAUDIO2_COMMIT_NOW: u32 = 0
+/// Operation-set sentinel for `CommitChanges` meaning commit every pending set.
+pub const XAUDIO2_COMMIT_ALL: u32 = 0
+/// Sentinel channel count for `CreateMasteringVoice` (selects default stereo).
+pub const XAUDIO2_DEFAULT_CHANNELS: u32 = 0
+/// Sentinel sample rate for `CreateMasteringVoice` (selects default 48 kHz).
+pub const XAUDIO2_DEFAULT_SAMPLERATE: u32 = 0
+/// Default mastering voice channel count when `XAUDIO2_DEFAULT_CHANNELS` is passed.
+pub const DEFAULT_MASTER_CHANNELS: u32 = 2
+/// Default mastering voice sample rate in Hz when `XAUDIO2_DEFAULT_SAMPLERATE` is passed.
+pub const DEFAULT_MASTER_SAMPLE_RATE: u32 = 48_000
+/// Maximum sends permitted in one `XAUDIO2_VOICE_SENDS` list (DoS guard).
+pub const MAX_SEND_COUNT: u32 = 256
+
+// ---------------------------------------------------------------------------
+// XAudio2 flags
+// ---------------------------------------------------------------------------
+
+/// `XAudio2Create`: legacy debug-engine flag (accepted on redist without error).
+pub const XAUDIO2_DEBUG_ENGINE: u32 = 0x0001
+/// `CreateSourceVoice`: disable pitch shifting (`SetFrequencyRatio` restricted to `1.0`).
+pub const XAUDIO2_VOICE_NOPITCH: u32 = 0x0002
+/// `CreateSourceVoice`: disable sample-rate conversion (implies `NOPITCH`).
+pub const XAUDIO2_VOICE_NOSRC: u32 = 0x0004
+/// `CreateSourceVoice` / `CreateSubmixVoice`: enable the per-voice filter.
+pub const XAUDIO2_VOICE_USEFILTER: u32 = 0x0008
+/// `IXAudio2SourceVoice::Stop`: allow effect/filter tails to finish.
+pub const XAUDIO2_PLAY_TAILS: u32 = 0x0020
+/// `XAUDIO2_BUFFER.Flags`: mark the final buffer in a logical audio stream.
+pub const XAUDIO2_END_OF_STREAM: u32 = 0x0040
+/// `XAUDIO2_SEND_DESCRIPTOR.Flags`: enable the per-send output filter.
+pub const XAUDIO2_SEND_USEFILTER: u32 = 0x0080
+/// `IXAudio2SourceVoice::GetState`: omit populating `SamplesPlayed`.
+pub const XAUDIO2_VOICE_NOSAMPLESPLAYED: u32 = 0x0100
+/// `XAudio2Create`: suspend engine processing when idle.
+pub const XAUDIO2_STOP_ENGINE_WHEN_IDLE: u32 = 0x2000
+/// `XAudio2Create`: use a 1024-sample quantum instead of the default quantum.
+pub const XAUDIO2_1024_QUANTUM: u32 = 0x8000
+/// `XAudio2Create` / `CreateMasteringVoice`: disable virtual audio client routing.
+pub const XAUDIO2_NO_VIRTUAL_AUDIO_CLIENT: u32 = 0x0001_0000
+/// `XAudio2Create`: default processor affinity selector.
+pub const XAUDIO2_USE_DEFAULT_PROCESSOR: u32 = 0x0000_0000
+
+// ---------------------------------------------------------------------------
+// XAudio2 and COM HRESULTs (signed 32-bit, matching `win32_abi_core`)
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+
+/// XAudio2 `HRESULT` facility code (`FACILITY_XAUDIO2 = 0x896`).
+pub const FACILITY_XAUDIO2: u32 = 0x0896
+
+/// Unsigned bit patterns of `XAUDIO2_E_*` (`0x8896_0001..=0x8896_0004`).
+pub const XAUDIO2_E_INVALID_CALL_BITS: u32 = 0x8896_0001
+pub const XAUDIO2_E_XMA_DECODER_ERROR_BITS: u32 = 0x8896_0002
+pub const XAUDIO2_E_XAPO_CREATION_FAILED_BITS: u32 = 0x8896_0003
+pub const XAUDIO2_E_DEVICE_INVALIDATED_BITS: u32 = 0x8896_0004
+
+/// `XAUDIO2_E_INVALID_CALL` (`0x8896_0001`): invalid method arguments or state.
+pub const XAUDIO2_E_INVALID_CALL: i32 = -0x7769_FFFF
+/// `XAUDIO2_E_XMA_DECODER_ERROR` (`0x8896_0002`): XMA decoder hardware/stream failure.
+pub const XAUDIO2_E_XMA_DECODER_ERROR: i32 = -0x7769_FFFE
+/// `XAUDIO2_E_XAPO_CREATION_FAILED` (`0x8896_0003`): XAPO effect instantiation failed.
+pub const XAUDIO2_E_XAPO_CREATION_FAILED: i32 = -0x7769_FFFD
+/// `XAUDIO2_E_DEVICE_INVALIDATED` (`0x8896_0004`): audio output device unplugged/lost.
+pub const XAUDIO2_E_DEVICE_INVALIDATED: i32 = -0x7769_FFFC
+
+// ---------------------------------------------------------------------------
+// WAVE format tags and speaker channel masks
+// ---------------------------------------------------------------------------
+
+pub const WAVE_FORMAT_PCM: u16 = 0x0001
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE
+
+pub const SPEAKER_MONO: u32 = 0x0000_0004
+pub const SPEAKER_STEREO: u32 = 0x0000_0003
+pub const SPEAKER_QUAD: u32 = 0x0000_0033
+pub const SPEAKER_5POINT1: u32 = 0x0000_003F
+pub const SPEAKER_5POINT1_SURROUND: u32 = 0x0000_060F
+pub const SPEAKER_7POINT1_SURROUND: u32 = 0x0000_063F
+
+/// Return the standard Windows speaker channel mask for `channels`.
+pub fn default_channel_mask(channels: u32) -> u32 {
+    match channels {
+        1u32 => SPEAKER_MONO
+        2u32 => SPEAKER_STEREO
+        3u32 => 0x0000_0007u32
+        4u32 => SPEAKER_QUAD
+        5u32 => 0x0000_0037u32
+        6u32 => SPEAKER_5POINT1
+        7u32 => 0x0000_013Fu32
+        8u32 => SPEAKER_7POINT1_SURROUND
+        _ => if channels == 0u32 || channels > 32u32 {
+            0u32
+        } else if channels == 32u32 {
+            std.u32.MAX
+        } else {
+            (1u32 << channels) - 1u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COM interface IDs and KSDATAFORMAT subtype GUIDs
+// ---------------------------------------------------------------------------
+
+/// `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+pub fn iid_iunknown() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x0000_0000u32
+        data2: 0x0000u16
+        data3: 0x0000u16
+        data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+    }
+}
+
+/// `IID_IXAudio2` for XAudio2 2.9 (`{2B02E3CF-2E0B-4EC3-BE45-1B2A3FE7210D}`).
+pub fn iid_ixaudio2_29() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x2B02_E3CFu32
+        data2: 0x2E0Bu16
+        data3: 0x4EC3u16
+        data4: [0xBEu8, 0x45u8, 0x1Bu8, 0x2Au8, 0x3Fu8, 0xE7u8, 0x21u8, 0x0Du8]
+    }
+}
+
+/// `IID_IXAudio2` for XAudio2 2.8 (`{60D8DAC8-5AA1-4E8E-B597-2F5E2883D484}`).
+pub fn iid_ixaudio2_28() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x60D8_DAC8u32
+        data2: 0x5AA1u16
+        data3: 0x4E8Eu16
+        data4: [0xB5u8, 0x97u8, 0x2Fu8, 0x5Eu8, 0x28u8, 0x83u8, 0xD4u8, 0x84u8]
+    }
+}
+
+/// `KSDATAFORMAT_SUBTYPE_PCM` (`{00000001-0000-0010-8000-00AA00389B71}`).
+pub fn subtype_pcm() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x0000_0001u32
+        data2: 0x0000u16
+        data3: 0x0010u16
+        data4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8]
+    }
+}
+
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` (`{00000003-0000-0010-8000-00AA00389B71}`).
+pub fn subtype_ieee_float() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x0000_0003u32
+        data2: 0x0000u16
+        data3: 0x0010u16
+        data4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed Win64 structure sizes and exact byte offsets (`#pragma pack(push, 1)`)
+// ---------------------------------------------------------------------------
+
+/// `WAVEFORMATEX` byte size (18 bytes, packed).
+pub const WAVEFORMATEX_SIZE: u64 = 18
+pub const WFX_OFF_FORMAT_TAG: u64 = 0
+pub const WFX_OFF_CHANNELS: u64 = 2
+pub const WFX_OFF_SAMPLES_PER_SEC: u64 = 4
+pub const WFX_OFF_AVG_BYTES_PER_SEC: u64 = 8
+pub const WFX_OFF_BLOCK_ALIGN: u64 = 12
+pub const WFX_OFF_BITS_PER_SAMPLE: u64 = 14
+pub const WFX_OFF_CB_SIZE: u64 = 16
+
+/// `WAVEFORMATEXTENSIBLE` byte size (40 bytes = 18 + 22, packed).
+pub const WAVEFORMATEXTENSIBLE_SIZE: u64 = 40
+pub const WAVEFORMATEXTENSIBLE_CB_SIZE: u16 = 22
+pub const WFXE_OFF_VALID_BITS: u64 = 18
+pub const WFXE_OFF_CHANNEL_MASK: u64 = 20
+pub const WFXE_OFF_SUBFORMAT: u64 = 24
+
+/// `XAUDIO2_BUFFER` Win64 byte size (44 bytes, `#pragma pack(push, 1)` — no padding
+/// before `pContext` at offset 36; Win32 would be 36 bytes).
+pub const XAUDIO2_BUFFER_SIZE: u64 = 44
+pub const XBUF_OFF_FLAGS: u64 = 0
+pub const XBUF_OFF_AUDIO_BYTES: u64 = 4
+pub const XBUF_OFF_AUDIO_DATA: u64 = 8
+pub const XBUF_OFF_PLAY_BEGIN: u64 = 16
+pub const XBUF_OFF_PLAY_LENGTH: u64 = 20
+pub const XBUF_OFF_LOOP_BEGIN: u64 = 24
+pub const XBUF_OFF_LOOP_LENGTH: u64 = 28
+pub const XBUF_OFF_LOOP_COUNT: u64 = 32
+pub const XBUF_OFF_CONTEXT: u64 = 36
+
+/// `XAUDIO2_VOICE_STATE` Win64 byte size (20 bytes, packed — `SamplesPlayed` at +12).
+pub const XAUDIO2_VOICE_STATE_SIZE: u64 = 20
+pub const XVSTATE_OFF_CONTEXT: u64 = 0
+pub const XVSTATE_OFF_BUFFERS_QUEUED: u64 = 8
+pub const XVSTATE_OFF_SAMPLES_PLAYED: u64 = 12
+
+/// `XAUDIO2_VOICE_DETAILS` Win64 byte size (16 bytes, XAudio2 2.8/2.9 packed).
+pub const XAUDIO2_VOICE_DETAILS_SIZE: u64 = 16
+pub const XVDET_OFF_CREATION_FLAGS: u64 = 0
+pub const XVDET_OFF_ACTIVE_FLAGS: u64 = 4
+pub const XVDET_OFF_INPUT_CHANNELS: u64 = 8
+pub const XVDET_OFF_INPUT_SAMPLE_RATE: u64 = 12
+
+/// `XAUDIO2_FILTER_PARAMETERS` byte size (12 bytes, packed).
+pub const XAUDIO2_FILTER_PARAMETERS_SIZE: u64 = 12
+pub const XFILT_OFF_TYPE: u64 = 0
+pub const XFILT_OFF_FREQUENCY: u64 = 4
+pub const XFILT_OFF_ONE_OVER_Q: u64 = 8
+
+/// `XAUDIO2_SEND_DESCRIPTOR` Win64 byte size (12 bytes, packed — `pOutputVoice` at +4).
+pub const XAUDIO2_SEND_DESCRIPTOR_SIZE: u64 = 12
+pub const XSEND_OFF_FLAGS: u64 = 0
+pub const XSEND_OFF_OUTPUT_VOICE: u64 = 4
+
+/// `XAUDIO2_VOICE_SENDS` Win64 byte size (12 bytes, packed — `pSends` at +4).
+pub const XAUDIO2_VOICE_SENDS_SIZE: u64 = 12
+pub const XSENDS_OFF_COUNT: u64 = 0
+pub const XSENDS_OFF_SENDS: u64 = 4
+
+/// `XAUDIO2_PERFORMANCE_DATA` Win64 byte size (64 bytes, packed).
+pub const XAUDIO2_PERFORMANCE_DATA_SIZE: u64 = 64
+pub const XPERF_OFF_AUDIO_CYCLES: u64 = 0
+pub const XPERF_OFF_TOTAL_CYCLES: u64 = 8
+pub const XPERF_OFF_MIN_CYCLES: u64 = 16
+pub const XPERF_OFF_MAX_CYCLES: u64 = 20
+pub const XPERF_OFF_MEMORY_BYTES: u64 = 24
+pub const XPERF_OFF_LATENCY_SAMPLES: u64 = 28
+pub const XPERF_OFF_GLITCHES: u64 = 32
+pub const XPERF_OFF_ACTIVE_SOURCES: u64 = 36
+pub const XPERF_OFF_TOTAL_SOURCES: u64 = 40
+pub const XPERF_OFF_ACTIVE_SUBMIXES: u64 = 44
+pub const XPERF_OFF_ACTIVE_RESAMPLERS: u64 = 48
+pub const XPERF_OFF_ACTIVE_MATRIX_MIXES: u64 = 52
+pub const XPERF_OFF_ACTIVE_XMA_SOURCES: u64 = 56
+pub const XPERF_OFF_ACTIVE_XMA_STREAMS: u64 = 60
+
+// ---------------------------------------------------------------------------
+// Decoded sample format & filter type enums
+// ---------------------------------------------------------------------------
+
+/// Supported uncompressed PCM / IEEE float sample encodings.
+@derive(Copy, Eq, Show)
+pub enum SampleFormat {
+    PcmU8
+    PcmI16
+    PcmI24
+    PcmI32
+    IeeeF32
+}
+
+/// Byte width of a single decoded channel sample.
+pub fn SampleFormat.bytes_per_sample(fmt: SampleFormat) -> u32 {
+    match fmt {
+        .PcmU8 => 1u32
+        .PcmI16 => 2u32
+        .PcmI24 => 3u32
+        .PcmI32 | .IeeeF32 => 4u32
+    }
+}
+
+/// `XAUDIO2_FILTER_TYPE` enumeration (`0..=5`).
+@derive(Copy, Default, Eq, Show)
+pub enum XAudio2FilterType {
+    @std.Default(default)
+    LowPass
+    BandPass
+    HighPass
+    Notch
+    LowPassOnePole
+    HighPassOnePole
+}
+
+/// Convert a raw `u32` discriminant (`0..=5`) into an `XAudio2FilterType`.
+pub fn XAudio2FilterType.from_u32(raw: u32) -> Option<XAudio2FilterType> {
+    match raw {
+        0u32 => .Some(.LowPass)
+        1u32 => .Some(.BandPass)
+        2u32 => .Some(.HighPass)
+        3u32 => .Some(.Notch)
+        4u32 => .Some(.LowPassOnePole)
+        5u32 => .Some(.HighPassOnePole)
+        _ => .None
+    }
+}
+
+/// Convert an `XAudio2FilterType` back to its `xaudio2.h` integer discriminant.
+pub fn XAudio2FilterType.to_u32(ft: XAudio2FilterType) -> u32 {
+    match ft {
+        .LowPass => 0u32
+        .BandPass => 1u32
+        .HighPass => 2u32
+        .Notch => 3u32
+        .LowPassOnePole => 4u32
+        .HighPassOnePole => 5u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed Win64 records
+// ---------------------------------------------------------------------------
+
+/// Decoded `WAVEFORMATEX` header (18 bytes wire layout).
+@derive(Copy, Default, Eq, Show)
+pub struct WaveFormatEx {
+    pub format_tag: u16 = 0
+    pub channels: u16 = 0
+    pub samples_per_sec: u32 = 0
+    pub avg_bytes_per_sec: u32 = 0
+    pub block_align: u16 = 0
+    pub bits_per_sample: u16 = 0
+    pub cb_size: u16 = 0
+}
+
+/// Build a canonical uncompressed `WAVE_FORMAT_PCM` or `WAVE_FORMAT_IEEE_FLOAT` `WaveFormatEx`.
+pub fn WaveFormatEx.pcm(format_tag: u16, channels: u16, samples_per_sec: u32, bits_per_sample: u16) -> WaveFormatEx {
+    let bytes_per_sample = bits_per_sample / 8u16
+    let block_align = channels * bytes_per_sample
+    let avg_bytes_per_sec = samples_per_sec * block_align.to_u32()
+    WaveFormatEx {
+        format_tag
+        channels
+        samples_per_sec
+        avg_bytes_per_sec
+        block_align
+        bits_per_sample
+        cb_size: 0u16
+    }
+}
+
+/// Decode a packed 18-byte `WAVEFORMATEX` from `data[offset..offset + 18]`.
+pub fn WaveFormatEx.read_le(data: [u8], offset: u64) -> WaveFormatEx fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, WAVEFORMATEX_SIZE, data.len())?
+    WaveFormatEx {
+        format_tag: port_bytes.read_u16_le(data, offset + WFX_OFF_FORMAT_TAG)?
+        channels: port_bytes.read_u16_le(data, offset + WFX_OFF_CHANNELS)?
+        samples_per_sec: port_bytes.read_u32_le(data, offset + WFX_OFF_SAMPLES_PER_SEC)?
+        avg_bytes_per_sec: port_bytes.read_u32_le(data, offset + WFX_OFF_AVG_BYTES_PER_SEC)?
+        block_align: port_bytes.read_u16_le(data, offset + WFX_OFF_BLOCK_ALIGN)?
+        bits_per_sample: port_bytes.read_u16_le(data, offset + WFX_OFF_BITS_PER_SAMPLE)?
+        cb_size: port_bytes.read_u16_le(data, offset + WFX_OFF_CB_SIZE)?
+    }
+}
+
+/// Encode a packed 18-byte `WAVEFORMATEX` into `dst[offset..offset + 18]`.
+pub fn WaveFormatEx.write_le(w: WaveFormatEx, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, WAVEFORMATEX_SIZE, dst.len())?
+    port_bytes.write_u16_le(mut dst, offset + WFX_OFF_FORMAT_TAG, w.format_tag)?
+    port_bytes.write_u16_le(mut dst, offset + WFX_OFF_CHANNELS, w.channels)?
+    port_bytes.write_u32_le(mut dst, offset + WFX_OFF_SAMPLES_PER_SEC, w.samples_per_sec)?
+    port_bytes.write_u32_le(mut dst, offset + WFX_OFF_AVG_BYTES_PER_SEC, w.avg_bytes_per_sec)?
+    port_bytes.write_u16_le(mut dst, offset + WFX_OFF_BLOCK_ALIGN, w.block_align)?
+    port_bytes.write_u16_le(mut dst, offset + WFX_OFF_BITS_PER_SAMPLE, w.bits_per_sample)?
+    port_bytes.write_u16_le(mut dst, offset + WFX_OFF_CB_SIZE, w.cb_size)?
+}
+
+/// Decoded `WAVEFORMATEXTENSIBLE` header (40 bytes wire layout).
+@derive(Copy, Eq, Show)
+pub struct WaveFormatExtensible {
+    pub format: WaveFormatEx
+    pub valid_bits_per_sample: u16
+    pub channel_mask: u32
+    pub subformat: port_bytes.Guid
+}
+
+/// Decode a packed 40-byte `WAVEFORMATEXTENSIBLE` from `data[offset..offset + 40]`.
+pub fn WaveFormatExtensible.read_le(data: [u8], offset: u64) -> WaveFormatExtensible fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, WAVEFORMATEXTENSIBLE_SIZE, data.len())?
+    WaveFormatExtensible {
+        format: WaveFormatEx.read_le(data, offset)?
+        valid_bits_per_sample: port_bytes.read_u16_le(data, offset + WFXE_OFF_VALID_BITS)?
+        channel_mask: port_bytes.read_u32_le(data, offset + WFXE_OFF_CHANNEL_MASK)?
+        subformat: port_bytes.read_guid_le(data, offset + WFXE_OFF_SUBFORMAT)?
+    }
+}
+
+/// Encode a packed 40-byte `WAVEFORMATEXTENSIBLE` into `dst[offset..offset + 40]`.
+pub fn WaveFormatExtensible.write_le(w: WaveFormatExtensible, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, WAVEFORMATEXTENSIBLE_SIZE, dst.len())?
+    w.format.write_le(mut dst, offset)?
+    port_bytes.write_u16_le(mut dst, offset + WFXE_OFF_VALID_BITS, w.valid_bits_per_sample)?
+    port_bytes.write_u32_le(mut dst, offset + WFXE_OFF_CHANNEL_MASK, w.channel_mask)?
+    port_bytes.write_bytes(mut dst, offset + WFXE_OFF_SUBFORMAT, w.subformat.to_le_bytes())?
+}
+
+/// Decoded `XAUDIO2_BUFFER` (44 bytes packed Win64 wire layout).
+@derive(Copy, Default, Eq, Show)
+pub struct XAudio2Buffer {
+    pub flags: u32 = 0
+    pub audio_bytes: u32 = 0
+    pub p_audio_data: u64 = 0
+    pub play_begin: u32 = 0
+    pub play_length: u32 = 0
+    pub loop_begin: u32 = 0
+    pub loop_length: u32 = 0
+    pub loop_count: u32 = 0
+    pub p_context: u64 = 0
+}
+
+/// Decode a packed 44-byte Win64 `XAUDIO2_BUFFER` from `data[offset..offset + 44]`.
+pub fn XAudio2Buffer.read_le(data: [u8], offset: u64) -> XAudio2Buffer fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_BUFFER_SIZE, data.len())?
+    XAudio2Buffer {
+        flags: port_bytes.read_u32_le(data, offset + XBUF_OFF_FLAGS)?
+        audio_bytes: port_bytes.read_u32_le(data, offset + XBUF_OFF_AUDIO_BYTES)?
+        p_audio_data: port_bytes.read_u64_le(data, offset + XBUF_OFF_AUDIO_DATA)?
+        play_begin: port_bytes.read_u32_le(data, offset + XBUF_OFF_PLAY_BEGIN)?
+        play_length: port_bytes.read_u32_le(data, offset + XBUF_OFF_PLAY_LENGTH)?
+        loop_begin: port_bytes.read_u32_le(data, offset + XBUF_OFF_LOOP_BEGIN)?
+        loop_length: port_bytes.read_u32_le(data, offset + XBUF_OFF_LOOP_LENGTH)?
+        loop_count: port_bytes.read_u32_le(data, offset + XBUF_OFF_LOOP_COUNT)?
+        p_context: port_bytes.read_u64_le(data, offset + XBUF_OFF_CONTEXT)?
+    }
+}
+
+/// Encode a packed 44-byte Win64 `XAUDIO2_BUFFER` into `dst[offset..offset + 44]`.
+pub fn XAudio2Buffer.write_le(b: XAudio2Buffer, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_BUFFER_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset + XBUF_OFF_FLAGS, b.flags)?
+    port_bytes.write_u32_le(mut dst, offset + XBUF_OFF_AUDIO_BYTES, b.audio_bytes)?
+    port_bytes.write_u64_le(mut dst, offset + XBUF_OFF_AUDIO_DATA, b.p_audio_data)?
+    port_bytes.write_u32_le(mut dst, offset + XBUF_OFF_PLAY_BEGIN, b.play_begin)?
+    port_bytes.write_u32_le(mut dst, offset + XBUF_OFF_PLAY_LENGTH, b.play_length)?
+    port_bytes.write_u32_le(mut dst, offset + XBUF_OFF_LOOP_BEGIN, b.loop_begin)?
+    port_bytes.write_u32_le(mut dst, offset + XBUF_OFF_LOOP_LENGTH, b.loop_length)?
+    port_bytes.write_u32_le(mut dst, offset + XBUF_OFF_LOOP_COUNT, b.loop_count)?
+    port_bytes.write_u64_le(mut dst, offset + XBUF_OFF_CONTEXT, b.p_context)?
+}
+
+/// Decoded `XAUDIO2_VOICE_STATE` (20 bytes packed Win64 wire layout).
+@derive(Copy, Default, Eq, Show)
+pub struct XAudio2VoiceState {
+    pub p_current_buffer_context: u64 = 0
+    pub buffers_queued: u32 = 0
+    pub samples_played: u64 = 0
+}
+
+/// Decode a packed 20-byte Win64 `XAUDIO2_VOICE_STATE` from `data[offset..offset + 20]`.
+pub fn XAudio2VoiceState.read_le(data: [u8], offset: u64) -> XAudio2VoiceState fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_VOICE_STATE_SIZE, data.len())?
+    XAudio2VoiceState {
+        p_current_buffer_context: port_bytes.read_u64_le(data, offset + XVSTATE_OFF_CONTEXT)?
+        buffers_queued: port_bytes.read_u32_le(data, offset + XVSTATE_OFF_BUFFERS_QUEUED)?
+        samples_played: port_bytes.read_u64_le(data, offset + XVSTATE_OFF_SAMPLES_PLAYED)?
+    }
+}
+
+/// Encode a packed 20-byte Win64 `XAUDIO2_VOICE_STATE` into `dst[offset..offset + 20]`.
+pub fn XAudio2VoiceState.write_le(s: XAudio2VoiceState, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_VOICE_STATE_SIZE, dst.len())?
+    port_bytes.write_u64_le(mut dst, offset + XVSTATE_OFF_CONTEXT, s.p_current_buffer_context)?
+    port_bytes.write_u32_le(mut dst, offset + XVSTATE_OFF_BUFFERS_QUEUED, s.buffers_queued)?
+    port_bytes.write_u64_le(mut dst, offset + XVSTATE_OFF_SAMPLES_PLAYED, s.samples_played)?
+}
+
+/// Decoded `XAUDIO2_VOICE_DETAILS` (16 bytes packed Win64 wire layout).
+@derive(Copy, Default, Eq, Show)
+pub struct XAudio2VoiceDetails {
+    pub creation_flags: u32 = 0
+    pub active_flags: u32 = 0
+    pub input_channels: u32 = 0
+    pub input_sample_rate: u32 = 0
+}
+
+/// Decode a packed 16-byte `XAUDIO2_VOICE_DETAILS` from `data[offset..offset + 16]`.
+pub fn XAudio2VoiceDetails.read_le(data: [u8], offset: u64) -> XAudio2VoiceDetails fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_VOICE_DETAILS_SIZE, data.len())?
+    XAudio2VoiceDetails {
+        creation_flags: port_bytes.read_u32_le(data, offset + XVDET_OFF_CREATION_FLAGS)?
+        active_flags: port_bytes.read_u32_le(data, offset + XVDET_OFF_ACTIVE_FLAGS)?
+        input_channels: port_bytes.read_u32_le(data, offset + XVDET_OFF_INPUT_CHANNELS)?
+        input_sample_rate: port_bytes.read_u32_le(data, offset + XVDET_OFF_INPUT_SAMPLE_RATE)?
+    }
+}
+
+/// Encode a packed 16-byte `XAUDIO2_VOICE_DETAILS` into `dst[offset..offset + 16]`.
+pub fn XAudio2VoiceDetails.write_le(d: XAudio2VoiceDetails, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_VOICE_DETAILS_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset + XVDET_OFF_CREATION_FLAGS, d.creation_flags)?
+    port_bytes.write_u32_le(mut dst, offset + XVDET_OFF_ACTIVE_FLAGS, d.active_flags)?
+    port_bytes.write_u32_le(mut dst, offset + XVDET_OFF_INPUT_CHANNELS, d.input_channels)?
+    port_bytes.write_u32_le(mut dst, offset + XVDET_OFF_INPUT_SAMPLE_RATE, d.input_sample_rate)?
+}
+
+/// Decoded `XAUDIO2_FILTER_PARAMETERS` (12 bytes packed Win64 wire layout).
+@derive(Copy, Show)
+pub struct XAudio2FilterParameters {
+    pub filter_type: XAudio2FilterType
+    pub frequency: f32
+    pub one_over_q: f32
+}
+
+/// Return the default bypassed XAudio2 filter (`LowPass`, `1.0`, `1.0`).
+pub fn XAudio2FilterParameters.default_params() -> XAudio2FilterParameters {
+    XAudio2FilterParameters {
+        filter_type: .LowPass
+        frequency: XAUDIO2_MAX_FILTER_FREQUENCY
+        one_over_q: 1.0f32
+    }
+}
+
+/// Validate `XAUDIO2_FILTER_PARAMETERS` per the XAudio2 2.9 specification.
+/// `frequency` must be finite and within `[0.0, 1.0]`; for 2-pole SVF types,
+/// `one_over_q` must be finite and within `(0.0, 1.5]` (ignored for 1-pole types).
+pub fn XAudio2FilterParameters.is_valid(p: XAudio2FilterParameters) -> bool {
+    if !std.f32.is_finite(p.frequency) || p.frequency < 0.0f32 || p.frequency > XAUDIO2_MAX_FILTER_FREQUENCY {
+        return false
+    }
+    match p.filter_type {
+        .LowPass | .BandPass | .HighPass | .Notch => {
+            std.f32.is_finite(p.one_over_q) && p.one_over_q > 0.0f32 && p.one_over_q <= XAUDIO2_MAX_FILTER_ONEOVERQ
+        }
+        .LowPassOnePole | .HighPassOnePole => true
+    }
+}
+
+/// Decode a packed 12-byte `XAUDIO2_FILTER_PARAMETERS` from `data[offset..offset + 12]`.
+/// Returns `.None` if the raw `Type` discriminant is outside `0..=5`.
+pub fn XAudio2FilterParameters.read_le(data: [u8], offset: u64) -> Option<XAudio2FilterParameters> {
+    let raw_type = (try port_bytes.read_u32_le(data, offset + XFILT_OFF_TYPE)).ok()?
+    let filter_type = XAudio2FilterType.from_u32(raw_type)?
+    let frequency = (try port_bytes.read_f32_le(data, offset + XFILT_OFF_FREQUENCY)).ok()?
+    let one_over_q = (try port_bytes.read_f32_le(data, offset + XFILT_OFF_ONE_OVER_Q)).ok()?
+    .Some(XAudio2FilterParameters { filter_type, frequency, one_over_q })
+}
+
+/// Encode a packed 12-byte `XAUDIO2_FILTER_PARAMETERS` into `dst[offset..offset + 12]`.
+pub fn XAudio2FilterParameters.write_le(p: XAudio2FilterParameters, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_FILTER_PARAMETERS_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset + XFILT_OFF_TYPE, p.filter_type.to_u32())?
+    port_bytes.write_f32_le(mut dst, offset + XFILT_OFF_FREQUENCY, p.frequency)?
+    port_bytes.write_f32_le(mut dst, offset + XFILT_OFF_ONE_OVER_Q, p.one_over_q)?
+}
+
+/// Convert a cutoff frequency in Hz to the XAudio2 SVF `Frequency` coefficient
+/// `2 * sin(pi * cutoff / sample_rate)`, clamped to `[0.0, 1.0]`.
+pub fn cutoff_hz_to_radians(cutoff_hz: f32, sample_rate: u32) -> f32 {
+    if !std.f32.is_finite(cutoff_hz) || cutoff_hz <= 0.0f32 || sample_rate == 0u32 {
+        return 0.0f32
+    }
+    let ratio = cutoff_hz / sample_rate.to_f32()
+    if ratio >= (1.0f32 / 6.0f32) {
+        return XAUDIO2_MAX_FILTER_FREQUENCY
+    }
+    let c = 2.0f32 * std.f32.sin(std.f32.PI * ratio)
+    std.f32.clamp(c, 0.0f32, XAUDIO2_MAX_FILTER_FREQUENCY)
+}
+
+/// Convert a cutoff frequency in Hz to the XAudio2 1-pole filter coefficient
+/// `1 - exp(-2 * pi * cutoff / sample_rate)`, clamped to `[0.0, 1.0]`.
+pub fn cutoff_hz_to_one_pole(cutoff_hz: f32, sample_rate: u32) -> f32 {
+    if !std.f32.is_finite(cutoff_hz) || cutoff_hz <= 0.0f32 || sample_rate == 0u32 {
+        return 0.0f32
+    }
+    let sr = sample_rate.to_f32()
+    if cutoff_hz >= sr {
+        return XAUDIO2_MAX_FILTER_FREQUENCY
+    }
+    let c = 1.0f32 - std.f32.exp(-std.f32.TAU * cutoff_hz / sr)
+    std.f32.clamp(c, 0.0f32, XAUDIO2_MAX_FILTER_FREQUENCY)
+}
+
+/// Decoded `XAUDIO2_SEND_DESCRIPTOR` (12 bytes packed Win64 wire layout).
+@derive(Copy, Default, Eq, Show)
+pub struct XAudio2SendDescriptor {
+    pub flags: u32 = 0
+    pub p_output_voice: u64 = 0
+}
+
+/// Decode a packed 12-byte Win64 `XAUDIO2_SEND_DESCRIPTOR`.
+pub fn XAudio2SendDescriptor.read_le(data: [u8], offset: u64) -> XAudio2SendDescriptor fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_SEND_DESCRIPTOR_SIZE, data.len())?
+    XAudio2SendDescriptor {
+        flags: port_bytes.read_u32_le(data, offset + XSEND_OFF_FLAGS)?
+        p_output_voice: port_bytes.read_u64_le(data, offset + XSEND_OFF_OUTPUT_VOICE)?
+    }
+}
+
+/// Encode a packed 12-byte Win64 `XAUDIO2_SEND_DESCRIPTOR`.
+pub fn XAudio2SendDescriptor.write_le(d: XAudio2SendDescriptor, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_SEND_DESCRIPTOR_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset + XSEND_OFF_FLAGS, d.flags)?
+    port_bytes.write_u64_le(mut dst, offset + XSEND_OFF_OUTPUT_VOICE, d.p_output_voice)?
+}
+
+/// Decoded `XAUDIO2_VOICE_SENDS` (12 bytes packed Win64 wire layout).
+@derive(Copy, Default, Eq, Show)
+pub struct XAudio2VoiceSends {
+    pub send_count: u32 = 0
+    pub p_sends: u64 = 0
+}
+
+/// Decode a packed 12-byte Win64 `XAUDIO2_VOICE_SENDS`.
+pub fn XAudio2VoiceSends.read_le(data: [u8], offset: u64) -> XAudio2VoiceSends fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_VOICE_SENDS_SIZE, data.len())?
+    XAudio2VoiceSends {
+        send_count: port_bytes.read_u32_le(data, offset + XSENDS_OFF_COUNT)?
+        p_sends: port_bytes.read_u64_le(data, offset + XSENDS_OFF_SENDS)?
+    }
+}
+
+/// Encode a packed 12-byte Win64 `XAUDIO2_VOICE_SENDS`.
+pub fn XAudio2VoiceSends.write_le(s: XAudio2VoiceSends, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_VOICE_SENDS_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset + XSENDS_OFF_COUNT, s.send_count)?
+    port_bytes.write_u64_le(mut dst, offset + XSENDS_OFF_SENDS, s.p_sends)?
+}
+
+/// Decoded `XAUDIO2_PERFORMANCE_DATA` (64 bytes packed Win64 wire layout; `<= 64` bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct XAudio2PerformanceData {
+    pub audio_cycles_since_last_query: u64 = 0
+    pub total_cycles_since_last_query: u64 = 0
+    pub minimum_cycles_per_quantum: u32 = 0
+    pub maximum_cycles_per_quantum: u32 = 0
+    pub memory_usage_in_bytes: u32 = 0
+    pub current_latency_in_samples: u32 = 0
+    pub glitches_since_engine_started: u32 = 0
+    pub active_source_voice_count: u32 = 0
+    pub total_source_voice_count: u32 = 0
+    pub active_submix_voice_count: u32 = 0
+    pub active_resampler_count: u32 = 0
+    pub active_matrix_mix_count: u32 = 0
+    pub active_xma_source_voices: u32 = 0
+    pub active_xma_streams: u32 = 0
+}
+
+/// Decode a packed 64-byte `XAUDIO2_PERFORMANCE_DATA`.
+pub fn XAudio2PerformanceData.read_le(data: [u8], offset: u64) -> XAudio2PerformanceData fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_PERFORMANCE_DATA_SIZE, data.len())?
+    XAudio2PerformanceData {
+        audio_cycles_since_last_query: port_bytes.read_u64_le(data, offset + XPERF_OFF_AUDIO_CYCLES)?
+        total_cycles_since_last_query: port_bytes.read_u64_le(data, offset + XPERF_OFF_TOTAL_CYCLES)?
+        minimum_cycles_per_quantum: port_bytes.read_u32_le(data, offset + XPERF_OFF_MIN_CYCLES)?
+        maximum_cycles_per_quantum: port_bytes.read_u32_le(data, offset + XPERF_OFF_MAX_CYCLES)?
+        memory_usage_in_bytes: port_bytes.read_u32_le(data, offset + XPERF_OFF_MEMORY_BYTES)?
+        current_latency_in_samples: port_bytes.read_u32_le(data, offset + XPERF_OFF_LATENCY_SAMPLES)?
+        glitches_since_engine_started: port_bytes.read_u32_le(data, offset + XPERF_OFF_GLITCHES)?
+        active_source_voice_count: port_bytes.read_u32_le(data, offset + XPERF_OFF_ACTIVE_SOURCES)?
+        total_source_voice_count: port_bytes.read_u32_le(data, offset + XPERF_OFF_TOTAL_SOURCES)?
+        active_submix_voice_count: port_bytes.read_u32_le(data, offset + XPERF_OFF_ACTIVE_SUBMIXES)?
+        active_resampler_count: port_bytes.read_u32_le(data, offset + XPERF_OFF_ACTIVE_RESAMPLERS)?
+        active_matrix_mix_count: port_bytes.read_u32_le(data, offset + XPERF_OFF_ACTIVE_MATRIX_MIXES)?
+        active_xma_source_voices: port_bytes.read_u32_le(data, offset + XPERF_OFF_ACTIVE_XMA_SOURCES)?
+        active_xma_streams: port_bytes.read_u32_le(data, offset + XPERF_OFF_ACTIVE_XMA_STREAMS)?
+    }
+}
+
+/// Encode a packed 64-byte `XAUDIO2_PERFORMANCE_DATA`.
+pub fn XAudio2PerformanceData.write_le(p: XAudio2PerformanceData, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, XAUDIO2_PERFORMANCE_DATA_SIZE, dst.len())?
+    port_bytes.write_u64_le(mut dst, offset + XPERF_OFF_AUDIO_CYCLES, p.audio_cycles_since_last_query)?
+    port_bytes.write_u64_le(mut dst, offset + XPERF_OFF_TOTAL_CYCLES, p.total_cycles_since_last_query)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_MIN_CYCLES, p.minimum_cycles_per_quantum)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_MAX_CYCLES, p.maximum_cycles_per_quantum)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_MEMORY_BYTES, p.memory_usage_in_bytes)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_LATENCY_SAMPLES, p.current_latency_in_samples)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_GLITCHES, p.glitches_since_engine_started)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_ACTIVE_SOURCES, p.active_source_voice_count)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_TOTAL_SOURCES, p.total_source_voice_count)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_ACTIVE_SUBMIXES, p.active_submix_voice_count)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_ACTIVE_RESAMPLERS, p.active_resampler_count)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_ACTIVE_MATRIX_MIXES, p.active_matrix_mix_count)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_ACTIVE_XMA_SOURCES, p.active_xma_source_voices)?
+    port_bytes.write_u32_le(mut dst, offset + XPERF_OFF_ACTIVE_XMA_STREAMS, p.active_xma_streams)?
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory readers/writers (`port_guest_mem`, `align 1`)
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `[base, base + len)` is non-null (when `len > 0`) and
+/// does not wrap `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if base == 0u64 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(base, len)).is_ok()
+}
+
+/// Read `dst.len()` bytes from an arbitrarily aligned guest VA via `port_guest_mem`.
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if n == 0u64 {
+        return true
+    }
+    if !checked_va_span(va, n) {
+        return false
+    }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+/// Write `src` to an arbitrarily aligned guest VA via `port_guest_mem`.
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0u64 {
+        return true
+    }
+    if !checked_va_span(va, n) {
+        return false
+    }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+/// Read an unaligned little-endian `u32` from guest VA `va`.
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(buf, 0))
+}
+
+/// Read an unaligned little-endian `u64` from guest VA `va`.
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf, 0))
+}
+
+/// Read an unaligned little-endian `f32` from guest VA `va`.
+pub fn guest_read_f32(va: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    let bits = guest_read_u32(va)?
+    .Some(std.f32.from_bits(bits))
+}
+
+/// Read an unaligned 16-byte Windows mixed-endian `GUID` from guest VA `va`.
+pub fn guest_read_guid(va: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(port_bytes.Guid.from_le_bytes(buf))
+}
+
+/// Write an unaligned little-endian `u32` to guest VA `va`.
+pub fn guest_write_u32(va: u64, value: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Write an unaligned little-endian `u64` to guest VA `va`.
+pub fn guest_write_u64(va: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Write an unaligned little-endian `f32` to guest VA `va`.
+pub fn guest_write_f32(va: u64, value: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_write_u32(va, std.f32.to_bits(value))
+}
+
+/// Read a packed 18-byte `WAVEFORMATEX` from an arbitrarily aligned guest VA.
+pub fn WaveFormatEx.read_guest(va: u64) -> Option<WaveFormatEx> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 18] = [0u8; 18]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    (try WaveFormatEx.read_le(buf, 0)).ok()
+}
+
+/// Write a packed 18-byte `WAVEFORMATEX` to an arbitrarily aligned guest VA.
+pub fn WaveFormatEx.write_guest(w: WaveFormatEx, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 18] = [0u8; 18]
+    if (try w.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a packed 40-byte `WAVEFORMATEXTENSIBLE` from an arbitrarily aligned guest VA.
+pub fn WaveFormatExtensible.read_guest(va: u64) -> Option<WaveFormatExtensible> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 40] = [0u8; 40]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    (try WaveFormatExtensible.read_le(buf, 0)).ok()
+}
+
+/// Write a packed 40-byte `WAVEFORMATEXTENSIBLE` to an arbitrarily aligned guest VA.
+pub fn WaveFormatExtensible.write_guest(w: WaveFormatExtensible, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 40] = [0u8; 40]
+    if (try w.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a packed 44-byte Win64 `XAUDIO2_BUFFER` from an arbitrarily aligned guest VA.
+pub fn XAudio2Buffer.read_guest(va: u64) -> Option<XAudio2Buffer> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 44] = [0u8; 44]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    (try XAudio2Buffer.read_le(buf, 0)).ok()
+}
+
+/// Write a packed 44-byte Win64 `XAUDIO2_BUFFER` to an arbitrarily aligned guest VA.
+pub fn XAudio2Buffer.write_guest(b: XAudio2Buffer, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 44] = [0u8; 44]
+    if (try b.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a packed 20-byte Win64 `XAUDIO2_VOICE_STATE` from an arbitrarily aligned guest VA.
+pub fn XAudio2VoiceState.read_guest(va: u64) -> Option<XAudio2VoiceState> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 20] = [0u8; 20]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    (try XAudio2VoiceState.read_le(buf, 0)).ok()
+}
+
+/// Write a packed 20-byte Win64 `XAUDIO2_VOICE_STATE` to an arbitrarily aligned guest VA.
+/// When `include_samples_played` is `false` (`XAUDIO2_VOICE_NOSAMPLESPLAYED`), only the
+/// first 12 bytes (`pCurrentBufferContext` and `BuffersQueued`) are written while still
+/// validating the full 20-byte address span.
+pub fn XAudio2VoiceState.write_guest(
+    s: XAudio2VoiceState,
+    va: u64,
+    include_samples_played: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, XAUDIO2_VOICE_STATE_SIZE) {
+        return false
+    }
+    if !include_samples_played {
+        let head: [u8; 12] = [0u8; 12]
+        std.bytes.store_u64_le_slice(mut head, 0, s.p_current_buffer_context)
+        std.bytes.store_u32_le_slice(mut head, 8, s.buffers_queued)
+        return guest_write_exact(va, head)
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    if (try s.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a packed 16-byte `XAUDIO2_VOICE_DETAILS` from an arbitrarily aligned guest VA.
+pub fn XAudio2VoiceDetails.read_guest(va: u64) -> Option<XAudio2VoiceDetails> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    (try XAudio2VoiceDetails.read_le(buf, 0)).ok()
+}
+
+/// Write a packed 16-byte `XAUDIO2_VOICE_DETAILS` to an arbitrarily aligned guest VA.
+pub fn XAudio2VoiceDetails.write_guest(d: XAudio2VoiceDetails, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    if (try d.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a packed 12-byte `XAUDIO2_FILTER_PARAMETERS` from an arbitrarily aligned guest VA.
+pub fn XAudio2FilterParameters.read_guest(va: u64) -> Option<XAudio2FilterParameters> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 12] = [0u8; 12]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    XAudio2FilterParameters.read_le(buf, 0)
+}
+
+/// Write a packed 12-byte `XAUDIO2_FILTER_PARAMETERS` to an arbitrarily aligned guest VA.
+pub fn XAudio2FilterParameters.write_guest(p: XAudio2FilterParameters, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 12] = [0u8; 12]
+    if (try p.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a packed 12-byte Win64 `XAUDIO2_SEND_DESCRIPTOR` from an arbitrarily aligned guest VA.
+pub fn XAudio2SendDescriptor.read_guest(va: u64) -> Option<XAudio2SendDescriptor> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 12] = [0u8; 12]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    (try XAudio2SendDescriptor.read_le(buf, 0)).ok()
+}
+
+/// Write a packed 12-byte Win64 `XAUDIO2_SEND_DESCRIPTOR` to an arbitrarily aligned guest VA.
+pub fn XAudio2SendDescriptor.write_guest(d: XAudio2SendDescriptor, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 12] = [0u8; 12]
+    if (try d.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a packed 12-byte Win64 `XAUDIO2_VOICE_SENDS` from an arbitrarily aligned guest VA.
+pub fn XAudio2VoiceSends.read_guest(va: u64) -> Option<XAudio2VoiceSends> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 12] = [0u8; 12]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    (try XAudio2VoiceSends.read_le(buf, 0)).ok()
+}
+
+/// Write a packed 12-byte Win64 `XAUDIO2_VOICE_SENDS` to an arbitrarily aligned guest VA.
+pub fn XAudio2VoiceSends.write_guest(s: XAudio2VoiceSends, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 12] = [0u8; 12]
+    if (try s.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a packed 64-byte `XAUDIO2_PERFORMANCE_DATA` from an arbitrarily aligned guest VA.
+pub fn XAudio2PerformanceData.read_guest(va: u64) -> Option<XAudio2PerformanceData> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 64] = [0u8; 64]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    (try XAudio2PerformanceData.read_le(buf, 0)).ok()
+}
+
+/// Write a packed 64-byte `XAUDIO2_PERFORMANCE_DATA` to an arbitrarily aligned guest VA.
+pub fn XAudio2PerformanceData.write_guest(p: XAudio2PerformanceData, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 64] = [0u8; 64]
+    if (try p.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read `count` unaligned little-endian `f32` values from guest VA `va`.
+pub fn guest_read_f32_vec(va: u64, count: u64) -> Option<Vec<f32>> needs { port_guest_mem.GuestMemSys } {
+    let byte_len = (try port_bytes.checked_mul_u64(count, 4u64)).ok()?
+    if count > 0u64 && !checked_va_span(va, byte_len) {
+        return .None
+    }
+    let raw = std.bytes.Bytes.zeroed(byte_len)
+    if byte_len > 0u64 && !guest_read_exact(va, mut raw.slice_mut(0, byte_len)) {
+        return .None
+    }
+    let slice = raw.view_of()
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(slice, i * 4u64)))
+    }
+    .Some(move out)
+}
+
+/// Write `values` as unaligned little-endian `f32` values to guest VA `va`.
+pub fn guest_write_f32_slice(va: u64, values: [f32]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let count = values.len()
+    let .Ok(byte_len) = (try port_bytes.checked_mul_u64(count, 4u64)) else { return false }
+    if count > 0u64 && !checked_va_span(va, byte_len) {
+        return false
+    }
+    let raw = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0u64..count {
+        raw.push_u32_le(std.f32.to_bits(values[i]))
+    }
+    guest_write_exact(va, raw.view_of())
+}
+
+/// Encode a signed 32-bit `HRESULT` into Win64 `RAX` (zero-extended 32-bit value).
+pub fn hresult_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
