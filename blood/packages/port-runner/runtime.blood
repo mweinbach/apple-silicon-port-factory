@@ -96,6 +96,7 @@ pub bundle RunnerHostServices = {
     win32_audio.CoreAudioSys,
     port_zlib.Zlib,
     port_metal4.Metal4Ffi,
+    win32_window.WindowAppkitFfi,
 }
 
 /// Non-recursive Win32 and execution service layers provided once per guest run.
@@ -517,6 +518,7 @@ priv struct SharedMeta {
     verbose: bool
     fail_on_unimpl_op: bool
     jit_enabled: bool
+    windowed: bool
     jit_synced_hooks: u64
     limits: RunLimits
     host_calls: u64
@@ -552,6 +554,9 @@ priv struct SharedMeta {
     tp_group_inflight: Map<u64, u64>
     wait_buf_va: u64
     wait_buf_len: u64
+    host_windows: Map<u64, u64>
+    win_to_hwnd: Map<u64, u64>
+    wsa_events: Map<u64, (u64, u32)>
 }
 
 priv linear struct RunnerHandle {
@@ -623,6 +628,7 @@ priv fn destroy_runner_state(
 ) needs {
     port_guest_mem.GuestMemSys,
     port_metal4.Metal4Ffi,
+    win32_window.WindowAppkitFfi,
     std.sys.Fs,
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
@@ -643,6 +649,7 @@ priv fn destroy_runner_state(
     destroy_ext_states(h.ext)
     // 1c. Unmap VFS-backed CRT `_iobuf` slabs and scratch pages before `nt.destroy()`.
     destroy_crt_files(h)
+    destroy_all_host_windows(h)
     // 2. ComShell, Registry, UserGdiAdvapi, Winmm, CRT, Kernel32.
     std.sync.Shared.with_mutex(h.com) { mut slot =>
         if std.mem.take(mut slot) is .Some(st) {
@@ -2624,10 +2631,22 @@ priv fn dispatch_uga_call(
     let .Some(uga) = take_slot_mt(h, SLOT_UGA, h.uga) else {
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant user/gdi/advapi #$id" })
     }
+    if id == win32_user_gdi_advapi.EXPORT_PEEK_MESSAGE_W {
+        maybe_pump_host_events(h, mut uga)
+    }
     let res = win32_user_gdi_advapi.dispatch_by_id(mut uga, id, uga_args)
     put_slot_mt(h, SLOT_UGA, h.uga, move uga)
     match res {
-        .Some(v) => .Continue { rax: v }
+        .Some(v) => {
+            if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W && v != 0u64 {
+                let raw_w = uga_args.arg_u32(6).cast_signed()
+                let raw_h = uga_args.arg_u32(7).cast_signed()
+                maybe_create_host_window(h, v, r8, raw_w, raw_h)
+            } else if id == win32_user_gdi_advapi.EXPORT_DESTROY_WINDOW && v != 0u64 {
+                maybe_destroy_host_window(h, rcx)
+            }
+            .Continue { rax: v }
+        }
         .None => {
             log_unimpl_once(h, "user32.dll!#$id", "")
             .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented user/gdi/advapi #$id" })
@@ -2768,6 +2787,7 @@ priv fn dispatch_host_call(
             put_slot_mt(h, SLOT_WS2, h.ws2, move ws)
             .Continue { rax }
         }
+        .Ws2Ex(exp) => dispatch_ws2_extra(h, exp, rcx, rdx, r8, r9, cpu)
         .FwpSetSocketSecurity => {
             let .Some(ws) = take_slot_mt(h, SLOT_WS2, h.ws2) else {
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ws2_32" })
@@ -3507,6 +3527,7 @@ priv fn make_empty_meta(
     verbose: bool,
     fail_on_unimpl_op: bool,
     jit_enabled: bool,
+    windowed: bool,
     limits: RunLimits,
 ) -> SharedMeta {
     SharedMeta {
@@ -3518,6 +3539,7 @@ priv fn make_empty_meta(
         verbose
         fail_on_unimpl_op
         jit_enabled
+        windowed
         jit_synced_hooks: 0u64
         limits
         host_calls: 0u64
@@ -3551,6 +3573,9 @@ priv fn make_empty_meta(
         tp_group_inflight: Map.new()
         wait_buf_va: 0u64
         wait_buf_len: 0u64
+        host_windows: Map.new()
+        win_to_hwnd: Map.new()
+        wsa_events: Map.new()
     }
 }
 
@@ -3716,8 +3741,14 @@ pub fn run_config(
             }
         }
     }
-    if env.headless is .Some(true) {
-        log_verbose(verbose, "PORT_HEADLESS=1 (M1 is always headless)")
+    let windowed = cfg.windowed ?? match env.headless {
+        .Some(false) => true
+        _ => false
+    }
+    if windowed {
+        log_verbose(verbose, "windowed mode enabled (AppKit/CAMetalLayer via win32-window)")
+    } else if env.headless is .Some(true) {
+        log_verbose(verbose, "PORT_HEADLESS=1 (headless mode; zero AppKit calls)")
     }
 
     // Create `CrtState` first so `_fmode` VA can be registered as `ExportTarget.DataPtr`.
@@ -3942,6 +3973,7 @@ pub fn run_config(
         verbose,
         fail_on_unimpl,
         jit_enabled,
+        windowed,
         limits,
     )
     let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)

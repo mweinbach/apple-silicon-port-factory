@@ -1,0 +1,720 @@
+/// Runner-side `ws2_32.dll` event, address-conversion, `fd_set`, hostname, and
+/// offline `getaddrinfo`/`freeaddrinfo`/`getnameinfo` helpers.
+///
+/// `WSA*Event` routines delegate directly to `win32_kernel32` manual-reset
+/// events and `wait_multiple_unlocked` so `WSACreateEvent` handles interoperate
+/// seamlessly with `WaitForMultipleObjects*` and `CloseHandle`. Remote DNS
+/// lookups honestly return `WSAHOST_NOT_FOUND` (only numeric literals and
+/// `localhost` resolve locally without a host resolver).
+namespace port_runner
+
+pub const WS2_EXTRA_COUNT: u64 = 18u64
+pub const WS2_EXTRA_BASE_OFFSET: u64 = (WS2_SLOT_COUNT + 1u64) * BAND_STRIDE
+
+priv const WS2_AF_UNSPEC: i32 = 0i32
+priv const WS2_AF_INET: i32 = 2i32
+priv const WS2_AF_INET6: i32 = 23i32
+priv const WS2_WSAEFAULT: u32 = 10014u32
+priv const WS2_WSAEINVAL: u32 = 10022u32
+priv const WS2_WSAEOPNOTSUPP: u32 = 10045u32
+priv const WS2_WSAEAFNOSUPPORT: u32 = 10047u32
+priv const WS2_WSAHOST_NOT_FOUND: u32 = 11001u32
+priv const WS2_WSA_WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+priv const WS2_INVALID_SOCKET: u64 = std.u64.MAX
+priv const WS2_NET_EVENTS_BYTES: u64 = 44u64
+priv const WS2_ADDRINFO_BYTES: u64 = 48u64
+
+@repr(u8)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Ws2Extra {
+    WsaCreateEvent
+    WsaCloseEvent
+    WsaSetEvent
+    WsaResetEvent
+    WsaWaitForMultipleEvents
+    WsaEventSelect
+    WsaEnumNetworkEvents
+    WsaFdIsSet
+    InetAddr
+    InetPton
+    InetNtop
+    GetHostName
+    WsaSendDisconnect
+    WsaAddressToStringW
+    WsaStringToAddressW
+    GetAddrInfo
+    FreeAddrInfo
+    GetNameInfo
+}
+
+pub fn ws2_extra_index(e: Ws2Extra) -> u64 {
+    match e {
+        .WsaCreateEvent => 0u64
+        .WsaCloseEvent => 1u64
+        .WsaSetEvent => 2u64
+        .WsaResetEvent => 3u64
+        .WsaWaitForMultipleEvents => 4u64
+        .WsaEventSelect => 5u64
+        .WsaEnumNetworkEvents => 6u64
+        .WsaFdIsSet => 7u64
+        .InetAddr => 8u64
+        .InetPton => 9u64
+        .InetNtop => 10u64
+        .GetHostName => 11u64
+        .WsaSendDisconnect => 12u64
+        .WsaAddressToStringW => 13u64
+        .WsaStringToAddressW => 14u64
+        .GetAddrInfo => 15u64
+        .FreeAddrInfo => 16u64
+        .GetNameInfo => 17u64
+    }
+}
+
+pub fn ws2_extra_from_index(i: u64) -> Option<Ws2Extra> {
+    match i {
+        0u64 => .Some(.WsaCreateEvent)
+        1u64 => .Some(.WsaCloseEvent)
+        2u64 => .Some(.WsaSetEvent)
+        3u64 => .Some(.WsaResetEvent)
+        4u64 => .Some(.WsaWaitForMultipleEvents)
+        5u64 => .Some(.WsaEventSelect)
+        6u64 => .Some(.WsaEnumNetworkEvents)
+        7u64 => .Some(.WsaFdIsSet)
+        8u64 => .Some(.InetAddr)
+        9u64 => .Some(.InetPton)
+        10u64 => .Some(.InetNtop)
+        11u64 => .Some(.GetHostName)
+        12u64 => .Some(.WsaSendDisconnect)
+        13u64 => .Some(.WsaAddressToStringW)
+        14u64 => .Some(.WsaStringToAddressW)
+        15u64 => .Some(.GetAddrInfo)
+        16u64 => .Some(.FreeAddrInfo)
+        17u64 => .Some(.GetNameInfo)
+        _ => .None
+    }
+}
+
+pub fn ws2_extra_name(e: Ws2Extra) -> str {
+    match e {
+        .WsaCreateEvent => "WSACreateEvent"
+        .WsaCloseEvent => "WSACloseEvent"
+        .WsaSetEvent => "WSASetEvent"
+        .WsaResetEvent => "WSAResetEvent"
+        .WsaWaitForMultipleEvents => "WSAWaitForMultipleEvents"
+        .WsaEventSelect => "WSAEventSelect"
+        .WsaEnumNetworkEvents => "WSAEnumNetworkEvents"
+        .WsaFdIsSet => "__WSAFDIsSet"
+        .InetAddr => "inet_addr"
+        .InetPton => "inet_pton"
+        .InetNtop => "inet_ntop"
+        .GetHostName => "gethostname"
+        .WsaSendDisconnect => "WSASendDisconnect"
+        .WsaAddressToStringW => "WSAAddressToStringW"
+        .WsaStringToAddressW => "WSAStringToAddressW"
+        .GetAddrInfo => "getaddrinfo"
+        .FreeAddrInfo => "freeaddrinfo"
+        .GetNameInfo => "getnameinfo"
+    }
+}
+
+pub fn ws2_extra_ordinal(e: Ws2Extra) -> Option<u16> {
+    match e {
+        .InetAddr => .Some(11u16)
+        .GetHostName => .Some(57u16)
+        .WsaFdIsSet => .Some(151u16)
+        _ => .None
+    }
+}
+
+pub fn ws2_extra_va(e: Ws2Extra) -> u64 {
+    BAND_WS2_BASE + WS2_EXTRA_BASE_OFFSET + ws2_extra_index(e) * BAND_STRIDE
+}
+
+priv fn parse_ipv4_octets(s: [u8]) -> Option<[u8; 4]> {
+    let out: [u8; 4] = [0u8; 4]
+    let part: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    if n == 0u64 || n > 15u64 { return .None }
+    while part < 4u64 {
+        let start = i
+        let val: u32 = 0u32
+        while i < n && s[i] >= '0' && s[i] <= '9' {
+            val = val * 10u32 + (s[i] - '0').to_u32()
+            if val > 255u32 { return .None }
+            i += 1u64
+        }
+        if i == start { return .None }
+        if i - start > 1u64 && s[start] == '0' { return .None }
+        out[part] = val.to_u8()
+        part += 1u64
+        if part < 4u64 {
+            if i >= n || s[i] != '.' { return .None }
+            i += 1u64
+        }
+    }
+    if i != n { return .None }
+    .Some(out)
+}
+
+priv fn format_ipv4_str(a: [u8; 4]) -> str {
+    "${a[0]}.${a[1]}.${a[2]}.${a[3]}"
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u16> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u16()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u16() + 10u16) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u16() + 10u16) }
+    .None
+}
+
+priv fn parse_ipv6_bytes(s: [u8]) -> Option<[u8; 16]> {
+    let n = s.len()
+    if n < 2u64 || n > 45u64 { return .None }
+    let left: [u16; 8] = [0u16; 8]
+    let right: [u16; 8] = [0u16; 8]
+    let nl: u64 = 0u64
+    let nr: u64 = 0u64
+    let seen_dc = false
+    let i: u64 = 0u64
+    if s[0u64] == ':' {
+        if s[1u64] != ':' { return .None }
+        seen_dc = true
+        i = 2u64
+    }
+    while i < n {
+        if s[i] == ':' {
+            if seen_dc { return .None }
+            seen_dc = true
+            i += 1u64
+            continue
+        }
+        let start = i
+        let val: u16 = 0u16
+        let digits: u64 = 0u64
+        while i < n {
+            let .Some(d) = parse_hex_nibble(s[i]) else { break }
+            digits += 1u64
+            if digits > 4u64 { return .None }
+            val = (val << 4u16) | d
+            i += 1u64
+        }
+        if digits == 0u64 { return .None }
+        if i < n && s[i] == '.' {
+            // Embedded IPv4 tail.
+            let .Some(v4) = parse_ipv4_octets(s[start..n]) else { return .None }
+            let hi = (v4[0].to_u16() << 8u16) | v4[1].to_u16()
+            let lo = (v4[2].to_u16() << 8u16) | v4[3].to_u16()
+            if seen_dc {
+                if nr + 2u64 > 8u64 { return .None }
+                right[nr] = hi; right[nr + 1u64] = lo; nr += 2u64
+            } else {
+                if nl + 2u64 > 8u64 { return .None }
+                left[nl] = hi; left[nl + 1u64] = lo; nl += 2u64
+            }
+            break
+        }
+        if seen_dc {
+            if nr >= 8u64 { return .None }
+            right[nr] = val; nr += 1u64
+        } else {
+            if nl >= 8u64 { return .None }
+            left[nl] = val; nl += 1u64
+        }
+        if i < n {
+            if s[i] != ':' { return .None }
+            i += 1u64
+            if i == n { return .None }
+        }
+    }
+    if seen_dc {
+        if nl + nr >= 8u64 { return .None }
+    } else if nl != 8u64 {
+        return .None
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for k in 0u64..nl {
+        out[k * 2u64] = (left[k] >> 8u16).to_u8()
+        out[k * 2u64 + 1u64] = (left[k] & 0xFFu16).to_u8()
+    }
+    let rbase = 8u64 - nr
+    for k in 0u64..nr {
+        out[(rbase + k) * 2u64] = (right[k] >> 8u16).to_u8()
+        out[(rbase + k) * 2u64 + 1u64] = (right[k] & 0xFFu16).to_u8()
+    }
+    .Some(out)
+}
+
+priv fn push_hex_u16(mut s: str, v: u16) {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    if v == 0u16 {
+        s.push("0")
+        return
+    }
+    let started = false
+    let shift: u32 = 12u32
+    loop {
+        let nib = ((v.to_u32() >> shift) & 0xFu32).to_u64()
+        if nib != 0u64 || started {
+            started = true
+            std.text.push_scalar(mut s, hex[nib].to_u32())
+        }
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+}
+
+priv fn format_ipv6_str(b: [u8; 16]) -> str {
+    let words: [u16; 8] = [0u16; 8]
+    for k in 0u64..8u64 {
+        words[k] = (b[k * 2u64].to_u16() << 8u16) | b[k * 2u64 + 1u64].to_u16()
+    }
+    // Longest zero run >= 2.
+    let best_s: u64 = 0u64
+    let best_l: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if words[i] == 0u16 {
+            let j = i
+            while j < 8u64 && words[j] == 0u16 { j += 1u64 }
+            if j - i >= 2u64 && j - i > best_l {
+                best_s = i
+                best_l = j - i
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    let out: str = ""
+    let k: u64 = 0u64
+    while k < 8u64 {
+        if best_l >= 2u64 && k == best_s {
+            out.push("::")
+            k += best_l
+            continue
+        }
+        if k > 0u64 && !(best_l >= 2u64 && k == best_s + best_l) {
+            out.push(":")
+        }
+        push_hex_u16(mut out, words[k])
+        k += 1u64
+    }
+    out
+}
+
+priv fn eq_ascii_ci(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a[i]
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn parse_port_str(s: [u8]) -> Option<u16> {
+    if s.is_empty() { return .Some(0u16) }
+    if eq_ascii_ci(s, "http") { return .Some(80u16) }
+    if eq_ascii_ci(s, "https") { return .Some(443u16) }
+    let v: u32 = 0u32
+    for b in s {
+        if b < '0' || b > '9' { return .None }
+        v = v * 10u32 + (b - '0').to_u32()
+        if v > 65535u32 { return .None }
+    }
+    .Some(v.to_u16())
+}
+
+priv fn alloc_addrinfo_v4(
+    oct: [u8; 4],
+    port_be: u16,
+    socktype: i32,
+    proto: i32,
+    next_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let node = win32_crt.CrtAllocator.alloc(WS2_ADDRINFO_BYTES, true)
+    if node == 0u64 { return 0u64 }
+    let sa = win32_crt.CrtAllocator.alloc(16u64, true)
+    if sa == 0u64 {
+        let _ = win32_crt.CrtAllocator.free(node)
+        return 0u64
+    }
+    port_guest_mem.GuestMemSys.wr_u16(sa + 0u64, WS2_AF_INET.to_u16())
+    port_guest_mem.GuestMemSys.wr_u16(sa + 2u64, port_be)
+    let _ = (try port_guest_mem.write_from(sa + 4u64, oct)).is_ok()
+    port_guest_mem.GuestMemSys.wr_u32(node + 4u64, WS2_AF_INET.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(node + 8u64, socktype.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(node + 12u64, proto.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(node + 16u64, 16u64)
+    port_guest_mem.GuestMemSys.wr_u64(node + 32u64, sa)
+    port_guest_mem.GuestMemSys.wr_u64(node + 40u64, next_va)
+    node
+}
+
+priv fn dispatch_ws2_extra(
+    h: RunnerHandle,
+    exp: Ws2Extra,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    match exp {
+        .WsaCreateEvent => {
+            let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else { return .Continue { rax: 0u64 } }
+            let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
+                put_slot_mt(h, SLOT_K32, h.k32, move k32)
+                return .Continue { rax: 0u64 }
+            }
+            let ev = win32_kernel32.create_event_w(mut k32, mut nt, 0u64, 1u32, 0u32, 0u64)
+            put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            .Continue { rax: ev }
+        }
+        .WsaCloseEvent => {
+            let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return .Continue { rax: 0u64 } }
+            let ok = win32_kernel32.close_handle(mut nt, rcx)
+            put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            .Continue { rax: ok.to_u64() }
+        }
+        .WsaSetEvent => {
+            let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return .Continue { rax: 0u64 } }
+            let ok = win32_kernel32.set_event(nt, rcx)
+            put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            .Continue { rax: ok.to_u64() }
+        }
+        .WsaResetEvent => {
+            let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return .Continue { rax: 0u64 } }
+            let ok = win32_kernel32.reset_event(nt, rcx)
+            put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            .Continue { rax: ok.to_u64() }
+        }
+        .WsaWaitForMultipleEvents => {
+            let count = (rcx & 0xFFFF_FFFFu64).to_u32()
+            let wait_all = (r8 & 0xFFFF_FFFFu64).to_u32()
+            let timeout = (r9 & 0xFFFF_FFFFu64).to_u32()
+            let alertable = ((x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+            if count == 0u32 || rdx == 0u64 {
+                win32_ws2.wsa_set_last_error(WS2_WSAEINVAL)
+                return .Continue { rax: WS2_WSA_WAIT_FAILED.to_u64() }
+            }
+            match wait_multiple_unlocked(h, count, rdx, wait_all, timeout, alertable) {
+                .Done(rc) => .Continue { rax: rc.to_u64() }
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in WSAWaitForMultipleEvents" })
+                .Exiting => .Stop(.ThreadExit { code: 0u32 })
+            }
+        }
+        .WsaEventSelect => {
+            if rcx == WS2_INVALID_SOCKET {
+                win32_ws2.wsa_set_last_error(10038u32)
+                return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+            }
+            let mask = (r8 & 0xFFFF_FFFFu64).to_u32()
+            std.sync.Shared.with_mutex(h.meta) { mut m =>
+                if mask == 0u32 || rdx == 0u64 {
+                    let _ = m.wsa_events.remove(rcx)
+                } else {
+                    m.wsa_events.insert(rcx, (rdx, mask))
+                }
+            }
+            .Continue { rax: 0u64 }
+        }
+        .WsaEnumNetworkEvents => {
+            if rcx == WS2_INVALID_SOCKET {
+                win32_ws2.wsa_set_last_error(10038u32)
+                return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+            }
+            if r8 != 0u64 {
+                let _ = (try port_guest_mem.zero(r8, WS2_NET_EVENTS_BYTES)).is_ok()
+            }
+            if rdx != 0u64 {
+                if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {
+                    let _ = win32_kernel32.reset_event(nt, rdx)
+                    put_slot_mt(h, SLOT_NT, h.nt, move nt)
+                }
+            }
+            .Continue { rax: 0u64 }
+        }
+        .WsaFdIsSet => {
+            if rdx == 0u64 { return .Continue { rax: 0u64 } }
+            let cnt = port_guest_mem.GuestMemSys.rd_u32(rdx).to_u64()
+            let lim = std.num.min(cnt, 4096u64)
+            let i: u64 = 0u64
+            while i < lim {
+                if port_guest_mem.GuestMemSys.rd_u64(rdx + 8u64 + i * 8u64) == rcx {
+                    return .Continue { rax: 1u64 }
+                }
+                i += 1u64
+            }
+            .Continue { rax: 0u64 }
+        }
+        .InetAddr => {
+            if rcx == 0u64 { return .Continue { rax: 0xFFFF_FFFFu64 } }
+            let .Ok(raw) = try win32_rt_base.read_cstr_bytes(rcx, 64u64) else {
+                return .Continue { rax: 0xFFFF_FFFFu64 }
+            }
+            match parse_ipv4_octets(raw.view_of()) {
+                .Some(o) => {
+                    let v = o[0].to_u32() | (o[1].to_u32() << 8u32) | (o[2].to_u32() << 16u32) | (o[3].to_u32() << 24u32)
+                    .Continue { rax: v.to_u64() }
+                }
+                .None => .Continue { rax: 0xFFFF_FFFFu64 }
+            }
+        }
+        .InetPton => {
+            let af = (rcx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if rdx == 0u64 || r8 == 0u64 {
+                win32_ws2.wsa_set_last_error(WS2_WSAEFAULT)
+                return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+            }
+            let .Ok(raw) = try win32_rt_base.read_cstr_bytes(rdx, 64u64) else { return .Continue { rax: 0u64 } }
+            if af == WS2_AF_INET {
+                let .Some(o) = parse_ipv4_octets(raw.view_of()) else { return .Continue { rax: 0u64 } }
+                let _ = (try port_guest_mem.write_from(r8, o)).is_ok()
+                return .Continue { rax: 1u64 }
+            }
+            if af == WS2_AF_INET6 {
+                let .Some(b) = parse_ipv6_bytes(raw.view_of()) else { return .Continue { rax: 0u64 } }
+                let _ = (try port_guest_mem.write_from(r8, b)).is_ok()
+                return .Continue { rax: 1u64 }
+            }
+            win32_ws2.wsa_set_last_error(WS2_WSAEAFNOSUPPORT)
+            .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+        }
+        .InetNtop => {
+            let af = (rcx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if rdx == 0u64 || r8 == 0u64 || r9 == 0u64 {
+                win32_ws2.wsa_set_last_error(WS2_WSAEINVAL)
+                return .Continue { rax: 0u64 }
+            }
+            let text: str = if af == WS2_AF_INET {
+                let o: [u8; 4] = [0u8; 4]
+                if (try port_guest_mem.read_into(rdx, mut o)).is_err() { return .Continue { rax: 0u64 } }
+                format_ipv4_str(o)
+            } else if af == WS2_AF_INET6 {
+                let b: [u8; 16] = [0u8; 16]
+                if (try port_guest_mem.read_into(rdx, mut b)).is_err() { return .Continue { rax: 0u64 } }
+                format_ipv6_str(b)
+            } else {
+                win32_ws2.wsa_set_last_error(WS2_WSAEAFNOSUPPORT)
+                return .Continue { rax: 0u64 }
+            }
+            let bytes = std.bytes.of_str(text)
+            if bytes.len() + 1u64 > r9 {
+                win32_ws2.wsa_set_last_error(WS2_WSAEINVAL)
+                return .Continue { rax: 0u64 }
+            }
+            let _ = (try port_guest_mem.write_from(r8, bytes.view_of())).is_ok()
+            port_guest_mem.GuestMemSys.wr_u8(r8 + bytes.len(), 0u8)
+            .Continue { rax: r8 }
+        }
+        .GetHostName => {
+            let cap = (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if rcx == 0u64 || cap < 10i32 {
+                win32_ws2.wsa_set_last_error(WS2_WSAEFAULT)
+                return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+            }
+            let hn = std.bytes.of_str("localhost\0")
+            let _ = (try port_guest_mem.write_from(rcx, hn.view_of())).is_ok()
+            .Continue { rax: 0u64 }
+        }
+        .WsaSendDisconnect => {
+            if rdx != 0u64 {
+                win32_ws2.wsa_set_last_error(WS2_WSAEOPNOTSUPP)
+                return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+            }
+            .Continue { rax: 0u64 }
+        }
+        .WsaAddressToStringW => {
+            let sa_va = rcx
+            let sa_len = (rdx & 0xFFFF_FFFFu64).to_u32()
+            let dst_va = r9
+            let plen_va = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+            if sa_va == 0u64 || plen_va == 0u64 || sa_len < 16u32 {
+                win32_ws2.wsa_set_last_error(WS2_WSAEINVAL)
+                return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+            }
+            let fam = port_guest_mem.GuestMemSys.rd_u16(sa_va).to_i32()
+            let port_be = port_guest_mem.GuestMemSys.rd_u16(sa_va + 2u64)
+            let port = ((port_be & 0xFFu16) << 8u16) | (port_be >> 8u16)
+            let out_s: str = if fam == WS2_AF_INET {
+                let o: [u8; 4] = [0u8; 4]
+                let _ = (try port_guest_mem.read_into(sa_va + 4u64, mut o)).is_ok()
+                if port != 0u16 { "${format_ipv4_str(o)}:$port" } else { format_ipv4_str(o) }
+            } else if fam == WS2_AF_INET6 && sa_len >= 28u32 {
+                let b: [u8; 16] = [0u8; 16]
+                let _ = (try port_guest_mem.read_into(sa_va + 8u64, mut b)).is_ok()
+                if port != 0u16 { "[${format_ipv6_str(b)}]:$port" } else { format_ipv6_str(b) }
+            } else {
+                win32_ws2.wsa_set_last_error(WS2_WSAEAFNOSUPPORT)
+                return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+            }
+            let enc = win32_rt_base.utf8_to_utf16le_z(out_s)
+            let need_u = (enc.len() / 2u64).to_u32()
+            let have_u = port_guest_mem.GuestMemSys.rd_u32(plen_va)
+            port_guest_mem.GuestMemSys.wr_u32(plen_va, need_u)
+            if dst_va == 0u64 || have_u < need_u {
+                win32_ws2.wsa_set_last_error(WS2_WSAEFAULT)
+                return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+            }
+            let _ = (try port_guest_mem.write_from(dst_va, enc.view_of())).is_ok()
+            .Continue { rax: 0u64 }
+        }
+        .WsaStringToAddressW => {
+            let str_va = rcx
+            let af = (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            let sa_va = r9
+            let plen_va = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+            if str_va == 0u64 || sa_va == 0u64 || plen_va == 0u64 {
+                win32_ws2.wsa_set_last_error(WS2_WSAEINVAL)
+                return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+            }
+            let .Ok(s) = try win32_rt_base.read_wstr_u16_lossy(str_va, 128u64) else {
+                win32_ws2.wsa_set_last_error(WS2_WSAEINVAL)
+                return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+            }
+            let raw = std.bytes.of_str(s)
+            let have = port_guest_mem.GuestMemSys.rd_u32(plen_va).cast_signed()
+            if af == WS2_AF_INET {
+                if have < 16i32 {
+                    port_guest_mem.GuestMemSys.wr_u32(plen_va, 16u32)
+                    win32_ws2.wsa_set_last_error(WS2_WSAEFAULT)
+                    return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+                }
+                let .Some(o) = parse_ipv4_octets(raw.view_of()) else {
+                    win32_ws2.wsa_set_last_error(WS2_WSAEINVAL)
+                    return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+                }
+                let _ = (try port_guest_mem.zero(sa_va, 16u64)).is_ok()
+                port_guest_mem.GuestMemSys.wr_u16(sa_va, WS2_AF_INET.to_u16())
+                let _ = (try port_guest_mem.write_from(sa_va + 4u64, o)).is_ok()
+                port_guest_mem.GuestMemSys.wr_u32(plen_va, 16u32)
+                return .Continue { rax: 0u64 }
+            }
+            if af == WS2_AF_INET6 {
+                if have < 28i32 {
+                    port_guest_mem.GuestMemSys.wr_u32(plen_va, 28u32)
+                    win32_ws2.wsa_set_last_error(WS2_WSAEFAULT)
+                    return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+                }
+                let .Some(b) = parse_ipv6_bytes(raw.view_of()) else {
+                    win32_ws2.wsa_set_last_error(WS2_WSAEINVAL)
+                    return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+                }
+                let _ = (try port_guest_mem.zero(sa_va, 28u64)).is_ok()
+                port_guest_mem.GuestMemSys.wr_u16(sa_va, WS2_AF_INET6.to_u16())
+                let _ = (try port_guest_mem.write_from(sa_va + 8u64, b)).is_ok()
+                port_guest_mem.GuestMemSys.wr_u32(plen_va, 28u32)
+                return .Continue { rax: 0u64 }
+            }
+            win32_ws2.wsa_set_last_error(WS2_WSAEAFNOSUPPORT)
+            .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+        }
+        .GetAddrInfo => {
+            let node_va = rcx
+            let serv_va = rdx
+            let hints_va = r8
+            let res_va = r9
+            if res_va == 0u64 {
+                win32_ws2.wsa_set_last_error(WS2_WSAEINVAL)
+                return .Continue { rax: WS2_WSAEINVAL.to_u64() }
+            }
+            port_guest_mem.GuestMemSys.wr_u64(res_va, 0u64)
+            let flags = if hints_va != 0u64 { port_guest_mem.GuestMemSys.rd_u32(hints_va) } else { 0u32 }
+            let fam = if hints_va != 0u64 { port_guest_mem.GuestMemSys.rd_u32(hints_va + 4u64).cast_signed() } else { WS2_AF_UNSPEC }
+            let stype = if hints_va != 0u64 { port_guest_mem.GuestMemSys.rd_u32(hints_va + 8u64).cast_signed() } else { 1i32 }
+            let proto = if hints_va != 0u64 { port_guest_mem.GuestMemSys.rd_u32(hints_va + 12u64).cast_signed() } else { 0i32 }
+            let eff_st = if stype == 0i32 { 1i32 } else { stype }
+            let port: u16 = if serv_va != 0u64 {
+                let .Ok(sb) = try win32_rt_base.read_cstr_bytes(serv_va, 32u64) else {
+                    return .Continue { rax: WS2_WSAEINVAL.to_u64() }
+                }
+                let .Some(p) = parse_port_str(sb.view_of()) else {
+                    return .Continue { rax: WS2_WSAHOST_NOT_FOUND.to_u64() }
+                }
+                p
+            } else {
+                0u16
+            }
+            let port_be = ((port & 0xFFu16) << 8u16) | (port >> 8u16)
+            let oct: Option<[u8; 4]> = if node_va == 0u64 {
+                if (flags & 1u32) != 0u32 { .Some([0u8, 0u8, 0u8, 0u8]) } else { .Some([127u8, 0u8, 0u8, 1u8]) }
+            } else {
+                let .Ok(nb) = try win32_rt_base.read_cstr_bytes(node_va, 256u64) else {
+                    return .Continue { rax: WS2_WSAHOST_NOT_FOUND.to_u64() }
+                }
+                if eq_ascii_ci(nb.view_of(), "localhost") {
+                    .Some([127u8, 0u8, 0u8, 1u8])
+                } else {
+                    parse_ipv4_octets(nb.view_of())
+                }
+            }
+            if oct is .Some(o) && (fam == WS2_AF_UNSPEC || fam == WS2_AF_INET) {
+                let ai = alloc_addrinfo_v4(o, port_be, eff_st, proto, 0u64)
+                if ai == 0u64 { return .Continue { rax: 8u64 } }
+                port_guest_mem.GuestMemSys.wr_u64(res_va, ai)
+                return .Continue { rax: 0u64 }
+            }
+            win32_ws2.wsa_set_last_error(WS2_WSAHOST_NOT_FOUND)
+            .Continue { rax: WS2_WSAHOST_NOT_FOUND.to_u64() }
+        }
+        .FreeAddrInfo => {
+            let cur = rcx
+            let guard: u64 = 0u64
+            while cur != 0u64 && guard < 1024u64 {
+                let canon = port_guest_mem.GuestMemSys.rd_u64(cur + 24u64)
+                let sa = port_guest_mem.GuestMemSys.rd_u64(cur + 32u64)
+                let next = port_guest_mem.GuestMemSys.rd_u64(cur + 40u64)
+                if canon != 0u64 { let _ = win32_crt.CrtAllocator.free(canon) }
+                if sa != 0u64 { let _ = win32_crt.CrtAllocator.free(sa) }
+                let _ = win32_crt.CrtAllocator.free(cur)
+                cur = next
+                guard += 1u64
+            }
+            .Continue { rax: 0u64 }
+        }
+        .GetNameInfo => {
+            let sa_va = rcx
+            let sa_len = (rdx & 0xFFFF_FFFFu64).to_u32()
+            let host_va = r8
+            let host_len = r9 & 0xFFFF_FFFFu64
+            let serv_va = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+            let serv_len = ((x86_exec.read_win64_arg(cpu, 5u64) ?? 0u64) & 0xFFFF_FFFFu64)
+            if sa_va == 0u64 || sa_len < 16u32 {
+                return .Continue { rax: WS2_WSAEINVAL.to_u64() }
+            }
+            let fam = port_guest_mem.GuestMemSys.rd_u16(sa_va).to_i32()
+            let port_be = port_guest_mem.GuestMemSys.rd_u16(sa_va + 2u64)
+            let port = ((port_be & 0xFFu16) << 8u16) | (port_be >> 8u16)
+            if host_va != 0u64 && host_len > 0u64 {
+                let hs: str = if fam == WS2_AF_INET {
+                    let o: [u8; 4] = [0u8; 4]
+                    let _ = (try port_guest_mem.read_into(sa_va + 4u64, mut o)).is_ok()
+                    format_ipv4_str(o)
+                } else if fam == WS2_AF_INET6 && sa_len >= 28u32 {
+                    let b: [u8; 16] = [0u8; 16]
+                    let _ = (try port_guest_mem.read_into(sa_va + 8u64, mut b)).is_ok()
+                    format_ipv6_str(b)
+                } else {
+                    return .Continue { rax: WS2_WSAEAFNOSUPPORT.to_u64() }
+                }
+                let hb = std.bytes.of_str(hs)
+                if hb.len() + 1u64 > host_len { return .Continue { rax: WS2_WSAEFAULT.to_u64() } }
+                let _ = (try port_guest_mem.write_from(host_va, hb.view_of())).is_ok()
+                port_guest_mem.GuestMemSys.wr_u8(host_va + hb.len(), 0u8)
+            }
+            if serv_va != 0u64 && serv_len > 0u64 {
+                let ps = "$port"
+                let pb = std.bytes.of_str(ps)
+                if pb.len() + 1u64 > serv_len { return .Continue { rax: WS2_WSAEFAULT.to_u64() } }
+                let _ = (try port_guest_mem.write_from(serv_va, pb.view_of())).is_ok()
+                port_guest_mem.GuestMemSys.wr_u8(serv_va + pb.len(), 0u8)
+            }
+            .Continue { rax: 0u64 }
+        }
+    }
+}

@@ -38,6 +38,7 @@ pub enum DispatchTarget {
     Winmm(win32_winmm.Export)
     UserGdiAdvapi(u32)
     Ws2(win32_ws2.Ws2Export)
+    Ws2Ex(Ws2Extra)
     FwpSetSocketSecurity
     Registry(win32_registry.Export)
     ComShell(u32)
@@ -235,6 +236,11 @@ pub fn resolve_dispatch_va(va: u64) -> Option<DispatchTarget> {
     if va == BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE {
         return .Some(.FwpSetSocketSecurity)
     }
+    if band_slot(va, BAND_WS2_BASE + WS2_EXTRA_BASE_OFFSET, WS2_EXTRA_COUNT) is .Some(i) {
+        if ws2_extra_from_index(i) is .Some(e) {
+            return .Some(.Ws2Ex(e))
+        }
+    }
     if band_slot(va, BAND_REGISTRY_BASE, win32_registry.REGISTRY_EXPORT_COUNT) is .Some(i) {
         if win32_registry.Export.from_index(i) is .Some(e) {
             return .Some(.Registry(e))
@@ -270,6 +276,7 @@ pub fn dispatch_target_label(target: DispatchTarget) -> str {
             }
         }
         .Ws2(exp) => "ws2_32.dll!${exp.name()}"
+        .Ws2Ex(exp) => "ws2_32.dll!${ws2_extra_name(exp)}"
         .FwpSetSocketSecurity => "fwpuclnt.dll!WSASetSocketSecurity"
         .Registry(exp) => "advapi32.dll!${exp.name()}"
         .ComShell(id) => {
@@ -449,6 +456,15 @@ pub fn register_builtin_bands_with_msvcp(
     }
     let fwp_va = BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE
     reg.register_export("fwpuclnt.dll", .Name("WSASetSocketSecurity"), .FnPtr(fwp_va))
+    for i in 0u64..WS2_EXTRA_COUNT {
+        if ws2_extra_from_index(i) is .Some(exp) {
+            let eva = ws2_extra_va(exp)
+            reg.register_export("ws2_32.dll", .Name(ws2_extra_name(exp)), .FnPtr(eva))
+            if ws2_extra_ordinal(exp) is .Some(ord) {
+                reg.register_export("ws2_32.dll", .Ordinal(ord), .FnPtr(eva))
+            }
+        }
+    }
     try {
         win32_registry.register_exports_at(mut reg, BAND_REGISTRY_BASE, BAND_STRIDE)?
     } catch {
@@ -745,6 +761,15 @@ pub fn register_mapper_builtin_exports_with_msvcp(
         }
     }
     append_builtin_export(mut lists, "fwpuclnt.dll", port_builtin_pe.ImageExport.code("WSASetSocketSecurity", BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE))
+    for i in 0u64..WS2_EXTRA_COUNT {
+        if ws2_extra_from_index(i) is .Some(exp) {
+            let eva = ws2_extra_va(exp)
+            match ws2_extra_ordinal(exp) {
+                .Some(ord) => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(ws2_extra_name(exp)), [ord], eva))
+                .None => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code(ws2_extra_name(exp), eva))
+            }
+        }
+    }
 
     // 7. advapi32.dll (21 Reg*) + kernelbase.dll (19 Reg*)
     for i in 0u64..win32_registry.REGISTRY_EXPORT_COUNT {
@@ -829,6 +854,9 @@ priv fn all_dispatch_vas() -> Vec<u64> {
         out.push(BAND_WS2_BASE + i * BAND_STRIDE)
     }
     out.push(BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE)
+    for i in 0u64..WS2_EXTRA_COUNT {
+        out.push(BAND_WS2_BASE + WS2_EXTRA_BASE_OFFSET + i * BAND_STRIDE)
+    }
     for i in 0u64..win32_registry.REGISTRY_EXPORT_COUNT {
         out.push(BAND_REGISTRY_BASE + i * BAND_STRIDE)
     }

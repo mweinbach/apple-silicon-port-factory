@@ -1,0 +1,155 @@
+/// Optional AppKit/QuartzCore `NSWindow` + `CAMetalLayer` bridge for
+/// `port-runner` backed by `win32_window`.
+///
+/// Activated strictly when `--window` or `PORT_HEADLESS=0` is requested (default
+/// is headless). While headless (or when no window has been created), zero
+/// `WindowAppkitFfi` calls are issued so tests and headless runs stay completely
+/// AppKit-free at runtime.
+namespace port_runner
+
+priv const CW_USEDEFAULT_I32: i32 = -2147483648i32
+
+priv fn lookup_host_window(h: RunnerHandle, hwnd: u64) -> Option<u64> {
+    if hwnd == 0u64 { return .None }
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if !m.windowed { return .None }
+        m.host_windows.lookup(hwnd)
+    }
+}
+
+priv fn maybe_create_host_window(
+    h: RunnerHandle,
+    hwnd: u64,
+    title_va: u64,
+    raw_w: i32,
+    raw_h: i32,
+) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    if hwnd == 0u64 { return }
+    let windowed = std.sync.Shared.with_mutex(h.meta) { mut m => m.windowed }
+    if !windowed { return }
+    if !win32_window.is_main_thread() || !win32_window.has_gui_session() {
+        return
+    }
+    let title = if title_va != 0u64 {
+        (try win32_rt_base.read_wstr_u16_lossy(title_va, 256u64)).ok() ?? "port-runner"
+    } else {
+        "port-runner"
+    }
+    let w: u32 = if raw_w <= 0i32 || raw_w == CW_USEDEFAULT_I32 { 1280u32 } else { raw_w.cast_unsigned() }
+    let ht: u32 = if raw_h <= 0i32 || raw_h == CW_USEDEFAULT_I32 { 720u32 } else { raw_h.cast_unsigned() }
+    let cfg = win32_window.WindowConfig.new(title, w, ht)
+    match (try win32_window.Window.create(cfg)) {
+        .Ok(win) => {
+            let raw = win.raw()
+            std.sync.Shared.with_mutex(h.meta) { mut m =>
+                m.host_windows.insert(hwnd, raw)
+                m.win_to_hwnd.insert(raw, hwnd)
+            }
+            let _ = (try win.set_visible(true)).is_ok()
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn maybe_destroy_host_window(
+    h: RunnerHandle,
+    hwnd: u64,
+) needs { win32_window.WindowAppkitFfi } {
+    if hwnd == 0u64 { return }
+    let raw_opt: Option<u64> = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if !m.windowed { return Option<u64>.None }
+        if m.host_windows.remove(hwnd) is .Some(r) {
+            let _ = m.win_to_hwnd.remove(r)
+            return .Some(r)
+        }
+        .None
+    }
+    if raw_opt is .Some(raw) {
+        let _ = (try win32_window.Window.from_raw(raw).destroy()).is_ok()
+    }
+}
+
+priv fn destroy_all_host_windows(
+    h: RunnerHandle,
+) needs { win32_window.WindowAppkitFfi } {
+    let raws: Vec<u64> = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if m.host_windows.is_empty() { return [] }
+        let out: Vec<u64> = []
+        for k in m.win_to_hwnd.keys_view() {
+            out.push(k)
+        }
+        m.host_windows = Map.new()
+        m.win_to_hwnd = Map.new()
+        out
+    }
+    for raw in raws {
+        let _ = (try win32_window.Window.from_raw(raw).destroy()).is_ok()
+    }
+}
+
+priv fn maybe_pump_host_events(
+    h: RunnerHandle,
+    mut uga: win32_user_gdi_advapi.UserGdiAdvapiState,
+) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    let active = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        m.windowed && !m.host_windows.is_empty()
+    }
+    if !active || !win32_window.is_main_thread() {
+        return
+    }
+    let _ = (try win32_window.pump_events(64u32)).is_ok()
+    let .Ok(polled) = try win32_window.poll_events(64u32) else { return }
+    for ev in polled.events {
+        let wraw = ev.window.raw()
+        let hwnd_opt = std.sync.Shared.with_mutex(h.meta) { mut m => m.win_to_hwnd.lookup(wraw) }
+        if hwnd_opt is .Some(hwnd) {
+            if win32_window.event_to_win32(ev) is .Some(wm) {
+                let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, hwnd, wm.msg, wm.wparam, wm.lparam)
+            }
+        }
+    }
+}
+
+/// DXGI swapchain surface hook bridging `HWND` queries to live `win32_window`
+/// backing metrics and borderless fullscreen when `--window` / `PORT_HEADLESS=0`
+/// is active (headless no-op returning `(0, 0)` / `false` otherwise).
+priv layer RunnerDxgiSurfaceHook(
+    move h: RunnerHandle,
+): win32_dxgi.DxgiSurfaceHook needs { win32_window.WindowAppkitFfi } {
+    defer close_runner_handle(move h)
+
+    fn window_size(hwnd: u64) -> (u32, u32) {
+        let .Some(raw) = lookup_host_window(h, hwnd) else { return (0u32, 0u32) }
+        match (try win32_window.Window.from_raw(raw).metrics()) {
+            .Ok(m) => (m.backing_w, m.backing_h)
+            .Err(_) => (0u32, 0u32)
+        }
+    }
+
+    fn set_fullscreen(hwnd: u64, fullscreen: bool) -> bool {
+        let .Some(raw) = lookup_host_window(h, hwnd) else { return false }
+        (try win32_window.Window.from_raw(raw).set_fullscreen(fullscreen)).is_ok()
+    }
+}
+
+/// Vulkan `VK_KHR_win32_surface` hook supplying the unretained `CAMetalLayer *`
+/// and backing extent from `win32_window` when windowed (returns `0` / `(0, 0)`
+/// while headless).
+priv layer RunnerVulkanSurfaceHook(
+    move h: RunnerHandle,
+): win32_vulkan.Win32SurfaceHook needs { win32_window.WindowAppkitFfi } {
+    defer close_runner_handle(move h)
+
+    fn metal_layer_for_hwnd(hwnd: u64) -> u64 {
+        let .Some(raw) = lookup_host_window(h, hwnd) else { return 0u64 }
+        (try win32_window.Window.from_raw(raw).metal_layer()).ok() ?? 0u64
+    }
+
+    fn window_extent(hwnd: u64) -> (u32, u32) {
+        let .Some(raw) = lookup_host_window(h, hwnd) else { return (0u32, 0u32) }
+        match (try win32_window.Window.from_raw(raw).metrics()) {
+            .Ok(m) => (m.backing_w, m.backing_h)
+            .Err(_) => (0u32, 0u32)
+        }
+    }
+}
