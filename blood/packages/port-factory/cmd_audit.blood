@@ -1,0 +1,778 @@
+/// Static x86-64 PE32+ instruction scanning, runtime-hazard auditing,
+/// app-capability auditing, readiness, ISA coverage, AOT coverage, and
+/// `x86_audit` conversion helpers (`scan`, `readiness`, `runtime-audit`,
+/// `app-audit`, `isa-coverage`, `aot-coverage`).
+namespace port_factory
+
+priv fn map_audit(e: x86_audit.AuditError) -> CmdError {
+    match e {
+        .InvalidPath { .. } => usage_error(e.to_string())
+        _ => runtime_error(e.to_string())
+    }
+}
+
+priv fn format_aot_error(e: aot_format.AotError) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("AOT decode error: ")
+    b.push_show(e)
+    b.finish()
+}
+
+priv fn string_array_val(items: [str]) -> factory_json.JsonValue {
+    let out: Vec<factory_json.JsonValue> = Vec.with_capacity(items.len())
+    for s in items {
+        out.push(.Str { value: s.clone() })
+    }
+    .Array { items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Conversion helpers: `x86_audit` -> `factory_json` DTOs
+// ---------------------------------------------------------------------------
+
+priv fn scan_report_to_dto(binary_name: str, r: x86_audit.ScanReport) -> factory_json.BinaryProfileDto {
+    let imp_map: Map<str, u64> = Map.new()
+    for pair in r.imported_dlls {
+        imp_map.insert(pair.0.clone(), pair.1)
+    }
+    let cat_map: Map<factory_catalogs.ops_db.OpCategory, u64> = Map.new()
+    for cc in r.by_category {
+        cat_map.insert(cc.category, cc.count)
+    }
+    let mn_map: Map<str, u64> = Map.new()
+    for mc in r.mnemonic_counts {
+        mn_map.insert(mc.mnemonic.clone(), mc.count)
+    }
+    let unm_map: Map<str, u64> = Map.new()
+    for mc in r.unmapped_mnemonics {
+        unm_map.insert(mc.mnemonic.clone(), mc.count)
+    }
+    factory_json.BinaryProfileDto {
+        binary_name: binary_name.clone()
+        is_dll: r.is_dll
+        image_base: r.image_base
+        size_of_image: r.size_of_image
+        functions_count: r.functions_count
+        exports_count: r.exports_count
+        total_instructions: r.decoded_insns
+        total_code_bytes: r.total_bytes_scanned
+        jit_arm64_instructions: r.tier_count(.JitArm64)
+        trap_boundary_instructions: r.tier_count(.TrapOrBoundary)
+        unmapped_instructions: r.unmapped_insns
+        imported_dlls: move imp_map
+        by_category: move cat_map
+        by_mnemonic: move mn_map
+        unmapped_mnemonics: move unm_map
+    }
+}
+
+priv fn runtime_report_to_dto(r: x86_audit.RuntimeAuditReport) -> factory_json.RuntimeHazardDto {
+    let ld_rvas: Vec<u32> = match r.find_hazard(.MxcsrWrite) {
+        .Some(f) => f.sample_rvas.clone()
+        .None => []
+    }
+    factory_json.RuntimeHazardDto {
+        binary_name: r.filename.clone()
+        is_dll: r.is_dll
+        total_instructions: r.decoded_insns
+        ldmxcsr_count: r.count_of(.MxcsrWrite)
+        stmxcsr_count: r.count_of(.MxcsrRead)
+        ldmxcsr_sample_rvas: move ld_rvas
+        x87_ctrl_count: 0
+        x87_op_count: r.count_of(.X87Fpu)
+        avx_narrow_count: r.count_of(.AvxNarrow)
+        approx_fp_count: r.count_of(.ApproxFp)
+        loop_branch_count: r.count_of(.LoopBranch)
+        lock_rmw_count: r.count_of(.LockAtomic)
+        rwx_sections: r.rwx_sections.clone()
+        notable_imports: r.notable_imports.clone()
+    }
+}
+
+priv fn x86_ac_to_dto(r: x86_audit.AnticheatReport) -> factory_json.AntiCheatAuditDto {
+    let anti_debug: Vec<str> = []
+    let veh_seh: Vec<str> = []
+    let mem_unpack: Vec<str> = []
+    let kernel_drv: Vec<str> = []
+    let has_packed_or_rwx = false
+    for f in r.findings {
+        if f.family == "Anti-Debug" {
+            anti_debug.push(f.indicator.clone())
+        } else if f.family == "VEH/SEH" {
+            veh_seh.push(f.indicator.clone())
+        } else if f.family == "Memory/Unpack" {
+            mem_unpack.push(f.indicator.clone())
+        } else if f.family == "Kernel Service" || f.family == "Kernel Driver" || (f.severity is .Blocking | .KernelDriver) {
+            kernel_drv.push(f.indicator.clone())
+        }
+        if f.kind == "packed_section" || f.kind == "rwx_section" {
+            has_packed_or_rwx = true
+        }
+    }
+    let verdict: factory_json.AntiCheatVerdict = match r.severity {
+        .Blocking | .KernelDriver => .RequiresKernelDriverFallback
+        .Advisory => if has_packed_or_rwx { .CompatibleViaRuntimeUnpack } else { .CompatibleUserModeAc }
+        .None => .CompatibleClean
+    }
+    let ssns: Vec<factory_json.DecodedSsnDto> = Vec.with_capacity(r.decoded_ssns.len())
+    for pair in r.decoded_ssns {
+        ssns.push(factory_json.DecodedSsnDto {
+            ssn: pair.0
+            name: x86_audit.lookup_win10_ssn_name(pair.0)
+            count: pair.1
+        })
+    }
+    let secs: Vec<factory_json.SectionSecurityDto> = Vec.with_capacity(r.sections.len())
+    for s in r.sections {
+        secs.push(factory_json.SectionSecurityDto {
+            name: s.name.clone()
+            virtual_size: s.virtual_size
+            entropy: s.entropy
+            is_exec: s.is_exec
+            is_write: s.is_write
+        })
+    }
+    factory_json.AntiCheatAuditDto {
+        binary_name: r.target.clone()
+        verdict
+        direct_syscalls: r.direct_syscalls
+        decoded_ssns: move ssns
+        ud2_count: r.ud2_count
+        int3_count: r.int3_count
+        cpuid_count: r.cpuid_count
+        rdtsc_count: r.rdtsc_count
+        xgetbv_count: r.xgetbv_count
+        gs_teb_peb_reads: r.gs_teb_peb_reads
+        kuser_shared_reads: r.kuser_shared_reads
+        sections: move secs
+        anti_debug_imports: move anti_debug
+        veh_seh_imports: move veh_seh
+        memory_unpack_imports: move mem_unpack
+        kernel_driver_imports: move kernel_drv
+    }
+}
+
+priv fn isa_coverage_to_json(binary_name: str, r: x86_audit.IsaCoverageReport) -> factory_json.JsonValue {
+    let tiers: Vec<factory_json.JsonValue> = Vec.with_capacity(r.by_tier.len())
+    for tc in r.by_tier {
+        let to = factory_json.JsonObj.with_capacity(3)
+        to.str("tier", tc.tier.as_str())
+        to.u64("count", tc.count)
+        to.f64("share_pct", tc.share_pct)
+        tiers.push(to.build())
+    }
+    let cats: Vec<factory_json.JsonValue> = Vec.with_capacity(r.by_category.len())
+    for cc in r.by_category {
+        let co = factory_json.JsonObj.with_capacity(3)
+        co.str("category", cc.category.as_str())
+        co.u64("count", cc.count)
+        co.f64("share_pct", cc.share_pct)
+        cats.push(co.build())
+    }
+    let unimpl: Vec<factory_json.JsonValue> = Vec.with_capacity(r.unimplemented_mnemonics.len())
+    for mc in r.unimplemented_mnemonics {
+        let mo = factory_json.JsonObj.with_capacity(2)
+        mo.str("mnemonic", mc.mnemonic)
+        mo.u64("count", mc.count)
+        unimpl.push(mo.build())
+    }
+    let o = factory_json.JsonObj.with_capacity(15)
+    o.str("binary_name", binary_name)
+    o.str("decode_backend", r.decode_backend)
+    o.u64("total_decoded_insns", r.total_decoded_insns)
+    o.u64("active_insns", r.active_insns)
+    o.u64("jit_arm64_insns", r.jit_arm64_insns)
+    o.u64("fast_interp_insns", r.fast_interp_insns)
+    o.u64("generic_interp_insns", r.generic_interp_insns)
+    o.u64("trap_boundary_insns", r.trap_boundary_insns)
+    o.u64("unmapped_insns", r.unmapped_insns)
+    o.u64("undecoded_bytes", r.undecoded_bytes)
+    o.u64("unknown_opcodes", r.unknown_opcodes)
+    o.f64("jit_coverage_pct", r.jit_coverage_pct)
+    o.val("by_tier", .Array { items: tiers })
+    o.val("by_category", .Array { items: cats })
+    o.val("unimplemented_mnemonics", .Array { items: unimpl })
+    o.build()
+}
+
+priv fn runtime_findings_to_json(findings: [x86_audit.HazardFinding]) -> factory_json.JsonValue {
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(findings.len())
+    for f in findings {
+        let rvas: Vec<str> = Vec.with_capacity(f.sample_rvas.len())
+        for rva in f.sample_rvas {
+            rvas.push(factory_json.fmt_hex_prefixed(rva.to_u64(), 1))
+        }
+        let o = factory_json.JsonObj.with_capacity(5)
+        o.str("kind", f.kind.as_str())
+        o.str("severity", f.severity.as_str())
+        o.u64("count", f.count)
+        o.str_array("sample_rvas", rvas)
+        o.str("summary", f.summary)
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+// ---------------------------------------------------------------------------
+// scan <PE_FILE_OR_DIR...> [--top N] [--max-bytes N] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn cmd_scan(
+    opts: GlobalOptions,
+    paths: [str],
+    top_n: u64,
+    max_bytes: Option<u64>,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let files = collect_pe_files_checked(paths, true)?
+    let idx = factory_catalogs.ops_db.OpsIndex.new()
+    let scan_opts = x86_audit.ScanOptions { max_bytes, top_n }
+
+    let dtos: Vec<factory_json.BinaryProfileDto> = []
+    let skipped: Vec<(str, str)> = []
+    let total_decoded_bytes: u64 = 0
+    let total_undecoded_bytes: u64 = 0
+    let total_unknown_opcodes: u64 = 0
+    let any_truncated = false
+    let text = std.text.Builder.with_capacity(512)
+
+    for f in files {
+        let bytes = match (try factory_doctor.read_bytes_file(f)) {
+            .Ok(b) => b
+            .Err(e) => {
+                skipped.push((f.clone(), e.to_string()))
+                continue
+            }
+        }
+        let name = base_file_name(f)
+        match (try x86_audit.scan_pe_with(x86_audit.MiniDecoder.new(), bytes.view_of(), idx, scan_opts)) {
+            .Ok(rep) => {
+                total_decoded_bytes += rep.decoded_bytes
+                total_undecoded_bytes += rep.undecoded_bytes
+                total_unknown_opcodes += rep.unknown_opcodes
+                if rep.truncated_by_limit { any_truncated = true }
+                let dto = scan_report_to_dto(name, rep)
+                if !opts.json {
+                    let pct = std.text.fmt_f64_fixed_ties_even(dto.jit_coverage_pct(), 2)
+                    text.push_line("=== PE Scan: $name (backend=${rep.decode_backend}) ===")
+                    text.push_line("  ImageBase   : ${factory_json.fmt_hex_prefixed(rep.image_base, 16)} | SizeOfImage=${rep.size_of_image} | functions=${rep.functions_count} | used_pdata=${rep.used_pdata}")
+                    text.push_line("  Decoded     : ${rep.decoded_insns} insns (${rep.decoded_bytes}/${rep.total_bytes_scanned} bytes), undecoded_bytes=${rep.undecoded_bytes}, unknown_opcodes=${rep.unknown_opcodes}")
+                    text.push_line("  JIT_ARM64   : ${dto.jit_arm64_instructions} ($pct%), unmapped=${rep.unmapped_insns}, trap=${dto.trap_boundary_instructions}, padding=${rep.padding_insns}")
+                    if !rep.top_mnemonics.is_empty() {
+                        text.push_str("  Top ops     :")
+                        let lim = if top_n < rep.top_mnemonics.len() { top_n } else { rep.top_mnemonics.len() }
+                        for i in 0u64..lim {
+                            text.push_str(" ${rep.top_mnemonics[i].mnemonic}=${rep.top_mnemonics[i].count}")
+                        }
+                        text.push_byte('\n')
+                    }
+                    text.push_byte('\n')
+                }
+                dtos.push(move dto)
+            }
+            .Err(e) => skipped.push((f.clone(), e.to_string()))
+        }
+    }
+
+    if opts.json {
+        let base = factory_json.scan_data_json(dtos, skipped, .None, top_n)
+        let data = append_object_fields(base, [
+            member("decode_backend", .Str { value: x86_audit.decode_backend_name() }),
+            member("decoded_bytes", .UInt { value: total_decoded_bytes }),
+            member("undecoded_bytes", .UInt { value: total_undecoded_bytes }),
+            member("unknown_opcodes", .UInt { value: total_unknown_opcodes }),
+            member("truncated_by_limit", .Bool { value: any_truncated }),
+        ])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("scan", move data), opts.pretty)
+    }
+    text.push_line("Note: decode_backend=${x86_audit.decode_backend_name()} (0x0F 38/3A, x87, VEX/AVX, EVEX are not decoded and count toward undecoded_bytes/unknown_opcodes).")
+    CliOutput.ok_text(text.finish())
+}
+
+// ---------------------------------------------------------------------------
+// readiness <PE_OR_GAME_DIR> [--json]
+// ---------------------------------------------------------------------------
+
+priv fn cmd_readiness(opts: GlobalOptions, path: str) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let files = collect_pe_files_checked([path.clone()], true)?
+    let root = require_repo_root(opts.repo)?
+    let cat = load_import_catalog(root)?
+    let (ranked, unscanned, modules_scanned) = run_readiness_for_paths([path.clone()], cat)
+    let idx = factory_catalogs.ops_db.OpsIndex.new()
+
+    let cov_json: Vec<factory_json.JsonValue> = []
+    let total_unmapped: u64 = 0
+    let total_undecoded: u64 = 0
+    let total_decoded: u64 = 0
+    let missing_sites: u64 = 0
+    for rf in ranked {
+        if rf.kind is .Missing { missing_sites += rf.sites }
+    }
+
+    let text = std.text.Builder.with_capacity(512)
+    text.push_line("=== Static Readiness: $path ===")
+    for f in files {
+        let .Ok(bytes) = try factory_doctor.read_bytes_file(f) else { continue }
+        let name = base_file_name(f)
+        if (try x86_audit.scan_pe(bytes.view_of(), idx)) is .Ok(sr) {
+            let cov = x86_audit.compute_isa_coverage(sr, idx)
+            total_decoded += cov.total_decoded_insns
+            total_unmapped += cov.unmapped_insns
+            total_undecoded += cov.undecoded_bytes
+            if opts.json {
+                cov_json.push(isa_coverage_to_json(name, cov))
+            } else {
+                let pct = std.text.fmt_f64_fixed_ties_even(cov.jit_coverage_pct, 2)
+                text.push_line("  $name: decoded=${cov.total_decoded_insns} jit=$pct% unmapped=${cov.unmapped_insns} undecoded_bytes=${cov.undecoded_bytes}")
+            }
+        }
+    }
+
+    let code: i32 = if !unscanned.is_empty() {
+        factory_json.exit_codes.RUNTIME_ERROR
+    } else if total_unmapped > 0 {
+        factory_json.exit_codes.INCOMPATIBLE
+    } else if missing_sites > 0 {
+        factory_json.exit_codes.UNRESOLVED_IMPORTS
+    } else {
+        factory_json.exit_codes.OK
+    }
+    let err_msg: Option<str> = match code {
+        1 => .Some("one or more PE candidates could not be scanned")
+        5 => .Some("$total_unmapped unmapped guest instruction(s) found")
+        3 => .Some("$missing_sites unresolved Win32 import site(s) found")
+        _ => .None
+    }
+
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(11)
+        o.str("path", path)
+        o.str("decode_backend", x86_audit.decode_backend_name())
+        o.bool("arm64_lowerer_queried", false)
+        o.bool("scan_complete", total_undecoded == 0 && unscanned.is_empty())
+        o.u64("modules_scanned", modules_scanned)
+        o.u64("total_decoded_insns", total_decoded)
+        o.u64("unmapped_insns", total_unmapped)
+        o.u64("undecoded_bytes", total_undecoded)
+        o.val("ranked_import_findings", ranked_findings_to_json(ranked))
+        o.val("unscanned", skipped_pairs_to_json(unscanned))
+        o.val("isa_coverage", .Array { items: cov_json })
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("readiness", code, o.build(), err_msg),
+            opts.pretty,
+        )
+    }
+    text.push_line("  Import modules scanned : $modules_scanned | missing_sites=$missing_sites | unscanned=${unscanned.len()}")
+    text.push_line("Note: arm64_lowerer_queried=false; CPU scan uses ${x86_audit.decode_backend_name()} (undecoded_bytes=$total_undecoded).")
+    CliOutput.text(code, text.finish(), "")
+}
+
+// ---------------------------------------------------------------------------
+// runtime-audit <PE_FILE_OR_DIR...> [--only SUBSTR] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn cmd_runtime_audit(
+    opts: GlobalOptions,
+    paths: [str],
+    only: Option<str>,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let all_files = collect_pe_files_checked(paths, true)?
+    let files: Vec<str> = match only {
+        .Some(sub) => {
+            let sl = port_manifest.to_ascii_lower(sub)
+            let out: Vec<str> = []
+            for f in all_files {
+                if contains_ci(base_file_name(f), sl) {
+                    out.push(f.clone())
+                }
+            }
+            out
+        }
+        .None => all_files
+    }
+    if files.is_empty() {
+        fail usage_error("runtime-audit: no PE32+ binaries matched --only '${only ?? ""}'")
+    }
+
+    let dtos: Vec<factory_json.RuntimeHazardDto> = []
+    let skipped: Vec<(str, str)> = []
+    let details_json: Vec<factory_json.JsonValue> = []
+    let text = std.text.Builder.with_capacity(512)
+
+    for f in files {
+        let bytes = match (try factory_doctor.read_bytes_file(f)) {
+            .Ok(b) => b
+            .Err(e) => {
+                skipped.push((f.clone(), e.to_string()))
+                continue
+            }
+        }
+        let name = base_file_name(f)
+        match (try x86_audit.audit_runtime_pe(bytes.view_of(), name)) {
+            .Ok(rep) => {
+                dtos.push(runtime_report_to_dto(rep))
+                if opts.json {
+                    let do_obj = factory_json.JsonObj.with_capacity(9)
+                    do_obj.str("binary_name", rep.filename)
+                    do_obj.str("decode_backend", rep.decode_backend)
+                    do_obj.u64("decoded_bytes", rep.decoded_bytes)
+                    do_obj.u64("undecoded_bytes", rep.undecoded_bytes)
+                    do_obj.u64("unknown_opcodes", rep.unknown_opcodes)
+                    do_obj.bool("has_pdata", rep.has_pdata)
+                    do_obj.bool("has_dynamic_base", rep.has_dynamic_base)
+                    do_obj.opt_str("max_severity", match rep.max_severity {
+                        .Some(s) => .Some(s.as_str())
+                        .None => .None
+                    })
+                    do_obj.val("findings", runtime_findings_to_json(rep.findings))
+                    details_json.push(do_obj.build())
+                } else {
+                    let sev = match rep.max_severity {
+                        .Some(s) => s.as_str()
+                        .None => "none"
+                    }
+                    text.push_line("=== Runtime Audit: ${rep.filename} (max_severity=$sev, backend=${rep.decode_backend}) ===")
+                    text.push_line("  decoded_insns=${rep.decoded_insns} undecoded_bytes=${rep.undecoded_bytes} has_pdata=${rep.has_pdata} dynamic_base=${rep.has_dynamic_base} rwx=${rep.rwx_sections.len()}")
+                    for hf in rep.findings {
+                        text.push_line("  [${hf.severity.as_str()}] ${hf.kind.as_str()} x${hf.count}: ${hf.summary}")
+                    }
+                    if !rep.notable_imports.is_empty() {
+                        text.push_line("  notable_imports: ${std.text.join(rep.notable_imports, ", ")}")
+                    }
+                }
+            }
+            .Err(e) => skipped.push((f.clone(), e.to_string()))
+        }
+    }
+
+    if opts.json {
+        let base = factory_json.runtime_audit_data_json(dtos, skipped)
+        let data = append_object_fields(base, [
+            member("decode_backend", .Str { value: x86_audit.decode_backend_name() }),
+            member("details", .Array { items: details_json }),
+        ])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("runtime-audit", move data), opts.pretty)
+    }
+    text.push_line("Note: decode_backend=${x86_audit.decode_backend_name()} (x87, VEX/AVX, EVEX, and 0x0F 38/3A are not decoded).")
+    CliOutput.ok_text(text.finish())
+}
+
+// ---------------------------------------------------------------------------
+// app-audit <PE_FILE_OR_DIR...> [--json]
+// ---------------------------------------------------------------------------
+
+priv fn push_unique_sorted(mut xs: Vec<str>) {
+    xs.sort()
+    factory_doctor.dedup_sorted_strs(mut xs)
+}
+
+priv fn insert_gpu_api(mut m: Map<str, Vec<str>>, backend: str, entry: str) {
+    match m.get_cloned_str(backend) {
+        .Some(list) => {
+            if !list.contains(entry) {
+                list.push(entry.clone())
+                m.insert(backend.clone(), move list)
+            }
+        }
+        .None => m.insert(backend.clone(), [entry.clone()])
+    }
+}
+
+priv fn classify_pe_capabilities(name: str, pe: pe_image.Pe) -> factory_json.AppCapabilityDto {
+    // Use actual PE OptionalHeader.Subsystem (fixes Rust stub returning (true, true)).
+    let is_gui = pe.headers.subsystem == 2u16
+    let is_cui = pe.headers.subsystem == 3u16
+    let ipc: Vec<str> = []
+    let ui: Vec<str> = []
+    let fs_mm: Vec<str> = []
+    let net: Vec<str> = []
+    let gpu: Map<str, Vec<str>> = Map.new()
+
+    let dll_lists: Vec<pe_image.ImportDll> = []
+    if (try pe.imports()) is .Ok(imps) {
+        for imp in imps { dll_lists.push(imp.clone()) }
+    }
+    if (try pe.delay_imports()) is .Ok(dimps) {
+        for imp in dimps { dll_lists.push(imp.clone()) }
+    }
+    for imp in dll_lists {
+        let dll = pe_image.normalize_dll_name(imp.dll)
+        for ent in imp.entries {
+            let .Name { name: sym, .. } = ent.name else { continue }
+            let tag = "$dll!$sym"
+            match sym {
+                "GetStdHandle" | "SetStdHandle" | "AllocConsole" | "AttachConsole" | "FreeConsole"
+                    | "GetConsoleMode" | "WriteConsoleW" | "WriteConsoleA" | "ReadConsoleW" | "ReadConsoleA"
+                    | "CreatePipe" | "PeekNamedPipe" | "CreateNamedPipeW" | "CreateNamedPipeA"
+                    | "CreateProcessW" | "CreateProcessA" | "TerminateProcess" | "AssignProcessToJobObject" => {
+                    ipc.push(tag.clone())
+                }
+                _ => {}
+            }
+            let ui_dll = match dll {
+                "comdlg32.dll" | "uxtheme.dll" | "imm32.dll" | "dwrite.dll" | "d2d1.dll" => true
+                _ => false
+            }
+            let ui_sym = match sym {
+                "OpenClipboard" | "GetClipboardData" | "SetClipboardData" | "SetProcessDPIAware"
+                    | "SetProcessDpiAwareness" | "SetProcessDpiAwarenessContext" | "GetDpiForMonitor"
+                    | "GetDpiForWindow" | "ShellExecuteW" | "ShellExecuteExW" | "SHGetKnownFolderPath" => true
+                _ => false
+            }
+            if ui_dll || ui_sym { ui.push(tag.clone()) }
+            match sym {
+                "ReadDirectoryChangesW" | "FindFirstChangeNotificationW" | "CreateFileMappingW"
+                    | "CreateFileMappingA" | "CreateFileMapping2" | "MapViewOfFile" | "MapViewOfFileEx"
+                    | "UnmapViewOfFile" | "CreateIoCompletionPort" | "GetQueuedCompletionStatus" => {
+                    fs_mm.push(tag.clone())
+                }
+                _ => {}
+            }
+            match dll {
+                "winhttp.dll" | "ws2_32.dll" | "crypt32.dll" | "bcrypt.dll" | "secur32.dll"
+                    | "wldap32.dll" | "iphlpapi.dll" | "libcurl.dll" => net.push(tag.clone())
+                _ => {}
+            }
+            match dll {
+                "d3d12.dll" | "dxgi.dll" => insert_gpu_api(mut gpu, "D3D12 / DXGI", tag)
+                "d3d11.dll" | "d3dcompiler_47.dll" => insert_gpu_api(mut gpu, "D3D11 / D3DCompiler", tag)
+                "d3d9.dll" | "d3d8.dll" => insert_gpu_api(mut gpu, "D3D8 / D3D9", tag)
+                "vulkan-1.dll" | "vulkan_1.dll" => insert_gpu_api(mut gpu, "Vulkan", tag)
+                "opengl32.dll" => insert_gpu_api(mut gpu, "OpenGL", tag)
+                "directml.dll" => insert_gpu_api(mut gpu, "DirectML", tag)
+                "opencl.dll" => insert_gpu_api(mut gpu, "OpenCL", tag)
+                "nvcuda.dll" => insert_gpu_api(mut gpu, "CUDA", tag)
+                "amd_fidelityfx_loader_dx12.dll" | "nrd.dll" | "nri.dll" | "sl.interposer.dll" => {
+                    insert_gpu_api(mut gpu, "GPU Upscaling / Denoising Middleware", tag)
+                }
+                _ => {}
+            }
+        }
+    }
+    push_unique_sorted(mut ipc)
+    push_unique_sorted(mut ui)
+    push_unique_sorted(mut fs_mm)
+    push_unique_sorted(mut net)
+    factory_json.AppCapabilityDto {
+        binary_name: name.clone()
+        is_gui_subsystem: is_gui
+        is_console_subsystem: is_cui
+        console_pipe_ipc_apis: move ipc
+        desktop_ui_clipboard_dpi_apis: move ui
+        fs_watcher_mmap_apis: move fs_mm
+        net_tls_crypto_apis: move net
+        gpu_apis_by_backend: move gpu
+        embedded_shaders_total: 0
+        embedded_shaders_dxil: 0
+        embedded_shaders_sm4_5: 0
+        embedded_shaders_spirv: 0
+        embedded_shaders_wave32: 0
+        embedded_shaders_wave64: 0
+        shader_profiles: Map.new()
+    }
+}
+
+priv fn cmd_app_audit(opts: GlobalOptions, paths: [str]) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let files = collect_pe_files_checked(paths, true)?
+    let idx = factory_catalogs.ops_db.OpsIndex.new()
+    let profiles: Vec<factory_json.AppCapabilityDto> = []
+    let summaries: Vec<factory_json.JsonValue> = []
+    let text = std.text.Builder.with_capacity(512)
+
+    for f in files {
+        let .Ok(bytes) = try factory_doctor.read_bytes_file(f) else { continue }
+        let .Ok(pe) = try pe_image.Pe.parse(bytes.view_of()) else { continue }
+        let name = base_file_name(f)
+        let cap = classify_pe_capabilities(name, pe)
+        let audit_opt = try x86_audit.audit_pe_bytes(bytes.view_of(), name, idx)
+        if !opts.json {
+            let sub_str = if cap.is_gui_subsystem {
+                "GUI"
+            } else if cap.is_console_subsystem {
+                "CONSOLE"
+            } else {
+                "other(${pe.headers.subsystem})"
+            }
+            text.push_line("=== App Audit: $name [subsystem=$sub_str] ===")
+            text.push_line("  IPC/Console=${cap.console_pipe_ipc_apis.len()} | DesktopUI=${cap.desktop_ui_clipboard_dpi_apis.len()} | FS/Mmap=${cap.fs_watcher_mmap_apis.len()} | Net/TLS=${cap.net_tls_crypto_apis.len()} | GPU backends=${cap.gpu_apis_by_backend.len()}")
+            for bk in port_manifest.sorted_map_keys(cap.gpu_apis_by_backend) {
+                text.push_line("    GPU: $bk")
+            }
+            if audit_opt is .Ok(ar) {
+                text.push_line("  x86-audit  : readiness=${ar.readiness.as_str()} dotnet=${ar.dotnet.kind.as_str()} anticheat=${ar.anticheat.verdict} hazards=${ar.runtime.findings.len()} middleware=${ar.middleware.len()}")
+            }
+        } else if audit_opt is .Ok(ar) {
+            let so = factory_json.JsonObj.with_capacity(6)
+            so.str("binary_name", name)
+            so.u64("subsystem", pe.headers.subsystem.to_u64())
+            so.str("readiness", ar.readiness.as_str())
+            so.str("dotnet_kind", ar.dotnet.kind.as_str())
+            so.str("anticheat_verdict", ar.anticheat.verdict)
+            so.u64("runtime_hazards", ar.runtime.findings.len())
+            summaries.push(so.build())
+        }
+        profiles.push(move cap)
+    }
+
+    if opts.json {
+        let base = factory_json.app_audit_data_json(profiles)
+        let data = append_object_fields(base, [
+            member("embedded_shaders_scanned", .Bool { value: false }),
+            member("decode_backend", .Str { value: x86_audit.decode_backend_name() }),
+            member("x86_audit", .Array { items: summaries }),
+        ])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("app-audit", move data), opts.pretty)
+    }
+    text.push_line("Note: embedded_shaders_scanned=false (use `gpu-audit` for offline shader-cache/precompile-index audits).")
+    CliOutput.ok_text(text.finish())
+}
+
+// ---------------------------------------------------------------------------
+// isa-coverage <PE_FILE...> [--max-bytes N] [--tsv] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn cmd_isa_coverage(
+    opts: GlobalOptions,
+    paths: [str],
+    max_bytes: Option<u64>,
+    as_tsv: bool,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let files = collect_pe_files_checked(paths, true)?
+    let idx = factory_catalogs.ops_db.OpsIndex.new()
+    let scan_opts = x86_audit.ScanOptions { max_bytes, top_n: 32 }
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(files.len())
+    let text = std.text.Builder.with_capacity(512)
+
+    for f in files {
+        let bytes = try { factory_doctor.read_bytes_file(f)? } catch { e => fail map_doctor(e) }
+        let name = base_file_name(f)
+        let sr = try {
+            x86_audit.scan_pe_with(x86_audit.MiniDecoder.new(), bytes.view_of(), idx, scan_opts)?
+        } catch {
+            e => fail map_audit(e)
+        }
+        let cov = x86_audit.compute_isa_coverage(sr, idx)
+        if opts.json {
+            items.push(isa_coverage_to_json(name, cov))
+        } else if as_tsv {
+            text.push_str(x86_audit.format_isa_coverage_tsv(cov))
+        } else {
+            text.push_line("=== ISA Coverage: $name ===")
+            text.push_str(x86_audit.format_isa_coverage_text(cov))
+            text.push_byte('\n')
+        }
+    }
+
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(4)
+        o.str("decode_backend", x86_audit.decode_backend_name())
+        o.bool("exhaustive_iced_x86", false)
+        o.u64("binaries_scanned", items.len())
+        o.val("binaries", .Array { items })
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("isa-coverage", o.build()), opts.pretty)
+    }
+    CliOutput.ok_text(text.finish())
+}
+
+// ---------------------------------------------------------------------------
+// aot-coverage <PE_FILE> --aot <FILE.aot> [--aot-dir <DIR>]
+//              [--max-residuals N] [--strict] [--tsv] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn find_aot_for_pe_in_dir(aot_dir: str, pe_name: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(aot_dir) else { return .None }
+    let names: Vec<str> = []
+    for ent in entries {
+        if ent.kind is .File && port_manifest.to_ascii_lower(ent.name).ends_with(".aot") {
+            names.push(ent.name.clone())
+        }
+    }
+    names.sort()
+    for n in names {
+        let full = std.path.join(aot_dir, n)
+        if (try factory_doctor.read_bytes_file(full)) is .Ok(bytes) {
+            if (try aot_format.peek_header(bytes.view_of())) is .Ok(hdr) {
+                if std.text.eq_ignore_ascii_case(hdr.name, pe_name) {
+                    return .Some(move full)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn cmd_aot_coverage(
+    opts: GlobalOptions,
+    pe_path: str,
+    aot_path_opt: Option<str>,
+    aot_dir_opt: Option<str>,
+    max_residuals: u64,
+    strict: bool,
+    as_tsv: bool,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    if !port_manifest.is_regular_file(pe_path) {
+        fail usage_error("aot-coverage: PE file not found: $pe_path")
+    }
+    let aot_path = match aot_path_opt {
+        .Some(p) => p.clone()
+        .None => match aot_dir_opt {
+            .Some(dir) => match find_aot_for_pe_in_dir(dir, base_file_name(pe_path)) {
+                .Some(found) => found
+                .None => fail usage_error("aot-coverage: no .aot cache matching '${base_file_name(pe_path)}' found in $dir")
+            }
+            .None => fail usage_error("aot-coverage requires --aot <FILE.aot> or --aot-dir <DIR>")
+        }
+    }
+    if !port_manifest.is_regular_file(aot_path) {
+        fail usage_error("aot-coverage: .aot file not found: $aot_path")
+    }
+
+    let pe_bytes = try { factory_doctor.read_bytes_file(pe_path)? } catch { e => fail map_doctor(e) }
+    let aot_bytes = try { factory_doctor.read_bytes_file(aot_path)? } catch { e => fail map_doctor(e) }
+    let decoded = try { aot_format.decode(aot_bytes.view_of())? } catch { e => fail runtime_error(format_aot_error(e)) }
+    let rep = try {
+        x86_audit.compute_aot_coverage_with_limit(pe_bytes.view_of(), decoded, max_residuals)?
+    } catch {
+        e => fail map_audit(e)
+    }
+
+    let has_gap = rep.uncovered_total > 0 || !rep.image_base_matches
+    let failed = strict && has_gap
+    let code = if failed { factory_json.exit_codes.VERIFICATION_FAILED } else { factory_json.exit_codes.OK }
+    let err_msg: Option<str> = if failed {
+        .Some("AOT coverage incomplete: ${rep.uncovered_total} uncovered function(s), image_base_matches=${rep.image_base_matches} (--strict)")
+    } else {
+        .None
+    }
+
+    if opts.json {
+        let rvas: Vec<str> = Vec.with_capacity(rep.uncovered_function_rvas.len())
+        for rva in rep.uncovered_function_rvas {
+            rvas.push(factory_json.fmt_hex_prefixed(rva.to_u64(), 1))
+        }
+        let o = factory_json.JsonObj.with_capacity(15)
+        o.str("pe_path", pe_path)
+        o.str("aot_path", aot_path)
+        o.str("aot_name", rep.aot_name)
+        o.str("pe_image_base", factory_json.fmt_hex_prefixed(rep.pe_image_base, 16))
+        o.str("aot_image_base", factory_json.fmt_hex_prefixed(rep.aot_image_base, 16))
+        o.bool("image_base_matches", rep.image_base_matches)
+        o.u64("aot_blocks_count", rep.aot_blocks_count)
+        o.u64("total_functions", rep.total_functions)
+        o.u64("covered_functions", rep.covered_functions)
+        o.u64("uncovered_total", rep.uncovered_total)
+        o.f64("coverage_pct", rep.coverage_pct)
+        o.f64("byte_coverage_pct", rep.byte_coverage_pct)
+        o.bool("uncovered_truncated", rep.uncovered_truncated)
+        o.str_array("uncovered_function_rvas", rvas)
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("aot-coverage", code, o.build(), err_msg),
+            opts.pretty,
+        )
+    }
+    let body = if as_tsv {
+        x86_audit.format_aot_coverage_tsv(rep)
+    } else {
+        x86_audit.format_aot_coverage_text(rep)
+    }
+    CliOutput.text(code, body, "")
+}

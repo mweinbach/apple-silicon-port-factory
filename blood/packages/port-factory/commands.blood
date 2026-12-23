@@ -139,8 +139,8 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
                 CliOutput.ok_text("$line\n")
             }
         }
-        .DeferredWave5 { command } => {
-            let msg = deferred_wave5_message(command)
+        .Unimplemented { command, reason } => {
+            let msg = unimplemented_message(command, reason)
             cli_error(command, factory_json.exit_codes.USAGE_ERROR, msg, opts)
         }
         .Doctor { fix } => finish_cmd("doctor", opts, try cmd_doctor(opts, fix))
@@ -157,6 +157,30 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         .ReportDiff { old_path, new_path } => finish_cmd("report-diff", opts, try cmd_report_diff(opts, old_path, new_path))
         .Knobs { filter } => finish_cmd("knobs", opts, try cmd_knobs(opts, filter))
         .Status => finish_cmd("status", opts, try cmd_status(opts))
+        .Scan { paths, top_n, max_bytes } => finish_cmd("scan", opts, try cmd_scan(opts, paths, top_n, max_bytes))
+        .Readiness { path } => finish_cmd("readiness", opts, try cmd_readiness(opts, path))
+        .RuntimeAudit { paths, only } => finish_cmd("runtime-audit", opts, try cmd_runtime_audit(opts, paths, only))
+        .AppAudit { paths } => finish_cmd("app-audit", opts, try cmd_app_audit(opts, paths))
+        .IsaCoverage { paths, max_bytes, as_tsv } => finish_cmd("isa-coverage", opts, try cmd_isa_coverage(opts, paths, max_bytes, as_tsv))
+        .AotCoverage { pe_path, aot_path, aot_dir, max_residuals, strict, as_tsv } => {
+            finish_cmd("aot-coverage", opts, try cmd_aot_coverage(opts, pe_path, aot_path, aot_dir, max_residuals, strict, as_tsv))
+        }
+        .MachoInspect { paths, symbols, static_aot } => finish_cmd("macho-inspect", opts, try cmd_macho_inspect(opts, paths, symbols, static_aot))
+        .AotStaticObj { input, out_path, platform, minos } => finish_cmd("aot-static-obj", opts, try cmd_aot_static_obj(opts, input, out_path, platform, minos))
+        .BundlePlan { args } => finish_cmd("bundle-plan", opts, try run_bundle_plan(opts, args, .None, .None))
+        .IosBundlePlan { args, storage_dir, profile } => finish_cmd("ios-bundle", opts, try run_bundle_plan(opts, args, storage_dir, profile))
+        .BundleVerify { paths, check_privacy_keys, check_symlinks } => cmd_bundle_verify(opts, paths, check_privacy_keys, check_symlinks)
+        .IosVerify { path, platform, allow_adhoc, check_symlinks } => finish_cmd("ios-verify", opts, try cmd_ios_verify(opts, path, platform, allow_adhoc, check_symlinks))
+        .Bundles { dirs } => finish_cmd("bundles", opts, try cmd_bundles(opts, dirs))
+        .SteamScan { roots } => finish_cmd("steam-scan", opts, try cmd_steam_scan(opts, roots))
+        .Store { args } => finish_cmd("store", opts, try cmd_store(opts, args))
+        .VdfInspect { path, format, app_ids } => finish_cmd("vdf-inspect", opts, try cmd_vdf_inspect(opts, path, format, app_ids))
+        .FrameReport { path, baseline, hitch_ms, regression_pct, top } => finish_cmd("frame-report", opts, try cmd_frame_report(opts, path, baseline, hitch_ms, regression_pct, top))
+        .BootTriage { log_file, exit_code, json_out } => finish_cmd("boot-triage", opts, try cmd_boot_triage(opts, log_file, exit_code, json_out))
+        .GpuAudit { args } => finish_cmd("gpu-audit", opts, try cmd_gpu_audit(opts, args))
+        .EstimateStorage { args } => finish_cmd("estimate-storage", opts, try cmd_estimate_storage(opts, args))
+        .ShaderFormats { sync, check, tsv_path } => finish_cmd("shader-formats", opts, try cmd_shader_formats(opts, sync, check, tsv_path))
+        .ShaderInspect { paths } => finish_cmd("shader-inspect", opts, try cmd_shader_inspect(opts, paths))
     }
 }
 
@@ -1381,60 +1405,12 @@ priv fn cmd_compatibility(
 // 9 & 10. anticheat-audit, dotnet-audit, audit-game
 // ---------------------------------------------------------------------------
 
-priv fn convert_ac_verdict(v: factory_doctor.anticheat.AntiCheatVerdict) -> factory_json.AntiCheatVerdict {
-    match v {
-        .CompatibleClean => .CompatibleClean
-        .CompatibleUserModeAc => .CompatibleUserModeAc
-        .CompatibleViaRuntimeUnpack => .CompatibleViaRuntimeUnpack
-        .RequiresKernelDriverFallback => .RequiresKernelDriverFallback
-    }
-}
-
-priv fn ac_severity_rank(v: factory_doctor.anticheat.AntiCheatVerdict) -> u64 {
+priv fn json_ac_rank(v: factory_json.AntiCheatVerdict) -> u64 {
     match v {
         .CompatibleClean => 0
         .CompatibleUserModeAc => 1
         .CompatibleViaRuntimeUnpack => 2
         .RequiresKernelDriverFallback => 3
-    }
-}
-
-priv fn convert_ac_report(r: factory_doctor.anticheat.AntiCheatAuditReport) -> factory_json.AntiCheatAuditDto {
-    let ssns: Vec<factory_json.DecodedSsnDto> = Vec.with_capacity(r.decoded_ssns.len())
-    for pair in r.decoded_ssns {
-        ssns.push(factory_json.DecodedSsnDto {
-            ssn: pair.0
-            name: factory_doctor.anticheat.lookup_ssn_name(pair.0)
-            count: pair.1
-        })
-    }
-    let secs: Vec<factory_json.SectionSecurityDto> = Vec.with_capacity(r.sections.len())
-    for s in r.sections {
-        secs.push(factory_json.SectionSecurityDto {
-            name: s.name.clone()
-            virtual_size: s.virtual_size
-            entropy: s.entropy
-            is_exec: s.is_exec
-            is_write: s.is_write
-        })
-    }
-    factory_json.AntiCheatAuditDto {
-        binary_name: r.binary_name.clone()
-        verdict: convert_ac_verdict(r.verdict)
-        direct_syscalls: r.direct_syscalls
-        decoded_ssns: move ssns
-        ud2_count: r.ud2_count
-        int3_count: r.int3_count
-        cpuid_count: r.cpuid_count
-        rdtsc_count: r.rdtsc_count
-        xgetbv_count: r.xgetbv_count
-        gs_teb_peb_reads: r.gs_teb_peb_reads
-        kuser_shared_reads: r.kuser_shared_reads
-        sections: move secs
-        anti_debug_imports: r.anti_debug_imports.clone()
-        veh_seh_imports: r.veh_seh_imports.clone()
-        memory_unpack_imports: r.memory_unpack_imports.clone()
-        kernel_driver_imports: r.kernel_driver_imports.clone()
     }
 }
 
@@ -1470,15 +1446,27 @@ priv fn cmd_anticheat_audit(opts: GlobalOptions, paths: [str]) -> CliOutput need
         fail usage_error("no valid x86-64 PE32+ binaries (.exe/.dll/.pyd/.node/.ocx) found")
     }
 
-    let reports: Vec<factory_doctor.anticheat.AntiCheatAuditReport> = []
+    let reports: Vec<x86_audit.AnticheatReport> = []
     let dtos: Vec<factory_json.AntiCheatAuditDto> = []
     let skipped: Vec<(str, str)> = []
     let blocked: u64 = 0
+    let total_decoded: u64 = 0
+    let total_undecoded: u64 = 0
     for f in files {
-        match (try factory_doctor.anticheat.audit_pe_anticheat(f)) {
+        let bytes = match (try factory_doctor.read_bytes_file(f)) {
+            .Ok(b) => b
+            .Err(e) => {
+                skipped.push((f.clone(), e.to_string()))
+                continue
+            }
+        }
+        let name = base_file_name(f)
+        match (try x86_audit.audit_anticheat_pe(bytes.view_of(), name)) {
             .Ok(rep) => {
-                if rep.verdict is .RequiresKernelDriverFallback { blocked += 1 }
-                dtos.push(convert_ac_report(rep))
+                if rep.severity is .KernelDriver | .Blocking { blocked += 1 }
+                total_decoded += rep.decoded_insns
+                total_undecoded += rep.undecoded_bytes
+                dtos.push(x86_ac_to_dto(rep))
                 reports.push(move rep)
             }
             .Err(e) => {
@@ -1505,7 +1493,10 @@ priv fn cmd_anticheat_audit(opts: GlobalOptions, paths: [str]) -> CliOutput need
     if opts.json {
         let base = factory_json.anticheat_audit_data_json(dtos)
         let extra: Vec<factory_json.JsonMember> = [
-            member("instruction_scan_performed", .Bool { value: false }),
+            member("instruction_scan_performed", .Bool { value: !reports.is_empty() }),
+            member("decode_backend", .Str { value: x86_audit.decode_backend_name() }),
+            member("decoded_insns", .UInt { value: total_decoded }),
+            member("undecoded_bytes", .UInt { value: total_undecoded }),
             member("artifact_hits", artifact_hits_to_json(artifacts)),
             member("kernel_driver_artifacts", .UInt { value: kernel_artifacts }),
             member("skipped", skipped_pairs_to_json(skipped)),
@@ -1516,8 +1507,11 @@ priv fn cmd_anticheat_audit(opts: GlobalOptions, paths: [str]) -> CliOutput need
 
     let b = std.text.Builder.with_capacity(512)
     for r in reports {
-        b.push_str(factory_doctor.anticheat.format_anticheat_report(r))
-        b.push_byte('\n')
+        b.push_line("=== Anti-Cheat Audit: ${r.target} (verdict=${r.verdict}, backend=${r.decode_backend}) ===")
+        b.push_line("  decoded_insns=${r.decoded_insns} undecoded_bytes=${r.undecoded_bytes} syscalls=${r.direct_syscalls} ud2=${r.ud2_count} int3=${r.int3_count} cpuid=${r.cpuid_count} rdtsc=${r.rdtsc_count}")
+        for hf in r.findings {
+            b.push_line("  [${hf.severity.as_str()}] ${hf.family} (${hf.kind}): ${hf.indicator} — ${hf.detail}")
+        }
     }
     if !artifacts.is_empty() {
         b.push_line("Anti-cheat directory artifacts (${artifacts.len()}):")
@@ -1526,7 +1520,7 @@ priv fn cmd_anticheat_audit(opts: GlobalOptions, paths: [str]) -> CliOutput need
             b.push_line("  [$tag] ${h.family} (${h.kind}): ${h.rel_path}")
         }
     }
-    b.push_line("Note: instruction_scan_performed=false (import, section-entropy, and signature audit only).")
+    b.push_line("Note: instruction_scan_performed=${!reports.is_empty()} via ${x86_audit.decode_backend_name()} (0x0F 38/3A, x87, VEX/AVX, EVEX not decoded).")
     CliOutput.text(code, b.finish(), "")
 }
 
@@ -1743,11 +1737,16 @@ priv fn cmd_audit_game(
     }
 
     let sib = build_sibling_exports(files, cat.routes)
+    let ops_idx = factory_catalogs.ops_db.OpsIndex.new()
     let win32_audits: Vec<factory_catalogs.win32_db.Win32ImportAudit> = []
     let ac_dtos: Vec<factory_json.AntiCheatAuditDto> = []
-    let worst_ac: factory_doctor.anticheat.AntiCheatVerdict = .CompatibleClean
+    let scan_dtos: Vec<factory_json.BinaryProfileDto> = []
+    let rt_dtos: Vec<factory_json.RuntimeHazardDto> = []
+    let worst_ac: factory_json.AntiCheatVerdict = .CompatibleClean
     let detected_profile: Option<factory_catalogs.game_profiles.GameEngineProfile> = .None
     let total_unresolved: u64 = 0
+    let total_decoded_insns: u64 = 0
+    let total_undecoded_bytes: u64 = 0
 
     for f in files {
         let .Ok(bytes) = try std.sys.Fs.read(f) else { continue }
@@ -1756,11 +1755,17 @@ priv fn cmd_audit_game(
         let wa = factory_catalogs.win32_db.audit_pe_imports_parsed(name, pe, cat.apis, .Some(sib.clone()))
         total_unresolved += wa.unresolved.len()
         win32_audits.push(move wa)
-        let ac = factory_doctor.anticheat.audit_pe_anticheat_parsed(name, pe)
-        if ac_severity_rank(ac.verdict) > ac_severity_rank(worst_ac) {
-            worst_ac = ac.verdict
+        if (try x86_audit.audit_pe_bytes(bytes.view_of(), name, ops_idx)) is .Ok(ar) {
+            let ac_dto = x86_ac_to_dto(ar.anticheat)
+            if json_ac_rank(ac_dto.verdict) > json_ac_rank(worst_ac) {
+                worst_ac = ac_dto.verdict
+            }
+            ac_dtos.push(move ac_dto)
+            total_decoded_insns += ar.scan.decoded_insns
+            total_undecoded_bytes += ar.scan.undecoded_bytes
+            scan_dtos.push(scan_report_to_dto(name, ar.scan))
+            rt_dtos.push(runtime_report_to_dto(ar.runtime))
         }
-        ac_dtos.push(convert_ac_report(ac))
         if detected_profile.is_none() {
             if factory_catalogs.game_profiles.detect_pe_game_profile(pe) is .Some(prof) {
                 detected_profile = .Some(move prof)
@@ -1830,10 +1835,12 @@ priv fn cmd_audit_game(
         rd_obj.val("ranked_findings", ranked_findings_to_json(readiness_rep.ranked_findings))
         rd_obj.val("unscanned", skipped_pairs_to_json(readiness_rep.unscanned))
 
+        let scanned_cpu = !scan_dtos.is_empty()
         let ac_base = factory_json.anticheat_audit_data_json(ac_dtos)
         let ac_obj = append_object_fields(ac_base, [
             member("worst_verdict", .Str { value: worst_ac.as_str() }),
-            member("instruction_scan_performed", .Bool { value: false }),
+            member("instruction_scan_performed", .Bool { value: scanned_cpu }),
+            member("decode_backend", .Str { value: x86_audit.decode_backend_name() }),
             member("artifact_hits", artifact_hits_to_json(artifacts)),
         ])
 
@@ -1849,18 +1856,23 @@ priv fn cmd_audit_game(
             .None => .Null
         }
 
-        let o = factory_json.JsonObj.with_capacity(14)
+        let o = factory_json.JsonObj.with_capacity(19)
         o.str("path", path)
         o.opt_str("main_exe", main_exe)
         o.u64("binaries_scanned", files.len())
         o.str("readiness", readiness_label)
-        o.bool("instruction_scan_performed", false)
-        o.bool("cpu_scan_performed", false)
+        o.bool("instruction_scan_performed", scanned_cpu)
+        o.bool("cpu_scan_performed", scanned_cpu)
+        o.str("decode_backend", x86_audit.decode_backend_name())
+        o.u64("decoded_insns", total_decoded_insns)
+        o.u64("undecoded_bytes", total_undecoded_bytes)
         o.bool("shader_scan_performed", false)
         o.str_array("blockers", blockers)
         o.val("engine_profile", move prof_val)
         o.val("imports", factory_json.win32_audit_data_json(win32_audits))
         o.val("import_readiness", rd_obj.build())
+        o.val("scan", factory_json.scan_data_json(scan_dtos, [], .None, 8))
+        o.val("runtime_hazards", factory_json.runtime_audit_data_json(rt_dtos, []))
         o.val("anticheat", move ac_obj)
         o.val("dotnet", factory_json.dotnet_audit_data_json(convert_dotnet_summary(dotnet_summary)))
         return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("audit-game", code, o.build(), err_msg), opts.pretty)
@@ -1881,8 +1893,8 @@ priv fn cmd_audit_game(
     }
     b.push_line("  Detected engine profile    : $prof_desc")
     b.push_line("  .NET binaries inspected    : ${dotnet_summary.binaries.len()}")
-    b.push_line("  instruction_scan_performed : false")
-    b.push_line("  cpu_scan_performed         : false")
+    b.push_line("  x86-64 decoded insns       : $total_decoded_insns (undecoded_bytes=$total_undecoded_bytes, backend=${x86_audit.decode_backend_name()})")
+    b.push_line("  shader_scan_performed      : false")
     for bl in blockers {
         b.push_line("  [BLOCKER] $bl")
     }
@@ -2046,49 +2058,20 @@ priv fn probe_catalog_file(root: str, rel_path: str) -> CatalogFileStatus needs 
     }
 }
 
-priv fn build_honest_store_status() -> factory_json.StoreStatusReport {
-    let warn = "store integration $DEFERRED_WAVE5_MSG"
-    factory_json.StoreStatusReport {
-        stores: [
-            factory_json.StoreStatusEntry {
-                store: "steam"
-                account: "none"
-                logged_in: false
-                state: "unported"
-                offline: true
-                tool_installed: false
-                username: .Null
-                steam_id64: .Null
-                local_client_remembered: .Present { value: false }
-                warning: .Present { value: warn.clone() }
-            },
-            factory_json.StoreStatusEntry {
-                store: "epic"
-                account: "none"
-                logged_in: false
-                state: "unported"
-                offline: true
-                tool_installed: false
-                display_name: .Null
-                warning: .Present { value: move warn }
-            },
-        ]
-    }
-}
-
 priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
     let root_opt = find_repo_root(opts.repo)?
-    let store_report = build_honest_store_status()
+    let store_report = build_offline_store_status_report()
     let ops_count = factory_catalogs.ops_db.ops_catalog().len()
     let gp_count = factory_catalogs.game_profiles.top_game_profiles().len()
     let knob_count = port_manifest.knobs.count()
 
-    let rel_files: [str; 6] = [
+    let rel_files: [str; 7] = [
         "db/ops_x86_to_arm64.tsv",
         "db/win32_apis.tsv",
         "db/stub_inventory.tsv",
         "db/compatibility.tsv",
         "db/game_profiles.tsv",
+        "db/shader_formats.tsv",
         "docs/stub-backlog.md",
     ]
     let file_statuses: Vec<CatalogFileStatus> = []
@@ -2146,17 +2129,25 @@ priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys
         ios_obj.bool("scanned", false)
         ios_obj.str("state", "unported")
         ios_obj.val("devices", .Array { items: [] })
-        ios_obj.str("warning", "iOS device discovery $DEFERRED_WAVE5_MSG")
+        ios_obj.str("warning", "iOS device discovery requires xcrun devicectl subprocess (not implemented in standalone port-factory)")
 
         let subs_obj = factory_json.JsonObj.with_capacity(2)
         subs_obj.str_array("ported", [
             "doctor", "win32-sync", "win32-audit", "stub-sync", "stub-backlog",
             "ops-db", "stats", "compatibility", "audit-game", "anticheat-audit",
             "dotnet-audit", "report-diff", "knobs", "status",
+            "scan", "readiness", "runtime-audit", "app-audit", "isa-coverage",
+            "aot-coverage", "macho-inspect", "aot-static-obj", "bundle-plan",
+            "ios-bundle (--plan)", "bundle-verify", "ios-verify", "bundles",
+            "steam-scan", "store (list-installed/status/info)", "vdf-inspect",
+            "frame-report", "boot-triage (--log-file)", "gpu-audit",
+            "estimate-storage", "shader-formats", "shader-inspect",
         ])
-        subs_obj.str_array("deferred_wave5", [
-            "store", "accounts", "steam", "ios", "bundles", "aot", "shader",
-            "scan", "diagnostics", "launcher", "sdk",
+        subs_obj.str_array("unimplemented", [
+            "store-network-and-auth", "steam-download-and-convert", "codesign-and-notarization",
+            "ios-devicectl-and-keychain", "aot-prewarm", "shader-compile-and-pso-prewarm",
+            "rosetta-oracle-and-live-runner", "optimize-assets-mutate", "launcher", "sdk",
+            "scaffold", "catalog-cli-extras",
         ])
 
         let data = append_object_fields(store_base, [
@@ -2186,7 +2177,7 @@ priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys
         }
     }
     b.push_line("  Built-in counts : $ops_count ops families, $gp_count game profiles, $knob_count knobs")
-    b.push_line("  Stores          : unported ($DEFERRED_WAVE5_MSG)")
-    b.push_line("  iOS devices     : unported ($DEFERRED_WAVE5_MSG)")
+    b.push_line("  Stores          : offline read-only local discovery (steam-scan / store list-installed); login/network unimplemented")
+    b.push_line("  iOS devices     : unported (requires xcrun devicectl subprocess)")
     CliOutput.ok_text(b.finish())
 }

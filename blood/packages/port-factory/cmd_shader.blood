@@ -1,0 +1,242 @@
+/// Shader format catalog and offline shader/cache inspection commands backed by
+/// `shader_cache` (`shader-formats`, `shader-inspect`).
+namespace port_factory
+
+priv fn map_shader_cache(e: shader_cache.CacheError) -> CmdError {
+    runtime_error(e.message())
+}
+
+// ---------------------------------------------------------------------------
+// shader-formats [--sync | --check] [--tsv PATH] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn build_shader_format_dtos() -> Vec<factory_json.ShaderFormatSpecDto> {
+    let out: Vec<factory_json.ShaderFormatSpecDto> = Vec.with_capacity(shader_cache.SHADER_FORMAT_CATALOG.len())
+    for i in 0u64..shader_cache.SHADER_FORMAT_CATALOG.len() {
+        let s = shader_cache.SHADER_FORMAT_CATALOG[i]
+        out.push(factory_json.ShaderFormatSpecDto {
+            code: s.code.clone()
+            family: s.family.clone()
+            extensions: s.extensions.clone()
+            magic_signature: s.magic_signature.clone()
+            native_metal_pipeline: s.native_metal_pipeline.clone()
+            status: s.status.clone()
+        })
+    }
+    out
+}
+
+priv fn cmd_shader_formats(
+    opts: GlobalOptions,
+    sync: bool,
+    check: bool,
+    tsv_path: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let dtos = build_shader_format_dtos()
+    let target_path: Option<str> = if sync || check {
+        match tsv_path {
+            .Some(p) => .Some(p.clone())
+            .None => {
+                let root = require_repo_root(opts.repo)?
+                .Some(std.path.join(root, "db/shader_formats.tsv"))
+            }
+        }
+    } else {
+        .None
+    }
+
+    if check {
+        let path = target_path ?? "db/shader_formats.tsv"
+        let expected = shader_cache.format_shader_formats_tsv()
+        let parity = check_text_parity(path, expected, "db/shader_formats.tsv")?
+        let code = if parity.drifted {
+            factory_json.exit_codes.VERIFICATION_FAILED
+        } else {
+            factory_json.exit_codes.OK
+        }
+        let err_msg: Option<str> = if parity.drifted { .Some(parity.summary.clone()) } else { .None }
+        if opts.json {
+            let base = factory_json.shader_formats_data_json(dtos, .None)
+            let po = factory_json.JsonObj.with_capacity(8)
+            po.str("path", path)
+            po.bool("check", true)
+            push_parity_json(mut po, parity)
+            let data = append_object_fields(base, [member("parity", po.build())])
+            return CliOutput.from_envelope(
+                factory_json.JsonEnvelope.with_status("shader-formats", code, move data, err_msg),
+                opts.pretty,
+            )
+        }
+        let b = std.text.Builder.new()
+        b.push_line(parity.summary)
+        for s in parity.sample_diffs {
+            b.push_str("  ")
+            b.push_line(s)
+        }
+        return CliOutput.text(code, b.finish(), "")
+    }
+
+    if sync {
+        let path = target_path ?? "db/shader_formats.tsv"
+        let count = try {
+            shader_cache.sync_shader_formats_tsv(path)?
+        } catch {
+            e => fail map_shader_cache(e)
+        }
+        if opts.json {
+            let data = factory_json.shader_formats_data_json(dtos, .Some(path))
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("shader-formats", move data), opts.pretty)
+        }
+        return CliOutput.ok_text("synced $count standardized shader file formats -> $path\n")
+    }
+
+    if opts.json {
+        let data = factory_json.shader_formats_data_json(dtos, .None)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("shader-formats", move data), opts.pretty)
+    }
+    CliOutput.ok_text(shader_cache.format_shader_catalog_table())
+}
+
+// ---------------------------------------------------------------------------
+// shader-inspect <FILE_OR_DIR...> [--json]
+// ---------------------------------------------------------------------------
+
+priv fn collect_shader_inspect_files(paths: [str]) -> Vec<str> needs { std.sys.Fs } fails { CmdError } {
+    let files: Vec<str> = []
+    for p in paths {
+        match factory_doctor.lstat_kind(p) {
+            .None => fail usage_error("path does not exist: $p")
+            .Some(.Symlink) => fail usage_error("refusing to follow symlink: $p")
+            .Some(.File) => files.push(p.clone())
+            .Some(.Dir) => {
+                let entries = try { std.sys.Fs.list(p)? } catch {
+                    e => fail runtime_error("listing $p: ${factory_doctor.io_kind_str(e.kind)}")
+                }
+                let names: Vec<str> = []
+                for ent in entries {
+                    if ent.kind is .File {
+                        names.push(ent.name.clone())
+                    }
+                }
+                names.sort()
+                for n in names {
+                    files.push(std.path.join(p, n))
+                }
+            }
+            .Some(_) => fail usage_error("unsupported file type: $p")
+        }
+    }
+    if files.is_empty() {
+        fail usage_error("shader-inspect: no regular files found in supplied path(s)")
+    }
+    files
+}
+
+priv fn inspect_one_shader_file(path: str) -> (factory_json.ShaderInspectionDto, bool) needs { std.sys.Fs } fails { CmdError } {
+    let bytes = try {
+        shader_cache.read_regular_bytes(path, shader_cache.MAX_CACHE_ENTRY_BYTES)?
+    } catch {
+        e => fail map_shader_cache(e)
+    }
+    let fmt_id = shader_cache.detect_shader_format(.Some(path.clone()), bytes.view_of())
+    let spec = shader_cache.format_spec(fmt_id)
+    let entry_points: Vec<(str, str)> = []
+    let resource_count: u64 = 0
+    let resource_count_known = false
+    let library_target: Option<shader_types.LibraryTarget> = .None
+    let cached: Option<factory_json.shader.CachedShaderDto> = .None
+    let model_or_ver = "header_only"
+    let from_aw2s = false
+
+    if fmt_id is .TranslatorAw2sCache {
+        let (info, metal_entries) = try {
+            shader_cache.inspect_aw2s(bytes.view_of())?
+        } catch {
+            e => fail runtime_error("$path: invalid .aw2s cache entry: ${e.message()}")
+        }
+        from_aw2s = true
+        model_or_ver = "aw2s-v${info.version} (${info.producer.as_str()})"
+        for me in metal_entries {
+            let st_str = match me.stage() {
+                .Some(st) => st.as_str()
+                .None => "unknown"
+            }
+            entry_points.push((me.name.clone(), st_str))
+        }
+        if entry_points.is_empty() && !info.reflection.function_name.is_empty() {
+            entry_points.push((info.reflection.function_name.clone(), info.reflection.stage.as_str()))
+        }
+        resource_count = info.reflection.resources.len()
+        resource_count_known = true
+        library_target = info.target
+        cached = .Some(factory_json.shader.CachedShaderDto {
+            version: info.version.to_u32()
+            key: info.key
+            producer: info.producer
+            metallib_len: info.metallib_len
+            metallib_hash: info.metallib_hash
+            reflection: info.reflection
+            native_bindings: .None
+        })
+    }
+
+    let dto = factory_json.ShaderInspectionDto {
+        name: path.clone()
+        byte_len: bytes.len()
+        format_code: spec.code.clone()
+        format_family: spec.family.clone()
+        magic_signature: spec.magic_signature.clone()
+        shader_model_or_version: model_or_ver
+        container_parts: []
+        entry_points: move entry_points
+        resource_count
+        resource_count_known
+        declared_ranges: .None
+        library_exports: []
+        root_signature: .None
+        has_root_signature_or_push_constants: false
+        wave_or_workgroup_info: ""
+        embedded_dxbc_count: 0
+        embedded_spirv_count: 0
+        library_target
+        cached
+    }
+    (move dto, from_aw2s)
+}
+
+priv fn cmd_shader_inspect(opts: GlobalOptions, paths: [str]) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let files = collect_shader_inspect_files(paths)?
+    let items: Vec<factory_json.ShaderInspectionDto> = Vec.with_capacity(files.len())
+    let aw2s_count: u64 = 0
+    for f in files {
+        let (dto, is_aw2s) = inspect_one_shader_file(f)?
+        if is_aw2s { aw2s_count += 1 }
+        items.push(move dto)
+    }
+
+    if opts.json {
+        let base = factory_json.shader_inspect_data_json(items)
+        let data = append_object_fields(base, [
+            member("aw2s_records_verified", .UInt { value: aw2s_count }),
+            member("deep_bytecode_reflection_performed", .Bool { value: false }),
+        ])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("shader-inspect", move data), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    for item in items {
+        b.push_line("=== ${item.name} ===")
+        b.push_line("  Format       : ${item.format_code} (${item.format_family})")
+        b.push_line("  Size         : ${item.byte_len} bytes")
+        b.push_line("  Mode/Version : ${item.shader_model_or_version}")
+        if item.cached is .Some(c) {
+            b.push_line("  Cache Key    : ${c.key.to_hex()} (producer=${c.producer.as_str()}, metallib=${c.metallib_len} bytes)")
+            b.push_line("  Resources    : ${item.resource_count}")
+        }
+        for ep in item.entry_points {
+            b.push_line("  Entry Point  : ${ep.0} [${ep.1}]")
+        }
+    }
+    b.push_line("Note: format detection + .aw2s checksum verification only (deep DXIL/DXBC/SPIR-V bytecode reflection not performed).")
+    CliOutput.ok_text(b.finish())
+}

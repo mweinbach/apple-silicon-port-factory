@@ -174,9 +174,12 @@ test "cli parser rejects unknown flags missing values and invalid combinations" 
     assert (try parse_args(["not-a-real-command"])) is .Err(e) && e.message.contains("unknown subcommand")
 }
 
-test "cli defers wave 5 subcommands with non-zero exit and valid json envelope" {
+test "cli rejects unimplemented subcommands with non-zero exit and specific reason" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        let cmds: [str; 6] = ["steam-port", "ios-bundle", "scan", "store", "accounts", "launcher"]
+        let cmds: [str; 8] = [
+            "steam-port", "oracle", "aot-prewarm", "ios-devices",
+            "ios-install", "accounts", "launcher", "bench",
+        ]
         for c in cmds {
             let out = run_args([c.clone(), "--json"])
             assert out.exit_code == factory_json.exit_codes.USAGE_ERROR
@@ -186,12 +189,36 @@ test "cli defers wave 5 subcommands with non-zero exit and valid json envelope" 
             assert env.command == c
             assert !env.ok
             assert env.exit_code == factory_json.exit_codes.USAGE_ERROR
-            assert env.error is .Some(msg) && msg.contains(DEFERRED_WAVE5_MSG)
+            assert env.error is .Some(msg) && msg.contains("not implemented")
         }
-        // Deferred command with --help and unported flags must still exit non-zero.
+        // Unimplemented command with --help and flags must still exit non-zero.
         let out_help = run_args(["steam-port", "--dry-run", "--help"])
         assert out_help.exit_code == factory_json.exit_codes.USAGE_ERROR
-        assert out_help.stderr.contains(DEFERRED_WAVE5_MSG)
+        assert out_help.stderr.contains("not implemented")
+
+        // Specific backend reasons are surfaced.
+        let out_oracle = run_args(["oracle"])
+        assert out_oracle.exit_code == factory_json.exit_codes.USAGE_ERROR && out_oracle.stderr.contains("Rosetta")
+        let out_prewarm = run_args(["aot-prewarm"])
+        assert out_prewarm.exit_code == factory_json.exit_codes.USAGE_ERROR && out_prewarm.stderr.contains("x86-aot-cache")
+        let out_ios = run_args(["ios-install"])
+        assert out_ios.exit_code == factory_json.exit_codes.USAGE_ERROR && out_ios.stderr.contains("devicectl")
+
+        // Partially wired commands honestly reject unimplemented modes.
+        assert run_args(["ios-bundle", "/app", "--out", "/out.app"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["boot-triage", "--pe", "/app.exe"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["store", "list-owned"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["store", "accounts"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["store", "login", "--store", "steam"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["isa-coverage", "--sync"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["scan", "--record", "/a.exe"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["bundle-verify", "--full", "/a.app"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["estimate-storage", "/d", "--device", "id1"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["estimate-storage", "/d", "--out", "/o.app"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["steam-scan", "--html", "/out.html"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["shader-formats", "--sync", "--check"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["shader-formats", "--tsv", "/x.tsv"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-static-obj", "--manifest", "/g.toml"]).exit_code == factory_json.exit_codes.USAGE_ERROR
     }
 }
 
@@ -275,13 +302,15 @@ test "win32 audit and audit game on synthetic PE report resolved vs unresolved h
         let env_bad = factory_json.parse_error_envelope(r_bad.stdout)?
         assert env_bad.exit_code == factory_json.exit_codes.UNRESOLVED_IMPORTS
 
-        // audit-game honestly reports instruction_scan_performed=false and cpu_scan_performed=false.
+        // audit-game performs real x86-decode-mini scanning and honestly reports backend.
         let r_game = run_args(["audit-game", "/ok", "--json", "--pretty", "--repo", ws.clone()])
         assert r_game.exit_code == 0
         assert r_game.stdout.contains("\n  ")
         let env_game = factory_json.parse_envelope(r_game.stdout)?
-        assert env_game.data.get("instruction_scan_performed") is .Some(v) && v.as_bool() == .Some(false)
-        assert env_game.data.get("cpu_scan_performed") is .Some(v) && v.as_bool() == .Some(false)
+        assert env_game.data.get("instruction_scan_performed") is .Some(v) && v.as_bool() == .Some(true)
+        assert env_game.data.get("cpu_scan_performed") is .Some(v) && v.as_bool() == .Some(true)
+        assert env_game.data.get("decode_backend") is .Some(v) && v.as_str() == .Some("x86-decode-mini")
+        assert env_game.data.get("shader_scan_performed") is .Some(v) && v.as_bool() == .Some(false)
 
         // Focused anticheat-audit detects kernel-driver imports with INCOMPATIBLE (5).
         let ac_pe = make_test_pe([("advapi32.dll", ["CreateServiceW"])])?
@@ -293,7 +322,8 @@ test "win32 audit and audit game on synthetic PE report resolved vs unresolved h
         let r_ac = run_args(["anticheat-audit", "/ok/app.exe", "--json"])
         assert r_ac.exit_code == 0
         let env_ac = factory_json.parse_envelope(r_ac.stdout)?
-        assert env_ac.data.get("instruction_scan_performed") is .Some(v) && v.as_bool() == .Some(false)
+        assert env_ac.data.get("instruction_scan_performed") is .Some(v) && v.as_bool() == .Some(true)
+        assert env_ac.data.get("decode_backend") is .Some(v) && v.as_str() == .Some("x86-decode-mini")
 
         let r_dn = run_args(["dotnet-audit", "/ok/app.exe", "--json"])
         assert r_dn.exit_code == 0
@@ -405,6 +435,9 @@ test "live repo compatibility stats status and check commands succeed" {
         let od = run_args(["ops-db", "--check", "--repo", ".."])
         std.r#test.assert_msg(od.exit_code == 0, "ops-db --check failed: ${od.stdout}\n${od.stderr}")
 
+        let sf = run_args(["shader-formats", "--check", "--repo", ".."])
+        std.r#test.assert_msg(sf.exit_code == 0, "shader-formats --check failed: ${sf.stdout}\n${sf.stderr}")
+
         // compatibility --app-id 42 matches the committed ASPF fixture structurally.
         let fixture_raw = std.sys.Fs.read_text("../macos/ASPF/Tests/ASPFTests/Fixtures/compatibility.json")?
         assert factory_json.json_structurally_equal(
@@ -459,5 +492,348 @@ test "sync check commands detect drift and reject new stubs without writing" {
         // compatibility rejects malformed TSV cleanly.
         write_txt("$ws/db/compatibility.tsv", "corrupt\n")?
         assert run_args(["compatibility", "--repo", ws]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Wave 5 wired subcommand tests (x86-audit, bundle, store, report, shader)
+// ---------------------------------------------------------------------------
+
+priv fn make_test_aot(name: str, image_base: u64) -> Vec<u8> fails { aot_format.AotError } {
+    let key = aot_format.AotKey {
+        image_hash: [0x1122_3344_5566_7788u64, 0x99AA_BBCC_DDEE_FF00u64]
+        image_base
+        image_size: 0x3000u64
+        codegen_hash: 0xCAFE_BABEu64
+        knobs: 0u64
+    }
+    let off = aot_format.AOT_STUBS_BYTES.to_u32()
+    let img = aot_format.Image {
+        stub_banks: [0u32]
+        blocks: [
+            aot_format.BlockEnt {
+                ip: image_base + 0x1000u64
+                code_off: off
+                cold_off: off + 4u32
+                words: 1u32
+                main: 1u32
+                guest: 1u32
+            },
+        ]
+        code: [0xD65F_03C0u32]
+        code_words_len: 1u64
+        blocks_sorted: true
+    }
+    aot_format.encode(name, key, img, 0u32)?
+}
+
+priv fn make_minimal_arm64_exec(platform_id: u32) -> Vec<u8> {
+    // 32-byte mach_header_64 + 24-byte LC_BUILD_VERSION
+    let b = std.bytes.Bytes.with_capacity(56)
+    port_bytes.append_u32_le(mut b, factory_bundle.MH_MAGIC_64)
+    port_bytes.append_u32_le(mut b, factory_bundle.CPU_TYPE_ARM64)
+    port_bytes.append_u32_le(mut b, factory_bundle.CPU_SUBTYPE_ARM64_ALL)
+    port_bytes.append_u32_le(mut b, factory_bundle.MH_EXECUTE)
+    port_bytes.append_u32_le(mut b, 1u32)
+    port_bytes.append_u32_le(mut b, 24u32)
+    port_bytes.append_u32_le(mut b, 0u32)
+    port_bytes.append_u32_le(mut b, 0u32)
+    // LC_BUILD_VERSION
+    port_bytes.append_u32_le(mut b, factory_bundle.LC_BUILD_VERSION)
+    port_bytes.append_u32_le(mut b, 24u32)
+    port_bytes.append_u32_le(mut b, platform_id)
+    port_bytes.append_u32_le(mut b, 26u32 << 16)
+    port_bytes.append_u32_le(mut b, 26u32 << 16)
+    port_bytes.append_u32_le(mut b, 0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "x86-audit wired commands scan readiness runtime app isa and aot coverage" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ws = "/repo"
+        write_txt("$ws/Cargo.toml", "[workspace]\n")?
+        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\nd3d12.dll\tD3D12CreateDevice\t-\tGRAPHICS\treal\twin32_rt::d3d12::D3D12CreateDevice\tcrates/win32-rt/src/d3d12/mod.rs\n"
+        write_txt("$ws/db/win32_apis.tsv", win_tsv)?
+        write_txt("$ws/db/stub_inventory.tsv", "${factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER}\n")?
+
+        let pe = make_test_pe([
+            ("kernel32.dll", ["CreateFileW"]),
+            ("d3d12.dll", ["D3D12CreateDevice"]),
+        ])?
+        write_bin("/bin/app.exe", move pe)?
+
+        // scan
+        let sc = run_args(["scan", "/bin/app.exe", "--top", "4", "--json"])
+        assert sc.exit_code == 0
+        let sc_env = factory_json.parse_envelope(sc.stdout)?
+        assert sc_env.command == "scan"
+        assert sc_env.data.get("decode_backend") is .Some(v) && v.as_str() == .Some("x86-decode-mini")
+        assert sc_env.data.get("binaries_scanned") is .Some(v) && v.as_u64() == .Some(1)
+        assert run_args(["scan", "/bin/app.exe"]).exit_code == 0
+
+        // readiness
+        let rd = run_args(["readiness", "/bin/app.exe", "--repo", ws.clone(), "--json"])
+        assert rd.exit_code == 0
+        let rd_env = factory_json.parse_envelope(rd.stdout)?
+        assert rd_env.data.get("arm64_lowerer_queried") is .Some(v) && v.as_bool() == .Some(false)
+
+        // runtime-audit + --only filter
+        let rt = run_args(["runtime-audit", "/bin", "--only", "app", "--json"])
+        assert rt.exit_code == 0
+        let rt_env = factory_json.parse_envelope(rt.stdout)?
+        assert rt_env.command == "runtime-audit"
+        assert rt_env.data.get("binaries_audited") is .Some(v) && v.as_u64() == .Some(1)
+        assert run_args(["runtime-audit", "/bin", "--only", "nope"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // app-audit reports real PE subsystem (3 = CUI, not GUI)
+        let aa = run_args(["app-audit", "/bin/app.exe", "--json"])
+        assert aa.exit_code == 0
+        let aa_env = factory_json.parse_envelope(aa.stdout)?
+        assert aa_env.data.get("embedded_shaders_scanned") is .Some(v) && v.as_bool() == .Some(false)
+        assert aa_env.data.get("binaries") is .Some(arr)
+            && arr.as_array() is .Some(items)
+            && items.len() == 1
+            && items[0].get("is_console_subsystem") is .Some(vc) && vc.as_bool() == .Some(true)
+            && items[0].get("is_gui_subsystem") is .Some(vg) && vg.as_bool() == .Some(false)
+
+        // isa-coverage (per-PE text, tsv, json)
+        let ic = run_args(["isa-coverage", "/bin/app.exe", "--json"])
+        assert ic.exit_code == 0
+        let ic_env = factory_json.parse_envelope(ic.stdout)?
+        assert ic_env.data.get("exhaustive_iced_x86") is .Some(v) && v.as_bool() == .Some(false)
+        assert run_args(["isa-coverage", "/bin/app.exe", "--tsv"]).exit_code == 0
+
+        // aot-coverage (with --aot, --aot-dir, and --strict mismatch)
+        let aot_bytes = make_test_aot("app.exe", 0x1_4000_0000u64)?
+        write_bin("/aot/app.aot", move aot_bytes)?
+        let ac = run_args(["aot-coverage", "/bin/app.exe", "--aot", "/aot/app.aot", "--json"])
+        assert ac.exit_code == 0
+        let ac_env = factory_json.parse_envelope(ac.stdout)?
+        assert ac_env.data.get("image_base_matches") is .Some(v) && v.as_bool() == .Some(true)
+        assert run_args(["aot-coverage", "/bin/app.exe", "--aot-dir", "/aot", "--strict"]).exit_code == 0
+
+        let bad_aot = make_test_aot("app.exe", 0x2_0000_0000u64)?
+        write_bin("/aot_bad/app.aot", move bad_aot)?
+        assert run_args(["aot-coverage", "/bin/app.exe", "--aot", "/aot_bad/app.aot", "--strict"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+    }
+}
+
+test "factory-bundle wired commands aot-static-obj macho-inspect plan verify bundles" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        // aot-static-obj emits a valid ARM64 Mach-O .aot.o and rejects non-.aot input
+        let aot_bytes = make_test_aot("sample.exe", 0x1_4000_0000u64)?
+        write_bin("/work/sample.aot", move aot_bytes)?
+        let obj_out = run_args(["aot-static-obj", "/work/sample.aot", "--out", "/work/sample.aot.o", "--platform", "ios", "--json"])
+        std.r#test.assert_msg(obj_out.exit_code == 0, "aot-static-obj failed: ${obj_out.stdout}\n${obj_out.stderr}")
+        let obj_env = factory_json.parse_envelope(obj_out.stdout)?
+        assert obj_env.data.get("module_name") is .Some(v) && v.as_str() == .Some("sample.exe")
+        assert obj_env.data.get("emitted_blocks") is .Some(v) && v.as_u64() == .Some(1)
+        assert std.sys.Fs.exists("/work/sample.aot.o")?
+
+        write_txt("/work/not_aot.exe", "MZfake")?
+        assert run_args(["aot-static-obj", "/work/not_aot.exe"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // macho-inspect reads the emitted .aot.o
+        let mi = run_args(["macho-inspect", "/work/sample.aot.o", "--symbols", "--json"])
+        assert mi.exit_code == 0
+        let mi_env = factory_json.parse_envelope(mi.stdout)?
+        assert mi_env.data.get("count") is .Some(v) && v.as_u64() == .Some(1)
+
+        // bundle-plan and ios-bundle --plan
+        let bp = run_args([
+            "bundle-plan", "--out-dir", "/out", "--exe-src", "/src/Runner",
+            "--name", "Sample", "--bundle-id", "com.example.sample",
+            "--platform", "macos", "--sign", "-", "--json",
+        ])
+        assert bp.exit_code == 0
+        let bp_env = factory_json.parse_envelope(bp.stdout)?
+        assert bp_env.data.get("executed") is .Some(v) && v.as_bool() == .Some(false)
+
+        write_txt("/game/data.bin", "hello")?
+        let ibp = run_args([
+            "ios-bundle", "/game", "--plan", "--out", "/ios/Sample.app",
+            "--title", "Sample", "--bundle-id", "com.example.sample.ios", "--json",
+        ])
+        assert ibp.exit_code == 0
+        let ibp_env = factory_json.parse_envelope(ibp.stdout)?
+        assert ibp_env.command == "ios-bundle"
+
+        // Build minimal macOS .app and verify (round-trips factory_json.parse_bundle_verify_envelope)
+        let mac_plist = factory_bundle.render_info_plist(factory_bundle.InfoPlistConfig {
+            platform: .MacOs
+            display_name: "Sample"
+            executable: "Sample"
+            bundle_id: "com.example.sample"
+            removable_volumes_usage: .Some("Access portable game bundle payload on external drives.")
+        })?
+        write_txt("/apps/Sample.app/Contents/Info.plist", mac_plist)?
+        write_bin("/apps/Sample.app/Contents/PkgInfo", [b"APPL????"[0], b"APPL????"[1], b"APPL????"[2], b"APPL????"[3], b"APPL????"[4], b"APPL????"[5], b"APPL????"[6], b"APPL????"[7]])?
+        write_bin("/apps/Sample.app/Contents/MacOS/Sample", make_minimal_arm64_exec(factory_bundle.PLATFORM_MACOS))?
+        std.sys.Fs.make_dir_all("/apps/Sample.app/Contents/Frameworks")?
+        std.sys.Fs.make_dir_all("/apps/Sample.app/Contents/Resources")?
+
+        let bv = run_args(["bundle-verify", "/apps/Sample.app", "--json"])
+        std.r#test.assert_msg(bv.exit_code == 0, "bundle-verify failed: ${bv.stdout}")
+        let bv_env = factory_json.parse_bundle_verify_envelope(bv.stdout)?
+        assert bv_env.data is .Some(d) && d.passed_bundles == 1 && d.failed_bundles == 0 && d.bundles[0].warn_count >= 1
+
+        let bv_miss = run_args(["bundle-verify", "/apps/Missing.app", "--json"])
+        assert bv_miss.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        let bv_miss_env = factory_json.parse_bundle_verify_envelope(bv_miss.stdout)?
+        assert bv_miss_env.data is .Some(dm) && dm.failed_bundles == 1
+
+        // Build minimal iOS .app and verify (honestly codesign_ok=false, offline_only=true)
+        let ios_plist = factory_bundle.render_info_plist(factory_bundle.InfoPlistConfig {
+            platform: .IOs
+            display_name: "Sample"
+            executable: "PortHost"
+            bundle_id: "com.example.sample.ios"
+        })?
+        write_txt("/apps/SampleIos.app/Info.plist", ios_plist)?
+        write_bin("/apps/SampleIos.app/PortHost", make_minimal_arm64_exec(factory_bundle.PLATFORM_IOS))?
+        std.sys.Fs.make_dir_all("/apps/SampleIos.app/Frameworks")?
+        let iv = run_args(["ios-verify", "/apps/SampleIos.app", "--json"])
+        std.r#test.assert_msg(iv.exit_code == 0, "ios-verify failed: ${iv.stdout}")
+        let iv_env = factory_json.parse_envelope(iv.stdout)?
+        assert iv_env.data.get("codesign_ok") is .Some(v) && v.as_bool() == .Some(false)
+        assert iv_env.data.get("offline_only") is .Some(v) && v.as_bool() == .Some(true)
+        assert run_args(["ios-verify", "/apps/Sample.ipa"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // bundles lists both and round-trips factory_json.parse_bundles_envelope
+        let bl = run_args(["bundles", "--dir", "/apps", "--json"])
+        assert bl.exit_code == 0
+        let bl_env = factory_json.parse_bundles_envelope(bl.stdout)?
+        assert bl_env.data is .Some(bd) && bd.bundles_count == 2 && bd.external_volumes_count == 0
+    }
+}
+
+test "factory-store wired commands steam-scan store list-installed status info vdf-inspect" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"42\"\n\t\"name\"\t\t\"Sample\"\n\t\"StateFlags\"\t\t\"4\"\n\t\"installdir\"\t\t\"Sample\"\n\t\"SizeOnDisk\"\t\t\"1024\"\n\t\"buildid\"\t\t\"7\"\n}\n"
+        write_txt("/steam/steamapps/appmanifest_42.acf", acf)?
+        std.sys.Fs.make_dir_all("/steam/steamapps/common/Sample")?
+        let epic = "{\"CatalogItemId\":\"cid-1\",\"AppName\":\"SampleEpic\",\"DisplayName\":\"Sample Epic\",\"InstallLocation\":\"/epic_games/SampleEpic\",\"LaunchExecutable\":\"App.exe\",\"AppVersionString\":\"1.0\",\"InstallSize\":2048,\"bIsIncompleteInstall\":false}"
+        write_txt("/epic/sample.item", epic)?
+        std.sys.Fs.make_dir_all("/epic_games/SampleEpic")?
+
+        let ss = run_args(["steam-scan", "--root", "/steam", "--json"])
+        assert ss.exit_code == 0
+        let ss_env = factory_json.parse_envelope(ss.stdout)?
+        assert ss_env.data.get("installed_games_count") is .Some(v) && v.as_u64() == .Some(1)
+        assert ss_env.data.get("offline") is .Some(v) && v.as_bool() == .Some(true)
+
+        // store list-installed round-trips factory_json.parse_list_installed_envelope
+        let li = run_args(["store", "list-installed", "--steam-root", "/steam", "--epic-dir", "/epic", "--json"])
+        assert li.exit_code == 0
+        let li_env = factory_json.parse_list_installed_envelope(li.stdout)?
+        assert li_env.data is .Some(cr) && cr.stores.len() == 2 && cr.stores[0].total == 1 && cr.stores[1].total == 1
+
+        // store status round-trips factory_json.parse_status_envelope
+        let st = run_args(["store", "status", "--json"])
+        assert st.exit_code == 0
+        let st_env = factory_json.parse_status_envelope(st.stdout)?
+        assert st_env.data is .Some(sr) && sr.stores.len() == 2 && !sr.stores[0].logged_in
+
+        // store info for steam and epic
+        assert run_args(["store", "info", "42", "--store", "steam", "--steam-root", "/steam", "--json"]).exit_code == 0
+        assert run_args(["store", "info", "SampleEpic", "--store", "epic", "--epic-dir", "/epic", "--json"]).exit_code == 0
+        assert run_args(["store", "info", "999", "--store", "steam", "--steam-root", "/steam"]).exit_code == factory_json.exit_codes.RUNTIME_ERROR
+
+        // vdf-inspect on acf, epic-item, and plain vdf
+        let va = run_args(["vdf-inspect", "/steam/steamapps/appmanifest_42.acf", "--json"])
+        assert va.exit_code == 0
+        let va_env = factory_json.parse_envelope(va.stdout)?
+        assert va_env.data.get("format") is .Some(v) && v.as_str() == .Some("acf")
+        assert va_env.data.get("app_id") is .Some(v) && v.as_u64() == .Some(42)
+
+        let ve = run_args(["vdf-inspect", "/epic/sample.item", "--json"])
+        assert ve.exit_code == 0
+        let ve_env = factory_json.parse_envelope(ve.stdout)?
+        assert ve_env.data.get("format") is .Some(v) && v.as_str() == .Some("epic-item")
+
+        let vv = run_args(["vdf-inspect", "/steam/steamapps/appmanifest_42.acf", "--format", "vdf"])
+        assert vv.exit_code == 0 && vv.stdout.contains("AppState")
+
+        // binary VDF round-trip via vdf-inspect
+        let bdoc = factory_store.vdf_binary.BinaryVdfBuilder.new()
+        bdoc.str("k", "val")
+        bdoc.i32("n", 7i32)
+        let bbytes = factory_store.vdf_binary.encode(bdoc.build())?
+        write_bin("/steam/test.bvdf", move bbytes)?
+        let vb = run_args(["vdf-inspect", "/steam/test.bvdf", "--format", "binary", "--json"])
+        assert vb.exit_code == 0
+        let vb_env = factory_json.parse_envelope(vb.stdout)?
+        assert vb_env.data.get("format") is .Some(v) && v.as_str() == .Some("binary")
+    }
+}
+
+test "factory-report wired commands frame-report boot-triage gpu-audit estimate-storage" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        write_txt("/logs/base.log", "frame=1 dt_ms=10.0\nframe=2 dt_ms=11.0\n")?
+        write_txt("/logs/cand.log", "frame=1 dt_ms=10.0\nframe=2 dt_ms=25.0\n")?
+        let fr = run_args(["frame-report", "/logs/cand.log", "--baseline", "/logs/base.log", "--json"])
+        assert fr.exit_code == 0
+        let fr_env = factory_json.parse_envelope(fr.stdout)?
+        assert fr_env.command == "frame-report" && fr_env.data.get("diff").is_some()
+        assert run_args(["frame-report", "/logs/base.log"]).exit_code == 0
+
+        write_txt("/logs/clean.log", "info: boot complete\n")?
+        let bt_ok = run_args(["boot-triage", "--log-file", "/logs/clean.log", "--exit-code", "0", "--json"])
+        assert bt_ok.exit_code == 0
+
+        write_txt("/logs/missing.log", "UNIMPLEMENTED foo.dll!BarFunc\n")?
+        let bt_bad = run_args(["boot-triage", "--log-file", "/logs/missing.log", "--exit-code", "-1", "--json-out", "/logs/triage.json", "--json"])
+        assert bt_bad.exit_code == factory_json.exit_codes.UNRESOLVED_IMPORTS
+        assert std.sys.Fs.exists("/logs/triage.json")?
+        let bt_env = factory_json.parse_error_envelope(bt_bad.stdout)?
+        assert bt_env.command == "boot-triage"
+
+        // gpu-audit on empty shader cache dir and corrupt shard entry with --fail-on error
+        std.sys.Fs.make_dir_all("/cache/ns1")?
+        let ga = run_args(["gpu-audit", "/cache", "--json"])
+        assert ga.exit_code == 0
+        let ga_env = factory_json.parse_envelope(ga.stdout)?
+        assert ga_env.command == "gpu-audit"
+
+        write_txt("/cache/ns1/ab/00000000000000000000000000000001.aw2s", "corrupt")?
+        assert run_args(["gpu-audit", "/cache", "--fail-on", "error"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+
+        // estimate-storage on synthetic game dir
+        write_txt("/payload/a.bin", "12345678")?
+        write_txt("/payload/b.bin", "12345678")?
+        let es = run_args(["estimate-storage", "/payload", "--profile", "compact", "--json"])
+        assert es.exit_code == 0
+        let es_env = factory_json.parse_envelope(es.stdout)?
+        assert es_env.data.get("total_bytes") is .Some(v) && v.as_u64() == .Some(16)
+        assert es_env.data.get("destination_free_bytes_checked") is .Some(v) && v.as_bool() == .Some(false)
+    }
+}
+
+test "shader-cache wired commands shader-formats and shader-inspect" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        // shader-formats list needs no repo
+        let sf = run_args(["shader-formats", "--json"])
+        assert sf.exit_code == 0
+        let sf_env = factory_json.parse_envelope(sf.stdout)?
+        assert sf_env.data.get("formats_count") is .Some(v) && v.as_u64() == .Some(shader_cache.SHADER_FORMAT_COUNT)
+
+        // --sync and --check detect drift cleanly
+        let s_sync = run_args(["shader-formats", "--sync", "--tsv", "/out/shader_formats.tsv"])
+        assert s_sync.exit_code == 0
+        assert run_args(["shader-formats", "--check", "--tsv", "/out/shader_formats.tsv"]).exit_code == 0
+        write_txt("/out/shader_formats.tsv", "stale\n")?
+        assert run_args(["shader-formats", "--check", "--tsv", "/out/shader_formats.tsv"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+
+        // shader-inspect on WGSL and SPIR-V magic, plus corrupt .aw2s rejection
+        write_txt("/sh/main.wgsl", "@compute @workgroup_size(1) fn main() {}\n")?
+        write_bin("/sh/test.spv", [0x03u8, 0x02u8, 0x23u8, 0x07u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        let si = run_args(["shader-inspect", "/sh", "--json"])
+        assert si.exit_code == 0
+        let si_env = factory_json.parse_envelope(si.stdout)?
+        assert si_env.data.get("shaders_inspected") is .Some(v) && v.as_u64() == .Some(2)
+
+        write_txt("/bad/broken.aw2s", "AW2SHC04short")?
+        assert run_args(["shader-inspect", "/bad/broken.aw2s"]).exit_code == factory_json.exit_codes.RUNTIME_ERROR
     }
 }

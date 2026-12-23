@@ -1,0 +1,752 @@
+/// Read-only storefront discovery and VDF/ACF/appinfo/Epic manifest inspection
+/// commands backed by `factory_store` (`steam-scan`, `store`, `vdf-inspect`).
+namespace port_factory
+
+priv fn map_store(e: factory_store.StoreError) -> CmdError {
+    match e {
+        .NotFound { .. } => usage_error(e.to_string())
+        .InvalidPath { .. } => usage_error(e.to_string())
+        .PathTraversal { .. } => usage_error(e.to_string())
+        _ => runtime_error(e.to_string())
+    }
+}
+
+priv fn load_compat_records_opt(explicit_repo: Option<str>) -> Vec<factory_catalogs.compatibility.CatalogRecord> needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let root_opt: Option<str> = if explicit_repo.is_some() {
+        .Some(require_repo_root(explicit_repo)?)
+    } else {
+        find_repo_root(.None)?
+    }
+    let .Some(root) = root_opt else { return [] }
+    let p = std.path.join(root, "db/compatibility.tsv")
+    match (try factory_catalogs.compatibility.load_catalog(p)) {
+        .Ok(recs) => recs
+        .Err(_) => []
+    }
+}
+
+priv fn format_store_warnings(warnings: [factory_store.DiscoveryWarning]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(warnings.len())
+    for w in warnings {
+        out.push("${w.path}: ${w.message}")
+    }
+    out
+}
+
+priv fn discover_steam(roots: [str]) -> factory_store.steam.SteamDiscoveryReport needs { std.sys.Fs, std.sys.Env } {
+    if roots.is_empty() {
+        return factory_store.steam.discover_default_steam_apps()
+    }
+    let resolved: Vec<str> = Vec.with_capacity(roots.len())
+    for r in roots {
+        resolved.push(resolve_cli_read_path(r))
+    }
+    factory_store.steam.discover_installed_apps_report(resolved)
+}
+
+priv fn discover_epic(epic_dir: Option<str>) -> factory_store.epic.EpicDiscoveryReport needs { std.sys.Fs, std.sys.Env } {
+    match epic_dir {
+        .Some(d) => factory_store.epic.discover_epic_manifests_report(resolve_cli_read_path(d))
+        .None => factory_store.epic.discover_default_epic_manifests()
+    }
+}
+
+priv fn steam_app_primary_exe(app: factory_store.steam.InstalledSteamApp) -> Option<str> needs { std.sys.Fs } {
+    if !app.install_dir_exists { return .None }
+    let cands = factory_store.steam.detect_launch_candidates(app.install_path)
+    if cands.is_empty() { .None } else { .Some(cands[0].clone()) }
+}
+
+
+
+// ---------------------------------------------------------------------------
+// steam-scan [--root DIR...] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn cmd_steam_scan(opts: GlobalOptions, roots: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let rep = discover_steam(roots)
+    let compat_records = load_compat_records_opt(opts.repo)?
+    let warnings = format_store_warnings(rep.warnings)
+
+    let installed: Vec<factory_json.SteamInstalledGameDto> = Vec.with_capacity(rep.apps.len())
+    for app in rep.apps {
+        let m = app.manifest
+        let id_str = "${m.app_id}"
+        let exe = steam_app_primary_exe(app)
+        let compat = factory_catalogs.compatibility.Platforms.from_catalog(compat_records, "steam", id_str, m.name, true, "")
+        let build_str = if m.build_id > 0 { "${m.build_id}" } else { "" }
+        installed.push(factory_json.SteamInstalledGameDto {
+            app_id: move id_str
+            name: m.name.clone()
+            source_label: "steam-local"
+            install_dir: app.install_path.clone()
+            size_on_disk_bytes: m.size_on_disk
+            build_id: move build_str
+            platform: "unknown"
+            primary_exe: move exe
+            pe_count: 0
+            total_imports: 0
+            resolved_imports: 0
+            compatibility: move compat
+            engine_profile: ""
+        })
+    }
+
+    if opts.json {
+        let dto = factory_json.SteamLibraryScanDto {
+            users_count: 0
+            library_folders: rep.library_folders.clone()
+            installed_games: move installed
+            owned_games: []
+        }
+        let base = factory_json.steam_scan_data_json(dto, .None)
+        let data = append_object_fields(base, [
+            member("offline", .Bool { value: true }),
+            member("ownership_scanned", .Bool { value: false }),
+            member("pe_imports_scanned", .Bool { value: false }),
+            member("warnings", string_array_val(warnings)),
+        ])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("steam-scan", move data), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== Steam Library Scan (Read-Only Local Discovery) ===")
+    b.push_line("  Library folders : ${rep.library_folders.len()}")
+    for lf in rep.library_folders {
+        b.push_line("    - $lf")
+    }
+    b.push_line("  Installed apps  : ${rep.apps.len()}")
+    for i in 0u64..rep.apps.len() {
+        let app = rep.apps[i]
+        let m = app.manifest
+        let state = if m.is_fully_installed() { "installed" } else { "state=${m.state_flags}" }
+        let exists_tag = if app.install_dir_exists { "" } else { " [dir missing]" }
+        b.push_line("    - [${m.app_id}] ${m.name} ($state, ${m.size_on_disk} B)$exists_tag -> ${app.install_path}")
+    }
+    if !warnings.is_empty() {
+        b.push_line("  Warnings (${warnings.len()}):")
+        for w in warnings {
+            b.push_line("    [WARN] $w")
+        }
+    }
+    b.push_line("Note: offline local .acf scan only (owned library, loginusers.vdf, and HTML browser generation not performed).")
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// store <op> [id] [--store steam|epic|all] [--steam-root DIR...] [--epic-dir DIR]
+//       [--appinfo FILE] [--limit N] [--offset N] [--json]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct StoreArgs {
+    op: str
+    id: Option<str>
+    store: Option<str>
+    steam_roots: Vec<str>
+    epic_dir: Option<str>
+    appinfo: Option<str>
+    limit: Option<u64>
+    offset: u64
+}
+
+priv fn store_op_unimplemented_reason(op: str) -> Option<str> {
+    match op {
+        "list-owned" => .Some("store list-owned requires authenticated network/account access (DepotDownloader / legendary) and loginusers.vdf parsing, which are not implemented in standalone port-factory; use `store list-installed` for local manifests")
+        "accounts" => .Some("store accounts requires session/profile storage and loginusers.vdf parsing, which are not implemented in standalone port-factory")
+        "login" | "logout" | "switch-account" => .Some("store $op requires credential/session management and DepotDownloader/legendary subprocesses, which are not implemented in standalone port-factory")
+        "download" | "verify" | "update" => .Some("store $op requires network access and DepotDownloader/legendary subprocesses, which are not implemented in standalone port-factory")
+        "uninstall" => .Some("store uninstall requires mutating storefront installation management, which is not implemented in standalone port-factory")
+        "launch-args" | "dlc" => .Some("store $op requires online catalog/auth metadata or DepotDownloader/legendary, which are not implemented in standalone port-factory")
+        "install-tool" => .Some("store install-tool requires downloading external storefront binaries over HTTPS, which is not implemented in standalone port-factory")
+        _ => .None
+    }
+}
+
+priv fn slice_games(
+    games: Vec<factory_json.StoreGameEntry>,
+    offset: u64,
+    limit: Option<u64>,
+) -> Vec<factory_json.StoreGameEntry> {
+    if offset >= games.len() { return [] }
+    let avail = games.len() - offset
+    let take = match limit {
+        .Some(l) if l < avail => l
+        _ => avail
+    }
+    let out: Vec<factory_json.StoreGameEntry> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        out.push(games[offset + i].clone())
+    }
+    out
+}
+
+priv fn build_steam_catalog_entry(
+    roots: [str],
+    compat_records: [factory_catalogs.compatibility.CatalogRecord],
+    offset: u64,
+    limit: Option<u64>,
+) -> factory_json.StoreCatalogEntry needs { std.sys.Fs, std.sys.Env } {
+    let rep = discover_steam(roots)
+    let games: Vec<factory_json.StoreGameEntry> = Vec.with_capacity(rep.apps.len())
+    for app in rep.apps {
+        let m = app.manifest
+        let id_str = "${m.app_id}"
+        let exe = steam_app_primary_exe(app)
+        let compat = factory_catalogs.compatibility.Platforms.from_catalog(compat_records, "steam", id_str, m.name, true, "")
+        games.push(factory_json.StoreGameEntry {
+            store: "steam"
+            app_id: move id_str
+            title: .Present { value: m.name.clone() }
+            install_path: .Present { value: app.install_path.clone() }
+            executable: factory_json.OptionalField.from_nullable(exe)
+            version: .Null
+            build_id: if m.build_id > 0 { .Present { value: "${m.build_id}" } } else { .Absent }
+            platform: .Null
+            installed: .Present { value: m.is_fully_installed() && app.install_dir_exists }
+            disk_size_bytes: .Present { value: m.size_on_disk }
+            compatibility: .Present { value: move compat }
+        })
+    }
+    let total = games.len()
+    factory_json.StoreCatalogEntry {
+        store: "steam"
+        source: "local-cache"
+        is_complete: true
+        warnings: format_store_warnings(rep.warnings)
+        total
+        offset
+        games: slice_games(games, offset, limit)
+    }
+}
+
+priv fn build_epic_catalog_entry(
+    epic_dir: Option<str>,
+    compat_records: [factory_catalogs.compatibility.CatalogRecord],
+    offset: u64,
+    limit: Option<u64>,
+) -> factory_json.StoreCatalogEntry needs { std.sys.Fs, std.sys.Env } {
+    let rep = discover_epic(epic_dir)
+    let games: Vec<factory_json.StoreGameEntry> = Vec.with_capacity(rep.apps.len())
+    for app in rep.apps {
+        let m = app.manifest
+        let title = if m.display_name.is_empty() { m.app_name.clone() } else { m.display_name.clone() }
+        let launch_norm = m.normalized_launch_executable()
+        let exe_field: factory_json.OptionalField<str> = if launch_norm.is_empty() {
+            .Null
+        } else {
+            .Present { value: move launch_norm }
+        }
+        let ver_field: factory_json.OptionalField<str> = if m.app_version_string.is_empty() {
+            .Null
+        } else {
+            .Present { value: m.app_version_string.clone() }
+        }
+        let compat = factory_catalogs.compatibility.Platforms.from_catalog(compat_records, "epic", m.app_name, title, true, m.app_version_string)
+        games.push(factory_json.StoreGameEntry {
+            store: "epic"
+            app_id: m.app_name.clone()
+            title: .Present { value: move title }
+            install_path: .Present { value: m.install_location.clone() }
+            executable: exe_field
+            version: ver_field
+            platform: .Null
+            installed: .Present { value: m.is_fully_installed() && app.install_dir_exists }
+            disk_size_bytes: .Present { value: m.install_size }
+            compatibility: .Present { value: move compat }
+        })
+    }
+    let total = games.len()
+    factory_json.StoreCatalogEntry {
+        store: "epic"
+        source: "local-cache"
+        is_complete: true
+        warnings: format_store_warnings(rep.warnings)
+        total
+        offset
+        games: slice_games(games, offset, limit)
+    }
+}
+
+priv fn build_offline_store_status_report() -> factory_json.StoreStatusReport {
+    let warn = "read-only local manifest discovery only; login, sync, and DepotDownloader/legendary subprocesses are not implemented"
+    factory_json.StoreStatusReport {
+        stores: [
+            factory_json.StoreStatusEntry {
+                store: "steam"
+                account: "default"
+                logged_in: false
+                state: "offline"
+                offline: true
+                tool_installed: false
+                username: .Null
+                steam_id64: .Null
+                local_client_remembered: .Present { value: false }
+                warning: .Present { value: warn.clone() }
+            },
+            factory_json.StoreStatusEntry {
+                store: "epic"
+                account: "default"
+                logged_in: false
+                state: "offline"
+                offline: true
+                tool_installed: false
+                display_name: .Null
+                warning: .Present { value: move warn }
+            },
+        ]
+    }
+}
+
+priv fn cmd_store_info(opts: GlobalOptions, a: StoreArgs, store: str) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let .Some(app_id) = a.id else {
+        fail usage_error("store info requires <app-id> --store steam|epic")
+    }
+    if store == "steam" {
+        let .Some(want_id) = factory_store.parse_u32_strict(app_id) else {
+            fail usage_error("store info --store steam: invalid numeric AppID '$app_id'")
+        }
+        let rep = discover_steam(a.steam_roots)
+        let found_idx: Option<u64> = for i in 0u64..rep.apps.len() {
+            if rep.apps[i].manifest.app_id == want_id { break .Some(i) }
+        } else {
+            .None
+        }
+        let appinfo_node: Option<factory_json.JsonValue> = match a.appinfo {
+            .Some(ai_raw) => {
+                let bytes = try {
+                    shader_cache.read_regular_bytes(resolve_cli_read_path(ai_raw), factory_store.MAX_APPINFO_RECORD_BYTES * 8)?
+                } catch {
+                    e => fail runtime_error(e.message())
+                }
+                let filter: Set<u32> = Set.new()
+                let _ = filter.insert(want_id)
+                let parsed = try {
+                    factory_store.vdf_binary.parse_appinfo_filtered(bytes.view_of(), .Some(filter))?
+                } catch {
+                    e => fail map_store(e)
+                }
+                if parsed.entries.is_empty() {
+                    .None
+                } else {
+                    .Some(appinfo_entry_to_json(parsed.entries[0]))
+                }
+            }
+            .None => .None
+        }
+        let .Some(idx) = found_idx else {
+            if appinfo_node is .Some(ai_val) {
+                if opts.json {
+                    let o = factory_json.JsonObj.with_capacity(4)
+                    o.str("store", "steam")
+                    o.str("app_id", app_id)
+                    o.bool("installed", false)
+                    o.val("appinfo", move ai_val)
+                    return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", o.build()), opts.pretty)
+                }
+                return CliOutput.ok_text("Steam AppID $app_id found in appinfo.vdf (not installed locally)\n")
+            }
+            fail runtime_error("Steam AppID $app_id not found in local steamapps manifests")
+        }
+        let app = rep.apps[idx]
+        let m = app.manifest
+        let cands = if app.install_dir_exists {
+            factory_store.steam.detect_launch_candidates(app.install_path)
+        } else {
+            []
+        }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(11)
+            o.str("store", "steam")
+            o.str("app_id", app_id)
+            o.str("title", m.name)
+            o.bool("installed", m.is_fully_installed() && app.install_dir_exists)
+            o.str("install_dir", m.install_dir)
+            o.str("install_path", app.install_path)
+            o.str("manifest_path", app.manifest_path)
+            o.u64("size_on_disk", m.size_on_disk)
+            o.u64("build_id", m.build_id)
+            o.str_array("launch_candidates", cands)
+            o.val("appinfo", appinfo_node ?? .Null)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", o.build()), opts.pretty)
+        }
+        let b = std.text.Builder.new()
+        b.push_line("Steam App: ${m.name} (AppID ${m.app_id})")
+        b.push_line("  Install path : ${app.install_path} (exists=${app.install_dir_exists})")
+        b.push_line("  Size on disk : ${m.size_on_disk} B | build=${m.build_id} | state=${m.state_flags}")
+        if !cands.is_empty() {
+            b.push_line("  Launch exes  : ${std.text.join(cands, ", ")}")
+        }
+        return CliOutput.ok_text(b.finish())
+    }
+
+    if store == "epic" {
+        let rep = discover_epic(a.epic_dir)
+        let found_idx: Option<u64> = for i in 0u64..rep.apps.len() {
+            if rep.apps[i].manifest.app_name == app_id || std.text.eq_ignore_ascii_case(rep.apps[i].manifest.display_name, app_id) {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let .Some(idx) = found_idx else {
+            fail runtime_error("Epic app '$app_id' not found in local .item manifests")
+        }
+        let app = rep.apps[idx]
+        let m = app.manifest
+        let launch_exe = m.normalized_launch_executable()
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(9)
+            o.str("store", "epic")
+            o.str("app_id", m.app_name)
+            o.str("catalog_item_id", m.catalog_item_id)
+            o.str("title", m.display_name)
+            o.bool("installed", m.is_fully_installed() && app.install_dir_exists)
+            o.str("install_path", m.install_location)
+            o.str("launch_executable", launch_exe)
+            o.str("version", m.app_version_string)
+            o.u64("install_size", m.install_size)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", o.build()), opts.pretty)
+        }
+        let b = std.text.Builder.new()
+        b.push_line("Epic App: ${m.display_name} (${m.app_name})")
+        b.push_line("  Install path : ${m.install_location} (exists=${app.install_dir_exists})")
+        b.push_line("  Executable   : $launch_exe | version=${m.app_version_string} | size=${m.install_size} B")
+        return CliOutput.ok_text(b.finish())
+    }
+
+    fail usage_error("store info requires --store steam or --store epic")
+}
+
+priv fn cmd_store(opts: GlobalOptions, a: StoreArgs) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    if store_op_unimplemented_reason(a.op) is .Some(reason) {
+        fail usage_error(reason)
+    }
+
+    if a.op == "list-installed" {
+        if a.id.is_some() {
+            fail usage_error("store list-installed does not take a positional app ID")
+        }
+        let store = a.store ?? "all"
+        let compat_records = load_compat_records_opt(opts.repo)?
+        if store == "all" {
+            let steam_e = build_steam_catalog_entry(a.steam_roots, compat_records, a.offset, a.limit)
+            let epic_e = build_epic_catalog_entry(a.epic_dir, compat_records, a.offset, a.limit)
+            let report = factory_json.StoreCatalogReport { stores: [move steam_e, move epic_e] }
+            if opts.json {
+                let val = parse_report_json_val(report.to_json())?
+                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", move val), opts.pretty)
+            }
+            let b = std.text.Builder.with_capacity(512)
+            for s in report.stores {
+                b.push_line("=== ${s.store} (${s.total} installed) ===")
+                for g in s.games {
+                    let t = g.title.as_option() ?? g.app_id
+                    let p = g.install_path.as_option() ?? ""
+                    b.push_line("  - [${g.app_id}] $t -> $p")
+                }
+                for w in s.warnings {
+                    b.push_line("  [WARN] $w")
+                }
+            }
+            return CliOutput.ok_text(b.finish())
+        }
+        let entry = if store == "steam" {
+            build_steam_catalog_entry(a.steam_roots, compat_records, a.offset, a.limit)
+        } else if store == "epic" {
+            build_epic_catalog_entry(a.epic_dir, compat_records, a.offset, a.limit)
+        } else {
+            fail usage_error("store: invalid --store '$store' (expected steam, epic, or all)")
+        }
+        if opts.json {
+            let wrap = factory_json.StoreCatalogReport { stores: [move entry] }
+            let val = parse_report_json_val(wrap.to_json())?
+            let single = if val.get("stores") is .Some(arr) && arr.as_array() is .Some(items) && !items.is_empty() {
+                items[0].clone()
+            } else {
+                val
+            }
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", move single), opts.pretty)
+        }
+        let b = std.text.Builder.new()
+        b.push_line("=== ${entry.store} (${entry.total} installed) ===")
+        for g in entry.games {
+            let t = g.title.as_option() ?? g.app_id
+            let p = g.install_path.as_option() ?? ""
+            b.push_line("  - [${g.app_id}] $t -> $p")
+        }
+        for w in entry.warnings {
+            b.push_line("  [WARN] $w")
+        }
+        return CliOutput.ok_text(b.finish())
+    }
+
+    if a.op == "status" {
+        let store = a.store ?? "all"
+        let rep = build_offline_store_status_report()
+        if store == "all" {
+            if opts.json {
+                let val = parse_report_json_val(rep.to_json())?
+                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", move val), opts.pretty)
+            }
+            let b = std.text.Builder.new()
+            for s in rep.stores {
+                b.push_line("${s.store}: ${s.state} (logged_in=${s.logged_in}, tool_installed=${s.tool_installed})")
+            }
+            return CliOutput.ok_text(b.finish())
+        }
+        let idx: u64 = if store == "steam" {
+            0
+        } else if store == "epic" {
+            1
+        } else {
+            fail usage_error("store: invalid --store '$store' (expected steam, epic, or all)")
+        }
+        if opts.json {
+            let val = parse_report_json_val(rep.to_json())?
+            let single = if val.get("stores") is .Some(arr) && arr.as_array() is .Some(items) && idx < items.len() {
+                items[idx].clone()
+            } else {
+                val
+            }
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", move single), opts.pretty)
+        }
+        let s = rep.stores[idx]
+        return CliOutput.ok_text("${s.store}: ${s.state} (logged_in=${s.logged_in}, tool_installed=${s.tool_installed})\n")
+    }
+
+    if a.op == "info" {
+        let store = a.store ?? ""
+        return cmd_store_info(opts, a, store)?
+    }
+
+    fail usage_error("unknown store operation '${a.op}' (supported offline: list-installed, status, info)")
+}
+
+// ---------------------------------------------------------------------------
+// vdf-inspect <FILE> [--format auto|vdf|acf|libraryfolders|binary|appinfo|epic-item]
+//             [--app-id ID...] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn vdf_text_to_json(v: factory_store.vdf_text.VdfValue) -> factory_json.JsonValue {
+    match v {
+        .Str { value } => .Str { value: value.clone() }
+        .Map { entries } => {
+            let out: Vec<factory_json.JsonMember> = Vec.with_capacity(entries.len())
+            for e in entries {
+                out.push(member(e.key, vdf_text_to_json(e.value)))
+            }
+            .Object { entries: out }
+        }
+    }
+}
+
+priv fn vdf_binary_to_json(v: factory_store.vdf_binary.BinaryVdfValue) -> factory_json.JsonValue {
+    match v {
+        .Str { value } => .Str { value: value.clone() }
+        .Int32 { value } => .Int { value: value.to_i64() }
+        .Float32 { value } => .Float { value: value.to_f64() }
+        .UInt64 { value } => .UInt { value }
+        .Map { entries } => {
+            let out: Vec<factory_json.JsonMember> = Vec.with_capacity(entries.len())
+            for e in entries {
+                out.push(member(e.key, vdf_binary_to_json(e.value)))
+            }
+            .Object { entries: out }
+        }
+    }
+}
+
+priv fn appinfo_entry_to_json(e: factory_store.vdf_binary.AppInfoEntry) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(5)
+    o.u64("app_id", e.app_id.to_u64())
+    o.u64("info_state", e.info_state.to_u64())
+    o.u64("last_updated", e.last_updated.to_u64())
+    o.u64("change_number", e.change_number.to_u64())
+    o.val("root", vdf_binary_to_json(e.root))
+    o.build()
+}
+
+priv fn detect_vdf_format(path: str, bytes: [u8]) -> str {
+    let base = port_manifest.to_ascii_lower(base_file_name(path))
+    if base.ends_with(".item") { return "epic-item" }
+    if base.ends_with(".acf") { return "acf" }
+    if base == "libraryfolders.vdf" { return "libraryfolders" }
+    if bytes.len() >= 4 {
+        let magic = std.bytes.load_u32_le(bytes, 0)
+        if magic == factory_store.vdf_binary.APPINFO_MAGIC_V27
+            || magic == factory_store.vdf_binary.APPINFO_MAGIC_V28
+            || magic == factory_store.vdf_binary.APPINFO_MAGIC_V29
+        {
+            return "appinfo"
+        }
+    }
+    if !bytes.is_empty() && bytes[0] <= factory_store.vdf_binary.TAG_END && bytes[0] != '\t' && bytes[0] != '\n' {
+        return "binary"
+    }
+    "vdf"
+}
+
+priv fn cmd_vdf_inspect(
+    opts: GlobalOptions,
+    path: str,
+    format_arg: Option<str>,
+    app_ids: [u32],
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let resolved = resolve_cli_read_path(path)
+    let raw_bytes = try {
+        shader_cache.read_regular_bytes(resolved, factory_store.MAX_APPINFO_RECORD_BYTES * 8)?
+    } catch {
+        e => fail runtime_error(e.message())
+    }
+    let fmt = match format_arg {
+        .Some(f) if f != "auto" => port_manifest.to_ascii_lower(f)
+        _ => detect_vdf_format(path, raw_bytes.view_of())
+    }
+
+    if fmt == "acf" {
+        let text = try { std.text.from_utf8_slice(raw_bytes.view_of())? } catch {
+            std.Malformed { .. } => fail runtime_error("$path: invalid UTF-8")
+        }
+        let m = try { factory_store.steam.parse_app_manifest(text)? } catch { e => fail map_store(e) }
+        if opts.json {
+            let depots: Vec<factory_json.JsonValue> = Vec.with_capacity(m.installed_depots.len())
+            for d in m.installed_depots {
+                let do_obj = factory_json.JsonObj.with_capacity(3)
+                do_obj.u64("depot_id", d.depot_id.to_u64())
+                do_obj.u64("manifest", d.manifest)
+                do_obj.u64("size", d.size)
+                depots.push(do_obj.build())
+            }
+            let o = factory_json.JsonObj.with_capacity(11)
+            o.str("path", path)
+            o.str("format", "acf")
+            o.u64("app_id", m.app_id.to_u64())
+            o.str("name", m.name)
+            o.str("install_dir", m.install_dir)
+            o.u64("state_flags", m.state_flags.to_u64())
+            o.bool("fully_installed", m.is_fully_installed())
+            o.u64("size_on_disk", m.size_on_disk)
+            o.u64("build_id", m.build_id)
+            o.u64("last_updated", m.last_updated)
+            o.val("installed_depots", .Array { items: depots })
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("vdf-inspect", o.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("ACF [$path]: app_id=${m.app_id} name='${m.name}' install_dir='${m.install_dir}' size=${m.size_on_disk} B build=${m.build_id} depots=${m.installed_depots.len()}\n")
+    }
+
+    if fmt == "libraryfolders" {
+        let text = try { std.text.from_utf8_slice(raw_bytes.view_of())? } catch {
+            std.Malformed { .. } => fail runtime_error("$path: invalid UTF-8")
+        }
+        let folders = try { factory_store.steam.parse_library_folders(text)? } catch { e => fail map_store(e) }
+        if opts.json {
+            let items: Vec<factory_json.JsonValue> = Vec.with_capacity(folders.len())
+            for f in folders {
+                let fo = factory_json.JsonObj.with_capacity(5)
+                fo.u64("index", f.index.to_u64())
+                fo.str("path", f.path)
+                fo.str("label", f.label)
+                fo.u64("totalsize", f.totalsize)
+                fo.u64("apps_count", f.apps.len())
+                items.push(fo.build())
+            }
+            let o = factory_json.JsonObj.with_capacity(4)
+            o.str("path", path)
+            o.str("format", "libraryfolders")
+            o.u64("count", folders.len())
+            o.val("folders", .Array { items })
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("vdf-inspect", o.build()), opts.pretty)
+        }
+        let b = std.text.Builder.new()
+        b.push_line("libraryfolders.vdf [$path]: ${folders.len()} folder(s)")
+        for f in folders {
+            b.push_line("  [${f.index}] ${f.path} (apps=${f.apps.len()})")
+        }
+        return CliOutput.ok_text(b.finish())
+    }
+
+    if fmt == "epic-item" {
+        let text = try { std.text.from_utf8_slice(raw_bytes.view_of())? } catch {
+            std.Malformed { .. } => fail runtime_error("$path: invalid UTF-8")
+        }
+        let m = try { factory_store.epic.parse_epic_item(text)? } catch { e => fail map_store(e) }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(9)
+            o.str("path", path)
+            o.str("format", "epic-item")
+            o.str("app_name", m.app_name)
+            o.str("display_name", m.display_name)
+            o.str("catalog_item_id", m.catalog_item_id)
+            o.str("install_location", m.install_location)
+            o.str("launch_executable", m.normalized_launch_executable())
+            o.u64("install_size", m.install_size)
+            o.bool("fully_installed", m.is_fully_installed())
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("vdf-inspect", o.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("Epic .item [$path]: ${m.display_name} (${m.app_name}) -> ${m.install_location} (size=${m.install_size} B, complete=${m.is_fully_installed()})\n")
+    }
+
+    if fmt == "appinfo" {
+        let filter: Option<Set<u32>> = if app_ids.is_empty() {
+            .None
+        } else {
+            let s: Set<u32> = Set.new()
+            for id in app_ids { let _ = s.insert(id) }
+            .Some(move s)
+        }
+        let parsed = try {
+            factory_store.vdf_binary.parse_appinfo_filtered(raw_bytes.view_of(), filter)?
+        } catch {
+            e => fail map_store(e)
+        }
+        if opts.json {
+            let items: Vec<factory_json.JsonValue> = Vec.with_capacity(parsed.entries.len())
+            for e in parsed.entries {
+                items.push(appinfo_entry_to_json(e))
+            }
+            let o = factory_json.JsonObj.with_capacity(6)
+            o.str("path", path)
+            o.str("format", "appinfo")
+            o.str("magic", factory_json.fmt_hex_prefixed(parsed.magic.to_u64(), 8))
+            o.u64("universe", parsed.universe.to_u64())
+            o.u64("entries_count", parsed.entries.len())
+            o.val("entries", .Array { items })
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("vdf-inspect", o.build()), opts.pretty)
+        }
+        let b = std.text.Builder.new()
+        b.push_line("appinfo.vdf [$path]: magic=${factory_json.fmt_hex_prefixed(parsed.magic.to_u64(), 8)} universe=${parsed.universe} entries=${parsed.entries.len()}")
+        for e in parsed.entries {
+            b.push_line("  - app_id=${e.app_id} state=${e.info_state} change=${e.change_number}")
+        }
+        return CliOutput.ok_text(b.finish())
+    }
+
+    if fmt == "binary" {
+        let doc = try { factory_store.vdf_binary.parse(raw_bytes.view_of())? } catch { e => fail map_store(e) }
+        let val = vdf_binary_to_json(doc)
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(3)
+            o.str("path", path)
+            o.str("format", "binary")
+            o.val("data", move val)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("vdf-inspect", o.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("Binary VDF [$path]:\n${val.to_json_pretty()}\n")
+    }
+
+    if fmt == "vdf" {
+        let doc = try { factory_store.vdf_text.parse_bytes(raw_bytes.view_of())? } catch { e => fail map_store(e) }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(3)
+            o.str("path", path)
+            o.str("format", "vdf")
+            o.val("data", vdf_text_to_json(doc))
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("vdf-inspect", o.build()), opts.pretty)
+        }
+        let canonical = try { factory_store.vdf_text.serialize(doc)? } catch { e => fail map_store(e) }
+        return CliOutput.ok_text(canonical)
+    }
+
+    fail usage_error("vdf-inspect: invalid --format '$fmt' (expected auto, vdf, acf, libraryfolders, binary, appinfo, or epic-item)")
+}

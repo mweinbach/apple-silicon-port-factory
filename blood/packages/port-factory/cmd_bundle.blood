@@ -1,0 +1,787 @@
+/// Mach-O inspection, static `.aot.o` emission, bundle planning, offline bundle
+/// verification, and packaged bundle listing commands backed by `factory_bundle`
+/// (`macho-inspect`, `aot-static-obj`, `bundle-plan`, `ios-bundle --plan`,
+/// `bundle-verify`, `ios-verify`, `bundles`).
+namespace port_factory
+
+priv fn map_bundle(e: factory_bundle.BundleError) -> CmdError {
+    match e {
+        .NotFound { .. } => usage_error(e.to_string())
+        .InvalidConfig { .. } => usage_error(e.to_string())
+        .InvalidPath { .. } => usage_error(e.to_string())
+        .PathTraversal { .. } => usage_error(e.to_string())
+        _ => runtime_error(e.to_string())
+    }
+}
+
+priv fn cputype_name(ct: u32) -> str {
+    if ct == factory_bundle.CPU_TYPE_ARM64 {
+        "arm64"
+    } else if ct == factory_bundle.CPU_TYPE_X86_64 {
+        "x86_64"
+    } else {
+        factory_json.fmt_hex_prefixed(ct.to_u64(), 8)
+    }
+}
+
+priv fn filetype_name(ft: u32) -> str {
+    if ft == factory_bundle.MH_OBJECT {
+        "MH_OBJECT"
+    } else if ft == factory_bundle.MH_EXECUTE {
+        "MH_EXECUTE"
+    } else if ft == factory_bundle.MH_DYLIB {
+        "MH_DYLIB"
+    } else if ft == factory_bundle.MH_DYLINKER {
+        "MH_DYLINKER"
+    } else if ft == factory_bundle.MH_BUNDLE {
+        "MH_BUNDLE"
+    } else {
+        "filetype($ft)"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macho-inspect <FILE...> [--symbols] [--static-aot] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn macho_info_to_json(info: factory_bundle.MachoInfo) -> factory_json.JsonValue {
+    let bvs: Vec<factory_json.JsonValue> = Vec.with_capacity(info.build_versions.len())
+    for bv in info.build_versions {
+        let bo = factory_json.JsonObj.with_capacity(4)
+        bo.u64("platform_id", bv.platform.to_u64())
+        bo.str("platform", factory_bundle.macho_platform_name(bv.platform))
+        bo.str("minos", factory_bundle.format_packed_version_u32(bv.minos))
+        bo.str("sdk", factory_bundle.format_packed_version_u32(bv.sdk))
+        bvs.push(bo.build())
+    }
+    let o = factory_json.JsonObj.with_capacity(14)
+    o.str("arch", cputype_name(info.cputype))
+    o.u64("cputype", info.cputype.to_u64())
+    o.str("filetype", filetype_name(info.filetype))
+    o.u64("filetype_raw", info.filetype.to_u64())
+    o.u64("ncmds", info.ncmds.to_u64())
+    o.opt_str("id_dylib", info.id_dylib)
+    o.str_array("load_dylibs", info.load_dylibs)
+    o.str_array("weak_dylibs", info.weak_dylibs)
+    o.str_array("reexport_dylibs", info.reexport_dylibs)
+    o.str_array("rpaths", info.rpaths)
+    match info.uuid {
+        .Some(u) => o.str("uuid", factory_bundle.format_uuid(u))
+        .None => o.null("uuid")
+    }
+    o.bool("has_code_signature", info.code_signature.is_some())
+    o.val("build_versions", .Array { items: bvs })
+    o.str_array("segments", info.segments)
+    o.build()
+}
+
+priv fn cmd_macho_inspect(
+    opts: GlobalOptions,
+    paths: [str],
+    show_symbols: bool,
+    show_static_aot: bool,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let json_items: Vec<factory_json.JsonValue> = Vec.with_capacity(paths.len())
+    let text = std.text.Builder.with_capacity(512)
+
+    for p in paths {
+        if !path_exists_any(p) {
+            fail usage_error("macho-inspect: file not found: $p")
+        }
+        let bytes = try {
+            factory_doctor.read_bytes_file(p)?
+        } catch {
+            e => fail map_doctor(e)
+        }
+        if !factory_bundle.is_macho_magic(bytes.view_of()) {
+            fail runtime_error("$p: not a recognized Mach-O or universal fat binary")
+        }
+        let slices = match (try factory_bundle.inspect_fat(bytes.view_of())) {
+            .Ok(ss) => ss
+            .Err(_) => []
+        }
+        let is_fat = !slices.is_empty()
+        let info = if is_fat {
+            try { factory_bundle.inspect_arm64_image(bytes.view_of())? } catch { e => fail map_bundle(e) }
+        } else {
+            try { factory_bundle.inspect_macho(bytes.view_of())? } catch { e => fail map_bundle(e) }
+        }
+
+        let symbols: Vec<str> = []
+        if show_symbols {
+            let slice_bytes = if is_fat {
+                try { factory_bundle.extract_arm64_slice(bytes.view_of())? } catch { e => fail map_bundle(e) }
+            } else {
+                bytes.view_of()
+            }
+            let syms = try { factory_bundle.read_symbols(slice_bytes, info)? } catch { e => fail map_bundle(e) }
+            for s in syms {
+                if !s.name.is_empty() {
+                    symbols.push(s.name.clone())
+                }
+            }
+        }
+        let aot_ids: Vec<str> = if show_static_aot {
+            try { factory_bundle.linked_static_aot_module_ids(bytes.view_of())? } catch { e => fail map_bundle(e) }
+        } else {
+            []
+        }
+
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(7)
+            o.str("path", p)
+            o.u64("size_bytes", bytes.len())
+            o.bool("is_fat", is_fat)
+            o.u64("fat_slice_count", slices.len())
+            o.val("macho", macho_info_to_json(info))
+            if show_symbols {
+                o.str_array("symbols", symbols)
+            }
+            if show_static_aot {
+                o.str_array("static_aot_module_ids", aot_ids)
+            }
+            json_items.push(o.build())
+        } else {
+            text.push_line("=== $p (${bytes.len()} bytes) ===")
+            text.push_line("  Type   : ${filetype_name(info.filetype)} | arch=${cputype_name(info.cputype)} | fat=$is_fat (${slices.len()} slices)")
+            if info.uuid is .Some(u) {
+                text.push_line("  UUID   : ${factory_bundle.format_uuid(u)}")
+            }
+            if info.id_dylib is .Some(id) {
+                text.push_line("  ID     : $id")
+            }
+            text.push_line("  Signed : has_lc_code_signature=${info.code_signature.is_some()} (signature not cryptographically verified)")
+            for bv in info.build_versions {
+                text.push_line("  Build  : ${factory_bundle.macho_platform_name(bv.platform)} minos=${factory_bundle.format_packed_version_u32(bv.minos)} sdk=${factory_bundle.format_packed_version_u32(bv.sdk)}")
+            }
+            if !info.rpaths.is_empty() {
+                text.push_line("  Rpaths : ${std.text.join(info.rpaths, ", ")}")
+            }
+            if !info.load_dylibs.is_empty() {
+                text.push_line("  Dylibs : ${info.load_dylibs.len()}")
+                for d in info.load_dylibs {
+                    text.push_line("    - $d")
+                }
+            }
+            if show_static_aot {
+                text.push_line("  Static AOT modules (${aot_ids.len()}): ${std.text.join(aot_ids, ", ")}")
+            }
+            if show_symbols {
+                text.push_line("  Symbols (${symbols.len()}):")
+                let cap: u64 = 64
+                let show = if symbols.len() < cap { symbols.len() } else { cap }
+                for i in 0u64..show {
+                    text.push_line("    ${symbols[i]}")
+                }
+                if symbols.len() > cap {
+                    text.push_line("    ... (${symbols.len() - cap} more; pass --json for all)")
+                }
+            }
+        }
+    }
+
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(2)
+        o.u64("count", json_items.len())
+        o.val("binaries", .Array { items: json_items })
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("macho-inspect", o.build()), opts.pretty)
+    }
+    CliOutput.ok_text(text.finish())
+}
+
+// ---------------------------------------------------------------------------
+// aot-static-obj <FILE.aot> [--out <FILE.aot.o>] [--platform ios|ios-sim|macos]
+//                [--minos <VER>] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn default_aot_obj_out(input: str) -> str {
+    if port_manifest.strip_suffix_view(input, ".aot") is .Some(stem) {
+        "${stem.to_owned()}.aot.o"
+    } else {
+        "$input.aot.o"
+    }
+}
+
+priv fn cmd_aot_static_obj(
+    opts: GlobalOptions,
+    input: str,
+    out_path: Option<str>,
+    platform_raw: str,
+    minos_raw: Option<str>,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    if !port_manifest.is_regular_file(input) {
+        fail usage_error("aot-static-obj: input file not found: $input")
+    }
+    let .Some(platform) = factory_bundle.Platform.parse(platform_raw) else {
+        fail usage_error("aot-static-obj: invalid --platform '$platform_raw' (expected ios, ios-sim, or macos)")
+    }
+    let minos: u32 = match minos_raw {
+        .Some(v) => match factory_bundle.parse_dotted_version_u32(v) {
+            .Some(packed) => packed
+            .None => fail usage_error("aot-static-obj: invalid --minos '$v' (expected dotted version like 26.0)")
+        }
+        .None => 0u32
+    }
+
+    let bytes = try { factory_doctor.read_bytes_file(input)? } catch { e => fail map_doctor(e) }
+    if bytes.len() < aot_format.MAGIC.len() || !std.bytes.eq(bytes[0..aot_format.MAGIC.len()], aot_format.MAGIC) {
+        fail usage_error("aot-static-obj: '$input' is not a v5-v9 .aot cache file (direct PE-to-.aot compilation is not yet wired; pending x86-aot-cache)")
+    }
+
+    let emit_opts = factory_bundle.StaticAotEmitOptions { platform, minos }
+    let (obj_bytes, rep) = try {
+        factory_bundle.emit_static_aot_object_from_aot_bytes(bytes.view_of(), emit_opts)?
+    } catch {
+        e => fail map_bundle(e)
+    }
+
+    let dest = out_path ?? default_aot_obj_out(input)
+    try {
+        shader_cache.write_atomic(dest, obj_bytes.view_of())?
+    } catch {
+        e => fail runtime_error("writing $dest: ${e.message()}")
+    }
+
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(14)
+        o.str("input", input)
+        o.str("output", dest)
+        o.str("module_name", rep.module_name)
+        o.str("symbol_id", rep.symbol_id)
+        o.str("platform", rep.platform.as_str())
+        o.str("image_base", factory_json.fmt_hex_prefixed(rep.image_base, 16))
+        o.u64("image_size", rep.image_size)
+        o.u64("total_blocks", rep.total_blocks)
+        o.u64("emitted_blocks", rep.emitted_blocks)
+        o.u64("skipped_reloc_blocks", rep.skipped_reloc_blocks)
+        o.u64("linked_direct", rep.linked_direct)
+        o.u64("linked_cond", rep.linked_cond)
+        o.u64("got_count", rep.got_count)
+        o.u64("object_bytes", rep.object_bytes)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("aot-static-obj", o.build()), opts.pretty)
+    }
+
+    let b = std.text.Builder.new()
+    b.push_line("Emitted ARM64 static AOT Mach-O object -> $dest")
+    b.push_line("  Module   : ${rep.module_name} (symbol=${rep.symbol_id}, platform=${rep.platform.as_str()})")
+    b.push_line("  Blocks   : ${rep.emitted_blocks}/${rep.total_blocks} emitted (skipped_reloc=${rep.skipped_reloc_blocks}, direct=${rep.linked_direct}, cond=${rep.linked_cond})")
+    b.push_line("  Size     : text=${rep.text_bytes} B, object=${rep.object_bytes} B, got=${rep.got_count}")
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// bundle-plan & ios-bundle --plan
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct BundlePlanArgs {
+    command_name: str
+    output_dir: str
+    executable_src: str
+    display_name: str
+    executable_name: str
+    bundle_id: str
+    platform_raw: str
+    app_name: Option<str>
+    version: str
+    short_version: str
+    min_os_version: str
+    sign_identity: Option<str>
+    entitlements_path: Option<str>
+    static_aot_modules: Option<u64>
+    include_pkg_info: bool
+}
+
+priv fn bundle_plan_to_json(plan: factory_bundle.BundlePlan) -> factory_json.JsonValue {
+    let lo = factory_json.JsonObj.with_capacity(6)
+    lo.str("platform", plan.layout.platform.as_str())
+    lo.str("app_root", plan.layout.app_root)
+    lo.str("executable_path", plan.layout.executable_path)
+    lo.str("frameworks_dir", plan.layout.frameworks_dir)
+    lo.str("resources_dir", plan.layout.resources_dir)
+    lo.str("info_plist_path", plan.layout.info_plist_path)
+
+    let copies: Vec<factory_json.JsonValue> = Vec.with_capacity(plan.copies.len())
+    for c in plan.copies {
+        let co = factory_json.JsonObj.with_capacity(3)
+        co.str("src", c.src)
+        co.str("dst", c.dst)
+        co.bool("executable", c.executable)
+        copies.push(co.build())
+    }
+    let gens: Vec<factory_json.JsonValue> = Vec.with_capacity(plan.generated_files.len())
+    for g in plan.generated_files {
+        let go = factory_json.JsonObj.with_capacity(2)
+        go.str("path", g.path)
+        go.u64("size_bytes", g.bytes.len())
+        gens.push(go.build())
+    }
+    let cmds: Vec<factory_json.JsonValue> = Vec.with_capacity(plan.commands.len())
+    for cmd in plan.commands {
+        let co = factory_json.JsonObj.with_capacity(3)
+        co.str("program", cmd.program)
+        co.str_array("args", cmd.args)
+        co.str("display", cmd.to_display_string())
+        cmds.push(co.build())
+    }
+
+    let o = factory_json.JsonObj.with_capacity(6)
+    o.bool("executed", false)
+    o.val("layout", lo.build())
+    o.str_array("directories", plan.directories)
+    o.val("copies", .Array { items: copies })
+    o.val("generated_files", .Array { items: gens })
+    o.val("commands", .Array { items: cmds })
+    o.build()
+}
+
+priv fn run_bundle_plan(
+    opts: GlobalOptions,
+    a: BundlePlanArgs,
+    storage_dir: Option<str>,
+    profile_raw: Option<str>,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let .Some(platform) = factory_bundle.Platform.parse(a.platform_raw) else {
+        fail usage_error("${a.command_name}: invalid platform '${a.platform_raw}' (expected macos, ios, or ios-sim)")
+    }
+    let layout = try {
+        let stem = match a.app_name {
+            .Some(s) => factory_bundle.sanitize_app_name(s)
+            .None => factory_bundle.sanitize_app_name(a.display_name)
+        }
+        factory_bundle.BundleLayout.for_app(std.path.join(a.output_dir, "$stem.app"), a.executable_name, platform)?
+    } catch {
+        e => fail map_bundle(e)
+    }
+
+    let dylib_rewrites: Vec<factory_bundle.DylibRewritePlan> = []
+    if port_manifest.is_regular_file(a.executable_src) {
+        if (try factory_doctor.read_bytes_file(a.executable_src)) is .Ok(eb) {
+            if factory_bundle.is_macho_magic(eb.view_of()) {
+                if (try factory_bundle.inspect_arm64_image(eb.view_of())) is .Ok(mi) {
+                    if (try factory_bundle.plan_dylib_rewrites(layout.executable_path, mi, layout, false)) is .Ok(rw) {
+                        dylib_rewrites.push(move rw)
+                    }
+                }
+            }
+        }
+    }
+
+    let sign_opt: Option<factory_bundle.SignOptions> = match a.sign_identity {
+        .Some(id) => .Some(factory_bundle.SignOptions.for_identity(id))
+        .None => .None
+    }
+    let info = factory_bundle.InfoPlistConfig {
+        platform
+        display_name: a.display_name.clone()
+        executable: a.executable_name.clone()
+        bundle_id: a.bundle_id.clone()
+        version: a.version.clone()
+        short_version: a.short_version.clone()
+        min_os_version: a.min_os_version.clone()
+        static_aot_modules: a.static_aot_modules
+    }
+    let plan = try {
+        factory_bundle.plan_bundle(factory_bundle.BundlePlanInput {
+            output_dir: a.output_dir.clone()
+            executable_src: a.executable_src.clone()
+            info: move info
+            app_name: a.app_name.clone()
+            sign: move sign_opt
+            entitlements_path: a.entitlements_path.clone()
+            dylib_rewrites: move dylib_rewrites
+            include_pkg_info: a.include_pkg_info
+        })?
+    } catch {
+        e => fail map_bundle(e)
+    }
+
+    let storage_val: Option<factory_json.JsonValue> = match storage_dir {
+        .Some(sd) => {
+            let resolved = resolve_cli_read_path(sd)
+            if port_manifest.is_directory(resolved) {
+                let pr_name = profile_raw ?? "none"
+                let .Some(prof) = factory_report.StorageOptProfile.parse(pr_name) else {
+                    fail usage_error("${a.command_name}: invalid --profile '$pr_name'")
+                }
+                let est = try {
+                    factory_report.estimate_storage(resolved, factory_report.StorageEstimateOptions.from_profile(prof))?
+                } catch {
+                    e => fail map_report(e)
+                }
+                .Some(parse_report_json_val(factory_report.format_storage_estimate_json(est))?)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    if opts.json {
+        let base = bundle_plan_to_json(plan)
+        let data = match storage_val {
+            .Some(sv) => append_object_fields(base, [member("storage_estimate", move sv)])
+            .None => base
+        }
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok(a.command_name, move data), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== Bundle Plan (dry-run; no files written, no subprocesses executed) ===")
+    b.push_line("  App root        : ${plan.layout.app_root} (${plan.layout.platform.as_str()})")
+    b.push_line("  Executable      : ${plan.layout.executable_path}")
+    b.push_line("  Info.plist      : ${plan.layout.info_plist_path}")
+    b.push_line("  Directories     : ${plan.directories.len()}")
+    b.push_line("  Copies          : ${plan.copies.len()}")
+    for c in plan.copies {
+        b.push_line("    cp ${c.src} -> ${c.dst}")
+    }
+    b.push_line("  Generated files : ${plan.generated_files.len()}")
+    for g in plan.generated_files {
+        b.push_line("    gen ${g.path} (${g.bytes.len()} B)")
+    }
+    b.push_line("  Planned cmds    : ${plan.commands.len()}")
+    for cmd in plan.commands {
+        b.push_line("    $ ${cmd.to_display_string()}")
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// bundle-verify <PATH.app...> [--no-privacy-keys] [--no-symlinks] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn convert_verify_status(s: factory_bundle.Severity) -> factory_json.BundleCheckStatus {
+    match s {
+        .Ok => .Pass
+        .Warning => .Warn
+        .Error => .Fail
+    }
+}
+
+priv fn cmd_bundle_verify(
+    opts: GlobalOptions,
+    paths: [str],
+    check_privacy_keys: bool,
+    check_symlinks: bool,
+) -> CliOutput needs { std.sys.Fs } {
+    let vopts = factory_bundle.VerifyOptions { check_privacy_keys, check_symlinks }
+    let json_reports: Vec<factory_json.BundleVerifyReport> = Vec.with_capacity(paths.len())
+    let text = std.text.Builder.with_capacity(512)
+    let failed_count: u64 = 0
+
+    for p in paths {
+        let rep = factory_bundle.verify_bundle_with_options(p, .MacOs, vopts)
+        let checks: Vec<factory_json.BundleCheck> = Vec.with_capacity(rep.checks.len() + 1)
+        for c in rep.checks {
+            checks.push(factory_json.BundleCheck {
+                name: c.name.clone()
+                status: convert_verify_status(c.severity)
+                detail: c.detail.clone()
+            })
+        }
+        checks.push(factory_json.BundleCheck {
+            name: "codesign"
+            status: .Warn
+            detail: "offline structural verification only; codesign --verify and notarization checks were not run (no subprocess execution)"
+        })
+        if !rep.passed() { failed_count += 1 }
+        if !opts.json {
+            text.push_str(rep.to_string())
+            text.push_line("  [WARN] codesign: offline structural verification only; codesign --verify and notarization were not run")
+        }
+        json_reports.push(factory_json.BundleVerifyReport.from_checks(p, "not_applicable", .None, move checks))
+    }
+
+    let code = if failed_count > 0 {
+        factory_json.exit_codes.VERIFICATION_FAILED
+    } else {
+        factory_json.exit_codes.OK
+    }
+    let err_msg: Option<str> = if failed_count > 0 {
+        .Some("$failed_count bundle(s) failed verification")
+    } else {
+        .None
+    }
+
+    if opts.json {
+        let data = factory_json.bundle_verify_data_json(json_reports)
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("bundle-verify", code, move data, err_msg),
+            opts.pretty,
+        )
+    }
+    CliOutput.text(code, text.finish(), "")
+}
+
+// ---------------------------------------------------------------------------
+// ios-verify <PATH.app> [--platform ios|ios-sim] [--allow-adhoc] [--no-symlinks] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn read_plist_str(plist_path: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(xml) = try factory_doctor.read_text_file(plist_path) else { return .None }
+    factory_bundle.extract_plist_string(xml, key)
+}
+
+priv fn cmd_ios_verify(
+    opts: GlobalOptions,
+    path: str,
+    platform_raw: str,
+    allow_adhoc: bool,
+    check_symlinks: bool,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    if port_manifest.to_ascii_lower(path).ends_with(".ipa") {
+        fail usage_error("ios-verify: .ipa ZIP archive inspection is not implemented in standalone port-factory; unpack to a .app directory first")
+    }
+    let .Some(platform) = factory_bundle.Platform.parse(platform_raw) else {
+        fail usage_error("ios-verify: invalid --platform '$platform_raw' (expected ios or ios-sim)")
+    }
+    if !platform.is_ios_family() {
+        fail usage_error("ios-verify: expected ios or ios-sim platform (use bundle-verify for macOS)")
+    }
+
+    let rep = factory_bundle.verify_bundle_with_options(
+        path,
+        platform,
+        factory_bundle.VerifyOptions { check_privacy_keys: false, check_symlinks },
+    )
+
+    let plist_path = std.path.join(path, "Info.plist")
+    let bundle_id = read_plist_str(plist_path, "CFBundleIdentifier") ?? ""
+    let exec_name = read_plist_str(plist_path, "CFBundleExecutable") ?? ""
+    let macho_arch = ""
+    let macho_platform_id: u32 = 0
+    let macho_platform_name = ""
+    let static_aot_modules: u64 = 0
+    let has_code_sig_lc = false
+
+    if !exec_name.is_empty() && factory_bundle.is_safe_single_name(exec_name) {
+        let exe_path = std.path.join(path, exec_name)
+        if (try factory_doctor.read_bytes_file(exe_path)) is .Ok(eb) {
+            if (try factory_bundle.inspect_arm64_image(eb.view_of())) is .Ok(mi) {
+                macho_arch = cputype_name(mi.cputype)
+                has_code_sig_lc = mi.code_signature.is_some()
+                if !mi.build_versions.is_empty() {
+                    macho_platform_id = mi.build_versions[0].platform
+                    macho_platform_name = factory_bundle.macho_platform_name(macho_platform_id)
+                }
+            }
+            if (try factory_bundle.linked_static_aot_module_ids(eb.view_of())) is .Ok(ids) {
+                static_aot_modules = ids.len()
+            }
+        }
+    }
+
+    let issues: Vec<str> = []
+    let warnings: Vec<str> = []
+    let checks_json: Vec<factory_json.JsonValue> = Vec.with_capacity(rep.checks.len())
+    for c in rep.checks {
+        if c.severity is .Error {
+            issues.push("${c.name}: ${c.detail}")
+        } else if c.severity is .Warning {
+            warnings.push("${c.name}: ${c.detail}")
+        }
+        let co = factory_json.JsonObj.with_capacity(3)
+        co.str("name", c.name)
+        co.str("status", convert_verify_status(c.severity).as_str())
+        co.str("detail", c.detail)
+        checks_json.push(co.build())
+    }
+    warnings.push("offline structural verification only; codesign --verify was not run (codesign_verified=false)")
+
+    let code = if rep.passed() {
+        factory_json.exit_codes.OK
+    } else {
+        factory_json.exit_codes.VERIFICATION_FAILED
+    }
+    let err_msg: Option<str> = if rep.passed() {
+        .None
+    } else {
+        .Some("iOS bundle verification reported ${issues.len()} issue(s)")
+    }
+
+    if opts.json {
+        let dto = factory_json.IosBundleVerifyDto {
+            bundle_path: path.clone()
+            is_ipa: false
+            adhoc: allow_adhoc
+            bundle_id
+            executable_name: exec_name
+            macho_arch
+            macho_platform_id
+            macho_platform_name
+            static_aot_modules
+            has_game_toml: port_manifest.is_regular_file(std.path.join(path, "game.toml"))
+            has_game_dir: port_manifest.is_directory(std.path.join(path, "Game"))
+            bundled_exe_present: false
+            portable_shader_files: 0
+            gpu_family: .None
+            has_moltenvk: path_exists_any(std.path.join(path, "Frameworks/libMoltenVK.dylib"))
+            shader_namespace: .None
+            shader_producers: Map.new()
+            verified_shader_requests: 0
+            verified_pipeline_recipes: 0
+            host_mtl4a_files: 0
+            macos_framework_leaks: []
+            codesign_ok: false
+            issues
+        }
+        let base = factory_json.ios_verify_data_json(dto)
+        let data = append_object_fields(base, [
+            member("offline_only", .Bool { value: true }),
+            member("codesign_verified", .Bool { value: false }),
+            member("has_code_signature_lc", .Bool { value: has_code_sig_lc }),
+            member("warnings", string_array_val(warnings)),
+            member("checks", .Array { items: checks_json }),
+        ])
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("ios-verify", code, move data, err_msg),
+            opts.pretty,
+        )
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_str(rep.to_string())
+    b.push_line("  [WARN] codesign: offline structural verification only; codesign --verify was not run")
+    CliOutput.text(code, b.finish(), "")
+}
+
+// ---------------------------------------------------------------------------
+// bundles [--dir DIR...] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn inspect_packaged_bundle(bundle_path: str, entry_name: str) -> factory_json.PackagedBundleInfo needs { std.sys.Fs } {
+    let lower = port_manifest.to_ascii_lower(entry_name)
+    let is_ipa = lower.ends_with(".ipa")
+    let stem = if lower.ends_with(".app") || is_ipa {
+        let v: view str = entry_name[0..entry_name.len() - 4]
+        v.to_owned()
+    } else {
+        entry_name.clone()
+    }
+    if is_ipa {
+        let sz: u64 = match (try std.sys.Fs.lstat(bundle_path)) {
+            .Ok(st) => st.len
+            .Err(_) => 0
+        }
+        return factory_json.PackagedBundleInfo {
+            name: move stem
+            path: bundle_path.clone()
+            size_bytes: sz
+            platform: "iOS"
+            signing: "unverified"
+            bundle_id: ""
+            runtime: ""
+            game_exe: ""
+            aot_modules: 0
+            has_metal_irconverter: false
+            has_dxilconv: false
+            has_moltenvk: false
+            is_symlinked_game: false
+        }
+    }
+
+    let contents = std.path.join(bundle_path, "Contents")
+    let is_macos = port_manifest.is_regular_file(std.path.join(contents, "Info.plist"))
+    let base_dir = if is_macos { contents } else { bundle_path.clone() }
+    let exec_dir = if is_macos { std.path.join(base_dir, "MacOS") } else { bundle_path.clone() }
+    let res_dir = if is_macos { std.path.join(base_dir, "Resources") } else { bundle_path.clone() }
+    let fw_dir = std.path.join(base_dir, "Frameworks")
+    let plist_path = std.path.join(base_dir, "Info.plist")
+
+    let bundle_id = read_plist_str(plist_path, "CFBundleIdentifier") ?? ""
+    let runtime = read_plist_str(plist_path, "CFBundleExecutable") ?? ""
+    let signing = "unsigned"
+    let aot_modules: u64 = 0
+    if !runtime.is_empty() && factory_bundle.is_safe_single_name(runtime) {
+        let exe_path = std.path.join(exec_dir, runtime)
+        if (try factory_doctor.read_bytes_file(exe_path)) is .Ok(eb) {
+            if (try factory_bundle.inspect_arm64_image(eb.view_of())) is .Ok(mi) {
+                if mi.code_signature.is_some() {
+                    signing = "unverified"
+                }
+            }
+            if (try factory_bundle.linked_static_aot_module_ids(eb.view_of())) is .Ok(ids) {
+                aot_modules = ids.len()
+            }
+        }
+    }
+
+    let gm_opt: Option<port_manifest.manifest.GameManifest> = try port_manifest.manifest.GameManifest.load_file(std.path.join(res_dir, "game.toml"))
+    let game_exe = match gm_opt {
+        .Some(gm) => gm.exe ?? ""
+        .None => ""
+    }
+    let game_dir = std.path.join(res_dir, "Game")
+    let is_symlinked_game = factory_doctor.lstat_kind(game_dir) is .Some(.Symlink)
+
+    let size_bytes: u64 = match (try factory_report.estimate_storage_default(resolve_cli_read_path(bundle_path))) {
+        .Ok(est) => est.total_bytes
+        .Err(_) => 0
+    }
+
+    factory_json.PackagedBundleInfo {
+        name: move stem
+        path: bundle_path.clone()
+        size_bytes
+        platform: if is_macos { "macOS" } else { "iOS" }
+        signing
+        bundle_id
+        runtime
+        game_exe
+        aot_modules
+        has_metal_irconverter: path_exists_any(std.path.join(fw_dir, "libmetalirconverter.dylib"))
+        has_dxilconv: path_exists_any(std.path.join(fw_dir, "libdxilconv.dylib"))
+        has_moltenvk: path_exists_any(std.path.join(fw_dir, "libMoltenVK.dylib"))
+        is_symlinked_game
+    }
+}
+
+priv fn cmd_bundles(opts: GlobalOptions, dirs: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let scan_dirs: Vec<str> = []
+    if !dirs.is_empty() {
+        for d in dirs {
+            scan_dirs.push(d.clone())
+        }
+    } else if opts.repo.is_some() {
+        let root = require_repo_root(opts.repo)?
+        scan_dirs.push(std.path.join(root, "out/apps"))
+        scan_dirs.push(std.path.join(root, "out/ios"))
+    } else if (try find_repo_root(.None)) is .Ok(.Some(root)) {
+        scan_dirs.push(std.path.join(root, "out/apps"))
+        scan_dirs.push(std.path.join(root, "out/ios"))
+    }
+
+    let bundles: Vec<factory_json.PackagedBundleInfo> = []
+    for d in scan_dirs {
+        let .Ok(entries) = try std.sys.Fs.list(d) else { continue }
+        let names: Vec<str> = []
+        for ent in entries {
+            let lower = port_manifest.to_ascii_lower(ent.name)
+            if (ent.kind is .Dir && lower.ends_with(".app")) || (ent.kind is .File && lower.ends_with(".ipa")) {
+                names.push(ent.name.clone())
+            }
+        }
+        names.sort()
+        for n in names {
+            bundles.push(inspect_packaged_bundle(std.path.join(d, n), n))
+        }
+    }
+
+    let volumes: Vec<factory_json.ExternalVolumeInfo> = []
+    if opts.json {
+        let base = factory_json.bundles_list_data_json(bundles, volumes)
+        let data = append_object_fields(base, [
+            member("external_volumes_scanned", .Bool { value: false }),
+        ])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("bundles", move data), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== Packaged macOS and iOS Bundles (${bundles.len()}) ===")
+    for bi in bundles {
+        b.push_line("  - ${bi.name} [${bi.platform}] id=${bi.bundle_id} signing=${bi.signing} runtime=${bi.runtime} aot=${bi.aot_modules} size=${bi.size_bytes} B -> ${bi.path}")
+    }
+    b.push_line("Note: external /Volumes capacity scanning is not performed (no statvfs FFI).")
+    CliOutput.ok_text(b.finish())
+}

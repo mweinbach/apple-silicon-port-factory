@@ -1,0 +1,372 @@
+/// Offline reporting, triage, GPU cache/trace audit, and storage estimation
+/// commands backed by `factory_report` (`frame-report`, `boot-triage`,
+/// `gpu-audit`, `estimate-storage`).
+namespace port_factory
+
+priv fn map_report(e: factory_report.ReportError) -> CmdError {
+    match e {
+        .NotFound { .. } => usage_error(e.to_string())
+        .InvalidInput { .. } => usage_error(e.to_string())
+        _ => runtime_error(e.to_string())
+    }
+}
+
+priv fn parse_report_json_val(raw: str) -> factory_json.JsonValue fails { CmdError } {
+    try { factory_json.parse_json(raw)? } catch { e => fail map_json(e) }
+}
+
+/// Resolve a caller-supplied host path containing `..` segments without following
+/// a final-component symlink, so `port-factory <cmd> ..` works from `blood/` while
+/// preserving `factory_report` / `factory_store` no-follow symlink checks.
+priv fn resolve_cli_read_path(raw: str) -> str needs { std.sys.Fs } {
+    if raw.is_empty() || factory_report.has_control_or_nul(raw) {
+        return raw.clone()
+    }
+    if !factory_report.has_traversal_segment(raw) {
+        return raw.clone()
+    }
+    if factory_doctor.lstat_kind(raw) is .Some(.Symlink) {
+        return raw.clone()
+    }
+    match (try std.sys.Fs.resolve(raw)) {
+        .Ok(p) => p
+        .Err(_) => raw.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// frame-report <FILE> [--baseline <FILE>] [--hitch-ms F] [--regression-pct F] [--top N] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn cmd_frame_report(
+    opts: GlobalOptions,
+    path: str,
+    baseline: Option<str>,
+    hitch_ms: f64,
+    regression_pct: f64,
+    top: u64,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let resolved = resolve_cli_read_path(path)
+    let report = try {
+        factory_report.load_frame_report(resolved, hitch_ms)?
+    } catch {
+        e => fail map_report(e)
+    }
+
+    if baseline is .Some(base_raw) {
+        let base_resolved = resolve_cli_read_path(base_raw)
+        let base_rep = try {
+            factory_report.load_frame_report(base_resolved, hitch_ms)?
+        } catch {
+            e => fail map_report(e)
+        }
+        let diff = factory_report.diff_frame_reports(base_rep, report, regression_pct)
+        if opts.json {
+            let cand_s = try { factory_report.format_frame_report_json(report)? } catch { e => fail map_report(e) }
+            let base_s = try { factory_report.format_frame_report_json(base_rep)? } catch { e => fail map_report(e) }
+            let diff_s = try { factory_report.format_frame_diff_json(diff)? } catch { e => fail map_report(e) }
+            let o = factory_json.JsonObj.with_capacity(5)
+            o.str("path", path)
+            o.str("baseline_path", base_raw)
+            o.val("baseline", parse_report_json_val(base_s)?)
+            o.val("candidate", parse_report_json_val(cand_s)?)
+            o.val("diff", parse_report_json_val(diff_s)?)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("frame-report", o.build()), opts.pretty)
+        }
+        let b = std.text.Builder.with_capacity(1024)
+        b.push_str(factory_report.format_frame_diff_text(diff, top))
+        b.push_byte('\n')
+        b.push_str(factory_report.format_frame_report_text(report, top))
+        return CliOutput.ok_text(b.finish())
+    }
+
+    if opts.json {
+        let raw_s = try { factory_report.format_frame_report_json(report)? } catch { e => fail map_report(e) }
+        let val = parse_report_json_val(raw_s)?
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("frame-report", move val), opts.pretty)
+    }
+    CliOutput.ok_text(factory_report.format_frame_report_text(report, top))
+}
+
+// ---------------------------------------------------------------------------
+// boot-triage --log-file <FILE> [--exit-code N] [--summary-only] [--json-out FILE] [--json]
+// ---------------------------------------------------------------------------
+
+priv fn boot_triage_exit_code(r: factory_report.TriageReport) -> (i32, Option<str>) {
+    if r.blockers.is_empty() {
+        return (factory_json.exit_codes.OK, .None)
+    }
+    let first = r.blockers[0]
+    let code: i32 = match first.kind {
+        .MissingExport | .MissingDll => factory_json.exit_codes.UNRESOLVED_IMPORTS
+        .AntiCheat => factory_json.exit_codes.INCOMPATIBLE
+        .Timeout => factory_json.exit_codes.TIMEOUT
+        _ => factory_json.exit_codes.RUNTIME_ERROR
+    }
+    let msg = "${r.blockers.len()} boot blocker(s); top=${first.kind.as_str()}:${first.key} (stage=${r.stage.as_str()})"
+    (code, .Some(move msg))
+}
+
+priv fn cmd_boot_triage(
+    opts: GlobalOptions,
+    log_file: str,
+    exit_code: Option<i32>,
+    json_out: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let resolved = resolve_cli_read_path(log_file)
+    let log_text = try {
+        factory_report.read_text_bounded_nofollow(resolved, factory_report.MAX_LOG_BYTES)?
+    } catch {
+        e => fail map_report(e)
+    }
+
+    let root_opt: Option<str> = if opts.repo.is_some() {
+        .Some(require_repo_root(opts.repo)?)
+    } else {
+        match (try find_repo_root(.None)) {
+            .Ok(r) => r
+            .Err(_) => .None
+        }
+    }
+    let report: factory_report.TriageReport = match root_opt {
+        .Some(root) => match (try factory_catalogs.win32_db.Win32Database.runtime(root)) {
+            .Ok(db) => factory_report.triage_boot_log_with_db(log_text, exit_code, db)
+            .Err(_) => factory_report.triage_boot_log(log_text, exit_code)
+        }
+        .None => factory_report.triage_boot_log(log_text, exit_code)
+    }
+
+    let (code, err_msg) = boot_triage_exit_code(report)
+    if opts.json || json_out.is_some() {
+        let base = parse_report_json_val(factory_report.format_triage_report_json(report))?
+        let data = append_object_fields(base, [
+            member("mode", .Str { value: "offline" }),
+            member("log_file", .Str { value: log_file.clone() }),
+        ])
+        let env = factory_json.JsonEnvelope.with_status("boot-triage", code, move data, err_msg)
+        if json_out is .Some(out_p) {
+            let text = encode_envelope(env, true)
+            let bytes: [u8] = text
+            try { shader_cache.write_atomic(out_p, bytes)? } catch {
+                e => fail runtime_error("writing $out_p: ${e.message()}")
+            }
+        }
+        if opts.json {
+            return CliOutput.from_envelope(env, opts.pretty)
+        }
+    }
+
+    CliOutput.text(code, factory_report.format_triage_report_text(report), "")
+}
+
+// ---------------------------------------------------------------------------
+// gpu-audit [targets...] [--cache DIR] [--selection FILE] [--precompile-index DIR]
+//           [--trace FILE] [--verify-files] [--platform P] [--max-samples N]
+//           [--fail-on warn|error] [--json]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct GpuAuditArgs {
+    targets: Vec<str>
+    caches: Vec<str>
+    selections: Vec<str>
+    precompile_indices: Vec<str>
+    traces: Vec<str>
+    verify_files: bool
+    platform: Option<str>
+    max_samples: u64
+    fail_on: Option<str>
+}
+
+priv fn gpu_audit_exceeds_threshold(r: factory_report.GpuAuditReport, threshold: str) -> bool {
+    let invalid_sel = for s in r.selections {
+        if !s.valid { break true }
+    } else {
+        false
+    }
+    let invalid_idx = for pi in r.precompile_indices {
+        if !pi.valid { break true }
+    } else {
+        false
+    }
+    let trace_errs = for t in r.traces {
+        if t.decode_errors > 0 || t.truncated { break true }
+    } else {
+        false
+    }
+    let has_error = r.corrupt_count > 0 || invalid_sel || invalid_idx || trace_errs
+    if threshold == "error" || threshold == "critical" {
+        return has_error
+    }
+    // warn / warning / info
+    has_error || r.failure_entries > 0 || !r.notes.is_empty()
+}
+
+priv fn cmd_gpu_audit(opts: GlobalOptions, a: GpuAuditArgs) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let expected_plat: Option<shader_types.ApplePlatform> = match a.platform {
+        .Some(raw) => match shader_cache.apple_platform_from_str(port_manifest.to_ascii_lower(raw)) {
+            .Some(p) => .Some(p)
+            .None => fail usage_error("gpu-audit: invalid --platform '$raw' (expected macos, ios, or ios-simulator)")
+        }
+        .None => .None
+    }
+
+    let combined = factory_report.GpuAuditReport.empty()
+    let has_input = false
+
+    for raw in a.targets {
+        has_input = true
+        let p = resolve_cli_read_path(raw)
+        match factory_doctor.lstat_kind(p) {
+            .None => fail usage_error("gpu-audit: path not found: $raw")
+            .Some(.Symlink) => fail usage_error("gpu-audit: refusing symlink target: $raw")
+            .Some(.Dir) => {
+                let idx_file = std.path.join(p, "precompiled.tsv")
+                if factory_doctor.lstat_kind(idx_file) is .Some(.File) {
+                    let pia = try {
+                        factory_report.audit_precompile_index(p, a.verify_files, expected_plat)?
+                    } catch {
+                        e => fail map_report(e)
+                    }
+                    combined.precompile_indices.push(move pia)
+                } else {
+                    let sub = try {
+                        factory_report.audit_shader_cache_dir(p, a.max_samples)?
+                    } catch {
+                        e => fail map_report(e)
+                    }
+                    combined.merge(sub, a.max_samples)
+                }
+            }
+            .Some(.File) => {
+                let ext = factory_report.path_extension_lower(p)
+                if ext == "trace" || ext == "d3d12trace" {
+                    let ta = try { factory_report.audit_trace_file(p)? } catch { e => fail map_report(e) }
+                    combined.add_trace(ta)
+                } else {
+                    let sa = try {
+                        factory_report.audit_shader_selection_file(p, .None, .None)?
+                    } catch {
+                        e => fail map_report(e)
+                    }
+                    combined.selections.push(move sa)
+                }
+            }
+            .Some(_) => fail usage_error("gpu-audit: unsupported target type: $raw")
+        }
+    }
+
+    for raw in a.caches {
+        has_input = true
+        let sub = try {
+            factory_report.audit_shader_cache_dir(resolve_cli_read_path(raw), a.max_samples)?
+        } catch {
+            e => fail map_report(e)
+        }
+        combined.merge(sub, a.max_samples)
+    }
+    for raw in a.selections {
+        has_input = true
+        let sa = try {
+            factory_report.audit_shader_selection_file(resolve_cli_read_path(raw), .None, .None)?
+        } catch {
+            e => fail map_report(e)
+        }
+        combined.selections.push(move sa)
+    }
+    for raw in a.precompile_indices {
+        has_input = true
+        let pia = try {
+            factory_report.audit_precompile_index(resolve_cli_read_path(raw), a.verify_files, expected_plat)?
+        } catch {
+            e => fail map_report(e)
+        }
+        combined.precompile_indices.push(move pia)
+    }
+    for raw in a.traces {
+        has_input = true
+        let ta = try { factory_report.audit_trace_file(resolve_cli_read_path(raw))? } catch { e => fail map_report(e) }
+        combined.add_trace(ta)
+    }
+
+    if !has_input {
+        fail usage_error("gpu-audit requires at least one target, --cache, --selection, --precompile-index, or --trace")
+    }
+
+    let failed = match a.fail_on {
+        .Some(th) => gpu_audit_exceeds_threshold(combined, th)
+        .None => false
+    }
+    let code = if failed { factory_json.exit_codes.VERIFICATION_FAILED } else { factory_json.exit_codes.OK }
+    let err_msg: Option<str> = if failed {
+        .Some("gpu-audit findings met --fail-on ${a.fail_on ?? "error"} threshold")
+    } else {
+        .None
+    }
+
+    if opts.json {
+        let val = parse_report_json_val(factory_report.format_gpu_audit_json(combined))?
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("gpu-audit", code, move val, err_msg),
+            opts.pretty,
+        )
+    }
+    CliOutput.text(code, factory_report.format_gpu_audit_text(combined), "")
+}
+
+// ---------------------------------------------------------------------------
+// estimate-storage <DIR> [--profile P] [--max-tex-dim N] [--strip-unused-dlls]
+//                  [--keep-lang CODE] [--no-duplicates] [--max-candidates N]
+//                  [--bink-savings-pct N] [--json]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct EstimateStorageArgs {
+    dir: str
+    profile_raw: str
+    max_tex_dim: Option<u32>
+    strip_unused_dlls: bool
+    keep_lang: Option<str>
+    no_duplicates: bool
+    max_candidates: Option<u64>
+    bink_savings_pct: Option<u8>
+}
+
+priv fn cmd_estimate_storage(opts: GlobalOptions, a: EstimateStorageArgs) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let .Some(profile) = factory_report.StorageOptProfile.parse(a.profile_raw) else {
+        fail usage_error("estimate-storage: invalid --profile '${a.profile_raw}' (expected none, lossless, high, compact, full, or balanced)")
+    }
+    let est_opts = factory_report.StorageEstimateOptions.from_profile(profile)
+    if a.max_tex_dim is .Some(d) { est_opts.max_tex_dim = d }
+    if a.strip_unused_dlls { est_opts.strip_unused_dlls = true }
+    if a.keep_lang is .Some(lang) { est_opts.keep_lang = .Some(lang.clone()) }
+    if a.no_duplicates { est_opts.detect_duplicates = false }
+    if a.max_candidates is .Some(mc) { est_opts.max_candidates = mc }
+    if a.bink_savings_pct is .Some(pct) {
+        if pct > 95u8 {
+            fail usage_error("estimate-storage: --bink-savings-pct must be in 0..=95 (got $pct)")
+        }
+        est_opts.bink_savings_pct = pct
+    }
+
+    let resolved = resolve_cli_read_path(a.dir)
+    let est = try {
+        factory_report.estimate_storage(resolved, est_opts)?
+    } catch {
+        e => fail map_report(e)
+    }
+
+    if opts.json {
+        let base = parse_report_json_val(factory_report.format_storage_estimate_json(est))?
+        let data = append_object_fields(base, [
+            member("profile", .Str { value: profile.as_str() }),
+            member("destination_free_bytes_checked", .Bool { value: false }),
+        ])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("estimate-storage", move data), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_str(factory_report.format_storage_estimate_text(est))
+    b.push_line("Note: read-only local payload estimate (destination free space / APFS clone check not performed).")
+    CliOutput.ok_text(b.finish())
+}
