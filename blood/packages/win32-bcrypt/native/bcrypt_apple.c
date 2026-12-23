@@ -31,13 +31,13 @@
 #include <pthread.h>
 #endif
 
-static const uint8_t g_empty_byte = 0u;
-
 uint32_t aspf_bc_abi_version(void) {
     return ASPF_BC_ABI_VERSION;
 }
 
 #ifdef __APPLE__
+
+static const uint8_t g_empty_byte = 0u;
 
 static void bc_secure_zero(void *ptr, size_t len) {
     if (ptr == NULL || len == 0u) {
@@ -917,10 +917,23 @@ int32_t aspf_bc_cipher_crypt(
         status = ASPF_BC_ERR_INVALID_PARAM;
         goto cleanup;
     }
-    if (in_len > 0u && out != NULL && in == out) {
-        /* CommonCrypto forbids in-place ECB/CBC operations; callers stage disjointly. */
-        status = ASPF_BC_ERR_INVALID_PARAM;
-        goto cleanup;
+    if (in_len > 0u && out != NULL) {
+        /* CommonCrypto forbids in-place and partially overlapping ECB/CBC buffers;
+         * compare integer addresses to avoid UB on distinct objects and guard wraparound. */
+        uintptr_t in_start = (uintptr_t)in;
+        uintptr_t out_start = (uintptr_t)out;
+        if ((uintptr_t)in_len > UINTPTR_MAX - in_start ||
+            (uintptr_t)out_cap > UINTPTR_MAX - out_start) {
+            status = ASPF_BC_ERR_INVALID_PARAM;
+            goto cleanup;
+        }
+        uintptr_t in_end = in_start + (uintptr_t)in_len;
+        uintptr_t out_end = out_start + (uintptr_t)out_cap;
+        if (in_start == out_start ||
+            (out_cap > 0u && in_start < out_end && out_start < in_end)) {
+            status = ASPF_BC_ERR_INVALID_PARAM;
+            goto cleanup;
+        }
     }
 
     const void *iv_ptr = NULL;

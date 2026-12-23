@@ -733,7 +733,9 @@ pub fn ds_query_interface(
         || iid == IID_IDIRECTSOUND
         || (dev.is_v8 && iid == IID_IDIRECTSOUND8)
     let hr = if supported {
-        dev.refcount += 1
+        if dev.refcount < std.u32.MAX {
+            dev.refcount += 1
+        }
         let _ = guest_wr_u64(ppv_va, dev.com_va)
         DS_OK
     } else {
@@ -949,7 +951,7 @@ pub fn ds_duplicate_sound_buffer(
         va: ring.va
         mapped_len: ring.mapped_len
         byte_len: ring.byte_len
-        refcount: ring.refcount + 1
+        refcount: if ring.refcount < std.u32.MAX { ring.refcount + 1 } else { std.u32.MAX }
     }
     st.dsound.rings.insert(ring_id, bumped)
 
@@ -1097,7 +1099,9 @@ pub fn dsb_query_interface(
     }
 
     let hr = if target != 0 {
-        buf.refcount += 1
+        if buf.refcount < std.u32.MAX {
+            buf.refcount += 1
+        }
         let _ = guest_wr_u64(ppv_va, target)
         DS_OK
     } else {

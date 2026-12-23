@@ -1582,6 +1582,7 @@ pub fn CmdRuntime.set_descriptor_heaps(
     let res = try {
         require_open(cl)?
         require_compute_capable(cl, "set_descriptor_heaps")?
+        rt.check_device(dev)?
         if heaps.len() > 2u64 {
             fail .InvalidArg { message: "SetDescriptorHeaps accepts at most 2 descriptor heaps" }
         }
@@ -1777,6 +1778,7 @@ pub fn CmdRuntime.om_set_render_targets(
     let res = try {
         require_open(cl)?
         require_direct(cl, "om_set_render_targets")?
+        let _ = rt.ensure_device(dev)?
         if rtv_handles.len() > MAX_RENDER_TARGETS.to_u64() {
             fail .InvalidArg { message: "OMSetRenderTargets accepts at most $MAX_RENDER_TARGETS RTVs" }
         }
@@ -1869,7 +1871,7 @@ pub fn CmdRuntime.resource_barrier(
     let was_open = cl.status == .Open
     let res = try {
         require_open(cl)?
-        let _ = try { dev.mtl_device()? } catch { e => fail CmdError.from_resource(e) }
+        let _ = rt.ensure_device(dev)?
         if !barriers.is_empty() {
             // Ensure pending clears execute strictly prior to the barrier.
             flush_all_pending_clears(dev, mut cl)?
@@ -1927,6 +1929,7 @@ pub fn CmdRuntime.clear_render_target_view(
     let res = try {
         require_open(cl)?
         require_direct(cl, "clear_render_target_view")?
+        let _ = rt.ensure_device(dev)?
         if !rects.is_empty() {
             fail .NotImplemented { message: "ClearRenderTargetView with sub-rectangles is not implemented" }
         }
@@ -1969,6 +1972,7 @@ pub fn CmdRuntime.clear_depth_stencil_view(
     let res = try {
         require_open(cl)?
         require_direct(cl, "clear_depth_stencil_view")?
+        let _ = rt.ensure_device(dev)?
         if !rects.is_empty() {
             fail .NotImplemented { message: "ClearDepthStencilView with sub-rectangles is not implemented" }
         }
@@ -2343,6 +2347,7 @@ pub fn CmdRuntime.copy_resource(
     let was_open = cl.status == .Open
     let res = try {
         require_open(cl)?
+        let _ = rt.ensure_device(dev)?
         if dst_id == src_id {
             fail .InvalidArg { message: "CopyResource source and destination must be distinct resources" }
         }
@@ -2402,6 +2407,7 @@ pub fn CmdRuntime.copy_buffer_region(
     let was_open = cl.status == .Open
     let res = try {
         require_open(cl)?
+        let _ = rt.ensure_device(dev)?
         let dst = try { dev.get_resource(dst_id)? } catch { e => fail CmdError.from_resource(e) }
         let src = try { dev.get_resource(src_id)? } catch { e => fail CmdError.from_resource(e) }
         let .Some(sb) = src.mtl_buffer() else {
@@ -2600,6 +2606,7 @@ pub fn CmdRuntime.copy_texture_region(
     let was_open = cl.status == .Open
     let res = try {
         require_open(cl)?
+        let _ = rt.ensure_device(dev)?
         let dst_res = try { dev.get_resource(dst.resource)? } catch { e => fail CmdError.from_resource(e) }
         let src_res = try { dev.get_resource(src.resource)? } catch { e => fail CmdError.from_resource(e) }
         match (src.location, dst.location) {

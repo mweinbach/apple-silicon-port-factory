@@ -1329,3 +1329,98 @@ test "psapi memory modules names performance and process query hook" {
         set_last_error(saved_err)
     }
 }
+
+test "dpa_create clamps huge cp_grow and mem_stream caps size without zero-filling on cb 0" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        let st = ShellMiscState.new(ShellMiscConfig.default())
+        defer {
+            st.destroy()
+            free_test_region(base, len)
+        }
+
+        // DPA_Create(INT_MAX / INT_MIN / 0) must not OOM or trap.
+        let hdpa = dpa_create(mut st, std.i32.MAX)
+        assert hdpa != 0
+        assert dpa_insert_ptr(mut st, hdpa, DA_LAST, 0x1234_5678u64) == 0
+        assert dpa_get_ptr(st, hdpa, 0) == 0x1234_5678u64
+        assert dpa_destroy(mut st, hdpa) == WIN32_TRUE
+        let hdpa_min = dpa_create(mut st, std.i32.MIN)
+        assert hdpa_min != 0 && dpa_destroy(mut st, hdpa_min) == WIN32_TRUE
+
+        // SHCreateMemStream rejects initial buffer larger than MAX_MEM_STREAM_BYTES.
+        let data_va = base + 0x100
+        let written_va = base + 0x140
+        let size_va = base + 0x160
+        let pos_va = base + 0x180
+        assert guest_write_exact(data_va, [1u8, 2u8, 3u8, 4u8])
+        assert sh_create_mem_stream(mut st, data_va, (MAX_MEM_STREAM_BYTES + 1u64).to_u32()) == 0
+
+        let stm = sh_create_mem_stream(mut st, 0, 0u32)
+        assert stm != 0
+        let vtbl = guest_read_u64(stm) ?? 0
+        assert vtbl != 0
+        let write_tok = guest_read_u64(vtbl + 32) ?? 0
+        let seek_tok = guest_read_u64(vtbl + 40) ?? 0
+        let set_size_tok = guest_read_u64(vtbl + 48) ?? 0
+
+        // Seek far past EOF, then Write(0) must NOT zero-fill or extend the stream.
+        let huge_pos: u64 = 1u64 << 40u64
+        assert dispatch_shell_misc(
+            mut st, seek_tok, Win64Args.from_host_call(stm, huge_pos, STREAM_SEEK_SET.to_u64(), pos_va, 0),
+        ) == .Some(i32_to_rax(S_OK))
+        assert guest_read_u64(pos_va) == .Some(huge_pos)
+        assert dispatch_shell_misc(
+            mut st, write_tok, Win64Args.from_host_call(stm, data_va, 0, written_va, 0),
+        ) == .Some(i32_to_rax(S_OK))
+        assert guest_read_u32(written_va) == .Some(0u32)
+        assert istream_size(mut st, stm, size_va) == S_OK && guest_read_u64(size_va) == .Some(0)
+
+        // Write(4) from huge_pos exceeds MAX_MEM_STREAM_BYTES -> STG_E_MEDIUMFULL.
+        assert dispatch_shell_misc(
+            mut st, write_tok, Win64Args.from_host_call(stm, data_va, 4, written_va, 0),
+        ) == .Some(i32_to_rax(STG_E_MEDIUMFULL))
+        assert guest_read_u32(written_va) == .Some(0u32)
+        assert istream_size(mut st, stm, size_va) == S_OK && guest_read_u64(size_va) == .Some(0)
+
+        // Seek near u64::MAX and Write(4) -> overflow -> STG_E_MEDIUMFULL.
+        assert dispatch_shell_misc(
+            mut st, seek_tok, Win64Args.from_host_call(stm, std.i64.MAX.cast_unsigned(), STREAM_SEEK_SET.to_u64(), pos_va, 0),
+        ) == .Some(i32_to_rax(S_OK))
+        assert dispatch_shell_misc(
+            mut st, seek_tok, Win64Args.from_host_call(stm, std.i64.MAX.cast_unsigned(), STREAM_SEEK_CUR.to_u64(), pos_va, 0),
+        ) == .Some(i32_to_rax(S_OK))
+        assert dispatch_shell_misc(
+            mut st, write_tok, Win64Args.from_host_call(stm, data_va, 4, written_va, 0),
+        ) == .Some(i32_to_rax(STG_E_MEDIUMFULL))
+
+        // SetSize past MAX_MEM_STREAM_BYTES -> STG_E_MEDIUMFULL.
+        assert dispatch_shell_misc(
+            mut st, set_size_tok, Win64Args.from_host_call(stm, MAX_MEM_STREAM_BYTES + 1u64, 0, 0, 0),
+        ) == .Some(i32_to_rax(STG_E_MEDIUMFULL))
+
+        // Write from 0 with cb > MAX_MEM_STREAM_BYTES -> STG_E_MEDIUMFULL before allocation.
+        assert istream_reset(mut st, stm) == S_OK
+        assert dispatch_shell_misc(
+            mut st, write_tok, Win64Args.from_host_call(stm, data_va, (MAX_MEM_STREAM_BYTES + 1u64).to_u32().to_u64(), written_va, 0),
+        ) == .Some(i32_to_rax(STG_E_MEDIUMFULL))
+
+        // MemStream AddRef saturates at u32.MAX without trapping.
+        if st.mem_streams.remove(stm) is .Some(ms) {
+            ms.refcount = std.u32.MAX
+            st.mem_streams.insert(stm, move ms)
+        }
+        assert com_add_ref(mut st, stm) == std.u32.MAX
+        if st.mem_streams.remove(stm) is .Some(ms) {
+            ms.refcount = 1u32
+            st.mem_streams.insert(stm, move ms)
+        }
+        assert com_release(mut st, stm) == 0u32
+    }
+}

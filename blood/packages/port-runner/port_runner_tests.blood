@@ -587,3 +587,410 @@ test "run_args handles help, version, usage error, report-json, and mapper share
         assert js.contains("\"stop_reason\":\"no-run\"")
     }
 }
+
+priv fn append_rodata_cstr(mut ro: Vec<u8>, s: str) -> u32 {
+    let rva = TEST_RODATA_RVA + ro.len().to_u32()
+    for i in 0u64..s.len() {
+        ro.push(s.byte(i))
+    }
+    ro.push(0u8)
+    rva
+}
+
+priv fn append_rodata_wstr(mut ro: Vec<u8>, s: str) -> (u32, u32) {
+    if (ro.len() & 1u64) != 0u64 {
+        ro.push(0u8)
+    }
+    let rva = TEST_RODATA_RVA + ro.len().to_u32()
+    for i in 0u64..s.len() {
+        ro.push(s.byte(i))
+        ro.push(0u8)
+    }
+    ro.push(0u8)
+    ro.push(0u8)
+    (rva, (s.len() * 2u64).to_u32())
+}
+
+priv fn build_synthetic_dll() -> Vec<u8> {
+    // mov eax, 1; ret
+    let (pe, _) = build_synthetic_pe([0xB8u8, 1u8, 0u8, 0u8, 0u8, 0xC3u8], [], [])
+    // Set IMAGE_FILE_DLL (0x2000) alongside EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE.
+    wr16(mut pe, 0x84u64 + 18u64, 0x2022u16)
+    pe
+}
+
+priv fn emit_loadlib_check(
+    mut code: Vec<u8>,
+    str_rva: u32,
+    loadlib_iat_rva: u32,
+    expect_nonzero: bool,
+    fail_code: u8,
+) {
+    // lea rcx, [rip + disp32] (7 bytes)
+    let next1 = TEST_TEXT_RVA + code.len().to_u32() + 7u32
+    code.push(0x48u8)
+    code.push(0x8Du8)
+    code.push(0x0Du8)
+    push_u32_le(mut code, str_rva - next1)
+    // call [rip + disp32] (6 bytes)
+    let next2 = TEST_TEXT_RVA + code.len().to_u32() + 6u32
+    code.push(0xFFu8)
+    code.push(0x15u8)
+    push_u32_le(mut code, loadlib_iat_rva - next2)
+    // test rax, rax (3 bytes)
+    code.push(0x48u8)
+    code.push(0x85u8)
+    code.push(0xC0u8)
+    // Skip `add rsp, 0x28; mov eax, fail_code; ret` (4 + 5 + 1 = 10 bytes) when condition passes.
+    code.push(if expect_nonzero { 0x75u8 } else { 0x74u8 })
+    code.push(10u8)
+    code.push(0x48u8)
+    code.push(0x83u8)
+    code.push(0xC4u8)
+    code.push(0x28u8)
+    code.push(0xB8u8)
+    code.push(fail_code)
+    code.push(0u8)
+    code.push(0u8)
+    code.push(0u8)
+    code.push(0xC3u8)
+}
+
+priv fn emit_ldrload_check(
+    mut code: Vec<u8>,
+    sp_rva: u32,
+    name_rva: u32,
+    name_byte_len: u32,
+    ldr_iat_rva: u32,
+    expect_nonzero: bool,
+    fail_code: u8,
+) {
+    // Store UNICODE_STRING at [rsp + 0x20]: Length (u16), MaxLength (u16), pad (u32), Buffer (u64).
+    let len_hdr = name_byte_len | ((name_byte_len + 2u32) << 16u32)
+    code.push(0xB8u8)
+    push_u32_le(mut code, len_hdr)
+    code.push(0x48u8)
+    code.push(0x89u8)
+    code.push(0x44u8)
+    code.push(0x24u8)
+    code.push(0x20u8)
+    // lea rax, [rip + disp_name]
+    let next_n = TEST_TEXT_RVA + code.len().to_u32() + 7u32
+    code.push(0x48u8)
+    code.push(0x8Du8)
+    code.push(0x05u8)
+    push_u32_le(mut code, name_rva - next_n)
+    // mov [rsp + 0x28], rax
+    code.push(0x48u8)
+    code.push(0x89u8)
+    code.push(0x44u8)
+    code.push(0x24u8)
+    code.push(0x28u8)
+    // xor eax, eax; mov [rsp + 0x30], rax
+    code.push(0x31u8)
+    code.push(0xC0u8)
+    code.push(0x48u8)
+    code.push(0x89u8)
+    code.push(0x44u8)
+    code.push(0x24u8)
+    code.push(0x30u8)
+    // rcx = search_path, rdx = 0, r8 = &UNICODE_STRING, r9 = &out_handle
+    let next_s = TEST_TEXT_RVA + code.len().to_u32() + 7u32
+    code.push(0x48u8)
+    code.push(0x8Du8)
+    code.push(0x0Du8)
+    push_u32_le(mut code, sp_rva - next_s)
+    code.push(0x31u8)
+    code.push(0xD2u8)
+    code.push(0x4Cu8)
+    code.push(0x8Du8)
+    code.push(0x44u8)
+    code.push(0x24u8)
+    code.push(0x20u8)
+    code.push(0x4Cu8)
+    code.push(0x8Du8)
+    code.push(0x4Cu8)
+    code.push(0x24u8)
+    code.push(0x30u8)
+    // call [rip + disp_ldr]
+    let next_c = TEST_TEXT_RVA + code.len().to_u32() + 6u32
+    code.push(0xFFu8)
+    code.push(0x15u8)
+    push_u32_le(mut code, ldr_iat_rva - next_c)
+    // mov rax, [rsp + 0x30]; test rax, rax
+    code.push(0x48u8)
+    code.push(0x8Bu8)
+    code.push(0x44u8)
+    code.push(0x24u8)
+    code.push(0x30u8)
+    code.push(0x48u8)
+    code.push(0x85u8)
+    code.push(0xC0u8)
+    code.push(if expect_nonzero { 0x75u8 } else { 0x74u8 })
+    code.push(10u8)
+    code.push(0x48u8)
+    code.push(0x83u8)
+    code.push(0xC4u8)
+    code.push(0x48u8)
+    code.push(0xB8u8)
+    code.push(fail_code)
+    code.push(0u8)
+    code.push(0u8)
+    code.push(0u8)
+    code.push(0xC3u8)
+}
+
+test "mid-burst SIGSEGV preserves exact faulting RIP, registers, and step count" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_com_shell.BcryptRngSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-midfault-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        // +0: nop; +1: nop; +2: mov eax, 0x1234; +7: mov rax, [rax]; +A: ret
+        let code: [u8; 11] = [0x90u8, 0x90u8, 0xB8u8, 0x34u8, 0x12u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x00u8, 0xC3u8]
+        let (pe_bytes, _) = build_synthetic_pe(code, [], [])
+        let pe_path = std.path.join(tmp.path(), "midfault.exe")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv {})
+        assert out.exit_code == EXIT_FAULT
+        assert out.steps == 3u64
+        assert out.stderr.contains("1007")
+
+        // Verify raw `runner_burst_trampoline` flushes exact `Cpu` state + step count per step.
+        let ps = host_page_bytes()
+        let bp = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(bp, ps)).is_ok() }
+        let cp = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(cp, ps)).is_ok() }
+        port_guest_mem.GuestMemSys.write_from(cp, code, 11u64)
+
+        let was = port_signals.is_installed()
+        let _ = (try port_signals.install_altstack(0u64)).is_ok()
+        if !was {
+            port_signals.install()?
+        }
+        defer {
+            if !was { let _ = (try port_signals.restore()).is_ok() }
+        }
+
+        let cpu = x86_cpu.Cpu.new()
+        cpu.rip = cp
+        let cpu_addr = bp + BP_OFF_CPU
+        let pkt_addr = bp + BP_OFF_PKT
+        x86_exec.write_cpu_raw(cpu_addr, cpu)?
+        port_guest_mem.GuestMemSys.zero(pkt_addr, 0x100u64)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_MODE, PKT_MODE_BURST)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SENTINEL, x86_exec.DEFAULT_RETURN_SENTINEL)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_STEP_LIMIT, 64u64)
+        let guard = port_signals.with_fault_trap(bp + BP_OFF_TRAP, port_signals.SIG_MASK_ALL, RunnerSyms.burst(), pkt_addr)?
+        assert guard is .Faulted(_)
+        let after = x86_exec.read_cpu_raw(cpu_addr)?
+        assert after.rip == cp + 7u64
+        assert after.gpr[x86_cpu.GPR_RAX] == 0x1234u64
+        assert port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_STEPS) == 3u64
+    }
+}
+
+test "win64 frame setup validates stack bounds and traps PROT_NONE RSP" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+    } {
+        let lim: u64 = 0x10_0000u64
+        let base: u64 = 0x30_0000u64
+        assert validate_win64_frame_bounds(0u64, 0u64, lim, base).is_none()
+        assert validate_win64_frame_bounds(lim, 0u64, lim, base).is_none()
+        assert validate_win64_frame_bounds(lim + 32u64, 0u64, lim, base).is_none()
+        assert validate_win64_frame_bounds(lim + 48u64, 0u64, lim, base) == .Some(lim + 8u64)
+        assert validate_win64_frame_bounds(base, 0u64, lim, base) == .Some(base - 40u64)
+        assert validate_win64_frame_bounds(base + 16u64, 0u64, lim, base).is_none()
+
+        assert callback_entry_rsp(128u64, lim, base).is_none()
+        assert callback_entry_rsp(lim + 128u64, lim, base).is_none()
+        assert callback_entry_rsp(lim + 128u64 + 32u64, lim, base).is_none()
+        assert callback_entry_rsp(lim + 128u64 + 48u64, lim, base) == .Some(lim + 48u64)
+        assert callback_entry_rsp(base + 16u64, lim, base).is_none()
+
+        let ps = host_page_bytes()
+        let bp = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(bp, ps)).is_ok() }
+        let sp = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(sp, ps)).is_ok() }
+
+        let was = port_signals.is_installed()
+        let _ = (try port_signals.install_altstack(0u64)).is_ok()
+        if !was { port_signals.install()? }
+        defer { if !was { let _ = (try port_signals.restore()).is_ok() } }
+
+        let cpu_addr = bp + BP_OFF_CPU
+        let pkt_addr = bp + BP_OFF_PKT
+        let args_addr = bp + BP_OFF_STACK_ARGS
+        let sentinel: u64 = 0xDEAD_BEEF_CAFE_0001u64
+
+        // Writable stack with 2 stack args succeeds via setup-frame trampoline.
+        let cpu = x86_cpu.Cpu.new()
+        cpu.write_gpr(.RSP, sp + ps)
+        x86_exec.write_cpu_raw(cpu_addr, cpu)?
+        port_guest_mem.GuestMemSys.zero(pkt_addr, 0x100u64)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_MODE, PKT_MODE_SETUP_FRAME)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_ENTRY, 0x14000_1000u64)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_SENTINEL, sentinel)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_RCX, 0xAAu64)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_NSTACK, 2u64)
+        port_guest_mem.GuestMemSys.wr_u64(args_addr + 0u64, 0x1111u64)
+        port_guest_mem.GuestMemSys.wr_u64(args_addr + 8u64, 0x2222u64)
+        assert port_signals.with_fault_trap(bp + BP_OFF_TRAP, port_signals.SIG_MASK_ALL, RunnerSyms.burst(), pkt_addr)? is .Ok(_)
+        assert port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_TAG) == SETUP_OK
+        let built = x86_exec.read_cpu_raw(cpu_addr)?
+        let ersp = built.gpr[x86_cpu.GPR_RSP]
+        assert built.gpr[x86_cpu.GPR_RCX] == 0xAAu64
+        assert port_guest_mem.GuestMemSys.rd_u64(ersp) == sentinel
+        assert port_guest_mem.GuestMemSys.rd_u64(ersp + 8u64 + 0x20u64) == 0x1111u64
+        assert port_guest_mem.GuestMemSys.rd_u64(ersp + 8u64 + 0x28u64) == 0x2222u64
+
+        // PROT_NONE stack page is caught cleanly for both n_stack == 0 and n_stack == 2.
+        port_guest_mem.vm_protect(sp, ps, port_guest_mem.PROT_NONE)?
+        cpu.write_gpr(.RSP, sp + ps)
+        x86_exec.write_cpu_raw(cpu_addr, cpu)?
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_NSTACK, 0u64)
+        assert port_signals.with_fault_trap(bp + BP_OFF_TRAP, port_signals.SIG_MASK_ALL, RunnerSyms.burst(), pkt_addr)? is .Faulted(_)
+        x86_exec.write_cpu_raw(cpu_addr, cpu)?
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_NSTACK, 2u64)
+        assert port_signals.with_fault_trap(bp + BP_OFF_TRAP, port_signals.SIG_MASK_ALL, RunnerSyms.burst(), pkt_addr)? is .Faulted(_)
+    }
+}
+
+test "guest DLL loading stays strictly inside VFS and rejects symlinks, search_path escape, and low RSP" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_com_shell.BcryptRngSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-vfsdll-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        let outside = std.path.join(tmp.path(), "outside")
+        let game = std.path.join(tmp.path(), "game")
+        let game_sub = std.path.join(game, "sub")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all(game_sub)?
+        let dll_bytes = build_synthetic_dll()
+        let secret_path = std.path.join(outside, "secret.dll")
+        let inside_path = std.path.join(game_sub, "inside.dll")
+        std.sys.Fs.write(secret_path, dll_bytes)?
+        std.sys.Fs.write(inside_path, dll_bytes)?
+        std.sys.Fs.symlink(secret_path, std.path.join(game, "link_out.dll"))?
+        std.sys.Fs.symlink(inside_path, std.path.join(game, "link_in.dll"))?
+
+        // Direct `read_guest_dll_bytes` refuses dot/dotdot, NUL, and both symlinks.
+        assert read_guest_dll_bytes([game.clone()], "..").is_none()
+        assert read_guest_dll_bytes([game.clone()], ".").is_none()
+        assert read_guest_dll_bytes([game.clone()], "link_out.dll").is_none()
+        assert read_guest_dll_bytes([game.clone()], "link_in.dll").is_none()
+        assert read_guest_dll_bytes([game_sub], "INSIDE.DLL").is_some()
+
+        // 1. LoadLibraryA rejects raw host path, traversal, escaping/in-root symlinks, and missing explicit path.
+        let ro: Vec<u8> = []
+        let r_raw = append_rodata_cstr(mut ro, secret_path)
+        let r_trav = append_rodata_cstr(mut ro, "..\\..\\outside\\secret.dll")
+        let r_lout = append_rodata_cstr(mut ro, "C:\\Game\\link_out.dll")
+        let r_lin = append_rodata_cstr(mut ro, "C:\\Game\\link_in.dll")
+        let r_miss = append_rodata_cstr(mut ro, "C:\\Missing\\inside.dll")
+        let r_ok = append_rodata_cstr(mut ro, "C:\\Game\\sub\\inside.dll")
+        let code: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x28u8] // sub rsp, 0x28
+        emit_loadlib_check(mut code, r_raw, TEST_IAT_RVA, false, 1u8)
+        emit_loadlib_check(mut code, r_trav, TEST_IAT_RVA, false, 2u8)
+        emit_loadlib_check(mut code, r_lout, TEST_IAT_RVA, false, 3u8)
+        emit_loadlib_check(mut code, r_lin, TEST_IAT_RVA, false, 4u8)
+        emit_loadlib_check(mut code, r_miss, TEST_IAT_RVA, false, 5u8)
+        emit_loadlib_check(mut code, r_ok, TEST_IAT_RVA, true, 6u8)
+        code.push(0x48u8)
+        code.push(0x83u8)
+        code.push(0xC4u8)
+        code.push(0x28u8)
+        code.push(0x31u8)
+        code.push(0xC0u8)
+        code.push(0xC3u8)
+        let (pe1, _) = build_synthetic_pe(code.view_of(), [("kernel32.dll", ["LoadLibraryA"])], ro.view_of())
+        let pe1_path = std.path.join(game, "loadlib.exe")
+        std.sys.Fs.write(pe1_path, pe1)?
+        let out1 = run_args(["--pe", pe1_path, "--drive-c", drive_c.clone()], RunnerEnv {})
+        assert out1.exit_code == 0u8
+
+        // 2. LdrLoadDll rejects raw host / traversal `search_path` and resolves VFS `search_path`.
+        let ro2: Vec<u8> = []
+        let (sp_host, _) = append_rodata_wstr(mut ro2, outside)
+        let (sp_trav, _) = append_rodata_wstr(mut ro2, "..\\..\\outside")
+        let (sp_vfs, _) = append_rodata_wstr(mut ro2, "C:\\Game\\sub")
+        let (wn_sec, wn_sec_len) = append_rodata_wstr(mut ro2, "secret.dll")
+        let (wn_in, wn_in_len) = append_rodata_wstr(mut ro2, "inside.dll")
+        let code2: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x48u8] // sub rsp, 0x48
+        emit_ldrload_check(mut code2, sp_host, wn_sec, wn_sec_len, TEST_IAT_RVA, false, 1u8)
+        emit_ldrload_check(mut code2, sp_trav, wn_sec, wn_sec_len, TEST_IAT_RVA, false, 2u8)
+        emit_ldrload_check(mut code2, sp_vfs, wn_in, wn_in_len, TEST_IAT_RVA, true, 3u8)
+        code2.push(0x48u8)
+        code2.push(0x83u8)
+        code2.push(0xC4u8)
+        code2.push(0x48u8)
+        code2.push(0x31u8)
+        code2.push(0xC0u8)
+        code2.push(0xC3u8)
+        let (pe2, _) = build_synthetic_pe(code2.view_of(), [("ntdll.dll", ["LdrLoadDll"])], ro2.view_of())
+        let pe2_path = std.path.join(game, "ldrload.exe")
+        std.sys.Fs.write(pe2_path, pe2)?
+        let out2 = run_args(["--pe", pe2_path, "--drive-c", drive_c.clone()], RunnerEnv {})
+        assert out2.exit_code == 0u8
+
+        // 3. LoadLibraryA with guest RSP near `stack_limit` fails cleanly instead of untrapped fault.
+        let ro3: Vec<u8> = []
+        let r_ok3 = append_rodata_cstr(mut ro3, "C:\\Game\\sub\\inside.dll")
+        // sub rsp, 0x1F_FF80; lea rcx, [rip + disp]; call [rip + disp]; xor eax, eax; ret
+        let code3: Vec<u8> = [0x48u8, 0x81u8, 0xECu8, 0x80u8, 0xFFu8, 0x1Fu8, 0x00u8]
+        let n3_1 = TEST_TEXT_RVA + code3.len().to_u32() + 7u32
+        code3.push(0x48u8)
+        code3.push(0x8Du8)
+        code3.push(0x0Du8)
+        push_u32_le(mut code3, r_ok3 - n3_1)
+        let n3_2 = TEST_TEXT_RVA + code3.len().to_u32() + 6u32
+        code3.push(0xFFu8)
+        code3.push(0x15u8)
+        push_u32_le(mut code3, TEST_IAT_RVA - n3_2)
+        code3.push(0x31u8)
+        code3.push(0xC0u8)
+        code3.push(0xC3u8)
+        let (pe3, _) = build_synthetic_pe(code3.view_of(), [("kernel32.dll", ["LoadLibraryA"])], ro3.view_of())
+        let pe3_path = std.path.join(game, "lowrsp.exe")
+        std.sys.Fs.write(pe3_path, pe3)?
+        let out3 = run_args(["--pe", pe3_path, "--drive-c", drive_c], RunnerEnv {})
+        assert out3.exit_code == EXIT_FAULT
+    }
+}
+
+test "build_ops_report skips overflowing image_base plus section rva without trapping" {
+    let (pe_bytes, _) = build_synthetic_pe([0x90u8, 0xC3u8], [], [])
+    wr64(mut pe_bytes, 0x98u64 + 24u64, std.u64.MAX - 0x100u64)
+    let reg = win32_abi_core.DllRegistry.new()
+    let (rep, _) = build_ops_report("overflow.exe", pe_bytes.view_of(), reg)
+    assert rep.contains("ops-report")
+    assert rep.contains("decoded_instructions: 0")
+}

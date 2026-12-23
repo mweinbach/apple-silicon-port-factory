@@ -717,6 +717,11 @@ test "dpapi honest unsupported and wintrust pe inspection" {
         write_wide(path_va, "C:\\missing.bin")
         assert win_verify_trust(state, 0, action_va, wvt_va) == CRYPT_E_FILE_ERROR_HR
 
+        // Symlink inside VFS -> rejected by `read_regular_bounded_nofollow`.
+        std.sys.Fs.symlink(std.path.join(tmp.path(), "unsigned.bin"), std.path.join(tmp.path(), "link.bin"))?
+        write_wide(path_va, "C:\\link.bin")
+        assert win_verify_trust(state, 0, action_va, wvt_va) == CRYPT_E_FILE_ERROR_HR
+
         // Non-file union choice -> TRUST_E_SUBJECT_FORM_UNKNOWN.
         assert guest_write_u32(wvt_va + 0x20, 2u32)
         assert win_verify_trust(state, 0, action_va, wvt_va) == TRUST_E_SUBJECT_FORM_UNKNOWN

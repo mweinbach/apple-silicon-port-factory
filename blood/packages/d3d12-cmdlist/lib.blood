@@ -549,10 +549,16 @@ priv struct ScratchRef {
 pub struct CmdRuntime {
     priv destroyed: bool
     priv mtl_dev: port_metal4.Device
+    priv dev_residency: port_metal4.ResidencySet
     priv scratch_residency: port_metal4.ResidencySet
     priv scratch_dirty: bool
     priv scratch_refs: Map<u64, ScratchRef>
     priv queues: SlotTable<CommandQueue>
+    /// Queues whose `destroy_command_queue` timed out waiting on an unsatisfied
+    /// external fence; kept pinned (retaining `inflight_atomic`, `progress_ev`,
+    /// `mtl`, residency attachment, and in-flight submission handles) until
+    /// `reap_completed` observes GPU completion (or leaked safely on `destroy`).
+    priv pinned_queues: Vec<CommandQueue>
     priv allocators: SlotTable<CommandAllocator>
     priv cmdlists: SlotTable<GraphicsCommandList>
     priv clear_cache: ClearPipelineCache
@@ -563,10 +569,12 @@ pub fn CmdRuntime.new() -> CmdRuntime {
     CmdRuntime {
         destroyed: false
         mtl_dev: port_metal4.Device.null()
+        dev_residency: port_metal4.ResidencySet.null()
         scratch_residency: port_metal4.ResidencySet.null()
         scratch_dirty: false
         scratch_refs: Map.new()
         queues: SlotTable.new()
+        pinned_queues: []
         allocators: SlotTable.new()
         cmdlists: SlotTable.new()
         clear_cache: ClearPipelineCache.empty()
@@ -584,6 +592,9 @@ pub fn CmdRuntime.stats(rt: CmdRuntime) -> CmdRuntimeStats {
             inflight += q.in_flight.len()
         }
     }
+    for i in 0u64..rt.pinned_queues.len() {
+        inflight += rt.pinned_queues[i].in_flight.len()
+    }
     CmdRuntimeStats {
         queues: rt.queues.live
         allocators: rt.allocators.live
@@ -600,18 +611,52 @@ fn CmdRuntime.require_alive(rt: CmdRuntime) fails { CmdError } {
     }
 }
 
+/// Verify `rt` is alive and `dev` matches the bound `MTLDevice` and
+/// `metal_core.device.Device.residency` handle without mutating `rt` or
+/// requiring `Metal4Ffi`. `D3d12Device` does not currently expose a separate
+/// logical ID in `d3d12-resources`, so checking both handles distinguishes
+/// independent `D3d12Device.open()` / `from_core()` wrappers even on Apple
+/// Silicon's singleton default `MTLDevice` (two `D3d12Device.open_shared()`
+/// wrappers sharing the same singleton `metal_core.device.Device` still share
+/// both handles until `d3d12-resources` exposes a monotonic logical ID).
+fn CmdRuntime.check_device(
+    rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+) fails { CmdError } {
+    rt.require_alive()?
+    let (mtl_bits, res_bits) = try {
+        let c = dev.core()?
+        (c.dev.handle().bits(), c.residency.handle().bits())
+    } catch {
+        e => fail CmdError.from_resource(e)
+    }
+    if rt.mtl_dev.is_null() {
+        return
+    }
+    if rt.mtl_dev.handle().bits() != mtl_bits {
+        fail .InvalidArg { message: "CmdRuntime cannot be shared across different MTLDevice instances" }
+    }
+    if !rt.dev_residency.is_null() && rt.dev_residency.handle().bits() != res_bits {
+        fail .InvalidArg { message: "CmdRuntime cannot be shared across different D3d12Device instances" }
+    }
+}
+
 fn CmdRuntime.ensure_device(
     mut rt: CmdRuntime,
     dev: d3d12_resources.D3d12Device,
 ) -> port_metal4.Device needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    rt.require_alive()?
-    let mtl = try { dev.mtl_device()? } catch { e => fail CmdError.from_resource(e) }
+    rt.check_device(dev)?
+    let (mtl, res) = try {
+        let c = dev.core()?
+        (c.dev, c.residency)
+    } catch {
+        e => fail CmdError.from_resource(e)
+    }
     if rt.mtl_dev.is_null() {
         rt.mtl_dev = mtl.retain()
-        return mtl
-    }
-    if rt.mtl_dev.handle().bits() != mtl.handle().bits() {
-        fail .InvalidArg { message: "CmdRuntime cannot be shared across different MTLDevice instances" }
+        if !res.is_null() {
+            rt.dev_residency = res.retain()
+        }
     }
     mtl
 }
@@ -691,22 +736,28 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
 
     // 1. Drain queues first so in-flight GPU submissions finish before freeing
     //    command buffers, allocators, upload buffers, and residency sets.
+    //    Any queue that still times out on an unsatisfied external wait is kept
+    //    pinned (intentionally leaked) rather than freed while GPU work may run.
+    let _ = rt.reap_pinned_queues(false)
     let q_list = rt.queues.drain_all()
     let scratch_set = rt.scratch_residency
-    for i in 0u64..q_list.len() {
-        drain_and_wait_queue_for_destroy(q_list[i])
+    let drained_subs: Vec<InFlightSubmission> = []
+    let any_pinned = !rt.pinned_queues.is_empty()
+    while (try q_list.pop()) is .Ok(q) {
+        if drain_and_wait_queue_for_destroy(q) {
+            let empty_subs: Vec<InFlightSubmission> = []
+            let subs = std.mem.replace(mut q.in_flight, move empty_subs)
+            while (try subs.pop()) is .Ok(sub) {
+                drained_subs.push(move sub)
+            }
+            release_queue_metal_handles(q, scratch_set)
+        } else {
+            rt.pinned_queues.push(move q)
+            any_pinned = true
+        }
     }
 
-    // 2. Release all tracked submissions' scratch refs & handles now that GPU work finished.
-    let drained_subs: Vec<InFlightSubmission> = []
-    for q in mut q_list {
-        let empty_subs: Vec<InFlightSubmission> = []
-        let subs = std.mem.replace(mut q.in_flight, move empty_subs)
-        while (try subs.pop()) is .Ok(sub) {
-            drained_subs.push(move sub)
-        }
-        release_queue_metal_handles(q, scratch_set)
-    }
+    // 2. Release drained submissions' scratch refs & handles now that GPU work finished.
     while (try drained_subs.pop()) is .Ok(sub) {
         release_submission_handles(mut rt, sub, false)
     }
@@ -717,13 +768,23 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
         release_cmdlist_handles(mut rt, mut cl)
     }
 
-    // 4. Release all command allocators.
+    // 4. Release all command allocators (pinned submissions keep their own retain).
     let al_list = rt.allocators.drain_all()
     for i in 0u64..al_list.len() {
         port_metal4.release(al_list[i].mtl.handle())
     }
 
-    // 5. Release clear helper pipelines, scratch residency set, and retained device.
+    // 5. Release clear helper pipelines, scratch residency set, and retained device
+    //    only when no GPU queue timed out and remained pinned in flight.
+    if any_pinned {
+        let empty_map: Map<u64, ScratchRef> = Map.new()
+        rt.scratch_refs = empty_map
+        rt.scratch_dirty = false
+        rt.scratch_residency = port_metal4.ResidencySet.null()
+        rt.dev_residency = port_metal4.ResidencySet.null()
+        rt.mtl_dev = port_metal4.Device.null()
+        return
+    }
     rt.clear_cache.release()
     if !rt.scratch_residency.is_null() {
         let keys = rt.scratch_refs.keys_view()
@@ -745,6 +806,10 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
         }
         port_metal4.release(rt.scratch_residency.handle())
         rt.scratch_residency = port_metal4.ResidencySet.null()
+    }
+    if !rt.dev_residency.is_null() {
+        port_metal4.release(rt.dev_residency.handle())
+        rt.dev_residency = port_metal4.ResidencySet.null()
     }
     if !rt.mtl_dev.is_null() {
         port_metal4.release(rt.mtl_dev.handle())

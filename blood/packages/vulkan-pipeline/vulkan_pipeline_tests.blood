@@ -1314,3 +1314,70 @@ test "deferred stages validation command buffer state machine and teardown" {
         dev.destroy()
     }
 }
+
+test "single-commit MTL4CommandBuffer rejects simultaneous use, duplicate batch, and resubmit" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, SpirvTranslator.Unavailable } {
+        let dev = vulkan_resources.VulkanDevice.open_default()?
+        let state = VulkanPipelineState.new(dev)?
+        let queue = dev.get_queue(0, 0)?
+        defer {
+            state.destroy()
+            dev.destroy()
+        }
+
+        let pool = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {
+            flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+        })?
+        let cbs = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: pool
+            command_buffer_count: 2
+        })?
+        let cb = cbs[0]
+        let cb_direct = cbs[1]
+
+        // SIMULTANEOUS_USE_BIT is rejected honestly with VK_ERROR_FEATURE_NOT_PRESENT.
+        assert_err_code(
+            try vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {
+                flags: VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
+            }),
+            vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT,
+        )
+        assert vk_command_buffer_state(mut state, dev, cb)? == .Initial
+
+        // Record `cb`; duplicate `[cb, cb]` in one submit batch is rejected without marking committed.
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        vk_end_command_buffer(mut state, dev, cb)?
+        assert (try vk_queue_submit_command_buffers(mut state, mut dev, queue, [], [cb, cb], [], vulkan_types.VkFence { raw: 0 })) is .Err(.InvalidArgument)
+
+        // Single submit succeeds; re-submitting after completion without reset/re-record fails honestly.
+        submit_and_wait(mut state, mut dev, queue, cb)?
+        assert_err_code(
+            try vk_queue_submit_command_buffers(mut state, mut dev, queue, [], [cb], [], vulkan_types.VkFence { raw: 0 }),
+            vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT,
+        )
+        assert_err_code(
+            try vk_command_buffer_submit_info(mut state, dev, cb),
+            vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT,
+        )
+
+        // Direct `vk_command_buffer_submit_info` cannot be handed out twice without reset.
+        vk_begin_command_buffer(mut state, dev, cb_direct, CommandBufferBeginInfo {})?
+        vk_end_command_buffer(mut state, dev, cb_direct)?
+        let scb = vk_command_buffer_submit_info(mut state, dev, cb_direct)?
+        let _ = scb
+        assert_err_code(
+            try vk_command_buffer_submit_info(mut state, dev, cb_direct),
+            vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT,
+        )
+        assert_err_code(
+            try vk_queue_submit_command_buffers(mut state, mut dev, queue, [], [cb_direct], [], vulkan_types.VkFence { raw: 0 }),
+            vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT,
+        )
+
+        // Resetting and re-recording allocates a fresh MTL4CommandBuffer and allows resubmission.
+        vk_reset_command_buffer(mut state, dev, cb, 0)?
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        vk_end_command_buffer(mut state, dev, cb)?
+        submit_and_wait(mut state, mut dev, queue, cb)?
+    }
+}

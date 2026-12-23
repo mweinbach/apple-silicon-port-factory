@@ -267,6 +267,13 @@ pub struct CommandBufferObj {
     pub encoded: Option<EncodedCommandBuffer>
     pub pending_queue: Option<vulkan_types.VkQueue>
     pub pending_seq: u64
+    /// True once the current `encoded` `MTL4CommandBuffer` has been committed (or
+    /// handed out via `vk_command_buffer_submit_info`). Apple Metal 4 command
+    /// buffers are strictly single-commit; reset or re-begin before re-submitting.
+    pub committed: bool = false
+    /// True when `committed` was set by `vk_command_buffer_submit_info` prior to
+    /// calling `vk_command_buffer_mark_pending`.
+    pub submit_info_issued: bool = false
     // Recording-time state-machine validation fields.
     pub in_render_pass: bool
     pub is_dynamic_rendering: bool
@@ -292,6 +299,8 @@ priv fn release_command_buffer_obj(
 priv fn clear_cb_recording_fields(mut cb: CommandBufferObj) {
     cb.commands = []
     cb.begin_flags = 0
+    cb.committed = false
+    cb.submit_info_issued = false
     cb.in_render_pass = false
     cb.is_dynamic_rendering = false
     cb.active_rp = vulkan_types.VkRenderPass { raw: 0 }
@@ -475,6 +484,8 @@ pub fn vk_allocate_command_buffers(
             encoded: .None
             pending_queue: .None
             pending_seq: 0
+            committed: false
+            submit_info_issued: false
             in_render_pass: false
             is_dynamic_rendering: false
             active_rp: vulkan_types.VkRenderPass { raw: 0 }
@@ -584,11 +595,16 @@ pub fn vk_begin_command_buffer(
     info: CommandBufferBeginInfo,
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
     ensure_state_device(state, dev)?
-    let allowed = vulkan_types.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    let known = vulkan_types.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
         | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT
         | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
-    if (info.flags & (std.u32.MAX ^ allowed)) != 0 {
+    if (info.flags & (std.u32.MAX ^ known)) != 0 {
         fail .InvalidArgument
+    }
+    if (info.flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0 {
+        // Apple Metal 4 `MTL4CommandBuffer` is strictly single-commit and cannot
+        // be submitted concurrently across queues or batches.
+        fail vulkan_resources.err_feature_not_present()
     }
     let pool_h = {
         let obj = state.command_buffers.get_checked_view(cb.raw)?
@@ -618,23 +634,19 @@ pub fn vk_begin_command_buffer(
     }
 }
 
-/// Build a `vulkan_resources.SubmitCommandBuffer` referencing `cb`'s finished
-/// `MTL4CommandBuffer` and all retained handles (for callers calling
-/// `vulkan_resources.vk_queue_submit` directly).
-pub fn vk_command_buffer_submit_info(
+priv fn build_cb_submit_info(
     mut state: VulkanPipelineState,
     dev: vulkan_resources.VulkanDevice,
-    cb: vulkan_types.VkCommandBuffer,
+    cb_raw: u64,
 ) -> vulkan_resources.SubmitCommandBuffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
-    ensure_state_device(state, dev)?
-    let st = refresh_cb_state(mut state, dev, cb.raw)?
-    let obj = state.command_buffers.get_checked_view(cb.raw)?
-    if st == .Pending {
-        if (obj.begin_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0 {
-            fail .InvalidArgument
-        }
-    } else if st != .Executable {
+    let st = refresh_cb_state(mut state, dev, cb_raw)?
+    let obj = state.command_buffers.get_checked_view(cb_raw)?
+    if st != .Executable {
         fail .InvalidArgument
+    }
+    if obj.committed {
+        // Single-commit `MTL4CommandBuffer` cannot be re-submitted without reset/re-record.
+        fail vulkan_resources.err_feature_not_present()
     }
     let .Some(enc) = obj.encoded else {
         fail .InvalidArgument
@@ -653,6 +665,26 @@ pub fn vk_command_buffer_submit_info(
     }
 }
 
+/// Build a `vulkan_resources.SubmitCommandBuffer` referencing `cb`'s finished
+/// `MTL4CommandBuffer` and all retained handles (for callers calling
+/// `vulkan_resources.vk_queue_submit` directly).
+///
+/// Marks `cb` committed to enforce Metal 4's single-commit discipline; callers
+/// must reset and re-record `cb` before obtaining another submission handle.
+pub fn vk_command_buffer_submit_info(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+) -> vulkan_resources.SubmitCommandBuffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    let info = build_cb_submit_info(mut state, dev, cb.raw)?
+    let _ = state.command_buffers.with_mut(cb.raw) { mut obj =>
+        obj.committed = true
+        obj.submit_info_issued = true
+    }
+    info
+}
+
 /// Mark an executable command buffer as `.Pending` until `queue`'s timeline reaches `seq`.
 pub fn vk_command_buffer_mark_pending(
     mut state: VulkanPipelineState,
@@ -664,10 +696,12 @@ pub fn vk_command_buffer_mark_pending(
     ensure_state_device(state, dev)?
     let _ = dev.queues.validate(queue.raw)?
     let ok = state.command_buffers.with_mut(cb.raw) { mut obj =>
-        if obj.state != .Executable && obj.state != .Pending {
+        if obj.state != .Executable || (obj.committed && !obj.submit_info_issued) {
             return false
         }
         obj.state = .Pending
+        obj.committed = true
+        obj.submit_info_issued = false
         obj.pending_queue = .Some(queue)
         if seq > obj.pending_seq {
             obj.pending_seq = seq
@@ -695,9 +729,16 @@ pub fn vk_queue_submit_command_buffers(
         let q = dev.queues.get_checked_view(queue.raw)?
         q.next_seq
     }
+    let seen_cbs: Set<u64> = Set.new()
     let scbs: Vec<vulkan_resources.SubmitCommandBuffer> = Vec.with_capacity(cbs.len())
     for i in 0u64..cbs.len() {
-        scbs.push(vk_command_buffer_submit_info(mut state, dev, cbs[i])?)
+        if cbs[i].raw == vulkan_types.VK_NULL_HANDLE {
+            fail .NullHandle
+        }
+        if !seen_cbs.insert(cbs[i].raw) {
+            fail .InvalidArgument
+        }
+        scbs.push(build_cb_submit_info(mut state, dev, cbs[i].raw)?)
     }
     let wv: Vec<vulkan_resources.SemaphoreWaitOp> = Vec.with_capacity(waits.len())
     for i in 0u64..waits.len() { wv.push(waits[i]) }
@@ -3438,6 +3479,8 @@ pub fn vk_end_command_buffer(
     let enc_slot: Option<EncodedCommandBuffer> = .Some(move encoded)
     let old_enc: Option<EncodedCommandBuffer> = state.command_buffers.with_mut(cb.raw) { mut obj =>
         obj.state = .Executable
+        obj.committed = false
+        obj.submit_info_issued = false
         let incoming = std.mem.replace(mut enc_slot, .None)
         std.mem.replace(mut obj.encoded, move incoming)
     } ?? .None

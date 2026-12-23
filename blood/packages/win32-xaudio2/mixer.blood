@@ -895,14 +895,25 @@ pub fn resample_linear(
     out_frames: u64,
 ) -> Vec<f32> {
     let ch = channels.to_u64()
-    let out: Vec<f32> = Vec.with_capacity(out_frames * ch)
-    if ch == 0u64 || src_frames == 0u32 || freq_ratio < XAUDIO2_RESAMPLER_MIN_FREQ_RATIO {
-        for _ in 0u64..(out_frames * ch) {
+    let .Ok(total_samples) = try std.u64.checked_mul(out_frames, ch) else {
+        return []
+    }
+    let silent = ch == 0u64 || src_frames == 0u32 || freq_ratio < XAUDIO2_RESAMPLER_MIN_FREQ_RATIO
+    let block_align: u32 = if silent {
+        0u32
+    } else {
+        let .Ok(ba) = try std.u32.checked_mul(channels, fmt.bytes_per_sample()) else {
+            return []
+        }
+        ba
+    }
+    let out: Vec<f32> = Vec.with_capacity(total_samples)
+    if silent {
+        for _ in 0u64..total_samples {
             out.push(0.0f32)
         }
         return out
     }
-    let block_align = channels * fmt.bytes_per_sample()
     let phase = if start_phase < 0.0 { 0.0 } else { start_phase }
     let max_idx = src_frames - 1u32
     for _ in 0u64..out_frames {

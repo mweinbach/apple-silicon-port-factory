@@ -265,6 +265,56 @@ test "directsound ring wrap lock play render volume and release" {
         assert ((guest_rd_u32(status_va) ?? 0) & DSBSTATUS_PLAYING) == 0
 
         let pp_dup = page + 580
+        // Verify u32 refcount increments saturate at u32.MAX without trapping.
+        if st.dsound.com_objects.get_cloned(ds_ptr) is .Some(dobj) {
+            if st.dsound.devices.remove(dobj.id) is .Some(d) {
+                let saved_ds_rc = d.refcount
+                d.refcount = std.u32.MAX
+                st.dsound.devices.insert(dobj.id, move d)
+                let _ = guest_wr_guid(page + 600, IID_IUNKNOWN)
+                assert ds_query_interface(mut st, ds_ptr, page + 600, page + 624) == DS_OK
+                if st.dsound.devices.remove(dobj.id) is .Some(d2) {
+                    assert d2.refcount == std.u32.MAX
+                    d2.refcount = saved_ds_rc
+                    st.dsound.devices.insert(dobj.id, move d2)
+                }
+            }
+        }
+        if st.dsound.com_objects.get_cloned(sec_ptr) is .Some(bobj) {
+            let rid_opt: Option<u64> = if st.dsound.buffers.remove(bobj.id) is .Some(b) {
+                let saved_b_rc = b.refcount
+                let rid = b.ring_id
+                b.refcount = std.u32.MAX
+                st.dsound.buffers.insert(bobj.id, move b)
+                let _ = guest_wr_guid(page + 600, IID_IUNKNOWN)
+                assert dsb_query_interface(mut st, sec_ptr, page + 600, page + 624) == DS_OK
+                if st.dsound.buffers.remove(bobj.id) is .Some(b2) {
+                    assert b2.refcount == std.u32.MAX
+                    b2.refcount = saved_b_rc
+                    st.dsound.buffers.insert(bobj.id, move b2)
+                }
+                .Some(rid)
+            } else {
+                .None
+            }
+            if rid_opt is .Some(rid) {
+                if st.dsound.rings.remove(rid) is .Some(r) {
+                    st.dsound.rings.insert(rid, DsRing {
+                        va: r.va, mapped_len: r.mapped_len, byte_len: r.byte_len, refcount: std.u32.MAX
+                    })
+                    assert ds_duplicate_sound_buffer(mut st, ds_ptr, sec_ptr, pp_dup) == DS_OK
+                    let dup_sat = guest_rd_u64(pp_dup) ?? 0
+                    assert dup_sat != 0
+                    if st.dsound.rings.remove(rid) is .Some(r2) {
+                        assert r2.refcount == std.u32.MAX
+                        st.dsound.rings.insert(rid, DsRing {
+                            va: r2.va, mapped_len: r2.mapped_len, byte_len: r2.byte_len, refcount: 2
+                        })
+                    }
+                    assert dsb_release(mut st, dup_sat) == 0
+                }
+            }
+        }
         assert ds_duplicate_sound_buffer(mut st, ds_ptr, sec_ptr, pp_dup) == DS_OK
         let dup_ptr = guest_rd_u64(pp_dup) ?? 0
         assert dsound_live_ring_count(st) == 1

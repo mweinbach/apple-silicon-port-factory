@@ -315,7 +315,9 @@ pub fn com_add_ref(
     }
     if state.mem_streams.contains(punk) {
         if state.mem_streams.remove(punk) is .Some(ms) {
-            ms.refcount = ms.refcount + 1u32
+            if ms.refcount < std.u32.MAX {
+                ms.refcount += 1u32
+            }
             let rc = ms.refcount
             state.mem_streams.insert(punk, move ms)
             return rc
@@ -639,6 +641,9 @@ pub fn sh_create_thread_with_handle(
 // `SHCreateMemStream` and `IStream_*` helpers
 // ---------------------------------------------------------------------------
 
+/// Defensive maximum byte length of an owned `SHCreateMemStream` buffer (64 MiB).
+priv const MAX_MEM_STREAM_BYTES: u64 = 64 * 1024 * 1024
+
 /// `SHCreateMemStream(const BYTE *pInit, UINT cbInit) -> IStream *`.
 pub fn sh_create_mem_stream(
     mut state: ShellMiscState,
@@ -647,7 +652,7 @@ pub fn sh_create_mem_stream(
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if state.destroyed { return 0 }
     let init_len = cb_init.to_u64()
-    if p_init_va != 0 && init_len > 0 && !checked_va_span(p_init_va, init_len) {
+    if p_init_va != 0 && init_len > 0 && (init_len > MAX_MEM_STREAM_BYTES || !checked_va_span(p_init_va, init_len)) {
         return 0
     }
     let .Some(vtbl_va) = ensure_mem_stream_vtbl(mut state) else { return 0 }
@@ -708,9 +713,18 @@ priv fn mem_stream_write_inner(
         return STG_E_INVALIDPOINTER
     }
     let .Some(ms) = state.mem_streams.remove(pstm) else { return E_INVALIDARG }
+    if want == 0 {
+        // Per Win32 `IStream::Write`, writing 0 bytes succeeds without extending the stream.
+        state.mem_streams.insert(pstm, move ms)
+        return S_OK
+    }
     let .Some(end_pos) = checked_add64(ms.pos, want) else {
         state.mem_streams.insert(pstm, move ms)
-        return E_OUTOFMEMORY
+        return STG_E_MEDIUMFULL
+    }
+    if end_pos > MAX_MEM_STREAM_BYTES {
+        state.mem_streams.insert(pstm, move ms)
+        return STG_E_MEDIUMFULL
     }
     if end_pos > ms.data.len() {
         let pad = end_pos - ms.data.len()
@@ -718,14 +732,12 @@ priv fn mem_stream_write_inner(
             ms.data.push(0u8)
         }
     }
-    if want > 0 {
-        let tmp = Vec.zeroed_u8(want)
-        port_guest_mem.GuestMemSys.read_into(pv_va, mut tmp.view_of_mut(), want)
-        for i in 0..want {
-            ms.data[ms.pos + i] = tmp[i]
-        }
-        ms.pos = end_pos
+    let tmp = Vec.zeroed_u8(want)
+    port_guest_mem.GuestMemSys.read_into(pv_va, mut tmp.view_of_mut(), want)
+    for i in 0..want {
+        ms.data[ms.pos + i] = tmp[i]
     }
+    ms.pos = end_pos
     state.mem_streams.insert(pstm, move ms)
     if pcb_written_va != 0 {
         let _ = guest_write_u32(pcb_written_va, low_u32(want))
@@ -937,6 +949,10 @@ priv fn dispatch_owned_com_method(
                 return .Some(i32_to_rax(E_INVALIDARG))
             }
             let target = a.rdx
+            if target > MAX_MEM_STREAM_BYTES {
+                state.mem_streams.insert(this_ptr, move ms)
+                return .Some(i32_to_rax(STG_E_MEDIUMFULL))
+            }
             if target < ms.data.len() {
                 let drop_n = ms.data.len() - target
                 for _ in 0..drop_n {

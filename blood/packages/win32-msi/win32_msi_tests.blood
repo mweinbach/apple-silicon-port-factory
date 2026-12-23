@@ -399,6 +399,16 @@ test "end-to-end MSI open, SQL view, two-call strings, binary stream, summary in
             put_w(p_path, "C:\\..\\etc\\passwd")
             assert msi_open_database_w(mut state, p_path, MSIDBOPEN_READONLY, p_hdb) == ERROR_BAD_PATHNAME
 
+            // Symlink inside VFS is refused by `read_regular_bounded_nofollow`.
+            if (try state.vfs.resolve_case_insensitive(win_file)) is .Ok(real_host) {
+                if (try state.vfs.resolve("C:\\pkg\\link.msi")) is .Ok(link_host) {
+                    if (try std.sys.Fs.symlink(real_host, link_host)).is_ok() {
+                        put_w(p_path, "C:\\pkg\\link.msi")
+                        assert msi_open_database_w(mut state, p_path, MSIDBOPEN_READONLY, p_hdb) == ERROR_OPEN_FAILED
+                    }
+                }
+            }
+
             // Open valid MSI via case-insensitive VFS path.
             put_w(p_path, win_file)
             assert msi_open_database_w(mut state, p_path, MSIDBOPEN_READONLY, p_hdb) == ERROR_SUCCESS

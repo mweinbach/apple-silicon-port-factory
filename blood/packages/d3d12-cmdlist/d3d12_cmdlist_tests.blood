@@ -1451,3 +1451,119 @@ fragment float4 ps_red() { return float4(1.0, 0.0, 0.0, 1.0); }
         assert (try rt.execute_command_lists(mut dev, q, [cmd])) is .Err(.DeviceRemoved { .. })
     }
 }
+
+test "cross-device checks reject second D3d12Device on queue sync and all 8 recording ops" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev1 = try { d3d12_resources.D3d12Device.open()? } catch { e => fail CmdError.from_resource(e) }
+        let dev2 = try { d3d12_resources.D3d12Device.open()? } catch { e => fail CmdError.from_resource(e) }
+        let rt = CmdRuntime.new()
+        defer {
+            rt.destroy()
+            dev2.destroy()
+            dev1.destroy()
+        }
+
+        let q = rt.create_command_queue(dev1, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "d3d12-xdev-q")?
+        let a = rt.create_command_allocator(dev1, .Direct)?
+        let c = rt.create_command_list(dev1, .Direct, a, .None)?
+        let f2 = try { dev2.create_fence(0u64, 0u32)? } catch { e => fail CmdError.from_resource(e) }
+        let (b2_a, _) = make_default_buf(mut dev2, 64u64, 0u32, d3d12_resources.STATE_COMMON, "d3d12-xdev-ba")?
+        let (b2_b, _) = make_default_buf(mut dev2, 64u64, 0u32, d3d12_resources.STATE_COMMON, "d3d12-xdev-bb")?
+        let rtv_h2 = try {
+            dev2.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV
+                num_descriptors: 1u32
+            }, "d3d12-xdev-rtv")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let rtv_c2 = try { dev2.get_desc_heap(rtv_h2)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        let dsv_h2 = try {
+            dev2.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_DSV
+                num_descriptors: 1u32
+            }, "d3d12-xdev-dsv")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let dsv_c2 = try { dev2.get_desc_heap(dsv_h2)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+
+        assert (try rt.queue_signal(dev2, q, f2, 1u64)) is .Err(.InvalidArg { .. })
+        assert (try rt.queue_wait(dev2, q, f2, 1u64)) is .Err(.InvalidArg { .. })
+
+        assert (try rt.set_descriptor_heaps(dev2, c, [])) is .Err(.InvalidArg { .. })
+        let _ = try rt.close_command_list(dev1, c)
+
+        rt.reset_command_list(dev1, c, a, .None)?
+        assert (try rt.om_set_render_targets(dev2, c, [], .None)) is .Err(.InvalidArg { .. })
+        let _ = try rt.close_command_list(dev1, c)
+
+        rt.reset_command_list(dev1, c, a, .None)?
+        assert (try rt.resource_barrier(mut dev2, c, [])) is .Err(.InvalidArg { .. })
+        let _ = try rt.close_command_list(dev1, c)
+
+        rt.reset_command_list(dev1, c, a, .None)?
+        assert (try rt.clear_render_target_view(dev2, c, rtv_c2, [0.0f32; 4], [])) is .Err(.InvalidArg { .. })
+        let _ = try rt.close_command_list(dev1, c)
+
+        rt.reset_command_list(dev1, c, a, .None)?
+        assert (try rt.clear_depth_stencil_view(dev2, c, dsv_c2, CLEAR_FLAG_DEPTH, 1.0f32, 0u8, [])) is .Err(.InvalidArg { .. })
+        let _ = try rt.close_command_list(dev1, c)
+
+        rt.reset_command_list(dev1, c, a, .None)?
+        assert (try rt.copy_resource(dev2, c, b2_a, b2_b)) is .Err(.InvalidArg { .. })
+        let _ = try rt.close_command_list(dev1, c)
+
+        rt.reset_command_list(dev1, c, a, .None)?
+        assert (try rt.copy_buffer_region(dev2, c, b2_a, 0u64, b2_b, 0u64, 16u64)) is .Err(.InvalidArg { .. })
+        let _ = try rt.close_command_list(dev1, c)
+
+        rt.reset_command_list(dev1, c, a, .None)?
+        assert (try rt.copy_texture_region(
+            dev2, c,
+            TextureCopyLocation.subresource(b2_a, 0u32), 0u32, 0u32, 0u32,
+            TextureCopyLocation.subresource(b2_b, 0u32), .None,
+        )) is .Err(.InvalidArg { .. })
+        let _ = try rt.close_command_list(dev1, c)
+    }
+}
+
+test "destroy_command_queue pins inflight queue on external wait timeout until signaled" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "d3d12-pin-q")?
+        let a = rt.create_command_allocator(dev, .Direct)?
+        let c = rt.create_command_list(dev, .Direct, a, .None)?
+        rt.close_command_list(dev, c)?
+
+        let gate = try { dev.create_fence(0u64, 0u32)? } catch { e => fail CmdError.from_resource(e) }
+        let done = try { dev.create_fence(0u64, 0u32)? } catch { e => fail CmdError.from_resource(e) }
+        rt.queue_wait(dev, q, gate, 1u64)?
+        rt.execute_command_lists(mut dev, q, [c])?
+        rt.queue_signal(dev, q, done, 1u64)?
+
+        // Destroy with a short timeout while `gate` is unsignaled -> queue stays pinned, not freed.
+        rt.destroy_command_queue_with_timeout(q, 20u64)?
+        assert (try rt.queue_info(q)) is .Err(.StaleHandle { .. })
+        assert rt.pinned_queues.len() == 1u64
+        assert rt.stats().queues == 0u64
+        assert rt.stats().in_flight_submissions == 1u64
+        assert (try rt.reset_command_allocator(dev, a)) is .Err(.InvalidCall { .. })
+
+        // Signal `gate` -> GPU completes -> `reap_completed` releases the pinned queue cleanly.
+        try { dev.fence_signal_cpu(gate, 1u64)? } catch { e => fail CmdError.from_resource(e) }
+        let ws = try { dev.fence_wait_ms(done, 1u64, 10_000u64)? } catch { e => fail CmdError.from_resource(e) }
+        assert ws == .Signaled
+        let reaped = rt.reap_completed()
+        assert reaped >= 1u64
+        assert rt.pinned_queues.len() == 0u64
+        assert rt.stats().in_flight_submissions == 0u64
+        rt.reset_command_allocator(dev, a)?
+    }
+}

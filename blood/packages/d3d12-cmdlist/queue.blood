@@ -94,14 +94,24 @@ fn release_submission_handles(
     }
 }
 
-fn drain_and_wait_queue_for_destroy(q: CommandQueue) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    if q.in_flight.is_empty() { return }
+fn drain_queue_for_destroy_with_timeout(
+    q: CommandQueue,
+    external_timeout_ms: u64,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if q.in_flight.is_empty() { return true }
     let target = q.next_ticket
     let hw = q.progress_ev.ev.signaled_value()
     let _ = q.progress_ev.record_observed(hw)
-    if hw >= target { return }
-    let timeout = if q.saw_external_wait { DESTROY_EXTERNAL_WAIT_TIMEOUT_MS } else { WAIT_INFINITE_MS }
+    if hw >= target { return true }
+    let timeout = if q.saw_external_wait { external_timeout_ms } else { WAIT_INFINITE_MS }
     let _ = q.progress_ev.wait_cpu(target, timeout)
+    let after = q.progress_ev.ev.signaled_value()
+    let _ = q.progress_ev.record_observed(after)
+    after >= target
+}
+
+fn drain_and_wait_queue_for_destroy(q: CommandQueue) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    drain_queue_for_destroy_with_timeout(q, DESTROY_EXTERNAL_WAIT_TIMEOUT_MS)
 }
 
 fn release_queue_metal_handles(
@@ -235,8 +245,41 @@ priv fn CmdRuntime.reap_queue_index(
     reaped
 }
 
-/// Reclaim completed submissions across all live queues, returning the number
-/// of submissions reaped.
+fn CmdRuntime.reap_pinned_queues(
+    mut rt: CmdRuntime,
+    decrement_allocs: bool,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if rt.pinned_queues.is_empty() { return 0u64 }
+    let empty_qs: Vec<CommandQueue> = []
+    let pending = std.mem.replace(mut rt.pinned_queues, move empty_qs)
+    let keep: Vec<CommandQueue> = []
+    let done: Vec<CommandQueue> = []
+    while (try pending.pop()) is .Ok(q) {
+        let hw = q.progress_ev.ev.signaled_value()
+        let _ = q.progress_ev.record_observed(hw)
+        if hw >= q.next_ticket {
+            done.push(move q)
+        } else {
+            keep.push(move q)
+        }
+    }
+    rt.pinned_queues = keep
+    let scratch_set = rt.scratch_residency
+    let reaped: u64 = 0u64
+    while (try done.pop()) is .Ok(q) {
+        let empty_subs: Vec<InFlightSubmission> = []
+        let subs = std.mem.replace(mut q.in_flight, move empty_subs)
+        release_queue_metal_handles(q, scratch_set)
+        while (try subs.pop()) is .Ok(s) {
+            reaped += 1u64
+            release_submission_handles(mut rt, s, decrement_allocs)
+        }
+    }
+    reaped
+}
+
+/// Reclaim completed submissions across all live (and previously timed-out
+/// pinned) queues, returning the number of submissions reaped.
 pub fn CmdRuntime.reap_completed(
     mut rt: CmdRuntime,
 ) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
@@ -246,6 +289,7 @@ pub fn CmdRuntime.reap_completed(
     for i in 0u64..n {
         total += rt.reap_queue_index(i)
     }
+    total += rt.reap_pinned_queues(true)
     total
 }
 
@@ -475,10 +519,9 @@ pub fn CmdRuntime.queue_signal(
     fence_id: d3d12_resources.FenceId,
     value: u64,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    rt.require_alive()?
+    rt.check_device(dev)?
     let q_mtl = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?.mtl
     try {
-        let _ = dev.mtl_device()?
         dev.get_fence(fence_id)?.signal_gpu(q_mtl, value)?
     } catch {
         e => fail CmdError.from_resource(e)
@@ -493,12 +536,11 @@ pub fn CmdRuntime.queue_wait(
     fence_id: d3d12_resources.FenceId,
     value: u64,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    rt.require_alive()?
+    rt.check_device(dev)?
     let .Some(q) = rt.queues.take(queue_id.index(), queue_id.generation()) else {
         fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
     }
     let res = try {
-        let _ = dev.mtl_device()?
         dev.get_fence(fence_id)?.wait_gpu(q.mtl, value)?
     }
     if res.is_ok() {
@@ -541,18 +583,25 @@ pub fn CmdRuntime.queue_wait_idle(
     let _ = rt.queue_wait_idle_ms(dev, queue_id, WAIT_INFINITE_MS)?
 }
 
-/// Drain and destroy `QueueId`, releasing its `SharedEvent`, residency
-/// attachments, and `MTL4CommandQueue`.
-pub fn CmdRuntime.destroy_command_queue(
+fn CmdRuntime.destroy_command_queue_with_timeout(
     mut rt: CmdRuntime,
     queue_id: QueueId,
+    external_timeout_ms: u64,
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
     rt.require_alive()?
     let _ = rt.reap_queue_index(queue_id.index().to_u64())
     let .Some(q) = rt.queues.remove(queue_id.index(), queue_id.generation()) else {
         fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
     }
-    drain_and_wait_queue_for_destroy(q)
+    if !drain_queue_for_destroy_with_timeout(q, external_timeout_ms) {
+        // GPU work blocked on an unsatisfied external wait may still be pending:
+        // pin `q` (keeping `inflight_atomic`, `progress_ev`, `mtl`, residency
+        // attachment, retained submissions, and allocator `in_flight_count` live)
+        // instead of freeing while in flight. `reap_completed` reclaims it if
+        // the fence is later signaled; `CmdRuntime.destroy` leaks it safely.
+        rt.pinned_queues.push(move q)
+        return
+    }
     let empty_subs: Vec<InFlightSubmission> = []
     let subs = std.mem.replace(mut q.in_flight, move empty_subs)
     let scratch_set = rt.scratch_residency
@@ -560,6 +609,17 @@ pub fn CmdRuntime.destroy_command_queue(
     while (try subs.pop()) is .Ok(s) {
         release_submission_handles(mut rt, s, true)
     }
+}
+
+/// Drain and destroy `QueueId`, releasing its `SharedEvent`, residency
+/// attachments, and `MTL4CommandQueue`. If an unsatisfied external `queue_wait`
+/// times out, the queue and its retained submissions stay pinned in flight
+/// rather than being freed while GPU work may still reference them.
+pub fn CmdRuntime.destroy_command_queue(
+    mut rt: CmdRuntime,
+    queue_id: QueueId,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    rt.destroy_command_queue_with_timeout(queue_id, DESTROY_EXTERNAL_WAIT_TIMEOUT_MS)?
 }
 
 /// Inspect a live `CommandQueue`.

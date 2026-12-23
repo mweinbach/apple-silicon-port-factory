@@ -129,21 +129,16 @@ priv fn read_vfs_file_bytes(
     } catch {
         e => return .Err(if map_vfs_err_open(e) == ERROR_BAD_PATHNAME { bad_path_code } else { missing_code })
     }
-    let st = try {
-        std.sys.Fs.stat(host_path)?
-    } catch {
-        _ => return .Err(missing_code)
-    }
-    if st.kind != .File {
-        return .Err(missing_code)
-    }
-    if st.len > MAX_MSI_FILE_BYTES {
-        return .Err(too_large_code)
-    }
-    let bytes = try {
-        std.sys.Fs.read(host_path)?
-    } catch {
-        _ => return .Err(missing_code)
+    let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_MSI_FILE_BYTES)) {
+        .Ok(b) => std.bytes.Bytes.into_vec(move b)
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .Invalid {
+                if (try std.sys.Fs.lstat(host_path)) is .Ok(st) && st.kind == .File && st.len > MAX_MSI_FILE_BYTES {
+                    return .Err(too_large_code)
+                }
+            }
+            return .Err(missing_code)
+        }
     }
     .Ok(move bytes)
 }

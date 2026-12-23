@@ -596,13 +596,17 @@ pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllReg
         if off >= pe_bytes.len() {
             continue
         }
-        let end = std.num.min(off + len, pe_bytes.len())
+        let end = std.num.min(std.u64.saturating_add(off, len), pe_bytes.len())
         let pos = off
-        let base_rip = pe.headers.image_base + sec.rva.to_u64()
+        let .Ok(base_rip) = try std.u64.checked_add(pe.headers.image_base, sec.rva.to_u64()) else {
+            continue
+        }
         while pos < end {
             let chunk_end = std.num.min(pos + 15u64, end)
             let slice = pe_bytes[pos..chunk_end]
-            let rip = base_rip + (pos - off)
+            let .Ok(rip) = try std.u64.checked_add(base_rip, pos - off) else {
+                break
+            }
             match (try x86_decode_mini.decode(slice, rip)) {
                 .Ok(insn) => {
                     decoded_insns += 1u64

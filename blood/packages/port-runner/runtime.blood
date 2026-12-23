@@ -8,15 +8,18 @@ namespace port_runner
 //   [0x000..0x160): `port_signals.GuardTrap` (352 bytes)
 //   [0x180..0x1C0): `x86_exec.CallCtx` (64 bytes)
 //   [0x200..0x590): `x86_cpu.Cpu` (912 bytes)
-//   [0x600..0x660): `BurstPacket` (96 bytes)
+//   [0x600..0x6B0): `BurstPacket` (176 bytes; burst mode 0 or setup-frame mode 1)
+//   [0x700..0xF00): outgoing Win64 stack args (`MAX_STACK_ARGS = 256` * 8 bytes)
 // ---------------------------------------------------------------------------
 
 priv const BP_OFF_TRAP: u64 = 0x000u64
 priv const BP_OFF_CALL_CTX: u64 = 0x180u64
 priv const BP_OFF_CPU: u64 = 0x200u64
 priv const BP_OFF_PKT: u64 = 0x600u64
+priv const BP_OFF_STACK_ARGS: u64 = 0x700u64
 priv const BP_MIN_BYTES: u64 = 0x1000u64
 priv const BP_PKT_TO_CPU_DELTA: u64 = BP_OFF_PKT - BP_OFF_CPU
+priv const BP_PKT_TO_ARGS_DELTA: u64 = BP_OFF_STACK_ARGS - BP_OFF_PKT
 
 priv const PKT_GS_BASE: u64 = 0x00u64
 priv const PKT_SENTINEL: u64 = 0x08u64
@@ -30,6 +33,24 @@ priv const PKT_OUT_A: u64 = 0x40u64
 priv const PKT_OUT_B: u64 = 0x48u64
 priv const PKT_OUT_C: u64 = 0x50u64
 priv const PKT_OUT_D: u64 = 0x58u64
+priv const PKT_MODE: u64 = 0x60u64
+priv const PKT_MODE_BURST: u64 = 0u64
+priv const PKT_MODE_SETUP_FRAME: u64 = 1u64
+
+priv const PKT_SETUP_ENTRY: u64 = 0x00u64
+priv const PKT_SETUP_SENTINEL: u64 = 0x08u64
+priv const PKT_SETUP_RCX: u64 = 0x10u64
+priv const PKT_SETUP_RDX: u64 = 0x18u64
+priv const PKT_SETUP_R8: u64 = 0x20u64
+priv const PKT_SETUP_R9: u64 = 0x28u64
+priv const PKT_SETUP_NSTACK: u64 = 0x40u64
+priv const PKT_SETUP_XMM_MASK: u64 = 0x48u64
+priv const PKT_SETUP_XMM: u64 = 0x68u64
+priv const SETUP_OK: u64 = 0u64
+priv const SETUP_ERR_FRAME: u64 = 1u64
+priv const WIN64_SHADOW_SPACE_BYTES: u64 = 32u64
+priv const CALLBACK_RSP_HEADROOM: u64 = 128u64
+priv const MAX_GUEST_DLL_BYTES: u64 = 256u64 * 1024u64 * 1024u64
 
 priv const STOP_STEP_LIMIT: u64 = 0u64
 priv const STOP_RETURNED: u64 = 1u64
@@ -172,9 +193,111 @@ priv fn write_burst_stop(
     port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_D, d)
 }
 
+/// Lock-free, zero-heap Win64 call-frame builder executed inside `with_fault_trap`
+/// so a guest `RSP` pointing at a `PROT_NONE` guard page or unmapped memory
+/// converts cleanly into `GuardOutcome.Faulted` instead of an untrapped host fault.
+priv fn runner_setup_frame_raw(pkt: u64, cpu_addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_addr) else {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    let entry_rip = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_ENTRY)
+    let sentinel = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_SENTINEL)
+    let rcx = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_RCX)
+    let rdx = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_RDX)
+    let r8 = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_R8)
+    let r9 = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_R9)
+    let n_stack = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_NSTACK)
+    let xmm_mask = (port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_SETUP_XMM_MASK) & 0x0Fu64).to_u8()
+    let xmm: [port_guest_mem.U128; 4] = [port_guest_mem.U128.zero(); 4]
+    for i in 0u64..4u64 {
+        let base = pkt + PKT_SETUP_XMM + i * 16u64
+        xmm[i] = port_guest_mem.U128 {
+            lo: port_guest_mem.GuestMemSys.rd_u64(base)
+            hi: port_guest_mem.GuestMemSys.rd_u64(base + 8u64)
+        }
+    }
+    if n_stack == 0u64 {
+        let ga = x86_exec.GuestArgs {
+            rcx
+            rdx
+            r8
+            r9
+            xmm
+            xmm_mask
+            stack_args: []
+        }
+        match (try x86_exec.setup_win64_frame(mut cpu, entry_rip, ga, sentinel)) {
+            .Ok(orig_rsp) => {
+                let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+                port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_A, orig_rsp)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_OK)
+            }
+            .Err(_) => {
+                port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+            }
+        }
+        return
+    }
+    if entry_rip == 0u64 || sentinel == 0u64 || n_stack > x86_exec.MAX_STACK_ARGS {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    let orig_rsp = cpu.gpr[x86_cpu.GPR_RSP]
+    let .Ok(extra) = try std.u64.checked_mul(n_stack, 8u64) else {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    let .Ok(frame_bytes) = try std.u64.checked_add(WIN64_SHADOW_SPACE_BYTES, extra) else {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    if orig_rsp < frame_bytes {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    let call_rsp = (orig_rsp - frame_bytes) & (std.u64.MAX ^ 15u64)
+    if call_rsp <= 8u64 {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        return
+    }
+    let entry_rsp = call_rsp - 8u64
+    // Mirror `x86_exec.setup_win64_frame` stack writes directly from the inline
+    // `BurstPage` argument buffer (avoiding heap allocation under `with_fault_trap`).
+    port_guest_mem.GuestMemSys.wr_u64(call_rsp + 0x00u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(call_rsp + 0x08u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(call_rsp + 0x10u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(call_rsp + 0x18u64, 0u64)
+    let args_base = pkt + BP_PKT_TO_ARGS_DELTA
+    for i in 0u64..n_stack {
+        let v = port_guest_mem.GuestMemSys.rd_u64(args_base + i * 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(call_rsp + WIN64_SHADOW_SPACE_BYTES + i * 8u64, v)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(entry_rsp, sentinel)
+    cpu.write_gpr(.RCX, rcx)
+    cpu.write_gpr(.RDX, rdx)
+    cpu.write_gpr(.R8, r8)
+    cpu.write_gpr(.R9, r9)
+    for x in 0u8..4u8 {
+        if (xmm_mask & (1u8 << x)) != 0u8 {
+            let v = xmm[x.to_u64()]
+            cpu.xmm_set(x, v.lo, v.hi)
+        }
+    }
+    cpu.write_gpr(.RSP, entry_rsp)
+    cpu.rip = entry_rip
+    let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_A, orig_rsp)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_OK)
+}
+
 @c_fn("aspf_runner_burst")
 priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
     let cpu_addr = pkt - BP_PKT_TO_CPU_DELTA
+    if port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_MODE) == PKT_MODE_SETUP_FRAME {
+        runner_setup_frame_raw(pkt, cpu_addr)
+        return
+    }
     let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_addr) else {
         write_burst_stop(pkt, STOP_MEM_FAULT, 0u64, 0u64, 0u64, 0u64, 0u64)
         return
@@ -267,7 +390,14 @@ priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
             .Ok(stop) => {
                 steps += 1u64
                 match stop {
-                    .Step => {}
+                    .Step => {
+                        // Flush committed architectural state and completed step count after
+                        // each instruction (lock-free, zero-heap) so a `siglongjmp` out of
+                        // `with_fault_trap` on a subsequent fetch/step preserves exact faulting
+                        // `cpu.rip`, pre-fault registers, and `steps_used`.
+                        let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+                        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_STEPS, steps)
+                    }
                     .Returned => {
                         out_tag = STOP_RETURNED
                         break
@@ -484,6 +614,12 @@ priv fn destroy_runner_state(
     }
 }
 
+/// Move a subsystem state out of its mutex slot so `dispatch_*_call` never holds
+/// a subsystem mutex across nested guest callbacks (preventing deadlock cycles).
+/// Same-subsystem re-entrancy (e.g. a callback invoked inside `qsort`,
+/// `SendMessageW`, `SubmitThreadpoolWork`, or `RtlRaiseException` calling back
+/// into the same busy subsystem outside the stateless `Ldr*`/`nt`-only fast
+/// paths) intentionally fails fast when `take_slot` returns `.None`.
 priv fn take_slot<T: std.Portable + std.Storable>(
     cell: view std.sync.Shared<std.sync.Mutex<Option<T>>>,
 ) -> Option<T> {
@@ -798,40 +934,114 @@ priv fn apply_longjmp(
 }
 
 // ---------------------------------------------------------------------------
-// Host file search helper for guest DLL loading
+// Bounded, VFS-contained host file search helpers for guest DLL loading
 // ---------------------------------------------------------------------------
 
-priv fn find_file_in_dir_ci(dir: str, basename: str) -> Option<str> needs { std.sys.Fs } {
-    let direct = std.path.join(dir, basename)
-    if std.sys.Fs.exists(direct) ?? false {
-        return .Some(direct)
-    }
-    let want = port_manifest.to_ascii_lower(basename)
-    let .Ok(entries) = try std.sys.Fs.list(dir) else { return .None }
-    for ent in entries {
-        if port_manifest.to_ascii_lower(ent.name) == want {
-            return .Some(std.path.join(dir, ent.name))
+priv fn str_contains_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
         }
     }
-    .None
+    false
+}
+
+priv fn is_safe_dll_basename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_path_sep_or_colon(p: str) -> bool {
+    for i in 0u64..p.len() {
+        let b = p.byte(i)
+        if b == '/' || b == '\\' || b == ':' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_trailing_posix_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    p[0u64..end].clone()
+}
+
+priv fn is_strictly_within_dir(canon_dir: str, canon_path: str) -> bool {
+    if canon_dir == "/" {
+        return canon_path.len() > 1u64 && canon_path.starts_with("/")
+    }
+    let dn = canon_dir.len()
+    canon_path.len() > dn && canon_path.starts_with(canon_dir) && canon_path.byte(dn) == '/'
+}
+
+priv fn read_regular_dll_bounded(host_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_GUEST_DLL_BYTES) else {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn read_bounded_dll_under_dir(
+    canon_dir: str,
+    candidate: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(resolved) = try std.sys.Fs.resolve(candidate) else { return .None }
+    let canon_cand = trim_trailing_posix_slashes(resolved)
+    if !is_strictly_within_dir(canon_dir, canon_cand) {
+        return .None
+    }
+    read_regular_dll_bounded(candidate)
 }
 
 priv fn read_guest_dll_bytes(
     search_dirs: [str],
     dll_name: str,
 ) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let base = path_basename(dll_name)
-    if base.is_empty() {
+    if str_contains_nul(dll_name) {
         return .None
     }
+    let base = path_basename(dll_name)
+    if !is_safe_dll_basename(base) {
+        return .None
+    }
+    let want = port_manifest.to_ascii_lower(base)
     for dir in search_dirs {
-        if find_file_in_dir_ci(dir, base) is .Some(found) {
-            if (try std.sys.Fs.read(found)) is .Ok(bytes) {
-                return .Some(move bytes)
+        let .Ok(raw_dir) = try std.sys.Fs.resolve(dir) else { continue }
+        let canon_dir = trim_trailing_posix_slashes(raw_dir)
+        if read_bounded_dll_under_dir(canon_dir, std.path.join(dir, base)) is .Some(bytes) {
+            return .Some(move bytes)
+        }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+        for ent in entries {
+            if is_safe_dll_basename(ent.name) && port_manifest.to_ascii_lower(ent.name) == want {
+                if read_bounded_dll_under_dir(canon_dir, std.path.join(dir, ent.name)) is .Some(bytes) {
+                    return .Some(move bytes)
+                }
             }
         }
     }
     .None
+}
+
+priv fn resolve_vfs_guest_path(
+    h: RunnerHandle,
+    guest_path: str,
+) -> Result<str, win32_rt_base.VfsError> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(h.nt) { mut slot =>
+        let .Some(nt) = slot else { return .Err(.Io) }
+        try nt.vfs.resolve_case_insensitive(guest_path)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1195,20 +1405,46 @@ priv layer RunnerLoaderHooks(
     defer close_runner_handle(move h)
 
     fn load_dll(search_path: Option<str>, _flags: u32, module_name: str) -> u64 fails { win32_ntdll.LoaderError } {
+        if str_contains_nul(module_name) {
+            fail .InvalidParameter
+        }
         let base_name = path_basename(module_name)
-        if base_name.is_empty() {
+        if !is_safe_dll_basename(base_name) {
             fail .InvalidParameter
         }
         let (win_dir, dirs, verbose) = std.sync.Shared.with_mutex(h.meta) { mut m =>
             (m.win_dir.clone(), m.search_dirs.clone(), m.verbose)
         }
+        // Resolve explicit guest paths and guest `search_path` entries strictly through
+        // `Vfs` — never pass raw guest strings directly to host `std.sys.Fs`.
+        let explicit_path = has_path_sep_or_colon(module_name)
+        let explicit_host: Option<str> = if explicit_path {
+            match resolve_vfs_guest_path(h, module_name) {
+                .Ok(hp) => .Some(hp.clone())
+                .Err(.EmptyPath) | .Err(.InvalidPath) => fail .InvalidParameter
+                .Err(e) => {
+                    log_verbose(verbose, "load_dll($module_name) rejected by VFS: $e")
+                    fail .DllNotFound
+                }
+            }
+        } else {
+            .None
+        }
         if search_path is .Some(sp) {
-            let trimmed = sp.trim()
-            if !trimmed.is_empty() {
-                dirs.push(trimmed)
+            let parts = sp.split(";")
+            for raw_part in parts {
+                let trimmed = raw_part.trim()
+                if trimmed.is_empty() || str_contains_nul(trimmed) {
+                    continue
+                }
+                if resolve_vfs_guest_path(h, trimmed) is .Ok(host_dir) {
+                    if !dirs.contains(host_dir) {
+                        dirs.push(host_dir.clone())
+                    }
+                }
             }
         }
-        // Check if already loaded.
+        // Check if already loaded (after validating any explicit guest path against VFS).
         let existing: Option<u64> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
             if slot is .Some(m) {
                 if m.find_module(base_name) is .Some(lm) {
@@ -1220,11 +1456,11 @@ priv layer RunnerLoaderHooks(
         if existing is .Some(b) {
             return b
         }
-        // Try reading guest DLL bytes from search dirs (or direct path).
-        let bytes_opt: Option<Vec<u8>> = if std.sys.Fs.exists(module_name) ?? false {
-            (try std.sys.Fs.read(module_name)).ok()
-        } else {
-            read_guest_dll_bytes(dirs.view_of(), base_name)
+        // Read guest DLL bytes with bounded `O_NOFOLLOW` I/O from the VFS-resolved path
+        // (for explicit paths) or from configured + VFS-resolved `search_dirs` (for bare names).
+        let bytes_opt: Option<Vec<u8>> = match explicit_host {
+            .Some(hp) => read_regular_dll_bounded(hp)
+            .None => read_guest_dll_bytes(dirs.view_of(), base_name)
         }
         let load_res: Result<(u64, u32, str, str, bool), str> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
             let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
@@ -1233,7 +1469,7 @@ priv layer RunnerLoaderHooks(
                     let win_full = join_win_dir_file(win_dir, base_name)
                     try {
                         let idx = m.load_dll(base_name, win_full, data.view_of()) { dep =>
-                            read_guest_dll_bytes(dirs.view_of(), dep)
+                            if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs.view_of(), dep) }
                         }?
                         let lm = m.modules()[idx]
                         .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
@@ -1275,11 +1511,28 @@ priv layer RunnerLoaderHooks(
         }
         sync_mapper_artifacts(h)
         if !info.4 {
-            // Run `DllMain(DLL_PROCESS_ATTACH)` for the newly loaded guest DLL.
-            let cb_rsp = std.sync.Shared.with_mutex(h.meta) { mut m => m.active_rsp }
+            // Run `DllMain(DLL_PROCESS_ATTACH)` for the newly loaded guest DLL after
+            // verifying recursion depth and live `active_rsp` against stack bounds.
+            let (depth, active_rsp, teb, stack_limit, stack_base) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+                (m.callback_depth, m.active_rsp, m.teb_va, m.stack_limit, m.stack_base)
+            }
+            if depth >= MAX_CALLBACK_DEPTH {
+                meta_set_pending_if_none(h, .Fault { exit_code: EXIT_FAULT, reason: "DllMain callback depth exceeded" })
+                fail .DllInitFailed
+            }
+            let .Some(cb_rsp) = callback_entry_rsp(active_rsp, stack_limit, stack_base) else {
+                meta_set_pending_if_none(h, .Fault { exit_code: EXIT_FAULT, reason: "DllMain RSP outside guest stack bounds" })
+                fail .DllInitFailed
+            }
+            std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth += 1u64 }
+            defer {
+                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                    if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+                }
+            }
             let cb_cpu = x86_cpu.Cpu.new()
             cb_cpu.write_gpr(.RSP, cb_rsp)
-            cb_cpu.jx.teb = std.sync.Shared.with_mutex(h.meta) { mut m => m.teb_va }
+            cb_cpu.jx.teb = teb
             if run_pending_init_entries(h, mut cb_cpu) is .Some(ps) {
                 meta_set_pending_if_none(h, ps)
                 fail .DllInitFailed
@@ -1378,6 +1631,57 @@ priv enum GuestCallResult {
     Stopped(PendingStop)
 }
 
+/// Validate that a Win64 call frame with `n_stack_args` outgoing stack arguments
+/// starting from `orig_rsp` neither underflows nor crosses the guest stack's
+/// `[stack_limit, stack_base]` guard/bounds (when configured).
+priv fn validate_win64_frame_bounds(
+    orig_rsp: u64,
+    n_stack_args: u64,
+    stack_limit: u64,
+    stack_base: u64,
+) -> Option<u64> {
+    if orig_rsp == 0u64 || n_stack_args > x86_exec.MAX_STACK_ARGS {
+        return .None
+    }
+    let .Ok(extra) = try std.u64.checked_mul(n_stack_args, 8u64) else { return .None }
+    let .Ok(frame_bytes) = try std.u64.checked_add(WIN64_SHADOW_SPACE_BYTES, extra) else { return .None }
+    if orig_rsp < frame_bytes {
+        return .None
+    }
+    let call_rsp = (orig_rsp - frame_bytes) & (std.u64.MAX ^ 15u64)
+    if call_rsp <= 8u64 {
+        return .None
+    }
+    let entry_rsp = call_rsp - 8u64
+    if stack_limit != 0u64 || stack_base != 0u64 {
+        if stack_base <= stack_limit || orig_rsp > stack_base || entry_rsp < stack_limit {
+            return .None
+        }
+    }
+    .Some(entry_rsp)
+}
+
+/// Compute a 16-byte-aligned nested callback base `RSP` leaving
+/// `CALLBACK_RSP_HEADROOM` bytes below `active_rsp`, requiring both `active_rsp`
+/// and a subsequent 0-stack-arg Win64 frame to stay within `[stack_limit, stack_base]`.
+priv fn callback_entry_rsp(
+    active_rsp: u64,
+    stack_limit: u64,
+    stack_base: u64,
+) -> Option<u64> {
+    if active_rsp <= CALLBACK_RSP_HEADROOM {
+        return .None
+    }
+    if (stack_limit != 0u64 || stack_base != 0u64) && active_rsp > stack_base {
+        return .None
+    }
+    let aligned = (active_rsp - CALLBACK_RSP_HEADROOM) & (std.u64.MAX ^ 15u64)
+    if validate_win64_frame_bounds(aligned, 0u64, stack_limit, stack_base).is_none() {
+        return .None
+    }
+    .Some(aligned)
+}
+
 priv fn invoke_guest_callback(
     h: RunnerHandle,
     fn_va: u64,
@@ -1389,13 +1693,13 @@ priv fn invoke_guest_callback(
     if fn_va == 0u64 {
         return .Err(1u64)
     }
-    let (depth, rsp, teb) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        (m.callback_depth, m.active_rsp, m.teb_va)
+    let (depth, rsp, teb, stack_limit, stack_base) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        (m.callback_depth, m.active_rsp, m.teb_va, m.stack_limit, m.stack_base)
     }
     if depth >= MAX_CALLBACK_DEPTH {
         return .Err(win32_abi_core.STATUS_STACK_OVERFLOW.cast_unsigned().to_u64())
     }
-    if rsp <= 128u64 {
+    let .Some(cb_rsp) = callback_entry_rsp(rsp, stack_limit, stack_base) else {
         return .Err(port_signals.EXCEPTION_STACK_OVERFLOW.to_u64())
     }
     std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth += 1u64 }
@@ -1405,8 +1709,7 @@ priv fn invoke_guest_callback(
         }
     }
     let cpu = x86_cpu.Cpu.new()
-    // Leave 128 bytes of headroom below the caller's live Win64 RSP.
-    cpu.write_gpr(.RSP, (rsp - 128u64) & (std.u64.MAX ^ 15u64))
+    cpu.write_gpr(.RSP, cb_rsp)
     cpu.jx.teb = teb
     let args = x86_exec.GuestArgs.regs(rcx, rdx, r8, r9)
     match run_guest_call(h, mut cpu, fn_va, args) {
@@ -2104,13 +2407,19 @@ priv fn run_guest_call(
     args: x86_exec.GuestArgs,
 ) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
     let sentinel = x86_exec.DEFAULT_RETURN_SENTINEL
-    let orig_rsp = match (try x86_exec.setup_win64_frame(mut cpu, entry_rip, args, sentinel)) {
-        .Ok(r) => r
-        .Err(e) => {
-            let msg = "failed to build Win64 frame: ${e.to_string()}"
-            emit_stderr_line("error: $msg")
-            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: msg })
-        }
+    if entry_rip == 0u64 {
+        emit_stderr_line("error: failed to build Win64 frame: null entry")
+        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "failed to build Win64 frame: null entry" })
+    }
+    let n_stack = args.stack_args.len()
+    let (stack_limit, stack_base) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        (m.stack_limit, m.stack_base)
+    }
+    if validate_win64_frame_bounds(cpu.gpr[x86_cpu.GPR_RSP], n_stack, stack_limit, stack_base).is_none() {
+        let rsp_hex = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RSP])
+        let msg = "failed to build Win64 frame: RSP $rsp_hex outside guest stack bounds"
+        emit_stderr_line("error: $msg")
+        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: msg })
     }
     let .Some(page) = acquire_burst_page(h) else {
         emit_stderr_line("error: failed to allocate fault-trap burst page")
@@ -2122,6 +2431,59 @@ priv fn run_guest_call(
     let ctx_addr = page.0 + BP_OFF_CALL_CTX
     let cpu_addr = page.0 + BP_OFF_CPU
     let pkt_addr = page.0 + BP_OFF_PKT
+    let args_addr = page.0 + BP_OFF_STACK_ARGS
+
+    // Execute Win64 call-frame writes inside `with_fault_trap` so a `PROT_NONE`
+    // or unmapped page at `RSP` (even inside `[stack_limit, stack_base]`) cannot
+    // cause an untrapped host fault.
+    let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_MODE, PKT_MODE_SETUP_FRAME)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_ENTRY, entry_rip)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_SENTINEL, sentinel)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_RCX, args.rcx)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_RDX, args.rdx)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_R8, args.r8)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_R9, args.r9)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_NSTACK, n_stack)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_XMM_MASK, args.xmm_mask.to_u64())
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OUT_TAG, SETUP_ERR_FRAME)
+    for i in 0u64..4u64 {
+        let base = pkt_addr + PKT_SETUP_XMM + i * 16u64
+        port_guest_mem.GuestMemSys.wr_u64(base, args.xmm[i].lo)
+        port_guest_mem.GuestMemSys.wr_u64(base + 8u64, args.xmm[i].hi)
+    }
+    for i in 0u64..n_stack {
+        port_guest_mem.GuestMemSys.wr_u64(args_addr + i * 8u64, args.stack_args[i])
+    }
+    match (try port_signals.with_fault_trap(
+        trap_addr,
+        port_signals.SIG_MASK_ALL,
+        RunnerSyms.burst(),
+        pkt_addr,
+    )) {
+        .Err(sig_err) => {
+            emit_stderr_line("error: fault trap failed during frame setup: $sig_err")
+            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "fault trap error" })
+        }
+        .Ok(.Faulted(fault)) => {
+            let rec = port_signals.fault_to_exception_record(fault, entry_rip)
+            let desc = port_signals.format_fault(fault)
+            let sym = symbolize_addr(h, entry_rip)
+            let code_hex = win32_abi_core.format_hex_u64(rec.code.to_u64())
+            emit_stderr_line("FAULT $code_hex guest_rip=$sym (Win64 frame setup) host=[$desc]")
+            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $code_hex at $sym" })
+        }
+        .Ok(.Ok(_)) => {}
+    }
+    if port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_TAG) != SETUP_OK {
+        let msg = "failed to build Win64 frame"
+        emit_stderr_line("error: $msg")
+        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: msg })
+    }
+    let orig_rsp = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_A)
+    if (try x86_exec.read_cpu_raw(cpu_addr)) is .Ok(updated) {
+        cpu = move updated
+    }
 
     let teb = if cpu.jx.teb != 0u64 {
         cpu.jx.teb
@@ -2165,6 +2527,7 @@ priv fn run_guest_call(
 
         let (hook_ptr, hook_len) = ensure_hook_buffer(h)
         let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_MODE, PKT_MODE_BURST)
         port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_GS_BASE, teb)
         port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SENTINEL, sentinel)
         port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_STEP_LIMIT, burst_cap)
@@ -2186,6 +2549,14 @@ priv fn run_guest_call(
                 return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "fault trap error" })
             }
             .Ok(.Faulted(fault)) => {
+                if (try x86_exec.read_cpu_raw(cpu_addr)) is .Ok(updated) {
+                    cpu = move updated
+                }
+                let ran_steps = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_STEPS)
+                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                    m.limits.record_steps(ran_steps)
+                    m.active_rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                }
                 let rec = port_signals.fault_to_exception_record(fault, cpu.rip)
                 let desc = port_signals.format_fault(fault)
                 let sym = symbolize_addr(h, cpu.rip)
@@ -2524,7 +2895,10 @@ pub fn run_config(
         }
     }
     defer { let _ = (try port_guest_mem.vm_free(stack_region, total_stack)).is_ok() }
-    let _ = (try port_guest_mem.vm_protect(stack_region, guard_bytes, port_guest_mem.PROT_NONE)).is_ok()
+    if (try port_guest_mem.vm_protect(stack_region, guard_bytes, port_guest_mem.PROT_NONE)) is .Err(e) {
+        emit_stderr_line("error: failed to protect guest stack guard page: $e")
+        return RunOutput.with_code(EXIT_ERROR, "stack guard error")
+    }
     let stack_limit = stack_region + guard_bytes
     let stack_base = (stack_limit + stack_bytes) & (std.u64.MAX ^ 15u64)
 

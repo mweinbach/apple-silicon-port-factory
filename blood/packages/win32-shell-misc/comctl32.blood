@@ -32,6 +32,8 @@ pub const DPA_ERR: i32 = -1
 pub const DA_LAST: i32 = 0x7FFF_FFFF
 /// Default growth increment for `DPA_Create` when `cpGrow <= 0`.
 priv const DPA_DEFAULT_GROW: i32 = 8
+/// Upper cap on `DPA_Create` initial backing allocation (`4096 * 8 = 32 KiB`).
+priv const MAX_DPA_INITIAL_CAP: i32 = 4_096
 
 /// `InitCommonControls()` — legacy no-op ensuring common controls are registered.
 pub fn init_common_controls() {}
@@ -397,7 +399,13 @@ pub fn dpa_create(
         set_last_error(ERROR_INVALID_HANDLE)
         return 0
     }
-    let grow = if cp_grow <= 0 { DPA_DEFAULT_GROW } else { cp_grow }
+    let grow = if cp_grow <= 0 {
+        DPA_DEFAULT_GROW
+    } else if cp_grow > MAX_DPA_INITIAL_CAP {
+        MAX_DPA_INITIAL_CAP
+    } else {
+        cp_grow
+    }
     let data = DpaData { items: Vec.with_capacity(grow.cast_unsigned().to_u64()), grow }
     let raw = match (try state.dpas.insert(.Other, move data)) {
         .Ok(h) => h
