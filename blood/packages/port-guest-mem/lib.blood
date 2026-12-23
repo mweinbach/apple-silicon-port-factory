@@ -343,6 +343,12 @@ pub shareable extern service GuestMemSys {
     fn sig_restore_async(sig: i32) = "aspf_sig_restore_async"
     fn sig_probe_fixup(ss_regs: std.ffi.MutPtr<u64>) -> i32 = "aspf_sig_probe_fixup"
     fn sig_raise(sig: i32) -> i32 = "aspf_sig_raise"
+
+    // 8. Static AOT descriptor registry
+    fn static_aot_count() -> u32 = "aspf_static_aot_count"
+    fn static_aot_get(idx: u32) -> u64 = "aspf_static_aot_get"
+    fn static_aot_dlopen(@ptr path: [u8], path_len: u64) -> i32 = "aspf_static_aot_dlopen"
+    fn static_aot_exe_path(@ptr mut out_buf: [u8], cap: u64) -> u64 = "aspf_static_aot_exe_path"
 }
 
 /// Indirect raw function-pointer calls.
@@ -1074,4 +1080,49 @@ pub fn sig_probe_fixup(ss_regs: std.ffi.MutPtr<u64>) -> bool needs { GuestMemSys
 
 pub fn sig_raise(sig: i32) needs { GuestMemSys } fails { MemError } {
     check_rc(GuestMemSys.sig_raise(sig))?
+}
+
+// ---------------------------------------------------------------------------
+// 8. Static AOT descriptor registry
+// ---------------------------------------------------------------------------
+
+/// Return the number of `StaticAotModuleDesc` pointers registered by
+/// statically linked or `dlopen`-loaded AOT `__mod_init_func` constructors.
+pub fn static_aot_count() -> u32 needs { GuestMemSys } {
+    GuestMemSys.static_aot_count()
+}
+
+/// Return the raw host address of the `idx`-th registered `StaticAotModuleDesc`,
+/// or `0` if `idx` is out of bounds.
+pub fn static_aot_get(idx: u32) -> u64 needs { GuestMemSys } {
+    GuestMemSys.static_aot_get(idx)
+}
+
+/// Load a signed macOS static-AOT dynamic library (`libaot_*.dylib`) with
+/// `RTLD_NOW | RTLD_LOCAL` so its `__mod_init_func` registers its descriptor.
+/// Returns `true` on success, `false` on failure or invalid/NUL path.
+pub fn static_aot_dlopen(path: str) -> bool needs { GuestMemSys } {
+    if path.is_empty() || path.len() >= 4096u64 {
+        return false
+    }
+    let bytes: [u8] = path
+    GuestMemSys.static_aot_dlopen(bytes, bytes.len()) != 0
+}
+
+/// Return the OS-reported path of the currently executing binary
+/// (`_NSGetExecutablePath` on Apple platforms, `/proc/self/exe` on Linux).
+pub fn current_exe_path() -> Option<str> needs { GuestMemSys } {
+    let buf: Vec<u8> = Vec.with_capacity(4096u64)
+    for _ in 0u64..4096u64 {
+        buf.push(0u8)
+    }
+    let n = GuestMemSys.static_aot_exe_path(mut buf, 4096u64)
+    if n == 0u64 || n >= 4096u64 {
+        return .None
+    }
+    buf.truncate(n)
+    match (try std.text.from_utf8(buf)) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
 }

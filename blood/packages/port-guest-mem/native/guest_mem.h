@@ -265,6 +265,15 @@ void    aspf_sig_restore_async(int32_t sig); // async-signal-safe restore for un
 int32_t aspf_sig_probe_fixup(uint64_t *ss_regs); // async-signal-safe: returns 1 if pc was in probe range
 int32_t aspf_sig_raise(int32_t sig);
 
+// ---------------------------------------------------------------------------
+// 8. Static AOT module descriptor registry (populated by __mod_init_func).
+// ---------------------------------------------------------------------------
+void     port_static_aot_register_desc(const void *desc);
+uint32_t aspf_static_aot_count(void);
+uint64_t aspf_static_aot_get(uint32_t idx);
+int32_t  aspf_static_aot_dlopen(const uint8_t *path, uint64_t path_len);
+uint64_t aspf_static_aot_exe_path(uint8_t *out_buf, uint64_t cap);
+
 #ifdef __cplusplus
 }
 #endif

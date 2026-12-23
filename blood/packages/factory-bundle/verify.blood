@@ -567,6 +567,8 @@ pub fn verify_bundle_with_options(
 
     // 4. Optional Frameworks/* ARM64 Mach-O loading + dylib hygiene check.
     let fw_errors: Vec<str> = []
+    let fw_static_aot_ids: Vec<str> = []
+    let fw_static_aot_errors: Vec<str> = []
     if factory_doctor.lstat_kind(frameworks_dir) is .Some(.Dir) {
         if (try list_dir_entries(frameworks_dir)) is .Ok(entries) {
             let names: Vec<str> = []
@@ -581,7 +583,19 @@ pub fn verify_bundle_with_options(
                     .Err(e) => fw_errors.push(e.to_string())
                     .Ok(bytes) => match (try inspect_arm64_image(bytes.view_of())) {
                         .Err(e) => fw_errors.push("Frameworks/$fname: ${e.to_string()}")
-                        .Ok(info) => images.push(LoadedImage { path: move fpath, loader_dir: frameworks_dir.clone(), info: move info })
+                        .Ok(info) => {
+                            if (platform is .MacOs) && fname.starts_with("libaot_") && fname.ends_with(".dylib") {
+                                match (try linked_static_aot_module_ids(bytes.view_of())) {
+                                    .Err(e) => fw_static_aot_errors.push("Frameworks/$fname: ${e.to_string()}")
+                                    .Ok(ids) => {
+                                        for id in ids {
+                                            fw_static_aot_ids.push(id.clone())
+                                        }
+                                    }
+                                }
+                            }
+                            images.push(LoadedImage { path: move fpath, loader_dir: frameworks_dir.clone(), info: move info })
+                        }
                     }
                 }
             }
@@ -598,13 +612,36 @@ pub fn verify_bundle_with_options(
     if expected_static_aot is .Some(raw_exp) {
         match port_manifest.parse_u64_strict(std.text.trim_view(raw_exp)) {
             .None => push_check(mut checks, "static_aot", .Error, "invalid $STATIC_AOT_PLIST_KEY value '$raw_exp'")
-            .Some(exp) => match main_exec_bytes {
-                .None => push_check(mut checks, "static_aot", .Error, "cannot verify static AOT modules without executable")
-                .Some(bytes) => match (try linked_static_aot_module_ids(bytes.view_of())) {
-                    .Err(e) => push_check(mut checks, "static_aot", .Error, e.to_string())
-                    .Ok(ids) => match (try check_static_aot_count(ids.len(), exp)) {
+            .Some(exp) => if !fw_static_aot_errors.is_empty() {
+                push_check(mut checks, "static_aot", .Error, std.text.join(fw_static_aot_errors, "; "))
+            } else {
+                match main_exec_bytes {
+                    .None => push_check(mut checks, "static_aot", .Error, "cannot verify static AOT modules without executable")
+                    .Some(bytes) => match (try linked_static_aot_module_ids(bytes.view_of())) {
                         .Err(e) => push_check(mut checks, "static_aot", .Error, e.to_string())
-                        .Ok(_) => push_check(mut checks, "static_aot", .Ok, "${ids.len()} paired static AOT module(s) verified")
+                        .Ok(ids) => {
+                            let seen: Set<str> = Set.new()
+                            let dup: Option<str> = .None
+                            for id in ids {
+                                if !seen.insert(id.clone()) && dup.is_none() {
+                                    dup = .Some(id.clone())
+                                }
+                            }
+                            for id in fw_static_aot_ids {
+                                if !seen.insert(id.clone()) && dup.is_none() {
+                                    dup = .Some(id.clone())
+                                }
+                            }
+                            if dup is .Some(d) {
+                                push_check(mut checks, "static_aot", .Error, "duplicate static AOT module id '$d'")
+                            } else {
+                                let total = seen.len()
+                                match (try check_static_aot_count(total, exp)) {
+                                    .Err(e) => push_check(mut checks, "static_aot", .Error, e.to_string())
+                                    .Ok(_) => push_check(mut checks, "static_aot", .Ok, "$total paired static AOT module(s) verified")
+                                }
+                            }
+                        }
                     }
                 }
             }

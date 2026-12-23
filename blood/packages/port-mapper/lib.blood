@@ -604,13 +604,38 @@ priv fn alloc_aligned_image_rw(
     port_builtin_pe.MappedRegion { base: cur_base, size: cur_len, owned: true }
 }
 
+/// Compute a deterministic 64-bit FNV-1a digest of an ASCII-lowercased string
+/// for seeding fallback PE relocation addresses across runs (so offline `.aot`
+/// caches match dynamically relocated DLLs whose preferred base is occupied).
+@overflow(wrap)
+priv fn fnv1a_lower_u64(s: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        h = (h ^ lo.to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    h
+}
+
+/// Deterministic high-VA fallback window (`[0x90_0000_0000, 0xF0_0000_0000)`,
+/// 8192 x 16 MiB slots = 128 GiB) placed above Apple Silicon XNU's reserved
+/// `[0x1_8000_0000, 0x70_0000_0000)` carveout and `HIGH_MACOS_EXE_BASE` (`0x81_4000_0000`).
+priv const DET_BASE_WINDOW_START: u64 = 0x90_0000_0000u64
+priv const DET_BASE_WINDOW_END: u64 = 0xF0_0000_0000u64
+priv const DET_BASE_SLOT_STRIDE: u64 = 0x0100_0000u64
+priv const DET_BASE_SLOT_COUNT: u64 = 8192u64
+priv const DET_BASE_MAX_PROBES: u64 = 32u64
+
 /// Reserve non-executable `PROT_RW` memory for a guest PE32+ image, hinting `pref`
-/// first (`fixed: false`) and falling back to an OS-chosen 64 KiB-aligned base when
-/// `relocatable` is true.
+/// first (`fixed: false`), then probing a deterministic `seed_name`-hashed window
+/// (when `relocatable` is true) so AOT image bases stay stable across runs, and
+/// finally falling back to an OS-chosen 64 KiB-aligned base.
 priv fn map_guest_image_memory(
     pref: u64,
     size_of_image: u32,
     relocatable: bool,
+    seed_name: str,
 ) -> port_builtin_pe.MappedRegion needs { port_guest_mem.GuestMemSys } fails { MapperError } {
     let mapped_size = page_align_len(size_of_image.to_u64())?
     let ps = std.num.max(host_page_size(), PAGE_SIZE)
@@ -620,14 +645,28 @@ priv fn map_guest_image_memory(
             if p == pref {
                 return port_builtin_pe.MappedRegion { base: p, size: mapped_size, owned: true }
             }
+            best_effort_vm_free(p, mapped_size)
             if !relocatable {
-                best_effort_vm_free(p, mapped_size)
                 fail .RelocationsStripped { preferred: pref, actual: p }
             }
-            if port_bytes.is_aligned_u64(p, ALLOC_GRANULARITY) {
-                return port_builtin_pe.MappedRegion { base: p, size: mapped_size, owned: true }
+        }
+    }
+    if relocatable && !seed_name.is_empty() && mapped_size < (DET_BASE_WINDOW_END - DET_BASE_WINDOW_START) {
+        let slot = fnv1a_lower_u64(seed_name) % DET_BASE_SLOT_COUNT
+        let step = port_bytes.align_up_u64(mapped_size, DET_BASE_SLOT_STRIDE) ?? DET_BASE_SLOT_STRIDE
+        let base_cand = DET_BASE_WINDOW_START + slot * DET_BASE_SLOT_STRIDE
+        for probe in 0u64..DET_BASE_MAX_PROBES {
+            let offset = std.u64.saturating_mul(probe, step)
+            let cand = std.u64.saturating_add(base_cand, offset)
+            if cand >= DET_BASE_WINDOW_END || mapped_size > DET_BASE_WINDOW_END - cand {
+                break
             }
-            best_effort_vm_free(p, mapped_size)
+            if (try port_guest_mem.vm_alloc(cand, mapped_size, port_guest_mem.PROT_RW, false)) is .Ok(p) {
+                if p == cand {
+                    return port_builtin_pe.MappedRegion { base: p, size: mapped_size, owned: true }
+                }
+                best_effort_vm_free(p, mapped_size)
+            }
         }
     }
     let reg = alloc_aligned_image_rw(mapped_size)?
@@ -912,7 +951,7 @@ priv fn map_single_guest_pe(
         .Some(fb) => fb
         .None => h.image_base
     }
-    let reg = map_guest_image_memory(pref, h.size_of_image, relocatable)?
+    let reg = map_guest_image_memory(pref, h.size_of_image, relocatable, norm)?
     let base = reg.base
     let saved_next_tls = m.next_tls
     let ldr_entry_va: u64 = 0

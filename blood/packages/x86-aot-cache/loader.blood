@@ -67,6 +67,9 @@ pub struct LoaderOptions {
     /// When `true`, stubs must be patched as single direct `B` branches within `±128 MiB`
     /// instead of emitting a `mov_imm` + `br x16` far trampoline.
     pub stub_direct_branch_only: bool
+    /// When `true`, fail if an internal `LinkEnt` direct branch (`B`/`BL`) cannot
+    /// reach its target within `±128 MiB` (instead of keeping its fallback exit stub).
+    pub strict_link_range: bool = false
     /// When `true`, fail if a `LinkEnt.cond_off` hot conditional branch cannot reach its
     /// target directly (instead of leaving it pointing at `site_off`).
     pub strict_cond_range: bool
@@ -78,6 +81,7 @@ pub fn LoaderOptions.default() -> LoaderOptions {
         chain_entry_offset: x86_jit.CHAIN_ENTRY_BYTE_OFFSET.to_u32()
         require_all_stubs: false
         stub_direct_branch_only: false
+        strict_link_range: false
         strict_cond_range: false
     }
 }
@@ -88,6 +92,7 @@ pub fn LoaderOptions.raw() -> LoaderOptions {
         chain_entry_offset: 0u32
         require_all_stubs: false
         stub_direct_branch_only: false
+        strict_link_range: false
         strict_cond_range: false
     }
 }
@@ -340,6 +345,76 @@ priv fn parse_chain_budget_insns(
     val.to_u32()
 }
 
+/// Decode the x86 instruction count embedded in a live `x86_jit` block residing
+/// in RX memory at `block_addr` (e.g. a signed `StaticAotModuleDesc` `__saot_code`
+/// entry). Reads at most `max_words` 32-bit words; returns `1` if the standard
+/// chained-entry prologue is absent or truncated.
+pub fn decode_chain_budget_insns_at(
+    block_addr: u64,
+    max_words: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if block_addr == 0u64 || (block_addr & 3u64) != 0u64 || max_words < 8u64 {
+        return 1u32
+    }
+    let w3 = port_guest_mem.GuestMemSys.rd_u32(block_addr + 12u64)
+    if w3 != 0x1400_0002u32 {
+        return 1u32
+    }
+    let w4 = port_guest_mem.GuestMemSys.rd_u32(block_addr + 16u64)
+    if (w4 & ARM64_B_MASK) != ARM64_B_OP {
+        return 1u32
+    }
+    let cc_signed = 4i64 + sign_extend_u32(w4 & 0x03FF_FFFFu32, 26u32)
+    if cc_signed < 5i64 || cc_signed.to_u64() + 2u64 >= max_words {
+        return 1u32
+    }
+    let cc = cc_signed.to_u64()
+    let wc = port_guest_mem.GuestMemSys.rd_u32(block_addr + cc * 4u64)
+    let val: u64 = 0u64
+    let cmp_rel: u64 = cc + 1u64
+    if (wc & 0xFF80_001Fu32) == 0xD280_0009u32 {
+        let hw = (wc >> 21) & 3u32
+        if hw > 1u32 {
+            return 1u32
+        }
+        val = ((wc >> 5) & 0xFFFFu32).to_u64() << (hw * 16u32)
+        if cc + 3u64 < max_words {
+            let wn = port_guest_mem.GuestMemSys.rd_u32(block_addr + (cc + 1u64) * 4u64)
+            if (wn & 0xFF80_001Fu32) == 0xF280_0009u32 {
+                let hw2 = (wn >> 21) & 3u32
+                if hw2 > 1u32 {
+                    return 1u32
+                }
+                let mask2 = 0xFFFFu64 << (hw2 * 16u32)
+                val = (val & (std.u64.MAX ^ mask2)) | (((wn >> 5) & 0xFFFFu32).to_u64() << (hw2 * 16u32))
+                cmp_rel = cc + 2u64
+            }
+        }
+    } else if (wc & 0xFF80_03FFu32) == 0xB200_03E9u32 {
+        let .Some(decoded) = decode_logic_imm64((wc >> 10) & 0x1FFFu32) else {
+            return 1u32
+        }
+        val = decoded
+    } else {
+        return 1u32
+    }
+    if cmp_rel + 1u64 >= max_words || val == 0u64 || val > std.u32.MAX.to_u64() {
+        return 1u32
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(block_addr + cmp_rel * 4u64) != 0xEB09_037Fu32 {
+        return 1u32
+    }
+    let wb = port_guest_mem.GuestMemSys.rd_u32(block_addr + (cmp_rel + 1u64) * 4u64)
+    if (wb & 0xFF00_001Fu32) != 0x5400_000Au32 {
+        return 1u32
+    }
+    let target = (cmp_rel + 1u64).to_i64() + sign_extend_u32((wb >> 5) & 0x0007_FFFFu32, 19u32)
+    if target != 5i64 {
+        return 1u32
+    }
+    val.to_u32()
+}
+
 priv fn read_code_word(code: [u32], region_off: u32) -> u32 fails { AotCacheError } {
     let off64 = region_off.to_u64()
     if off64 < aot_format.AOT_STUBS_BYTES || (off64 & 3u64) != 0u64 {
@@ -554,21 +629,32 @@ pub fn load_image(
                 }
             }
             let dst_off = checked_add_u64_err(dst.code_off.to_u64(), opts.chain_entry_offset.to_u64())?
-            let patched = encode_branch_checked(site64, dst_off, is_bl)?
-            word_patches.push(PlannedWordWrite { off: l.site_off, word: patched })
-            if l.cond_off != aot_format.NO_COND_OFF {
-                let cond_word = read_code_word(code, l.cond_off)?
-                if !is_cond_branch_word(cond_word) {
-                    fail .InvalidLinkInstruction { site_off: l.cond_off, word: cond_word }
+            match (try encode_branch_checked(site64, dst_off, is_bl)) {
+                .Ok(patched) => {
+                    word_patches.push(PlannedWordWrite { off: l.site_off, word: patched })
+                    if l.cond_off != aot_format.NO_COND_OFF {
+                        let cond_word = read_code_word(code, l.cond_off)?
+                        if !is_cond_branch_word(cond_word) {
+                            fail .InvalidLinkInstruction { site_off: l.cond_off, word: cond_word }
+                        }
+                        if encode_cond_branch_checked(cond_word, l.cond_off.to_u64(), dst_off) is .Some(pw) {
+                            word_patches.push(PlannedWordWrite { off: l.cond_off, word: pw })
+                            stats.cond_links_patched += 1u64
+                        } else if opts.strict_cond_range {
+                            fail .BranchOutOfRange { from: l.cond_off.to_u64(), to: dst_off }
+                        }
+                    }
+                    stats.links_patched += 1u64
                 }
-                if encode_cond_branch_checked(cond_word, l.cond_off.to_u64(), dst_off) is .Some(pw) {
-                    word_patches.push(PlannedWordWrite { off: l.cond_off, word: pw })
-                    stats.cond_links_patched += 1u64
-                } else if opts.strict_cond_range {
-                    fail .BranchOutOfRange { from: l.cond_off.to_u64(), to: dst_off }
+                .Err(.BranchOutOfRange { .. }) if !opts.strict_link_range => {
+                    if !is_nop {
+                        let fb_word = encode_branch_checked(site64, l.fallback_off.to_u64(), is_bl)?
+                        word_patches.push(PlannedWordWrite { off: l.site_off, word: fb_word })
+                    }
+                    stats.links_unresolved += 1u64
                 }
+                .Err(e) => fail e
             }
-            stats.links_patched += 1u64
         } else {
             if !is_nop {
                 let fb_word = encode_branch_checked(site64, l.fallback_off.to_u64(), is_bl)?
@@ -839,6 +925,14 @@ pub fn LoadedAot.lookup_stub(loaded: LoadedAot, bank_idx: u64, stub_idx: u64) ->
 
 pub fn LoadedAot.block_count(loaded: LoadedAot) -> u64 {
     if loaded.destroyed { 0u64 } else { loaded.blocks.len() }
+}
+
+/// Return the `index`-th loaded block entry, or `.None` if out of bounds or destroyed.
+pub fn LoadedAot.block_at(loaded: LoadedAot, index: u64) -> Option<LoadedBlock> {
+    if loaded.destroyed || index >= loaded.blocks.len() {
+        return .None
+    }
+    .Some(loaded.blocks[index])
 }
 
 pub fn LoadedAot.region_base(loaded: LoadedAot) -> u64 {

@@ -2029,3 +2029,74 @@ test "parity hw_fpcr gs_teb and baseline vex lowering" {
         }
     }
 }
+
+test "aot_table with aot_only runs precompiled block and falls back without MAP_JIT" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let code_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let stack_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(code_pg, ps)).is_ok()
+            let _ = (try port_guest_mem.vm_free(stack_pg, ps)).is_ok()
+        }
+        let rsp_top = (stack_pg + ps - 64u64) & (std.u64.MAX ^ 15u64)
+        // Block A (AOT-compiled): `mov eax, 0x1234; ret`
+        let p_aot = code_pg
+        port_guest_mem.write_from(p_aot, [0xB8u8, 0x34u8, 0x12u8, 0x00u8, 0x00u8, 0xC3u8])?
+        // Block B (uncompiled, must fall back to interpreter): `mov eax, 0x5678; ret`
+        let p_interp = code_pg + 0x20u64
+        port_guest_mem.write_from(p_interp, [0xB8u8, 0x78u8, 0x56u8, 0x00u8, 0x00u8, 0xC3u8])?
+
+        let opts = x86_jit.JitOptions.default()
+        opts.hw_fpcr = true
+        opts.gs_teb = true
+        let dc = x86_exec.DecodeCache.with_capacity(64u64)
+        let insns = x86_jit.decode_guest_block(p_aot, opts.max_insns, 64u32, mut dc)?
+        let aot_arena = x86_exec.JitArena.with_default_size()?
+        defer { let _ = (try aot_arena.destroy()).is_ok() }
+        let .Compiled(blk) = x86_jit.compile_block_outcome(insns.view_of(), opts)? else {
+            assert false
+            return
+        }
+        x86_jit.emit_block_to_arena(mut blk, mut aot_arena)?
+
+        let tbl = AotCodeTable.new()
+        let added = tbl.insert_batch([(p_aot, AotBlockEntry {
+            host_addr: blk.host_addr
+            chain_addr: blk.chain_entry_addr()
+            insn_count: blk.insn_count
+        })])
+        assert added == 1u64
+        assert tbl.len() == 1u64
+
+        let st = JitExecState.new_tuned(0u32, 0u32)
+        st.set_aot_only(true)
+        st.set_aot_table(tbl.share())
+        let obs = st.share()
+        defer {
+            obs.destroy()
+            tbl.clear()
+            tbl.destroy()
+        }
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = (try eng.destroy_jit()).is_ok() }
+
+            let c1 = x86_cpu.Cpu.new()
+            c1.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit_no_hooks(mut c1, p_aot, x86_exec.GuestArgs.empty(), 16u64)?
+            assert c1.gpr[x86_cpu.GPR_RAX] == 0x1234u64
+            assert obs.aot_hits() >= 1u64
+            assert obs.cached_blocks() == 0u64
+            assert eng.jit.capacity_bytes() == 0u64
+
+            let c2 = x86_cpu.Cpu.new()
+            c2.write_gpr(.RSP, rsp_top)
+            let _ = eng.call_guest_jit_no_hooks(mut c2, p_interp, x86_exec.GuestArgs.empty(), 16u64)?
+            assert c2.gpr[x86_cpu.GPR_RAX] == 0x5678u64
+            assert eng.last_jit_stats().interp_insns >= 2u64
+            assert obs.cached_blocks() == 0u64
+            assert eng.jit.capacity_bytes() == 0u64
+        }
+    }
+}

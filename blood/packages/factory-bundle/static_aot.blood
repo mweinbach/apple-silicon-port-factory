@@ -70,6 +70,9 @@ pub struct StaticAotEmitOptions {
     pub host_xfer_veneers: Vec<u32> = []
     /// Optional region byte offsets of `bl 0` sites to `_port_static_aot_host_xfer` (`BRANCH26`).
     pub host_xfer_branches: Vec<u32> = []
+    /// Byte offset added to a target block's `code_off` when resolving intra-module
+    /// direct-branch links (`0` for raw/legacy entry, `16` for `x86_jit` chained entry).
+    pub chain_entry_offset: u32 = 0u32
 }
 
 /// Summary returned after emitting a relocatable ARM64 `.aot.o` Mach-O object.
@@ -377,7 +380,13 @@ pub fn emit_static_aot_object(
         let entry_flags: u32 = if b.host_entry { STATIC_AOT_FLAG_HOST_CALLABLE } else { 0u32 }
         entries.push(StaticAotEntry { rva: rva_u64.to_u32(), code_offset: b.code_off, flags: entry_flags })
         if !b.host_entry {
-            live_targets.insert(b.ip, b.code_off)
+            let main_bytes = std.u32.saturating_mul(b.main, 4u32)
+            let target_off = if opts.chain_entry_offset > 0u32 && opts.chain_entry_offset < main_bytes {
+                std.u32.wrapping_add(b.code_off, opts.chain_entry_offset)
+            } else {
+                b.code_off
+            }
+            live_targets.insert(b.ip, target_off)
         }
     }
 

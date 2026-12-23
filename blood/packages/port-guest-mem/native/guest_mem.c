@@ -28,6 +28,7 @@
 #include <TargetConditionals.h>
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
 #include <sys/ucontext.h>
 #endif
 
@@ -1417,4 +1418,94 @@ int32_t aspf_sig_raise(int32_t sig) {
         return -errno;
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Static AOT module descriptor registry
+// ---------------------------------------------------------------------------
+enum { ASPF_STATIC_AOT_MAX = 512 };
+
+static pthread_mutex_t g_saot_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t        g_saot_descs[ASPF_STATIC_AOT_MAX];
+static uint32_t        g_saot_count = 0;
+
+__attribute__((visibility("default"), used))
+void port_static_aot_register_desc(const void *desc) {
+    if (desc == NULL) {
+        return;
+    }
+    uint64_t addr = (uint64_t)(uintptr_t)desc;
+    pthread_mutex_lock(&g_saot_mu);
+    int dup = 0;
+    for (uint32_t i = 0; i < g_saot_count; ++i) {
+        if (g_saot_descs[i] == addr) {
+            dup = 1;
+            break;
+        }
+    }
+    if (!dup && g_saot_count < ASPF_STATIC_AOT_MAX) {
+        g_saot_descs[g_saot_count++] = addr;
+    }
+    pthread_mutex_unlock(&g_saot_mu);
+}
+
+static void (*volatile g_saot_keep_register)(const void *) = port_static_aot_register_desc;
+
+uint32_t aspf_static_aot_count(void) {
+    (void)g_saot_keep_register;
+    pthread_mutex_lock(&g_saot_mu);
+    uint32_t n = g_saot_count;
+    pthread_mutex_unlock(&g_saot_mu);
+    return n;
+}
+
+uint64_t aspf_static_aot_get(uint32_t idx) {
+    pthread_mutex_lock(&g_saot_mu);
+    uint64_t v = (idx < g_saot_count) ? g_saot_descs[idx] : 0u;
+    pthread_mutex_unlock(&g_saot_mu);
+    return v;
+}
+
+int32_t aspf_static_aot_dlopen(const uint8_t *path, uint64_t path_len) {
+    (void)g_saot_keep_register;
+#if defined(__APPLE__)
+    char buf[4096];
+    if (path == NULL || path_len == 0 || path_len >= sizeof(buf)) {
+        errno = EINVAL;
+        return 0;
+    }
+    if (memchr(path, '\0', (size_t)path_len) != NULL) {
+        errno = EINVAL;
+        return 0;
+    }
+    memcpy(buf, path, (size_t)path_len);
+    buf[path_len] = '\0';
+    void *handle = dlopen(buf, RTLD_NOW | RTLD_LOCAL);
+    return handle != NULL ? 1 : 0;
+#else
+    (void)path;
+    (void)path_len;
+    errno = ENOSYS;
+    return 0;
+#endif
+}
+
+uint64_t aspf_static_aot_exe_path(uint8_t *out_buf, uint64_t cap) {
+    if (out_buf == NULL || cap < 2) {
+        return 0;
+    }
+#if defined(__APPLE__)
+    uint32_t sz = (cap > UINT32_MAX) ? UINT32_MAX : (uint32_t)cap;
+    if (_NSGetExecutablePath((char *)out_buf, &sz) != 0) {
+        return 0;
+    }
+    return (uint64_t)strnlen((const char *)out_buf, (size_t)cap);
+#else
+    ssize_t n = readlink("/proc/self/exe", (char *)out_buf, (size_t)(cap - 1));
+    if (n <= 0) {
+        return 0;
+    }
+    out_buf[n] = '\0';
+    return (uint64_t)n;
+#endif
 }
