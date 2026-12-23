@@ -1,0 +1,511 @@
+/// EVEX floating-point execution reusing `x86_avx`'s single-rounding IEEE-754 and
+/// FMA3 kernels with EVEX static rounding (`ROUNDING_*`), SAE flag suppression,
+/// per-lane merge/zero masking, and embedded broadcast.
+namespace x86_avx512
+
+priv fn eff_mxcsr(cpu: x86_cpu.Cpu, insn: x86_ir.DecodedInsn) -> u32 {
+    let m = cpu.mxcsr()
+    let rc = insn.rounding_control
+    if rc >= x86_ir.ROUNDING_RN && rc <= x86_ir.ROUNDING_RZ {
+        (m & (std.u32.MAX ^ (3u32 << 13))) | ((rc - 1u8).to_u32() << 13)
+    } else {
+        m
+    }
+}
+
+priv fn commit_mxcsr(mut cpu: x86_cpu.Cpu, insn: x86_ir.DecodedInsn, flags: u32) {
+    if !insn.has_flag(x86_ir.InsnFlags.SUPPRESS_ALL_EXCEPTIONS) && flags != 0u32 {
+        cpu.set_mxcsr(cpu.mxcsr() | (flags & x86_avx.MXCSR_FLAGS_MASK))
+    }
+}
+
+priv fn fp_class_match(bits: u64, is_f64: bool, imm: u8) -> bool {
+    let (sign, exp, frac, exp_max): (bool, u64, u64, u64) = if is_f64 {
+        ((bits >> 63) != 0u64, (bits >> 52) & 0x7FFu64, bits & 0x000F_FFFF_FFFF_FFFFu64, 0x7FFu64)
+    } else {
+        ((bits >> 31) != 0u64, (bits >> 23) & 0xFFu64, bits & 0x007F_FFFFu64, 0xFFu64)
+    }
+    let qbit = if is_f64 { 1u64 << 51 } else { 1u64 << 22 }
+    if exp == exp_max {
+        if frac == 0u64 {
+            if sign { (imm & 0x10u8) != 0u8 } else { (imm & 0x08u8) != 0u8 }
+        } else if (frac & qbit) != 0u64 {
+            (imm & 0x01u8) != 0u8
+        } else {
+            (imm & 0x80u8) != 0u8
+        }
+    } else if exp == 0u64 {
+        if frac == 0u64 {
+            if sign { (imm & 0x04u8) != 0u8 } else { (imm & 0x02u8) != 0u8 }
+        } else {
+            (imm & 0x20u8) != 0u8 || (sign && (imm & 0x40u8) != 0u8)
+        }
+    } else {
+        sign && (imm & 0x40u8) != 0u8
+    }
+}
+
+priv fn classify_fma(mn: x86_ir.Mnemonic) -> Option<(u8, u8, bool, bool)> {
+    // Returns `(order, kind_code: 0=madd,1=msub,2=nmadd,3=nmsub,4=maddsub,5=msubadd, is_f64, is_scalar)`.
+    match mn {
+        .Vfmadd132ps => .Some((0u8, 0u8, false, false))
+        .Vfmadd213ps => .Some((1u8, 0u8, false, false))
+        .Vfmadd231ps => .Some((2u8, 0u8, false, false))
+        .Vfmadd132pd => .Some((0u8, 0u8, true, false))
+        .Vfmadd213pd => .Some((1u8, 0u8, true, false))
+        .Vfmadd231pd => .Some((2u8, 0u8, true, false))
+        .Vfmadd132ss => .Some((0u8, 0u8, false, true))
+        .Vfmadd213ss => .Some((1u8, 0u8, false, true))
+        .Vfmadd231ss => .Some((2u8, 0u8, false, true))
+        .Vfmadd132sd => .Some((0u8, 0u8, true, true))
+        .Vfmadd213sd => .Some((1u8, 0u8, true, true))
+        .Vfmadd231sd => .Some((2u8, 0u8, true, true))
+        .Vfmsub132ps => .Some((0u8, 1u8, false, false))
+        .Vfmsub213ps => .Some((1u8, 1u8, false, false))
+        .Vfmsub231ps => .Some((2u8, 1u8, false, false))
+        .Vfmsub132pd => .Some((0u8, 1u8, true, false))
+        .Vfmsub213pd => .Some((1u8, 1u8, true, false))
+        .Vfmsub231pd => .Some((2u8, 1u8, true, false))
+        .Vfmsub132ss => .Some((0u8, 1u8, false, true))
+        .Vfmsub213ss => .Some((1u8, 1u8, false, true))
+        .Vfmsub231ss => .Some((2u8, 1u8, false, true))
+        .Vfmsub132sd => .Some((0u8, 1u8, true, true))
+        .Vfmsub213sd => .Some((1u8, 1u8, true, true))
+        .Vfmsub231sd => .Some((2u8, 1u8, true, true))
+        .Vfnmadd132ps => .Some((0u8, 2u8, false, false))
+        .Vfnmadd213ps => .Some((1u8, 2u8, false, false))
+        .Vfnmadd231ps => .Some((2u8, 2u8, false, false))
+        .Vfnmadd132pd => .Some((0u8, 2u8, true, false))
+        .Vfnmadd213pd => .Some((1u8, 2u8, true, false))
+        .Vfnmadd231pd => .Some((2u8, 2u8, true, false))
+        .Vfnmadd132ss => .Some((0u8, 2u8, false, true))
+        .Vfnmadd213ss => .Some((1u8, 2u8, false, true))
+        .Vfnmadd231ss => .Some((2u8, 2u8, false, true))
+        .Vfnmadd132sd => .Some((0u8, 2u8, true, true))
+        .Vfnmadd213sd => .Some((1u8, 2u8, true, true))
+        .Vfnmadd231sd => .Some((2u8, 2u8, true, true))
+        .Vfnmsub132ps => .Some((0u8, 3u8, false, false))
+        .Vfnmsub213ps => .Some((1u8, 3u8, false, false))
+        .Vfnmsub231ps => .Some((2u8, 3u8, false, false))
+        .Vfnmsub132pd => .Some((0u8, 3u8, true, false))
+        .Vfnmsub213pd => .Some((1u8, 3u8, true, false))
+        .Vfnmsub231pd => .Some((2u8, 3u8, true, false))
+        .Vfnmsub132ss => .Some((0u8, 3u8, false, true))
+        .Vfnmsub213ss => .Some((1u8, 3u8, false, true))
+        .Vfnmsub231ss => .Some((2u8, 3u8, false, true))
+        .Vfnmsub132sd => .Some((0u8, 3u8, true, true))
+        .Vfnmsub213sd => .Some((1u8, 3u8, true, true))
+        .Vfnmsub231sd => .Some((2u8, 3u8, true, true))
+        .Vfmaddsub132ps => .Some((0u8, 4u8, false, false))
+        .Vfmaddsub213ps => .Some((1u8, 4u8, false, false))
+        .Vfmaddsub231ps => .Some((2u8, 4u8, false, false))
+        .Vfmaddsub132pd => .Some((0u8, 4u8, true, false))
+        .Vfmaddsub213pd => .Some((1u8, 4u8, true, false))
+        .Vfmaddsub231pd => .Some((2u8, 4u8, true, false))
+        .Vfmsubadd132ps => .Some((0u8, 5u8, false, false))
+        .Vfmsubadd213ps => .Some((1u8, 5u8, false, false))
+        .Vfmsubadd231ps => .Some((2u8, 5u8, false, false))
+        .Vfmsubadd132pd => .Some((0u8, 5u8, true, false))
+        .Vfmsubadd213pd => .Some((1u8, 5u8, true, false))
+        .Vfmsubadd231pd => .Some((2u8, 5u8, true, false))
+        _ => .None
+    }
+}
+
+priv fn fma_kind_for_lane(code: u8, lane: u64) -> x86_avx.FmaKind {
+    match code {
+        0u8 => .Madd
+        1u8 => .Msub
+        2u8 => .Nmadd
+        3u8 => .Nmsub
+        4u8 => if (lane & 1u64) == 1u64 { .Madd } else { .Msub }
+        _ => if (lane & 1u64) == 1u64 { .Msub } else { .Madd }
+    }
+}
+
+priv fn exec_evex_fp(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: Avx512Config,
+) -> Avx512StepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    let op2 = insn.op(2)
+    let op3 = insn.op(3)
+    let mx = eff_mxcsr(cpu, insn)
+
+    if classify_fma(mn) is .Some((ord, kcode, is_f64, is_scalar)) {
+        let eb: u64 = if is_f64 { 8u64 } else { 4u64 }
+        let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+        let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+        let vl = if is_scalar { 16u64 } else { vec_bytes_of(op0.reg) }
+        let mask = op_mask_raw(st, insn)
+        let d0 = read_zmm(cpu, st, dst)
+        let s1 = read_zmm(cpu, st, s1i)
+        let s2 = load_vec_src(cpu, st, insn, 2, if is_scalar { eb } else { vl }, eb, if is_scalar { mask & 1u64 } else { mask }, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+        let out = if is_scalar { d0 } else { Zmm.zero() }
+        let flags: u32 = 0u32
+        let lanes = if is_scalar { 1u64 } else { vl / eb }
+        for i in 0u64..lanes {
+            if ((mask >> i) & 1u64) == 0u64 { continue }
+            let kind = fma_kind_for_lane(kcode, i)
+            if is_f64 {
+                let (r, f) = x86_avx.fma64_mxcsr(d0.get_u64(i), s1.get_u64(i), s2.get_u64(i), ord, kind, mx)
+                out.set_u64(i, r)
+                flags |= f
+            } else {
+                let (r, f) = x86_avx.fma32_mxcsr(d0.get_u32(i), s1.get_u32(i), s2.get_u32(i), ord, kind, mx)
+                out.set_u32(i, r)
+                flags |= f
+            }
+        }
+        commit_mxcsr(mut cpu, insn, flags)
+        if is_scalar {
+            if (mask & 1u64) == 0u64 && is_zeroing(insn) { set_lane(mut out, eb, 0u64, 0u64) }
+            write_zmm_vl(mut cpu, mut st, dst, 16u64, out)
+        } else {
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+        }
+        return .Handled
+    }
+
+    match mn {
+        .Vaddps | .Vsubps | .Vmulps | .Vdivps | .Vminps | .Vmaxps
+        | .Vaddpd | .Vsubpd | .Vmulpd | .Vdivpd | .Vminpd | .Vmaxpd
+        | .Vaddss | .Vsubss | .Vmulss | .Vdivss | .Vminss | .Vmaxss
+        | .Vaddsd | .Vsubsd | .Vmulsd | .Vdivsd | .Vminsd | .Vmaxsd => {
+            let is_f64 = mn == .Vaddpd || mn == .Vsubpd || mn == .Vmulpd || mn == .Vdivpd || mn == .Vminpd || mn == .Vmaxpd
+                || mn == .Vaddsd || mn == .Vsubsd || mn == .Vmulsd || mn == .Vdivsd || mn == .Vminsd || mn == .Vmaxsd
+            let is_scalar = mn == .Vaddss || mn == .Vsubss || mn == .Vmulss || mn == .Vdivss || mn == .Vminss || mn == .Vmaxss
+                || mn == .Vaddsd || mn == .Vsubsd || mn == .Vmulsd || mn == .Vdivsd || mn == .Vminsd || mn == .Vmaxsd
+            let op_code: u8 = match mn {
+                .Vaddps | .Vaddpd | .Vaddss | .Vaddsd => 0u8
+                .Vsubps | .Vsubpd | .Vsubss | .Vsubsd => 1u8
+                .Vmulps | .Vmulpd | .Vmulss | .Vmulsd => 2u8
+                .Vdivps | .Vdivpd | .Vdivss | .Vdivsd => 3u8
+                .Vminps | .Vminpd | .Vminss | .Vminsd => 4u8
+                _ => 5u8
+            }
+            let eb: u64 = if is_f64 { 8u64 } else { 4u64 }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = if is_scalar { 16u64 } else { vec_bytes_of(op0.reg) }
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, if is_scalar { eb } else { vl }, eb, if is_scalar { mask & 1u64 } else { mask }, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = if is_scalar { s1 } else { Zmm.zero() }
+            let flags: u32 = 0u32
+            let lanes = if is_scalar { 1u64 } else { vl / eb }
+            for i in 0u64..lanes {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                if is_f64 {
+                    let (r, f) = x86_avx.fp_bin64_mxcsr(op_code, s1.get_u64(i), s2.get_u64(i), mx)
+                    out.set_u64(i, r)
+                    flags |= f
+                } else {
+                    let (r, f) = x86_avx.fp_bin32_mxcsr(op_code, s1.get_u32(i), s2.get_u32(i), mx)
+                    out.set_u32(i, r)
+                    flags |= f
+                }
+            }
+            commit_mxcsr(mut cpu, insn, flags)
+            if is_scalar {
+                if (mask & 1u64) == 0u64 {
+                    set_lane(mut out, eb, 0u64, if is_zeroing(insn) { 0u64 } else { get_lane(read_zmm(cpu, st, dst), eb, 0u64) })
+                }
+                write_zmm_vl(mut cpu, mut st, dst, 16u64, out)
+            } else {
+                commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            }
+            .Handled
+        }
+        .Vsqrtps | .Vsqrtpd | .Vsqrtss | .Vsqrtsd => {
+            let is_f64 = mn == .Vsqrtpd || mn == .Vsqrtsd
+            let is_scalar = mn == .Vsqrtss || mn == .Vsqrtsd
+            let eb: u64 = if is_f64 { 8u64 } else { 4u64 }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = if is_scalar { 16u64 } else { vec_bytes_of(op0.reg) }
+            let mask = op_mask_raw(st, insn)
+            let s_idx: u8 = if is_scalar { 2u8 } else { 1u8 }
+            let src = load_vec_src(cpu, st, insn, s_idx, if is_scalar { eb } else { vl }, eb, if is_scalar { mask & 1u64 } else { mask }, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = if is_scalar {
+                let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+                read_zmm(cpu, st, s1i)
+            } else {
+                Zmm.zero()
+            }
+            let flags: u32 = 0u32
+            let lanes = if is_scalar { 1u64 } else { vl / eb }
+            for i in 0u64..lanes {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                if is_f64 {
+                    let (r, f) = x86_avx.fp_sqrt64_mxcsr(src.get_u64(i), mx)
+                    out.set_u64(i, r)
+                    flags |= f
+                } else {
+                    let (r, f) = x86_avx.fp_sqrt32_mxcsr(src.get_u32(i), mx)
+                    out.set_u32(i, r)
+                    flags |= f
+                }
+            }
+            commit_mxcsr(mut cpu, insn, flags)
+            if is_scalar {
+                if (mask & 1u64) == 0u64 {
+                    set_lane(mut out, eb, 0u64, if is_zeroing(insn) { 0u64 } else { get_lane(read_zmm(cpu, st, dst), eb, 0u64) })
+                }
+                write_zmm_vl(mut cpu, mut st, dst, 16u64, out)
+            } else {
+                commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            }
+            .Handled
+        }
+        .Vmovss | .Vmovsd => {
+            let eb: u64 = if mn == .Vmovsd { 8u64 } else { 4u64 }
+            let mask = op_mask_raw(st, insn)
+            if insn.op_count == 2u8 && op0.kind == .Mem {
+                if (mask & 1u64) != 0u64 {
+                    let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+                    mem_wr_elem(eff_addr(cpu, insn, 0, next_ip, cfg), eb, read_zmm(cpu, st, si).w[0], cfg.tso) catch { e => return .Fault(e) }
+                }
+                .Handled
+            } else if insn.op_count == 2u8 && op0.kind == .Reg {
+                let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+                let out = Zmm.zero()
+                if (mask & 1u64) != 0u64 {
+                    let v = mem_rd_elem(eff_addr(cpu, insn, 1, next_ip, cfg), eb, cfg.tso) catch { e => return .Fault(e) }
+                    out.w[0] = v
+                } else if !is_zeroing(insn) {
+                    out.w[0] = get_lane(read_zmm(cpu, st, dst), eb, 0u64)
+                }
+                write_zmm_vl(mut cpu, mut st, dst, 16u64, out)
+                .Handled
+            } else {
+                let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+                let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+                let .Some(s2i) = op2.reg.simd_index() else { return .Unimplemented }
+                let out = read_zmm(cpu, st, s1i)
+                if (mask & 1u64) != 0u64 {
+                    set_lane(mut out, eb, 0u64, get_lane(read_zmm(cpu, st, s2i), eb, 0u64))
+                } else if is_zeroing(insn) {
+                    set_lane(mut out, eb, 0u64, 0u64)
+                } else {
+                    set_lane(mut out, eb, 0u64, get_lane(read_zmm(cpu, st, dst), eb, 0u64))
+                }
+                write_zmm_vl(mut cpu, mut st, dst, 16u64, out)
+                .Handled
+            }
+        }
+        .Vcmpps | .Vcmppd | .Vcmpss | .Vcmpsd => {
+            let is_f64 = mn == .Vcmppd || mn == .Vcmpsd
+            let is_scalar = mn == .Vcmpss || mn == .Vcmpsd
+            let eb: u64 = if is_f64 { 8u64 } else { 4u64 }
+            let .Some(kd) = k_idx(op0) else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = if is_scalar { 16u64 } else { vec_bytes_of(op1.reg) }
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, if is_scalar { eb } else { vl }, eb, if is_scalar { mask & 1u64 } else { mask }, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let imm = (op3.imm & 0x1Fu64).to_u8()
+            let res: u64 = 0u64
+            let flags: u32 = 0u32
+            let lanes = if is_scalar { 1u64 } else { vl / eb }
+            for i in 0u64..lanes {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                let (hit, f) = if is_f64 {
+                    x86_avx.fp_cmp64_mxcsr(s1.get_u64(i), s2.get_u64(i), imm, mx)
+                } else {
+                    x86_avx.fp_cmp32_mxcsr(s1.get_u32(i), s2.get_u32(i), imm, mx)
+                }
+                if hit { res |= 1u64 << i }
+                flags |= f
+            }
+            commit_mxcsr(mut cpu, insn, flags)
+            st.k[kd] = res
+            .Handled
+        }
+        .Vucomiss | .Vucomisd | .Vcomiss | .Vcomisd => {
+            let is_f64 = mn == .Vucomisd || mn == .Vcomisd
+            let is_ord = mn == .Vcomiss || mn == .Vcomisd
+            let eb: u64 = if is_f64 { 8u64 } else { 4u64 }
+            let .Some(s1i) = op0.reg.simd_index() else { return .Unimplemented }
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 1, eb, eb, 1u64, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let (unord, fu) = if is_f64 {
+                x86_avx.fp_cmp64_mxcsr(s1.get_u64(0), s2.get_u64(0), if is_ord { 0x13u8 } else { 0x03u8 }, mx)
+            } else {
+                x86_avx.fp_cmp32_mxcsr(s1.get_u32(0), s2.get_u32(0), if is_ord { 0x13u8 } else { 0x03u8 }, mx)
+            }
+            let rf = cpu.rflags() & (std.u32.MAX ^ RFLAGS_OSZAPC)
+            if unord {
+                rf |= RFLAGS_ZF | RFLAGS_PF | RFLAGS_CF
+                if is_ord { commit_mxcsr(mut cpu, insn, x86_avx.MXCSR_IE) }
+            } else {
+                let (eq, _) = if is_f64 { x86_avx.fp_cmp64_mxcsr(s1.get_u64(0), s2.get_u64(0), 0u8, mx) } else { x86_avx.fp_cmp32_mxcsr(s1.get_u32(0), s2.get_u32(0), 0u8, mx) }
+                let (lt, _) = if is_f64 { x86_avx.fp_cmp64_mxcsr(s1.get_u64(0), s2.get_u64(0), 1u8, mx) } else { x86_avx.fp_cmp32_mxcsr(s1.get_u32(0), s2.get_u32(0), 1u8, mx) }
+                if eq { rf |= RFLAGS_ZF } else if lt { rf |= RFLAGS_CF }
+            }
+            commit_mxcsr(mut cpu, insn, fu)
+            cpu.set_rflags(rf)
+            .Handled
+        }
+        .Vfpclassps | .Vfpclasspd | .Vfpclassss | .Vfpclasssd => {
+            let is_f64 = mn == .Vfpclasspd || mn == .Vfpclasssd
+            let is_scalar = mn == .Vfpclassss || mn == .Vfpclasssd
+            let eb: u64 = if is_f64 { 8u64 } else { 4u64 }
+            let .Some(kd) = k_idx(op0) else { return .Unimplemented }
+            let vl = if is_scalar { 16u64 } else if op1.kind == .Reg { vec_bytes_of(op1.reg) } else { (insn.op_size_bits >> 3).to_u64() }
+            let mask = op_mask_raw(st, insn)
+            let src = load_vec_src(cpu, st, insn, 1, if is_scalar { eb } else { vl }, eb, if is_scalar { mask & 1u64 } else { mask }, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let imm = (op2.imm & 0xFFu64).to_u8()
+            let res: u64 = 0u64
+            let lanes = if is_scalar { 1u64 } else { vl / eb }
+            for i in 0u64..lanes {
+                if ((mask >> i) & 1u64) != 0u64 && fp_class_match(get_lane(src, eb, i), is_f64, imm) {
+                    res |= 1u64 << i
+                }
+            }
+            st.k[kd] = res
+            .Handled
+        }
+        .Vshufps | .Vshufpd => {
+            let is_f64 = mn == .Vshufpd
+            let eb: u64 = if is_f64 { 8u64 } else { 4u64 }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, eb, mask, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let imm = op3.imm
+            let out = Zmm.zero()
+            for lane in 0u64..(vl >> 4) {
+                if is_f64 {
+                    let b = lane * 2u64
+                    out.w[b] = s1.w[b + ((imm >> (lane * 2u64)) & 1u64)]
+                    out.w[b + 1u64] = s2.w[b + ((imm >> (lane * 2u64 + 1u64)) & 1u64)]
+                } else {
+                    let b = lane * 4u64
+                    out.set_u32(b, s1.get_u32(b + (imm & 3u64)))
+                    out.set_u32(b + 1u64, s1.get_u32(b + ((imm >> 2) & 3u64)))
+                    out.set_u32(b + 2u64, s2.get_u32(b + ((imm >> 4) & 3u64)))
+                    out.set_u32(b + 3u64, s2.get_u32(b + ((imm >> 6) & 3u64)))
+                }
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        .Vmovsldup | .Vmovshdup | .Vmovddup => {
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let eb: u64 = if mn == .Vmovddup { 8u64 } else { 4u64 }
+            let mask = op_mask_raw(st, insn)
+            let src_bytes = if mn == .Vmovddup && vl == 16u64 { 8u64 } else { vl }
+            let src = load_vec_src(cpu, st, insn, 1, src_bytes, eb, mask, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = Zmm.zero()
+            if mn == .Vmovddup {
+                for i in 0u64..(vl >> 4) {
+                    let v = src.w[i * 2u64]
+                    out.w[i * 2u64] = v
+                    out.w[i * 2u64 + 1u64] = v
+                }
+            } else {
+                let off: u64 = if mn == .Vmovshdup { 1u64 } else { 0u64 }
+                for i in 0u64..(vl >> 3) {
+                    let v = src.get_u32(i * 2u64 + off)
+                    out.set_u32(i * 2u64, v)
+                    out.set_u32(i * 2u64 + 1u64, v)
+                }
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        .Vcvtph2ps | .Vcvtps2ph => {
+            let mask = op_mask_raw(st, insn)
+            let flags: u32 = 0u32
+            if mn == .Vcvtph2ps {
+                let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+                let vl = vec_bytes_of(op0.reg)
+                let lanes = vl >> 2
+                let src = load_vec_src(cpu, st, insn, 1, lanes * 2u64, 2u64, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+                let out = Zmm.zero()
+                for i in 0u64..lanes {
+                    if ((mask >> i) & 1u64) == 0u64 { continue }
+                    let (r, f) = x86_avx.f16_to_f32_mxcsr(src.get_u16(i))
+                    out.set_u32(i, r)
+                    flags |= f
+                }
+                commit_mxcsr(mut cpu, insn, flags)
+                commit_masked_vec(mut cpu, mut st, dst, vl, 4u64, insn, out)
+            } else {
+                let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+                let vl = vec_bytes_of(op1.reg)
+                let lanes = vl >> 2
+                let src = read_zmm(cpu, st, si)
+                let imm = (op2.imm & 0xFFu64).to_u8()
+                let out = Zmm.zero()
+                for i in 0u64..lanes {
+                    if ((mask >> i) & 1u64) == 0u64 { continue }
+                    let (r, f) = x86_avx.f32_to_f16_mxcsr(src.get_u32(i), imm, mx)
+                    out.set_u16(i, r)
+                    flags |= f
+                }
+                commit_mxcsr(mut cpu, insn, flags)
+                if op0.kind == .Reg {
+                    let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+                    let prev = read_zmm(cpu, st, dst)
+                    let merged = mask_merge(prev, out, 2u64, lanes, mask, is_zeroing(insn))
+                    write_zmm_vl(mut cpu, mut st, dst, vec_bytes_of(op0.reg), merged)
+                } else {
+                    store_vec_dst(cpu, insn, 0, lanes * 2u64, 2u64, mask, false, out, next_ip, cfg) catch { e => return .Fault(e) }
+                }
+            }
+            .Handled
+        }
+        .Vrcp14ps | .Vrcp14pd | .Vrcp14ss | .Vrcp14sd
+        | .Vrsqrt14ps | .Vrsqrt14pd | .Vrsqrt14ss | .Vrsqrt14sd => {
+            let is_f64 = mn == .Vrcp14pd || mn == .Vrcp14sd || mn == .Vrsqrt14pd || mn == .Vrsqrt14sd
+            let is_scalar = mn == .Vrcp14ss || mn == .Vrcp14sd || mn == .Vrsqrt14ss || mn == .Vrsqrt14sd
+            let is_rsqrt = mn == .Vrsqrt14ps || mn == .Vrsqrt14pd || mn == .Vrsqrt14ss || mn == .Vrsqrt14sd
+            let eb: u64 = if is_f64 { 8u64 } else { 4u64 }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = if is_scalar { 16u64 } else { vec_bytes_of(op0.reg) }
+            let mask = op_mask_raw(st, insn)
+            let s_idx: u8 = if is_scalar { 2u8 } else { 1u8 }
+            let src = load_vec_src(cpu, st, insn, s_idx, if is_scalar { eb } else { vl }, eb, if is_scalar { mask & 1u64 } else { mask }, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = if is_scalar {
+                let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+                read_zmm(cpu, st, s1i)
+            } else {
+                Zmm.zero()
+            }
+            let lanes = if is_scalar { 1u64 } else { vl / eb }
+            for i in 0u64..lanes {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                if is_f64 {
+                    let x = src.get_u64(i)
+                    let (denom, _) = if is_rsqrt { x86_avx.fp_sqrt64_mxcsr(x, mx) } else { (x, 0u32) }
+                    let (r, _) = x86_avx.fp_bin64_mxcsr(3u8, std.f64.to_bits(1.0f64), denom, mx)
+                    out.set_u64(i, r)
+                } else {
+                    let x = src.get_u32(i)
+                    let (denom, _) = if is_rsqrt { x86_avx.fp_sqrt32_mxcsr(x, mx) } else { (x, 0u32) }
+                    let (r, _) = x86_avx.fp_bin32_mxcsr(3u8, std.f32.to_bits(1.0f32), denom, mx)
+                    out.set_u32(i, r)
+                }
+            }
+            if is_scalar {
+                if (mask & 1u64) == 0u64 {
+                    set_lane(mut out, eb, 0u64, if is_zeroing(insn) { 0u64 } else { get_lane(read_zmm(cpu, st, dst), eb, 0u64) })
+                }
+                write_zmm_vl(mut cpu, mut st, dst, 16u64, out)
+            } else {
+                commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            }
+            .Handled
+        }
+        _ => .Unimplemented
+    }
+}

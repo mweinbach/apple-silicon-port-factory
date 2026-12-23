@@ -1,0 +1,216 @@
+/// Unit tests for `x86_avx512`: state aliasing, raw round-trip, VEX opmasks,
+/// AMD XOP `vprotd`/`vprotq`, AVX-512VL 128-bit min/max qword, IFMA52, masking,
+/// fault suppression, alignment `#GP`, static rounding, SAE, and `vfpclass`.
+namespace x86_avx512
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c = raw[i]
+        if c == ' ' || c == '_' {
+            i += 1u64
+        } else {
+            let hi = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10u8 } else { c - 'A' + 10u8 }
+            let d = raw[i + 1u64]
+            let lo = if d >= '0' && d <= '9' { d - '0' } else if d >= 'a' && d <= 'f' { d - 'a' + 10u8 } else { d - 'A' + 10u8 }
+            out.push((hi << 4) | lo)
+            i += 2u64
+        }
+    }
+    out
+}
+
+priv fn dec(hex: str) -> x86_ir.DecodedInsn {
+    let b = from_hex(hex)
+    match move x86_decode_ext.decode_ir(b.view_of(), 0x401000u64) {
+        .Ok(ins) => ins
+        .Err(_) => {
+            assert false
+            x86_ir.DecodedInsn.invalid(0u64)
+        }
+    }
+}
+
+test "avx512 state aliasing raw round trip and vzeroupper" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let st = Avx512State.new()
+        let v0 = Zmm { w: [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64] }
+        let v17 = Zmm { w: [10u64, 20u64, 30u64, 40u64, 50u64, 60u64, 70u64, 80u64] }
+        write_zmm_vl(mut cpu, mut st, 0u8, 64u64, v0)
+        write_zmm_vl(mut cpu, mut st, 17u8, 64u64, v17)
+        st.k[3] = 0xCAFE_BABE_1234_5678u64
+        assert cpu.xmm_get(0u8) == (1u64, 2u64)
+        assert cpu.ymm_hi_get(0u8) == (3u64, 4u64)
+        assert cpu.jx.zmm_hi_dirty == 1u16
+        assert st.zmm_hi_dirty_mask() == 1u16
+        assert read_zmm(cpu, st, 0u8) == v0
+        assert read_zmm(cpu, st, 17u8) == v17
+
+        // Raw serialize/deserialize
+        let plen = port_guest_mem.page_size()
+        let .Ok(page) = try port_guest_mem.vm_alloc(0u64, plen, port_guest_mem.PROT_RW, false) else { assert false; return }
+        assert page != 0u64
+        defer { let _ = try port_guest_mem.vm_free(page, plen) }
+        assert (try write_avx512_raw(page + 3u64, st)).is_ok()
+        let .Ok(back) = try read_avx512_raw(page + 3u64) else { assert false; return }
+        assert back == st
+
+        // Clear zmm_hi preserves zmm16..31 and k0..k7
+        clear_all_zmm_hi(mut cpu, mut st)
+        assert cpu.jx.zmm_hi_dirty == 0u16
+        assert read_zmm(cpu, st, 0u8).w[4] == 0u64
+        assert read_zmm(cpu, st, 0u8).w[0] == 1u64
+        assert read_zmm(cpu, st, 17u8) == v17
+        assert st.k[3] == 0xCAFE_BABE_1234_5678u64
+    }
+}
+
+test "vex opmask ops and flags" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let st = Avx512State.new()
+        cpu.write_gpr(.RAX, 0xFFFF_1234u64)
+        assert step_avx512(mut cpu, mut st, dec("c5 f8 92 c8")) == .Handled // kmovw k1, eax
+        assert st.k[1] == 0x1234u64
+        cpu.write_gpr(.RAX, 0xDEAD_BEEF_FFFF_FFFFu64)
+        assert step_avx512(mut cpu, mut st, dec("c5 f8 93 c1")) == .Handled // kmovw eax, k1
+        assert cpu.read_gpr(.RAX) == 0x1234u64
+
+        st.k[2] = 0x0F0Fu64
+        st.k[3] = 0x00FFu64
+        assert step_avx512(mut cpu, mut st, dec("c5 ec 41 cb")) == .Handled // kandw k1, k2, k3
+        assert st.k[1] == 0x000Fu64
+        assert step_avx512(mut cpu, mut st, dec("c5 ec 42 cb")) == .Handled // kandnw k1, k2, k3
+        assert st.k[1] == 0x00F0u64
+        assert step_avx512(mut cpu, mut st, dec("c5 ec 45 cb")) == .Handled // korw k1, k2, k3
+        assert st.k[1] == 0x0FFFu64
+        assert step_avx512(mut cpu, mut st, dec("c5 ec 46 cb")) == .Handled // kxnorw k1, k2, k3
+        assert st.k[1] == 0xF00Fu64
+        assert step_avx512(mut cpu, mut st, dec("c5 ec 4a cb")) == .Handled // kaddw k1, k2, k3
+        assert st.k[1] == 0x100Eu64
+        assert step_avx512(mut cpu, mut st, dec("c5 f8 44 ca")) == .Handled // knotw k1, k2
+        assert st.k[1] == 0xF0F0u64
+        assert step_avx512(mut cpu, mut st, dec("c5 ed 4b cb")) == .Handled // kunpckbw k1, k2, k3
+        assert st.k[1] == 0x0FFFu64
+        assert step_avx512(mut cpu, mut st, dec("c4 e3 f9 32 ca 03")) == .Handled // kshiftlw k1, k2, 3
+        assert st.k[1] == 0x7878u64
+
+        // kortestw: all ones -> CF=1, ZF=0; both zero -> ZF=1, CF=0
+        st.k[1] = 0xAA55u64
+        st.k[2] = 0x55AAu64
+        assert step_avx512(mut cpu, mut st, dec("c5 f8 98 ca")) == .Handled
+        assert (cpu.rflags() & RFLAGS_CF) != 0u32 && (cpu.rflags() & RFLAGS_ZF) == 0u32
+        st.k[1] = 0u64
+        st.k[2] = 0u64
+        assert step_avx512(mut cpu, mut st, dec("c5 f8 98 ca")) == .Handled
+        assert (cpu.rflags() & RFLAGS_ZF) != 0u32 && (cpu.rflags() & RFLAGS_CF) == 0u32
+
+        // ktestw: subset -> (~k1 & k2) == 0 -> CF=1
+        st.k[1] = 0x00FFu64
+        st.k[2] = 0x000Fu64
+        assert step_avx512(mut cpu, mut st, dec("c5 f8 99 ca")) == .Handled
+        assert (cpu.rflags() & RFLAGS_CF) != 0u32 && (cpu.rflags() & RFLAGS_ZF) == 0u32
+    }
+}
+
+test "evex vpminuq vpmaxuq vpminsq vpmaxsq and broadcast fault suppression" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let st = Avx512State.new()
+        let a = Zmm { w: [0xFFFF_FFFF_FFFF_FFFFu64, 5u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64] }
+        let b = Zmm { w: [10u64, 0xFFFF_FFFF_FFFF_FFFEu64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        write_zmm_vl(mut cpu, mut st, 1u8, 64u64, a)
+        write_zmm_vl(mut cpu, mut st, 0u8, 16u64, b)
+        // vpminuq xmm1, xmm1, xmm0 (exact EVEX-128 encoding; zeroes upper lanes)
+        assert step_avx512(mut cpu, mut st, dec("62 f2 f5 08 3b c8")) == .Handled
+        let r = read_zmm(cpu, st, 1u8)
+        assert r.w[0] == 10u64 && r.w[1] == 5u64 && r.w[2] == 0u64 && r.w[4] == 0u64
+
+        write_zmm_vl(mut cpu, mut st, 1u8, 16u64, a)
+        assert step_avx512(mut cpu, mut st, dec("62 f2 f5 08 3f c8")) == .Handled // vpmaxuq
+        assert read_zmm(cpu, st, 1u8).w[0] == 0xFFFF_FFFF_FFFF_FFFFu64
+
+        write_zmm_vl(mut cpu, mut st, 1u8, 16u64, a)
+        assert step_avx512(mut cpu, mut st, dec("62 f2 f5 08 39 c8")) == .Handled // vpminsq
+        assert read_zmm(cpu, st, 1u8).w[0] == 0xFFFF_FFFF_FFFF_FFFFu64
+        assert read_zmm(cpu, st, 1u8).w[1] == 0xFFFF_FFFF_FFFF_FFFEu64
+
+        write_zmm_vl(mut cpu, mut st, 1u8, 16u64, a)
+        assert step_avx512(mut cpu, mut st, dec("62 f2 f5 08 3d c8")) == .Handled // vpmaxsq
+        assert read_zmm(cpu, st, 1u8).w[0] == 10u64 && read_zmm(cpu, st, 1u8).w[1] == 5u64
+
+        // Fault suppression: vpminuq zmm17{k2}{z}, zmm18, [rax+8]{1to8} with rax=0 and k2=0!
+        cpu.write_gpr(.RAX, 0u64)
+        st.k[2] = 0u64
+        write_zmm_vl(mut cpu, mut st, 17u8, 64u64, Zmm { w: [7u64; 8] })
+        assert step_avx512(mut cpu, mut st, dec("62 e2 ed d2 3b 48 01")) == .Handled
+        assert read_zmm(cpu, st, 17u8) == Zmm.zero()
+
+        // Same instruction with live page, k2 = 0b0000_0101, broadcast value = 3
+        let plen = port_guest_mem.page_size()
+        let .Ok(page) = try port_guest_mem.vm_alloc(0u64, plen, port_guest_mem.PROT_RW, false) else { assert false; return }
+        assert page != 0u64
+        defer { let _ = try port_guest_mem.vm_free(page, plen) }
+        assert (try port_guest_mem.wr_u64(page + 8u64, 3u64)).is_ok()
+        cpu.write_gpr(.RAX, page)
+        st.k[2] = 0x05u64
+        write_zmm_vl(mut cpu, mut st, 18u8, 64u64, Zmm { w: [1u64, 9u64, 9u64, 9u64, 9u64, 9u64, 9u64, 9u64] })
+        assert step_avx512(mut cpu, mut st, dec("62 e2 ed d2 3b 48 01")) == .Handled
+        let out = read_zmm(cpu, st, 17u8)
+        assert out.w[0] == 1u64 && out.w[1] == 0u64 && out.w[2] == 3u64 && out.w[3] == 0u64
+
+        // Alignment #GP on unaligned vmovdqa32 zmm1, [rax+0x40]
+        cpu.write_gpr(.RAX, page + 4u64)
+        assert step_avx512(mut cpu, mut st, dec("62 f1 7d 48 6f 48 01")) == .Fault(.Alignment)
+    }
+}
+
+test "evex ifma52 ternlog shufi xop compress expand and fp rounding sae" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let st = Avx512State.new()
+        // vpmadd52luq / vpmadd52huq with (1<<40) * (1<<40) = 1<<80
+        let v = Zmm { w: [1u64 << 40, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        write_zmm_vl(mut cpu, mut st, 1u8, 64u64, Zmm { w: [5u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] })
+        write_zmm_vl(mut cpu, mut st, 2u8, 64u64, v)
+        write_zmm_vl(mut cpu, mut st, 3u8, 64u64, v)
+        assert step_avx512(mut cpu, mut st, dec("62 f2 ed 48 b4 cb")) == .Handled // luq: lo 52 bits = 0 -> acc+0 = 5
+        assert read_zmm(cpu, st, 1u8).w[0] == 5u64
+        assert step_avx512(mut cpu, mut st, dec("62 f2 ed 48 b5 cb")) == .Handled // huq: (1<<80)>>52 = 1<<28
+        assert read_zmm(cpu, st, 1u8).w[0] == 5u64 + (1u64 << 28)
+
+        // vpternlogq zmm1, zmm2, zmm3, 0x96 (3-way XOR)
+        write_zmm_vl(mut cpu, mut st, 1u8, 64u64, Zmm { w: [0xF0F0u64; 8] })
+        write_zmm_vl(mut cpu, mut st, 2u8, 64u64, Zmm { w: [0x0FF0u64; 8] })
+        write_zmm_vl(mut cpu, mut st, 3u8, 64u64, Zmm { w: [0x00FFu64; 8] })
+        assert step_avx512(mut cpu, mut st, dec("62 f3 ed 48 25 cb 96")) == .Handled
+        assert read_zmm(cpu, st, 1u8).w[0] == (0xF0F0u64 ^ 0x0FF0u64 ^ 0x00FFu64)
+
+        // XOP vprotd xmm1, xmm2, 5 and variable signed negative count
+        write_zmm_vl(mut cpu, mut st, 2u8, 16u64, Zmm { w: [0x8000_0001u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] })
+        assert step_avx512(mut cpu, mut st, dec("8f e8 78 c2 ca 05")) == .Handled
+        assert read_zmm(cpu, st, 1u8).get_u32(0u64) == 0x0000_0030u32
+        write_zmm_vl(mut cpu, mut st, 3u8, 16u64, Zmm { w: [0xFFu64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }) // -1 -> rotr 1
+        assert step_avx512(mut cpu, mut st, dec("8f e9 60 92 ca")) == .Handled
+        assert read_zmm(cpu, st, 1u8).get_u32(0u64) == 0xC000_0000u32
+
+        // Static rounding + SAE: vaddps zmm1, zmm2, zmm3, {rz-sae}
+        cpu.set_mxcsr(0x1F80u32)
+        let one = std.f32.to_bits(1.0f32).to_u64()
+        let tiny = 0x0000_0001u64
+        write_zmm_vl(mut cpu, mut st, 2u8, 64u64, Zmm { w: [one; 8] })
+        write_zmm_vl(mut cpu, mut st, 3u8, 64u64, Zmm { w: [tiny; 8] })
+        assert step_avx512(mut cpu, mut st, dec("62 f1 6c 78 58 cb")) == .Handled
+        assert read_zmm(cpu, st, 1u8).get_u32(0u64) == one.to_u32()
+        // SAE must suppress PE flag!
+        assert (cpu.mxcsr() & x86_avx.MXCSR_PE) == 0u32
+
+        // vfpclassps k1, zmm2, 0x01 (qNaN)
+        write_zmm_vl(mut cpu, mut st, 2u8, 64u64, Zmm { w: [0x7FC0_0000u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] })
+        assert step_avx512(mut cpu, mut st, dec("62 f3 7d 48 66 ca 01")) == .Handled
+        assert st.k[1] == 1u64
+    }
+}

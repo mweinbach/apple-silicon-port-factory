@@ -19,6 +19,7 @@ priv const BP_OFF_CPU: u64 = 0x200u64
 priv const BP_OFF_PKT: u64 = 0x600u64
 priv const BP_OFF_STACK_ARGS: u64 = 0x700u64
 priv const BP_OFF_X87: u64 = 0x1000u64
+priv const BP_OFF_AVX512: u64 = 0x1100u64
 priv const BP_MIN_BYTES: u64 = 0x2000u64
 priv const JIT_HOST_CALL_STOP_CODE: u32 = 0x7FFF_F001u32
 priv const BP_PKT_TO_CPU_DELTA: u64 = BP_OFF_PKT - BP_OFF_CPU
@@ -1231,7 +1232,7 @@ priv layer RunnerChainHooks(
             have += 1u64
         }
         if have > 0u64 {
-            if (try x86_decode_mini.decode(buf[0..have], va)) is .Ok(insn) && insn.len > 0u8 {
+            if x86_decode_ext.decode_ir(buf[0..have], va) is .Ok(insn) && insn.len > 0u8 {
                 return std.u64.wrapping_add(va, insn.len.to_u64())
             }
         }
@@ -2699,6 +2700,16 @@ priv fn run_guest_call_jit(
                 attached_x87 = false
             }
         }
+        let avx_addr = x87_addr + (BP_OFF_AVX512 - BP_OFF_X87)
+        let attached_avx = cpu.jx.avx512_state == 0u64
+        if attached_avx {
+            let avx_copy = eng.avx512_state()
+            if (try x86_avx512.write_avx512_raw(avx_addr, avx_copy)).is_ok() {
+                cpu.jx.avx512_state = avx_addr
+            } else {
+                attached_avx = false
+            }
+        }
         let burst = x86_exec.JitRunner.run_burst(
             mut cpu,
             ictx,
@@ -2713,6 +2724,12 @@ priv fn run_guest_call_jit(
                 eng.set_x87_state(move st)
             }
             cpu.jx.x87_state = 0u64
+        }
+        if attached_avx && cpu.jx.avx512_state == avx_addr {
+            if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
+                eng.set_avx512_state(move ast)
+            }
+            cpu.jx.avx512_state = 0u64
         }
         put_slot(h.jit_engine, move eng)
 
@@ -2916,6 +2933,15 @@ priv fn run_guest_call(
             attached_x87 = false
         }
     }
+    let avx_addr = page.0 + BP_OFF_AVX512
+    let attached_avx = cpu.jx.avx512_state == 0u64
+    if attached_avx {
+        if (try x86_avx512.write_avx512_raw(avx_addr, x86_avx512.Avx512State.new())).is_ok() {
+            cpu.jx.avx512_state = avx_addr
+        } else {
+            attached_avx = false
+        }
+    }
     let saved_tls = x86_exec.SavedTls.capture()
     let prev_rsp = std.sync.Shared.with_mutex(h.meta) { mut m => m.active_rsp }
     let call_ctx = x86_exec.CallCtx.new(teb, sentinel, DEFAULT_MAX_STEPS, entry_rip)
@@ -2924,6 +2950,9 @@ priv fn run_guest_call(
     defer {
         if attached_x87 && cpu.jx.x87_state == x87_addr {
             cpu.jx.x87_state = 0u64
+        }
+        if attached_avx && cpu.jx.avx512_state == avx_addr {
+            cpu.jx.avx512_state = 0u64
         }
         saved_tls.restore()
         std.sync.Shared.with_mutex(h.meta) { mut m => m.active_rsp = prev_rsp }

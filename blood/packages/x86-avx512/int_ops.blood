@@ -1,0 +1,970 @@
+/// EVEX packed integer, move, bitwise, ternary, rotate/shift, broadcast, shuffle,
+/// permute, insert/extract, compare/test, mask-convert, IFMA52, VNNI, CD, VPOPCNTDQ,
+/// and compress/expand execution.
+namespace x86_avx512
+
+priv fn sat_i8(v: i64) -> u64 {
+    if v > 127i64 { 127u64 } else if v < -128i64 { 0x80u64 } else { v.to_i8().to_u8().to_u64() }
+}
+
+priv fn sat_i16(v: i64) -> u64 {
+    if v > 32767i64 { 32767u64 } else if v < -32768i64 { 0x8000u64 } else { v.to_i16().to_u16().to_u64() }
+}
+
+priv fn sat_i32(v: i64) -> u64 {
+    if v > 2147483647i64 { 0x7FFF_FFFFu64 } else if v < -2147483648i64 { 0x8000_0000u64 } else { v.to_i32().to_u32().to_u64() }
+}
+
+priv fn sat_u(v: i64, maxv: u64) -> u64 {
+    if v < 0i64 { 0u64 } else { let u = v.cast_unsigned(); if u > maxv { maxv } else { u } }
+}
+
+priv fn sext(v: u64, eb: u64) -> i64 {
+    match eb {
+        1u64 => v.to_u8().to_i8().to_i64()
+        2u64 => v.to_u16().to_i16().to_i64()
+        4u64 => v.to_u32().to_i32().to_i64()
+        _ => v.cast_signed()
+    }
+}
+
+priv fn eval_int_pred(a: u64, b: u64, eb: u64, signed: bool, pred: u8) -> bool {
+    let lt = if signed { sext(a, eb) < sext(b, eb) } else { a < b }
+    let eq = a == b
+    match pred & 7u8 {
+        0u8 => eq
+        1u8 => lt
+        2u8 => lt || eq
+        3u8 => false
+        4u8 => !eq
+        5u8 => !lt
+        6u8 => !(lt || eq)
+        _ => true
+    }
+}
+
+priv fn ternlog_word(a: u64, b: u64, c: u64, imm: u8) -> u64 {
+    let out: u64 = 0u64
+    let na = std.u64.MAX ^ a
+    let nb = std.u64.MAX ^ b
+    let nc = std.u64.MAX ^ c
+    if (imm & 0x01u8) != 0u8 { out |= na & nb & nc }
+    if (imm & 0x02u8) != 0u8 { out |= na & nb & c }
+    if (imm & 0x04u8) != 0u8 { out |= na & b & nc }
+    if (imm & 0x08u8) != 0u8 { out |= na & b & c }
+    if (imm & 0x10u8) != 0u8 { out |= a & nb & nc }
+    if (imm & 0x20u8) != 0u8 { out |= a & nb & c }
+    if (imm & 0x40u8) != 0u8 { out |= a & b & nc }
+    if (imm & 0x80u8) != 0u8 { out |= a & b & c }
+    out
+}
+
+priv fn commit_masked_vec(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    dst: u8,
+    vl: u64,
+    eb: u64,
+    insn: x86_ir.DecodedInsn,
+    computed: Zmm,
+) {
+    let prev = read_zmm(cpu, st, dst)
+    let mask = op_mask_raw(st, insn)
+    let res = mask_merge(prev, computed, eb, vl / eb, mask, is_zeroing(insn))
+    write_zmm_vl(mut cpu, mut st, dst, vl, res)
+}
+
+@overflow(wrap)
+priv fn exec_evex_bin_int(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    insn: x86_ir.DecodedInsn,
+    eb: u64,
+    next_ip: u64,
+    cfg: Avx512Config,
+) -> Avx512StepResult needs { port_guest_mem.GuestMemSys } {
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    if op0.kind != .Reg || op1.kind != .Reg { return .Unimplemented }
+    let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+    let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+    let vl = vec_bytes_of(op0.reg)
+    let lanes = vl / eb
+    let mask = op_mask_raw(st, insn)
+    let s1 = read_zmm(cpu, st, s1i)
+    let s2 = load_vec_src(cpu, st, insn, 2, vl, eb, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+    let mn = insn.mnemonic
+    let out = Zmm.zero()
+    let lmask = lane_count_mask(eb * 8u64)
+    for i in 0u64..lanes {
+        if ((mask >> i) & 1u64) == 0u64 { continue }
+        let a = get_lane(s1, eb, i)
+        let b = get_lane(s2, eb, i)
+        let r: u64 = match mn {
+            .Vpandd | .Vpandq | .Vandps | .Vandpd => a & b
+            .Vpandnd | .Vpandnq | .Vandnps | .Vandnpd => (std.u64.MAX ^ a) & b
+            .Vpord | .Vporq | .Vorps | .Vorpd => a | b
+            .Vpxord | .Vpxorq | .Vxorps | .Vxorpd => a ^ b
+            .Vpaddb | .Vpaddw | .Vpaddd | .Vpaddq => (a + b) & lmask
+            .Vpsubb | .Vpsubw | .Vpsubd | .Vpsubq => (a - b) & lmask
+            .Vpaddsb => sat_i8(sext(a, 1u64) + sext(b, 1u64))
+            .Vpaddsw => sat_i16(sext(a, 2u64) + sext(b, 2u64))
+            .Vpaddusb => sat_u((a + b).cast_signed(), 255u64)
+            .Vpaddusw => sat_u((a + b).cast_signed(), 65535u64)
+            .Vpsubsb => sat_i8(sext(a, 1u64) - sext(b, 1u64))
+            .Vpsubsw => sat_i16(sext(a, 2u64) - sext(b, 2u64))
+            .Vpsubusb => if a > b { a - b } else { 0u64 }
+            .Vpsubusw => if a > b { a - b } else { 0u64 }
+            .Vpmullw | .Vpmulld | .Vpmullq => (a * b) & lmask
+            .Vpmulhw => ((sext(a, 2u64) * sext(b, 2u64)) >> 16).cast_unsigned() & 0xFFFFu64
+            .Vpmulhuw => ((a * b) >> 16) & 0xFFFFu64
+            .Vpavgb | .Vpavgw => (a + b + 1u64) >> 1
+            .Vpminsb | .Vpminsw | .Vpminsd | .Vpminsq => if sext(a, eb) < sext(b, eb) { a } else { b }
+            .Vpmaxsb | .Vpmaxsw | .Vpmaxsd | .Vpmaxsq => if sext(a, eb) > sext(b, eb) { a } else { b }
+            .Vpminub | .Vpminuw | .Vpminud | .Vpminuq => if a < b { a } else { b }
+            .Vpmaxub | .Vpmaxuw | .Vpmaxud | .Vpmaxuq => if a > b { a } else { b }
+            .Vprolvd => rotl_u32(a.to_u32(), b).to_u64()
+            .Vprolvq => rotl_u64(a, b)
+            .Vprorvd => rotl_u32(a.to_u32(), 32u64 - (b & 31u64)).to_u64()
+            .Vprorvq => rotl_u64(a, 64u64 - (b & 63u64))
+            .Vpsllvw | .Vpsllvd | .Vpsllvq => if b >= eb * 8u64 { 0u64 } else { (a << b) & lmask }
+            .Vpsrlvw | .Vpsrlvd | .Vpsrlvq => if b >= eb * 8u64 { 0u64 } else { (a >> b) & lmask }
+            .Vpsravw | .Vpsravd | .Vpsravq => {
+                let sa = sext(a, eb)
+                let sh = if b >= eb * 8u64 { eb * 8u64 - 1u64 } else { b }
+                (sa >> sh.cast_signed()).cast_unsigned() & lmask
+            }
+            .Vpblendmb | .Vpblendmw | .Vpblendmd | .Vpblendmq | .Vblendmps | .Vblendmpd => b
+            _ => return .Unimplemented
+        }
+        set_lane(mut out, eb, i, r)
+    }
+    if mn == .Vpblendmb || mn == .Vpblendmw || mn == .Vpblendmd || mn == .Vpblendmq || mn == .Vblendmps || mn == .Vblendmpd {
+        // `vpblendm* dst{k}, s1, s2`: active lane = s2, inactive = s1 (or 0 if zeroing).
+        let res = mask_merge(s1, out, eb, lanes, mask, is_zeroing(insn))
+        write_zmm_vl(mut cpu, mut st, dst, vl, res)
+        return .Handled
+    }
+    commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+    .Handled
+}
+
+@overflow(wrap)
+priv fn exec_evex_shift_rot(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    insn: x86_ir.DecodedInsn,
+    eb: u64,
+    next_ip: u64,
+    cfg: Avx512Config,
+) -> Avx512StepResult needs { port_guest_mem.GuestMemSys } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg { return .Unimplemented }
+    let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+    let vl = vec_bytes_of(op0.reg)
+    let lanes = vl / eb
+    let mask = op_mask_raw(st, insn)
+    let op2 = insn.op(2)
+    let src = Zmm.zero()
+    let cnt: u64 = 0u64
+    if op2.kind == .Imm {
+        src = load_vec_src(cpu, st, insn, 1, vl, eb, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+        cnt = op2.imm & 0xFFu64
+    } else {
+        let .Some(s1i) = insn.op(1).reg.simd_index() else { return .Unimplemented }
+        src = read_zmm(cpu, st, s1i)
+        let cv = load_vec_src(cpu, st, insn, 2, 16u64, 8u64, std.u64.MAX, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+        cnt = cv.w[0]
+    }
+    let mn = insn.mnemonic
+    let out = Zmm.zero()
+    let bits = eb * 8u64
+    let lmask = lane_count_mask(bits)
+    for i in 0u64..lanes {
+        if ((mask >> i) & 1u64) == 0u64 { continue }
+        let a = get_lane(src, eb, i)
+        let r: u64 = match mn {
+            .Vprold => rotl_u32(a.to_u32(), cnt).to_u64()
+            .Vprolq => rotl_u64(a, cnt)
+            .Vprord => rotl_u32(a.to_u32(), 32u64 - (cnt & 31u64)).to_u64()
+            .Vprorq => rotl_u64(a, 64u64 - (cnt & 63u64))
+            .Vpsllw | .Vpslld | .Vpsllq => if cnt >= bits { 0u64 } else { (a << cnt) & lmask }
+            .Vpsrlw | .Vpsrld | .Vpsrlq => if cnt >= bits { 0u64 } else { (a >> cnt) & lmask }
+            _ => {
+                let sa = sext(a, eb)
+                let sh = if cnt >= bits { bits - 1u64 } else { cnt }
+                (sa >> sh.cast_signed()).cast_unsigned() & lmask
+            }
+        }
+        set_lane(mut out, eb, i, r)
+    }
+    commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+    .Handled
+}
+
+@overflow(wrap)
+priv fn exec_evex_int(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: Avx512Config,
+) -> Avx512StepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    let op2 = insn.op(2)
+    let op3 = insn.op(3)
+    match mn {
+        // Moves (aligned & unaligned, load/store/reg)
+        .Vmovdqa32 | .Vmovdqa64 | .Vmovdqu8 | .Vmovdqu16 | .Vmovdqu32 | .Vmovdqu64
+        | .Vmovaps | .Vmovapd | .Vmovups | .Vmovupd | .Vmovntdq | .Vmovntdqa | .Vmovntps | .Vmovntpd => {
+            let aligned = mn == .Vmovdqa32 || mn == .Vmovdqa64 || mn == .Vmovaps || mn == .Vmovapd
+                || mn == .Vmovntdq || mn == .Vmovntdqa || mn == .Vmovntps || mn == .Vmovntpd
+            let eb: u64 = match mn {
+                .Vmovdqu8 => 1u64
+                .Vmovdqu16 => 2u64
+                .Vmovdqa64 | .Vmovdqu64 | .Vmovapd | .Vmovupd | .Vmovntpd => 8u64
+                _ => 4u64
+            }
+            let mask = op_mask_raw(st, insn)
+            if op0.kind == .Reg {
+                let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+                let vl = vec_bytes_of(op0.reg)
+                let src = load_vec_src(cpu, st, insn, 1, vl, eb, mask, aligned, false, next_ip, cfg) catch { e => return .Fault(e) }
+                commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, src)
+                .Handled
+            } else if op0.kind == .Mem && op1.kind == .Reg {
+                let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+                let vl = vec_bytes_of(op1.reg)
+                let src = read_zmm(cpu, st, si)
+                store_vec_dst(cpu, insn, 0, vl, eb, mask, aligned, src, next_ip, cfg) catch { e => return .Fault(e) }
+                .Handled
+            } else {
+                .Unimplemented
+            }
+        }
+        // EVEX `vmovd` / `vmovq` (always unmasked, 128-bit zero-extending into ZMM)
+        .Vmovd | .Vmovq => {
+            let eb: u64 = if mn == .Vmovq { 8u64 } else { 4u64 }
+            let lmask = lane_count_mask(eb * 8u64)
+            if op0.kind == .Reg && op0.reg.is_xmm() {
+                let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+                let val: u64 = if op1.kind == .Reg && op1.reg.is_gpr() {
+                    cpu.read_gpr(op1.reg) & lmask
+                } else if op1.kind == .Reg && op1.reg.is_xmm() {
+                    let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+                    read_zmm(cpu, st, si).w[0] & lmask
+                } else if op1.kind == .Mem {
+                    mem_rd_elem(eff_addr(cpu, insn, 1, next_ip, cfg), eb, cfg.tso) catch { e => return .Fault(e) }
+                } else {
+                    return .Unimplemented
+                }
+                let out = Zmm.zero()
+                out.w[0] = val
+                write_zmm_vl(mut cpu, mut st, dst, 16u64, out)
+                .Handled
+            } else if op1.kind == .Reg && op1.reg.is_xmm() {
+                let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+                let val = read_zmm(cpu, st, si).w[0] & lmask
+                if op0.kind == .Reg && op0.reg.is_gpr() {
+                    cpu.write_gpr(op0.reg, val)
+                    .Handled
+                } else if op0.kind == .Mem {
+                    mem_wr_elem(eff_addr(cpu, insn, 0, next_ip, cfg), eb, val, cfg.tso) catch { e => return .Fault(e) }
+                    .Handled
+                } else {
+                    .Unimplemented
+                }
+            } else {
+                .Unimplemented
+            }
+        }
+        // Binary elementwise integer & bitwise ops
+        .Vpaddb | .Vpsubb | .Vpaddsb | .Vpaddusb | .Vpsubsb | .Vpsubusb | .Vpavgb
+        | .Vpminsb | .Vpmaxsb | .Vpminub | .Vpmaxub | .Vpblendmb => exec_evex_bin_int(mut cpu, mut st, insn, 1u64, next_ip, cfg)
+        .Vpaddw | .Vpsubw | .Vpaddsw | .Vpaddusw | .Vpsubsw | .Vpsubusw | .Vpavgw
+        | .Vpmullw | .Vpmulhw | .Vpmulhuw | .Vpminsw | .Vpmaxsw | .Vpminuw | .Vpmaxuw
+        | .Vpsllvw | .Vpsrlvw | .Vpsravw | .Vpblendmw => exec_evex_bin_int(mut cpu, mut st, insn, 2u64, next_ip, cfg)
+        .Vpandd | .Vpandnd | .Vpord | .Vpxord | .Vandps | .Vandnps | .Vorps | .Vxorps
+        | .Vpaddd | .Vpsubd | .Vpmulld | .Vpminsd | .Vpmaxsd | .Vpminud | .Vpmaxud
+        | .Vprolvd | .Vprorvd | .Vpsllvd | .Vpsrlvd | .Vpsravd | .Vpblendmd | .Vblendmps => exec_evex_bin_int(mut cpu, mut st, insn, 4u64, next_ip, cfg)
+        .Vpandq | .Vpandnq | .Vporq | .Vpxorq | .Vandpd | .Vandnpd | .Vorpd | .Vxorpd
+        | .Vpaddq | .Vpsubq | .Vpmullq | .Vpminsq | .Vpmaxsq | .Vpminuq | .Vpmaxuq
+        | .Vprolvq | .Vprorvq | .Vpsllvq | .Vpsrlvq | .Vpsravq | .Vpblendmq | .Vblendmpd => exec_evex_bin_int(mut cpu, mut st, insn, 8u64, next_ip, cfg)
+        // Shifts & rotates (imm8 or 128-bit count)
+        .Vpsllw | .Vpsrlw | .Vpsraw => exec_evex_shift_rot(mut cpu, mut st, insn, 2u64, next_ip, cfg)
+        .Vprold | .Vprord | .Vpslld | .Vpsrld | .Vpsrad => exec_evex_shift_rot(mut cpu, mut st, insn, 4u64, next_ip, cfg)
+        .Vprolq | .Vprorq | .Vpsllq | .Vpsrlq | .Vpsraq => exec_evex_shift_rot(mut cpu, mut st, insn, 8u64, next_ip, cfg)
+        // Byte shift within each 128-bit lane
+        .Vpslldq | .Vpsrldq => {
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let src = load_vec_src(cpu, st, insn, 1, vl, 1u64, std.u64.MAX, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let cnt = op2.imm & 0xFFu64
+            let out = Zmm.zero()
+            let n128 = vl >> 4
+            if cnt < 16u64 {
+                for lane in 0u64..n128 {
+                    let base = lane * 16u64
+                    for i in 0u64..16u64 {
+                        if mn == .Vpslldq {
+                            if i >= cnt { out.set_u8(base + i, src.get_u8(base + i - cnt)) }
+                        } else {
+                            if i + cnt < 16u64 { out.set_u8(base + i, src.get_u8(base + i + cnt)) }
+                        }
+                    }
+                }
+            }
+            write_zmm_vl(mut cpu, mut st, dst, vl, out)
+            .Handled
+        }
+        // `vpmuldq` / `vpmuludq` / `vpmadd52{l,h}uq` / `vpternlog{d,q}` / `vpmaddwd` / `vpdp*`
+        .Vpmuldq | .Vpmuludq => {
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, 8u64, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = Zmm.zero()
+            for i in 0u64..(vl >> 3) {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                let r = if mn == .Vpmuldq {
+                    (s1.w[i].to_u32().to_i32().to_i64() * s2.w[i].to_u32().to_i32().to_i64()).cast_unsigned()
+                } else {
+                    (s1.w[i] & 0xFFFF_FFFFu64) * (s2.w[i] & 0xFFFF_FFFFu64)
+                }
+                out.w[i] = r
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, 8u64, insn, out)
+            .Handled
+        }
+        .Vpmadd52luq | .Vpmadd52huq => {
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let mask = op_mask_raw(st, insn)
+            let acc = read_zmm(cpu, st, dst)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, 8u64, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let m52 = 0x000F_FFFF_FFFF_FFFFu64
+            let out = Zmm.zero()
+            for i in 0u64..(vl >> 3) {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                let (lo, hi) = mul_u64_wide(s1.w[i] & m52, s2.w[i] & m52)
+                let prod52 = if mn == .Vpmadd52luq { lo & m52 } else { ((hi << 12) | (lo >> 52)) & m52 }
+                out.w[i] = acc.w[i] + prod52
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, 8u64, insn, out)
+            .Handled
+        }
+        .Vpternlogd | .Vpternlogq => {
+            let eb: u64 = if mn == .Vpternlogq { 8u64 } else { 4u64 }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let mask = op_mask_raw(st, insn)
+            let a = read_zmm(cpu, st, dst)
+            let b = read_zmm(cpu, st, s1i)
+            let c = load_vec_src(cpu, st, insn, 2, vl, eb, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let imm = (op3.imm & 0xFFu64).to_u8()
+            let out = Zmm.zero()
+            let lmask = lane_count_mask(eb * 8u64)
+            for i in 0u64..(vl / eb) {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                let r = ternlog_word(get_lane(a, eb, i), get_lane(b, eb, i), get_lane(c, eb, i), imm) & lmask
+                set_lane(mut out, eb, i, r)
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        .Vpdpbusd | .Vpdpbusds | .Vpdpwssd | .Vpdpwssds => {
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let mask = op_mask_raw(st, insn)
+            let acc = read_zmm(cpu, st, dst)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, 4u64, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let sat = mn == .Vpdpbusds || mn == .Vpdpwssds
+            let is_byte = mn == .Vpdpbusd || mn == .Vpdpbusds
+            let out = Zmm.zero()
+            for i in 0u64..(vl >> 2) {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                let sum: i64 = acc.get_u32(i).to_i32().to_i64()
+                if is_byte {
+                    for k in 0u64..4u64 {
+                        sum += s1.get_u8(i * 4u64 + k).to_i64() * s2.get_u8(i * 4u64 + k).to_i8().to_i64()
+                    }
+                } else {
+                    for k in 0u64..2u64 {
+                        sum += s1.get_u16(i * 2u64 + k).to_i16().to_i64() * s2.get_u16(i * 2u64 + k).to_i16().to_i64()
+                    }
+                }
+                out.set_u32(i, if sat { sat_i32(sum).to_u32() } else { sum.to_u32() })
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, 4u64, insn, out)
+            .Handled
+        }
+        // Unary bit/abs ops (`vpabs*`, `vplzcnt*`, `vpopcnt*`, `vpconflict*`)
+        .Vpabsb | .Vpabsw | .Vpabsd | .Vpabsq | .Vplzcntd | .Vplzcntq
+        | .Vpopcntb | .Vpopcntw | .Vpopcntd | .Vpopcntq | .Vpconflictd | .Vpconflictq => {
+            let eb: u64 = match mn {
+                .Vpabsb | .Vpopcntb => 1u64
+                .Vpabsw | .Vpopcntw => 2u64
+                .Vpabsq | .Vplzcntq | .Vpopcntq | .Vpconflictq => 8u64
+                _ => 4u64
+            }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let lanes = vl / eb
+            let mask = op_mask_raw(st, insn)
+            let src = load_vec_src(cpu, st, insn, 1, vl, eb, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = Zmm.zero()
+            for i in 0u64..lanes {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                let a = get_lane(src, eb, i)
+                let r: u64 = match mn {
+                    .Vpabsb | .Vpabsw | .Vpabsd | .Vpabsq => {
+                        let sa = sext(a, eb)
+                        if sa < 0i64 { (-sa).cast_unsigned() } else { a }
+                    }
+                    .Vplzcntd | .Vplzcntq => clz_u64(a, eb * 8u64)
+                    .Vpopcntb | .Vpopcntw | .Vpopcntd | .Vpopcntq => popcnt_u64(a)
+                    _ => {
+                        let cm: u64 = 0u64
+                        for j in 0u64..i {
+                            if get_lane(src, eb, j) == a { cm |= 1u64 << j }
+                        }
+                        cm
+                    }
+                }
+                set_lane(mut out, eb, i, r)
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        // Broadcasts (scalar/GPR/subvector/mask)
+        .Vpbroadcastb | .Vpbroadcastw | .Vpbroadcastd | .Vpbroadcastq | .Vbroadcastss | .Vbroadcastsd => {
+            let eb: u64 = match mn {
+                .Vpbroadcastb => 1u64
+                .Vpbroadcastw => 2u64
+                .Vpbroadcastq | .Vbroadcastsd => 8u64
+                _ => 4u64
+            }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let lanes = vl / eb
+            let mask = op_mask_raw(st, insn)
+            let sv: u64 = if op1.kind == .Reg && op1.reg.is_gpr() {
+                cpu.read_gpr(op1.reg)
+            } else if op1.kind == .Reg {
+                let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+                read_zmm(cpu, st, si).w[0]
+            } else if op1.kind == .Mem {
+                if insn.opmask_index() != 0u8 && (mask & lane_count_mask(lanes)) == 0u64 {
+                    0u64
+                } else {
+                    mem_rd_elem(eff_addr(cpu, insn, 1, next_ip, cfg), eb, cfg.tso) catch { e => return .Fault(e) }
+                }
+            } else {
+                return .Unimplemented
+            }
+            let out = Zmm.zero()
+            for i in 0u64..lanes { set_lane(mut out, eb, i, sv) }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        .Vbroadcastf32x2 | .Vbroadcasti32x2 | .Vbroadcastf32x4 | .Vbroadcasti32x4
+        | .Vbroadcastf64x2 | .Vbroadcasti64x2 | .Vbroadcastf32x8 | .Vbroadcasti32x8
+        | .Vbroadcastf64x4 | .Vbroadcasti64x4 => {
+            let (eb, chunk): (u64, u64) = match mn {
+                .Vbroadcastf32x2 | .Vbroadcasti32x2 => (4u64, 8u64)
+                .Vbroadcastf32x4 | .Vbroadcasti32x4 => (4u64, 16u64)
+                .Vbroadcastf64x2 | .Vbroadcasti64x2 => (8u64, 16u64)
+                .Vbroadcastf32x8 | .Vbroadcasti32x8 => (4u64, 32u64)
+                _ => (8u64, 32u64)
+            }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let mask = op_mask_raw(st, insn)
+            let src = if op1.kind == .Reg {
+                let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+                read_zmm(cpu, st, si)
+            } else if insn.opmask_index() != 0u8 && (mask & lane_count_mask(vl / eb)) == 0u64 {
+                Zmm.zero()
+            } else {
+                mem_rd_bytes_full(eff_addr(cpu, insn, 1, next_ip, cfg), chunk, cfg.tso) catch { e => return .Fault(e) }
+            }
+            let out = Zmm.zero()
+            for i in 0u64..vl { out.set_u8(i, src.get_u8(i % chunk)) }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        .Vpbroadcastmb2q | .Vpbroadcastmw2d => {
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(ks) = k_idx(op1) else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let is_q = mn == .Vpbroadcastmb2q
+            let eb: u64 = if is_q { 8u64 } else { 4u64 }
+            let sv = st.k[ks] & (if is_q { 0xFFu64 } else { 0xFFFFu64 })
+            let out = Zmm.zero()
+            for i in 0u64..(vl / eb) { set_lane(mut out, eb, i, sv) }
+            write_zmm_vl(mut cpu, mut st, dst, vl, out)
+            .Handled
+        }
+        // `vpshufd`, `vpshufb`, `vpunpck{l,h}{bw,wd,dq,qdq}`
+        .Vpshufd => {
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let mask = op_mask_raw(st, insn)
+            let src = load_vec_src(cpu, st, insn, 1, vl, 4u64, mask, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let imm = op2.imm
+            let out = Zmm.zero()
+            for lane in 0u64..(vl >> 4) {
+                let b = lane * 4u64
+                for j in 0u64..4u64 {
+                    out.set_u32(b + j, src.get_u32(b + ((imm >> (j * 2u64)) & 3u64)))
+                }
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, 4u64, insn, out)
+            .Handled
+        }
+        .Vpshufb => {
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, 1u64, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = Zmm.zero()
+            for i in 0u64..vl {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                let ctl = s2.get_u8(i)
+                if (ctl & 0x80u8) == 0u8 {
+                    let base = i & (std.u64.MAX ^ 15u64)
+                    out.set_u8(i, s1.get_u8(base + (ctl & 15u8).to_u64()))
+                }
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, 1u64, insn, out)
+            .Handled
+        }
+        .Vpunpcklbw | .Vpunpckhbw | .Vpunpcklwd | .Vpunpckhwd
+        | .Vpunpckldq | .Vpunpckhdq | .Vpunpcklqdq | .Vpunpckhqdq
+        | .Vunpcklps | .Vunpckhps | .Vunpcklpd | .Vunpckhpd => {
+            let eb: u64 = match mn {
+                .Vpunpcklbw | .Vpunpckhbw => 1u64
+                .Vpunpcklwd | .Vpunpckhwd => 2u64
+                .Vpunpcklqdq | .Vpunpckhqdq | .Vunpcklpd | .Vunpckhpd => 8u64
+                _ => 4u64
+            }
+            let hi = mn == .Vpunpckhbw || mn == .Vpunpckhwd || mn == .Vpunpckhdq || mn == .Vpunpckhqdq || mn == .Vunpckhps || mn == .Vunpckhpd
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, eb, mask, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = Zmm.zero()
+            let per128 = 16u64 / eb
+            let half = per128 >> 1
+            let off = if hi { half } else { 0u64 }
+            for lane in 0u64..(vl >> 4) {
+                let b = lane * per128
+                for j in 0u64..half {
+                    set_lane(mut out, eb, b + j * 2u64, get_lane(s1, eb, b + off + j))
+                    set_lane(mut out, eb, b + j * 2u64 + 1u64, get_lane(s2, eb, b + off + j))
+                }
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        // `vshufi32x4` / `vshufi64x2` / `vshuff32x4` / `vshuff64x2`
+        .Vshufi32x4 | .Vshufi64x2 | .Vshuff32x4 | .Vshuff64x2 => {
+            let eb: u64 = if mn == .Vshufi64x2 || mn == .Vshuff64x2 { 8u64 } else { 4u64 }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, eb, mask, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let imm = op3.imm
+            let out = Zmm.zero()
+            if vl == 32u64 {
+                let a = imm & 1u64
+                let b = (imm >> 1) & 1u64
+                out.w[0] = s1.w[a * 2u64]
+                out.w[1] = s1.w[a * 2u64 + 1u64]
+                out.w[2] = s2.w[b * 2u64]
+                out.w[3] = s2.w[b * 2u64 + 1u64]
+            } else {
+                for q in 0u64..4u64 {
+                    let sel = (imm >> (q * 2u64)) & 3u64
+                    let from = if q < 2u64 { s1 } else { s2 }
+                    out.w[q * 2u64] = from.w[sel * 2u64]
+                    out.w[q * 2u64 + 1u64] = from.w[sel * 2u64 + 1u64]
+                }
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        // `vinsert{i,f}*` / `vextract{i,f}*`
+        .Vinserti32x4 | .Vinsertf32x4 | .Vinserti64x2 | .Vinsertf64x2
+        | .Vinserti32x8 | .Vinsertf32x8 | .Vinserti64x4 | .Vinsertf64x4 => {
+            let is_256 = mn == .Vinserti32x8 || mn == .Vinsertf32x8 || mn == .Vinserti64x4 || mn == .Vinsertf64x4
+            let eb: u64 = if mn == .Vinserti64x2 || mn == .Vinsertf64x2 || mn == .Vinserti64x4 || mn == .Vinsertf64x4 { 8u64 } else { 4u64 }
+            let chunk: u64 = if is_256 { 32u64 } else { 16u64 }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let s1 = read_zmm(cpu, st, s1i)
+            let sub = if op2.kind == .Reg {
+                let .Some(si) = op2.reg.simd_index() else { return .Unimplemented }
+                read_zmm(cpu, st, si)
+            } else {
+                mem_rd_bytes_full(eff_addr(cpu, insn, 2, next_ip, cfg), chunk, cfg.tso) catch { e => return .Fault(e) }
+            }
+            let sel_mask = (vl / chunk) - 1u64
+            let pos = (op3.imm & sel_mask) * (chunk >> 3)
+            let out = s1
+            for j in 0u64..(chunk >> 3) { out.w[pos + j] = sub.w[j] }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        .Vextracti32x4 | .Vextractf32x4 | .Vextracti64x2 | .Vextractf64x2
+        | .Vextracti32x8 | .Vextractf32x8 | .Vextracti64x4 | .Vextractf64x4 => {
+            let is_256 = mn == .Vextracti32x8 || mn == .Vextractf32x8 || mn == .Vextracti64x4 || mn == .Vextractf64x4
+            let eb: u64 = if mn == .Vextracti64x2 || mn == .Vextractf64x2 || mn == .Vextracti64x4 || mn == .Vextractf64x4 { 8u64 } else { 4u64 }
+            let chunk: u64 = if is_256 { 32u64 } else { 16u64 }
+            let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op1.reg)
+            let src = read_zmm(cpu, st, si)
+            let sel_mask = (vl / chunk) - 1u64
+            let pos = (op2.imm & sel_mask) * (chunk >> 3)
+            let out = Zmm.zero()
+            for j in 0u64..(chunk >> 3) { out.w[j] = src.w[pos + j] }
+            let mask = op_mask_raw(st, insn)
+            if op0.kind == .Reg {
+                let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+                commit_masked_vec(mut cpu, mut st, dst, chunk, eb, insn, out)
+            } else {
+                store_vec_dst(cpu, insn, 0, chunk, eb, mask, false, out, next_ip, cfg) catch { e => return .Fault(e) }
+            }
+            .Handled
+        }
+        // `vpermq`/`vpermpd` (imm8 or var), `vpermd`/`vpermps`/`vpermb`/`vpermw`, `vpermi2*`/`vpermt2*`, `valign{d,q}`
+        .Vpermq | .Vpermpd | .Vpermd | .Vpermps | .Vpermb | .Vpermw => {
+            let eb: u64 = match mn {
+                .Vpermb => 1u64
+                .Vpermw => 2u64
+                .Vpermd | .Vpermps => 4u64
+                _ => 8u64
+            }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let lanes = vl / eb
+            let mask = op_mask_raw(st, insn)
+            let out = Zmm.zero()
+            if (mn == .Vpermq || mn == .Vpermpd) && op2.kind == .Imm {
+                let src = load_vec_src(cpu, st, insn, 1, vl, 8u64, mask, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+                let imm = op2.imm
+                for half in 0u64..(vl >> 5) {
+                    let b = half * 4u64
+                    for j in 0u64..4u64 {
+                        out.w[b + j] = src.w[b + ((imm >> (j * 2u64)) & 3u64)]
+                    }
+                }
+            } else {
+                let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+                let idxv = read_zmm(cpu, st, s1i)
+                let src = load_vec_src(cpu, st, insn, 2, vl, eb, mask, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+                let lmask = lanes - 1u64
+                for i in 0u64..lanes {
+                    set_lane(mut out, eb, i, get_lane(src, eb, get_lane(idxv, eb, i) & lmask))
+                }
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        .Vpermi2b | .Vpermi2w | .Vpermi2d | .Vpermi2q | .Vpermi2ps | .Vpermi2pd
+        | .Vpermt2b | .Vpermt2w | .Vpermt2d | .Vpermt2q | .Vpermt2ps | .Vpermt2pd => {
+            let eb: u64 = match mn {
+                .Vpermi2b | .Vpermt2b => 1u64
+                .Vpermi2w | .Vpermt2w => 2u64
+                .Vpermi2d | .Vpermi2ps | .Vpermt2d | .Vpermt2ps => 4u64
+                _ => 8u64
+            }
+            let is_t2 = mn == .Vpermt2b || mn == .Vpermt2w || mn == .Vpermt2d || mn == .Vpermt2q || mn == .Vpermt2ps || mn == .Vpermt2pd
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let lanes = vl / eb
+            let mask = op_mask_raw(st, insn)
+            let d0 = read_zmm(cpu, st, dst)
+            let d1 = read_zmm(cpu, st, s1i)
+            let d2 = load_vec_src(cpu, st, insn, 2, vl, eb, mask, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let (idxv, t1) = if is_t2 { (d1, d0) } else { (d0, d1) }
+            let out = Zmm.zero()
+            let tmask = lanes * 2u64 - 1u64
+            for i in 0u64..lanes {
+                let sel = get_lane(idxv, eb, i) & tmask
+                let v = if sel < lanes { get_lane(t1, eb, sel) } else { get_lane(d2, eb, sel - lanes) }
+                set_lane(mut out, eb, i, v)
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        .Valignd | .Valignq => {
+            let eb: u64 = if mn == .Valignq { 8u64 } else { 4u64 }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let lanes = vl / eb
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, eb, mask, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let cnt = op3.imm & (lanes - 1u64)
+            let out = Zmm.zero()
+            for i in 0u64..lanes {
+                let pos = i + cnt
+                let v = if pos < lanes { get_lane(s2, eb, pos) } else { get_lane(s1, eb, pos - lanes) }
+                set_lane(mut out, eb, i, v)
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        // `vpmovm2*` / `vpmov*2m`
+        .Vpmovm2b | .Vpmovm2w | .Vpmovm2d | .Vpmovm2q => {
+            let eb: u64 = match mn {
+                .Vpmovm2b => 1u64
+                .Vpmovm2w => 2u64
+                .Vpmovm2d => 4u64
+                _ => 8u64
+            }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(ks) = k_idx(op1) else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let km = st.k[ks]
+            let all1 = lane_count_mask(eb * 8u64)
+            let out = Zmm.zero()
+            for i in 0u64..(vl / eb) {
+                if ((km >> i) & 1u64) != 0u64 { set_lane(mut out, eb, i, all1) }
+            }
+            write_zmm_vl(mut cpu, mut st, dst, vl, out)
+            .Handled
+        }
+        .Vpmovb2m | .Vpmovw2m | .Vpmovd2m | .Vpmovq2m => {
+            let eb: u64 = match mn {
+                .Vpmovb2m => 1u64
+                .Vpmovw2m => 2u64
+                .Vpmovd2m => 4u64
+                _ => 8u64
+            }
+            let .Some(kd) = k_idx(op0) else { return .Unimplemented }
+            let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op1.reg)
+            let src = read_zmm(cpu, st, si)
+            let sbit = eb * 8u64 - 1u64
+            let res: u64 = 0u64
+            for i in 0u64..(vl / eb) {
+                if ((get_lane(src, eb, i) >> sbit) & 1u64) != 0u64 { res |= 1u64 << i }
+            }
+            st.k[kd] = res
+            .Handled
+        }
+        // Integer compares & tests into `k`
+        .Vpcmpeqb | .Vpcmpeqw | .Vpcmpeqd | .Vpcmpeqq
+        | .Vpcmpgtb | .Vpcmpgtw | .Vpcmpgtd | .Vpcmpgtq
+        | .Vpcmpb | .Vpcmpub | .Vpcmpw | .Vpcmpuw
+        | .Vpcmpd | .Vpcmpud | .Vpcmpq | .Vpcmpuq
+        | .Vptestmb | .Vptestmw | .Vptestmd | .Vptestmq
+        | .Vptestnmb | .Vptestnmw | .Vptestnmd | .Vptestnmq => {
+            let eb: u64 = match mn {
+                .Vpcmpeqb | .Vpcmpgtb | .Vpcmpb | .Vpcmpub | .Vptestmb | .Vptestnmb => 1u64
+                .Vpcmpeqw | .Vpcmpgtw | .Vpcmpw | .Vpcmpuw | .Vptestmw | .Vptestnmw => 2u64
+                .Vpcmpeqq | .Vpcmpgtq | .Vpcmpq | .Vpcmpuq | .Vptestmq | .Vptestnmq => 8u64
+                _ => 4u64
+            }
+            let .Some(kd) = k_idx(op0) else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op1.reg)
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, eb, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let res: u64 = 0u64
+            for i in 0u64..(vl / eb) {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                let a = get_lane(s1, eb, i)
+                let b = get_lane(s2, eb, i)
+                let hit = match mn {
+                    .Vpcmpeqb | .Vpcmpeqw | .Vpcmpeqd | .Vpcmpeqq => a == b
+                    .Vpcmpgtb | .Vpcmpgtw | .Vpcmpgtd | .Vpcmpgtq => sext(a, eb) > sext(b, eb)
+                    .Vptestmb | .Vptestmw | .Vptestmd | .Vptestmq => (a & b) != 0u64
+                    .Vptestnmb | .Vptestnmw | .Vptestnmd | .Vptestnmq => (a & b) == 0u64
+                    .Vpcmpub | .Vpcmpuw | .Vpcmpud | .Vpcmpuq => eval_int_pred(a, b, eb, false, (op3.imm & 7u64).to_u8())
+                    _ => eval_int_pred(a, b, eb, true, (op3.imm & 7u64).to_u8())
+                }
+                if hit { res |= 1u64 << i }
+            }
+            st.k[kd] = res
+            .Handled
+        }
+        // `vpcompress*` / `vcompress*` / `vpexpand*` / `vexpand*`
+        .Vpcompressb | .Vpcompressw | .Vpcompressd | .Vpcompressq | .Vcompressps | .Vcompresspd => {
+            let eb: u64 = match mn {
+                .Vpcompressb => 1u64
+                .Vpcompressw => 2u64
+                .Vpcompressq | .Vcompresspd => 8u64
+                _ => 4u64
+            }
+            let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op1.reg)
+            let lanes = vl / eb
+            let mask = op_mask_raw(st, insn)
+            let src = read_zmm(cpu, st, si)
+            let k: u64 = 0u64
+            if op0.kind == .Reg {
+                let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+                let out = if is_zeroing(insn) { Zmm.zero() } else { read_zmm(cpu, st, dst) }
+                for i in 0u64..lanes {
+                    if ((mask >> i) & 1u64) != 0u64 {
+                        set_lane(mut out, eb, k, get_lane(src, eb, i))
+                        k += 1u64
+                    }
+                }
+                write_zmm_vl(mut cpu, mut st, dst, vl, out)
+            } else {
+                let addr = eff_addr(cpu, insn, 0, next_ip, cfg)
+                for i in 0u64..lanes {
+                    if ((mask >> i) & 1u64) != 0u64 {
+                        mem_wr_elem(addr + k * eb, eb, get_lane(src, eb, i), cfg.tso) catch { e => return .Fault(e) }
+                        k += 1u64
+                    }
+                }
+            }
+            .Handled
+        }
+        .Vpexpandb | .Vpexpandw | .Vpexpandd | .Vpexpandq | .Vexpandps | .Vexpandpd => {
+            let eb: u64 = match mn {
+                .Vpexpandb => 1u64
+                .Vpexpandw => 2u64
+                .Vpexpandq | .Vexpandpd => 8u64
+                _ => 4u64
+            }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let lanes = vl / eb
+            let mask = op_mask_raw(st, insn)
+            let out = Zmm.zero()
+            let k: u64 = 0u64
+            if op1.kind == .Reg {
+                let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+                let src = read_zmm(cpu, st, si)
+                for i in 0u64..lanes {
+                    if ((mask >> i) & 1u64) != 0u64 {
+                        set_lane(mut out, eb, i, get_lane(src, eb, k))
+                        k += 1u64
+                    }
+                }
+            } else {
+                let addr = eff_addr(cpu, insn, 1, next_ip, cfg)
+                for i in 0u64..lanes {
+                    if ((mask >> i) & 1u64) != 0u64 {
+                        let v = mem_rd_elem(addr + k * eb, eb, cfg.tso) catch { e => return .Fault(e) }
+                        set_lane(mut out, eb, i, v)
+                        k += 1u64
+                    }
+                }
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, eb, insn, out)
+            .Handled
+        }
+        // `vpmovs{x}*` / `vpmovz{x}*` widening
+        .Vpmovsxbw | .Vpmovsxbd | .Vpmovsxbq | .Vpmovsxwd | .Vpmovsxwq | .Vpmovsxdq
+        | .Vpmovzxbw | .Vpmovzxbd | .Vpmovzxbq | .Vpmovzxwd | .Vpmovzxwq | .Vpmovzxdq => {
+            let (seb, deb, is_sx): (u64, u64, bool) = match mn {
+                .Vpmovsxbw => (1u64, 2u64, true)
+                .Vpmovsxbd => (1u64, 4u64, true)
+                .Vpmovsxbq => (1u64, 8u64, true)
+                .Vpmovsxwd => (2u64, 4u64, true)
+                .Vpmovsxwq => (2u64, 8u64, true)
+                .Vpmovsxdq => (4u64, 8u64, true)
+                .Vpmovzxbw => (1u64, 2u64, false)
+                .Vpmovzxbd => (1u64, 4u64, false)
+                .Vpmovzxbq => (1u64, 8u64, false)
+                .Vpmovzxwd => (2u64, 4u64, false)
+                .Vpmovzxwq => (2u64, 8u64, false)
+                _ => (4u64, 8u64, false)
+            }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let lanes = vl / deb
+            let mask = op_mask_raw(st, insn)
+            let src = load_vec_src(cpu, st, insn, 1, lanes * seb, seb, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = Zmm.zero()
+            for i in 0u64..lanes {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                let v = get_lane(src, seb, i)
+                set_lane(mut out, deb, i, if is_sx { sext(v, seb).cast_unsigned() } else { v })
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, deb, insn, out)
+            .Handled
+        }
+        // `vpmov*` narrowing (truncating, signed saturating, unsigned saturating)
+        .Vpmovwb | .Vpmovswb | .Vpmovuswb | .Vpmovdb | .Vpmovsdb | .Vpmovusdb
+        | .Vpmovqb | .Vpmovsqb | .Vpmovusqb | .Vpmovdw | .Vpmovsdw | .Vpmovusdw
+        | .Vpmovqw | .Vpmovsqw | .Vpmovusqw | .Vpmovqd | .Vpmovsqd | .Vpmovusqd => {
+            let (seb, deb, mode): (u64, u64, u8) = match mn {
+                .Vpmovwb => (2u64, 1u64, 0u8)
+                .Vpmovswb => (2u64, 1u64, 1u8)
+                .Vpmovuswb => (2u64, 1u64, 2u8)
+                .Vpmovdb => (4u64, 1u64, 0u8)
+                .Vpmovsdb => (4u64, 1u64, 1u8)
+                .Vpmovusdb => (4u64, 1u64, 2u8)
+                .Vpmovqb => (8u64, 1u64, 0u8)
+                .Vpmovsqb => (8u64, 1u64, 1u8)
+                .Vpmovusqb => (8u64, 1u64, 2u8)
+                .Vpmovdw => (4u64, 2u64, 0u8)
+                .Vpmovsdw => (4u64, 2u64, 1u8)
+                .Vpmovusdw => (4u64, 2u64, 2u8)
+                .Vpmovqw => (8u64, 2u64, 0u8)
+                .Vpmovsqw => (8u64, 2u64, 1u8)
+                .Vpmovusqw => (8u64, 2u64, 2u8)
+                .Vpmovqd => (8u64, 4u64, 0u8)
+                .Vpmovsqd => (8u64, 4u64, 1u8)
+                _ => (8u64, 4u64, 2u8)
+            }
+            let .Some(si) = op1.reg.simd_index() else { return .Unimplemented }
+            let svl = vec_bytes_of(op1.reg)
+            let lanes = svl / seb
+            let src = read_zmm(cpu, st, si)
+            let mask = op_mask_raw(st, insn)
+            let dmax = lane_count_mask(deb * 8u64)
+            let out = Zmm.zero()
+            for i in 0u64..lanes {
+                let v = get_lane(src, seb, i)
+                let r = match mode {
+                    0u8 => v & dmax
+                    1u8 => {
+                        let sv = sext(v, seb)
+                        if deb == 1u64 { sat_i8(sv) } else if deb == 2u64 { sat_i16(sv) } else { sat_i32(sv) }
+                    }
+                    _ => if v > dmax { dmax } else { v }
+                }
+                set_lane(mut out, deb, i, r)
+            }
+            if op0.kind == .Reg {
+                let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+                let dvl = vec_bytes_of(op0.reg)
+                let prev = read_zmm(cpu, st, dst)
+                let merged = mask_merge(prev, out, deb, lanes, mask, is_zeroing(insn))
+                write_zmm_vl(mut cpu, mut st, dst, dvl, merged)
+            } else {
+                store_vec_dst(cpu, insn, 0, lanes * deb, deb, mask, false, out, next_ip, cfg) catch { e => return .Fault(e) }
+            }
+            .Handled
+        }
+        _ => .Unimplemented
+    }
+}

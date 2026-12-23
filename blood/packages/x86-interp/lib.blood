@@ -349,6 +349,71 @@ priv fn step_core_detail(
     .None
 }
 
+priv fn is_vex_readonly_op0(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Vptest | .Vtestps | .Vtestpd | .Vucomiss | .Vucomisd | .Vcomiss | .Vcomisd
+        | .Vpcmpestri | .Vpcmpestri64 | .Vpcmpistri
+        | .Vpcmpestrm | .Vpcmpestrm64 | .Vpcmpistrm
+        | .Vmaskmovdqu => true
+        _ => false
+    }
+}
+
+priv fn is_vex_implicit_xmm0_write(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Vpcmpestrm | .Vpcmpestrm64 | .Vpcmpistrm => true
+        _ => false
+    }
+}
+
+priv fn sync_zmm_hi_after_vex_state(
+    mut cpu: x86_cpu.Cpu,
+    mut avx512: x86_avx512.Avx512State,
+    insn: x86_ir.DecodedInsn,
+) {
+    if cpu.jx.zmm_hi_dirty == 0u16 || !insn.is_vex() || insn.is_evex() {
+        return
+    }
+    let mn = insn.mnemonic
+    if mn == .Vzeroupper || mn == .Vzeroall {
+        x86_avx512.clear_all_zmm_hi(mut cpu, mut avx512)
+        return
+    }
+    if is_vex_implicit_xmm0_write(mn) {
+        x86_avx512.clear_zmm_hi_reg(mut cpu, mut avx512, 0u8)
+        return
+    }
+    if !is_vex_readonly_op0(mn) && insn.op_count > 0u8 && insn.op(0).kind == .Reg {
+        if insn.op(0).reg.simd_index() is .Some(d) && d < 16u8 {
+            x86_avx512.clear_zmm_hi_reg(mut cpu, mut avx512, d)
+        }
+    }
+}
+
+priv fn sync_zmm_hi_after_vex_raw(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+) needs { port_guest_mem.GuestMemSys } {
+    if cpu.jx.zmm_hi_dirty == 0u16 || !insn.is_vex() || insn.is_evex() {
+        return
+    }
+    let addr = cpu.jx.avx512_state
+    let mn = insn.mnemonic
+    if mn == .Vzeroupper || mn == .Vzeroall {
+        x86_avx512.clear_raw_all_zmm_hi(mut cpu, addr)
+        return
+    }
+    if is_vex_implicit_xmm0_write(mn) {
+        x86_avx512.clear_raw_zmm_hi_reg(mut cpu, addr, 0u8)
+        return
+    }
+    if !is_vex_readonly_op0(mn) && insn.op_count > 0u8 && insn.op(0).kind == .Reg {
+        if insn.op(0).reg.simd_index() is .Some(d) && d < 16u8 {
+            x86_avx512.clear_raw_zmm_hi_reg(mut cpu, addr, d)
+        }
+    }
+}
+
 /// Execute a single decoded instruction with full fault precision (`DivideByZero` vs
 /// `DivideOverflow` and `GeneralProtection`), without host-target interception.
 /// x87 instructions operate on `cpu.jx.x87_state` when non-zero.
@@ -370,9 +435,22 @@ pub fn step_detail_with(
     is_host_target: u64 -> bool,
 ) -> StepStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     if step_core_detail(mut cpu, insn, ctx, is_host_target)? is .Some(stop) {
+        if stop == .Step {
+            sync_zmm_hi_after_vex_raw(mut cpu, insn)
+        }
         return stop
     }
     let cur_ip = insn.ip
+    let avx_addr = cpu.jx.avx512_state
+    if avx_addr != 0u64 && x86_avx512.is_avx512_or_xop(insn) {
+        let avx_st = x86_avx512.read_avx512_raw(avx_addr)?
+        if exec_avx512_on_state(mut cpu, mut avx_st, insn, cur_ip, ctx)? is .Some(stop) {
+            if stop == .Step {
+                x86_avx512.write_avx512_raw(avx_addr, avx_st)?
+            }
+            return stop
+        }
+    }
     let x87_addr = cpu.jx.x87_state
     if x87_addr != 0u64 && !insn.is_vex() && !insn.is_evex() && is_x87_mnemonic(insn.mnemonic) {
         let x87 = read_x87_raw(x87_addr)?
@@ -393,6 +471,43 @@ pub fn step_detail_with(
     .Unimplemented { rip: cur_ip, mnemonic: insn.mnemonic }
 }
 
+/// Execute a single decoded instruction against explicit caller-owned `x87` and
+/// `avx512` register files with full fault precision and VEX/EVEX `zmm_hi` zeroing.
+pub fn step_detail_with_ext(
+    mut cpu: x86_cpu.Cpu,
+    mut x87: x86_cpu.X87State,
+    mut avx512: x86_avx512.Avx512State,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+    is_host_target: u64 -> bool,
+) -> StepStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if step_core_detail(mut cpu, insn, ctx, is_host_target)? is .Some(stop) {
+        if stop == .Step {
+            sync_zmm_hi_after_vex_state(mut cpu, mut avx512, insn)
+        }
+        return stop
+    }
+    let cur_ip = insn.ip
+    if x86_avx512.is_avx512_or_xop(insn) {
+        if exec_avx512_on_state(mut cpu, mut avx512, insn, cur_ip, ctx)? is .Some(stop) {
+            return stop
+        }
+    }
+    match exec_x87_on_state(mut cpu, mut x87, insn, ctx)? {
+        .Handled => {
+            cpu.rip = insn.next_ip()
+            return .Step
+        }
+        .AlignmentFault => {
+            cpu.rip = cur_ip
+            return .GeneralProtection { rip: cur_ip }
+        }
+        .Unhandled => {}
+    }
+    cpu.rip = cur_ip
+    .Unimplemented { rip: cur_ip, mnemonic: insn.mnemonic }
+}
+
 /// Execute a single decoded instruction against an explicit caller-owned `x87`
 /// register file (ignoring `cpu.jx.x87_state`) with full fault precision.
 pub fn step_detail_with_x87(
@@ -403,6 +518,9 @@ pub fn step_detail_with_x87(
     is_host_target: u64 -> bool,
 ) -> StepStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     if step_core_detail(mut cpu, insn, ctx, is_host_target)? is .Some(stop) {
+        if stop == .Step {
+            sync_zmm_hi_after_vex_raw(mut cpu, insn)
+        }
         return stop
     }
     let cur_ip = insn.ip

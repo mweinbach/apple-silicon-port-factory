@@ -447,7 +447,22 @@ test "avx avx2 fma3 f16c bmi sse42 aes pclmul wiring and fault mapping" {
         cpu.write_vec(5u8, .Vex256, 0x6374_6F72_5D53_475Du64, 0x7B5B_5465_7374_5665u64, 0x7777u64, 0x8888u64)
         cpu.xmm_set(6u8, 0x5B47_7565_726F_6E5Du64, 0x4869_2853_6861_7929u64)
         assert step_detail(mut cpu, mk3(.Pclmulqdq, op_r(.XMM5), op_r(.XMM6), op_i8(0u8)), ctx)? == .Step
+        assert cpu.xmm_get(5u8) == (0x9296_33D5_D36F_0451u64, 0x1D4D_84C8_5C34_40C0u64)
         assert cpu.ymm_get(5u8) == (0x9296_33D5_D36F_0451u64, 0x1D4D_84C8_5C34_40C0u64, 0x7777u64, 0x8888u64)
+
+        // AVX-512 step_detail_with_ext + vzeroupper clears zmm0..15 upper halves while keeping zmm16..31.
+        let x87 = x86_cpu.X87State.new()
+        let avx = x86_avx512.Avx512State.new()
+        let z0 = x86_avx512.Zmm { w: [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64] }
+        let z16 = x86_avx512.Zmm { w: [9u64; 8] }
+        x86_avx512.write_zmm_vl(mut cpu, mut avx, 0u8, 64u64, z0)
+        x86_avx512.write_zmm_vl(mut cpu, mut avx, 16u8, 64u64, z16)
+        assert cpu.jx.zmm_hi_dirty == 1u16
+        assert step_detail_with_ext(mut cpu, mut x87, mut avx, with_flag(mk0(.Vzeroupper), x86_ir.InsnFlags.VEX), ctx) { _ => false }? == .Step
+        assert cpu.jx.zmm_hi_dirty == 0u16
+        assert x86_avx512.read_zmm(cpu, avx, 0u8).w[4] == 0u64
+        assert x86_avx512.read_zmm(cpu, avx, 0u8).w[0] == 1u64
+        assert x86_avx512.read_zmm(cpu, avx, 16u8) == z16
         cpu.write_vec(7u8, .Vex256, 0u64, 0u64, 0x9999u64, 0xAAAAu64)
         cpu.xmm_set(5u8, 0x6374_6F72_5D53_475Du64, 0x7B5B_5465_7374_5665u64)
         assert step_detail(mut cpu, with_flag(mk4(.Vpclmulqdq, op_r(.XMM7), op_r(.XMM5), op_r(.XMM6), op_i8(0u8)), x86_ir.InsnFlags.VEX), ctx)? == .Step

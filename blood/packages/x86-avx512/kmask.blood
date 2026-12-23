@@ -1,0 +1,194 @@
+/// VEX-encoded opmask (`k0..k7`) and AMD XOP (`vprot{b,w,d,q}`) execution.
+namespace x86_avx512
+
+priv fn k_idx(op: x86_ir.Operand) -> Option<u64> {
+    if op.kind != .Reg || !op.reg.is_k() { return .None }
+    .Some(op.reg.index().to_u64())
+}
+
+priv fn kmask_bits_for(mn: x86_ir.Mnemonic) -> u64 {
+    match mn {
+        .Kmovb | .Kandb | .Kandnb | .Korb | .Kxnorb | .Kxorb | .Kaddb
+        | .Knotb | .Kortestb | .Ktestb | .Kshiftlb | .Kshiftrb => 8u64
+        .Kmovw | .Kandw | .Kandnw | .Korw | .Kxnorw | .Kxorw | .Kaddw
+        | .Knotw | .Kortestw | .Ktestw | .Kshiftlw | .Kshiftrw => 16u64
+        .Kmovd | .Kandd | .Kandnd | .Kord | .Kxnord | .Kxord | .Kaddd
+        | .Knotd | .Kortestd | .Ktestd | .Kshiftld | .Kshiftrd => 32u64
+        _ => 64u64
+    }
+}
+
+priv fn set_zf_cf(mut cpu: x86_cpu.Cpu, zf: bool, cf: bool) {
+    let f = cpu.rflags() & (std.u32.MAX ^ RFLAGS_OSZAPC)
+    if zf { f |= RFLAGS_ZF }
+    if cf { f |= RFLAGS_CF }
+    cpu.set_rflags(f)
+}
+
+@overflow(wrap)
+priv fn exec_kmask(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: Avx512Config,
+) -> Avx512StepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    let wbits = kmask_bits_for(mn)
+    let wmask = lane_count_mask(wbits)
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    let op2 = insn.op(2)
+    match mn {
+        .Kmovb | .Kmovw | .Kmovd | .Kmovq => {
+            let eb = wbits >> 3
+            if k_idx(op0) is .Some(kd) {
+                let val: u64 = if k_idx(op1) is .Some(ks) {
+                    st.k[ks] & wmask
+                } else if op1.kind == .Reg && op1.reg.is_gpr() {
+                    cpu.read_gpr(op1.reg) & wmask
+                } else if op1.kind == .Mem {
+                    let addr = eff_addr(cpu, insn, 1, next_ip, cfg)
+                    mem_rd_elem(addr, eb, cfg.tso) catch { e => return .Fault(e) }
+                } else {
+                    return .Unimplemented
+                }
+                st.k[kd] = val & wmask
+                .Handled
+            } else if k_idx(op1) is .Some(ks) {
+                let val = st.k[ks] & wmask
+                if op0.kind == .Reg && op0.reg.is_gpr() {
+                    cpu.write_gpr(op0.reg, val)
+                    .Handled
+                } else if op0.kind == .Mem {
+                    let addr = eff_addr(cpu, insn, 0, next_ip, cfg)
+                    mem_wr_elem(addr, eb, val, cfg.tso) catch { e => return .Fault(e) }
+                    .Handled
+                } else {
+                    .Unimplemented
+                }
+            } else {
+                .Unimplemented
+            }
+        }
+        .Kandb | .Kandw | .Kandd | .Kandq
+        | .Kandnb | .Kandnw | .Kandnd | .Kandnq
+        | .Korb | .Korw | .Kord | .Korq
+        | .Kxnorb | .Kxnorw | .Kxnord | .Kxnorq
+        | .Kxorb | .Kxorw | .Kxord | .Kxorq
+        | .Kaddb | .Kaddw | .Kaddd | .Kaddq => {
+            let .Some(kd) = k_idx(op0) else { return .Unimplemented }
+            let .Some(k1) = k_idx(op1) else { return .Unimplemented }
+            let .Some(k2) = k_idx(op2) else { return .Unimplemented }
+            let a = st.k[k1] & wmask
+            let b = st.k[k2] & wmask
+            let r = match mn {
+                .Kandb | .Kandw | .Kandd | .Kandq => a & b
+                .Kandnb | .Kandnw | .Kandnd | .Kandnq => (std.u64.MAX ^ a) & b
+                .Korb | .Korw | .Kord | .Korq => a | b
+                .Kxnorb | .Kxnorw | .Kxnord | .Kxnorq => std.u64.MAX ^ (a ^ b)
+                .Kxorb | .Kxorw | .Kxord | .Kxorq => a ^ b
+                _ => a + b
+            }
+            st.k[kd] = r & wmask
+            .Handled
+        }
+        .Knotb | .Knotw | .Knotd | .Knotq => {
+            let .Some(kd) = k_idx(op0) else { return .Unimplemented }
+            let .Some(ks) = k_idx(op1) else { return .Unimplemented }
+            st.k[kd] = (std.u64.MAX ^ st.k[ks]) & wmask
+            .Handled
+        }
+        .Kunpckbw | .Kunpckwd | .Kunpckdq => {
+            let .Some(kd) = k_idx(op0) else { return .Unimplemented }
+            let .Some(k1) = k_idx(op1) else { return .Unimplemented }
+            let .Some(k2) = k_idx(op2) else { return .Unimplemented }
+            let half: u64 = if mn == .Kunpckbw { 8u64 } else if mn == .Kunpckwd { 16u64 } else { 32u64 }
+            let hm = lane_count_mask(half)
+            st.k[kd] = ((st.k[k1] & hm) << half) | (st.k[k2] & hm)
+            .Handled
+        }
+        .Kortestb | .Kortestw | .Kortestd | .Kortestq => {
+            let .Some(k1) = k_idx(op0) else { return .Unimplemented }
+            let .Some(k2) = k_idx(op1) else { return .Unimplemented }
+            let u = (st.k[k1] | st.k[k2]) & wmask
+            set_zf_cf(mut cpu, u == 0u64, u == wmask)
+            .Handled
+        }
+        .Ktestb | .Ktestw | .Ktestd | .Ktestq => {
+            let .Some(k1) = k_idx(op0) else { return .Unimplemented }
+            let .Some(k2) = k_idx(op1) else { return .Unimplemented }
+            let a = st.k[k1] & wmask
+            let b = st.k[k2] & wmask
+            set_zf_cf(mut cpu, (a & b) == 0u64, ((std.u64.MAX ^ a) & b) & wmask == 0u64)
+            .Handled
+        }
+        .Kshiftlb | .Kshiftlw | .Kshiftld | .Kshiftlq
+        | .Kshiftrb | .Kshiftrw | .Kshiftrd | .Kshiftrq => {
+            let .Some(kd) = k_idx(op0) else { return .Unimplemented }
+            let .Some(ks) = k_idx(op1) else { return .Unimplemented }
+            let cnt = op2.imm & 0xFFu64
+            let is_left = mn == .Kshiftlb || mn == .Kshiftlw || mn == .Kshiftld || mn == .Kshiftlq
+            if cnt >= wbits {
+                st.k[kd] = 0u64
+            } else {
+                let s = st.k[ks] & wmask
+                st.k[kd] = if is_left { (s << cnt) & wmask } else { (s >> cnt) & wmask }
+            }
+            .Handled
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn xop_rot_lane(val: u64, eb: u64, cnt_signed: i64) -> u64 {
+    let bits = eb * 8u64
+    let amt: u64 = if cnt_signed >= 0i64 {
+        cnt_signed.cast_unsigned() & (bits - 1u64)
+    } else {
+        (bits - ((-cnt_signed).cast_unsigned() & (bits - 1u64))) & (bits - 1u64)
+    }
+    match eb {
+        1u64 => rotl_u8(val.to_u8(), amt).to_u64()
+        2u64 => rotl_u16(val.to_u16(), amt).to_u64()
+        4u64 => rotl_u32(val.to_u32(), amt).to_u64()
+        _ => rotl_u64(val, amt)
+    }
+}
+
+priv fn exec_xop(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: Avx512Config,
+) -> Avx512StepResult needs { port_guest_mem.GuestMemSys } {
+    let eb: u64 = match insn.mnemonic {
+        .Vprotb => 1u64
+        .Vprotw => 2u64
+        .Vprotd => 4u64
+        .Vprotq => 8u64
+        _ => return .Unimplemented
+    }
+    let op0 = insn.op(0)
+    if op0.kind != .Reg { return .Unimplemented }
+    let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+    let src = load_vec_src(cpu, st, insn, 1, 16u64, eb, std.u64.MAX, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+    let op2 = insn.op(2)
+    let out = Zmm.zero()
+    let lanes = 16u64 / eb
+    if op2.kind == .Imm {
+        let amt = (op2.imm & 0xFFu64).cast_signed()
+        for i in 0u64..lanes {
+            set_lane(mut out, eb, i, xop_rot_lane(get_lane(src, eb, i), eb, amt))
+        }
+    } else {
+        let cntv = load_vec_src(cpu, st, insn, 2, 16u64, eb, std.u64.MAX, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+        for i in 0u64..lanes {
+            let cs = (get_lane(cntv, eb, i) & 0xFFu64).to_u8().to_i8().to_i64()
+            set_lane(mut out, eb, i, xop_rot_lane(get_lane(src, eb, i), eb, cs))
+        }
+    }
+    write_zmm_vl(mut cpu, mut st, dst, 16u64, out)
+    .Handled
+}

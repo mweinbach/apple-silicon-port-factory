@@ -613,6 +613,38 @@ priv fn is_x87_mnemonic(mn: x86_ir.Mnemonic) -> bool {
     }
 }
 
+priv fn exec_avx512_on_state(
+    mut cpu: x86_cpu.Cpu,
+    mut avx512: x86_avx512.Avx512State,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    ctx: InterpCtx,
+) -> Option<StepStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let cfg = x86_avx512.Avx512Config {
+        check_alignment: true
+        tso: ctx.tso
+        gs_base: ctx.gs_base
+        fs_base: ctx.fs_base
+    }
+    match x86_avx512.step_avx512_with(mut cpu, mut avx512, insn, cfg) {
+        .Handled => {
+            cpu.rip = insn.next_ip()
+            .Some(.Step)
+        }
+        .Unimplemented => .None
+        .Fault(.Alignment) => {
+            cpu.rip = cur_ip
+            .Some(.GeneralProtection { rip: cur_ip })
+        }
+        .Fault(.InvalidOpcode) => {
+            cpu.rip = cur_ip
+            .Some(.Ud2 { rip: cur_ip })
+        }
+        .Fault(.NullAddress) => fail .NullAddress
+        .Fault(.MemoryFault) => fail .Fault
+    }
+}
+
 priv fn exec_x87_on_state(
     mut cpu: x86_cpu.Cpu,
     mut x87: x86_cpu.X87State,
