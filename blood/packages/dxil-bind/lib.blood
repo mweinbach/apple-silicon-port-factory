@@ -359,6 +359,10 @@ pub struct OptHints {
     /// Populated strictly by `dxil-opt` when guard analysis proves non-observation;
     /// empty in `OptHints.empty()` so `dxil-emit` stays fail-closed by default.
     pub unobserved_phi_edges: Set<(u64, u64)> = Set.new()
+    /// Optional `(block, inst_index)` of a single shared-only compute barrier
+    /// (`dx.op.80` flags=9) widened to a masked rendezvous over lanes taking
+    /// block 0's direct jump to the sole empty return.
+    pub masked_rendezvous: Option<(u64, u64)> = .None
 }
 
 /// Construct an empty `OptHints` (for unoptimized emission).
@@ -372,6 +376,7 @@ pub fn OptHints.empty() -> OptHints {
         discarded_atomics: Set.new()
         scalar_locals: Map.new()
         unobserved_phi_edges: Set.new()
+        masked_rendezvous: .None
     }
 }
 
@@ -385,6 +390,7 @@ pub fn OptHints.is_empty(h: OptHints) -> bool {
         && h.discarded_atomics.is_empty()
         && h.scalar_locals.is_empty()
         && h.unobserved_phi_edges.is_empty()
+        && h.masked_rendezvous.is_none()
 }
 
 /// Record a narrowed 4-bit component read mask (`1..=15`, or `0` for dead) for SSA load `id`.

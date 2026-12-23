@@ -247,6 +247,90 @@ priv fn is_flat_pixel_input(ir: dxil_parse.Shader, inst: dxil_parse.Inst) -> boo
     false
 }
 
+priv const WAVE_GROUP_WIDTH: u32 = 32u32
+
+priv fn is_wave_group_stage(ir: dxil_parse.Shader) -> bool {
+    match ir.wave.profile {
+        .Some(p) => p.kind == .Compute || p.kind == .Mesh || p.kind == .Amplification
+        .None => false
+    }
+}
+
+priv fn wave_group_uniform(ir: dxil_parse.Shader, inst: dxil_parse.Inst) -> bool {
+    let .Dx { opcode, callee: _ } = inst.op else { return false }
+    if !is_wave_group_stage(ir) {
+        return false
+    }
+    if opcode == 112u32 {
+        return true
+    }
+    if (opcode >= 113u32 && opcode <= 116u32)
+        || (opcode >= 118u32 && opcode <= 120u32)
+        || opcode == 135u32
+    {
+        let .Some(ab) = (try port_bytes.checked_mul_u64(ir.threads[0].to_u64(), ir.threads[1].to_u64())).ok() else {
+            return false
+        }
+        let .Some(n) = (try port_bytes.checked_mul_u64(ab, ir.threads[2].to_u64())).ok() else {
+            return false
+        }
+        return n >= 1u64 && n <= WAVE_GROUP_WIDTH.to_u64()
+    }
+    false
+}
+
+priv fn masked_rendezvous(
+    ir: dxil_parse.Shader,
+    loops: Map<u64, Set<u64>>,
+    order: [u64],
+    pred: [Vec<u64>],
+    site: u64,
+) -> Option<u64> {
+    if !is_compute_shader(ir) || site == 0u64 {
+        return .None
+    }
+    for h in loops.keys_view() {
+        if loops.get_view(h) is .Some(members) && members.contains(site) {
+            return .None
+        }
+    }
+    let .Branch { cond: _, yes, no } = ir.blocks[0].exit else { return .None }
+    let end_opt: Option<u64> = .None
+    for b in order {
+        if ir.blocks[b].exit is .Return {
+            if end_opt.is_some() {
+                return .None
+            }
+            end_opt = .Some(b)
+        }
+    }
+    let .Some(end) = end_opt else { return .None }
+    if !ir.blocks[end].code.is_empty() {
+        return .None
+    }
+    let active: u64 = if yes == end && no != end {
+        no
+    } else if no == end && yes != end {
+        yes
+    } else {
+        return .None
+    }
+    let joins = dxil_parse.cfg_joins(ir.blocks, pred)
+    if !dxil_parse.cfg_dominates(joins, site, active) {
+        return .None
+    }
+    let code = ir.blocks[site].code
+    for n in 0u64..code.len() {
+        let inst = code[n]
+        if inst.op is .Dx { opcode: 80, callee: _ } && !inst.args.is_empty() {
+            if (try ir.uint(inst.args[0])) == .Ok(9u32) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
 priv fn build_conv_analysis(
     ir: dxil_parse.Shader,
     plan_opt: Option<dxil_bind.BindingPlan>,
@@ -291,7 +375,7 @@ priv fn build_conv_analysis(
             if id >= sources.len() {
                 continue
             }
-            if published.contains(id) {
+            if published.contains(id) || wave_group_uniform(ir, inst) {
                 sources[id] = .Independent
                 continue
             }
@@ -713,7 +797,7 @@ priv fn check_group_barriers(
     plan: dxil_bind.BindingPlan,
     published: Set<u64>,
     sync: [(u64, dxil_parse.Location)],
-) fails { OptError } {
+) -> Option<(u64, u64)> fails { OptError } {
     let analysis = build_conv_analysis(ir, .Some(plan.clone()), published)?
     let graph = build_fact_graph(ir, .None)?
     let base = compute_variation(ir, analysis, graph)?
@@ -723,7 +807,7 @@ priv fn check_group_barriers(
         true
     }
     if all_uniform {
-        return
+        return .None
     }
     // Split on up to 8 loop-invariant group-uniform booleans dominating a
     // potentially divergent barrier site (without rewriting the IR).
@@ -789,20 +873,26 @@ priv fn check_group_barriers(
             }
         }
         if pending[site] {
+            if sync.len() == 1u64 {
+                if masked_rendezvous(ir, analysis.loops, order, pred, site) is .Some(n) {
+                    return .Some((site, n))
+                }
+            }
             fail OptError.Unsupported(
                 "group synchronization in potentially nonuniform control flow",
             ).at(loc.to_string())
         }
     }
+    .None
 }
 
 /// Verify compute barrier and fragment implicit-derivative convergence.
 priv fn check_convergence_impl(
     ir: dxil_parse.Shader,
     plan: dxil_bind.BindingPlan,
-) fails { OptError } {
+) -> Option<(u64, u64)> fails { OptError } {
     if ir.blocks.is_empty() {
-        return
+        return .None
     }
     let sync: Vec<(u64, dxil_parse.Location)> = []
     let candidates: Map<(u64, u64, u64), Vec<u64>> = Map.new()
@@ -853,9 +943,10 @@ priv fn check_convergence_impl(
         }
     }
 
+    let split: Option<(u64, u64)> = .None
     if !sync.is_empty() {
         let published = collect_published_loads(ir, plan, candidates)?
-        check_group_barriers(ir, plan, published, sync)?
+        split = check_group_barriers(ir, plan, published, sync)?
     }
 
     if !derivs.is_empty() {
@@ -870,6 +961,7 @@ priv fn check_convergence_impl(
             }
         }
     }
+    split
 }
 
 /// Public convergence check rejecting non-uniform compute synchronizing
@@ -878,5 +970,5 @@ pub fn check_convergence(
     shader: dxil_parse.Shader,
     plan: dxil_bind.BindingPlan,
 ) fails { OptError } {
-    check_convergence_impl(shader, plan)?
+    let _ = check_convergence_impl(shader, plan)?
 }

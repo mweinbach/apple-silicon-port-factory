@@ -535,11 +535,13 @@ priv fn emit_common_body(
         let _ = unobserved_phis.insert(phi_id)
     }
     let block_texts: Vec<str> = Vec.with_capacity(shader.blocks.len())
+    let split_site: Option<(u64, str, str)> = .None
     for n in 0u64..shader.blocks.len() {
         let blk = shader.blocks[n]
         let text = std.bytes.Bytes.with_capacity(32u64 * blk.code.len() + 16u64)
         text.push_str("// block $n\n")
-        for inst in blk.code {
+        for inst_idx in 0u64..blk.code.len() {
+            let inst = blk.code[inst_idx]
             if is_value_omitted(plan, hints, inst) {
                 continue
             }
@@ -582,13 +584,28 @@ priv fn emit_common_body(
                     }
                 }
             }
-            try {
-                emit_instruction(mut text, shader, plan, hints, cfg, mut st, inst)?
-            } catch {
-                e => fail e.at(inst.loc.to_string())
+            if hints.masked_rendezvous == .Some((n, inst_idx)) {
+                let prefix_str = bytes_to_str(move text)?
+                let bar_buf = std.bytes.Bytes.new()
+                try {
+                    emit_instruction(mut bar_buf, shader, plan, hints, cfg, mut st, inst)?
+                } catch {
+                    e => fail e.at(inst.loc.to_string())
+                }
+                split_site = .Some((n, prefix_str, bytes_to_str(move bar_buf)?))
+                text = std.bytes.Bytes.new()
+            } else {
+                try {
+                    emit_instruction(mut text, shader, plan, hints, cfg, mut st, inst)?
+                } catch {
+                    e => fail e.at(inst.loc.to_string())
+                }
             }
         }
         block_texts.push(bytes_to_str(move text)?)
+    }
+    if hints.masked_rendezvous.is_some() && split_site.is_none() {
+        fail .Invalid("masked rendezvous site out of range")
     }
     let uses_wave = shader_uses_wave(shader)
     let convergent = plan.memory.group_sync
@@ -600,6 +617,7 @@ priv fn emit_common_body(
         shader,
         hints,
         block_texts,
+        split_site,
         exit_stmt,
         convergent,
         st.native_half,

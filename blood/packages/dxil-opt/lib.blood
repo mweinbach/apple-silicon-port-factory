@@ -606,7 +606,7 @@ priv fn verify_after_pass(
         .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
     }
     match (try check_convergence_impl(shader, next_plan)) {
-        .Ok(_) => {}
+        .Ok(mr) => hints.masked_rendezvous = mr
         .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
     }
     next_plan
@@ -651,7 +651,7 @@ pub fn optimize_shader(
     let scratch_hints = dxil_bind.OptHints.empty()
     let scratch_stats = OptStats.zero()
     run_select_lanes(cur_shader, cur_plan, false, mut scratch_hints, mut scratch_stats)?
-    check_convergence_impl(cur_shader, cur_plan)?
+    hints.masked_rendezvous = check_convergence_impl(cur_shader, cur_plan)?
 
     // 4. Bounded 4-round fixed-point rewrite loop (skipped if disabled).
     let run_opt = !cur_shader.disable_optimizations
@@ -828,7 +828,7 @@ pub fn analyze_hints(
             hints.record_refinement(c.choice.clone())
         }
     }
-    check_convergence_impl(shader, plan)?
+    hints.masked_rendezvous = check_convergence_impl(shader, plan)?
     let run_opt = !shader.disable_optimizations
     if run_opt && passes.dead_values {
         let live = compute_liveness(shader)

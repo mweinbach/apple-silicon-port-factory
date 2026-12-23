@@ -839,6 +839,194 @@ priv struct Observation {
     pub why: str
 }
 
+priv fn wave_only_from(ir: dxil_parse.Shader, target: u64, from: u64) -> bool {
+    for b in 0u64..ir.blocks.len() {
+        if b != from {
+            for t in ir.blocks[b].exit.targets() {
+                if t == target { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn wave_is_local_dx_op(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    block: u64,
+    id: u64,
+    want: u32,
+) -> bool {
+    if id >= defs.len() { return false }
+    let .Some((db, di)) = defs[id] else { return false }
+    db == block && ir.blocks[db].code[di].op is .Dx { opcode, callee: _ } && opcode == want
+}
+
+priv fn wave_first_takes(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    block: u64,
+    cond: u64,
+    taken: bool,
+) -> bool {
+    if cond >= defs.len() { return false }
+    let .Some((db, di)) = defs[cond] else { return false }
+    if db != block { return false }
+    let chk = ir.blocks[db].code[di]
+    match chk.op {
+        .Dx { opcode: 110, callee: _ } => taken
+        .Compare { predicate, flags: _ }
+            if (predicate == 32u32 || predicate == 33u32)
+                && taken == (predicate == 32u32)
+                && chk.args.len() == 2u64 =>
+        {
+            let x = chk.args[0]
+            let y = chk.args[1]
+            ((try ir.uint(y)) == .Ok(0u32) && wave_is_local_dx_op(ir, defs, block, x, 136u32))
+                || ((try ir.uint(x)) == .Ok(0u32) && wave_is_local_dx_op(ir, defs, block, y, 136u32))
+        }
+        _ => false
+    }
+}
+
+priv fn wave_nonempty_election(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    from: u64,
+    cond: u64,
+) -> Option<u64> {
+    if cond >= defs.len() { return .None }
+    let .Some((ab, ai)) = defs[cond] else { return .None }
+    if ab != from { return .None }
+    let and_i = ir.blocks[ab].code[ai]
+    if !(and_i.op is .Binary { code: 10, flags: _ }) || and_i.args.len() != 2u64 {
+        return .None
+    }
+    let ax = and_i.args[0]
+    let ay = and_i.args[1]
+    let test_id: u64 = if wave_is_local_dx_op(ir, defs, from, ax, 110u32) {
+        ay
+    } else if wave_is_local_dx_op(ir, defs, from, ay, 110u32) {
+        ax
+    } else {
+        return .None
+    }
+    if test_id >= defs.len() { return .None }
+    let .Some((tb, ti)) = defs[test_id] else { return .None }
+    if tb != from { return .None }
+    let chk = ir.blocks[tb].code[ti]
+    if !(chk.op is .Compare { predicate: 33, flags: _ }) || chk.args.len() != 2u64 {
+        return .None
+    }
+    let tx = chk.args[0]
+    let ty = chk.args[1]
+    let cnt_id: u64 = if (try ir.uint(tx)) == .Ok(0u32) {
+        ty
+    } else if (try ir.uint(ty)) == .Ok(0u32) {
+        tx
+    } else {
+        return .None
+    }
+    if cnt_id >= defs.len() { return .None }
+    let .Some((cb, ci)) = defs[cnt_id] else { return .None }
+    if cb != from { return .None }
+    let cnt = ir.blocks[cb].code[ci]
+    if cnt.op is .Dx { opcode: 135, callee: _ } && cnt.args.len() == 1u64 {
+        .Some(cnt.args[0])
+    } else {
+        .None
+    }
+}
+
+priv fn wave_only_selected(ir: dxil_parse.Shader, join: u64, phi: u64, keep: u64) -> bool {
+    let .Branch { cond, yes, no } = ir.blocks[join].exit else { return false }
+    if cond != keep || yes == 0u64 || yes == no || yes == join || !wave_only_from(ir, yes, join) {
+        return false
+    }
+    let guarded = make_bool_vec(ir.values.len(), false)
+    for inst in ir.blocks[join].code {
+        if inst.result is .Some(id) && id < guarded.len() {
+            let is_bcast = inst.op is .Dx { opcode: 118, callee: _ }
+                && inst.args.len() == 1u64
+                && inst.args[0] == phi
+            let is_add = inst.op is .Binary { code: 0, flags: _ }
+                && ir.values[id].ty == dxil_parse.UINT
+                && (for v in inst.args { if v < guarded.len() && guarded[v] { break true } } else { false })
+            guarded[id] = is_bcast || is_add
+        }
+    }
+    for b in 0u64..ir.blocks.len() {
+        if b == yes { continue }
+        if ir.blocks[b].exit.operand() is .Some(v) && v < guarded.len() && guarded[v] {
+            return false
+        }
+        for inst in ir.blocks[b].code {
+            let uses_g = for v in inst.args { if v < guarded.len() && guarded[v] { break true } } else { false }
+            if uses_g {
+                let ok_add = b == join
+                    && inst.op is .Binary { code: 0, flags: _ }
+                    && match inst.result { .Some(v) => v < guarded.len() && guarded[v], .None => false }
+                if !ok_add { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Port of `crates/dxil-metal/src/native_dxil/wave/leader.rs::leader_input`.
+/// Proves that an `undef` non-leader PHI input is consumed solely by an
+/// immediate `WaveReadLaneFirst` in the reconverged join block.
+priv fn wave_leader_input(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    from: u64,
+    join: u64,
+    phi_inst: dxil_parse.Inst,
+) -> bool {
+    if !is_wave_group_stage(ir) || from == join { return false }
+    let .Branch { cond, yes, no } = ir.blocks[from].exit else { return false }
+    let arm: u64 = if no == join {
+        yes
+    } else if yes == join {
+        no
+    } else {
+        return false
+    }
+    if arm == 0u64 || arm == join || arm == from { return false }
+    let .Phi(preds) = phi_inst.op else { return false }
+    if preds.len() != 2u64 || phi_inst.args.len() != 2u64 { return false }
+    let has_def_arm = (preds[0] == arm && !ir.undef(phi_inst.args[0]))
+        || (preds[1] == arm && !ir.undef(phi_inst.args[1]))
+    if !has_def_arm
+        || !(ir.blocks[arm].exit is .Jump(to) && to == join)
+        || !wave_only_from(ir, arm, from)
+    {
+        return false
+    }
+    let .Some(id) = phi_inst.result else { return false }
+    let safe_source = wave_first_takes(ir, defs, from, cond, arm == yes)
+        || (arm == yes
+            && match wave_nonempty_election(ir, defs, from, cond) {
+                .Some(keep) => wave_only_selected(ir, join, id, keep)
+                .None => false
+            })
+    if !safe_source { return false }
+    for b in 0u64..ir.blocks.len() {
+        if ir.blocks[b].exit.operand() == .Some(id) { return false }
+        for inst in ir.blocks[b].code {
+            let uses_id = for v in inst.args { if v == id { break true } } else { false }
+            if uses_id {
+                let ok_bcast = b == join
+                    && inst.op is .Dx { opcode: 118, callee: _ }
+                    && inst.args.len() == 1u64
+                    && inst.args[0] == id
+                if !ok_bcast { return false }
+            }
+        }
+    }
+    true
+}
+
 /// Analyze all unrefined `undef` PHI incoming edges in `ir`, returning the
 /// subset whose non-observation could not be proved.
 priv fn analyze_undef_phis_impl(
@@ -902,6 +1090,9 @@ priv fn analyze_undef_phis_impl(
     let pending: Vec<(u64, u64, u64)> = []
     for r in roots {
         if graph.position[r.pred] == std.u64.MAX {
+            continue
+        }
+        if wave_leader_input(ir, graph.defs, r.pred, r.block, ir.blocks[r.block].code[r.inst_idx]) {
             continue
         }
         pending.push((r.pred, r.block, r.phi_id))

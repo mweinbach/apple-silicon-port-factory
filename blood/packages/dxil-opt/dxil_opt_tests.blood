@@ -753,7 +753,10 @@ test "disable optimizations skips rewrites while enforcing convergence" {
         exit: .Branch { cond, yes: 1u64, no: 2u64 }
     })
     bad.blocks.push(dxil_parse.Block {
-        code: [mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: b_bar_fn }, [bc9])]
+        code: [
+            mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: b_bar_fn }, [bc9])
+            mk_inst(1u64, 1u64, .None, .Dx { opcode: 80u32, callee: b_bar_fn }, [bc9])
+        ]
         exit: .Jump(2u64)
     })
     bad.blocks.push(dxil_parse.Block { code: [], exit: .Return })
@@ -1004,13 +1007,21 @@ test "convergence allows uniform compute barrier and rejects divergent barrier" 
     })
     sh_bad.blocks.push(dxil_parse.Block { code: [], exit: .Return })
     let (p2, rs2, cfg2) = plan_strict(sh_bad)?
-    assert (try optimize_default(sh_bad, p2, rs2, cfg2)) is .Err(.Unsupported(_))
+    let mr_res = optimize_default(sh_bad, p2, rs2, cfg2)?
+    assert mr_res.hints.masked_rendezvous == .Some((1u64, 0u64))
 
-    // 3. Same shader with `threads = [1, 64, 1]`: axis 0 is singleton -> uniform -> accepted!
+    // 2b. Two divergent shared barriers cannot be widened to a single masked rendezvous -> rejected.
+    let sh_bad2 = sh_bad.clone()
+    sh_bad2.blocks[1].code.push(mk_inst(1u64, 1u64, .None, .Dx { opcode: 80u32, callee: b_bar }, [bc9]))
+    let (p2b, rs2b, cfg2b) = plan_strict(sh_bad2)?
+    assert (try optimize_default(sh_bad2, p2b, rs2b, cfg2b)) is .Err(.Unsupported(_))
+
+    // 3. Same shader with `threads = [1, 64, 1]`: axis 0 is singleton -> uniform -> accepted without split!
     let sh_sing = sh_bad.clone()
     sh_sing.threads = [1u32, 64u32, 1u32]
     let (p3, rs3, cfg3) = plan_strict(sh_sing)?
-    assert (try optimize_default(sh_sing, p3, rs3, cfg3)).is_ok()
+    let sing_res = optimize_default(sh_sing, p3, rs3, cfg3)?
+    assert sing_res.hints.masked_rendezvous.is_none()
 }
 
 test "convergence rejects divergent fragment implicit derivative and allows sampleLevel" {

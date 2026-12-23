@@ -546,6 +546,7 @@ priv fn emit_scoped(
     shader: dxil_parse.Shader,
     hints: dxil_bind.OptHints,
     blocks: [str],
+    split_site: Option<(u64, str, str)>,
     order: [u64],
     natural: Map<u64, Set<u64>>,
     exit_stmt: str,
@@ -569,6 +570,15 @@ priv fn emit_scoped(
             .Some(m.len())
         } else {
             .None
+        }
+        if split_site is .Some((sb, sprefix, sbarrier)) && b == sb {
+            if !active.is_empty() || header_len.is_some() || i >= skip_until {
+                fail .Invalid("masked rendezvous inside a loop or missing bypass guard")
+            }
+            push_indented(mut out, "if (_bb == ${b}u) {", depth)
+            push_indented(mut out, sprefix, depth + 1u64)
+            push_indented(mut out, "}", depth)
+            push_indented(mut out, sbarrier, depth)
         }
         if i < skip_until {
             push_indented(mut out, "if (_bb == ${b}u) {", depth)
@@ -650,6 +660,7 @@ priv fn emit_control_flow(
     shader: dxil_parse.Shader,
     hints: dxil_bind.OptHints,
     blocks: [str],
+    split_site: Option<(u64, str, str)>,
     exit_stmt: str,
     convergent: bool,
     native_half: bool,
@@ -658,7 +669,7 @@ priv fn emit_control_flow(
     let pred = try { dxil_parse.cfg_predecessors(shader.blocks)? } catch { e => fail EmitError.from_parse(e) }
     let joins = dxil_parse.cfg_joins(shader.blocks, pred)
     if dxil_parse.cfg_natural_loops(shader.blocks, order, pred) is .Some(natural) {
-        if try_emit_structured(
+        if split_site.is_none() && try_emit_structured(
             mut out,
             shader,
             hints,
@@ -671,12 +682,13 @@ priv fn emit_control_flow(
         )? {
             return .Structured
         }
-        if convergent || natural.len() <= MAX_STRUCTURED_DEPTH {
+        if split_site.is_some() || convergent || natural.len() <= MAX_STRUCTURED_DEPTH {
             emit_scoped(
                 mut out,
                 shader,
                 hints,
                 blocks,
+                split_site,
                 order,
                 natural,
                 exit_stmt,
@@ -684,6 +696,9 @@ priv fn emit_control_flow(
             )?
             return .Scoped
         }
+    }
+    if split_site.is_some() {
+        fail .Invalid("masked rendezvous requires a scoped schedule")
     }
     emit_block_selector(mut out, shader, hints, blocks, order, exit_stmt, native_half)?
     .BlockSelector
