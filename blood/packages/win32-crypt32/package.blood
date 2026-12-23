@@ -1,0 +1,40 @@
+/// `win32_crypt32`: clean-room MIT/Apache-2.0 Win32 `crypt32.dll`,
+/// `wintrust.dll`, and `secur32.dll` (with `sspicli.dll` forwarders) core
+/// backed by Apple `Security.framework` and `CoreFoundation`.
+///
+/// X.509 certificate parsing and trust-chain evaluation delegate exclusively
+/// to Apple `Security.framework` via the stateless C11 shim
+/// `native/crypt32_apple.c` (never unaudited standard-library crypto or TLS).
+/// Unimplemented cryptographic operations (`CryptProtectData`,
+/// `CryptUnprotectData`, Authenticode verification in `WinVerifyTrust`, and
+/// SSPI credential/context negotiation) fail honestly with documented Windows
+/// error/status codes and never spoof success.
+///
+/// All mutable state lives in caller-owned `Crypt32State`. Zero new
+/// `port_guest_mem` TLS or global slots are allocated; Win32 `LastError` reuses
+/// `win32_rt_base.tls_set_last_error` (fast TLS slot `3`).
+Package {
+    name: "win32_crypt32"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "pe_image" }
+        Dep { name: "win32_abi_core" }
+        Dep { name: "win32_rt_base", allow_ffi: true }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["aspf_c32_*"]
+        common: Link {
+            include_dirs: ["native"]
+        }
+        macos: Link {
+            c_sources: ["native/crypt32_apple.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra", "-Wstrict-prototypes", "-fno-common"]
+            frameworks: ["Security", "CoreFoundation"]
+        }
+    }
+}

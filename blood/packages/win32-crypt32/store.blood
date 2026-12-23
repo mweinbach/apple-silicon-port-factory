@@ -1,0 +1,1491 @@
+/// Owned `Crypt32State`, disjoint tagged `HCERTSTORE` / `PCCERT_CHAIN_CONTEXT`
+/// handles, guest-visible 40-byte Win64 `CERT_CONTEXT` allocation and
+/// refcounting, `crypt32.dll` store/chain/name APIs backed by Apple
+/// `Security.framework`, and honest `CryptProtectData` / `CryptUnprotectData`.
+namespace win32_crypt32
+
+// Encoding types (`wincrypt.h`).
+pub const X509_ASN_ENCODING: u32 = 0x0000_0001
+pub const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000
+
+// `CertOpenStore` predefined providers (`MAKEINTRESOURCE` values).
+pub const CERT_STORE_PROV_MEMORY: u64 = 2
+pub const CERT_STORE_PROV_SYSTEM_A: u64 = 9
+pub const CERT_STORE_PROV_SYSTEM_W: u64 = 10
+pub const CERT_STORE_PROV_SYSTEM: u64 = 10
+
+// `CertOpenStore` / `CertOpenSystemStore` flags.
+pub const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 0x0001_0000
+pub const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000
+pub const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 0x0000_4000
+pub const CERT_STORE_READONLY_FLAG: u32 = 0x0000_8000
+
+// `CertCloseStore` flags.
+pub const CERT_CLOSE_STORE_FORCE_FLAG: u32 = 0x0000_0001
+pub const CERT_CLOSE_STORE_CHECK_FLAG: u32 = 0x0000_0002
+
+// `CertAdd*Certificate*ToStore` dispositions.
+pub const CERT_STORE_ADD_NEW: u32 = 1
+pub const CERT_STORE_ADD_USE_EXISTING: u32 = 2
+pub const CERT_STORE_ADD_REPLACE_EXISTING: u32 = 3
+pub const CERT_STORE_ADD_ALWAYS: u32 = 4
+pub const CERT_STORE_ADD_REPLACE_EXISTING_INHERIT_PROPERTIES: u32 = 5
+pub const CERT_STORE_ADD_NEWER: u32 = 6
+pub const CERT_STORE_ADD_NEWER_INHERIT_PROPERTIES: u32 = 7
+
+// `CertFindCertificateInStore` find types (`wincrypt.h`).
+pub const CERT_FIND_ANY: u32 = 0x0000_0000
+pub const CERT_FIND_SHA1_HASH: u32 = 0x0001_0000
+pub const CERT_FIND_SUBJECT_STR_A: u32 = 0x0007_0007
+pub const CERT_FIND_SUBJECT_STR_W: u32 = 0x0008_0007
+pub const CERT_FIND_SUBJECT_STR: u32 = CERT_FIND_SUBJECT_STR_W
+pub const CERT_FIND_EXISTING: u32 = 0x000D_0000
+
+// `CertGetNameString` types and flags.
+pub const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4
+pub const CERT_NAME_FRIENDLY_DISPLAY_TYPE: u32 = 5
+pub const CERT_NAME_ISSUER_FLAG: u32 = 0x0000_0001
+
+// `CertGetCertificateChain` engines and flags.
+pub const HCCE_CURRENT_USER: u64 = 0
+pub const HCCE_LOCAL_MACHINE: u64 = 1
+pub const CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_0004
+pub const CERT_CHAIN_DISABLE_AIA: u32 = 0x0000_2000
+
+// `CertVerifyCertificateChainPolicy` predefined policy OIDs.
+pub const CERT_CHAIN_POLICY_BASE: u64 = 1
+pub const CERT_CHAIN_POLICY_AUTHENTICODE: u64 = 2
+pub const CERT_CHAIN_POLICY_AUTHENTICODE_TS: u64 = 3
+pub const CERT_CHAIN_POLICY_SSL: u64 = 4
+pub const CERT_CHAIN_POLICY_BASIC_CONSTRAINTS: u64 = 5
+pub const CERT_CHAIN_POLICY_NT_AUTH: u64 = 6
+
+/// Win64 `CERT_CONTEXT` struct size in bytes:
+/// `{ dwCertEncodingType (4), pad (4), pbCertEncoded (8), cbCertEncoded (4), pad (4), pCertInfo (8), hCertStore (8) }`.
+pub const CERT_CONTEXT_SIZE: u64 = 40
+
+priv const CERT_CONTEXT_OFF_ENCODING: u64 = 0x00
+priv const CERT_CONTEXT_OFF_PB: u64 = 0x08
+priv const CERT_CONTEXT_OFF_CB: u64 = 0x10
+priv const CERT_CONTEXT_OFF_INFO: u64 = 0x18
+priv const CERT_CONTEXT_OFF_STORE: u64 = 0x20
+
+priv const CERT_CHAIN_PARA_MIN_SIZE: u32 = 24
+priv const CERT_CHAIN_POLICY_PARA_MIN_SIZE: u32 = 16
+priv const CERT_CHAIN_POLICY_STATUS_MIN_SIZE: u32 = 24
+priv const SSL_EXTRA_POLICY_PARA_MIN_SIZE: u32 = 24
+priv const GUEST_HEAP_INIT_BYTES: u64 = 64 * 1024
+
+priv struct CertRecord {
+    ctx_va: u64
+    der_va: u64
+    encoding_type: u32
+    der: Vec<u8>
+    subject: str
+    serial: Vec<u8>
+    refcount: u64
+    store_handle: u64
+    in_store: bool
+    seq_id: u64
+}
+
+priv struct StoreRecord {
+    name: str
+    is_system: bool
+    readonly: bool
+    certs: Vec<u64>
+}
+
+priv struct ChainRecord {
+    certs: Vec<Vec<u8>>
+    anchors: Vec<Vec<u8>>
+    anchors_only: bool
+    allow_network: bool
+}
+
+/// Configurable, game-agnostic user identity returned by `GetUserNameEx{A,W}`.
+/// Never inspects host OS user/environment variables automatically.
+@derive(Eq, Show)
+pub struct UserIdentity {
+    /// Windows domain / workgroup (default `"WORKGROUP"`).
+    pub domain: str
+    /// Account name (default `"user"`).
+    pub username: str
+    /// Display name returned for `NameDisplay` (default `"user"`).
+    pub display_name: str
+    /// UPN returned for `NameUserPrincipal` (default `"user@WORKGROUP"`).
+    pub user_principal: str
+}
+
+/// Return the default non-personal `UserIdentity` (`"WORKGROUP\\user"`).
+pub fn UserIdentity.default_identity() -> UserIdentity {
+    UserIdentity {
+        domain: "WORKGROUP"
+        username: "user"
+        display_name: "user"
+        user_principal: "user@WORKGROUP"
+    }
+}
+
+/// Caller-owned state for `crypt32.dll`, `wintrust.dll`, and `secur32.dll`.
+///
+/// Allocates zero global state and zero new TLS slots. Call `destroy()` when
+/// finished to release the backing `PROT_RW` `GuestHeap` pages holding
+/// guest-visible `CERT_CONTEXT` structs and DER buffers.
+pub struct Crypt32State {
+    priv stores: win32_rt_base.HandleTable<StoreRecord>
+    priv chains: win32_rt_base.HandleTable<ChainRecord>
+    priv certs: Map<u64, CertRecord>
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv next_seq: u64
+    priv pinned_anchors: Vec<Vec<u8>>
+    priv anchors_only: bool
+    priv allow_network_fetch: bool
+    priv vfs: Option<win32_rt_base.Vfs>
+    priv identity: UserIdentity
+    priv destroyed: bool
+}
+
+/// Create a fresh, empty `Crypt32State` with default identity `"WORKGROUP\\user"`,
+/// network fetch disabled, and system anchors permitted unless overridden via
+/// `set_anchors_only(true)`.
+pub fn Crypt32State.new() -> Crypt32State {
+    Crypt32State {
+        stores: win32_rt_base.HandleTable.new()
+        chains: win32_rt_base.HandleTable.new()
+        certs: Map.new()
+        heap: .None
+        next_seq: 1
+        pinned_anchors: Vec.new()
+        anchors_only: false
+        allow_network_fetch: false
+        vfs: .None
+        identity: UserIdentity.default_identity()
+        destroyed: false
+    }
+}
+
+/// Attach a `win32_rt_base.Vfs` used by `WinVerifyTrust` to inspect PE files.
+pub fn Crypt32State.set_vfs(mut state: Crypt32State, move vfs: win32_rt_base.Vfs) {
+    state.vfs = .Some(move vfs)
+}
+
+/// Borrow the configured `Vfs`, if any.
+pub fn Crypt32State.vfs_view(state: Crypt32State) -> Option<view win32_rt_base.Vfs> from { state } {
+    match state.vfs {
+        .Some(v) => .Some(v)
+        .None => .None
+    }
+}
+
+/// Configure the non-personal user identity reported by `GetUserNameEx{A,W}`.
+pub fn Crypt32State.set_user_identity(mut state: Crypt32State, move identity: UserIdentity) {
+    state.identity = move identity
+}
+
+/// Borrow the configured `UserIdentity`.
+pub fn Crypt32State.user_identity(state: Crypt32State) -> view UserIdentity from { state } {
+    state.identity
+}
+
+/// Validate `der` via Apple `Security.framework` and pin it as an explicit
+/// trust anchor passed to `SecTrustSetAnchorCertificates` during chain verification.
+pub fn Crypt32State.pin_anchor_der(
+    mut state: Crypt32State,
+    der: [u8],
+) needs { Crypt32AppleFfi } fails { AppleCertError } {
+    if state.pinned_anchors.len() >= C32_MAX_ANCHORS {
+        fail .InvalidData
+    }
+    let _ = validate_cert_der(der)?
+    let copy = std.bytes.Bytes.with_capacity(der.len())
+    copy.push_bytes(der)
+    state.pinned_anchors.push(std.bytes.Bytes.into_vec(move copy))
+}
+
+/// Remove all explicitly pinned trust anchors.
+pub fn Crypt32State.clear_pinned_anchors(mut state: Crypt32State) {
+    state.pinned_anchors.clear()
+}
+
+/// Control whether `SecTrustSetAnchorCertificatesOnly` restricts chain trust
+/// strictly to pinned anchors (`true`) or also allows built-in macOS system
+/// roots (`false`, default).
+pub fn Crypt32State.set_anchors_only(mut state: Crypt32State, anchors_only: bool) {
+    state.anchors_only = anchors_only
+}
+
+/// Control whether `SecTrustSetNetworkFetchAllowed` may fetch OCSP/AIA data.
+/// Defaults to `false` (strictly offline).
+pub fn Crypt32State.set_allow_network_fetch(mut state: Crypt32State, allow: bool) {
+    state.allow_network_fetch = allow
+}
+
+/// Return the number of currently live `CERT_CONTEXT` records.
+pub fn Crypt32State.live_cert_count(state: Crypt32State) -> u64 {
+    state.certs.len()
+}
+
+/// Return the number of currently open `HCERTSTORE` handles.
+pub fn Crypt32State.live_store_count(state: Crypt32State) -> u64 {
+    state.stores.handle_count()
+}
+
+/// Return the number of currently open `PCCERT_CHAIN_CONTEXT` handles.
+pub fn Crypt32State.live_chain_count(state: Crypt32State) -> u64 {
+    state.chains.handle_count()
+}
+
+/// Return the current reference count of a live `CERT_CONTEXT` (`0` if invalid/freed).
+pub fn Crypt32State.cert_refcount(state: Crypt32State, ctx_va: u64) -> u64 {
+    match state.certs.get_view(ctx_va) {
+        .Some(rec) => rec.refcount
+        .None => 0
+    }
+}
+
+/// Return the serial number bytes recorded for a live `CERT_CONTEXT`.
+pub fn Crypt32State.cert_serial(state: Crypt32State, ctx_va: u64) -> Option<Vec<u8>> {
+    match state.certs.get_view(ctx_va) {
+        .Some(rec) => .Some(rec.serial.clone())
+        .None => .None
+    }
+}
+
+/// Return `true` after `destroy()` has been called.
+pub fn Crypt32State.is_destroyed(state: Crypt32State) -> bool {
+    state.destroyed
+}
+
+/// Release all backing `PROT_RW` guest-memory pages and clear all handles and
+/// certificate contexts. Idempotent.
+pub fn Crypt32State.destroy(mut state: Crypt32State) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        try {
+            h.destroy()?
+        } catch {
+            err => set_last_error(err.win32_code())
+        }
+    }
+    state.certs = Map.new()
+    state.stores = win32_rt_base.HandleTable.new()
+    state.chains = win32_rt_base.HandleTable.new()
+    state.pinned_anchors.clear()
+    state.vfs = .None
+    state.destroyed = true
+}
+
+// ---------------------------------------------------------------------------
+// Internal heap and refcounting helpers
+// ---------------------------------------------------------------------------
+
+priv fn heap_alloc_bytes(
+    mut state: Crypt32State,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    let cur = std.mem.replace(mut state.heap, .None)
+    let heap = match cur {
+        .Some(h) => move h
+        .None => {
+            match (try win32_rt_base.GuestHeap.create(win32_rt_base.HEAP_ZERO_MEMORY, GUEST_HEAP_INIT_BYTES, 0)) {
+                .Ok(h) => move h
+                .Err(e) => {
+                    set_last_error(e.win32_code())
+                    return .None
+                }
+            }
+        }
+    }
+    let res = try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size)
+    state.heap = .Some(move heap)
+    match res {
+        .Ok(va) => .Some(va)
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            .None
+        }
+    }
+}
+
+priv fn heap_free_bytes(
+    mut state: Crypt32State,
+    va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return
+    }
+    let cur = std.mem.replace(mut state.heap, .None)
+    if cur is .Some(h) {
+        let saved_err = get_last_error()
+        try {
+            h.free(va)?
+        } catch {
+            err => {
+                // Record unexpected heap errors only when no prior Win32 error is active.
+                if saved_err == ERROR_SUCCESS {
+                    set_last_error(err.win32_code())
+                }
+            }
+        }
+        state.heap = .Some(move h)
+    }
+}
+
+priv fn alloc_cert_context_record(
+    mut state: Crypt32State,
+    encoding_type: u32,
+    der: [u8],
+    subject: str,
+    serial: [u8],
+    initial_refs: u64,
+    store_handle: u64,
+    in_store: bool,
+    seq_id: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ctx_va) = heap_alloc_bytes(mut state, CERT_CONTEXT_SIZE) else { return .None }
+    let .Some(der_va) = heap_alloc_bytes(mut state, der.len()) else {
+        heap_free_bytes(mut state, ctx_va)
+        return .None
+    }
+    if !guest_write_exact(der_va, der) {
+        heap_free_bytes(mut state, der_va)
+        heap_free_bytes(mut state, ctx_va)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return .None
+    }
+    let hdr = std.bytes.Bytes.with_capacity(CERT_CONTEXT_SIZE)
+    hdr.push_u32_le(encoding_type)
+    hdr.push_u32_le(0u32)
+    hdr.push_u64_le(der_va)
+    hdr.push_u32_le(der.len().to_u32())
+    hdr.push_u32_le(0u32)
+    hdr.push_u64_le(0u64) // pCertInfo: intentionally NULL (DER parsed via Security.framework)
+    hdr.push_u64_le(store_handle)
+    if !guest_write_exact(ctx_va, hdr.view_of()) {
+        heap_free_bytes(mut state, der_va)
+        heap_free_bytes(mut state, ctx_va)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return .None
+    }
+    let der_copy = std.bytes.Bytes.with_capacity(der.len())
+    der_copy.push_bytes(der)
+    let serial_copy = std.bytes.Bytes.with_capacity(serial.len())
+    serial_copy.push_bytes(serial)
+    let rec = CertRecord {
+        ctx_va
+        der_va
+        encoding_type
+        der: std.bytes.Bytes.into_vec(move der_copy)
+        subject: subject.clone()
+        serial: std.bytes.Bytes.into_vec(move serial_copy)
+        refcount: initial_refs
+        store_handle
+        in_store
+        seq_id
+    }
+    state.certs.insert(ctx_va, move rec)
+    .Some(ctx_va)
+}
+
+priv fn destroy_cert_guest_mem(
+    mut state: Crypt32State,
+    ctx_va: u64,
+    der_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let zeros: [u8; 40] = [0u8; 40]
+    let _ = guest_write_exact(ctx_va, zeros)
+    heap_free_bytes(mut state, der_va)
+    heap_free_bytes(mut state, ctx_va)
+}
+
+priv fn bump_cert_ref(mut state: Crypt32State, ctx_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(rec) = state.certs.remove(ctx_va) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return false
+    }
+    if rec.refcount == std.u64.MAX {
+        state.certs.insert(ctx_va, move rec)
+        set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_QUOTA)
+        return false
+    }
+    rec.refcount += 1
+    state.certs.insert(ctx_va, move rec)
+    true
+}
+
+priv fn release_cert_ref(mut state: Crypt32State, ctx_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(rec) = state.certs.remove(ctx_va) else {
+        return false
+    }
+    if rec.refcount > 1 {
+        rec.refcount -= 1
+        state.certs.insert(ctx_va, move rec)
+        return true
+    }
+    let der_va = rec.der_va
+    destroy_cert_guest_mem(mut state, ctx_va, der_va)
+    true
+}
+
+priv fn slices_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_store_cert_by_der(state: Crypt32State, inner_store: u64, der: [u8]) -> Option<u64> {
+    let .Some(store) = state.stores.get(inner_store) else { return .None }
+    for ctx_va in store.certs.view_of() {
+        if state.certs.get_view(ctx_va) is .Some(rec) {
+            if slices_equal(rec.der.view_of(), der) {
+                return .Some(ctx_va)
+            }
+        }
+    }
+    .None
+}
+
+priv fn store_remove_ctx(mut state: Crypt32State, inner_store: u64, target_va: u64) -> bool {
+    let found = state.stores.get_mut(inner_store, { mut store =>
+        let kept: Vec<u64> = Vec.with_capacity(store.certs.len())
+        let removed = false
+        for va in store.certs.view_of() {
+            if !removed && va == target_va {
+                removed = true
+            } else {
+                kept.push(va)
+            }
+        }
+        store.certs = move kept
+        removed
+    })
+    found ?? false
+}
+
+priv fn store_push_ctx(mut state: Crypt32State, inner_store: u64, ctx_va: u64) -> bool {
+    let ok = state.stores.get_mut(inner_store, { mut store =>
+        store.certs.push(ctx_va)
+        true
+    })
+    ok ?? false
+}
+
+priv fn clone_der_vec(items: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(items.len())
+    for item in items {
+        let b = std.bytes.Bytes.with_capacity(item.len())
+        b.push_bytes(item.view_of())
+        out.push(std.bytes.Bytes.into_vec(move b))
+    }
+    out
+}
+
+priv fn add_validated_cert_to_store(
+    mut state: Crypt32State,
+    h_store: u64,
+    encoding_type: u32,
+    der: [u8],
+    subject: str,
+    serial: [u8],
+    disposition: u32,
+    pp_cert_context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if pp_cert_context != 0 && !checked_va_span(pp_cert_context, 8) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let .Some(inner) = untag_handle(h_store, HCERTSTORE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(store_view) = state.stores.get(inner) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if store_view.readonly {
+        set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
+        return WIN32_FALSE
+    }
+    match disposition {
+        CERT_STORE_ADD_NEWER | CERT_STORE_ADD_NEWER_INHERIT_PROPERTIES => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return WIN32_FALSE
+        }
+        CERT_STORE_ADD_NEW
+        | CERT_STORE_ADD_USE_EXISTING
+        | CERT_STORE_ADD_REPLACE_EXISTING
+        | CERT_STORE_ADD_ALWAYS
+        | CERT_STORE_ADD_REPLACE_EXISTING_INHERIT_PROPERTIES => {}
+        _ => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
+
+    let existing = find_store_cert_by_der(state, inner, der)
+    if existing is .Some(old_va) {
+        match disposition {
+            CERT_STORE_ADD_NEW => {
+                set_last_error(CRYPT_E_EXISTS)
+                return WIN32_FALSE
+            }
+            CERT_STORE_ADD_USE_EXISTING => {
+                if pp_cert_context != 0 {
+                    if !bump_cert_ref(mut state, old_va) {
+                        return WIN32_FALSE
+                    }
+                    let _ = guest_write_u64(pp_cert_context, old_va)
+                }
+                return WIN32_TRUE
+            }
+            CERT_STORE_ADD_REPLACE_EXISTING | CERT_STORE_ADD_REPLACE_EXISTING_INHERIT_PROPERTIES => {
+                let _ = store_remove_ctx(mut state, inner, old_va)
+                if state.certs.remove(old_va) is .Some(old_rec) {
+                    old_rec.in_store = false
+                    state.certs.insert(old_va, move old_rec)
+                    let _ = release_cert_ref(mut state, old_va)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let seq = state.next_seq
+    state.next_seq += 1
+    let init_refs: u64 = if pp_cert_context != 0 { 2 } else { 1 }
+    let .Some(ctx_va) = alloc_cert_context_record(
+        mut state,
+        encoding_type,
+        der,
+        subject,
+        serial,
+        init_refs,
+        h_store,
+        true,
+        seq,
+    ) else {
+        return WIN32_FALSE
+    }
+    let _ = store_push_ctx(mut state, inner, ctx_va)
+    if pp_cert_context != 0 {
+        let _ = guest_write_u64(pp_cert_context, ctx_va)
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Certificate store & context APIs (`crypt32.dll`)
+// ---------------------------------------------------------------------------
+
+/// Win32 `CertOpenStore`. Supports `CERT_STORE_PROV_MEMORY` and
+/// `CERT_STORE_PROV_SYSTEM_{A,W}` (isolated in-memory stores; does not access
+/// the host macOS Keychain silently).
+pub fn cert_open_store(
+    mut state: Crypt32State,
+    lpsz_store_provider: u64,
+    dw_encoding_type: u32,
+    h_crypt_prov: u64,
+    dw_flags: u32,
+    pv_para: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let _ = dw_encoding_type
+    let _ = h_crypt_prov
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let readonly = (dw_flags & CERT_STORE_READONLY_FLAG) != 0u32
+    let record = match lpsz_store_provider {
+        CERT_STORE_PROV_MEMORY => StoreRecord {
+            name: ""
+            is_system: false
+            readonly
+            certs: Vec.new()
+        }
+        CERT_STORE_PROV_SYSTEM_A => {
+            let name = match (try win32_rt_base.read_cstr_u8(pv_para, 1024)) {
+                .Ok(s) => s
+                .Err(e) => {
+                    set_last_error(e.win32_code())
+                    return 0
+                }
+            }
+            if name.is_empty() {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0
+            }
+            StoreRecord { name, is_system: true, readonly, certs: Vec.new() }
+        }
+        CERT_STORE_PROV_SYSTEM_W => {
+            let name = match (try win32_rt_base.read_wstr_u16(pv_para, 1024)) {
+                .Ok(s) => s
+                .Err(e) => {
+                    set_last_error(e.win32_code())
+                    return 0
+                }
+            }
+            if name.is_empty() {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0
+            }
+            StoreRecord { name, is_system: true, readonly, certs: Vec.new() }
+        }
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return 0
+        }
+    }
+    match (try state.stores.insert(.Other, move record)) {
+        .Ok(raw) => tag_handle(HCERTSTORE_TAG, raw)
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            0
+        }
+    }
+}
+
+/// Win32 `CertOpenSystemStoreA`.
+pub fn cert_open_system_store_a(
+    mut state: Crypt32State,
+    h_prov: u64,
+    sz_subsystem_protocol: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    cert_open_store(
+        mut state,
+        CERT_STORE_PROV_SYSTEM_A,
+        0u32,
+        h_prov,
+        CERT_SYSTEM_STORE_CURRENT_USER,
+        sz_subsystem_protocol,
+    )
+}
+
+/// Win32 `CertOpenSystemStoreW`.
+pub fn cert_open_system_store_w(
+    mut state: Crypt32State,
+    h_prov: u64,
+    sz_subsystem_protocol: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    cert_open_store(
+        mut state,
+        CERT_STORE_PROV_SYSTEM_W,
+        0u32,
+        h_prov,
+        CERT_SYSTEM_STORE_CURRENT_USER,
+        sz_subsystem_protocol,
+    )
+}
+
+/// Win32 `CertCloseStore`. Supports `CERT_CLOSE_STORE_CHECK_FLAG` (returns
+/// `FALSE` + `CRYPT_E_PENDING_CLOSE` when external `CERT_CONTEXT` references
+/// outlive the store) and `CERT_CLOSE_STORE_FORCE_FLAG`.
+pub fn cert_close_store(
+    mut state: Crypt32State,
+    h_cert_store: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let known = CERT_CLOSE_STORE_FORCE_FLAG | CERT_CLOSE_STORE_CHECK_FLAG
+    if (dw_flags & (std.u32.MAX ^ known)) != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(inner) = untag_handle(h_cert_store, HCERTSTORE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let closed = match (try state.stores.close(inner)) {
+        .Ok(outcome) => outcome
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return WIN32_FALSE
+        }
+    }
+    let store_certs: Vec<u64> = match closed {
+        .Destroyed { value, .. } => value.certs
+        .Released { .. } => return WIN32_TRUE
+    }
+    let force = (dw_flags & CERT_CLOSE_STORE_FORCE_FLAG) != 0u32
+    let check = (dw_flags & CERT_CLOSE_STORE_CHECK_FLAG) != 0u32
+    let had_pending = false
+    for ctx_va in store_certs.view_of() {
+        if state.certs.remove(ctx_va) is .Some(rec) {
+            let ext_refs = rec.refcount > 1
+            if ext_refs {
+                had_pending = true
+            }
+            if force || !ext_refs {
+                let der_va = rec.der_va
+                destroy_cert_guest_mem(mut state, ctx_va, der_va)
+            } else {
+                rec.in_store = false
+                rec.refcount -= 1
+                state.certs.insert(ctx_va, move rec)
+            }
+        }
+    }
+    if check && had_pending && !force {
+        set_last_error(CRYPT_E_PENDING_CLOSE)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// Win32 `CertCreateCertificateContext`. Validates `pbCertEncoded` via Apple
+/// `SecCertificateCreateWithData` and allocates a guest-visible 40-byte
+/// `CERT_CONTEXT` and copied DER buffer on `PROT_RW` guest pages.
+pub fn cert_create_certificate_context(
+    mut state: Crypt32State,
+    dw_cert_encoding_type: u32,
+    pb_cert_encoded: u64,
+    cb_cert_encoded: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if (dw_cert_encoding_type & X509_ASN_ENCODING) == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let len = cb_cert_encoded.to_u64()
+    if pb_cert_encoded == 0 || len == 0 || len > C32_MAX_DER_LEN {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let der = Vec.zeroed_u8(len)
+    if !guest_read_exact(pb_cert_encoded, mut der.view_of_mut()) {
+        set_last_error(ERROR_NOACCESS)
+        return 0
+    }
+    let info = match (try validate_cert_der(der.view_of())) {
+        .Ok(v) => v
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return 0
+        }
+    }
+    match alloc_cert_context_record(
+        mut state,
+        X509_ASN_ENCODING,
+        der.view_of(),
+        info.subject,
+        info.serial.view_of(),
+        1,
+        0,
+        false,
+        0,
+    ) {
+        .Some(va) => va
+        .None => 0
+    }
+}
+
+/// Win32 `CertAddEncodedCertificateToStore`.
+pub fn cert_add_encoded_certificate_to_store(
+    mut state: Crypt32State,
+    h_cert_store: u64,
+    dw_cert_encoding_type: u32,
+    pb_cert_encoded: u64,
+    cb_cert_encoded: u32,
+    dw_add_disposition: u32,
+    pp_cert_context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi } {
+    if (dw_cert_encoding_type & X509_ASN_ENCODING) == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let len = cb_cert_encoded.to_u64()
+    if pb_cert_encoded == 0 || len == 0 || len > C32_MAX_DER_LEN {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let der = Vec.zeroed_u8(len)
+    if !guest_read_exact(pb_cert_encoded, mut der.view_of_mut()) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let info = match (try validate_cert_der(der.view_of())) {
+        .Ok(v) => v
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return WIN32_FALSE
+        }
+    }
+    add_validated_cert_to_store(
+        mut state,
+        h_cert_store,
+        X509_ASN_ENCODING,
+        der.view_of(),
+        info.subject,
+        info.serial.view_of(),
+        dw_add_disposition,
+        pp_cert_context,
+    )
+}
+
+/// Win32 `CertAddCertificateContextToStore`.
+pub fn cert_add_certificate_context_to_store(
+    mut state: Crypt32State,
+    h_cert_store: u64,
+    p_cert_context: u64,
+    dw_add_disposition: u32,
+    pp_store_context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(src) = state.certs.get_view(p_cert_context) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let encoding = src.encoding_type
+    let der = src.der.clone()
+    let subject = src.subject.clone()
+    let serial = src.serial.clone()
+    add_validated_cert_to_store(
+        mut state,
+        h_cert_store,
+        encoding,
+        der.view_of(),
+        subject,
+        serial.view_of(),
+        dw_add_disposition,
+        pp_store_context,
+    )
+}
+
+/// Win32 `CertDeleteCertificateFromStore`. Removes the certificate from its
+/// owning store (if still present) and releases the caller's reference.
+pub fn cert_delete_certificate_from_store(
+    mut state: Crypt32State,
+    p_cert_context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(rec) = state.certs.remove(p_cert_context) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let was_in_store = rec.in_store
+    let store_handle = rec.store_handle
+    rec.in_store = false
+    state.certs.insert(p_cert_context, move rec)
+    if was_in_store {
+        if untag_handle(store_handle, HCERTSTORE_TAG) is .Some(inner) {
+            let _ = store_remove_ctx(mut state, inner, p_cert_context)
+        }
+        // Drop store's own reference.
+        let _ = release_cert_ref(mut state, p_cert_context)
+    }
+    // Always release the caller's reference per Microsoft Learn.
+    let _ = release_cert_ref(mut state, p_cert_context)
+    if !was_in_store {
+        set_last_error(CRYPT_E_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// Win32 `CertDuplicateCertificateContext`.
+pub fn cert_duplicate_certificate_context(
+    mut state: Crypt32State,
+    p_cert_context: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_cert_context == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if !bump_cert_ref(mut state, p_cert_context) {
+        return 0
+    }
+    p_cert_context
+}
+
+/// Win32 `CertFreeCertificateContext`. `NULL` returns `TRUE`; unknown/stale
+/// non-zero pointers return `FALSE` + `ERROR_INVALID_HANDLE`.
+pub fn cert_free_certificate_context(
+    mut state: Crypt32State,
+    p_cert_context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_cert_context == 0 {
+        return WIN32_TRUE
+    }
+    if !release_cert_ref(mut state, p_cert_context) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn prev_cert_seq_in_store(state: Crypt32State, h_store: u64, prev_va: u64) -> Option<u64> {
+    if prev_va == 0 {
+        return .Some(0)
+    }
+    let .Some(rec) = state.certs.get_view(prev_va) else { return .None }
+    if rec.store_handle != h_store {
+        return .None
+    }
+    .Some(rec.seq_id)
+}
+
+/// Win32 `CertEnumCertificatesInStore`. Always frees a valid non-null
+/// `pPrevCertContext` (even at end-of-store) per Microsoft Learn.
+pub fn cert_enum_certificates_in_store(
+    mut state: Crypt32State,
+    h_cert_store: u64,
+    p_prev_cert_context: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(inner) = untag_handle(h_cert_store, HCERTSTORE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if !state.stores.is_live(inner) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let min_seq = match prev_cert_seq_in_store(state, h_cert_store, p_prev_cert_context) {
+        .Some(s) => s
+        .None => {
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 0
+        }
+    }
+    let next_va: u64 = 0
+    if state.stores.get(inner) is .Some(store) {
+        for va in store.certs.view_of() {
+            if state.certs.get_view(va) is .Some(rec) {
+                if rec.seq_id > min_seq {
+                    next_va = va
+                    break
+                }
+            }
+        }
+    }
+    if next_va != 0 {
+        if !bump_cert_ref(mut state, next_va) {
+            if p_prev_cert_context != 0 {
+                let _ = release_cert_ref(mut state, p_prev_cert_context)
+            }
+            return 0
+        }
+    }
+    if p_prev_cert_context != 0 {
+        let _ = release_cert_ref(mut state, p_prev_cert_context)
+    }
+    if next_va == 0 {
+        set_last_error(CRYPT_E_NOT_FOUND)
+    }
+    next_va
+}
+
+/// Win32 `CertFindCertificateInStore`. Supports `CERT_FIND_ANY`,
+/// `CERT_FIND_EXISTING`, and `CERT_FIND_SUBJECT_STR_{A,W}`; other find types
+/// (including `CERT_FIND_SHA1_HASH`) return `NULL` + `ERROR_NOT_SUPPORTED`.
+pub fn cert_find_certificate_in_store(
+    mut state: Crypt32State,
+    h_cert_store: u64,
+    dw_cert_encoding_type: u32,
+    dw_find_flags: u32,
+    dw_find_type: u32,
+    pv_find_para: u64,
+    p_prev_cert_context: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let _ = dw_cert_encoding_type
+    let _ = dw_find_flags
+    let .Some(inner) = untag_handle(h_cert_store, HCERTSTORE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if !state.stores.is_live(inner) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let min_seq = match prev_cert_seq_in_store(state, h_cert_store, p_prev_cert_context) {
+        .Some(s) => s
+        .None => {
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 0
+        }
+    }
+
+    let target_der: Option<Vec<u8>> = .None
+    let target_subj: Option<str> = .None
+    match dw_find_type {
+        CERT_FIND_ANY => {}
+        CERT_FIND_EXISTING => {
+            let .Some(ref_rec) = state.certs.get_view(pv_find_para) else {
+                if p_prev_cert_context != 0 {
+                    let _ = release_cert_ref(mut state, p_prev_cert_context)
+                }
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0
+            }
+            target_der = .Some(ref_rec.der.clone())
+        }
+        CERT_FIND_SUBJECT_STR_A => {
+            let s = match (try win32_rt_base.read_cstr_u8(pv_find_para, 4096)) {
+                .Ok(v) => v
+                .Err(e) => {
+                    if p_prev_cert_context != 0 {
+                        let _ = release_cert_ref(mut state, p_prev_cert_context)
+                    }
+                    set_last_error(e.win32_code())
+                    return 0
+                }
+            }
+            target_subj = .Some(move s)
+        }
+        CERT_FIND_SUBJECT_STR_W => {
+            let s = match (try win32_rt_base.read_wstr_u16(pv_find_para, 4096)) {
+                .Ok(v) => v
+                .Err(e) => {
+                    if p_prev_cert_context != 0 {
+                        let _ = release_cert_ref(mut state, p_prev_cert_context)
+                    }
+                    set_last_error(e.win32_code())
+                    return 0
+                }
+            }
+            target_subj = .Some(move s)
+        }
+        _ => {
+            if p_prev_cert_context != 0 {
+                let _ = release_cert_ref(mut state, p_prev_cert_context)
+            }
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return 0
+        }
+    }
+
+    let found_va: u64 = 0
+    if state.stores.get(inner) is .Some(store) {
+        for va in store.certs.view_of() {
+            let .Some(rec) = state.certs.get_view(va) else { continue }
+            if rec.seq_id <= min_seq {
+                continue
+            }
+            let matched = match dw_find_type {
+                CERT_FIND_ANY => true
+                CERT_FIND_EXISTING => match target_der {
+                    .Some(td) => slices_equal(rec.der.view_of(), td.view_of())
+                    .None => false
+                }
+                CERT_FIND_SUBJECT_STR_A | CERT_FIND_SUBJECT_STR_W => match target_subj {
+                    .Some(ts) => ascii_contains_ignore_case(rec.subject, ts)
+                    .None => false
+                }
+                _ => false
+            }
+            if matched {
+                found_va = va
+                break
+            }
+        }
+    }
+    if found_va != 0 {
+        if !bump_cert_ref(mut state, found_va) {
+            if p_prev_cert_context != 0 {
+                let _ = release_cert_ref(mut state, p_prev_cert_context)
+            }
+            return 0
+        }
+    }
+    if p_prev_cert_context != 0 {
+        let _ = release_cert_ref(mut state, p_prev_cert_context)
+    }
+    if found_va == 0 {
+        set_last_error(CRYPT_E_NOT_FOUND)
+    }
+    found_va
+}
+
+priv fn cert_get_name_string_impl(
+    state: Crypt32State,
+    p_cert_context: u64,
+    dw_type: u32,
+    dw_flags: u32,
+    pv_type_para: u64,
+    psz_name_string: u64,
+    cch_name_string: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let _ = pv_type_para
+    if (dw_flags & CERT_NAME_ISSUER_FLAG) != 0u32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u32
+    }
+    if dw_type != CERT_NAME_SIMPLE_DISPLAY_TYPE && dw_type != CERT_NAME_FRIENDLY_DISPLAY_TYPE {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let .Some(rec) = state.certs.get_view(p_cert_context) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let text = rec.subject
+    if psz_name_string == 0 || cch_name_string == 0u32 {
+        let units = if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
+        let req = units + 1
+        return if req > std.u32.MAX.to_u64() { std.u32.MAX } else { req.to_u32() }
+    }
+    let cap = cch_name_string.to_u64()
+    if wide {
+        match (try win32_rt_base.write_wstr_u16_trunc(psz_name_string, cap, text)) {
+            .Ok(out) => (out.written + 1).to_u32()
+            .Err(e) => {
+                set_last_error(e.win32_code())
+                0u32
+            }
+        }
+    } else {
+        match (try win32_rt_base.write_cstr_u8_trunc(psz_name_string, cap, text)) {
+            .Ok(out) => (out.written + 1).to_u32()
+            .Err(e) => {
+                set_last_error(e.win32_code())
+                0u32
+            }
+        }
+    }
+}
+
+/// Win32 `CertGetNameStringA`. Supports `CERT_NAME_SIMPLE_DISPLAY_TYPE` and
+/// `CERT_NAME_FRIENDLY_DISPLAY_TYPE` using `SecCertificateCopySubjectSummary`.
+/// Returns byte count INCLUDING the trailing NUL (or `0` on error).
+pub fn cert_get_name_string_a(
+    state: Crypt32State,
+    p_cert_context: u64,
+    dw_type: u32,
+    dw_flags: u32,
+    pv_type_para: u64,
+    psz_name_string: u64,
+    cch_name_string: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    cert_get_name_string_impl(state, p_cert_context, dw_type, dw_flags, pv_type_para, psz_name_string, cch_name_string, false)
+}
+
+/// Win32 `CertGetNameStringW`. Supports `CERT_NAME_SIMPLE_DISPLAY_TYPE` and
+/// `CERT_NAME_FRIENDLY_DISPLAY_TYPE` using `SecCertificateCopySubjectSummary`.
+/// Returns UTF-16 code-unit count INCLUDING the trailing NUL (or `0` on error).
+pub fn cert_get_name_string_w(
+    state: Crypt32State,
+    p_cert_context: u64,
+    dw_type: u32,
+    dw_flags: u32,
+    pv_type_para: u64,
+    psz_name_string: u64,
+    cch_name_string: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    cert_get_name_string_impl(state, p_cert_context, dw_type, dw_flags, pv_type_para, psz_name_string, cch_name_string, true)
+}
+
+// ---------------------------------------------------------------------------
+// Certificate chain construction & policy verification (`SecTrust`)
+// ---------------------------------------------------------------------------
+
+/// Win32 `CertGetCertificateChain`. Captures the leaf certificate, optional
+/// intermediate certificates from `hAdditionalStore`, and the state's pinned
+/// anchors into a tagged `PCCERT_CHAIN_CONTEXT` handle (`0x4B` tag).
+pub fn cert_get_certificate_chain(
+    mut state: Crypt32State,
+    h_chain_engine: u64,
+    p_cert_context: u64,
+    p_time: u64,
+    h_additional_store: u64,
+    p_chain_para: u64,
+    dw_flags: u32,
+    pv_reserved: u64,
+    pp_chain_context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if pv_reserved != 0 || pp_chain_context == 0 || !checked_va_span(pp_chain_context, 8) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if h_chain_engine != HCCE_CURRENT_USER && h_chain_engine != HCCE_LOCAL_MACHINE {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if p_time != 0 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    if p_chain_para != 0 {
+        let .Some(cb) = guest_read_u32(p_chain_para) else {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        if cb < CERT_CHAIN_PARA_MIN_SIZE {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
+    let .Some(leaf) = state.certs.get_view(p_cert_context) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let leaf_der = leaf.der.clone()
+    let chain_certs: Vec<Vec<u8>> = Vec.new()
+    chain_certs.push(leaf_der.clone())
+
+    if h_additional_store != 0 {
+        let .Some(inner) = untag_handle(h_additional_store, HCERTSTORE_TAG) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        let .Some(store) = state.stores.get(inner) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        for va in store.certs.view_of() {
+            if chain_certs.len() >= C32_MAX_CHAIN {
+                break
+            }
+            if state.certs.get_view(va) is .Some(rec) {
+                if !slices_equal(rec.der.view_of(), leaf_der.view_of()) {
+                    chain_certs.push(rec.der.clone())
+                }
+            }
+        }
+    }
+
+    let disable_net = (dw_flags & (CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AIA)) != 0u32
+    let record = ChainRecord {
+        certs: move chain_certs
+        anchors: clone_der_vec(state.pinned_anchors.view_of())
+        anchors_only: state.anchors_only
+        allow_network: state.allow_network_fetch && !disable_net
+    }
+    match (try state.chains.insert(.Other, move record)) {
+        .Ok(raw) => {
+            let handle = tag_handle(HCERTCHAIN_TAG, raw)
+            let _ = guest_write_u64(pp_chain_context, handle)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            WIN32_FALSE
+        }
+    }
+}
+
+/// Win32 `CertFreeCertificateChain`. Returns `true` if `pChainContext` was
+/// `NULL` or a live chain handle that was freed, `false` for invalid/stale
+/// non-zero handles (setting `ERROR_INVALID_HANDLE`).
+pub fn cert_free_certificate_chain(
+    mut state: Crypt32State,
+    p_chain_context: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if p_chain_context == 0 {
+        return true
+    }
+    let .Some(inner) = untag_handle(p_chain_context, HCERTCHAIN_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return false
+    }
+    match (try state.chains.close(inner)) {
+        .Ok(_) => true
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            false
+        }
+    }
+}
+
+priv fn map_osstatus_to_cert_error(osstatus: i32) -> u32 {
+    match osstatus {
+        ERR_SEC_CERTIFICATE_EXPIRED | ERR_SEC_CERTIFICATE_NOT_VALID_YET => CERT_E_EXPIRED
+        ERR_SEC_CERTIFICATE_VALIDITY_PERIOD_TOO_LONG => CERT_E_VALIDITYPERIODNESTING
+        ERR_SEC_CERTIFICATE_REVOKED => CERT_E_REVOKED
+        ERR_SEC_HOST_NAME_MISMATCH => CERT_E_CN_NO_MATCH
+        _ => CERT_E_UNTRUSTEDROOT
+    }
+}
+
+/// Win32 `CertVerifyCertificateChainPolicy`. Evaluates `CERT_CHAIN_POLICY_BASE`
+/// (`SecPolicyCreateBasicX509`) and `CERT_CHAIN_POLICY_SSL` (`SecPolicyCreateSSL`)
+/// via Apple `SecTrustEvaluateWithError`.
+///
+/// Per Microsoft Learn, returns `TRUE` whenever policy verification was able to
+/// run, recording `0` in `pPolicyStatus->dwError` strictly when `SecTrust`
+/// trusts the chain and a non-zero `CERT_E_*` code otherwise.
+pub fn cert_verify_certificate_chain_policy(
+    state: Crypt32State,
+    psz_policy_oid: u64,
+    p_chain_context: u64,
+    p_policy_para: u64,
+    p_policy_status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi } {
+    if p_policy_status == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(status_cb) = guest_read_u32(p_policy_status) else {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if status_cb < CERT_CHAIN_POLICY_STATUS_MIN_SIZE || !checked_va_span(p_policy_status, CERT_CHAIN_POLICY_STATUS_MIN_SIZE.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(inner) = untag_handle(p_chain_context, HCERTCHAIN_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(chain) = state.chains.get(inner) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+
+    let extra_para_va: u64 = 0
+    if p_policy_para != 0 {
+        let para_buf: [u8; 16] = [0u8; 16]
+        if !guest_read_exact(p_policy_para, mut para_buf) {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        let para_cb = std.bytes.load_u32_le(para_buf, 0)
+        if para_cb < CERT_CHAIN_POLICY_PARA_MIN_SIZE {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        extra_para_va = std.bytes.load_u64_le(para_buf, 8)
+    }
+
+    let use_ssl = false
+    let hostname: Option<str> = .None
+    match psz_policy_oid {
+        CERT_CHAIN_POLICY_BASE => {}
+        CERT_CHAIN_POLICY_SSL => {
+            use_ssl = true
+            if extra_para_va != 0 {
+                let ssl_buf: [u8; 24] = [0u8; 24]
+                if !guest_read_exact(extra_para_va, mut ssl_buf) {
+                    set_last_error(ERROR_NOACCESS)
+                    return WIN32_FALSE
+                }
+                let ssl_cb = std.bytes.load_u32_le(ssl_buf, 0)
+                if ssl_cb < SSL_EXTRA_POLICY_PARA_MIN_SIZE {
+                    set_last_error(ERROR_INVALID_PARAMETER)
+                    return WIN32_FALSE
+                }
+                let host_va = std.bytes.load_u64_le(ssl_buf, 16)
+                if host_va != 0 {
+                    let h = match (try win32_rt_base.read_wstr_u16(host_va, 1024)) {
+                        .Ok(s) => s
+                        .Err(e) => {
+                            set_last_error(e.win32_code())
+                            return WIN32_FALSE
+                        }
+                    }
+                    if !h.is_empty() {
+                        hostname = .Some(move h)
+                    }
+                }
+            }
+        }
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return WIN32_FALSE
+        }
+    }
+
+    let opts = ChainVerifyOptions {
+        use_ssl
+        anchors_only: chain.anchors_only
+        allow_network: chain.allow_network
+    }
+    let verdict = match (try verify_chain_der(
+        chain.certs.view_of(),
+        chain.anchors.view_of(),
+        hostname,
+        opts,
+    )) {
+        .Ok(v) => v
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return WIN32_FALSE
+        }
+    }
+
+    if verdict.trusted {
+        let _ = guest_write_u32(p_policy_status + 4, ERROR_SUCCESS)
+        let _ = guest_write_u32(p_policy_status + 8, 0xFFFF_FFFFu32)
+        let _ = guest_write_u32(p_policy_status + 12, 0xFFFF_FFFFu32)
+    } else {
+        let dw_err = map_osstatus_to_cert_error(verdict.osstatus)
+        let _ = guest_write_u32(p_policy_status + 4, dw_err)
+        let _ = guest_write_u32(p_policy_status + 8, 0u32)
+        let _ = guest_write_u32(p_policy_status + 12, 0u32)
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// DPAPI (`CryptProtectData` / `CryptUnprotectData`) — honest unsupported
+// ---------------------------------------------------------------------------
+
+/// Win32 `CryptProtectData`.
+///
+/// Intentionally unimplemented: DPAPI encryption requires a real authenticated
+/// key hierarchy and is **never** emulated as plaintext passthrough. Always
+/// returns `FALSE` with `GetLastError() == ERROR_NOT_SUPPORTED`.
+pub fn crypt_protect_data(
+    p_data_in: u64,
+    sz_data_descr: u64,
+    p_optional_entropy: u64,
+    pv_reserved: u64,
+    p_prompt_struct: u64,
+    dw_flags: u32,
+    p_data_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let _ = p_data_in
+    let _ = sz_data_descr
+    let _ = p_optional_entropy
+    let _ = pv_reserved
+    let _ = p_prompt_struct
+    let _ = dw_flags
+    let _ = p_data_out
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+/// Win32 `CryptUnprotectData`.
+///
+/// Intentionally unimplemented: DPAPI decryption is **never** emulated as
+/// plaintext passthrough. Always returns `FALSE` with
+/// `GetLastError() == ERROR_NOT_SUPPORTED`.
+pub fn crypt_unprotect_data(
+    p_data_in: u64,
+    ppsz_data_descr: u64,
+    p_optional_entropy: u64,
+    pv_reserved: u64,
+    p_prompt_struct: u64,
+    dw_flags: u32,
+    p_data_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let _ = p_data_in
+    let _ = ppsz_data_descr
+    let _ = p_optional_entropy
+    let _ = pv_reserved
+    let _ = p_prompt_struct
+    let _ = dw_flags
+    let _ = p_data_out
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}

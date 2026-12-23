@@ -1,0 +1,1057 @@
+/// Pure byte-level `CryptStringToBinary{A,W}` and `CryptBinaryToString{A,W}`
+/// codecs matching Microsoft Learn `wincrypt.h` flags and sizing semantics.
+///
+/// Operates strictly on raw byte slices (no `str[a..b]` UTF-8 boundary slicing)
+/// and performs all guest memory reads/writes through `port_guest_mem` (`align 1`).
+namespace win32_crypt32
+
+// Format selector values (low 16 bits of `dwFlags`).
+pub const CRYPT_STRING_BASE64HEADER: u32 = 0x0000_0000
+pub const CRYPT_STRING_BASE64: u32 = 0x0000_0001
+pub const CRYPT_STRING_BINARY: u32 = 0x0000_0002
+pub const CRYPT_STRING_BASE64REQUESTHEADER: u32 = 0x0000_0003
+pub const CRYPT_STRING_HEX: u32 = 0x0000_0004
+pub const CRYPT_STRING_HEXASCII: u32 = 0x0000_0005
+pub const CRYPT_STRING_BASE64_ANY: u32 = 0x0000_0006
+pub const CRYPT_STRING_ANY: u32 = 0x0000_0007
+pub const CRYPT_STRING_HEX_ANY: u32 = 0x0000_0008
+pub const CRYPT_STRING_BASE64X509CRLHEADER: u32 = 0x0000_0009
+pub const CRYPT_STRING_HEXADDR: u32 = 0x0000_000A
+pub const CRYPT_STRING_HEXASCIIADDR: u32 = 0x0000_000B
+pub const CRYPT_STRING_HEXRAW: u32 = 0x0000_000C
+
+// Modifier bits (high bits of `dwFlags`).
+pub const CRYPT_STRING_STRICT: u32 = 0x2000_0000
+pub const CRYPT_STRING_NOCRLF: u32 = 0x4000_0000
+pub const CRYPT_STRING_NOCR: u32 = 0x8000_0000
+
+priv const FORMAT_MASK: u32 = 0x0000_FFFF
+priv const ENCODE_MOD_MASK: u32 = CRYPT_STRING_NOCRLF | CRYPT_STRING_NOCR
+priv const DECODE_MOD_MASK: u32 = CRYPT_STRING_STRICT
+
+priv const B64_ALPHABET: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
+    'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X',
+    'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n',
+    'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3',
+    '4', '5', '6', '7', '8', '9', '+', '/',
+]
+
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+/// Errors produced by `encode_binary_to_bytes` and `decode_bytes_to_binary`.
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    InvalidParameter
+    InvalidData
+}
+
+/// Output of `decode_bytes_to_binary`.
+@derive(Eq, Show)
+pub struct DecodeResult {
+    /// Decoded raw bytes.
+    pub data: Vec<u8>
+    /// Number of leading input units skipped (e.g. before a PEM `-----BEGIN` marker).
+    pub skip: u32
+    /// Concrete `CRYPT_STRING_*` format matched.
+    pub used_flags: u32
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_horiz_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some((b - 'a') + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some((b - 'A') + 10)
+    }
+    .None
+}
+
+priv fn b64_val(b: u8) -> Option<u8> {
+    if b >= 'A' && b <= 'Z' { return .Some(b - 'A') }
+    if b >= 'a' && b <= 'z' { return .Some((b - 'a') + 26) }
+    if b >= '0' && b <= '9' { return .Some((b - '0') + 52) }
+    if b == '+' { return .Some(62) }
+    if b == '/' { return .Some(63) }
+    .None
+}
+
+priv fn push_eol(mut out: std.bytes.Bytes, nocr: bool) {
+    if !nocr {
+        out.push_byte('\r')
+    }
+    out.push_byte('\n')
+}
+
+priv fn push_b64_raw(mut out: std.bytes.Bytes, data: [u8]) {
+    let n = data.len()
+    let i: u64 = 0
+    while i + 3 <= n {
+        let a = data[i].to_u32()
+        let b = data[i + 1].to_u32()
+        let c = data[i + 2].to_u32()
+        out.push_byte(B64_ALPHABET[(a >> 2).to_u64()])
+        out.push_byte(B64_ALPHABET[(((a & 0x03u32) << 4) | (b >> 4)).to_u64()])
+        out.push_byte(B64_ALPHABET[(((b & 0x0Fu32) << 2) | (c >> 6)).to_u64()])
+        out.push_byte(B64_ALPHABET[(c & 0x3Fu32).to_u64()])
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let a = data[i].to_u32()
+        out.push_byte(B64_ALPHABET[(a >> 2).to_u64()])
+        out.push_byte(B64_ALPHABET[((a & 0x03u32) << 4).to_u64()])
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if rem == 2 {
+        let a = data[i].to_u32()
+        let b = data[i + 1].to_u32()
+        out.push_byte(B64_ALPHABET[(a >> 2).to_u64()])
+        out.push_byte(B64_ALPHABET[(((a & 0x03u32) << 4) | (b >> 4)).to_u64()])
+        out.push_byte(B64_ALPHABET[((b & 0x0Fu32) << 2).to_u64()])
+        out.push_byte('=')
+    }
+}
+
+priv fn push_b64_wrapped(mut out: std.bytes.Bytes, data: [u8], nocr: bool, nocrlf: bool) {
+    if data.is_empty() {
+        return
+    }
+    if nocrlf {
+        push_b64_raw(mut out, data)
+        return
+    }
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        let chunk_end = std.num.min(i + 48, n)
+        push_b64_raw(mut out, data[i..chunk_end])
+        push_eol(mut out, nocr)
+        i = chunk_end
+    }
+}
+
+priv fn push_pem(
+    mut out: std.bytes.Bytes,
+    begin_line: str,
+    end_line: str,
+    data: [u8],
+    nocr: bool,
+    nocrlf: bool,
+) {
+    out.push_str(begin_line)
+    push_eol(mut out, nocr)
+    push_b64_wrapped(mut out, data, nocr, false)
+    out.push_str(end_line)
+    if !nocrlf {
+        push_eol(mut out, nocr)
+    }
+}
+
+priv fn push_hex_addr(mut out: std.bytes.Bytes, offset: u64) {
+    let digits: [u8; 16] = ['0'; 16]
+    let v = offset
+    let count: u64 = 0
+    while v > 0 || count < 4 {
+        digits[count] = HEX_LOWER[(v & 0xF)]
+        v = v >> 4
+        count += 1
+    }
+    let k = count
+    while k > 0 {
+        k -= 1
+        out.push_byte(digits[k])
+    }
+    out.push_str("    ")
+}
+
+priv fn push_hex_lines(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    with_addr: bool,
+    with_ascii: bool,
+    nocr: bool,
+    nocrlf: bool,
+) {
+    let n = data.len()
+    if n == 0 {
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let chunk_end = std.num.min(i + 16, n)
+        let count = chunk_end - i
+        if with_addr {
+            push_hex_addr(mut out, i)
+        }
+        for j in 0..count {
+            if j > 0 {
+                out.push_byte(' ')
+            }
+            let b = data[i + j].to_u64()
+            out.push_byte(HEX_LOWER[(b >> 4) & 0xF])
+            out.push_byte(HEX_LOWER[b & 0xF])
+        }
+        if with_ascii {
+            let pad = (16 - count) * 3
+            for _ in 0..pad {
+                out.push_byte(' ')
+            }
+            out.push_str("   ")
+            for j in 0..count {
+                let b = data[i + j]
+                if b >= 0x20u8 && b <= 0x7Eu8 {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte('.')
+                }
+            }
+        }
+        let is_last = chunk_end == n
+        if !is_last || !nocrlf {
+            push_eol(mut out, nocr)
+        }
+        i = chunk_end
+    }
+}
+
+/// Encode raw bytes `data` using `CryptBinaryToString` `flags`.
+pub fn encode_binary_to_bytes(data: [u8], flags: u32) -> Vec<u8> fails { CodecError } {
+    let mods = flags & (std.u32.MAX ^ FORMAT_MASK)
+    if (mods & (std.u32.MAX ^ ENCODE_MOD_MASK)) != 0u32 {
+        fail .InvalidParameter
+    }
+    let mode = flags & FORMAT_MASK
+    let nocr = (mods & CRYPT_STRING_NOCR) != 0u32
+    let nocrlf = (mods & CRYPT_STRING_NOCRLF) != 0u32
+    let out = std.bytes.Bytes.new()
+    match mode {
+        CRYPT_STRING_BASE64HEADER => push_pem(
+            mut out,
+            "-----BEGIN CERTIFICATE-----",
+            "-----END CERTIFICATE-----",
+            data,
+            nocr,
+            nocrlf,
+        )
+        CRYPT_STRING_BASE64 => push_b64_wrapped(mut out, data, nocr, nocrlf)
+        CRYPT_STRING_BINARY => out.push_bytes(data)
+        CRYPT_STRING_BASE64REQUESTHEADER => push_pem(
+            mut out,
+            "-----BEGIN NEW CERTIFICATE REQUEST-----",
+            "-----END NEW CERTIFICATE REQUEST-----",
+            data,
+            nocr,
+            nocrlf,
+        )
+        CRYPT_STRING_BASE64X509CRLHEADER => push_pem(
+            mut out,
+            "-----BEGIN X509 CRL-----",
+            "-----END X509 CRL-----",
+            data,
+            nocr,
+            nocrlf,
+        )
+        CRYPT_STRING_HEX => push_hex_lines(mut out, data, false, false, nocr, nocrlf)
+        CRYPT_STRING_HEXASCII => push_hex_lines(mut out, data, false, true, nocr, nocrlf)
+        CRYPT_STRING_HEXADDR => push_hex_lines(mut out, data, true, false, nocr, nocrlf)
+        CRYPT_STRING_HEXASCIIADDR => push_hex_lines(mut out, data, true, true, nocr, nocrlf)
+        CRYPT_STRING_HEXRAW => {
+            if !data.is_empty() {
+                for b in data {
+                    let v = b.to_u64()
+                    out.push_byte(HEX_LOWER[(v >> 4) & 0xF])
+                    out.push_byte(HEX_LOWER[v & 0xF])
+                }
+                if !nocrlf {
+                    push_eol(mut out, nocr)
+                }
+            }
+        }
+        _ => fail .InvalidParameter
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_base64(input: [u8], strict: bool) -> Vec<u8> fails { CodecError } {
+    let clean = std.bytes.Bytes.with_capacity(input.len())
+    for b in input {
+        if is_ascii_ws(b) {
+            continue
+        }
+        clean.push_byte(b)
+    }
+    let buf = std.bytes.Bytes.into_vec(move clean)
+    let n = buf.len()
+    if n == 0 {
+        return Vec.new()
+    }
+    if (n % 4) != 0 {
+        fail .InvalidData
+    }
+    let out = std.bytes.Bytes.with_capacity((n / 4) * 3)
+    let i: u64 = 0
+    while i < n {
+        let is_last = (i + 4) == n
+        let b0 = buf[i]
+        let b1 = buf[i + 1]
+        let b2 = buf[i + 2]
+        let b3 = buf[i + 3]
+        let .Some(v0) = b64_val(b0) else { fail .InvalidData }
+        let .Some(v1) = b64_val(b1) else { fail .InvalidData }
+        if b2 == '=' {
+            if !is_last || b3 != '=' {
+                fail .InvalidData
+            }
+            if strict && (v1 & 0x0Fu8) != 0u8 {
+                fail .InvalidData
+            }
+            out.push_byte((v0 << 2) | (v1 >> 4))
+        } else if b3 == '=' {
+            if !is_last {
+                fail .InvalidData
+            }
+            let .Some(v2) = b64_val(b2) else { fail .InvalidData }
+            if strict && (v2 & 0x03u8) != 0u8 {
+                fail .InvalidData
+            }
+            out.push_byte((v0 << 2) | (v1 >> 4))
+            out.push_byte(((v1 & 0x0Fu8) << 4) | (v2 >> 2))
+        } else {
+            let .Some(v2) = b64_val(b2) else { fail .InvalidData }
+            let .Some(v3) = b64_val(b3) else { fail .InvalidData }
+            out.push_byte((v0 << 2) | (v1 >> 4))
+            out.push_byte(((v1 & 0x0Fu8) << 4) | (v2 >> 2))
+            out.push_byte(((v2 & 0x03u8) << 6) | v3)
+        }
+        i += 4
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bytes_match_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos > hay.len() || needle.len() > hay.len() - pos {
+        return false
+    }
+    for i in 0..needle.len() {
+        if hay[pos + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_bytes_from(hay: [u8], start: u64, needle: [u8]) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(start)
+    }
+    if start > hay.len() || needle.len() > hay.len() - start {
+        return .None
+    }
+    let last = hay.len() - needle.len()
+    let i = start
+    while i <= last {
+        if bytes_match_at(hay, i, needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn decode_pem(
+    input: [u8],
+    begin_str: str,
+    end_str: str,
+    mode: u32,
+    strict: bool,
+) -> DecodeResult fails { CodecError } {
+    let begin_bytes = std.bytes.of_str(begin_str)
+    let end_bytes = std.bytes.of_str(end_str)
+    let .Some(bpos) = find_bytes_from(input, 0, begin_bytes.view_of()) else { fail .InvalidData }
+    if bpos > 0 {
+        if strict {
+            for i in 0..bpos {
+                if !is_ascii_ws(input[i]) {
+                    fail .InvalidData
+                }
+            }
+        }
+        let prev = input[bpos - 1]
+        if prev != '\n' && prev != '\r' {
+            fail .InvalidData
+        }
+    }
+    let p = bpos + begin_bytes.len()
+    while p < input.len() && is_horiz_ws(input[p]) {
+        p += 1
+    }
+    if p < input.len() && input[p] == '\r' {
+        p += 1
+    }
+    if p >= input.len() || input[p] != '\n' {
+        fail .InvalidData
+    }
+    let body_start = p + 1
+    let .Some(epos) = find_bytes_from(input, body_start, end_bytes.view_of()) else { fail .InvalidData }
+    if epos > body_start {
+        let prev = input[epos - 1]
+        if prev != '\n' && prev != '\r' {
+            fail .InvalidData
+        }
+    }
+    let after = epos + end_bytes.len()
+    if after < input.len() {
+        let nxt = input[after]
+        if !is_ascii_ws(nxt) {
+            fail .InvalidData
+        }
+        if strict {
+            for i in after..input.len() {
+                if !is_ascii_ws(input[i]) {
+                    fail .InvalidData
+                }
+            }
+        }
+    }
+    let data = decode_base64(input[body_start..epos], strict)?
+    DecodeResult { data, skip: bpos.to_u32(), used_flags: mode }
+}
+
+priv fn decode_hex_raw(input: [u8], strict: bool) -> Vec<u8> fails { CodecError } {
+    let digits = std.bytes.Bytes.with_capacity(input.len())
+    for b in input {
+        if hex_val(b) is .Some(v) {
+            digits.push_byte(v)
+        } else if !strict && (b == '\r' || b == '\n') {
+            continue
+        } else {
+            fail .InvalidData
+        }
+    }
+    let nibs = std.bytes.Bytes.into_vec(move digits)
+    if (nibs.len() % 2) != 0 {
+        fail .InvalidData
+    }
+    let out = std.bytes.Bytes.with_capacity(nibs.len() / 2)
+    let i: u64 = 0
+    while i < nibs.len() {
+        out.push_byte((nibs[i] << 4) | nibs[i + 1])
+        i += 2
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn is_hex_sep(b: u8, strict: bool) -> bool {
+    if is_ascii_ws(b) {
+        return true
+    }
+    !strict && (b == ',' || b == '-')
+}
+
+priv fn decode_hex_tokens(input: [u8], strict: bool) -> Vec<u8> fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_hex_sep(input[i], strict) {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_hex_sep(input[i], strict) {
+            if hex_val(input[i]).is_none() {
+                fail .InvalidData
+            }
+            i += 1
+        }
+        let run_len = i - start
+        if (run_len % 2) != 0 {
+            fail .InvalidData
+        }
+        let j = start
+        while j < i {
+            let .Some(hi) = hex_val(input[j]) else { fail .InvalidData }
+            let .Some(lo) = hex_val(input[j + 1]) else { fail .InvalidData }
+            out.push_byte((hi << 4) | lo)
+            j += 2
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn strip_addr_prefix(line: [u8]) -> Option<u64> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && is_horiz_ws(line[i]) {
+        i += 1
+    }
+    let start = i
+    while i < n && hex_val(line[i]).is_some() {
+        i += 1
+    }
+    let dlen = i - start
+    if dlen < 4 || dlen > 16 {
+        return .None
+    }
+    if i < n && line[i] == ':' {
+        i += 1
+        if i < n && is_horiz_ws(line[i]) {
+            return .Some(i)
+        }
+        return .None
+    }
+    let ws_start = i
+    while i < n && is_horiz_ws(line[i]) {
+        i += 1
+    }
+    if (i - ws_start) >= 2 || (i > ws_start && line[ws_start] == '\t') {
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn decode_hex_ascii_line(line: [u8], mut out: std.bytes.Bytes) fails { CodecError } {
+    let n = line.len()
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < n && is_horiz_ws(line[i]) {
+        i += 1
+    }
+    while i < n && count < 16 {
+        if i + 2 > n {
+            if count > 0 { break }
+            fail .InvalidData
+        }
+        let .Some(hi) = hex_val(line[i]) else { fail .InvalidData }
+        let .Some(lo) = hex_val(line[i + 1]) else { fail .InvalidData }
+        if i + 2 < n && !is_horiz_ws(line[i + 2]) {
+            fail .InvalidData
+        }
+        out.push_byte((hi << 4) | lo)
+        count += 1
+        i += 2
+        let ws_start = i
+        while i < n && is_horiz_ws(line[i]) {
+            i += 1
+        }
+        let gap = i - ws_start
+        // Three or more spaces separate the hex dump column from the ASCII column.
+        if gap >= 3 {
+            break
+        }
+    }
+    if count == 0 {
+        fail .InvalidData
+    }
+}
+
+priv fn decode_hex_structured(
+    input: [u8],
+    with_addr: bool,
+    with_ascii: bool,
+    strict: bool,
+) -> Vec<u8> fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    let n = input.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && input[end] != '\n' {
+            end += 1
+        }
+        let line_end = if end > pos && input[end - 1] == '\r' { end - 1 } else { end }
+        let line = input[pos..line_end]
+        pos = if end < n { end + 1 } else { n }
+        let all_ws = for b in line {
+            if !is_horiz_ws(b) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_ws {
+            continue
+        }
+        let body: [u8] = if with_addr {
+            let .Some(off) = strip_addr_prefix(line) else { fail .InvalidData }
+            line[off..line.len()]
+        } else {
+            line
+        }
+        if with_ascii {
+            decode_hex_ascii_line(body, mut out)?
+        } else {
+            let chunk = decode_hex_tokens(body, strict)?
+            if chunk.is_empty() {
+                fail .InvalidData
+            }
+            out.push_bytes(chunk.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn line_has_ascii_gap(line: [u8]) -> bool {
+    let i: u64 = 0
+    let n = line.len()
+    while i < n && is_horiz_ws(line[i]) {
+        i += 1
+    }
+    let saw_hex = false
+    while i < n {
+        if line[i] == ' ' {
+            let run: u64 = 0
+            while i < n && line[i] == ' ' {
+                run += 1
+                i += 1
+            }
+            if saw_hex && run >= 3 && i < n {
+                return true
+            }
+        } else {
+            saw_hex = true
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn first_nonblank_line(input: [u8]) -> Option<[u8]> from { input } {
+    let n = input.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && input[end] != '\n' {
+            end += 1
+        }
+        let line_end = if end > pos && input[end - 1] == '\r' { end - 1 } else { end }
+        let line = input[pos..line_end]
+        pos = if end < n { end + 1 } else { n }
+        for b in line {
+            if !is_horiz_ws(b) {
+                return .Some(line)
+            }
+        }
+    }
+    .None
+}
+
+priv fn decode_base64_any(input: [u8], strict: bool) -> DecodeResult fails { CodecError } {
+    if (try decode_pem(input, "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----", CRYPT_STRING_BASE64HEADER, strict)) is .Ok(r) {
+        return r
+    }
+    if (try decode_pem(input, "-----BEGIN NEW CERTIFICATE REQUEST-----", "-----END NEW CERTIFICATE REQUEST-----", CRYPT_STRING_BASE64REQUESTHEADER, strict)) is .Ok(r) {
+        return r
+    }
+    if (try decode_pem(input, "-----BEGIN X509 CRL-----", "-----END X509 CRL-----", CRYPT_STRING_BASE64X509CRLHEADER, strict)) is .Ok(r) {
+        return r
+    }
+    let data = decode_base64(input, strict)?
+    DecodeResult { data, skip: 0u32, used_flags: CRYPT_STRING_BASE64 }
+}
+
+priv fn decode_hex_any(input: [u8], strict: bool) -> DecodeResult fails { CodecError } {
+    if first_nonblank_line(input) is .Some(line) {
+        if strip_addr_prefix(line) is .Some(off) {
+            let body = line[off..line.len()]
+            if line_has_ascii_gap(body) {
+                if (try decode_hex_structured(input, true, true, strict)) is .Ok(d) {
+                    return DecodeResult { data: d, skip: 0u32, used_flags: CRYPT_STRING_HEXASCIIADDR }
+                }
+            }
+            if (try decode_hex_structured(input, true, false, strict)) is .Ok(d) {
+                return DecodeResult { data: d, skip: 0u32, used_flags: CRYPT_STRING_HEXADDR }
+            }
+            if (try decode_hex_structured(input, true, true, strict)) is .Ok(d) {
+                return DecodeResult { data: d, skip: 0u32, used_flags: CRYPT_STRING_HEXASCIIADDR }
+            }
+        }
+        if line_has_ascii_gap(line) {
+            if (try decode_hex_structured(input, false, true, strict)) is .Ok(d) {
+                return DecodeResult { data: d, skip: 0u32, used_flags: CRYPT_STRING_HEXASCII }
+            }
+        }
+    }
+    if (try decode_hex_raw(input, strict)) is .Ok(d) {
+        return DecodeResult { data: d, skip: 0u32, used_flags: CRYPT_STRING_HEXRAW }
+    }
+    if (try decode_hex_tokens(input, strict)) is .Ok(d) {
+        return DecodeResult { data: d, skip: 0u32, used_flags: CRYPT_STRING_HEX }
+    }
+    let d = decode_hex_structured(input, false, true, strict)?
+    DecodeResult { data: d, skip: 0u32, used_flags: CRYPT_STRING_HEXASCII }
+}
+
+/// Decode string bytes `input` using `CryptStringToBinary` `flags`.
+pub fn decode_bytes_to_binary(input: [u8], flags: u32) -> DecodeResult fails { CodecError } {
+    let mods = flags & (std.u32.MAX ^ FORMAT_MASK)
+    if (mods & (std.u32.MAX ^ DECODE_MOD_MASK)) != 0u32 {
+        fail .InvalidParameter
+    }
+    let mode = flags & FORMAT_MASK
+    let strict = (mods & CRYPT_STRING_STRICT) != 0u32
+    match mode {
+        CRYPT_STRING_BASE64HEADER => decode_pem(
+            input,
+            "-----BEGIN CERTIFICATE-----",
+            "-----END CERTIFICATE-----",
+            CRYPT_STRING_BASE64HEADER,
+            strict,
+        )?
+        CRYPT_STRING_BASE64 => DecodeResult {
+            data: decode_base64(input, strict)?
+            skip: 0u32
+            used_flags: CRYPT_STRING_BASE64
+        }
+        CRYPT_STRING_BINARY => {
+            let out = std.bytes.Bytes.with_capacity(input.len())
+            out.push_bytes(input)
+            DecodeResult {
+                data: std.bytes.Bytes.into_vec(move out)
+                skip: 0u32
+                used_flags: CRYPT_STRING_BINARY
+            }
+        }
+        CRYPT_STRING_BASE64REQUESTHEADER => decode_pem(
+            input,
+            "-----BEGIN NEW CERTIFICATE REQUEST-----",
+            "-----END NEW CERTIFICATE REQUEST-----",
+            CRYPT_STRING_BASE64REQUESTHEADER,
+            strict,
+        )?
+        CRYPT_STRING_BASE64X509CRLHEADER => decode_pem(
+            input,
+            "-----BEGIN X509 CRL-----",
+            "-----END X509 CRL-----",
+            CRYPT_STRING_BASE64X509CRLHEADER,
+            strict,
+        )?
+        CRYPT_STRING_HEX => DecodeResult {
+            data: decode_hex_tokens(input, strict)?
+            skip: 0u32
+            used_flags: CRYPT_STRING_HEX
+        }
+        CRYPT_STRING_HEXASCII => DecodeResult {
+            data: decode_hex_structured(input, false, true, strict)?
+            skip: 0u32
+            used_flags: CRYPT_STRING_HEXASCII
+        }
+        CRYPT_STRING_HEXADDR => DecodeResult {
+            data: decode_hex_structured(input, true, false, strict)?
+            skip: 0u32
+            used_flags: CRYPT_STRING_HEXADDR
+        }
+        CRYPT_STRING_HEXASCIIADDR => DecodeResult {
+            data: decode_hex_structured(input, true, true, strict)?
+            skip: 0u32
+            used_flags: CRYPT_STRING_HEXASCIIADDR
+        }
+        CRYPT_STRING_HEXRAW => DecodeResult {
+            data: decode_hex_raw(input, strict)?
+            skip: 0u32
+            used_flags: CRYPT_STRING_HEXRAW
+        }
+        CRYPT_STRING_BASE64_ANY => decode_base64_any(input, strict)?
+        CRYPT_STRING_HEX_ANY => decode_hex_any(input, strict)?
+        CRYPT_STRING_ANY => {
+            if (try decode_base64_any(input, strict)) is .Ok(r) {
+                return r
+            }
+            decode_hex_any(input, strict)?
+        }
+        _ => fail .InvalidParameter
+    }
+}
+
+priv fn crypt_binary_to_string_impl(
+    pb_binary: u64,
+    cb_binary: u32,
+    dw_flags: u32,
+    psz_string: u64,
+    pcch_string: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(caller_cap) = guest_read_u32(pcch_string) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let len = cb_binary.to_u64()
+    if len > MAX_GUEST_CODEC_LEN || (len > 0 && pb_binary == 0) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let src = Vec.zeroed_u8(len)
+    if len > 0 && !guest_read_exact(pb_binary, mut src.view_of_mut()) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let encoded = match (try encode_binary_to_bytes(src.view_of(), dw_flags)) {
+        .Ok(v) => v
+        .Err(.InvalidParameter) => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        .Err(.InvalidData) => {
+            set_last_error(ERROR_INVALID_DATA)
+            return WIN32_FALSE
+        }
+    }
+    let char_len = encoded.len()
+    let .Ok(required) = (try port_bytes.checked_add_u64(char_len, 1)) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if required > std.u32.MAX.to_u64() {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let required_u32 = required.to_u32()
+    // Per Microsoft Learn, querying with `pszString == NULL` yields length INCLUDING NUL.
+    if psz_string == 0 {
+        let _ = guest_write_u32(pcch_string, required_u32)
+        return WIN32_TRUE
+    }
+    if caller_cap < required_u32 {
+        let _ = guest_write_u32(pcch_string, required_u32)
+        set_last_error(ERROR_MORE_DATA)
+        return WIN32_FALSE
+    }
+    if wide {
+        let out = std.bytes.Bytes.with_capacity(required * 2)
+        for b in encoded.view_of() {
+            out.push_u16_le(b.to_u16())
+        }
+        out.push_u16_le(0u16)
+        if !guest_write_exact(psz_string, out.view_of()) {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+    } else {
+        let out = std.bytes.Bytes.with_capacity(required)
+        out.push_bytes(encoded.view_of())
+        out.push_byte(0u8)
+        if !guest_write_exact(psz_string, out.view_of()) {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+    }
+    // Per Microsoft Learn, writing into `pszString` stores length EXCLUDING NUL.
+    let _ = guest_write_u32(pcch_string, char_len.to_u32())
+    WIN32_TRUE
+}
+
+/// Win32 `CryptBinaryToStringA`.
+pub fn crypt_binary_to_string_a(
+    pb_binary: u64,
+    cb_binary: u32,
+    dw_flags: u32,
+    psz_string: u64,
+    pcch_string: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    crypt_binary_to_string_impl(pb_binary, cb_binary, dw_flags, psz_string, pcch_string, false)
+}
+
+/// Win32 `CryptBinaryToStringW`.
+pub fn crypt_binary_to_string_w(
+    pb_binary: u64,
+    cb_binary: u32,
+    dw_flags: u32,
+    psz_string: u64,
+    pcch_string: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    crypt_binary_to_string_impl(pb_binary, cb_binary, dw_flags, psz_string, pcch_string, true)
+}
+
+priv fn read_guest_codec_input(
+    psz_string: u64,
+    cch_string: u32,
+    dw_flags: u32,
+    wide: bool,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if psz_string == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let is_binary = (dw_flags & FORMAT_MASK) == CRYPT_STRING_BINARY
+    let count = cch_string.to_u64()
+    if count > MAX_GUEST_CODEC_LEN {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    if !wide {
+        if count == 0 {
+            let raw = match (try win32_rt_base.read_cstr_bytes(psz_string, MAX_GUEST_CODEC_LEN)) {
+                .Ok(v) => v
+                .Err(e) => {
+                    set_last_error(e.win32_code())
+                    return .None
+                }
+            }
+            return .Some(raw)
+        }
+        let buf = Vec.zeroed_u8(count)
+        if !guest_read_exact(psz_string, mut buf.view_of_mut()) {
+            set_last_error(ERROR_NOACCESS)
+            return .None
+        }
+        return .Some(buf)
+    }
+    let raw_units = std.bytes.Bytes.new()
+    if count == 0 {
+        let i: u64 = 0
+        while i < MAX_GUEST_CODEC_LEN {
+            let .Some(unit) = guest_read_u16(psz_string + (i * 2)) else {
+                set_last_error(ERROR_NOACCESS)
+                return .None
+            }
+            if unit == 0u16 {
+                return .Some(std.bytes.Bytes.into_vec(move raw_units))
+            }
+            if unit > 0xFFu16 {
+                if is_binary {
+                    set_last_error(ERROR_INVALID_DATA)
+                    return .None
+                }
+                raw_units.push_byte(0xFFu8)
+            } else if !is_binary && unit > 0x7Fu16 {
+                raw_units.push_byte(0xFFu8)
+            } else {
+                raw_units.push_byte((unit & 0xFFu16).to_u8())
+            }
+            i += 1
+        }
+        set_last_error(ERROR_INVALID_DATA)
+        return .None
+    }
+    let .Ok(byte_len) = (try port_bytes.checked_mul_u64(count, 2)) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let raw = Vec.zeroed_u8(byte_len)
+    if !guest_read_exact(psz_string, mut raw.view_of_mut()) {
+        set_last_error(ERROR_NOACCESS)
+        return .None
+    }
+    for i in 0..count {
+        let unit = std.bytes.load_u16_le(raw.view_of(), i * 2)
+        if unit > 0xFFu16 {
+            if is_binary {
+                set_last_error(ERROR_INVALID_DATA)
+                return .None
+            }
+            raw_units.push_byte(0xFFu8)
+        } else if !is_binary && unit > 0x7Fu16 {
+            raw_units.push_byte(0xFFu8)
+        } else {
+            raw_units.push_byte((unit & 0xFFu16).to_u8())
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move raw_units))
+}
+
+priv fn crypt_string_to_binary_impl(
+    psz_string: u64,
+    cch_string: u32,
+    dw_flags: u32,
+    pb_binary: u64,
+    pcb_binary: u64,
+    pdw_skip: u64,
+    pdw_flags: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(caller_cap) = guest_read_u32(pcb_binary) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(input) = read_guest_codec_input(psz_string, cch_string, dw_flags, wide) else {
+        return WIN32_FALSE
+    }
+    let res = match (try decode_bytes_to_binary(input.view_of(), dw_flags)) {
+        .Ok(r) => r
+        .Err(.InvalidParameter) => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        .Err(.InvalidData) => {
+            set_last_error(ERROR_INVALID_DATA)
+            return WIN32_FALSE
+        }
+    }
+    let out_len = res.data.len()
+    if out_len > std.u32.MAX.to_u64() {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let out_len_u32 = out_len.to_u32()
+    if pb_binary == 0 {
+        let _ = guest_write_u32(pcb_binary, out_len_u32)
+        if pdw_skip != 0 {
+            let _ = guest_write_u32(pdw_skip, res.skip)
+        }
+        if pdw_flags != 0 {
+            let _ = guest_write_u32(pdw_flags, res.used_flags)
+        }
+        return WIN32_TRUE
+    }
+    if caller_cap < out_len_u32 {
+        let _ = guest_write_u32(pcb_binary, out_len_u32)
+        set_last_error(ERROR_MORE_DATA)
+        return WIN32_FALSE
+    }
+    if out_len > 0 && !guest_write_exact(pb_binary, res.data.view_of()) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let _ = guest_write_u32(pcb_binary, out_len_u32)
+    if pdw_skip != 0 {
+        let _ = guest_write_u32(pdw_skip, res.skip)
+    }
+    if pdw_flags != 0 {
+        let _ = guest_write_u32(pdw_flags, res.used_flags)
+    }
+    WIN32_TRUE
+}
+
+/// Win32 `CryptStringToBinaryA`.
+pub fn crypt_string_to_binary_a(
+    psz_string: u64,
+    cch_string: u32,
+    dw_flags: u32,
+    pb_binary: u64,
+    pcb_binary: u64,
+    pdw_skip: u64,
+    pdw_flags: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    crypt_string_to_binary_impl(psz_string, cch_string, dw_flags, pb_binary, pcb_binary, pdw_skip, pdw_flags, false)
+}
+
+/// Win32 `CryptStringToBinaryW`.
+pub fn crypt_string_to_binary_w(
+    psz_string: u64,
+    cch_string: u32,
+    dw_flags: u32,
+    pb_binary: u64,
+    pcb_binary: u64,
+    pdw_skip: u64,
+    pdw_flags: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    crypt_string_to_binary_impl(psz_string, cch_string, dw_flags, pb_binary, pcb_binary, pdw_skip, pdw_flags, true)
+}

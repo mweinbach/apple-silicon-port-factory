@@ -1,0 +1,558 @@
+/// `DllRegistry` registration and unaligned-safe Win64 ABI dispatch for
+/// `crypt32.dll` (23 exports), `wintrust.dll` (2 exports), and `secur32.dll`
+/// (13 exports, plus 13 `sspicli.dll` forwarders to `secur32.dll`).
+///
+/// Follows the `x86_interp.InterpStop.HostCall` stack convention: register
+/// arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, `r9`, and the 5th+ argument
+/// (`k = index - 4`) resides at `[rsp + 0x20 + k * 8]` (directly past the
+/// 32-byte Win64 shadow space). All stack-slot reads use `port_guest_mem`
+/// (`align 1`) with overflow-checked address arithmetic.
+namespace win32_crypt32
+
+/// Canonical DLL names registered into `win32_abi_core.DllRegistry`.
+pub const CRYPT32_DLL: str = "crypt32.dll"
+pub const WINTRUST_DLL: str = "wintrust.dll"
+pub const SECUR32_DLL: str = "secur32.dll"
+pub const SSPICLI_DLL: str = "sspicli.dll"
+
+/// Offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Default tagged synthetic `FnPtr` base (`"C32"` tag, high non-user address).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4333_3200_0000
+
+/// Byte stride between adjacent default dispatch slots (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Direct export counts per DLL and total.
+pub const CRYPT32_EXPORT_COUNT: u64 = 23
+pub const WINTRUST_EXPORT_COUNT: u64 = 2
+pub const SECUR32_EXPORT_COUNT: u64 = 13
+pub const TOTAL_EXPORT_COUNT: u64 = CRYPT32_EXPORT_COUNT + WINTRUST_EXPORT_COUNT + SECUR32_EXPORT_COUNT
+
+/// Exclusive upper bound of the default dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exact Win32 export names registered under `crypt32.dll` (indices `0..23`).
+pub const CRYPT32_EXPORT_NAMES: [str; 23] = [
+    "CryptStringToBinaryA"
+    "CryptStringToBinaryW"
+    "CryptBinaryToStringA"
+    "CryptBinaryToStringW"
+    "CertOpenStore"
+    "CertOpenSystemStoreA"
+    "CertOpenSystemStoreW"
+    "CertCloseStore"
+    "CertAddEncodedCertificateToStore"
+    "CertAddCertificateContextToStore"
+    "CertDeleteCertificateFromStore"
+    "CertCreateCertificateContext"
+    "CertDuplicateCertificateContext"
+    "CertFreeCertificateContext"
+    "CertEnumCertificatesInStore"
+    "CertFindCertificateInStore"
+    "CertGetNameStringA"
+    "CertGetNameStringW"
+    "CertGetCertificateChain"
+    "CertFreeCertificateChain"
+    "CertVerifyCertificateChainPolicy"
+    "CryptProtectData"
+    "CryptUnprotectData"
+]
+
+/// Exact Win32 export names registered under `wintrust.dll` (indices `23..25`).
+pub const WINTRUST_EXPORT_NAMES: [str; 2] = [
+    "WinVerifyTrust"
+    "WinVerifyTrustEx"
+]
+
+/// Exact Win32 export names registered under `secur32.dll` (indices `25..38`)
+/// and forwarded from `sspicli.dll`.
+pub const SECUR32_EXPORT_NAMES: [str; 13] = [
+    "GetUserNameExA"
+    "GetUserNameExW"
+    "EnumerateSecurityPackagesA"
+    "EnumerateSecurityPackagesW"
+    "FreeContextBuffer"
+    "AcquireCredentialsHandleA"
+    "AcquireCredentialsHandleW"
+    "InitializeSecurityContextA"
+    "InitializeSecurityContextW"
+    "QuerySecurityPackageInfoA"
+    "QuerySecurityPackageInfoW"
+    "InitSecurityInterfaceA"
+    "InitSecurityInterfaceW"
+]
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Typed identifier for every direct export dispatched by `win32_crypt32`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Export {
+    CryptStringToBinaryA
+    CryptStringToBinaryW
+    CryptBinaryToStringA
+    CryptBinaryToStringW
+    CertOpenStore
+    CertOpenSystemStoreA
+    CertOpenSystemStoreW
+    CertCloseStore
+    CertAddEncodedCertificateToStore
+    CertAddCertificateContextToStore
+    CertDeleteCertificateFromStore
+    CertCreateCertificateContext
+    CertDuplicateCertificateContext
+    CertFreeCertificateContext
+    CertEnumCertificatesInStore
+    CertFindCertificateInStore
+    CertGetNameStringA
+    CertGetNameStringW
+    CertGetCertificateChain
+    CertFreeCertificateChain
+    CertVerifyCertificateChainPolicy
+    CryptProtectData
+    CryptUnprotectData
+    WinVerifyTrust
+    WinVerifyTrustEx
+    GetUserNameExA
+    GetUserNameExW
+    EnumerateSecurityPackagesA
+    EnumerateSecurityPackagesW
+    FreeContextBuffer
+    AcquireCredentialsHandleA
+    AcquireCredentialsHandleW
+    InitializeSecurityContextA
+    InitializeSecurityContextW
+    QuerySecurityPackageInfoA
+    QuerySecurityPackageInfoW
+    InitSecurityInterfaceA
+    InitSecurityInterfaceW
+}
+
+/// Zero-based dense index (`0..TOTAL_EXPORT_COUNT`) for `e`.
+pub fn Export.index(e: Export) -> u64 {
+    match e {
+        .CryptStringToBinaryA => 0
+        .CryptStringToBinaryW => 1
+        .CryptBinaryToStringA => 2
+        .CryptBinaryToStringW => 3
+        .CertOpenStore => 4
+        .CertOpenSystemStoreA => 5
+        .CertOpenSystemStoreW => 6
+        .CertCloseStore => 7
+        .CertAddEncodedCertificateToStore => 8
+        .CertAddCertificateContextToStore => 9
+        .CertDeleteCertificateFromStore => 10
+        .CertCreateCertificateContext => 11
+        .CertDuplicateCertificateContext => 12
+        .CertFreeCertificateContext => 13
+        .CertEnumCertificatesInStore => 14
+        .CertFindCertificateInStore => 15
+        .CertGetNameStringA => 16
+        .CertGetNameStringW => 17
+        .CertGetCertificateChain => 18
+        .CertFreeCertificateChain => 19
+        .CertVerifyCertificateChainPolicy => 20
+        .CryptProtectData => 21
+        .CryptUnprotectData => 22
+        .WinVerifyTrust => 23
+        .WinVerifyTrustEx => 24
+        .GetUserNameExA => 25
+        .GetUserNameExW => 26
+        .EnumerateSecurityPackagesA => 27
+        .EnumerateSecurityPackagesW => 28
+        .FreeContextBuffer => 29
+        .AcquireCredentialsHandleA => 30
+        .AcquireCredentialsHandleW => 31
+        .InitializeSecurityContextA => 32
+        .InitializeSecurityContextW => 33
+        .QuerySecurityPackageInfoA => 34
+        .QuerySecurityPackageInfoW => 35
+        .InitSecurityInterfaceA => 36
+        .InitSecurityInterfaceW => 37
+    }
+}
+
+/// Convert a zero-based index (`0..TOTAL_EXPORT_COUNT`) to its `Export`.
+pub fn Export.from_index(idx: u64) -> Option<Export> {
+    match idx {
+        0 => .Some(.CryptStringToBinaryA)
+        1 => .Some(.CryptStringToBinaryW)
+        2 => .Some(.CryptBinaryToStringA)
+        3 => .Some(.CryptBinaryToStringW)
+        4 => .Some(.CertOpenStore)
+        5 => .Some(.CertOpenSystemStoreA)
+        6 => .Some(.CertOpenSystemStoreW)
+        7 => .Some(.CertCloseStore)
+        8 => .Some(.CertAddEncodedCertificateToStore)
+        9 => .Some(.CertAddCertificateContextToStore)
+        10 => .Some(.CertDeleteCertificateFromStore)
+        11 => .Some(.CertCreateCertificateContext)
+        12 => .Some(.CertDuplicateCertificateContext)
+        13 => .Some(.CertFreeCertificateContext)
+        14 => .Some(.CertEnumCertificatesInStore)
+        15 => .Some(.CertFindCertificateInStore)
+        16 => .Some(.CertGetNameStringA)
+        17 => .Some(.CertGetNameStringW)
+        18 => .Some(.CertGetCertificateChain)
+        19 => .Some(.CertFreeCertificateChain)
+        20 => .Some(.CertVerifyCertificateChainPolicy)
+        21 => .Some(.CryptProtectData)
+        22 => .Some(.CryptUnprotectData)
+        23 => .Some(.WinVerifyTrust)
+        24 => .Some(.WinVerifyTrustEx)
+        25 => .Some(.GetUserNameExA)
+        26 => .Some(.GetUserNameExW)
+        27 => .Some(.EnumerateSecurityPackagesA)
+        28 => .Some(.EnumerateSecurityPackagesW)
+        29 => .Some(.FreeContextBuffer)
+        30 => .Some(.AcquireCredentialsHandleA)
+        31 => .Some(.AcquireCredentialsHandleW)
+        32 => .Some(.InitializeSecurityContextA)
+        33 => .Some(.InitializeSecurityContextW)
+        34 => .Some(.QuerySecurityPackageInfoA)
+        35 => .Some(.QuerySecurityPackageInfoW)
+        36 => .Some(.InitSecurityInterfaceA)
+        37 => .Some(.InitSecurityInterfaceW)
+        _ => .None
+    }
+}
+
+/// Exact Win32 symbol name for `e`.
+pub fn Export.name(e: Export) -> str {
+    let idx = e.index()
+    if idx < CRYPT32_EXPORT_COUNT {
+        return CRYPT32_EXPORT_NAMES[idx]
+    }
+    let wt_off = idx - CRYPT32_EXPORT_COUNT
+    if wt_off < WINTRUST_EXPORT_COUNT {
+        return WINTRUST_EXPORT_NAMES[wt_off]
+    }
+    SECUR32_EXPORT_NAMES[wt_off - WINTRUST_EXPORT_COUNT]
+}
+
+/// Look up an `Export` by exact, case-sensitive Win32 export name.
+pub fn Export.from_name(name: str) -> Option<Export> {
+    for i in 0..CRYPT32_EXPORT_COUNT {
+        if CRYPT32_EXPORT_NAMES[i] == name {
+            return Export.from_index(i)
+        }
+    }
+    for i in 0..WINTRUST_EXPORT_COUNT {
+        if WINTRUST_EXPORT_NAMES[i] == name {
+            return Export.from_index(CRYPT32_EXPORT_COUNT + i)
+        }
+    }
+    for i in 0..SECUR32_EXPORT_COUNT {
+        if SECUR32_EXPORT_NAMES[i] == name {
+            return Export.from_index(CRYPT32_EXPORT_COUNT + WINTRUST_EXPORT_COUNT + i)
+        }
+    }
+    .None
+}
+
+/// Default synthetic `FnPtr` token assigned by `register_exports`.
+pub fn Export.id(e: Export) -> u64 {
+    DISPATCH_BASE + (e.index() * DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to its `Export`.
+pub fn Export.from_id(id: u64) -> Option<Export> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    let delta = id - DISPATCH_BASE
+    if (delta % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    Export.from_index(delta / DISPATCH_STRIDE)
+}
+
+priv fn register_exports_unchecked(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) {
+    for i in 0..CRYPT32_EXPORT_COUNT {
+        let name = CRYPT32_EXPORT_NAMES[i]
+        reg.register_export(CRYPT32_DLL, .Name(name.clone()), .FnPtr(base + (i * stride)))
+    }
+    for i in 0..WINTRUST_EXPORT_COUNT {
+        let name = WINTRUST_EXPORT_NAMES[i]
+        let idx = CRYPT32_EXPORT_COUNT + i
+        reg.register_export(WINTRUST_DLL, .Name(name.clone()), .FnPtr(base + (idx * stride)))
+    }
+    for i in 0..SECUR32_EXPORT_COUNT {
+        let name = SECUR32_EXPORT_NAMES[i]
+        let idx = CRYPT32_EXPORT_COUNT + WINTRUST_EXPORT_COUNT + i
+        reg.register_export(SECUR32_DLL, .Name(name.clone()), .FnPtr(base + (idx * stride)))
+        reg.register_forward(SSPICLI_DLL, .Name(name.clone()), SECUR32_DLL, .Name(name.clone()))
+    }
+}
+
+/// Register all 38 direct exports across `crypt32.dll`, `wintrust.dll`, and
+/// `secur32.dll` at `base + i * stride`, plus all 13 `sspicli.dll` forwarders
+/// pointing to `secur32.dll`. Validates `(base, stride)` before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    let span = try {
+        port_bytes.checked_mul_u64(TOTAL_EXPORT_COUNT - 1, stride)?
+    } catch {
+        _ => fail .AddressOverflow
+    }
+    let _ = try {
+        port_bytes.checked_add_u64(base, span)?
+    } catch {
+        _ => fail .AddressOverflow
+    }
+    register_exports_unchecked(mut reg, base, stride)
+}
+
+/// Register all 38 direct exports (and 13 `sspicli.dll` forwarders) using
+/// `DISPATCH_BASE` (`0xFFFF_4333_3200_0000`) and `DISPATCH_STRIDE` (`16`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_exports_unchecked(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot & dispatcher
+// ---------------------------------------------------------------------------
+
+/// Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and `rsp` for an
+/// inbound host-call dispatch where the 5th+ argument lives at `[rsp + 0x20 + k * 8]`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `(rcx, rdx, r8, r9, rsp)`.
+pub fn Win64Args.new(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Compute the guest VA of stack argument `k` (`rsp + 0x20 + k * 8`).
+/// Returns `.None` if `rsp == 0` or the calculation overflows `u64`.
+pub fn stack_arg_va(rsp: u64, k: u64) -> Option<u64> {
+    if rsp == 0 {
+        return .None
+    }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8)) else { return .None }
+    let .Ok(total_off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, slot_off)) else { return .None }
+    let .Ok(va) = (try port_bytes.checked_add_u64(rsp, total_off)) else { return .None }
+    if !checked_va_span(va, 8) {
+        return .None
+    }
+    .Some(va)
+}
+
+/// Read Win64 stack argument `k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn Win64Args.stack(args: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = stack_arg_va(args.rsp, k) else { return 0 }
+    guest_read_u64(va) ?? 0
+}
+
+/// Dispatch one typed `Export` with Win64 `args`, returning the `RAX` value.
+pub fn dispatch_export(
+    mut state: Crypt32State,
+    export: Export,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.Fs } {
+    match export {
+        .CryptStringToBinaryA => bool_to_rax(crypt_string_to_binary_a(
+            args.rcx,
+            low_u32(args.rdx),
+            low_u32(args.r8),
+            args.r9,
+            args.stack(0),
+            args.stack(1),
+            args.stack(2),
+        ))
+        .CryptStringToBinaryW => bool_to_rax(crypt_string_to_binary_w(
+            args.rcx,
+            low_u32(args.rdx),
+            low_u32(args.r8),
+            args.r9,
+            args.stack(0),
+            args.stack(1),
+            args.stack(2),
+        ))
+        .CryptBinaryToStringA => bool_to_rax(crypt_binary_to_string_a(
+            args.rcx,
+            low_u32(args.rdx),
+            low_u32(args.r8),
+            args.r9,
+            args.stack(0),
+        ))
+        .CryptBinaryToStringW => bool_to_rax(crypt_binary_to_string_w(
+            args.rcx,
+            low_u32(args.rdx),
+            low_u32(args.r8),
+            args.r9,
+            args.stack(0),
+        ))
+        .CertOpenStore => cert_open_store(
+            mut state,
+            args.rcx,
+            low_u32(args.rdx),
+            args.r8,
+            low_u32(args.r9),
+            args.stack(0),
+        )
+        .CertOpenSystemStoreA => cert_open_system_store_a(mut state, args.rcx, args.rdx)
+        .CertOpenSystemStoreW => cert_open_system_store_w(mut state, args.rcx, args.rdx)
+        .CertCloseStore => bool_to_rax(cert_close_store(mut state, args.rcx, low_u32(args.rdx)))
+        .CertAddEncodedCertificateToStore => bool_to_rax(cert_add_encoded_certificate_to_store(
+            mut state,
+            args.rcx,
+            low_u32(args.rdx),
+            args.r8,
+            low_u32(args.r9),
+            low_u32(args.stack(0)),
+            args.stack(1),
+        ))
+        .CertAddCertificateContextToStore => bool_to_rax(cert_add_certificate_context_to_store(
+            mut state,
+            args.rcx,
+            args.rdx,
+            low_u32(args.r8),
+            args.r9,
+        ))
+        .CertDeleteCertificateFromStore => bool_to_rax(cert_delete_certificate_from_store(mut state, args.rcx))
+        .CertCreateCertificateContext => cert_create_certificate_context(
+            mut state,
+            low_u32(args.rcx),
+            args.rdx,
+            low_u32(args.r8),
+        )
+        .CertDuplicateCertificateContext => cert_duplicate_certificate_context(mut state, args.rcx)
+        .CertFreeCertificateContext => bool_to_rax(cert_free_certificate_context(mut state, args.rcx))
+        .CertEnumCertificatesInStore => cert_enum_certificates_in_store(mut state, args.rcx, args.rdx)
+        .CertFindCertificateInStore => cert_find_certificate_in_store(
+            mut state,
+            args.rcx,
+            low_u32(args.rdx),
+            low_u32(args.r8),
+            low_u32(args.r9),
+            args.stack(0),
+            args.stack(1),
+        )
+        .CertGetNameStringA => cert_get_name_string_a(
+            state,
+            args.rcx,
+            low_u32(args.rdx),
+            low_u32(args.r8),
+            args.r9,
+            args.stack(0),
+            low_u32(args.stack(1)),
+        ).to_u64()
+        .CertGetNameStringW => cert_get_name_string_w(
+            state,
+            args.rcx,
+            low_u32(args.rdx),
+            low_u32(args.r8),
+            args.r9,
+            args.stack(0),
+            low_u32(args.stack(1)),
+        ).to_u64()
+        .CertGetCertificateChain => bool_to_rax(cert_get_certificate_chain(
+            mut state,
+            args.rcx,
+            args.rdx,
+            args.r8,
+            args.r9,
+            args.stack(0),
+            low_u32(args.stack(1)),
+            args.stack(2),
+            args.stack(3),
+        ))
+        .CertFreeCertificateChain => {
+            let _ = cert_free_certificate_chain(mut state, args.rcx)
+            0
+        }
+        .CertVerifyCertificateChainPolicy => bool_to_rax(cert_verify_certificate_chain_policy(
+            state,
+            args.rcx,
+            args.rdx,
+            args.r8,
+            args.r9,
+        ))
+        .CryptProtectData => bool_to_rax(crypt_protect_data(
+            args.rcx,
+            args.rdx,
+            args.r8,
+            args.r9,
+            args.stack(0),
+            low_u32(args.stack(1)),
+            args.stack(2),
+        ))
+        .CryptUnprotectData => bool_to_rax(crypt_unprotect_data(
+            args.rcx,
+            args.rdx,
+            args.r8,
+            args.r9,
+            args.stack(0),
+            low_u32(args.stack(1)),
+            args.stack(2),
+        ))
+        .WinVerifyTrust => status_to_rax(win_verify_trust(state, args.rcx, args.rdx, args.r8))
+        .WinVerifyTrustEx => status_to_rax(win_verify_trust_ex(state, args.rcx, args.rdx, args.r8))
+        .GetUserNameExA => get_user_name_ex_a(state, low_i32(args.rcx), args.rdx, args.r8).to_u64()
+        .GetUserNameExW => get_user_name_ex_w(state, low_i32(args.rcx), args.rdx, args.r8).to_u64()
+        .EnumerateSecurityPackagesA => status_to_rax(enumerate_security_packages_a(args.rcx, args.rdx))
+        .EnumerateSecurityPackagesW => status_to_rax(enumerate_security_packages_w(args.rcx, args.rdx))
+        .FreeContextBuffer => status_to_rax(free_context_buffer(args.rcx))
+        .AcquireCredentialsHandleA => status_to_rax(acquire_credentials_handle_a())
+        .AcquireCredentialsHandleW => status_to_rax(acquire_credentials_handle_w())
+        .InitializeSecurityContextA => status_to_rax(initialize_security_context_a())
+        .InitializeSecurityContextW => status_to_rax(initialize_security_context_w())
+        .QuerySecurityPackageInfoA => status_to_rax(query_security_package_info_a())
+        .QuerySecurityPackageInfoW => status_to_rax(query_security_package_info_w())
+        .InitSecurityInterfaceA => init_security_interface_a()
+        .InitSecurityInterfaceW => init_security_interface_w()
+    }
+}
+
+/// Dispatch an export by its default `register_exports` `FnPtr` token (`id`)
+/// using `(rcx, rdx, r8, r9, rsp)` (`5th+` arg at `[rsp + 0x20 + k * 8]`).
+/// Returns `.Some(rax)` if `id` belongs to `win32_crypt32`, or `.None` otherwise.
+pub fn dispatch_crypt32(
+    mut state: Crypt32State,
+    id: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.Fs } {
+    let .Some(export) = Export.from_id(id) else {
+        return .None
+    }
+    .Some(dispatch_export(mut state, export, args))
+}
+
+/// Dispatch an export by exact Win32 export `name`.
+pub fn dispatch_crypt32_by_name(
+    mut state: Crypt32State,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.Fs } {
+    let .Some(export) = Export.from_name(name) else {
+        return .None
+    }
+    .Some(dispatch_export(mut state, export, args))
+}

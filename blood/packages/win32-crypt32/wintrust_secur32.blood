@@ -1,0 +1,305 @@
+/// Clean-room `wintrust.dll` (`WinVerifyTrust`, `WinVerifyTrustEx`) and
+/// `secur32.dll` (and `sspicli.dll` forward targets) core functions.
+///
+/// - `WinVerifyTrust` / `WinVerifyTrustEx` **never** fake `ERROR_SUCCESS`. For
+///   `WTD_CHOICE_FILE` targets resolved through `Crypt32State`'s `Vfs`, the PE32+
+///   `IMAGE_DIRECTORY_ENTRY_SECURITY` (data directory 4) is inspected via
+///   `pe_image`: absent returns `TRUST_E_NOSIGNATURE` (`0x800B_0100`), present
+///   and in-bounds returns honest `TRUST_E_PROVIDER_UNKNOWN` (`0x800B_0001`),
+///   and out-of-bounds returns `TRUST_E_SUBJECT_NOT_TRUSTED` (`0x800B_0004`).
+/// - `GetUserNameEx{A,W}` serves only the caller-configured `UserIdentity`
+///   (default `"WORKGROUP\\user"`) and never reads host usernames.
+/// - `EnumerateSecurityPackages{A,W}` honestly reports `0` packages; SSPI
+///   credential/context entry points fail honestly with `SEC_E_SECPKG_NOT_FOUND`
+///   or `SEC_E_UNSUPPORTED_FUNCTION`.
+namespace win32_crypt32
+
+// `WINTRUST_DATA.dwUnionChoice` (`wintrust.h`).
+pub const WTD_CHOICE_FILE: u32 = 1
+
+// Win64 `WINTRUST_DATA` and `WINTRUST_FILE_INFO` minimum sizes.
+priv const WINTRUST_DATA_MIN_SIZE: u32 = 0x50
+priv const WINTRUST_FILE_INFO_MIN_SIZE: u32 = 0x20
+priv const WIN_CERTIFICATE_HEADER_SIZE: u32 = 8
+
+// `EXTENDED_NAME_FORMAT` (`secext.h`).
+pub const NAME_UNKNOWN: i32 = 0
+pub const NAME_SAM_COMPATIBLE: i32 = 2
+pub const NAME_DISPLAY: i32 = 3
+pub const NAME_USER_PRINCIPAL: i32 = 8
+
+// ---------------------------------------------------------------------------
+// `wintrust.dll`
+// ---------------------------------------------------------------------------
+
+/// Inspect raw PE32+ file bytes for `IMAGE_DIRECTORY_ENTRY_SECURITY` (index 4).
+///
+/// Remember that in PE32+ `DataDirectory[4].VirtualAddress` (`dir.rva`) is a
+/// **raw file offset**, not an RVA. Never returns `0` (`ERROR_SUCCESS`).
+pub fn inspect_pe_security_directory(bytes: [u8]) -> i32 {
+    let pe = match (try pe_image.Pe.parse(bytes)) {
+        .Ok(p) => p
+        .Err(_) => return TRUST_E_NOSIGNATURE
+    }
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_SECURITY)
+    if dir.rva == 0u32 || dir.size == 0u32 {
+        return TRUST_E_NOSIGNATURE
+    }
+    if dir.size < WIN_CERTIFICATE_HEADER_SIZE {
+        return TRUST_E_SUBJECT_NOT_TRUSTED
+    }
+    let off = dir.rva.to_u64()
+    let sz = dir.size.to_u64()
+    let .Ok(end) = (try port_bytes.checked_add_u64(off, sz)) else {
+        return TRUST_E_SUBJECT_NOT_TRUSTED
+    }
+    if end > bytes.len() {
+        return TRUST_E_SUBJECT_NOT_TRUSTED
+    }
+    // Authenticode PKCS#7 verification is not implemented; fail honestly.
+    TRUST_E_PROVIDER_UNKNOWN
+}
+
+/// Win32 `WinVerifyTrust`. Never returns `ERROR_SUCCESS` (`0`).
+pub fn win_verify_trust(
+    state: Crypt32State,
+    hwnd: u64,
+    pg_action_id: u64,
+    p_wvt_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let _ = hwnd
+    if pg_action_id == 0 || p_wvt_data == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return E_INVALIDARG
+    }
+    let wvt_buf: [u8; 80] = [0u8; 80]
+    if !guest_read_exact(p_wvt_data, mut wvt_buf) {
+        set_last_error(ERROR_NOACCESS)
+        return TRUST_E_PROVIDER_UNKNOWN
+    }
+    let cb_struct = std.bytes.load_u32_le(wvt_buf, 0x00)
+    if cb_struct < WINTRUST_DATA_MIN_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return E_INVALIDARG
+    }
+    let union_choice = std.bytes.load_u32_le(wvt_buf, 0x20)
+    let union_ptr = std.bytes.load_u64_le(wvt_buf, 0x28)
+    if union_choice != WTD_CHOICE_FILE || union_ptr == 0 {
+        return TRUST_E_SUBJECT_FORM_UNKNOWN
+    }
+
+    let file_buf: [u8; 32] = [0u8; 32]
+    if !guest_read_exact(union_ptr, mut file_buf) {
+        set_last_error(ERROR_NOACCESS)
+        return TRUST_E_PROVIDER_UNKNOWN
+    }
+    let file_cb = std.bytes.load_u32_le(file_buf, 0x00)
+    if file_cb < WINTRUST_FILE_INFO_MIN_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return E_INVALIDARG
+    }
+    let path_va = std.bytes.load_u64_le(file_buf, 0x08)
+    if path_va == 0 {
+        return TRUST_E_NOSIGNATURE
+    }
+    let win_path = match (try win32_rt_base.read_wstr_u16(path_va, MAX_GUEST_PATH_UNITS)) {
+        .Ok(p) => p
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return CRYPT_E_FILE_ERROR_HR
+        }
+    }
+    if win_path.is_empty() {
+        return TRUST_E_NOSIGNATURE
+    }
+    let .Some(vfs) = state.vfs_view() else {
+        return TRUST_E_PROVIDER_UNKNOWN
+    }
+    let host_path = match (try vfs.resolve_case_insensitive(win_path)) {
+        .Ok(p) => p
+        .Err(_) => return CRYPT_E_FILE_ERROR_HR
+    }
+    let data = match (try std.sys.Fs.read(host_path)) {
+        .Ok(b) => b
+        .Err(std.sys.IoError { .. }) => return CRYPT_E_FILE_ERROR_HR
+    }
+    inspect_pe_security_directory(data.view_of())
+}
+
+/// Win32 `WinVerifyTrustEx`. Delegates to `win_verify_trust`; never returns `0`.
+pub fn win_verify_trust_ex(
+    state: Crypt32State,
+    hwnd: u64,
+    pg_action_id: u64,
+    p_win_trust_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    win_verify_trust(state, hwnd, pg_action_id, p_win_trust_data)
+}
+
+// ---------------------------------------------------------------------------
+// `secur32.dll` (and `sspicli.dll` forward targets)
+// ---------------------------------------------------------------------------
+
+priv fn format_user_name(id: UserIdentity, name_format: i32) -> Option<str> {
+    match name_format {
+        NAME_SAM_COMPATIBLE => {
+            let out = std.bytes.Bytes.with_capacity(id.domain.len() + 1 + id.username.len())
+            out.push_str(id.domain)
+            out.push_byte('\\')
+            out.push_str(id.username)
+            (try std.bytes.Bytes.into_str(move out)).ok()
+        }
+        NAME_DISPLAY => .Some(id.display_name.clone())
+        NAME_USER_PRINCIPAL => .Some(id.user_principal.clone())
+        _ => .None
+    }
+}
+
+priv fn get_user_name_ex_impl(
+    state: Crypt32State,
+    name_format: i32,
+    lp_name_buffer: u64,
+    n_size_va: u64,
+    wide: bool,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Some(caller_cap) = guest_read_u32(n_size_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u8
+    }
+    if name_format == NAME_UNKNOWN {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u8
+    }
+    let .Some(text) = format_user_name(state.user_identity(), name_format) else {
+        set_last_error(ERROR_NONE_MAPPED)
+        return 0u8
+    }
+    let char_len = if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
+    let required = char_len + 1
+    if required > std.u32.MAX.to_u64() {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u8
+    }
+    let required_u32 = required.to_u32()
+    if lp_name_buffer == 0 || caller_cap < required_u32 {
+        let _ = guest_write_u32(n_size_va, required_u32)
+        set_last_error(ERROR_MORE_DATA)
+        return 0u8
+    }
+    let ok = if wide {
+        (try win32_rt_base.write_wstr_u16(lp_name_buffer, caller_cap.to_u64(), text)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(lp_name_buffer, caller_cap.to_u64(), text)).is_ok()
+    }
+    if !ok {
+        set_last_error(ERROR_NOACCESS)
+        return 0u8
+    }
+    // Per Microsoft Learn, on success `*nSize` receives characters copied EXCLUDING NUL.
+    let _ = guest_write_u32(n_size_va, char_len.to_u32())
+    1u8
+}
+
+/// Win32 `GetUserNameExA`.
+pub fn get_user_name_ex_a(
+    state: Crypt32State,
+    name_format: i32,
+    lp_name_buffer: u64,
+    n_size_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    get_user_name_ex_impl(state, name_format, lp_name_buffer, n_size_va, false)
+}
+
+/// Win32 `GetUserNameExW`.
+pub fn get_user_name_ex_w(
+    state: Crypt32State,
+    name_format: i32,
+    lp_name_buffer: u64,
+    n_size_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    get_user_name_ex_impl(state, name_format, lp_name_buffer, n_size_va, true)
+}
+
+priv fn enumerate_security_packages_impl(
+    pc_packages: u64,
+    pp_package_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(pc_packages, 4) || pc_packages == 0 {
+        return E_INVALIDARG
+    }
+    if !checked_va_span(pp_package_info, 8) || pp_package_info == 0 {
+        return E_INVALIDARG
+    }
+    if !guest_write_u32(pc_packages, 0u32) || !guest_write_u64(pp_package_info, 0u64) {
+        return E_INVALIDARG
+    }
+    SEC_E_OK
+}
+
+/// Win32 `EnumerateSecurityPackagesA`. Honestly reports `0` packages.
+pub fn enumerate_security_packages_a(
+    pc_packages: u64,
+    pp_package_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    enumerate_security_packages_impl(pc_packages, pp_package_info)
+}
+
+/// Win32 `EnumerateSecurityPackagesW`. Honestly reports `0` packages.
+pub fn enumerate_security_packages_w(
+    pc_packages: u64,
+    pp_package_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    enumerate_security_packages_impl(pc_packages, pp_package_info)
+}
+
+/// Win32 `FreeContextBuffer`. `NULL` returns `SEC_E_OK`; non-null buffers were
+/// never allocated by this package and return `SEC_E_UNSUPPORTED_FUNCTION`.
+pub fn free_context_buffer(pv_context_buffer: u64) -> i32 {
+    if pv_context_buffer == 0 {
+        SEC_E_OK
+    } else {
+        SEC_E_UNSUPPORTED_FUNCTION
+    }
+}
+
+/// Win32 `AcquireCredentialsHandleA`. Always returns `SEC_E_SECPKG_NOT_FOUND`.
+pub fn acquire_credentials_handle_a() -> i32 {
+    SEC_E_SECPKG_NOT_FOUND
+}
+
+/// Win32 `AcquireCredentialsHandleW`. Always returns `SEC_E_SECPKG_NOT_FOUND`.
+pub fn acquire_credentials_handle_w() -> i32 {
+    SEC_E_SECPKG_NOT_FOUND
+}
+
+/// Win32 `InitializeSecurityContextA`. Always returns `SEC_E_UNSUPPORTED_FUNCTION`.
+pub fn initialize_security_context_a() -> i32 {
+    SEC_E_UNSUPPORTED_FUNCTION
+}
+
+/// Win32 `InitializeSecurityContextW`. Always returns `SEC_E_UNSUPPORTED_FUNCTION`.
+pub fn initialize_security_context_w() -> i32 {
+    SEC_E_UNSUPPORTED_FUNCTION
+}
+
+/// Win32 `QuerySecurityPackageInfoA`. Always returns `SEC_E_SECPKG_NOT_FOUND`.
+pub fn query_security_package_info_a() -> i32 {
+    SEC_E_SECPKG_NOT_FOUND
+}
+
+/// Win32 `QuerySecurityPackageInfoW`. Always returns `SEC_E_SECPKG_NOT_FOUND`.
+pub fn query_security_package_info_w() -> i32 {
+    SEC_E_SECPKG_NOT_FOUND
+}
+
+/// Win32 `InitSecurityInterfaceA`. Returns `NULL` + `ERROR_NOT_SUPPORTED`.
+pub fn init_security_interface_a() -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    0
+}
+
+/// Win32 `InitSecurityInterfaceW`. Returns `NULL` + `ERROR_NOT_SUPPORTED`.
+pub fn init_security_interface_w() -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    0
+}

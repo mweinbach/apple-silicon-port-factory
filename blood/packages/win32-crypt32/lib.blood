@@ -1,0 +1,223 @@
+/// Shared Win32 constants, disjoint handle-tag helpers, and unaligned-safe
+/// guest-VA memory helpers for `win32_crypt32` (`crypt32.dll`, `wintrust.dll`,
+/// `secur32.dll`, and `sspicli.dll` forwarders).
+namespace win32_crypt32
+
+/// Package ABI version for `win32_crypt32`.
+pub const ABI_VERSION: u32 = 1
+
+// ---------------------------------------------------------------------------
+// Disjoint handle tags (bits 56..63 over `win32_rt_base.HandleTable` 56-bit ids)
+// ---------------------------------------------------------------------------
+
+/// Mask selecting the 8-bit subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Mask selecting the underlying 56-bit `win32_rt_base.HandleTable` handle.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// Distinct tag for `HCERTSTORE` handles (`0x43` = `'C'` in bits `56..63`).
+pub const HCERTSTORE_TAG: u64 = 0x4300_0000_0000_0000
+/// Distinct tag for `PCCERT_CHAIN_CONTEXT` handles (`0x4B` = `'K'` in bits `56..63`).
+pub const HCERTCHAIN_TAG: u64 = 0x4B00_0000_0000_0000
+
+// ---------------------------------------------------------------------------
+// Win32 booleans and error / HRESULT / SECURITY_STATUS constants (`winerror.h`)
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_NONE_MAPPED: u32 = win32_abi_core.ERROR_NONE_MAPPED
+
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+// CryptoAPI `CRYPT_E_*` codes (unsigned 32-bit for `SetLastError`).
+pub const CRYPT_E_FILE_ERROR: u32 = 0x8009_2003
+pub const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004
+pub const CRYPT_E_EXISTS: u32 = 0x8009_2005
+pub const CRYPT_E_PENDING_CLOSE: u32 = 0x8009_2008
+pub const CRYPT_E_ASN1_BADTAG: u32 = 0x8009_310B
+
+// Certificate chain policy `CERT_E_*` codes (unsigned 32-bit `dwError`).
+pub const CERT_E_EXPIRED: u32 = 0x800B_0101
+pub const CERT_E_VALIDITYPERIODNESTING: u32 = 0x800B_0102
+pub const CERT_E_UNTRUSTEDROOT: u32 = 0x800B_0109
+pub const CERT_E_REVOKED: u32 = 0x800B_010C
+pub const CERT_E_CN_NO_MATCH: u32 = 0x800B_010F
+
+// WinTrust `TRUST_E_*` / `CRYPT_E_FILE_ERROR` signed 32-bit `LONG` codes.
+pub const TRUST_E_PROVIDER_UNKNOWN: i32 = -0x7FF4_FFFF // 0x800B_0001
+pub const TRUST_E_ACTION_UNKNOWN: i32 = -0x7FF4_FFFE   // 0x800B_0002
+pub const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = -0x7FF4_FFFD // 0x800B_0003
+pub const TRUST_E_SUBJECT_NOT_TRUSTED: i32 = -0x7FF4_FFFC  // 0x800B_0004
+pub const TRUST_E_NOSIGNATURE: i32 = -0x7FF4_FF00      // 0x800B_0100
+pub const CRYPT_E_FILE_ERROR_HR: i32 = -0x7FF6_DFFD    // 0x8009_2003
+
+// SSPI `SEC_E_*` signed 32-bit `SECURITY_STATUS` codes.
+pub const SEC_E_OK: i32 = 0
+pub const SEC_E_UNSUPPORTED_FUNCTION: i32 = -0x7FF6_FCFE // 0x8009_0302
+pub const SEC_E_SECPKG_NOT_FOUND: i32 = -0x7FF6_FCFB     // 0x8009_0305
+pub const SEC_E_INVALID_TOKEN: i32 = -0x7FF6_FCF8        // 0x8009_0308
+
+/// Maximum string or blob length read from untrusted guest pointers (16 MiB).
+pub const MAX_GUEST_CODEC_LEN: u64 = 16 * 1024 * 1024
+/// Maximum wide string code units scanned for paths/names.
+pub const MAX_GUEST_PATH_UNITS: u64 = 32_768
+
+// ---------------------------------------------------------------------------
+// Scalar, TLS error, and handle-tag helpers
+// ---------------------------------------------------------------------------
+
+/// Truncate a `u64` to its low 32 bits (Win64 ABI ignores upper 32 bits of `DWORD`/`LONG`).
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+/// Truncate a `u64` to its low 32 bits interpreted as signed `i32`.
+pub fn low_i32(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+/// Zero-extend a 32-bit `BOOL` / `DWORD` into Win64 `RAX`.
+pub fn bool_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+/// Sign-extend a 32-bit `LONG` / `SECURITY_STATUS` / `HRESULT` into Win64 `RAX`.
+pub fn status_to_rax(v: i32) -> u64 {
+    v.to_i64().cast_unsigned()
+}
+
+/// Record Win32 `LastError` via `win32_rt_base`'s shared fast TLS slot `3`.
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read Win32 `LastError` via `win32_rt_base`'s shared fast TLS slot `3`.
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Attach `tag` (bits `56..63`) to a 56-bit `win32_rt_base.HandleTable` handle.
+pub fn tag_handle(tag: u64, raw: u64) -> u64 {
+    tag | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+/// Validate `tag` and underlying `HandleTable` bit layout, stripping the tag.
+pub fn untag_handle(h: u64, tag: u64) -> Option<u64> {
+    if (h & HANDLE_TAG_MASK) != tag {
+        return .None
+    }
+    let inner = h & HANDLE_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(inner) {
+        return .None
+    }
+    .Some(inner)
+}
+
+/// Return `true` iff `[base, base + len)` is non-null (for `len > 0`) and does
+/// not overflow `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if base == 0 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(base, len)).is_ok()
+}
+
+/// Read `dst.len()` bytes from an unaligned guest VA via `port_guest_mem`.
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, dst.len()) {
+        return false
+    }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+/// Write `src` bytes to an unaligned guest VA via `port_guest_mem`.
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, src.len()) {
+        return false
+    }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+/// Read a little-endian `u16` from an unaligned guest VA (rejects null / wrap).
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 2) {
+        return .None
+    }
+    (try port_guest_mem.rd_u16(va)).ok()
+}
+
+/// Read a little-endian `u32` from an unaligned guest VA (rejects null / wrap).
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 4) {
+        return .None
+    }
+    (try port_guest_mem.rd_u32(va)).ok()
+}
+
+/// Read a little-endian `u64` from an unaligned guest VA (rejects null / wrap).
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 8) {
+        return .None
+    }
+    (try port_guest_mem.rd_u64(va)).ok()
+}
+
+/// Write a little-endian `u32` to an unaligned guest VA (rejects null / wrap).
+pub fn guest_write_u32(va: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 4) {
+        return false
+    }
+    (try port_guest_mem.wr_u32(va, val)).is_ok()
+}
+
+/// Write a little-endian `u64` to an unaligned guest VA (rejects null / wrap).
+pub fn guest_write_u64(va: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 8) {
+        return false
+    }
+    (try port_guest_mem.wr_u64(va, val)).is_ok()
+}
+
+/// Lowercase ASCII bytes while keeping non-ASCII UTF-8 bytes intact.
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+/// Return `true` iff `haystack` contains `needle` (ASCII case-insensitive).
+pub fn ascii_contains_ignore_case(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    let hl = ascii_lower_str(haystack)
+    let nl = ascii_lower_str(needle)
+    hl.contains(nl)
+}

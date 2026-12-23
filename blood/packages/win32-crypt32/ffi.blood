@@ -1,0 +1,273 @@
+/// Raw C-ABI bindings and status constants for `native/crypt32_apple.c`.
+///
+/// Consumers in other workspace packages must set `allow_ffi: true` on their
+/// `win32_crypt32` dependency and wire `provide { Crypt32AppleFfi } { ... }`.
+/// Intentionally contains no `@indirect` operations and invokes zero Blood
+/// callbacks.
+namespace win32_crypt32
+
+/// Expected ABI contract version returned by `Crypt32AppleFfi.abi_version()`.
+pub const C32_FFI_ABI_VERSION: u32 = 1
+
+/// Maximum DER certificate size accepted by the native shim (1 MiB).
+pub const C32_MAX_DER_LEN: u64 = 1024 * 1024
+
+/// Maximum certificates in a single evaluated chain.
+pub const C32_MAX_CHAIN: u64 = 64
+
+/// Maximum pinned trust anchors in a single chain evaluation.
+pub const C32_MAX_ANCHORS: u64 = 256
+
+// Status codes mirroring `ASPF_C32_*` in `native/crypt32_apple.h`.
+pub const C32_OK: i32 = 0
+pub const C32_ERR_INVALID: i32 = -1
+pub const C32_ERR_BUFFER_TOO_SMALL: i32 = -2
+pub const C32_ERR_NOMEM: i32 = -3
+pub const C32_ERR_INTERNAL: i32 = -4
+pub const C32_ERR_UNSUPPORTED: i32 = -5
+
+// Verification flags mirroring `ASPF_C32_VERIFY_*` in `native/crypt32_apple.h`.
+pub const C32_VERIFY_SSL: u32 = 1
+pub const C32_VERIFY_ALLOW_NETWORK: u32 = 2
+
+// Selected Apple `Security.framework` `OSStatus` codes (`SecBase.h`).
+pub const ERR_SEC_HOST_NAME_MISMATCH: i32 = -67602
+pub const ERR_SEC_CERTIFICATE_EXPIRED: i32 = -67818
+pub const ERR_SEC_CERTIFICATE_NOT_VALID_YET: i32 = -67819
+pub const ERR_SEC_CERTIFICATE_REVOKED: i32 = -67820
+pub const ERR_SEC_NOT_TRUSTED: i32 = -67843
+pub const ERR_SEC_CERTIFICATE_VALIDITY_PERIOD_TOO_LONG: i32 = -67901
+
+/// Stateless C11 service backed by Apple `Security.framework` and
+/// `CoreFoundation` (or honest `C32_ERR_UNSUPPORTED` stubs on non-Apple builds).
+pub shareable extern service Crypt32AppleFfi {
+    fn abi_version() -> u32 = "aspf_c32_abi_version"
+
+    fn cert_validate_and_info(
+        @ptr der: [u8],
+        der_len: u32,
+        @ptr mut subj_buf: [u8],
+        subj_cap: u32,
+        mut subj_len: u32,
+        @ptr mut serial_buf: [u8],
+        serial_cap: u32,
+        mut serial_len: u32,
+    ) -> i32 = "aspf_c32_cert_validate_and_info"
+
+    fn verify_chain_flat(
+        @ptr certs_blob: [u8],
+        certs_blob_len: u32,
+        @ptr cert_lens: [u32],
+        cert_count: u32,
+        @ptr anchors_blob: [u8],
+        anchors_blob_len: u32,
+        @ptr anchor_lens: [u32],
+        anchor_count: u32,
+        @ptr hostname: [u8],
+        hostname_len: u32,
+        anchors_only: u32,
+        flags: u32,
+        mut out_trusted: u32,
+        mut out_osstatus: i32,
+    ) -> i32 = "aspf_c32_verify_chain_flat"
+}
+
+/// Validated X.509 certificate metadata extracted by `SecCertificateCreateWithData`.
+@derive(Eq, Show)
+pub struct CertInfo {
+    /// UTF-8 subject summary from `SecCertificateCopySubjectSummary`.
+    pub subject: str
+    /// Raw serial number bytes from `SecCertificateCopySerialNumberData`.
+    pub serial: Vec<u8>
+}
+
+/// Result of evaluating a DER certificate chain via Apple `SecTrust`.
+@derive(Copy, Eq, Show)
+pub struct ChainVerifyResult {
+    /// `true` strictly when `SecTrustEvaluateWithError` returned `true`.
+    pub trusted: bool
+    /// `0` when trusted, or the `OSStatus` / `CFErrorGetCode` on rejection.
+    pub osstatus: i32
+}
+
+/// Errors returned by the safe Blood wrappers over `Crypt32AppleFfi`.
+@derive(Copy, Eq, Show)
+pub enum AppleCertError {
+    InvalidData
+    OutOfMemory
+    Unsupported
+    Internal
+}
+
+/// Map `AppleCertError` to a Win32 `GetLastError` value.
+pub fn AppleCertError.win32_code(e: AppleCertError) -> u32 {
+    match e {
+        .InvalidData => CRYPT_E_ASN1_BADTAG
+        .OutOfMemory => ERROR_NOT_ENOUGH_MEMORY
+        .Unsupported => ERROR_NOT_SUPPORTED
+        .Internal => ERROR_GEN_FAILURE
+    }
+}
+
+priv fn map_ffi_error(rc: i32) -> AppleCertError {
+    match rc {
+        C32_ERR_INVALID => .InvalidData
+        C32_ERR_NOMEM => .OutOfMemory
+        C32_ERR_UNSUPPORTED => .Unsupported
+        _ => .Internal
+    }
+}
+
+/// Validate DER-encoded X.509 bytes via Apple `Security.framework` and return
+/// the decoded UTF-8 subject summary and serial number bytes.
+pub fn validate_cert_der(der: [u8]) -> CertInfo needs { Crypt32AppleFfi } fails { AppleCertError } {
+    if der.is_empty() || der.len() > C32_MAX_DER_LEN {
+        fail .InvalidData
+    }
+    let der_len = der.len().to_u32()
+    let subj_buf = Vec.zeroed_u8(512)
+    let serial_buf = Vec.zeroed_u8(64)
+    let subj_len: u32 = 0
+    let serial_len: u32 = 0
+    let rc = Crypt32AppleFfi.cert_validate_and_info(
+        der,
+        der_len,
+        mut subj_buf.view_of_mut(),
+        512u32,
+        mut subj_len,
+        mut serial_buf.view_of_mut(),
+        64u32,
+        mut serial_len,
+    )
+    if rc == C32_ERR_BUFFER_TOO_SMALL {
+        let next_subj_cap = std.num.max(subj_len.to_u64(), 1)
+        let next_serial_cap = std.num.max(serial_len.to_u64(), 1)
+        if next_subj_cap > C32_MAX_DER_LEN || next_serial_cap > C32_MAX_DER_LEN {
+            fail .InvalidData
+        }
+        subj_buf = Vec.zeroed_u8(next_subj_cap)
+        serial_buf = Vec.zeroed_u8(next_serial_cap)
+        rc = Crypt32AppleFfi.cert_validate_and_info(
+            der,
+            der_len,
+            mut subj_buf.view_of_mut(),
+            next_subj_cap.to_u32(),
+            mut subj_len,
+            mut serial_buf.view_of_mut(),
+            next_serial_cap.to_u32(),
+            mut serial_len,
+        )
+    }
+    if rc != C32_OK {
+        fail map_ffi_error(rc)
+    }
+    let sl = subj_len.to_u64()
+    let ser_l = serial_len.to_u64()
+    let subject = if sl == 0 {
+        ""
+    } else {
+        try {
+            std.text.from_utf8_slice(subj_buf.view_range(0, sl))?
+        } catch {
+            std.Malformed { .. } => fail .InvalidData
+        }
+    }
+    let serial = if ser_l == 0 {
+        Vec.new()
+    } else {
+        serial_buf.slice(0, ser_l)
+    }
+    CertInfo { subject, serial }
+}
+
+priv fn pack_der_list(items: [Vec<u8>], max_count: u64) -> (Vec<u8>, Vec<u32>) fails { AppleCertError } {
+    if items.len() > max_count {
+        fail .InvalidData
+    }
+    let total: u64 = 0
+    for item in items {
+        let n = item.len()
+        if n == 0 || n > C32_MAX_DER_LEN {
+            fail .InvalidData
+        }
+        let .Ok(next) = (try port_bytes.checked_add_u64(total, n)) else { fail .InvalidData }
+        if next > std.u32.MAX.to_u64() {
+            fail .InvalidData
+        }
+        total = next
+    }
+    let blob = std.bytes.Bytes.with_capacity(total)
+    let lens: Vec<u32> = Vec.with_capacity(items.len())
+    for item in items {
+        blob.push_bytes(item.view_of())
+        lens.push(item.len().to_u32())
+    }
+    (std.bytes.Bytes.into_vec(move blob), lens)
+}
+
+/// Options controlling `verify_chain_der` policy and trust evaluation.
+@derive(Copy, Default, Eq, Show)
+pub struct ChainVerifyOptions {
+    /// Use `SecPolicyCreateSSL` (`true`) instead of `SecPolicyCreateBasicX509` (`false`).
+    pub use_ssl: bool = false
+    /// Trust only the supplied anchors (`true`) rather than including system roots (`false`).
+    pub anchors_only: bool = false
+    /// Allow `SecTrust` network fetches for OCSP/AIA (`false` by default; offline).
+    pub allow_network: bool = false
+}
+
+/// Evaluate a DER-encoded X.509 certificate chain (`certs[0]` = leaf) using
+/// Apple `SecTrustEvaluateWithError`.
+pub fn verify_chain_der(
+    certs: [Vec<u8>],
+    anchors: [Vec<u8>],
+    hostname: Option<str>,
+    options: ChainVerifyOptions,
+) -> ChainVerifyResult needs { Crypt32AppleFfi } fails { AppleCertError } {
+    if certs.is_empty() {
+        fail .InvalidData
+    }
+    let (cert_blob, cert_lens) = pack_der_list(certs, C32_MAX_CHAIN)?
+    let (anchor_blob, anchor_lens) = pack_der_list(anchors, C32_MAX_ANCHORS)?
+    // Non-empty sentinel buffers avoid passing a null pointer to `@ptr` when count == 0.
+    let anchor_dummy: [u8; 1] = [0u8]
+    let anchor_len_dummy: [u32; 1] = [0u32]
+    let host_bytes: Vec<u8> = match hostname {
+        .Some(h) => {
+            if h.len() > 1024 { fail .InvalidData }
+            std.bytes.of_str(h)
+        }
+        .None => Vec.new()
+    }
+    let host_dummy: [u8; 1] = [0u8]
+    let flags: u32 = (if options.use_ssl || !host_bytes.is_empty() { C32_VERIFY_SSL } else { 0u32 })
+        | (if options.allow_network { C32_VERIFY_ALLOW_NETWORK } else { 0u32 })
+    let trusted_u32: u32 = 0
+    let osstatus: i32 = 0
+    let a_slice: [u8] = if anchor_blob.is_empty() { anchor_dummy } else { anchor_blob.view_of() }
+    let al_slice: [u32] = if anchor_lens.is_empty() { anchor_len_dummy } else { anchor_lens.view_of() }
+    let h_slice: [u8] = if host_bytes.is_empty() { host_dummy } else { host_bytes.view_of() }
+    let rc = Crypt32AppleFfi.verify_chain_flat(
+        cert_blob.view_of(),
+        cert_blob.len().to_u32(),
+        cert_lens.view_of(),
+        cert_lens.len().to_u32(),
+        a_slice,
+        anchor_blob.len().to_u32(),
+        al_slice,
+        anchor_lens.len().to_u32(),
+        h_slice,
+        host_bytes.len().to_u32(),
+        if options.anchors_only { 1u32 } else { 0u32 },
+        flags,
+        mut trusted_u32,
+        mut osstatus,
+    )
+    if rc != C32_OK {
+        fail map_ffi_error(rc)
+    }
+    ChainVerifyResult {
+        trusted: trusted_u32 != 0u32
+        osstatus
+    }
+}

@@ -1,0 +1,873 @@
+/// Unit and integration tests for `win32_crypt32` (`crypt32.dll`, `wintrust.dll`,
+/// `secur32.dll`, and `sspicli.dll` forwarders).
+///
+/// The two embedded DER X.509v3 certificates (`TEST_CERT_1_DER` and
+/// `TEST_CERT_2_DER`) are synthetic self-signed P-256 test fixtures using
+/// RFC 2606 `.invalid` names (`CN=test.example.invalid`, `CN=other.example.invalid`,
+/// `O=Example Test Org`), valid `2020-01-01T00:00:00Z`..`2049-12-31T23:59:59Z`.
+/// Their ephemeral private keys were discarded immediately upon generation;
+/// no private key or personal information is stored in this repository.
+namespace win32_crypt32
+
+priv const TEST_CERT_1_DER: [u8; 483] = [
+    0x30, 0x82, 0x01, 0xDF, 0x30, 0x82, 0x01, 0x84, 0xA0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x04, 0x01,
+    0x02, 0x03, 0x04, 0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02, 0x30,
+    0x3A, 0x31, 0x1D, 0x30, 0x1B, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x14, 0x74, 0x65, 0x73, 0x74,
+    0x2E, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64,
+    0x31, 0x19, 0x30, 0x17, 0x06, 0x03, 0x55, 0x04, 0x0A, 0x0C, 0x10, 0x45, 0x78, 0x61, 0x6D, 0x70,
+    0x6C, 0x65, 0x20, 0x54, 0x65, 0x73, 0x74, 0x20, 0x4F, 0x72, 0x67, 0x30, 0x1E, 0x17, 0x0D, 0x32,
+    0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5A, 0x17, 0x0D, 0x34, 0x39,
+    0x31, 0x32, 0x33, 0x31, 0x32, 0x33, 0x35, 0x39, 0x35, 0x39, 0x5A, 0x30, 0x3A, 0x31, 0x1D, 0x30,
+    0x1B, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x14, 0x74, 0x65, 0x73, 0x74, 0x2E, 0x65, 0x78, 0x61,
+    0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64, 0x31, 0x19, 0x30, 0x17,
+    0x06, 0x03, 0x55, 0x04, 0x0A, 0x0C, 0x10, 0x45, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x20, 0x54,
+    0x65, 0x73, 0x74, 0x20, 0x4F, 0x72, 0x67, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48,
+    0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42,
+    0x00, 0x04, 0x26, 0x0A, 0x5E, 0xEA, 0x56, 0x38, 0xAC, 0x71, 0x5D, 0x22, 0x13, 0x3D, 0x6A, 0x83,
+    0xDA, 0xD0, 0x75, 0xB1, 0x85, 0x76, 0x4F, 0x35, 0xFB, 0x06, 0x63, 0x0D, 0xF8, 0xDA, 0xF9, 0xEA,
+    0xD5, 0x5E, 0x21, 0xCE, 0x18, 0xA1, 0x69, 0x8F, 0xFD, 0x15, 0xC5, 0xE7, 0x93, 0xEF, 0x4C, 0x35,
+    0x3C, 0x2E, 0xEB, 0x4F, 0x5A, 0x33, 0x94, 0x7B, 0x45, 0x7D, 0x0F, 0x8D, 0x0F, 0x56, 0x84, 0x2D,
+    0x51, 0x73, 0xA3, 0x78, 0x30, 0x76, 0x30, 0x0F, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x01, 0x01, 0xFF,
+    0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xFF, 0x30, 0x0E, 0x06, 0x03, 0x55, 0x1D, 0x0F, 0x01, 0x01,
+    0xFF, 0x04, 0x04, 0x03, 0x02, 0x02, 0x84, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1D, 0x25, 0x04, 0x0C,
+    0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x1F, 0x06, 0x03,
+    0x55, 0x1D, 0x11, 0x04, 0x18, 0x30, 0x16, 0x82, 0x14, 0x74, 0x65, 0x73, 0x74, 0x2E, 0x65, 0x78,
+    0x61, 0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64, 0x30, 0x1D, 0x06,
+    0x03, 0x55, 0x1D, 0x0E, 0x04, 0x16, 0x04, 0x14, 0x6E, 0x13, 0xCA, 0xF7, 0x6B, 0x2B, 0x5B, 0x49,
+    0x2E, 0xF7, 0x08, 0x3F, 0xF7, 0xF5, 0x21, 0x09, 0x81, 0xAC, 0x63, 0x35, 0x30, 0x0A, 0x06, 0x08,
+    0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02, 0x03, 0x49, 0x00, 0x30, 0x46, 0x02, 0x21, 0x00,
+    0xA4, 0xB0, 0x88, 0x4B, 0x68, 0xDE, 0x3C, 0x1F, 0xB0, 0x83, 0x86, 0x1C, 0x20, 0xC9, 0xC5, 0x55,
+    0x30, 0x99, 0x4C, 0xC9, 0x32, 0x98, 0x14, 0x24, 0xEF, 0x83, 0x30, 0xA1, 0x75, 0x3C, 0xFA, 0xBC,
+    0x02, 0x21, 0x00, 0xB3, 0xAA, 0x84, 0xF8, 0xC7, 0x57, 0xE1, 0x82, 0x86, 0xF6, 0x2F, 0x5F, 0x85,
+    0x9E, 0x1B, 0xBA, 0x70, 0x8E, 0x82, 0x8F, 0xD7, 0x16, 0x3F, 0x8E, 0x70, 0xFA, 0x25, 0x16, 0x87,
+    0xA0, 0xFA, 0x16,
+]
+
+priv const TEST_CERT_2_DER: [u8; 483] = [
+    0x30, 0x82, 0x01, 0xDF, 0x30, 0x82, 0x01, 0x85, 0xA0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x0A,
+    0x0B, 0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02, 0x30, 0x3B, 0x31,
+    0x1E, 0x30, 0x1C, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x15, 0x6F, 0x74, 0x68, 0x65, 0x72, 0x2E,
+    0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64, 0x31,
+    0x19, 0x30, 0x17, 0x06, 0x03, 0x55, 0x04, 0x0A, 0x0C, 0x10, 0x45, 0x78, 0x61, 0x6D, 0x70, 0x6C,
+    0x65, 0x20, 0x54, 0x65, 0x73, 0x74, 0x20, 0x4F, 0x72, 0x67, 0x30, 0x1E, 0x17, 0x0D, 0x32, 0x30,
+    0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5A, 0x17, 0x0D, 0x34, 0x39, 0x31,
+    0x32, 0x33, 0x31, 0x32, 0x33, 0x35, 0x39, 0x35, 0x39, 0x5A, 0x30, 0x3B, 0x31, 0x1E, 0x30, 0x1C,
+    0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x15, 0x6F, 0x74, 0x68, 0x65, 0x72, 0x2E, 0x65, 0x78, 0x61,
+    0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64, 0x31, 0x19, 0x30, 0x17,
+    0x06, 0x03, 0x55, 0x04, 0x0A, 0x0C, 0x10, 0x45, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x20, 0x54,
+    0x65, 0x73, 0x74, 0x20, 0x4F, 0x72, 0x67, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48,
+    0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42,
+    0x00, 0x04, 0x5C, 0x10, 0x1E, 0x8A, 0x1E, 0x2A, 0xB1, 0xDD, 0xB9, 0x8B, 0xE8, 0x12, 0x8E, 0x9B,
+    0x3F, 0x13, 0x2B, 0xFF, 0x8C, 0x30, 0x83, 0x54, 0x5F, 0x05, 0x75, 0x88, 0x45, 0x64, 0x40, 0x0F,
+    0xA0, 0x4D, 0x66, 0xD2, 0x71, 0x2E, 0x1B, 0x5C, 0xC1, 0xF0, 0xAB, 0x0E, 0x63, 0x19, 0xB3, 0xC2,
+    0x79, 0x99, 0x3F, 0xE0, 0x78, 0x2E, 0xFA, 0xBC, 0x74, 0x04, 0x61, 0x46, 0xA6, 0x32, 0xBA, 0x29,
+    0x75, 0x83, 0xA3, 0x79, 0x30, 0x77, 0x30, 0x0F, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x01, 0x01, 0xFF,
+    0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xFF, 0x30, 0x0E, 0x06, 0x03, 0x55, 0x1D, 0x0F, 0x01, 0x01,
+    0xFF, 0x04, 0x04, 0x03, 0x02, 0x02, 0x84, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1D, 0x25, 0x04, 0x0C,
+    0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x20, 0x06, 0x03,
+    0x55, 0x1D, 0x11, 0x04, 0x19, 0x30, 0x17, 0x82, 0x15, 0x6F, 0x74, 0x68, 0x65, 0x72, 0x2E, 0x65,
+    0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64, 0x30, 0x1D,
+    0x06, 0x03, 0x55, 0x1D, 0x0E, 0x04, 0x16, 0x04, 0x14, 0xB8, 0xDE, 0x38, 0xA0, 0x82, 0x30, 0x22,
+    0x93, 0xA8, 0xCF, 0x74, 0xFC, 0x38, 0x35, 0x59, 0x22, 0x85, 0xA0, 0x0A, 0xB1, 0x30, 0x0A, 0x06,
+    0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x20,
+    0x7B, 0x85, 0x76, 0x80, 0x34, 0x79, 0xAB, 0xCB, 0x34, 0x17, 0x5C, 0xE9, 0x42, 0x26, 0xA5, 0x96,
+    0x38, 0x31, 0xBA, 0x4B, 0x04, 0xD1, 0x3F, 0x69, 0xCE, 0x0A, 0xD0, 0xF5, 0x86, 0x45, 0xD6, 0x89,
+    0x02, 0x21, 0x00, 0x92, 0xA1, 0x23, 0x04, 0xBE, 0xC9, 0x38, 0x0F, 0x5D, 0xD1, 0x33, 0xEF, 0x46,
+    0xD8, 0x08, 0xBD, 0x94, 0x66, 0xF1, 0x59, 0x51, 0xFA, 0xF0, 0x7F, 0x9D, 0x10, 0xC9, 0xA4, 0x79,
+    0x0A, 0xBB, 0x1E,
+]
+
+priv const SCRATCH_LEN: u64 = 65_536
+
+priv fn alloc_scratch() -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.vm_alloc(0, SCRATCH_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0
+}
+
+priv fn free_scratch(va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0 {
+        let _ = try port_guest_mem.vm_free(va, SCRATCH_LEN)
+    }
+}
+
+priv fn write_ascii(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    assert guest_write_exact(va, raw.view_of())
+    let _ = try port_guest_mem.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn write_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    assert guest_write_exact(va, raw.view_of())
+}
+
+priv fn make_vec(data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_synthetic_pe32_plus(sec_offset: u32, sec_size: u32, append_len: u64) -> Vec<u8> {
+    let total = 0x200 + append_len
+    let buf = Vec.zeroed_u8(total)
+    let _ = try port_bytes.write_u16_le(mut buf.view_of_mut(), 0x00, 0x5A4Du16) // MZ
+    let _ = try port_bytes.write_u32_le(mut buf.view_of_mut(), 0x3C, 0x40u32)   // e_lfanew
+    let _ = try port_bytes.write_u32_le(mut buf.view_of_mut(), 0x40, 0x0000_4550u32) // PE\0\0
+    let _ = try port_bytes.write_u16_le(mut buf.view_of_mut(), 0x44, 0x8664u16) // AMD64
+    let _ = try port_bytes.write_u16_le(mut buf.view_of_mut(), 0x46, 0u16)      // NumberOfSections
+    let _ = try port_bytes.write_u16_le(mut buf.view_of_mut(), 0x54, 0xF0u16)   // SizeOfOptionalHeader
+    let _ = try port_bytes.write_u16_le(mut buf.view_of_mut(), 0x56, 0x0022u16) // Characteristics
+    let _ = try port_bytes.write_u16_le(mut buf.view_of_mut(), 0x58, 0x020Bu16) // PE32+
+    let _ = try port_bytes.write_u64_le(mut buf.view_of_mut(), 0x70, 0x0000_0001_4000_0000u64)
+    let _ = try port_bytes.write_u32_le(mut buf.view_of_mut(), 0x78, 0x1000u32) // SectionAlignment
+    let _ = try port_bytes.write_u32_le(mut buf.view_of_mut(), 0x7C, 0x200u32)  // FileAlignment
+    let _ = try port_bytes.write_u32_le(mut buf.view_of_mut(), 0x90, 0x1000u32) // SizeOfImage
+    let _ = try port_bytes.write_u32_le(mut buf.view_of_mut(), 0x94, 0x200u32)  // SizeOfHeaders
+    let _ = try port_bytes.write_u32_le(mut buf.view_of_mut(), 0xC4, 16u32)     // NumberOfRvaAndSizes
+    // IMAGE_DIRECTORY_ENTRY_SECURITY (index 4) sits at 0x58 + 112 + 4 * 8 = 0xE8.
+    let _ = try port_bytes.write_u32_le(mut buf.view_of_mut(), 0xE8, sec_offset)
+    let _ = try port_bytes.write_u32_le(mut buf.view_of_mut(), 0xEC, sec_size)
+    if append_len >= 8 {
+        let _ = try port_bytes.write_u32_le(mut buf.view_of_mut(), 0x200, append_len.to_u32())
+        let _ = try port_bytes.write_u16_le(mut buf.view_of_mut(), 0x204, 0x0200u16)
+        let _ = try port_bytes.write_u16_le(mut buf.view_of_mut(), 0x206, 0x0002u16)
+    }
+    buf
+}
+
+test "codec base64 pem hex round trips and strict rejection" {
+    let sample = std.bytes.of_str("Hello, Crypt32!")
+    let b64_raw = (try encode_binary_to_bytes(sample.view_of(), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF))?
+    assert std.text.from_utf8_slice(b64_raw.view_of())? == "SGVsbG8sIENyeXB0MzIh"
+
+    let b64_crlf = (try encode_binary_to_bytes(sample.view_of(), CRYPT_STRING_BASE64))?
+    assert std.text.from_utf8_slice(b64_crlf.view_of())? == "SGVsbG8sIENyeXB0MzIh\r\n"
+
+    let b64_lf = (try encode_binary_to_bytes(sample.view_of(), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCR))?
+    assert std.text.from_utf8_slice(b64_lf.view_of())? == "SGVsbG8sIENyeXB0MzIh\n"
+
+    let dec = (try decode_bytes_to_binary(b64_crlf.view_of(), CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT))?
+    assert dec.data == sample
+    assert dec.used_flags == CRYPT_STRING_BASE64
+
+    // Empty input round trip.
+    let empty: [u8; 0] = []
+    assert (try encode_binary_to_bytes(empty, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF))?.is_empty()
+    assert (try encode_binary_to_bytes(empty, CRYPT_STRING_HEXRAW))?.is_empty()
+    assert (try decode_bytes_to_binary(empty, CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT))?.data.is_empty()
+    assert (try decode_bytes_to_binary(empty, CRYPT_STRING_HEXRAW | CRYPT_STRING_STRICT))?.data.is_empty()
+
+    // PEM certificate header with 64-char wrapping on 483-byte cert.
+    let pem = (try encode_binary_to_bytes(TEST_CERT_1_DER, CRYPT_STRING_BASE64HEADER))?
+    let pem_str = std.text.from_utf8_slice(pem.view_of())?
+    assert pem_str.starts_with("-----BEGIN CERTIFICATE-----\r\n")
+    assert pem_str.ends_with("-----END CERTIFICATE-----\r\n")
+    let pem_dec = (try decode_bytes_to_binary(pem.view_of(), CRYPT_STRING_BASE64HEADER | CRYPT_STRING_STRICT))?
+    assert pem_dec.data == make_vec(TEST_CERT_1_DER)
+    assert pem_dec.skip == 0u32
+
+    // PEM preamble skipped in non-strict mode, rejected in STRICT mode.
+    let with_pre_b = std.bytes.Bytes.new()
+    with_pre_b.push_str("comment line\r\n")
+    with_pre_b.push_bytes(pem.view_of())
+    let with_pre = std.bytes.Bytes.into_vec(move with_pre_b)
+    let pre_dec = (try decode_bytes_to_binary(with_pre.view_of(), CRYPT_STRING_BASE64_ANY))?
+    assert pre_dec.skip == 14u32
+    assert pre_dec.used_flags == CRYPT_STRING_BASE64HEADER
+    assert pre_dec.data == make_vec(TEST_CERT_1_DER)
+    assert (try decode_bytes_to_binary(with_pre.view_of(), CRYPT_STRING_BASE64HEADER | CRYPT_STRING_STRICT)).is_err()
+
+    // Request and CRL PEM headers.
+    let csr_pem = (try encode_binary_to_bytes(sample.view_of(), CRYPT_STRING_BASE64REQUESTHEADER | CRYPT_STRING_NOCR | CRYPT_STRING_NOCRLF))?
+    let csr_dec = (try decode_bytes_to_binary(csr_pem.view_of(), CRYPT_STRING_BASE64_ANY | CRYPT_STRING_STRICT))?
+    assert csr_dec.used_flags == CRYPT_STRING_BASE64REQUESTHEADER
+    assert csr_dec.data == sample
+
+    let crl_pem = (try encode_binary_to_bytes(sample.view_of(), CRYPT_STRING_BASE64X509CRLHEADER))?
+    let crl_dec = (try decode_bytes_to_binary(crl_pem.view_of(), CRYPT_STRING_ANY))?
+    assert crl_dec.used_flags == CRYPT_STRING_BASE64X509CRLHEADER
+    assert crl_dec.data == sample
+
+    // HEX formats.
+    let raw_hex = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x41u8, 0x00u8]
+    let hex_s = (try encode_binary_to_bytes(raw_hex, CRYPT_STRING_HEX | CRYPT_STRING_NOCRLF))?
+    assert std.text.from_utf8_slice(hex_s.view_of())? == "de ad be ef 41 00"
+    let hex_d = (try decode_bytes_to_binary(hex_s.view_of(), CRYPT_STRING_HEX_ANY | CRYPT_STRING_STRICT))?
+    assert hex_d.data == make_vec(raw_hex)
+    assert hex_d.used_flags == CRYPT_STRING_HEX
+
+    let hexraw_s = (try encode_binary_to_bytes(raw_hex, CRYPT_STRING_HEXRAW | CRYPT_STRING_NOCRLF))?
+    assert std.text.from_utf8_slice(hexraw_s.view_of())? == "deadbeef4100"
+    let hexraw_d = (try decode_bytes_to_binary(hexraw_s.view_of(), CRYPT_STRING_HEXRAW | CRYPT_STRING_STRICT))?
+    assert hexraw_d.data == make_vec(raw_hex)
+
+    let hexascii_s = (try encode_binary_to_bytes(raw_hex, CRYPT_STRING_HEXASCII))?
+    let hexascii_d = (try decode_bytes_to_binary(hexascii_s.view_of(), CRYPT_STRING_HEX_ANY))?
+    assert hexascii_d.data == make_vec(raw_hex)
+    assert hexascii_d.used_flags == CRYPT_STRING_HEXASCII
+
+    let hexaddr_s = (try encode_binary_to_bytes(raw_hex, CRYPT_STRING_HEXADDR))?
+    let hexaddr_d = (try decode_bytes_to_binary(hexaddr_s.view_of(), CRYPT_STRING_HEX_ANY))?
+    assert hexaddr_d.data == make_vec(raw_hex)
+    assert hexaddr_d.used_flags == CRYPT_STRING_HEXADDR
+
+    let hexaa_s = (try encode_binary_to_bytes(raw_hex, CRYPT_STRING_HEXASCIIADDR))?
+    let hexaa_d = (try decode_bytes_to_binary(hexaa_s.view_of(), CRYPT_STRING_HEX_ANY))?
+    assert hexaa_d.data == make_vec(raw_hex)
+    assert hexaa_d.used_flags == CRYPT_STRING_HEXASCIIADDR
+
+    // BINARY passthrough.
+    let bin_e = (try encode_binary_to_bytes(raw_hex, CRYPT_STRING_BINARY))?
+    assert bin_e == make_vec(raw_hex)
+    assert (try decode_bytes_to_binary(raw_hex, CRYPT_STRING_BINARY))?.data == make_vec(raw_hex)
+
+    // Strict rejection cases.
+    assert (try decode_bytes_to_binary(std.bytes.of_str("SGVs!G8=").view_of(), CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT)).is_err()
+    assert (try decode_bytes_to_binary(std.bytes.of_str("AB=").view_of(), CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT)).is_err()
+    assert (try decode_bytes_to_binary(std.bytes.of_str("====").view_of(), CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT)).is_err()
+    assert (try decode_bytes_to_binary(std.bytes.of_str("QQ=A").view_of(), CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT)).is_err()
+    assert (try decode_bytes_to_binary(std.bytes.of_str("QR==").view_of(), CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT)).is_err() // non-zero pad bits
+    assert (try decode_bytes_to_binary(std.bytes.of_str("de ad").view_of(), CRYPT_STRING_HEXRAW | CRYPT_STRING_STRICT)).is_err()
+    assert (try decode_bytes_to_binary(std.bytes.of_str("dea").view_of(), CRYPT_STRING_HEXRAW)).is_err()
+    assert (try decode_bytes_to_binary(std.bytes.of_str("zz").view_of(), CRYPT_STRING_HEX | CRYPT_STRING_STRICT)).is_err()
+    assert (try encode_binary_to_bytes(raw_hex, CRYPT_STRING_BASE64_ANY)).is_err()
+    assert (try encode_binary_to_bytes(raw_hex, CRYPT_STRING_ANY)).is_err()
+}
+
+test "codec guest apis two call sizing and unaligned buffers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let base = alloc_scratch()
+        assert base != 0
+        defer { free_scratch(base) }
+
+        // Deliberately unaligned (+1) guest pointers for every buffer and DWORD out-param.
+        let in_va = base + 1
+        let cch_va = base + 0x101
+        let str_va = base + 0x201
+        let bin_va = base + 0x401
+        let cb_va = base + 0x601
+        let skip_va = base + 0x611
+        let flags_va = base + 0x621
+
+        let payload = [0x01u8, 0x02u8, 0x03u8, 0xFEu8, 0xFFu8]
+        assert guest_write_exact(in_va, payload)
+
+        // Size query (`pszString == NULL`) returns len INCLUDING NUL.
+        assert guest_write_u32(cch_va, 0u32)
+        assert crypt_binary_to_string_w(in_va, 5u32, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, 0, cch_va) == WIN32_TRUE
+        let req = guest_read_u32(cch_va) ?? 0u32
+        assert req == 9u32 // "AQID/v8=" (8) + NUL
+
+        // Undersized buffer fails with ERROR_MORE_DATA and reports required size.
+        assert guest_write_u32(cch_va, 4u32)
+        assert crypt_binary_to_string_w(in_va, 5u32, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, str_va, cch_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_MORE_DATA
+        assert (guest_read_u32(cch_va) ?? 0u32) == 9u32
+
+        // Exact buffer writes UTF-16LE + NUL and stores len EXCLUDING NUL.
+        assert crypt_binary_to_string_w(in_va, 5u32, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, str_va, cch_va) == WIN32_TRUE
+        assert (guest_read_u32(cch_va) ?? 0u32) == 8u32
+        let decoded_str = (try win32_rt_base.read_wstr_u16(str_va, 32))?
+        assert decoded_str == "AQID/v8="
+
+        // Decode wide NUL-terminated string (`cchString == 0`) with two-call sizing.
+        assert guest_write_u32(cb_va, 0u32)
+        assert crypt_string_to_binary_w(str_va, 0u32, CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT, 0, cb_va, skip_va, flags_va) == WIN32_TRUE
+        assert (guest_read_u32(cb_va) ?? 0u32) == 5u32
+        assert (guest_read_u32(skip_va) ?? 99u32) == 0u32
+        assert (guest_read_u32(flags_va) ?? 99u32) == CRYPT_STRING_BASE64
+
+        assert guest_write_u32(cb_va, 2u32)
+        assert crypt_string_to_binary_w(str_va, 0u32, CRYPT_STRING_BASE64, bin_va, cb_va, 0, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_MORE_DATA
+        assert (guest_read_u32(cb_va) ?? 0u32) == 5u32
+
+        assert crypt_string_to_binary_w(str_va, 0u32, CRYPT_STRING_BASE64, bin_va, cb_va, 0, 0) == WIN32_TRUE
+        let got = Vec.zeroed_u8(5)
+        assert guest_read_exact(bin_va, mut got.view_of_mut())
+        assert got == make_vec(payload)
+
+        // Reject non-ASCII UTF-16 code unit in CryptStringToBinaryW.
+        let _ = try port_guest_mem.wr_u16(str_va, 0x0141u16)
+        assert crypt_string_to_binary_w(str_va, 4u32, CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT, 0, cb_va, 0, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_DATA
+
+        // Empty narrow input returns 0 bytes cleanly.
+        let _ = try port_guest_mem.wr_u8(str_va, 0u8)
+        assert crypt_string_to_binary_a(str_va, 0u32, CRYPT_STRING_BASE64, bin_va, cb_va, 0, 0) == WIN32_TRUE
+        assert (guest_read_u32(cb_va) ?? 99u32) == 0u32
+    }
+}
+
+test "apple security cert parsing name string and sectrust verification" {
+    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi } {
+        assert Crypt32AppleFfi.abi_version() == C32_FFI_ABI_VERSION
+
+        let base = alloc_scratch()
+        assert base != 0
+        let state = Crypt32State.new()
+        defer {
+            state.destroy()
+            free_scratch(base)
+        }
+
+        // Tiny output buffer triggers ASPF_C32_ERR_BUFFER_TOO_SMALL and reports exact lengths.
+        let tiny_s: [u8; 2] = [0u8; 2]
+        let tiny_ser: [u8; 1] = [0u8; 1]
+        let sl: u32 = 0
+        let serl: u32 = 0
+        let rc = Crypt32AppleFfi.cert_validate_and_info(
+            TEST_CERT_1_DER,
+            483u32,
+            mut tiny_s,
+            2u32,
+            mut sl,
+            mut tiny_ser,
+            1u32,
+            mut serl,
+        )
+        assert rc == C32_ERR_BUFFER_TOO_SMALL
+        assert sl == 20u32
+        assert serl == 4u32
+
+        // Malformed DER rejected.
+        let bad_va = base + 1
+        let bad_der = [0x30u8, 0x05u8, 0x01u8, 0x02u8]
+        assert guest_write_exact(bad_va, bad_der)
+        assert cert_create_certificate_context(mut state, X509_ASN_ENCODING, bad_va, 4u32) == 0
+        assert get_last_error() == CRYPT_E_ASN1_BADTAG
+        assert state.live_cert_count() == 0
+
+        // Missing X509_ASN_ENCODING bit rejected.
+        let cert_va = base + 0x101
+        assert guest_write_exact(cert_va, TEST_CERT_1_DER)
+        assert cert_create_certificate_context(mut state, PKCS_7_ASN_ENCODING, cert_va, 483u32) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Valid synthetic DER parsed by Apple SecCertificateCreateWithData.
+        let ctx = cert_create_certificate_context(mut state, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, cert_va, 483u32)
+        assert ctx != 0
+        assert state.live_cert_count() == 1
+        assert state.cert_refcount(ctx) == 1
+        assert state.cert_serial(ctx) == .Some([0x01u8, 0x02u8, 0x03u8, 0x04u8])
+
+        // CertGetNameStringW size query, full copy, truncation, and issuer rejection.
+        let name_va = base + 0x401
+        let req_w = cert_get_name_string_w(state, ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0u32, 0, 0, 0u32)
+        assert req_w == 21u32 // "test.example.invalid" (20) + NUL
+        let got_w = cert_get_name_string_w(state, ctx, CERT_NAME_FRIENDLY_DISPLAY_TYPE, 0u32, 0, name_va, 64u32)
+        assert got_w == 21u32
+        assert (try win32_rt_base.read_wstr_u16(name_va, 64))? == "test.example.invalid"
+        let trunc_w = cert_get_name_string_w(state, ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0u32, 0, name_va, 5u32)
+        assert trunc_w == 5u32
+        assert (try win32_rt_base.read_wstr_u16(name_va, 16))? == "test"
+
+        let got_a = cert_get_name_string_a(state, ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0u32, 0, name_va, 64u32)
+        assert got_a == 21u32
+        assert (try win32_rt_base.read_cstr_u8(name_va, 64))? == "test.example.invalid"
+
+        assert cert_get_name_string_w(state, ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_NAME_ISSUER_FLAG, 0, name_va, 64u32) == 0u32
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // Direct SecTrust verification checks (offline, network fetch disabled).
+        let c1_vec: Vec<Vec<u8>> = [make_vec(TEST_CERT_1_DER)]
+        let c2_vec: Vec<Vec<u8>> = [make_vec(TEST_CERT_2_DER)]
+        let no_anchors: Vec<Vec<u8>> = Vec.new()
+        let v_unpinned_sys = (try verify_chain_der(
+            c1_vec.view_of(),
+            no_anchors.view_of(),
+            .None,
+            ChainVerifyOptions.default(),
+        ))?
+        assert !v_unpinned_sys.trusted
+        assert v_unpinned_sys.osstatus == ERR_SEC_NOT_TRUSTED
+
+        let v_unpinned_only = (try verify_chain_der(
+            c1_vec.view_of(),
+            no_anchors.view_of(),
+            .None,
+            ChainVerifyOptions { anchors_only: true },
+        ))?
+        assert !v_unpinned_only.trusted
+        assert v_unpinned_only.osstatus == ERR_SEC_NOT_TRUSTED
+
+        let v_pinned = (try verify_chain_der(
+            c1_vec.view_of(),
+            c1_vec.view_of(),
+            .None,
+            ChainVerifyOptions { anchors_only: true },
+        ))?
+        assert v_pinned.trusted
+        assert v_pinned.osstatus == 0
+
+        let v_wrong = (try verify_chain_der(
+            c1_vec.view_of(),
+            c2_vec.view_of(),
+            .None,
+            ChainVerifyOptions { anchors_only: true },
+        ))?
+        assert !v_wrong.trusted
+        assert v_wrong.osstatus == ERR_SEC_NOT_TRUSTED
+
+        let v_ssl = (try verify_chain_der(
+            c1_vec.view_of(),
+            c1_vec.view_of(),
+            .Some("test.example.invalid"),
+            ChainVerifyOptions { use_ssl: true, anchors_only: true },
+        ))?
+        assert !v_ssl.trusted
+        assert v_ssl.osstatus == ERR_SEC_CERTIFICATE_VALIDITY_PERIOD_TOO_LONG
+
+        // CertGetCertificateChain + CertVerifyCertificateChainPolicy (unpinned vs pinned).
+        let chain_out_va = base + 0x501
+        let status_va = base + 0x521
+        assert guest_write_u32(status_va, 24u32)
+
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ctx, 0, 0, 0, 0u32, 0, chain_out_va) == WIN32_TRUE
+        let chain1 = guest_read_u64(chain_out_va) ?? 0
+        assert (chain1 & HANDLE_TAG_MASK) == HCERTCHAIN_TAG
+        assert state.live_chain_count() == 1
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_BASE, chain1, 0, status_va) == WIN32_TRUE
+        assert (guest_read_u32(status_va + 4) ?? 0u32) == CERT_E_UNTRUSTEDROOT
+        // Cross-tag handle rejected by CertCloseStore.
+        assert cert_close_store(mut state, chain1, 0u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert cert_free_certificate_chain(mut state, chain1)
+        assert state.live_chain_count() == 0
+        // Stale chain handle rejected.
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_BASE, chain1, 0, status_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        // Pin wrong anchor -> untrusted; then pin TEST_CERT_1 -> BasicX509 trusts, SSL rejects 30y validity.
+        state.pin_anchor_der(TEST_CERT_2_DER)?
+        state.set_anchors_only(true)
+        assert cert_get_certificate_chain(mut state, HCCE_LOCAL_MACHINE, ctx, 0, 0, 0, 0u32, 0, chain_out_va) == WIN32_TRUE
+        let chain_wrong = guest_read_u64(chain_out_va) ?? 0
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_BASE, chain_wrong, 0, status_va) == WIN32_TRUE
+        assert (guest_read_u32(status_va + 4) ?? 0u32) == CERT_E_UNTRUSTEDROOT
+        assert cert_free_certificate_chain(mut state, chain_wrong)
+
+        state.clear_pinned_anchors()
+        state.pin_anchor_der(TEST_CERT_1_DER)?
+        let extra_store = cert_open_store(mut state, CERT_STORE_PROV_MEMORY, 0u32, 0, 0u32, 0)
+        assert extra_store != 0
+        let c2_va = base + 0x801
+        assert guest_write_exact(c2_va, TEST_CERT_2_DER)
+        assert cert_add_encoded_certificate_to_store(mut state, extra_store, X509_ASN_ENCODING, c2_va, 483u32, CERT_STORE_ADD_NEW, 0) == WIN32_TRUE
+        assert cert_get_certificate_chain(mut state, HCCE_LOCAL_MACHINE, ctx, 0, extra_store, 0, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, 0, chain_out_va) == WIN32_TRUE
+        assert cert_close_store(mut state, extra_store, CERT_CLOSE_STORE_CHECK_FLAG) == WIN32_TRUE
+        let chain2 = guest_read_u64(chain_out_va) ?? 0
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_BASE, chain2, 0, status_va) == WIN32_TRUE
+        assert (guest_read_u32(status_va + 4) ?? 1u32) == ERROR_SUCCESS
+
+        let host_va = base + 0x601
+        let ssl_extra_va = base + 0x681
+        let pol_para_va = base + 0x6C1
+        write_wide(host_va, "test.example.invalid")
+        assert guest_write_u32(ssl_extra_va, 24u32)
+        assert guest_write_u64(ssl_extra_va + 16, host_va)
+        assert guest_write_u32(pol_para_va, 16u32)
+        assert guest_write_u64(pol_para_va + 8, ssl_extra_va)
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_SSL, chain2, pol_para_va, status_va) == WIN32_TRUE
+        assert (guest_read_u32(status_va + 4) ?? 0u32) == CERT_E_VALIDITYPERIODNESTING
+
+        // Unsupported policy OID and non-null pTime fail honestly.
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_AUTHENTICODE, chain2, 0, status_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ctx, base + 0x700, 0, 0, 0u32, 0, chain_out_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert cert_get_certificate_chain(mut state, 0x999, ctx, 0, 0, 0, 0u32, 0, chain_out_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        assert cert_free_certificate_chain(mut state, chain2)
+        assert cert_free_certificate_context(mut state, ctx) == WIN32_TRUE
+        assert state.live_cert_count() == 0
+    }
+}
+
+test "cert store lifecycle guest context layout refcounting and stale handles" {
+    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi } {
+        let base = alloc_scratch()
+        assert base != 0
+        let state = Crypt32State.new()
+        defer {
+            state.destroy()
+            free_scratch(base)
+        }
+
+        let c1_va = base + 1
+        let c2_va = base + 0x301
+        let out_va = base + 0x601
+        let str_va = base + 0x701
+        assert guest_write_exact(c1_va, TEST_CERT_1_DER)
+        assert guest_write_exact(c2_va, TEST_CERT_2_DER)
+
+        // Open memory store; verify 'C' tag.
+        let store = cert_open_store(mut state, CERT_STORE_PROV_MEMORY, 0u32, 0, 0u32, 0)
+        assert store != 0
+        assert (store & HANDLE_TAG_MASK) == HCERTSTORE_TAG
+
+        // Unsupported provider rejected.
+        assert cert_open_store(mut state, 99, 0u32, 0, 0u32, 0) == 0
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // System stores open cleanly (isolated, empty).
+        write_wide(str_va, "ROOT")
+        let sys_w = cert_open_system_store_w(mut state, 0, str_va)
+        assert sys_w != 0
+        assert cert_enum_certificates_in_store(mut state, sys_w, 0) == 0
+        assert get_last_error() == CRYPT_E_NOT_FOUND
+        assert cert_close_store(mut state, sys_w, CERT_CLOSE_STORE_CHECK_FLAG) == WIN32_TRUE
+
+        write_ascii(str_va, "MY")
+        let sys_a = cert_open_system_store_a(mut state, 0, str_va)
+        assert sys_a != 0
+        assert cert_close_store(mut state, sys_a, 0u32) == WIN32_TRUE
+
+        // Read-only store rejects inserts.
+        let ro_store = cert_open_store(mut state, CERT_STORE_PROV_MEMORY, 0u32, 0, CERT_STORE_READONLY_FLAG, 0)
+        assert ro_store != 0
+        assert cert_add_encoded_certificate_to_store(mut state, ro_store, X509_ASN_ENCODING, c1_va, 483u32, CERT_STORE_ADD_ALWAYS, 0) == WIN32_FALSE
+        assert get_last_error() == win32_abi_core.ERROR_ACCESS_DENIED
+        assert cert_close_store(mut state, ro_store, 0u32) == WIN32_TRUE
+
+        // Add cert 1 with ppCertContext (refcount == 2: store + caller).
+        assert cert_add_encoded_certificate_to_store(mut state, store, X509_ASN_ENCODING, c1_va, 483u32, CERT_STORE_ADD_NEW, out_va) == WIN32_TRUE
+        let ctx1 = guest_read_u64(out_va) ?? 0
+        assert ctx1 != 0
+        assert state.cert_refcount(ctx1) == 2
+
+        // Inspect guest-visible 40-byte Win64 CERT_CONTEXT directly.
+        assert (guest_read_u32(ctx1 + 0x00) ?? 0u32) == X509_ASN_ENCODING
+        let pb = guest_read_u64(ctx1 + 0x08) ?? 0
+        let cb = guest_read_u32(ctx1 + 0x10) ?? 0u32
+        let pinfo = guest_read_u64(ctx1 + 0x18) ?? 1
+        let hst = guest_read_u64(ctx1 + 0x20) ?? 0
+        assert pb != 0 && pb != c1_va
+        assert cb == 483u32
+        assert pinfo == 0
+        assert hst == store
+        let readback = Vec.zeroed_u8(483)
+        assert guest_read_exact(pb, mut readback.view_of_mut())
+        assert readback == make_vec(TEST_CERT_1_DER)
+
+        // Duplicate ADD_NEW fails with CRYPT_E_EXISTS; ADD_USE_EXISTING bumps refcount.
+        assert cert_add_encoded_certificate_to_store(mut state, store, X509_ASN_ENCODING, c1_va, 483u32, CERT_STORE_ADD_NEW, 0) == WIN32_FALSE
+        assert get_last_error() == CRYPT_E_EXISTS
+        assert cert_add_encoded_certificate_to_store(mut state, store, X509_ASN_ENCODING, c1_va, 483u32, CERT_STORE_ADD_USE_EXISTING, out_va) == WIN32_TRUE
+        assert (guest_read_u64(out_va) ?? 0) == ctx1
+        assert state.cert_refcount(ctx1) == 3
+
+        // Duplicate and free refcounting.
+        let dup = cert_duplicate_certificate_context(mut state, ctx1)
+        assert dup == ctx1
+        assert state.cert_refcount(ctx1) == 4
+        assert cert_free_certificate_context(mut state, ctx1) == WIN32_TRUE
+        assert cert_free_certificate_context(mut state, ctx1) == WIN32_TRUE
+        assert state.cert_refcount(ctx1) == 2
+
+        // Add cert 2 via standalone context + CertAddCertificateContextToStore.
+        let standalone2 = cert_create_certificate_context(mut state, X509_ASN_ENCODING, c2_va, 483u32)
+        assert standalone2 != 0
+        assert cert_add_certificate_context_to_store(mut state, store, standalone2, CERT_STORE_ADD_NEW, out_va) == WIN32_TRUE
+        let ctx2 = guest_read_u64(out_va) ?? 0
+        assert ctx2 != 0 && ctx2 != standalone2
+        assert (guest_read_u64(ctx2 + 0x20) ?? 0) == store
+        assert cert_free_certificate_context(mut state, ctx2) == WIN32_TRUE // store holds ref 1
+
+        // Enumerate store (consumes previous ref each step).
+        let e1 = cert_enum_certificates_in_store(mut state, store, 0)
+        assert e1 == ctx1
+        assert state.cert_refcount(ctx1) == 3
+        let e2 = cert_enum_certificates_in_store(mut state, store, e1)
+        assert e2 == ctx2
+        assert state.cert_refcount(ctx1) == 2
+        assert state.cert_refcount(ctx2) == 2
+        let e3 = cert_enum_certificates_in_store(mut state, store, e2)
+        assert e3 == 0
+        assert get_last_error() == CRYPT_E_NOT_FOUND
+        assert state.cert_refcount(ctx2) == 1
+
+        // Find by existing, subject substring (case-insensitive), and unsupported SHA1.
+        let f_ex = cert_find_certificate_in_store(mut state, store, X509_ASN_ENCODING, 0u32, CERT_FIND_EXISTING, standalone2, 0)
+        assert f_ex == ctx2
+        assert cert_free_certificate_context(mut state, f_ex) == WIN32_TRUE
+
+        write_wide(str_va, "OTHER.EXAMPLE")
+        let f_sub = cert_find_certificate_in_store(mut state, store, X509_ASN_ENCODING, 0u32, CERT_FIND_SUBJECT_STR_W, str_va, 0)
+        assert f_sub == ctx2
+        assert cert_free_certificate_context(mut state, f_sub) == WIN32_TRUE
+
+        assert cert_find_certificate_in_store(mut state, store, X509_ASN_ENCODING, 0u32, CERT_FIND_SHA1_HASH, str_va, 0) == 0
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert cert_free_certificate_context(mut state, standalone2) == WIN32_TRUE
+
+        // Dispositions: REPLACE_EXISTING, ALWAYS, and unsupported NEWER.
+        assert cert_add_encoded_certificate_to_store(mut state, store, X509_ASN_ENCODING, c1_va, 483u32, CERT_STORE_ADD_NEWER, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        let f_any = cert_find_certificate_in_store(mut state, store, X509_ASN_ENCODING, 0u32, CERT_FIND_ANY, 0, 0)
+        assert f_any == ctx1
+        assert cert_free_certificate_context(mut state, f_any) == WIN32_TRUE
+        write_ascii(str_va, "test.example")
+        let f_suba = cert_find_certificate_in_store(mut state, store, X509_ASN_ENCODING, 0u32, CERT_FIND_SUBJECT_STR_A, str_va, 0)
+        assert f_suba == ctx1
+        assert cert_free_certificate_context(mut state, f_suba) == WIN32_TRUE
+
+        // Delete cert 2 from store (takes caller ref from enum).
+        let d2 = cert_enum_certificates_in_store(mut state, store, cert_duplicate_certificate_context(mut state, ctx1))
+        assert d2 == ctx2
+        assert cert_delete_certificate_from_store(mut state, d2) == WIN32_TRUE
+        assert state.cert_refcount(ctx2) == 0
+
+        // Close store with CHECK_FLAG while caller still holds ctx1 -> CRYPT_E_PENDING_CLOSE.
+        assert cert_close_store(mut state, store, CERT_CLOSE_STORE_CHECK_FLAG) == WIN32_FALSE
+        assert get_last_error() == CRYPT_E_PENDING_CLOSE
+        assert state.live_store_count() == 0
+        // Stale store handle rejected.
+        assert cert_close_store(mut state, store, 0u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        // ctx1 survives with refcount 1 until caller frees it.
+        assert state.cert_refcount(ctx1) == 1
+        assert cert_free_certificate_context(mut state, ctx1) == WIN32_TRUE
+        assert state.live_cert_count() == 0
+        // Double-free rejected; NULL free returns TRUE.
+        assert cert_free_certificate_context(mut state, ctx1) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert cert_free_certificate_context(mut state, 0) == WIN32_TRUE
+
+        // FORCE_FLAG frees even externally referenced contexts, and REPLACE_EXISTING replaces in place.
+        let s2 = cert_open_store(mut state, CERT_STORE_PROV_MEMORY, 0u32, 0, 0u32, 0)
+        assert cert_add_encoded_certificate_to_store(mut state, s2, X509_ASN_ENCODING, c1_va, 483u32, CERT_STORE_ADD_ALWAYS, 0) == WIN32_TRUE
+        assert cert_add_encoded_certificate_to_store(mut state, s2, X509_ASN_ENCODING, c1_va, 483u32, CERT_STORE_ADD_REPLACE_EXISTING, out_va) == WIN32_TRUE
+        let held = guest_read_u64(out_va) ?? 0
+        assert held != 0
+        assert cert_close_store(mut state, s2, CERT_CLOSE_STORE_FORCE_FLAG) == WIN32_TRUE
+        assert state.live_cert_count() == 0
+        assert cert_free_certificate_context(mut state, held) == WIN32_FALSE
+
+        // Verify destroy() is idempotent and blocks subsequent opens.
+        state.destroy()
+        assert state.is_destroyed()
+        state.destroy()
+        assert cert_open_store(mut state, CERT_STORE_PROV_MEMORY, 0u32, 0, 0u32, 0) == 0
+        assert get_last_error() == ERROR_INVALID_HANDLE
+    }
+}
+
+test "dpapi honest unsupported and wintrust pe inspection" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base = alloc_scratch()
+        assert base != 0
+        let tmp = std.r#test.TempDir.with_prefix("win32_crypt32_")?
+        let state = Crypt32State.new()
+        defer {
+            state.destroy()
+            tmp.close_quiet()
+            free_scratch(base)
+        }
+
+        // DPAPI returns honest FALSE + ERROR_NOT_SUPPORTED.
+        assert crypt_protect_data(base + 1, 0, 0, 0, 0, 0u32, base + 0x21) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert crypt_unprotect_data(base + 1, 0, 0, 0, 0, 0u32, base + 0x21) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        let unsigned_pe = build_synthetic_pe32_plus(0u32, 0u32, 0)
+        let signed_pe = build_synthetic_pe32_plus(0x200u32, 16u32, 16)
+        let bad_sig_pe = build_synthetic_pe32_plus(0x200u32, 64u32, 16)
+
+        std.sys.Fs.write(std.path.join(tmp.path(), "unsigned.bin"), unsigned_pe)?
+        std.sys.Fs.write(std.path.join(tmp.path(), "signed.bin"), signed_pe)?
+        std.sys.Fs.write(std.path.join(tmp.path(), "badsig.bin"), bad_sig_pe)?
+
+        let vfs = win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new(tmp.path(), "C:\\", .None))?
+        state.set_vfs(move vfs)
+
+        let action_va = base + 0x101
+        let wvt_va = base + 0x121
+        let file_va = base + 0x1A1
+        let path_va = base + 0x201
+
+        assert guest_write_u32(wvt_va + 0x00, 0x50u32)
+        assert guest_write_u32(wvt_va + 0x20, WTD_CHOICE_FILE)
+        assert guest_write_u64(wvt_va + 0x28, file_va)
+        assert guest_write_u32(file_va + 0x00, 0x20u32)
+        assert guest_write_u64(file_va + 0x08, path_va)
+
+        // Without a configured VFS, WinVerifyTrust returns honest TRUST_E_PROVIDER_UNKNOWN.
+        write_wide(path_va, "C:\\unsigned.bin")
+        let no_vfs = Crypt32State.new()
+        assert win_verify_trust(no_vfs, 0, action_va, wvt_va) == TRUST_E_PROVIDER_UNKNOWN
+        no_vfs.destroy()
+
+        // Unsigned PE32+ -> TRUST_E_NOSIGNATURE.
+        write_wide(path_va, "C:\\unsigned.bin")
+        assert win_verify_trust(state, 0, action_va, wvt_va) == TRUST_E_NOSIGNATURE
+
+        // Signed-directory PE32+ -> TRUST_E_PROVIDER_UNKNOWN (NEVER 0 / ERROR_SUCCESS).
+        write_wide(path_va, "C:\\signed.bin")
+        let signed_res = win_verify_trust_ex(state, 0, action_va, wvt_va)
+        assert signed_res == TRUST_E_PROVIDER_UNKNOWN
+        assert signed_res != 0
+
+        // Out-of-bounds SECURITY directory -> TRUST_E_SUBJECT_NOT_TRUSTED.
+        write_wide(path_va, "C:\\badsig.bin")
+        assert win_verify_trust(state, 0, action_va, wvt_va) == TRUST_E_SUBJECT_NOT_TRUSTED
+
+        // Missing file -> CRYPT_E_FILE_ERROR_HR.
+        write_wide(path_va, "C:\\missing.bin")
+        assert win_verify_trust(state, 0, action_va, wvt_va) == CRYPT_E_FILE_ERROR_HR
+
+        // Non-file union choice -> TRUST_E_SUBJECT_FORM_UNKNOWN.
+        assert guest_write_u32(wvt_va + 0x20, 2u32)
+        assert win_verify_trust(state, 0, action_va, wvt_va) == TRUST_E_SUBJECT_FORM_UNKNOWN
+        assert win_verify_trust(state, 0, 0, wvt_va) == E_INVALIDARG
+    }
+}
+
+test "secur32 identity two call sizing and honest sspi responses" {
+    provide { port_guest_mem.GuestMemSys } {
+        let base = alloc_scratch()
+        assert base != 0
+        let state = Crypt32State.new()
+        defer {
+            state.destroy()
+            free_scratch(base)
+        }
+
+        let buf_va = base + 1
+        let len_va = base + 0x101
+        let cnt_va = base + 0x121
+        let ptr_va = base + 0x141
+
+        // Default non-personal identity: "WORKGROUP\user" (14 chars + NUL = 15).
+        assert guest_write_u32(len_va, 0u32)
+        assert get_user_name_ex_w(state, NAME_SAM_COMPATIBLE, 0, len_va) == 0u8
+        assert get_last_error() == ERROR_MORE_DATA
+        assert (guest_read_u32(len_va) ?? 0u32) == 15u32
+
+        assert get_user_name_ex_w(state, NAME_SAM_COMPATIBLE, buf_va, len_va) == 1u8
+        assert (guest_read_u32(len_va) ?? 0u32) == 14u32
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 32))? == "WORKGROUP\\user"
+
+        // Configurable identity across Display and UPN formats.
+        state.set_user_identity(UserIdentity {
+            domain: "SANDBOX"
+            username: "player"
+            display_name: "Player One"
+            user_principal: "player@sandbox.invalid"
+        })
+        assert guest_write_u32(len_va, 64u32)
+        assert get_user_name_ex_a(state, NAME_DISPLAY, buf_va, len_va) == 1u8
+        assert (guest_read_u32(len_va) ?? 0u32) == 10u32
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 32))? == "Player One"
+
+        assert guest_write_u32(len_va, 64u32)
+        assert get_user_name_ex_w(state, NAME_USER_PRINCIPAL, buf_va, len_va) == 1u8
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 64))? == "player@sandbox.invalid"
+
+        assert get_user_name_ex_w(state, NAME_UNKNOWN, buf_va, len_va) == 0u8
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert get_user_name_ex_w(state, 99, buf_va, len_va) == 0u8
+        assert get_last_error() == ERROR_NONE_MAPPED
+
+        // SSPI honest responses.
+        assert guest_write_u32(cnt_va, 77u32)
+        assert guest_write_u64(ptr_va, 0xDEAD_BEEF)
+        assert enumerate_security_packages_w(cnt_va, ptr_va) == SEC_E_OK
+        assert (guest_read_u32(cnt_va) ?? 99u32) == 0u32
+        assert (guest_read_u64(ptr_va) ?? 99) == 0
+        assert enumerate_security_packages_a(0, ptr_va) == E_INVALIDARG
+
+        assert free_context_buffer(0) == SEC_E_OK
+        assert free_context_buffer(0x1000) == SEC_E_UNSUPPORTED_FUNCTION
+        assert acquire_credentials_handle_a() == SEC_E_SECPKG_NOT_FOUND
+        assert acquire_credentials_handle_w() == SEC_E_SECPKG_NOT_FOUND
+        assert initialize_security_context_a() == SEC_E_UNSUPPORTED_FUNCTION
+        assert initialize_security_context_w() == SEC_E_UNSUPPORTED_FUNCTION
+        assert query_security_package_info_a() == SEC_E_SECPKG_NOT_FOUND
+        assert query_security_package_info_w() == SEC_E_SECPKG_NOT_FOUND
+        assert init_security_interface_a() == 0
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert init_security_interface_w() == 0
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+    }
+}
+
+test "dispatch registry registration sspicli forwards and win64 stack args" {
+    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.SystemFs } {
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0, 16)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, 0x1000, 0)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX - 8, 16)) is .Err(.AddressOverflow)
+
+        register_exports(mut reg)
+        assert TOTAL_EXPORT_COUNT == 38
+
+        for i in 0..CRYPT32_EXPORT_COUNT {
+            let expected = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+            assert reg.resolve_name(CRYPT32_DLL, CRYPT32_EXPORT_NAMES[i])? == .FnPtr(expected)
+        }
+        for i in 0..WINTRUST_EXPORT_COUNT {
+            let expected = DISPATCH_BASE + ((CRYPT32_EXPORT_COUNT + i) * DISPATCH_STRIDE)
+            assert reg.resolve_name(WINTRUST_DLL, WINTRUST_EXPORT_NAMES[i])? == .FnPtr(expected)
+        }
+        for i in 0..SECUR32_EXPORT_COUNT {
+            let expected = DISPATCH_BASE + ((CRYPT32_EXPORT_COUNT + WINTRUST_EXPORT_COUNT + i) * DISPATCH_STRIDE)
+            assert reg.resolve_name(SECUR32_DLL, SECUR32_EXPORT_NAMES[i])? == .FnPtr(expected)
+            assert reg.resolve_name(SSPICLI_DLL, SECUR32_EXPORT_NAMES[i])? == .FnPtr(expected)
+        }
+
+        assert Export.from_id(DISPATCH_BASE - DISPATCH_STRIDE).is_none()
+        assert Export.from_id(DISPATCH_BASE + 1).is_none()
+        assert Export.from_id(DISPATCH_END).is_none()
+
+        let base = alloc_scratch()
+        assert base != 0
+        let state = Crypt32State.new()
+        defer {
+            state.destroy()
+            free_scratch(base)
+        }
+
+        // Exercise 5th+ stack args at `[rsp + 0x20 + k * 8]` using an unaligned (+1) `rsp`.
+        let rsp = base + 0x101
+        let data_va = base + 0x201
+        let cch_va = base + 0x221
+        let out_va = base + 0x241
+        assert guest_write_exact(data_va, [0x41u8, 0x42u8, 0x43u8])
+        assert guest_write_u32(cch_va, 16u32)
+        assert guest_write_u64(rsp + 0x20, cch_va) // 5th arg: pcchString
+
+        let enc_id = Export.id(.CryptBinaryToStringA)
+        let enc_args = Win64Args.new(data_va, 3, (CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF).to_u64(), out_va, rsp)
+        assert dispatch_crypt32(mut state, enc_id, enc_args) == .Some(1)
+        assert (try win32_rt_base.read_cstr_u8(out_va, 16))? == "QUJD"
+
+        // Exercise 5th..8th stack args on CertGetCertificateChain.
+        let cert_va = base + 0x301
+        let chain_va = base + 0x601
+        assert guest_write_exact(cert_va, TEST_CERT_1_DER)
+        let ctx = dispatch_crypt32_by_name(
+            mut state,
+            "CertCreateCertificateContext",
+            Win64Args.new(X509_ASN_ENCODING.to_u64(), cert_va, 483, 0, 0),
+        ) ?? 0
+        assert ctx != 0
+        assert guest_write_u64(rsp + 0x20, 0)        // pChainPara
+        assert guest_write_u64(rsp + 0x28, 0)        // dwFlags
+        assert guest_write_u64(rsp + 0x30, 0)        // pvReserved
+        assert guest_write_u64(rsp + 0x38, chain_va) // ppChainContext
+        let ch_res = dispatch_crypt32(
+            mut state,
+            Export.id(.CertGetCertificateChain),
+            Win64Args.new(HCCE_CURRENT_USER, ctx, 0, 0, rsp),
+        )
+        assert ch_res == .Some(1)
+        let chain = guest_read_u64(chain_va) ?? 0
+        assert (chain & HANDLE_TAG_MASK) == HCERTCHAIN_TAG
+        assert dispatch_crypt32(mut state, Export.id(.CertFreeCertificateChain), Win64Args.new(chain, 0, 0, 0, 0)) == .Some(0)
+        assert dispatch_crypt32(mut state, Export.id(.CertFreeCertificateContext), Win64Args.new(ctx, 0, 0, 0, 0)) == .Some(1)
+        assert dispatch_crypt32(mut state, 0x1234, Win64Args.default()).is_none()
+        assert dispatch_crypt32_by_name(mut state, "NoSuchExport", Win64Args.default()).is_none()
+    }
+}
