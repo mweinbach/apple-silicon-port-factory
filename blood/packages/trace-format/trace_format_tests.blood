@@ -1,0 +1,979 @@
+namespace trace_format
+
+priv fn make_pattern(len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        out.push_byte(((i * 7) & 0xFF).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_filled(len: u64, byte: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        out.push_byte(byte)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn assert_trace_err<T>(res: Result<T, TraceError>, expected: TraceError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_pod_err<T>(res: Result<T, PodError>, expected: PodError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn write_sample_trace(shader: [u8], il: [u8], ids: U64s, consts: U32s, rtv: U32s) -> Vec<u8> fails { TraceError } {
+    let blend = make_filled(328, 0u8)
+    let desc56 = make_filled(56, 7u8)
+    let rast44 = make_filled(44, 1u8)
+    let rast40 = make_filled(40, 1u8)
+    let ds52 = make_filled(52, 2u8)
+    let ds60 = make_filled(60, 2u8)
+    let ib16 = make_filled(16, 9u8)
+    let geom56 = make_filled(56, 0u8)
+    let post16 = make_filled(16, 0u8)
+    let rays104 = make_filled(104, 0u8)
+    let hp: [u8; 4] = [1, 0, 0, 0]
+    let rect_a: [u8; 16] = [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0]
+    let rect_b: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0]
+
+    let w = Writer.new()
+    w.write(Call.CreateDevice { device: 0x1000, feature_level: 0xC200 }, 0, 100)?
+    w.write(Call.CreateCommittedResource {
+        device: 0x1000
+        resource: 0x2000
+        heap_properties: hp
+        heap_flags: 0
+        desc: desc56.view_of()
+        initial_state: 0
+        clear_value: .None
+        gpu_va: 0x4_0000_0000
+    }, 1, 200)?
+    w.write(Call.CreateGraphicsPipelineState {
+        device: 0x1000
+        pso: 0x3000
+        desc: GraphicsPipeline {
+            root_signature: 0x2800
+            vs: shader
+            ps: shader
+            ds: b""
+            hs: b""
+            gs: b""
+            stream_output: b""
+            blend: blend.view_of()
+            sample_mask: ~0u32
+            rasterizer: rast44.view_of()
+            raster_version: 0
+            depth_stencil: ds52.view_of()
+            depth_stencil_version: 0
+            input_layout: il
+            ib_strip_cut_value: 0
+            primitive_topology_type: 3
+            rtv_formats: rtv
+            dsv_format: 40
+            sample_count: 1
+            sample_quality: 0
+            node_mask: 0
+            flags: 0
+        }
+    }, 2, 300)?
+    w.write(Call.CreateComputePipelineState { device: 0x1000, pso: 0x3100, root_signature: 0x2800, cs: shader, flags: 0 }, 0, 400)?
+    w.write(Call.SetDescriptorHeaps { list: 0x5000, heaps: ids }, 1, 500)?
+    w.write(Call.SetRoot32BitConstants { list: 0x5000, compute: true, param: 1, dest_offset: 2, values: consts }, 2, 600)?
+    w.write(Call.OMSetBlendFactor { list: 0x5000, factor: [0.25f32, 0.5f32, 0.75f32, 1.0f32] }, 0, 700)?
+    w.write(Call.OMSetFrontAndBackStencilRef { list: 0x5000, front: 0x11, back: 0x22 }, 1, 800)?
+    w.write(Call.ClearState { list: 0x5000, pso: 0x3000 }, 2, 900)?
+    w.write(Call.SetPredication { list: 0x5000, buffer: 0x2000, aligned_offset: 64, operation: 0 }, 0, 1000)?
+    w.write(Call.ClearRenderTargetView { list: 0x5000, rtv: 0x88, color: [0.1f32, 0.2f32, 0.3f32, 1.0f32], rects: rect_a }, 1, 1100)?
+    w.write(Call.ClearDepthStencilView { list: 0x5000, dsv: 0x77, flags: 3, depth: 0.0f32, stencil: 0x80, rects: rect_b }, 2, 1200)?
+    w.write(Call.DrawIndexedInstanced { list: 0x5000, index_count: 36, instance_count: 1, start_index: 0, base_vertex: -4, start_instance: 0 }, 0, 1300)?
+    w.write(Call.Marker { list: 0x5000, kind: 0, text: "GBuffer" }, 1, 1400)?
+    w.write(Call.IASetIndexBuffer { list: 0x5000, r#view: .Some(ib16.view_of()) }, 2, 1500)?
+    w.write(Call.ExecuteCommandLists { queue: 0x6000, lists: ids }, 0, 1600)?
+    w.write(Call.CreateMeshPipelineState {
+        device: 0x1000
+        pso: 0x3200
+        amplification: b""
+        mesh: shader
+        desc: GraphicsPipeline {
+            root_signature: 0x2800
+            vs: b""
+            ps: shader
+            ds: b""
+            hs: b""
+            gs: b""
+            stream_output: b""
+            blend: blend.view_of()
+            sample_mask: ~0u32
+            rasterizer: rast40.view_of()
+            raster_version: 2
+            depth_stencil: ds60.view_of()
+            depth_stencil_version: 2
+            input_layout: b""
+            ib_strip_cut_value: 0
+            primitive_topology_type: 0
+            rtv_formats: rtv
+            dsv_format: 0
+            sample_count: 1
+            sample_quality: 0
+            node_mask: 0
+            flags: 0
+        }
+    }, 1, 1700)?
+    w.write(Call.DispatchMesh { list: 0x5000, x: 8, y: 2, z: 1 }, 2, 1800)?
+    w.write(Call.BuildRaytracingAccelerationStructure {
+        list: 0x5000
+        dest: 0x4_0001_0000
+        source: 0
+        scratch: 0x4_0002_0000
+        inputs_type: 1
+        flags: 4
+        num_descs: 1
+        descs_layout: 0
+        instances_va: 0
+        geometries: geom56.view_of()
+        postbuild: post16.view_of()
+    }, 0, 1900)?
+    w.write(Call.EmitRaytracingAccelerationStructurePostbuildInfo {
+        list: 0x5000
+        dest_buffer: 0x4_0003_0000
+        info_type: 0
+        sources: ids
+    }, 1, 2000)?
+    w.write(Call.CopyRaytracingAccelerationStructure {
+        list: 0x5000
+        dest: 0x4_0004_0000
+        source: 0x4_0001_0000
+        mode: 1
+    }, 2, 2100)?
+    w.write(Call.CreateStateObject {
+        device: 0x1000
+        state_object: 0x3300
+        state_object_type: 0
+        num_subobjects: 2
+        num_exports: 3
+        num_hit_groups: 1
+    }, 0, 2200)?
+    w.write(Call.AddToStateObject {
+        device: 0x1000
+        state_object: 0x3400
+        base: 0x3300
+        state_object_type: 3
+        num_subobjects: 4
+        num_exports: 4
+        num_hit_groups: 2
+    }, 1, 2300)?
+    w.write(Call.SetPipelineState1 { list: 0x5000, state_object: 0x3400 }, 2, 2400)?
+    w.write(Call.DispatchRays { list: 0x5000, width: 64, height: 32, depth: 1, desc: rays104.view_of() }, 0, 2500)?
+    w.write(Call.Present { swapchain: 0x7000, sync_interval: 1, flags: 0 }, 1, 2600)?
+    w.into_vec()
+}
+
+test "xxh64 matches reference vectors across lengths and seeds" {
+    assert std.hash.xxh64(b"", 0) == 0xEF46_DB37_51D8_E999u64
+    assert std.hash.xxh64(b"a", 0) == 0xD24E_C4F1_A98C_6E5Bu64
+    assert std.hash.xxh64(b"abc", 0) == 0x44BC_2CF5_AD77_0999u64
+    assert std.hash.xxh64(b"Nobody inspects the spammish repetition", 0) == 0xFBCE_A83C_8A37_8BF1u64
+
+    let seed: u64 = 0x1234_5678_9ABC_DEF0u64
+    let p4 = make_pattern(4)
+    let p7 = make_pattern(7)
+    let p8 = make_pattern(8)
+    let p15 = make_pattern(15)
+    let p31 = make_pattern(31)
+    let p32 = make_pattern(32)
+    let p33 = make_pattern(33)
+    let p64 = make_pattern(64)
+    let p255 = make_pattern(255)
+    let p256 = make_pattern(256)
+    let p257 = make_pattern(257)
+    let p4096 = make_pattern(4096)
+
+    assert std.hash.xxh64(p4, 0) == 0xAE5A_CDC0_0A55_AC41u64
+    assert std.hash.xxh64(p4, seed) == 0xA799_B7EB_ABD5_558Fu64
+    assert std.hash.xxh64(p7, 0) == 0xD734_A6B2_6F3D_A63Eu64
+    assert std.hash.xxh64(p7, seed) == 0x4092_55B6_A1F5_9354u64
+    assert std.hash.xxh64(p8, 0) == 0x8711_6B33_65B9_24EBu64
+    assert std.hash.xxh64(p8, seed) == 0xC156_6B29_C9C9_360Bu64
+    assert std.hash.xxh64(p15, 0) == 0x02C5_3AB1_E360_882Fu64
+    assert std.hash.xxh64(p15, seed) == 0x6BC1_24F2_C507_6D62u64
+    assert std.hash.xxh64(p31, 0) == 0x0F18_7C62_B1E7_22B7u64
+    assert std.hash.xxh64(p31, seed) == 0x5911_F7A7_6B4B_AFC3u64
+    assert std.hash.xxh64(p32, 0) == 0x91B0_CB09_31A8_C629u64
+    assert std.hash.xxh64(p32, seed) == 0xC0AD_AF11_7397_159Cu64
+    assert std.hash.xxh64(p33, 0) == 0x931B_043C_F8D6_5B94u64
+    assert std.hash.xxh64(p33, seed) == 0x78BE_7A5D_FA92_FE01u64
+    assert std.hash.xxh64(p64, 0) == 0xBF30_52E3_4457_75D0u64
+    assert std.hash.xxh64(p64, seed) == 0x19AD_458C_C290_3BF6u64
+    assert std.hash.xxh64(p255, 0) == 0x2903_7D30_C013_6AF3u64
+    assert std.hash.xxh64(p255, seed) == 0xA1A1_B086_4D52_AE64u64
+    assert std.hash.xxh64(p256, 0) == 0x2104_9918_04CC_EA01u64
+    assert std.hash.xxh64(p256, seed) == 0x24D1_3A77_7BF6_79B1u64
+    assert std.hash.xxh64(p257, 0) == 0x509F_573E_9194_5BB9u64
+    assert std.hash.xxh64(p257, seed) == 0x993F_409D_1C21_B69Du64
+    assert std.hash.xxh64(p4096, 0) == 0xC806_6D80_A6FE_1426u64
+    assert std.hash.xxh64(p4096, seed) == 0x19AD_B989_1A2B_CA8Du64
+}
+
+test "round trip sample calls with shader deduplication" {
+    let shader = make_pattern(4096)
+    let il = encode_input_layout([
+        InputElement {
+            semantic_name: "POSITION"
+            semantic_index: 0
+            format: 6
+            input_slot: 0
+            aligned_byte_offset: 0
+            input_slot_class: 0
+            instance_data_step_rate: 0
+        },
+    ])?
+    let ids_raw = U64s.encode_slice([0x10u64, 0x20u64])
+    let consts_raw = U32s.encode_slice([1u32, 2u32, 3u32])
+    let rtv_raw = U32s.encode_slice([28u32, 10u32])
+    let ids = U64s.from_bytes(ids_raw.view_of())?
+    let consts = U32s.from_bytes(consts_raw.view_of())?
+    let rtv = U32s.from_bytes(rtv_raw.view_of())?
+
+    let bytes = write_sample_trace(shader.view_of(), il.view_of(), ids, consts, rtv)?
+    let trace_slice = bytes.view_of()
+    // 16-byte header: AW2DTRC\0 + version 1 + reserved 0
+    assert std.bytes.eq(trace_slice[0..8], MAGIC)
+    assert port_bytes.read_u32_le(trace_slice, 8)? == VERSION
+    assert port_bytes.read_u32_le(trace_slice, 12)? == 0
+    // The 4 KiB shader appears five times but is stored once (blend 328B is also deduped).
+    assert trace_slice.len() < shader.len() + 2560
+
+    let r = Reader.new(trace_slice)?
+    assert r.pos() == HEADER_LEN && r.index() == 0 && r.remaining() == trace_slice.len() - HEADER_LEN
+    let count: u64 = 0
+    let prev_t_ns: u64 = 0
+    while r.next()? is .Some(rec) {
+        assert rec.index == count
+        assert rec.thread == (count % 3).to_u16()
+        assert rec.t_ns == (count + 1) * 100
+        assert rec.t_ns >= prev_t_ns
+        prev_t_ns = rec.t_ns
+        if count == 0 {
+            assert rec.call == Call.CreateDevice { device: 0x1000, feature_level: 0xC200 }
+        } else if count == 2 {
+            match rec.call {
+                .CreateGraphicsPipelineState { desc, .. } => {
+                    assert std.bytes.eq(desc.vs, shader.view_of())
+                    assert std.bytes.eq(desc.ps, shader.view_of())
+                    assert desc.sample_mask == ~0u32
+                    let got_rtv = desc.rtv_formats.to_vec()
+                    assert got_rtv.len() == 2 && got_rtv[0] == 28 && got_rtv[1] == 10
+                    let layout = decode_input_layout(desc.input_layout)?
+                    assert layout.len() == 1 && layout[0].semantic_name == "POSITION" && layout[0].format == 6
+                }
+                _ => assert false
+            }
+        } else if count == 3 {
+            match rec.call {
+                .CreateComputePipelineState { cs, .. } => assert std.bytes.eq(cs, shader.view_of())
+                _ => assert false
+            }
+        } else if count == 5 {
+            match rec.call {
+                .SetRoot32BitConstants { compute, param, dest_offset, values, .. } => {
+                    assert compute && param == 1 && dest_offset == 2 && values == consts
+                }
+                _ => assert false
+            }
+        } else if count == 6 {
+            assert rec.call == Call.OMSetBlendFactor { list: 0x5000, factor: [0.25f32, 0.5f32, 0.75f32, 1.0f32] }
+        } else if count == 12 {
+            match rec.call {
+                .DrawIndexedInstanced { base_vertex, index_count, .. } => assert base_vertex == -4 && index_count == 36
+                _ => assert false
+            }
+        } else if count == 13 {
+            match rec.call {
+                .Marker { text, kind, .. } => assert text == "GBuffer" && kind == 0
+                _ => assert false
+            }
+        } else if count == 14 {
+            match rec.call {
+                .IASetIndexBuffer { r#view, .. } => match r#view {
+                    .Some(v) => assert v.len() == 16 && v[0] == 9 && v[15] == 9
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        } else if count == 16 {
+            match rec.call {
+                .CreateMeshPipelineState { mesh, desc, .. } => {
+                    assert std.bytes.eq(mesh, shader.view_of())
+                    assert std.bytes.eq(desc.ps, shader.view_of())
+                    assert desc.raster_version == 2 && desc.depth_stencil_version == 2
+                }
+                _ => assert false
+            }
+        } else if count == 17 {
+            assert rec.call == Call.DispatchMesh { list: 0x5000, x: 8, y: 2, z: 1 }
+        } else if count == 25 {
+            assert rec.call == Call.Present { swapchain: 0x7000, sync_interval: 1, flags: 0 }
+        }
+        count += 1
+    }
+    assert count == 26
+    assert !r.truncated()
+    assert r.index() == 26 && r.pos() == trace_slice.len() && r.remaining() == 0
+}
+
+test "blob deduplication threshold and wire encoding" {
+    let b255 = make_pattern(255)
+    let b256 = make_pattern(256)
+    let b257 = make_pattern(257)
+
+    let e = Enc.new()
+    e.put_blob(b255.view_of())?
+    e.put_blob(b255.view_of())?
+    assert e.blob_count() == 0
+    let off256 = e.as_bytes().len()
+    e.put_blob(b256.view_of())?
+    assert e.blob_count() == 1
+    let off_ref0 = e.as_bytes().len()
+    e.put_blob(b256.view_of())?
+    assert e.blob_count() == 1
+    let off257 = e.as_bytes().len()
+    e.put_blob(b257.view_of())?
+    assert e.blob_count() == 2
+    let off_ref1 = e.as_bytes().len()
+    e.put_blob(b257.view_of())?
+
+    let wire = e.as_bytes()
+    // 255-byte blob is emitted inline both times (1 tag + 4 len + 255 = 260 each).
+    assert off256 == 520
+    assert wire[0] == 0 && wire[260] == 0
+    // 256-byte blob first inline (261 bytes), then tag 1 + u32 index 0 (5 bytes).
+    assert wire[off256] == 0
+    assert off_ref0 == off256 + 261
+    assert wire[off_ref0] == 1 && std.bytes.load_u32_le(wire, off_ref0 + 1) == 0
+    assert off257 == off_ref0 + 5
+    // 257-byte blob first inline (262 bytes), then tag 1 + u32 index 1 (5 bytes).
+    assert wire[off257] == 0
+    assert off_ref1 == off257 + 262
+    assert wire[off_ref1] == 1 && std.bytes.load_u32_le(wire, off_ref1 + 1) == 1
+    assert wire.len() == off_ref1 + 5
+
+    let d = Dec.new()
+    assert std.bytes.eq(d.blob(wire)?, b255.view_of())
+    assert std.bytes.eq(d.blob(wire)?, b255.view_of())
+    assert d.blob_count() == 0
+    assert std.bytes.eq(d.blob(wire)?, b256.view_of())
+    assert std.bytes.eq(d.blob(wire)?, b256.view_of())
+    assert d.blob_count() == 1
+    assert std.bytes.eq(d.blob(wire)?, b257.view_of())
+    assert std.bytes.eq(d.blob(wire)?, b257.view_of())
+    assert d.blob_count() == 2
+    assert d.pos() == wire.len()
+}
+
+test "torn tail recovery and invalid headers or records" {
+    let bytes = write_sample_trace([1u8, 2, 3], [0u8, 0, 0, 0], U64s.empty(), U32s.empty(), U32s.empty())?
+    let full = bytes.view_of()
+
+    // Cut 3 bytes off the final record payload.
+    let cut = full[0..full.len() - 3]
+    let r = Reader.new(cut)?
+    let ok_count: u64 = 0
+    while r.next()? is .Some(_) {
+        ok_count += 1
+    }
+    assert ok_count == 25
+    assert r.truncated()
+
+    // Cut inside a record header (only 5 bytes after file header).
+    let short_hdr: [u8; 21] = [
+        'A', 'W', '2', 'D', 'T', 'R', 'C', 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        12, 0, 0, 0, 1,
+    ]
+    let rh = Reader.new(short_hdr)?
+    assert rh.next()? is .None
+    assert rh.truncated()
+
+    // Empty trace (header only) is valid and not truncated.
+    let empty_trace = Writer.new().into_vec()
+    let re = Reader.new(empty_trace.view_of())?
+    assert re.next()? is .None
+    assert !re.truncated()
+
+    // Invalid magic and unsupported version.
+    assert_trace_err(try Reader.new(b""), .InvalidMagic)
+    assert_trace_err(try Reader.new(b"nope"), .InvalidMagic)
+    let bad_magic: [u8; 16] = ['B', 'A', 'D', 'M', 'A', 'G', 'I', 'C', 1, 0, 0, 0, 0, 0, 0, 0]
+    assert_trace_err(try Reader.new(bad_magic), .InvalidMagic)
+    let bad_ver: [u8; 16] = ['A', 'W', '2', 'D', 'T', 'R', 'C', 0, 99, 0, 0, 0, 0, 0, 0, 0]
+    assert_trace_err(try Reader.new(bad_ver), .UnsupportedVersion { found: 99, expected: 1 })
+
+    // Unknown op yields an error without derailing subsequent valid records.
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(MAGIC)
+    port_bytes.append_u32_le(mut buf, VERSION)
+    port_bytes.append_u32_le(mut buf, 0u32)
+    // Record 0: unknown op 0xEEEE with 2-byte dummy payload.
+    port_bytes.append_u32_le(mut buf, 2u32)
+    port_bytes.append_u16_le(mut buf, 0xEEEEu16)
+    port_bytes.append_u16_le(mut buf, 0u16)
+    port_bytes.append_u64_le(mut buf, 10u64)
+    buf.push_bytes([0xAAu8, 0xBBu8])
+    // Record 1: valid Release { object: 0x42 }.
+    port_bytes.append_u32_le(mut buf, 8u32)
+    port_bytes.append_u16_le(mut buf, 16u16)
+    port_bytes.append_u16_le(mut buf, 1u16)
+    port_bytes.append_u64_le(mut buf, 20u64)
+    port_bytes.append_u64_le(mut buf, 0x42u64)
+    let ru = Reader.new(buf.view_of())?
+    assert_trace_err(try ru.next(), .UnknownOp { op: 0xEEEEu16 })
+    let next_rec = ru.next()?
+    match next_rec {
+        .Some(rec) => {
+            assert rec.index == 1 && rec.thread == 1 && rec.t_ns == 20
+            assert rec.call == Call.Release { object: 0x42 }
+        }
+        .None => assert false
+    }
+    assert ru.next()? is .None
+    assert !ru.truncated()
+
+    // Trailing bytes inside a valid record.
+    let tb = std.bytes.Bytes.new()
+    tb.push_bytes(MAGIC)
+    port_bytes.append_u32_le(mut tb, VERSION)
+    port_bytes.append_u32_le(mut tb, 0u32)
+    port_bytes.append_u32_le(mut tb, 10u32)
+    port_bytes.append_u16_le(mut tb, 16u16)
+    port_bytes.append_u16_le(mut tb, 0u16)
+    port_bytes.append_u64_le(mut tb, 0u64)
+    port_bytes.append_u64_le(mut tb, 1u64)
+    tb.push_bytes([0u8, 0u8])
+    let rtb = Reader.new(tb.view_of())?
+    assert_trace_err(try rtb.next(), .TrailingBytes { record: 0, op_name: "Release", extra: 2 })
+
+    // Record payload shorter than the call's fields.
+    let sp = std.bytes.Bytes.new()
+    sp.push_bytes(MAGIC)
+    port_bytes.append_u32_le(mut sp, VERSION)
+    port_bytes.append_u32_le(mut sp, 0u32)
+    port_bytes.append_u32_le(mut sp, 4u32)
+    port_bytes.append_u16_le(mut sp, 16u16)
+    port_bytes.append_u16_le(mut sp, 0u16)
+    port_bytes.append_u64_le(mut sp, 0u64)
+    port_bytes.append_u32_le(mut sp, 1u32)
+    let rsp = Reader.new(sp.view_of())?
+    assert_trace_err(try rsp.next(), .PayloadTooShort)
+}
+
+test "blob tag back reference utf8 and array bounds rejection" {
+    let d_empty = Dec.new()
+    assert_trace_err(try d_empty.blob(b""), .PayloadTooShort)
+    assert_trace_err(try d_empty.blob([2u8, 0, 0, 0, 0]), .BadBlobTag { tag: 2 })
+    let d_tag255 = Dec.new()
+    assert_trace_err(try d_tag255.blob([255u8]), .BadBlobTag { tag: 255 })
+    let d_ref_empty = Dec.new()
+    assert_trace_err(try d_ref_empty.blob([1u8, 0, 0, 0, 0]), .BlobRefOutOfRange { index: 0, count: 0 })
+    let d_ref_short = Dec.new()
+    assert_trace_err(try d_ref_short.blob([1u8, 0, 0]), .PayloadTooShort)
+    let d_ref_max = Dec.new()
+    assert_trace_err(try d_ref_max.blob([1u8, 0xFF, 0xFF, 0xFF, 0xFF]), .BlobRefOutOfRange { index: std.u32.MAX, count: 0 })
+
+    // One blob in table, then reference index 1 (out of range).
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(0u8)
+    port_bytes.append_u32_le(mut buf, 256u32)
+    let b256 = make_pattern(256)
+    buf.push_bytes(b256.view_of())
+    buf.push_byte(1u8)
+    port_bytes.append_u32_le(mut buf, 1u32)
+    let d_one = Dec.new()
+    assert std.bytes.eq(d_one.blob(buf.view_of())?, b256.view_of())
+    assert_trace_err(try d_one.blob(buf.view_of()), .BlobRefOutOfRange { index: 1, count: 1 })
+
+    // Invalid UTF-8 in Marker text (op 90).
+    let bad_utf8: [u8; 16] = [
+        0x10, 0, 0, 0, 0, 0, 0, 0, // list
+        0,                          // kind
+        0, 2, 0, 0, 0, 0xFF, 0xFE,  // inline blob len 2: invalid UTF-8
+    ]
+    let d_utf8 = Dec.new()
+    assert_trace_err(try Call.decode(90u16, mut d_utf8, bad_utf8), .InvalidUtf8)
+
+    // Oversized U64s / U32s counts fail cleanly without wrapping or trapping.
+    let huge: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF]
+    let d_u64s = Dec.new()
+    assert_trace_err(try d_u64s.u64s(huge), .PayloadTooShort)
+    let d_u32s = Dec.new()
+    assert_trace_err(try d_u32s.u32s(huge), .PayloadTooShort)
+
+    // Error messages remain non-empty and descriptive.
+    assert TraceError.InvalidMagic.message() == "not a valid d3d12 trace"
+    assert TraceError.BlobRefOutOfRange { index: 3, count: 1 }.message() == "blob back-reference 3 out of range"
+}
+
+test "op numbers are unique and cover all 82 calls" {
+    let seen: Set<str> = Set.new()
+    for op_u32 in 0u32..=65535u32 {
+        if Call.op_name(op_u32.to_u16()) is .Some(name) {
+            assert seen.insert(name)
+        }
+    }
+    assert seen.len() == 82
+    assert Call.op_name(73u16) == .Some("ExecuteIndirect")
+    assert Call.op_name(74u16) == .Some("DispatchMesh")
+    assert Call.op_name(0u16) is .None
+    assert Call.op_name(28u16) is .None
+    assert Call.op_name(65535u16) is .None
+}
+
+test "u64s u32s views and input layout round trip" {
+    assert U64s.empty().is_empty() && U64s.empty().len() == 0
+    assert U32s.empty().is_empty() && U32s.empty().len() == 0
+    assert_trace_err(try U64s.from_bytes([1u8, 2, 3]), .UnalignedArray { len: 3, stride: 8 })
+    assert_trace_err(try U32s.from_bytes([1u8, 2, 3]), .UnalignedArray { len: 3, stride: 4 })
+
+    // Odd-offset unaligned U64s / U32s reads.
+    let padded = std.bytes.Bytes.new()
+    padded.push_byte(0xAAu8)
+    port_bytes.append_u64_le(mut padded, 0x0102_0304_0506_0708u64)
+    port_bytes.append_u64_le(mut padded, 0xFEDC_BA98_7654_3210u64)
+    let pv = padded.view_of()
+    let u64v = U64s.from_bytes(pv[1..17])?
+    assert u64v.len() == 2 && !u64v.is_empty()
+    assert u64v.get(0) == .Some(0x0102_0304_0506_0708u64)
+    assert u64v.get(1) == .Some(0xFEDC_BA98_7654_3210u64)
+    assert u64v.get(2) is .None
+    assert u64v.as_bytes().len() == 16
+
+    let u32v = U32s.from_bytes(pv[1..9])?
+    assert u32v.len() == 2
+    assert u32v.get(0) == .Some(0x0506_0708u32)
+    assert u32v.get(1) == .Some(0x0102_0304u32)
+    assert u32v.get(2) is .None
+
+    let long_name_bytes = make_filled(300, 'A')
+    let long_name = std.text.from_utf8(long_name_bytes)?
+    let elems = [
+        InputElement { semantic_name: long_name.clone(), semantic_index: 0, format: 6, input_slot: 0, aligned_byte_offset: 0, input_slot_class: 0, instance_data_step_rate: 0 },
+        InputElement { semantic_name: long_name.clone(), semantic_index: 1, format: 16, input_slot: 1, aligned_byte_offset: 12, input_slot_class: 1, instance_data_step_rate: 1 },
+    ]
+    let encoded = encode_input_layout(elems)?
+    // Second 300-byte semantic name is deduplicated.
+    assert encoded.len() < 400
+    let decoded = decode_input_layout(encoded.view_of())?
+    assert decoded.len() == 2
+    assert decoded[0] == elems[0] && decoded[1] == elems[1]
+    assert decode_input_layout(encode_input_layout([])?.view_of())?.is_empty()
+    assert_trace_err(try decode_input_layout([1u8, 0, 0, 0]), .PayloadTooShort)
+}
+
+priv fn assert_call_round_trip(call: Call, expected_op: u16, expected_name: str) needs { std.test.Asserts } fails { TraceError } {
+    assert call.op() == expected_op
+    assert call.name() == expected_name
+    assert (Call.op_name(expected_op) ?? "") == expected_name
+    let w = Writer.with_capacity(64)
+    w.write(call, 7, 12345)?
+    assert w.records() == 1 && w.len() == w.as_bytes().len()
+    let bytes = w.into_vec()
+    let r = Reader.new(bytes.view_of())?
+    match r.next()? {
+        .Some(rec) => {
+            assert rec.index == 0 && rec.thread == 7 && rec.t_ns == 12345
+            assert rec.call == call
+        }
+        .None => assert false
+    }
+    assert r.next()? is .None
+}
+
+test "round trip remaining creation descriptor and state call variants" {
+    let u64_raw = U64s.encode_slice([1u64, 2u64])
+    let u32_raw = U32s.encode_slice([3u32, 4u32, 5u32, 6u32])
+    let u64v = U64s.from_bytes(u64_raw.view_of())?
+    let u32v = U32s.from_bytes(u32_raw.view_of())?
+    let b: [u8; 4] = [0x11, 0x22, 0x33, 0x44]
+
+    assert_call_round_trip(Call.CreateCommandQueue { device: 1, queue: 2, desc: b }, 2, "CreateCommandQueue")?
+    assert_call_round_trip(Call.CreateCommandAllocator { device: 1, allocator: 2, list_type: 3 }, 3, "CreateCommandAllocator")?
+    assert_call_round_trip(Call.CreateCommandList { device: 1, list: 2, list_type: 3, allocator: 4, initial_pso: 5 }, 4, "CreateCommandList")?
+    assert_call_round_trip(Call.CreateDescriptorHeap { device: 1, heap: 2, desc: b, cpu_start: 3, gpu_start: 4 }, 5, "CreateDescriptorHeap")?
+    assert_call_round_trip(Call.CreateHeap { device: 1, heap: 2, desc: b }, 6, "CreateHeap")?
+    assert_call_round_trip(Call.CreatePlacedResource { device: 1, resource: 2, heap: 3, offset: 4, desc: b, initial_state: 5, clear_value: .Some(b), gpu_va: 6 }, 8, "CreatePlacedResource")?
+    assert_call_round_trip(Call.CreateReservedResource { device: 1, resource: 2, desc: b, initial_state: 3, clear_value: .None, gpu_va: 4 }, 9, "CreateReservedResource")?
+    assert_call_round_trip(Call.CreateRootSignature { device: 1, root_signature: 2, blob: b }, 10, "CreateRootSignature")?
+    assert_call_round_trip(Call.CreateCommandSignature { device: 1, signature: 2, root_signature: 3, byte_stride: 16, arguments: b }, 13, "CreateCommandSignature")?
+    assert_call_round_trip(Call.CreateFence { device: 1, fence: 2, initial_value: 3, flags: 4 }, 14, "CreateFence")?
+    assert_call_round_trip(Call.CreateQueryHeap { device: 1, heap: 2, desc: b }, 15, "CreateQueryHeap")?
+    assert_call_round_trip(Call.Release { object: 99 }, 16, "Release")?
+    assert_call_round_trip(Call.CreateShaderResourceView { resource: 1, desc: .Some(b), dest: 2 }, 20, "CreateShaderResourceView")?
+    assert_call_round_trip(Call.CreateUnorderedAccessView { resource: 1, counter: 2, desc: .None, dest: 3 }, 21, "CreateUnorderedAccessView")?
+    assert_call_round_trip(Call.CreateRenderTargetView { resource: 1, desc: .Some(b), dest: 2 }, 22, "CreateRenderTargetView")?
+    assert_call_round_trip(Call.CreateDepthStencilView { resource: 1, desc: .None, dest: 2 }, 23, "CreateDepthStencilView")?
+    assert_call_round_trip(Call.CreateConstantBufferView { buffer_location: 1, size: 256, dest: 2 }, 24, "CreateConstantBufferView")?
+    assert_call_round_trip(Call.CreateSampler { desc: b, dest: 2 }, 25, "CreateSampler")?
+    assert_call_round_trip(Call.CopyDescriptorsSimple { count: 4, dest: 1, src: 2, heap_type: 0 }, 26, "CopyDescriptorsSimple")?
+    assert_call_round_trip(Call.CopyDescriptors { dest_ranges: u64v, src_ranges: u64v, heap_type: 1 }, 27, "CopyDescriptors")?
+    assert_call_round_trip(Call.WriteResource { resource: 1, subresource: 2, offset: 3, data: b }, 30, "WriteResource")?
+    assert_call_round_trip(Call.Reset { list: 1, allocator: 2, pso: 3 }, 40, "Reset")?
+    assert_call_round_trip(Call.Close { list: 1 }, 41, "Close")?
+    assert_call_round_trip(Call.ResourceBarrier { list: 1, barriers: b }, 42, "ResourceBarrier")?
+    assert_call_round_trip(Call.SetPipelineState { list: 1, pso: 2 }, 43, "SetPipelineState")?
+    assert_call_round_trip(Call.SetGraphicsRootSignature { list: 1, root_signature: 2 }, 44, "SetGraphicsRootSignature")?
+    assert_call_round_trip(Call.SetComputeRootSignature { list: 1, root_signature: 2 }, 45, "SetComputeRootSignature")?
+    assert_call_round_trip(Call.SetRootDescriptorTable { list: 1, compute: false, param: 2, gpu_handle: 3 }, 47, "SetRootDescriptorTable")?
+    assert_call_round_trip(Call.SetRootView { list: 1, compute: true, param: 2, kind: 2, gpu_va: 3 }, 49, "SetRootView")?
+    assert_call_round_trip(Call.IASetPrimitiveTopology { list: 1, topology: 4 }, 50, "IASetPrimitiveTopology")?
+    assert_call_round_trip(Call.IASetVertexBuffers { list: 1, start_slot: 0, views: b }, 51, "IASetVertexBuffers")?
+    assert_call_round_trip(Call.RSSetViewports { list: 1, viewports: b }, 53, "RSSetViewports")?
+    assert_call_round_trip(Call.RSSetScissorRects { list: 1, rects: b }, 54, "RSSetScissorRects")?
+    assert_call_round_trip(Call.OMSetRenderTargets { list: 1, rtvs: u64v, dsv: 2 }, 55, "OMSetRenderTargets")?
+    assert_call_round_trip(Call.OMSetStencilRef { list: 1, stencil_ref: 7 }, 57, "OMSetStencilRef")?
+    assert_call_round_trip(Call.OMSetDepthBounds { list: 1, min: 0.1f32, max: 0.9f32 }, 58, "OMSetDepthBounds")?
+    assert_call_round_trip(Call.ClearUnorderedAccessViewUint { list: 1, gpu_handle: 2, cpu_handle: 3, resource: 4, values: u32v, rects: b }, 62, "ClearUnorderedAccessViewUint")?
+    assert_call_round_trip(Call.ClearUnorderedAccessViewFloat { list: 1, gpu_handle: 2, cpu_handle: 3, resource: 4, values: [1.0f32, 2.0f32, 3.0f32, 4.0f32], rects: b }, 63, "ClearUnorderedAccessViewFloat")?
+    assert_call_round_trip(Call.DiscardResource { list: 1, resource: 2, r#region: .Some(b) }, 64, "DiscardResource")?
+    assert_call_round_trip(Call.DrawInstanced { list: 1, vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, 70, "DrawInstanced")?
+    assert_call_round_trip(Call.Dispatch { list: 1, x: 4, y: 5, z: 6 }, 72, "Dispatch")?
+    assert_call_round_trip(Call.ExecuteIndirect { list: 1, signature: 2, max_count: 3, args: 4, args_offset: 5, count: 6, count_offset: 7 }, 73, "ExecuteIndirect")?
+    assert_call_round_trip(Call.CopyBufferRegion { list: 1, dst: 2, dst_offset: 3, src: 4, src_offset: 5, size: 6 }, 80, "CopyBufferRegion")?
+    assert_call_round_trip(Call.CopyTextureRegion { list: 1, dst: b, dst_x: 1, dst_y: 2, dst_z: 3, src: b, src_box: .Some(b) }, 81, "CopyTextureRegion")?
+    assert_call_round_trip(Call.CopyResource { list: 1, dst: 2, src: 3 }, 82, "CopyResource")?
+    assert_call_round_trip(Call.ResolveSubresource { list: 1, dst: 2, dst_sub: 3, src: 4, src_sub: 5, format: 28 }, 83, "ResolveSubresource")?
+    assert_call_round_trip(Call.BeginQuery { list: 1, heap: 2, query_type: 3, index: 4 }, 84, "BeginQuery")?
+    assert_call_round_trip(Call.EndQuery { list: 1, heap: 2, query_type: 3, index: 4 }, 85, "EndQuery")?
+    assert_call_round_trip(Call.ResolveQueryData { list: 1, heap: 2, query_type: 3, start: 4, count: 5, dst: 6, dst_offset: 7 }, 86, "ResolveQueryData")?
+    assert_call_round_trip(Call.QueueSignal { queue: 1, fence: 2, value: 3 }, 101, "QueueSignal")?
+    assert_call_round_trip(Call.QueueWait { queue: 1, fence: 2, value: 3 }, 102, "QueueWait")?
+    assert_call_round_trip(Call.FenceSignal { fence: 1, value: 2 }, 103, "FenceSignal")?
+    assert_call_round_trip(Call.CreateSwapChain { queue: 1, swapchain: 2, desc: b }, 110, "CreateSwapChain")?
+    assert_call_round_trip(Call.GetSwapChainBuffer { swapchain: 1, index: 0, resource: 2 }, 111, "GetSwapChainBuffer")?
+    assert_call_round_trip(Call.ResizeBuffers { swapchain: 1, count: 3, width: 1920, height: 1080, format: 28, flags: 0 }, 112, "ResizeBuffers")?
+    assert_call_round_trip(Call.FrameEnd { frame: 42 }, 114, "FrameEnd")?
+}
+
+test "pod read checks length and unaligned offset" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xAAu8)
+    port_bytes.append_u64_le(mut b, 0x1122_3344_5566_7788u64)
+    port_bytes.append_u32_le(mut b, 64u32)
+    port_bytes.append_u32_le(mut b, 57u32)
+    let bv = b.view_of()
+
+    let v: IndexBufferView = read_pod(bv[1..17])?
+    assert v == IndexBufferView { buffer_location: 0x1122_3344_5566_7788u64, size_in_bytes: 64, format: 57 }
+    assert_pod_err(try read_pod<IndexBufferView>(bv), .WrongSize { type_name: "IndexBufferView", got: 17, expected: 16 })
+    let rects: Vec<Rect> = read_pod_array(bv[0..16])?
+    assert rects.len() == 1
+    assert read_pod_array<Rect>(b"")?.is_empty()
+    assert_pod_err(try read_pod_array<Rect>(bv), .NotMultiple { type_name: "Rect", got: 17, elem_size: 16 })
+    let vp: IndexBufferView = read_pod_prefix(bv[1..17])?
+    assert vp == v
+    assert_pod_err(try read_pod_prefix<ResourceDesc>(bv), .TooShort { type_name: "ResourceDesc", got: 17, min: 56 })
+    assert PodError.WrongSize { type_name: "Rect", got: 4, expected: 16 }.message() == "Rect: 4 bytes, expected 16"
+    assert PodError.TooShort { type_name: "Rect", got: 4, min: 16 }.message() == "Rect: 4 bytes, expected at least 16"
+    assert PodError.NotMultiple { type_name: "Rect", got: 17, elem_size: 16 }.message() == "Rect[]: 17 bytes is not a multiple of 16"
+}
+
+test "pod decodes d3d12 descriptors and skips padding" {
+    // ResourceDesc (56B) + 8B extension (D3D12_RESOURCE_DESC1) at odd offset 1, with 0xCC in pad slots.
+    let buf: [u8; 65] = [0xCC; 65]
+    let p: u64 = 1
+    port_bytes.write_u32_le(mut buf, p + 0, 3u32)?
+    port_bytes.write_u64_le(mut buf, p + 8, 65536u64)?
+    port_bytes.write_u64_le(mut buf, p + 16, 1920u64)?
+    port_bytes.write_u32_le(mut buf, p + 24, 1080u32)?
+    port_bytes.write_u16_le(mut buf, p + 28, 6u16)?
+    port_bytes.write_u16_le(mut buf, p + 30, 11u16)?
+    port_bytes.write_u32_le(mut buf, p + 32, 28u32)?
+    port_bytes.write_u32_le(mut buf, p + 36, 4u32)?
+    port_bytes.write_u32_le(mut buf, p + 40, 1u32)?
+    port_bytes.write_u32_le(mut buf, p + 44, 0u32)?
+    port_bytes.write_u32_le(mut buf, p + 48, 0x05u32)?
+    let rd: ResourceDesc = read_pod_prefix(buf[1..65])?
+    assert rd.dimension == 3 && rd.dimension_name() == "tex2d"
+    assert rd.alignment == 65536 && rd.width == 1920 && rd.height == 1080
+    assert rd.depth_or_array_size == 6 && rd.mip_levels == 11
+    assert rd.format == 28 && rd.sample_count == 4 && rd.sample_quality == 1
+    assert rd.layout == 0 && rd.flags == 5
+    assert ResourceDesc { dimension: 0, ..rd }.dimension_name() == "unknown"
+    assert ResourceDesc { dimension: 1, ..rd }.dimension_name() == "buffer"
+    assert ResourceDesc { dimension: 2, ..rd }.dimension_name() == "tex1d"
+    assert ResourceDesc { dimension: 4, ..rd }.dimension_name() == "tex3d"
+    assert ResourceDesc { dimension: 9, ..rd }.dimension_name() == "unknown"
+
+    let dh_buf: [u8; 17] = [0xFF; 17]
+    port_bytes.write_u32_le(mut dh_buf, 1, 0u32)?
+    port_bytes.write_u32_le(mut dh_buf, 5, 1024u32)?
+    port_bytes.write_u32_le(mut dh_buf, 9, 1u32)?
+    port_bytes.write_u32_le(mut dh_buf, 13, 2u32)?
+    assert read_pod<DescriptorHeapDesc>(dh_buf[1..17])? == DescriptorHeapDesc { heap_type: 0, num_descriptors: 1024, flags: 1, node_mask: 2 }
+
+    let vb_buf: [u8; 17] = [0; 17]
+    port_bytes.write_u64_le(mut vb_buf, 1, 0xDEAD_BEEF_0000u64)?
+    port_bytes.write_u32_le(mut vb_buf, 9, 4096u32)?
+    port_bytes.write_u32_le(mut vb_buf, 13, 32u32)?
+    assert read_pod<VertexBufferView>(vb_buf[1..17])? == VertexBufferView { buffer_location: 0xDEAD_BEEF_0000u64, size_in_bytes: 4096, stride_in_bytes: 32 }
+
+    let vp_buf: [u8; 25] = [0; 25]
+    port_bytes.write_f32_le(mut vp_buf, 1, -1.5f32)?
+    port_bytes.write_f32_le(mut vp_buf, 5, 2.5f32)?
+    port_bytes.write_f32_le(mut vp_buf, 9, 1280.0f32)?
+    port_bytes.write_f32_le(mut vp_buf, 13, 720.0f32)?
+    port_bytes.write_f32_le(mut vp_buf, 17, 0.0f32)?
+    port_bytes.write_f32_le(mut vp_buf, 21, 1.0f32)?
+    assert read_pod<Viewport>(vp_buf[1..25])? == Viewport { top_left_x: -1.5f32, top_left_y: 2.5f32, width: 1280.0f32, height: 720.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }
+
+    let rc_buf: [u8; 17] = [0; 17]
+    port_bytes.write_u32_le(mut rc_buf, 1, (-10i32).to_u32())?
+    port_bytes.write_u32_le(mut rc_buf, 5, (-20i32).to_u32())?
+    port_bytes.write_u32_le(mut rc_buf, 9, 640u32)?
+    port_bytes.write_u32_le(mut rc_buf, 13, 480u32)?
+    assert read_pod<Rect>(rc_buf[1..17])? == Rect { left: -10, top: -20, right: 640, bottom: 480 }
+}
+
+test "pod decodes fixed function pipeline state structs" {
+    let blend_buf: [u8; 329] = [0xCC; 329]
+    port_bytes.write_u32_le(mut blend_buf, 1 + 0, 1u32)?
+    port_bytes.write_u32_le(mut blend_buf, 1 + 4, 1u32)?
+    // Slot 0 at offset 8; slot 7 at offset 8 + 7 * 40 = 288.
+    port_bytes.write_u32_le(mut blend_buf, 1 + 8, 1u32)?
+    port_bytes.write_u8(mut blend_buf, 1 + 8 + 36, 0x0Fu8)?
+    port_bytes.write_u32_le(mut blend_buf, 1 + 288 + 8, 5u32)?
+    port_bytes.write_u8(mut blend_buf, 1 + 288 + 36, 0x07u8)?
+    let bd: BlendDesc = read_pod(blend_buf[1..329])?
+    assert bd.alpha_to_coverage_enable == 1 && bd.independent_blend_enable == 1
+    assert bd.render_target[0].blend_enable == 1 && bd.render_target[0].render_target_write_mask == 0x0F
+    assert bd.render_target[7].src_blend == 5 && bd.render_target[7].render_target_write_mask == 0x07
+    assert BlendDesc.default().render_target[7].render_target_write_mask == 0
+
+    let r_buf: [u8; 45] = [0; 45]
+    port_bytes.write_u32_le(mut r_buf, 1 + 0, 3u32)?
+    port_bytes.write_u32_le(mut r_buf, 1 + 12, (-5i32).to_u32())?
+    port_bytes.write_f32_le(mut r_buf, 1 + 16, 0.5f32)?
+    port_bytes.write_u32_le(mut r_buf, 1 + 40, 1u32)?
+    let r0: RasterizerDesc = read_pod(r_buf[1..45])?
+    assert r0.fill_mode == 3 && r0.depth_bias == -5 && r0.depth_bias_clamp == 0.5f32 && r0.conservative_raster == 1
+
+    port_bytes.write_f32_le(mut r_buf, 1 + 12, -1.25f32)?
+    let r1: RasterizerDesc1 = read_pod(r_buf[1..45])?
+    assert r1.depth_bias == -1.25f32 && r1.conservative_raster == 1
+
+    port_bytes.write_u32_le(mut r_buf, 1 + 28, 2u32)?
+    port_bytes.write_u32_le(mut r_buf, 1 + 36, 1u32)?
+    let r2: RasterizerDesc2 = read_pod(r_buf[1..41])?
+    assert r2.depth_bias == -1.25f32 && r2.line_rasterization_mode == 2 && r2.conservative_raster == 1
+
+    let ds_buf: [u8; 61] = [0xCC; 61]
+    port_bytes.write_u32_le(mut ds_buf, 1 + 0, 1u32)?
+    port_bytes.write_u32_le(mut ds_buf, 1 + 8, 4u32)?
+    port_bytes.write_u8(mut ds_buf, 1 + 16, 0xAAu8)?
+    port_bytes.write_u8(mut ds_buf, 1 + 17, 0x55u8)?
+    port_bytes.write_u32_le(mut ds_buf, 1 + 20, 7u32)?
+    port_bytes.write_u32_le(mut ds_buf, 1 + 36 + 12, 8u32)?
+    port_bytes.write_u32_le(mut ds_buf, 1 + 52, 1u32)?
+    let d0: DepthStencilDesc = read_pod(ds_buf[1..53])?
+    assert d0.depth_enable == 1 && d0.depth_func == 4 && d0.stencil_read_mask == 0xAA && d0.stencil_write_mask == 0x55
+    assert d0.front_face.stencil_fail_op == 7 && d0.back_face.stencil_func == 8
+    let d1: DepthStencilDesc1 = read_pod(ds_buf[1..57])?
+    assert d1.depth_bounds_test_enable == 1 && d1.back_face.stencil_func == 8
+
+    let ds2_buf: [u8; 61] = [0xCC; 61]
+    port_bytes.write_u32_le(mut ds2_buf, 1 + 16, 3u32)?
+    port_bytes.write_u8(mut ds2_buf, 1 + 16 + 16, 0x11u8)?
+    port_bytes.write_u8(mut ds2_buf, 1 + 16 + 17, 0x22u8)?
+    port_bytes.write_u32_le(mut ds2_buf, 1 + 36, 9u32)?
+    port_bytes.write_u8(mut ds2_buf, 1 + 36 + 16, 0x33u8)?
+    port_bytes.write_u8(mut ds2_buf, 1 + 36 + 17, 0x44u8)?
+    port_bytes.write_u32_le(mut ds2_buf, 1 + 56, 1u32)?
+    let d2: DepthStencilDesc2 = read_pod(ds2_buf[1..61])?
+    assert d2.front_face.stencil_fail_op == 3 && d2.front_face.stencil_read_mask == 0x11 && d2.front_face.stencil_write_mask == 0x22
+    assert d2.back_face.stencil_fail_op == 9 && d2.back_face.stencil_read_mask == 0x33 && d2.back_face.stencil_write_mask == 0x44
+    assert d2.depth_bounds_test_enable == 1
+}
+
+test "compact debug collapses long numeric arrays only" {
+    assert compact_debug("x: [1, 2, 3]") == "x: [1, 2, 3]"
+    assert compact_debug("x: [1, 2, 3, 4, 5, 6, 7, 8]") == "x: [1, 2, 3, 4, 5, 6, 7, 8]"
+    assert compact_debug("x: [1, 2, 3, 4, 5, 6, 7, 8, 9]") == "x: <9 items>"
+    let long: str = "blob: ["
+    for i in 0u64..40u64 {
+        if i > 0 {
+            long.push(", ")
+        }
+        std.text.push_u64(mut long, i)
+    }
+    long.push("], y: 5")
+    assert compact_debug(long) == "blob: <40 items>, y: 5"
+    assert compact_debug("f: [0.25, 0.5, 0.75, 1.0] é") == "f: [0.25, 0.5, 0.75, 1.0] é"
+    assert compact_debug("hex: [0x1, -2.5, 1e3, 0xa, 5, 6, 7, 8, 9]") == "hex: <9 items>"
+    assert compact_debug("text: [a, b, c, d, e, f, g, h, i]") == "text: [a, b, c, d, e, f, g, h, i]"
+}
+
+test "stats aggregates counts churn errors and formats report" {
+    let w = Writer.new()
+    w.write(Call.CreateDevice { device: 1, feature_level: 0xC200 }, 0, 100_000_000)?
+    w.write(Call.CreateShaderResourceView { resource: 1, desc: .None, dest: 2 }, 0, 200_000_000)?
+    w.write(Call.WriteResource { resource: 1, subresource: 0, offset: 0, data: [1u8, 2, 3, 4, 5] }, 1, 300_000_000)?
+    w.write(Call.DrawInstanced { list: 1, vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, 1, 400_000_000)?
+    w.write(Call.DispatchMesh { list: 1, x: 1, y: 1, z: 1 }, 2, 500_000_000)?
+    w.write(Call.Dispatch { list: 1, x: 1, y: 1, z: 1 }, 2, 600_000_000)?
+    w.write(Call.DispatchRays { list: 1, width: 1, height: 1, depth: 1, desc: b"" }, 0, 700_000_000)?
+    w.write(Call.ExecuteIndirect { list: 1, signature: 2, max_count: 1, args: 0, args_offset: 0, count: 0, count_offset: 0 }, 0, 800_000_000)?
+    w.write(Call.Release { object: 1 }, 1, 900_000_000)?
+    w.write(Call.Present { swapchain: 1, sync_interval: 1, flags: 0 }, 0, 1_000_000_000)?
+    w.write(Call.Present { swapchain: 1, sync_interval: 1, flags: 0 }, 0, 2_000_000_000)?
+    let out = w.into_bytes()
+    // Append an unknown op record and a torn trailing header.
+    port_bytes.append_u32_le(mut out, 0u32)
+    port_bytes.append_u16_le(mut out, 0x9999u16)
+    port_bytes.append_u16_le(mut out, 0u16)
+    port_bytes.append_u64_le(mut out, 2_500_000_000u64)
+    out.push_bytes([1u8, 2, 3, 4])
+
+    let s = stats(out.view_of(), .None)?
+    assert s.bytes == out.len()
+    assert s.records == 11
+    assert s.frames == 2
+    assert s.threads.len() == 3
+    assert s.duration_ns == 2_000_000_000
+    assert s.draws == 2
+    assert s.dispatches == 2
+    assert s.indirect == 1
+    assert s.created == 1
+    assert s.released == 1
+    assert s.upload_bytes == 5
+    assert s.per_op.get_cloned("Present") == .Some(2)
+    assert s.per_op.get_cloned("CreateDevice") == .Some(1)
+    assert s.decode_errors.len() == 1
+    assert s.decode_errors[0].index == 11
+    assert s.truncated
+
+    let report = std.text.show(s)
+    assert report.contains("11 records, 3 threads, 2.000 s (TRUNCATED: torn final record)")
+    assert report.contains("frames 2 (1.0 fps)")
+    assert report.contains("draws 2 (1.0/frame), dispatches 2 (1.0/frame), indirect 1")
+    assert report.contains("objects created 1, released 1; CPU upload writes 5 bytes")
+    assert report.contains("           2  Present\n")
+    assert report.contains("decode errors: 1")
+    assert report.contains("#11: unknown op 39321")
+
+    // Inclusive `until` cutoff stops after index 2.
+    let partial = stats(out.view_of(), .Some(2))?
+    assert partial.records == 3 && partial.upload_bytes == 5 && partial.draws == 0 && !partial.truncated
+}
+
+test "dump formats lines compacts blobs truncates utf8 and handles errors" {
+    let big = make_filled(32, 7u8)
+    let long_utf8: str = ""
+    for _ in 0u64..220u64 {
+        long_utf8.push("é")
+    }
+    let w = Writer.new()
+    w.write(Call.WriteResource { resource: 10, subresource: 1, offset: 64, data: big.view_of() }, 2, 1_500_000)?
+    w.write(Call.Marker { list: 99, kind: 0, text: long_utf8 }, 12, 2_250_000)?
+    let out = w.into_bytes()
+    port_bytes.append_u32_le(mut out, 0u32)
+    port_bytes.append_u16_le(mut out, 777u16)
+    port_bytes.append_u16_le(mut out, 0u16)
+    port_bytes.append_u64_le(mut out, 3_000_000u64)
+    out.push_bytes([0x01u8, 0x02])
+
+    let text = dump(out.view_of(), .None)?
+    assert text.contains("        0 t2          1.500ms WriteResource { resource: 10, subresource: 1, offset: 64, data: <32 items> }\n")
+    assert text.contains("        1 t12         2.250ms Marker { list: 99, kind: 0, text: \"")
+    assert text.contains(" ...\n")
+    assert text.contains("        2 DECODE ERROR: unknown op 777\n")
+    assert text.ends_with("(trace truncated: torn final record)\n")
+
+    let first_only = dump(out.view_of(), .Some(0))?
+    assert first_only.contains("WriteResource") && !first_only.contains("Marker") && !first_only.contains("truncated")
+}
+
+test "remaining public helpers and edge cases lower and pass" {
+    let e = Enc.with_capacity(64)
+    e.put_u16(0xBEEFu16)
+    e.put_i64(-0x0123_4567_89AB_CDEFi64)
+    e.put_f32(-3.5f32)
+    let raw = e.into_vec()
+    let d = Dec.new()
+    assert d.u16(raw.view_of())? == 0xBEEFu16
+    assert d.i64(raw.view_of())? == -0x0123_4567_89AB_CDEFi64
+    assert d.f32(raw.view_of())? == -3.5f32
+
+    // Non-zero bool and opt_blob tags match Rust `!= 0` / `_ => Some(...)`.
+    let d2 = Dec.new()
+    let flags_wire: [u8; 7] = [42, 7, 0, 1, 0, 0, 0]
+    assert d2.bool(flags_wire)?
+    assert_trace_err(try d2.opt_blob(flags_wire), .PayloadTooShort)
+    let opt_wire: [u8; 7] = [7, 0, 1, 0, 0, 0, 0xAB]
+    let d3 = Dec.new()
+    match d3.opt_blob(opt_wire)? {
+        .Some(v) => assert v.len() == 1 && v[0] == 0xAB
+        .None => assert false
+    }
+
+    // Truncated >= DEDUP_MIN inline blob does not pollute the dedup table.
+    let d4 = Dec.new()
+    let trunc_big: [u8; 9] = [0, 0x00, 0x01, 0x00, 0x00, 1, 2, 3, 4]
+    assert_trace_err(try d4.blob(trunc_big), .PayloadTooShort)
+    assert d4.blob_count() == 0
+
+    // U64s.to_vec and U64s/U32s inequality.
+    let u64_a = U64s.encode_slice([11u64, 22u64])
+    let u64_b = U64s.encode_slice([11u64, 33u64])
+    let va = U64s.from_bytes(u64_a.view_of())?
+    let vb = U64s.from_bytes(u64_b.view_of())?
+    assert va != vb
+    let vec64 = va.to_vec()
+    assert vec64.len() == 2 && vec64[0] == 11 && vec64[1] == 22
+
+    // Record / Call inequality and nested POD direct reads.
+    let r_a = Record { index: 0, thread: 1, t_ns: 2, call: Call.Close { list: 1 } }
+    let r_b = Record { index: 0, thread: 1, t_ns: 2, call: Call.Close { list: 2 } }
+    let r_c = Record { index: 0, thread: 1, t_ns: 2, call: Call.Release { object: 1 } }
+    assert r_a == r_a && r_a != r_b && r_a != r_c
+    let rt_zero: [u8; 40] = [0; 40]
+    let ds_zero: [u8; 16] = [0; 16]
+    let ds1_zero: [u8; 20] = [0; 20]
+    assert read_pod<RenderTargetBlendDesc>(rt_zero)? == RenderTargetBlendDesc.default()
+    assert read_pod<DepthStencilOpDesc>(ds_zero)? == DepthStencilOpDesc.default()
+    assert read_pod<DepthStencilOpDesc1>(ds1_zero)? == DepthStencilOpDesc1.default()
+    let two_blends: [u8; 656] = [0; 656]
+    let blends: Vec<BlendDesc> = read_pod_array(two_blends)?
+    assert blends.len() == 2 && blends[0] == BlendDesc.default() && blends[1] == BlendDesc.default()
+
+    // Dump all 26 sample calls (exercises GraphicsPipeline debug formatting + truncation).
+    let sample = write_sample_trace(b"", b"", va, U32s.empty(), U32s.empty())?
+    let dumped = dump(sample.view_of(), .None)?
+    assert dumped.contains("CreateGraphicsPipelineState { root_signature:") || dumped.contains("CreateGraphicsPipelineState { device: 4096")
+    assert dumped.contains("CreateMeshPipelineState")
+
+    // Empty trace stats formatting (0 frames, 0 duration).
+    let empty_s = stats(Writer.new().into_vec().view_of(), .None)?
+    let empty_fmt = empty_s.format()
+    assert empty_fmt.contains("0 records, 0 threads, 0.000 s\n")
+    assert empty_fmt.contains("  frames 0\n")
+    assert !empty_fmt.contains("fps") && !empty_fmt.contains("/frame")
+
+    // Remaining TraceError.message variants.
+    assert TraceError.UnsupportedVersion { found: 2, expected: 1 }.message() == "trace version 2, this build reads 1"
+    assert TraceError.PayloadTooShort.message() == "payload too short"
+    assert TraceError.UnknownOp { op: 9 }.message() == "unknown op 9"
+    assert TraceError.BadBlobTag { tag: 5 }.message() == "bad blob tag 5"
+    assert TraceError.InvalidUtf8.message() == "invalid utf-8 string"
+    assert TraceError.ArrayTooLong.message() == "array too long"
+    assert TraceError.UnalignedArray { len: 3, stride: 4 }.message() == "array length 3 is not a multiple of 4"
+    assert TraceError.TrailingBytes { record: 1, op_name: "Close", extra: 2 }.message() == "record 1 (Close) has 2 trailing bytes"
+    assert TraceError.LengthOverflow { len: 1 }.message().contains("u32 maximum")
+    assert TraceError.BlobTableFull.message().contains("u32 index range")
+}

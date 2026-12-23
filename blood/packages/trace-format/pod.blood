@@ -1,0 +1,684 @@
+namespace trace_format
+
+/// Error decoding a fixed-size Windows-layout POD struct from a byte slice.
+@derive(Eq, Show)
+pub enum PodError {
+    WrongSize { type_name: str, got: u64, expected: u64 }
+    TooShort { type_name: str, got: u64, min: u64 }
+    NotMultiple { type_name: str, got: u64, elem_size: u64 }
+}
+
+/// Format a `PodError` as a human-readable diagnostic string.
+pub fn PodError.message(err: PodError) -> str {
+    match err {
+        .WrongSize { type_name, got, expected } => "$type_name: $got bytes, expected $expected"
+        .TooShort { type_name, got, min } => "$type_name: $got bytes, expected at least $min"
+        .NotMultiple { type_name, got, elem_size } => "$type_name[]: $got bytes is not a multiple of $elem_size"
+    }
+}
+
+/// Unaligned-safe, little-endian Windows-layout plain-old-data descriptor decoded via `port_bytes`.
+pub trait Pod {
+    fn byte_size() -> u64
+    fn type_name() -> str
+    fn decode_le(data: [u8]) -> Self from {} fails { PodError }
+}
+
+/// Read a `T` from a slice of exactly `T.byte_size()` bytes (unaligned-safe).
+pub fn read_pod<T: Pod>(data: [u8]) -> T fails { PodError } {
+    let want = T.byte_size()
+    if data.len() != want {
+        fail .WrongSize { type_name: T.type_name(), got: data.len(), expected: want }
+    }
+    T.decode_le(data)?
+}
+
+/// Read a `T` from the prefix of a slice that is at least `T.byte_size()` bytes long
+/// (e.g. `D3D12_RESOURCE_DESC1`, which starts with `D3D12_RESOURCE_DESC`).
+pub fn read_pod_prefix<T: Pod>(data: [u8]) -> T fails { PodError } {
+    let want = T.byte_size()
+    if data.len() < want {
+        fail .TooShort { type_name: T.type_name(), got: data.len(), min: want }
+    }
+    T.decode_le(data[0..want])?
+}
+
+/// Read a contiguous array of `T` from a slice whose length is a multiple of `T.byte_size()`.
+pub fn read_pod_array<T: Pod>(data: [u8]) -> Vec<T> fails { PodError } {
+    let elem = T.byte_size()
+    if elem == 0 || data.len() % elem != 0 {
+        fail .NotMultiple { type_name: T.type_name(), got: data.len(), elem_size: elem }
+    }
+    let count = data.len() / elem
+    let out: Vec<T> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = i * elem
+        out.push(T.decode_le(data[off..off + elem])?)
+    }
+    out
+}
+
+priv fn port_bytes_to_pod<T: Copy>(move res: Result<T, port_bytes.BytesError>, name: str, got: u64, want: u64) -> T fails { PodError } {
+    match move res {
+        .Ok(v) => v
+        .Err(_) => fail .WrongSize { type_name: name.clone(), got, expected: want }
+    }
+}
+
+priv fn pod_u8(data: [u8], offset: u64, name: str, want: u64) -> u8 fails { PodError } {
+    port_bytes_to_pod(try port_bytes.read_u8(data, offset), name, data.len(), want)?
+}
+
+priv fn pod_u16(data: [u8], offset: u64, name: str, want: u64) -> u16 fails { PodError } {
+    port_bytes_to_pod(try port_bytes.read_u16_le(data, offset), name, data.len(), want)?
+}
+
+priv fn pod_u32(data: [u8], offset: u64, name: str, want: u64) -> u32 fails { PodError } {
+    port_bytes_to_pod(try port_bytes.read_u32_le(data, offset), name, data.len(), want)?
+}
+
+priv fn pod_i32(data: [u8], offset: u64, name: str, want: u64) -> i32 fails { PodError } {
+    port_bytes_to_pod(try port_bytes.read_i32_le(data, offset), name, data.len(), want)?
+}
+
+priv fn pod_u64(data: [u8], offset: u64, name: str, want: u64) -> u64 fails { PodError } {
+    port_bytes_to_pod(try port_bytes.read_u64_le(data, offset), name, data.len(), want)?
+}
+
+priv fn pod_f32(data: [u8], offset: u64, name: str, want: u64) -> f32 fails { PodError } {
+    port_bytes_to_pod(try port_bytes.read_f32_le(data, offset), name, data.len(), want)?
+}
+
+// ---- exact Windows-layout sizes (bytes) --------------------------------------------------------
+
+pub const RESOURCE_DESC_SIZE: u64 = 56
+pub const DESCRIPTOR_HEAP_DESC_SIZE: u64 = 16
+pub const VERTEX_BUFFER_VIEW_SIZE: u64 = 16
+pub const INDEX_BUFFER_VIEW_SIZE: u64 = 16
+pub const VIEWPORT_SIZE: u64 = 24
+pub const RECT_SIZE: u64 = 16
+pub const RENDER_TARGET_BLEND_DESC_SIZE: u64 = 40
+pub const BLEND_DESC_SIZE: u64 = 328
+pub const RASTERIZER_DESC_SIZE: u64 = 44
+pub const RASTERIZER_DESC1_SIZE: u64 = 44
+pub const RASTERIZER_DESC2_SIZE: u64 = 40
+pub const DEPTH_STENCIL_OP_DESC_SIZE: u64 = 16
+pub const DEPTH_STENCIL_OP_DESC1_SIZE: u64 = 20
+pub const DEPTH_STENCIL_DESC_SIZE: u64 = 52
+pub const DEPTH_STENCIL_DESC1_SIZE: u64 = 56
+pub const DEPTH_STENCIL_DESC2_SIZE: u64 = 60
+
+// ---- D3D12 resource, view, and viewport structs ------------------------------------------------
+
+/// `D3D12_RESOURCE_DESC` (56 bytes; 4-byte padding at offsets 4..8 and 52..56).
+@derive(Copy, Eq, Default, Show)
+pub struct ResourceDesc {
+    pub dimension: u32
+    pub alignment: u64
+    pub width: u64
+    pub height: u32
+    pub depth_or_array_size: u16
+    pub mip_levels: u16
+    pub format: u32
+    pub sample_count: u32
+    pub sample_quality: u32
+    pub layout: u32
+    pub flags: u32
+}
+
+pub fn ResourceDesc.dimension_name(d: ResourceDesc) -> str {
+    match d.dimension {
+        1u32 => "buffer"
+        2u32 => "tex1d"
+        3u32 => "tex2d"
+        4u32 => "tex3d"
+        _ => "unknown"
+    }
+}
+
+impl Pod for ResourceDesc {
+    fn byte_size() -> u64 { RESOURCE_DESC_SIZE }
+    fn type_name() -> str { "ResourceDesc" }
+    fn decode_le(data: [u8]) -> ResourceDesc fails { PodError } {
+        let n = "ResourceDesc"
+        let s = RESOURCE_DESC_SIZE
+        ResourceDesc {
+            dimension: pod_u32(data, 0, n, s)?
+            alignment: pod_u64(data, 8, n, s)?
+            width: pod_u64(data, 16, n, s)?
+            height: pod_u32(data, 24, n, s)?
+            depth_or_array_size: pod_u16(data, 28, n, s)?
+            mip_levels: pod_u16(data, 30, n, s)?
+            format: pod_u32(data, 32, n, s)?
+            sample_count: pod_u32(data, 36, n, s)?
+            sample_quality: pod_u32(data, 40, n, s)?
+            layout: pod_u32(data, 44, n, s)?
+            flags: pod_u32(data, 48, n, s)?
+        }
+    }
+}
+
+/// `D3D12_DESCRIPTOR_HEAP_DESC` (16 bytes).
+@derive(Copy, Eq, Default, Show)
+pub struct DescriptorHeapDesc {
+    pub heap_type: u32
+    pub num_descriptors: u32
+    pub flags: u32
+    pub node_mask: u32
+}
+
+impl Pod for DescriptorHeapDesc {
+    fn byte_size() -> u64 { DESCRIPTOR_HEAP_DESC_SIZE }
+    fn type_name() -> str { "DescriptorHeapDesc" }
+    fn decode_le(data: [u8]) -> DescriptorHeapDesc fails { PodError } {
+        let n = "DescriptorHeapDesc"
+        let s = DESCRIPTOR_HEAP_DESC_SIZE
+        DescriptorHeapDesc {
+            heap_type: pod_u32(data, 0, n, s)?
+            num_descriptors: pod_u32(data, 4, n, s)?
+            flags: pod_u32(data, 8, n, s)?
+            node_mask: pod_u32(data, 12, n, s)?
+        }
+    }
+}
+
+/// `D3D12_VERTEX_BUFFER_VIEW` (16 bytes).
+@derive(Copy, Eq, Default, Show)
+pub struct VertexBufferView {
+    pub buffer_location: u64
+    pub size_in_bytes: u32
+    pub stride_in_bytes: u32
+}
+
+impl Pod for VertexBufferView {
+    fn byte_size() -> u64 { VERTEX_BUFFER_VIEW_SIZE }
+    fn type_name() -> str { "VertexBufferView" }
+    fn decode_le(data: [u8]) -> VertexBufferView fails { PodError } {
+        let n = "VertexBufferView"
+        let s = VERTEX_BUFFER_VIEW_SIZE
+        VertexBufferView {
+            buffer_location: pod_u64(data, 0, n, s)?
+            size_in_bytes: pod_u32(data, 8, n, s)?
+            stride_in_bytes: pod_u32(data, 12, n, s)?
+        }
+    }
+}
+
+/// `D3D12_INDEX_BUFFER_VIEW` (16 bytes).
+@derive(Copy, Eq, Default, Show)
+pub struct IndexBufferView {
+    pub buffer_location: u64
+    pub size_in_bytes: u32
+    pub format: u32
+}
+
+impl Pod for IndexBufferView {
+    fn byte_size() -> u64 { INDEX_BUFFER_VIEW_SIZE }
+    fn type_name() -> str { "IndexBufferView" }
+    fn decode_le(data: [u8]) -> IndexBufferView fails { PodError } {
+        let n = "IndexBufferView"
+        let s = INDEX_BUFFER_VIEW_SIZE
+        IndexBufferView {
+            buffer_location: pod_u64(data, 0, n, s)?
+            size_in_bytes: pod_u32(data, 8, n, s)?
+            format: pod_u32(data, 12, n, s)?
+        }
+    }
+}
+
+/// `D3D12_VIEWPORT` (24 bytes).
+@derive(Copy, Default, Show)
+pub struct Viewport {
+    pub top_left_x: f32
+    pub top_left_y: f32
+    pub width: f32
+    pub height: f32
+    pub min_depth: f32
+    pub max_depth: f32
+}
+
+impl std.Eq for Viewport {
+    fn eq(a: Viewport, b: Viewport) -> bool {
+        a.top_left_x == b.top_left_x
+            && a.top_left_y == b.top_left_y
+            && a.width == b.width
+            && a.height == b.height
+            && a.min_depth == b.min_depth
+            && a.max_depth == b.max_depth
+    }
+}
+
+impl Pod for Viewport {
+    fn byte_size() -> u64 { VIEWPORT_SIZE }
+    fn type_name() -> str { "Viewport" }
+    fn decode_le(data: [u8]) -> Viewport fails { PodError } {
+        let n = "Viewport"
+        let s = VIEWPORT_SIZE
+        Viewport {
+            top_left_x: pod_f32(data, 0, n, s)?
+            top_left_y: pod_f32(data, 4, n, s)?
+            width: pod_f32(data, 8, n, s)?
+            height: pod_f32(data, 12, n, s)?
+            min_depth: pod_f32(data, 16, n, s)?
+            max_depth: pod_f32(data, 20, n, s)?
+        }
+    }
+}
+
+/// `D3D12_RECT` (16 bytes).
+@derive(Copy, Eq, Default, Show)
+pub struct Rect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+impl Pod for Rect {
+    fn byte_size() -> u64 { RECT_SIZE }
+    fn type_name() -> str { "Rect" }
+    fn decode_le(data: [u8]) -> Rect fails { PodError } {
+        let n = "Rect"
+        let s = RECT_SIZE
+        Rect {
+            left: pod_i32(data, 0, n, s)?
+            top: pod_i32(data, 4, n, s)?
+            right: pod_i32(data, 8, n, s)?
+            bottom: pod_i32(data, 12, n, s)?
+        }
+    }
+}
+
+// ---- D3D12 fixed-function pipeline state structs -----------------------------------------------
+
+/// `D3D12_RENDER_TARGET_BLEND_DESC` (40 bytes; 3-byte trailing padding at offsets 37..40).
+@derive(Copy, Eq, Hash, Default, Show)
+pub struct RenderTargetBlendDesc {
+    pub blend_enable: i32
+    pub logic_op_enable: i32
+    pub src_blend: u32
+    pub dest_blend: u32
+    pub blend_op: u32
+    pub src_blend_alpha: u32
+    pub dest_blend_alpha: u32
+    pub blend_op_alpha: u32
+    pub logic_op: u32
+    pub render_target_write_mask: u8
+}
+
+priv fn decode_rt_blend_at(data: [u8], base: u64, name: str, want: u64) -> RenderTargetBlendDesc fails { PodError } {
+    RenderTargetBlendDesc {
+        blend_enable: pod_i32(data, base, name, want)?
+        logic_op_enable: pod_i32(data, base + 4, name, want)?
+        src_blend: pod_u32(data, base + 8, name, want)?
+        dest_blend: pod_u32(data, base + 12, name, want)?
+        blend_op: pod_u32(data, base + 16, name, want)?
+        src_blend_alpha: pod_u32(data, base + 20, name, want)?
+        dest_blend_alpha: pod_u32(data, base + 24, name, want)?
+        blend_op_alpha: pod_u32(data, base + 28, name, want)?
+        logic_op: pod_u32(data, base + 32, name, want)?
+        render_target_write_mask: pod_u8(data, base + 36, name, want)?
+    }
+}
+
+impl Pod for RenderTargetBlendDesc {
+    fn byte_size() -> u64 { RENDER_TARGET_BLEND_DESC_SIZE }
+    fn type_name() -> str { "RenderTargetBlendDesc" }
+    fn decode_le(data: [u8]) -> RenderTargetBlendDesc fails { PodError } {
+        decode_rt_blend_at(data, 0, "RenderTargetBlendDesc", RENDER_TARGET_BLEND_DESC_SIZE)?
+    }
+}
+
+/// `D3D12_BLEND_DESC` (328 bytes).
+@derive(Eq, Hash, Show)
+pub struct BlendDesc {
+    pub alpha_to_coverage_enable: i32
+    pub independent_blend_enable: i32
+    pub render_target: [RenderTargetBlendDesc; 8]
+}
+
+impl std.Default for BlendDesc {
+    fn default() -> BlendDesc {
+        let rt = RenderTargetBlendDesc.default()
+        BlendDesc {
+            alpha_to_coverage_enable: 0
+            independent_blend_enable: 0
+            render_target: [rt; 8]
+        }
+    }
+}
+
+impl Pod for BlendDesc {
+    fn byte_size() -> u64 { BLEND_DESC_SIZE }
+    fn type_name() -> str { "BlendDesc" }
+    fn decode_le(data: [u8]) -> BlendDesc fails { PodError } {
+        let n = "BlendDesc"
+        let s = BLEND_DESC_SIZE
+        let alpha_to_coverage_enable = pod_i32(data, 0, n, s)?
+        let independent_blend_enable = pod_i32(data, 4, n, s)?
+        let r0 = decode_rt_blend_at(data, 8, n, s)?
+        let r1 = decode_rt_blend_at(data, 48, n, s)?
+        let r2 = decode_rt_blend_at(data, 88, n, s)?
+        let r3 = decode_rt_blend_at(data, 128, n, s)?
+        let r4 = decode_rt_blend_at(data, 168, n, s)?
+        let r5 = decode_rt_blend_at(data, 208, n, s)?
+        let r6 = decode_rt_blend_at(data, 248, n, s)?
+        let r7 = decode_rt_blend_at(data, 288, n, s)?
+        BlendDesc {
+            alpha_to_coverage_enable
+            independent_blend_enable
+            render_target: [r0, r1, r2, r3, r4, r5, r6, r7]
+        }
+    }
+}
+
+/// `D3D12_RASTERIZER_DESC` (44 bytes; integer `depth_bias`).
+@derive(Copy, Default, Show)
+pub struct RasterizerDesc {
+    pub fill_mode: u32
+    pub cull_mode: u32
+    pub front_counter_clockwise: i32
+    pub depth_bias: i32
+    pub depth_bias_clamp: f32
+    pub slope_scaled_depth_bias: f32
+    pub depth_clip_enable: i32
+    pub multisample_enable: i32
+    pub antialiased_line_enable: i32
+    pub forced_sample_count: u32
+    pub conservative_raster: u32
+}
+
+impl std.Eq for RasterizerDesc {
+    fn eq(a: RasterizerDesc, b: RasterizerDesc) -> bool {
+        a.fill_mode == b.fill_mode
+            && a.cull_mode == b.cull_mode
+            && a.front_counter_clockwise == b.front_counter_clockwise
+            && a.depth_bias == b.depth_bias
+            && a.depth_bias_clamp == b.depth_bias_clamp
+            && a.slope_scaled_depth_bias == b.slope_scaled_depth_bias
+            && a.depth_clip_enable == b.depth_clip_enable
+            && a.multisample_enable == b.multisample_enable
+            && a.antialiased_line_enable == b.antialiased_line_enable
+            && a.forced_sample_count == b.forced_sample_count
+            && a.conservative_raster == b.conservative_raster
+    }
+}
+
+impl Pod for RasterizerDesc {
+    fn byte_size() -> u64 { RASTERIZER_DESC_SIZE }
+    fn type_name() -> str { "RasterizerDesc" }
+    fn decode_le(data: [u8]) -> RasterizerDesc fails { PodError } {
+        let n = "RasterizerDesc"
+        let s = RASTERIZER_DESC_SIZE
+        RasterizerDesc {
+            fill_mode: pod_u32(data, 0, n, s)?
+            cull_mode: pod_u32(data, 4, n, s)?
+            front_counter_clockwise: pod_i32(data, 8, n, s)?
+            depth_bias: pod_i32(data, 12, n, s)?
+            depth_bias_clamp: pod_f32(data, 16, n, s)?
+            slope_scaled_depth_bias: pod_f32(data, 20, n, s)?
+            depth_clip_enable: pod_i32(data, 24, n, s)?
+            multisample_enable: pod_i32(data, 28, n, s)?
+            antialiased_line_enable: pod_i32(data, 32, n, s)?
+            forced_sample_count: pod_u32(data, 36, n, s)?
+            conservative_raster: pod_u32(data, 40, n, s)?
+        }
+    }
+}
+
+/// `D3D12_RASTERIZER_DESC1` (44 bytes; float `depth_bias`).
+@derive(Copy, Default, Show)
+pub struct RasterizerDesc1 {
+    pub fill_mode: u32
+    pub cull_mode: u32
+    pub front_counter_clockwise: i32
+    pub depth_bias: f32
+    pub depth_bias_clamp: f32
+    pub slope_scaled_depth_bias: f32
+    pub depth_clip_enable: i32
+    pub multisample_enable: i32
+    pub antialiased_line_enable: i32
+    pub forced_sample_count: u32
+    pub conservative_raster: u32
+}
+
+impl std.Eq for RasterizerDesc1 {
+    fn eq(a: RasterizerDesc1, b: RasterizerDesc1) -> bool {
+        a.fill_mode == b.fill_mode
+            && a.cull_mode == b.cull_mode
+            && a.front_counter_clockwise == b.front_counter_clockwise
+            && a.depth_bias == b.depth_bias
+            && a.depth_bias_clamp == b.depth_bias_clamp
+            && a.slope_scaled_depth_bias == b.slope_scaled_depth_bias
+            && a.depth_clip_enable == b.depth_clip_enable
+            && a.multisample_enable == b.multisample_enable
+            && a.antialiased_line_enable == b.antialiased_line_enable
+            && a.forced_sample_count == b.forced_sample_count
+            && a.conservative_raster == b.conservative_raster
+    }
+}
+
+impl Pod for RasterizerDesc1 {
+    fn byte_size() -> u64 { RASTERIZER_DESC1_SIZE }
+    fn type_name() -> str { "RasterizerDesc1" }
+    fn decode_le(data: [u8]) -> RasterizerDesc1 fails { PodError } {
+        let n = "RasterizerDesc1"
+        let s = RASTERIZER_DESC1_SIZE
+        RasterizerDesc1 {
+            fill_mode: pod_u32(data, 0, n, s)?
+            cull_mode: pod_u32(data, 4, n, s)?
+            front_counter_clockwise: pod_i32(data, 8, n, s)?
+            depth_bias: pod_f32(data, 12, n, s)?
+            depth_bias_clamp: pod_f32(data, 16, n, s)?
+            slope_scaled_depth_bias: pod_f32(data, 20, n, s)?
+            depth_clip_enable: pod_i32(data, 24, n, s)?
+            multisample_enable: pod_i32(data, 28, n, s)?
+            antialiased_line_enable: pod_i32(data, 32, n, s)?
+            forced_sample_count: pod_u32(data, 36, n, s)?
+            conservative_raster: pod_u32(data, 40, n, s)?
+        }
+    }
+}
+
+/// `D3D12_RASTERIZER_DESC2` (40 bytes; `line_rasterization_mode` replaces the two line booleans).
+@derive(Copy, Default, Show)
+pub struct RasterizerDesc2 {
+    pub fill_mode: u32
+    pub cull_mode: u32
+    pub front_counter_clockwise: i32
+    pub depth_bias: f32
+    pub depth_bias_clamp: f32
+    pub slope_scaled_depth_bias: f32
+    pub depth_clip_enable: i32
+    pub line_rasterization_mode: u32
+    pub forced_sample_count: u32
+    pub conservative_raster: u32
+}
+
+impl std.Eq for RasterizerDesc2 {
+    fn eq(a: RasterizerDesc2, b: RasterizerDesc2) -> bool {
+        a.fill_mode == b.fill_mode
+            && a.cull_mode == b.cull_mode
+            && a.front_counter_clockwise == b.front_counter_clockwise
+            && a.depth_bias == b.depth_bias
+            && a.depth_bias_clamp == b.depth_bias_clamp
+            && a.slope_scaled_depth_bias == b.slope_scaled_depth_bias
+            && a.depth_clip_enable == b.depth_clip_enable
+            && a.line_rasterization_mode == b.line_rasterization_mode
+            && a.forced_sample_count == b.forced_sample_count
+            && a.conservative_raster == b.conservative_raster
+    }
+}
+
+impl Pod for RasterizerDesc2 {
+    fn byte_size() -> u64 { RASTERIZER_DESC2_SIZE }
+    fn type_name() -> str { "RasterizerDesc2" }
+    fn decode_le(data: [u8]) -> RasterizerDesc2 fails { PodError } {
+        let n = "RasterizerDesc2"
+        let s = RASTERIZER_DESC2_SIZE
+        RasterizerDesc2 {
+            fill_mode: pod_u32(data, 0, n, s)?
+            cull_mode: pod_u32(data, 4, n, s)?
+            front_counter_clockwise: pod_i32(data, 8, n, s)?
+            depth_bias: pod_f32(data, 12, n, s)?
+            depth_bias_clamp: pod_f32(data, 16, n, s)?
+            slope_scaled_depth_bias: pod_f32(data, 20, n, s)?
+            depth_clip_enable: pod_i32(data, 24, n, s)?
+            line_rasterization_mode: pod_u32(data, 28, n, s)?
+            forced_sample_count: pod_u32(data, 32, n, s)?
+            conservative_raster: pod_u32(data, 36, n, s)?
+        }
+    }
+}
+
+/// `D3D12_DEPTH_STENCILOP_DESC` (16 bytes).
+@derive(Copy, Eq, Hash, Default, Show)
+pub struct DepthStencilOpDesc {
+    pub stencil_fail_op: u32
+    pub stencil_depth_fail_op: u32
+    pub stencil_pass_op: u32
+    pub stencil_func: u32
+}
+
+priv fn decode_ds_op_at(data: [u8], base: u64, name: str, want: u64) -> DepthStencilOpDesc fails { PodError } {
+    DepthStencilOpDesc {
+        stencil_fail_op: pod_u32(data, base, name, want)?
+        stencil_depth_fail_op: pod_u32(data, base + 4, name, want)?
+        stencil_pass_op: pod_u32(data, base + 8, name, want)?
+        stencil_func: pod_u32(data, base + 12, name, want)?
+    }
+}
+
+impl Pod for DepthStencilOpDesc {
+    fn byte_size() -> u64 { DEPTH_STENCIL_OP_DESC_SIZE }
+    fn type_name() -> str { "DepthStencilOpDesc" }
+    fn decode_le(data: [u8]) -> DepthStencilOpDesc fails { PodError } {
+        decode_ds_op_at(data, 0, "DepthStencilOpDesc", DEPTH_STENCIL_OP_DESC_SIZE)?
+    }
+}
+
+/// `D3D12_DEPTH_STENCILOP_DESC1` (20 bytes; 2-byte trailing padding at offsets 18..20).
+@derive(Copy, Eq, Hash, Default, Show)
+pub struct DepthStencilOpDesc1 {
+    pub stencil_fail_op: u32
+    pub stencil_depth_fail_op: u32
+    pub stencil_pass_op: u32
+    pub stencil_func: u32
+    pub stencil_read_mask: u8
+    pub stencil_write_mask: u8
+}
+
+priv fn decode_ds_op1_at(data: [u8], base: u64, name: str, want: u64) -> DepthStencilOpDesc1 fails { PodError } {
+    DepthStencilOpDesc1 {
+        stencil_fail_op: pod_u32(data, base, name, want)?
+        stencil_depth_fail_op: pod_u32(data, base + 4, name, want)?
+        stencil_pass_op: pod_u32(data, base + 8, name, want)?
+        stencil_func: pod_u32(data, base + 12, name, want)?
+        stencil_read_mask: pod_u8(data, base + 16, name, want)?
+        stencil_write_mask: pod_u8(data, base + 17, name, want)?
+    }
+}
+
+impl Pod for DepthStencilOpDesc1 {
+    fn byte_size() -> u64 { DEPTH_STENCIL_OP_DESC1_SIZE }
+    fn type_name() -> str { "DepthStencilOpDesc1" }
+    fn decode_le(data: [u8]) -> DepthStencilOpDesc1 fails { PodError } {
+        decode_ds_op1_at(data, 0, "DepthStencilOpDesc1", DEPTH_STENCIL_OP_DESC1_SIZE)?
+    }
+}
+
+/// `D3D12_DEPTH_STENCIL_DESC` (52 bytes; 2-byte padding at offsets 18..20).
+@derive(Copy, Eq, Hash, Default, Show)
+pub struct DepthStencilDesc {
+    pub depth_enable: i32
+    pub depth_write_mask: u32
+    pub depth_func: u32
+    pub stencil_enable: i32
+    pub stencil_read_mask: u8
+    pub stencil_write_mask: u8
+    pub front_face: DepthStencilOpDesc
+    pub back_face: DepthStencilOpDesc
+}
+
+impl Pod for DepthStencilDesc {
+    fn byte_size() -> u64 { DEPTH_STENCIL_DESC_SIZE }
+    fn type_name() -> str { "DepthStencilDesc" }
+    fn decode_le(data: [u8]) -> DepthStencilDesc fails { PodError } {
+        let n = "DepthStencilDesc"
+        let s = DEPTH_STENCIL_DESC_SIZE
+        DepthStencilDesc {
+            depth_enable: pod_i32(data, 0, n, s)?
+            depth_write_mask: pod_u32(data, 4, n, s)?
+            depth_func: pod_u32(data, 8, n, s)?
+            stencil_enable: pod_i32(data, 12, n, s)?
+            stencil_read_mask: pod_u8(data, 16, n, s)?
+            stencil_write_mask: pod_u8(data, 17, n, s)?
+            front_face: decode_ds_op_at(data, 20, n, s)?
+            back_face: decode_ds_op_at(data, 36, n, s)?
+        }
+    }
+}
+
+/// `D3D12_DEPTH_STENCIL_DESC1` (56 bytes; 2-byte padding at offsets 18..20).
+@derive(Copy, Eq, Hash, Default, Show)
+pub struct DepthStencilDesc1 {
+    pub depth_enable: i32
+    pub depth_write_mask: u32
+    pub depth_func: u32
+    pub stencil_enable: i32
+    pub stencil_read_mask: u8
+    pub stencil_write_mask: u8
+    pub front_face: DepthStencilOpDesc
+    pub back_face: DepthStencilOpDesc
+    pub depth_bounds_test_enable: i32
+}
+
+impl Pod for DepthStencilDesc1 {
+    fn byte_size() -> u64 { DEPTH_STENCIL_DESC1_SIZE }
+    fn type_name() -> str { "DepthStencilDesc1" }
+    fn decode_le(data: [u8]) -> DepthStencilDesc1 fails { PodError } {
+        let n = "DepthStencilDesc1"
+        let s = DEPTH_STENCIL_DESC1_SIZE
+        DepthStencilDesc1 {
+            depth_enable: pod_i32(data, 0, n, s)?
+            depth_write_mask: pod_u32(data, 4, n, s)?
+            depth_func: pod_u32(data, 8, n, s)?
+            stencil_enable: pod_i32(data, 12, n, s)?
+            stencil_read_mask: pod_u8(data, 16, n, s)?
+            stencil_write_mask: pod_u8(data, 17, n, s)?
+            front_face: decode_ds_op_at(data, 20, n, s)?
+            back_face: decode_ds_op_at(data, 36, n, s)?
+            depth_bounds_test_enable: pod_i32(data, 52, n, s)?
+        }
+    }
+}
+
+/// `D3D12_DEPTH_STENCIL_DESC2` (60 bytes).
+@derive(Copy, Eq, Hash, Default, Show)
+pub struct DepthStencilDesc2 {
+    pub depth_enable: i32
+    pub depth_write_mask: u32
+    pub depth_func: u32
+    pub stencil_enable: i32
+    pub front_face: DepthStencilOpDesc1
+    pub back_face: DepthStencilOpDesc1
+    pub depth_bounds_test_enable: i32
+}
+
+impl Pod for DepthStencilDesc2 {
+    fn byte_size() -> u64 { DEPTH_STENCIL_DESC2_SIZE }
+    fn type_name() -> str { "DepthStencilDesc2" }
+    fn decode_le(data: [u8]) -> DepthStencilDesc2 fails { PodError } {
+        let n = "DepthStencilDesc2"
+        let s = DEPTH_STENCIL_DESC2_SIZE
+        DepthStencilDesc2 {
+            depth_enable: pod_i32(data, 0, n, s)?
+            depth_write_mask: pod_u32(data, 4, n, s)?
+            depth_func: pod_u32(data, 8, n, s)?
+            stencil_enable: pod_i32(data, 12, n, s)?
+            front_face: decode_ds_op1_at(data, 16, n, s)?
+            back_face: decode_ds_op1_at(data, 36, n, s)?
+            depth_bounds_test_enable: pod_i32(data, 56, n, s)?
+        }
+    }
+}

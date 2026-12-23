@@ -1,0 +1,455 @@
+namespace trace_format
+
+/// A record-level decode failure recorded while scanning a trace.
+@derive(Eq, Show)
+pub struct DecodeError {
+    pub index: u64
+    pub message: str
+}
+
+/// Summary statistics collected across a D3D12 trace.
+pub struct Stats {
+    pub records: u64
+    pub per_op: std.BTreeMap<str, u64>
+    pub frames: u64
+    pub threads: std.BTreeSet<u16>
+    pub duration_ns: u64
+    pub draws: u64
+    pub dispatches: u64
+    pub indirect: u64
+    pub created: u64
+    pub released: u64
+    pub upload_bytes: u64
+    pub decode_errors: Vec<DecodeError>
+    pub truncated: bool
+    pub bytes: u64
+}
+
+pub fn Stats.new() -> Stats {
+    Stats {
+        records: 0
+        per_op: std.BTreeMap.new()
+        frames: 0
+        threads: std.BTreeSet.new()
+        duration_ns: 0
+        draws: 0
+        dispatches: 0
+        indirect: 0
+        created: 0
+        released: 0
+        upload_bytes: 0
+        decode_errors: []
+        truncated: false
+        bytes: 0
+    }
+}
+
+priv fn is_creation(call: Call) -> bool {
+    call is .CreateDevice { .. }
+        | .CreateCommandQueue { .. }
+        | .CreateCommandAllocator { .. }
+        | .CreateCommandList { .. }
+        | .CreateDescriptorHeap { .. }
+        | .CreateHeap { .. }
+        | .CreateCommittedResource { .. }
+        | .CreatePlacedResource { .. }
+        | .CreateReservedResource { .. }
+        | .CreateRootSignature { .. }
+        | .CreateGraphicsPipelineState { .. }
+        | .CreateComputePipelineState { .. }
+        | .CreateMeshPipelineState { .. }
+        | .CreateStateObject { .. }
+        | .AddToStateObject { .. }
+        | .CreateCommandSignature { .. }
+        | .CreateFence { .. }
+        | .CreateQueryHeap { .. }
+        | .CreateSwapChain { .. }
+}
+
+priv fn tally_call(call: Call, mut s: Stats) {
+    match call {
+        .Present { .. } => s.frames += 1
+        .DrawInstanced { .. } | .DrawIndexedInstanced { .. } | .DispatchMesh { .. } => s.draws += 1
+        .Dispatch { .. } | .DispatchRays { .. } => s.dispatches += 1
+        .ExecuteIndirect { .. } => s.indirect += 1
+        .Release { .. } => s.released += 1
+        .WriteResource { data: payload, .. } => s.upload_bytes += payload.len()
+        _ => if is_creation(call) { s.created += 1 }
+    }
+}
+
+/// Scan `data` and collect per-op counts, frame/draw/dispatch totals, object churn, and errors.
+/// If `until` is `.Some(u)`, stops once `rec.index > u`.
+pub fn stats(data: [u8], until: Option<u64>) -> Stats fails { TraceError } {
+    let reader = Reader.new(data)?
+    let s = Stats.new()
+    s.bytes = data.len()
+    let next: u64 = 0
+    loop {
+        let step = try reader.next()
+        match step {
+            .Ok(.None) => break
+            .Ok(.Some(rec)) => {
+                next = rec.index + 1
+                if until is .Some(u) && rec.index > u {
+                    break
+                }
+                s.records += 1
+                let _ = s.threads.insert(rec.thread)
+                if rec.t_ns > s.duration_ns {
+                    s.duration_ns = rec.t_ns
+                }
+                let op_name = rec.call.name()
+                let prev = s.per_op.get_cloned(op_name) ?? 0
+                s.per_op.insert(op_name, prev + 1)
+                tally_call(rec.call, mut s)
+            }
+            .Err(err) => {
+                s.decode_errors.push(DecodeError { index: next, message: err.message() })
+                next += 1
+            }
+        }
+    }
+    s.truncated = reader.truncated()
+    s
+}
+
+priv fn push_spaces(mut out: str, count: u64) {
+    for _ in 0..count {
+        out.push(" ")
+    }
+}
+
+priv fn push_right_aligned(mut out: str, text: str, width: u64) {
+    if text.len() < width {
+        push_spaces(mut out, width - text.len())
+    }
+    out.push(text)
+}
+
+priv fn push_left_aligned(mut out: str, text: str, width: u64) {
+    out.push(text)
+    if text.len() < width {
+        push_spaces(mut out, width - text.len())
+    }
+}
+
+priv fn push_per_frame(mut out: str, n: u64, frames: u64) {
+    if frames > 0 {
+        out.push(" (")
+        std.text.push_f64_ties_even(mut out, n.to_f64() / frames.to_f64(), 1)
+        out.push("/frame)")
+    }
+}
+
+priv fn cmp_u64_desc(a: u64, b: u64) -> Ordering {
+    if a > b {
+        .Less
+    } else if a < b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Format `Stats` into the multi-line summary report.
+pub fn Stats.format(s: Stats) -> str {
+    let out: str = ""
+    let secs = s.duration_ns.to_f64() / 1_000_000_000.0
+    out.push("trace: ${s.bytes} bytes, ${s.records} records, ${s.threads.len()} threads, ")
+    std.text.push_f64_ties_even(mut out, secs, 3)
+    out.push(" s")
+    if s.truncated {
+        out.push(" (TRUNCATED: torn final record)")
+    }
+    out.push("\n")
+
+    out.push("  frames ${s.frames}")
+    if secs > 0.0 && s.frames > 0 {
+        out.push(" (")
+        std.text.push_f64_ties_even(mut out, s.frames.to_f64() / secs, 1)
+        out.push(" fps)")
+    }
+    out.push("\n")
+
+    out.push("  draws ${s.draws}")
+    push_per_frame(mut out, s.draws, s.frames)
+    out.push(", dispatches ${s.dispatches}")
+    push_per_frame(mut out, s.dispatches, s.frames)
+    out.push(", indirect ${s.indirect}\n")
+
+    out.push("  objects created ${s.created}, released ${s.released}; CPU upload writes ${s.upload_bytes} bytes\n")
+
+    let ops = s.per_op.entries_cloned()
+    ops.sort_by { a, b => cmp_u64_desc(a.1, b.1).then(std.text.cmp(a.0, b.0)) }
+    for entry in ops {
+        out.push("  ")
+        let num_str: str = ""
+        std.text.push_u64(mut num_str, entry.1)
+        push_right_aligned(mut out, num_str, 10)
+        out.push("  ")
+        out.push(entry.0)
+        out.push("\n")
+    }
+
+    if !s.decode_errors.is_empty() {
+        out.push("  decode errors: ${s.decode_errors.len()}\n")
+        let limit = if s.decode_errors.len() > 20 { 20 } else { s.decode_errors.len() }
+        for i in 0..limit {
+            let e = s.decode_errors[i]
+            out.push("    #${e.index}: ${e.message}\n")
+        }
+    }
+    out
+}
+
+impl std.Show for Stats {
+    fn show(s: Stats, mut out: str) {
+        out.push(s.format())
+    }
+}
+
+priv fn is_array_num_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9')
+        || (c >= 'a' && c <= 'f')
+        || c == 'x'
+        || c == '-'
+        || c == '.'
+}
+
+priv fn is_array_body_byte(c: u8) -> bool {
+    is_array_num_byte(c) || c == ',' || c == ' '
+}
+
+/// Collapse long numeric arrays (more than 8 items) in debug text to `<N items>`.
+pub fn compact_debug(text: str) -> str {
+    let raw: [u8] = text
+    let n = raw.len()
+    let cap = if n < 512 { n } else { 512 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let i: u64 = 0
+    while i < n {
+        if raw[i] == '[' {
+            let j = i + 1
+            let items: u64 = 0
+            let in_num = false
+            while j < n && is_array_body_byte(raw[j]) {
+                let digit = is_array_num_byte(raw[j])
+                if digit && !in_num {
+                    items += 1
+                }
+                in_num = digit
+                j += 1
+            }
+            if j < n && raw[j] == ']' && items > 8 {
+                out.push_byte('<')
+                out.push_u64(items)
+                out.push_str(" items>")
+                i = j + 1
+                continue
+            }
+        }
+        // ASCII '[' cannot appear inside a multi-byte UTF-8 sequence, so copying raw bytes
+        // preserves UTF-8 boundaries verbatim.
+        out.push_byte(raw[i])
+        i += 1
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => text.clone()
+    }
+}
+
+priv fn push_blob_debug(mut out: str, data: [u8]) {
+    if data.len() > 8 {
+        out.push("<${data.len()} items>")
+        return
+    }
+    out.push("[")
+    for i in 0..data.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, data[i].to_u64())
+    }
+    out.push("]")
+}
+
+priv fn push_opt_blob_debug(mut out: str, data: Option<[u8]>) {
+    match data {
+        .None => out.push("None")
+        .Some(b) => {
+            out.push("Some(")
+            push_blob_debug(mut out, b)
+            out.push(")")
+        }
+    }
+}
+
+priv fn push_u64s_debug(mut out: str, values: U64s) {
+    if values.len() > 8 {
+        out.push("<${values.len()} items>")
+        return
+    }
+    out.push("[")
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, std.bytes.load_u64_le(values.bytes, i << 3))
+    }
+    out.push("]")
+}
+
+priv fn push_u32s_debug(mut out: str, values: U32s) {
+    if values.len() > 8 {
+        out.push("<${values.len()} items>")
+        return
+    }
+    out.push("[")
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, std.bytes.load_u32_le(values.bytes, i << 2).to_u64())
+    }
+    out.push("]")
+}
+
+priv fn push_f32_debug(mut out: str, v: f32) {
+    std.text.push_f32_shortest(mut out, v)
+}
+
+priv fn push_f32x4_debug(mut out: str, v: [f32; 4]) {
+    out.push("[")
+    push_f32_debug(mut out, v[0])
+    out.push(", ")
+    push_f32_debug(mut out, v[1])
+    out.push(", ")
+    push_f32_debug(mut out, v[2])
+    out.push(", ")
+    push_f32_debug(mut out, v[3])
+    out.push("]")
+}
+
+priv fn push_graphics_pipeline_debug(mut out: str, gp: GraphicsPipeline) {
+    out.push("GraphicsPipeline { root_signature: ")
+    std.text.push_u64(mut out, gp.root_signature)
+    out.push(", vs: ")
+    push_blob_debug(mut out, gp.vs)
+    out.push(", ps: ")
+    push_blob_debug(mut out, gp.ps)
+    out.push(", ds: ")
+    push_blob_debug(mut out, gp.ds)
+    out.push(", hs: ")
+    push_blob_debug(mut out, gp.hs)
+    out.push(", gs: ")
+    push_blob_debug(mut out, gp.gs)
+    out.push(", stream_output: ")
+    push_blob_debug(mut out, gp.stream_output)
+    out.push(", blend: ")
+    push_blob_debug(mut out, gp.blend)
+    out.push(", sample_mask: ")
+    std.text.push_u64(mut out, gp.sample_mask.to_u64())
+    out.push(", rasterizer: ")
+    push_blob_debug(mut out, gp.rasterizer)
+    out.push(", raster_version: ")
+    std.text.push_u64(mut out, gp.raster_version.to_u64())
+    out.push(", depth_stencil: ")
+    push_blob_debug(mut out, gp.depth_stencil)
+    out.push(", depth_stencil_version: ")
+    std.text.push_u64(mut out, gp.depth_stencil_version.to_u64())
+    out.push(", input_layout: ")
+    push_blob_debug(mut out, gp.input_layout)
+    out.push(", ib_strip_cut_value: ")
+    std.text.push_u64(mut out, gp.ib_strip_cut_value.to_u64())
+    out.push(", primitive_topology_type: ")
+    std.text.push_u64(mut out, gp.primitive_topology_type.to_u64())
+    out.push(", rtv_formats: ")
+    push_u32s_debug(mut out, gp.rtv_formats)
+    out.push(", dsv_format: ")
+    std.text.push_u64(mut out, gp.dsv_format.to_u64())
+    out.push(", sample_count: ")
+    std.text.push_u64(mut out, gp.sample_count.to_u64())
+    out.push(", sample_quality: ")
+    std.text.push_u64(mut out, gp.sample_quality.to_u64())
+    out.push(", node_mask: ")
+    std.text.push_u64(mut out, gp.node_mask.to_u64())
+    out.push(", flags: ")
+    std.text.push_u64(mut out, gp.flags.to_u64())
+    out.push(" }")
+}
+
+/// Format one trace record as a single compact dump line (body capped at 400 UTF-8 bytes).
+pub fn dump_line(rec: Record) -> str {
+    let raw_body: str = ""
+    push_call_fields(rec.call, mut raw_body)
+    let body = compact_debug(raw_body)
+    if body.len() > 400 {
+        let cut = body.floor_char_boundary(400)
+        let clipped: str = ""
+        let prefix: view str = body[0..cut]
+        clipped.push(prefix)
+        clipped.push(" ...")
+        body = clipped
+    }
+    let out: str = ""
+    let idx_str: str = ""
+    std.text.push_u64(mut idx_str, rec.index)
+    push_right_aligned(mut out, idx_str, 9)
+    out.push(" t")
+    let thr_str: str = ""
+    std.text.push_u64(mut thr_str, rec.thread.to_u64())
+    push_left_aligned(mut out, thr_str, 3)
+    out.push(" ")
+    let ms_str: str = ""
+    std.text.push_f64_ties_even(mut ms_str, rec.t_ns.to_f64() / 1_000_000.0, 3)
+    push_right_aligned(mut out, ms_str, 12)
+    out.push("ms ")
+    out.push(rec.call.name())
+    out.push(" ")
+    out.push(body)
+    out
+}
+
+/// Append a formatted line-per-record dump of `data` (stopping once `rec.index > until`) into `out`.
+pub fn dump_into(data: [u8], until: Option<u64>, mut out: std.bytes.Bytes) fails { TraceError } {
+    let reader = Reader.new(data)?
+    let next: u64 = 0
+    loop {
+        let step = try reader.next()
+        match step {
+            .Ok(.None) => break
+            .Ok(.Some(rec)) => {
+                next = rec.index + 1
+                if until is .Some(u) && rec.index > u {
+                    break
+                }
+                out.push_str(dump_line(rec))
+                out.push_byte('\n')
+            }
+            .Err(err) => {
+                let line: str = ""
+                let idx_str: str = ""
+                std.text.push_u64(mut idx_str, next)
+                push_right_aligned(mut line, idx_str, 9)
+                line.push(" DECODE ERROR: ")
+                line.push(err.message())
+                line.push("\n")
+                out.push_str(line)
+                next += 1
+            }
+        }
+    }
+    if reader.truncated() {
+        out.push_str("(trace truncated: torn final record)\n")
+    }
+}
+
+/// Format `data` as a line-per-record dump string (stopping once `rec.index > until`).
+pub fn dump(data: [u8], until: Option<u64>) -> str fails { TraceError } {
+    let out = std.bytes.Bytes.new()
+    dump_into(data, until, mut out)?
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+}

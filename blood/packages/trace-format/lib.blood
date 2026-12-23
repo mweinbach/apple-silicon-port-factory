@@ -1,0 +1,849 @@
+namespace trace_format
+
+/// 8-byte wire format magic header (`"AW2DTRC\0"`).
+pub const MAGIC: [u8; 8] = b"AW2DTRC\x00"
+
+/// Current trace wire format version.
+pub const VERSION: u32 = 1
+
+/// Inline blobs of at least this many bytes are deduplicated by `(xxh64(bytes, 0), len)`.
+pub const DEDUP_MIN: u64 = 256
+
+/// File header length in bytes: 8-byte magic + `u32` version + `u32` reserved.
+pub const HEADER_LEN: u64 = 16
+
+/// Record header length in bytes: `u32` payload_len + `u16` op + `u16` thread + `u64` t_ns.
+pub const RECORD_HEADER_LEN: u64 = 16
+
+priv const BLOB_TAG_INLINE: u8 = 0
+priv const BLOB_TAG_REF: u8 = 1
+
+/// Error returned while encoding or decoding a D3D12 binary trace.
+@derive(Eq, Show)
+pub enum TraceError {
+    InvalidMagic
+    UnsupportedVersion { found: u32, expected: u32 }
+    PayloadTooShort
+    UnknownOp { op: u16 }
+    BadBlobTag { tag: u8 }
+    BlobRefOutOfRange { index: u32, count: u64 }
+    InvalidUtf8
+    ArrayTooLong
+    UnalignedArray { len: u64, stride: u64 }
+    TrailingBytes { record: u64, op_name: str, extra: u64 }
+    LengthOverflow { len: u64 }
+    BlobTableFull
+}
+
+/// Format a `TraceError` as a human-readable diagnostic string.
+pub fn TraceError.message(err: TraceError) -> str {
+    match err {
+        .InvalidMagic => "not a valid d3d12 trace"
+        .UnsupportedVersion { found, expected } => "trace version $found, this build reads $expected"
+        .PayloadTooShort => "payload too short"
+        .UnknownOp { op } => "unknown op $op"
+        .BadBlobTag { tag } => "bad blob tag $tag"
+        .BlobRefOutOfRange { index, .. } => "blob back-reference $index out of range"
+        .InvalidUtf8 => "invalid utf-8 string"
+        .ArrayTooLong => "array too long"
+        .UnalignedArray { len, stride } => "array length $len is not a multiple of $stride"
+        .TrailingBytes { record, op_name, extra } => "record $record ($op_name) has $extra trailing bytes"
+        .LengthOverflow { len } => "length $len exceeds u32 maximum"
+        .BlobTableFull => "blob deduplication table exceeds u32 index range"
+    }
+}
+
+priv fn checked_u32_len(len: u64) -> u32 fails { TraceError } {
+    if len > std.u32.MAX.to_u64() {
+        fail .LengthOverflow { len }
+    }
+    len.to_u32()
+}
+
+// ---- unaligned little-endian integer array views -----------------------------------------------
+
+/// Unaligned-safe view over a little-endian `u64` array (`bytes.len()` is a multiple of 8).
+@derive(Copy)
+pub struct U64s {
+    priv bytes: [u8]
+}
+
+pub fn U64s.empty() -> U64s {
+    U64s { bytes: b"" }
+}
+
+/// Wrap raw little-endian bytes as a `U64s` view. Fails with `UnalignedArray` if not a multiple of 8.
+pub fn U64s.from_bytes(bytes: [u8]) -> U64s from { bytes } fails { TraceError } {
+    if (bytes.len() & 7) != 0 {
+        fail .UnalignedArray { len: bytes.len(), stride: 8 }
+    }
+    U64s { bytes }
+}
+
+/// Encode a slice of `u64` values into owned little-endian bytes suitable for `U64s.from_bytes`.
+pub fn U64s.encode_slice(values: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(values.len() * 8)
+    for v in values {
+        port_bytes.append_u64_le(mut out, v)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn U64s.as_bytes(u: U64s) -> [u8] from { u } {
+    u.bytes
+}
+
+pub fn U64s.len(u: U64s) -> u64 {
+    u.bytes.len() >> 3
+}
+
+pub fn U64s.is_empty(u: U64s) -> bool {
+    u.bytes.is_empty()
+}
+
+pub fn U64s.get(u: U64s, index: u64) -> Option<u64> {
+    if index >= u.len() {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(u.bytes, index << 3))
+}
+
+pub fn U64s.to_vec(u: U64s) -> Vec<u64> {
+    let count = u.len()
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(std.bytes.load_u64_le(u.bytes, i << 3))
+    }
+    out
+}
+
+impl std.Eq for U64s {
+    fn eq(a: U64s, b: U64s) -> bool {
+        std.bytes.eq(a.bytes, b.bytes)
+    }
+}
+
+/// Unaligned-safe view over a little-endian `u32` array (`bytes.len()` is a multiple of 4).
+@derive(Copy)
+pub struct U32s {
+    priv bytes: [u8]
+}
+
+pub fn U32s.empty() -> U32s {
+    U32s { bytes: b"" }
+}
+
+/// Wrap raw little-endian bytes as a `U32s` view. Fails with `UnalignedArray` if not a multiple of 4.
+pub fn U32s.from_bytes(bytes: [u8]) -> U32s from { bytes } fails { TraceError } {
+    if (bytes.len() & 3) != 0 {
+        fail .UnalignedArray { len: bytes.len(), stride: 4 }
+    }
+    U32s { bytes }
+}
+
+/// Encode a slice of `u32` values into owned little-endian bytes suitable for `U32s.from_bytes`.
+pub fn U32s.encode_slice(values: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for v in values {
+        port_bytes.append_u32_le(mut out, v)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn U32s.as_bytes(u: U32s) -> [u8] from { u } {
+    u.bytes
+}
+
+pub fn U32s.len(u: U32s) -> u64 {
+    u.bytes.len() >> 2
+}
+
+pub fn U32s.is_empty(u: U32s) -> bool {
+    u.bytes.is_empty()
+}
+
+pub fn U32s.get(u: U32s, index: u64) -> Option<u32> {
+    if index >= u.len() {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(u.bytes, index << 2))
+}
+
+pub fn U32s.to_vec(u: U32s) -> Vec<u32> {
+    let count = u.len()
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(std.bytes.load_u32_le(u.bytes, i << 2))
+    }
+    out
+}
+
+impl std.Eq for U32s {
+    fn eq(a: U32s, b: U32s) -> bool {
+        std.bytes.eq(a.bytes, b.bytes)
+    }
+}
+
+// ---- encoder / decoder state -------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct BlobKey {
+    hash: u64
+    len: u64
+}
+
+@derive(Copy, Eq)
+priv struct BlobSpan {
+    start: u64
+    len: u64
+}
+
+/// Payload encoder state with an encounter-order blob deduplication table.
+pub struct Enc {
+    pub buf: std.bytes.Bytes
+    priv blobs: Map<BlobKey, u32>
+    priv next_blob: u64
+}
+
+pub fn Enc.new() -> Enc {
+    Enc { buf: std.bytes.Bytes.new(), blobs: Map.new(), next_blob: 0 }
+}
+
+pub fn Enc.with_capacity(cap: u64) -> Enc {
+    Enc { buf: std.bytes.Bytes.with_capacity(cap), blobs: Map.new(), next_blob: 0 }
+}
+
+/// Clear the encoded payload buffer while retaining the blob deduplication table.
+pub fn Enc.clear(mut e: Enc) {
+    e.buf.clear()
+}
+
+pub fn Enc.as_bytes(e: Enc) -> [u8] from { e } {
+    e.buf.view_of()
+}
+
+pub fn Enc.into_vec(move e: Enc) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move e.buf)
+}
+
+pub fn Enc.blob_count(e: Enc) -> u64 {
+    e.next_blob
+}
+
+pub fn Enc.put_u8(mut e: Enc, v: u8) {
+    port_bytes.append_u8(mut e.buf, v)
+}
+
+pub fn Enc.put_bool(mut e: Enc, v: bool) {
+    port_bytes.append_u8(mut e.buf, if v { 1u8 } else { 0u8 })
+}
+
+pub fn Enc.put_u16(mut e: Enc, v: u16) {
+    port_bytes.append_u16_le(mut e.buf, v)
+}
+
+pub fn Enc.put_u32(mut e: Enc, v: u32) {
+    port_bytes.append_u32_le(mut e.buf, v)
+}
+
+pub fn Enc.put_i32(mut e: Enc, v: i32) {
+    port_bytes.append_u32_le(mut e.buf, v.to_u32())
+}
+
+pub fn Enc.put_u64(mut e: Enc, v: u64) {
+    port_bytes.append_u64_le(mut e.buf, v)
+}
+
+pub fn Enc.put_i64(mut e: Enc, v: i64) {
+    port_bytes.append_u64_le(mut e.buf, v.to_u64())
+}
+
+pub fn Enc.put_f32(mut e: Enc, v: f32) {
+    port_bytes.append_f32_le(mut e.buf, v)
+}
+
+pub fn Enc.put_f32x4(mut e: Enc, v: [f32; 4]) {
+    port_bytes.append_f32_le(mut e.buf, v[0])
+    port_bytes.append_f32_le(mut e.buf, v[1])
+    port_bytes.append_f32_le(mut e.buf, v[2])
+    port_bytes.append_f32_le(mut e.buf, v[3])
+}
+
+/// Encode a byte blob, emitting a 5-byte back-reference for repeated blobs `>= DEDUP_MIN`.
+pub fn Enc.put_blob(mut e: Enc, data: [u8]) fails { TraceError } {
+    let n = data.len()
+    if n >= DEDUP_MIN {
+        let key = BlobKey { hash: std.hash.xxh64(data, 0), len: n }
+        if e.blobs.lookup(key) is .Some(idx) {
+            port_bytes.append_u8(mut e.buf, BLOB_TAG_REF)
+            port_bytes.append_u32_le(mut e.buf, idx)
+            return
+        }
+        let n32 = checked_u32_len(n)?
+        if e.next_blob > std.u32.MAX.to_u64() {
+            fail .BlobTableFull
+        }
+        e.blobs.insert(key, e.next_blob.to_u32())
+        e.next_blob += 1
+        port_bytes.append_u8(mut e.buf, BLOB_TAG_INLINE)
+        port_bytes.append_u32_le(mut e.buf, n32)
+        e.buf.push_bytes(data)
+        return
+    }
+    let n32 = checked_u32_len(n)?
+    port_bytes.append_u8(mut e.buf, BLOB_TAG_INLINE)
+    port_bytes.append_u32_le(mut e.buf, n32)
+    e.buf.push_bytes(data)
+}
+
+pub fn Enc.put_opt_blob(mut e: Enc, data: Option<[u8]>) fails { TraceError } {
+    match data {
+        .None => port_bytes.append_u8(mut e.buf, 0u8)
+        .Some(b) => {
+            port_bytes.append_u8(mut e.buf, 1u8)
+            e.put_blob(b)?
+        }
+    }
+}
+
+pub fn Enc.put_str(mut e: Enc, text: str) fails { TraceError } {
+    e.put_blob(text)?
+}
+
+pub fn Enc.put_u64s(mut e: Enc, values: U64s) fails { TraceError } {
+    let count = checked_u32_len(values.len())?
+    port_bytes.append_u32_le(mut e.buf, count)
+    e.buf.push_bytes(values.bytes)
+}
+
+pub fn Enc.put_u32s(mut e: Enc, values: U32s) fails { TraceError } {
+    let count = checked_u32_len(values.len())?
+    port_bytes.append_u32_le(mut e.buf, count)
+    e.buf.push_bytes(values.bytes)
+}
+
+/// Decoder cursor and blob deduplication table (stored as `(start, len)` offsets so decoded
+/// slices borrow directly from the caller's trace buffer).
+pub struct Dec {
+    priv pos: u64
+    priv blobs: Vec<BlobSpan>
+}
+
+pub fn Dec.new() -> Dec {
+    Dec { pos: 0, blobs: [] }
+}
+
+pub fn Dec.new_at(pos: u64) -> Dec {
+    Dec { pos, blobs: [] }
+}
+
+pub fn Dec.pos(d: Dec) -> u64 {
+    d.pos
+}
+
+pub fn Dec.blob_count(d: Dec) -> u64 {
+    d.blobs.len()
+}
+
+pub fn Dec.take(mut d: Dec, data: [u8], n: u64) -> [u8] from { data } fails { TraceError } {
+    if d.pos > data.len() || n > data.len() - d.pos {
+        fail .PayloadTooShort
+    }
+    let start = d.pos
+    let end = start + n
+    d.pos = end
+    data[start..end]
+}
+
+priv fn port_bytes_to_trace<T: Copy>(move res: Result<T, port_bytes.BytesError>) -> T fails { TraceError } {
+    match move res {
+        .Ok(v) => v
+        .Err(_) => fail .PayloadTooShort
+    }
+}
+
+pub fn Dec.u8(mut d: Dec, data: [u8]) -> u8 fails { TraceError } {
+    let v = port_bytes_to_trace(try port_bytes.read_u8(data, d.pos))?
+    d.pos += 1
+    v
+}
+
+pub fn Dec.bool(mut d: Dec, data: [u8]) -> bool fails { TraceError } {
+    d.u8(data)? != 0u8
+}
+
+pub fn Dec.u16(mut d: Dec, data: [u8]) -> u16 fails { TraceError } {
+    let v = port_bytes_to_trace(try port_bytes.read_u16_le(data, d.pos))?
+    d.pos += 2
+    v
+}
+
+pub fn Dec.u32(mut d: Dec, data: [u8]) -> u32 fails { TraceError } {
+    let v = port_bytes_to_trace(try port_bytes.read_u32_le(data, d.pos))?
+    d.pos += 4
+    v
+}
+
+pub fn Dec.i32(mut d: Dec, data: [u8]) -> i32 fails { TraceError } {
+    let v = port_bytes_to_trace(try port_bytes.read_i32_le(data, d.pos))?
+    d.pos += 4
+    v
+}
+
+pub fn Dec.u64(mut d: Dec, data: [u8]) -> u64 fails { TraceError } {
+    let v = port_bytes_to_trace(try port_bytes.read_u64_le(data, d.pos))?
+    d.pos += 8
+    v
+}
+
+pub fn Dec.i64(mut d: Dec, data: [u8]) -> i64 fails { TraceError } {
+    let v = port_bytes_to_trace(try port_bytes.read_i64_le(data, d.pos))?
+    d.pos += 8
+    v
+}
+
+pub fn Dec.f32(mut d: Dec, data: [u8]) -> f32 fails { TraceError } {
+    let v = port_bytes_to_trace(try port_bytes.read_f32_le(data, d.pos))?
+    d.pos += 4
+    v
+}
+
+pub fn Dec.f32x4(mut d: Dec, data: [u8]) -> [f32; 4] fails { TraceError } {
+    let a = d.f32(data)?
+    let b = d.f32(data)?
+    let c = d.f32(data)?
+    let e = d.f32(data)?
+    [a, b, c, e]
+}
+
+pub fn Dec.blob(mut d: Dec, data: [u8]) -> [u8] from { data } fails { TraceError } {
+    let tag = d.u8(data)?
+    if tag == BLOB_TAG_INLINE {
+        let n = d.u32(data)?.to_u64()
+        let start = d.pos
+        let bytes = d.take(data, n)?
+        if n >= DEDUP_MIN {
+            d.blobs.push(BlobSpan { start, len: n })
+        }
+        bytes
+    } else if tag == BLOB_TAG_REF {
+        let idx = d.u32(data)?
+        let i = idx.to_u64()
+        if i >= d.blobs.len() {
+            fail .BlobRefOutOfRange { index: idx, count: d.blobs.len() }
+        }
+        let span = d.blobs[i]
+        let slice_res = try port_bytes.read_slice(data, span.start, span.len)
+        match slice_res {
+            .Ok(s) => s
+            .Err(_) => fail .PayloadTooShort
+        }
+    } else {
+        fail .BadBlobTag { tag }
+    }
+}
+
+pub fn Dec.opt_blob(mut d: Dec, data: [u8]) -> Option<[u8]> from { data } fails { TraceError } {
+    if d.u8(data)? == 0u8 {
+        .None
+    } else {
+        .Some(d.blob(data)?)
+    }
+}
+
+pub fn Dec.str(mut d: Dec, data: [u8]) -> str fails { TraceError } {
+    let raw = d.blob(data)?
+    try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+}
+
+pub fn Dec.u64s(mut d: Dec, data: [u8]) -> U64s from { data } fails { TraceError } {
+    let n = d.u32(data)?.to_u64()
+    let mul_res = try port_bytes.checked_mul_u64(n, 8)
+    let byte_len = match mul_res {
+        .Ok(v) => v
+        .Err(_) => fail .ArrayTooLong
+    }
+    let raw = d.take(data, byte_len)?
+    U64s { bytes: raw }
+}
+
+pub fn Dec.u32s(mut d: Dec, data: [u8]) -> U32s from { data } fails { TraceError } {
+    let n = d.u32(data)?.to_u64()
+    let mul_res = try port_bytes.checked_mul_u64(n, 4)
+    let byte_len = match mul_res {
+        .Ok(v) => v
+        .Err(_) => fail .ArrayTooLong
+    }
+    let raw = d.take(data, byte_len)?
+    U32s { bytes: raw }
+}
+
+// ---- flattened structs -------------------------------------------------------------------------
+
+/// `D3D12_INPUT_ELEMENT_DESC` with the semantic name inlined.
+@derive(Eq, Show)
+pub struct InputElement {
+    pub semantic_name: str
+    pub semantic_index: u32
+    pub format: u32
+    pub input_slot: u32
+    pub aligned_byte_offset: u32
+    pub input_slot_class: u32
+    pub instance_data_step_rate: u32
+}
+
+/// Encode an input layout for `GraphicsPipeline.input_layout`.
+pub fn encode_input_layout(elements: [InputElement]) -> Vec<u8> fails { TraceError } {
+    let e = Enc.new()
+    e.put_u32(checked_u32_len(elements.len())?)
+    for el in elements {
+        e.put_str(el.semantic_name)?
+        e.put_u32(el.semantic_index)
+        e.put_u32(el.format)
+        e.put_u32(el.input_slot)
+        e.put_u32(el.aligned_byte_offset)
+        e.put_u32(el.input_slot_class)
+        e.put_u32(el.instance_data_step_rate)
+    }
+    e.into_vec()
+}
+
+/// Decode an input layout encoded by `encode_input_layout`.
+pub fn decode_input_layout(data: [u8]) -> Vec<InputElement> fails { TraceError } {
+    let d = Dec.new()
+    let n = d.u32(data)?.to_u64()
+    let out: Vec<InputElement> = Vec.new()
+    for _ in 0..n {
+        let semantic_name = d.str(data)?
+        let semantic_index = d.u32(data)?
+        let format = d.u32(data)?
+        let input_slot = d.u32(data)?
+        let aligned_byte_offset = d.u32(data)?
+        let input_slot_class = d.u32(data)?
+        let instance_data_step_rate = d.u32(data)?
+        out.push(InputElement {
+            semantic_name
+            semantic_index
+            format
+            input_slot
+            aligned_byte_offset
+            input_slot_class
+            instance_data_step_rate
+        })
+    }
+    out
+}
+
+/// Flattened `D3D12_GRAPHICS_PIPELINE_STATE_DESC` (or equivalent pipeline state stream).
+/// Unused shader stages are empty blobs.
+pub struct GraphicsPipeline {
+    pub root_signature: u64
+    pub vs: [u8]
+    pub ps: [u8]
+    pub ds: [u8]
+    pub hs: [u8]
+    pub gs: [u8]
+    /// Stream output is recorded only to detect it (raw `D3D12_STREAM_OUTPUT_DESC` or empty).
+    pub stream_output: [u8]
+    /// Raw `D3D12_BLEND_DESC` (328 bytes).
+    pub blend: [u8]
+    pub sample_mask: u32
+    /// Raw `D3D12_RASTERIZER_DESC` / `DESC1` / `DESC2` bytes (`raster_version` = 0/1/2).
+    pub rasterizer: [u8]
+    pub raster_version: u8
+    /// Raw `D3D12_DEPTH_STENCIL_DESC` / `1` / `2` bytes (`depth_stencil_version` = 0/1/2).
+    pub depth_stencil: [u8]
+    pub depth_stencil_version: u8
+    /// Bytes produced by `encode_input_layout`.
+    pub input_layout: [u8]
+    pub ib_strip_cut_value: u32
+    pub primitive_topology_type: u32
+    pub rtv_formats: U32s
+    pub dsv_format: u32
+    pub sample_count: u32
+    pub sample_quality: u32
+    pub node_mask: u32
+    pub flags: u32
+}
+
+pub fn GraphicsPipeline.encode(gp: GraphicsPipeline, mut e: Enc) fails { TraceError } {
+    e.put_u64(gp.root_signature)
+    e.put_blob(gp.vs)?
+    e.put_blob(gp.ps)?
+    e.put_blob(gp.ds)?
+    e.put_blob(gp.hs)?
+    e.put_blob(gp.gs)?
+    e.put_blob(gp.stream_output)?
+    e.put_blob(gp.blend)?
+    e.put_u32(gp.sample_mask)
+    e.put_blob(gp.rasterizer)?
+    e.put_u8(gp.raster_version)
+    e.put_blob(gp.depth_stencil)?
+    e.put_u8(gp.depth_stencil_version)
+    e.put_blob(gp.input_layout)?
+    e.put_u32(gp.ib_strip_cut_value)
+    e.put_u32(gp.primitive_topology_type)
+    e.put_u32s(gp.rtv_formats)?
+    e.put_u32(gp.dsv_format)
+    e.put_u32(gp.sample_count)
+    e.put_u32(gp.sample_quality)
+    e.put_u32(gp.node_mask)
+    e.put_u32(gp.flags)
+}
+
+pub fn GraphicsPipeline.decode(mut d: Dec, data: [u8]) -> GraphicsPipeline from { data } fails { TraceError } {
+    let root_signature = d.u64(data)?
+    let vs = d.blob(data)?
+    let ps = d.blob(data)?
+    let ds = d.blob(data)?
+    let hs = d.blob(data)?
+    let gs = d.blob(data)?
+    let stream_output = d.blob(data)?
+    let blend = d.blob(data)?
+    let sample_mask = d.u32(data)?
+    let rasterizer = d.blob(data)?
+    let raster_version = d.u8(data)?
+    let depth_stencil = d.blob(data)?
+    let depth_stencil_version = d.u8(data)?
+    let input_layout = d.blob(data)?
+    let ib_strip_cut_value = d.u32(data)?
+    let primitive_topology_type = d.u32(data)?
+    let rtv_formats = d.u32s(data)?
+    let dsv_format = d.u32(data)?
+    let sample_count = d.u32(data)?
+    let sample_quality = d.u32(data)?
+    let node_mask = d.u32(data)?
+    let flags = d.u32(data)?
+    GraphicsPipeline {
+        root_signature
+        vs
+        ps
+        ds
+        hs
+        gs
+        stream_output
+        blend
+        sample_mask
+        rasterizer
+        raster_version
+        depth_stencil
+        depth_stencil_version
+        input_layout
+        ib_strip_cut_value
+        primitive_topology_type
+        rtv_formats
+        dsv_format
+        sample_count
+        sample_quality
+        node_mask
+        flags
+    }
+}
+
+impl std.Eq for GraphicsPipeline {
+    fn eq(a: GraphicsPipeline, b: GraphicsPipeline) -> bool {
+        a.root_signature == b.root_signature
+            && std.bytes.eq(a.vs, b.vs)
+            && std.bytes.eq(a.ps, b.ps)
+            && std.bytes.eq(a.ds, b.ds)
+            && std.bytes.eq(a.hs, b.hs)
+            && std.bytes.eq(a.gs, b.gs)
+            && std.bytes.eq(a.stream_output, b.stream_output)
+            && std.bytes.eq(a.blend, b.blend)
+            && a.sample_mask == b.sample_mask
+            && std.bytes.eq(a.rasterizer, b.rasterizer)
+            && a.raster_version == b.raster_version
+            && std.bytes.eq(a.depth_stencil, b.depth_stencil)
+            && a.depth_stencil_version == b.depth_stencil_version
+            && std.bytes.eq(a.input_layout, b.input_layout)
+            && a.ib_strip_cut_value == b.ib_strip_cut_value
+            && a.primitive_topology_type == b.primitive_topology_type
+            && a.rtv_formats == b.rtv_formats
+            && a.dsv_format == b.dsv_format
+            && a.sample_count == b.sample_count
+            && a.sample_quality == b.sample_quality
+            && a.node_mask == b.node_mask
+            && a.flags == b.flags
+    }
+}
+
+priv fn opt_blob_eq(a: Option<[u8]>, b: Option<[u8]>) -> bool {
+    match a {
+        .None => b is .None
+        .Some(x) => match b {
+            .None => false
+            .Some(y) => std.bytes.eq(x, y)
+        }
+    }
+}
+
+priv fn f32x4_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+// ---- writer ------------------------------------------------------------------------------------
+
+/// In-memory trace writer backed by `std.bytes.Bytes` (pure, deterministic, zero FFI).
+pub struct Writer {
+    priv out: std.bytes.Bytes
+    priv enc: Enc
+    priv record_count: u64
+}
+
+pub fn Writer.new() -> Writer {
+    Writer.with_capacity(HEADER_LEN)
+}
+
+pub fn Writer.with_capacity(cap: u64) -> Writer {
+    let initial = if cap < HEADER_LEN { HEADER_LEN } else { cap }
+    let out = std.bytes.Bytes.with_capacity(initial)
+    out.push_bytes(MAGIC)
+    port_bytes.append_u32_le(mut out, VERSION)
+    port_bytes.append_u32_le(mut out, 0u32)
+    Writer { out, enc: Enc.new(), record_count: 0 }
+}
+
+/// Encode and append `call` with `thread` index and timestamp `t_ns` (nanoseconds from trace start).
+pub fn Writer.write(mut w: Writer, call: Call, thread: u16, t_ns: u64) fails { TraceError } {
+    w.enc.clear()
+    call.encode(mut w.enc)?
+    let payload = w.enc.buf.view_of()
+    let payload_len = checked_u32_len(payload.len())?
+    port_bytes.append_u32_le(mut w.out, payload_len)
+    port_bytes.append_u16_le(mut w.out, call.op())
+    port_bytes.append_u16_le(mut w.out, thread)
+    port_bytes.append_u64_le(mut w.out, t_ns)
+    w.out.push_bytes(payload)
+    w.record_count += 1
+}
+
+pub fn Writer.records(w: Writer) -> u64 {
+    w.record_count
+}
+
+pub fn Writer.len(w: Writer) -> u64 {
+    w.out.len()
+}
+
+pub fn Writer.as_bytes(w: Writer) -> [u8] from { w } {
+    w.out.view_of()
+}
+
+pub fn Writer.into_bytes(move w: Writer) -> std.bytes.Bytes {
+    w.out
+}
+
+pub fn Writer.into_vec(move w: Writer) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+// ---- reader ------------------------------------------------------------------------------------
+
+/// One decoded trace record.
+pub struct Record {
+    /// 0-based index in the trace.
+    pub index: u64
+    pub thread: u16
+    pub t_ns: u64
+    pub call: Call
+}
+
+impl std.Eq for Record {
+    fn eq(a: Record, b: Record) -> bool {
+        a.index == b.index && a.thread == b.thread && a.t_ns == b.t_ns && a.call == b.call
+    }
+}
+
+priv fn validate_header(data: [u8]) fails { TraceError } {
+    if data.len() < HEADER_LEN || !std.bytes.eq(data[0..8], MAGIC) {
+        fail .InvalidMagic
+    }
+    let version = std.bytes.load_u32_le(data, 8)
+    if version != VERSION {
+        fail .UnsupportedVersion { found: version, expected: VERSION }
+    }
+}
+
+/// Streaming reader over a trace slice in memory. A torn final record ends iteration cleanly;
+/// `truncated()` reports whether one was encountered.
+pub struct Reader {
+    priv data: [u8]
+    priv dec: Dec
+    priv next_index: u64
+    priv is_truncated: bool
+}
+
+pub fn Reader.new(data: [u8]) -> Reader from { data } fails { TraceError } {
+    validate_header(data)?
+    Reader { data, dec: Dec.new_at(HEADER_LEN), next_index: 0, is_truncated: false }
+}
+
+pub fn Reader.truncated(r: Reader) -> bool {
+    r.is_truncated
+}
+
+pub fn Reader.index(r: Reader) -> u64 {
+    r.next_index
+}
+
+pub fn Reader.pos(r: Reader) -> u64 {
+    r.dec.pos
+}
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.data.len() - r.dec.pos
+}
+
+priv fn decode_next(
+    mut dec: Dec,
+    mut next_index: u64,
+    mut is_truncated: bool,
+    data: [u8],
+) -> Option<Record> from { data } fails { TraceError } {
+    let rest = data.len() - dec.pos
+    if rest == 0 {
+        return .None
+    }
+    if rest < RECORD_HEADER_LEN {
+        is_truncated = true
+        return .None
+    }
+    let h = data[dec.pos..dec.pos + RECORD_HEADER_LEN]
+    let len = std.bytes.load_u32_le(h, 0).to_u64()
+    let op = std.bytes.load_u16_le(h, 4)
+    let thread = std.bytes.load_u16_le(h, 6)
+    let t_ns = std.bytes.load_u64_le(h, 8)
+    if rest - RECORD_HEADER_LEN < len {
+        is_truncated = true
+        return .None
+    }
+    let start = dec.pos + RECORD_HEADER_LEN
+    let end = start + len
+    let rec_index = next_index
+    next_index += 1
+    dec.pos = start
+    let bounded = data[0..end]
+    let call = try {
+        let decoded = Call.decode(op, mut dec, bounded)?
+        if dec.pos != end {
+            let op_name = Call.op_name(op) ?? "?"
+            fail .TrailingBytes { record: rec_index, op_name, extra: end - dec.pos }
+        }
+        decoded
+    } catch {
+        e => {
+            dec.pos = end
+            fail e
+        }
+    }
+    dec.pos = end
+    .Some(Record { index: rec_index, thread, t_ns, call: move call })
+}
+
+/// Decode the next record, borrowing its payload slices from `r`.
+/// On a record-level decode error, `r` still advances past the record so iteration can continue.
+pub fn Reader.next(mut r: Reader) -> Option<Record> from { r } fails { TraceError } {
+    decode_next(mut r.dec, mut r.next_index, mut r.is_truncated, r.data)?
+}

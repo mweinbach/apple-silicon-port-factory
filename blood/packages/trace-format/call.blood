@@ -1,0 +1,2574 @@
+namespace trace_format
+
+/// One recorded D3D12 API call. Object ids are COM pointer values (0 = null).
+/// Byte-slice fields carry raw Windows-layout structs unless noted.
+pub enum Call {
+    CreateDevice { device: u64, feature_level: u32 }
+    CreateCommandQueue { device: u64, queue: u64, desc: [u8] }
+    CreateCommandAllocator { device: u64, allocator: u64, list_type: u32 }
+    CreateCommandList { device: u64, list: u64, list_type: u32, allocator: u64, initial_pso: u64 }
+    CreateDescriptorHeap { device: u64, heap: u64, desc: [u8], cpu_start: u64, gpu_start: u64 }
+    CreateHeap { device: u64, heap: u64, desc: [u8] }
+    /// `heap_properties` = D3D12_HEAP_PROPERTIES, `desc` = D3D12_RESOURCE_DESC (or DESC1).
+    CreateCommittedResource { device: u64, resource: u64, heap_properties: [u8], heap_flags: u32, desc: [u8], initial_state: u32, clear_value: Option<[u8]>, gpu_va: u64 }
+    CreatePlacedResource { device: u64, resource: u64, heap: u64, offset: u64, desc: [u8], initial_state: u32, clear_value: Option<[u8]>, gpu_va: u64 }
+    CreateReservedResource { device: u64, resource: u64, desc: [u8], initial_state: u32, clear_value: Option<[u8]>, gpu_va: u64 }
+    /// `blob` = serialized root signature (DXBC container or RTS0).
+    CreateRootSignature { device: u64, root_signature: u64, blob: [u8] }
+    CreateGraphicsPipelineState { device: u64, pso: u64, desc: GraphicsPipeline }
+    CreateComputePipelineState { device: u64, pso: u64, root_signature: u64, cs: [u8], flags: u32 }
+    CreateCommandSignature { device: u64, signature: u64, root_signature: u64, byte_stride: u32, arguments: [u8] }
+    CreateFence { device: u64, fence: u64, initial_value: u64, flags: u32 }
+    CreateQueryHeap { device: u64, heap: u64, desc: [u8] }
+    /// Final release of an object (refcount reached zero).
+    Release { object: u64 }
+    /// Mesh-shader PSO (pipeline stream with AS/MS subobjects). `desc` carries everything else
+    /// (its `vs`, `ds`, `hs`, `gs` are empty); `amplification` is empty without an AS.
+    CreateMeshPipelineState { device: u64, pso: u64, amplification: [u8], mesh: [u8], desc: GraphicsPipeline }
+    /// `ID3D12Device5::CreateStateObject`.
+    CreateStateObject { device: u64, state_object: u64, state_object_type: u32, num_subobjects: u32, num_exports: u32, num_hit_groups: u32 }
+    /// `ID3D12Device7::AddToStateObject`.
+    AddToStateObject { device: u64, state_object: u64, base: u64, state_object_type: u32, num_subobjects: u32, num_exports: u32, num_hit_groups: u32 }
+    CreateShaderResourceView { resource: u64, desc: Option<[u8]>, dest: u64 }
+    CreateUnorderedAccessView { resource: u64, counter: u64, desc: Option<[u8]>, dest: u64 }
+    CreateRenderTargetView { resource: u64, desc: Option<[u8]>, dest: u64 }
+    CreateDepthStencilView { resource: u64, desc: Option<[u8]>, dest: u64 }
+    CreateConstantBufferView { buffer_location: u64, size: u32, dest: u64 }
+    CreateSampler { desc: [u8], dest: u64 }
+    CopyDescriptorsSimple { count: u32, dest: u64, src: u64, heap_type: u32 }
+    /// `dest_ranges`/`src_ranges`: (start handle, count) pairs flattened.
+    CopyDescriptors { dest_ranges: U64s, src_ranges: U64s, heap_type: u32 }
+    /// CPU writes into an upload resource (see module docs).
+    WriteResource { resource: u64, subresource: u32, offset: u64, data: [u8] }
+    Reset { list: u64, allocator: u64, pso: u64 }
+    Close { list: u64 }
+    /// `barriers`: D3D12_RESOURCE_BARRIER array (32 bytes each).
+    ResourceBarrier { list: u64, barriers: [u8] }
+    SetPipelineState { list: u64, pso: u64 }
+    SetGraphicsRootSignature { list: u64, root_signature: u64 }
+    SetComputeRootSignature { list: u64, root_signature: u64 }
+    SetDescriptorHeaps { list: u64, heaps: U64s }
+    SetRootDescriptorTable { list: u64, compute: bool, param: u32, gpu_handle: u64 }
+    SetRoot32BitConstants { list: u64, compute: bool, param: u32, dest_offset: u32, values: U32s }
+    /// `kind`: 0 = CBV, 1 = SRV, 2 = UAV.
+    SetRootView { list: u64, compute: bool, param: u32, kind: u8, gpu_va: u64 }
+    IASetPrimitiveTopology { list: u64, topology: u32 }
+    /// `views`: D3D12_VERTEX_BUFFER_VIEW array (16 bytes each).
+    IASetVertexBuffers { list: u64, start_slot: u32, views: [u8] }
+    /// `view`: D3D12_INDEX_BUFFER_VIEW (16 bytes); `None` = unbind.
+    IASetIndexBuffer { list: u64, r#view: Option<[u8]> }
+    /// D3D12_VIEWPORT array (24 bytes each).
+    RSSetViewports { list: u64, viewports: [u8] }
+    /// D3D12_RECT array (16 bytes each).
+    RSSetScissorRects { list: u64, rects: [u8] }
+    /// `rtvs`: CPU handles (already expanded when `RTsSingleHandleToDescriptorRange`).
+    OMSetRenderTargets { list: u64, rtvs: U64s, dsv: u64 }
+    OMSetBlendFactor { list: u64, factor: [f32; 4] }
+    OMSetStencilRef { list: u64, stencil_ref: u32 }
+    OMSetDepthBounds { list: u64, min: f32, max: f32 }
+    /// `ID3D12GraphicsCommandList8::OMSetFrontAndBackStencilRef`.
+    OMSetFrontAndBackStencilRef { list: u64, front: u32, back: u32 }
+    ClearRenderTargetView { list: u64, rtv: u64, color: [f32; 4], rects: [u8] }
+    ClearDepthStencilView { list: u64, dsv: u64, flags: u32, depth: f32, stencil: u8, rects: [u8] }
+    ClearUnorderedAccessViewUint { list: u64, gpu_handle: u64, cpu_handle: u64, resource: u64, values: U32s, rects: [u8] }
+    ClearUnorderedAccessViewFloat { list: u64, gpu_handle: u64, cpu_handle: u64, resource: u64, values: [f32; 4], rects: [u8] }
+    DiscardResource { list: u64, resource: u64, r#region: Option<[u8]> }
+    DrawInstanced { list: u64, vertex_count: u32, instance_count: u32, start_vertex: u32, start_instance: u32 }
+    DrawIndexedInstanced { list: u64, index_count: u32, instance_count: u32, start_index: u32, base_vertex: i32, start_instance: u32 }
+    Dispatch { list: u64, x: u32, y: u32, z: u32 }
+    /// `ID3D12GraphicsCommandList6::DispatchMesh`.
+    DispatchMesh { list: u64, x: u32, y: u32, z: u32 }
+    ExecuteIndirect { list: u64, signature: u64, max_count: u32, args: u64, args_offset: u64, count: u64, count_offset: u64 }
+    CopyBufferRegion { list: u64, dst: u64, dst_offset: u64, src: u64, src_offset: u64, size: u64 }
+    /// `dst`/`src`: D3D12_TEXTURE_COPY_LOCATION (pResource replaced by the id at offset 0);
+    /// `src_box`: D3D12_BOX or None.
+    CopyTextureRegion { list: u64, dst: [u8], dst_x: u32, dst_y: u32, dst_z: u32, src: [u8], src_box: Option<[u8]> }
+    CopyResource { list: u64, dst: u64, src: u64 }
+    ResolveSubresource { list: u64, dst: u64, dst_sub: u32, src: u64, src_sub: u32, format: u32 }
+    BeginQuery { list: u64, heap: u64, query_type: u32, index: u32 }
+    EndQuery { list: u64, heap: u64, query_type: u32, index: u32 }
+    ResolveQueryData { list: u64, heap: u64, query_type: u32, start: u32, count: u32, dst: u64, dst_offset: u64 }
+    /// `ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure`.
+    /// `geometries`: flattened `D3D12_RAYTRACING_GEOMETRY_DESC`s (56 B each) for BLAS;
+    /// `postbuild`: `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC`s (16 B each).
+    BuildRaytracingAccelerationStructure { list: u64, dest: u64, source: u64, scratch: u64, inputs_type: u32, flags: u32, num_descs: u32, descs_layout: u32, instances_va: u64, geometries: [u8], postbuild: [u8] }
+    /// `ID3D12GraphicsCommandList4::EmitRaytracingAccelerationStructurePostbuildInfo`.
+    EmitRaytracingAccelerationStructurePostbuildInfo { list: u64, dest_buffer: u64, info_type: u32, sources: U64s }
+    /// `ID3D12GraphicsCommandList4::CopyRaytracingAccelerationStructure`.
+    CopyRaytracingAccelerationStructure { list: u64, dest: u64, source: u64, mode: u32 }
+    /// PIX/debug markers. `kind`: 0 = begin, 1 = end, 2 = set.
+    Marker { list: u64, kind: u8, text: str }
+    /// `ID3D12GraphicsCommandList4::SetPipelineState1`.
+    SetPipelineState1 { list: u64, state_object: u64 }
+    /// `ID3D12GraphicsCommandList4::DispatchRays`. `desc`: `D3D12_DISPATCH_RAYS_DESC` (104 B).
+    DispatchRays { list: u64, width: u32, height: u32, depth: u32, desc: [u8] }
+    /// `ID3D12GraphicsCommandList::ClearState`.
+    ClearState { list: u64, pso: u64 }
+    /// `ID3D12GraphicsCommandList::SetPredication`.
+    SetPredication { list: u64, buffer: u64, aligned_offset: u64, operation: u32 }
+    ExecuteCommandLists { queue: u64, lists: U64s }
+    QueueSignal { queue: u64, fence: u64, value: u64 }
+    QueueWait { queue: u64, fence: u64, value: u64 }
+    FenceSignal { fence: u64, value: u64 }
+    /// `desc`: DXGI_SWAP_CHAIN_DESC1.
+    CreateSwapChain { queue: u64, swapchain: u64, desc: [u8] }
+    GetSwapChainBuffer { swapchain: u64, index: u32, resource: u64 }
+    ResizeBuffers { swapchain: u64, count: u32, width: u32, height: u32, format: u32, flags: u32 }
+    Present { swapchain: u64, sync_interval: u32, flags: u32 }
+    /// End of a frame boundary hint (written after Present returns).
+    FrameEnd { frame: u64 }
+}
+
+/// Return the wire opcode for `call`.
+pub fn Call.op(call: Call) -> u16 {
+    match call {
+        .CreateDevice { .. } => 1u16
+        .CreateCommandQueue { .. } => 2u16
+        .CreateCommandAllocator { .. } => 3u16
+        .CreateCommandList { .. } => 4u16
+        .CreateDescriptorHeap { .. } => 5u16
+        .CreateHeap { .. } => 6u16
+        .CreateCommittedResource { .. } => 7u16
+        .CreatePlacedResource { .. } => 8u16
+        .CreateReservedResource { .. } => 9u16
+        .CreateRootSignature { .. } => 10u16
+        .CreateGraphicsPipelineState { .. } => 11u16
+        .CreateComputePipelineState { .. } => 12u16
+        .CreateCommandSignature { .. } => 13u16
+        .CreateFence { .. } => 14u16
+        .CreateQueryHeap { .. } => 15u16
+        .Release { .. } => 16u16
+        .CreateMeshPipelineState { .. } => 17u16
+        .CreateStateObject { .. } => 18u16
+        .AddToStateObject { .. } => 19u16
+        .CreateShaderResourceView { .. } => 20u16
+        .CreateUnorderedAccessView { .. } => 21u16
+        .CreateRenderTargetView { .. } => 22u16
+        .CreateDepthStencilView { .. } => 23u16
+        .CreateConstantBufferView { .. } => 24u16
+        .CreateSampler { .. } => 25u16
+        .CopyDescriptorsSimple { .. } => 26u16
+        .CopyDescriptors { .. } => 27u16
+        .WriteResource { .. } => 30u16
+        .Reset { .. } => 40u16
+        .Close { .. } => 41u16
+        .ResourceBarrier { .. } => 42u16
+        .SetPipelineState { .. } => 43u16
+        .SetGraphicsRootSignature { .. } => 44u16
+        .SetComputeRootSignature { .. } => 45u16
+        .SetDescriptorHeaps { .. } => 46u16
+        .SetRootDescriptorTable { .. } => 47u16
+        .SetRoot32BitConstants { .. } => 48u16
+        .SetRootView { .. } => 49u16
+        .IASetPrimitiveTopology { .. } => 50u16
+        .IASetVertexBuffers { .. } => 51u16
+        .IASetIndexBuffer { .. } => 52u16
+        .RSSetViewports { .. } => 53u16
+        .RSSetScissorRects { .. } => 54u16
+        .OMSetRenderTargets { .. } => 55u16
+        .OMSetBlendFactor { .. } => 56u16
+        .OMSetStencilRef { .. } => 57u16
+        .OMSetDepthBounds { .. } => 58u16
+        .OMSetFrontAndBackStencilRef { .. } => 59u16
+        .ClearRenderTargetView { .. } => 60u16
+        .ClearDepthStencilView { .. } => 61u16
+        .ClearUnorderedAccessViewUint { .. } => 62u16
+        .ClearUnorderedAccessViewFloat { .. } => 63u16
+        .DiscardResource { .. } => 64u16
+        .DrawInstanced { .. } => 70u16
+        .DrawIndexedInstanced { .. } => 71u16
+        .Dispatch { .. } => 72u16
+        .DispatchMesh { .. } => 74u16
+        .ExecuteIndirect { .. } => 73u16
+        .CopyBufferRegion { .. } => 80u16
+        .CopyTextureRegion { .. } => 81u16
+        .CopyResource { .. } => 82u16
+        .ResolveSubresource { .. } => 83u16
+        .BeginQuery { .. } => 84u16
+        .EndQuery { .. } => 85u16
+        .ResolveQueryData { .. } => 86u16
+        .BuildRaytracingAccelerationStructure { .. } => 87u16
+        .EmitRaytracingAccelerationStructurePostbuildInfo { .. } => 88u16
+        .CopyRaytracingAccelerationStructure { .. } => 89u16
+        .Marker { .. } => 90u16
+        .SetPipelineState1 { .. } => 91u16
+        .DispatchRays { .. } => 92u16
+        .ClearState { .. } => 93u16
+        .SetPredication { .. } => 94u16
+        .ExecuteCommandLists { .. } => 100u16
+        .QueueSignal { .. } => 101u16
+        .QueueWait { .. } => 102u16
+        .FenceSignal { .. } => 103u16
+        .CreateSwapChain { .. } => 110u16
+        .GetSwapChainBuffer { .. } => 111u16
+        .ResizeBuffers { .. } => 112u16
+        .Present { .. } => 113u16
+        .FrameEnd { .. } => 114u16
+    }
+}
+
+/// Return the variant name for `call`.
+pub fn Call.name(call: Call) -> str {
+    match call {
+        .CreateDevice { .. } => "CreateDevice"
+        .CreateCommandQueue { .. } => "CreateCommandQueue"
+        .CreateCommandAllocator { .. } => "CreateCommandAllocator"
+        .CreateCommandList { .. } => "CreateCommandList"
+        .CreateDescriptorHeap { .. } => "CreateDescriptorHeap"
+        .CreateHeap { .. } => "CreateHeap"
+        .CreateCommittedResource { .. } => "CreateCommittedResource"
+        .CreatePlacedResource { .. } => "CreatePlacedResource"
+        .CreateReservedResource { .. } => "CreateReservedResource"
+        .CreateRootSignature { .. } => "CreateRootSignature"
+        .CreateGraphicsPipelineState { .. } => "CreateGraphicsPipelineState"
+        .CreateComputePipelineState { .. } => "CreateComputePipelineState"
+        .CreateCommandSignature { .. } => "CreateCommandSignature"
+        .CreateFence { .. } => "CreateFence"
+        .CreateQueryHeap { .. } => "CreateQueryHeap"
+        .Release { .. } => "Release"
+        .CreateMeshPipelineState { .. } => "CreateMeshPipelineState"
+        .CreateStateObject { .. } => "CreateStateObject"
+        .AddToStateObject { .. } => "AddToStateObject"
+        .CreateShaderResourceView { .. } => "CreateShaderResourceView"
+        .CreateUnorderedAccessView { .. } => "CreateUnorderedAccessView"
+        .CreateRenderTargetView { .. } => "CreateRenderTargetView"
+        .CreateDepthStencilView { .. } => "CreateDepthStencilView"
+        .CreateConstantBufferView { .. } => "CreateConstantBufferView"
+        .CreateSampler { .. } => "CreateSampler"
+        .CopyDescriptorsSimple { .. } => "CopyDescriptorsSimple"
+        .CopyDescriptors { .. } => "CopyDescriptors"
+        .WriteResource { .. } => "WriteResource"
+        .Reset { .. } => "Reset"
+        .Close { .. } => "Close"
+        .ResourceBarrier { .. } => "ResourceBarrier"
+        .SetPipelineState { .. } => "SetPipelineState"
+        .SetGraphicsRootSignature { .. } => "SetGraphicsRootSignature"
+        .SetComputeRootSignature { .. } => "SetComputeRootSignature"
+        .SetDescriptorHeaps { .. } => "SetDescriptorHeaps"
+        .SetRootDescriptorTable { .. } => "SetRootDescriptorTable"
+        .SetRoot32BitConstants { .. } => "SetRoot32BitConstants"
+        .SetRootView { .. } => "SetRootView"
+        .IASetPrimitiveTopology { .. } => "IASetPrimitiveTopology"
+        .IASetVertexBuffers { .. } => "IASetVertexBuffers"
+        .IASetIndexBuffer { .. } => "IASetIndexBuffer"
+        .RSSetViewports { .. } => "RSSetViewports"
+        .RSSetScissorRects { .. } => "RSSetScissorRects"
+        .OMSetRenderTargets { .. } => "OMSetRenderTargets"
+        .OMSetBlendFactor { .. } => "OMSetBlendFactor"
+        .OMSetStencilRef { .. } => "OMSetStencilRef"
+        .OMSetDepthBounds { .. } => "OMSetDepthBounds"
+        .OMSetFrontAndBackStencilRef { .. } => "OMSetFrontAndBackStencilRef"
+        .ClearRenderTargetView { .. } => "ClearRenderTargetView"
+        .ClearDepthStencilView { .. } => "ClearDepthStencilView"
+        .ClearUnorderedAccessViewUint { .. } => "ClearUnorderedAccessViewUint"
+        .ClearUnorderedAccessViewFloat { .. } => "ClearUnorderedAccessViewFloat"
+        .DiscardResource { .. } => "DiscardResource"
+        .DrawInstanced { .. } => "DrawInstanced"
+        .DrawIndexedInstanced { .. } => "DrawIndexedInstanced"
+        .Dispatch { .. } => "Dispatch"
+        .DispatchMesh { .. } => "DispatchMesh"
+        .ExecuteIndirect { .. } => "ExecuteIndirect"
+        .CopyBufferRegion { .. } => "CopyBufferRegion"
+        .CopyTextureRegion { .. } => "CopyTextureRegion"
+        .CopyResource { .. } => "CopyResource"
+        .ResolveSubresource { .. } => "ResolveSubresource"
+        .BeginQuery { .. } => "BeginQuery"
+        .EndQuery { .. } => "EndQuery"
+        .ResolveQueryData { .. } => "ResolveQueryData"
+        .BuildRaytracingAccelerationStructure { .. } => "BuildRaytracingAccelerationStructure"
+        .EmitRaytracingAccelerationStructurePostbuildInfo { .. } => "EmitRaytracingAccelerationStructurePostbuildInfo"
+        .CopyRaytracingAccelerationStructure { .. } => "CopyRaytracingAccelerationStructure"
+        .Marker { .. } => "Marker"
+        .SetPipelineState1 { .. } => "SetPipelineState1"
+        .DispatchRays { .. } => "DispatchRays"
+        .ClearState { .. } => "ClearState"
+        .SetPredication { .. } => "SetPredication"
+        .ExecuteCommandLists { .. } => "ExecuteCommandLists"
+        .QueueSignal { .. } => "QueueSignal"
+        .QueueWait { .. } => "QueueWait"
+        .FenceSignal { .. } => "FenceSignal"
+        .CreateSwapChain { .. } => "CreateSwapChain"
+        .GetSwapChainBuffer { .. } => "GetSwapChainBuffer"
+        .ResizeBuffers { .. } => "ResizeBuffers"
+        .Present { .. } => "Present"
+        .FrameEnd { .. } => "FrameEnd"
+    }
+}
+
+/// Look up the variant name for a wire opcode, or `.None` if unknown.
+pub fn Call.op_name(op: u16) -> Option<str> {
+    match op {
+        1u16 => .Some("CreateDevice")
+        2u16 => .Some("CreateCommandQueue")
+        3u16 => .Some("CreateCommandAllocator")
+        4u16 => .Some("CreateCommandList")
+        5u16 => .Some("CreateDescriptorHeap")
+        6u16 => .Some("CreateHeap")
+        7u16 => .Some("CreateCommittedResource")
+        8u16 => .Some("CreatePlacedResource")
+        9u16 => .Some("CreateReservedResource")
+        10u16 => .Some("CreateRootSignature")
+        11u16 => .Some("CreateGraphicsPipelineState")
+        12u16 => .Some("CreateComputePipelineState")
+        13u16 => .Some("CreateCommandSignature")
+        14u16 => .Some("CreateFence")
+        15u16 => .Some("CreateQueryHeap")
+        16u16 => .Some("Release")
+        17u16 => .Some("CreateMeshPipelineState")
+        18u16 => .Some("CreateStateObject")
+        19u16 => .Some("AddToStateObject")
+        20u16 => .Some("CreateShaderResourceView")
+        21u16 => .Some("CreateUnorderedAccessView")
+        22u16 => .Some("CreateRenderTargetView")
+        23u16 => .Some("CreateDepthStencilView")
+        24u16 => .Some("CreateConstantBufferView")
+        25u16 => .Some("CreateSampler")
+        26u16 => .Some("CopyDescriptorsSimple")
+        27u16 => .Some("CopyDescriptors")
+        30u16 => .Some("WriteResource")
+        40u16 => .Some("Reset")
+        41u16 => .Some("Close")
+        42u16 => .Some("ResourceBarrier")
+        43u16 => .Some("SetPipelineState")
+        44u16 => .Some("SetGraphicsRootSignature")
+        45u16 => .Some("SetComputeRootSignature")
+        46u16 => .Some("SetDescriptorHeaps")
+        47u16 => .Some("SetRootDescriptorTable")
+        48u16 => .Some("SetRoot32BitConstants")
+        49u16 => .Some("SetRootView")
+        50u16 => .Some("IASetPrimitiveTopology")
+        51u16 => .Some("IASetVertexBuffers")
+        52u16 => .Some("IASetIndexBuffer")
+        53u16 => .Some("RSSetViewports")
+        54u16 => .Some("RSSetScissorRects")
+        55u16 => .Some("OMSetRenderTargets")
+        56u16 => .Some("OMSetBlendFactor")
+        57u16 => .Some("OMSetStencilRef")
+        58u16 => .Some("OMSetDepthBounds")
+        59u16 => .Some("OMSetFrontAndBackStencilRef")
+        60u16 => .Some("ClearRenderTargetView")
+        61u16 => .Some("ClearDepthStencilView")
+        62u16 => .Some("ClearUnorderedAccessViewUint")
+        63u16 => .Some("ClearUnorderedAccessViewFloat")
+        64u16 => .Some("DiscardResource")
+        70u16 => .Some("DrawInstanced")
+        71u16 => .Some("DrawIndexedInstanced")
+        72u16 => .Some("Dispatch")
+        74u16 => .Some("DispatchMesh")
+        73u16 => .Some("ExecuteIndirect")
+        80u16 => .Some("CopyBufferRegion")
+        81u16 => .Some("CopyTextureRegion")
+        82u16 => .Some("CopyResource")
+        83u16 => .Some("ResolveSubresource")
+        84u16 => .Some("BeginQuery")
+        85u16 => .Some("EndQuery")
+        86u16 => .Some("ResolveQueryData")
+        87u16 => .Some("BuildRaytracingAccelerationStructure")
+        88u16 => .Some("EmitRaytracingAccelerationStructurePostbuildInfo")
+        89u16 => .Some("CopyRaytracingAccelerationStructure")
+        90u16 => .Some("Marker")
+        91u16 => .Some("SetPipelineState1")
+        92u16 => .Some("DispatchRays")
+        93u16 => .Some("ClearState")
+        94u16 => .Some("SetPredication")
+        100u16 => .Some("ExecuteCommandLists")
+        101u16 => .Some("QueueSignal")
+        102u16 => .Some("QueueWait")
+        103u16 => .Some("FenceSignal")
+        110u16 => .Some("CreateSwapChain")
+        111u16 => .Some("GetSwapChainBuffer")
+        112u16 => .Some("ResizeBuffers")
+        113u16 => .Some("Present")
+        114u16 => .Some("FrameEnd")
+        _ => .None
+    }
+}
+
+/// Encode the payload fields of `call` into `e` (without the 16-byte record header).
+pub fn Call.encode(call: Call, mut e: Enc) fails { TraceError } {
+    match call {
+        .CreateDevice { device, feature_level } => {
+            e.put_u64(device)
+            e.put_u32(feature_level)
+        }
+        .CreateCommandQueue { device, queue, desc } => {
+            e.put_u64(device)
+            e.put_u64(queue)
+            e.put_blob(desc)?
+        }
+        .CreateCommandAllocator { device, allocator, list_type } => {
+            e.put_u64(device)
+            e.put_u64(allocator)
+            e.put_u32(list_type)
+        }
+        .CreateCommandList { device, list, list_type, allocator, initial_pso } => {
+            e.put_u64(device)
+            e.put_u64(list)
+            e.put_u32(list_type)
+            e.put_u64(allocator)
+            e.put_u64(initial_pso)
+        }
+        .CreateDescriptorHeap { device, heap, desc, cpu_start, gpu_start } => {
+            e.put_u64(device)
+            e.put_u64(heap)
+            e.put_blob(desc)?
+            e.put_u64(cpu_start)
+            e.put_u64(gpu_start)
+        }
+        .CreateHeap { device, heap, desc } => {
+            e.put_u64(device)
+            e.put_u64(heap)
+            e.put_blob(desc)?
+        }
+        .CreateCommittedResource { device, resource, heap_properties, heap_flags, desc, initial_state, clear_value, gpu_va } => {
+            e.put_u64(device)
+            e.put_u64(resource)
+            e.put_blob(heap_properties)?
+            e.put_u32(heap_flags)
+            e.put_blob(desc)?
+            e.put_u32(initial_state)
+            e.put_opt_blob(clear_value)?
+            e.put_u64(gpu_va)
+        }
+        .CreatePlacedResource { device, resource, heap, offset, desc, initial_state, clear_value, gpu_va } => {
+            e.put_u64(device)
+            e.put_u64(resource)
+            e.put_u64(heap)
+            e.put_u64(offset)
+            e.put_blob(desc)?
+            e.put_u32(initial_state)
+            e.put_opt_blob(clear_value)?
+            e.put_u64(gpu_va)
+        }
+        .CreateReservedResource { device, resource, desc, initial_state, clear_value, gpu_va } => {
+            e.put_u64(device)
+            e.put_u64(resource)
+            e.put_blob(desc)?
+            e.put_u32(initial_state)
+            e.put_opt_blob(clear_value)?
+            e.put_u64(gpu_va)
+        }
+        .CreateRootSignature { device, root_signature, blob } => {
+            e.put_u64(device)
+            e.put_u64(root_signature)
+            e.put_blob(blob)?
+        }
+        .CreateGraphicsPipelineState { device, pso, desc } => {
+            e.put_u64(device)
+            e.put_u64(pso)
+            desc.encode(mut e)?
+        }
+        .CreateComputePipelineState { device, pso, root_signature, cs, flags } => {
+            e.put_u64(device)
+            e.put_u64(pso)
+            e.put_u64(root_signature)
+            e.put_blob(cs)?
+            e.put_u32(flags)
+        }
+        .CreateCommandSignature { device, signature, root_signature, byte_stride, arguments } => {
+            e.put_u64(device)
+            e.put_u64(signature)
+            e.put_u64(root_signature)
+            e.put_u32(byte_stride)
+            e.put_blob(arguments)?
+        }
+        .CreateFence { device, fence, initial_value, flags } => {
+            e.put_u64(device)
+            e.put_u64(fence)
+            e.put_u64(initial_value)
+            e.put_u32(flags)
+        }
+        .CreateQueryHeap { device, heap, desc } => {
+            e.put_u64(device)
+            e.put_u64(heap)
+            e.put_blob(desc)?
+        }
+        .Release { object } => {
+            e.put_u64(object)
+        }
+        .CreateMeshPipelineState { device, pso, amplification, mesh, desc } => {
+            e.put_u64(device)
+            e.put_u64(pso)
+            e.put_blob(amplification)?
+            e.put_blob(mesh)?
+            desc.encode(mut e)?
+        }
+        .CreateStateObject { device, state_object, state_object_type, num_subobjects, num_exports, num_hit_groups } => {
+            e.put_u64(device)
+            e.put_u64(state_object)
+            e.put_u32(state_object_type)
+            e.put_u32(num_subobjects)
+            e.put_u32(num_exports)
+            e.put_u32(num_hit_groups)
+        }
+        .AddToStateObject { device, state_object, base, state_object_type, num_subobjects, num_exports, num_hit_groups } => {
+            e.put_u64(device)
+            e.put_u64(state_object)
+            e.put_u64(base)
+            e.put_u32(state_object_type)
+            e.put_u32(num_subobjects)
+            e.put_u32(num_exports)
+            e.put_u32(num_hit_groups)
+        }
+        .CreateShaderResourceView { resource, desc, dest } => {
+            e.put_u64(resource)
+            e.put_opt_blob(desc)?
+            e.put_u64(dest)
+        }
+        .CreateUnorderedAccessView { resource, counter, desc, dest } => {
+            e.put_u64(resource)
+            e.put_u64(counter)
+            e.put_opt_blob(desc)?
+            e.put_u64(dest)
+        }
+        .CreateRenderTargetView { resource, desc, dest } => {
+            e.put_u64(resource)
+            e.put_opt_blob(desc)?
+            e.put_u64(dest)
+        }
+        .CreateDepthStencilView { resource, desc, dest } => {
+            e.put_u64(resource)
+            e.put_opt_blob(desc)?
+            e.put_u64(dest)
+        }
+        .CreateConstantBufferView { buffer_location, size, dest } => {
+            e.put_u64(buffer_location)
+            e.put_u32(size)
+            e.put_u64(dest)
+        }
+        .CreateSampler { desc, dest } => {
+            e.put_blob(desc)?
+            e.put_u64(dest)
+        }
+        .CopyDescriptorsSimple { count, dest, src, heap_type } => {
+            e.put_u32(count)
+            e.put_u64(dest)
+            e.put_u64(src)
+            e.put_u32(heap_type)
+        }
+        .CopyDescriptors { dest_ranges, src_ranges, heap_type } => {
+            e.put_u64s(dest_ranges)?
+            e.put_u64s(src_ranges)?
+            e.put_u32(heap_type)
+        }
+        .WriteResource { resource, subresource, offset, data } => {
+            e.put_u64(resource)
+            e.put_u32(subresource)
+            e.put_u64(offset)
+            e.put_blob(data)?
+        }
+        .Reset { list, allocator, pso } => {
+            e.put_u64(list)
+            e.put_u64(allocator)
+            e.put_u64(pso)
+        }
+        .Close { list } => {
+            e.put_u64(list)
+        }
+        .ResourceBarrier { list, barriers } => {
+            e.put_u64(list)
+            e.put_blob(barriers)?
+        }
+        .SetPipelineState { list, pso } => {
+            e.put_u64(list)
+            e.put_u64(pso)
+        }
+        .SetGraphicsRootSignature { list, root_signature } => {
+            e.put_u64(list)
+            e.put_u64(root_signature)
+        }
+        .SetComputeRootSignature { list, root_signature } => {
+            e.put_u64(list)
+            e.put_u64(root_signature)
+        }
+        .SetDescriptorHeaps { list, heaps } => {
+            e.put_u64(list)
+            e.put_u64s(heaps)?
+        }
+        .SetRootDescriptorTable { list, compute, param, gpu_handle } => {
+            e.put_u64(list)
+            e.put_bool(compute)
+            e.put_u32(param)
+            e.put_u64(gpu_handle)
+        }
+        .SetRoot32BitConstants { list, compute, param, dest_offset, values } => {
+            e.put_u64(list)
+            e.put_bool(compute)
+            e.put_u32(param)
+            e.put_u32(dest_offset)
+            e.put_u32s(values)?
+        }
+        .SetRootView { list, compute, param, kind, gpu_va } => {
+            e.put_u64(list)
+            e.put_bool(compute)
+            e.put_u32(param)
+            e.put_u8(kind)
+            e.put_u64(gpu_va)
+        }
+        .IASetPrimitiveTopology { list, topology } => {
+            e.put_u64(list)
+            e.put_u32(topology)
+        }
+        .IASetVertexBuffers { list, start_slot, views } => {
+            e.put_u64(list)
+            e.put_u32(start_slot)
+            e.put_blob(views)?
+        }
+        .IASetIndexBuffer { list, r#view } => {
+            e.put_u64(list)
+            e.put_opt_blob(r#view)?
+        }
+        .RSSetViewports { list, viewports } => {
+            e.put_u64(list)
+            e.put_blob(viewports)?
+        }
+        .RSSetScissorRects { list, rects } => {
+            e.put_u64(list)
+            e.put_blob(rects)?
+        }
+        .OMSetRenderTargets { list, rtvs, dsv } => {
+            e.put_u64(list)
+            e.put_u64s(rtvs)?
+            e.put_u64(dsv)
+        }
+        .OMSetBlendFactor { list, factor } => {
+            e.put_u64(list)
+            e.put_f32x4(factor)
+        }
+        .OMSetStencilRef { list, stencil_ref } => {
+            e.put_u64(list)
+            e.put_u32(stencil_ref)
+        }
+        .OMSetDepthBounds { list, min, max } => {
+            e.put_u64(list)
+            e.put_f32(min)
+            e.put_f32(max)
+        }
+        .OMSetFrontAndBackStencilRef { list, front, back } => {
+            e.put_u64(list)
+            e.put_u32(front)
+            e.put_u32(back)
+        }
+        .ClearRenderTargetView { list, rtv, color, rects } => {
+            e.put_u64(list)
+            e.put_u64(rtv)
+            e.put_f32x4(color)
+            e.put_blob(rects)?
+        }
+        .ClearDepthStencilView { list, dsv, flags, depth, stencil, rects } => {
+            e.put_u64(list)
+            e.put_u64(dsv)
+            e.put_u32(flags)
+            e.put_f32(depth)
+            e.put_u8(stencil)
+            e.put_blob(rects)?
+        }
+        .ClearUnorderedAccessViewUint { list, gpu_handle, cpu_handle, resource, values, rects } => {
+            e.put_u64(list)
+            e.put_u64(gpu_handle)
+            e.put_u64(cpu_handle)
+            e.put_u64(resource)
+            e.put_u32s(values)?
+            e.put_blob(rects)?
+        }
+        .ClearUnorderedAccessViewFloat { list, gpu_handle, cpu_handle, resource, values, rects } => {
+            e.put_u64(list)
+            e.put_u64(gpu_handle)
+            e.put_u64(cpu_handle)
+            e.put_u64(resource)
+            e.put_f32x4(values)
+            e.put_blob(rects)?
+        }
+        .DiscardResource { list, resource, r#region } => {
+            e.put_u64(list)
+            e.put_u64(resource)
+            e.put_opt_blob(r#region)?
+        }
+        .DrawInstanced { list, vertex_count, instance_count, start_vertex, start_instance } => {
+            e.put_u64(list)
+            e.put_u32(vertex_count)
+            e.put_u32(instance_count)
+            e.put_u32(start_vertex)
+            e.put_u32(start_instance)
+        }
+        .DrawIndexedInstanced { list, index_count, instance_count, start_index, base_vertex, start_instance } => {
+            e.put_u64(list)
+            e.put_u32(index_count)
+            e.put_u32(instance_count)
+            e.put_u32(start_index)
+            e.put_i32(base_vertex)
+            e.put_u32(start_instance)
+        }
+        .Dispatch { list, x, y, z } => {
+            e.put_u64(list)
+            e.put_u32(x)
+            e.put_u32(y)
+            e.put_u32(z)
+        }
+        .DispatchMesh { list, x, y, z } => {
+            e.put_u64(list)
+            e.put_u32(x)
+            e.put_u32(y)
+            e.put_u32(z)
+        }
+        .ExecuteIndirect { list, signature, max_count, args, args_offset, count, count_offset } => {
+            e.put_u64(list)
+            e.put_u64(signature)
+            e.put_u32(max_count)
+            e.put_u64(args)
+            e.put_u64(args_offset)
+            e.put_u64(count)
+            e.put_u64(count_offset)
+        }
+        .CopyBufferRegion { list, dst, dst_offset, src, src_offset, size } => {
+            e.put_u64(list)
+            e.put_u64(dst)
+            e.put_u64(dst_offset)
+            e.put_u64(src)
+            e.put_u64(src_offset)
+            e.put_u64(size)
+        }
+        .CopyTextureRegion { list, dst, dst_x, dst_y, dst_z, src, src_box } => {
+            e.put_u64(list)
+            e.put_blob(dst)?
+            e.put_u32(dst_x)
+            e.put_u32(dst_y)
+            e.put_u32(dst_z)
+            e.put_blob(src)?
+            e.put_opt_blob(src_box)?
+        }
+        .CopyResource { list, dst, src } => {
+            e.put_u64(list)
+            e.put_u64(dst)
+            e.put_u64(src)
+        }
+        .ResolveSubresource { list, dst, dst_sub, src, src_sub, format } => {
+            e.put_u64(list)
+            e.put_u64(dst)
+            e.put_u32(dst_sub)
+            e.put_u64(src)
+            e.put_u32(src_sub)
+            e.put_u32(format)
+        }
+        .BeginQuery { list, heap, query_type, index } => {
+            e.put_u64(list)
+            e.put_u64(heap)
+            e.put_u32(query_type)
+            e.put_u32(index)
+        }
+        .EndQuery { list, heap, query_type, index } => {
+            e.put_u64(list)
+            e.put_u64(heap)
+            e.put_u32(query_type)
+            e.put_u32(index)
+        }
+        .ResolveQueryData { list, heap, query_type, start, count, dst, dst_offset } => {
+            e.put_u64(list)
+            e.put_u64(heap)
+            e.put_u32(query_type)
+            e.put_u32(start)
+            e.put_u32(count)
+            e.put_u64(dst)
+            e.put_u64(dst_offset)
+        }
+        .BuildRaytracingAccelerationStructure { list, dest, source, scratch, inputs_type, flags, num_descs, descs_layout, instances_va, geometries, postbuild } => {
+            e.put_u64(list)
+            e.put_u64(dest)
+            e.put_u64(source)
+            e.put_u64(scratch)
+            e.put_u32(inputs_type)
+            e.put_u32(flags)
+            e.put_u32(num_descs)
+            e.put_u32(descs_layout)
+            e.put_u64(instances_va)
+            e.put_blob(geometries)?
+            e.put_blob(postbuild)?
+        }
+        .EmitRaytracingAccelerationStructurePostbuildInfo { list, dest_buffer, info_type, sources } => {
+            e.put_u64(list)
+            e.put_u64(dest_buffer)
+            e.put_u32(info_type)
+            e.put_u64s(sources)?
+        }
+        .CopyRaytracingAccelerationStructure { list, dest, source, mode } => {
+            e.put_u64(list)
+            e.put_u64(dest)
+            e.put_u64(source)
+            e.put_u32(mode)
+        }
+        .Marker { list, kind, text } => {
+            e.put_u64(list)
+            e.put_u8(kind)
+            e.put_str(text)?
+        }
+        .SetPipelineState1 { list, state_object } => {
+            e.put_u64(list)
+            e.put_u64(state_object)
+        }
+        .DispatchRays { list, width, height, depth, desc } => {
+            e.put_u64(list)
+            e.put_u32(width)
+            e.put_u32(height)
+            e.put_u32(depth)
+            e.put_blob(desc)?
+        }
+        .ClearState { list, pso } => {
+            e.put_u64(list)
+            e.put_u64(pso)
+        }
+        .SetPredication { list, buffer, aligned_offset, operation } => {
+            e.put_u64(list)
+            e.put_u64(buffer)
+            e.put_u64(aligned_offset)
+            e.put_u32(operation)
+        }
+        .ExecuteCommandLists { queue, lists } => {
+            e.put_u64(queue)
+            e.put_u64s(lists)?
+        }
+        .QueueSignal { queue, fence, value } => {
+            e.put_u64(queue)
+            e.put_u64(fence)
+            e.put_u64(value)
+        }
+        .QueueWait { queue, fence, value } => {
+            e.put_u64(queue)
+            e.put_u64(fence)
+            e.put_u64(value)
+        }
+        .FenceSignal { fence, value } => {
+            e.put_u64(fence)
+            e.put_u64(value)
+        }
+        .CreateSwapChain { queue, swapchain, desc } => {
+            e.put_u64(queue)
+            e.put_u64(swapchain)
+            e.put_blob(desc)?
+        }
+        .GetSwapChainBuffer { swapchain, index, resource } => {
+            e.put_u64(swapchain)
+            e.put_u32(index)
+            e.put_u64(resource)
+        }
+        .ResizeBuffers { swapchain, count, width, height, format, flags } => {
+            e.put_u64(swapchain)
+            e.put_u32(count)
+            e.put_u32(width)
+            e.put_u32(height)
+            e.put_u32(format)
+            e.put_u32(flags)
+        }
+        .Present { swapchain, sync_interval, flags } => {
+            e.put_u64(swapchain)
+            e.put_u32(sync_interval)
+            e.put_u32(flags)
+        }
+        .FrameEnd { frame } => {
+            e.put_u64(frame)
+        }
+    }
+}
+
+/// Decode one `Call` payload for opcode `op` from `data` using decoder state `d`.
+pub fn Call.decode(op: u16, mut d: Dec, data: [u8]) -> Call from { data } fails { TraceError } {
+    match op {
+        1u16 => {
+            let device = d.u64(data)?
+            let feature_level = d.u32(data)?
+            .CreateDevice { device, feature_level }
+        }
+        2u16 => {
+            let device = d.u64(data)?
+            let queue = d.u64(data)?
+            let desc = d.blob(data)?
+            .CreateCommandQueue { device, queue, desc }
+        }
+        3u16 => {
+            let device = d.u64(data)?
+            let allocator = d.u64(data)?
+            let list_type = d.u32(data)?
+            .CreateCommandAllocator { device, allocator, list_type }
+        }
+        4u16 => {
+            let device = d.u64(data)?
+            let list = d.u64(data)?
+            let list_type = d.u32(data)?
+            let allocator = d.u64(data)?
+            let initial_pso = d.u64(data)?
+            .CreateCommandList { device, list, list_type, allocator, initial_pso }
+        }
+        5u16 => {
+            let device = d.u64(data)?
+            let heap = d.u64(data)?
+            let desc = d.blob(data)?
+            let cpu_start = d.u64(data)?
+            let gpu_start = d.u64(data)?
+            .CreateDescriptorHeap { device, heap, desc, cpu_start, gpu_start }
+        }
+        6u16 => {
+            let device = d.u64(data)?
+            let heap = d.u64(data)?
+            let desc = d.blob(data)?
+            .CreateHeap { device, heap, desc }
+        }
+        7u16 => {
+            let device = d.u64(data)?
+            let resource = d.u64(data)?
+            let heap_properties = d.blob(data)?
+            let heap_flags = d.u32(data)?
+            let desc = d.blob(data)?
+            let initial_state = d.u32(data)?
+            let clear_value = d.opt_blob(data)?
+            let gpu_va = d.u64(data)?
+            .CreateCommittedResource { device, resource, heap_properties, heap_flags, desc, initial_state, clear_value, gpu_va }
+        }
+        8u16 => {
+            let device = d.u64(data)?
+            let resource = d.u64(data)?
+            let heap = d.u64(data)?
+            let offset = d.u64(data)?
+            let desc = d.blob(data)?
+            let initial_state = d.u32(data)?
+            let clear_value = d.opt_blob(data)?
+            let gpu_va = d.u64(data)?
+            .CreatePlacedResource { device, resource, heap, offset, desc, initial_state, clear_value, gpu_va }
+        }
+        9u16 => {
+            let device = d.u64(data)?
+            let resource = d.u64(data)?
+            let desc = d.blob(data)?
+            let initial_state = d.u32(data)?
+            let clear_value = d.opt_blob(data)?
+            let gpu_va = d.u64(data)?
+            .CreateReservedResource { device, resource, desc, initial_state, clear_value, gpu_va }
+        }
+        10u16 => {
+            let device = d.u64(data)?
+            let root_signature = d.u64(data)?
+            let blob = d.blob(data)?
+            .CreateRootSignature { device, root_signature, blob }
+        }
+        11u16 => {
+            let device = d.u64(data)?
+            let pso = d.u64(data)?
+            let desc = GraphicsPipeline.decode(mut d, data)?
+            .CreateGraphicsPipelineState { device, pso, desc }
+        }
+        12u16 => {
+            let device = d.u64(data)?
+            let pso = d.u64(data)?
+            let root_signature = d.u64(data)?
+            let cs = d.blob(data)?
+            let flags = d.u32(data)?
+            .CreateComputePipelineState { device, pso, root_signature, cs, flags }
+        }
+        13u16 => {
+            let device = d.u64(data)?
+            let signature = d.u64(data)?
+            let root_signature = d.u64(data)?
+            let byte_stride = d.u32(data)?
+            let arguments = d.blob(data)?
+            .CreateCommandSignature { device, signature, root_signature, byte_stride, arguments }
+        }
+        14u16 => {
+            let device = d.u64(data)?
+            let fence = d.u64(data)?
+            let initial_value = d.u64(data)?
+            let flags = d.u32(data)?
+            .CreateFence { device, fence, initial_value, flags }
+        }
+        15u16 => {
+            let device = d.u64(data)?
+            let heap = d.u64(data)?
+            let desc = d.blob(data)?
+            .CreateQueryHeap { device, heap, desc }
+        }
+        16u16 => {
+            let object = d.u64(data)?
+            .Release { object }
+        }
+        17u16 => {
+            let device = d.u64(data)?
+            let pso = d.u64(data)?
+            let amplification = d.blob(data)?
+            let mesh = d.blob(data)?
+            let desc = GraphicsPipeline.decode(mut d, data)?
+            .CreateMeshPipelineState { device, pso, amplification, mesh, desc }
+        }
+        18u16 => {
+            let device = d.u64(data)?
+            let state_object = d.u64(data)?
+            let state_object_type = d.u32(data)?
+            let num_subobjects = d.u32(data)?
+            let num_exports = d.u32(data)?
+            let num_hit_groups = d.u32(data)?
+            .CreateStateObject { device, state_object, state_object_type, num_subobjects, num_exports, num_hit_groups }
+        }
+        19u16 => {
+            let device = d.u64(data)?
+            let state_object = d.u64(data)?
+            let base = d.u64(data)?
+            let state_object_type = d.u32(data)?
+            let num_subobjects = d.u32(data)?
+            let num_exports = d.u32(data)?
+            let num_hit_groups = d.u32(data)?
+            .AddToStateObject { device, state_object, base, state_object_type, num_subobjects, num_exports, num_hit_groups }
+        }
+        20u16 => {
+            let resource = d.u64(data)?
+            let desc = d.opt_blob(data)?
+            let dest = d.u64(data)?
+            .CreateShaderResourceView { resource, desc, dest }
+        }
+        21u16 => {
+            let resource = d.u64(data)?
+            let counter = d.u64(data)?
+            let desc = d.opt_blob(data)?
+            let dest = d.u64(data)?
+            .CreateUnorderedAccessView { resource, counter, desc, dest }
+        }
+        22u16 => {
+            let resource = d.u64(data)?
+            let desc = d.opt_blob(data)?
+            let dest = d.u64(data)?
+            .CreateRenderTargetView { resource, desc, dest }
+        }
+        23u16 => {
+            let resource = d.u64(data)?
+            let desc = d.opt_blob(data)?
+            let dest = d.u64(data)?
+            .CreateDepthStencilView { resource, desc, dest }
+        }
+        24u16 => {
+            let buffer_location = d.u64(data)?
+            let size = d.u32(data)?
+            let dest = d.u64(data)?
+            .CreateConstantBufferView { buffer_location, size, dest }
+        }
+        25u16 => {
+            let desc = d.blob(data)?
+            let dest = d.u64(data)?
+            .CreateSampler { desc, dest }
+        }
+        26u16 => {
+            let count = d.u32(data)?
+            let dest = d.u64(data)?
+            let src = d.u64(data)?
+            let heap_type = d.u32(data)?
+            .CopyDescriptorsSimple { count, dest, src, heap_type }
+        }
+        27u16 => {
+            let dest_ranges = d.u64s(data)?
+            let src_ranges = d.u64s(data)?
+            let heap_type = d.u32(data)?
+            .CopyDescriptors { dest_ranges, src_ranges, heap_type }
+        }
+        30u16 => {
+            let resource = d.u64(data)?
+            let subresource = d.u32(data)?
+            let offset = d.u64(data)?
+            let payload = d.blob(data)?
+            .WriteResource { resource, subresource, offset, data: payload }
+        }
+        40u16 => {
+            let list = d.u64(data)?
+            let allocator = d.u64(data)?
+            let pso = d.u64(data)?
+            .Reset { list, allocator, pso }
+        }
+        41u16 => {
+            let list = d.u64(data)?
+            .Close { list }
+        }
+        42u16 => {
+            let list = d.u64(data)?
+            let barriers = d.blob(data)?
+            .ResourceBarrier { list, barriers }
+        }
+        43u16 => {
+            let list = d.u64(data)?
+            let pso = d.u64(data)?
+            .SetPipelineState { list, pso }
+        }
+        44u16 => {
+            let list = d.u64(data)?
+            let root_signature = d.u64(data)?
+            .SetGraphicsRootSignature { list, root_signature }
+        }
+        45u16 => {
+            let list = d.u64(data)?
+            let root_signature = d.u64(data)?
+            .SetComputeRootSignature { list, root_signature }
+        }
+        46u16 => {
+            let list = d.u64(data)?
+            let heaps = d.u64s(data)?
+            .SetDescriptorHeaps { list, heaps }
+        }
+        47u16 => {
+            let list = d.u64(data)?
+            let compute = d.bool(data)?
+            let param = d.u32(data)?
+            let gpu_handle = d.u64(data)?
+            .SetRootDescriptorTable { list, compute, param, gpu_handle }
+        }
+        48u16 => {
+            let list = d.u64(data)?
+            let compute = d.bool(data)?
+            let param = d.u32(data)?
+            let dest_offset = d.u32(data)?
+            let values = d.u32s(data)?
+            .SetRoot32BitConstants { list, compute, param, dest_offset, values }
+        }
+        49u16 => {
+            let list = d.u64(data)?
+            let compute = d.bool(data)?
+            let param = d.u32(data)?
+            let kind = d.u8(data)?
+            let gpu_va = d.u64(data)?
+            .SetRootView { list, compute, param, kind, gpu_va }
+        }
+        50u16 => {
+            let list = d.u64(data)?
+            let topology = d.u32(data)?
+            .IASetPrimitiveTopology { list, topology }
+        }
+        51u16 => {
+            let list = d.u64(data)?
+            let start_slot = d.u32(data)?
+            let views = d.blob(data)?
+            .IASetVertexBuffers { list, start_slot, views }
+        }
+        52u16 => {
+            let list = d.u64(data)?
+            let r#view = d.opt_blob(data)?
+            .IASetIndexBuffer { list, r#view }
+        }
+        53u16 => {
+            let list = d.u64(data)?
+            let viewports = d.blob(data)?
+            .RSSetViewports { list, viewports }
+        }
+        54u16 => {
+            let list = d.u64(data)?
+            let rects = d.blob(data)?
+            .RSSetScissorRects { list, rects }
+        }
+        55u16 => {
+            let list = d.u64(data)?
+            let rtvs = d.u64s(data)?
+            let dsv = d.u64(data)?
+            .OMSetRenderTargets { list, rtvs, dsv }
+        }
+        56u16 => {
+            let list = d.u64(data)?
+            let factor = d.f32x4(data)?
+            .OMSetBlendFactor { list, factor }
+        }
+        57u16 => {
+            let list = d.u64(data)?
+            let stencil_ref = d.u32(data)?
+            .OMSetStencilRef { list, stencil_ref }
+        }
+        58u16 => {
+            let list = d.u64(data)?
+            let min = d.f32(data)?
+            let max = d.f32(data)?
+            .OMSetDepthBounds { list, min, max }
+        }
+        59u16 => {
+            let list = d.u64(data)?
+            let front = d.u32(data)?
+            let back = d.u32(data)?
+            .OMSetFrontAndBackStencilRef { list, front, back }
+        }
+        60u16 => {
+            let list = d.u64(data)?
+            let rtv = d.u64(data)?
+            let color = d.f32x4(data)?
+            let rects = d.blob(data)?
+            .ClearRenderTargetView { list, rtv, color, rects }
+        }
+        61u16 => {
+            let list = d.u64(data)?
+            let dsv = d.u64(data)?
+            let flags = d.u32(data)?
+            let depth = d.f32(data)?
+            let stencil = d.u8(data)?
+            let rects = d.blob(data)?
+            .ClearDepthStencilView { list, dsv, flags, depth, stencil, rects }
+        }
+        62u16 => {
+            let list = d.u64(data)?
+            let gpu_handle = d.u64(data)?
+            let cpu_handle = d.u64(data)?
+            let resource = d.u64(data)?
+            let values = d.u32s(data)?
+            let rects = d.blob(data)?
+            .ClearUnorderedAccessViewUint { list, gpu_handle, cpu_handle, resource, values, rects }
+        }
+        63u16 => {
+            let list = d.u64(data)?
+            let gpu_handle = d.u64(data)?
+            let cpu_handle = d.u64(data)?
+            let resource = d.u64(data)?
+            let values = d.f32x4(data)?
+            let rects = d.blob(data)?
+            .ClearUnorderedAccessViewFloat { list, gpu_handle, cpu_handle, resource, values, rects }
+        }
+        64u16 => {
+            let list = d.u64(data)?
+            let resource = d.u64(data)?
+            let r#region = d.opt_blob(data)?
+            .DiscardResource { list, resource, r#region }
+        }
+        70u16 => {
+            let list = d.u64(data)?
+            let vertex_count = d.u32(data)?
+            let instance_count = d.u32(data)?
+            let start_vertex = d.u32(data)?
+            let start_instance = d.u32(data)?
+            .DrawInstanced { list, vertex_count, instance_count, start_vertex, start_instance }
+        }
+        71u16 => {
+            let list = d.u64(data)?
+            let index_count = d.u32(data)?
+            let instance_count = d.u32(data)?
+            let start_index = d.u32(data)?
+            let base_vertex = d.i32(data)?
+            let start_instance = d.u32(data)?
+            .DrawIndexedInstanced { list, index_count, instance_count, start_index, base_vertex, start_instance }
+        }
+        72u16 => {
+            let list = d.u64(data)?
+            let x = d.u32(data)?
+            let y = d.u32(data)?
+            let z = d.u32(data)?
+            .Dispatch { list, x, y, z }
+        }
+        74u16 => {
+            let list = d.u64(data)?
+            let x = d.u32(data)?
+            let y = d.u32(data)?
+            let z = d.u32(data)?
+            .DispatchMesh { list, x, y, z }
+        }
+        73u16 => {
+            let list = d.u64(data)?
+            let signature = d.u64(data)?
+            let max_count = d.u32(data)?
+            let args = d.u64(data)?
+            let args_offset = d.u64(data)?
+            let count = d.u64(data)?
+            let count_offset = d.u64(data)?
+            .ExecuteIndirect { list, signature, max_count, args, args_offset, count, count_offset }
+        }
+        80u16 => {
+            let list = d.u64(data)?
+            let dst = d.u64(data)?
+            let dst_offset = d.u64(data)?
+            let src = d.u64(data)?
+            let src_offset = d.u64(data)?
+            let size = d.u64(data)?
+            .CopyBufferRegion { list, dst, dst_offset, src, src_offset, size }
+        }
+        81u16 => {
+            let list = d.u64(data)?
+            let dst = d.blob(data)?
+            let dst_x = d.u32(data)?
+            let dst_y = d.u32(data)?
+            let dst_z = d.u32(data)?
+            let src = d.blob(data)?
+            let src_box = d.opt_blob(data)?
+            .CopyTextureRegion { list, dst, dst_x, dst_y, dst_z, src, src_box }
+        }
+        82u16 => {
+            let list = d.u64(data)?
+            let dst = d.u64(data)?
+            let src = d.u64(data)?
+            .CopyResource { list, dst, src }
+        }
+        83u16 => {
+            let list = d.u64(data)?
+            let dst = d.u64(data)?
+            let dst_sub = d.u32(data)?
+            let src = d.u64(data)?
+            let src_sub = d.u32(data)?
+            let format = d.u32(data)?
+            .ResolveSubresource { list, dst, dst_sub, src, src_sub, format }
+        }
+        84u16 => {
+            let list = d.u64(data)?
+            let heap = d.u64(data)?
+            let query_type = d.u32(data)?
+            let index = d.u32(data)?
+            .BeginQuery { list, heap, query_type, index }
+        }
+        85u16 => {
+            let list = d.u64(data)?
+            let heap = d.u64(data)?
+            let query_type = d.u32(data)?
+            let index = d.u32(data)?
+            .EndQuery { list, heap, query_type, index }
+        }
+        86u16 => {
+            let list = d.u64(data)?
+            let heap = d.u64(data)?
+            let query_type = d.u32(data)?
+            let start = d.u32(data)?
+            let count = d.u32(data)?
+            let dst = d.u64(data)?
+            let dst_offset = d.u64(data)?
+            .ResolveQueryData { list, heap, query_type, start, count, dst, dst_offset }
+        }
+        87u16 => {
+            let list = d.u64(data)?
+            let dest = d.u64(data)?
+            let source = d.u64(data)?
+            let scratch = d.u64(data)?
+            let inputs_type = d.u32(data)?
+            let flags = d.u32(data)?
+            let num_descs = d.u32(data)?
+            let descs_layout = d.u32(data)?
+            let instances_va = d.u64(data)?
+            let geometries = d.blob(data)?
+            let postbuild = d.blob(data)?
+            .BuildRaytracingAccelerationStructure { list, dest, source, scratch, inputs_type, flags, num_descs, descs_layout, instances_va, geometries, postbuild }
+        }
+        88u16 => {
+            let list = d.u64(data)?
+            let dest_buffer = d.u64(data)?
+            let info_type = d.u32(data)?
+            let sources = d.u64s(data)?
+            .EmitRaytracingAccelerationStructurePostbuildInfo { list, dest_buffer, info_type, sources }
+        }
+        89u16 => {
+            let list = d.u64(data)?
+            let dest = d.u64(data)?
+            let source = d.u64(data)?
+            let mode = d.u32(data)?
+            .CopyRaytracingAccelerationStructure { list, dest, source, mode }
+        }
+        90u16 => {
+            let list = d.u64(data)?
+            let kind = d.u8(data)?
+            let text = d.str(data)?
+            .Marker { list, kind, text }
+        }
+        91u16 => {
+            let list = d.u64(data)?
+            let state_object = d.u64(data)?
+            .SetPipelineState1 { list, state_object }
+        }
+        92u16 => {
+            let list = d.u64(data)?
+            let width = d.u32(data)?
+            let height = d.u32(data)?
+            let depth = d.u32(data)?
+            let desc = d.blob(data)?
+            .DispatchRays { list, width, height, depth, desc }
+        }
+        93u16 => {
+            let list = d.u64(data)?
+            let pso = d.u64(data)?
+            .ClearState { list, pso }
+        }
+        94u16 => {
+            let list = d.u64(data)?
+            let buffer = d.u64(data)?
+            let aligned_offset = d.u64(data)?
+            let operation = d.u32(data)?
+            .SetPredication { list, buffer, aligned_offset, operation }
+        }
+        100u16 => {
+            let queue = d.u64(data)?
+            let lists = d.u64s(data)?
+            .ExecuteCommandLists { queue, lists }
+        }
+        101u16 => {
+            let queue = d.u64(data)?
+            let fence = d.u64(data)?
+            let value = d.u64(data)?
+            .QueueSignal { queue, fence, value }
+        }
+        102u16 => {
+            let queue = d.u64(data)?
+            let fence = d.u64(data)?
+            let value = d.u64(data)?
+            .QueueWait { queue, fence, value }
+        }
+        103u16 => {
+            let fence = d.u64(data)?
+            let value = d.u64(data)?
+            .FenceSignal { fence, value }
+        }
+        110u16 => {
+            let queue = d.u64(data)?
+            let swapchain = d.u64(data)?
+            let desc = d.blob(data)?
+            .CreateSwapChain { queue, swapchain, desc }
+        }
+        111u16 => {
+            let swapchain = d.u64(data)?
+            let index = d.u32(data)?
+            let resource = d.u64(data)?
+            .GetSwapChainBuffer { swapchain, index, resource }
+        }
+        112u16 => {
+            let swapchain = d.u64(data)?
+            let count = d.u32(data)?
+            let width = d.u32(data)?
+            let height = d.u32(data)?
+            let format = d.u32(data)?
+            let flags = d.u32(data)?
+            .ResizeBuffers { swapchain, count, width, height, format, flags }
+        }
+        113u16 => {
+            let swapchain = d.u64(data)?
+            let sync_interval = d.u32(data)?
+            let flags = d.u32(data)?
+            .Present { swapchain, sync_interval, flags }
+        }
+        114u16 => {
+            let frame = d.u64(data)?
+            .FrameEnd { frame }
+        }
+        _ => fail .UnknownOp { op }
+    }
+}
+
+impl std.Eq for Call {
+    fn eq(lhs: Call, rhs: Call) -> bool {
+        match lhs {
+            .CreateDevice { device: a_device, feature_level: a_feature_level } => match rhs {
+                .CreateDevice { device: b_device, feature_level: b_feature_level } => a_device == b_device && a_feature_level == b_feature_level
+                _ => false
+            }
+            .CreateCommandQueue { device: a_device, queue: a_queue, desc: a_desc } => match rhs {
+                .CreateCommandQueue { device: b_device, queue: b_queue, desc: b_desc } => a_device == b_device && a_queue == b_queue && std.bytes.eq(a_desc, b_desc)
+                _ => false
+            }
+            .CreateCommandAllocator { device: a_device, allocator: a_allocator, list_type: a_list_type } => match rhs {
+                .CreateCommandAllocator { device: b_device, allocator: b_allocator, list_type: b_list_type } => a_device == b_device && a_allocator == b_allocator && a_list_type == b_list_type
+                _ => false
+            }
+            .CreateCommandList { device: a_device, list: a_list, list_type: a_list_type, allocator: a_allocator, initial_pso: a_initial_pso } => match rhs {
+                .CreateCommandList { device: b_device, list: b_list, list_type: b_list_type, allocator: b_allocator, initial_pso: b_initial_pso } => a_device == b_device && a_list == b_list && a_list_type == b_list_type && a_allocator == b_allocator && a_initial_pso == b_initial_pso
+                _ => false
+            }
+            .CreateDescriptorHeap { device: a_device, heap: a_heap, desc: a_desc, cpu_start: a_cpu_start, gpu_start: a_gpu_start } => match rhs {
+                .CreateDescriptorHeap { device: b_device, heap: b_heap, desc: b_desc, cpu_start: b_cpu_start, gpu_start: b_gpu_start } => a_device == b_device && a_heap == b_heap && std.bytes.eq(a_desc, b_desc) && a_cpu_start == b_cpu_start && a_gpu_start == b_gpu_start
+                _ => false
+            }
+            .CreateHeap { device: a_device, heap: a_heap, desc: a_desc } => match rhs {
+                .CreateHeap { device: b_device, heap: b_heap, desc: b_desc } => a_device == b_device && a_heap == b_heap && std.bytes.eq(a_desc, b_desc)
+                _ => false
+            }
+            .CreateCommittedResource { device: a_device, resource: a_resource, heap_properties: a_heap_properties, heap_flags: a_heap_flags, desc: a_desc, initial_state: a_initial_state, clear_value: a_clear_value, gpu_va: a_gpu_va } => match rhs {
+                .CreateCommittedResource { device: b_device, resource: b_resource, heap_properties: b_heap_properties, heap_flags: b_heap_flags, desc: b_desc, initial_state: b_initial_state, clear_value: b_clear_value, gpu_va: b_gpu_va } => a_device == b_device && a_resource == b_resource && std.bytes.eq(a_heap_properties, b_heap_properties) && a_heap_flags == b_heap_flags && std.bytes.eq(a_desc, b_desc) && a_initial_state == b_initial_state && opt_blob_eq(a_clear_value, b_clear_value) && a_gpu_va == b_gpu_va
+                _ => false
+            }
+            .CreatePlacedResource { device: a_device, resource: a_resource, heap: a_heap, offset: a_offset, desc: a_desc, initial_state: a_initial_state, clear_value: a_clear_value, gpu_va: a_gpu_va } => match rhs {
+                .CreatePlacedResource { device: b_device, resource: b_resource, heap: b_heap, offset: b_offset, desc: b_desc, initial_state: b_initial_state, clear_value: b_clear_value, gpu_va: b_gpu_va } => a_device == b_device && a_resource == b_resource && a_heap == b_heap && a_offset == b_offset && std.bytes.eq(a_desc, b_desc) && a_initial_state == b_initial_state && opt_blob_eq(a_clear_value, b_clear_value) && a_gpu_va == b_gpu_va
+                _ => false
+            }
+            .CreateReservedResource { device: a_device, resource: a_resource, desc: a_desc, initial_state: a_initial_state, clear_value: a_clear_value, gpu_va: a_gpu_va } => match rhs {
+                .CreateReservedResource { device: b_device, resource: b_resource, desc: b_desc, initial_state: b_initial_state, clear_value: b_clear_value, gpu_va: b_gpu_va } => a_device == b_device && a_resource == b_resource && std.bytes.eq(a_desc, b_desc) && a_initial_state == b_initial_state && opt_blob_eq(a_clear_value, b_clear_value) && a_gpu_va == b_gpu_va
+                _ => false
+            }
+            .CreateRootSignature { device: a_device, root_signature: a_root_signature, blob: a_blob } => match rhs {
+                .CreateRootSignature { device: b_device, root_signature: b_root_signature, blob: b_blob } => a_device == b_device && a_root_signature == b_root_signature && std.bytes.eq(a_blob, b_blob)
+                _ => false
+            }
+            .CreateGraphicsPipelineState { device: a_device, pso: a_pso, desc: a_desc } => match rhs {
+                .CreateGraphicsPipelineState { device: b_device, pso: b_pso, desc: b_desc } => a_device == b_device && a_pso == b_pso && a_desc == b_desc
+                _ => false
+            }
+            .CreateComputePipelineState { device: a_device, pso: a_pso, root_signature: a_root_signature, cs: a_cs, flags: a_flags } => match rhs {
+                .CreateComputePipelineState { device: b_device, pso: b_pso, root_signature: b_root_signature, cs: b_cs, flags: b_flags } => a_device == b_device && a_pso == b_pso && a_root_signature == b_root_signature && std.bytes.eq(a_cs, b_cs) && a_flags == b_flags
+                _ => false
+            }
+            .CreateCommandSignature { device: a_device, signature: a_signature, root_signature: a_root_signature, byte_stride: a_byte_stride, arguments: a_arguments } => match rhs {
+                .CreateCommandSignature { device: b_device, signature: b_signature, root_signature: b_root_signature, byte_stride: b_byte_stride, arguments: b_arguments } => a_device == b_device && a_signature == b_signature && a_root_signature == b_root_signature && a_byte_stride == b_byte_stride && std.bytes.eq(a_arguments, b_arguments)
+                _ => false
+            }
+            .CreateFence { device: a_device, fence: a_fence, initial_value: a_initial_value, flags: a_flags } => match rhs {
+                .CreateFence { device: b_device, fence: b_fence, initial_value: b_initial_value, flags: b_flags } => a_device == b_device && a_fence == b_fence && a_initial_value == b_initial_value && a_flags == b_flags
+                _ => false
+            }
+            .CreateQueryHeap { device: a_device, heap: a_heap, desc: a_desc } => match rhs {
+                .CreateQueryHeap { device: b_device, heap: b_heap, desc: b_desc } => a_device == b_device && a_heap == b_heap && std.bytes.eq(a_desc, b_desc)
+                _ => false
+            }
+            .Release { object: a_object } => match rhs {
+                .Release { object: b_object } => a_object == b_object
+                _ => false
+            }
+            .CreateMeshPipelineState { device: a_device, pso: a_pso, amplification: a_amplification, mesh: a_mesh, desc: a_desc } => match rhs {
+                .CreateMeshPipelineState { device: b_device, pso: b_pso, amplification: b_amplification, mesh: b_mesh, desc: b_desc } => a_device == b_device && a_pso == b_pso && std.bytes.eq(a_amplification, b_amplification) && std.bytes.eq(a_mesh, b_mesh) && a_desc == b_desc
+                _ => false
+            }
+            .CreateStateObject { device: a_device, state_object: a_state_object, state_object_type: a_state_object_type, num_subobjects: a_num_subobjects, num_exports: a_num_exports, num_hit_groups: a_num_hit_groups } => match rhs {
+                .CreateStateObject { device: b_device, state_object: b_state_object, state_object_type: b_state_object_type, num_subobjects: b_num_subobjects, num_exports: b_num_exports, num_hit_groups: b_num_hit_groups } => a_device == b_device && a_state_object == b_state_object && a_state_object_type == b_state_object_type && a_num_subobjects == b_num_subobjects && a_num_exports == b_num_exports && a_num_hit_groups == b_num_hit_groups
+                _ => false
+            }
+            .AddToStateObject { device: a_device, state_object: a_state_object, base: a_base, state_object_type: a_state_object_type, num_subobjects: a_num_subobjects, num_exports: a_num_exports, num_hit_groups: a_num_hit_groups } => match rhs {
+                .AddToStateObject { device: b_device, state_object: b_state_object, base: b_base, state_object_type: b_state_object_type, num_subobjects: b_num_subobjects, num_exports: b_num_exports, num_hit_groups: b_num_hit_groups } => a_device == b_device && a_state_object == b_state_object && a_base == b_base && a_state_object_type == b_state_object_type && a_num_subobjects == b_num_subobjects && a_num_exports == b_num_exports && a_num_hit_groups == b_num_hit_groups
+                _ => false
+            }
+            .CreateShaderResourceView { resource: a_resource, desc: a_desc, dest: a_dest } => match rhs {
+                .CreateShaderResourceView { resource: b_resource, desc: b_desc, dest: b_dest } => a_resource == b_resource && opt_blob_eq(a_desc, b_desc) && a_dest == b_dest
+                _ => false
+            }
+            .CreateUnorderedAccessView { resource: a_resource, counter: a_counter, desc: a_desc, dest: a_dest } => match rhs {
+                .CreateUnorderedAccessView { resource: b_resource, counter: b_counter, desc: b_desc, dest: b_dest } => a_resource == b_resource && a_counter == b_counter && opt_blob_eq(a_desc, b_desc) && a_dest == b_dest
+                _ => false
+            }
+            .CreateRenderTargetView { resource: a_resource, desc: a_desc, dest: a_dest } => match rhs {
+                .CreateRenderTargetView { resource: b_resource, desc: b_desc, dest: b_dest } => a_resource == b_resource && opt_blob_eq(a_desc, b_desc) && a_dest == b_dest
+                _ => false
+            }
+            .CreateDepthStencilView { resource: a_resource, desc: a_desc, dest: a_dest } => match rhs {
+                .CreateDepthStencilView { resource: b_resource, desc: b_desc, dest: b_dest } => a_resource == b_resource && opt_blob_eq(a_desc, b_desc) && a_dest == b_dest
+                _ => false
+            }
+            .CreateConstantBufferView { buffer_location: a_buffer_location, size: a_size, dest: a_dest } => match rhs {
+                .CreateConstantBufferView { buffer_location: b_buffer_location, size: b_size, dest: b_dest } => a_buffer_location == b_buffer_location && a_size == b_size && a_dest == b_dest
+                _ => false
+            }
+            .CreateSampler { desc: a_desc, dest: a_dest } => match rhs {
+                .CreateSampler { desc: b_desc, dest: b_dest } => std.bytes.eq(a_desc, b_desc) && a_dest == b_dest
+                _ => false
+            }
+            .CopyDescriptorsSimple { count: a_count, dest: a_dest, src: a_src, heap_type: a_heap_type } => match rhs {
+                .CopyDescriptorsSimple { count: b_count, dest: b_dest, src: b_src, heap_type: b_heap_type } => a_count == b_count && a_dest == b_dest && a_src == b_src && a_heap_type == b_heap_type
+                _ => false
+            }
+            .CopyDescriptors { dest_ranges: a_dest_ranges, src_ranges: a_src_ranges, heap_type: a_heap_type } => match rhs {
+                .CopyDescriptors { dest_ranges: b_dest_ranges, src_ranges: b_src_ranges, heap_type: b_heap_type } => a_dest_ranges == b_dest_ranges && a_src_ranges == b_src_ranges && a_heap_type == b_heap_type
+                _ => false
+            }
+            .WriteResource { resource: a_resource, subresource: a_subresource, offset: a_offset, data: a_data } => match rhs {
+                .WriteResource { resource: b_resource, subresource: b_subresource, offset: b_offset, data: b_data } => a_resource == b_resource && a_subresource == b_subresource && a_offset == b_offset && std.bytes.eq(a_data, b_data)
+                _ => false
+            }
+            .Reset { list: a_list, allocator: a_allocator, pso: a_pso } => match rhs {
+                .Reset { list: b_list, allocator: b_allocator, pso: b_pso } => a_list == b_list && a_allocator == b_allocator && a_pso == b_pso
+                _ => false
+            }
+            .Close { list: a_list } => match rhs {
+                .Close { list: b_list } => a_list == b_list
+                _ => false
+            }
+            .ResourceBarrier { list: a_list, barriers: a_barriers } => match rhs {
+                .ResourceBarrier { list: b_list, barriers: b_barriers } => a_list == b_list && std.bytes.eq(a_barriers, b_barriers)
+                _ => false
+            }
+            .SetPipelineState { list: a_list, pso: a_pso } => match rhs {
+                .SetPipelineState { list: b_list, pso: b_pso } => a_list == b_list && a_pso == b_pso
+                _ => false
+            }
+            .SetGraphicsRootSignature { list: a_list, root_signature: a_root_signature } => match rhs {
+                .SetGraphicsRootSignature { list: b_list, root_signature: b_root_signature } => a_list == b_list && a_root_signature == b_root_signature
+                _ => false
+            }
+            .SetComputeRootSignature { list: a_list, root_signature: a_root_signature } => match rhs {
+                .SetComputeRootSignature { list: b_list, root_signature: b_root_signature } => a_list == b_list && a_root_signature == b_root_signature
+                _ => false
+            }
+            .SetDescriptorHeaps { list: a_list, heaps: a_heaps } => match rhs {
+                .SetDescriptorHeaps { list: b_list, heaps: b_heaps } => a_list == b_list && a_heaps == b_heaps
+                _ => false
+            }
+            .SetRootDescriptorTable { list: a_list, compute: a_compute, param: a_param, gpu_handle: a_gpu_handle } => match rhs {
+                .SetRootDescriptorTable { list: b_list, compute: b_compute, param: b_param, gpu_handle: b_gpu_handle } => a_list == b_list && a_compute == b_compute && a_param == b_param && a_gpu_handle == b_gpu_handle
+                _ => false
+            }
+            .SetRoot32BitConstants { list: a_list, compute: a_compute, param: a_param, dest_offset: a_dest_offset, values: a_values } => match rhs {
+                .SetRoot32BitConstants { list: b_list, compute: b_compute, param: b_param, dest_offset: b_dest_offset, values: b_values } => a_list == b_list && a_compute == b_compute && a_param == b_param && a_dest_offset == b_dest_offset && a_values == b_values
+                _ => false
+            }
+            .SetRootView { list: a_list, compute: a_compute, param: a_param, kind: a_kind, gpu_va: a_gpu_va } => match rhs {
+                .SetRootView { list: b_list, compute: b_compute, param: b_param, kind: b_kind, gpu_va: b_gpu_va } => a_list == b_list && a_compute == b_compute && a_param == b_param && a_kind == b_kind && a_gpu_va == b_gpu_va
+                _ => false
+            }
+            .IASetPrimitiveTopology { list: a_list, topology: a_topology } => match rhs {
+                .IASetPrimitiveTopology { list: b_list, topology: b_topology } => a_list == b_list && a_topology == b_topology
+                _ => false
+            }
+            .IASetVertexBuffers { list: a_list, start_slot: a_start_slot, views: a_views } => match rhs {
+                .IASetVertexBuffers { list: b_list, start_slot: b_start_slot, views: b_views } => a_list == b_list && a_start_slot == b_start_slot && std.bytes.eq(a_views, b_views)
+                _ => false
+            }
+            .IASetIndexBuffer { list: a_list, r#view: a_view } => match rhs {
+                .IASetIndexBuffer { list: b_list, r#view: b_view } => a_list == b_list && opt_blob_eq(a_view, b_view)
+                _ => false
+            }
+            .RSSetViewports { list: a_list, viewports: a_viewports } => match rhs {
+                .RSSetViewports { list: b_list, viewports: b_viewports } => a_list == b_list && std.bytes.eq(a_viewports, b_viewports)
+                _ => false
+            }
+            .RSSetScissorRects { list: a_list, rects: a_rects } => match rhs {
+                .RSSetScissorRects { list: b_list, rects: b_rects } => a_list == b_list && std.bytes.eq(a_rects, b_rects)
+                _ => false
+            }
+            .OMSetRenderTargets { list: a_list, rtvs: a_rtvs, dsv: a_dsv } => match rhs {
+                .OMSetRenderTargets { list: b_list, rtvs: b_rtvs, dsv: b_dsv } => a_list == b_list && a_rtvs == b_rtvs && a_dsv == b_dsv
+                _ => false
+            }
+            .OMSetBlendFactor { list: a_list, factor: a_factor } => match rhs {
+                .OMSetBlendFactor { list: b_list, factor: b_factor } => a_list == b_list && f32x4_eq(a_factor, b_factor)
+                _ => false
+            }
+            .OMSetStencilRef { list: a_list, stencil_ref: a_stencil_ref } => match rhs {
+                .OMSetStencilRef { list: b_list, stencil_ref: b_stencil_ref } => a_list == b_list && a_stencil_ref == b_stencil_ref
+                _ => false
+            }
+            .OMSetDepthBounds { list: a_list, min: a_min, max: a_max } => match rhs {
+                .OMSetDepthBounds { list: b_list, min: b_min, max: b_max } => a_list == b_list && a_min == b_min && a_max == b_max
+                _ => false
+            }
+            .OMSetFrontAndBackStencilRef { list: a_list, front: a_front, back: a_back } => match rhs {
+                .OMSetFrontAndBackStencilRef { list: b_list, front: b_front, back: b_back } => a_list == b_list && a_front == b_front && a_back == b_back
+                _ => false
+            }
+            .ClearRenderTargetView { list: a_list, rtv: a_rtv, color: a_color, rects: a_rects } => match rhs {
+                .ClearRenderTargetView { list: b_list, rtv: b_rtv, color: b_color, rects: b_rects } => a_list == b_list && a_rtv == b_rtv && f32x4_eq(a_color, b_color) && std.bytes.eq(a_rects, b_rects)
+                _ => false
+            }
+            .ClearDepthStencilView { list: a_list, dsv: a_dsv, flags: a_flags, depth: a_depth, stencil: a_stencil, rects: a_rects } => match rhs {
+                .ClearDepthStencilView { list: b_list, dsv: b_dsv, flags: b_flags, depth: b_depth, stencil: b_stencil, rects: b_rects } => a_list == b_list && a_dsv == b_dsv && a_flags == b_flags && a_depth == b_depth && a_stencil == b_stencil && std.bytes.eq(a_rects, b_rects)
+                _ => false
+            }
+            .ClearUnorderedAccessViewUint { list: a_list, gpu_handle: a_gpu_handle, cpu_handle: a_cpu_handle, resource: a_resource, values: a_values, rects: a_rects } => match rhs {
+                .ClearUnorderedAccessViewUint { list: b_list, gpu_handle: b_gpu_handle, cpu_handle: b_cpu_handle, resource: b_resource, values: b_values, rects: b_rects } => a_list == b_list && a_gpu_handle == b_gpu_handle && a_cpu_handle == b_cpu_handle && a_resource == b_resource && a_values == b_values && std.bytes.eq(a_rects, b_rects)
+                _ => false
+            }
+            .ClearUnorderedAccessViewFloat { list: a_list, gpu_handle: a_gpu_handle, cpu_handle: a_cpu_handle, resource: a_resource, values: a_values, rects: a_rects } => match rhs {
+                .ClearUnorderedAccessViewFloat { list: b_list, gpu_handle: b_gpu_handle, cpu_handle: b_cpu_handle, resource: b_resource, values: b_values, rects: b_rects } => a_list == b_list && a_gpu_handle == b_gpu_handle && a_cpu_handle == b_cpu_handle && a_resource == b_resource && f32x4_eq(a_values, b_values) && std.bytes.eq(a_rects, b_rects)
+                _ => false
+            }
+            .DiscardResource { list: a_list, resource: a_resource, r#region: a_region } => match rhs {
+                .DiscardResource { list: b_list, resource: b_resource, r#region: b_region } => a_list == b_list && a_resource == b_resource && opt_blob_eq(a_region, b_region)
+                _ => false
+            }
+            .DrawInstanced { list: a_list, vertex_count: a_vertex_count, instance_count: a_instance_count, start_vertex: a_start_vertex, start_instance: a_start_instance } => match rhs {
+                .DrawInstanced { list: b_list, vertex_count: b_vertex_count, instance_count: b_instance_count, start_vertex: b_start_vertex, start_instance: b_start_instance } => a_list == b_list && a_vertex_count == b_vertex_count && a_instance_count == b_instance_count && a_start_vertex == b_start_vertex && a_start_instance == b_start_instance
+                _ => false
+            }
+            .DrawIndexedInstanced { list: a_list, index_count: a_index_count, instance_count: a_instance_count, start_index: a_start_index, base_vertex: a_base_vertex, start_instance: a_start_instance } => match rhs {
+                .DrawIndexedInstanced { list: b_list, index_count: b_index_count, instance_count: b_instance_count, start_index: b_start_index, base_vertex: b_base_vertex, start_instance: b_start_instance } => a_list == b_list && a_index_count == b_index_count && a_instance_count == b_instance_count && a_start_index == b_start_index && a_base_vertex == b_base_vertex && a_start_instance == b_start_instance
+                _ => false
+            }
+            .Dispatch { list: a_list, x: a_x, y: a_y, z: a_z } => match rhs {
+                .Dispatch { list: b_list, x: b_x, y: b_y, z: b_z } => a_list == b_list && a_x == b_x && a_y == b_y && a_z == b_z
+                _ => false
+            }
+            .DispatchMesh { list: a_list, x: a_x, y: a_y, z: a_z } => match rhs {
+                .DispatchMesh { list: b_list, x: b_x, y: b_y, z: b_z } => a_list == b_list && a_x == b_x && a_y == b_y && a_z == b_z
+                _ => false
+            }
+            .ExecuteIndirect { list: a_list, signature: a_signature, max_count: a_max_count, args: a_args, args_offset: a_args_offset, count: a_count, count_offset: a_count_offset } => match rhs {
+                .ExecuteIndirect { list: b_list, signature: b_signature, max_count: b_max_count, args: b_args, args_offset: b_args_offset, count: b_count, count_offset: b_count_offset } => a_list == b_list && a_signature == b_signature && a_max_count == b_max_count && a_args == b_args && a_args_offset == b_args_offset && a_count == b_count && a_count_offset == b_count_offset
+                _ => false
+            }
+            .CopyBufferRegion { list: a_list, dst: a_dst, dst_offset: a_dst_offset, src: a_src, src_offset: a_src_offset, size: a_size } => match rhs {
+                .CopyBufferRegion { list: b_list, dst: b_dst, dst_offset: b_dst_offset, src: b_src, src_offset: b_src_offset, size: b_size } => a_list == b_list && a_dst == b_dst && a_dst_offset == b_dst_offset && a_src == b_src && a_src_offset == b_src_offset && a_size == b_size
+                _ => false
+            }
+            .CopyTextureRegion { list: a_list, dst: a_dst, dst_x: a_dst_x, dst_y: a_dst_y, dst_z: a_dst_z, src: a_src, src_box: a_src_box } => match rhs {
+                .CopyTextureRegion { list: b_list, dst: b_dst, dst_x: b_dst_x, dst_y: b_dst_y, dst_z: b_dst_z, src: b_src, src_box: b_src_box } => a_list == b_list && std.bytes.eq(a_dst, b_dst) && a_dst_x == b_dst_x && a_dst_y == b_dst_y && a_dst_z == b_dst_z && std.bytes.eq(a_src, b_src) && opt_blob_eq(a_src_box, b_src_box)
+                _ => false
+            }
+            .CopyResource { list: a_list, dst: a_dst, src: a_src } => match rhs {
+                .CopyResource { list: b_list, dst: b_dst, src: b_src } => a_list == b_list && a_dst == b_dst && a_src == b_src
+                _ => false
+            }
+            .ResolveSubresource { list: a_list, dst: a_dst, dst_sub: a_dst_sub, src: a_src, src_sub: a_src_sub, format: a_format } => match rhs {
+                .ResolveSubresource { list: b_list, dst: b_dst, dst_sub: b_dst_sub, src: b_src, src_sub: b_src_sub, format: b_format } => a_list == b_list && a_dst == b_dst && a_dst_sub == b_dst_sub && a_src == b_src && a_src_sub == b_src_sub && a_format == b_format
+                _ => false
+            }
+            .BeginQuery { list: a_list, heap: a_heap, query_type: a_query_type, index: a_index } => match rhs {
+                .BeginQuery { list: b_list, heap: b_heap, query_type: b_query_type, index: b_index } => a_list == b_list && a_heap == b_heap && a_query_type == b_query_type && a_index == b_index
+                _ => false
+            }
+            .EndQuery { list: a_list, heap: a_heap, query_type: a_query_type, index: a_index } => match rhs {
+                .EndQuery { list: b_list, heap: b_heap, query_type: b_query_type, index: b_index } => a_list == b_list && a_heap == b_heap && a_query_type == b_query_type && a_index == b_index
+                _ => false
+            }
+            .ResolveQueryData { list: a_list, heap: a_heap, query_type: a_query_type, start: a_start, count: a_count, dst: a_dst, dst_offset: a_dst_offset } => match rhs {
+                .ResolveQueryData { list: b_list, heap: b_heap, query_type: b_query_type, start: b_start, count: b_count, dst: b_dst, dst_offset: b_dst_offset } => a_list == b_list && a_heap == b_heap && a_query_type == b_query_type && a_start == b_start && a_count == b_count && a_dst == b_dst && a_dst_offset == b_dst_offset
+                _ => false
+            }
+            .BuildRaytracingAccelerationStructure { list: a_list, dest: a_dest, source: a_source, scratch: a_scratch, inputs_type: a_inputs_type, flags: a_flags, num_descs: a_num_descs, descs_layout: a_descs_layout, instances_va: a_instances_va, geometries: a_geometries, postbuild: a_postbuild } => match rhs {
+                .BuildRaytracingAccelerationStructure { list: b_list, dest: b_dest, source: b_source, scratch: b_scratch, inputs_type: b_inputs_type, flags: b_flags, num_descs: b_num_descs, descs_layout: b_descs_layout, instances_va: b_instances_va, geometries: b_geometries, postbuild: b_postbuild } => a_list == b_list && a_dest == b_dest && a_source == b_source && a_scratch == b_scratch && a_inputs_type == b_inputs_type && a_flags == b_flags && a_num_descs == b_num_descs && a_descs_layout == b_descs_layout && a_instances_va == b_instances_va && std.bytes.eq(a_geometries, b_geometries) && std.bytes.eq(a_postbuild, b_postbuild)
+                _ => false
+            }
+            .EmitRaytracingAccelerationStructurePostbuildInfo { list: a_list, dest_buffer: a_dest_buffer, info_type: a_info_type, sources: a_sources } => match rhs {
+                .EmitRaytracingAccelerationStructurePostbuildInfo { list: b_list, dest_buffer: b_dest_buffer, info_type: b_info_type, sources: b_sources } => a_list == b_list && a_dest_buffer == b_dest_buffer && a_info_type == b_info_type && a_sources == b_sources
+                _ => false
+            }
+            .CopyRaytracingAccelerationStructure { list: a_list, dest: a_dest, source: a_source, mode: a_mode } => match rhs {
+                .CopyRaytracingAccelerationStructure { list: b_list, dest: b_dest, source: b_source, mode: b_mode } => a_list == b_list && a_dest == b_dest && a_source == b_source && a_mode == b_mode
+                _ => false
+            }
+            .Marker { list: a_list, kind: a_kind, text: a_text } => match rhs {
+                .Marker { list: b_list, kind: b_kind, text: b_text } => a_list == b_list && a_kind == b_kind && a_text == b_text
+                _ => false
+            }
+            .SetPipelineState1 { list: a_list, state_object: a_state_object } => match rhs {
+                .SetPipelineState1 { list: b_list, state_object: b_state_object } => a_list == b_list && a_state_object == b_state_object
+                _ => false
+            }
+            .DispatchRays { list: a_list, width: a_width, height: a_height, depth: a_depth, desc: a_desc } => match rhs {
+                .DispatchRays { list: b_list, width: b_width, height: b_height, depth: b_depth, desc: b_desc } => a_list == b_list && a_width == b_width && a_height == b_height && a_depth == b_depth && std.bytes.eq(a_desc, b_desc)
+                _ => false
+            }
+            .ClearState { list: a_list, pso: a_pso } => match rhs {
+                .ClearState { list: b_list, pso: b_pso } => a_list == b_list && a_pso == b_pso
+                _ => false
+            }
+            .SetPredication { list: a_list, buffer: a_buffer, aligned_offset: a_aligned_offset, operation: a_operation } => match rhs {
+                .SetPredication { list: b_list, buffer: b_buffer, aligned_offset: b_aligned_offset, operation: b_operation } => a_list == b_list && a_buffer == b_buffer && a_aligned_offset == b_aligned_offset && a_operation == b_operation
+                _ => false
+            }
+            .ExecuteCommandLists { queue: a_queue, lists: a_lists } => match rhs {
+                .ExecuteCommandLists { queue: b_queue, lists: b_lists } => a_queue == b_queue && a_lists == b_lists
+                _ => false
+            }
+            .QueueSignal { queue: a_queue, fence: a_fence, value: a_value } => match rhs {
+                .QueueSignal { queue: b_queue, fence: b_fence, value: b_value } => a_queue == b_queue && a_fence == b_fence && a_value == b_value
+                _ => false
+            }
+            .QueueWait { queue: a_queue, fence: a_fence, value: a_value } => match rhs {
+                .QueueWait { queue: b_queue, fence: b_fence, value: b_value } => a_queue == b_queue && a_fence == b_fence && a_value == b_value
+                _ => false
+            }
+            .FenceSignal { fence: a_fence, value: a_value } => match rhs {
+                .FenceSignal { fence: b_fence, value: b_value } => a_fence == b_fence && a_value == b_value
+                _ => false
+            }
+            .CreateSwapChain { queue: a_queue, swapchain: a_swapchain, desc: a_desc } => match rhs {
+                .CreateSwapChain { queue: b_queue, swapchain: b_swapchain, desc: b_desc } => a_queue == b_queue && a_swapchain == b_swapchain && std.bytes.eq(a_desc, b_desc)
+                _ => false
+            }
+            .GetSwapChainBuffer { swapchain: a_swapchain, index: a_index, resource: a_resource } => match rhs {
+                .GetSwapChainBuffer { swapchain: b_swapchain, index: b_index, resource: b_resource } => a_swapchain == b_swapchain && a_index == b_index && a_resource == b_resource
+                _ => false
+            }
+            .ResizeBuffers { swapchain: a_swapchain, count: a_count, width: a_width, height: a_height, format: a_format, flags: a_flags } => match rhs {
+                .ResizeBuffers { swapchain: b_swapchain, count: b_count, width: b_width, height: b_height, format: b_format, flags: b_flags } => a_swapchain == b_swapchain && a_count == b_count && a_width == b_width && a_height == b_height && a_format == b_format && a_flags == b_flags
+                _ => false
+            }
+            .Present { swapchain: a_swapchain, sync_interval: a_sync_interval, flags: a_flags } => match rhs {
+                .Present { swapchain: b_swapchain, sync_interval: b_sync_interval, flags: b_flags } => a_swapchain == b_swapchain && a_sync_interval == b_sync_interval && a_flags == b_flags
+                _ => false
+            }
+            .FrameEnd { frame: a_frame } => match rhs {
+                .FrameEnd { frame: b_frame } => a_frame == b_frame
+                _ => false
+            }
+        }
+    }
+}
+
+priv fn push_call_fields(call: Call, mut out: str) {
+    out.push("{ ")
+    match call {
+        .CreateDevice { device, feature_level } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", feature_level: ")
+            std.text.push_u64(mut out, feature_level.to_u64())
+        }
+        .CreateCommandQueue { device, queue, desc } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", queue: ")
+            std.text.push_u64(mut out, queue)
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
+        }
+        .CreateCommandAllocator { device, allocator, list_type } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", allocator: ")
+            std.text.push_u64(mut out, allocator)
+            out.push(", list_type: ")
+            std.text.push_u64(mut out, list_type.to_u64())
+        }
+        .CreateCommandList { device, list, list_type, allocator, initial_pso } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", list_type: ")
+            std.text.push_u64(mut out, list_type.to_u64())
+            out.push(", allocator: ")
+            std.text.push_u64(mut out, allocator)
+            out.push(", initial_pso: ")
+            std.text.push_u64(mut out, initial_pso)
+        }
+        .CreateDescriptorHeap { device, heap, desc, cpu_start, gpu_start } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", heap: ")
+            std.text.push_u64(mut out, heap)
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
+            out.push(", cpu_start: ")
+            std.text.push_u64(mut out, cpu_start)
+            out.push(", gpu_start: ")
+            std.text.push_u64(mut out, gpu_start)
+        }
+        .CreateHeap { device, heap, desc } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", heap: ")
+            std.text.push_u64(mut out, heap)
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
+        }
+        .CreateCommittedResource { device, resource, heap_properties, heap_flags, desc, initial_state, clear_value, gpu_va } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", heap_properties: ")
+            push_blob_debug(mut out, heap_properties)
+            out.push(", heap_flags: ")
+            std.text.push_u64(mut out, heap_flags.to_u64())
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
+            out.push(", initial_state: ")
+            std.text.push_u64(mut out, initial_state.to_u64())
+            out.push(", clear_value: ")
+            push_opt_blob_debug(mut out, clear_value)
+            out.push(", gpu_va: ")
+            std.text.push_u64(mut out, gpu_va)
+        }
+        .CreatePlacedResource { device, resource, heap, offset, desc, initial_state, clear_value, gpu_va } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", heap: ")
+            std.text.push_u64(mut out, heap)
+            out.push(", offset: ")
+            std.text.push_u64(mut out, offset)
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
+            out.push(", initial_state: ")
+            std.text.push_u64(mut out, initial_state.to_u64())
+            out.push(", clear_value: ")
+            push_opt_blob_debug(mut out, clear_value)
+            out.push(", gpu_va: ")
+            std.text.push_u64(mut out, gpu_va)
+        }
+        .CreateReservedResource { device, resource, desc, initial_state, clear_value, gpu_va } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
+            out.push(", initial_state: ")
+            std.text.push_u64(mut out, initial_state.to_u64())
+            out.push(", clear_value: ")
+            push_opt_blob_debug(mut out, clear_value)
+            out.push(", gpu_va: ")
+            std.text.push_u64(mut out, gpu_va)
+        }
+        .CreateRootSignature { device, root_signature, blob } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", root_signature: ")
+            std.text.push_u64(mut out, root_signature)
+            out.push(", blob: ")
+            push_blob_debug(mut out, blob)
+        }
+        .CreateGraphicsPipelineState { device, pso, desc } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", pso: ")
+            std.text.push_u64(mut out, pso)
+            out.push(", desc: ")
+            push_graphics_pipeline_debug(mut out, desc)
+        }
+        .CreateComputePipelineState { device, pso, root_signature, cs, flags } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", pso: ")
+            std.text.push_u64(mut out, pso)
+            out.push(", root_signature: ")
+            std.text.push_u64(mut out, root_signature)
+            out.push(", cs: ")
+            push_blob_debug(mut out, cs)
+            out.push(", flags: ")
+            std.text.push_u64(mut out, flags.to_u64())
+        }
+        .CreateCommandSignature { device, signature, root_signature, byte_stride, arguments } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", signature: ")
+            std.text.push_u64(mut out, signature)
+            out.push(", root_signature: ")
+            std.text.push_u64(mut out, root_signature)
+            out.push(", byte_stride: ")
+            std.text.push_u64(mut out, byte_stride.to_u64())
+            out.push(", arguments: ")
+            push_blob_debug(mut out, arguments)
+        }
+        .CreateFence { device, fence, initial_value, flags } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", fence: ")
+            std.text.push_u64(mut out, fence)
+            out.push(", initial_value: ")
+            std.text.push_u64(mut out, initial_value)
+            out.push(", flags: ")
+            std.text.push_u64(mut out, flags.to_u64())
+        }
+        .CreateQueryHeap { device, heap, desc } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", heap: ")
+            std.text.push_u64(mut out, heap)
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
+        }
+        .Release { object } => {
+            out.push("object: ")
+            std.text.push_u64(mut out, object)
+        }
+        .CreateMeshPipelineState { device, pso, amplification, mesh, desc } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", pso: ")
+            std.text.push_u64(mut out, pso)
+            out.push(", amplification: ")
+            push_blob_debug(mut out, amplification)
+            out.push(", mesh: ")
+            push_blob_debug(mut out, mesh)
+            out.push(", desc: ")
+            push_graphics_pipeline_debug(mut out, desc)
+        }
+        .CreateStateObject { device, state_object, state_object_type, num_subobjects, num_exports, num_hit_groups } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", state_object: ")
+            std.text.push_u64(mut out, state_object)
+            out.push(", state_object_type: ")
+            std.text.push_u64(mut out, state_object_type.to_u64())
+            out.push(", num_subobjects: ")
+            std.text.push_u64(mut out, num_subobjects.to_u64())
+            out.push(", num_exports: ")
+            std.text.push_u64(mut out, num_exports.to_u64())
+            out.push(", num_hit_groups: ")
+            std.text.push_u64(mut out, num_hit_groups.to_u64())
+        }
+        .AddToStateObject { device, state_object, base, state_object_type, num_subobjects, num_exports, num_hit_groups } => {
+            out.push("device: ")
+            std.text.push_u64(mut out, device)
+            out.push(", state_object: ")
+            std.text.push_u64(mut out, state_object)
+            out.push(", base: ")
+            std.text.push_u64(mut out, base)
+            out.push(", state_object_type: ")
+            std.text.push_u64(mut out, state_object_type.to_u64())
+            out.push(", num_subobjects: ")
+            std.text.push_u64(mut out, num_subobjects.to_u64())
+            out.push(", num_exports: ")
+            std.text.push_u64(mut out, num_exports.to_u64())
+            out.push(", num_hit_groups: ")
+            std.text.push_u64(mut out, num_hit_groups.to_u64())
+        }
+        .CreateShaderResourceView { resource, desc, dest } => {
+            out.push("resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", desc: ")
+            push_opt_blob_debug(mut out, desc)
+            out.push(", dest: ")
+            std.text.push_u64(mut out, dest)
+        }
+        .CreateUnorderedAccessView { resource, counter, desc, dest } => {
+            out.push("resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", counter: ")
+            std.text.push_u64(mut out, counter)
+            out.push(", desc: ")
+            push_opt_blob_debug(mut out, desc)
+            out.push(", dest: ")
+            std.text.push_u64(mut out, dest)
+        }
+        .CreateRenderTargetView { resource, desc, dest } => {
+            out.push("resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", desc: ")
+            push_opt_blob_debug(mut out, desc)
+            out.push(", dest: ")
+            std.text.push_u64(mut out, dest)
+        }
+        .CreateDepthStencilView { resource, desc, dest } => {
+            out.push("resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", desc: ")
+            push_opt_blob_debug(mut out, desc)
+            out.push(", dest: ")
+            std.text.push_u64(mut out, dest)
+        }
+        .CreateConstantBufferView { buffer_location, size, dest } => {
+            out.push("buffer_location: ")
+            std.text.push_u64(mut out, buffer_location)
+            out.push(", size: ")
+            std.text.push_u64(mut out, size.to_u64())
+            out.push(", dest: ")
+            std.text.push_u64(mut out, dest)
+        }
+        .CreateSampler { desc, dest } => {
+            out.push("desc: ")
+            push_blob_debug(mut out, desc)
+            out.push(", dest: ")
+            std.text.push_u64(mut out, dest)
+        }
+        .CopyDescriptorsSimple { count, dest, src, heap_type } => {
+            out.push("count: ")
+            std.text.push_u64(mut out, count.to_u64())
+            out.push(", dest: ")
+            std.text.push_u64(mut out, dest)
+            out.push(", src: ")
+            std.text.push_u64(mut out, src)
+            out.push(", heap_type: ")
+            std.text.push_u64(mut out, heap_type.to_u64())
+        }
+        .CopyDescriptors { dest_ranges, src_ranges, heap_type } => {
+            out.push("dest_ranges: ")
+            push_u64s_debug(mut out, dest_ranges)
+            out.push(", src_ranges: ")
+            push_u64s_debug(mut out, src_ranges)
+            out.push(", heap_type: ")
+            std.text.push_u64(mut out, heap_type.to_u64())
+        }
+        .WriteResource { resource, subresource, offset, data } => {
+            out.push("resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", subresource: ")
+            std.text.push_u64(mut out, subresource.to_u64())
+            out.push(", offset: ")
+            std.text.push_u64(mut out, offset)
+            out.push(", data: ")
+            push_blob_debug(mut out, data)
+        }
+        .Reset { list, allocator, pso } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", allocator: ")
+            std.text.push_u64(mut out, allocator)
+            out.push(", pso: ")
+            std.text.push_u64(mut out, pso)
+        }
+        .Close { list } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+        }
+        .ResourceBarrier { list, barriers } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", barriers: ")
+            push_blob_debug(mut out, barriers)
+        }
+        .SetPipelineState { list, pso } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", pso: ")
+            std.text.push_u64(mut out, pso)
+        }
+        .SetGraphicsRootSignature { list, root_signature } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", root_signature: ")
+            std.text.push_u64(mut out, root_signature)
+        }
+        .SetComputeRootSignature { list, root_signature } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", root_signature: ")
+            std.text.push_u64(mut out, root_signature)
+        }
+        .SetDescriptorHeaps { list, heaps } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", heaps: ")
+            push_u64s_debug(mut out, heaps)
+        }
+        .SetRootDescriptorTable { list, compute, param, gpu_handle } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", compute: ")
+            std.text.push_bool(mut out, compute)
+            out.push(", param: ")
+            std.text.push_u64(mut out, param.to_u64())
+            out.push(", gpu_handle: ")
+            std.text.push_u64(mut out, gpu_handle)
+        }
+        .SetRoot32BitConstants { list, compute, param, dest_offset, values } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", compute: ")
+            std.text.push_bool(mut out, compute)
+            out.push(", param: ")
+            std.text.push_u64(mut out, param.to_u64())
+            out.push(", dest_offset: ")
+            std.text.push_u64(mut out, dest_offset.to_u64())
+            out.push(", values: ")
+            push_u32s_debug(mut out, values)
+        }
+        .SetRootView { list, compute, param, kind, gpu_va } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", compute: ")
+            std.text.push_bool(mut out, compute)
+            out.push(", param: ")
+            std.text.push_u64(mut out, param.to_u64())
+            out.push(", kind: ")
+            std.text.push_u64(mut out, kind.to_u64())
+            out.push(", gpu_va: ")
+            std.text.push_u64(mut out, gpu_va)
+        }
+        .IASetPrimitiveTopology { list, topology } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", topology: ")
+            std.text.push_u64(mut out, topology.to_u64())
+        }
+        .IASetVertexBuffers { list, start_slot, views } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", start_slot: ")
+            std.text.push_u64(mut out, start_slot.to_u64())
+            out.push(", views: ")
+            push_blob_debug(mut out, views)
+        }
+        .IASetIndexBuffer { list, r#view } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", view: ")
+            push_opt_blob_debug(mut out, r#view)
+        }
+        .RSSetViewports { list, viewports } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", viewports: ")
+            push_blob_debug(mut out, viewports)
+        }
+        .RSSetScissorRects { list, rects } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", rects: ")
+            push_blob_debug(mut out, rects)
+        }
+        .OMSetRenderTargets { list, rtvs, dsv } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", rtvs: ")
+            push_u64s_debug(mut out, rtvs)
+            out.push(", dsv: ")
+            std.text.push_u64(mut out, dsv)
+        }
+        .OMSetBlendFactor { list, factor } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", factor: ")
+            push_f32x4_debug(mut out, factor)
+        }
+        .OMSetStencilRef { list, stencil_ref } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", stencil_ref: ")
+            std.text.push_u64(mut out, stencil_ref.to_u64())
+        }
+        .OMSetDepthBounds { list, min, max } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", min: ")
+            push_f32_debug(mut out, min)
+            out.push(", max: ")
+            push_f32_debug(mut out, max)
+        }
+        .OMSetFrontAndBackStencilRef { list, front, back } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", front: ")
+            std.text.push_u64(mut out, front.to_u64())
+            out.push(", back: ")
+            std.text.push_u64(mut out, back.to_u64())
+        }
+        .ClearRenderTargetView { list, rtv, color, rects } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", rtv: ")
+            std.text.push_u64(mut out, rtv)
+            out.push(", color: ")
+            push_f32x4_debug(mut out, color)
+            out.push(", rects: ")
+            push_blob_debug(mut out, rects)
+        }
+        .ClearDepthStencilView { list, dsv, flags, depth, stencil, rects } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", dsv: ")
+            std.text.push_u64(mut out, dsv)
+            out.push(", flags: ")
+            std.text.push_u64(mut out, flags.to_u64())
+            out.push(", depth: ")
+            push_f32_debug(mut out, depth)
+            out.push(", stencil: ")
+            std.text.push_u64(mut out, stencil.to_u64())
+            out.push(", rects: ")
+            push_blob_debug(mut out, rects)
+        }
+        .ClearUnorderedAccessViewUint { list, gpu_handle, cpu_handle, resource, values, rects } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", gpu_handle: ")
+            std.text.push_u64(mut out, gpu_handle)
+            out.push(", cpu_handle: ")
+            std.text.push_u64(mut out, cpu_handle)
+            out.push(", resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", values: ")
+            push_u32s_debug(mut out, values)
+            out.push(", rects: ")
+            push_blob_debug(mut out, rects)
+        }
+        .ClearUnorderedAccessViewFloat { list, gpu_handle, cpu_handle, resource, values, rects } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", gpu_handle: ")
+            std.text.push_u64(mut out, gpu_handle)
+            out.push(", cpu_handle: ")
+            std.text.push_u64(mut out, cpu_handle)
+            out.push(", resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", values: ")
+            push_f32x4_debug(mut out, values)
+            out.push(", rects: ")
+            push_blob_debug(mut out, rects)
+        }
+        .DiscardResource { list, resource, r#region } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", resource: ")
+            std.text.push_u64(mut out, resource)
+            out.push(", region: ")
+            push_opt_blob_debug(mut out, r#region)
+        }
+        .DrawInstanced { list, vertex_count, instance_count, start_vertex, start_instance } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", vertex_count: ")
+            std.text.push_u64(mut out, vertex_count.to_u64())
+            out.push(", instance_count: ")
+            std.text.push_u64(mut out, instance_count.to_u64())
+            out.push(", start_vertex: ")
+            std.text.push_u64(mut out, start_vertex.to_u64())
+            out.push(", start_instance: ")
+            std.text.push_u64(mut out, start_instance.to_u64())
+        }
+        .DrawIndexedInstanced { list, index_count, instance_count, start_index, base_vertex, start_instance } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", index_count: ")
+            std.text.push_u64(mut out, index_count.to_u64())
+            out.push(", instance_count: ")
+            std.text.push_u64(mut out, instance_count.to_u64())
+            out.push(", start_index: ")
+            std.text.push_u64(mut out, start_index.to_u64())
+            out.push(", base_vertex: ")
+            std.text.push_i64(mut out, base_vertex.to_i64())
+            out.push(", start_instance: ")
+            std.text.push_u64(mut out, start_instance.to_u64())
+        }
+        .Dispatch { list, x, y, z } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", x: ")
+            std.text.push_u64(mut out, x.to_u64())
+            out.push(", y: ")
+            std.text.push_u64(mut out, y.to_u64())
+            out.push(", z: ")
+            std.text.push_u64(mut out, z.to_u64())
+        }
+        .DispatchMesh { list, x, y, z } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", x: ")
+            std.text.push_u64(mut out, x.to_u64())
+            out.push(", y: ")
+            std.text.push_u64(mut out, y.to_u64())
+            out.push(", z: ")
+            std.text.push_u64(mut out, z.to_u64())
+        }
+        .ExecuteIndirect { list, signature, max_count, args, args_offset, count, count_offset } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", signature: ")
+            std.text.push_u64(mut out, signature)
+            out.push(", max_count: ")
+            std.text.push_u64(mut out, max_count.to_u64())
+            out.push(", args: ")
+            std.text.push_u64(mut out, args)
+            out.push(", args_offset: ")
+            std.text.push_u64(mut out, args_offset)
+            out.push(", count: ")
+            std.text.push_u64(mut out, count)
+            out.push(", count_offset: ")
+            std.text.push_u64(mut out, count_offset)
+        }
+        .CopyBufferRegion { list, dst, dst_offset, src, src_offset, size } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", dst: ")
+            std.text.push_u64(mut out, dst)
+            out.push(", dst_offset: ")
+            std.text.push_u64(mut out, dst_offset)
+            out.push(", src: ")
+            std.text.push_u64(mut out, src)
+            out.push(", src_offset: ")
+            std.text.push_u64(mut out, src_offset)
+            out.push(", size: ")
+            std.text.push_u64(mut out, size)
+        }
+        .CopyTextureRegion { list, dst, dst_x, dst_y, dst_z, src, src_box } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", dst: ")
+            push_blob_debug(mut out, dst)
+            out.push(", dst_x: ")
+            std.text.push_u64(mut out, dst_x.to_u64())
+            out.push(", dst_y: ")
+            std.text.push_u64(mut out, dst_y.to_u64())
+            out.push(", dst_z: ")
+            std.text.push_u64(mut out, dst_z.to_u64())
+            out.push(", src: ")
+            push_blob_debug(mut out, src)
+            out.push(", src_box: ")
+            push_opt_blob_debug(mut out, src_box)
+        }
+        .CopyResource { list, dst, src } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", dst: ")
+            std.text.push_u64(mut out, dst)
+            out.push(", src: ")
+            std.text.push_u64(mut out, src)
+        }
+        .ResolveSubresource { list, dst, dst_sub, src, src_sub, format } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", dst: ")
+            std.text.push_u64(mut out, dst)
+            out.push(", dst_sub: ")
+            std.text.push_u64(mut out, dst_sub.to_u64())
+            out.push(", src: ")
+            std.text.push_u64(mut out, src)
+            out.push(", src_sub: ")
+            std.text.push_u64(mut out, src_sub.to_u64())
+            out.push(", format: ")
+            std.text.push_u64(mut out, format.to_u64())
+        }
+        .BeginQuery { list, heap, query_type, index } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", heap: ")
+            std.text.push_u64(mut out, heap)
+            out.push(", query_type: ")
+            std.text.push_u64(mut out, query_type.to_u64())
+            out.push(", index: ")
+            std.text.push_u64(mut out, index.to_u64())
+        }
+        .EndQuery { list, heap, query_type, index } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", heap: ")
+            std.text.push_u64(mut out, heap)
+            out.push(", query_type: ")
+            std.text.push_u64(mut out, query_type.to_u64())
+            out.push(", index: ")
+            std.text.push_u64(mut out, index.to_u64())
+        }
+        .ResolveQueryData { list, heap, query_type, start, count, dst, dst_offset } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", heap: ")
+            std.text.push_u64(mut out, heap)
+            out.push(", query_type: ")
+            std.text.push_u64(mut out, query_type.to_u64())
+            out.push(", start: ")
+            std.text.push_u64(mut out, start.to_u64())
+            out.push(", count: ")
+            std.text.push_u64(mut out, count.to_u64())
+            out.push(", dst: ")
+            std.text.push_u64(mut out, dst)
+            out.push(", dst_offset: ")
+            std.text.push_u64(mut out, dst_offset)
+        }
+        .BuildRaytracingAccelerationStructure { list, dest, source, scratch, inputs_type, flags, num_descs, descs_layout, instances_va, geometries, postbuild } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", dest: ")
+            std.text.push_u64(mut out, dest)
+            out.push(", source: ")
+            std.text.push_u64(mut out, source)
+            out.push(", scratch: ")
+            std.text.push_u64(mut out, scratch)
+            out.push(", inputs_type: ")
+            std.text.push_u64(mut out, inputs_type.to_u64())
+            out.push(", flags: ")
+            std.text.push_u64(mut out, flags.to_u64())
+            out.push(", num_descs: ")
+            std.text.push_u64(mut out, num_descs.to_u64())
+            out.push(", descs_layout: ")
+            std.text.push_u64(mut out, descs_layout.to_u64())
+            out.push(", instances_va: ")
+            std.text.push_u64(mut out, instances_va)
+            out.push(", geometries: ")
+            push_blob_debug(mut out, geometries)
+            out.push(", postbuild: ")
+            push_blob_debug(mut out, postbuild)
+        }
+        .EmitRaytracingAccelerationStructurePostbuildInfo { list, dest_buffer, info_type, sources } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", dest_buffer: ")
+            std.text.push_u64(mut out, dest_buffer)
+            out.push(", info_type: ")
+            std.text.push_u64(mut out, info_type.to_u64())
+            out.push(", sources: ")
+            push_u64s_debug(mut out, sources)
+        }
+        .CopyRaytracingAccelerationStructure { list, dest, source, mode } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", dest: ")
+            std.text.push_u64(mut out, dest)
+            out.push(", source: ")
+            std.text.push_u64(mut out, source)
+            out.push(", mode: ")
+            std.text.push_u64(mut out, mode.to_u64())
+        }
+        .Marker { list, kind, text } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", kind: ")
+            std.text.push_u64(mut out, kind.to_u64())
+            out.push(", text: ")
+            std.text.push_quoted(mut out, text)
+        }
+        .SetPipelineState1 { list, state_object } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", state_object: ")
+            std.text.push_u64(mut out, state_object)
+        }
+        .DispatchRays { list, width, height, depth, desc } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", width: ")
+            std.text.push_u64(mut out, width.to_u64())
+            out.push(", height: ")
+            std.text.push_u64(mut out, height.to_u64())
+            out.push(", depth: ")
+            std.text.push_u64(mut out, depth.to_u64())
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
+        }
+        .ClearState { list, pso } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", pso: ")
+            std.text.push_u64(mut out, pso)
+        }
+        .SetPredication { list, buffer, aligned_offset, operation } => {
+            out.push("list: ")
+            std.text.push_u64(mut out, list)
+            out.push(", buffer: ")
+            std.text.push_u64(mut out, buffer)
+            out.push(", aligned_offset: ")
+            std.text.push_u64(mut out, aligned_offset)
+            out.push(", operation: ")
+            std.text.push_u64(mut out, operation.to_u64())
+        }
+        .ExecuteCommandLists { queue, lists } => {
+            out.push("queue: ")
+            std.text.push_u64(mut out, queue)
+            out.push(", lists: ")
+            push_u64s_debug(mut out, lists)
+        }
+        .QueueSignal { queue, fence, value } => {
+            out.push("queue: ")
+            std.text.push_u64(mut out, queue)
+            out.push(", fence: ")
+            std.text.push_u64(mut out, fence)
+            out.push(", value: ")
+            std.text.push_u64(mut out, value)
+        }
+        .QueueWait { queue, fence, value } => {
+            out.push("queue: ")
+            std.text.push_u64(mut out, queue)
+            out.push(", fence: ")
+            std.text.push_u64(mut out, fence)
+            out.push(", value: ")
+            std.text.push_u64(mut out, value)
+        }
+        .FenceSignal { fence, value } => {
+            out.push("fence: ")
+            std.text.push_u64(mut out, fence)
+            out.push(", value: ")
+            std.text.push_u64(mut out, value)
+        }
+        .CreateSwapChain { queue, swapchain, desc } => {
+            out.push("queue: ")
+            std.text.push_u64(mut out, queue)
+            out.push(", swapchain: ")
+            std.text.push_u64(mut out, swapchain)
+            out.push(", desc: ")
+            push_blob_debug(mut out, desc)
+        }
+        .GetSwapChainBuffer { swapchain, index, resource } => {
+            out.push("swapchain: ")
+            std.text.push_u64(mut out, swapchain)
+            out.push(", index: ")
+            std.text.push_u64(mut out, index.to_u64())
+            out.push(", resource: ")
+            std.text.push_u64(mut out, resource)
+        }
+        .ResizeBuffers { swapchain, count, width, height, format, flags } => {
+            out.push("swapchain: ")
+            std.text.push_u64(mut out, swapchain)
+            out.push(", count: ")
+            std.text.push_u64(mut out, count.to_u64())
+            out.push(", width: ")
+            std.text.push_u64(mut out, width.to_u64())
+            out.push(", height: ")
+            std.text.push_u64(mut out, height.to_u64())
+            out.push(", format: ")
+            std.text.push_u64(mut out, format.to_u64())
+            out.push(", flags: ")
+            std.text.push_u64(mut out, flags.to_u64())
+        }
+        .Present { swapchain, sync_interval, flags } => {
+            out.push("swapchain: ")
+            std.text.push_u64(mut out, swapchain)
+            out.push(", sync_interval: ")
+            std.text.push_u64(mut out, sync_interval.to_u64())
+            out.push(", flags: ")
+            std.text.push_u64(mut out, flags.to_u64())
+        }
+        .FrameEnd { frame } => {
+            out.push("frame: ")
+            std.text.push_u64(mut out, frame)
+        }
+    }
+    out.push(" }")
+}
