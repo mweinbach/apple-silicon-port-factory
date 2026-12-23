@@ -1,0 +1,1115 @@
+/// Pure unit tests and live Metal 4 GPU tests for `d3d12_pipeline`.
+namespace d3d12_pipeline
+
+// ---------------------------------------------------------------------------
+// Shared test helpers (device & minimal SM 5.0 DXBC container builders)
+// ---------------------------------------------------------------------------
+
+priv fn open_metal_device() -> port_metal4.Device needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    try { port_metal4.create_default_device()? } catch { e => fail err_from_metal(e) }
+}
+
+priv struct TestSigRow {
+    name: str
+    idx: u32
+    sys: u32
+    ty: u32
+    reg: u32
+    mask: u8
+    rw: u8
+}
+
+priv fn build_shex(version: u32, body: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((body.len() + 2) * 4)
+    out.push_u32_le(version)
+    out.push_u32_le(body.len().to_u32() + 2u32)
+    for w in body {
+        out.push_u32_le(w)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_signature(rows: [TestSigRow]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rows.len().to_u32())
+    out.push_u32_le(8u32)
+    let names = std.bytes.Bytes.new()
+    for r in rows {
+        let off = 8u64 + 24u64 * rows.len() + names.len()
+        out.push_u32_le(off.to_u32())
+        out.push_u32_le(r.idx)
+        out.push_u32_le(r.sys)
+        out.push_u32_le(r.ty)
+        out.push_u32_le(r.reg)
+        out.push_u32_le(r.mask.to_u32() | (r.rw.to_u32() << 8))
+        names.push_str(r.name)
+        names.push_byte(0u8)
+    }
+    out.push_bytes(names.view_of())
+    while (out.len() % 4) != 0 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_dxbc_shader(
+    profile: u32,
+    inputs: [TestSigRow],
+    outputs: [TestSigRow],
+    body: [u32],
+) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let code = build_shex(profile, body)
+    let isgn = build_signature(inputs)
+    let osgn = build_signature(outputs)
+    let part = if (profile & 0xFFu32) < 0x50u32 { dxbc_core.FOURCC_SHDR } else { dxbc_core.FOURCC_SHEX }
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, isgn)?
+    b.push(dxbc_core.FOURCC_OSGN, osgn)?
+    b.push(part, code)?
+    b.finish()?
+}
+
+priv fn sample_dxbc_vs() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let pos = TestSigRow { name: "POSITION", idx: 0, sys: 0, ty: 3, reg: 0, mask: 15, rw: 15 }
+    let clip = TestSigRow { name: "SV_Position", idx: 0, sys: 1, ty: 3, reg: 0, mask: 15, rw: 0 }
+    build_dxbc_shader(
+        0x10050u32,
+        [pos],
+        [clip],
+        [
+            0x0300005fu32, 0x1010f2u32, 0u32,
+            0x04000067u32, 0x1020f2u32, 0u32, 1u32,
+            0x05000036u32, 0x1020f2u32, 0u32, 0x101e46u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn sample_dxbc_ps() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let color = TestSigRow { name: "SV_Target", idx: 0, sys: 0, ty: 3, reg: 0, mask: 15, rw: 0 }
+    build_dxbc_shader(
+        0x50u32,
+        [],
+        [color],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x03000065u32, 0x1020f2u32, 0u32,
+            0x06000036u32, 0x1020f2u32, 0u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn sample_dxbc_cs() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    // SM 5.0 compute shader: dcl_thread_group 64, 1, 1; reads cb0[0], writes typed float uav u0.
+    build_dxbc_shader(
+        0x50050u32,
+        [],
+        [],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x0400089cu32, 0x11e000u32, 0u32, 0x5555u32,
+            0x0200005fu32, 0x20012u32, 0x0400009bu32, 64u32, 1u32, 1u32,
+            0x070000a4u32, 0x11e0f2u32, 0u32, 0x20006u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn mk_range(rt: dxbc_core.DescriptorRangeType, base: u32, count: u32, off: u32) -> dxbc_core.DescriptorRange {
+    dxbc_core.DescriptorRange {
+        range_type: rt
+        num_descriptors: count
+        base_shader_register: base
+        register_space: 0
+        flags: 0
+        offset_in_descriptors_from_table_start: off
+    }
+}
+
+priv fn sample_graphics_root() -> dxbc_core.RootSignatureDesc {
+    let app = dxbc_core.DESCRIPTOR_RANGE_OFFSET_APPEND
+    dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_VERTEX
+                kind: .DescriptorTable([mk_range(.Cbv, 0, 14, app), mk_range(.Srv, 0, 128, app)])
+            },
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_PIXEL
+                kind: .DescriptorTable([
+                    mk_range(.Cbv, 0, 14, app),
+                    mk_range(.Srv, 0, 128, app),
+                    mk_range(.Uav, 0, 8, app),
+                ])
+            },
+        ]
+        static_samplers: []
+    }
+}
+
+priv fn sample_compute_root() -> dxbc_core.RootSignatureDesc {
+    let app = dxbc_core.DESCRIPTOR_RANGE_OFFSET_APPEND
+    dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_ALL
+                kind: .DescriptorTable([
+                    mk_range(.Cbv, 0, 14, app),
+                    mk_range(.Srv, 0, 128, app),
+                    mk_range(.Uav, 0, 8, app),
+                ])
+            },
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_ALL
+                kind: .DescriptorTable([mk_range(.Sampler, 0, 16, app)])
+            },
+        ]
+        static_samplers: []
+    }
+}
+
+priv const SIMPLE_VS_MSL: str = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_main(uint vid [[vertex_id]]) {\n    float2 p[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };\n    return float4(p[vid], 0.5, 1.0);\n}\n"
+priv const VOID_VS_MSL: str = "#include <metal_stdlib>\nusing namespace metal;\nvertex void vs_void(uint vid [[vertex_id]]) { (void)vid; }\n"
+priv const SIMPLE_PS_MSL: str = "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 ps_main() { return float4(0.2, 0.8, 0.4, 0.5); }\n"
+priv const SIMPLE_CS_MSL: str = "#include <metal_stdlib>\nusing namespace metal;\nkernel void cs_main(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {\n    out[tid] = tid;\n}\n"
+priv const STAGEIN_VS_MSL: str = "#include <metal_stdlib>\nusing namespace metal;\nstruct VIn { float3 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; };\nvertex float4 vs_in(VIn in [[stage_in]]) {\n    return float4(in.pos, in.uv.x + 1.0);\n}\n"
+
+// ---------------------------------------------------------------------------
+// 1. State ABI & translation tests
+// ---------------------------------------------------------------------------
+
+test "d3d12 state abi struct sizes match windows x64" {
+    assert std.mem.size_of<RenderTargetBlendDesc>() == RT_BLEND_DESC_SIZE
+    assert std.mem.size_of<BlendDesc>() == BLEND_DESC_SIZE
+    assert std.mem.size_of<RasterizerDesc>() == RASTERIZER_DESC_SIZE
+    assert std.mem.size_of<RasterizerDesc1>() == RASTERIZER_DESC1_SIZE
+    assert std.mem.size_of<RasterizerDesc2>() == RASTERIZER_DESC2_SIZE
+    assert std.mem.size_of<DepthStencilOpDesc>() == DEPTH_STENCIL_OP_DESC_SIZE
+    assert std.mem.size_of<DepthStencilOpDesc1>() == DEPTH_STENCIL_OP_DESC1_SIZE
+    assert std.mem.size_of<D3dDepthStencilDesc>() == D3D_DEPTH_STENCIL_DESC_SIZE
+    assert std.mem.size_of<D3dDepthStencilDesc1>() == D3D_DEPTH_STENCIL_DESC1_SIZE
+    assert std.mem.size_of<D3dDepthStencilDesc2>() == D3D_DEPTH_STENCIL_DESC2_SIZE
+    assert std.mem.size_of<PipelineStoreStats>() == 64
+}
+
+test "blend state translation validation and mrt integer sanitization" {
+    assert d3d_blend_factor(BLEND_SRC_ALPHA) == .Some(MTL_BLEND_SRC_ALPHA)
+    assert d3d_blend_factor(BLEND_INV_SRC_ALPHA) == .Some(MTL_BLEND_ONE_MINUS_SRC_ALPHA)
+    assert d3d_blend_factor(BLEND_FACTOR) == .Some(MTL_BLEND_COLOR)
+    assert d3d_blend_factor(BLEND_INV_ALPHA_FACTOR) == .Some(MTL_BLEND_ONE_MINUS_BLEND_ALPHA)
+    assert d3d_blend_factor(0).is_none()
+    assert d3d_blend_factor(12).is_none()
+    assert d3d_blend_factor(13).is_none()
+    assert d3d_blend_factor(22).is_none()
+
+    assert d3d_blend_op(BLEND_OP_ADD) == .Some(MTL_BLEND_OP_ADD)
+    assert d3d_blend_op(BLEND_OP_MAX) == .Some(MTL_BLEND_OP_MAX)
+    assert d3d_blend_op(0).is_none()
+    assert d3d_blend_op(6).is_none()
+
+    // D3D (R=1,G=2,B=4,A=8) -> Metal (R=8,G=4,B=2,A=1)
+    assert d3d_write_mask(0xF) == port_metal4.COLOR_WRITE_ALL
+    assert d3d_write_mask(1) == port_metal4.COLOR_WRITE_RED
+    assert d3d_write_mask(8) == port_metal4.COLOR_WRITE_ALPHA
+    assert d3d_write_mask(5) == (port_metal4.COLOR_WRITE_RED | port_metal4.COLOR_WRITE_BLUE)
+    assert d3d_write_mask(0) == port_metal4.COLOR_WRITE_NONE
+
+    // Broadcast blend when IndependentBlendEnable == 0
+    let bd = BlendDesc.default()
+    bd.render_target[0].blend_enable = 1
+    bd.render_target[0].src_blend = BLEND_SRC_ALPHA
+    bd.render_target[0].dest_blend = BLEND_INV_SRC_ALPHA
+    bd.render_target[3].src_blend = 999 // ignored when independent == 0
+    let bs = translate_blend_state(bd)?
+    for i in 0u64..8u64 {
+        assert bs.attachments[i].enabled
+        assert bs.attachments[i].src_rgb == MTL_BLEND_SRC_ALPHA
+        assert bs.attachments[i].dst_rgb == MTL_BLEND_ONE_MINUS_SRC_ALPHA
+    }
+
+    // Invalid SrcBlend rejected when independent == 1 and RT3 BlendEnable == 1
+    let bad_bd = bd.clone()
+    bad_bd.independent_blend_enable = 1
+    bad_bd.render_target[3].blend_enable = 1
+    assert (try translate_blend_state(bad_bd)) is .Err(.InvalidArgument { .. })
+
+    // BlendEnable + LogicOpEnable together rejected per D3D12 spec
+    let both = BlendDesc.default()
+    both.render_target[0].blend_enable = 1
+    both.render_target[0].logic_op_enable = 1
+    both.render_target[0].logic_op = LOGIC_OP_COPY
+    assert (try translate_blend_state(both)) is .Err(.InvalidArgument { .. })
+
+    // IndependentBlendEnable + LogicOpEnable rejected
+    let indep_lo = BlendDesc.default()
+    indep_lo.independent_blend_enable = 1
+    indep_lo.render_target[0].logic_op_enable = 1
+    indep_lo.render_target[0].logic_op = LOGIC_OP_COPY
+    assert (try translate_blend_state(indep_lo)) is .Err(.InvalidArgument { .. })
+
+    // LogicOp COPY / NOOP succeed; XOR is Unsupported
+    let copy_lo = BlendDesc.default()
+    copy_lo.render_target[0].logic_op_enable = 1
+    copy_lo.render_target[0].logic_op = LOGIC_OP_NOOP
+    let bs_noop = translate_blend_state(copy_lo)?
+    assert bs_noop.attachments[0].write_mask == port_metal4.COLOR_WRITE_NONE
+    let xor_lo = BlendDesc.default()
+    xor_lo.render_target[0].logic_op_enable = 1
+    xor_lo.render_target[0].logic_op = LOGIC_OP_XOR
+    let xor_res = try translate_blend_state(xor_lo)
+    assert xor_res is .Err(.Unsupported { .. })
+
+    let rt_f32_on = RenderTargetResolveOpts { float32_blend: true, opt_noop_disable: false }
+    let rt_f32_off = RenderTargetResolveOpts { float32_blend: false, opt_noop_disable: false }
+
+    // Broadcast alpha blend over [RGBA8_UNORM (28), R32_UINT (42)] disables blend on RT1
+    let resolved = resolve_render_targets_and_blend(bd, [28u32, 42u32], 1, rt_f32_on) { s => s == 1 }?
+    assert resolved.active_count == 2
+    assert resolved.attachments[0].blend_enable == port_metal4.BLEND_STATE_ENABLED
+    assert resolved.attachments[1].blend_enable == port_metal4.BLEND_STATE_DISABLED
+    assert resolved.attachments[1].write_mask == port_metal4.COLOR_WRITE_ALL
+
+    // Float32 blendability gating
+    let f32_err = try resolve_render_targets_and_blend(bd, [2u32], 1, rt_f32_off) { s => s == 1 }
+    assert f32_err is .Err(.Unsupported { .. })
+    assert (try resolve_render_targets_and_blend(bd, [2u32], 1, rt_f32_on) { s => s == 1 }).is_ok()
+
+    // Dual-source blend forbidden with 2 active RTVs
+    let ds_bd = BlendDesc.default()
+    ds_bd.render_target[0].blend_enable = 1
+    ds_bd.render_target[0].src_blend = BLEND_SRC1_COLOR
+    assert (try resolve_render_targets_and_blend(ds_bd, [28u32, 28u32], 1, rt_f32_on) { s => s == 1 }) is .Err(.InvalidArgument { .. })
+    let ds_ok = resolve_render_targets_and_blend(ds_bd, [28u32], 1, rt_f32_on) { s => s == 1 }?
+    assert ds_ok.blend.dual_source
+
+    // color_count > 8 and invalid BLEND_STATE rejected
+    let nine: [u32; 9] = [28u32; 9]
+    assert (try resolve_render_targets_and_blend(BlendDesc.default(), nine, 1, rt_f32_on) { s => s == 1 }) is .Err(.InvalidArgument { .. })
+    let bad_att = port_metal4.ColorAttachmentDesc.opaque(port_metal4.PIXEL_FORMAT_RGBA8_UNORM)
+    bad_att.blend_enable = 3u8
+    assert (try validate_color_attachment(bad_att, 0)) is .Err(.InvalidArgument { .. })
+
+    // Fragment projection check: blend_alpha_only and r32_uint
+    let proj_bd = BlendDesc.default()
+    proj_bd.render_target[0].blend_enable = 1
+    proj_bd.render_target[0].src_blend = BLEND_ZERO
+    proj_bd.render_target[0].dest_blend = BLEND_INV_SRC_ALPHA
+    proj_bd.render_target[0].render_target_write_mask = 5 // R|B
+    let proj_bs = translate_blend_state(proj_bd)?
+    let proj = fragment_projection(proj_bs, [41u32, 42u32])
+    assert proj.blend_alpha_only == 1u8
+    assert proj.r32_uint == 2u8
+    let pco = pixel_compile_options(proj_bs, [41u32, 42u32])
+    assert pco.int_rt_mask == 2u8
+}
+
+test "rasterizer and depth stencil translation and strict validation" {
+    let rd = RasterizerDesc.default()
+    rd.fill_mode = FILL_MODE_WIREFRAME
+    rd.cull_mode = CULL_MODE_FRONT
+    rd.front_counter_clockwise = 1
+    rd.depth_bias = -2
+    rd.slope_scaled_depth_bias = 1.5f32
+    rd.depth_bias_clamp = 0.25f32
+    rd.depth_clip_enable = 0
+    rd.multisample_enable = 1
+    let rs = translate_raster_state(rd, true)?
+    assert rs.fill_mode == port_metal4.TRIANGLE_FILL_LINES
+    assert rs.cull_mode == port_metal4.CULL_FRONT
+    assert rs.winding == port_metal4.WINDING_COUNTER_CLOCKWISE
+    assert rs.depth_clip_mode == port_metal4.DEPTH_CLIP_CLAMP
+    assert rs.multisample_enable && rs.alpha_to_coverage
+
+    let cons = RasterizerDesc.default()
+    cons.conservative_raster = CONSERVATIVE_RASTER_ON
+    let cons_res = try translate_raster_state(cons, false)
+    match cons_res {
+        .Err(e) => {
+            assert e is .Unsupported { .. }
+            assert e.to_hresult() == HRESULT_DXGI_ERROR_UNSUPPORTED
+        }
+        .Ok(_) => assert false
+    }
+
+    let bad_fill = RasterizerDesc.default()
+    bad_fill.fill_mode = 99
+    assert (try translate_raster_state(bad_fill, false)) is .Err(.InvalidArgument { .. })
+
+    let bad_cull = RasterizerDesc.default()
+    bad_cull.cull_mode = 0
+    assert (try translate_raster_state(bad_cull, false)) is .Err(.InvalidArgument { .. })
+
+    let nan_bias = RasterizerDesc1.default()
+    nan_bias.depth_bias = std.f32.NAN
+    assert (try translate_raster_state1(nan_bias, false)) is .Err(.InvalidArgument { .. })
+
+    // Depth-stencil with separate per-face masks via DESC2
+    let ds2 = D3dDepthStencilDesc2 {
+        depth_enable: 1
+        depth_write_mask: DEPTH_WRITE_MASK_ALL
+        depth_func: COMPARISON_LESS_EQUAL
+        stencil_enable: 1
+        front_face: DepthStencilOpDesc1 {
+            stencil_fail_op: D3D_STENCIL_KEEP
+            stencil_depth_fail_op: D3D_STENCIL_DECR
+            stencil_pass_op: D3D_STENCIL_REPLACE
+            stencil_func: COMPARISON_EQUAL
+            stencil_read_mask: 0x0F
+            stencil_write_mask: 0xF0
+        }
+        back_face: DepthStencilOpDesc1 {
+            stencil_fail_op: D3D_STENCIL_INVERT
+            stencil_depth_fail_op: D3D_STENCIL_KEEP
+            stencil_pass_op: D3D_STENCIL_INCR_SAT
+            stencil_func: COMPARISON_NOT_EQUAL
+            stencil_read_mask: 0xAA
+            stencil_write_mask: 0x55
+        }
+        depth_bounds_test_enable: 0
+    }
+    let mds = translate_depth_stencil2(ds2)?
+    assert mds.depth_compare_fn == port_metal4.COMPARE_LESS_EQUAL
+    assert mds.depth_write_enable == 1
+    assert mds.has_front_stencil == 1 && mds.has_back_stencil == 1
+    assert mds.front.read_mask == 0x0F && mds.front.write_mask == 0xF0
+    assert mds.back.read_mask == 0xAA && mds.back.write_mask == 0x55
+
+    // Depth bounds test fails honestly with Unsupported (AGX G15 trap guard)
+    let db = D3dDepthStencilDesc1 { depth_bounds_test_enable: 1 }
+    assert (try translate_depth_stencil1(db)) is .Err(.Unsupported { .. })
+
+    // Invalid depth func when enabled rejected; ignored when depth disabled
+    let bad_df = D3dDepthStencilDesc.default()
+    bad_df.depth_func = 0
+    assert (try translate_depth_stencil(bad_df)) is .Err(.InvalidArgument { .. })
+    bad_df.depth_enable = 0
+    assert translate_depth_stencil(bad_df)?.depth_compare_fn == port_metal4.COMPARE_ALWAYS
+
+    // Canonical hash ignores unused stencil faces
+    let a = port_metal4.DepthStencilDesc.depth_only(port_metal4.COMPARE_LESS, true)
+    let b = port_metal4.DepthStencilDesc.depth_only(port_metal4.COMPARE_LESS, true)
+    b.front.read_mask = 0x12
+    assert hash_depth_stencil_desc(a) == hash_depth_stencil_desc(b)
+}
+
+test "input layout append aligned instancing and oob validation" {
+    let elems: [shader_types.InputElement; 4] = [
+        shader_types.InputElement {
+            semantic_name: "POSITION"
+            semantic_index: 0
+            format: 6 // R32G32B32_FLOAT (12 B)
+            input_slot: 0
+            aligned_byte_offset: shader_types.APPEND_ALIGNED_ELEMENT
+            input_slot_class: INPUT_CLASS_PER_VERTEX
+            instance_data_step_rate: 0
+        },
+        shader_types.InputElement {
+            semantic_name: "TEXCOORD"
+            semantic_index: 0
+            format: 16 // R32G32_FLOAT (8 B)
+            input_slot: 0
+            aligned_byte_offset: shader_types.APPEND_ALIGNED_ELEMENT
+            input_slot_class: INPUT_CLASS_PER_VERTEX
+            instance_data_step_rate: 0
+        },
+        shader_types.InputElement {
+            semantic_name: "COLOR"
+            semantic_index: 0
+            format: 28 // R8G8B8A8_UNORM (4 B)
+            input_slot: 1
+            aligned_byte_offset: 0
+            input_slot_class: INPUT_CLASS_PER_INSTANCE
+            instance_data_step_rate: 2
+        },
+        shader_types.InputElement {
+            semantic_name: "CONSTVAL"
+            semantic_index: 0
+            format: 41 // R32_FLOAT (4 B)
+            input_slot: 2
+            aligned_byte_offset: 0
+            input_slot_class: INPUT_CLASS_PER_INSTANCE
+            instance_data_step_rate: 0
+        },
+    ]
+    let il = InputLayout.from_elements(elems, 0, VERTEX_BUFFER_BIND_BASE, .None)?
+    assert il.attributes.len() == 4
+    assert il.attributes[0].offset == 0 && il.attributes[1].offset == 12
+    assert il.attributes[0].buffer_index == 6 && il.attributes[2].buffer_index == 7
+    assert il.slot_strides[0] == 20 && il.slot_strides[1] == 4 && il.slot_strides[2] == 4
+    assert il.vertex_slots_mask == 0b111u32
+    assert il.layouts.len() == 3
+    assert il.layouts[0].step_function == port_metal4.VERTEX_STEP_PER_VERTEX && il.layouts[0].step_rate == 1
+    assert il.layouts[1].step_function == port_metal4.VERTEX_STEP_PER_INSTANCE && il.layouts[1].step_rate == 2
+    assert il.layouts[2].step_function == port_metal4.VERTEX_STEP_CONSTANT && il.layouts[2].step_rate == 0
+
+    // OOB attribute index >= 31 and buffer index >= 31 rejected
+    let oob_attr = [port_metal4.VertexAttrDesc { index: 31, format: d3d12_types.VERTEX_FORMAT_FLOAT4, offset: 0, buffer_index: 0 }]
+    assert (try InputLayout.from_raw(oob_attr, [])) is .Err(.InvalidArgument { .. })
+    let oob_buf = [port_metal4.VertexAttrDesc { index: 0, format: d3d12_types.VERTEX_FORMAT_FLOAT4, offset: 0, buffer_index: 31 }]
+    assert (try InputLayout.from_raw(oob_buf, [])) is .Err(.InvalidArgument { .. })
+
+    // Duplicate attribute index rejected
+    let dup_attr = [
+        port_metal4.VertexAttrDesc { index: 2, format: d3d12_types.VERTEX_FORMAT_FLOAT, offset: 0, buffer_index: 0 },
+        port_metal4.VertexAttrDesc { index: 2, format: d3d12_types.VERTEX_FORMAT_FLOAT, offset: 4, buffer_index: 0 },
+    ]
+    assert (try InputLayout.from_raw(dup_attr, [])) is .Err(.InvalidArgument { .. })
+
+    // PER_VERTEX with nonzero step rate rejected
+    let bad_step = [shader_types.InputElement {
+        semantic_name: "POSITION"
+        semantic_index: 0
+        format: 2
+        input_slot: 0
+        aligned_byte_offset: 0
+        input_slot_class: INPUT_CLASS_PER_VERTEX
+        instance_data_step_rate: 1
+    }]
+    assert (try InputLayout.from_elements(bad_step, 0, 0, .None)) is .Err(.InvalidArgument { .. })
+
+    // Conflicting step functions on the same slot rejected
+    let conflict = [
+        shader_types.InputElement {
+            semantic_name: "POSITION", semantic_index: 0, format: 2,
+            input_slot: 0, aligned_byte_offset: 0,
+            input_slot_class: INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0
+        },
+        shader_types.InputElement {
+            semantic_name: "COLOR", semantic_index: 0, format: 28,
+            input_slot: 0, aligned_byte_offset: 16,
+            input_slot_class: INPUT_CLASS_PER_INSTANCE, instance_data_step_rate: 1
+        },
+    ]
+    assert (try InputLayout.from_elements(conflict, 0, 0, .None)) is .Err(.InvalidArgument { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 2. RootSignature, SlotPlan, and pack_root_arguments
+// ---------------------------------------------------------------------------
+
+test "root signature slot plan validation and argument packing" {
+    let app = dxbc_core.DESCRIPTOR_RANGE_OFFSET_APPEND
+    let smp = dxbc_core.StaticSampler.default()
+    smp.shader_register = 0
+    smp.visibility = VISIBILITY_PIXEL
+    smp.mip_lod_bias = 0.5f32
+    let desc = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        parameters: [
+            // 0: 3x 32-bit root constants @ off 0 (12 B, cost 3)
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_ALL
+                kind: .Constants { shader_register: 0, register_space: 0, num_32bit_values: 3 }
+            },
+            // 1: root CBV b1 @ off 16 (aligned to 8, 8 B, cost 2)
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_ALL
+                kind: .Descriptor(.Cbv, dxbc_core.RootDescriptor { shader_register: 1, register_space: 0, flags: 0 })
+            },
+            // 2: SRV/UAV descriptor table @ off 24 (8 B, cost 1)
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_ALL
+                kind: .DescriptorTable([
+                    mk_range(.Srv, 0, 4, app),
+                    mk_range(.Uav, 2, 2, app),
+                ])
+            },
+        ]
+        // Trailing static sampler table @ off 32 (8 B) -> total 40 B
+        static_samplers: [smp]
+    }
+    let rs = RootSignature.compile(desc, false)?
+    assert rs.root_constants_bytes == 12
+    assert rs.slot_plan.root_cost_dwords == 6
+    assert rs.slot_plan.top_level_size_bytes == 40
+    assert rs.slot_plan.static_sampler_table_offset == .Some(32u32)
+    assert rs.slot_plan.bind_points.argument_buffer == 2
+    assert rs.slot_plan.bind_points.stage_in_attr_base == 11
+    assert rs.slot_plan.param_const_mask == 0b001u64
+    assert rs.slot_plan.param_desc_mask == 0b010u64
+    assert rs.slot_plan.param_table_mask == 0b100u64
+
+    // Register lookup resolves u3 to descriptor index 4 + 1 = 5 (byte offset 120)
+    match rs.slot_plan.find_register(.Uav, 3, 0, VISIBILITY_PIXEL) {
+        .Some(.TableEntry { param_index, descriptor_index, byte_offset_in_table, .. }) => {
+            assert param_index == 2 && descriptor_index == 5 && byte_offset_in_table == 120
+        }
+        _ => assert false
+    }
+    // Static sampler s0 resolves to static sampler index 0
+    match rs.slot_plan.find_register(.Sampler, 0, 0, VISIBILITY_PIXEL) {
+        .Some(.StaticSampler { table_offset, index, byte_offset_in_table }) => {
+            assert table_offset == 32 && index == 0 && byte_offset_in_table == 0
+        }
+        _ => assert false
+    }
+
+    // Blob round-trip yields identical canonical hash
+    let blob = desc.to_blob()?
+    let rs_blob = RootSignature.compile_blob(blob.view_of(), false)?
+    assert rs_blob.hash == rs.hash
+
+    // Pack root arguments into flat buffer with non-zero offset
+    let st = RootBindingState.new()
+    let static_va: u64 = 0x0000_0001_2000_0000
+    st.set_slot_plan(rs.slot_plan, rs.hash, static_va)
+    st.set_constants(0, 0, [0x1111_2222u32, 0x3333_4444u32])?
+    st.set_constant(0, 2, 0x5555_6666u32)?
+    let cbv_va: u64 = 0x0000_0002_3000_0100
+    let tbl_va: u64 = 0x0000_0003_4000_0200
+    st.set_root_descriptor(1, cbv_va)?
+    st.set_descriptor_table(2, tbl_va)?
+
+    let buf: [u8; 64] = [0xEEu8; 64]
+    let written = pack_root_arguments(st, mut buf, 8)?
+    assert written == 40
+    assert std.bytes.load_u32_le(buf, 8) == 0x1111_2222u32
+    assert std.bytes.load_u32_le(buf, 12) == 0x3333_4444u32
+    assert std.bytes.load_u32_le(buf, 16) == 0x5555_6666u32
+    assert std.bytes.load_u32_le(buf, 20) == 0u32 // alignment padding
+    assert std.bytes.load_u64_le(buf, 24) == cbv_va
+    assert std.bytes.load_u64_le(buf, 32) == tbl_va
+    assert std.bytes.load_u64_le(buf, 40) == static_va
+    assert buf[7] == 0xEEu8 && buf[48] == 0xEEu8
+
+    // Rebinding the same root signature preserves values
+    st.set_slot_plan(rs.slot_plan, rs.hash, static_va)
+    assert st.param_u64(1) == .Some(cbv_va)
+
+    // Overflow & bounds checks
+    assert (try st.set_constants(0, 2, [1u32, 2u32])) is .Err(.OutOfBounds { .. })
+    assert (try st.set_root_descriptor(0, 1)) is .Err(.RootSignature { .. })
+    assert (try st.set_descriptor_table(1, 1)) is .Err(.RootSignature { .. })
+    let tiny: [u8; 16] = [0u8; 16]
+    assert (try pack_root_arguments(st, mut tiny, 0)) is .Err(.OutOfBounds { .. })
+    assert (try pack_root_arguments(st, mut buf, std.u64.MAX - 4)) is .Err(.Overflow { .. })
+
+    // Spec-first rejections: cost > 64, mixed sampler/SRV, overlapping registers, local RS
+    let too_big = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0
+        parameters: [dxbc_core.RootParameter {
+            visibility: 0
+            kind: .Constants { shader_register: 0, register_space: 0, num_32bit_values: 65 }
+        }]
+        static_samplers: []
+    }
+    assert (try SlotPlan.from_desc(too_big)) is .Err(.RootSignature { .. })
+
+    let mixed = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0
+        parameters: [dxbc_core.RootParameter {
+            visibility: 0
+            kind: .DescriptorTable([mk_range(.Srv, 0, 1, app), mk_range(.Sampler, 0, 1, app)])
+        }]
+        static_samplers: []
+    }
+    assert (try SlotPlan.from_desc(mixed)) is .Err(.RootSignature { .. })
+
+    let overlap = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_ALL
+                kind: .Descriptor(.Cbv, dxbc_core.RootDescriptor { shader_register: 0, register_space: 0, flags: 0 })
+            },
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_PIXEL
+                kind: .Descriptor(.Cbv, dxbc_core.RootDescriptor { shader_register: 0, register_space: 0, flags: 0 })
+            },
+        ]
+        static_samplers: []
+    }
+    assert (try SlotPlan.from_desc(overlap)) is .Err(.RootSignature { .. })
+
+    let local_rs = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+        parameters: []
+        static_samplers: []
+    }
+    assert (try SlotPlan.from_desc(local_rs)) is .Err(.NotImplemented { .. })
+}
+
+test "static sampler min max reduction and non normalized validation" {
+    let s = dxbc_core.StaticSampler.default()
+    s.filter = 0x115 // MIN_MAG_MIP_LINEAR + MINIMUM reduction (bits 7..8 = 2)
+    assert (try translate_static_sampler(s, false)) is .Err(.Unsupported { .. })
+    let ok = translate_static_sampler(s, true)?
+    assert ok.reduction_mode == port_metal4.SAMPLER_REDUCTION_MINIMUM
+
+    let nn = dxbc_core.StaticSampler.default()
+    nn.flags = dxbc_core.SAMPLER_FLAG_NON_NORMALIZED_COORDINATES
+    assert translate_static_sampler(nn, false)?.normalized_coords == 0
+
+    let bad_addr = dxbc_core.StaticSampler.default()
+    bad_addr.address_u = 9
+    assert (try translate_static_sampler(bad_addr, false)) is .Err(.InvalidArgument { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Honest NotImplemented & Unsupported errors
+// ---------------------------------------------------------------------------
+
+test "deferred stages return not implemented and dxil returns unsupported" {
+    provide { port_metal4.Metal4Ffi } {
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let dummy_msl = ShaderSource.Msl { source: SIMPLE_VS_MSL, entry: "vs_main" }
+        let g_gs = GraphicsPipelineDesc { vs: dummy_msl.clone(), gs: .Some(dummy_msl.clone()) }
+        match (try GraphicsPipeline.create(dev, comp, g_gs)) {
+            .Err(e) => { assert e is .NotImplemented { .. } && e.to_hresult() == HRESULT_E_NOTIMPL }
+            .Ok(p) => { p.close(); assert false }
+        }
+        let g_hs = GraphicsPipelineDesc { vs: dummy_msl.clone(), hs: .Some(dummy_msl.clone()) }
+        assert (try GraphicsPipeline.create(dev, comp, g_hs)) is .Err(.NotImplemented { .. })
+        let g_ds = GraphicsPipelineDesc { vs: dummy_msl.clone(), ds: .Some(dummy_msl.clone()) }
+        assert (try GraphicsPipeline.create(dev, comp, g_ds)) is .Err(.NotImplemented { .. })
+        let g_ms = GraphicsPipelineDesc { vs: dummy_msl.clone(), ms: .Some(dummy_msl.clone()) }
+        assert (try GraphicsPipeline.create(dev, comp, g_ms)) is .Err(.NotImplemented { .. })
+        let g_as = GraphicsPipelineDesc { vs: dummy_msl.clone(), as_shader: .Some(dummy_msl.clone()) }
+        assert (try GraphicsPipeline.create(dev, comp, g_as)) is .Err(.NotImplemented { .. })
+        let g_so = GraphicsPipelineDesc { vs: dummy_msl.clone(), has_stream_output: true }
+        assert (try GraphicsPipeline.create(dev, comp, g_so)) is .Err(.NotImplemented { .. })
+        let g_patch = GraphicsPipelineDesc { vs: dummy_msl.clone(), topology_type: d3d12_types.TOPO_TYPE_PATCH }
+        assert (try GraphicsPipeline.create(dev, comp, g_patch)) is .Err(.NotImplemented { .. })
+
+        assert (try create_raytracing_pipeline()) is .Err(.NotImplemented { .. })
+        assert (try create_mesh_pipeline()) is .Err(.NotImplemented { .. })
+        assert (try create_tessellation_pipeline()) is .Err(.NotImplemented { .. })
+        assert (try create_geometry_pipeline()) is .Err(.NotImplemented { .. })
+        assert (try create_stream_output_pipeline()) is .Err(.NotImplemented { .. })
+        assert (try replay_native_pipeline_registry()) is .Err(.NotImplemented { .. })
+
+        // Raw Dxil returns exact Unsupported diagnostic
+        let c_dxil = ComputePipelineDesc { shader: .Dxil { bytes: [1u8, 2u8, 3u8, 4u8] } }
+        match (try ComputePipeline.create(dev, comp, c_dxil)) {
+            .Err(.Unsupported { message }) => assert message == DXIL_UNSUPPORTED_MSG
+            .Err(_) => assert false
+            .Ok(p) => { p.close(); assert false }
+        }
+        // DXBC container carrying only a DXIL part also returns Unsupported
+        let cb = dxbc_core.ContainerBuilder.new()
+        let dxil_payload: [u8; 4] = [0u8; 4]
+        let dxil_bytes = try {
+            cb.push(dxbc_core.FOURCC_DXIL, dxil_payload)?
+            cb.finish()?
+        } catch { e => fail err_from_dxbc(e) }
+        let c_dxil_wrap = ComputePipelineDesc { shader: .Dxbc { bytes: dxil_bytes } }
+        match (try ComputePipeline.create(dev, comp, c_dxil_wrap)) {
+            .Err(.Unsupported { message }) => assert message == DXIL_UNSUPPORTED_MSG
+            .Err(_) => assert false
+            .Ok(p) => { p.close(); assert false }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live Metal 4 GPU pipeline & binding tests
+// ---------------------------------------------------------------------------
+
+test "live metal 4 static sampler root signature and argument table v2" {
+    provide { port_metal4.Metal4Ffi } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+
+        let smp = dxbc_core.StaticSampler.default()
+        smp.shader_register = 0
+        smp.address_u = TEX_ADDR_CLAMP
+        smp.address_v = TEX_ADDR_CLAMP
+        smp.address_w = TEX_ADDR_CLAMP
+        let desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0
+            parameters: []
+            static_samplers: [smp]
+        }
+        let rs = RootSignature.create(dev, desc)?
+        defer rs.close()
+        assert rs.static_sampler_states.len() == 1
+        assert !rs.static_sampler_buffer.is_null()
+        assert rs.static_sampler_table_va != 0
+        assert rs.static_sampler_entries.len() == 1
+        assert rs.static_sampler_entries[0].gpu_va != 0
+
+        let raw: [u8; 24] = [0u8; 24]
+        try { rs.static_sampler_buffer.read(0, mut raw)? } catch { e => fail err_from_metal(e) }
+        assert std.bytes.load_u64_le(raw, 0) == rs.static_sampler_entries[0].gpu_va
+
+        let tbl = new_argument_table(dev, "test-arg-table")?
+        defer port_metal4.release(tbl.handle())
+        bind_argument_buffer(tbl, rs.static_sampler_table_va)
+        bind_descriptor_heaps(tbl, rs.static_sampler_table_va, rs.static_sampler_table_va)
+        bind_vertex_buffer_stride(tbl, 0, rs.static_sampler_table_va, 16)?
+        assert (try bind_vertex_buffer_stride(tbl, MAX_VERTEX_SLOTS, rs.static_sampler_table_va, 16)) is .Err(.OutOfBounds { .. })
+    }
+}
+
+test "live metal 4 compute pipeline from msl and scheduling validation" {
+    provide { port_metal4.Metal4Ffi } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let desc = ComputePipelineDesc {
+            shader: .Msl { source: SIMPLE_CS_MSL, entry: "cs_main" }
+            threadgroup_size: .Some([32u32, 1u32, 1u32])
+            pin_threadgroup_size: true
+            scheduling: metal_core.m41.ComputeSchedulingOpts {
+                forward_progress: .Some(.Automatic)
+                contention_relief: .Some(.Automatic)
+                optimize_for_persistent_kernel: false
+            }
+            label: "test-cs-msl"
+        }
+        let pso = ComputePipeline.create(dev, comp, desc)?
+        defer pso.close()
+        assert !pso.pso.is_null()
+        assert !pso.library.is_null()
+        assert pso.threadgroup_size == [32u32, 1u32, 1u32]
+        assert pso.max_threads_per_threadgroup > 0
+        assert pso.thread_execution_width > 0
+
+        // Reject persistent kernel + Weak forward progress
+        let bad_sched = ComputePipelineDesc {
+            shader: .Msl { source: SIMPLE_CS_MSL, entry: "cs_main" }
+            scheduling: metal_core.m41.ComputeSchedulingOpts {
+                forward_progress: .Some(.Weak)
+                contention_relief: .None
+                optimize_for_persistent_kernel: true
+            }
+        }
+        assert (try ComputePipeline.create(dev, comp, bad_sched)) is .Err(.InvalidArgument { .. })
+
+        // Reject z > 64 and total > 1024
+        let bad_z = ComputePipelineDesc {
+            shader: .Msl { source: SIMPLE_CS_MSL, entry: "cs_main" }
+            threadgroup_size: .Some([1u32, 1u32, 65u32])
+        }
+        assert (try ComputePipeline.create(dev, comp, bad_z)) is .Err(.InvalidArgument { .. })
+        let bad_tot = ComputePipelineDesc {
+            shader: .Msl { source: SIMPLE_CS_MSL, entry: "cs_main" }
+            threadgroup_size: .Some([32u32, 32u32, 2u32])
+        }
+        assert (try ComputePipeline.create(dev, comp, bad_tot)) is .Err(.InvalidArgument { .. })
+    }
+}
+
+test "live metal 4 graphics pipelines color depth only discard all and blend" {
+    provide { port_metal4.Metal4Ffi } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        // 1) VS + PS alpha-blend + depth-stencil + stage-in input layout
+        let blend = BlendDesc.default()
+        blend.render_target[0].blend_enable = 1
+        blend.render_target[0].src_blend = BLEND_SRC_ALPHA
+        blend.render_target[0].dest_blend = BLEND_INV_SRC_ALPHA
+        let ds = D3dDepthStencilDesc.default()
+        ds.depth_func = COMPARISON_LESS_EQUAL
+        let desc_color = GraphicsPipelineDesc {
+            vs: .Msl { source: STAGEIN_VS_MSL, entry: "vs_in" }
+            ps: .Some(.Msl { source: SIMPLE_PS_MSL, entry: "ps_main" })
+            blend
+            depth_stencil: ds
+            input_elements: [
+                shader_types.InputElement {
+                    semantic_name: "POSITION", semantic_index: 0, format: 6,
+                    input_slot: 0, aligned_byte_offset: shader_types.APPEND_ALIGNED_ELEMENT,
+                    input_slot_class: INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0
+                },
+                shader_types.InputElement {
+                    semantic_name: "TEXCOORD", semantic_index: 0, format: 16,
+                    input_slot: 0, aligned_byte_offset: shader_types.APPEND_ALIGNED_ELEMENT,
+                    input_slot_class: INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0
+                },
+            ]
+            rtv_formats: [28u32] // R8G8B8A8_UNORM
+            dsv_format: 40u32 // D32_FLOAT
+            label: "test-gfx-blend"
+        }
+        let p_color = GraphicsPipeline.create(dev, comp, desc_color)?
+        defer p_color.close()
+        assert !p_color.pso.is_null() && !p_color.depth_stencil_state.is_null()
+        assert p_color.rasterization_enabled
+        assert p_color.depth_stencil_desc.depth_compare_fn == port_metal4.COMPARE_LESS_EQUAL
+        assert p_color.input_layout.slot_strides[0] == 20
+
+        // 2) Depth-only VS-only (ps=None, color_count=0, dsv=D32_FLOAT -> rasterization_enabled=true)
+        let desc_depth = GraphicsPipelineDesc {
+            vs: .Msl { source: SIMPLE_VS_MSL, entry: "vs_main" }
+            ps: .None
+            rtv_formats: []
+            dsv_format: 40u32
+            label: "test-gfx-depth-only"
+        }
+        let p_depth = GraphicsPipeline.create(dev, comp, desc_depth)?
+        defer p_depth.close()
+        assert !p_depth.pso.is_null() && p_depth.ps_library.is_none()
+        assert p_depth.rasterization_enabled
+
+        // 3) Discard-all VS-only (ps=None, color_count=0, dsv=0 -> rasterization_enabled=false;
+        // Metal 4 requires `vertex void` when rasterizationEnabled is false).
+        let desc_discard = GraphicsPipelineDesc {
+            vs: .Msl { source: VOID_VS_MSL, entry: "vs_void" }
+            ps: .None
+            rtv_formats: []
+            dsv_format: 0u32
+            label: "test-gfx-discard-all"
+        }
+        let p_discard = GraphicsPipeline.create(dev, comp, desc_discard)?
+        defer p_discard.close()
+        assert !p_discard.pso.is_null() && !p_discard.rasterization_enabled
+
+        // 4) Non-void VS with discard-all fails honestly at Metal 4 validation; explicit
+        // `rasterization_enabled: .Some(true)` succeeds.
+        let desc_nonvoid_discard = GraphicsPipelineDesc {
+            vs: .Msl { source: SIMPLE_VS_MSL, entry: "vs_main" }
+            ps: .None
+            rtv_formats: []
+            dsv_format: 0u32
+        }
+        assert (try GraphicsPipeline.create(dev, comp, desc_nonvoid_discard)) is .Err(.Metal { .. })
+        let desc_explicit_rast = GraphicsPipelineDesc {
+            vs: .Msl { source: SIMPLE_VS_MSL, entry: "vs_main" }
+            ps: .None
+            rtv_formats: []
+            dsv_format: 0u32
+            rasterization_enabled: .Some(true)
+        }
+        let p_explicit = GraphicsPipeline.create(dev, comp, desc_explicit_rast)?
+        defer p_explicit.close()
+        assert p_explicit.rasterization_enabled
+    }
+}
+
+test "live dxbc lowering via native dxbc to graphics and compute pipelines" {
+    provide { port_metal4.Metal4Ffi } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let vs_bytes = try { sample_dxbc_vs()? } catch { e => fail err_from_dxbc(e) }
+        let ps_bytes = try { sample_dxbc_ps()? } catch { e => fail err_from_dxbc(e) }
+        let cs_bytes = try { sample_dxbc_cs()? } catch { e => fail err_from_dxbc(e) }
+
+        let grs = sample_graphics_root()
+        let gdesc = GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: vs_bytes }
+            ps: .Some(.Dxbc { bytes: ps_bytes })
+            root_signature: .Some(grs)
+            input_elements: [
+                shader_types.InputElement {
+                    semantic_name: "POSITION", semantic_index: 0, format: 2, // R32G32B32A32_FLOAT
+                    input_slot: 0, aligned_byte_offset: 0,
+                    input_slot_class: INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0
+                },
+            ]
+            rtv_formats: [28u32]
+            dsv_format: 0u32
+            label: "test-dxbc-gfx"
+        }
+        let gpso = GraphicsPipeline.create(dev, comp, gdesc)?
+        defer gpso.close()
+        assert !gpso.pso.is_null()
+        assert gpso.input_layout.attributes.len() == 1
+        assert gpso.input_layout.attributes[0].index == STAGE_IN_ATTR_BASE
+        assert gpso.input_layout.attributes[0].buffer_index == VERTEX_BUFFER_BIND_BASE
+        assert gpso.vs_reflection.is_some() && gpso.ps_reflection.is_some()
+
+        let crs = sample_compute_root()
+        let cdesc = ComputePipelineDesc {
+            shader: .Dxbc { bytes: cs_bytes.clone() }
+            root_signature: .Some(crs.clone())
+            label: "test-dxbc-cs"
+        }
+        let cpso = ComputePipeline.create(dev, comp, cdesc)?
+        defer cpso.close()
+        assert !cpso.pso.is_null()
+        assert cpso.threadgroup_size == [64u32, 1u32, 1u32]
+        assert cpso.reflection.is_some()
+
+        // Explicit threadgroup mismatch with DXBC dcl_thread_group fails cleanly
+        let cdesc_bad_tg = ComputePipelineDesc {
+            shader: .Dxbc { bytes: cs_bytes.clone() }
+            root_signature: .Some(crs)
+            threadgroup_size: .Some([8u32, 8u32, 1u32])
+        }
+        assert (try ComputePipeline.create(dev, comp, cdesc_bad_tg)) is .Err(.InvalidArgument { .. })
+
+        // Stage mismatch (CS DXBC supplied as VS) fails cleanly
+        let bad_stage = GraphicsPipelineDesc { vs: .Dxbc { bytes: cs_bytes } }
+        assert (try GraphicsPipeline.create(dev, comp, bad_stage)) is .Err(.InvalidArgument { .. })
+    }
+}
+
+test "pipeline store dedup generational invalidation cache and destroy" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .None
+            max_archives: 0
+            flush_on_drop: false
+        }
+        let cache = try { metal_core.pipeline.PipelineCache.open(dev, cfg)? } catch {
+            e => fail err_from_core(e)
+        }
+        defer cache.close()
+
+        let store = PipelineStore.with_cache(dev, cache)?
+
+        // Root signature dedup + refcount + generational ABA safety
+        let rdesc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0
+            parameters: [dxbc_core.RootParameter {
+                visibility: 0
+                kind: .Constants { shader_register: 0, register_space: 0, num_32bit_values: 4 }
+            }]
+            static_samplers: []
+        }
+        let r1 = store.create_root_signature(rdesc)?
+        let r2 = store.create_root_signature(rdesc)?
+        assert r1 == r2
+        assert store.root_signature_ref_count(r1) == 2
+        assert store.stats().root_sig_count == 1 && store.stats().root_sig_hits == 1
+        assert store.release_root_signature(r1)
+        assert store.contains_root_signature(r2) && store.root_signature_ref_count(r2) == 1
+        assert store.release_root_signature(r2)
+        assert !store.contains_root_signature(r1)
+        assert !store.release_root_signature(r1) // stale handle ignored
+        let r3 = store.create_root_signature(rdesc)?
+        assert r3.index == r1.index && r3.generation != r1.generation
+
+        // Compute PSO dedup & PipelineCache outcome
+        let cdesc = ComputePipelineDesc {
+            shader: .Msl { source: SIMPLE_CS_MSL, entry: "cs_main" }
+            label: "store-cs"
+        }
+        let (c1, out1) = store.create_compute_pso_cached(cdesc)?
+        let (c2, out2) = store.create_compute_pso_cached(ComputePipelineDesc {
+            shader: .Msl { source: SIMPLE_CS_MSL, entry: "cs_main" }
+            label: "store-cs-dup"
+        })?
+        assert c1 == c2 && out1 == .Compiled && out2 == .MemoryHit
+        assert store.get_compute_handle(c1).is_some()
+
+        // DepthStencilState dedup across two distinct GraphicsPSOs
+        let g1 = store.create_graphics_pso(GraphicsPipelineDesc {
+            vs: .Msl { source: SIMPLE_VS_MSL, entry: "vs_main" }
+            ps: .Some(.Msl { source: SIMPLE_PS_MSL, entry: "ps_main" })
+            rtv_formats: [28u32]
+            dsv_format: 40u32
+            label: "g1"
+        })?
+        let g2 = store.create_graphics_pso(GraphicsPipelineDesc {
+            vs: .Msl { source: SIMPLE_VS_MSL, entry: "vs_main" }
+            ps: .None
+            rtv_formats: []
+            dsv_format: 40u32
+            label: "g2"
+        })?
+        assert g1 != g2
+        let st = store.stats()
+        assert st.graphics_pso_count == 2
+        assert st.depth_stencil_count == 1 && st.depth_stencil_hits == 1
+        assert store.get_graphics_depth_stencil(g1) == store.get_graphics_depth_stencil(g2)
+
+        // Graphics PSO dedup
+        let g3 = store.create_graphics_pso(GraphicsPipelineDesc {
+            vs: .Msl { source: SIMPLE_VS_MSL, entry: "vs_main" }
+            ps: .None
+            rtv_formats: []
+            dsv_format: 40u32
+        })?
+        assert g3 == g2 && store.stats().graphics_pso_hits == 1
+
+        // Explicit idempotent destroy
+        store.destroy()
+        assert store.is_destroyed()
+        assert !store.contains_graphics_pso(g1)
+        assert !store.contains_compute_pso(c1)
+        assert !store.contains_root_signature(r3)
+        store.destroy() // second call is a no-op
+        assert (try store.create_compute_pso(ComputePipelineDesc {
+            shader: .Msl { source: SIMPLE_CS_MSL, entry: "cs_main" }
+        })) is .Err(.Unavailable { .. })
+    }
+}
+
+test "versioned memory root signature decode and live root buffer upload" {
+    // D3D12_VERSIONED_ROOT_SIGNATURE_DESC (48 B @ 0x1000) + 1x D3D12_ROOT_PARAMETER1 (32 B @ 0x1030)
+    let mem: [u8; 80] = [0u8; 80]
+    let base: u64 = 0x1000
+    std.bytes.store_u32_le_slice(mut mem, 0, 2u32) // V1_1
+    std.bytes.store_u32_le_slice(mut mem, 8, 1u32) // NumParameters = 1
+    std.bytes.store_u64_le_slice(mut mem, 16, base + 48) // pParameters
+    std.bytes.store_u32_le_slice(mut mem, 48, 1u32) // Constants
+    std.bytes.store_u32_le_slice(mut mem, 56, 0u32) // b0
+    std.bytes.store_u32_le_slice(mut mem, 60, 0u32) // space0
+    std.bytes.store_u32_le_slice(mut mem, 64, 2u32) // 2 DWORDs
+    std.bytes.store_u32_le_slice(mut mem, 72, VISIBILITY_VERTEX)
+
+    let plan = SlotPlan.from_versioned_mem_slice(mem, base, base)?
+    assert plan.root_cost_dwords == 2 && plan.root_constants_bytes == 8
+    let rs = RootSignature.compile_from_versioned_slice(mem, base, base, false)?
+    assert !rs.hash.is_zero()
+
+    let st = RootBindingState.new()
+    st.set_root_signature(rs)
+    st.set_constants(0, 0, [0xDEAD_BEEFu32, 0xCAFE_BABEu32])?
+    let packed = pack_root_arguments_to_vec(st)?
+    assert packed.len() == 8
+    assert std.bytes.load_u32_le(packed.view_of(), 0) == 0xDEAD_BEEFu32
+
+    provide { port_metal4.Metal4Ffi } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+        let buf = try { port_metal4.Buffer.new(dev, 256, opts, "root-upload-test")? } catch {
+            e => fail err_from_metal(e)
+        }
+        defer port_metal4.release(buf.handle())
+        let va = upload_root_arguments(mut st, buf, 16)?
+        assert va == buf.gpu_address() + 16
+        assert !st.dirty
+        let back: [u8; 8] = [0u8; 8]
+        try { buf.read(16, mut back)? } catch { e => fail err_from_metal(e) }
+        assert std.bytes.load_u32_le(back, 0) == 0xDEAD_BEEFu32
+        assert std.bytes.load_u32_le(back, 4) == 0xCAFE_BABEu32
+    }
+}

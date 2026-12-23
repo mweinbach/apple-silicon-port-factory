@@ -1,0 +1,623 @@
+/// Compiled D3D12 `RootSignature`, static-sampler table materialization,
+/// `RootBindingState`, overflow-checked top-level argument packing, and
+/// `MTL4ArgumentTable` v2 binding helpers.
+///
+/// `tessellator_tables.zlib` is intentionally omitted until tessellation lands.
+namespace d3d12_pipeline
+
+/// Default alignment (bytes) for uploaded top-level argument buffers on Metal 4.
+pub const ROOT_ARGUMENT_BUFFER_ALIGN: u64 = 256
+
+/// Compiled and validated D3D12 root signature (non-`Copy`).
+///
+/// When created via `RootSignature.create`, `static_sampler_states` and
+/// `static_sampler_buffer` hold retained Metal 4 handles that must be released
+/// with `RootSignature.close`. Callers are responsible for registering
+/// `static_sampler_buffer` (when non-null) with their `MTLResidencySet`.
+pub struct RootSignature {
+    pub desc: dxbc_core.RootSignatureDesc
+    pub layout: dxbc_core.RootSignatureLayout
+    pub slot_plan: SlotPlan
+    pub hash: shader_types.Hash128
+    pub root_constants_bytes: u32
+    pub static_sampler_descs: Vec<port_metal4.SamplerDescV2>
+    pub static_sampler_entries: Vec<dxbc_core.DescriptorTableEntry>
+    pub static_sampler_states: Vec<port_metal4.SamplerState>
+    pub static_sampler_buffer: port_metal4.Buffer
+    pub static_sampler_table_va: u64
+}
+
+/// Compute the canonical 128-bit digest of `desc` (matching `native_dxbc` and
+/// Rust `RootSignature::hash()`: `hash128(desc.to_rts0())`).
+pub fn hash_root_signature_desc(desc: dxbc_core.RootSignatureDesc) -> shader_types.Hash128 fails { PipelineError } {
+    let rts0 = try { desc.to_rts0()? } catch { e => fail err_from_dxbc(e) }
+    shader_types.hash128(rts0.view_of())
+}
+
+/// Validate and compile `desc` without touching Metal (no GPU objects allocated).
+pub fn RootSignature.compile(
+    desc: dxbc_core.RootSignatureDesc,
+    supports_minmax: bool,
+) -> RootSignature fails { PipelineError } {
+    let layout = try { dxbc_core.RootSignatureLayout.compute(desc)? } catch {
+        e => fail err_from_dxbc(e)
+    }
+    let slot_plan = SlotPlan.from_layout(desc, layout)?
+    let hash = hash_root_signature_desc(desc)?
+    let sampler_descs: Vec<port_metal4.SamplerDescV2> = Vec.with_capacity(desc.static_samplers.len())
+    for i in 0u64..desc.static_samplers.len() {
+        sampler_descs.push(translate_static_sampler(desc.static_samplers[i], supports_minmax)?)
+    }
+    let const_bytes = slot_plan.root_constants_bytes
+    RootSignature {
+        desc: desc.clone()
+        layout
+        slot_plan
+        hash
+        root_constants_bytes: const_bytes
+        static_sampler_descs: sampler_descs
+        static_sampler_entries: []
+        static_sampler_states: []
+        static_sampler_buffer: port_metal4.Buffer.null()
+        static_sampler_table_va: 0
+    }
+}
+
+/// Parse a serialized `RTS0` / DXBC root-signature blob and compile without Metal.
+pub fn RootSignature.compile_blob(
+    blob: [u8],
+    supports_minmax: bool,
+) -> RootSignature fails { PipelineError } {
+    let desc = try { dxbc_core.RootSignatureDesc.from_blob(blob)? } catch {
+        e => fail err_from_dxbc(e)
+    }
+    RootSignature.compile(desc, supports_minmax)?
+}
+
+/// Decode an in-memory `D3D12_VERSIONED_ROOT_SIGNATURE_DESC` slice and compile
+/// without Metal.
+pub fn RootSignature.compile_from_versioned_slice(
+    data: [u8],
+    base_addr: u64,
+    addr: u64,
+    supports_minmax: bool,
+) -> RootSignature fails { PipelineError } {
+    let desc = try { d3d12_types.root_sig_from_versioned_slice(data, base_addr, addr)? } catch {
+        e => fail err_from_d3d12_types(e)
+    }
+    RootSignature.compile(desc, supports_minmax)?
+}
+
+priv fn release_sampler_vec(states: Vec<port_metal4.SamplerState>) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..states.len() {
+        port_metal4.release(states[i].handle())
+    }
+}
+
+/// Pack 24-byte `dxbc_core.DescriptorTableEntry` values into `dst[offset..]`,
+/// returning total bytes written (overflow- and bounds-checked).
+pub fn pack_static_sampler_table(
+    entries: [dxbc_core.DescriptorTableEntry],
+    mut dst: [u8],
+    offset: u64,
+) -> u64 fails { PipelineError } {
+    let total = descriptor_table_bytes(entries.len())?
+    let _ = try { port_bytes.checked_range(offset, total, dst.len())? } catch {
+        be => fail err_from_bytes(be, "pack_static_sampler_table")
+    }
+    for i in 0u64..entries.len() {
+        let raw = entries[i].to_bytes()
+        let at = offset + i * dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE
+        let _ = std.slice.copy_bytes(mut dst[at..at + dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE], raw)
+    }
+    total
+}
+
+/// Validate `desc` and materialize live Metal 4 `MTLSamplerState` objects and
+/// the packed immutable static-sampler `MTLBuffer` on `dev`.
+pub fn RootSignature.create(
+    dev: port_metal4.Device,
+    desc: dxbc_core.RootSignatureDesc,
+) -> RootSignature needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if dev.is_null() {
+        fail .InvalidArgument { message: "null Metal device" }
+    }
+    let family = metal_core.device.detect_apple_gpu_family(dev)
+    let rs = RootSignature.compile(desc, family >= 10u32)?
+    if rs.static_sampler_descs.is_empty() {
+        return rs
+    }
+    let n = rs.static_sampler_descs.len()
+    let states: Vec<port_metal4.SamplerState> = Vec.with_capacity(n)
+    let entries: Vec<dxbc_core.DescriptorTableEntry> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let sd = rs.static_sampler_descs[i]
+        let smp_res = try port_metal4.SamplerState.new_v2(dev, sd, "d3d12 static sampler")
+        match smp_res {
+            .Ok(smp) => {
+                let rid = smp.gpu_resource_id()
+                entries.push(dxbc_core.DescriptorTableEntry.sampler(rid, sd.lod_bias))
+                states.push(smp)
+            }
+            .Err(e) => {
+                release_sampler_vec(states)
+                fail err_from_metal(e)
+            }
+        }
+    }
+    let table_len = match (try descriptor_table_bytes(n)) {
+        .Ok(v) => v
+        .Err(e) => {
+            release_sampler_vec(states)
+            fail e
+        }
+    }
+    let raw_bytes: Vec<u8> = Vec.with_capacity(table_len)
+    for _ in 0u64..table_len {
+        raw_bytes.push(0u8)
+    }
+    if (try pack_static_sampler_table(entries.view_of(), mut raw_bytes, 0)) is .Err(e) {
+        release_sampler_vec(states)
+        fail e
+    }
+    let buf_opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let buf_res = try port_metal4.Buffer.new_with_bytes(dev, raw_bytes.view_of(), buf_opts, "d3d12 static samplers")
+    let buf = match buf_res {
+        .Ok(b) => b
+        .Err(e) => {
+            release_sampler_vec(states)
+            fail err_from_metal(e)
+        }
+    }
+    let va = buf.gpu_address()
+    rs.static_sampler_entries = entries
+    rs.static_sampler_states = states
+    rs.static_sampler_buffer = buf
+    rs.static_sampler_table_va = va
+    rs
+}
+
+/// Parse a serialized `RTS0` / DXBC root-signature blob and materialize on `dev`.
+pub fn RootSignature.from_blob(
+    dev: port_metal4.Device,
+    blob: [u8],
+) -> RootSignature needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let desc = try { dxbc_core.RootSignatureDesc.from_blob(blob)? } catch {
+        e => fail err_from_dxbc(e)
+    }
+    RootSignature.create(dev, desc)?
+}
+
+/// Clone `rs`, incrementing the Objective-C retain count on its sampler states
+/// and static-sampler buffer.
+pub fn RootSignature.clone_retained(rs: RootSignature) -> RootSignature needs { port_metal4.Metal4Ffi } {
+    let states: Vec<port_metal4.SamplerState> = Vec.with_capacity(rs.static_sampler_states.len())
+    for i in 0u64..rs.static_sampler_states.len() {
+        states.push(rs.static_sampler_states[i].retain())
+    }
+    let buf = if rs.static_sampler_buffer.is_null() {
+        port_metal4.Buffer.null()
+    } else {
+        rs.static_sampler_buffer.retain()
+    }
+    RootSignature {
+        desc: rs.desc.clone()
+        layout: rs.layout.clone()
+        slot_plan: rs.slot_plan.clone()
+        hash: rs.hash
+        root_constants_bytes: rs.root_constants_bytes
+        static_sampler_descs: rs.static_sampler_descs.clone()
+        static_sampler_entries: rs.static_sampler_entries.clone()
+        static_sampler_states: states
+        static_sampler_buffer: buf
+        static_sampler_table_va: rs.static_sampler_table_va
+    }
+}
+
+/// Explicitly release retained static-sampler states and buffer handles.
+pub fn RootSignature.close(move rs: RootSignature) needs { port_metal4.Metal4Ffi } {
+    let RootSignature { static_sampler_buffer, static_sampler_states, .. } = rs
+    port_metal4.release(static_sampler_buffer.handle())
+    release_sampler_vec(static_sampler_states)
+}
+
+// ---------------------------------------------------------------------------
+// RootBindingState & overflow-checked argument packing
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn bump_gen(g: u64) -> u64 {
+    g + 1u64
+}
+
+/// CPU-side staging buffer holding one pipeline's (graphics or compute) bound
+/// D3D12 root arguments (non-`Copy`).
+pub struct RootBindingState {
+    pub rs_hash: shader_types.Hash128
+    pub slot_plan: Option<SlotPlan>
+    pub static_sampler_table_va: u64
+    pub dirty: bool
+    pub bind_gen: u64
+    /// When `true`, writing identical bytes leaves `dirty` unchanged.
+    pub dedup: bool
+    priv args: Vec<u8>
+    priv param_written: Vec<bool>
+    priv param_u64_vals: [u64; 64]
+}
+
+/// Create an unbound `RootBindingState`.
+pub fn RootBindingState.new() -> RootBindingState {
+    RootBindingState {
+        rs_hash: shader_types.Hash128.zero()
+        slot_plan: .None
+        static_sampler_table_va: 0
+        dirty: false
+        bind_gen: 0
+        dedup: false
+        args: []
+        param_written: []
+        param_u64_vals: [0u64; 64]
+    }
+}
+
+/// Bind a compiled `SlotPlan` and canonical hash. Rebinding the identical hash
+/// preserves existing root arguments (per D3D12 `Set*RootSignature` rules).
+pub fn RootBindingState.set_slot_plan(
+    mut st: RootBindingState,
+    plan: SlotPlan,
+    rs_hash: shader_types.Hash128,
+    static_sampler_va: u64,
+) {
+    if st.slot_plan is .Some(existing) && !rs_hash.is_zero() && st.rs_hash == rs_hash {
+        if st.static_sampler_table_va != static_sampler_va {
+            if existing.static_sampler_table_offset is .Some(off) {
+                let at = off.to_u64()
+                if at + 8u64 <= st.args.len() {
+                    std.bytes.store_u64_le_slice(mut st.args, at, static_sampler_va)
+                    st.static_sampler_table_va = static_sampler_va
+                    st.dirty = true
+                    st.bind_gen = bump_gen(st.bind_gen)
+                }
+            }
+        }
+        return
+    }
+    let buf_len = plan.top_level_buffer_bytes.to_u64()
+    let img: Vec<u8> = Vec.with_capacity(buf_len)
+    for _ in 0u64..buf_len {
+        img.push(0u8)
+    }
+    if plan.static_sampler_table_offset is .Some(off) {
+        let at = off.to_u64()
+        if at + 8u64 <= img.len() {
+            std.bytes.store_u64_le_slice(mut img, at, static_sampler_va)
+        }
+    }
+    let written: Vec<bool> = Vec.with_capacity(plan.params.len())
+    for _ in 0u64..plan.params.len() {
+        written.push(false)
+    }
+    st.rs_hash = rs_hash
+    st.slot_plan = .Some(plan.clone())
+    st.static_sampler_table_va = static_sampler_va
+    st.args = img
+    st.param_written = written
+    st.param_u64_vals = [0u64; 64]
+    st.dirty = true
+    st.bind_gen = bump_gen(st.bind_gen)
+}
+
+/// Bind a compiled `RootSignature` (preserving arguments when the same signature
+/// is already bound).
+pub fn RootBindingState.set_root_signature(mut st: RootBindingState, rs: RootSignature) {
+    st.set_slot_plan(rs.slot_plan, rs.hash, rs.static_sampler_table_va)
+}
+
+priv fn require_param(st: RootBindingState, param: u32) -> SlotParamEntry fails { PipelineError } {
+    let .Some(plan) = st.slot_plan else {
+        fail .InvalidArgument { message: "no root signature bound" }
+    }
+    let idx = param.to_u64()
+    if idx >= plan.params.len() {
+        fail .OutOfBounds {
+            message: "root parameter $param out of range (${plan.params.len()} parameters)"
+        }
+    }
+    plan.params[idx]
+}
+
+/// Write inline 32-bit root constants (`Set*Root32BitConstants`).
+pub fn RootBindingState.set_constants(
+    mut st: RootBindingState,
+    param: u32,
+    dest_offset_32bit: u32,
+    values: [u32],
+) fails { PipelineError } {
+    let p = require_param(st, param)?
+    let .Constants { num_32bit_values, .. } = p.kind else {
+        fail .RootSignature { message: "root parameter $param is not 32-bit constants" }
+    }
+    let end_words = try {
+        port_bytes.checked_add_u64(dest_offset_32bit.to_u64(), values.len())?
+    } catch {
+        be => fail err_from_bytes(be, "root constants range")
+    }
+    if end_words > num_32bit_values.to_u64() {
+        fail .OutOfBounds {
+            message: "root constants param $param [$dest_offset_32bit + ${values.len()}) exceeds $num_32bit_values"
+        }
+    }
+    if values.is_empty() {
+        return
+    }
+    let word_byte_off = try { port_bytes.checked_mul_u64(dest_offset_32bit.to_u64(), 4u64)? } catch {
+        be => fail err_from_bytes(be, "root constants byte offset")
+    }
+    let base = try { port_bytes.checked_add_u64(p.top_level_offset.to_u64(), word_byte_off)? } catch {
+        be => fail err_from_bytes(be, "root constants offset")
+    }
+    let byte_len = try { port_bytes.checked_mul_u64(values.len(), 4u64)? } catch {
+        be => fail err_from_bytes(be, "root constants byte len")
+    }
+    let _ = try { port_bytes.checked_range(base, byte_len, st.args.len())? } catch {
+        be => fail err_from_bytes(be, "root constants buffer bounds")
+    }
+    let changed = false
+    for i in 0u64..values.len() {
+        let at = base + i * 4u64
+        let cur = std.bytes.load_u32_le(st.args.view_of(), at)
+        if cur != values[i] {
+            std.bytes.store_u32_le_slice(mut st.args, at, values[i])
+            changed = true
+        } else if !st.dedup {
+            changed = true
+        }
+    }
+    let idx = param.to_u64()
+    st.param_written[idx] = true
+    if idx < 64 && p.top_level_size == 8 && p.top_level_offset.to_u64() + 8 <= st.args.len() {
+        st.param_u64_vals[idx] = std.bytes.load_u64_le(st.args.view_of(), p.top_level_offset.to_u64())
+    }
+    if changed {
+        st.dirty = true
+        st.bind_gen = bump_gen(st.bind_gen)
+    }
+}
+
+/// Write a single 32-bit root constant (`Set*Root32BitConstant`).
+pub fn RootBindingState.set_constant(
+    mut st: RootBindingState,
+    param: u32,
+    dest_offset_32bit: u32,
+    value: u32,
+) fails { PipelineError } {
+    let one: [u32; 1] = [value]
+    st.set_constants(param, dest_offset_32bit, one)?
+}
+
+priv fn write_root_u64(
+    mut st: RootBindingState,
+    param: u32,
+    p: SlotParamEntry,
+    value: u64,
+) fails { PipelineError } {
+    let off = p.top_level_offset.to_u64()
+    let _ = try { port_bytes.checked_range(off, 8u64, st.args.len())? } catch {
+        be => fail err_from_bytes(be, "root argument u64 bounds")
+    }
+    let idx = param.to_u64()
+    let cur = std.bytes.load_u64_le(st.args.view_of(), off)
+    let was_written = st.param_written[idx]
+    st.param_written[idx] = true
+    if st.dedup && was_written && cur == value {
+        return
+    }
+    std.bytes.store_u64_le_slice(mut st.args, off, value)
+    if idx < 64 {
+        st.param_u64_vals[idx] = value
+    }
+    st.dirty = true
+    st.bind_gen = bump_gen(st.bind_gen)
+}
+
+/// Write a root CBV/SRV/UAV GPU virtual address (`Set*Root*View`).
+pub fn RootBindingState.set_root_descriptor(
+    mut st: RootBindingState,
+    param: u32,
+    gpu_va: u64,
+) fails { PipelineError } {
+    let p = require_param(st, param)?
+    if !(p.kind is .RootDescriptor { .. }) {
+        fail .RootSignature { message: "root parameter $param is not a root descriptor" }
+    }
+    write_root_u64(mut st, param, p, gpu_va)?
+}
+
+/// Write a descriptor-table GPU base address (`Set*RootDescriptorTable`).
+pub fn RootBindingState.set_descriptor_table(
+    mut st: RootBindingState,
+    param: u32,
+    table_gpu_va: u64,
+) fails { PipelineError } {
+    let p = require_param(st, param)?
+    if !(p.kind is .DescriptorTable { .. }) {
+        fail .RootSignature { message: "root parameter $param is not a descriptor table" }
+    }
+    write_root_u64(mut st, param, p, table_gpu_va)?
+}
+
+/// Override the trailing static-sampler table GPU address (when declared).
+pub fn RootBindingState.set_static_sampler_table(
+    mut st: RootBindingState,
+    table_gpu_va: u64,
+) fails { PipelineError } {
+    let .Some(plan) = st.slot_plan else {
+        fail .InvalidArgument { message: "no root signature bound" }
+    }
+    let .Some(off) = plan.static_sampler_table_offset else {
+        fail .RootSignature { message: "root signature declares no static samplers" }
+    }
+    let at = off.to_u64()
+    let _ = try { port_bytes.checked_range(at, 8u64, st.args.len())? } catch {
+        be => fail err_from_bytes(be, "static sampler table slot")
+    }
+    if st.dedup && st.static_sampler_table_va == table_gpu_va {
+        return
+    }
+    std.bytes.store_u64_le_slice(mut st.args, at, table_gpu_va)
+    st.static_sampler_table_va = table_gpu_va
+    st.dirty = true
+    st.bind_gen = bump_gen(st.bind_gen)
+}
+
+/// Read the cached 64-bit value of root parameter `param` (for 8-byte parameters).
+pub fn RootBindingState.param_u64(st: RootBindingState, param: u32) -> Option<u64> {
+    let .Some(plan) = st.slot_plan else { return .None }
+    let idx = param.to_u64()
+    if idx >= plan.params.len() { return .None }
+    let p = plan.params[idx]
+    if p.top_level_size != 8u32 { return .None }
+    if idx < 64 {
+        return .Some(st.param_u64_vals[idx])
+    }
+    let off = p.top_level_offset.to_u64()
+    if off + 8u64 > st.args.len() { return .None }
+    .Some(std.bytes.load_u64_le(st.args.view_of(), off))
+}
+
+/// Return `true` iff `param` has been written since the last `set_root_signature`.
+pub fn RootBindingState.is_param_written(st: RootBindingState, param: u32) -> bool {
+    let idx = param.to_u64()
+    if idx >= st.param_written.len() { false } else { st.param_written[idx] }
+}
+
+/// Byte length required to pack `st` into an upload buffer (`0` if unbound).
+pub fn RootBindingState.required_bytes(st: RootBindingState) -> u64 {
+    st.args.len()
+}
+
+/// Borrow the raw little-endian top-level argument buffer image.
+pub fn RootBindingState.image(st: RootBindingState) -> [u8] from { st } {
+    st.args.view_of()
+}
+
+pub fn RootBindingState.mark_clean(mut st: RootBindingState) {
+    st.dirty = false
+}
+
+pub fn RootBindingState.invalidate(mut st: RootBindingState) {
+    if st.slot_plan.is_some() {
+        st.dirty = true
+    }
+}
+
+/// Copy `state`'s packed top-level argument buffer (root constants, root
+/// descriptor GPU addresses, descriptor-table GPU base addresses, and trailing
+/// static-sampler table GPU address) into `dst[offset..]`, returning bytes written.
+pub fn pack_root_arguments(
+    state: RootBindingState,
+    mut dst: [u8],
+    offset: u64,
+) -> u64 fails { PipelineError } {
+    if state.slot_plan.is_none() {
+        fail .InvalidArgument { message: "cannot pack root arguments: no root signature bound" }
+    }
+    let len = state.args.len()
+    let end = try {
+        let (_, e) = port_bytes.checked_range(offset, len, dst.len())?
+        e
+    } catch {
+        be => fail err_from_bytes(be, "pack_root_arguments")
+    }
+    if len > 0 {
+        let _ = std.slice.copy_bytes(mut dst[offset..end], state.args.view_of())
+    }
+    len
+}
+
+/// Pack `state` into a freshly allocated `Vec<u8>`.
+pub fn pack_root_arguments_to_vec(state: RootBindingState) -> Vec<u8> fails { PipelineError } {
+    let len = state.required_bytes()
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    let _ = pack_root_arguments(state, mut out, 0)?
+    out
+}
+
+/// Upload `state`'s top-level argument image into a CPU-accessible `MTLBuffer`
+/// at `offset`, mark `state` clean, and return the GPU virtual address.
+pub fn upload_root_arguments(
+    mut state: RootBindingState,
+    buf: port_metal4.Buffer,
+    offset: u64,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if state.slot_plan.is_none() {
+        fail .InvalidArgument { message: "cannot upload root arguments: no root signature bound" }
+    }
+    let base_va = buf.gpu_address()
+    let gpu_va = try { port_bytes.checked_add_u64(base_va, offset)? } catch {
+        be => fail err_from_bytes(be, "root argument buffer GPU address")
+    }
+    try { buf.write(offset, state.args.view_of())? } catch {
+        e => fail err_from_metal(e)
+    }
+    state.dirty = false
+    gpu_va
+}
+
+// ---------------------------------------------------------------------------
+// `MTL4ArgumentTable` v2 helpers
+// ---------------------------------------------------------------------------
+
+/// Create a `MTL4ArgumentTable` covering all 31 buffer bind points with
+/// zero-initialized bindings and attribute-stride support enabled.
+pub fn new_argument_table(
+    dev: port_metal4.Device,
+    label: str,
+) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if dev.is_null() {
+        fail .InvalidArgument { message: "null Metal device" }
+    }
+    let flags = port_metal4.ArgumentTableFlags {
+        init_bindings: true
+        support_attr_strides: true
+    }
+    let lbl = non_empty_label(label, "d3d12-arg-table")
+    try { port_metal4.ArgumentTable.new_v2(dev, 31u32, 0u32, 0u32, flags, lbl)? } catch {
+        e => fail err_from_metal(e)
+    }
+}
+
+/// Bind the top-level argument buffer GPU address at `ARGUMENT_BUFFER_BIND_POINT` (2).
+pub fn bind_argument_buffer(
+    tbl: port_metal4.ArgumentTable,
+    gpu_addr: u64,
+) needs { port_metal4.Metal4Ffi } {
+    tbl.set_address(gpu_addr, dxbc_core.ARGUMENT_BUFFER_BIND_POINT.to_u32())
+}
+
+/// Bind the resource and sampler descriptor-heap base GPU addresses at slots 0 and 1.
+pub fn bind_descriptor_heaps(
+    tbl: port_metal4.ArgumentTable,
+    resource_heap_va: u64,
+    sampler_heap_va: u64,
+) needs { port_metal4.Metal4Ffi } {
+    tbl.set_address(resource_heap_va, dxbc_core.DESCRIPTOR_HEAP_BIND_POINT.to_u32())
+    tbl.set_address(sampler_heap_va, dxbc_core.SAMPLER_HEAP_BIND_POINT.to_u32())
+}
+
+/// Bind an input-assembler vertex buffer and dynamic attribute stride at
+/// `VERTEX_BUFFER_BIND_POINT + slot` using `ArgumentTable.set_address_stride`.
+pub fn bind_vertex_buffer_stride(
+    tbl: port_metal4.ArgumentTable,
+    slot: u32,
+    gpu_addr: u64,
+    stride: u64,
+) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if slot >= MAX_VERTEX_SLOTS {
+        fail .OutOfBounds { message: "vertex buffer slot $slot >= $MAX_VERTEX_SLOTS" }
+    }
+    tbl.set_address_stride(gpu_addr, stride, vertex_buffer_index(slot))
+}

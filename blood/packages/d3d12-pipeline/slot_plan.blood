@@ -1,0 +1,668 @@
+/// Pure D3D12 root-signature validation and precompiled `SlotPlan` mapping root
+/// parameters (32-bit constants, root CBV/SRV/UAV, descriptor-table ranges, and
+/// static samplers) onto the `dxbc_core` runtime top-level argument buffer ABI
+/// (24-byte `DescriptorTableEntry`, Metal bind points 0–7 and 11).
+namespace d3d12_pipeline
+
+/// Maximum D3D12 root signature cost in 32-bit DWORDs (spec limit).
+pub const MAX_ROOT_SIGNATURE_DWORDS: u32 = 64
+
+/// `D3D12_SHADER_VISIBILITY` constants.
+pub const VISIBILITY_ALL: u32 = 0
+pub const VISIBILITY_VERTEX: u32 = 1
+pub const VISIBILITY_HULL: u32 = 2
+pub const VISIBILITY_DOMAIN: u32 = 3
+pub const VISIBILITY_GEOMETRY: u32 = 4
+pub const VISIBILITY_PIXEL: u32 = 5
+pub const VISIBILITY_AMPLIFICATION: u32 = 6
+pub const VISIBILITY_MESH: u32 = 7
+
+/// Return `true` iff `vis` is a valid `D3D12_SHADER_VISIBILITY` value (`0..=7`).
+pub fn visibility_valid(vis: u32) -> bool {
+    vis <= VISIBILITY_MESH
+}
+
+/// Return `true` iff two visibilities overlap on at least one shader stage.
+pub fn visibilities_overlap(a: u32, b: u32) -> bool {
+    a == VISIBILITY_ALL || b == VISIBILITY_ALL || a == b
+}
+
+/// Return `true` iff a root entry with `vis` is visible to `stage`.
+pub fn visibility_allows_stage(vis: u32, stage: shader_types.ShaderStage) -> bool {
+    if vis == VISIBILITY_ALL { return true }
+    match stage {
+        .Vertex => vis == VISIBILITY_VERTEX
+        .Hull => vis == VISIBILITY_HULL
+        .Domain => vis == VISIBILITY_DOMAIN
+        .Geometry => vis == VISIBILITY_GEOMETRY
+        .Fragment => vis == VISIBILITY_PIXEL
+        .Amplification => vis == VISIBILITY_AMPLIFICATION
+        .Mesh => vis == VISIBILITY_MESH
+        .Compute => true
+        _ => false
+    }
+}
+
+/// Standard Metal 4 buffer and stage-in bind points from `dxbc_core` runtime ABI
+/// (36 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct BindPoints {
+    pub descriptor_heap: u32
+    pub sampler_heap: u32
+    pub argument_buffer: u32
+    pub hull_domain_argument_buffer: u32
+    pub draw_arguments: u32
+    pub uniforms: u32
+    pub vertex_buffer_base: u32
+    pub tessellator_tables: u32
+    pub stage_in_attr_base: u32
+}
+
+/// Construct the canonical `dxbc_core` runtime bind-point table (0–7 & 11).
+pub fn BindPoints.standard() -> BindPoints {
+    BindPoints {
+        descriptor_heap: dxbc_core.DESCRIPTOR_HEAP_BIND_POINT.to_u32()
+        sampler_heap: dxbc_core.SAMPLER_HEAP_BIND_POINT.to_u32()
+        argument_buffer: dxbc_core.ARGUMENT_BUFFER_BIND_POINT.to_u32()
+        hull_domain_argument_buffer: dxbc_core.ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT.to_u32()
+        draw_arguments: dxbc_core.ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT.to_u32()
+        uniforms: dxbc_core.ARGUMENT_BUFFER_UNIFORMS_BIND_POINT.to_u32()
+        vertex_buffer_base: dxbc_core.VERTEX_BUFFER_BIND_POINT.to_u32()
+        tessellator_tables: dxbc_core.TESSELLATOR_TABLES_BIND_POINT.to_u32()
+        stage_in_attr_base: dxbc_core.STAGE_IN_ATTRIBUTE_START_INDEX.to_u32()
+    }
+}
+
+/// Classification of one root parameter inside a `SlotPlan`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SlotParamKind {
+    Constants { shader_register: u32, register_space: u32, num_32bit_values: u32 }
+    RootDescriptor { kind: dxbc_core.RootDescriptorKind, shader_register: u32, register_space: u32 }
+    DescriptorTable { is_sampler: bool, range_start: u32, range_count: u32 }
+}
+
+/// One root parameter's placement inside the top-level argument buffer.
+@derive(Copy, Eq, Hash, Show)
+pub struct SlotParamEntry {
+    pub param_index: u32
+    pub top_level_offset: u32
+    pub top_level_size: u32
+    pub visibility: u32
+    pub kind: SlotParamKind
+}
+
+/// One resolved descriptor-table range inside a `SlotPlan`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SlotRangeBinding {
+    pub param_index: u32
+    pub range_type: dxbc_core.DescriptorRangeType
+    pub base_register: u32
+    pub register_space: u32
+    /// `.None` denotes an unbounded descriptor range (`0xFFFF_FFFF`).
+    pub count: Option<u32>
+    pub descriptor_offset: u32
+    /// Byte offset from the descriptor table's GPU base (`descriptor_offset * 24`).
+    pub byte_offset_in_table: u64
+    pub visibility: u32
+}
+
+/// One static sampler's slot inside the trailing immutable static-sampler table.
+@derive(Copy, Eq, Hash, Show)
+pub struct StaticSamplerSlot {
+    pub index: u32
+    /// Byte offset inside the static-sampler table (`index * 24`).
+    pub byte_offset_in_table: u64
+    pub shader_register: u32
+    pub register_space: u32
+    pub visibility: u32
+}
+
+/// Precompiled slot-inspection operation consumed by command-list encoding.
+@derive(Copy, Eq, Hash, Show)
+pub enum SlotOp {
+    /// 64-bit root CBV/SRV/UAV virtual address in the top-level argument buffer.
+    RootVa { param_index: u32, top_level_offset: u32, kind: dxbc_core.RootDescriptorKind }
+    /// Coalesced span of bounded 24-byte `DescriptorTableEntry` slots under one table parameter.
+    TableRun {
+        param_index: u32
+        top_level_offset: u32
+        min_byte_offset: u64
+        max_end_byte_offset: u64
+        descriptor_count: u32
+        contiguous: bool
+        is_sampler: bool
+        has_unbounded: bool
+    }
+}
+
+/// Result of resolving a `(class, register, space, visibility)` query in a `SlotPlan`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ResolvedSlot {
+    Constants { param_index: u32, top_level_offset: u32, num_32bit_values: u32 }
+    RootDescriptor { param_index: u32, top_level_offset: u32, kind: dxbc_core.RootDescriptorKind }
+    TableEntry { param_index: u32, top_level_offset: u32, descriptor_index: u32, byte_offset_in_table: u64 }
+    StaticSampler { table_offset: u32, index: u32, byte_offset_in_table: u64 }
+}
+
+/// Precompiled, validated root-signature binding plan.
+@derive(Eq, Show)
+pub struct SlotPlan {
+    pub bind_points: BindPoints
+    /// Exact byte size of `dxbc_core.RootSignatureLayout.size`.
+    pub top_level_size_bytes: u32
+    /// Padded upload buffer size (`max(top_level_size_bytes, 8)`).
+    pub top_level_buffer_bytes: u32
+    /// Total inline bytes consumed by 32-bit root constants.
+    pub root_constants_bytes: u32
+    /// Total D3D12 root-signature DWORD cost (`<= 64`).
+    pub root_cost_dwords: u32
+    pub flags: u32
+    pub params: Vec<SlotParamEntry>
+    pub table_ranges: Vec<SlotRangeBinding>
+    pub static_sampler_table_offset: Option<u32>
+    pub static_sampler_slots: Vec<StaticSamplerSlot>
+    pub ops: Vec<SlotOp>
+    /// Bit `i` set iff root parameter `i < 64` is a `DescriptorTable`.
+    pub param_table_mask: u64
+    /// Bit `i` set iff root parameter `i < 64` is a `RootDescriptor`.
+    pub param_desc_mask: u64
+    /// Bit `i` set iff root parameter `i < 64` is inline `Constants`.
+    pub param_const_mask: u64
+}
+
+/// Construct an empty `SlotPlan` (zero parameters, zero static samplers).
+pub fn SlotPlan.empty() -> SlotPlan {
+    SlotPlan {
+        bind_points: BindPoints.standard()
+        top_level_size_bytes: 0
+        top_level_buffer_bytes: 8
+        root_constants_bytes: 0
+        root_cost_dwords: 0
+        flags: 0
+        params: []
+        table_ranges: []
+        static_sampler_table_offset: .None
+        static_sampler_slots: []
+        ops: []
+        param_table_mask: 0
+        param_desc_mask: 0
+        param_const_mask: 0
+    }
+}
+
+/// Compute `count * 24` (`dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE`), overflow-checked.
+pub fn descriptor_table_bytes(count: u64) -> u64 fails { PipelineError } {
+    try {
+        port_bytes.checked_mul_u64(count, dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE)?
+    } catch {
+        be => fail err_from_bytes(be, "descriptor table byte length")
+    }
+}
+
+@derive(Copy, Eq)
+priv struct RegInterval {
+    range_type: dxbc_core.DescriptorRangeType
+    space: u32
+    first: u32
+    last: u32
+    visibility: u32
+}
+
+priv fn push_checked_interval(
+    mut seen: Vec<RegInterval>,
+    iv: RegInterval,
+    label: str,
+) fails { PipelineError } {
+    for i in 0u64..seen.len() {
+        let prev = seen[i]
+        if prev.range_type == iv.range_type
+            && prev.space == iv.space
+            && visibilities_overlap(prev.visibility, iv.visibility)
+            && prev.first <= iv.last
+            && iv.first <= prev.last
+        {
+            fail .RootSignature {
+                message: "overlapping register binding in $label (${std.text.show(iv.range_type)} space${iv.space} [${iv.first}..=${iv.last}])"
+            }
+        }
+    }
+    seen.push(iv)
+}
+
+priv fn root_desc_range_type(k: dxbc_core.RootDescriptorKind) -> dxbc_core.DescriptorRangeType {
+    match k {
+        .Cbv => .Cbv
+        .Srv => .Srv
+        .Uav => .Uav
+    }
+}
+
+/// Validate `desc` against D3D12 root-signature rules (DWORD budget, visibility,
+/// range-type homogeneity, unbounded-append legality, overflow, and register overlap).
+pub fn validate_root_signature_desc(desc: dxbc_core.RootSignatureDesc) -> (u32, u32) fails { PipelineError } {
+    if (desc.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0 {
+        fail .NotImplemented { message: "local root signatures (DXR) are not implemented" }
+    }
+    let cost: u32 = 0
+    let const_bytes: u32 = 0
+    let intervals: Vec<RegInterval> = []
+    for i in 0u64..desc.parameters.len() {
+        let p = desc.parameters[i]
+        if !visibility_valid(p.visibility) {
+            fail .RootSignature { message: "parameter $i has invalid visibility ${p.visibility}" }
+        }
+        match p.kind {
+            .Constants { shader_register, register_space, num_32bit_values } => {
+                cost = try { port_bytes.checked_add_u32(cost, num_32bit_values)? } catch {
+                    be => fail err_from_bytes(be, "root signature cost")
+                }
+                let cb = try { port_bytes.checked_mul_u32(num_32bit_values, 4u32)? } catch {
+                    be => fail err_from_bytes(be, "root constants bytes")
+                }
+                const_bytes = try { port_bytes.checked_add_u32(const_bytes, cb)? } catch {
+                    be => fail err_from_bytes(be, "root constants total bytes")
+                }
+                push_checked_interval(
+                    mut intervals,
+                    RegInterval {
+                        range_type: .Cbv
+                        space: register_space
+                        first: shader_register
+                        last: shader_register
+                        visibility: p.visibility
+                    },
+                    "parameter $i",
+                )?
+            }
+            .Descriptor(dkind, rd) => {
+                cost = try { port_bytes.checked_add_u32(cost, 2u32)? } catch {
+                    be => fail err_from_bytes(be, "root signature cost")
+                }
+                push_checked_interval(
+                    mut intervals,
+                    RegInterval {
+                        range_type: root_desc_range_type(dkind)
+                        space: rd.register_space
+                        first: rd.shader_register
+                        last: rd.shader_register
+                        visibility: p.visibility
+                    },
+                    "parameter $i",
+                )?
+            }
+            .DescriptorTable(ranges) => {
+                cost = try { port_bytes.checked_add_u32(cost, 1u32)? } catch {
+                    be => fail err_from_bytes(be, "root signature cost")
+                }
+                let saw_sampler = false
+                let saw_view = false
+                let next_off: u64 = 0
+                let prev_unbounded = false
+                for j in 0u64..ranges.len() {
+                    let r = ranges[j]
+                    if r.range_type == .Sampler {
+                        saw_sampler = true
+                    } else {
+                        saw_view = true
+                    }
+                    if saw_sampler && saw_view {
+                        fail .RootSignature {
+                            message: "parameter $i descriptor table mixes samplers with CBV/SRV/UAV ranges"
+                        }
+                    }
+                    if r.num_descriptors == 0 {
+                        fail .RootSignature {
+                            message: "parameter $i range $j has NumDescriptors=0"
+                        }
+                    }
+                    let start: u64 = if r.offset_in_descriptors_from_table_start == dxbc_core.DESCRIPTOR_RANGE_OFFSET_APPEND {
+                        if prev_unbounded {
+                            fail .RootSignature {
+                                message: "parameter $i range $j uses OFFSET_APPEND after an unbounded range"
+                            }
+                        }
+                        if next_off > std.u32.MAX.to_u64() {
+                            fail .Overflow { message: "parameter $i range $j appended table offset overflows u32" }
+                        }
+                        next_off
+                    } else {
+                        r.offset_in_descriptors_from_table_start.to_u64()
+                    }
+                    let last_reg: u32 = if r.num_descriptors == dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED {
+                        prev_unbounded = true
+                        std.u32.MAX
+                    } else {
+                        prev_unbounded = false
+                        let span = r.num_descriptors.to_u64()
+                        let end_off = start + span
+                        if end_off > (std.u32.MAX.to_u64() + 1u64) {
+                            fail .Overflow {
+                                message: "parameter $i range $j descriptor offset span overflows u32"
+                            }
+                        }
+                        next_off = end_off
+                        let end_reg = r.base_shader_register.to_u64() + (span - 1u64)
+                        if end_reg > std.u32.MAX.to_u64() {
+                            fail .Overflow {
+                                message: "parameter $i range $j shader register range overflows u32"
+                            }
+                        }
+                        end_reg.to_u32()
+                    }
+                    push_checked_interval(
+                        mut intervals,
+                        RegInterval {
+                            range_type: r.range_type
+                            space: r.register_space
+                            first: r.base_shader_register
+                            last: last_reg
+                            visibility: p.visibility
+                        },
+                        "parameter $i range $j",
+                    )?
+                }
+            }
+        }
+        if cost > MAX_ROOT_SIGNATURE_DWORDS {
+            fail .RootSignature {
+                message: "root signature cost $cost DWORDs exceeds D3D12 limit ($MAX_ROOT_SIGNATURE_DWORDS)"
+            }
+        }
+    }
+    for i in 0u64..desc.static_samplers.len() {
+        let s = desc.static_samplers[i]
+        if !visibility_valid(s.visibility) {
+            fail .RootSignature { message: "static sampler $i has invalid visibility ${s.visibility}" }
+        }
+        push_checked_interval(
+            mut intervals,
+            RegInterval {
+                range_type: .Sampler
+                space: s.register_space
+                first: s.shader_register
+                last: s.shader_register
+                visibility: s.visibility
+            },
+            "static sampler $i",
+        )?
+    }
+    (cost, const_bytes)
+}
+
+/// Build a `SlotPlan` from a validated `dxbc_core.RootSignatureDesc` and its
+/// `dxbc_core.RootSignatureLayout`.
+pub fn SlotPlan.from_layout(
+    desc: dxbc_core.RootSignatureDesc,
+    layout: dxbc_core.RootSignatureLayout,
+) -> SlotPlan fails { PipelineError } {
+    if desc.parameters.len() != layout.parameters.len() {
+        fail .RootSignature { message: "root signature layout parameter count mismatch" }
+    }
+    let (cost, const_bytes) = validate_root_signature_desc(desc)?
+    let params: Vec<SlotParamEntry> = Vec.with_capacity(layout.parameters.len())
+    let table_ranges: Vec<SlotRangeBinding> = []
+    let ops: Vec<SlotOp> = []
+    let table_mask: u64 = 0
+    let desc_mask: u64 = 0
+    let const_mask: u64 = 0
+
+    for i in 0u64..layout.parameters.len() {
+        let pl = layout.parameters[i]
+        let p_idx = i.to_u32()
+        let bit: u64 = if i < 64 { 1u64 << i } else { 0u64 }
+        let kind: SlotParamKind = match pl.kind {
+            .Constants { shader_register, register_space, num_32bit_values } => {
+                const_mask |= bit
+                .Constants { shader_register, register_space, num_32bit_values }
+            }
+            .Descriptor { kind: dkind, shader_register, register_space } => {
+                desc_mask |= bit
+                ops.push(.RootVa {
+                    param_index: p_idx
+                    top_level_offset: pl.offset
+                    kind: dkind
+                })
+                .RootDescriptor { kind: dkind, shader_register, register_space }
+            }
+            .DescriptorTable { sampler, ranges } => {
+                table_mask |= bit
+                let range_start = table_ranges.len().to_u32()
+                let min_off: u64 = std.u64.MAX
+                let max_end: u64 = 0
+                let total_descs: u64 = 0
+                let contiguous = true
+                let has_unbounded = false
+                let expected_byte_off: u64 = 0
+                for j in 0u64..ranges.len() {
+                    let r = ranges[j]
+                    if r.byte_offset < min_off {
+                        min_off = r.byte_offset
+                    }
+                    if j == 0 {
+                        expected_byte_off = r.byte_offset
+                    } else if r.byte_offset != expected_byte_off {
+                        contiguous = false
+                    }
+                    match r.num_descriptors {
+                        .Some(cnt) => {
+                            let span_bytes = descriptor_table_bytes(cnt.to_u64())?
+                            let end_byte = try {
+                                port_bytes.checked_add_u64(r.byte_offset, span_bytes)?
+                            } catch {
+                                be => fail err_from_bytes(be, "table range byte end")
+                            }
+                            if end_byte > max_end {
+                                max_end = end_byte
+                            }
+                            expected_byte_off = end_byte
+                            total_descs = try {
+                                port_bytes.checked_add_u64(total_descs, cnt.to_u64())?
+                            } catch {
+                                be => fail err_from_bytes(be, "table descriptor count")
+                            }
+                        }
+                        .None => {
+                            has_unbounded = true
+                            contiguous = false
+                        }
+                    }
+                    table_ranges.push(SlotRangeBinding {
+                        param_index: p_idx
+                        range_type: r.range_type
+                        base_register: r.base_shader_register
+                        register_space: r.register_space
+                        count: r.num_descriptors
+                        descriptor_offset: r.descriptor_offset
+                        byte_offset_in_table: r.byte_offset
+                        visibility: pl.visibility
+                    })
+                }
+                if !ranges.is_empty() {
+                    let clamped_descs = if total_descs > std.u32.MAX.to_u64() {
+                        std.u32.MAX
+                    } else {
+                        total_descs.to_u32()
+                    }
+                    ops.push(.TableRun {
+                        param_index: p_idx
+                        top_level_offset: pl.offset
+                        min_byte_offset: min_off
+                        max_end_byte_offset: max_end
+                        descriptor_count: clamped_descs
+                        contiguous
+                        is_sampler: sampler
+                        has_unbounded
+                    })
+                }
+                .DescriptorTable {
+                    is_sampler: sampler
+                    range_start
+                    range_count: ranges.len().to_u32()
+                }
+            }
+        }
+        params.push(SlotParamEntry {
+            param_index: p_idx
+            top_level_offset: pl.offset
+            top_level_size: pl.size
+            visibility: pl.visibility
+            kind
+        })
+    }
+
+    let static_sampler_table_offset: Option<u32> = match layout.static_samplers {
+        .Some(t) => .Some(t.offset)
+        .None => .None
+    }
+    let static_sampler_slots: Vec<StaticSamplerSlot> = Vec.with_capacity(desc.static_samplers.len())
+    for i in 0u64..desc.static_samplers.len() {
+        let s = desc.static_samplers[i]
+        static_sampler_slots.push(StaticSamplerSlot {
+            index: i.to_u32()
+            byte_offset_in_table: descriptor_table_bytes(i)?
+            shader_register: s.shader_register
+            register_space: s.register_space
+            visibility: s.visibility
+        })
+    }
+
+    let buf_bytes = if layout.size < 8u32 { 8u32 } else { layout.size }
+    SlotPlan {
+        bind_points: BindPoints.standard()
+        top_level_size_bytes: layout.size
+        top_level_buffer_bytes: buf_bytes
+        root_constants_bytes: const_bytes
+        root_cost_dwords: cost
+        flags: layout.flags
+        params
+        table_ranges
+        static_sampler_table_offset
+        static_sampler_slots
+        ops
+        param_table_mask: table_mask
+        param_desc_mask: desc_mask
+        param_const_mask: const_mask
+    }
+}
+
+/// Validate `desc`, compute its `dxbc_core.RootSignatureLayout`, and return a `SlotPlan`.
+pub fn SlotPlan.from_desc(desc: dxbc_core.RootSignatureDesc) -> SlotPlan fails { PipelineError } {
+    let layout = try { dxbc_core.RootSignatureLayout.compute(desc)? } catch {
+        e => fail err_from_dxbc(e)
+    }
+    SlotPlan.from_layout(desc, layout)?
+}
+
+/// Decode an in-memory `D3D12_ROOT_SIGNATURE_DESC{,1,2}` slice via `d3d12_types`
+/// and build its `SlotPlan`.
+pub fn SlotPlan.from_mem_slice(
+    data: [u8],
+    base_addr: u64,
+    version: dxbc_core.RootSignatureVersion,
+    addr: u64,
+) -> SlotPlan fails { PipelineError } {
+    let desc = try { d3d12_types.root_sig_from_slice(data, base_addr, version, addr)? } catch {
+        e => fail err_from_d3d12_types(e)
+    }
+    SlotPlan.from_desc(desc)?
+}
+
+/// Decode an in-memory `D3D12_VERSIONED_ROOT_SIGNATURE_DESC` slice via
+/// `d3d12_types` and build its `SlotPlan`.
+pub fn SlotPlan.from_versioned_mem_slice(
+    data: [u8],
+    base_addr: u64,
+    addr: u64,
+) -> SlotPlan fails { PipelineError } {
+    let desc = try { d3d12_types.root_sig_from_versioned_slice(data, base_addr, addr)? } catch {
+        e => fail err_from_d3d12_types(e)
+    }
+    SlotPlan.from_desc(desc)?
+}
+
+/// Look up the top-level / table slot covering `(range_type, register, space)`
+/// visible to `visibility`.
+pub fn SlotPlan.find_register(
+    plan: SlotPlan,
+    range_type: dxbc_core.DescriptorRangeType,
+    register: u32,
+    space: u32,
+    visibility: u32,
+) -> Option<ResolvedSlot> {
+    for i in 0u64..plan.params.len() {
+        let p = plan.params[i]
+        if !visibilities_overlap(p.visibility, visibility) {
+            continue
+        }
+        match p.kind {
+            .Constants { shader_register, register_space, num_32bit_values } => {
+                if range_type == .Cbv && shader_register == register && register_space == space {
+                    return .Some(.Constants {
+                        param_index: p.param_index
+                        top_level_offset: p.top_level_offset
+                        num_32bit_values
+                    })
+                }
+            }
+            .RootDescriptor { kind, shader_register, register_space } => {
+                if root_desc_range_type(kind) == range_type
+                    && shader_register == register
+                    && register_space == space
+                {
+                    return .Some(.RootDescriptor {
+                        param_index: p.param_index
+                        top_level_offset: p.top_level_offset
+                        kind
+                    })
+                }
+            }
+            .DescriptorTable { range_start, range_count, .. } => {
+                let start = range_start.to_u64()
+                let end = start + range_count.to_u64()
+                for j in start..end {
+                    let r = plan.table_ranges[j]
+                    if r.range_type != range_type || r.register_space != space || register < r.base_register {
+                        continue
+                    }
+                    let delta = register - r.base_register
+                    let in_range = match r.count {
+                        .Some(cnt) => delta < cnt
+                        .None => true
+                    }
+                    if in_range {
+                        let desc_idx_u64 = r.descriptor_offset.to_u64() + delta.to_u64()
+                        if desc_idx_u64 > std.u32.MAX.to_u64() {
+                            return .None
+                        }
+                        let desc_idx = desc_idx_u64.to_u32()
+                        let byte_off = desc_idx_u64 * dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE
+                        return .Some(.TableEntry {
+                            param_index: p.param_index
+                            top_level_offset: p.top_level_offset
+                            descriptor_index: desc_idx
+                            byte_offset_in_table: byte_off
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if range_type == .Sampler {
+        if plan.static_sampler_table_offset is .Some(table_offset) {
+            for i in 0u64..plan.static_sampler_slots.len() {
+                let s = plan.static_sampler_slots[i]
+                if visibilities_overlap(s.visibility, visibility)
+                    && s.shader_register == register
+                    && s.register_space == space
+                {
+                    return .Some(.StaticSampler {
+                        table_offset
+                        index: s.index
+                        byte_offset_in_table: s.byte_offset_in_table
+                    })
+                }
+            }
+        }
+    }
+    .None
+}

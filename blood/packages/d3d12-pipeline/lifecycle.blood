@@ -1,0 +1,691 @@
+/// Generational handle-based `PipelineStore` owning and deduplicating
+/// `RootSignature`, `GraphicsPipeline`, `ComputePipeline`, and
+/// `MTLDepthStencilState` objects keyed by `shader_types.Hash128`, with optional
+/// `metal_core.pipeline.PipelineCache` integration and explicit `.destroy()`.
+namespace d3d12_pipeline
+
+// ---------------------------------------------------------------------------
+// Generational handles (8 bytes each; `generation == 0` is reserved invalid)
+// ---------------------------------------------------------------------------
+
+/// Generational handle to a `RootSignature` inside a `PipelineStore`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RootSigId {
+    pub index: u32
+    pub generation: u32
+}
+
+pub fn RootSigId.invalid() -> RootSigId { RootSigId { index: 0, generation: 0 } }
+pub fn RootSigId.is_valid(id: RootSigId) -> bool { id.generation != 0 }
+
+/// Generational handle to a `GraphicsPipeline` inside a `PipelineStore`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GraphicsPsoId {
+    pub index: u32
+    pub generation: u32
+}
+
+pub fn GraphicsPsoId.invalid() -> GraphicsPsoId { GraphicsPsoId { index: 0, generation: 0 } }
+pub fn GraphicsPsoId.is_valid(id: GraphicsPsoId) -> bool { id.generation != 0 }
+
+/// Generational handle to a `ComputePipeline` inside a `PipelineStore`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ComputePsoId {
+    pub index: u32
+    pub generation: u32
+}
+
+pub fn ComputePsoId.invalid() -> ComputePsoId { ComputePsoId { index: 0, generation: 0 } }
+pub fn ComputePsoId.is_valid(id: ComputePsoId) -> bool { id.generation != 0 }
+
+@overflow(wrap)
+priv fn next_generation(g: u32) -> u32 {
+    let n = g + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv struct RootSigSlot {
+    generation: u32
+    ref_count: u32
+    key: shader_types.Hash128
+    value: Option<RootSignature>
+}
+
+priv struct GraphicsPsoSlot {
+    generation: u32
+    ref_count: u32
+    key: shader_types.Hash128
+    value: Option<GraphicsPipeline>
+}
+
+priv struct ComputePsoSlot {
+    generation: u32
+    ref_count: u32
+    key: shader_types.Hash128
+    value: Option<ComputePipeline>
+}
+
+/// Live counts and deduplication-hit counters for a `PipelineStore` (64 bytes).
+@derive(Copy, Eq, Show)
+pub struct PipelineStoreStats {
+    pub root_sig_count: u64 = 0
+    pub graphics_pso_count: u64 = 0
+    pub compute_pso_count: u64 = 0
+    pub depth_stencil_count: u64 = 0
+    pub root_sig_hits: u64 = 0
+    pub graphics_pso_hits: u64 = 0
+    pub compute_pso_hits: u64 = 0
+    pub depth_stencil_hits: u64 = 0
+}
+
+/// Deduplicating generational store for D3D12-on-Metal 4 pipeline objects
+/// (non-`Copy`). Call `PipelineStore.destroy` explicitly when shutting down.
+pub struct PipelineStore {
+    priv dev: port_metal4.Device
+    priv compiler: port_metal4.Compiler
+    priv cache: Option<metal_core.pipeline.PipelineCache>
+    priv root_sigs: Vec<RootSigSlot>
+    priv root_sig_by_hash: Map<shader_types.Hash128, u32>
+    priv root_sig_free: Vec<u32>
+    priv graphics_psos: Vec<GraphicsPsoSlot>
+    priv graphics_by_hash: Map<shader_types.Hash128, u32>
+    priv graphics_free: Vec<u32>
+    priv compute_psos: Vec<ComputePsoSlot>
+    priv compute_by_hash: Map<shader_types.Hash128, u32>
+    priv compute_free: Vec<u32>
+    priv depth_stencils: Map<shader_types.Hash128, port_metal4.DepthStencilState>
+    priv stats: PipelineStoreStats
+    priv destroyed: bool
+}
+
+priv fn make_empty_store(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    cache: Option<metal_core.pipeline.PipelineCache>,
+) -> PipelineStore {
+    PipelineStore {
+        dev
+        compiler
+        cache
+        root_sigs: []
+        root_sig_by_hash: Map.new()
+        root_sig_free: []
+        graphics_psos: []
+        graphics_by_hash: Map.new()
+        graphics_free: []
+        compute_psos: []
+        compute_by_hash: Map.new()
+        compute_free: []
+        depth_stencils: Map.new()
+        stats: PipelineStoreStats {}
+        destroyed: false
+    }
+}
+
+/// Create a `PipelineStore` owning a fresh `MTL4Compiler` on `dev`.
+pub fn PipelineStore.new(
+    dev: port_metal4.Device,
+) -> PipelineStore needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if dev.is_null() {
+        fail .InvalidArgument { message: "null Metal device" }
+    }
+    let compiler = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+    make_empty_store(dev.retain(), compiler, .None)
+}
+
+/// Create a `PipelineStore` sharing the `MTL4Compiler` of an external
+/// `metal_core.pipeline.PipelineCache`. The caller retains ownership of `cache`
+/// and closes it after `PipelineStore.destroy`.
+pub fn PipelineStore.with_cache(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+) -> PipelineStore needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if dev.is_null() {
+        fail .InvalidArgument { message: "null Metal device" }
+    }
+    let comp = cache.compiler()
+    if comp.is_null() {
+        fail .Unavailable { message: "PipelineCache is closed" }
+    }
+    make_empty_store(dev.retain(), comp.retain(), .Some(cache))
+}
+
+priv fn ensure_alive(s: PipelineStore) fails { PipelineError } {
+    if s.destroyed {
+        fail .Unavailable { message: "PipelineStore has been destroyed" }
+    }
+}
+
+pub fn PipelineStore.is_destroyed(s: PipelineStore) -> bool { s.destroyed }
+pub fn PipelineStore.stats(s: PipelineStore) -> PipelineStoreStats { s.stats }
+pub fn PipelineStore.cache(s: PipelineStore) -> Option<metal_core.pipeline.PipelineCache> { s.cache }
+pub fn PipelineStore.compiler(s: PipelineStore) -> port_metal4.Compiler { s.compiler }
+
+// ---------------------------------------------------------------------------
+// Deduplicated `MTLDepthStencilState` cache
+// ---------------------------------------------------------------------------
+
+priv fn get_or_insert_dss_borrowed(
+    mut s: PipelineStore,
+    desc: port_metal4.DepthStencilDesc,
+    label: str,
+) -> port_metal4.DepthStencilState needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    validate_depth_stencil_desc(desc)?
+    let key = hash_depth_stencil_desc(desc)
+    if s.depth_stencils.lookup(key) is .Some(existing) {
+        s.stats.depth_stencil_hits += 1
+        return existing
+    }
+    let lbl = non_empty_label(label, "d3d12-dss")
+    let created = try { port_metal4.DepthStencilState.new(s.dev, desc, lbl)? } catch {
+        e => fail err_from_metal(e)
+    }
+    s.depth_stencils.insert(key, created)
+    s.stats.depth_stencil_count += 1
+    created
+}
+
+/// Look up or create a deduplicated `MTLDepthStencilState` keyed by
+/// `hash_depth_stencil_desc(desc)`. Returns a **retained** handle (release with
+/// `port_metal4.release`).
+pub fn PipelineStore.get_or_create_depth_stencil(
+    mut s: PipelineStore,
+    desc: port_metal4.DepthStencilDesc,
+    label: str,
+) -> port_metal4.DepthStencilState needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    get_or_insert_dss_borrowed(mut s, desc, label)?.retain()
+}
+
+// ---------------------------------------------------------------------------
+// Root signatures
+// ---------------------------------------------------------------------------
+
+/// Create or deduplicate a `RootSignature` by its canonical `Hash128`.
+pub fn PipelineStore.create_root_signature(
+    mut s: PipelineStore,
+    desc: dxbc_core.RootSignatureDesc,
+) -> RootSigId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    let key = hash_root_signature_desc(desc)?
+    if s.root_sig_by_hash.lookup(key) is .Some(idx_u32) {
+        let idx = idx_u32.to_u64()
+        let gen = s.root_sigs[idx].generation
+        if s.root_sigs[idx].ref_count == std.u32.MAX {
+            fail .Overflow { message: "RootSignature ref_count overflow" }
+        }
+        s.root_sigs[idx].ref_count += 1
+        s.stats.root_sig_hits += 1
+        return RootSigId { index: idx_u32, generation: gen }
+    }
+    let rs = RootSignature.create(s.dev, desc)?
+    let id = match (try s.root_sig_free.pop()) {
+        .Ok(idx_u32) => {
+            let idx = idx_u32.to_u64()
+            let gen = s.root_sigs[idx].generation
+            s.root_sigs[idx] = RootSigSlot {
+                generation: gen
+                ref_count: 1
+                key
+                value: .Some(move rs)
+            }
+            RootSigId { index: idx_u32, generation: gen }
+        }
+        .Err(_) => {
+            let len = s.root_sigs.len()
+            if len >= std.u32.MAX.to_u64() {
+                rs.close()
+                fail .Overflow { message: "RootSignature table full" }
+            }
+            let idx_u32 = len.to_u32()
+            s.root_sigs.push(RootSigSlot {
+                generation: 1
+                ref_count: 1
+                key
+                value: .Some(move rs)
+            })
+            RootSigId { index: idx_u32, generation: 1 }
+        }
+    }
+    s.root_sig_by_hash.insert(key, id.index)
+    s.stats.root_sig_count += 1
+    id
+}
+
+/// Parse a serialized `RTS0` / DXBC blob and create or deduplicate its `RootSignature`.
+pub fn PipelineStore.create_root_signature_from_blob(
+    mut s: PipelineStore,
+    blob: [u8],
+) -> RootSigId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let desc = try { dxbc_core.RootSignatureDesc.from_blob(blob)? } catch {
+        e => fail err_from_dxbc(e)
+    }
+    s.create_root_signature(desc)?
+}
+
+pub fn PipelineStore.contains_root_signature(s: PipelineStore, id: RootSigId) -> bool {
+    if !id.is_valid() { return false }
+    let idx = id.index.to_u64()
+    idx < s.root_sigs.len()
+        && s.root_sigs[idx].generation == id.generation
+        && s.root_sigs[idx].value.is_some()
+}
+
+pub fn PipelineStore.root_signature_ref_count(s: PipelineStore, id: RootSigId) -> u32 {
+    if !s.contains_root_signature(id) { return 0 }
+    s.root_sigs[id.index.to_u64()].ref_count
+}
+
+/// Borrow the live `RootSignature` for `id` inside `f`.
+pub fn PipelineStore.with_root_signature<R>(
+    s: PipelineStore,
+    id: RootSigId,
+    f: (RootSignature) -> R from { f },
+) -> Option<R> {
+    if !s.contains_root_signature(id) { return .None }
+    match s.root_sigs[id.index.to_u64()].value {
+        .Some(rs) => .Some(f(rs))
+        .None => .None
+    }
+}
+
+/// Release one reference to `id`. Returns `true` if the handle was live.
+pub fn PipelineStore.release_root_signature(
+    mut s: PipelineStore,
+    id: RootSigId,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    if !s.contains_root_signature(id) { return false }
+    let idx = id.index.to_u64()
+    if s.root_sigs[idx].ref_count > 1 {
+        s.root_sigs[idx].ref_count -= 1
+        return true
+    }
+    let empty: Option<RootSignature> = .None
+    let old = std.mem.replace(mut s.root_sigs[idx].value, move empty)
+    let key = s.root_sigs[idx].key
+    let _ = s.root_sig_by_hash.remove(key)
+    s.root_sigs[idx].ref_count = 0
+    s.root_sigs[idx].generation = next_generation(s.root_sigs[idx].generation)
+    s.root_sig_free.push(id.index)
+    s.stats.root_sig_count -= 1
+    if old is .Some(rs) {
+        rs.close()
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Graphics pipelines
+// ---------------------------------------------------------------------------
+
+priv fn insert_graphics_pso(
+    mut s: PipelineStore,
+    key: shader_types.Hash128,
+    move pso: GraphicsPipeline,
+) -> GraphicsPsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let id = match (try s.graphics_free.pop()) {
+        .Ok(idx_u32) => {
+            let idx = idx_u32.to_u64()
+            let gen = s.graphics_psos[idx].generation
+            s.graphics_psos[idx] = GraphicsPsoSlot {
+                generation: gen
+                ref_count: 1
+                key
+                value: .Some(move pso)
+            }
+            GraphicsPsoId { index: idx_u32, generation: gen }
+        }
+        .Err(_) => {
+            let len = s.graphics_psos.len()
+            if len >= std.u32.MAX.to_u64() {
+                pso.close()
+                fail .Overflow { message: "GraphicsPipeline table full" }
+            }
+            let idx_u32 = len.to_u32()
+            s.graphics_psos.push(GraphicsPsoSlot {
+                generation: 1
+                ref_count: 1
+                key
+                value: .Some(move pso)
+            })
+            GraphicsPsoId { index: idx_u32, generation: 1 }
+        }
+    }
+    s.graphics_by_hash.insert(key, id.index)
+    s.stats.graphics_pso_count += 1
+    id
+}
+
+priv fn try_hit_graphics(mut s: PipelineStore, key: shader_types.Hash128) -> Option<GraphicsPsoId> fails { PipelineError } {
+    let .Some(idx_u32) = s.graphics_by_hash.lookup(key) else { return .None }
+    let idx = idx_u32.to_u64()
+    if s.graphics_psos[idx].ref_count == std.u32.MAX {
+        fail .Overflow { message: "GraphicsPipeline ref_count overflow" }
+    }
+    s.graphics_psos[idx].ref_count += 1
+    s.stats.graphics_pso_hits += 1
+    .Some(GraphicsPsoId { index: idx_u32, generation: s.graphics_psos[idx].generation })
+}
+
+/// Create or deduplicate a `GraphicsPipeline` (and its `MTLDepthStencilState`).
+pub fn PipelineStore.create_graphics_pso(
+    mut s: PipelineStore,
+    desc: GraphicsPipelineDesc,
+) -> GraphicsPsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    let key = desc.cache_key()
+    if try_hit_graphics(mut s, key)? is .Some(id) {
+        return id
+    }
+    let ds_desc = resolve_graphics_depth_stencil(desc)?
+    let dss = get_or_insert_dss_borrowed(mut s, ds_desc, desc.label)?
+    let pso = GraphicsPipeline.create_with_dss(s.dev, s.compiler, .Some(dss), desc)?
+    insert_graphics_pso(mut s, key, move pso)?
+}
+
+/// Create or deduplicate a `GraphicsPipeline`, routing misses through the
+/// attached `metal_core.pipeline.PipelineCache` when present.
+pub fn PipelineStore.create_graphics_pso_cached(
+    mut s: PipelineStore,
+    desc: GraphicsPipelineDesc,
+) -> (GraphicsPsoId, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    ensure_alive(s)?
+    let key = desc.cache_key()
+    if try_hit_graphics(mut s, key)? is .Some(id) {
+        return (id, .MemoryHit)
+    }
+    let ds_desc = resolve_graphics_depth_stencil(desc)?
+    let dss = get_or_insert_dss_borrowed(mut s, ds_desc, desc.label)?
+    match s.cache {
+        .Some(c) => {
+            let (pso, outcome) = GraphicsPipeline.create_with_cache(s.dev, c, .Some(dss), desc)?
+            let id = insert_graphics_pso(mut s, key, move pso)?
+            (id, outcome)
+        }
+        .None => {
+            let pso = GraphicsPipeline.create_with_dss(s.dev, s.compiler, .Some(dss), desc)?
+            let id = insert_graphics_pso(mut s, key, move pso)?
+            (id, .Compiled)
+        }
+    }
+}
+
+pub fn PipelineStore.contains_graphics_pso(s: PipelineStore, id: GraphicsPsoId) -> bool {
+    if !id.is_valid() { return false }
+    let idx = id.index.to_u64()
+    idx < s.graphics_psos.len()
+        && s.graphics_psos[idx].generation == id.generation
+        && s.graphics_psos[idx].value.is_some()
+}
+
+pub fn PipelineStore.graphics_pso_ref_count(s: PipelineStore, id: GraphicsPsoId) -> u32 {
+    if !s.contains_graphics_pso(id) { return 0 }
+    s.graphics_psos[id.index.to_u64()].ref_count
+}
+
+/// Borrow the live `GraphicsPipeline` for `id` inside `f`.
+pub fn PipelineStore.with_graphics_pso<R>(
+    s: PipelineStore,
+    id: GraphicsPsoId,
+    f: (GraphicsPipeline) -> R from { f },
+) -> Option<R> {
+    if !s.contains_graphics_pso(id) { return .None }
+    match s.graphics_psos[id.index.to_u64()].value {
+        .Some(p) => .Some(f(p))
+        .None => .None
+    }
+}
+
+/// Borrow the raw `port_metal4.RenderPipeline` handle for `id` (valid while live).
+pub fn PipelineStore.get_graphics_handle(s: PipelineStore, id: GraphicsPsoId) -> Option<port_metal4.RenderPipeline> {
+    if !s.contains_graphics_pso(id) { return .None }
+    match s.graphics_psos[id.index.to_u64()].value {
+        .Some(p) => .Some(p.pso)
+        .None => .None
+    }
+}
+
+/// Borrow the raw `port_metal4.DepthStencilState` handle for graphics PSO `id`.
+pub fn PipelineStore.get_graphics_depth_stencil(s: PipelineStore, id: GraphicsPsoId) -> Option<port_metal4.DepthStencilState> {
+    if !s.contains_graphics_pso(id) { return .None }
+    match s.graphics_psos[id.index.to_u64()].value {
+        .Some(p) => .Some(p.depth_stencil_state)
+        .None => .None
+    }
+}
+
+/// Release one reference to `id`. Returns `true` if the handle was live.
+pub fn PipelineStore.release_graphics_pso(
+    mut s: PipelineStore,
+    id: GraphicsPsoId,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    if !s.contains_graphics_pso(id) { return false }
+    let idx = id.index.to_u64()
+    if s.graphics_psos[idx].ref_count > 1 {
+        s.graphics_psos[idx].ref_count -= 1
+        return true
+    }
+    let empty: Option<GraphicsPipeline> = .None
+    let old = std.mem.replace(mut s.graphics_psos[idx].value, move empty)
+    let key = s.graphics_psos[idx].key
+    let _ = s.graphics_by_hash.remove(key)
+    s.graphics_psos[idx].ref_count = 0
+    s.graphics_psos[idx].generation = next_generation(s.graphics_psos[idx].generation)
+    s.graphics_free.push(id.index)
+    s.stats.graphics_pso_count -= 1
+    if old is .Some(p) {
+        p.close()
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Compute pipelines
+// ---------------------------------------------------------------------------
+
+priv fn insert_compute_pso(
+    mut s: PipelineStore,
+    key: shader_types.Hash128,
+    move pso: ComputePipeline,
+) -> ComputePsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let id = match (try s.compute_free.pop()) {
+        .Ok(idx_u32) => {
+            let idx = idx_u32.to_u64()
+            let gen = s.compute_psos[idx].generation
+            s.compute_psos[idx] = ComputePsoSlot {
+                generation: gen
+                ref_count: 1
+                key
+                value: .Some(move pso)
+            }
+            ComputePsoId { index: idx_u32, generation: gen }
+        }
+        .Err(_) => {
+            let len = s.compute_psos.len()
+            if len >= std.u32.MAX.to_u64() {
+                pso.close()
+                fail .Overflow { message: "ComputePipeline table full" }
+            }
+            let idx_u32 = len.to_u32()
+            s.compute_psos.push(ComputePsoSlot {
+                generation: 1
+                ref_count: 1
+                key
+                value: .Some(move pso)
+            })
+            ComputePsoId { index: idx_u32, generation: 1 }
+        }
+    }
+    s.compute_by_hash.insert(key, id.index)
+    s.stats.compute_pso_count += 1
+    id
+}
+
+priv fn try_hit_compute(mut s: PipelineStore, key: shader_types.Hash128) -> Option<ComputePsoId> fails { PipelineError } {
+    let .Some(idx_u32) = s.compute_by_hash.lookup(key) else { return .None }
+    let idx = idx_u32.to_u64()
+    if s.compute_psos[idx].ref_count == std.u32.MAX {
+        fail .Overflow { message: "ComputePipeline ref_count overflow" }
+    }
+    s.compute_psos[idx].ref_count += 1
+    s.stats.compute_pso_hits += 1
+    .Some(ComputePsoId { index: idx_u32, generation: s.compute_psos[idx].generation })
+}
+
+/// Create or deduplicate a `ComputePipeline`.
+pub fn PipelineStore.create_compute_pso(
+    mut s: PipelineStore,
+    desc: ComputePipelineDesc,
+) -> ComputePsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    let key = desc.cache_key()
+    if try_hit_compute(mut s, key)? is .Some(id) {
+        return id
+    }
+    let pso = ComputePipeline.create(s.dev, s.compiler, desc)?
+    insert_compute_pso(mut s, key, move pso)?
+}
+
+/// Create or deduplicate a `ComputePipeline`, routing misses through the
+/// attached `metal_core.pipeline.PipelineCache` when present.
+pub fn PipelineStore.create_compute_pso_cached(
+    mut s: PipelineStore,
+    desc: ComputePipelineDesc,
+) -> (ComputePsoId, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    ensure_alive(s)?
+    let key = desc.cache_key()
+    if try_hit_compute(mut s, key)? is .Some(id) {
+        return (id, .MemoryHit)
+    }
+    match s.cache {
+        .Some(c) => {
+            let (pso, outcome) = ComputePipeline.create_with_cache(s.dev, c, desc)?
+            let id = insert_compute_pso(mut s, key, move pso)?
+            (id, outcome)
+        }
+        .None => {
+            let pso = ComputePipeline.create(s.dev, s.compiler, desc)?
+            let id = insert_compute_pso(mut s, key, move pso)?
+            (id, .Compiled)
+        }
+    }
+}
+
+pub fn PipelineStore.contains_compute_pso(s: PipelineStore, id: ComputePsoId) -> bool {
+    if !id.is_valid() { return false }
+    let idx = id.index.to_u64()
+    idx < s.compute_psos.len()
+        && s.compute_psos[idx].generation == id.generation
+        && s.compute_psos[idx].value.is_some()
+}
+
+pub fn PipelineStore.compute_pso_ref_count(s: PipelineStore, id: ComputePsoId) -> u32 {
+    if !s.contains_compute_pso(id) { return 0 }
+    s.compute_psos[id.index.to_u64()].ref_count
+}
+
+/// Borrow the live `ComputePipeline` for `id` inside `f`.
+pub fn PipelineStore.with_compute_pso<R>(
+    s: PipelineStore,
+    id: ComputePsoId,
+    f: (ComputePipeline) -> R from { f },
+) -> Option<R> {
+    if !s.contains_compute_pso(id) { return .None }
+    match s.compute_psos[id.index.to_u64()].value {
+        .Some(p) => .Some(f(p))
+        .None => .None
+    }
+}
+
+/// Borrow the raw `port_metal4.ComputePipeline` handle for `id` (valid while live).
+pub fn PipelineStore.get_compute_handle(s: PipelineStore, id: ComputePsoId) -> Option<port_metal4.ComputePipeline> {
+    if !s.contains_compute_pso(id) { return .None }
+    match s.compute_psos[id.index.to_u64()].value {
+        .Some(p) => .Some(p.pso)
+        .None => .None
+    }
+}
+
+/// Release one reference to `id`. Returns `true` if the handle was live.
+pub fn PipelineStore.release_compute_pso(
+    mut s: PipelineStore,
+    id: ComputePsoId,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    if !s.contains_compute_pso(id) { return false }
+    let idx = id.index.to_u64()
+    if s.compute_psos[idx].ref_count > 1 {
+        s.compute_psos[idx].ref_count -= 1
+        return true
+    }
+    let empty: Option<ComputePipeline> = .None
+    let old = std.mem.replace(mut s.compute_psos[idx].value, move empty)
+    let key = s.compute_psos[idx].key
+    let _ = s.compute_by_hash.remove(key)
+    s.compute_psos[idx].ref_count = 0
+    s.compute_psos[idx].generation = next_generation(s.compute_psos[idx].generation)
+    s.compute_free.push(id.index)
+    s.stats.compute_pso_count -= 1
+    if old is .Some(p) {
+        p.close()
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Explicit teardown
+// ---------------------------------------------------------------------------
+
+/// Release all live pipelines, root signatures, cached depth-stencil states,
+/// and the store's retained compiler and device handles. Safe to call more than once.
+pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi } {
+    if s.destroyed {
+        return
+    }
+    for slot in mut s.graphics_psos {
+        let empty: Option<GraphicsPipeline> = .None
+        if std.mem.replace(mut slot.value, move empty) is .Some(p) {
+            p.close()
+        }
+        slot.ref_count = 0
+        slot.generation = next_generation(slot.generation)
+    }
+    for slot in mut s.compute_psos {
+        let empty: Option<ComputePipeline> = .None
+        if std.mem.replace(mut slot.value, move empty) is .Some(p) {
+            p.close()
+        }
+        slot.ref_count = 0
+        slot.generation = next_generation(slot.generation)
+    }
+    for slot in mut s.root_sigs {
+        let empty: Option<RootSignature> = .None
+        if std.mem.replace(mut slot.value, move empty) is .Some(rs) {
+            rs.close()
+        }
+        slot.ref_count = 0
+        slot.generation = next_generation(slot.generation)
+    }
+    let dk = s.depth_stencils.keys_view()
+    for i in 0u64..dk.len() {
+        if s.depth_stencils.lookup(dk[i]) is .Some(dss) {
+            port_metal4.release(dss.handle())
+        }
+    }
+    s.depth_stencils = Map.new()
+    s.root_sig_by_hash = Map.new()
+    s.graphics_by_hash = Map.new()
+    s.compute_by_hash = Map.new()
+    s.root_sig_free = []
+    s.graphics_free = []
+    s.compute_free = []
+    s.stats.root_sig_count = 0
+    s.stats.graphics_pso_count = 0
+    s.stats.compute_pso_count = 0
+    s.stats.depth_stencil_count = 0
+    port_metal4.release(s.compiler.handle())
+    port_metal4.release(s.dev.handle())
+    s.compiler = port_metal4.Compiler.null()
+    s.dev = port_metal4.Device.null()
+    s.cache = .None
+    s.destroyed = true
+}

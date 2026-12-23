@@ -1,0 +1,837 @@
+/// D3D12 graphics pipeline state descriptor and Metal 4 `GraphicsPipeline`
+/// compiled via `port_metal4.RenderPipeline.new_v2` and
+/// `port_metal4.DepthStencilState.new`.
+///
+/// Supports VS+PS and VS-only (depth-only and discard-all) raster pipelines.
+/// HS/DS (tessellation), GS (geometry), AS/MS (mesh), and stream output fail
+/// honestly with `PipelineError.NotImplemented` (`E_NOTIMPL`).
+namespace d3d12_pipeline
+
+/// Input descriptor for creating a `GraphicsPipeline` (non-`Copy`).
+pub struct GraphicsPipelineDesc {
+    /// Required vertex shader.
+    pub vs: ShaderSource
+    /// Optional pixel shader.
+    pub ps: Option<ShaderSource> = .None
+    /// Optional hull shader (rejected honestly with `NotImplemented`).
+    pub hs: Option<ShaderSource> = .None
+    /// Optional domain shader (rejected honestly with `NotImplemented`).
+    pub ds: Option<ShaderSource> = .None
+    /// Optional geometry shader (rejected honestly with `NotImplemented`).
+    pub gs: Option<ShaderSource> = .None
+    /// Optional mesh shader (rejected honestly with `NotImplemented`).
+    pub ms: Option<ShaderSource> = .None
+    /// Optional amplification shader (rejected honestly with `NotImplemented`).
+    pub as_shader: Option<ShaderSource> = .None
+    /// Stream-output presence flag (rejected honestly with `NotImplemented`).
+    pub has_stream_output: bool = false
+    pub root_signature: Option<dxbc_core.RootSignatureDesc> = .None
+    /// Optional precomputed root-signature digest (derived from `root_signature` if zero).
+    pub root_sig_hash: shader_types.Hash128 = shader_types.Hash128.zero()
+    pub blend: BlendDesc = BlendDesc.default()
+    pub sample_mask: u32 = 0xFFFF_FFFF
+    pub rasterizer: RasterizerDesc = RasterizerDesc.default()
+    /// Optional pre-translated `RasterState` (e.g. from `RasterizerDesc1`/`2`).
+    pub rasterizer_override: Option<RasterState> = .None
+    pub depth_stencil: D3dDepthStencilDesc = D3dDepthStencilDesc.default()
+    /// Optional pre-translated `port_metal4.DepthStencilDesc`.
+    pub depth_stencil_override: Option<port_metal4.DepthStencilDesc> = .None
+    /// D3D12 input-assembler elements (used when `raw_input_layout` is `.None`).
+    pub input_elements: Vec<shader_types.InputElement> = []
+    /// Optional explicit per-IA-slot vertex buffer strides in bytes (`0` = derived).
+    pub input_slot_strides: Option<[u32; 24]> = .None
+    /// Optional direct Metal vertex descriptor (for hand-written MSL shaders).
+    pub raw_input_layout: Option<InputLayout> = .None
+    /// Render-target `DXGI_FORMAT` list (`len <= 8`; `0` = unbound slot).
+    pub rtv_formats: Vec<u32> = []
+    /// Optional explicit `port_metal4.ColorAttachmentDesc` slice (validated up front).
+    pub color_attachments_override: Option<Vec<port_metal4.ColorAttachmentDesc>> = .None
+    /// Depth-stencil `DXGI_FORMAT` (`0` = no depth-stencil attachment).
+    pub dsv_format: u32 = 0
+    /// `D3D12_PRIMITIVE_TOPOLOGY_TYPE` (`d3d12_types.TOPO_TYPE_*`).
+    pub topology_type: u32 = d3d12_types.TOPO_TYPE_TRIANGLE
+    /// `D3D12_INDEX_BUFFER_STRIP_CUT_VALUE` (`d3d12_types.STRIP_CUT_*`).
+    pub strip_cut_value: u32 = d3d12_types.STRIP_CUT_DISABLED
+    pub sample_count: u32 = 1
+    pub alpha_to_one: bool = false
+    /// Explicit override for `rasterizationEnabled`. When `.None` and `ps` is
+    /// absent with `color_count == 0`, resolves to `true` for depth-only
+    /// (`dsv_format != 0`) and `false` for discard-all (`dsv_format == 0`).
+    /// Note: Metal 4 requires `vertex void` whenever `rasterizationEnabled` is `false`.
+    pub rasterization_enabled: Option<bool> = .None
+    pub max_vertex_amp: u32 = 1
+    pub color_mapping_state: u32 = port_metal4.COLOR_MAPPING_IDENTITY
+    pub support_icb: bool = false
+    pub support_vs_binary_link: bool = false
+    pub support_fs_binary_link: bool = false
+    pub pso_opt_v2: bool = false
+    pub compile_opts: ShaderCompileOptions = ShaderCompileOptions {}
+    pub label: str = ""
+}
+
+priv fn hash_blend_desc(b: BlendDesc, mut k: shader_types.KeyHasher) {
+    k.u32(b.alpha_to_coverage_enable.to_u32())
+    k.u32(b.independent_blend_enable.to_u32())
+    for i in 0u64..MAX_RENDER_TARGETS {
+        let rt = b.render_target[i]
+        k.u32(rt.blend_enable.to_u32())
+        k.u32(rt.logic_op_enable.to_u32())
+        k.u32(rt.src_blend)
+        k.u32(rt.dest_blend)
+        k.u32(rt.blend_op)
+        k.u32(rt.src_blend_alpha)
+        k.u32(rt.dest_blend_alpha)
+        k.u32(rt.blend_op_alpha)
+        k.u32(rt.logic_op)
+        k.u32(rt.render_target_write_mask.to_u32())
+    }
+}
+
+priv fn hash_d3d_ds_op(o: DepthStencilOpDesc, mut k: shader_types.KeyHasher) {
+    k.u32(o.stencil_fail_op)
+    k.u32(o.stencil_depth_fail_op)
+    k.u32(o.stencil_pass_op)
+    k.u32(o.stencil_func)
+}
+
+priv fn hash_d3d_ds_desc(d: D3dDepthStencilDesc, mut k: shader_types.KeyHasher) {
+    k.u32(d.depth_enable.to_u32())
+    k.u32(d.depth_write_mask)
+    k.u32(d.depth_func)
+    k.u32(d.stencil_enable.to_u32())
+    k.u32(d.stencil_read_mask.to_u32())
+    k.u32(d.stencil_write_mask.to_u32())
+    hash_d3d_ds_op(d.front_face, mut k)
+    hash_d3d_ds_op(d.back_face, mut k)
+}
+
+priv fn hash_rasterizer_desc(r: RasterizerDesc, mut k: shader_types.KeyHasher) {
+    k.u32(r.fill_mode)
+    k.u32(r.cull_mode)
+    k.u32(r.front_counter_clockwise.to_u32())
+    k.u32(r.depth_bias.to_u32())
+    k.u32(std.f32.to_bits(r.depth_bias_clamp))
+    k.u32(std.f32.to_bits(r.slope_scaled_depth_bias))
+    k.u32(r.depth_clip_enable.to_u32())
+    k.u32(r.multisample_enable.to_u32())
+    k.u32(r.antialiased_line_enable.to_u32())
+    k.u32(r.forced_sample_count)
+    k.u32(r.conservative_raster)
+}
+
+/// Compute a deterministic 128-bit deduplication key for `d`.
+pub fn GraphicsPipelineDesc.cache_key(d: GraphicsPipelineDesc) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/graphics-pso/v1")
+    d.vs.hash_into(mut k)
+    match d.ps {
+        .Some(ps) => {
+            k.u32(1)
+            ps.hash_into(mut k)
+        }
+        .None => k.u32(0)
+    }
+    k.hash128(hash_root_signature_desc_opt(d.root_signature, d.root_sig_hash))
+    hash_blend_desc(d.blend, mut k)
+    k.u32(d.sample_mask)
+    match d.rasterizer_override {
+        .Some(r) => {
+            k.u32(1)
+            hash_raster_state(r, mut k)
+        }
+        .None => {
+            k.u32(0)
+            hash_rasterizer_desc(d.rasterizer, mut k)
+        }
+    }
+    match d.depth_stencil_override {
+        .Some(ds) => {
+            k.u32(1)
+            k.hash128(hash_depth_stencil_desc(ds))
+        }
+        .None => {
+            k.u32(0)
+            hash_d3d_ds_desc(d.depth_stencil, mut k)
+        }
+    }
+    match d.raw_input_layout {
+        .Some(il) => {
+            k.u32(1)
+            k.u64(il.attributes.len())
+            for i in 0u64..il.attributes.len() {
+                let a = il.attributes[i]
+                k.u32(a.index)
+                k.u32(a.format)
+                k.u32(a.offset)
+                k.u32(a.buffer_index)
+            }
+            k.u64(il.layouts.len())
+            for i in 0u64..il.layouts.len() {
+                let l = il.layouts[i]
+                k.u32(l.buffer_index)
+                k.u32(l.stride)
+                k.u32(l.step_function)
+                k.u32(l.step_rate)
+            }
+        }
+        .None => {
+            k.u32(0)
+            k.u64(d.input_elements.len())
+            for i in 0u64..d.input_elements.len() {
+                let e = d.input_elements[i]
+                k.str(e.semantic_name)
+                k.u32(e.semantic_index)
+                k.u32(e.format)
+                k.u32(e.input_slot)
+                k.u32(e.aligned_byte_offset)
+                k.u32(e.input_slot_class)
+                k.u32(e.instance_data_step_rate)
+            }
+            match d.input_slot_strides {
+                .Some(s) => {
+                    k.u32(1)
+                    for i in 0u64..24u64 { k.u32(s[i]) }
+                }
+                .None => k.u32(0)
+            }
+        }
+    }
+    match d.color_attachments_override {
+        .Some(atts) => {
+            k.u32(1)
+            k.u64(atts.len())
+            for i in 0u64..atts.len() {
+                let a = atts[i]
+                k.u32(a.pixel_format)
+                k.u32(a.write_mask.to_u32())
+                k.u32(a.blend_enable.to_u32())
+                k.u32(a.rgb_op.to_u32())
+                k.u32(a.alpha_op.to_u32())
+                k.u32(a.src_rgb.to_u32())
+                k.u32(a.dst_rgb.to_u32())
+                k.u32(a.src_alpha.to_u32())
+                k.u32(a.dst_alpha.to_u32())
+            }
+        }
+        .None => {
+            k.u32(0)
+            k.u64(d.rtv_formats.len())
+            for i in 0u64..d.rtv_formats.len() {
+                k.u32(d.rtv_formats[i])
+            }
+        }
+    }
+    k.u32(d.dsv_format)
+    k.u32(d.topology_type)
+    k.u32(d.strip_cut_value)
+    k.u32(d.sample_count)
+    k.u32(if d.alpha_to_one { 1 } else { 0 })
+    let rast_flag: u32 = match d.rasterization_enabled {
+        .None => 0
+        .Some(false) => 1
+        .Some(true) => 2
+    }
+    k.u32(rast_flag)
+    k.u32(d.max_vertex_amp)
+    k.u32(d.color_mapping_state)
+    k.u32(if d.support_icb { 1 } else { 0 })
+    k.u32(if d.support_vs_binary_link { 1 } else { 0 })
+    k.u32(if d.support_fs_binary_link { 1 } else { 0 })
+    k.u32(if d.pso_opt_v2 { 1 } else { 0 })
+    hash_shader_compile_opts(d.compile_opts, mut k)
+    k.finish()
+}
+
+/// Resolve effective `rasterizationEnabled` for a graphics pipeline.
+pub fn resolve_rasterization_enabled(
+    has_ps: bool,
+    active_color_count: u64,
+    dsv_format: u32,
+    explicit: Option<bool>,
+) -> bool {
+    if explicit is .Some(v) {
+        return v
+    }
+    if !has_ps && active_color_count == 0 {
+        dsv_format != 0
+    } else {
+        true
+    }
+}
+
+/// Resolve effective `port_metal4.DepthStencilDesc` from `desc` (honoring
+/// `dsv_format == 0` -> disabled when no override is forced).
+pub fn resolve_graphics_depth_stencil(desc: GraphicsPipelineDesc) -> port_metal4.DepthStencilDesc fails { PipelineError } {
+    if desc.dsv_format == 0 {
+        if desc.depth_stencil_override is .Some(ov) {
+            validate_depth_stencil_desc(ov)?
+            return ov
+        }
+        return depth_stencil_disabled()
+    }
+    match desc.depth_stencil_override {
+        .Some(ov) => {
+            validate_depth_stencil_desc(ov)?
+            ov
+        }
+        .None => translate_depth_stencil(desc.depth_stencil)?
+    }
+}
+
+/// Compiled Metal 4 graphics pipeline owning its retained
+/// `MTLRenderPipelineState`, `MTLDepthStencilState`, and `MTLLibrary` handles
+/// (release explicitly via `GraphicsPipeline.close`).
+pub struct GraphicsPipeline {
+    pub pso: port_metal4.RenderPipeline
+    pub depth_stencil_state: port_metal4.DepthStencilState
+    pub depth_stencil_desc: port_metal4.DepthStencilDesc
+    pub vs_library: port_metal4.Library
+    pub ps_library: Option<port_metal4.Library>
+    pub vs_entry: str
+    pub ps_entry: Option<str>
+    pub raster: RasterState
+    pub blend: BlendState
+    pub topology_class: u32
+    pub topology_type: u32
+    pub strip_cut_value: u32
+    pub sample_count: u32
+    pub rasterization_enabled: bool
+    pub rtv_formats: Vec<u32>
+    pub dsv_format: u32
+    pub dsv_mtl_format: u32
+    pub vertex_slots_mask: u32
+    pub input_layout: InputLayout
+    pub root_sig_hash: shader_types.Hash128
+    pub slot_plan: SlotPlan
+    pub vs_reflection: Option<shader_types.ShaderReflection>
+    pub ps_reflection: Option<shader_types.ShaderReflection>
+    pub cache_key: shader_types.Hash128
+}
+
+priv fn reject_deferred_graphics_stages(desc: GraphicsPipelineDesc) fails { PipelineError } {
+    if desc.hs.is_some() || desc.ds.is_some() || desc.topology_type == d3d12_types.TOPO_TYPE_PATCH {
+        fail .NotImplemented { message: "tessellation (HS/DS / TOPO_TYPE_PATCH) is not implemented" }
+    }
+    if desc.gs.is_some() {
+        fail .NotImplemented { message: "geometry shaders (GS) are not implemented" }
+    }
+    if desc.ms.is_some() || desc.as_shader.is_some() {
+        fail .NotImplemented { message: "mesh and amplification shaders (AS/MS) are not implemented" }
+    }
+    if desc.has_stream_output {
+        fail .NotImplemented { message: "stream output (SO) is not implemented" }
+    }
+}
+
+priv fn partial_sample_mask(samples: u32, mask: u32) -> Option<u32> {
+    let s = if samples == 0 { 1u32 } else { samples }
+    let full: u32 = if s >= 32u32 { std.u32.MAX } else { (1u32 << s) - 1u32 }
+    let eff = mask & full
+    if eff != full { .Some(eff) } else { .None }
+}
+
+priv struct PreparedGraphics {
+    vs_stage: CompiledStage
+    ps_stage: Option<CompiledStage>
+    input_layout: InputLayout
+    colors: Vec<port_metal4.ColorAttachmentDesc>
+    blend: BlendState
+    raster: RasterState
+    ds_desc: port_metal4.DepthStencilDesc
+    opts: port_metal4.RenderPipelineOpts
+    topology_class: u32
+    sample_count: u32
+    rasterization_enabled: bool
+    dsv_mtl_format: u32
+    slot_plan: SlotPlan
+    rs_hash: shader_types.Hash128
+    key: shader_types.Hash128
+    v1_compatible: bool
+}
+
+priv fn release_prepared_graphics_libs(prep: PreparedGraphics) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(prep.vs_stage.lib.handle())
+    if prep.ps_stage is .Some(ps) {
+        port_metal4.release(ps.lib.handle())
+    }
+}
+
+priv fn prepare_graphics(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: GraphicsPipelineDesc,
+) -> PreparedGraphics needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    reject_deferred_graphics_stages(desc)?
+    if dev.is_null() {
+        fail .InvalidArgument { message: "null Metal device" }
+    }
+    if compiler.is_null() {
+        fail .InvalidArgument { message: "null MTL4 compiler" }
+    }
+    if desc.topology_type > d3d12_types.TOPO_TYPE_PATCH {
+        fail .InvalidArgument { message: "invalid D3D12_PRIMITIVE_TOPOLOGY_TYPE=${desc.topology_type}" }
+    }
+    if desc.strip_cut_value > d3d12_types.STRIP_CUT_0XFFFFFFFF {
+        fail .InvalidArgument { message: "invalid IBStripCutValue=${desc.strip_cut_value}" }
+    }
+    if desc.max_vertex_amp == 0 {
+        fail .InvalidArgument { message: "max_vertex_amp must be >= 1" }
+    }
+    if desc.color_mapping_state > port_metal4.COLOR_MAPPING_INHERITED {
+        fail .InvalidArgument { message: "invalid color_mapping_state=${desc.color_mapping_state}" }
+    }
+    let dsv_mtl = if desc.dsv_format == 0 {
+        port_metal4.PIXEL_FORMAT_INVALID
+    } else {
+        if !d3d12_types.is_dsv_format(desc.dsv_format) {
+            let info = d3d12_types.format_info(desc.dsv_format)
+            fail .InvalidArgument {
+                message: "DSVFormat ${desc.dsv_format} (${info.name}) is not a valid depth-stencil format"
+            }
+        }
+        d3d12_types.format_info(desc.dsv_format).mtl
+    }
+
+    let float32_blend = dev.supports_family(port_metal4.GPU_FAMILY_MAC2)
+    let (blend, colors, active_colors, samples) = match desc.color_attachments_override {
+        .Some(ov) => {
+            validate_color_count(ov.len())?
+            let s = if desc.sample_count == 0 { 1u32 } else { desc.sample_count }
+            if !dev.supports_sample_count(s) {
+                fail .Unsupported { message: "unsupported raster sample count $s" }
+            }
+            let act: u64 = 0
+            for i in 0u64..ov.len() {
+                validate_color_attachment(ov[i], i)?
+                if ov[i].pixel_format != port_metal4.PIXEL_FORMAT_INVALID {
+                    act += 1
+                }
+            }
+            let b = translate_blend_state(desc.blend)?
+            (b, ov.clone(), act, s)
+        }
+        .None => {
+            let resolved = resolve_render_targets_and_blend(
+                desc.blend, desc.rtv_formats.view_of(), desc.sample_count,
+                RenderTargetResolveOpts { float32_blend, opt_noop_disable: desc.pso_opt_v2 },
+            ) { s => dev.supports_sample_count(s) }?
+            (resolved.blend, resolved.attachments, resolved.active_count, resolved.sample_count)
+        }
+    }
+
+    let raster = match desc.rasterizer_override {
+        .Some(r) => {
+            validate_raster_state(r)?
+            r
+        }
+        .None => translate_raster_state(desc.rasterizer, blend.alpha_to_coverage)?
+    }
+    if raster.forced_sample_count > 0 && !dev.supports_sample_count(raster.forced_sample_count) {
+        fail .Unsupported {
+            message: "unsupported rasterizer ForcedSampleCount=${raster.forced_sample_count}"
+        }
+    }
+    let ds_desc = resolve_graphics_depth_stencil(desc)?
+
+    // Pre-validate explicit raw input layout before spending time compiling shaders.
+    if desc.raw_input_layout is .Some(il) {
+        validate_vertex_descriptors(il.attributes.view_of(), il.layouts.view_of())?
+    } else if !(desc.vs is .Dxbc { .. }) && !desc.input_elements.is_empty() {
+        let _ = InputLayout.from_elements(
+            desc.input_elements.view_of(), 0u32, 0u32, desc.input_slot_strides,
+        )?
+    }
+
+    let (slot_plan, rs_hash) = match desc.root_signature {
+        .Some(rs_desc) => {
+            let plan = SlotPlan.from_desc(rs_desc)?
+            let h = if desc.root_sig_hash.is_zero() {
+                hash_root_signature_desc(rs_desc)?
+            } else {
+                desc.root_sig_hash
+            }
+            (plan, h)
+        }
+        .None => (SlotPlan.empty(), desc.root_sig_hash)
+    }
+
+    let rast_enabled = resolve_rasterization_enabled(
+        desc.ps.is_some(), active_colors, desc.dsv_format, desc.rasterization_enabled,
+    )
+    if !rast_enabled && desc.ps.is_some() {
+        fail .InvalidArgument {
+            message: "rasterization_enabled=false is incompatible with a fragment shader"
+        }
+    }
+
+    let topo_class = d3d12_types.topology_class(desc.topology_type)
+    let vs_lower_opts = shader_types.CompileOptions.default()
+    vs_lower_opts.input_topology = .Some(d3d12_types.input_topology(desc.topology_type))
+    let vs_lbl = if desc.label.is_empty() { "d3d12-vs" } else { "${desc.label}-vs" }
+    let vs_stage = compile_shader_stage(
+        dev, compiler, desc.vs, .Vertex, desc.root_signature,
+        vs_lower_opts, desc.compile_opts, vs_lbl,
+    )?
+
+    let ps_stage: Option<CompiledStage> = match desc.ps {
+        .Some(ps_src) => {
+            let ps_lower_opts = if desc.color_attachments_override.is_none() {
+                pixel_compile_options(blend, desc.rtv_formats.view_of())
+            } else {
+                shader_types.CompileOptions.default()
+            }
+            ps_lower_opts.sample_mask = partial_sample_mask(samples, desc.sample_mask)
+            let ps_lbl = if desc.label.is_empty() { "d3d12-ps" } else { "${desc.label}-ps" }
+            match (try compile_shader_stage(
+                dev, compiler, ps_src, .Fragment, desc.root_signature,
+                ps_lower_opts, desc.compile_opts, ps_lbl,
+            )) {
+                .Ok(st) => .Some(st)
+                .Err(e) => {
+                    port_metal4.release(vs_stage.lib.handle())
+                    fail e
+                }
+            }
+        }
+        .None => .None
+    }
+
+    // Validate native DXBC VS/PS varying linkage when both stages were lowered via `native_dxbc`.
+    if vs_stage.dxbc_translation is .Some(vs_t) {
+        if ps_stage is .Some(ps_s) && ps_s.dxbc_translation is .Some(ps_t) {
+            if (try native_dxbc.validate_pair(vs_t, ps_t)) is .Err(e) {
+                port_metal4.release(vs_stage.lib.handle())
+                port_metal4.release(ps_s.lib.handle())
+                fail err_from_native_dxbc(e)
+            }
+        }
+    }
+
+    let il_res: Result<InputLayout, PipelineError> = match desc.raw_input_layout {
+        .Some(il) => .Ok(il.clone())
+        .None => match vs_stage.reflection {
+            .Some(refl) => match refl.info {
+                .Vertex { inputs, .. } => {
+                    if inputs.is_empty() && desc.input_elements.is_empty() {
+                        .Ok(InputLayout.empty())
+                    } else {
+                        try InputLayout.from_elements_matched(
+                            desc.input_elements.view_of(),
+                            inputs.view_of(),
+                            desc.input_slot_strides,
+                        )
+                    }
+                }
+                _ => .Ok(InputLayout.empty())
+            }
+            .None => {
+                if desc.input_elements.is_empty() {
+                    .Ok(InputLayout.empty())
+                } else {
+                    try InputLayout.from_elements(
+                        desc.input_elements.view_of(), 0u32, 0u32, desc.input_slot_strides,
+                    )
+                }
+            }
+        }
+    }
+    let input_layout = match il_res {
+        .Ok(il) => il
+        .Err(e) => {
+            port_metal4.release(vs_stage.lib.handle())
+            if ps_stage is .Some(ps_s) { port_metal4.release(ps_s.lib.handle()) }
+            fail e
+        }
+    }
+
+    let opts = port_metal4.RenderPipelineOpts {
+        topology_class: topo_class
+        sample_count: samples
+        alpha_to_coverage: if raster.alpha_to_coverage {
+            port_metal4.ALPHA_TO_COVERAGE_ENABLED
+        } else {
+            port_metal4.ALPHA_TO_COVERAGE_DISABLED
+        }
+        alpha_to_one: if desc.alpha_to_one {
+            port_metal4.ALPHA_TO_ONE_ENABLED
+        } else {
+            port_metal4.ALPHA_TO_ONE_DISABLED
+        }
+        rasterization_enabled: if rast_enabled { 1u32 } else { 0u32 }
+        max_vertex_amp: desc.max_vertex_amp
+        color_mapping_state: desc.color_mapping_state
+        support_icb: if desc.support_icb {
+            port_metal4.ICB_SUPPORT_ENABLED
+        } else {
+            port_metal4.ICB_SUPPORT_DISABLED
+        }
+        support_vs_binary_link: if desc.support_vs_binary_link { 1u32 } else { 0u32 }
+        support_fs_binary_link: if desc.support_fs_binary_link { 1u32 } else { 0u32 }
+    }
+
+    let layouts_v1_ok = for i in 0u64..input_layout.layouts.len() {
+        let l = input_layout.layouts[i]
+        if l.step_function != port_metal4.VERTEX_STEP_PER_VERTEX || l.step_rate != 1u32 {
+            break false
+        }
+    } else {
+        true
+    }
+    let colors_v1_ok = for i in 0u64..colors.len() {
+        if colors[i].blend_enable == port_metal4.BLEND_STATE_UNSPECIALIZED {
+            break false
+        }
+    } else {
+        true
+    }
+    let v1_compatible = layouts_v1_ok
+        && colors_v1_ok
+        && opts.alpha_to_coverage == port_metal4.ALPHA_TO_COVERAGE_DISABLED
+        && opts.alpha_to_one == port_metal4.ALPHA_TO_ONE_DISABLED
+        && opts.rasterization_enabled == 1u32
+        && opts.max_vertex_amp == 1u32
+        && opts.color_mapping_state == port_metal4.COLOR_MAPPING_IDENTITY
+        && opts.support_icb == port_metal4.ICB_SUPPORT_DISABLED
+        && opts.support_vs_binary_link == 0u32
+        && opts.support_fs_binary_link == 0u32
+
+    PreparedGraphics {
+        vs_stage
+        ps_stage
+        input_layout
+        colors
+        blend
+        raster
+        ds_desc
+        opts
+        topology_class: topo_class
+        sample_count: samples
+        rasterization_enabled: rast_enabled
+        dsv_mtl_format: dsv_mtl
+        slot_plan
+        rs_hash
+        key: desc.cache_key()
+        v1_compatible
+    }
+}
+
+priv fn finalize_graphics(
+    dev: port_metal4.Device,
+    prep: PreparedGraphics,
+    pso: port_metal4.RenderPipeline,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+) -> GraphicsPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let dss = match dss_opt {
+        .Some(existing) => existing.retain()
+        .None => match (try port_metal4.DepthStencilState.new(dev, prep.ds_desc, non_empty_label(desc.label, "d3d12-dss"))) {
+            .Ok(st) => st
+            .Err(e) => {
+                port_metal4.release(pso.handle())
+                release_prepared_graphics_libs(prep)
+                fail err_from_metal(e)
+            }
+        }
+    }
+    let (ps_library, ps_entry, ps_reflection): (Option<port_metal4.Library>, Option<str>, Option<shader_types.ShaderReflection>) =
+        match prep.ps_stage {
+            .Some(ps) => (.Some(ps.lib), .Some(ps.entry.clone()), ps.reflection.clone())
+            .None => (.None, .None, .None)
+        }
+    GraphicsPipeline {
+        pso
+        depth_stencil_state: dss
+        depth_stencil_desc: prep.ds_desc
+        vs_library: prep.vs_stage.lib
+        ps_library
+        vs_entry: prep.vs_stage.entry.clone()
+        ps_entry
+        raster: prep.raster
+        blend: prep.blend.clone()
+        topology_class: prep.topology_class
+        topology_type: desc.topology_type
+        strip_cut_value: desc.strip_cut_value
+        sample_count: prep.sample_count
+        rasterization_enabled: prep.rasterization_enabled
+        rtv_formats: desc.rtv_formats.clone()
+        dsv_format: desc.dsv_format
+        dsv_mtl_format: prep.dsv_mtl_format
+        vertex_slots_mask: prep.input_layout.vertex_slots_mask
+        input_layout: prep.input_layout.clone()
+        root_sig_hash: prep.rs_hash
+        slot_plan: prep.slot_plan.clone()
+        vs_reflection: prep.vs_stage.reflection.clone()
+        ps_reflection
+        cache_key: prep.key
+    }
+}
+
+/// Compile a `GraphicsPipeline` via `port_metal4.RenderPipeline.new_v2`,
+/// optionally retaining a pre-cached `DepthStencilState` when `dss_opt` is `.Some`.
+pub fn GraphicsPipeline.create_with_dss(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+) -> GraphicsPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let prep = prepare_graphics(dev, compiler, desc)?
+    let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
+        .Some(ps) => (ps.lib, ps.entry.clone())
+        .None => (port_metal4.Library.null(), "")
+    }
+    let pso_res = try port_metal4.RenderPipeline.new_v2(
+        compiler,
+        port_metal4.Archive.null(),
+        port_metal4.PipelineSerializer.null(),
+        prep.vs_stage.lib, prep.vs_stage.entry,
+        fs_lib, fs_name,
+        prep.input_layout.attributes.view_of(),
+        prep.input_layout.layouts.view_of(),
+        prep.colors.view_of(),
+        prep.opts,
+        non_empty_label(desc.label, "d3d12-gfx"),
+    )
+    let pso = match pso_res {
+        .Ok(p) => p
+        .Err(e) => {
+            release_prepared_graphics_libs(prep)
+            fail err_from_metal(e)
+        }
+    }
+    finalize_graphics(dev, prep, pso, dss_opt, desc)?
+}
+
+/// Compile a `GraphicsPipeline` via `port_metal4.RenderPipeline.new_v2` and
+/// `port_metal4.DepthStencilState.new`.
+pub fn GraphicsPipeline.create(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: GraphicsPipelineDesc,
+) -> GraphicsPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    GraphicsPipeline.create_with_dss(dev, compiler, .None, desc)?
+}
+
+/// Convenience wrapper creating a transient `MTL4Compiler` on `dev`.
+pub fn GraphicsPipeline.create_on_device(
+    dev: port_metal4.Device,
+    desc: GraphicsPipelineDesc,
+) -> GraphicsPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let compiler = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(compiler.handle())
+    GraphicsPipeline.create(dev, compiler, desc)?
+}
+
+/// Compile a `GraphicsPipeline` backed by `metal_core.pipeline.PipelineCache`.
+pub fn GraphicsPipeline.create_with_cache(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+) -> (GraphicsPipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let compiler = cache.compiler()
+    if compiler.is_null() {
+        fail .Unavailable { message: "PipelineCache is closed" }
+    }
+    let prep = prepare_graphics(dev, compiler, desc)?
+    if prep.v1_compatible {
+        let v1_layouts: Vec<port_metal4.VertexLayoutDesc> = Vec.with_capacity(prep.input_layout.layouts.len())
+        for i in 0u64..prep.input_layout.layouts.len() {
+            let l = prep.input_layout.layouts[i]
+            v1_layouts.push(port_metal4.VertexLayoutDesc { buffer_index: l.buffer_index, stride: l.stride })
+        }
+        let fs_ref: Option<metal_core.pipeline.FunctionRef> = match prep.ps_stage {
+            .Some(ps) => .Some(metal_core.pipeline.function_descriptor(ps.lib, ps.entry))
+            .None => .None
+        }
+        let mc_desc = metal_core.pipeline.RenderPipelineDesc {
+            vs: metal_core.pipeline.function_descriptor(prep.vs_stage.lib, prep.vs_stage.entry)
+            fs: fs_ref
+            attrs: prep.input_layout.attributes.clone()
+            layouts: v1_layouts
+            colors: prep.colors.clone()
+            depth_format: prep.dsv_mtl_format
+            topology_class: prep.topology_class
+            sample_count: prep.sample_count
+            label: non_empty_label(desc.label, "d3d12-gfx")
+        }
+        match (try cache.render_pipeline_with_meta(.Some(prep.key), mc_desc)) {
+            .Ok((pso, meta)) => {
+                let built = finalize_graphics(dev, prep, pso, dss_opt, desc)?
+                return (built, meta.outcome)
+            }
+            .Err(e) => {
+                release_prepared_graphics_libs(prep)
+                fail err_from_core(e)
+            }
+        }
+    }
+    let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
+        .Some(ps) => (ps.lib, ps.entry.clone())
+        .None => (port_metal4.Library.null(), "")
+    }
+    let pso_res = try port_metal4.RenderPipeline.new_v2(
+        compiler,
+        port_metal4.Archive.null(),
+        port_metal4.PipelineSerializer.null(),
+        prep.vs_stage.lib, prep.vs_stage.entry,
+        fs_lib, fs_name,
+        prep.input_layout.attributes.view_of(),
+        prep.input_layout.layouts.view_of(),
+        prep.colors.view_of(),
+        prep.opts,
+        non_empty_label(desc.label, "d3d12-gfx"),
+    )
+    let pso = match pso_res {
+        .Ok(p) => p
+        .Err(e) => {
+            release_prepared_graphics_libs(prep)
+            fail err_from_metal(e)
+        }
+    }
+    let built = finalize_graphics(dev, prep, pso, dss_opt, desc)?
+    (built, .Compiled)
+}
+
+/// Clone `p`, retaining all owned Metal handles.
+pub fn GraphicsPipeline.clone_retained(p: GraphicsPipeline) -> GraphicsPipeline needs { port_metal4.Metal4Ffi } {
+    let ps_lib: Option<port_metal4.Library> = match p.ps_library {
+        .Some(l) => .Some(l.retain())
+        .None => .None
+    }
+    GraphicsPipeline {
+        pso: p.pso.retain()
+        depth_stencil_state: p.depth_stencil_state.retain()
+        depth_stencil_desc: p.depth_stencil_desc
+        vs_library: p.vs_library.retain()
+        ps_library: ps_lib
+        vs_entry: p.vs_entry.clone()
+        ps_entry: p.ps_entry.clone()
+        raster: p.raster
+        blend: p.blend.clone()
+        topology_class: p.topology_class
+        topology_type: p.topology_type
+        strip_cut_value: p.strip_cut_value
+        sample_count: p.sample_count
+        rasterization_enabled: p.rasterization_enabled
+        rtv_formats: p.rtv_formats.clone()
+        dsv_format: p.dsv_format
+        dsv_mtl_format: p.dsv_mtl_format
+        vertex_slots_mask: p.vertex_slots_mask
+        input_layout: p.input_layout.clone()
+        root_sig_hash: p.root_sig_hash
+        slot_plan: p.slot_plan.clone()
+        vs_reflection: p.vs_reflection.clone()
+        ps_reflection: p.ps_reflection.clone()
+        cache_key: p.cache_key
+    }
+}
+
+/// Explicitly release all retained Metal handles owned by `p`.
+pub fn GraphicsPipeline.close(move p: GraphicsPipeline) needs { port_metal4.Metal4Ffi } {
+    let GraphicsPipeline { pso, depth_stencil_state, vs_library, ps_library, .. } = p
+    port_metal4.release(pso.handle())
+    port_metal4.release(depth_stencil_state.handle())
+    port_metal4.release(vs_library.handle())
+    if ps_library is .Some(l) {
+        port_metal4.release(l.handle())
+    }
+}

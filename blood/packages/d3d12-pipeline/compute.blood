@@ -1,0 +1,368 @@
+/// D3D12 compute pipeline state descriptor and Metal 4 `ComputePipeline`
+/// compiled via `port_metal4.ComputePipeline.new_v2` (and optional
+/// `metal_core.pipeline.PipelineCache`).
+namespace d3d12_pipeline
+
+/// D3D12 SM 5.x/6.x `numthreads` dimension limits.
+pub const MAX_CS_THREADGROUP_X: u32 = 1024
+pub const MAX_CS_THREADGROUP_Y: u32 = 1024
+pub const MAX_CS_THREADGROUP_Z: u32 = 64
+pub const MAX_CS_THREADS_PER_GROUP: u32 = 1024
+
+/// Input descriptor for creating a `ComputePipeline` (non-`Copy`).
+pub struct ComputePipelineDesc {
+    pub shader: ShaderSource
+    pub root_signature: Option<dxbc_core.RootSignatureDesc> = .None
+    /// Optional precomputed root-signature digest (derived from `root_signature` if zero).
+    pub root_sig_hash: shader_types.Hash128 = shader_types.Hash128.zero()
+    /// Explicit `[x, y, z]` threadgroup size (inferred from `ShaderReflection` /
+    /// `native_dxbc` when `.None`).
+    pub threadgroup_size: Option<[u32; 3]> = .None
+    /// When `true` and `threadgroup_size` is known, pins
+    /// `requiredThreadsPerThreadgroup` and `threadGroupSizeIsMultipleOfThreadExecutionWidth`.
+    pub pin_threadgroup_size: bool = true
+    /// Optional `maxTotalThreadsPerThreadgroup` cap (`0` = default / derived from `threadgroup_size`).
+    pub max_total_threads_per_tg: u32 = 0
+    pub support_binary_link: bool = false
+    pub support_icb: bool = false
+    pub scheduling: metal_core.m41.ComputeSchedulingOpts = metal_core.m41.ComputeSchedulingOpts {}
+    pub compile_opts: ShaderCompileOptions = ShaderCompileOptions {}
+    pub label: str = ""
+}
+
+/// Compute a deterministic 128-bit deduplication key for `d`.
+pub fn ComputePipelineDesc.cache_key(d: ComputePipelineDesc) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/compute-pso/v1")
+    d.shader.hash_into(mut k)
+    let rs_hash = hash_root_signature_desc_opt(d.root_signature, d.root_sig_hash)
+    k.hash128(rs_hash)
+    match d.threadgroup_size {
+        .Some(tg) => {
+            k.u32(1)
+            k.u32(tg[0])
+            k.u32(tg[1])
+            k.u32(tg[2])
+        }
+        .None => k.u32(0)
+    }
+    k.u32(if d.pin_threadgroup_size { 1 } else { 0 })
+    k.u32(d.max_total_threads_per_tg)
+    k.u32(if d.support_binary_link { 1 } else { 0 })
+    k.u32(if d.support_icb { 1 } else { 0 })
+    k.hash128(d.scheduling.cache_key_salt())
+    hash_shader_compile_opts(d.compile_opts, mut k)
+    k.finish()
+}
+
+/// Compiled Metal 4 compute pipeline owning its retained `MTLComputePipelineState`
+/// and `MTLLibrary` (release explicitly via `ComputePipeline.close`).
+pub struct ComputePipeline {
+    pub pso: port_metal4.ComputePipeline
+    pub library: port_metal4.Library
+    pub entry: str
+    /// Resolved `[x, y, z]` threadgroup size (`[0, 0, 0]` only if unspecified by MSL/metallib).
+    pub threadgroup_size: [u32; 3]
+    pub max_threads_per_threadgroup: u64
+    pub thread_execution_width: u64
+    pub static_threadgroup_memory_length: u64
+    pub root_sig_hash: shader_types.Hash128
+    pub slot_plan: SlotPlan
+    pub reflection: Option<shader_types.ShaderReflection>
+    pub cache_key: shader_types.Hash128
+}
+
+priv fn validate_threadgroup_dims(tg: [u32; 3]) -> u32 fails { PipelineError } {
+    let x = tg[0]
+    let y = tg[1]
+    let z = tg[2]
+    if x == 0 || y == 0 || z == 0 {
+        fail .InvalidArgument {
+            message: "compute threadgroup dimensions must all be non-zero (got [$x, $y, $z])"
+        }
+    }
+    if x > MAX_CS_THREADGROUP_X || y > MAX_CS_THREADGROUP_Y || z > MAX_CS_THREADGROUP_Z {
+        fail .InvalidArgument {
+            message: "compute threadgroup [$x, $y, $z] exceeds D3D12 max [1024, 1024, 64]"
+        }
+    }
+    let xy = try { port_bytes.checked_mul_u32(x, y)? } catch {
+        be => fail err_from_bytes(be, "compute threadgroup size")
+    }
+    let total = try { port_bytes.checked_mul_u32(xy, z)? } catch {
+        be => fail err_from_bytes(be, "compute threadgroup size")
+    }
+    if total > MAX_CS_THREADS_PER_GROUP {
+        fail .InvalidArgument {
+            message: "compute threadgroup total $total ($x*$y*$z) exceeds $MAX_CS_THREADS_PER_GROUP"
+        }
+    }
+    total
+}
+
+priv struct PreparedCompute {
+    stage: CompiledStage
+    slot_plan: SlotPlan
+    rs_hash: shader_types.Hash128
+    tg: [u32; 3]
+    opts: port_metal4.ComputePipelineOpts
+    key: shader_types.Hash128
+    v1_compatible: bool
+}
+
+priv fn prepare_compute(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: ComputePipelineDesc,
+) -> PreparedCompute needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if dev.is_null() {
+        fail .InvalidArgument { message: "null Metal device" }
+    }
+    if compiler.is_null() {
+        fail .InvalidArgument { message: "null MTL4 compiler" }
+    }
+    if desc.scheduling.optimize_for_persistent_kernel
+        && desc.scheduling.forward_progress == .Some(.Weak)
+    {
+        fail .InvalidArgument {
+            message: "optimize_for_persistent_kernel cannot be combined with ForwardProgressUsage.Weak"
+        }
+    }
+    if desc.max_total_threads_per_tg > MAX_CS_THREADS_PER_GROUP {
+        fail .InvalidArgument {
+            message: "max_total_threads_per_tg ${desc.max_total_threads_per_tg} exceeds $MAX_CS_THREADS_PER_GROUP"
+        }
+    }
+    if desc.threadgroup_size is .Some(explicit_tg) {
+        let total = validate_threadgroup_dims(explicit_tg)?
+        if desc.max_total_threads_per_tg > 0 && desc.max_total_threads_per_tg < total {
+            fail .InvalidArgument {
+                message: "max_total_threads_per_tg ${desc.max_total_threads_per_tg} < threadgroup total $total"
+            }
+        }
+    }
+    let (slot_plan, rs_hash) = match desc.root_signature {
+        .Some(rs_desc) => {
+            let plan = SlotPlan.from_desc(rs_desc)?
+            let h = if desc.root_sig_hash.is_zero() {
+                hash_root_signature_desc(rs_desc)?
+            } else {
+                desc.root_sig_hash
+            }
+            (plan, h)
+        }
+        .None => (SlotPlan.empty(), desc.root_sig_hash)
+    }
+
+    let lbl = non_empty_label(desc.label, "d3d12-cs")
+    let stage = compile_shader_stage(
+        dev, compiler, desc.shader, .Compute, desc.root_signature,
+        shader_types.CompileOptions.default(), desc.compile_opts, lbl,
+    )?
+
+    let reflected_tg: Option<[u32; 3]> = match stage.reflection {
+        .Some(r) => r.threadgroup_size()
+        .None => .None
+    }
+    if stage.dxbc_decl_threadgroup is .Some(decl_tg) {
+        if reflected_tg != .Some(decl_tg) {
+            port_metal4.release(stage.lib.handle())
+            fail .ShaderLower {
+                message: "DXBC dcl_thread_group disagrees with lowered shader reflection"
+            }
+        }
+    }
+    let resolved_tg_opt: Option<[u32; 3]> = match (reflected_tg, desc.threadgroup_size) {
+        (.Some(rtg), .Some(etg)) => {
+            if rtg[0] != etg[0] || rtg[1] != etg[1] || rtg[2] != etg[2] {
+                port_metal4.release(stage.lib.handle())
+                fail .InvalidArgument {
+                    message: "explicit threadgroup_size disagrees with reflected DXBC dcl_thread_group"
+                }
+            }
+            .Some(rtg)
+        }
+        (.Some(rtg), .None) => .Some(rtg)
+        (.None, .Some(etg)) => .Some(etg)
+        (.None, .None) => .None
+    }
+    let tg: [u32; 3] = resolved_tg_opt ?? [0u32, 0u32, 0u32]
+    let tg_total: u32 = match resolved_tg_opt {
+        .Some(t) => match (try validate_threadgroup_dims(t)) {
+            .Ok(v) => v
+            .Err(e) => {
+                port_metal4.release(stage.lib.handle())
+                fail e
+            }
+        }
+        .None => 0u32
+    }
+    if desc.max_total_threads_per_tg > 0 && tg_total > 0 && desc.max_total_threads_per_tg < tg_total {
+        port_metal4.release(stage.lib.handle())
+        fail .InvalidArgument {
+            message: "max_total_threads_per_tg ${desc.max_total_threads_per_tg} < reflected threadgroup total $tg_total"
+        }
+    }
+
+    let sched = desc.scheduling.resolve_for_host()
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    opts.contention_relief = sched.contention_relief
+    opts.forward_progress = sched.forward_progress
+    opts.persistent_kernel = if sched.persistent_kernel { 1 } else { 0 }
+    opts.support_binary_link = if desc.support_binary_link { 1 } else { 0 }
+    opts.support_icb = if desc.support_icb { port_metal4.ICB_SUPPORT_ENABLED } else { port_metal4.ICB_SUPPORT_DISABLED }
+    if desc.pin_threadgroup_size && tg_total > 0 {
+        opts.req_tg_x = tg[0]
+        opts.req_tg_y = tg[1]
+        opts.req_tg_z = tg[2]
+        opts.max_total_threads_per_tg = if desc.max_total_threads_per_tg > 0 {
+            desc.max_total_threads_per_tg
+        } else {
+            tg_total
+        }
+        opts.tg_size_mult_exec_width = if (tg_total % 32u32) == 0u32 { 1 } else { 0 }
+    } else if desc.max_total_threads_per_tg > 0 {
+        opts.max_total_threads_per_tg = desc.max_total_threads_per_tg
+    }
+
+    let v1_compatible = opts.max_total_threads_per_tg == 0
+        && opts.req_tg_x == 0
+        && opts.req_tg_y == 0
+        && opts.req_tg_z == 0
+        && opts.tg_size_mult_exec_width == 0
+        && opts.support_binary_link == 0
+        && opts.support_icb == port_metal4.ICB_SUPPORT_DISABLED
+
+    PreparedCompute {
+        stage
+        slot_plan
+        rs_hash
+        tg
+        opts
+        key: desc.cache_key()
+        v1_compatible
+    }
+}
+
+priv fn finalize_compute(prep: PreparedCompute, pso: port_metal4.ComputePipeline) -> ComputePipeline needs { port_metal4.Metal4Ffi } {
+    ComputePipeline {
+        pso
+        library: prep.stage.lib
+        entry: prep.stage.entry.clone()
+        threadgroup_size: prep.tg
+        max_threads_per_threadgroup: pso.max_threads_per_threadgroup()
+        thread_execution_width: pso.thread_execution_width()
+        static_threadgroup_memory_length: pso.static_threadgroup_memory_length()
+        root_sig_hash: prep.rs_hash
+        slot_plan: prep.slot_plan.clone()
+        reflection: prep.stage.reflection.clone()
+        cache_key: prep.key
+    }
+}
+
+/// Compile a `ComputePipeline` using `port_metal4.ComputePipeline.new_v2`.
+pub fn ComputePipeline.create(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: ComputePipelineDesc,
+) -> ComputePipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let prep = prepare_compute(dev, compiler, desc)?
+    let pso_res = try port_metal4.ComputePipeline.new_v2(
+        compiler,
+        port_metal4.Archive.null(),
+        port_metal4.PipelineSerializer.null(),
+        prep.stage.lib,
+        prep.stage.entry,
+        prep.opts,
+        non_empty_label(desc.label, "d3d12-cs"),
+    )
+    let pso = match pso_res {
+        .Ok(p) => p
+        .Err(e) => {
+            port_metal4.release(prep.stage.lib.handle())
+            fail err_from_metal(e)
+        }
+    }
+    finalize_compute(prep, pso)
+}
+
+/// Convenience wrapper creating a transient `MTL4Compiler` on `dev`.
+pub fn ComputePipeline.create_on_device(
+    dev: port_metal4.Device,
+    desc: ComputePipelineDesc,
+) -> ComputePipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let compiler = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(compiler.handle())
+    ComputePipeline.create(dev, compiler, desc)?
+}
+
+/// Compile a `ComputePipeline` backed by `metal_core.pipeline.PipelineCache`.
+/// Uses `PipelineCache.compute_pipeline_with_meta` (for in-memory dedup,
+/// archive hits, and serializer tracking) when no v2-only fields are active,
+/// and falls back to `ComputePipeline.new_v2` on `cache.compiler()` otherwise.
+pub fn ComputePipeline.create_with_cache(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    desc: ComputePipelineDesc,
+) -> (ComputePipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let compiler = cache.compiler()
+    if compiler.is_null() {
+        fail .Unavailable { message: "PipelineCache is closed" }
+    }
+    let prep = prepare_compute(dev, compiler, desc)?
+    if prep.v1_compatible {
+        let mc_desc = metal_core.pipeline.ComputePipelineDesc {
+            compute: metal_core.pipeline.function_descriptor(prep.stage.lib, prep.stage.entry)
+            scheduling: desc.scheduling
+            label: non_empty_label(desc.label, "d3d12-cs")
+        }
+        let built = try cache.compute_pipeline_with_meta(.Some(prep.key), mc_desc)
+        match built {
+            .Ok((pso, meta)) => return (finalize_compute(prep, pso), meta.outcome)
+            .Err(e) => {
+                port_metal4.release(prep.stage.lib.handle())
+                fail err_from_core(e)
+            }
+        }
+    }
+    let pso_res = try port_metal4.ComputePipeline.new_v2(
+        compiler,
+        port_metal4.Archive.null(),
+        port_metal4.PipelineSerializer.null(),
+        prep.stage.lib,
+        prep.stage.entry,
+        prep.opts,
+        non_empty_label(desc.label, "d3d12-cs"),
+    )
+    let pso = match pso_res {
+        .Ok(p) => p
+        .Err(e) => {
+            port_metal4.release(prep.stage.lib.handle())
+            fail err_from_metal(e)
+        }
+    }
+    (finalize_compute(prep, pso), .Compiled)
+}
+
+/// Clone `p`, retaining its `MTLComputePipelineState` and `MTLLibrary`.
+pub fn ComputePipeline.clone_retained(p: ComputePipeline) -> ComputePipeline needs { port_metal4.Metal4Ffi } {
+    ComputePipeline {
+        pso: p.pso.retain()
+        library: p.library.retain()
+        entry: p.entry.clone()
+        threadgroup_size: p.threadgroup_size
+        max_threads_per_threadgroup: p.max_threads_per_threadgroup
+        thread_execution_width: p.thread_execution_width
+        static_threadgroup_memory_length: p.static_threadgroup_memory_length
+        root_sig_hash: p.root_sig_hash
+        slot_plan: p.slot_plan.clone()
+        reflection: p.reflection.clone()
+        cache_key: p.cache_key
+    }
+}
+
+/// Explicitly release the retained `MTLComputePipelineState` and `MTLLibrary`.
+pub fn ComputePipeline.close(move p: ComputePipeline) needs { port_metal4.Metal4Ffi } {
+    let ComputePipeline { pso, library, .. } = p
+    port_metal4.release(pso.handle())
+    port_metal4.release(library.handle())
+}

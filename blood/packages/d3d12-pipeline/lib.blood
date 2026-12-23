@@ -1,0 +1,489 @@
+/// Core error types, shader source inputs, shader lowering/compilation helpers,
+/// and honest `E_NOTIMPL` entrypoints for deferred pipeline stages in
+/// `d3d12_pipeline`.
+namespace d3d12_pipeline
+
+// ---------------------------------------------------------------------------
+// Standard Win32 / DXGI HRESULT codes
+// ---------------------------------------------------------------------------
+
+pub const HRESULT_OK: u32 = 0x0000_0000
+pub const HRESULT_E_NOTIMPL: u32 = 0x8000_4001
+pub const HRESULT_E_FAIL: u32 = 0x8000_4005
+pub const HRESULT_E_OUTOFMEMORY: u32 = 0x8007_000E
+pub const HRESULT_E_INVALIDARG: u32 = 0x8007_0057
+pub const HRESULT_DXGI_ERROR_UNSUPPORTED: u32 = 0x887A_0004
+
+/// Canonical diagnostic message for raw SM 6.x DXIL inputs prior to `dxil-emit`.
+pub const DXIL_UNSUPPORTED_MSG: str = "SM 6.x DXIL lowering not yet wired; supply MSL or DXBC"
+
+/// Typed error returned by `d3d12_pipeline` validation, lowering, and Metal 4
+/// object-creation routines.
+@derive(Eq)
+pub enum PipelineError {
+    InvalidArgument { message: str }
+    OutOfBounds { message: str }
+    Overflow { message: str }
+    NotImplemented { message: str }
+    Unsupported { message: str }
+    InvalidHandle { message: str }
+    RootSignature { message: str }
+    ShaderLower { message: str }
+    Metal { message: str }
+    Unavailable { message: str }
+    OutOfMemory { message: str }
+}
+
+/// Map `e` to its D3D12 / Win32 / DXGI `HRESULT`.
+pub fn PipelineError.to_hresult(e: PipelineError) -> u32 {
+    match e {
+        .InvalidArgument { .. } => HRESULT_E_INVALIDARG
+        .OutOfBounds { .. } => HRESULT_E_INVALIDARG
+        .Overflow { .. } => HRESULT_E_INVALIDARG
+        .InvalidHandle { .. } => HRESULT_E_INVALIDARG
+        .RootSignature { .. } => HRESULT_E_INVALIDARG
+        .NotImplemented { .. } => HRESULT_E_NOTIMPL
+        .Unsupported { .. } => HRESULT_DXGI_ERROR_UNSUPPORTED
+        .Unavailable { .. } => HRESULT_DXGI_ERROR_UNSUPPORTED
+        .ShaderLower { .. } => HRESULT_E_FAIL
+        .Metal { .. } => HRESULT_E_FAIL
+        .OutOfMemory { .. } => HRESULT_E_OUTOFMEMORY
+    }
+}
+
+/// Return a human-readable diagnostic message for `e`.
+pub fn PipelineError.message(e: PipelineError) -> str {
+    match e {
+        .InvalidArgument { message } => "invalid argument: $message"
+        .OutOfBounds { message } => "out of bounds: $message"
+        .Overflow { message } => "arithmetic overflow: $message"
+        .NotImplemented { message } => "not implemented: $message"
+        .Unsupported { message } => "unsupported: $message"
+        .InvalidHandle { message } => "invalid pipeline handle: $message"
+        .RootSignature { message } => "root signature: $message"
+        .ShaderLower { message } => "shader lowering: $message"
+        .Metal { message } => "metal: $message"
+        .Unavailable { message } => "unavailable: $message"
+        .OutOfMemory { message } => "out of memory: $message"
+    }
+}
+
+impl std.Show for PipelineError {
+    fn show(x: PipelineError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+priv fn err_from_metal(e: port_metal4.MetalError) -> PipelineError {
+    match e {
+        .Unavailable { message } => .Unavailable { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArgument { message: message.clone() }
+        .OutOfBounds => .OutOfBounds { message: "Metal operation out of bounds" }
+        .Failed { message } => .Metal { message: message.clone() }
+    }
+}
+
+priv fn err_from_core(e: metal_core.CoreError) -> PipelineError {
+    match e {
+        .Unavailable { message } => .Unavailable { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArgument { message: message.clone() }
+        .OutOfBounds => .OutOfBounds { message: "metal_core operation out of bounds" }
+        .Metal { message } => .Metal { message: message.clone() }
+        .Shader { message } => .ShaderLower { message: message.clone() }
+        other => .Metal { message: other.message() }
+    }
+}
+
+priv fn err_from_dxbc(e: dxbc_core.DxbcError) -> PipelineError {
+    match e {
+        .RootSignatureLayoutOverflow | .RootSignatureTooLarge =>
+            .Overflow { message: e.message() }
+        .RootConstantsOutOfRange
+            | .ArgumentBufferOutOfBounds
+            | .InvalidRootParameterIndex(_) =>
+            .OutOfBounds { message: e.message() }
+        .RootSignatureTruncated
+            | .UnknownRootSignatureVersion(_)
+            | .ImplausibleRootSignatureCount
+            | .UnknownRootParameterType(_)
+            | .UnknownDescriptorRangeType(_)
+            | .RootParameterKindMismatch(_)
+            | .MissingStaticSamplers =>
+            .RootSignature { message: e.message() }
+        other => .ShaderLower { message: other.message() }
+    }
+}
+
+priv fn err_from_d3d12_types(e: d3d12_types.D3d12TypeError) -> PipelineError {
+    match e {
+        .Overflow | .MemoryAddressOverflow { .. } => .Overflow { message: e.message() }
+        .MemoryOutOfBounds { .. } => .OutOfBounds { message: e.message() }
+        other => .RootSignature { message: other.message() }
+    }
+}
+
+priv fn err_from_shader(e: shader_types.ShaderError) -> PipelineError {
+    match e {
+        .Unsupported { message } => .Unsupported { message: message.clone() }
+        .InvalidInput { message } => .InvalidArgument { message: message.clone() }
+        other => .ShaderLower { message: other.message() }
+    }
+}
+
+priv fn err_from_native_dxbc(e: native_dxbc.DxbcLowerError) -> PipelineError {
+    match e {
+        .Unsupported(msg) => .Unsupported { message: msg.clone() }
+        .Invalid(msg) => .ShaderLower { message: msg.clone() }
+    }
+}
+
+priv fn err_from_bytes(e: port_bytes.BytesError, context: str) -> PipelineError {
+    match e {
+        .Overflow => .Overflow { message: "$context: arithmetic overflow" }
+        .OutOfBounds | .UnexpectedEof => .OutOfBounds { message: "$context: out of bounds" }
+        other => .InvalidArgument { message: "$context: ${std.text.show(other)}" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shader source inputs & compile options
+// ---------------------------------------------------------------------------
+
+/// Input shader payload accepted by `ComputePipeline` and `GraphicsPipeline`.
+@derive(Eq, Show)
+pub enum ShaderSource {
+    /// Raw Metal Shading Language source and entry function name.
+    Msl { source: str, entry: str }
+    /// Precompiled Metal library bytes and entry function name.
+    Metallib { bytes: Vec<u8>, entry: str }
+    /// Signed SM 4.0 / 4.1 / 5.0 DXBC container (`SHDR`/`SHEX`), lowered via `native_dxbc`.
+    Dxbc { bytes: Vec<u8> }
+    /// SM 6.x DXIL payload (currently returns `PipelineError.Unsupported`).
+    Dxil { bytes: Vec<u8> }
+}
+
+/// Return `true` iff `src` carries an empty source string or byte buffer.
+pub fn ShaderSource.is_empty(src: ShaderSource) -> bool {
+    match src {
+        .Msl { source, .. } => source.is_empty()
+        .Metallib { bytes, .. } => bytes.is_empty()
+        .Dxbc { bytes } => bytes.is_empty()
+        .Dxil { bytes } => bytes.is_empty()
+    }
+}
+
+/// Feed `src` (variant tag, payload, and entry name) into `k`.
+pub fn ShaderSource.hash_into(src: ShaderSource, mut k: shader_types.KeyHasher) {
+    match src {
+        .Msl { source, entry } => {
+            k.u32(1)
+            k.str(entry)
+            k.str(source)
+        }
+        .Metallib { bytes, entry } => {
+            k.u32(2)
+            k.str(entry)
+            k.bytes(bytes.view_of())
+        }
+        .Dxbc { bytes } => {
+            k.u32(3)
+            k.bytes(bytes.view_of())
+        }
+        .Dxil { bytes } => {
+            k.u32(4)
+            k.bytes(bytes.view_of())
+        }
+    }
+}
+
+/// Compute a canonical 128-bit digest of `src`.
+pub fn ShaderSource.content_hash(src: ShaderSource) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/shader-source/v1")
+    src.hash_into(mut k)
+    k.finish()
+}
+
+/// Controls MSL compilation and `native_dxbc` lowering profile.
+@derive(Copy, Eq, Hash, Show)
+pub struct ShaderCompileOptions {
+    /// `port_metal4.LANG_VERSION_*` (`0` selects MSL 4.1 when supported else 4.0).
+    pub lang_version: u32 = port_metal4.LANG_VERSION_DEFAULT
+    /// `port_metal4.MATH_MODE_*` (`Strict` DXBC lowering always enforces `MATH_MODE_SAFE`).
+    pub math_mode: i32 = port_metal4.MATH_MODE_SAFE
+    /// Enable round-toward-zero float conversion rounding when supported by the OS.
+    pub round_to_zero: bool = false
+    /// Lowering profile passed to `native_dxbc.translate_with_profile`.
+    pub dxbc_profile: shader_types.Profile = .Strict
+}
+
+pub fn ShaderCompileOptions.defaults() -> ShaderCompileOptions {
+    ShaderCompileOptions {}
+}
+
+priv fn hash_shader_compile_opts(opts: ShaderCompileOptions, mut k: shader_types.KeyHasher) {
+    k.u32(opts.lang_version)
+    k.u32(opts.math_mode.to_u32())
+    k.u32(if opts.round_to_zero { 1 } else { 0 })
+    let prof: u32 = match opts.dxbc_profile {
+        .Strict => 0
+        .Compat => 1
+        .DebugFaults => 2
+    }
+    k.u32(prof)
+}
+
+/// Return `label` if non-empty, otherwise `fallback`.
+/// Guards against `port_metal4` v2 `setLabel:nil` assertions (e.g.
+/// `MTLDepthStencilDescriptorInternal setLabel:` aborts on `nil`).
+priv fn non_empty_label(label: str, fallback: str) -> str {
+    if label.is_empty() { fallback.clone() } else { label.clone() }
+}
+
+priv fn resolve_lang_version(requested: u32) -> u32 needs { port_metal4.Metal4Ffi } {
+    if requested != port_metal4.LANG_VERSION_DEFAULT {
+        return requested
+    }
+    if port_metal4.runtime_supports_msl41() {
+        port_metal4.LANG_VERSION_4_1
+    } else {
+        port_metal4.LANG_VERSION_4_0
+    }
+}
+
+priv fn hash_root_signature_desc_opt(
+    desc_opt: Option<dxbc_core.RootSignatureDesc>,
+    explicit_hash: shader_types.Hash128,
+) -> shader_types.Hash128 {
+    if !explicit_hash.is_zero() {
+        return explicit_hash
+    }
+    let .Some(desc) = desc_opt else { return shader_types.Hash128.zero() }
+    match (try desc.to_rts0()) {
+        .Ok(bytes) => shader_types.hash128(bytes.view_of())
+        .Err(_) => shader_types.Hash128.zero()
+    }
+}
+
+priv struct CompiledStage {
+    lib: port_metal4.Library
+    entry: str
+    reflection: Option<shader_types.ShaderReflection>
+    dxbc_translation: Option<native_dxbc.Translation>
+    dxbc_decl_threadgroup: Option<[u32; 3]>
+}
+
+priv fn compile_msl_library(
+    compiler: port_metal4.Compiler,
+    label: str,
+    source: str,
+    lang_version: u32,
+    math_mode: i32,
+    round_to_zero: bool,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let lang = resolve_lang_version(lang_version)
+    let rtz = round_to_zero && port_metal4.supports_rtz_fp_conversion()
+    try {
+        compiler.library_from_source(label, source, lang, math_mode, rtz)?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+}
+
+priv fn program_kind_stage_check(
+    kind: dxbc_core.ProgramKind,
+    expected: shader_types.ShaderStage,
+) fails { PipelineError } {
+    match kind {
+        .Geometry => fail .NotImplemented { message: "geometry shaders (GS) are not implemented" }
+        .Hull => fail .NotImplemented { message: "hull shaders / tessellation (HS) are not implemented" }
+        .Domain => fail .NotImplemented { message: "domain shaders / tessellation (DS) are not implemented" }
+        .Mesh => fail .NotImplemented { message: "mesh shaders (MS) are not implemented" }
+        .Amplification => fail .NotImplemented { message: "amplification shaders (AS) are not implemented" }
+        .RayGeneration | .Intersection | .AnyHit | .ClosestHit | .Miss | .Callable | .Library =>
+            fail .NotImplemented { message: "raytracing / shader library stages are not implemented" }
+        .Node => fail .NotImplemented { message: "work graph node shaders are not implemented" }
+        .Vertex => {
+            if expected != .Vertex {
+                fail .InvalidArgument { message: "expected ${expected.as_str()} shader, got vertex DXBC" }
+            }
+        }
+        .Pixel => {
+            if expected != .Fragment {
+                fail .InvalidArgument { message: "expected ${expected.as_str()} shader, got pixel DXBC" }
+            }
+        }
+        .Compute => {
+            if expected != .Compute {
+                fail .InvalidArgument { message: "expected ${expected.as_str()} shader, got compute DXBC" }
+            }
+        }
+        .Unknown(raw) =>
+            fail .ShaderLower { message: "unknown DXBC program kind $raw" }
+    }
+}
+
+priv fn default_dxbc_entry_for_stage(stage: shader_types.ShaderStage) -> str {
+    match stage {
+        .Vertex => "port_dxbc_vs"
+        .Fragment => "port_dxbc_ps"
+        .Compute => "port_dxbc_cs"
+        _ => native_dxbc.DEFAULT_ENTRY_NAME
+    }
+}
+
+priv fn compile_shader_stage(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    src: ShaderSource,
+    expected_stage: shader_types.ShaderStage,
+    root_signature: Option<dxbc_core.RootSignatureDesc>,
+    lower_opts: shader_types.CompileOptions,
+    compile_opts: ShaderCompileOptions,
+    label: str,
+) -> CompiledStage needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if dev.is_null() {
+        fail .InvalidArgument { message: "null Metal device" }
+    }
+    if compiler.is_null() {
+        fail .InvalidArgument { message: "null MTL4 compiler" }
+    }
+    if compile_opts.math_mode < port_metal4.MATH_MODE_SAFE
+        || compile_opts.math_mode > port_metal4.MATH_MODE_FAST
+    {
+        fail .InvalidArgument { message: "invalid Metal math_mode ${compile_opts.math_mode}" }
+    }
+    match src {
+        .Msl { source, entry } => {
+            if source.is_empty() {
+                fail .InvalidArgument { message: "${expected_stage.as_str()} MSL source is empty" }
+            }
+            if entry.is_empty() {
+                fail .InvalidArgument { message: "${expected_stage.as_str()} MSL entry point is empty" }
+            }
+            let lib = compile_msl_library(
+                compiler, label, source,
+                compile_opts.lang_version, compile_opts.math_mode, compile_opts.round_to_zero,
+            )?
+            CompiledStage {
+                lib
+                entry: entry.clone()
+                reflection: .None
+                dxbc_translation: .None
+                dxbc_decl_threadgroup: .None
+            }
+        }
+        .Metallib { bytes, entry } => {
+            if bytes.is_empty() {
+                fail .InvalidArgument { message: "${expected_stage.as_str()} metallib is empty" }
+            }
+            if entry.is_empty() {
+                fail .InvalidArgument { message: "${expected_stage.as_str()} metallib entry point is empty" }
+            }
+            let lib = try { port_metal4.Library.from_data(dev, bytes.view_of())? } catch {
+                e => fail err_from_metal(e)
+            }
+            CompiledStage {
+                lib
+                entry: entry.clone()
+                reflection: .None
+                dxbc_translation: .None
+                dxbc_decl_threadgroup: .None
+            }
+        }
+        .Dxil { .. } => fail .Unsupported { message: DXIL_UNSUPPORTED_MSG }
+        .Dxbc { bytes } => {
+            if bytes.is_empty() {
+                fail .InvalidArgument { message: "${expected_stage.as_str()} DXBC bytecode is empty" }
+            }
+            let container = try { dxbc_core.Container.parse(bytes.view_of())? } catch {
+                e => fail err_from_dxbc(e)
+            }
+            let has_legacy = container.shdr().is_some() || container.shex().is_some()
+            if !has_legacy && container.dxil().is_some() {
+                fail .Unsupported { message: DXIL_UNSUPPORTED_MSG }
+            }
+            if container.program() is .Some(info) {
+                program_kind_stage_check(info.kind, expected_stage)?
+            }
+            let decl_tg: Option<[u32; 3]> = if expected_stage == .Compute {
+                let decls = try { container.legacy_declarations()? } catch {
+                    e => fail err_from_dxbc(e)
+                }
+                decls.threadgroup_size
+            } else {
+                .None
+            }
+            let opts = lower_opts.clone()
+            if opts.metal_function_name.is_none() {
+                opts.metal_function_name = .Some(default_dxbc_entry_for_stage(expected_stage))
+            }
+            let req = native_dxbc.CompileRequest {
+                dxil: bytes.view_of()
+                entry_point: .None
+                expected_stage: .Some(expected_stage)
+                root_signature: root_signature.clone()
+                local_root_signature: .None
+                options: opts
+            }
+            let rtz_pack = compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
+            let translation = try {
+                native_dxbc.translate_with_profile(req, compile_opts.dxbc_profile, rtz_pack)?
+            } catch {
+                e => fail err_from_native_dxbc(e)
+            }
+            // `native_dxbc` strict MSL requires safe/precise math; never weaken it silently.
+            let math_mode = if compile_opts.dxbc_profile == .Strict {
+                port_metal4.MATH_MODE_SAFE
+            } else {
+                compile_opts.math_mode
+            }
+            let lib = compile_msl_library(
+                compiler, label, translation.msl,
+                compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
+            )?
+            let entry = translation.reflection.function_name.clone()
+            let refl = translation.reflection.clone()
+            CompiledStage {
+                lib
+                entry
+                reflection: .Some(refl)
+                dxbc_translation: .Some(translation)
+                dxbc_decl_threadgroup: decl_tg
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Honest `E_NOTIMPL` stubs for deferred pipeline families
+// ---------------------------------------------------------------------------
+
+/// Raytracing state objects (DXR `CreateStateObject`) are deferred.
+pub fn create_raytracing_pipeline() fails { PipelineError } {
+    fail .NotImplemented { message: "raytracing pipelines (DXR) are not implemented" }
+}
+
+/// Mesh / amplification shader pipelines are deferred.
+pub fn create_mesh_pipeline() fails { PipelineError } {
+    fail .NotImplemented { message: "mesh and amplification shader pipelines (AS/MS) are not implemented" }
+}
+
+/// Tessellation pipelines (HS/DS) are deferred (along with `tessellator_tables.zlib`).
+pub fn create_tessellation_pipeline() fails { PipelineError } {
+    fail .NotImplemented { message: "tessellation pipelines (HS/DS) are not implemented" }
+}
+
+/// Geometry shader pipelines (GS) are deferred.
+pub fn create_geometry_pipeline() fails { PipelineError } {
+    fail .NotImplemented { message: "geometry shader pipelines (GS) are not implemented" }
+}
+
+/// Stream-output pipelines (SO) are deferred.
+pub fn create_stream_output_pipeline() fails { PipelineError } {
+    fail .NotImplemented { message: "stream output (SO) pipelines are not implemented" }
+}
+
+/// Native pipeline registry replay (`native/` fast-path replay) is deferred.
+pub fn replay_native_pipeline_registry() fails { PipelineError } {
+    fail .NotImplemented { message: "native pipeline registry replay is not implemented" }
+}

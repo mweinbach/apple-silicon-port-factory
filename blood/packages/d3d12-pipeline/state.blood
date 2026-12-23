@@ -1,0 +1,1661 @@
+/// D3D12 fixed-function pipeline state translation (Windows x64 C-ABI
+/// descriptors -> `port_metal4` v2 descriptors and encoder state).
+///
+/// Structs larger than 64 bytes intentionally omit `Copy` to avoid implicit
+/// large-struct copies in Blood `0.0.19`.
+namespace d3d12_pipeline
+
+// ---------------------------------------------------------------------------
+// Limits & Metal 4 bind-point constants
+// ---------------------------------------------------------------------------
+
+pub const MAX_RENDER_TARGETS: u64 = 8
+pub const MAX_VERTEX_ATTRIBUTES: u32 = 31
+pub const MAX_VERTEX_BUFFERS: u32 = 31
+pub const VERTEX_BUFFER_BIND_BASE: u32 = 6
+/// Highest usable D3D12 IA slot (`6 + 23 = 29 < 31`).
+pub const MAX_VERTEX_SLOTS: u32 = 24
+pub const STAGE_IN_ATTR_BASE: u32 = 11
+
+// `D3D12_BLEND`
+pub const BLEND_ZERO: u32 = 1
+pub const BLEND_ONE: u32 = 2
+pub const BLEND_SRC_COLOR: u32 = 3
+pub const BLEND_INV_SRC_COLOR: u32 = 4
+pub const BLEND_SRC_ALPHA: u32 = 5
+pub const BLEND_INV_SRC_ALPHA: u32 = 6
+pub const BLEND_DEST_ALPHA: u32 = 7
+pub const BLEND_INV_DEST_ALPHA: u32 = 8
+pub const BLEND_DEST_COLOR: u32 = 9
+pub const BLEND_INV_DEST_COLOR: u32 = 10
+pub const BLEND_SRC_ALPHA_SAT: u32 = 11
+pub const BLEND_FACTOR: u32 = 14
+pub const BLEND_INV_FACTOR: u32 = 15
+pub const BLEND_SRC1_COLOR: u32 = 16
+pub const BLEND_INV_SRC1_COLOR: u32 = 17
+pub const BLEND_SRC1_ALPHA: u32 = 18
+pub const BLEND_INV_SRC1_ALPHA: u32 = 19
+pub const BLEND_ALPHA_FACTOR: u32 = 20
+pub const BLEND_INV_ALPHA_FACTOR: u32 = 21
+
+// `D3D12_BLEND_OP`
+pub const BLEND_OP_ADD: u32 = 1
+pub const BLEND_OP_SUBTRACT: u32 = 2
+pub const BLEND_OP_REV_SUBTRACT: u32 = 3
+pub const BLEND_OP_MIN: u32 = 4
+pub const BLEND_OP_MAX: u32 = 5
+
+// `D3D12_LOGIC_OP`
+pub const LOGIC_OP_CLEAR: u32 = 0
+pub const LOGIC_OP_SET: u32 = 1
+pub const LOGIC_OP_COPY: u32 = 2
+pub const LOGIC_OP_COPY_INVERTED: u32 = 3
+pub const LOGIC_OP_NOOP: u32 = 4
+pub const LOGIC_OP_INVERT: u32 = 5
+pub const LOGIC_OP_AND: u32 = 6
+pub const LOGIC_OP_NAND: u32 = 7
+pub const LOGIC_OP_OR: u32 = 8
+pub const LOGIC_OP_NOR: u32 = 9
+pub const LOGIC_OP_XOR: u32 = 10
+pub const LOGIC_OP_EQUIV: u32 = 11
+pub const LOGIC_OP_AND_REVERSE: u32 = 12
+pub const LOGIC_OP_AND_INVERTED: u32 = 13
+pub const LOGIC_OP_OR_REVERSE: u32 = 14
+pub const LOGIC_OP_OR_INVERTED: u32 = 15
+
+// `D3D12_COLOR_WRITE_ENABLE`
+pub const COLOR_WRITE_ENABLE_NONE: u8 = 0
+pub const COLOR_WRITE_ENABLE_RED: u8 = 1
+pub const COLOR_WRITE_ENABLE_GREEN: u8 = 2
+pub const COLOR_WRITE_ENABLE_BLUE: u8 = 4
+pub const COLOR_WRITE_ENABLE_ALPHA: u8 = 8
+pub const COLOR_WRITE_ENABLE_ALL: u8 = 15
+
+// `MTLBlendFactor` (verified against `MTLRenderPipeline.h`)
+pub const MTL_BLEND_ZERO: u8 = 0
+pub const MTL_BLEND_ONE: u8 = 1
+pub const MTL_BLEND_SRC_COLOR: u8 = 2
+pub const MTL_BLEND_ONE_MINUS_SRC_COLOR: u8 = 3
+pub const MTL_BLEND_SRC_ALPHA: u8 = 4
+pub const MTL_BLEND_ONE_MINUS_SRC_ALPHA: u8 = 5
+pub const MTL_BLEND_DST_COLOR: u8 = 6
+pub const MTL_BLEND_ONE_MINUS_DST_COLOR: u8 = 7
+pub const MTL_BLEND_DST_ALPHA: u8 = 8
+pub const MTL_BLEND_ONE_MINUS_DST_ALPHA: u8 = 9
+pub const MTL_BLEND_SRC_ALPHA_SATURATED: u8 = 10
+pub const MTL_BLEND_COLOR: u8 = 11
+pub const MTL_BLEND_ONE_MINUS_BLEND_COLOR: u8 = 12
+pub const MTL_BLEND_ALPHA: u8 = 13
+pub const MTL_BLEND_ONE_MINUS_BLEND_ALPHA: u8 = 14
+pub const MTL_BLEND_SRC1_COLOR: u8 = 15
+pub const MTL_BLEND_ONE_MINUS_SRC1_COLOR: u8 = 16
+pub const MTL_BLEND_SRC1_ALPHA: u8 = 17
+pub const MTL_BLEND_ONE_MINUS_SRC1_ALPHA: u8 = 18
+pub const MTL_BLEND_UNSPECIALIZED: u8 = 19
+
+// `MTLBlendOperation` (verified against `MTLRenderPipeline.h`)
+pub const MTL_BLEND_OP_ADD: u8 = 0
+pub const MTL_BLEND_OP_SUBTRACT: u8 = 1
+pub const MTL_BLEND_OP_REVERSE_SUBTRACT: u8 = 2
+pub const MTL_BLEND_OP_MIN: u8 = 3
+pub const MTL_BLEND_OP_MAX: u8 = 4
+pub const MTL_BLEND_OP_UNSPECIALIZED: u8 = 5
+
+// `D3D12_FILL_MODE` / `D3D12_CULL_MODE` / `D3D12_CONSERVATIVE_RASTERIZATION_MODE`
+pub const FILL_MODE_WIREFRAME: u32 = 2
+pub const FILL_MODE_SOLID: u32 = 3
+pub const CULL_MODE_NONE: u32 = 1
+pub const CULL_MODE_FRONT: u32 = 2
+pub const CULL_MODE_BACK: u32 = 3
+pub const CONSERVATIVE_RASTER_OFF: u32 = 0
+pub const CONSERVATIVE_RASTER_ON: u32 = 1
+
+// `D3D12_LINE_RASTERIZATION_MODE`
+pub const LINE_RASTER_ALIASED: u32 = 0
+pub const LINE_RASTER_ALPHA_ANTIALIASED: u32 = 1
+pub const LINE_RASTER_QUAD_WIDE: u32 = 2
+pub const LINE_RASTER_QUAD_NARROW: u32 = 3
+
+// `D3D12_COMPARISON_FUNC`
+pub const COMPARISON_NONE: u32 = 0
+pub const COMPARISON_NEVER: u32 = 1
+pub const COMPARISON_LESS: u32 = 2
+pub const COMPARISON_EQUAL: u32 = 3
+pub const COMPARISON_LESS_EQUAL: u32 = 4
+pub const COMPARISON_GREATER: u32 = 5
+pub const COMPARISON_NOT_EQUAL: u32 = 6
+pub const COMPARISON_GREATER_EQUAL: u32 = 7
+pub const COMPARISON_ALWAYS: u32 = 8
+
+// `D3D12_DEPTH_WRITE_MASK`
+pub const DEPTH_WRITE_MASK_ZERO: u32 = 0
+pub const DEPTH_WRITE_MASK_ALL: u32 = 1
+
+// `D3D12_STENCIL_OP`
+pub const D3D_STENCIL_KEEP: u32 = 1
+pub const D3D_STENCIL_ZERO: u32 = 2
+pub const D3D_STENCIL_REPLACE: u32 = 3
+pub const D3D_STENCIL_INCR_SAT: u32 = 4
+pub const D3D_STENCIL_DECR_SAT: u32 = 5
+pub const D3D_STENCIL_INVERT: u32 = 6
+pub const D3D_STENCIL_INCR: u32 = 7
+pub const D3D_STENCIL_DECR: u32 = 8
+
+// `D3D12_INPUT_CLASSIFICATION`
+pub const INPUT_CLASS_PER_VERTEX: u32 = 0
+pub const INPUT_CLASS_PER_INSTANCE: u32 = 1
+
+// `D3D12_TEXTURE_ADDRESS_MODE`
+pub const TEX_ADDR_WRAP: u32 = 1
+pub const TEX_ADDR_MIRROR: u32 = 2
+pub const TEX_ADDR_CLAMP: u32 = 3
+pub const TEX_ADDR_BORDER: u32 = 4
+pub const TEX_ADDR_MIRROR_ONCE: u32 = 5
+
+// `D3D12_STATIC_BORDER_COLOR`
+pub const STATIC_BORDER_TRANSPARENT_BLACK: u32 = 0
+pub const STATIC_BORDER_OPAQUE_BLACK: u32 = 1
+pub const STATIC_BORDER_OPAQUE_WHITE: u32 = 2
+pub const STATIC_BORDER_OPAQUE_BLACK_UINT: u32 = 3
+pub const STATIC_BORDER_OPAQUE_WHITE_UINT: u32 = 4
+
+// Expected Windows x64 C ABI sizes
+pub const RT_BLEND_DESC_SIZE: u64 = 40
+pub const BLEND_DESC_SIZE: u64 = 328
+pub const RASTERIZER_DESC_SIZE: u64 = 44
+pub const RASTERIZER_DESC1_SIZE: u64 = 44
+pub const RASTERIZER_DESC2_SIZE: u64 = 40
+pub const DEPTH_STENCIL_OP_DESC_SIZE: u64 = 16
+pub const DEPTH_STENCIL_OP_DESC1_SIZE: u64 = 20
+pub const D3D_DEPTH_STENCIL_DESC_SIZE: u64 = 52
+pub const D3D_DEPTH_STENCIL_DESC1_SIZE: u64 = 56
+pub const D3D_DEPTH_STENCIL_DESC2_SIZE: u64 = 60
+
+// ---------------------------------------------------------------------------
+// D3D12 ABI descriptors
+// ---------------------------------------------------------------------------
+
+/// `D3D12_RENDER_TARGET_BLEND_DESC` (40 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct RenderTargetBlendDesc {
+    pub blend_enable: i32 = 0
+    pub logic_op_enable: i32 = 0
+    pub src_blend: u32 = BLEND_ONE
+    pub dest_blend: u32 = BLEND_ZERO
+    pub blend_op: u32 = BLEND_OP_ADD
+    pub src_blend_alpha: u32 = BLEND_ONE
+    pub dest_blend_alpha: u32 = BLEND_ZERO
+    pub blend_op_alpha: u32 = BLEND_OP_ADD
+    pub logic_op: u32 = LOGIC_OP_NOOP
+    pub render_target_write_mask: u8 = COLOR_WRITE_ENABLE_ALL
+}
+
+pub fn RenderTargetBlendDesc.default() -> RenderTargetBlendDesc {
+    RenderTargetBlendDesc {}
+}
+
+/// `D3D12_BLEND_DESC` (328 bytes; intentionally non-`Copy`).
+@repr(C)
+@derive(Eq, Hash, Show)
+pub struct BlendDesc {
+    pub alpha_to_coverage_enable: i32 = 0
+    pub independent_blend_enable: i32 = 0
+    pub render_target: [RenderTargetBlendDesc; 8] = [RenderTargetBlendDesc {}; 8]
+}
+
+pub fn BlendDesc.default() -> BlendDesc {
+    BlendDesc {}
+}
+
+/// `D3D12_RASTERIZER_DESC` (44 bytes; integer `depth_bias`).
+@repr(C)
+@derive(Copy, Show)
+pub struct RasterizerDesc {
+    pub fill_mode: u32 = FILL_MODE_SOLID
+    pub cull_mode: u32 = CULL_MODE_BACK
+    pub front_counter_clockwise: i32 = 0
+    pub depth_bias: i32 = 0
+    pub depth_bias_clamp: f32 = 0.0
+    pub slope_scaled_depth_bias: f32 = 0.0
+    pub depth_clip_enable: i32 = 1
+    pub multisample_enable: i32 = 0
+    pub antialiased_line_enable: i32 = 0
+    pub forced_sample_count: u32 = 0
+    pub conservative_raster: u32 = CONSERVATIVE_RASTER_OFF
+}
+
+pub fn RasterizerDesc.default() -> RasterizerDesc {
+    RasterizerDesc {}
+}
+
+/// `D3D12_RASTERIZER_DESC1` (44 bytes; floating-point `depth_bias`).
+@repr(C)
+@derive(Copy, Show)
+pub struct RasterizerDesc1 {
+    pub fill_mode: u32 = FILL_MODE_SOLID
+    pub cull_mode: u32 = CULL_MODE_BACK
+    pub front_counter_clockwise: i32 = 0
+    pub depth_bias: f32 = 0.0
+    pub depth_bias_clamp: f32 = 0.0
+    pub slope_scaled_depth_bias: f32 = 0.0
+    pub depth_clip_enable: i32 = 1
+    pub multisample_enable: i32 = 0
+    pub antialiased_line_enable: i32 = 0
+    pub forced_sample_count: u32 = 0
+    pub conservative_raster: u32 = CONSERVATIVE_RASTER_OFF
+}
+
+pub fn RasterizerDesc1.default() -> RasterizerDesc1 {
+    RasterizerDesc1 {}
+}
+
+/// `D3D12_RASTERIZER_DESC2` (40 bytes).
+@repr(C)
+@derive(Copy, Show)
+pub struct RasterizerDesc2 {
+    pub fill_mode: u32 = FILL_MODE_SOLID
+    pub cull_mode: u32 = CULL_MODE_BACK
+    pub front_counter_clockwise: i32 = 0
+    pub depth_bias: f32 = 0.0
+    pub depth_bias_clamp: f32 = 0.0
+    pub slope_scaled_depth_bias: f32 = 0.0
+    pub depth_clip_enable: i32 = 1
+    pub line_rasterization_mode: u32 = LINE_RASTER_ALIASED
+    pub forced_sample_count: u32 = 0
+    pub conservative_raster: u32 = CONSERVATIVE_RASTER_OFF
+}
+
+pub fn RasterizerDesc2.default() -> RasterizerDesc2 {
+    RasterizerDesc2 {}
+}
+
+/// `D3D12_DEPTH_STENCILOP_DESC` (16 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct DepthStencilOpDesc {
+    pub stencil_fail_op: u32 = D3D_STENCIL_KEEP
+    pub stencil_depth_fail_op: u32 = D3D_STENCIL_KEEP
+    pub stencil_pass_op: u32 = D3D_STENCIL_KEEP
+    pub stencil_func: u32 = COMPARISON_ALWAYS
+}
+
+pub fn DepthStencilOpDesc.default() -> DepthStencilOpDesc {
+    DepthStencilOpDesc {}
+}
+
+/// `D3D12_DEPTH_STENCILOP_DESC1` (20 bytes; per-face stencil masks).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct DepthStencilOpDesc1 {
+    pub stencil_fail_op: u32 = D3D_STENCIL_KEEP
+    pub stencil_depth_fail_op: u32 = D3D_STENCIL_KEEP
+    pub stencil_pass_op: u32 = D3D_STENCIL_KEEP
+    pub stencil_func: u32 = COMPARISON_ALWAYS
+    pub stencil_read_mask: u8 = 0xFF
+    pub stencil_write_mask: u8 = 0xFF
+}
+
+pub fn DepthStencilOpDesc1.default() -> DepthStencilOpDesc1 {
+    DepthStencilOpDesc1 {}
+}
+
+/// `D3D12_DEPTH_STENCIL_DESC` (52 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct D3dDepthStencilDesc {
+    pub depth_enable: i32 = 1
+    pub depth_write_mask: u32 = DEPTH_WRITE_MASK_ALL
+    pub depth_func: u32 = COMPARISON_LESS
+    pub stencil_enable: i32 = 0
+    pub stencil_read_mask: u8 = 0xFF
+    pub stencil_write_mask: u8 = 0xFF
+    pub front_face: DepthStencilOpDesc = DepthStencilOpDesc {}
+    pub back_face: DepthStencilOpDesc = DepthStencilOpDesc {}
+}
+
+pub fn D3dDepthStencilDesc.default() -> D3dDepthStencilDesc {
+    D3dDepthStencilDesc {}
+}
+
+pub fn D3dDepthStencilDesc.disabled() -> D3dDepthStencilDesc {
+    D3dDepthStencilDesc {
+        depth_enable: 0
+        depth_write_mask: DEPTH_WRITE_MASK_ZERO
+        depth_func: COMPARISON_ALWAYS
+        stencil_enable: 0
+        stencil_read_mask: 0xFF
+        stencil_write_mask: 0xFF
+        front_face: DepthStencilOpDesc {}
+        back_face: DepthStencilOpDesc {}
+    }
+}
+
+/// `D3D12_DEPTH_STENCIL_DESC1` (56 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct D3dDepthStencilDesc1 {
+    pub depth_enable: i32 = 1
+    pub depth_write_mask: u32 = DEPTH_WRITE_MASK_ALL
+    pub depth_func: u32 = COMPARISON_LESS
+    pub stencil_enable: i32 = 0
+    pub stencil_read_mask: u8 = 0xFF
+    pub stencil_write_mask: u8 = 0xFF
+    pub front_face: DepthStencilOpDesc = DepthStencilOpDesc {}
+    pub back_face: DepthStencilOpDesc = DepthStencilOpDesc {}
+    pub depth_bounds_test_enable: i32 = 0
+}
+
+/// `D3D12_DEPTH_STENCIL_DESC2` (60 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct D3dDepthStencilDesc2 {
+    pub depth_enable: i32 = 1
+    pub depth_write_mask: u32 = DEPTH_WRITE_MASK_ALL
+    pub depth_func: u32 = COMPARISON_LESS
+    pub stencil_enable: i32 = 0
+    pub front_face: DepthStencilOpDesc1 = DepthStencilOpDesc1 {}
+    pub back_face: DepthStencilOpDesc1 = DepthStencilOpDesc1 {}
+    pub depth_bounds_test_enable: i32 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Blend translation & validation
+// ---------------------------------------------------------------------------
+
+/// Translate `D3D12_BLEND` -> `MTLBlendFactor` (`u8`).
+pub fn d3d_blend_factor(b: u32) -> Option<u8> {
+    let v: u8 = match b {
+        BLEND_ZERO => MTL_BLEND_ZERO
+        BLEND_ONE => MTL_BLEND_ONE
+        BLEND_SRC_COLOR => MTL_BLEND_SRC_COLOR
+        BLEND_INV_SRC_COLOR => MTL_BLEND_ONE_MINUS_SRC_COLOR
+        BLEND_SRC_ALPHA => MTL_BLEND_SRC_ALPHA
+        BLEND_INV_SRC_ALPHA => MTL_BLEND_ONE_MINUS_SRC_ALPHA
+        BLEND_DEST_ALPHA => MTL_BLEND_DST_ALPHA
+        BLEND_INV_DEST_ALPHA => MTL_BLEND_ONE_MINUS_DST_ALPHA
+        BLEND_DEST_COLOR => MTL_BLEND_DST_COLOR
+        BLEND_INV_DEST_COLOR => MTL_BLEND_ONE_MINUS_DST_COLOR
+        BLEND_SRC_ALPHA_SAT => MTL_BLEND_SRC_ALPHA_SATURATED
+        BLEND_FACTOR => MTL_BLEND_COLOR
+        BLEND_INV_FACTOR => MTL_BLEND_ONE_MINUS_BLEND_COLOR
+        BLEND_SRC1_COLOR => MTL_BLEND_SRC1_COLOR
+        BLEND_INV_SRC1_COLOR => MTL_BLEND_ONE_MINUS_SRC1_COLOR
+        BLEND_SRC1_ALPHA => MTL_BLEND_SRC1_ALPHA
+        BLEND_INV_SRC1_ALPHA => MTL_BLEND_ONE_MINUS_SRC1_ALPHA
+        BLEND_ALPHA_FACTOR => MTL_BLEND_ALPHA
+        BLEND_INV_ALPHA_FACTOR => MTL_BLEND_ONE_MINUS_BLEND_ALPHA
+        _ => return .None
+    }
+    .Some(v)
+}
+
+/// Translate `D3D12_BLEND_OP` (`1..=5`) -> `MTLBlendOperation` (`0..=4`).
+pub fn d3d_blend_op(op: u32) -> Option<u8> {
+    if op >= BLEND_OP_ADD && op <= BLEND_OP_MAX {
+        .Some((op - 1u32).to_u8())
+    } else {
+        .None
+    }
+}
+
+/// Translate `D3D12_COLOR_WRITE_ENABLE` (`R=1 G=2 B=4 A=8`) ->
+/// `MTLColorWriteMask` (`R=8 G=4 B=2 A=1`).
+pub fn d3d_write_mask(m: u8) -> u8 {
+    let out: u8 = port_metal4.COLOR_WRITE_NONE
+    if (m & COLOR_WRITE_ENABLE_RED) != 0 { out |= port_metal4.COLOR_WRITE_RED }
+    if (m & COLOR_WRITE_ENABLE_GREEN) != 0 { out |= port_metal4.COLOR_WRITE_GREEN }
+    if (m & COLOR_WRITE_ENABLE_BLUE) != 0 { out |= port_metal4.COLOR_WRITE_BLUE }
+    if (m & COLOR_WRITE_ENABLE_ALPHA) != 0 { out |= port_metal4.COLOR_WRITE_ALPHA }
+    out
+}
+
+priv fn mtl_factor_is_src1(f: u8) -> bool {
+    f >= MTL_BLEND_SRC1_COLOR && f <= MTL_BLEND_ONE_MINUS_SRC1_ALPHA
+}
+
+priv fn mtl_factor_is_constant(f: u8) -> bool {
+    f >= MTL_BLEND_COLOR && f <= MTL_BLEND_ONE_MINUS_BLEND_ALPHA
+}
+
+/// Translated blend configuration for one color attachment (8 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct ColorBlend {
+    pub enabled: bool = false
+    pub src_rgb: u8 = MTL_BLEND_ONE
+    pub dst_rgb: u8 = MTL_BLEND_ZERO
+    pub op_rgb: u8 = MTL_BLEND_OP_ADD
+    pub src_alpha: u8 = MTL_BLEND_ONE
+    pub dst_alpha: u8 = MTL_BLEND_ZERO
+    pub op_alpha: u8 = MTL_BLEND_OP_ADD
+    pub write_mask: u8 = port_metal4.COLOR_WRITE_ALL
+}
+
+pub fn ColorBlend.default() -> ColorBlend {
+    ColorBlend {}
+}
+
+pub fn ColorBlend.uses_dual_source(c: ColorBlend) -> bool {
+    mtl_factor_is_src1(c.src_rgb)
+        || mtl_factor_is_src1(c.dst_rgb)
+        || mtl_factor_is_src1(c.src_alpha)
+        || mtl_factor_is_src1(c.dst_alpha)
+}
+
+pub fn ColorBlend.uses_blend_constant(c: ColorBlend) -> bool {
+    mtl_factor_is_constant(c.src_rgb)
+        || mtl_factor_is_constant(c.dst_rgb)
+        || mtl_factor_is_constant(c.src_alpha)
+        || mtl_factor_is_constant(c.dst_alpha)
+}
+
+/// True when blending is masked out (`write_mask == 0`) or mathematically equal
+/// to unblended overwrite (`1 * Src + 0 * Dst` for RGB and Alpha).
+pub fn ColorBlend.is_effective_blend_noop(c: ColorBlend) -> bool {
+    c.write_mask == port_metal4.COLOR_WRITE_NONE
+        || (c.src_rgb == MTL_BLEND_ONE
+            && c.dst_rgb == MTL_BLEND_ZERO
+            && c.op_rgb == MTL_BLEND_OP_ADD
+            && c.src_alpha == MTL_BLEND_ONE
+            && c.dst_alpha == MTL_BLEND_ZERO
+            && c.op_alpha == MTL_BLEND_OP_ADD)
+}
+
+/// Convert `c` into a `port_metal4.ColorAttachmentDesc` for `pixel_format`.
+/// When `opt_noop_disable` is `true`, effective no-op blends emit `BLEND_STATE_DISABLED`.
+pub fn ColorBlend.to_color_attachment(
+    c: ColorBlend,
+    pixel_format: u32,
+    opt_noop_disable: bool,
+) -> port_metal4.ColorAttachmentDesc {
+    let en = c.enabled && !(opt_noop_disable && c.is_effective_blend_noop())
+    port_metal4.ColorAttachmentDesc {
+        pixel_format
+        write_mask: c.write_mask
+        blend_enable: if en { port_metal4.BLEND_STATE_ENABLED } else { port_metal4.BLEND_STATE_DISABLED }
+        rgb_op: c.op_rgb
+        alpha_op: c.op_alpha
+        src_rgb: c.src_rgb
+        dst_rgb: c.dst_rgb
+        src_alpha: c.src_alpha
+        dst_alpha: c.dst_alpha
+    }
+}
+
+/// Validate a `port_metal4.ColorAttachmentDesc` up front before FFI invocation.
+pub fn validate_color_attachment(att: port_metal4.ColorAttachmentDesc, index: u64) fails { PipelineError } {
+    if index >= MAX_RENDER_TARGETS {
+        fail .OutOfBounds { message: "color attachment index $index >= $MAX_RENDER_TARGETS" }
+    }
+    if att.blend_enable != port_metal4.BLEND_STATE_DISABLED
+        && att.blend_enable != port_metal4.BLEND_STATE_ENABLED
+        && att.blend_enable != port_metal4.BLEND_STATE_UNSPECIALIZED
+    {
+        fail .InvalidArgument {
+            message: "color attachment $index has invalid BLEND_STATE value ${att.blend_enable}"
+        }
+    }
+    if att.write_mask > port_metal4.COLOR_WRITE_ALL {
+        fail .InvalidArgument {
+            message: "color attachment $index has invalid write_mask ${att.write_mask}"
+        }
+    }
+    if att.blend_enable == port_metal4.BLEND_STATE_ENABLED {
+        if att.rgb_op > MTL_BLEND_OP_UNSPECIALIZED || att.alpha_op > MTL_BLEND_OP_UNSPECIALIZED {
+            fail .InvalidArgument {
+                message: "color attachment $index has invalid MTLBlendOperation (${att.rgb_op}/${att.alpha_op})"
+            }
+        }
+        if att.src_rgb > MTL_BLEND_UNSPECIALIZED
+            || att.dst_rgb > MTL_BLEND_UNSPECIALIZED
+            || att.src_alpha > MTL_BLEND_UNSPECIALIZED
+            || att.dst_alpha > MTL_BLEND_UNSPECIALIZED
+        {
+            fail .InvalidArgument {
+                message: "color attachment $index has invalid MTLBlendFactor"
+            }
+        }
+    }
+}
+
+/// Validate `color_count <= 8`.
+pub fn validate_color_count(count: u64) fails { PipelineError } {
+    if count > MAX_RENDER_TARGETS {
+        fail .InvalidArgument { message: "too many color render targets: $count (max $MAX_RENDER_TARGETS)" }
+    }
+}
+
+/// Translated `D3D12_BLEND_DESC` (non-`Copy`, `> 64` bytes).
+@derive(Eq, Hash, Show)
+pub struct BlendState {
+    pub alpha_to_coverage: bool = false
+    pub attachments: [ColorBlend; 8] = [ColorBlend {}; 8]
+    pub dual_source: bool = false
+    pub uses_blend_constant: bool = false
+}
+
+pub fn BlendState.default() -> BlendState {
+    BlendState {}
+}
+
+priv fn require_blend_factor(rt_idx: u64, field: str, raw: u32) -> u8 fails { PipelineError } {
+    match d3d_blend_factor(raw) {
+        .Some(v) => v
+        .None => fail .InvalidArgument { message: "render target $rt_idx has invalid $field=$raw" }
+    }
+}
+
+priv fn require_blend_op(rt_idx: u64, field: str, raw: u32) -> u8 fails { PipelineError } {
+    match d3d_blend_op(raw) {
+        .Some(v) => v
+        .None => fail .InvalidArgument { message: "render target $rt_idx has invalid $field=$raw" }
+    }
+}
+
+/// Translate and validate `D3D12_BLEND_DESC`.
+///
+/// Enforces real D3D12 spec rules (rejecting `BlendEnable && LogicOpEnable`,
+/// `IndependentBlendEnable && LogicOpEnable`, unknown blend enums, and logic
+/// ops beyond `COPY`/`NOOP`) instead of silently falling back to no blending.
+pub fn translate_blend_state(d: BlendDesc) -> BlendState fails { PipelineError } {
+    let independent = d.independent_blend_enable != 0
+    let out = BlendState {
+        alpha_to_coverage: d.alpha_to_coverage_enable != 0
+        attachments: [ColorBlend.default(); 8]
+        dual_source: false
+        uses_blend_constant: false
+    }
+    let active_slots: u64 = if independent { MAX_RENDER_TARGETS } else { 1 }
+    for i in 0u64..active_slots {
+        let rt = d.render_target[i]
+        let mask = d3d_write_mask(rt.render_target_write_mask)
+        if rt.logic_op_enable != 0 {
+            if rt.blend_enable != 0 {
+                fail .InvalidArgument {
+                    message: "render target $i cannot enable both BlendEnable and LogicOpEnable"
+                }
+            }
+            if independent {
+                fail .InvalidArgument {
+                    message: "IndependentBlendEnable cannot be combined with LogicOpEnable (RT $i)"
+                }
+            }
+            if d.alpha_to_coverage_enable != 0 {
+                fail .InvalidArgument {
+                    message: "AlphaToCoverageEnable cannot be combined with LogicOpEnable"
+                }
+            }
+            let c = ColorBlend { write_mask: mask }
+            if rt.logic_op == LOGIC_OP_COPY {
+                // Identity copy with blending disabled.
+            } else if rt.logic_op == LOGIC_OP_NOOP {
+                c.write_mask = port_metal4.COLOR_WRITE_NONE
+            } else if rt.logic_op <= LOGIC_OP_OR_INVERTED {
+                fail .Unsupported {
+                    message: "render target $i D3D12_LOGIC_OP=${rt.logic_op} is unsupported on Metal 4"
+                }
+            } else {
+                fail .InvalidArgument {
+                    message: "render target $i has invalid D3D12_LOGIC_OP=${rt.logic_op}"
+                }
+            }
+            out.attachments[i] = c
+        } else if rt.blend_enable != 0 {
+            let src_rgb = require_blend_factor(i, "SrcBlend", rt.src_blend)?
+            let dst_rgb = require_blend_factor(i, "DestBlend", rt.dest_blend)?
+            let op_rgb = require_blend_op(i, "BlendOp", rt.blend_op)?
+            let src_alpha = require_blend_factor(i, "SrcBlendAlpha", rt.src_blend_alpha)?
+            let dst_alpha = require_blend_factor(i, "DestBlendAlpha", rt.dest_blend_alpha)?
+            let op_alpha = require_blend_op(i, "BlendOpAlpha", rt.blend_op_alpha)?
+            let c = ColorBlend {
+                enabled: true
+                src_rgb
+                dst_rgb
+                op_rgb
+                src_alpha
+                dst_alpha
+                op_alpha
+                write_mask: mask
+            }
+            out.dual_source = out.dual_source || c.uses_dual_source()
+            out.uses_blend_constant = out.uses_blend_constant || c.uses_blend_constant()
+            out.attachments[i] = c
+        } else {
+            out.attachments[i] = ColorBlend { write_mask: mask }
+        }
+    }
+    if !independent {
+        let rt0 = out.attachments[0]
+        for i in 1u64..MAX_RENDER_TARGETS {
+            out.attachments[i] = rt0
+        }
+    }
+    out
+}
+
+/// Resolved color-attachment set ready for `port_metal4.RenderPipeline.new_v2`.
+@derive(Eq)
+pub struct ResolvedColorTargets {
+    pub blend: BlendState
+    pub attachments: Vec<port_metal4.ColorAttachmentDesc>
+    pub active_count: u64
+    pub sample_count: u32
+}
+
+/// Device capability and optimization flags for `resolve_render_targets_and_blend`.
+@derive(Copy, Eq, Show)
+pub struct RenderTargetResolveOpts {
+    /// True when the GPU supports fixed-function blending on 32-bit float attachments.
+    pub float32_blend: bool = true
+    /// Disable hardware blending on masked-out or `1*Src + 0*Dst` identity attachments.
+    pub opt_noop_disable: bool = false
+}
+
+/// Validate `rtv_formats`, MSAA `sample_count`, blendability, and dual-source
+/// constraints, returning sanitized `BlendState` and `ColorAttachmentDesc`s.
+pub fn resolve_render_targets_and_blend(
+    blend_desc: BlendDesc,
+    rtv_formats: [u32],
+    sample_count: u32,
+    opts: RenderTargetResolveOpts,
+    supports_sample_count: (u32) -> bool from { supports_sample_count },
+) -> ResolvedColorTargets fails { PipelineError } {
+    validate_color_count(rtv_formats.len())?
+    let samples = if sample_count == 0 { 1u32 } else { sample_count }
+    if !supports_sample_count(samples) {
+        fail .Unsupported { message: "unsupported raster sample count $samples" }
+    }
+    let mtl_formats: [u32; 8] = [port_metal4.PIXEL_FORMAT_INVALID; 8]
+    let active_count: u64 = 0
+    for i in 0u64..rtv_formats.len() {
+        let dxgi = rtv_formats[i]
+        if dxgi == 0 {
+            continue
+        }
+        if !d3d12_types.is_render_target_format(dxgi) {
+            let info = d3d12_types.format_info(dxgi)
+            fail .InvalidArgument {
+                message: "render target $i format $dxgi (${info.name}) is not color-renderable"
+            }
+        }
+        mtl_formats[i] = d3d12_types.format_info(dxgi).mtl
+        active_count += 1
+    }
+    let blend = translate_blend_state(blend_desc)?
+    for i in 0u64..rtv_formats.len() {
+        if mtl_formats[i] == port_metal4.PIXEL_FORMAT_INVALID || !blend.attachments[i].enabled {
+            continue
+        }
+        let dxgi = rtv_formats[i]
+        if !d3d12_types.is_blendable_format(dxgi, opts.float32_blend) {
+            let info = d3d12_types.format_info(dxgi)
+            if info.num is .Uint | .Sint {
+                // D3D12 ignores blending on integer render targets; Metal rejects
+                // enabled blend on integer formats, so disable while keeping write mask.
+                let mask = blend.attachments[i].write_mask
+                blend.attachments[i] = ColorBlend { write_mask: mask }
+            } else {
+                fail .Unsupported {
+                    message: "render target $i format $dxgi (${info.name}) is not blendable on this device"
+                }
+            }
+        }
+    }
+    // Recompute aggregate flags strictly over active color attachments.
+    let dual_source = false
+    let uses_const = false
+    for i in 0u64..rtv_formats.len() {
+        if mtl_formats[i] != port_metal4.PIXEL_FORMAT_INVALID && blend.attachments[i].enabled {
+            if blend.attachments[i].uses_dual_source() {
+                if i != 0 || active_count > 1 {
+                    fail .InvalidArgument {
+                        message: "dual-source blending is only valid on RT0 with a single active color target"
+                    }
+                }
+                dual_source = true
+            }
+            uses_const = uses_const || blend.attachments[i].uses_blend_constant()
+        }
+    }
+    blend.dual_source = dual_source
+    blend.uses_blend_constant = uses_const
+
+    let attachments: Vec<port_metal4.ColorAttachmentDesc> = Vec.with_capacity(rtv_formats.len())
+    for i in 0u64..rtv_formats.len() {
+        let pf = mtl_formats[i]
+        let att = if pf == port_metal4.PIXEL_FORMAT_INVALID {
+            port_metal4.ColorAttachmentDesc.opaque(port_metal4.PIXEL_FORMAT_INVALID)
+        } else {
+            blend.attachments[i].to_color_attachment(pf, opts.opt_noop_disable)
+        }
+        validate_color_attachment(att, i)?
+        attachments.push(att)
+    }
+    ResolvedColorTargets { blend, attachments, active_count, sample_count: samples }
+}
+
+priv fn storage_mask(dxgi: u32) -> u8 {
+    if dxgi == 65 {
+        8u8
+    } else {
+        let ch = d3d12_types.format_info(dxgi).channels
+        if ch >= 4 { 15u8 } else if ch == 0 { 0u8 } else { (1u8 << ch.to_u8()) - 1u8 }
+    }
+}
+
+priv fn reverse_low_nibble(v: u8) -> u8 {
+    let out: u8 = 0
+    if (v & 1u8) != 0 { out |= 8u8 }
+    if (v & 2u8) != 0 { out |= 4u8 }
+    if (v & 4u8) != 0 { out |= 2u8 }
+    if (v & 8u8) != 0 { out |= 1u8 }
+    out
+}
+
+priv fn factor_reads_src_alpha(f: u8) -> bool {
+    f == MTL_BLEND_SRC_ALPHA
+        || f == MTL_BLEND_ONE_MINUS_SRC_ALPHA
+        || f == MTL_BLEND_SRC_ALPHA_SATURATED
+}
+
+/// Compute `shader_types.FragmentProjection` from `blend` and `rtv_formats`.
+pub fn fragment_projection(blend: BlendState, rtv_formats: [u32]) -> shader_types.FragmentProjection {
+    let proj = shader_types.FragmentProjection.empty()
+    let n = std.num.min(rtv_formats.len(), MAX_RENDER_TARGETS)
+    for i in 0u64..n {
+        let dxgi = rtv_formats[i]
+        let info = d3d12_types.format_info(dxgi)
+        let comp: shader_types.FragmentComponent = match info.num {
+            .Float | .Unorm | .Snorm | .Srgb => .Float
+            .Uint => .Uint
+            .Sint => .Sint
+            _ => continue
+        }
+        let a = blend.attachments[i]
+        let storage = storage_mask(dxgi)
+        let mask = reverse_low_nibble(a.write_mask) & storage
+        let bit: u8 = 1u8 << i.to_u8()
+        if dxgi == 42 {
+            proj.r32_uint |= bit
+        }
+        if a.enabled
+            && comp == .Float
+            && (mask & 7u8) != 0
+            && a.op_rgb != MTL_BLEND_OP_MIN
+            && a.op_rgb != MTL_BLEND_OP_MAX
+            && (factor_reads_src_alpha(a.src_rgb) || factor_reads_src_alpha(a.dst_rgb))
+        {
+            if (mask & 8u8) == 0 {
+                proj.blend_alpha_only |= bit
+            }
+            mask |= 8u8
+        }
+        let physical = if dxgi == 88 || dxgi == 93 { 15u8 } else { storage }
+        let combined = physical | mask
+        let width: u8 = (8u8 - std.u8.leading_zeros(combined))
+        proj.colors[i] = .Some(shader_types.FragmentTarget { component: comp, mask, width })
+    }
+    proj
+}
+
+/// Build shared `shader_types.CompileOptions` for a pixel shader matching `blend` and `rtv_formats`.
+pub fn pixel_compile_options(blend: BlendState, rtv_formats: [u32]) -> shader_types.CompileOptions {
+    let opts = shader_types.CompileOptions.default()
+    if !rtv_formats.is_empty() {
+        opts.native_fragment = .Some(fragment_projection(blend, rtv_formats))
+    }
+    if blend.dual_source {
+        opts.dual_source_blending = .ForceEnabled
+    }
+    let n = std.num.min(rtv_formats.len(), MAX_RENDER_TARGETS)
+    for i in 0u64..n {
+        if d3d12_types.format_info(rtv_formats[i]).num is .Uint | .Sint {
+            opts.int_rt_mask |= 1u8 << i.to_u8()
+        }
+    }
+    opts
+}
+
+// ---------------------------------------------------------------------------
+// Rasterizer state translation
+// ---------------------------------------------------------------------------
+
+/// Metal 4 dynamic render-encoder rasterizer state (40 bytes).
+@derive(Copy, Show)
+pub struct RasterState {
+    pub cull_mode: u32 = port_metal4.CULL_BACK
+    pub winding: u32 = port_metal4.WINDING_CLOCKWISE
+    pub fill_mode: u32 = port_metal4.TRIANGLE_FILL_FILL
+    pub depth_bias: f32 = 0.0
+    pub slope_scaled_depth_bias: f32 = 0.0
+    pub depth_bias_clamp: f32 = 0.0
+    pub depth_clip_mode: u32 = port_metal4.DEPTH_CLIP_CLIP
+    pub multisample_enable: bool = false
+    pub alpha_to_coverage: bool = false
+    pub forced_sample_count: u32 = 0
+    pub non_aliased_lines: bool = false
+}
+
+pub fn RasterState.default() -> RasterState {
+    RasterState {}
+}
+
+/// Replay dynamic rasterizer state onto a `port_metal4.RenderEncoder`.
+pub fn RasterState.apply(r: RasterState, enc: port_metal4.RenderEncoder) needs { port_metal4.Metal4Ffi } {
+    enc.set_triangle_fill_mode(r.fill_mode)
+    enc.set_cull_winding(r.cull_mode, r.winding)
+    enc.set_depth_bias(r.depth_bias, r.slope_scaled_depth_bias, r.depth_bias_clamp)
+    enc.set_depth_clip_mode(r.depth_clip_mode)
+}
+
+priv fn translate_raster_common(
+    fill: u32,
+    cull: u32,
+    front_ccw: i32,
+    depth_bias: f32,
+    depth_bias_clamp: f32,
+    slope_scaled: f32,
+    depth_clip: i32,
+    multisample: bool,
+    alpha_to_coverage: bool,
+    forced_sample_count: u32,
+    conservative_raster: u32,
+    non_aliased_lines: bool,
+) -> RasterState fails { PipelineError } {
+    let fill_mode = match fill {
+        FILL_MODE_WIREFRAME => port_metal4.TRIANGLE_FILL_LINES
+        FILL_MODE_SOLID => port_metal4.TRIANGLE_FILL_FILL
+        _ => fail .InvalidArgument { message: "invalid D3D12_FILL_MODE=$fill" }
+    }
+    let cull_mode = match cull {
+        CULL_MODE_NONE => port_metal4.CULL_NONE
+        CULL_MODE_FRONT => port_metal4.CULL_FRONT
+        CULL_MODE_BACK => port_metal4.CULL_BACK
+        _ => fail .InvalidArgument { message: "invalid D3D12_CULL_MODE=$cull" }
+    }
+    if conservative_raster == CONSERVATIVE_RASTER_ON {
+        fail .Unsupported { message: "conservative rasterization is not supported on Metal 4" }
+    }
+    if conservative_raster != CONSERVATIVE_RASTER_OFF {
+        fail .InvalidArgument {
+            message: "invalid D3D12_CONSERVATIVE_RASTERIZATION_MODE=$conservative_raster"
+        }
+    }
+    if !std.f32.is_finite(depth_bias)
+        || !std.f32.is_finite(depth_bias_clamp)
+        || !std.f32.is_finite(slope_scaled)
+    {
+        fail .InvalidArgument { message: "rasterizer depth bias parameters must be finite" }
+    }
+    if !(forced_sample_count is 0 | 1 | 2 | 4 | 8 | 16) {
+        fail .InvalidArgument { message: "invalid ForcedSampleCount=$forced_sample_count" }
+    }
+    RasterState {
+        cull_mode
+        winding: if front_ccw != 0 { port_metal4.WINDING_COUNTER_CLOCKWISE } else { port_metal4.WINDING_CLOCKWISE }
+        fill_mode
+        depth_bias
+        slope_scaled_depth_bias: slope_scaled
+        depth_bias_clamp
+        depth_clip_mode: if depth_clip != 0 { port_metal4.DEPTH_CLIP_CLIP } else { port_metal4.DEPTH_CLIP_CLAMP }
+        multisample_enable: multisample
+        alpha_to_coverage
+        forced_sample_count
+        non_aliased_lines
+    }
+}
+
+/// Translate `D3D12_RASTERIZER_DESC` -> `RasterState`.
+pub fn translate_raster_state(d: RasterizerDesc, alpha_to_coverage: bool) -> RasterState fails { PipelineError } {
+    translate_raster_common(
+        d.fill_mode, d.cull_mode, d.front_counter_clockwise,
+        d.depth_bias.to_f32(), d.depth_bias_clamp, d.slope_scaled_depth_bias,
+        d.depth_clip_enable, d.multisample_enable != 0, alpha_to_coverage,
+        d.forced_sample_count, d.conservative_raster,
+        d.antialiased_line_enable != 0 && d.multisample_enable == 0,
+    )?
+}
+
+/// Translate `D3D12_RASTERIZER_DESC1` -> `RasterState`.
+pub fn translate_raster_state1(d: RasterizerDesc1, alpha_to_coverage: bool) -> RasterState fails { PipelineError } {
+    translate_raster_common(
+        d.fill_mode, d.cull_mode, d.front_counter_clockwise,
+        d.depth_bias, d.depth_bias_clamp, d.slope_scaled_depth_bias,
+        d.depth_clip_enable, d.multisample_enable != 0, alpha_to_coverage,
+        d.forced_sample_count, d.conservative_raster,
+        d.antialiased_line_enable != 0 && d.multisample_enable == 0,
+    )?
+}
+
+/// Translate `D3D12_RASTERIZER_DESC2` -> `RasterState`.
+pub fn translate_raster_state2(d: RasterizerDesc2, alpha_to_coverage: bool) -> RasterState fails { PipelineError } {
+    if d.line_rasterization_mode > LINE_RASTER_QUAD_NARROW {
+        fail .InvalidArgument {
+            message: "invalid D3D12_LINE_RASTERIZATION_MODE=${d.line_rasterization_mode}"
+        }
+    }
+    let msaa = d.line_rasterization_mode == LINE_RASTER_QUAD_WIDE
+        || d.line_rasterization_mode == LINE_RASTER_QUAD_NARROW
+    translate_raster_common(
+        d.fill_mode, d.cull_mode, d.front_counter_clockwise,
+        d.depth_bias, d.depth_bias_clamp, d.slope_scaled_depth_bias,
+        d.depth_clip_enable, msaa, alpha_to_coverage,
+        d.forced_sample_count, d.conservative_raster,
+        d.line_rasterization_mode != LINE_RASTER_ALIASED,
+    )?
+}
+
+/// Validate a pre-built `RasterState` up front.
+pub fn validate_raster_state(r: RasterState) fails { PipelineError } {
+    if r.cull_mode > port_metal4.CULL_BACK {
+        fail .InvalidArgument { message: "invalid MTLCullMode=${r.cull_mode}" }
+    }
+    if r.winding > port_metal4.WINDING_COUNTER_CLOCKWISE {
+        fail .InvalidArgument { message: "invalid MTLWinding=${r.winding}" }
+    }
+    if r.fill_mode > port_metal4.TRIANGLE_FILL_LINES {
+        fail .InvalidArgument { message: "invalid MTLTriangleFillMode=${r.fill_mode}" }
+    }
+    if r.depth_clip_mode > port_metal4.DEPTH_CLIP_CLAMP {
+        fail .InvalidArgument { message: "invalid MTLDepthClipMode=${r.depth_clip_mode}" }
+    }
+    if !std.f32.is_finite(r.depth_bias)
+        || !std.f32.is_finite(r.slope_scaled_depth_bias)
+        || !std.f32.is_finite(r.depth_bias_clamp)
+    {
+        fail .InvalidArgument { message: "rasterizer depth bias parameters must be finite" }
+    }
+}
+
+priv fn hash_raster_state(r: RasterState, mut k: shader_types.KeyHasher) {
+    k.u32(r.cull_mode)
+    k.u32(r.winding)
+    k.u32(r.fill_mode)
+    k.u32(std.f32.to_bits(r.depth_bias))
+    k.u32(std.f32.to_bits(r.slope_scaled_depth_bias))
+    k.u32(std.f32.to_bits(r.depth_bias_clamp))
+    k.u32(r.depth_clip_mode)
+    k.u32(if r.multisample_enable { 1 } else { 0 })
+    k.u32(if r.alpha_to_coverage { 1 } else { 0 })
+    k.u32(r.forced_sample_count)
+    k.u32(if r.non_aliased_lines { 1 } else { 0 })
+}
+
+// ---------------------------------------------------------------------------
+// Depth-stencil translation & canonical hashing
+// ---------------------------------------------------------------------------
+
+/// Translate `D3D12_COMPARISON_FUNC` (`1..=8`) -> `MTLCompareFunction` (`0..=7`).
+pub fn d3d_compare_function(f: u32) -> Option<u32> {
+    if f >= COMPARISON_NEVER && f <= COMPARISON_ALWAYS {
+        .Some(f - 1u32)
+    } else {
+        .None
+    }
+}
+
+/// Translate `D3D12_STENCIL_OP` (`1..=8`) -> `MTLStencilOperation` (`0..=7`).
+pub fn d3d_stencil_op(op: u32) -> Option<u32> {
+    if op >= D3D_STENCIL_KEEP && op <= D3D_STENCIL_DECR {
+        .Some(op - 1u32)
+    } else {
+        .None
+    }
+}
+
+/// Depth-stencil descriptor with depth and stencil completely disabled (used
+/// when `DSVFormat == DXGI_FORMAT_UNKNOWN`).
+pub fn depth_stencil_disabled() -> port_metal4.DepthStencilDesc {
+    port_metal4.DepthStencilDesc.depth_only(port_metal4.COMPARE_ALWAYS, false)
+}
+
+priv fn translate_stencil_face(
+    face: str,
+    fail_op: u32,
+    depth_fail_op: u32,
+    pass_op: u32,
+    func: u32,
+    read_mask: u8,
+    write_mask: u8,
+) -> port_metal4.StencilDesc fails { PipelineError } {
+    let .Some(sf) = d3d_stencil_op(fail_op) else {
+        fail .InvalidArgument { message: "$face stencil fail op $fail_op out of range" }
+    }
+    let .Some(df) = d3d_stencil_op(depth_fail_op) else {
+        fail .InvalidArgument { message: "$face stencil depth-fail op $depth_fail_op out of range" }
+    }
+    let .Some(po) = d3d_stencil_op(pass_op) else {
+        fail .InvalidArgument { message: "$face stencil pass op $pass_op out of range" }
+    }
+    let .Some(cf) = d3d_compare_function(func) else {
+        fail .InvalidArgument { message: "$face stencil compare func $func out of range" }
+    }
+    port_metal4.StencilDesc {
+        compare_fn: cf
+        stencil_fail_op: sf
+        depth_fail_op: df
+        depth_stencil_pass_op: po
+        read_mask: read_mask.to_u32()
+        write_mask: write_mask.to_u32()
+    }
+}
+
+priv fn translate_ds_common(
+    depth_enable: i32,
+    depth_write_mask: u32,
+    depth_func: u32,
+    stencil_enable: i32,
+    front: DepthStencilOpDesc1,
+    back: DepthStencilOpDesc1,
+    depth_bounds_enable: i32,
+) -> port_metal4.DepthStencilDesc fails { PipelineError } {
+    if depth_bounds_enable != 0 {
+        fail .Unsupported {
+            message: "depth bounds test is unsupported on Apple Silicon Metal 4"
+        }
+    }
+    let depth_on = depth_enable != 0
+    let cmp = if depth_on {
+        if depth_write_mask > DEPTH_WRITE_MASK_ALL {
+            fail .InvalidArgument { message: "invalid D3D12_DEPTH_WRITE_MASK=$depth_write_mask" }
+        }
+        let .Some(c) = d3d_compare_function(depth_func) else {
+            fail .InvalidArgument { message: "invalid DepthFunc=$depth_func" }
+        }
+        c
+    } else {
+        port_metal4.COMPARE_ALWAYS
+    }
+    let depth_write: u32 = if depth_on && depth_write_mask == DEPTH_WRITE_MASK_ALL { 1 } else { 0 }
+    if stencil_enable == 0 {
+        return port_metal4.DepthStencilDesc {
+            depth_compare_fn: cmp
+            depth_write_enable: depth_write
+            has_front_stencil: 0
+            has_back_stencil: 0
+            front: port_metal4.StencilDesc.default_keep()
+            back: port_metal4.StencilDesc.default_keep()
+        }
+    }
+    let f = translate_stencil_face(
+        "front",
+        front.stencil_fail_op, front.stencil_depth_fail_op,
+        front.stencil_pass_op, front.stencil_func,
+        front.stencil_read_mask, front.stencil_write_mask,
+    )?
+    let b = translate_stencil_face(
+        "back",
+        back.stencil_fail_op, back.stencil_depth_fail_op,
+        back.stencil_pass_op, back.stencil_func,
+        back.stencil_read_mask, back.stencil_write_mask,
+    )?
+    port_metal4.DepthStencilDesc {
+        depth_compare_fn: cmp
+        depth_write_enable: depth_write
+        has_front_stencil: 1
+        has_back_stencil: 1
+        front: f
+        back: b
+    }
+}
+
+priv fn promote_stencil_op(o: DepthStencilOpDesc, read_mask: u8, write_mask: u8) -> DepthStencilOpDesc1 {
+    DepthStencilOpDesc1 {
+        stencil_fail_op: o.stencil_fail_op
+        stencil_depth_fail_op: o.stencil_depth_fail_op
+        stencil_pass_op: o.stencil_pass_op
+        stencil_func: o.stencil_func
+        stencil_read_mask: read_mask
+        stencil_write_mask: write_mask
+    }
+}
+
+/// Translate `D3D12_DEPTH_STENCIL_DESC` -> `port_metal4.DepthStencilDesc`.
+pub fn translate_depth_stencil(d: D3dDepthStencilDesc) -> port_metal4.DepthStencilDesc fails { PipelineError } {
+    translate_ds_common(
+        d.depth_enable, d.depth_write_mask, d.depth_func, d.stencil_enable,
+        promote_stencil_op(d.front_face, d.stencil_read_mask, d.stencil_write_mask),
+        promote_stencil_op(d.back_face, d.stencil_read_mask, d.stencil_write_mask),
+        0,
+    )?
+}
+
+/// Translate `D3D12_DEPTH_STENCIL_DESC1` -> `port_metal4.DepthStencilDesc`.
+pub fn translate_depth_stencil1(d: D3dDepthStencilDesc1) -> port_metal4.DepthStencilDesc fails { PipelineError } {
+    translate_ds_common(
+        d.depth_enable, d.depth_write_mask, d.depth_func, d.stencil_enable,
+        promote_stencil_op(d.front_face, d.stencil_read_mask, d.stencil_write_mask),
+        promote_stencil_op(d.back_face, d.stencil_read_mask, d.stencil_write_mask),
+        d.depth_bounds_test_enable,
+    )?
+}
+
+/// Translate `D3D12_DEPTH_STENCIL_DESC2` -> `port_metal4.DepthStencilDesc`.
+pub fn translate_depth_stencil2(d: D3dDepthStencilDesc2) -> port_metal4.DepthStencilDesc fails { PipelineError } {
+    translate_ds_common(
+        d.depth_enable, d.depth_write_mask, d.depth_func, d.stencil_enable,
+        d.front_face, d.back_face,
+        d.depth_bounds_test_enable,
+    )?
+}
+
+priv fn validate_mtl_stencil(face: str, s: port_metal4.StencilDesc) fails { PipelineError } {
+    if s.compare_fn > port_metal4.COMPARE_ALWAYS {
+        fail .InvalidArgument { message: "$face stencil compare_fn ${s.compare_fn} > 7" }
+    }
+    if s.stencil_fail_op > port_metal4.STENCIL_OP_DECREMENT_WRAP
+        || s.depth_fail_op > port_metal4.STENCIL_OP_DECREMENT_WRAP
+        || s.depth_stencil_pass_op > port_metal4.STENCIL_OP_DECREMENT_WRAP
+    {
+        fail .InvalidArgument { message: "$face stencil op > 7" }
+    }
+}
+
+/// Validate a `port_metal4.DepthStencilDesc` up front.
+pub fn validate_depth_stencil_desc(d: port_metal4.DepthStencilDesc) fails { PipelineError } {
+    if d.depth_compare_fn > port_metal4.COMPARE_ALWAYS {
+        fail .InvalidArgument { message: "depth_compare_fn ${d.depth_compare_fn} > 7" }
+    }
+    if d.has_front_stencil != 0 {
+        validate_mtl_stencil("front", d.front)?
+    }
+    if d.has_back_stencil != 0 {
+        validate_mtl_stencil("back", d.back)?
+    }
+}
+
+priv fn hash_stencil_into(s: port_metal4.StencilDesc, mut k: shader_types.KeyHasher) {
+    k.u32(s.compare_fn)
+    k.u32(s.stencil_fail_op)
+    k.u32(s.depth_fail_op)
+    k.u32(s.depth_stencil_pass_op)
+    k.u32(s.read_mask)
+    k.u32(s.write_mask)
+}
+
+/// Canonical 128-bit digest of `port_metal4.DepthStencilDesc`, ignoring disabled
+/// stencil face payloads so equivalent states deduplicate cleanly.
+pub fn hash_depth_stencil_desc(d: port_metal4.DepthStencilDesc) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/depth-stencil/v1")
+    k.u32(d.depth_compare_fn)
+    k.u32(if d.depth_write_enable != 0 { 1 } else { 0 })
+    if d.has_front_stencil != 0 {
+        k.u32(1)
+        hash_stencil_into(d.front, mut k)
+    } else {
+        k.u32(0)
+    }
+    if d.has_back_stencil != 0 {
+        k.u32(1)
+        hash_stencil_into(d.back, mut k)
+    } else {
+        k.u32(0)
+    }
+    k.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Input layout translation & validation
+// ---------------------------------------------------------------------------
+
+/// Metal buffer index corresponding to D3D12 IA slot `slot`.
+pub fn vertex_buffer_index(slot: u32) -> u32 {
+    VERTEX_BUFFER_BIND_BASE + slot
+}
+
+/// Translated vertex input layout holding validated `port_metal4` v2 descriptors.
+///
+/// Note on dynamic strides: `port_metal4.VertexLayoutDescV2.stride` is a `u32`
+/// (which cannot carry 64-bit `MTLBufferLayoutStrideDynamic = NSUIntegerMax`).
+/// When `explicit_strides` are omitted, `InputLayout` derives a tight 4-byte-
+/// aligned stride from `max(offset + element_size)` per slot.
+@derive(Eq)
+pub struct InputLayout {
+    pub elements: Vec<shader_types.InputElement> = []
+    pub attributes: Vec<port_metal4.VertexAttrDesc> = []
+    pub layouts: Vec<port_metal4.VertexLayoutDescV2> = []
+    /// Bitmask of used D3D12 IA slots (`0..24`).
+    pub vertex_slots_mask: u32 = 0
+    /// Per-IA-slot resolved stride in bytes (`0` if unused).
+    pub slot_strides: [u32; 24] = [0u32; 24]
+}
+
+pub fn InputLayout.empty() -> InputLayout {
+    InputLayout {}
+}
+
+/// Validate `VertexAttrDesc` and `VertexLayoutDescV2` arrays up front.
+pub fn validate_vertex_descriptors(
+    attrs: [port_metal4.VertexAttrDesc],
+    layouts: [port_metal4.VertexLayoutDescV2],
+) fails { PipelineError } {
+    let seen_attrs: u32 = 0
+    for i in 0u64..attrs.len() {
+        let a = attrs[i]
+        if a.index >= MAX_VERTEX_ATTRIBUTES {
+            fail .InvalidArgument {
+                message: "vertex attribute[$i].index=${a.index} >= $MAX_VERTEX_ATTRIBUTES"
+            }
+        }
+        if a.buffer_index >= MAX_VERTEX_BUFFERS {
+            fail .InvalidArgument {
+                message: "vertex attribute[$i].buffer_index=${a.buffer_index} >= $MAX_VERTEX_BUFFERS"
+            }
+        }
+        let bit: u32 = 1u32 << a.index
+        if (seen_attrs & bit) != 0 {
+            fail .InvalidArgument {
+                message: "duplicate vertex attribute index ${a.index}"
+            }
+        }
+        seen_attrs |= bit
+    }
+    let seen_layouts: u32 = 0
+    for i in 0u64..layouts.len() {
+        let l = layouts[i]
+        if l.buffer_index >= MAX_VERTEX_BUFFERS {
+            fail .InvalidArgument {
+                message: "vertex layout[$i].buffer_index=${l.buffer_index} >= $MAX_VERTEX_BUFFERS"
+            }
+        }
+        let bit: u32 = 1u32 << l.buffer_index
+        if (seen_layouts & bit) != 0 {
+            fail .InvalidArgument {
+                message: "duplicate vertex layout buffer_index ${l.buffer_index}"
+            }
+        }
+        seen_layouts |= bit
+        if l.step_function > port_metal4.VERTEX_STEP_PER_INSTANCE {
+            fail .InvalidArgument {
+                message: "vertex layout[$i] has invalid step_function=${l.step_function}"
+            }
+        }
+        if l.step_function == port_metal4.VERTEX_STEP_CONSTANT && l.step_rate != 0 {
+            fail .InvalidArgument {
+                message: "vertex layout[$i] with VERTEX_STEP_CONSTANT requires step_rate=0"
+            }
+        }
+        if l.step_function != port_metal4.VERTEX_STEP_CONSTANT && l.step_rate == 0 {
+            fail .InvalidArgument {
+                message: "vertex layout[$i] with per-vertex/instance step requires step_rate > 0"
+            }
+        }
+    }
+}
+
+/// Construct an `InputLayout` directly from raw Metal `VertexAttrDesc` and
+/// `VertexLayoutDescV2` arrays (for hand-written MSL vertex shaders).
+pub fn InputLayout.from_raw(
+    attrs: [port_metal4.VertexAttrDesc],
+    layouts: [port_metal4.VertexLayoutDescV2],
+) -> InputLayout fails { PipelineError } {
+    validate_vertex_descriptors(attrs, layouts)?
+    let out_attrs: Vec<port_metal4.VertexAttrDesc> = Vec.with_capacity(attrs.len())
+    for i in 0u64..attrs.len() {
+        out_attrs.push(attrs[i])
+    }
+    let out_layouts: Vec<port_metal4.VertexLayoutDescV2> = Vec.with_capacity(layouts.len())
+    for i in 0u64..layouts.len() {
+        out_layouts.push(layouts[i])
+    }
+    InputLayout {
+        elements: []
+        attributes: out_attrs
+        layouts: out_layouts
+        vertex_slots_mask: 0
+        slot_strides: [0u32; 24]
+    }
+}
+
+priv fn step_for_element(e: shader_types.InputElement) -> (u32, u32) fails { PipelineError } {
+    if e.input_slot_class == INPUT_CLASS_PER_VERTEX {
+        if e.instance_data_step_rate != 0 {
+            fail .InvalidArgument {
+                message: "input element ${e.semantic_name}${e.semantic_index}: PER_VERTEX requires instance_data_step_rate=0"
+            }
+        }
+        (port_metal4.VERTEX_STEP_PER_VERTEX, 1u32)
+    } else if e.input_slot_class == INPUT_CLASS_PER_INSTANCE {
+        if e.instance_data_step_rate == 0 {
+            (port_metal4.VERTEX_STEP_CONSTANT, 0u32)
+        } else {
+            (port_metal4.VERTEX_STEP_PER_INSTANCE, e.instance_data_step_rate)
+        }
+    } else {
+        fail .InvalidArgument {
+            message: "input element ${e.semantic_name}${e.semantic_index}: invalid input_slot_class=${e.input_slot_class}"
+        }
+    }
+}
+
+priv fn resolve_d3d_elements(
+    raw: [shader_types.InputElement],
+) -> Vec<shader_types.InputElement> fails { PipelineError } {
+    let resolved: Vec<shader_types.InputElement> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let e = raw[i]
+        if e.input_slot >= MAX_VERTEX_SLOTS {
+            fail .InvalidArgument {
+                message: "input element $i slot ${e.input_slot} >= $MAX_VERTEX_SLOTS"
+            }
+        }
+        if d3d12_types.vertex_format(e.format).is_none() {
+            let info = d3d12_types.format_info(e.format)
+            fail .Unsupported {
+                message: "input element $i format ${e.format} (${info.name}) has no Metal vertex format"
+            }
+        }
+        let _ = step_for_element(e)?
+        resolved.push(e.clone())
+    }
+    try {
+        shader_types.resolve_append_aligned(mut resolved) { fmt => d3d12_types.vertex_format_size(fmt) }?
+    } catch {
+        e => fail err_from_shader(e)
+    }
+    resolved
+}
+
+priv fn build_layout_from_pairs(
+    move resolved: Vec<shader_types.InputElement>,
+    attr_indices: [u32],
+    elem_indices: [u64],
+    buffer_base: u32,
+    explicit_strides: Option<[u32; 24]>,
+) -> InputLayout fails { PipelineError } {
+    let attrs: Vec<port_metal4.VertexAttrDesc> = Vec.with_capacity(attr_indices.len())
+    let slot_used: [bool; 24] = [false; 24]
+    let slot_max_end: [u32; 24] = [0u32; 24]
+    let slot_step_fn: [u32; 24] = [port_metal4.VERTEX_STEP_PER_VERTEX; 24]
+    let slot_step_rate: [u32; 24] = [1u32; 24]
+    let slots_mask: u32 = 0
+
+    for k in 0u64..attr_indices.len() {
+        let attr_idx = attr_indices[k]
+        let e = resolved[elem_indices[k]]
+        if attr_idx >= MAX_VERTEX_ATTRIBUTES {
+            fail .InvalidArgument {
+                message: "vertex attribute index $attr_idx >= $MAX_VERTEX_ATTRIBUTES"
+            }
+        }
+        let buf_idx = try {
+            port_bytes.checked_add_u32(buffer_base, e.input_slot)?
+        } catch {
+            be => fail err_from_bytes(be, "vertex buffer index")
+        }
+        if buf_idx >= MAX_VERTEX_BUFFERS {
+            fail .InvalidArgument {
+                message: "vertex buffer index $buf_idx >= $MAX_VERTEX_BUFFERS"
+            }
+        }
+        let .Some(mtl_fmt) = d3d12_types.vertex_format(e.format) else {
+            fail .Unsupported { message: "unsupported vertex format ${e.format}" }
+        }
+        let elem_size = d3d12_types.vertex_format_size(e.format)
+        let elem_end = try {
+            port_bytes.checked_add_u32(e.aligned_byte_offset, elem_size)?
+        } catch {
+            be => fail err_from_bytes(be, "vertex element end offset")
+        }
+        let (sf, sr) = step_for_element(e)?
+        let s = e.input_slot.to_u64()
+        if slot_used[s] {
+            if slot_step_fn[s] != sf || slot_step_rate[s] != sr {
+                fail .InvalidArgument {
+                    message: "input slot ${e.input_slot} mixes incompatible step functions or rates"
+                }
+            }
+            if elem_end > slot_max_end[s] {
+                slot_max_end[s] = elem_end
+            }
+        } else {
+            slot_used[s] = true
+            slot_step_fn[s] = sf
+            slot_step_rate[s] = sr
+            slot_max_end[s] = elem_end
+            slots_mask |= 1u32 << e.input_slot
+        }
+        attrs.push(port_metal4.VertexAttrDesc {
+            index: attr_idx
+            format: mtl_fmt
+            offset: e.aligned_byte_offset
+            buffer_index: buf_idx
+        })
+    }
+
+    let layouts: Vec<port_metal4.VertexLayoutDescV2> = []
+    let strides: [u32; 24] = [0u32; 24]
+    for s in 0u64..24u64 {
+        if !slot_used[s] {
+            continue
+        }
+        let min_stride = try {
+            port_bytes.align_up_u32(slot_max_end[s], 4u32)?
+        } catch {
+            be => fail err_from_bytes(be, "vertex slot stride")
+        }
+        let stride = match explicit_strides {
+            .Some(arr) => {
+                if arr[s] == 0 {
+                    min_stride
+                } else if arr[s] < slot_max_end[s] {
+                    fail .InvalidArgument {
+                        message: "input slot $s explicit stride ${arr[s]} < element end ${slot_max_end[s]}"
+                    }
+                } else {
+                    arr[s]
+                }
+            }
+            .None => min_stride
+        }
+        strides[s] = stride
+        layouts.push(port_metal4.VertexLayoutDescV2 {
+            buffer_index: buffer_base + s.to_u32()
+            stride
+            step_function: slot_step_fn[s]
+            step_rate: slot_step_rate[s]
+        })
+    }
+
+    validate_vertex_descriptors(attrs.view_of(), layouts.view_of())?
+    InputLayout {
+        elements: move resolved
+        attributes: attrs
+        layouts
+        vertex_slots_mask: slots_mask
+        slot_strides: strides
+    }
+}
+
+/// Translate D3D12 `InputElement`s sequentially into `attr_base + i` and
+/// `buffer_base + input_slot`.
+pub fn InputLayout.from_elements(
+    elements: [shader_types.InputElement],
+    attr_base: u32,
+    buffer_base: u32,
+    explicit_strides: Option<[u32; 24]>,
+) -> InputLayout fails { PipelineError } {
+    let resolved = resolve_d3d_elements(elements)?
+    let attr_indices: Vec<u32> = Vec.with_capacity(resolved.len())
+    let elem_indices: Vec<u64> = Vec.with_capacity(resolved.len())
+    for i in 0u64..resolved.len() {
+        if i >= MAX_VERTEX_ATTRIBUTES.to_u64() {
+            fail .InvalidArgument { message: "too many vertex elements (> $MAX_VERTEX_ATTRIBUTES)" }
+        }
+        let idx = try {
+            port_bytes.checked_add_u32(attr_base, i.to_u32())?
+        } catch {
+            be => fail err_from_bytes(be, "vertex attribute index")
+        }
+        attr_indices.push(idx)
+        elem_indices.push(i)
+    }
+    build_layout_from_pairs(move resolved, attr_indices.view_of(), elem_indices.view_of(), buffer_base, explicit_strides)?
+}
+
+priv fn semantic_matches(reflected_name: str, semantic_name: str, semantic_index: u32) -> bool {
+    let full = "$semantic_name$semantic_index"
+    if std.text.eq_ignore_ascii_case(reflected_name, full) {
+        return true
+    }
+    semantic_index == 0 && std.text.eq_ignore_ascii_case(reflected_name, semantic_name)
+}
+
+/// Translate D3D12 `InputElement`s matched against reflected vertex-shader
+/// inputs (placing attribute `a` at `STAGE_IN_ATTR_BASE + a.attribute_index`
+/// and slot `s` at `VERTEX_BUFFER_BIND_BASE + s`, matching `native_dxbc`).
+pub fn InputLayout.from_elements_matched(
+    elements: [shader_types.InputElement],
+    shader_inputs: [shader_types.VertexAttribute],
+    explicit_strides: Option<[u32; 24]>,
+) -> InputLayout fails { PipelineError } {
+    let resolved = resolve_d3d_elements(elements)?
+    let attr_indices: Vec<u32> = Vec.with_capacity(shader_inputs.len())
+    let elem_indices: Vec<u64> = Vec.with_capacity(shader_inputs.len())
+    for i in 0u64..shader_inputs.len() {
+        let inp = shader_inputs[i]
+        let found: Option<u64> = .None
+        for j in 0u64..resolved.len() {
+            let e = resolved[j]
+            if semantic_matches(inp.name, e.semantic_name, e.semantic_index) {
+                found = .Some(j)
+                break
+            }
+        }
+        let .Some(match_idx) = found else {
+            fail .InvalidArgument {
+                message: "vertex shader input ${inp.name} missing from input layout"
+            }
+        }
+        let idx = try {
+            port_bytes.checked_add_u32(STAGE_IN_ATTR_BASE, inp.attribute_index.to_u32())?
+        } catch {
+            be => fail err_from_bytes(be, "stage-in attribute index")
+        }
+        attr_indices.push(idx)
+        elem_indices.push(match_idx)
+    }
+    build_layout_from_pairs(
+        move resolved, attr_indices.view_of(), elem_indices.view_of(),
+        VERTEX_BUFFER_BIND_BASE, explicit_strides,
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Static sampler translation
+// ---------------------------------------------------------------------------
+
+priv fn translate_address_mode(axis: str, raw: u32) -> u32 fails { PipelineError } {
+    match raw {
+        TEX_ADDR_WRAP => port_metal4.SAMPLER_ADDR_REPEAT
+        TEX_ADDR_MIRROR => port_metal4.SAMPLER_ADDR_MIRROR_REPEAT
+        TEX_ADDR_CLAMP => port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+        TEX_ADDR_BORDER => port_metal4.SAMPLER_ADDR_CLAMP_TO_BORDER
+        TEX_ADDR_MIRROR_ONCE => port_metal4.SAMPLER_ADDR_MIRROR_CLAMP_TO_EDGE
+        _ => fail .InvalidArgument { message: "static sampler invalid address_$axis=$raw" }
+    }
+}
+
+priv fn translate_static_border(raw: u32) -> u32 fails { PipelineError } {
+    match raw {
+        STATIC_BORDER_TRANSPARENT_BLACK => port_metal4.SAMPLER_BORDER_TRANSPARENT_BLACK
+        STATIC_BORDER_OPAQUE_BLACK | STATIC_BORDER_OPAQUE_BLACK_UINT =>
+            port_metal4.SAMPLER_BORDER_OPAQUE_BLACK
+        STATIC_BORDER_OPAQUE_WHITE | STATIC_BORDER_OPAQUE_WHITE_UINT =>
+            port_metal4.SAMPLER_BORDER_OPAQUE_WHITE
+        _ => fail .InvalidArgument { message: "static sampler invalid border_color=$raw" }
+    }
+}
+
+/// Translate `dxbc_core.StaticSampler` (`D3D12_STATIC_SAMPLER_DESC1`) into
+/// `port_metal4.SamplerDescV2`.
+pub fn translate_static_sampler(
+    s: dxbc_core.StaticSampler,
+    supports_minmax: bool,
+) -> port_metal4.SamplerDescV2 fails { PipelineError } {
+    let allowed_flags = dxbc_core.SAMPLER_FLAG_UINT_BORDER_COLOR
+        | dxbc_core.SAMPLER_FLAG_NON_NORMALIZED_COORDINATES
+    if (s.flags & (allowed_flags ^ 0xFFFF_FFFFu32)) != 0 {
+        fail .InvalidArgument { message: "static sampler s${s.shader_register} has unknown flags ${s.flags}" }
+    }
+    if std.f32.is_nan(s.min_lod) || std.f32.is_nan(s.max_lod) || !std.f32.is_finite(s.mip_lod_bias) {
+        fail .InvalidArgument { message: "static sampler s${s.shader_register} has non-finite LOD bias or NaN clamp" }
+    }
+    let f = s.filter
+    let min_filter = if ((f >> 4) & 1) != 0 {
+        port_metal4.SAMPLER_FILTER_LINEAR
+    } else {
+        port_metal4.SAMPLER_FILTER_NEAREST
+    }
+    let mag_filter = if ((f >> 2) & 1) != 0 {
+        port_metal4.SAMPLER_FILTER_LINEAR
+    } else {
+        port_metal4.SAMPLER_FILTER_NEAREST
+    }
+    let mip_filter = if (f & 1) != 0 {
+        port_metal4.SAMPLER_MIP_LINEAR
+    } else {
+        port_metal4.SAMPLER_MIP_NEAREST
+    }
+    let max_aniso: u32 = if (f & 0x40) != 0 {
+        if s.max_anisotropy == 0 || s.max_anisotropy > 16 {
+            fail .InvalidArgument {
+                message: "static sampler s${s.shader_register} anisotropic max_anisotropy=${s.max_anisotropy} outside 1..=16"
+            }
+        }
+        s.max_anisotropy
+    } else {
+        0u32
+    }
+    let reduction_bits = (f >> 7) & 3
+    let reduction_mode = port_metal4.SAMPLER_REDUCTION_WEIGHTED_AVERAGE
+    let compare_fn = port_metal4.COMPARE_NEVER
+    if reduction_bits == 1 {
+        let .Some(cf) = d3d_compare_function(s.comparison_func) else {
+            fail .InvalidArgument {
+                message: "static sampler s${s.shader_register} invalid comparison_func=${s.comparison_func}"
+            }
+        }
+        compare_fn = cf
+    } else if reduction_bits == 2 || reduction_bits == 3 {
+        if !supports_minmax {
+            fail .Unsupported {
+                message: "static sampler s${s.shader_register} min/max reduction requires Apple10+"
+            }
+        }
+        reduction_mode = if reduction_bits == 2 {
+            port_metal4.SAMPLER_REDUCTION_MINIMUM
+        } else {
+            port_metal4.SAMPLER_REDUCTION_MAXIMUM
+        }
+    }
+    let s_addr = translate_address_mode("u", s.address_u)?
+    let t_addr = translate_address_mode("v", s.address_v)?
+    let r_addr = translate_address_mode("w", s.address_w)?
+    let border_color = translate_static_border(s.border_color)?
+    let lod_min = if s.min_lod < 0.0f32 { 0.0f32 } else { s.min_lod }
+    let lod_max = if std.f32.is_finite(s.max_lod) {
+        if s.max_lod < lod_min { lod_min } else { s.max_lod }
+    } else {
+        std.f32.MAX
+    }
+    let normalized = (s.flags & dxbc_core.SAMPLER_FLAG_NON_NORMALIZED_COORDINATES) == 0
+    port_metal4.SamplerDescV2 {
+        min_filter
+        mag_filter
+        mip_filter
+        max_anisotropy: max_aniso
+        s_addr
+        t_addr
+        r_addr
+        border_color
+        reduction_mode
+        compare_fn
+        lod_min_clamp: lod_min
+        lod_max_clamp: lod_max
+        lod_bias: s.mip_lod_bias
+        normalized_coords: if normalized { 1 } else { 0 }
+        support_arg_buffers: 1
+        _pad: 0
+    }
+}
