@@ -1,0 +1,416 @@
+/// Thread-friendly in-memory compiled-stage (`MTLLibrary` + reflection) cache,
+/// two-phase shader lowering (so VS+PS both lower before `MTL4Compiler` runs),
+/// and Tier-2 `MTL4Archive` directory resolution for `d3d12_pipeline`.
+namespace d3d12_pipeline
+
+/// Maximum number of retained compiled shader stages kept in a `StageCache`.
+pub const MAX_STAGE_CACHE_ENTRIES: u64 = 4096u64
+
+/// Content-addressed in-memory cache of compiled `MTLLibrary` stages.
+/// Call `StageCache.close` before dropping to release retained Metal handles.
+pub struct StageCache {
+    priv entries: Map<shader_types.Hash128, CompiledStage>
+    priv order: Vec<shader_types.Hash128>
+    priv order_head: u64
+    pub hits: u64
+    pub misses: u64
+}
+
+/// Construct an empty `StageCache`.
+pub fn StageCache.new() -> StageCache {
+    StageCache {
+        entries: Map.new()
+        order: []
+        order_head: 0u64
+        hits: 0u64
+        misses: 0u64
+    }
+}
+
+/// Number of currently cached compiled stages.
+pub fn StageCache.len(c: StageCache) -> u64 {
+    c.entries.len()
+}
+
+/// Release every retained `MTLLibrary` held by `c` (idempotent).
+pub fn StageCache.close(mut c: StageCache) needs { port_metal4.Metal4Ffi } {
+    let keys = c.entries.keys_view()
+    let owned: Vec<shader_types.Hash128> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        owned.push(keys[i])
+    }
+    for i in 0u64..owned.len() {
+        if c.entries.remove(owned[i]) is .Some(st) {
+            port_metal4.release(st.lib.handle())
+        }
+    }
+    c.order.clear()
+    c.order_head = 0u64
+}
+
+/// Per-PSO build breakdown returned by `create_v2_cached`.
+@derive(Copy, Eq, Show)
+pub struct PsoBuildStats {
+    pub archive_hit: bool
+    pub stage_hits: u32
+    pub stage_misses: u32
+    pub lower_ns: u64
+    pub lib_ns: u64
+    pub pso_ns: u64
+}
+
+pub fn PsoBuildStats.zero() -> PsoBuildStats {
+    PsoBuildStats {
+        archive_hit: false
+        stage_hits: 0u32
+        stage_misses: 0u32
+        lower_ns: 0u64
+        lib_ns: 0u64
+        pso_ns: 0u64
+    }
+}
+
+/// Resolve the configured Tier-2 PSO archive root directory from `std.sys.Env`
+/// (honoring `PORT_PSO_CACHE`, `AW2_PSO_CACHE`, `PORT_SHADER_CACHE`, etc.).
+pub fn default_pso_cache_root() -> Option<str> needs { std.sys.Env } {
+    metal_core.pipeline.config_from_env().dir
+}
+
+/// Return the device-and-OS-scoped subdirectory under `root` for `dev`.
+pub fn pso_archive_device_dir(
+    dev: port_metal4.Device,
+    root: str,
+) -> str needs { port_metal4.Metal4Ffi } {
+    std.path.join(root, metal_core.pipeline.device_dir_name(dev))
+}
+
+priv fn clone_compiled_stage_retained(s: CompiledStage) -> CompiledStage needs { port_metal4.Metal4Ffi } {
+    CompiledStage {
+        lib: s.lib.retain()
+        entry: s.entry.clone()
+        reflection: s.reflection.clone()
+        dxbc_translation: s.dxbc_translation.clone()
+        dxbc_decl_threadgroup: s.dxbc_decl_threadgroup
+    }
+}
+
+priv enum LoweredStage {
+    Cached(CompiledStage)
+    ReadyMsl {
+        key: shader_types.Hash128
+        source: str
+        entry: str
+        reflection: Option<shader_types.ShaderReflection>
+        dxbc_translation: Option<native_dxbc.Translation>
+        dxbc_decl_threadgroup: Option<[u32; 3]>
+        math_mode: i32
+    }
+    ReadyMetallib {
+        key: shader_types.Hash128
+        bytes: Vec<u8>
+        entry: str
+    }
+}
+
+priv fn lowered_stage_dxbc(s: LoweredStage) -> Option<native_dxbc.Translation> {
+    match s {
+        .Cached(cs) => cs.dxbc_translation.clone()
+        .ReadyMsl { dxbc_translation, .. } => dxbc_translation.clone()
+        .ReadyMetallib { .. } => .None
+    }
+}
+
+priv fn release_lowered_stage(move s: LoweredStage) needs { port_metal4.Metal4Ffi } {
+    if move s is .Cached(cs) {
+        port_metal4.release(cs.lib.handle())
+    }
+}
+
+@derive(Copy)
+priv enum RootSigPresence {
+    Absent
+    Present
+}
+
+priv fn compute_stage_key(
+    src: ShaderSource,
+    expected_stage: shader_types.ShaderStage,
+    rs_presence: RootSigPresence,
+    rs_hash: shader_types.Hash128,
+    lower_opts: shader_types.CompileOptions,
+    compile_opts: ShaderCompileOptions,
+) -> shader_types.Hash128 {
+    let src_hash = src.content_hash()
+    let opt_key = shader_types.compile_cache_key(
+        src_hash,
+        rs_hash,
+        shader_types.Hash128.zero(),
+        expected_stage.as_str(),
+        lower_opts,
+        false,
+        "",
+    )
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/stage-lib/v1")
+    k.hash128(opt_key)
+    k.str(expected_stage.as_str())
+    k.u32(if rs_presence is .Present { 1u32 } else { 0u32 })
+    hash_shader_compile_opts(compile_opts, mut k)
+    k.finish()
+}
+
+priv fn lower_shader_stage(
+    key: shader_types.Hash128,
+    src: ShaderSource,
+    expected_stage: shader_types.ShaderStage,
+    root_signature: Option<dxbc_core.RootSignatureDesc>,
+    lower_opts: shader_types.CompileOptions,
+    compile_opts: ShaderCompileOptions,
+) -> LoweredStage needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    match src {
+        .Msl { source, entry } => {
+            if source.is_empty() {
+                fail .InvalidArgument { message: "${expected_stage.as_str()} MSL source is empty" }
+            }
+            if entry.is_empty() {
+                fail .InvalidArgument { message: "${expected_stage.as_str()} MSL entry point is empty" }
+            }
+            .ReadyMsl {
+                key
+                source: source.clone()
+                entry: entry.clone()
+                reflection: .None
+                dxbc_translation: .None
+                dxbc_decl_threadgroup: .None
+                math_mode: compile_opts.math_mode
+            }
+        }
+        .Metallib { bytes, entry } => {
+            if bytes.is_empty() {
+                fail .InvalidArgument { message: "${expected_stage.as_str()} metallib is empty" }
+            }
+            if entry.is_empty() {
+                fail .InvalidArgument { message: "${expected_stage.as_str()} metallib entry point is empty" }
+            }
+            .ReadyMetallib {
+                key
+                bytes: bytes.clone()
+                entry: entry.clone()
+            }
+        }
+        .Dxil { bytes } => {
+            lower_dxil_to_ready(key, bytes.view_of(), expected_stage, root_signature, lower_opts, compile_opts)?
+        }
+        .Dxbc { bytes } => {
+            if bytes.is_empty() {
+                fail .InvalidArgument { message: "${expected_stage.as_str()} DXBC bytecode is empty" }
+            }
+            let container = try { dxbc_core.Container.parse(bytes.view_of())? } catch {
+                e => fail err_from_dxbc(e)
+            }
+            let has_legacy = container.shdr().is_some() || container.shex().is_some()
+            if !has_legacy && container.dxil().is_some() {
+                lower_dxil_to_ready(key, bytes.view_of(), expected_stage, root_signature, lower_opts, compile_opts)?
+            } else {
+                if container.program() is .Some(info) {
+                    program_kind_stage_check(info.kind, expected_stage)?
+                }
+                let decl_tg: Option<[u32; 3]> = if expected_stage == .Compute {
+                    let decls = try { container.legacy_declarations()? } catch {
+                        e => fail err_from_dxbc(e)
+                    }
+                    decls.threadgroup_size
+                } else {
+                    .None
+                }
+                let opts = lower_opts.clone()
+                if opts.metal_function_name.is_none() {
+                    opts.metal_function_name = .Some(default_dxbc_entry_for_stage(expected_stage))
+                }
+                let req = native_dxbc.CompileRequest {
+                    dxil: bytes.view_of()
+                    entry_point: .None
+                    expected_stage: .Some(expected_stage)
+                    root_signature: root_signature.clone()
+                    local_root_signature: .None
+                    options: opts
+                }
+                let rtz_pack = compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
+                let translation = try {
+                    native_dxbc.translate_with_profile(req, compile_opts.dxbc_profile, rtz_pack)?
+                } catch {
+                    e => fail err_from_native_dxbc(e)
+                }
+                let math_mode = effective_native_math_mode(compile_opts.dxbc_profile, compile_opts.math_mode)
+                let entry = translation.reflection.function_name.clone()
+                let refl = translation.reflection.clone()
+                let msl = translation.msl.clone()
+                .ReadyMsl {
+                    key
+                    source: move msl
+                    entry: move entry
+                    reflection: .Some(move refl)
+                    dxbc_translation: .Some(move translation)
+                    dxbc_decl_threadgroup: decl_tg
+                    math_mode
+                }
+            }
+        }
+    }
+}
+
+priv fn lower_dxil_to_ready(
+    key: shader_types.Hash128,
+    bytes: [u8],
+    expected_stage: shader_types.ShaderStage,
+    root_signature: Option<dxbc_core.RootSignatureDesc>,
+    lower_opts: shader_types.CompileOptions,
+    compile_opts: ShaderCompileOptions,
+) -> LoweredStage needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let target = resolve_dxil_target(compile_opts.lang_version)
+    let rtz_pack = compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
+    let translation = lower_dxil_stage(
+        bytes,
+        expected_stage,
+        root_signature,
+        lower_opts,
+        compile_opts.dxbc_profile,
+        target,
+        rtz_pack,
+    )?
+    let math_mode = effective_native_math_mode(compile_opts.dxbc_profile, compile_opts.math_mode)
+    let entry = if !translation.entry_name.is_empty() {
+        translation.entry_name.clone()
+    } else {
+        translation.reflection.function_name.clone()
+    }
+    .ReadyMsl {
+        key
+        source: translation.msl.clone()
+        entry: move entry
+        reflection: .Some(translation.reflection.clone())
+        dxbc_translation: .None
+        dxbc_decl_threadgroup: .None
+        math_mode
+    }
+}
+
+priv fn finish_lowered_stage(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    move lowered: LoweredStage,
+    compile_opts: ShaderCompileOptions,
+    label: str,
+) -> (CompiledStage, Option<shader_types.Hash128>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    match move lowered {
+        .Cached(cs) => (move cs, .None)
+        .ReadyMsl { key, source, entry, reflection, dxbc_translation, dxbc_decl_threadgroup, math_mode } => {
+            let lib = compile_msl_library(
+                compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
+            )?
+            let cs = CompiledStage {
+                lib
+                entry: move entry
+                reflection: move reflection
+                dxbc_translation: move dxbc_translation
+                dxbc_decl_threadgroup
+            }
+            (move cs, .Some(key))
+        }
+        .ReadyMetallib { key, bytes, entry } => {
+            let lib = try { port_metal4.Library.from_data(dev, bytes.view_of())? } catch {
+                e => fail err_from_metal(e)
+            }
+            let cs = CompiledStage {
+                lib
+                entry: move entry
+                reflection: .None
+                dxbc_translation: .None
+                dxbc_decl_threadgroup: .None
+            }
+            (move cs, .Some(key))
+        }
+    }
+}
+
+priv fn validate_compiler_args(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    compile_opts: ShaderCompileOptions,
+) fails { PipelineError } {
+    if dev.is_null() {
+        fail .InvalidArgument { message: "null Metal device" }
+    }
+    if compiler.is_null() {
+        fail .InvalidArgument { message: "null MTL4 compiler" }
+    }
+    if compile_opts.math_mode < port_metal4.MATH_MODE_SAFE
+        || compile_opts.math_mode > port_metal4.MATH_MODE_FAST
+    {
+        fail .InvalidArgument { message: "invalid Metal math_mode ${compile_opts.math_mode}" }
+    }
+}
+
+priv fn lookup_stage_cache(
+    cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    key: shader_types.Hash128,
+) -> Option<CompiledStage> needs { port_metal4.Metal4Ffi } {
+    std.sync.Shared.with_mutex(cache) { mut c =>
+        if c.entries.get_view(key) is .Some(cs) {
+            c.hits += 1u64
+            .Some(clone_compiled_stage_retained(cs))
+        } else {
+            c.misses += 1u64
+            .None
+        }
+    }
+}
+
+priv fn insert_stage_cache(
+    cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    key: shader_types.Hash128,
+    stage: CompiledStage,
+) needs { port_metal4.Metal4Ffi } {
+    let retained = clone_compiled_stage_retained(stage)
+    let box_val = std.sync.Shared.new_mutex(Option<CompiledStage>.Some(move retained))
+    let dropped: Option<port_metal4.Library> = std.sync.Shared.with_mutex(cache) { mut c =>
+        let taken = std.sync.Shared.with_mutex(box_val) { mut b => std.mem.take(mut b) }
+        match move taken {
+            .None => .None
+            .Some(st) => {
+                if c.entries.contains(key) {
+                    .Some(st.lib)
+                } else {
+                    let evicted: Option<port_metal4.Library> = if c.entries.len() >= MAX_STAGE_CACHE_ENTRIES {
+                        let ev: Option<port_metal4.Library> = .None
+                        while c.order_head < c.order.len() {
+                            let old_k = c.order[c.order_head]
+                            c.order_head += 1u64
+                            if c.entries.remove(old_k) is .Some(old_st) {
+                                ev = .Some(old_st.lib)
+                                break
+                            }
+                        }
+                        if c.order_head > 1024u64 && c.order_head * 2u64 >= c.order.len() {
+                            let compacted: Vec<shader_types.Hash128> = Vec.with_capacity(c.order.len() - c.order_head)
+                            for i in c.order_head..c.order.len() {
+                                compacted.push(c.order[i])
+                            }
+                            c.order = move compacted
+                            c.order_head = 0u64
+                        }
+                        ev
+                    } else {
+                        .None
+                    }
+                    c.entries.insert(key, move st)
+                    c.order.push(key)
+                    evicted
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move box_val)
+    if dropped is .Some(lib) {
+        port_metal4.release(lib.handle())
+    }
+}

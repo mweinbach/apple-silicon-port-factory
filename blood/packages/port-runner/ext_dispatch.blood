@@ -201,6 +201,12 @@ priv struct FenceWaitQueue {
     headless_audio_active: bool
     pending: Vec<PendingFenceWait>
     pso_compilers: Vec<port_metal4.Compiler>
+    pso_disk_init: bool
+    pso_disk_dir: str
+    pso_serializer: port_metal4.PipelineSerializer
+    pso_archives: Vec<port_metal4.Archive>
+    pso_compiles: u64
+    pso_archive_hits: u64
 }
 
 priv fn new_fence_wait_queue() -> FenceWaitQueue {
@@ -210,18 +216,130 @@ priv fn new_fence_wait_queue() -> FenceWaitQueue {
         headless_audio_active: false
         pending: []
         pso_compilers: []
+        pso_disk_init: false
+        pso_disk_dir: ""
+        pso_serializer: port_metal4.PipelineSerializer.null()
+        pso_archives: []
+        pso_compiles: 0u64
+        pso_archive_hits: 0u64
     }
 }
 
-priv fn acquire_pso_compiler(
+priv const MAX_RUNNER_PSO_ARCHIVES: u64 = 16u64
+
+priv fn release_archive_vec(move arcs: Vec<port_metal4.Archive>) needs { port_metal4.Metal4Ffi } {
+    for a in move arcs {
+        if !a.is_null() {
+            port_metal4.release(a.handle())
+        }
+    }
+}
+
+priv fn prune_old_runner_archives(ddir: str) needs { std.sys.Fs } {
+    let .Ok(entries) = (try std.sys.Fs.list(ddir)) else { return }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if (entries[i].kind is .File) && name.starts_with("runner-") && name.ends_with(".mtl4a") {
+            names.push(name.clone())
+        }
+    }
+    if names.len() <= MAX_RUNNER_PSO_ARCHIVES {
+        return
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    let drop_n = names.len() - MAX_RUNNER_PSO_ARCHIVES
+    for i in 0u64..drop_n {
+        let _ = (try std.sys.Fs.remove(std.path.join(ddir, names[i]))).is_ok()
+    }
+}
+
+priv fn ensure_pso_disk_cache(
     h: RunnerHandle,
     dev: port_metal4.Device,
-) -> Result<port_metal4.Compiler, port_metal4.MetalError> needs { port_metal4.Metal4Ffi } {
-    let pooled = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.pso_compilers.try_pop() }
-    if pooled is .Some(c) && !c.is_null() {
-        return .Ok(c)
+) needs { port_metal4.Metal4Ffi, std.sys.Fs } {
+    let already = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.pso_disk_init }
+    if already { return }
+    let root_opt = std.sync.Shared.with_mutex(h.meta) { mut m => m.pso_cache_root.clone() }
+    let ddir = ""
+    let ser = port_metal4.PipelineSerializer.null()
+    let arcs: Vec<port_metal4.Archive> = []
+    if root_opt is .Some(root) && !root.is_empty() && root != "0" {
+        let dir = d3d12_pipeline.pso_archive_device_dir(dev, root)
+        if (try std.sys.Fs.make_dir_all(dir)).is_ok() {
+            ddir = dir.clone()
+            if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+                let names: Vec<str> = []
+                for i in 0u64..entries.len() {
+                    let name = entries[i].name
+                    if (entries[i].kind is .File) && !name.starts_with(".") && name.ends_with(".mtl4a") {
+                        names.push(name.clone())
+                    }
+                }
+                names.sort_by { a, b => std.text.cmp(a, b) }
+                let start = if names.len() > MAX_RUNNER_PSO_ARCHIVES { names.len() - MAX_RUNNER_PSO_ARCHIVES } else { 0u64 }
+                for i in start..names.len() {
+                    if (try port_metal4.Archive.open(dev, std.path.join(dir, names[i]))) is .Ok(arc) {
+                        arcs.push(arc)
+                    }
+                }
+            }
+            if (try port_metal4.PipelineSerializer.new(dev, port_metal4.SERIALIZER_CAPTURE_BINARIES)) is .Ok(s) {
+                ser = s
+            }
+        }
     }
-    try port_metal4.Compiler.new(dev)
+    let dir_box = std.sync.Shared.new_mutex(ddir)
+    let arc_box = std.sync.Shared.new_mutex(move arcs)
+    let kept = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+        if q.pso_disk_init {
+            false
+        } else {
+            q.pso_disk_init = true
+            q.pso_disk_dir = std.sync.Shared.with_mutex(dir_box) { mut d => d.clone() }
+            q.pso_serializer = ser
+            q.pso_archives = std.sync.Shared.with_mutex(arc_box) { mut a => std.mem.replace(mut a, []) }
+            true
+        }
+    }
+    let leftover = std.sync.Shared.with_mutex(arc_box) { mut a => std.mem.replace(mut a, []) }
+    std.sync.Shared.release_mutex(move arc_box)
+    std.sync.Shared.release_mutex(move dir_box)
+    if !kept {
+        if !ser.is_null() { port_metal4.release(ser.handle()) }
+        release_archive_vec(move leftover)
+    }
+}
+
+priv fn acquire_pso_compile_ctx(
+    h: RunnerHandle,
+    dev: port_metal4.Device,
+) -> (port_metal4.Compiler, port_metal4.PipelineSerializer, Vec<port_metal4.Archive>) needs { port_metal4.Metal4Ffi, std.sys.Fs } {
+    ensure_pso_disk_cache(h, dev)
+    let (pooled, ser, arcs) = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+        let c = q.pso_compilers.try_pop()
+        let s = if q.pso_serializer.is_null() { port_metal4.PipelineSerializer.null() } else { q.pso_serializer.retain() }
+        let out_a: Vec<port_metal4.Archive> = Vec.with_capacity(q.pso_archives.len())
+        for i in 0u64..q.pso_archives.len() {
+            out_a.push(q.pso_archives[i].retain())
+        }
+        (c, s, out_a)
+    }
+    if pooled is .Some(c) && !c.is_null() {
+        return (c, ser, move arcs)
+    }
+    let created = if !ser.is_null() {
+        match (try port_metal4.Compiler.new_with_serializer(dev, ser, "port-runner-pso")) {
+            .Ok(c) => c
+            .Err(_) => port_metal4.Compiler.null()
+        }
+    } else {
+        match (try port_metal4.Compiler.new(dev)) {
+            .Ok(c) => c
+            .Err(_) => port_metal4.Compiler.null()
+        }
+    }
+    (created, ser, move arcs)
 }
 
 priv fn release_pso_compiler(
@@ -537,6 +655,8 @@ priv fn dispatch_d3d12_create_pso_unlocked(
     }
     let nbytes: u64 = 0u64
     let comp_ms: u64 = 0u64
+    let bstats = d3d12_pipeline.PsoBuildStats.zero()
+    let has_bstats = false
     match move prep {
         .Done(code) => {
             hr = code
@@ -547,19 +667,30 @@ priv fn dispatch_d3d12_create_pso_unlocked(
             } else {
                 if trace { nbytes = shader_source_bytes(desc.shader) }
                 let t0 = if trace { std.sys.Clock.now() } else { 0u64 }
-                let comp = match acquire_pso_compiler(h, mtl_dev) {
-                    .Ok(c) => c
-                    .Err(_) => port_metal4.Compiler.null()
+                let (comp, ser, arcs) = acquire_pso_compile_ctx(h, mtl_dev)
+                defer {
+                    if !comp.is_null() { release_pso_compiler(h, comp) }
+                    if !ser.is_null() { port_metal4.release(ser.handle()) }
+                    release_archive_vec(move arcs)
                 }
                 let built = if comp.is_null() {
-                    try d3d12_pipeline.ComputePipeline.create_on_device(mtl_dev, desc)
+                    try {
+                        let p = d3d12_pipeline.ComputePipeline.create_on_device(mtl_dev, desc)?
+                        (move p, d3d12_pipeline.PsoBuildStats.zero())
+                    }
                 } else {
-                    defer release_pso_compiler(h, comp)
-                    try d3d12_pipeline.ComputePipeline.create(mtl_dev, comp, desc)
+                    try d3d12_pipeline.ComputePipeline.create_v2_cached(
+                        mtl_dev, comp, arcs.view_of(), ser, h.ext.stage_cache, desc,
+                    )
                 }
                 if trace { comp_ms = (std.sys.Clock.now() - t0) / 1_000_000u64 }
                 match move built {
-                    .Ok(pso) => {
+                    .Ok((pso, bs)) => {
+                        bstats = bs
+                        has_bstats = true
+                        std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+                            if bs.archive_hit { q.pso_archive_hits += 1u64 } else { q.pso_compiles += 1u64 }
+                        }
                         let .Some(st2) = take_or_init_d3d12_com(h) else {
                             pso.close()
                             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
@@ -584,19 +715,30 @@ priv fn dispatch_d3d12_create_pso_unlocked(
             } else {
                 if trace { nbytes = shader_source_bytes(desc.vs) }
                 let t0 = if trace { std.sys.Clock.now() } else { 0u64 }
-                let comp = match acquire_pso_compiler(h, mtl_dev) {
-                    .Ok(c) => c
-                    .Err(_) => port_metal4.Compiler.null()
+                let (comp, ser, arcs) = acquire_pso_compile_ctx(h, mtl_dev)
+                defer {
+                    if !comp.is_null() { release_pso_compiler(h, comp) }
+                    if !ser.is_null() { port_metal4.release(ser.handle()) }
+                    release_archive_vec(move arcs)
                 }
                 let built = if comp.is_null() {
-                    try d3d12_pipeline.GraphicsPipeline.create_on_device(mtl_dev, desc)
+                    try {
+                        let p = d3d12_pipeline.GraphicsPipeline.create_on_device(mtl_dev, desc)?
+                        (move p, d3d12_pipeline.PsoBuildStats.zero())
+                    }
                 } else {
-                    defer release_pso_compiler(h, comp)
-                    try d3d12_pipeline.GraphicsPipeline.create(mtl_dev, comp, desc)
+                    try d3d12_pipeline.GraphicsPipeline.create_v2_cached(
+                        mtl_dev, comp, arcs.view_of(), ser, h.ext.stage_cache, desc,
+                    )
                 }
                 if trace { comp_ms = (std.sys.Clock.now() - t0) / 1_000_000u64 }
                 match move built {
-                    .Ok(pso) => {
+                    .Ok((pso, bs)) => {
+                        bstats = bs
+                        has_bstats = true
+                        std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+                            if bs.archive_hit { q.pso_archive_hits += 1u64 } else { q.pso_compiles += 1u64 }
+                        }
                         let .Some(st2) = take_or_init_d3d12_com(h) else {
                             pso.close()
                             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
@@ -623,7 +765,15 @@ priv fn dispatch_d3d12_create_pso_unlocked(
             m.gpu_pso_ok + m.gpu_pso_err
         }
         if comp_ms >= 100u64 {
-            emit_stderr_line("[gpu-pso] #$cnt kind=$kind ${comp_ms}ms bytes=$nbytes ok=$ok")
+            if has_bstats {
+                let lms = bstats.lower_ns / 1_000_000u64
+                let mms = bstats.lib_ns / 1_000_000u64
+                let pms = bstats.pso_ns / 1_000_000u64
+                let arc: u32 = if bstats.archive_hit { 1u32 } else { 0u32 }
+                emit_stderr_line("[gpu-pso] #$cnt kind=$kind ${comp_ms}ms (lo=$lms lib=$mms pso=$pms sh=${bstats.stage_hits}/${bstats.stage_misses} arc=$arc) bytes=$nbytes ok=$ok")
+            } else {
+                emit_stderr_line("[gpu-pso] #$cnt kind=$kind ${comp_ms}ms bytes=$nbytes ok=$ok")
+            }
         }
         if hr >= 0x8000_0000u32 {
             let msg_part = if err_msg.is_empty() { "" } else { "msg=\"$err_msg\" " }
@@ -772,6 +922,7 @@ priv linear struct ExtStates {
     d3d9: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3d9.D3d9State>>>
     opengl32: std.sync.Shared<std.sync.Mutex<LazySlot<win32_opengl32.OpenGl32State>>>
     fence_waits: std.sync.Shared<std.sync.Mutex<FenceWaitQueue>>
+    stage_cache: std.sync.Shared<std.sync.Mutex<d3d12_pipeline.StageCache>>
 }
 
 priv fn new_ext_states(
@@ -815,6 +966,7 @@ priv fn new_ext_states(
         d3d9: std.sync.Shared.new_mutex(.Uninit)
         opengl32: std.sync.Shared.new_mutex(.Uninit)
         fence_waits: std.sync.Shared.new_mutex(new_fence_wait_queue())
+        stage_cache: std.sync.Shared.new_mutex(d3d12_pipeline.StageCache.new())
     }
 }
 
@@ -853,6 +1005,7 @@ priv fn share_ext_states(e: ExtStates) -> ExtStates {
         d3d9: std.sync.Shared.share(e.d3d9)
         opengl32: std.sync.Shared.share(e.opengl32)
         fence_waits: std.sync.Shared.share(e.fence_waits)
+        stage_cache: std.sync.Shared.share(e.stage_cache)
     }
 }
 
@@ -861,8 +1014,9 @@ priv fn close_ext_states(move e: ExtStates) {
         shell_misc, msi, bcrypt, vcomp, msvcp, crypt32, crypt_extra, cabinet,
         net, dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2,
         d3dx, gpu_vendor, gdiplus, media_extra, input, dinput, xaudio2,
-        dsound, audio, audio_com, dxgi, d3d12, d3d11, vulkan, d3d9, opengl32, fence_waits,
+        dsound, audio, audio_com, dxgi, d3d12, d3d11, vulkan, d3d9, opengl32, fence_waits, stage_cache,
     } = e
+    std.sync.Shared.release_mutex(move stage_cache)
     std.sync.Shared.release_mutex(move fence_waits)
     std.sync.Shared.release_mutex(move opengl32)
     std.sync.Shared.release_mutex(move d3d9)
@@ -974,7 +1128,9 @@ priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
             _ => "uninit"
         }
     }
-    emit_stderr_line("[gpu-summary] dxgi_presents=$dxgi_pres present_calls=$pres_calls exec_lists=$execs pso_ok=$pso_ok pso_err=$pso_err audio_init=$audio_init $d3d_line")
+    let (st_hits, st_misses) = std.sync.Shared.with_mutex(h.ext.stage_cache) { mut sc => (sc.hits, sc.misses) }
+    let arc_hits = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.pso_archive_hits }
+    emit_stderr_line("[gpu-summary] dxgi_presents=$dxgi_pres present_calls=$pres_calls exec_lists=$execs pso_ok=$pso_ok pso_err=$pso_err stage=${st_hits}/${st_misses} arc_hits=$arc_hits audio_init=$audio_init $d3d_line")
     if trace {
         let com_logs: Vec<str> = std.sync.Shared.with_mutex(h.meta) { mut m =>
             let out: Vec<str> = []
@@ -1021,6 +1177,7 @@ priv fn destroy_ext_states(
     port_metal4.Metal4Ffi,
     win32_bcrypt.BcryptAppleFfi,
     win32_audio.CoreAudioSys,
+    std.sys.Fs,
 } {
     if take_lazy_opt(e.opengl32) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.d3d9) is .Some(st) { st.destroy() }
@@ -1043,7 +1200,7 @@ priv fn destroy_ext_states(
         }
         .None => if move d3d12_opt is .Some(d3d12_st) { d3d12_st.destroy() }
     }
-    std.sync.Shared.with_mutex(e.fence_waits) { mut q =>
+    let (flush_compiles, flush_dir, flush_ser, flush_arcs, flush_comps) = std.sync.Shared.with_mutex(e.fence_waits) { mut q =>
         let leftover = std.mem.replace(mut q.pending, [])
         for item in move leftover {
             let ev = item.event
@@ -1054,12 +1211,39 @@ priv fn destroy_ext_states(
             q.wake_sem = port_metal4.Semaphore.null()
         }
         let comps = std.mem.replace(mut q.pso_compilers, [])
-        for c in move comps {
-            if !c.is_null() {
-                port_metal4.release(c.handle())
-            }
+        let arcs = std.mem.replace(mut q.pso_archives, [])
+        let ser = q.pso_serializer
+        q.pso_serializer = port_metal4.PipelineSerializer.null()
+        let dir = q.pso_disk_dir.clone()
+        q.pso_disk_dir = ""
+        let compiles = q.pso_compiles
+        q.pso_compiles = 0u64
+        (compiles, move dir, ser, move arcs, move comps)
+    }
+    for c in move flush_comps {
+        if !c.is_null() {
+            port_metal4.release(c.handle())
         }
     }
+    if flush_compiles > 0u64 && !flush_ser.is_null() && !flush_dir.is_empty() {
+        let ts = std.sync.wait_clock_ns()
+        let tmp = std.path.join(flush_dir, ".tmp-runner-$ts.mtl4a")
+        let dst = std.path.join(flush_dir, "runner-$ts.mtl4a")
+        if (try flush_ser.write_to_path(tmp)).is_ok() {
+            if (try std.sys.Fs.rename(tmp, dst)).is_err() {
+                let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+            } else {
+                prune_old_runner_archives(flush_dir)
+            }
+        } else {
+            let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+        }
+    }
+    if !flush_ser.is_null() {
+        port_metal4.release(flush_ser.handle())
+    }
+    release_archive_vec(move flush_arcs)
+    std.sync.Shared.with_mutex(e.stage_cache) { mut sc => sc.close() }
     if take_lazy_opt(e.audio_com) is .Some(st) { destroy_audio_com(mut st) }
     if take_lazy_opt(e.audio) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.dsound) is .Some(st) { st.destroy() }

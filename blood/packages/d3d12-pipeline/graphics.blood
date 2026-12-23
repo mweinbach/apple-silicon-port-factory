@@ -355,11 +355,24 @@ priv fn release_prepared_graphics_libs(prep: PreparedGraphics) needs { port_meta
     }
 }
 
-priv fn prepare_graphics(
+priv struct ValidatedGraphics {
+    blend: BlendState
+    colors: Vec<port_metal4.ColorAttachmentDesc>
+    samples: u32
+    raster: RasterState
+    ds_desc: port_metal4.DepthStencilDesc
+    slot_plan: SlotPlan
+    rs_hash: shader_types.Hash128
+    rast_enabled: bool
+    topo_class: u32
+    dsv_mtl: u32
+}
+
+priv fn validate_graphics_desc(
     dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
     desc: GraphicsPipelineDesc,
-) -> PreparedGraphics needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+) -> ValidatedGraphics needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     reject_deferred_graphics_stages(desc)?
     if dev.is_null() {
         fail .InvalidArgument { message: "null Metal device" }
@@ -464,47 +477,37 @@ priv fn prepare_graphics(
     }
 
     let topo_class = d3d12_types.topology_class(desc.topology_type)
-    let vs_lower_opts = shader_types.CompileOptions.default()
-    vs_lower_opts.input_topology = .Some(d3d12_types.input_topology(desc.topology_type))
-    let vs_lbl = if desc.label.is_empty() { "d3d12-vs" } else { "${desc.label}-vs" }
-    let vs_stage = compile_shader_stage(
-        dev, compiler, desc.vs, .Vertex, desc.root_signature,
-        vs_lower_opts, desc.compile_opts, vs_lbl,
-    )?
-
-    let ps_stage: Option<CompiledStage> = match desc.ps {
-        .Some(ps_src) => {
-            let ps_lower_opts = if desc.color_attachments_override.is_none() {
-                pixel_compile_options(blend, desc.rtv_formats.view_of())
-            } else {
-                shader_types.CompileOptions.default()
-            }
-            ps_lower_opts.sample_mask = partial_sample_mask(samples, desc.sample_mask)
-            let ps_lbl = if desc.label.is_empty() { "d3d12-ps" } else { "${desc.label}-ps" }
-            match (try compile_shader_stage(
-                dev, compiler, ps_src, .Fragment, desc.root_signature,
-                ps_lower_opts, desc.compile_opts, ps_lbl,
-            )) {
-                .Ok(st) => .Some(st)
-                .Err(e) => {
-                    port_metal4.release(vs_stage.lib.handle())
-                    fail e
-                }
-            }
-        }
-        .None => .None
+    validate_compiler_args(dev, compiler, desc.compile_opts)?
+    ValidatedGraphics {
+        blend: move blend
+        colors: move colors
+        samples
+        raster
+        ds_desc
+        slot_plan: move slot_plan
+        rs_hash
+        rast_enabled
+        topo_class
+        dsv_mtl
     }
+}
 
-    // Validate native DXBC VS/PS varying linkage when both stages were lowered via `native_dxbc`.
-    if vs_stage.dxbc_translation is .Some(vs_t) {
-        if ps_stage is .Some(ps_s) && ps_s.dxbc_translation is .Some(ps_t) {
-            if (try native_dxbc.validate_pair(vs_t, ps_t)) is .Err(e) {
-                port_metal4.release(vs_stage.lib.handle())
-                port_metal4.release(ps_s.lib.handle())
-                fail err_from_native_dxbc(e)
-            }
-        }
-    }
+priv fn build_prepared_graphics(
+    move vg: ValidatedGraphics,
+    desc: GraphicsPipelineDesc,
+    move vs_stage: CompiledStage,
+    move ps_stage: Option<CompiledStage>,
+) -> PreparedGraphics needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let blend = vg.blend
+    let colors = vg.colors
+    let samples = vg.samples
+    let raster = vg.raster
+    let ds_desc = vg.ds_desc
+    let slot_plan = vg.slot_plan
+    let rs_hash = vg.rs_hash
+    let rast_enabled = vg.rast_enabled
+    let topo_class = vg.topo_class
+    let dsv_mtl = vg.dsv_mtl
 
     let il_res: Result<InputLayout, PipelineError> = match desc.raw_input_layout {
         .Some(il) => .Ok(il.clone())
@@ -612,6 +615,219 @@ priv fn prepare_graphics(
         key: desc.cache_key()
         v1_compatible
     }
+}
+
+priv fn make_vs_lower_opts(desc: GraphicsPipelineDesc) -> shader_types.CompileOptions {
+    let opts = shader_types.CompileOptions.default()
+    opts.input_topology = .Some(d3d12_types.input_topology(desc.topology_type))
+    opts
+}
+
+priv fn make_ps_lower_opts(desc: GraphicsPipelineDesc, blend: BlendState, samples: u32) -> shader_types.CompileOptions {
+    let opts = if desc.color_attachments_override.is_none() {
+        pixel_compile_options(blend, desc.rtv_formats.view_of())
+    } else {
+        shader_types.CompileOptions.default()
+    }
+    opts.sample_mask = partial_sample_mask(samples, desc.sample_mask)
+    opts
+}
+
+priv fn prepare_graphics(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: GraphicsPipelineDesc,
+) -> PreparedGraphics needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let vg = validate_graphics_desc(dev, compiler, desc)?
+    let zero_k = shader_types.Hash128.zero()
+    let vs_lowered = lower_shader_stage(
+        zero_k, desc.vs, .Vertex, desc.root_signature, make_vs_lower_opts(desc), desc.compile_opts,
+    )?
+    let ps_lowered: Option<LoweredStage> = match desc.ps {
+        .Some(ps_src) => .Some(lower_shader_stage(
+            zero_k, ps_src, .Fragment, desc.root_signature,
+            make_ps_lower_opts(desc, vg.blend, vg.samples), desc.compile_opts,
+        )?)
+        .None => .None
+    }
+    let ps_dxbc: Option<native_dxbc.Translation> = match ps_lowered {
+        .Some(ps_l) => lowered_stage_dxbc(ps_l)
+        .None => .None
+    }
+    if lowered_stage_dxbc(vs_lowered) is .Some(vs_t) && ps_dxbc is .Some(ps_t) {
+        if (try native_dxbc.validate_pair(vs_t, ps_t)) is .Err(e) {
+            release_lowered_stage(move vs_lowered)
+            if move ps_lowered is .Some(ps_o) { release_lowered_stage(move ps_o) }
+            fail err_from_native_dxbc(e)
+        }
+    }
+    let vs_lbl = if desc.label.is_empty() { "d3d12-vs" } else { "${desc.label}-vs" }
+    let (vs_stage, _) = finish_lowered_stage(dev, compiler, move vs_lowered, desc.compile_opts, vs_lbl)?
+    let ps_stage: Option<CompiledStage> = match move ps_lowered {
+        .Some(ps_l) => {
+            let ps_lbl = if desc.label.is_empty() { "d3d12-ps" } else { "${desc.label}-ps" }
+            match (try finish_lowered_stage(dev, compiler, move ps_l, desc.compile_opts, ps_lbl)) {
+                .Ok((st, _)) => .Some(move st)
+                .Err(e) => {
+                    port_metal4.release(vs_stage.lib.handle())
+                    fail e
+                }
+            }
+        }
+        .None => .None
+    }
+    build_prepared_graphics(move vg, desc, move vs_stage, move ps_stage)?
+}
+
+/// Compile a `GraphicsPipeline` reusing `stage_cache` for shared VS/PS
+/// `MTLLibrary` builds, lowering both stages before invoking `MTL4Compiler`,
+/// probing `archives` before compiling, and recording misses into `serializer`
+/// (which must match `compiler.pipelineDataSetSerializer`).
+pub fn GraphicsPipeline.create_v2_cached(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    desc: GraphicsPipelineDesc,
+) -> (GraphicsPipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let stats = PsoBuildStats.zero()
+    let vg = validate_graphics_desc(dev, compiler, desc)?
+    let rs_pres: RootSigPresence = if desc.root_signature.is_some() { .Present } else { .Absent }
+
+    let t0 = std.sync.wait_clock_ns()
+    let vs_opts = make_vs_lower_opts(desc)
+    let vs_key = compute_stage_key(desc.vs, .Vertex, rs_pres, vg.rs_hash, vs_opts, desc.compile_opts)
+    let vs_lowered: LoweredStage = match lookup_stage_cache(stage_cache, vs_key) {
+        .Some(cs) => {
+            stats.stage_hits += 1u32
+            .Cached(move cs)
+        }
+        .None => {
+            stats.stage_misses += 1u32
+            lower_shader_stage(vs_key, desc.vs, .Vertex, desc.root_signature, vs_opts, desc.compile_opts)?
+        }
+    }
+    let ps_lowered: Option<LoweredStage> = match desc.ps {
+        .Some(ps_src) => {
+            let ps_opts = make_ps_lower_opts(desc, vg.blend, vg.samples)
+            let ps_key = compute_stage_key(ps_src, .Fragment, rs_pres, vg.rs_hash, ps_opts, desc.compile_opts)
+            match lookup_stage_cache(stage_cache, ps_key) {
+                .Some(cs) => {
+                    stats.stage_hits += 1u32
+                    .Some(.Cached(move cs))
+                }
+                .None => {
+                    stats.stage_misses += 1u32
+                    match (try lower_shader_stage(ps_key, ps_src, .Fragment, desc.root_signature, ps_opts, desc.compile_opts)) {
+                        .Ok(l) => .Some(move l)
+                        .Err(e) => {
+                            release_lowered_stage(move vs_lowered)
+                            fail e
+                        }
+                    }
+                }
+            }
+        }
+        .None => .None
+    }
+    let ps_dxbc: Option<native_dxbc.Translation> = match ps_lowered {
+        .Some(ps_l) => lowered_stage_dxbc(ps_l)
+        .None => .None
+    }
+    if lowered_stage_dxbc(vs_lowered) is .Some(vs_t) && ps_dxbc is .Some(ps_t) {
+        if (try native_dxbc.validate_pair(vs_t, ps_t)) is .Err(e) {
+            release_lowered_stage(move vs_lowered)
+            if move ps_lowered is .Some(ps_o) { release_lowered_stage(move ps_o) }
+            fail err_from_native_dxbc(e)
+        }
+    }
+    let t1 = std.sync.wait_clock_ns()
+    stats.lower_ns = std.u64.saturating_sub(t1, t0)
+
+    let vs_lbl = if desc.label.is_empty() { "d3d12-vs" } else { "${desc.label}-vs" }
+    let (vs_stage, vs_store) = match (try finish_lowered_stage(dev, compiler, move vs_lowered, desc.compile_opts, vs_lbl)) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            if move ps_lowered is .Some(ps_l) { release_lowered_stage(move ps_l) }
+            fail e
+        }
+    }
+    if vs_store is .Some(k) {
+        insert_stage_cache(stage_cache, k, vs_stage)
+    }
+    let ps_stage: Option<CompiledStage> = match move ps_lowered {
+        .Some(ps_l) => {
+            let ps_lbl = if desc.label.is_empty() { "d3d12-ps" } else { "${desc.label}-ps" }
+            match (try finish_lowered_stage(dev, compiler, move ps_l, desc.compile_opts, ps_lbl)) {
+                .Ok((st, ps_store)) => {
+                    if ps_store is .Some(k) {
+                        insert_stage_cache(stage_cache, k, st)
+                    }
+                    .Some(move st)
+                }
+                .Err(e) => {
+                    port_metal4.release(vs_stage.lib.handle())
+                    fail e
+                }
+            }
+        }
+        .None => .None
+    }
+    let t2 = std.sync.wait_clock_ns()
+    stats.lib_ns = std.u64.saturating_sub(t2, t1)
+
+    let prep = build_prepared_graphics(move vg, desc, move vs_stage, move ps_stage)?
+    let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
+        .Some(ps) => (ps.lib, ps.entry.clone())
+        .None => (port_metal4.Library.null(), "")
+    }
+    let lbl = non_empty_label(desc.label, "d3d12-gfx")
+    let pso_opt: Option<port_metal4.RenderPipeline> = .None
+    for i in 0u64..archives.len() {
+        let arc = archives[i]
+        if arc.is_null() { continue }
+        if (try port_metal4.RenderPipeline.new_v2(
+            port_metal4.Compiler.null(),
+            arc,
+            port_metal4.PipelineSerializer.null(),
+            prep.vs_stage.lib, prep.vs_stage.entry,
+            fs_lib, fs_name,
+            prep.input_layout.attributes.view_of(),
+            prep.input_layout.layouts.view_of(),
+            prep.colors.view_of(),
+            prep.opts,
+            lbl,
+        )) is .Ok(hit) {
+            pso_opt = .Some(hit)
+            stats.archive_hit = true
+            break
+        }
+    }
+    let pso = match pso_opt {
+        .Some(hit) => hit
+        .None => match (try port_metal4.RenderPipeline.new_v2(
+            compiler,
+            port_metal4.Archive.null(),
+            serializer,
+            prep.vs_stage.lib, prep.vs_stage.entry,
+            fs_lib, fs_name,
+            prep.input_layout.attributes.view_of(),
+            prep.input_layout.layouts.view_of(),
+            prep.colors.view_of(),
+            prep.opts,
+            lbl,
+        )) {
+            .Ok(p) => p
+            .Err(e) => {
+                release_prepared_graphics_libs(prep)
+                fail err_from_metal(e)
+            }
+        }
+    }
+    stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t2)
+    let built = finalize_graphics(dev, prep, pso, .None, desc)?
+    (move built, stats)
 }
 
 priv fn finalize_graphics(

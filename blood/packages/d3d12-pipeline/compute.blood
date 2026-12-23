@@ -109,11 +109,11 @@ priv struct PreparedCompute {
     v1_compatible: bool
 }
 
-priv fn prepare_compute(
+priv fn validate_compute_desc(
     dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
     desc: ComputePipelineDesc,
-) -> PreparedCompute needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+) -> (SlotPlan, shader_types.Hash128) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     if dev.is_null() {
         fail .InvalidArgument { message: "null Metal device" }
     }
@@ -153,11 +153,16 @@ priv fn prepare_compute(
         .None => (SlotPlan.empty(), desc.root_sig_hash)
     }
 
-    let lbl = non_empty_label(desc.label, "d3d12-cs")
-    let stage = compile_shader_stage(
-        dev, compiler, desc.shader, .Compute, desc.root_signature,
-        shader_types.CompileOptions.default(), desc.compile_opts, lbl,
-    )?
+    validate_compiler_args(dev, compiler, desc.compile_opts)?
+    (move slot_plan, rs_hash)
+}
+
+priv fn build_prepared_compute(
+    move slot_plan: SlotPlan,
+    rs_hash: shader_types.Hash128,
+    desc: ComputePipelineDesc,
+    move stage: CompiledStage,
+) -> PreparedCompute needs { port_metal4.Metal4Ffi } fails { PipelineError } {
 
     let reflected_tg: Option<[u32; 3]> = match stage.reflection {
         .Some(r) => r.threadgroup_size()
@@ -241,6 +246,99 @@ priv fn prepare_compute(
         key: desc.cache_key()
         v1_compatible
     }
+}
+
+priv fn prepare_compute(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: ComputePipelineDesc,
+) -> PreparedCompute needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let (slot_plan, rs_hash) = validate_compute_desc(dev, compiler, desc)?
+    let lbl = non_empty_label(desc.label, "d3d12-cs")
+    let stage = compile_shader_stage(
+        dev, compiler, desc.shader, .Compute, desc.root_signature,
+        shader_types.CompileOptions.default(), desc.compile_opts, lbl,
+    )?
+    build_prepared_compute(move slot_plan, rs_hash, desc, move stage)?
+}
+
+/// Compile a `ComputePipeline` reusing `stage_cache`, probing `archives` before
+/// compiling, and recording misses into `serializer`.
+pub fn ComputePipeline.create_v2_cached(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    desc: ComputePipelineDesc,
+) -> (ComputePipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let stats = PsoBuildStats.zero()
+    let (slot_plan, rs_hash) = validate_compute_desc(dev, compiler, desc)?
+    let rs_pres: RootSigPresence = if desc.root_signature.is_some() { .Present } else { .Absent }
+    let lower_opts = shader_types.CompileOptions.default()
+    let lbl = non_empty_label(desc.label, "d3d12-cs")
+
+    let t0 = std.sync.wait_clock_ns()
+    let key = compute_stage_key(desc.shader, .Compute, rs_pres, rs_hash, lower_opts, desc.compile_opts)
+    let lowered: LoweredStage = match lookup_stage_cache(stage_cache, key) {
+        .Some(cs) => {
+            stats.stage_hits += 1u32
+            .Cached(move cs)
+        }
+        .None => {
+            stats.stage_misses += 1u32
+            lower_shader_stage(key, desc.shader, .Compute, desc.root_signature, lower_opts, desc.compile_opts)?
+        }
+    }
+    let t1 = std.sync.wait_clock_ns()
+    stats.lower_ns = std.u64.saturating_sub(t1, t0)
+
+    let (stage, store_key) = finish_lowered_stage(dev, compiler, move lowered, desc.compile_opts, lbl)?
+    if store_key is .Some(k) {
+        insert_stage_cache(stage_cache, k, stage)
+    }
+    let t2 = std.sync.wait_clock_ns()
+    stats.lib_ns = std.u64.saturating_sub(t2, t1)
+
+    let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage)?
+    let pso_opt: Option<port_metal4.ComputePipeline> = .None
+    for i in 0u64..archives.len() {
+        let arc = archives[i]
+        if arc.is_null() { continue }
+        if (try port_metal4.ComputePipeline.new_v2(
+            port_metal4.Compiler.null(),
+            arc,
+            port_metal4.PipelineSerializer.null(),
+            prep.stage.lib,
+            prep.stage.entry,
+            prep.opts,
+            lbl,
+        )) is .Ok(hit) {
+            pso_opt = .Some(hit)
+            stats.archive_hit = true
+            break
+        }
+    }
+    let pso = match pso_opt {
+        .Some(hit) => hit
+        .None => match (try port_metal4.ComputePipeline.new_v2(
+            compiler,
+            port_metal4.Archive.null(),
+            serializer,
+            prep.stage.lib,
+            prep.stage.entry,
+            prep.opts,
+            lbl,
+        )) {
+            .Ok(p) => p
+            .Err(e) => {
+                port_metal4.release(prep.stage.lib.handle())
+                fail err_from_metal(e)
+            }
+        }
+    }
+    stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t2)
+    (finalize_compute(prep, pso), stats)
 }
 
 priv fn finalize_compute(prep: PreparedCompute, pso: port_metal4.ComputePipeline) -> ComputePipeline needs { port_metal4.Metal4Ffi } {
