@@ -1,0 +1,461 @@
+/// Strictly headless-safe tests for `win32_window`.
+/// Never invokes `NSApplication` unless `has_gui_session() && is_main_thread()`.
+namespace win32_window
+
+priv fn assert_werr<T>(res: Result<T, WindowError>, expected: WindowError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_ok<T>(res: Result<T, WindowError>) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+priv fn make_ev(seq: u64, kind: WindowEventKind) -> WindowEvent {
+    WindowEvent {
+        window: WindowHandle.from_raw(0x5700_0001_0000_0000)
+        timestamp_ns: seq
+        kind: kind
+    }
+}
+
+test "abi version and environment probes succeed without hanging" {
+    provide { WindowAppkitFfi } {
+        assert abi_version() == WIN_ABI_VERSION
+        assert WindowAppkitFfi.abi_version() == 1
+        let raw_gui = WindowAppkitFfi.has_gui_session()
+        assert raw_gui == 0 || raw_gui == 1
+        assert has_gui_session() == (raw_gui == 1)
+        let raw_main = WindowAppkitFfi.is_main_thread()
+        assert raw_main == 0 || raw_main == 1
+        assert is_main_thread() == (raw_main == 1)
+        if !has_gui_session() && is_main_thread() {
+            assert_werr(try pump_events(8), .NoGuiSession)
+        } else if !is_main_thread() {
+            assert_werr(try pump_events(8), .NotMainThread)
+        }
+    }
+}
+
+test "null forged and stale handles are rejected across entrypoints" {
+    provide { WindowAppkitFfi } {
+        let null_w = Window.null()
+        assert null_w.is_null()
+        assert_werr(try null_w.metrics(), .InvalidArgument)
+        assert_werr(try null_w.destroy(), .InvalidArgument)
+        assert_werr(try null_w.metal_layer(), .InvalidArgument)
+        assert_werr(try null_w.set_size(640, 480), .InvalidArgument)
+        assert_werr(try null_w.set_title("hello"), .InvalidArgument)
+        assert_werr(try null_w.set_visible(true), .InvalidArgument)
+        assert_werr(try null_w.set_fullscreen(false), .InvalidArgument)
+        assert_werr(try null_w.set_cursor_lock(false), .InvalidArgument)
+
+        // Wrong tag, zero generation, retired generation, and max u64.
+        let bad_handles: [u64; 5] = [
+            0x0000_0000_0000_0001,
+            0x5700_0000_0000_0000,
+            0x57FF_FFFF_FF00_0000,
+            0x5700_0000_0100_002A,
+            0xFFFF_FFFF_FFFF_FFFF,
+        ]
+        for i in 0u64..5 {
+            let w = Window.from_raw(bad_handles[i])
+            assert !w.is_null()
+            assert_werr(try w.metrics(), .NotFound)
+            assert_werr(try w.destroy(), .NotFound)
+            assert_werr(try w.metal_layer(), .NotFound)
+            assert_werr(try w.set_size(640, 480), .NotFound)
+            assert_werr(try w.set_title("hello"), .NotFound)
+            assert_werr(try w.set_visible(false), .NotFound)
+            assert_werr(try w.set_fullscreen(true), .NotFound)
+            assert_werr(try w.set_cursor_lock(true), .NotFound)
+        }
+
+        // Invalid dimensions, flags, and reserved bits fail before GUI check.
+        assert_werr(try null_w.set_size(0, 100), .InvalidArgument)
+        assert_werr(try null_w.set_size(100, 0), .InvalidArgument)
+        assert_werr(try null_w.set_size(70_000, 100), .InvalidArgument)
+
+        let bad_cfg = WindowConfig.new("ok", 0, 480)
+        assert_werr(try Window.create(bad_cfg), .InvalidArgument)
+
+        let bad_flags_cfg = WindowConfig {
+            width: 320
+            height: 240
+            x: 0
+            y: 0
+            flags: WindowFlags.from_bits(0x8000)
+            title: "ok"
+        }
+        assert_werr(try Window.create(bad_flags_cfg), .InvalidArgument)
+
+        let nul_bytes: Vec<u8> = [0x41, 0x00, 0x42]
+        let nul_title = std.text.from_utf8(nul_bytes)?
+        assert nul_title.len() == 3
+        assert_werr(try Window.create(WindowConfig.new(nul_title, 320, 240)), .InvalidArgument)
+        assert_werr(try Window.from_raw(bad_handles[3]).set_title(nul_title), .InvalidArgument)
+
+        let host = WindowHost.new()
+        assert host.is_empty()
+        let closed = try host.close_all()
+        assert closed == .Ok(0)
+    }
+}
+
+priv fn check_native_ring() needs { WindowAppkitFfi, std.test.Asserts } fails { WindowError } {
+    // Drain any prior events and snapshot baseline monotonic dropped count.
+    let init = poll_raw_events(WIN_EVENT_RING_CAP)?
+    let base_drop = init.dropped
+
+    let total = WIN_EVENT_RING_CAP + 5
+    for i in 0u32..total {
+        let ev = WinEvent {
+            window_handle: 0x5700_0000_0100_0000
+            kind: WIN_EV_RESIZE
+            flags: 0
+            a: i.to_i64()
+            b: (i * 2).to_i64()
+            timestamp_ns: i.to_u64()
+        }
+        push_synthetic_event(ev)?
+    }
+
+    let polled = poll_events(WIN_EVENT_RING_CAP)?
+    assert polled.events.len() == WIN_EVENT_RING_CAP.to_u64()
+    assert polled.dropped == base_drop + 5
+    // Oldest 5 events (0..5) were dropped; first remaining is 5.
+    assert polled.events[0].timestamp_ns == 5
+    assert polled.events[0].kind == .Resize { width: 5, height: 10 }
+    let last = polled.events[polled.events.len() - 1]
+    assert last.timestamp_ns == (total - 1).to_u64()
+    assert last.kind == .Resize { width: total - 1, height: (total - 1) * 2 }
+
+    // Polling again yields 0 events and preserves the monotonic drop counter.
+    let empty = poll_events(16)?
+    assert empty.events.len() == 0
+    assert empty.dropped == base_drop + 5
+
+    // Zero-capacity poll reports dropped count without removing events.
+    let zero_poll = poll_raw_events(0)?
+    assert zero_poll.events.len() == 0
+    assert zero_poll.dropped == base_drop + 5
+}
+
+test "native synthetic event ring supports fifo and overflow drop accounting" {
+    provide { WindowAppkitFfi } {
+        assert_ok(try check_native_ring())
+    }
+}
+
+priv fn check_pure_ring() needs { std.test.Asserts } fails { WindowError } {
+    assert_werr(try EventRing.new(0), .InvalidArgument)
+
+    let ring = EventRing.new(3)?
+    assert ring.capacity() == 3
+    assert ring.is_empty()
+    assert !ring.is_full()
+    assert ring.dropped() == 0
+    assert ring.peek() is .None
+    assert ring.pop() is .None
+
+    ring.push(make_ev(1, .FocusGained))
+    ring.push(make_ev(2, .FocusLost))
+    assert ring.len() == 2
+    assert ring.peek() == .Some(make_ev(1, .FocusGained))
+    assert ring.pop() == .Some(make_ev(1, .FocusGained))
+    assert ring.len() == 1
+
+    ring.push(make_ev(3, .Minimize))
+    ring.push(make_ev(4, .Restore))
+    assert ring.is_full()
+    assert ring.dropped() == 0
+
+    // Overflow drops seq 2, then seq 3.
+    ring.push(make_ev(5, .Close))
+    ring.push(make_ev(6, .FocusGained))
+    assert ring.len() == 3
+    assert ring.dropped() == 2
+
+    let batch = ring.drain(2)
+    assert batch.len() == 2
+    assert batch[0].timestamp_ns == 4
+    assert batch[1].timestamp_ns == 5
+    assert ring.len() == 1
+
+    ring.clear()
+    assert ring.is_empty()
+    assert ring.dropped() == 2
+
+    ring.push(make_ev(7, .Close))
+    assert ring.pop() == .Some(make_ev(7, .Close))
+}
+
+test "pure event ring enforces fifo wraparound overflow and clear" {
+    assert_ok(try check_pure_ring())
+}
+
+test "keymap translates macos virtual keycodes modifiers and lparam" {
+    // Letters (spot check + full A-Z coverage).
+    assert map_mac_keycode(0x00) == KeyMapping { vk: 0x41, vk_lr: 0x41, scancode: 0x1E, extended: false }
+    assert mac_keycode_to_vk(0x0B) == 0x42 // B
+    assert mac_keycode_to_vk(0x08) == 0x43 // C
+    assert mac_keycode_to_vk(0x02) == 0x44 // D
+    assert mac_keycode_to_vk(0x0E) == 0x45 // E
+    assert mac_keycode_to_vk(0x03) == 0x46 // F
+    assert mac_keycode_to_vk(0x05) == 0x47 // G
+    assert mac_keycode_to_vk(0x04) == 0x48 // H
+    assert mac_keycode_to_vk(0x22) == 0x49 // I
+    assert mac_keycode_to_vk(0x26) == 0x4A // J
+    assert mac_keycode_to_vk(0x28) == 0x4B // K
+    assert mac_keycode_to_vk(0x25) == 0x4C // L
+    assert mac_keycode_to_vk(0x2E) == 0x4D // M
+    assert mac_keycode_to_vk(0x2D) == 0x4E // N
+    assert mac_keycode_to_vk(0x1F) == 0x4F // O
+    assert mac_keycode_to_vk(0x23) == 0x50 // P
+    assert mac_keycode_to_vk(0x0C) == 0x51 // Q
+    assert mac_keycode_to_vk(0x0F) == 0x52 // R
+    assert mac_keycode_to_vk(0x01) == 0x53 // S
+    assert mac_keycode_to_vk(0x11) == 0x54 // T
+    assert mac_keycode_to_vk(0x20) == 0x55 // U
+    assert mac_keycode_to_vk(0x09) == 0x56 // V
+    assert mac_keycode_to_vk(0x0D) == 0x57 // W
+    assert mac_keycode_to_vk(0x07) == 0x58 // X
+    assert mac_keycode_to_vk(0x10) == 0x59 // Y
+    assert mac_keycode_to_vk(0x06) == 0x5A // Z
+
+    // Digits 0-9.
+    assert mac_keycode_to_vk(0x1D) == 0x30
+    assert mac_keycode_to_vk(0x12) == 0x31
+    assert mac_keycode_to_vk(0x13) == 0x32
+    assert mac_keycode_to_vk(0x14) == 0x33
+    assert mac_keycode_to_vk(0x15) == 0x34
+    assert mac_keycode_to_vk(0x17) == 0x35
+    assert mac_keycode_to_vk(0x16) == 0x36
+    assert mac_keycode_to_vk(0x1A) == 0x37
+    assert mac_keycode_to_vk(0x1C) == 0x38
+    assert mac_keycode_to_vk(0x19) == 0x39
+
+    // Function keys F1-F12.
+    assert mac_keycode_to_vk(0x7A) == VK_F1
+    assert mac_keycode_to_vk(0x78) == VK_F2
+    assert mac_keycode_to_vk(0x63) == VK_F3
+    assert mac_keycode_to_vk(0x76) == VK_F4
+    assert mac_keycode_to_vk(0x60) == VK_F5
+    assert mac_keycode_to_vk(0x61) == VK_F6
+    assert mac_keycode_to_vk(0x62) == VK_F7
+    assert mac_keycode_to_vk(0x64) == VK_F8
+    assert mac_keycode_to_vk(0x65) == VK_F9
+    assert mac_keycode_to_vk(0x6D) == VK_F10
+    assert mac_keycode_to_vk(0x67) == VK_F11
+    assert mac_keycode_to_vk(0x6F) == VK_F12
+
+    // Arrow keys carry the extended flag.
+    assert map_mac_keycode(0x7B) == KeyMapping { vk: VK_LEFT, vk_lr: VK_LEFT, scancode: 0x4B, extended: true }
+    assert map_mac_keycode(0x7C) == KeyMapping { vk: VK_RIGHT, vk_lr: VK_RIGHT, scancode: 0x4D, extended: true }
+    assert map_mac_keycode(0x7D) == KeyMapping { vk: VK_DOWN, vk_lr: VK_DOWN, scancode: 0x50, extended: true }
+    assert map_mac_keycode(0x7E) == KeyMapping { vk: VK_UP, vk_lr: VK_UP, scancode: 0x48, extended: true }
+
+    // Return, Escape, Tab, Space, Backspace, Keypad Enter.
+    assert map_mac_keycode(0x24) == KeyMapping { vk: VK_RETURN, vk_lr: VK_RETURN, scancode: 0x1C, extended: false }
+    assert map_mac_keycode(0x4C) == KeyMapping { vk: VK_RETURN, vk_lr: VK_RETURN, scancode: 0x1C, extended: true }
+    assert map_mac_keycode(0x35) == KeyMapping { vk: VK_ESCAPE, vk_lr: VK_ESCAPE, scancode: 0x01, extended: false }
+    assert map_mac_keycode(0x30) == KeyMapping { vk: VK_TAB, vk_lr: VK_TAB, scancode: 0x0F, extended: false }
+    assert map_mac_keycode(0x31) == KeyMapping { vk: VK_SPACE, vk_lr: VK_SPACE, scancode: 0x39, extended: false }
+    assert map_mac_keycode(0x33) == KeyMapping { vk: VK_BACK, vk_lr: VK_BACK, scancode: 0x0E, extended: false }
+
+    // Left/right Shift, Control, Alt (Option).
+    assert map_mac_keycode(0x38) == KeyMapping { vk: VK_SHIFT, vk_lr: VK_LSHIFT, scancode: 0x2A, extended: false }
+    assert map_mac_keycode(0x3C) == KeyMapping { vk: VK_SHIFT, vk_lr: VK_RSHIFT, scancode: 0x36, extended: false }
+    assert map_mac_keycode(0x3B) == KeyMapping { vk: VK_CONTROL, vk_lr: VK_LCONTROL, scancode: 0x1D, extended: false }
+    assert map_mac_keycode(0x3E) == KeyMapping { vk: VK_CONTROL, vk_lr: VK_RCONTROL, scancode: 0x1D, extended: true }
+    assert map_mac_keycode(0x3A) == KeyMapping { vk: VK_MENU, vk_lr: VK_LMENU, scancode: 0x38, extended: false }
+    assert map_mac_keycode(0x3D) == KeyMapping { vk: VK_MENU, vk_lr: VK_RMENU, scancode: 0x38, extended: true }
+    assert mac_keycode_to_vk_lr(0x3C) == VK_RSHIFT
+
+    // Out-of-range keycodes (>= 128) map to 0.
+    assert mac_keycode_to_vk(128) == 0
+    assert mac_keycode_to_vk(255) == 0
+    assert mac_keycode_to_vk(0xFFFF) == 0
+    assert !map_mac_keycode(128).is_mapped()
+
+    // Modifier flags and VK collection.
+    let mods = NS_MOD_SHIFT | NS_MOD_CONTROL | NS_MOD_OPTION | NS_MOD_COMMAND | NS_MOD_CAPS_LOCK
+    assert ns_modifiers_to_mk(mods) == (MK_SHIFT | MK_CONTROL)
+    assert ns_modifiers_has_shift(mods)
+    assert ns_modifiers_has_control(mods)
+    assert ns_modifiers_has_alt(mods)
+    assert ns_modifiers_has_command(mods)
+    assert ns_modifiers_has_caps(mods)
+    let vks = ns_modifiers_to_vks(mods)
+    assert vks.len() == 4
+    assert vks[0] == VK_SHIFT
+    assert vks[1] == VK_CONTROL
+    assert vks[2] == VK_MENU
+    assert vks[3] == VK_CAPITAL
+
+    // LPARAM bit encoding.
+    assert encode_win32_key_lparam(1, 0x1E, KeyLparamFlags { extended: false, prev_down: false, transition: false }) == 0x001E_0001
+    assert encode_win32_key_lparam(1, 0x4B, KeyLparamFlags { extended: true, prev_down: false, transition: false }) == 0x014B_0001
+    assert encode_win32_key_lparam(3, 0x1E, KeyLparamFlags { extended: false, prev_down: true, transition: true }) == 0xC01E_0003
+}
+
+test "window events translate to win32 messages" {
+    assert event_to_win32(make_ev(1, .Close))
+        == .Some(Win32Message { msg: WM_CLOSE, wparam: 0, lparam: 0 })
+    assert event_to_win32(make_ev(2, .Resize { width: 1280, height: 720 }))
+        == .Some(Win32Message { msg: WM_SIZE, wparam: SIZE_RESTORED, lparam: (720u64 << 16) | 1280u64 })
+    assert event_to_win32(make_ev(3, .FocusGained))
+        == .Some(Win32Message { msg: WM_SETFOCUS, wparam: 0, lparam: 0 })
+    assert event_to_win32(make_ev(4, .FocusLost))
+        == .Some(Win32Message { msg: WM_KILLFOCUS, wparam: 0, lparam: 0 })
+    assert event_to_win32(make_ev(5, .DpiChanged { dpi: 192, scale_num: 2, scale_den: 1 }))
+        == .Some(Win32Message { msg: WM_DPICHANGED, wparam: (192u64 << 16) | 192u64, lparam: 0 })
+    assert event_to_win32(make_ev(6, .KeyDown { keycode: 0x00, modifiers: 0, repeat: false }))
+        == .Some(Win32Message { msg: WM_KEYDOWN, wparam: 0x41, lparam: 0x001E_0001 })
+    assert event_to_win32(make_ev(7, .KeyUp { keycode: 0x00, modifiers: 0 }))
+        == .Some(Win32Message { msg: WM_KEYUP, wparam: 0x41, lparam: 0xC01E_0001 })
+    assert event_to_win32(make_ev(8, .KeyDown { keycode: 0xFF, modifiers: 0, repeat: false })) is .None
+    assert event_to_win32(make_ev(9, .Char { code_unit: 0x61, modifiers: 0, repeat: false }))
+        == .Some(Win32Message { msg: WM_CHAR, wparam: 0x61, lparam: 1 })
+    assert event_to_win32(make_ev(10, .MouseMove { x: 100, y: 200, flags: WIN_EV_MOD_SHIFT | WIN_EV_BTN_LEFT }))
+        == .Some(Win32Message { msg: WM_MOUSEMOVE, wparam: (MK_SHIFT | MK_LBUTTON).to_u64(), lparam: (200u64 << 16) | 100u64 })
+    assert event_to_win32(make_ev(11, .MouseButton { button: .Left, down: true, x: 10, y: 20, flags: WIN_EV_FLAG_DOWN }))
+        == .Some(Win32Message { msg: WM_LBUTTONDOWN, wparam: 0, lparam: (20u64 << 16) | 10u64 })
+    assert event_to_win32(make_ev(12, .MouseButton { button: .X1, down: true, x: 5, y: 6, flags: WIN_EV_FLAG_DOWN | WIN_EV_MOD_CTRL }))
+        == .Some(Win32Message { msg: WM_XBUTTONDOWN, wparam: (XBUTTON1.to_u64() << 16) | MK_CONTROL.to_u64(), lparam: (6u64 << 16) | 5u64 })
+    assert event_to_win32(make_ev(13, .MouseWheel { delta_y: WHEEL_DELTA, delta_x: 0, precise: false, flags: 0 }))
+        == .Some(Win32Message { msg: WM_MOUSEWHEEL, wparam: 120u64 << 16, lparam: 0 })
+    assert event_to_win32(make_ev(14, .MouseWheel { delta_y: -WHEEL_DELTA, delta_x: 0, precise: false, flags: 0 }))
+        == .Some(Win32Message { msg: WM_MOUSEWHEEL, wparam: 0xFF88u64 << 16, lparam: 0 })
+    assert event_to_win32(make_ev(15, .MouseWheel { delta_y: 0, delta_x: WHEEL_DELTA, precise: false, flags: 0 }))
+        == .Some(Win32Message { msg: WM_MOUSEHWHEEL, wparam: 120u64 << 16, lparam: 0 })
+    assert event_to_win32(make_ev(16, .MouseRawDelta { dx: 4, dy: -2 })) is .None
+    assert event_to_win32(make_ev(17, .Minimize))
+        == .Some(Win32Message { msg: WM_SIZE, wparam: SIZE_MINIMIZED, lparam: 0 })
+    assert event_to_win32(make_ev(18, .Restore))
+        == .Some(Win32Message { msg: WM_SIZE, wparam: SIZE_RESTORED, lparam: 0 })
+
+    // Negative mouse button coordinate sign round-trip through raw WinEvent.
+    let raw_btn = WinEvent {
+        window_handle: 1
+        kind: WIN_EV_MOUSE_BUTTON
+        flags: WIN_EV_FLAG_DOWN
+        a: 1
+        b: (((-12i32).to_u32().to_u64() << 32) | (-34i32).to_u32().to_u64()).to_i64()
+        timestamp_ns: 99
+    }
+    let decoded = WindowEvent.from_raw(raw_btn)
+    assert decoded == .Some(WindowEvent {
+        window: WindowHandle.from_raw(1)
+        timestamp_ns: 99
+        kind: .MouseButton { button: .Right, down: true, x: -12, y: -34, flags: WIN_EV_FLAG_DOWN }
+    })
+}
+
+test "dpi and retina scaling math checks rounding and overflow" {
+    assert scale_to_dpi(1, 1)? == 96
+    assert scale_to_dpi(2, 1)? == 192
+    assert scale_to_dpi(3, 2)? == 144
+    assert scale_to_dpi(5, 4)? == 120
+    assert_werr(try scale_to_dpi(0, 1), .InvalidArgument)
+    assert_werr(try scale_to_dpi(1, 0), .InvalidArgument)
+    assert_werr(try scale_to_dpi(0xFFFF_FFFF, 1), .Overflow)
+
+    assert logical_to_backing(1280, 2, 1)? == 2560
+    assert logical_to_backing(100, 3, 2)? == 150
+    assert logical_to_backing(0, 2, 1)? == 0
+    assert_werr(try logical_to_backing(100, 1, 0), .InvalidArgument)
+    assert_werr(try logical_to_backing(0x8000_0000, 2, 1), .Overflow)
+
+    assert backing_to_logical(2560, 2, 1)? == 1280
+    assert backing_to_logical(150, 3, 2)? == 100
+    assert_werr(try backing_to_logical(100, 0, 1), .InvalidArgument)
+    assert_werr(try backing_to_logical(0x8000_0000, 1, 2), .Overflow)
+}
+
+priv fn check_hidden_window_lifecycle() needs { WindowAppkitFfi, std.test.Asserts } fails { WindowError } {
+    if !has_gui_session() || !is_main_thread() {
+        return
+    }
+    let host = WindowHost.new()
+    let cfg = WindowConfig {
+        width: 320
+        height: 240
+        x: 0
+        y: 0
+        flags: WindowFlags.default_window().with(WIN_FLAG_HIDDEN)
+        title: "win32-window-smoke"
+    }
+    let w = host.create(cfg)?
+    assert !w.is_null()
+    assert host.len() == 1
+    assert host.contains(w)
+
+    let m = w.metrics()?
+    assert m.client_w == 320
+    assert m.client_h == 240
+    assert m.scale_den >= 1
+    assert m.dpi >= 96
+    assert !m.is_visible
+
+    let layer = w.metal_layer()?
+    assert layer != 0
+
+    w.set_title("win32-window-renamed")?
+    w.set_size(400, 300)?
+    let m2 = w.metrics()?
+    assert m2.client_w == 400
+    assert m2.client_h == 300
+
+    let closed = host.close_all()?
+    assert closed == 1
+    assert host.is_empty()
+
+    // Stale handle must be rejected after destruction.
+    assert_werr(try w.metrics(), .NotFound)
+    assert_werr(try w.metal_layer(), .NotFound)
+    assert_werr(try w.destroy(), .NotFound)
+}
+
+test "hidden window lifecycle runs when gui session and main thread exist" {
+    provide { WindowAppkitFfi } {
+        assert_ok(try check_hidden_window_lifecycle())
+    }
+}
+
+test "window flags and raw event decoding edge cases" {
+    let f = WindowFlags.none()
+        .with(WIN_FLAG_RESIZABLE)
+        .with(WIN_FLAG_HIGH_DPI)
+        .without(WIN_FLAG_RESIZABLE)
+    assert !f.contains(WIN_FLAG_RESIZABLE)
+    assert f.contains(WIN_FLAG_HIGH_DPI)
+    assert WindowHandle.null().is_null()
+    assert WindowHandle.from_raw(42).raw() == 42
+
+    // Unknown kind, invalid mouse button, negative resize, and zero DPI decode to None.
+    assert WindowEvent.from_raw(WinEvent.zero()) is .None
+    assert WindowEvent.from_raw(WinEvent { window_handle: 1, kind: 999, flags: 0, a: 0, b: 0, timestamp_ns: 0 }) is .None
+    assert WindowEvent.from_raw(WinEvent { window_handle: 1, kind: WIN_EV_MOUSE_BUTTON, flags: 0, a: 9, b: 0, timestamp_ns: 0 }) is .None
+    assert WindowEvent.from_raw(WinEvent { window_handle: 1, kind: WIN_EV_RESIZE, flags: 0, a: -1, b: 10, timestamp_ns: 0 }) is .None
+    assert WindowEvent.from_raw(WinEvent { window_handle: 1, kind: WIN_EV_DPI_CHANGED, flags: 0, a: 0, b: 0, timestamp_ns: 0 }) is .None
+
+    let dpi_ev = WinEvent {
+        window_handle: 7
+        kind: WIN_EV_DPI_CHANGED
+        flags: 0
+        a: 144
+        b: ((3u64 << 32) | 2u64).to_i64()
+        timestamp_ns: 55
+    }
+    assert WindowEvent.from_raw(dpi_ev) == .Some(WindowEvent {
+        window: WindowHandle.from_raw(7)
+        timestamp_ns: 55
+        kind: .DpiChanged { dpi: 144, scale_num: 3, scale_den: 2 }
+    })
+}

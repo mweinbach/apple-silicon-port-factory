@@ -1,0 +1,195 @@
+#ifndef ASPF_WIN32_WINDOW_APPKIT_H
+#define ASPF_WIN32_WINDOW_APPKIT_H
+
+/*
+ * Clean-room MIT/Apache-2.0 AppKit/QuartzCore windowing & input ring bridge.
+ *
+ * Strictly decoupled from Metal: `aspf_win_metal_layer` exposes the backing
+ * `CAMetalLayer *` only as an opaque, unretained `uint64_t` pointer valid while
+ * the owning window handle remains alive.
+ *
+ * Threading:
+ *   - No entrypoint ever calls `dispatch_sync(dispatch_get_main_queue(), ...)`.
+ *   - AppKit creation, mutation, destruction, and event-pumping entrypoints
+ *     require the main thread (`pthread_main_np() != 0`) and return
+ *     `ASPF_WIN_ERR_NOT_MAIN_THREAD` otherwise (null/invalid handles are
+ *     rejected without touching AppKit).
+ *   - `aspf_win_has_gui_session` probes the macOS console session without
+ *     initializing `NSApplication`, returning 0 cleanly over headless SSH.
+ *   - `aspf_win_poll_events`, `aspf_win_push_synthetic_event`,
+ *     `aspf_win_get_metrics`, and `aspf_win_metal_layer` are thread-safe.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ASPF_WIN_ABI_VERSION          1u
+
+#define ASPF_WIN_OK                   0
+#define ASPF_WIN_ERR_INVALID         -1
+#define ASPF_WIN_ERR_NOT_FOUND       -2
+#define ASPF_WIN_ERR_NOT_MAIN_THREAD -3
+#define ASPF_WIN_ERR_NO_GUI          -4
+#define ASPF_WIN_ERR_UNSUPPORTED     -5
+#define ASPF_WIN_ERR_OOM             -6
+#define ASPF_WIN_ERR_FULL            -7
+#define ASPF_WIN_ERR_OBJC            -8
+
+/* Window creation flags (`AspfWinDesc.flags`). */
+#define ASPF_WIN_FLAG_RESIZABLE       (1u << 0)
+#define ASPF_WIN_FLAG_BORDERLESS      (1u << 1)
+#define ASPF_WIN_FLAG_FULLSCREEN      (1u << 2)
+#define ASPF_WIN_FLAG_HIDDEN          (1u << 3)
+#define ASPF_WIN_FLAG_HIGH_DPI        (1u << 4)
+#define ASPF_WIN_FLAG_HAS_POS         (1u << 5)
+#define ASPF_WIN_FLAG_ALL_MASK        0x3Fu
+
+/* Event kinds (`AspfWinEvent.kind`). */
+#define ASPF_WIN_EV_NONE               0u
+#define ASPF_WIN_EV_CLOSE              1u
+#define ASPF_WIN_EV_RESIZE             2u  /* a = client_w, b = client_h */
+#define ASPF_WIN_EV_MOVE               3u  /* a = x, b = y */
+#define ASPF_WIN_EV_FOCUS_GAINED       4u
+#define ASPF_WIN_EV_FOCUS_LOST         5u
+#define ASPF_WIN_EV_DPI_CHANGED        6u  /* a = dpi, b = (scale_num << 32) | scale_den */
+#define ASPF_WIN_EV_KEY_DOWN           7u  /* a = mac_keycode, b = ns_modifiers */
+#define ASPF_WIN_EV_KEY_UP             8u  /* a = mac_keycode, b = ns_modifiers */
+#define ASPF_WIN_EV_CHAR               9u  /* a = utf16_unit, b = ns_modifiers */
+#define ASPF_WIN_EV_MOUSE_MOVE        10u  /* a = client_x, b = client_y (top-left origin) */
+#define ASPF_WIN_EV_MOUSE_RAW_DELTA   11u  /* a = dx, b = dy (+X right, +Y down) */
+#define ASPF_WIN_EV_MOUSE_BUTTON      12u  /* a = button (0..4), b = (x << 32) | (y & 0xFFFFFFFF) */
+#define ASPF_WIN_EV_MOUSE_WHEEL       13u  /* a = delta_y (120/notch), b = delta_x (120/notch) */
+#define ASPF_WIN_EV_MINIMIZE          14u
+#define ASPF_WIN_EV_RESTORE           15u
+
+/* Event flags (`AspfWinEvent.flags`). */
+#define ASPF_WIN_EV_FLAG_REPEAT       (1u << 0) /* KEY_DOWN, CHAR */
+#define ASPF_WIN_EV_FLAG_DOWN         (1u << 0) /* MOUSE_BUTTON */
+#define ASPF_WIN_EV_FLAG_PRECISE      (1u << 0) /* MOUSE_WHEEL */
+#define ASPF_WIN_EV_FLAG_DOUBLE_CLICK (1u << 1) /* MOUSE_BUTTON */
+
+#define ASPF_WIN_EV_MOD_SHIFT         (1u << 8)
+#define ASPF_WIN_EV_MOD_CTRL          (1u << 9)
+#define ASPF_WIN_EV_MOD_ALT           (1u << 10)
+#define ASPF_WIN_EV_MOD_SUPER         (1u << 11)
+#define ASPF_WIN_EV_MOD_CAPS          (1u << 12)
+
+#define ASPF_WIN_EV_BTN_LEFT          (1u << 16)
+#define ASPF_WIN_EV_BTN_RIGHT         (1u << 17)
+#define ASPF_WIN_EV_BTN_MIDDLE        (1u << 18)
+#define ASPF_WIN_EV_BTN_X1            (1u << 19)
+#define ASPF_WIN_EV_BTN_X2            (1u << 20)
+
+/* Mouse button indices (`MOUSE_BUTTON` payload `a`). */
+#define ASPF_WIN_BTN_LEFT             0u
+#define ASPF_WIN_BTN_RIGHT            1u
+#define ASPF_WIN_BTN_MIDDLE           2u
+#define ASPF_WIN_BTN_X1               3u
+#define ASPF_WIN_BTN_X2               4u
+
+/* Bounds enforced by the native bridge. */
+#define ASPF_WIN_MAX_DIM              65535u
+#define ASPF_WIN_MAX_TITLE_LEN        4096u
+#define ASPF_WIN_EVENT_RING_CAP       1024u
+
+/* Window creation descriptor (40 bytes, align 8, zero implicit padding on LP64). */
+typedef struct AspfWinDesc {
+    uint32_t       width;
+    uint32_t       height;
+    int32_t        x;
+    int32_t        y;
+    uint32_t       flags;
+    uint32_t       reserved;
+    const uint8_t *title_utf8;
+    uint64_t       title_len;
+} AspfWinDesc;
+
+/* Window geometry and state snapshot (48 bytes, align 4, zero implicit padding). */
+typedef struct AspfWinMetrics {
+    uint32_t client_w;
+    uint32_t client_h;
+    uint32_t backing_w;
+    uint32_t backing_h;
+    uint32_t scale_num;
+    uint32_t scale_den;
+    uint32_t dpi;
+    uint32_t is_focused;
+    uint32_t is_minimized;
+    uint32_t is_fullscreen;
+    uint32_t is_visible;
+    uint32_t reserved;
+} AspfWinMetrics;
+
+/* Fixed-size event record (40 bytes, align 8, zero implicit padding). */
+typedef struct AspfWinEvent {
+    uint64_t window_handle;
+    uint32_t kind;
+    uint32_t flags;
+    int64_t  a;
+    int64_t  b;
+    uint64_t timestamp_ns;
+} AspfWinEvent;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(AspfWinDesc) == 40u, "AspfWinDesc must be 40 bytes");
+_Static_assert(offsetof(AspfWinDesc, width) == 0u, "AspfWinDesc.width offset");
+_Static_assert(offsetof(AspfWinDesc, height) == 4u, "AspfWinDesc.height offset");
+_Static_assert(offsetof(AspfWinDesc, x) == 8u, "AspfWinDesc.x offset");
+_Static_assert(offsetof(AspfWinDesc, y) == 12u, "AspfWinDesc.y offset");
+_Static_assert(offsetof(AspfWinDesc, flags) == 16u, "AspfWinDesc.flags offset");
+_Static_assert(offsetof(AspfWinDesc, reserved) == 20u, "AspfWinDesc.reserved offset");
+_Static_assert(offsetof(AspfWinDesc, title_utf8) == 24u, "AspfWinDesc.title_utf8 offset");
+_Static_assert(offsetof(AspfWinDesc, title_len) == 32u, "AspfWinDesc.title_len offset");
+
+_Static_assert(sizeof(AspfWinMetrics) == 48u, "AspfWinMetrics must be 48 bytes");
+_Static_assert(offsetof(AspfWinMetrics, client_w) == 0u, "AspfWinMetrics.client_w offset");
+_Static_assert(offsetof(AspfWinMetrics, client_h) == 4u, "AspfWinMetrics.client_h offset");
+_Static_assert(offsetof(AspfWinMetrics, backing_w) == 8u, "AspfWinMetrics.backing_w offset");
+_Static_assert(offsetof(AspfWinMetrics, backing_h) == 12u, "AspfWinMetrics.backing_h offset");
+_Static_assert(offsetof(AspfWinMetrics, scale_num) == 16u, "AspfWinMetrics.scale_num offset");
+_Static_assert(offsetof(AspfWinMetrics, scale_den) == 20u, "AspfWinMetrics.scale_den offset");
+_Static_assert(offsetof(AspfWinMetrics, dpi) == 24u, "AspfWinMetrics.dpi offset");
+_Static_assert(offsetof(AspfWinMetrics, is_focused) == 28u, "AspfWinMetrics.is_focused offset");
+_Static_assert(offsetof(AspfWinMetrics, is_minimized) == 32u, "AspfWinMetrics.is_minimized offset");
+_Static_assert(offsetof(AspfWinMetrics, is_fullscreen) == 36u, "AspfWinMetrics.is_fullscreen offset");
+_Static_assert(offsetof(AspfWinMetrics, is_visible) == 40u, "AspfWinMetrics.is_visible offset");
+_Static_assert(offsetof(AspfWinMetrics, reserved) == 44u, "AspfWinMetrics.reserved offset");
+
+_Static_assert(sizeof(AspfWinEvent) == 40u, "AspfWinEvent must be 40 bytes");
+_Static_assert(offsetof(AspfWinEvent, window_handle) == 0u, "AspfWinEvent.window_handle offset");
+_Static_assert(offsetof(AspfWinEvent, kind) == 8u, "AspfWinEvent.kind offset");
+_Static_assert(offsetof(AspfWinEvent, flags) == 12u, "AspfWinEvent.flags offset");
+_Static_assert(offsetof(AspfWinEvent, a) == 16u, "AspfWinEvent.a offset");
+_Static_assert(offsetof(AspfWinEvent, b) == 24u, "AspfWinEvent.b offset");
+_Static_assert(offsetof(AspfWinEvent, timestamp_ns) == 32u, "AspfWinEvent.timestamp_ns offset");
+#endif
+
+uint32_t aspf_win_abi_version(void);
+int32_t  aspf_win_has_gui_session(void);
+int32_t  aspf_win_is_main_thread(void);
+
+int32_t  aspf_win_create(const AspfWinDesc *desc, uint64_t *out_handle);
+int32_t  aspf_win_destroy(uint64_t handle);
+
+int32_t  aspf_win_set_title(uint64_t handle, const uint8_t *title_utf8, uint32_t title_len);
+int32_t  aspf_win_set_visible(uint64_t handle, int32_t visible);
+int32_t  aspf_win_set_size(uint64_t handle, uint32_t width, uint32_t height);
+int32_t  aspf_win_set_fullscreen(uint64_t handle, int32_t fullscreen);
+int32_t  aspf_win_set_cursor_lock(uint64_t handle, int32_t locked);
+int32_t  aspf_win_get_metrics(uint64_t handle, AspfWinMetrics *out_metrics);
+int32_t  aspf_win_metal_layer(uint64_t handle, uint64_t *out_layer_ptr);
+
+int32_t  aspf_win_pump_events(uint32_t max_events);
+int32_t  aspf_win_poll_events(AspfWinEvent *out_buf, uint32_t cap,
+                              uint32_t *out_count, uint64_t *out_dropped);
+int32_t  aspf_win_push_synthetic_event(const AspfWinEvent *ev);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ASPF_WIN32_WINDOW_APPKIT_H */

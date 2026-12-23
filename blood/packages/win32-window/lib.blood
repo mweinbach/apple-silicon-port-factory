@@ -1,0 +1,912 @@
+/// Safe Blood wrapper over the AppKit/QuartzCore `NSWindow` and `CAMetalLayer`
+/// host bridge, bounded input event ring, DPI scaling helpers, and Win32
+/// `WM_*` message translation.
+///
+/// Strictly decoupled from Metal: `Window.metal_layer` yields the underlying
+/// `CAMetalLayer *` as an opaque, unretained `u64` pointer valid while the
+/// window remains alive so swapchain packages can attach without coupling
+/// `win32_*` packages to Metal.
+namespace win32_window
+
+/// Standard Win32 baseline DPI at 1x scale.
+pub const BASE_DPI: u32 = 96
+
+/// Standard Win32 scroll-wheel detent unit (`WHEEL_DELTA`).
+pub const WHEEL_DELTA: i32 = 120
+
+// Standard Win32 message identifiers (`WM_*`) emitted by `event_to_win32`.
+pub const WM_MOVE: u32 = 0x0003
+pub const WM_SIZE: u32 = 0x0005
+pub const WM_SETFOCUS: u32 = 0x0007
+pub const WM_KILLFOCUS: u32 = 0x0008
+pub const WM_CLOSE: u32 = 0x0010
+pub const WM_KEYDOWN: u32 = 0x0100
+pub const WM_KEYUP: u32 = 0x0101
+pub const WM_CHAR: u32 = 0x0102
+pub const WM_MOUSEMOVE: u32 = 0x0200
+pub const WM_LBUTTONDOWN: u32 = 0x0201
+pub const WM_LBUTTONUP: u32 = 0x0202
+pub const WM_RBUTTONDOWN: u32 = 0x0204
+pub const WM_RBUTTONUP: u32 = 0x0205
+pub const WM_MBUTTONDOWN: u32 = 0x0207
+pub const WM_MBUTTONUP: u32 = 0x0208
+pub const WM_MOUSEWHEEL: u32 = 0x020A
+pub const WM_XBUTTONDOWN: u32 = 0x020B
+pub const WM_XBUTTONUP: u32 = 0x020C
+pub const WM_MOUSEHWHEEL: u32 = 0x020E
+pub const WM_DPICHANGED: u32 = 0x02E0
+
+// `WM_SIZE` `wParam` resize types.
+pub const SIZE_RESTORED: u64 = 0
+pub const SIZE_MINIMIZED: u64 = 1
+
+// `WM_XBUTTON*` high-word button identifiers.
+pub const XBUTTON1: u32 = 1
+pub const XBUTTON2: u32 = 2
+
+priv const MAX_U32_U64: u64 = 4_294_967_295
+
+/// Typed error returned by `win32_window` operations.
+@derive(Copy, Eq, Show)
+pub enum WindowError {
+    InvalidArgument
+    NotFound
+    NotMainThread
+    NoGuiSession
+    Unsupported
+    OutOfMemory
+    TableFull
+    ObjcException
+    Overflow
+}
+
+priv fn map_rc(rc: i32) -> WindowError {
+    match rc {
+        WIN_ERR_INVALID => .InvalidArgument
+        WIN_ERR_NOT_FOUND => .NotFound
+        WIN_ERR_NOT_MAIN_THREAD => .NotMainThread
+        WIN_ERR_NO_GUI => .NoGuiSession
+        WIN_ERR_UNSUPPORTED => .Unsupported
+        WIN_ERR_OOM => .OutOfMemory
+        WIN_ERR_FULL => .TableFull
+        WIN_ERR_OBJC => .ObjcException
+        _ => .ObjcException
+    }
+}
+
+priv fn check_rc(rc: i32) fails { WindowError } {
+    if rc != WIN_OK {
+        fail map_rc(rc)
+    }
+}
+
+priv fn validate_title(title: str) fails { WindowError } {
+    if title.len() > WIN_MAX_TITLE_LEN.to_u64() {
+        fail .InvalidArgument
+    }
+    for i in 0..title.len() {
+        if title.byte(i) == 0 {
+            fail .InvalidArgument
+        }
+    }
+}
+
+/// Bitset of window creation flags.
+@derive(Copy, Eq, Show)
+pub struct WindowFlags {
+    pub bits: u32
+}
+
+/// Empty flag set.
+pub fn WindowFlags.none() -> WindowFlags {
+    WindowFlags { bits: 0 }
+}
+
+/// Default windowed configuration (`RESIZABLE | HIGH_DPI`).
+pub fn WindowFlags.default_window() -> WindowFlags {
+    WindowFlags { bits: WIN_FLAG_RESIZABLE | WIN_FLAG_HIGH_DPI }
+}
+
+/// Construct a flag set directly from `WIN_FLAG_*` bits.
+pub fn WindowFlags.from_bits(bits: u32) -> WindowFlags {
+    WindowFlags { bits: bits }
+}
+
+/// Return a copy with `mask` bits enabled.
+pub fn WindowFlags.with(flags: WindowFlags, mask: u32) -> WindowFlags {
+    WindowFlags { bits: flags.bits | mask }
+}
+
+/// Return a copy with `mask` bits cleared.
+pub fn WindowFlags.without(flags: WindowFlags, mask: u32) -> WindowFlags {
+    WindowFlags { bits: flags.bits & (mask ^ 0xFFFF_FFFF) }
+}
+
+/// Return `true` when every bit in `mask` is set.
+pub fn WindowFlags.contains(flags: WindowFlags, mask: u32) -> bool {
+    (flags.bits & mask) == mask
+}
+
+/// Configuration passed to `Window.create` / `WindowHost.create`.
+@derive(Eq, Show)
+pub struct WindowConfig {
+    pub width: u32
+    pub height: u32
+    pub x: i32
+    pub y: i32
+    pub flags: WindowFlags
+    pub title: str
+}
+
+/// Construct a centered, resizable, high-DPI window configuration.
+pub fn WindowConfig.new(title: str, width: u32, height: u32) -> WindowConfig {
+    WindowConfig {
+        width: width
+        height: height
+        x: 0
+        y: 0
+        flags: WindowFlags.default_window()
+        title: title.clone()
+    }
+}
+
+/// Snapshot of a window's logical/backing size, scale, DPI, and state flags.
+@derive(Copy, Eq, Show)
+pub struct WindowMetrics {
+    pub client_w: u32
+    pub client_h: u32
+    pub backing_w: u32
+    pub backing_h: u32
+    pub scale_num: u32
+    pub scale_den: u32
+    pub dpi: u32
+    pub is_focused: bool
+    pub is_minimized: bool
+    pub is_fullscreen: bool
+    pub is_visible: bool
+}
+
+/// Convert a raw C-ABI `WinMetrics` into a typed `WindowMetrics`.
+pub fn WindowMetrics.from_raw(raw: WinMetrics) -> WindowMetrics {
+    WindowMetrics {
+        client_w: raw.client_w
+        client_h: raw.client_h
+        backing_w: raw.backing_w
+        backing_h: raw.backing_h
+        scale_num: raw.scale_num
+        scale_den: raw.scale_den
+        dpi: raw.dpi
+        is_focused: raw.is_focused != 0
+        is_minimized: raw.is_minimized != 0
+        is_fullscreen: raw.is_fullscreen != 0
+        is_visible: raw.is_visible != 0
+    }
+}
+
+/// Opaque generational window handle (never a raw `NSWindow *`).
+@repr(transparent) @derive(Copy, Eq, Hash, Show)
+pub struct WindowHandle {
+    priv raw: u64
+}
+
+/// Null window handle (`0`).
+pub fn WindowHandle.null() -> WindowHandle {
+    WindowHandle { raw: 0 }
+}
+
+/// Wrap an opaque handle value (validated against the native table on use).
+pub fn WindowHandle.from_raw(raw: u64) -> WindowHandle {
+    WindowHandle { raw: raw }
+}
+
+/// Return the underlying opaque 64-bit generational handle value.
+pub fn WindowHandle.raw(h: WindowHandle) -> u64 {
+    h.raw
+}
+
+/// Return `true` when this handle is zero.
+pub fn WindowHandle.is_null(h: WindowHandle) -> bool {
+    h.raw == 0
+}
+
+/// Mouse button identifier.
+@derive(Copy, Eq, Show)
+pub enum MouseButton {
+    Left
+    Right
+    Middle
+    X1
+    X2
+}
+
+/// Decode a `WIN_BTN_*` payload integer into `MouseButton`.
+pub fn MouseButton.from_code(code: i64) -> Option<MouseButton> {
+    match code {
+        0 => .Some(.Left)
+        1 => .Some(.Right)
+        2 => .Some(.Middle)
+        3 => .Some(.X1)
+        4 => .Some(.X2)
+        _ => .None
+    }
+}
+
+/// Encode a `MouseButton` as its `WIN_BTN_*` index.
+pub fn MouseButton.to_code(btn: MouseButton) -> u8 {
+    match btn {
+        .Left => WIN_BTN_LEFT
+        .Right => WIN_BTN_RIGHT
+        .Middle => WIN_BTN_MIDDLE
+        .X1 => WIN_BTN_X1
+        .X2 => WIN_BTN_X2
+    }
+}
+
+/// Decoded payload of a `WindowEvent`.
+@derive(Copy, Eq, Show)
+pub enum WindowEventKind {
+    Close
+    Resize { width: u32, height: u32 }
+    Move { x: i32, y: i32 }
+    FocusGained
+    FocusLost
+    DpiChanged { dpi: u32, scale_num: u32, scale_den: u32 }
+    KeyDown { keycode: u16, modifiers: u64, repeat: bool }
+    KeyUp { keycode: u16, modifiers: u64 }
+    Char { code_unit: u32, modifiers: u64, repeat: bool }
+    MouseMove { x: i32, y: i32, flags: u32 }
+    MouseRawDelta { dx: i32, dy: i32 }
+    MouseButton { button: MouseButton, down: bool, x: i32, y: i32, flags: u32 }
+    MouseWheel { delta_y: i32, delta_x: i32, precise: bool, flags: u32 }
+    Minimize
+    Restore
+}
+
+/// Typed window lifecycle or input event.
+@derive(Copy, Eq, Show)
+pub struct WindowEvent {
+    pub window: WindowHandle
+    pub timestamp_ns: u64
+    pub kind: WindowEventKind
+}
+
+/// Decode a raw `WinEvent` from the native event ring.
+/// Returns `.None` for unknown event kinds or invalid mouse button indices.
+pub fn WindowEvent.from_raw(raw: WinEvent) -> Option<WindowEvent> {
+    let win = WindowHandle.from_raw(raw.window_handle)
+    let kind: Option<WindowEventKind> = match raw.kind {
+        WIN_EV_CLOSE => .Some(.Close)
+        WIN_EV_RESIZE => {
+            if raw.a < 0 || raw.b < 0 || raw.a.to_u64() > MAX_U32_U64 || raw.b.to_u64() > MAX_U32_U64 {
+                .None
+            } else {
+                .Some(.Resize { width: raw.a.to_u32(), height: raw.b.to_u32() })
+            }
+        }
+        WIN_EV_MOVE => .Some(.Move { x: raw.a.to_i32(), y: raw.b.to_i32() })
+        WIN_EV_FOCUS_GAINED => .Some(.FocusGained)
+        WIN_EV_FOCUS_LOST => .Some(.FocusLost)
+        WIN_EV_DPI_CHANGED => {
+            if raw.a <= 0 || raw.a.to_u64() > MAX_U32_U64 {
+                .None
+            } else {
+                let packed = raw.b.to_u64()
+                let num = (packed >> 32).to_u32()
+                let den = (packed & 0xFFFF_FFFF).to_u32()
+                .Some(.DpiChanged { dpi: raw.a.to_u32(), scale_num: num, scale_den: den })
+            }
+        }
+        WIN_EV_KEY_DOWN => {
+            let repeat = (raw.flags & WIN_EV_FLAG_REPEAT) != 0
+            .Some(.KeyDown { keycode: raw.a.to_u16(), modifiers: raw.b.to_u64(), repeat: repeat })
+        }
+        WIN_EV_KEY_UP => {
+            .Some(.KeyUp { keycode: raw.a.to_u16(), modifiers: raw.b.to_u64() })
+        }
+        WIN_EV_CHAR => {
+            let repeat = (raw.flags & WIN_EV_FLAG_REPEAT) != 0
+            .Some(.Char { code_unit: raw.a.to_u32(), modifiers: raw.b.to_u64(), repeat: repeat })
+        }
+        WIN_EV_MOUSE_MOVE => {
+            .Some(.MouseMove { x: raw.a.to_i32(), y: raw.b.to_i32(), flags: raw.flags })
+        }
+        WIN_EV_MOUSE_RAW_DELTA => {
+            .Some(.MouseRawDelta { dx: raw.a.to_i32(), dy: raw.b.to_i32() })
+        }
+        WIN_EV_MOUSE_BUTTON => {
+            match MouseButton.from_code(raw.a) {
+                .None => .None
+                .Some(btn) => {
+                    let packed = raw.b.to_u64()
+                    let x = (packed >> 32).to_u32().to_i32()
+                    let y = (packed & 0xFFFF_FFFF).to_u32().to_i32()
+                    let down = (raw.flags & WIN_EV_FLAG_DOWN) != 0
+                    .Some(.MouseButton { button: btn, down: down, x: x, y: y, flags: raw.flags })
+                }
+            }
+        }
+        WIN_EV_MOUSE_WHEEL => {
+            let precise = (raw.flags & WIN_EV_FLAG_PRECISE) != 0
+            .Some(.MouseWheel {
+                delta_y: raw.a.to_i32()
+                delta_x: raw.b.to_i32()
+                precise: precise
+                flags: raw.flags
+            })
+        }
+        WIN_EV_MINIMIZE => .Some(.Minimize)
+        WIN_EV_RESTORE => .Some(.Restore)
+        _ => .None
+    }
+    match kind {
+        .None => .None
+        .Some(k) => .Some(WindowEvent { window: win, timestamp_ns: raw.timestamp_ns, kind: k })
+    }
+}
+
+/// Safe handle wrapper around a host window managed by `WindowAppkitFfi`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Window {
+    priv raw: u64
+}
+
+/// Null window (`0`).
+pub fn Window.null() -> Window {
+    Window { raw: 0 }
+}
+
+/// Wrap an opaque generational handle value.
+pub fn Window.from_raw(raw: u64) -> Window {
+    Window { raw: raw }
+}
+
+/// Return the underlying opaque 64-bit generational handle.
+pub fn Window.raw(w: Window) -> u64 {
+    w.raw
+}
+
+/// Return the typed `WindowHandle`.
+pub fn Window.handle(w: Window) -> WindowHandle {
+    WindowHandle.from_raw(w.raw)
+}
+
+/// Return `true` if this window holds the null handle.
+pub fn Window.is_null(w: Window) -> bool {
+    w.raw == 0
+}
+
+/// Create a new host window (main thread only, requires a GUI session).
+pub fn Window.create(config: WindowConfig) -> Window needs { WindowAppkitFfi } fails { WindowError } {
+    validate_title(config.title)?
+    provide { std.mem.Arena } {
+        let title_ptr: u64 = if config.title.is_empty() {
+            0
+        } else {
+            let cs = try { std.ffi.CStr.from_str(config.title)? } catch {
+                std.Malformed { .. } => fail .InvalidArgument
+            }
+            cs.as_ptr()
+        }
+        let desc = WinDesc {
+            width: config.width
+            height: config.height
+            x: config.x
+            y: config.y
+            flags: config.flags.bits
+            reserved: 0
+            title_utf8: title_ptr
+            title_len: config.title.len()
+        }
+        let out_handle: u64 = 0
+        check_rc(WindowAppkitFfi.create(desc, mut out_handle))?
+        Window { raw: out_handle }
+    }
+}
+
+/// Destroy this window and retire its generational handle (main thread only).
+pub fn Window.destroy(w: Window) needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.destroy(w.raw))?
+}
+
+/// Update the window title (UTF-8, no interior NUL bytes, max 4096 bytes).
+pub fn Window.set_title(w: Window, title: str) needs { WindowAppkitFfi } fails { WindowError } {
+    validate_title(title)?
+    if title.is_empty() {
+        let empty: [u8; 1] = [0]
+        check_rc(WindowAppkitFfi.set_title(w.raw, empty, 0))?
+    } else {
+        let bytes = std.bytes.of_str(title)
+        check_rc(WindowAppkitFfi.set_title(w.raw, bytes, bytes.len().to_u32()))?
+    }
+}
+
+/// Show (`true`) or hide (`false`) the window.
+pub fn Window.set_visible(w: Window, visible: bool) needs { WindowAppkitFfi } fails { WindowError } {
+    let flag: i32 = if visible { 1 } else { 0 }
+    check_rc(WindowAppkitFfi.set_visible(w.raw, flag))?
+}
+
+/// Resize the window's logical client content area.
+pub fn Window.set_size(w: Window, width: u32, height: u32) needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.set_size(w.raw, width, height))?
+}
+
+/// Enter (`true`) or leave (`false`) borderless fullscreen without altering display modes.
+pub fn Window.set_fullscreen(w: Window, fullscreen: bool) needs { WindowAppkitFfi } fails { WindowError } {
+    let flag: i32 = if fullscreen { 1 } else { 0 }
+    check_rc(WindowAppkitFfi.set_fullscreen(w.raw, flag))?
+}
+
+/// Lock (`true`) or unlock (`false`) the cursor (hide + mouse disassociation).
+pub fn Window.set_cursor_lock(w: Window, locked: bool) needs { WindowAppkitFfi } fails { WindowError } {
+    let flag: i32 = if locked { 1 } else { 0 }
+    check_rc(WindowAppkitFfi.set_cursor_lock(w.raw, flag))?
+}
+
+/// Query the window's current metrics (thread-safe).
+pub fn Window.metrics(w: Window) -> WindowMetrics needs { WindowAppkitFfi } fails { WindowError } {
+    let raw = WinMetrics.zero()
+    check_rc(WindowAppkitFfi.get_metrics(w.raw, mut raw))?
+    WindowMetrics.from_raw(raw)
+}
+
+/// Return the unretained `CAMetalLayer *` pointer as an opaque `u64` (thread-safe).
+/// The pointer remains valid only while this window stays alive.
+pub fn Window.metal_layer(w: Window) -> u64 needs { WindowAppkitFfi } fails { WindowError } {
+    let layer_ptr: u64 = 0
+    check_rc(WindowAppkitFfi.metal_layer(w.raw, mut layer_ptr))?
+    layer_ptr
+}
+
+/// Result of draining decoded events from the native bridge ring.
+pub struct PollResult {
+    pub events: Vec<WindowEvent>
+    pub dropped: u64
+}
+
+/// Result of draining raw `WinEvent` records from the native bridge ring.
+pub struct RawPollResult {
+    pub events: Vec<WinEvent>
+    pub dropped: u64
+}
+
+/// Return the native bridge ABI version (expected `1`).
+pub fn abi_version() -> u32 needs { WindowAppkitFfi } {
+    WindowAppkitFfi.abi_version()
+}
+
+/// Return `true` when the current process is attached to a macOS GUI console
+/// session. Safe over headless SSH; does not initialize `NSApplication`.
+pub fn has_gui_session() -> bool needs { WindowAppkitFfi } {
+    WindowAppkitFfi.has_gui_session() != 0
+}
+
+/// Return `true` when called on the process main thread.
+pub fn is_main_thread() -> bool needs { WindowAppkitFfi } {
+    WindowAppkitFfi.is_main_thread() != 0
+}
+
+/// Non-blockingly drain up to `max_events` `NSEvent`s into the native event ring
+/// (main thread only, requires a GUI session).
+pub fn pump_events(max_events: u32) needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.pump_events(max_events))?
+}
+
+/// Drain up to `max_events` raw `WinEvent`s from the native event ring (thread-safe).
+pub fn poll_raw_events(max_events: u32) -> RawPollResult needs { WindowAppkitFfi } fails { WindowError } {
+    let out_count: u32 = 0
+    let out_dropped: u64 = 0
+    if max_events == 0 {
+        let dummy: [WinEvent; 1] = [WinEvent.zero()]
+        check_rc(WindowAppkitFfi.poll_events(mut dummy, 0, mut out_count, mut out_dropped))?
+        return RawPollResult { events: [], dropped: out_dropped }
+    }
+    let cap64 = max_events.to_u64()
+    let buf: Vec<WinEvent> = Vec.with_capacity(cap64)
+    for _ in 0u64..cap64 {
+        buf.push(WinEvent.zero())
+    }
+    check_rc(WindowAppkitFfi.poll_events(mut buf, max_events, mut out_count, mut out_dropped))?
+    let count64 = out_count.to_u64()
+    let events: Vec<WinEvent> = Vec.with_capacity(count64)
+    for i in 0u64..count64 {
+        events.push(buf[i])
+    }
+    RawPollResult { events: events, dropped: out_dropped }
+}
+
+/// Drain up to `max_events` decoded `WindowEvent`s from the native event ring (thread-safe).
+pub fn poll_events(max_events: u32) -> PollResult needs { WindowAppkitFfi } fails { WindowError } {
+    let raw = poll_raw_events(max_events)?
+    let out: Vec<WindowEvent> = Vec.with_capacity(raw.events.len())
+    for i in 0u64..raw.events.len() {
+        if WindowEvent.from_raw(raw.events[i]) is .Some(ev) {
+            out.push(ev)
+        }
+    }
+    PollResult { events: out, dropped: raw.dropped }
+}
+
+/// Push a synthetic raw event directly into the native ring buffer (thread-safe).
+pub fn push_synthetic_event(ev: WinEvent) needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.push_synthetic_event(ev))?
+}
+
+/// Owns the set of open window handles and provides deterministic `.close_all()`.
+pub struct WindowHost {
+    priv open: Set<u64>
+}
+
+/// Create an empty `WindowHost`.
+pub fn WindowHost.new() -> WindowHost {
+    WindowHost { open: Set.new() }
+}
+
+/// Number of currently tracked open windows.
+pub fn WindowHost.len(host: WindowHost) -> u64 {
+    host.open.len()
+}
+
+/// Return `true` when no windows are tracked.
+pub fn WindowHost.is_empty(host: WindowHost) -> bool {
+    host.open.len() == 0
+}
+
+/// Return `true` when `w` is tracked by `host`.
+pub fn WindowHost.contains(host: WindowHost, w: Window) -> bool {
+    host.open.contains(w.raw)
+}
+
+/// Create a window and track it in `host`.
+pub fn WindowHost.create(mut host: WindowHost, config: WindowConfig) -> Window needs { WindowAppkitFfi } fails { WindowError } {
+    let w = Window.create(config)?
+    let _ = host.open.insert(w.raw)
+    w
+}
+
+/// Destroy `w` and remove it from `host`'s tracked set.
+pub fn WindowHost.destroy(mut host: WindowHost, w: Window) needs { WindowAppkitFfi } fails { WindowError } {
+    let res = try w.destroy()
+    match res {
+        .Ok(_) => {
+            let _ = host.open.remove(w.raw)
+        }
+        .Err(e) => {
+            if e == .NotFound {
+                let _ = host.open.remove(w.raw)
+            }
+            fail e
+        }
+    }
+}
+
+/// Destroy every tracked window, returning the number closed.
+/// If any destruction fails (other than `.NotFound`), remaining windows are
+/// still attempted and the first error is returned.
+pub fn WindowHost.close_all(mut host: WindowHost) -> u64 needs { WindowAppkitFfi } fails { WindowError } {
+    let snapshot: Vec<u64> = Vec.with_capacity(host.open.len())
+    for raw in host.open.items_view() {
+        snapshot.push(raw)
+    }
+    let closed: u64 = 0
+    let first_err: Option<WindowError> = .None
+    for i in 0u64..snapshot.len() {
+        let raw = snapshot[i]
+        let res = try Window.from_raw(raw).destroy()
+        match res {
+            .Ok(_) => {
+                let _ = host.open.remove(raw)
+                closed += 1
+            }
+            .Err(e) => {
+                if e == .NotFound {
+                    let _ = host.open.remove(raw)
+                } else if first_err is .None {
+                    first_err = .Some(e)
+                }
+            }
+        }
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+    closed
+}
+
+/// Pump native events into the ring via `host`.
+pub fn WindowHost.pump_events(_host: WindowHost, max_events: u32) needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.pump_events(max_events))?
+}
+
+/// Poll decoded events from the ring via `host`.
+pub fn WindowHost.poll_events(_host: WindowHost, max_events: u32) -> PollResult needs { WindowAppkitFfi } fails { WindowError } {
+    win32_window.poll_events(max_events)?
+}
+
+// ---------------------------------------------------------------------------
+// DPI / Retina scaling math (overflow-checked)
+// ---------------------------------------------------------------------------
+
+priv fn scale_mul_div_round(value: u32, num: u32, den: u32) -> u32 fails { WindowError } {
+    if den == 0 {
+        fail .InvalidArgument
+    }
+    let num64 = num.to_u64()
+    let den64 = den.to_u64()
+    let prod = value.to_u64() * num64
+    let rounded = (prod + (den64 / 2)) / den64
+    if rounded > MAX_U32_U64 {
+        fail .Overflow
+    }
+    rounded.to_u32()
+}
+
+/// Convert a rational scale factor (`scale_num / scale_den`) into rounded Win32
+/// DPI (`96` at `1/1`, `192` at `2/1`). Rejects zero numerator or denominator.
+pub fn scale_to_dpi(scale_num: u32, scale_den: u32) -> u32 fails { WindowError } {
+    if scale_num == 0 || scale_den == 0 {
+        fail .InvalidArgument
+    }
+    scale_mul_div_round(BASE_DPI, scale_num, scale_den)?
+}
+
+/// Convert a logical point dimension to backing pixels using `scale_num / scale_den`.
+pub fn logical_to_backing(logical: u32, scale_num: u32, scale_den: u32) -> u32 fails { WindowError } {
+    scale_mul_div_round(logical, scale_num, scale_den)?
+}
+
+/// Convert a backing pixel dimension to logical points using `scale_num / scale_den`.
+pub fn backing_to_logical(backing: u32, scale_num: u32, scale_den: u32) -> u32 fails { WindowError } {
+    if scale_num == 0 {
+        fail .InvalidArgument
+    }
+    scale_mul_div_round(backing, scale_den, scale_num)?
+}
+
+// ---------------------------------------------------------------------------
+// Pure bounded FIFO EventRing (drop-oldest on overflow, monotonic drop count)
+// ---------------------------------------------------------------------------
+
+/// Bounded pure-Blood FIFO ring buffer of `WindowEvent`s.
+/// Pushing while full drops the oldest entry and increments `dropped()`.
+pub struct EventRing {
+    priv buf: Vec<WindowEvent>
+    priv cap: u64
+    priv head: u64
+    priv count: u64
+    priv dropped_count: u64
+}
+
+/// Allocate an `EventRing` with `capacity >= 1`.
+pub fn EventRing.new(capacity: u64) -> EventRing fails { WindowError } {
+    if capacity == 0 {
+        fail .InvalidArgument
+    }
+    EventRing {
+        buf: Vec.with_capacity(capacity)
+        cap: capacity
+        head: 0
+        count: 0
+        dropped_count: 0
+    }
+}
+
+/// Maximum number of queued events before the oldest entry is evicted.
+pub fn EventRing.capacity(r: EventRing) -> u64 {
+    r.cap
+}
+
+/// Current number of queued events.
+pub fn EventRing.len(r: EventRing) -> u64 {
+    r.count
+}
+
+/// Return `true` when zero events are queued.
+pub fn EventRing.is_empty(r: EventRing) -> bool {
+    r.count == 0
+}
+
+/// Return `true` when `len() == capacity()`.
+pub fn EventRing.is_full(r: EventRing) -> bool {
+    r.count == r.cap
+}
+
+/// Monotonic total count of events evicted due to overflow.
+pub fn EventRing.dropped(r: EventRing) -> u64 {
+    r.dropped_count
+}
+
+/// Append `ev`, evicting the oldest queued event when full.
+pub fn EventRing.push(mut r: EventRing, ev: WindowEvent) {
+    if r.count == r.cap {
+        let _ = r.buf.replace(r.head, ev) ?? ev
+        r.head = (r.head + 1) % r.cap
+        r.dropped_count += 1
+        return
+    }
+    let tail = (r.head + r.count) % r.cap
+    if tail < r.buf.len() {
+        let _ = r.buf.replace(tail, ev) ?? ev
+    } else {
+        r.buf.push(ev)
+    }
+    r.count += 1
+}
+
+/// Remove and return the oldest queued event, or `.None` if empty.
+pub fn EventRing.pop(mut r: EventRing) -> Option<WindowEvent> {
+    if r.count == 0 {
+        return .None
+    }
+    let ev = r.buf[r.head]
+    r.head = (r.head + 1) % r.cap
+    r.count -= 1
+    .Some(ev)
+}
+
+/// Inspect the oldest queued event without removing it.
+pub fn EventRing.peek(r: EventRing) -> Option<WindowEvent> {
+    if r.count == 0 {
+        return .None
+    }
+    .Some(r.buf[r.head])
+}
+
+/// Remove and return up to `max_count` events in FIFO order.
+pub fn EventRing.drain(mut r: EventRing, max_count: u64) -> Vec<WindowEvent> {
+    let take = if max_count < r.count { max_count } else { r.count }
+    let out: Vec<WindowEvent> = Vec.with_capacity(take)
+    for _ in 0u64..take {
+        if r.pop() is .Some(ev) {
+            out.push(ev)
+        }
+    }
+    out
+}
+
+/// Discard all queued events while preserving the monotonic `dropped()` counter.
+pub fn EventRing.clear(mut r: EventRing) {
+    r.buf.clear()
+    r.head = 0
+    r.count = 0
+}
+
+// ---------------------------------------------------------------------------
+// WindowEvent -> Win32 WM_* message tuple translation
+// ---------------------------------------------------------------------------
+
+/// Win32 `(msg, wparam, lparam)` tuple suitable for `win32-user-gdi-advapi`.
+@derive(Copy, Eq, Show)
+pub struct Win32Message {
+    pub msg: u32
+    pub wparam: u64
+    pub lparam: u64
+}
+
+priv fn pack_u16_pair(lo: u32, hi: u32) -> u64 {
+    ((hi & 0xFFFF).to_u64() << 16) | (lo & 0xFFFF).to_u64()
+}
+
+/// Translate a `WindowEvent` into a Win32 `(msg, wparam, lparam)` tuple.
+/// Returns `.None` for `MouseRawDelta` (consumed via `WM_INPUT`), unmapped
+/// keycodes, or zero-delta wheel events.
+pub fn event_to_win32(ev: WindowEvent) -> Option<Win32Message> {
+    match ev.kind {
+        .Close => .Some(Win32Message { msg: WM_CLOSE, wparam: 0, lparam: 0 })
+        .Resize { width, height } => .Some(Win32Message {
+            msg: WM_SIZE
+            wparam: SIZE_RESTORED
+            lparam: pack_u16_pair(width, height)
+        })
+        .Move { x, y } => .Some(Win32Message {
+            msg: WM_MOVE
+            wparam: 0
+            lparam: pack_u16_pair(x.to_u32(), y.to_u32())
+        })
+        .FocusGained => .Some(Win32Message { msg: WM_SETFOCUS, wparam: 0, lparam: 0 })
+        .FocusLost => .Some(Win32Message { msg: WM_KILLFOCUS, wparam: 0, lparam: 0 })
+        .DpiChanged { dpi, .. } => .Some(Win32Message {
+            msg: WM_DPICHANGED
+            wparam: pack_u16_pair(dpi, dpi)
+            lparam: 0
+        })
+        .KeyDown { keycode, repeat, .. } => {
+            let m = map_mac_keycode(keycode)
+            if !m.is_mapped() {
+                .None
+            } else {
+                .Some(Win32Message {
+                    msg: WM_KEYDOWN
+                    wparam: m.vk.to_u64()
+                    lparam: encode_win32_key_lparam(1, m.scancode, KeyLparamFlags {
+                        extended: m.extended
+                        prev_down: repeat
+                        transition: false
+                    })
+                })
+            }
+        }
+        .KeyUp { keycode, .. } => {
+            let m = map_mac_keycode(keycode)
+            if !m.is_mapped() {
+                .None
+            } else {
+                .Some(Win32Message {
+                    msg: WM_KEYUP
+                    wparam: m.vk.to_u64()
+                    lparam: encode_win32_key_lparam(1, m.scancode, KeyLparamFlags {
+                        extended: m.extended
+                        prev_down: true
+                        transition: true
+                    })
+                })
+            }
+        }
+        .Char { code_unit, repeat, .. } => .Some(Win32Message {
+            msg: WM_CHAR
+            wparam: (code_unit & 0xFFFF).to_u64()
+            lparam: encode_win32_key_lparam(1, 0, KeyLparamFlags {
+                extended: false
+                prev_down: repeat
+                transition: false
+            })
+        })
+        .MouseMove { x, y, flags } => .Some(Win32Message {
+            msg: WM_MOUSEMOVE
+            wparam: event_flags_to_mk(flags).to_u64()
+            lparam: pack_u16_pair(x.to_u32(), y.to_u32())
+        })
+        .MouseRawDelta { .. } => .None
+        .MouseButton { button, down, x, y, flags } => {
+            let mk = event_flags_to_mk(flags)
+            let lp = pack_u16_pair(x.to_u32(), y.to_u32())
+            match button {
+                .Left => .Some(Win32Message {
+                    msg: if down { WM_LBUTTONDOWN } else { WM_LBUTTONUP }
+                    wparam: mk.to_u64()
+                    lparam: lp
+                })
+                .Right => .Some(Win32Message {
+                    msg: if down { WM_RBUTTONDOWN } else { WM_RBUTTONUP }
+                    wparam: mk.to_u64()
+                    lparam: lp
+                })
+                .Middle => .Some(Win32Message {
+                    msg: if down { WM_MBUTTONDOWN } else { WM_MBUTTONUP }
+                    wparam: mk.to_u64()
+                    lparam: lp
+                })
+                .X1 => .Some(Win32Message {
+                    msg: if down { WM_XBUTTONDOWN } else { WM_XBUTTONUP }
+                    wparam: pack_u16_pair(mk, XBUTTON1)
+                    lparam: lp
+                })
+                .X2 => .Some(Win32Message {
+                    msg: if down { WM_XBUTTONDOWN } else { WM_XBUTTONUP }
+                    wparam: pack_u16_pair(mk, XBUTTON2)
+                    lparam: lp
+                })
+            }
+        }
+        .MouseWheel { delta_y, delta_x, flags, .. } => {
+            let mk = event_flags_to_mk(flags)
+            if delta_y != 0 {
+                .Some(Win32Message {
+                    msg: WM_MOUSEWHEEL
+                    wparam: pack_u16_pair(mk, delta_y.to_u32())
+                    lparam: 0
+                })
+            } else if delta_x != 0 {
+                .Some(Win32Message {
+                    msg: WM_MOUSEHWHEEL
+                    wparam: pack_u16_pair(mk, delta_x.to_u32())
+                    lparam: 0
+                })
+            } else {
+                .None
+            }
+        }
+        .Minimize => .Some(Win32Message { msg: WM_SIZE, wparam: SIZE_MINIMIZED, lparam: 0 })
+        .Restore => .Some(Win32Message { msg: WM_SIZE, wparam: SIZE_RESTORED, lparam: 0 })
+    }
+}

@@ -1,0 +1,195 @@
+/// Raw flat C-ABI declarations, constants, and zero-padding `@repr(C, nopad)`
+/// structs bound to `native/window_appkit.m`.
+///
+/// Consumers in other workspace packages must set `allow_ffi: true` on their
+/// `win32_window` dependency and wire `provide { WindowAppkitFfi } { ... }`.
+namespace win32_window
+
+/// Native bridge ABI version.
+pub const WIN_ABI_VERSION: u32 = 1
+
+// Native bridge status codes (mirror `native/window_appkit.h`).
+pub const WIN_OK: i32 = 0
+pub const WIN_ERR_INVALID: i32 = -1
+pub const WIN_ERR_NOT_FOUND: i32 = -2
+pub const WIN_ERR_NOT_MAIN_THREAD: i32 = -3
+pub const WIN_ERR_NO_GUI: i32 = -4
+pub const WIN_ERR_UNSUPPORTED: i32 = -5
+pub const WIN_ERR_OOM: i32 = -6
+pub const WIN_ERR_FULL: i32 = -7
+pub const WIN_ERR_OBJC: i32 = -8
+
+// Window creation flag bits (`WinDesc.flags`).
+pub const WIN_FLAG_RESIZABLE: u32 = 1
+pub const WIN_FLAG_BORDERLESS: u32 = 2
+pub const WIN_FLAG_FULLSCREEN: u32 = 4
+pub const WIN_FLAG_HIDDEN: u32 = 8
+pub const WIN_FLAG_HIGH_DPI: u32 = 16
+pub const WIN_FLAG_HAS_POS: u32 = 32
+
+// Event kind discriminants (`WinEvent.kind`).
+pub const WIN_EV_NONE: u32 = 0
+pub const WIN_EV_CLOSE: u32 = 1
+pub const WIN_EV_RESIZE: u32 = 2
+pub const WIN_EV_MOVE: u32 = 3
+pub const WIN_EV_FOCUS_GAINED: u32 = 4
+pub const WIN_EV_FOCUS_LOST: u32 = 5
+pub const WIN_EV_DPI_CHANGED: u32 = 6
+pub const WIN_EV_KEY_DOWN: u32 = 7
+pub const WIN_EV_KEY_UP: u32 = 8
+pub const WIN_EV_CHAR: u32 = 9
+pub const WIN_EV_MOUSE_MOVE: u32 = 10
+pub const WIN_EV_MOUSE_RAW_DELTA: u32 = 11
+pub const WIN_EV_MOUSE_BUTTON: u32 = 12
+pub const WIN_EV_MOUSE_WHEEL: u32 = 13
+pub const WIN_EV_MINIMIZE: u32 = 14
+pub const WIN_EV_RESTORE: u32 = 15
+
+// Event flag bits (`WinEvent.flags`).
+pub const WIN_EV_FLAG_REPEAT: u32 = 1
+pub const WIN_EV_FLAG_DOWN: u32 = 1
+pub const WIN_EV_FLAG_PRECISE: u32 = 1
+pub const WIN_EV_FLAG_DOUBLE_CLICK: u32 = 2
+
+pub const WIN_EV_MOD_SHIFT: u32 = 0x0100
+pub const WIN_EV_MOD_CTRL: u32 = 0x0200
+pub const WIN_EV_MOD_ALT: u32 = 0x0400
+pub const WIN_EV_MOD_SUPER: u32 = 0x0800
+pub const WIN_EV_MOD_CAPS: u32 = 0x1000
+
+pub const WIN_EV_BTN_LEFT: u32 = 0x0001_0000
+pub const WIN_EV_BTN_RIGHT: u32 = 0x0002_0000
+pub const WIN_EV_BTN_MIDDLE: u32 = 0x0004_0000
+pub const WIN_EV_BTN_X1: u32 = 0x0008_0000
+pub const WIN_EV_BTN_X2: u32 = 0x0010_0000
+
+// Mouse button payload indices (`WIN_EV_MOUSE_BUTTON`, field `a`).
+pub const WIN_BTN_LEFT: u8 = 0
+pub const WIN_BTN_RIGHT: u8 = 1
+pub const WIN_BTN_MIDDLE: u8 = 2
+pub const WIN_BTN_X1: u8 = 3
+pub const WIN_BTN_X2: u8 = 4
+
+// Native bridge limits.
+pub const WIN_MAX_DIM: u32 = 65_535
+pub const WIN_MAX_TITLE_LEN: u32 = 4096
+pub const WIN_EVENT_RING_CAP: u32 = 1024
+
+/// Window creation descriptor (`AspfWinDesc`, 40 B, align 8, zero padding).
+/// `title_utf8` holds a `const uint8_t *` address valid for the duration of
+/// `WindowAppkitFfi.create`, or `0` when `title_len == 0`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct WinDesc {
+    pub width: u32
+    pub height: u32
+    pub x: i32
+    pub y: i32
+    pub flags: u32
+    pub reserved: u32
+    pub title_utf8: u64
+    pub title_len: u64
+}
+
+/// Construct a zeroed `WinDesc`.
+pub fn WinDesc.zero() -> WinDesc {
+    WinDesc {
+        width: 0
+        height: 0
+        x: 0
+        y: 0
+        flags: 0
+        reserved: 0
+        title_utf8: 0
+        title_len: 0
+    }
+}
+
+/// Window geometry and state snapshot (`AspfWinMetrics`, 48 B, align 4, zero padding).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct WinMetrics {
+    pub client_w: u32
+    pub client_h: u32
+    pub backing_w: u32
+    pub backing_h: u32
+    pub scale_num: u32
+    pub scale_den: u32
+    pub dpi: u32
+    pub is_focused: u32
+    pub is_minimized: u32
+    pub is_fullscreen: u32
+    pub is_visible: u32
+    pub reserved: u32
+}
+
+/// Construct a zeroed `WinMetrics`.
+pub fn WinMetrics.zero() -> WinMetrics {
+    WinMetrics {
+        client_w: 0
+        client_h: 0
+        backing_w: 0
+        backing_h: 0
+        scale_num: 0
+        scale_den: 0
+        dpi: 0
+        is_focused: 0
+        is_minimized: 0
+        is_fullscreen: 0
+        is_visible: 0
+        reserved: 0
+    }
+}
+
+/// Fixed-size raw event record (`AspfWinEvent`, 40 B, align 8, zero padding).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct WinEvent {
+    pub window_handle: u64
+    pub kind: u32
+    pub flags: u32
+    pub a: i64
+    pub b: i64
+    pub timestamp_ns: u64
+}
+
+/// Construct a zeroed `WinEvent`.
+pub fn WinEvent.zero() -> WinEvent {
+    WinEvent {
+        window_handle: 0
+        kind: WIN_EV_NONE
+        flags: 0
+        a: 0
+        b: 0
+        timestamp_ns: 0
+    }
+}
+
+/// Flat C-ABI service wrapping `native/window_appkit.m`.
+///
+/// Marked `shareable` because every symbol is safe to invoke from any thread:
+/// the handle table and event ring are mutex-protected, and main-thread-only
+/// AppKit calls reject off-main-thread callers with `WIN_ERR_NOT_MAIN_THREAD`
+/// without blocking on `dispatch_get_main_queue()`.
+pub shareable extern service WindowAppkitFfi {
+    fn abi_version() -> u32 = "aspf_win_abi_version"
+    fn has_gui_session() -> i32 = "aspf_win_has_gui_session"
+    fn is_main_thread() -> i32 = "aspf_win_is_main_thread"
+
+    fn create(desc: WinDesc, mut out_handle: u64) -> i32 = "aspf_win_create"
+    fn destroy(handle: u64) -> i32 = "aspf_win_destroy"
+
+    fn set_title(handle: u64, @ptr title_utf8: [u8], title_len: u32) -> i32 = "aspf_win_set_title"
+    fn set_visible(handle: u64, visible: i32) -> i32 = "aspf_win_set_visible"
+    fn set_size(handle: u64, width: u32, height: u32) -> i32 = "aspf_win_set_size"
+    fn set_fullscreen(handle: u64, fullscreen: i32) -> i32 = "aspf_win_set_fullscreen"
+    fn set_cursor_lock(handle: u64, locked: i32) -> i32 = "aspf_win_set_cursor_lock"
+    fn get_metrics(handle: u64, mut out_metrics: WinMetrics) -> i32 = "aspf_win_get_metrics"
+    fn metal_layer(handle: u64, mut out_layer_ptr: u64) -> i32 = "aspf_win_metal_layer"
+
+    fn pump_events(max_events: u32) -> i32 = "aspf_win_pump_events"
+    fn poll_events(
+        @ptr mut out_buf: [WinEvent],
+        cap: u32,
+        mut out_count: u32,
+        mut out_dropped: u64,
+    ) -> i32 = "aspf_win_poll_events"
+    fn push_synthetic_event(ev: WinEvent) -> i32 = "aspf_win_push_synthetic_event"
+}
