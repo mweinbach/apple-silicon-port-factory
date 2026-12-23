@@ -1,0 +1,2841 @@
+/// Clean-room MIT/Apache-2.0 implementation of all 80 `bink2w64.dll` exports
+/// listed in `db/win32_apis.tsv`.
+///
+/// Design invariants:
+/// - Zero process globals and zero new TLS slots; all mutable state lives inside
+///   caller-owned `Bink2State`.
+/// - Zero framework dependencies (no hardware video decoder is linked). `KB2f`..`KB2n`
+///   integer-path frames decode directly via `bink2_codec.decode_frame_slices`.
+///   `KB2v` HEVC containers and legacy `BIK*` streams are validated and rejected
+///   honestly with descriptive `BinkGetError` messages.
+/// - Strictly VFS-only file loading: when opening a file path or `.srt` subtitle
+///   file, paths are resolved exclusively via `win32_rt_base.Vfs.resolve_case_insensitive`,
+///   checked with `std.sys.Fs.lstat` (must be `.File`), and read with
+///   `std.sys.Fs.read_regular_bounded_nofollow` under a strict byte cap. Raw host
+///   paths bypassing the attached `Vfs` are never read.
+/// - Non-reentrant guest boundary: guest callback pointers (`BinkSetMemory`,
+///   `BinkSetIO`, `BinkSetOSFileCallbacks`) are stored, never invoked directly.
+///   Opens requiring guest I/O callbacks fail honestly; `BinkUtilMalloc` /
+///   `BinkUtilFree` are backed by the state's lazy `GuestHeap`.
+/// - Bink Audio track headers (`max_size`, `type`, `id`) are parsed and exposed
+///   via `BinkGetTrack*` and `BinkOpenTrack`/`BinkCloseTrack` (with `PROT_RW`
+///   40-byte `BINKTRACK` headers). Because `bink2_codec` does not carry a Bink
+///   Audio codec and no LGPL/proprietary audio decoder is linked,
+///   `BinkGetTrackData` honestly returns `0` with an error message.
+/// - Because `caps: []` forbids `.Scheduler`, `BinkDoFrameAsync{,Multi}` decode
+///   synchronously via `bink2_codec` and return `1` only when decode succeeds
+///   (`0` on error/corrupt data), with `BinkDoFrameAsyncWait` returning `1`.
+namespace win32_bink2
+
+// ---------------------------------------------------------------------------
+// Global configuration, sound setup, allocator, error & timer helpers
+// ---------------------------------------------------------------------------
+
+/// `BinkSetMemory(alloc_fn, free_fn)` — record custom guest allocator pointers.
+pub fn bink_set_memory(mut state: Bink2State, alloc_fn: u64, free_fn: u64) {
+    if state.destroyed {
+        return
+    }
+    state.mem_alloc_fn = alloc_fn
+    state.mem_free_fn = free_fn
+}
+
+/// `BinkSetOSFileCallbacks(open_fn, read_fn, seek_fn, close_fn)`.
+pub fn bink_set_os_file_callbacks(
+    mut state: Bink2State,
+    open_fn: u64,
+    read_fn: u64,
+    seek_fn: u64,
+    close_fn: u64,
+) {
+    if state.destroyed {
+        return
+    }
+    state.os_open_fn = open_fn
+    state.os_read_fn = read_fn
+    state.os_seek_fn = seek_fn
+    state.os_close_fn = close_fn
+}
+
+priv fn mark_sound_driver_probe(mut state: Bink2State) -> u64 {
+    if state.destroyed {
+        return 0u64
+    }
+    state.sound_enabled = true
+    1u64
+}
+
+/// `BinkOpenDirectSound(param)` — returns opaque driver sentinel `1`.
+pub fn bink_open_direct_sound(mut state: Bink2State, _param: u64) -> u64 {
+    mark_sound_driver_probe(mut state)
+}
+
+/// `BinkOpenWaveOut(param)` — returns opaque driver sentinel `1`.
+pub fn bink_open_wave_out(mut state: Bink2State, _param: u64) -> u64 {
+    mark_sound_driver_probe(mut state)
+}
+
+/// `BinkOpenXAudio2(param1, param2)` — returns opaque driver sentinel `1`.
+pub fn bink_open_xaudio2(mut state: Bink2State, _param1: u64, _param2: u64) -> u64 {
+    mark_sound_driver_probe(mut state)
+}
+
+/// `BinkOpenXAudio27(param1, param2)` — returns opaque driver sentinel `1`.
+pub fn bink_open_xaudio27(mut state: Bink2State, _param1: u64, _param2: u64) -> u64 {
+    mark_sound_driver_probe(mut state)
+}
+
+/// `BinkOpenXAudio28(param1, param2)` — returns opaque driver sentinel `1`.
+pub fn bink_open_xaudio28(mut state: Bink2State, _param1: u64, _param2: u64) -> u64 {
+    mark_sound_driver_probe(mut state)
+}
+
+/// `BinkOpenXAudio29(param1, param2)` — returns opaque driver sentinel `1`.
+pub fn bink_open_xaudio29(mut state: Bink2State, _param1: u64, _param2: u64) -> u64 {
+    mark_sound_driver_probe(mut state)
+}
+
+/// `BinkFindXAudio2WinDevice(param1, param2)` — returns `NULL` (default endpoint).
+pub fn bink_find_xaudio2_win_device(_param1: u64, _param2: u64) -> u64 {
+    0u64
+}
+
+/// `BinkSetSoundSystem4(open_fn, p1, p2, p3, p4)`.
+pub fn bink_set_sound_system4(
+    mut state: Bink2State,
+    open_fn: u64,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+    p4: u64,
+) -> i32 {
+    if state.destroyed {
+        return 0i32
+    }
+    state.sound_open_fn = open_fn
+    state.sound_params = [p1, p2, p3, p4]
+    state.sound_enabled = open_fn != 0u64
+    1i32
+}
+
+/// `BinkSetSoundSystem2(open_fn, p1, p2)`.
+pub fn bink_set_sound_system2(mut state: Bink2State, open_fn: u64, p1: u64, p2: u64) -> i32 {
+    bink_set_sound_system4(mut state, open_fn, p1, p2, 0u64, 0u64)
+}
+
+/// `BinkSetSoundSystem(open_fn, param)`.
+pub fn bink_set_sound_system(mut state: Bink2State, open_fn: u64, param: u64) -> i32 {
+    bink_set_sound_system4(mut state, open_fn, param, 0u64, 0u64, 0u64)
+}
+
+/// `BinkSetSoundTrack(total_tracks, tracks_va)`.
+pub fn bink_set_sound_track(
+    mut state: Bink2State,
+    total_tracks: u32,
+    tracks_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    let ids: Vec<u32> = Vec.new()
+    if total_tracks > 0u32 && tracks_va != 0u64 {
+        let count = std.num.min(total_tracks, 32u32).to_u64()
+        if checked_va_span(tracks_va, count * 4u64) {
+            for i in 0u64..count {
+                if guest_rd_u32(tracks_va + i * 4u64) is .Some(id) {
+                    ids.push(id)
+                }
+            }
+        }
+    }
+    state.sound_track_sel = move ids
+    state.has_sound_track_sel = true
+}
+
+/// `BinkSetFileOffset(offset)`.
+pub fn bink_set_file_offset(mut state: Bink2State, offset: u64) {
+    if !state.destroyed {
+        state.preopen_file_offset = offset
+    }
+}
+
+/// `BinkSetFrameRate(forcerate, forceratediv)`.
+pub fn bink_set_frame_rate(mut state: Bink2State, force_rate: u32, force_rate_div: u32) {
+    if !state.destroyed {
+        state.preopen_fps_num = force_rate
+        state.preopen_fps_den = force_rate_div
+    }
+}
+
+/// `BinkSetIO(io_open_fn)`.
+pub fn bink_set_io(mut state: Bink2State, io_open_fn: u64) {
+    if !state.destroyed {
+        state.preopen_user_io = io_open_fn
+    }
+}
+
+/// `BinkSetIOSize(iosize)`.
+pub fn bink_set_io_size(mut state: Bink2State, io_size: u32) {
+    if !state.destroyed {
+        state.preopen_io_size = io_size
+    }
+}
+
+/// `BinkSetSimulate(sim)`.
+pub fn bink_set_simulate(mut state: Bink2State, sim: u32) {
+    if !state.destroyed {
+        state.preopen_simulate = sim
+    }
+}
+
+/// `BinkGetError()` — returns `PROT_RW` guest VA of the NUL-terminated error string.
+pub fn bink_get_error(mut state: Bink2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    error_buf_va(mut state)
+}
+
+/// `BinkSetError(err_va)` — copies NUL-terminated guest string into error buffer.
+pub fn bink_set_error(mut state: Bink2State, err_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    if err_va == 0u64 {
+        set_error(mut state, "")
+        return
+    }
+    match (try win32_rt_base.read_cstr_bytes(err_va, ERROR_BUF_CAPACITY - 1u64)) {
+        .Ok(raw) => set_error_bytes(mut state, raw.view_of())
+        .Err(_) => set_error(mut state, "")
+    }
+}
+
+/// `RADTimerRead()` — monotonic millisecond counter backed by `cntvct`/`cntfrq`.
+pub fn rad_timer_read(mut state: Bink2State) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0u32
+    }
+    now_elapsed_ms_u32(mut state)
+}
+
+/// `BinkLogoAddress()` — returns `PROT_RW` guest VA of the synthetic 68-byte `KB2i` stream.
+pub fn bink_logo_address(mut state: Bink2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    logo_buf_va(mut state)
+}
+
+/// `BinkGetPlatformInfo(bink_platform_enum, output_va)` — returns `0` (none).
+pub fn bink_get_platform_info(_platform_enum: i32, _output_va: u64) -> i32 {
+    0i32
+}
+
+/// `BinkFreeGlobals()` — resets pre-open config, async thread flags, and error buffer.
+pub fn bink_free_globals(mut state: Bink2State) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    let _ = bink_wait_stop_async_threads_multi(mut state, 0u64, 0i32)
+    state.mem_alloc_fn = 0u64
+    state.mem_free_fn = 0u64
+    state.os_open_fn = 0u64
+    state.os_read_fn = 0u64
+    state.os_seek_fn = 0u64
+    state.os_close_fn = 0u64
+    state.preopen_file_offset = 0u64
+    state.preopen_fps_num = 0u32
+    state.preopen_fps_den = 0u32
+    state.preopen_user_io = 0u64
+    state.preopen_io_size = 0u32
+    state.preopen_simulate = 0u32
+    state.sound_track_sel.clear()
+    state.has_sound_track_sel = false
+    set_error(mut state, "")
+}
+
+// ---------------------------------------------------------------------------
+// Utility CPU, memory allocator, reentrant mutexes & async thread pool
+// ---------------------------------------------------------------------------
+
+/// `BinkUtilCPUs()` — returns logical CPU hint (`4`; `caps: []` has no host probe).
+pub fn bink_util_cpus() -> i32 {
+    4i32
+}
+
+/// `BinkUtilMalloc(bytes)` — allocate zeroed guest bytes from `state`'s `GuestHeap`.
+pub fn bink_util_malloc(mut state: Bink2State, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0u64
+    }
+    if bytes > MAX_UTIL_ALLOC_BYTES {
+        set_error(mut state, "BinkUtilMalloc size exceeds maximum allocation cap.")
+        return 0u64
+    }
+    let want = if bytes == 0u64 { 1u64 } else { bytes }
+    let .Some(va) = heap_alloc_bytes(mut state, want) else {
+        set_error(mut state, "BinkUtilMalloc out of memory.")
+        return 0u64
+    }
+    state.util_allocs.insert(va, want)
+    va
+}
+
+/// `BinkUtilFree(ptr)` — free a block previously returned by `BinkUtilMalloc`.
+pub fn bink_util_free(mut state: Bink2State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr == 0u64 {
+        return
+    }
+    if state.util_allocs.remove(ptr).is_some() {
+        let _ = heap_free_bytes(mut state, ptr)
+    }
+}
+
+priv fn lookup_mutex_slot(state: Bink2State, hmutex: u64) -> Option<u64> {
+    if state.destroyed || hmutex == 0u64 {
+        return .None
+    }
+    let .Some(raw) = untag_bink_handle(hmutex) else { return .None }
+    match state.opaque_handles.get(raw) {
+        .Some(entry) => {
+            let copy = entry
+            match copy {
+                .Mutex { slot_va } => .Some(slot_va)
+                .Buffer { info: _ } => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// `BinkUtilMutexCreate()` — allocate a reentrant mutex tagged with `BINK_HANDLE_TAG`.
+pub fn bink_util_mutex_create(mut state: Bink2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0u64
+    }
+    let .Some(slot_va) = heap_alloc_bytes(mut state, win32_rt_base.MUTEX_STATE_SIZE) else {
+        set_error(mut state, "BinkUtilMutexCreate out of memory.")
+        return 0u64
+    }
+    let .Ok(_) = (try win32_rt_base.Mutex.init_at(slot_va, false)) else {
+        let _ = heap_free_bytes(mut state, slot_va)
+        return 0u64
+    }
+    let .Ok(raw) = (try state.opaque_handles.insert(.Mutex, .Mutex { slot_va })) else {
+        let _ = heap_free_bytes(mut state, slot_va)
+        return 0u64
+    }
+    tag_bink_handle(raw)
+}
+
+/// `BinkUtilMutexDestroy(mutex)` — close a mutex handle and release its slot.
+pub fn bink_util_mutex_destroy(mut state: Bink2State, hmutex: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || hmutex == 0u64 {
+        return
+    }
+    let .Some(raw) = untag_bink_handle(hmutex) else { return }
+    let .Some(slot_va) = lookup_mutex_slot(state, hmutex) else { return }
+    if (try state.opaque_handles.close(raw)).is_ok() {
+        let _ = heap_free_bytes(mut state, slot_va)
+    }
+}
+
+/// `BinkUtilMutexLock(mutex)`.
+pub fn bink_util_mutex_lock(state: Bink2State, hmutex: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot_va) = lookup_mutex_slot(state, hmutex) else { return }
+    if (try win32_rt_base.Mutex.from_addr(slot_va)) is .Ok(m) {
+        let _ = m.wait(win32_rt_base.INFINITE)
+    }
+}
+
+/// `BinkUtilMutexLockTimeOut(mutex, ms)` — returns `1` on acquisition, `0` otherwise.
+pub fn bink_util_mutex_lock_timeout(
+    state: Bink2State,
+    hmutex: u64,
+    ms: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot_va) = lookup_mutex_slot(state, hmutex) else { return 0i32 }
+    let .Ok(m) = (try win32_rt_base.Mutex.from_addr(slot_va)) else { return 0i32 }
+    let timeout: u32 = if ms < 0i32 { win32_rt_base.INFINITE } else { ms.cast_unsigned() }
+    match m.wait(timeout) {
+        .Object0(_) | .Abandoned(_) => 1i32
+        _ => 0i32
+    }
+}
+
+/// `BinkUtilMutexUnlock(mutex)`.
+pub fn bink_util_mutex_unlock(state: Bink2State, hmutex: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot_va) = lookup_mutex_slot(state, hmutex) else { return }
+    if (try win32_rt_base.Mutex.from_addr(slot_va)) is .Ok(m) {
+        let _ = (try m.release()).is_ok()
+    }
+}
+
+/// `BinkUtilSoundGlobalLock()`.
+pub fn bink_util_sound_global_lock(mut state: Bink2State) needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = ensure_sound_global_mutex(mut state) else { return }
+    if (try win32_rt_base.Mutex.from_addr(va)) is .Ok(m) {
+        let _ = m.wait(win32_rt_base.INFINITE)
+    }
+}
+
+/// `BinkUtilSoundGlobalUnlock()`.
+pub fn bink_util_sound_global_unlock(state: Bink2State) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || state.sound_global_mutex_va == 0u64 {
+        return
+    }
+    if (try win32_rt_base.Mutex.from_addr(state.sound_global_mutex_va)) is .Ok(m) {
+        let _ = (try m.release()).is_ok()
+    }
+}
+
+/// `BinkStartAsyncThread(thread_num, param)`.
+pub fn bink_start_async_thread(mut state: Bink2State, thread_num: i32, _param_va: u64) -> i32 {
+    if state.destroyed || thread_num < 0i32 {
+        return 0i32
+    }
+    let idx = thread_num.to_u64()
+    if idx >= MAX_ASYNC_THREADS {
+        return 0i32
+    }
+    state.async_states[idx] = ASYNC_RUNNING
+    1i32
+}
+
+/// `BinkRequestStopAsyncThread(thread_num)`.
+pub fn bink_request_stop_async_thread(mut state: Bink2State, thread_num: i32) -> i32 {
+    if state.destroyed || thread_num < 0i32 {
+        return 0i32
+    }
+    let idx = thread_num.to_u64()
+    if idx >= MAX_ASYNC_THREADS {
+        return 0i32
+    }
+    if state.async_states[idx] == ASYNC_RUNNING {
+        state.async_states[idx] = ASYNC_STOP_REQUESTED
+    }
+    1i32
+}
+
+/// `BinkWaitStopAsyncThread(thread_num)`.
+pub fn bink_wait_stop_async_thread(mut state: Bink2State, thread_num: i32) -> i32 {
+    if state.destroyed || thread_num < 0i32 {
+        return 0i32
+    }
+    let idx = thread_num.to_u64()
+    if idx >= MAX_ASYNC_THREADS {
+        return 0i32
+    }
+    state.async_states[idx] = ASYNC_STOPPED
+    1i32
+}
+
+priv fn apply_async_stop_multi(
+    mut state: Bink2State,
+    threads_va: u64,
+    thread_count: i32,
+    wait_stop: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0i32
+    }
+    if threads_va == 0u64 {
+        if thread_count > 0i32 {
+            return 0i32
+        }
+        for i in 0u64..MAX_ASYNC_THREADS {
+            if wait_stop {
+                state.async_states[i] = ASYNC_STOPPED
+            } else if state.async_states[i] == ASYNC_RUNNING {
+                state.async_states[i] = ASYNC_STOP_REQUESTED
+            }
+        }
+        return 1i32
+    }
+    if thread_count <= 0i32 {
+        return 1i32
+    }
+    let count = std.num.min(thread_count.to_u64(), MAX_ASYNC_THREADS)
+    if !checked_va_span(threads_va, count * 4u64) {
+        return 0i32
+    }
+    for i in 0u64..count {
+        let .Some(tid) = guest_rd_u32(threads_va + i * 4u64) else { return 0i32 }
+        let idx = tid.to_u64()
+        if idx < MAX_ASYNC_THREADS {
+            if wait_stop {
+                state.async_states[idx] = ASYNC_STOPPED
+            } else if state.async_states[idx] == ASYNC_RUNNING {
+                state.async_states[idx] = ASYNC_STOP_REQUESTED
+            }
+        }
+    }
+    1i32
+}
+
+/// `BinkRequestStopAsyncThreadsMulti(threads_va, thread_count)`.
+pub fn bink_request_stop_async_threads_multi(
+    mut state: Bink2State,
+    threads_va: u64,
+    thread_count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    apply_async_stop_multi(mut state, threads_va, thread_count, false)
+}
+
+/// `BinkWaitStopAsyncThreadsMulti(threads_va, thread_count)`.
+pub fn bink_wait_stop_async_threads_multi(
+    mut state: Bink2State,
+    threads_va: u64,
+    thread_count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    apply_async_stop_multi(mut state, threads_va, thread_count, true)
+}
+
+// ---------------------------------------------------------------------------
+// Strictly VFS-only bounded file reader
+// ---------------------------------------------------------------------------
+
+priv fn read_vfs_file_bounded(
+    state: Bink2State,
+    win_path: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let vfs_opt = state.vfs
+    match vfs_opt {
+        .None => .None
+        .Some(vfs) => {
+            let .Ok(host_path) = (try vfs.resolve_case_insensitive(win_path)) else {
+                return .None
+            }
+            let .Ok(st) = (try std.sys.Fs.lstat(host_path)) else {
+                return .None
+            }
+            if !(st.kind is .File) {
+                return .None
+            }
+            match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, max_bytes)) {
+                .Ok(b) => .Some(std.bytes.Bytes.into_vec(move b))
+                .Err(_) => .None
+            }
+        }
+    }
+}
+
+priv fn read_vfs_file_with_err(
+    mut state: Bink2State,
+    win_path: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if !state.has_vfs() {
+        set_error(mut state, "No VFS configured; cannot open Bink file path.")
+        return .None
+    }
+    match read_vfs_file_bounded(state, win_path, max_bytes) {
+        .Some(bytes) => .Some(move bytes)
+        .None => {
+            set_error(mut state, "Failed to open regular Bink file through VFS.")
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream reading, container open/close, and frame buffer lifecycle
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct OpenOptionsParsed {
+    file_offset: u64 = 0
+    force_rate: i32 = 0
+    force_rate_div: i32 = 0
+    io_buffer_size: i32 = 0
+    simulate: i32 = 0
+    tot_tracks: u32 = 0
+    track_nums_va: u64 = 0
+    user_open: u64 = 0
+}
+
+priv fn read_open_options(va: u64) -> Option<OpenOptionsParsed> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, BINK_OPEN_OPTIONS_SIZE) {
+        return .None
+    }
+    let raw: [u8; 48] = [0u8; 48]
+    if !guest_read_exact(va, mut raw) {
+        return .None
+    }
+    .Some(OpenOptionsParsed {
+        file_offset: std.bytes.load_u64_le(raw, 0x00u64)
+        force_rate: std.bytes.load_u32_le(raw, 0x08u64).cast_signed()
+        force_rate_div: std.bytes.load_u32_le(raw, 0x0Cu64).cast_signed()
+        io_buffer_size: std.bytes.load_u32_le(raw, 0x10u64).cast_signed()
+        simulate: std.bytes.load_u32_le(raw, 0x14u64).cast_signed()
+        tot_tracks: std.bytes.load_u32_le(raw, 0x1Cu64)
+        track_nums_va: std.bytes.load_u64_le(raw, 0x20u64)
+        user_open: std.bytes.load_u64_le(raw, 0x28u64)
+    })
+}
+
+priv fn read_backing_range(
+    backing: StreamBacking,
+    offset: u64,
+    mut dst: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if n == 0u64 {
+        return true
+    }
+    let .Ok(end) = (try port_bytes.checked_add_u64(offset, n)) else { return false }
+    match backing {
+        .Memory { base_va, len } => {
+            if end > len {
+                return false
+            }
+            let .Ok(src) = (try port_bytes.checked_add_u64(base_va, offset)) else { return false }
+            guest_read_exact(src, mut dst)
+        }
+        .Owned { bytes } => {
+            if end > bytes.len() {
+                return false
+            }
+            for i in 0u64..n {
+                dst[i] = bytes[offset + i]
+            }
+            true
+        }
+    }
+}
+
+priv fn is_bink1_magic(fourcc: u32) -> bool {
+    let b = port_bytes.FourCc.from_u32_le(fourcc).bytes
+    b[0] == 0x42u8 && b[1] == 0x49u8 && b[2] == 0x4Bu8
+}
+
+priv fn free_heap_list(mut state: Bink2State, vas: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vas.len() {
+        let _ = heap_free_bytes(mut state, vas[i])
+    }
+}
+
+priv fn load_i16_le_f32(buf: [u8], off: u64) -> f32 {
+    let raw = std.bytes.load_u16_le(buf, off).to_i32()
+    let signed = if raw >= 32_768i32 { raw - 65_536i32 } else { raw }
+    signed.to_f32()
+}
+
+priv fn compute_plane_dims(width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let yw = (width + 31u32) & ~31u32
+    let yh = (height + 15u32) & ~15u32
+    (yw, yh, yw >> 1, yh >> 1)
+}
+
+priv fn open_from_backing(
+    mut state: Bink2State,
+    move backing: StreamBacking,
+    file_offset: u64,
+    boo_opt: Option<OpenOptionsParsed>,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let backing_len = stream_backing_len(backing)
+    if backing_len < 0x2Cu64 {
+        set_error(mut state, "Truncated Bink header (fewer than 44 bytes).")
+        return 0u64
+    }
+    let raw_hdr: [u8; 44] = [0u8; 44]
+    if !read_backing_range(backing, 0u64, mut raw_hdr) {
+        set_error(mut state, "Failed to read Bink header.")
+        return 0u64
+    }
+    let .Some(hdr) = bink2_codec.Bk2FileHeader.parse(raw_hdr) else {
+        set_error(mut state, "Invalid Bink header.")
+        return 0u64
+    }
+    let fourcc = hdr.fourcc()
+    let is_kb2 = bink2_codec.is_bink2_magic(fourcc)
+    let is_kb2v = bink2_codec.is_kb2v_magic(fourcc)
+    if is_bink1_magic(fourcc) {
+        set_error(mut state, "Unsupported Bink 1 stream; only KB2f..KB2n integer path is supported.")
+        return 0u64
+    }
+    if !is_kb2 && !is_kb2v {
+        set_error(mut state, "Unsupported Bink magic.")
+        return 0u64
+    }
+    let raw_w = hdr.width & 0x7FFFu32
+    let raw_h = hdr.height & 0x7FFFu32
+    if hdr.frames == 0u32 || hdr.frames > MAX_BINK_FRAMES
+        || raw_w == 0u32 || raw_h == 0u32
+        || raw_w > MAX_BINK_DIM || raw_h > MAX_BINK_DIM
+    {
+        set_error(mut state, "Invalid Bink frame count or dimensions.")
+        return 0u64
+    }
+    let file_num_tracks_u32 = hdr.num_tracks & 0x3FFFu32
+    if file_num_tracks_u32 > MAX_BINK_TRACKS {
+        set_error(mut state, "Bink track count exceeds maximum limit.")
+        return 0u64
+    }
+    let .Ok(total_size) = (try port_bytes.checked_add_u64(hdr.file_size_minus_8.to_u64(), 8u64)) else {
+        set_error(mut state, "Bink file size overflows.")
+        return 0u64
+    }
+    if total_size < 0x2Cu64 || total_size > MAX_BINK_MEMORY_BYTES {
+        set_error(mut state, "Bink file size is out of bounds.")
+        return 0u64
+    }
+    let eff_backing = match backing {
+        .Memory { base_va, len: _ } => {
+            if !checked_va_span(base_va, total_size) {
+                set_error(mut state, "Bink in-memory buffer span overflows address space.")
+                return 0u64
+            }
+            StreamBacking.Memory { base_va, len: total_size }
+        }
+        .Owned { bytes } => {
+            if total_size > bytes.len() {
+                set_error(mut state, "Truncated Bink file.")
+                return 0u64
+            }
+            StreamBacking.Owned { bytes: move bytes }
+        }
+    }
+
+    if is_kb2v {
+        if total_size < 0x2Cu64 + bink2_codec.KB2V_META_SIZE {
+            set_error(mut state, "Truncated KB2v HEVC header.")
+            return 0u64
+        }
+        let meta_raw: [u8; 24] = [0u8; 24]
+        if !read_backing_range(eff_backing, 0x2Cu64, mut meta_raw) {
+            set_error(mut state, "Failed to read KB2v HEVC header.")
+            return 0u64
+        }
+        let .Some(meta) = bink2_codec.Kb2vMeta.parse(meta_raw) else {
+            set_error(mut state, "Invalid KB2v HEVC header.")
+            return 0u64
+        }
+        let ps_padded = meta.param_sets_padded_len()
+        let need = 0x2Cu64 + bink2_codec.KB2V_META_SIZE + ps_padded + (hdr.frames.to_u64() + 1u64) * 4u64
+        if need > total_size {
+            set_error(mut state, "Truncated KB2v parameter sets or frame offset table.")
+            return 0u64
+        }
+        set_error(mut state, "KB2v HEVC hardware decode requires VideoToolbox (unavailable in win32_bink2).")
+        return 0u64
+    }
+
+    let width = hdr.display_width()
+    let height = hdr.display_height()
+    let frames = hdr.frames
+    let frames_u64 = frames.to_u64()
+    let num_tracks = file_num_tracks_u32.to_u64()
+
+    let file_fps_num = std.num.max(hdr.fps_num, 1u32)
+    let file_fps_den = std.num.max(hdr.fps_den, 1u32)
+    let fps_num = file_fps_num
+    let fps_den = file_fps_den
+    if (flags & BINKFRAMERATE) != 0u32 {
+        match boo_opt {
+            .Some(b) => {
+                if b.force_rate > 0i32 { fps_num = b.force_rate.cast_unsigned() }
+                if b.force_rate_div > 0i32 { fps_den = b.force_rate_div.cast_unsigned() }
+            }
+            .None => {
+                if state.preopen_fps_num > 0u32 { fps_num = state.preopen_fps_num }
+                if state.preopen_fps_den > 0u32 { fps_den = state.preopen_fps_den }
+            }
+        }
+    }
+
+    let base_open_flags = flags
+    if (base_open_flags & 0x100u32) != 0u32 {
+        base_open_flags = (base_open_flags & ~0x100u32) | BINKNOFRAMEBUFFERS
+    }
+    if !hdr.has_alpha() {
+        base_open_flags &= ~BINKALPHA
+    }
+    let open_flags: u32 = if !hdr.has_hdr() {
+        (hdr.video_flags & 0x0006_0013u32) | (base_open_flags & ~0x04u32)
+    } else {
+        (hdr.video_flags & 0x0006_0013u32) | base_open_flags | 0x04u32
+    }
+
+    let extra_hdr_bytes: u64 = if bink2_codec.has_extended_header(fourcc) {
+        let base = (hdr.video_flags >> 24).to_u64() * 4u64 + 4u64
+        if hdr.has_hdr() {
+            base + 12u64
+        } else if (hdr.video_flags & 0x10000u32) != 0u32 {
+            base + 24u64
+        } else {
+            base
+        }
+    } else {
+        0u64
+    }
+    let tables_off = 0x2Cu64 + extra_hdr_bytes
+    let tables_dwords = num_tracks * 3u64 + frames_u64 + 1u64
+    let .Ok(tables_bytes) = (try port_bytes.checked_mul_u64(tables_dwords, 4u64)) else {
+        set_error(mut state, "Bink offset table size overflow.")
+        return 0u64
+    }
+    let .Ok(tables_end) = (try port_bytes.checked_add_u64(tables_off, tables_bytes)) else {
+        set_error(mut state, "Bink offset table end overflow.")
+        return 0u64
+    }
+    if tables_end > total_size {
+        set_error(mut state, "Truncated Bink extended header or frame offset table.")
+        return 0u64
+    }
+
+    let extra_buf: Vec<u8> = []
+    if extra_hdr_bytes > 0u64 {
+        extra_buf.resize_u8(extra_hdr_bytes, 0u8)
+        let es = extra_buf.view_of_mut()
+        if !read_backing_range(eff_backing, 0x2Cu64, mut es) {
+            set_error(mut state, "Failed to read Bink extended header.")
+            return 0u64
+        }
+    }
+    let tables_raw: Vec<u8> = []
+    tables_raw.resize_u8(tables_bytes, 0u8)
+    let ts = tables_raw.view_of_mut()
+    if !read_backing_range(eff_backing, tables_off, mut ts) {
+        set_error(mut state, "Failed to read Bink frame offset table.")
+        return 0u64
+    }
+
+    let tables_u32: Vec<u32> = Vec.with_capacity(tables_dwords)
+    for i in 0u64..tables_dwords {
+        tables_u32.push(std.bytes.load_u32_le(tables_raw.view_of(), i * 4u64))
+    }
+
+    let tracks: Vec<AudioTrackInfo> = Vec.with_capacity(num_tracks)
+    for i in 0u64..num_tracks {
+        let max_sz = tables_u32[i]
+        let raw_ty = tables_u32[num_tracks + i]
+        let tid = tables_u32[num_tracks * 2u64 + i]
+        tracks.push(AudioTrackInfo {
+            max_size: max_sz
+            raw_type: raw_ty
+            sample_rate: raw_ty & 0xFFFFu32
+            flags: ((raw_ty >> 16) & 0xFFFFu32).to_u16()
+            track_id: tid
+            volume: BINK_UNITY_VOLUME
+            pan: BINK_CENTER_PAN
+        })
+    }
+
+    let fo_base = num_tracks * 3u64
+    let raw_fo: Vec<u32> = Vec.with_capacity(frames_u64 + 1u64)
+    for i in 0u64..=frames_u64 {
+        raw_fo.push(tables_u32[fo_base + i])
+    }
+    let fps_rounded = std.num.max((fps_den >> 1).saturating_add(fps_num) / fps_den, 1u32)
+    let .Some((frame_offsets, highest_rate, _)) = bink2_codec.expand_frame_offsets(
+        frames_u64,
+        raw_fo.view_of(),
+        fps_rounded,
+    ) else {
+        set_error(mut state, "Invalid Bink frame offset table.")
+        return 0u64
+    }
+
+    for i in 0u64..frames_u64 {
+        let s = frame_offsets[i] & ~3u64
+        let e = frame_offsets[i + 1u64] & ~3u64
+        if s < tables_end || e <= s || e > total_size || (e - s) > MAX_PACKET_BYTES {
+            set_error(mut state, "Bink frame offset out of file bounds.")
+            return 0u64
+        }
+    }
+
+    let colorspace: [f32; 16] = DEFAULT_BINK_COLORSPACE
+    if hdr.has_hdr() && extra_buf.len() >= 12u64 {
+        colorspace = [0.0f32; 16]
+        let scale = 1.0f32 / 32767.0f32
+        for i in 0u64..5u64 {
+            colorspace[i] = load_i16_le_f32(extra_buf.view_of(), i * 2u64) * scale
+        }
+        colorspace[5] = load_i16_le_f32(extra_buf.view_of(), 10u64)
+    } else if (hdr.video_flags & 0x10000u32) != 0u32 && extra_buf.len() >= 24u64 {
+        colorspace = [0.0f32; 16]
+        let scale = 1.0f32 / 4096.0f32
+        let s_idx: u64 = 0u64
+        for row in 0u64..4u64 {
+            for col in 0u64..3u64 {
+                colorspace[row * 4u64 + col] = load_i16_le_f32(extra_buf.view_of(), s_idx * 2u64) * scale
+                s_idx += 1u64
+            }
+            colorspace[row * 4u64 + 3u64] = 0.0f32
+        }
+    } else if (open_flags & 0x10u32) != 0u32 {
+        colorspace = bink2_codec.FULLRANGE_BINK_COLORSPACE
+    }
+
+    let open_track_indices: Vec<u32> = Vec.new()
+    if (flags & BINKSNDTRACK) != 0u32 {
+        let req_ids: Vec<u32> = Vec.new()
+        if boo_opt is .Some(b) {
+            if b.tot_tracks > 0u32 && b.track_nums_va != 0u64 {
+                let rc = std.num.min(b.tot_tracks, 32u32).to_u64()
+                if checked_va_span(b.track_nums_va, rc * 4u64) {
+                    for i in 0u64..rc {
+                        if guest_rd_u32(b.track_nums_va + i * 4u64) is .Some(id) {
+                            req_ids.push(id)
+                        }
+                    }
+                }
+            }
+        }
+        if req_ids.is_empty() && state.has_sound_track_sel {
+            for i in 0u64..state.sound_track_sel.len() {
+                req_ids.push(state.sound_track_sel[i])
+            }
+        }
+        for i in 0u64..req_ids.len() {
+            let rid = req_ids[i]
+            for ti in 0u64..tracks.len() {
+                if tracks[ti].track_id == rid {
+                    let ti_u32 = ti.to_u32()
+                    let dup = for k in 0u64..open_track_indices.len() {
+                        if open_track_indices[k] == ti_u32 {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !dup {
+                        open_track_indices.push(ti_u32)
+                    }
+                    break
+                }
+            }
+        }
+    } else if !tracks.is_empty() {
+        open_track_indices.push(0u32)
+    }
+
+    let snd_size: u32 = 0u32
+    for i in 0u64..open_track_indices.len() {
+        let ti = open_track_indices[i].to_u64()
+        snd_size = snd_size.saturating_add(tracks[ti].max_size)
+    }
+
+    let slices = bink2_codec.compute_slices(fourcc, open_flags, width, height)
+    let (ya_w, ya_h, crcb_w, crcb_h) = compute_plane_dims(width, height)
+    let total_fb: i32 = if frames == 1u32 {
+        1i32
+    } else {
+        (((open_flags & 8u32) | 0x10u32) >> 3).cast_signed()
+    }
+    let ya_pitch = (ya_w + 15u32) & ~15u32
+    let crcb_pitch = (crcb_w + 15u32) & ~15u32
+    let has_alpha = (open_flags & BINKALPHA) != 0u32
+    let has_hdr = (open_flags & 0x04u32) != 0u32
+
+    let default_fb = BinkFrameBuffersDesc {
+        total_frames: total_fb
+        ya_width: ya_w
+        ya_height: ya_h
+        crcb_width: crcb_w
+        crcb_height: crcb_h
+        frame_num: 0u32
+        frames: [BinkPlaneSetDesc {}, BinkPlaneSetDesc {}, BinkPlaneSetDesc {}]
+    }
+    let fb_count = std.num.min(total_fb.to_u64(), 3u64)
+    for i in 0u64..fb_count {
+        default_fb.frames[i].y = BinkPlaneDesc { buffer_va: 0u64, allocate: 1i32, buffer_pitch: ya_pitch }
+        default_fb.frames[i].cr = BinkPlaneDesc { buffer_va: 0u64, allocate: 1i32, buffer_pitch: crcb_pitch }
+        default_fb.frames[i].cb = BinkPlaneDesc { buffer_va: 0u64, allocate: 1i32, buffer_pitch: crcb_pitch }
+        if has_alpha {
+            default_fb.frames[i].a = BinkPlaneDesc { buffer_va: 0u64, allocate: 1i32, buffer_pitch: ya_pitch }
+        }
+        if has_hdr {
+            default_fb.frames[i].h = BinkPlaneDesc { buffer_va: 0u64, allocate: 1i32, buffer_pitch: ya_pitch }
+        }
+    }
+
+    let owned_heap_vas: Vec<u64> = Vec.new()
+    let auto_alloc_fb = (flags & BINKNOFRAMEBUFFERS) == 0u32
+    if auto_alloc_fb {
+        let .Some(ya_bytes) = checked_plane_bytes(ya_pitch, ya_h) else {
+            set_error(mut state, "Bink frame buffer luma size overflow.")
+            return 0u64
+        }
+        let .Some(crcb_bytes) = checked_plane_bytes(crcb_pitch, crcb_h) else {
+            set_error(mut state, "Bink frame buffer chroma size overflow.")
+            return 0u64
+        }
+        for i in 0u64..fb_count {
+            let .Some(yv) = heap_alloc_bytes(mut state, ya_bytes) else {
+                free_heap_list(mut state, owned_heap_vas.view_of())
+                set_error(mut state, "Out of memory allocating Bink Y plane.")
+                return 0u64
+            }
+            owned_heap_vas.push(yv)
+            let _ = guest_fill(yv, 0x10u8, ya_bytes)
+            default_fb.frames[i].y.buffer_va = yv
+
+            let .Some(crv) = heap_alloc_bytes(mut state, crcb_bytes) else {
+                free_heap_list(mut state, owned_heap_vas.view_of())
+                set_error(mut state, "Out of memory allocating Bink Cr plane.")
+                return 0u64
+            }
+            owned_heap_vas.push(crv)
+            let _ = guest_fill(crv, 0x80u8, crcb_bytes)
+            default_fb.frames[i].cr.buffer_va = crv
+
+            let .Some(cbv) = heap_alloc_bytes(mut state, crcb_bytes) else {
+                free_heap_list(mut state, owned_heap_vas.view_of())
+                set_error(mut state, "Out of memory allocating Bink Cb plane.")
+                return 0u64
+            }
+            owned_heap_vas.push(cbv)
+            let _ = guest_fill(cbv, 0x80u8, crcb_bytes)
+            default_fb.frames[i].cb.buffer_va = cbv
+
+            if has_alpha {
+                let .Some(av) = heap_alloc_bytes(mut state, ya_bytes) else {
+                    free_heap_list(mut state, owned_heap_vas.view_of())
+                    set_error(mut state, "Out of memory allocating Bink alpha plane.")
+                    return 0u64
+                }
+                owned_heap_vas.push(av)
+                let _ = guest_fill(av, 0xFFu8, ya_bytes)
+                default_fb.frames[i].a.buffer_va = av
+            }
+            if has_hdr {
+                let .Some(hv) = heap_alloc_bytes(mut state, ya_bytes) else {
+                    free_heap_list(mut state, owned_heap_vas.view_of())
+                    set_error(mut state, "Out of memory allocating Bink HDR plane.")
+                    return 0u64
+                }
+                owned_heap_vas.push(hv)
+                default_fb.frames[i].h.buffer_va = hv
+            }
+        }
+    }
+
+    // Populate guest-readable auxiliary arrays referenced by `BINK` header pointers.
+    let fo_bytes = (frames_u64 + 1u64) * 8u64
+    let tr_slots = std.num.max(tracks.len(), 1u64)
+    let ot_slots = std.num.max(open_track_indices.len(), 1u64)
+    let aux_bytes = fo_bytes + (tr_slots * 3u64 + ot_slots) * 4u64
+    let .Some(aux_va) = heap_alloc_bytes(mut state, aux_bytes) else {
+        free_heap_list(mut state, owned_heap_vas.view_of())
+        set_error(mut state, "Out of memory allocating Bink metadata arrays.")
+        return 0u64
+    }
+    owned_heap_vas.push(aux_va)
+    let fo_va = aux_va
+    let t_max_va = fo_va + fo_bytes
+    let t_flg_va = t_max_va + tr_slots * 4u64
+    let t_id_va = t_flg_va + tr_slots * 4u64
+    let ot_va = t_id_va + tr_slots * 4u64
+    for i in 0u64..=frames_u64 {
+        let _ = guest_wr_u64(fo_va + i * 8u64, frame_offsets[i])
+    }
+    for i in 0u64..tracks.len() {
+        let _ = guest_wr_u32(t_max_va + i * 4u64, tracks[i].max_size)
+        let _ = guest_wr_u32(t_flg_va + i * 4u64, tracks[i].raw_type)
+        let _ = guest_wr_u32(t_id_va + i * 4u64, tracks[i].track_id)
+    }
+    for i in 0u64..open_track_indices.len() {
+        let _ = guest_wr_u32(ot_va + i * 4u64, open_track_indices[i])
+    }
+
+    let .Some(hbink_va) = alloc_bink_block_va(mut state) else {
+        free_heap_list(mut state, owned_heap_vas.view_of())
+        set_error(mut state, "Out of memory mapping BINK header page.")
+        return 0u64
+    }
+    let default_fb_va = hbink_va + BINK_DEFAULT_FB_OFF
+    let active_fb_va = if auto_alloc_fb { default_fb_va } else { 0u64 }
+    let _ = write_frame_buffers(default_fb_va, default_fb)
+
+    let simulate_rate: u32 = if (flags & BINKSIMULATE) != 0u32 {
+        match boo_opt {
+            .Some(b) => if b.simulate > 0i32 { b.simulate.cast_unsigned() } else { 0u32 }
+            .None => state.preopen_simulate
+        }
+    } else {
+        0u32
+    }
+    let requested_io: u64 = if (flags & BINKIOSIZE) != 0u32 {
+        match boo_opt {
+            .Some(b) => if b.io_buffer_size > 0i32 { b.io_buffer_size.to_u64() } else { 0u64 }
+            .None => state.preopen_io_size.to_u64()
+        }
+    } else {
+        0u64
+    }
+    let highest_1sec_rate = std.num.max(
+        highest_rate,
+        std.num.max(hdr.largest_frame_size, 65_536u32).to_u64() * 2u64,
+    )
+    let effective_io_size = if requested_io > 0u64 { requested_io } else { highest_1sec_rate }
+    let file_size_u32 = low_u32(std.num.min(total_size, std.u32.MAX.to_u64()))
+    let will_loop = (open_flags & BINKLOOP) != 0u32
+
+    // Write static header fields once; `sync_bink_header` keeps dynamic fields updated.
+    let _ = guest_wr_u32(hbink_va + BINK_OFF_NUM_RECTS, 1u32)
+    let _ = guest_wr_u32(hbink_va + 0x044u64, 1u32)
+    for i in 0u64..16u64 {
+        let _ = guest_wr_u32(hbink_va + BINK_OFF_COLORSPACE + i * 4u64, std.f32.to_bits(colorspace[i]))
+    }
+    let _ = guest_wr_u64(hbink_va + BINK_OFF_FILE_OFFSET, file_offset)
+    let _ = guest_wr_u64(hbink_va + BINK_OFF_HIGHEST_1SEC_RATE, highest_1sec_rate)
+    let _ = guest_wr_u64(hbink_va + BINK_OFF_OPEN_TRACK_IDX_PTR, ot_va)
+    let _ = guest_wr_u64(hbink_va + BINK_OFF_FILE_SIZE_U64, total_size)
+    let _ = guest_wr_u64(hbink_va + BINK_OFF_IO_BUF_SIZE, effective_io_size)
+    let _ = guest_wr_u64(hbink_va + 0x0E0u64, 0x10000u64)
+    let _ = guest_wr_u64(hbink_va + 0x110u64, 0xF000_0000u64)
+    let _ = guest_wr_u32(hbink_va + BINK_OFF_NUM_SLICES, slices.num_slices)
+    for i in 0u64..8u64 {
+        let _ = guest_wr_u32(hbink_va + BINK_OFF_SLICE_ENDS + i * 4u64, slices.slice_ends[i])
+    }
+    let _ = guest_wr_u64(hbink_va + BINK_OFF_FRAME_OFFSETS_PTR, fo_va)
+    let _ = guest_wr_u64(hbink_va + BINK_OFF_TRACK_MAX_SIZES_PTR, t_max_va)
+    let _ = guest_wr_u64(hbink_va + BINK_OFF_TRACK_FLAGS_PTR, t_flg_va)
+    let _ = guest_wr_u64(hbink_va + BINK_OFF_TRACK_IDS_PTR, t_id_va)
+    let _ = guest_wr_u64(hbink_va + BINK_OFF_BIO_BINK_PTR, hbink_va)
+
+    let inst = BinkInstance {
+        va: hbink_va
+        default_fb_va
+        active_fb_va
+        gpu_va: 0u64
+        backing: move eff_backing
+        file_offset
+        fourcc
+        width
+        height
+        frames
+        frame_num: 1u32
+        last_frame_num: 1u32
+        file_fps_num
+        file_fps_den
+        fps_num
+        fps_den
+        read_error: 0u32
+        open_flags
+        video_flags: hdr.video_flags
+        file_size: file_size_u32
+        largest_frame_size: hdr.largest_frame_size
+        snd_size
+        frame_change_pct: 0u32
+        paused: false
+        will_loop
+        video_on: true
+        sound_on: state.sound_enabled
+        bg_io_suspended: 0i32
+        simulate_rate
+        highest_1sec_rate
+        effective_io_size
+        colorspace
+        slices
+        frame_offsets: move frame_offsets
+        tracks: move tracks
+        open_track_indices: move open_track_indices
+        played_frames: 0u32
+        last_decoded_frame: 0u32
+        skipped_frames: 0u32
+        consecutive_skips: 0u32
+        has_playback_start: false
+        playback_start_us: 0u64
+        playback_base_frame: 0u32
+        frame_advance_epoch: 0u64
+        seek_epoch: 0u64
+        cached_packet_frame: 0u32
+        cached_packet_len: 0u64
+        cached_packet_is_key: false
+        cached_video_offset: 0u64
+        cached_packet_buf: []
+        total_audio_decomp_us: 0u64
+        total_video_decomp_us: 0u64
+        total_read_us: 0u64
+        total_blit_us: 0u64
+        total_bytes_read: 0u64
+        timings: Vec.new()
+        subtitles: Vec.new()
+        owned_heap_vas: move owned_heap_vas
+        async_pending: false
+        codec_scratch: bink2_codec.DecodeScratch.new()
+        dst_y: []
+        dst_cr: []
+        dst_cb: []
+        dst_a: []
+        dst_h: []
+        ref_y: []
+        ref_cr: []
+        ref_cb: []
+        ref_a: []
+        ref_h: []
+    }
+    sync_bink_header(inst)
+    set_error(mut state, "")
+    insert_bink_slot(mut state, hbink_va, move inst)
+}
+
+/// `BinkOpenWithOptions(name_va, boo_va, flags)` — open from guest memory
+/// (`BINKFROMMEMORY`) or strictly via `state`'s attached `Vfs`.
+pub fn bink_open_with_options(
+    mut state: Bink2State,
+    name_va: u64,
+    boo_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed {
+        return 0u64
+    }
+    if name_va == 0u64 {
+        set_error(mut state, "Invalid Bink file name.")
+        return 0u64
+    }
+    let boo_opt: Option<OpenOptionsParsed> = if boo_va == 0u64 {
+        .None
+    } else {
+        match read_open_options(boo_va) {
+            .Some(b) => .Some(b)
+            .None => {
+                set_error(mut state, "Failed to read BinkOpenOptions.")
+                return 0u64
+            }
+        }
+    }
+    let file_offset: u64 = if (flags & BINKFILEOFFSET) != 0u32 {
+        match boo_opt {
+            .Some(b) => b.file_offset
+            .None => state.preopen_file_offset
+        }
+    } else {
+        0u64
+    }
+    if (flags & BINKFROMMEMORY) != 0u32 {
+        if !checked_va_span(name_va, 0x2Cu64) {
+            set_error(mut state, "Bink in-memory header address overflow.")
+            return 0u64
+        }
+        return open_from_backing(
+            mut state,
+            StreamBacking.Memory { base_va: name_va, len: 0x2Cu64 },
+            file_offset,
+            boo_opt,
+            flags,
+        )
+    }
+    if (flags & BINKIOPROCESSOR) != 0u32 {
+        set_error(mut state, "Guest user I/O callbacks are not supported.")
+        return 0u64
+    }
+    if state.os_open_fn != 0u64 || state.os_read_fn != 0u64 {
+        set_error(mut state, "Guest OS file callbacks are not supported.")
+        return 0u64
+    }
+    let .Some(path_str) = guest_read_str_a(name_va) else {
+        set_error(mut state, "Invalid Bink file path string.")
+        return 0u64
+    }
+    if path_str.is_empty() {
+        set_error(mut state, "Empty Bink file path.")
+        return 0u64
+    }
+    let .Some(file_bytes) = read_vfs_file_with_err(mut state, path_str, MAX_BINK_FILE_BYTES) else {
+        return 0u64
+    }
+    if file_offset > file_bytes.len() {
+        set_error(mut state, "Bink file offset exceeds file length.")
+        return 0u64
+    }
+    let sliced: Vec<u8> = if file_offset == 0u64 {
+        move file_bytes
+    } else {
+        let rem = file_bytes.len() - file_offset
+        let out: Vec<u8> = Vec.with_capacity(rem)
+        out.push_bytes(file_bytes[file_offset..file_bytes.len()])
+        move out
+    }
+    open_from_backing(
+        mut state,
+        StreamBacking.Owned { bytes: move sliced },
+        file_offset,
+        boo_opt,
+        flags,
+    )
+}
+
+/// `BinkOpen(name_va, flags)`.
+pub fn bink_open(
+    mut state: Bink2State,
+    name_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    bink_open_with_options(mut state, name_va, 0u64, flags)
+}
+
+/// Pure in-memory open helper (does not require `std.sys.Fs`).
+pub fn bink_open_memory(
+    mut state: Bink2State,
+    buf_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0u64
+    }
+    if buf_va == 0u64 || !checked_va_span(buf_va, 0x2Cu64) {
+        set_error(mut state, "Invalid Bink in-memory buffer.")
+        return 0u64
+    }
+    open_from_backing(
+        mut state,
+        StreamBacking.Memory { base_va: buf_va, len: 0x2Cu64 },
+        0u64,
+        .None,
+        flags | BINKFROMMEMORY,
+    )
+}
+
+priv fn free_subtitles(mut state: Bink2State, mut subs: Vec<SubtitleEntry>) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..subs.len() {
+        let _ = heap_free_bytes(mut state, subs[i].text_va)
+    }
+    subs.clear()
+}
+
+/// `BinkClose(hbink)` — close a live `HBINK`, freeing owned heap blocks and
+/// retiring its `PROT_RW` header VA into the FIFO quarantine.
+pub fn bink_close(mut state: Bink2State, hbink: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
+    let va = inst.va
+    free_subtitles(mut state, mut inst.subtitles)
+    free_heap_list(mut state, inst.owned_heap_vas.view_of())
+    state.bink_slots[idx].alive = false
+    state.bink_slots[idx].va = 0u64
+    state.bink_slots[idx].body = .None
+    state.free_bink_slots.push(idx.to_u32())
+    state.live_binks = state.live_binks.saturating_sub(1u32)
+    retire_bink_block_va(mut state, va)
+}
+
+// ---------------------------------------------------------------------------
+// GPU & CPU frame buffer registration / allocation
+// ---------------------------------------------------------------------------
+
+/// `BinkGetGPUDataBuffersInfo(hbink, gpu_va)` — returns `0` (CPU planar decode).
+pub fn bink_get_gpu_data_buffers_info(
+    _hbink: u64,
+    gpu_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if gpu_va != 0u64 && checked_va_span(gpu_va, BINK_GPU_BUFFERS_SIZE) {
+        let _ = guest_zero(gpu_va, BINK_GPU_BUFFERS_SIZE)
+    }
+    0i32
+}
+
+/// `BinkRegisterGPUDataBuffers(hbink, gpu_va)`.
+pub fn bink_register_gpu_data_buffers(
+    mut state: Bink2State,
+    hbink: u64,
+    gpu_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
+    inst.gpu_va = gpu_va
+    sync_bink_header(inst)
+    put_bink(mut state, idx, move inst)
+}
+
+/// `BinkGetFrameBuffersInfo(hbink, fbset_va)`.
+pub fn bink_get_frame_buffers_info(
+    state: Bink2State,
+    hbink: u64,
+    fbset_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if fbset_va == 0u64 {
+        return
+    }
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return }
+    let .Some(inst) = state.bink_slots[idx].body else { return }
+    let (ya_w, ya_h, crcb_w, crcb_h) = compute_plane_dims(inst.width, inst.height)
+    let total_frames: i32 = if inst.frames <= 1u32 {
+        1i32
+    } else {
+        (((inst.open_flags & 8u32) | 0x10u32) >> 3).cast_signed()
+    }
+    let fb = BinkFrameBuffersDesc {
+        total_frames
+        ya_width: ya_w
+        ya_height: ya_h
+        crcb_width: crcb_w
+        crcb_height: crcb_h
+        frame_num: 0u32
+        frames: [BinkPlaneSetDesc {}, BinkPlaneSetDesc {}, BinkPlaneSetDesc {}]
+    }
+    if inst.active_fb_va != 0u64 {
+        if read_frame_buffers(inst.active_fb_va) is .Some(existing) {
+            fb.frames = move existing.frames
+            let _ = write_frame_buffers(fbset_va, fb)
+            return
+        }
+    }
+    let ya_pitch = (ya_w + 15u32) & ~15u32
+    let crcb_pitch = (crcb_w + 15u32) & ~15u32
+    let has_alpha = (inst.open_flags & BINKALPHA) != 0u32
+    let has_hdr = (inst.open_flags & 0x04u32) != 0u32
+    let n = std.num.min(total_frames.to_u64(), 3u64)
+    for i in 0u64..n {
+        fb.frames[i].y = BinkPlaneDesc { buffer_va: 0u64, allocate: 1i32, buffer_pitch: ya_pitch }
+        fb.frames[i].cr = BinkPlaneDesc { buffer_va: 0u64, allocate: 1i32, buffer_pitch: crcb_pitch }
+        fb.frames[i].cb = BinkPlaneDesc { buffer_va: 0u64, allocate: 1i32, buffer_pitch: crcb_pitch }
+        if has_alpha {
+            fb.frames[i].a = BinkPlaneDesc { buffer_va: 0u64, allocate: 1i32, buffer_pitch: ya_pitch }
+        }
+        if has_hdr {
+            fb.frames[i].h = BinkPlaneDesc { buffer_va: 0u64, allocate: 1i32, buffer_pitch: ya_pitch }
+        }
+    }
+    let _ = write_frame_buffers(fbset_va, fb)
+}
+
+/// `BinkRegisterFrameBuffers(hbink, fbset_va)`.
+pub fn bink_register_frame_buffers(
+    mut state: Bink2State,
+    hbink: u64,
+    fbset_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
+    inst.async_pending = false
+    if fbset_va == 0u64 {
+        let builtin_fb = inst.va + BINK_DEFAULT_FB_OFF
+        inst.default_fb_va = builtin_fb
+        inst.active_fb_va = builtin_fb
+    } else if read_frame_buffers(fbset_va) is .Some(fb) {
+        inst.active_fb_va = fbset_va
+        inst.default_fb_va = fbset_va
+        let total = if fb.total_frames <= 0i32 { 0u64 } else { std.num.min(fb.total_frames.to_u64(), 3u64) }
+        for i in 0u64..total {
+            fill_plane_set_black(fb, i)
+        }
+    } else {
+        set_error(mut state, "Failed to read BinkFrameBuffers in BinkRegisterFrameBuffers.")
+        put_bink(mut state, idx, move inst)
+        return
+    }
+    inst.open_flags &= ~0x100u32
+    sync_bink_header(inst)
+    put_bink(mut state, idx, move inst)
+}
+
+priv fn next_pow2_clamped(v: u32) -> u64 {
+    if v <= 16u32 {
+        return 16u64
+    }
+    let p: u64 = 16u64
+    let target = v.to_u64()
+    while p < target && p < 65_536u64 {
+        p <<= 1
+    }
+    p
+}
+
+priv fn alloc_aligned_plane(
+    mut state: Bink2State,
+    mut owned: Vec<u64>,
+    mut plane: BinkPlaneDesc,
+    w: u32,
+    h: u32,
+    align: u64,
+    fill: u8,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if plane.allocate == 0i32 || plane.buffer_va != 0u64 || w == 0u32 || h == 0u32 {
+        return true
+    }
+    if plane.buffer_pitch == 0u32 {
+        plane.buffer_pitch = w.saturating_add(15u32) & ~15u32
+    }
+    let .Some(bytes) = checked_plane_bytes(plane.buffer_pitch, h) else { return false }
+    let .Ok(total) = (try port_bytes.checked_add_u64(bytes, align)) else { return false }
+    let .Some(raw) = heap_alloc_bytes(mut state, total) else { return false }
+    let .Ok(aligned) = (try port_bytes.align_up_u64(raw, align)) else {
+        let _ = heap_free_bytes(mut state, raw)
+        return false
+    }
+    let _ = guest_fill(aligned, fill, bytes)
+    owned.push(raw)
+    plane.buffer_va = aligned
+    true
+}
+
+/// `BinkAllocateFrameBuffers(hbink, set_va, minimum_alignment)`.
+pub fn bink_allocate_frame_buffers(
+    mut state: Bink2State,
+    hbink: u64,
+    set_va: u64,
+    minimum_alignment: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hbink == 0u64 || set_va == 0u64 {
+        return 0i32
+    }
+    let .Some(fb0) = read_frame_buffers(set_va) else { return 0i32 }
+    if fb0.total_frames <= 0i32 || fb0.ya_width == 0u32 || fb0.ya_height == 0u32 {
+        bink_get_frame_buffers_info(state, hbink, set_va)
+    }
+    let .Some(fb) = read_frame_buffers(set_va) else { return 0i32 }
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return 0i32 }
+    let align = next_pow2_clamped(minimum_alignment)
+    let total = if fb.total_frames <= 0i32 { 0u64 } else { std.num.min(fb.total_frames.to_u64(), 3u64) }
+    let ok = for i in 0u64..total {
+        if !alloc_aligned_plane(mut state, mut inst.owned_heap_vas, mut fb.frames[i].y, fb.ya_width, fb.ya_height, align, 0x10u8)
+            || !alloc_aligned_plane(mut state, mut inst.owned_heap_vas, mut fb.frames[i].cr, fb.crcb_width, fb.crcb_height, align, 0x80u8)
+            || !alloc_aligned_plane(mut state, mut inst.owned_heap_vas, mut fb.frames[i].cb, fb.crcb_width, fb.crcb_height, align, 0x80u8)
+            || !alloc_aligned_plane(mut state, mut inst.owned_heap_vas, mut fb.frames[i].a, fb.ya_width, fb.ya_height, align, 0xFFu8)
+            || !alloc_aligned_plane(mut state, mut inst.owned_heap_vas, mut fb.frames[i].h, fb.ya_width, fb.ya_height, align, 0x00u8)
+        {
+            break false
+        }
+    } else {
+        true
+    }
+    put_bink(mut state, idx, move inst)
+    if !ok {
+        set_error(mut state, "Out of memory in BinkAllocateFrameBuffers.")
+        return 0i32
+    }
+    if write_frame_buffers(set_va, fb) { 1i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Frame packet loading & `bink2_codec` decode pipeline
+// ---------------------------------------------------------------------------
+
+priv fn bink2_error_message(e: bink2_codec.Bink2Error) -> str {
+    match e {
+        .PacketTooShort => "Bink frame decode failed: packet too short."
+        .LegacyFloatUnsupported => "Bink frame decode failed: legacy float mode unsupported."
+        .InvalidPlaneDimensions => "Bink frame decode failed: invalid plane dimensions."
+        .PlaneSizeOverflow => "Bink frame decode failed: plane size overflow."
+        .PlaneBufferTooSmall => "Bink frame decode failed: plane buffer too small."
+        .InvalidSliceCount => "Bink frame decode failed: invalid slice count."
+        .SliceHeaderTruncated => "Bink frame decode failed: slice header truncated."
+        .SliceEndExceedsHeight => "Bink frame decode failed: slice end exceeds height."
+        .SliceOffsetOutOfBounds => "Bink frame decode failed: slice offset out of bounds."
+        .InvalidSliceOffset => "Bink frame decode failed: invalid slice offset."
+        .SlicePayloadTruncated => "Bink frame decode failed: slice payload truncated."
+        .SliceOffsetMismatch => "Bink frame decode failed: slice offset mismatch."
+        _ => "Bink frame decode failed."
+    }
+}
+
+priv fn ensure_packet_loaded(
+    mut inst: BinkInstance,
+    cur_frame: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if inst.cached_packet_frame == cur_frame && inst.cached_packet_len > 0u64 {
+        return true
+    }
+    let idx = cur_frame.saturating_sub(1u32).to_u64()
+    if idx + 1u64 >= inst.frame_offsets.len() {
+        return false
+    }
+    let raw_start = inst.frame_offsets[idx]
+    let raw_end = inst.frame_offsets[idx + 1u64]
+    let is_key = (raw_start & 1u64) != 0u64
+    let start_off = raw_start & ~3u64
+    let end_off = raw_end & ~3u64
+    if end_off <= start_off {
+        return false
+    }
+    let size = end_off - start_off
+    if size > MAX_PACKET_BYTES {
+        return false
+    }
+    inst.cached_packet_buf.resize_u8(size + 8u64, 0u8)
+    let dst_slice = inst.cached_packet_buf.view_of_mut()
+    if !read_backing_range(inst.backing, start_off, mut dst_slice[0u64..size]) {
+        inst.cached_packet_frame = 0u32
+        inst.cached_packet_len = 0u64
+        return false
+    }
+    // Skip leading `[u32_le alen][alen bytes]` audio chunk headers per track.
+    let pos: u64 = 0u64
+    let n_tracks = inst.tracks.len()
+    for _ in 0u64..n_tracks {
+        if pos + 4u64 > size {
+            pos = size
+            break
+        }
+        let alen = std.bytes.load_u32_le(inst.cached_packet_buf.view_of(), pos).to_u64()
+        let start = pos + 4u64
+        pos = std.num.min(start.saturating_add(alen), size)
+    }
+    inst.cached_packet_frame = cur_frame
+    inst.cached_packet_len = size
+    inst.cached_packet_is_key = is_key
+    inst.cached_video_offset = pos
+    true
+}
+
+priv fn push_timing_sample(mut inst: BinkInstance, sample: FrameTimingSample) {
+    if inst.timings.len() >= MAX_TIMING_SAMPLES {
+        let _ = try { inst.timings.remove(0u64)? } catch { NotFound => sample }
+    }
+    inst.timings.push(sample)
+}
+
+priv fn decode_frame_inner(
+    mut inst: BinkInstance,
+    t_now_us: u64,
+) -> (bool, str) needs { port_guest_mem.GuestMemSys } {
+    let cur_frame = std.num.max(inst.frame_num, 1u32)
+    if inst.last_decoded_frame == cur_frame {
+        return (true, "")
+    }
+    if !inst.video_on {
+        inst.last_decoded_frame = cur_frame
+        inst.last_frame_num = cur_frame
+        inst.played_frames = inst.played_frames.saturating_add(1u32)
+        if !inst.has_playback_start {
+            inst.has_playback_start = true
+            inst.playback_start_us = t_now_us
+            inst.playback_base_frame = inst.played_frames.saturating_sub(1u32)
+        }
+        sync_bink_header(inst)
+        return (true, "")
+    }
+    let fb_va = inst.active_fb_va
+    if fb_va == 0u64 {
+        inst.read_error = 1u32
+        sync_bink_header(inst)
+        return (false, "No frame buffers registered.")
+    }
+    let .Some(fb) = read_frame_buffers(fb_va) else {
+        inst.read_error = 1u32
+        sync_bink_header(inst)
+        return (false, "Failed to read BinkFrameBuffers.")
+    }
+    if !ensure_packet_loaded(mut inst, cur_frame) {
+        inst.read_error = 1u32
+        sync_bink_header(inst)
+        return (false, "Failed to read Bink frame packet.")
+    }
+    let pkt_len = inst.cached_packet_len
+    let video_off = inst.cached_video_offset
+    let is_key = inst.cached_packet_is_key
+    inst.total_bytes_read = inst.total_bytes_read.saturating_add(pkt_len)
+    if video_off + 8u64 > pkt_len {
+        inst.read_error = 1u32
+        sync_bink_header(inst)
+        return (false, "Bink video payload truncated.")
+    }
+
+    let total_raw = if fb.total_frames < 1i32 { 1u64 } else { fb.total_frames.to_u64() }
+    let total = std.num.min(total_raw, 3u64)
+    let prev_idx = fb.frame_num.to_u64() % total
+    let dst_idx = (fb.frame_num.to_u64() + 1u64) % total
+    let dst_ps = fb.frames[dst_idx]
+    let ref_ps = fb.frames[prev_idx]
+
+    let ya_w = fb.ya_width.to_u64()
+    let ya_h = fb.ya_height.to_u64()
+    let crcb_w = fb.crcb_width.to_u64()
+    let crcb_h = fb.crcb_height.to_u64()
+    let ya_pitch = dst_ps.y.buffer_pitch
+    let crcb_pitch = dst_ps.cr.buffer_pitch
+
+    if ya_w == 0u64 || ya_h == 0u64 || crcb_w != (ya_w >> 1) || crcb_h != (ya_h >> 1)
+        || dst_ps.y.buffer_va == 0u64
+        || dst_ps.cr.buffer_va == 0u64
+        || dst_ps.cb.buffer_va == 0u64
+        || dst_ps.cb.buffer_pitch != crcb_pitch
+        || ya_pitch.to_u64() < ya_w
+        || crcb_pitch.to_u64() < crcb_w
+    {
+        inst.read_error = 1u32
+        sync_bink_header(inst)
+        return (false, "Invalid or unallocated destination frame buffer planes.")
+    }
+    let .Some(ya_bytes) = checked_plane_bytes(ya_pitch, fb.ya_height) else {
+        inst.read_error = 1u32
+        sync_bink_header(inst)
+        return (false, "Destination luma plane size overflow.")
+    }
+    let .Some(crcb_bytes) = checked_plane_bytes(crcb_pitch, fb.crcb_height) else {
+        inst.read_error = 1u32
+        sync_bink_header(inst)
+        return (false, "Destination chroma plane size overflow.")
+    }
+
+    let has_alpha = (inst.video_flags & BINKALPHA) != 0u32
+    let has_hdr = (inst.video_flags & 0x04u32) != 0u32
+    let use_dst_a = has_alpha && dst_ps.a.buffer_va != 0u64
+    let use_dst_h = has_hdr && dst_ps.h.buffer_va != 0u64
+    if (use_dst_a && dst_ps.a.buffer_pitch != ya_pitch)
+        || (use_dst_h && dst_ps.h.buffer_pitch != ya_pitch)
+    {
+        inst.read_error = 1u32
+        sync_bink_header(inst)
+        return (false, "Mismatched alpha/HDR plane pitch.")
+    }
+
+    inst.dst_y.resize_u8(ya_bytes, 0x10u8)
+    inst.dst_cr.resize_u8(crcb_bytes, 0x80u8)
+    inst.dst_cb.resize_u8(crcb_bytes, 0x80u8)
+    if use_dst_a { inst.dst_a.resize_u8(ya_bytes, 0xFFu8) } else { inst.dst_a.clear() }
+    if use_dst_h { inst.dst_h.resize_u8(ya_bytes, 0x00u8) } else { inst.dst_h.clear() }
+
+    let use_ref_a = false
+    let use_ref_h = false
+    if !is_key {
+        if ref_ps.y.buffer_va == 0u64
+            || ref_ps.cr.buffer_va == 0u64
+            || ref_ps.cb.buffer_va == 0u64
+            || ref_ps.y.buffer_pitch != ya_pitch
+            || ref_ps.cr.buffer_pitch != crcb_pitch
+            || ref_ps.cb.buffer_pitch != crcb_pitch
+        {
+            inst.read_error = 1u32
+            sync_bink_header(inst)
+            return (false, "Invalid or mismatched reference frame buffer planes.")
+        }
+        inst.ref_y.resize_u8(ya_bytes, 0x10u8)
+        inst.ref_cr.resize_u8(crcb_bytes, 0x80u8)
+        inst.ref_cb.resize_u8(crcb_bytes, 0x80u8)
+        let ry = inst.ref_y.view_of_mut()
+        let rcr = inst.ref_cr.view_of_mut()
+        let rcb = inst.ref_cb.view_of_mut()
+        if !guest_read_exact(ref_ps.y.buffer_va, mut ry)
+            || !guest_read_exact(ref_ps.cr.buffer_va, mut rcr)
+            || !guest_read_exact(ref_ps.cb.buffer_va, mut rcb)
+        {
+            inst.read_error = 1u32
+            sync_bink_header(inst)
+            return (false, "Failed to read reference frame buffer planes.")
+        }
+        if use_dst_a && ref_ps.a.buffer_va != 0u64 && ref_ps.a.buffer_pitch == ya_pitch {
+            inst.ref_a.resize_u8(ya_bytes, 0xFFu8)
+            let ra = inst.ref_a.view_of_mut()
+            if !guest_read_exact(ref_ps.a.buffer_va, mut ra) {
+                inst.read_error = 1u32
+                sync_bink_header(inst)
+                return (false, "Failed to read reference alpha plane.")
+            }
+            use_ref_a = true
+        }
+        if use_dst_h && ref_ps.h.buffer_va != 0u64 && ref_ps.h.buffer_pitch == ya_pitch {
+            inst.ref_h.resize_u8(ya_bytes, 0x00u8)
+            let rh = inst.ref_h.view_of_mut()
+            if !guest_read_exact(ref_ps.h.buffer_va, mut rh) {
+                inst.read_error = 1u32
+                sync_bink_header(inst)
+                return (false, "Failed to read reference HDR plane.")
+            }
+            use_ref_h = true
+        }
+    }
+
+    let opts = bink2_codec.DecodeOptions { is_keyframe: is_key, has_alpha, has_hdr }
+    let layout = bink2_codec.PlaneLayout {
+        ya_width: ya_w
+        ya_height: ya_h
+        ya_pitch: ya_pitch.to_u64()
+        crcb_pitch: crcb_pitch.to_u64()
+    }
+    let present = bink2_codec.OptionalPlanes {
+        dst_a: use_dst_a
+        dst_h: use_dst_h
+        ref_a: use_ref_a
+        ref_h: use_ref_h
+    }
+    let dy = inst.dst_y.view_of_mut()
+    let dcr = inst.dst_cr.view_of_mut()
+    let dcb = inst.dst_cb.view_of_mut()
+    let da = inst.dst_a.view_of_mut()
+    let dh = inst.dst_h.view_of_mut()
+    let pkt_view = inst.cached_packet_buf.view_of()
+    let video_pkt = pkt_view[video_off..pkt_len]
+    let res = try bink2_codec.decode_frame_slices(
+        video_pkt,
+        inst.slices,
+        opts,
+        layout,
+        present,
+        mut dy,
+        mut dcr,
+        mut dcb,
+        mut da,
+        mut dh,
+        inst.ref_y.view_of(),
+        inst.ref_cr.view_of(),
+        inst.ref_cb.view_of(),
+        inst.ref_a.view_of(),
+        inst.ref_h.view_of(),
+        mut inst.codec_scratch,
+    )
+    if res is .Err(e) {
+        fill_plane_set_black(fb, dst_idx)
+        inst.read_error = 1u32
+        sync_bink_header(inst)
+        return (false, bink2_error_message(e))
+    }
+
+    if !guest_write_exact(dst_ps.y.buffer_va, inst.dst_y.view_of())
+        || !guest_write_exact(dst_ps.cr.buffer_va, inst.dst_cr.view_of())
+        || !guest_write_exact(dst_ps.cb.buffer_va, inst.dst_cb.view_of())
+        || (use_dst_a && !guest_write_exact(dst_ps.a.buffer_va, inst.dst_a.view_of()))
+        || (use_dst_h && !guest_write_exact(dst_ps.h.buffer_va, inst.dst_h.view_of()))
+    {
+        inst.read_error = 1u32
+        sync_bink_header(inst)
+        return (false, "Failed to write decoded frame planes to guest memory.")
+    }
+
+    let _ = guest_wr_u32(fb_va + BINK_FB_OFF_FRAME_NUM, dst_idx.to_u32())
+    inst.last_decoded_frame = cur_frame
+    inst.last_frame_num = cur_frame
+    inst.read_error = 0u32
+    inst.frame_change_pct = 100u32
+    inst.played_frames = inst.played_frames.saturating_add(1u32)
+    if !inst.has_playback_start {
+        inst.has_playback_start = true
+        inst.playback_start_us = t_now_us
+        inst.playback_base_frame = inst.played_frames.saturating_sub(1u32)
+    }
+    sync_bink_header(inst)
+    (true, "")
+}
+
+priv fn decode_frame_with_timing(
+    mut state: Bink2State,
+    mut inst: BinkInstance,
+) -> (bool, str) needs { port_guest_mem.GuestMemSys } {
+    let t0 = now_elapsed_us(mut state)
+    let (ok, err_msg) = decode_frame_inner(mut inst, t0)
+    let t1 = now_elapsed_us(mut state)
+    let elapsed = t1.saturating_sub(t0)
+    if ok {
+        inst.total_video_decomp_us = inst.total_video_decomp_us.saturating_add(elapsed)
+        push_timing_sample(mut inst, FrameTimingSample {
+            video_us: elapsed
+            audio_us: 0u64
+            read_us: 0u64
+            blit_us: 0u64
+            packet_bytes: inst.cached_packet_len
+        })
+    }
+    (ok, err_msg)
+}
+
+/// `BinkDoFrame(hbink)` — returns `0` on success, `1` on error/skipped.
+pub fn bink_do_frame(mut state: Bink2State, hbink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else {
+        set_error(mut state, "Invalid Bink handle.")
+        return 1i32
+    }
+    inst.async_pending = false
+    let (ok, err_msg) = decode_frame_with_timing(mut state, mut inst)
+    put_bink(mut state, idx, move inst)
+    if ok {
+        set_error(mut state, "")
+        0i32
+    } else {
+        set_error(mut state, err_msg)
+        1i32
+    }
+}
+
+/// `BinkDoFramePlane(hbink, which_planes)`.
+pub fn bink_do_frame_plane(
+    mut state: Bink2State,
+    hbink: u64,
+    which_planes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !state.is_live_bink(hbink) {
+        set_error(mut state, "Invalid Bink handle.")
+        return 1i32
+    }
+    if which_planes == 0u32 {
+        return 0i32
+    }
+    bink_do_frame(mut state, hbink)
+}
+
+/// `BinkDoFrameAsync(hbink, thread_one, thread_two)` — executes decode synchronously
+/// (`caps: []` has no `.Scheduler`) and returns `1` on success, `0` on failure.
+pub fn bink_do_frame_async(
+    mut state: Bink2State,
+    hbink: u64,
+    _thread_one: u32,
+    _thread_two: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else {
+        set_error(mut state, "Invalid Bink handle.")
+        return 0i32
+    }
+    let (ok, err_msg) = decode_frame_with_timing(mut state, mut inst)
+    inst.async_pending = ok
+    put_bink(mut state, idx, move inst)
+    if ok {
+        set_error(mut state, "")
+        1i32
+    } else {
+        set_error(mut state, err_msg)
+        0i32
+    }
+}
+
+/// `BinkDoFrameAsyncMulti(hbink, threads_va, thread_count)`.
+pub fn bink_do_frame_async_multi(
+    mut state: Bink2State,
+    hbink: u64,
+    threads_va: u64,
+    thread_count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if thread_count < 0i32 || (threads_va == 0u64 && thread_count > 0i32) {
+        set_error(mut state, "Invalid thread array in BinkDoFrameAsyncMulti.")
+        return 0i32
+    }
+    if threads_va != 0u64 && thread_count > 0i32 {
+        let count = std.num.min(thread_count.to_u64(), MAX_ASYNC_THREADS)
+        if !checked_va_span(threads_va, count * 4u64) {
+            set_error(mut state, "Thread array span overflow in BinkDoFrameAsyncMulti.")
+            return 0i32
+        }
+    }
+    bink_do_frame_async(mut state, hbink, 0u32, 0u32)
+}
+
+/// `BinkDoFrameAsyncWait(hbink, us)` — returns `1` when done/idle, `0` on invalid handle.
+pub fn bink_do_frame_async_wait(mut state: Bink2State, hbink: u64, _us: i32) -> i32 {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return 0i32 }
+    inst.async_pending = false
+    put_bink(mut state, idx, move inst)
+    1i32
+}
+
+/// `BinkCopyToBufferRect(...)` — returns `0` when copied/empty-clip, `1` on error.
+pub fn bink_copy_to_buffer_rect(
+    mut state: Bink2State,
+    hbink: u64,
+    dest_va: u64,
+    destpitch: i32,
+    destheight: u32,
+    destx: u32,
+    desty: u32,
+    srcx: u32,
+    srcy: u32,
+    srcw: u32,
+    srch: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else {
+        set_error(mut state, "Invalid Bink handle.")
+        return 1i32
+    }
+    let t0 = now_elapsed_us(mut state)
+    let (rc, err_msg) = blit_rect_inner(
+        inst, dest_va, destpitch, destheight, destx, desty, srcx, srcy, srcw, srch, flags,
+    )
+    let t1 = now_elapsed_us(mut state)
+    if rc == 0i32 {
+        let blit_us = t1.saturating_sub(t0)
+        inst.total_blit_us = inst.total_blit_us.saturating_add(blit_us)
+        if !inst.timings.is_empty() {
+            let last_i = inst.timings.len() - 1u64
+            inst.timings[last_i].blit_us = inst.timings[last_i].blit_us.saturating_add(blit_us)
+        }
+    }
+    put_bink(mut state, idx, move inst)
+    if rc != 0i32 && !err_msg.is_empty() {
+        set_error(mut state, err_msg)
+    }
+    rc
+}
+
+/// `BinkCopyToBuffer(hbink, dest_va, destpitch, destheight, destx, desty, flags)`.
+pub fn bink_copy_to_buffer(
+    mut state: Bink2State,
+    hbink: u64,
+    dest_va: u64,
+    destpitch: i32,
+    destheight: u32,
+    destx: u32,
+    desty: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let (w, h) = match resolve_bink_slot(state, hbink) {
+        .Some(idx) => match state.bink_slots[idx].body {
+            .Some(inst) => (inst.width, inst.height)
+            .None => {
+                set_error(mut state, "Invalid Bink handle.")
+                return 1i32
+            }
+        }
+        .None => {
+            set_error(mut state, "Invalid Bink handle.")
+            return 1i32
+        }
+    }
+    bink_copy_to_buffer_rect(
+        mut state, hbink, dest_va, destpitch, destheight, destx, desty, 0u32, 0u32, w, h, flags,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Transport, pacing, keyframe lookup, seeking & telemetry
+// ---------------------------------------------------------------------------
+
+/// `BinkNextFrame(hbink)`.
+pub fn bink_next_frame(mut state: Bink2State, hbink: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
+    inst.async_pending = false
+    let frames = std.num.max(inst.frames, 1u32)
+    let cur = std.num.max(inst.frame_num, 1u32)
+    inst.last_frame_num = cur
+    if cur < frames {
+        inst.frame_num = cur + 1u32
+    } else if inst.will_loop {
+        inst.frame_num = 1u32
+    } else {
+        inst.frame_num = frames
+    }
+    inst.last_decoded_frame = 0u32
+    inst.cached_packet_frame = 0u32
+    inst.frame_advance_epoch = inst.frame_advance_epoch.wrapping_add(1u64)
+    sync_bink_header(inst)
+    put_bink(mut state, idx, move inst)
+}
+
+/// `BinkWait(hbink)` — returns `1` if caller should wait (or paused), `0` if ready.
+pub fn bink_wait(mut state: Bink2State, hbink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return 0i32 }
+    let rc: i32 = if inst.read_error != 0u32 {
+        0i32
+    } else if inst.paused {
+        1i32
+    } else if inst.played_frames == 0u32 || !inst.has_playback_start || inst.fps_num == 0u32 {
+        0i32
+    } else {
+        let now_us = now_elapsed_us(mut state)
+        let elapsed_frames = inst.played_frames.saturating_sub(inst.playback_base_frame).to_u64()
+        let fps_num = inst.fps_num.to_u64()
+        let fps_den = std.num.max(inst.fps_den, 1u32).to_u64()
+        let due_us = elapsed_frames.saturating_mul(fps_den).saturating_mul(1_000_000u64) / fps_num
+        let elapsed = now_us.saturating_sub(inst.playback_start_us)
+        if elapsed >= due_us {
+            let frame_dur_us = fps_den.saturating_mul(1_000_000u64) / fps_num
+            let stall_reanchor = std.num.max(2_000_000u64, frame_dur_us.saturating_mul(30u64))
+            if elapsed > due_us.saturating_add(stall_reanchor) {
+                inst.playback_start_us = now_us
+                inst.playback_base_frame = inst.played_frames
+                inst.consecutive_skips = 0u32
+            }
+            0i32
+        } else {
+            inst.consecutive_skips = 0u32
+            1i32
+        }
+    }
+    put_bink(mut state, idx, move inst)
+    rc
+}
+
+/// `BinkShouldSkip(hbink)`.
+pub fn bink_should_skip(mut state: Bink2State, hbink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return 0i32 }
+    inst.async_pending = false
+    let rc: i32 = if inst.read_error != 0u32
+        || inst.paused
+        || inst.played_frames == 0u32
+        || !inst.has_playback_start
+        || inst.fps_num == 0u32
+        || (!inst.will_loop && inst.frame_num >= std.num.max(inst.frames, 1u32))
+    {
+        inst.consecutive_skips = 0u32
+        0i32
+    } else {
+        let now_us = now_elapsed_us(mut state)
+        let fps_num = inst.fps_num.to_u64()
+        let fps_den = std.num.max(inst.fps_den, 1u32).to_u64()
+        let elapsed_frames = inst.played_frames.saturating_sub(inst.playback_base_frame).to_u64()
+        let frame_dur_us = fps_den.saturating_mul(1_000_000u64) / fps_num
+        let next_due_us = elapsed_frames.saturating_mul(fps_den).saturating_mul(1_000_000u64) / fps_num
+        let threshold = next_due_us.saturating_add(frame_dur_us / 4u64)
+        let elapsed = now_us.saturating_sub(inst.playback_start_us)
+        if elapsed < threshold {
+            inst.consecutive_skips = 0u32
+            0i32
+        } else if inst.consecutive_skips >= MAX_CONSECUTIVE_SKIPS {
+            inst.consecutive_skips = 0u32
+            if elapsed > next_due_us.saturating_add(frame_dur_us.saturating_mul(8u64)) {
+                inst.playback_start_us = now_us
+                inst.playback_base_frame = inst.played_frames
+            }
+            0i32
+        } else {
+            inst.consecutive_skips = inst.consecutive_skips.saturating_add(1u32)
+            inst.skipped_frames = inst.skipped_frames.saturating_add(1u32)
+            1i32
+        }
+    }
+    put_bink(mut state, idx, move inst)
+    rc
+}
+
+/// `BinkPause(hbink, pause)` — returns new pause state (`1` or `0`).
+pub fn bink_pause(
+    mut state: Bink2State,
+    hbink: u64,
+    pause: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return 0i32 }
+    let paused = pause != 0i32
+    inst.paused = paused
+    inst.has_playback_start = false
+    inst.playback_base_frame = inst.played_frames
+    inst.consecutive_skips = 0u32
+    sync_bink_header(inst)
+    put_bink(mut state, idx, move inst)
+    if paused { 1i32 } else { 0i32 }
+}
+
+/// `BinkSetWillLoop(hbink, onoff)`.
+pub fn bink_set_will_loop(
+    mut state: Bink2State,
+    hbink: u64,
+    onoff: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
+    let enable = onoff != 0i32
+    inst.will_loop = enable
+    if enable {
+        inst.open_flags |= BINKLOOP
+    } else {
+        inst.open_flags &= ~BINKLOOP
+    }
+    sync_bink_header(inst)
+    put_bink(mut state, idx, move inst)
+}
+
+priv fn is_keyframe_at(frame_offsets: [u64], idx_1: u32) -> bool {
+    let i = idx_1.saturating_sub(1u32).to_u64()
+    if i < frame_offsets.len() {
+        (frame_offsets[i] & 1u64) != 0u64
+    } else {
+        idx_1 == 1u32
+    }
+}
+
+priv fn find_key_frame(frames: u32, frame_offsets: [u64], frame: u32, flags: i32) -> u32 {
+    let f = if frame < 1u32 { 1u32 } else if frame > frames { frames } else { frame }
+    let exclude_exact = (flags.cast_unsigned() & 0x80u32) != 0u32
+    if !exclude_exact && is_keyframe_at(frame_offsets, f) {
+        return f
+    }
+    match flags.cast_unsigned() & 0x7Fu32 {
+        0u32 => {
+            let k = f.saturating_sub(1u32)
+            while k > 1u32 && !is_keyframe_at(frame_offsets, k) {
+                k -= 1u32
+            }
+            std.num.max(k, 1u32)
+        }
+        1u32 => {
+            let k = f.saturating_add(1u32)
+            while k <= frames {
+                if is_keyframe_at(frame_offsets, k) {
+                    return k
+                }
+                k += 1u32
+            }
+            0u32
+        }
+        2u32 => {
+            let prev = f.to_i64() - 1i64
+            let next = f.to_i64() + 1i64
+            let frames_i64 = frames.to_i64()
+            while prev >= 1i64 || next <= frames_i64 {
+                if prev >= 1i64 && is_keyframe_at(frame_offsets, prev.to_u32()) {
+                    return prev.to_u32()
+                }
+                if next <= frames_i64 && is_keyframe_at(frame_offsets, next.to_u32()) {
+                    return next.to_u32()
+                }
+                prev -= 1i64
+                next += 1i64
+            }
+            0u32
+        }
+        _ => 0u32
+    }
+}
+
+/// `BinkGetKeyFrame(hbink, frame, flags)`.
+pub fn bink_get_key_frame(state: Bink2State, hbink: u64, frame: u32, flags: i32) -> u32 {
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return 0u32 }
+    let .Some(inst) = state.bink_slots[idx].body else { return 0u32 }
+    find_key_frame(std.num.max(inst.frames, 1u32), inst.frame_offsets.view_of(), frame, flags)
+}
+
+/// `BinkGoto(hbink, frame, flags)`.
+pub fn bink_goto(
+    mut state: Bink2State,
+    hbink: u64,
+    frame: u32,
+    flags: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
+    inst.async_pending = false
+    let frames = std.num.max(inst.frames, 1u32)
+    let cur = std.num.max(inst.frame_num, 1u32)
+    let target = if frame < 1u32 { 1u32 } else if frame > frames { frames } else { frame }
+    let quick = (flags.cast_unsigned() & 1u32) != 0u32
+    let kf = if quick {
+        1u32
+    } else {
+        std.num.max(find_key_frame(frames, inst.frame_offsets.view_of(), target, 0i32), 1u32)
+    }
+
+    inst.last_frame_num = cur
+    let prev_decoded = inst.last_decoded_frame
+    inst.last_decoded_frame = 0u32
+    inst.cached_packet_frame = 0u32
+
+    if !quick && kf < target && inst.active_fb_va != 0u64 {
+        let start = if prev_decoded >= kf && prev_decoded < target {
+            prev_decoded + 1u32
+        } else {
+            kf
+        }
+        let f = start
+        while f < target {
+            inst.frame_num = f
+            inst.last_decoded_frame = 0u32
+            inst.cached_packet_frame = 0u32
+            let (ok, err_msg) = decode_frame_with_timing(mut state, mut inst)
+            if !ok {
+                set_error(mut state, err_msg)
+                break
+            }
+            f += 1u32
+        }
+    }
+
+    inst.frame_num = target
+    inst.last_frame_num = cur
+    inst.last_decoded_frame = 0u32
+    inst.cached_packet_frame = 0u32
+    inst.seek_epoch = inst.seek_epoch.wrapping_add(1u64)
+    inst.frame_advance_epoch = inst.frame_advance_epoch.wrapping_add(1u64)
+    inst.has_playback_start = false
+    inst.playback_base_frame = inst.played_frames
+    inst.consecutive_skips = 0u32
+    sync_bink_header(inst)
+    put_bink(mut state, idx, move inst)
+}
+
+/// `BinkService(hbink)`.
+pub fn bink_service(state: Bink2State, hbink: u64) {
+    let _ = resolve_bink_slot(state, hbink)
+}
+
+/// `BinkControlBackgroundIO(hbink, control)`.
+pub fn bink_control_background_io(mut state: Bink2State, hbink: u64, control: u32) -> i32 {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return 0i32 }
+    match control & 0xFFu32 {
+        BINKBGIOSUSPEND => {
+            inst.bg_io_suspended = inst.bg_io_suspended.saturating_add(1i32)
+        }
+        BINKBGIORESUME => {
+            inst.bg_io_suspended = inst.bg_io_suspended.saturating_sub(1i32)
+        }
+        _ => {}
+    }
+    let suspended = inst.bg_io_suspended > 0i32
+    put_bink(mut state, idx, move inst)
+    if suspended { 1i32 } else { 0i32 }
+}
+
+/// `BinkSetVideoOnOff(hbink, onoff)`.
+pub fn bink_set_video_on_off(mut state: Bink2State, hbink: u64, onoff: i32) -> i32 {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return 0i32 }
+    inst.video_on = onoff != 0i32
+    let on = inst.video_on
+    put_bink(mut state, idx, move inst)
+    if on { 1i32 } else { 0i32 }
+}
+
+/// `BinkGetRects(hbink, flags)`.
+pub fn bink_get_rects(state: Bink2State, hbink: u64, _flags: u32) -> i32 {
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return 0i32 }
+    let .Some(inst) = state.bink_slots[idx].body else { return 0i32 }
+    if inst.video_on { 1i32 } else { 0i32 }
+}
+
+/// `BinkGetSummary(hbink, sum_va)` (144 bytes / `0x90`).
+pub fn bink_get_summary(
+    state: Bink2State,
+    hbink: u64,
+    sum_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if sum_va == 0u64 || !checked_va_span(sum_va, BINK_SUMMARY_SIZE) {
+        return
+    }
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return }
+    let .Some(inst) = state.bink_slots[idx].body else { return }
+    let frames = std.num.max(inst.frames, 1u32)
+    let fps_num = std.num.max(inst.fps_num, 1u32)
+    let fps_den = std.num.max(inst.fps_den, 1u32)
+    let total_time = low_u32(
+        frames.to_u64().saturating_mul(fps_den.to_u64()).saturating_mul(1_000u64) / fps_num.to_u64(),
+    )
+    let total_played = std.num.max(inst.played_frames, inst.frame_num)
+    let avg_rate: u32 = if total_time > 0u32 {
+        let total_bytes = std.num.max(inst.total_bytes_read, inst.file_size.to_u64())
+        low_u32(std.num.min(total_bytes.saturating_mul(1_000u64) / total_time.to_u64(), std.u32.MAX.to_u64()))
+    } else {
+        0u32
+    }
+    let io_mem = low_u32(std.num.min(inst.effective_io_size, std.u32.MAX.to_u64()))
+    let raw: [u8; 144] = [0u8; 144]
+    std.bytes.store_u32_le_slice(mut raw, 0x00u64, inst.width)
+    std.bytes.store_u32_le_slice(mut raw, 0x04u64, inst.height)
+    std.bytes.store_u32_le_slice(mut raw, 0x08u64, total_time)
+    std.bytes.store_u32_le_slice(mut raw, 0x0Cu64, inst.file_fps_num)
+    std.bytes.store_u32_le_slice(mut raw, 0x10u64, inst.file_fps_den)
+    std.bytes.store_u32_le_slice(mut raw, 0x14u64, fps_num)
+    std.bytes.store_u32_le_slice(mut raw, 0x18u64, fps_den)
+    std.bytes.store_u32_le_slice(mut raw, 0x1Cu64, 1u32)
+    std.bytes.store_u32_le_slice(mut raw, 0x20u64, frames)
+    std.bytes.store_u32_le_slice(mut raw, 0x24u64, total_played)
+    std.bytes.store_u32_le_slice(mut raw, 0x28u64, inst.skipped_frames)
+    std.bytes.store_u32_le_slice(mut raw, 0x34u64, low_u32(inst.total_blit_us / 1_000u64))
+    std.bytes.store_u32_le_slice(mut raw, 0x38u64, low_u32(inst.total_read_us / 1_000u64))
+    std.bytes.store_u32_le_slice(mut raw, 0x3Cu64, low_u32(inst.total_video_decomp_us / 1_000u64))
+    std.bytes.store_u32_le_slice(mut raw, 0x40u64, low_u32(inst.total_audio_decomp_us / 1_000u64))
+    std.bytes.store_u32_le_slice(mut raw, 0x60u64, avg_rate)
+    std.bytes.store_u32_le_slice(mut raw, 0x6Cu64, io_mem)
+    std.bytes.store_u32_le_slice(mut raw, 0x74u64, low_u32(inst.highest_1sec_rate))
+    let _ = guest_write_exact(sum_va, raw)
+}
+
+/// `BinkGetRealtime(hbink, run_va, frame_window)` (56 bytes / `0x38`).
+pub fn bink_get_realtime(
+    state: Bink2State,
+    hbink: u64,
+    run_va: u64,
+    frame_window: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if run_va == 0u64 || !checked_va_span(run_va, BINK_REALTIME_SIZE) {
+        return
+    }
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return }
+    let .Some(inst) = state.bink_slots[idx].body else { return }
+    let fps_num = std.num.max(inst.fps_num, 1u32)
+    let fps_den = std.num.max(inst.fps_den, 1u32)
+    let want = std.num.max(frame_window, 1u32).to_u64()
+    let count = std.num.min(inst.timings.len(), want)
+    let video_us: u64 = 0u64
+    let audio_us: u64 = 0u64
+    let read_us: u64 = 0u64
+    let blit_us: u64 = 0u64
+    let bytes: u64 = 0u64
+    if count > 0u64 {
+        let start = inst.timings.len() - count
+        for i in start..inst.timings.len() {
+            let s = inst.timings[i]
+            video_us = video_us.saturating_add(s.video_us)
+            audio_us = audio_us.saturating_add(s.audio_us)
+            read_us = read_us.saturating_add(s.read_us)
+            blit_us = blit_us.saturating_add(s.blit_us)
+            bytes = bytes.saturating_add(s.packet_bytes)
+        }
+    }
+    let nominal_ms = count.saturating_mul(fps_den.to_u64()).saturating_mul(1_000u64) / fps_num.to_u64()
+    let work_ms = video_us.saturating_add(audio_us).saturating_add(read_us).saturating_add(blit_us) / 1_000u64
+    let frames_time = low_u32(std.num.min(std.num.max(nominal_ms, work_ms), std.u32.MAX.to_u64()))
+    let data_rate: u32 = if frames_time > 0u32 {
+        low_u32(std.num.min(bytes.saturating_mul(1_000u64) / frames_time.to_u64(), std.u32.MAX.to_u64()))
+    } else {
+        0u32
+    }
+    let rb_size = low_u32(std.num.min(inst.effective_io_size, std.u32.MAX.to_u64()))
+    let rb_used = low_u32(std.num.min(inst.cached_packet_len, rb_size.to_u64()))
+    let raw: [u8; 56] = [0u8; 56]
+    std.bytes.store_u32_le_slice(mut raw, 0x00u64, inst.frame_num)
+    std.bytes.store_u32_le_slice(mut raw, 0x04u64, fps_num)
+    std.bytes.store_u32_le_slice(mut raw, 0x08u64, fps_den)
+    std.bytes.store_u32_le_slice(mut raw, 0x0Cu64, count.to_u32())
+    std.bytes.store_u32_le_slice(mut raw, 0x10u64, frames_time)
+    std.bytes.store_u32_le_slice(mut raw, 0x14u64, low_u32(std.num.min(video_us / 1_000u64, std.u32.MAX.to_u64())))
+    std.bytes.store_u32_le_slice(mut raw, 0x18u64, low_u32(std.num.min(audio_us / 1_000u64, std.u32.MAX.to_u64())))
+    std.bytes.store_u32_le_slice(mut raw, 0x1Cu64, low_u32(std.num.min(read_us / 1_000u64, std.u32.MAX.to_u64())))
+    std.bytes.store_u32_le_slice(mut raw, 0x28u64, low_u32(std.num.min(blit_us / 1_000u64, std.u32.MAX.to_u64())))
+    std.bytes.store_u32_le_slice(mut raw, 0x2Cu64, rb_size)
+    std.bytes.store_u32_le_slice(mut raw, 0x30u64, rb_used)
+    std.bytes.store_u32_le_slice(mut raw, 0x34u64, data_rate)
+    let _ = guest_write_exact(run_va, raw)
+}
+
+// ---------------------------------------------------------------------------
+// Audio track controls & track handle API
+// ---------------------------------------------------------------------------
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// `BinkSetVolume(hbink, track_id, volume)`.
+pub fn bink_set_volume(mut state: Bink2State, hbink: u64, track_id: u32, volume: i32) {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
+    let clamped = clamp_i32(volume, 0i32, BINK_MAX_VOLUME)
+    for i in 0u64..inst.tracks.len() {
+        if inst.tracks[i].track_id == track_id {
+            inst.tracks[i].volume = clamped
+        }
+    }
+    put_bink(mut state, idx, move inst)
+}
+
+/// `BinkSetPan(hbink, track_id, pan)`.
+pub fn bink_set_pan(mut state: Bink2State, hbink: u64, track_id: u32, pan: i32) {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return }
+    let clamped = clamp_i32(pan, 0i32, BINK_MAX_PAN)
+    for i in 0u64..inst.tracks.len() {
+        if inst.tracks[i].track_id == track_id {
+            inst.tracks[i].pan = clamped
+        }
+    }
+    put_bink(mut state, idx, move inst)
+}
+
+/// `BinkSetSpeakerVolumes(hbink, track_id, speaker_indexes_va, volumes_va, total)`.
+pub fn bink_set_speaker_volumes(
+    mut state: Bink2State,
+    hbink: u64,
+    track_id: u32,
+    speaker_indexes_va: u64,
+    volumes_va: u64,
+    total: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if hbink == 0u64 || volumes_va == 0u64 || total == 0u32 {
+        return
+    }
+    let count = std.num.min(total, 16u32).to_u64()
+    if !checked_va_span(volumes_va, count * 4u64) {
+        return
+    }
+    if speaker_indexes_va != 0u64 && !checked_va_span(speaker_indexes_va, count * 4u64) {
+        return
+    }
+    let left_max: i32 = 0i32
+    let right_max: i32 = 0i32
+    for i in 0u64..count {
+        let .Some(v_raw) = guest_rd_u32(volumes_va + i * 4u64) else { return }
+        let vol = clamp_i32(v_raw.cast_signed(), 0i32, BINK_MAX_VOLUME)
+        let spk: u32 = if speaker_indexes_va != 0u64 {
+            guest_rd_u32(speaker_indexes_va + i * 4u64) ?? i.to_u32()
+        } else {
+            i.to_u32()
+        }
+        if count == 1u64 && speaker_indexes_va == 0u64 {
+            left_max = std.num.max(left_max, vol)
+            right_max = std.num.max(right_max, vol)
+        } else {
+            match spk {
+                0u32 | 4u32 | 6u32 => { left_max = std.num.max(left_max, vol) }
+                1u32 | 5u32 | 7u32 => { right_max = std.num.max(right_max, vol) }
+                _ => {
+                    left_max = std.num.max(left_max, vol)
+                    right_max = std.num.max(right_max, vol)
+                }
+            }
+        }
+    }
+    let eff_vol = std.num.max(left_max, right_max)
+    let eff_pan: i32 = if eff_vol == 0i32 {
+        BINK_CENTER_PAN
+    } else if left_max >= right_max {
+        ((right_max.to_i64() * BINK_CENTER_PAN.to_i64()) / left_max.to_i64()).to_i32()
+    } else {
+        BINK_MAX_PAN - ((left_max.to_i64() * BINK_CENTER_PAN.to_i64()) / right_max.to_i64()).to_i32()
+    }
+    bink_set_volume(mut state, hbink, track_id, eff_vol)
+    bink_set_pan(mut state, hbink, track_id, eff_pan)
+}
+
+/// `BinkSetSoundOnOff(hbink, onoff)`.
+pub fn bink_set_sound_on_off(mut state: Bink2State, hbink: u64, onoff: i32) -> i32 {
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else { return 0i32 }
+    inst.sound_on = onoff != 0i32 && state.sound_enabled
+    let on = inst.sound_on
+    put_bink(mut state, idx, move inst)
+    if on { 1i32 } else { 0i32 }
+}
+
+/// `BinkGetTrackMaxSize(hbink, track_index)`.
+pub fn bink_get_track_max_size(state: Bink2State, hbink: u64, track_index: u32) -> u32 {
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return 0u32 }
+    let .Some(inst) = state.bink_slots[idx].body else { return 0u32 }
+    let ti = track_index.to_u64()
+    if ti < inst.tracks.len() { inst.tracks[ti].max_size } else { 0u32 }
+}
+
+/// `BinkGetTrackID(hbink, track_index)`.
+pub fn bink_get_track_id(state: Bink2State, hbink: u64, track_index: u32) -> u32 {
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return 0u32 }
+    let .Some(inst) = state.bink_slots[idx].body else { return 0u32 }
+    let ti = track_index.to_u64()
+    if ti < inst.tracks.len() { inst.tracks[ti].track_id } else { 0u32 }
+}
+
+/// `BinkGetTrackType(hbink, track_index)`.
+pub fn bink_get_track_type(state: Bink2State, hbink: u64, track_index: u32) -> u32 {
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return 0u32 }
+    let .Some(inst) = state.bink_slots[idx].body else { return 0u32 }
+    let ti = track_index.to_u64()
+    if ti < inst.tracks.len() { inst.tracks[ti].raw_type } else { 0u32 }
+}
+
+/// `BinkOpenTrack(hbink, track_index)` — returns canonical `PROT_RW` `BINKTRACK*` VA.
+pub fn bink_open_track(
+    mut state: Bink2State,
+    hbink: u64,
+    track_index: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let info_opt: Option<AudioTrackInfo> = match resolve_bink_slot(state, hbink) {
+        .Some(idx) => match state.bink_slots[idx].body {
+            .Some(inst) => {
+                let ti = track_index.to_u64()
+                if ti < inst.tracks.len() { .Some(inst.tracks[ti]) } else { .None }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let .Some(info) = info_opt else {
+        set_error(mut state, "Invalid Bink handle or audio track index.")
+        return 0u64
+    }
+    let .Some(va) = alloc_track_block_va(mut state) else {
+        set_error(mut state, "Out of memory mapping BINKTRACK header.")
+        return 0u64
+    }
+    let freq = if info.sample_rate >= 300u32 { info.sample_rate } else { 44_100u32 }
+    let bits: u32 = if audio_track_is_16bit(info) { 16u32 } else { 8u32 }
+    let channels = audio_track_channels(info)
+    let raw: [u8; 40] = [0u8; 40]
+    std.bytes.store_u32_le_slice(mut raw, 0x00u64, freq)
+    std.bytes.store_u32_le_slice(mut raw, 0x04u64, bits)
+    std.bytes.store_u32_le_slice(mut raw, 0x08u64, channels)
+    std.bytes.store_u32_le_slice(mut raw, 0x0Cu64, info.max_size)
+    std.bytes.store_u64_le_slice(mut raw, 0x10u64, hbink)
+    std.bytes.store_u64_le_slice(mut raw, 0x18u64, 0u64)
+    std.bytes.store_u32_le_slice(mut raw, 0x20u64, track_index)
+    std.bytes.store_u32_le_slice(mut raw, 0x24u64, 0u32)
+    let _ = guest_write_exact(va, raw)
+
+    let (slot_idx, gen) = match state.free_track_slots.try_pop() {
+        .Some(i) => {
+            let g = next_gen(state.track_slots[i.to_u64()].gen)
+            (i, g)
+        }
+        .None => {
+            let i = state.track_slots.len().to_u32()
+            state.track_slots.push(track_slot_empty(1u32))
+            (i, 1u32)
+        }
+    }
+    state.track_slots[slot_idx.to_u64()] = TrackSlot {
+        alive: true
+        gen
+        va
+        record: .Some(BinkTrackRecord {
+            va
+            bink_va: hbink
+            track_index
+            max_size: info.max_size
+        })
+    }
+    state.va_to_track.insert(va, SlotRef { slot_idx, gen })
+    state.live_tracks += 1u32
+    va
+}
+
+/// `BinkCloseTrack(htrack)`.
+pub fn bink_close_track(mut state: Bink2State, htrack: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = resolve_track_slot(state, htrack) else { return }
+    let va = state.track_slots[idx].va
+    state.track_slots[idx].alive = false
+    state.track_slots[idx].va = 0u64
+    state.track_slots[idx].record = .None
+    state.free_track_slots.push(idx.to_u32())
+    state.live_tracks = state.live_tracks.saturating_sub(1u32)
+    retire_track_block_va(mut state, va)
+}
+
+/// `BinkGetTrackData(htrack, dest_va)` — honestly reports unavailable Bink Audio decode.
+pub fn bink_get_track_data(
+    mut state: Bink2State,
+    htrack: u64,
+    dest_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = resolve_track_slot(state, htrack) else {
+        set_error(mut state, "Invalid Bink track handle.")
+        return 0u32
+    }
+    let .Some(rec) = state.track_slots[idx].record else {
+        set_error(mut state, "Invalid Bink track handle.")
+        return 0u32
+    }
+    if dest_va == 0u64 {
+        set_error(mut state, "Invalid destination buffer in BinkGetTrackData.")
+        return 0u32
+    }
+    if !state.is_live_bink(rec.bink_va) {
+        set_error(mut state, "Parent Bink handle is closed.")
+        return 0u32
+    }
+    set_error(mut state, "Bink Audio decoding is not implemented in zero-framework win32_bink2.")
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// SRT subtitles (strictly VFS-only)
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8
+}
+
+priv fn trim_bytes_span(data: [u8], s0: u64, e0: u64) -> (u64, u64) {
+    let s = s0
+    let e = e0
+    while s < e && is_ascii_ws(data[s]) { s += 1u64 }
+    while e > s && is_ascii_ws(data[e - 1u64]) { e -= 1u64 }
+    (s, e)
+}
+
+priv fn parse_u64_digits(data: [u8], s: u64, e: u64) -> Option<u64> {
+    if s >= e {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in s..e {
+        let b = data[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        acc = acc.saturating_mul(10u64).saturating_add((b - 0x30u8).to_u64())
+    }
+    .Some(acc)
+}
+
+priv fn find_byte_range(data: [u8], s: u64, e: u64, needle: u8) -> Option<u64> {
+    for i in s..e {
+        if data[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_arrow(data: [u8], s: u64, e: u64) -> Option<u64> {
+    if e < s + 3u64 {
+        return .None
+    }
+    for i in s..(e - 2u64) {
+        if data[i] == 0x2Du8 && data[i + 1u64] == 0x2Du8 && data[i + 2u64] == 0x3Eu8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_srt_ts_ms(data: [u8], raw_s: u64, raw_e: u64) -> Option<u64> {
+    let (s, e) = trim_bytes_span(data, raw_s, raw_e)
+    let .Some(c1) = find_byte_range(data, s, e, 0x3Au8) else { return .None }
+    let .Some(c2) = find_byte_range(data, c1 + 1u64, e, 0x3Au8) else { return .None }
+    let .Some(h) = parse_u64_digits(data, s, c1) else { return .None }
+    let .Some(m) = parse_u64_digits(data, c1 + 1u64, c2) else { return .None }
+    let sep_opt: Option<u64> = match find_byte_range(data, c2 + 1u64, e, 0x2Cu8) {
+        .Some(p) => .Some(p)
+        .None => find_byte_range(data, c2 + 1u64, e, 0x2Eu8)
+    }
+    let (sec_e, ms) = match sep_opt {
+        .Some(p) => {
+            let ms_end = p + 1u64
+            while ms_end < e && data[ms_end] >= 0x30u8 && data[ms_end] <= 0x39u8 {
+                ms_end += 1u64
+            }
+            let mv: u64 = if ms_end == p + 1u64 {
+                0u64
+            } else {
+                parse_u64_digits(data, p + 1u64, ms_end) ?? 0u64
+            }
+            (p, std.num.min(mv, 999u64))
+        }
+        .None => (e, 0u64)
+    }
+    let .Some(sec) = parse_u64_digits(data, c2 + 1u64, sec_e) else { return .None }
+    .Some(
+        h.saturating_mul(3_600_000u64)
+            .saturating_add(m.saturating_mul(60_000u64))
+            .saturating_add(sec.saturating_mul(1_000u64))
+            .saturating_add(ms),
+    )
+}
+
+priv struct ParsedSubtitle {
+    start_ms: u64
+    end_ms: u64
+    text_nul: Vec<u8>
+}
+
+priv fn parse_srt_bytes(data: [u8]) -> Vec<ParsedSubtitle> {
+    let out: Vec<ParsedSubtitle> = Vec.new()
+    let pos: u64 = if data.len() >= 3u64
+        && data[0] == 0xEFu8
+        && data[1] == 0xBBu8
+        && data[2] == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    let n = data.len()
+    let lines: Vec<(u64, u64)> = Vec.new()
+    while pos < n {
+        let start = pos
+        while pos < n && data[pos] != 0x0Au8 {
+            pos += 1u64
+        }
+        let end = if pos > start && data[pos - 1u64] == 0x0Du8 { pos - 1u64 } else { pos }
+        lines.push((start, end))
+        if pos < n {
+            pos += 1u64
+        }
+    }
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let (ls, le) = lines[li]
+        li += 1u64
+        let (ts, te) = trim_bytes_span(data, ls, le)
+        if ts >= te {
+            continue
+        }
+        let arrow_opt = find_arrow(data, ts, te)
+        if arrow_opt.is_none() && li < lines.len() {
+            let (ns, ne) = lines[li]
+            let (nts, nte) = trim_bytes_span(data, ns, ne)
+            if find_arrow(data, nts, nte) is .Some(ap) {
+                ts = nts
+                te = nte
+                arrow_opt = .Some(ap)
+                li += 1u64
+            } else {
+                continue
+            }
+        }
+        let .Some(ap) = arrow_opt else { continue }
+        let (rhs_s, rhs_e0) = trim_bytes_span(data, ap + 3u64, te)
+        let rhs_e = rhs_s
+        while rhs_e < rhs_e0 && !is_ascii_ws(data[rhs_e]) {
+            rhs_e += 1u64
+        }
+        let .Some(start_ms) = parse_srt_ts_ms(data, ts, ap) else { continue }
+        let .Some(end_ms) = parse_srt_ts_ms(data, rhs_s, rhs_e) else { continue }
+        let text: Vec<u8> = Vec.new()
+        while li < lines.len() {
+            let (bs, be) = lines[li]
+            li += 1u64
+            let (tbs, tbe) = trim_bytes_span(data, bs, be)
+            if tbs >= tbe {
+                break
+            }
+            if !text.is_empty() {
+                text.push_byte(0x0Au8)
+            }
+            for k in bs..be {
+                let ch = data[k]
+                if ch != 0u8 {
+                    text.push_byte(ch)
+                }
+            }
+        }
+        if !text.is_empty() {
+            text.push_byte(0u8)
+            out.push(ParsedSubtitle { start_ms, end_ms, text_nul: move text })
+        }
+    }
+    move out
+}
+
+/// `BinkLoadSubtitles(hbink, name_va)` — load SRT subtitles strictly via `Vfs`.
+pub fn bink_load_subtitles(
+    mut state: Bink2State,
+    hbink: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if !state.is_live_bink(hbink) || name_va == 0u64 {
+        return 0i32
+    }
+    let .Some(path_str) = guest_read_str_a(name_va) else { return 0i32 }
+    if path_str.is_empty() {
+        return 0i32
+    }
+    let .Some(raw) = read_vfs_file_with_err(mut state, path_str, MAX_SUBTITLE_FILE_BYTES) else {
+        return 0i32
+    }
+    let parsed = parse_srt_bytes(raw.view_of())
+    let entries: Vec<SubtitleEntry> = Vec.with_capacity(parsed.len())
+    for i in 0u64..parsed.len() {
+        let len = parsed[i].text_nul.len()
+        let .Some(va) = heap_alloc_bytes(mut state, len) else {
+            free_subtitles(mut state, mut entries)
+            return 0i32
+        }
+        if !guest_write_exact(va, parsed[i].text_nul.view_of()) {
+            let _ = heap_free_bytes(mut state, va)
+            free_subtitles(mut state, mut entries)
+            return 0i32
+        }
+        entries.push(SubtitleEntry {
+            start_ms: parsed[i].start_ms
+            end_ms: parsed[i].end_ms
+            text_va: va
+        })
+    }
+    let count = std.num.min(entries.len(), std.i32.MAX.to_u64()).to_i32()
+    let .Some((idx, inst)) = take_bink(mut state, hbink) else {
+        free_subtitles(mut state, mut entries)
+        return 0i32
+    }
+    free_subtitles(mut state, mut inst.subtitles)
+    inst.subtitles = move entries
+    put_bink(mut state, idx, move inst)
+    count
+}
+
+/// `BinkCurrentSubtitle(hbink)` — returns `PROT_RW` NUL-terminated guest VA or `0`.
+pub fn bink_current_subtitle(state: Bink2State, hbink: u64) -> u64 {
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return 0u64 }
+    let .Some(inst) = state.bink_slots[idx].body else { return 0u64 }
+    if inst.subtitles.is_empty() {
+        return 0u64
+    }
+    let cur_frame = inst.frame_num.saturating_sub(1u32).to_u64()
+    let fps_num = std.num.max(inst.fps_num, 1u32).to_u64()
+    let fps_den = std.num.max(inst.fps_den, 1u32).to_u64()
+    let time_ms = cur_frame.saturating_mul(fps_den).saturating_mul(1_000u64) / fps_num
+    for i in 0u64..inst.subtitles.len() {
+        let e = inst.subtitles[i]
+        if time_ms >= e.start_ms && time_ms <= e.end_ms {
+            return e.text_va
+        }
+    }
+    0u64
+}
+
+/// `BinkGetSubtitleByIndex(hbink, index)` — returns `PROT_RW` guest VA or `0`.
+pub fn bink_get_subtitle_by_index(state: Bink2State, hbink: u64, index: i32) -> u64 {
+    if index < 0i32 {
+        return 0u64
+    }
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return 0u64 }
+    let .Some(inst) = state.bink_slots[idx].body else { return 0u64 }
+    let i = index.to_u64()
+    if i < inst.subtitles.len() { inst.subtitles[i].text_va } else { 0u64 }
+}

@@ -1,0 +1,1066 @@
+/// Comprehensive unit and integration test suite for `win32_bink2`.
+///
+/// Covers:
+/// - ABI constants, disjoint dispatch band (`0xFFFF_4249_4B00_0000`, stride 16),
+///   disjoint handle tag (`0x32 << 56`), `DllRegistry` registration, and exact
+///   80/80 parity against `db/win32_apis.tsv`.
+/// - Synthetic minimal `KB2h` / `KB2i` streams (zero copyrighted `.bk2` data)
+///   and `KB2v` containers built via `bink2_codec` (`parse_annex_b_hevc` +
+///   `build_kb2v`), including bit-exact YUV420p comparison against
+///   `bink2_codec.Bink2StreamDecoder`.
+/// - Full `BINKFROMMEMORY` round-trip (`BinkOpen` -> `BinkDoFrame` ->
+///   `BinkCopyToBuffer` / `BinkCopyToBufferRect` across RGB/YUV surface formats,
+///   negative pitch, and unaligned `+1` guest buffers -> `BinkNextFrame` ->
+///   `BinkPause` -> `BinkGoto` -> `BinkClose`), `BinkLogoAddress()`,
+///   `BINKNOFRAMEBUFFERS` + `BinkAllocateFrameBuffers` + `BinkRegisterFrameBuffers`,
+///   and verified Win64 `BINK` header struct sync at exact offsets.
+/// - Honest rejection of unsupported surface formats, corrupt/truncated `.bk2`,
+///   `KB2v` (valid and malformed), legacy `BIK*`, corrupt frame payloads, and
+///   unbacked guest I/O callbacks, with populated `BinkGetError()`.
+/// - Strictly VFS-only path enforcement (no-VFS rejection, case-insensitive
+///   lookup, `BINKFILEOFFSET`, raw host path isolation, `..` escape, unmounted
+///   drive, directory rejection) and VFS-only SRT subtitles over `MemFs`.
+/// - Audio track metadata (`BinkGetTrack*`, `BinkOpenTrack`/`BinkCloseTrack`,
+///   `BinkGetTrackData` honest `0` + error, `BINKSNDTRACK`, volume/pan/speakers),
+///   `BinkUtilMalloc`/`Free`, tagged `BinkUtilMutex*` & `HBINKBUFFER` handles,
+///   async thread state, `BinkSetSoundSystem*`, `BinkSetMemory`, `BinkFreeGlobals`,
+///   `RADTimerRead`, stale `HBINK`/`HBINKTRACK` rejection, retired-VA quarantine,
+///   Win64 `dispatch_va` (`[rsp + 0x20 + k * 8]`), and idempotent `.destroy()`.
+namespace win32_bink2
+
+priv const SCRATCH_PAGES: u64 = 16
+
+priv fn alloc_scratch() -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let unit = if ps == 0u64 { 4096u64 } else { ps }
+    let len = unit * SCRATCH_PAGES
+    match (try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)) {
+        .Ok(va) => (va, len)
+        .Err(_) => {
+            assert false
+            (0u64, 0u64)
+        }
+    }
+}
+
+priv fn free_scratch(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 && len != 0u64 {
+        assert (try port_guest_mem.vm_free(va, len)).is_ok()
+    }
+}
+
+priv fn write_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte(0u8)
+    let v = std.bytes.Bytes.into_vec(move out)
+    assert guest_write_exact(va, v.view_of())
+}
+
+priv fn read_error_str(mut st: Bink2State) -> str needs { port_guest_mem.GuestMemSys } {
+    let va = bink_get_error(mut st)
+    assert va != 0u64
+    guest_read_str_a(va) ?? ""
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len()
+    for i in 0u64..=limit {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_test_vfs() -> win32_rt_base.Vfs fails { win32_rt_base.VfsError } {
+    win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c", "C:\\Work", .None))?
+}
+
+priv fn write_memfs(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(p) && !p.is_empty() && p != "/" {
+        std.sys.Fs.make_dir_all(p.to_owned())?
+    }
+    let owned: Vec<u8> = Vec.with_capacity(data.len())
+    owned.push_bytes(data)
+    std.sys.Fs.write(path, owned)?
+}
+
+// ---------------------------------------------------------------------------
+// Minimal clean-room LSB-first bit writer for synthetic 1-slice KB2 packets
+// ---------------------------------------------------------------------------
+
+priv struct TestBitWriter {
+    bytes: Vec<u8>
+    cur: u32
+    bits: u32
+}
+
+priv fn tbw_new(frame_flags: u32) -> TestBitWriter {
+    let b: Vec<u8> = []
+    b.resize_u8(8u64, 0u8)
+    b.put_u32_le(0u64, frame_flags)
+    TestBitWriter { bytes: move b, cur: 0u32, bits: 0u32 }
+}
+
+priv fn tbw_bit(mut bw: TestBitWriter, bit: u32) {
+    bw.cur |= (bit & 1u32) << bw.bits
+    bw.bits += 1u32
+    if bw.bits == 32u32 {
+        bw.bytes.push_u32_le(bw.cur)
+        bw.cur = 0u32
+        bw.bits = 0u32
+    }
+}
+
+priv fn tbw_bits(mut bw: TestBitWriter, val: u32, n: u32) {
+    for i in 0u32..n {
+        tbw_bit(mut bw, (val >> i) & 1u32)
+    }
+}
+
+priv fn tbw_finish(move bw: TestBitWriter) -> Vec<u8> {
+    if bw.bits != 0u32 {
+        bw.bytes.push_u32_le(bw.cur)
+    }
+    bw.bytes
+}
+
+priv fn encode_dc_list(mut bw: TestBitWriter, levels: [i32]) {
+    let any = false
+    for i in 0u64..levels.len() {
+        if levels[i] != 0i32 { any = true }
+    }
+    if !any {
+        tbw_bit(mut bw, 0u32)
+        return
+    }
+    tbw_bit(mut bw, 1u32)
+    for i in 0u64..levels.len() {
+        let v = levels[i]
+        if v == 0i32 {
+            tbw_bit(mut bw, 0u32)
+            continue
+        }
+        let mag: u32 = if v < 0i32 { (-v).to_u32() } else { v.to_u32() }
+        let sign: u32 = if v < 0i32 { 1u32 } else { 0u32 }
+        if mag <= 3u32 {
+            tbw_bits(mut bw, (1u32 << mag) - 1u32, mag)
+            tbw_bit(mut bw, 0u32)
+        } else {
+            let eb: u32 = 1u32
+            while mag >= 2u32 + (2u32 << eb) {
+                eb += 1u32
+            }
+            let k = eb + 3u32
+            tbw_bits(mut bw, (1u32 << k) - 1u32, k)
+            tbw_bit(mut bw, 0u32)
+            tbw_bits(mut bw, mag - (2u32 + (1u32 << eb)), eb)
+        }
+        tbw_bit(mut bw, sign)
+    }
+}
+
+/// Build a valid 1-MB (32x32) DC-only intra keyframe packet (`frame_flags = 0x2000`).
+priv fn make_intra_32x32(dc_y0: i32, dc_cr0: i32, dc_cb0: i32) -> Vec<u8> {
+    let bw = tbw_new(0x2000u32)
+    // qdelta = 0 -> bit 1
+    tbw_bit(mut bw, 1u32)
+    // Y cbp16 = 0 (prev=0 -> bit 1), alt = 0 (bit 0)
+    tbw_bit(mut bw, 1u32)
+    tbw_bit(mut bw, 0u32)
+    let dy: [i32; 16] = [dc_y0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    encode_dc_list(mut bw, dy)
+    // Cr cbp4 = 0 (0, 0000, alt=0)
+    tbw_bits(mut bw, 0u32, 6u32)
+    let dcr: [i32; 4] = [dc_cr0, 0, 0, 0]
+    encode_dc_list(mut bw, dcr)
+    // Cb cbp4 = 0 (0, 0000, alt=0)
+    tbw_bits(mut bw, 0u32, 6u32)
+    let dcb: [i32; 4] = [dc_cb0, 0, 0, 0]
+    encode_dc_list(mut bw, dcb)
+    tbw_finish(move bw)
+}
+
+/// Build a valid 1-MB (32x32) skip inter P-frame packet (`frame_flags = 0x2000`).
+/// Initial MTF is `[2, 3, 1, 0]`; mode `1` (skip) is at index 2 -> `0b000` (3 bits).
+priv fn make_skip_32x32() -> Vec<u8> {
+    let bw = tbw_new(0x2000u32)
+    tbw_bits(mut bw, 0u32, 3u32)
+    tbw_finish(move bw)
+}
+
+priv fn make_synthetic_bk2(
+    magic: [u8; 4],
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    video_flags: u32,
+    pkts: [Vec<u8>],
+    is_key: [bool],
+    track_max: [u32],
+    track_type: [u32],
+    track_id: [u32],
+) -> Vec<u8> {
+    let fourcc = port_bytes.FourCc.from_bytes(magic).to_u32_le()
+    let extra_bytes: u64 = if bink2_codec.has_extended_header(fourcc) {
+        let base = (video_flags >> 24).to_u64() * 4u64 + 4u64
+        if (video_flags & 0x04u32) != 0u32 {
+            base + 12u64
+        } else if (video_flags & 0x10000u32) != 0u32 {
+            base + 24u64
+        } else {
+            base
+        }
+    } else {
+        0u64
+    }
+    let n_tracks = track_max.len()
+    let n_frames = pkts.len()
+    let tables_off = 0x2Cu64 + extra_bytes
+    let data_off = tables_off + (n_tracks * 3u64 + n_frames + 1u64) * 4u64
+    let cur = data_off
+    let offsets: Vec<u32> = Vec.with_capacity(n_frames + 1u64)
+    let largest: u32 = 0u32
+    let audio_prefix = n_tracks * 4u64
+    for i in 0u64..n_frames {
+        let raw_len = audio_prefix + pkts[i].len()
+        let aligned = bink2_codec.align4(raw_len)
+        if aligned.to_u32() > largest {
+            largest = aligned.to_u32()
+        }
+        let kbit: u32 = if is_key[i] { 1u32 } else { 0u32 }
+        offsets.push((cur.to_u32() & ~3u32) | kbit)
+        cur += aligned
+    }
+    offsets.push(cur.to_u32() & ~3u32)
+
+    let hdr = bink2_codec.Bk2FileHeader {
+        magic
+        file_size_minus_8: cur.saturating_sub(8u64).to_u32()
+        frames: n_frames.to_u32()
+        largest_frame_size: largest
+        frames_dup: n_frames.to_u32()
+        width
+        height
+        fps_num
+        fps_den
+        video_flags
+        num_tracks: n_tracks.to_u32()
+    }
+    let out: Vec<u8> = Vec.with_capacity(cur)
+    let hb = hdr.to_bytes()
+    out.push_bytes(hb)
+    for _ in 0u64..extra_bytes { out.push_byte(0u8) }
+    for i in 0u64..n_tracks { out.push_u32_le(track_max[i]) }
+    for i in 0u64..n_tracks { out.push_u32_le(track_type[i]) }
+    for i in 0u64..n_tracks { out.push_u32_le(track_id[i]) }
+    for i in 0u64..=n_frames { out.push_u32_le(offsets[i]) }
+    for i in 0u64..n_frames {
+        for _ in 0u64..n_tracks { out.push_u32_le(0u32) }
+        out.push_bytes(pkts[i].view_of())
+        while (out.len() & 3u64) != 0u64 {
+            out.push_byte(0u8)
+        }
+    }
+    assert out.len() == cur
+    move out
+}
+
+priv fn make_3frame_kb2h() -> Vec<u8> {
+    let pkts: Vec<Vec<u8>> = [
+        make_intra_32x32(6i32, 3i32, -2i32)
+        make_skip_32x32()
+        make_intra_32x32(-5i32, -3i32, 4i32)
+    ]
+    let keys: [bool; 3] = [true, false, true]
+    let empty: [u32; 0] = []
+    make_synthetic_bk2(b"KB2h", 31u32, 31u32, 30u32, 1u32, 0u32, pkts.view_of(), keys, empty, empty, empty)
+}
+
+priv fn call_export(
+    mut st: Bink2State,
+    name: str,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(va) = export_va(name) else {
+        assert false
+        return 0u64
+    }
+    match dispatch_va(mut st, va, args) {
+        .Some(rax) => rax
+        .None => {
+            assert false
+            0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. ABI constants, registry registration, and exact db/win32_apis.tsv parity
+// ---------------------------------------------------------------------------
+
+test "abi constants, dispatch band, handle tag, and DllRegistry registration" {
+    assert ABI_VERSION == 1u32
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4249_4B00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 80u64
+    assert DISPATCH_END == DISPATCH_BASE + 80u64 * 16u64
+    assert BINK_HANDLE_TAG_BYTE == 0x32u8
+    assert BINK_HANDLE_TAG == 0x3200_0000_0000_0000u64
+    assert !has_bink_handle_tag(0u64)
+    assert !has_bink_handle_tag(0x0000_0000_0000_0100u64)
+    assert has_bink_handle_tag(tag_bink_handle(0x100u64))
+
+    // Invalid ranges rejected atomically without mutating registry.
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 16u64, 16u64)).is_err()
+    assert bad_reg.builtin_count() == 0u64
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == 80u64
+
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        let expected_va = DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert export_index(name) == .Some(i)
+        assert export_va(name) == .Some(expected_va)
+        assert is_dispatch_va(expected_va)
+        assert !is_dispatch_va(expected_va + 1u64)
+        let resolved = reg.resolve_name("BINK2W64.DLL", name)?
+        assert resolved == .FnPtr(expected_va)
+    }
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert export_va("BinkOpenMiles").is_none()
+    assert export_va("BinkBufferOpen").is_none()
+}
+
+test "export list matches db/win32_apis.tsv verbatim (80 exports)" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read_text("../db/win32_apis.tsv")?
+        let tsv_names: Vec<str> = Vec.new()
+        let pos: u64 = 0u64
+        let n = raw.len()
+        while pos < n {
+            let start = pos
+            while pos < n && raw.byte(pos) != 0x0Au8 {
+                pos += 1u64
+            }
+            let end = if pos > start && raw.byte(pos - 1u64) == 0x0Du8 { pos - 1u64 } else { pos }
+            if pos < n { pos += 1u64 }
+            let line: view str = raw[start..end]
+            if line.len() > 13u64 && line[0u64..13u64] == "bink2w64.dll\t" {
+                let sym_end = 13u64
+                while sym_end < line.len() && line.byte(sym_end) != 0x09u8 {
+                    sym_end += 1u64
+                }
+                let ord_start = sym_end + 1u64
+                let ord_end = ord_start
+                while ord_end < line.len() && line.byte(ord_end) != 0x09u8 {
+                    ord_end += 1u64
+                }
+                assert line[ord_start..ord_end] == "-"
+                tsv_names.push(line[13u64..sym_end].clone())
+            }
+        }
+        assert tsv_names.len() == EXPORT_COUNT
+        for i in 0u64..EXPORT_COUNT {
+            assert tsv_names[i] == EXPORT_NAMES[i]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. BINKFROMMEMORY round-trip, pixel parity, formats, transport & header sync
+// ---------------------------------------------------------------------------
+
+test "synthetic KB2h round-trip, pixel parity, surface formats, and transport" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (scratch, slen) = alloc_scratch()
+        let st = Bink2State.new()
+        let bk2 = make_3frame_kb2h()
+        let bk2_va = scratch + 1u64 // unaligned +1 source buffer
+        assert guest_write_exact(bk2_va, bk2.view_of())
+
+        // Reference decode via `bink2_codec.Bink2StreamDecoder`.
+        let ref_dec = bink2_codec.Bink2StreamDecoder.open(bk2.view_of())?
+        let ref_f1: Vec<u8> = []
+        let ref_f2: Vec<u8> = []
+        let ref_f3: Vec<u8> = []
+        assert ref_dec.decode_next_yuv420p(mut ref_f1)?
+        assert ref_dec.decode_next_yuv420p(mut ref_f2)?
+        assert ref_dec.decode_next_yuv420p(mut ref_f3)?
+
+        let hbink = bink_open_memory(mut st, bk2_va, 0u32)
+        assert hbink != 0u64
+        assert st.is_live_bink(hbink)
+        assert st.live_bink_count() == 1u32
+        assert read_error_str(mut st).is_empty()
+
+        // Verify synced Win64 `BINK` header fields.
+        assert guest_rd_u32(hbink + BINK_OFF_WIDTH) == .Some(31u32)
+        assert guest_rd_u32(hbink + BINK_OFF_HEIGHT) == .Some(31u32)
+        assert guest_rd_u32(hbink + BINK_OFF_FRAMES) == .Some(3u32)
+        assert guest_rd_u32(hbink + BINK_OFF_FRAME_NUM) == .Some(1u32)
+        assert guest_rd_u32(hbink + BINK_OFF_LAST_FRAME_NUM) == .Some(1u32)
+        assert guest_rd_u32(hbink + BINK_OFF_FRAME_RATE) == .Some(30u32)
+        assert guest_rd_u32(hbink + BINK_OFF_FRAME_RATE_DIV) == .Some(1u32)
+        assert guest_rd_u32(hbink + BINK_OFF_READ_ERROR) == .Some(0u32)
+        assert guest_rd_u32(hbink + BINK_OFF_SIZE) == .Some(bk2.len().to_u32())
+        assert guest_rd_u32(hbink + BINK_OFF_SND_SIZE) == .Some(0u32)
+        assert guest_rd_u32(hbink + BINK_OFF_NUM_TRACKS) == .Some(0u32)
+        assert guest_rd_u32(hbink + BINK_OFF_PAUSED) == .Some(0u32)
+        assert guest_rd_u32(hbink + BINK_OFF_FOURCC) == .Some(port_bytes.FourCc.from_bytes(b"KB2h").to_u32_le())
+        assert guest_rd_u32(hbink + BINK_OFF_NUM_SLICES) == .Some(1u32)
+        assert guest_rd_u32(hbink + BINK_OFF_WILL_LOOP) == .Some(0u32)
+
+        assert bink_wait(mut st, hbink) == 0i32
+        assert bink_do_frame(mut st, hbink) == 0i32
+
+        // Blit frame 1 as 8-bit luma to unaligned +1 destination and check bit-exact Y parity.
+        let dst_y8 = scratch + 4097u64
+        assert bink_copy_to_buffer(mut st, hbink, dst_y8, 32i32, 32u32, 0u32, 0u32, BINKSURFACE8) == 0i32
+        let got_y: [u8; 31] = [0u8; 31]
+        assert guest_read_exact(dst_y8, mut got_y)
+        let saw_non_black = false
+        for x in 0u64..31u64 {
+            assert got_y[x] == ref_f1[x]
+            if got_y[x] != 0x10u8 { saw_non_black = true }
+        }
+        assert saw_non_black
+
+        // Test BGRA32, RGBA32, BGRA32A, BGR24, RGB565, RGB555, YUY2, UYVY, YV12.
+        let dst_px = scratch + 8193u64
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 128i32, 32u32, 0u32, 0u32, BINKSURFACE32) == 0i32
+        let bgra: [u8; 4] = [0u8; 4]
+        assert guest_read_exact(dst_px, mut bgra)
+        assert bgra[3] == 0xFFu8
+
+        let dst_rgba = scratch + 16385u64
+        assert bink_copy_to_buffer(mut st, hbink, dst_rgba, 128i32, 32u32, 0u32, 0u32, BINKSURFACE32R) == 0i32
+        let rgba: [u8; 4] = [0u8; 4]
+        assert guest_read_exact(dst_rgba, mut rgba)
+        assert rgba[0] == bgra[2] && rgba[1] == bgra[1] && rgba[2] == bgra[0] && rgba[3] == 0xFFu8
+
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 128i32, 32u32, 0u32, 0u32, BINKSURFACE32A) == 0i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 128i32, 32u32, 0u32, 0u32, BINKSURFACE32RA) == 0i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 96i32, 32u32, 0u32, 0u32, BINKSURFACE24R) == 0i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 64i32, 32u32, 0u32, 0u32, BINKSURFACE4444) == 0i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 64i32, 32u32, 0u32, 0u32, BINKSURFACE5551) == 0i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 64i32, 32u32, 0u32, 0u32, BINKSURFACE655) == 0i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 64i32, 32u32, 0u32, 0u32, BINKSURFACE664) == 0i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 64i32, 32u32, 0u32, 0u32, BINKSURFACE555R) == 0i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 64i32, 32u32, 0u32, 0u32, BINKSURFACE565R) == 0i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 96i32, 32u32, 0u32, 0u32, BINKSURFACE24) == 0i32
+        let bgr: [u8; 3] = [0u8; 3]
+        assert guest_read_exact(dst_px, mut bgr)
+        assert bgr[0] == bgra[0] && bgr[1] == bgra[1] && bgr[2] == bgra[2]
+
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 64i32, 32u32, 0u32, 0u32, BINKSURFACE565) == 0i32
+        let p565_raw: [u8; 2] = [0u8; 2]
+        assert guest_read_exact(dst_px, mut p565_raw)
+        let exp565: u16 = ((bgra[2].to_u16() >> 3) << 11) | ((bgra[1].to_u16() >> 2) << 5) | (bgra[0].to_u16() >> 3)
+        assert std.bytes.load_u16_le(p565_raw, 0u64) == exp565
+
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 64i32, 32u32, 0u32, 0u32, BINKSURFACE555) == 0i32
+        let p555_raw: [u8; 2] = [0u8; 2]
+        assert guest_read_exact(dst_px, mut p555_raw)
+        let exp555: u16 = ((bgra[2].to_u16() >> 3) << 10) | ((bgra[1].to_u16() >> 3) << 5) | (bgra[0].to_u16() >> 3)
+        assert std.bytes.load_u16_le(p555_raw, 0u64) == exp555
+
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 64i32, 32u32, 0u32, 0u32, BINKSURFACEYUY2) == 0i32
+        let yuy2: [u8; 4] = [0u8; 4]
+        assert guest_read_exact(dst_px, mut yuy2)
+        assert yuy2[0] == ref_f1[0] && yuy2[2] == ref_f1[1]
+
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 64i32, 32u32, 0u32, 0u32, BINKSURFACEUYVY) == 0i32
+        let uyvy: [u8; 4] = [0u8; 4]
+        assert guest_read_exact(dst_px, mut uyvy)
+        assert uyvy[0] == yuy2[1] && uyvy[1] == yuy2[0] && uyvy[2] == yuy2[3] && uyvy[3] == yuy2[2]
+
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 32i32, 32u32, 0u32, 0u32, BINKSURFACEYV12) == 0i32
+        let yv_y: [u8; 1] = [0u8; 1]
+        assert guest_read_exact(dst_px, mut yv_y)
+        assert yv_y[0] == ref_f1[0]
+
+        // Bottom-up DIB blit (negative pitch): row 0 writes to `dst_base`.
+        let bu_buf = scratch + 24576u64
+        let bu_top = bu_buf + 31u64 * 128u64
+        assert bink_copy_to_buffer_rect(
+            mut st, hbink, bu_top, -128i32, 32u32, 0u32, 0u32, 0u32, 0u32, 4u32, 4u32, BINKSURFACE32,
+        ) == 0i32
+        let bu_px: [u8; 4] = [0u8; 4]
+        assert guest_read_exact(bu_top, mut bu_px)
+        assert bu_px == bgra
+
+        // Unsupported surface format must fail honestly without modifying destination.
+        let sentinel: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        assert guest_write_exact(dst_px, sentinel)
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 128i32, 32u32, 0u32, 0u32, 18u32) == 1i32
+        assert str_contains(read_error_str(mut st), "Unsupported")
+        let after_bad: [u8; 4] = [0u8; 4]
+        assert guest_read_exact(dst_px, mut after_bad)
+        assert after_bad == sentinel
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 128i32, 32u32, 0u32, 0u32, 31u32) == 1i32
+
+        // Advance to frame 2 (skip P-frame) and frame 3 (second keyframe, distinct DC).
+        bink_next_frame(mut st, hbink)
+        assert guest_rd_u32(hbink + BINK_OFF_FRAME_NUM) == .Some(2u32)
+        assert guest_rd_u32(hbink + BINK_OFF_LAST_FRAME_NUM) == .Some(1u32)
+        assert bink_do_frame(mut st, hbink) == 0i32
+
+        assert bink_copy_to_buffer(mut st, hbink, dst_y8, 32i32, 32u32, 0u32, 0u32, BINKSURFACE8) == 0i32
+        let f2_y0: [u8; 1] = [0u8; 1]
+        assert guest_read_exact(dst_y8, mut f2_y0)
+        assert f2_y0[0] == ref_f2[0]
+
+        // Async decode path completes synchronously (`caps: []`) and waits cleanly.
+        bink_next_frame(mut st, hbink)
+        let tids_va = scratch + 32769u64
+        assert guest_wr_u32(tids_va, 0u32)
+        assert guest_wr_u32(tids_va + 4u64, 1u32)
+        assert bink_do_frame_async_multi(mut st, hbink, tids_va, 2i32) == 1i32
+        assert bink_do_frame_async_wait(mut st, hbink, -1i32) == 1i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_y8, 32i32, 32u32, 0u32, 0u32, BINKSURFACE8) == 0i32
+        let f3_y0: [u8; 1] = [0u8; 1]
+        assert guest_read_exact(dst_y8, mut f3_y0)
+        assert f3_y0[0] == ref_f3[0]
+        assert f3_y0[0] != ref_f1[0]
+
+        // Non-loop clamps at last frame; loop wraps to 1.
+        bink_next_frame(mut st, hbink)
+        assert guest_rd_u32(hbink + BINK_OFF_FRAME_NUM) == .Some(3u32)
+        bink_set_will_loop(mut st, hbink, 1i32)
+        assert guest_rd_u32(hbink + BINK_OFF_WILL_LOOP) == .Some(1u32)
+        bink_next_frame(mut st, hbink)
+        assert guest_rd_u32(hbink + BINK_OFF_FRAME_NUM) == .Some(1u32)
+        assert guest_rd_u32(hbink + BINK_OFF_LAST_FRAME_NUM) == .Some(3u32)
+
+        // Pause / resume and BinkWait sync.
+        assert bink_pause(mut st, hbink, 1i32) == 1i32
+        assert guest_rd_u32(hbink + BINK_OFF_PAUSED) == .Some(1u32)
+        assert bink_wait(mut st, hbink) == 1i32
+        assert bink_pause(mut st, hbink, 0i32) == 0i32
+        assert guest_rd_u32(hbink + BINK_OFF_PAUSED) == .Some(0u32)
+        assert bink_wait(mut st, hbink) == 0i32
+
+        // Keyframe queries (frames 1 and 3 are keyframes).
+        assert bink_get_key_frame(st, hbink, 2u32, 0i32) == 1u32
+        assert bink_get_key_frame(st, hbink, 2u32, 1i32) == 3u32
+        assert bink_get_key_frame(st, hbink, 1u32, 0x81i32) == 3u32
+        assert bink_get_key_frame(st, hbink, 3u32, 0x80i32) == 1u32
+        assert bink_get_key_frame(st, hbink, 2u32, 2i32) == 1u32
+
+        // Non-quick goto to frame 2 decodes frame 1 first and targets frame 2.
+        bink_goto(mut st, hbink, 3u32, 1i32)
+        assert guest_rd_u32(hbink + BINK_OFF_FRAME_NUM) == .Some(3u32)
+        bink_goto(mut st, hbink, 2u32, 0i32)
+        assert guest_rd_u32(hbink + BINK_OFF_FRAME_NUM) == .Some(2u32)
+        assert bink_do_frame(mut st, hbink) == 0i32
+
+        // Telemetry, rects, video on/off, bg I/O, GPU info.
+        let sum_va = scratch + 40961u64
+        bink_get_summary(st, hbink, sum_va)
+        assert guest_rd_u32(sum_va + 0x00u64) == .Some(31u32)
+        assert guest_rd_u32(sum_va + 0x20u64) == .Some(3u32)
+        assert guest_rd_u32(sum_va + 0x08u64) == .Some(100u32)
+
+        let rt_va = scratch + 41201u64
+        bink_get_realtime(st, hbink, rt_va, 10u32)
+        assert guest_rd_u32(rt_va + 0x00u64) == .Some(2u32)
+        assert (guest_rd_u32(rt_va + 0x0Cu64) ?? 0u32) >= 1u32
+
+        let gpu_va = scratch + 42000u64
+        assert guest_fill(gpu_va, 0xAAu8, BINK_GPU_BUFFERS_SIZE)
+        assert bink_get_gpu_data_buffers_info(hbink, gpu_va) == 0i32
+        assert guest_rd_u32(gpu_va) == .Some(0u32)
+        bink_register_gpu_data_buffers(mut st, hbink, gpu_va)
+        assert guest_rd_u64(hbink + BINK_OFF_GPU_BUFFERS_PTR) == .Some(gpu_va)
+
+        assert bink_get_rects(st, hbink, 0u32) == 1i32
+        assert bink_set_video_on_off(mut st, hbink, 0i32) == 0i32
+        assert bink_get_rects(st, hbink, 0u32) == 0i32
+        assert bink_set_video_on_off(mut st, hbink, 1i32) == 1i32
+        assert bink_control_background_io(mut st, hbink, BINKBGIOSUSPEND) == 1i32
+        assert bink_control_background_io(mut st, hbink, BINKBGIORESUME) == 0i32
+        bink_service(st, hbink)
+        assert bink_should_skip(mut st, hbink) == 0i32 || bink_should_skip(mut st, hbink) == 1i32
+
+        // Close & verify stale handle rejection + retired-VA quarantine.
+        bink_close(mut st, hbink)
+        assert !st.is_live_bink(hbink)
+        assert st.live_bink_count() == 0u32
+        assert st.retired_bink_va_count() == 1u64
+        assert bink_do_frame(mut st, hbink) == 1i32
+        assert bink_copy_to_buffer(mut st, hbink, dst_px, 128i32, 32u32, 0u32, 0u32, BINKSURFACE32) == 1i32
+        assert bink_do_frame_async(mut st, hbink, 0u32, 0u32) == 0i32
+        assert bink_do_frame_async_wait(mut st, hbink, 0i32) == 0i32
+        assert bink_get_key_frame(st, hbink, 1u32, 0i32) == 0u32
+        bink_close(mut st, hbink) // double close is a safe no-op
+
+        let hbink2 = bink_open_memory(mut st, bk2_va, 0u32)
+        assert hbink2 != 0u64 && hbink2 != hbink
+        bink_close(mut st, hbink2)
+
+        st.destroy()
+        free_scratch(scratch, slen)
+    }
+}
+
+test "BinkLogoAddress, BINKNOFRAMEBUFFERS allocation, and win64 dispatch stack args" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (scratch, slen) = alloc_scratch()
+        let st = Bink2State.new()
+
+        let logo_va = bink_logo_address(mut st)
+        assert logo_va != 0u64
+        let hlogo = bink_open(mut st, logo_va, BINKFROMMEMORY)
+        assert hlogo != 0u64
+        assert guest_rd_u32(hlogo + BINK_OFF_WIDTH) == .Some(32u32)
+        assert guest_rd_u32(hlogo + BINK_OFF_HEIGHT) == .Some(16u32)
+        assert bink_do_frame_plane(mut st, hlogo, 1u32) == 0i32
+        assert bink_do_frame_plane(mut st, hlogo, 0u32) == 0i32
+        let dst_va = scratch + 4097u64
+        assert bink_copy_to_buffer(mut st, hlogo, dst_va, 128i32, 16u32, 0u32, 0u32, BINKSURFACE32) == 0i32
+        bink_close(mut st, hlogo)
+
+        // Manual frame buffer allocation with `BINKNOFRAMEBUFFERS` and 256-byte alignment.
+        let bk2 = make_3frame_kb2h()
+        let bk2_va = scratch + 1u64
+        assert guest_write_exact(bk2_va, bk2.view_of())
+        let hb = bink_open_memory(mut st, bk2_va, BINKNOFRAMEBUFFERS)
+        assert hb != 0u64
+        assert guest_rd_u64(hb + BINK_OFF_ACTIVE_FB_PTR) == .Some(0u64)
+        // Decoding without registered frame buffers fails honestly.
+        assert bink_do_frame(mut st, hb) == 1i32
+        assert guest_rd_u32(hb + BINK_OFF_READ_ERROR) == .Some(1u32)
+
+        let fb_va = scratch + 1025u64 // unaligned +1 `BINKFRAMEBUFFERS`
+        bink_get_frame_buffers_info(st, hb, fb_va)
+        let .Some(fb) = read_frame_buffers(fb_va) else { assert false; return }
+        assert fb.total_frames == 2i32
+        assert fb.ya_width == 32u32 && fb.ya_height == 32u32
+        assert fb.crcb_width == 16u32 && fb.crcb_height == 16u32
+        assert bink_allocate_frame_buffers(mut st, hb, fb_va, 256u32) == 1i32
+        let .Some(fb_alloc) = read_frame_buffers(fb_va) else { assert false; return }
+        assert fb_alloc.frames[0].y.buffer_va != 0u64
+        assert (fb_alloc.frames[0].y.buffer_va & 255u64) == 0u64
+        bink_register_frame_buffers(mut st, hb, fb_va)
+        assert guest_rd_u64(hb + BINK_OFF_ACTIVE_FB_PTR) == .Some(fb_va)
+        assert bink_do_frame(mut st, hb) == 0i32
+
+        // Dispatch 11-arg `BinkCopyToBufferRect` via `dispatch_va` with unaligned +1 `rsp`.
+        let rsp = scratch + 12289u64
+        assert guest_wr_u64(rsp + 0x20u64, 1u64) // destx
+        assert guest_wr_u64(rsp + 0x28u64, 2u64) // desty
+        assert guest_wr_u64(rsp + 0x30u64, 0u64) // srcx
+        assert guest_wr_u64(rsp + 0x38u64, 0u64) // srcy
+        assert guest_wr_u64(rsp + 0x40u64, 8u64) // srcw
+        assert guest_wr_u64(rsp + 0x48u64, 8u64) // srch
+        assert guest_wr_u64(rsp + 0x50u64, BINKSURFACE32R.to_u64()) // flags
+        let out_va = scratch + 16385u64
+        let args = Win64Args.from_host_call(hb, out_va, 128u64, 32u64, rsp)
+        assert call_export(mut st, "BinkCopyToBufferRect", args) == 0u64
+        let px: [u8; 4] = [0u8; 4]
+        assert guest_read_exact(out_va + 2u64 * 128u64 + 1u64 * 4u64, mut px)
+        assert px[3] == 0xFFu8
+
+        // Custom-base dispatch and context dispatch.
+        let custom_base = 0xFFFF_4000_0000_0000u64
+        assert dispatch_va_at(mut st, custom_base, 32u64, custom_base + 66u64 * 32u64, Win64Args {}) == .Some(4u64)
+        assert dispatch_va_at(mut st, custom_base, 32u64, custom_base + 1u64, Win64Args {}).is_none()
+        let ctx = win32_abi_core.Context.zeroed()
+        let .Some(cpus_va) = export_va("BinkUtilCPUs") else { assert false; return }
+        assert dispatch_context(mut st, cpus_va, ctx) == .Some(4u64)
+
+        bink_register_frame_buffers(mut st, hb, 0u64)
+        assert guest_rd_u64(hb + BINK_OFF_ACTIVE_FB_PTR) == .Some(hb + BINK_DEFAULT_FB_OFF)
+        bink_close(mut st, hb)
+        st.destroy()
+        free_scratch(scratch, slen)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Invalid/truncated .bk2, KB2v rejection, and corrupt frame payload
+// ---------------------------------------------------------------------------
+
+test "invalid, truncated, KB2v, BIK1, and corrupt frames rejected honestly" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (scratch, slen) = alloc_scratch()
+        let st = Bink2State.new()
+
+        // Null pointer.
+        assert bink_open_memory(mut st, 0u64, 0u32) == 0u64
+        assert !read_error_str(mut st).is_empty()
+
+        let base_hdr = bink2_codec.Bk2FileHeader {
+            magic: b"KB2h"
+            file_size_minus_8: 56u32
+            frames: 1u32
+            largest_frame_size: 12u32
+            frames_dup: 1u32
+            width: 32u32
+            height: 32u32
+            fps_num: 30u32
+            fps_den: 1u32
+            video_flags: 0u32
+            num_tracks: 0u32
+        }
+        let buf_va = scratch + 16u64
+
+        // Bad magic.
+        let bad_magic = bink2_codec.Bk2FileHeader { magic: b"NOPE", ..base_hdr }
+        assert guest_write_exact(buf_va, bad_magic.to_bytes())
+        assert bink_open_memory(mut st, buf_va, 0u32) == 0u64
+        assert str_contains(read_error_str(mut st), "magic")
+
+        // Bink 1 rejected.
+        let bik1 = bink2_codec.Bk2FileHeader { magic: b"BIKi", ..base_hdr }
+        assert guest_write_exact(buf_va, bik1.to_bytes())
+        assert bink_open_memory(mut st, buf_va, 0u32) == 0u64
+        assert str_contains(read_error_str(mut st), "Bink 1")
+
+        // Zero frames, zero width, excessive tracks, truncated declared size.
+        assert guest_write_exact(buf_va, bink2_codec.Bk2FileHeader { frames: 0u32, ..base_hdr }.to_bytes())
+        assert bink_open_memory(mut st, buf_va, 0u32) == 0u64
+        assert guest_write_exact(buf_va, bink2_codec.Bk2FileHeader { width: 0u32, ..base_hdr }.to_bytes())
+        assert bink_open_memory(mut st, buf_va, 0u32) == 0u64
+        assert guest_write_exact(buf_va, bink2_codec.Bk2FileHeader { num_tracks: 300u32, ..base_hdr }.to_bytes())
+        assert bink_open_memory(mut st, buf_va, 0u32) == 0u64
+        assert guest_write_exact(buf_va, bink2_codec.Bk2FileHeader { file_size_minus_8: 40u32, ..base_hdr }.to_bytes())
+        assert bink_open_memory(mut st, buf_va, 0u32) == 0u64
+        assert str_contains(read_error_str(mut st), "Truncated")
+
+        // Valid KB2v built via `bink2_codec` -> honest unavailable VideoToolbox error.
+        let annex: Vec<u8> = []
+        annex.push_bytes([0u8, 0, 0, 1, (32u8 << 1), 1, 0xAA, 0xBB])
+        annex.push_bytes([0u8, 0, 0, 1, (33u8 << 1), 1, 0xCC, 0xDD])
+        annex.push_bytes([0u8, 0, 0, 1, (34u8 << 1), 1, 0x11, 0x22])
+        annex.push_bytes([0u8, 0, 0, 1, (19u8 << 1), 1, 0x80, 0x01])
+        let parsed_hevc = bink2_codec.parse_annex_b_hevc(annex.view_of())?
+        let kb2v = bink2_codec.build_kb2v(320u32, 180u32, 30u32, 1u32, false, parsed_hevc)?
+        assert guest_write_exact(buf_va, kb2v.view_of())
+        assert bink_open_memory(mut st, buf_va, 0u32) == 0u64
+        assert str_contains(read_error_str(mut st), "VideoToolbox")
+
+        // Corrupt KB2v metadata tag -> rejected as invalid KB2v header.
+        kb2v[0x2Cu64] = 0x58u8
+        assert guest_write_exact(buf_va, kb2v.view_of())
+        assert bink_open_memory(mut st, buf_va, 0u32) == 0u64
+        assert str_contains(read_error_str(mut st), "KB2v")
+
+        // Out-of-bounds frame offset rejected.
+        let bad_off = make_3frame_kb2h()
+        bad_off.put_u32_le(0x2Cu64 + 4u64, 0x00FF_0000u32)
+        assert guest_write_exact(buf_va, bad_off.view_of())
+        assert bink_open_memory(mut st, buf_va, 0u32) == 0u64
+        assert !read_error_str(mut st).is_empty()
+
+        // Corrupt frame payload (legacy float bit `0x2000` cleared) -> `BinkDoFrame` fails honestly.
+        let bad_pkt: Vec<u8> = [0u8, 0, 0, 0, 0, 0, 0, 0]
+        let pkts: Vec<Vec<u8>> = [move bad_pkt]
+        let keys: [bool; 1] = [true]
+        let empty: [u32; 0] = []
+        let corrupt_bk2 = make_synthetic_bk2(b"KB2i", 32u32, 32u32, 30u32, 1u32, 0u32, pkts.view_of(), keys, empty, empty, empty)
+        assert guest_write_exact(buf_va, corrupt_bk2.view_of())
+        let hc = bink_open_memory(mut st, buf_va, 0u32)
+        assert hc != 0u64
+        assert bink_do_frame(mut st, hc) == 1i32
+        assert guest_rd_u32(hc + BINK_OFF_READ_ERROR) == .Some(1u32)
+        assert str_contains(read_error_str(mut st), "decode failed")
+        assert bink_do_frame_async(mut st, hc, 0u32, 0u32) == 0i32
+        bink_close(mut st, hc)
+
+        st.destroy()
+        free_scratch(scratch, slen)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. VFS-only enforcement, BINKFILEOFFSET, and SRT subtitles over MemFs
+// ---------------------------------------------------------------------------
+
+test "VFS-only path enforcement, file offset, truncated file, and subtitles" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (scratch, slen) = alloc_scratch()
+        let path_va = scratch + 1u64
+        let bk2 = make_3frame_kb2h()
+        write_memfs("/drive_c/Work/Intro.bk2", bk2.view_of())?
+        write_memfs("/secret.bk2", bk2.view_of())?
+        let trunc: Vec<u8> = []
+        trunc.push_bytes(bk2[0u64..48u64])
+        write_memfs("/drive_c/Work/trunc.bk2", trunc.view_of())?
+        std.sys.Fs.make_dir_all("/drive_c/Work/subdir")?
+
+        // Without VFS, file opens must fail cleanly.
+        let st_novfs = Bink2State.new()
+        assert !st_novfs.has_vfs()
+        write_cstr(path_va, "C:\\Work\\Intro.bk2")
+        assert bink_open(mut st_novfs, path_va, 0u32) == 0u64
+        assert str_contains(read_error_str(mut st_novfs), "No VFS")
+        // Subtitles without VFS must fail cleanly.
+        let bk2_va = scratch + 1024u64
+        assert guest_write_exact(bk2_va, bk2.view_of())
+        let h_novfs = bink_open_memory(mut st_novfs, bk2_va, 0u32)
+        assert h_novfs != 0u64
+        write_cstr(path_va, "C:\\Work\\Intro.srt")
+        assert bink_load_subtitles(mut st_novfs, h_novfs, path_va) == 0i32
+        assert str_contains(read_error_str(mut st_novfs), "No VFS")
+        bink_close(mut st_novfs, h_novfs)
+        st_novfs.destroy()
+
+        let st = Bink2State.with_vfs(make_test_vfs()?)
+        assert st.has_vfs()
+
+        // Raw host path outside root, traversal, unmounted drive, directory, truncated file.
+        write_cstr(path_va, "/secret.bk2")
+        assert bink_open(mut st, path_va, 0u32) == 0u64
+        write_cstr(path_va, "C:\\..\\secret.bk2")
+        assert bink_open(mut st, path_va, 0u32) == 0u64
+        write_cstr(path_va, "C:\\Work\\..\\..\\secret.bk2")
+        assert bink_open(mut st, path_va, 0u32) == 0u64
+        write_cstr(path_va, "D:\\Intro.bk2")
+        assert bink_open(mut st, path_va, 0u32) == 0u64
+        write_cstr(path_va, "C:\\Work\\subdir")
+        assert bink_open(mut st, path_va, 0u32) == 0u64
+        write_cstr(path_va, "C:\\Work\\trunc.bk2")
+        assert bink_open(mut st, path_va, 0u32) == 0u64
+
+        // Guest I/O callbacks fail honestly.
+        write_cstr(path_va, "C:\\Work\\Intro.bk2")
+        assert bink_open(mut st, path_va, BINKIOPROCESSOR) == 0u64
+        bink_set_os_file_callbacks(mut st, 0x1234u64, 0x5678u64, 0u64, 0u64)
+        assert bink_open(mut st, path_va, 0u32) == 0u64
+        bink_set_os_file_callbacks(mut st, 0u64, 0u64, 0u64, 0u64)
+
+        // Case-insensitive valid VFS open & decode.
+        write_cstr(path_va, "c:\\work\\intro.bk2")
+        let hb = bink_open(mut st, path_va, 0u32)
+        assert hb != 0u64
+        assert bink_do_frame(mut st, hb) == 0i32
+
+        // SRT subtitles (with UTF-8 BOM + CRLF).
+        let srt = "1\r\n00:00:00,000 --> 00:00:00,050\r\nHello Bink\r\n\r\n2\r\n00:00:00.060 --> 00:00:01.000\r\nSecond Line\r\n"
+        let srt_bytes = std.bytes.Bytes.with_capacity(srt.len() + 3u64)
+        srt_bytes.push_byte(0xEFu8)
+        srt_bytes.push_byte(0xBBu8)
+        srt_bytes.push_byte(0xBFu8)
+        srt_bytes.push_str(srt)
+        let srt_vec = std.bytes.Bytes.into_vec(move srt_bytes)
+        write_memfs("/drive_c/Work/Intro.srt", srt_vec.view_of())?
+        let srt_path_va = scratch + 257u64
+        write_cstr(srt_path_va, "Intro.srt")
+        assert bink_load_subtitles(mut st, hb, srt_path_va) == 2i32
+        let cur0 = bink_current_subtitle(st, hb)
+        assert cur0 != 0u64 && guest_read_str_a(cur0) == .Some("Hello Bink")
+        let idx1 = bink_get_subtitle_by_index(st, hb, 1i32)
+        assert idx1 != 0u64 && guest_read_str_a(idx1) == .Some("Second Line")
+        assert bink_get_subtitle_by_index(st, hb, 2i32) == 0u64
+        bink_goto(mut st, hb, 3u32, 1i32) // frame 3 -> (2 * 1000) / 30 = 66 ms
+        assert guest_read_str_a(bink_current_subtitle(st, hb)) == .Some("Second Line")
+        bink_register_frame_buffers(mut st, hb, 0u64)
+        assert guest_rd_u64(hb + BINK_OFF_ACTIVE_FB_PTR) == .Some(hb + BINK_DEFAULT_FB_OFF)
+        bink_close(mut st, hb)
+
+        // Prefixed file opened via `BINKFILEOFFSET` + forced frame rate.
+        let prefixed: Vec<u8> = []
+        prefixed.resize_u8(128u64, 0x55u8)
+        prefixed.push_bytes(bk2.view_of())
+        write_memfs("/drive_c/Work/pack.bin", prefixed.view_of())?
+        bink_set_file_offset(mut st, 128u64)
+        bink_set_frame_rate(mut st, 60u32, 1u32)
+        write_cstr(path_va, "pack.bin")
+        let hp = bink_open(mut st, path_va, BINKFILEOFFSET | BINKFRAMERATE)
+        assert hp != 0u64
+        assert guest_rd_u32(hp + BINK_OFF_FRAME_RATE) == .Some(60u32)
+        assert bink_do_frame(mut st, hp) == 0i32
+        bink_close(mut st, hp)
+
+        st.destroy()
+        free_scratch(scratch, slen)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Tracks, BinkOpenWithOptions, allocator, tagged mutexes/buffers & destroy
+// ---------------------------------------------------------------------------
+
+test "audio track headers, utility malloc/mutex/buffer tags, config, and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (scratch, slen) = alloc_scratch()
+        let st = Bink2State.new()
+
+        // Build 1-frame KB2h with 2 audio tracks.
+        let pkts: Vec<Vec<u8>> = [make_intra_32x32(2i32, 0i32, 0i32)]
+        let keys: [bool; 1] = [true]
+        let t_max: [u32; 2] = [4096u32, 8192u32]
+        let t_type: [u32; 2] = [
+            44_100u32 | ((BINK_AUD_16BITS | BINK_AUD_STEREO).to_u32() << 16)
+            48_000u32 | (BINK_AUD_16BITS.to_u32() << 16)
+        ]
+        let t_id: [u32; 2] = [10u32, 20u32]
+        let bk2 = make_synthetic_bk2(b"KB2h", 32u32, 32u32, 30u32, 1u32, 0u32, pkts.view_of(), keys, t_max, t_type, t_id)
+        let bk2_va = scratch + 1u64
+        assert guest_write_exact(bk2_va, bk2.view_of())
+
+        // Select track ID 20 via unaligned `BinkOpenOptions`.
+        let sel_va = scratch + 513u64
+        assert guest_wr_u32(sel_va, 20u32)
+        let boo_va = scratch + 601u64
+        assert guest_zero(boo_va, BINK_OPEN_OPTIONS_SIZE)
+        assert guest_wr_u32(boo_va + 0x1Cu64, 1u32)
+        assert guest_wr_u64(boo_va + 0x20u64, sel_va)
+        let hb = bink_open_with_options(mut st, bk2_va, boo_va, BINKFROMMEMORY | BINKSNDTRACK)
+        assert hb != 0u64
+        assert guest_rd_u32(hb + BINK_OFF_NUM_TRACKS) == .Some(2u32)
+        assert guest_rd_u32(hb + BINK_OFF_OPEN_TRACK_COUNT) == .Some(1u32)
+        assert guest_rd_u32(hb + BINK_OFF_SND_SIZE) == .Some(8192u32)
+        assert bink_get_track_max_size(st, hb, 0u32) == 4096u32
+        assert bink_get_track_id(st, hb, 1u32) == 20u32
+        assert bink_get_track_type(st, hb, 0u32) == t_type[0]
+        assert bink_get_track_id(st, hb, 2u32) == 0u32
+        assert bink_open_track(mut st, hb, 2u32) == 0u64
+
+        let tr = bink_open_track(mut st, hb, 0u32)
+        assert tr != 0u64 && st.is_live_track(tr) && st.live_track_count() == 1u32
+        assert guest_rd_u32(tr + 0x00u64) == .Some(44_100u32)
+        assert guest_rd_u32(tr + 0x04u64) == .Some(16u32)
+        assert guest_rd_u32(tr + 0x08u64) == .Some(2u32)
+        assert guest_rd_u32(tr + 0x0Cu64) == .Some(4096u32)
+        assert guest_rd_u64(tr + 0x10u64) == .Some(hb)
+
+        let pcm_va = scratch + 1024u64
+        assert bink_get_track_data(mut st, tr, pcm_va) == 0u32
+        assert str_contains(read_error_str(mut st), "not implemented")
+
+        bink_set_volume(mut st, hb, 20u32, 16_384i32)
+        bink_set_pan(mut st, hb, 20u32, 0i32)
+        let vols_va = scratch + 2049u64
+        assert guest_wr_u32(vols_va, 32_768u32)
+        assert guest_wr_u32(vols_va + 4u64, 16_384u32)
+        bink_set_speaker_volumes(mut st, hb, 20u32, 0u64, vols_va, 2u32)
+        assert bink_set_sound_on_off(mut st, hb, 0i32) == 0i32
+        assert bink_set_sound_on_off(mut st, hb, 1i32) == 1i32
+
+        bink_register_frame_buffers(mut st, hb, 0u64)
+        assert guest_rd_u64(hb + BINK_OFF_ACTIVE_FB_PTR) == .Some(hb + BINK_DEFAULT_FB_OFF)
+        bink_close(mut st, hb)
+        // Parent closed -> `BinkGetTrackData` safely returns 0 with error.
+        assert bink_get_track_data(mut st, tr, pcm_va) == 0u32
+        bink_close_track(mut st, tr)
+        assert !st.is_live_track(tr) && st.live_track_count() == 0u32
+
+        // Utility allocator, double-free & foreign pointer safety.
+        let p = bink_util_malloc(mut st, 128u64)
+        assert p != 0u64
+        bink_util_free(mut st, p)
+        bink_util_free(mut st, p)
+        bink_util_free(mut st, 0x1234_5678u64)
+        assert bink_util_malloc(mut st, MAX_UTIL_ALLOC_BYTES + 1u64) == 0u64
+
+        // Tagged `BinkUtilMutex*` & `HBINKBUFFER` handles (`0x32 << 56`), cross-kind isolation.
+        let mtx = bink_util_mutex_create(mut st)
+        assert mtx != 0u64 && (mtx & HANDLE_TAG_MASK) == BINK_HANDLE_TAG
+        bink_util_mutex_lock(st, mtx)
+        assert bink_util_mutex_lock_timeout(st, mtx, 0i32) == 1i32 // reentrant
+        bink_util_mutex_unlock(st, mtx)
+        bink_util_mutex_unlock(st, mtx)
+
+        let .Some(hbuf) = st.create_buffer(BinkBufferInfo {
+            width: 320u32, height: 180u32, surface_type: BINKSURFACE32, pitch: 1280u32, buffer_va: 0u64,
+        }) else { assert false; return }
+        assert (hbuf & HANDLE_TAG_MASK) == BINK_HANDLE_TAG
+        assert st.live_buffer_count() == 1u32
+        assert st.get_buffer(hbuf).is_some()
+        assert st.get_buffer(mtx).is_none()
+        assert !st.close_buffer(mtx)
+        assert bink_util_mutex_lock_timeout(st, hbuf, 0i32) == 0i32
+        assert st.close_buffer(hbuf)
+        assert !st.close_buffer(hbuf)
+        bink_util_mutex_destroy(mut st, mtx)
+        assert bink_util_mutex_lock_timeout(st, mtx, 0i32) == 0i32
+
+        bink_util_sound_global_lock(mut st)
+        bink_util_sound_global_unlock(st)
+
+        // Sound system probes, memory callbacks, async threads, error string, timer, free globals.
+        assert bink_open_direct_sound(mut st, 0u64) == 1u64
+        assert bink_open_wave_out(mut st, 0u64) == 1u64
+        assert bink_open_xaudio2(mut st, 0u64, 0u64) == 1u64
+        assert bink_open_xaudio27(mut st, 0u64, 0u64) == 1u64
+        assert bink_open_xaudio28(mut st, 0u64, 0u64) == 1u64
+        assert bink_open_xaudio29(mut st, 0u64, 0u64) == 1u64
+        assert bink_find_xaudio2_win_device(0u64, 0u64) == 0u64
+        assert bink_set_sound_system(mut st, 0x1000u64, 0x2000u64) == 1i32
+        assert st.sound_system_state() == (0x1000u64, true)
+        assert bink_set_sound_system2(mut st, 0u64, 0u64, 0u64) == 1i32
+        assert st.sound_system_state() == (0u64, false)
+        assert bink_set_sound_system4(mut st, 1u64, 2u64, 3u64, 4u64, 5u64) == 1i32
+
+        bink_set_memory(mut st, 0xAAAu64, 0xBBBu64)
+        assert st.memory_callbacks() == (0xAAAu64, 0xBBBu64)
+        bink_set_sound_track(mut st, 1u32, sel_va)
+        bink_set_io(mut st, 0xCCCu64)
+        bink_set_io_size(mut st, 65_536u32)
+        bink_set_simulate(mut st, 1000u32)
+
+        assert bink_start_async_thread(mut st, -1i32, 0u64) == 0i32
+        assert bink_start_async_thread(mut st, 64i32, 0u64) == 0i32
+        assert bink_start_async_thread(mut st, 3i32, 0u64) == 1i32
+        assert st.is_async_thread_running(3u64)
+        assert bink_request_stop_async_thread(mut st, 3i32) == 1i32
+        assert bink_wait_stop_async_thread(mut st, 3i32) == 1i32
+        assert !st.is_async_thread_running(3u64)
+        assert bink_start_async_thread(mut st, 5i32, 0u64) == 1i32
+        assert bink_request_stop_async_threads_multi(mut st, 0u64, 0i32) == 1i32
+        assert bink_wait_stop_async_threads_multi(mut st, 0u64, 0i32) == 1i32
+        assert bink_wait_stop_async_threads_multi(mut st, 0u64, 1i32) == 0i32
+
+        let err_in = scratch + 3073u64
+        write_cstr(err_in, "custom error")
+        bink_set_error(mut st, err_in)
+        assert read_error_str(mut st) == "custom error"
+        bink_set_error(mut st, 0u64)
+        assert read_error_str(mut st).is_empty()
+        assert bink_get_platform_info(0i32, 0u64) == 0i32
+        assert bink_util_cpus() == 4i32
+        let t0 = rad_timer_read(mut st)
+        let t1 = rad_timer_read(mut st)
+        assert t1.wrapping_sub(t0) < 60_000u32
+
+        bink_free_globals(mut st)
+        assert read_error_str(mut st).is_empty()
+        assert st.memory_callbacks() == (0u64, 0u64)
+
+        // Idempotent `.destroy()`.
+        assert !st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert bink_get_error(mut st) == 0u64
+        assert bink_open_memory(mut st, bk2_va, 0u32) == 0u64
+        assert bink_util_malloc(mut st, 16u64) == 0u64
+        assert bink_util_mutex_create(mut st) == 0u64
+        free_scratch(scratch, slen)
+    }
+}

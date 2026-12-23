@@ -1,0 +1,1289 @@
+/// Clean-room MIT/Apache-2.0 `bink2w64.dll` ABI constants, verified Win64
+/// guest struct layouts, disjoint handle-tag constants, owned `Bink2State`
+/// lifecycle (lazy `GuestHeap`, `PROT_RW` `BINK`/`BINKTRACK` slabs with
+/// generational tracking and retired-VA quarantine, `PROT_RW` error/logo page,
+/// optional `win32_rt_base.Vfs`), and unaligned-safe guest-memory helpers.
+///
+/// Handle & pointer representation:
+/// - `HBINK` (`struct BINK*`) and `HBINKTRACK` (`struct BINKTRACK*`) are
+///   dereferenced directly by Win64 callers (e.g. `bink->Width`, `bink->FrameNum`,
+///   `track->Frequency`). They therefore return canonical, dereferenceable
+///   `PROT_RW` guest VAs (top byte `0x00`), validated via generational slot
+///   tables + `Map<u64, SlotRef>` + 1024-entry FIFO retired-VA quarantine so
+///   stale pointers are reliably rejected and `CloseHandle` never owns them.
+/// - Opaque non-dereferenced handles (`HBINKBUFFER` and `BinkUtilMutexCreate`
+///   mutex handles) build on `win32_rt_base.HandleTable` (56-bit generational
+///   IDs) tagged with `BINK_HANDLE_TAG` (`0x32 << 56`, ASCII `'2'`), disjoint
+///   from untagged kernel handles (`0x00`), `'A','B','C','D','F','G','H','I',
+///   'K','M','N','P','R','S','T','V','W','X'`, `NULL`, and `0xFF`, and are NOT
+///   closed by `CloseHandle`.
+///
+/// All mutable state lives inside caller-owned `Bink2State` — zero process
+/// globals and zero new TLS slots. Call `Bink2State.destroy()` (idempotent) to
+/// release all mapped `PROT_RW` pages and heap segments.
+namespace win32_bink2
+
+/// Package ABI contract version for `win32_bink2`.
+pub const ABI_VERSION: u32 = 1
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+// ---------------------------------------------------------------------------
+// Disjoint dispatch band (ASCII "BIK", 16-byte stride)
+// ---------------------------------------------------------------------------
+
+/// Default synthetic `FnPtr` base for `register_exports` (high non-user VA
+/// tagged with ASCII `"BIK"`, disjoint from user space and sibling DLLs).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4249_4B00_0000
+
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Exact number of `bink2w64.dll` exports registered (matching `db/win32_apis.tsv`).
+pub const EXPORT_COUNT: u64 = 80
+
+/// Exclusive upper bound of the default dispatch token range (`DISPATCH_BASE + 80 * 16`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+// ---------------------------------------------------------------------------
+// Disjoint handle tag (`'2'` = `0x32 << 56`)
+// ---------------------------------------------------------------------------
+
+/// Mask selecting the 8-bit subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+
+/// Mask selecting the underlying 56-bit `win32_rt_base.HandleTable` payload.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// Top-byte tag (`0x32`, ASCII `'2'`) for opaque Bink 2 handles (`HBINKBUFFER`, mutexes).
+pub const BINK_HANDLE_TAG_BYTE: u8 = 0x32
+
+/// Shifted tag (`0x32 << 56`, ASCII `'2'`) for opaque Bink 2 handles.
+pub const BINK_HANDLE_TAG: u64 = 0x3200_0000_0000_0000
+
+/// Attach `BINK_HANDLE_TAG` to a raw 56-bit `HandleTable` handle.
+pub fn tag_bink_handle(raw: u64) -> u64 {
+    BINK_HANDLE_TAG | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+/// Return `true` iff `h` carries `BINK_HANDLE_TAG` in bits `56..63` and valid
+/// underlying `win32_rt_base.HandleTable` bits in `0..56`.
+pub fn has_bink_handle_tag(h: u64) -> bool {
+    (h & HANDLE_TAG_MASK) == BINK_HANDLE_TAG
+        && win32_rt_base.is_valid_handle_bits(h & HANDLE_PAYLOAD_MASK)
+}
+
+/// Strip `BINK_HANDLE_TAG` and return the underlying `HandleTable` handle if valid.
+pub fn untag_bink_handle(h: u64) -> Option<u64> {
+    if !has_bink_handle_tag(h) {
+        return .None
+    }
+    .Some(h & HANDLE_PAYLOAD_MASK)
+}
+
+// ---------------------------------------------------------------------------
+// Open, playback, audio, surface, and background I/O flags
+// ---------------------------------------------------------------------------
+
+pub const BINKFILEOFFSET: u32 = 0x0000_0020
+pub const BINKLOOP: u32 = 0x0000_0080
+pub const BINKNOFRAMEBUFFERS: u32 = 0x0000_0400
+pub const BINKFRAMERATE: u32 = 0x0000_1000
+pub const BINKSNDTRACK: u32 = 0x0000_4000
+pub const BINKALPHA: u32 = 0x0010_0000
+pub const BINKSIMULATE: u32 = 0x0040_0000
+pub const BINKIOSIZE: u32 = 0x0100_0000
+pub const BINKIOPROCESSOR: u32 = 0x0200_0000
+pub const BINKFROMMEMORY: u32 = 0x0400_0000
+
+/// Surface pixel format constants for `BinkCopyToBuffer` / `BinkCopyToBufferRect`.
+pub const BINKSURFACE8: u32 = 0
+pub const BINKSURFACE8P: u32 = 0
+pub const BINKSURFACE24: u32 = 1
+pub const BINKSURFACE24R: u32 = 2
+pub const BINKSURFACE32: u32 = 3
+pub const BINKSURFACE32R: u32 = 4
+pub const BINKSURFACE32A: u32 = 5
+pub const BINKSURFACE32RA: u32 = 6
+pub const BINKSURFACE4444: u32 = 7
+pub const BINKSURFACE5551: u32 = 8
+pub const BINKSURFACE555: u32 = 9
+pub const BINKSURFACE565: u32 = 10
+pub const BINKSURFACE655: u32 = 11
+pub const BINKSURFACE664: u32 = 12
+pub const BINKSURFACEYUY2: u32 = 13
+pub const BINKSURFACEUYVY: u32 = 14
+pub const BINKSURFACEYV12: u32 = 15
+pub const BINKSURFACE555R: u32 = 16
+pub const BINKSURFACE565R: u32 = 17
+pub const BINKSURFACE_MAX_VALID: u32 = 17
+pub const BINKSURFACEMASK: u32 = 0x1F
+
+/// Background I/O control flags for `BinkControlBackgroundIO`.
+pub const BINKBGIOSUSPEND: u32 = 1
+pub const BINKBGIORESUME: u32 = 2
+pub const BINKBGIOWAIT: u32 = 0x8000_0000
+pub const BINKBGIOTRYWAIT: u32 = 0x4000_0000
+
+/// Audio track type flag bits (upper 16 bits of track type dword).
+pub const BINK_AUD_16BITS: u16 = 0x4000
+pub const BINK_AUD_STEREO: u16 = 0x2000
+pub const BINK_AUD_USEDCT: u16 = 0x1000
+
+/// Volume and pan scales (`32768` = unity gain / center pan, `65536` = 2.0 / full right).
+pub const BINK_UNITY_VOLUME: i32 = 32_768
+pub const BINK_MAX_VOLUME: i32 = 65_536
+pub const BINK_CENTER_PAN: i32 = 32_768
+pub const BINK_MAX_PAN: i32 = 65_536
+
+/// Maximum tracked async worker slots.
+pub const MAX_ASYNC_THREADS: u64 = 64
+
+/// Defensive size caps for VFS reads, in-memory opens, frames, planes, and utility allocs.
+pub const MAX_BINK_FILE_BYTES: u64 = 256 * 1024 * 1024
+pub const MAX_BINK_MEMORY_BYTES: u64 = 256 * 1024 * 1024
+pub const MAX_SUBTITLE_FILE_BYTES: u64 = 4 * 1024 * 1024
+pub const MAX_UTIL_ALLOC_BYTES: u64 = 256 * 1024 * 1024
+pub const MAX_BINK_FRAMES: u32 = 1_000_000
+pub const MAX_BINK_TRACKS: u32 = 256
+pub const MAX_BINK_DIM: u32 = 16_384
+pub const MAX_PACKET_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_PLANE_BYTES: u64 = 128 * 1024 * 1024
+pub const MAX_GUEST_PATH_LEN: u64 = 32_768
+pub const ERROR_BUF_CAPACITY: u64 = 512
+
+// ---------------------------------------------------------------------------
+// Verified Win64 guest struct offsets & sizes (`bink2w64.dll` / `bink.h`)
+// ---------------------------------------------------------------------------
+
+pub const BINK_OFF_WIDTH: u64 = 0x000
+pub const BINK_OFF_HEIGHT: u64 = 0x004
+pub const BINK_OFF_FRAMES: u64 = 0x008
+pub const BINK_OFF_FRAME_NUM: u64 = 0x00C
+pub const BINK_OFF_LAST_FRAME_NUM: u64 = 0x010
+pub const BINK_OFF_FRAME_RATE: u64 = 0x014
+pub const BINK_OFF_FRAME_RATE_DIV: u64 = 0x018
+pub const BINK_OFF_READ_ERROR: u64 = 0x01C
+pub const BINK_OFF_OPEN_FLAGS: u64 = 0x020
+pub const BINK_OFF_BINK_TYPE: u64 = 0x024
+pub const BINK_OFF_SIZE: u64 = 0x028
+pub const BINK_OFF_FRAME_SIZE: u64 = 0x02C
+pub const BINK_OFF_SND_SIZE: u64 = 0x030
+pub const BINK_OFF_FRAME_CHANGE_PCT: u64 = 0x034
+pub const BINK_OFF_NUM_TRACKS: u64 = 0x038
+pub const BINK_OFF_NUM_RECTS: u64 = 0x040
+pub const BINK_OFF_DEFAULT_FB_PTR: u64 = 0x050
+pub const BINK_OFF_TOTAL_TRACKS: u64 = 0x058
+pub const BINK_OFF_COLORSPACE: u64 = 0x060
+pub const BINK_OFF_FILE_OFFSET: u64 = 0x0A0
+pub const BINK_OFF_HIGHEST_1SEC_RATE: u64 = 0x0A8
+pub const BINK_OFF_ACTIVE_FB_PTR: u64 = 0x0B0
+pub const BINK_OFF_OPEN_TRACK_IDX_PTR: u64 = 0x0C8
+pub const BINK_OFF_FILE_SIZE_U64: u64 = 0x0D0
+pub const BINK_OFF_IO_BUF_SIZE: u64 = 0x0D8
+pub const BINK_OFF_FOURCC: u64 = 0x118
+pub const BINK_OFF_PAUSED: u64 = 0x11C
+pub const BINK_OFF_OPEN_TRACK_COUNT: u64 = 0x12C
+pub const BINK_OFF_NUM_SLICES: u64 = 0x134
+pub const BINK_OFF_SLICE_ENDS: u64 = 0x13C
+pub const BINK_OFF_GPU_BUFFERS_PTR: u64 = 0x1C0
+pub const BINK_OFF_FRAME_OFFSETS_PTR: u64 = 0x1C8
+pub const BINK_OFF_TRACK_MAX_SIZES_PTR: u64 = 0x1E0
+pub const BINK_OFF_TRACK_FLAGS_PTR: u64 = 0x1E8
+pub const BINK_OFF_TRACK_IDS_PTR: u64 = 0x1F0
+pub const BINK_OFF_BIO_BINK_PTR: u64 = 0x248
+pub const BINK_OFF_WILL_LOOP: u64 = 0x3B8
+
+pub const BINK_STRUCT_SIZE: u64 = 0x800
+pub const BINK_DEFAULT_FB_OFF: u64 = 0x800
+pub const BINK_BLOCK_SIZE: u64 = 0x1000
+
+pub const BINK_PLANE_SIZE: u64 = 0x10
+pub const BINK_PLANE_SET_SIZE: u64 = 0x50
+pub const BINK_FB_SIZE: u64 = 0x108
+pub const BINK_OPEN_OPTIONS_SIZE: u64 = 0x30
+pub const BINK_SUMMARY_SIZE: u64 = 0x90
+pub const BINK_REALTIME_SIZE: u64 = 0x38
+pub const BINK_TRACK_SIZE: u64 = 0x28
+pub const BINK_TRACK_SLOT_SIZE: u64 = 0x30
+pub const BINK_GPU_BUFFERS_SIZE: u64 = 0xE0
+
+pub const BINK_FB_OFF_TOTAL_FRAMES: u64 = 0x00
+pub const BINK_FB_OFF_YA_WIDTH: u64 = 0x04
+pub const BINK_FB_OFF_YA_HEIGHT: u64 = 0x08
+pub const BINK_FB_OFF_CRCB_WIDTH: u64 = 0x0C
+pub const BINK_FB_OFF_CRCB_HEIGHT: u64 = 0x10
+pub const BINK_FB_OFF_FRAME_NUM: u64 = 0x14
+pub const BINK_FB_OFF_FRAMES: u64 = 0x18
+
+/// BT.709 limited-range YCrCb -> RGB 4x4 shader constants (`hbink + 0x60..0xA0`).
+pub const DEFAULT_BINK_COLORSPACE: [f32; 16] = [
+    1.59579468f32, -0.81347656f32, 0.0f32, 0.0f32,
+    0.0f32, -0.39144897f32, 2.01782227f32, 0.0f32,
+    -0.87406909f32, 0.53178209f32, -1.08591092f32, 1.0f32,
+    1.16412354f32, 1.16412354f32, 1.16412354f32, 0.0f32,
+]
+
+/// Minimal synthetic 1-frame 32x16 30fps `KB2i` integer-path Bink 2 stream
+/// served from `PROT_RW` memory by `BinkLogoAddress()`. Zero copyrighted data;
+/// its single frame encodes one DC-only all-zero intra macroblock (`0x2000`)
+/// so `BinkOpen(BinkLogoAddress(), BINKFROMMEMORY)` decodes cleanly end-to-end.
+pub const BINK_LOGO_SIZE: u64 = 68
+priv const BINK_LOGO_DATA: [u8; 68] = [
+    0x4Bu8, 0x42u8, 0x32u8, 0x69u8, // +0x00 magic = "KB2i"
+    0x3Cu8, 0x00u8, 0x00u8, 0x00u8, // +0x04 file_size_minus_8 = 60 (68 - 8)
+    0x01u8, 0x00u8, 0x00u8, 0x00u8, // +0x08 frames = 1
+    0x0Cu8, 0x00u8, 0x00u8, 0x00u8, // +0x0C largest_frame_size = 12
+    0x01u8, 0x00u8, 0x00u8, 0x00u8, // +0x10 frames_dup = 1
+    0x20u8, 0x00u8, 0x00u8, 0x00u8, // +0x14 width = 32
+    0x10u8, 0x00u8, 0x00u8, 0x00u8, // +0x18 height = 16
+    0x1Eu8, 0x00u8, 0x00u8, 0x00u8, // +0x1C fps_num = 30
+    0x01u8, 0x00u8, 0x00u8, 0x00u8, // +0x20 fps_den = 1
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, // +0x24 video_flags = 0
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, // +0x28 num_tracks = 0
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, // +0x2C extended header (4 bytes for KB2i)
+    0x39u8, 0x00u8, 0x00u8, 0x00u8, // +0x30 frame_offsets[0] = 0x38 | 1 (keyframe)
+    0x44u8, 0x00u8, 0x00u8, 0x00u8, // +0x34 frame_offsets[1] = 0x44 (68)
+    0x00u8, 0x20u8, 0x00u8, 0x00u8, // +0x38 frame_flags = 0x2000 (integer path)
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, // +0x3C slice 0 header padding
+    0x03u8, 0x00u8, 0x00u8, 0x00u8, // +0x40 1 MB: qd=0 (1), Y cbp=0 (1,0,0), Cr/Cb cbp=0 (0...)
+]
+
+priv const RETIRED_VA_QUARANTINE: u64 = 1024
+priv const DEFAULT_PAGE_SIZE: u64 = 4096
+priv const GUEST_HEAP_INIT_BYTES: u64 = 256 * 1024
+priv const STATIC_LOGO_OFF: u64 = 0x200
+priv const MAX_TIMING_SAMPLES: u64 = 120
+priv const MAX_CONSECUTIVE_SKIPS: u32 = 4
+
+priv const ASYNC_STOPPED: u8 = 0
+priv const ASYNC_RUNNING: u8 = 1
+priv const ASYNC_STOP_REQUESTED: u8 = 2
+
+// ---------------------------------------------------------------------------
+// Internal decoded/state structs
+// ---------------------------------------------------------------------------
+
+/// Host-side descriptor for a single Bink plane (`BINKPLANE`, 16 bytes).
+@derive(Copy, Eq, Show)
+pub struct BinkPlaneDesc {
+    pub buffer_va: u64 = 0
+    pub allocate: i32 = 0
+    pub buffer_pitch: u32 = 0
+}
+
+/// Host-side descriptor for one `BINKFRAMEPLANESET` (80 bytes, non-`Copy`).
+@derive(Eq, Show)
+pub struct BinkPlaneSetDesc {
+    pub y: BinkPlaneDesc = BinkPlaneDesc {}
+    pub cr: BinkPlaneDesc = BinkPlaneDesc {}
+    pub cb: BinkPlaneDesc = BinkPlaneDesc {}
+    pub a: BinkPlaneDesc = BinkPlaneDesc {}
+    pub h: BinkPlaneDesc = BinkPlaneDesc {}
+}
+
+/// Host-side descriptor for `BINKFRAMEBUFFERS` (264 bytes in guest memory).
+@derive(Eq, Show)
+pub struct BinkFrameBuffersDesc {
+    pub total_frames: i32 = 0
+    pub ya_width: u32 = 0
+    pub ya_height: u32 = 0
+    pub crcb_width: u32 = 0
+    pub crcb_height: u32 = 0
+    pub frame_num: u32 = 0
+    pub frames: [BinkPlaneSetDesc; 3] = [BinkPlaneSetDesc {}, BinkPlaneSetDesc {}, BinkPlaneSetDesc {}]
+}
+
+/// Metadata for an opaque `HBINKBUFFER` handle registered via `Bink2State`.
+@derive(Copy, Eq, Show)
+pub struct BinkBufferInfo {
+    pub width: u32
+    pub height: u32
+    pub surface_type: u32
+    pub pitch: u32
+    pub buffer_va: u64
+}
+
+/// Discriminated payload for opaque `BINK_HANDLE_TAG`-tagged handles.
+@derive(Copy, Eq)
+priv enum OpaqueHandle {
+    Mutex { slot_va: u64 }
+    Buffer { info: BinkBufferInfo }
+}
+
+@derive(Copy, Eq)
+priv struct SlotRef {
+    slot_idx: u32
+    gen: u32
+}
+
+@derive(Copy, Eq)
+priv struct AudioTrackInfo {
+    max_size: u32
+    raw_type: u32
+    sample_rate: u32
+    flags: u16
+    track_id: u32
+    volume: i32
+    pan: i32
+}
+
+priv fn audio_track_is_16bit(t: AudioTrackInfo) -> bool {
+    (t.flags & BINK_AUD_16BITS) != 0u16
+}
+
+priv fn audio_track_channels(t: AudioTrackInfo) -> u32 {
+    if (t.flags & BINK_AUD_STEREO) != 0u16 { 2u32 } else { 1u32 }
+}
+
+@derive(Copy, Eq)
+priv struct FrameTimingSample {
+    video_us: u64 = 0
+    audio_us: u64 = 0
+    read_us: u64 = 0
+    blit_us: u64 = 0
+    packet_bytes: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct SubtitleEntry {
+    start_ms: u64
+    end_ms: u64
+    text_va: u64
+}
+
+priv enum StreamBacking {
+    Memory { base_va: u64, len: u64 }
+    Owned { bytes: Vec<u8> }
+}
+
+priv fn stream_backing_len(b: StreamBacking) -> u64 {
+    match b {
+        .Memory { base_va: _, len } => len
+        .Owned { bytes } => bytes.len()
+    }
+}
+
+priv struct BinkInstance {
+    va: u64
+    default_fb_va: u64
+    active_fb_va: u64
+    gpu_va: u64
+    backing: StreamBacking
+    file_offset: u64
+    fourcc: u32
+    width: u32
+    height: u32
+    frames: u32
+    frame_num: u32
+    last_frame_num: u32
+    file_fps_num: u32
+    file_fps_den: u32
+    fps_num: u32
+    fps_den: u32
+    read_error: u32
+    open_flags: u32
+    video_flags: u32
+    file_size: u32
+    largest_frame_size: u32
+    snd_size: u32
+    frame_change_pct: u32
+    paused: bool
+    will_loop: bool
+    video_on: bool
+    sound_on: bool
+    bg_io_suspended: i32
+    simulate_rate: u32
+    highest_1sec_rate: u64
+    effective_io_size: u64
+    colorspace: [f32; 16]
+    slices: bink2_codec.SliceInfo
+    frame_offsets: Vec<u64>
+    tracks: Vec<AudioTrackInfo>
+    open_track_indices: Vec<u32>
+    played_frames: u32
+    last_decoded_frame: u32
+    skipped_frames: u32
+    consecutive_skips: u32
+    has_playback_start: bool
+    playback_start_us: u64
+    playback_base_frame: u32
+    frame_advance_epoch: u64
+    seek_epoch: u64
+    cached_packet_frame: u32
+    cached_packet_len: u64
+    cached_packet_is_key: bool
+    cached_video_offset: u64
+    cached_packet_buf: Vec<u8>
+    total_audio_decomp_us: u64
+    total_video_decomp_us: u64
+    total_read_us: u64
+    total_blit_us: u64
+    total_bytes_read: u64
+    timings: Vec<FrameTimingSample>
+    subtitles: Vec<SubtitleEntry>
+    owned_heap_vas: Vec<u64>
+    async_pending: bool
+    codec_scratch: bink2_codec.DecodeScratch
+    dst_y: Vec<u8>
+    dst_cr: Vec<u8>
+    dst_cb: Vec<u8>
+    dst_a: Vec<u8>
+    dst_h: Vec<u8>
+    ref_y: Vec<u8>
+    ref_cr: Vec<u8>
+    ref_cb: Vec<u8>
+    ref_a: Vec<u8>
+    ref_h: Vec<u8>
+}
+
+priv struct BinkSlot {
+    alive: bool
+    gen: u32
+    va: u64
+    body: Option<BinkInstance>
+}
+
+priv fn BinkSlot.empty(gen: u32) -> BinkSlot {
+    BinkSlot { alive: false, gen, va: 0u64, body: .None }
+}
+
+@derive(Copy, Eq)
+priv struct BinkTrackRecord {
+    va: u64
+    bink_va: u64
+    track_index: u32
+    max_size: u32
+}
+
+@derive(Copy, Eq)
+priv struct TrackSlot {
+    alive: bool
+    gen: u32
+    va: u64
+    record: Option<BinkTrackRecord>
+}
+
+priv fn track_slot_empty(gen: u32) -> TrackSlot {
+    TrackSlot { alive: false, gen, va: 0u64, record: .None }
+}
+
+/// Owned, global-free `bink2w64.dll` runtime state (non-`Copy`).
+///
+/// Construct via `Bink2State.new()` (pure; guest mappings are created lazily)
+/// or `Bink2State.with_vfs(vfs)` and release all guest pages and heap segments
+/// with `Bink2State.destroy()` (idempotent).
+pub struct Bink2State {
+    priv destroyed: bool
+    priv vfs: Option<win32_rt_base.Vfs>
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv rw_pages: Vec<(u64, u64)>
+    // BINK header block slab (`BINK_BLOCK_SIZE` per slot)
+    priv bink_slab_va: u64
+    priv bink_slab_len: u64
+    priv bink_slab_cursor: u64
+    priv retired_bink_vas: Vec<u64>
+    priv retired_bink_head: u64
+    priv va_to_bink: Map<u64, SlotRef>
+    priv bink_slots: Vec<BinkSlot>
+    priv free_bink_slots: Vec<u32>
+    priv live_binks: u32
+    // BINKTRACK header slab (`BINK_TRACK_SLOT_SIZE` per slot)
+    priv track_slab_va: u64
+    priv track_slab_len: u64
+    priv track_slab_cursor: u64
+    priv retired_track_vas: Vec<u64>
+    priv retired_track_head: u64
+    priv va_to_track: Map<u64, SlotRef>
+    priv track_slots: Vec<TrackSlot>
+    priv free_track_slots: Vec<u32>
+    priv live_tracks: u32
+    // Opaque `BINK_HANDLE_TAG`-tagged handles (utility mutexes + `HBINKBUFFER`)
+    priv opaque_handles: win32_rt_base.HandleTable<OpaqueHandle>
+    priv sound_global_mutex_va: u64
+    priv live_buffers: u32
+    // Utility allocator tracking (`BinkUtilMalloc` / `BinkUtilFree`)
+    priv util_allocs: Map<u64, u64>
+    // Pre-open & global configuration (per-state, zero process globals)
+    priv mem_alloc_fn: u64
+    priv mem_free_fn: u64
+    priv os_open_fn: u64
+    priv os_read_fn: u64
+    priv os_seek_fn: u64
+    priv os_close_fn: u64
+    priv sound_open_fn: u64
+    priv sound_params: [u64; 4]
+    priv sound_enabled: bool
+    priv has_sound_track_sel: bool
+    priv sound_track_sel: Vec<u32>
+    priv preopen_file_offset: u64
+    priv preopen_fps_num: u32
+    priv preopen_fps_den: u32
+    priv preopen_user_io: u64
+    priv preopen_io_size: u32
+    priv preopen_simulate: u32
+    // Async thread pool state (`0..64`)
+    priv async_states: [u8; 64]
+    // Monotonic timer epoch (`cntvct`)
+    priv timer_initialized: bool
+    priv timer_epoch_ticks: u64
+}
+
+/// Construct a fresh `Bink2State` with no VFS attached (pure; lazy guest maps).
+pub fn Bink2State.new() -> Bink2State {
+    Bink2State {
+        destroyed: false
+        vfs: .None
+        heap: .None
+        static_page_va: 0u64
+        static_page_len: 0u64
+        rw_pages: Vec.new()
+        bink_slab_va: 0u64
+        bink_slab_len: 0u64
+        bink_slab_cursor: 0u64
+        retired_bink_vas: Vec.new()
+        retired_bink_head: 0u64
+        va_to_bink: Map.new()
+        bink_slots: Vec.new()
+        free_bink_slots: Vec.new()
+        live_binks: 0u32
+        track_slab_va: 0u64
+        track_slab_len: 0u64
+        track_slab_cursor: 0u64
+        retired_track_vas: Vec.new()
+        retired_track_head: 0u64
+        va_to_track: Map.new()
+        track_slots: Vec.new()
+        free_track_slots: Vec.new()
+        live_tracks: 0u32
+        opaque_handles: win32_rt_base.HandleTable.new()
+        sound_global_mutex_va: 0u64
+        live_buffers: 0u32
+        util_allocs: Map.new()
+        mem_alloc_fn: 0u64
+        mem_free_fn: 0u64
+        os_open_fn: 0u64
+        os_read_fn: 0u64
+        os_seek_fn: 0u64
+        os_close_fn: 0u64
+        sound_open_fn: 0u64
+        sound_params: [0u64; 4]
+        sound_enabled: true
+        has_sound_track_sel: false
+        sound_track_sel: Vec.new()
+        preopen_file_offset: 0u64
+        preopen_fps_num: 0u32
+        preopen_fps_den: 0u32
+        preopen_user_io: 0u64
+        preopen_io_size: 0u32
+        preopen_simulate: 0u32
+        async_states: [ASYNC_STOPPED; 64]
+        timer_initialized: false
+        timer_epoch_ticks: 0u64
+    }
+}
+
+/// Construct a fresh `Bink2State` with `vfs` attached for VFS-only file opens.
+pub fn Bink2State.with_vfs(move vfs: win32_rt_base.Vfs) -> Bink2State {
+    let st = Bink2State.new()
+    st.vfs = .Some(move vfs)
+    move st
+}
+
+/// Attach, replace, or detach the optional `win32_rt_base.Vfs`.
+pub fn Bink2State.set_vfs(mut state: Bink2State, move vfs: Option<win32_rt_base.Vfs>) {
+    if state.destroyed {
+        return
+    }
+    state.vfs = move vfs
+}
+
+/// Return `true` iff a `Vfs` is currently attached to `state`.
+pub fn Bink2State.has_vfs(state: Bink2State) -> bool {
+    state.vfs.is_some()
+}
+
+/// Return `true` after `Bink2State.destroy()` has completed.
+pub fn Bink2State.is_destroyed(state: Bink2State) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently open `HBINK` instances.
+pub fn Bink2State.live_bink_count(state: Bink2State) -> u32 {
+    state.live_binks
+}
+
+/// Return the number of currently open `HBINKTRACK` instances.
+pub fn Bink2State.live_track_count(state: Bink2State) -> u32 {
+    state.live_tracks
+}
+
+/// Return the number of currently live `HBINKBUFFER` handles.
+pub fn Bink2State.live_buffer_count(state: Bink2State) -> u32 {
+    state.live_buffers
+}
+
+/// Return the number of currently quarantined retired `HBINK` header VAs.
+pub fn Bink2State.retired_bink_va_count(state: Bink2State) -> u64 {
+    state.retired_bink_vas.len() - state.retired_bink_head
+}
+
+/// Return `true` iff `hbink` refers to a currently live `HBINK` owned by `state`.
+pub fn Bink2State.is_live_bink(state: Bink2State, hbink: u64) -> bool {
+    resolve_bink_slot(state, hbink).is_some()
+}
+
+/// Return `true` iff `htrack` refers to a currently live `HBINKTRACK` owned by `state`.
+pub fn Bink2State.is_live_track(state: Bink2State, htrack: u64) -> bool {
+    resolve_track_slot(state, htrack).is_some()
+}
+
+/// Return the recorded `(alloc_fn, free_fn)` callbacks passed to `BinkSetMemory`.
+pub fn Bink2State.memory_callbacks(state: Bink2State) -> (u64, u64) {
+    (state.mem_alloc_fn, state.mem_free_fn)
+}
+
+/// Return `(open_fn, sound_enabled)` configured via `BinkSetSoundSystem*`.
+pub fn Bink2State.sound_system_state(state: Bink2State) -> (u64, bool) {
+    (state.sound_open_fn, state.sound_enabled)
+}
+
+/// Return `true` iff async worker slot `thread_num` is marked running.
+pub fn Bink2State.is_async_thread_running(state: Bink2State, thread_num: u64) -> bool {
+    thread_num < MAX_ASYNC_THREADS && state.async_states[thread_num] == ASYNC_RUNNING
+}
+
+/// Register an opaque `BINK_HANDLE_TAG`-tagged `HBINKBUFFER` handle in `state`.
+pub fn Bink2State.create_buffer(mut state: Bink2State, info: BinkBufferInfo) -> Option<u64> {
+    if state.destroyed {
+        return .None
+    }
+    let .Ok(raw) = (try state.opaque_handles.insert(.File, .Buffer { info })) else {
+        return .None
+    }
+    state.live_buffers += 1u32
+    .Some(tag_bink_handle(raw))
+}
+
+/// Look up a live `HBINKBUFFER` descriptor previously returned by `create_buffer`.
+pub fn Bink2State.get_buffer(state: Bink2State, hbuf: u64) -> Option<BinkBufferInfo> {
+    if state.destroyed {
+        return .None
+    }
+    let .Some(raw) = untag_bink_handle(hbuf) else { return .None }
+    match state.opaque_handles.get(raw) {
+        .Some(entry) => {
+            let copy = entry
+            match copy {
+                .Buffer { info } => .Some(info)
+                .Mutex { slot_va: _ } => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Close an opaque `HBINKBUFFER` handle (rejects stale or mutex-typed handles).
+pub fn Bink2State.close_buffer(mut state: Bink2State, hbuf: u64) -> bool {
+    if state.destroyed {
+        return false
+    }
+    let .Some(raw) = untag_bink_handle(hbuf) else { return false }
+    let is_buf = match state.opaque_handles.get(raw) {
+        .Some(entry) => entry is .Buffer { .. }
+        .None => false
+    }
+    if !is_buf {
+        return false
+    }
+    if (try state.opaque_handles.close(raw)).is_ok() {
+        state.live_buffers = state.live_buffers.saturating_sub(1u32)
+        return true
+    }
+    false
+}
+
+/// Unmap all `PROT_RW` pages and destroy the owned `GuestHeap`. Idempotent.
+pub fn Bink2State.destroy(mut state: Bink2State) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.vfs = .None
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)).is_ok()
+        state.static_page_va = 0u64
+        state.static_page_len = 0u64
+    }
+    for i in 0u64..state.rw_pages.len() {
+        let seg = state.rw_pages[i]
+        if seg.0 != 0u64 && seg.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(seg.0, seg.1)).is_ok()
+        }
+    }
+    state.rw_pages.clear()
+    state.bink_slab_va = 0u64
+    state.bink_slab_len = 0u64
+    state.bink_slab_cursor = 0u64
+    state.retired_bink_vas.clear()
+    state.retired_bink_head = 0u64
+    state.va_to_bink.clear()
+    state.bink_slots.clear()
+    state.free_bink_slots.clear()
+    state.live_binks = 0u32
+    state.track_slab_va = 0u64
+    state.track_slab_len = 0u64
+    state.track_slab_cursor = 0u64
+    state.retired_track_vas.clear()
+    state.retired_track_head = 0u64
+    state.va_to_track.clear()
+    state.track_slots.clear()
+    state.free_track_slots.clear()
+    state.live_tracks = 0u32
+    state.opaque_handles = win32_rt_base.HandleTable.new()
+    state.sound_global_mutex_va = 0u64
+    state.live_buffers = 0u32
+    state.util_allocs.clear()
+    state.sound_track_sel.clear()
+    state.has_sound_track_sel = false
+    for i in 0u64..MAX_ASYNC_THREADS {
+        state.async_states[i] = ASYNC_STOPPED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal lazy `GuestHeap`, `PROT_RW` slabs, quarantine, and timer helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn next_gen(g: u32) -> u32 {
+    let n = g + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv fn heap_alloc_bytes(
+    mut state: Bink2State,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || size > MAX_UTIL_ALLOC_BYTES {
+        return .None
+    }
+    let cur = std.mem.replace(mut state.heap, .None)
+    let heap = match cur {
+        .Some(h) => move h
+        .None => {
+            let .Ok(h) = (try win32_rt_base.GuestHeap.create(
+                win32_rt_base.HEAP_ZERO_MEMORY,
+                GUEST_HEAP_INIT_BYTES,
+                0u64,
+            )) else {
+                return .None
+            }
+            move h
+        }
+    }
+    let res = try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size)
+    state.heap = .Some(move heap)
+    res.ok()
+}
+
+priv fn heap_free_bytes(mut state: Bink2State, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 {
+        return false
+    }
+    let cur = std.mem.replace(mut state.heap, .None)
+    if cur is .Some(h) {
+        let ok = (try h.free(va)).is_ok()
+        state.heap = .Some(move h)
+        return ok
+    }
+    false
+}
+
+priv fn alloc_rw_page(min_bytes: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let ps_raw = port_guest_mem.page_size()
+    let ps = if ps_raw == 0u64 { DEFAULT_PAGE_SIZE } else { ps_raw }
+    let want = if min_bytes < ps { ps } else { min_bytes }
+    let .Ok(mapped) = (try port_bytes.align_up_u64(want, ps)) else { return .None }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, mapped, port_guest_mem.PROT_RW, false)) else {
+        return .None
+    }
+    .Some((va, mapped))
+}
+
+priv fn ensure_static_page(mut state: Bink2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return false
+    }
+    if state.static_page_va != 0u64 {
+        return true
+    }
+    let .Some((va, len)) = alloc_rw_page(DEFAULT_PAGE_SIZE) else { return false }
+    let ok = guest_zero(va, ERROR_BUF_CAPACITY)
+        && guest_write_exact(va + STATIC_LOGO_OFF, BINK_LOGO_DATA)
+    if !ok {
+        let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+        return false
+    }
+    state.static_page_va = va
+    state.static_page_len = len
+    true
+}
+
+priv fn set_error(mut state: Bink2State, msg: str) needs { port_guest_mem.GuestMemSys } {
+    if !ensure_static_page(mut state) {
+        return
+    }
+    let max_copy = std.num.min(msg.len(), ERROR_BUF_CAPACITY - 1u64)
+    let buf: Vec<u8> = Vec.with_capacity(max_copy + 1u64)
+    for i in 0u64..max_copy {
+        let b = msg.byte(i)
+        buf.push_byte(if b == 0u8 { 0x20u8 } else { b })
+    }
+    buf.push_byte(0u8)
+    let _ = guest_write_exact(state.static_page_va, buf.view_of())
+}
+
+priv fn set_error_bytes(mut state: Bink2State, raw: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if !ensure_static_page(mut state) {
+        return
+    }
+    let max_copy = std.num.min(raw.len(), ERROR_BUF_CAPACITY - 1u64)
+    let buf: Vec<u8> = Vec.with_capacity(max_copy + 1u64)
+    for i in 0u64..max_copy {
+        let b = raw[i]
+        buf.push_byte(if b == 0u8 { 0x20u8 } else { b })
+    }
+    buf.push_byte(0u8)
+    let _ = guest_write_exact(state.static_page_va, buf.view_of())
+}
+
+priv fn error_buf_va(mut state: Bink2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_static_page(mut state) {
+        return 0u64
+    }
+    state.static_page_va
+}
+
+priv fn logo_buf_va(mut state: Bink2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_static_page(mut state) {
+        return 0u64
+    }
+    state.static_page_va + STATIC_LOGO_OFF
+}
+
+priv fn pop_quarantined(mut retired: Vec<u64>, mut head: u64) -> Option<u64> {
+    let count = retired.len() - head
+    if count < RETIRED_VA_QUARANTINE {
+        return .None
+    }
+    let reused = retired[head]
+    head += 1u64
+    if head >= 512u64 && head * 2u64 >= retired.len() {
+        let kept: Vec<u64> = Vec.with_capacity(retired.len() - head)
+        for i in head..retired.len() {
+            kept.push(retired[i])
+        }
+        retired = move kept
+        head = 0u64
+    }
+    .Some(reused)
+}
+
+priv fn alloc_bink_block_va(mut state: Bink2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    if pop_quarantined(mut state.retired_bink_vas, mut state.retired_bink_head) is .Some(reused) {
+        let _ = guest_zero(reused, BINK_BLOCK_SIZE)
+        return .Some(reused)
+    }
+    if state.bink_slab_va == 0u64 || state.bink_slab_cursor + BINK_BLOCK_SIZE > state.bink_slab_len {
+        let .Some((va, len)) = alloc_rw_page(BINK_BLOCK_SIZE) else { return .None }
+        state.rw_pages.push((va, len))
+        state.bink_slab_va = va
+        state.bink_slab_len = len
+        state.bink_slab_cursor = 0u64
+    }
+    let out = state.bink_slab_va + state.bink_slab_cursor
+    state.bink_slab_cursor += BINK_BLOCK_SIZE
+    let _ = guest_zero(out, BINK_BLOCK_SIZE)
+    .Some(out)
+}
+
+priv fn retire_bink_block_va(mut state: Bink2State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 {
+        return
+    }
+    let _ = state.va_to_bink.remove(va)
+    let _ = guest_zero(va, BINK_BLOCK_SIZE)
+    state.retired_bink_vas.push(va)
+}
+
+priv fn alloc_track_block_va(mut state: Bink2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    if pop_quarantined(mut state.retired_track_vas, mut state.retired_track_head) is .Some(reused) {
+        let _ = guest_zero(reused, BINK_TRACK_SLOT_SIZE)
+        return .Some(reused)
+    }
+    if state.track_slab_va == 0u64 || state.track_slab_cursor + BINK_TRACK_SLOT_SIZE > state.track_slab_len {
+        let .Some((va, len)) = alloc_rw_page(DEFAULT_PAGE_SIZE) else { return .None }
+        state.rw_pages.push((va, len))
+        state.track_slab_va = va
+        state.track_slab_len = len
+        state.track_slab_cursor = 0u64
+    }
+    let out = state.track_slab_va + state.track_slab_cursor
+    state.track_slab_cursor += BINK_TRACK_SLOT_SIZE
+    let _ = guest_zero(out, BINK_TRACK_SLOT_SIZE)
+    .Some(out)
+}
+
+priv fn retire_track_block_va(mut state: Bink2State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 {
+        return
+    }
+    let _ = state.va_to_track.remove(va)
+    let _ = guest_zero(va, BINK_TRACK_SLOT_SIZE)
+    state.retired_track_vas.push(va)
+}
+
+priv fn resolve_bink_slot(state: Bink2State, hbink: u64) -> Option<u64> {
+    if state.destroyed || hbink == 0u64 {
+        return .None
+    }
+    let .Some(r) = state.va_to_bink.lookup(hbink) else { return .None }
+    let idx = r.slot_idx.to_u64()
+    if idx >= state.bink_slots.len() {
+        return .None
+    }
+    if !state.bink_slots[idx].alive
+        || state.bink_slots[idx].gen != r.gen
+        || state.bink_slots[idx].va != hbink
+        || state.bink_slots[idx].body.is_none()
+    {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn take_bink(mut state: Bink2State, hbink: u64) -> Option<(u64, BinkInstance)> {
+    let .Some(idx) = resolve_bink_slot(state, hbink) else { return .None }
+    let body = std.mem.replace(mut state.bink_slots[idx].body, .None)
+    match body {
+        .Some(inst) => .Some((idx, move inst))
+        .None => .None
+    }
+}
+
+priv fn put_bink(mut state: Bink2State, idx: u64, move inst: BinkInstance) {
+    if idx < state.bink_slots.len() && state.bink_slots[idx].alive {
+        state.bink_slots[idx].body = .Some(move inst)
+    }
+}
+
+priv fn insert_bink_slot(mut state: Bink2State, va: u64, move inst: BinkInstance) -> u64 {
+    let (slot_idx, gen) = match state.free_bink_slots.try_pop() {
+        .Some(idx) => {
+            let g = next_gen(state.bink_slots[idx.to_u64()].gen)
+            (idx, g)
+        }
+        .None => {
+            let idx = state.bink_slots.len().to_u32()
+            state.bink_slots.push(BinkSlot.empty(1u32))
+            (idx, 1u32)
+        }
+    }
+    let idx_u64 = slot_idx.to_u64()
+    state.bink_slots[idx_u64] = BinkSlot { alive: true, gen, va, body: .Some(move inst) }
+    state.va_to_bink.insert(va, SlotRef { slot_idx, gen })
+    state.live_binks += 1u32
+    va
+}
+
+priv fn resolve_track_slot(state: Bink2State, htrack: u64) -> Option<u64> {
+    if state.destroyed || htrack == 0u64 {
+        return .None
+    }
+    let .Some(r) = state.va_to_track.lookup(htrack) else { return .None }
+    let idx = r.slot_idx.to_u64()
+    if idx >= state.track_slots.len() {
+        return .None
+    }
+    if !state.track_slots[idx].alive
+        || state.track_slots[idx].gen != r.gen
+        || state.track_slots[idx].va != htrack
+        || state.track_slots[idx].record.is_none()
+    {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn monotonic_ticks(mut state: Bink2State) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let now = port_guest_mem.cntvct()
+    if !state.timer_initialized {
+        state.timer_epoch_ticks = now
+        state.timer_initialized = true
+    }
+    let delta = now.wrapping_sub(state.timer_epoch_ticks)
+    let freq = port_guest_mem.cntfrq()
+    (delta, freq)
+}
+
+priv fn now_elapsed_us(mut state: Bink2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let (delta, freq) = monotonic_ticks(mut state)
+    if freq == 0u64 {
+        return 0u64
+    }
+    let secs = delta / freq
+    let rem = delta % freq
+    let sub_us = (rem.saturating_mul(1_000_000u64)) / freq
+    secs.saturating_mul(1_000_000u64).saturating_add(sub_us)
+}
+
+priv fn now_elapsed_ms_u32(mut state: Bink2State) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (delta, freq) = monotonic_ticks(mut state)
+    if freq == 0u64 {
+        return 0u32
+    }
+    let secs = delta / freq
+    let rem = delta % freq
+    let sub_ms = (rem.saturating_mul(1_000u64)) / freq
+    let total = secs.wrapping_mul(1_000u64).wrapping_add(sub_ms)
+    low_u32(total)
+}
+
+priv fn ensure_sound_global_mutex(mut state: Bink2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    if state.sound_global_mutex_va != 0u64 {
+        return .Some(state.sound_global_mutex_va)
+    }
+    let .Some(va) = heap_alloc_bytes(mut state, win32_rt_base.MUTEX_STATE_SIZE) else {
+        return .None
+    }
+    let .Ok(_) = (try win32_rt_base.Mutex.init_at(va, false)) else {
+        let _ = heap_free_bytes(mut state, va)
+        return .None
+    }
+    state.sound_global_mutex_va = va
+    .Some(va)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar and unaligned-safe guest-VA memory helpers (`port_guest_mem`)
+// ---------------------------------------------------------------------------
+
+/// Truncate a `u64` to its low 32 bits without trapping.
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Return `true` iff `[base, base + len)` is non-null (for `len > 0`) and does
+/// not overflow `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if base == 0u64 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(base, len)).is_ok()
+}
+
+/// Read `dst.len()` bytes from unaligned raw guest address `va`.
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0u64 {
+        return true
+    }
+    if !checked_va_span(va, dst.len()) {
+        return false
+    }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+/// Write `src` to unaligned raw guest address `va`.
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 {
+        return true
+    }
+    if !checked_va_span(va, src.len()) {
+        return false
+    }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+/// Zero `len` bytes starting at unaligned raw guest address `va`.
+pub fn guest_zero(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 {
+        return true
+    }
+    if !checked_va_span(va, len) {
+        return false
+    }
+    (try port_guest_mem.zero(va, len)).is_ok()
+}
+
+/// Fill `len` bytes starting at unaligned raw guest address `va` with `byte`.
+pub fn guest_fill(va: u64, byte: u8, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 {
+        return true
+    }
+    if !checked_va_span(va, len) {
+        return false
+    }
+    (try port_guest_mem.fill(va, byte, len)).is_ok()
+}
+
+/// Read a little-endian `u32` from unaligned raw guest address `va`.
+pub fn guest_rd_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(buf, 0u64))
+}
+
+/// Write a little-endian `u32` to unaligned raw guest address `va`.
+pub fn guest_wr_u32(va: u64, value: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a little-endian `u64` from unaligned raw guest address `va`.
+pub fn guest_rd_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf, 0u64))
+}
+
+/// Write a little-endian `u64` to unaligned raw guest address `va`.
+pub fn guest_wr_u64(va: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a bounded NUL-terminated narrow guest string (UTF-8).
+pub fn guest_read_str_a(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    match (try win32_rt_base.read_cstr_u8(va, MAX_GUEST_PATH_LEN)) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+/// Read a `BINKFRAMEBUFFERS` structure (264 bytes) unaligned-safely from `va`.
+pub fn read_frame_buffers(va: u64) -> Option<BinkFrameBuffersDesc> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, BINK_FB_SIZE) {
+        return .None
+    }
+    let raw: [u8; 264] = [0u8; 264]
+    if !guest_read_exact(va, mut raw) {
+        return .None
+    }
+    let desc = BinkFrameBuffersDesc {
+        total_frames: std.bytes.load_u32_le(raw, 0x00u64).cast_signed()
+        ya_width: std.bytes.load_u32_le(raw, 0x04u64)
+        ya_height: std.bytes.load_u32_le(raw, 0x08u64)
+        crcb_width: std.bytes.load_u32_le(raw, 0x0Cu64)
+        crcb_height: std.bytes.load_u32_le(raw, 0x10u64)
+        frame_num: std.bytes.load_u32_le(raw, 0x14u64)
+        frames: [BinkPlaneSetDesc {}, BinkPlaneSetDesc {}, BinkPlaneSetDesc {}]
+    }
+    for i in 0u64..3u64 {
+        let base = BINK_FB_OFF_FRAMES + i * BINK_PLANE_SET_SIZE
+        desc.frames[i] = BinkPlaneSetDesc {
+            y: decode_plane(raw, base + 0x00u64)
+            cr: decode_plane(raw, base + 0x10u64)
+            cb: decode_plane(raw, base + 0x20u64)
+            a: decode_plane(raw, base + 0x30u64)
+            h: decode_plane(raw, base + 0x40u64)
+        }
+    }
+    .Some(move desc)
+}
+
+priv fn decode_plane(raw: [u8], off: u64) -> BinkPlaneDesc {
+    BinkPlaneDesc {
+        buffer_va: std.bytes.load_u64_le(raw, off)
+        allocate: std.bytes.load_u32_le(raw, off + 8u64).cast_signed()
+        buffer_pitch: std.bytes.load_u32_le(raw, off + 12u64)
+    }
+}
+
+priv fn encode_plane(mut raw: [u8], off: u64, p: BinkPlaneDesc) {
+    std.bytes.store_u64_le_slice(mut raw, off, p.buffer_va)
+    std.bytes.store_u32_le_slice(mut raw, off + 8u64, p.allocate.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, off + 12u64, p.buffer_pitch)
+}
+
+/// Write a `BINKFRAMEBUFFERS` structure (264 bytes) unaligned-safely to `va`.
+pub fn write_frame_buffers(va: u64, desc: BinkFrameBuffersDesc) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, BINK_FB_SIZE) {
+        return false
+    }
+    let raw: [u8; 264] = [0u8; 264]
+    std.bytes.store_u32_le_slice(mut raw, 0x00u64, desc.total_frames.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 0x04u64, desc.ya_width)
+    std.bytes.store_u32_le_slice(mut raw, 0x08u64, desc.ya_height)
+    std.bytes.store_u32_le_slice(mut raw, 0x0Cu64, desc.crcb_width)
+    std.bytes.store_u32_le_slice(mut raw, 0x10u64, desc.crcb_height)
+    std.bytes.store_u32_le_slice(mut raw, 0x14u64, desc.frame_num)
+    for i in 0u64..3u64 {
+        let base = BINK_FB_OFF_FRAMES + i * BINK_PLANE_SET_SIZE
+        encode_plane(mut raw, base + 0x00u64, desc.frames[i].y)
+        encode_plane(mut raw, base + 0x10u64, desc.frames[i].cr)
+        encode_plane(mut raw, base + 0x20u64, desc.frames[i].cb)
+        encode_plane(mut raw, base + 0x30u64, desc.frames[i].a)
+        encode_plane(mut raw, base + 0x40u64, desc.frames[i].h)
+    }
+    guest_write_exact(va, raw)
+}
+
+/// Sync all public guest-visible `BINK` header fields at verified Win64 offsets.
+priv fn sync_bink_header(inst: BinkInstance) needs { port_guest_mem.GuestMemSys } {
+    let va = inst.va
+    if va == 0u64 {
+        return
+    }
+    let _ = guest_wr_u32(va + BINK_OFF_WIDTH, inst.width)
+    let _ = guest_wr_u32(va + BINK_OFF_HEIGHT, inst.height)
+    let _ = guest_wr_u32(va + BINK_OFF_FRAMES, inst.frames)
+    let _ = guest_wr_u32(va + BINK_OFF_FRAME_NUM, inst.frame_num)
+    let _ = guest_wr_u32(va + BINK_OFF_LAST_FRAME_NUM, inst.last_frame_num)
+    let _ = guest_wr_u32(va + BINK_OFF_FRAME_RATE, inst.fps_num)
+    let _ = guest_wr_u32(va + BINK_OFF_FRAME_RATE_DIV, inst.fps_den)
+    let _ = guest_wr_u32(va + BINK_OFF_READ_ERROR, inst.read_error)
+    let _ = guest_wr_u32(va + BINK_OFF_OPEN_FLAGS, inst.open_flags)
+    let _ = guest_wr_u32(va + BINK_OFF_BINK_TYPE, inst.video_flags)
+    let _ = guest_wr_u32(va + BINK_OFF_SIZE, inst.file_size)
+    let _ = guest_wr_u32(va + BINK_OFF_FRAME_SIZE, inst.largest_frame_size)
+    let _ = guest_wr_u32(va + BINK_OFF_SND_SIZE, inst.snd_size)
+    let _ = guest_wr_u32(va + BINK_OFF_FRAME_CHANGE_PCT, inst.frame_change_pct)
+    let num_tracks = inst.tracks.len().to_u32()
+    let _ = guest_wr_u32(va + BINK_OFF_NUM_TRACKS, num_tracks)
+    let _ = guest_wr_u32(va + BINK_OFF_TOTAL_TRACKS, num_tracks)
+    let _ = guest_wr_u64(va + BINK_OFF_DEFAULT_FB_PTR, inst.default_fb_va)
+    let _ = guest_wr_u64(va + BINK_OFF_ACTIVE_FB_PTR, inst.active_fb_va)
+    let _ = guest_wr_u32(va + BINK_OFF_FOURCC, inst.fourcc)
+    let _ = guest_wr_u32(va + BINK_OFF_PAUSED, if inst.paused { 1u32 } else { 0u32 })
+    let _ = guest_wr_u32(va + BINK_OFF_OPEN_TRACK_COUNT, inst.open_track_indices.len().to_u32())
+    let _ = guest_wr_u64(va + BINK_OFF_GPU_BUFFERS_PTR, inst.gpu_va)
+    let _ = guest_wr_u32(va + BINK_OFF_WILL_LOOP, if inst.will_loop { 1u32 } else { 0u32 })
+}

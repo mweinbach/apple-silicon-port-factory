@@ -1,0 +1,483 @@
+/// `DllRegistry` export registration and Win64 ABI dispatch for `bink2w64.dll`.
+///
+/// Registers all 80 exact, case-sensitive `bink2w64.dll` exports matching
+/// `db/win32_apis.tsv` (lines 1851..=1930, ASCII sorted order, all by name with
+/// no fixed ordinals). Note that `port_manifest.dll_map.canonical_dll` maps
+/// `"binkw64.dll"` to `"bink2w64.dll"`, so lookups against `"bink2w64.dll"`,
+/// `"BINK2W64.DLL"`, and `"binkw64.dll"` resolve cleanly.
+///
+/// Win64 `HostCall` stack-argument convention:
+/// - Arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, `r9`.
+/// - Argument `4 + k` (`k >= 0`) lives at `[rsp + 0x20 + k * 8]`, read
+///   unaligned-safely via `port_guest_mem`.
+/// - 32-bit `S32`/`U32` return values are zero-extended into `RAX`; 64-bit
+///   pointers and handles (`HBINK`, `HBINKTRACK`, mutexes, error/logo strings)
+///   return full `u64`.
+namespace win32_bink2
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const DLL_BINK2W64: str = "bink2w64.dll"
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`k = 0`) at host-call intercept.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Exact, case-sensitive `bink2w64.dll` export names in canonical ASCII order
+/// matching `db/win32_apis.tsv` (80 exports).
+pub const EXPORT_NAMES: [str; 80] = [
+    "BinkAllocateFrameBuffers"
+    "BinkClose"
+    "BinkCloseTrack"
+    "BinkControlBackgroundIO"
+    "BinkCopyToBuffer"
+    "BinkCopyToBufferRect"
+    "BinkCurrentSubtitle"
+    "BinkDoFrame"
+    "BinkDoFrameAsync"
+    "BinkDoFrameAsyncMulti"
+    "BinkDoFrameAsyncWait"
+    "BinkDoFramePlane"
+    "BinkFindXAudio2WinDevice"
+    "BinkFreeGlobals"
+    "BinkGetError"
+    "BinkGetFrameBuffersInfo"
+    "BinkGetGPUDataBuffersInfo"
+    "BinkGetKeyFrame"
+    "BinkGetPlatformInfo"
+    "BinkGetRealtime"
+    "BinkGetRects"
+    "BinkGetSubtitleByIndex"
+    "BinkGetSummary"
+    "BinkGetTrackData"
+    "BinkGetTrackID"
+    "BinkGetTrackMaxSize"
+    "BinkGetTrackType"
+    "BinkGoto"
+    "BinkLoadSubtitles"
+    "BinkLogoAddress"
+    "BinkNextFrame"
+    "BinkOpen"
+    "BinkOpenDirectSound"
+    "BinkOpenTrack"
+    "BinkOpenWaveOut"
+    "BinkOpenWithOptions"
+    "BinkOpenXAudio2"
+    "BinkOpenXAudio27"
+    "BinkOpenXAudio28"
+    "BinkOpenXAudio29"
+    "BinkPause"
+    "BinkRegisterFrameBuffers"
+    "BinkRegisterGPUDataBuffers"
+    "BinkRequestStopAsyncThread"
+    "BinkRequestStopAsyncThreadsMulti"
+    "BinkService"
+    "BinkSetError"
+    "BinkSetFileOffset"
+    "BinkSetFrameRate"
+    "BinkSetIO"
+    "BinkSetIOSize"
+    "BinkSetMemory"
+    "BinkSetOSFileCallbacks"
+    "BinkSetPan"
+    "BinkSetSimulate"
+    "BinkSetSoundOnOff"
+    "BinkSetSoundSystem"
+    "BinkSetSoundSystem2"
+    "BinkSetSoundSystem4"
+    "BinkSetSoundTrack"
+    "BinkSetSpeakerVolumes"
+    "BinkSetVideoOnOff"
+    "BinkSetVolume"
+    "BinkSetWillLoop"
+    "BinkShouldSkip"
+    "BinkStartAsyncThread"
+    "BinkUtilCPUs"
+    "BinkUtilFree"
+    "BinkUtilMalloc"
+    "BinkUtilMutexCreate"
+    "BinkUtilMutexDestroy"
+    "BinkUtilMutexLock"
+    "BinkUtilMutexLockTimeOut"
+    "BinkUtilMutexUnlock"
+    "BinkUtilSoundGlobalLock"
+    "BinkUtilSoundGlobalUnlock"
+    "BinkWait"
+    "BinkWaitStopAsyncThread"
+    "BinkWaitStopAsyncThreadsMulti"
+    "RADTimerRead"
+]
+
+/// Return the default synthetic dispatch VA for `name`, or `.None` if absent.
+pub fn export_va(name: str) -> Option<u64> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(DISPATCH_BASE + i * DISPATCH_STRIDE)
+        }
+    }
+    .None
+}
+
+/// Return the zero-based dispatch index (`0..80`) for `name`, or `.None`.
+pub fn export_index(name: str) -> Option<u64> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Return `true` iff `va` lies on a 16-byte slot inside `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    if va < DISPATCH_BASE || va >= DISPATCH_END {
+        return false
+    }
+    ((va - DISPATCH_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+/// Register all 80 `bink2w64.dll` exports at `base + i * stride`.
+/// Validates the full address range before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { port_bytes.BytesError } {
+    if base == 0u64 || stride == 0u64 {
+        fail .InvalidAlignment
+    }
+    let span = port_bytes.checked_mul_u64(EXPORT_COUNT - 1u64, stride)?
+    let _ = port_bytes.checked_add_u64(base, span)?
+    for i in 0u64..EXPORT_COUNT {
+        reg.register_export(
+            DLL_BINK2W64,
+            .Name(EXPORT_NAMES[i].clone()),
+            .FnPtr(base + i * stride),
+        )
+    }
+}
+
+/// Register all 80 `bink2w64.dll` exports using `DISPATCH_BASE` and `DISPATCH_STRIDE` (`16`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Win64 call-frame arguments (`[rsp + 0x20 + k * 8]`)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer call registers (`rcx`, `rdx`, `r8`, `r9`, `rsp`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `x86_interp.InterpStop.HostCall` (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 {
+        0u64
+    } else {
+        (try port_bytes.checked_add_u64(rsp, 8u64)).ok() ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` snapshot.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Read Win64 stack argument `k` (`k = 0` is the 5th argument) at `[rsp + 0x20 + k * 8]`.
+/// Returns `0` when `rsp == 0` or on address overflow.
+pub fn read_stack_arg(rsp: u64, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 {
+        return 0u64
+    }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return 0u64 }
+    let .Ok(total_off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, slot_off)) else { return 0u64 }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total_off)) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+priv fn i32_zext(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+/// Dispatch one of the 80 `bink2w64.dll` exports by zero-based index (`0..80`).
+pub fn dispatch_index(
+    mut state: Bink2State,
+    idx: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    match idx {
+        0u64 => .Some(i32_zext(bink_allocate_frame_buffers(mut state, args.rcx, args.rdx, low_u32(args.r8))))
+        1u64 => {
+            bink_close(mut state, args.rcx)
+            .Some(0u64)
+        }
+        2u64 => {
+            bink_close_track(mut state, args.rcx)
+            .Some(0u64)
+        }
+        3u64 => .Some(i32_zext(bink_control_background_io(mut state, args.rcx, low_u32(args.rdx))))
+        4u64 => .Some(i32_zext(bink_copy_to_buffer(
+            mut state,
+            args.rcx,
+            args.rdx,
+            low_u32(args.r8).cast_signed(),
+            low_u32(args.r9),
+            low_u32(read_stack_arg(args.rsp, 0u64)),
+            low_u32(read_stack_arg(args.rsp, 1u64)),
+            low_u32(read_stack_arg(args.rsp, 2u64)),
+        )))
+        5u64 => .Some(i32_zext(bink_copy_to_buffer_rect(
+            mut state,
+            args.rcx,
+            args.rdx,
+            low_u32(args.r8).cast_signed(),
+            low_u32(args.r9),
+            low_u32(read_stack_arg(args.rsp, 0u64)),
+            low_u32(read_stack_arg(args.rsp, 1u64)),
+            low_u32(read_stack_arg(args.rsp, 2u64)),
+            low_u32(read_stack_arg(args.rsp, 3u64)),
+            low_u32(read_stack_arg(args.rsp, 4u64)),
+            low_u32(read_stack_arg(args.rsp, 5u64)),
+            low_u32(read_stack_arg(args.rsp, 6u64)),
+        )))
+        6u64 => .Some(bink_current_subtitle(state, args.rcx))
+        7u64 => .Some(i32_zext(bink_do_frame(mut state, args.rcx)))
+        8u64 => .Some(i32_zext(bink_do_frame_async(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8))))
+        9u64 => .Some(i32_zext(bink_do_frame_async_multi(mut state, args.rcx, args.rdx, low_u32(args.r8).cast_signed())))
+        10u64 => .Some(i32_zext(bink_do_frame_async_wait(mut state, args.rcx, low_u32(args.rdx).cast_signed())))
+        11u64 => .Some(i32_zext(bink_do_frame_plane(mut state, args.rcx, low_u32(args.rdx))))
+        12u64 => .Some(bink_find_xaudio2_win_device(args.rcx, args.rdx))
+        13u64 => {
+            bink_free_globals(mut state)
+            .Some(0u64)
+        }
+        14u64 => .Some(bink_get_error(mut state))
+        15u64 => {
+            bink_get_frame_buffers_info(state, args.rcx, args.rdx)
+            .Some(0u64)
+        }
+        16u64 => .Some(i32_zext(bink_get_gpu_data_buffers_info(args.rcx, args.rdx)))
+        17u64 => .Some(bink_get_key_frame(state, args.rcx, low_u32(args.rdx), low_u32(args.r8).cast_signed()).to_u64())
+        18u64 => .Some(i32_zext(bink_get_platform_info(low_u32(args.rcx).cast_signed(), args.rdx)))
+        19u64 => {
+            bink_get_realtime(state, args.rcx, args.rdx, low_u32(args.r8))
+            .Some(0u64)
+        }
+        20u64 => .Some(i32_zext(bink_get_rects(state, args.rcx, low_u32(args.rdx))))
+        21u64 => .Some(bink_get_subtitle_by_index(state, args.rcx, low_u32(args.rdx).cast_signed()))
+        22u64 => {
+            bink_get_summary(state, args.rcx, args.rdx)
+            .Some(0u64)
+        }
+        23u64 => .Some(bink_get_track_data(mut state, args.rcx, args.rdx).to_u64())
+        24u64 => .Some(bink_get_track_id(state, args.rcx, low_u32(args.rdx)).to_u64())
+        25u64 => .Some(bink_get_track_max_size(state, args.rcx, low_u32(args.rdx)).to_u64())
+        26u64 => .Some(bink_get_track_type(state, args.rcx, low_u32(args.rdx)).to_u64())
+        27u64 => {
+            bink_goto(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8).cast_signed())
+            .Some(0u64)
+        }
+        28u64 => .Some(i32_zext(bink_load_subtitles(mut state, args.rcx, args.rdx)))
+        29u64 => .Some(bink_logo_address(mut state))
+        30u64 => {
+            bink_next_frame(mut state, args.rcx)
+            .Some(0u64)
+        }
+        31u64 => .Some(bink_open(mut state, args.rcx, low_u32(args.rdx)))
+        32u64 => .Some(bink_open_direct_sound(mut state, args.rcx))
+        33u64 => .Some(bink_open_track(mut state, args.rcx, low_u32(args.rdx)))
+        34u64 => .Some(bink_open_wave_out(mut state, args.rcx))
+        35u64 => .Some(bink_open_with_options(mut state, args.rcx, args.rdx, low_u32(args.r8)))
+        36u64 => .Some(bink_open_xaudio2(mut state, args.rcx, args.rdx))
+        37u64 => .Some(bink_open_xaudio27(mut state, args.rcx, args.rdx))
+        38u64 => .Some(bink_open_xaudio28(mut state, args.rcx, args.rdx))
+        39u64 => .Some(bink_open_xaudio29(mut state, args.rcx, args.rdx))
+        40u64 => .Some(i32_zext(bink_pause(mut state, args.rcx, low_u32(args.rdx).cast_signed())))
+        41u64 => {
+            bink_register_frame_buffers(mut state, args.rcx, args.rdx)
+            .Some(0u64)
+        }
+        42u64 => {
+            bink_register_gpu_data_buffers(mut state, args.rcx, args.rdx)
+            .Some(0u64)
+        }
+        43u64 => .Some(i32_zext(bink_request_stop_async_thread(mut state, low_u32(args.rcx).cast_signed())))
+        44u64 => .Some(i32_zext(bink_request_stop_async_threads_multi(
+            mut state, args.rcx, low_u32(args.rdx).cast_signed(),
+        )))
+        45u64 => {
+            bink_service(state, args.rcx)
+            .Some(0u64)
+        }
+        46u64 => {
+            bink_set_error(mut state, args.rcx)
+            .Some(0u64)
+        }
+        47u64 => {
+            bink_set_file_offset(mut state, args.rcx)
+            .Some(0u64)
+        }
+        48u64 => {
+            bink_set_frame_rate(mut state, low_u32(args.rcx), low_u32(args.rdx))
+            .Some(0u64)
+        }
+        49u64 => {
+            bink_set_io(mut state, args.rcx)
+            .Some(0u64)
+        }
+        50u64 => {
+            bink_set_io_size(mut state, low_u32(args.rcx))
+            .Some(0u64)
+        }
+        51u64 => {
+            bink_set_memory(mut state, args.rcx, args.rdx)
+            .Some(0u64)
+        }
+        52u64 => {
+            bink_set_os_file_callbacks(mut state, args.rcx, args.rdx, args.r8, args.r9)
+            .Some(0u64)
+        }
+        53u64 => {
+            bink_set_pan(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8).cast_signed())
+            .Some(0u64)
+        }
+        54u64 => {
+            bink_set_simulate(mut state, low_u32(args.rcx))
+            .Some(0u64)
+        }
+        55u64 => .Some(i32_zext(bink_set_sound_on_off(mut state, args.rcx, low_u32(args.rdx).cast_signed())))
+        56u64 => .Some(i32_zext(bink_set_sound_system(mut state, args.rcx, args.rdx)))
+        57u64 => .Some(i32_zext(bink_set_sound_system2(mut state, args.rcx, args.rdx, args.r8)))
+        58u64 => .Some(i32_zext(bink_set_sound_system4(
+            mut state,
+            args.rcx,
+            args.rdx,
+            args.r8,
+            args.r9,
+            read_stack_arg(args.rsp, 0u64),
+        )))
+        59u64 => {
+            bink_set_sound_track(mut state, low_u32(args.rcx), args.rdx)
+            .Some(0u64)
+        }
+        60u64 => {
+            bink_set_speaker_volumes(
+                mut state,
+                args.rcx,
+                low_u32(args.rdx),
+                args.r8,
+                args.r9,
+                low_u32(read_stack_arg(args.rsp, 0u64)),
+            )
+            .Some(0u64)
+        }
+        61u64 => .Some(i32_zext(bink_set_video_on_off(mut state, args.rcx, low_u32(args.rdx).cast_signed())))
+        62u64 => {
+            bink_set_volume(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8).cast_signed())
+            .Some(0u64)
+        }
+        63u64 => {
+            bink_set_will_loop(mut state, args.rcx, low_u32(args.rdx).cast_signed())
+            .Some(0u64)
+        }
+        64u64 => .Some(i32_zext(bink_should_skip(mut state, args.rcx)))
+        65u64 => .Some(i32_zext(bink_start_async_thread(mut state, low_u32(args.rcx).cast_signed(), args.rdx)))
+        66u64 => .Some(i32_zext(bink_util_cpus()))
+        67u64 => {
+            bink_util_free(mut state, args.rcx)
+            .Some(0u64)
+        }
+        68u64 => .Some(bink_util_malloc(mut state, args.rcx))
+        69u64 => .Some(bink_util_mutex_create(mut state))
+        70u64 => {
+            bink_util_mutex_destroy(mut state, args.rcx)
+            .Some(0u64)
+        }
+        71u64 => {
+            bink_util_mutex_lock(state, args.rcx)
+            .Some(0u64)
+        }
+        72u64 => .Some(i32_zext(bink_util_mutex_lock_timeout(state, args.rcx, low_u32(args.rdx).cast_signed())))
+        73u64 => {
+            bink_util_mutex_unlock(state, args.rcx)
+            .Some(0u64)
+        }
+        74u64 => {
+            bink_util_sound_global_lock(mut state)
+            .Some(0u64)
+        }
+        75u64 => {
+            bink_util_sound_global_unlock(state)
+            .Some(0u64)
+        }
+        76u64 => .Some(i32_zext(bink_wait(mut state, args.rcx)))
+        77u64 => .Some(i32_zext(bink_wait_stop_async_thread(mut state, low_u32(args.rcx).cast_signed())))
+        78u64 => .Some(i32_zext(bink_wait_stop_async_threads_multi(
+            mut state, args.rcx, low_u32(args.rdx).cast_signed(),
+        )))
+        79u64 => .Some(rad_timer_read(mut state).to_u64())
+        _ => .None
+    }
+}
+
+/// Dispatch a synthetic `bink2w64.dll` export VA inside `[DISPATCH_BASE, DISPATCH_END)`
+/// at a custom `(base, stride)`. Returns `.None` if `va` does not match any slot.
+pub fn dispatch_va_at(
+    mut state: Bink2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    dispatch_index(mut state, idx, args)
+}
+
+/// Dispatch a synthetic `bink2w64.dll` export VA using `DISPATCH_BASE` and `DISPATCH_STRIDE`.
+pub fn dispatch_va(
+    mut state: Bink2State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if !is_dispatch_va(va) {
+        return .None
+    }
+    let idx = (va - DISPATCH_BASE) / DISPATCH_STRIDE
+    dispatch_index(mut state, idx, args)
+}
+
+/// Dispatch a synthetic `bink2w64.dll` export VA directly from `win32_abi_core.Context`.
+pub fn dispatch_context(
+    mut state: Bink2State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    dispatch_va(mut state, va, Win64Args.from_context(ctx))
+}
