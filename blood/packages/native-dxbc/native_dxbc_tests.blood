@@ -1555,3 +1555,16 @@ test "check filter links and root descriptor bufinfo validation" {
     let .Err(e_bi) = run_strict(bufinfo_cs, .Some(rd_root)) else { assert false; return }
     assert e_bi.is_unsupported() && e_bi.message().contains("bufinfo")
 }
+
+test "dcl_input vThreadIDInGroupFlattened zero-component encoding" {
+    // SM 5.0 compute shader declaring `dcl_input vThreadIDInGroupFlattened` with
+    // `D3D10_SB_OPERAND_0_COMPONENT` (`0x00024000`, `Select.None`).
+    let words: Vec<u32> = []
+    push_inst(mut words, 155u32, [1u32, 1u32, 1u32]) // dcl_thread_group 1, 1, 1
+    words.push(0x0200_005Fu32) // dcl_input (len 2)
+    words.push(0x0002_4000u32) // Local.Flat, 0-component
+    push_inst(mut words, 62u32, []) // ret
+    let cs = make_shader(0x50050u32, [], [], words)?
+    let res = run_strict(cs, .None)
+    assert res.is_ok()
+}

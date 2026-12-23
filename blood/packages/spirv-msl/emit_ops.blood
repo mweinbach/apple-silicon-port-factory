@@ -520,6 +520,11 @@ priv fn lower_inst(
         return
     }
 
+    if op == spirv_decode.Op.MEMORY_BARRIER {
+        req_exact(w, 3, op)?
+        fail err_unsupported(op, "unsupported OpMemoryBarrier")
+    }
+
     if is_atomic_op(op) {
         lower_atomic_op(m, ctx, mut fs, indent, op, w)?
         return
@@ -1246,6 +1251,9 @@ priv fn lower_value_op(
     op: u32,
     w: [u32],
 ) -> str fails { SpirvMslError } {
+    if !block_inst_has_result(op) {
+        fail err_unsupported(op, "unsupported SPIR-V instruction opcode $op")
+    }
     req_min(w, 4, op)?
     let res_ty = w[1]
 
@@ -1369,7 +1377,10 @@ priv fn lower_value_op(
         return "select($f_e, $t_e, $cond_e)"
     }
 
-    // Binary ops (5 words)
+    // Binary ops (5 words, SPIR-V opcode range 128..=205)
+    if op < 128u32 || op > 205u32 {
+        fail err_unsupported(op, "unsupported SPIR-V instruction opcode $op")
+    }
     req_exact(w, 5, op)?
     let a_raw = val_expr(m, ctx, fs, w[3], op)?
     let b_raw = val_expr(m, ctx, fs, w[4], op)?

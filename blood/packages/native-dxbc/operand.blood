@@ -129,7 +129,7 @@ priv fn operand_mask(a: Operand) -> u8 fails { DxbcLowerError } {
     operand_plain(a)?
     match a.select {
         .Mask(m) if m >= 1u8 && m <= 15u8 => m
-        .Scalar => {
+        .Scalar | .None => {
             let ok = a.reg is .Local(.Depth)
                 | .Local(.Flat)
                 | .Local(.PrimitiveId)
@@ -152,6 +152,13 @@ priv fn operand_lanes(a: Operand) -> [u8; 4] fails { DxbcLowerError } {
         .Swizzle(v) => v
         .One(i) => [i, i, i, i]
         .Scalar => [0u8, 0u8, 0u8, 0u8]
+        .None if a.reg is .Local(.Depth)
+            | .Local(.Flat)
+            | .Local(.PrimitiveId)
+            | .Local(.GsInstanceId)
+            | .Local(.OutputControlPointId)
+            | .Local(.ForkInstanceId)
+            | .Local(.JoinInstanceId) => [0u8, 0u8, 0u8, 0u8]
         .Mask(0u8) if a.reg is .Literal(_) => [0u8, 1u8, 2u8, 3u8]
         _ => fail .Invalid("expected source swizzle on ${std.text.show(a.reg)}")
     }
