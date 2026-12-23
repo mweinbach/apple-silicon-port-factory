@@ -803,7 +803,7 @@ pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllReg
 
     let decoded_insns: u64 = 0u64
     let decode_errors: u64 = 0u64
-    let mnemonics: Set<str> = Set.new()
+    let mn_seen = Vec.zeroed_u8(x86_ir.MNEMONIC_COUNT)
     for sec in pe.sections {
         if !sec.is_exec() || sec.raw_size == 0u32 {
             continue
@@ -815,27 +815,28 @@ pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllReg
         }
         let end = std.num.min(std.u64.saturating_add(off, len), pe_bytes.len())
         let pos = off
-        let .Ok(base_rip) = try std.u64.checked_add(pe.headers.image_base, sec.rva.to_u64()) else {
+        if (try std.u64.checked_add(pe.headers.image_base, sec.rva.to_u64())) is .Err(_) {
             continue
         }
         while pos < end {
-            let chunk_end = std.num.min(pos + 15u64, end)
-            let slice = pe_bytes[pos..chunk_end]
-            let .Ok(rip) = try std.u64.checked_add(base_rip, pos - off) else {
-                break
-            }
-            match x86_decode_ext.decode_ir(slice, rip) {
-                .Ok(insn) => {
-                    decoded_insns += 1u64
-                    let _ = mnemonics.insert(insn.mnemonic.to_name())
-                    let step = if insn.len == 0u8 { 1u64 } else { insn.len.to_u64() }
-                    pos += step
+            let packed = x86_decode_ext.decode_scan_fast(pe_bytes, pos, end)
+            if packed != 0u64 {
+                decoded_insns += 1u64
+                let mn_id = (packed >> 8u32) & 0xFFFu64
+                if mn_id < x86_ir.MNEMONIC_COUNT {
+                    mn_seen[mn_id] = 1u8
                 }
-                .Err(_) => {
-                    decode_errors += 1u64
-                    pos += 1u64
-                }
+                pos += packed & 0xFFu64
+            } else {
+                decode_errors += 1u64
+                pos += 1u64
             }
+        }
+    }
+    let unique_mnemonics: u64 = 0u64
+    for i in 0u64..x86_ir.MNEMONIC_COUNT {
+        if mn_seen[i] != 0u8 {
+            unique_mnemonics += 1u64
         }
     }
 
@@ -843,7 +844,7 @@ pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllReg
     out.push("pe: $pe_path\n")
     out.push("image_base: ${win32_abi_core.format_hex_u64(pe.headers.image_base)}\n")
     out.push("entry_rva: ${win32_abi_core.format_hex_u64(pe.headers.entry_rva.to_u64())}\n")
-    out.push("decoded_instructions: $decoded_insns (unique_mnemonics=${mnemonics.len()}, decode_errors=$decode_errors)\n")
+    out.push("decoded_instructions: $decoded_insns (unique_mnemonics=$unique_mnemonics, decode_errors=$decode_errors)\n")
     out.push("imports: $resolved_imports/$total_imports resolved (${unresolved_list.len()} unresolved)\n")
     for item in unresolved_list {
         out.push("  unresolved: $item\n")

@@ -1,0 +1,638 @@
+/// Lightweight, zero-allocation packed instruction decoder for static scanning and
+/// auditing (`x86_audit`, `port-runner --ops-report`).
+///
+/// Decodes the hottest unprefixed and single-`REX` baseline 1-byte and `0x0F` x86-64
+/// instructions directly into a packed `u64` without constructing `x86_ir.DecodedInsn`
+/// or its 5 inline `Operand` structs, falling back to `decode_ir` for all remaining
+/// encodings (legacy prefixes `0x66`/`0x67`/`0xF0`/`0xF2`/`0xF3`/segment overrides,
+/// multi-prefix sequences, VEX, EVEX, XOP, x87, `0x0F 0x38`/`0x3A`, and rare/invalid
+/// opcodes). Results are strictly bit-identical to packing `decode_ir`.
+///
+/// Packed `u64` layout (`0` = decode error):
+/// - bits `0..8`:   instruction length (`1..=15`)
+/// - bits `8..20`:  `x86_ir.Mnemonic.to_u16()` (`1..MNEMONIC_COUNT`)
+/// - bit  `20`:     `SCAN_LOCK` (`LOCK` prefix active)
+/// - bit  `21`:     `SCAN_GS` (any memory operand uses `GS:` segment)
+/// - bit  `22`:     `SCAN_MM` (`op0` or `op1` is an MMX register `mm0..mm7`)
+/// - bits `23..26`: `op_count` (`0..=5`)
+/// - bits `26..28`: `op0_kind` (`0`=Other, `1`=Reg, `2`=Mem, `3`=Imm)
+/// - bits `28..30`: `op1_kind` (`0`=Other, `1`=Reg, `2`=Mem, `3`=Imm)
+/// - bit  `30`:     `SCAN_MOV_EAX_IMM` (`mov eax/rax, imm` with `imm < 0x1000`)
+/// - bit  `31`:     `SCAN_MOV_R10_RCX` (`mov r10, rcx`)
+/// - bit  `32`:     `SCAN_KUSER_DISP` (non-IP-rel memory disp in `0x7FFE_0000..0x7FFE_1000`)
+/// - bits `33..45`: `ssn` (`imm` when `SCAN_MOV_EAX_IMM` is set)
+/// - bits `45..48`: `kuser_count` (count of non-IP-rel memory operands in KUSER_SHARED_DATA; `0..=5`)
+namespace x86_decode_ext
+
+pub const SCAN_LOCK: u64 = 1u64 << 20u32
+pub const SCAN_GS: u64 = 1u64 << 21u32
+pub const SCAN_MM: u64 = 1u64 << 22u32
+pub const SCAN_MOV_EAX_IMM: u64 = 1u64 << 30u32
+pub const SCAN_MOV_R10_RCX: u64 = 1u64 << 31u32
+pub const SCAN_KUSER_DISP: u64 = 1u64 << 32u32
+
+pub const SCAN_OP_OTHER: u64 = 0u64
+pub const SCAN_OP_REG: u64 = 1u64
+pub const SCAN_OP_MEM: u64 = 2u64
+pub const SCAN_OP_IMM: u64 = 3u64
+
+priv const KUSER_LO: u64 = 0x7FFE_0000u64
+priv const KUSER_HI: u64 = 0x7FFE_1000u64
+priv const KUSER_MASK32: u32 = 0xFFFF_F000u32
+priv const KUSER_BASE32: u32 = 0x7FFE_0000u32
+
+priv const SCAN_ALU_MN: [x86_ir.Mnemonic; 8] = [
+    .Add, .Or, .Adc, .Sbb, .And, .Sub, .Xor, .Cmp,
+]
+
+priv const SCAN_JCC_MN: [x86_ir.Mnemonic; 16] = [
+    .Jo, .Jno, .Jb, .Jae, .Je, .Jne, .Jbe, .Ja,
+    .Js, .Jns, .Jp, .Jnp, .Jl, .Jge, .Jle, .Jg,
+]
+
+priv const SCAN_CMOV_MN: [x86_ir.Mnemonic; 16] = [
+    .Cmovo, .Cmovno, .Cmovb, .Cmovae, .Cmove, .Cmovne, .Cmovbe, .Cmova,
+    .Cmovs, .Cmovns, .Cmovp, .Cmovnp, .Cmovl, .Cmovge, .Cmovle, .Cmovg,
+]
+
+priv const SCAN_SET_MN: [x86_ir.Mnemonic; 16] = [
+    .Seto, .Setno, .Setb, .Setae, .Sete, .Setne, .Setbe, .Seta,
+    .Sets, .Setns, .Setp, .Setnp, .Setl, .Setge, .Setle, .Setg,
+]
+
+priv const SCAN_SHIFT_MN: [x86_ir.Mnemonic; 8] = [
+    .Rol, .Ror, .Rcl, .Rcr, .Shl, .Shr, .Invalid, .Sar,
+]
+
+priv const SCAN_F6_MN: [x86_ir.Mnemonic; 8] = [
+    .Test, .Invalid, .Not, .Neg, .Mul, .Imul, .Div, .Idiv,
+]
+
+@inline
+priv fn scan_op_kind(k: x86_ir.OpKind) -> u64 {
+    match k {
+        .Reg => SCAN_OP_REG
+        .Mem => SCAN_OP_MEM
+        .Imm => SCAN_OP_IMM
+        .None | .NearBranch | .FarBranch => SCAN_OP_OTHER
+    }
+}
+
+/// Pack a fully decoded `x86_ir.DecodedInsn` into the `decode_scan_fast` bit layout.
+/// Returns `0` when `!ins.is_valid()` or `ins.len == 0`.
+pub fn pack_scan_insn(ins: x86_ir.DecodedInsn) -> u64 {
+    let ilen = ins.len.to_u64()
+    if !ins.is_valid() || ilen == 0u64 {
+        return 0u64
+    }
+    let mn_id = ins.mnemonic.to_u16().to_u64()
+    let flags: u64 = if ins.is_lock() { SCAN_LOCK } else { 0u64 }
+    let saw_gs = false
+    let kuser_cnt: u64 = 0u64
+    let oc = ins.op_count.to_u64()
+    for oi in 0u8..ins.op_count {
+        let op = ins.op(oi)
+        if op.kind == .Mem {
+            if op.mem.seg == .GS {
+                saw_gs = true
+            }
+            if !op.mem.is_ip_rel() {
+                let du = op.mem.disp.cast_unsigned()
+                if du >= KUSER_LO && du < KUSER_HI {
+                    kuser_cnt += 1u64
+                }
+            }
+        }
+    }
+    if saw_gs {
+        flags |= SCAN_GS
+    }
+    if kuser_cnt > 0u64 {
+        flags |= SCAN_KUSER_DISP | ((kuser_cnt & 7u64) << 45u32)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if (oc >= 1u64 && op0.kind == .Reg && op0.reg.is_mm())
+        || (oc >= 2u64 && op1.kind == .Reg && op1.reg.is_mm())
+    {
+        flags |= SCAN_MM
+    }
+    let k0 = scan_op_kind(op0.kind)
+    let k1 = scan_op_kind(op1.kind)
+    if ins.mnemonic == .Mov && oc == 2u64 && op0.kind == .Reg {
+        if (op0.reg == .EAX || op0.reg == .RAX) && op1.kind == .Imm && op1.imm < 0x1000u64 {
+            flags |= SCAN_MOV_EAX_IMM | (op1.imm << 33u32)
+        } else if op0.reg == .R10 && op1.kind == .Reg && op1.reg == .RCX {
+            flags |= SCAN_MOV_R10_RCX
+        }
+    }
+    ilen
+        | (mn_id << 8u32)
+        | flags
+        | (oc << 23u32)
+        | (k0 << 26u32)
+        | (k1 << 28u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn pack_fast(ilen: u64, mn: x86_ir.Mnemonic, oc: u64, k0: u64, k1: u64, extra: u64) -> u64 {
+    ilen
+        | (mn.to_u16().to_u64() << 8u32)
+        | (oc << 23u32)
+        | (k0 << 26u32)
+        | (k1 << 28u32)
+        | extra
+}
+
+/// Compute 64-bit-addressing ModRM/SIB/disp byte count (1..=6) starting at `data[p]`,
+/// setting `kuser` to `SCAN_KUSER_DISP | (1 << 45)` when a non-IP-relative `disp32`
+/// falls in `[0x7FFE_0000, 0x7FFE_1000)`. Returns `0` on truncation past `lim`.
+@inline
+@overflow(wrap)
+priv fn modrm_len64(data: [u8], p: u64, lim: u64, mut kuser: u64) -> u64 {
+    if p >= lim { return 0u64 }
+    let m = data[p].to_u64()
+    let md = m >> 6
+    if md == 3u64 { return 1u64 }
+    let rm = m & 7u64
+    if rm == 4u64 {
+        if p + 1u64 >= lim { return 0u64 }
+        let base = data[p + 1u64].to_u64() & 7u64
+        if md == 0u64 {
+            if base == 5u64 {
+                if p + 6u64 > lim { return 0u64 }
+                let d32 = std.bytes.load_u32_le(data, p + 2u64)
+                if (d32 & KUSER_MASK32) == KUSER_BASE32 {
+                    kuser = SCAN_KUSER_DISP | (1u64 << 45u32)
+                }
+                return 6u64
+            }
+            return 2u64
+        }
+        if md == 1u64 {
+            return if p + 3u64 <= lim { 3u64 } else { 0u64 }
+        }
+        if p + 6u64 > lim { return 0u64 }
+        let d32 = std.bytes.load_u32_le(data, p + 2u64)
+        if (d32 & KUSER_MASK32) == KUSER_BASE32 {
+            kuser = SCAN_KUSER_DISP | (1u64 << 45u32)
+        }
+        return 6u64
+    }
+    if md == 0u64 {
+        if rm == 5u64 {
+            return if p + 5u64 <= lim { 5u64 } else { 0u64 }
+        }
+        return 1u64
+    }
+    if md == 1u64 {
+        return if p + 2u64 <= lim { 2u64 } else { 0u64 }
+    }
+    if p + 5u64 > lim { return 0u64 }
+    let d32 = std.bytes.load_u32_le(data, p + 1u64)
+    if (d32 & KUSER_MASK32) == KUSER_BASE32 {
+        kuser = SCAN_KUSER_DISP | (1u64 << 45u32)
+    }
+    5u64
+}
+
+@cold
+pub fn decode_scan_slow(data: [u8], pos: u64, lim: u64) -> u64 {
+    match decode_ir(data[pos..lim], 0u64) {
+        .Ok(ins) => pack_scan_insn(ins)
+        .Err(_) => 0u64
+    }
+}
+
+/// Fast-decode a single x86-64 instruction at `data[pos..total]` into the packed
+/// scan `u64` layout (`0` on decode error).
+@inline
+@overflow(wrap)
+pub fn decode_scan_fast(data: [u8], pos: u64, total: u64) -> u64 {
+    let rem = total - pos
+    let win = if rem > MAX_INSN_LEN { MAX_INSN_LEN } else { rem }
+    let lim = pos + win
+    let p = pos
+    let b0 = data[p]
+    let rex: u8 = 0u8
+    if b0 >= 0x40u8 && b0 <= 0x4Fu8 {
+        rex = b0
+        p += 1u64
+        if p >= lim { return 0u64 }
+        b0 = data[p]
+    }
+    p += 1u64
+
+    // Fast path: most frequent 1-byte opcodes (unprefixed or single-REX).
+    match b0 {
+        0xCCu8 => return pack_fast(p - pos, .Int3, 0u64, 0u64, 0u64, 0u64)
+        0xC3u8 => return pack_fast(p - pos, .Ret, 0u64, 0u64, 0u64, 0u64)
+        0x90u8 => {
+            if (rex & 1u8) == 0u8 {
+                return pack_fast(p - pos, .Nop, 0u64, 0u64, 0u64, 0u64)
+            }
+            return pack_fast(p - pos, .Xchg, 2u64, SCAN_OP_REG, SCAN_OP_REG, 0u64)
+        }
+        0xC9u8 => return pack_fast(p - pos, .Leave, 0u64, 0u64, 0u64, 0u64)
+        0x98u8 => {
+            let mn: x86_ir.Mnemonic = if (rex & 8u8) != 0u8 { .Cdqe } else { .Cwde }
+            return pack_fast(p - pos, mn, 0u64, 0u64, 0u64, 0u64)
+        }
+        0x99u8 => {
+            let mn: x86_ir.Mnemonic = if (rex & 8u8) != 0u8 { .Cqo } else { .Cdq }
+            return pack_fast(p - pos, mn, 0u64, 0u64, 0u64, 0u64)
+        }
+        0x50u8 | 0x51u8 | 0x52u8 | 0x53u8 | 0x54u8 | 0x55u8 | 0x56u8 | 0x57u8 => {
+            return pack_fast(p - pos, .Push, 1u64, SCAN_OP_REG, 0u64, 0u64)
+        }
+        0x58u8 | 0x59u8 | 0x5Au8 | 0x5Bu8 | 0x5Cu8 | 0x5Du8 | 0x5Eu8 | 0x5Fu8 => {
+            return pack_fast(p - pos, .Pop, 1u64, SCAN_OP_REG, 0u64, 0u64)
+        }
+        0xE8u8 => {
+            if p + 4u64 > lim { return 0u64 }
+            return pack_fast(p + 4u64 - pos, .Call, 1u64, SCAN_OP_OTHER, 0u64, 0u64)
+        }
+        0xE9u8 => {
+            if p + 4u64 > lim { return 0u64 }
+            return pack_fast(p + 4u64 - pos, .Jmp, 1u64, SCAN_OP_OTHER, 0u64, 0u64)
+        }
+        0xEBu8 => {
+            if p + 1u64 > lim { return 0u64 }
+            return pack_fast(p + 1u64 - pos, .Jmp, 1u64, SCAN_OP_OTHER, 0u64, 0u64)
+        }
+        0x70u8 | 0x71u8 | 0x72u8 | 0x73u8 | 0x74u8 | 0x75u8 | 0x76u8 | 0x77u8
+        | 0x78u8 | 0x79u8 | 0x7Au8 | 0x7Bu8 | 0x7Cu8 | 0x7Du8 | 0x7Eu8 | 0x7Fu8 => {
+            if p + 1u64 > lim { return 0u64 }
+            return pack_fast(p + 1u64 - pos, SCAN_JCC_MN[(b0 & 0x0Fu8).to_u64()], 1u64, SCAN_OP_OTHER, 0u64, 0u64)
+        }
+        0x89u8 => {
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            let m = data[p]
+            let is_reg = (m & 0xC0u8) == 0xC0u8
+            let k0 = if is_reg { SCAN_OP_REG } else { SCAN_OP_MEM }
+            let extra = ku
+            if is_reg && (rex & 9u8) == 9u8 && (rex & 4u8) == 0u8 && (m & 0x3Fu8) == 0x0Au8 {
+                // `mov r10, rcx`: rex.w=1, rex.r=0, rex.b=1, reg=1 (rcx), rm=2|8=10 (r10).
+                extra |= SCAN_MOV_R10_RCX
+            }
+            return pack_fast(p + ml - pos, .Mov, 2u64, k0, SCAN_OP_REG, extra)
+        }
+        0x8Bu8 => {
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            let m = data[p]
+            let is_reg = (m & 0xC0u8) == 0xC0u8
+            let k1 = if is_reg { SCAN_OP_REG } else { SCAN_OP_MEM }
+            let extra = ku
+            if is_reg && (rex & 12u8) == 12u8 && (rex & 1u8) == 0u8 && (m & 0x3Fu8) == 0x11u8 {
+                // `mov r10, rcx`: rex.w=1, rex.r=1, rex.b=0, reg=2|8=10 (r10), rm=1 (rcx).
+                extra |= SCAN_MOV_R10_RCX
+            }
+            return pack_fast(p + ml - pos, .Mov, 2u64, SCAN_OP_REG, k1, extra)
+        }
+        0x88u8 => {
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml - pos, .Mov, 2u64, k0, SCAN_OP_REG, ku)
+        }
+        0x8Au8 => {
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml - pos, .Mov, 2u64, SCAN_OP_REG, k1, ku)
+        }
+        0x8Du8 => {
+            if p >= lim || (data[p] & 0xC0u8) == 0xC0u8 { return 0u64 }
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            return pack_fast(p + ml - pos, .Lea, 2u64, SCAN_OP_REG, SCAN_OP_MEM, ku)
+        }
+        0x84u8 | 0x85u8 => {
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml - pos, .Test, 2u64, k0, SCAN_OP_REG, ku)
+        }
+        0x83u8 | 0x80u8 => {
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 || p + ml + 1u64 > lim { return 0u64 }
+            let m = data[p]
+            let mn = SCAN_ALU_MN[((m >> 3) & 7u8).to_u64()]
+            let k0 = if (m & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml + 1u64 - pos, mn, 2u64, k0, SCAN_OP_IMM, ku)
+        }
+        0x81u8 => {
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 || p + ml + 4u64 > lim { return 0u64 }
+            let m = data[p]
+            let mn = SCAN_ALU_MN[((m >> 3) & 7u8).to_u64()]
+            let k0 = if (m & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml + 4u64 - pos, mn, 2u64, k0, SCAN_OP_IMM, ku)
+        }
+        0xC7u8 => {
+            if p >= lim || ((data[p] >> 3) & 7u8) != 0u8 {
+                return decode_scan_slow(data, pos, lim)
+            }
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 || p + ml + 4u64 > lim { return 0u64 }
+            let m = data[p]
+            let is_reg = (m & 0xC0u8) == 0xC0u8
+            let k0 = if is_reg { SCAN_OP_REG } else { SCAN_OP_MEM }
+            let extra = ku
+            if is_reg && (rex & 1u8) == 0u8 && (m & 7u8) == 0u8 {
+                let d32 = std.bytes.load_u32_le(data, p + ml)
+                if d32 < 0x1000u32 {
+                    extra |= SCAN_MOV_EAX_IMM | (d32.to_u64() << 33u32)
+                }
+            }
+            return pack_fast(p + ml + 4u64 - pos, .Mov, 2u64, k0, SCAN_OP_IMM, extra)
+        }
+        0xC6u8 => {
+            if p >= lim || ((data[p] >> 3) & 7u8) != 0u8 {
+                return decode_scan_slow(data, pos, lim)
+            }
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 || p + ml + 1u64 > lim { return 0u64 }
+            let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml + 1u64 - pos, .Mov, 2u64, k0, SCAN_OP_IMM, ku)
+        }
+        0xB0u8 | 0xB1u8 | 0xB2u8 | 0xB3u8 | 0xB4u8 | 0xB5u8 | 0xB6u8 | 0xB7u8 => {
+            if p + 1u64 > lim { return 0u64 }
+            return pack_fast(p + 1u64 - pos, .Mov, 2u64, SCAN_OP_REG, SCAN_OP_IMM, 0u64)
+        }
+        0xB8u8 | 0xB9u8 | 0xBAu8 | 0xBBu8 | 0xBCu8 | 0xBDu8 | 0xBEu8 | 0xBFu8 => {
+            let is_w = (rex & 8u8) != 0u8
+            let is_eax = b0 == 0xB8u8 && (rex & 1u8) == 0u8
+            if is_w {
+                if p + 8u64 > lim { return 0u64 }
+                let extra: u64 = 0u64
+                if is_eax {
+                    let v = std.bytes.load_u64_le(data, p)
+                    if v < 0x1000u64 {
+                        extra = SCAN_MOV_EAX_IMM | (v << 33u32)
+                    }
+                }
+                return pack_fast(p + 8u64 - pos, .Mov, 2u64, SCAN_OP_REG, SCAN_OP_IMM, extra)
+            }
+            if p + 4u64 > lim { return 0u64 }
+            let extra: u64 = 0u64
+            if is_eax {
+                let v = std.bytes.load_u32_le(data, p).to_u64()
+                if v < 0x1000u64 {
+                    extra = SCAN_MOV_EAX_IMM | (v << 33u32)
+                }
+            }
+            return pack_fast(p + 4u64 - pos, .Mov, 2u64, SCAN_OP_REG, SCAN_OP_IMM, extra)
+        }
+        0xA8u8 => {
+            if p + 1u64 > lim { return 0u64 }
+            return pack_fast(p + 1u64 - pos, .Test, 2u64, SCAN_OP_REG, SCAN_OP_IMM, 0u64)
+        }
+        0xA9u8 => {
+            if p + 4u64 > lim { return 0u64 }
+            return pack_fast(p + 4u64 - pos, .Test, 2u64, SCAN_OP_REG, SCAN_OP_IMM, 0u64)
+        }
+        0xC0u8 | 0xC1u8 => {
+            if p >= lim { return 0u64 }
+            let ro = ((data[p] >> 3) & 7u8).to_u64()
+            if ro == 6u64 { return decode_scan_slow(data, pos, lim) }
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 || p + ml + 1u64 > lim { return 0u64 }
+            let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml + 1u64 - pos, SCAN_SHIFT_MN[ro], 2u64, k0, SCAN_OP_IMM, ku)
+        }
+        0xD0u8 | 0xD1u8 => {
+            if p >= lim { return 0u64 }
+            let ro = ((data[p] >> 3) & 7u8).to_u64()
+            if ro == 6u64 { return decode_scan_slow(data, pos, lim) }
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml - pos, SCAN_SHIFT_MN[ro], 2u64, k0, SCAN_OP_IMM, ku)
+        }
+        0xD2u8 | 0xD3u8 => {
+            if p >= lim { return 0u64 }
+            let ro = ((data[p] >> 3) & 7u8).to_u64()
+            if ro == 6u64 { return decode_scan_slow(data, pos, lim) }
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml - pos, SCAN_SHIFT_MN[ro], 2u64, k0, SCAN_OP_REG, ku)
+        }
+        0x6Bu8 => {
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 || p + ml + 1u64 > lim { return 0u64 }
+            let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml + 1u64 - pos, .Imul, 3u64, SCAN_OP_REG, k1, ku)
+        }
+        0x69u8 => {
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 || p + ml + 4u64 > lim { return 0u64 }
+            let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml + 4u64 - pos, .Imul, 3u64, SCAN_OP_REG, k1, ku)
+        }
+        0x6Au8 => {
+            if p + 1u64 > lim { return 0u64 }
+            return pack_fast(p + 1u64 - pos, .Push, 1u64, SCAN_OP_IMM, 0u64, 0u64)
+        }
+        0x68u8 => {
+            if p + 4u64 > lim { return 0u64 }
+            return pack_fast(p + 4u64 - pos, .Push, 1u64, SCAN_OP_IMM, 0u64, 0u64)
+        }
+        0xC2u8 => {
+            if p + 2u64 > lim { return 0u64 }
+            return pack_fast(p + 2u64 - pos, .Ret, 1u64, SCAN_OP_IMM, 0u64, 0u64)
+        }
+        0xF6u8 | 0xF7u8 => {
+            if p >= lim { return 0u64 }
+            let ro = ((data[p] >> 3) & 7u8).to_u64()
+            if ro == 1u64 { return decode_scan_slow(data, pos, lim) }
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            if ro == 0u64 {
+                let imm_len: u64 = if b0 == 0xF6u8 { 1u64 } else { 4u64 }
+                if p + ml + imm_len > lim { return 0u64 }
+                return pack_fast(p + ml + imm_len - pos, .Test, 2u64, k0, SCAN_OP_IMM, ku)
+            }
+            return pack_fast(p + ml - pos, SCAN_F6_MN[ro], 1u64, k0, 0u64, ku)
+        }
+        0xFFu8 => {
+            if p >= lim { return 0u64 }
+            let ro = (data[p] >> 3) & 7u8
+            let mn: x86_ir.Mnemonic = match ro {
+                0u8 => .Inc
+                1u8 => .Dec
+                2u8 => .Call
+                4u8 => .Jmp
+                6u8 => .Push
+                _ => return decode_scan_slow(data, pos, lim)
+            }
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            return pack_fast(p + ml - pos, mn, 1u64, k0, 0u64, ku)
+        }
+        0xFEu8 => {
+            if p >= lim { return 0u64 }
+            let ro = (data[p] >> 3) & 7u8
+            if ro > 1u8 { return decode_scan_slow(data, pos, lim) }
+            let ku: u64 = 0u64
+            let ml = modrm_len64(data, p, lim, mut ku)
+            if ml == 0u64 { return 0u64 }
+            let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+            let mn: x86_ir.Mnemonic = if ro == 0u8 { .Inc } else { .Dec }
+            return pack_fast(p + ml - pos, mn, 1u64, k0, 0u64, ku)
+        }
+        0x0Fu8 => {
+            if p >= lim { return 0u64 }
+            let op2 = data[p]
+            p += 1u64
+            match op2 {
+                0x80u8 | 0x81u8 | 0x82u8 | 0x83u8 | 0x84u8 | 0x85u8 | 0x86u8 | 0x87u8
+                | 0x88u8 | 0x89u8 | 0x8Au8 | 0x8Bu8 | 0x8Cu8 | 0x8Du8 | 0x8Eu8 | 0x8Fu8 => {
+                    if p + 4u64 > lim { return 0u64 }
+                    return pack_fast(p + 4u64 - pos, SCAN_JCC_MN[(op2 & 0x0Fu8).to_u64()], 1u64, SCAN_OP_OTHER, 0u64, 0u64)
+                }
+                0x40u8 | 0x41u8 | 0x42u8 | 0x43u8 | 0x44u8 | 0x45u8 | 0x46u8 | 0x47u8
+                | 0x48u8 | 0x49u8 | 0x4Au8 | 0x4Bu8 | 0x4Cu8 | 0x4Du8 | 0x4Eu8 | 0x4Fu8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, SCAN_CMOV_MN[(op2 & 0x0Fu8).to_u64()], 2u64, SCAN_OP_REG, k1, ku)
+                }
+                0x90u8 | 0x91u8 | 0x92u8 | 0x93u8 | 0x94u8 | 0x95u8 | 0x96u8 | 0x97u8
+                | 0x98u8 | 0x99u8 | 0x9Au8 | 0x9Bu8 | 0x9Cu8 | 0x9Du8 | 0x9Eu8 | 0x9Fu8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, SCAN_SET_MN[(op2 & 0x0Fu8).to_u64()], 1u64, k0, 0u64, ku)
+                }
+                0xB6u8 | 0xB7u8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, .Movzx, 2u64, SCAN_OP_REG, k1, ku)
+                }
+                0xBEu8 | 0xBFu8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, .Movsx, 2u64, SCAN_OP_REG, k1, ku)
+                }
+                0xAFu8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, .Imul, 2u64, SCAN_OP_REG, k1, ku)
+                }
+                0x28u8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, .Movaps, 2u64, SCAN_OP_REG, k1, ku)
+                }
+                0x29u8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, .Movaps, 2u64, k0, SCAN_OP_REG, ku)
+                }
+                0x10u8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, .Movups, 2u64, SCAN_OP_REG, k1, ku)
+                }
+                0x11u8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, .Movups, 2u64, k0, SCAN_OP_REG, ku)
+                }
+                0x2Eu8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, .Ucomiss, 2u64, SCAN_OP_REG, k1, ku)
+                }
+                0x2Fu8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, .Comiss, 2u64, SCAN_OP_REG, k1, ku)
+                }
+                0x57u8 => {
+                    let ku: u64 = 0u64
+                    let ml = modrm_len64(data, p, lim, mut ku)
+                    if ml == 0u64 { return 0u64 }
+                    let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                    return pack_fast(p + ml - pos, .Xorps, 2u64, SCAN_OP_REG, k1, ku)
+                }
+                _ => return decode_scan_slow(data, pos, lim)
+            }
+        }
+        _ => {}
+    }
+
+    // Standard ALU block `0x00..=0x3D` (columns 0..5).
+    if b0 < 0x40u8 {
+        let col = b0 & 7u8
+        if col <= 5u8 {
+            let mn = SCAN_ALU_MN[(b0 >> 3).to_u64()]
+            if col <= 1u8 {
+                let ku: u64 = 0u64
+                let ml = modrm_len64(data, p, lim, mut ku)
+                if ml == 0u64 { return 0u64 }
+                let k0 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                return pack_fast(p + ml - pos, mn, 2u64, k0, SCAN_OP_REG, ku)
+            }
+            if col <= 3u8 {
+                let ku: u64 = 0u64
+                let ml = modrm_len64(data, p, lim, mut ku)
+                if ml == 0u64 { return 0u64 }
+                let k1 = if (data[p] & 0xC0u8) == 0xC0u8 { SCAN_OP_REG } else { SCAN_OP_MEM }
+                return pack_fast(p + ml - pos, mn, 2u64, SCAN_OP_REG, k1, ku)
+            }
+            if col == 4u8 {
+                if p + 1u64 > lim { return 0u64 }
+                return pack_fast(p + 1u64 - pos, mn, 2u64, SCAN_OP_REG, SCAN_OP_IMM, 0u64)
+            }
+            if p + 4u64 > lim { return 0u64 }
+            return pack_fast(p + 4u64 - pos, mn, 2u64, SCAN_OP_REG, SCAN_OP_IMM, 0u64)
+        }
+    }
+
+    decode_scan_slow(data, pos, lim)
+}

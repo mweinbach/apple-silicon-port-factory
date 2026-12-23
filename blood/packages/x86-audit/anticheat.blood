@@ -488,9 +488,222 @@ priv fn check_anticheat_imports(
     }
 }
 
-/// Audit raw PE32+ bytes (plus `filename`) for static anti-cheat indicators using `MiniDecoder`.
+/// Audit raw PE32+ bytes (plus `filename`) for static anti-cheat indicators using `ExtDecoder`.
 pub fn audit_anticheat_pe(pe_bytes: [u8], filename: str) -> AnticheatReport fails { AuditError } {
-    audit_anticheat_pe_with(ExtDecoder.new(), pe_bytes, filename)?
+    let pe = parse_pe32_plus(pe_bytes)?
+    audit_anticheat_parsed_ext(pe, filename)
+}
+
+@overflow(wrap)
+priv fn scan_anticheat_section_ext(
+    raw: [u8],
+    ac_lut: [u8],
+    mut summary: DecodeSummary,
+    mut ssn_counts: Map<u32, u64>,
+) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+    let direct_syscalls: u64 = 0u64
+    let ud2_count: u64 = 0u64
+    let int3_count: u64 = 0u64
+    let cpuid_count: u64 = 0u64
+    let rdtsc_count: u64 = 0u64
+    let xgetbv_count: u64 = 0u64
+    let gs_teb_peb_reads: u64 = 0u64
+    let kuser_shared_reads: u64 = 0u64
+    let total = raw.len()
+    let last_ssn: i32 = -1i32
+    let pos: u64 = 0u64
+    while pos < total {
+        let packed = x86_decode_ext.decode_scan_fast(raw, pos, total)
+        if packed == 0u64 {
+            summary.unknown_opcodes += 1u64
+            summary.undecoded_bytes += 1u64
+            last_ssn = -1i32
+            pos += 1u64
+            continue
+        }
+        let ilen = packed & 0xFFu64
+        summary.decoded_insns += 1u64
+        summary.decoded_bytes += ilen
+        if (packed & (x86_decode_ext.SCAN_GS | x86_decode_ext.SCAN_KUSER_DISP)) != 0u64 {
+            if (packed & x86_decode_ext.SCAN_GS) != 0u64 {
+                gs_teb_peb_reads += 1u64
+            }
+            if (packed & x86_decode_ext.SCAN_KUSER_DISP) != 0u64 {
+                kuser_shared_reads += (packed >> 45u32) & 7u64
+            }
+        }
+        if (packed & x86_decode_ext.SCAN_MOV_EAX_IMM) != 0u64 {
+            last_ssn = ((packed >> 33u32) & 0xFFFu64).to_i32()
+        } else if (packed & x86_decode_ext.SCAN_MOV_R10_RCX) != 0u64 {
+            // Preserve `last_ssn` across `mov r10, rcx` in standard syscall stubs.
+        } else {
+            let tag = ac_lut[(packed >> 8u32) & 0xFFFu64]
+            if tag != 0u8 {
+                match tag {
+                    1u8 => {
+                        direct_syscalls += 1u64
+                        if last_ssn >= 0i32 {
+                            let ssn = last_ssn.to_u32()
+                            let prev = ssn_counts.get_cloned(ssn) ?? 0u64
+                            ssn_counts.insert(ssn, prev + 1u64)
+                        }
+                    }
+                    2u8 => ud2_count += 1u64
+                    3u8 => int3_count += 1u64
+                    4u8 => cpuid_count += 1u64
+                    5u8 => rdtsc_count += 1u64
+                    _ => xgetbv_count += 1u64
+                }
+            }
+            last_ssn = -1i32
+        }
+        pos += ilen
+    }
+    summary.total_bytes_scanned += total
+    (direct_syscalls, ud2_count, int3_count, cpuid_count, rdtsc_count, xgetbv_count, gs_teb_peb_reads, kuser_shared_reads)
+}
+
+priv fn audit_anticheat_parsed_ext(
+    pe: pe_image.Pe,
+    filename: str,
+) -> AnticheatReport {
+    let findings: Vec<AnticheatFinding> = []
+    let base_lower = port_manifest.to_ascii_lower(basename_view(filename).to_owned())
+    if !base_lower.is_empty() {
+        if match_anticheat_name(base_lower, false) is .Some(sig) {
+            findings.push(AnticheatFinding {
+                family: sig.family
+                kind: sig.kind
+                severity: sig.severity
+                indicator: base_lower.clone()
+                location: filename.clone()
+                detail: "filename matches known anti-cheat component"
+            })
+        }
+    }
+
+    let summary = DecodeSummary.for_backend(DECODE_BACKEND_EXT)
+    let sections: Vec<SectionEntropyInfo> = Vec.with_capacity(pe.sections.len())
+    let ssn_counts: Map<u32, u64> = Map.new()
+    let direct_syscalls: u64 = 0u64
+    let ud2_count: u64 = 0u64
+    let int3_count: u64 = 0u64
+    let cpuid_count: u64 = 0u64
+    let rdtsc_count: u64 = 0u64
+    let xgetbv_count: u64 = 0u64
+    let gs_teb_peb_reads: u64 = 0u64
+    let kuser_shared_reads: u64 = 0u64
+
+    // Compact tag LUT: 0=none, 1=syscall/sysenter, 2=ud2, 3=int3, 4=cpuid, 5=rdtsc/rdtscp, 6=xgetbv.
+    let ac_lut = Vec.zeroed_u8(x86_ir.MNEMONIC_COUNT)
+    ac_lut[x86_ir.Mnemonic.Syscall.to_u16().to_u64()] = 1u8
+    ac_lut[x86_ir.Mnemonic.Sysenter.to_u16().to_u64()] = 1u8
+    ac_lut[x86_ir.Mnemonic.Ud2.to_u16().to_u64()] = 2u8
+    ac_lut[x86_ir.Mnemonic.Int3.to_u16().to_u64()] = 3u8
+    ac_lut[x86_ir.Mnemonic.Cpuid.to_u16().to_u64()] = 4u8
+    ac_lut[x86_ir.Mnemonic.Rdtsc.to_u16().to_u64()] = 5u8
+    ac_lut[x86_ir.Mnemonic.Rdtscp.to_u16().to_u64()] = 5u8
+    ac_lut[x86_ir.Mnemonic.Xgetbv.to_u16().to_u64()] = 6u8
+
+    for sec in pe.sections {
+        let len = std.num.min(sec.raw_size, sec.mem_size()).to_u64()
+        let raw_opt = pe_clamped_slice(pe, sec.rva, len)
+        let ent = match raw_opt {
+            .Some(raw) => shannon_entropy(raw)
+            .None => 0.0
+        }
+        let is_exec = sec.is_exec() || (sec.characteristics & pe_image.consts.IMAGE_SCN_CNT_CODE) != 0u32
+        let is_write = sec.is_write()
+        if is_exec && is_write {
+            findings.push(AnticheatFinding {
+                family: "Packer/Tamper"
+                kind: "rwx_section"
+                severity: .Advisory
+                indicator: sec.name.clone()
+                location: filename.clone()
+                detail: "executable + writable (RWX) section ${sec.name}"
+            })
+        } else if is_exec && ent >= PACKED_ENTROPY_THRESHOLD {
+            let ent_str = std.text.fmt_f64_fixed_ties_even(ent, 2)
+            findings.push(AnticheatFinding {
+                family: "Packer/Tamper"
+                kind: "packed_section"
+                severity: .Advisory
+                indicator: sec.name.clone()
+                location: filename.clone()
+                detail: "high-entropy executable section ${sec.name} ($ent_str bits/byte)"
+            })
+        }
+        sections.push(SectionEntropyInfo {
+            name: sec.name.clone()
+            virtual_size: sec.mem_size()
+            raw_size: sec.raw_size
+            entropy: ent
+            is_exec
+            is_write
+        })
+
+        if !is_exec { continue }
+        let .Some(raw) = raw_opt else { continue }
+        let total = raw.len()
+        if total == 0u64 { continue }
+
+        let (ds, u2, i3, cp, rd, xg, gs, ku) = scan_anticheat_section_ext(raw, ac_lut.view_of(), mut summary, mut ssn_counts)
+        direct_syscalls += ds
+        ud2_count += u2
+        int3_count += i3
+        cpuid_count += cp
+        rdtsc_count += rd
+        xgetbv_count += xg
+        gs_teb_peb_reads += gs
+        kuser_shared_reads += ku
+    }
+
+    if direct_syscalls > 0u64 {
+        findings.push(AnticheatFinding {
+            family: "Direct Syscall"
+            kind: "direct_syscall"
+            severity: .Advisory
+            indicator: "syscall"
+            location: filename.clone()
+            detail: "$direct_syscalls direct syscall/sysenter instruction(s)"
+        })
+    }
+
+    if (try pe.imports()) is .Ok(imps) {
+        check_anticheat_imports(imps, filename, mut findings)
+    }
+    if (try pe.delay_imports()) is .Ok(dimps) {
+        check_anticheat_imports(dimps, filename, mut findings)
+    }
+
+    let decoded_ssns: Vec<(u32, u64)> = Vec.with_capacity(ssn_counts.len())
+    ssn_counts.for_each { k, v => decoded_ssns.push((k, v)) }
+    decoded_ssns.sort_by { a, b => cmp_u32(a.0, b.0) }
+
+    let severity = sort_and_dedup_findings(mut findings)
+    AnticheatReport {
+        target: filename.clone()
+        severity
+        verdict: verdict_for_severity(severity)
+        findings: move findings
+        decode_backend: summary.decode_backend
+        decoded_insns: summary.decoded_insns
+        decoded_bytes: summary.decoded_bytes
+        undecoded_bytes: summary.undecoded_bytes
+        unknown_opcodes: summary.unknown_opcodes
+        direct_syscalls
+        decoded_ssns: move decoded_ssns
+        ud2_count
+        int3_count
+        cpuid_count
+        rdtsc_count
+        xgetbv_count
+        gs_teb_peb_reads
+        kuser_shared_reads
+        sections: move sections
+        skipped: []
+    }
 }
 
 /// Audit raw PE32+ bytes (plus `filename`) for static anti-cheat indicators using a custom `InsnDecoder`.

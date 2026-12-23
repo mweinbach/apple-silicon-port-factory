@@ -122,27 +122,139 @@ pub fn ScanReport.mnemonic_count(r: ScanReport, name: str) -> u64 {
     0u64
 }
 
+priv const SPEC_MOV: i32 = -2i32
+priv const SPEC_IMUL: i32 = -3i32
+priv const SPEC_MOVSD: i32 = -4i32
+priv const SPEC_CMPSD: i32 = -5i32
+priv const SPEC_MASKMOVQ: i32 = -6i32
+
+priv struct FastOpsLut {
+    primary: Vec<i32>
+    mmx_mask: Vec<u8>
+    rec_tier: Vec<u8>
+    rec_cat: Vec<u8>
+    rec_lock: i32
+    rec_mmx: i32
+    rec_mov_rr: i32
+    rec_mov_rm: i32
+    rec_mov_mr: i32
+    rec_mov_ri: i32
+    rec_mov_mi: i32
+    rec_imul1: i32
+    rec_imul23: i32
+    rec_simd_mov: i32
+    rec_simd_fp_scalar: i32
+    rec_string_rep: i32
+    mn_int3: u64
+    mn_nop: u64
+}
+
+priv fn opt_idx_i32(o: Option<u64>) -> i32 {
+    match o {
+        .Some(v) => v.to_i32()
+        .None => -1i32
+    }
+}
+
+priv fn build_fast_ops_lut(idx: factory_catalogs.ops_db.OpsIndex) -> FastOpsLut {
+    let n_mn = x86_ir.MNEMONIC_COUNT
+    let primary: Vec<i32> = Vec.with_capacity(n_mn)
+    let mmx_mask = Vec.zeroed_u8(n_mn)
+    for id in 0u64..n_mn {
+        let val: i32 = match x86_ir.Mnemonic.from_u16(id.to_u16()) {
+            .Some(.Mov) | .Some(.Movnti) => SPEC_MOV
+            .Some(.Imul) => SPEC_IMUL
+            .Some(.Movsd) => SPEC_MOVSD
+            .Some(.Cmpsd) => SPEC_CMPSD
+            .Some(.Maskmovq) => SPEC_MASKMOVQ
+            .Some(mn) => match idx.lookup_mnemonic(mn.to_name()) {
+                .Some(rec) => opt_idx_i32(idx.id_index(rec.id))
+                .None => -1i32
+            }
+            .None => -1i32
+        }
+        primary.push(val)
+    }
+
+    let rec_mmx = opt_idx_i32(idx.id_index("mmx_aliased"))
+    if rec_mmx >= 0i32 {
+        let s = idx.records[rec_mmx.to_u64()].x86_mnemonics
+        let slen = s.len()
+        let pos: u64 = 0u64
+        loop {
+            let comma = std.text.find_byte_in(s, pos, slen, ',')
+            let item: view str = std.text.trim_view(s[pos..comma])
+            if !item.is_empty() {
+                let lower = port_manifest.to_ascii_lower(item.to_owned())
+                if x86_ir.Mnemonic.from_name(lower) is .Some(mn) {
+                    mmx_mask[mn.to_u16().to_u64()] = 1u8
+                }
+            }
+            if comma >= slen { break }
+            pos = comma + 1u64
+        }
+    }
+
+    let n_rec = idx.records.len()
+    let rec_tier: Vec<u8> = Vec.with_capacity(n_rec)
+    let rec_cat: Vec<u8> = Vec.with_capacity(n_rec)
+    for r in 0u64..n_rec {
+        rec_tier.push(tier_to_idx(idx.records[r].tier).to_u8())
+        rec_cat.push(cat_to_idx(idx.records[r].category).to_u8())
+    }
+
+    FastOpsLut {
+        primary: move primary
+        mmx_mask: move mmx_mask
+        rec_tier: move rec_tier
+        rec_cat: move rec_cat
+        rec_lock: opt_idx_i32(idx.id_index("gp_atomic_lock_rmw"))
+        rec_mmx
+        rec_mov_rr: opt_idx_i32(idx.id_index("gp_mov_rr"))
+        rec_mov_rm: opt_idx_i32(idx.id_index("gp_mov_rm"))
+        rec_mov_mr: opt_idx_i32(idx.id_index("gp_mov_mr"))
+        rec_mov_ri: opt_idx_i32(idx.id_index("gp_mov_ri"))
+        rec_mov_mi: opt_idx_i32(idx.id_index("gp_mov_mi"))
+        rec_imul1: opt_idx_i32(idx.id_index("gp_mul1_div1"))
+        rec_imul23: opt_idx_i32(idx.id_index("gp_imul_2_3_op"))
+        rec_simd_mov: opt_idx_i32(idx.id_index("simd_mov_load_store"))
+        rec_simd_fp_scalar: opt_idx_i32(idx.id_index("simd_fp_scalar_arith"))
+        rec_string_rep: opt_idx_i32(idx.id_index("gp_string_rep"))
+        mn_int3: x86_ir.Mnemonic.Int3.to_u16().to_u64()
+        mn_nop: x86_ir.Mnemonic.Nop.to_u16().to_u64()
+    }
+}
+
 priv struct ScanAccum {
     padding_insns: u64
     padding_bytes: u64
     unmapped_insns: u64
-    mn_map: Map<str, u64>
-    unmapped_map: Map<str, u64>
-    generic_map: Map<str, u64>
-    rec_map: Map<str, u64>
+    mn_counts: Vec<u64>
+    unmapped_counts: Vec<u64>
+    generic_counts: Vec<u64>
+    rec_counts: Vec<u64>
     tier_counts: [u64; 4]
     cat_counts: [u64; 24]
 }
 
-priv fn scan_accum_new() -> ScanAccum {
+priv fn zero_vec_u64(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        v.push(0u64)
+    }
+    v
+}
+
+priv fn scan_accum_new(rec_len: u64) -> ScanAccum {
+    let n_mn = x86_ir.MNEMONIC_COUNT
     ScanAccum {
         padding_insns: 0
         padding_bytes: 0
         unmapped_insns: 0
-        mn_map: Map.new()
-        unmapped_map: Map.new()
-        generic_map: Map.new()
-        rec_map: Map.new()
+        mn_counts: zero_vec_u64(n_mn)
+        unmapped_counts: zero_vec_u64(n_mn)
+        generic_counts: zero_vec_u64(n_mn)
+        rec_counts: zero_vec_u64(rec_len)
         tier_counts: [0; 4]
         cat_counts: [0; 24]
     }
@@ -224,39 +336,103 @@ priv fn idx_to_cat(i: u64) -> factory_catalogs.ops_db.OpCategory {
     }
 }
 
-priv fn inc_str_count(mut m: Map<str, u64>, key: str) {
-    let prev = m.get_cloned_str(key) ?? 0u64
-    m.insert(key.clone(), std.u64.saturating_add(prev, 1))
+@inline
+priv fn classify_special_lut(
+    lut: FastOpsLut,
+    mn_id: u64,
+    code: i32,
+    has_lock: bool,
+    has_mm: bool,
+    oc: u64,
+    k0: u64,
+    k1: u64,
+) -> i32 {
+    if has_lock {
+        return lut.rec_lock
+    }
+    if has_mm || code == SPEC_MASKMOVQ {
+        return if lut.rec_mmx >= 0i32 && lut.mmx_mask[mn_id] != 0u8 { lut.rec_mmx } else { -1i32 }
+    }
+    if code == SPEC_MOV {
+        if k0 == x86_decode_ext.SCAN_OP_REG {
+            if k1 == x86_decode_ext.SCAN_OP_REG { return lut.rec_mov_rr }
+            if k1 == x86_decode_ext.SCAN_OP_MEM { return lut.rec_mov_rm }
+            return lut.rec_mov_ri
+        }
+        if k0 == x86_decode_ext.SCAN_OP_MEM {
+            if k1 == x86_decode_ext.SCAN_OP_REG { return lut.rec_mov_mr }
+            return lut.rec_mov_mi
+        }
+        return lut.rec_mov_rr
+    }
+    if code == SPEC_IMUL {
+        return if oc == 1u64 { lut.rec_imul1 } else { lut.rec_imul23 }
+    }
+    if code == SPEC_MOVSD || code == SPEC_CMPSD {
+        let has_reg = k0 == x86_decode_ext.SCAN_OP_REG || k1 == x86_decode_ext.SCAN_OP_REG
+        if oc >= 2u64 && has_reg {
+            return if code == SPEC_MOVSD { lut.rec_simd_mov } else { lut.rec_simd_fp_scalar }
+        }
+        return lut.rec_string_rep
+    }
+    code
+}
+
+@inline
+@overflow(wrap)
+priv fn record_packed_insn(
+    mut acc: ScanAccum,
+    packed: u64,
+    lut: FastOpsLut,
+) {
+    let ilen = packed & 0xFFu64
+    let mn_id = (packed >> 8u32) & 0xFFFu64
+    if ilen == 1u64 && (mn_id == lut.mn_int3 || mn_id == lut.mn_nop) {
+        acc.padding_insns += 1u64
+        acc.padding_bytes += 1u64
+    }
+    acc.mn_counts[mn_id] += 1u64
+    let code = lut.primary[mn_id]
+    let has_lock = (packed & x86_decode_ext.SCAN_LOCK) != 0u64
+    let has_mm = (packed & x86_decode_ext.SCAN_MM) != 0u64
+    let rec_i: i32 = if !has_lock && !has_mm && code >= -1i32 {
+        code
+    } else {
+        classify_special_lut(
+            lut,
+            mn_id,
+            code,
+            has_lock,
+            has_mm,
+            (packed >> 23u32) & 7u64,
+            (packed >> 26u32) & 3u64,
+            (packed >> 28u32) & 3u64,
+        )
+    }
+    if rec_i >= 0i32 {
+        let ri = rec_i.to_u64()
+        let ti = lut.rec_tier[ri].to_u64()
+        let ci = lut.rec_cat[ri].to_u64()
+        acc.tier_counts[ti] += 1u64
+        acc.cat_counts[ci] += 1u64
+        acc.rec_counts[ri] += 1u64
+        if ti == 2u64 {
+            acc.generic_counts[mn_id] += 1u64
+        }
+    } else {
+        acc.unmapped_insns += 1u64
+        acc.unmapped_counts[mn_id] += 1u64
+    }
 }
 
 priv fn record_decoded_insn(
     mut acc: ScanAccum,
     ins: x86_ir.DecodedInsn,
-    idx: factory_catalogs.ops_db.OpsIndex,
+    lut: FastOpsLut,
 ) {
-    if ins.len == 1u8 && (ins.mnemonic == .Int3 || ins.mnemonic == .Nop) {
-        acc.padding_insns = std.u64.saturating_add(acc.padding_insns, 1)
-        acc.padding_bytes = std.u64.saturating_add(acc.padding_bytes, 1)
-    }
-    let shape = insn_to_shape(ins)
-    let mn = shape.mnemonic.clone()
-    inc_str_count(mut acc.mn_map, mn)
-
-    match idx.classify(shape) {
-        .Some(rec) => {
-            let ti = tier_to_idx(rec.tier)
-            acc.tier_counts[ti] = std.u64.saturating_add(acc.tier_counts[ti], 1)
-            let ci = cat_to_idx(rec.category)
-            acc.cat_counts[ci] = std.u64.saturating_add(acc.cat_counts[ci], 1)
-            inc_str_count(mut acc.rec_map, rec.id)
-            if rec.tier is .GenericInterp {
-                inc_str_count(mut acc.generic_map, mn)
-            }
-        }
-        .None => {
-            acc.unmapped_insns = std.u64.saturating_add(acc.unmapped_insns, 1)
-            inc_str_count(mut acc.unmapped_map, mn)
-        }
+    let packed = x86_decode_ext.pack_scan_insn(ins)
+    if packed != 0u64 {
+        record_packed_insn(mut acc, packed, lut)
     }
 }
 
@@ -272,9 +448,24 @@ priv fn sorted_mnemonic_counts(m: Map<str, u64>) -> Vec<MnemonicCount> {
     out
 }
 
+priv fn sorted_mnemonic_counts_vec(counts: [u64]) -> Vec<MnemonicCount> {
+    let out: Vec<MnemonicCount> = []
+    for id in 0u64..counts.len() {
+        let c = counts[id]
+        if c > 0u64 {
+            if x86_ir.Mnemonic.from_u16(id.to_u16()) is .Some(mn) {
+                out.push(MnemonicCount { mnemonic: mn.to_name(), count: c })
+            }
+        }
+    }
+    out.sort_by { a, b => cmp_mnemonic_count(a, b) }
+    out
+}
+
 priv fn finalize_scan(
     summary: DecodeSummary,
     acc: ScanAccum,
+    records: [factory_catalogs.ops_db.OpRecord],
     base_rip: u64,
     is_dll: bool,
     image_base: u64,
@@ -287,7 +478,7 @@ priv fn finalize_scan(
     exports_count: u64,
     opts: ScanOptions,
 ) -> ScanReport {
-    let mnemonic_counts = sorted_mnemonic_counts(acc.mn_map)
+    let mnemonic_counts = sorted_mnemonic_counts_vec(acc.mn_counts.view_of())
     let top_len = if opts.top_n == 0 || opts.top_n >= mnemonic_counts.len() {
         mnemonic_counts.len()
     } else {
@@ -298,8 +489,8 @@ priv fn finalize_scan(
         let item = mnemonic_counts[i]
         top_mnemonics.push(MnemonicCount { mnemonic: item.mnemonic.clone(), count: item.count })
     }
-    let unmapped_mnemonics = sorted_mnemonic_counts(acc.unmapped_map)
-    let generic_interp_mnemonics = sorted_mnemonic_counts(acc.generic_map)
+    let unmapped_mnemonics = sorted_mnemonic_counts_vec(acc.unmapped_counts.view_of())
+    let generic_interp_mnemonics = sorted_mnemonic_counts_vec(acc.generic_counts.view_of())
 
     let by_tier: Vec<TierCount> = Vec.with_capacity(4)
     for i in 0u64..4 {
@@ -318,8 +509,13 @@ priv fn finalize_scan(
         factory_catalogs.then_cmp(by_cnt, std.text.cmp(a.category.as_str(), b.category.as_str()))
     }
 
-    let by_record: Vec<(str, u64)> = Vec.with_capacity(acc.rec_map.len())
-    acc.rec_map.for_each { k, v => by_record.push((k.clone(), v)) }
+    let by_record: Vec<(str, u64)> = []
+    for r in 0u64..acc.rec_counts.len() {
+        let c = acc.rec_counts[r]
+        if c > 0u64 {
+            by_record.push((records[r].id.clone(), c))
+        }
+    }
     by_record.sort_by { a, b =>
         let by_cnt = factory_catalogs.cmp_u64(b.1, a.1)
         factory_catalogs.then_cmp(by_cnt, std.text.cmp(a.0, b.0))
@@ -356,11 +552,46 @@ priv fn finalize_scan(
     }
 }
 
-/// Scan raw x86-64 machine code bytes starting at `base_rip` using `MiniDecoder`
+/// Scan raw x86-64 machine code bytes starting at `base_rip` using `ExtDecoder`
 /// and the canonical `OpsIndex` (completely pure).
 pub fn scan_code_bytes(bytes: [u8], base_rip: u64) -> ScanReport {
     let idx = factory_catalogs.ops_db.OpsIndex.new()
-    scan_code_bytes_with(ExtDecoder.new(), bytes, base_rip, idx, ScanOptions {})
+    scan_code_bytes_ext(bytes, base_rip, idx, ScanOptions {})
+}
+
+priv fn scan_code_bytes_ext(
+    bytes: [u8],
+    base_rip: u64,
+    idx: factory_catalogs.ops_db.OpsIndex,
+    opts: ScanOptions,
+) -> ScanReport {
+    let summary = DecodeSummary.for_backend(DECODE_BACKEND_EXT)
+    let lut = build_fast_ops_lut(idx)
+    let acc = scan_accum_new(idx.records.len())
+    let slice = bytes
+    if opts.max_bytes is .Some(limit) && slice.len() > limit {
+        slice = bytes[0..limit]
+        summary.truncated_by_limit = true
+    }
+    let ranges_scanned: u64 = if slice.is_empty() { 0 } else { 1 }
+    let total = slice.len()
+    let pos: u64 = 0u64
+    while pos < total {
+        let packed = x86_decode_ext.decode_scan_fast(slice, pos, total)
+        if packed != 0u64 {
+            let ilen = packed & 0xFFu64
+            summary.decoded_insns += 1u64
+            summary.decoded_bytes += ilen
+            record_packed_insn(mut acc, packed, lut)
+            pos += ilen
+        } else {
+            summary.unknown_opcodes += 1u64
+            summary.undecoded_bytes += 1u64
+            pos += 1u64
+        }
+    }
+    summary.total_bytes_scanned = total
+    finalize_scan(summary, acc, idx.records.view_of(), base_rip, false, base_rip, 0, false, 0, ranges_scanned, 0, [], 0, opts)
 }
 
 /// Scan raw x86-64 machine code bytes using a caller-supplied `InsnDecoder`,
@@ -373,7 +604,8 @@ pub fn scan_code_bytes_with<D: InsnDecoder>(
     opts: ScanOptions,
 ) -> ScanReport {
     let summary = DecodeSummary.for_backend(dec.backend_name())
-    let acc = scan_accum_new()
+    let lut = build_fast_ops_lut(idx)
+    let acc = scan_accum_new(idx.records.len())
     let slice = bytes
     if opts.max_bytes is .Some(limit) && slice.len() > limit {
         slice = bytes[0..limit]
@@ -387,19 +619,30 @@ pub fn scan_code_bytes_with<D: InsnDecoder>(
         mut summary,
         { _, step =>
             if step is .Some(ins) {
-                record_decoded_insn(mut acc, ins, idx)
+                record_decoded_insn(mut acc, ins, lut)
             }
         },
     )
-    finalize_scan(summary, acc, base_rip, false, base_rip, 0, false, 0, ranges_scanned, 0, [], 0, opts)
+    finalize_scan(summary, acc, idx.records.view_of(), base_rip, false, base_rip, 0, false, 0, ranges_scanned, 0, [], 0, opts)
 }
 
-/// Scan a PE32+ image using `MiniDecoder` and `idx` (completely pure).
+/// Scan a PE32+ image using `ExtDecoder` and `idx` (completely pure).
 pub fn scan_pe(
     pe_bytes: [u8],
     idx: factory_catalogs.ops_db.OpsIndex,
 ) -> ScanReport fails { AuditError } {
-    scan_pe_with(ExtDecoder.new(), pe_bytes, idx, ScanOptions {})?
+    scan_pe_opts(pe_bytes, idx, ScanOptions {})?
+}
+
+/// Scan a PE32+ image using the fast `ExtDecoder` path, `idx`, and explicit `ScanOptions`.
+pub fn scan_pe_opts(
+    pe_bytes: [u8],
+    idx: factory_catalogs.ops_db.OpsIndex,
+    opts: ScanOptions,
+) -> ScanReport fails { AuditError } {
+    let pe = parse_pe32_plus(pe_bytes)?
+    let (ranges, used_pdata, raw_pdata_count) = collect_code_ranges(pe)
+    scan_pe_parsed_ext(pe, ranges.view_of(), used_pdata, raw_pdata_count, idx, opts)
 }
 
 /// Scan a PE32+ image using a caller-supplied `InsnDecoder`, `OpsIndex`, and `ScanOptions`.
@@ -413,15 +656,7 @@ pub fn scan_pe_with<D: InsnDecoder>(
     scan_pe_parsed(dec, pe, idx, opts)
 }
 
-priv fn scan_pe_parsed<D: InsnDecoder>(
-    dec: D,
-    pe: pe_image.Pe,
-    idx: factory_catalogs.ops_db.OpsIndex,
-    opts: ScanOptions,
-) -> ScanReport {
-    let image_base = pe.headers.image_base
-    let (ranges, used_pdata, raw_pdata_count) = collect_code_ranges(pe)
-
+priv fn collect_scan_pe_meta(pe: pe_image.Pe) -> (Vec<(str, u64)>, u64) {
     let imported_dlls: Vec<(str, u64)> = []
     if (try pe.imports()) is .Ok(imps) {
         for imp in imps {
@@ -437,18 +672,108 @@ priv fn scan_pe_parsed<D: InsnDecoder>(
         .Ok(ex) => ex.entries.len()
         .Err(_) => 0
     }
+    (move imported_dlls, exports_count)
+}
+
+@overflow(wrap)
+priv fn scan_pe_parsed_ext(
+    pe: pe_image.Pe,
+    ranges: [CodeRange],
+    used_pdata: bool,
+    raw_pdata_count: u64,
+    idx: factory_catalogs.ops_db.OpsIndex,
+    opts: ScanOptions,
+) -> ScanReport {
+    let image_base = pe.headers.image_base
+    let (imported_dlls, exports_count) = collect_scan_pe_meta(pe)
+    let summary = DecodeSummary.for_backend(DECODE_BACKEND_EXT)
+    let lut = build_fast_ops_lut(idx)
+    let acc = scan_accum_new(idx.records.len())
+    let ranges_scanned: u64 = 0u64
+    let unread_ranges: u64 = 0u64
+    let sec_hint: u64 = 0u64
+    let has_limit = opts.max_bytes is .Some(_)
+    let limit = opts.max_bytes ?? 0u64
+
+    for r in ranges {
+        if has_limit && summary.total_bytes_scanned >= limit {
+            summary.truncated_by_limit = true
+            break
+        }
+        let req_len = (r.end_rva - r.begin_rva).to_u64()
+        let .Some(raw) = pe_clamped_slice_cached(pe, r.begin_rva, req_len, mut sec_hint) else {
+            unread_ranges += 1u64
+            continue
+        }
+        let total = raw.len()
+        if has_limit {
+            let rem = limit - summary.total_bytes_scanned
+            if total > rem {
+                total = rem
+                summary.truncated_by_limit = true
+            }
+        }
+        if total == 0u64 { continue }
+        ranges_scanned += 1u64
+        let pos: u64 = 0u64
+        while pos < total {
+            let packed = x86_decode_ext.decode_scan_fast(raw, pos, total)
+            if packed != 0u64 {
+                let ilen = packed & 0xFFu64
+                summary.decoded_insns += 1u64
+                summary.decoded_bytes += ilen
+                record_packed_insn(mut acc, packed, lut)
+                pos += ilen
+            } else {
+                summary.unknown_opcodes += 1u64
+                summary.undecoded_bytes += 1u64
+                pos += 1u64
+            }
+        }
+        summary.total_bytes_scanned += total
+    }
+
+    finalize_scan(
+        summary,
+        acc,
+        idx.records.view_of(),
+        image_base,
+        pe.headers.is_dll(),
+        image_base,
+        pe.headers.size_of_image,
+        used_pdata,
+        raw_pdata_count,
+        ranges_scanned,
+        unread_ranges,
+        move imported_dlls,
+        exports_count,
+        opts,
+    )
+}
+
+priv fn scan_pe_parsed<D: InsnDecoder>(
+    dec: D,
+    pe: pe_image.Pe,
+    idx: factory_catalogs.ops_db.OpsIndex,
+    opts: ScanOptions,
+) -> ScanReport {
+    let image_base = pe.headers.image_base
+    let (ranges, used_pdata, raw_pdata_count) = collect_code_ranges(pe)
+    let (imported_dlls, exports_count) = collect_scan_pe_meta(pe)
 
     let summary = DecodeSummary.for_backend(dec.backend_name())
-    let acc = scan_accum_new()
+    let lut = build_fast_ops_lut(idx)
+    let acc = scan_accum_new(idx.records.len())
     let ranges_scanned: u64 = 0
     let unread_ranges: u64 = 0
+    let sec_hint: u64 = 0
     for r in ranges {
         if opts.max_bytes is .Some(limit) && summary.total_bytes_scanned >= limit {
             summary.truncated_by_limit = true
             break
         }
         let req_len = (r.end_rva - r.begin_rva).to_u64()
-        let .Some(raw) = pe_clamped_slice(pe, r.begin_rva, req_len) else {
+        let .Some(raw) = pe_clamped_slice_cached(pe, r.begin_rva, req_len, mut sec_hint) else {
             unread_ranges += 1
             continue
         }
@@ -470,7 +795,7 @@ priv fn scan_pe_parsed<D: InsnDecoder>(
             mut summary,
             { _, step =>
                 if step is .Some(ins) {
-                    record_decoded_insn(mut acc, ins, idx)
+                    record_decoded_insn(mut acc, ins, lut)
                 }
             },
         )
@@ -479,6 +804,7 @@ priv fn scan_pe_parsed<D: InsnDecoder>(
     finalize_scan(
         summary,
         acc,
+        idx.records.view_of(),
         image_base,
         pe.headers.is_dll(),
         image_base,

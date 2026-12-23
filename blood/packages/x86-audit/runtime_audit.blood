@@ -355,35 +355,42 @@ priv fn record_hazard(
     }
 }
 
-/// Statically audit a PE32+ image for runtime hazards using `MiniDecoder` (completely pure).
-pub fn audit_runtime_pe(pe_bytes: [u8], filename: str) -> RuntimeAuditReport fails { AuditError } {
-    audit_runtime_pe_with(ExtDecoder.new(), pe_bytes, filename, DEFAULT_MAX_SAMPLE_RVAS)?
+priv fn build_hazard_lut() -> Vec<u8> {
+    let lut = Vec.zeroed_u8(x86_ir.MNEMONIC_COUNT)
+    for id in 0u64..x86_ir.MNEMONIC_COUNT {
+        if x86_ir.Mnemonic.from_u16(id.to_u16()) is .Some(mn) {
+            if classify_mnemonic_hazard(mn) is .Some(hk) {
+                lut[id] = (hazard_kind_idx(hk) + 1u64).to_u8()
+            }
+        }
+    }
+    lut
 }
 
-/// Statically audit a PE32+ image for runtime hazards using a caller-supplied
-/// `InsnDecoder` and per-hazard sample RVA cap.
-pub fn audit_runtime_pe_with<D: InsnDecoder>(
-    dec: D,
-    pe_bytes: [u8],
-    filename: str,
-    max_samples: u64,
-) -> RuntimeAuditReport fails { AuditError } {
-    let pe = parse_pe32_plus(pe_bytes)?
-    audit_runtime_parsed(dec, pe, filename, max_samples)
+priv struct RuntimePrep {
+    buckets: Vec<HazardBucket>
+    rwx_sections: Vec<str>
+    tls_callback_rvas: Vec<u32>
+    tls_unreadable: bool
+    notable: Set<str>
+    delay_import_dlls: Vec<str>
+    delay_unreadable: bool
+    has_pdata: bool
+    has_dynamic_base: bool
 }
 
-priv fn audit_runtime_parsed<D: InsnDecoder>(
-    dec: D,
+priv fn runtime_prep_init(
     pe: pe_image.Pe,
-    filename: str,
+    ranges_empty: bool,
+    used_pdata: bool,
+    raw_pdata_count: u64,
     max_samples: u64,
-) -> RuntimeAuditReport {
+) -> RuntimePrep {
     let buckets: Vec<HazardBucket> = Vec.with_capacity(HAZARD_KIND_COUNT)
     for _ in 0u64..HAZARD_KIND_COUNT {
         buckets.push(HazardBucket { count: 0, samples: [] })
     }
 
-    // 1. RWX sections (W^X hazard).
     let rwx_sections: Vec<str> = []
     for sec in pe.sections {
         if sec.is_write() && sec.is_exec() {
@@ -393,7 +400,6 @@ priv fn audit_runtime_parsed<D: InsnDecoder>(
     }
     rwx_sections.sort()
 
-    // 2. Static TLS callbacks.
     let tls_callback_rvas: Vec<u32> = []
     let tls_unreadable = false
     match (try pe.tls_callback_rvas()) {
@@ -412,7 +418,6 @@ priv fn audit_runtime_parsed<D: InsnDecoder>(
         }
     }
 
-    // 3. Imports & delay imports.
     let notable: Set<str> = Set.new()
     if (try pe.imports()) is .Ok(imps) {
         collect_notable_imports(imps, mut notable)
@@ -438,10 +443,8 @@ priv fn audit_runtime_parsed<D: InsnDecoder>(
     delay_import_dlls.sort()
     dedup_sorted_strs(mut delay_import_dlls)
 
-    // 4. `.pdata` presence & `DYNAMIC_BASE`.
-    let (ranges, used_pdata, raw_pdata_count) = collect_code_ranges(pe)
     let has_pdata = raw_pdata_count > 0 && used_pdata
-    if !has_pdata && !ranges.is_empty() {
+    if !has_pdata && !ranges_empty {
         record_hazard(mut buckets, .MissingPdata, .None, max_samples)
     }
     let has_dynamic_base = (pe.headers.dll_characteristics & pe_image.consts.IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0u16
@@ -449,39 +452,29 @@ priv fn audit_runtime_parsed<D: InsnDecoder>(
         record_hazard(mut buckets, .MissingDynamicBase, .None, max_samples)
     }
 
-    // 5. Decoded instruction hazards (cleanly resynced at each `.pdata` / section range).
-    let summary = DecodeSummary.for_backend(dec.backend_name())
-    let image_base = pe.headers.image_base
-    for r in ranges {
-        let req_len = (r.end_rva - r.begin_rva).to_u64()
-        let .Some(raw) = pe_clamped_slice(pe, r.begin_rva, req_len) else { continue }
-        if raw.is_empty() { continue }
-        let start_rip = std.u64.wrapping_add(image_base, r.begin_rva.to_u64())
-        let base_rva = r.begin_rva
-        decode_range_with(
-            dec,
-            raw,
-            start_rip,
-            mut summary,
-            { pos, step =>
-                if step is .Some(ins) {
-                    let ins_rva = std.u32.wrapping_add(base_rva, pos.to_u32())
-                    if ins.is_lock() {
-                        record_hazard(mut buckets, .LockAtomic, .Some(ins_rva), max_samples)
-                    }
-                    if classify_mnemonic_hazard(ins.mnemonic) is .Some(hk) {
-                        record_hazard(mut buckets, hk, .Some(ins_rva), max_samples)
-                    }
-                }
-            },
-        )
+    RuntimePrep {
+        buckets: move buckets
+        rwx_sections: move rwx_sections
+        tls_callback_rvas: move tls_callback_rvas
+        tls_unreadable
+        notable: move notable
+        delay_import_dlls: move delay_import_dlls
+        delay_unreadable
+        has_pdata
+        has_dynamic_base
     }
+}
 
-    // Build sorted findings list (severity desc, kind index asc).
+priv fn runtime_prep_finalize(
+    move prep: RuntimePrep,
+    move summary: DecodeSummary,
+    pe: pe_image.Pe,
+    filename: str,
+) -> RuntimeAuditReport {
     let findings: Vec<HazardFinding> = []
     let max_severity: Option<HazardSeverity> = .None
     for i in 0u64..HAZARD_KIND_COUNT {
-        let cnt = buckets[i].count
+        let cnt = prep.buckets[i].count
         if cnt == 0 { continue }
         let kind = idx_to_hazard_kind(i)
         let sev = severity_for_hazard(kind)
@@ -493,11 +486,11 @@ priv fn audit_runtime_parsed<D: InsnDecoder>(
             max_severity = .Some(sev)
         }
         let msg = if kind is .RwxSection {
-            let names = std.text.join(rwx_sections, ", ")
+            let names = std.text.join(prep.rwx_sections, ", ")
             "writable + executable section(s) [$names] (W^X hazard)"
-        } else if kind is .TlsCallback && tls_unreadable {
+        } else if kind is .TlsCallback && prep.tls_unreadable {
             "static TLS directory present but callback array could not be parsed"
-        } else if kind is .DelayImport && delay_unreadable {
+        } else if kind is .DelayImport && prep.delay_unreadable {
             "delay-load import directory present (unreadable or legacy VA-based)"
         } else {
             default_hazard_summary(kind)
@@ -506,7 +499,7 @@ priv fn audit_runtime_parsed<D: InsnDecoder>(
             kind
             severity: sev
             count: cnt
-            sample_rvas: buckets[i].samples.clone()
+            sample_rvas: prep.buckets[i].samples.clone()
             summary: move msg
         })
     }
@@ -526,15 +519,119 @@ priv fn audit_runtime_parsed<D: InsnDecoder>(
         decoded_bytes: summary.decoded_bytes
         undecoded_bytes: summary.undecoded_bytes
         unknown_opcodes: summary.unknown_opcodes
-        rwx_sections: move rwx_sections
-        tls_callback_rvas: move tls_callback_rvas
-        delay_import_dlls: move delay_import_dlls
-        notable_imports: port_manifest.sorted_set_items(notable)
-        has_pdata
-        has_dynamic_base
+        rwx_sections: move prep.rwx_sections
+        tls_callback_rvas: move prep.tls_callback_rvas
+        delay_import_dlls: move prep.delay_import_dlls
+        notable_imports: port_manifest.sorted_set_items(prep.notable)
+        has_pdata: prep.has_pdata
+        has_dynamic_base: prep.has_dynamic_base
         max_severity
         findings: move findings
     }
+}
+
+/// Statically audit a PE32+ image for runtime hazards using `ExtDecoder` (completely pure).
+pub fn audit_runtime_pe(pe_bytes: [u8], filename: str) -> RuntimeAuditReport fails { AuditError } {
+    let pe = parse_pe32_plus(pe_bytes)?
+    audit_runtime_parsed_ext(pe, filename, DEFAULT_MAX_SAMPLE_RVAS)
+}
+
+@overflow(wrap)
+priv fn audit_runtime_parsed_ext(
+    pe: pe_image.Pe,
+    filename: str,
+    max_samples: u64,
+) -> RuntimeAuditReport {
+    let (ranges, used_pdata, raw_pdata_count) = collect_code_ranges(pe)
+    let prep = runtime_prep_init(pe, ranges.is_empty(), used_pdata, raw_pdata_count, max_samples)
+    let lut = build_hazard_lut()
+    let summary = DecodeSummary.for_backend(DECODE_BACKEND_EXT)
+    let sec_hint: u64 = 0u64
+
+    for r in ranges {
+        let req_len = (r.end_rva - r.begin_rva).to_u64()
+        let .Some(raw) = pe_clamped_slice_cached(pe, r.begin_rva, req_len, mut sec_hint) else { continue }
+        let total = raw.len()
+        if total == 0u64 { continue }
+        let base_rva = r.begin_rva
+        let pos: u64 = 0u64
+        while pos < total {
+            let packed = x86_decode_ext.decode_scan_fast(raw, pos, total)
+            if packed != 0u64 {
+                let ilen = packed & 0xFFu64
+                summary.decoded_insns += 1u64
+                summary.decoded_bytes += ilen
+                if (packed & x86_decode_ext.SCAN_LOCK) != 0u64 {
+                    record_hazard(mut prep.buckets, .LockAtomic, .Some(base_rva + pos.to_u32()), max_samples)
+                }
+                let hc = lut[(packed >> 8u32) & 0xFFFu64]
+                if hc != 0u8 {
+                    record_hazard(mut prep.buckets, idx_to_hazard_kind((hc - 1u8).to_u64()), .Some(base_rva + pos.to_u32()), max_samples)
+                }
+                pos += ilen
+            } else {
+                summary.unknown_opcodes += 1u64
+                summary.undecoded_bytes += 1u64
+                pos += 1u64
+            }
+        }
+        summary.total_bytes_scanned += total
+    }
+
+    runtime_prep_finalize(move prep, move summary, pe, filename)
+}
+
+/// Statically audit a PE32+ image for runtime hazards using a caller-supplied
+/// `InsnDecoder` and per-hazard sample RVA cap.
+pub fn audit_runtime_pe_with<D: InsnDecoder>(
+    dec: D,
+    pe_bytes: [u8],
+    filename: str,
+    max_samples: u64,
+) -> RuntimeAuditReport fails { AuditError } {
+    let pe = parse_pe32_plus(pe_bytes)?
+    audit_runtime_parsed(dec, pe, filename, max_samples)
+}
+
+priv fn audit_runtime_parsed<D: InsnDecoder>(
+    dec: D,
+    pe: pe_image.Pe,
+    filename: str,
+    max_samples: u64,
+) -> RuntimeAuditReport {
+    let (ranges, used_pdata, raw_pdata_count) = collect_code_ranges(pe)
+    let prep = runtime_prep_init(pe, ranges.is_empty(), used_pdata, raw_pdata_count, max_samples)
+    let lut = build_hazard_lut()
+    let summary = DecodeSummary.for_backend(dec.backend_name())
+    let image_base = pe.headers.image_base
+    let sec_hint: u64 = 0u64
+    for r in ranges {
+        let req_len = (r.end_rva - r.begin_rva).to_u64()
+        let .Some(raw) = pe_clamped_slice_cached(pe, r.begin_rva, req_len, mut sec_hint) else { continue }
+        if raw.is_empty() { continue }
+        let start_rip = std.u64.wrapping_add(image_base, r.begin_rva.to_u64())
+        let base_rva = r.begin_rva
+        decode_range_with(
+            dec,
+            raw,
+            start_rip,
+            mut summary,
+            { pos, step =>
+                if step is .Some(ins) {
+                    let ins_rva = std.u32.wrapping_add(base_rva, pos.to_u32())
+                    if ins.is_lock() {
+                        record_hazard(mut prep.buckets, .LockAtomic, .Some(ins_rva), max_samples)
+                    }
+                    let hc = lut[ins.mnemonic.to_u16().to_u64()]
+                    if hc != 0u8 {
+                        record_hazard(mut prep.buckets, idx_to_hazard_kind((hc - 1u8).to_u64()), .Some(ins_rva), max_samples)
+                    }
+                }
+            },
+        )
+    }
+
+    runtime_prep_finalize(move prep, move summary, pe, filename)
 }
 
 /// Recursively audit all valid PE32+ binaries under `dir` using

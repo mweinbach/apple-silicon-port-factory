@@ -1,0 +1,134 @@
+/// Exhaustive differential parity tests verifying `decode_scan_fast` matches
+/// `decode_scan_slow` (and `decode_ir` matches `decode(..).to_ir()`) bit-for-bit.
+namespace x86_decode_ext
+
+priv fn check_parity(buf: [u8]) {
+    let n = buf.len()
+    let fast = decode_scan_fast(buf, 0u64, n)
+    let lim = if n > MAX_INSN_LEN { MAX_INSN_LEN } else { n }
+    let slow = decode_scan_slow(buf, 0u64, lim)
+    assert fast == slow
+}
+
+priv fn check_ir_parity(buf: [u8], rip: u64) {
+    let a = decode_ir(buf, rip)
+    let b: Result<x86_ir.DecodedInsn, DecodeError> = match decode(buf, rip) {
+        .Ok(ext) => ext.to_ir()
+        .Err(e) => .Err(e)
+    }
+    match (a, b) {
+        (.Ok(ia), .Ok(ib)) => {
+            assert ia.len == ib.len
+            assert ia.mnemonic == ib.mnemonic
+            assert ia.op_count == ib.op_count
+            assert ia.flags == ib.flags
+            assert ia.flow == ib.flow
+            assert ia.cond == ib.cond
+            assert ia.op_size_bits == ib.op_size_bits
+            assert ia.addr_size_bits == ib.addr_size_bits
+            assert ia.gpr_read_mask == ib.gpr_read_mask
+            assert ia.gpr_write_mask == ib.gpr_write_mask
+            assert ia.flag_read_mask == ib.flag_read_mask
+            assert ia.flag_write_mask == ib.flag_write_mask
+            for i in 0u8..5u8 {
+                assert ia.op(i) == ib.op(i)
+            }
+        }
+        (.Err(ea), .Err(eb)) => assert ea == eb
+        _ => assert false
+    }
+}
+
+test "decode_scan_fast matches decode_ir across all 1-byte opcodes and REX prefixes" {
+    let rexes: [u8; 5] = [0x00u8, 0x40u8, 0x41u8, 0x48u8, 0x4Du8]
+    let modrms: [u8; 10] = [0x00u8, 0x04u8, 0x05u8, 0x35u8, 0x44u8, 0x45u8, 0x84u8, 0x85u8, 0xC0u8, 0xCAu8]
+    let buf: [u8; 15] = [0u8; 15]
+    for ri in 0u64..5u64 {
+        let rex = rexes[ri]
+        for op in 0u64..256u64 {
+            for mi in 0u64..10u64 {
+                let p: u64 = 0u64
+                if rex != 0u8 {
+                    buf[p] = rex
+                    p += 1u64
+                }
+                buf[p] = op.to_u8()
+                buf[p + 1u64] = modrms[mi]
+                buf[p + 2u64] = 0x25u8 // SIB base=5, index=4 (disp32 no base when mod=0)
+                buf[p + 3u64] = 0x34u8
+                buf[p + 4u64] = 0x12u8
+                buf[p + 5u64] = 0x00u8
+                buf[p + 6u64] = 0x00u8
+                for k in 7u64..13u64 {
+                    if p + k < 15u64 {
+                        buf[p + k] = (k * 3u64 + 1u64).to_u8()
+                    }
+                }
+                check_parity(buf[0..15])
+                if mi == 0u64 || mi == 8u64 {
+                    check_ir_parity(buf[0..15], 0x140001000u64)
+                }
+                // Truncation check (1..=4 bytes).
+                if mi == 0u64 {
+                    for t in 1u64..=4u64 {
+                        check_parity(buf[0..t])
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "decode_scan_fast matches decode_ir across 0x0F, prefixes, syscall stubs, and KUSER" {
+    let buf: [u8; 15] = [0u8; 15]
+    let modrms: [u8; 4] = [0x00u8, 0x05u8, 0x84u8, 0xC0u8]
+    for op2 in 0u64..256u64 {
+        for mi in 0u64..4u64 {
+            buf[0] = 0x0Fu8
+            buf[1] = op2.to_u8()
+            buf[2] = modrms[mi]
+            buf[3] = 0x24u8
+            for k in 4u64..15u64 { buf[k] = 0x11u8 }
+            check_parity(buf[0..15])
+            check_ir_parity(buf[0..15], 0x140002000u64)
+        }
+    }
+    // Prefixed encodings (66, F0, F2, F3, 65 GS, 67).
+    let pfxs: [u8; 6] = [0x66u8, 0xF0u8, 0xF2u8, 0xF3u8, 0x65u8, 0x67u8]
+    for pi in 0u64..6u64 {
+        buf[0] = pfxs[pi]
+        buf[1] = 0x01u8
+        buf[2] = 0x00u8
+        check_parity(buf[0..8])
+        check_ir_parity(buf[0..8], 0x140003000u64)
+    }
+    // Syscall stub instructions: mov r10, rcx (both encodings), mov eax, 0x18, mov rax, 0x18, mov eax, 0x1000.
+    let s1: [u8; 3] = [0x49u8, 0x89u8, 0xCAu8]
+    let s2: [u8; 3] = [0x4Cu8, 0x8Bu8, 0xD1u8]
+    let s3: [u8; 5] = [0xB8u8, 0x18u8, 0x00u8, 0x00u8, 0x00u8]
+    let s4: [u8; 10] = [0x48u8, 0xB8u8, 0x18u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let s5: [u8; 5] = [0xB8u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8]
+    let s6: [u8; 6] = [0xC7u8, 0xC0u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8]
+    // mov eax, [0x7FFE0308] (SIB disp32) and mov eax, [rax + 0x7FFE0000] (mod=2 disp32).
+    let k1: [u8; 7] = [0x8Bu8, 0x04u8, 0x25u8, 0x08u8, 0x03u8, 0xFEu8, 0x7Fu8]
+    let k2: [u8; 6] = [0x8Bu8, 0x80u8, 0x00u8, 0x00u8, 0xFEu8, 0x7Fu8]
+    // mov eax, [rip + 0x7FFE0000] must NOT set SCAN_KUSER_DISP.
+    let k3: [u8; 6] = [0x8Bu8, 0x05u8, 0x00u8, 0x00u8, 0xFEu8, 0x7Fu8]
+    check_parity(s1)
+    check_parity(s2)
+    check_parity(s3)
+    check_parity(s4)
+    check_parity(s5)
+    check_parity(s6)
+    check_parity(k1)
+    check_parity(k2)
+    check_parity(k3)
+    assert (decode_scan_fast(s1, 0u64, 3u64) & SCAN_MOV_R10_RCX) != 0u64
+    assert (decode_scan_fast(s2, 0u64, 3u64) & SCAN_MOV_R10_RCX) != 0u64
+    assert (decode_scan_fast(s3, 0u64, 5u64) & SCAN_MOV_EAX_IMM) != 0u64
+    assert ((decode_scan_fast(s3, 0u64, 5u64) >> 33u32) & 0xFFFu64) == 0x18u64
+    assert (decode_scan_fast(s5, 0u64, 5u64) & SCAN_MOV_EAX_IMM) == 0u64
+    assert (decode_scan_fast(k1, 0u64, 7u64) & SCAN_KUSER_DISP) != 0u64
+    assert (decode_scan_fast(k2, 0u64, 6u64) & SCAN_KUSER_DISP) != 0u64
+    assert (decode_scan_fast(k3, 0u64, 6u64) & SCAN_KUSER_DISP) == 0u64
+}

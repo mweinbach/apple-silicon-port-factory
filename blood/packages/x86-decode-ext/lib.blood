@@ -226,11 +226,126 @@ pub fn decode(bytes: [u8], rip: u64) -> Result<ExtDecoded, DecodeError> {
     .Ok(move res)
 }
 
+/// Return `true` iff `b` is a baseline 1-byte x86-64 opcode (neither a legacy/REX
+/// prefix, nor `0x0F`, `0x62` EVEX, `0x8F` XOP/pop, `0x9B` fwait, `0xC4`/`0xC5` VEX,
+/// nor `0xD8..=0xDF` x87). Such instructions can delegate directly to `x86_decode_mini`
+/// without scanning prefixes twice or round-tripping through `ExtDecoded`.
+@inline
+priv fn is_baseline_single_byte(b: u8) -> bool {
+    if (b >= 0x40u8 && b <= 0x4Fu8) || (b >= 0xD8u8 && b <= 0xDFu8) {
+        return false
+    }
+    match b {
+        0x0Fu8 | 0x26u8 | 0x2Eu8 | 0x36u8 | 0x3Eu8
+        | 0x62u8 | 0x64u8 | 0x65u8 | 0x66u8 | 0x67u8
+        | 0x8Fu8 | 0x9Bu8 | 0xC4u8 | 0xC5u8
+        | 0xF0u8 | 0xF2u8 | 0xF3u8 => false
+        _ => true
+    }
+}
+
+@inline
+priv fn delegate_mini_ir(bytes: [u8], rip: u64) -> Result<x86_ir.DecodedInsn, DecodeError> {
+    match (try x86_decode_mini.decode(bytes, rip)) {
+        .Ok(ins) => .Ok(move ins)
+        .Err(e) => .Err(map_mini_err(e))
+    }
+}
+
+@cold
+priv fn decode_ir_slow(bytes: [u8], rip: u64) -> Result<x86_ir.DecodedInsn, DecodeError> {
+    let cur = cur_new(bytes, rip)
+    let (pfx, saw_rex) = match (try scan_legacy_prefixes(mut cur)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if (try cur_need(cur, 1)) is .Err(e) {
+        return .Err(e)
+    }
+    let lead = cur.data[cur.pos]
+    if lead == 0xC4u8 || lead == 0xC5u8 {
+        let vex = match (try parse_vex_prefix(mut cur, mut pfx, saw_rex, lead)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return match (try decode_vex(mut cur, pfx, vex)) {
+            .Ok(ext) => ext.to_ir()
+            .Err(e) => .Err(e)
+        }
+    }
+    if lead == 0x62u8 {
+        return match (try decode_evex(mut cur, mut pfx, saw_rex)) {
+            .Ok(ext) => ext.to_ir()
+            .Err(e) => .Err(e)
+        }
+    }
+    if lead == 0x8Fu8 && cur.pos + 1 < MAX_INSN_LEN && cur.pos + 1 < cur.data.len() {
+        if (cur.data[cur.pos + 1] & 0x1Fu8) >= 8u8 {
+            return match (try decode_xop(mut cur, mut pfx, saw_rex)) {
+                .Ok(ext) => ext.to_ir()
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+    let op = match (try cur_u8(mut cur)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if op == 0x9Bu8 {
+        return match (try decode_fwait(cur, pfx)) {
+            .Ok(ext) => ext.to_ir()
+            .Err(e) => .Err(e)
+        }
+    }
+    if op >= 0xD8u8 && op <= 0xDFu8 {
+        return match (try decode_x87(mut cur, pfx, op)) {
+            .Ok(ext) => ext.to_ir()
+            .Err(e) => .Err(e)
+        }
+    }
+    if op == 0x0Fu8 {
+        let op2 = match (try cur_u8(mut cur)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if op2 == 0x38u8 {
+            return match (try decode_0f38(mut cur, pfx)) {
+                .Ok(ext) => ext.to_ir()
+                .Err(e) => .Err(e)
+            }
+        }
+        if op2 == 0x3Au8 {
+            return match (try decode_0f3a(mut cur, pfx)) {
+                .Ok(ext) => ext.to_ir()
+                .Err(e) => .Err(e)
+            }
+        }
+        if should_handle_0f_ext(cur, pfx, op2) {
+            return match (try decode_0f_ext(mut cur, pfx, op2)) {
+                .Ok(ext) => ext.to_ir()
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+    delegate_mini_ir(bytes, rip)
+}
+
 /// Decode a single x86-64 instruction directly into `x86_ir.DecodedInsn`, returning
 /// `DecodeError.UnsupportedMnemonic` for valid `ExtMnemonic` aliases absent from `x86_ir`.
+@inline
 pub fn decode_ir(bytes: [u8], rip: u64) -> Result<x86_ir.DecodedInsn, DecodeError> {
-    let res = decode_inner(bytes, rip) catch { e => return .Err(e) }
-    res.to_ir()
+    let n = bytes.len()
+    if n == 0u64 {
+        return .Err(.Empty)
+    }
+    let b0 = bytes[0]
+    if is_baseline_single_byte(b0) {
+        return delegate_mini_ir(bytes, rip)
+    }
+    if b0 >= 0x40u8 && b0 <= 0x4Fu8 && n > 1u64 && is_baseline_single_byte(bytes[1]) {
+        return delegate_mini_ir(bytes, rip)
+    }
+    decode_ir_slow(bytes, rip)
 }
 
 /// Decode every contiguous instruction in `bytes` starting at `start_rip`.
@@ -256,8 +371,7 @@ pub fn decode_all_ir(bytes: [u8], start_rip: u64) -> Result<Vec<x86_ir.DecodedIn
     let rip = start_rip
     let total = bytes.len()
     while offset < total {
-        let ext = decode_inner(bytes[offset..total], rip) catch { e => return .Err(e) }
-        let ir = match ext.to_ir() {
+        let ir = match decode_ir(bytes[offset..total], rip) {
             .Ok(v) => v
             .Err(e) => return .Err(e)
         }

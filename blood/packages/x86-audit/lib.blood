@@ -500,6 +500,53 @@ pub fn collect_code_ranges(pe: pe_image.Pe) -> (Vec<CodeRange>, bool, u64) {
     (out, used_pdata, raw_pdata_count)
 }
 
+/// Cached-section counterpart to `pe_clamped_slice` for sorted RVA traversals.
+@inline
+priv fn pe_clamped_slice_cached(
+    pe: pe_image.Pe,
+    rva: u32,
+    req_len: u64,
+    mut sec_hint: u64,
+) -> Option<[u8]> from { pe } {
+    if req_len == 0 {
+        return .Some(pe.data()[0..0])
+    }
+    if pe.layout() is .File && rva >= pe.headers.size_of_headers {
+        let n_sec = pe.sections.len()
+        if sec_hint < n_sec {
+            let sec = pe.sections[sec_hint]
+            let msz = sec.mem_size()
+            if rva >= sec.rva && (rva - sec.rva) < msz {
+                let delta = rva - sec.rva
+                if delta >= sec.raw_size { return .None }
+                let off = sec.raw_offset.to_u64() + delta.to_u64()
+                let data = pe.data()
+                if off >= data.len() { return .None }
+                let max_len = std.num.min(req_len, std.num.min((sec.raw_size - delta).to_u64(), data.len() - off))
+                if max_len == 0 { return .None }
+                return .Some(data[off..off + max_len])
+            }
+        }
+        for i in 0u64..n_sec {
+            let sec = pe.sections[i]
+            let msz = sec.mem_size()
+            if rva >= sec.rva && (rva - sec.rva) < msz {
+                sec_hint = i
+                let delta = rva - sec.rva
+                if delta >= sec.raw_size { return .None }
+                let off = sec.raw_offset.to_u64() + delta.to_u64()
+                let data = pe.data()
+                if off >= data.len() { return .None }
+                let max_len = std.num.min(req_len, std.num.min((sec.raw_size - delta).to_u64(), data.len() - off))
+                if max_len == 0 { return .None }
+                return .Some(data[off..off + max_len])
+            }
+        }
+        return .None
+    }
+    pe_clamped_slice(pe, rva, req_len)
+}
+
 /// Borrow the contiguous file-backed bytes for `[rva, rva + req_len)` inside `pe`,
 /// clamping safely to the owning section's `raw_size` and the backing buffer length.
 /// Returns `.None` when `rva` itself is unmapped or inside a zero-filled tail.
@@ -624,29 +671,160 @@ pub struct PeAuditReport {
     pub middleware: Vec<MiddlewareHit>
 }
 
-/// Run the combined pure static audit on a PE32+ buffer using `MiniDecoder`.
-pub fn audit_pe_bytes(
-    pe_bytes: [u8],
-    filename: str,
-    idx: factory_catalogs.ops_db.OpsIndex,
-) -> PeAuditReport fails { AuditError } {
-    audit_pe_bytes_with(ExtDecoder.new(), pe_bytes, filename, idx, ScanOptions {})?
-}
-
-/// Run the combined pure static audit on a PE32+ buffer using a custom `InsnDecoder`.
-pub fn audit_pe_bytes_with<D: InsnDecoder>(
-    dec: D,
-    pe_bytes: [u8],
+@overflow(wrap)
+priv fn scan_and_runtime_parsed_ext(
+    pe: pe_image.Pe,
     filename: str,
     idx: factory_catalogs.ops_db.OpsIndex,
     opts: ScanOptions,
-) -> PeAuditReport fails { AuditError } {
-    let pe = parse_pe32_plus(pe_bytes)?
-    let dotnet = inspect_dotnet_named(pe_bytes, filename)?
-    let anticheat = audit_anticheat_parsed(dec, pe, filename)
-    let scan = scan_pe_parsed(dec, pe, idx, opts)
+    max_samples: u64,
+) -> (ScanReport, RuntimeAuditReport) {
+    let image_base = pe.headers.image_base
+    let (ranges, used_pdata, raw_pdata_count) = collect_code_ranges(pe)
+    let (imported_dlls, exports_count) = collect_scan_pe_meta(pe)
+    let ops_lut = build_fast_ops_lut(idx)
+    let scan_acc = scan_accum_new(idx.records.len())
+    let scan_summary = DecodeSummary.for_backend(DECODE_BACKEND_EXT)
+    let rt_prep = runtime_prep_init(pe, ranges.is_empty(), used_pdata, raw_pdata_count, max_samples)
+    let rt_lut = build_hazard_lut()
+    let rt_summary = DecodeSummary.for_backend(DECODE_BACKEND_EXT)
+
+    let ranges_scanned: u64 = 0u64
+    let unread_ranges: u64 = 0u64
+    let sec_hint: u64 = 0u64
+    let has_limit = opts.max_bytes is .Some(_)
+    let limit = opts.max_bytes ?? 0u64
+
+    for r in ranges {
+        let req_len = (r.end_rva - r.begin_rva).to_u64()
+        let .Some(raw) = pe_clamped_slice_cached(pe, r.begin_rva, req_len, mut sec_hint) else {
+            if !has_limit || scan_summary.total_bytes_scanned < limit {
+                unread_ranges += 1u64
+            } else {
+                scan_summary.truncated_by_limit = true
+            }
+            continue
+        }
+        let total = raw.len()
+        if total == 0u64 { continue }
+        let scan_end = total
+        if has_limit {
+            if scan_summary.total_bytes_scanned >= limit {
+                scan_summary.truncated_by_limit = true
+                scan_end = 0u64
+            } else {
+                let rem = limit - scan_summary.total_bytes_scanned
+                if total > rem {
+                    scan_end = rem
+                    scan_summary.truncated_by_limit = true
+                }
+            }
+        }
+        if scan_end > 0u64 {
+            ranges_scanned += 1u64
+        }
+        let base_rva = r.begin_rva
+        let pos: u64 = 0u64
+        if scan_end == total {
+            while pos < total {
+                let packed = x86_decode_ext.decode_scan_fast(raw, pos, total)
+                if packed != 0u64 {
+                    let ilen = packed & 0xFFu64
+                    rt_summary.decoded_insns += 1u64
+                    rt_summary.decoded_bytes += ilen
+                    record_packed_insn(mut scan_acc, packed, ops_lut)
+                    if (packed & x86_decode_ext.SCAN_LOCK) != 0u64 {
+                        record_hazard(mut rt_prep.buckets, .LockAtomic, .Some(base_rva + pos.to_u32()), max_samples)
+                    }
+                    let hc = rt_lut[(packed >> 8u32) & 0xFFFu64]
+                    if hc != 0u8 {
+                        record_hazard(mut rt_prep.buckets, idx_to_hazard_kind((hc - 1u8).to_u64()), .Some(base_rva + pos.to_u32()), max_samples)
+                    }
+                    pos += ilen
+                } else {
+                    rt_summary.unknown_opcodes += 1u64
+                    rt_summary.undecoded_bytes += 1u64
+                    pos += 1u64
+                }
+            }
+            scan_summary.total_bytes_scanned += total
+            rt_summary.total_bytes_scanned += total
+            scan_summary.decoded_insns = rt_summary.decoded_insns
+            scan_summary.decoded_bytes = rt_summary.decoded_bytes
+            scan_summary.unknown_opcodes = rt_summary.unknown_opcodes
+            scan_summary.undecoded_bytes = rt_summary.undecoded_bytes
+        } else {
+            // `scan` stops at `scan_end` (preserving truncation boundary exactness) while `runtime` scans all `total`.
+            let spos: u64 = 0u64
+            while spos < scan_end {
+                let packed = x86_decode_ext.decode_scan_fast(raw, spos, scan_end)
+                if packed != 0u64 {
+                    let ilen = packed & 0xFFu64
+                    scan_summary.decoded_insns += 1u64
+                    scan_summary.decoded_bytes += ilen
+                    record_packed_insn(mut scan_acc, packed, ops_lut)
+                    spos += ilen
+                } else {
+                    scan_summary.unknown_opcodes += 1u64
+                    scan_summary.undecoded_bytes += 1u64
+                    spos += 1u64
+                }
+            }
+            scan_summary.total_bytes_scanned += scan_end
+            while pos < total {
+                let packed = x86_decode_ext.decode_scan_fast(raw, pos, total)
+                if packed != 0u64 {
+                    let ilen = packed & 0xFFu64
+                    rt_summary.decoded_insns += 1u64
+                    rt_summary.decoded_bytes += ilen
+                    if (packed & x86_decode_ext.SCAN_LOCK) != 0u64 {
+                        record_hazard(mut rt_prep.buckets, .LockAtomic, .Some(base_rva + pos.to_u32()), max_samples)
+                    }
+                    let hc = rt_lut[(packed >> 8u32) & 0xFFFu64]
+                    if hc != 0u8 {
+                        record_hazard(mut rt_prep.buckets, idx_to_hazard_kind((hc - 1u8).to_u64()), .Some(base_rva + pos.to_u32()), max_samples)
+                    }
+                    pos += ilen
+                } else {
+                    rt_summary.unknown_opcodes += 1u64
+                    rt_summary.undecoded_bytes += 1u64
+                    pos += 1u64
+                }
+            }
+            rt_summary.total_bytes_scanned += total
+        }
+    }
+
+    let scan = finalize_scan(
+        scan_summary,
+        scan_acc,
+        idx.records.view_of(),
+        image_base,
+        pe.headers.is_dll(),
+        image_base,
+        pe.headers.size_of_image,
+        used_pdata,
+        raw_pdata_count,
+        ranges_scanned,
+        unread_ranges,
+        move imported_dlls,
+        exports_count,
+        opts,
+    )
+    let runtime = runtime_prep_finalize(move rt_prep, move rt_summary, pe, filename)
+    (move scan, move runtime)
+}
+
+priv fn finalize_pe_audit(
+    pe: pe_image.Pe,
+    filename: str,
+    idx: factory_catalogs.ops_db.OpsIndex,
+    move dotnet: DotnetInfo,
+    move anticheat: AnticheatReport,
+    move scan: ScanReport,
+    move runtime: RuntimeAuditReport,
+) -> PeAuditReport {
     let isa_coverage = compute_isa_coverage(scan, idx)
-    let runtime = audit_runtime_parsed(dec, pe, filename, DEFAULT_MAX_SAMPLE_RVAS)
 
     let dll_set: Set<str> = Set.new()
     let base_name = basename_view(filename).to_owned()
@@ -706,4 +884,34 @@ pub fn audit_pe_bytes_with<D: InsnDecoder>(
         runtime: move runtime
         middleware: move middleware
     }
+}
+
+/// Run the combined pure static audit on a PE32+ buffer using `ExtDecoder`
+/// (fusing `.pdata` instruction scan and runtime hazard audit into a single pass).
+pub fn audit_pe_bytes(
+    pe_bytes: [u8],
+    filename: str,
+    idx: factory_catalogs.ops_db.OpsIndex,
+) -> PeAuditReport fails { AuditError } {
+    let pe = parse_pe32_plus(pe_bytes)?
+    let dotnet = inspect_dotnet_named(pe_bytes, filename)?
+    let anticheat = audit_anticheat_parsed_ext(pe, filename)
+    let (scan, runtime) = scan_and_runtime_parsed_ext(pe, filename, idx, ScanOptions {}, DEFAULT_MAX_SAMPLE_RVAS)
+    finalize_pe_audit(pe, filename, idx, move dotnet, move anticheat, move scan, move runtime)
+}
+
+/// Run the combined pure static audit on a PE32+ buffer using a custom `InsnDecoder`.
+pub fn audit_pe_bytes_with<D: InsnDecoder>(
+    dec: D,
+    pe_bytes: [u8],
+    filename: str,
+    idx: factory_catalogs.ops_db.OpsIndex,
+    opts: ScanOptions,
+) -> PeAuditReport fails { AuditError } {
+    let pe = parse_pe32_plus(pe_bytes)?
+    let dotnet = inspect_dotnet_named(pe_bytes, filename)?
+    let anticheat = audit_anticheat_parsed(dec, pe, filename)
+    let scan = scan_pe_parsed(dec, pe, idx, opts)
+    let runtime = audit_runtime_parsed(dec, pe, filename, DEFAULT_MAX_SAMPLE_RVAS)
+    finalize_pe_audit(pe, filename, idx, move dotnet, move anticheat, move scan, move runtime)
 }
