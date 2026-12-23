@@ -1,0 +1,265 @@
+namespace pe_image
+
+/// `IMAGE_COR20_HEADER` (72 bytes) from `IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR`.
+@derive(Default, Eq, Show)
+pub struct ClrHeader {
+    pub cb: u32 = 0
+    pub major_runtime_version: u16 = 0
+    pub minor_runtime_version: u16 = 0
+    pub metadata: DataDirectory = DataDirectory {}
+    pub flags: u32 = 0
+    pub entry_point_token_or_rva: u32 = 0
+    pub resources: DataDirectory = DataDirectory {}
+    pub strong_name_signature: DataDirectory = DataDirectory {}
+    pub code_manager_table: DataDirectory = DataDirectory {}
+    pub vtable_fixups: DataDirectory = DataDirectory {}
+    pub export_address_table_jumps: DataDirectory = DataDirectory {}
+    /// Non-zero for `.NET` ReadyToRun (`R2R`) or NGen images containing precompiled machine code.
+    pub managed_native_header: DataDirectory = DataDirectory {}
+}
+
+priv fn rd_data_dir(b: [u8], off: u64) -> DataDirectory fails { PeError } {
+    DataDirectory {
+        rva: rd_u32(b, off)?
+        size: rd_u32(b, off + 4)?
+    }
+}
+
+pub fn ClrHeader.from_bytes(b: [u8]) -> ClrHeader fails { PeError } {
+    if b.len() < 72 { fail .TruncatedClrHeader { len: b.len() } }
+    ClrHeader {
+        cb: rd_u32(b, 0)?
+        major_runtime_version: rd_u16(b, 4)?
+        minor_runtime_version: rd_u16(b, 6)?
+        metadata: rd_data_dir(b, 8)?
+        flags: rd_u32(b, 16)?
+        entry_point_token_or_rva: rd_u32(b, 20)?
+        resources: rd_data_dir(b, 24)?
+        strong_name_signature: rd_data_dir(b, 32)?
+        code_manager_table: rd_data_dir(b, 40)?
+        vtable_fixups: rd_data_dir(b, 48)?
+        export_address_table_jumps: rd_data_dir(b, 56)?
+        managed_native_header: rd_data_dir(b, 64)?
+    }
+}
+
+pub fn ClrHeader.is_il_only(h: ClrHeader) -> bool {
+    (h.flags & pe_image.consts.COMIMAGE_FLAGS_ILONLY) != 0
+}
+
+pub fn ClrHeader.is_32bit_required(h: ClrHeader) -> bool {
+    (h.flags & pe_image.consts.COMIMAGE_FLAGS_32BITREQUIRED) != 0
+        && (h.flags & pe_image.consts.COMIMAGE_FLAGS_32BITPREFERRED) == 0
+}
+
+pub fn ClrHeader.is_32bit_preferred(h: ClrHeader) -> bool {
+    (h.flags & pe_image.consts.COMIMAGE_FLAGS_32BITREQUIRED) != 0
+        && (h.flags & pe_image.consts.COMIMAGE_FLAGS_32BITPREFERRED) != 0
+}
+
+pub fn ClrHeader.is_strong_name_signed(h: ClrHeader) -> bool {
+    (h.flags & pe_image.consts.COMIMAGE_FLAGS_STRONGNAMESIGNED) != 0
+}
+
+pub fn ClrHeader.is_ready_to_run(h: ClrHeader) -> bool {
+    h.managed_native_header.rva != 0 && h.managed_native_header.size != 0
+}
+
+pub fn ClrHeader.has_native_vtable_fixups(h: ClrHeader) -> bool {
+    h.vtable_fixups.rva != 0 && h.vtable_fixups.size != 0
+}
+
+/// Execution strategy for a `.NET` / CLR / Mono PE assembly on macOS ARM64.
+@derive(Copy, Eq, Show)
+pub enum ClrExecutionMode {
+    /// Pure CIL (`AnyCPU` or `x64` `ILONLY`): can execute directly on native macOS ARM64
+    /// CoreCLR (`libcoreclr.dylib`) or Mono (`libmono-2.0.dylib`) with zero x86-64 emulation.
+    PureIlAnyCpu
+    /// `.NET` ReadyToRun (`R2R`) composite assembly containing both portable CIL and pre-JITted
+    /// x86-64 code (`ManagedNativeHeader`). Stripping `ManagedNativeHeader` allows native ARM64
+    /// CoreCLR to JIT the CIL directly, or an x86-64->ARM64 AOT can translate the R2R code.
+    ReadyToRunHybrid
+    /// Mixed-mode C++/CLI (`IJW` / `VTableFixups`) containing native x86-64 functions and CIL:
+    /// requires running under an x86-64->ARM64 translator alongside the CLR bridge.
+    MixedModeX64
+    /// 32-bit x86 `ILONLY` assembly with `COMIMAGE_FLAGS_32BITREQUIRED` (without `32BITPREFERRED`):
+    /// clearing the `32BITREQUIRED` flag promotes pure-IL assemblies to 64-bit AnyCPU unless they
+    /// P/Invoke 32-bit-only native DLLs.
+    Il32BitOnly
+}
+
+pub fn ClrExecutionMode.as_str(mode: ClrExecutionMode) -> str {
+    match mode {
+        .PureIlAnyCpu => "Pure-IL (Native ARM64 CoreCLR/Mono Ready)"
+        .ReadyToRunHybrid => "ReadyToRun Hybrid (CIL + x86-64 R2R — Strip R2R or AOT)"
+        .MixedModeX64 => "Mixed-Mode C++/CLI (x86-64 AOT + CLR Bridge)"
+        .Il32BitOnly => "IL-Only 32-bit Marked (Clear 32BITREQUIRED for 64-bit CLR)"
+    }
+}
+
+/// Classify how this `.NET` / CLR assembly should be executed on Apple Silicon.
+pub fn ClrHeader.execution_mode(h: ClrHeader, machine: u16) -> ClrExecutionMode {
+    if h.is_ready_to_run() {
+        .ReadyToRunHybrid
+    } else if !h.is_il_only() || h.has_native_vtable_fixups() {
+        .MixedModeX64
+    } else if h.is_32bit_required() && machine == pe_image.consts.IMAGE_FILE_MACHINE_I386 {
+        .Il32BitOnly
+    } else {
+        .PureIlAnyCpu
+    }
+}
+
+/// ECMA-335 II.24.2.1 CLI Metadata Root (`"BSJB"` header).
+@derive(Eq, Show)
+pub struct ClrMetadata {
+    pub major_version: u16
+    pub minor_version: u16
+    /// Standard runtime version string, e.g. `"v4.0.30319"` or `"v2.0.50727"`.
+    pub version_string: str
+    /// Metadata stream names (`"#~"`, `"#Strings"`, `"#US"`, `"#GUID"`, `"#Blob"`, `"#Pdb"`).
+    pub streams: Vec<str>
+}
+
+pub fn ClrMetadata.empty() -> ClrMetadata {
+    ClrMetadata {
+        major_version: 0
+        minor_version: 0
+        version_string: ""
+        streams: []
+    }
+}
+
+pub fn ClrMetadata.from_bytes(b: [u8]) -> ClrMetadata fails { PeError } {
+    if b.len() < 16 { fail .TruncatedClrMetadata }
+    let sig = rd_u32(b, 0)?
+    if sig != pe_image.consts.CLR_METADATA_SIGNATURE_BSJB {
+        fail .InvalidClrMetadataSignature { signature: sig }
+    }
+    let major_version = rd_u16(b, 4)?
+    let minor_version = rd_u16(b, 6)?
+    let ver_len = rd_u32(b, 12)?.to_u64()
+    let ver_end = add_u64(16, ver_len)?
+    if ver_end > b.len() { fail .TruncatedClrMetadata }
+    let raw_ver = rd_slice(b, 16, ver_len)?
+    let end = std.bytes.find_byte(raw_ver, 0, raw_ver.len(), 0u8)
+    let version_string = std.text.from_utf8_lossy(raw_ver[..end])
+
+    let aligned = try { port_bytes.align_up_u64(ver_end, 4)? } catch {
+        _ => fail .Overflow
+    }
+    let streams: Vec<str> = []
+    if aligned <= b.len() && b.len() - aligned >= 4 {
+        let n_streams = std.num.min(rd_u16(b, aligned + 2)?.to_u64(), 16)
+        let cur = aligned + 4
+        for _ in 0u64..n_streams {
+            if cur > b.len() || b.len() - cur < 8 { break }
+            let _ = rd_u32(b, cur)?
+            let _ = rd_u32(b, cur + 4)?
+            cur += 8
+            let nul = std.bytes.find_byte(b, cur, b.len(), 0u8)
+            if nul == b.len() { break }
+            streams.push(std.text.from_utf8_lossy(b[cur..nul]))
+            let name_span = (nul - cur) + 1
+            let .Ok(padded) = try port_bytes.align_up_u64(name_span, 4) else { break }
+            let .Ok(next) = try port_bytes.checked_add_u64(cur, padded) else { break }
+            cur = next
+        }
+    }
+
+    ClrMetadata { major_version, minor_version, version_string, streams }
+}
+
+/// Complete `.NET` / CLR inspection result for any PE32 (`0x10b` AnyCPU) or PE32+ (`0x20b` x64) file.
+@derive(Eq, Show)
+pub struct ClrInspection {
+    pub is_pe32_plus: bool
+    pub machine: u16
+    pub is_dll: bool
+    pub clr_dir: DataDirectory
+    pub header: ClrHeader
+    pub metadata: Option<ClrMetadata>
+    pub mode: ClrExecutionMode
+}
+
+priv fn read_clr_data_dir(data: [u8], coff: ParsedCoff, is_pe32_plus: bool) -> Option<DataDirectory> fails { PeError } {
+    let dd_offset: u64 = if is_pe32_plus { 112 } else { 96 }
+    let dd_base = add_u64(coff.opt_off, dd_offset)?
+    let nrva = std.num.min(rd_u32(data, dd_base - 4)?.to_u64(), 16)
+    if nrva <= pe_image.consts.IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR {
+        return .None
+    }
+    let clr_dd_off = add_u64(dd_base, pe_image.consts.IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR * 8)?
+    let clr_dir = rd_data_dir(data, clr_dd_off)?
+    if clr_dir.rva == 0 || clr_dir.size < 72 {
+        return .None
+    }
+    .Some(clr_dir)
+}
+
+/// Inspect a raw PE file (supporting both 32-bit PE32 `0x10b` AnyCPU assemblies and
+/// 64-bit PE32+ `0x20b` assemblies) for a `.NET` / CLR `IMAGE_COR20_HEADER`.
+pub fn inspect_clr_bytes(data: [u8]) -> Option<ClrInspection> fails { PeError } {
+    let coff = parse_coff(data)?
+    let .Some(magic) = coff.opt_magic else { return .None }
+    let is_pe32_plus = magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC
+    let .Some(clr_dir) = read_clr_data_dir(data, coff, is_pe32_plus)? else { return .None }
+    let sections = parse_sections(data, coff)?
+    let size_of_headers = rd_u32(data, coff.opt_off + 60)?
+    let .Some(clr_file_off) = rva_to_file_offset(data.len(), size_of_headers, sections, clr_dir.rva) else {
+        fail .UnmappedRva { rva: clr_dir.rva }
+    }
+    let clr_bytes = rd_slice(data, clr_file_off, 72)?
+    let header = ClrHeader.from_bytes(clr_bytes)?
+
+    let metadata: Option<ClrMetadata> = if header.metadata.rva != 0 && header.metadata.size >= 16 {
+        if rva_to_file_offset(data.len(), size_of_headers, sections, header.metadata.rva) is .Some(moff) {
+            let capped = std.num.min(header.metadata.size.to_u64(), 4096)
+            let len = std.num.min(capped, data.len() - moff)
+            let meta_slice = rd_slice(data, moff, len)?
+            (try ClrMetadata.from_bytes(meta_slice)).ok()
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let is_dll = (coff.characteristics & pe_image.consts.IMAGE_FILE_DLL) != 0
+    .Some(ClrInspection {
+        is_pe32_plus
+        machine: coff.machine
+        is_dll
+        clr_dir
+        header
+        metadata
+        mode: header.execution_mode(coff.machine)
+    })
+}
+
+/// Strip the x86-64 ReadyToRun (`ManagedNativeHeader`) directory from a `.NET` assembly in-place
+/// so that a native macOS ARM64 CoreCLR (`libcoreclr.dylib`) JITs the portable CIL bytecode
+/// instead of rejecting the x86-64 precompiled code. Returns `true` if an R2R header was
+/// present and stripped.
+pub fn strip_ready_to_run_header(mut data: [u8]) -> bool fails { PeError } {
+    let coff = parse_coff(data)?
+    let .Some(magic) = coff.opt_magic else { return false }
+    let is_pe32_plus = magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC
+    let .Some(clr_dir) = read_clr_data_dir(data, coff, is_pe32_plus)? else { return false }
+    let sections = parse_sections(data, coff)?
+    let size_of_headers = rd_u32(data, coff.opt_off + 60)?
+    let .Some(clr_file_off) = rva_to_file_offset(data.len(), size_of_headers, sections, clr_dir.rva) else {
+        return false
+    }
+    if data.len() - clr_file_off < 72 { return false }
+    let mnh_rva = rd_u32(data, clr_file_off + 64)?
+    let mnh_size = rd_u32(data, clr_file_off + 68)?
+    if mnh_rva == 0 && mnh_size == 0 { return false }
+    let flags = rd_u32(data, clr_file_off + 16)?
+    flags &= std.u32.MAX ^ pe_image.consts.COMIMAGE_FLAGS_IL_LIBRARY
+    flags |= pe_image.consts.COMIMAGE_FLAGS_ILONLY
+    wr_u32(mut data, clr_file_off + 16, flags)?
+    wr_u32(mut data, clr_file_off + 64, 0u32)?
+    wr_u32(mut data, clr_file_off + 68, 0u32)?
+    true
+}

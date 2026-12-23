@@ -1,0 +1,78 @@
+namespace pe_image
+
+priv const MAX_PROBE_LFANEW: u64 = 16 * 1024 * 1024
+priv const PROBE_NT_PREFIX_LEN: u64 = 26
+
+priv fn parse_probe_dos_lfanew(dos: [u8]) -> Option<u64> {
+    if dos.len() < SIZEOF_DOS_HEADER { return .None }
+    let .Ok(mz) = try port_bytes.read_u16_le(dos, 0) else { return .None }
+    if mz != DOS_SIGNATURE_MZ { return .None }
+    let .Ok(raw) = try port_bytes.read_u32_le(dos, 0x3C) else { return .None }
+    let lfanew = raw.to_u64()
+    if lfanew < SIZEOF_DOS_HEADER || lfanew > MAX_PROBE_LFANEW {
+        return .None
+    }
+    .Some(lfanew)
+}
+
+priv fn classify_pe_header_prefix(hdr: [u8]) -> PeArchProbe {
+    if hdr.len() < PROBE_NT_PREFIX_LEN { return .NotPe }
+    let .Ok(sig) = try port_bytes.read_u32_le(hdr, 0) else { return .NotPe }
+    if sig != PE_SIGNATURE { return .NotPe }
+    let .Ok(machine) = try port_bytes.read_u16_le(hdr, 4) else { return .NotPe }
+    let .Ok(size_of_opt) = try port_bytes.read_u16_le(hdr, 20) else { return .NotPe }
+    if size_of_opt < 2 { return .NotPe }
+    let .Ok(magic) = try port_bytes.read_u16_le(hdr, 24) else { return .NotPe }
+    if magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC
+        && machine == pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+    {
+        .Amd64Pe32Plus
+    } else if magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC
+        || magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC
+        || magic == pe_image.consts.IMAGE_ROM_OPTIONAL_HDR_MAGIC
+    {
+        .WrongArch(WrongArchError { machine, magic })
+    } else {
+        .NotPe
+    }
+}
+
+/// Fast header-only PE architecture probe on in-memory bytes.
+pub fn probe_pe_arch_bytes(data: [u8]) -> PeArchProbe {
+    let .Some(lfanew) = parse_probe_dos_lfanew(data) else { return .NotPe }
+    let .Ok(hdr) = try port_bytes.read_slice(data, lfanew, PROBE_NT_PREFIX_LEN) else {
+        return .NotPe
+    }
+    classify_pe_header_prefix(hdr)
+}
+
+/// Fast header-only PE architecture probe over an arbitrary random-access source
+/// of `file_len` bytes, reading at most 90 bytes (64-byte DOS header + 26-byte NT
+/// prefix) so callers holding a filesystem handle can probe without reading the
+/// full image while keeping `pe_image` pure (`caps: []`).
+///
+/// `read_at(offset, mut dst)` must fill `dst` completely and return `true`, or
+/// return `false` on short read / unexpected EOF (mapped to `PeArchProbe.NotPe`).
+pub fn probe_pe_arch_with(
+    file_len: u64,
+    read_at: (u64, mut [u8]) -> bool fails E,
+) -> PeArchProbe fails E {
+    if file_len < SIZEOF_DOS_HEADER + PROBE_NT_PREFIX_LEN {
+        return .NotPe
+    }
+    let dos: [u8; 64] = [0; 64]
+    if !read_at(0, mut dos)? {
+        return .NotPe
+    }
+    let .Some(lfanew) = parse_probe_dos_lfanew(dos) else {
+        return .NotPe
+    }
+    if lfanew > file_len - PROBE_NT_PREFIX_LEN {
+        return .NotPe
+    }
+    let hdr: [u8; 26] = [0; 26]
+    if !read_at(lfanew, mut hdr)? {
+        return .NotPe
+    }
+    classify_pe_header_prefix(hdr)
+}

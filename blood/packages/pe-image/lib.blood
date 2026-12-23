@@ -1,0 +1,680 @@
+/// PE32+ parsing helpers.
+///
+/// Parses DOS/COFF/optional headers, the section table, and the data directories
+/// that a loader needs (base relocations, imports, delay-load imports, exports
+/// incl. forwarders, TLS, `.pdata`, load config, volatile metadata, and CLR
+/// metadata) directly without eager parsing of unrelated tables.
+///
+/// Everything here is pure data parsing (`caps: []`, zero FFI, zero OS calls).
+namespace pe_image
+
+/// A parsed PE32+ image borrowing its backing bytes.
+pub struct Pe {
+    priv data: [u8]
+    priv layout: Layout
+    pub headers: Headers
+    pub sections: Vec<Section>
+}
+
+/// Parse a PE32+ file as laid out on disk.
+pub fn Pe.parse(data: [u8]) -> Pe from { data } fails { PeError } {
+    Pe.parse_with_layout(data, .File)?
+}
+
+/// Parse a PE32+ image that has already been mapped (offset == RVA).
+pub fn Pe.parse_mapped(data: [u8]) -> Pe from { data } fails { PeError } {
+    Pe.parse_with_layout(data, .Mapped)?
+}
+
+pub fn Pe.parse_with_layout(data: [u8], layout: Layout) -> Pe from { data } fails { PeError } {
+    let coff = parse_coff(data)?
+    let .Some(magic) = coff.opt_magic else { fail .MissingOptionalHeader }
+    if magic != pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC
+        || coff.machine != pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+    {
+        fail .WrongArch(WrongArchError { machine: coff.machine, magic })
+    }
+    let opt_off = coff.opt_off
+    let nrva = std.num.min(rd_u32(data, opt_off + 108)?.to_u64(), 16)
+    let data_dirs: [DataDirectory; 16] = [DataDirectory {}; 16]
+    for i in 0u64..nrva {
+        let o = opt_off + 112 + i * 8
+        data_dirs[i] = rd_data_dir(data, o)?
+    }
+    let headers = Headers {
+        machine: coff.machine
+        characteristics: coff.characteristics
+        image_base: rd_u64(data, opt_off + 24)?
+        entry_rva: rd_u32(data, opt_off + 16)?
+        section_alignment: rd_u32(data, opt_off + 32)?
+        file_alignment: rd_u32(data, opt_off + 36)?
+        size_of_image: rd_u32(data, opt_off + 56)?
+        size_of_headers: rd_u32(data, opt_off + 60)?
+        subsystem: rd_u16(data, opt_off + 68)?
+        dll_characteristics: rd_u16(data, opt_off + 70)?
+        stack_reserve: rd_u64(data, opt_off + 72)?
+        stack_commit: rd_u64(data, opt_off + 80)?
+        heap_reserve: rd_u64(data, opt_off + 88)?
+        heap_commit: rd_u64(data, opt_off + 96)?
+        major_os_version: rd_u16(data, opt_off + 40)?
+        minor_os_version: rd_u16(data, opt_off + 42)?
+        data_dirs
+    }
+    let sections = parse_sections(data, coff)?
+    Pe { data, layout, headers, sections }
+}
+
+pub fn Pe.data(pe: Pe) -> [u8] from { pe } {
+    pe.data
+}
+
+pub fn Pe.layout(pe: Pe) -> Layout {
+    pe.layout
+}
+
+pub fn Pe.section_for_rva(pe: Pe, rva: u32) -> Option<view Section> from { pe } {
+    for i in 0u64..pe.sections.len() {
+        if pe.sections[i].contains_rva(rva) {
+            return pe.sections.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Translate an RVA to a byte offset into `data`.
+/// Returns `.None` when not backed by `data` (unmapped, inside a section's
+/// zero-filled tail, or past the end of `data`).
+pub fn Pe.rva_to_offset(pe: Pe, rva: u32) -> Option<u64> {
+    match pe.layout {
+        .Mapped => {
+            let off = rva.to_u64()
+            if off < pe.data.len() { .Some(off) } else { .None }
+        }
+        .File => rva_to_file_offset(pe.data.len(), pe.headers.size_of_headers, pe.sections, rva)
+    }
+}
+
+/// Bytes at `rva` (of length `len`), or an error if not backed by `data`.
+pub fn Pe.bytes_at(pe: Pe, rva: u32, len: u64) -> [u8] from { pe } fails { PeError } {
+    let .Some(o) = pe.rva_to_offset(rva) else { fail .UnmappedRva { rva } }
+    rd_slice(pe.data, o, len)?
+}
+
+pub fn Pe.u16_at(pe: Pe, rva: u32) -> u16 fails { PeError } {
+    rd_u16(pe.bytes_at(rva, 2)?, 0)?
+}
+
+pub fn Pe.u32_at(pe: Pe, rva: u32) -> u32 fails { PeError } {
+    rd_u32(pe.bytes_at(rva, 4)?, 0)?
+}
+
+pub fn Pe.u64_at(pe: Pe, rva: u32) -> u64 fails { PeError } {
+    rd_u64(pe.bytes_at(rva, 8)?, 0)?
+}
+
+/// NUL-terminated string at `rva` (stops at end of backing buffer if unterminated;
+/// invalid UTF-8 sequences are replaced with U+FFFD).
+pub fn Pe.cstr_at(pe: Pe, rva: u32) -> str fails { PeError } {
+    let .Some(o) = pe.rva_to_offset(rva) else { fail .UnmappedRva { rva } }
+    let tail = rd_slice(pe.data, o, pe.data.len() - o)?
+    let end = std.bytes.find_byte(tail, 0, tail.len(), 0u8)
+    std.text.from_utf8_lossy(tail[..end])
+}
+
+priv fn pe_va_to_rva(pe: Pe, va: u64) -> u32 fails { PeError } {
+    if va < pe.headers.image_base { fail .VaOutsideImage { va } }
+    let rel = va - pe.headers.image_base
+    if rel >= pe.headers.size_of_image.to_u64() { fail .VaOutsideImage { va } }
+    rel.to_u32()
+}
+
+/// Return a contiguous slice of `len` bytes at `rva` only when the entire range lies inside
+/// a single file-backed region (headers or one section's `raw_size`, or the mapped image).
+priv fn pe_contiguous_bytes_at(pe: Pe, rva: u32, len: u64) -> Option<[u8]> from { pe } {
+    match pe.layout {
+        .Mapped => (try port_bytes.read_slice(pe.data, rva.to_u64(), len)).ok()
+        .File => {
+            if len > std.u32.MAX_U64 { return .None }
+            let len32 = len.to_u32()
+            let .Ok(end_rva) = try port_bytes.checked_add_u32(rva, len32) else { return .None }
+            if end_rva <= pe.headers.size_of_headers {
+                return (try port_bytes.read_slice(pe.data, rva.to_u64(), len)).ok()
+            }
+            let .Some(idx) = find_section_index(pe.sections, rva) else { return .None }
+            let s = pe.sections[idx]
+            let delta = rva - s.rva
+            let .Ok(delta_end) = try port_bytes.checked_add_u32(delta, len32) else { return .None }
+            if delta_end > s.raw_size { return .None }
+            let .Ok(o) = try port_bytes.checked_add_u64(s.raw_offset.to_u64(), delta.to_u64()) else {
+                return .None
+            }
+            (try port_bytes.read_slice(pe.data, o, len)).ok()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- relocs
+
+/// Visit each base relocation (`IMAGE_REL_BASED_ABSOLUTE` padding skipped). Returning
+/// `false` stops iteration early and makes this method return `false`.
+pub fn Pe.try_for_each_relocation(
+    pe: Pe,
+    f: BaseReloc -> bool fails E,
+) -> bool fails { PeError, E } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_BASERELOC)
+    if dir.rva == 0 || dir.size == 0 { return true }
+    let pos: u32 = 0
+    while dir.size - pos >= 8 {
+        let block_rva = add_u32(dir.rva, pos)?
+        let page: u32 = 0
+        let block: u32 = 0
+        if pe_contiguous_bytes_at(pe, block_rva, 8) is .Some(hdr) {
+            page = rd_u32(hdr, 0)?
+            block = rd_u32(hdr, 4)?
+        } else {
+            page = pe.u32_at(block_rva)?
+            block = pe.u32_at(add_u32(block_rva, 4)?)?
+        }
+        let avail = dir.size - pos
+        if block < 8 || block > avail { break }
+        let n = ((block - 8) / 2).to_u64()
+        let entries_rva = add_u32(block_rva, 8)?
+        let entries = pe_contiguous_bytes_at(pe, entries_rva, n * 2)
+        let i: u64 = 0
+        while i < n {
+            let e = if entries is .Some(buf) {
+                rd_u16(buf, i * 2)?
+            } else {
+                pe.u16_at(add_u32(entries_rva, (i * 2).to_u32())?)?
+            }
+            i += 1
+            let kind = (e >> 12).to_u8()
+            if kind == pe_image.consts.IMAGE_REL_BASED_ABSOLUTE { continue }
+            let addend: i16 = if kind == pe_image.consts.IMAGE_REL_BASED_HIGHADJ {
+                if i >= n { fail .TruncatedRelocHighAdj { offset: pos } }
+                let extra = if entries is .Some(buf) {
+                    rd_u16(buf, i * 2)?
+                } else {
+                    pe.u16_at(add_u32(entries_rva, (i * 2).to_u32())?)?
+                }
+                i += 1
+                extra.to_i16()
+            } else {
+                0
+            }
+            let rva = std.u32.wrapping_add(page, (e & 0x0FFFu16).to_u32())
+            if !f(BaseReloc { rva, kind, addend })? {
+                return false
+            }
+        }
+        pos += block
+    }
+    true
+}
+
+/// All base relocations (`IMAGE_REL_BASED_ABSOLUTE` padding entries skipped).
+pub fn Pe.relocations(pe: Pe) -> Vec<BaseReloc> fails { PeError } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_BASERELOC)
+    if dir.rva == 0 || dir.size == 0 { return [] }
+    let est = std.num.min(dir.size.to_u64() / 2, pe.data.len() / 2)
+    let out: Vec<BaseReloc> = Vec.with_capacity(est)
+    let _ = pe.try_for_each_relocation { r =>
+        out.push(r)
+        true
+    }?
+    out
+}
+
+// ---------------------------------------------------------------- imports
+
+priv fn pe_read_thunk_list(pe: Pe, int_rva: u32, iat_rva: u32) -> Vec<ImportEntry> fails { PeError } {
+    let out: Vec<ImportEntry> = []
+    // Some linkers leave the INT (OriginalFirstThunk) zero; fall back to the IAT.
+    let names_rva = if int_rva != 0 { int_rva } else { iat_rva }
+    let i: u32 = 0
+    loop {
+        let off = mul_u32(i, 8)?
+        let thunk = pe.u64_at(add_u32(names_rva, off)?)?
+        if thunk == 0 { break }
+        let name: ImportName = if (thunk & (1u64 << 63)) != 0 {
+            .Ordinal((thunk & 0xFFFFu64).to_u16())
+        } else {
+            let hn = (thunk & 0x7FFF_FFFFu64).to_u32()
+            .Name {
+                hint: pe.u16_at(hn)?
+                name: pe.cstr_at(add_u32(hn, 2)?)?
+            }
+        }
+        out.push(ImportEntry {
+            name: move name
+            iat_rva: add_u32(iat_rva, off)?
+        })
+        i = add_u32(i, 1)?
+    }
+    out
+}
+
+/// Regular (eagerly bound) imports.
+pub fn Pe.imports(pe: Pe) -> Vec<ImportDll> fails { PeError } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_IMPORT)
+    if dir.rva == 0 { return [] }
+    let out: Vec<ImportDll> = []
+    let i: u32 = 0
+    loop {
+        let d = add_u32(dir.rva, mul_u32(i, 20)?)?
+        let int_rva = pe.u32_at(d)?
+        let name_rva = pe.u32_at(add_u32(d, 12)?)?
+        let iat_rva = pe.u32_at(add_u32(d, 16)?)?
+        if int_rva == 0 && name_rva == 0 && iat_rva == 0 { break }
+        let dll = pe.cstr_at(name_rva)?
+        let entries = pe_read_thunk_list(pe, int_rva, iat_rva)?
+        out.push(ImportDll { dll: move dll, entries: move entries, delay: .None })
+        i = add_u32(i, 1)?
+    }
+    out
+}
+
+/// Delay-load imports (`IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT`).
+pub fn Pe.delay_imports(pe: Pe) -> Vec<ImportDll> fails { PeError } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+    if dir.rva == 0 { return [] }
+    let out: Vec<ImportDll> = []
+    let i: u32 = 0
+    loop {
+        let d = add_u32(dir.rva, mul_u32(i, 32)?)?
+        let desc = DelayDescriptor {
+            attributes: pe.u32_at(d)?
+            dll_name_rva: pe.u32_at(add_u32(d, 4)?)?
+            module_handle_rva: pe.u32_at(add_u32(d, 8)?)?
+            iat_rva: pe.u32_at(add_u32(d, 12)?)?
+            int_rva: pe.u32_at(add_u32(d, 16)?)?
+            bound_iat_rva: pe.u32_at(add_u32(d, 20)?)?
+            unload_iat_rva: pe.u32_at(add_u32(d, 24)?)?
+            timestamp: pe.u32_at(add_u32(d, 28)?)?
+        }
+        if desc.dll_name_rva == 0 { break }
+        if (desc.attributes & 1) == 0 {
+            fail .UnsupportedVaDelayImport
+        }
+        let dll = pe.cstr_at(desc.dll_name_rva)?
+        let entries = pe_read_thunk_list(pe, desc.int_rva, desc.iat_rva)?
+        out.push(ImportDll { dll: move dll, entries: move entries, delay: .Some(desc) })
+        i = add_u32(i, 1)?
+    }
+    out
+}
+
+// ---------------------------------------------------------------- exports
+
+pub fn Pe.exports(pe: Pe) -> Exports fails { PeError } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXPORT)
+    if dir.rva == 0 { return Exports.empty() }
+    let d = dir.rva
+    let dll_name_rva = pe.u32_at(add_u32(d, 12)?)?
+    let dll_name = pe.cstr_at(dll_name_rva) ?? ""
+    let ordinal_base = pe.u32_at(add_u32(d, 16)?)?
+    let n_funcs = pe.u32_at(add_u32(d, 20)?)?
+    let n_names = pe.u32_at(add_u32(d, 24)?)?
+    let funcs = pe.u32_at(add_u32(d, 28)?)?
+    let names = pe.u32_at(add_u32(d, 32)?)?
+    let ords = pe.u32_at(add_u32(d, 36)?)?
+
+    let names_buf = pe_contiguous_bytes_at(pe, names, n_names.to_u64() * 4)
+    let ords_buf = pe_contiguous_bytes_at(pe, ords, n_names.to_u64() * 2)
+    let funcs_buf = pe_contiguous_bytes_at(pe, funcs, n_funcs.to_u64() * 4)
+    let cap_names = std.num.min(n_names.to_u64(), pe.data.len() / 6)
+    let cap_funcs = std.num.min(n_funcs.to_u64(), pe.data.len() / 4)
+
+    let names_by_index: Map<u32, Vec<str>> = Map.with_capacity(cap_names)
+    for i in 0u32..n_names {
+        let iu = i.to_u64()
+        let name_rva = if names_buf is .Some(b) {
+            rd_u32(b, iu * 4)?
+        } else {
+            pe.u32_at(add_u32(names, mul_u32(i, 4)?)?)?
+        }
+        let name = pe.cstr_at(name_rva)?
+        let idx = if ords_buf is .Some(b) {
+            rd_u16(b, iu * 2)?.to_u32()
+        } else {
+            pe.u16_at(add_u32(ords, mul_u32(i, 2)?)?)?.to_u32()
+        }
+        names_by_index.push_entry(idx, move name)
+    }
+
+    let entries: Vec<Export> = Vec.with_capacity(cap_funcs)
+    let by_ordinal: Map<u32, u64> = Map.with_capacity(cap_funcs)
+    let by_name: Map<str, u64> = Map.with_capacity(cap_names)
+    for i in 0u32..n_funcs {
+        let iu = i.to_u64()
+        let rva = if funcs_buf is .Some(b) {
+            rd_u32(b, iu * 4)?
+        } else {
+            pe.u32_at(add_u32(funcs, mul_u32(i, 4)?)?)?
+        }
+        if rva == 0 { continue }
+        let target: ExportTarget = if rva >= dir.rva && (rva - dir.rva) < dir.size {
+            .Forwarder(pe.cstr_at(rva)?)
+        } else {
+            .Rva(rva)
+        }
+        let ordinal = add_u32(ordinal_base, i)?
+        let entry_idx = entries.len()
+        let primary_name: Option<str> = .None
+        if names_by_index.remove(i) is .Some(aliases) {
+            if !aliases.is_empty() {
+                primary_name = .Some(aliases[0].clone())
+            }
+            for alias in move aliases {
+                by_name.insert(move alias, entry_idx)
+            }
+        }
+        by_ordinal.insert(ordinal, entry_idx)
+        entries.push(Export { ordinal, name: move primary_name, target: move target })
+    }
+
+    Exports {
+        dll_name: move dll_name
+        ordinal_base
+        entries: move entries
+        by_name: move by_name
+        by_ordinal: move by_ordinal
+    }
+}
+
+// ---------------------------------------------------------------- TLS
+
+pub fn Pe.tls(pe: Pe) -> Option<TlsDirectory> fails { PeError } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_TLS)
+    if dir.rva == 0 { return .None }
+    let d = dir.rva
+    .Some(TlsDirectory {
+        start_raw_data_va: pe.u64_at(d)?
+        end_raw_data_va: pe.u64_at(add_u32(d, 8)?)?
+        index_va: pe.u64_at(add_u32(d, 16)?)?
+        callbacks_va: pe.u64_at(add_u32(d, 24)?)?
+        size_of_zero_fill: pe.u32_at(add_u32(d, 32)?)?
+        characteristics: pe.u32_at(add_u32(d, 36)?)?
+    })
+}
+
+/// RVAs of the TLS callbacks as stored in the file (VA - preferred base).
+pub fn Pe.tls_callback_rvas(pe: Pe) -> Vec<u32> fails { PeError } {
+    let .Some(tls) = pe.tls()? else { return [] }
+    if tls.callbacks_va == 0 { return [] }
+    let arr = pe_va_to_rva(pe, tls.callbacks_va)?
+    let out: Vec<u32> = []
+    let i: u32 = 0
+    loop {
+        let cb = pe.u64_at(add_u32(arr, mul_u32(i, 8)?)?)?
+        if cb == 0 { break }
+        out.push(pe_va_to_rva(pe, cb)?)
+        i = add_u32(i, 1)?
+    }
+    out
+}
+
+/// Raw TLS template bytes (the initialized part, without zero fill).
+pub fn Pe.tls_template(pe: Pe) -> Option<[u8]> from { pe } fails { PeError } {
+    let .Some(tls) = pe.tls()? else { return .None }
+    let len = tls.template_size()
+    if len == 0 { return .Some(pe.data[0..0]) }
+    let rva = pe_va_to_rva(pe, tls.start_raw_data_va)?
+    .Some(pe.bytes_at(rva, len)?)
+}
+
+// ---------------------------------------------------------------- .pdata
+
+pub fn Pe.runtime_functions(pe: Pe) -> Vec<RuntimeFunction> fails { PeError } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+    let count = (dir.size / 12).to_u64()
+    if count == 0 { return [] }
+    let cap = std.num.min(count, pe.data.len() / 12)
+    let out: Vec<RuntimeFunction> = Vec.with_capacity(cap)
+    for i in 0u32..(dir.size / 12) {
+        let o = add_u32(dir.rva, mul_u32(i, 12)?)?
+        out.push(RuntimeFunction {
+            begin_rva: pe.u32_at(o)?
+            end_rva: pe.u32_at(add_u32(o, 4)?)?
+            unwind_rva: pe.u32_at(add_u32(o, 8)?)?
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------- load config
+
+priv fn read_lc_u64(pe: Pe, d: u32, size: u32, off: u32) -> u64 {
+    if size < off || size - off < 8 { return 0 }
+    let .Ok(rva) = try add_u32(d, off) else { return 0 }
+    pe.u64_at(rva) ?? 0
+}
+
+priv fn read_lc_u32(pe: Pe, d: u32, size: u32, off: u32) -> u32 {
+    if size < off || size - off < 4 { return 0 }
+    let .Ok(rva) = try add_u32(d, off) else { return 0 }
+    pe.u32_at(rva) ?? 0
+}
+
+pub fn Pe.load_config(pe: Pe) -> Option<LoadConfig> fails { PeError } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+    if dir.rva == 0 { return .None }
+    let d = dir.rva
+    let size = pe.u32_at(d)?
+    .Some(LoadConfig {
+        size
+        security_cookie_va: read_lc_u64(pe, d, size, 0x58)
+        guard_cf_check_function_pointer_va: read_lc_u64(pe, d, size, 0x70)
+        guard_cf_dispatch_function_pointer_va: read_lc_u64(pe, d, size, 0x78)
+        guard_flags: read_lc_u32(pe, d, size, 0x90)
+        volatile_metadata_va: read_lc_u64(pe, d, size, 0x100)
+    })
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn parse_volatile_metadata_impl(pe: Pe, mapped_base: Option<u64>) -> Option<VolatileMetadata> fails { PeError } {
+    let .Some(lc) = pe.load_config()? else { return .None }
+    if lc.volatile_metadata_va == 0 { return .None }
+    let vm_rva: u32 = match (try pe_va_to_rva(pe, lc.volatile_metadata_va)) {
+        .Ok(r) => r
+        .Err(_) => {
+            if pe.layout == .Mapped && mapped_base is .Some(base) && lc.volatile_metadata_va >= base {
+                let rel = lc.volatile_metadata_va - base
+                if rel < pe.data.len() && rel <= std.u32.MAX_U64 {
+                    rel.to_u32()
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        }
+    }
+    let .Ok(hdr) = try pe.bytes_at(vm_rva, 24) else { return .None }
+    let vm_size = rd_u32(hdr, 0)?
+    if vm_size < 24 { return .None }
+    let version = rd_u32(hdr, 4)?
+    let access_rva = rd_u32(hdr, 8)?
+    let access_size = rd_u32(hdr, 12)?
+    let range_rva = rd_u32(hdr, 16)?
+    let range_size = rd_u32(hdr, 20)?
+
+    let ranges: Vec<VolatileRange> = []
+    if range_rva != 0 && range_size >= 8 {
+        if (range_size % 8) != 0 { return .None }
+        let .Ok(rbytes) = try pe.bytes_at(range_rva, range_size.to_u64()) else { return .None }
+        let count = (range_size / 8).to_u64()
+        let raw_ranges: Vec<VolatileRange> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let start_rva = rd_u32(rbytes, i * 8)?
+            let len = rd_u32(rbytes, i * 8 + 4)?
+            if len == 0 { continue }
+            let end_rva = std.u32.saturating_add(start_rva, len)
+            if end_rva > start_rva {
+                raw_ranges.push(VolatileRange { start_rva, end_rva })
+            }
+        }
+        raw_ranges.sort_unstable_by { a, b =>
+            let c = cmp_u32(a.start_rva, b.start_rva)
+            if c == .Equal { cmp_u32(a.end_rva, b.end_rva) } else { c }
+        }
+        ranges.reserve(raw_ranges.len())
+        for r in raw_ranges {
+            if !ranges.is_empty() {
+                let last = ranges.len() - 1
+                if r.start_rva <= ranges[last].end_rva {
+                    if r.end_rva > ranges[last].end_rva {
+                        ranges[last].end_rva = r.end_rva
+                    }
+                    continue
+                }
+            }
+            ranges.push(r)
+        }
+    }
+
+    let access_rvas: Vec<u32> = []
+    if access_rva != 0 && access_size >= 4 {
+        if (access_size % 4) != 0 { return .None }
+        let .Ok(abytes) = try pe.bytes_at(access_rva, access_size.to_u64()) else { return .None }
+        let count = (access_size / 4).to_u64()
+        access_rvas.reserve(count)
+        for i in 0u64..count {
+            access_rvas.push(rd_u32(abytes, i * 4)?)
+        }
+        access_rvas.sort_unstable()
+        access_rvas.dedup()
+    }
+
+    .Some(VolatileMetadata { version, ranges: move ranges, access_rvas: move access_rvas })
+}
+
+/// Parse `IMAGE_VOLATILE_METADATA` referenced by
+/// `IMAGE_LOAD_CONFIG_DIRECTORY64.VolatileMetadataPointer` (`+0x100`), if present.
+/// Resolves `VolatileMetadataPointer` against the preferred `headers.image_base`.
+/// For an already-relocated mapped image, call `volatile_metadata_at_base`.
+pub fn Pe.volatile_metadata(pe: Pe) -> Option<VolatileMetadata> fails { PeError } {
+    parse_volatile_metadata_impl(pe, .None)?
+}
+
+/// Like `volatile_metadata`, but when `pe.layout() == Layout.Mapped` and
+/// `VolatileMetadataPointer` falls outside `[image_base, image_base + size_of_image)`,
+/// falls back to resolving it relative to `mapped_base`.
+pub fn Pe.volatile_metadata_at_base(pe: Pe, mapped_base: u64) -> Option<VolatileMetadata> fails { PeError } {
+    parse_volatile_metadata_impl(pe, .Some(mapped_base))?
+}
+
+// ---------------------------------------------------------------- CLR / .NET
+
+/// Parse `IMAGE_COR20_HEADER` (`IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR`, index 14)
+/// if this PE is a `.NET` / CLR / Mono assembly.
+pub fn Pe.clr_header(pe: Pe) -> Option<ClrHeader> fails { PeError } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
+    if dir.rva == 0 || dir.size < 72 { return .None }
+    let b = pe.bytes_at(dir.rva, 72)?
+    .Some(ClrHeader.from_bytes(b)?)
+}
+
+/// Parse the ECMA-335 `BSJB` metadata root pointed to by `IMAGE_COR20_HEADER.MetaData`.
+pub fn Pe.clr_metadata(pe: Pe) -> Option<ClrMetadata> fails { PeError } {
+    let .Some(clr) = pe.clr_header()? else { return .None }
+    if clr.metadata.rva == 0 || clr.metadata.size < 16 { return .None }
+    let .Some(off) = pe.rva_to_offset(clr.metadata.rva) else { return .None }
+    let capped = std.num.min(clr.metadata.size.to_u64(), 4096)
+    let avail = std.num.min(capped, pe.data.len() - off)
+    let slice = rd_slice(pe.data, off, avail)?
+    .Some(ClrMetadata.from_bytes(slice)?)
+}
+
+// ---------------------------------------------------------------- free helpers
+
+/// Find the `RUNTIME_FUNCTION` containing `rva` in a table sorted by begin RVA.
+pub fn find_runtime_function(table: [RuntimeFunction], rva: u32) -> Option<RuntimeFunction> {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if table[mid].begin_rva <= rva {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { return .None }
+    let f = table[lo - 1]
+    if rva < f.end_rva { .Some(f) } else { .None }
+}
+
+/// Apply base relocations to a mapped image in-place.
+///
+/// `image` must be the full mapped image (offset == RVA); `delta` is
+/// `actual_base - preferred_base`.
+pub fn apply_relocations(mut image: [u8], relocs: [BaseReloc], delta: i64) -> u64 fails { PeError } {
+    let n: u64 = 0
+    for r in relocs {
+        let o = r.rva.to_u64()
+        if r.kind == pe_image.consts.IMAGE_REL_BASED_ABSOLUTE {
+            continue
+        } else if r.kind == pe_image.consts.IMAGE_REL_BASED_HIGH {
+            let cur = rd_u16(image, o)?
+            let v = std.u16.wrapping_add(cur, (delta.to_u32() >> 16).to_u16())
+            wr_u16(mut image, o, v)?
+        } else if r.kind == pe_image.consts.IMAGE_REL_BASED_LOW {
+            let cur = rd_u16(image, o)?
+            let v = std.u16.wrapping_add(cur, delta.to_u16())
+            wr_u16(mut image, o, v)?
+        } else if r.kind == pe_image.consts.IMAGE_REL_BASED_HIGHLOW {
+            let cur = rd_u32(image, o)?
+            let v = std.u32.wrapping_add(cur, delta.to_u32())
+            wr_u32(mut image, o, v)?
+        } else if r.kind == pe_image.consts.IMAGE_REL_BASED_HIGHADJ {
+            let hi = rd_u16(image, o)?
+            let a1 = std.u32.wrapping_add(hi.to_u32() << 16, r.addend.to_i32().to_u32())
+            let a2 = std.u32.wrapping_add(a1, delta.to_u32())
+            let adjusted = std.u32.wrapping_add(a2, 0x8000u32)
+            wr_u16(mut image, o, (adjusted >> 16).to_u16())?
+        } else if r.kind == pe_image.consts.IMAGE_REL_BASED_DIR64 {
+            let cur = rd_u64(image, o)?
+            let v = std.u64.wrapping_add(cur, delta.to_u64())
+            wr_u64(mut image, o, v)?
+        } else {
+            fail .UnsupportedRelocKind { kind: r.kind, rva: r.rva }
+        }
+        n += 1
+    }
+    n
+}
+
+/// Normalize a DLL name for comparison: lowercase ASCII, strip directory, ensure
+/// `.dll` extension when none is given (`LoadLibrary` semantics).
+pub fn normalize_dll_name(name: str) -> str {
+    let raw: [u8] = name
+    let start: u64 = 0
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '\\' || b == '/' {
+            start = i + 1
+        }
+    }
+    let base_len = raw.len() - start
+    let out = std.bytes.Bytes.with_capacity(base_len + 4)
+    let has_dot = false
+    for i in start..raw.len() {
+        let b = raw[i]
+        if b == '.' { has_dot = true }
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if !has_dot {
+        out.push_str(".dll")
+    } else if base_len > 0 && raw[raw.len() - 1] == '.' {
+        out.truncate(out.len() - 1)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

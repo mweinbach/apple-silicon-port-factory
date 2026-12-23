@@ -1,0 +1,169 @@
+namespace pe_image
+
+/// Error returned when a file is structurally recognized as a PE image, but is
+/// not a 64-bit AMD64 PE32+ image (for example, a 32-bit PE32 `0x10b` DLL or a
+/// non-AMD64 PE32+ image such as ARM64 `0xaa64`).
+@derive(Copy, Eq)
+pub struct WrongArchError {
+    pub machine: u16
+    pub magic: u16
+}
+
+/// Typed failure returned by PE parsing, relocation, and CLR inspection routines.
+@derive(Copy, Eq)
+pub enum PeError {
+    /// Missing or truncated `MZ` DOS header.
+    InvalidDosHeader
+    /// `e_lfanew` overlaps the 64-byte DOS header.
+    OverlappingPeOffset { offset: u64 }
+    /// Invalid `PE\0\0` NT signature.
+    InvalidPeSignature { signature: u32 }
+    /// A PE header or section table is truncated before its required end.
+    TruncatedHeader
+    /// COFF header reports `SizeOfOptionalHeader == 0`.
+    MissingOptionalHeader
+    /// Optional header magic is neither PE32 (`0x010b`) nor PE32+ (`0x020b`).
+    UnsupportedOptionalMagic { magic: u16 }
+    /// Structurally recognized PE image that is not 64-bit AMD64 PE32+.
+    WrongArch(WrongArchError)
+    /// Invalid indirect COFF section name or out-of-bounds/unterminated string table entry.
+    InvalidSectionName
+    /// Integer overflow while computing an offset, RVA, or size.
+    Overflow
+    /// Read or write range extends past the backing buffer.
+    OutOfBounds { offset: u64 }
+    /// RVA is not backed by file data (unmapped or inside a section's zero-filled tail).
+    UnmappedRva { rva: u32 }
+    /// Virtual address lies outside `[image_base, image_base + size_of_image)`.
+    VaOutsideImage { va: u64 }
+    /// `IMAGE_REL_BASED_HIGHADJ` entry is missing its companion 16-bit addend slot.
+    TruncatedRelocHighAdj { offset: u32 }
+    /// Base relocation entry uses an unsupported relocation type.
+    UnsupportedRelocKind { kind: u8, rva: u32 }
+    /// Delay-load import descriptor uses legacy VA-based addressing (`attributes & 1 == 0`).
+    UnsupportedVaDelayImport
+    /// `IMAGE_COR20_HEADER` is shorter than 72 bytes.
+    TruncatedClrHeader { len: u64 }
+    /// CLR metadata root is truncated or its version string exceeds the buffer.
+    TruncatedClrMetadata
+    /// CLR metadata root signature is not `"BSJB"` (`0x424a5342`).
+    InvalidClrMetadataSignature { signature: u32 }
+}
+
+priv fn push_hex_min(mut s: str, value: u64) {
+    if value == 0 {
+        s.push("0")
+        return
+    }
+    let tmp: str = ""
+    std.text.push_hex_u64(mut tmp, value, 16)
+    let raw: [u8] = tmp
+    let i: u64 = 0
+    while i < raw.len() && raw[i] == '0' {
+        i += 1
+    }
+    let trimmed: view str = tmp[i..]
+    s.push(trimmed)
+}
+
+pub fn WrongArchError.to_string(err: WrongArchError) -> str {
+    let s: str = ""
+    if err.magic != pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+        s.push("not a PE32+ image (magic 0x")
+        push_hex_min(mut s, err.magic.to_u64())
+        s.push(", machine 0x")
+        push_hex_min(mut s, err.machine.to_u64())
+        s.push(")")
+    } else {
+        s.push("unsupported machine 0x")
+        push_hex_min(mut s, err.machine.to_u64())
+        s.push(" (expected AMD64 0x")
+        push_hex_min(mut s, pe_image.consts.IMAGE_FILE_MACHINE_AMD64.to_u64())
+        s.push(")")
+    }
+    s
+}
+
+impl std.Show for WrongArchError {
+    fn show(x: WrongArchError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Extract `WrongArchError` from a `PeError` when it is `PeError.WrongArch`.
+pub fn wrong_arch_error(err: PeError) -> Option<WrongArchError> {
+    match err {
+        .WrongArch(w) => .Some(w)
+        _ => .None
+    }
+}
+
+pub fn PeError.to_string(err: PeError) -> str {
+    let s: str = ""
+    match err {
+        .InvalidDosHeader => s.push("PE header: missing or truncated MZ DOS header")
+        .OverlappingPeOffset { offset } => {
+            s.push("PE header: e_lfanew (0x")
+            push_hex_min(mut s, offset)
+            s.push(") overlaps DOS header")
+        }
+        .InvalidPeSignature { signature } => {
+            s.push("PE header: invalid PE signature 0x")
+            std.text.push_hex_u64(mut s, signature.to_u64(), 8)
+        }
+        .TruncatedHeader => s.push("PE header: truncated header or section table")
+        .MissingOptionalHeader => s.push("PE has no optional header")
+        .UnsupportedOptionalMagic { magic } => {
+            s.push("PE header: unsupported optional header magic 0x")
+            std.text.push_hex_u64(mut s, magic.to_u64(), 4)
+        }
+        .WrongArch(w) => s.push(w.to_string())
+        .InvalidSectionName => s.push("PE section table: invalid indirect section name")
+        .Overflow => s.push("PE offset or size overflow")
+        .OutOfBounds { offset } => {
+            s.push("read out of bounds at 0x")
+            push_hex_min(mut s, offset)
+        }
+        .UnmappedRva { rva } => {
+            s.push("rva 0x")
+            push_hex_min(mut s, rva.to_u64())
+            s.push(" not backed by file data")
+        }
+        .VaOutsideImage { va } => {
+            s.push("VA 0x")
+            push_hex_min(mut s, va)
+            s.push(" outside image")
+        }
+        .TruncatedRelocHighAdj { offset } => {
+            s.push("truncated IMAGE_REL_BASED_HIGHADJ entry at reloc +0x")
+            push_hex_min(mut s, offset.to_u64())
+        }
+        .UnsupportedRelocKind { kind, rva } => {
+            s.push("unsupported base relocation type ")
+            std.text.push_u64(mut s, kind.to_u64())
+            s.push(" at rva 0x")
+            push_hex_min(mut s, rva.to_u64())
+        }
+        .UnsupportedVaDelayImport => {
+            s.push("VA-based (attributes=0) delay import descriptor unsupported")
+        }
+        .TruncatedClrHeader { len } => {
+            s.push("IMAGE_COR20_HEADER too short (")
+            std.text.push_u64(mut s, len)
+            s.push(" < 72 bytes)")
+        }
+        .TruncatedClrMetadata => s.push("CLR metadata root truncated")
+        .InvalidClrMetadataSignature { signature } => {
+            s.push("invalid CLR metadata signature 0x")
+            std.text.push_hex_u64(mut s, signature.to_u64(), 8)
+            s.push(" (expected BSJB 0x424a5342)")
+        }
+    }
+    s
+}
+
+impl std.Show for PeError {
+    fn show(x: PeError, mut s: str) {
+        s.push(x.to_string())
+    }
+}

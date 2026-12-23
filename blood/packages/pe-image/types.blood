@@ -1,0 +1,381 @@
+namespace pe_image
+
+/// How the bytes handed to `Pe` are laid out.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// Raw file on disk: RVAs must be translated through the section table.
+    File
+    /// Already mapped image: offset == RVA.
+    Mapped
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct DataDirectory {
+    pub rva: u32 = 0
+    pub size: u32 = 0
+}
+
+@derive(Eq, Show)
+pub struct Section {
+    pub name: str
+    pub rva: u32
+    pub virtual_size: u32
+    pub raw_offset: u32
+    pub raw_size: u32
+    pub characteristics: u32
+}
+
+pub fn Section.is_exec(s: Section) -> bool {
+    (s.characteristics & pe_image.consts.IMAGE_SCN_MEM_EXECUTE) != 0
+}
+
+pub fn Section.is_write(s: Section) -> bool {
+    (s.characteristics & pe_image.consts.IMAGE_SCN_MEM_WRITE) != 0
+}
+
+pub fn Section.is_read(s: Section) -> bool {
+    (s.characteristics & pe_image.consts.IMAGE_SCN_MEM_READ) != 0
+}
+
+/// Size the section occupies in memory (virtual size, or raw size when the
+/// linker left virtual size zero).
+pub fn Section.mem_size(s: Section) -> u32 {
+    if s.virtual_size == 0 { s.raw_size } else { s.virtual_size }
+}
+
+pub fn Section.contains_rva(s: Section, rva: u32) -> bool {
+    if rva < s.rva { return false }
+    let span = std.num.max(s.mem_size(), s.raw_size)
+    (rva - s.rva) < span
+}
+
+/// The interesting fields of the COFF + optional header.
+@derive(Eq)
+pub struct Headers {
+    pub machine: u16
+    pub characteristics: u16
+    pub image_base: u64
+    pub entry_rva: u32
+    pub section_alignment: u32
+    pub file_alignment: u32
+    pub size_of_image: u32
+    pub size_of_headers: u32
+    pub subsystem: u16
+    pub dll_characteristics: u16
+    pub stack_reserve: u64
+    pub stack_commit: u64
+    pub heap_reserve: u64
+    pub heap_commit: u64
+    pub major_os_version: u16
+    pub minor_os_version: u16
+    pub data_dirs: [DataDirectory; 16]
+}
+
+pub fn Headers.is_dll(h: Headers) -> bool {
+    (h.characteristics & pe_image.consts.IMAGE_FILE_DLL) != 0
+}
+
+pub fn Headers.relocs_stripped(h: Headers) -> bool {
+    (h.characteristics & pe_image.consts.IMAGE_FILE_RELOCS_STRIPPED) != 0
+}
+
+/// Return data directory `idx`, or an empty `DataDirectory` when `idx >= 16`.
+pub fn Headers.dir(h: Headers, idx: u64) -> DataDirectory {
+    if idx >= 16 { return DataDirectory { rva: 0, size: 0 } }
+    h.data_dirs[idx]
+}
+
+@derive(Eq, Hash)
+pub enum ImportName {
+    Name { hint: u16, name: str }
+    Ordinal(u16)
+}
+
+pub fn ImportName.to_string(n: ImportName) -> str {
+    match n {
+        .Name { name, .. } => name.clone()
+        .Ordinal(o) => "#$o"
+    }
+}
+
+impl std.Show for ImportName {
+    fn show(x: ImportName, mut s: str) {
+        match x {
+            .Name { name, .. } => s.push(name)
+            .Ordinal(o) => {
+                s.push("#")
+                std.text.push_u64(mut s, o.to_u64())
+            }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct ImportEntry {
+    pub name: ImportName
+    /// RVA of the IAT slot the loader must fill.
+    pub iat_rva: u32
+}
+
+/// `ImgDelayDescr` (delayimp.h).
+@derive(Copy, Default, Eq, Show)
+pub struct DelayDescriptor {
+    pub attributes: u32 = 0
+    pub dll_name_rva: u32 = 0
+    pub module_handle_rva: u32 = 0
+    pub iat_rva: u32 = 0
+    pub int_rva: u32 = 0
+    pub bound_iat_rva: u32 = 0
+    pub unload_iat_rva: u32 = 0
+    pub timestamp: u32 = 0
+}
+
+@derive(Eq, Show)
+pub struct ImportDll {
+    pub dll: str
+    pub entries: Vec<ImportEntry>
+    /// `.Some` for delay-load imports.
+    pub delay: Option<DelayDescriptor>
+}
+
+@derive(Eq, Show)
+pub enum ExportTarget {
+    Rva(u32)
+    /// `"OTHERDLL.Function"` or `"OTHERDLL.#12"`.
+    Forwarder(str)
+}
+
+@derive(Eq, Show)
+pub struct Export {
+    /// Biased ordinal (what `GetProcAddress(h, MAKEINTRESOURCE(n))` takes).
+    pub ordinal: u32
+    pub name: Option<str>
+    pub target: ExportTarget
+}
+
+/// Borrowed nearest-export match returned by `Exports.nearest`.
+@derive(Copy)
+pub struct NearestExport {
+    pub name: view str
+    pub rva: u32
+}
+
+pub struct Exports {
+    pub dll_name: str
+    pub ordinal_base: u32
+    pub entries: Vec<Export>
+    priv by_name: Map<str, u64>
+    priv by_ordinal: Map<u32, u64>
+}
+
+pub fn Exports.empty() -> Exports {
+    Exports {
+        dll_name: ""
+        ordinal_base: 0
+        entries: []
+        by_name: Map.new()
+        by_ordinal: Map.new()
+    }
+}
+
+pub fn Exports.by_name(ex: Exports, name: str) -> Option<view Export> from { ex } {
+    if ex.by_name.get_view_str(name) is .Some(idx) {
+        ex.entries.get_view(idx)
+    } else {
+        .None
+    }
+}
+
+pub fn Exports.by_ordinal(ex: Exports, ordinal: u32) -> Option<view Export> from { ex } {
+    if ex.by_ordinal.get_view(ordinal) is .Some(idx) {
+        ex.entries.get_view(idx)
+    } else {
+        .None
+    }
+}
+
+pub fn Exports.lookup(ex: Exports, name: ImportName) -> Option<view Export> from { ex } {
+    match name {
+        .Name { name: sym, .. } => ex.by_name(sym)
+        .Ordinal(o) => ex.by_ordinal(o.to_u32())
+    }
+}
+
+/// Nearest named export at or below `rva` (for symbolizing addresses).
+pub fn Exports.nearest(ex: Exports, rva: u32) -> Option<NearestExport> from { ex } {
+    let best_idx: Option<u64> = .None
+    let best_rva: u32 = 0
+    for i in 0u64..ex.entries.len() {
+        let e = ex.entries[i]
+        if e.name is .Some(_) && e.target is .Rva(r) && r <= rva {
+            if best_idx.is_none() || r > best_rva {
+                best_idx = .Some(i)
+                best_rva = r
+            }
+        }
+    }
+    if best_idx is .Some(idx) {
+        if ex.entries[idx].name is .Some(n) {
+            return .Some(NearestExport { name: n, rva: best_rva })
+        }
+    }
+    .None
+}
+
+/// `IMAGE_TLS_DIRECTORY64`. Addresses are VAs relative to the *preferred*
+/// image base as stored in the file (they are covered by base relocations).
+@derive(Copy, Default, Eq, Show)
+pub struct TlsDirectory {
+    pub start_raw_data_va: u64 = 0
+    pub end_raw_data_va: u64 = 0
+    pub index_va: u64 = 0
+    pub callbacks_va: u64 = 0
+    pub size_of_zero_fill: u32 = 0
+    pub characteristics: u32 = 0
+}
+
+pub fn TlsDirectory.template_size(t: TlsDirectory) -> u64 {
+    std.u64.saturating_sub(t.end_raw_data_va, t.start_raw_data_va)
+}
+
+pub fn TlsDirectory.block_size(t: TlsDirectory) -> u64 {
+    std.u64.saturating_add(t.template_size(), t.size_of_zero_fill.to_u64())
+}
+
+/// `RUNTIME_FUNCTION` from `.pdata`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct RuntimeFunction {
+    pub begin_rva: u32
+    pub end_rva: u32
+    pub unwind_rva: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct BaseReloc {
+    pub rva: u32
+    pub kind: u8
+    /// Signed 16-bit low-word adjustment carried by the companion slot of
+    /// `IMAGE_REL_BASED_HIGHADJ` (always 0 for other relocation types).
+    pub addend: i16
+}
+
+/// Subset of `IMAGE_LOAD_CONFIG_DIRECTORY64` the loader cares about.
+@derive(Copy, Default, Eq, Show)
+pub struct LoadConfig {
+    pub size: u32 = 0
+    pub security_cookie_va: u64 = 0
+    pub guard_cf_check_function_pointer_va: u64 = 0
+    pub guard_cf_dispatch_function_pointer_va: u64 = 0
+    pub guard_flags: u32 = 0
+    /// `IMAGE_LOAD_CONFIG_DIRECTORY64.VolatileMetadataPointer` (`+0x100`), if present.
+    pub volatile_metadata_va: u64 = 0
+}
+
+/// One compiler-certified code RVA range `[start_rva, end_rva)` from
+/// `IMAGE_VOLATILE_METADATA::VolatileInfoRangeTable`.
+@derive(Copy, Eq, Show)
+pub struct VolatileRange {
+    pub start_rva: u32
+    pub end_rva: u32
+}
+
+/// Parsed PE `IMAGE_VOLATILE_METADATA` table (`VolatileMetadataPointer`).
+///
+/// Within any range in `ranges`, the compiler (`/volatileMetadata`) certifies
+/// that memory accesses NOT listed in `access_rvas` (and not explicit `LOCK`/fence
+/// instructions) are non-volatile/non-atomic and do not require x86 TSO acquire/release
+/// ordering on weakly-ordered architectures.
+@derive(Eq, Show)
+pub struct VolatileMetadata {
+    pub version: u32
+    /// Sorted, non-overlapping covered code RVA half-open ranges `[start_rva, end_rva)`.
+    pub ranges: Vec<VolatileRange>
+    /// Sorted, deduplicated instruction RVAs that perform volatile/atomic memory accesses.
+    pub access_rvas: Vec<u32>
+}
+
+pub fn VolatileMetadata.empty() -> VolatileMetadata {
+    VolatileMetadata { version: 0, ranges: [], access_rvas: [] }
+}
+
+/// True if no covered code ranges are present.
+pub fn VolatileMetadata.is_empty(vm: VolatileMetadata) -> bool {
+    vm.ranges.is_empty()
+}
+
+/// True if instruction `rva` lies inside a compiler-certified covered range.
+pub fn VolatileMetadata.in_covered_range(vm: VolatileMetadata, rva: u32) -> bool {
+    let lo: u64 = 0
+    let hi = vm.ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if vm.ranges[mid].start_rva <= rva {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo > 0 && rva < vm.ranges[lo - 1].end_rva
+}
+
+/// True if instruction `rva` is explicitly listed in `VolatileAccessTable`.
+pub fn VolatileMetadata.is_volatile_access(vm: VolatileMetadata, rva: u32) -> bool {
+    let lo: u64 = 0
+    let hi = vm.access_rvas.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = vm.access_rvas[mid]
+        if v == rva {
+            return true
+        } else if v < rva {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// True if TSO ordering may be safely elided for a non-`LOCK` access at `rva`:
+/// inside a covered range AND not listed in `VolatileAccessTable`.
+pub fn VolatileMetadata.can_elide_tso(vm: VolatileMetadata, rva: u32) -> bool {
+    vm.in_covered_range(rva) && !vm.is_volatile_access(rva)
+}
+
+/// Result of a fast header-only PE architecture probe.
+@derive(Copy, Eq, Show)
+pub enum PeArchProbe {
+    /// Valid 64-bit AMD64 PE32+ (`Machine == 0x8664`, `Magic == 0x20b`).
+    Amd64Pe32Plus
+    /// Valid PE header, but wrong architecture (PE32 `0x10b`, ROM `0x107`, or non-AMD64 `Machine`).
+    WrongArch(WrongArchError)
+    /// Not a PE image (missing `MZ`/`PE\0\0`, truncated headers, or missing/unknown optional header).
+    NotPe
+}
+
+/// Unwind info header (`UNWIND_INFO`) — used by the exception/unwind code.
+@derive(Copy, Eq, Show)
+pub struct UnwindInfoHeader {
+    pub version: u8
+    pub flags: u8
+    pub size_of_prolog: u8
+    pub count_of_codes: u8
+    pub frame_register: u8
+    pub frame_offset: u8
+}
+
+pub fn UnwindInfoHeader.parse(b: [u8]) -> Option<UnwindInfoHeader> {
+    let .Ok(b0) = try port_bytes.read_u8(b, 0) else { return .None }
+    let .Ok(b1) = try port_bytes.read_u8(b, 1) else { return .None }
+    let .Ok(b2) = try port_bytes.read_u8(b, 2) else { return .None }
+    let .Ok(b3) = try port_bytes.read_u8(b, 3) else { return .None }
+    .Some(UnwindInfoHeader {
+        version: b0 & 7u8
+        flags: b0 >> 3
+        size_of_prolog: b1
+        count_of_codes: b2
+        frame_register: b3 & 0x0Fu8
+        frame_offset: b3 >> 4
+    })
+}

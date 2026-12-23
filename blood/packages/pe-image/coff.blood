@@ -1,0 +1,263 @@
+namespace pe_image
+
+priv const SIZEOF_DOS_HEADER: u64 = 0x40
+priv const SIZEOF_COFF_HEADER: u64 = 20
+priv const SIZEOF_SECTION_HEADER: u64 = 40
+priv const SIZEOF_COFF_SYMBOL: u64 = 18
+priv const DOS_SIGNATURE_MZ: u16 = 0x5A4D
+priv const PE_SIGNATURE: u32 = 0x0000_4550
+
+@derive(Copy)
+priv struct ParsedCoff {
+    machine: u16
+    number_of_sections: u16
+    pointer_to_symbol_table: u32
+    number_of_symbols: u32
+    size_of_optional_header: u16
+    characteristics: u16
+    opt_off: u64
+    opt_magic: Option<u16>
+}
+
+priv fn add_u32(a: u32, b: u32) -> u32 fails { PeError } {
+    try { port_bytes.checked_add_u32(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn mul_u32(a: u32, b: u32) -> u32 fails { PeError } {
+    try { port_bytes.checked_mul_u32(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn add_u64(a: u64, b: u64) -> u64 fails { PeError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn mul_u64(a: u64, b: u64) -> u64 fails { PeError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn rd_slice(d: [u8], o: u64, len: u64) -> [u8] from { d } fails { PeError } {
+    try { port_bytes.read_slice(d, o, len)? } catch {
+        port_bytes.BytesError.Overflow => fail .Overflow
+        _ => fail .OutOfBounds { offset: o }
+    }
+}
+
+priv fn rd_u16(d: [u8], o: u64) -> u16 fails { PeError } {
+    try { port_bytes.read_u16_le(d, o)? } catch {
+        port_bytes.BytesError.Overflow => fail .Overflow
+        _ => fail .OutOfBounds { offset: o }
+    }
+}
+
+priv fn rd_u32(d: [u8], o: u64) -> u32 fails { PeError } {
+    try { port_bytes.read_u32_le(d, o)? } catch {
+        port_bytes.BytesError.Overflow => fail .Overflow
+        _ => fail .OutOfBounds { offset: o }
+    }
+}
+
+priv fn rd_u64(d: [u8], o: u64) -> u64 fails { PeError } {
+    try { port_bytes.read_u64_le(d, o)? } catch {
+        port_bytes.BytesError.Overflow => fail .Overflow
+        _ => fail .OutOfBounds { offset: o }
+    }
+}
+
+priv fn wr_u16(mut d: [u8], o: u64, v: u16) fails { PeError } {
+    try { port_bytes.write_u16_le(mut d, o, v)? } catch {
+        port_bytes.BytesError.Overflow => fail .Overflow
+        _ => fail .OutOfBounds { offset: o }
+    }
+}
+
+priv fn wr_u32(mut d: [u8], o: u64, v: u32) fails { PeError } {
+    try { port_bytes.write_u32_le(mut d, o, v)? } catch {
+        port_bytes.BytesError.Overflow => fail .Overflow
+        _ => fail .OutOfBounds { offset: o }
+    }
+}
+
+priv fn wr_u64(mut d: [u8], o: u64, v: u64) fails { PeError } {
+    try { port_bytes.write_u64_le(mut d, o, v)? } catch {
+        port_bytes.BytesError.Overflow => fail .Overflow
+        _ => fail .OutOfBounds { offset: o }
+    }
+}
+
+priv fn rd_hdr_u16(d: [u8], o: u64) -> u16 fails { PeError } {
+    try { rd_u16(d, o)? } catch {
+        PeError.Overflow => fail .Overflow
+        _ => fail .TruncatedHeader
+    }
+}
+
+priv fn rd_hdr_u32(d: [u8], o: u64) -> u32 fails { PeError } {
+    try { rd_u32(d, o)? } catch {
+        PeError.Overflow => fail .Overflow
+        _ => fail .TruncatedHeader
+    }
+}
+
+priv fn parse_coff(data: [u8]) -> ParsedCoff fails { PeError } {
+    if data.len() < SIZEOF_DOS_HEADER { fail .InvalidDosHeader }
+    if rd_u16(data, 0)? != DOS_SIGNATURE_MZ { fail .InvalidDosHeader }
+    let pe_off = rd_u32(data, 0x3C)?.to_u64()
+    if pe_off < SIZEOF_DOS_HEADER { fail .OverlappingPeOffset { offset: pe_off } }
+    let sig = rd_hdr_u32(data, pe_off)?
+    if sig != PE_SIGNATURE { fail .InvalidPeSignature { signature: sig } }
+    let coff_off = add_u64(pe_off, 4)?
+    let opt_off = add_u64(coff_off, SIZEOF_COFF_HEADER)?
+    if opt_off > data.len() { fail .TruncatedHeader }
+    let size_of_optional_header = rd_hdr_u16(data, coff_off + 16)?
+    let opt_magic: Option<u16> = if size_of_optional_header > 0 {
+        let magic = rd_hdr_u16(data, opt_off)?
+        let is_pe32 = magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC
+        let is_pe64 = magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC
+        if !is_pe32 && !is_pe64 {
+            fail .UnsupportedOptionalMagic { magic }
+        }
+        let min_opt: u64 = if is_pe64 { 112 } else { 96 }
+        let opt_end = add_u64(opt_off, min_opt)?
+        if opt_end > data.len() { fail .TruncatedHeader }
+        .Some(magic)
+    } else {
+        .None
+    }
+    ParsedCoff {
+        machine: rd_hdr_u16(data, coff_off)?
+        number_of_sections: rd_hdr_u16(data, coff_off + 2)?
+        pointer_to_symbol_table: rd_hdr_u32(data, coff_off + 8)?
+        number_of_symbols: rd_hdr_u32(data, coff_off + 12)?
+        size_of_optional_header
+        characteristics: rd_hdr_u16(data, coff_off + 18)?
+        opt_off
+        opt_magic
+    }
+}
+
+priv fn decode_coff_b64_offset(raw: [u8]) -> Option<u64> {
+    let end = std.bytes.find_byte(raw, 0, raw.len(), 0u8)
+    let acc: u64 = 0
+    for i in 0u64..end {
+        let b = raw[i]
+        let d: u64 = if b >= 'A' && b <= 'Z' {
+            (b - 'A').to_u64()
+        } else if b >= 'a' && b <= 'z' {
+            (b - 'a').to_u64() + 26
+        } else if b >= '0' && b <= '9' {
+            (b - '0').to_u64() + 52
+        } else if b == '+' {
+            62
+        } else if b == '/' {
+            63
+        } else {
+            return .None
+        }
+        let shifted = try port_bytes.checked_mul_u64(acc, 64)
+        let .Ok(hi) = shifted else { return .None }
+        let added = try port_bytes.checked_add_u64(hi, d)
+        let .Ok(next) = added else { return .None }
+        acc = next
+    }
+    .Some(acc)
+}
+
+priv fn parse_ascii_dec_u64(raw: [u8]) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        let .Ok(mul) = try port_bytes.checked_mul_u64(acc, 10) else { return .None }
+        let .Ok(next) = try port_bytes.checked_add_u64(mul, digit) else { return .None }
+        acc = next
+    }
+    .Some(acc)
+}
+
+priv fn parse_section_name(data: [u8], raw: [u8], strtab_off: u64) -> str fails { PeError } {
+    if raw.len() == 8 && raw[0] == '/' && strtab_off != 0 {
+        let idx: u64 = if raw[1] == '/' {
+            let .Some(v) = decode_coff_b64_offset(raw[2..8]) else { fail .InvalidSectionName }
+            v
+        } else {
+            let tail = raw[1..8]
+            let end = std.bytes.find_byte(tail, 0, tail.len(), 0u8)
+            let .Some(v) = parse_ascii_dec_u64(tail[..end]) else { fail .InvalidSectionName }
+            v
+        }
+        let start = add_u64(strtab_off, idx)?
+        return try { port_bytes.read_cstr_lossy(data, start)? } catch {
+            _ => fail .InvalidSectionName
+        }
+    }
+    let nul = std.bytes.find_byte(raw, 0, raw.len(), 0u8)
+    std.text.from_utf8_lossy(raw[..nul])
+}
+
+priv fn parse_sections(data: [u8], coff: ParsedCoff) -> Vec<Section> fails { PeError } {
+    let nsections = coff.number_of_sections.to_u64()
+    let start = add_u64(coff.opt_off, coff.size_of_optional_header.to_u64())?
+    let total = mul_u64(nsections, SIZEOF_SECTION_HEADER)?
+    let end = add_u64(start, total)?
+    if end > data.len() { fail .TruncatedHeader }
+    let strtab_off: u64 = if coff.pointer_to_symbol_table != 0 {
+        let sym_bytes = std.u64.saturating_mul(coff.number_of_symbols.to_u64(), SIZEOF_COFF_SYMBOL)
+        std.u64.saturating_add(coff.pointer_to_symbol_table.to_u64(), sym_bytes)
+    } else {
+        0
+    }
+    let sections: Vec<Section> = Vec.with_capacity(nsections)
+    for i in 0u64..nsections {
+        let o = start + i * SIZEOF_SECTION_HEADER
+        let raw_name = rd_slice(data, o, 8)?
+        sections.push(Section {
+            name: parse_section_name(data, raw_name, strtab_off)?
+            virtual_size: rd_u32(data, o + 8)?
+            rva: rd_u32(data, o + 12)?
+            raw_size: rd_u32(data, o + 16)?
+            raw_offset: rd_u32(data, o + 20)?
+            characteristics: rd_u32(data, o + 36)?
+        })
+    }
+    sections
+}
+
+/// Find the index of the first section whose span `[rva, rva + max(raw_size, virtual_size))`
+/// contains `rva` (using overflow-free subtraction).
+priv fn find_section_index(sections: [Section], rva: u32) -> Option<u64> {
+    for i in 0u64..sections.len() {
+        let s = sections[i]
+        let span = std.num.max(s.raw_size, s.virtual_size)
+        if rva >= s.rva && (rva - s.rva) < span {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Overflow-checked RVA-to-file-offset translation for raw on-disk PE bytes.
+/// Returns `.None` when `rva` lies outside headers/sections, inside a section's
+/// zero-filled tail, or past `data_len`.
+priv fn rva_to_file_offset(
+    data_len: u64,
+    size_of_headers: u32,
+    sections: [Section],
+    rva: u32,
+) -> Option<u64> {
+    if rva < size_of_headers {
+        let off = rva.to_u64()
+        return if off < data_len { .Some(off) } else { .None }
+    }
+    let .Some(idx) = find_section_index(sections, rva) else { return .None }
+    let s = sections[idx]
+    let delta = rva - s.rva
+    if delta >= s.raw_size {
+        return .None
+    }
+    let .Ok(off) = try port_bytes.checked_add_u64(s.raw_offset.to_u64(), delta.to_u64()) else {
+        return .None
+    }
+    if off < data_len { .Some(off) } else { .None }
+}
