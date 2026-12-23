@@ -483,12 +483,14 @@ pub const EXP_GET_MAXIMUM_PROCESSOR_COUNT: u32 = 443
 pub const EXP_GET_MAXIMUM_PROCESSOR_GROUP_COUNT: u32 = 444
 pub const EXP_GET_CURRENT_PROCESSOR_NUMBER_EX: u32 = 445
 pub const EXP_OPEN_PROCESS_TOKEN: u32 = 446
+pub const EXP_GET_THREAD_ID: u32 = 447
+pub const EXP_RTL_RESTORE_CONTEXT: u32 = 448
 
 /// Total number of distinct implemented `kernel32`/`kernelbase` exports.
-pub const KERNEL32_EXPORT_COUNT: u32 = 447
+pub const KERNEL32_EXPORT_COUNT: u32 = 449
 
 /// Canonical ordered export names indexed by export ID (`0..KERNEL32_EXPORT_COUNT`).
-pub const KERNEL32_EXPORT_NAMES: [str; 447] = [
+pub const KERNEL32_EXPORT_NAMES: [str; 449] = [
     "VirtualAlloc",
     "VirtualFree",
     "VirtualProtect",
@@ -936,6 +938,8 @@ pub const KERNEL32_EXPORT_NAMES: [str; 447] = [
     "GetMaximumProcessorGroupCount",
     "GetCurrentProcessorNumberEx",
     "OpenProcessToken",
+    "GetThreadId",
+    "RtlRestoreContext",
 ]
 
 /// Look up the numeric export ID for a `kernel32`/`kernelbase` symbol name.
@@ -1669,7 +1673,8 @@ pub fn dispatch_kernel32_by_id(
                 .Return64(1)
             }
         }
-        EXP_SET_THREAD_PRIORITY | EXP_SET_PROCESS_AFFINITY_MASK => .Return64(if args.arg(0) != 0 { 1 } else { 0 })
+        EXP_SET_THREAD_PRIORITY => ret32(set_thread_priority(mut state, args.arg(0), args.i32(1)))
+        EXP_SET_PROCESS_AFFINITY_MASK => .Return64(if args.arg(0) != 0 { 1 } else { 0 })
         EXP_VER_SET_CONDITION_MASK => .Return64(ver_set_condition_mask(args.arg(0), args.u32(1), (args.arg(2) & 0xFFu64).to_u8()))
         EXP_VERIFY_VERSION_INFO_W => ret32(verify_version_info_w(args.arg(0), args.u32(1), args.arg(2)))
         EXP_GET_LONG_PATH_NAME_W => ret32(get_long_path_name_w(nt, args.arg(0), args.arg(1), args.u32(2)))
@@ -1702,7 +1707,8 @@ pub fn dispatch_kernel32_by_id(
             guest_write_opt_u32(args.arg(1), prev)
             .Return64(1)
         }
-        EXP_SET_THREAD_DESCRIPTION | EXP_GET_THREAD_PRIORITY | EXP_SET_CRITSEC_SPIN_COUNT | EXP_GET_CONSOLE_WINDOW => .Return64(0)
+        EXP_GET_THREAD_PRIORITY => reti32(get_thread_priority(state, args.arg(0)))
+        EXP_SET_THREAD_DESCRIPTION | EXP_SET_CRITSEC_SPIN_COUNT | EXP_GET_CONSOLE_WINDOW => .Return64(0)
         EXP_GET_PROCESS_AFFINITY_MASK => {
             let mask = active_proc_mask(clamped_ncpu(nt))
             guest_write_opt_u64(args.arg(1), mask)
@@ -1953,6 +1959,8 @@ pub fn dispatch_kernel32_by_id(
         EXP_OPEN_PROCESS_TOKEN => ret32(open_process_token(
             args.arg(0), args.u32(1), args.arg(2),
         ))
+        EXP_GET_THREAD_ID => ret32(get_thread_id(state, args.arg(0)))
+        EXP_RTL_RESTORE_CONTEXT => rtl_restore_context(args.arg(0), args.arg(1))
         _ => .Unimplemented
     }
 }

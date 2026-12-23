@@ -956,6 +956,40 @@ pub fn rtl_capture_context(
     win32_ntdll.rtl_capture_context(ctx_va)
 }
 
+/// `RtlRestoreContext(ContextRecord, ExceptionRecord)`.
+/// Produces a `K32CallOutcome.Unwind` carrying `ContextRecord` for direct
+/// non-consolidating restores. Returns `.Unimplemented` honestly when
+/// `ContextRecord` is null/unreadable or when `ExceptionRecord` specifies
+/// `STATUS_UNWIND_CONSOLIDATE` (whose callback requires `ntdll`/`port-runner`
+/// bridge-frame dispatch outside `k32`/`nt` locks).
+pub fn rtl_restore_context(
+    ctx_va: u64,
+    exc_rec_va: u64,
+) -> K32CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if ctx_va == 0 {
+        return .Unimplemented
+    }
+    let .Ok(ctx) = (try x86_eh.read_context_raw(ctx_va)) else {
+        return .Unimplemented
+    }
+    if exc_rec_va != 0 {
+        let .Ok(exc) = (try x86_eh.read_exception_record_raw(exc_rec_va)) else {
+            return .Unimplemented
+        }
+        let consolidate_code = win32_abi_core.STATUS_UNWIND_CONSOLIDATE.cast_unsigned()
+        if exc.code == consolidate_code && exc.number_parameters >= 1u32 && exc.information[0] != 0u64 {
+            return .Unimplemented
+        }
+    }
+    .Unwind(win32_ntdll.UnwindTarget {
+        rip: ctx.rip
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        return_value: ctx.gpr[win32_abi_core.RAX]
+        target_frame: ctx.gpr[win32_abi_core.RBP]
+        context_va: ctx_va
+    })
+}
+
 pub fn rtl_unwind_ex(
     mut nt: win32_ntdll.NtdllState,
     target_frame: u64,

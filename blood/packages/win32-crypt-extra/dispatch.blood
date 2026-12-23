@@ -1,12 +1,14 @@
 /// `DllRegistry` export registration and Win64 ABI dispatch for
-/// `win32_crypt_extra` (221 exports across 6 DLLs plus `SecurityFunctionTableA`
+/// `win32_crypt_extra` (219 exports across 6 DLLs plus `SecurityFunctionTableA`
 /// and `SecurityFunctionTableW` synthetic thunks):
 /// - `cryptsp.dll`:   39 exports (`0..39`; also identical to `advapi32.dll` `Crypt*`)
 /// - `dpapi.dll`:      7 exports (`39..46`)
 /// - `msasn1.dll`:    86 exports (`46..132`)
 /// - `schannel.dll`:  42 exports (`132..174`)
-/// - `cryptnet.dll`:  21 exports (`174..195`)
-/// - `credui.dll`:    26 exports (`195..221`)
+/// - `cryptnet.dll`:  19 exports (`174..193`; `I_CryptNetGetUserDsStoreUrl` and
+///                    `I_CryptNetIsConnected` are withheld so `db/wine12_exports.tsv`
+///                    `WineStub` entries raise `STATUS_WINE_STUB`)
+/// - `credui.dll`:    26 exports (`193..219`)
 ///
 /// Follows the workspace `x86_interp.InterpStop.HostCall` convention:
 /// arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, `r9`, and argument `4 + k`
@@ -33,7 +35,7 @@ pub const SCHANNEL_EXPORT_COUNT: u64 = 42
 /// Disjoint from `win32_crypt32`'s `GetUserNameEx{A,W}` entries.
 pub const SCHANNEL_SSPI_FIRST_INDEX: u64 = 132
 pub const SCHANNEL_SSPI_EXPORT_COUNT: u64 = 28
-pub const CRYPTNET_EXPORT_COUNT: u64 = 21
+pub const CRYPTNET_EXPORT_COUNT: u64 = 19
 pub const CREDUI_EXPORT_COUNT: u64 = 26
 
 pub const TOTAL_EXPORT_COUNT: u64 = CRYPTSP_EXPORT_COUNT
@@ -43,14 +45,14 @@ pub const TOTAL_EXPORT_COUNT: u64 = CRYPTSP_EXPORT_COUNT
     + CRYPTNET_EXPORT_COUNT
     + CREDUI_EXPORT_COUNT
 
-/// Exclusive upper bound of the 221 DLL export dispatch slots.
+/// Exclusive upper bound of the 219 DLL export dispatch slots.
 pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STRIDE)
 
 /// Byte offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
 pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
 
-/// Exact case-sensitive export names across all 6 DLLs (indices `0..221`).
-pub const EXPORT_NAMES: [str; 221] = [
+/// Exact case-sensitive export names across all 6 DLLs (indices `0..219`).
+pub const EXPORT_NAMES: [str; 219] = [
     // cryptsp.dll (0..39)
     "CryptAcquireContextA",
     "CryptAcquireContextW",
@@ -229,7 +231,7 @@ pub const EXPORT_NAMES: [str; 221] = [
     "OpenSslPerformanceData",
     "CollectSslPerformanceData",
     "CloseSslPerformanceData",
-    // cryptnet.dll (174..195)
+    // cryptnet.dll (174..193)
     "CryptRetrieveObjectByUrlA",
     "CryptRetrieveObjectByUrlW",
     "CryptGetObjectUrl",
@@ -239,9 +241,7 @@ pub const EXPORT_NAMES: [str; 221] = [
     "CryptCancelAsyncRetrieval",
     "CryptFlushTimeValidObject",
     "CryptGetTimeValidObject",
-    "I_CryptNetGetUserDsStoreUrl",
     "I_CryptNetGetConnectivity",
-    "I_CryptNetIsConnected",
     "I_CryptNetGetHostNameFromUrl",
     "I_CryptNetEnumUrlCacheEntry",
     "CertDllVerifyCTLUsage",
@@ -251,7 +251,7 @@ pub const EXPORT_NAMES: [str; 221] = [
     "LdapProvOpenStore",
     "DllRegisterServer",
     "DllUnregisterServer",
-    // credui.dll (195..221)
+    // credui.dll (193..219)
     "CredUIPromptForCredentialsA",
     "CredUIPromptForCredentialsW",
     "CredUIPromptForWindowsCredentialsA",
@@ -288,13 +288,13 @@ pub enum RegisterError {
     AddressOverflow
 }
 
-/// Return the owning lowercase DLL name for export index `idx` (`0..221`).
+/// Return the owning lowercase DLL name for export index `idx` (`0..219`).
 pub fn dll_name_for_index(idx: u64) -> Option<str> {
     if idx < 39 { return .Some(CRYPTSP_DLL) }
     if idx < 46 { return .Some(DPAPI_DLL) }
     if idx < 132 { return .Some(MSASN1_DLL) }
     if idx < 174 { return .Some(SCHANNEL_DLL) }
-    if idx < 195 { return .Some(CRYPTNET_DLL) }
+    if idx < 193 { return .Some(CRYPTNET_DLL) }
     if idx < TOTAL_EXPORT_COUNT { return .Some(CREDUI_DLL) }
     .None
 }
@@ -350,7 +350,8 @@ pub fn is_dispatch_va(va: u64) -> bool {
     false
 }
 
-/// Register all 221 exports across the 6 DLLs at `base + i * stride`.
+/// Register all 219 exports across the 6 DLLs at `base + i * stride` (leaving
+/// withheld `cryptnet.dll` `db/wine12_exports.tsv` `WineStub` rows untouched).
 /// Validates the entire address span atomically before mutating `reg`.
 pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
@@ -380,7 +381,7 @@ pub fn register_exports_at(
     }
 }
 
-/// Register all 221 exports across the 6 DLLs using `DISPATCH_BASE` and `DISPATCH_STRIDE` (`16`).
+/// Register all 219 exports across the 6 DLLs using `DISPATCH_BASE` and `DISPATCH_STRIDE` (`16`).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
 }
@@ -677,16 +678,14 @@ priv fn dispatch_cryptnet(
         179 | 180 => bool_to_rax(crypt_cancel_async_retrieval(args.rcx))
         181 => bool_to_rax(crypt_flush_time_valid_object(state))
         182 => bool_to_rax(crypt_get_time_valid_object(args.arg(6)))
-        183 => bool_to_rax(i_cryptnet_get_user_ds_store_url(args.rcx, args.rdx))
-        184 => i_cryptnet_get_connectivity(args.rcx).to_u64()
-        185 => bool_to_rax(i_cryptnet_is_connected())
-        186 => bool_to_rax(i_cryptnet_get_host_name_from_url(args.rcx, low_u32(args.rdx), args.r8))
-        187 => bool_to_rax(i_cryptnet_enum_url_cache_entry())
-        188 => bool_to_rax(cert_dll_verify_ctl_usage())
-        189 | 190 => bool_to_rax(crypt_verify_revocation_offline(args.arg(6)))
-        191 => 0u64
-        192 => bool_to_rax(ldap_prov_open_store())
-        193 | 194 => status_to_rax(E_NOTIMPL)
+        183 => i_cryptnet_get_connectivity(args.rcx).to_u64()
+        184 => bool_to_rax(i_cryptnet_get_host_name_from_url(args.rcx, low_u32(args.rdx), args.r8))
+        185 => bool_to_rax(i_cryptnet_enum_url_cache_entry())
+        186 => bool_to_rax(cert_dll_verify_ctl_usage())
+        187 | 188 => bool_to_rax(crypt_verify_revocation_offline(args.arg(6)))
+        189 => 0u64
+        190 => bool_to_rax(ldap_prov_open_store())
+        191 | 192 => status_to_rax(E_NOTIMPL)
         _ => 0u64
     }
 }
@@ -697,22 +696,22 @@ priv fn dispatch_credui(
     args: Win64Args,
 ) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
     match idx {
-        195 | 196 | 197 | 198 | 199 | 200 | 201 => credui_prompt_cancelled().to_u64()
-        202 | 203 => credui_confirm_credentials(args.rcx, low_i32(args.rdx)).to_u64()
-        204 => bool_to_rax(credui_init_controls())
-        205 => credui_parse_user_name_a(args.rcx, args.rdx, low_u32(args.r8), args.r9, low_u32(args.arg(4))).to_u64()
-        206 => credui_parse_user_name_w(args.rcx, args.rdx, low_u32(args.r8), args.r9, low_u32(args.arg(4))).to_u64()
-        207 => bool_to_rax(cred_pack_authentication_buffer_a(mut state, low_u32(args.rcx), args.rdx, args.r8, args.r9, args.arg(4)))
-        208 => bool_to_rax(cred_pack_authentication_buffer_w(mut state, low_u32(args.rcx), args.rdx, args.r8, args.r9, args.arg(4)))
-        209 => bool_to_rax(cred_unpack_authentication_buffer_a(mut state, low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8)))
-        210 => bool_to_rax(cred_unpack_authentication_buffer_w(mut state, low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8)))
-        211 => bool_to_rax(cred_is_marshaled_credential_a(args.rcx))
-        212 => bool_to_rax(cred_is_marshaled_credential_w(args.rcx))
-        213 | 214 => ERROR_NOT_FOUND.to_u64()
-        215 | 216 => ERROR_NOT_SUPPORTED.to_u64()
-        217 => status_to_rax(S_FALSE)
-        218 => status_to_rax(dll_get_class_object(args.r8))
-        219 | 220 => status_to_rax(E_NOTIMPL)
+        193 | 194 | 195 | 196 | 197 | 198 | 199 => credui_prompt_cancelled().to_u64()
+        200 | 201 => credui_confirm_credentials(args.rcx, low_i32(args.rdx)).to_u64()
+        202 => bool_to_rax(credui_init_controls())
+        203 => credui_parse_user_name_a(args.rcx, args.rdx, low_u32(args.r8), args.r9, low_u32(args.arg(4))).to_u64()
+        204 => credui_parse_user_name_w(args.rcx, args.rdx, low_u32(args.r8), args.r9, low_u32(args.arg(4))).to_u64()
+        205 => bool_to_rax(cred_pack_authentication_buffer_a(mut state, low_u32(args.rcx), args.rdx, args.r8, args.r9, args.arg(4)))
+        206 => bool_to_rax(cred_pack_authentication_buffer_w(mut state, low_u32(args.rcx), args.rdx, args.r8, args.r9, args.arg(4)))
+        207 => bool_to_rax(cred_unpack_authentication_buffer_a(mut state, low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8)))
+        208 => bool_to_rax(cred_unpack_authentication_buffer_w(mut state, low_u32(args.rcx), args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8)))
+        209 => bool_to_rax(cred_is_marshaled_credential_a(args.rcx))
+        210 => bool_to_rax(cred_is_marshaled_credential_w(args.rcx))
+        211 | 212 => ERROR_NOT_FOUND.to_u64()
+        213 | 214 => ERROR_NOT_SUPPORTED.to_u64()
+        215 => status_to_rax(S_FALSE)
+        216 => status_to_rax(dll_get_class_object(args.r8))
+        217 | 218 => status_to_rax(E_NOTIMPL)
         _ => 0u64
     }
 }
@@ -734,7 +733,7 @@ pub fn dispatch_va(
         if idx < 46 { return .Some(dispatch_dpapi(mut state, idx, args)) }
         if idx < 132 { return .Some(dispatch_msasn1(mut state, idx, args)) }
         if idx < 174 { return .Some(dispatch_schannel(mut state, idx, args)) }
-        if idx < 195 { return .Some(dispatch_cryptnet(mut state, idx, args)) }
+        if idx < 193 { return .Some(dispatch_cryptnet(mut state, idx, args)) }
         return .Some(dispatch_credui(mut state, idx, args))
     }
     if decode_slot(va, SSPI_TABLE_A_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {

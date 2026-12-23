@@ -86,6 +86,17 @@ pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4
 pub const CREATE_SUSPENDED: u32 = 0x0000_0004
 pub const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000
 
+pub const THREAD_PRIORITY_IDLE: i32 = -15
+pub const THREAD_PRIORITY_LOWEST: i32 = -2
+pub const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1
+pub const THREAD_PRIORITY_NORMAL: i32 = 0
+pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1
+pub const THREAD_PRIORITY_HIGHEST: i32 = 2
+pub const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15
+pub const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000
+pub const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000
+pub const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF
+
 pub const CREATE_EVENT_INITIAL_SET: u32 = 0x1
 pub const CREATE_EVENT_MANUAL_RESET: u32 = 0x2
 pub const CREATE_MUTEX_INITIAL_OWNER: u32 = 0x1
@@ -588,6 +599,8 @@ pub struct Kernel32State {
     priv wait_addr_table_len: u64
     /// Per-thread logical processor group-0 affinity masks (keyed by OS TID).
     priv thread_affinities: Map<u64, u64>
+    /// Per-thread Win32 priority values (keyed by Win32 `tid`; absent means `THREAD_PRIORITY_NORMAL`).
+    priv thread_priorities: Map<u32, i32>
     /// Per-thread FIFO user-mode APC queues (`tid -> [(pfnAPC, dwData), ...]`).
     priv apc_queues: Map<u32, Vec<(u64, u64)>>
     /// External thread handle -> Win32 `tid` map populated by the embedding runner.
@@ -708,6 +721,7 @@ pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
         wait_addr_table_va: 0
         wait_addr_table_len: 0
         thread_affinities: Map.new()
+        thread_priorities: Map.new()
         apc_queues: Map.new()
         thread_handle_tids: Map.new()
         file_io_priority: Map.new()
@@ -868,6 +882,7 @@ pub fn Kernel32State.destroy(
         state.wait_addr_table_len = 0
     }
     state.thread_affinities.clear()
+    state.thread_priorities.clear()
     state.apc_queues.clear()
     state.thread_handle_tids.clear()
     state.file_io_priority.clear()

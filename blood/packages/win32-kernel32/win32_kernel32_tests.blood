@@ -828,7 +828,7 @@ test "modules register exports on both dlls and dispatch round trip" {
             let stride: u64 = 16
             let count = register_exports_table(mut reg, base_va, stride)
             assert count == KERNEL32_EXPORT_COUNT.to_u64()
-            assert count == 447
+            assert count == 449
             assert reg.builtin_count() == count * 2
             for i in 0u64..count {
                 let name = KERNEL32_EXPORT_NAMES[i]
@@ -1307,5 +1307,169 @@ test "processor group/count queries, RelationCache, APC queue, FLS exit hook, an
         assert (guest_read_u64(cnt_va) ?? 0) == 1 && (guest_read_u64(addrs_va) ?? 0) == ww
         assert (guest_read_u32(gran_va) ?? 0) == ww_gran.to_u32()
         assert virtual_free(mut state, mut nt, ww, 0, win32_ntdll.MEM_RELEASE) == 1
+    }
+}
+
+test "thread priorities, GetThreadId, and RtlRestoreContext" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+    } {
+        let tls = save_tls()
+        let nt = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig.with_drive_c("/tmp"))?
+        let state = Kernel32State.with_cmdline("prio-tid.exe")
+        let (buf, buf_len) = alloc_test_buf(8192)
+        let (teb1, teb1_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        let (teb2, teb2_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        assert buf != 0 && teb1 != 0 && teb2 != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            let _ = guest_vm_free(teb1, teb1_len)
+            let _ = guest_vm_free(teb2, teb2_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+        let _ = guest_write_u64(teb1 + win32_abi_core.TEB_SELF, teb1)
+        let _ = guest_write_u64(teb1 + win32_abi_core.TEB_CLIENT_ID_THREAD, 101u64)
+        let _ = guest_write_u64(teb2 + win32_abi_core.TEB_SELF, teb2)
+        let _ = guest_write_u64(teb2 + win32_abi_core.TEB_CLIENT_ID_THREAD, 202u64)
+        win32_rt_base.tls_set_teb(teb1)
+
+        let th2: u64 = 0x3900_0000_0000_0042u64
+        let bad_th: u64 = 0x3900_0000_0000_0099u64
+        register_thread_handle_tid(mut state, th2, 202u32)
+
+        // 1. GetThreadId on current handle, registered cross-thread handle, and invalid handles.
+        assert get_thread_id(state, CURRENT_THREAD_HANDLE) == 101u32
+        assert get_thread_id(state, th2) == 202u32
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_GET_THREAD_ID, win32_ntdll.Win64Args.from_regs(th2, 0, 0, 0, 0),
+        ) == .Return64(202u64)
+        for bad in [0u64, INVALID_HANDLE_VALUE, CURRENT_PROCESS_HANDLE, bad_th] {
+            set_last_error(ERROR_SUCCESS)
+            assert get_thread_id(state, bad) == 0u32
+            assert get_last_error() == ERROR_INVALID_HANDLE
+        }
+
+        // 2. Default priority + current-thread isolation + cross-thread visibility.
+        assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == THREAD_PRIORITY_NORMAL
+        assert get_thread_priority(state, th2) == THREAD_PRIORITY_NORMAL
+        assert set_thread_priority(mut state, CURRENT_THREAD_HANDLE, THREAD_PRIORITY_BELOW_NORMAL) == 1u32
+        assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == THREAD_PRIORITY_BELOW_NORMAL
+        assert get_thread_priority(state, th2) == THREAD_PRIORITY_NORMAL
+
+        // Dispatch round-trip for negative (LOWEST = -2) and positive (HIGHEST = 2, ABOVE_NORMAL = 1).
+        let lowest_raw = THREAD_PRIORITY_LOWEST.cast_unsigned().to_u64()
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_SET_THREAD_PRIORITY,
+            win32_ntdll.Win64Args.from_regs(th2, lowest_raw, 0, 0, 0),
+        ) == .Return64(1u64)
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_GET_THREAD_PRIORITY,
+            win32_ntdll.Win64Args.from_regs(th2, 0, 0, 0, 0),
+        ) == .Return64(lowest_raw)
+        win32_rt_base.tls_set_teb(teb2)
+        assert get_thread_id(state, CURRENT_THREAD_HANDLE) == 202u32
+        assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == THREAD_PRIORITY_LOWEST
+
+        win32_rt_base.tls_set_teb(teb1)
+        assert set_thread_priority(mut state, th2, THREAD_PRIORITY_HIGHEST) == 1u32
+        assert get_thread_priority(state, th2) == THREAD_PRIORITY_HIGHEST
+        win32_rt_base.tls_set_teb(teb2)
+        assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == THREAD_PRIORITY_HIGHEST
+        win32_rt_base.tls_set_teb(teb1)
+        assert set_thread_priority(mut state, th2, THREAD_PRIORITY_ABOVE_NORMAL) == 1u32
+        assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == THREAD_PRIORITY_BELOW_NORMAL
+
+        // 3. All documented priority values are accepted; bogus values are rejected without clobbering.
+        let p: i32 = -7i32
+        while p <= 6i32 {
+            assert set_thread_priority(mut state, CURRENT_THREAD_HANDLE, p) == 1u32
+            assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == p
+            p += 1i32
+        }
+        for valid in [
+            THREAD_PRIORITY_IDLE,
+            THREAD_PRIORITY_TIME_CRITICAL,
+            THREAD_MODE_BACKGROUND_BEGIN,
+            THREAD_MODE_BACKGROUND_END,
+        ] {
+            assert set_thread_priority(mut state, CURRENT_THREAD_HANDLE, valid) == 1u32
+            assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == valid
+        }
+        assert set_thread_priority(mut state, CURRENT_THREAD_HANDLE, THREAD_PRIORITY_ABOVE_NORMAL) == 1u32
+        for bogus in [-16i32, -14i32, -8i32, 7i32, 14i32, 16i32, 0x0003_0000i32, THREAD_PRIORITY_ERROR_RETURN] {
+            set_last_error(ERROR_SUCCESS)
+            assert set_thread_priority(mut state, CURRENT_THREAD_HANDLE, bogus) == 0u32
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == THREAD_PRIORITY_ABOVE_NORMAL
+        }
+
+        // 4. Invalid handles return ERROR_INVALID_HANDLE (and THREAD_PRIORITY_ERROR_RETURN on Get).
+        for bad in [0u64, INVALID_HANDLE_VALUE, CURRENT_PROCESS_HANDLE, bad_th] {
+            set_last_error(ERROR_SUCCESS)
+            assert get_thread_priority(state, bad) == THREAD_PRIORITY_ERROR_RETURN
+            assert get_last_error() == ERROR_INVALID_HANDLE
+            set_last_error(ERROR_SUCCESS)
+            assert set_thread_priority(mut state, bad, 999i32) == 0u32
+            assert get_last_error() == ERROR_INVALID_HANDLE
+        }
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_GET_THREAD_PRIORITY,
+            win32_ntdll.Win64Args.from_regs(bad_th, 0, 0, 0, 0),
+        ) == .Return64(0x7FFF_FFFFu64)
+
+        // Closing the cross-thread handle invalidates handle lookup, while the running thread keeps its priority until cleared/exited.
+        unregister_thread_handle_tid(mut state, th2)
+        assert get_thread_id(state, th2) == 0u32 && get_last_error() == ERROR_INVALID_HANDLE
+        assert get_thread_priority(state, th2) == THREAD_PRIORITY_ERROR_RETURN && get_last_error() == ERROR_INVALID_HANDLE
+        win32_rt_base.tls_set_teb(teb2)
+        assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == THREAD_PRIORITY_ABOVE_NORMAL
+        assert exit_thread(mut state, 7u32) == .TerminateThread(7u32)
+        assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == THREAD_PRIORITY_NORMAL
+        win32_rt_base.tls_set_teb(teb1)
+        clear_thread_priority(mut state, 101u32)
+        assert get_thread_priority(state, CURRENT_THREAD_HANDLE) == THREAD_PRIORITY_NORMAL
+
+        // 5. RtlRestoreContext: null -> Unimplemented; direct CONTEXT -> Unwind; STATUS_UNWIND_CONSOLIDATE -> Unimplemented.
+        assert rtl_restore_context(0, 0) == .Unimplemented
+        let ctx_va = buf + 16
+        let rec_va = buf + 2048
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.rip = 0x0000_0001_4000_1234u64
+        ctx.gpr[win32_abi_core.RAX] = 0xCAFE_BABEu64
+        ctx.gpr[win32_abi_core.RSP] = 0x0000_0000_0010_FF00u64
+        ctx.gpr[win32_abi_core.RBP] = 0x0000_0000_0010_FF80u64
+        x86_eh.write_context_raw(ctx_va, ctx)?
+        let expected_unwind = win32_ntdll.UnwindTarget {
+            rip: 0x0000_0001_4000_1234u64
+            rsp: 0x0000_0000_0010_FF00u64
+            return_value: 0xCAFE_BABEu64
+            target_frame: 0x0000_0000_0010_FF80u64
+            context_va: ctx_va
+        }
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_RTL_RESTORE_CONTEXT,
+            win32_ntdll.Win64Args.from_regs(ctx_va, 0, 0, 0, 0),
+        ) == .Unwind(expected_unwind)
+
+        let plain_rec = win32_abi_core.ExceptionRecord.zeroed()
+        plain_rec.code = 0xE06D_7363u32
+        x86_eh.write_exception_record_raw(rec_va, plain_rec)?
+        assert rtl_restore_context(ctx_va, rec_va) == .Unwind(expected_unwind)
+
+        let cons_rec = win32_abi_core.ExceptionRecord.zeroed()
+        cons_rec.code = win32_abi_core.STATUS_UNWIND_CONSOLIDATE.cast_unsigned()
+        cons_rec.number_parameters = 1u32
+        cons_rec.information[0] = 0x0000_0001_4000_9999u64
+        x86_eh.write_exception_record_raw(rec_va, cons_rec)?
+        assert rtl_restore_context(ctx_va, rec_va) == .Unimplemented
     }
 }

@@ -79,8 +79,98 @@ pub fn exit_thread(
     }
     let _ = state.tls_values.remove(current_tid_u64())
     let _ = state.thread_affinities.remove(current_tid_u64())
-    clear_thread_apcs(mut state, get_current_thread_id())
+    let cur_tid = get_current_thread_id()
+    clear_thread_apcs(mut state, cur_tid)
+    clear_thread_priority(mut state, cur_tid)
     map_nt_outcome(win32_ntdll.nt_terminate_thread(CURRENT_THREAD_HANDLE, dw_exit_code))
+}
+
+// ---------------------------------------------------------------------------
+// Thread handle resolution, `GetThreadId`, and per-thread priority
+// ---------------------------------------------------------------------------
+
+/// Resolve `CURRENT_THREAD_HANDLE` (`-2`) to the calling thread's Win32 `tid`
+/// or look up a runner-registered thread handle in `thread_handle_tids`.
+priv fn resolve_thread_handle_tid(
+    state: Kernel32State,
+    h_thread: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    if h_thread == CURRENT_THREAD_HANDLE {
+        return .Some(get_current_thread_id())
+    }
+    if h_thread == 0 || h_thread == INVALID_HANDLE_VALUE {
+        return .None
+    }
+    match state.thread_handle_tids.get_cloned(h_thread) {
+        .Some(t) if t != 0u32 => .Some(t)
+        _ => .None
+    }
+}
+
+priv fn is_valid_thread_priority(priority: i32) -> bool {
+    priority == THREAD_PRIORITY_IDLE
+        || (priority >= -7i32 && priority <= 6i32)
+        || priority == THREAD_PRIORITY_TIME_CRITICAL
+        || priority == THREAD_MODE_BACKGROUND_BEGIN
+        || priority == THREAD_MODE_BACKGROUND_END
+}
+
+/// Remove any recorded Win32 thread priority for `tid` (call on thread exit).
+pub fn clear_thread_priority(mut state: Kernel32State, tid: u32) {
+    let _ = state.thread_priorities.remove(tid)
+}
+
+/// `GetThreadId(Thread)`.
+/// Returns the calling thread's `tid` for `CURRENT_THREAD_HANDLE`, else looks up
+/// runner-registered thread handles in `thread_handle_tids`, else sets
+/// `ERROR_INVALID_HANDLE` and returns `0`.
+pub fn get_thread_id(
+    state: Kernel32State,
+    h_thread: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(tid) = resolve_thread_handle_tid(state, h_thread) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    tid
+}
+
+/// `SetThreadPriority(hThread, nPriority)`.
+/// Validates `hThread` (`CURRENT_THREAD_HANDLE` or registered handle in
+/// `thread_handle_tids`) and accepts documented Win32 priority values
+/// (`-15`, `-7..=6`, `15`, `0x0001_0000`, `0x0002_0000`).
+pub fn set_thread_priority(
+    mut state: Kernel32State,
+    h_thread: u64,
+    priority: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(tid) = resolve_thread_handle_tid(state, h_thread) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if !is_valid_thread_priority(priority) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    state.thread_priorities.insert(tid, priority)
+    1
+}
+
+/// `GetThreadPriority(hThread)`.
+/// Returns the stored per-thread priority (default `THREAD_PRIORITY_NORMAL = 0`),
+/// or `THREAD_PRIORITY_ERROR_RETURN` (`0x7FFF_FFFF`) with `ERROR_INVALID_HANDLE`.
+pub fn get_thread_priority(
+    state: Kernel32State,
+    h_thread: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(tid) = resolve_thread_handle_tid(state, h_thread) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return THREAD_PRIORITY_ERROR_RETURN
+    }
+    state.thread_priorities.get_cloned(tid) ?? THREAD_PRIORITY_NORMAL
 }
 
 // ---------------------------------------------------------------------------
@@ -175,19 +265,9 @@ pub fn queue_user_apc(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    let tid: u32 = if h_thread == CURRENT_THREAD_HANDLE {
-        get_current_thread_id()
-    } else if h_thread == 0 || h_thread == INVALID_HANDLE_VALUE {
+    let .Some(tid) = resolve_thread_handle_tid(state, h_thread) else {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
-    } else {
-        match state.thread_handle_tids.get_cloned(h_thread) {
-            .Some(t) if t != 0u32 => t
-            _ => {
-                set_last_error_raw(ERROR_INVALID_HANDLE)
-                return 0
-            }
-        }
     }
     queue_user_apc_for_tid(mut state, pfn_apc, tid, dw_data)
 }
