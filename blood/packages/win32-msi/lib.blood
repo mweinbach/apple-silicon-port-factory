@@ -1,0 +1,751 @@
+/// Clean-room MIT/Apache-2.0 Windows Installer (`msi.dll`) subsystem.
+///
+/// Components in this namespace:
+/// - `lib.blood`: contract version, Win32/MSI constants, generational `u32`
+///   `MSIHANDLE` slabs, installed-product catalog, owned `MsiState`, and
+///   unaligned-safe guest-memory access helpers.
+/// - `codec.blood`: MSI 6-bit compressed base-64 CFB stream-name codec,
+///   `_StringPool`/`_StringData` loader (16-bit and 24-bit long string refs),
+///   `_Tables`/`_Columns` schema parser, column-major table decoder, and
+///   minimal read-only MSI SQL `SELECT` parser/evaluator over `ms_cfb`.
+/// - `summary.blood`: MS-OLEPS `\x05SummaryInformation` stream parser
+///   (`VT_I2`, `VT_I4`, `VT_LPSTR`, `VT_FILETIME`) and PE `RT_VERSION`
+///   `VS_FIXEDFILEINFO` reader, strictly overflow- and bounds-checked.
+/// - `api.blood`: 51 clean-room `msi.dll` entry points returning Win32 error
+///   codes / MSI status enums directly.
+/// - `dispatch.blood`: `msi.dll` export registration (names + verified fixed
+///   ordinals) into `win32_abi_core.DllRegistry` plus the Win64
+///   `[rsp + 0x20 + k * 8]` dispatcher (`dispatch_msi`).
+namespace win32_msi
+
+/// Package contract version for `win32_msi`.
+pub const ABI_VERSION: u32 = 1
+
+/// Default tagged `FnPtr` base for `msi.dll` exports (ASCII `"MSI"`, disjoint
+/// from user space and sibling Win32 packages).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4D53_4900_0000
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Sentinel integer denoting a null MSI record integer field (`MSI_NULL_INTEGER`).
+pub const MSI_NULL_INTEGER: i32 = std.i32.MIN
+/// Maximum user field count accepted by `MsiCreateRecord` (Microsoft Learn).
+pub const MSIRECORD_MAXFIELDS: u32 = 65_535
+/// Return value of `MsiRecordGetFieldCount` for an invalid handle (`(UINT)-1`).
+pub const MSI_INVALID_FIELD_COUNT: u32 = 0xFFFF_FFFF
+
+/// Defensive cap on a single `.msi` or PE file read from `std.sys.Fs` (256 MiB).
+pub const MAX_MSI_FILE_BYTES: u64 = 256 * 1024 * 1024
+/// Bounded scan ceiling when reading NUL-terminated paths/strings from guest memory.
+pub const MAX_MSI_STRING_SCAN: u64 = 32_768
+/// Bounded scan ceiling when reading SQL queries from guest memory.
+pub const MAX_MSI_SQL_SCAN: u64 = 65_536
+/// Fixed buffer length (in `TCHAR`s, including NUL) for `MsiEnum*` GUID outputs.
+pub const MSI_GUID_BUF_LEN: u64 = 39
+/// Maximum characters (excluding NUL) in a braced Windows Installer GUID string.
+pub const MSI_GUID_STR_LEN: u64 = 38
+
+/// Typed error carrying the exact Win32/MSI status code (`winerror.h`).
+@derive(Copy, Eq, Show)
+pub struct MsiError {
+    pub code: u32
+}
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Win32 / Windows Installer error codes (`winerror.h`)
+// ---------------------------------------------------------------------------
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_OUTOFMEMORY: u32 = win32_abi_core.ERROR_OUTOFMEMORY
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_OPEN_FAILED: u32 = 110
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_BAD_PATHNAME: u32 = 161
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_FILE_INVALID: u32 = 1006
+pub const ERROR_UNKNOWN_PRODUCT: u32 = 1605
+pub const ERROR_UNKNOWN_FEATURE: u32 = 1606
+pub const ERROR_UNKNOWN_COMPONENT: u32 = 1607
+pub const ERROR_UNKNOWN_PROPERTY: u32 = 1608
+pub const ERROR_INVALID_HANDLE_STATE: u32 = 1609
+pub const ERROR_BAD_CONFIGURATION: u32 = 1610
+pub const ERROR_BAD_QUERY_SYNTAX: u32 = 1615
+pub const ERROR_INSTALL_PACKAGE_OPEN_FAILED: u32 = 1619
+pub const ERROR_INSTALL_PACKAGE_INVALID: u32 = 1620
+pub const ERROR_FUNCTION_FAILED: u32 = 1627
+
+// ---------------------------------------------------------------------------
+// Database open / state / column-info constants (`msiquery.h`)
+// ---------------------------------------------------------------------------
+
+pub const MSIDBOPEN_READONLY: u64 = 0
+pub const MSIDBOPEN_TRANSACT: u64 = 1
+pub const MSIDBOPEN_DIRECT: u64 = 2
+pub const MSIDBOPEN_CREATE: u64 = 3
+pub const MSIDBOPEN_CREATEDIRECT: u64 = 4
+pub const MSIDBOPEN_PATCHFILE: u64 = 32
+
+pub const MSIDBSTATE_ERROR: i32 = -1
+pub const MSIDBSTATE_READ: i32 = 0
+pub const MSIDBSTATE_WRITE: i32 = 1
+
+pub const MSICOLINFO_NAMES: u32 = 0
+pub const MSICOLINFO_TYPES: u32 = 1
+
+// ---------------------------------------------------------------------------
+// Installation state, context, user-info state, and UI level (`msi.h`)
+// ---------------------------------------------------------------------------
+
+pub const INSTALLSTATE_NOTUSED: i32 = -7
+pub const INSTALLSTATE_BADCONFIG: i32 = -6
+pub const INSTALLSTATE_INCOMPLETE: i32 = -5
+pub const INSTALLSTATE_SOURCEABSENT: i32 = -4
+pub const INSTALLSTATE_MOREDATA: i32 = -3
+pub const INSTALLSTATE_INVALIDARG: i32 = -2
+pub const INSTALLSTATE_UNKNOWN: i32 = -1
+pub const INSTALLSTATE_BROKEN: i32 = 0
+pub const INSTALLSTATE_ADVERTISED: i32 = 1
+pub const INSTALLSTATE_ABSENT: i32 = 2
+pub const INSTALLSTATE_LOCAL: i32 = 3
+pub const INSTALLSTATE_SOURCE: i32 = 4
+pub const INSTALLSTATE_DEFAULT: i32 = 5
+
+pub const USERINFOSTATE_MOREDATA: i32 = -3
+pub const USERINFOSTATE_INVALIDARG: i32 = -2
+pub const USERINFOSTATE_UNKNOWN: i32 = -1
+pub const USERINFOSTATE_ABSENT: i32 = 0
+pub const USERINFOSTATE_PRESENT: i32 = 1
+
+pub const MSIINSTALLCONTEXT_NONE: u32 = 0
+pub const MSIINSTALLCONTEXT_USERMANAGED: u32 = 1
+pub const MSIINSTALLCONTEXT_USERUNMANAGED: u32 = 2
+pub const MSIINSTALLCONTEXT_MACHINE: u32 = 4
+pub const MSIINSTALLCONTEXT_ALL: u32 = 7
+pub const MSIINSTALLCONTEXT_ALLUSERMANAGED: u32 = 8
+
+pub const INSTALLUILEVEL_NOCHANGE: u32 = 0
+pub const INSTALLUILEVEL_DEFAULT: u32 = 1
+pub const INSTALLUILEVEL_NONE: u32 = 2
+pub const INSTALLUILEVEL_BASIC: u32 = 3
+pub const INSTALLUILEVEL_REDUCED: u32 = 4
+pub const INSTALLUILEVEL_FULL: u32 = 5
+pub const INSTALLUILEVEL_HIDECANCEL: u32 = 0x20
+pub const INSTALLUILEVEL_PROGRESSONLY: u32 = 0x40
+pub const INSTALLUILEVEL_ENDDIALOG: u32 = 0x80
+pub const INSTALLUILEVEL_SOURCERESONLY: u32 = 0x100
+pub const INSTALLUILEVEL_UACONLY: u32 = 0x200
+
+// ---------------------------------------------------------------------------
+// MS-OLEPS `VARTYPE` and `\x05SummaryInformation` property IDs
+// ---------------------------------------------------------------------------
+
+pub const VT_EMPTY: u32 = 0
+pub const VT_I2: u32 = 2
+pub const VT_I4: u32 = 3
+pub const VT_LPSTR: u32 = 30
+pub const VT_FILETIME: u32 = 64
+
+pub const PID_CODEPAGE: u32 = 1
+pub const PID_TITLE: u32 = 2
+pub const PID_SUBJECT: u32 = 3
+pub const PID_AUTHOR: u32 = 4
+pub const PID_KEYWORDS: u32 = 5
+pub const PID_COMMENTS: u32 = 6
+pub const PID_TEMPLATE: u32 = 7
+pub const PID_LASTAUTHOR: u32 = 8
+pub const PID_REVNUMBER: u32 = 9
+pub const PID_EDITTIME: u32 = 10
+pub const PID_LASTPRINTED: u32 = 11
+pub const PID_CREATE_DTM: u32 = 12
+pub const PID_LASTSAVE_DTM: u32 = 13
+pub const PID_PAGECOUNT: u32 = 14
+pub const PID_WORDCOUNT: u32 = 15
+pub const PID_CHARCOUNT: u32 = 16
+pub const PID_THUMBNAIL: u32 = 17
+pub const PID_APPNAME: u32 = 18
+pub const PID_SECURITY: u32 = 19
+
+// ---------------------------------------------------------------------------
+// Generational 32-bit `MSIHANDLE` slab (non-zero, 1-indexed slots)
+//
+// Layout: [31:20] 12-bit generation | [19:16] 4-bit kind tag (1..=5)
+//       | [15:0]  16-bit 1-based slot index (1..=65535)
+// ---------------------------------------------------------------------------
+
+/// Handle category encoded in bits `19:16` of every `MSIHANDLE`.
+@derive(Copy, Eq, Hash, Show)
+pub enum HandleKind {
+    Database
+    SummaryInfo
+    View
+    Record
+    Product
+}
+
+priv const HANDLE_SLOT_MASK: u32 = 0xFFFF
+priv const HANDLE_KIND_SHIFT: u32 = 16
+priv const HANDLE_KIND_MASK: u32 = 0xF
+priv const HANDLE_GEN_SHIFT: u32 = 20
+priv const HANDLE_GEN_MASK: u32 = 0xFFF
+priv const MAX_SLAB_SLOTS: u64 = 65_535
+priv const RETIRED_GEN: u16 = 0xFFFF
+
+priv const TAG_DATABASE: u32 = 1
+priv const TAG_SUMMARY: u32 = 2
+priv const TAG_VIEW: u32 = 3
+priv const TAG_RECORD: u32 = 4
+priv const TAG_PRODUCT: u32 = 5
+
+priv fn tag_to_kind(tag: u32) -> Option<HandleKind> {
+    match tag {
+        TAG_DATABASE => .Some(.Database)
+        TAG_SUMMARY => .Some(.SummaryInfo)
+        TAG_VIEW => .Some(.View)
+        TAG_RECORD => .Some(.Record)
+        TAG_PRODUCT => .Some(.Product)
+        _ => .None
+    }
+}
+
+priv struct HandleSlab<T> {
+    kind_tag: u32
+    gens: Vec<u16>
+    free: Vec<u32>
+    values: Map<u32, T>
+}
+
+priv fn slab_new<T>(kind_tag: u32) -> HandleSlab<T> {
+    HandleSlab {
+        kind_tag
+        gens: Vec.new()
+        free: Vec.new()
+        values: Map.new()
+    }
+}
+
+priv fn slab_alloc<T>(mut slab: HandleSlab<T>, move value: T) -> Option<u32> {
+    let chosen: Option<u64> = .None
+    while slab.free.try_pop() is .Some(raw_idx) {
+        let idx = raw_idx.to_u64()
+        if idx < slab.gens.len() && slab.gens[idx] != RETIRED_GEN {
+            chosen = .Some(idx)
+            break
+        }
+    }
+    let idx = match chosen {
+        .Some(i) => i
+        .None => {
+            if slab.gens.len() >= MAX_SLAB_SLOTS {
+                return .None
+            }
+            let next = slab.gens.len()
+            slab.gens.push(0u16)
+            next
+        }
+    }
+    let gen = slab.gens[idx].to_u32() & HANDLE_GEN_MASK
+    let handle = (gen << HANDLE_GEN_SHIFT) | (slab.kind_tag << HANDLE_KIND_SHIFT) | (idx + 1).to_u32()
+    slab.values.insert(handle, move value)
+    .Some(handle)
+}
+
+priv fn slab_valid_slot<T>(slab: HandleSlab<T>, handle: u32) -> Option<u64> {
+    let slot = handle & HANDLE_SLOT_MASK
+    let tag = (handle >> HANDLE_KIND_SHIFT) & HANDLE_KIND_MASK
+    if slot == 0 || tag != slab.kind_tag {
+        return .None
+    }
+    let idx = (slot - 1).to_u64()
+    if idx >= slab.gens.len() {
+        return .None
+    }
+    let gen = ((handle >> HANDLE_GEN_SHIFT) & HANDLE_GEN_MASK).to_u16()
+    if slab.gens[idx] != gen {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn slab_get<T>(slab: HandleSlab<T>, handle: u32) -> Option<view T> from { slab } {
+    let .Some(_) = slab_valid_slot(slab, handle) else { return .None }
+    slab.values.get_view(handle)
+}
+
+priv fn slab_contains<T>(slab: HandleSlab<T>, handle: u32) -> bool {
+    slab_valid_slot(slab, handle).is_some() && slab.values.contains(handle)
+}
+
+priv fn slab_take<T>(mut slab: HandleSlab<T>, handle: u32) -> Option<T> {
+    let .Some(_) = slab_valid_slot(slab, handle) else { return .None }
+    slab.values.remove(handle)
+}
+
+priv fn slab_put_back<T>(mut slab: HandleSlab<T>, handle: u32, move value: T) {
+    slab.values.insert(handle, move value)
+}
+
+priv fn advance_gen<T>(mut slab: HandleSlab<T>, idx: u64) {
+    let cur = slab.gens[idx]
+    if cur < HANDLE_GEN_MASK.to_u16() {
+        slab.gens[idx] = cur + 1
+        slab.free.push(idx.to_u32())
+    } else {
+        slab.gens[idx] = RETIRED_GEN
+    }
+}
+
+priv fn slab_remove<T>(mut slab: HandleSlab<T>, handle: u32) -> bool {
+    let .Some(idx) = slab_valid_slot(slab, handle) else { return false }
+    if slab.values.remove(handle).is_none() {
+        return false
+    }
+    advance_gen(mut slab, idx)
+    true
+}
+
+priv fn slab_close_all<T>(mut slab: HandleSlab<T>) -> u32 {
+    let closed: u32 = 0
+    let keys: Vec<u32> = Vec.with_capacity(slab.values.len())
+    for k in slab.values.keys_view() {
+        keys.push(k)
+    }
+    for h in keys {
+        if slab_remove(mut slab, h) {
+            closed += 1
+        }
+    }
+    closed
+}
+
+priv fn slab_len<T>(slab: HandleSlab<T>) -> u64 {
+    slab.values.len()
+}
+
+// ---------------------------------------------------------------------------
+// Runtime record, view, product-handle, and installed-product catalog types
+// ---------------------------------------------------------------------------
+
+/// One field inside an `MsiRecord`.
+@derive(Eq)
+pub enum RecordField {
+    Null
+    Int(i32)
+    Str(str)
+    Stream(Vec<u8>)
+}
+
+/// Owned Windows Installer record holding fields `0..=field_count` plus
+/// independent per-field byte read cursors for binary stream fields.
+priv struct MsiRecord {
+    fields: Vec<RecordField>
+    stream_pos: Vec<u64>
+}
+
+fn MsiRecord.new(field_count: u64) -> MsiRecord {
+    let n = field_count + 1
+    let fields: Vec<RecordField> = Vec.with_capacity(n)
+    let stream_pos: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        fields.push(.Null)
+        stream_pos.push(0u64)
+    }
+    MsiRecord { fields, stream_pos }
+}
+
+/// Materialized read-only view backed by a parsed MSI `SELECT` query.
+priv struct MsiView {
+    table_columns: Vec<MsiColumn>
+    table_rows: Vec<Vec<MsiCell>>
+    projected: Vec<u64>
+    query: SelectQuery
+    executed: bool
+    result_rows: Vec<Vec<MsiCell>>
+    cursor: u64
+    /// Preloaded binary streams keyed by decoded stream name (`Table.PK...`).
+    binary_streams: Map<str, Vec<u8>>
+}
+
+/// Owned open product handle referencing a registered product code.
+priv struct MsiProductHandle {
+    pub product_code: str
+}
+
+/// One registered Windows Installer component owned by a `ProductInfo`.
+@derive(Eq, Show)
+pub struct ComponentEntry {
+    pub component_code: str
+    pub state: i32
+    pub key_path: str
+}
+
+/// One registered Windows Installer feature owned by a `ProductInfo`.
+@derive(Eq, Show)
+pub struct FeatureEntry {
+    pub feature: str
+    pub state: i32
+}
+
+/// One `(name, value)` property pair in a `ProductInfo`.
+@derive(Eq, Show)
+pub struct PropertyEntry {
+    pub name: str
+    pub value: str
+}
+
+/// Configurable read-only installed-product record returned by `MsiQuery*`,
+/// `MsiGetProductInfo*`, `MsiEnum*`, `MsiGetComponentPath*`, and `MsiGetUserInfo*`.
+@derive(Eq, Show)
+pub struct ProductInfo {
+    pub product_code: str
+    pub upgrade_code: Option<str>
+    pub install_state: i32
+    pub install_context: u32
+    pub user_sid: Option<str>
+    pub user_name: Option<str>
+    pub org_name: Option<str>
+    pub product_id: Option<str>
+    pub properties: Vec<PropertyEntry>
+    pub features: Vec<FeatureEntry>
+    pub components: Vec<ComponentEntry>
+}
+
+/// Create a `ProductInfo` with `INSTALLSTATE_DEFAULT` and machine context.
+pub fn ProductInfo.new(product_code: str) -> ProductInfo {
+    ProductInfo {
+        product_code: product_code.clone()
+        upgrade_code: .None
+        install_state: INSTALLSTATE_DEFAULT
+        install_context: MSIINSTALLCONTEXT_MACHINE
+        user_sid: .None
+        user_name: .None
+        org_name: .None
+        product_id: .None
+        properties: Vec.new()
+        features: Vec.new()
+        components: Vec.new()
+    }
+}
+
+/// Add or replace a product property (ASCII-case-insensitive match).
+pub fn ProductInfo.set_property(mut info: ProductInfo, name: str, value: str) {
+    for i in 0..info.properties.len() {
+        if win32_rt_base.ascii_eq_ignore_case(info.properties[i].name, name) {
+            info.properties[i].value = value.clone()
+            return
+        }
+    }
+    info.properties.push(PropertyEntry { name: name.clone(), value: value.clone() })
+}
+
+/// Add or replace a feature state entry (ASCII-case-insensitive match).
+pub fn ProductInfo.set_feature(mut info: ProductInfo, feature: str, state: i32) {
+    for i in 0..info.features.len() {
+        if win32_rt_base.ascii_eq_ignore_case(info.features[i].feature, feature) {
+            info.features[i].state = state
+            return
+        }
+    }
+    info.features.push(FeatureEntry { feature: feature.clone(), state })
+}
+
+/// Add or replace a component entry (ASCII-case-insensitive match).
+pub fn ProductInfo.set_component(mut info: ProductInfo, component_code: str, state: i32, key_path: str) {
+    for i in 0..info.components.len() {
+        if win32_rt_base.ascii_eq_ignore_case(info.components[i].component_code, component_code) {
+            info.components[i].state = state
+            info.components[i].key_path = key_path.clone()
+            return
+        }
+    }
+    info.components.push(ComponentEntry {
+        component_code: component_code.clone()
+        state
+        key_path: key_path.clone()
+    })
+}
+
+/// Owned, global-free Windows Installer state for one guest process instance.
+pub struct MsiState {
+    pub vfs: win32_rt_base.Vfs
+    pub ui_level: u32
+    pub ui_hwnd: u64
+    priv databases: HandleSlab<MsiDatabase>
+    priv summaries: HandleSlab<SummaryInfo>
+    priv views: HandleSlab<MsiView>
+    priv records: HandleSlab<MsiRecord>
+    priv products_handles: HandleSlab<MsiProductHandle>
+    priv catalog: Vec<ProductInfo>
+    priv destroyed: bool
+}
+
+/// Construct an `MsiState` wrapping an already-initialized `win32_rt_base.Vfs`.
+pub fn MsiState.with_vfs(move vfs: win32_rt_base.Vfs) -> MsiState {
+    MsiState {
+        vfs: move vfs
+        ui_level: INSTALLUILEVEL_DEFAULT
+        ui_hwnd: 0
+        databases: slab_new(TAG_DATABASE)
+        summaries: slab_new(TAG_SUMMARY)
+        views: slab_new(TAG_VIEW)
+        records: slab_new(TAG_RECORD)
+        products_handles: slab_new(TAG_PRODUCT)
+        catalog: Vec.new()
+        destroyed: false
+    }
+}
+
+/// Construct an `MsiState` from a `win32_rt_base.VfsConfig`.
+pub fn MsiState.new(
+    move vfs_config: win32_rt_base.VfsConfig,
+) -> MsiState fails { win32_rt_base.VfsError } {
+    let vfs = win32_rt_base.Vfs.new(move vfs_config)?
+    MsiState.with_vfs(move vfs)
+}
+
+/// Convenience constructor rooting `C:\` at `drive_c` with CWD `C:\`.
+pub fn MsiState.with_drive_c(drive_c: str) -> MsiState fails { win32_rt_base.VfsError } {
+    MsiState.new(win32_rt_base.VfsConfig.new(drive_c, "C:\\", .None))?
+}
+
+/// Register or replace an installed product in the read-only catalog
+/// (matched ASCII-case-insensitively by `product_code`).
+pub fn MsiState.register_product(mut state: MsiState, move info: ProductInfo) {
+    if state.destroyed {
+        return
+    }
+    for i in 0..state.catalog.len() {
+        if win32_rt_base.ascii_eq_ignore_case(state.catalog[i].product_code, info.product_code) {
+            state.catalog[i] = move info
+            return
+        }
+    }
+    state.catalog.push(move info)
+}
+
+/// Return the number of registered installed products.
+pub fn MsiState.product_count(state: MsiState) -> u64 {
+    state.catalog.len()
+}
+
+/// Open a database handle directly from owned in-memory `.msi` bytes (pure).
+pub fn MsiState.open_database_bytes(mut state: MsiState, move data: Vec<u8>) -> Result<u32, u32> {
+    if state.destroyed {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let db = match (try MsiDatabase.from_bytes(move data)) {
+        .Ok(d) => move d
+        .Err(err) => return .Err(err.code)
+    }
+    match slab_alloc(mut state.databases, move db) {
+        .Some(h) => .Ok(h)
+        .None => .Err(ERROR_OUTOFMEMORY)
+    }
+}
+
+/// Allocate a `Product` `MSIHANDLE` for a registered product code (close via `MsiCloseHandle`).
+pub fn MsiState.open_product_handle(mut state: MsiState, product_code: str) -> Result<u32, u32> {
+    if state.destroyed {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let .Some(idx) = find_product_idx(state, product_code) else {
+        return .Err(ERROR_UNKNOWN_PRODUCT)
+    }
+    let code = state.catalog[idx].product_code.clone()
+    match slab_alloc(mut state.products_handles, MsiProductHandle { product_code: move code }) {
+        .Some(h) => .Ok(h)
+        .None => .Err(ERROR_OUTOFMEMORY)
+    }
+}
+
+/// Look up the product code bound to a live `Product` `MSIHANDLE`.
+pub fn MsiState.product_handle_code(state: MsiState, handle: u32) -> Option<str> {
+    if state.destroyed {
+        return .None
+    }
+    let .Some(ph) = slab_get(state.products_handles, handle) else { return .None }
+    .Some(ph.product_code.clone())
+}
+
+/// Return the `HandleKind` of a currently live `MSIHANDLE`, or `.None` if invalid/stale.
+pub fn MsiState.handle_kind(state: MsiState, handle: u32) -> Option<HandleKind> {
+    if state.destroyed || handle == 0 {
+        return .None
+    }
+    let tag = (handle >> HANDLE_KIND_SHIFT) & HANDLE_KIND_MASK
+    let .Some(kind) = tag_to_kind(tag) else { return .None }
+    let live = match kind {
+        .Database => slab_contains(state.databases, handle)
+        .SummaryInfo => slab_contains(state.summaries, handle)
+        .View => slab_contains(state.views, handle)
+        .Record => slab_contains(state.records, handle)
+        .Product => slab_contains(state.products_handles, handle)
+    }
+    if live { .Some(kind) } else { .None }
+}
+
+/// Return the total count of currently open `MSIHANDLE`s across all five slabs.
+pub fn MsiState.open_handle_count(state: MsiState) -> u64 {
+    slab_len(state.databases)
+        + slab_len(state.summaries)
+        + slab_len(state.views)
+        + slab_len(state.records)
+        + slab_len(state.products_handles)
+}
+
+/// Return `true` after `MsiState.destroy()` has run.
+pub fn MsiState.is_destroyed(state: MsiState) -> bool {
+    state.destroyed
+}
+
+/// Invalidate all open `MSIHANDLE`s and release stored databases, views,
+/// records, summary streams, and catalog entries. Safe to call more than once.
+pub fn MsiState.destroy(mut state: MsiState) {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.databases = slab_new(TAG_DATABASE)
+    state.summaries = slab_new(TAG_SUMMARY)
+    state.views = slab_new(TAG_VIEW)
+    state.records = slab_new(TAG_RECORD)
+    state.products_handles = slab_new(TAG_PRODUCT)
+    state.catalog = Vec.new()
+    state.ui_level = INSTALLUILEVEL_DEFAULT
+    state.ui_hwnd = 0
+}
+
+priv fn find_product_idx(state: MsiState, product_code: str) -> Option<u64> {
+    for i in 0..state.catalog.len() {
+        if win32_rt_base.ascii_eq_ignore_case(state.catalog[i].product_code, product_code) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_product_property(info: ProductInfo, attr: str) -> Option<str> {
+    for p in info.properties {
+        if win32_rt_base.ascii_eq_ignore_case(p.name, attr) {
+            return .Some(p.value.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic and unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn valid_guest_range(addr: u64, size: u64) -> bool {
+    if addr == 0 {
+        return false
+    }
+    if size == 0 {
+        return true
+    }
+    checked_add64(addr, size - 1).is_some()
+}
+
+priv fn guest_read_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_range(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_read_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_range(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_write_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_range(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+priv fn guest_write_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_range(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0 {
+        return true
+    }
+    if !valid_guest_range(addr, n) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+priv fn format_u32_decimal(v: u32) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, v.to_u64())
+    out
+}
+
+priv fn format_i32_decimal(v: i32) -> str {
+    if v >= 0 {
+        return format_u32_decimal(v.cast_unsigned())
+    }
+    let mag = (-(v + 1)).to_u64() + 1
+    let out: str = "-"
+    std.text.push_u64(mut out, mag)
+    out
+}
+
+priv fn parse_i32_decimal(s: str) -> Option<i32> {
+    let n = s.len()
+    if n == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    if s.byte(0) == '-' {
+        neg = true
+        i = 1
+    } else if s.byte(0) == '+' {
+        i = 1
+    }
+    if i >= n {
+        return .None
+    }
+    let acc: u64 = 0
+    let limit: u64 = if neg { 2_147_483_648u64 } else { 2_147_483_647u64 }
+    while i < n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = (acc * 10) + (b - '0').to_u64()
+        if acc > limit {
+            return .None
+        }
+        i += 1
+    }
+    if neg {
+        if acc == 2_147_483_648u64 {
+            .Some(std.i32.MIN)
+        } else {
+            .Some(-(acc.to_i32()))
+        }
+    } else {
+        .Some(acc.to_i32())
+    }
+}

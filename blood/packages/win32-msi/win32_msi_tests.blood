@@ -1,0 +1,931 @@
+/// Comprehensive pure, `MemFs`, and `GuestMemSys` tests for `win32_msi`.
+namespace win32_msi
+
+priv fn alloc_scratch() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0 { 4096 } else { ps }
+    let len = page * 4
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn put_a(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try win32_rt_base.write_cstr_u8(addr, text.len() + 1, text)).is_ok()
+}
+
+priv fn put_w(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf16_code_unit_len(text)
+    let _ = (try win32_rt_base.write_wstr_u16(addr, units + 1, text)).is_ok()
+}
+
+priv fn get_a(addr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_cstr_u8(addr, 4096)?
+}
+
+priv fn get_w(addr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_wstr_u16(addr, 4096)?
+}
+
+priv fn push_ref(mut b: std.bytes.Bytes, idx: u32, long_refs: bool) {
+    b.push_u16_le((idx & 0xFFFF).to_u16())
+    if long_refs {
+        b.push_byte(((idx >> 16) & 0xFF).to_u8())
+    }
+}
+
+priv fn push_i16_bias(mut b: std.bytes.Bytes, v: i16) {
+    b.push_u16_le(v.to_u16() ^ 0x8000u16)
+}
+
+priv fn push_i32_bias(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(v.cast_unsigned() ^ 0x8000_0000u32)
+}
+
+priv fn build_summary_stream(
+    title: str,
+    author: str,
+    rev: str,
+    app_name: str,
+    page_count: i32,
+    word_count: i32,
+    security: i32,
+    create_lo: u32,
+    create_hi: u32,
+    codepage: i16,
+) -> Vec<u8> {
+    // Emit PID_TITLE before PID_CODEPAGE to verify two-pass codepage decoding.
+    let pids: Vec<u32> = [
+        PID_TITLE, PID_CODEPAGE, PID_AUTHOR, PID_REVNUMBER,
+        PID_APPNAME, PID_PAGECOUNT, PID_WORDCOUNT, PID_SECURITY, PID_CREATE_DTM,
+    ]
+    let payloads: Vec<Vec<u8>> = Vec.new()
+
+    // Helper closure-free encoding of 4-byte-padded TypedPropertyValue payloads.
+    let strs: Vec<str> = [title.clone(), author.clone(), rev.clone(), app_name.clone()]
+    let str_vecs: Vec<Vec<u8>> = Vec.new()
+    for s in strs {
+        let pb = std.bytes.Bytes.new()
+        pb.push_u16_le(VT_LPSTR.to_u16())
+        pb.push_u16_le(0)
+        pb.push_u32_le((s.len() + 1).to_u32())
+        pb.push_str(s)
+        pb.push_byte(0)
+        while (pb.len() & 3) != 0 { pb.push_byte(0) }
+        str_vecs.push(std.bytes.Bytes.into_vec(move pb))
+    }
+
+    let cp_b = std.bytes.Bytes.new()
+    cp_b.push_u16_le(VT_I2.to_u16())
+    cp_b.push_u16_le(0)
+    cp_b.push_u16_le(codepage.to_u16())
+    cp_b.push_u16_le(0)
+
+    let ints: Vec<i32> = [page_count, word_count, security]
+    let int_vecs: Vec<Vec<u8>> = Vec.new()
+    for iv in ints {
+        let ib = std.bytes.Bytes.new()
+        ib.push_u16_le(VT_I4.to_u16())
+        ib.push_u16_le(0)
+        ib.push_u32_le(iv.cast_unsigned())
+        int_vecs.push(std.bytes.Bytes.into_vec(move ib))
+    }
+
+    let ft_b = std.bytes.Bytes.new()
+    ft_b.push_u16_le(VT_FILETIME.to_u16())
+    ft_b.push_u16_le(0)
+    ft_b.push_u32_le(create_lo)
+    ft_b.push_u32_le(create_hi)
+
+    payloads.push(str_vecs[0].clone())
+    payloads.push(std.bytes.Bytes.into_vec(move cp_b))
+    payloads.push(str_vecs[1].clone())
+    payloads.push(str_vecs[2].clone())
+    payloads.push(str_vecs[3].clone())
+    payloads.push(int_vecs[0].clone())
+    payloads.push(int_vecs[1].clone())
+    payloads.push(int_vecs[2].clone())
+    payloads.push(std.bytes.Bytes.into_vec(move ft_b))
+
+    let n = pids.len()
+    let dir_end = 8u64 + (n * 8)
+    let cur_off = dir_end
+    let offsets: Vec<u32> = Vec.new()
+    for p in payloads {
+        offsets.push(cur_off.to_u32())
+        cur_off += p.len()
+    }
+    let sec_size = cur_off
+
+    let out = std.bytes.Bytes.new()
+    // PropertySetStream header (28 bytes) + 1 section entry (20 bytes) = 48.
+    out.push_u16_le(0xFFFE)
+    out.push_u16_le(0)
+    out.push_u32_le(0x0002_0006)
+    for _ in 0..16 { out.push_byte(0) }
+    out.push_u32_le(1)
+    out.push_bytes(FMTID_SUMMARY_INFORMATION)
+    out.push_u32_le(48)
+
+    // PropertySet
+    out.push_u32_le(sec_size.to_u32())
+    out.push_u32_le(n.to_u32())
+    for i in 0..n {
+        out.push_u32_le(pids[i])
+        out.push_u32_le(offsets[i])
+    }
+    for p in payloads {
+        out.push_bytes(p.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_synthetic_msi(long_refs: bool, include_summary: bool) -> Vec<u8> fails { ms_cfb.CfbError } {
+    // 1-based string pool:
+    //  1: Property         2: Value            3: ProductName
+    //  4: Sample Utility   5: ProductVersion   6: 2.4.1
+    //  7: ProductCode      8: {11111111-2222-3333-4444-555555555555}
+    //  9: Numbers         10: Id              11: Small
+    // 12: Big             13: Note            14: first
+    // 15: second          16: Binary          17: Name
+    // 18: Data            19: Blob1           20: EmptyTbl
+    let pool: Vec<str> = [
+        "Property", "Value", "ProductName", "Sample Utility",
+        "ProductVersion", "2.4.1", "ProductCode", "{11111111-2222-3333-4444-555555555555}",
+        "Numbers", "Id", "Small", "Big", "Note", "first", "second",
+        "Binary", "Name", "Data", "Blob1", "EmptyTbl",
+    ]
+
+    let sp = std.bytes.Bytes.new()
+    let sd = std.bytes.Bytes.new()
+    sp.push_u16_le(65001u16)
+    sp.push_u16_le(if long_refs { STRING_POOL_LONG_REFS_FLAG } else { 0u16 })
+    for s in pool {
+        sp.push_u16_le(s.len().to_u16())
+        sp.push_u16_le(1u16)
+        sd.push_str(s)
+    }
+
+    // _Tables: Property(1), Numbers(9), Binary(16), EmptyTbl(20)
+    let tbls = std.bytes.Bytes.new()
+    push_ref(mut tbls, 1, long_refs)
+    push_ref(mut tbls, 9, long_refs)
+    push_ref(mut tbls, 16, long_refs)
+    push_ref(mut tbls, 20, long_refs)
+
+    // _Columns (9 entries)
+    // Property: (1, Property, 0x2848 s72 PK), (2, Value, 0x0A00 l0)
+    // Numbers:  (1, Id, 0x2002 i2 PK), (2, Small, 0x1002 I2), (3, Big, 0x1004 I4), (4, Note, 0x1840 S64)
+    // Binary:   (1, Name, 0x2848 s72 PK), (2, Data, 0x0900 v0)
+    // EmptyTbl: (1, Id, 0x2002 i2 PK)
+    let c_tbl: Vec<u32> = [1, 1, 9, 9, 9, 9, 16, 16, 20]
+    let c_num: Vec<i16> = [1, 2, 1, 2, 3, 4, 1, 2, 1]
+    let c_nam: Vec<u32> = [1, 2, 10, 11, 12, 13, 17, 18, 10]
+    let c_typ: Vec<i16> = [0x2848, 0x0A00, 0x2002, 0x1002, 0x1004, 0x1840, 0x2848, 0x0900, 0x2002]
+
+    let cols = std.bytes.Bytes.new()
+    for v in c_tbl { push_ref(mut cols, v, long_refs) }
+    for v in c_num { push_i16_bias(mut cols, v) }
+    for v in c_nam { push_ref(mut cols, v, long_refs) }
+    for v in c_typ { push_i16_bias(mut cols, v) }
+
+    // Property (3 rows)
+    let prop = std.bytes.Bytes.new()
+    push_ref(mut prop, 3, long_refs)
+    push_ref(mut prop, 5, long_refs)
+    push_ref(mut prop, 7, long_refs)
+    push_ref(mut prop, 4, long_refs)
+    push_ref(mut prop, 6, long_refs)
+    push_ref(mut prop, 8, long_refs)
+
+    // Numbers (2 rows):
+    //   row 0: (10, -42, -100000, "first")
+    //   row 1: (20, NULL, NULL, "second")
+    let nums = std.bytes.Bytes.new()
+    push_i16_bias(mut nums, 10)
+    push_i16_bias(mut nums, 20)
+    push_i16_bias(mut nums, -42)
+    nums.push_u16_le(0)
+    push_i32_bias(mut nums, -100_000)
+    nums.push_u32_le(0)
+    push_ref(mut nums, 14, long_refs)
+    push_ref(mut nums, 15, long_refs)
+
+    // Binary (1 row): ("Blob1", marker=1) -> stream Binary.Blob1
+    let bin_tbl = std.bytes.Bytes.new()
+    push_ref(mut bin_tbl, 19, long_refs)
+    bin_tbl.push_u16_le(1)
+
+    let cf = ms_cfb.CompoundFile.create(ms_cfb.Buffer.new())?
+    cf.write_stream(encode_stream_name("_StringPool", true), sp.view_of())?
+    cf.write_stream(encode_stream_name("_StringData", true), sd.view_of())?
+    cf.write_stream(encode_stream_name("_Tables", true), tbls.view_of())?
+    cf.write_stream(encode_stream_name("_Columns", true), cols.view_of())?
+    cf.write_stream(encode_stream_name("Property", true), prop.view_of())?
+    cf.write_stream(encode_stream_name("Numbers", true), nums.view_of())?
+    cf.write_stream(encode_stream_name("Binary", true), bin_tbl.view_of())?
+    cf.write_stream(encode_stream_name("Binary.Blob1", false), b"0123456789ABCDEF")?
+    if include_summary {
+        let sum = build_summary_stream(
+            "Sample Installer", "Example Vendor", "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+            "Windows Installer", 200, 2, 2, 0x1122_3344, 0x01D9_5566, -535i16,
+        )
+        cf.write_stream(SUMMARY_INFO_STREAM, sum.view_of())?
+    }
+    cf.flush()?
+    ms_cfb.Buffer.into_vec(ms_cfb.CompoundFile.into_inner(move cf))
+}
+
+priv fn build_minimal_pe64_with_version(
+    major: u16, minor: u16, build: u16, rev: u16, lang: u16,
+) -> Vec<u8> {
+    // DOS (0x40) + PE sig (4) + COFF (20) + Opt64 (240) + 1 Section (40) = 0x158 -> pad to 0x200.
+    // `.rsrc` at VA 0x1000, raw offset 0x200, size 0x100.
+    let img = Vec.zeroed_u8(0x300)
+    let b = img.view_of_mut()
+    b[0] = 'M'
+    b[1] = 'Z'
+    std.bytes.store_u32_le_slice(mut b, 0x3C, 0x40)
+    b[0x40] = 'P'
+    b[0x41] = 'E'
+    std.bytes.store_u16_le_slice(mut b, 0x46, 1)       // NumberOfSections
+    std.bytes.store_u16_le_slice(mut b, 0x54, 240)     // SizeOfOptionalHeader
+    std.bytes.store_u16_le_slice(mut b, 0x58, 0x020B)  // PE32+
+    std.bytes.store_u32_le_slice(mut b, 0x58 + 108, 16)
+    std.bytes.store_u32_le_slice(mut b, 0x58 + 128, 0x1000) // Resource RVA
+    std.bytes.store_u32_le_slice(mut b, 0x58 + 132, 0x100)  // Resource Size
+    // Section header at 0x148
+    std.bytes.store_u32_le_slice(mut b, 0x148 + 8, 0x100)   // VirtualSize
+    std.bytes.store_u32_le_slice(mut b, 0x148 + 12, 0x1000) // VirtualAddress
+    std.bytes.store_u32_le_slice(mut b, 0x148 + 16, 0x100)  // SizeOfRawData
+    std.bytes.store_u32_le_slice(mut b, 0x148 + 20, 0x200)  // PointerToRawData
+
+    // Root dir @ +0x00 -> type 16 subdir @ +0x18
+    std.bytes.store_u16_le_slice(mut b, 0x200 + 14, 1)
+    std.bytes.store_u32_le_slice(mut b, 0x200 + 16, 16)
+    std.bytes.store_u32_le_slice(mut b, 0x200 + 20, 0x8000_0018)
+    // Name dir @ +0x18 -> id 1 subdir @ +0x30
+    std.bytes.store_u16_le_slice(mut b, 0x218 + 14, 1)
+    std.bytes.store_u32_le_slice(mut b, 0x218 + 16, 1)
+    std.bytes.store_u32_le_slice(mut b, 0x218 + 20, 0x8000_0030)
+    // Lang dir @ +0x30 -> lang data entry @ +0x48
+    std.bytes.store_u16_le_slice(mut b, 0x230 + 14, 1)
+    std.bytes.store_u32_le_slice(mut b, 0x230 + 16, lang.to_u32())
+    std.bytes.store_u32_le_slice(mut b, 0x230 + 20, 0x48)
+    // Data entry @ +0x48 -> RVA 0x1058, size 0x60
+    std.bytes.store_u32_le_slice(mut b, 0x248, 0x1058)
+    std.bytes.store_u32_le_slice(mut b, 0x24C, 0x60)
+
+    // VS_VERSIONINFO @ +0x58 (file 0x258)
+    std.bytes.store_u16_le_slice(mut b, 0x258, 0x60)
+    std.bytes.store_u16_le_slice(mut b, 0x25A, 52)
+    let key = win32_rt_base.utf8_to_utf16le_z("VS_VERSION_INFO")
+    img.copy_from_slice(0x25E, key.view_of(), 0, key.len())
+    let b2 = img.view_of_mut()
+    // 6 + 32 = 38 -> align4 = 40 (0x28) -> file 0x280
+    std.bytes.store_u32_le_slice(mut b2, 0x280, 0xFEEF_04BD)
+    std.bytes.store_u32_le_slice(mut b2, 0x288, (major.to_u32() << 16) | minor.to_u32())
+    std.bytes.store_u32_le_slice(mut b2, 0x28C, (build.to_u32() << 16) | rev.to_u32())
+    img
+}
+
+test "stream-name codec round-trips tables, streams, and SummaryInformation" {
+    assert ABI_VERSION == 1
+    assert DISPATCH_BASE == 0xFFFF_4D53_4900_0000
+    assert DISPATCH_STRIDE == 16
+    assert MSI_EXPORT_COUNT == 51
+    assert MSI_EXPORT_NAMES.len() == 51
+
+    for name in ["_StringPool", "_StringData", "_Tables", "_Columns", "Property", "File", "A", "ab"] {
+        let enc = encode_stream_name(name, true)
+        let (dec, is_tbl) = decode_stream_name(enc)
+        assert dec == name
+        assert is_tbl
+        // Leading '/' followed by UTF-8 encoding of U+4840 (0xE4 0xA1 0x80).
+        assert enc.byte(0) == '/'
+        assert enc.byte(1) == 0xE4 && enc.byte(2) == 0xA1 && enc.byte(3) == 0x80
+    }
+    let bin_enc = encode_stream_name("Binary.Blob1", false)
+    let (bin_dec, bin_tbl) = decode_stream_name(bin_enc)
+    assert bin_dec == "Binary.Blob1" && !bin_tbl
+
+    // OLE property-set stream stays uncompressed with leading 0x05.
+    let sum_enc = encode_stream_name("\x05SummaryInformation", false)
+    assert sum_enc == SUMMARY_INFO_STREAM
+    assert sum_enc.byte(1) == 0x05
+    let (sum_dec, sum_tbl) = decode_stream_name(sum_enc)
+    assert sum_dec == "\x05SummaryInformation" && !sum_tbl
+}
+
+priv fn assert_summary_err(data: [u8], expected: u32) {
+    match (try parse_summary_info(data)) {
+        .Ok(_) => assert false
+        .Err(err) => assert err.code == expected
+    }
+}
+
+test "summary info parser rejects truncated and overflowing streams" {
+    assert (try parse_summary_info(b"")).is_err()
+    assert (try parse_summary_info(b"short")).is_err()
+
+    let valid = build_summary_stream("T", "A", "R", "App", 100, 1, 0, 1, 2, 1252)
+    let parsed = parse_summary_info(valid.view_of())?
+    assert parsed.count() == 9
+    assert parsed.get(PID_TITLE) == .Some(.Lpstr("T"))
+    assert parsed.get(PID_CODEPAGE) == .Some(.I2(1252))
+    assert parsed.get(PID_CREATE_DTM) == .Some(.Filetime { low: 1, high: 2 })
+
+    // Bad byte order
+    let bad_bo = valid.clone()
+    bad_bo[0] = 0x12
+    assert_summary_err(bad_bo.view_of(), ERROR_INVALID_DATA)
+
+    // Bad FMTID
+    let bad_fmt = valid.clone()
+    bad_fmt[28] ^= 0xFF
+    assert_summary_err(bad_fmt.view_of(), ERROR_INVALID_DATA)
+
+    // Section offset overflowing past EOF
+    let bad_off = valid.clone()
+    let bs = bad_off.view_of_mut()
+    std.bytes.store_u32_le_slice(mut bs, 44, 0xFFFF_FFF0)
+    assert_summary_err(bad_off.view_of(), ERROR_INVALID_DATA)
+
+    // Property string length overflowing section bounds
+    let bad_slen = valid.clone()
+    let bs2 = bad_slen.view_of_mut()
+    // First property offset is at 48 + 8 + 4 = 60; relative to 48 -> 80 -> file 128; len at 132.
+    std.bytes.store_u32_le_slice(mut bs2, 132, 0x7FFF_FFFF)
+    assert_summary_err(bad_slen.view_of(), ERROR_INVALID_DATA)
+
+    // NumProperties wrapping multiplication
+    let bad_np = valid.clone()
+    let bs3 = bad_np.view_of_mut()
+    std.bytes.store_u32_le_slice(mut bs3, 52, 0xFFFF_FFFF)
+    assert_summary_err(bad_np.view_of(), ERROR_INVALID_DATA)
+}
+
+test "end-to-end MSI open, SQL view, two-call strings, binary stream, summary info over MemFs" {
+    provide { std.sys.MemFs, port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        std.sys.Fs.make_dir_all("/drive_c/pkg")?
+
+        for use_long in [false, true] {
+            let msi = build_synthetic_msi(use_long, true)?
+            let host_file = if use_long { "/drive_c/pkg/long.msi" } else { "/drive_c/pkg/short.msi" }
+            let win_file = if use_long { "C:\\pkg\\LONG.MSI" } else { "C:\\pkg\\short.msi" }
+            std.sys.Fs.write(host_file, msi)?
+
+            let state = MsiState.with_drive_c("/drive_c")?
+            let p_path = buf + 1          // +1 unaligned
+            let p_sql = buf + 257         // +1 unaligned
+            let p_hdb = buf + 513         // +1 unaligned
+            let p_hview = buf + 521       // +1 unaligned
+            let p_hrec = buf + 529        // +1 unaligned
+            let p_hsum = buf + 537        // +1 unaligned
+            let p_vt = buf + 545          // +1 unaligned
+            let p_ival = buf + 553        // +1 unaligned
+            let p_ft = buf + 561          // +1 unaligned
+            let p_cch = buf + 577         // +1 unaligned
+            let p_out = buf + 601         // +1 unaligned
+
+            // CREATE / CREATEDIRECT honestly return ERROR_CALL_NOT_IMPLEMENTED.
+            put_w(p_path, win_file)
+            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_CREATE, p_hdb) == ERROR_CALL_NOT_IMPLEMENTED
+            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_CREATEDIRECT, p_hdb) == ERROR_CALL_NOT_IMPLEMENTED
+
+            // Missing file returns ERROR_OPEN_FAILED; traversal returns ERROR_BAD_PATHNAME.
+            put_w(p_path, "C:\\pkg\\nope.msi")
+            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_READONLY, p_hdb) == ERROR_OPEN_FAILED
+            put_w(p_path, "C:\\..\\etc\\passwd")
+            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_READONLY, p_hdb) == ERROR_BAD_PATHNAME
+
+            // Open valid MSI via case-insensitive VFS path.
+            put_w(p_path, win_file)
+            assert msi_open_database_w(mut state, p_path, MSIDBOPEN_READONLY, p_hdb) == ERROR_SUCCESS
+            let h_db = port_guest_mem.GuestMemSys.rd_u32(p_hdb)
+            assert h_db != 0
+            assert state.handle_kind(h_db) == .Some(.Database)
+            assert msi_get_database_state(state, h_db) == MSIDBSTATE_READ
+            assert msi_get_database_state(state, 9999) == MSIDBSTATE_ERROR
+
+            // Query: SELECT Value FROM Property WHERE Property = 'ProductVersion'
+            put_w(p_sql, "SELECT Value FROM Property WHERE Property = 'ProductVersion'")
+            assert msi_database_open_view_w(mut state, h_db, p_sql, p_hview) == ERROR_SUCCESS
+            let h_view = port_guest_mem.GuestMemSys.rd_u32(p_hview)
+            assert state.handle_kind(h_view) == .Some(.View)
+
+            // Unexecuted view: fetch fails, close returns ERROR_INVALID_HANDLE_STATE.
+            assert msi_view_fetch(mut state, h_view, p_hrec) == ERROR_FUNCTION_FAILED
+            assert msi_view_close(mut state, h_view) == ERROR_INVALID_HANDLE_STATE
+
+            // Column info works before execute.
+            let p_hcol = buf + 541
+            assert msi_view_get_column_info(mut state, h_view, MSICOLINFO_NAMES, p_hcol) == ERROR_SUCCESS
+            let h_cname = port_guest_mem.GuestMemSys.rd_u32(p_hcol)
+            assert msi_record_get_field_count(state, h_cname) == 1
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 32)
+            assert msi_record_get_string_w(state, h_cname, 1, p_out, p_cch) == ERROR_SUCCESS
+            assert get_w(p_out)? == "Value"
+            assert msi_close_handle(mut state, h_cname) == ERROR_SUCCESS
+
+            assert msi_view_get_column_info(mut state, h_view, MSICOLINFO_TYPES, p_hcol) == ERROR_SUCCESS
+            let h_ctype = port_guest_mem.GuestMemSys.rd_u32(p_hcol)
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 32)
+            assert msi_record_get_string_w(state, h_ctype, 1, p_out, p_cch) == ERROR_SUCCESS
+            assert get_w(p_out)? == "l0"
+            assert msi_close_handle(mut state, h_ctype) == ERROR_SUCCESS
+
+            // Execute and fetch.
+            assert msi_view_execute(mut state, h_view, 0) == ERROR_SUCCESS
+            assert msi_view_fetch(mut state, h_view, p_hrec) == ERROR_SUCCESS
+            let h_rec = port_guest_mem.GuestMemSys.rd_u32(p_hrec)
+            assert state.handle_kind(h_rec) == .Some(.Record)
+            assert msi_record_get_field_count(state, h_rec) == 1
+            assert msi_record_is_null(state, h_rec, 1) == 0
+
+            // Two-call ERROR_MORE_DATA for "2.4.1" (5 chars, needs 6 with NUL).
+            port_guest_mem.fill(p_out, 0xCCu8, 32)?
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 0)
+            assert msi_record_get_string_w(state, h_rec, 1, 0, p_cch) == ERROR_MORE_DATA
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 5
+
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 5)
+            assert msi_record_get_string_w(state, h_rec, 1, p_out, p_cch) == ERROR_MORE_DATA
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 5
+            assert port_guest_mem.GuestMemSys.rd_u8(p_out) == 0xCCu8
+
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 6)
+            assert msi_record_get_string_w(state, h_rec, 1, p_out, p_cch) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 5
+            assert get_w(p_out)? == "2.4.1"
+
+            // Second fetch returns ERROR_NO_MORE_ITEMS and zeros *phRecord.
+            assert msi_view_fetch(mut state, h_view, p_hrec) == ERROR_NO_MORE_ITEMS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_hrec) == 0
+            assert msi_view_close(mut state, h_view) == ERROR_SUCCESS
+            assert msi_close_handle(mut state, h_view) == ERROR_SUCCESS
+            assert msi_close_handle(mut state, h_rec) == ERROR_SUCCESS
+
+            // Parameterized query, backticks, ORDER BY, int16/int32 sign bias, and NULLs.
+            put_a(p_sql, "SELECT `Id`, `Small`, `Big`, `Note` FROM `Numbers` WHERE `Id` >= ? ORDER BY `Id` DESC")
+            assert msi_database_open_view_a(mut state, h_db, p_sql, p_hview) == ERROR_SUCCESS
+            let h_vn = port_guest_mem.GuestMemSys.rd_u32(p_hview)
+            let h_param = msi_create_record(mut state, 1)
+            assert msi_record_set_integer(mut state, h_param, 1, 10) == ERROR_SUCCESS
+            assert msi_view_execute(mut state, h_vn, h_param) == ERROR_SUCCESS
+            assert msi_view_fetch(mut state, h_vn, p_hrec) == ERROR_SUCCESS
+            let r1 = port_guest_mem.GuestMemSys.rd_u32(p_hrec)
+            assert msi_record_get_integer(state, r1, 1) == 20
+            assert msi_record_is_null(state, r1, 2) == 1
+            assert msi_record_get_integer(state, r1, 2) == MSI_NULL_INTEGER
+            assert msi_record_is_null(state, r1, 3) == 1
+            assert msi_record_get_integer(state, r1, 3) == MSI_NULL_INTEGER
+            assert msi_view_fetch(mut state, h_vn, p_hrec) == ERROR_SUCCESS
+            let r0 = port_guest_mem.GuestMemSys.rd_u32(p_hrec)
+            assert msi_record_get_integer(state, r0, 1) == 10
+            assert msi_record_get_integer(state, r0, 2) == -42
+            assert msi_record_get_integer(state, r0, 3) == -100_000
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 32)
+            assert msi_record_get_string_a(state, r0, 4, p_out, p_cch) == ERROR_SUCCESS
+            assert get_a(p_out)? == "first"
+
+            // IS NULL predicate + write SQL rejection + empty declared table.
+            put_a(p_sql, "SELECT Note FROM Numbers WHERE Small IS NULL")
+            assert msi_database_open_view_a(mut state, h_db, p_sql, p_hview) == ERROR_SUCCESS
+            let h_vnull = port_guest_mem.GuestMemSys.rd_u32(p_hview)
+            assert msi_view_execute(mut state, h_vnull, 0) == ERROR_SUCCESS
+            assert msi_view_fetch(mut state, h_vnull, p_hrec) == ERROR_SUCCESS
+            let rn = port_guest_mem.GuestMemSys.rd_u32(p_hrec)
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 16)
+            assert msi_record_get_string_a(state, rn, 1, p_out, p_cch) == ERROR_SUCCESS
+            assert get_a(p_out)? == "second"
+
+            put_a(p_sql, "INSERT INTO Property (Property, Value) VALUES ('A', 'B')")
+            assert msi_database_open_view_a(mut state, h_db, p_sql, p_hview) == ERROR_CALL_NOT_IMPLEMENTED
+
+            put_a(p_sql, "SELECT Id FROM EmptyTbl")
+            assert msi_database_open_view_a(mut state, h_db, p_sql, p_hview) == ERROR_SUCCESS
+            let h_ve = port_guest_mem.GuestMemSys.rd_u32(p_hview)
+            assert msi_view_execute(mut state, h_ve, 0) == ERROR_SUCCESS
+            assert msi_view_fetch(mut state, h_ve, p_hrec) == ERROR_NO_MORE_ITEMS
+
+            // Virtual _Tables query.
+            put_a(p_sql, "SELECT Name FROM _Tables ORDER BY Name ASC")
+            assert msi_database_open_view_a(mut state, h_db, p_sql, p_hview) == ERROR_SUCCESS
+            let h_vt = port_guest_mem.GuestMemSys.rd_u32(p_hview)
+            assert msi_view_execute(mut state, h_vt, 0) == ERROR_SUCCESS
+            let tcount: u32 = 0
+            while msi_view_fetch(mut state, h_vt, p_hrec) == ERROR_SUCCESS {
+                let hr = port_guest_mem.GuestMemSys.rd_u32(p_hrec)
+                assert msi_close_handle(mut state, hr) == ERROR_SUCCESS
+                tcount += 1
+            }
+            assert tcount == 4
+
+            // Binary stream reading via MsiRecordDataSize + MsiRecordReadStream.
+            put_w(p_sql, "SELECT Data FROM Binary WHERE Name = 'Blob1'")
+            assert msi_database_open_view_w(mut state, h_db, p_sql, p_hview) == ERROR_SUCCESS
+            let h_vb = port_guest_mem.GuestMemSys.rd_u32(p_hview)
+            assert msi_view_execute(mut state, h_vb, 0) == ERROR_SUCCESS
+            assert msi_view_fetch(mut state, h_vb, p_hrec) == ERROR_SUCCESS
+            let h_rb = port_guest_mem.GuestMemSys.rd_u32(p_hrec)
+            assert msi_record_data_size(state, h_rb, 1) == 16
+            // Size probe (NULL buf)
+            assert msi_record_read_stream(mut state, h_rb, 1, 0, p_cch) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 16
+            // Chunked read (6 then 16 -> 10 then 4 -> 0)
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 6)
+            assert msi_record_read_stream(mut state, h_rb, 1, p_out, p_cch) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 6
+            port_guest_mem.GuestMemSys.wr_u8(p_out + 6, 0)
+            assert get_a(p_out)? == "012345"
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 16)
+            assert msi_record_read_stream(mut state, h_rb, 1, p_out, p_cch) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 10
+            port_guest_mem.GuestMemSys.wr_u8(p_out + 10, 0)
+            assert get_a(p_out)? == "6789ABCDEF"
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 4)
+            assert msi_record_read_stream(mut state, h_rb, 1, p_out, p_cch) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 0
+
+            // Summary info (write count > 0 rejected honestly).
+            assert msi_get_summary_information_w(mut state, h_db, 0, 1, p_hsum) == ERROR_CALL_NOT_IMPLEMENTED
+            assert msi_get_summary_information_w(mut state, h_db, 0, 0, p_hsum) == ERROR_SUCCESS
+            let h_sum = port_guest_mem.GuestMemSys.rd_u32(p_hsum)
+            assert state.handle_kind(h_sum) == .Some(.SummaryInfo)
+            assert msi_summary_info_get_property_count(state, h_sum, p_cch) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 9
+
+            // PID_TITLE ("Sample Installer" = 16 chars) two-call ERROR_MORE_DATA.
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 0)
+            assert msi_summary_info_get_property_w(
+                state, h_sum, PID_TITLE, p_vt, 0, 0, 0, p_cch,
+            ) == ERROR_MORE_DATA
+            assert port_guest_mem.GuestMemSys.rd_u32(p_vt) == VT_LPSTR
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 16
+            port_guest_mem.GuestMemSys.wr_u32(p_cch, 17)
+            assert msi_summary_info_get_property_w(
+                state, h_sum, PID_TITLE, p_vt, 0, 0, p_out, p_cch,
+            ) == ERROR_SUCCESS
+            assert get_w(p_out)? == "Sample Installer"
+
+            // PID_CODEPAGE (VT_I2 = -535 -> 65001), PID_PAGECOUNT (VT_I4 = 200), PID_CREATE_DTM (VT_FILETIME).
+            assert msi_summary_info_get_property_w(
+                state, h_sum, PID_CODEPAGE, p_vt, p_ival, 0, 0, 0,
+            ) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_vt) == VT_I2
+            assert port_guest_mem.GuestMemSys.rd_u32(p_ival).cast_signed() == -535
+
+            assert msi_summary_info_get_property_w(
+                state, h_sum, PID_PAGECOUNT, p_vt, p_ival, 0, 0, 0,
+            ) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_vt) == VT_I4
+            assert port_guest_mem.GuestMemSys.rd_u32(p_ival) == 200
+
+            assert msi_summary_info_get_property_w(
+                state, h_sum, PID_CREATE_DTM, p_vt, 0, p_ft, 0, 0,
+            ) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_vt) == VT_FILETIME
+            assert port_guest_mem.GuestMemSys.rd_u32(p_ft) == 0x1122_3344
+            assert port_guest_mem.GuestMemSys.rd_u32(p_ft + 4) == 0x01D9_5566
+
+            // Absent valid PID yields VT_EMPTY + ERROR_SUCCESS; out-of-range PID yields ERROR_UNKNOWN_PROPERTY.
+            assert msi_summary_info_get_property_w(
+                state, h_sum, PID_COMMENTS, p_vt, 0, 0, 0, 0,
+            ) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_vt) == VT_EMPTY
+            assert msi_summary_info_get_property_w(
+                state, h_sum, 99, p_vt, 0, 0, 0, 0,
+            ) == ERROR_UNKNOWN_PROPERTY
+
+            // Also open summary info directly by path (via A variant).
+            let p_path_a = buf + 901
+            put_a(p_path_a, win_file)
+            assert msi_get_summary_information_a(mut state, 0, p_path_a, 0, p_hsum) == ERROR_SUCCESS
+            let h_sum2 = port_guest_mem.GuestMemSys.rd_u32(p_hsum)
+            assert h_sum2 != h_sum
+            assert msi_summary_info_get_property_count(state, h_sum2, p_cch) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 9
+
+            // Closing database handle invalidates it (stale handle rejection).
+            assert msi_close_handle(mut state, 0) == ERROR_SUCCESS
+            assert msi_close_handle(mut state, h_db) == ERROR_SUCCESS
+            assert msi_close_handle(mut state, h_db) == ERROR_INVALID_HANDLE
+            assert msi_get_database_state(state, h_db) == MSIDBSTATE_ERROR
+            // Re-opening allocates a new generation, not aliasing h_db.
+            assert msi_open_database_a(mut state, p_path_a, MSIDBOPEN_DIRECT, p_hdb) == ERROR_SUCCESS
+            let h_db2 = port_guest_mem.GuestMemSys.rd_u32(p_hdb)
+            assert h_db2 != h_db
+
+            // Close all remaining handles and verify count > 0, then 0 open.
+            let closed = msi_close_all_handles(mut state)
+            assert closed >= 10
+            assert state.open_handle_count() == 0
+            assert msi_close_handle(mut state, h_db2) == ERROR_INVALID_HANDLE
+
+            state.destroy()
+            assert state.is_destroyed()
+            // Double-destroy is a safe no-op.
+            state.destroy()
+        }
+
+        // Database without \x05SummaryInformation returns empty summary info (count 0).
+        let nosum = build_synthetic_msi(false, false)?
+        let st2 = MsiState.with_drive_c("/drive_c")?
+        let h_ns = match st2.open_database_bytes(move nosum) {
+            .Ok(h) => h
+            .Err(_) => { assert false; 0u32 }
+        }
+        assert msi_get_summary_information_w(mut st2, h_ns, 0, 0, buf + 1) == ERROR_SUCCESS
+        let h_s0 = port_guest_mem.GuestMemSys.rd_u32(buf + 1)
+        assert msi_summary_info_get_property_count(st2, h_s0, buf + 9) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(buf + 9) == 0
+        // Corrupt MSI bytes and invalid _StringPool are rejected cleanly.
+        let corrupt: Vec<u8> = Vec.new()
+        corrupt.push_bytes(b"not an ole2 compound file")
+        assert (try MsiDatabase.from_bytes(move corrupt)) is .Err(MsiError { code: 1620 })
+
+        // Win64 stack-argument dispatch for MsiSummaryInfoGetPropertyW (7 args).
+        let sum_msi = build_synthetic_msi(false, true)?
+        let h_db3 = match st2.open_database_bytes(move sum_msi) {
+            .Ok(h) => h
+            .Err(_) => { assert false; 0u32 }
+        }
+        assert msi_get_summary_information_w(mut st2, h_db3, 0, 0, buf + 1) == ERROR_SUCCESS
+        let h_s3 = port_guest_mem.GuestMemSys.rd_u32(buf + 1)
+        let rsp3 = buf + 2049 // +1 unaligned
+        let p_vt3 = buf + 2201
+        let p_buf3 = buf + 2301
+        let p_cch3 = buf + 2501
+        port_guest_mem.GuestMemSys.wr_u32(p_cch3, 64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp3 + 0x20, 0)      // pftValue
+        port_guest_mem.GuestMemSys.wr_u64(rsp3 + 0x28, p_buf3) // szValueBuf
+        port_guest_mem.GuestMemSys.wr_u64(rsp3 + 0x30, p_cch3) // pcchValueBuf
+        assert dispatch_msi(
+            mut st2, "MsiSummaryInfoGetPropertyW",
+            h_s3.to_u64(), PID_AUTHOR.to_u64(), p_vt3, 0, rsp3,
+        ) == .Some(ERROR_SUCCESS.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u32(p_vt3) == VT_LPSTR
+        assert get_w(p_buf3)? == "Example Vendor"
+
+        // SQL DISTINCT, OR, and escaped single quotes ('') plus invalid parameter handle.
+        put_a(buf + 2601, "SELECT DISTINCT Value FROM Property WHERE Property = 'ProductName' OR Property = 'ProductVersion'")
+        assert msi_database_open_view_a(mut st2, h_db3, buf + 2601, buf + 17) == ERROR_SUCCESS
+        let h_vor = port_guest_mem.GuestMemSys.rd_u32(buf + 17)
+        assert msi_view_execute(mut st2, h_vor, h_db3) == ERROR_INVALID_HANDLE
+        assert msi_view_execute(mut st2, h_vor, 0) == ERROR_SUCCESS
+        assert msi_view_fetch(mut st2, h_vor, buf + 21) == ERROR_SUCCESS
+        assert msi_view_fetch(mut st2, h_vor, buf + 21) == ERROR_SUCCESS
+        assert msi_view_fetch(mut st2, h_vor, buf + 21) == ERROR_NO_MORE_ITEMS
+        assert msi_view_get_column_info(mut st2, h_vor, 99, buf + 21) == ERROR_INVALID_PARAMETER
+
+        put_a(buf + 2601, "SELECT Value FROM Property WHERE Property = 'No''Match'")
+        assert msi_database_open_view_a(mut st2, h_db3, buf + 2601, buf + 25) == ERROR_SUCCESS
+        let h_vq = port_guest_mem.GuestMemSys.rd_u32(buf + 25)
+        assert msi_view_execute(mut st2, h_vq, 0) == ERROR_SUCCESS
+        assert msi_view_fetch(mut st2, h_vq, buf + 29) == ERROR_NO_MORE_ITEMS
+
+        // Extended 32-bit _StringPool entry length (len == 0 && refcount > 0) + unused slot.
+        let sp_ext = std.bytes.Bytes.new()
+        let sd_ext = std.bytes.Bytes.new()
+        sp_ext.push_u16_le(1252)
+        sp_ext.push_u16_le(0)
+        sp_ext.push_u16_le(0)
+        sp_ext.push_u16_le(0) // unused slot 1
+        sp_ext.push_u16_le(0)
+        sp_ext.push_u16_le(1) // extended length slot 2
+        sp_ext.push_u32_le(5)
+        sd_ext.push_str("hello")
+        let (cp_ext, lr_ext, strs_ext) = decode_string_pool(sp_ext.view_of(), sd_ext.view_of())?
+        assert cp_ext == 1252 && !lr_ext && strs_ext.len() == 2
+        assert strs_ext[0] == "" && strs_ext[1] == "hello"
+
+        st2.destroy()
+
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "records, product catalog, UI level, file version, and unaligned Win64 dispatch" {
+    provide { std.sys.MemFs, port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        std.sys.Fs.make_dir_all("/drive_c/bin")?
+        let pe = build_minimal_pe64_with_version(3, 14, 159, 26, 1033)
+        std.sys.Fs.write("/drive_c/bin/sample.dll", pe)?
+        let plain: Vec<u8> = Vec.new()
+        plain.push_bytes(b"not a pe")
+        std.sys.Fs.write("/drive_c/bin/plain.txt", plain)?
+
+        let state = MsiState.with_drive_c("/drive_c")?
+        let prod_code = "{11111111-2222-3333-4444-55555555ABCD}"
+        let upg_code = "{99999999-8888-7777-6666-555555555555}"
+        let comp_code = "{ABCDEF01-2345-6789-ABCD-EF0123456789}"
+
+        let p_a = buf + 1
+        let p_b = buf + 129
+        let p_cch = buf + 257
+        let p_out = buf + 265
+        let p_hwnd = buf + 513
+
+        // Record operations (including win32_services.c sequence).
+        assert msi_create_record(mut state, MSIRECORD_MAXFIELDS + 1) == 0
+        let rec = msi_create_record(mut state, 2)
+        assert rec != 0
+        assert msi_record_get_field_count(state, rec) == 2
+        assert msi_record_is_null(state, rec, 0) == 1
+        assert msi_record_is_null(state, rec, 2) == 1
+        assert msi_record_set_integer(mut state, rec, 2, -12345) == ERROR_SUCCESS
+        assert msi_record_get_integer(state, rec, 2) == -12345
+        assert msi_record_is_null(state, rec, 2) == 0
+        assert msi_record_data_size(state, rec, 2) == 4
+        // Integer converts to decimal string in MsiRecordGetString.
+        port_guest_mem.GuestMemSys.wr_u32(p_cch, 16)
+        assert msi_record_get_string_a(state, rec, 2, p_out, p_cch) == ERROR_SUCCESS
+        assert get_a(p_out)? == "-12345"
+        // SetString / empty -> null.
+        put_w(p_a, "789")
+        assert msi_record_set_string_w(mut state, rec, 1, p_a) == ERROR_SUCCESS
+        assert msi_record_get_integer(state, rec, 1) == 789
+        put_w(p_a, "")
+        assert msi_record_set_string_w(mut state, rec, 1, p_a) == ERROR_SUCCESS
+        assert msi_record_is_null(state, rec, 1) == 1
+        // SetInteger(MSI_NULL_INTEGER) -> null; out-of-range -> ERROR_INVALID_PARAMETER.
+        assert msi_record_set_integer(mut state, rec, 3, 1) == ERROR_INVALID_PARAMETER
+        assert msi_record_set_integer(mut state, rec, 2, MSI_NULL_INTEGER) == ERROR_SUCCESS
+        assert msi_record_is_null(state, rec, 2) == 1
+        assert msi_record_set_integer(mut state, rec, 1, 55) == ERROR_SUCCESS
+        assert msi_record_clear_data(mut state, rec) == ERROR_SUCCESS
+        assert msi_record_is_null(state, rec, 1) == 1
+        assert msi_close_handle(mut state, rec) == ERROR_SUCCESS
+        assert msi_record_set_integer(mut state, rec, 1, 1) == ERROR_INVALID_HANDLE
+        assert msi_record_get_field_count(state, rec) == MSI_INVALID_FIELD_COUNT
+        assert msi_record_is_null(state, rec, 1) == 0
+
+        // Unregistered product -> INSTALLSTATE_UNKNOWN / ERROR_UNKNOWN_PRODUCT.
+        put_w(p_a, prod_code)
+        assert msi_query_product_state_w(state, p_a) == INSTALLSTATE_UNKNOWN
+        put_w(p_b, "ProductName")
+        port_guest_mem.GuestMemSys.wr_u32(p_cch, 32)
+        assert msi_get_product_info_w(state, p_a, p_b, p_out, p_cch) == ERROR_UNKNOWN_PRODUCT
+        assert msi_enum_products_w(state, 0, p_out) == ERROR_NO_MORE_ITEMS
+
+        // Register product in catalog + exercise Product handle slab.
+        let info = ProductInfo.new(prod_code)
+        info.upgrade_code = .Some(upg_code.clone())
+        info.user_name = .Some("User")
+        info.org_name = .Some("Org")
+        info.product_id = .Some("PID-001")
+        info.set_property("ProductName", "Sample Utility")
+        info.set_property("VersionString", "2.4.1")
+        info.set_feature("MainFeature", INSTALLSTATE_LOCAL)
+        info.set_component(comp_code, INSTALLSTATE_LOCAL, "C:\\bin\\sample.dll")
+        state.register_product(move info)
+        assert state.product_count() == 1
+
+        let h_prod = match state.open_product_handle(prod_code) {
+            .Ok(h) => h
+            .Err(_) => { assert false; 0u32 }
+        }
+        assert state.handle_kind(h_prod) == .Some(.Product)
+        assert state.product_handle_code(h_prod) == .Some(prod_code.clone())
+        assert msi_close_handle(mut state, h_prod) == ERROR_SUCCESS
+        assert state.product_handle_code(h_prod).is_none()
+
+        assert msi_query_product_state_w(state, p_a) == INSTALLSTATE_DEFAULT
+        // Case-insensitive GUID lookup via A (lowercase hex digits).
+        put_a(p_b, "{11111111-2222-3333-4444-55555555abcd}")
+        assert msi_query_product_state_a(state, p_b) == INSTALLSTATE_DEFAULT
+
+        // MsiGetProductInfoW: NULL probe -> ERROR_SUCCESS + len, short -> ERROR_MORE_DATA, full -> ERROR_SUCCESS.
+        put_w(p_b, "productname")
+        assert msi_get_product_info_w(state, p_a, p_b, 0, p_cch) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 14
+        port_guest_mem.GuestMemSys.wr_u32(p_cch, 10)
+        assert msi_get_product_info_w(state, p_a, p_b, p_out, p_cch) == ERROR_MORE_DATA
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cch) == 14
+        port_guest_mem.GuestMemSys.wr_u32(p_cch, 15)
+        assert msi_get_product_info_w(state, p_a, p_b, p_out, p_cch) == ERROR_SUCCESS
+        assert get_w(p_out)? == "Sample Utility"
+
+        // MsiEnumProductsW / RelatedProductsW / ClientsW / Feature / ComponentPath.
+        assert msi_enum_products_w(state, 0, p_out) == ERROR_SUCCESS
+        assert get_w(p_out)? == prod_code
+        assert msi_enum_products_w(state, 1, p_out) == ERROR_NO_MORE_ITEMS
+
+        put_w(p_b, upg_code)
+        assert msi_enum_related_products_w(state, p_b, 1, 0, p_out) == ERROR_INVALID_PARAMETER
+        assert msi_enum_related_products_w(state, p_b, 0, 0, p_out) == ERROR_SUCCESS
+        assert get_w(p_out)? == prod_code
+        assert msi_enum_related_products_w(state, p_b, 0, 1, p_out) == ERROR_NO_MORE_ITEMS
+
+        put_w(p_b, comp_code)
+        assert msi_enum_clients_w(state, p_b, 0, p_out) == ERROR_SUCCESS
+        assert get_w(p_out)? == prod_code
+        assert msi_enum_clients_w(state, p_b, 1, p_out) == ERROR_NO_MORE_ITEMS
+        put_w(p_b, "{00000000-0000-0000-0000-000000000000}")
+        assert msi_enum_clients_w(state, p_b, 0, p_out) == ERROR_UNKNOWN_COMPONENT
+
+        put_w(p_b, "MainFeature")
+        assert msi_query_feature_state_w(state, p_a, p_b) == INSTALLSTATE_LOCAL
+        put_w(p_b, "Missing")
+        assert msi_query_feature_state_w(state, p_a, p_b) == INSTALLSTATE_UNKNOWN
+
+        put_w(p_b, comp_code)
+        port_guest_mem.GuestMemSys.wr_u32(p_cch, 4)
+        assert msi_get_component_path_w(state, p_a, p_b, p_out, p_cch) == INSTALLSTATE_MOREDATA
+        port_guest_mem.GuestMemSys.wr_u32(p_cch, 32)
+        assert msi_get_component_path_w(state, p_a, p_b, p_out, p_cch) == INSTALLSTATE_LOCAL
+        assert get_w(p_out)? == "C:\\bin\\sample.dll"
+
+        // MsiGetFileVersionW (valid PE, non-PE, missing).
+        let p_lang = buf + 601
+        let p_lcch = buf + 641
+        put_w(p_a, "C:\\bin\\sample.dll")
+        port_guest_mem.GuestMemSys.wr_u32(p_cch, 32)
+        port_guest_mem.GuestMemSys.wr_u32(p_lcch, 16)
+        assert msi_get_file_version_w(state, p_a, p_out, p_cch, p_lang, p_lcch) == ERROR_SUCCESS
+        assert get_w(p_out)? == "3.14.159.26"
+        assert get_w(p_lang)? == "1033"
+        put_w(p_a, "C:\\bin\\plain.txt")
+        assert msi_get_file_version_w(state, p_a, p_out, p_cch, 0, 0) == ERROR_FILE_INVALID
+        put_w(p_a, "C:\\bin\\missing.dll")
+        assert msi_get_file_version_w(state, p_a, p_out, p_cch, 0, 0) == ERROR_FILE_NOT_FOUND
+
+        // MsiSetInternalUI & MsiInstallProductW.
+        port_guest_mem.GuestMemSys.wr_u64(p_hwnd, 0xDEAD_BEEFu64)
+        assert msi_set_internal_ui(mut state, INSTALLUILEVEL_NONE, p_hwnd) == INSTALLUILEVEL_DEFAULT
+        assert port_guest_mem.GuestMemSys.rd_u64(p_hwnd) == 0
+        assert state.ui_level == INSTALLUILEVEL_NONE
+        assert state.ui_hwnd == 0xDEAD_BEEFu64
+        assert msi_set_internal_ui(mut state, INSTALLUILEVEL_NOCHANGE, p_hwnd) == INSTALLUILEVEL_NONE
+        assert port_guest_mem.GuestMemSys.rd_u64(p_hwnd) == 0xDEAD_BEEFu64
+        assert msi_set_internal_ui(mut state, 0x1F, 0) == INSTALLUILEVEL_NOCHANGE
+        assert msi_install_product_w(p_a, 0) == ERROR_CALL_NOT_IMPLEMENTED
+        assert msi_install_product_a(p_a, 0) == ERROR_CALL_NOT_IMPLEMENTED
+
+        // DllRegistry registration (names + fixed ordinals 115/116/121 from win32_services.c).
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0, 16)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, 0x1000, 0)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX - 8, 16)) is .Err(.AddressOverflow)
+        register_exports(mut reg)
+        for i in 0u64..MSI_EXPORT_COUNT {
+            let .Some(exp) = Export.from_index(i) else { assert false; break }
+            assert exp.index() == i
+            assert Export.from_name(exp.name()) == .Some(exp)
+            assert Export.from_id(exp.id()) == .Some(exp)
+            assert reg.resolve_name("MSI.DLL", exp.name())? == .FnPtr(exp.id())
+            if exp.ordinal() is .Some(ord) {
+                assert Export.from_ordinal(ord) == .Some(exp)
+                assert reg.resolve_ordinal("msi.dll", ord)? == .FnPtr(exp.id())
+            }
+        }
+        assert Export.from_id(DISPATCH_BASE + 1).is_none()
+        assert Export.from_id(DISPATCH_END).is_none()
+        assert reg.resolve_ordinal("msi.dll", 115)? == reg.resolve_name("msi.dll", "MsiRecordGetFieldCount")?
+        assert reg.resolve_ordinal("msi.dll", 116)? == reg.resolve_name("msi.dll", "MsiRecordGetInteger")?
+        assert reg.resolve_ordinal("msi.dll", 121)? == reg.resolve_name("msi.dll", "MsiRecordSetInteger")?
+
+        // Win64 stack-argument dispatch ([rsp + 0x20 + k * 8]) via MsiGetUserInfoW (7 args).
+        let rsp = buf + 1025 // +1 unaligned RSP
+        let p_prod_w = buf + 1201
+        let p_u = buf + 1301
+        let p_uc = buf + 1401
+        let p_o = buf + 1501
+        let p_oc = buf + 1601
+        let p_s = buf + 1701
+        let p_sc = buf + 1801
+        put_w(p_prod_w, prod_code)
+        port_guest_mem.GuestMemSys.wr_u32(p_uc, 16)
+        port_guest_mem.GuestMemSys.wr_u32(p_oc, 16)
+        port_guest_mem.GuestMemSys.wr_u32(p_sc, 16)
+        // arg0=p_prod_w, arg1=p_u, arg2=p_uc, arg3=p_o, arg4=p_oc, arg5=p_s, arg6=p_sc
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, p_oc)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, p_s)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, p_sc)
+        let res = dispatch_msi(mut state, "MsiGetUserInfoW", p_prod_w, p_u, p_uc, p_o, rsp)
+        assert res == .Some(USERINFOSTATE_PRESENT.cast_unsigned().to_u64())
+        assert get_w(p_u)? == "User"
+        assert get_w(p_o)? == "Org"
+        assert get_w(p_s)? == "PID-001"
+
+        // MsiGetProductInfoExW (6 args: context filter + [rsp + 0x20], [rsp + 0x28]).
+        let p_prop_w = buf + 1901
+        put_w(p_prop_w, "VersionString")
+        port_guest_mem.GuestMemSys.wr_u32(p_cch, 16)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, p_out)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, p_cch)
+        let ex_id = Export.MsiGetProductInfoExW.id()
+        assert dispatch_msi_id(
+            mut state, ex_id, p_prod_w, 0, MSIINSTALLCONTEXT_MACHINE.to_u64(), p_prop_w, rsp,
+        ) == .Some(ERROR_SUCCESS.to_u64())
+        assert get_w(p_out)? == "2.4.1"
+        assert dispatch_msi_id(
+            mut state, ex_id, p_prod_w, 0, MSIINSTALLCONTEXT_USERMANAGED.to_u64(), p_prop_w, rsp,
+        ) == .Some(ERROR_UNKNOWN_PRODUCT.to_u64())
+        assert dispatch_msi(mut state, "NoSuchExport", 0, 0, 0, 0, 0).is_none()
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}

@@ -1,0 +1,609 @@
+/// `msi.dll` export registration and Win64 ABI dispatcher for `win32_msi`.
+///
+/// Registers all 51 `Msi*` exports by exact case-sensitive name on `msi.dll`
+/// (which also serves `ext-ms-win-msi-misc-l1-1-0` via `win32_abi_core`),
+/// plus the 14 verified fixed Windows `msi.dll` ordinals `110..=121`, `124`,
+/// and `125` (including ordinals `115`, `116`, and `121` asserted by
+/// `win32_services.c`) pointing at the exact same `FnPtr` tokens as their names.
+///
+/// # Win64 `HostCall` stack-argument convention
+/// Arguments `0..4` arrive in `(rcx, rdx, r8, r9)`. Stack argument `k >= 0`
+/// (0-based argument `4 + k`, starting at the 5th parameter) is read from
+/// `[rsp + 0x20 + k * 8]` via unaligned-safe `port_guest_mem` helpers.
+namespace win32_msi
+
+/// Canonical DLL module name owning all exports in this package.
+pub const MSI_DLL: str = "msi.dll"
+/// Total number of distinct `Msi*` exports implemented by `win32_msi`.
+pub const MSI_EXPORT_COUNT: u64 = 51
+/// Exclusive upper bound of the default dispatch token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (MSI_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `RSP` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry (return VA at `[RSP]`).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28
+
+/// Exact Win32 export names in canonical dispatch order (`0..MSI_EXPORT_COUNT`).
+pub const MSI_EXPORT_NAMES: [str; 51] = [
+    "MsiCloseHandle"
+    "MsiCloseAllHandles"
+    "MsiOpenDatabaseA"
+    "MsiOpenDatabaseW"
+    "MsiGetDatabaseState"
+    "MsiDatabaseOpenViewA"
+    "MsiDatabaseOpenViewW"
+    "MsiViewExecute"
+    "MsiViewFetch"
+    "MsiViewClose"
+    "MsiViewGetColumnInfo"
+    "MsiCreateRecord"
+    "MsiRecordGetFieldCount"
+    "MsiRecordIsNull"
+    "MsiRecordGetInteger"
+    "MsiRecordSetInteger"
+    "MsiRecordGetStringA"
+    "MsiRecordGetStringW"
+    "MsiRecordSetStringA"
+    "MsiRecordSetStringW"
+    "MsiRecordDataSize"
+    "MsiRecordReadStream"
+    "MsiRecordClearData"
+    "MsiGetSummaryInformationA"
+    "MsiGetSummaryInformationW"
+    "MsiSummaryInfoGetPropertyCount"
+    "MsiSummaryInfoGetPropertyA"
+    "MsiSummaryInfoGetPropertyW"
+    "MsiQueryProductStateA"
+    "MsiQueryProductStateW"
+    "MsiGetProductInfoA"
+    "MsiGetProductInfoW"
+    "MsiGetProductInfoExA"
+    "MsiGetProductInfoExW"
+    "MsiEnumProductsA"
+    "MsiEnumProductsW"
+    "MsiEnumRelatedProductsA"
+    "MsiEnumRelatedProductsW"
+    "MsiEnumClientsA"
+    "MsiEnumClientsW"
+    "MsiQueryFeatureStateA"
+    "MsiQueryFeatureStateW"
+    "MsiGetComponentPathA"
+    "MsiGetComponentPathW"
+    "MsiGetFileVersionA"
+    "MsiGetFileVersionW"
+    "MsiSetInternalUI"
+    "MsiInstallProductA"
+    "MsiInstallProductW"
+    "MsiGetUserInfoA"
+    "MsiGetUserInfoW"
+]
+
+/// Typed identifier for every `msi.dll` export implemented by `win32_msi`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Export {
+    MsiCloseHandle
+    MsiCloseAllHandles
+    MsiOpenDatabaseA
+    MsiOpenDatabaseW
+    MsiGetDatabaseState
+    MsiDatabaseOpenViewA
+    MsiDatabaseOpenViewW
+    MsiViewExecute
+    MsiViewFetch
+    MsiViewClose
+    MsiViewGetColumnInfo
+    MsiCreateRecord
+    MsiRecordGetFieldCount
+    MsiRecordIsNull
+    MsiRecordGetInteger
+    MsiRecordSetInteger
+    MsiRecordGetStringA
+    MsiRecordGetStringW
+    MsiRecordSetStringA
+    MsiRecordSetStringW
+    MsiRecordDataSize
+    MsiRecordReadStream
+    MsiRecordClearData
+    MsiGetSummaryInformationA
+    MsiGetSummaryInformationW
+    MsiSummaryInfoGetPropertyCount
+    MsiSummaryInfoGetPropertyA
+    MsiSummaryInfoGetPropertyW
+    MsiQueryProductStateA
+    MsiQueryProductStateW
+    MsiGetProductInfoA
+    MsiGetProductInfoW
+    MsiGetProductInfoExA
+    MsiGetProductInfoExW
+    MsiEnumProductsA
+    MsiEnumProductsW
+    MsiEnumRelatedProductsA
+    MsiEnumRelatedProductsW
+    MsiEnumClientsA
+    MsiEnumClientsW
+    MsiQueryFeatureStateA
+    MsiQueryFeatureStateW
+    MsiGetComponentPathA
+    MsiGetComponentPathW
+    MsiGetFileVersionA
+    MsiGetFileVersionW
+    MsiSetInternalUI
+    MsiInstallProductA
+    MsiInstallProductW
+    MsiGetUserInfoA
+    MsiGetUserInfoW
+}
+
+/// Errors returned by `register_exports_at` when a caller-supplied range is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Return the zero-based dispatch index (`0..MSI_EXPORT_COUNT`) of `export`.
+pub fn Export.index(export: Export) -> u64 {
+    match export {
+        .MsiCloseHandle => 0
+        .MsiCloseAllHandles => 1
+        .MsiOpenDatabaseA => 2
+        .MsiOpenDatabaseW => 3
+        .MsiGetDatabaseState => 4
+        .MsiDatabaseOpenViewA => 5
+        .MsiDatabaseOpenViewW => 6
+        .MsiViewExecute => 7
+        .MsiViewFetch => 8
+        .MsiViewClose => 9
+        .MsiViewGetColumnInfo => 10
+        .MsiCreateRecord => 11
+        .MsiRecordGetFieldCount => 12
+        .MsiRecordIsNull => 13
+        .MsiRecordGetInteger => 14
+        .MsiRecordSetInteger => 15
+        .MsiRecordGetStringA => 16
+        .MsiRecordGetStringW => 17
+        .MsiRecordSetStringA => 18
+        .MsiRecordSetStringW => 19
+        .MsiRecordDataSize => 20
+        .MsiRecordReadStream => 21
+        .MsiRecordClearData => 22
+        .MsiGetSummaryInformationA => 23
+        .MsiGetSummaryInformationW => 24
+        .MsiSummaryInfoGetPropertyCount => 25
+        .MsiSummaryInfoGetPropertyA => 26
+        .MsiSummaryInfoGetPropertyW => 27
+        .MsiQueryProductStateA => 28
+        .MsiQueryProductStateW => 29
+        .MsiGetProductInfoA => 30
+        .MsiGetProductInfoW => 31
+        .MsiGetProductInfoExA => 32
+        .MsiGetProductInfoExW => 33
+        .MsiEnumProductsA => 34
+        .MsiEnumProductsW => 35
+        .MsiEnumRelatedProductsA => 36
+        .MsiEnumRelatedProductsW => 37
+        .MsiEnumClientsA => 38
+        .MsiEnumClientsW => 39
+        .MsiQueryFeatureStateA => 40
+        .MsiQueryFeatureStateW => 41
+        .MsiGetComponentPathA => 42
+        .MsiGetComponentPathW => 43
+        .MsiGetFileVersionA => 44
+        .MsiGetFileVersionW => 45
+        .MsiSetInternalUI => 46
+        .MsiInstallProductA => 47
+        .MsiInstallProductW => 48
+        .MsiGetUserInfoA => 49
+        .MsiGetUserInfoW => 50
+    }
+}
+
+/// Resolve a zero-based dispatch index (`0..MSI_EXPORT_COUNT`) back to an `Export`.
+pub fn Export.from_index(idx: u64) -> Option<Export> {
+    match idx {
+        0 => .Some(.MsiCloseHandle)
+        1 => .Some(.MsiCloseAllHandles)
+        2 => .Some(.MsiOpenDatabaseA)
+        3 => .Some(.MsiOpenDatabaseW)
+        4 => .Some(.MsiGetDatabaseState)
+        5 => .Some(.MsiDatabaseOpenViewA)
+        6 => .Some(.MsiDatabaseOpenViewW)
+        7 => .Some(.MsiViewExecute)
+        8 => .Some(.MsiViewFetch)
+        9 => .Some(.MsiViewClose)
+        10 => .Some(.MsiViewGetColumnInfo)
+        11 => .Some(.MsiCreateRecord)
+        12 => .Some(.MsiRecordGetFieldCount)
+        13 => .Some(.MsiRecordIsNull)
+        14 => .Some(.MsiRecordGetInteger)
+        15 => .Some(.MsiRecordSetInteger)
+        16 => .Some(.MsiRecordGetStringA)
+        17 => .Some(.MsiRecordGetStringW)
+        18 => .Some(.MsiRecordSetStringA)
+        19 => .Some(.MsiRecordSetStringW)
+        20 => .Some(.MsiRecordDataSize)
+        21 => .Some(.MsiRecordReadStream)
+        22 => .Some(.MsiRecordClearData)
+        23 => .Some(.MsiGetSummaryInformationA)
+        24 => .Some(.MsiGetSummaryInformationW)
+        25 => .Some(.MsiSummaryInfoGetPropertyCount)
+        26 => .Some(.MsiSummaryInfoGetPropertyA)
+        27 => .Some(.MsiSummaryInfoGetPropertyW)
+        28 => .Some(.MsiQueryProductStateA)
+        29 => .Some(.MsiQueryProductStateW)
+        30 => .Some(.MsiGetProductInfoA)
+        31 => .Some(.MsiGetProductInfoW)
+        32 => .Some(.MsiGetProductInfoExA)
+        33 => .Some(.MsiGetProductInfoExW)
+        34 => .Some(.MsiEnumProductsA)
+        35 => .Some(.MsiEnumProductsW)
+        36 => .Some(.MsiEnumRelatedProductsA)
+        37 => .Some(.MsiEnumRelatedProductsW)
+        38 => .Some(.MsiEnumClientsA)
+        39 => .Some(.MsiEnumClientsW)
+        40 => .Some(.MsiQueryFeatureStateA)
+        41 => .Some(.MsiQueryFeatureStateW)
+        42 => .Some(.MsiGetComponentPathA)
+        43 => .Some(.MsiGetComponentPathW)
+        44 => .Some(.MsiGetFileVersionA)
+        45 => .Some(.MsiGetFileVersionW)
+        46 => .Some(.MsiSetInternalUI)
+        47 => .Some(.MsiInstallProductA)
+        48 => .Some(.MsiInstallProductW)
+        49 => .Some(.MsiGetUserInfoA)
+        50 => .Some(.MsiGetUserInfoW)
+        _ => .None
+    }
+}
+
+/// Return the exact case-sensitive Win32 export name of `export`.
+pub fn Export.name(export: Export) -> str {
+    MSI_EXPORT_NAMES[export.index()]
+}
+
+/// Look up an `Export` by exact case-sensitive Win32 export name.
+pub fn Export.from_name(name: str) -> Option<Export> {
+    match name {
+        "MsiCloseHandle" => .Some(.MsiCloseHandle)
+        "MsiCloseAllHandles" => .Some(.MsiCloseAllHandles)
+        "MsiOpenDatabaseA" => .Some(.MsiOpenDatabaseA)
+        "MsiOpenDatabaseW" => .Some(.MsiOpenDatabaseW)
+        "MsiGetDatabaseState" => .Some(.MsiGetDatabaseState)
+        "MsiDatabaseOpenViewA" => .Some(.MsiDatabaseOpenViewA)
+        "MsiDatabaseOpenViewW" => .Some(.MsiDatabaseOpenViewW)
+        "MsiViewExecute" => .Some(.MsiViewExecute)
+        "MsiViewFetch" => .Some(.MsiViewFetch)
+        "MsiViewClose" => .Some(.MsiViewClose)
+        "MsiViewGetColumnInfo" => .Some(.MsiViewGetColumnInfo)
+        "MsiCreateRecord" => .Some(.MsiCreateRecord)
+        "MsiRecordGetFieldCount" => .Some(.MsiRecordGetFieldCount)
+        "MsiRecordIsNull" => .Some(.MsiRecordIsNull)
+        "MsiRecordGetInteger" => .Some(.MsiRecordGetInteger)
+        "MsiRecordSetInteger" => .Some(.MsiRecordSetInteger)
+        "MsiRecordGetStringA" => .Some(.MsiRecordGetStringA)
+        "MsiRecordGetStringW" => .Some(.MsiRecordGetStringW)
+        "MsiRecordSetStringA" => .Some(.MsiRecordSetStringA)
+        "MsiRecordSetStringW" => .Some(.MsiRecordSetStringW)
+        "MsiRecordDataSize" => .Some(.MsiRecordDataSize)
+        "MsiRecordReadStream" => .Some(.MsiRecordReadStream)
+        "MsiRecordClearData" => .Some(.MsiRecordClearData)
+        "MsiGetSummaryInformationA" => .Some(.MsiGetSummaryInformationA)
+        "MsiGetSummaryInformationW" => .Some(.MsiGetSummaryInformationW)
+        "MsiSummaryInfoGetPropertyCount" => .Some(.MsiSummaryInfoGetPropertyCount)
+        "MsiSummaryInfoGetPropertyA" => .Some(.MsiSummaryInfoGetPropertyA)
+        "MsiSummaryInfoGetPropertyW" => .Some(.MsiSummaryInfoGetPropertyW)
+        "MsiQueryProductStateA" => .Some(.MsiQueryProductStateA)
+        "MsiQueryProductStateW" => .Some(.MsiQueryProductStateW)
+        "MsiGetProductInfoA" => .Some(.MsiGetProductInfoA)
+        "MsiGetProductInfoW" => .Some(.MsiGetProductInfoW)
+        "MsiGetProductInfoExA" => .Some(.MsiGetProductInfoExA)
+        "MsiGetProductInfoExW" => .Some(.MsiGetProductInfoExW)
+        "MsiEnumProductsA" => .Some(.MsiEnumProductsA)
+        "MsiEnumProductsW" => .Some(.MsiEnumProductsW)
+        "MsiEnumRelatedProductsA" => .Some(.MsiEnumRelatedProductsA)
+        "MsiEnumRelatedProductsW" => .Some(.MsiEnumRelatedProductsW)
+        "MsiEnumClientsA" => .Some(.MsiEnumClientsA)
+        "MsiEnumClientsW" => .Some(.MsiEnumClientsW)
+        "MsiQueryFeatureStateA" => .Some(.MsiQueryFeatureStateA)
+        "MsiQueryFeatureStateW" => .Some(.MsiQueryFeatureStateW)
+        "MsiGetComponentPathA" => .Some(.MsiGetComponentPathA)
+        "MsiGetComponentPathW" => .Some(.MsiGetComponentPathW)
+        "MsiGetFileVersionA" => .Some(.MsiGetFileVersionA)
+        "MsiGetFileVersionW" => .Some(.MsiGetFileVersionW)
+        "MsiSetInternalUI" => .Some(.MsiSetInternalUI)
+        "MsiInstallProductA" => .Some(.MsiInstallProductA)
+        "MsiInstallProductW" => .Some(.MsiInstallProductW)
+        "MsiGetUserInfoA" => .Some(.MsiGetUserInfoA)
+        "MsiGetUserInfoW" => .Some(.MsiGetUserInfoW)
+        _ => .None
+    }
+}
+
+/// Return the verified fixed Windows `msi.dll` ordinal for `export`, when bound.
+pub fn Export.ordinal(export: Export) -> Option<u16> {
+    match export {
+        .MsiQueryFeatureStateA => .Some(110)
+        .MsiQueryFeatureStateW => .Some(111)
+        .MsiQueryProductStateA => .Some(112)
+        .MsiQueryProductStateW => .Some(113)
+        .MsiRecordDataSize => .Some(114)
+        .MsiRecordGetFieldCount => .Some(115)
+        .MsiRecordGetInteger => .Some(116)
+        .MsiRecordGetStringA => .Some(117)
+        .MsiRecordGetStringW => .Some(118)
+        .MsiRecordIsNull => .Some(119)
+        .MsiRecordReadStream => .Some(120)
+        .MsiRecordSetInteger => .Some(121)
+        .MsiRecordSetStringA => .Some(124)
+        .MsiRecordSetStringW => .Some(125)
+        _ => .None
+    }
+}
+
+/// Look up an `Export` by its verified fixed Windows `msi.dll` ordinal.
+pub fn Export.from_ordinal(ordinal: u16) -> Option<Export> {
+    match ordinal {
+        110 => .Some(.MsiQueryFeatureStateA)
+        111 => .Some(.MsiQueryFeatureStateW)
+        112 => .Some(.MsiQueryProductStateA)
+        113 => .Some(.MsiQueryProductStateW)
+        114 => .Some(.MsiRecordDataSize)
+        115 => .Some(.MsiRecordGetFieldCount)
+        116 => .Some(.MsiRecordGetInteger)
+        117 => .Some(.MsiRecordGetStringA)
+        118 => .Some(.MsiRecordGetStringW)
+        119 => .Some(.MsiRecordIsNull)
+        120 => .Some(.MsiRecordReadStream)
+        121 => .Some(.MsiRecordSetInteger)
+        124 => .Some(.MsiRecordSetStringA)
+        125 => .Some(.MsiRecordSetStringW)
+        _ => .None
+    }
+}
+
+/// Return the default synthetic `FnPtr` token assigned by `register_exports`.
+pub fn Export.id(export: Export) -> u64 {
+    DISPATCH_BASE + (export.index() * DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to its `Export`.
+pub fn Export.from_id(id: u64) -> Option<Export> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    let offset = id - DISPATCH_BASE
+    if (offset % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    Export.from_index(offset / DISPATCH_STRIDE)
+}
+
+priv fn register_with_base(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) {
+    for i in 0u64..MSI_EXPORT_COUNT {
+        let .Some(export) = Export.from_index(i) else { continue }
+        let target = base + (i * stride)
+        reg.register_export(MSI_DLL, .Name(export.name()), .FnPtr(target))
+        if export.ordinal() is .Some(ord) {
+            reg.register_export(MSI_DLL, .Ordinal(ord), .FnPtr(target))
+        }
+    }
+}
+
+/// Register all 51 `msi.dll` exports (plus verified fixed ordinals) in `reg`
+/// using the default `DISPATCH_BASE` / `DISPATCH_STRIDE` tokens.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_with_base(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Register all 51 `msi.dll` exports at `base + i * stride`, validating the
+/// full range before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let span = std.u64.checked_mul(MSI_EXPORT_COUNT - 1, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    register_with_base(mut reg, base, stride)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 argument frame and dispatchers
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer argument frame for one inbound `msi.dll` call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest VA of stack argument `k = 0` (0-based 5th argument, index `4`).
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` for a `HostCall` frame (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` for a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Read raw 64-bit Win64 argument `index` (`[rsp + 0x20 + k * 8]` for `4 + k`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.stack_args_va == 0 { return 0 }
+            let .Some(off) = checked_mul64(index - 4, 8) else { return 0 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0 }
+            guest_read_u64(va) ?? 0
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index` as `u32`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+/// Read the low 32 bits of Win64 argument `index` as `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Dispatch a resolved `Export` using `args`, returning the zero-extended 32-bit `RAX`.
+pub fn dispatch_msi_export(
+    mut state: MsiState,
+    export: Export,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let eax: u32 = match export {
+        .MsiCloseHandle => msi_close_handle(mut state, args.u32(0))
+        .MsiCloseAllHandles => msi_close_all_handles(mut state)
+        .MsiOpenDatabaseA => msi_open_database_a(mut state, args.arg(0), args.arg(1), args.arg(2))
+        .MsiOpenDatabaseW => msi_open_database_w(mut state, args.arg(0), args.arg(1), args.arg(2))
+        .MsiGetDatabaseState => msi_get_database_state(state, args.u32(0)).cast_unsigned()
+        .MsiDatabaseOpenViewA => msi_database_open_view_a(mut state, args.u32(0), args.arg(1), args.arg(2))
+        .MsiDatabaseOpenViewW => msi_database_open_view_w(mut state, args.u32(0), args.arg(1), args.arg(2))
+        .MsiViewExecute => msi_view_execute(mut state, args.u32(0), args.u32(1))
+        .MsiViewFetch => msi_view_fetch(mut state, args.u32(0), args.arg(1))
+        .MsiViewClose => msi_view_close(mut state, args.u32(0))
+        .MsiViewGetColumnInfo => msi_view_get_column_info(mut state, args.u32(0), args.u32(1), args.arg(2))
+        .MsiCreateRecord => msi_create_record(mut state, args.u32(0))
+        .MsiRecordGetFieldCount => msi_record_get_field_count(state, args.u32(0))
+        .MsiRecordIsNull => msi_record_is_null(state, args.u32(0), args.u32(1)).cast_unsigned()
+        .MsiRecordGetInteger => msi_record_get_integer(state, args.u32(0), args.u32(1)).cast_unsigned()
+        .MsiRecordSetInteger => msi_record_set_integer(mut state, args.u32(0), args.u32(1), args.i32(2))
+        .MsiRecordGetStringA => msi_record_get_string_a(state, args.u32(0), args.u32(1), args.arg(2), args.arg(3))
+        .MsiRecordGetStringW => msi_record_get_string_w(state, args.u32(0), args.u32(1), args.arg(2), args.arg(3))
+        .MsiRecordSetStringA => msi_record_set_string_a(mut state, args.u32(0), args.u32(1), args.arg(2))
+        .MsiRecordSetStringW => msi_record_set_string_w(mut state, args.u32(0), args.u32(1), args.arg(2))
+        .MsiRecordDataSize => msi_record_data_size(state, args.u32(0), args.u32(1))
+        .MsiRecordReadStream => msi_record_read_stream(mut state, args.u32(0), args.u32(1), args.arg(2), args.arg(3))
+        .MsiRecordClearData => msi_record_clear_data(mut state, args.u32(0))
+        .MsiGetSummaryInformationA => msi_get_summary_information_a(
+            mut state, args.u32(0), args.arg(1), args.u32(2), args.arg(3),
+        )
+        .MsiGetSummaryInformationW => msi_get_summary_information_w(
+            mut state, args.u32(0), args.arg(1), args.u32(2), args.arg(3),
+        )
+        .MsiSummaryInfoGetPropertyCount => msi_summary_info_get_property_count(
+            state, args.u32(0), args.arg(1),
+        )
+        .MsiSummaryInfoGetPropertyA => msi_summary_info_get_property_a(
+            state, args.u32(0), args.u32(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6),
+        )
+        .MsiSummaryInfoGetPropertyW => msi_summary_info_get_property_w(
+            state, args.u32(0), args.u32(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6),
+        )
+        .MsiQueryProductStateA => msi_query_product_state_a(state, args.arg(0)).cast_unsigned()
+        .MsiQueryProductStateW => msi_query_product_state_w(state, args.arg(0)).cast_unsigned()
+        .MsiGetProductInfoA => msi_get_product_info_a(state, args.arg(0), args.arg(1), args.arg(2), args.arg(3))
+        .MsiGetProductInfoW => msi_get_product_info_w(state, args.arg(0), args.arg(1), args.arg(2), args.arg(3))
+        .MsiGetProductInfoExA => msi_get_product_info_ex_a(
+            state, args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.arg(4), args.arg(5),
+        )
+        .MsiGetProductInfoExW => msi_get_product_info_ex_w(
+            state, args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.arg(4), args.arg(5),
+        )
+        .MsiEnumProductsA => msi_enum_products_a(state, args.u32(0), args.arg(1))
+        .MsiEnumProductsW => msi_enum_products_w(state, args.u32(0), args.arg(1))
+        .MsiEnumRelatedProductsA => msi_enum_related_products_a(
+            state, args.arg(0), args.u32(1), args.u32(2), args.arg(3),
+        )
+        .MsiEnumRelatedProductsW => msi_enum_related_products_w(
+            state, args.arg(0), args.u32(1), args.u32(2), args.arg(3),
+        )
+        .MsiEnumClientsA => msi_enum_clients_a(state, args.arg(0), args.u32(1), args.arg(2))
+        .MsiEnumClientsW => msi_enum_clients_w(state, args.arg(0), args.u32(1), args.arg(2))
+        .MsiQueryFeatureStateA => msi_query_feature_state_a(state, args.arg(0), args.arg(1)).cast_unsigned()
+        .MsiQueryFeatureStateW => msi_query_feature_state_w(state, args.arg(0), args.arg(1)).cast_unsigned()
+        .MsiGetComponentPathA => msi_get_component_path_a(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        ).cast_unsigned()
+        .MsiGetComponentPathW => msi_get_component_path_w(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        ).cast_unsigned()
+        .MsiGetFileVersionA => msi_get_file_version_a(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4),
+        )
+        .MsiGetFileVersionW => msi_get_file_version_w(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4),
+        )
+        .MsiSetInternalUI => msi_set_internal_ui(mut state, args.u32(0), args.arg(1))
+        .MsiInstallProductA => msi_install_product_a(args.arg(0), args.arg(1))
+        .MsiInstallProductW => msi_install_product_w(args.arg(0), args.arg(1))
+        .MsiGetUserInfoA => msi_get_user_info_a(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6),
+        ).cast_unsigned()
+        .MsiGetUserInfoW => msi_get_user_info_w(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6),
+        ).cast_unsigned()
+    }
+    eax.to_u64()
+}
+
+/// Dispatch an `msi.dll` export by exact Win32 `name` using a `Win64Args` frame.
+pub fn dispatch_msi_args(
+    mut state: MsiState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(export) = Export.from_name(name) else {
+        return .None
+    }
+    .Some(dispatch_msi_export(mut state, export, args))
+}
+
+/// Dispatch an `msi.dll` export by exact Win32 `name` using the `HostCall`
+/// convention (`rcx, rdx, r8, r9`, stack arg `k` at `[rsp + 0x20 + k * 8]`).
+pub fn dispatch_msi(
+    mut state: MsiState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_msi_args(mut state, name, args)
+}
+
+/// Dispatch an `msi.dll` export by its default `register_exports` `FnPtr` token.
+pub fn dispatch_msi_id(
+    mut state: MsiState,
+    id: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(export) = Export.from_id(id) else {
+        return .None
+    }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    .Some(dispatch_msi_export(mut state, export, args))
+}

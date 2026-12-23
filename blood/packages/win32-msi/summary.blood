@@ -1,0 +1,401 @@
+/// Pure MS-OLEPS `\x05SummaryInformation` property-set stream parser and
+/// minimal PE32/PE32+ `RT_VERSION` (`VS_FIXEDFILEINFO`) extractor.
+///
+/// All offsets, lengths, and sizes are verified with overflow-checked
+/// arithmetic against the enclosing stream/section/file bounds before reading.
+namespace win32_msi
+
+priv const OLEPS_BYTE_ORDER_LE: u16 = 0xFFFE
+priv const OLEPS_HEADER_SIZE: u64 = 28
+priv const OLEPS_SECTION_ENTRY_SIZE: u64 = 20
+priv const MAX_OLEPS_PROPS: u64 = 4_096
+
+/// `FMTID_SummaryInformation` (`{F29F85E0-4FF9-1068-AB91-08002B27B3D9}`)
+/// in Windows mixed-endian GUID byte order (MS-OLEPS §2.25).
+pub const FMTID_SUMMARY_INFORMATION: [u8; 16] = [
+    0xE0, 0x85, 0x9F, 0xF2,
+    0xF9, 0x4F,
+    0x68, 0x10,
+    0xAB, 0x91,
+    0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9,
+]
+
+/// One typed property parsed from an MS-OLEPS `\x05SummaryInformation` stream.
+@derive(Eq, Show)
+pub enum SummaryValue {
+    I2(i16)
+    I4(i32)
+    Lpstr(str)
+    Filetime { low: u32, high: u32 }
+}
+
+/// Return the `VT_*` discriminant constant for `v`.
+pub fn SummaryValue.vt(v: SummaryValue) -> u32 {
+    match v {
+        .I2(_) => VT_I2
+        .I4(_) => VT_I4
+        .Lpstr(_) => VT_LPSTR
+        .Filetime { .. } => VT_FILETIME
+    }
+}
+
+/// Clone a `SummaryValue`.
+pub fn SummaryValue.clone_val(v: SummaryValue) -> SummaryValue {
+    match v {
+        .I2(n) => .I2(n)
+        .I4(n) => .I4(n)
+        .Lpstr(s) => .Lpstr(s.clone())
+        .Filetime { low, high } => .Filetime { low, high }
+    }
+}
+
+/// Parsed read-only `\x05SummaryInformation` property table.
+pub struct SummaryInfo {
+    priv props: Map<u32, SummaryValue>
+}
+
+/// Construct an empty `SummaryInfo` (zero properties).
+pub fn SummaryInfo.empty() -> SummaryInfo {
+    SummaryInfo { props: Map.new() }
+}
+
+/// Return the number of properties stored in `s`.
+pub fn SummaryInfo.count(s: SummaryInfo) -> u32 {
+    s.props.len().to_u32()
+}
+
+/// Look up a property by numeric `PID_*` identifier.
+pub fn SummaryInfo.get(s: SummaryInfo, pid: u32) -> Option<SummaryValue> {
+    let .Some(v) = s.props.get_view(pid) else { return .None }
+    .Some(v.clone_val())
+}
+
+priv fn sum_u16(d: [u8], o: u64) -> u16 fails { MsiError } {
+    try { port_bytes.read_u16_le(d, o)? } catch { _ => fail MsiError { code: ERROR_INVALID_DATA } }
+}
+
+priv fn sum_i16(d: [u8], o: u64) -> i16 fails { MsiError } {
+    try { port_bytes.read_i16_le(d, o)? } catch { _ => fail MsiError { code: ERROR_INVALID_DATA } }
+}
+
+priv fn sum_u32(d: [u8], o: u64) -> u32 fails { MsiError } {
+    try { port_bytes.read_u32_le(d, o)? } catch { _ => fail MsiError { code: ERROR_INVALID_DATA } }
+}
+
+priv fn sum_i32(d: [u8], o: u64) -> i32 fails { MsiError } {
+    try { port_bytes.read_i32_le(d, o)? } catch { _ => fail MsiError { code: ERROR_INVALID_DATA } }
+}
+
+priv fn sum_add(a: u64, b: u64) -> u64 fails { MsiError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail MsiError { code: ERROR_INVALID_DATA } }
+}
+
+priv fn sum_mul(a: u64, b: u64) -> u64 fails { MsiError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { _ => fail MsiError { code: ERROR_INVALID_DATA } }
+}
+
+priv fn matches_fmtid(data: [u8], off: u64) -> bool {
+    let .Some(end) = checked_add64(off, 16) else { return false }
+    if end > data.len() { return false }
+    for i in 0u64..16 {
+        if data[off + i] != FMTID_SUMMARY_INFORMATION[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse an MS-OLEPS `\x05SummaryInformation` property-set stream (pure).
+///
+/// Validates byte order (`0xFFFE`), version (`0` or `1`), section table bounds,
+/// `FMTID_SummaryInformation`, section size, property table bounds, and every
+/// individual property payload before extracting `VT_I2`, `VT_I4`, `VT_LPSTR`,
+/// and `VT_FILETIME` entries (using `PID_CODEPAGE` for string decoding when
+/// present, defaulting to Windows-1252).
+pub fn parse_summary_info(data: [u8]) -> SummaryInfo fails { MsiError } {
+    let total = data.len()
+    if total < OLEPS_HEADER_SIZE {
+        fail MsiError { code: ERROR_INVALID_DATA }
+    }
+    let byte_order = sum_u16(data, 0)?
+    let version = sum_u16(data, 2)?
+    if byte_order != OLEPS_BYTE_ORDER_LE || version > 1 {
+        fail MsiError { code: ERROR_INVALID_DATA }
+    }
+    let num_sets = sum_u32(data, 24)?.to_u64()
+    if num_sets == 0 || num_sets > 2 {
+        fail MsiError { code: ERROR_INVALID_DATA }
+    }
+    let table_bytes = sum_mul(num_sets, OLEPS_SECTION_ENTRY_SIZE)?
+    let header_end = sum_add(OLEPS_HEADER_SIZE, table_bytes)?
+    if header_end > total {
+        fail MsiError { code: ERROR_INVALID_DATA }
+    }
+
+    let sec_off_opt: Option<u64> = .None
+    for i in 0..num_sets {
+        let ent = sum_add(OLEPS_HEADER_SIZE, sum_mul(i, OLEPS_SECTION_ENTRY_SIZE)?)?
+        if matches_fmtid(data, ent) {
+            let off = sum_u32(data, ent + 16)?.to_u64()
+            sec_off_opt = .Some(off)
+            break
+        }
+    }
+    let .Some(sec_off) = sec_off_opt else {
+        fail MsiError { code: ERROR_INVALID_DATA }
+    }
+    if sec_off < header_end {
+        fail MsiError { code: ERROR_INVALID_DATA }
+    }
+    let sec_hdr_end = sum_add(sec_off, 8)?
+    if sec_hdr_end > total {
+        fail MsiError { code: ERROR_INVALID_DATA }
+    }
+    let sec_size = sum_u32(data, sec_off)?.to_u64()
+    let num_props = sum_u32(data, sec_off + 4)?.to_u64()
+    if sec_size < 8 || num_props > MAX_OLEPS_PROPS {
+        fail MsiError { code: ERROR_INVALID_DATA }
+    }
+    let sec_end = sum_add(sec_off, sec_size)?
+    if sec_end > total {
+        fail MsiError { code: ERROR_INVALID_DATA }
+    }
+    let dir_bytes = sum_mul(num_props, 8)?
+    let dir_end_rel = sum_add(8, dir_bytes)?
+    if dir_end_rel > sec_size {
+        fail MsiError { code: ERROR_INVALID_DATA }
+    }
+
+    // Pass 1: discover PID_CODEPAGE (1) so VT_LPSTR entries placed ahead of it
+    // are decoded with the stream's declared codepage.
+    let codepage: u32 = 1252
+    for i in 0..num_props {
+        let ent = sum_add(sec_hdr_end, sum_mul(i, 8)?)?
+        let pid = sum_u32(data, ent)?
+        let rel = sum_u32(data, ent + 4)?.to_u64()
+        if rel < dir_end_rel {
+            fail MsiError { code: ERROR_INVALID_DATA }
+        }
+        let val_off = sum_add(sec_off, rel)?
+        if sum_add(val_off, 4)? > sec_end {
+            fail MsiError { code: ERROR_INVALID_DATA }
+        }
+        if pid == PID_CODEPAGE {
+            let vt = sum_u16(data, val_off)?.to_u32()
+            if vt == VT_I2 {
+                if sum_add(val_off, 6)? > sec_end { fail MsiError { code: ERROR_INVALID_DATA } }
+                codepage = sum_u16(data, val_off + 4)?.to_u32()
+            } else if vt == VT_I4 {
+                if sum_add(val_off, 8)? > sec_end { fail MsiError { code: ERROR_INVALID_DATA } }
+                codepage = sum_u32(data, val_off + 4)?
+            }
+        }
+    }
+
+    // Pass 2: validate and decode supported TypedPropertyValue entries.
+    let props: Map<u32, SummaryValue> = Map.new()
+    for i in 0..num_props {
+        let ent = sum_add(sec_hdr_end, sum_mul(i, 8)?)?
+        let pid = sum_u32(data, ent)?
+        let rel = sum_u32(data, ent + 4)?.to_u64()
+        let val_off = sum_add(sec_off, rel)?
+        // Skip OLEPS dictionary (0) and reserved property IDs outside 1..=19.
+        if pid == 0 || pid > PID_SECURITY {
+            continue
+        }
+        let vt = sum_u16(data, val_off)?.to_u32()
+        let body = sum_add(val_off, 4)?
+        if vt == VT_EMPTY {
+            continue
+        } else if vt == VT_I2 {
+            if sum_add(body, 2)? > sec_end { fail MsiError { code: ERROR_INVALID_DATA } }
+            let v = sum_i16(data, body)?
+            props.insert(pid, .I2(v))
+        } else if vt == VT_I4 {
+            if sum_add(body, 4)? > sec_end { fail MsiError { code: ERROR_INVALID_DATA } }
+            let v = sum_i32(data, body)?
+            props.insert(pid, .I4(v))
+        } else if vt == VT_FILETIME {
+            if sum_add(body, 8)? > sec_end { fail MsiError { code: ERROR_INVALID_DATA } }
+            let low = sum_u32(data, body)?
+            let high = sum_u32(data, body + 4)?
+            props.insert(pid, .Filetime { low, high })
+        } else if vt == VT_LPSTR {
+            let str_start = sum_add(body, 4)?
+            if str_start > sec_end { fail MsiError { code: ERROR_INVALID_DATA } }
+            let byte_len = sum_u32(data, body)?.to_u64()
+            let str_end = sum_add(str_start, byte_len)?
+            if str_end > sec_end { fail MsiError { code: ERROR_INVALID_DATA } }
+            let trim_end = str_end
+            while trim_end > str_start && data[trim_end - 1] == 0u8 {
+                trim_end -= 1
+            }
+            let text = decode_msi_bytes(codepage, data[str_start..trim_end])
+            props.insert(pid, .Lpstr(move text))
+        }
+    }
+    SummaryInfo { props: move props }
+}
+
+/// Open an MS-CFB container from owned bytes and parse its `\x05SummaryInformation`
+/// stream, returning an empty `SummaryInfo` when the stream is absent.
+pub fn parse_summary_info_from_cfb_bytes(move data: Vec<u8>) -> SummaryInfo fails { MsiError } {
+    let cfb = try {
+        ms_cfb.CompoundFile.open(ms_cfb.Buffer.from_vec(move data))?
+    } catch {
+        _ => fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    let .Some(raw) = read_raw_cfb_path(cfb, SUMMARY_INFO_STREAM)? else {
+        return SummaryInfo.empty()
+    }
+    parse_summary_info(raw.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Minimal PE32/PE32+ `RT_VERSION` (`VS_FIXEDFILEINFO`) extractor for
+// `MsiGetFileVersion{A,W}` (zero extra package dependencies)
+// ---------------------------------------------------------------------------
+
+priv const PE_RT_VERSION: u32 = 16
+priv const PE_RSRC_IS_DIR: u32 = 0x8000_0000
+priv const PE_RSRC_OFF_MASK: u32 = 0x7FFF_FFFF
+priv const PE_VS_FFI_SIGNATURE: u32 = 0xFEEF_04BD
+priv const PE_MAGIC_32: u16 = 0x010B
+priv const PE_MAGIC_64: u16 = 0x020B
+
+priv fn pe_u16(b: [u8], o: u64) -> Option<u16> {
+    (try port_bytes.read_u16_le(b, o)).ok()
+}
+
+priv fn pe_u32(b: [u8], o: u64) -> Option<u32> {
+    (try port_bytes.read_u32_le(b, o)).ok()
+}
+
+priv fn pe_rva_to_slice(
+    pe: [u8],
+    sec_off: u64,
+    num_sections: u64,
+    rva: u64,
+    size: u64,
+) -> Option<(u64, u64)> {
+    let rva_end = checked_add64(rva, size)?
+    for i in 0..num_sections {
+        let off = checked_add64(sec_off, checked_mul64(i, 40)?)?
+        if checked_add64(off, 40)? > pe.len() { return .None }
+        let va = pe_u32(pe, off + 12)?.to_u64()
+        let raw_size = pe_u32(pe, off + 16)?.to_u64()
+        let raw_ptr = pe_u32(pe, off + 20)?.to_u64()
+        let sec_end = checked_add64(va, raw_size)?
+        if rva >= va && rva_end <= sec_end {
+            let file_off = checked_add64(raw_ptr, rva - va)?
+            let file_end = checked_add64(file_off, size)?
+            if file_end <= pe.len() {
+                return .Some((file_off, file_end))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn pe_rsrc_find_id(rsrc: [u8], dir_off: u64, want_id: Option<u32>) -> Option<(u32, u32)> {
+    let hdr_end = checked_add64(dir_off, 16)?
+    if hdr_end > rsrc.len() { return .None }
+    let named = pe_u16(rsrc, dir_off + 12)?.to_u64()
+    let id_count = pe_u16(rsrc, dir_off + 14)?.to_u64()
+    let total = checked_add64(named, id_count)?
+    for i in 0..total {
+        let ent = checked_add64(hdr_end, checked_mul64(i, 8)?)?
+        if checked_add64(ent, 8)? > rsrc.len() { return .None }
+        let id_or_name = pe_u32(rsrc, ent)?
+        let data_or_sub = pe_u32(rsrc, ent + 4)?
+        if want_id is .Some(target) {
+            if id_or_name == target {
+                return .Some((id_or_name, data_or_sub))
+            }
+        } else {
+            return .Some((id_or_name, data_or_sub))
+        }
+    }
+    .None
+}
+
+/// Extract `(version_string, language_decimal_string)` from a PE32/PE32+ image's
+/// `RT_VERSION` `VS_FIXEDFILEINFO` block, or `.None` if absent or malformed.
+pub fn extract_pe_file_version(pe: [u8]) -> Option<(str, str)> {
+    if pe.len() < 64 || pe[0] != 'M' || pe[1] != 'Z' {
+        return .None
+    }
+    let lfanew = pe_u32(pe, 0x3C)?.to_u64()
+    if checked_add64(lfanew, 24)? > pe.len() { return .None }
+    if pe[lfanew] != 'P' || pe[lfanew + 1] != 'E' || pe[lfanew + 2] != 0 || pe[lfanew + 3] != 0 {
+        return .None
+    }
+    let num_sections = pe_u16(pe, lfanew + 6)?.to_u64()
+    let opt_size = pe_u16(pe, lfanew + 20)?.to_u64()
+    let opt_off = checked_add64(lfanew, 24)?
+    let sec_off = checked_add64(opt_off, opt_size)?
+    if sec_off > pe.len() || opt_size < 2 { return .None }
+    let magic = pe_u16(pe, opt_off)?
+    let (count_rel, rsrc_rel): (u64, u64) = if magic == PE_MAGIC_32 {
+        (92, 112)
+    } else if magic == PE_MAGIC_64 {
+        (108, 128)
+    } else {
+        return .None
+    }
+    if checked_add64(rsrc_rel, 8)? > opt_size { return .None }
+    let num_dirs = pe_u32(pe, checked_add64(opt_off, count_rel)?)?
+    if num_dirs <= 2 { return .None }
+    let rsrc_rva = pe_u32(pe, checked_add64(opt_off, rsrc_rel)?)?.to_u64()
+    let rsrc_size = pe_u32(pe, checked_add64(opt_off, rsrc_rel + 4)?)?.to_u64()
+    if rsrc_rva == 0 || rsrc_size < 16 { return .None }
+    let (rs, re) = pe_rva_to_slice(pe, sec_off, num_sections, rsrc_rva, rsrc_size)?
+    let rsrc = pe[rs..re]
+
+    let (_, type_sub) = pe_rsrc_find_id(rsrc, 0, .Some(PE_RT_VERSION))?
+    if (type_sub & PE_RSRC_IS_DIR) == 0 { return .None }
+    let (_, name_sub) = pe_rsrc_find_id(rsrc, (type_sub & PE_RSRC_OFF_MASK).to_u64(), .None)?
+    if (name_sub & PE_RSRC_IS_DIR) == 0 { return .None }
+    let (lang_id, data_entry_off) = pe_rsrc_find_id(rsrc, (name_sub & PE_RSRC_OFF_MASK).to_u64(), .None)?
+    if (data_entry_off & PE_RSRC_IS_DIR) != 0 { return .None }
+    let de = (data_entry_off & PE_RSRC_OFF_MASK).to_u64()
+    if checked_add64(de, 16)? > rsrc.len() { return .None }
+    let ver_rva = pe_u32(rsrc, de)?.to_u64()
+    let ver_size = pe_u32(rsrc, de + 4)?.to_u64()
+    let (vs, ve) = pe_rva_to_slice(pe, sec_off, num_sections, ver_rva, ver_size)?
+    let ver = pe[vs..ve]
+    if ver.len() < 40 { return .None }
+    let val_len = pe_u16(ver, 2)?.to_u64()
+    if val_len < 16 { return .None }
+    // Skip `wLength`/`wValueLength`/`wType` (6 bytes) and NUL-terminated UTF-16LE `szKey`.
+    let kpos: u64 = 6
+    while checked_add64(kpos, 2)? <= ver.len() {
+        let u = pe_u16(ver, kpos)?
+        kpos += 2
+        if u == 0 { break }
+    }
+    let ffi_off = (checked_add64(kpos, 3)?) & (std.u64.MAX ^ 3u64)
+    if checked_add64(ffi_off, val_len)? > ver.len() || checked_add64(ffi_off, 16)? > ver.len() {
+        return .None
+    }
+    if pe_u32(ver, ffi_off)? != PE_VS_FFI_SIGNATURE {
+        return .None
+    }
+    let ver_ms = pe_u32(ver, ffi_off + 8)?
+    let ver_ls = pe_u32(ver, ffi_off + 12)?
+    let major = (ver_ms >> 16) & 0xFFFF
+    let minor = ver_ms & 0xFFFF
+    let build = (ver_ls >> 16) & 0xFFFF
+    let rev = ver_ls & 0xFFFF
+    let vstr = std.text.Builder.new()
+    vstr.push_str(format_u32_decimal(major))
+    vstr.push_byte('.')
+    vstr.push_str(format_u32_decimal(minor))
+    vstr.push_byte('.')
+    vstr.push_str(format_u32_decimal(build))
+    vstr.push_byte('.')
+    vstr.push_str(format_u32_decimal(rev))
+    let lstr = format_u32_decimal(lang_id & 0xFFFF)
+    .Some((vstr.finish(), move lstr))
+}

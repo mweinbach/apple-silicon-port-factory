@@ -1,0 +1,1551 @@
+/// Clean-room MIT/Apache-2.0 Windows Installer (`msi.dll`) entry points.
+///
+/// All functions return Win32 error codes (`UINT`), `MSIDBSTATE`, `INSTALLSTATE`,
+/// `USERINFOSTATE`, `MSIHANDLE`, or `BOOL` directly without touching thread-local
+/// `LastError` (per Microsoft Learn). Every guest pointer is treated as potentially
+/// unaligned and accessed strictly via `port_guest_mem` and `win32_rt_base`.
+namespace win32_msi
+
+// ---------------------------------------------------------------------------
+// Guest string read / two-call output helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_guest_str_req(
+    addr: u64,
+    max_elems: u64,
+    wide: bool,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let res = if wide {
+        try win32_rt_base.read_wstr_u16(addr, max_elems)
+    } else {
+        try win32_rt_base.read_cstr_u8(addr, max_elems)
+    }
+    match res {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn str_tchar_len(text: str, wide: bool) -> u64 {
+    if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
+}
+
+/// Write a NUL-terminated string using Windows Installer two-call semantics
+/// (`pcch` reports the `TCHAR` count **excluding** the trailing NUL on both
+/// `ERROR_SUCCESS` and `ERROR_MORE_DATA`).
+///
+/// When `buf == 0`:
+/// - if `pcch == 0`, returns `ERROR_SUCCESS` (caller queries existence/type only)
+///   when `allow_both_null` is true, else `ERROR_INVALID_PARAMETER`.
+/// - if `pcch != 0`, stores `len` (excluding NUL) and returns `null_buf_status`
+///   (`ERROR_MORE_DATA` for `MsiRecordGetString` / `MsiSummaryInfoGetProperty`,
+///   `ERROR_SUCCESS` for `MsiGetProductInfo*` / `MsiGetComponentPath*`).
+priv fn write_msi_str(
+    buf: u64,
+    pcch: u64,
+    text: str,
+    wide: bool,
+    null_buf_status: u32,
+    allow_both_null: bool,
+    reject_null_with_nonzero_cap: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let elem_len = str_tchar_len(text, wide)
+    if elem_len >= std.u32.MAX.to_u64() {
+        return ERROR_OUTOFMEMORY
+    }
+    let len32 = elem_len.to_u32()
+    if buf == 0 {
+        if pcch == 0 {
+            return if allow_both_null { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
+        }
+        let .Some(cap) = guest_read_u32(pcch) else { return ERROR_INVALID_PARAMETER }
+        if reject_null_with_nonzero_cap && cap != 0 {
+            return ERROR_INVALID_PARAMETER
+        }
+        let _ = guest_write_u32(pcch, len32)
+        return null_buf_status
+    }
+    if pcch == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(cap) = guest_read_u32(pcch) else { return ERROR_INVALID_PARAMETER }
+    let res = if wide {
+        try win32_rt_base.write_wstr_u16(buf, cap.to_u64(), text)
+    } else {
+        try win32_rt_base.write_cstr_u8(buf, cap.to_u64(), text)
+    }
+    match res {
+        .Ok(_) => {
+            let _ = guest_write_u32(pcch, len32)
+            ERROR_SUCCESS
+        }
+        .Err(err) => match err {
+            .InsufficientBuffer { .. } => {
+                let _ = guest_write_u32(pcch, len32)
+                ERROR_MORE_DATA
+            }
+            _ => ERROR_INVALID_PARAMETER
+        }
+    }
+}
+
+priv fn write_fixed_guid(buf: u64, code: str, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if str_tchar_len(code, wide) > MSI_GUID_STR_LEN {
+        return ERROR_MORE_DATA
+    }
+    let res = if wide {
+        try win32_rt_base.write_wstr_u16(buf, MSI_GUID_BUF_LEN, code)
+    } else {
+        try win32_rt_base.write_cstr_u8(buf, MSI_GUID_BUF_LEN, code)
+    }
+    match res {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(_) => ERROR_INVALID_PARAMETER
+    }
+}
+
+priv fn map_vfs_err_open(e: win32_rt_base.VfsError) -> u32 {
+    match e {
+        .EmptyPath | .InvalidPath | .EscapesRoot | .UnsupportedPath => ERROR_BAD_PATHNAME
+        _ => ERROR_OPEN_FAILED
+    }
+}
+
+priv fn read_vfs_file_bytes(
+    state: MsiState,
+    win_path: str,
+    missing_code: u32,
+    bad_path_code: u32,
+    too_large_code: u32,
+) -> Result<Vec<u8>, u32> needs { std.sys.Fs } {
+    let host_path = try {
+        state.vfs.resolve_case_insensitive(win_path)?
+    } catch {
+        e => return .Err(if map_vfs_err_open(e) == ERROR_BAD_PATHNAME { bad_path_code } else { missing_code })
+    }
+    let st = try {
+        std.sys.Fs.stat(host_path)?
+    } catch {
+        _ => return .Err(missing_code)
+    }
+    if st.kind != .File {
+        return .Err(missing_code)
+    }
+    if st.len > MAX_MSI_FILE_BYTES {
+        return .Err(too_large_code)
+    }
+    let bytes = try {
+        std.sys.Fs.read(host_path)?
+    } catch {
+        _ => return .Err(missing_code)
+    }
+    .Ok(move bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Handle management (2)
+// ---------------------------------------------------------------------------
+
+/// Win32 `MsiCloseHandle`. Closing handle `0` returns `ERROR_SUCCESS`.
+pub fn msi_close_handle(mut state: MsiState, h_any: u32) -> u32 {
+    if h_any == 0 {
+        return ERROR_SUCCESS
+    }
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    let tag = (h_any >> HANDLE_KIND_SHIFT) & HANDLE_KIND_MASK
+    let removed = match tag {
+        TAG_DATABASE => slab_remove(mut state.databases, h_any)
+        TAG_SUMMARY => slab_remove(mut state.summaries, h_any)
+        TAG_VIEW => slab_remove(mut state.views, h_any)
+        TAG_RECORD => slab_remove(mut state.records, h_any)
+        TAG_PRODUCT => slab_remove(mut state.products_handles, h_any)
+        _ => false
+    }
+    if removed { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+}
+
+/// Win32 `MsiCloseAllHandles`. Closes every open handle and returns the count closed.
+pub fn msi_close_all_handles(mut state: MsiState) -> u32 {
+    if state.destroyed {
+        return 0
+    }
+    let total: u32 = 0
+    total += slab_close_all(mut state.databases)
+    total += slab_close_all(mut state.summaries)
+    total += slab_close_all(mut state.views)
+    total += slab_close_all(mut state.records)
+    total += slab_close_all(mut state.products_handles)
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Databases & views (9)
+// ---------------------------------------------------------------------------
+
+priv fn msi_open_database_impl(
+    mut state: MsiState,
+    sz_database_path: u64,
+    sz_persist: u64,
+    ph_database: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if sz_database_path == 0 || !valid_guest_range(ph_database, 4) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if sz_persist == MSIDBOPEN_CREATE || sz_persist == MSIDBOPEN_CREATEDIRECT {
+        return ERROR_CALL_NOT_IMPLEMENTED
+    }
+    if sz_persist != MSIDBOPEN_READONLY
+        && sz_persist != MSIDBOPEN_TRANSACT
+        && sz_persist != MSIDBOPEN_DIRECT
+    {
+        // Patch-file opens and output-path copy-on-commit persistence are unsupported.
+        return if sz_persist == MSIDBOPEN_PATCHFILE || sz_persist > 0xFFFF {
+            ERROR_CALL_NOT_IMPLEMENTED
+        } else {
+            ERROR_INVALID_PARAMETER
+        }
+    }
+    let path = match read_guest_str_req(sz_database_path, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(code) => return code
+    }
+    if path.is_empty() {
+        return ERROR_BAD_PATHNAME
+    }
+    let bytes = match read_vfs_file_bytes(
+        state, path, ERROR_OPEN_FAILED, ERROR_BAD_PATHNAME, ERROR_INSTALL_PACKAGE_OPEN_FAILED,
+    ) {
+        .Ok(b) => move b
+        .Err(code) => return code
+    }
+    let handle = match state.open_database_bytes(move bytes) {
+        .Ok(h) => h
+        .Err(code) => return code
+    }
+    let _ = guest_write_u32(ph_database, handle)
+    ERROR_SUCCESS
+}
+
+/// Win32 `MsiOpenDatabaseA`.
+pub fn msi_open_database_a(
+    mut state: MsiState,
+    sz_database_path: u64,
+    sz_persist: u64,
+    ph_database: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    msi_open_database_impl(mut state, sz_database_path, sz_persist, ph_database, false)
+}
+
+/// Win32 `MsiOpenDatabaseW`.
+pub fn msi_open_database_w(
+    mut state: MsiState,
+    sz_database_path: u64,
+    sz_persist: u64,
+    ph_database: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    msi_open_database_impl(mut state, sz_database_path, sz_persist, ph_database, true)
+}
+
+/// Win32 `MsiGetDatabaseState`. Returns `MSIDBSTATE_READ` (`0`) for valid
+/// databases (all opened databases are read-only) or `MSIDBSTATE_ERROR` (`-1`).
+pub fn msi_get_database_state(state: MsiState, h_database: u32) -> i32 {
+    if state.destroyed || !slab_contains(state.databases, h_database) {
+        return MSIDBSTATE_ERROR
+    }
+    MSIDBSTATE_READ
+}
+
+priv fn msi_database_open_view_impl(
+    mut state: MsiState,
+    h_database: u32,
+    sz_query: u64,
+    ph_view: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if !valid_guest_range(ph_view, 4) || sz_query == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let sql = match read_guest_str_req(sz_query, MAX_MSI_SQL_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(code) => return code
+    }
+    let .Some(db) = slab_take(mut state.databases, h_database) else {
+        return ERROR_INVALID_HANDLE
+    }
+    let prepared = try prepare_view(db, sql)
+    slab_put_back(mut state.databases, h_database, move db)
+    let view = match move prepared {
+        .Ok(v) => move v
+        .Err(err) => return err.code
+    }
+    let .Some(h_view) = slab_alloc(mut state.views, move view) else {
+        return ERROR_OUTOFMEMORY
+    }
+    let _ = guest_write_u32(ph_view, h_view)
+    ERROR_SUCCESS
+}
+
+/// Win32 `MsiDatabaseOpenViewA`.
+pub fn msi_database_open_view_a(
+    mut state: MsiState,
+    h_database: u32,
+    sz_query: u64,
+    ph_view: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_database_open_view_impl(mut state, h_database, sz_query, ph_view, false)
+}
+
+/// Win32 `MsiDatabaseOpenViewW`.
+pub fn msi_database_open_view_w(
+    mut state: MsiState,
+    h_database: u32,
+    sz_query: u64,
+    ph_view: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_database_open_view_impl(mut state, h_database, sz_query, ph_view, true)
+}
+
+/// Win32 `MsiViewExecute`.
+pub fn msi_view_execute(mut state: MsiState, h_view: u32, h_record: u32) -> u32 {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    let .Some(view) = slab_take(mut state.views, h_view) else {
+        return ERROR_INVALID_HANDLE
+    }
+    if h_record != 0 {
+        let .Some(rec) = slab_take(mut state.records, h_record) else {
+            slab_put_back(mut state.views, h_view, move view)
+            return ERROR_INVALID_HANDLE
+        }
+        execute_view(mut view, rec.fields.view_of())
+        slab_put_back(mut state.records, h_record, move rec)
+        slab_put_back(mut state.views, h_view, move view)
+        return ERROR_SUCCESS
+    }
+    if view.query.param_count > 0 {
+        slab_put_back(mut state.views, h_view, move view)
+        return ERROR_FUNCTION_FAILED
+    }
+    let empty: Vec<RecordField> = Vec.new()
+    execute_view(mut view, empty.view_of())
+    slab_put_back(mut state.views, h_view, move view)
+    ERROR_SUCCESS
+}
+
+/// Win32 `MsiViewFetch`.
+pub fn msi_view_fetch(
+    mut state: MsiState,
+    h_view: u32,
+    ph_record: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if !valid_guest_range(ph_record, 4) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(view) = slab_take(mut state.views, h_view) else {
+        return ERROR_INVALID_HANDLE
+    }
+    if !view.executed {
+        slab_put_back(mut state.views, h_view, move view)
+        return ERROR_FUNCTION_FAILED
+    }
+    if view.cursor >= view.result_rows.len() {
+        slab_put_back(mut state.views, h_view, move view)
+        let _ = guest_write_u32(ph_record, 0)
+        return ERROR_NO_MORE_ITEMS
+    }
+    let row = view.result_rows[view.cursor].view_of()
+    let rec = MsiRecord.new(row.len())
+    for i in 0..row.len() {
+        rec.fields[i + 1] = match row[i] {
+            .Null => .Null
+            .Int(v) => .Int(v)
+            .Str(s) => .Str(s.clone())
+            .BinaryRef(sname) => match view.binary_streams.get_view_str(sname) {
+                .Some(bytes) => {
+                    let copy = Vec.zeroed_u8(bytes.len())
+                    if bytes.len() > 0 {
+                        copy.copy_from_slice(0, bytes.view_of(), 0, bytes.len())
+                    }
+                    .Stream(move copy)
+                }
+                .None => .Null
+            }
+        }
+    }
+    let .Some(h_rec) = slab_alloc(mut state.records, move rec) else {
+        slab_put_back(mut state.views, h_view, move view)
+        return ERROR_OUTOFMEMORY
+    }
+    view.cursor += 1
+    slab_put_back(mut state.views, h_view, move view)
+    let _ = guest_write_u32(ph_record, h_rec)
+    ERROR_SUCCESS
+}
+
+/// Win32 `MsiViewClose`.
+pub fn msi_view_close(mut state: MsiState, h_view: u32) -> u32 {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    let .Some(view) = slab_take(mut state.views, h_view) else {
+        return ERROR_INVALID_HANDLE
+    }
+    if !view.executed {
+        slab_put_back(mut state.views, h_view, move view)
+        return ERROR_INVALID_HANDLE_STATE
+    }
+    view.executed = false
+    view.result_rows = Vec.new()
+    view.cursor = 0
+    slab_put_back(mut state.views, h_view, move view)
+    ERROR_SUCCESS
+}
+
+/// Win32 `MsiViewGetColumnInfo`.
+pub fn msi_view_get_column_info(
+    mut state: MsiState,
+    h_view: u32,
+    e_column_info: u32,
+    ph_record: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if !valid_guest_range(ph_record, 4) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if e_column_info != MSICOLINFO_NAMES && e_column_info != MSICOLINFO_TYPES {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(view) = slab_take(mut state.views, h_view) else {
+        return ERROR_INVALID_HANDLE
+    }
+    let n = view.projected.len()
+    let rec = MsiRecord.new(n)
+    for i in 0..n {
+        let col = view.table_columns[view.projected[i]]
+        let text = if e_column_info == MSICOLINFO_NAMES {
+            col.name.clone()
+        } else {
+            col.type_spec()
+        }
+        rec.fields[i + 1] = .Str(move text)
+    }
+    slab_put_back(mut state.views, h_view, move view)
+    let .Some(h_rec) = slab_alloc(mut state.records, move rec) else {
+        return ERROR_OUTOFMEMORY
+    }
+    let _ = guest_write_u32(ph_record, h_rec)
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Records (12)
+// ---------------------------------------------------------------------------
+
+/// Win32 `MsiCreateRecord`. Returns `0` if `c_params > 65535` or exhausted.
+pub fn msi_create_record(mut state: MsiState, c_params: u32) -> u32 {
+    if state.destroyed || c_params > MSIRECORD_MAXFIELDS {
+        return 0
+    }
+    let rec = MsiRecord.new(c_params.to_u64())
+    slab_alloc(mut state.records, move rec) ?? 0
+}
+
+/// Win32 `MsiRecordGetFieldCount`. Returns `0xFFFF_FFFF` (`-1`) on invalid handle.
+pub fn msi_record_get_field_count(state: MsiState, h_record: u32) -> u32 {
+    if state.destroyed {
+        return MSI_INVALID_FIELD_COUNT
+    }
+    let .Some(rec) = slab_get(state.records, h_record) else {
+        return MSI_INVALID_FIELD_COUNT
+    }
+    (rec.fields.len() - 1).to_u32()
+}
+
+/// Win32 `MsiRecordIsNull`. Returns `1` (`TRUE`) iff handle is valid and the
+/// field is null or out of range; `0` (`FALSE`) otherwise.
+pub fn msi_record_is_null(state: MsiState, h_record: u32, i_field: u32) -> i32 {
+    if state.destroyed {
+        return 0
+    }
+    let .Some(rec) = slab_get(state.records, h_record) else {
+        return 0
+    }
+    let idx = i_field.to_u64()
+    if idx >= rec.fields.len() {
+        return 1
+    }
+    if rec.fields[idx] is .Null { 1 } else { 0 }
+}
+
+/// Win32 `MsiRecordGetInteger`. Returns `MSI_NULL_INTEGER` when invalid/null.
+pub fn msi_record_get_integer(state: MsiState, h_record: u32, i_field: u32) -> i32 {
+    if state.destroyed {
+        return MSI_NULL_INTEGER
+    }
+    let .Some(rec) = slab_get(state.records, h_record) else {
+        return MSI_NULL_INTEGER
+    }
+    let idx = i_field.to_u64()
+    if idx >= rec.fields.len() {
+        return MSI_NULL_INTEGER
+    }
+    match rec.fields[idx] {
+        .Int(v) => v
+        .Str(s) => parse_i32_decimal(s) ?? MSI_NULL_INTEGER
+        .Null | .Stream(_) => MSI_NULL_INTEGER
+    }
+}
+
+/// Win32 `MsiRecordSetInteger`. Setting `MSI_NULL_INTEGER` clears the field to null.
+pub fn msi_record_set_integer(mut state: MsiState, h_record: u32, i_field: u32, i_value: i32) -> u32 {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    let .Some(rec) = slab_take(mut state.records, h_record) else {
+        return ERROR_INVALID_HANDLE
+    }
+    let idx = i_field.to_u64()
+    if idx >= rec.fields.len() {
+        slab_put_back(mut state.records, h_record, move rec)
+        return ERROR_INVALID_PARAMETER
+    }
+    rec.fields[idx] = if i_value == MSI_NULL_INTEGER { .Null } else { .Int(i_value) }
+    rec.stream_pos[idx] = 0
+    slab_put_back(mut state.records, h_record, move rec)
+    ERROR_SUCCESS
+}
+
+priv fn msi_record_get_string_impl(
+    state: MsiState,
+    h_record: u32,
+    i_field: u32,
+    sz_value_buf: u64,
+    pcch_value_buf: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if pcch_value_buf == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(rec) = slab_get(state.records, h_record) else {
+        return ERROR_INVALID_HANDLE
+    }
+    let idx = i_field.to_u64()
+    let text: str = if idx >= rec.fields.len() {
+        ""
+    } else {
+        match rec.fields[idx] {
+            .Null => ""
+            .Int(v) => format_i32_decimal(v)
+            .Str(s) => s.clone()
+            .Stream(_) => return ERROR_INVALID_DATA
+        }
+    }
+    write_msi_str(sz_value_buf, pcch_value_buf, text, wide, ERROR_MORE_DATA, false, true)
+}
+
+/// Win32 `MsiRecordGetStringA`.
+pub fn msi_record_get_string_a(
+    state: MsiState,
+    h_record: u32,
+    i_field: u32,
+    sz_value_buf: u64,
+    pcch_value_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_record_get_string_impl(state, h_record, i_field, sz_value_buf, pcch_value_buf, false)
+}
+
+/// Win32 `MsiRecordGetStringW`.
+pub fn msi_record_get_string_w(
+    state: MsiState,
+    h_record: u32,
+    i_field: u32,
+    sz_value_buf: u64,
+    pcch_value_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_record_get_string_impl(state, h_record, i_field, sz_value_buf, pcch_value_buf, true)
+}
+
+priv fn msi_record_set_string_impl(
+    mut state: MsiState,
+    h_record: u32,
+    i_field: u32,
+    sz_value: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    let .Some(rec) = slab_take(mut state.records, h_record) else {
+        return ERROR_INVALID_HANDLE
+    }
+    let idx = i_field.to_u64()
+    if idx >= rec.fields.len() {
+        slab_put_back(mut state.records, h_record, move rec)
+        return ERROR_INVALID_PARAMETER
+    }
+    if sz_value == 0 {
+        rec.fields[idx] = .Null
+        rec.stream_pos[idx] = 0
+        slab_put_back(mut state.records, h_record, move rec)
+        return ERROR_SUCCESS
+    }
+    let s = match read_guest_str_req(sz_value, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(val) => move val
+        .Err(code) => {
+            slab_put_back(mut state.records, h_record, move rec)
+            return code
+        }
+    }
+    rec.fields[idx] = if s.is_empty() { .Null } else { .Str(move s) }
+    rec.stream_pos[idx] = 0
+    slab_put_back(mut state.records, h_record, move rec)
+    ERROR_SUCCESS
+}
+
+/// Win32 `MsiRecordSetStringA`.
+pub fn msi_record_set_string_a(
+    mut state: MsiState,
+    h_record: u32,
+    i_field: u32,
+    sz_value: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_record_set_string_impl(mut state, h_record, i_field, sz_value, false)
+}
+
+/// Win32 `MsiRecordSetStringW`.
+pub fn msi_record_set_string_w(
+    mut state: MsiState,
+    h_record: u32,
+    i_field: u32,
+    sz_value: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_record_set_string_impl(mut state, h_record, i_field, sz_value, true)
+}
+
+/// Win32 `MsiRecordDataSize` (canonical `msiquery.h` name, ordinal 114).
+pub fn msi_record_data_size(state: MsiState, h_record: u32, i_field: u32) -> u32 {
+    if state.destroyed {
+        return 0
+    }
+    let .Some(rec) = slab_get(state.records, h_record) else {
+        return 0
+    }
+    let idx = i_field.to_u64()
+    if idx >= rec.fields.len() {
+        return 0
+    }
+    match rec.fields[idx] {
+        .Null => 0
+        .Int(_) => 4
+        .Str(s) => s.len().to_u32()
+        .Stream(data) => data.len().to_u32()
+    }
+}
+
+/// Win32 `MsiRecordReadStream`.
+pub fn msi_record_read_stream(
+    mut state: MsiState,
+    h_record: u32,
+    i_field: u32,
+    sz_data_buf: u64,
+    pcb_data_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if !valid_guest_range(pcb_data_buf, 4) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(rec) = slab_take(mut state.records, h_record) else {
+        return ERROR_INVALID_HANDLE
+    }
+    let idx = i_field.to_u64()
+    if idx == 0 || idx >= rec.fields.len() {
+        slab_put_back(mut state.records, h_record, move rec)
+        return ERROR_INVALID_PARAMETER
+    }
+    let pos = rec.stream_pos[idx]
+    let status: u32 = match rec.fields[idx] {
+        .Stream(data) => {
+            let rem = if pos < data.len() { data.len() - pos } else { 0 }
+            if sz_data_buf == 0 {
+                let _ = guest_write_u32(pcb_data_buf, rem.to_u32())
+                ERROR_SUCCESS
+            } else {
+                let want = (guest_read_u32(pcb_data_buf) ?? 0).to_u64()
+                let take = std.num.min(want, rem)
+                if take > 0 && !guest_write_bytes(sz_data_buf, data.view_range(pos, pos + take)) {
+                    ERROR_INVALID_PARAMETER
+                } else {
+                    rec.stream_pos[idx] = pos + take
+                    let _ = guest_write_u32(pcb_data_buf, take.to_u32())
+                    ERROR_SUCCESS
+                }
+            }
+        }
+        _ => ERROR_INVALID_DATA
+    }
+    slab_put_back(mut state.records, h_record, move rec)
+    status
+}
+
+/// Win32 `MsiRecordClearData`.
+pub fn msi_record_clear_data(mut state: MsiState, h_record: u32) -> u32 {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    let .Some(rec) = slab_take(mut state.records, h_record) else {
+        return ERROR_INVALID_HANDLE
+    }
+    for elem in mut rec.fields {
+        elem = .Null
+    }
+    for sp in mut rec.stream_pos {
+        sp = 0
+    }
+    slab_put_back(mut state.records, h_record, move rec)
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Summary information (5)
+// ---------------------------------------------------------------------------
+
+priv fn msi_get_summary_information_impl(
+    mut state: MsiState,
+    h_database: u32,
+    sz_database_path: u64,
+    ui_update_count: u32,
+    ph_summary_info: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if !valid_guest_range(ph_summary_info, 4) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if ui_update_count > 0 {
+        return ERROR_CALL_NOT_IMPLEMENTED
+    }
+    let summary: SummaryInfo = if h_database != 0 {
+        if sz_database_path != 0 {
+            let p = match read_guest_str_req(sz_database_path, MAX_MSI_STRING_SCAN, wide) {
+                .Ok(s) => move s
+                .Err(code) => return code
+            }
+            if !p.is_empty() {
+                return ERROR_INVALID_PARAMETER
+            }
+        }
+        let .Some(db) = slab_take(mut state.databases, h_database) else {
+            return ERROR_INVALID_HANDLE
+        }
+        let raw_res = try db.read_summary_stream()
+        slab_put_back(mut state.databases, h_database, move db)
+        match move raw_res {
+            .Ok(.Some(raw)) => match (try parse_summary_info(raw.view_of())) {
+                .Ok(s) => move s
+                .Err(err) => return err.code
+            }
+            .Ok(.None) => SummaryInfo.empty()
+            .Err(err) => return err.code
+        }
+    } else {
+        if sz_database_path == 0 {
+            return ERROR_INVALID_PARAMETER
+        }
+        let path = match read_guest_str_req(sz_database_path, MAX_MSI_STRING_SCAN, wide) {
+            .Ok(s) => move s
+            .Err(code) => return code
+        }
+        if path.is_empty() {
+            return ERROR_BAD_PATHNAME
+        }
+        let bytes = match read_vfs_file_bytes(
+            state, path, ERROR_FILE_NOT_FOUND, ERROR_BAD_PATHNAME, ERROR_INSTALL_PACKAGE_OPEN_FAILED,
+        ) {
+            .Ok(b) => move b
+            .Err(code) => return code
+        }
+        match (try parse_summary_info_from_cfb_bytes(move bytes)) {
+            .Ok(s) => move s
+            .Err(err) => return err.code
+        }
+    }
+    let .Some(h_sum) = slab_alloc(mut state.summaries, move summary) else {
+        return ERROR_OUTOFMEMORY
+    }
+    let _ = guest_write_u32(ph_summary_info, h_sum)
+    ERROR_SUCCESS
+}
+
+/// Win32 `MsiGetSummaryInformationA`.
+pub fn msi_get_summary_information_a(
+    mut state: MsiState,
+    h_database: u32,
+    sz_database_path: u64,
+    ui_update_count: u32,
+    ph_summary_info: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    msi_get_summary_information_impl(
+        mut state, h_database, sz_database_path, ui_update_count, ph_summary_info, false,
+    )
+}
+
+/// Win32 `MsiGetSummaryInformationW`.
+pub fn msi_get_summary_information_w(
+    mut state: MsiState,
+    h_database: u32,
+    sz_database_path: u64,
+    ui_update_count: u32,
+    ph_summary_info: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    msi_get_summary_information_impl(
+        mut state, h_database, sz_database_path, ui_update_count, ph_summary_info, true,
+    )
+}
+
+/// Win32 `MsiSummaryInfoGetPropertyCount`.
+pub fn msi_summary_info_get_property_count(
+    state: MsiState,
+    h_summary_info: u32,
+    pui_property_count: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if !valid_guest_range(pui_property_count, 4) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(summary) = slab_get(state.summaries, h_summary_info) else {
+        return ERROR_INVALID_HANDLE
+    }
+    let _ = guest_write_u32(pui_property_count, summary.count())
+    ERROR_SUCCESS
+}
+
+priv fn msi_summary_info_get_property_impl(
+    state: MsiState,
+    h_summary_info: u32,
+    ui_property: u32,
+    pui_data_type: u64,
+    pi_value: u64,
+    pft_value: u64,
+    sz_value_buf: u64,
+    pcch_value_buf: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if !valid_guest_range(pui_data_type, 4) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(summary) = slab_get(state.summaries, h_summary_info) else {
+        return ERROR_INVALID_HANDLE
+    }
+    if ui_property == 0 || ui_property > PID_SECURITY {
+        return ERROR_UNKNOWN_PROPERTY
+    }
+    let .Some(val) = summary.get(ui_property) else {
+        let _ = guest_write_u32(pui_data_type, VT_EMPTY)
+        return ERROR_SUCCESS
+    }
+    let _ = guest_write_u32(pui_data_type, val.vt())
+    match val {
+        .I2(n) => {
+            if !valid_guest_range(pi_value, 4) { return ERROR_INVALID_PARAMETER }
+            let _ = guest_write_u32(pi_value, n.to_i32().cast_unsigned())
+            ERROR_SUCCESS
+        }
+        .I4(n) => {
+            if !valid_guest_range(pi_value, 4) { return ERROR_INVALID_PARAMETER }
+            let _ = guest_write_u32(pi_value, n.cast_unsigned())
+            ERROR_SUCCESS
+        }
+        .Filetime { low, high } => {
+            if !valid_guest_range(pft_value, 8) { return ERROR_INVALID_PARAMETER }
+            let _ = guest_write_u32(pft_value, low)
+            let _ = guest_write_u32(pft_value + 4, high)
+            ERROR_SUCCESS
+        }
+        .Lpstr(s) => write_msi_str(sz_value_buf, pcch_value_buf, s, wide, ERROR_MORE_DATA, true, false)
+    }
+}
+
+/// Win32 `MsiSummaryInfoGetPropertyA`.
+pub fn msi_summary_info_get_property_a(
+    state: MsiState,
+    h_summary_info: u32,
+    ui_property: u32,
+    pui_data_type: u64,
+    pi_value: u64,
+    pft_value: u64,
+    sz_value_buf: u64,
+    pcch_value_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_summary_info_get_property_impl(
+        state, h_summary_info, ui_property, pui_data_type, pi_value, pft_value,
+        sz_value_buf, pcch_value_buf, false,
+    )
+}
+
+/// Win32 `MsiSummaryInfoGetPropertyW`.
+pub fn msi_summary_info_get_property_w(
+    state: MsiState,
+    h_summary_info: u32,
+    ui_property: u32,
+    pui_data_type: u64,
+    pi_value: u64,
+    pft_value: u64,
+    sz_value_buf: u64,
+    pcch_value_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_summary_info_get_property_impl(
+        state, h_summary_info, ui_property, pui_data_type, pi_value, pft_value,
+        sz_value_buf, pcch_value_buf, true,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Product / feature / component / version / UI / user-info queries (23)
+// ---------------------------------------------------------------------------
+
+priv fn msi_query_product_state_impl(
+    state: MsiState,
+    sz_product: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let code = match read_guest_str_req(sz_product, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(_) => return INSTALLSTATE_INVALIDARG
+    }
+    if state.destroyed {
+        return INSTALLSTATE_UNKNOWN
+    }
+    let .Some(idx) = find_product_idx(state, code) else {
+        return INSTALLSTATE_UNKNOWN
+    }
+    state.catalog[idx].install_state
+}
+
+/// Win32 `MsiQueryProductStateA`.
+pub fn msi_query_product_state_a(state: MsiState, sz_product: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    msi_query_product_state_impl(state, sz_product, false)
+}
+
+/// Win32 `MsiQueryProductStateW`.
+pub fn msi_query_product_state_w(state: MsiState, sz_product: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    msi_query_product_state_impl(state, sz_product, true)
+}
+
+priv fn msi_get_product_info_impl(
+    state: MsiState,
+    sz_product: u64,
+    sz_attribute: u64,
+    lp_value_buf: u64,
+    pcch_value_buf: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_value_buf != 0 && pcch_value_buf == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let code = match read_guest_str_req(sz_product, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(c) => return c
+    }
+    let attr = match read_guest_str_req(sz_attribute, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(c) => return c
+    }
+    if state.destroyed {
+        return ERROR_UNKNOWN_PRODUCT
+    }
+    let .Some(idx) = find_product_idx(state, code) else {
+        return ERROR_UNKNOWN_PRODUCT
+    }
+    let .Some(val) = find_product_property(state.catalog[idx], attr) else {
+        return ERROR_UNKNOWN_PROPERTY
+    }
+    write_msi_str(lp_value_buf, pcch_value_buf, val, wide, ERROR_SUCCESS, true, false)
+}
+
+/// Win32 `MsiGetProductInfoA`.
+pub fn msi_get_product_info_a(
+    state: MsiState,
+    sz_product: u64,
+    sz_attribute: u64,
+    lp_value_buf: u64,
+    pcch_value_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_get_product_info_impl(state, sz_product, sz_attribute, lp_value_buf, pcch_value_buf, false)
+}
+
+/// Win32 `MsiGetProductInfoW`.
+pub fn msi_get_product_info_w(
+    state: MsiState,
+    sz_product: u64,
+    sz_attribute: u64,
+    lp_value_buf: u64,
+    pcch_value_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_get_product_info_impl(state, sz_product, sz_attribute, lp_value_buf, pcch_value_buf, true)
+}
+
+priv fn msi_get_product_info_ex_impl(
+    state: MsiState,
+    sz_product_code: u64,
+    sz_user_sid: u64,
+    dw_context: u32,
+    sz_property: u64,
+    sz_value: u64,
+    pcch_value: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dw_context == MSIINSTALLCONTEXT_NONE || (dw_context & (std.u32.MAX ^ 0xFu32)) != 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if sz_value != 0 && pcch_value == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let code = match read_guest_str_req(sz_product_code, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(c) => return c
+    }
+    let sid_opt: Option<str> = if sz_user_sid == 0 {
+        .None
+    } else {
+        match read_guest_str_req(sz_user_sid, MAX_MSI_STRING_SCAN, wide) {
+            .Ok(s) => .Some(move s)
+            .Err(c) => return c
+        }
+    }
+    let prop = match read_guest_str_req(sz_property, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(c) => return c
+    }
+    if state.destroyed {
+        return ERROR_UNKNOWN_PRODUCT
+    }
+    let .Some(idx) = find_product_idx(state, code) else {
+        return ERROR_UNKNOWN_PRODUCT
+    }
+    let info = state.catalog[idx]
+    if (info.install_context & dw_context) == 0 {
+        return ERROR_UNKNOWN_PRODUCT
+    }
+    if sid_opt is .Some(want_sid) && !want_sid.is_empty() && !win32_rt_base.ascii_eq_ignore_case(want_sid, "s-1-1-0") {
+        if info.user_sid is .Some(have_sid) {
+            if !win32_rt_base.ascii_eq_ignore_case(have_sid, want_sid) {
+                return ERROR_UNKNOWN_PRODUCT
+            }
+        } else if info.install_context != MSIINSTALLCONTEXT_MACHINE {
+            return ERROR_UNKNOWN_PRODUCT
+        }
+    }
+    let .Some(val) = find_product_property(info, prop) else {
+        return ERROR_UNKNOWN_PROPERTY
+    }
+    write_msi_str(sz_value, pcch_value, val, wide, ERROR_SUCCESS, true, false)
+}
+
+/// Win32 `MsiGetProductInfoExA`.
+pub fn msi_get_product_info_ex_a(
+    state: MsiState,
+    sz_product_code: u64,
+    sz_user_sid: u64,
+    dw_context: u32,
+    sz_property: u64,
+    sz_value: u64,
+    pcch_value: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_get_product_info_ex_impl(
+        state, sz_product_code, sz_user_sid, dw_context, sz_property, sz_value, pcch_value, false,
+    )
+}
+
+/// Win32 `MsiGetProductInfoExW`.
+pub fn msi_get_product_info_ex_w(
+    state: MsiState,
+    sz_product_code: u64,
+    sz_user_sid: u64,
+    dw_context: u32,
+    sz_property: u64,
+    sz_value: u64,
+    pcch_value: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_get_product_info_ex_impl(
+        state, sz_product_code, sz_user_sid, dw_context, sz_property, sz_value, pcch_value, true,
+    )
+}
+
+priv fn msi_enum_products_impl(
+    state: MsiState,
+    i_product_index: u32,
+    lp_product_buf: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_product_buf == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let idx = i_product_index.to_u64()
+    if state.destroyed || idx >= state.catalog.len() {
+        return ERROR_NO_MORE_ITEMS
+    }
+    write_fixed_guid(lp_product_buf, state.catalog[idx].product_code, wide)
+}
+
+/// Win32 `MsiEnumProductsA`.
+pub fn msi_enum_products_a(
+    state: MsiState,
+    i_product_index: u32,
+    lp_product_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_enum_products_impl(state, i_product_index, lp_product_buf, false)
+}
+
+/// Win32 `MsiEnumProductsW`.
+pub fn msi_enum_products_w(
+    state: MsiState,
+    i_product_index: u32,
+    lp_product_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_enum_products_impl(state, i_product_index, lp_product_buf, true)
+}
+
+priv fn msi_enum_related_products_impl(
+    state: MsiState,
+    lp_upgrade_code: u64,
+    dw_reserved: u32,
+    i_product_index: u32,
+    lp_product_buf: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dw_reserved != 0 || lp_product_buf == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let upgrade = match read_guest_str_req(lp_upgrade_code, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(c) => return c
+    }
+    if state.destroyed {
+        return ERROR_NO_MORE_ITEMS
+    }
+    let seen: u32 = 0
+    for info in state.catalog {
+        if info.upgrade_code is .Some(uc) && win32_rt_base.ascii_eq_ignore_case(uc, upgrade) {
+            if seen == i_product_index {
+                return write_fixed_guid(lp_product_buf, info.product_code, wide)
+            }
+            seen += 1
+        }
+    }
+    ERROR_NO_MORE_ITEMS
+}
+
+/// Win32 `MsiEnumRelatedProductsA`.
+pub fn msi_enum_related_products_a(
+    state: MsiState,
+    lp_upgrade_code: u64,
+    dw_reserved: u32,
+    i_product_index: u32,
+    lp_product_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_enum_related_products_impl(state, lp_upgrade_code, dw_reserved, i_product_index, lp_product_buf, false)
+}
+
+/// Win32 `MsiEnumRelatedProductsW`.
+pub fn msi_enum_related_products_w(
+    state: MsiState,
+    lp_upgrade_code: u64,
+    dw_reserved: u32,
+    i_product_index: u32,
+    lp_product_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_enum_related_products_impl(state, lp_upgrade_code, dw_reserved, i_product_index, lp_product_buf, true)
+}
+
+priv fn msi_enum_clients_impl(
+    state: MsiState,
+    sz_component: u64,
+    i_product_index: u32,
+    lp_product_buf: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_product_buf == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let comp = match read_guest_str_req(sz_component, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(c) => return c
+    }
+    if state.destroyed {
+        return ERROR_UNKNOWN_COMPONENT
+    }
+    let seen: u32 = 0
+    for info in state.catalog {
+        let owns = for ce in info.components {
+            if win32_rt_base.ascii_eq_ignore_case(ce.component_code, comp) {
+                break true
+            }
+        } else {
+            false
+        }
+        if owns {
+            if seen == i_product_index {
+                return write_fixed_guid(lp_product_buf, info.product_code, wide)
+            }
+            seen += 1
+        }
+    }
+    if seen == 0 { ERROR_UNKNOWN_COMPONENT } else { ERROR_NO_MORE_ITEMS }
+}
+
+/// Win32 `MsiEnumClientsA`.
+pub fn msi_enum_clients_a(
+    state: MsiState,
+    sz_component: u64,
+    i_product_index: u32,
+    lp_product_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_enum_clients_impl(state, sz_component, i_product_index, lp_product_buf, false)
+}
+
+/// Win32 `MsiEnumClientsW`.
+pub fn msi_enum_clients_w(
+    state: MsiState,
+    sz_component: u64,
+    i_product_index: u32,
+    lp_product_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    msi_enum_clients_impl(state, sz_component, i_product_index, lp_product_buf, true)
+}
+
+priv fn msi_query_feature_state_impl(
+    state: MsiState,
+    sz_product: u64,
+    sz_feature: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let code = match read_guest_str_req(sz_product, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(_) => return INSTALLSTATE_INVALIDARG
+    }
+    let feat = match read_guest_str_req(sz_feature, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(_) => return INSTALLSTATE_INVALIDARG
+    }
+    if state.destroyed {
+        return INSTALLSTATE_UNKNOWN
+    }
+    let .Some(idx) = find_product_idx(state, code) else {
+        return INSTALLSTATE_UNKNOWN
+    }
+    for fe in state.catalog[idx].features {
+        if win32_rt_base.ascii_eq_ignore_case(fe.feature, feat) {
+            return fe.state
+        }
+    }
+    INSTALLSTATE_UNKNOWN
+}
+
+/// Win32 `MsiQueryFeatureStateA`.
+pub fn msi_query_feature_state_a(
+    state: MsiState,
+    sz_product: u64,
+    sz_feature: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    msi_query_feature_state_impl(state, sz_product, sz_feature, false)
+}
+
+/// Win32 `MsiQueryFeatureStateW`.
+pub fn msi_query_feature_state_w(
+    state: MsiState,
+    sz_product: u64,
+    sz_feature: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    msi_query_feature_state_impl(state, sz_product, sz_feature, true)
+}
+
+priv fn msi_get_component_path_impl(
+    state: MsiState,
+    sz_product: u64,
+    sz_component: u64,
+    lp_path_buf: u64,
+    pcch_buf: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_path_buf != 0 && pcch_buf == 0 {
+        return INSTALLSTATE_INVALIDARG
+    }
+    let code = match read_guest_str_req(sz_product, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(_) => return INSTALLSTATE_INVALIDARG
+    }
+    let comp = match read_guest_str_req(sz_component, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(_) => return INSTALLSTATE_INVALIDARG
+    }
+    if state.destroyed {
+        return INSTALLSTATE_UNKNOWN
+    }
+    let .Some(idx) = find_product_idx(state, code) else {
+        return INSTALLSTATE_UNKNOWN
+    }
+    for ce in state.catalog[idx].components {
+        if win32_rt_base.ascii_eq_ignore_case(ce.component_code, comp) {
+            let st = write_msi_str(lp_path_buf, pcch_buf, ce.key_path, wide, ERROR_SUCCESS, true, false)
+            if st == ERROR_MORE_DATA {
+                return INSTALLSTATE_MOREDATA
+            }
+            if st != ERROR_SUCCESS {
+                return INSTALLSTATE_INVALIDARG
+            }
+            return ce.state
+        }
+    }
+    INSTALLSTATE_UNKNOWN
+}
+
+/// Win32 `MsiGetComponentPathA`.
+pub fn msi_get_component_path_a(
+    state: MsiState,
+    sz_product: u64,
+    sz_component: u64,
+    lp_path_buf: u64,
+    pcch_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    msi_get_component_path_impl(state, sz_product, sz_component, lp_path_buf, pcch_buf, false)
+}
+
+/// Win32 `MsiGetComponentPathW`.
+pub fn msi_get_component_path_w(
+    state: MsiState,
+    sz_product: u64,
+    sz_component: u64,
+    lp_path_buf: u64,
+    pcch_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    msi_get_component_path_impl(state, sz_product, sz_component, lp_path_buf, pcch_buf, true)
+}
+
+priv fn msi_get_file_version_impl(
+    state: MsiState,
+    sz_file_path: u64,
+    lp_version_buf: u64,
+    pcch_version_buf: u64,
+    lp_lang_buf: u64,
+    pcch_lang_buf: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if (lp_version_buf != 0 && pcch_version_buf == 0) || (lp_lang_buf != 0 && pcch_lang_buf == 0) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let path = match read_guest_str_req(sz_file_path, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(c) => return c
+    }
+    if state.destroyed {
+        return ERROR_FILE_NOT_FOUND
+    }
+    let bytes = match read_vfs_file_bytes(
+        state, path, ERROR_FILE_NOT_FOUND, ERROR_BAD_PATHNAME, ERROR_FILE_INVALID,
+    ) {
+        .Ok(b) => move b
+        .Err(c) => return c
+    }
+    let .Some((ver_str, lang_str)) = extract_pe_file_version(bytes.view_of()) else {
+        return ERROR_FILE_INVALID
+    }
+    let more = false
+    let vs = write_msi_str(lp_version_buf, pcch_version_buf, ver_str, wide, ERROR_SUCCESS, true, false)
+    if vs == ERROR_MORE_DATA {
+        more = true
+    } else if vs != ERROR_SUCCESS {
+        return vs
+    }
+    let ls = write_msi_str(lp_lang_buf, pcch_lang_buf, lang_str, wide, ERROR_SUCCESS, true, false)
+    if ls == ERROR_MORE_DATA {
+        more = true
+    } else if ls != ERROR_SUCCESS {
+        return ls
+    }
+    if more { ERROR_MORE_DATA } else { ERROR_SUCCESS }
+}
+
+/// Win32 `MsiGetFileVersionA`.
+pub fn msi_get_file_version_a(
+    state: MsiState,
+    sz_file_path: u64,
+    lp_version_buf: u64,
+    pcch_version_buf: u64,
+    lp_lang_buf: u64,
+    pcch_lang_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    msi_get_file_version_impl(
+        state, sz_file_path, lp_version_buf, pcch_version_buf, lp_lang_buf, pcch_lang_buf, false,
+    )
+}
+
+/// Win32 `MsiGetFileVersionW`.
+pub fn msi_get_file_version_w(
+    state: MsiState,
+    sz_file_path: u64,
+    lp_version_buf: u64,
+    pcch_version_buf: u64,
+    lp_lang_buf: u64,
+    pcch_lang_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    msi_get_file_version_impl(
+        state, sz_file_path, lp_version_buf, pcch_version_buf, lp_lang_buf, pcch_lang_buf, true,
+    )
+}
+
+priv const VALID_UI_FLAGS_MASK: u32 = INSTALLUILEVEL_HIDECANCEL
+    | INSTALLUILEVEL_PROGRESSONLY
+    | INSTALLUILEVEL_ENDDIALOG
+    | INSTALLUILEVEL_SOURCERESONLY
+    | INSTALLUILEVEL_UACONLY
+
+/// Win32 `MsiSetInternalUI`. Returns the previous UI level, or
+/// `INSTALLUILEVEL_NOCHANGE` (`0`) if `dw_ui_level` is invalid.
+pub fn msi_set_internal_ui(
+    mut state: MsiState,
+    dw_ui_level: u32,
+    ph_wnd: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return INSTALLUILEVEL_NOCHANGE
+    }
+    let base = dw_ui_level & 0x1Fu32
+    let flags = dw_ui_level & (std.u32.MAX ^ 0x1Fu32)
+    if base > INSTALLUILEVEL_FULL || (flags & (std.u32.MAX ^ VALID_UI_FLAGS_MASK)) != 0 {
+        return INSTALLUILEVEL_NOCHANGE
+    }
+    let prev = state.ui_level
+    if dw_ui_level != INSTALLUILEVEL_NOCHANGE {
+        state.ui_level = dw_ui_level
+        if ph_wnd != 0 && valid_guest_range(ph_wnd, 8) {
+            let new_hwnd = guest_read_u64(ph_wnd) ?? 0
+            let old_hwnd = state.ui_hwnd
+            let _ = guest_write_u64(ph_wnd, old_hwnd)
+            state.ui_hwnd = new_hwnd
+        }
+    } else if ph_wnd != 0 && valid_guest_range(ph_wnd, 8) {
+        let _ = guest_write_u64(ph_wnd, state.ui_hwnd)
+    }
+    prev
+}
+
+/// Win32 `MsiInstallProductA` — read-only reader; returns `ERROR_CALL_NOT_IMPLEMENTED`.
+pub fn msi_install_product_a(_sz_package_path: u64, _sz_command_line: u64) -> u32 {
+    ERROR_CALL_NOT_IMPLEMENTED
+}
+
+/// Win32 `MsiInstallProductW` — read-only reader; returns `ERROR_CALL_NOT_IMPLEMENTED`.
+pub fn msi_install_product_w(_sz_package_path: u64, _sz_command_line: u64) -> u32 {
+    ERROR_CALL_NOT_IMPLEMENTED
+}
+
+priv fn msi_get_user_info_impl(
+    state: MsiState,
+    sz_product: u64,
+    lp_user_name_buf: u64,
+    pcch_user_name_buf: u64,
+    lp_org_name_buf: u64,
+    pcch_org_name_buf: u64,
+    lp_serial_buf: u64,
+    pcch_serial_buf: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (lp_user_name_buf != 0 && pcch_user_name_buf == 0)
+        || (lp_org_name_buf != 0 && pcch_org_name_buf == 0)
+        || (lp_serial_buf != 0 && pcch_serial_buf == 0)
+    {
+        return USERINFOSTATE_INVALIDARG
+    }
+    let code = match read_guest_str_req(sz_product, MAX_MSI_STRING_SCAN, wide) {
+        .Ok(s) => move s
+        .Err(_) => return USERINFOSTATE_INVALIDARG
+    }
+    if state.destroyed {
+        return USERINFOSTATE_UNKNOWN
+    }
+    let .Some(idx) = find_product_idx(state, code) else {
+        return USERINFOSTATE_UNKNOWN
+    }
+    let info = state.catalog[idx]
+    if info.user_name.is_none() && info.org_name.is_none() && info.product_id.is_none() {
+        return USERINFOSTATE_ABSENT
+    }
+    let more = false
+    let u = match info.user_name { .Some(s) => s.clone(), .None => "" }
+    let o = match info.org_name { .Some(s) => s.clone(), .None => "" }
+    let p = match info.product_id { .Some(s) => s.clone(), .None => "" }
+    let su = write_msi_str(lp_user_name_buf, pcch_user_name_buf, u, wide, ERROR_SUCCESS, true, false)
+    if su == ERROR_MORE_DATA { more = true } else if su != ERROR_SUCCESS { return USERINFOSTATE_INVALIDARG }
+    let so = write_msi_str(lp_org_name_buf, pcch_org_name_buf, o, wide, ERROR_SUCCESS, true, false)
+    if so == ERROR_MORE_DATA { more = true } else if so != ERROR_SUCCESS { return USERINFOSTATE_INVALIDARG }
+    let sp = write_msi_str(lp_serial_buf, pcch_serial_buf, p, wide, ERROR_SUCCESS, true, false)
+    if sp == ERROR_MORE_DATA { more = true } else if sp != ERROR_SUCCESS { return USERINFOSTATE_INVALIDARG }
+    if more { USERINFOSTATE_MOREDATA } else { USERINFOSTATE_PRESENT }
+}
+
+/// Win32 `MsiGetUserInfoA`.
+pub fn msi_get_user_info_a(
+    state: MsiState,
+    sz_product: u64,
+    lp_user_name_buf: u64,
+    pcch_user_name_buf: u64,
+    lp_org_name_buf: u64,
+    pcch_org_name_buf: u64,
+    lp_serial_buf: u64,
+    pcch_serial_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    msi_get_user_info_impl(
+        state, sz_product, lp_user_name_buf, pcch_user_name_buf,
+        lp_org_name_buf, pcch_org_name_buf, lp_serial_buf, pcch_serial_buf, false,
+    )
+}
+
+/// Win32 `MsiGetUserInfoW`.
+pub fn msi_get_user_info_w(
+    state: MsiState,
+    sz_product: u64,
+    lp_user_name_buf: u64,
+    pcch_user_name_buf: u64,
+    lp_org_name_buf: u64,
+    pcch_org_name_buf: u64,
+    lp_serial_buf: u64,
+    pcch_serial_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    msi_get_user_info_impl(
+        state, sz_product, lp_user_name_buf, pcch_user_name_buf,
+        lp_org_name_buf, pcch_org_name_buf, lp_serial_buf, pcch_serial_buf, true,
+    )
+}

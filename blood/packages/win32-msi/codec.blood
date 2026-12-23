@@ -1,0 +1,1191 @@
+/// Pure MSI CFB stream-name codec, string-pool loader, schema parser,
+/// column-major table row decoder, and minimal read-only SQL `SELECT` engine
+/// over `ms_cfb.CompoundFile`.
+///
+/// Format notes (Windows Installer / MS-CFB / MS-OLEPS):
+/// - Persistent table streams (`_StringPool`, `_StringData`, `_Tables`,
+///   `_Columns`, `Property`, ...) are prefixed with Unicode scalar `U+4840`
+///   and 6-bit compressed into `U+3800..=U+47FF` (pairs) and `U+4800..=U+483F`
+///   (trailing single) using the 64-character MSI base-64 alphabet.
+/// - Non-table embedded streams (e.g. `Binary.Logo`) use the same 6-bit
+///   compression without `U+4840`, except OLE property-set streams starting
+///   with `0x05` (such as `\x05SummaryInformation`), which remain uncompressed
+///   per MS-OLEPS.
+/// - `_StringPool` starts with a 4-byte little-endian header: `u16 codepage`
+///   followed by `u16 flags`. Bit `0x8000` in `flags` (bit 31 of the `u32`
+///   header) selects 3-byte (24-bit) long string references; when clear,
+///   string references are 2-byte (16-bit).
+namespace win32_msi
+
+/// Unicode scalar prefix marking MSI table streams inside an MS-CFB container.
+pub const TABLE_PREFIX_SCALAR: u32 = 0x4840
+/// Canonical uncompressed MS-CFB path of the MS-OLEPS `SummaryInformation` stream.
+pub const SUMMARY_INFO_STREAM: str = "/\x05SummaryInformation"
+/// Flag in the upper 16-bit word of the `_StringPool` header (bit 31 overall)
+/// enabling 3-byte (24-bit) long string references instead of 2-byte (16-bit).
+pub const STRING_POOL_LONG_REFS_FLAG: u16 = 0x8000
+
+priv const MSI_B64_ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
+priv const MAX_MSI_ROWS: u64 = 131_072
+priv const MAX_MSI_STRINGS: u64 = 2_097_152
+priv const MAX_MSI_COLUMNS: u64 = 16_384
+
+priv fn to_msi_b64(b: u8) -> Option<u32> {
+    let idx = std.text.find_byte_in(MSI_B64_ALPHABET, 0, 64, b)
+    if idx >= 64 { .None } else { .Some(idx.to_u32()) }
+}
+
+priv fn from_msi_b64(v: u32) -> u8 {
+    MSI_B64_ALPHABET.byte((v & 0x3F).to_u64())
+}
+
+/// Encode an MSI table or stream name into its MS-CFB stream path (leading `/`).
+///
+/// Table streams (`is_table == true`) receive the `U+4840` prefix plus 6-bit
+/// base-64 compression. OLE property-set streams beginning with `0x05`
+/// (e.g. `\x05SummaryInformation`) are emitted uncompressed when `!is_table`.
+pub fn encode_stream_name(name: str, is_table: bool) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('/')
+    if !is_table && name.len() > 0 && name.byte(0) == 0x05u8 {
+        out.push_str(name)
+        return out.finish()
+    }
+    if is_table {
+        let _ = out.push_scalar(TABLE_PREFIX_SCALAR)
+    }
+    let chars: Vec<u32> = Vec.with_capacity(name.len())
+    for cp in name.chars() {
+        let code: u32 = cp
+        chars.push(code)
+    }
+    let i: u64 = 0
+    while i < chars.len() {
+        let c1 = chars[i]
+        i += 1
+        if c1 < 128 {
+            if to_msi_b64(c1.to_u8()) is .Some(v1) {
+                if i < chars.len() && chars[i] < 128 {
+                    if to_msi_b64(chars[i].to_u8()) is .Some(v2) {
+                        let _ = out.push_scalar(0x3800u32 + (v2 << 6) + v1)
+                        i += 1
+                        continue
+                    }
+                }
+                let _ = out.push_scalar(0x4800u32 + v1)
+                continue
+            }
+        }
+        let _ = out.push_scalar(c1)
+    }
+    out.finish()
+}
+
+/// Decode an MS-CFB MSI stream path (with or without leading `/`) into
+/// `(decoded_name, is_table)`.
+pub fn decode_stream_name(encoded: str) -> (str, bool) {
+    let rest: view str = if encoded.len() > 0 && encoded.byte(0) == '/' {
+        encoded[1..encoded.len()]
+    } else {
+        encoded[0..encoded.len()]
+    }
+    if rest.len() > 0 && rest.byte(0) == 0x05u8 {
+        return (rest.to_owned(), false)
+    }
+    let out = std.text.Builder.new()
+    let is_table = false
+    let first = true
+    for cp in rest.chars() {
+        let code: u32 = cp
+        if first && code == TABLE_PREFIX_SCALAR {
+            is_table = true
+            first = false
+            continue
+        }
+        first = false
+        if code >= 0x3800u32 && code <= 0x47FFu32 {
+            let d = code - 0x3800u32
+            out.push_byte(from_msi_b64(d & 0x3F))
+            out.push_byte(from_msi_b64((d >> 6) & 0x3F))
+        } else if code >= 0x4800u32 && code <= 0x483Fu32 {
+            out.push_byte(from_msi_b64(code - 0x4800u32))
+        } else {
+            let _ = out.push_scalar(code)
+        }
+    }
+    (out.finish(), is_table)
+}
+
+/// Decode MSI/OLEPS string bytes using `codepage` (`65001` = UTF-8; otherwise
+/// UTF-8 when valid, falling back to Windows-1252).
+pub fn decode_msi_bytes(codepage: u32, bytes: [u8]) -> str {
+    if codepage == 65001 {
+        return std.text.from_utf8_lossy(bytes)
+    }
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(s) {
+        return s
+    }
+    let out: str = ""
+    std.text.push_windows_1252(mut out, bytes)
+    out
+}
+
+priv fn rd_u8_inv(d: [u8], o: u64) -> u8 fails { MsiError } {
+    try { port_bytes.read_u8(d, o)? } catch { _ => fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID } }
+}
+
+priv fn rd_u16_inv(d: [u8], o: u64) -> u16 fails { MsiError } {
+    try { port_bytes.read_u16_le(d, o)? } catch { _ => fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID } }
+}
+
+priv fn rd_u32_inv(d: [u8], o: u64) -> u32 fails { MsiError } {
+    try { port_bytes.read_u32_le(d, o)? } catch { _ => fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID } }
+}
+
+priv fn add_inv(a: u64, b: u64) -> u64 fails { MsiError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID } }
+}
+
+// ---------------------------------------------------------------------------
+// Column schema and decoded cell types
+// ---------------------------------------------------------------------------
+
+/// Decoded storage class of an MSI table column.
+@derive(Copy, Eq, Show)
+pub enum ColKind {
+    Int16
+    Int32
+    Str
+    Binary
+}
+
+/// One column entry parsed from `_Columns`.
+@derive(Eq, Show)
+pub struct MsiColumn {
+    pub table: str
+    pub number: i32
+    pub name: str
+    pub raw_type: i32
+    pub kind: ColKind
+    pub nullable: bool
+    pub is_key: bool
+    pub localizable: bool
+    pub width: u32
+}
+
+priv fn parse_col_kind(bits: i32) -> ColKind fails { MsiError } {
+    if bits < 0 || bits > 0x7FFF {
+        fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    let size = bits & 0x00FF
+    if (bits & (0x7FFF ^ 0x3000)) == 0x0900 {
+        .Binary
+    } else if (bits & 0x0800) != 0 {
+        .Str
+    } else if size == 4 {
+        if (bits & 0x0400) == 0 { .Int32 } else { .Binary }
+    } else if size <= 2 {
+        .Int16
+    } else {
+        fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+}
+
+priv fn make_column(table: str, number: i32, name: str, raw_type: i32) -> MsiColumn fails { MsiError } {
+    if number <= 0 {
+        fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    let kind = parse_col_kind(raw_type)?
+    MsiColumn {
+        table: table.clone()
+        number
+        name: name.clone()
+        raw_type
+        kind
+        nullable: (raw_type & 0x1000) != 0
+        is_key: (raw_type & 0x2000) != 0
+        localizable: (raw_type & 0x0200) != 0
+        width: (raw_type & 0x00FF).cast_unsigned()
+    }
+}
+
+priv fn col_byte_width(kind: ColKind, long_refs: bool) -> u64 {
+    match kind {
+        .Int16 | .Binary => 2
+        .Int32 => 4
+        .Str => if long_refs { 3 } else { 2 }
+    }
+}
+
+/// Format an MSI column type specifier for `MsiViewGetColumnInfo(MSICOLINFO_TYPES)`
+/// (e.g. `"s72"`, `"S0"`, `"l255"`, `"i2"`, `"I4"`, `"v0"`, `"V0"`).
+pub fn MsiColumn.type_spec(col: MsiColumn) -> str {
+    let ch: u8 = match col.kind {
+        .Int16 | .Int32 => if col.nullable { 'I' } else { 'i' }
+        .Str => {
+            if col.localizable {
+                if col.nullable { 'L' } else { 'l' }
+            } else if col.nullable {
+                'S'
+            } else {
+                's'
+            }
+        }
+        .Binary => if col.nullable { 'V' } else { 'v' }
+    }
+    let out = std.text.Builder.new()
+    out.push_byte(ch)
+    let w = match col.kind {
+        .Int16 => 2u64
+        .Int32 => 4u64
+        .Binary => 0u64
+        .Str => col.width.to_u64()
+    }
+    out.push_str(format_u32_decimal(w.to_u32()))
+    out.finish()
+}
+
+/// One typed cell decoded from an MSI table row.
+@derive(Eq, Show)
+pub enum MsiCell {
+    Null
+    Int(i32)
+    Str(str)
+    BinaryRef(str)
+}
+
+/// Read-only parsed MSI database container backed by an owned `ms_cfb.CompoundFile`.
+pub struct MsiDatabase {
+    priv cfb: ms_cfb.CompoundFile<ms_cfb.Buffer>
+    pub codepage: u32
+    pub long_refs: bool
+    priv strings: Vec<str>
+    priv tables: Vec<str>
+    priv columns: Vec<MsiColumn>
+}
+
+priv fn read_raw_cfb_path(
+    cfb: ms_cfb.CompoundFile<ms_cfb.Buffer>,
+    path: str,
+) -> Option<Vec<u8>> fails { MsiError } {
+    let stream = try {
+        cfb.open_stream(path)?
+    } catch {
+        e => {
+            if e is .NotFound {
+                return .None
+            }
+            fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+        }
+    }
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        stream.read_to_end(mut out)?
+    } catch {
+        _ => fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    .Some(move out)
+}
+
+priv fn read_msi_stream(
+    cfb: ms_cfb.CompoundFile<ms_cfb.Buffer>,
+    name: str,
+    is_table: bool,
+) -> Option<Vec<u8>> fails { MsiError } {
+    let encoded = encode_stream_name(name, is_table)
+    read_raw_cfb_path(cfb, encoded)?
+}
+
+priv fn decode_string_pool(pool: [u8], sdata: [u8]) -> (u32, bool, Vec<str>) fails { MsiError } {
+    let codepage = rd_u16_inv(pool, 0)?.to_u32()
+    let flags = rd_u16_inv(pool, 2)?
+    let long_refs = (flags & STRING_POOL_LONG_REFS_FLAG) != 0
+    let pos: u64 = 4
+    let data_pos: u64 = 0
+    let strings: Vec<str> = Vec.new()
+    while pos < pool.len() {
+        if pool.len() - pos < 4 {
+            fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+        }
+        if strings.len() >= MAX_MSI_STRINGS {
+            fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+        }
+        let slen = rd_u16_inv(pool, pos)?.to_u32()
+        let refcount = rd_u16_inv(pool, pos + 2)?
+        pos += 4
+        if slen == 0 && refcount > 0 {
+            slen = rd_u32_inv(pool, pos)?
+            pos += 4
+        }
+        let end = add_inv(data_pos, slen.to_u64())?
+        if end > sdata.len() {
+            fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+        }
+        strings.push(decode_msi_bytes(codepage, sdata[data_pos..end]))
+        data_pos = end
+    }
+    (codepage, long_refs, move strings)
+}
+
+priv fn build_binary_stream_name(table: str, cols: [MsiColumn], row: [MsiCell]) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(table)
+    for ci in 0..cols.len() {
+        if cols[ci].is_key {
+            out.push_byte('.')
+            match row[ci] {
+                .Str(s) => out.push_str(s)
+                .Int(v) => out.push_str(format_i32_decimal(v))
+                _ => {}
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn decode_table_rows(
+    table: str,
+    data: [u8],
+    cols: [MsiColumn],
+    long_refs: bool,
+    strings: [str],
+) -> Vec<Vec<MsiCell>> fails { MsiError } {
+    let row_width: u64 = 0
+    let has_binary = false
+    for c in cols {
+        row_width = add_inv(row_width, col_byte_width(c.kind, long_refs))?
+        if c.kind == .Binary {
+            has_binary = true
+        }
+    }
+    if row_width == 0 || data.is_empty() {
+        return Vec.new()
+    }
+    if (data.len() % row_width) != 0 {
+        fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    let num_rows = data.len() / row_width
+    if num_rows > MAX_MSI_ROWS {
+        fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    let rows: Vec<Vec<MsiCell>> = Vec.with_capacity(num_rows)
+    for _ in 0..num_rows {
+        let row: Vec<MsiCell> = Vec.with_capacity(cols.len())
+        for _ in 0..cols.len() {
+            row.push(.Null)
+        }
+        rows.push(move row)
+    }
+    let pos: u64 = 0
+    for ci in 0..cols.len() {
+        let kind = cols[ci].kind
+        for ri in 0..num_rows {
+            rows[ri][ci] = match kind {
+                .Int16 => {
+                    let v = rd_u16_inv(data, pos)?
+                    pos = add_inv(pos, 2)?
+                    if v == 0 { .Null } else { .Int((v ^ 0x8000u16).to_i16().to_i32()) }
+                }
+                .Int32 => {
+                    let v = rd_u32_inv(data, pos)?
+                    pos = add_inv(pos, 4)?
+                    if v == 0 { .Null } else { .Int((v ^ 0x8000_0000u32).cast_signed()) }
+                }
+                .Str => {
+                    let idx = rd_u16_inv(data, pos)?.to_u32()
+                    pos = add_inv(pos, 2)?
+                    if long_refs {
+                        let hi = rd_u8_inv(data, pos)?.to_u32()
+                        idx |= hi << 16
+                        pos = add_inv(pos, 1)?
+                    }
+                    if idx == 0 {
+                        .Null
+                    } else {
+                        let si = (idx - 1).to_u64()
+                        if si >= strings.len() {
+                            fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+                        }
+                        .Str(strings[si].clone())
+                    }
+                }
+                .Binary => {
+                    let marker = rd_u16_inv(data, pos)?
+                    pos = add_inv(pos, 2)?
+                    if marker == 0 { .Null } else { .Int(1) }
+                }
+            }
+        }
+    }
+    if has_binary {
+        for ri in 0..num_rows {
+            let stream_name = build_binary_stream_name(table, cols, rows[ri].view_of())
+            for ci in 0..cols.len() {
+                if cols[ci].kind == .Binary {
+                    if rows[ri][ci] is .Int(_) {
+                        rows[ri][ci] = .BinaryRef(stream_name.clone())
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+priv fn push_unique_str(mut list: Vec<str>, s: str) {
+    for existing in list {
+        if existing == s {
+            return
+        }
+    }
+    list.push(s.clone())
+}
+
+/// Parse an MSI database from owned in-memory compound-file bytes (pure).
+pub fn MsiDatabase.from_bytes(move data: Vec<u8>) -> MsiDatabase fails { MsiError } {
+    let cfb = try {
+        ms_cfb.CompoundFile.open(ms_cfb.Buffer.from_vec(move data))?
+    } catch {
+        _ => fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    let .Some(pool) = read_msi_stream(cfb, "_StringPool", true)? else {
+        fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    let .Some(sdata) = read_msi_stream(cfb, "_StringData", true)? else {
+        fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    let (codepage, long_refs, strings) = decode_string_pool(pool.view_of(), sdata.view_of())?
+
+    let tables: Vec<str> = Vec.new()
+    if read_msi_stream(cfb, "_Tables", true)? is .Some(tbl_bytes) {
+        let tbl_schema = [make_column("_Tables", 1, "Name", 0x2840)?]
+        let raw_tbls = decode_table_rows("_Tables", tbl_bytes.view_of(), tbl_schema, long_refs, strings.view_of())?
+        for row in raw_tbls {
+            let .Str(tname) = row[0] else {
+                fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+            }
+            push_unique_str(mut tables, tname)
+        }
+    }
+
+    let .Some(col_bytes) = read_msi_stream(cfb, "_Columns", true)? else {
+        fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    let col_schema = [
+        make_column("_Columns", 1, "Table", 0x2840)?
+        make_column("_Columns", 2, "Number", 0x2002)?
+        make_column("_Columns", 3, "Name", 0x0840)?
+        make_column("_Columns", 4, "Type", 0x0002)?
+    ]
+    let raw_cols = decode_table_rows("_Columns", col_bytes.view_of(), col_schema, long_refs, strings.view_of())?
+    if raw_cols.len() > MAX_MSI_COLUMNS {
+        fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID }
+    }
+    let columns: Vec<MsiColumn> = Vec.with_capacity(raw_cols.len())
+    for row in raw_cols {
+        let .Str(tname) = row[0] else { fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID } }
+        let .Int(num) = row[1] else { fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID } }
+        let .Str(cname) = row[2] else { fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID } }
+        let .Int(bits) = row[3] else { fail MsiError { code: ERROR_INSTALL_PACKAGE_INVALID } }
+        let col = make_column(tname, num, cname, bits)?
+        push_unique_str(mut tables, tname)
+        columns.push(move col)
+    }
+
+    MsiDatabase {
+        cfb: move cfb
+        codepage
+        long_refs
+        strings: move strings
+        tables: move tables
+        columns: move columns
+    }
+}
+
+/// Return the declared table names in `db`.
+pub fn MsiDatabase.table_names(db: MsiDatabase) -> Vec<str> {
+    db.tables.clone()
+}
+
+/// Return the number of entries loaded from `_StringPool`.
+pub fn MsiDatabase.string_count(db: MsiDatabase) -> u64 {
+    db.strings.len()
+}
+
+/// Read the raw `\x05SummaryInformation` stream from `db`, or `.None` if absent.
+pub fn MsiDatabase.read_summary_stream(db: MsiDatabase) -> Option<Vec<u8>> fails { MsiError } {
+    read_raw_cfb_path(db.cfb, SUMMARY_INFO_STREAM)?
+}
+
+/// Read a non-table binary stream from `db` by decoded name (e.g. `Binary.Logo`).
+pub fn MsiDatabase.read_binary_stream(db: MsiDatabase, name: str) -> Option<Vec<u8>> fails { MsiError } {
+    read_msi_stream(db.cfb, name, false)?
+}
+
+priv fn db_has_table(db: MsiDatabase, table: str) -> bool {
+    for t in db.tables {
+        if t == table {
+            return true
+        }
+    }
+    false
+}
+
+/// Load a table's ordered schema and decoded rows (including `_Tables` and `_Columns`).
+pub fn MsiDatabase.load_table(
+    db: MsiDatabase,
+    table: str,
+) -> (Vec<MsiColumn>, Vec<Vec<MsiCell>>) fails { MsiError } {
+    if table == "_Tables" {
+        let cols: Vec<MsiColumn> = [make_column("_Tables", 1, "Name", 0x2840)?]
+        let rows: Vec<Vec<MsiCell>> = Vec.with_capacity(db.tables.len())
+        for t in db.tables {
+            rows.push([.Str(t.clone())])
+        }
+        return (move cols, move rows)
+    }
+    if table == "_Columns" {
+        let cols: Vec<MsiColumn> = [
+            make_column("_Columns", 1, "Table", 0x2840)?
+            make_column("_Columns", 2, "Number", 0x2002)?
+            make_column("_Columns", 3, "Name", 0x0840)?
+            make_column("_Columns", 4, "Type", 0x0002)?
+        ]
+        let rows: Vec<Vec<MsiCell>> = Vec.with_capacity(db.columns.len())
+        for c in db.columns {
+            rows.push([.Str(c.table.clone()), .Int(c.number), .Str(c.name.clone()), .Int(c.raw_type)])
+        }
+        return (move cols, move rows)
+    }
+    if !db_has_table(db, table) {
+        fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+    }
+    let cols: Vec<MsiColumn> = Vec.new()
+    for c in db.columns {
+        if c.table == table {
+            cols.push(MsiColumn {
+                table: c.table.clone()
+                number: c.number
+                name: c.name.clone()
+                raw_type: c.raw_type
+                kind: c.kind
+                nullable: c.nullable
+                is_key: c.is_key
+                localizable: c.localizable
+                width: c.width
+            })
+        }
+    }
+    if cols.is_empty() {
+        fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+    }
+    cols.sort_by { a, b =>
+        if a.number < b.number { .Less } else if a.number > b.number { .Greater } else { .Equal }
+    }
+    let .Some(bytes) = read_msi_stream(db.cfb, table, true)? else {
+        return (move cols, Vec.new())
+    }
+    let rows = decode_table_rows(table, bytes.view_of(), cols.view_of(), db.long_refs, db.strings.view_of())?
+    (move cols, move rows)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal read-only MSI SQL `SELECT` parser and evaluator
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum CmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+@derive(Eq, Show)
+priv enum SqlLiteral {
+    Str(str)
+    Int(i32)
+    Param(u32)
+}
+
+@derive(Eq, Show)
+priv struct SqlPred {
+    col_name: str
+    col_idx: u64
+    is_null_check: bool
+    negate_null: bool
+    op: CmpOp
+    rhs: SqlLiteral
+}
+
+/// Disjunction of conjunctions (DNF-like `Vec<Vec<SqlPred>>`) for `WHERE`.
+@derive(Eq, Show)
+priv struct SelectQuery {
+    distinct: bool
+    select_all: bool
+    select_cols: Vec<str>
+    table: str
+    or_groups: Vec<Vec<SqlPred>>
+    order_col: Option<str>
+    order_idx: Option<u64>
+    order_desc: bool
+    param_count: u32
+}
+
+priv struct SqlCursor {
+    src: str
+    pos: u64
+}
+
+priv fn SqlCursor.skip_ws(mut c: SqlCursor) {
+    let n = c.src.len()
+    while c.pos < n {
+        let b = c.src.byte(c.pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            c.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn SqlCursor.eof(c: SqlCursor) -> bool {
+    c.pos >= c.src.len()
+}
+
+priv fn SqlCursor.peek(c: SqlCursor) -> Option<u8> {
+    if c.pos < c.src.len() { .Some(c.src.byte(c.pos)) } else { .None }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn SqlCursor.read_ident(mut c: SqlCursor) -> Option<str> {
+    c.skip_ws()
+    let .Some(first) = c.peek() else { return .None }
+    if first == '`' {
+        c.pos += 1
+        let start = c.pos
+        while c.pos < c.src.len() && c.src.byte(c.pos) != '`' {
+            c.pos += 1
+        }
+        if c.pos >= c.src.len() || c.pos == start {
+            return .None
+        }
+        let s: view str = c.src[start..c.pos]
+        c.pos += 1
+        return .Some(s.to_owned())
+    }
+    if !is_ident_start(first) {
+        return .None
+    }
+    let start = c.pos
+    c.pos += 1
+    while c.pos < c.src.len() && is_ident_cont(c.src.byte(c.pos)) {
+        c.pos += 1
+    }
+    let s: view str = c.src[start..c.pos]
+    .Some(s.to_owned())
+}
+
+priv fn SqlCursor.read_col_ref(mut c: SqlCursor, expected_table: Option<str>) -> Option<str> {
+    let .Some(first) = c.read_ident() else { return .None }
+    let saved = c.pos
+    c.skip_ws()
+    if c.peek() == .Some('.') {
+        c.pos += 1
+        let .Some(second) = c.read_ident() else { return .None }
+        if expected_table is .Some(t) && first != t {
+            return .None
+        }
+        return .Some(move second)
+    }
+    c.pos = saved
+    .Some(move first)
+}
+
+priv fn SqlCursor.peek_kw(c: SqlCursor, kw: str) -> Option<u64> {
+    let p = c.pos
+    let n = c.src.len()
+    while p < n {
+        let b = c.src.byte(p)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { p += 1 } else { break }
+    }
+    if p + kw.len() > n {
+        return .None
+    }
+    for i in 0..kw.len() {
+        let a = c.src.byte(p + i)
+        let b = kw.byte(i)
+        let ua = if a >= 'a' && a <= 'z' { a - 32 } else { a }
+        let ub = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        if ua != ub {
+            return .None
+        }
+    }
+    let end = p + kw.len()
+    if end < n && is_ident_cont(c.src.byte(end)) {
+        return .None
+    }
+    .Some(end)
+}
+
+priv fn SqlCursor.eat_kw(mut c: SqlCursor, kw: str) -> bool {
+    let .Some(end) = c.peek_kw(kw) else { return false }
+    c.pos = end
+    true
+}
+
+priv fn SqlCursor.read_literal(mut c: SqlCursor, mut param_count: u32) -> SqlLiteral fails { MsiError } {
+    c.skip_ws()
+    let .Some(b) = c.peek() else { fail MsiError { code: ERROR_BAD_QUERY_SYNTAX } }
+    if b == '?' {
+        c.pos += 1
+        param_count += 1
+        return .Param(param_count)
+    }
+    if b == '\'' {
+        c.pos += 1
+        let out = std.bytes.Bytes.new()
+        let closed = false
+        while c.pos < c.src.len() {
+            let ch = c.src.byte(c.pos)
+            c.pos += 1
+            if ch == '\'' {
+                if c.pos < c.src.len() && c.src.byte(c.pos) == '\'' {
+                    out.push_byte('\'')
+                    c.pos += 1
+                } else {
+                    closed = true
+                    break
+                }
+            } else {
+                out.push_byte(ch)
+            }
+        }
+        if !closed {
+            fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+        }
+        let s = try { std.bytes.Bytes.into_str(move out)? } catch { _ => fail MsiError { code: ERROR_BAD_QUERY_SYNTAX } }
+        return .Str(move s)
+    }
+    let start = c.pos
+    if b == '-' || b == '+' {
+        c.pos += 1
+    }
+    while c.pos < c.src.len() {
+        let d = c.src.byte(c.pos)
+        if d >= '0' && d <= '9' { c.pos += 1 } else { break }
+    }
+    let tok: view str = c.src[start..c.pos]
+    let .Some(val) = parse_i32_decimal(tok.to_owned()) else {
+        fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+    }
+    .Int(val)
+}
+
+priv fn is_write_sql(c: SqlCursor) -> bool {
+    c.peek_kw("INSERT").is_some()
+        || c.peek_kw("UPDATE").is_some()
+        || c.peek_kw("DELETE").is_some()
+        || c.peek_kw("CREATE").is_some()
+        || c.peek_kw("DROP").is_some()
+        || c.peek_kw("ALTER").is_some()
+        || c.peek_kw("HOLD").is_some()
+        || c.peek_kw("FREE").is_some()
+}
+
+priv fn parse_pred(mut c: SqlCursor, table: str, mut param_count: u32) -> SqlPred fails { MsiError } {
+    c.skip_ws()
+    let has_paren = false
+    if c.peek() == .Some('(') {
+        c.pos += 1
+        has_paren = true
+    }
+    let .Some(col_name) = c.read_col_ref(.Some(table.clone())) else {
+        fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+    }
+    let pred = if c.eat_kw("IS") {
+        let neg = c.eat_kw("NOT")
+        if !c.eat_kw("NULL") {
+            fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+        }
+        SqlPred {
+            col_name: move col_name
+            col_idx: 0
+            is_null_check: true
+            negate_null: neg
+            op: .Eq
+            rhs: .Int(0)
+        }
+    } else {
+        c.skip_ws()
+        let .Some(b1) = c.peek() else { fail MsiError { code: ERROR_BAD_QUERY_SYNTAX } }
+        let op: CmpOp = if b1 == '=' {
+            c.pos += 1
+            .Eq
+        } else if b1 == '<' {
+            c.pos += 1
+            if c.peek() == .Some('>') {
+                c.pos += 1
+                .Ne
+            } else if c.peek() == .Some('=') {
+                c.pos += 1
+                .Le
+            } else {
+                .Lt
+            }
+        } else if b1 == '>' {
+            c.pos += 1
+            if c.peek() == .Some('=') {
+                c.pos += 1
+                .Ge
+            } else {
+                .Gt
+            }
+        } else if b1 == '!' {
+            c.pos += 1
+            if c.peek() != .Some('=') { fail MsiError { code: ERROR_BAD_QUERY_SYNTAX } }
+            c.pos += 1
+            .Ne
+        } else {
+            fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+        }
+        let rhs = c.read_literal(mut param_count)?
+        SqlPred {
+            col_name: move col_name
+            col_idx: 0
+            is_null_check: false
+            negate_null: false
+            op
+            rhs: move rhs
+        }
+    }
+    if has_paren {
+        c.skip_ws()
+        if c.peek() != .Some(')') {
+            fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+        }
+        c.pos += 1
+    }
+    pred
+}
+
+priv fn parse_select_sql(sql: str) -> SelectQuery fails { MsiError } {
+    let c = SqlCursor { src: sql.clone(), pos: 0 }
+    if is_write_sql(c) {
+        fail MsiError { code: ERROR_CALL_NOT_IMPLEMENTED }
+    }
+    if !c.eat_kw("SELECT") {
+        fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+    }
+    let distinct = c.eat_kw("DISTINCT")
+    c.skip_ws()
+    let select_all = false
+    let select_cols: Vec<str> = Vec.new()
+    if c.peek() == .Some('*') {
+        c.pos += 1
+        select_all = true
+    } else {
+        loop {
+            let .Some(cname) = c.read_col_ref(.None) else {
+                fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+            }
+            select_cols.push(move cname)
+            c.skip_ws()
+            if c.peek() == .Some(',') {
+                c.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+    if !c.eat_kw("FROM") {
+        fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+    }
+    let .Some(table) = c.read_ident() else {
+        fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+    }
+    let param_count: u32 = 0
+    let or_groups: Vec<Vec<SqlPred>> = Vec.new()
+    if c.eat_kw("WHERE") {
+        loop {
+            let and_group: Vec<SqlPred> = Vec.new()
+            loop {
+                and_group.push(parse_pred(mut c, table, mut param_count)?)
+                if !c.eat_kw("AND") {
+                    break
+                }
+            }
+            or_groups.push(move and_group)
+            if !c.eat_kw("OR") {
+                break
+            }
+        }
+    }
+    let order_col: Option<str> = .None
+    let order_desc = false
+    if c.eat_kw("ORDER") {
+        if !c.eat_kw("BY") {
+            fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+        }
+        let .Some(oc) = c.read_col_ref(.Some(table.clone())) else {
+            fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+        }
+        order_col = .Some(move oc)
+        if c.eat_kw("DESC") {
+            order_desc = true
+        } else {
+            let _ = c.eat_kw("ASC")
+        }
+    }
+    c.skip_ws()
+    if c.peek() == .Some(';') {
+        c.pos += 1
+        c.skip_ws()
+    }
+    if !c.eof() {
+        fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+    }
+    SelectQuery {
+        distinct
+        select_all
+        select_cols: move select_cols
+        table: move table
+        or_groups: move or_groups
+        order_col: move order_col
+        order_idx: .None
+        order_desc
+        param_count
+    }
+}
+
+priv fn find_col_idx(cols: [MsiColumn], name: str) -> Option<u64> {
+    for i in 0..cols.len() {
+        if cols[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn prepare_view(db: MsiDatabase, sql: str) -> MsiView fails { MsiError } {
+    let query = parse_select_sql(sql)?
+    let (table_columns, table_rows) = db.load_table(query.table)?
+    let projected: Vec<u64> = Vec.new()
+    if query.select_all {
+        for i in 0..table_columns.len() {
+            projected.push(i)
+        }
+    } else {
+        for sc in query.select_cols {
+            let .Some(idx) = find_col_idx(table_columns.view_of(), sc) else {
+                fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+            }
+            projected.push(idx)
+        }
+    }
+    for gi in 0..query.or_groups.len() {
+        for pi in 0..query.or_groups[gi].len() {
+            let cname = query.or_groups[gi][pi].col_name.clone()
+            let .Some(idx) = find_col_idx(table_columns.view_of(), cname) else {
+                fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+            }
+            query.or_groups[gi][pi].col_idx = idx
+        }
+    }
+    if query.order_col is .Some(oc) {
+        let .Some(idx) = find_col_idx(table_columns.view_of(), oc) else {
+            fail MsiError { code: ERROR_BAD_QUERY_SYNTAX }
+        }
+        query.order_idx = .Some(idx)
+    }
+
+    // Preload any referenced binary streams only for selected binary columns.
+    let binary_streams: Map<str, Vec<u8>> = Map.new()
+    let need_bin = for pi in projected {
+        if table_columns[pi].kind == .Binary {
+            break true
+        }
+    } else {
+        false
+    }
+    if need_bin {
+        for row in table_rows {
+            for pi in projected {
+                if row[pi] is .BinaryRef(sname) {
+                    if !binary_streams.contains_str(sname) {
+                        if db.read_binary_stream(sname)? is .Some(bytes) {
+                            binary_streams.insert(sname.clone(), move bytes)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    MsiView {
+        table_columns: move table_columns
+        table_rows: move table_rows
+        projected: move projected
+        query: move query
+        executed: false
+        result_rows: Vec.new()
+        cursor: 0
+        binary_streams: move binary_streams
+    }
+}
+
+priv fn cmp_cells(a: MsiCell, b: MsiCell) -> Ordering {
+    match a {
+        .Null => match b { .Null => .Equal, _ => .Less }
+        .Int(av) => match b {
+            .Null => .Greater
+            .Int(bv) => if av < bv { .Less } else if av > bv { .Greater } else { .Equal }
+            _ => .Less
+        }
+        .Str(av) => match b {
+            .Str(bv) => if av < bv { .Less } else if av > bv { .Greater } else { .Equal }
+            .Null | .Int(_) => .Greater
+            .BinaryRef(_) => .Less
+        }
+        .BinaryRef(av) => match b {
+            .BinaryRef(bv) => if av < bv { .Less } else if av > bv { .Greater } else { .Equal }
+            _ => .Greater
+        }
+    }
+}
+
+priv fn apply_cmp(ord: Ordering, op: CmpOp) -> bool {
+    match op {
+        .Eq => ord == .Equal
+        .Ne => ord != .Equal
+        .Lt => ord == .Less
+        .Le => ord == .Less || ord == .Equal
+        .Gt => ord == .Greater
+        .Ge => ord == .Greater || ord == .Equal
+    }
+}
+
+priv fn eval_pred(pred: SqlPred, row: [MsiCell], params: [RecordField]) -> bool {
+    let cell = row[pred.col_idx]
+    if pred.is_null_check {
+        let is_null = cell is .Null
+        return if pred.negate_null { !is_null } else { is_null }
+    }
+    if cell is .Null {
+        return false
+    }
+    let rhs_cell: MsiCell = match pred.rhs {
+        .Str(s) => .Str(s.clone())
+        .Int(v) => .Int(v)
+        .Param(idx) => {
+            let ui = idx.to_u64()
+            if ui >= params.len() {
+                return false
+            }
+            match params[ui] {
+                .Null => return false
+                .Int(v) => .Int(v)
+                .Str(s) => .Str(s.clone())
+                .Stream(_) => return false
+            }
+        }
+    }
+    apply_cmp(cmp_cells(cell, rhs_cell), pred.op)
+}
+
+priv fn row_matches(query: SelectQuery, row: [MsiCell], params: [RecordField]) -> bool {
+    if query.or_groups.is_empty() {
+        return true
+    }
+    for group in query.or_groups {
+        let all_ok = for pred in group {
+            if !eval_pred(pred, row, params) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clone_cell(c: MsiCell) -> MsiCell {
+    match c {
+        .Null => .Null
+        .Int(v) => .Int(v)
+        .Str(s) => .Str(s.clone())
+        .BinaryRef(s) => .BinaryRef(s.clone())
+    }
+}
+
+priv fn rows_equal(a: [MsiCell], b: [MsiCell]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn execute_view(mut view: MsiView, params: [RecordField]) {
+    let matched_indices: Vec<u64> = Vec.new()
+    for ri in 0..view.table_rows.len() {
+        if row_matches(view.query, view.table_rows[ri].view_of(), params) {
+            matched_indices.push(ri)
+        }
+    }
+    if view.query.order_idx is .Some(oi) {
+        let desc = view.query.order_desc
+        let trows = view.table_rows.view_of()
+        matched_indices.sort_by { a, b =>
+            let ord = cmp_cells(trows[a][oi], trows[b][oi])
+            if desc {
+                match ord {
+                    .Less => .Greater
+                    .Greater => .Less
+                    .Equal => .Equal
+                }
+            } else {
+                ord
+            }
+        }
+    }
+    let results: Vec<Vec<MsiCell>> = Vec.with_capacity(matched_indices.len())
+    for ri in matched_indices {
+        let proj: Vec<MsiCell> = Vec.with_capacity(view.projected.len())
+        for ci in view.projected {
+            proj.push(clone_cell(view.table_rows[ri][ci]))
+        }
+        if view.query.distinct {
+            let dup = for existing in results {
+                if rows_equal(existing.view_of(), proj.view_of()) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if dup {
+                continue
+            }
+        }
+        results.push(move proj)
+    }
+    view.result_rows = move results
+    view.cursor = 0
+    view.executed = true
+}
