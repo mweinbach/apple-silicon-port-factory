@@ -485,7 +485,8 @@ priv fn is_direct_host_call(ins: x86_ir.DecodedInsn, hooks: x86_exec.HookRegistr
         return false
     }
     let op0 = ins.op(0u8)
-    (op0.kind == .NearBranch || op0.kind == .Imm) && op0.imm != 0u64 && hooks.is_host_target(op0.imm)
+    (op0.kind == .NearBranch || op0.kind == .Imm)
+        && (op0.imm == 0u64 || hooks.is_host_target(op0.imm))
 }
 
 priv fn is_ic_cf(ins: x86_ir.DecodedInsn) -> bool {
@@ -892,6 +893,27 @@ priv fn run_burst_locked(
         if rip == 0u64 {
             return .NullRip { stats }
         }
+        // Never compile, cache, or chain a hooked VA on direct entry (e.g.
+        // `call_guest_jit` or fallthrough); pop `return_rip` and return to
+        // `ExecEngine` for host dispatch without touching `[RSP - 8]`.
+        if has_hooks && hooks.is_host_target(rip) {
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            let ret_addr = match (try x86_interp.read_mem(rsp, 64u32, ctx.tso)) {
+                .Ok(v) => v
+                .Err(me) => {
+                    cpu.rip = rip
+                    return .MemFault { rip, err: me, stats }
+                }
+            }
+            cpu.write_gpr(.RSP, rsp + 8u64)
+            cpu.rip = ret_addr
+            stats.steps += 1u64
+            return .Stopped {
+                stop: .HostCall { target_va: rip, return_rip: ret_addr }
+                call_rip: 0u64
+                stats
+            }
+        }
         let remaining = max_steps - stats.steps
 
         let host_addr: u64 = 0u64
@@ -904,7 +926,8 @@ priv fn run_burst_locked(
             host_addr = blk.host_addr
             chain_addr = blk.chain_entry_addr()
             blk_insns = blk.insn_count
-            blk_static_host_call = blk.exit_reason == .Call
+            blk_static_host_call = has_hooks
+                && blk.exit_reason == .Call
                 && blk.branch_target != 0u64
                 && hooks.is_host_target(blk.branch_target)
             blk_unguarded_ind_call = has_hooks
@@ -944,6 +967,13 @@ priv fn run_burst_locked(
                 continue
             }
             let compile_n = n
+            if has_hooks {
+                let stop_i: u64 = 1u64
+                while stop_i < compile_n && !hooks.is_host_target(insns[stop_i].ip) {
+                    stop_i += 1u64
+                }
+                compile_n = stop_i
+            }
             if has_hooks && is_direct_host_call(insns[compile_n - 1u64], hooks) {
                 if compile_n == 1u64 {
                     pending_ic_site = .None
@@ -994,37 +1024,51 @@ priv fn run_burst_locked(
                     host_addr = block.host_addr
                     chain_addr = block.chain_entry_addr()
                     blk_insns = block.insn_count
-                    blk_static_host_call = block.exit_reason == .Call
+                    blk_static_host_call = has_hooks
+                        && block.exit_reason == .Call
                         && block.branch_target != 0u64
                         && hooks.is_host_target(block.branch_target)
                     blk_unguarded_ind_call = has_hooks
                         && block.exit_reason == .Call
                         && block.branch_target == 0u64
                         && !is_guarded_call
-                    if (try slot.cache.insert(move block)) is .Err(e) {
-                        if ic_desc is .Some(d) {
-                            slot.free_ic_sites.push(d.site_id)
+                    if !blk_static_host_call && !blk_unguarded_ind_call {
+                        let ins_res = if is_guarded_call {
+                            try slot.cache.insert_guarded_with(move block, has_hooks) { va =>
+                                hooks.is_host_target(va)
+                            }
+                        } else {
+                            try slot.cache.insert_with(move block, has_hooks) { va =>
+                                hooks.is_host_target(va)
+                            }
                         }
-                        return .Error { err: map_jit_err(e), stats }
-                    }
-                    if is_ext {
-                        slot.ext_block_rips.insert(rip, true)
-                        slot.ext_block_list.push(rip)
-                        slot.ext_blocks_compiled += 1u64
-                    }
-                    if is_guarded_call {
-                        slot.guarded_ic_call_rips.insert(rip, true)
-                        slot.guarded_ic_call_list.push(rip)
-                    }
-                    if ic_desc is .Some(d) {
-                        slot.ic_site_by_id.insert(d.site_id, IcSiteRecord {
-                            site_id: d.site_id
-                            kind: d.kind
-                            entry_rip: rip
-                            insn_rip: d.insn_rip
-                        })
-                        slot.ic_site_list.push(d.site_id)
-                        slot.ic_sites_allocated += 1u64
+                        if ins_res is .Err(e) {
+                            if ic_desc is .Some(d) {
+                                slot.free_ic_sites.push(d.site_id)
+                            }
+                            return .Error { err: map_jit_err(e), stats }
+                        }
+                        if is_ext {
+                            slot.ext_block_rips.insert(rip, true)
+                            slot.ext_block_list.push(rip)
+                            slot.ext_blocks_compiled += 1u64
+                        }
+                        if is_guarded_call {
+                            slot.guarded_ic_call_rips.insert(rip, true)
+                            slot.guarded_ic_call_list.push(rip)
+                        }
+                        if ic_desc is .Some(d) {
+                            slot.ic_site_by_id.insert(d.site_id, IcSiteRecord {
+                                site_id: d.site_id
+                                kind: d.kind
+                                entry_rip: rip
+                                insn_rip: d.insn_rip
+                            })
+                            slot.ic_site_list.push(d.site_id)
+                            slot.ic_sites_allocated += 1u64
+                        }
+                    } else if ic_desc is .Some(d) {
+                        slot.free_ic_sites.push(d.site_id)
                     }
                 }
             }
@@ -1209,6 +1253,35 @@ priv fn state_is_ext_block(state: JitExecState, entry_rip: u64) -> bool {
 priv fn state_ic_table_allocated(state: JitExecState) -> bool {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         !slot.ic_table.is_empty() && !slot.ic_table[0u64].is_destroyed()
+    }
+}
+
+priv fn state_has_patched_link_to(state: JitExecState, entry_rip: u64, target_rip: u64) -> bool {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if slot.cache.peek(entry_rip) is .Some(blk) {
+            for link in blk.links {
+                if link.target_rip == target_rip && link.patched_host_addr != 0u64 {
+                    return true
+                }
+            }
+        }
+        false
+    }
+}
+
+priv fn state_insert_block_for_test(
+    state: JitExecState,
+    move block: x86_jit.CompiledBlock,
+    hook_va: u64,
+) needs { port_guest_mem.GuestMemSys } fails { x86_exec.ExecError } {
+    let err_opt: Option<x86_exec.ExecError> = std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        match (try slot.cache.insert_with(move block, true) { va => va == hook_va }) {
+            .Ok(_) => .None
+            .Err(e) => .Some(map_jit_err(e))
+        }
+    }
+    if err_opt is .Some(e) {
+        fail e
     }
 }
 

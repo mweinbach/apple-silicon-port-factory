@@ -932,7 +932,8 @@ int32_t aspf_mtl4_queue_commit(
         if (q == nil || cbs == NULL || count == 0) {
             return -1;
         }
-        if (optional_inflight_atomic_addr != 0 && (optional_inflight_atomic_addr & 7u) != 0) {
+        if ((optional_inflight_atomic_addr != 0 && (optional_inflight_atomic_addr & 7u) != 0) ||
+            !aspf_handle_opt_valid(optional_signal_sem)) {
             return -1;
         }
         @autoreleasepool {
@@ -1151,7 +1152,8 @@ void aspf_mtl_event_notify_atomic_sem(
     }
     if ((completed_addr != 0 && (completed_addr & 7u) != 0) ||
         (global_epoch_addr != 0 && (global_epoch_addr & 7u) != 0) ||
-        (armed_addr != 0 && (armed_addr & 7u) != 0)) {
+        (armed_addr != 0 && (armed_addr & 7u) != 0) ||
+        !aspf_handle_opt_valid(optional_signal_sem)) {
         return;
     }
     @autoreleasepool {
@@ -3235,7 +3237,8 @@ void aspf_mtl4fx_spatial_encode(
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         id<MTLTexture> color_tex = (id<MTLTexture>)aspf_unwrap(color_tex_h);
         id<MTLTexture> out_tex = (id<MTLTexture>)aspf_unwrap(out_tex_h);
-        if (scaler == nil || cb == nil || color_tex == nil || out_tex == nil) {
+        if (scaler == nil || cb == nil || color_tex == nil || out_tex == nil ||
+            !aspf_handle_opt_valid(fence_opt_h)) {
             return;
         }
         @autoreleasepool {
@@ -4234,18 +4237,41 @@ aspf_mtl_t aspf_mtl4_render_enc_begin_v2(
             aspf_write_err_cstr(err, err_cap, "invalid render pass v2 arguments");
             return 0;
         }
+        for (uint32_t i = 0; i < color_count; ++i) {
+            if (!aspf_handle_opt_valid(colors[i].texture) ||
+                !aspf_handle_opt_valid(colors[i].resolve_texture)) {
+                aspf_write_err_cstr(err, err_cap, "invalid render pass v2 color attachment handle");
+                return 0;
+            }
+        }
         if (depth_opt != NULL && depth_opt->resolve_filter > 2u) {
             aspf_write_err_cstr(err, err_cap, "invalid depth resolve_filter (> 2)");
+            return 0;
+        }
+        if (depth_opt != NULL &&
+            (!aspf_handle_opt_valid(depth_opt->texture) ||
+             !aspf_handle_opt_valid(depth_opt->resolve_texture))) {
+            aspf_write_err_cstr(err, err_cap, "invalid render pass v2 depth attachment handle");
             return 0;
         }
         if (stencil_opt != NULL && stencil_opt->resolve_filter > 1u) {
             aspf_write_err_cstr(err, err_cap, "invalid stencil resolve_filter (> 1)");
             return 0;
         }
+        if (stencil_opt != NULL &&
+            (!aspf_handle_opt_valid(stencil_opt->texture) ||
+             !aspf_handle_opt_valid(stencil_opt->resolve_texture))) {
+            aspf_write_err_cstr(err, err_cap, "invalid render pass v2 stencil attachment handle");
+            return 0;
+        }
         uint32_t enc_opts = 0;
         if (rp_opt != NULL) {
             if (rp_opt->encoder_options > 3u || rp_opt->visibility_result_type > 1u) {
                 aspf_write_err_cstr(err, err_cap, "invalid render pass v2 encoder_options or visibility_result_type");
+                return 0;
+            }
+            if (!aspf_handle_opt_valid(rp_opt->visibility_result_buf)) {
+                aspf_write_err_cstr(err, err_cap, "invalid render pass v2 visibility result buffer handle");
                 return 0;
             }
             enc_opts = rp_opt->encoder_options;
@@ -4450,9 +4476,10 @@ void aspf_mtl4_render_enc_set_scissors(aspf_mtl_t enc_h, const aspf_mtl_scissor_
 void aspf_mtl4_render_enc_set_depth_stencil(aspf_mtl_t enc_h, aspf_mtl_t dss_opt_h) {
     if (@available(macOS 26.0, iOS 26.0, *)) {
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
-        if (enc != nil) {
-            [enc setDepthStencilState:(id<MTLDepthStencilState>)aspf_unwrap(dss_opt_h)];
+        if (enc == nil || !aspf_handle_opt_valid(dss_opt_h)) {
+            return;
         }
+        [enc setDepthStencilState:(id<MTLDepthStencilState>)aspf_unwrap(dss_opt_h)];
     }
 }
 
@@ -5817,6 +5844,9 @@ int32_t aspf_mtl4_cb_resolve_counter_heap(
         }
         if (count == 0u) {
             return (wait_fence_opt != 0u || update_fence_opt != 0u) ? ASPF_M4_ERR_INVALID_ARG : ASPF_M4_ERR_OK;
+        }
+        if (!aspf_handle_opt_valid(wait_fence_opt) || !aspf_handle_opt_valid(update_fence_opt)) {
+            return ASPF_M4_ERR_INVALID_ARG;
         }
         if (dst_gpu_addr == 0u || (dst_gpu_addr & 7u) != 0u || !aspf_u64_range_fits(dst_gpu_addr, dst_len)) {
             return ASPF_M4_ERR_INVALID_ARG;
@@ -7685,7 +7715,8 @@ int32_t aspf_mtl4fx_frame_interpolator_new(
     if (@available(macOS 26.0, iOS 26.0, *)) {
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_h);
-        if (out_interp == NULL || dev == nil || compiler == nil || desc == NULL) {
+        if (out_interp == NULL || dev == nil || compiler == nil || desc == NULL ||
+            !aspf_handle_opt_valid(desc->scaler)) {
             aspf_write_err_cstr(err, err_cap, "invalid MTL4FXFrameInterpolator arguments");
             return ASPF_M4_ERR_INVALID_ARG;
         }

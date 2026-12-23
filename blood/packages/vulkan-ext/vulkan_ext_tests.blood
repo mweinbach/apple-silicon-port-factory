@@ -1638,3 +1638,52 @@ test "live gpu acceleration structure build address caps indirect and dynamic st
         dev.destroy()
     }
 }
+
+test "fill buffer and copy query overflow fail before allocating argument table" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator.Unavailable } {
+        let dev = try { vulkan_resources.VulkanDevice.open_default()? } catch { e => fail ExtError.Vk(e) }
+        let pstate = try { vulkan_pipeline.VulkanPipelineState.new(dev)? } catch { e => fail ExtError.Vk(e) }
+        let ext = VulkanExtState.new(dev)?
+        let bu = vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT | vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        let (buf, _mem) = try { alloc_host_buf(mut dev, 64, bu)? } catch { e => fail ExtError.Vk(e) }
+        let qp = vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo { query_type: .Occlusion, query_count: 2 })?
+        let _ = dev.buffers.with_mut(buf.raw) { mut b => b.gpu_address = std.u64.MAX - 3u64 }
+
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        // Non-uniform `.FillBuffer` overflow fails before staging or calling `ArgumentTable.new_v2`.
+        let ctx1 = new_ext_lower_ctx_for_test(ext, dev)?
+        let ka1_before = ctx1.keep_alive.len()
+        let cmds1: Vec<vulkan_pipeline.Cmd> = [
+            .FillBuffer { dst: buf, dst_offset: 16, size: 16, data: 0xDEAD_BEEFu32 },
+        ]
+        let empty_ext: Vec<AnchoredExtCmd> = []
+        assert_vk_err(try ext_encode_core_cmd(mut ext, pstate, dev, mut ctx1, cmds1, empty_ext, 0), .Overflow)
+        assert ctx1.keep_alive.len() == ka1_before + 2
+        assert ctx1.staging_buffers.is_empty()
+        release_ext_lower_ctx_on_error(dev.mtl, move ctx1)
+
+        // `.CopyQueryPoolResults` overflow fails before staging or calling `ArgumentTable.new_v2`.
+        let ctx2 = new_ext_lower_ctx_for_test(ext, dev)?
+        let ka2_before = ctx2.keep_alive.len()
+        let copy_cmd = ExtCmd.CopyQueryPoolResults {
+            pool: qp
+            first_query: 0
+            query_count: 1
+            dst_buffer: buf
+            dst_offset: 16
+            stride: 8
+            flags: vulkan_types.VK_QUERY_RESULT_64_BIT
+        }
+        assert_vk_err(try ext_encode_ext_cmd(mut ext, pstate, dev, mut ctx2, copy_cmd), .Overflow)
+        assert ctx2.keep_alive.len() == ka2_before + 4
+        assert ctx2.staging_buffers.is_empty()
+        release_ext_lower_ctx_on_error(dev.mtl, move ctx2)
+
+        vk_destroy_query_pool(mut ext, dev, qp)?
+        ext.destroy()
+        pstate.destroy()
+        dev.destroy()
+    }
+}

@@ -1700,3 +1700,192 @@ test "ext midblock step limit and invalidation clear destroy drop ic cleanly" {
         assert !state_ic_table_allocated(obs2)
     }
 }
+
+test "hook at mapped guest va is never compiled cached or chained and preserves rsp minus 8" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before)
+        }
+        let rsp_top = stack_pg + stack_len - 0x80u64
+        let canary: u64 = 0x5A5A_5A5A_5A5A_5A5Au64
+        // `setup_win64_frame` with `GuestArgs.empty()` places `[entry_rsp] = sentinel` at `rsp_top - 0x28`.
+        let tail_canary_addr = rsp_top - 0x28u64 - 8u64
+        let call_canary_addr = rsp_top - 0x48u64 - 8u64
+
+        // Real mapped guest function `hook_va`: if ever executed instead of hooked, returns `0x0BAD_F00D`.
+        // Precede directly with `nop` at `p_ft_seq` (`hook_va - 1`) to test straight-line fallthrough.
+        let hook_va = code_pg + 0x200u64
+        let p_ft_seq = hook_va - 1u64
+        port_guest_mem.write_from(p_ft_seq, [0x90u8, 0xB8u8, 0x0Du8, 0xF0u8, 0xADu8, 0x0Bu8, 0xC3u8])?
+
+        // `p_jmp`: `jmp hook_va`
+        let p_jmp = code_pg + 0x20u64
+        let b_jmp: Vec<u8> = [0xE9u8]
+        push_u32_le(mut b_jmp, (hook_va - (p_jmp + 5u64)).to_u32())
+        port_guest_mem.write_from(p_jmp, b_jmp.view_of())?
+
+        // `p_jcc`: `test rcx, rcx; je hook_va; mov eax, 9; ret`
+        let p_jcc = code_pg + 0x40u64
+        let b_jcc: Vec<u8> = [0x48u8, 0x85u8, 0xC9u8, 0x0Fu8, 0x84u8]
+        push_u32_le(mut b_jcc, (hook_va - (p_jcc + 9u64)).to_u32())
+        push_bytes(mut b_jcc, [0xB8u8, 9u8, 0u8, 0u8, 0u8, 0xC3u8])
+        port_guest_mem.write_from(p_jcc, b_jcc.view_of())?
+
+        // `p_call`: `sub rsp, 0x20; call hook_va; add rsp, 0x20; ret`
+        let p_call = code_pg + 0x60u64
+        let b_call: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x20u8, 0xE8u8]
+        push_u32_le(mut b_call, (hook_va - (p_call + 9u64)).to_u32())
+        push_bytes(mut b_call, [0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0xC3u8])
+        port_guest_mem.write_from(p_call, b_call.view_of())?
+
+        // `p_jmp2` / `p_jcc2`: compiled after `hook_va` is pre-inserted into `JitCache`.
+        let p_jmp2 = code_pg + 0x80u64
+        let b_jmp2: Vec<u8> = [0xE9u8]
+        push_u32_le(mut b_jmp2, (hook_va - (p_jmp2 + 5u64)).to_u32())
+        port_guest_mem.write_from(p_jmp2, b_jmp2.view_of())?
+
+        let p_jcc2 = code_pg + 0xA0u64
+        let b_jcc2: Vec<u8> = [0x48u8, 0x85u8, 0xC9u8, 0x0Fu8, 0x84u8]
+        push_u32_le(mut b_jcc2, (hook_va - (p_jcc2 + 9u64)).to_u32())
+        push_bytes(mut b_jcc2, [0xB8u8, 12u8, 0u8, 0u8, 0u8, 0xC3u8])
+        port_guest_mem.write_from(p_jcc2, b_jcc2.view_of())?
+
+        let st = JitExecState.new()
+        let obs = st.share()
+        defer { obs.destroy() }
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng.destroy_jit() }
+            let _ = eng.hooks.register(hook_va, "t.dll", "mapped_hook", x86_exec.HOOK_FLAG_NONE)?
+
+            // `is_direct_host_call` treats `call 0` as host-eligible (matching `x86-jit/cache.blood`).
+            let ins_call_zero = mk_insn(
+                code_pg, 5u8, .Call, 1u8,
+                x86_ir.Operand.near_branch(0u64, 64u16),
+                x86_ir.Operand.none(),
+                x86_ir.Operand.none(),
+            )
+            assert is_direct_host_call(ins_call_zero, eng.hooks)
+
+            let cpu = x86_cpu.Cpu.new()
+            // 1) Direct entry `call_guest_jit(hook_va)` dispatches hook without caching `hook_va`.
+            for _ in 0u64..3u64 {
+                port_guest_mem.wr_u64(tail_canary_addr, canary)?
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                let hits: u64 = 0u64
+                let r = eng.call_guest_jit(mut cpu, hook_va, x86_exec.GuestArgs.empty(), 32u64) { call, mut _c =>
+                    assert call.target_va == hook_va
+                    hits += 1u64
+                    .Return { rax: 0x1111u64 }
+                }?
+                assert hits == 1u64
+                assert r is .Returned { rax: 0x1111u64, .. }
+                assert port_guest_mem.rd_u64(tail_canary_addr)? == canary
+                assert !obs.contains_block(hook_va)
+            }
+
+            // 2) Straight-line fallthrough `nop; hook_va:` stops before `hook_va` and never caches it.
+            for _ in 0u64..3u64 {
+                port_guest_mem.wr_u64(tail_canary_addr, canary)?
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                let hits: u64 = 0u64
+                let r = eng.call_guest_jit(mut cpu, p_ft_seq, x86_exec.GuestArgs.empty(), 32u64) { call, mut _c =>
+                    assert call.target_va == hook_va
+                    hits += 1u64
+                    .Return { rax: 0x2222u64 }
+                }?
+                assert hits == 1u64
+                assert r is .Returned { rax: 0x2222u64, .. }
+                assert port_guest_mem.rd_u64(tail_canary_addr)? == canary
+                assert !obs.contains_block(hook_va)
+            }
+
+            // 3) `jmp hook_va` and taken/untaken `je hook_va` never chain to `hook_va`.
+            for entry in [p_jmp, p_jcc] {
+                for _ in 0u64..3u64 {
+                    port_guest_mem.wr_u64(tail_canary_addr, canary)?
+                    cpu.reset()
+                    cpu.write_gpr(.RSP, rsp_top)
+                    let hits: u64 = 0u64
+                    let r = eng.call_guest_jit(mut cpu, entry, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, 0u64), 32u64) { call, mut _c =>
+                        assert call.target_va == hook_va
+                        hits += 1u64
+                        .Return { rax: 0x3333u64 }
+                    }?
+                    assert hits == 1u64
+                    assert r is .Returned { rax: 0x3333u64, .. }
+                    assert port_guest_mem.rd_u64(tail_canary_addr)? == canary
+                }
+                assert !state_has_patched_link_to(obs, entry, hook_va)
+            }
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, p_jcc, x86_exec.GuestArgs.regs(1u64, 0u64, 0u64, 0u64), 32u64) { _c, mut _cpu =>
+                assert false
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 9u64, .. }
+
+            // 4) Direct `call hook_va` keeps the `call` uncached and `[RSP - 8]` == canary.
+            for _ in 0u64..3u64 {
+                port_guest_mem.wr_u64(call_canary_addr, canary)?
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                let hits: u64 = 0u64
+                let r = eng.call_guest_jit(mut cpu, p_call, x86_exec.GuestArgs.empty(), 32u64) { call, mut hc =>
+                    assert call.target_va == hook_va
+                    let below = (try port_guest_mem.rd_u64(hc.read_gpr(.RSP) - 8u64)).unwrap_or(0u64)
+                    assert below == canary
+                    hits += 1u64
+                    .Return { rax: 0x4444u64 }
+                }?
+                assert hits == 1u64
+                assert r is .Returned { rax: 0x4444u64, .. }
+                assert port_guest_mem.rd_u64(call_canary_addr)? == canary
+                assert !obs.contains_block(p_call + 4u64)
+            }
+
+            // 5) Even if a compiled block for `hook_va` is explicitly placed in `JitCache` via
+            //    `insert_with`, neither prior (`p_jmp`/`p_jcc`) nor newly inserted (`p_jmp2`/`p_jcc2`)
+            //    blocks chain to it, and direct entry + `jmp`/`jcc` all still dispatch the hook.
+            let co = x86_jit.compile_from_guest_with_opts(
+                hook_va, 8u32, 64u32, x86_jit.JitOptions.default(), mut eng.cache, mut eng.jit,
+            )?
+            match move co {
+                .Compiled(blk_h) => state_insert_block_for_test(obs, move blk_h, hook_va)?
+                .Bailout { .. } => assert false
+            }
+            assert obs.contains_block(hook_va)
+            assert !state_has_patched_link_to(obs, p_jmp, hook_va)
+            assert !state_has_patched_link_to(obs, p_jcc, hook_va)
+
+            for entry in [hook_va, p_jmp, p_jcc, p_jmp2, p_jcc2] {
+                for _ in 0u64..3u64 {
+                    port_guest_mem.wr_u64(tail_canary_addr, canary)?
+                    cpu.reset()
+                    cpu.write_gpr(.RSP, rsp_top)
+                    let hits: u64 = 0u64
+                    let r = eng.call_guest_jit(mut cpu, entry, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, 0u64), 32u64) { call, mut _c =>
+                        assert call.target_va == hook_va
+                        hits += 1u64
+                        .Return { rax: 0x5555u64 }
+                    }?
+                    assert hits == 1u64
+                    assert r is .Returned { rax: 0x5555u64, .. }
+                    assert port_guest_mem.rd_u64(tail_canary_addr)? == canary
+                }
+            }
+            assert !state_has_patched_link_to(obs, p_jmp2, hook_va)
+            assert !state_has_patched_link_to(obs, p_jcc2, hook_va)
+        }
+    }
+}

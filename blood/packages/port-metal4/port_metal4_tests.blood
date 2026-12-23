@@ -2039,3 +2039,74 @@ test "v3 as descriptor bounds format validation and misaligned handles" {
         assert Metal4Ffi.compiler_new_with_serializer(dev.raw, 1u64, c"", mut err_buf, 256u32) == 0u64
     }
 }
+
+test "misaligned optional handles rejected by resolve_counter_heap and bridge entrypoints" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        let q = CommandQueue.new(dev)?
+        defer release(q.handle())
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+        let compiler = Compiler.new(dev)?
+        defer release(compiler.handle())
+        let heap = CounterHeap.new(dev, COUNTER_HEAP_TYPE_TIMESTAMP, 4, "opt-h")?
+        defer release(heap.handle())
+        let opts = RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED
+        let resolve_buf = Buffer.new(dev, 64, opts, "opt-h-buf")?
+        defer release(resolve_buf.handle())
+        let tex = Texture.new(dev, TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_RENDER_TARGET), "opt-h-rt")?
+        defer release(tex.handle())
+
+        // `resolve_counter_heap` rejects misaligned `wait_fence_opt` / `update_fence_opt` for `count > 0`.
+        cb.begin(alloc)
+        assert (try cb.resolve_counter_heap(heap, 0, 1, resolve_buf.gpu_address(), 8, Fence { raw: 3u64 }, Fence.null()))
+            is .Err(.InvalidArgument { .. })
+        assert (try cb.resolve_counter_heap(heap, 0, 1, resolve_buf.gpu_address(), 8, Fence.null(), Fence { raw: 5u64 }))
+            is .Err(.InvalidArgument { .. })
+
+        // `render_encoder_v2` rejects misaligned optional attachment and visibility handles.
+        let bad_c = RenderPassColorDescV2.clear_store(Texture.null(), 0.0, 0.0, 0.0, 1.0)
+        bad_c.resolve_texture = Texture { raw: 3u64 }
+        assert (try cb.render_encoder_v2([bad_c], .None, .None, .None, [], "bad-c")).is_err()
+        let bad_ct = RenderPassColorDescV2.clear_store(Texture { raw: 1u64 }, 0.0, 0.0, 0.0, 1.0)
+        assert (try cb.render_encoder_v2([bad_ct], .None, .None, .None, [], "bad-ct")).is_err()
+        let bad_d = RenderPassDepthDesc.clear_store(Texture { raw: 3u64 }, 1.0)
+        assert (try cb.render_encoder_v2([], .Some(bad_d), .None, .None, [], "bad-d")).is_err()
+        let bad_dr = RenderPassDepthDesc.clear_store(Texture.null(), 1.0)
+        bad_dr.resolve_texture = Texture { raw: 5u64 }
+        assert (try cb.render_encoder_v2([], .Some(bad_dr), .None, .None, [], "bad-dr")).is_err()
+        let bad_s = RenderPassStencilDesc.clear_store(Texture { raw: 7u64 }, 0u32)
+        assert (try cb.render_encoder_v2([], .None, .Some(bad_s), .None, [], "bad-s")).is_err()
+        let bad_sr = RenderPassStencilDesc.clear_store(Texture.null(), 0u32)
+        bad_sr.resolve_texture = Texture { raw: 3u64 }
+        assert (try cb.render_encoder_v2([], .None, .Some(bad_sr), .None, [], "bad-sr")).is_err()
+        let bad_rp = RenderPassDesc.defaults()
+        bad_rp.visibility_result_buf = Buffer { raw: 3u64 }
+        assert (try cb.render_encoder_v2([RenderPassColorDescV2.clear_store(tex, 0.0, 0.0, 0.0, 1.0)], .None, .None, .Some(bad_rp), [], "bad-rp")).is_err()
+
+        // Void `render_enc_set_depth_stencil` ignores misaligned optional `dss_opt_h`.
+        let re = cb.render_encoder([RenderPassColorDesc.clear_store(tex, 0.0, 0.0, 0.0, 1.0)])?
+        Metal4Ffi.render_enc_set_depth_stencil(re.raw, 3u64)
+        re.end()
+        release(re.handle())
+        cb.end()
+
+        // `queue_commit` rejects misaligned `optional_signal_sem`.
+        assert Metal4Ffi.queue_commit(q.raw, [cb], 1u32, 0u64, 3u64) == -1i32
+
+        // `frame_interpolator_new` rejects misaligned `desc.scaler`.
+        let fd = FrameInterpolatorDesc.basic(
+            128, 128, 128, 128,
+            PIXEL_FORMAT_RGBA16_FLOAT, PIXEL_FORMAT_DEPTH32_FLOAT,
+            PIXEL_FORMAT_RG16_FLOAT, PIXEL_FORMAT_RGBA16_FLOAT,
+        )
+        fd.scaler = MtlHandle { raw: 3u64 }
+        assert (try FrameInterpolator.new(dev, compiler, fd)) is .Err(.InvalidArgument { .. })
+    }
+}

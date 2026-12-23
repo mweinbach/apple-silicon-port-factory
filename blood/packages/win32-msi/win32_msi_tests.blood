@@ -939,3 +939,16 @@ test "records, product catalog, UI level, file version, and unaligned Win64 disp
         port_guest_mem.vm_free(buf, len)?
     }
 }
+
+test "MsiState.set_vfs refreshes VFS while live and is a no-op after destroy" {
+    let state = MsiState.with_drive_c("/drive_c_a")?
+    let vfs_b = win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c_b", "C:\\sub", .None))?
+    state.set_vfs(move vfs_b)
+    assert state.vfs.config().drive_c == "/drive_c_b"
+    assert state.vfs.cwd() == "C:\\sub"
+
+    state.destroy()
+    let vfs_c = win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c_c", "C:\\", .None))?
+    state.set_vfs(move vfs_c)
+    assert state.vfs.config().drive_c == "/drive_c_b"
+}

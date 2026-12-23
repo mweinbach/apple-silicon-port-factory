@@ -17,6 +17,7 @@ pub struct JitCacheStats {
 
 priv struct CacheSlot {
     live: bool
+    guarded_indirect_call: bool
     block: CompiledBlock
 }
 
@@ -238,6 +239,12 @@ priv fn block_needs_host_call_interp(block: CompiledBlock, is_host_target: u64 -
         && (block.branch_target == 0u64 || is_host_target(block.branch_target))
 }
 
+priv fn slot_needs_host_call_interp(slot: CacheSlot, is_host_target: u64 -> bool) -> bool {
+    slot.block.exit_reason == .Call
+        && ((slot.block.branch_target == 0u64 && !slot.guarded_indirect_call)
+            || (slot.block.branch_target != 0u64 && is_host_target(slot.block.branch_target)))
+}
+
 priv fn unpatch_slot_link(
     mut cache: JitCache,
     src_slot: u64,
@@ -337,7 +344,7 @@ priv fn prepare_cache_for_host_targets(
     for slot_idx in blocked_slots {
         let erip = cache.slots[slot_idx].block.entry_rip
         let _ = cache.index.remove(erip)
-        cache.slots[slot_idx] = CacheSlot { live: false, block: empty_block() }
+        cache.slots[slot_idx] = CacheSlot { live: false, guarded_indirect_call: false, block: empty_block() }
         cache.free_slots.push(slot_idx)
     }
     cache.live_count -= removed
@@ -354,7 +361,7 @@ priv fn chain_slot_edges_with(
         return
     }
     let self_blocks_chain = allow_host_targets
-        && block_needs_host_call_interp(cache.slots[slot_idx].block, is_host_target)
+        && slot_needs_host_call_interp(cache.slots[slot_idx], is_host_target)
     if self_blocks_chain {
         return
     }
@@ -371,7 +378,7 @@ priv fn chain_slot_edges_with(
         if (try cache.index.get(target_rip)) is .Ok(dst_slot) {
             if dst_slot < cache.slots.len() && cache.slots[dst_slot].live {
                 let blocked = allow_host_targets
-                    && (block_needs_host_call_interp(cache.slots[dst_slot].block, is_host_target)
+                    && (slot_needs_host_call_interp(cache.slots[dst_slot], is_host_target)
                         || (is_host_xfer_link(link.kind) && is_host_target(target_rip)))
                 if !blocked {
                     let dst_chain = cache.slots[dst_slot].block.chain_entry_addr()
@@ -403,16 +410,17 @@ priv fn chain_slot_edges_with(
     }
 }
 
-priv fn insert_with(
+priv fn insert_with_impl(
     mut cache: JitCache,
     move block: CompiledBlock,
     allow_host_targets: bool,
+    guarded_indirect_call: bool,
     is_host_target: u64 -> bool,
 ) needs { port_guest_mem.GuestMemSys } fails { JitError } {
     let entry_rip = block.entry_rip
     if cache.index.remove(entry_rip) is .Some(old_idx) {
         if old_idx < cache.slots.len() && cache.slots[old_idx].live {
-            cache.slots[old_idx] = CacheSlot { live: false, block: empty_block() }
+            cache.slots[old_idx] = CacheSlot { live: false, guarded_indirect_call: false, block: empty_block() }
             cache.live_count -= 1u64
             cache.invalidations += 1u64
             cache.free_slots.push(old_idx)
@@ -420,11 +428,11 @@ priv fn insert_with(
         }
     }
     let slot_idx: u64 = if (try cache.free_slots.pop()) is .Ok(idx) {
-        cache.slots[idx] = CacheSlot { live: true, block: move block }
+        cache.slots[idx] = CacheSlot { live: true, guarded_indirect_call, block: move block }
         idx
     } else {
         let idx = cache.slots.len()
-        cache.slots.push(CacheSlot { live: true, block: move block })
+        cache.slots.push(CacheSlot { live: true, guarded_indirect_call, block: move block })
         idx
     }
     cache.index.insert(entry_rip, slot_idx)
@@ -440,7 +448,31 @@ pub fn JitCache.insert(
     mut cache: JitCache,
     move block: CompiledBlock,
 ) needs { port_guest_mem.GuestMemSys } fails { JitError } {
-    insert_with(mut cache, move block, false) { _ => false }?
+    insert_with_impl(mut cache, move block, false, false) { _ => false }?
+}
+
+/// Like `JitCache.insert`, additionally passing `allow_host_targets` and
+/// `is_host_target` to direct-branch chaining so outgoing and incoming edges
+/// never chain past a host target or into an unguarded host-eligible `call`.
+pub fn JitCache.insert_with(
+    mut cache: JitCache,
+    move block: CompiledBlock,
+    allow_host_targets: bool,
+    is_host_target: u64 -> bool,
+) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    insert_with_impl(mut cache, move block, allow_host_targets, false, is_host_target)?
+}
+
+/// Like `JitCache.insert_with`, for a block whose trailing indirect `call` is
+/// guarded by a probe-before-push inline cache (allowing incoming direct edges
+/// to chain into it while keeping host targets and unguarded calls unchained).
+pub fn JitCache.insert_guarded_with(
+    mut cache: JitCache,
+    move block: CompiledBlock,
+    allow_host_targets: bool,
+    is_host_target: u64 -> bool,
+) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    insert_with_impl(mut cache, move block, allow_host_targets, true, is_host_target)?
 }
 
 priv fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
@@ -488,7 +520,7 @@ pub fn JitCache.invalidate_range(
             if ranges_overlap(erip, span, start, len) {
                 evicted_rips.push(erip)
                 let _ = cache.index.remove(erip)
-                cache.slots[i] = CacheSlot { live: false, block: empty_block() }
+                cache.slots[i] = CacheSlot { live: false, guarded_indirect_call: false, block: empty_block() }
                 cache.free_slots.push(i)
             }
         }
@@ -886,7 +918,7 @@ priv fn run_jit_loop_impl(
                     blk_insns = blk.insn_count
                     blk_host_call = allow_host_targets && block_needs_host_call_interp(blk, is_host_target)
                     if !blk_host_call {
-                        insert_with(mut cache, move blk, allow_host_targets, is_host_target)?
+                        insert_with_impl(mut cache, move blk, allow_host_targets, false, is_host_target)?
                     }
                 }
             }
