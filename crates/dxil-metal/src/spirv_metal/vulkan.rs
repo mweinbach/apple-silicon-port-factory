@@ -1347,6 +1347,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[ignore = "requires Xcode Metal and the macOS, iOS and Simulator SDKs"]
     fn offline_compiles_for_ios_and_simulator_and_macos() {
         let spirv = sample_vulkan_compute_spirv();
         let opts = StageOptions::from_parts("main".into(), vec![], true, false, false).unwrap();

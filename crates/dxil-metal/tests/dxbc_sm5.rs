@@ -82,7 +82,8 @@ fn ready() -> bool {
 
 #[test]
 fn dxilconv_produces_dxil() {
-    if !ready() {
+    if !dxilconv::available() {
+        eprintln!("skipping: libdxilconv.dylib not found (crates/dxil-metal/tools/dxilconv/build.sh)");
         return;
     }
     let dxil = dxilconv::convert_signed(&sm5_compute()).expect("dxilconv");

@@ -62,6 +62,21 @@ mod unix {
         }
     }
 
+    /// Sends a 0 ms `OP_SLEEP` probe frame and waits for the empty OK reply (`[1,0,0,0, 0]`),
+    /// proving `dxil-metald` has already installed its signal handlers and entered `serve()`.
+    pub fn wait_until_daemon_ready(stdin: &mut impl std::io::Write, stdout: &mut impl std::io::Read) {
+        const OP_SLEEP_ZERO_FRAME: [u8; 9] = [5, 0, 0, 0, 0xFE, 0, 0, 0, 0];
+        stdin
+            .write_all(&OP_SLEEP_ZERO_FRAME)
+            .and_then(|()| stdin.flush())
+            .expect("send readiness OP_SLEEP(0) probe to dxil-metald");
+        let mut reply = [0u8; 5];
+        stdout
+            .read_exact(&mut reply)
+            .expect("read readiness reply from dxil-metald");
+        assert_eq!(reply, [1, 0, 0, 0, 0], "unexpected readiness reply: {reply:?}");
+    }
+
     /// Ensures a stray PID is killed if an assertion fails mid-test.
     pub struct PidGuard(pub Option<u32>);
     impl Drop for PidGuard {
@@ -126,10 +141,11 @@ fn daemon_exits_cleanly_on_sigterm_and_sigint() {
                 .expect("spawn dxil-metald"),
         ));
         let pid = guard.0.as_ref().unwrap().id();
-        // Hold stdin open so the daemon is blocked in `read_frame`, not exiting via EOF.
-        let _stdin_keepalive = guard.0.as_mut().unwrap().stdin.take();
-
-        std::thread::sleep(Duration::from_millis(50));
+        // Keep stdin/stdout open and complete one 0 ms `OP_SLEEP` round-trip so the daemon has
+        // definitely installed its `SIGTERM`/`SIGINT` handlers and returned to `read_frame`.
+        let mut stdin_keepalive = guard.0.as_mut().unwrap().stdin.take().unwrap();
+        let mut stdout_keepalive = guard.0.as_mut().unwrap().stdout.take().unwrap();
+        unix::wait_until_daemon_ready(&mut stdin_keepalive, &mut stdout_keepalive);
         assert!(unix::pid_exists(pid), "dxil-metald {pid} exited before {name}");
 
         unix::send_signal(pid, sig);
