@@ -1215,19 +1215,23 @@ priv fn schedule_no_edges_zero_alloc(
 }
 
 test "knobs align with rust bits without collision plus runner helpers and mapped relocated pe" {
-    assert CACHE_SCHEMA_VERSION == 2u64
+    assert CACHE_SCHEMA_VERSION == 3u64
     assert DEFAULT_MAX_AOT_CODE_BYTES == 1024u64 << 20
     assert DEFAULT_MAX_AOT_BYTES == 2048u64 << 20
     assert normalize_module_name("Kernel32.DLL") == "kernel32.dll"
     assert normalize_module_name("my_mod-1.0.dll") == "my_mod-1.0.dll"
 
     let tuned = runner_aot_jit_opts()
-    assert tuned.hw_fpcr && tuned.gs_teb
+    assert tuned == x86_jit.JitOptions.new_tuned()
+    assert tuned.tso && !tuned.track_last_bits && !tuned.exact_nan
+    assert tuned.hw_fpcr && tuned.gs_teb && !tuned.stack_tso
 
     let base = x86_jit.JitOptions.default()
     let k_base = encode_jit_knobs(base, .Base, false)
-    // Explicit bits follow Rust: TSO=15, FAST_NAN=31 (!exact_nan), LAST_BITS=32.
+    // Explicit bits follow Rust: RO_PLAIN=3, TSO=15, STACK_TSO=16, FAST_NAN=31, LAST_BITS=32.
+    assert !aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_RO_PLAIN)
     assert aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_TSO)
+    assert aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_STACK_TSO)
     assert !aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_FAST_NAN)
     assert aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_LAST_BITS)
     // Must NEVER collide with RAS=0, AOT_PROBE=27, XMM_PIN=30, LSE2_TRAP=33.
@@ -1236,12 +1240,18 @@ test "knobs align with rust bits without collision plus runner helpers and mappe
     assert !aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_XMM_PIN)
     assert !aot_format.knob_bit_set(k_base, aot_format.KNOB_BIT_LSE2_TRAP)
 
-    // Toggle exact_nan, track_last_bits, tso, hw_fpcr, gs_teb, emit_chain_slots, is_file_layout.
+    // Toggle exact_nan, track_last_bits, tso, stack_tso, ro_base/ro_end, hw_fpcr, gs_teb, layout.
     let no_tso = x86_jit.JitOptions.default()
     no_tso.tso = false
     let k_no_tso = encode_jit_knobs(no_tso, .Base, false)
     assert !aot_format.knob_bit_set(k_no_tso, aot_format.KNOB_BIT_TSO)
     assert k_no_tso != k_base
+
+    let no_stso = x86_jit.JitOptions.default()
+    no_stso.stack_tso = false
+    let k_no_stso = encode_jit_knobs(no_stso, .Base, false)
+    assert !aot_format.knob_bit_set(k_no_stso, aot_format.KNOB_BIT_STACK_TSO)
+    assert k_no_stso != k_base
 
     let fast_nan = x86_jit.JitOptions.default()
     fast_nan.exact_nan = false
@@ -1253,10 +1263,22 @@ test "knobs align with rust bits without collision plus runner helpers and mappe
     let k_no_lb = encode_jit_knobs(no_lb, .Base, false)
     assert !aot_format.knob_bit_set(k_no_lb, aot_format.KNOB_BIT_LAST_BITS)
 
-    // Blood-only flags only touch digest bits 39..=63 (never bits 0..=38).
+    // `new_tuned()` reflects TSO=1, STACK_TSO=0, FAST_NAN=1, LAST_BITS=0, RO_PLAIN=0.
     let k_tuned = encode_jit_knobs(tuned, .Base, false)
-    assert (k_tuned & aot_format.KNOB_EXPLICIT_MASK) == (k_base & aot_format.KNOB_EXPLICIT_MASK)
+    assert aot_format.knob_bit_set(k_tuned, aot_format.KNOB_BIT_TSO)
+    assert !aot_format.knob_bit_set(k_tuned, aot_format.KNOB_BIT_STACK_TSO)
+    assert aot_format.knob_bit_set(k_tuned, aot_format.KNOB_BIT_FAST_NAN)
+    assert !aot_format.knob_bit_set(k_tuned, aot_format.KNOB_BIT_LAST_BITS)
+    assert !aot_format.knob_bit_set(k_tuned, aot_format.KNOB_BIT_RO_PLAIN)
     assert k_tuned != k_base
+
+    // Blood-only flags only touch digest bits 39..=63 (never bits 0..=38).
+    let fpcr_gs = x86_jit.JitOptions.default()
+    fpcr_gs.hw_fpcr = true
+    fpcr_gs.gs_teb = true
+    let k_fpcr_gs = encode_jit_knobs(fpcr_gs, .Base, false)
+    assert (k_fpcr_gs & aot_format.KNOB_EXPLICIT_MASK) == (k_base & aot_format.KNOB_EXPLICIT_MASK)
+    assert k_fpcr_gs != k_base
     let k_file = encode_jit_knobs(base, .Regions, true)
     assert (k_file & aot_format.KNOB_EXPLICIT_MASK) == (k_base & aot_format.KNOB_EXPLICIT_MASK)
     assert k_file != k_base
@@ -1575,4 +1597,594 @@ test "schedule_chunk_order skips cloning when no block ends with unconditional t
     assert chunk_has_tail_branch(tailed.view_of(), ord3.view_of(), 0u64, 3u64)
     assert schedule_chunk_order(tailed.view_of(), ord3.view_of(), 0u64, 3u64) is .Some((perm, extra2))
         && extra2 == 1u64 && perm == [0u64, 2u64, 1u64]
+}
+
+// ---------------------------------------------------------------------------
+// 6. Phase 2A: tuned knobs, 128-bit codegen_hash, zero-copy mmap load, and
+//    .pdata 0xCC skip / CHAININFO / boundary / depth / extra root discovery
+// ---------------------------------------------------------------------------
+
+priv layer NoReadFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, _how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn read_into(path: str, mut _into: std.bytes.Bytes) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn read_some(_fd: std.os.Fd, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    ..
+}
+
+priv layer MaskSymlinkLstatFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind == .Symlink {
+            st.kind = .File
+        }
+        st
+    }
+    ..
+}
+
+priv fn build_rich_mapped_pe(image_base: u64) -> Vec<u8> fails { port_bytes.BytesError } {
+    // 0x6000-byte mapped PE32+:
+    //   0x1000..0x2000 .text  (RX)
+    //   0x2000..0x3000 .rdata (R)  - UNWIND_INFO, LoadConfig, GuardCF table, TLS, reloc targets
+    //   0x3000..0x4000 .pdata (R)  - RUNTIME_FUNCTION table
+    //   0x4000..0x5000 .reloc (R)  - DIR64 base relocation blocks
+    //   0x5000..0x6000 .text2 (RX) - secondary exec section (for leaf/depth tests)
+    let buf = std.bytes.Bytes.zeroed(0x6000u64)
+    let img = buf.slice_mut(0u64, 0x6000u64)
+    port_bytes.write_bytes(mut img, 0u64, b"MZ")?
+    port_bytes.write_u32_le(mut img, 0x3Cu64, 0x80u32)?
+    port_bytes.write_u32_le(mut img, 0x80u64, 0x0000_4550u32)?
+    port_bytes.write_u16_le(mut img, 0x84u64, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, 0x86u64, 5u16)?
+    port_bytes.write_u16_le(mut img, 0x94u64, 0xF0u16)?
+    port_bytes.write_u16_le(mut img, 0x96u64, 0x2022u16)?
+
+    let opt: u64 = 0x98u64
+    port_bytes.write_u16_le(mut img, opt, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)?
+    port_bytes.write_u64_le(mut img, opt + 24u64, image_base)?
+    port_bytes.write_u32_le(mut img, opt + 32u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, opt + 36u64, 0x200u32)?
+    port_bytes.write_u32_le(mut img, opt + 56u64, 0x6000u32)?
+    port_bytes.write_u32_le(mut img, opt + 60u64, 0x400u32)?
+    port_bytes.write_u32_le(mut img, opt + 108u64, 16u32)?
+
+    let rx = pe_image.consts.IMAGE_SCN_CNT_CODE
+        | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_MEM_READ
+    let ro = pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ
+    let s0 = opt + 0xF0u64
+    let secs: [(str, u32, u32); 5] = [
+        (".text", 0x1000u32, rx),
+        (".rdata", 0x2000u32, ro),
+        (".pdata", 0x3000u32, ro),
+        (".reloc", 0x4000u32, ro),
+        (".text2", 0x5000u32, rx),
+    ]
+    for i in 0u64..5u64 {
+        let o = s0 + i * 40u64
+        let nm: [u8] = secs[i].0
+        port_bytes.write_bytes(mut img, o, nm)?
+        port_bytes.write_u32_le(mut img, o + 8u64, 0x1000u32)?
+        port_bytes.write_u32_le(mut img, o + 12u64, secs[i].1)?
+        port_bytes.write_u32_le(mut img, o + 16u64, 0x1000u32)?
+        port_bytes.write_u32_le(mut img, o + 20u64, secs[i].1)?
+        port_bytes.write_u32_le(mut img, o + 36u64, secs[i].2)?
+    }
+    buf.into_vec()
+}
+
+priv fn has_block(img: aot_format.Image, rip: u64) -> Option<aot_format.BlockEnt> {
+    for b in img.blocks {
+        if b.ip == rip {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+test "runner_aot_jit_opts matches new_tuned plus ro_plain stack_tso knobs and 128 bit codegen hash" {
+    let tuned = runner_aot_jit_opts()
+    let expected = x86_jit.JitOptions.new_tuned()
+    assert tuned == expected
+
+    let ro_a = x86_jit.JitOptions.new_tuned()
+    ro_a.ro_base = 0x1_8000_2000u64
+    ro_a.ro_end = 0x1_8000_4000u64
+    let ro_b = x86_jit.JitOptions.new_tuned()
+    ro_b.ro_base = 0x1_8000_2000u64
+    ro_b.ro_end = 0x1_8000_5000u64
+    let ro_empty = x86_jit.JitOptions.new_tuned()
+    ro_empty.ro_base = 0x1_8000_2000u64
+    ro_empty.ro_end = 0x1_8000_2000u64
+    let ro_inv = x86_jit.JitOptions.new_tuned()
+    ro_inv.ro_base = 0x1_8000_6000u64
+    ro_inv.ro_end = 0x1_8000_2000u64
+    let with_stso = x86_jit.JitOptions.new_tuned()
+    with_stso.stack_tso = true
+
+    let k_tuned = encode_jit_knobs(tuned, .Base, false)
+    let k_ro_a = encode_jit_knobs(ro_a, .Base, false)
+    let k_ro_b = encode_jit_knobs(ro_b, .Base, false)
+    let k_ro_empty = encode_jit_knobs(ro_empty, .Base, false)
+    let k_ro_inv = encode_jit_knobs(ro_inv, .Base, false)
+    let k_stso = encode_jit_knobs(with_stso, .Base, false)
+
+    assert !aot_format.knob_bit_set(k_tuned, aot_format.KNOB_BIT_RO_PLAIN)
+    assert aot_format.knob_bit_set(k_ro_a, aot_format.KNOB_BIT_RO_PLAIN)
+    assert aot_format.knob_bit_set(k_ro_b, aot_format.KNOB_BIT_RO_PLAIN)
+    assert !aot_format.knob_bit_set(k_ro_empty, aot_format.KNOB_BIT_RO_PLAIN)
+    assert !aot_format.knob_bit_set(k_ro_inv, aot_format.KNOB_BIT_RO_PLAIN)
+    assert aot_format.knob_bit_set(k_stso, aot_format.KNOB_BIT_STACK_TSO)
+    assert !aot_format.knob_bit_set(k_tuned, aot_format.KNOB_BIT_STACK_TSO)
+    // Changing `[ro_base, ro_end)` bounds keeps explicit bits identical and perturbs bits 39..=63.
+    assert (k_ro_a & aot_format.KNOB_EXPLICIT_MASK) == (k_ro_b & aot_format.KNOB_EXPLICIT_MASK)
+    assert k_ro_a != k_ro_b
+    // Empty/inverted ranges normalize to disabled `(0, 0)`.
+    assert k_ro_empty == k_tuned
+    assert k_ro_inv == k_tuned
+
+    // 128-bit codegen hash: lane 0 matches `compute_codegen_hash`, reacts to every field.
+    let h_tuned = compute_codegen_hash_128(tuned, 0u64)
+    let h_stso = compute_codegen_hash_128(with_stso, 0u64)
+    let h_ro_a = compute_codegen_hash_128(ro_a, 0u64)
+    let h_ro_b = compute_codegen_hash_128(ro_b, 0u64)
+    let h_ro_empty = compute_codegen_hash_128(ro_empty, 0u64)
+    let h_salt = compute_codegen_hash_128(tuned, 1u64)
+    assert h_tuned[0u64] == compute_codegen_hash(tuned, 0u64)
+    assert h_ro_a[0u64] == compute_codegen_hash(ro_a, 0u64)
+    assert h_tuned[0u64] != h_tuned[1u64]
+    assert h_tuned != h_stso
+    assert h_tuned != h_ro_a
+    assert h_ro_a != h_ro_b
+    assert h_ro_empty == h_tuned
+    assert h_tuned != h_salt
+    assert h_tuned[1u64] != h_stso[1u64]
+    assert h_ro_a[1u64] != h_ro_b[1u64]
+    // Confirm `compute_codegen_hash` matches `aot_format.finish_codegen_hash` on identical words.
+    assert h_ro_a[0u64] != h_ro_b[0u64]
+}
+
+test "zero copy mmap load round trips against load_bytes and rejects symlinks via O_NOFOLLOW" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_mmap_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let store = AotStore.new(cache_dir)?
+        let base: u64 = 0x1_8000_0000u64
+        let key = module_key_for_code(b"\xC3", base, runner_aot_jit_opts(), 11u64)
+        let small = build_synthetic_image(base, true)
+        small.assume.push((base + 0x200u64, true))
+        small.assume.push((base + 0x210u64, false))
+        let raw_small = aot_format.encode("mod", key, small, 0u32)?
+        let outside = std.path.join(tmp.path(), "outside.aot")
+        std.sys.Fs.write_atomic(outside, raw_small.view_of())?
+        std.sys.Fs.make_dir_all(cache_dir)?
+
+        let bindings = StubBindings.empty()
+        bindings.set_host_fn(base + 0x100u64, 0x2000_0000u64, false)
+        let raw_opts = LoaderOptions.raw()
+
+        // Missing file returns `.None` on `try_load_mapped_into_jit` and `.NotFound` on `load_mapped_into_jit`.
+        assert (try store.try_load_mapped_into_jit("mod", key, bindings, raw_opts)) is .Ok(.None)
+        assert (try store.load_mapped_into_jit("mod", key, bindings, raw_opts)) is .Err(.NotFound { .. })
+        assert (try store.load_file_zero_copy(std.path.join(cache_dir, "missing.aot"), bindings, raw_opts))
+            is .Err(.NotFound { .. })
+        assert (try store.load_file_zero_copy("/tmp/../escape.aot", bindings, raw_opts))
+            is .Err(.PathTraversal { .. })
+
+        // Symlink (live + dangling), symlinked store dir, and directory rejected.
+        let sym_entry = store.path_for("mod", key)?
+        std.sys.Fs.symlink(outside, sym_entry)?
+        assert (try store.try_load_mapped_into_jit("mod", key, bindings, raw_opts))
+            is .Err(.SymlinkRejected { .. })
+        assert (try store.load_file_zero_copy(sym_entry, bindings, raw_opts))
+            is .Err(.SymlinkRejected { .. })
+        // Even if `lstat` is masked to follow symlinks, kernel `O_NOFOLLOW` rejects the open.
+        provide { MaskSymlinkLstatFs } {
+            assert (try store.load_file_zero_copy(sym_entry, bindings, raw_opts))
+                is .Err(.Mem(.Os { .. }))
+        }
+        std.sys.Fs.remove(sym_entry)?
+
+        let dangling = std.path.join(cache_dir, "dangling.aot")
+        std.sys.Fs.symlink(std.path.join(tmp.path(), "nope.aot"), dangling)?
+        assert (try store.load_file_zero_copy(dangling, bindings, raw_opts))
+            is .Err(.SymlinkRejected { .. })
+        std.sys.Fs.remove(dangling)?
+
+        let dir_entry = std.path.join(cache_dir, "subdir.aot")
+        std.sys.Fs.make_dir_all(dir_entry)?
+        assert (try store.load_file_zero_copy(dir_entry, bindings, raw_opts))
+            is .Err(.NotRegularFile { .. })
+
+        let link_dir = std.path.join(tmp.path(), "cache-link")
+        std.sys.Fs.symlink(cache_dir, link_dir)?
+        let link_store = AotStore.new(link_dir)?
+        let _ = store.save_raw("mod", key, raw_small.view_of())?
+        assert (try link_store.try_load_mapped_into_jit("mod", key, bindings, raw_opts))
+            is .Err(.SymlinkRejected { .. })
+
+        // Empty (0 B), truncated, bad magic, wrong version, trailing byte, bad reloc, key mismatch, oversize.
+        let scratch = std.path.join(tmp.path(), "bad.aot")
+        std.sys.Fs.write_atomic(scratch, b"")?
+        assert (try store.load_file_zero_copy(scratch, bindings, raw_opts))
+            is .Err(.Format(.UnexpectedEof))
+        std.sys.Fs.write_atomic(scratch, b"NOT_AOT_12345678")?
+        assert (try store.load_file_zero_copy(scratch, bindings, raw_opts))
+            is .Err(.Format(.InvalidMagic))
+        let bad_v4 = raw_small.clone()
+        port_bytes.write_u32_le(mut bad_v4.slice_mut(0u64, bad_v4.len()), 8u64, 4u32)?
+        std.sys.Fs.write_atomic(scratch, bad_v4.view_of())?
+        assert (try store.load_file_zero_copy(scratch, bindings, raw_opts))
+            is .Err(.Format(.UnsupportedVersion))
+        let extra_tail = raw_small.clone()
+        extra_tail.push(0xAAu8)
+        std.sys.Fs.write_atomic(scratch, extra_tail.view_of())?
+        assert (try store.load_file_zero_copy(scratch, bindings, raw_opts))
+            is .Err(.Format(.InvalidTableSize))
+        let trunc = raw_small[0u64..(raw_small.len() - 5u64)]
+        std.sys.Fs.write_atomic(scratch, trunc)?
+        assert (try store.load_file_zero_copy(scratch, bindings, raw_opts))
+            is .Err(.Format(.UnexpectedEof))
+        let bad_sum = raw_small.clone()
+        bad_sum[bad_sum.len() - 1u64] = bad_sum[bad_sum.len() - 1u64] ^ 0x01u8
+        std.sys.Fs.write_atomic(scratch, bad_sum.view_of())?
+        assert (try store.load_file_zero_copy(scratch, bindings, raw_opts))
+            is .Err(.Format(.BadChecksum))
+
+        let tiny_store = AotStore.with_limit(cache_dir, 16u64)?
+        assert (try tiny_store.load_mapped_into_jit("mod", key, bindings, raw_opts))
+            is .Err(.FileTooLarge { .. })
+
+        let other_key = module_key_for_code(b"\xC3", base, runner_aot_jit_opts(), 99u64)
+        let other_raw = aot_format.encode("mod", other_key, small, 0u32)?
+        std.sys.Fs.write_atomic(sym_entry, other_raw.view_of())?
+        assert (try store.load_mapped_into_jit("mod", key, bindings, raw_opts))
+            is .Err(.KeyMismatch { .. })
+
+        // Forbidden reloc flag bit (valid checksum) rejected with `InvalidReloc`.
+        let bad_rel = aot_format.encode("mod", key, small, 0u32)?
+        let bad_rel_len = bad_rel.len()
+        let rel_fl_off = bad_rel_len - 8u64 - (small.code.len() * 4u64) - (small.assume.len() * 16u64) - 24u64 + 4u64
+        let bad_rel_s1 = bad_rel.slice_mut(0u64, bad_rel_len)
+        port_bytes.write_u32_le(mut bad_rel_s1, rel_fl_off, 0x0002u32)?
+        let new_sum = aot_format.H128.checksum64(bad_rel.view_of()[0u64..(bad_rel_len - 8u64)])
+        let bad_rel_s2 = bad_rel.slice_mut(0u64, bad_rel_len)
+        port_bytes.write_u64_le(mut bad_rel_s2, bad_rel_len - 8u64, new_sum)?
+        std.sys.Fs.write_atomic(scratch, bad_rel.view_of())?
+        assert (try store.load_file_zero_copy(scratch, bindings, raw_opts))
+            is .Err(.Format(.InvalidReloc))
+
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+
+        // Round-trip > 256 KiB image (70_000 words = 280 KiB; exercises `MADV_WILLNEED` and
+        // multi-chunk streaming checksum) across module name lengths hitting `body_len % 8` tails.
+        let stub_sz = aot_format.AOT_STUBS_BYTES.to_u32()
+        let nwords: u64 = 70_000u64
+        let big = build_synthetic_image(base, true)
+        while big.code.len() < nwords {
+            big.code.push(aot_format.ARM64_NOP)
+        }
+        big.code[65_535u64] = 0x1122_3344u32
+        big.code[65_536u64] = 0x5566_7788u32
+        big.code[nwords - 1u64] = 0xCAFE_BABEu32
+        big.code_words_len = nwords
+        let names: [str; 4] = ["a", "ab", "abc", "abcd"]
+        for nm in names {
+            let bbytes = aot_format.encode(nm, key, big, 0u32)?
+            let bpath = store.save_raw(nm, key, bbytes.view_of())?
+            let ref_loaded = load_bytes(bbytes.view_of(), bindings, raw_opts)?
+            defer { let _ = try ref_loaded.destroy() }
+            // `NoReadFs` proves the zero-copy path reads solely via `map_file_ro_nofollow`.
+            provide { NoReadFs } {
+                let .Some(mm_loaded) = store.try_load_mapped_into_jit(nm, key, bindings, raw_opts)? else {
+                    assert false
+                    return
+                }
+                defer { let _ = try mm_loaded.destroy() }
+                assert mm_loaded.stats() == ref_loaded.stats()
+                assert mm_loaded.block_count() == ref_loaded.block_count()
+                assert mm_loaded.region_size() == ref_loaded.region_size()
+                assert mm_loaded.version() == ref_loaded.version()
+                assert mm_loaded.name() == nm
+                assert mm_loaded.key() == key
+                let rc = ref_loaded.region_base() + aot_format.AOT_STUBS_BYTES
+                let mc = mm_loaded.region_base() + aot_format.AOT_STUBS_BYTES
+                assert port_guest_mem.cmp(mc, rc, nwords * 4u64)? == 0i32
+                let .Some(b0) = mm_loaded.lookup(base) else {
+                    assert false
+                    return
+                }
+                let frame = port_guest_mem.CallFrame.zero()
+                port_guest_mem.call_fenced(b0, mut frame)?
+                assert frame.gpr[0u64] == 77u64
+            }
+            // Bit flip past the 256 KiB chunk boundary must trigger `BadChecksum`.
+            if nm == "abc" {
+                let corrupt = bbytes.clone()
+                let flip_off = corrupt.len() - 16u64
+                corrupt[flip_off] = corrupt[flip_off] ^ 0x80u8
+                std.sys.Fs.write_atomic(bpath, corrupt.view_of())?
+                assert (try store.load_file_zero_copy(bpath, bindings, raw_opts))
+                    is .Err(.Format(.BadChecksum))
+            }
+        }
+
+        // Versions v5..=v9, `FLAG_VERIFY_PENDING`, empty 0-word image, and legacy `insn_count == 0`.
+        for ver in 5u32..10u32 {
+            let vbytes = aot_format.encode_with_version("ver", key, small, aot_format.FLAG_VERIFY_PENDING, ver)?
+            std.sys.Fs.write_atomic(scratch, vbytes.view_of())?
+            let vl = store.load_file_zero_copy(scratch, bindings, raw_opts)?
+            defer { let _ = try vl.destroy() }
+            assert vl.version() == ver
+            assert vl.stats().relocs_patched == 1u64
+            assert port_guest_mem.rd_u64(vl.region_base() + stub_sz.to_u64() + 16u64)? == 0x2000_0000u64
+        }
+
+        let empty_img = aot_format.Image.new()
+        empty_img.stubs = standard_stub_offs()
+        let empty_bytes = aot_format.encode("empty", key, empty_img, 0u32)?
+        std.sys.Fs.write_atomic(scratch, empty_bytes.view_of())?
+        let el = store.load_file_zero_copy(scratch, StubBindings.empty(), raw_opts)?
+        defer { let _ = try el.destroy() }
+        assert el.block_count() == 0u64
+
+        let three: [u8; 9] = [
+            0x48u8, 0x83u8, 0xC0u8, 0x01u8,
+            0x48u8, 0x83u8, 0xC1u8, 0x02u8,
+            0xC3u8,
+        ]
+        let no_roots: [u64; 0] = []
+        let tpre = prewarm_code("leg", three, base, no_roots, PrewarmOptions.default())?
+        let leg_img = tpre.image
+        leg_img.blocks[0u64].insn_count = 0u16
+        let leg_bytes = aot_format.encode("leg", tpre.key, leg_img, 0u32)?
+        std.sys.Fs.write_atomic(scratch, leg_bytes.view_of())?
+        let ll = store.load_file_zero_copy(scratch, StubBindings.empty(), LoaderOptions.default())?
+        defer { let _ = try ll.destroy() }
+        assert ll.block_info(base) is .Some(lbi) && lbi.insn_count == 3u32
+    }
+}
+
+test "prewarm pdata int3 skip chaininfo bounds depth and extra root sources" {
+    let base: u64 = 0x1_8000_0000u64
+    let buf = build_rich_mapped_pe(base)?
+    let img = buf.slice_mut(0u64, buf.len())
+    let opt: u64 = 0x98u64
+
+    // --- 1. Leading 0xCC skip (5, 64, 65, and leading 0x90) ---
+    // f_cc5 @ [0x1000, 0x1010): 5x 0xCC, then `mov eax, 1; ret` at 0x1005.
+    for i in 0u64..5u64 { img[0x1000u64 + i] = 0xCCu8 }
+    port_bytes.write_bytes(mut img, 0x1005u64, [0xB8u8, 1u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    // f_cc64 @ [0x1020, 0x1070): 64x 0xCC, then `mov eax, 2; ret` at 0x1060.
+    for i in 0u64..64u64 { img[0x1020u64 + i] = 0xCCu8 }
+    port_bytes.write_bytes(mut img, 0x1060u64, [0xB8u8, 2u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    // f_cc65 @ [0x1080, 0x10D0): 65x 0xCC, then `mov eax, 3; ret` at 0x10C1 (NOT skipped).
+    for i in 0u64..65u64 { img[0x1080u64 + i] = 0xCCu8 }
+    port_bytes.write_bytes(mut img, 0x10C1u64, [0xB8u8, 3u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    // f_nop @ [0x10E0, 0x10F0): `nop; ret` (0x90 NOT skipped).
+    port_bytes.write_bytes(mut img, 0x10E0u64, [0x90u8, 0xC3u8])?
+
+    // --- 2. UNW_FLAG_CHAININFO (parent 0x1100 -> cold 0x1180, with odd count_of_codes = 1) ---
+    // 0x1100: `jz +0x7E` -> 0x1180 (`74 7E`); `mov eax, 4; ret`
+    port_bytes.write_bytes(mut img, 0x1100u64, [0x74u8, 0x7Eu8, 0xB8u8, 4u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    // 0x1180: `mov eax, 5; ret` (cold chained fragment, also NOT independently seeded)
+    port_bytes.write_bytes(mut img, 0x1180u64, [0xB8u8, 5u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    // 0x11A0: `mov eax, 6; ret` (unreachable chained fragment of 0x1100 -> must NOT be seeded)
+    port_bytes.write_bytes(mut img, 0x11A0u64, [0xB8u8, 6u8, 0u8, 0u8, 0u8, 0xC3u8])?
+
+    // --- 3. .pdata boundary clamping + contiguous chained fallthrough + call to new fn ---
+    // 0x1200..0x1205: `mov eax, 7` (no `ret`); followed at 0x1205 by `.pdata`-less `mov ebx, 8; ret`.
+    port_bytes.write_bytes(mut img, 0x1200u64, [0xB8u8, 7u8, 0u8, 0u8, 0u8])?
+    port_bytes.write_bytes(mut img, 0x1205u64, [0xBBu8, 8u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    // 0x1220..0x1225: `mov eax, 9` (no `ret`); contiguous chained fragment 0x1225..0x122B `mov ecx, 1; ret`.
+    port_bytes.write_bytes(mut img, 0x1220u64, [0xB8u8, 9u8, 0u8, 0u8, 0u8])?
+    port_bytes.write_bytes(mut img, 0x1225u64, [0xB9u8, 1u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    // 0x1240..0x1246: `call 0x1260` (`E8 1B 00 00 00`); `ret`
+    port_bytes.write_bytes(mut img, 0x1240u64, [0xE8u8, 0x1Bu8, 0u8, 0u8, 0u8, 0xC3u8])?
+    // 0x1260: `.pdata`-less callee `mov eax, 11; ret`
+    port_bytes.write_bytes(mut img, 0x1260u64, [0xB8u8, 11u8, 0u8, 0u8, 0u8, 0xC3u8])?
+
+    // --- 4. Cyclic UNWIND_INFO safety (0x1280..0x1281: `ret`) ---
+    img[0x1280u64] = 0xC3u8
+
+    // --- 5. Extra roots: GuardCF (0x1300), DIR64 (0x1310 valid; 0x1320 0xCC; 0x1328 0x0000; 0x1330 0x06),
+    //        and .pdata-gap E9 ILT run (4 entries @ 0x1340..0x1354 -> 0x1380; short 3-run @ 0x13A0 ignored) ---
+    port_bytes.write_bytes(mut img, 0x1300u64, [0xB8u8, 21u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    port_bytes.write_bytes(mut img, 0x1310u64, [0xB8u8, 22u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    img[0x1320u64] = 0xCCu8
+    img[0x1328u64] = 0x00u8
+    img[0x1329u64] = 0x00u8
+    img[0x1330u64] = 0x06u8 // invalid in 64-bit mode
+    for k in 0u32..4u32 {
+        let e = 0x1340u32 + k * 5u32
+        let target = if k == 3u32 { 0x1310i32 } else { 0x1380i32 }
+        let rel = target - (e + 5u32).to_i32()
+        img[e.to_u64()] = 0xE9u8
+        port_bytes.write_u32_le(mut img, e.to_u64() + 1u64, rel.to_u32())?
+    }
+    port_bytes.write_bytes(mut img, 0x1380u64, [0xB8u8, 23u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    for k in 0u32..3u32 {
+        let e = 0x13A0u32 + k * 5u32
+        let rel = 0x13D0i32 - (e + 5u32).to_i32()
+        img[e.to_u64()] = 0xE9u8
+        port_bytes.write_u32_le(mut img, e.to_u64() + 1u64, rel.to_u32())?
+    }
+    port_bytes.write_bytes(mut img, 0x13D0u64, [0xB8u8, 24u8, 0u8, 0u8, 0u8, 0xC3u8])?
+
+    // --- 6. Depth separation: 6-block jump chain inside .pdata (0x1400) vs .pdata-less (0x5000) ---
+    for k in 0u32..5u32 {
+        let cur = 0x1400u64 + k.to_u64() * 8u64
+        port_bytes.write_bytes(mut img, cur, [0xEBu8, 0x06u8])? // jmp +8
+        let lcur = 0x5000u64 + k.to_u64() * 8u64
+        port_bytes.write_bytes(mut img, lcur, [0xEBu8, 0x06u8])?
+    }
+    img[0x1428u64] = 0xC3u8
+    img[0x5028u64] = 0xC3u8
+
+    // --- UNWIND_INFO in .rdata ---
+    // Plain UNWIND_INFO @ 0x2000 (version=1, flags=0).
+    img[0x2000u64] = 0x01u8
+    // Chained UNWIND_INFO @ 0x2010: version=1, flags=UNW_FLAG_CHAININFO(4) -> byte0 = 0x21,
+    // count_of_codes=1 (padded to 2 -> 4 bytes @ 0x2014..0x2018), parent RUNTIME_FUNCTION @ 0x2018 -> 0x1100.
+    img[0x2010u64] = 0x21u8
+    img[0x2012u64] = 1u8
+    port_bytes.write_u32_le(mut img, 0x2018u64, 0x1100u32)?
+    port_bytes.write_u32_le(mut img, 0x201Cu64, 0x1110u32)?
+    port_bytes.write_u32_le(mut img, 0x2020u64, 0x2000u32)?
+    // Chained UNWIND_INFO @ 0x2030 -> parent 0x1220.
+    img[0x2030u64] = 0x21u8
+    img[0x2032u64] = 0u8
+    port_bytes.write_u32_le(mut img, 0x2034u64, 0x1220u32)?
+    port_bytes.write_u32_le(mut img, 0x2038u64, 0x1225u32)?
+    port_bytes.write_u32_le(mut img, 0x203Cu64, 0x2000u32)?
+    // Cyclic UNWIND_INFO @ 0x2050 pointing back to itself.
+    img[0x2050u64] = 0x21u8
+    port_bytes.write_u32_le(mut img, 0x2054u64, 0x1280u32)?
+    port_bytes.write_u32_le(mut img, 0x2058u64, 0x1281u32)?
+    port_bytes.write_u32_le(mut img, 0x205Cu64, 0x2050u32)?
+
+    // --- .pdata @ 0x3000 (13 entries) ---
+    let rfs: [(u32, u32, u32); 13] = [
+        (0x1000u32, 0x1010u32, 0x2000u32), // cc5
+        (0x1020u32, 0x1070u32, 0x2000u32), // cc64
+        (0x1080u32, 0x10D0u32, 0x2000u32), // cc65
+        (0x10E0u32, 0x10F0u32, 0x2000u32), // nop
+        (0x1100u32, 0x1110u32, 0x2000u32), // parent
+        (0x1180u32, 0x1190u32, 0x2010u32), // chained cold (reachable)
+        (0x11A0u32, 0x11B0u32, 0x2010u32), // chained cold (unreachable)
+        (0x1200u32, 0x1205u32, 0x2000u32), // clamped fallthrough
+        (0x1220u32, 0x1225u32, 0x2000u32), // contiguous parent
+        (0x1225u32, 0x122Bu32, 0x2030u32), // contiguous chained
+        (0x1240u32, 0x1246u32, 0x2000u32), // caller
+        (0x1280u32, 0x1281u32, 0x2050u32), // cyclic unwind
+        (0x1400u32, 0x1430u32, 0x2000u32), // 6-block depth chain
+    ]
+    for i in 0u64..13u64 {
+        let o = 0x3000u64 + i * 12u64
+        port_bytes.write_u32_le(mut img, o, rfs[i].0)?
+        port_bytes.write_u32_le(mut img, o + 4u64, rfs[i].1)?
+        port_bytes.write_u32_le(mut img, o + 8u64, rfs[i].2)?
+    }
+    let pd = opt + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8u64
+    port_bytes.write_u32_le(mut img, pd, 0x3000u32)?
+    port_bytes.write_u32_le(mut img, pd + 4u64, 13u32 * 12u32)?
+
+    // --- Load Config @ 0x2100 with Guard CF table @ 0x2200 (stride = 5, 2 entries: 0x1300 + non-exec 0x2000) ---
+    let lc = opt + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG * 8u64
+    port_bytes.write_u32_le(mut img, lc, 0x2100u32)?
+    port_bytes.write_u32_le(mut img, lc + 4u64, 0xA0u32)?
+    port_bytes.write_u32_le(mut img, 0x2100u64, 0xA0u32)?
+    port_bytes.write_u64_le(mut img, 0x2180u64, base + 0x2200u64)?
+    port_bytes.write_u64_le(mut img, 0x2188u64, 2u64)?
+    port_bytes.write_u32_le(mut img, 0x2190u64, 0x1000_0400u32)? // extra=1 (stride 5) + FUNCTION_TABLE_PRESENT
+    port_bytes.write_u32_le(mut img, 0x2200u64, 0x1300u32)?
+    img[0x2204u64] = 0x01u8
+    port_bytes.write_u32_le(mut img, 0x2205u64, 0x2000u32)? // non-exec, filtered
+
+    // --- DIR64 pointers @ 0x2300..0x2328 and .reloc block @ 0x4000 ---
+    let ptrs: [u64; 5] = [
+        base + 0x1310u64, // valid
+        base + 0x1320u64, // 0xCC (rejected)
+        base + 0x1328u64, // 0x00 0x00 (rejected)
+        base + 0x1330u64, // invalid 0x06 (rejected)
+        base + 0x2000u64, // non-exec .rdata (rejected)
+    ]
+    for i in 0u64..5u64 {
+        port_bytes.write_u64_le(mut img, 0x2300u64 + i * 8u64, ptrs[i])?
+    }
+    let rd = opt + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_BASERELOC * 8u64
+    port_bytes.write_u32_le(mut img, rd, 0x4000u32)?
+    port_bytes.write_u32_le(mut img, rd + 4u64, 20u32)? // 8 + 6*2 (5 DIR64 + 1 pad)
+    port_bytes.write_u32_le(mut img, 0x4000u64, 0x2000u32)?
+    port_bytes.write_u32_le(mut img, 0x4004u64, 20u32)?
+    for i in 0u64..5u64 {
+        let entry = (pe_image.consts.IMAGE_REL_BASED_DIR64.to_u16() << 12) | (0x300u16 + (i * 8u64).to_u16())
+        port_bytes.write_u16_le(mut img, 0x4008u64 + i * 2u64, entry)?
+    }
+
+    let opts = PrewarmOptions.default()
+    opts.max_closure_depth = 3u32
+    opts.max_intra_pdata_depth = 10u32
+    let extra: [u64; 1] = [base + 0x5000u64]
+    let res = prewarm_pe_bytes("rich.dll", buf.view_of(), .Mapped, .None, extra, opts)?
+
+    // 10 root functions (3 chained excluded from `pdata_functions` and `roots_pdata`).
+    assert res.stats.pdata_functions == 10u64
+    assert res.stats.pdata_chained == 3u64
+    assert res.stats.roots_pdata == 10u64
+    assert res.stats.roots_guard_cf == 1u64
+    assert res.stats.roots_reloc == 1u64
+    assert res.stats.roots_gap_thunk == 4u64
+
+    // Leading 0xCC skip checks.
+    assert has_block(res.image, base + 0x1005u64).is_some()
+    assert has_block(res.image, base + 0x1000u64).is_none()
+    assert has_block(res.image, base + 0x1060u64).is_some()
+    assert has_block(res.image, base + 0x1020u64).is_none()
+    assert has_block(res.image, base + 0x10C1u64).is_none()
+    assert has_block(res.image, base + 0x10E0u64).is_some()
+
+    // CHAININFO: reachable cold 0x1180 compiled via parent's `jz`; unreachable 0x11A0 not seeded.
+    assert has_block(res.image, base + 0x1100u64).is_some()
+    assert has_block(res.image, base + 0x1180u64).is_some()
+    assert has_block(res.image, base + 0x11A0u64).is_none()
+
+    // Boundary clamping: 0x1200 clamped to 5 bytes, does not bleed into 0x1205.
+    assert has_block(res.image, base + 0x1200u64) is .Some(cb) && cb.guest == 5u32
+    assert has_block(res.image, base + 0x1205u64).is_none()
+    // Contiguous chained 0x1220 -> 0x1225 falls through cleanly.
+    assert has_block(res.image, base + 0x1220u64) is .Some(pb) && pb.guest == 5u32
+    assert has_block(res.image, base + 0x1225u64).is_some()
+    // Direct `call` crosses out of .pdata into callee 0x1260.
+    assert has_block(res.image, base + 0x1260u64).is_some()
+    // Cyclic unwind entry still compiled without looping.
+    assert has_block(res.image, base + 0x1280u64).is_some()
+
+    // Extra roots: GuardCF 0x1300, valid DIR64 0x1310 (not 0x1320/0x1328/0x1330), 4-run E9 (not 3-run 0x13A0).
+    assert has_block(res.image, base + 0x1300u64).is_some()
+    assert has_block(res.image, base + 0x1310u64).is_some()
+    assert has_block(res.image, base + 0x1320u64).is_none()
+    assert has_block(res.image, base + 0x1328u64).is_none()
+    assert has_block(res.image, base + 0x1330u64).is_none()
+    assert has_block(res.image, base + 0x1340u64).is_some()
+    assert has_block(res.image, base + 0x1380u64).is_some()
+    assert has_block(res.image, base + 0x13A0u64).is_none()
+    assert has_block(res.image, base + 0x13D0u64).is_none()
+
+    // Depth separation: .pdata chain reaches all 6 blocks (0x1428), leaf stops at depth 3 (0x5018).
+    assert has_block(res.image, base + 0x1428u64).is_some()
+    assert has_block(res.image, base + 0x5018u64).is_some()
+    assert has_block(res.image, base + 0x5020u64).is_none()
+    assert res.image.is_valid()
+
+    // Relocated `.Mapped` PE: TLS callback + GuardCF + DIR64 relocated to `reloc_base` hash and translate cleanly.
+    let reloc_base: u64 = 0x3_0000_0000u64
+    let rbuf = build_rich_mapped_pe(base)?
+    let rimg = rbuf.slice_mut(0u64, rbuf.len())
+    port_bytes.write_bytes(mut rimg, 0x1000u64, [0xB8u8, 42u8, 0u8, 0u8, 0u8, 0xC3u8])?
+    let td = opt + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_TLS * 8u64
+    port_bytes.write_u32_le(mut rimg, td, 0x2400u32)?
+    port_bytes.write_u32_le(mut rimg, td + 4u64, 40u32)?
+    port_bytes.write_u64_le(mut rimg, 0x2418u64, reloc_base + 0x2440u64)?
+    port_bytes.write_u64_le(mut rimg, 0x2440u64, reloc_base + 0x1000u64)?
+    let no_extra: [u64; 0] = []
+    let rres = prewarm_pe_bytes("rel.dll", rbuf.view_of(), .Mapped, .Some(reloc_base), no_extra, PrewarmOptions.default())?
+    assert rres.stats.roots_tls == 1u64
+    assert has_block(rres.image, reloc_base + 0x1000u64).is_some()
+    assert rres.key.image_hash == aot_format.image_hash_pe(rbuf.view_of(), .Base)
 }

@@ -19,7 +19,10 @@ pub const ABI_VERSION: u32 = 1u32
 /// Bumped from `1` to `2` when aligning `AotKey.knobs` with Rust's explicit bit positions
 /// (moving `tso`/`pe_meta`/Blood-only flags off Rust's `0`/`8..=38` slots) and packing
 /// `BlockEnt.insn_count` into record offset 24 bits `16..=31`.
-pub const CACHE_SCHEMA_VERSION: u64 = 2u64
+/// Bumped from `2` to `3` when switching `runner_aot_jit_opts()` to `JitOptions.new_tuned()`,
+/// folding `stack_tso` (`KNOB_BIT_STACK_TSO`) and `ro_base`/`ro_end` (`KNOB_BIT_RO_PLAIN`)
+/// into `encode_jit_knobs` and `compute_codegen_hash_128`.
+pub const CACHE_SCHEMA_VERSION: u64 = 3u64
 
 /// Environment variable overriding the primary writable `.aot` cache directory.
 pub const ENV_AOT_DIR: str = "PORT_AOT_DIR"
@@ -186,36 +189,53 @@ priv fn hash_mode_tag(mode: aot_format.ImageHashMode) -> u64 {
     }
 }
 
-/// Compute a deterministic 64-bit `codegen_hash` binding `aot_format.AOT_CODEGEN_VERSION`,
-/// `aot_format.FORMAT_VERSION`, target ISA/ABI tag, `CACHE_SCHEMA_VERSION`,
-/// `x86_jit.ABI_VERSION`, `x86_cpu.CPU_SIZE_BYTES`, `jit_opts`, and caller `version_salt`.
-pub fn compute_codegen_hash(jit_opts: x86_jit.JitOptions, version_salt: u64) -> u64 {
+/// Compute a deterministic 128-bit `codegen_hash` (`[lo, hi]`) binding
+/// `aot_format.AOT_CODEGEN_VERSION`, `aot_format.FORMAT_VERSION`, target ISA/ABI tag,
+/// `CACHE_SCHEMA_VERSION`, `x86_jit.ABI_VERSION`, `x86_cpu.CPU_SIZE_BYTES`, `jit_opts`
+/// (including `stack_tso` and active `[ro_base, ro_end)`, normalized to `(0, 0)` when
+/// `ro_base >= ro_end`), and caller `version_salt`.
+///
+/// Lane `0` (`lo`) matches `aot_format.finish_codegen_hash` over the same stream so
+/// `compute_codegen_hash` returns `lo` while v7 static descriptors can verify both
+/// `OFF_CODEGEN_HASH_LO` and `OFF_CODEGEN_HASH_HI`.
+pub fn compute_codegen_hash_128(jit_opts: x86_jit.JitOptions, version_salt: u64) -> [u64; 2] {
+    let ro_plain = jit_opts.ro_base < jit_opts.ro_end
+    let ro_lo = if ro_plain { jit_opts.ro_base } else { 0u64 }
+    let ro_hi = if ro_plain { jit_opts.ro_end } else { 0u64 }
     let h = aot_format.codegen_hasher()
     h.bytes(TARGET_ABI_TAG)
     h.word(CACHE_SCHEMA_VERSION)
     h.word(ABI_VERSION.to_u64())
     h.word(x86_jit.ABI_VERSION.to_u64())
     h.word(if jit_opts.tso { 1u64 } else { 0u64 })
+    h.word(if jit_opts.stack_tso { 1u64 } else { 0u64 })
     h.word(if jit_opts.track_last_bits { 1u64 } else { 0u64 })
     h.word(if jit_opts.exact_nan { 1u64 } else { 0u64 })
     h.word(if jit_opts.emit_chain_slots { 1u64 } else { 0u64 })
     h.word(if jit_opts.hw_fpcr { 1u64 } else { 0u64 })
     h.word(if jit_opts.gs_teb { 1u64 } else { 0u64 })
+    h.word(if ro_plain { 1u64 } else { 0u64 })
+    h.word(ro_lo)
+    h.word(ro_hi)
     h.word(version_salt)
-    aot_format.finish_codegen_hash(h, x86_cpu.CPU_SIZE_BYTES, jit_opts.max_insns.to_u64())
+    // Match `aot_format.finish_codegen_hash` trailing word order.
+    h.word(x86_cpu.CPU_SIZE_BYTES)
+    h.word(jit_opts.max_insns.to_u64())
+    h.word(aot_format.FORMAT_VERSION.to_u64())
+    h.finish()
+}
+
+/// Compute a deterministic 64-bit `codegen_hash` (low lane of `compute_codegen_hash_128`).
+pub fn compute_codegen_hash(jit_opts: x86_jit.JitOptions, version_salt: u64) -> u64 {
+    compute_codegen_hash_128(jit_opts, version_salt)[0]
 }
 
 /// Canonical `x86_jit.JitOptions` shared by `port-factory` offline prewarming and
-/// `port-runner` runtime AOT lookup (`hw_fpcr: true`, `gs_teb: true`).
-///
-/// Note: switch the `x86_jit.JitOptions.default()` base to `x86_jit.JitOptions.new_tuned()`
-/// once `x86-jit` exposes `new_tuned()` (and fold any new `JitOptions` fields such as
-/// `stack_tso` and `ro_base`/`ro_end` into `compute_codegen_hash` and `encode_jit_knobs`).
+/// `port-runner` runtime AOT lookup (`x86_jit.JitOptions.new_tuned()`: `tso: true`,
+/// `track_last_bits: false`, `exact_nan: false`, `hw_fpcr: true`, `gs_teb: true`,
+/// `stack_tso: false`).
 pub fn runner_aot_jit_opts() -> x86_jit.JitOptions {
-    let opts = x86_jit.JitOptions.default()
-    opts.hw_fpcr = true
-    opts.gs_teb = true
-    opts
+    x86_jit.JitOptions.new_tuned()
 }
 
 /// Normalize a Windows module filename for cache filenames and lookup keys (ASCII lowercase),
@@ -238,27 +258,38 @@ pub fn pe_meta_hash(headers: pe_image.Headers) -> u64 {
 }
 
 /// Encode `JitOptions`, `ImageHashMode`, and PE layout flag into `AotKey.knobs` using
-/// Rust-aligned explicit bit positions in bits `[38:0]` (`KNOB_BIT_TSO = 15`,
-/// `KNOB_BIT_FAST_NAN = 31`, `KNOB_BIT_LAST_BITS = 32`; leaving `KNOB_BIT_RAS = 0`,
-/// `KNOB_BIT_AOT_PROBE = 27`, `KNOB_BIT_XMM_PIN = 30`, and `KNOB_BIT_LSE2_TRAP = 33` clear)
-/// and folding the full Blood option vector into the 25-bit high digest slice `[63:39]`
-/// (XOR-composable with `aot_format.mix_lse2_digest`, matching Rust `aot_knob_bits`).
+/// Rust-aligned explicit bit positions in bits `[38:0]` (`KNOB_BIT_RO_PLAIN = 3`,
+/// `KNOB_BIT_TSO = 15`, `KNOB_BIT_STACK_TSO = 16`, `KNOB_BIT_FAST_NAN = 31`,
+/// `KNOB_BIT_LAST_BITS = 32`; leaving `KNOB_BIT_RAS = 0`, `KNOB_BIT_AOT_PROBE = 27`,
+/// `KNOB_BIT_XMM_PIN = 30`, and `KNOB_BIT_LSE2_TRAP = 33` clear) and folding the full
+/// Blood option vector (including active `ro_base`/`ro_end`, normalized to `(0, 0)` when
+/// `ro_base >= ro_end`) into the 25-bit high digest slice `[63:39]` (XOR-composable with
+/// `aot_format.mix_lse2_digest`, matching Rust `aot_knob_bits`).
 pub fn encode_jit_knobs(
     jit_opts: x86_jit.JitOptions,
     mode: aot_format.ImageHashMode,
     is_file_layout: bool,
 ) -> u64 {
+    let ro_plain = jit_opts.ro_base < jit_opts.ro_end
+    let ro_lo = if ro_plain { jit_opts.ro_base } else { 0u64 }
+    let ro_hi = if ro_plain { jit_opts.ro_end } else { 0u64 }
     let low: u64 = 0u64
+    if ro_plain { low |= 1u64 << aot_format.KNOB_BIT_RO_PLAIN }
     if jit_opts.tso { low |= 1u64 << aot_format.KNOB_BIT_TSO }
+    if jit_opts.stack_tso { low |= 1u64 << aot_format.KNOB_BIT_STACK_TSO }
     if !jit_opts.exact_nan { low |= 1u64 << aot_format.KNOB_BIT_FAST_NAN }
     if jit_opts.track_last_bits { low |= 1u64 << aot_format.KNOB_BIT_LAST_BITS }
     let h = aot_format.H128.new(JIT_KNOB_DOMAIN)
     h.word(if jit_opts.tso { 1u64 } else { 0u64 })
+    h.word(if jit_opts.stack_tso { 1u64 } else { 0u64 })
     h.word(if jit_opts.track_last_bits { 1u64 } else { 0u64 })
     h.word(if jit_opts.exact_nan { 1u64 } else { 0u64 })
     h.word(if jit_opts.emit_chain_slots { 1u64 } else { 0u64 })
     h.word(if jit_opts.hw_fpcr { 1u64 } else { 0u64 })
     h.word(if jit_opts.gs_teb { 1u64 } else { 0u64 })
+    h.word(if ro_plain { 1u64 } else { 0u64 })
+    h.word(ro_lo)
+    h.word(ro_hi)
     h.word(jit_opts.max_insns.to_u64())
     h.word(hash_mode_tag(mode))
     h.word(if is_file_layout { 1u64 } else { 0u64 })

@@ -11,8 +11,16 @@
 /// Performs zero filesystem or `MAP_JIT` operations (`caps: []`, no effects).
 namespace x86_aot_cache
 
-/// Default BFS static CFG closure depth from each root.
+/// Default BFS static CFG closure depth from each root (`.pdata`-less leaf functions
+/// and raw `prewarm_code` slices).
 pub const DEFAULT_MAX_CLOSURE_DEPTH: u32 = 128u32
+
+/// Default intra-function BFS static CFG closure depth inside a `.pdata` function
+/// (including its `UNW_FLAG_CHAININFO` fragments).
+pub const DEFAULT_MAX_INTRA_PDATA_DEPTH: u32 = 1024u32
+
+/// Maximum leading `0xCC` (`int3`) padding bytes skipped at a `.pdata` `begin_rva`.
+pub const MAX_LEADING_INT3_SKIP: u32 = 64u32
 
 /// Default maximum compiled blocks emitted in one prewarm pass.
 pub const DEFAULT_MAX_BLOCKS: u64 = 65_536u64
@@ -27,6 +35,13 @@ pub const DEFAULT_MAX_SKIPPED_RECORDS: u64 = 4096u64
 /// Maximum number of `ip`-sorted blocks scheduled together in one layout chunk.
 priv const LAYOUT_CHUNK_BLOCKS: u64 = 256u64
 
+priv const UNW_FLAG_CHAININFO: u8 = 0x04u8
+priv const MAX_UNWIND_CHAIN_HOPS: u32 = 32u32
+priv const GUARD_CF_FUNCTION_TABLE_PRESENT: u32 = 0x0000_0400u32
+priv const GUARD_CF_LONGJUMP_TABLE_PRESENT: u32 = 0x0001_0000u32
+priv const MIN_E9_RUN: u64 = 4u64
+priv const MAX_EXTRA_ROOTS: u64 = 4_000_000u64
+
 /// Origin of a discovered seed root.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum RootSource {
@@ -34,6 +49,9 @@ pub enum RootSource {
     Export
     Pdata
     TlsCallback
+    GuardCf
+    Reloc
+    GapThunk
     Explicit
 }
 
@@ -42,6 +60,9 @@ pub struct PrewarmOptions {
     pub jit: x86_jit.JitOptions
     pub max_block_bytes: u32
     pub max_closure_depth: u32
+    /// Maximum intra-function BFS depth within a `.pdata` function (effective limit is
+    /// `max(max_closure_depth, max_intra_pdata_depth)`).
+    pub max_intra_pdata_depth: u32 = DEFAULT_MAX_INTRA_PDATA_DEPTH
     pub max_blocks: u64
     pub max_host_code_bytes: u64
     pub max_skipped_records: u64
@@ -60,12 +81,14 @@ pub struct PrewarmOptions {
 }
 
 /// Default `PrewarmOptions` (`x86_jit.JitOptions.default()`, `standard_stub_offs()`,
-/// depth `128`, `65_536` max blocks, `schedule_layout: true`, `continue_after_bailout: true`).
+/// leaf depth `128`, intra-`.pdata` depth `1024`, `65_536` max blocks,
+/// `schedule_layout: true`, `continue_after_bailout: true`).
 pub fn PrewarmOptions.default() -> PrewarmOptions {
     PrewarmOptions {
         jit: x86_jit.JitOptions.default()
         max_block_bytes: x86_jit.DEFAULT_MAX_BLOCK_BYTES
         max_closure_depth: DEFAULT_MAX_CLOSURE_DEPTH
+        max_intra_pdata_depth: DEFAULT_MAX_INTRA_PDATA_DEPTH
         max_blocks: DEFAULT_MAX_BLOCKS
         max_host_code_bytes: DEFAULT_MAX_HOST_CODE_BYTES
         max_skipped_records: DEFAULT_MAX_SKIPPED_RECORDS
@@ -106,8 +129,12 @@ pub struct PrewarmStats {
     pub roots_export: u64 = 0u64
     pub roots_pdata: u64 = 0u64
     pub roots_tls: u64 = 0u64
+    pub roots_guard_cf: u64 = 0u64
+    pub roots_reloc: u64 = 0u64
+    pub roots_gap_thunk: u64 = 0u64
     pub roots_explicit: u64 = 0u64
     pub pdata_functions: u64 = 0u64
+    pub pdata_chained: u64 = 0u64
     pub blocks_visited: u64 = 0u64
     pub blocks_compiled: u64 = 0u64
     pub blocks_skipped: u64 = 0u64
@@ -149,6 +176,13 @@ priv struct SeedRoot {
 }
 
 @derive(Copy)
+priv struct PdataRange {
+    begin_rva: u32
+    end_rva: u32
+    root_rva: u32
+}
+
+@derive(Copy)
 priv struct QueueItem {
     va: u64
     depth: u32
@@ -164,8 +198,33 @@ priv fn source_rank(s: RootSource) -> u32 {
         .Export => 1u32
         .Pdata => 2u32
         .TlsCallback => 3u32
-        .Explicit => 4u32
+        .GuardCf => 4u32
+        .Reloc => 5u32
+        .GapThunk => 6u32
+        .Explicit => 7u32
     }
+}
+
+priv fn find_pdata_range(pdata: [PdataRange], rva: u64) -> Option<PdataRange> {
+    if pdata.is_empty() || rva > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let rva32 = rva.to_u32()
+    let lo: u64 = 0u64
+    let hi = pdata.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if pdata[mid].begin_rva <= rva32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    let pr = pdata[lo - 1u64]
+    if rva32 < pr.end_rva { .Some(pr) } else { .None }
 }
 
 priv fn validate_prewarm_opts(opts: PrewarmOptions) fails { AotCacheError } {
@@ -209,15 +268,65 @@ priv fn find_span_idx(spans: [CodeSpan], rva: u64) -> Option<u64> {
     }
 }
 
-priv fn is_in_spans(spans: [CodeSpan], base_va: u64, va: u64) -> bool {
-    if va < base_va {
+priv fn read_span_byte(data: [u8], spans: [CodeSpan], rva: u64) -> Option<u8> {
+    let .Some(si) = find_span_idx(spans, rva) else { return .None }
+    let sp = spans[si]
+    let off = sp.data_off + (rva - sp.rva_start)
+    if off < data.len() { .Some(data[off]) } else { .None }
+}
+
+/// Return `true` iff `rva` lies in an executable span, does not start with `0xCC` (`int3`)
+/// or `[0x00, 0x00]` (`add [rax], al`) padding, and decodes as a single valid non-trap x86-64
+/// instruction via `x86_decode_ext.decode_ir`.
+priv fn is_plausible_code_entry(
+    data: [u8],
+    spans: [CodeSpan],
+    base_va: u64,
+    rva: u64,
+) -> bool {
+    let .Some(si) = find_span_idx(spans, rva) else { return false }
+    let sp = spans[si]
+    let off = sp.data_off + (rva - sp.rva_start)
+    let span_end = sp.data_off + (sp.rva_end - sp.rva_start)
+    if off >= span_end || span_end > data.len() {
         return false
+    }
+    let avail = std.num.min(span_end - off, 15u64)
+    if avail == 0u64 {
+        return false
+    }
+    let b0 = data[off]
+    if b0 == 0xCCu8 {
+        return false
+    }
+    if b0 == 0x00u8 && avail >= 2u64 && data[off + 1u64] == 0x00u8 {
+        return false
+    }
+    let .Ok(ip) = try port_bytes.checked_add_u64(base_va, rva) else {
+        return false
+    }
+    match move x86_decode_ext.decode_ir(data[off..(off + avail)], ip) {
+        .Ok(ins) => {
+            ins.len > 0u8
+                && ins.len.to_u64() <= avail
+                && ins.mnemonic != .Invalid
+                && ins.mnemonic != .Int3
+                && ins.mnemonic != .Ud2
+                && ins.mnemonic != .Hlt
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn va_to_exec_rva(spans: [CodeSpan], base_va: u64, va: u64) -> Option<u64> {
+    if va == 0u64 || va < base_va {
+        return .None
     }
     let rva = va - base_va
     if rva > std.u32.MAX.to_u64() {
-        return false
+        return .None
     }
-    find_span_idx(spans, rva).is_some()
+    if find_span_idx(spans, rva).is_some() { .Some(rva) } else { .None }
 }
 
 priv fn record_skip(
@@ -312,20 +421,101 @@ priv fn enqueue_if_new(
     }
 }
 
-priv fn enqueue_successor(
+priv fn enqueue_intra_edge(
     spans: [CodeSpan],
+    pdata: [PdataRange],
     base_va: u64,
+    cur_root: Option<u32>,
     target: u64,
     next_depth: u32,
     mut visited: Set<u64>,
     mut queue: Vec<QueueItem>,
 ) {
-    if target == 0u64 {
+    let .Some(dst_rva) = va_to_exec_rva(spans, base_va, target) else {
         return
     }
-    if is_in_spans(spans, base_va, target) {
-        let _ = enqueue_if_new(mut visited, mut queue, target, next_depth)
+    if !pdata.is_empty() {
+        let dst_root: Option<u32> = match find_pdata_range(pdata, dst_rva) {
+            .Some(pr) => .Some(pr.root_rva)
+            .None => .None
+        }
+        // Keep intra-function fallthrough and conditional edges within the same `.pdata`
+        // root (allowing contiguous/split `UNW_FLAG_CHAININFO` fragments, blocking edges
+        // that leave `[begin_rva, end_rva)` into another function or `.pdata`-less space).
+        if dst_root != cur_root {
+            return
+        }
     }
+    let _ = enqueue_if_new(mut visited, mut queue, target, next_depth)
+}
+
+priv fn enqueue_direct_branch_edge(
+    data: [u8],
+    spans: [CodeSpan],
+    pdata: [PdataRange],
+    base_va: u64,
+    cur_root: Option<u32>,
+    target: u64,
+    next_depth: u32,
+    mut visited: Set<u64>,
+    mut queue: Vec<QueueItem>,
+) {
+    let .Some(dst_rva) = va_to_exec_rva(spans, base_va, target) else {
+        return
+    }
+    let edge_depth = next_depth
+    if !pdata.is_empty() {
+        let dst_root: Option<u32> = match find_pdata_range(pdata, dst_rva) {
+            .Some(pr) => .Some(pr.root_rva)
+            .None => .None
+        }
+        if dst_root != cur_root {
+            if cur_root.is_some() && dst_root.is_none()
+                && is_plausible_code_entry(data, spans, base_va, dst_rva)
+            {
+                // Tail-jump from a `.pdata` function into a `.pdata`-less leaf helper:
+                // start a fresh leaf depth budget.
+                edge_depth = 0u32
+            } else if cur_root.is_none() && dst_root.is_some() {
+                // Jump from a `.pdata`-less thunk (e.g. ILT gap thunk) into a `.pdata` function.
+                edge_depth = 0u32
+            } else {
+                return
+            }
+        }
+    }
+    let _ = enqueue_if_new(mut visited, mut queue, target, edge_depth)
+}
+
+priv fn enqueue_call_edge(
+    spans: [CodeSpan],
+    pdata: [PdataRange],
+    base_va: u64,
+    cur_root: Option<u32>,
+    target: u64,
+    cur_depth: u32,
+    leaf_limit: u32,
+    mut visited: Set<u64>,
+    mut queue: Vec<QueueItem>,
+) {
+    let .Some(dst_rva) = va_to_exec_rva(spans, base_va, target) else {
+        return
+    }
+    let dst_root: Option<u32> = match find_pdata_range(pdata, dst_rva) {
+        .Some(pr) => .Some(pr.root_rva)
+        .None => .None
+    }
+    let edge_depth: u32 = if cur_root.is_none() && dst_root.is_none() {
+        if cur_depth >= leaf_limit {
+            return
+        }
+        cur_depth + 1u32
+    } else {
+        // Crossing into a `.pdata` callee (or calling a leaf from inside a `.pdata` function)
+        // starts a new function with a fresh depth budget.
+        0u32
+    }
+    let _ = enqueue_if_new(mut visited, mut queue, target, edge_depth)
 }
 
 priv fn find_ip_in_order(
@@ -638,8 +828,10 @@ priv fn prewarm_spans(
     data: [u8],
     base_va: u64,
     spans: [CodeSpan],
+    pdata: [PdataRange],
     mut seeds: Vec<SeedRoot>,
     pdata_functions: u64,
+    pdata_chained: u64,
     opts: PrewarmOptions,
 ) -> PrewarmResult fails { AotCacheError } {
     validate_name_component(name)?
@@ -657,7 +849,7 @@ priv fn prewarm_spans(
         }
     }
 
-    let stats = PrewarmStats { pdata_functions }
+    let stats = PrewarmStats { pdata_functions, pdata_chained }
     let skipped: Vec<SkippedBlock> = []
     let visited: Set<u64> = Set.new()
     let queue: Vec<QueueItem> = []
@@ -671,11 +863,16 @@ priv fn prewarm_spans(
                 .Export => stats.roots_export += 1u64
                 .Pdata => stats.roots_pdata += 1u64
                 .TlsCallback => stats.roots_tls += 1u64
+                .GuardCf => stats.roots_guard_cf += 1u64
+                .Reloc => stats.roots_reloc += 1u64
+                .GapThunk => stats.roots_gap_thunk += 1u64
                 .Explicit => stats.roots_explicit += 1u64
             }
         }
     }
 
+    let leaf_limit = opts.max_closure_depth
+    let intra_limit = std.num.max(opts.max_closure_depth, opts.max_intra_pdata_depth)
     let compiled: Vec<x86_jit.CompiledBlock> = []
     let emitted_code_bytes: u64 = 0u64
     let head: u64 = 0u64
@@ -699,13 +896,23 @@ priv fn prewarm_spans(
             continue
         }
         let sp = spans[si]
+        let span_rva_end = sp.rva_end
+        let cur_root: Option<u32> = .None
+        if find_pdata_range(pdata, rva) is .Some(pr) {
+            cur_root = .Some(pr.root_rva)
+            let pr_end = pr.end_rva.to_u64()
+            if pr_end < span_rva_end {
+                span_rva_end = pr_end
+            }
+        }
         let slice_start = sp.data_off + (rva - sp.rva_start)
-        let slice_end = sp.data_off + (sp.rva_end - sp.rva_start)
+        let slice_end = sp.data_off + (span_rva_end - sp.rva_start)
         if slice_start >= slice_end || slice_end > data.len() {
             record_skip(mut stats, mut skipped, opts.max_skipped_records, va, .OutsideExecutableRange)
             continue
         }
         let slice = data[slice_start..slice_end]
+        let cur_limit = if cur_root.is_some() { intra_limit } else { leaf_limit }
 
         let insns = match (try decode_slice_block(slice, va, opts.jit.max_insns, opts.max_block_bytes)) {
             .Ok(v) => move v
@@ -736,13 +943,23 @@ priv fn prewarm_spans(
             }
             .Ok(.Bailout { at_rip, reason }) => {
                 record_skip(mut stats, mut skipped, opts.max_skipped_records, at_rip, .Bailout(reason))
-                if opts.continue_after_bailout && item.depth < opts.max_closure_depth {
+                if opts.continue_after_bailout && item.depth < cur_limit {
                     let nd = item.depth + 1u32
                     if (first_flow == .Next || first_flow == .Call) && first_next > first_ip {
-                        enqueue_successor(spans, base_va, first_next, nd, mut visited, mut queue)
+                        enqueue_intra_edge(spans, pdata, base_va, cur_root, first_next, nd, mut visited, mut queue)
                     }
                     if first_call_target != 0u64 {
-                        enqueue_successor(spans, base_va, first_call_target, nd, mut visited, mut queue)
+                        enqueue_call_edge(
+                            spans,
+                            pdata,
+                            base_va,
+                            cur_root,
+                            first_call_target,
+                            item.depth,
+                            leaf_limit,
+                            mut visited,
+                            mut queue,
+                        )
                     }
                 }
                 continue
@@ -765,22 +982,78 @@ priv fn prewarm_spans(
                 stats.insns_compiled += block.insn_count.to_u64()
                 stats.guest_bytes_compiled += block.guest_bytes.to_u64()
 
-                if item.depth < opts.max_closure_depth {
+                if item.depth < cur_limit {
                     let nd = item.depth + 1u32
                     match block.exit_reason {
                         .Fallthrough => {
-                            enqueue_successor(spans, base_va, block.next_rip, nd, mut visited, mut queue)
+                            enqueue_intra_edge(
+                                spans,
+                                pdata,
+                                base_va,
+                                cur_root,
+                                block.next_rip,
+                                nd,
+                                mut visited,
+                                mut queue,
+                            )
                         }
                         .DirectBranch => {
-                            enqueue_successor(spans, base_va, block.branch_target, nd, mut visited, mut queue)
+                            enqueue_direct_branch_edge(
+                                data,
+                                spans,
+                                pdata,
+                                base_va,
+                                cur_root,
+                                block.branch_target,
+                                nd,
+                                mut visited,
+                                mut queue,
+                            )
                         }
                         .CondBranch => {
-                            enqueue_successor(spans, base_va, block.next_rip, nd, mut visited, mut queue)
-                            enqueue_successor(spans, base_va, block.branch_target, nd, mut visited, mut queue)
+                            enqueue_intra_edge(
+                                spans,
+                                pdata,
+                                base_va,
+                                cur_root,
+                                block.next_rip,
+                                nd,
+                                mut visited,
+                                mut queue,
+                            )
+                            enqueue_intra_edge(
+                                spans,
+                                pdata,
+                                base_va,
+                                cur_root,
+                                block.branch_target,
+                                nd,
+                                mut visited,
+                                mut queue,
+                            )
                         }
                         .Call => {
-                            enqueue_successor(spans, base_va, block.next_rip, nd, mut visited, mut queue)
-                            enqueue_successor(spans, base_va, block.branch_target, nd, mut visited, mut queue)
+                            enqueue_intra_edge(
+                                spans,
+                                pdata,
+                                base_va,
+                                cur_root,
+                                block.next_rip,
+                                nd,
+                                mut visited,
+                                mut queue,
+                            )
+                            enqueue_call_edge(
+                                spans,
+                                pdata,
+                                base_va,
+                                cur_root,
+                                block.branch_target,
+                                item.depth,
+                                leaf_limit,
+                                mut visited,
+                                mut queue,
+                            )
                         }
                         _ => {}
                     }
@@ -829,7 +1102,8 @@ pub fn prewarm_code(
     if seeds.is_empty() && opts.seed_base_if_empty && !code.is_empty() {
         seeds.push(SeedRoot { va: base_va, source: .Explicit })
     }
-    prewarm_spans(name, key, code, base_va, spans.view_of(), mut seeds, 0u64, opts)?
+    let empty_pdata: [PdataRange; 0] = []
+    prewarm_spans(name, key, code, base_va, spans.view_of(), empty_pdata, mut seeds, 0u64, 0u64, opts)?
 }
 
 priv fn build_pe_exec_spans(pe: pe_image.Pe) -> Vec<CodeSpan> {
@@ -873,9 +1147,407 @@ priv fn push_rva_seed(mut seeds: Vec<SeedRoot>, base_va: u64, rva: u32, source: 
     }
 }
 
+priv fn resolve_pe_va_to_rva(pe: pe_image.Pe, mapped_base: Option<u64>, va: u64) -> Option<u32> {
+    let img_limit = if pe.layout() == .Mapped {
+        std.num.min(pe.headers.size_of_image.to_u64(), pe.data().len())
+    } else {
+        pe.headers.size_of_image.to_u64()
+    }
+    if img_limit == 0u64 {
+        return .None
+    }
+    if pe.layout() == .Mapped {
+        if mapped_base is .Some(mb) && mb != 0u64 && va >= mb {
+            let rel = va - mb
+            if rel < img_limit && rel <= std.u32.MAX.to_u64() {
+                return .Some(rel.to_u32())
+            }
+        }
+    }
+    let pref = pe.headers.image_base
+    if pref != 0u64 && va >= pref {
+        let rel = va - pref
+        if rel < img_limit && rel <= std.u32.MAX.to_u64() {
+            return .Some(rel.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn pe_avail_at_rva(pe: pe_image.Pe, rva: u32) -> Option<(u64, u64)> {
+    let .Some(off) = pe.rva_to_offset(rva) else { return .None }
+    let data_len = pe.data().len()
+    if off >= data_len {
+        return .None
+    }
+    let buf_avail = data_len - off
+    if pe.layout() == .Mapped {
+        return .Some((off, buf_avail))
+    }
+    if rva < pe.headers.size_of_headers {
+        let hdr_avail = (pe.headers.size_of_headers - rva).to_u64()
+        return .Some((off, std.num.min(buf_avail, hdr_avail)))
+    }
+    if pe.section_for_rva(rva) is .Some(sec) {
+        let delta = rva - sec.rva
+        if delta < sec.raw_size {
+            let sec_avail = (sec.raw_size - delta).to_u64()
+            return .Some((off, std.num.min(buf_avail, sec_avail)))
+        }
+    }
+    .None
+}
+
+/// Skip up to `MAX_LEADING_INT3_SKIP` (64) contiguous leading `0xCC` (`int3`) padding bytes
+/// at the start of `[begin_rva, end_rva)`. Returns `begin_rva` unchanged if no non-`0xCC`
+/// byte is found within the cap or inside `[begin_rva, end_rva)`.
+priv fn skip_leading_int3(data: [u8], spans: [CodeSpan], begin_rva: u32, end_rva: u32) -> u32 {
+    let rva = begin_rva
+    let lim = std.num.min(end_rva, std.u32.saturating_add(begin_rva, MAX_LEADING_INT3_SKIP))
+    while rva < lim {
+        let .Some(b) = read_span_byte(data, spans, rva.to_u64()) else {
+            return begin_rva
+        }
+        if b != 0xCCu8 {
+            return rva
+        }
+        rva += 1u32
+    }
+    if rva < end_rva {
+        if read_span_byte(data, spans, rva.to_u64()) is .Some(b) && b != 0xCCu8 {
+            return rva
+        }
+    }
+    begin_rva
+}
+
+priv fn resolve_pdata_root(pe: pe_image.Pe, rf: pe_image.RuntimeFunction) -> u32 {
+    let root = rf.begin_rva
+    let ui = rf.unwind_rva
+    let hops: u32 = 0u32
+    while ui != 0u32 {
+        hops += 1u32
+        if hops > MAX_UNWIND_CHAIN_HOPS {
+            return rf.begin_rva
+        }
+        let next_rva: u32 = if (ui & 1u32) != 0u32 {
+            // `RUNTIME_FUNCTION_INDIRECT`: bit 0 tags the RVA of the target `RUNTIME_FUNCTION`.
+            ui & (std.u32.MAX ^ 1u32)
+        } else {
+            let .Ok(uhdr) = try pe.bytes_at(ui, 4u64) else {
+                return rf.begin_rva
+            }
+            let .Some(info) = pe_image.UnwindInfoHeader.parse(uhdr) else {
+                return rf.begin_rva
+            }
+            if (info.flags & UNW_FLAG_CHAININFO) == 0u8 {
+                break
+            }
+            // Chained parent `RUNTIME_FUNCTION` follows the even-padded `UNWIND_CODE` array.
+            let padded_codes = (info.count_of_codes.to_u64() + 1u64) & (std.u64.MAX ^ 1u64)
+            let off = ui.to_u64() + 4u64 + padded_codes * 2u64
+            if off > std.u32.MAX.to_u64() {
+                return rf.begin_rva
+            }
+            off.to_u32()
+        }
+        let .Ok(parent_bytes) = try pe.bytes_at(next_rva, 12u64) else {
+            return rf.begin_rva
+        }
+        let b2 = std.bytes.load_u32_le(parent_bytes, 0u64)
+        let u2 = std.bytes.load_u32_le(parent_bytes, 8u64)
+        if b2 == 0u32 {
+            return rf.begin_rva
+        }
+        root = b2
+        ui = u2
+    }
+    root
+}
+
+priv fn collect_tls_callback_rvas(
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+) -> Vec<u32> fails { AotCacheError } {
+    if pe.layout() == .Mapped {
+        if mapped_base is .Some(mb) && mb != pe.headers.image_base {
+            let tls_opt = try {
+                pe.tls()?
+            } catch {
+                e => fail .Pe(e)
+            }
+            let .Some(tls) = tls_opt else { return [] }
+            if tls.callbacks_va == 0u64 {
+                return []
+            }
+            let .Some(arr_rva) = resolve_pe_va_to_rva(pe, mapped_base, tls.callbacks_va) else {
+                return []
+            }
+            let out: Vec<u32> = []
+            let i: u64 = 0u64
+            while i < 4096u64 {
+                let slot_off = arr_rva.to_u64() + i * 8u64
+                if slot_off > std.u32.MAX.to_u64() {
+                    break
+                }
+                let .Ok(cb) = try pe.u64_at(slot_off.to_u32()) else {
+                    break
+                }
+                if cb == 0u64 {
+                    break
+                }
+                if resolve_pe_va_to_rva(pe, mapped_base, cb) is .Some(rva) {
+                    out.push(rva)
+                }
+                i += 1u64
+            }
+            return out
+        }
+    }
+    try {
+        pe.tls_callback_rvas()?
+    } catch {
+        e => fail .Pe(e)
+    }
+}
+
+priv fn collect_cfg_table(
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+    spans: [CodeSpan],
+    base_va: u64,
+    tbl_va: u64,
+    count: u64,
+    stride: u64,
+    mut seeds: Vec<SeedRoot>,
+) {
+    if tbl_va == 0u64 || count == 0u64 || stride < 4u64 {
+        return
+    }
+    let .Some(tbl_rva) = resolve_pe_va_to_rva(pe, mapped_base, tbl_va) else {
+        return
+    }
+    let .Some((off, avail)) = pe_avail_at_rva(pe, tbl_rva) else {
+        return
+    }
+    let max_fit = avail / stride
+    let n = std.num.min(std.num.min(count, max_fit), MAX_EXTRA_ROOTS)
+    let data = pe.data()
+    for i in 0u64..n {
+        let rva = std.bytes.load_u32_le(data, off + i * stride)
+        if rva != 0u32 && find_span_idx(spans, rva.to_u64()).is_some() {
+            push_rva_seed(mut seeds, base_va, rva, .GuardCf)
+        }
+    }
+}
+
+priv fn collect_guard_cf_roots(
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+    spans: [CodeSpan],
+    base_va: u64,
+    mut seeds: Vec<SeedRoot>,
+) {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+    if dir.rva == 0u32 {
+        return
+    }
+    let .Ok(lc_size) = try pe.u32_at(dir.rva) else {
+        return
+    }
+    if lc_size < 0x94u32 {
+        return
+    }
+    let .Ok(flags_rva) = try port_bytes.checked_add_u32(dir.rva, 0x90u32) else {
+        return
+    }
+    let .Ok(guard_flags) = try pe.u32_at(flags_rva) else {
+        return
+    }
+    if (guard_flags & GUARD_CF_FUNCTION_TABLE_PRESENT) != 0u32 {
+        let .Ok(tbl_field) = try port_bytes.checked_add_u32(dir.rva, 0x80u32) else {
+            return
+        }
+        let .Ok(cnt_field) = try port_bytes.checked_add_u32(dir.rva, 0x88u32) else {
+            return
+        }
+        if (try pe.u64_at(tbl_field)) is .Ok(tbl_va) && (try pe.u64_at(cnt_field)) is .Ok(count) {
+            let extra = ((guard_flags >> 28) & 0xFu32).to_u64()
+            collect_cfg_table(pe, mapped_base, spans, base_va, tbl_va, count, 4u64 + extra, mut seeds)
+        }
+    }
+    if lc_size >= 0xC0u32 && (guard_flags & GUARD_CF_LONGJUMP_TABLE_PRESENT) != 0u32 {
+        let .Ok(tbl_field) = try port_bytes.checked_add_u32(dir.rva, 0xB0u32) else {
+            return
+        }
+        let .Ok(cnt_field) = try port_bytes.checked_add_u32(dir.rva, 0xB8u32) else {
+            return
+        }
+        if (try pe.u64_at(tbl_field)) is .Ok(tbl_va) && (try pe.u64_at(cnt_field)) is .Ok(count) {
+            collect_cfg_table(pe, mapped_base, spans, base_va, tbl_va, count, 4u64, mut seeds)
+        }
+    }
+}
+
+priv fn collect_dir64_reloc_roots(
+    pe: pe_image.Pe,
+    mapped_base: Option<u64>,
+    spans: [CodeSpan],
+    base_va: u64,
+    mut seeds: Vec<SeedRoot>,
+) {
+    if spans.is_empty() || base_va == 0u64 {
+        return
+    }
+    let data = pe.data()
+    let added: u64 = 0u64
+    let res = try pe.try_for_each_relocation { rel =>
+        if rel.kind != pe_image.consts.IMAGE_REL_BASED_DIR64 {
+            return true
+        }
+        if (try pe.u64_at(rel.rva)) is .Ok(target_va) {
+            if resolve_pe_va_to_rva(pe, mapped_base, target_va) is .Some(target_rva) {
+                if target_rva != 0u32
+                    && is_plausible_code_entry(data, spans, base_va, target_rva.to_u64())
+                {
+                    push_rva_seed(mut seeds, base_va, target_rva, .Reloc)
+                    added += 1u64
+                    if added >= MAX_EXTRA_ROOTS {
+                        return false
+                    }
+                }
+            }
+        }
+        true
+    }
+    if res.is_err() {
+        return
+    }
+}
+
+priv fn collect_pdata_gap_thunk_roots(
+    data: [u8],
+    spans: [CodeSpan],
+    pdata: [PdataRange],
+    base_va: u64,
+    mut seeds: Vec<SeedRoot>,
+) {
+    if spans.is_empty() {
+        return
+    }
+    // Merge sorted `.pdata` ranges so uncovered executable gaps are found in O(P + S).
+    let merged: Vec<(u64, u64)> = Vec.with_capacity(pdata.len())
+    for i in 0u64..pdata.len() {
+        let b = pdata[i].begin_rva.to_u64()
+        let e = pdata[i].end_rva.to_u64()
+        if b >= e {
+            continue
+        }
+        if !merged.is_empty() {
+            let last = merged.len() - 1u64
+            if b <= merged[last].1 {
+                if e > merged[last].1 {
+                    merged[last] = (merged[last].0, e)
+                }
+                continue
+            }
+        }
+        merged.push((b, e))
+    }
+
+    let added: u64 = 0u64
+    let m_len = merged.len()
+    for si in 0u64..spans.len() {
+        let sp = spans[si]
+        let sec_lo = sp.rva_start
+        let sec_hi = std.num.min(sp.rva_end, std.u32.MAX.to_u64())
+        if sec_lo >= sec_hi || sp.data_off + (sec_hi - sec_lo) > data.len() {
+            continue
+        }
+        let gaps: Vec<(u64, u64)> = []
+        let cur = sec_lo
+        let lo: u64 = 0u64
+        let hi = m_len
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if merged[mid].1 <= sec_lo {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        let mi = lo
+        while mi < m_len {
+            let (pb, pe_end) = merged[mi]
+            if pb >= sec_hi {
+                break
+            }
+            if pb > cur {
+                gaps.push((cur, std.num.min(pb, sec_hi)))
+            }
+            let clamped = std.num.min(pe_end, sec_hi)
+            if clamped > cur {
+                cur = clamped
+            }
+            mi += 1u64
+        }
+        if cur < sec_hi {
+            gaps.push((cur, sec_hi))
+        }
+
+        for gi in 0u64..gaps.len() {
+            let (g_start, g_end) = gaps[gi]
+            let glen = g_end - g_start
+            if glen < MIN_E9_RUN * 5u64 {
+                continue
+            }
+            let base_off = sp.data_off + (g_start - sp.rva_start)
+            let i: u64 = 0u64
+            while i + MIN_E9_RUN * 5u64 <= glen {
+                if data[base_off + i] == 0xE9u8 {
+                    let run: u64 = 0u64
+                    let j = i
+                    while j + 5u64 <= glen && data[base_off + j] == 0xE9u8 {
+                        let rel = std.bytes.load_u32_le(data, base_off + j + 1u64).to_i32().to_i64()
+                        let entry_rva = g_start + j
+                        let tgt_signed = (entry_rva + 5u64).to_i64() + rel
+                        if tgt_signed <= 0i64 {
+                            break
+                        }
+                        let tgt_rva = tgt_signed.to_u64()
+                        if tgt_rva == entry_rva || find_span_idx(spans, tgt_rva).is_none() {
+                            break
+                        }
+                        run += 1u64
+                        j += 5u64
+                    }
+                    if run >= MIN_E9_RUN {
+                        for k in 0u64..run {
+                            let rva = g_start + i + k * 5u64
+                            if rva <= std.u32.MAX.to_u64() {
+                                push_rva_seed(mut seeds, base_va, rva.to_u32(), .GapThunk)
+                                added += 1u64
+                                if added >= MAX_EXTRA_ROOTS {
+                                    return
+                                }
+                            }
+                        }
+                        i = j
+                        continue
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
 /// Offline-prewarm a parsed PE32+ image (file or mapped layout) into a `.aot` v9 image.
 /// Discovers roots from `headers.entry_rva`, non-forwarder exports, `.pdata`
-/// `RUNTIME_FUNCTION` entries, TLS callbacks, and `extra_roots`.
+/// `RUNTIME_FUNCTION` entries (skipping up to 64 leading `0xCC` bytes and merging
+/// `UNW_FLAG_CHAININFO` / indirect fragments under their root function), TLS callbacks,
+/// Load Config Guard CF tables, plausible `DIR64` base-relocation code targets,
+/// `.pdata`-gap contiguous `0xE9` ILT jump-thunk runs, and `extra_roots`.
 pub fn prewarm_pe(
     name: str,
     pe: pe_image.Pe,
@@ -886,6 +1558,7 @@ pub fn prewarm_pe(
     let base_va = mapped_base ?? pe.headers.image_base
     let key = module_key_for_pe(pe, mapped_base, opts.jit, opts.hash_mode, opts.version_salt, opts.lse2_digest)
     let spans = build_pe_exec_spans(pe)
+    let data = pe.data()
     let seeds: Vec<SeedRoot> = []
 
     push_rva_seed(mut seeds, base_va, pe.headers.entry_rva, .EntryPoint)
@@ -906,27 +1579,54 @@ pub fn prewarm_pe(
     } catch {
         e => fail .Pe(e)
     }
+    let pdata: Vec<PdataRange> = Vec.with_capacity(rfs.len())
+    let pdata_functions: u64 = 0u64
+    let pdata_chained: u64 = 0u64
     for i in 0u64..rfs.len() {
         let rf = rfs[i]
-        if rf.begin_rva != 0u32 && rf.end_rva > rf.begin_rva {
-            push_rva_seed(mut seeds, base_va, rf.begin_rva, .Pdata)
+        if rf.begin_rva == 0u32 || rf.end_rva <= rf.begin_rva {
+            continue
+        }
+        let root_rva = resolve_pdata_root(pe, rf)
+        pdata.push(PdataRange { begin_rva: rf.begin_rva, end_rva: rf.end_rva, root_rva })
+        if root_rva == rf.begin_rva {
+            pdata_functions += 1u64
+            let entry_rva = skip_leading_int3(data, spans.view_of(), rf.begin_rva, rf.end_rva)
+            push_rva_seed(mut seeds, base_va, entry_rva, .Pdata)
+        } else {
+            pdata_chained += 1u64
         }
     }
-
-    let tls_cbs = try {
-        pe.tls_callback_rvas()?
-    } catch {
-        e => fail .Pe(e)
+    pdata.sort_unstable_by { a, b =>
+        let c = cmp_u64(a.begin_rva.to_u64(), b.begin_rva.to_u64())
+        if c == .Equal { cmp_u64(a.end_rva.to_u64(), b.end_rva.to_u64()) } else { c }
     }
+
+    let tls_cbs = collect_tls_callback_rvas(pe, mapped_base)?
     for rva in tls_cbs {
         push_rva_seed(mut seeds, base_va, rva, .TlsCallback)
     }
+
+    collect_guard_cf_roots(pe, mapped_base, spans.view_of(), base_va, mut seeds)
+    collect_dir64_reloc_roots(pe, mapped_base, spans.view_of(), base_va, mut seeds)
+    collect_pdata_gap_thunk_roots(data, spans.view_of(), pdata.view_of(), base_va, mut seeds)
 
     for va in extra_roots {
         seeds.push(SeedRoot { va, source: .Explicit })
     }
 
-    prewarm_spans(name, key, pe.data(), base_va, spans.view_of(), mut seeds, rfs.len(), opts)?
+    prewarm_spans(
+        name,
+        key,
+        data,
+        base_va,
+        spans.view_of(),
+        pdata.view_of(),
+        mut seeds,
+        pdata_functions,
+        pdata_chained,
+        opts,
+    )?
 }
 
 /// Parse raw PE32+ bytes in `layout` and run `prewarm_pe`.

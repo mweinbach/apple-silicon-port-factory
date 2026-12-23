@@ -11,6 +11,9 @@ namespace x86_aot_cache
 pub const PEEK_HEADER_BYTES: u64 = 512u64
 
 priv const ATOMIC_WRITE_MAX_ATTEMPTS: u64 = 64u64
+priv const MMAP_STREAM_CHUNK_BYTES: u64 = 256u64 * 1024u64
+priv const AOT_CHECKSUM_SEED: u64 = 0xC5u64
+priv const AOT_RELOC_FLAGS_ALLOWED_MASK: u32 = 0x701u32
 
 /// Runtime `.aot` bundle returned by `AotStore.load_for_runtime`, pairing the raw
 /// on-disk bytes with a `decode_for_runtime` header/table view so clean images avoid
@@ -519,6 +522,515 @@ pub fn AotStore.try_load_for_runtime(
 ) -> Option<RuntimeAot> needs { std.sys.Fs } fails { AotCacheError } {
     try {
         .Some(store.load_for_runtime(name, key)?)
+    } catch {
+        AotCacheError.NotFound { .. } => .None
+        e => fail e
+    }
+}
+
+priv fn checked_add_fmt(a: u64, b: u64) -> u64 fails { AotCacheError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail .Format(.Overflow) }
+}
+
+priv fn checked_mul_fmt(a: u64, b: u64) -> u64 fails { AotCacheError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { _ => fail .Format(.Overflow) }
+}
+
+priv fn read_mapped_into(
+    src_addr: u64,
+    mut buf: Vec<u8>,
+    len: u64,
+) needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if len == 0u64 {
+        return
+    }
+    let dst = buf.slice_mut(0u64, len)
+    try {
+        port_guest_mem.read_into(src_addr, mut dst)?
+    } catch {
+        e => fail .Mem(e)
+    }
+}
+
+priv fn read_mapped_vec(
+    src_addr: u64,
+    len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    read_mapped_into(src_addr, mut buf, len)?
+    buf
+}
+
+priv fn validate_mapped_banks(banks: [u32], end: u64) fails { AotCacheError } {
+    let n = banks.len()
+    if n == 0u64 || banks[0u64] != 0u32 {
+        fail .Format(.InvalidBankLayout)
+    }
+    for bi in 0u64..n {
+        let bo = banks[bi]
+        if (bo & 15u32) != 0u32 {
+            fail .Format(.InvalidBankLayout)
+        }
+        let bo64 = bo.to_u64()
+        let b_end = if bi + 1u64 < n { banks[bi + 1u64].to_u64() } else { end }
+        if bo64 + aot_format.AOT_STUBS_BYTES > b_end || b_end > end {
+            fail .Format(.InvalidBankLayout)
+        }
+        if bi > 0u64 && bo <= banks[bi - 1u64] {
+            fail .Format(.InvalidBankLayout)
+        }
+        if b_end - bo64 > aot_format.AOT_BANK_MAX_REACH {
+            fail .Format(.InvalidBankLayout)
+        }
+    }
+}
+
+/// Streaming single-lane `aot_format.H128.checksum64` over `[base_addr, base_addr + body_len)`
+/// using the reusable `chunk_buf` (must be at least `min(body_len, MMAP_STREAM_CHUNK_BYTES)`
+/// bytes, with `MMAP_STREAM_CHUNK_BYTES` divisible by 8).
+priv fn checksum64_mapped(
+    base_addr: u64,
+    body_len: u64,
+    mut chunk_buf: Vec<u8>,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let h = aot_format.H128.new(AOT_CHECKSUM_SEED)
+    let chunk_cap = chunk_buf.len()
+    let off: u64 = 0u64
+    while off < body_len {
+        let take = std.num.min(body_len - off, chunk_cap)
+        read_mapped_into(base_addr + off, mut chunk_buf, take)?
+        let view = chunk_buf.view_of()
+        let full = take & (std.u64.MAX ^ 7u64)
+        let i: u64 = 0u64
+        while i < full {
+            h.word(std.bytes.load_u64_le(view, i))
+            i += 8u64
+        }
+        let rem = take - full
+        if rem != 0u64 {
+            let tail: u64 = 0u64
+            for j in 0u64..rem {
+                tail |= view[full + j].to_u64() << (j * 8u64)
+            }
+            h.word(tail ^ (rem << 56u64))
+        }
+        off += take
+    }
+    h.word(body_len)
+    h.finish()[0u64]
+}
+
+/// Parse and validate a v5–v9 `.aot` header, streaming trailing checksum, and metadata
+/// tables directly from a read-only `mmap` at `[base_addr, base_addr + file_len)` without
+/// allocating a heap buffer for the machine-code section (`image.code` stays empty).
+priv fn decode_mapped_image(
+    base_addr: u64,
+    file_len: u64,
+) -> aot_format.DecodedImage needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if file_len < 16u64 {
+        fail .Format(.UnexpectedEof)
+    }
+    let _ = checked_add_u64_err(base_addr, file_len)?
+    let body_len = file_len - 8u64
+
+    let prefix_len = std.num.min(body_len, 68u64)
+    let prefix_buf = read_mapped_vec(base_addr, prefix_len)?
+    let prefix_view = prefix_buf.view_of()
+    if !std.bytes.eq(prefix_view[0u64..8u64], aot_format.MAGIC) {
+        fail .Format(.InvalidMagic)
+    }
+    if prefix_len < 12u64 {
+        fail .Format(.UnexpectedEof)
+    }
+    let version = std.bytes.load_u32_le(prefix_view, 8u64)
+    let stub_count = try {
+        aot_format.stub_count_for_version(version)?
+    } catch {
+        e => fail .Format(e)
+    }
+    if body_len < 68u64 {
+        fail .Format(.UnexpectedEof)
+    }
+    let nlen = std.bytes.load_u32_le(prefix_view, 64u64).to_u64()
+    if nlen > body_len - 68u64 {
+        fail .Format(.UnexpectedEof)
+    }
+    let name_end = 68u64 + nlen
+    let stubs_field_bytes = stub_count * aot_format.CODE_WORD_BYTES
+    if stubs_field_bytes + 4u64 > body_len - name_end {
+        fail .Format(.UnexpectedEof)
+    }
+    let stubs_sz_off = name_end + stubs_field_bytes
+    let after_stubs_off = stubs_sz_off + 4u64
+
+    let hdr_buf = read_mapped_vec(base_addr, after_stubs_off)?
+    let hdr_view = hdr_buf.view_of()
+    let peek = try {
+        aot_format.peek_header(hdr_view[0u64..name_end])?
+    } catch {
+        e => fail .Format(e)
+    }
+    let stubs = aot_format.AotStubOffs.absent()
+    for i in 0u64..stub_count {
+        stubs.offsets[i] = std.bytes.load_u32_le(hdr_view, name_end + i * aot_format.CODE_WORD_BYTES)
+    }
+    let stubs_bytes = std.bytes.load_u32_le(hdr_view, stubs_sz_off).to_u64()
+    if stubs_bytes != aot_format.AOT_STUBS_BYTES {
+        fail .Format(.InvalidStubsBytes)
+    }
+
+    let stub_banks: Vec<u32> = []
+    let counts_off = after_stubs_off
+    if version >= aot_format.FORMAT_VERSION_V6 {
+        if 4u64 > body_len - after_stubs_off {
+            fail .Format(.UnexpectedEof)
+        }
+        let nbanks = (try {
+            port_guest_mem.rd_u32(base_addr + after_stubs_off)?
+        } catch {
+            e => fail .Mem(e)
+        }).to_u64()
+        if nbanks == 0u64 {
+            fail .Format(.InvalidBankCount)
+        }
+        let bank_bytes = checked_mul_fmt(nbanks, aot_format.CODE_WORD_BYTES)?
+        let banks_off = after_stubs_off + 4u64
+        if bank_bytes > body_len - banks_off {
+            fail .Format(.UnexpectedEof)
+        }
+        let banks_buf = read_mapped_vec(base_addr + banks_off, bank_bytes)?
+        let banks_view = banks_buf.view_of()
+        stub_banks = Vec.with_capacity(nbanks)
+        for i in 0u64..nbanks {
+            stub_banks.push(std.bytes.load_u32_le(banks_view, i * aot_format.CODE_WORD_BYTES))
+        }
+        counts_off = banks_off + bank_bytes
+    } else {
+        stub_banks.push(0u32)
+    }
+
+    if 20u64 > body_len - counts_off {
+        fail .Format(.UnexpectedEof)
+    }
+    read_mapped_into(base_addr + counts_off, mut prefix_buf, 20u64)?
+    let cnt_view = prefix_buf.view_of()
+    let nb = std.bytes.load_u32_le(cnt_view, 0u64).to_u64()
+    let nl = std.bytes.load_u32_le(cnt_view, 4u64).to_u64()
+    let nr = std.bytes.load_u32_le(cnt_view, 8u64).to_u64()
+    let na = std.bytes.load_u32_le(cnt_view, 12u64).to_u64()
+    let nc = std.bytes.load_u32_le(cnt_view, 16u64).to_u64()
+
+    let code_bytes = checked_mul_fmt(nc, aot_format.CODE_WORD_BYTES)?
+    let end = checked_add_fmt(aot_format.AOT_STUBS_BYTES, code_bytes)?
+    if end > std.u32.MAX.to_u64() {
+        fail .Format(.Overflow)
+    }
+
+    let blocks_bytes = checked_mul_fmt(nb, aot_format.BLOCK_RECORD_BYTES)?
+    let links_bytes = checked_mul_fmt(nl, aot_format.LINK_RECORD_BYTES)?
+    let relocs_bytes = checked_mul_fmt(nr, aot_format.RELOC_RECORD_BYTES)?
+    let assume_bytes = checked_mul_fmt(na, aot_format.ASSUME_RECORD_BYTES)?
+    let need = checked_add_fmt(blocks_bytes, links_bytes)?
+    need = checked_add_fmt(need, relocs_bytes)?
+    need = checked_add_fmt(need, assume_bytes)?
+    let meta_tables_bytes = need
+    need = checked_add_fmt(need, code_bytes)?
+
+    let blocks_off = counts_off + 20u64
+    let rem = body_len - blocks_off
+    if need > rem {
+        fail .Format(.UnexpectedEof)
+    }
+    if need < rem {
+        fail .Format(.InvalidTableSize)
+    }
+
+    validate_mapped_banks(stub_banks.view_of(), end)?
+
+    let expected_sum = try {
+        port_guest_mem.rd_u64(base_addr + body_len)?
+    } catch {
+        e => fail .Mem(e)
+    }
+    let chunk_cap = std.num.min(body_len, MMAP_STREAM_CHUNK_BYTES)
+    let chunk_buf: Vec<u8> = Vec.filled(chunk_cap, 0u8)
+    let actual_sum = checksum64_mapped(base_addr, body_len, mut chunk_buf)?
+    if actual_sum != expected_sum {
+        fail .Format(.BadChecksum)
+    }
+
+    let max_stub_words = aot_format.AOT_STUBS_BYTES / aot_format.CODE_WORD_BYTES
+    for i in 0u64..aot_format.STUB_COUNT {
+        let soff = stubs.offsets[i]
+        if soff != aot_format.STUB_ABSENT && soff.to_u64() >= max_stub_words {
+            fail .Format(.OutOfBounds)
+        }
+    }
+
+    let links_off = blocks_off + blocks_bytes
+    let relocs_off = links_off + links_bytes
+    let assume_off = relocs_off + relocs_bytes
+    let code_byte_off = blocks_off + meta_tables_bytes
+
+    // Stream metadata tables through the same `chunk_buf` (<= 256 KiB); code stays on the mmap.
+    let blocks: Vec<aot_format.BlockEnt> = Vec.with_capacity(nb)
+    let blocks_sorted = true
+    let has_prev = false
+    let prev_ip: u64 = 0u64
+    let blk_batch_cap = chunk_cap / aot_format.BLOCK_RECORD_BYTES
+    let bi: u64 = 0u64
+    while bi < nb {
+        let batch = std.num.min(nb - bi, blk_batch_cap)
+        let bytes_n = batch * aot_format.BLOCK_RECORD_BYTES
+        read_mapped_into(base_addr + blocks_off + bi * aot_format.BLOCK_RECORD_BYTES, mut chunk_buf, bytes_n)?
+        let view = chunk_buf.view_of()
+        for j in 0u64..batch {
+            let p = j * aot_format.BLOCK_RECORD_BYTES
+            let ip = std.u64.wrapping_add(peek.key.image_base, std.bytes.load_u32_le(view, p).to_u64())
+            if has_prev && prev_ip > ip {
+                blocks_sorted = false
+            }
+            has_prev = true
+            prev_ip = ip
+            let he_word = std.bytes.load_u32_le(view, p + 24u64)
+            blocks.push(aot_format.BlockEnt {
+                ip
+                code_off: std.bytes.load_u32_le(view, p + 4u64)
+                cold_off: std.bytes.load_u32_le(view, p + 8u64)
+                words: std.bytes.load_u32_le(view, p + 12u64)
+                main: std.bytes.load_u32_le(view, p + 16u64)
+                guest: std.bytes.load_u32_le(view, p + 20u64)
+                host_entry: (he_word & aot_format.BLOCK_FLAG_HOST_ENTRY) != 0u32
+                insn_count: ((he_word >> aot_format.BLOCK_INSN_COUNT_SHIFT) & aot_format.BLOCK_INSN_COUNT_MASK).to_u16()
+                link_lo: std.bytes.load_u32_le(view, p + 28u64)
+                link_n: std.bytes.load_u32_le(view, p + 32u64)
+                reloc_lo: std.bytes.load_u32_le(view, p + 36u64)
+                reloc_n: std.bytes.load_u32_le(view, p + 40u64)
+                assume_lo: std.bytes.load_u32_le(view, p + 44u64)
+                assume_n: std.bytes.load_u32_le(view, p + 48u64)
+            })
+        }
+        bi += batch
+    }
+
+    let links: Vec<aot_format.LinkEnt> = Vec.with_capacity(nl)
+    let lnk_batch_cap = chunk_cap / aot_format.LINK_RECORD_BYTES
+    let li: u64 = 0u64
+    while li < nl {
+        let batch = std.num.min(nl - li, lnk_batch_cap)
+        let bytes_n = batch * aot_format.LINK_RECORD_BYTES
+        read_mapped_into(base_addr + links_off + li * aot_format.LINK_RECORD_BYTES, mut chunk_buf, bytes_n)?
+        let view = chunk_buf.view_of()
+        for j in 0u64..batch {
+            let p = j * aot_format.LINK_RECORD_BYTES
+            links.push(aot_format.LinkEnt {
+                site_off: std.bytes.load_u32_le(view, p)
+                fallback_off: std.bytes.load_u32_le(view, p + 4u64)
+                cond_off: std.bytes.load_u32_le(view, p + 8u64)
+                target: std.bytes.load_u64_le(view, p + 12u64)
+            })
+        }
+        li += batch
+    }
+
+    let relocs: Vec<aot_format.RelocEnt> = Vec.with_capacity(nr)
+    let forbidden_mask = std.u32.MAX ^ AOT_RELOC_FLAGS_ALLOWED_MASK
+    let has_forbidden_reloc_flags = false
+    let rel_batch_cap = chunk_cap / aot_format.RELOC_RECORD_BYTES
+    let ri: u64 = 0u64
+    while ri < nr {
+        let batch = std.num.min(nr - ri, rel_batch_cap)
+        let bytes_n = batch * aot_format.RELOC_RECORD_BYTES
+        read_mapped_into(base_addr + relocs_off + ri * aot_format.RELOC_RECORD_BYTES, mut chunk_buf, bytes_n)?
+        let view = chunk_buf.view_of()
+        for j in 0u64..batch {
+            let p = j * aot_format.RELOC_RECORD_BYTES
+            let slot_off = std.bytes.load_u32_le(view, p)
+            let fl = std.bytes.load_u32_le(view, p + 4u64)
+            if (fl & forbidden_mask) != 0u32 {
+                has_forbidden_reloc_flags = true
+            }
+            relocs.push(aot_format.RelocEnt {
+                slot_off
+                kind: (fl >> 8).to_u8()
+                bail: (fl & 1u32) != 0u32
+                va: std.bytes.load_u64_le(view, p + 8u64)
+                src: std.bytes.load_u64_le(view, p + 16u64)
+            })
+        }
+        ri += batch
+    }
+
+    let assume: Vec<(u64, bool)> = Vec.with_capacity(na)
+    let asm_batch_cap = chunk_cap / aot_format.ASSUME_RECORD_BYTES
+    let ai: u64 = 0u64
+    while ai < na {
+        let batch = std.num.min(na - ai, asm_batch_cap)
+        let bytes_n = batch * aot_format.ASSUME_RECORD_BYTES
+        read_mapped_into(base_addr + assume_off + ai * aot_format.ASSUME_RECORD_BYTES, mut chunk_buf, bytes_n)?
+        let view = chunk_buf.view_of()
+        for j in 0u64..batch {
+            let p = j * aot_format.ASSUME_RECORD_BYTES
+            assume.push((std.bytes.load_u64_le(view, p), std.bytes.load_u64_le(view, p + 8u64) != 0u64))
+        }
+        ai += batch
+    }
+
+    let image = aot_format.Image {
+        stubs
+        stub_banks
+        blocks
+        links
+        relocs
+        assume
+        code: []
+        code_words_len: nc
+        blocks_sorted
+    }
+    try {
+        image.validate()?
+    } catch {
+        e => fail .Format(e)
+    }
+    if has_forbidden_reloc_flags {
+        fail .Format(.InvalidReloc)
+    }
+    aot_format.DecodedImage {
+        name: move peek.name
+        key: peek.key
+        image: move image
+        flags: peek.flags
+        version
+        code_byte_off
+    }
+}
+
+priv fn unmap_quiet(mapped: port_guest_mem.MappedFile) needs { port_guest_mem.GuestMemSys } {
+    // Best-effort `munmap` on scope exit or while already propagating a primary error.
+    let res = try port_guest_mem.unmap_file(mapped.addr, mapped.len)
+    if res.is_err() {
+        return
+    }
+}
+
+priv fn map_regular_nofollow(
+    path: str,
+    max_bytes: u64,
+) -> port_guest_mem.MappedFile needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    match (try port_guest_mem.map_file_ro_nofollow(path, max_bytes)) {
+        .Ok(mapped) => {
+            if mapped.len > max_bytes {
+                unmap_quiet(mapped)
+                fail .FileTooLarge { path: path.clone(), actual: mapped.len, limit: max_bytes }
+            }
+            mapped
+        }
+        .Err(mem_err) => {
+            // Classify `O_NOFOLLOW` / `fstat` failures portably via `lstat` while still
+            // relying on `map_file_ro_nofollow` as the atomic kernel enforcement gate.
+            match (try std.sys.Fs.lstat(path)) {
+                .Ok(st) => {
+                    if st.kind == .Symlink {
+                        fail .SymlinkRejected { path: path.clone() }
+                    }
+                    if st.kind != .File {
+                        fail .NotRegularFile { path: path.clone() }
+                    }
+                    if st.len > max_bytes {
+                        fail .FileTooLarge { path: path.clone(), actual: st.len, limit: max_bytes }
+                    }
+                }
+                .Err(io_err) => {
+                    if io_err.kind is .NotFound {
+                        fail .NotFound { path: path.clone() }
+                    }
+                }
+            }
+            fail .Mem(mem_err)
+        }
+    }
+}
+
+priv fn load_path_zero_copy_inner(
+    path: str,
+    max_bytes: u64,
+    check_identity: bool,
+    expected_name: str,
+    expected_key: aot_format.AotKey,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+) -> LoadedAot needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let mapped = map_regular_nofollow(path, max_bytes)?
+    defer unmap_quiet(mapped)
+    if mapped.len < 16u64 {
+        fail .Format(.UnexpectedEof)
+    }
+    let decoded = decode_mapped_image(mapped.addr, mapped.len)?
+    if check_identity {
+        validate_decoded_identity(decoded, expected_name, expected_key, path)?
+    }
+    let code_bytes = checked_mul_u64_err(decoded.image.code_words_len, aot_format.CODE_WORD_BYTES)?
+    if code_bytes == 0u64 {
+        return load_decoded_with_mapped(decoded, 0u64, 0u64, bindings, opts)?
+    }
+    let code_addr = checked_add_u64_err(mapped.addr, decoded.code_byte_off)?
+    let code_end = checked_add_u64_err(decoded.code_byte_off, code_bytes)?
+    if code_end > mapped.len - 8u64 {
+        fail .MissingCodeWords
+    }
+    load_decoded_with_mapped(decoded, code_addr, code_bytes, bindings, opts)?
+}
+
+/// Zero-copy `mmap` load of an `.aot` file (v5–v9) at `path`, bounded by `store.max_file_bytes`.
+/// Opens `path` read-only via `port_guest_mem.map_file_ro_nofollow` (`O_NOFOLLOW | O_CLOEXEC`,
+/// `MAP_PRIVATE`, `MADV_WILLNEED` when `>= 64 KiB`), streams the trailing checksum and metadata
+/// tables through a bounded `<= 256 KiB` scratch buffer without allocating a heap `Vec<u8>` for
+/// the machine-code section, copies ARM64 code straight from the mapping into `MAP_JIT` via
+/// `port_guest_mem.copy`, and unconditionally unmaps the file via `defer`.
+pub fn AotStore.load_file_zero_copy(
+    store: AotStore,
+    path: str,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+) -> LoadedAot needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    validate_cache_dir(path)?
+    load_path_zero_copy_inner(
+        path,
+        store.max_file_bytes,
+        false,
+        "",
+        aot_format.AotKey.default(),
+        bindings,
+        opts,
+    )?
+}
+
+/// Zero-copy `mmap` load of `store.path_for(name, key)` directly into a strictly W^X
+/// `LoadedAot`, verifying that `store.dir` is not a symlink and that the file's header matches
+/// `(name, key)`.
+pub fn AotStore.load_mapped_into_jit(
+    store: AotStore,
+    name: str,
+    key: aot_format.AotKey,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+) -> LoadedAot needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let path = store.path_for(name, key)?
+    check_dir_not_symlink(store.dir, true)?
+    load_path_zero_copy_inner(path, store.max_file_bytes, true, name, key, bindings, opts)?
+}
+
+/// Like `load_mapped_into_jit`, returning `.None` strictly on `AotCacheError.NotFound`
+/// (propagating symlink rejection, corruption, truncation, oversize, and key mismatch errors).
+pub fn AotStore.try_load_mapped_into_jit(
+    store: AotStore,
+    name: str,
+    key: aot_format.AotKey,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+) -> Option<LoadedAot> needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    try {
+        .Some(store.load_mapped_into_jit(name, key, bindings, opts)?)
     } catch {
         AotCacheError.NotFound { .. } => .None
         e => fail e
