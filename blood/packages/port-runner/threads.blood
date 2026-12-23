@@ -158,6 +158,24 @@ priv fn take_slot_mt<T: std.Portable + std.Storable>(
     }
 }
 
+priv fn try_take_slot_mt<T: std.Portable + std.Storable>(
+    h: RunnerHandle,
+    slot_idx: u64,
+    cell: view std.sync.Shared<std.sync.Mutex<Option<T>>>,
+) -> Option<T> needs { port_guest_mem.GuestMemSys } {
+    let self_tid = port_guest_mem.thr_self_id()
+    let got = std.sync.Shared.with_mutex(cell) { mut slot =>
+        std.mem.take(mut slot)
+    }
+    if got is .Some(v) {
+        std.sync.Shared.with_mutex(h.meta) { mut m =>
+            m.slot_owners[slot_idx] = self_tid
+        }
+        return .Some(move v)
+    }
+    .None
+}
+
 priv fn put_slot_mt<T: std.Portable + std.Storable>(
     h: RunnerHandle,
     slot_idx: u64,

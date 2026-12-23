@@ -512,6 +512,109 @@ fn ClearPipelineCache.release(mut c: ClearPipelineCache) needs { port_metal4.Met
     c.compiler = port_metal4.Compiler.null()
 }
 
+priv const PRESENT_BLIT_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct BlitOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+vertex BlitOut present_blit_vs(uint vid [[vertex_id]]) {
+    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    BlitOut o;
+    o.pos = float4(p[vid], 0.0, 1.0);
+    o.uv = float2(p[vid].x * 0.5 + 0.5, 0.5 - p[vid].y * 0.5);
+    return o;
+}
+fragment float4 present_blit_fs(
+    BlitOut in [[stage_in]],
+    texture2d<float> src [[texture(0)]]) {
+    constexpr sampler smp(filter::linear, address::clamp_to_edge);
+    return src.sample(smp, in.uv);
+}
+"""
+
+@derive(Copy)
+struct PresentBlitCache {
+    initialized: bool
+    compiler: port_metal4.Compiler
+    library: port_metal4.Library
+    pso: port_metal4.RenderPipeline
+    pso_format: u32
+}
+
+fn PresentBlitCache.empty() -> PresentBlitCache {
+    PresentBlitCache {
+        initialized: false
+        compiler: port_metal4.Compiler.null()
+        library: port_metal4.Library.null()
+        pso: port_metal4.RenderPipeline.null()
+        pso_format: 0u32
+    }
+}
+
+fn PresentBlitCache.release(mut c: PresentBlitCache) needs { port_metal4.Metal4Ffi } {
+    if !c.initialized { return }
+    c.initialized = false
+    port_metal4.release(c.pso.handle())
+    port_metal4.release(c.library.handle())
+    port_metal4.release(c.compiler.handle())
+    c.pso = port_metal4.RenderPipeline.null()
+    c.library = port_metal4.Library.null()
+    c.compiler = port_metal4.Compiler.null()
+    c.pso_format = 0u32
+}
+
+fn PresentBlitCache.pipeline_for(
+    mut c: PresentBlitCache,
+    mtl: port_metal4.Device,
+    dst_format: u32,
+) -> port_metal4.RenderPipeline needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if !c.initialized {
+        let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+        errdefer port_metal4.release(comp.handle())
+        let lib = try {
+            comp.library_from_source(
+                "d3d12-present-blit",
+                PRESENT_BLIT_MSL,
+                port_metal4.LANG_VERSION_DEFAULT,
+                port_metal4.MATH_MODE_SAFE,
+                false,
+            )?
+        } catch { e => fail err_from_metal(e) }
+        c.compiler = comp
+        c.library = lib
+        c.initialized = true
+    }
+    if !c.pso.is_null() && c.pso_format == dst_format {
+        return c.pso
+    }
+    let next_pso = try {
+        port_metal4.RenderPipeline.new(
+            c.compiler,
+            port_metal4.Archive.null(),
+            port_metal4.PipelineSerializer.null(),
+            c.library,
+            "present_blit_vs",
+            c.library,
+            "present_blit_fs",
+            [],
+            [],
+            [port_metal4.ColorAttachmentDesc.opaque(dst_format)],
+            0u32,
+            port_metal4.TOPOLOGY_TRIANGLE,
+            1u32,
+            "d3d12-present-blit-pso",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    if !c.pso.is_null() {
+        port_metal4.release(c.pso.handle())
+    }
+    c.pso = next_pso
+    c.pso_format = dst_format
+    next_pso
+}
+
 // ---------------------------------------------------------------------------
 // CmdRuntime
 // ---------------------------------------------------------------------------
@@ -562,6 +665,7 @@ pub struct CmdRuntime {
     priv allocators: SlotTable<CommandAllocator>
     priv cmdlists: SlotTable<GraphicsCommandList>
     priv clear_cache: ClearPipelineCache
+    priv present_cache: PresentBlitCache
 }
 
 /// Construct an empty `CmdRuntime`.
@@ -578,6 +682,7 @@ pub fn CmdRuntime.new() -> CmdRuntime {
         allocators: SlotTable.new()
         cmdlists: SlotTable.new()
         clear_cache: ClearPipelineCache.empty()
+        present_cache: PresentBlitCache.empty()
     }
 }
 
@@ -786,6 +891,7 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
         return
     }
     rt.clear_cache.release()
+    rt.present_cache.release()
     if !rt.scratch_residency.is_null() {
         let keys = rt.scratch_refs.keys_view()
         let to_rm: Vec<port_metal4.MtlHandle> = Vec.with_capacity(keys.len())

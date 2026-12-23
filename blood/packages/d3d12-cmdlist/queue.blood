@@ -643,3 +643,203 @@ pub fn CmdRuntime.queue_info(
         submit_count: q.submit_count
     }
 }
+
+/// Acquire the next `CAMetalDrawable` for a layer-backed swapchain, blit the
+/// current back buffer into `drawable.texture` on `queue_id` (using a direct
+/// `copy_texture_whole` when format, extent, and `framebuffer_only == 0` match,
+/// or a fullscreen-triangle render pass with aspect-preserving viewport
+/// otherwise), commit with `wait_drawable` / `signal_drawable`, and leave the
+/// acquired drawable pending for `D3d12Device.swapchain_present` to present.
+///
+/// Returns `false` when `sc_id` is headless or `nextDrawable` yielded `nil`.
+pub fn CmdRuntime.present_swapchain_blit(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    queue_id: QueueId,
+    sc_id: d3d12_resources.SwapchainId,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let mtl = rt.ensure_device(dev)?
+    let _ = rt.reap_completed()
+    let is_headless = try { dev.get_swapchain(sc_id)?.is_headless() } catch {
+        e => fail CmdError.from_resource(e)
+    }
+    if is_headless {
+        return false
+    }
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let (src_tex, layer_res, vp) = try {
+        let sc = dev.get_swapchain(sc_id)?
+        let bb_id = sc.get_buffer(sc.current_back_buffer_index())?
+        let .Some(tex) = dev.get_resource(bb_id)?.mtl_texture() else {
+            fail d3d12_resources.D3d12Error.InvalidCall { message: "swapchain back buffer is not a texture" }
+        }
+        (tex, sc.residency_set(), sc.present_viewport()?)
+    } catch {
+        e => fail CmdError.from_resource(e)
+    }
+    let ad_opt = match (try dev.swapchain_acquire_next_drawable(sc_id)) {
+        .Ok(v) => v
+        .Err(e) => {
+            if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+            fail CmdError.from_resource(e)
+        }
+    }
+    let .Some(ad) = ad_opt else {
+        if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+        return false
+    }
+
+    let retained_handles: Vec<port_metal4.MtlHandle> = []
+    if layer_res is .Some(lr) {
+        retained_handles.push(lr.handle())
+    }
+    retained_handles.push(port_metal4.retain(ad.drawable.handle()))
+    retained_handles.push(port_metal4.retain(ad.texture.handle()))
+    retained_handles.push(port_metal4.retain(src_tex.handle()))
+
+    let alloc = match (try port_metal4.CommandAllocator.new(mtl)) {
+        .Ok(a) => a
+        .Err(e) => {
+            for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+            let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+            fail err_from_metal_alloc(e)
+        }
+    }
+    let cb = match (try port_metal4.CommandBuffer.new(mtl)) {
+        .Ok(c) => c
+        .Err(e) => {
+            port_metal4.release(alloc.handle())
+            for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+            let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+            fail err_from_metal_alloc(e)
+        }
+    }
+    retained_handles.push(alloc.handle())
+
+    let encode_res = try {
+        let src_info = try { src_tex.info()? } catch { e => fail err_from_metal(e) }
+        let dst_info = try { ad.texture.info()? } catch { e => fail err_from_metal(e) }
+        cb.begin(alloc)
+        errdefer cb.end()
+        if layer_res is .Some(lr) {
+            cb.use_residency(lr)
+        }
+        let can_copy = dst_info.framebuffer_only == 0u32
+            && dst_info.pixel_format == src_info.pixel_format
+            && src_info.width == dst_info.width
+            && src_info.height == dst_info.height
+        if can_copy {
+            let ce = try { cb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+            port_metal4.encoder_barrier_after_queue_stages(
+                ce.handle(), STAGE_MASK_ALL, port_metal4.STAGE_BLIT, port_metal4.VISIBILITY_DEVICE,
+            )
+            let cp = try ce.copy_texture_whole(src_tex, ad.texture)
+            port_metal4.encoder_barrier_after_stages(
+                ce.handle(), port_metal4.STAGE_BLIT, STAGE_MASK_ALL, port_metal4.VISIBILITY_DEVICE,
+            )
+            ce.end()
+            port_metal4.release(ce.handle())
+            if cp is .Err(e) {
+                fail err_from_metal(e)
+            }
+        } else {
+            let pso = rt.present_cache.pipeline_for(mtl, dst_info.pixel_format)?
+            let tbl = try { port_metal4.ArgumentTable.new(mtl, 0u32, 1u32, 0u32, false)? } catch {
+                e => fail err_from_metal_alloc(e)
+            }
+            retained_handles.push(tbl.handle())
+            tbl.set_texture(src_tex.gpu_resource_id(), 0u32)
+            let color = port_metal4.RenderPassColorDescV2.clear_store(ad.texture, 0.0, 0.0, 0.0, 1.0)
+            let re = try {
+                cb.render_encoder_v2([color], .None, .None, .None, [], "d3d12-present-blit")?
+            } catch {
+                e => fail err_from_metal(e)
+            }
+            port_metal4.encoder_barrier_after_queue_stages(
+                re.handle(), STAGE_MASK_ALL, port_metal4.STAGE_FRAGMENT, port_metal4.VISIBILITY_DEVICE,
+            )
+            re.set_pso(pso)
+            re.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_CLOCKWISE)
+            re.set_viewport(vp.origin_x, vp.origin_y, vp.width, vp.height, 0.0, 1.0)
+            let dst_w = std.num.max(dst_info.width, 1u32)
+            let dst_h = std.num.max(dst_info.height, 1u32)
+            let sx = std.num.min(std.f64.to_u32_sat(std.num.max(vp.origin_x, 0.0)), dst_w - 1u32)
+            let sy = std.num.min(std.f64.to_u32_sat(std.num.max(vp.origin_y, 0.0)), dst_h - 1u32)
+            let sw = std.num.clamp(std.f64.to_u32_sat(vp.width), 1u32, dst_w - sx)
+            let sh = std.num.clamp(std.f64.to_u32_sat(vp.height), 1u32, dst_h - sy)
+            re.set_scissor(sx, sy, sw, sh)
+            re.set_arg_table(tbl, port_metal4.RENDER_STAGE_FRAGMENT)
+            re.draw_instanced(port_metal4.PRIMITIVE_TRIANGLE, 0u32, 3u32, 1u32, 0u32)
+            re.end()
+            port_metal4.release(re.handle())
+        }
+        cb.end()
+    }
+    if encode_res is .Err(e) {
+        port_metal4.release(cb.handle())
+        for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+        let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+        fail e
+    }
+
+    let dev_res_cur = try {
+        dev.commit_residency()?
+        dev.core()?.residency
+    } catch {
+        e => {
+            port_metal4.release(cb.handle())
+            for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+            let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+            fail CmdError.from_resource(e)
+        }
+    }
+    let .Some(q) = rt.queues.take(queue_id.index(), queue_id.generation()) else {
+        port_metal4.release(cb.handle())
+        for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+        let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+        fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
+    }
+    if q.attached_dev_residency.handle().bits() != dev_res_cur.handle().bits() {
+        if (try dev.attach_residency(q.mtl)) is .Err(e) {
+            rt.queues.put_back(queue_id.index(), move q)
+            port_metal4.release(cb.handle())
+            for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+            let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+            fail CmdError.from_resource(e)
+        }
+        if !q.attached_dev_residency.is_null() {
+            q.mtl.remove_residency(q.attached_dev_residency)
+            port_metal4.release(q.attached_dev_residency.handle())
+        }
+        q.attached_dev_residency = dev_res_cur.retain()
+    }
+    q.mtl.wait_drawable(ad.drawable)
+    let _ = q.inflight_atomic.fetch_add(1u64)
+    let cbs: Vec<port_metal4.CommandBuffer> = [cb]
+    let commit_res = try q.mtl.commit(cbs.view_of(), q.inflight_atomic, port_metal4.Semaphore.null())
+    if commit_res is .Err(me) {
+        let _ = q.inflight_atomic.fetch_sub(1u64)
+        rt.queues.put_back(queue_id.index(), move q)
+        port_metal4.release(cb.handle())
+        for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+        let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+        dev.mark_device_removed(DXGI_ERROR_DEVICE_REMOVED)
+        fail .DeviceRemoved { message: "MTL4 present blit commit failed: ${std.text.show(me)}" }
+    }
+    q.mtl.signal_drawable(ad.drawable)
+    let ticket = q.next_ticket + 1u64
+    q.next_ticket = ticket
+    q.submit_count = wrapping_inc_u64(q.submit_count)
+    q.progress_ev.signal_gpu(q.mtl, ticket)
+    q.in_flight.push(InFlightSubmission {
+        ticket
+        cmd_buffers: cbs
+        allocators: []
+        scratch_buffers: []
+        retained_handles
+    })
+    rt.queues.put_back(queue_id.index(), move q)
+    true
+}

@@ -1564,7 +1564,14 @@ priv fn dispatch_ext_target(
         .Audio(va) => {
             let st = match take_lazy(h.ext.audio) {
                 .Ready(s) => move s
-                .Init => win32_audio.AudioState.new_headless()
+                .Init => {
+                    let live = std.sync.Shared.with_mutex(h.meta) { mut m => m.live_audio }
+                    if live {
+                        win32_audio.AudioState.new_from_host(false)
+                    } else {
+                        win32_audio.AudioState.new_headless()
+                    }
+                }
                 .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-audio" })
             }
             let a: [u64; 6] = [
@@ -1621,6 +1628,31 @@ priv fn dispatch_ext_target(
                 }
             }
             let args = win32_dxgi.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let sc_present_va = win32_dxgi.com_slot_va(.SwapChain, 8u64)
+            let sc_present1_va = win32_dxgi.com_slot_va(.SwapChain, 22u64)
+            let blitted_sc: Option<d3d12_resources.SwapchainId> = .None
+            if va == sc_present_va || va == sc_present1_va {
+                let sync_interval = (rdx & 0xFFFF_FFFFu64).to_u32()
+                let p_flags = (r8 & 0xFFFF_FFFFu64).to_u32()
+                let params_ok = va == sc_present_va || r9 != 0u64
+                if params_ok && sync_interval <= d3d12_resources.SWAPCHAIN_MAX_SYNC_INTERVAL && (p_flags & d3d12_resources.DXGI_PRESENT_TEST) == 0u32 {
+                    if dxgi_st.swapchain_id(rcx) is .Some(sc_id) {
+                        if dxgi_st.swapchain_queue_and_hwnd(rcx) is .Some((q_va, _hwnd)) {
+                            if d3d12_st.queue_id(q_va) is .Some(qid) {
+                                match (try be.cmd.present_swapchain_blit(mut be.dev, qid, sc_id)) {
+                                    .Ok(true) => blitted_sc = .Some(sc_id)
+                                    .Ok(false) => {}
+                                    .Err(e) => {
+                                        if meta_is_verbose(h) {
+                                            emit_stderr_line("warning: DXGI present blit failed: ${std.text.show(e)}")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let d3d12_box: std.sync.Shared<std.sync.Mutex<Option<win32_d3d12_com.D3d12ComState>>> =
                 std.sync.Shared.new_mutex(.Some(move d3d12_st))
             let res = provide {
@@ -1628,6 +1660,39 @@ priv fn dispatch_ext_target(
                 RunnerDxgiResourceHook(std.sync.Shared.share(d3d12_box)),
             } {
                 win32_dxgi.dispatch_va(mut dxgi_st, mut be.dev, va, args)
+            }
+            if blitted_sc is .Some(sc_id) {
+                if !(res is .Some(0u64)) {
+                    let _ = (try be.dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+                }
+            }
+            if res is .Some(0u64) {
+                let fac_create_sc_va = win32_dxgi.com_slot_va(.Factory, 10u64)
+                let fac_create_sc_hwnd_va = win32_dxgi.com_slot_va(.Factory, 15u64)
+                let pp_sc_va: u64 = if va == fac_create_sc_va {
+                    r9
+                } else if va == fac_create_sc_hwnd_va {
+                    x86_exec.read_win64_arg(cpu, 6u64) ?? 0u64
+                } else {
+                    0u64
+                }
+                if pp_sc_va != 0u64 {
+                    let sc_va = (try port_guest_mem.rd_u64(pp_sc_va)).ok() ?? 0u64
+                    if sc_va != 0u64 {
+                        if dxgi_st.swapchain_id(sc_va) is .Some(sc_id) {
+                            if dxgi_st.swapchain_queue_and_hwnd(sc_va) is .Some((_q_va, hwnd)) {
+                                let layer_raw = lookup_host_window_layer(h, hwnd)
+                                if layer_raw != 0u64 {
+                                    if (try be.dev.swapchain_attach_layer(sc_id, layer_raw)) is .Err(e) {
+                                        if meta_is_verbose(h) {
+                                            emit_stderr_line("warning: swapchain_attach_layer failed: ${std.text.show(e)}")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let back_st_opt = std.sync.Shared.with_mutex(d3d12_box) { mut slot => std.mem.take(mut slot) }
             close_d3d12_com_box(move d3d12_box)

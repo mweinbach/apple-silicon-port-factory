@@ -2053,6 +2053,48 @@ pub fn D3d12Device.swapchain_get_buffer(dev: D3d12Device, id: SwapchainId, index
     dev.get_swapchain(id)?.get_buffer(index)?
 }
 
+/// Attach and configure an unretained `CAMetalLayer *` handle on an existing
+/// swapchain (retaining it independently; releases any previously attached
+/// layer). Passing `0` detaches any existing layer without error.
+pub fn D3d12Device.swapchain_attach_layer(
+    mut dev: D3d12Device,
+    id: SwapchainId,
+    layer_raw: u64,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let mtl = dev.require_mtl()?
+    let sc = dev.take_swapchain(id)?
+    sc.discard_pending_drawable()
+    if std.mem.replace(mut sc.layer, .None) is .Some(prev) {
+        port_metal4.release(prev.handle())
+    }
+    if layer_raw != 0 {
+        let .Some(layer) = port_metal4.MetalLayer.retain_raw(layer_raw) else {
+            dev.swapchains.put_back(id.index, move sc)
+            fail .InvalidArg { message: "invalid CAMetalLayer handle pointer" }
+        }
+        let cfg_res = try {
+            let m = try { layer.metrics()? } catch { e => fail err_from_metal(e) }
+            let (dw, dh) = resolve_swapchain_extent(m, sc.width, sc.height)?
+            let sync_i32 = if sc.display_sync { 1 } else { 0 }
+            try {
+                layer.configure(mtl, sc.mtl_format, dw.to_f64(), dh.to_f64(), sc.framebuffer_only, sc.max_drawables, sync_i32)?
+            } catch { e => fail err_from_metal(e) }
+            if dxgi_color_space_info(sc.color_space) is .Some(cs_info) {
+                try {
+                    layer.set_colorspace(cs_info.mtl_colorspace, if cs_info.edr { 1 } else { 0 })?
+                } catch { e => fail err_from_metal(e) }
+            }
+        }
+        if cfg_res is .Err(e) {
+            port_metal4.release(layer.handle())
+            dev.swapchains.put_back(id.index, move sc)
+            fail e
+        }
+        sc.layer = .Some(layer)
+    }
+    dev.swapchains.put_back(id.index, move sc)
+}
+
 pub fn D3d12Device.swapchain_metrics(dev: D3d12Device, id: SwapchainId) -> port_metal4.LayerMetrics needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
     dev.get_swapchain(id)?.metrics()?
 }
@@ -2072,6 +2114,15 @@ pub fn D3d12Device.swapchain_acquire_next_drawable(
     let out = try sc.acquire_next_drawable()
     dev.swapchains.put_back(id.index, move sc)
     match out { .Ok(v) => v, .Err(e) => fail e }
+}
+
+pub fn D3d12Device.swapchain_discard_pending_drawable(
+    mut dev: D3d12Device,
+    id: SwapchainId,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let sc = dev.take_swapchain(id)?
+    sc.discard_pending_drawable()
+    dev.swapchains.put_back(id.index, move sc)
 }
 
 pub fn D3d12Device.swapchain_present(

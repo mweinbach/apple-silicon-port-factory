@@ -520,6 +520,8 @@ priv struct SharedMeta {
     fail_on_unimpl_op: bool
     jit_enabled: bool
     windowed: bool
+    live_audio: bool
+    win_pump_active: bool
     jit_synced_hooks: u64
     limits: RunLimits
     host_calls: u64
@@ -557,6 +559,11 @@ priv struct SharedMeta {
     wait_buf_len: u64
     host_windows: Map<u64, u64>
     win_to_hwnd: Map<u64, u64>
+    host_window_layers: Map<u64, u64>
+    host_window_sizes: Map<u64, (u32, u32)>
+    win_cmds: Vec<HostWinCmd>
+    win_cmd_results: Map<u64, u64>
+    next_win_cmd_id: u64
     wsa_events: Map<u64, (u64, u32)>
 }
 
@@ -3680,6 +3687,8 @@ priv fn make_empty_meta(
         fail_on_unimpl_op
         jit_enabled
         windowed
+        live_audio: false
+        win_pump_active: false
         jit_synced_hooks: 0u64
         limits
         host_calls: 0u64
@@ -3715,7 +3724,74 @@ priv fn make_empty_meta(
         wait_buf_len: 0u64
         host_windows: Map.new()
         win_to_hwnd: Map.new()
+        host_window_layers: Map.new()
+        host_window_sizes: Map.new()
+        win_cmds: []
+        win_cmd_results: Map.new()
+        next_win_cmd_id: 1u64
         wsa_events: Map.new()
+    }
+}
+
+priv fn run_main_guest_body(
+    handle: RunnerHandle,
+    crt_heap: win32_crt.CrtHeap,
+    jit_enabled: bool,
+    teb_va: u64,
+    stack_base: u64,
+    entry_va: u64,
+    verbose: bool,
+) -> (u8, str) needs { RunnerHostServices } {
+    provide {
+        RunnerRuntimeClock,
+        RunnerStdioSink,
+        RunnerExternalHandleHook(handle.share()),
+        RunnerModuleInfoHooks(handle.share()),
+        win32_crt.CrtAllocator.SharedHeap(crt_heap.share()),
+        RunnerCrtStdio,
+        RunnerEventSignaler(handle.share()),
+        win32_com_shell.ComRegistry.Empty,
+        RunnerChainHooks(handle.share()),
+    } {
+        if jit_enabled {
+            let jit_state = x86_jit_exec.JitExecState.new_tuned(32u32, 16384u32)
+            let jit_obs = jit_state.share()
+            defer jit_obs.destroy()
+            provide { x86_jit_exec.JitRunnerLive(move jit_state) } {
+                match (try x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)) {
+                    .Ok(eng) => {
+                        eng.cache = x86_exec.DecodeCache.with_capacity(65536u64)
+                        let eng_ictx = x86_interp.InterpCtx.with_segments(teb_va, 0u64)
+                        eng_ictx.tso = true
+                        eng_ictx.features = runner_cpuid_features()
+                        eng.set_interp_ctx(move eng_ictx)
+                        for va in all_dispatch_vas() {
+                            let _ = (try eng.hooks.register(va, "builtin", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
+                        }
+                        sync_jit_hooks(handle, mut eng)
+                        put_slot(handle.jit_engine, move eng)
+                        defer destroy_jit_engine(handle)
+                        let run_res = execute_mapped_guest(handle, teb_va, stack_base, entry_va)
+                        if verbose {
+                            let jt = jit_obs.totals()
+                            let jc = jit_obs.cache_stats()
+                            let je = jit_obs.ext_stats()
+                            emit_stderr_line("jit stats: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} misses=${jc.misses} links=${jc.links_patched} ext=${je.ext_blocks_compiled} ic_upd=${je.ic_updates} ic_miss=${je.ic_misses}")
+                        }
+                        run_res
+                    }
+                    .Err(e) => {
+                        let msg = e.to_string()
+                        emit_stderr_line("error: failed to initialize JIT engine: $msg")
+                        (EXIT_ERROR, "jit init error: $msg")
+                    }
+                }
+            }
+        } else {
+            provide { x86_exec.JitRunner.Disabled } {
+                execute_mapped_guest(handle, teb_va, stack_base, entry_va)
+            }
+        }
     }
 }
 
@@ -3885,10 +3961,14 @@ pub fn run_config(
         .Some(false) => true
         _ => false
     }
+    let live_audio = env.audio ?? windowed
     if windowed {
         log_verbose(verbose, "windowed mode enabled (AppKit/CAMetalLayer via win32-window)")
     } else if env.headless is .Some(true) {
         log_verbose(verbose, "PORT_HEADLESS=1 (headless mode; zero AppKit calls)")
+    }
+    if live_audio {
+        log_verbose(verbose, "live CoreAudio enabled via win32-audio (PORT_AUDIO=0 to force headless)")
     }
 
     // Create `CrtState` first so `_fmode` VA can be registered as `ExportTarget.DataPtr`.
@@ -4116,6 +4196,7 @@ pub fn run_config(
         windowed,
         limits,
     )
+    meta.live_audio = live_audio
     let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
     let spawn_tx = spawn_ch.sink()
     let handle = RunnerHandle {
@@ -4203,62 +4284,49 @@ pub fn run_config(
     defer close_runner_handle_mutex(move spawner_h_mu)
     let spawner_ch_mu = std.sync.Mutex.new(shared_crt_heap.share())
     defer close_crt_heap_mutex(move spawner_ch_mu)
+    let use_win_pump = windowed && win32_window.is_main_thread() && win32_window.has_gui_session()
+    if use_win_pump {
+        std.sync.Shared.with_mutex(handle.meta) { mut m => m.win_pump_active = true }
+    }
+    let guest_done = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move guest_done)
     let run_res = scope {
             let spawner_task = fork {
                 let sh = spawner_h_mu.with { inner => share_runner_handle(inner) }
                 let sch = spawner_ch_mu.with { inner => inner.share() }
                 run_thread_spawner(move sh, move sch, spawn_ch)
             }
-            let main_res = provide {
-                RunnerRuntimeClock,
-                RunnerStdioSink,
-                RunnerExternalHandleHook(handle.share()),
-                RunnerModuleInfoHooks(handle.share()),
-                win32_crt.CrtAllocator.SharedHeap(shared_crt_heap.share()),
-                RunnerCrtStdio,
-                RunnerEventSignaler(handle.share()),
-                win32_com_shell.ComRegistry.Empty,
-                RunnerChainHooks(handle.share()),
-            } {
-                if jit_enabled {
-                    let jit_state = x86_jit_exec.JitExecState.new_tuned(32u32, 16384u32)
-                    let jit_obs = jit_state.share()
-                    defer jit_obs.destroy()
-                    provide { x86_jit_exec.JitRunnerLive(move jit_state) } {
-                        match (try x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)) {
-                            .Ok(eng) => {
-                                eng.cache = x86_exec.DecodeCache.with_capacity(65536u64)
-                                let eng_ictx = x86_interp.InterpCtx.with_segments(teb_va, 0u64)
-                                eng_ictx.tso = true
-                                eng_ictx.features = runner_cpuid_features()
-                                eng.set_interp_ctx(move eng_ictx)
-                                for va in all_dispatch_vas() {
-                                    let _ = (try eng.hooks.register(va, "builtin", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
-                                }
-                                sync_jit_hooks(handle, mut eng)
-                                put_slot(handle.jit_engine, move eng)
-                                defer destroy_jit_engine(handle)
-                                let run_res = execute_mapped_guest(handle, teb_va, stack_base, entry_va)
-                                if verbose {
-                                    let jt = jit_obs.totals()
-                                    let jc = jit_obs.cache_stats()
-                                    let je = jit_obs.ext_stats()
-                                    emit_stderr_line("jit stats: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} misses=${jc.misses} links=${jc.links_patched} ext=${je.ext_blocks_compiled} ic_upd=${je.ic_updates} ic_miss=${je.ic_misses}")
-                                }
-                                run_res
-                            }
-                            .Err(e) => {
-                                let msg = e.to_string()
-                                emit_stderr_line("error: failed to initialize JIT engine: $msg")
-                                (EXIT_ERROR, "jit init error: $msg")
-                            }
-                        }
+            let main_res = if use_win_pump {
+                let guest_task = fork {
+                    defer std.sync.Shared.with_mutex(guest_done) { mut d => d = true }
+                    let gh = spawner_h_mu.with { inner => share_runner_handle(inner) }
+                    defer close_runner_handle(move gh)
+                    let gch = spawner_ch_mu.with { inner => inner.share() }
+                    defer gch.destroy()
+                    let _ = (try port_signals.install_altstack(0u64)).is_ok()
+                    let g_prev_teb = win32_rt_base.tls_get_teb()
+                    let g_prev_err = win32_rt_base.tls_get_last_error()
+                    win32_rt_base.tls_set_teb(teb_va)
+                    win32_rt_base.tls_set_last_error(0u32)
+                    defer {
+                        win32_rt_base.tls_set_teb(g_prev_teb)
+                        win32_rt_base.tls_set_last_error(g_prev_err)
                     }
-                } else {
-                    provide { x86_exec.JitRunner.Disabled } {
-                        execute_mapped_guest(handle, teb_va, stack_base, entry_va)
-                    }
+                    run_main_guest_body(gh, gch, jit_enabled, teb_va, stack_base, entry_va, verbose)
                 }
+                let pending_msgs: Vec<(u64, u32, u64, u64)> = []
+                loop {
+                    drain_win_cmds_on_main(handle)
+                    pump_host_events_on_main(handle, mut pending_msgs)
+                    let done = std.sync.Shared.with_mutex(guest_done) { mut d => d }
+                    if done { break }
+                    sleep_brief_ns(4_000_000u64)
+                }
+                drain_win_cmds_on_main(handle)
+                std.sync.Shared.with_mutex(handle.meta) { mut m => m.win_pump_active = false }
+                std.tasks.Task.join_ok(move guest_task)
+            } else {
+                run_main_guest_body(handle, shared_crt_heap, jit_enabled, teb_va, stack_base, entry_va, verbose)
             }
             mark_process_exiting(handle)
             wake_fence_watcher(handle)

@@ -1567,3 +1567,48 @@ test "destroy_command_queue pins inflight queue on external wait timeout until s
         rt.reset_command_allocator(dev, a)?
     }
 }
+
+test "present_swapchain_blit attaches layer and blits RGBA8 back buffer" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "d3d12-blit-q")?
+        let sc = try {
+            dev.create_swapchain(.None, d3d12_resources.SwapchainDesc { width: 64, height: 64, format: 28, buffer_count: 2 })?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        // Headless swapchain returns `false` without error.
+        assert !rt.present_swapchain_blit(mut dev, q, sc)?
+
+        // Invalid unaligned layer pointer is rejected cleanly.
+        assert (try dev.swapchain_attach_layer(sc, 3u64)).is_err()
+
+        // Attach a `CAMetalLayer` via raw pointer; releasing caller's ref keeps swapchain's retain alive.
+        let layer = try { port_metal4.MetalLayer.new()? } catch { e => fail err_from_metal(e) }
+        try { dev.swapchain_attach_layer(sc, layer.handle().bits())? } catch { e => fail CmdError.from_resource(e) }
+        port_metal4.release(layer.handle())
+        let headless_after = try { dev.get_swapchain(sc)?.is_headless() } catch { e => fail CmdError.from_resource(e) }
+        assert !headless_after
+
+        // Blit (if drawable acquired) + present + second blit + discard_pending_drawable.
+        if rt.present_swapchain_blit(mut dev, q, sc)? {
+            try { dev.swapchain_present(sc, 0, 0)? } catch { e => fail CmdError.from_resource(e) }
+        }
+        if rt.present_swapchain_blit(mut dev, q, sc)? {
+            try { dev.swapchain_discard_pending_drawable(sc)? } catch { e => fail CmdError.from_resource(e) }
+        }
+        rt.queue_wait_idle(dev, q)?
+
+        // Detach layer returns swapchain to headless mode.
+        try { dev.swapchain_attach_layer(sc, 0u64)? } catch { e => fail CmdError.from_resource(e) }
+        assert !rt.present_swapchain_blit(mut dev, q, sc)?
+        try { dev.destroy_swapchain(sc)? } catch { e => fail CmdError.from_resource(e) }
+    }
+}

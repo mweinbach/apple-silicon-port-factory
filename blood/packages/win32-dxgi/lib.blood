@@ -366,6 +366,18 @@ pub fn DxgiState.swapchain_id(st: DxgiState, sc_va: u64) -> Option<d3d12_resourc
     }
 }
 
+/// Return `(queue_va, hwnd)` for a live `IDXGISwapChain*`.
+pub fn DxgiState.swapchain_queue_and_hwnd(st: DxgiState, sc_va: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(sc_va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some((sc.queue_va, sc.hwnd))
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
 /// Return the active `DXGI_MWA_*` flags associated with `hwnd` (`0` if none).
 pub fn DxgiState.window_mwa_flags(st: DxgiState, hwnd: u64) -> u32 {
     if hwnd == 0 {

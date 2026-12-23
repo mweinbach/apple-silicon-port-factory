@@ -5,15 +5,201 @@
 /// is headless). While headless (or when no window has been created), zero
 /// `WindowAppkitFfi` calls are issued so tests and headless runs stay completely
 /// AppKit-free at runtime.
+///
+/// When windowed in a live GUI session, `runtime.blood` keeps macOS's main
+/// thread running a lightweight pump (`drain_win_cmds_on_main` +
+/// `pump_host_events_on_main`) while guest `WinMain` and worker threads execute
+/// off-main-thread. Window creation, destruction, and fullscreen toggles proxy
+/// onto the main thread via `SharedMeta.win_cmds`, while `CAMetalLayer *`
+/// pointers and backing sizes are cached in `SharedMeta` so DXGI/Vulkan hooks
+/// never touch AppKit off the main thread.
 namespace port_runner
 
 priv const CW_USEDEFAULT_I32: i32 = -2147483648i32
+
+priv enum HostWinCmd {
+    Create { id: u64, hwnd: u64, title: str, w: u32, h: u32 }
+    Destroy { id: u64, raw: u64 }
+    SetFullscreen { id: u64, raw: u64, fullscreen: bool }
+}
 
 priv fn lookup_host_window(h: RunnerHandle, hwnd: u64) -> Option<u64> {
     if hwnd == 0u64 { return .None }
     std.sync.Shared.with_mutex(h.meta) { mut m =>
         if !m.windowed { return .None }
         m.host_windows.lookup(hwnd)
+    }
+}
+
+priv fn lookup_host_window_layer(h: RunnerHandle, hwnd: u64) -> u64 {
+    if hwnd == 0u64 { return 0u64 }
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if !m.windowed { return 0u64 }
+        m.host_window_layers.lookup(hwnd) ?? 0u64
+    }
+}
+
+priv fn lookup_host_window_size(h: RunnerHandle, hwnd: u64) -> (u32, u32) {
+    if hwnd == 0u64 { return (0u32, 0u32) }
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if !m.windowed { return (0u32, 0u32) }
+        m.host_window_sizes.get_cloned(hwnd) ?? (0u32, 0u32)
+    }
+}
+
+priv fn alloc_win_cmd_id(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        let id = m.next_win_cmd_id
+        m.next_win_cmd_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+        id
+    }
+}
+
+priv fn submit_win_cmd(
+    h: RunnerHandle,
+    id: u64,
+    move cmd: HostWinCmd,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cmd_box: std.sync.Shared<std.sync.Mutex<Option<HostWinCmd>>> =
+        std.sync.Shared.new_mutex(.Some(move cmd))
+    let queued = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if !m.win_pump_active || m.process_exiting || m.destroying {
+            return false
+        }
+        let got = std.sync.Shared.with_mutex(cmd_box) { mut b => std.mem.take(mut b) }
+        if got is .Some(c) {
+            m.win_cmds.push(move c)
+            true
+        } else {
+            false
+        }
+    }
+    std.sync.Shared.release_mutex(move cmd_box)
+    if !queued {
+        return 0u64
+    }
+    let spins: u32 = 0u32
+    loop {
+        let done: Option<u64> = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            if m.win_cmd_results.remove(id) is .Some(v) {
+                return .Some(v)
+            }
+            if !m.win_pump_active || m.process_exiting || m.destroying {
+                return .Some(0u64)
+            }
+            .None
+        }
+        if done is .Some(v) {
+            return v
+        }
+        if spins < 16u32 {
+            let _ = win32_ntdll.nt_yield_execution()
+            spins += 1u32
+        } else {
+            sleep_brief_ns(1_000_000u64)
+        }
+    }
+}
+
+priv fn refresh_host_window_size_on_main(
+    h: RunnerHandle,
+    hwnd: u64,
+    raw: u64,
+    fallback_w: u32,
+    fallback_h: u32,
+) needs { win32_window.WindowAppkitFfi } {
+    let sz: (u32, u32) = match (try win32_window.Window.from_raw(raw).metrics()) {
+        .Ok(mt) => if mt.backing_w > 0u32 && mt.backing_h > 0u32 {
+            (mt.backing_w, mt.backing_h)
+        } else {
+            (fallback_w, fallback_h)
+        }
+        .Err(_) => (fallback_w, fallback_h)
+    }
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if m.host_windows.contains(hwnd) {
+            m.host_window_sizes.insert(hwnd, sz)
+        }
+    }
+}
+
+priv fn create_host_window_on_main(
+    h: RunnerHandle,
+    hwnd: u64,
+    title: str,
+    w: u32,
+    ht: u32,
+) -> u64 needs { win32_window.WindowAppkitFfi } {
+    let cfg = win32_window.WindowConfig.new(title, w, ht)
+    match (try win32_window.Window.create(cfg)) {
+        .Ok(win) => {
+            let raw = win.raw()
+            let layer = (try win.metal_layer()).ok() ?? 0u64
+            let sz: (u32, u32) = match (try win.metrics()) {
+                .Ok(mt) => if mt.backing_w > 0u32 && mt.backing_h > 0u32 {
+                    (mt.backing_w, mt.backing_h)
+                } else {
+                    (w, ht)
+                }
+                .Err(_) => (w, ht)
+            }
+            std.sync.Shared.with_mutex(h.meta) { mut m =>
+                m.host_windows.insert(hwnd, raw)
+                m.win_to_hwnd.insert(raw, hwnd)
+                if layer != 0u64 {
+                    m.host_window_layers.insert(hwnd, layer)
+                }
+                m.host_window_sizes.insert(hwnd, sz)
+            }
+            let _ = (try win.set_visible(true)).is_ok()
+            raw
+        }
+        .Err(_) => 0u64
+    }
+}
+
+priv fn exec_win_cmd_on_main(
+    h: RunnerHandle,
+    move cmd: HostWinCmd,
+) needs { win32_window.WindowAppkitFfi } {
+    let (id, result) = match move cmd {
+        .Create { id, hwnd, title, w, h: ht } => {
+            (id, create_host_window_on_main(h, hwnd, title, w, ht))
+        }
+        .Destroy { id, raw } => {
+            let _ = (try win32_window.Window.from_raw(raw).destroy()).is_ok()
+            (id, 1u64)
+        }
+        .SetFullscreen { id, raw, fullscreen } => {
+            let ok = (try win32_window.Window.from_raw(raw).set_fullscreen(fullscreen)).is_ok()
+            if ok {
+                let hwnd_opt = std.sync.Shared.with_mutex(h.meta) { mut m => m.win_to_hwnd.lookup(raw) }
+                if hwnd_opt is .Some(hwnd) {
+                    let prev = lookup_host_window_size(h, hwnd)
+                    refresh_host_window_size_on_main(h, hwnd, raw, prev.0, prev.1)
+                }
+                (id, 1u64)
+            } else {
+                (id, 0u64)
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        m.win_cmd_results.insert(id, result)
+    }
+}
+
+priv fn drain_win_cmds_on_main(
+    h: RunnerHandle,
+) needs { win32_window.WindowAppkitFfi } {
+    let batch = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if m.win_cmds.is_empty() {
+            return Vec<HostWinCmd>.new()
+        }
+        std.mem.replace(mut m.win_cmds, [])
+    }
+    for cmd in move batch {
+        exec_win_cmd_on_main(h, move cmd)
     }
 }
 
@@ -25,9 +211,15 @@ priv fn maybe_create_host_window(
     raw_h: i32,
 ) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
     if hwnd == 0u64 { return }
-    let windowed = std.sync.Shared.with_mutex(h.meta) { mut m => m.windowed }
+    let (windowed, pump_active) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        (m.windowed, m.win_pump_active)
+    }
     if !windowed { return }
-    if !win32_window.is_main_thread() || !win32_window.has_gui_session() {
+    let on_main = win32_window.is_main_thread()
+    if !on_main && !pump_active {
+        return
+    }
+    if on_main && !win32_window.has_gui_session() {
         return
     }
     let title = if title_va != 0u64 {
@@ -37,35 +229,36 @@ priv fn maybe_create_host_window(
     }
     let w: u32 = if raw_w <= 0i32 || raw_w == CW_USEDEFAULT_I32 { 1280u32 } else { raw_w.cast_unsigned() }
     let ht: u32 = if raw_h <= 0i32 || raw_h == CW_USEDEFAULT_I32 { 720u32 } else { raw_h.cast_unsigned() }
-    let cfg = win32_window.WindowConfig.new(title, w, ht)
-    match (try win32_window.Window.create(cfg)) {
-        .Ok(win) => {
-            let raw = win.raw()
-            std.sync.Shared.with_mutex(h.meta) { mut m =>
-                m.host_windows.insert(hwnd, raw)
-                m.win_to_hwnd.insert(raw, hwnd)
-            }
-            let _ = (try win.set_visible(true)).is_ok()
-        }
-        .Err(_) => {}
+    if on_main {
+        let _ = create_host_window_on_main(h, hwnd, title, w, ht)
+    } else {
+        let id = alloc_win_cmd_id(h)
+        let _ = submit_win_cmd(h, id, .Create { id, hwnd, title, w, h: ht })
     }
 }
 
 priv fn maybe_destroy_host_window(
     h: RunnerHandle,
     hwnd: u64,
-) needs { win32_window.WindowAppkitFfi } {
+) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
     if hwnd == 0u64 { return }
-    let raw_opt: Option<u64> = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        if !m.windowed { return Option<u64>.None }
+    let (raw_opt, pump_active) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if !m.windowed { return (Option<u64>.None, false) }
         if m.host_windows.remove(hwnd) is .Some(r) {
             let _ = m.win_to_hwnd.remove(r)
-            return .Some(r)
+            let _ = m.host_window_layers.remove(hwnd)
+            let _ = m.host_window_sizes.remove(hwnd)
+            return (.Some(r), m.win_pump_active)
         }
-        .None
+        (.None, m.win_pump_active)
     }
     if raw_opt is .Some(raw) {
-        let _ = (try win32_window.Window.from_raw(raw).destroy()).is_ok()
+        if win32_window.is_main_thread() {
+            let _ = (try win32_window.Window.from_raw(raw).destroy()).is_ok()
+        } else if pump_active {
+            let id = alloc_win_cmd_id(h)
+            let _ = submit_win_cmd(h, id, .Destroy { id, raw })
+        }
     }
 }
 
@@ -73,6 +266,8 @@ priv fn destroy_all_host_windows(
     h: RunnerHandle,
 ) needs { win32_window.WindowAppkitFfi } {
     let raws: Vec<u64> = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        m.host_window_layers = Map.new()
+        m.host_window_sizes = Map.new()
         if m.host_windows.is_empty() { return [] }
         let out: Vec<u64> = []
         for k in m.win_to_hwnd.keys_view() {
@@ -82,8 +277,55 @@ priv fn destroy_all_host_windows(
         m.win_to_hwnd = Map.new()
         out
     }
+    if raws.is_empty() { return }
     for raw in raws {
         let _ = (try win32_window.Window.from_raw(raw).destroy()).is_ok()
+    }
+}
+
+priv fn collect_host_events_on_main(
+    h: RunnerHandle,
+    mut out: Vec<(u64, u32, u64, u64)>,
+) needs { win32_window.WindowAppkitFfi } {
+    let active = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        m.windowed && !m.host_windows.is_empty()
+    }
+    if !active { return }
+    let _ = (try win32_window.pump_events(64u32)).is_ok()
+    let .Ok(polled) = try win32_window.poll_events(64u32) else { return }
+    for ev in polled.events {
+        let wraw = ev.window.raw()
+        let hwnd_opt = std.sync.Shared.with_mutex(h.meta) { mut m => m.win_to_hwnd.lookup(wraw) }
+        if hwnd_opt is .Some(hwnd) {
+            match ev.kind {
+                .Resize { width, height } => {
+                    refresh_host_window_size_on_main(h, hwnd, wraw, width, height)
+                }
+                .DpiChanged { .. } => {
+                    let prev = lookup_host_window_size(h, hwnd)
+                    refresh_host_window_size_on_main(h, hwnd, wraw, prev.0, prev.1)
+                }
+                _ => {}
+            }
+            if win32_window.event_to_win32(ev) is .Some(wm) {
+                out.push((hwnd, wm.msg, wm.wparam, wm.lparam))
+            }
+        }
+    }
+}
+
+priv fn pump_host_events_on_main(
+    h: RunnerHandle,
+    mut pending: Vec<(u64, u32, u64, u64)>,
+) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    collect_host_events_on_main(h, mut pending)
+    if pending.is_empty() { return }
+    if try_take_slot_mt(h, SLOT_UGA, h.uga) is .Some(uga) {
+        let batch = std.mem.replace(mut pending, [])
+        for m in move batch {
+            let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, m.0, m.1, m.2, m.3)
+        }
+        put_slot_mt(h, SLOT_UGA, h.uga, move uga)
     }
 }
 
@@ -92,64 +334,60 @@ priv fn maybe_pump_host_events(
     mut uga: win32_user_gdi_advapi.UserGdiAdvapiState,
 ) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
     let active = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        m.windowed && !m.host_windows.is_empty()
+        m.windowed && !m.host_windows.is_empty() && !m.win_pump_active
     }
     if !active || !win32_window.is_main_thread() {
         return
     }
-    let _ = (try win32_window.pump_events(64u32)).is_ok()
-    let .Ok(polled) = try win32_window.poll_events(64u32) else { return }
-    for ev in polled.events {
-        let wraw = ev.window.raw()
-        let hwnd_opt = std.sync.Shared.with_mutex(h.meta) { mut m => m.win_to_hwnd.lookup(wraw) }
-        if hwnd_opt is .Some(hwnd) {
-            if win32_window.event_to_win32(ev) is .Some(wm) {
-                let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, hwnd, wm.msg, wm.wparam, wm.lparam)
-            }
-        }
+    let batch: Vec<(u64, u32, u64, u64)> = []
+    collect_host_events_on_main(h, mut batch)
+    for m in move batch {
+        let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, m.0, m.1, m.2, m.3)
     }
 }
 
-/// DXGI swapchain surface hook bridging `HWND` queries to live `win32_window`
+/// DXGI swapchain surface hook bridging `HWND` queries to cached `win32_window`
 /// backing metrics and borderless fullscreen when `--window` / `PORT_HEADLESS=0`
 /// is active (headless no-op returning `(0, 0)` / `false` otherwise).
 priv layer RunnerDxgiSurfaceHook(
     move h: RunnerHandle,
-): win32_dxgi.DxgiSurfaceHook needs { win32_window.WindowAppkitFfi } {
+): win32_dxgi.DxgiSurfaceHook needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
     defer close_runner_handle(move h)
 
     fn window_size(hwnd: u64) -> (u32, u32) {
-        let .Some(raw) = lookup_host_window(h, hwnd) else { return (0u32, 0u32) }
-        match (try win32_window.Window.from_raw(raw).metrics()) {
-            .Ok(m) => (m.backing_w, m.backing_h)
-            .Err(_) => (0u32, 0u32)
-        }
+        lookup_host_window_size(h, hwnd)
     }
 
     fn set_fullscreen(hwnd: u64, fullscreen: bool) -> bool {
         let .Some(raw) = lookup_host_window(h, hwnd) else { return false }
-        (try win32_window.Window.from_raw(raw).set_fullscreen(fullscreen)).is_ok()
+        if win32_window.is_main_thread() {
+            let ok = (try win32_window.Window.from_raw(raw).set_fullscreen(fullscreen)).is_ok()
+            if ok {
+                let prev = lookup_host_window_size(h, hwnd)
+                refresh_host_window_size_on_main(h, hwnd, raw, prev.0, prev.1)
+            }
+            return ok
+        }
+        let pump_active = std.sync.Shared.with_mutex(h.meta) { mut m => m.win_pump_active }
+        if !pump_active { return false }
+        let id = alloc_win_cmd_id(h)
+        submit_win_cmd(h, id, .SetFullscreen { id, raw, fullscreen }) != 0u64
     }
 }
 
-/// Vulkan `VK_KHR_win32_surface` hook supplying the unretained `CAMetalLayer *`
-/// and backing extent from `win32_window` when windowed (returns `0` / `(0, 0)`
-/// while headless).
+/// Vulkan `VK_KHR_win32_surface` hook supplying the cached unretained
+/// `CAMetalLayer *` and backing extent from `win32_window` when windowed
+/// (returns `0` / `(0, 0)` while headless).
 priv layer RunnerVulkanSurfaceHook(
     move h: RunnerHandle,
-): win32_vulkan.Win32SurfaceHook needs { win32_window.WindowAppkitFfi } {
+): win32_vulkan.Win32SurfaceHook {
     defer close_runner_handle(move h)
 
     fn metal_layer_for_hwnd(hwnd: u64) -> u64 {
-        let .Some(raw) = lookup_host_window(h, hwnd) else { return 0u64 }
-        (try win32_window.Window.from_raw(raw).metal_layer()).ok() ?? 0u64
+        lookup_host_window_layer(h, hwnd)
     }
 
     fn window_extent(hwnd: u64) -> (u32, u32) {
-        let .Some(raw) = lookup_host_window(h, hwnd) else { return (0u32, 0u32) }
-        match (try win32_window.Window.from_raw(raw).metrics()) {
-            .Ok(m) => (m.backing_w, m.backing_h)
-            .Err(_) => (0u32, 0u32)
-        }
+        lookup_host_window_size(h, hwnd)
     }
 }

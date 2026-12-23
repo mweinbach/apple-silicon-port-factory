@@ -909,6 +909,17 @@ pub fn MetalLayer.new() -> MetalLayer needs { Metal4Ffi } fails { MetalError } {
     MetalLayer { raw: raw }
 }
 
+/// Retain an unretained `CAMetalLayer *` bridge pointer obtained from a host
+/// windowing shim (returns `.None` when null or unaligned). Caller owns the
+/// returned retain and must release it with `port_metal4.release`.
+pub fn MetalLayer.retain_raw(raw_ptr: u64) -> Option<MetalLayer> needs { Metal4Ffi } {
+    if raw_ptr == 0 || (raw_ptr & 7) != 0 {
+        return .None
+    }
+    let retained = Metal4Ffi.retain(raw_ptr)
+    if retained == 0 { .None } else { .Some(MetalLayer { raw: retained }) }
+}
+
 pub fn MetalLayer.attach_view(layer: MetalLayer, view: MtlHandle) needs { Metal4Ffi } fails { MetalError } {
     if Metal4Ffi.layer_attach_view(layer.raw, view.bits()) != 0 {
         fail .Failed { message: "failed to attach CAMetalLayer to view" }
