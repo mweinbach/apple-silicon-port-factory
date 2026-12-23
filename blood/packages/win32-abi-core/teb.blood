@@ -1,0 +1,546 @@
+/// Exact Win64 `TEB`, `PEB`, loader-list, process-parameter, and `KUSER_SHARED_DATA`
+/// field offsets plus pure, bounds-checked byte-slice read/write helpers (zero FFI).
+namespace win32_abi_core
+
+// ---------------------------------------------------------------------------
+// TEB (Thread Environment Block, x64)
+// ---------------------------------------------------------------------------
+
+pub const TEB_SIZE: u64 = 0x2000
+
+pub const TEB_EXCEPTION_LIST: u64 = 0x00
+pub const TEB_STACK_BASE: u64 = 0x08
+pub const TEB_STACK_LIMIT: u64 = 0x10
+pub const TEB_SUB_SYSTEM_TIB: u64 = 0x18
+pub const TEB_FIBER_DATA: u64 = 0x20
+pub const TEB_ARBITRARY_USER_POINTER: u64 = 0x28
+pub const TEB_SELF: u64 = 0x30
+pub const TEB_ENVIRONMENT_POINTER: u64 = 0x38
+pub const TEB_CLIENT_ID_PROCESS: u64 = 0x40
+pub const TEB_CLIENT_ID_THREAD: u64 = 0x48
+pub const TEB_ACTIVE_RPC_HANDLE: u64 = 0x50
+pub const TEB_TLS_POINTER: u64 = 0x58
+pub const TEB_PEB: u64 = 0x60
+pub const TEB_LAST_ERROR: u64 = 0x68
+pub const TEB_CURRENT_LOCALE: u64 = 0x108
+pub const TEB_WIN32_CLIENT_INFO: u64 = 0x800
+pub const TEB_WIN32_DESKTOP_INFO: u64 = 0x820
+pub const TEB_WIN32_DESKTOP_BASE: u64 = 0x828
+pub const TEB_WIN32_CLIENT_FLAGS: u64 = 0x8E0
+pub const TEB_LAST_STATUS: u64 = 0x1250
+pub const TEB_DEALLOCATION_STACK: u64 = 0x1478
+pub const TEB_TLS_SLOTS: u64 = 0x1480
+pub const TEB_TLS_EXPANSION_SLOTS: u64 = 0x1780
+pub const TEB_FLS_DATA: u64 = 0x17C8
+/// 16-byte-aligned scratch region within the 8 KiB TEB used during `CONTEXT` restore.
+pub const TEB_SCRATCH_CONTEXT: u64 = 0x1900
+
+pub const TLS_MINIMUM_AVAILABLE: u64 = 64
+pub const TLS_EXPANSION_SLOT_COUNT: u64 = 1024
+pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF
+pub const DEFAULT_LOCALE_EN_US: u32 = 0x0409
+pub const GS_SLOT_COUNT: u64 = 32
+
+// ---------------------------------------------------------------------------
+// PEB (Process Environment Block, x64)
+// ---------------------------------------------------------------------------
+
+pub const PEB_SIZE: u64 = 0x1000
+
+pub const PEB_BEING_DEBUGGED: u64 = 0x02
+pub const PEB_IMAGE_BASE: u64 = 0x10
+pub const PEB_LDR: u64 = 0x18
+pub const PEB_PROCESS_PARAMETERS: u64 = 0x20
+pub const PEB_PROCESS_HEAP: u64 = 0x30
+pub const PEB_FAST_PEB_LOCK: u64 = 0x38
+pub const PEB_TLS_EXPANSION_COUNTER: u64 = 0x6C
+pub const PEB_NUMBER_OF_PROCESSORS: u64 = 0xB8
+pub const PEB_NT_GLOBAL_FLAG: u64 = 0xBC
+pub const PEB_LOADER_LOCK: u64 = 0x110
+pub const PEB_OS_MAJOR: u64 = 0x118
+pub const PEB_OS_MINOR: u64 = 0x11C
+pub const PEB_OS_BUILD: u64 = 0x120
+pub const PEB_OS_PLATFORM_ID: u64 = 0x124
+pub const PEB_IMAGE_SUBSYSTEM: u64 = 0x128
+pub const PEB_SESSION_ID: u64 = 0x2C0
+
+/// Windows 10 22H2 version tuple reported across PEB, `GetVersionEx`, and `KUSER_SHARED_DATA`.
+pub const OS_MAJOR: u32 = 10
+pub const OS_MINOR: u32 = 0
+pub const OS_BUILD: u32 = 19045
+pub const OS_PLATFORM_WIN32_NT: u32 = 2
+
+// ---------------------------------------------------------------------------
+// PEB_LDR_DATA, LDR_DATA_TABLE_ENTRY, and RTL_USER_PROCESS_PARAMETERS (x64)
+// ---------------------------------------------------------------------------
+
+pub const PEB_LDR_SIZE: u64 = 0x60
+pub const PEB_LDR_LENGTH_VALUE: u32 = 0x58
+pub const PEB_LDR_LENGTH: u64 = 0x00
+pub const PEB_LDR_INITIALIZED: u64 = 0x04
+pub const PEB_LDR_IN_LOAD_ORDER: u64 = 0x10
+pub const PEB_LDR_IN_MEMORY_ORDER: u64 = 0x20
+pub const PEB_LDR_IN_INIT_ORDER: u64 = 0x30
+
+pub const LDR_ENTRY_SIZE: u64 = 0x120
+pub const LDR_IN_LOAD_ORDER: u64 = 0x00
+pub const LDR_IN_MEMORY_ORDER: u64 = 0x10
+pub const LDR_IN_INIT_ORDER: u64 = 0x20
+pub const LDR_DLL_BASE: u64 = 0x30
+pub const LDR_ENTRY_POINT: u64 = 0x38
+pub const LDR_SIZE_OF_IMAGE: u64 = 0x40
+pub const LDR_FULL_DLL_NAME: u64 = 0x48
+pub const LDR_BASE_DLL_NAME: u64 = 0x58
+pub const LDR_FLAGS: u64 = 0x68
+pub const LDR_OBSOLETE_LOAD_COUNT: u64 = 0x6C
+pub const LDR_TLS_INDEX: u64 = 0x6E
+pub const LDR_HASH_LINKS: u64 = 0x70
+pub const LDR_TIME_DATE_STAMP: u64 = 0x80
+
+pub const PROCESS_PARAMS_SIZE: u64 = 0x400
+pub const PROCESS_PARAMS_NORMALIZED: u32 = 1
+pub const PP_MAXIMUM_LENGTH: u64 = 0x00
+pub const PP_LENGTH: u64 = 0x04
+pub const PP_FLAGS: u64 = 0x08
+pub const PP_CURRENT_DIRECTORY: u64 = 0x38
+pub const PP_IMAGE_PATH_NAME: u64 = 0x60
+pub const PP_COMMAND_LINE: u64 = 0x70
+pub const PP_ENVIRONMENT: u64 = 0x80
+pub const PP_ENVIRONMENT_SIZE: u64 = 0x3F0
+
+// ---------------------------------------------------------------------------
+// KUSER_SHARED_DATA (0x7FFE_0000, 4 KiB)
+// ---------------------------------------------------------------------------
+
+pub const KUSER_SHARED_DATA_VA: u64 = 0x7FFE_0000
+pub const KUSER_SHARED_DATA_SIZE: u64 = 0x1000
+pub const KUSER_TICK_COUNT_LOW_DEPRECATED: u64 = 0x000
+pub const KUSER_TICK_COUNT_MULTIPLIER: u64 = 0x004
+pub const KUSER_TICK_COUNT_MULTIPLIER_DEFAULT: u32 = 0x0FA0_0000
+pub const KUSER_INTERRUPT_TIME: u64 = 0x008
+pub const KUSER_SYSTEM_TIME: u64 = 0x014
+pub const KUSER_TIME_ZONE_BIAS: u64 = 0x020
+pub const KUSER_IMAGE_NUMBER_LOW: u64 = 0x02C
+pub const KUSER_IMAGE_NUMBER_HIGH: u64 = 0x02E
+pub const KUSER_NT_SYSTEM_ROOT: u64 = 0x030
+pub const KUSER_NT_SYSTEM_ROOT_MAX_BYTES: u64 = 520
+pub const KUSER_TIME_ZONE_ID: u64 = 0x240
+pub const KUSER_LARGE_PAGE_MINIMUM: u64 = 0x244
+pub const KUSER_LARGE_PAGE_MINIMUM_DEFAULT: u32 = 0x0020_0000
+pub const KUSER_NT_BUILD_NUMBER: u64 = 0x260
+pub const KUSER_NT_PRODUCT_TYPE: u64 = 0x264
+pub const KUSER_PRODUCT_TYPE_IS_VALID: u64 = 0x268
+pub const KUSER_NATIVE_PROCESSOR_ARCHITECTURE: u64 = 0x26A
+pub const KUSER_NT_MAJOR_VERSION: u64 = 0x26C
+pub const KUSER_NT_MINOR_VERSION: u64 = 0x270
+pub const KUSER_PROCESSOR_FEATURES: u64 = 0x274
+pub const KUSER_PROCESSOR_FEATURE_COUNT: u64 = 64
+pub const KUSER_SUITE_MASK: u64 = 0x2D0
+pub const KUSER_NX_SUPPORT_POLICY: u64 = 0x2D5
+pub const KUSER_LAST_SYSTEM_RIT_EVENT_TICK_COUNT: u64 = 0x2E4
+pub const KUSER_NUMBER_OF_PHYSICAL_PAGES: u64 = 0x2E8
+pub const KUSER_QPC_FREQUENCY: u64 = 0x300
+pub const KUSER_QPC_FREQUENCY_DEFAULT: i64 = 10_000_000
+pub const KUSER_TICK_COUNT: u64 = 0x320
+pub const KUSER_COOKIE: u64 = 0x330
+pub const KUSER_CONSOLE_SESSION_FOREGROUND_PROCESS_ID: u64 = 0x338
+pub const KUSER_UNPARKED_PROCESSOR_COUNT: u64 = 0x36A
+pub const KUSER_ACTIVE_PROCESSOR_COUNT: u64 = 0x3C0
+pub const KUSER_ACTIVE_GROUP_COUNT: u64 = 0x3C4
+pub const KUSER_XSTATE_OFFSET: u64 = 0x3D8
+pub const KUSER_XSTATE_ENABLED_FEATURES: u64 = 0x3D8
+pub const KUSER_XSTATE_ENABLED_VOLATILE_FEATURES: u64 = 0x3E0
+pub const KUSER_XSTATE_SIZE: u64 = 0x3E8
+pub const KUSER_XSTATE_CONTROL_FLAGS: u64 = 0x3EC
+pub const KUSER_XSTATE_FEATURES: u64 = 0x3F0
+pub const KUSER_XSTATE_ALL_FEATURE_SIZE: u64 = 0x600
+pub const KUSER_XSTATE_ALL_FEATURES: u64 = 0x604
+
+pub const KSYSTEM_TIME_SIZE: u64 = 12
+/// 15.625 ms Windows default clock tick in 100-nanosecond units.
+pub const KUSER_TICK_100NS: u64 = 156_250
+pub const KUSER_IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664
+pub const NT_PRODUCT_WIN_NT: u32 = 1
+pub const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9
+pub const VER_SUITE_SINGLEUSERTS: u32 = 0x0100
+pub const NX_SUPPORT_POLICY_OPTIN: u8 = 2
+
+// ---------------------------------------------------------------------------
+// Buffer constructors
+// ---------------------------------------------------------------------------
+
+priv fn alloc_zeroed(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.resize_u8(len, 0)
+    out
+}
+
+priv fn zero_prefix(mut buf: [u8], len: u64) fails { port_bytes.BytesError } {
+    if buf.len() < len { fail .OutOfBounds }
+    for i in 0..len {
+        buf[i] = 0
+    }
+}
+
+pub fn new_teb_buffer() -> Vec<u8> { alloc_zeroed(TEB_SIZE) }
+pub fn new_peb_buffer() -> Vec<u8> { alloc_zeroed(PEB_SIZE) }
+pub fn new_peb_ldr_buffer() -> Vec<u8> { alloc_zeroed(PEB_LDR_SIZE) }
+pub fn new_kuser_buffer() -> Vec<u8> { alloc_zeroed(KUSER_SHARED_DATA_SIZE) }
+
+// ---------------------------------------------------------------------------
+// TEB initialization and slice accessors
+// ---------------------------------------------------------------------------
+
+/// Initial values written into a Win64 TEB buffer by `init_teb`.
+@derive(Copy, Default, Eq, Show)
+pub struct TebInit {
+    pub self_va: u64 = 0
+    pub peb_va: u64 = 0
+    pub stack_base: u64 = 0
+    pub stack_limit: u64 = 0
+    pub pid: u64 = 0
+    pub tid: u64 = 0
+    pub locale: u32 = DEFAULT_LOCALE_EN_US
+    pub client_flags: u64 = 0
+}
+
+/// Zero the first `TEB_SIZE` bytes of `buf` and populate the standard Win64 TEB fields.
+pub fn init_teb(mut buf: [u8], cfg: TebInit) fails { port_bytes.BytesError } {
+    zero_prefix(mut buf, TEB_SIZE)?
+    port_bytes.write_u64_le(mut buf, TEB_STACK_BASE, cfg.stack_base)?
+    port_bytes.write_u64_le(mut buf, TEB_STACK_LIMIT, cfg.stack_limit)?
+    port_bytes.write_u64_le(mut buf, TEB_DEALLOCATION_STACK, cfg.stack_limit)?
+    port_bytes.write_u64_le(mut buf, TEB_SELF, cfg.self_va)?
+    port_bytes.write_u64_le(mut buf, TEB_CLIENT_ID_PROCESS, cfg.pid)?
+    port_bytes.write_u64_le(mut buf, TEB_CLIENT_ID_THREAD, cfg.tid)?
+    port_bytes.write_u64_le(mut buf, TEB_PEB, cfg.peb_va)?
+    port_bytes.write_u32_le(mut buf, TEB_CURRENT_LOCALE, cfg.locale)?
+    if cfg.client_flags != 0 {
+        port_bytes.write_u64_le(mut buf, TEB_WIN32_CLIENT_FLAGS, cfg.client_flags)?
+    }
+}
+
+pub fn teb_read_u32(buf: [u8], offset: u64) -> u32 fails { port_bytes.BytesError } {
+    port_bytes.read_u32_le(buf, offset)?
+}
+
+pub fn teb_write_u32(mut buf: [u8], offset: u64, value: u32) fails { port_bytes.BytesError } {
+    port_bytes.write_u32_le(mut buf, offset, value)?
+}
+
+pub fn teb_read_u64(buf: [u8], offset: u64) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, offset)?
+}
+
+pub fn teb_write_u64(mut buf: [u8], offset: u64, value: u64) fails { port_bytes.BytesError } {
+    port_bytes.write_u64_le(mut buf, offset, value)?
+}
+
+pub fn teb_self(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, TEB_SELF)?
+}
+
+pub fn teb_peb(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, TEB_PEB)?
+}
+
+pub fn teb_stack_base(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, TEB_STACK_BASE)?
+}
+
+pub fn teb_stack_limit(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, TEB_STACK_LIMIT)?
+}
+
+pub fn teb_fiber_data(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, TEB_FIBER_DATA)?
+}
+
+pub fn teb_set_fiber_data(mut buf: [u8], value: u64) fails { port_bytes.BytesError } {
+    port_bytes.write_u64_le(mut buf, TEB_FIBER_DATA, value)?
+}
+
+pub fn teb_tls_pointer(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, TEB_TLS_POINTER)?
+}
+
+pub fn teb_set_tls_pointer(mut buf: [u8], value: u64) fails { port_bytes.BytesError } {
+    port_bytes.write_u64_le(mut buf, TEB_TLS_POINTER, value)?
+}
+
+pub fn teb_pid(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, TEB_CLIENT_ID_PROCESS)?
+}
+
+pub fn teb_tid(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, TEB_CLIENT_ID_THREAD)?
+}
+
+pub fn teb_last_error(buf: [u8]) -> u32 fails { port_bytes.BytesError } {
+    port_bytes.read_u32_le(buf, TEB_LAST_ERROR)?
+}
+
+pub fn teb_set_last_error(mut buf: [u8], err: u32) fails { port_bytes.BytesError } {
+    port_bytes.write_u32_le(mut buf, TEB_LAST_ERROR, err)?
+}
+
+pub fn teb_last_status(buf: [u8]) -> u32 fails { port_bytes.BytesError } {
+    port_bytes.read_u32_le(buf, TEB_LAST_STATUS)?
+}
+
+pub fn teb_set_last_status(mut buf: [u8], status: u32) fails { port_bytes.BytesError } {
+    port_bytes.write_u32_le(mut buf, TEB_LAST_STATUS, status)?
+}
+
+/// Byte offset of inline TLS slot `index` (`0..TLS_MINIMUM_AVAILABLE`).
+pub fn teb_tls_slot_offset(index: u64) -> u64 fails { port_bytes.BytesError } {
+    if index >= TLS_MINIMUM_AVAILABLE { fail .OutOfBounds }
+    TEB_TLS_SLOTS + index * 8
+}
+
+pub fn teb_tls_slot(buf: [u8], index: u64) -> u64 fails { port_bytes.BytesError } {
+    let off = teb_tls_slot_offset(index)?
+    port_bytes.read_u64_le(buf, off)?
+}
+
+pub fn teb_set_tls_slot(mut buf: [u8], index: u64, value: u64) fails { port_bytes.BytesError } {
+    let off = teb_tls_slot_offset(index)?
+    port_bytes.write_u64_le(mut buf, off, value)?
+}
+
+pub fn teb_tls_expansion_slots(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, TEB_TLS_EXPANSION_SLOTS)?
+}
+
+pub fn teb_set_tls_expansion_slots(mut buf: [u8], ptr: u64) fails { port_bytes.BytesError } {
+    port_bytes.write_u64_le(mut buf, TEB_TLS_EXPANSION_SLOTS, ptr)?
+}
+
+pub fn teb_fls_data(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, TEB_FLS_DATA)?
+}
+
+pub fn teb_set_fls_data(mut buf: [u8], ptr: u64) fails { port_bytes.BytesError } {
+    port_bytes.write_u64_le(mut buf, TEB_FLS_DATA, ptr)?
+}
+
+// ---------------------------------------------------------------------------
+// PEB and PEB_LDR_DATA initialization and slice accessors
+// ---------------------------------------------------------------------------
+
+/// Initial values written into a Win64 PEB buffer by `init_peb`.
+@derive(Copy, Default, Eq, Show)
+pub struct PebInit {
+    pub image_base: u64 = 0
+    pub ldr_va: u64 = 0
+    pub process_parameters: u64 = 0
+    pub process_heap: u64 = 0
+    pub fast_peb_lock: u64 = 0
+    pub loader_lock: u64 = 0
+    pub num_processors: u32 = 1
+    pub image_subsystem: u32 = 0
+    pub session_id: u32 = 1
+    pub being_debugged: u8 = 0
+}
+
+/// Zero the first `PEB_SIZE` bytes of `buf` and populate the standard Win64 PEB fields.
+pub fn init_peb(mut buf: [u8], cfg: PebInit) fails { port_bytes.BytesError } {
+    zero_prefix(mut buf, PEB_SIZE)?
+    let ncpus = if cfg.num_processors == 0 { 1 } else { cfg.num_processors }
+    port_bytes.write_u8(mut buf, PEB_BEING_DEBUGGED, cfg.being_debugged)?
+    port_bytes.write_u64_le(mut buf, PEB_IMAGE_BASE, cfg.image_base)?
+    port_bytes.write_u64_le(mut buf, PEB_LDR, cfg.ldr_va)?
+    port_bytes.write_u64_le(mut buf, PEB_PROCESS_PARAMETERS, cfg.process_parameters)?
+    port_bytes.write_u64_le(mut buf, PEB_PROCESS_HEAP, cfg.process_heap)?
+    port_bytes.write_u64_le(mut buf, PEB_FAST_PEB_LOCK, cfg.fast_peb_lock)?
+    port_bytes.write_u32_le(mut buf, PEB_NUMBER_OF_PROCESSORS, ncpus)?
+    port_bytes.write_u64_le(mut buf, PEB_LOADER_LOCK, cfg.loader_lock)?
+    port_bytes.write_u32_le(mut buf, PEB_OS_MAJOR, OS_MAJOR)?
+    port_bytes.write_u32_le(mut buf, PEB_OS_MINOR, OS_MINOR)?
+    port_bytes.write_u16_le(mut buf, PEB_OS_BUILD, OS_BUILD.to_u16())?
+    port_bytes.write_u32_le(mut buf, PEB_OS_PLATFORM_ID, OS_PLATFORM_WIN32_NT)?
+    port_bytes.write_u32_le(mut buf, PEB_IMAGE_SUBSYSTEM, cfg.image_subsystem)?
+    port_bytes.write_u32_le(mut buf, PEB_SESSION_ID, cfg.session_id)?
+}
+
+/// Zero the first `PEB_LDR_SIZE` bytes of `buf` and initialize its three empty circular lists
+/// rooted at guest virtual address `ldr_va`.
+pub fn init_peb_ldr(mut buf: [u8], ldr_va: u64) fails { port_bytes.BytesError } {
+    zero_prefix(mut buf, PEB_LDR_SIZE)?
+    let load_va = port_bytes.checked_add_u64(ldr_va, PEB_LDR_IN_LOAD_ORDER)?
+    let mem_va = port_bytes.checked_add_u64(ldr_va, PEB_LDR_IN_MEMORY_ORDER)?
+    let init_va = port_bytes.checked_add_u64(ldr_va, PEB_LDR_IN_INIT_ORDER)?
+    port_bytes.write_u32_le(mut buf, PEB_LDR_LENGTH, PEB_LDR_LENGTH_VALUE)?
+    port_bytes.write_u8(mut buf, PEB_LDR_INITIALIZED, 1)?
+    ListEntry.empty_at(load_va).write_le(mut buf, PEB_LDR_IN_LOAD_ORDER)?
+    ListEntry.empty_at(mem_va).write_le(mut buf, PEB_LDR_IN_MEMORY_ORDER)?
+    ListEntry.empty_at(init_va).write_le(mut buf, PEB_LDR_IN_INIT_ORDER)?
+}
+
+pub fn peb_being_debugged(buf: [u8]) -> u8 fails { port_bytes.BytesError } {
+    port_bytes.read_u8(buf, PEB_BEING_DEBUGGED)?
+}
+
+pub fn peb_set_being_debugged(mut buf: [u8], value: u8) fails { port_bytes.BytesError } {
+    port_bytes.write_u8(mut buf, PEB_BEING_DEBUGGED, value)?
+}
+
+pub fn peb_image_base(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, PEB_IMAGE_BASE)?
+}
+
+pub fn peb_set_image_base(mut buf: [u8], base: u64, subsystem: u16) fails { port_bytes.BytesError } {
+    port_bytes.write_u64_le(mut buf, PEB_IMAGE_BASE, base)?
+    port_bytes.write_u32_le(mut buf, PEB_IMAGE_SUBSYSTEM, subsystem.to_u32())?
+}
+
+pub fn peb_ldr(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, PEB_LDR)?
+}
+
+pub fn peb_process_parameters(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, PEB_PROCESS_PARAMETERS)?
+}
+
+pub fn peb_set_process_parameters(mut buf: [u8], pp: u64) fails { port_bytes.BytesError } {
+    port_bytes.write_u64_le(mut buf, PEB_PROCESS_PARAMETERS, pp)?
+}
+
+pub fn peb_process_heap(buf: [u8]) -> u64 fails { port_bytes.BytesError } {
+    port_bytes.read_u64_le(buf, PEB_PROCESS_HEAP)?
+}
+
+pub fn peb_num_processors(buf: [u8]) -> u32 fails { port_bytes.BytesError } {
+    port_bytes.read_u32_le(buf, PEB_NUMBER_OF_PROCESSORS)?
+}
+
+/// Read `(OSMajorVersion, OSMinorVersion, OSBuildNumber)` from a PEB buffer.
+pub fn peb_os_version(buf: [u8]) -> (u32, u32, u16) fails { port_bytes.BytesError } {
+    let major = port_bytes.read_u32_le(buf, PEB_OS_MAJOR)?
+    let minor = port_bytes.read_u32_le(buf, PEB_OS_MINOR)?
+    let build = port_bytes.read_u16_le(buf, PEB_OS_BUILD)?
+    (major, minor, build)
+}
+
+// ---------------------------------------------------------------------------
+// KUSER_SHARED_DATA helpers
+// ---------------------------------------------------------------------------
+
+/// Write a 12-byte `KSYSTEM_TIME` triple in the Windows writer order
+/// (`High2Time`, then `LowPart`, then `High1Time`).
+pub fn write_ksystem_time(mut buf: [u8], offset: u64, value: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, KSYSTEM_TIME_SIZE, buf.len())?
+    let lo = (value & 0xFFFF_FFFF).to_u32()
+    let hi = (value >> 32).to_u32()
+    port_bytes.write_u32_le(mut buf, offset + 8, hi)?
+    port_bytes.write_u32_le(mut buf, offset, lo)?
+    port_bytes.write_u32_le(mut buf, offset + 4, hi)?
+}
+
+/// Read a 12-byte `KSYSTEM_TIME` snapshot, returning `.None` if `High1Time != High2Time` (torn).
+pub fn read_ksystem_time(buf: [u8], offset: u64) -> Option<u64> fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, KSYSTEM_TIME_SIZE, buf.len())?
+    let hi1 = port_bytes.read_u32_le(buf, offset + 4)?
+    let lo = port_bytes.read_u32_le(buf, offset)?
+    let hi2 = port_bytes.read_u32_le(buf, offset + 8)?
+    if hi1 != hi2 { return .None }
+    .Some((hi1.to_u64() << 32) | lo.to_u64())
+}
+
+/// Compute a deterministic, non-zero, odd pointer-encoding cookie from a process ID.
+@overflow(wrap)
+pub fn kuser_cookie_for_pid(pid: u32) -> u32 {
+    ((pid * 0x9E37_79B1) ^ 0x5A5A_A5A5) | 1
+}
+
+/// Convert a `KUSER_SHARED_DATA.TickCount` counter and multiplier into wrapping milliseconds.
+@overflow(wrap)
+pub fn kuser_tick_count_ms(ticks: u64, multiplier: u32) -> u32 {
+    ((ticks * multiplier.to_u64()) >> 24).to_u32()
+}
+
+/// Initial values written into a `KUSER_SHARED_DATA` page by `init_kuser_shared_data`.
+@derive(Eq)
+pub struct KuserInit {
+    pub num_processors: u32 = 1
+    pub physical_pages: u32 = 0
+    pub tz_bias_100ns: u64 = 0
+    pub tz_id: u32 = 1
+    pub cookie: u32 = 1
+    pub interrupt_time_100ns: u64 = 0
+    pub system_time_filetime: u64 = 0
+    pub processor_features: [u8; 64] = [0; 64]
+    pub system_root: str = "C:\\Windows"
+}
+
+/// Zero the first `KUSER_SHARED_DATA_SIZE` bytes of `buf` and populate standard Win64 fields,
+/// including `XSTATE_CONFIGURATION` (x87 | SSE | AVX, 832 bytes) and initial timestamps.
+pub fn init_kuser_shared_data(mut buf: [u8], cfg: KuserInit) fails { port_bytes.BytesError } {
+    zero_prefix(mut buf, KUSER_SHARED_DATA_SIZE)?
+    let ncpus = if cfg.num_processors == 0 { 1 } else { cfg.num_processors }
+    let unparked = if ncpus > std.u16.MAX.to_u32() { std.u16.MAX } else { ncpus.to_u16() }
+
+    port_bytes.write_u32_le(mut buf, KUSER_TICK_COUNT_MULTIPLIER, KUSER_TICK_COUNT_MULTIPLIER_DEFAULT)?
+    write_ksystem_time(mut buf, KUSER_TIME_ZONE_BIAS, cfg.tz_bias_100ns)?
+    port_bytes.write_u16_le(mut buf, KUSER_IMAGE_NUMBER_LOW, KUSER_IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut buf, KUSER_IMAGE_NUMBER_HIGH, KUSER_IMAGE_FILE_MACHINE_AMD64)?
+
+    let root_bytes = std.bytes.Bytes.new()
+    port_bytes.encode_utf16_le_into(cfg.system_root, mut root_bytes)
+    if root_bytes.len() > KUSER_NT_SYSTEM_ROOT_MAX_BYTES - 2 {
+        fail .OutOfBounds
+    }
+    port_bytes.write_bytes(mut buf, KUSER_NT_SYSTEM_ROOT, root_bytes.view_of())?
+
+    port_bytes.write_u32_le(mut buf, KUSER_TIME_ZONE_ID, cfg.tz_id)?
+    port_bytes.write_u32_le(mut buf, KUSER_LARGE_PAGE_MINIMUM, KUSER_LARGE_PAGE_MINIMUM_DEFAULT)?
+    port_bytes.write_u32_le(mut buf, KUSER_NT_BUILD_NUMBER, OS_BUILD)?
+    port_bytes.write_u32_le(mut buf, KUSER_NT_PRODUCT_TYPE, NT_PRODUCT_WIN_NT)?
+    port_bytes.write_u8(mut buf, KUSER_PRODUCT_TYPE_IS_VALID, 1)?
+    port_bytes.write_u16_le(mut buf, KUSER_NATIVE_PROCESSOR_ARCHITECTURE, PROCESSOR_ARCHITECTURE_AMD64)?
+    port_bytes.write_u32_le(mut buf, KUSER_NT_MAJOR_VERSION, OS_MAJOR)?
+    port_bytes.write_u32_le(mut buf, KUSER_NT_MINOR_VERSION, OS_MINOR)?
+    for i in 0..KUSER_PROCESSOR_FEATURE_COUNT {
+        port_bytes.write_u8(mut buf, KUSER_PROCESSOR_FEATURES + i, cfg.processor_features[i])?
+    }
+    port_bytes.write_u32_le(mut buf, KUSER_SUITE_MASK, VER_SUITE_SINGLEUSERTS)?
+    port_bytes.write_u8(mut buf, KUSER_NX_SUPPORT_POLICY, NX_SUPPORT_POLICY_OPTIN)?
+    port_bytes.write_u32_le(mut buf, KUSER_NUMBER_OF_PHYSICAL_PAGES, cfg.physical_pages)?
+    port_bytes.write_u64_le(mut buf, KUSER_QPC_FREQUENCY, KUSER_QPC_FREQUENCY_DEFAULT.to_u64())?
+    port_bytes.write_u32_le(mut buf, KUSER_COOKIE, cfg.cookie)?
+    port_bytes.write_u16_le(mut buf, KUSER_UNPARKED_PROCESSOR_COUNT, unparked)?
+    port_bytes.write_u32_le(mut buf, KUSER_ACTIVE_PROCESSOR_COUNT, ncpus)?
+    port_bytes.write_u8(mut buf, KUSER_ACTIVE_GROUP_COUNT, 1)?
+
+    // XSTATE_CONFIGURATION at +0x3D8: x87 (0..160), SSE (160..416), AVX (576..832).
+    port_bytes.write_u64_le(mut buf, KUSER_XSTATE_ENABLED_FEATURES, 0x7)?
+    port_bytes.write_u64_le(mut buf, KUSER_XSTATE_ENABLED_VOLATILE_FEATURES, 0x7)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_SIZE, 832)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_CONTROL_FLAGS, 3)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_FEATURES, 0)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_FEATURES + 4, 160)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_FEATURES + 8, 160)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_FEATURES + 12, 256)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_FEATURES + 16, 576)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_FEATURES + 20, 256)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_ALL_FEATURE_SIZE, 832)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_ALL_FEATURES, 160)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_ALL_FEATURES + 4, 256)?
+    port_bytes.write_u32_le(mut buf, KUSER_XSTATE_ALL_FEATURES + 8, 256)?
+
+    update_kuser_times(mut buf, cfg.interrupt_time_100ns, cfg.system_time_filetime)?
+}
+
+/// Update `InterruptTime`, `SystemTime`, `TickCountLowDeprecated`, and `TickCount` in `buf`.
+pub fn update_kuser_times(
+    mut buf: [u8],
+    interrupt_time_100ns: u64,
+    system_time_filetime: u64,
+) fails { port_bytes.BytesError } {
+    if buf.len() < KUSER_SHARED_DATA_SIZE { fail .OutOfBounds }
+    let ticks = interrupt_time_100ns / KUSER_TICK_100NS
+    write_ksystem_time(mut buf, KUSER_INTERRUPT_TIME, interrupt_time_100ns)?
+    write_ksystem_time(mut buf, KUSER_SYSTEM_TIME, system_time_filetime)?
+    port_bytes.write_u32_le(mut buf, KUSER_TICK_COUNT_LOW_DEPRECATED, (ticks & 0xFFFF_FFFF).to_u32())?
+    write_ksystem_time(mut buf, KUSER_TICK_COUNT, ticks)?
+}

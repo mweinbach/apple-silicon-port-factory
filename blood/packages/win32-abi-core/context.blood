@@ -1,0 +1,595 @@
+/// Win64 x86-64 `CONTEXT`, `M128A`, `EXCEPTION_RECORD`, `EXCEPTION_POINTERS`,
+/// `DISPATCHER_CONTEXT`, and exception-chain `EhLink` definitions plus unaligned-safe
+/// guest byte-slice serialization via `port_bytes`.
+namespace win32_abi_core
+
+// ---------------------------------------------------------------------------
+// CONTEXT constants, flags, register indices, and field offsets
+// ---------------------------------------------------------------------------
+
+pub const M128A_SIZE: u64 = 16
+pub const CONTEXT_SIZE: u64 = 0x4D0
+pub const CONTEXT_ALIGN: u64 = 16
+
+pub const CONTEXT_AMD64: u32 = 0x0010_0000
+pub const CONTEXT_CONTROL: u32 = CONTEXT_AMD64 | 0x01
+pub const CONTEXT_INTEGER: u32 = CONTEXT_AMD64 | 0x02
+pub const CONTEXT_SEGMENTS: u32 = CONTEXT_AMD64 | 0x04
+pub const CONTEXT_FLOATING_POINT: u32 = CONTEXT_AMD64 | 0x08
+pub const CONTEXT_DEBUG_REGISTERS: u32 = CONTEXT_AMD64 | 0x10
+pub const CONTEXT_XSTATE: u32 = CONTEXT_AMD64 | 0x40
+pub const CONTEXT_FULL: u32 = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT
+pub const CONTEXT_ALL: u32 =
+    CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS
+/// Internal `Context.context_flags` bit marking a `longjmp` unwind whose nonvolatile
+/// registers were populated from a `_JUMP_BUFFER` and must be restored at landing.
+pub const CONTEXT_LONGJMP: u32 = 0x2000_0000
+
+pub const DEFAULT_MXCSR: u32 = 0x1F80
+pub const DEFAULT_USER_CS: u16 = 0x33
+pub const DEFAULT_USER_SS: u16 = 0x2B
+
+// Win64 unwind register numbering (`Context.gpr`).
+pub const RAX: u64 = 0
+pub const RCX: u64 = 1
+pub const RDX: u64 = 2
+pub const RBX: u64 = 3
+pub const RSP: u64 = 4
+pub const RBP: u64 = 5
+pub const RSI: u64 = 6
+pub const RDI: u64 = 7
+pub const R8: u64 = 8
+pub const R9: u64 = 9
+pub const R10: u64 = 10
+pub const R11: u64 = 11
+pub const R12: u64 = 12
+pub const R13: u64 = 13
+pub const R14: u64 = 14
+pub const R15: u64 = 15
+
+// Explicit Win64 `CONTEXT` byte offsets (verified against `size_of<Context>() == 0x4D0`).
+pub const CTX_OFF_P_HOME: u64 = 0x000
+pub const CTX_OFF_P1_HOME: u64 = 0x000
+pub const CTX_OFF_P2_HOME: u64 = 0x008
+pub const CTX_OFF_P3_HOME: u64 = 0x010
+pub const CTX_OFF_P4_HOME: u64 = 0x018
+pub const CTX_OFF_P5_HOME: u64 = 0x020
+pub const CTX_OFF_P6_HOME: u64 = 0x028
+pub const CTX_OFF_CONTEXT_FLAGS: u64 = 0x030
+pub const CTX_OFF_MX_CSR: u64 = 0x034
+pub const CTX_OFF_SEG_CS: u64 = 0x038
+pub const CTX_OFF_SEG_DS: u64 = 0x03A
+pub const CTX_OFF_SEG_ES: u64 = 0x03C
+pub const CTX_OFF_SEG_FS: u64 = 0x03E
+pub const CTX_OFF_SEG_GS: u64 = 0x040
+pub const CTX_OFF_SEG_SS: u64 = 0x042
+pub const CTX_OFF_EFLAGS: u64 = 0x044
+pub const CTX_OFF_DR: u64 = 0x048
+pub const CTX_OFF_DR0: u64 = 0x048
+pub const CTX_OFF_DR1: u64 = 0x050
+pub const CTX_OFF_DR2: u64 = 0x058
+pub const CTX_OFF_DR3: u64 = 0x060
+pub const CTX_OFF_DR6: u64 = 0x068
+pub const CTX_OFF_DR7: u64 = 0x070
+pub const CTX_OFF_GPR: u64 = 0x078
+pub const CTX_OFF_RAX: u64 = 0x078
+pub const CTX_OFF_RCX: u64 = 0x080
+pub const CTX_OFF_RDX: u64 = 0x088
+pub const CTX_OFF_RBX: u64 = 0x090
+pub const CTX_OFF_RSP: u64 = 0x098
+pub const CTX_OFF_RBP: u64 = 0x0A0
+pub const CTX_OFF_RSI: u64 = 0x0A8
+pub const CTX_OFF_RDI: u64 = 0x0B0
+pub const CTX_OFF_R8: u64 = 0x0B8
+pub const CTX_OFF_R9: u64 = 0x0C0
+pub const CTX_OFF_R10: u64 = 0x0C8
+pub const CTX_OFF_R11: u64 = 0x0D0
+pub const CTX_OFF_R12: u64 = 0x0D8
+pub const CTX_OFF_R13: u64 = 0x0E0
+pub const CTX_OFF_R14: u64 = 0x0E8
+pub const CTX_OFF_R15: u64 = 0x0F0
+pub const CTX_OFF_RIP: u64 = 0x0F8
+pub const CTX_OFF_FLT_SAVE: u64 = 0x100
+pub const CTX_FLT_SAVE_SIZE: u64 = 512
+pub const CTX_FLT_SAVE_XMM_OFFSET: u64 = 0xA0
+pub const CTX_OFF_XMM0: u64 = 0x1A0
+pub const CTX_OFF_VECTOR_REGISTER: u64 = 0x300
+pub const CTX_VECTOR_REGISTER_COUNT: u64 = 26
+pub const CTX_OFF_VECTOR_CONTROL: u64 = 0x4A0
+pub const CTX_OFF_DEBUG_CONTROL: u64 = 0x4A8
+pub const CTX_OFF_LAST_BRANCH_TO_RIP: u64 = 0x4B0
+pub const CTX_OFF_LAST_BRANCH_FROM_RIP: u64 = 0x4B8
+pub const CTX_OFF_LAST_EXCEPTION_TO_RIP: u64 = 0x4C0
+pub const CTX_OFF_LAST_EXCEPTION_FROM_RIP: u64 = 0x4C8
+
+// ---------------------------------------------------------------------------
+// M128A and Context
+// ---------------------------------------------------------------------------
+
+/// 128-bit vector lane stored as a little-endian `(low, high)` `u64` pair.
+@repr(C)
+@align(16)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct M128A {
+    pub low: u64 = 0
+    pub high: u64 = 0
+}
+
+pub fn M128A.zero() -> M128A {
+    M128A { low: 0, high: 0 }
+}
+
+pub fn M128A.from_parts(low: u64, high: u64) -> M128A {
+    M128A { low, high }
+}
+
+pub fn M128A.read_le(data: [u8], offset: u64) -> M128A fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, M128A_SIZE, data.len())?
+    M128A {
+        low: port_bytes.read_u64_le(data, offset)?
+        high: port_bytes.read_u64_le(data, offset + 8)?
+    }
+}
+
+pub fn M128A.write_le(v: M128A, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, M128A_SIZE, dst.len())?
+    port_bytes.write_u64_le(mut dst, offset, v.low)?
+    port_bytes.write_u64_le(mut dst, offset + 8, v.high)?
+}
+
+/// Win64 x86-64 `CONTEXT` (exact `0x4D0` = 1,232 bytes, 16-byte aligned).
+@repr(C)
+@align(16)
+@derive(Eq)
+pub struct Context {
+    pub p_home: [u64; 6]
+    pub context_flags: u32
+    pub mx_csr: u32
+    pub seg_cs: u16
+    pub seg_ds: u16
+    pub seg_es: u16
+    pub seg_fs: u16
+    pub seg_gs: u16
+    pub seg_ss: u16
+    pub eflags: u32
+    pub dr: [u64; 6]
+    /// `rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15` (Win64 unwind numbering).
+    pub gpr: [u64; 16]
+    pub rip: u64
+    /// `XMM_SAVE_AREA32` (512 bytes; `xmm0` begins at `+0xA0`, i.e. `Context + 0x1A0`).
+    pub flt_save: [u8; 512]
+    pub vector_register: [M128A; 26]
+    pub vector_control: u64
+    pub debug_control: u64
+    pub last_branch_to_rip: u64
+    pub last_branch_from_rip: u64
+    pub last_exception_to_rip: u64
+    pub last_exception_from_rip: u64
+}
+
+pub fn Context.zeroed() -> Context {
+    Context {
+        p_home: [0; 6]
+        context_flags: 0
+        mx_csr: 0
+        seg_cs: 0
+        seg_ds: 0
+        seg_es: 0
+        seg_fs: 0
+        seg_gs: 0
+        seg_ss: 0
+        eflags: 0
+        dr: [0; 6]
+        gpr: [0; 16]
+        rip: 0
+        flt_save: [0; 512]
+        vector_register: [M128A.zero(); 26]
+        vector_control: 0
+        debug_control: 0
+        last_branch_to_rip: 0
+        last_branch_from_rip: 0
+        last_exception_to_rip: 0
+        last_exception_from_rip: 0
+    }
+}
+
+/// Build a `CONTEXT_FULL` Win64 `Context` from guest register state.
+pub fn Context.from_guest_regs(
+    gpr: [u64; 16],
+    xmm: [M128A; 16],
+    rip: u64,
+    eflags: u32,
+) -> Context {
+    let ctx = Context.zeroed()
+    ctx.context_flags = CONTEXT_FULL
+    ctx.mx_csr = DEFAULT_MXCSR
+    ctx.seg_cs = DEFAULT_USER_CS
+    ctx.seg_ss = DEFAULT_USER_SS
+    ctx.eflags = eflags
+    ctx.gpr = gpr
+    ctx.rip = rip
+    for i in 0..16 {
+        ctx.set_xmm(i, xmm[i])
+    }
+    ctx
+}
+
+pub fn Context.rsp(c: Context) -> u64 {
+    c.gpr[RSP]
+}
+
+/// Read `xmm0..xmm15` from `flt_save` (little-endian `M128A`).
+pub fn Context.xmm(c: Context, index: u64) -> M128A requires index < 16 {
+    let off = CTX_FLT_SAVE_XMM_OFFSET + index * 16
+    M128A {
+        low: std.bytes.load_u64_le(c.flt_save, off)
+        high: std.bytes.load_u64_le(c.flt_save, off + 8)
+    }
+}
+
+/// Write `xmm0..xmm15` into `flt_save` (little-endian `M128A`).
+pub fn Context.set_xmm(mut c: Context, index: u64, value: M128A) requires index < 16 {
+    let off = CTX_FLT_SAVE_XMM_OFFSET + index * 16
+    let lo = value.low
+    let hi = value.high
+    for b in 0..8 {
+        let shift = b * 8
+        c.flt_save[off + b] = ((lo >> shift) & 0xFF).to_u8()
+        c.flt_save[off + 8 + b] = ((hi >> shift) & 0xFF).to_u8()
+    }
+}
+
+/// Deserialize a Win64 `Context` from `data[offset..offset + 0x4D0]` (safe on unaligned slices).
+pub fn Context.read_le(data: [u8], offset: u64) -> Context fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, CONTEXT_SIZE, data.len())?
+    let ctx = Context.zeroed()
+    for i in 0..6 {
+        ctx.p_home[i] = port_bytes.read_u64_le(data, offset + CTX_OFF_P_HOME + i * 8)?
+    }
+    ctx.context_flags = port_bytes.read_u32_le(data, offset + CTX_OFF_CONTEXT_FLAGS)?
+    ctx.mx_csr = port_bytes.read_u32_le(data, offset + CTX_OFF_MX_CSR)?
+    ctx.seg_cs = port_bytes.read_u16_le(data, offset + CTX_OFF_SEG_CS)?
+    ctx.seg_ds = port_bytes.read_u16_le(data, offset + CTX_OFF_SEG_DS)?
+    ctx.seg_es = port_bytes.read_u16_le(data, offset + CTX_OFF_SEG_ES)?
+    ctx.seg_fs = port_bytes.read_u16_le(data, offset + CTX_OFF_SEG_FS)?
+    ctx.seg_gs = port_bytes.read_u16_le(data, offset + CTX_OFF_SEG_GS)?
+    ctx.seg_ss = port_bytes.read_u16_le(data, offset + CTX_OFF_SEG_SS)?
+    ctx.eflags = port_bytes.read_u32_le(data, offset + CTX_OFF_EFLAGS)?
+    for i in 0..6 {
+        ctx.dr[i] = port_bytes.read_u64_le(data, offset + CTX_OFF_DR + i * 8)?
+    }
+    for i in 0..16 {
+        ctx.gpr[i] = port_bytes.read_u64_le(data, offset + CTX_OFF_GPR + i * 8)?
+    }
+    ctx.rip = port_bytes.read_u64_le(data, offset + CTX_OFF_RIP)?
+    for i in 0..CTX_FLT_SAVE_SIZE {
+        ctx.flt_save[i] = data[offset + CTX_OFF_FLT_SAVE + i]
+    }
+    for i in 0..CTX_VECTOR_REGISTER_COUNT {
+        ctx.vector_register[i] = M128A.read_le(data, offset + CTX_OFF_VECTOR_REGISTER + i * 16)?
+    }
+    ctx.vector_control = port_bytes.read_u64_le(data, offset + CTX_OFF_VECTOR_CONTROL)?
+    ctx.debug_control = port_bytes.read_u64_le(data, offset + CTX_OFF_DEBUG_CONTROL)?
+    ctx.last_branch_to_rip = port_bytes.read_u64_le(data, offset + CTX_OFF_LAST_BRANCH_TO_RIP)?
+    ctx.last_branch_from_rip = port_bytes.read_u64_le(data, offset + CTX_OFF_LAST_BRANCH_FROM_RIP)?
+    ctx.last_exception_to_rip = port_bytes.read_u64_le(data, offset + CTX_OFF_LAST_EXCEPTION_TO_RIP)?
+    ctx.last_exception_from_rip = port_bytes.read_u64_le(data, offset + CTX_OFF_LAST_EXCEPTION_FROM_RIP)?
+    ctx
+}
+
+/// Deserialize a Win64 `Context` from the start of `data`.
+pub fn Context.from_le_slice(data: [u8]) -> Context fails { port_bytes.BytesError } {
+    Context.read_le(data, 0)?
+}
+
+/// Serialize `c` into `dst[offset..offset + 0x4D0]` (safe on unaligned slices).
+pub fn Context.write_le(c: Context, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, CONTEXT_SIZE, dst.len())?
+    for i in 0..6 {
+        port_bytes.write_u64_le(mut dst, offset + CTX_OFF_P_HOME + i * 8, c.p_home[i])?
+    }
+    port_bytes.write_u32_le(mut dst, offset + CTX_OFF_CONTEXT_FLAGS, c.context_flags)?
+    port_bytes.write_u32_le(mut dst, offset + CTX_OFF_MX_CSR, c.mx_csr)?
+    port_bytes.write_u16_le(mut dst, offset + CTX_OFF_SEG_CS, c.seg_cs)?
+    port_bytes.write_u16_le(mut dst, offset + CTX_OFF_SEG_DS, c.seg_ds)?
+    port_bytes.write_u16_le(mut dst, offset + CTX_OFF_SEG_ES, c.seg_es)?
+    port_bytes.write_u16_le(mut dst, offset + CTX_OFF_SEG_FS, c.seg_fs)?
+    port_bytes.write_u16_le(mut dst, offset + CTX_OFF_SEG_GS, c.seg_gs)?
+    port_bytes.write_u16_le(mut dst, offset + CTX_OFF_SEG_SS, c.seg_ss)?
+    port_bytes.write_u32_le(mut dst, offset + CTX_OFF_EFLAGS, c.eflags)?
+    for i in 0..6 {
+        port_bytes.write_u64_le(mut dst, offset + CTX_OFF_DR + i * 8, c.dr[i])?
+    }
+    for i in 0..16 {
+        port_bytes.write_u64_le(mut dst, offset + CTX_OFF_GPR + i * 8, c.gpr[i])?
+    }
+    port_bytes.write_u64_le(mut dst, offset + CTX_OFF_RIP, c.rip)?
+    port_bytes.write_bytes(mut dst, offset + CTX_OFF_FLT_SAVE, c.flt_save)?
+    for i in 0..CTX_VECTOR_REGISTER_COUNT {
+        c.vector_register[i].write_le(mut dst, offset + CTX_OFF_VECTOR_REGISTER + i * 16)?
+    }
+    port_bytes.write_u64_le(mut dst, offset + CTX_OFF_VECTOR_CONTROL, c.vector_control)?
+    port_bytes.write_u64_le(mut dst, offset + CTX_OFF_DEBUG_CONTROL, c.debug_control)?
+    port_bytes.write_u64_le(mut dst, offset + CTX_OFF_LAST_BRANCH_TO_RIP, c.last_branch_to_rip)?
+    port_bytes.write_u64_le(mut dst, offset + CTX_OFF_LAST_BRANCH_FROM_RIP, c.last_branch_from_rip)?
+    port_bytes.write_u64_le(mut dst, offset + CTX_OFF_LAST_EXCEPTION_TO_RIP, c.last_exception_to_rip)?
+    port_bytes.write_u64_le(mut dst, offset + CTX_OFF_LAST_EXCEPTION_FROM_RIP, c.last_exception_from_rip)?
+}
+
+/// Serialize `c` into a newly allocated `0x4D0`-byte vector (infallible).
+pub fn Context.to_le_bytes(c: Context) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(CONTEXT_SIZE)
+    for i in 0..6 { out.push_u64_le(c.p_home[i]) }
+    out.push_u32_le(c.context_flags)
+    out.push_u32_le(c.mx_csr)
+    out.push_u16_le(c.seg_cs)
+    out.push_u16_le(c.seg_ds)
+    out.push_u16_le(c.seg_es)
+    out.push_u16_le(c.seg_fs)
+    out.push_u16_le(c.seg_gs)
+    out.push_u16_le(c.seg_ss)
+    out.push_u32_le(c.eflags)
+    for i in 0..6 { out.push_u64_le(c.dr[i]) }
+    for i in 0..16 { out.push_u64_le(c.gpr[i]) }
+    out.push_u64_le(c.rip)
+    out.push_bytes(c.flt_save)
+    for i in 0..CTX_VECTOR_REGISTER_COUNT {
+        out.push_u64_le(c.vector_register[i].low)
+        out.push_u64_le(c.vector_register[i].high)
+    }
+    out.push_u64_le(c.vector_control)
+    out.push_u64_le(c.debug_control)
+    out.push_u64_le(c.last_branch_to_rip)
+    out.push_u64_le(c.last_branch_from_rip)
+    out.push_u64_le(c.last_exception_to_rip)
+    out.push_u64_le(c.last_exception_from_rip)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// EXCEPTION_RECORD, EXCEPTION_POINTERS, and DISPATCHER_CONTEXT
+// ---------------------------------------------------------------------------
+
+pub const EXCEPTION_MAXIMUM_PARAMETERS: u64 = 15
+pub const EXCEPTION_RECORD_SIZE: u64 = 0x98
+pub const EXCEPTION_POINTERS_SIZE: u64 = 16
+pub const DISPATCHER_CONTEXT_SIZE: u64 = 0x50
+
+pub const EXREC_OFF_CODE: u64 = 0x00
+pub const EXREC_OFF_FLAGS: u64 = 0x04
+pub const EXREC_OFF_RECORD: u64 = 0x08
+pub const EXREC_OFF_ADDRESS: u64 = 0x10
+pub const EXREC_OFF_NUMBER_PARAMETERS: u64 = 0x18
+pub const EXREC_OFF_INFORMATION: u64 = 0x20
+
+pub const UNW_FLAG_NHANDLER: u32 = 0
+pub const UNW_FLAG_EHANDLER: u32 = 1
+pub const UNW_FLAG_UHANDLER: u32 = 2
+pub const UNW_FLAG_CHAININFO: u32 = 4
+
+pub const EXCEPTION_CONTINUE_EXECUTION_DISP: u32 = 0
+pub const EXCEPTION_CONTINUE_SEARCH_DISP: u32 = 1
+pub const EXCEPTION_NESTED_EXCEPTION_DISP: u32 = 2
+pub const EXCEPTION_COLLIDED_UNWIND_DISP: u32 = 3
+
+/// Win64 `EXCEPTION_RECORD` (`0x98` = 152 bytes).
+@repr(C)
+@derive(Eq)
+pub struct ExceptionRecord {
+    pub code: u32
+    pub flags: u32
+    pub record: u64
+    pub address: u64
+    pub number_parameters: u32
+    pub reserved: u32
+    pub information: [u64; 15]
+}
+
+pub fn ExceptionRecord.zeroed() -> ExceptionRecord {
+    ExceptionRecord {
+        code: 0
+        flags: 0
+        record: 0
+        address: 0
+        number_parameters: 0
+        reserved: 0
+        information: [0; 15]
+    }
+}
+
+/// Construct an exception record for a guest fault or trap. Breakpoints with empty `info`
+/// record one zeroed parameter to match Windows x64 `STATUS_BREAKPOINT` dispatch.
+pub fn ExceptionRecord.for_guest(code: u32, address: u64, info: [u64]) -> ExceptionRecord {
+    let rec = ExceptionRecord.zeroed()
+    rec.code = code
+    rec.address = address
+    if info.is_empty() {
+        if code == EXCEPTION_BREAKPOINT {
+            rec.number_parameters = 1
+        }
+        return rec
+    }
+    let count = std.num.min(info.len(), EXCEPTION_MAXIMUM_PARAMETERS)
+    for i in 0..count {
+        rec.information[i] = info[i]
+    }
+    rec.number_parameters = count.to_u32()
+    rec
+}
+
+/// Construct an exception record raised by an export (`RaiseException` masks `flags` to
+/// `EXCEPTION_NONCONTINUABLE`).
+pub fn ExceptionRecord.for_export(
+    code: u32,
+    address: u64,
+    flags: u32,
+    info: [u64],
+) -> ExceptionRecord {
+    let rec = ExceptionRecord.for_guest(code, address, info)
+    rec.flags = flags & EXCEPTION_NONCONTINUABLE
+    rec
+}
+
+/// Construct the noncontinuable `EXCEPTION_WINE_STUB` record with two pointer/ordinal params.
+pub fn ExceptionRecord.for_wine_stub(
+    address: u64,
+    module_ptr: u64,
+    target_or_ordinal: u64,
+) -> ExceptionRecord {
+    ExceptionRecord.for_export(
+        EXCEPTION_WINE_STUB,
+        address,
+        EXCEPTION_NONCONTINUABLE,
+        [module_ptr, target_or_ordinal],
+    )
+}
+
+/// Build the two-element `ExceptionInformation` payload for an unavailable stub export.
+/// Named and `-noname` exports carry a NUL-terminated string pointer; anonymous exports
+/// carry their zero-extended ordinal.
+pub fn stub_exception_parameters(
+    module_ptr: u64,
+    target_ptr: Option<u64>,
+    ordinal: u16,
+) -> [u64; 2] {
+    let second = match target_ptr {
+        .Some(ptr) => ptr
+        .None => ordinal.to_u64()
+    }
+    [module_ptr, second]
+}
+
+pub fn ExceptionRecord.read_le(data: [u8], offset: u64) -> ExceptionRecord fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, EXCEPTION_RECORD_SIZE, data.len())?
+    let rec = ExceptionRecord.zeroed()
+    rec.code = port_bytes.read_u32_le(data, offset + EXREC_OFF_CODE)?
+    rec.flags = port_bytes.read_u32_le(data, offset + EXREC_OFF_FLAGS)?
+    rec.record = port_bytes.read_u64_le(data, offset + EXREC_OFF_RECORD)?
+    rec.address = port_bytes.read_u64_le(data, offset + EXREC_OFF_ADDRESS)?
+    rec.number_parameters = port_bytes.read_u32_le(data, offset + EXREC_OFF_NUMBER_PARAMETERS)?
+    rec.reserved = port_bytes.read_u32_le(data, offset + EXREC_OFF_NUMBER_PARAMETERS + 4)?
+    for i in 0..EXCEPTION_MAXIMUM_PARAMETERS {
+        rec.information[i] = port_bytes.read_u64_le(data, offset + EXREC_OFF_INFORMATION + i * 8)?
+    }
+    rec
+}
+
+pub fn ExceptionRecord.write_le(
+    rec: ExceptionRecord,
+    mut dst: [u8],
+    offset: u64,
+) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, EXCEPTION_RECORD_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset + EXREC_OFF_CODE, rec.code)?
+    port_bytes.write_u32_le(mut dst, offset + EXREC_OFF_FLAGS, rec.flags)?
+    port_bytes.write_u64_le(mut dst, offset + EXREC_OFF_RECORD, rec.record)?
+    port_bytes.write_u64_le(mut dst, offset + EXREC_OFF_ADDRESS, rec.address)?
+    port_bytes.write_u32_le(mut dst, offset + EXREC_OFF_NUMBER_PARAMETERS, rec.number_parameters)?
+    port_bytes.write_u32_le(mut dst, offset + EXREC_OFF_NUMBER_PARAMETERS + 4, rec.reserved)?
+    for i in 0..EXCEPTION_MAXIMUM_PARAMETERS {
+        port_bytes.write_u64_le(mut dst, offset + EXREC_OFF_INFORMATION + i * 8, rec.information[i])?
+    }
+}
+
+/// Win64 `EXCEPTION_POINTERS` (16 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Show)
+pub struct ExceptionPointers {
+    pub exception_record: u64 = 0
+    pub context_record: u64 = 0
+}
+
+/// Win64 `DISPATCHER_CONTEXT` (`0x50` = 80 bytes).
+@repr(C)
+@derive(Default, Eq, Show)
+pub struct DispatcherContext {
+    pub control_pc: u64 = 0
+    pub image_base: u64 = 0
+    pub function_entry: u64 = 0
+    pub establisher_frame: u64 = 0
+    pub target_ip: u64 = 0
+    pub context_record: u64 = 0
+    pub language_handler: u64 = 0
+    pub handler_data: u64 = 0
+    pub history_table: u64 = 0
+    pub scope_index: u32 = 0
+    pub fill0: u32 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Cross-boundary EH chain header (`EhLink`) and walk cursor
+// ---------------------------------------------------------------------------
+
+pub const EH_LINK_SIZE: u64 = 16
+pub const EMU_RET_SENTINEL: u64 = 0xDEAD_BEEF_CAFE_0000
+
+pub const EH_EMU_ENTRY: u32 = 1
+pub const EH_LIFTED: u32 = 2
+pub const EH_CROSSING: u32 = 3
+pub const EH_BARRIER: u32 = 4
+pub const EH_HOST_FRAME: u32 = 5
+
+pub const EH_F_OPAQUE: u32 = 1
+
+/// Header embedded at offset 0 of every per-thread EH chain record (16 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct EhLink {
+    pub next: u64 = 0
+    pub kind: u32 = 0
+    pub flags: u32 = 0
+}
+
+pub fn EhLink.read_le(data: [u8], offset: u64) -> EhLink fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, EH_LINK_SIZE, data.len())?
+    EhLink {
+        next: port_bytes.read_u64_le(data, offset)?
+        kind: port_bytes.read_u32_le(data, offset + 8)?
+        flags: port_bytes.read_u32_le(data, offset + 12)?
+    }
+}
+
+pub fn EhLink.write_le(link: EhLink, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, EH_LINK_SIZE, dst.len())?
+    port_bytes.write_u64_le(mut dst, offset, link.next)?
+    port_bytes.write_u32_le(mut dst, offset + 8, link.kind)?
+    port_bytes.write_u32_le(mut dst, offset + 12, link.flags)?
+}
+
+/// Unwind walk cursor identifying which EH record owns the current frame.
+/// `EhLink` records are at least 8-byte aligned, so the low 2 bits carry the tag.
+@derive(Copy, Eq, Show)
+pub enum EhCursor {
+    Host
+    Region(u64)
+    Lifted(u64)
+    HostFrame(u64)
+    Visit(u64)
+}
+
+pub fn EhCursor.to_raw(c: EhCursor) -> u64 {
+    match c {
+        .Host => 0
+        .Region(p) => p | 1
+        .Lifted(p) => p | 2
+        .Visit(p) | .HostFrame(p) => p | 3
+    }
+}
+
+pub fn EhCursor.from_raw(raw: u64) -> EhCursor {
+    let ptr = raw & (std.u64.MAX ^ 3)
+    match raw & 3 {
+        0 => .Host
+        1 => .Region(ptr)
+        2 => .Lifted(ptr)
+        _ => .Visit(ptr)
+    }
+}
+
+/// Frame metadata reported by an `EH_LIFTED` record during unwind.
+@derive(Copy, Default, Eq, Show)
+pub struct LiftedInfo {
+    pub fn_va: u64 = 0
+    pub establisher: u64 = 0
+    pub state_ip: u64 = 0
+}

@@ -1,0 +1,580 @@
+/// Windows x64 ABI scalar aliases, error/status/HRESULT constants, and core value records.
+/// Note that on Win64 `LONG` and `ULONG` are 32-bit while `HANDLE` and pointers are 64-bit.
+namespace win32_abi_core
+
+/// Win64 `DWORD` (unsigned 32-bit integer) wrapper.
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct Dword {
+    pub raw: u32 = 0
+}
+
+pub fn Dword.from_raw(raw: u32) -> Dword { Dword { raw } }
+
+/// Win64 opaque kernel/user `HANDLE` (64-bit value, zero FFI).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct Handle {
+    pub raw: u64 = 0
+}
+
+pub fn Handle.from_raw(raw: u64) -> Handle { Handle { raw } }
+pub fn Handle.is_null(h: Handle) -> bool { h.raw == 0 }
+pub fn Handle.is_invalid(h: Handle) -> bool { h.raw == INVALID_HANDLE_VALUE }
+pub fn Handle.invalid() -> Handle { Handle { raw: INVALID_HANDLE_VALUE } }
+
+/// Win64 `HRESULT` (signed 32-bit COM result code; non-negative indicates success).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct HResult {
+    pub raw: i32 = 0
+}
+
+pub fn HResult.from_raw(raw: i32) -> HResult { HResult { raw } }
+pub fn HResult.from_u32(bits: u32) -> HResult { HResult { raw: bits.cast_signed() } }
+pub fn HResult.succeeded(hr: HResult) -> bool { hr.raw >= 0 }
+pub fn HResult.failed(hr: HResult) -> bool { hr.raw < 0 }
+pub fn HResult.facility(hr: HResult) -> u32 { hresult_facility(hr.raw) }
+pub fn HResult.code(hr: HResult) -> u32 { hresult_code(hr.raw) }
+pub fn HResult.from_win32(err: u32) -> HResult { HResult { raw: hresult_from_win32(err) } }
+pub fn HResult.from_nt(status: i32) -> HResult { HResult { raw: hresult_from_nt(status) } }
+
+/// Win64 `NTSTATUS` (signed 32-bit NT kernel status; non-negative satisfies `NT_SUCCESS`).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct NtStatus {
+    pub raw: i32 = 0
+}
+
+pub fn NtStatus.from_raw(raw: i32) -> NtStatus { NtStatus { raw } }
+pub fn NtStatus.from_u32(bits: u32) -> NtStatus { NtStatus { raw: bits.cast_signed() } }
+pub fn NtStatus.is_success(s: NtStatus) -> bool { s.raw >= 0 }
+pub fn NtStatus.is_information(s: NtStatus) -> bool { nt_information(s.raw) }
+pub fn NtStatus.is_warning(s: NtStatus) -> bool { nt_warning(s.raw) }
+pub fn NtStatus.is_error(s: NtStatus) -> bool { nt_error(s.raw) }
+pub fn NtStatus.severity(s: NtStatus) -> u32 { ntstatus_severity(s.raw) }
+pub fn NtStatus.to_code(s: NtStatus) -> u32 { s.raw.cast_unsigned() }
+pub fn NtStatus.to_hresult(s: NtStatus) -> HResult { HResult { raw: hresult_from_nt(s.raw) } }
+
+/// Win64 `GetLastError` error code (`winerror.h`, unsigned 32-bit).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct Win32Error {
+    pub raw: u32 = 0
+}
+
+pub fn Win32Error.from_raw(raw: u32) -> Win32Error { Win32Error { raw } }
+pub fn Win32Error.is_ok(e: Win32Error) -> bool { e.raw == ERROR_SUCCESS }
+pub fn Win32Error.to_hresult(e: Win32Error) -> HResult { HResult { raw: hresult_from_win32(e.raw) } }
+
+// ---------------------------------------------------------------------------
+// Booleans, handles, and wait constants
+// ---------------------------------------------------------------------------
+
+pub const TRUE: i32 = 1
+pub const FALSE: i32 = 0
+pub const NULL_HANDLE: u64 = 0
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const CURRENT_THREAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFE
+
+pub const INFINITE: u32 = 0xFFFF_FFFF
+pub const WAIT_OBJECT_0: u32 = 0
+pub const WAIT_ABANDONED_0: u32 = 0x80
+pub const WAIT_IO_COMPLETION: u32 = 0xC0
+pub const WAIT_TIMEOUT: u32 = 0x102
+pub const WAIT_FAILED: u32 = 0xFFFF_FFFF
+pub const MAXIMUM_WAIT_OBJECTS: u32 = 64
+
+// ---------------------------------------------------------------------------
+// HRESULT constants
+// ---------------------------------------------------------------------------
+
+pub const FACILITY_WIN32: u32 = 7
+pub const FACILITY_NT_BIT: u32 = 0x1000_0000
+
+pub const S_OK: i32 = 0
+pub const S_FALSE: i32 = 1
+pub const E_PENDING: i32 = -0x7FFF_FFF6 // 0x8000_000A
+pub const E_NOTIMPL: i32 = -0x7FFF_BFFF // 0x8000_4001
+pub const E_NOINTERFACE: i32 = -0x7FFF_BFFE // 0x8000_4002
+pub const E_POINTER: i32 = -0x7FFF_BFFD // 0x8000_4003
+pub const E_ABORT: i32 = -0x7FFF_BFFC // 0x8000_4004
+pub const E_FAIL: i32 = -0x7FFF_BFFB // 0x8000_4005
+pub const E_UNEXPECTED: i32 = -0x7FFF_0001 // 0x8000_FFFF
+pub const CLASS_E_NOAGGREGATION: i32 = -0x7FFB_FEF0 // 0x8004_0110
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEF // 0x8004_0111
+pub const REGDB_E_CLASSNOTREG: i32 = -0x7FFB_FEAC // 0x8004_0154
+pub const CO_E_NOTINITIALIZED: i32 = -0x7FFB_FE10 // 0x8004_01F0
+pub const E_ACCESSDENIED: i32 = -0x7FF8_FFFB // 0x8007_0005
+pub const E_HANDLE: i32 = -0x7FF8_FFFA // 0x8007_0006
+pub const E_OUTOFMEMORY: i32 = -0x7FF8_FFF2 // 0x8007_000E
+pub const E_INVALIDARG: i32 = -0x7FF8_FFA9 // 0x8007_0057
+
+// ---------------------------------------------------------------------------
+// Win32 error codes (winerror.h)
+// ---------------------------------------------------------------------------
+
+pub const ERROR_SUCCESS: u32 = 0
+pub const ERROR_INVALID_FUNCTION: u32 = 1
+pub const ERROR_FILE_NOT_FOUND: u32 = 2
+pub const ERROR_PATH_NOT_FOUND: u32 = 3
+pub const ERROR_TOO_MANY_OPEN_FILES: u32 = 4
+pub const ERROR_ACCESS_DENIED: u32 = 5
+pub const ERROR_INVALID_HANDLE: u32 = 6
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8
+pub const ERROR_INVALID_DATA: u32 = 13
+pub const ERROR_OUTOFMEMORY: u32 = 14
+pub const ERROR_NO_MORE_FILES: u32 = 18
+pub const ERROR_WRITE_PROTECT: u32 = 19
+pub const ERROR_BAD_LENGTH: u32 = 24
+pub const ERROR_GEN_FAILURE: u32 = 31
+pub const ERROR_SHARING_VIOLATION: u32 = 32
+pub const ERROR_HANDLE_EOF: u32 = 38
+pub const ERROR_NOT_SUPPORTED: u32 = 50
+pub const ERROR_FILE_EXISTS: u32 = 80
+pub const ERROR_INVALID_PARAMETER: u32 = 87
+pub const ERROR_BROKEN_PIPE: u32 = 109
+pub const ERROR_DISK_FULL: u32 = 112
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122
+pub const ERROR_INVALID_NAME: u32 = 123
+pub const ERROR_MOD_NOT_FOUND: u32 = 126
+pub const ERROR_PROC_NOT_FOUND: u32 = 127
+pub const ERROR_NEGATIVE_SEEK: u32 = 131
+pub const ERROR_DIR_NOT_EMPTY: u32 = 145
+pub const ERROR_BAD_ARGUMENTS: u32 = 160
+pub const ERROR_ALREADY_EXISTS: u32 = 183
+pub const ERROR_BAD_EXE_FORMAT: u32 = 193
+pub const ERROR_ENVVAR_NOT_FOUND: u32 = 203
+pub const ERROR_MORE_DATA: u32 = 234
+pub const ERROR_NO_MORE_ITEMS: u32 = 259
+pub const ERROR_NOT_OWNER: u32 = 288
+pub const ERROR_TOO_MANY_POSTS: u32 = 298
+pub const ERROR_PARTIAL_COPY: u32 = 299
+pub const ERROR_MR_MID_NOT_FOUND: u32 = 317
+pub const ERROR_INVALID_ADDRESS: u32 = 487
+pub const ERROR_OPERATION_ABORTED: u32 = 995
+pub const ERROR_IO_INCOMPLETE: u32 = 996
+pub const ERROR_IO_PENDING: u32 = 997
+pub const ERROR_NOACCESS: u32 = 998
+pub const ERROR_INVALID_FLAGS: u32 = 1004
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113
+pub const ERROR_DLL_INIT_FAILED: u32 = 1114
+pub const ERROR_NOT_FOUND: u32 = 1168
+pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314
+pub const ERROR_NONE_MAPPED: u32 = 1332
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400
+pub const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410
+pub const ERROR_TIMEOUT: u32 = 1460
+pub const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812
+pub const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813
+pub const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814
+pub const ERROR_RESOURCE_LANG_NOT_FOUND: u32 = 1815
+pub const ERROR_NOT_ENOUGH_QUOTA: u32 = 1816
+pub const ERROR_CANT_ACCESS_FILE: u32 = 1920
+
+// ---------------------------------------------------------------------------
+// NTSTATUS constants (signed 32-bit; non-negative values satisfy NT_SUCCESS)
+// ---------------------------------------------------------------------------
+
+pub const STATUS_SUCCESS: i32 = 0
+pub const STATUS_WAIT_0: i32 = 0
+pub const STATUS_ABANDONED_WAIT_0: i32 = 0x0000_0080
+pub const STATUS_USER_APC: i32 = 0x0000_00C0
+pub const STATUS_TIMEOUT: i32 = 0x0000_0102
+pub const STATUS_PENDING: i32 = 0x0000_0103
+pub const STATUS_MORE_ENTRIES: i32 = 0x0000_0105
+pub const STATUS_OBJECT_NAME_EXISTS: i32 = 0x4000_0000
+pub const STATUS_GUARD_PAGE_VIOLATION: i32 = -0x7FFF_FFFF // 0x8000_0001
+pub const STATUS_DATATYPE_MISALIGNMENT: i32 = -0x7FFF_FFFE // 0x8000_0002
+pub const STATUS_BREAKPOINT: i32 = -0x7FFF_FFFD // 0x8000_0003
+pub const STATUS_SINGLE_STEP: i32 = -0x7FFF_FFFC // 0x8000_0004
+pub const STATUS_BUFFER_OVERFLOW: i32 = -0x7FFF_FFFB // 0x8000_0005
+pub const STATUS_NO_MORE_FILES: i32 = -0x7FFF_FFFA // 0x8000_0006
+pub const STATUS_NO_MORE_ENTRIES: i32 = -0x7FFF_FFE6 // 0x8000_001A
+pub const STATUS_LONGJMP: i32 = -0x7FFF_FFDA // 0x8000_0026
+pub const STATUS_UNWIND_CONSOLIDATE: i32 = -0x7FFF_FFD7 // 0x8000_0029
+pub const STATUS_UNSUCCESSFUL: i32 = -0x3FFF_FFFF // 0xC000_0001
+pub const STATUS_NOT_IMPLEMENTED: i32 = -0x3FFF_FFFE // 0xC000_0002
+pub const STATUS_INVALID_INFO_CLASS: i32 = -0x3FFF_FFFD // 0xC000_0003
+pub const STATUS_INFO_LENGTH_MISMATCH: i32 = -0x3FFF_FFFC // 0xC000_0004
+pub const STATUS_ACCESS_VIOLATION: i32 = -0x3FFF_FFFB // 0xC000_0005
+pub const STATUS_INVALID_HANDLE: i32 = -0x3FFF_FFF8 // 0xC000_0008
+pub const STATUS_INVALID_CID: i32 = -0x3FFF_FFF5 // 0xC000_000B
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3 // 0xC000_000D
+pub const STATUS_NO_SUCH_FILE: i32 = -0x3FFF_FFF1 // 0xC000_000F
+pub const STATUS_INVALID_DEVICE_REQUEST: i32 = -0x3FFF_FFF0 // 0xC000_0010
+pub const STATUS_END_OF_FILE: i32 = -0x3FFF_FFEF // 0xC000_0011
+pub const STATUS_NO_MEMORY: i32 = -0x3FFF_FFE9 // 0xC000_0017
+pub const STATUS_CONFLICTING_ADDRESSES: i32 = -0x3FFF_FFE8 // 0xC000_0018
+pub const STATUS_NOT_MAPPED_VIEW: i32 = -0x3FFF_FFE7 // 0xC000_0019
+pub const STATUS_UNABLE_TO_FREE_VM: i32 = -0x3FFF_FFE6 // 0xC000_001A
+pub const STATUS_ILLEGAL_INSTRUCTION: i32 = -0x3FFF_FFE3 // 0xC000_001D
+pub const STATUS_ACCESS_DENIED: i32 = -0x3FFF_FFDE // 0xC000_0022
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -0x3FFF_FFDD // 0xC000_0023
+pub const STATUS_OBJECT_TYPE_MISMATCH: i32 = -0x3FFF_FFDC // 0xC000_0024
+pub const STATUS_NONCONTINUABLE_EXCEPTION: i32 = -0x3FFF_FFDB // 0xC000_0025
+pub const STATUS_INVALID_DISPOSITION: i32 = -0x3FFF_FFDA // 0xC000_0026
+pub const STATUS_UNWIND: i32 = -0x3FFF_FFD9 // 0xC000_0027
+pub const STATUS_NOT_COMMITTED: i32 = -0x3FFF_FFD3 // 0xC000_002D
+pub const STATUS_OBJECT_NAME_INVALID: i32 = -0x3FFF_FFCD // 0xC000_0033
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -0x3FFF_FFCC // 0xC000_0034
+pub const STATUS_OBJECT_NAME_COLLISION: i32 = -0x3FFF_FFCB // 0xC000_0035
+pub const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -0x3FFF_FFC6 // 0xC000_003A
+pub const STATUS_INVALID_PAGE_PROTECTION: i32 = -0x3FFF_FFBB // 0xC000_0045
+pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: i32 = -0x3FFF_FFB9 // 0xC000_0047
+pub const STATUS_SECTION_NOT_IMAGE: i32 = -0x3FFF_FFB7 // 0xC000_0049
+pub const STATUS_PRIVILEGE_NOT_HELD: i32 = -0x3FFF_FF9F // 0xC000_0061
+pub const STATUS_FLOAT_DIVIDE_BY_ZERO: i32 = -0x3FFF_FF72 // 0xC000_008E
+pub const STATUS_FLOAT_INVALID_OPERATION: i32 = -0x3FFF_FF70 // 0xC000_0090
+pub const STATUS_INTEGER_DIVIDE_BY_ZERO: i32 = -0x3FFF_FF6C // 0xC000_0094
+pub const STATUS_INTEGER_OVERFLOW: i32 = -0x3FFF_FF6B // 0xC000_0095
+pub const STATUS_PRIVILEGED_INSTRUCTION: i32 = -0x3FFF_FF6A // 0xC000_0096
+pub const STATUS_FILE_INVALID: i32 = -0x3FFF_FF68 // 0xC000_0098
+pub const STATUS_FREE_VM_NOT_AT_BASE: i32 = -0x3FFF_FF61 // 0xC000_009F
+pub const STATUS_MEMORY_NOT_ALLOCATED: i32 = -0x3FFF_FF60 // 0xC000_00A0
+pub const STATUS_STACK_OVERFLOW: i32 = -0x3FFF_FF03 // 0xC000_00FD
+pub const STATUS_DLL_NOT_FOUND: i32 = -0x3FFF_FECB // 0xC000_0135
+pub const STATUS_ORDINAL_NOT_FOUND: i32 = -0x3FFF_FEC8 // 0xC000_0138
+pub const STATUS_ENTRYPOINT_NOT_FOUND: i32 = -0x3FFF_FEC7 // 0xC000_0139
+pub const STATUS_DLL_INIT_FAILED: i32 = -0x3FFF_FEBE // 0xC000_0142
+pub const STATUS_STACK_BUFFER_OVERRUN: i32 = -0x3FFF_FBF7 // 0xC000_0409
+
+// ---------------------------------------------------------------------------
+// Exception codes and flags (unsigned 32-bit, matching `ExceptionRecord`)
+// ---------------------------------------------------------------------------
+
+pub const EXCEPTION_NONCONTINUABLE: u32 = 0x1
+pub const EXCEPTION_UNWINDING: u32 = 0x2
+pub const EXCEPTION_EXIT_UNWIND: u32 = 0x4
+pub const EXCEPTION_STACK_INVALID: u32 = 0x8
+pub const EXCEPTION_NESTED_CALL: u32 = 0x10
+pub const EXCEPTION_TARGET_UNWIND: u32 = 0x20
+pub const EXCEPTION_COLLIDED_UNWIND: u32 = 0x40
+pub const EXCEPTION_UNWIND_MASK: u32 = 0x66
+
+pub const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005
+pub const EXCEPTION_NONCONTINUABLE_EXCEPTION: u32 = 0xC000_0025
+pub const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003
+pub const EXCEPTION_SINGLE_STEP: u32 = 0x8000_0004
+pub const EXCEPTION_WINE_STUB: u32 = 0x8000_0100
+pub const DBG_PRINTEXCEPTION_C: u32 = 0x4001_0006
+pub const DBG_PRINTEXCEPTION_WIDE_C: u32 = 0x4001_000A
+pub const MS_VC_EXCEPTION_SET_THREAD_NAME: u32 = 0x406D_1388
+pub const CXX_EXCEPTION: u32 = 0xE06D_7363
+
+// ---------------------------------------------------------------------------
+// NTSTATUS and HRESULT predicates & conversions
+// ---------------------------------------------------------------------------
+
+/// Top two severity bits of an `NTSTATUS` (`0` = success, `1` = info, `2` = warn, `3` = error).
+pub fn ntstatus_severity(status: i32) -> u32 {
+    status.cast_unsigned() >> 30
+}
+
+/// True for success and informational `NTSTATUS` values (`status >= 0`).
+pub fn nt_success(status: i32) -> bool {
+    status >= 0
+}
+
+/// True when `status` carries the informational severity (`0b01`).
+pub fn nt_information(status: i32) -> bool {
+    ntstatus_severity(status) == 1
+}
+
+/// True when `status` carries the warning severity (`0b10`).
+pub fn nt_warning(status: i32) -> bool {
+    ntstatus_severity(status) == 2
+}
+
+/// True when `status` carries the error severity (`0b11`).
+pub fn nt_error(status: i32) -> bool {
+    ntstatus_severity(status) == 3
+}
+
+/// WinSDK-named alias for `nt_success`.
+pub fn NT_SUCCESS(status: i32) -> bool {
+    status >= 0
+}
+
+/// True when `hr` indicates success (`hr >= 0`).
+pub fn succeeded(hr: i32) -> bool {
+    hr >= 0
+}
+
+/// True when `hr` indicates failure (`hr < 0`).
+pub fn failed(hr: i32) -> bool {
+    hr < 0
+}
+
+/// WinSDK-named alias for `succeeded`.
+pub fn SUCCEEDED(hr: i32) -> bool {
+    hr >= 0
+}
+
+/// WinSDK-named alias for `failed`.
+pub fn FAILED(hr: i32) -> bool {
+    hr < 0
+}
+
+/// Convert a Win32 error code into an `HRESULT` (`HRESULT_FROM_WIN32`).
+pub fn hresult_from_win32(err: u32) -> i32 {
+    let signed = err.cast_signed()
+    if signed <= 0 {
+        return signed
+    }
+    ((err & 0x0000_FFFF) | (FACILITY_WIN32 << 16) | 0x8000_0000).cast_signed()
+}
+
+/// Convert an `NTSTATUS` into an `HRESULT` (`HRESULT_FROM_NT`).
+pub fn hresult_from_nt(status: i32) -> i32 {
+    (status.cast_unsigned() | FACILITY_NT_BIT).cast_signed()
+}
+
+/// Extract the 13-bit facility field from an `HRESULT`.
+pub fn hresult_facility(hr: i32) -> u32 {
+    (hr.cast_unsigned() >> 16) & 0x1FFF
+}
+
+/// Extract the low 16-bit error code from an `HRESULT`.
+pub fn hresult_code(hr: i32) -> u32 {
+    hr.cast_unsigned() & 0xFFFF
+}
+
+/// Reinterpret a signed `NTSTATUS` as an unsigned 32-bit exception code.
+pub fn ntstatus_to_code(status: i32) -> u32 {
+    status.cast_unsigned()
+}
+
+/// Reinterpret an unsigned 32-bit exception code as a signed `NTSTATUS`.
+pub fn code_to_ntstatus(code: u32) -> i32 {
+    code.cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Core Windows ABI value records
+// ---------------------------------------------------------------------------
+
+pub const LUID_SIZE: u64 = 8
+pub const UNICODE_STRING_SIZE: u64 = 16
+pub const ANSI_STRING_SIZE: u64 = 16
+pub const LIST_ENTRY_SIZE: u64 = 16
+pub const CLIENT_ID_SIZE: u64 = 16
+pub const FILETIME_SIZE: u64 = 8
+pub const SYSTEMTIME_SIZE: u64 = 16
+
+/// 100-nanosecond ticks between 1601-01-01T00:00:00Z and 1970-01-01T00:00:00Z.
+pub const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000
+
+/// Locally unique identifier (`LUID`, 8 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Luid {
+    pub low_part: u32 = 0
+    pub high_part: i32 = 0
+}
+
+pub fn Luid.from_u64(value: u64) -> Luid {
+    Luid {
+        low_part: (value & 0xFFFF_FFFF).to_u32()
+        high_part: (value >> 32).to_u32().cast_signed()
+    }
+}
+
+pub fn Luid.to_u64(l: Luid) -> u64 {
+    (l.high_part.cast_unsigned().to_u64() << 32) | l.low_part.to_u64()
+}
+
+pub fn Luid.read_le(data: [u8], offset: u64) -> Luid fails { port_bytes.BytesError } {
+    let low_part = port_bytes.read_u32_le(data, offset)?
+    let high_part = port_bytes.read_i32_le(data, port_bytes.checked_add_u64(offset, 4)?)?
+    Luid { low_part, high_part }
+}
+
+pub fn Luid.write_le(l: Luid, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let hi_off = port_bytes.checked_add_u64(offset, 4)?
+    let _ = port_bytes.checked_range(offset, LUID_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset, l.low_part)?
+    port_bytes.write_u32_le(mut dst, hi_off, l.high_part.cast_unsigned())?
+}
+
+/// Win64 `UNICODE_STRING` (16 bytes; `length` and `maximum_length` are byte counts).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct UnicodeString {
+    pub length: u16 = 0
+    pub maximum_length: u16 = 0
+    pub reserved: u32 = 0
+    pub buffer: u64 = 0
+}
+
+pub fn UnicodeString.is_empty(s: UnicodeString) -> bool {
+    s.length == 0
+}
+
+pub fn UnicodeString.code_unit_len(s: UnicodeString) -> u16 {
+    s.length >> 1
+}
+
+pub fn UnicodeString.read_le(data: [u8], offset: u64) -> UnicodeString fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, UNICODE_STRING_SIZE, data.len())?
+    UnicodeString {
+        length: port_bytes.read_u16_le(data, offset)?
+        maximum_length: port_bytes.read_u16_le(data, offset + 2)?
+        reserved: port_bytes.read_u32_le(data, offset + 4)?
+        buffer: port_bytes.read_u64_le(data, offset + 8)?
+    }
+}
+
+pub fn UnicodeString.write_le(s: UnicodeString, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, UNICODE_STRING_SIZE, dst.len())?
+    port_bytes.write_u16_le(mut dst, offset, s.length)?
+    port_bytes.write_u16_le(mut dst, offset + 2, s.maximum_length)?
+    port_bytes.write_u32_le(mut dst, offset + 4, s.reserved)?
+    port_bytes.write_u64_le(mut dst, offset + 8, s.buffer)?
+}
+
+/// Win64 `ANSI_STRING` / `STRING` (16 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct AnsiString {
+    pub length: u16 = 0
+    pub maximum_length: u16 = 0
+    pub reserved: u32 = 0
+    pub buffer: u64 = 0
+}
+
+pub fn AnsiString.read_le(data: [u8], offset: u64) -> AnsiString fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, ANSI_STRING_SIZE, data.len())?
+    AnsiString {
+        length: port_bytes.read_u16_le(data, offset)?
+        maximum_length: port_bytes.read_u16_le(data, offset + 2)?
+        reserved: port_bytes.read_u32_le(data, offset + 4)?
+        buffer: port_bytes.read_u64_le(data, offset + 8)?
+    }
+}
+
+pub fn AnsiString.write_le(s: AnsiString, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, ANSI_STRING_SIZE, dst.len())?
+    port_bytes.write_u16_le(mut dst, offset, s.length)?
+    port_bytes.write_u16_le(mut dst, offset + 2, s.maximum_length)?
+    port_bytes.write_u32_le(mut dst, offset + 4, s.reserved)?
+    port_bytes.write_u64_le(mut dst, offset + 8, s.buffer)?
+}
+
+/// Win64 doubly-linked `LIST_ENTRY` (16 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct ListEntry {
+    pub flink: u64 = 0
+    pub blink: u64 = 0
+}
+
+pub fn ListEntry.empty_at(self_va: u64) -> ListEntry {
+    ListEntry { flink: self_va, blink: self_va }
+}
+
+pub fn ListEntry.read_le(data: [u8], offset: u64) -> ListEntry fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, LIST_ENTRY_SIZE, data.len())?
+    ListEntry {
+        flink: port_bytes.read_u64_le(data, offset)?
+        blink: port_bytes.read_u64_le(data, offset + 8)?
+    }
+}
+
+pub fn ListEntry.write_le(e: ListEntry, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, LIST_ENTRY_SIZE, dst.len())?
+    port_bytes.write_u64_le(mut dst, offset, e.flink)?
+    port_bytes.write_u64_le(mut dst, offset + 8, e.blink)?
+}
+
+/// Win64 `CLIENT_ID` (16 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct ClientId {
+    pub unique_process: u64 = 0
+    pub unique_thread: u64 = 0
+}
+
+/// Win64 `FILETIME` (8 bytes, 100ns ticks since 1601-01-01).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct FileTime {
+    pub low_date_time: u32 = 0
+    pub high_date_time: u32 = 0
+}
+
+pub fn FileTime.from_u64(value: u64) -> FileTime {
+    FileTime {
+        low_date_time: (value & 0xFFFF_FFFF).to_u32()
+        high_date_time: (value >> 32).to_u32()
+    }
+}
+
+pub fn FileTime.to_u64(ft: FileTime) -> u64 {
+    (ft.high_date_time.to_u64() << 32) | ft.low_date_time.to_u64()
+}
+
+pub fn FileTime.read_le(data: [u8], offset: u64) -> FileTime fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, FILETIME_SIZE, data.len())?
+    FileTime {
+        low_date_time: port_bytes.read_u32_le(data, offset)?
+        high_date_time: port_bytes.read_u32_le(data, offset + 4)?
+    }
+}
+
+pub fn FileTime.write_le(ft: FileTime, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, FILETIME_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset, ft.low_date_time)?
+    port_bytes.write_u32_le(mut dst, offset + 4, ft.high_date_time)?
+}
+
+/// Convert a Unix `(secs, nanos)` timestamp to 100-nanosecond Windows `FILETIME` ticks
+/// using exact two's-complement 64-bit wrapping arithmetic (matches the `i128` cast on Rust).
+@overflow(wrap)
+pub fn unix_to_filetime(secs: i64, nanos: i64) -> u64 {
+    let sec_ticks: u64 = secs.to_u64() * 10_000_000
+    let sub_ticks: u64 = (nanos / 100).to_u64()
+    sec_ticks + sub_ticks + EPOCH_DIFF_100NS
+}
+
+/// Win64 `SYSTEMTIME` (16 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct SystemTime {
+    pub year: u16 = 0
+    pub month: u16 = 0
+    pub day_of_week: u16 = 0
+    pub day: u16 = 0
+    pub hour: u16 = 0
+    pub minute: u16 = 0
+    pub second: u16 = 0
+    pub milliseconds: u16 = 0
+}
+
+pub fn SystemTime.read_le(data: [u8], offset: u64) -> SystemTime fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, SYSTEMTIME_SIZE, data.len())?
+    SystemTime {
+        year: port_bytes.read_u16_le(data, offset)?
+        month: port_bytes.read_u16_le(data, offset + 2)?
+        day_of_week: port_bytes.read_u16_le(data, offset + 4)?
+        day: port_bytes.read_u16_le(data, offset + 6)?
+        hour: port_bytes.read_u16_le(data, offset + 8)?
+        minute: port_bytes.read_u16_le(data, offset + 10)?
+        second: port_bytes.read_u16_le(data, offset + 12)?
+        milliseconds: port_bytes.read_u16_le(data, offset + 14)?
+    }
+}
+
+pub fn SystemTime.write_le(st: SystemTime, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, SYSTEMTIME_SIZE, dst.len())?
+    port_bytes.write_u16_le(mut dst, offset, st.year)?
+    port_bytes.write_u16_le(mut dst, offset + 2, st.month)?
+    port_bytes.write_u16_le(mut dst, offset + 4, st.day_of_week)?
+    port_bytes.write_u16_le(mut dst, offset + 6, st.day)?
+    port_bytes.write_u16_le(mut dst, offset + 8, st.hour)?
+    port_bytes.write_u16_le(mut dst, offset + 10, st.minute)?
+    port_bytes.write_u16_le(mut dst, offset + 12, st.second)?
+    port_bytes.write_u16_le(mut dst, offset + 14, st.milliseconds)?
+}

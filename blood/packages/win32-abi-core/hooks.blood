@@ -1,0 +1,163 @@
+/// Focused runtime-hook services and default no-op layers that decouple
+/// `x86_runtime` from the concrete Win32 runtime implementation.
+namespace win32_abi_core
+
+/// Exit status reported by a shadow-probe child when reaching a host-unsafe API.
+pub const SHADOW_EXIT_HOST_UNSAFE: i32 = 92
+/// Fixed byte capacity (including NUL) for recording the forbidden host API name.
+pub const SHADOW_HOST_API_LEN: u64 = 32
+
+/// Error returned by runtime hook operations that cannot deliver or handle an event.
+@derive(Copy, Eq, Show)
+pub enum HookError {
+    Unavailable
+    NotHandled
+    Noncontinuable
+}
+
+/// Descriptor for a registered process-exit callback (pure data; no storable closures).
+@derive(Eq, Show)
+pub struct ExitHook {
+    pub tag: str
+    pub callback: u64
+    pub context: u64
+}
+
+/// Format an address in minimal lowercase `0x...` hex (`0` -> `"0x0"`).
+pub fn format_hex_u64(addr: u64) -> str {
+    let padded: str = ""
+    std.text.push_hex_u64(mut padded, addr, 16)
+    let first: u64 = 0
+    while first < 15 && padded.byte(first) == '0' {
+        first += 1
+    }
+    let digits: view str = padded[first..16]
+    let out: str = "0x"
+    out.push(digits)
+    out
+}
+
+/// Address symbolization hook (implemented by the loader/runtime for diagnostics).
+pub service Symbolizer default Symbolizer.Hex {
+    fn symbolize(addr: u64) -> str
+}
+
+/// Fallback symbolizer that renders addresses as lowercase `0x...` hex.
+pub layer Symbolizer.Hex: Symbolizer {
+    fn symbolize(addr: u64) -> str {
+        format_hex_u64(addr)
+    }
+}
+
+/// Process-exit hook registration.
+pub service ExitHooks default ExitHooks.Noop {
+    fn register_exit_hook(tag: str, callback: u64, context: u64)
+}
+
+/// No-op exit-hook sink for standalone tooling and unit tests.
+pub layer ExitHooks.Noop: ExitHooks {
+    fn register_exit_hook(_tag: str, _callback: u64, _context: u64) {}
+}
+
+/// Exception raise and dispatch hook.
+pub service ExceptionSink default ExceptionSink.Noop {
+    fn raise_exception(code: u32, flags: u32, args: [u64]) fails { HookError }
+    fn dispatch_exception(record: ExceptionRecord, mut context: Context) -> bool fails { HookError }
+}
+
+/// No-op exception sink that reports exceptions as unhandled / unavailable.
+pub layer ExceptionSink.Noop: ExceptionSink {
+    fn raise_exception(_code: u32, flags: u32, _args: [u64]) fails { HookError } {
+        if (flags & EXCEPTION_NONCONTINUABLE) != 0 {
+            fail .Noncontinuable
+        }
+        fail .NotHandled
+    }
+
+    fn dispatch_exception(_record: ExceptionRecord, mut _context: Context) -> bool fails { HookError } {
+        false
+    }
+}
+
+/// Monotonic presentation frame counter hook.
+pub service FrameCounter default FrameCounter.Zero {
+    fn present_count() -> u32
+}
+
+/// Constant-zero presentation frame counter.
+pub layer FrameCounter.Zero: FrameCounter {
+    fn present_count() -> u32 { 0 }
+}
+
+/// Fixed presentation frame counter for deterministic tests.
+pub layer FrameCounter.Fixed(count: u32): FrameCounter {
+    fn present_count() -> u32 { count }
+}
+
+/// Fault-safe guest/host memory inspection hook.
+pub service SafeMemory default SafeMemory.Deny {
+    fn safe_read(addr: u64, mut dst: [u8]) -> bool
+    fn is_speculative_read_safe(addr: u64, len: u64) -> bool
+}
+
+/// Fail-closed memory reader that rejects every address.
+pub layer SafeMemory.Deny: SafeMemory {
+    fn safe_read(_addr: u64, mut _dst: [u8]) -> bool { false }
+    fn is_speculative_read_safe(_addr: u64, _len: u64) -> bool { false }
+}
+
+/// Shared monotonic timestamp and optional frozen `FILETIME` clock.
+pub service RuntimeClock default RuntimeClock.Zero {
+    fn now_ns() -> u64
+    fn frozen_filetime() -> Option<u64>
+}
+
+/// Constant-zero runtime clock.
+pub layer RuntimeClock.Zero: RuntimeClock {
+    fn now_ns() -> u64 { 0 }
+    fn frozen_filetime() -> Option<u64> { .None }
+}
+
+/// Fixed runtime clock for deterministic tests and replay.
+pub layer RuntimeClock.Fixed(ns: u64, filetime: Option<u64>): RuntimeClock {
+    fn now_ns() -> u64 { ns }
+    fn frozen_filetime() -> Option<u64> { filetime }
+}
+
+/// Shadow-execution mapping notifications and host-safety guard hook.
+pub service ShadowHooks default ShadowHooks.Noop {
+    fn shadow_on_map(base: u64, len: u64, prot: u32)
+    fn shadow_on_unmap(base: u64, len: u64)
+    fn shadow_in_child() -> bool
+    fn shadow_guard_host(api: str)
+}
+
+/// No-op shadow-execution hook for normal (non-shadow) execution.
+pub layer ShadowHooks.Noop: ShadowHooks {
+    fn shadow_on_map(_base: u64, _len: u64, _prot: u32) {}
+    fn shadow_on_unmap(_base: u64, _len: u64) {}
+    fn shadow_in_child() -> bool { false }
+    fn shadow_guard_host(_api: str) {}
+}
+
+/// Combined service bundle for callers that need the full set of runtime hooks.
+pub bundle RuntimeHooks = {
+    Symbolizer,
+    ExitHooks,
+    ExceptionSink,
+    FrameCounter,
+    SafeMemory,
+    RuntimeClock,
+    ShadowHooks,
+}
+
+/// Combined default/no-op layer bundle matching `RuntimeHooks`.
+pub bundle RuntimeHooksNoop = {
+    Symbolizer.Hex,
+    ExitHooks.Noop,
+    ExceptionSink.Noop,
+    FrameCounter.Zero,
+    SafeMemory.Deny,
+    RuntimeClock.Zero,
+    ShadowHooks.Noop,
+}

@@ -1,0 +1,624 @@
+/// Data-driven Win32/middleware `DllRegistry` integrating `port_manifest` canonical
+/// DLL mapping, API-set redirection, CRT/D3DX forward tables, Wine export TSV supplements,
+/// versioned forwarder TSVs, fail-closed `native_authoritative_dlls`, and cycle-safe
+/// forward chain resolution (capped at `MAX_FORWARD_DEPTH = 16`).
+namespace win32_abi_core
+
+/// Maximum number of forward hops permitted while resolving a single export.
+pub const MAX_FORWARD_DEPTH: u64 = 16
+
+priv const VERSIONED_FORWARDS_HEADER: str = "dll\tsymbol\tordinal\ttarget_dll\ttarget_key"
+
+/// Identifies an exported symbol either by ASCII/UTF-8 name or by 16-bit ordinal.
+@derive(Eq, Hash)
+pub enum ExportKey {
+    Name(str)
+    Ordinal(u16)
+}
+
+impl std.Show for ExportKey {
+    fn show(x: ExportKey, mut s: str) {
+        match x {
+            .Name(name) => s.push(name)
+            .Ordinal(ord) => {
+                s.push("#")
+                std.text.push_u64(mut s, ord.to_u64())
+            }
+        }
+    }
+}
+
+priv fn parse_ordinal_strict(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.starts_with("0") { return .None }
+    let .Some(ord) = port_manifest.parse_u16_strict(raw) else { return .None }
+    if ord == 0 { return .None }
+    .Some(ord)
+}
+
+/// Parse a target key from a forwarder TSV (`#<ordinal>` -> `.Ordinal`, otherwise `.Name`).
+pub fn ExportKey.parse(raw: str) -> Option<ExportKey> {
+    if raw.is_empty() { return .None }
+    if port_manifest.strip_prefix_view(raw, "#") is .Some(rest) {
+        let .Some(ord) = parse_ordinal_strict(rest) else { return .None }
+        return .Some(.Ordinal(ord))
+    }
+    .Some(.Name(raw.clone()))
+}
+
+/// Target bound to a `(dll, ExportKey)` slot inside `DllRegistry`.
+@derive(Eq, Show)
+pub enum ExportTarget {
+    /// Executable entry address (native export or guest/thunk VA).
+    FnPtr(u64)
+    /// Exported data variable address.
+    DataPtr(u64)
+    /// Redirect resolution to `dll!key`.
+    Forward { pub dll: str, pub key: ExportKey }
+    /// Explicit unimplemented stub entry raising `EXCEPTION_WINE_STUB`.
+    WineStub { pub module: str, pub key: ExportKey, pub syscall: bool }
+}
+
+/// Terminal result produced by `DllRegistry.resolve_detailed`.
+@derive(Eq, Show)
+pub struct ResolvedExport {
+    pub dll: str
+    pub key: ExportKey
+    pub target: ExportTarget
+    pub hops: u64
+}
+
+/// Error returned when resolving a DLL export fails.
+@derive(Copy, Eq, Show)
+pub enum ResolveError {
+    NotFound
+    NativeAuthoritativeMissing
+    ForwardCycle
+    ForwardDepthExceeded
+}
+
+/// Error returned when loading a Wine export TSV or versioned forwards TSV fails.
+@derive(Eq, Show)
+pub struct TsvLoadError {
+    pub line: u64
+    pub message: str
+}
+
+/// Summary counts returned by `DllRegistry.load_wine_exports_tsv`.
+@derive(Copy, Default, Eq, Show)
+pub struct WineLoadStats {
+    pub total_rows: u64 = 0
+    pub stubs_added: u64 = 0
+    pub syscalls_added: u64 = 0
+    pub forwards_added: u64 = 0
+    pub skipped_existing: u64 = 0
+}
+
+priv struct DllExports {
+    names: Map<str, ExportTarget>
+    ordinals: Map<u16, ExportTarget>
+}
+
+priv fn DllExports.new() -> DllExports {
+    DllExports {
+        names: Map.new()
+        ordinals: Map.new()
+    }
+}
+
+priv fn DllExports.get(e: DllExports, key: ExportKey) -> Option<ExportTarget> {
+    match key {
+        .Name(name) => e.names.get_cloned_str(name)
+        .Ordinal(ord) => e.ordinals.get_cloned(ord)
+    }
+}
+
+priv fn DllExports.contains(e: DllExports, key: ExportKey) -> bool {
+    match key {
+        .Name(name) => e.names.contains_str(name)
+        .Ordinal(ord) => e.ordinals.contains(ord)
+    }
+}
+
+priv fn DllExports.insert(mut e: DllExports, move key: ExportKey, move target: ExportTarget) {
+    match move key {
+        .Name(name) => e.names.insert(move name, move target)
+        .Ordinal(ord) => e.ordinals.insert(ord, move target)
+    }
+}
+
+priv fn DllExports.len(e: DllExports) -> u64 {
+    e.names.len() + e.ordinals.len()
+}
+
+priv fn table_lookup(table: Map<str, DllExports>, dll: str, key: ExportKey) -> Option<ExportTarget> {
+    let .Some(exports) = table.get_view_str(dll) else { return .None }
+    exports.get(key)
+}
+
+priv fn table_contains(table: Map<str, DllExports>, dll: str, key: ExportKey) -> bool {
+    let .Some(exports) = table.get_view_str(dll) else { return false }
+    exports.contains(key)
+}
+
+priv fn table_insert(
+    mut table: Map<str, DllExports>,
+    move dll: str,
+    move key: ExportKey,
+    move target: ExportTarget,
+) {
+    let exports = match table.remove(dll) {
+        .Some(existing) => move existing
+        .None => DllExports.new()
+    }
+    exports.insert(move key, move target)
+    table.insert(move dll, move exports)
+}
+
+priv fn table_insert_if_absent(
+    mut table: Map<str, DllExports>,
+    move dll: str,
+    move key: ExportKey,
+    move target: ExportTarget,
+) -> bool {
+    if table_contains(table, dll, key) {
+        return false
+    }
+    table_insert(mut table, move dll, move key, move target)
+    true
+}
+
+priv fn table_total_entries(table: Map<str, DllExports>) -> u64 {
+    let total: u64 = 0
+    for exports in table.values_view() {
+        total += exports.len()
+    }
+    total
+}
+
+/// Pure, instance-scoped registry of Win32/middleware exports, overrides, aliases,
+/// and fail-closed native-authoritative DLL tombstones.
+pub struct DllRegistry {
+    priv aliases: Map<str, str>
+    priv native_authoritative: Set<str>
+    priv overrides: Map<str, DllExports>
+    priv builtins: Map<str, DllExports>
+}
+
+pub fn DllRegistry.new() -> DllRegistry {
+    DllRegistry {
+        aliases: Map.new()
+        native_authoritative: Set.new()
+        overrides: Map.new()
+        builtins: Map.new()
+    }
+}
+
+/// Register a dynamic DLL alias (`from` -> `to`, normalized to lowercase basename with `.dll`).
+pub fn DllRegistry.register_alias(mut reg: DllRegistry, from_dll: str, to_dll: str) {
+    let f = port_manifest.normalize_dll_name(from_dll)
+    let t = port_manifest.normalize_dll_name(to_dll)
+    reg.aliases.insert(move f, move t)
+}
+
+/// Look up the raw Windows v6 API-set host DLL (if any) without prefix canonicalization.
+pub fn DllRegistry.api_set_host(_reg: DllRegistry, dll: str) -> Option<str> {
+    let norm = port_manifest.normalize_dll_name(dll)
+    port_manifest.api_sets.host_for_normalized(norm)
+}
+
+/// Normalize `dll`, follow registered dynamic aliases (with cycle protection), and
+/// apply `port_manifest.dll_map.canonical_dll` (which includes API-set contracts).
+pub fn DllRegistry.canonical_dll(reg: DllRegistry, dll: str) -> str {
+    let current = port_manifest.normalize_dll_name(dll)
+    let seen: Vec<str> = []
+    for _ in 0..MAX_FORWARD_DEPTH {
+        if seen.contains(current) {
+            break
+        }
+        let .Some(next) = reg.aliases.get_cloned_str(current) else { break }
+        seen.push(current.clone())
+        current = move next
+    }
+    port_manifest.dll_map.canonical_dll(current)
+}
+
+/// Mark or clear a DLL as claimed by a native host module binding (fail-closed).
+/// When authoritative, resolution checks `overrides` only and never falls back to
+/// compiled-in builtins, Wine stubs, or implicit forward tables.
+pub fn DllRegistry.mark_native_authoritative(mut reg: DllRegistry, dll: str, authoritative: bool) {
+    let canon = reg.canonical_dll(dll)
+    if authoritative {
+        let _ = reg.native_authoritative.insert(move canon)
+    } else {
+        let _ = reg.native_authoritative.remove(canon)
+    }
+}
+
+/// True when `dll` (canonicalized) is currently marked native-authoritative.
+pub fn DllRegistry.is_native_authoritative(reg: DllRegistry, dll: str) -> bool {
+    let canon = reg.canonical_dll(dll)
+    reg.native_authoritative.contains(canon)
+}
+
+/// Sorted snapshot of all canonical DLL names currently marked native-authoritative.
+pub fn DllRegistry.native_authoritative_dlls(reg: DllRegistry) -> Vec<str> {
+    port_manifest.sorted_set_items(reg.native_authoritative)
+}
+
+/// Register a builtin export (overwriting any previous builtin entry for `(dll, key)`).
+pub fn DllRegistry.register_export(
+    mut reg: DllRegistry,
+    dll: str,
+    move key: ExportKey,
+    move target: ExportTarget,
+) {
+    let canon = reg.canonical_dll(dll)
+    table_insert(mut reg.builtins, move canon, move key, move target)
+}
+
+/// Register a builtin forwarder from `(dll, key)` to `(target_dll, target_key)`.
+pub fn DllRegistry.register_forward(
+    mut reg: DllRegistry,
+    dll: str,
+    move key: ExportKey,
+    target_dll: str,
+    move target_key: ExportKey,
+) {
+    let target = ExportTarget.Forward {
+        dll: port_manifest.normalize_dll_name(target_dll)
+        key: move target_key
+    }
+    reg.register_export(dll, move key, move target)
+}
+
+/// Register a high-precedence override or native-module export for `(dll, key)`.
+/// Overrides remain visible even when `dll` is marked native-authoritative.
+pub fn DllRegistry.register_override(
+    mut reg: DllRegistry,
+    dll: str,
+    move key: ExportKey,
+    move target: ExportTarget,
+) {
+    let canon = reg.canonical_dll(dll)
+    table_insert(mut reg.overrides, move canon, move key, move target)
+}
+
+/// Remove all overrides previously registered for `dll`.
+pub fn DllRegistry.clear_overrides_for_dll(mut reg: DllRegistry, dll: str) {
+    let canon = reg.canonical_dll(dll)
+    let _ = reg.overrides.remove(canon)
+}
+
+/// Load a `db/wine12_exports.tsv`-formatted catalog into the builtin table without
+/// overwriting previously registered builtin exports. Hidden `#N` rows are registered
+/// solely by ordinal so internal keys never leak through name lookup.
+pub fn DllRegistry.load_wine_exports_tsv(
+    mut reg: DllRegistry,
+    input: str,
+) -> WineLoadStats fails { TsvLoadError } {
+    let rows = try {
+        port_manifest.wine.parse(input)?
+    } catch {
+        port_manifest.wine.ParseError { message } => {
+            fail TsvLoadError { line: 0, message }
+        }
+    }
+    let stats = WineLoadStats { total_rows: rows.len() }
+    for row in rows {
+        let canon = port_manifest.dll_map.canonical_dll(row.dll)
+        let hidden = port_manifest.dll_map.ordinal_only_key(row.key, row.ordinal)
+        let (target, is_stub, is_syscall) = match row.route {
+            .Stub { syscall, name } => {
+                let stub_key: ExportKey = match name {
+                    .Some(s) => .Name(s.clone())
+                    .None => {
+                        let .Some(ord) = row.ordinal else {
+                            fail TsvLoadError {
+                                line: 0
+                                message: "anonymous stub row missing ordinal"
+                            }
+                        }
+                        .Ordinal(ord)
+                    }
+                }
+                (ExportTarget.WineStub { module: row.module.clone(), key: move stub_key, syscall }, true, syscall)
+            }
+            .Forward { dll: target_dll, name: target_name } => {
+                (ExportTarget.Forward { dll: target_dll.clone(), key: .Name(target_name.clone()) }, false, false)
+            }
+        }
+
+        let inserted = false
+        if hidden {
+            if row.ordinal is .Some(ord) {
+                inserted = table_insert_if_absent(mut reg.builtins, canon.clone(), .Ordinal(ord), target.clone())
+            }
+        } else {
+            let name_ok = table_insert_if_absent(mut reg.builtins, canon.clone(), .Name(row.key.clone()), target.clone())
+            let ord_ok = false
+            if row.ordinal is .Some(ord) {
+                ord_ok = table_insert_if_absent(mut reg.builtins, canon.clone(), .Ordinal(ord), target.clone())
+            }
+            inserted = name_ok || ord_ok
+        }
+
+        if inserted {
+            if is_stub {
+                if is_syscall {
+                    stats.syscalls_added += 1
+                } else {
+                    stats.stubs_added += 1
+                }
+            } else {
+                stats.forwards_added += 1
+            }
+        } else {
+            stats.skipped_existing += 1
+        }
+    }
+    stats
+}
+
+/// Load a 5-column versioned-forwarder TSV (`dll\tsymbol\tordinal\ttarget_dll\ttarget_key`)
+/// without overwriting already-registered builtin exports. Returns the number of data rows.
+pub fn DllRegistry.load_versioned_forwards_tsv(
+    mut reg: DllRegistry,
+    input: str,
+) -> u64 fails { TsvLoadError } {
+    let n = input.len()
+    if n == 0 {
+        fail TsvLoadError { line: 1, message: "versioned_forwards.tsv: empty input" }
+    }
+    let first_nl = std.text.find_byte_in(input, 0, n, '\n')
+    let first_end = if first_nl > 0 && input.byte(first_nl - 1) == '\r' { first_nl - 1 } else { first_nl }
+    let header: view str = input[0..first_end]
+    if header != VERSIONED_FORWARDS_HEADER {
+        fail TsvLoadError { line: 1, message: "versioned_forwards.tsv: bad header" }
+    }
+
+    let pos = if first_nl < n { first_nl + 1 } else { n }
+    let line_no: u64 = 2
+    let count: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(input, pos, n, '\n')
+        let end = if nl > pos && input.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line: view str = input[pos..end]
+        parse_and_insert_forward_row(mut reg, line, line_no)?
+        count += 1
+        pos = if nl < n { nl + 1 } else { n }
+        line_no += 1
+    }
+    count
+}
+
+priv fn parse_and_insert_forward_row(
+    mut reg: DllRegistry,
+    line: str,
+    line_no: u64,
+) fails { TsvLoadError } {
+    let n = line.len()
+    let t1 = std.text.find_byte_in(line, 0, n, '\t')
+    if t1 == n { fail TsvLoadError { line: line_no, message: "expected 5 tab-separated columns" } }
+    let t2 = std.text.find_byte_in(line, t1 + 1, n, '\t')
+    if t2 == n { fail TsvLoadError { line: line_no, message: "expected 5 tab-separated columns" } }
+    let t3 = std.text.find_byte_in(line, t2 + 1, n, '\t')
+    if t3 == n { fail TsvLoadError { line: line_no, message: "expected 5 tab-separated columns" } }
+    let t4 = std.text.find_byte_in(line, t3 + 1, n, '\t')
+    if t4 == n { fail TsvLoadError { line: line_no, message: "expected 5 tab-separated columns" } }
+    let t5 = std.text.find_byte_in(line, t4 + 1, n, '\t')
+    if t5 != n { fail TsvLoadError { line: line_no, message: "expected 5 tab-separated columns" } }
+
+    let raw_dll: view str = line[0..t1]
+    let raw_sym: view str = line[t1 + 1..t2]
+    let raw_ord: view str = line[t2 + 1..t3]
+    let raw_target_dll: view str = line[t3 + 1..t4]
+    let raw_target_key: view str = line[t4 + 1..n]
+
+    if raw_dll.is_empty() || raw_target_dll.is_empty() || raw_target_key.is_empty() {
+        fail TsvLoadError { line: line_no, message: "empty dll, target_dll, or target_key" }
+    }
+
+    let ordinal: Option<u16> = if raw_ord == "-" {
+        .None
+    } else {
+        let .Some(ord) = parse_ordinal_strict(raw_ord) else {
+            fail TsvLoadError { line: line_no, message: "invalid ordinal" }
+        }
+        .Some(ord)
+    }
+
+    let hidden = raw_sym.starts_with("#")
+    if hidden && !port_manifest.dll_map.ordinal_only_key(raw_sym, ordinal) {
+        fail TsvLoadError { line: line_no, message: "hidden #ordinal symbol does not match ordinal column" }
+    }
+    let has_name = !raw_sym.is_empty() && raw_sym != "-" && !hidden
+    if !has_name && ordinal.is_none() {
+        fail TsvLoadError { line: line_no, message: "row must specify a symbol name or ordinal" }
+    }
+
+    let target_key: ExportKey = if raw_target_key == "=" {
+        if has_name {
+            .Name(raw_sym.to_owned())
+        } else {
+            let .Some(ord) = ordinal else {
+                fail TsvLoadError { line: line_no, message: "cannot expand '=' without symbol or ordinal" }
+            }
+            .Ordinal(ord)
+        }
+    } else {
+        let .Some(parsed) = ExportKey.parse(raw_target_key.to_owned()) else {
+            fail TsvLoadError { line: line_no, message: "invalid target_key" }
+        }
+        move parsed
+    }
+
+    let canon_dll = reg.canonical_dll(raw_dll.to_owned())
+    let target = ExportTarget.Forward {
+        dll: port_manifest.normalize_dll_name(raw_target_dll.to_owned())
+        key: move target_key
+    }
+    if has_name {
+        let _ = table_insert_if_absent(mut reg.builtins, canon_dll.clone(), .Name(raw_sym.to_owned()), target.clone())
+    }
+    if ordinal is .Some(ord) {
+        let _ = table_insert_if_absent(mut reg.builtins, move canon_dll, .Ordinal(ord), move target)
+    }
+}
+
+priv fn visited_contains(visited: [(str, ExportKey)], dll: str, key: ExportKey) -> bool {
+    for entry in visited {
+        if entry.0 == dll && entry.1 == key {
+            return true
+        }
+    }
+    false
+}
+
+/// One-shot compatibility fallback between `kernel32.dll` and `ntdll.dll`.
+/// Never propagates `WineStub` targets, Wine-marker names, or native-authoritative peers,
+/// and never cycles.
+priv fn kernel_ntdll_peer_lookup(
+    reg: DllRegistry,
+    canon_dll: str,
+    name: str,
+) -> Option<(str, ExportTarget)> {
+    if canon_dll != "kernel32.dll" && canon_dll != "ntdll.dll" {
+        return .None
+    }
+    if port_manifest.wine.is_marker(name) {
+        return .None
+    }
+    let peer: str = if canon_dll == "kernel32.dll" { "ntdll.dll" } else { "kernel32.dll" }
+    let key = ExportKey.Name(name.clone())
+    if table_lookup(reg.overrides, peer, key) is .Some(t) {
+        if t is .FnPtr(_) | .DataPtr(_) {
+            return .Some((peer, t))
+        }
+        return .None
+    }
+    if reg.native_authoritative.contains(peer) {
+        return .None
+    }
+    if table_lookup(reg.builtins, peer, key) is .Some(t) {
+        if t is .FnPtr(_) | .DataPtr(_) {
+            return .Some((peer, t))
+        }
+    }
+    .None
+}
+
+/// Resolve `dll!key` to its terminal `ExportTarget` plus final canonical location and hop count.
+pub fn DllRegistry.resolve_detailed(
+    reg: DllRegistry,
+    dll: str,
+    key: ExportKey,
+) -> ResolvedExport fails { ResolveError } {
+    let cur_dll_raw = dll.clone()
+    let cur_key = key.clone()
+    let visited: Vec<(str, ExportKey)> = []
+    let hops: u64 = 0
+
+    loop {
+        let cur_dll = reg.canonical_dll(cur_dll_raw)
+        if visited_contains(visited.view_of(), cur_dll, cur_key) {
+            fail .ForwardCycle
+        }
+        visited.push((cur_dll.clone(), cur_key.clone()))
+
+        let step: Option<ExportTarget> = table_lookup(reg.overrides, cur_dll, cur_key)
+        if step.is_none() {
+            if reg.native_authoritative.contains(cur_dll) {
+                fail .NativeAuthoritativeMissing
+            }
+            step = table_lookup(reg.builtins, cur_dll, cur_key)
+            if step.is_none() && cur_key is .Name(name) {
+                let fwd_dll: Option<str> = match port_manifest.crt_forwards.provider(cur_dll, name) {
+                    .Some(target) => .Some(target)
+                    .None => port_manifest.d3dx_forwards.provider(cur_dll, name)
+                }
+                if fwd_dll is .Some(target_dll) {
+                    step = .Some(.Forward { dll: target_dll, key: .Name(name.clone()) })
+                } else if kernel_ntdll_peer_lookup(reg, cur_dll, name) is .Some((peer, peer_target)) {
+                    if hops >= MAX_FORWARD_DEPTH {
+                        fail .ForwardDepthExceeded
+                    }
+                    return ResolvedExport {
+                        dll: peer
+                        key: cur_key
+                        target: peer_target
+                        hops: hops + 1
+                    }
+                }
+            }
+        }
+
+        let .Some(found) = step else { fail .NotFound }
+        match move found {
+            .Forward { dll: next_dll, key: next_key } => {
+                if hops >= MAX_FORWARD_DEPTH {
+                    fail .ForwardDepthExceeded
+                }
+                cur_dll_raw = move next_dll
+                cur_key = move next_key
+                hops += 1
+            }
+            terminal => {
+                return ResolvedExport {
+                    dll: cur_dll
+                    key: cur_key
+                    target: move terminal
+                    hops
+                }
+            }
+        }
+    }
+}
+
+/// Resolve `dll!key` to its terminal `ExportTarget` (`FnPtr`, `DataPtr`, or `WineStub`).
+pub fn DllRegistry.resolve(
+    reg: DllRegistry,
+    dll: str,
+    key: ExportKey,
+) -> ExportTarget fails { ResolveError } {
+    let resolved = reg.resolve_detailed(dll, key)?
+    resolved.target
+}
+
+/// Convenience wrapper for `resolve(dll, .Name(name))`.
+pub fn DllRegistry.resolve_name(
+    reg: DllRegistry,
+    dll: str,
+    name: str,
+) -> ExportTarget fails { ResolveError } {
+    reg.resolve(dll, .Name(name.clone()))?
+}
+
+/// Convenience wrapper for `resolve(dll, .Ordinal(ordinal))`.
+pub fn DllRegistry.resolve_ordinal(
+    reg: DllRegistry,
+    dll: str,
+    ordinal: u16,
+) -> ExportTarget fails { ResolveError } {
+    reg.resolve(dll, .Ordinal(ordinal))?
+}
+
+/// True if `(dll, key)` is directly present in `overrides` or `builtins` (no forwarding).
+pub fn DllRegistry.contains_direct(reg: DllRegistry, dll: str, key: ExportKey) -> bool {
+    let canon = reg.canonical_dll(dll)
+    table_contains(reg.overrides, canon, key) || table_contains(reg.builtins, canon, key)
+}
+
+/// Total number of `(dll, key)` entries registered in the builtin table.
+pub fn DllRegistry.builtin_count(reg: DllRegistry) -> u64 {
+    table_total_entries(reg.builtins)
+}
+
+/// Total number of `(dll, key)` entries registered in the override table.
+pub fn DllRegistry.override_count(reg: DllRegistry) -> u64 {
+    table_total_entries(reg.overrides)
+}
+
+/// Number of distinct canonical DLLs currently present in the builtin table.
+pub fn DllRegistry.dll_count(reg: DllRegistry) -> u64 {
+    reg.builtins.len()
+}

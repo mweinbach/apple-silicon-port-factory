@@ -1,0 +1,702 @@
+/// Unit and catalog tests for `win32_abi_core`.
+namespace win32_abi_core
+
+test "ntstatus and hresult constants and predicates match win64 bit patterns" {
+    assert INVALID_HANDLE_VALUE == 0xFFFF_FFFF_FFFF_FFFF
+    assert NULL_HANDLE == 0
+    assert EXCEPTION_NONCONTINUABLE == 0x1
+    assert EXCEPTION_WINE_STUB == 0x8000_0100
+    assert EXCEPTION_ACCESS_VIOLATION == 0xC000_0005
+    assert EXCEPTION_NONCONTINUABLE_EXCEPTION == 0xC000_0025
+
+    assert S_OK == 0
+    assert S_FALSE == 1
+    assert E_NOTIMPL.cast_unsigned() == 0x8000_4001
+    assert E_NOINTERFACE.cast_unsigned() == 0x8000_4002
+    assert E_POINTER.cast_unsigned() == 0x8000_4003
+    assert E_ABORT.cast_unsigned() == 0x8000_4004
+    assert E_FAIL.cast_unsigned() == 0x8000_4005
+    assert E_UNEXPECTED.cast_unsigned() == 0x8000_FFFF
+    assert E_PENDING.cast_unsigned() == 0x8000_000A
+    assert E_ACCESSDENIED.cast_unsigned() == 0x8007_0005
+    assert E_HANDLE.cast_unsigned() == 0x8007_0006
+    assert E_OUTOFMEMORY.cast_unsigned() == 0x8007_000E
+    assert E_INVALIDARG.cast_unsigned() == 0x8007_0057
+    assert CLASS_E_NOAGGREGATION.cast_unsigned() == 0x8004_0110
+    assert CLASS_E_CLASSNOTAVAILABLE.cast_unsigned() == 0x8004_0111
+    assert REGDB_E_CLASSNOTREG.cast_unsigned() == 0x8004_0154
+    assert CO_E_NOTINITIALIZED.cast_unsigned() == 0x8004_01F0
+
+    assert STATUS_SUCCESS == 0
+    assert STATUS_OBJECT_NAME_EXISTS == 0x4000_0000
+    assert STATUS_GUARD_PAGE_VIOLATION.cast_unsigned() == 0x8000_0001
+    assert STATUS_BREAKPOINT.cast_unsigned() == 0x8000_0003
+    assert STATUS_SINGLE_STEP.cast_unsigned() == 0x8000_0004
+    assert STATUS_BUFFER_OVERFLOW.cast_unsigned() == 0x8000_0005
+    assert STATUS_NO_MORE_FILES.cast_unsigned() == 0x8000_0006
+    assert STATUS_NO_MORE_ENTRIES.cast_unsigned() == 0x8000_001A
+    assert STATUS_LONGJMP.cast_unsigned() == 0x8000_0026
+    assert STATUS_UNSUCCESSFUL.cast_unsigned() == 0xC000_0001
+    assert STATUS_NOT_IMPLEMENTED.cast_unsigned() == 0xC000_0002
+    assert STATUS_ACCESS_VIOLATION.cast_unsigned() == 0xC000_0005
+    assert STATUS_INVALID_HANDLE.cast_unsigned() == 0xC000_0008
+    assert STATUS_INVALID_PARAMETER.cast_unsigned() == 0xC000_000D
+    assert STATUS_ILLEGAL_INSTRUCTION.cast_unsigned() == 0xC000_001D
+    assert STATUS_ACCESS_DENIED.cast_unsigned() == 0xC000_0022
+    assert STATUS_BUFFER_TOO_SMALL.cast_unsigned() == 0xC000_0023
+    assert STATUS_NONCONTINUABLE_EXCEPTION.cast_unsigned() == 0xC000_0025
+    assert STATUS_INVALID_DISPOSITION.cast_unsigned() == 0xC000_0026
+    assert STATUS_UNWIND.cast_unsigned() == 0xC000_0027
+    assert STATUS_OBJECT_NAME_NOT_FOUND.cast_unsigned() == 0xC000_0034
+    assert STATUS_INTEGER_DIVIDE_BY_ZERO.cast_unsigned() == 0xC000_0094
+    assert STATUS_STACK_OVERFLOW.cast_unsigned() == 0xC000_00FD
+    assert STATUS_DLL_INIT_FAILED.cast_unsigned() == 0xC000_0142
+    assert STATUS_STACK_BUFFER_OVERRUN.cast_unsigned() == 0xC000_0409
+
+    assert NT_SUCCESS(STATUS_SUCCESS) && nt_success(STATUS_SUCCESS)
+    assert NT_SUCCESS(STATUS_TIMEOUT)
+    assert NT_SUCCESS(STATUS_OBJECT_NAME_EXISTS) && nt_information(STATUS_OBJECT_NAME_EXISTS)
+    assert !NT_SUCCESS(STATUS_BUFFER_OVERFLOW) && nt_warning(STATUS_BUFFER_OVERFLOW)
+    assert !NT_SUCCESS(STATUS_ACCESS_VIOLATION) && nt_error(STATUS_ACCESS_VIOLATION)
+    assert !NT_SUCCESS(STATUS_NONCONTINUABLE_EXCEPTION) && nt_error(STATUS_NONCONTINUABLE_EXCEPTION)
+    assert NT_SUCCESS(0x7FFF_FFFF)
+    assert !NT_SUCCESS(code_to_ntstatus(0x8000_0000))
+    assert ntstatus_to_code(STATUS_ACCESS_VIOLATION) == EXCEPTION_ACCESS_VIOLATION
+
+    assert SUCCEEDED(S_OK) && succeeded(S_OK) && !FAILED(S_OK)
+    assert SUCCEEDED(S_FALSE) && !FAILED(S_FALSE)
+    assert FAILED(E_FAIL) && failed(E_FAIL) && !SUCCEEDED(E_FAIL)
+    assert FAILED(E_INVALIDARG)
+    assert hresult_from_win32(ERROR_SUCCESS) == S_OK
+    assert hresult_from_win32(ERROR_INVALID_PARAMETER) == E_INVALIDARG
+    assert hresult_from_win32(ERROR_ACCESS_DENIED) == E_ACCESSDENIED
+    assert hresult_from_win32(ERROR_OUTOFMEMORY) == E_OUTOFMEMORY
+    assert hresult_from_win32(0x8000_4005) == E_FAIL
+    assert hresult_facility(E_INVALIDARG) == FACILITY_WIN32
+    assert hresult_code(E_INVALIDARG) == ERROR_INVALID_PARAMETER
+    assert hresult_from_nt(STATUS_ACCESS_VIOLATION).cast_unsigned() == 0xD000_0005
+}
+
+test "core value records match expected sizes and round trip" {
+    assert std.mem.size_of<Dword>() == 4
+    assert std.mem.size_of<Handle>() == 8
+    assert std.mem.size_of<HResult>() == 4
+    assert std.mem.size_of<NtStatus>() == 4
+    assert std.mem.size_of<Win32Error>() == 4
+    assert Dword.from_raw(0x1234).raw == 0x1234
+    assert Handle.from_raw(0).is_null() && !Handle.from_raw(0).is_invalid()
+    assert Handle.invalid().is_invalid() && Handle.invalid().raw == INVALID_HANDLE_VALUE
+    assert HResult.from_raw(S_OK).succeeded() && HResult.from_win32(ERROR_INVALID_PARAMETER).raw == E_INVALIDARG
+    assert HResult.from_u32(0x8000_4005).failed() && HResult.from_nt(STATUS_ACCESS_VIOLATION).raw.cast_unsigned() == 0xD000_0005
+    assert NtStatus.from_raw(STATUS_SUCCESS).is_success() && NtStatus.from_u32(0xC000_0005).is_error()
+    assert NtStatus.from_raw(STATUS_ACCESS_VIOLATION).to_code() == EXCEPTION_ACCESS_VIOLATION
+    assert Win32Error.from_raw(ERROR_SUCCESS).is_ok()
+    assert Win32Error.from_raw(ERROR_ACCESS_DENIED).to_hresult().raw == E_ACCESSDENIED
+
+    assert std.mem.size_of<Luid>() == LUID_SIZE
+    assert std.mem.size_of<UnicodeString>() == UNICODE_STRING_SIZE
+    assert std.mem.size_of<AnsiString>() == ANSI_STRING_SIZE
+    assert std.mem.size_of<ListEntry>() == LIST_ENTRY_SIZE
+    assert std.mem.size_of<ClientId>() == CLIENT_ID_SIZE
+    assert std.mem.size_of<FileTime>() == FILETIME_SIZE
+    assert std.mem.size_of<SystemTime>() == SYSTEMTIME_SIZE
+
+    let buf: Vec<u8> = []
+    buf.resize_u8(64, 0)
+
+    let luid = Luid { low_part: 0x1234_5678, high_part: -3 }
+    assert Luid.from_u64(luid.to_u64()) == luid
+    luid.write_le(mut buf.view_of_mut(), 1)?
+    assert Luid.read_le(buf.view_of(), 1)? == luid
+
+    let us = UnicodeString { length: 10, maximum_length: 12, reserved: 0, buffer: 0x7FF0_0010_2000 }
+    assert !us.is_empty() && us.code_unit_len() == 5
+    us.write_le(mut buf.view_of_mut(), 3)?
+    assert UnicodeString.read_le(buf.view_of(), 3)? == us
+
+    let le = ListEntry.empty_at(0x7FF0_0020_0010)
+    le.write_le(mut buf.view_of_mut(), 5)?
+    assert ListEntry.read_le(buf.view_of(), 5)? == le
+
+    let ft = FileTime.from_u64(EPOCH_DIFF_100NS + 42)
+    assert ft.to_u64() == EPOCH_DIFF_100NS + 42
+    ft.write_le(mut buf.view_of_mut(), 7)?
+    assert FileTime.read_le(buf.view_of(), 7)? == ft
+
+    assert unix_to_filetime(0, 0) == EPOCH_DIFF_100NS
+    assert unix_to_filetime(-11_644_473_600, 0) == 0
+    assert unix_to_filetime(-1, 0) == EPOCH_DIFF_100NS - 10_000_000
+    assert unix_to_filetime(1_700_000_000, 123_456_789) == EPOCH_DIFF_100NS + 17_000_000_001_234_567
+
+    let st = SystemTime {
+        year: 2026
+        month: 12
+        day_of_week: 3
+        day: 23
+        hour: 5
+        minute: 43
+        second: 3
+        milliseconds: 999
+    }
+    st.write_le(mut buf.view_of_mut(), 9)?
+    assert SystemTime.read_le(buf.view_of(), 9)? == st
+}
+
+test "teb and peb offsets and slice accessors match win64 layout" {
+    assert TEB_SIZE == 0x2000
+    assert TEB_SELF == 0x30
+    assert TEB_PEB == 0x60
+    assert TEB_LAST_ERROR == 0x68
+    assert TEB_WIN32_DESKTOP_INFO == 0x820
+    assert TEB_WIN32_CLIENT_FLAGS == 0x8E0
+    assert TEB_LAST_STATUS == 0x1250
+    assert TEB_DEALLOCATION_STACK == 0x1478
+    assert TEB_TLS_SLOTS == 0x1480
+    assert TEB_TLS_EXPANSION_SLOTS == 0x1780
+    assert TEB_FLS_DATA == 0x17C8
+    assert TEB_SCRATCH_CONTEXT == 0x1900
+    assert TEB_SCRATCH_CONTEXT + CONTEXT_SIZE <= TEB_SIZE
+    assert (TEB_SCRATCH_CONTEXT & 15) == 0
+
+    let teb = new_teb_buffer()
+    teb[0x123] = 0xAA
+    init_teb(mut teb.view_of_mut(), TebInit {
+        self_va: 0x0000_0001_8000_0000
+        peb_va: 0x0000_0001_8001_0000
+        stack_base: 0x0000_0002_0010_0000
+        stack_limit: 0x0000_0002_0000_0000
+        pid: 4242
+        tid: 0x104
+        client_flags: 4
+    })?
+    assert teb[0x123] == 0
+    assert teb_self(teb.view_of())? == 0x0000_0001_8000_0000
+    assert teb_peb(teb.view_of())? == 0x0000_0001_8001_0000
+    assert teb_stack_base(teb.view_of())? == 0x0000_0002_0010_0000
+    assert teb_stack_limit(teb.view_of())? == 0x0000_0002_0000_0000
+    assert teb_read_u64(teb.view_of(), TEB_DEALLOCATION_STACK)? == 0x0000_0002_0000_0000
+    assert teb_pid(teb.view_of())? == 4242
+    assert teb_tid(teb.view_of())? == 0x104
+    assert teb_read_u32(teb.view_of(), TEB_CURRENT_LOCALE)? == DEFAULT_LOCALE_EN_US
+    assert teb_read_u64(teb.view_of(), TEB_WIN32_CLIENT_FLAGS)? == 4
+
+    teb_set_last_error(mut teb.view_of_mut(), ERROR_FILE_NOT_FOUND)?
+    assert teb_last_error(teb.view_of())? == ERROR_FILE_NOT_FOUND
+    teb_set_last_status(mut teb.view_of_mut(), STATUS_NO_SUCH_FILE.cast_unsigned())?
+    assert teb_last_status(teb.view_of())? == 0xC000_000F
+    teb_set_fiber_data(mut teb.view_of_mut(), 0x5555)?
+    assert teb_fiber_data(teb.view_of())? == 0x5555
+    teb_set_tls_pointer(mut teb.view_of_mut(), 0x6666)?
+    assert teb_tls_pointer(teb.view_of())? == 0x6666
+    teb_set_tls_slot(mut teb.view_of_mut(), 0, 0xAAAA)?
+    teb_set_tls_slot(mut teb.view_of_mut(), 63, 0xBBBB)?
+    assert teb_tls_slot(teb.view_of(), 0)? == 0xAAAA
+    assert teb_tls_slot(teb.view_of(), 63)? == 0xBBBB
+    assert (try teb_tls_slot(teb.view_of(), 64)).is_err()
+    teb_set_tls_expansion_slots(mut teb.view_of_mut(), 0x7777)?
+    assert teb_tls_expansion_slots(teb.view_of())? == 0x7777
+    teb_set_fls_data(mut teb.view_of_mut(), 0x8888)?
+    assert teb_fls_data(teb.view_of())? == 0x8888
+
+    let short: Vec<u8> = []
+    short.resize_u8(TEB_SIZE - 1, 0)
+    assert (try init_teb(mut short.view_of_mut(), TebInit {})).is_err()
+
+    assert OS_MAJOR == 10 && OS_MINOR == 0 && OS_BUILD == 19045
+    let peb = new_peb_buffer()
+    init_peb(mut peb.view_of_mut(), PebInit {
+        image_base: 0x0000_0001_0000_0000
+        ldr_va: 0x0000_0001_8002_0000
+        process_heap: 0x0000_0001_8003_0000
+        fast_peb_lock: 0x0000_0001_8004_0000
+        loader_lock: 0x0000_0001_8005_0000
+        num_processors: 16
+        image_subsystem: 3
+        session_id: 1
+    })?
+    assert peb_being_debugged(peb.view_of())? == 0
+    peb_set_being_debugged(mut peb.view_of_mut(), 1)?
+    assert peb_being_debugged(peb.view_of())? == 1
+    assert peb_image_base(peb.view_of())? == 0x0000_0001_0000_0000
+    assert peb_ldr(peb.view_of())? == 0x0000_0001_8002_0000
+    assert peb_process_heap(peb.view_of())? == 0x0000_0001_8003_0000
+    assert peb_num_processors(peb.view_of())? == 16
+    assert peb_os_version(peb.view_of())? == (10, 0, 19045)
+    assert port_bytes.read_u32_le(peb.view_of(), PEB_OS_PLATFORM_ID)? == OS_PLATFORM_WIN32_NT
+    assert port_bytes.read_u32_le(peb.view_of(), PEB_SESSION_ID)? == 1
+    peb_set_image_base(mut peb.view_of_mut(), 0x0000_0002_0000_0000, 2)?
+    assert peb_image_base(peb.view_of())? == 0x0000_0002_0000_0000
+    assert port_bytes.read_u32_le(peb.view_of(), PEB_IMAGE_SUBSYSTEM)? == 2
+
+    let ldr = new_peb_ldr_buffer()
+    init_peb_ldr(mut ldr.view_of_mut(), 0x1000)?
+    assert port_bytes.read_u32_le(ldr.view_of(), PEB_LDR_LENGTH)? == 0x58
+    assert port_bytes.read_u8(ldr.view_of(), PEB_LDR_INITIALIZED)? == 1
+    assert ListEntry.read_le(ldr.view_of(), PEB_LDR_IN_LOAD_ORDER)? == ListEntry.empty_at(0x1010)
+    assert ListEntry.read_le(ldr.view_of(), PEB_LDR_IN_MEMORY_ORDER)? == ListEntry.empty_at(0x1020)
+    assert ListEntry.read_le(ldr.view_of(), PEB_LDR_IN_INIT_ORDER)? == ListEntry.empty_at(0x1030)
+}
+
+test "kuser shared data populates version xstate topology and timestamps" {
+    assert KUSER_SHARED_DATA_VA == 0x7FFE_0000
+    let features: [u8; 64] = [0; 64]
+    features[11] = 1
+    features[42] = 1
+    let page = new_kuser_buffer()
+    let cookie = kuser_cookie_for_pid(1234)
+    assert cookie != 0 && (cookie & 1) == 1
+    init_kuser_shared_data(mut page.view_of_mut(), KuserInit {
+        num_processors: 12
+        physical_pages: 4_194_304
+        tz_bias_100ns: 180_000_000_000
+        tz_id: 2
+        cookie
+        interrupt_time_100ns: KUSER_TICK_100NS * 64
+        system_time_filetime: EPOCH_DIFF_100NS + 999
+        processor_features: features
+    })?
+    let v = page.view_of()
+    assert port_bytes.read_u32_le(v, 0x004)? == 0x0FA0_0000
+    assert port_bytes.read_u16_le(v, 0x02C)? == 0x8664
+    assert port_bytes.read_u16_le(v, 0x02E)? == 0x8664
+    assert port_bytes.read_utf16_le_cstr(v, 0x030)? == "C:\\Windows"
+    assert port_bytes.read_u32_le(v, 0x240)? == 2
+    assert port_bytes.read_u32_le(v, 0x244)? == 0x0020_0000
+    assert port_bytes.read_u32_le(v, 0x260)? == 19045
+    assert port_bytes.read_u32_le(v, 0x264)? == 1
+    assert port_bytes.read_u8(v, 0x268)? == 1
+    assert port_bytes.read_u16_le(v, 0x26A)? == 9
+    assert port_bytes.read_u32_le(v, 0x26C)? == 10
+    assert port_bytes.read_u32_le(v, 0x270)? == 0
+    assert port_bytes.read_u8(v, 0x274 + 11)? == 1
+    assert port_bytes.read_u8(v, 0x274 + 42)? == 1
+    assert port_bytes.read_u32_le(v, 0x2D0)? == 0x0100
+    assert port_bytes.read_u8(v, 0x2D5)? == 2
+    assert port_bytes.read_u32_le(v, 0x2E8)? == 4_194_304
+    assert port_bytes.read_i64_le(v, 0x300)? == 10_000_000
+    assert port_bytes.read_u32_le(v, 0x330)? == cookie
+    assert port_bytes.read_u16_le(v, 0x36A)? == 12
+    assert port_bytes.read_u32_le(v, 0x3C0)? == 12
+    assert port_bytes.read_u8(v, 0x3C4)? == 1
+
+    // XSTATE_CONFIGURATION at +0x3D8
+    assert port_bytes.read_u64_le(v, 0x3D8)? == 0x7
+    assert port_bytes.read_u64_le(v, 0x3E0)? == 0x7
+    assert port_bytes.read_u32_le(v, 0x3E8)? == 832
+    assert port_bytes.read_u32_le(v, 0x3EC)? == 3
+    assert port_bytes.read_u32_le(v, 0x3F0)? == 0
+    assert port_bytes.read_u32_le(v, 0x3F4)? == 160
+    assert port_bytes.read_u32_le(v, 0x3F8)? == 160
+    assert port_bytes.read_u32_le(v, 0x3FC)? == 256
+    assert port_bytes.read_u32_le(v, 0x400)? == 576
+    assert port_bytes.read_u32_le(v, 0x404)? == 256
+    assert port_bytes.read_u32_le(v, 0x600)? == 832
+    assert port_bytes.read_u32_le(v, 0x604)? == 160
+    assert port_bytes.read_u32_le(v, 0x608)? == 256
+    assert port_bytes.read_u32_le(v, 0x60C)? == 256
+
+    assert read_ksystem_time(v, KUSER_INTERRUPT_TIME)? == .Some(KUSER_TICK_100NS * 64)
+    assert read_ksystem_time(v, KUSER_SYSTEM_TIME)? == .Some(EPOCH_DIFF_100NS + 999)
+    assert read_ksystem_time(v, KUSER_TIME_ZONE_BIAS)? == .Some(180_000_000_000)
+    assert read_ksystem_time(v, KUSER_TICK_COUNT)? == .Some(64)
+    assert kuser_tick_count_ms(64, KUSER_TICK_COUNT_MULTIPLIER_DEFAULT) == 1000
+
+    // Torn KSYSTEM_TIME (High1Time != High2Time) returns .None.
+    port_bytes.write_u32_le(mut page.view_of_mut(), KUSER_INTERRUPT_TIME + 4, 0x1234)?
+    assert read_ksystem_time(page.view_of(), KUSER_INTERRUPT_TIME)?.is_none()
+}
+
+test "context size alignment offsets and unaligned slice round trip" {
+    assert std.mem.size_of<M128A>() == 16
+    assert std.mem.align_of<M128A>() == 16
+    assert std.mem.size_of<Context>() == 0x4D0
+    assert std.mem.size_of<Context>() == 1232
+    assert std.mem.align_of<Context>() == 16
+    assert std.mem.size_of<ExceptionRecord>() == 0x98
+    assert std.mem.size_of<ExceptionPointers>() == 16
+    assert std.mem.size_of<DispatcherContext>() == 0x50
+    assert std.mem.size_of<EhLink>() == 16
+
+    assert CONTEXT_FULL == 0x0010_000B
+    assert CONTEXT_ALL == 0x0010_001F
+    assert CTX_OFF_CONTEXT_FLAGS == 0x030
+    assert CTX_OFF_EFLAGS == 0x044
+    assert CTX_OFF_DR == 0x048
+    assert CTX_OFF_RAX == 0x078
+    assert CTX_OFF_RSP == 0x098
+    assert CTX_OFF_R15 == 0x0F0
+    assert CTX_OFF_RIP == 0x0F8
+    assert CTX_OFF_FLT_SAVE == 0x100
+    assert CTX_OFF_XMM0 == 0x1A0
+    assert CTX_OFF_VECTOR_REGISTER == 0x300
+    assert CTX_OFF_VECTOR_CONTROL == 0x4A0
+    assert CTX_OFF_LAST_EXCEPTION_FROM_RIP == 0x4C8
+
+    let ctx = Context.zeroed()
+    for i in 0..6 { ctx.p_home[i] = 0x100 + i }
+    ctx.context_flags = CONTEXT_ALL
+    ctx.mx_csr = 0x1FA0
+    ctx.seg_cs = 0x33
+    ctx.seg_ds = 0x2B
+    ctx.seg_es = 0x2B
+    ctx.seg_fs = 0x53
+    ctx.seg_gs = 0x2B
+    ctx.seg_ss = 0x2B
+    ctx.eflags = 0x0246
+    for i in 0..6 { ctx.dr[i] = 0x2000 + i }
+    for i in 0..16 { ctx.gpr[i] = 0x10_0000_0000 + i * 0x1111 }
+    ctx.rip = 0x7FF8_1234_5678
+    ctx.flt_save[0] = 0x7F
+    ctx.flt_save[1] = 0x02
+    ctx.set_xmm(0, M128A.from_parts(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210))
+    ctx.set_xmm(15, M128A.from_parts(0xDEAD_BEEF, 0xCAFE_BABE))
+    ctx.vector_register[0] = M128A.from_parts(11, 22)
+    ctx.vector_register[25] = M128A.from_parts(33, 44)
+    ctx.vector_control = 0x55
+    ctx.debug_control = 0x66
+    ctx.last_branch_to_rip = 0x77
+    ctx.last_branch_from_rip = 0x88
+    ctx.last_exception_to_rip = 0x99
+    ctx.last_exception_from_rip = 0xAA
+
+    let buf: Vec<u8> = []
+    buf.resize_u8(CONTEXT_SIZE + 16, 0xCC)
+    ctx.write_le(mut buf.view_of_mut(), 3)?
+    let raw = buf.view_of()
+    assert port_bytes.read_u64_le(raw, 3 + CTX_OFF_P1_HOME)? == 0x100
+    assert port_bytes.read_u32_le(raw, 3 + CTX_OFF_CONTEXT_FLAGS)? == CONTEXT_ALL
+    assert port_bytes.read_u32_le(raw, 3 + CTX_OFF_MX_CSR)? == 0x1FA0
+    assert port_bytes.read_u16_le(raw, 3 + CTX_OFF_SEG_CS)? == 0x33
+    assert port_bytes.read_u32_le(raw, 3 + CTX_OFF_EFLAGS)? == 0x0246
+    assert port_bytes.read_u64_le(raw, 3 + CTX_OFF_RAX)? == 0x10_0000_0000
+    assert port_bytes.read_u64_le(raw, 3 + CTX_OFF_RSP)? == 0x10_0000_4444
+    assert port_bytes.read_u64_le(raw, 3 + CTX_OFF_RIP)? == 0x7FF8_1234_5678
+    assert M128A.read_le(raw, 3 + CTX_OFF_XMM0)? == M128A.from_parts(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210)
+    assert M128A.read_le(raw, 3 + CTX_OFF_XMM0 + 15 * 16)? == M128A.from_parts(0xDEAD_BEEF, 0xCAFE_BABE)
+    assert M128A.read_le(raw, 3 + CTX_OFF_VECTOR_REGISTER)? == M128A.from_parts(11, 22)
+    assert port_bytes.read_u64_le(raw, 3 + CTX_OFF_LAST_EXCEPTION_FROM_RIP)? == 0xAA
+
+    let decoded = Context.read_le(raw, 3)?
+    assert decoded == ctx
+    assert decoded.rsp() == ctx.gpr[RSP]
+    assert decoded.xmm(0) == M128A.from_parts(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210)
+
+    let vec_bytes = ctx.to_le_bytes()
+    assert vec_bytes.len() == CONTEXT_SIZE
+    for i in 0..CONTEXT_SIZE { assert vec_bytes[i] == raw[3 + i] }
+    assert Context.from_le_slice(vec_bytes.view_of())? == ctx
+
+    let truncated: Vec<u8> = []
+    truncated.resize_u8(CONTEXT_SIZE - 1, 0)
+    assert (try Context.from_le_slice(truncated.view_of())).is_err()
+    assert (try ctx.write_le(mut truncated.view_of_mut(), 0)).is_err()
+    assert (try Context.read_le(vec_bytes.view_of(), std.u64.MAX)).is_err()
+
+    let gpr: [u64; 16] = [0; 16]
+    gpr[RSP] = 0x9000
+    let xmm: [M128A; 16] = [M128A.zero(); 16]
+    xmm[2] = M128A.from_parts(7, 8)
+    let gctx = Context.from_guest_regs(gpr, xmm, 0x4000, 0x202)
+    assert gctx.context_flags == CONTEXT_FULL
+    assert gctx.mx_csr == DEFAULT_MXCSR
+    assert gctx.seg_cs == DEFAULT_USER_CS && gctx.seg_ss == DEFAULT_USER_SS
+    assert gctx.xmm(2) == M128A.from_parts(7, 8)
+}
+
+test "exception record eh link and cursor helpers match abi" {
+    let bp = ExceptionRecord.for_guest(EXCEPTION_BREAKPOINT, 0x4010, [])
+    assert bp.number_parameters == 1 && bp.information[0] == 0
+
+    let stub = ExceptionRecord.for_wine_stub(0x1234, 0x5000, 102)
+    assert stub.code == EXCEPTION_WINE_STUB
+    assert stub.flags == EXCEPTION_NONCONTINUABLE
+    assert stub.address == 0x1234
+    assert stub.number_parameters == 2
+    assert stub.information[0] == 0x5000 && stub.information[1] == 102
+
+    let masked = ExceptionRecord.for_export(EXCEPTION_ACCESS_VIOLATION, 0x2000, 0xFF, [1, 0x9999])
+    assert masked.flags == EXCEPTION_NONCONTINUABLE
+    assert stub_exception_parameters(0x100, .Some(0x200), 5) == [0x100, 0x200]
+    assert stub_exception_parameters(0x100, .None, 0xFFFF) == [0x100, 0xFFFF]
+
+    let buf: Vec<u8> = []
+    buf.resize_u8(EXCEPTION_RECORD_SIZE + 8, 0)
+    stub.write_le(mut buf.view_of_mut(), 5)?
+    assert ExceptionRecord.read_le(buf.view_of(), 5)? == stub
+
+    let link = EhLink { next: 0x8000, kind: EH_EMU_ENTRY, flags: EH_F_OPAQUE }
+    let lbuf: Vec<u8> = []
+    lbuf.resize_u8(32, 0)
+    link.write_le(mut lbuf.view_of_mut(), 3)?
+    assert EhLink.read_le(lbuf.view_of(), 3)? == link
+
+    assert EhCursor.from_raw(EhCursor.Host.to_raw()) == .Host
+    assert EhCursor.from_raw(EhCursor.Region(0x1000).to_raw()) == .Region(0x1000)
+    assert EhCursor.from_raw(EhCursor.Lifted(0x2000).to_raw()) == .Lifted(0x2000)
+    assert EhCursor.from_raw(EhCursor.Visit(0x3000).to_raw()) == .Visit(0x3000)
+    assert EhCursor.from_raw(EhCursor.HostFrame(0x4000).to_raw()) == .Visit(0x4000)
+}
+
+test "dll registry resolves direct api set crt d3dx and kernel ntdll exports" {
+    let reg = DllRegistry.new()
+    reg.register_export("KERNEL32", .Name("CreateFileW"), .FnPtr(0x1001))
+    reg.register_export("kernel32.dll", .Name("GlobalData"), .DataPtr(0x2002))
+    reg.register_export("ws2_32.dll", .Ordinal(115), .FnPtr(0x3003))
+    reg.register_export("ucrtbase.dll", .Name("malloc"), .FnPtr(0x4001))
+    reg.register_export("ucrtbase.dll", .Name("expm1"), .FnPtr(0x4002))
+    reg.register_export("msvcr120.dll", .Name("malloc"), .FnPtr(0x5001))
+    reg.register_export("msvcr120.dll", .Name("_amsg_exit"), .FnPtr(0x5002))
+    reg.register_export("d3dx9_43.dll", .Name("D3DXAssembleShader"), .FnPtr(0x6001))
+    reg.register_export("d3dx10_43.dll", .Name("D3DXMatrixShadow"), .FnPtr(0x6002))
+    reg.register_export("d3dx11_43.dll", .Name("D3DX11CompileFromFileA"), .FnPtr(0x6003))
+    reg.register_export("xinputuap.dll", .Name("XInputGetState"), .FnPtr(0x7001))
+
+    assert reg.resolve_name("C:\\Windows\\System32\\KERNEL32.DLL", "CreateFileW")? == .FnPtr(0x1001)
+    assert reg.resolve_name("kernel32", "GlobalData")? == .DataPtr(0x2002)
+    assert reg.resolve_ordinal("WS2_32", 115)? == .FnPtr(0x3003)
+    assert reg.contains_direct("kernel32.dll", .Name("CreateFileW"))
+
+    // API-set redirects
+    assert reg.resolve_name("api-ms-win-core-file-l1-2-0.dll", "CreateFileW")? == .FnPtr(0x1001)
+    assert reg.resolve_name("api-ms-win-crt-heap-l1-1-0.dll", "malloc")? == .FnPtr(0x4001)
+    assert reg.api_set_host("ext-ms-win-gaming-xinput-l1-1-0.dll").is_some()
+    let xinput_host = reg.api_set_host("ext-ms-win-gaming-xinput-l1-1-0.dll") ?? ""
+    if xinput_host == "xinputuap.dll" {
+        assert reg.resolve_name("ext-ms-win-gaming-xinput-l1-1-9.dll", "XInputGetState")? == .FnPtr(0x7001)
+    }
+
+    // CRT forwards (explicit versioned and msvcrt compat only)
+    assert reg.resolve_name("msvcrt.dll", "expm1")? == .FnPtr(0x4002)
+    assert (try reg.resolve_name("msvcrt.dll", "_o_malloc")) == .Err(.NotFound)
+    assert reg.resolve_name("msvcr80.dll", "malloc")? == .FnPtr(0x5001)
+    assert (try reg.resolve_name("msvcr80.dll", "_amsg_exit")) == .Err(.NotFound)
+    assert reg.resolve_name("msvcr100.dll", "_amsg_exit")? == .FnPtr(0x5002)
+
+    // D3DX forwards
+    assert reg.resolve_name("d3dx9_24.dll", "D3DXAssembleShader")? == .FnPtr(0x6001)
+    assert (try reg.resolve_name("d3dx9_23.dll", "D3DXAssembleShader")) == .Err(.NotFound)
+    assert reg.resolve_name("d3dx10_33.dll", "D3DXMatrixShadow")? == .FnPtr(0x6002)
+    assert reg.resolve_name("d3dx11_42.dll", "D3DX11CompileFromFileA")? == .FnPtr(0x6003)
+
+    // One-shot kernel32 <-> ntdll fallback (never cycles, never exposes WineStub or wine_ markers)
+    assert reg.resolve_name("ntdll.dll", "CreateFileW")? == .FnPtr(0x1001)
+    assert (try reg.resolve_name("kernel32.dll", "DoesNotExist")) == .Err(.NotFound)
+    reg.register_export("ntdll.dll", .Name("NtStubOnly"), .WineStub {
+        module: "ntdll.dll"
+        key: .Name("NtStubOnly")
+        syscall: true
+    })
+    assert (try reg.resolve_name("kernel32.dll", "NtStubOnly")) == .Err(.NotFound)
+    reg.register_export("ntdll.dll", .Name("wine_get_version"), .FnPtr(0x9999))
+    assert (try reg.resolve_name("kernel32.dll", "wine_get_version")) == .Err(.NotFound)
+}
+
+test "dll registry enforces native authoritative fail closed semantics" {
+    let reg = DllRegistry.new()
+    reg.register_export("steam_api64.dll", .Name("SteamAPI_Init"), .FnPtr(0x1111))
+    reg.register_export("msvcr120.dll", .Name("malloc"), .FnPtr(0x2222))
+    reg.register_forward("wrapper.dll", .Name("Init"), "steam_api64.dll", .Name("SteamAPI_Init"))
+
+    assert reg.resolve_name("steam_api64.dll", "SteamAPI_Init")? == .FnPtr(0x1111)
+    reg.mark_native_authoritative("STEAM_API.DLL", true)
+    assert reg.is_native_authoritative("steam_api64.dll")
+    assert reg.native_authoritative_dlls() == ["steam_api64.dll"]
+
+    assert (try reg.resolve_name("steam_api64.dll", "SteamAPI_Init")) == .Err(.NativeAuthoritativeMissing)
+    assert (try reg.resolve_name("steam_api.dll", "SteamAPI_Init")) == .Err(.NativeAuthoritativeMissing)
+    assert (try reg.resolve_name("wrapper.dll", "Init")) == .Err(.NativeAuthoritativeMissing)
+
+    reg.register_override("steam_api64.dll", .Name("SteamAPI_Init"), .FnPtr(0xAAAA))
+    assert reg.resolve_name("steam_api64.dll", "SteamAPI_Init")? == .FnPtr(0xAAAA)
+    assert reg.resolve_name("wrapper.dll", "Init")? == .FnPtr(0xAAAA)
+    assert (try reg.resolve_name("steam_api64.dll", "MissingExport")) == .Err(.NativeAuthoritativeMissing)
+
+    reg.mark_native_authoritative("msvcr120.dll", true)
+    assert (try reg.resolve_name("msvcr80.dll", "malloc")) == .Err(.NativeAuthoritativeMissing)
+    assert reg.native_authoritative_dlls() == ["msvcr120.dll", "steam_api64.dll"]
+
+    reg.clear_overrides_for_dll("steam_api64.dll")
+    assert (try reg.resolve_name("steam_api64.dll", "SteamAPI_Init")) == .Err(.NativeAuthoritativeMissing)
+
+    reg.mark_native_authoritative("steam_api64.dll", false)
+    assert reg.resolve_name("steam_api64.dll", "SteamAPI_Init")? == .FnPtr(0x1111)
+}
+
+test "dll registry detects forward cycles alias cycles and depth 16 limit" {
+    let reg = DllRegistry.new()
+    reg.register_forward("self.dll", .Name("f"), "self.dll", .Name("f"))
+    assert (try reg.resolve_name("self.dll", "f")) == .Err(.ForwardCycle)
+
+    reg.register_forward("a.dll", .Name("f"), "b.dll", .Name("g"))
+    reg.register_forward("b.dll", .Name("g"), "a.dll", .Name("f"))
+    assert (try reg.resolve_name("a.dll", "f")) == .Err(.ForwardCycle)
+
+    reg.register_forward("o1.dll", .Ordinal(1), "o2.dll", .Ordinal(2))
+    reg.register_forward("o2.dll", .Ordinal(2), "o1.dll", .Ordinal(1))
+    assert (try reg.resolve_ordinal("o1.dll", 1)) == .Err(.ForwardCycle)
+
+    // Cyclic dynamic aliases must terminate cleanly without hanging.
+    reg.register_alias("alias_x.dll", "alias_y.dll")
+    reg.register_alias("alias_y.dll", "alias_x.dll")
+    assert (try reg.resolve_name("alias_x.dll", "Missing")) == .Err(.NotFound)
+
+    // Exactly 16 forward hops succeed; 17 hops fail with ForwardDepthExceeded.
+    for i in 0..17 {
+        let src = "hop_$i.dll"
+        let next = i + 1
+        let dst = "hop_$next.dll"
+        reg.register_forward(src, .Name("go"), dst, .Name("go"))
+    }
+    reg.register_export("hop_17.dll", .Name("go"), .FnPtr(0xBEEF))
+
+    let ok16 = reg.resolve_detailed("hop_1.dll", .Name("go"))?
+    assert ok16.target == .FnPtr(0xBEEF)
+    assert ok16.hops == 16
+    assert (try reg.resolve_name("hop_0.dll", "go")) == .Err(.ForwardDepthExceeded)
+}
+
+test "dll registry loads versioned forwards tsv and validates errors" {
+    let reg = DllRegistry.new()
+    reg.register_export("target.dll", .Name("Alpha"), .FnPtr(0x10))
+    reg.register_export("target.dll", .Name("BetaRenamed"), .FnPtr(0x20))
+    reg.register_export("target.dll", .Ordinal(7), .FnPtr(0x30))
+    reg.register_export("v1.dll", .Name("Existing"), .FnPtr(0x40))
+
+    let tsv = "dll\tsymbol\tordinal\ttarget_dll\ttarget_key\nv1.dll\tAlpha\t-\ttarget.dll\t=\nv1.dll\tBeta\t2\ttarget.dll\tBetaRenamed\nv1.dll\t-\t3\ttarget.dll\t#7\nv1.dll\t#4\t4\ttarget.dll\t#7\nv1.dll\tExisting\t-\ttarget.dll\tAlpha\n"
+    let loaded = reg.load_versioned_forwards_tsv(tsv)?
+    assert loaded == 5
+    assert reg.resolve_name("v1.dll", "Alpha")? == .FnPtr(0x10)
+    assert reg.resolve_name("v1.dll", "Beta")? == .FnPtr(0x20)
+    assert reg.resolve_ordinal("v1.dll", 2)? == .FnPtr(0x20)
+    assert reg.resolve_ordinal("v1.dll", 3)? == .FnPtr(0x30)
+    assert reg.resolve_ordinal("v1.dll", 4)? == .FnPtr(0x30)
+    assert (try reg.resolve_name("v1.dll", "#4")) == .Err(.NotFound)
+    assert reg.resolve_name("v1.dll", "Existing")? == .FnPtr(0x40)
+
+    let hdr = "dll\tsymbol\tordinal\ttarget_dll\ttarget_key\n"
+    assert (try reg.load_versioned_forwards_tsv("")).is_err()
+    assert (try reg.load_versioned_forwards_tsv("bad\theader\n")).is_err()
+    assert (try reg.load_versioned_forwards_tsv("${hdr}v.dll\t-\t-\ttarget.dll\tFoo\n")).is_err()
+    assert (try reg.load_versioned_forwards_tsv("${hdr}v.dll\tFoo\t0\ttarget.dll\tFoo\n")).is_err()
+    assert (try reg.load_versioned_forwards_tsv("${hdr}v.dll\t#5\t6\ttarget.dll\tFoo\n")).is_err()
+    assert (try reg.load_versioned_forwards_tsv("${hdr}v.dll\tFoo\t-\ttarget.dll\t#0\n")).is_err()
+    assert (try reg.load_versioned_forwards_tsv("${hdr}v.dll\tFoo\t-\ttarget.dll\n")).is_err()
+}
+
+test "dll registry loads checked in wine12 exports tsv" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read_text("../db/wine12_exports.tsv")?
+        let reg = DllRegistry.new()
+        let stats = reg.load_wine_exports_tsv(raw)?
+        assert stats.total_rows == 4585
+        assert stats.stubs_added + stats.syscalls_added + stats.forwards_added + stats.skipped_existing == 4585
+        assert stats.stubs_added == 693
+        assert stats.syscalls_added == 272
+        assert stats.forwards_added == 3620
+        assert stats.skipped_existing == 0
+        assert reg.dll_count() > 0
+        assert reg.builtin_count() >= 4585
+
+        // Named stub
+        assert reg.resolve_name("advapi32.dll", "CredProfileLoaded")? == .WineStub {
+            module: "advapi32.dll"
+            key: .Name("CredProfileLoaded")
+            syscall: false
+        }
+        // Syscall stub
+        assert reg.resolve_name("ntdll.dll", "NtMapUserPhysicalPagesScatter")? == .WineStub {
+            module: "ntdll.dll"
+            key: .Name("NtMapUserPhysicalPagesScatter")
+            syscall: true
+        }
+        // Anonymous ordinal-only stub (hidden #1 must not resolve by name)
+        assert reg.resolve_ordinal("appxdeploymentclient.dll", 1)? == .WineStub {
+            module: "appxdeploymentclient.dll"
+            key: .Ordinal(1)
+            syscall: false
+        }
+        assert (try reg.resolve_name("appxdeploymentclient.dll", "#1")) == .Err(.NotFound)
+        // Named ordinal-only (-noname) stub preserves declared name and stays hidden from name lookup
+        assert reg.resolve_ordinal("comctl32.dll", 163)? == .WineStub {
+            module: "comctl32.dll"
+            key: .Name("CreatePage")
+            syscall: false
+        }
+        assert (try reg.resolve_name("comctl32.dll", "#163")) == .Err(.NotFound)
+        // Named export with ordinal resolves via both name and ordinal
+        assert reg.resolve_name("cryptui.dll", "CryptUIWizCertRequest")? == .WineStub {
+            module: "cryptui.dll"
+            key: .Name("CryptUIWizCertRequest")
+            syscall: false
+        }
+        assert reg.resolve_ordinal("cryptui.dll", 31)? == .WineStub {
+            module: "cryptui.dll"
+            key: .Name("CryptUIWizCertRequest")
+            syscall: false
+        }
+        // Forward row resolves once target export is registered
+        assert (try reg.resolve_name("cfgmgr32.dll", "CMP_WaitNoPendingInstallEvents")) == .Err(.NotFound)
+        reg.register_export("setupapi.dll", .Name("CMP_WaitNoPendingInstallEvents"), .FnPtr(0x7777))
+        assert reg.resolve_name("cfgmgr32.dll", "CMP_WaitNoPendingInstallEvents")? == .FnPtr(0x7777)
+
+        // Pre-registered explicit export is preserved over Wine stub supplement
+        let reg2 = DllRegistry.new()
+        reg2.register_export("advapi32.dll", .Name("CredProfileLoaded"), .FnPtr(0x8888))
+        let stats2 = reg2.load_wine_exports_tsv(raw)?
+        assert stats2.total_rows == 4585
+        assert stats2.skipped_existing == 1
+        assert reg2.resolve_name("advapi32.dll", "CredProfileLoaded")? == .FnPtr(0x8888)
+    }
+}
+
+priv fn exercise_runtime_hooks() -> (str, u32, u64, bool, bool) needs { RuntimeHooks } {
+    ExitHooks.register_exit_hook("cleanup", 0x1000, 0)
+    ShadowHooks.shadow_on_map(0x10000, 0x1000, 4)
+    ShadowHooks.shadow_on_unmap(0x10000, 0x1000)
+    ShadowHooks.shadow_guard_host("test_api")
+    let buf: Vec<u8> = [0, 0, 0, 0]
+    let read_ok = SafeMemory.safe_read(0x1000, mut buf.view_of_mut())
+    (
+        Symbolizer.symbolize(0x1234ABCD),
+        FrameCounter.present_count(),
+        RuntimeClock.now_ns(),
+        read_ok,
+        ShadowHooks.shadow_in_child(),
+    )
+}
+
+test "runtime hooks bundle wires default and fixed layers" {
+    assert format_hex_u64(0) == "0x0"
+    assert format_hex_u64(0x0000_0000_1234_ABCD) == "0x1234abcd"
+    assert format_hex_u64(std.u64.MAX) == "0xffffffffffffffff"
+
+    provide { RuntimeHooksNoop } {
+        let res = exercise_runtime_hooks()
+        assert res.0 == "0x1234abcd"
+        assert res.1 == 0
+        assert res.2 == 0
+        assert !res.3
+        assert !res.4
+        assert RuntimeClock.frozen_filetime().is_none()
+        assert !SafeMemory.is_speculative_read_safe(0x1000, 16)
+        assert (try ExceptionSink.raise_exception(EXCEPTION_ACCESS_VIOLATION, 0, [])) is .Err(.NotHandled)
+        assert (try ExceptionSink.raise_exception(EXCEPTION_WINE_STUB, EXCEPTION_NONCONTINUABLE, [])) is .Err(.Noncontinuable)
+        let ctx = Context.zeroed()
+        let rec = ExceptionRecord.zeroed()
+        assert !ExceptionSink.dispatch_exception(rec, mut ctx)?
+    }
+
+    provide {
+        Symbolizer.Hex,
+        ExitHooks.Noop,
+        ExceptionSink.Noop,
+        FrameCounter.Fixed(42),
+        SafeMemory.Deny,
+        RuntimeClock.Fixed(99_000, .Some(EPOCH_DIFF_100NS)),
+        ShadowHooks.Noop,
+    } {
+        assert FrameCounter.present_count() == 42
+        assert RuntimeClock.now_ns() == 99_000
+        assert RuntimeClock.frozen_filetime() == .Some(EPOCH_DIFF_100NS)
+    }
+}
