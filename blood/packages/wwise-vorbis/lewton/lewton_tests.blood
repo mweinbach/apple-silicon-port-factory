@@ -1,0 +1,240 @@
+namespace wwise_vorbis.lewton
+
+// Unit tests for `wwise_vorbis.lewton` (`mod`, `bitpacking`, `huffman_tree`, `header_cached`).
+
+test "lewton ilog matches Vorbis I spec vectors" {
+    assert ilog(0u64) == 0u8
+    assert ilog(1u64) == 1u8
+    assert ilog(2u64) == 2u8
+    assert ilog(3u64) == 2u8
+    assert ilog(4u64) == 3u8
+    assert ilog(7u64) == 3u8
+}
+
+test "lewton compute_bitreverse matches stb_vorbis vector" {
+    let br = compute_bitreverse(8u8)
+    let want: [u32; 32] = [
+        0, 64, 32, 96,
+        16, 80, 48, 112,
+        8, 72, 40, 104,
+        24, 88, 56, 120,
+        4, 68, 36, 100,
+        20, 84, 52, 116,
+        12, 76, 44, 108,
+        28, 92, 60, 124,
+    ]
+    assert br.len() == 32u64
+    for i in 0u64..32u64 {
+        assert br[i] == want[i]
+    }
+}
+
+test "lewton sign_extend matches upstream vectors" {
+    assert sign_extend_i8(0b00u8, 2u8) == 0i8
+    assert sign_extend_i8(0b01u8, 2u8) == 1i8
+    assert sign_extend_i8(0b11u8, 2u8) == -1i8
+    assert sign_extend_i8(0b111u8, 3u8) == -1i8
+    assert sign_extend_i8(0b101u8, 3u8) == -3i8
+    assert sign_extend_i16(0b01111110u16, 8u8) == 126i16
+    assert sign_extend_i16(0b10000010u16, 8u8) == -126i16
+    assert sign_extend_i32(0b1111u32, 4u8) == -1i32
+    assert sign_extend_i32(0b0111u32, 4u8) == 7i32
+}
+
+test "lewton mask_bits and bmask_bits match upstream vectors" {
+    assert mask_bits(0u8) == 0b00000000u8
+    assert mask_bits(1u8) == 0b00000001u8
+    assert mask_bits(2u8) == 0b00000011u8
+    assert mask_bits(3u8) == 0b00000111u8
+    assert mask_bits(4u8) == 0b00001111u8
+    assert mask_bits(5u8) == 0b00011111u8
+    assert mask_bits(6u8) == 0b00111111u8
+    assert mask_bits(7u8) == 0b01111111u8
+    assert mask_bits(8u8) == 0b11111111u8
+
+    assert bmask_bits(0u8) == 0b11111111u8
+    assert bmask_bits(1u8) == 0b00000001u8
+    assert bmask_bits(2u8) == 0b00000011u8
+    assert bmask_bits(3u8) == 0b00000111u8
+    assert bmask_bits(4u8) == 0b00001111u8
+    assert bmask_bits(5u8) == 0b00011111u8
+    assert bmask_bits(6u8) == 0b00111111u8
+    assert bmask_bits(7u8) == 0b01111111u8
+    assert bmask_bits(8u8) == 0b11111111u8
+}
+
+test "lewton float32_unpack matches stb_vorbis and issue 24 vectors" {
+    assert float32_unpack(1611661312u32) == 1.0f32
+    assert float32_unpack(1616117760u32) == 5.0f32
+    assert float32_unpack(1618345984u32) == 11.0f32
+    assert float32_unpack(1620115456u32) == 17.0f32
+    assert float32_unpack(1627381760u32) == 255.0f32
+    assert float32_unpack(3759144960u32) == -1.0f32
+    assert float32_unpack(3761242112u32) == -2.0f32
+    assert float32_unpack(3763339264u32) == -4.0f32
+    assert float32_unpack(3763601408u32) == -5.0f32
+    assert float32_unpack(3765436416u32) == -8.0f32
+    assert float32_unpack(3765829632u32) == -11.0f32
+    assert float32_unpack(3768451072u32) == -30.0f32
+    assert float32_unpack(3772628992u32) == -119.0f32
+    assert float32_unpack(3780634624u32) == -1530.0f32
+
+    // Issue #24 regression vectors.
+    assert float32_unpack(1628434432u32) == 255.0f32
+    assert float32_unpack(1621655552u32) == 17.0f32
+    assert float32_unpack(1619722240u32) == 11.0f32
+    assert float32_unpack(1613234176u32) == 1.0f32
+    assert float32_unpack(3760717824u32) == -1.0f32
+    assert float32_unpack(3762814976u32) == -2.0f32
+    assert float32_unpack(3764912128u32) == -4.0f32
+    assert float32_unpack(3765043200u32) == -5.0f32
+    assert float32_unpack(3767009280u32) == -8.0f32
+    assert float32_unpack(3767205888u32) == -11.0f32
+    assert float32_unpack(3769565184u32) == -30.0f32
+    assert float32_unpack(3773751296u32) == -119.0f32
+    assert float32_unpack(3781948416u32) == -1530.0f32
+}
+
+test "lewton bitpacking reader static dynamic empty aligned and nonaligned" {
+    let spec_arr: [u8; 4] = [0b11111100u8, 0b01001000u8, 0b11001110u8, 0b00000110u8]
+    let c1 = BitpackCursor.new(spec_arr)
+    assert c1.read_u4()? == 12u8
+    assert c1.read_u3()? == 7u8
+    assert c1.read_u7()? == 17u8
+    assert c1.read_u13()? == 6969u16
+
+    let c2 = BitpackCursor.new(spec_arr)
+    assert c2.read_dyn_u8(4u8)? == 12u8
+    assert c2.read_dyn_u8(3u8)? == 7u8
+    assert c2.read_dyn_u16(7u8)? == 17u16
+    assert c2.read_dyn_u16(13u8)? == 6969u16
+
+    let reg_arr: [u8; 2] = [93u8, 92u8]
+    let c_reg = BitpackCursor.new(reg_arr)
+    assert c_reg.read_dyn_u32(10u8)? == 93u32
+
+    // Empty (0-bit) reads interleaved with normal reads.
+    let c3 = BitpackCursor.new(spec_arr)
+    assert c3.read_dyn_u8(4u8)? == 12u8
+    assert c3.read_dyn_u8(0u8)? == 0u8
+    assert c3.read_dyn_u8(0u8)? == 0u8
+    assert c3.read_dyn_u8(3u8)? == 7u8
+    assert c3.read_dyn_u8(0u8)? == 0u8
+    assert c3.read_dyn_u16(7u8)? == 17u16
+    assert c3.read_dyn_u16(0u8)? == 0u16
+    assert c3.read_dyn_u16(0u8)? == 0u16
+    assert c3.read_dyn_u16(13u8)? == 6969u16
+    assert c3.read_dyn_u16(0u8)? == 0u16
+
+    // Byte-aligned reads and returning to byte alignment.
+    let a1: [u8; 5] = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let c4 = BitpackCursor.new(a1)
+    assert c4.read_dyn_u32(32u8)? == 0u32
+    assert c4.read_dyn_u8(8u8)? == 1u8
+    assert (try c4.read_u1()) is .Err(.EndOfPacket)
+
+    let a2: [u8; 7] = [0x09u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let c5 = BitpackCursor.new(a2)
+    assert c5.read_u1()? == 1u8
+    assert c5.read_u7()? == 4u8
+    assert c5.read_i8()? == 2i8
+    assert c5.read_u32()? == 0u32
+    assert c5.read_u8()? == 1u8
+
+    // Capture pattern aligned and nonaligned.
+    let cap: [u8; 3] = [0x42u8, 0x43u8, 0x56u8]
+    let c6 = BitpackCursor.new(cap)
+    assert c6.read_u24()? == 0x564342u32
+
+    let non: [u8; 7] = [0x28u8, 0x81u8, 0xd0u8, 0x90u8, 0x55u8, 0x00u8, 0x00u8]
+    let c7 = BitpackCursor.new(non)
+    let _ = c7.read_u5()?
+    let _ = c7.read_u5()?
+    assert c7.read_u4()? == 0u8
+    assert c7.read_u24()? == 0x564342u32
+    assert c7.read_u16()? == 1u16
+
+    // Unaligned 64-bit dynamic read (bit_cursor = 7, spanning 9 bytes).
+    let nine: [u8; 9] = [0x80u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x00u8]
+    let c8 = BitpackCursor.new(nine)
+    assert c8.read_u7()? == 0u8
+    let v64 = c8.read_dyn_u64(64u8)?
+    assert v64 == 0x000e_0c0a_0806_0403u64
+}
+
+priv fn assert_huff_path(tree: VorbisHuffmanTree, path: u32, path_len: u8, expected: u32) {
+    let itr = tree.iter()
+    for i in 1u8..path_len {
+        let bit = (path & (1u32 << (path_len - i))) != 0u32
+        assert itr.next(bit).is_none()
+    }
+    assert itr.next((path & 1u32) != 0u32) == .Some(expected)
+}
+
+test "lewton huffman tree spec example and max length 32" {
+    let tree = VorbisHuffmanTree.load_from_array([2u8, 4, 4, 4, 4, 2, 3, 3])?
+    assert_huff_path(tree, 0b00u32, 2u8, 0u32)
+    assert_huff_path(tree, 0b0100u32, 4u8, 1u32)
+    assert_huff_path(tree, 0b0101u32, 4u8, 2u32)
+    assert_huff_path(tree, 0b0110u32, 4u8, 3u32)
+    assert_huff_path(tree, 0b0111u32, 4u8, 4u32)
+    assert_huff_path(tree, 0b10u32, 2u8, 5u32)
+    assert_huff_path(tree, 0b110u32, 3u8, 6u32)
+    assert_huff_path(tree, 0b111u32, 3u8, 7u32)
+
+    let deep: [u8; 33] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 32,
+    ]
+    let dtree = VorbisHuffmanTree.load_from_array(deep)?
+    assert !dtree.is_empty()
+}
+
+test "lewton huffman tree issue 8 empty under over single unordered and extracted" {
+    // Issue 8: all-zero lengths must not trap.
+    let zeros: [u8; 625] = [0u8; 625]
+    let empty_tree = VorbisHuffmanTree.load_from_array(zeros)?
+    assert empty_tree.is_empty()
+    let cur = BitpackCursor.new([0u8; 2])
+    assert (try cur.read_huffman(empty_tree)) is .Err(.EndOfPacket)
+
+    // Under- and overspecified.
+    assert (try VorbisHuffmanTree.load_from_array([2u8, 4, 4, 4, 4, 2, 3])) is .Err(.Underpopulated)
+    assert (try VorbisHuffmanTree.load_from_array([2u8, 4, 4, 4, 2, 3, 3])) is .Err(.Underpopulated)
+    assert (try VorbisHuffmanTree.load_from_array([2u8, 4, 4, 4, 4, 2, 3, 3, 3])) is .Err(.Overspecified)
+
+    // Single entry.
+    let s1 = VorbisHuffmanTree.load_from_array([1u8])?
+    assert_huff_path(s1, 0b0u32, 1u8, 0u32)
+    assert_huff_path(s1, 0b1u32, 1u8, 0u32)
+
+    let s2 = VorbisHuffmanTree.load_from_array([0u8, 0, 1, 0])?
+    assert_huff_path(s2, 0b0u32, 1u8, 2u32)
+    assert_huff_path(s2, 0b1u32, 1u8, 2u32)
+
+    assert (try VorbisHuffmanTree.load_from_array([2u8])) is .Err(.InvalidSingleEntry)
+
+    // Unordered spec example.
+    let utree = VorbisHuffmanTree.load_from_array([2u8, 4, 4, 2, 4, 4, 3, 3])?
+    assert_huff_path(utree, 0b00u32, 2u8, 0u32)
+    assert_huff_path(utree, 0b0100u32, 4u8, 1u32)
+    assert_huff_path(utree, 0b0101u32, 4u8, 2u32)
+    assert_huff_path(utree, 0b10u32, 2u8, 3u32)
+    assert_huff_path(utree, 0b0110u32, 4u8, 4u32)
+    assert_huff_path(utree, 0b0111u32, 4u8, 5u32)
+    assert_huff_path(utree, 0b110u32, 3u8, 6u32)
+    assert_huff_path(utree, 0b111u32, 3u8, 7u32)
+
+    // Extracted real-life codeword lengths from lewton's test suite.
+    let extracted: [u8; 100] = [
+        5, 6, 11, 11, 11, 11, 10, 10, 12, 11, 5, 2, 11, 5, 6, 6,
+        7, 9, 11, 13, 13, 10, 7, 11, 6, 7, 8, 9, 10, 12, 11, 5,
+        11, 6, 8, 7, 9, 11, 14, 15, 11, 6, 6, 8, 4, 5, 7, 8,
+        10, 13, 10, 5, 7, 7, 5, 5, 6, 8, 10, 11, 10, 7, 7, 8,
+        6, 5, 5, 7, 9, 9, 11, 8, 8, 11, 8, 7, 6, 6, 7, 9,
+        12, 11, 10, 13, 9, 9, 7, 7, 7, 9, 11, 13, 12, 15, 12, 11,
+        9, 8, 8, 8,
+    ]
+    let etree = VorbisHuffmanTree.load_from_array(extracted)?
+    assert !etree.is_empty()
+}

@@ -1,0 +1,1039 @@
+namespace wwise_vorbis.lewton.audio
+
+// Vorbis decoder ported from lewton 0.10.2.
+//
+// Copyright (c) 2016 est31 <MTest31@outlook.com>
+// and contributors. All rights reserved.
+// Licensed under MIT license, or Apache 2 license,
+// at your option. Please see the LICENSE file
+// attached to this source distribution for details.
+//
+// Vorbis I audio packet decoding with selectable floor1 synthesis
+// (spec/libvorbis integer Bresenham + lookup table, or Wwise AVX2+FMA kernel).
+
+/// Errors that can occur during Vorbis audio packet decoding.
+@derive(Copy, Eq, Show)
+pub enum AudioReadError {
+    EndOfPacket
+    AudioBadFormat
+    AudioIsHeader
+    BufferNotAddressable
+}
+
+/// Format a human-readable description matching upstream lewton `Display`.
+pub fn AudioReadError.description(err: AudioReadError) -> str {
+    match err {
+        .EndOfPacket => "End of packet reached."
+        .AudioBadFormat => "Invalid audio packet"
+        .AudioIsHeader => "Packet is a header, not audio"
+        .BufferNotAddressable => "Requested to create buffer of non-addressable size"
+    }
+}
+
+/// How floor1 curves are rendered during synthesis.
+@derive(Copy, Eq, Show)
+pub enum FloorSynthesis {
+    /// Vorbis I spec / libvorbis / lewton: integer line + `FLOOR1_INVERSE_DB_TABLE`.
+    Libvorbis
+    /// Wwise's AVX2+FMA continuous float + rational fast-exp2 kernel.
+    AkAvx2
+}
+
+priv enum DecodedFloor {
+    /// `(cos_coefficients, amplitude, floor_index)`
+    TypeZero(Vec<f32>, u64, u64)
+    /// `(floor1_y, floor_index)`
+    TypeOne(Vec<u32>, u64)
+    Unused
+}
+
+priv fn decoded_floor_is_unused(df: DecodedFloor) -> bool {
+    df is .Unused
+}
+
+@derive(Copy)
+priv enum FloorSpecialCase {
+    Unused
+    PacketUndecodable
+}
+
+priv fn floor_zero_decode(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    codebooks: [wwise_vorbis.lewton.header.Codebook],
+    fl: wwise_vorbis.lewton.header.FloorTypeZero
+) -> (Vec<f32>, u64) fails { FloorSpecialCase } {
+    let amplitude = try {
+        rdr.read_dyn_u64(fl.floor0_amplitude_bits)?
+    } catch {
+        wwise_vorbis.lewton.BitpackError.EndOfPacket => fail .Unused
+    }
+    if amplitude == 0u64 {
+        fail .Unused
+    }
+    let booknumber = try {
+        rdr.read_dyn_u32(wwise_vorbis.lewton.ilog(fl.floor0_number_of_books.to_u64()))?
+    } catch {
+        wwise_vorbis.lewton.BitpackError.EndOfPacket => fail .Unused
+    }
+    let bn = booknumber.to_u64()
+    if bn >= fl.floor0_book_list.len() {
+        fail .PacketUndecodable
+    }
+    let cb_idx = fl.floor0_book_list[bn].to_u64()
+    if cb_idx >= codebooks.len() {
+        fail .PacketUndecodable
+    }
+    let order = fl.floor0_order.to_u64()
+    let coefficients: Vec<f32> = Vec.with_capacity(order)
+    if order == 0u64 {
+        return (move coefficients, amplitude)
+    }
+    let last: f32 = 0.0f32
+    while true {
+        let last_new = last
+        let temp_vector = try {
+            wwise_vorbis.lewton.header.read_huffman_vq(mut rdr, codebooks[cb_idx])?
+        } catch {
+            wwise_vorbis.lewton.header.HuffmanVqReadErr.EndOfPacket => fail .Unused
+            wwise_vorbis.lewton.header.HuffmanVqReadErr.NoVqLookupForCodebook => fail .PacketUndecodable
+        }
+        if temp_vector.is_empty() {
+            fail .PacketUndecodable
+        }
+        for k in 0u64..temp_vector.len() {
+            let e = temp_vector[k]
+            coefficients.push(std.f32.cos(last + e))
+            last_new = e
+            if coefficients.len() == order {
+                return (move coefficients, amplitude)
+            }
+        }
+        last += last_new
+    }
+    (move coefficients, amplitude)
+}
+
+priv fn floor_zero_compute_curve(
+    cos_coefficients: [f32],
+    amplitude: u64,
+    fl: wwise_vorbis.lewton.header.FloorTypeZero,
+    blockflag: bool,
+    n: u16
+) -> Vec<f32> {
+    let bf_idx: u64 = if blockflag { 1u64 } else { 0u64 }
+    let cached = fl.cached_bark_cos_omega[bf_idx].view_of()
+    let n_u64 = n.to_u64()
+    let output: Vec<f32> = Vec.with_capacity(n_u64)
+    let denom = ((1u64 << fl.floor0_amplitude_bits.to_u64()) - 1u64).to_f32()
+    let amp_off = fl.floor0_amplitude_offset.to_f32()
+    let lfv_common_term = amplitude.to_f32() * amp_off / denom
+    let order = fl.floor0_order.to_u64()
+    let is_odd = (order & 1u64) == 1u64
+    let p_count = order / 2u64
+    let q_count = (order + 1u64) / 2u64
+
+    let i: u64 = 0
+    while i < n_u64 {
+        let cos_omega = cached[i]
+        let p: f32 = if is_odd { 1.0f32 - cos_omega * cos_omega } else { (1.0f32 - cos_omega) / 2.0f32 }
+        let q: f32 = if is_odd { 0.25f32 } else { (1.0f32 + cos_omega) / 2.0f32 }
+        for j in 0u64..p_count {
+            let pm = cos_coefficients[2u64 * j + 1u64] - cos_omega
+            p *= 4.0f32 * pm * pm
+        }
+        for j in 0u64..q_count {
+            let qm = cos_coefficients[2u64 * j] - cos_omega
+            q *= 4.0f32 * qm * qm
+        }
+        let linear_floor_value = std.f32.exp(
+            0.11512925f32 * (lfv_common_term / std.f32.sqrt(p + q) - amp_off)
+        )
+        while i < n_u64 && cached[i] == cos_omega {
+            output.push(linear_floor_value)
+            i += 1u64
+        }
+    }
+    output
+}
+
+priv const FLOOR1_RANGES: [u64; 4] = [256u64, 128u64, 86u64, 64u64]
+
+priv fn floor_one_decode_inner(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    codebooks: [wwise_vorbis.lewton.header.Codebook],
+    fl: wwise_vorbis.lewton.header.FloorTypeOne
+) -> Vec<u32> fails { FloorSpecialCase, wwise_vorbis.lewton.BitpackError } {
+    if !rdr.read_bit_flag()? {
+        fail .Unused
+    }
+    let floor1_y: Vec<u32> = Vec.with_capacity(fl.floor1_x_list.len())
+    let range = FLOOR1_RANGES[(fl.floor1_multiplier - 1u8).to_u64()]
+    let b = wwise_vorbis.lewton.ilog(range - 1u64)
+    floor1_y.push(rdr.read_dyn_u8(b)?.to_u32())
+    floor1_y.push(rdr.read_dyn_u8(b)?.to_u32())
+
+    for p in 0u64..fl.floor1_partition_class.len() {
+        let uclass = fl.floor1_partition_class[p].to_u64()
+        let cdim = fl.floor1_class_dimensions[uclass]
+        let cbits = fl.floor1_class_subclasses[uclass]
+        let csub = (1u32 << cbits) - 1u32
+        let cval: u32 = 0u32
+        if cbits > 0u8 {
+            let cbook = fl.floor1_class_masterbooks[uclass].to_u64()
+            cval = rdr.read_huffman(codebooks[cbook].codebook_huffman_tree)?
+        }
+        let sub_books = fl.floor1_subclass_books[uclass].view_of()
+        for _ in 0u8..cdim {
+            let book = sub_books[(cval & csub).to_u64()]
+            cval >>= cbits
+            if book >= 0i16 {
+                let decoded = rdr.read_huffman(codebooks[book.to_u64()].codebook_huffman_tree)?
+                floor1_y.push(decoded)
+            } else {
+                floor1_y.push(0u32)
+            }
+        }
+    }
+    floor1_y
+}
+
+priv fn floor_one_decode(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    codebooks: [wwise_vorbis.lewton.header.Codebook],
+    fl: wwise_vorbis.lewton.header.FloorTypeOne
+) -> Vec<u32> fails { FloorSpecialCase } {
+    try {
+        floor_one_decode_inner(mut rdr, codebooks, fl)?
+    } catch {
+        wwise_vorbis.lewton.BitpackError.EndOfPacket => fail .Unused
+        _ => ?
+    }
+}
+
+/// Find the index `y < x` maximizing `v[y]` subject to `v[y] < v[x]` (earliest index on ties).
+/// Returns `.None` if no such index exists.
+priv fn low_neighbor(v: [u32], x: u64) -> Option<(u64, u32)> {
+    let bound = v[x]
+    let found = false
+    let best_idx: u64 = 0
+    let best_val: u32 = 0u32
+    for i in 0u64..x {
+        let val = v[i]
+        if val < bound && (!found || val > best_val) {
+            found = true
+            best_idx = i
+            best_val = val
+        }
+    }
+    if found { .Some((best_idx, best_val)) } else { .None }
+}
+
+/// Find the index `y < x` minimizing `v[y]` subject to `v[y] > v[x]` (earliest index on ties).
+/// Returns `.None` if no such index exists.
+priv fn high_neighbor(v: [u32], x: u64) -> Option<(u64, u32)> {
+    let bound = v[x]
+    let found = false
+    let best_idx: u64 = 0
+    let best_val: u32 = 0u32
+    for i in 0u64..x {
+        let val = v[i]
+        if val > bound && (!found || val < best_val) {
+            found = true
+            best_idx = i
+            best_val = val
+        }
+    }
+    if found { .Some((best_idx, best_val)) } else { .None }
+}
+
+priv fn render_point(x0: u32, y0: u32, x1: u32, y1: u32, x: u32) -> u32 {
+    if x1 <= x0 {
+        return y0
+    }
+    let dy = y1.to_i32().to_i64() - y0.to_i32().to_i64()
+    let adx = (x1 - x0).to_i64()
+    let ady = if dy < 0i64 { -dy } else { dy }
+    let err = ady * (x - x0).to_i64()
+    let off = (err / adx).to_u32()
+    if dy < 0i64 {
+        std.u32.wrapping_sub(y0, off)
+    } else {
+        std.u32.wrapping_add(y0, off)
+    }
+}
+
+priv fn floor_one_curve_compute_amplitude(
+    floor1_y: [u32],
+    fl: wwise_vorbis.lewton.header.FloorTypeOne
+) -> (Vec<u32>, Vec<bool>) fails { AudioReadError } {
+    let range = FLOOR1_RANGES[(fl.floor1_multiplier - 1u8).to_u64()].to_i64()
+    let x_list = fl.floor1_x_list.view_of()
+    let count = x_list.len()
+    let floor1_step2_flag: Vec<bool> = Vec.with_capacity(count)
+    let floor1_final_y: Vec<u32> = Vec.with_capacity(count)
+    floor1_step2_flag.push(true)
+    floor1_step2_flag.push(true)
+    floor1_final_y.push(floor1_y[0])
+    floor1_final_y.push(floor1_y[1])
+
+    for i in 2u64..count {
+        let .Some(lo) = low_neighbor(x_list, i) else { fail .AudioBadFormat }
+        let .Some(hi) = high_neighbor(x_list, i) else { fail .AudioBadFormat }
+        let predicted = render_point(lo.1, floor1_final_y[lo.0], hi.1, floor1_final_y[hi.0], x_list[i]).to_i32().to_i64()
+        let val = floor1_y[i].to_i32().to_i64()
+        let highroom = range - predicted
+        let lowroom = predicted
+        let room = std.num.min(highroom, lowroom) * 2i64
+        if val > 0i64 {
+            floor1_step2_flag[lo.0] = true
+            floor1_step2_flag[hi.0] = true
+            floor1_step2_flag.push(true)
+            let raw: i64 = if val >= room {
+                if highroom > lowroom {
+                    predicted + val - lowroom
+                } else {
+                    predicted - val + highroom - 1i64
+                }
+            } else {
+                let adj = if (val & 1i64) == 1i64 { -val - 1i64 } else { val }
+                predicted + (adj >> 1i64)
+            }
+            floor1_final_y.push(raw.to_i32().to_u32())
+        } else {
+            floor1_final_y.push(predicted.to_i32().to_u32())
+            floor1_step2_flag.push(false)
+        }
+    }
+
+    let max_y = (range - 1i64).to_u32()
+    for el in mut floor1_final_y {
+        el = std.num.min(max_y, el)
+    }
+    (move floor1_final_y, move floor1_step2_flag)
+}
+
+priv fn render_line(x0: u32, y0: u32, x1: u32, y1: u32, mut v: Vec<u32>) {
+    let dy = y1.to_i32() - y0.to_i32()
+    let adx = x1.to_i32() - x0.to_i32()
+    let ady0 = std.i32.abs(dy)
+    let base = dy / adx
+    let y = y0.to_i32()
+    let err: i32 = 0i32
+    let sy = base + (if dy < 0i32 { -1i32 } else { 1i32 })
+    let ady = ady0 - std.i32.abs(base) * adx
+    v.push(y.to_u32())
+    let x = x0 + 1u32
+    while x < x1 {
+        err += ady
+        if err >= adx {
+            err -= adx
+            y += sy
+        } else {
+            y += base
+        }
+        v.push(y.to_u32())
+        x += 1u32
+    }
+}
+
+priv fn floor_one_curve_synthesis(
+    floor1_final_y: [u32],
+    floor1_step2_flag: [bool],
+    fl: wwise_vorbis.lewton.header.FloorTypeOne,
+    n: u16
+) -> Vec<f32> {
+    let sorted = fl.floor1_x_list_sorted.view_of()
+    let mult = fl.floor1_multiplier.to_u32()
+    let hx: u32 = 0u32
+    let lx: u32 = 0u32
+    let hy: u32 = 0u32
+    let floor: Vec<u32> = Vec.with_capacity(n.to_u64())
+    let ly = floor1_final_y[sorted[0].0] * mult
+    for i in 1u64..sorted.len() {
+        let pair = sorted[i]
+        if floor1_step2_flag[pair.0] {
+            hy = floor1_final_y[pair.0] * mult
+            hx = pair.1
+            render_line(lx, ly, hx, hy, mut floor)
+            lx = hx
+            ly = hy
+        }
+    }
+    let n_u32 = n.to_u32()
+    if hx < n_u32 {
+        render_line(hx, hy, n_u32, hy, mut floor)
+    } else if hx > n_u32 {
+        floor.truncate(n.to_u64())
+    }
+    let out: Vec<f32> = Vec.with_capacity(floor.len())
+    for i in 0u64..floor.len() {
+        out.push(FLOOR1_INVERSE_DB_TABLE[floor[i].to_u64()])
+    }
+    out
+}
+
+priv fn decode_single_floor(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    codebooks: [wwise_vorbis.lewton.header.Codebook],
+    floor: wwise_vorbis.lewton.header.Floor,
+    floor_number: u64
+) -> DecodedFloor fails { AudioReadError } {
+    match floor {
+        .TypeZero(fl) => try {
+            let (coeff, amp) = floor_zero_decode(mut rdr, codebooks, fl)?
+            .TypeZero(move coeff, amp, floor_number)
+        } catch {
+            FloorSpecialCase.Unused => .Unused
+            FloorSpecialCase.PacketUndecodable => fail .AudioBadFormat
+        }
+        .TypeOne(fl) => try {
+            let dfl = floor_one_decode(mut rdr, codebooks, fl)?
+            .TypeOne(move dfl, floor_number)
+        } catch {
+            FloorSpecialCase.Unused => .Unused
+            FloorSpecialCase.PacketUndecodable => fail .AudioBadFormat
+        }
+    }
+}
+
+priv fn floor_decode(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    ident: wwise_vorbis.lewton.header.IdentHeader,
+    mapping: wwise_vorbis.lewton.header.Mapping,
+    codebooks: [wwise_vorbis.lewton.header.Codebook],
+    floors: [wwise_vorbis.lewton.header.Floor]
+) -> Vec<DecodedFloor> fails { AudioReadError } {
+    let ch = ident.audio_channels.to_u64()
+    let out: Vec<DecodedFloor> = Vec.with_capacity(ch)
+    for i in 0u64..ch {
+        let submap_number = mapping.mapping_mux[i].to_u64()
+        let floor_number = mapping.mapping_submap_floors[submap_number].to_u64()
+        let res = decode_single_floor(mut rdr, codebooks, floors[floor_number], floor_number)?
+        out.push(move res)
+    }
+    out
+}
+
+priv fn residue_packet_read_partition(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    codebook: wwise_vorbis.lewton.header.Codebook,
+    resid: wwise_vorbis.lewton.header.Residue,
+    mut vec_v: [f32]
+) fails { wwise_vorbis.lewton.header.HuffmanVqReadErr } {
+    let dim = codebook.codebook_dimensions.to_u64()
+    if dim == 0u64 {
+        return
+    }
+    if resid.residue_type == 0u8 {
+        let step = resid.residue_partition_size.to_u64() / dim
+        for i in 0u64..step {
+            let entry_temp = wwise_vorbis.lewton.header.read_huffman_vq(mut rdr, codebook)?
+            for j in 0u64..entry_temp.len() {
+                let dst = i + j * step
+                if dst < vec_v.len() {
+                    vec_v[dst] += entry_temp[j]
+                }
+            }
+        }
+    } else {
+        let partition_size = resid.residue_partition_size.to_u64()
+        let i: u64 = 0
+        while i < partition_size {
+            let entries = wwise_vorbis.lewton.header.read_huffman_vq(mut rdr, codebook)?
+            if i + entries.len() > vec_v.len() {
+                break
+            }
+            for j in 0u64..entries.len() {
+                vec_v[i + j] += entries[j]
+            }
+            i += entries.len()
+        }
+    }
+}
+
+priv fn residue_packet_decode_passes(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    actual_size: u64,
+    limit_residue_begin: u64,
+    partitions_to_read: u64,
+    classwords_per_codeword: u64,
+    do_not_decode_flag: [bool],
+    resid: wwise_vorbis.lewton.header.Residue,
+    codebooks: [wwise_vorbis.lewton.header.Codebook],
+    mut vectors: Vec<f32>
+) fails { AudioReadError } {
+    let ch = do_not_decode_flag.len()
+    let cl_stride = partitions_to_read + classwords_per_codeword
+    let classifications: Vec<u32> = Vec.filled(ch * cl_stride, 0u32)
+    let classbook_idx = resid.residue_classbook.to_u64()
+    let part_size = resid.residue_partition_size.to_u64()
+    let num_classes = resid.residue_classifications.to_u32()
+
+    for pass in 0u8..8u8 {
+        let partition_count: u64 = 0
+        while partition_count < partitions_to_read {
+            if pass == 0u8 {
+                for j in 0u64..ch {
+                    if do_not_decode_flag[j] {
+                        continue
+                    }
+                    let .Ok(raw_temp) = (try rdr.read_huffman(codebooks[classbook_idx].codebook_huffman_tree)) else {
+                        // End of packet inside residue is normal in Vorbis I.
+                        return
+                    }
+                    let temp = raw_temp
+                    let k = classwords_per_codeword
+                    while k > 0u64 {
+                        k -= 1u64
+                        classifications[j * cl_stride + k + partition_count] = temp % num_classes
+                        temp = temp / num_classes
+                    }
+                }
+            }
+            for _ in 0u64..classwords_per_codeword {
+                if partition_count >= partitions_to_read {
+                    break
+                }
+                for j in 0u64..ch {
+                    if do_not_decode_flag[j] {
+                        continue
+                    }
+                    let vqclass = classifications[j * cl_stride + partition_count].to_u64()
+                    if resid.residue_books[vqclass].get_val(pass) is .Some(vqbook) {
+                        let offs = limit_residue_begin + partition_count * part_size
+                        let slice_start = j * actual_size + offs
+                        let slice_end = (j + 1u64) * actual_size
+                        let vec_j_offs = vectors.slice_mut(slice_start, slice_end)
+                        let cb_idx = vqbook.to_u64()
+                        match (try residue_packet_read_partition(mut rdr, codebooks[cb_idx], resid, mut vec_j_offs)) {
+                            .Ok(_) => ()
+                            .Err(.EndOfPacket) => return
+                            .Err(.NoVqLookupForCodebook) => fail .AudioBadFormat
+                        }
+                    }
+                }
+                partition_count += 1u64
+            }
+        }
+    }
+}
+
+priv fn residue_packet_decode_inner(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    cur_blocksize: u64,
+    do_not_decode_flag: [bool],
+    resid: wwise_vorbis.lewton.header.Residue,
+    codebooks: [wwise_vorbis.lewton.header.Codebook]
+) -> Vec<f32> fails { AudioReadError } {
+    let ch = do_not_decode_flag.len()
+    let actual_size = cur_blocksize >> 1
+    let limit_residue_begin = std.num.min(resid.residue_begin.to_u64(), actual_size)
+    let limit_residue_end = std.num.min(resid.residue_end.to_u64(), actual_size)
+    let classwords_per_codeword = codebooks[resid.residue_classbook.to_u64()].codebook_dimensions.to_u64()
+    let n_to_read = limit_residue_end - limit_residue_begin
+    let partitions_to_read = n_to_read / resid.residue_partition_size.to_u64()
+
+    let vectors: Vec<f32> = Vec.filled(ch * actual_size, 0.0f32)
+    if n_to_read == 0u64 {
+        return vectors
+    }
+    if classwords_per_codeword == 0u64 {
+        fail .AudioBadFormat
+    }
+    residue_packet_decode_passes(
+        mut rdr,
+        actual_size,
+        limit_residue_begin,
+        partitions_to_read,
+        classwords_per_codeword,
+        do_not_decode_flag,
+        resid,
+        codebooks,
+        mut vectors
+    )?
+    vectors
+}
+
+priv fn residue_packet_decode(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    cur_blocksize: u64,
+    do_not_decode_flag: [bool],
+    resid: wwise_vorbis.lewton.header.Residue,
+    codebooks: [wwise_vorbis.lewton.header.Codebook]
+) -> Vec<f32> fails { AudioReadError } {
+    let ch = do_not_decode_flag.len()
+    let vec_size = cur_blocksize >> 1
+    if resid.residue_type == 2u8 {
+        let to_decode_found = for dnd in do_not_decode_flag {
+            if !dnd {
+                break true
+            }
+        } else {
+            false
+        }
+        if !to_decode_found {
+            return Vec.filled(ch * vec_size, 0.0f32)
+        }
+        let c_flag: [bool; 1] = [false]
+        let vectors = residue_packet_decode_inner(mut rdr, cur_blocksize * ch, c_flag, resid, codebooks)?
+        let deinterleaved: Vec<f32> = Vec.with_capacity(ch * vec_size)
+        for j in 0u64..ch {
+            for k in 0u64..vec_size {
+                deinterleaved.push(vectors[k * ch + j])
+            }
+        }
+        deinterleaved
+    } else {
+        residue_packet_decode_inner(mut rdr, cur_blocksize, do_not_decode_flag, resid, codebooks)?
+    }
+}
+
+priv fn inverse_couple(m: f32, a: f32) -> (f32, f32) {
+    if m > 0.0f32 {
+        if a > 0.0f32 { (m, m - a) } else { (m + a, m) }
+    } else {
+        if a > 0.0f32 { (m, m + a) } else { (m - a, m) }
+    }
+}
+
+priv fn dct_iv_slow(mut buffer: [f32]) {
+    let n = buffer.len()
+    let x: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        x.push(buffer[i])
+    }
+    let nmask = (n << 3) - 1u64
+    let frac_pi_4 = std.f32.PI * 0.25f32
+    let mcos: Vec<f32> = Vec.with_capacity(8u64 * n)
+    for i in 0u64..(8u64 * n) {
+        mcos.push(std.f32.cos(frac_pi_4 * i.to_f32() / n.to_f32()))
+    }
+    for i in 0u64..n {
+        let acc: f32 = 0.0f32
+        let two_i_1 = 2u64 * i + 1u64
+        for j in 0u64..n {
+            acc += x[j] * mcos[(two_i_1 * (2u64 * j + 1u64)) & nmask]
+        }
+        buffer[i] = acc
+    }
+}
+
+priv fn inverse_mdct_slow(mut buffer: [f32]) {
+    let n = buffer.len()
+    let n4 = n >> 2
+    let n2 = n >> 1
+    let n3_4 = n - n4
+    let temp: Vec<f32> = Vec.with_capacity(n2)
+    for i in 0u64..n2 {
+        temp.push(buffer[i])
+    }
+    dct_iv_slow(mut temp.slice_mut(0u64, n2))
+    for i in 0u64..n4 {
+        buffer[i] = temp[i + n4]
+    }
+    for i in n4..n3_4 {
+        buffer[i] = -temp[n3_4 - i - 1u64]
+    }
+    for i in n3_4..n {
+        buffer[i] = -temp[i - n3_4]
+    }
+}
+
+/// Right half of the previous window plus reusable IMDCT scratch buffer.
+pub struct PreviousWindowRight {
+    priv data: Option<Vec<Vec<f32>>>
+    priv imdct_buf: Vec<f32>
+}
+
+pub fn PreviousWindowRight.new() -> PreviousWindowRight {
+    PreviousWindowRight { data: .None, imdct_buf: [] }
+}
+
+pub fn PreviousWindowRight.is_empty(pwr: PreviousWindowRight) -> bool {
+    pwr.data.is_none()
+}
+
+priv fn get_decoded_sample_count_inner(
+    ident: wwise_vorbis.lewton.header.IdentHeader,
+    setup: wwise_vorbis.lewton.header.SetupHeader,
+    packet: [u8]
+) -> u64 fails { AudioReadError, wwise_vorbis.lewton.BitpackError } {
+    if setup.modes.is_empty() {
+        fail .AudioBadFormat
+    }
+    let rdr = wwise_vorbis.lewton.BitpackCursor.new(packet)
+    if rdr.read_bit_flag()? {
+        fail .AudioIsHeader
+    }
+    let mode_number = rdr.read_dyn_u8(wwise_vorbis.lewton.ilog(setup.modes.len() - 1u64))?.to_u64()
+    if mode_number >= setup.modes.len() {
+        fail .AudioBadFormat
+    }
+    let mode_blockflag = setup.modes[mode_number].mode_blockflag
+    let bs = if mode_blockflag { ident.blocksize_1 } else { ident.blocksize_0 }
+    let n = 1u64 << bs.to_u64()
+    let prev_flag = true
+    let next_flag = true
+    if mode_blockflag {
+        prev_flag = rdr.read_bit_flag()?
+        next_flag = rdr.read_bit_flag()?
+    }
+    let window_center = n >> 1
+    let bs0_len = 1u64 << ident.blocksize_0.to_u64()
+    let left_win_start = if prev_flag { 0u64 } else { (n - bs0_len) >> 2 }
+    let right_win_start = if next_flag { window_center } else { (n * 3u64 - bs0_len) >> 2 }
+    right_win_start - left_win_start
+}
+
+/// Return the per-channel sample count `packet` will emit once `PreviousWindowRight` is primed.
+pub fn get_decoded_sample_count(
+    ident: wwise_vorbis.lewton.header.IdentHeader,
+    setup: wwise_vorbis.lewton.header.SetupHeader,
+    packet: [u8]
+) -> u64 fails { AudioReadError } {
+    try {
+        get_decoded_sample_count_inner(ident, setup, packet)?
+    } catch {
+        wwise_vorbis.lewton.BitpackError.EndOfPacket => fail .EndOfPacket
+        _ => ?
+    }
+}
+
+priv fn read_audio_packet_planar_inner(
+    ident: wwise_vorbis.lewton.header.IdentHeader,
+    setup: wwise_vorbis.lewton.header.SetupHeader,
+    packet: [u8],
+    mut pwr: PreviousWindowRight,
+    floor_mode: FloorSynthesis
+) -> Vec<Vec<f32>> fails { AudioReadError, wwise_vorbis.lewton.BitpackError } {
+    if setup.modes.is_empty() {
+        fail .AudioBadFormat
+    }
+    let rdr = wwise_vorbis.lewton.BitpackCursor.new(packet)
+    if rdr.read_bit_flag()? {
+        fail .AudioIsHeader
+    }
+    let mode_number = rdr.read_dyn_u8(wwise_vorbis.lewton.ilog(setup.modes.len() - 1u64))?.to_u64()
+    if mode_number >= setup.modes.len() {
+        fail .AudioBadFormat
+    }
+    let mode = setup.modes[mode_number]
+    let mapping = setup.mappings[mode.mode_mapping.to_u64()]
+    let bs = if mode.mode_blockflag { ident.blocksize_1 } else { ident.blocksize_0 }
+    let n = 1u64 << bs.to_u64()
+    let prev_flag = true
+    let next_flag = true
+    if mode.mode_blockflag {
+        prev_flag = rdr.read_bit_flag()?
+        next_flag = rdr.read_bit_flag()?
+    }
+
+    // 1. Decode floors.
+    let cb_view = setup.codebooks.view_of()
+    let fl_view = setup.floors.view_of()
+    let decoded_floor_infos = try {
+        floor_decode(mut rdr, ident, mapping, cb_view, fl_view)?
+    } catch {
+        // Map floor_decode failure directly; in Rust `?` returns EndOfPacket via From<()>.
+        _ => fail AudioReadError.EndOfPacket
+    }
+
+    // 2. Compute `no_residue` vector and propagate across coupling pairs.
+    let ch_count = decoded_floor_infos.len()
+    let no_residue: Vec<bool> = Vec.with_capacity(ch_count)
+    for i in 0u64..ch_count {
+        no_residue.push(decoded_floor_is_unused(decoded_floor_infos[i]))
+    }
+    for i in 0u64..mapping.mapping_magnitudes.len() {
+        let mag = mapping.mapping_magnitudes[i].to_u64()
+        let ang = mapping.mapping_angles[i].to_u64()
+        if !(no_residue[mag] && no_residue[ang]) {
+            no_residue[mag] = false
+            no_residue[ang] = false
+        }
+    }
+
+    // 3. Decode residues.
+    let mux_len = mapping.mapping_mux.len()
+    let residue_vectors: Vec<Vec<f32>> = Vec.with_capacity(mux_len)
+    let resid_vec_len = n >> 1
+    for _ in 0u64..mux_len {
+        residue_vectors.push(Vec.with_capacity(resid_vec_len))
+    }
+    for i in 0u64..mapping.mapping_submap_residues.len() {
+        let residue_number = mapping.mapping_submap_residues[i].to_u64()
+        let do_not_decode_flag: Vec<bool> = Vec.with_capacity(mux_len)
+        for j in 0u64..mux_len {
+            if mapping.mapping_mux[j].to_u64() == i {
+                do_not_decode_flag.push(no_residue[j])
+            }
+        }
+        let vectors = residue_packet_decode(
+            mut rdr,
+            n,
+            do_not_decode_flag.view_of(),
+            setup.residues[residue_number],
+            cb_view
+        )?
+        let ch: u64 = 0
+        for j in 0u64..mux_len {
+            if mapping.mapping_mux[j].to_u64() == i {
+                residue_vectors[j].clear()
+                let base = resid_vec_len * ch
+                for k in 0u64..resid_vec_len {
+                    residue_vectors[j].push(vectors[base + k])
+                }
+                ch += 1u64
+            }
+        }
+    }
+
+    // 4. Inverse coupling (reverse order).
+    // Preserves upstream lewton 0.10.2 `dual_mut_idx` ordering `(min(mag, ang), max(mag, ang))`.
+    let c_idx = mapping.mapping_magnitudes.len()
+    while c_idx > 0u64 {
+        c_idx -= 1u64
+        let mag = mapping.mapping_magnitudes[c_idx].to_u64()
+        let ang = mapping.mapping_angles[c_idx].to_u64()
+        let lo = if mag < ang { mag } else { ang }
+        let hi = if mag < ang { ang } else { mag }
+        let len = std.num.min(residue_vectors[lo].len(), residue_vectors[hi].len())
+        for k in 0u64..len {
+            let (new_m, new_a) = inverse_couple(residue_vectors[lo][k], residue_vectors[hi][k])
+            residue_vectors[lo][k] = new_m
+            residue_vectors[hi][k] = new_a
+        }
+    }
+
+    // 5. Floor synthesis + dot product.
+    let half_n_u16 = resid_vec_len.to_u16()
+    let audio_spectri: Vec<Vec<f32>> = Vec.with_capacity(ch_count)
+    for c in 0u64..ch_count {
+        let floor_decoded: Vec<f32> = match decoded_floor_infos[c] {
+            .TypeZero(coefficients, amplitude, fl_idx) => match fl_view[fl_idx] {
+                .TypeZero(fl) => floor_zero_compute_curve(coefficients.view_of(), amplitude, fl, mode.mode_blockflag, half_n_u16)
+                .TypeOne(_) => fail .AudioBadFormat
+            }
+            .TypeOne(floor_y, fl_idx) => match fl_view[fl_idx] {
+                .TypeOne(fl) => {
+                    let (final_y, step2) = floor_one_curve_compute_amplitude(floor_y.view_of(), fl)?
+                    match floor_mode {
+                        .Libvorbis => floor_one_curve_synthesis(final_y.view_of(), step2.view_of(), fl, half_n_u16)
+                        .AkAvx2 => wwise_vorbis.lewton.ak_floor.synthesize(
+                            final_y.view_of(),
+                            step2.view_of(),
+                            fl.floor1_x_list_sorted.view_of(),
+                            fl.floor1_multiplier,
+                            resid_vec_len
+                        )
+                    }
+                }
+                .TypeZero(_) => fail .AudioBadFormat
+            }
+            .Unused => Vec.filled(resid_vec_len, 0.0f32)
+        }
+        assert residue_vectors[c].len() == resid_vec_len
+        assert floor_decoded.len() == resid_vec_len
+        for k in 0u64..resid_vec_len {
+            floor_decoded[k] *= residue_vectors[c][k]
+        }
+        audio_spectri.push(move floor_decoded)
+    }
+
+    // 6. Inverse MDCT.
+    let bd_idx: u64 = if mode.mode_blockflag { 1u64 } else { 0u64 }
+    for spectrum in mut audio_spectri {
+        spectrum.reserve(resid_vec_len)
+        for _ in 0u64..resid_vec_len {
+            spectrum.push(0.0f32)
+        }
+        wwise_vorbis.lewton.inverse_mdct_with_scratch(
+            ident.cached_bs_derived[bd_idx],
+            mut spectrum.slice_mut(0u64, n),
+            bs,
+            mut pwr.imdct_buf
+        )
+    }
+
+    // 7. Windowing geometry.
+    let window_center = n >> 1
+    let bs0_len = 1u64 << ident.blocksize_0.to_u64()
+    let left_win_start = if prev_flag { 0u64 } else { (n - bs0_len) >> 2 }
+    let left_n_use_bs1 = if prev_flag { mode.mode_blockflag } else { false }
+    let right_win_start = if next_flag { window_center } else { (n * 3u64 - bs0_len) >> 2 }
+    let right_win_end = if next_flag { n } else { (n * 3u64 + bs0_len) >> 2 }
+
+    // 8. Overlap-add and persist right half into `PreviousWindowRight`.
+    let prev_opt = std.mem.replace(mut pwr.data, .None)
+    match move prev_opt {
+        .Some(prev_data) => {
+        assert audio_spectri.len() == prev_data.len()
+        let slope_idx: u64 = if left_n_use_bs1 { 1u64 } else { 0u64 }
+        let win_slope = ident.cached_bs_derived[slope_idx].window_slope.view_of()
+        for c in 0u64..audio_spectri.len() {
+            let plen = prev_data[c].len()
+            if win_slope.len() < plen || left_win_start + plen > n || right_win_end > n || right_win_start < left_win_start {
+                fail .AudioBadFormat
+            }
+            for k in 0u64..plen {
+                let lhs = win_slope[k]
+                let rhs = win_slope[plen - 1u64 - k]
+                let idx = left_win_start + k
+                audio_spectri[c][idx] = audio_spectri[c][idx] * lhs + prev_data[c][k] * rhs
+            }
+            prev_data[c].clear()
+            for k in right_win_start..right_win_end {
+                prev_data[c].push(audio_spectri[c][k])
+            }
+            let out_len = right_win_start - left_win_start
+            if left_win_start > 0u64 {
+                for k in 0u64..out_len {
+                    audio_spectri[c][k] = audio_spectri[c][k + left_win_start]
+                }
+            }
+            audio_spectri[c].truncate(out_len)
+        }
+        pwr.data = .Some(move prev_data)
+        }
+        .None => {
+        let future_prev_halves: Vec<Vec<f32>> = Vec.with_capacity(ch_count)
+        for chan in mut audio_spectri {
+            let half: Vec<f32> = Vec.with_capacity(right_win_end - right_win_start)
+            for k in right_win_start..right_win_end {
+                half.push(chan[k])
+            }
+            future_prev_halves.push(move half)
+            chan.truncate(0u64)
+        }
+        pwr.data = .Some(move future_prev_halves)
+        }
+    }
+
+    audio_spectri
+}
+
+/// Decode a single Vorbis audio packet into planar `f32` channels using `floor_mode`.
+pub fn read_audio_packet_planar_with(
+    ident: wwise_vorbis.lewton.header.IdentHeader,
+    setup: wwise_vorbis.lewton.header.SetupHeader,
+    packet: [u8],
+    mut pwr: PreviousWindowRight,
+    floor_mode: FloorSynthesis
+) -> Vec<Vec<f32>> fails { AudioReadError } {
+    try {
+        read_audio_packet_planar_inner(ident, setup, packet, mut pwr, floor_mode)?
+    } catch {
+        wwise_vorbis.lewton.BitpackError.EndOfPacket => fail .EndOfPacket
+        _ => ?
+    }
+}
+
+/// Decode a single Vorbis audio packet into planar `f32` channels using `FloorSynthesis.Libvorbis`.
+pub fn read_audio_packet_planar(
+    ident: wwise_vorbis.lewton.header.IdentHeader,
+    setup: wwise_vorbis.lewton.header.SetupHeader,
+    packet: [u8],
+    mut pwr: PreviousWindowRight
+) -> Vec<Vec<f32>> fails { AudioReadError } {
+    read_audio_packet_planar_with(ident, setup, packet, mut pwr, .Libvorbis)?
+}
+
+/// Decode a single Vorbis audio packet into any `Samples` container using `floor_mode`.
+pub fn read_audio_packet_generic_with<S: wwise_vorbis.lewton.samples.Samples>(
+    ident: wwise_vorbis.lewton.header.IdentHeader,
+    setup: wwise_vorbis.lewton.header.SetupHeader,
+    packet: [u8],
+    mut pwr: PreviousWindowRight,
+    floor_mode: FloorSynthesis
+) -> S fails { AudioReadError } {
+    let planar = read_audio_packet_planar_with(ident, setup, packet, mut pwr, floor_mode)?
+    S.from_floats(move planar)
+}
+
+/// Decode a single Vorbis audio packet into any `Samples` container using `FloorSynthesis.Libvorbis`.
+pub fn read_audio_packet_generic<S: wwise_vorbis.lewton.samples.Samples>(
+    ident: wwise_vorbis.lewton.header.IdentHeader,
+    setup: wwise_vorbis.lewton.header.SetupHeader,
+    packet: [u8],
+    mut pwr: PreviousWindowRight
+) -> S fails { AudioReadError } {
+    read_audio_packet_generic_with(ident, setup, packet, mut pwr, .Libvorbis)?
+}
+
+/// Decode a single Vorbis audio packet into planar `i16` samples using `FloorSynthesis.Libvorbis`.
+pub fn read_audio_packet(
+    ident: wwise_vorbis.lewton.header.IdentHeader,
+    setup: wwise_vorbis.lewton.header.SetupHeader,
+    packet: [u8],
+    mut pwr: PreviousWindowRight
+) -> Vec<Vec<i16>> fails { AudioReadError } {
+    let planar = read_audio_packet_planar_with(ident, setup, packet, mut pwr, .Libvorbis)?
+    wwise_vorbis.lewton.samples.planar_f32_to_i16(planar)
+}
+
+priv const FLOOR1_INVERSE_DB_TABLE: [f32; 256] = [
+    1.0649863e-07f32, 1.1341951e-07f32, 1.2079015e-07f32, 1.2863978e-07f32,
+    1.3699951e-07f32, 1.4590251e-07f32, 1.5538408e-07f32, 1.6548181e-07f32,
+    1.7623575e-07f32, 1.8768855e-07f32, 1.9988561e-07f32, 2.1287530e-07f32,
+    2.2670913e-07f32, 2.4144197e-07f32, 2.5713223e-07f32, 2.7384213e-07f32,
+    2.9163793e-07f32, 3.1059021e-07f32, 3.3077411e-07f32, 3.5226968e-07f32,
+    3.7516214e-07f32, 3.9954229e-07f32, 4.2550680e-07f32, 4.5315863e-07f32,
+    4.8260743e-07f32, 5.1396998e-07f32, 5.4737065e-07f32, 5.8294187e-07f32,
+    6.2082472e-07f32, 6.6116941e-07f32, 7.0413592e-07f32, 7.4989464e-07f32,
+    7.9862701e-07f32, 8.5052630e-07f32, 9.0579828e-07f32, 9.6466216e-07f32,
+    1.0273513e-06f32, 1.0941144e-06f32, 1.1652161e-06f32, 1.2409384e-06f32,
+    1.3215816e-06f32, 1.4074654e-06f32, 1.4989305e-06f32, 1.5963394e-06f32,
+    1.7000785e-06f32, 1.8105592e-06f32, 1.9282195e-06f32, 2.0535261e-06f32,
+    2.1869758e-06f32, 2.3290978e-06f32, 2.4804557e-06f32, 2.6416497e-06f32,
+    2.8133190e-06f32, 2.9961443e-06f32, 3.1908506e-06f32, 3.3982101e-06f32,
+    3.6190449e-06f32, 3.8542308e-06f32, 4.1047004e-06f32, 4.3714470e-06f32,
+    4.6555282e-06f32, 4.9580707e-06f32, 5.2802740e-06f32, 5.6234160e-06f32,
+    5.9888572e-06f32, 6.3780469e-06f32, 6.7925283e-06f32, 7.2339451e-06f32,
+    7.7040476e-06f32, 8.2047000e-06f32, 8.7378876e-06f32, 9.3057248e-06f32,
+    9.9104632e-06f32, 1.0554501e-05f32, 1.1240392e-05f32, 1.1970856e-05f32,
+    1.2748789e-05f32, 1.3577278e-05f32, 1.4459606e-05f32, 1.5399272e-05f32,
+    1.6400004e-05f32, 1.7465768e-05f32, 1.8600792e-05f32, 1.9809576e-05f32,
+    2.1096914e-05f32, 2.2467911e-05f32, 2.3928002e-05f32, 2.5482978e-05f32,
+    2.7139006e-05f32, 2.8902651e-05f32, 3.0780908e-05f32, 3.2781225e-05f32,
+    3.4911534e-05f32, 3.7180282e-05f32, 3.9596466e-05f32, 4.2169667e-05f32,
+    4.4910090e-05f32, 4.7828601e-05f32, 5.0936773e-05f32, 5.4246931e-05f32,
+    5.7772202e-05f32, 6.1526565e-05f32, 6.5524908e-05f32, 6.9783085e-05f32,
+    7.4317983e-05f32, 7.9147585e-05f32, 8.4291040e-05f32, 8.9768747e-05f32,
+    9.5602426e-05f32, 0.00010181521f32, 0.00010843174f32, 0.00011547824f32,
+    0.00012298267f32, 0.00013097477f32, 0.00013948625f32, 0.00014855085f32,
+    0.00015820453f32, 0.00016848555f32, 0.00017943469f32, 0.00019109536f32,
+    0.00020351382f32, 0.00021673929f32, 0.00023082423f32, 0.00024582449f32,
+    0.00026179955f32, 0.00027881276f32, 0.00029693158f32, 0.00031622787f32,
+    0.00033677814f32, 0.00035866388f32, 0.00038197188f32, 0.00040679456f32,
+    0.00043323036f32, 0.00046138411f32, 0.00049136745f32, 0.00052329927f32,
+    0.00055730621f32, 0.00059352311f32, 0.00063209358f32, 0.00067317058f32,
+    0.00071691700f32, 0.00076350630f32, 0.00081312324f32, 0.00086596457f32,
+    0.00092223983f32, 0.00098217216f32, 0.0010459992f32, 0.0011139742f32,
+    0.0011863665f32, 0.0012634633f32, 0.0013455702f32, 0.0014330129f32,
+    0.0015261382f32, 0.0016253153f32, 0.0017309374f32, 0.0018434235f32,
+    0.0019632195f32, 0.0020908006f32, 0.0022266726f32, 0.0023713743f32,
+    0.0025254795f32, 0.0026895994f32, 0.0028643847f32, 0.0030505286f32,
+    0.0032487691f32, 0.0034598925f32, 0.0036847358f32, 0.0039241906f32,
+    0.0041792066f32, 0.0044507950f32, 0.0047400328f32, 0.0050480668f32,
+    0.0053761186f32, 0.0057254891f32, 0.0060975636f32, 0.0064938176f32,
+    0.0069158225f32, 0.0073652516f32, 0.0078438871f32, 0.0083536271f32,
+    0.0088964928f32, 0.009474637f32, 0.010090352f32, 0.010746080f32,
+    0.011444421f32, 0.012188144f32, 0.012980198f32, 0.013823725f32,
+    0.014722068f32, 0.015678791f32, 0.016697687f32, 0.017782797f32,
+    0.018938423f32, 0.020169149f32, 0.021479854f32, 0.022875735f32,
+    0.024362330f32, 0.025945531f32, 0.027631618f32, 0.029427276f32,
+    0.031339626f32, 0.033376252f32, 0.035545228f32, 0.037855157f32,
+    0.040315199f32, 0.042935108f32, 0.045725273f32, 0.048696758f32,
+    0.051861348f32, 0.055231591f32, 0.058820850f32, 0.062643361f32,
+    0.066714279f32, 0.071049749f32, 0.075666962f32, 0.080584227f32,
+    0.085821044f32, 0.091398179f32, 0.097337747f32, 0.10366330f32,
+    0.11039993f32, 0.11757434f32, 0.12521498f32, 0.13335215f32,
+    0.14201813f32, 0.15124727f32, 0.16107617f32, 0.17154380f32,
+    0.18269168f32, 0.19456402f32, 0.20720788f32, 0.22067342f32,
+    0.23501402f32, 0.25028656f32, 0.26655159f32, 0.28387361f32,
+    0.30232132f32, 0.32196786f32, 0.34289114f32, 0.36517414f32,
+    0.38890521f32, 0.41417847f32, 0.44109412f32, 0.46975890f32,
+    0.50028648f32, 0.53279791f32, 0.56742212f32, 0.60429640f32,
+    0.64356699f32, 0.68538959f32, 0.72993007f32, 0.77736504f32,
+    0.82788260f32, 0.88168307f32, 0.9389798f32, 1.0f32,
+]

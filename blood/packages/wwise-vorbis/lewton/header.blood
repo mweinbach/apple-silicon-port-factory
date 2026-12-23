@@ -1,0 +1,936 @@
+namespace wwise_vorbis.lewton.header
+
+// Vorbis decoder ported from lewton 0.10.2.
+//
+// Copyright (c) 2016 est31 <MTest31@outlook.com>
+// and contributors. All rights reserved.
+// Licensed under MIT license, or Apache 2 license,
+// at your option. Please see the LICENSE file
+// attached to this source distribution for details.
+//
+// Decoding of the three Vorbis I headers: Identification (1), Comment (3), Setup (5).
+
+/// Errors that can occur during Vorbis header decoding.
+@derive(Copy, Eq, Show)
+pub enum HeaderReadError {
+    EndOfPacket
+    /// Packet does not start with the `"vorbis"` capture pattern.
+    NotVorbisHeader
+    UnsupportedVorbisVersion
+    /// Header violates the Vorbis I specification.
+    HeaderBadFormat
+    /// Packet is a Vorbis header of a different type than requested.
+    HeaderBadType(u8)
+    /// Packet's leading bit is 0 (audio packet rather than header packet).
+    HeaderIsAudio
+    Utf8DecodeError
+    /// Requested internal buffer size exceeds addressable memory.
+    BufferNotAddressable
+}
+
+/// Format a human-readable description matching upstream lewton `Display`.
+pub fn HeaderReadError.description(err: HeaderReadError) -> str {
+    match err {
+        .EndOfPacket => "End of packet reached."
+        .NotVorbisHeader => "The packet is not a vorbis header"
+        .UnsupportedVorbisVersion => "The vorbis version is not supported"
+        .HeaderBadFormat => "Invalid header"
+        .HeaderBadType(_) => "Invalid/unexpected header type"
+        .HeaderIsAudio => "Packet seems to be audio"
+        .Utf8DecodeError => "UTF-8 decoding error"
+        .BufferNotAddressable => "Requested to create buffer of non-addressable size"
+    }
+}
+
+priv fn read_header_begin_bp(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor
+) -> u8 fails { HeaderReadError, wwise_vorbis.lewton.BitpackError } {
+    let res = rdr.read_u8()?
+    if (res & 1u8) == 0u8 {
+        fail .HeaderIsAudio
+    }
+    let b0 = rdr.read_u8()?
+    let b1 = rdr.read_u8()?
+    let b2 = rdr.read_u8()?
+    let b3 = rdr.read_u8()?
+    let b4 = rdr.read_u8()?
+    let b5 = rdr.read_u8()?
+    if b0 != 'v' || b1 != 'o' || b2 != 'r' || b3 != 'b' || b4 != 'i' || b5 != 's' {
+        fail .NotVorbisHeader
+    }
+    res
+}
+
+priv fn read_header_begin(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor
+) -> u8 fails { HeaderReadError } {
+    try {
+        read_header_begin_bp(mut rdr)?
+    } catch {
+        wwise_vorbis.lewton.BitpackError.EndOfPacket => fail .EndOfPacket
+        _ => ?
+    }
+}
+
+priv fn read_header_begin_bytes(
+    mut rdr: port_bytes.Reader
+) -> u8 fails { HeaderReadError, port_bytes.BytesError } {
+    let res = rdr.u8()?
+    if (res & 1u8) == 0u8 {
+        fail .HeaderIsAudio
+    }
+    let b0 = rdr.u8()?
+    let b1 = rdr.u8()?
+    let b2 = rdr.u8()?
+    let b3 = rdr.u8()?
+    let b4 = rdr.u8()?
+    let b5 = rdr.u8()?
+    if b0 != 'v' || b1 != 'o' || b2 != 'r' || b3 != 'b' || b4 != 'i' || b5 != 's' {
+        fail .NotVorbisHeader
+    }
+    res
+}
+
+/// Vorbis identification header (packet type 1).
+pub struct IdentHeader {
+    pub audio_channels: u8
+    pub audio_sample_rate: u32
+    pub bitrate_maximum: i32
+    pub bitrate_nominal: i32
+    pub bitrate_minimum: i32
+    pub blocksize_0: u8
+    pub blocksize_1: u8
+    pub cached_bs_derived: [wwise_vorbis.lewton.CachedBlocksizeDerived; 2]
+}
+
+priv fn read_header_ident_inner(
+    packet: [u8]
+) -> IdentHeader fails { HeaderReadError, wwise_vorbis.lewton.BitpackError } {
+    let rdr = wwise_vorbis.lewton.BitpackCursor.new(packet)
+    let hd_id = read_header_begin_bp(mut rdr)?
+    if hd_id != 1u8 {
+        fail .HeaderBadType(hd_id)
+    }
+    let vorbis_version = rdr.read_u32()?
+    if vorbis_version != 0u32 {
+        fail .UnsupportedVorbisVersion
+    }
+    let audio_channels = rdr.read_u8()?
+    let audio_sample_rate = rdr.read_u32()?
+    let bitrate_maximum = rdr.read_i32()?
+    let bitrate_nominal = rdr.read_i32()?
+    let bitrate_minimum = rdr.read_i32()?
+    let blocksize_0 = rdr.read_u4()?
+    let blocksize_1 = rdr.read_u4()?
+    let framing = rdr.read_u8()?
+    if blocksize_0 < 6u8 || blocksize_0 > 13u8
+        || blocksize_1 < 6u8 || blocksize_1 > 13u8
+        || framing != 1u8 || blocksize_0 > blocksize_1
+        || audio_channels == 0u8 || audio_sample_rate == 0u32 {
+        fail .HeaderBadFormat
+    }
+    let c0 = wwise_vorbis.lewton.CachedBlocksizeDerived.from_blocksize(blocksize_0)
+    let c1 = wwise_vorbis.lewton.CachedBlocksizeDerived.from_blocksize(blocksize_1)
+    IdentHeader {
+        audio_channels
+        audio_sample_rate
+        bitrate_maximum
+        bitrate_nominal
+        bitrate_minimum
+        blocksize_0
+        blocksize_1
+        cached_bs_derived: [move c0, move c1]
+    }
+}
+
+/// Decode the Vorbis identification header from `packet`.
+pub fn read_header_ident(packet: [u8]) -> IdentHeader fails { HeaderReadError } {
+    try {
+        read_header_ident_inner(packet)?
+    } catch {
+        wwise_vorbis.lewton.BitpackError.EndOfPacket => fail .EndOfPacket
+        _ => ?
+    }
+}
+
+/// Vorbis comment header (packet type 3).
+@derive(Eq, Hash, Show)
+pub struct CommentHeader {
+    pub vendor: str
+    pub comment_list: Vec<(str, str)>
+}
+
+priv fn read_header_comment_inner(
+    packet: [u8]
+) -> CommentHeader fails { HeaderReadError, port_bytes.BytesError } {
+    let rdr = port_bytes.Reader.new(packet)
+    let hd_id = read_header_begin_bytes(mut rdr)?
+    if hd_id != 3u8 {
+        fail .HeaderBadType(hd_id)
+    }
+    let vendor_length = rdr.u32_le()?.to_u64()
+    if vendor_length > rdr.remaining() {
+        fail .EndOfPacket
+    }
+    let vendor_slice = rdr.take(vendor_length)?
+    let vendor = try {
+        std.text.from_utf8_slice(vendor_slice)?
+    } catch {
+        std.Malformed { .. } => fail .Utf8DecodeError
+    }
+
+    let comment_count = rdr.u32_le()?.to_u64()
+    if comment_count > rdr.remaining() / 4u64 {
+        fail .EndOfPacket
+    }
+    let comment_list: Vec<(str, str)> = Vec.with_capacity(comment_count)
+    for _ in 0u64..comment_count {
+        let comment_length = rdr.u32_le()?.to_u64()
+        if comment_length > rdr.remaining() {
+            fail .EndOfPacket
+        }
+        let comment_slice = rdr.take(comment_length)?
+        let .Ok(comment) = (try std.text.from_utf8_slice(comment_slice)) else {
+            // Match lewton: gracefully ignore non-UTF-8 comment entries.
+            continue
+        }
+        let .Ok(eq_idx) = (try comment.find("=")) else {
+            // Match lewton: gracefully ignore comment entries missing '='.
+            continue
+        }
+        let key_view: view str = comment[0u64..eq_idx]
+        let val_view: view str = comment[(eq_idx + 1u64)..comment.len()]
+        comment_list.push((key_view.to_owned(), val_view.to_owned()))
+    }
+    let framing = rdr.u8()?
+    if framing != 1u8 {
+        fail .HeaderBadFormat
+    }
+    CommentHeader { vendor, comment_list }
+}
+
+/// Decode the Vorbis comment header from `packet`.
+pub fn read_header_comment(packet: [u8]) -> CommentHeader fails { HeaderReadError } {
+    try {
+        read_header_comment_inner(packet)?
+    } catch {
+        port_bytes.BytesError.UnexpectedEof | port_bytes.BytesError.OutOfBounds => fail .EndOfPacket
+        port_bytes.BytesError.Overflow => fail .BufferNotAddressable
+        port_bytes.BytesError.InvalidUtf8 => fail .Utf8DecodeError
+        port_bytes.BytesError.InvalidUtf16 | port_bytes.BytesError.InvalidGuid | port_bytes.BytesError.InvalidAlignment => fail .HeaderBadFormat
+        _ => ?
+    }
+}
+
+/// Decoded Vorbis codebook (internal to `wwise_vorbis.lewton`).
+pub struct Codebook {
+    pub codebook_dimensions: u16
+    pub codebook_entries: u32
+    /// `.None` if `codebook_lookup_type == 0`.
+    pub codebook_vq_lookup_vec: Option<Vec<f32>>
+    pub codebook_huffman_tree: wwise_vorbis.lewton.VorbisHuffmanTree
+}
+
+/// Decoded residue stage book map (up to 8 passes).
+@derive(Copy, Eq)
+pub struct ResidueBook {
+    priv vals_used: u8
+    priv val_i: [u8; 8]
+}
+
+pub fn ResidueBook.get_val(rb: ResidueBook, i: u8) -> Option<u8> {
+    assert i < 8u8
+    if (rb.vals_used & (1u8 << i)) != 0u8 {
+        .Some(rb.val_i[i.to_u64()])
+    } else {
+        .None
+    }
+}
+
+priv fn read_residue_book(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    vals_used: u8,
+    codebooks: [Codebook]
+) -> ResidueBook fails { HeaderReadError, wwise_vorbis.lewton.BitpackError } {
+    let val_i: [u8; 8] = [0u8; 8]
+    // Preserves upstream lewton 0.10.2 loop bound (`0..7`).
+    for i in 0u8..7u8 {
+        if (vals_used & (1u8 << i)) == 0u8 {
+            continue
+        }
+        let val_entry = rdr.read_u8()?
+        let idx = val_entry.to_u64()
+        if idx >= codebooks.len() || codebooks[idx].codebook_vq_lookup_vec.is_none() {
+            fail .HeaderBadFormat
+        }
+        val_i[i.to_u64()] = val_entry
+    }
+    ResidueBook { vals_used, val_i }
+}
+
+/// Decoded Vorbis residue configuration.
+pub struct Residue {
+    pub residue_type: u8
+    pub residue_begin: u32
+    pub residue_end: u32
+    pub residue_partition_size: u32
+    pub residue_classifications: u8
+    pub residue_classbook: u8
+    pub residue_books: Vec<ResidueBook>
+}
+
+/// Decoded Vorbis channel mapping configuration.
+pub struct Mapping {
+    pub mapping_submaps: u8
+    pub mapping_magnitudes: Vec<u8>
+    pub mapping_angles: Vec<u8>
+    pub mapping_mux: Vec<u8>
+    pub mapping_submap_floors: Vec<u8>
+    pub mapping_submap_residues: Vec<u8>
+}
+
+/// Decoded Vorbis mode configuration.
+@derive(Copy, Eq)
+pub struct ModeInfo {
+    pub mode_blockflag: bool
+    pub mode_mapping: u8
+}
+
+/// Decoded Vorbis floor (type 0 or type 1).
+pub enum Floor {
+    TypeZero(FloorTypeZero)
+    TypeOne(FloorTypeOne)
+}
+
+/// Decoded Vorbis floor type 0 configuration.
+pub struct FloorTypeZero {
+    pub floor0_order: u8
+    pub floor0_rate: u16
+    pub floor0_bark_map_size: u16
+    pub floor0_amplitude_bits: u8
+    pub floor0_amplitude_offset: u8
+    pub floor0_number_of_books: u8
+    pub floor0_book_list: Vec<u8>
+    pub cached_bark_cos_omega: [Vec<f32>; 2]
+}
+
+/// Decoded Vorbis floor type 1 configuration.
+pub struct FloorTypeOne {
+    pub floor1_multiplier: u8
+    pub floor1_partition_class: Vec<u8>
+    pub floor1_class_dimensions: Vec<u8>
+    pub floor1_class_subclasses: Vec<u8>
+    pub floor1_subclass_books: Vec<Vec<i16>>
+    pub floor1_class_masterbooks: Vec<u8>
+    pub floor1_x_list: Vec<u32>
+    pub floor1_x_list_sorted: Vec<(u64, u32)>
+}
+
+/// Vorbis setup header (packet type 5).
+pub struct SetupHeader {
+    pub codebooks: Vec<Codebook>
+    pub floors: Vec<Floor>
+    pub residues: Vec<Residue>
+    pub mappings: Vec<Mapping>
+    pub modes: Vec<ModeInfo>
+}
+
+priv struct CodebookVqLookup {
+    codebook_lookup_type: u8
+    codebook_minimum_value: f32
+    codebook_delta_value: f32
+    codebook_sequence_p: bool
+    codebook_multiplicands: Vec<u32>
+}
+
+priv fn lookup_vec_val_decode(
+    lup: CodebookVqLookup,
+    codebook_entries: u32,
+    codebook_dimensions: u16
+) -> Vec<f32> {
+    let entries = codebook_entries.to_u64()
+    let dims = codebook_dimensions.to_u64()
+    let value_vectors: Vec<f32> = Vec.with_capacity(entries * dims)
+    if lup.codebook_lookup_type == 1u8 {
+        let codebook_lookup_values = lup.codebook_multiplicands.len()
+        if codebook_lookup_values == 0u64 {
+            return value_vectors
+        }
+        for lookup_offset in 0u64..entries {
+            let last: f32 = 0.0f32
+            let index_divisor: u64 = 1
+            for d in 0u64..dims {
+                let multiplicand_offset = (lookup_offset / index_divisor) % codebook_lookup_values
+                let vec_elem = lup.codebook_multiplicands[multiplicand_offset].to_f32()
+                    * lup.codebook_delta_value
+                    + lup.codebook_minimum_value
+                    + last
+                if lup.codebook_sequence_p {
+                    last = vec_elem
+                }
+                value_vectors.push(vec_elem)
+                if d + 1u64 < dims {
+                    index_divisor = std.u64.saturating_mul(index_divisor, codebook_lookup_values)
+                }
+            }
+        }
+    } else {
+        for lookup_offset in 0u64..entries {
+            let last: f32 = 0.0f32
+            let multiplicand_offset = lookup_offset * dims
+            for _ in 0u64..dims {
+                let vec_elem = lup.codebook_multiplicands[multiplicand_offset].to_f32()
+                    * lup.codebook_delta_value
+                    + lup.codebook_minimum_value
+                    + last
+                if lup.codebook_sequence_p {
+                    last = vec_elem
+                }
+                value_vectors.push(vec_elem)
+                multiplicand_offset += 1u64
+            }
+        }
+    }
+    value_vectors
+}
+
+/// Error returned when reading a VQ vector through a codebook.
+@derive(Copy, Eq, Show)
+pub enum HuffmanVqReadErr {
+    EndOfPacket
+    NoVqLookupForCodebook
+}
+
+/// Decode a Huffman entry from `rdr` and return its `codebook_dimensions`-wide VQ vector slice.
+pub fn read_huffman_vq(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    b: Codebook
+) -> [f32] from { b } fails { HuffmanVqReadErr } {
+    let idx = try {
+        rdr.read_huffman(b.codebook_huffman_tree)?.to_u64()
+    } catch {
+        wwise_vorbis.lewton.BitpackError.EndOfPacket => fail .EndOfPacket
+    }
+    let .Some(vq_vec) = b.codebook_vq_lookup_vec else {
+        fail .NoVqLookupForCodebook
+    }
+    let dim = b.codebook_dimensions.to_u64()
+    let start = idx * dim
+    let end = start + dim
+    if end > vq_vec.len() {
+        fail .NoVqLookupForCodebook
+    }
+    vq_vec.view_of()[start..end]
+}
+
+priv const MAX_BASES_WITHOUT_OVERFLOW: [u32; 32] = [
+    0xffffffffu32, 0xffffffffu32, 0x0000ffffu32, 0x00000659u32,
+    0x000000ffu32, 0x00000054u32, 0x00000028u32, 0x00000017u32,
+    0x0000000fu32, 0x0000000bu32, 0x00000009u32, 0x00000007u32,
+    0x00000006u32, 0x00000005u32, 0x00000004u32, 0x00000004u32,
+    0x00000003u32, 0x00000003u32, 0x00000003u32, 0x00000003u32,
+    0x00000003u32, 0x00000002u32, 0x00000002u32, 0x00000002u32,
+    0x00000002u32, 0x00000002u32, 0x00000002u32, 0x00000002u32,
+    0x00000002u32, 0x00000002u32, 0x00000002u32, 0x00000002u32,
+]
+
+priv const MAX_BASE_MAX_BITS_WITHOUT_OVERFLOW: [u8; 32] = [
+    0x1fu8, 0x1fu8, 0x0fu8, 0x0au8,
+    0x07u8, 0x06u8, 0x05u8, 0x04u8,
+    0x03u8, 0x03u8, 0x03u8, 0x02u8,
+    0x02u8, 0x02u8, 0x02u8, 0x02u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8,
+]
+
+priv fn exp_fast(base: u32, exponent: u8) -> u32 {
+    let res: u32 = 1u32
+    let selfmul = base
+    for i in 0u8..8u8 {
+        if ((1u8 << i) & exponent) != 0u8 {
+            res *= selfmul
+        }
+        if (try std.u32.checked_mul(selfmul, selfmul)) is .Ok(sq) {
+            selfmul = sq
+        } else {
+            if i < 7u8 && (exponent >> (i + 1u8)) != 0u8 {
+                assert false
+            }
+            return res
+        }
+    }
+    res
+}
+
+/// Greatest integer `r` such that `r ^ codebook_dimensions <= codebook_entries`.
+priv fn lookup1_values(codebook_entries: u32, codebook_dimensions: u16) -> u32 {
+    if codebook_dimensions >= 32u16 {
+        return if codebook_entries == 0u32 { 0u32 } else { 1u32 }
+    }
+    let dim_idx = codebook_dimensions.to_u64()
+    let max_base_bits = MAX_BASE_MAX_BITS_WITHOUT_OVERFLOW[dim_idx]
+    let max_base = MAX_BASES_WITHOUT_OVERFLOW[dim_idx]
+    let base_bits: u32 = 0u32
+    for i in 0u8..=max_base_bits {
+        let cur_disputed_bit = 1u32 << (max_base_bits - i)
+        base_bits |= cur_disputed_bit
+        if max_base < base_bits || exp_fast(base_bits, codebook_dimensions.to_u8()) > codebook_entries {
+            base_bits &= ~cur_disputed_bit
+        }
+    }
+    base_bits
+}
+
+priv fn read_codebook(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor
+) -> Codebook fails { HeaderReadError, wwise_vorbis.lewton.BitpackError } {
+    let sync_pattern = rdr.read_u24()?
+    if sync_pattern != 0x564342u32 {
+        fail .HeaderBadFormat
+    }
+
+    let codebook_dimensions = rdr.read_u16()?
+    let codebook_entries = rdr.read_u24()?
+    let ordered = rdr.read_bit_flag()?
+
+    let entries_u64 = codebook_entries.to_u64()
+    let codebook_codeword_lengths: Vec<u8> = []
+    if !ordered {
+        let sparse = rdr.read_bit_flag()?
+        let min_bits: u64 = if sparse { 1u64 } else { 5u64 }
+        if entries_u64 > rdr.remaining_bits() / min_bits {
+            fail HeaderReadError.EndOfPacket
+        }
+        codebook_codeword_lengths.reserve(entries_u64)
+        for _ in 0u64..entries_u64 {
+            let length = if sparse {
+                if rdr.read_bit_flag()? {
+                    rdr.read_u5()? + 1u8
+                } else {
+                    0u8
+                }
+            } else {
+                rdr.read_u5()? + 1u8
+            }
+            codebook_codeword_lengths.push(length)
+        }
+    } else {
+        codebook_codeword_lengths.reserve(entries_u64)
+        let current_entry: u32 = 0u32
+        let current_length = rdr.read_u5()? + 1u8
+        while current_entry < codebook_entries {
+            if current_length > 32u8 {
+                fail .HeaderBadFormat
+            }
+            let remaining = codebook_entries - current_entry
+            let number = rdr.read_dyn_u32(wwise_vorbis.lewton.ilog(remaining.to_u64()))?
+            if number > remaining {
+                fail .HeaderBadFormat
+            }
+            for _ in 0u32..number {
+                codebook_codeword_lengths.push(current_length)
+            }
+            current_entry += number
+            if current_entry < codebook_entries {
+                current_length += 1u8
+            }
+        }
+    }
+
+    let codebook_lookup_type = rdr.read_u4()?
+    if codebook_lookup_type > 2u8 {
+        fail .HeaderBadFormat
+    }
+    let codebook_vq_lookup_vec: Option<Vec<f32>> = if codebook_lookup_type == 0u8 {
+        .None
+    } else {
+        let codebook_minimum_value = rdr.read_f32()?
+        let codebook_delta_value = rdr.read_f32()?
+        let codebook_value_bits = rdr.read_u4()? + 1u8
+        let codebook_sequence_p = rdr.read_bit_flag()?
+        let codebook_lookup_values: u64 = if codebook_lookup_type == 1u8 {
+            lookup1_values(codebook_entries, codebook_dimensions).to_u64()
+        } else {
+            entries_u64 * codebook_dimensions.to_u64()
+        }
+        if codebook_lookup_values > rdr.remaining_bits() / codebook_value_bits.to_u64() {
+            fail HeaderReadError.EndOfPacket
+        }
+        let codebook_multiplicands: Vec<u32> = Vec.with_capacity(codebook_lookup_values)
+        for _ in 0u64..codebook_lookup_values {
+            codebook_multiplicands.push(rdr.read_dyn_u32(codebook_value_bits)?)
+        }
+        let lup = CodebookVqLookup {
+            codebook_lookup_type
+            codebook_minimum_value
+            codebook_delta_value
+            codebook_sequence_p
+            codebook_multiplicands
+        }
+        .Some(lookup_vec_val_decode(lup, codebook_entries, codebook_dimensions))
+    }
+
+    let tree = try {
+        wwise_vorbis.lewton.VorbisHuffmanTree.load_from_array(codebook_codeword_lengths.view_of())?
+    } catch {
+        _ => fail .HeaderBadFormat
+    }
+    Codebook {
+        codebook_dimensions
+        codebook_entries
+        codebook_vq_lookup_vec
+        codebook_huffman_tree: tree
+    }
+}
+
+priv fn read_floor(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    codebook_cnt: u16,
+    bs0: u8,
+    bs1: u8
+) -> Floor fails { HeaderReadError, wwise_vorbis.lewton.BitpackError } {
+    let floor_type = rdr.read_u16()?
+    match floor_type {
+        0u16 => {
+            if bs0 == 0u8 || bs1 == 0u8 {
+                fail .HeaderBadFormat
+            }
+            let floor0_order = rdr.read_u8()?
+            let floor0_rate = rdr.read_u16()?
+            let floor0_bark_map_size = rdr.read_u16()?
+            let floor0_amplitude_bits = rdr.read_u6()?
+            let floor0_amplitude_offset = rdr.read_u8()?
+            let floor0_number_of_books = rdr.read_u4()? + 1u8
+            let floor0_book_list: Vec<u8> = Vec.with_capacity(floor0_number_of_books.to_u64())
+            for _ in 0u8..floor0_number_of_books {
+                let value = rdr.read_u8()?
+                if value.to_u16() >= codebook_cnt {
+                    fail .HeaderBadFormat
+                }
+                floor0_book_list.push(value)
+            }
+            let b0 = wwise_vorbis.lewton.compute_bark_map_cos_omega(1u16 << (bs0 - 1u8), floor0_rate, floor0_bark_map_size)
+            let b1 = wwise_vorbis.lewton.compute_bark_map_cos_omega(1u16 << (bs1 - 1u8), floor0_rate, floor0_bark_map_size)
+            .TypeZero(FloorTypeZero {
+                floor0_order
+                floor0_rate
+                floor0_bark_map_size
+                floor0_amplitude_bits
+                floor0_amplitude_offset
+                floor0_number_of_books
+                floor0_book_list
+                cached_bark_cos_omega: [move b0, move b1]
+            })
+        }
+        1u16 => {
+            let floor1_partitions = rdr.read_u5()?
+            let maximum_class: i8 = -1i8
+            let floor1_partition_class: Vec<u8> = Vec.with_capacity(floor1_partitions.to_u64())
+            for _ in 0u8..floor1_partitions {
+                let cur_class = rdr.read_u4()?
+                let cc_i8 = cur_class.to_i8()
+                if cc_i8 > maximum_class {
+                    maximum_class = cc_i8
+                }
+                floor1_partition_class.push(cur_class)
+            }
+
+            let class_cnt = (maximum_class + 1i8).to_u64()
+            let floor1_class_dimensions: Vec<u8> = Vec.with_capacity(class_cnt)
+            let floor1_class_subclasses: Vec<u8> = Vec.with_capacity(class_cnt)
+            let floor1_subclass_books: Vec<Vec<i16>> = Vec.with_capacity(class_cnt)
+            let floor1_class_masterbooks: Vec<u8> = Vec.with_capacity(class_cnt)
+
+            for _ in 0u64..class_cnt {
+                floor1_class_dimensions.push(rdr.read_u3()? + 1u8)
+                let cur_subclass = rdr.read_u2()?
+                floor1_class_subclasses.push(cur_subclass)
+                if cur_subclass != 0u8 {
+                    let cur_masterbook = rdr.read_u8()?
+                    if cur_masterbook.to_u16() >= codebook_cnt {
+                        fail .HeaderBadFormat
+                    }
+                    floor1_class_masterbooks.push(cur_masterbook)
+                } else {
+                    floor1_class_masterbooks.push(0u8)
+                }
+                let cur_books_cnt = 1u64 << cur_subclass.to_u64()
+                let cur_books: Vec<i16> = Vec.with_capacity(cur_books_cnt)
+                for _ in 0u64..cur_books_cnt {
+                    let cur_book = rdr.read_u8()?.to_i16() - 1i16
+                    if cur_book >= codebook_cnt.to_i16() {
+                        fail .HeaderBadFormat
+                    }
+                    cur_books.push(cur_book)
+                }
+                floor1_subclass_books.push(move cur_books)
+            }
+
+            let floor1_multiplier = rdr.read_u2()? + 1u8
+            let rangebits = rdr.read_u4()?
+            let floor1_values: u16 = 2u16
+            for i in 0u64..floor1_partition_class.len() {
+                floor1_values += floor1_class_dimensions[floor1_partition_class[i].to_u64()].to_u16()
+            }
+            if floor1_values > 65u16 {
+                fail .HeaderBadFormat
+            }
+            let floor1_x_list: Vec<u32> = Vec.with_capacity(floor1_values.to_u64())
+            floor1_x_list.push(0u32)
+            floor1_x_list.push(1u32 << rangebits)
+            for i in 0u64..floor1_partition_class.len() {
+                let dim = floor1_class_dimensions[floor1_partition_class[i].to_u64()]
+                for _ in 0u8..dim {
+                    floor1_x_list.push(rdr.read_dyn_u32(rangebits)?)
+                }
+            }
+
+            let floor1_x_list_sorted: Vec<(u64, u32)> = Vec.with_capacity(floor1_x_list.len())
+            for i in 0u64..floor1_x_list.len() {
+                floor1_x_list_sorted.push((i, floor1_x_list[i]))
+            }
+            floor1_x_list_sorted.sort_by { a, b =>
+                if a.1 < b.1 {
+                    Ordering.Less
+                } else if a.1 > b.1 {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            let last: u32 = 1u32
+            for i in 0u64..floor1_x_list_sorted.len() {
+                let xv = floor1_x_list_sorted[i].1
+                if xv == last {
+                    fail .HeaderBadFormat
+                }
+                last = xv
+            }
+
+            .TypeOne(FloorTypeOne {
+                floor1_multiplier
+                floor1_partition_class
+                floor1_class_dimensions
+                floor1_class_subclasses
+                floor1_subclass_books
+                floor1_class_masterbooks
+                floor1_x_list
+                floor1_x_list_sorted
+            })
+        }
+        _ => fail .HeaderBadFormat
+    }
+}
+
+priv fn read_residue(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    codebooks: [Codebook]
+) -> Residue fails { HeaderReadError, wwise_vorbis.lewton.BitpackError } {
+    let residue_type = rdr.read_u16()?
+    if residue_type > 2u16 {
+        fail .HeaderBadFormat
+    }
+    let residue_begin = rdr.read_u24()?
+    let residue_end = rdr.read_u24()?
+    if residue_begin > residue_end {
+        fail .HeaderBadFormat
+    }
+    let residue_partition_size = rdr.read_u24()? + 1u32
+    let residue_classifications = rdr.read_u6()? + 1u8
+    let residue_classbook = rdr.read_u8()?
+
+    let class_cnt = residue_classifications.to_u64()
+    let residue_cascade: Vec<u8> = Vec.with_capacity(class_cnt)
+    for _ in 0u64..class_cnt {
+        let low_bits = rdr.read_u3()?
+        let high_bits: u8 = if rdr.read_bit_flag()? { rdr.read_u5()? } else { 0u8 }
+        residue_cascade.push((high_bits << 3u8) | low_bits)
+    }
+    let residue_books: Vec<ResidueBook> = Vec.with_capacity(class_cnt)
+    for i in 0u64..class_cnt {
+        residue_books.push(read_residue_book(mut rdr, residue_cascade[i], codebooks)?)
+    }
+    if residue_classbook.to_u64() >= codebooks.len() {
+        fail .HeaderBadFormat
+    }
+    Residue {
+        residue_type: residue_type.to_u8()
+        residue_begin
+        residue_end
+        residue_partition_size
+        residue_classifications
+        residue_classbook
+        residue_books
+    }
+}
+
+priv fn read_mapping(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    audio_chan_ilog: u8,
+    audio_channels: u8,
+    floor_count: u8,
+    residue_count: u8
+) -> Mapping fails { HeaderReadError, wwise_vorbis.lewton.BitpackError } {
+    let mapping_type = rdr.read_u16()?
+    if mapping_type > 0u16 {
+        fail .HeaderBadFormat
+    }
+    let mapping_submaps: u8 = if rdr.read_bit_flag()? { rdr.read_u4()? + 1u8 } else { 1u8 }
+    let mapping_coupling_steps: u64 = if rdr.read_bit_flag()? {
+        rdr.read_u8()?.to_u64() + 1u64
+    } else {
+        0u64
+    }
+    let mapping_magnitudes: Vec<u8> = Vec.with_capacity(mapping_coupling_steps)
+    let mapping_angles: Vec<u8> = Vec.with_capacity(mapping_coupling_steps)
+    for _ in 0u64..mapping_coupling_steps {
+        let cur_mag = rdr.read_dyn_u8(audio_chan_ilog)?
+        let cur_angle = rdr.read_dyn_u8(audio_chan_ilog)?
+        if cur_angle == cur_mag || cur_mag >= audio_channels || cur_angle >= audio_channels {
+            fail .HeaderBadFormat
+        }
+        mapping_magnitudes.push(cur_mag)
+        mapping_angles.push(cur_angle)
+    }
+    let reserved = rdr.read_u2()?
+    if reserved != 0u8 {
+        fail .HeaderBadFormat
+    }
+    let mapping_mux: Vec<u8> = if mapping_submaps > 1u8 {
+        let m: Vec<u8> = Vec.with_capacity(audio_channels.to_u64())
+        for _ in 0u8..audio_channels {
+            let val = rdr.read_u4()?
+            if val >= mapping_submaps {
+                fail .HeaderBadFormat
+            }
+            m.push(val)
+        }
+        m
+    } else {
+        Vec.filled(audio_channels.to_u64(), 0u8)
+    }
+    let mapping_submap_floors: Vec<u8> = Vec.with_capacity(mapping_submaps.to_u64())
+    let mapping_submap_residues: Vec<u8> = Vec.with_capacity(mapping_submaps.to_u64())
+    for _ in 0u8..mapping_submaps {
+        let _ = rdr.read_u8()?
+        let cur_floor = rdr.read_u8()?
+        let cur_residue = rdr.read_u8()?
+        if cur_floor >= floor_count || cur_residue >= residue_count {
+            fail .HeaderBadFormat
+        }
+        mapping_submap_floors.push(cur_floor)
+        mapping_submap_residues.push(cur_residue)
+    }
+    Mapping {
+        mapping_submaps
+        mapping_magnitudes
+        mapping_angles
+        mapping_mux
+        mapping_submap_floors
+        mapping_submap_residues
+    }
+}
+
+priv fn read_mode_info(
+    mut rdr: wwise_vorbis.lewton.BitpackCursor,
+    mapping_count: u8
+) -> ModeInfo fails { HeaderReadError, wwise_vorbis.lewton.BitpackError } {
+    let mode_blockflag = rdr.read_bit_flag()?
+    let mode_windowtype = rdr.read_u16()?
+    let mode_transformtype = rdr.read_u16()?
+    let mode_mapping = rdr.read_u8()?
+    if mode_windowtype != 0u16 || mode_transformtype != 0u16 || mode_mapping >= mapping_count {
+        fail .HeaderBadFormat
+    }
+    ModeInfo { mode_blockflag, mode_mapping }
+}
+
+priv fn read_header_setup_inner(
+    packet: [u8],
+    audio_channels: u8,
+    bs0: u8,
+    bs1: u8
+) -> SetupHeader fails { HeaderReadError, wwise_vorbis.lewton.BitpackError } {
+    if audio_channels == 0u8 {
+        fail .HeaderBadFormat
+    }
+    let rdr = wwise_vorbis.lewton.BitpackCursor.new(packet)
+    let hd_id = read_header_begin_bp(mut rdr)?
+    if hd_id != 5u8 {
+        fail .HeaderBadType(hd_id)
+    }
+    let audio_chan_ilog = wwise_vorbis.lewton.ilog((audio_channels - 1u8).to_u64())
+
+    // 1. Codebooks
+    let vorbis_codebook_count = rdr.read_u8()?.to_u16() + 1u16
+    let codebooks: Vec<Codebook> = Vec.with_capacity(vorbis_codebook_count.to_u64())
+    for _ in 0u16..vorbis_codebook_count {
+        codebooks.push(read_codebook(mut rdr)?)
+    }
+
+    // 2. Time domain transforms
+    let vorbis_time_count = rdr.read_u6()? + 1u8
+    for _ in 0u8..vorbis_time_count {
+        if rdr.read_u16()? != 0u16 {
+            fail .HeaderBadFormat
+        }
+    }
+
+    // 3. Floors
+    let vorbis_floor_count = rdr.read_u6()? + 1u8
+    let floors: Vec<Floor> = Vec.with_capacity(vorbis_floor_count.to_u64())
+    for _ in 0u8..vorbis_floor_count {
+        floors.push(read_floor(mut rdr, vorbis_codebook_count, bs0, bs1)?)
+    }
+
+    // 4. Residues
+    let vorbis_residue_count = rdr.read_u6()? + 1u8
+    let residues: Vec<Residue> = Vec.with_capacity(vorbis_residue_count.to_u64())
+    let cb_view = codebooks.view_of()
+    for _ in 0u8..vorbis_residue_count {
+        residues.push(read_residue(mut rdr, cb_view)?)
+    }
+
+    // 5. Mappings
+    let vorbis_mapping_count = rdr.read_u6()? + 1u8
+    let mappings: Vec<Mapping> = Vec.with_capacity(vorbis_mapping_count.to_u64())
+    for _ in 0u8..vorbis_mapping_count {
+        mappings.push(read_mapping(
+            mut rdr,
+            audio_chan_ilog,
+            audio_channels,
+            vorbis_floor_count,
+            vorbis_residue_count
+        )?)
+    }
+
+    // 6. Modes
+    let vorbis_mode_count = rdr.read_u6()? + 1u8
+    let modes: Vec<ModeInfo> = Vec.with_capacity(vorbis_mode_count.to_u64())
+    for _ in 0u8..vorbis_mode_count {
+        modes.push(read_mode_info(mut rdr, vorbis_mapping_count)?)
+    }
+
+    let framing = rdr.read_bit_flag()?
+    if !framing {
+        fail .HeaderBadFormat
+    }
+
+    SetupHeader { codebooks, floors, residues, mappings, modes }
+}
+
+/// Decode the Vorbis setup header from `packet`.
+pub fn read_header_setup(
+    packet: [u8],
+    audio_channels: u8,
+    blocksizes: (u8, u8)
+) -> SetupHeader fails { HeaderReadError } {
+    try {
+        read_header_setup_inner(packet, audio_channels, blocksizes.0, blocksizes.1)?
+    } catch {
+        wwise_vorbis.lewton.BitpackError.EndOfPacket => fail .EndOfPacket
+        _ => ?
+    }
+}

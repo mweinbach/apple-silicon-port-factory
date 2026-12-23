@@ -1,0 +1,87 @@
+namespace wwise_vorbis.lewton.header
+
+// Unit tests for `wwise_vorbis.lewton.header`.
+
+test "header read_header_begin rejects flawed capture pattern" {
+    let flawed: [u8; 30] = [
+        0x01, 0x76, 0x6f, 0x72,
+        0x62, 0x69, 0x72, 0x00, 0x00, 0x00, 0x00, 0x02,
+        0x44, 0xac, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0xb5, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xb8, 0x01,
+    ]
+    let rdr = wwise_vorbis.lewton.BitpackCursor.new(flawed)
+    assert (try read_header_begin(mut rdr)) is .Err(.NotVorbisHeader)
+}
+
+test "header read_header_ident parses valid ident packet" {
+    let valid: [u8; 30] = [
+        0x01, 0x76, 0x6f, 0x72,
+        0x62, 0x69, 0x73, 0x00, 0x00, 0x00, 0x00, 0x02,
+        0x44, 0xac, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0xb5, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xb8, 0x01,
+    ]
+    let hdr = read_header_ident(valid)?
+    assert hdr.audio_channels == 2u8
+    assert hdr.audio_sample_rate == 0x0000_ac44u32
+    assert hdr.bitrate_maximum == 0i32
+    assert hdr.bitrate_nominal == 0x0001_b580i32
+    assert hdr.bitrate_minimum == 0i32
+    assert hdr.blocksize_0 == 8u8
+    assert hdr.blocksize_1 == 11u8
+
+    // Audio packet bit 0 == 0 -> HeaderIsAudio.
+    assert (try read_header_ident([0x00u8, 0x76, 0x6f, 0x72, 0x62, 0x69, 0x73])) is .Err(.HeaderIsAudio)
+    // Wrong header type -> HeaderBadType.
+    assert (try read_header_ident([0x03u8, 0x76, 0x6f, 0x72, 0x62, 0x69, 0x73])) is .Err(.HeaderBadType(3u8))
+}
+
+test "header read_header_comment parses vendor and comments and guards huge lengths" {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x03u8)
+    out.push_bytes(b"vorbis")
+    out.push_u32_le(4u32)
+    out.push_bytes(b"test")
+    out.push_u32_le(3u32)
+    out.push_u32_le(9u32)
+    out.push_bytes(b"TITLE=One")
+    out.push_u32_le(5u32)
+    out.push_bytes(b"NO_EQ")
+    out.push_u32_le(2u32)
+    out.push_bytes([0xFFu8, 0xFEu8])
+    out.push_byte(0x01u8)
+
+    let ch = read_header_comment(out.view_of())?
+    assert ch.vendor == "test"
+    assert ch.comment_list.len() == 1u64
+    assert ch.comment_list[0].0 == "TITLE"
+    assert ch.comment_list[0].1 == "One"
+
+    // Huge vendor_length returns EndOfPacket without allocating.
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(0x03u8)
+    bad.push_bytes(b"vorbis")
+    bad.push_u32_le(0xFFFF_FFFFu32)
+    assert (try read_header_comment(bad.view_of())) is .Err(.EndOfPacket)
+
+    // Wrong header type and audio bit preserved through catch.
+    assert (try read_header_comment([0x01u8, 0x76, 0x6f, 0x72, 0x62, 0x69, 0x73])) is .Err(.HeaderBadType(1u8))
+    assert (try read_header_comment([0x00u8, 0x76, 0x6f, 0x72, 0x62, 0x69, 0x73])) is .Err(.HeaderIsAudio)
+}
+
+test "header lookup1_values matches upstream vectors" {
+    assert lookup1_values(1025u32, 10u16) == 2u32
+    assert lookup1_values(1024u32, 10u16) == 2u32
+    assert lookup1_values(1023u32, 10u16) == 1u32
+
+    assert lookup1_values(3126u32, 5u16) == 5u32
+    assert lookup1_values(3125u32, 5u16) == 5u32
+    assert lookup1_values(3124u32, 5u16) == 4u32
+
+    assert lookup1_values(1u32, 1u16) == 1u32
+    assert lookup1_values(0u32, 15u16) == 0u32
+    assert lookup1_values(0u32, 0u16) == 0u32
+    assert lookup1_values(1u32, 0u16) == std.u32.MAX
+    assert lookup1_values(400u32, 0u16) == std.u32.MAX
+}

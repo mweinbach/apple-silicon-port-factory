@@ -1,0 +1,78 @@
+namespace wwise_vorbis.lewton.audio
+
+// Unit tests for `wwise_vorbis.lewton.audio`.
+
+test "audio low_neighbor and high_neighbor match upstream vectors" {
+    let v: [u32; 6] = [1, 4, 2, 3, 6, 5]
+    assert low_neighbor(v, 0u64).is_none()
+    assert low_neighbor(v, 1u64) == .Some((0u64, 1u32))
+    assert low_neighbor(v, 2u64) == .Some((0u64, 1u32))
+    assert low_neighbor(v, 3u64) == .Some((2u64, 2u32))
+    assert low_neighbor(v, 4u64) == .Some((1u64, 4u32))
+    assert low_neighbor(v, 5u64) == .Some((1u64, 4u32))
+
+    assert high_neighbor(v, 0u64).is_none()
+    assert high_neighbor(v, 1u64).is_none()
+    assert high_neighbor(v, 2u64) == .Some((1u64, 4u32))
+    assert high_neighbor(v, 3u64) == .Some((1u64, 4u32))
+    assert high_neighbor(v, 4u64).is_none()
+    assert high_neighbor(v, 5u64) == .Some((4u64, 6u32))
+
+    // Upstream should_panic cases return None cleanly.
+    assert high_neighbor([1u32, 4, 3, 2, 6, 5], 4u64).is_none()
+    assert low_neighbor([2u32, 4, 3, 1, 6, 5], 3u64).is_none()
+}
+
+test "audio high_neighbor matches example file vector" {
+    let v: [u32; 19] = [
+        0, 128, 12, 46, 4, 8, 16, 23,
+        33, 70, 2, 6, 10, 14, 19, 28, 39, 58, 90,
+    ]
+    assert high_neighbor(v, 2u64) == .Some((1u64, 128u32))
+    assert high_neighbor(v, 3u64) == .Some((1u64, 128u32))
+    assert high_neighbor(v, 4u64) == .Some((2u64, 12u32))
+    assert high_neighbor(v, 5u64) == .Some((2u64, 12u32))
+    assert high_neighbor(v, 6u64) == .Some((3u64, 46u32))
+    assert high_neighbor(v, 7u64) == .Some((3u64, 46u32))
+    assert high_neighbor(v, 8u64) == .Some((3u64, 46u32))
+    assert high_neighbor(v, 9u64) == .Some((1u64, 128u32))
+    assert high_neighbor(v, 10u64) == .Some((4u64, 4u32))
+    assert high_neighbor(v, 11u64) == .Some((5u64, 8u32))
+    assert high_neighbor(v, 12u64) == .Some((2u64, 12u32))
+    assert high_neighbor(v, 13u64) == .Some((6u64, 16u32))
+    assert high_neighbor(v, 14u64) == .Some((7u64, 23u32))
+    assert high_neighbor(v, 15u64) == .Some((8u64, 33u32))
+    assert high_neighbor(v, 16u64) == .Some((3u64, 46u32))
+    assert high_neighbor(v, 17u64) == .Some((9u64, 70u32))
+    assert high_neighbor(v, 18u64) == .Some((1u64, 128u32))
+}
+
+test "audio render_point matches upstream vectors" {
+    assert render_point(0u32, 28u32, 128u32, 67u32, 12u32) == 31u32
+    assert render_point(12u32, 38u32, 128u32, 67u32, 46u32) == 46u32
+    assert render_point(0u32, 28u32, 12u32, 38u32, 4u32) == 31u32
+    assert render_point(4u32, 33u32, 12u32, 38u32, 8u32) == 35u32
+    assert render_point(12u32, 38u32, 46u32, 31u32, 16u32) == 38u32
+    assert render_point(16u32, 30u32, 46u32, 31u32, 23u32) == 30u32
+    assert render_point(23u32, 40u32, 46u32, 31u32, 33u32) == 37u32
+    assert render_point(46u32, 31u32, 128u32, 67u32, 70u32) == 41u32
+    assert render_point(0u32, 28u32, 4u32, 33u32, 2u32) == 30u32
+    assert render_point(4u32, 33u32, 8u32, 43u32, 6u32) == 38u32
+    assert render_point(8u32, 43u32, 12u32, 38u32, 10u32) == 41u32
+    assert render_point(12u32, 38u32, 16u32, 30u32, 14u32) == 34u32
+    assert render_point(16u32, 30u32, 23u32, 40u32, 19u32) == 34u32
+    assert render_point(23u32, 40u32, 33u32, 26u32, 28u32) == 33u32
+    assert render_point(33u32, 26u32, 46u32, 31u32, 39u32) == 28u32
+    assert render_point(46u32, 31u32, 70u32, 20u32, 58u32) == 26u32
+    assert render_point(70u32, 20u32, 128u32, 67u32, 90u32) == 36u32
+}
+
+test "audio imdct_slow matches reference vector 1" {
+    let arr_1 = wwise_vorbis.lewton.imdct_prepare(wwise_vorbis.lewton.IMDCT_INPUT_TEST_ARR_1)
+    inverse_mdct_slow(mut arr_1.slice_mut(0u64, 256u64))
+    assert wwise_vorbis.lewton.fuzzy_compare_array(
+        arr_1.view_of(),
+        wwise_vorbis.lewton.IMDCT_OUTPUT_TEST_ARR_1,
+        0.00005f32
+    ) == 0u64
+}

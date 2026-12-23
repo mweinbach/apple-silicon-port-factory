@@ -1,0 +1,120 @@
+namespace wwise_vorbis.lewton
+
+// Vorbis decoder ported from lewton 0.10.2.
+//
+// Copyright (c) 2016 est31 <MTest31@outlook.com>
+// and contributors. All rights reserved.
+// Licensed under MIT license, or Apache 2 license,
+// at your option. Please see the LICENSE file
+// attached to this source distribution for details.
+//
+// Precomputed blocksize-derived tables (twiddle factors, window slope, bit-reversal)
+// and floor type 0 bark-map cosines.
+
+/// Precomputed `stb_vorbis`-style IMDCT twiddle factor tables for one blocksize.
+pub struct TwiddleFactors {
+    pub a: Vec<f32>
+    pub b: Vec<f32>
+    pub c: Vec<f32>
+}
+
+/// Cached tables derived from a single Vorbis blocksize exponent (`6..=13`).
+pub struct CachedBlocksizeDerived {
+    pub twiddle_factors: TwiddleFactors
+    pub window_slope: Vec<f32>
+    pub bitrev: Vec<u32>
+}
+
+pub fn CachedBlocksizeDerived.from_blocksize(bs: u8) -> CachedBlocksizeDerived {
+    let half_n = ((1u16 << bs) >> 1u16)
+    CachedBlocksizeDerived {
+        window_slope: generate_window(half_n)
+        twiddle_factors: compute_twiddle_factors(bs)
+        bitrev: compute_bitreverse(bs)
+    }
+}
+
+priv fn win_slope(x: u16, n: u16) -> f32 {
+    let v = std.f32.sin(0.5f32 * std.f32.PI * (x.to_f32() + 0.5f32) / n.to_f32())
+    std.f32.sin(0.5f32 * std.f32.PI * v * v)
+}
+
+priv fn generate_window(n: u16) -> Vec<f32> {
+    let window: Vec<f32> = Vec.with_capacity(n.to_u64())
+    for i in 0u16..n {
+        window.push(win_slope(i, n))
+    }
+    window
+}
+
+priv fn compute_twiddle_factors(blocksize: u8) -> TwiddleFactors {
+    let n = 1u64 << blocksize.to_u64()
+    let n2 = n >> 1
+    let n4 = n >> 2
+    let n8 = n >> 3
+
+    let a: Vec<f32> = Vec.with_capacity(n2)
+    let b: Vec<f32> = Vec.with_capacity(n2)
+    let c: Vec<f32> = Vec.with_capacity(n4)
+
+    let nf = n.to_f32()
+    let pi_4_n = 4.0f32 * std.f32.PI / nf
+    let pi_05_n = 0.5f32 * std.f32.PI / nf
+    let pi_2_n = 2.0f32 * std.f32.PI / nf
+
+    let k2: u64 = 0
+    for k in 0u64..n4 {
+        let kf = k.to_f32()
+        let k2p1f = (k2 + 1u64).to_f32()
+        a.push(std.f32.cos(kf * pi_4_n))
+        a.push(-std.f32.sin(kf * pi_4_n))
+        b.push(std.f32.cos(k2p1f * pi_05_n) * 0.5f32)
+        b.push(std.f32.sin(k2p1f * pi_05_n) * 0.5f32)
+        k2 += 2u64
+    }
+    k2 = 0
+    for _ in 0u64..n8 {
+        let k2p1f = (k2 + 1u64).to_f32()
+        c.push(std.f32.cos(k2p1f * pi_2_n))
+        c.push(-std.f32.sin(k2p1f * pi_2_n))
+        k2 += 2u64
+    }
+    TwiddleFactors { a, b, c }
+}
+
+priv fn compute_bitreverse(blocksize: u8) -> Vec<u32> {
+    let ld = blocksize.to_u32()
+    let n = 1u64 << blocksize.to_u64()
+    let n8 = n >> 3
+    let shift = 32u32 - ld + 3u32
+    let rev: Vec<u32> = Vec.with_capacity(n8)
+    for i in 0u64..n8 {
+        rev.push((bit_reverse(i.to_u32()) >> shift) << 2u32)
+    }
+    rev
+}
+
+priv fn bark(x: f32) -> f32 {
+    13.1f32 * std.f32.atan(0.00074f32 * x)
+        + 2.24f32 * std.f32.atan(0.0000000185f32 * x * x)
+        + 0.0001f32 * x
+}
+
+/// Precompute `cos(omega)` bark-map values used by floor type 0 synthesis.
+///
+/// The returned `Vec` has `n` elements (the spec's trailing `-1` sentinel at index `n`
+/// is omitted and handled implicitly by bounds).
+pub fn compute_bark_map_cos_omega(n: u16, floor0_rate: u16, floor0_bark_map_size: u16) -> Vec<f32> {
+    let res: Vec<f32> = Vec.with_capacity(n.to_u64())
+    let hfl = floor0_rate.to_f32() / 2.0f32
+    let hfl_dn = hfl / n.to_f32()
+    let scale = floor0_bark_map_size.to_f32() / bark(hfl)
+    let bms_m1 = floor0_bark_map_size.to_f32() - 1.0f32
+    let omega_factor = std.f32.PI / floor0_bark_map_size.to_f32()
+    for i in 0u16..n {
+        let foobar = std.f32.floor(bark(i.to_f32() * hfl_dn) * scale)
+        let map_elem = std.f32.min(foobar, bms_m1)
+        res.push(std.f32.cos(map_elem * omega_factor))
+    }
+    res
+}

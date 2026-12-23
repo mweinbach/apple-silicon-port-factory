@@ -1,0 +1,262 @@
+namespace wwise_vorbis.lewton
+
+// Vorbis decoder ported from lewton 0.10.2.
+//
+// Copyright (c) 2016 est31 <MTest31@outlook.com>
+// and contributors. All rights reserved.
+// Licensed under MIT license, or Apache 2 license,
+// at your option. Please see the LICENSE file
+// attached to this source distribution for details.
+//
+// Huffman tree unpacking and traversal (Vorbis I spec, section 3.2.1).
+
+@derive(Copy)
+priv struct HuffNode {
+    // True iff every subtree in this node either has two direct children or none.
+    even_childs: bool
+    payload: Option<u32>
+    l: i64
+    r: i64
+}
+
+priv fn huff_insert_rec(mut nodes: Vec<HuffNode>, idx: u64, payload: u32, depth: u8) -> bool {
+    if nodes[idx].payload.is_some() {
+        return false
+    }
+    if depth == 0u8 {
+        if nodes[idx].l >= 0i64 || nodes[idx].r >= 0i64 {
+            return false
+        }
+        nodes[idx].payload = .Some(payload)
+        return true
+    }
+    if nodes[idx].even_childs {
+        if nodes[idx].l >= 0i64 {
+            return false
+        }
+        let child = nodes.len()
+        nodes.push(HuffNode { even_childs: true, payload: .None, l: -1i64, r: -1i64 })
+        let _ = huff_insert_rec(mut nodes, child, payload, depth - 1u8)
+        nodes[idx].l = child.to_i64()
+        nodes[idx].even_childs = false
+        return true
+    }
+    let left = nodes[idx].l.to_u64()
+    if !nodes[left].even_childs {
+        if huff_insert_rec(mut nodes, left, payload, depth - 1u8) {
+            let r_idx = nodes[idx].r
+            let r_even = if r_idx >= 0i64 { nodes[r_idx.to_u64()].even_childs } else { false }
+            nodes[idx].even_childs = nodes[left].even_childs && r_even
+            return true
+        }
+    }
+    let r_idx = nodes[idx].r
+    if r_idx >= 0i64 {
+        let ru = r_idx.to_u64()
+        let ok = huff_insert_rec(mut nodes, ru, payload, depth - 1u8)
+        nodes[idx].even_childs = nodes[left].even_childs && nodes[ru].even_childs
+        ok
+    } else {
+        let child = nodes.len()
+        nodes.push(HuffNode { even_childs: true, payload: .None, l: -1i64, r: -1i64 })
+        let ok = huff_insert_rec(mut nodes, child, payload, depth - 1u8)
+        nodes[idx].even_childs = nodes[left].even_childs && nodes[child].even_childs
+        nodes[idx].r = child.to_i64()
+        ok
+    }
+}
+
+priv fn huff_traverse(nodes: [HuffNode], idx: u64, mut desc_prog: Vec<u32>) -> u32 {
+    let cur_pos = desc_prog.len().to_u32()
+    let has_children = nodes[idx].l >= 0i64 || nodes[idx].r >= 0i64
+    let flag: u32 = if has_children { 1u32 << 31u32 } else { 0u32 }
+    let payload: u32 = nodes[idx].payload ?? 0u32
+    desc_prog.push(flag | payload)
+    if has_children {
+        desc_prog.push(0u32)
+        desc_prog.push(0u32)
+        let left_pos = huff_traverse(nodes, nodes[idx].l.to_u64(), mut desc_prog)
+        let right_pos = huff_traverse(nodes, nodes[idx].r.to_u64(), mut desc_prog)
+        desc_prog[cur_pos.to_u64() + 1u64] = left_pos
+        desc_prog[cur_pos.to_u64() + 2u64] = right_pos
+    }
+    cur_pos
+}
+
+/// Errors returned when constructing a `VorbisHuffmanTree` from codeword lengths.
+@derive(Copy, Eq, Show)
+pub enum HuffmanError {
+    Overspecified
+    Underpopulated
+    InvalidSingleEntry
+}
+
+@derive(Copy, Eq)
+priv enum UnrolledLookupEntry {
+    /// `(advance_bits, payload)`
+    HasEntry(u8, u32)
+    /// Inconclusive after 8 bits; `u32` is an offset into `desc_prog`.
+    InconclusiveWithHint(u32)
+    Inconclusive
+}
+
+priv fn huff_unroll_traverse(
+    nodes: [HuffNode],
+    idx: u64,
+    mut unrolled: [UnrolledLookupEntry],
+    prefix: u32,
+    prefix_idx: u8,
+    desc_prog: [u32],
+    desc_prog_idx: u32
+) {
+    let has_children = nodes[idx].l >= 0i64 || nodes[idx].r >= 0i64
+    if has_children {
+        if prefix_idx == 8u8 {
+            unrolled[prefix.to_u64()] = .InconclusiveWithHint(desc_prog_idx)
+        } else {
+            huff_unroll_traverse(
+                nodes,
+                nodes[idx].l.to_u64(),
+                mut unrolled,
+                prefix,
+                prefix_idx + 1u8,
+                desc_prog,
+                desc_prog[desc_prog_idx.to_u64() + 1u64]
+            )
+            huff_unroll_traverse(
+                nodes,
+                nodes[idx].r.to_u64(),
+                mut unrolled,
+                prefix + (1u32 << prefix_idx),
+                prefix_idx + 1u8,
+                desc_prog,
+                desc_prog[desc_prog_idx.to_u64() + 2u64]
+            )
+        }
+    } else {
+        let payload = nodes[idx].payload ?? 0u32
+        let step = 1u64 << prefix_idx.to_u64()
+        let count = 1u64 << (8u8 - prefix_idx).to_u64()
+        let pos = prefix.to_u64()
+        for _ in 0u64..count {
+            unrolled[pos] = .HasEntry(prefix_idx, payload)
+            pos += step
+        }
+    }
+}
+
+/// Result of resolving up to 8 peeked bits against a `VorbisHuffmanTree`.
+@derive(Copy)
+pub enum PeekedDataLookupResult {
+    /// `(advance_bits, iterator)` when more bits are needed.
+    Iter(u8, VorbisHuffmanIter)
+    /// `(advance_bits, payload)` when a leaf was matched directly.
+    PayloadFound(u8, u32)
+}
+
+/// Packed flat-array Huffman tree with an 8-bit prefix lookup table.
+pub struct VorbisHuffmanTree {
+    priv desc_prog: Vec<u32>
+    priv unrolled_entries: [UnrolledLookupEntry; 256]
+}
+
+/// Construct a `VorbisHuffmanTree` from `codebook_codeword_lengths` (0 = unused entry).
+pub fn VorbisHuffmanTree.load_from_array(
+    codebook_codeword_lengths: [u8]
+) -> VorbisHuffmanTree fails { HuffmanError } {
+    let nodes: Vec<HuffNode> = [HuffNode { even_childs: true, payload: .None, l: -1i64, r: -1i64 }]
+    let cnt: u64 = 0
+    let last_valid_idx: Option<u64> = .None
+    for i in 0u64..codebook_codeword_lengths.len() {
+        let codeword_length = codebook_codeword_lengths[i]
+        if codeword_length == 0u8 {
+            continue
+        }
+        cnt += 1u64
+        last_valid_idx = .Some(i)
+        if !huff_insert_rec(mut nodes, 0u64, i.to_u32(), codeword_length) {
+            fail .Overspecified
+        }
+    }
+
+    // Single-entry codebook special handling per Vorbis I spec.
+    if cnt == 1u64 {
+        let decoded = last_valid_idx ?? 0u64
+        let encoded_len = codebook_codeword_lengths[decoded]
+        if encoded_len == 1u8 {
+            let desc_prog: Vec<u32> = [1u32 << 31u32, 3u32, 3u32, decoded.to_u32()]
+            let unrolled: [UnrolledLookupEntry; 256] = [.HasEntry(1u8, decoded.to_u32()); 256]
+            return VorbisHuffmanTree { desc_prog, unrolled_entries: unrolled }
+        }
+        fail .InvalidSingleEntry
+    }
+
+    if !nodes[0].even_childs {
+        fail .Underpopulated
+    }
+
+    let desc_prog: Vec<u32> = Vec.with_capacity(cnt)
+    let nodes_view = nodes.view_of()
+    let root = huff_traverse(nodes_view, 0u64, mut desc_prog)
+    assert root == 0u32
+
+    let unrolled: [UnrolledLookupEntry; 256] = [.Inconclusive; 256]
+    if cnt > 0u64 {
+        let desc_view = desc_prog.view_of()
+        huff_unroll_traverse(nodes_view, 0u64, mut unrolled, 0u32, 0u8, desc_view, 0u32)
+    }
+
+    VorbisHuffmanTree { desc_prog, unrolled_entries: unrolled }
+}
+
+/// Return `true` when the codebook contains zero used entries.
+pub fn VorbisHuffmanTree.is_empty(tree: VorbisHuffmanTree) -> bool {
+    tree.desc_prog.len() <= 1u64
+}
+
+/// Return a root-positioned iterator over `tree`.
+pub fn VorbisHuffmanTree.iter(tree: VorbisHuffmanTree) -> VorbisHuffmanIter from { tree } {
+    VorbisHuffmanIter { desc_prog: tree.desc_prog.view_of(), pos: 0u32 }
+}
+
+/// Resolve `bit_count` (`<= 8`) peeked bits against `tree`'s 8-bit unrolled lookup table.
+pub fn VorbisHuffmanTree.lookup_peeked_data(
+    tree: VorbisHuffmanTree,
+    bit_count: u8,
+    peeked_data: u32
+) -> PeekedDataLookupResult from { tree } {
+    assert bit_count <= 8u8
+    match tree.unrolled_entries[peeked_data.to_u64()] {
+        .HasEntry(cnt_to_remove, payload) if cnt_to_remove <= bit_count =>
+            .PayloadFound(cnt_to_remove, payload)
+        .InconclusiveWithHint(hint) =>
+            .Iter(8u8, VorbisHuffmanIter { desc_prog: tree.desc_prog.view_of(), pos: hint })
+        _ =>
+            .Iter(0u8, VorbisHuffmanIter { desc_prog: tree.desc_prog.view_of(), pos: 0u32 })
+    }
+}
+
+/// Bit-by-bit traversal cursor over a `VorbisHuffmanTree`.
+@derive(Copy)
+pub struct VorbisHuffmanIter {
+    priv desc_prog: [u32]
+    priv pos: u32
+}
+
+/// Step one level deeper in the tree. Returns `.Some(payload)` on a leaf and resets to root.
+pub fn VorbisHuffmanIter.next(mut it: VorbisHuffmanIter, bit: bool) -> Option<u32> {
+    let step: u64 = if bit { 2u64 } else { 1u64 }
+    let slot = it.pos.to_u64() + step
+    if slot >= it.desc_prog.len() {
+        return .None
+    }
+    let next_pos = it.desc_prog[slot]
+    it.pos = next_pos
+    let child = it.desc_prog[next_pos.to_u64()]
+    if (child & (1u32 << 31u32)) != 0u32 {
+        .None
+    } else {
+        it.pos = 0u32
+        .Some(child)
+    }
+}

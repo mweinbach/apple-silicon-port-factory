@@ -1,0 +1,86 @@
+namespace wwise_vorbis.bits
+
+// LSB-first bit packing as used by Vorbis (matching `crates/wwise-audio/src/codec/bits.rs`).
+
+/// Sequential LSB-first bit reader over a borrowed byte slice.
+@derive(Copy)
+pub struct BitReader {
+    priv buf: [u8]
+    priv bit: u64
+}
+
+/// Create a `BitReader` positioned at bit 0 of `buf`.
+pub fn BitReader.new(buf: [u8]) -> BitReader from { buf } {
+    BitReader { buf, bit: 0 }
+}
+
+/// Read `n` (`0..=32`) bits, least significant first. Returns `.None` past the end or if `n > 32`.
+pub fn BitReader.get(mut r: BitReader, n: u32) -> Option<u32> {
+    if n == 0u32 {
+        return .Some(0u32)
+    }
+    if n > 32u32 {
+        return .None
+    }
+    let total_bits = std.u64.saturating_mul(r.buf.len(), 8)
+    let rem = if r.bit >= total_bits { 0u64 } else { total_bits - r.bit }
+    let count = n.to_u64()
+    if count > rem {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0u64..count {
+        let b = r.bit + i
+        let bit = (r.buf[b >> 3] >> (b & 7).to_u8()) & 1u8
+        v |= bit.to_u64() << i
+    }
+    r.bit += count
+    .Some(v.to_u32())
+}
+
+/// Return the current bit offset from the start of the underlying slice.
+pub fn BitReader.pos(r: BitReader) -> u64 {
+    r.bit
+}
+
+/// LSB-first bit writer backed by a growable `Vec<u8>`.
+pub struct BitWriter {
+    priv buf: Vec<u8>
+    priv bit: u64
+}
+
+/// Create an empty `BitWriter`.
+pub fn BitWriter.new() -> BitWriter {
+    BitWriter { buf: [], bit: 0 }
+}
+
+/// Create an empty `BitWriter` with pre-allocated byte capacity.
+pub fn BitWriter.with_capacity(byte_cap: u64) -> BitWriter {
+    BitWriter { buf: Vec.with_capacity(byte_cap), bit: 0 }
+}
+
+/// Append the low `n` (`0..=32`) bits of `v`, least significant first.
+pub fn BitWriter.put(mut w: BitWriter, n: u32, v: u32) {
+    let count = std.num.min(n, 32u32).to_u64()
+    for i in 0u64..count {
+        let bit_in_byte = (w.bit & 7).to_u8()
+        if bit_in_byte == 0u8 {
+            w.buf.push(0u8)
+        }
+        if ((v >> i.to_u32()) & 1u32) != 0u32 {
+            let last = w.buf.len() - 1
+            w.buf[last] |= 1u8 << bit_in_byte
+        }
+        w.bit += 1
+    }
+}
+
+/// Return the number of bits written so far.
+pub fn BitWriter.bit_len(w: BitWriter) -> u64 {
+    w.bit
+}
+
+/// Pad the final byte with zero bits (already zero-initialized) and return the written bytes.
+pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    w.buf
+}

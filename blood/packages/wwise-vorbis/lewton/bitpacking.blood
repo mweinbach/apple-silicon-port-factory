@@ -1,0 +1,286 @@
+namespace wwise_vorbis.lewton
+
+// Vorbis decoder ported from lewton 0.10.2.
+//
+// Copyright (c) 2016 est31 <MTest31@outlook.com>
+// and contributors. All rights reserved.
+// Licensed under MIT license, or Apache 2 license,
+// at your option. Please see the LICENSE file
+// attached to this source distribution for details.
+//
+// Vorbis bitpacking layer (Vorbis I spec, section 2).
+
+/// Error returned when a `BitpackCursor` hits the end of its underlying slice.
+@derive(Copy, Eq, Show)
+pub enum BitpackError {
+    EndOfPacket
+}
+
+/// Cursor on byte slices to read bit-aligned integers, flags, Vorbis floats, and Huffman words.
+@derive(Copy)
+pub struct BitpackCursor {
+    priv bit_cursor: u8
+    priv byte_cursor: u64
+    priv inner: [u8]
+}
+
+/// Return `num` low bits set to 1 (capped at 8 bits).
+priv fn mask_bits(num: u8) -> u8 {
+    if num >= 8u8 {
+        0xFFu8
+    } else {
+        ((1u16 << num) - 1u16).to_u8()
+    }
+}
+
+/// Same as `mask_bits`, except `num == 0` yields `0xFF` (requires `num <= 8`).
+priv fn bmask_bits(num: u8) -> u8 {
+    if num == 0u8 || num >= 8u8 {
+        0xFFu8
+    } else {
+        0xFFu8 >> (8u8 - num)
+    }
+}
+
+priv fn sign_extend_i8(num: u8, bit_cnt_small: u8) -> i8 {
+    if bit_cnt_small == 0u8 {
+        return 0i8
+    }
+    if bit_cnt_small >= 8u8 {
+        return num.to_i8()
+    }
+    let k = (8u8 - bit_cnt_small).to_i8()
+    (num.to_i8() << k) >> k
+}
+
+priv fn sign_extend_i16(num: u16, bit_cnt_small: u8) -> i16 {
+    if bit_cnt_small == 0u8 {
+        return 0i16
+    }
+    if bit_cnt_small >= 16u8 {
+        return num.to_i16()
+    }
+    let k = (16u8 - bit_cnt_small).to_i16()
+    (num.to_i16() << k) >> k
+}
+
+priv fn sign_extend_i32(num: u32, bit_cnt_small: u8) -> i32 {
+    if bit_cnt_small == 0u8 {
+        return 0i32
+    }
+    if bit_cnt_small >= 32u8 {
+        return num.to_i32()
+    }
+    let k = (32u8 - bit_cnt_small).to_i32()
+    (num.to_i32() << k) >> k
+}
+
+/// Unpack a Vorbis 32-bit custom floating-point value (Vorbis I spec, section 9.2.2).
+pub fn float32_unpack(val: u32) -> f32 {
+    let sgn = val & 0x8000_0000u32
+    let exp = (val & 0x7fe0_0000u32) >> 21u32
+    let mantissa = (val & 0x001f_ffffu32).to_f64()
+    let signed_mantissa = if sgn != 0u32 { -mantissa } else { mantissa }
+    signed_mantissa.to_f32() * std.f32.exp2(exp.to_f32() - 788.0f32)
+}
+
+/// Read `bitnum` (`0..=64`) LSB-first bits from `c`, advancing the cursor.
+priv fn read_bits_u64(mut c: BitpackCursor, bitnum: u8) -> u64 fails { BitpackError } {
+    if bitnum == 0u8 {
+        return 0u64
+    }
+    assert bitnum <= 64u8
+    let bc = c.bit_cursor.to_u64()
+    let total = bc + bitnum.to_u64()
+    let bytes_touched = (total + 7u64) >> 3
+    if c.byte_cursor > c.inner.len() || bytes_touched > c.inner.len() - c.byte_cursor {
+        fail .EndOfPacket
+    }
+    let base = c.byte_cursor
+    let res = c.inner[base].to_u64() >> bc
+    let cur_bit = 8u64 - bc
+    for i in 1u64..bytes_touched {
+        res |= c.inner[base + i].to_u64() << cur_bit
+        cur_bit += 8u64
+    }
+    if bitnum < 64u8 {
+        res &= (1u64 << bitnum.to_u64()) - 1u64
+    }
+    c.byte_cursor = base + (total >> 3)
+    c.bit_cursor = (total & 7u64).to_u8()
+    res
+}
+
+/// Create a new `BitpackCursor` positioned at the start of `arr`.
+pub fn BitpackCursor.new(arr: [u8]) -> BitpackCursor from { arr } {
+    BitpackCursor { bit_cursor: 0u8, byte_cursor: 0u64, inner: arr }
+}
+
+/// Return the number of unread bits remaining in the cursor.
+pub fn BitpackCursor.remaining_bits(c: BitpackCursor) -> u64 {
+    if c.byte_cursor >= c.inner.len() {
+        return 0u64
+    }
+    let rem_bytes = c.inner.len() - c.byte_cursor
+    let total = std.u64.saturating_mul(rem_bytes, 8u64)
+    std.u64.saturating_sub(total, c.bit_cursor.to_u64())
+}
+
+pub fn BitpackCursor.read_u32(mut c: BitpackCursor) -> u32 fails { BitpackError } {
+    read_bits_u64(mut c, 32u8)?.to_u32()
+}
+
+pub fn BitpackCursor.read_u24(mut c: BitpackCursor) -> u32 fails { BitpackError } {
+    read_bits_u64(mut c, 24u8)?.to_u32()
+}
+
+pub fn BitpackCursor.read_u16(mut c: BitpackCursor) -> u16 fails { BitpackError } {
+    read_bits_u64(mut c, 16u8)?.to_u16()
+}
+
+pub fn BitpackCursor.read_u13(mut c: BitpackCursor) -> u16 fails { BitpackError } {
+    read_bits_u64(mut c, 13u8)?.to_u16()
+}
+
+pub fn BitpackCursor.read_u8(mut c: BitpackCursor) -> u8 fails { BitpackError } {
+    read_bits_u64(mut c, 8u8)?.to_u8()
+}
+
+pub fn BitpackCursor.read_u7(mut c: BitpackCursor) -> u8 fails { BitpackError } {
+    read_bits_u64(mut c, 7u8)?.to_u8()
+}
+
+pub fn BitpackCursor.read_u6(mut c: BitpackCursor) -> u8 fails { BitpackError } {
+    read_bits_u64(mut c, 6u8)?.to_u8()
+}
+
+pub fn BitpackCursor.read_u5(mut c: BitpackCursor) -> u8 fails { BitpackError } {
+    read_bits_u64(mut c, 5u8)?.to_u8()
+}
+
+pub fn BitpackCursor.read_u4(mut c: BitpackCursor) -> u8 fails { BitpackError } {
+    read_bits_u64(mut c, 4u8)?.to_u8()
+}
+
+pub fn BitpackCursor.read_u3(mut c: BitpackCursor) -> u8 fails { BitpackError } {
+    read_bits_u64(mut c, 3u8)?.to_u8()
+}
+
+pub fn BitpackCursor.read_u2(mut c: BitpackCursor) -> u8 fails { BitpackError } {
+    read_bits_u64(mut c, 2u8)?.to_u8()
+}
+
+pub fn BitpackCursor.read_u1(mut c: BitpackCursor) -> u8 fails { BitpackError } {
+    read_bits_u64(mut c, 1u8)?.to_u8()
+}
+
+pub fn BitpackCursor.read_bit_flag(mut c: BitpackCursor) -> bool fails { BitpackError } {
+    c.read_u1()? == 1u8
+}
+
+pub fn BitpackCursor.read_dyn_u8(mut c: BitpackCursor, bit_num: u8) -> u8 fails { BitpackError } {
+    assert bit_num <= 8u8
+    read_bits_u64(mut c, bit_num)?.to_u8()
+}
+
+pub fn BitpackCursor.read_dyn_u16(mut c: BitpackCursor, bit_num: u8) -> u16 fails { BitpackError } {
+    assert bit_num <= 16u8
+    read_bits_u64(mut c, bit_num)?.to_u16()
+}
+
+pub fn BitpackCursor.read_dyn_u32(mut c: BitpackCursor, bit_num: u8) -> u32 fails { BitpackError } {
+    assert bit_num <= 32u8
+    read_bits_u64(mut c, bit_num)?.to_u32()
+}
+
+pub fn BitpackCursor.read_dyn_u64(mut c: BitpackCursor, bit_num: u8) -> u64 fails { BitpackError } {
+    assert bit_num <= 64u8
+    read_bits_u64(mut c, bit_num)?
+}
+
+pub fn BitpackCursor.read_i32(mut c: BitpackCursor) -> i32 fails { BitpackError } {
+    read_bits_u64(mut c, 32u8)?.to_u32().to_i32()
+}
+
+pub fn BitpackCursor.read_i8(mut c: BitpackCursor) -> i8 fails { BitpackError } {
+    read_bits_u64(mut c, 8u8)?.to_u8().to_i8()
+}
+
+pub fn BitpackCursor.read_i7(mut c: BitpackCursor) -> i8 fails { BitpackError } {
+    sign_extend_i8(read_bits_u64(mut c, 7u8)?.to_u8(), 7u8)
+}
+
+pub fn BitpackCursor.read_dyn_i8(mut c: BitpackCursor, bit_num: u8) -> i8 fails { BitpackError } {
+    assert bit_num <= 8u8
+    sign_extend_i8(read_bits_u64(mut c, bit_num)?.to_u8(), bit_num)
+}
+
+pub fn BitpackCursor.read_dyn_i16(mut c: BitpackCursor, bit_num: u8) -> i16 fails { BitpackError } {
+    assert bit_num <= 16u8
+    sign_extend_i16(read_bits_u64(mut c, bit_num)?.to_u16(), bit_num)
+}
+
+pub fn BitpackCursor.read_dyn_i32(mut c: BitpackCursor, bit_num: u8) -> i32 fails { BitpackError } {
+    assert bit_num <= 32u8
+    sign_extend_i32(read_bits_u64(mut c, bit_num)?.to_u32(), bit_num)
+}
+
+/// Read a single floating-point number in the Vorbis `float32_unpack` format.
+pub fn BitpackCursor.read_f32(mut c: BitpackCursor) -> f32 fails { BitpackError } {
+    float32_unpack(c.read_u32()?)
+}
+
+/// Peek the next 8 unread bits without advancing the cursor.
+pub fn BitpackCursor.peek_u8(c: BitpackCursor) -> u8 fails { BitpackError } {
+    let bc = c.bit_cursor
+    if bc == 0u8 {
+        if c.byte_cursor >= c.inner.len() {
+            fail .EndOfPacket
+        }
+        return c.inner[c.byte_cursor]
+    }
+    if c.byte_cursor >= c.inner.len() || c.inner.len() - c.byte_cursor < 2u64 {
+        fail .EndOfPacket
+    }
+    let lo = c.inner[c.byte_cursor] >> bc
+    let hi = (c.inner[c.byte_cursor + 1u64] & mask_bits(bc)) << (8u8 - bc)
+    lo | hi
+}
+
+/// Advance the cursor by `bit_num` bits (`0..=8`).
+pub fn BitpackCursor.advance_dyn_u8(mut c: BitpackCursor, bit_num: u8) {
+    if bit_num == 0u8 {
+        return
+    }
+    assert bit_num <= 8u8
+    let total = c.bit_cursor + bit_num
+    c.byte_cursor += (total >> 3u8).to_u64()
+    c.bit_cursor = total & 7u8
+}
+
+/// Read a single Huffman codeword using `tree`.
+pub fn BitpackCursor.read_huffman(mut c: BitpackCursor, tree: VorbisHuffmanTree) -> u32 fails { BitpackError } {
+    if tree.is_empty() {
+        fail .EndOfPacket
+    }
+    let it = match (try c.peek_u8()) {
+        .Ok(data) => match tree.lookup_peeked_data(8u8, data.to_u32()) {
+            .Iter(advance, iter) => {
+                c.advance_dyn_u8(advance)
+                iter
+            }
+            .PayloadFound(advance, payload) => {
+                c.advance_dyn_u8(advance)
+                return payload
+            }
+        }
+        .Err(_) => tree.iter()
+    }
+    while true {
+        let b = c.read_bit_flag()?
+        if it.next(b) is .Some(v) {
+            return v
+        }
+    }
+    fail .EndOfPacket
+}

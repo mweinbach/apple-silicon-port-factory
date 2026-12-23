@@ -1,0 +1,26 @@
+namespace wwise_vorbis.pcm
+
+// Little-endian PCM16 (`fmt ` tag `0x0001` / `0xFFFE`) decoder for Wwise `.wem` buffers.
+
+/// Decode little-endian 16-bit signed PCM from `wem`'s `data` chunk into interleaved `f32`
+/// samples normalized by `1 / 32768.0`.
+///
+/// Prefetch-truncated `data` chunks are clamped to `buf.len()`, and any trailing odd byte
+/// is ignored (matching `chunks_exact(2)`).
+pub fn decode_pcm16(buf: [u8], wem: wwise_format.wem.Wem) -> Vec<f32> fails { wwise_vorbis.CodecError } {
+    if wem.bits_per_sample != 16u16 {
+        fail .UnsupportedCodec { detail: "PCM with ${wem.bits_per_sample} bits not supported" }
+    }
+    if wem.data.offset > buf.len() {
+        fail .Truncated { detail: "PCM data offset out of range" }
+    }
+    let end = std.num.min(std.u64.saturating_add(wem.data.offset, wem.data.size), buf.len())
+    let data = buf[wem.data.offset..end]
+    let count = data.len() >> 1
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let sample = std.bytes.load_u16_le(data, i << 1).to_i16()
+        out.push(sample.to_f32() / 32768.0f32)
+    }
+    out
+}

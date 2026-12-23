@@ -1,0 +1,541 @@
+namespace wwise_vorbis.vorbis
+
+// Unit tests for `wwise_vorbis.vorbis`.
+//
+// End-to-end streaming tests construct a tiny original 4-entry, 2-dimensional packed
+// codebook on the fly using `BitWriter` (zero third-party codebook bytes), matching the
+// structure of `crates/wwise-audio/src/codec/vorbis.rs` tests even while
+// `wwise_vorbis.codebooks.AVAILABLE == false`.
+
+/// Construct a tiny original packed Wwise codebook (dims=2, entries=4, unordered,
+/// dense, codeword_length_bits=2, all 4 lengths=2, lookup_type=1, min=-1.0, delta=1.0,
+/// value_bits=2, multiplicands=[0, 2]).
+priv fn build_synthetic_packed_codebook() -> Vec<u8> {
+    let w = wwise_vorbis.bits.BitWriter.new()
+    w.put(4u32, 2u32) // dimensions = 2 (divides 16)
+    w.put(14u32, 4u32) // entries = 4
+    w.put(1u32, 0u32) // ordered = false
+    w.put(3u32, 2u32) // cwl_len = 2 (1..=5)
+    w.put(1u32, 0u32) // sparse = false
+    // Stored length is (actual - 1) = 1 -> four 2-bit codewords (00, 01, 10, 11).
+    for _ in 0u32..4u32 {
+        w.put(2u32, 1u32)
+    }
+    w.put(1u32, 1u32) // lookup_type = 1
+    // Vorbis float32_unpack: 1611661312 == +1.0, 3759144960 == -1.0.
+    w.put(32u32, 3759144960u32) // min = -1.0
+    w.put(32u32, 1611661312u32) // delta = +1.0
+    w.put(4u32, 1u32) // value_length = 1 -> 2 bits per multiplicand
+    w.put(1u32, 0u32) // sequence_p = false
+    // quantvals(entries=4, dims=2) = 2 -> vectors (-1,-1), (1,-1), (-1,1), (1,1).
+    w.put(2u32, 0u32)
+    w.put(2u32, 2u32)
+    let bit_len = w.bit_len()
+    let bytes = w.finish()
+    // ww2ogg convention: if the last byte was completely filled, append a trailing 0 byte
+    // so `iw.pos() / 8 + 1 == cb.len()`.
+    if (bit_len & 7u64) == 0u64 {
+        bytes.push(0u8)
+    }
+    bytes
+}
+
+priv fn build_minimal_wsetup(cb_id: u32, two_modes: bool) -> Vec<u8> {
+    let w = wwise_vorbis.bits.BitWriter.new()
+    w.put(8u32, 0u32) // codebook_count = 1
+    w.put(10u32, cb_id)
+    // 1 floor1 with 1 partition whose single post uses unused book (-1).
+    w.put(6u32, 0u32) // floor_count = 1
+    w.put(5u32, 1u32) // partitions = 1
+    w.put(4u32, 0u32) // class_list[0] = 0
+    w.put(3u32, 0u32) // class_dim = 1
+    w.put(2u32, 0u32) // subclasses = 0
+    w.put(8u32, 0u32) // book_plus1 = 0 (unused)
+    w.put(2u32, 0u32) // mult = 1 (range 256 -> 8 bits per endpoint)
+    w.put(4u32, 4u32) // rangebits = 4
+    w.put(4u32, 8u32) // x_list[2] = 8
+    // 1 residue (type 0), begin=0, end=16, partition_size=16, classifications=1, cascade=0x01.
+    w.put(6u32, 0u32)
+    w.put(2u32, 0u32)
+    w.put(24u32, 0u32)
+    w.put(24u32, 16u32)
+    w.put(24u32, 15u32)
+    w.put(6u32, 0u32)
+    w.put(8u32, 0u32)
+    w.put(3u32, 1u32)
+    w.put(1u32, 0u32)
+    w.put(8u32, 0u32)
+    // 1 mapping (type 0, 1 submap, no coupling).
+    w.put(6u32, 0u32)
+    w.put(1u32, 0u32)
+    w.put(1u32, 0u32)
+    w.put(2u32, 0u32)
+    w.put(8u32, 0u32)
+    w.put(8u32, 0u32)
+    w.put(8u32, 0u32)
+    if two_modes {
+        w.put(6u32, 1u32)
+        w.put(1u32, 0u32)
+        w.put(8u32, 0u32)
+        w.put(1u32, 1u32)
+        w.put(8u32, 0u32)
+    } else {
+        w.put(6u32, 0u32)
+        w.put(1u32, 0u32)
+        w.put(8u32, 0u32)
+    }
+    w.finish()
+}
+
+priv fn lcg_next(s: u32, inc: u32) -> u32 {
+    std.u32.wrapping_add(std.u32.wrapping_mul(s, 1_664_525u32), inc)
+}
+
+priv fn build_audio_packet(channels: u16, modified: bool, two_modes: bool, mode: u32, seed: u32) -> Vec<u8> {
+    let w = wwise_vorbis.bits.BitWriter.new()
+    if !modified {
+        w.put(1u32, 0u32)
+    }
+    if two_modes {
+        w.put(1u32, mode & 1u32)
+    }
+    let s = lcg_next(seed, 1_013_904_223u32)
+    for c in 0u32..channels.to_u32() {
+        s = lcg_next(s, 1_013_904_223u32 ^ c)
+        let y0 = 175u32 + ((s >> 16u32) % 55u32)
+        s = lcg_next(s, 1_013_904_223u32)
+        let y1 = 160u32 + ((s >> 16u32) % 60u32)
+        w.put(1u32, 1u32)
+        w.put(8u32, y0)
+        w.put(8u32, y1)
+    }
+    for _ in 0u32..24u32 {
+        s = lcg_next(s, 1_013_904_223u32)
+        w.put(8u32, (s >> 24u32) & 0xFFu32)
+    }
+    w.finish()
+}
+
+priv fn build_synthetic_vorbis_wem(
+    cb_id: u32,
+    channels: u16,
+    sample_rate: u32,
+    bs0_exp: u8,
+    bs1_exp: u8,
+    modes: [u32],
+    num_samples_override: Option<u32>,
+    loop_points: Option<(u32, u32)>,
+    akd_gain: Option<f32>
+) -> Vec<u8> {
+    let modified = bs0_exp != bs1_exp
+    let two_modes = modified
+    let wsetup = build_minimal_wsetup(cb_id, two_modes)
+
+    let data = std.bytes.Bytes.new()
+    data.push_u16_le(wsetup.len().to_u16())
+    data.push_bytes(wsetup.view_of())
+    let audio_offset = data.len().to_u32()
+
+    let raw_samples: u64 = 0u64
+    for i in 0u64..modes.len() {
+        let m = if two_modes { modes[i] & 1u32 } else { 0u32 }
+        let pkt = build_audio_packet(channels, modified, two_modes, m, (i.to_u32() + 1u32) * 97u32 + 13u32)
+        data.push_u16_le(pkt.len().to_u16())
+        data.push_bytes(pkt.view_of())
+        if i > 0u64 {
+            let prev_bf = two_modes && (modes[i - 1u64] & 1u32) != 0u32
+            let cur_bf = two_modes && (modes[i] & 1u32) != 0u32
+            let next_bf = if two_modes && i + 1u64 < modes.len() {
+                (modes[i + 1u64] & 1u32) != 0u32
+            } else {
+                false
+            }
+            raw_samples += decoded_packet_samples(bs0_exp, bs1_exp, modified, prev_bf, cur_bf, next_bf)
+        }
+    }
+    let num_samples = num_samples_override ?? raw_samples.to_u32()
+
+    let fmt: [u8; 0x42] = [0u8; 0x42]
+    std.bytes.store_u16_le_slice(mut fmt, 0x00u64, 0xFFFFu16)
+    std.bytes.store_u16_le_slice(mut fmt, 0x02u64, channels)
+    std.bytes.store_u32_le_slice(mut fmt, 0x04u64, sample_rate)
+    std.bytes.store_u16_le_slice(mut fmt, 0x10u64, 0x0030u16)
+    let mask: u32 = if channels == 1u16 { 0x0004u32 } else { 0x0003u32 }
+    let layout_raw = channels.to_u32() | (1u32 << 8u32) | (mask << 12u32)
+    std.bytes.store_u32_le_slice(mut fmt, 0x14u64, layout_raw)
+    std.bytes.store_u32_le_slice(mut fmt, 0x18u64, num_samples)
+    std.bytes.store_u32_le_slice(mut fmt, 0x28u64, 0u32)
+    std.bytes.store_u32_le_slice(mut fmt, 0x2cu64, audio_offset)
+    fmt[0x40] = bs0_exp
+    fmt[0x41] = bs1_exp
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(0u32)
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    out.push_u32_le(0x42u32)
+    out.push_bytes(fmt)
+    if loop_points is .Some(lp) {
+        let smpl: [u8; 0x3C] = [0u8; 0x3C]
+        std.bytes.store_u32_le_slice(mut smpl, 0x1cu64, 1u32)
+        std.bytes.store_u32_le_slice(mut smpl, 0x28u64, 0u32)
+        std.bytes.store_u32_le_slice(mut smpl, 0x2cu64, lp.0)
+        std.bytes.store_u32_le_slice(mut smpl, 0x30u64, std.u32.saturating_sub(lp.1, 1u32))
+        out.push_bytes(b"smpl")
+        out.push_u32_le(0x3Cu32)
+        out.push_bytes(smpl)
+    }
+    if akd_gain is .Some(g) {
+        out.push_bytes(b"akd ")
+        out.push_u32_le(16u32)
+        out.push_u32_le(std.f32.to_bits(g))
+        out.push_u32_le(std.f32.to_bits(1.0f32))
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+    }
+    out.push_bytes(b"data")
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data.view_of())
+    let vec = std.bytes.Bytes.into_vec(move out)
+    let riff_size = (vec.len() - 8u64).to_u32()
+    let hdr_slot = vec.slice_mut(4u64, 8u64)
+    std.bytes.store_u32_le_slice(mut hdr_slot, 0u64, riff_size)
+    vec
+}
+
+priv fn assert_samples_bit_exact(got: [f32], want: [f32]) {
+    assert got.len() == want.len()
+    for i in 0u64..got.len() {
+        assert std.f32.to_bits(got[i]) == std.f32.to_bits(want[i])
+    }
+}
+
+priv fn resolve_synthetic(lib: CodebookLibrary, id: u32) -> Option<Vec<u8>> {
+    if lib == .AoTuV603 && id == 7u32 {
+        .Some(build_synthetic_packed_codebook())
+    } else {
+        .None
+    }
+}
+
+test "vorbis default stub reports CodebooksUnavailable honestly" {
+    assert !wwise_vorbis.codebooks.AVAILABLE
+    assert wwise_vorbis.codebooks.lookup_standard(0u32).is_none()
+    assert wwise_vorbis.codebooks.lookup_aotuv603(7u32).is_none()
+
+    let wem_bytes = build_synthetic_vorbis_wem(7u32, 1u16, 48_000u32, 6u8, 6u8, [0u32, 0u32], .None, .None, .None)
+    let wem = wwise_format.wem.Wem.parse(wem_bytes.view_of())?
+    assert (try rebuild_setup([0u8, 0u8], 1u32, .AoTuV603)) is .Err(.CodebooksUnavailable)
+    assert (try WwiseVorbisDecoder.new(wem_bytes.view_of(), wem)) is .Err(.CodebooksUnavailable)
+    assert (try VorbisStreamSource.new(wem_bytes.clone(), wem)) is .Err(.CodebooksUnavailable)
+    assert (try VorbisStream.new(wem_bytes.clone())) is .Err(.CodebooksUnavailable)
+    assert (try wwise_vorbis.decode_wem(wem_bytes.view_of())) is .Err(.CodebooksUnavailable)
+}
+
+test "vorbis build_ident default_floor parse_floor_synthesis and rebuild_codebook" {
+    assert default_floor() == .AkAvx2
+    assert parse_floor_synthesis("libvorbis") == .Libvorbis
+    assert parse_floor_synthesis("vorbis") == .Libvorbis
+    assert parse_floor_synthesis("spec") == .Libvorbis
+    assert parse_floor_synthesis("ak") == .AkAvx2
+    assert parse_floor_synthesis("") == .AkAvx2
+
+    let ident_bytes = build_ident(2u8, 48_000u32, 8u8, 11u8)
+    assert ident_bytes.len() == 30u64
+    let ident = wwise_vorbis.lewton.header.read_header_ident(ident_bytes.view_of())?
+    assert ident.audio_channels == 2u8
+    assert ident.audio_sample_rate == 48_000u32
+    assert ident.blocksize_0 == 8u8
+    assert ident.blocksize_1 == 11u8
+
+    // Valid synthetic codebook rebuilds cleanly.
+    let cb = build_synthetic_packed_codebook()
+    let ow = wwise_vorbis.bits.BitWriter.new()
+    rebuild_codebook(mut ow, cb.view_of())?
+    let rebuilt = ow.finish()
+    assert rebuilt[0] == 0x42u8 && rebuilt[1] == 0x43u8 && rebuilt[2] == 0x56u8 // "BCV"
+
+    // Extra trailing byte -> InvalidSetup (size mismatch).
+    let bad_len = cb.clone()
+    bad_len.push(0u8)
+    let ow2 = wwise_vorbis.bits.BitWriter.new()
+    assert (try rebuild_codebook(mut ow2, bad_len.view_of())) is .Err(.InvalidSetup { .. })
+
+    // Truncated codebook -> Truncated.
+    let ow3 = wwise_vorbis.bits.BitWriter.new()
+    assert (try rebuild_codebook(mut ow3, [0x01u8])) is .Err(.Truncated { .. })
+
+    // Ordered lookup_type=0 codebook rebuilds cleanly.
+    let ord = wwise_vorbis.bits.BitWriter.new()
+    ord.put(4u32, 1u32) // dims = 1
+    ord.put(14u32, 2u32) // entries = 2
+    ord.put(1u32, 1u32) // ordered = true
+    ord.put(5u32, 0u32) // initial_length = 1
+    ord.put(2u32, 2u32) // count = 2 (ilog(2) = 2)
+    ord.put(1u32, 0u32) // lookup_type = 0
+    let ord_bits = ord.bit_len()
+    let ord_bytes = ord.finish()
+    if (ord_bits & 7u64) == 0u64 {
+        ord_bytes.push(0u8)
+    }
+    let ow4 = wwise_vorbis.bits.BitWriter.new()
+    rebuild_codebook(mut ow4, ord_bytes.view_of())?
+}
+
+test "vorbis stream matches full decode chunks skip seek and loop with synthetic codebook" {
+    let pattern: [u32; 14] = [0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0, 1]
+    let modes: Vec<u32> = Vec.with_capacity(140u64)
+    for i in 0u64..140u64 {
+        modes.push(pattern[i % 14u64])
+    }
+    let wem_full = build_synthetic_vorbis_wem(7u32, 2u16, 48_000u32, 6u8, 8u8, modes.view_of(), .None, .None, .Some(1.0f32))
+    let full_parsed = wwise_format.wem.Wem.parse(wem_full.view_of())?
+    let .Some(fv) = full_parsed.vorbis else {
+        assert false
+        return
+    }
+    let raw_frames = fv.num_samples
+    let trimmed_frames = raw_frames - 37u32
+    let trimmed_u64 = trimmed_frames.to_u64()
+    let loop_start = 1337u32
+    let loop_end = raw_frames - 500u32
+    let wem_bytes = build_synthetic_vorbis_wem(
+        7u32,
+        2u16,
+        48_000u32,
+        6u8,
+        8u8,
+        modes.view_of(),
+        .Some(trimmed_frames),
+        .Some((loop_start, loop_end)),
+        .Some(1.25f32)
+    )
+    let wem = wwise_format.wem.Wem.parse(wem_bytes.view_of())?
+
+    let floors: [wwise_vorbis.lewton.audio.FloorSynthesis; 2] = [.AkAvx2, .Libvorbis]
+    for fi in 0u64..2u64 {
+        let floor = floors[fi]
+        let dec = new_decoder_with(wem_bytes.view_of(), wem, resolve_synthetic)?
+        dec.floor = floor
+        assert dec.library == .AoTuV603
+        let reference = dec.decode_all()?
+        assert reference.len() == trimmed_u64 * 2u64
+        let peak: f32 = 0.0f32
+        for i in 0u64..reference.len() {
+            assert std.f32.is_finite(reference[i])
+            let a = std.f32.abs(reference[i])
+            if a > peak { peak = a }
+        }
+        assert peak > 1.0e-4f32
+
+        let stream = new_stream_with(wem_bytes.clone(), floor, resolve_synthetic)?
+        assert stream.sample_rate() == 48_000u32
+        assert stream.channels() == 2u16
+        assert stream.total_frames() == trimmed_u64
+        assert stream.loop_points() == .Some((loop_start, loop_end))
+        assert stream.akd_gain() == 1.25f32
+        assert stream.floor() == floor
+
+        // 1. Chunked interleaved reads with odd sizes.
+        let chunk_sizes: [u64; 4] = [1u64, 7u64, 137u64, 1024u64]
+        for ci in 0u64..4u64 {
+            let chunk_frames = chunk_sizes[ci]
+            stream.reset()
+            assert stream.position() == 0u64
+            let got: Vec<f32> = Vec.with_capacity(reference.len())
+            let buf: Vec<f32> = Vec.filled(chunk_frames * 2u64, 0.0f32)
+            while true {
+                let n = stream.pull(mut buf.slice_mut(0u64, chunk_frames * 2u64))?
+                if n == 0u64 {
+                    break
+                }
+                for k in 0u64..(n * 2u64) {
+                    got.push(buf[k])
+                }
+            }
+            assert stream.is_eof()
+            assert stream.position() == trimmed_u64
+            assert_samples_bit_exact(got.view_of(), reference.view_of())
+        }
+
+        // 2. Mixed-size planar reads across packet boundaries.
+        stream.reset()
+        let planar_out: Vec<Vec<f32>> = [Vec.filled(trimmed_u64, 0.0f32), Vec.filled(trimmed_u64, 0.0f32)]
+        let off: u64 = 0u64
+        let p_sizes: [u64; 8] = [1u64, 7u64, 137u64, 1024u64, 3u64, 65u64, 512u64, 19u64]
+        let pi: u64 = 0u64
+        while off < trimmed_u64 {
+            let sz = std.num.min(p_sizes[pi % 8u64], trimmed_u64 - off)
+            let n = stream.pull_planar(mut planar_out.slice_mut(0u64, 2u64), off, sz)?
+            assert n > 0u64
+            off += n
+            pi += 1u64
+        }
+        let interleaved: Vec<f32> = Vec.with_capacity(reference.len())
+        for f in 0u64..trimmed_u64 {
+            interleaved.push(planar_out[0][f])
+            interleaved.push(planar_out[1][f])
+        }
+        assert_samples_bit_exact(interleaved.view_of(), reference.view_of())
+
+        // 3. Random/backward/forward/in-packet seeks crossing checkpoint stride.
+        let targets: [u64; 15] = [
+            0u64, 1u64, 31u64, 32u64, 33u64, 137u64, loop_start.to_u64(),
+            5000u64, 5010u64, 5002u64, trimmed_u64 - 1u64, trimmed_u64 - 200u64,
+            4096u64, trimmed_u64, trimmed_u64 + 50u64,
+        ]
+        for ti in 0u64..15u64 {
+            let target = targets[ti]
+            stream.seek(target)?
+            let clamped = std.num.min(target, trimmed_u64)
+            assert stream.position() == clamped
+            let buf: Vec<f32> = Vec.filled(311u64 * 2u64, 0.0f32)
+            let n = stream.pull(mut buf.slice_mut(0u64, 311u64 * 2u64))?
+            let want_n = std.num.min(311u64, trimmed_u64 - clamped)
+            assert n == want_n
+            assert_samples_bit_exact(
+                buf.view_of()[0u64..n * 2u64],
+                reference.view_of()[clamped * 2u64..(clamped + want_n) * 2u64]
+            )
+        }
+
+        // 4. advance() / skip().
+        stream.reset()
+        let cursor: u64 = 0u64
+        let skips: [u64; 7] = [5u64, 13u64, 180u64, 3500u64, 1u64, 2000u64, 100_000u64]
+        for si in 0u64..7u64 {
+            let skip_n = skips[si]
+            let skipped = stream.advance(skip_n)?
+            let want_skip = std.num.min(skip_n, trimmed_u64 - cursor)
+            assert skipped == want_skip
+            cursor += skipped
+            assert stream.position() == cursor
+            let buf: Vec<f32> = Vec.filled(43u64 * 2u64, 0.0f32)
+            let n = stream.pull(mut buf.slice_mut(0u64, 43u64 * 2u64))?
+            let want_n = std.num.min(43u64, trimmed_u64 - cursor)
+            assert_samples_bit_exact(
+                buf.view_of()[0u64..n * 2u64],
+                reference.view_of()[cursor * 2u64..(cursor + want_n) * 2u64]
+            )
+            cursor += n
+        }
+
+        // 5. Looping via pull_looped across 3 full iterations.
+        stream.reset()
+        let ls = loop_start.to_u64()
+        let le = loop_end.to_u64()
+        let loop_len = le - ls
+        let total_want = le + loop_len * 2u64 + 123u64
+        let got_loop: Vec<f32> = Vec.with_capacity(total_want * 2u64)
+        let rem = total_want
+        let l_sizes: [u64; 4] = [137u64, 1u64, 7u64, 1024u64]
+        let li: u64 = 0u64
+        while rem > 0u64 {
+            let take = std.num.min(l_sizes[li % 4u64], rem)
+            let buf: Vec<f32> = Vec.filled(take * 2u64, 0.0f32)
+            let n = stream.pull_looped(mut buf.slice_mut(0u64, take * 2u64), ls, le)?
+            assert n == take
+            for k in 0u64..(n * 2u64) {
+                got_loop.push(buf[k])
+            }
+            rem -= n
+            li += 1u64
+        }
+        let want_loop: Vec<f32> = Vec.with_capacity(total_want * 2u64)
+        let src_f: u64 = 0u64
+        for _ in 0u64..total_want {
+            want_loop.push(reference[src_f * 2u64])
+            want_loop.push(reference[src_f * 2u64 + 1u64])
+            src_f += 1u64
+            if src_f == le {
+                src_f = ls
+            }
+        }
+        assert_samples_bit_exact(got_loop.view_of(), want_loop.view_of())
+    }
+}
+
+test "vorbis unmodified packets shared cursors peek_buffered and threshold" {
+    let modes: Vec<u32> = Vec.filled(40u64, 0u32)
+    let bytes = build_synthetic_vorbis_wem(7u32, 1u16, 44_100u32, 7u8, 7u8, modes.view_of(), .None, .None, .None)
+    let wem = wwise_format.wem.Wem.parse(bytes.view_of())?
+    assert !should_stream_vorbis(wem)
+
+    // Decoder fallback check (AoTuV603 vs Standard).
+    let dec = new_decoder_with(bytes.view_of(), wem, resolve_synthetic)?
+    let reference = dec.decode_all()?
+
+    let source = new_stream_source_with(bytes.clone(), wem, resolve_synthetic)?
+    let c1 = source.open_cursor(default_floor())
+    let c2 = source.open_cursor(default_floor())
+
+    // Sequential read on cursor 1 via pull.
+    let got: Vec<f32> = []
+    let buf: [f32; 17] = [0.0f32; 17]
+    while true {
+        let n = c1.pull(source, mut buf)?
+        if n == 0u64 {
+            break
+        }
+        for i in 0u64..n {
+            got.push(buf[i])
+        }
+    }
+    assert_samples_bit_exact(got.view_of(), reference.view_of())
+
+    // Independent peek_buffered + consume on cursor 2.
+    let got2: Vec<f32> = []
+    while true {
+        let peeked = c2.peek_buffered(source)?
+        if peeked.1 == peeked.2 {
+            break
+        }
+        let avail = peeked.2 - peeked.1
+        let take = std.num.min(avail, 11u64)
+        for i in 0u64..take {
+            got2.push(peeked.0[0][peeked.1 + i])
+        }
+        c2.consume(take)
+    }
+    assert_samples_bit_exact(got2.view_of(), reference.view_of())
+
+    // Seek on cursor 1.
+    c1.seek(source, 700u64)?
+    let tail: Vec<f32> = Vec.filled(250u64, 0.0f32)
+    let n = c1.pull(source, mut tail.slice_mut(0u64, 250u64))?
+    assert_samples_bit_exact(tail.view_of()[0u64..n], reference.view_of()[700u64..700u64 + n])
+
+    // Large stereo track exceeds threshold unless truncated.
+    let large_wem = build_synthetic_vorbis_wem(
+        7u32,
+        2u16,
+        48_000u32,
+        7u8,
+        7u8,
+        [0u32],
+        .Some((STREAM_VORBIS_FRAME_THRESHOLD + 1u64).to_u32()),
+        .None,
+        .None
+    )
+    let parsed_large = wwise_format.wem.Wem.parse(large_wem.view_of())?
+    assert should_stream_vorbis(parsed_large)
+    parsed_large.truncated = true
+    assert !should_stream_vorbis(parsed_large)
+}
+
+test "vorbis setup falls back from AoTuV603 to Standard library" {
+    let modes: [u32; 4] = [0, 0, 0, 0]
+    let bytes = build_synthetic_vorbis_wem(12u32, 1u16, 48_000u32, 6u8, 6u8, modes, .None, .None, .None)
+    let wem = wwise_format.wem.Wem.parse(bytes.view_of())?
+    let dec = new_decoder_with(bytes.view_of(), wem, { lib, id =>
+        if lib == .Standard && id == 12u32 {
+            .Some(build_synthetic_packed_codebook())
+        } else {
+            .None
+        }
+    })?
+    assert dec.library == .Standard
+    let samples = dec.decode_all()?
+    assert samples.len() == (wem.num_samples() ?? 0u32)
+}

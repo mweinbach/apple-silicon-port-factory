@@ -1,0 +1,76 @@
+namespace wwise_vorbis
+
+// Decoders for Wwise `.wem` audio codecs (PCM16 and stripped-header Wwise Vorbis).
+
+/// Typed error returned by `wwise_vorbis` decoders, setup rebuilders, and streams.
+@derive(Eq, Show)
+pub enum CodecError {
+    /// Underlying WEM container parsing error from `wwise_format`.
+    Format(wwise_format.WwiseFormatError)
+    /// Wwise Vorbis codebook tables are not compiled in (`codebooks.AVAILABLE == false`).
+    CodebooksUnavailable
+    /// Requested packed codebook ID was not found in the selected codebook library.
+    UnknownCodebook { id: u32 }
+    /// Valid container uses a codec or sample bit depth not implemented here.
+    UnsupportedCodec { detail: str }
+    /// Bitstream or header ended unexpectedly before required bytes or bits were available.
+    Truncated { detail: str }
+    /// Invalid packed codebook, setup header, or Wwise Vorbis stream structure.
+    InvalidSetup { detail: str }
+    /// Error from the Vorbis I header decoder (`lewton.header`).
+    Header(lewton.header.HeaderReadError)
+    /// Error from the Vorbis I audio packet decoder (`lewton.audio`).
+    Audio(lewton.audio.AudioReadError)
+    /// Invalid audio packet mode index in modified Wwise packet framing.
+    InvalidMode { mode: u32 }
+    /// Neither aoTuV 6.03 nor standard codebook library rebuilt a valid setup header.
+    SetupRebuildFailed { detail: str }
+    /// Arithmetic overflow while computing container offsets or sample counts.
+    Overflow { detail: str }
+}
+
+/// Decoded PCM audio, interleaved `f32` nominally in `[-1.0, 1.0]`.
+pub struct Decoded {
+    pub channels: u16
+    pub sample_rate: u32
+    pub samples: Vec<f32>
+    pub detail: str
+}
+
+/// Decode a complete (or prefetch-truncated) `.wem` buffer using `vorbis.default_floor()`.
+pub fn decode_wem(buf: [u8]) -> Decoded fails { CodecError } {
+    decode_wem_with(buf, vorbis.default_floor())?
+}
+
+/// Decode a complete (or prefetch-truncated) `.wem` buffer with an explicit Vorbis floor1 synthesis.
+pub fn decode_wem_with(buf: [u8], floor: lewton.audio.FloorSynthesis) -> Decoded fails { CodecError } {
+    let wem = try {
+        wwise_format.wem.Wem.parse(buf)?
+    } catch {
+        e => fail .Format(e)
+    }
+    match wem.codec {
+        .Vorbis => {
+            let dec = vorbis.WwiseVorbisDecoder.new(buf, wem)?
+            dec.floor = floor
+            let lib = dec.library
+            let samples = dec.decode_all()?
+            Decoded {
+                channels: wem.channels
+                sample_rate: wem.sample_rate
+                samples
+                detail: "Wwise Vorbis, codebooks ${lib}, floor ${floor}"
+            }
+        }
+        .Pcm => {
+            let samples = pcm.decode_pcm16(buf, wem)?
+            Decoded {
+                channels: wem.channels
+                sample_rate: wem.sample_rate
+                samples
+                detail: "PCM16"
+            }
+        }
+        other => fail .UnsupportedCodec { detail: "codec ${other.name()} not implemented" }
+    }
+}

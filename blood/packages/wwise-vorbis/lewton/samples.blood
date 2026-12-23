@@ -1,0 +1,137 @@
+namespace wwise_vorbis.lewton.samples
+
+// Vorbis decoder ported from lewton 0.10.2.
+//
+// Copyright (c) 2019 est31 <MTest31@outlook.com>
+// and contributors. All rights reserved.
+// Licensed under MIT license, or Apache 2 license,
+// at your option. Please see the LICENSE file
+// attached to this source distribution for details.
+//
+// Traits and containers for decoded Vorbis sample formats.
+
+/// Trait representing a single decoded audio sample.
+pub trait Sample {
+    fn from_float(fl: f32) -> Self;
+}
+
+impl Sample for f32 {
+    fn from_float(fl: f32) -> f32 {
+        fl
+    }
+}
+
+/// Convert a single `f32` sample to `i16` matching lewton's clamping (`fl * 32768.0`).
+pub fn f32_to_i16_sample(fl: f32) -> i16 {
+    let scaled = fl * 32768.0f32
+    if scaled > 32767.0f32 {
+        32767i16
+    } else if scaled < -32768.0f32 {
+        -32768i16
+    } else {
+        scaled.to_i16()
+    }
+}
+
+impl Sample for i16 {
+    fn from_float(fl: f32) -> i16 {
+        f32_to_i16_sample(fl)
+    }
+}
+
+/// Trait for a decoded packet of multi-channel samples.
+pub trait Samples {
+    fn num_samples(s: Self) -> u64;
+    fn truncate(mut s: Self, limit: u64);
+    fn from_floats(move floats: Vec<Vec<f32>>) -> Self;
+}
+
+/// A packet of multi-channel interleaved samples.
+pub struct InterleavedSamples<S: Sample> {
+    pub samples: Vec<S>
+    pub channel_count: u64
+}
+
+pub fn InterleavedSamples.from_planar<S: Sample>(floats: Vec<Vec<f32>>) -> InterleavedSamples<S> {
+    let channel_count = floats.len()
+    assert channel_count > 0
+    let len = floats[0].len()
+    let samples: Vec<S> = Vec.with_capacity(len * channel_count)
+    if channel_count == 1 {
+        let ch0 = floats[0].view_of()
+        for i in 0u64..len {
+            samples.push(S.from_float(ch0[i]))
+        }
+    } else {
+        for i in 0u64..len {
+            for c in 0u64..channel_count {
+                samples.push(S.from_float(floats[c][i]))
+            }
+        }
+    }
+    InterleavedSamples { samples, channel_count }
+}
+
+impl<S: Sample> Samples for InterleavedSamples<S> {
+    fn num_samples(s: InterleavedSamples<S>) -> u64 {
+        if s.channel_count == 0 {
+            0
+        } else {
+            s.samples.len() / s.channel_count
+        }
+    }
+
+    fn truncate(mut s: InterleavedSamples<S>, limit: u64) {
+        s.samples.truncate(std.u64.saturating_mul(limit, s.channel_count))
+    }
+
+    fn from_floats(move floats: Vec<Vec<f32>>) -> InterleavedSamples<S> {
+        InterleavedSamples.from_planar(floats)
+    }
+}
+
+/// Convert planar `f32` channels to planar `i16` channels.
+pub fn planar_f32_to_i16(floats: Vec<Vec<f32>>) -> Vec<Vec<i16>> {
+    let out: Vec<Vec<i16>> = Vec.with_capacity(floats.len())
+    for c in 0u64..floats.len() {
+        let src = floats[c].view_of()
+        let dst: Vec<i16> = Vec.with_capacity(src.len())
+        for i in 0u64..src.len() {
+            dst.push(f32_to_i16_sample(src[i]))
+        }
+        out.push(move dst)
+    }
+    out
+}
+
+/// Convert planar `f32` channels to planar `S` channels via `Sample.from_float`.
+pub fn planar_from_floats<S: Sample>(floats: Vec<Vec<f32>>) -> Vec<Vec<S>> {
+    let out: Vec<Vec<S>> = Vec.with_capacity(floats.len())
+    for c in 0u64..floats.len() {
+        let src = floats[c].view_of()
+        let dst: Vec<S> = Vec.with_capacity(src.len())
+        for i in 0u64..src.len() {
+            dst.push(S.from_float(src[i]))
+        }
+        out.push(move dst)
+    }
+    out
+}
+
+impl<S: Sample> Samples for Vec<Vec<S>> {
+    fn num_samples(s: Vec<Vec<S>>) -> u64 {
+        if s.is_empty() { 0 } else { s[0].len() }
+    }
+
+    fn truncate(mut s: Vec<Vec<S>>, limit: u64) {
+        for c in 0u64..s.len() {
+            if limit < s[c].len() {
+                s[c].truncate(limit)
+            }
+        }
+    }
+
+    fn from_floats(move floats: Vec<Vec<f32>>) -> Vec<Vec<S>> {
+        planar_from_floats(floats)
+    }
+}

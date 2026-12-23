@@ -1,0 +1,37 @@
+namespace wwise_vorbis.lewton.ak_floor
+
+// Unit tests for `wwise_vorbis.lewton.ak_floor`.
+
+test "ak_floor rcpps matches measured points and accuracy bound" {
+    assert std.f32.to_bits(rcpps(1.0f32)) == 0x3f7f_f000u32
+    assert std.f32.to_bits(rcpps(2.0f32)) == 0x3eff_f000u32
+    assert std.f32.to_bits(rcpps(0.5f32)) == 0x3fff_f000u32
+    assert std.f32.to_bits(rcpps(-1.0f32)) == 0xbf7f_f000u32
+    assert std.f32.to_bits(rcpps(std.f32.from_bits(0x3fff_ffffu32))) == 0x3f00_0800u32
+    assert std.f32.is_infinite(rcpps(0.0f32))
+    assert std.f32.to_bits(rcpps(std.f32.INFINITY)) == 0u32
+    assert std.f32.to_bits(rcpps(std.f32.NEG_INFINITY)) == 0x8000_0000u32
+    assert std.f32.is_nan(rcpps(std.f32.NAN))
+
+    for k in 0u32..2048u32 {
+        let x = std.f32.from_bits(0x3f80_0000u32 | (k << 12u32) | 0x555u32)
+        let r = rcpps(x).to_f64() * x.to_f64()
+        assert std.f64.abs(r - 1.0f64) < 3.7e-4f64
+    }
+}
+
+test "ak_floor flat floor at full scale and floor bottom" {
+    let fy_hi: [u32; 2] = [255u32, 255u32]
+    let step2: [bool; 2] = [true, true]
+    let xs_128: [(u64, u32); 2] = [(0u64, 0u32), (1u64, 128u32)]
+    let v_hi = synthesize(fy_hi, step2, xs_128, 1u8, 128u64)
+    assert v_hi.len() == 128u64
+    for i in 0u64..v_hi.len() {
+        assert std.f32.abs(v_hi[i] - 1.0f32) < 2.0e-3f32
+    }
+
+    let fy_lo: [u32; 2] = [0u32, 0u32]
+    let xs_64: [(u64, u32); 2] = [(0u64, 0u32), (1u64, 64u32)]
+    let v_lo = synthesize(fy_lo, step2, xs_64, 1u8, 64u64)
+    assert std.f32.abs(v_lo[5] / 1.0649863e-07f32 - 1.0f32) < 2.0e-2f32
+}

@@ -1,0 +1,627 @@
+namespace wwise_vorbis.lewton
+
+// Vorbis decoder ported from lewton 0.10.2.
+//
+// Copyright (c) 2016 est31 <MTest31@outlook.com>
+// and contributors. All rights reserved.
+// Licensed under MIT license, or Apache 2 license,
+// at your option. Please see the LICENSE file
+// attached to this source distribution for details.
+//
+// Split-radix IMDCT translated closely from `stb_vorbis` via lewton.
+
+priv fn imdct_step3_iter0_loop(n: u64, mut e: [f32], i_off: u64, k_off: i64, a: [f32]) {
+    let a_offs: u64 = 0
+    let i_offs: u64 = i_off
+    let k_offs: i64 = i_off.to_i64() + k_off
+    assert (n & 3u64) == 0u64
+
+    for _ in 0u64..(n >> 2) {
+        let k0 = k_offs.to_u64()
+        let k1 = (k_offs - 1i64).to_u64()
+        let k00_20 = e[i_offs] - e[k0]
+        let k01_21 = e[i_offs - 1u64] - e[k1]
+        e[i_offs] += e[k0]
+        e[i_offs - 1u64] += e[k1]
+        e[k0] = k00_20 * a[a_offs] - k01_21 * a[a_offs + 1u64]
+        e[k1] = k01_21 * a[a_offs] + k00_20 * a[a_offs + 1u64]
+        a_offs += 8u64
+
+        let k2 = (k_offs - 2i64).to_u64()
+        let k3 = (k_offs - 3i64).to_u64()
+        k00_20 = e[i_offs - 2u64] - e[k2]
+        k01_21 = e[i_offs - 3u64] - e[k3]
+        e[i_offs - 2u64] += e[k2]
+        e[i_offs - 3u64] += e[k3]
+        e[k2] = k00_20 * a[a_offs] - k01_21 * a[a_offs + 1u64]
+        e[k3] = k01_21 * a[a_offs] + k00_20 * a[a_offs + 1u64]
+        a_offs += 8u64
+
+        let k4 = (k_offs - 4i64).to_u64()
+        let k5 = (k_offs - 5i64).to_u64()
+        k00_20 = e[i_offs - 4u64] - e[k4]
+        k01_21 = e[i_offs - 5u64] - e[k5]
+        e[i_offs - 4u64] += e[k4]
+        e[i_offs - 5u64] += e[k5]
+        e[k4] = k00_20 * a[a_offs] - k01_21 * a[a_offs + 1u64]
+        e[k5] = k01_21 * a[a_offs] + k00_20 * a[a_offs + 1u64]
+        a_offs += 8u64
+
+        let k6 = (k_offs - 6i64).to_u64()
+        let k7 = (k_offs - 7i64).to_u64()
+        k00_20 = e[i_offs - 6u64] - e[k6]
+        k01_21 = e[i_offs - 7u64] - e[k7]
+        e[i_offs - 6u64] += e[k6]
+        e[i_offs - 7u64] += e[k7]
+        e[k6] = k00_20 * a[a_offs] - k01_21 * a[a_offs + 1u64]
+        e[k7] = k01_21 * a[a_offs] + k00_20 * a[a_offs + 1u64]
+
+        a_offs += 8u64
+        i_offs -= 8u64
+        k_offs -= 8i64
+    }
+}
+
+priv fn imdct_step3_inner_r_loop(lim: u64, mut e: [f32], d0: u64, k_off: i64, a: [f32], k1_stride: u64) {
+    let a_offs: u64 = 0
+    let d0_offs: u64 = d0
+    let k_offs: i64 = d0.to_i64() + k_off
+
+    for _ in 0u64..(lim >> 2) {
+        let k0 = k_offs.to_u64()
+        let k1 = (k_offs - 1i64).to_u64()
+        let k00_20 = e[d0_offs] - e[k0]
+        let k01_21 = e[d0_offs - 1u64] - e[k1]
+        e[d0_offs] += e[k0]
+        e[d0_offs - 1u64] += e[k1]
+        e[k0] = k00_20 * a[a_offs] - k01_21 * a[a_offs + 1u64]
+        e[k1] = k01_21 * a[a_offs] + k00_20 * a[a_offs + 1u64]
+        a_offs += k1_stride
+
+        let k2 = (k_offs - 2i64).to_u64()
+        let k3 = (k_offs - 3i64).to_u64()
+        k00_20 = e[d0_offs - 2u64] - e[k2]
+        k01_21 = e[d0_offs - 3u64] - e[k3]
+        e[d0_offs - 2u64] += e[k2]
+        e[d0_offs - 3u64] += e[k3]
+        e[k2] = k00_20 * a[a_offs] - k01_21 * a[a_offs + 1u64]
+        e[k3] = k01_21 * a[a_offs] + k00_20 * a[a_offs + 1u64]
+        a_offs += k1_stride
+
+        let k4 = (k_offs - 4i64).to_u64()
+        let k5 = (k_offs - 5i64).to_u64()
+        k00_20 = e[d0_offs - 4u64] - e[k4]
+        k01_21 = e[d0_offs - 5u64] - e[k5]
+        e[d0_offs - 4u64] += e[k4]
+        e[d0_offs - 5u64] += e[k5]
+        e[k4] = k00_20 * a[a_offs] - k01_21 * a[a_offs + 1u64]
+        e[k5] = k01_21 * a[a_offs] + k00_20 * a[a_offs + 1u64]
+        a_offs += k1_stride
+
+        let k6 = (k_offs - 6i64).to_u64()
+        let k7 = (k_offs - 7i64).to_u64()
+        k00_20 = e[d0_offs - 6u64] - e[k6]
+        k01_21 = e[d0_offs - 7u64] - e[k7]
+        e[d0_offs - 6u64] += e[k6]
+        e[d0_offs - 7u64] += e[k7]
+        e[k6] = k00_20 * a[a_offs] - k01_21 * a[a_offs + 1u64]
+        e[k7] = k01_21 * a[a_offs] + k00_20 * a[a_offs + 1u64]
+
+        d0_offs -= 8u64
+        k_offs -= 8i64
+        a_offs += k1_stride
+    }
+}
+
+priv fn imdct_step3_inner_s_loop(n: u64, mut e: [f32], i_off: u64, k_off: i64, a: [f32], a_off: u64, k0: u64) {
+    let a0 = a[0]
+    let a1 = a[1]
+    let a2 = a[a_off]
+    let a3 = a[a_off + 1u64]
+    let a4 = a[a_off * 2u64]
+    let a5 = a[a_off * 2u64 + 1u64]
+    let a6 = a[a_off * 3u64]
+    let a7 = a[a_off * 3u64 + 1u64]
+
+    let i_offs = i_off
+    let k_offs = (i_off.to_i64() + k_off).to_u64()
+
+    let i: u64 = 0
+    while true {
+        let k00 = e[i_offs] - e[k_offs]
+        let k11 = e[i_offs - 1u64] - e[k_offs - 1u64]
+        e[i_offs] = e[i_offs] + e[k_offs]
+        e[i_offs - 1u64] = e[i_offs - 1u64] + e[k_offs - 1u64]
+        e[k_offs] = k00 * a0 - k11 * a1
+        e[k_offs - 1u64] = k11 * a0 + k00 * a1
+
+        k00 = e[i_offs - 2u64] - e[k_offs - 2u64]
+        k11 = e[i_offs - 3u64] - e[k_offs - 3u64]
+        e[i_offs - 2u64] = e[i_offs - 2u64] + e[k_offs - 2u64]
+        e[i_offs - 3u64] = e[i_offs - 3u64] + e[k_offs - 3u64]
+        e[k_offs - 2u64] = k00 * a2 - k11 * a3
+        e[k_offs - 3u64] = k11 * a2 + k00 * a3
+
+        k00 = e[i_offs - 4u64] - e[k_offs - 4u64]
+        k11 = e[i_offs - 5u64] - e[k_offs - 5u64]
+        e[i_offs - 4u64] = e[i_offs - 4u64] + e[k_offs - 4u64]
+        e[i_offs - 5u64] = e[i_offs - 5u64] + e[k_offs - 5u64]
+        e[k_offs - 4u64] = k00 * a4 - k11 * a5
+        e[k_offs - 5u64] = k11 * a4 + k00 * a5
+
+        k00 = e[i_offs - 6u64] - e[k_offs - 6u64]
+        k11 = e[i_offs - 7u64] - e[k_offs - 7u64]
+        e[i_offs - 6u64] = e[i_offs - 6u64] + e[k_offs - 6u64]
+        e[i_offs - 7u64] = e[i_offs - 7u64] + e[k_offs - 7u64]
+        e[k_offs - 6u64] = k00 * a6 - k11 * a7
+        e[k_offs - 7u64] = k11 * a6 + k00 * a7
+
+        i += 1u64
+        if i >= n {
+            break
+        }
+        i_offs -= k0
+        k_offs -= k0
+    }
+}
+
+priv fn iter_54(mut e: [f32], b: u64) {
+    let k00 = e[b + 7u64] - e[b + 3u64]
+    let y0 = e[b + 7u64] + e[b + 3u64]
+    let y2 = e[b + 5u64] + e[b + 1u64]
+    let k22 = e[b + 5u64] - e[b + 1u64]
+
+    e[b + 7u64] = y0 + y2
+    e[b + 5u64] = y0 - y2
+
+    let k33 = e[b + 4u64] - e[b]
+
+    e[b + 3u64] = k00 + k33
+    e[b + 1u64] = k00 - k33
+
+    let k11 = e[b + 6u64] - e[b + 2u64]
+    let y1 = e[b + 6u64] + e[b + 2u64]
+    let y3 = e[b + 4u64] + e[b]
+
+    e[b + 6u64] = y1 + y3
+    e[b + 4u64] = y1 - y3
+    e[b + 2u64] = k11 - k22
+    e[b] = k11 + k22
+}
+
+priv fn imdct_step3_inner_s_loop_ld654(n: u64, mut e: [f32], i_off: u64, a: [f32], base_n: u64) {
+    let a_off = base_n >> 3
+    let a2 = a[a_off]
+    let z = i_off
+    let basep16 = i_off - 16u64 * (n - 1u64)
+
+    while true {
+        let k00 = e[z] - e[z - 8u64]
+        let k11 = e[z - 1u64] - e[z - 9u64]
+        e[z] = e[z] + e[z - 8u64]
+        e[z - 1u64] = e[z - 1u64] + e[z - 9u64]
+        e[z - 8u64] = k00
+        e[z - 9u64] = k11
+
+        k00 = e[z - 2u64] - e[z - 10u64]
+        k11 = e[z - 3u64] - e[z - 11u64]
+        e[z - 2u64] = e[z - 2u64] + e[z - 10u64]
+        e[z - 3u64] = e[z - 3u64] + e[z - 11u64]
+        e[z - 10u64] = (k00 + k11) * a2
+        e[z - 11u64] = (k11 - k00) * a2
+
+        k00 = e[z - 12u64] - e[z - 4u64]
+        k11 = e[z - 5u64] - e[z - 13u64]
+        e[z - 4u64] = e[z - 4u64] + e[z - 12u64]
+        e[z - 5u64] = e[z - 5u64] + e[z - 13u64]
+        e[z - 12u64] = k11
+        e[z - 13u64] = k00
+
+        k00 = e[z - 14u64] - e[z - 6u64]
+        k11 = e[z - 7u64] - e[z - 15u64]
+        e[z - 6u64] = e[z - 6u64] + e[z - 14u64]
+        e[z - 7u64] = e[z - 7u64] + e[z - 15u64]
+        e[z - 14u64] = (k00 + k11) * a2
+        e[z - 15u64] = (k00 - k11) * a2
+
+        iter_54(mut e, z - 7u64)
+        iter_54(mut e, z - 15u64)
+        if z <= basep16 {
+            break
+        }
+        z -= 16u64
+    }
+}
+
+/// Compute the inverse MDCT in place on `buffer` (length `1 << bs`, input in first `n / 2`).
+pub fn inverse_mdct(cached_bd: CachedBlocksizeDerived, mut buffer: [f32], bs: u8) {
+    let scratch: Vec<f32> = []
+    inverse_mdct_with_scratch(cached_bd, mut buffer, bs, mut scratch)
+}
+
+/// Compute the inverse MDCT in place, reusing `buf2` as the `n / 2` scratch buffer.
+pub fn inverse_mdct_with_scratch(
+    cached_bd: CachedBlocksizeDerived,
+    mut buffer: [f32],
+    bs: u8,
+    mut buf2: Vec<f32>
+) {
+    let n = buffer.len()
+    assert n == (1u64 << bs.to_u64())
+
+    let n2 = n >> 1
+    let n4 = n >> 2
+    let n8 = n >> 3
+
+    buf2.clear()
+    buf2.reserve(n2)
+    for _ in 0u64..n2 {
+        buf2.push(0.0f32)
+    }
+
+    let a = cached_bd.twiddle_factors.a.view_of()
+    let b = cached_bd.twiddle_factors.b.view_of()
+    let c = cached_bd.twiddle_factors.c.view_of()
+
+    // Merged copy/reflect spectral data + step 0.
+    let s0_a: u64 = 0
+    let s0_d: u64 = n2 - 2u64
+    let s0_e: u64 = 0
+    while s0_e != n2 {
+        buf2[s0_d + 1u64] = buffer[s0_e] * a[s0_a] - buffer[s0_e + 2u64] * a[s0_a + 1u64]
+        buf2[s0_d] = buffer[s0_e] * a[s0_a + 1u64] + buffer[s0_e + 2u64] * a[s0_a]
+        s0_d -= 2u64
+        s0_a += 2u64
+        s0_e += 4u64
+    }
+    s0_e = n2 - 3u64
+    while true {
+        buf2[s0_d + 1u64] = (-buffer[s0_e + 2u64]) * a[s0_a] - (-buffer[s0_e]) * a[s0_a + 1u64]
+        buf2[s0_d] = (-buffer[s0_e + 2u64]) * a[s0_a + 1u64] + (-buffer[s0_e]) * a[s0_a]
+        if s0_d < 2u64 {
+            break
+        }
+        s0_d -= 2u64
+        s0_a += 2u64
+        s0_e -= 4u64
+    }
+
+    // Step 2: v (`buf2`) -> u (`buffer`).
+    let s2_a: u64 = n2 - 8u64
+    let s2_d0: u64 = n4
+    let s2_d1: u64 = 0
+    let s2_e0: u64 = n4
+    let s2_e1: u64 = 0
+    while true {
+        let v41_21 = buf2[s2_e0 + 1u64] - buf2[s2_e1 + 1u64]
+        let v40_20 = buf2[s2_e0] - buf2[s2_e1]
+        buffer[s2_d0 + 1u64] = buf2[s2_e0 + 1u64] + buf2[s2_e1 + 1u64]
+        buffer[s2_d0] = buf2[s2_e0] + buf2[s2_e1]
+        buffer[s2_d1 + 1u64] = v41_21 * a[s2_a + 4u64] - v40_20 * a[s2_a + 5u64]
+        buffer[s2_d1] = v40_20 * a[s2_a + 4u64] + v41_21 * a[s2_a + 5u64]
+
+        v41_21 = buf2[s2_e0 + 3u64] - buf2[s2_e1 + 3u64]
+        v40_20 = buf2[s2_e0 + 2u64] - buf2[s2_e1 + 2u64]
+        buffer[s2_d0 + 3u64] = buf2[s2_e0 + 3u64] + buf2[s2_e1 + 3u64]
+        buffer[s2_d0 + 2u64] = buf2[s2_e0 + 2u64] + buf2[s2_e1 + 2u64]
+        buffer[s2_d1 + 3u64] = v41_21 * a[s2_a] - v40_20 * a[s2_a + 1u64]
+        buffer[s2_d1 + 2u64] = v40_20 * a[s2_a] + v41_21 * a[s2_a + 1u64]
+
+        if s2_a < 8u64 {
+            break
+        }
+        s2_a -= 8u64
+        s2_d0 += 4u64
+        s2_d1 += 4u64
+        s2_e0 += 4u64
+        s2_e1 += 4u64
+    }
+
+    // Step 3 (in place on `buffer`).
+    let ld = bs.to_u64()
+
+    // Iteration 0.
+    let neg_n8 = -(n.to_i64() >> 3i64)
+    imdct_step3_iter0_loop(n >> 4, mut buffer, n2 - 1u64, neg_n8, a)
+    imdct_step3_iter0_loop(n >> 4, mut buffer, n2 - 1u64 - n4, neg_n8, a)
+
+    // Iteration 1.
+    let neg_n16 = -(n.to_i64() >> 4i64)
+    imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64, neg_n16, a, 16u64)
+    imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64 - n8, neg_n16, a, 16u64)
+    imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64 - n8 * 2u64, neg_n16, a, 16u64)
+    imdct_step3_inner_r_loop(n >> 5, mut buffer, n2 - 1u64 - n8 * 3u64, neg_n16, a, 16u64)
+
+    let l_mid = (ld - 3u64) >> 1
+    let l: u64 = 2
+    while l < l_mid {
+        let k0 = n >> (l + 2u64)
+        let k0_2 = k0.to_i64() >> 1i64
+        let lim = 1u64 << (l + 1u64)
+        for i in 0u64..lim {
+            imdct_step3_inner_r_loop(n >> (l + 4u64), mut buffer, n2 - 1u64 - k0 * i, -k0_2, a, 1u64 << (l + 3u64))
+        }
+        l += 1u64
+    }
+    l = l_mid
+    let l_end = ld - 6u64
+    while l < l_end {
+        let k0 = n >> (l + 2u64)
+        let k1 = 1u64 << (l + 3u64)
+        let k0_2 = k0.to_i64() >> 1i64
+        let rlim = n >> (l + 6u64)
+        let lim = 1u64 << (l + 1u64)
+        let i_off = n2 - 1u64
+        let a_off: u64 = 0
+        for _ in 0u64..rlim {
+            let a0 = a[a_off..]
+            imdct_step3_inner_s_loop(lim, mut buffer, i_off, -k0_2, a0, k1, k0)
+            a_off += k1 * 4u64
+            i_off -= 8u64
+        }
+        l += 1u64
+    }
+
+    // Interleaved ld-6, ld-5, ld-4 passes.
+    imdct_step3_inner_s_loop_ld654(n >> 5, mut buffer, n2 - 1u64, a, n)
+
+    // Steps 4, 5, and 6: u (`buffer`) -> v (`buf2`).
+    let bitrev_vec = cached_bd.bitrev.view_of()
+    let s4_d0: u64 = n4 - 4u64
+    let s4_d1: u64 = n2 - 4u64
+    let br_offs: u64 = 0
+    while true {
+        let k4 = bitrev_vec[br_offs].to_u64()
+        buf2[s4_d1 + 3u64] = buffer[k4]
+        buf2[s4_d1 + 2u64] = buffer[k4 + 1u64]
+        buf2[s4_d0 + 3u64] = buffer[k4 + 2u64]
+        buf2[s4_d0 + 2u64] = buffer[k4 + 3u64]
+
+        k4 = bitrev_vec[br_offs + 1u64].to_u64()
+        buf2[s4_d1 + 1u64] = buffer[k4]
+        buf2[s4_d1] = buffer[k4 + 1u64]
+        buf2[s4_d0 + 1u64] = buffer[k4 + 2u64]
+        buf2[s4_d0] = buffer[k4 + 3u64]
+
+        if s4_d0 < 4u64 {
+            break
+        }
+        s4_d0 -= 4u64
+        s4_d1 -= 4u64
+        br_offs += 2u64
+    }
+
+    // Step 7 (in place on `buf2`).
+    let s7_c: u64 = 0
+    let s7_d: u64 = 0
+    let s7_e: u64 = n2 - 4u64
+    while s7_d < s7_e {
+        let a02 = buf2[s7_d] - buf2[s7_e + 2u64]
+        let a11 = buf2[s7_d + 1u64] + buf2[s7_e + 3u64]
+
+        let b0 = c[s7_c + 1u64] * a02 + c[s7_c] * a11
+        let b1 = c[s7_c + 1u64] * a11 - c[s7_c] * a02
+
+        let b2 = buf2[s7_d] + buf2[s7_e + 2u64]
+        let b3 = buf2[s7_d + 1u64] - buf2[s7_e + 3u64]
+
+        buf2[s7_d] = b2 + b0
+        buf2[s7_d + 1u64] = b3 + b1
+        buf2[s7_e + 2u64] = b2 - b0
+        buf2[s7_e + 3u64] = b1 - b3
+
+        a02 = buf2[s7_d + 2u64] - buf2[s7_e]
+        a11 = buf2[s7_d + 3u64] + buf2[s7_e + 1u64]
+
+        b0 = c[s7_c + 3u64] * a02 + c[s7_c + 2u64] * a11
+        b1 = c[s7_c + 3u64] * a11 - c[s7_c + 2u64] * a02
+
+        b2 = buf2[s7_d + 2u64] + buf2[s7_e]
+        b3 = buf2[s7_d + 3u64] - buf2[s7_e + 1u64]
+
+        buf2[s7_d + 2u64] = b2 + b0
+        buf2[s7_d + 3u64] = b3 + b1
+        buf2[s7_e] = b2 - b0
+        buf2[s7_e + 1u64] = b1 - b3
+
+        s7_c += 4u64
+        s7_d += 4u64
+        s7_e -= 4u64
+    }
+
+    // Step 8 + decode: v (`buf2`) -> `buffer`.
+    let s8_d0: u64 = 0
+    let s8_d1: u64 = n2 - 4u64
+    let s8_d2: u64 = n2
+    let s8_d3: u64 = n - 4u64
+    let s8_b: u64 = n2 - 8u64
+    let s8_e: u64 = n2 - 8u64
+    while true {
+        let p3 = buf2[s8_e + 6u64] * b[s8_b + 7u64] - buf2[s8_e + 7u64] * b[s8_b + 6u64]
+        let p2 = (-buf2[s8_e + 6u64]) * b[s8_b + 6u64] - buf2[s8_e + 7u64] * b[s8_b + 7u64]
+        buffer[s8_d0] = p3
+        buffer[s8_d1 + 3u64] = -p3
+        buffer[s8_d2] = p2
+        buffer[s8_d3 + 3u64] = p2
+
+        let p1 = buf2[s8_e + 4u64] * b[s8_b + 5u64] - buf2[s8_e + 5u64] * b[s8_b + 4u64]
+        let p0 = (-buf2[s8_e + 4u64]) * b[s8_b + 4u64] - buf2[s8_e + 5u64] * b[s8_b + 5u64]
+        buffer[s8_d0 + 1u64] = p1
+        buffer[s8_d1 + 2u64] = -p1
+        buffer[s8_d2 + 1u64] = p0
+        buffer[s8_d3 + 2u64] = p0
+
+        p3 = buf2[s8_e + 2u64] * b[s8_b + 3u64] - buf2[s8_e + 3u64] * b[s8_b + 2u64]
+        p2 = (-buf2[s8_e + 2u64]) * b[s8_b + 2u64] - buf2[s8_e + 3u64] * b[s8_b + 3u64]
+        buffer[s8_d0 + 2u64] = p3
+        buffer[s8_d1 + 1u64] = -p3
+        buffer[s8_d2 + 2u64] = p2
+        buffer[s8_d3 + 1u64] = p2
+
+        p1 = buf2[s8_e] * b[s8_b + 1u64] - buf2[s8_e + 1u64] * b[s8_b]
+        p0 = (-buf2[s8_e]) * b[s8_b] - buf2[s8_e + 1u64] * b[s8_b + 1u64]
+        buffer[s8_d0 + 3u64] = p1
+        buffer[s8_d1] = -p1
+        buffer[s8_d2 + 3u64] = p0
+        buffer[s8_d3] = p0
+
+        if s8_e < 8u64 {
+            break
+        }
+        s8_e -= 8u64
+        s8_b -= 8u64
+        s8_d0 += 4u64
+        s8_d2 += 4u64
+        s8_d1 -= 4u64
+        s8_d3 -= 4u64
+    }
+}
+
+/// Reference unoptimized IMDCT (matches `stb_vorbis` / lewton `inverse_mdct_naive`).
+pub fn inverse_mdct_naive(cached_bd: CachedBlocksizeDerived, mut buffer: [f32]) {
+    let n = buffer.len()
+    let n2 = n >> 1
+    let n4 = n >> 2
+    let n8 = n >> 3
+    let n3_4 = n - n4
+
+    let u: Vec<f32> = Vec.filled(n, 0.0f32)
+    let xa: Vec<f32> = Vec.filled(n, 0.0f32)
+    let v: Vec<f32> = Vec.filled(n, 0.0f32)
+    let w: Vec<f32> = Vec.filled(n, 0.0f32)
+
+    let a = cached_bd.twiddle_factors.a.view_of()
+    let b = cached_bd.twiddle_factors.b.view_of()
+    let c = cached_bd.twiddle_factors.c.view_of()
+
+    // Copy and reflect spectral data.
+    for k in 0u64..n2 {
+        u[k] = buffer[k]
+    }
+    for k in n2..n {
+        u[k] = -buffer[n - k - 1u64]
+    }
+
+    // Step 1.
+    let k2: u64 = 0
+    let k4: u64 = 0
+    while k2 < n2 {
+        v[n - k4 - 1u64] = (u[k4] - u[n - k4 - 1u64]) * a[k2] - (u[k4 + 2u64] - u[n - k4 - 3u64]) * a[k2 + 1u64]
+        v[n - k4 - 3u64] = (u[k4] - u[n - k4 - 1u64]) * a[k2 + 1u64] + (u[k4 + 2u64] - u[n - k4 - 3u64]) * a[k2]
+        k2 += 2u64
+        k4 += 4u64
+    }
+
+    // Step 2.
+    k4 = 0
+    while k4 < n2 {
+        w[n2 + 3u64 + k4] = v[n2 + 3u64 + k4] + v[k4 + 3u64]
+        w[n2 + 1u64 + k4] = v[n2 + 1u64 + k4] + v[k4 + 1u64]
+        w[k4 + 3u64] = (v[n2 + 3u64 + k4] - v[k4 + 3u64]) * a[n2 - 4u64 - k4] - (v[n2 + 1u64 + k4] - v[k4 + 1u64]) * a[n2 - 3u64 - k4]
+        w[k4 + 1u64] = (v[n2 + 1u64 + k4] - v[k4 + 1u64]) * a[n2 - 4u64 - k4] + (v[n2 + 3u64 + k4] - v[k4 + 3u64]) * a[n2 - 3u64 - k4]
+        k4 += 4u64
+    }
+
+    // Step 3.
+    let ld = (ilog(n) - 1u8).to_u64()
+    for l in 0u64..(ld - 3u64) {
+        let k0 = n >> (l + 2u64)
+        let k1 = 1u64 << (l + 3u64)
+        let rlim = n >> (l + 4u64)
+        let slim = 1u64 << (l + 1u64)
+        let r4: u64 = 0
+        for r in 0u64..rlim {
+            let s2: u64 = 0
+            for _ in 0u64..slim {
+                let p0 = n - 1u64 - k0 * s2 - r4
+                let p1 = n - 1u64 - k0 * (s2 + 1u64) - r4
+                let q0 = n - 3u64 - k0 * s2 - r4
+                let q1 = n - 3u64 - k0 * (s2 + 1u64) - r4
+                u[p0] = w[p0] + w[p1]
+                u[q0] = w[q0] + w[q1]
+                u[p1] = (w[p0] - w[p1]) * a[r * k1] - (w[q0] - w[q1]) * a[r * k1 + 1u64]
+                u[q1] = (w[q0] - w[q1]) * a[r * k1] + (w[p0] - w[p1]) * a[r * k1 + 1u64]
+                s2 += 2u64
+            }
+            r4 += 4u64
+        }
+        if l + 1u64 < ld - 3u64 {
+            let _ = std.slice.copy_from(mut w.slice_mut(0u64, n), u.view_of())
+        }
+    }
+
+    // Step 4.
+    let br_shift = (32u64 - ld + 3u64).to_u32()
+    for i in 0u64..n8 {
+        let j = (bit_reverse(i.to_u32()) >> br_shift).to_u64()
+        assert j < n8
+        if i == j {
+            let ii = i << 3
+            v[ii + 1u64] = u[ii + 1u64]
+            v[ii + 3u64] = u[ii + 3u64]
+            v[ii + 5u64] = u[ii + 5u64]
+            v[ii + 7u64] = u[ii + 7u64]
+        } else if i < j {
+            let ii = i << 3
+            let j8 = j << 3
+            v[j8 + 1u64] = u[ii + 1u64]
+            v[ii + 1u64] = u[j8 + 1u64]
+            v[j8 + 3u64] = u[ii + 3u64]
+            v[ii + 3u64] = u[j8 + 3u64]
+            v[j8 + 5u64] = u[ii + 5u64]
+            v[ii + 5u64] = u[j8 + 5u64]
+            v[j8 + 7u64] = u[ii + 7u64]
+            v[ii + 7u64] = u[j8 + 7u64]
+        }
+    }
+
+    // Step 5.
+    for k in 0u64..n2 {
+        w[k] = v[k * 2u64 + 1u64]
+    }
+
+    // Step 6.
+    k2 = 0
+    k4 = 0
+    while k2 < n4 {
+        u[n - 1u64 - k2] = w[k4]
+        u[n - 2u64 - k2] = w[k4 + 1u64]
+        u[n3_4 - 1u64 - k2] = w[k4 + 2u64]
+        u[n3_4 - 2u64 - k2] = w[k4 + 3u64]
+        k2 += 2u64
+        k4 += 4u64
+    }
+
+    // Step 7.
+    k2 = 0
+    while k2 < n4 {
+        let u0 = u[n2 + k2]
+        let u1 = u[n - 2u64 - k2]
+        let u2 = u[n2 + 1u64 + k2]
+        let u3 = u[n - 1u64 - k2]
+        v[n2 + k2] = (u0 + u1 + c[k2 + 1u64] * (u0 - u1) + c[k2] * (u2 + u3)) / 2.0f32
+        v[n - 2u64 - k2] = (u0 + u1 - c[k2 + 1u64] * (u0 - u1) - c[k2] * (u2 + u3)) / 2.0f32
+        v[n2 + 1u64 + k2] = (u2 - u3 + c[k2 + 1u64] * (u2 + u3) - c[k2] * (u0 - u1)) / 2.0f32
+        v[n - 1u64 - k2] = (-u2 + u3 + c[k2 + 1u64] * (u2 + u3) - c[k2] * (u0 - u1)) / 2.0f32
+        k2 += 2u64
+    }
+
+    // Step 8.
+    k2 = 0
+    for k in 0u64..n4 {
+        xa[k] = v[k2 + n2] * b[k2] + v[k2 + 1u64 + n2] * b[k2 + 1u64]
+        xa[n2 - 1u64 - k] = v[k2 + n2] * b[k2 + 1u64] - v[k2 + 1u64 + n2] * b[k2]
+        k2 += 2u64
+    }
+
+    // Decode kernel to output.
+    for i in 0u64..n4 {
+        buffer[i] = xa[i + n4]
+    }
+    for i in n4..n3_4 {
+        buffer[i] = -xa[n3_4 - i - 1u64]
+    }
+    for i in n3_4..n {
+        buffer[i] = -xa[i - n3_4]
+    }
+}
