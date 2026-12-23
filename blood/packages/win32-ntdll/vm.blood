@@ -12,11 +12,15 @@
 ///   and the exact logical Windows `protect` word is stored in `VmTable` so
 ///   `NtQueryVirtualMemory` and `NtProtectVirtualMemory` (`old_protect`) return
 ///   accurate Windows values.
-/// - **Host-page subpage union:** each enclosing host OS page receives the
-///   bitwise OR of the non-executable host protections of all committed 4 KiB
-///   guest pages inside it. Decommitted/recommitted 4 KiB subpages are explicitly
-///   zero-filled so re-committing inside a still-mapped 16 KiB host page always
-///   observes zero bytes.
+/// - **Host-page subpage aggregation:** by default (`VmTable.restrictive_subpage == true`),
+///   each enclosing host OS page receives the restrictive intersection of the
+///   non-executable host protections of all active (committed) 4 KiB guest pages
+///   inside it (`PROT_NONE` if any active subpage is `PAGE_NOACCESS` or
+///   `PAGE_GUARD`; `PROT_RW` only if every active subpage permits write;
+///   otherwise `PROT_READ`). Uncommitted `MEM_RESERVE` and unallocated tail
+///   subpages do not constrain write. Decommitted/recommitted 4 KiB subpages are
+///   explicitly zero-filled so re-committing inside a still-mapped 16 KiB host
+///   page always observes zero bytes.
 /// - **Overflow & atomicity:** all `base + size` and page-rounding calculations
 ///   are overflow-checked; `NtProtectVirtualMemory` validates that the entire
 ///   requested range is committed before mutating any state or `old_protect`.
@@ -60,6 +64,60 @@ pub fn effective_host_prot(win_prot: u32) -> u32 {
     }
 }
 
+/// Return `true` iff `win_prot` grants logical Windows execute permission.
+pub fn is_exec_protect(win_prot: u32) -> bool {
+    match win_prot & WIN_PAGE_BASE_MASK {
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => true
+        _ => false
+    }
+}
+
+/// Restrictively aggregate the effective non-executable host protections of
+/// active (committed) 4 KiB Windows subpages sharing one host OS page.
+///
+/// - Empty slice (no active subpages) returns `PROT_NONE`.
+/// - If any active subpage is `PAGE_NOACCESS` or has `PAGE_GUARD`, returns `PROT_NONE`.
+/// - Otherwise returns `PROT_RW` only if every active subpage permits write
+///   (`PAGE_READWRITE`, `PAGE_WRITECOPY`, `PAGE_EXECUTE_READWRITE`,
+///   `PAGE_EXECUTE_WRITECOPY`); else `PROT_READ`.
+/// - Never sets `PROT_EXEC` (strict W^X).
+pub fn restrictive_subpage_prot(win_prots: [u32]) -> u32 {
+    if win_prots.is_empty() {
+        return port_guest_mem.PROT_NONE
+    }
+    let prot = port_guest_mem.PROT_RW
+    for p in win_prots {
+        if (p & PAGE_GUARD) != 0 || (p & WIN_PAGE_BASE_MASK) == PAGE_NOACCESS {
+            return port_guest_mem.PROT_NONE
+        }
+        prot = prot & effective_host_prot(p)
+        if prot == port_guest_mem.PROT_NONE {
+            return port_guest_mem.PROT_NONE
+        }
+    }
+    prot & port_guest_mem.PROT_RW
+}
+
+/// Read the process-wide code-invalidation generation (`GLOBAL_SLOT_CODE_GEN = 9`).
+pub fn code_gen() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_CODE_GEN)
+}
+
+/// Atomically advance `GLOBAL_SLOT_CODE_GEN` (`9`, skipping `0` on wrap) and
+/// return the new generation value.
+pub fn bump_code_gen() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_CODE_GEN)
+    loop {
+        let next = std.u64.wrapping_add(cur, 1u64)
+        let desired = if next == 0u64 { 1u64 } else { next }
+        let exp = cur
+        if port_guest_mem.GuestMemSys.global_cas(GLOBAL_SLOT_CODE_GEN, mut exp, desired) != 0i32 {
+            return desired
+        }
+        cur = exp
+    }
+}
+
 /// Return `true` iff `process_handle` refers to the current process (`-1`).
 priv fn is_current_process(process_handle: u64) -> bool {
     process_handle == CURRENT_PROCESS_HANDLE
@@ -90,6 +148,10 @@ pub struct VmAllocation {
     pub mem_type: u32
     /// Sorted, contiguous, non-overlapping extents covering `[0, size)`.
     pub extents: Vec<VmExtent>
+    /// NT device path for `MEM_IMAGE` / file-backed `MEM_MAPPED` regions (empty if anonymous).
+    pub nt_path: str = ""
+    /// `true` iff `VmTable.destroy` owns and must unmap `[base, base + host_len)`.
+    pub owns_mapping: bool = true
 }
 
 /// Owned table of guest virtual-memory allocations.
@@ -98,6 +160,10 @@ pub struct VmTable {
     priv host_page_size: u64
     priv committed_bytes: u64
     priv peak_committed_bytes: u64
+    /// When `true` (default), use restrictive subpage protection aggregation for host `mprotect`.
+    pub restrictive_subpage: bool = true
+    /// Queued guest code-invalidation `(base, size)` ranges (`(0, 0)` = full flush).
+    pub pending_code_invalidations: Vec<(u64, u64)>
 }
 
 priv fn query_host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -116,7 +182,30 @@ pub fn VmTable.new() -> VmTable needs { port_guest_mem.GuestMemSys } {
         host_page_size: query_host_page_size()
         committed_bytes: 0
         peak_committed_bytes: 0
+        restrictive_subpage: true
+        pending_code_invalidations: Vec.new()
     }
+}
+
+/// Queue a guest code-invalidation range `(base, size)` and bump `GLOBAL_SLOT_CODE_GEN`.
+/// Uses `(0, 0)` as the full-flush sentinel when `base == 0` or `base + size` overflows.
+pub fn VmTable.record_code_invalidation(
+    mut t: VmTable,
+    base: u64,
+    size: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 || checked_add64(base, size).is_none() {
+        t.pending_code_invalidations.push((0u64, 0u64))
+        let _ = bump_code_gen()
+    } else if size > 0u64 {
+        t.pending_code_invalidations.push((base, size))
+        let _ = bump_code_gen()
+    }
+}
+
+/// Drain and return all queued guest code-invalidation `(base, size)` ranges.
+pub fn VmTable.take_code_invalidations(mut t: VmTable) -> Vec<(u64, u64)> {
+    std.mem.replace(mut t.pending_code_invalidations, Vec.new())
 }
 
 /// Number of live independent VM reservations.
@@ -139,13 +228,17 @@ pub fn VmTable.host_page_size(t: VmTable) -> u64 {
     t.host_page_size
 }
 
-/// Unmap every live host reservation. Safe to call more than once.
+/// Unmap every owned live host reservation (leaving externally owned `MEM_IMAGE`
+/// mappings to their owning loader). Safe to call more than once.
 pub fn VmTable.destroy(mut t: VmTable) needs { port_guest_mem.GuestMemSys } {
     for i in 0..t.allocs.len() {
         let a = t.allocs[i]
-        let _ = guest_vm_free(a.base, a.host_len)
+        if a.owns_mapping {
+            let _ = guest_vm_free(a.base, a.host_len)
+        }
     }
     t.allocs.clear()
+    t.pending_code_invalidations.clear()
     t.committed_bytes = 0
 }
 
@@ -191,6 +284,90 @@ pub fn VmTable.unregister_mapped(mut t: VmTable, base: u64) -> Option<u64> {
         return .None
     }
     .Some(host_len)
+}
+
+/// Register an externally mapped guest or builtin PE image as `MEM_IMAGE` /
+/// `MEM_COMMIT` with `allocation_base = base` and `AllocationProtect = PAGE_EXECUTE_WRITECOPY`
+/// (initial extent protection `PAGE_READONLY`; call `register_image_section` to
+/// set per-section Windows protections). `VmTable.destroy` does not unmap it.
+pub fn VmTable.register_mapped_image(
+    mut t: VmTable,
+    base: u64,
+    size: u64,
+    nt_path: str,
+) -> bool {
+    if base == 0u64 || size == 0u64 {
+        return false
+    }
+    let .Some(logical_size) = align_up64(size, GUEST_PAGE_SIZE) else { return false }
+    let .Some(host_len) = align_up64(logical_size, t.host_page_size) else { return false }
+    if checked_add64(base, logical_size).is_none() || checked_add64(base, host_len).is_none() {
+        return false
+    }
+    for i in 0..t.allocs.len() {
+        let a = t.allocs[i]
+        if ranges_overlap(base, host_len, a.base, a.host_len) {
+            return false
+        }
+    }
+    let alloc = VmAllocation {
+        base
+        size: logical_size
+        host_len
+        alloc_protect: PAGE_EXECUTE_WRITECOPY
+        mem_type: MEM_IMAGE
+        extents: [VmExtent { offset: 0, len: logical_size, state: MEM_COMMIT, protect: PAGE_READONLY }]
+        nt_path: nt_path.clone()
+        owns_mapping: false
+    }
+    insert_alloc_sorted(mut t, move alloc)
+    true
+}
+
+/// Update the logical 4 KiB-granular Windows protection `win_prot` of a section
+/// range `[base, base + size)` inside a previously registered `MEM_IMAGE`.
+/// Does not invoke host `vm_protect` (host protections remain owned by the mapper).
+pub fn VmTable.register_image_section(
+    mut t: VmTable,
+    base: u64,
+    size: u64,
+    win_prot: u32,
+) -> bool {
+    if base == 0u64 || size == 0u64 || !is_valid_page_protect(win_prot) {
+        return false
+    }
+    let .Some((start, span)) = round_guest_range(base, size) else { return false }
+    let .Some(idx) = find_alloc_index_containing(t, start) else { return false }
+    if t.allocs[idx].mem_type != MEM_IMAGE {
+        return false
+    }
+    let alloc = try {
+        t.allocs.replace(idx, empty_vm_alloc())?
+    } catch {
+        NotFound => return false
+    }
+    let rel_start = start - alloc.base
+    let .Some(rel_end) = checked_add64(rel_start, span) else {
+        let _ = try { t.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+        return false
+    }
+    if rel_end > alloc.size {
+        let _ = try { t.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+        return false
+    }
+    alloc.extents = set_extent_range(alloc.extents, rel_start, rel_end, MEM_COMMIT, win_prot)
+    let _ = try { t.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+    true
+}
+
+/// Remove a previously registered externally owned `MEM_IMAGE` at `base`
+/// without unmapping its host memory.
+pub fn VmTable.unregister_mapped_image(mut t: VmTable, base: u64) -> bool {
+    let .Some(idx) = find_alloc_index_at_base(t, base) else { return false }
+    if t.allocs[idx].mem_type != MEM_IMAGE {
+        return false
+    }
+    (try t.allocs.remove(idx)).is_ok()
 }
 
 priv fn find_alloc_index_containing(t: VmTable, addr: u64) -> Option<u64> {
@@ -240,10 +417,30 @@ pub fn VmTable.host_prot_at(t: VmTable, va: u64) -> Option<u32> {
     let off = va - a.base
     let hp_start = align_down64(off, t.host_page_size)
     let hp_end = std.num.min(hp_start + t.host_page_size, a.size)
-    .Some(host_prot_for_slice(a.extents, hp_start, hp_end))
+    .Some(host_prot_for_slice(a.extents, hp_start, hp_end, t.restrictive_subpage))
 }
 
-priv fn host_prot_for_slice(extents: [VmExtent], start: u64, end: u64) -> u32 {
+priv fn host_prot_for_slice(extents: [VmExtent], start: u64, end: u64, restrictive: bool) -> u32 {
+    if restrictive {
+        let saw_commit = false
+        let prot: u32 = port_guest_mem.PROT_RW
+        for e in extents {
+            let e_end = e.offset + e.len
+            if e_end <= start { continue }
+            if e.offset >= end { break }
+            if e.state == MEM_COMMIT {
+                saw_commit = true
+                if (e.protect & PAGE_GUARD) != 0 || (e.protect & WIN_PAGE_BASE_MASK) == PAGE_NOACCESS {
+                    return port_guest_mem.PROT_NONE
+                }
+                prot = prot & effective_host_prot(e.protect)
+                if prot == port_guest_mem.PROT_NONE {
+                    return port_guest_mem.PROT_NONE
+                }
+            }
+        }
+        return if saw_commit { prot & port_guest_mem.PROT_RW } else { port_guest_mem.PROT_NONE }
+    }
     let prot: u32 = port_guest_mem.PROT_NONE
     for e in extents {
         let e_end = e.offset + e.len
@@ -318,7 +515,7 @@ priv fn push_coalesced(mut out: Vec<VmExtent>, ext: VmExtent) {
     out.push(ext)
 }
 
-/// Apply recomputed union host protections across all host pages touching `[start, end)`.
+/// Apply recomputed host protections across all host pages touching `[start, end)`.
 /// Coalesces consecutive host pages with the same protection into one `vm_protect` call.
 priv fn sync_host_prot(
     base: u64,
@@ -327,6 +524,7 @@ priv fn sync_host_prot(
     host_page_size: u64,
     start: u64,
     end: u64,
+    restrictive: bool,
 ) -> bool needs { port_guest_mem.GuestMemSys } {
     let hp_first = align_down64(start, host_page_size)
     let .Some(hp_last) = align_up64(end, host_page_size) else { return false }
@@ -363,7 +561,7 @@ priv fn sync_host_prot(
                 continue
             }
         }
-        let p = host_prot_for_slice(extents, cur, slice_end)
+        let p = host_prot_for_slice(extents, cur, slice_end, restrictive)
         if !have_run {
             run_start = cur
             run_prot = p
@@ -438,6 +636,77 @@ priv fn round_guest_range(addr: u64, size: u64) -> Option<(u64, u64)> {
 priv fn ptr_overlaps_range(ptr: u64, width: u64, start: u64, len: u64) -> bool {
     if ptr == 0 || len == 0 { return false }
     ranges_overlap(ptr, width, start, len)
+}
+
+/// Return `true` iff every byte of `[ptr, ptr + width)` intersecting `[base, base + size)`
+/// lies inside a committed, logically writable extent (and does not straddle outside `[base, base + size)`).
+priv fn out_ptr_logically_writable(
+    extents: [VmExtent],
+    base: u64,
+    size: u64,
+    ptr: u64,
+    width: u64,
+) -> bool {
+    let .Some(ptr_end) = checked_add64(ptr, width) else { return false }
+    let .Some(alloc_end) = checked_add64(base, size) else { return false }
+    if ptr < base || ptr_end > alloc_end {
+        return false
+    }
+    let rel_s = ptr - base
+    let rel_e = ptr_end - base
+    for e in extents {
+        let e_end = e.offset + e.len
+        if e_end <= rel_s { continue }
+        if e.offset >= rel_e { break }
+        if e.state != MEM_COMMIT || (effective_host_prot(e.protect) & port_guest_mem.PROT_WRITE) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Write an out-parameter byte slice `bytes` to `ptr`, temporarily raising enclosing
+/// host pages to `PROT_RW` and restoring `sync_host_prot` when `ptr` resides on a
+/// logically writable sibling 4 KiB subpage whose enclosing 16 KiB host page is
+/// restrictively downgraded.
+priv fn write_out_bytes_after_protect(
+    alloc_base: u64,
+    alloc_size: u64,
+    extents: [VmExtent],
+    hp: u64,
+    restrictive: bool,
+    ptr: u64,
+    bytes: [u8],
+) needs { port_guest_mem.GuestMemSys } {
+    if !restrictive || !ptr_overlaps_range(ptr, bytes.len(), alloc_base, alloc_size) {
+        let _ = guest_write_bytes(ptr, bytes)
+        return
+    }
+    if !out_ptr_logically_writable(extents, alloc_base, alloc_size, ptr, bytes.len()) {
+        return
+    }
+    let rel_s = ptr - alloc_base
+    let rel_e = rel_s + bytes.len()
+    let hp_s = align_down64(rel_s, hp)
+    let .Some(hp_e) = align_up64(rel_e, hp) else { return }
+    let needs_temp = false
+    let cur = hp_s
+    while cur < hp_e {
+        let sl_e = std.num.min(cur + hp, alloc_size)
+        if (host_prot_for_slice(extents, cur, sl_e, true) & port_guest_mem.PROT_WRITE) == 0 {
+            needs_temp = true
+            break
+        }
+        cur += hp
+    }
+    if !needs_temp {
+        let _ = guest_write_bytes(ptr, bytes)
+        return
+    }
+    if (try port_guest_mem.vm_protect(alloc_base + hp_s, hp_e - hp_s, port_guest_mem.PROT_RW)).is_ok() {
+        let _ = guest_write_bytes(ptr, bytes)
+        let _ = sync_host_prot(alloc_base, alloc_size, extents, hp, hp_s, hp_e, true)
+    }
 }
 
 priv fn empty_vm_alloc() -> VmAllocation {
@@ -535,6 +804,8 @@ pub fn nt_allocate_virtual_memory(
         // (re-committing an already-committed page updates its protection without wiping data).
         let newly_committed: Vec<(u64, u64)> = Vec.new()
         let added_bytes: u64 = 0
+        let had_recommit_exec = false
+        let new_is_exec = is_exec_protect(protect)
         for e in alloc.extents {
             let e_end = e.offset + e.len
             if e_end <= rel_start { continue }
@@ -544,27 +815,47 @@ pub fn nt_allocate_virtual_memory(
                 let ov_e = std.num.min(e_end, rel_end)
                 newly_committed.push((ov_s, ov_e - ov_s))
                 added_bytes += ov_e - ov_s
+            } else if is_exec_protect(e.protect) || new_is_exec {
+                had_recommit_exec = true
             }
         }
         let new_extents = set_extent_range(alloc.extents, rel_start, rel_end, MEM_COMMIT, protect)
         let hp = state.vm.host_page_size
+        let restrictive = state.vm.restrictive_subpage
+        let alloc_base = alloc.base
+        let alloc_size = alloc.size
+        if (ptr_overlaps_range(base_addr_va, 8, alloc_base, alloc_size)
+                && !out_ptr_logically_writable(new_extents, alloc_base, alloc_size, base_addr_va, 8))
+            || (ptr_overlaps_range(region_size_va, 8, alloc_base, alloc_size)
+                && !out_ptr_logically_writable(new_extents, alloc_base, alloc_size, region_size_va, 8))
+        {
+            let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+            return STATUS_ACCESS_VIOLATION
+        }
         let zero_ok = zero_subranges(alloc.base, hp, newly_committed)
         if !zero_ok {
-            let _ = sync_host_prot(alloc.base, alloc.size, alloc.extents, hp, rel_start, rel_end)
+            let _ = sync_host_prot(alloc.base, alloc.size, alloc.extents, hp, rel_start, rel_end, restrictive)
             let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
             return STATUS_NO_MEMORY
         }
-        let prot_ok = sync_host_prot(alloc.base, alloc.size, new_extents, hp, rel_start, rel_end)
+        let prot_ok = sync_host_prot(alloc.base, alloc.size, new_extents, hp, rel_start, rel_end, restrictive)
         if !prot_ok {
-            let _ = sync_host_prot(alloc.base, alloc.size, alloc.extents, hp, rel_start, rel_end)
+            let _ = sync_host_prot(alloc.base, alloc.size, alloc.extents, hp, rel_start, rel_end, restrictive)
             let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
             return STATUS_NO_MEMORY
         }
+        let b_buf: [u8; 8] = [0u8; 8]
+        let s_buf: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut b_buf, 0, start)
+        std.bytes.store_u64_le_slice(mut s_buf, 0, span)
+        write_out_bytes_after_protect(alloc_base, alloc_size, new_extents, hp, restrictive, base_addr_va, b_buf)
+        write_out_bytes_after_protect(alloc_base, alloc_size, new_extents, hp, restrictive, region_size_va, s_buf)
         alloc.extents = move new_extents
         let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
         add_committed(mut state.vm, added_bytes)
-        let _ = guest_write_u64(base_addr_va, start)
-        let _ = guest_write_u64(region_size_va, span)
+        if had_recommit_exec {
+            state.vm.record_code_invalidation(start, span)
+        }
         return STATUS_SUCCESS
     }
 
@@ -671,6 +962,9 @@ pub fn nt_free_virtual_memory(
             }
             return STATUS_MEMORY_NOT_ALLOCATED
         }
+        if state.vm.allocs[idx].mem_type == MEM_IMAGE {
+            return STATUS_UNABLE_TO_FREE_VM
+        }
         let base = state.vm.allocs[idx].base
         let size = state.vm.allocs[idx].size
         let host_len = state.vm.allocs[idx].host_len
@@ -678,9 +972,13 @@ pub fn nt_free_virtual_memory(
             return STATUS_ACCESS_VIOLATION
         }
         let committed_in_alloc: u64 = 0
+        let had_exec = false
         for e in state.vm.allocs[idx].extents {
             if e.state == MEM_COMMIT {
                 committed_in_alloc += e.len
+                if is_exec_protect(e.protect) {
+                    had_exec = true
+                }
             }
         }
         if !guest_vm_free(base, host_len) {
@@ -692,6 +990,9 @@ pub fn nt_free_virtual_memory(
             NotFound => empty_vm_alloc()
         }
         sub_committed(mut state.vm, committed_in_alloc)
+        if had_exec {
+            state.vm.record_code_invalidation(base, size)
+        }
         let _ = guest_write_u64(base_addr_va, base)
         let _ = guest_write_u64(region_size_va, size)
         return STATUS_SUCCESS
@@ -704,6 +1005,10 @@ pub fn nt_free_virtual_memory(
             state.vm.allocs.replace(idx, empty_vm_alloc())?
         } catch {
             NotFound => return STATUS_MEMORY_NOT_ALLOCATED
+        }
+        if alloc.mem_type == MEM_IMAGE {
+            let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+            return STATUS_UNABLE_TO_FREE_VM
         }
         let (start, span) = if req_size == 0 {
             if req_base != alloc.base {
@@ -733,6 +1038,7 @@ pub fn nt_free_virtual_memory(
         }
         let to_zero: Vec<(u64, u64)> = Vec.new()
         let removed_bytes: u64 = 0
+        let had_exec = false
         for e in alloc.extents {
             let e_end = e.offset + e.len
             if e_end <= rel_start { continue }
@@ -742,24 +1048,31 @@ pub fn nt_free_virtual_memory(
                 let ov_e = std.num.min(e_end, rel_end)
                 to_zero.push((ov_s, ov_e - ov_s))
                 removed_bytes += ov_e - ov_s
+                if is_exec_protect(e.protect) {
+                    had_exec = true
+                }
             }
         }
         let new_extents = set_extent_range(alloc.extents, rel_start, rel_end, MEM_RESERVE, 0u32)
         let hp = state.vm.host_page_size
+        let restrictive = state.vm.restrictive_subpage
         if !zero_subranges(alloc.base, hp, to_zero) {
-            let _ = sync_host_prot(alloc.base, alloc.size, alloc.extents, hp, rel_start, rel_end)
+            let _ = sync_host_prot(alloc.base, alloc.size, alloc.extents, hp, rel_start, rel_end, restrictive)
             let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
             return STATUS_UNABLE_TO_FREE_VM
         }
-        let prot_ok = sync_host_prot(alloc.base, alloc.size, new_extents, hp, rel_start, rel_end)
+        let prot_ok = sync_host_prot(alloc.base, alloc.size, new_extents, hp, rel_start, rel_end, restrictive)
         if !prot_ok {
-            let _ = sync_host_prot(alloc.base, alloc.size, alloc.extents, hp, rel_start, rel_end)
+            let _ = sync_host_prot(alloc.base, alloc.size, alloc.extents, hp, rel_start, rel_end, restrictive)
             let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
             return STATUS_UNABLE_TO_FREE_VM
         }
         alloc.extents = move new_extents
         let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
         sub_committed(mut state.vm, removed_bytes)
+        if had_exec {
+            state.vm.record_code_invalidation(start, span)
+        }
         let _ = guest_write_u64(base_addr_va, start)
         let _ = guest_write_u64(region_size_va, span)
         return STATUS_SUCCESS
@@ -813,6 +1126,7 @@ pub fn nt_protect_virtual_memory(
         return STATUS_CONFLICTING_ADDRESSES
     }
     let first_old_prot: Option<u32> = .None
+    let was_exec = false
     for e in alloc.extents {
         let e_end = e.offset + e.len
         if e_end <= rel_start { continue }
@@ -824,12 +1138,16 @@ pub fn nt_protect_virtual_memory(
         if first_old_prot.is_none() {
             first_old_prot = .Some(e.protect)
         }
+        if is_exec_protect(e.protect) {
+            was_exec = true
+        }
     }
     let .Some(old_prot) = first_old_prot else {
         let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
         return STATUS_NOT_COMMITTED
     }
-    // Reject output pointers that would become unwritable after the protection change.
+    let new_extents = set_extent_range(alloc.extents, rel_start, rel_end, MEM_COMMIT, new_protect)
+    // Reject output pointers that would become logically unwritable after the protection change.
     let new_host_p = effective_host_prot(new_protect)
     if (new_host_p & port_guest_mem.PROT_WRITE) == 0 {
         if ptr_overlaps_range(old_protect_va, 4, start, span)
@@ -840,23 +1158,47 @@ pub fn nt_protect_virtual_memory(
             return STATUS_ACCESS_VIOLATION
         }
     }
-    let new_extents = set_extent_range(alloc.extents, rel_start, rel_end, MEM_COMMIT, new_protect)
+    let alloc_base = alloc.base
+    let alloc_size = alloc.size
     let hp = state.vm.host_page_size
-    if !sync_host_prot(alloc.base, alloc.size, new_extents, hp, rel_start, rel_end) {
-        let _ = sync_host_prot(alloc.base, alloc.size, alloc.extents, hp, rel_start, rel_end)
+    let restrictive = state.vm.restrictive_subpage
+    if restrictive {
+        if (ptr_overlaps_range(old_protect_va, 4, alloc_base, alloc_size)
+                && !out_ptr_logically_writable(new_extents, alloc_base, alloc_size, old_protect_va, 4))
+            || (ptr_overlaps_range(base_addr_va, 8, alloc_base, alloc_size)
+                && !out_ptr_logically_writable(new_extents, alloc_base, alloc_size, base_addr_va, 8))
+            || (ptr_overlaps_range(region_size_va, 8, alloc_base, alloc_size)
+                && !out_ptr_logically_writable(new_extents, alloc_base, alloc_size, region_size_va, 8))
+        {
+            let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+            return STATUS_ACCESS_VIOLATION
+        }
+    }
+    if !sync_host_prot(alloc_base, alloc_size, new_extents, hp, rel_start, rel_end, restrictive) {
+        let _ = sync_host_prot(alloc_base, alloc_size, alloc.extents, hp, rel_start, rel_end, restrictive)
         let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
         return STATUS_UNSUCCESSFUL
     }
+    let old_buf: [u8; 4] = [0u8; 4]
+    let b_buf: [u8; 8] = [0u8; 8]
+    let s_buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u32_le_slice(mut old_buf, 0, old_prot)
+    std.bytes.store_u64_le_slice(mut b_buf, 0, start)
+    std.bytes.store_u64_le_slice(mut s_buf, 0, span)
+    write_out_bytes_after_protect(alloc_base, alloc_size, new_extents, hp, restrictive, old_protect_va, old_buf)
+    write_out_bytes_after_protect(alloc_base, alloc_size, new_extents, hp, restrictive, base_addr_va, b_buf)
+    write_out_bytes_after_protect(alloc_base, alloc_size, new_extents, hp, restrictive, region_size_va, s_buf)
     alloc.extents = move new_extents
     let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
-    let _ = guest_write_u32(old_protect_va, old_prot)
-    let _ = guest_write_u64(base_addr_va, start)
-    let _ = guest_write_u64(region_size_va, span)
+    if was_exec || is_exec_protect(new_protect) {
+        state.vm.record_code_invalidation(start, span)
+    }
     STATUS_SUCCESS
 }
 
 /// `NtQueryVirtualMemory(ProcessHandle, BaseAddress, InfoClass, Info, Length, ReturnLength)`.
-/// Supports `MemoryBasicInformation` (`0`, 48-byte Win64 struct).
+/// Supports `MemoryBasicInformation` (`0`, 48-byte Win64 struct) and
+/// `MemoryMappedFilenameInformation` (`2`, Win64 `UNICODE_STRING` + NUL-terminated UTF-16LE NT path).
 pub fn nt_query_virtual_memory(
     state: NtdllState,
     process_handle: u64,
@@ -868,6 +1210,49 @@ pub fn nt_query_virtual_memory(
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     if !is_current_process(process_handle) {
         return STATUS_INVALID_HANDLE
+    }
+    if info_class == MEMORY_MAPPED_FILENAME_INFORMATION_CLASS {
+        let page_base = align_down64(base_address, GUEST_PAGE_SIZE)
+        let .Some(idx) = find_alloc_index_containing(state.vm, page_base) else {
+            guest_write_opt_u64(ret_len_va, 0)
+            return STATUS_INVALID_ADDRESS
+        }
+        let a = state.vm.allocs[idx]
+        if (a.mem_type != MEM_IMAGE && a.mem_type != MEM_MAPPED) || a.nt_path.is_empty() {
+            guest_write_opt_u64(ret_len_va, 0)
+            return STATUS_FILE_INVALID
+        }
+        let raw_utf16 = win32_rt_base.utf8_to_utf16le_z(a.nt_path)
+        let max_bytes = std.num.min(raw_utf16.len(), 0xFFFE)
+        let str_bytes = if max_bytes >= 2 { max_bytes - 2 } else { 0 }
+        let needed = win32_abi_core.UNICODE_STRING_SIZE + max_bytes
+        guest_write_opt_u64(ret_len_va, needed)
+        if length < win32_abi_core.UNICODE_STRING_SIZE {
+            return STATUS_INFO_LENGTH_MISMATCH
+        }
+        if length < needed {
+            return STATUS_BUFFER_OVERFLOW
+        }
+        if info_va == 0 {
+            return STATUS_ACCESS_VIOLATION
+        }
+        let .Some(payload_va) = checked_add64(info_va, win32_abi_core.UNICODE_STRING_SIZE) else {
+            return STATUS_ACCESS_VIOLATION
+        }
+        if checked_add64(payload_va, max_bytes).is_none() {
+            return STATUS_ACCESS_VIOLATION
+        }
+        if raw_utf16.len() > 0xFFFE && max_bytes >= 2 {
+            raw_utf16[str_bytes] = 0u8
+            raw_utf16[str_bytes + 1] = 0u8
+        }
+        if !write_unicode_string_hdr(info_va, str_bytes.to_u16(), max_bytes.to_u16(), payload_va) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        if max_bytes > 0 && !guest_write_bytes(payload_va, raw_utf16.view_of()[0..max_bytes]) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        return STATUS_SUCCESS
     }
     if info_class != MEMORY_BASIC_INFORMATION_CLASS {
         return STATUS_INVALID_INFO_CLASS

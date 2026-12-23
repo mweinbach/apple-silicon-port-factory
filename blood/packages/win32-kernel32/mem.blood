@@ -384,6 +384,45 @@ pub fn virtual_protect(
     1
 }
 
+/// `VirtualProtectEx(hProcess, lpAddress, dwSize, flNewProtect, lpflOldProtect)`.
+pub fn virtual_protect_ex(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_process: u64,
+    lp_address: u64,
+    dw_size: u64,
+    fl_new_protect: u32,
+    lpfl_old_protect: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_process != CURRENT_PROCESS_HANDLE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    virtual_protect(mut state, mut nt, lp_address, dw_size, fl_new_protect, lpfl_old_protect)
+}
+
+/// `FlushInstructionCache(hProcess, lpBaseAddress, dwSize)`.
+/// Records `(lpBaseAddress, dwSize)` (or the full-flush sentinel `(0, 0)` when
+/// `lpBaseAddress == 0`) in `nt.vm.pending_code_invalidations` and bumps
+/// `GLOBAL_SLOT_CODE_GEN`.
+pub fn flush_instruction_cache(
+    mut nt: win32_ntdll.NtdllState,
+    h_process: u64,
+    lp_base_address: u64,
+    dw_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_process != CURRENT_PROCESS_HANDLE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if lp_base_address == 0u64 {
+        nt.record_code_invalidation(0u64, 0u64)
+    } else {
+        nt.record_code_invalidation(lp_base_address, dw_size)
+    }
+    1
+}
+
 /// `GetWriteWatch(dwFlags, lpBaseAddress, dwRegionSize, lpAddresses, lpdwCount, lpdwGranularity)`.
 /// Returns `0` on success, or `WRITE_WATCH_FAILED` (`(UINT)-1`) on failure.
 /// When `WRITE_WATCH_FLAG_RESET` is set, only the pages returned in `lpAddresses` are reset.

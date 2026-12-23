@@ -1286,3 +1286,337 @@ test "query information process thread and logical processor classes" {
         }
     }
 }
+
+test "vm restrictive subpage protection aggregation" {
+    assert restrictive_subpage_prot([]) == port_guest_mem.PROT_NONE
+    assert restrictive_subpage_prot([PAGE_READWRITE]) == port_guest_mem.PROT_RW
+    assert restrictive_subpage_prot([PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY]) == port_guest_mem.PROT_RW
+    assert (restrictive_subpage_prot([PAGE_EXECUTE_READWRITE]) & port_guest_mem.PROT_EXEC) == 0
+    assert restrictive_subpage_prot([PAGE_READWRITE, PAGE_READONLY]) == port_guest_mem.PROT_READ
+    assert restrictive_subpage_prot([PAGE_READWRITE, PAGE_EXECUTE]) == port_guest_mem.PROT_READ
+    assert restrictive_subpage_prot([PAGE_READWRITE, PAGE_EXECUTE_READ]) == port_guest_mem.PROT_READ
+    assert restrictive_subpage_prot([PAGE_READWRITE, PAGE_NOACCESS]) == port_guest_mem.PROT_NONE
+    assert restrictive_subpage_prot([PAGE_READWRITE, PAGE_READWRITE | PAGE_GUARD]) == port_guest_mem.PROT_NONE
+    assert restrictive_subpage_prot([PAGE_READONLY, PAGE_READONLY | PAGE_GUARD]) == port_guest_mem.PROT_NONE
+
+    provide { port_guest_mem.GuestMemSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let saved_cg = code_gen()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(4096)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_CODE_GEN, saved_cg)
+            restore_tls(tls)
+        }
+
+        let base_va = scratch + 0
+        let size_va = scratch + 8
+        let old_va = scratch + 16
+        let mbi_va = scratch + 64
+        let ret_va = scratch + 128
+
+        assert state.vm.restrictive_subpage
+        // Reserve 4 logical 4 KiB pages (one 16 KiB host page on Apple Silicon).
+        let _ = guest_write_u64(base_va, 0)
+        let _ = guest_write_u64(size_va, 4 * GUEST_PAGE_SIZE)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_RESERVE, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let base = guest_read_u64(base_va) ?? 0
+        assert base != 0
+
+        // Commit pages 0 and 1 as RW; uncommitted pages 2 and 3 must not block write.
+        let _ = guest_write_u64(base_va, base)
+        let _ = guest_write_u64(size_va, 2 * GUEST_PAGE_SIZE)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_COMMIT, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        assert state.vm.host_prot_at(base) == .Some(port_guest_mem.PROT_RW)
+        let _ = guest_write_u32(base + 4, 0x1122_3344)
+
+        if state.vm.host_page_size() >= 2 * GUEST_PAGE_SIZE {
+            // Protect page 1 to PAGE_READONLY while `old_protect_va` resides on sibling RW page 0.
+            let p1 = base + GUEST_PAGE_SIZE
+            let _ = guest_write_u64(base_va, p1)
+            let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READONLY, base + 16,
+            ) == STATUS_SUCCESS
+            assert (guest_read_u32(base + 16) ?? 0) == PAGE_READWRITE
+            assert state.vm.host_prot_at(base) == .Some(port_guest_mem.PROT_READ)
+            assert state.vm.host_prot_at(p1) == .Some(port_guest_mem.PROT_READ)
+
+            // Logical 4 KiB protections stay distinct.
+            assert nt_query_virtual_memory(
+                state, CURRENT_PROCESS_HANDLE, base, MEMORY_BASIC_INFORMATION_CLASS, mbi_va, 48, ret_va,
+            ) == STATUS_SUCCESS
+            assert (guest_read_u32(mbi_va + 36) ?? 0) == PAGE_READWRITE
+            assert nt_query_virtual_memory(
+                state, CURRENT_PROCESS_HANDLE, p1, MEMORY_BASIC_INFORMATION_CLASS, mbi_va, 48, ret_va,
+            ) == STATUS_SUCCESS
+            assert (guest_read_u32(mbi_va + 36) ?? 0) == PAGE_READONLY
+
+            // Opting out (`restrictive_subpage = false`) restores permissive union.
+            state.vm.restrictive_subpage = false
+            assert state.vm.host_prot_at(base) == .Some(port_guest_mem.PROT_RW)
+            state.vm.restrictive_subpage = true
+
+            // Any PAGE_NOACCESS or PAGE_GUARD committed subpage drops host page to PROT_NONE.
+            let _ = guest_write_u64(base_va, p1)
+            let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_NOACCESS, old_va,
+            ) == STATUS_SUCCESS
+            assert state.vm.host_prot_at(base) == .Some(port_guest_mem.PROT_NONE)
+
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READWRITE | PAGE_GUARD, old_va,
+            ) == STATUS_SUCCESS
+            assert state.vm.host_prot_at(base) == .Some(port_guest_mem.PROT_NONE)
+
+            // Restoring page 1 to RW restores host PROT_RW (pages 2 and 3 still uncommitted).
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READWRITE, old_va,
+            ) == STATUS_SUCCESS
+            assert state.vm.host_prot_at(base) == .Some(port_guest_mem.PROT_RW)
+            assert (guest_read_u32(base + 4) ?? 0) == 0x1122_3344
+        }
+    }
+}
+
+test "vm register mapped image sections refuse free and query mapped filename" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let saved_cg = code_gen()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(4096)
+        let img_len = 0x1_0000u64
+        let img_base = alloc_scratch_page(img_len)
+        assert scratch != 0 && img_base != 0
+        let _ = guest_write_u32(img_base, 0x0090_5A4Du32)
+        defer {
+            let _ = (try port_guest_mem.vm_protect(img_base, img_len, port_guest_mem.PROT_RW)).is_ok()
+            free_scratch_page(img_base, img_len)
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_CODE_GEN, saved_cg)
+            restore_tls(tls)
+        }
+
+        let nt_path = "\\Device\\HarddiskVolume1\\Games\\app.exe"
+        assert !state.vm.register_mapped_image(0, 0x1000, nt_path)
+        assert !state.vm.register_mapped_image(img_base, 0, nt_path)
+        assert state.vm.register_mapped_image(img_base, 3 * GUEST_PAGE_SIZE, nt_path)
+        // Overlapping registration is rejected.
+        assert !state.vm.register_mapped_image(img_base, GUEST_PAGE_SIZE, nt_path)
+        assert !state.vm.register_mapped_image(img_base + GUEST_PAGE_SIZE, GUEST_PAGE_SIZE, nt_path)
+        // Section updates & bounds check.
+        assert state.vm.register_image_section(img_base + GUEST_PAGE_SIZE, GUEST_PAGE_SIZE, PAGE_EXECUTE_READ)
+        assert state.vm.register_image_section(img_base + 2 * GUEST_PAGE_SIZE, GUEST_PAGE_SIZE, PAGE_READWRITE)
+        assert !state.vm.register_image_section(img_base + 3 * GUEST_PAGE_SIZE, GUEST_PAGE_SIZE, PAGE_READWRITE)
+        assert !state.vm.register_image_section(img_base, GUEST_PAGE_SIZE, 0x9999)
+
+        let base_va = scratch + 0
+        let size_va = scratch + 8
+        let old_va = scratch + 16
+        let mbi_va = scratch + 64
+        let ret_va = scratch + 128
+        let out_va = scratch + 257 // unaligned (+1)
+
+        // MemoryBasicInformation reports MEM_IMAGE, MEM_COMMIT, AllocationBase, and section protections.
+        assert nt_query_virtual_memory(
+            state, CURRENT_PROCESS_HANDLE, img_base, MEMORY_BASIC_INFORMATION_CLASS, mbi_va, 48, ret_va,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u64(mbi_va + 8) ?? 0) == img_base
+        assert (guest_read_u32(mbi_va + 16) ?? 0) == PAGE_EXECUTE_WRITECOPY
+        assert (guest_read_u32(mbi_va + 32) ?? 0) == MEM_COMMIT
+        assert (guest_read_u32(mbi_va + 36) ?? 0) == PAGE_READONLY
+        assert (guest_read_u32(mbi_va + 40) ?? 0) == MEM_IMAGE
+
+        assert nt_query_virtual_memory(
+            state, CURRENT_PROCESS_HANDLE, img_base + GUEST_PAGE_SIZE + 0x55, MEMORY_BASIC_INFORMATION_CLASS, mbi_va, 48, ret_va,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u64(mbi_va + 8) ?? 0) == img_base
+        assert (guest_read_u32(mbi_va + 36) ?? 0) == PAGE_EXECUTE_READ
+
+        // NtFreeVirtualMemory refuses both MEM_RELEASE and MEM_DECOMMIT on MEM_IMAGE.
+        let _ = guest_write_u64(base_va, img_base)
+        let _ = guest_write_u64(size_va, 0)
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_RELEASE,
+        ) == STATUS_UNABLE_TO_FREE_VM
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_DECOMMIT,
+        ) == STATUS_UNABLE_TO_FREE_VM
+        assert state.vm.allocation_count() == 1
+
+        // MemoryMappedFilenameInformation (2): unmapped, private, short buffers, and full write.
+        assert nt_query_virtual_memory(
+            state, CURRENT_PROCESS_HANDLE, 0x0000_0000_0001_0000, MEMORY_MAPPED_FILENAME_INFORMATION_CLASS, out_va, 256, ret_va,
+        ) == STATUS_INVALID_ADDRESS
+        assert (guest_read_u64(ret_va) ?? 99) == 0
+
+        let _ = guest_write_u64(base_va, 0)
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let priv_va = guest_read_u64(base_va) ?? 0
+        assert nt_query_virtual_memory(
+            state, CURRENT_PROCESS_HANDLE, priv_va, MEMORY_MAPPED_FILENAME_INFORMATION_CLASS, out_va, 256, ret_va,
+        ) == STATUS_FILE_INVALID
+        assert (guest_read_u64(ret_va) ?? 99) == 0
+
+        let expected_u16 = win32_rt_base.utf8_to_utf16le_z(nt_path)
+        let needed = 16u64 + expected_u16.len()
+        assert nt_query_virtual_memory(
+            state, CURRENT_PROCESS_HANDLE, img_base + 0x1234, MEMORY_MAPPED_FILENAME_INFORMATION_CLASS, 0, 0, ret_va,
+        ) == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u64(ret_va) ?? 0) == needed
+
+        assert nt_query_virtual_memory(
+            state, CURRENT_PROCESS_HANDLE, img_base + 0x1234, MEMORY_MAPPED_FILENAME_INFORMATION_CLASS, out_va, 16, ret_va,
+        ) == STATUS_BUFFER_OVERFLOW
+        assert (guest_read_u64(ret_va) ?? 0) == needed
+
+        assert nt_query_virtual_memory(
+            state, CURRENT_PROCESS_HANDLE, img_base + 0x1234, MEMORY_MAPPED_FILENAME_INFORMATION_CLASS, out_va, needed, ret_va,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u64(ret_va) ?? 0) == needed
+        assert port_guest_mem.GuestMemSys.rd_u16(out_va) == (expected_u16.len() - 2).to_u16()
+        assert port_guest_mem.GuestMemSys.rd_u16(out_va + 2) == expected_u16.len().to_u16()
+        assert (guest_read_u64(out_va + 8) ?? 0) == out_va + 16
+        assert win32_rt_base.read_unicode_string(out_va, 256)? == nt_path
+        assert port_guest_mem.GuestMemSys.rd_u16(out_va + 16 + expected_u16.len() - 2) == 0u16
+
+        // NtProtectVirtualMemory works on MEM_IMAGE .text and queues code invalidation.
+        let _ = guest_write_u64(base_va, img_base + GUEST_PAGE_SIZE)
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READWRITE, old_va,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u32(old_va) ?? 0) == PAGE_EXECUTE_READ
+        let inv = state.take_code_invalidations()
+        assert inv.len() == 1 && inv[0] == (img_base + GUEST_PAGE_SIZE, GUEST_PAGE_SIZE)
+
+        // Destroying NtdllState must NOT unmap externally owned MEM_IMAGE.
+        state.destroy()
+        assert (try port_guest_mem.vm_protect(img_base, img_len, port_guest_mem.PROT_RW)).is_ok()
+        assert (guest_read_u32(img_base) ?? 0) == 0x0090_5A4Du32
+    }
+}
+
+test "vm code invalidation queue and GLOBAL_SLOT_CODE_GEN bumps" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let saved_cg = code_gen()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(4096)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_CODE_GEN, saved_cg)
+            restore_tls(tls)
+        }
+
+        let base_va = scratch + 0
+        let size_va = scratch + 8
+        let old_va = scratch + 16
+        let _ = guest_write_u64(base_va, 0)
+        let _ = guest_write_u64(size_va, 2 * GUEST_PAGE_SIZE)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let base = guest_read_u64(base_va) ?? 0
+
+        // RW -> RO does not invalidate code or bump code_gen.
+        let cg0 = code_gen()
+        let _ = guest_write_u64(base_va, base)
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READONLY, old_va,
+        ) == STATUS_SUCCESS
+        assert code_gen() == cg0
+        assert state.take_code_invalidations().is_empty()
+
+        // Failed NtProtectVirtualMemory does not invalidate.
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, 0xDEAD, old_va,
+        ) == STATUS_INVALID_PAGE_PROTECTION
+        assert code_gen() == cg0
+        assert state.take_code_invalidations().is_empty()
+
+        // RO -> RX and RX -> RW both invalidate and bump code_gen.
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_EXECUTE_READ, old_va,
+        ) == STATUS_SUCCESS
+        let cg1 = code_gen()
+        assert cg1 != cg0
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_READWRITE, old_va,
+        ) == STATUS_SUCCESS
+        let cg2 = code_gen()
+        assert cg2 != cg1
+        let inv1 = state.take_code_invalidations()
+        assert inv1.len() == 2
+        assert inv1[0] == (base, GUEST_PAGE_SIZE)
+        assert inv1[1] == (base, GUEST_PAGE_SIZE)
+        assert state.take_code_invalidations().is_empty()
+
+        // Decommit of an executable page invalidates.
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_EXECUTE_READWRITE, old_va,
+        ) == STATUS_SUCCESS
+        let _ = state.take_code_invalidations()
+        let cg3 = code_gen()
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_DECOMMIT,
+        ) == STATUS_SUCCESS
+        assert code_gen() != cg3
+        let inv2 = state.take_code_invalidations()
+        assert inv2.len() == 1 && inv2[0] == (base, GUEST_PAGE_SIZE)
+
+        // Release of an allocation containing an executable page invalidates full allocation span.
+        let p1 = base + GUEST_PAGE_SIZE
+        let _ = guest_write_u64(base_va, p1)
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, PAGE_EXECUTE_READ, old_va,
+        ) == STATUS_SUCCESS
+        let _ = state.take_code_invalidations()
+        let cg4 = code_gen()
+        let _ = guest_write_u64(base_va, base)
+        let _ = guest_write_u64(size_va, 0)
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_RELEASE,
+        ) == STATUS_SUCCESS
+        assert code_gen() != cg4
+        let inv3 = state.take_code_invalidations()
+        assert inv3.len() == 1 && inv3[0] == (base, 2 * GUEST_PAGE_SIZE)
+
+        // Release of a non-exec allocation does not invalidate.
+        let _ = guest_write_u64(base_va, 0)
+        let _ = guest_write_u64(size_va, GUEST_PAGE_SIZE)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0, size_va, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let cg5 = code_gen()
+        let _ = guest_write_u64(size_va, 0)
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_RELEASE,
+        ) == STATUS_SUCCESS
+        assert code_gen() == cg5
+        assert state.take_code_invalidations().is_empty()
+
+        // Full-flush sentinel when base == 0.
+        state.record_code_invalidation(0, 0x100)
+        assert code_gen() != cg5
+        let inv4 = state.take_code_invalidations()
+        assert inv4.len() == 1 && inv4[0] == (0u64, 0u64)
+    }
+}

@@ -1022,3 +1022,70 @@ test "extended cryptsp hmac streaming dpapi empty and msasn1 options bitstring u
         }
     }
 }
+
+test "secur32 and sspicli sspi exports have zero collisions with win32_crypt32" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi } {
+        provide { DpapiKeyHook.Ephemeral } {
+            let sspi_end = SCHANNEL_SSPI_FIRST_INDEX + SCHANNEL_SSPI_EXPORT_COUNT
+            assert SCHANNEL_SSPI_EXPORT_COUNT == 28
+
+            // Verify zero overlapping export names between win32_crypt32 and win32_crypt_extra.
+            for i in 0u64..win32_crypt32.SECUR32_EXPORT_COUNT {
+                let c32_name = win32_crypt32.SECUR32_EXPORT_NAMES[i]
+                for j in SCHANNEL_SSPI_FIRST_INDEX..sspi_end {
+                    assert c32_name != EXPORT_NAMES[j]
+                }
+            }
+
+            let reg = win32_abi_core.DllRegistry.new()
+            win32_crypt32.register_exports(mut reg)
+            let after_c32 = reg.builtin_count()
+            assert after_c32 == win32_crypt32.TOTAL_EXPORT_COUNT + win32_crypt32.SECUR32_EXPORT_COUNT
+            win32_crypt_extra.register_exports(mut reg)
+            // Exact builtin count proves zero overwrites/duplicate registrations.
+            assert reg.builtin_count() == after_c32 + TOTAL_EXPORT_COUNT + (2u64 * SCHANNEL_SSPI_EXPORT_COUNT)
+
+            // GetUserNameEx{A,W} stay owned by win32_crypt32.
+            for i in 0u64..win32_crypt32.SECUR32_EXPORT_COUNT {
+                let name = win32_crypt32.SECUR32_EXPORT_NAMES[i]
+                let expected = win32_crypt32.DISPATCH_BASE
+                    + ((win32_crypt32.CRYPT32_EXPORT_COUNT + win32_crypt32.WINTRUST_EXPORT_COUNT + i) * win32_crypt32.DISPATCH_STRIDE)
+                assert reg.resolve_name(SECUR32_DLL, name)? == .FnPtr(expected)
+                assert reg.resolve_name(SSPICLI_DLL, name)? == .FnPtr(expected)
+            }
+
+            // All 28 SSPI exports resolve across secur32.dll, sspicli.dll, and schannel.dll.
+            for i in SCHANNEL_SSPI_FIRST_INDEX..sspi_end {
+                let name = EXPORT_NAMES[i]
+                let expected = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+                assert reg.resolve_name(SECUR32_DLL, name)? == .FnPtr(expected)
+                assert reg.resolve_name(SSPICLI_DLL, name)? == .FnPtr(expected)
+                assert reg.resolve_name(SCHANNEL_DLL, name)? == .FnPtr(expected)
+                assert export_va(SECUR32_DLL, name) == .Some(expected)
+                assert export_va(SSPICLI_DLL, name) == .Some(expected)
+            }
+
+            // Schannel-only SSL exports stay out of secur32.dll / sspicli.dll.
+            assert reg.resolve_name(SCHANNEL_DLL, "SslEmptyCacheA")? is .FnPtr(_)
+            assert (try reg.resolve_name(SECUR32_DLL, "SslEmptyCacheA")).is_err()
+            assert (try reg.resolve_name(SSPICLI_DLL, "SslEmptyCacheA")).is_err()
+            assert export_va(SECUR32_DLL, "SslEmptyCacheA").is_none()
+
+            // Dispatch key SSPI exports directly through secur32.dll with honest status codes.
+            let st = CryptExtraState.new()
+            defer { st.destroy() }
+            assert (dispatch_name(mut st, SECUR32_DLL, "InitSecurityInterfaceW", Win64Args {}) ?? 0u64) != 0u64
+            assert dispatch_name(mut st, SECUR32_DLL, "DeleteSecurityContext", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SECUR32_DLL, "DeleteSecurityContext", Win64Args.from_regs(0x1000, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name(mut st, SECUR32_DLL, "FreeCredentialsHandle", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(0x1000, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name(mut st, SECUR32_DLL, "EncryptMessage", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+            assert dispatch_name(mut st, SECUR32_DLL, "DecryptMessage", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+            assert dispatch_name(mut st, SSPICLI_DLL, "InitializeSecurityContextW", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+            assert dispatch_name(mut st, SSPICLI_DLL, "AcquireCredentialsHandleW", Win64Args {}) == .Some(status_to_rax(SEC_E_NO_CREDENTIALS))
+            assert dispatch_name(mut st, SECUR32_DLL, "QueryContextAttributesW", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SECUR32_DLL, "MakeSignature", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+            assert dispatch_name(mut st, SECUR32_DLL, "VerifySignature", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+        }
+    }
+}

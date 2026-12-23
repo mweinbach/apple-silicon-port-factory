@@ -754,3 +754,140 @@ test "temp file name and extended file information by handle" {
         assert delete_file_a(nt, out_a) == 1
     }
 }
+
+test "flush instruction cache virtual protect invalidation and query dos device" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        StdioSink.Noop,
+        ExternalHandleHook.None,
+        GuestCallbackRunner.Unavailable,
+        ModuleInfoHooks.Unavailable,
+    } {
+        let tls = save_tls()
+        let saved_cg = win32_ntdll.code_gen()
+        let nt = win32_ntdll.NtdllState.with_drive_c("/tmp")?
+        let state = Kernel32State.with_cmdline("app.exe")
+        let (buf, buf_len) = alloc_test_buf(4096)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            port_guest_mem.GuestMemSys.global_store(win32_ntdll.GLOBAL_SLOT_CODE_GEN, saved_cg)
+            restore_tls(tls)
+        }
+
+        // FlushInstructionCache dispatch: ranged, full-flush sentinel, and invalid handle.
+        let cg0 = win32_ntdll.code_gen()
+        let r1 = dispatch_kernel32(
+            mut state, mut nt, "FlushInstructionCache",
+            win32_ntdll.Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 0x0000_0001_4000_1000, 0x200, 0, 0),
+        )
+        assert r1 == .Return64(1)
+        assert win32_ntdll.code_gen() != cg0
+        let r2 = dispatch_kernel32(
+            mut state, mut nt, "FlushInstructionCache",
+            win32_ntdll.Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 0, 0x555, 0, 0),
+        )
+        assert r2 == .Return64(1)
+        set_last_error(0)
+        let r3 = dispatch_kernel32(
+            mut state, mut nt, "FlushInstructionCache",
+            win32_ntdll.Win64Args.from_host_call(0xDEAD, 0x1000, 0x100, 0, 0),
+        )
+        assert r3 == .Return64(0)
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        let inv = nt.take_code_invalidations()
+        assert inv.len() == 2
+        assert inv[0] == (0x0000_0001_4000_1000u64, 0x200u64)
+        assert inv[1] == (0u64, 0u64)
+
+        // VirtualProtect & VirtualProtectEx delegate to NtProtectVirtualMemory and record invalidations.
+        let page = win32_ntdll.GUEST_PAGE_SIZE
+        let p = virtual_alloc(mut state, mut nt, 0, page, win32_ntdll.MEM_RESERVE | win32_ntdll.MEM_COMMIT, win32_ntdll.PAGE_READWRITE)
+        assert p != 0
+        let old_va = buf + 17
+        assert virtual_protect(mut state, mut nt, p, page, win32_ntdll.PAGE_EXECUTE_READ, old_va) == 1
+        let fake_rsp = buf + 256
+        assert guest_write_u64(fake_rsp + 0x20, old_va)
+        assert dispatch_kernel32(
+            mut state, mut nt, "VirtualProtectEx",
+            win32_ntdll.Win64Args.from_host_call(
+                CURRENT_PROCESS_HANDLE, p, page, win32_ntdll.PAGE_READWRITE.to_u64(), fake_rsp,
+            ),
+        ) == .Return64(1)
+        assert (guest_read_u32(old_va) ?? 0) == win32_ntdll.PAGE_EXECUTE_READ
+        set_last_error(0)
+        assert virtual_protect_ex(mut state, mut nt, 0xDEAD, p, page, win32_ntdll.PAGE_READONLY, old_va) == 0
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        let inv2 = nt.take_code_invalidations()
+        assert inv2.len() == 2
+        assert inv2[0] == (p, page)
+        assert inv2[1] == (p, page)
+        assert virtual_free(mut state, mut nt, p, 0, win32_ntdll.MEM_RELEASE) == 1
+
+        // VirtualFree refuses MEM_IMAGE.
+        let img_va: u64 = 0x0000_0001_4000_0000
+        assert nt.vm.register_mapped_image(img_va, page, "\\Device\\HarddiskVolume1\\app.exe")
+        set_last_error(0)
+        assert virtual_free(mut state, mut nt, img_va, 0, win32_ntdll.MEM_RELEASE) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // QueryDosDeviceA / QueryDosDeviceW: "C:", "c:", NULL, short buffer, unknown, trailing slash.
+        let name_a = buf + 513
+        let name_w = buf + 641
+        let out_va = buf + 1025 // unaligned (+1)
+        let _ = win32_rt_base.write_cstr_u8(name_a, 16, "C:")?
+        let _ = win32_rt_base.write_wstr_u16(name_w, 16, "c:")?
+
+        set_last_error(0)
+        assert query_dos_device_a(name_a, out_va, 24) == 0
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert query_dos_device_w(name_w, 0, 0) == 0
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert query_dos_device_a(0, out_va, 3) == 0
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+
+        assert dispatch_kernel32(
+            mut state, mut nt, "QueryDosDeviceA",
+            win32_ntdll.Win64Args.from_host_call(name_a, out_va, 64, 0, 0),
+        ) == .Return64(25)
+        assert win32_rt_base.read_cstr_u8(out_va, 64)? == "\\Device\\HarddiskVolume1"
+        assert (guest_read_u8(out_va + 23) ?? 1) == 0
+        assert (guest_read_u8(out_va + 24) ?? 1) == 0
+
+        assert dispatch_kernel32(
+            mut state, mut nt, "QueryDosDeviceW",
+            win32_ntdll.Win64Args.from_host_call(name_w, out_va, 64, 0, 0),
+        ) == .Return64(25)
+        assert win32_rt_base.read_wstr_u16(out_va, 64)? == "\\Device\\HarddiskVolume1"
+        assert (guest_read_u16(out_va + 46) ?? 1) == 0
+        assert (guest_read_u16(out_va + 48) ?? 1) == 0
+
+        assert query_dos_device_a(0, out_va, 4) == 4
+        assert win32_rt_base.read_cstr_u8(out_va, 16)? == "C:"
+        assert (guest_read_u8(out_va + 2) ?? 1) == 0
+        assert (guest_read_u8(out_va + 3) ?? 1) == 0
+
+        assert query_dos_device_w(0, out_va, 4) == 4
+        assert win32_rt_base.read_wstr_u16(out_va, 16)? == "C:"
+        assert (guest_read_u16(out_va + 4) ?? 1) == 0
+        assert (guest_read_u16(out_va + 6) ?? 1) == 0
+
+        let _ = win32_rt_base.write_cstr_u8(name_a, 16, "Z:")?
+        set_last_error(0)
+        assert query_dos_device_a(name_a, out_va, 64) == 0
+        assert get_last_error() == ERROR_FILE_NOT_FOUND
+
+        let _ = win32_rt_base.write_wstr_u16(name_w, 16, "C:\\")?
+        set_last_error(0)
+        assert query_dos_device_w(name_w, out_va, 64) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+    }
+}

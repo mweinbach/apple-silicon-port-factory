@@ -18,6 +18,8 @@ pub const CRYPTSP_DLL: str = "cryptsp.dll"
 pub const DPAPI_DLL: str = "dpapi.dll"
 pub const MSASN1_DLL: str = "msasn1.dll"
 pub const SCHANNEL_DLL: str = "schannel.dll"
+pub const SECUR32_DLL: str = "secur32.dll"
+pub const SSPICLI_DLL: str = "sspicli.dll"
 pub const CRYPTNET_DLL: str = "cryptnet.dll"
 pub const CREDUI_DLL: str = "credui.dll"
 pub const ADVAPI32_DLL: str = "advapi32.dll"
@@ -26,6 +28,11 @@ pub const CRYPTSP_EXPORT_COUNT: u64 = 39
 pub const DPAPI_EXPORT_COUNT: u64 = 7
 pub const MSASN1_EXPORT_COUNT: u64 = 86
 pub const SCHANNEL_EXPORT_COUNT: u64 = 42
+/// First index and count of the SSPI slice inside `schannel.dll` (`132..160`),
+/// also exported under `secur32.dll` (and forwarded from `sspicli.dll`).
+/// Disjoint from `win32_crypt32`'s `GetUserNameEx{A,W}` entries.
+pub const SCHANNEL_SSPI_FIRST_INDEX: u64 = 132
+pub const SCHANNEL_SSPI_EXPORT_COUNT: u64 = 28
 pub const CRYPTNET_EXPORT_COUNT: u64 = 21
 pub const CREDUI_EXPORT_COUNT: u64 = 26
 
@@ -293,8 +300,18 @@ pub fn dll_name_for_index(idx: u64) -> Option<str> {
 }
 
 /// Return the default synthetic dispatch VA for `(dll, name)` (case-insensitive DLL).
+/// Matches `secur32.dll` and `sspicli.dll` for the 28 SSPI exports (`132..160`).
 pub fn export_va(dll: str, name: str) -> Option<u64> {
     let want_dll = win32_crypt32.ascii_lower_str(dll)
+    if want_dll == SECUR32_DLL || want_dll == SSPICLI_DLL {
+        let sspi_end = SCHANNEL_SSPI_FIRST_INDEX + SCHANNEL_SSPI_EXPORT_COUNT
+        for i in SCHANNEL_SSPI_FIRST_INDEX..sspi_end {
+            if EXPORT_NAMES[i] == name {
+                return .Some(DISPATCH_BASE + (i * DISPATCH_STRIDE))
+            }
+        }
+        return .None
+    }
     for i in 0u64..TOTAL_EXPORT_COUNT {
         if EXPORT_NAMES[i] == name {
             if dll_name_for_index(i) is .Some(d) && d == want_dll {
@@ -352,6 +369,14 @@ pub fn register_exports_at(
         let .Some(dll) = dll_name_for_index(i) else { continue }
         let name = EXPORT_NAMES[i]
         reg.register_export(dll, .Name(name.clone()), .FnPtr(base + (i * stride)))
+    }
+    // Expose all 28 SSPI exports under `secur32.dll` (and `sspicli.dll` forwarders)
+    // without overlapping `win32_crypt32`'s `GetUserNameEx{A,W}`.
+    let sspi_end = SCHANNEL_SSPI_FIRST_INDEX + SCHANNEL_SSPI_EXPORT_COUNT
+    for i in SCHANNEL_SSPI_FIRST_INDEX..sspi_end {
+        let name = EXPORT_NAMES[i]
+        reg.register_export(SECUR32_DLL, .Name(name.clone()), .FnPtr(base + (i * stride)))
+        reg.register_forward(SSPICLI_DLL, .Name(name.clone()), SECUR32_DLL, .Name(name.clone()))
     }
 }
 

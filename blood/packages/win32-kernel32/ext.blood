@@ -1245,3 +1245,94 @@ pub fn is_api_set_implemented(contract_va: u64) -> u32 needs { port_guest_mem.Gu
     let (_, present) = win32_ntdll.api_set_lookup_exact(s)
     if present { 1u32 } else { 0u32 }
 }
+
+priv const DOS_DEVICE_C_NAME: str = "C:"
+priv const DOS_DEVICE_C_TARGET: str = "\\Device\\HarddiskVolume1"
+
+priv fn query_dos_device_impl(
+    lp_device_name: u64,
+    lp_target_path: u64,
+    ucch_max: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let target = if lp_device_name == 0u64 {
+        DOS_DEVICE_C_NAME
+    } else {
+        let name = if wide {
+            let .Some(s) = read_guest_wstr(lp_device_name, ERROR_INVALID_PARAMETER) else { return 0u32 }
+            s
+        } else {
+            let .Some(s) = read_guest_cstr(lp_device_name, ERROR_INVALID_PARAMETER) else { return 0u32 }
+            s
+        }
+        if name.is_empty() {
+            set_last_error_raw(ERROR_FILE_NOT_FOUND)
+            return 0u32
+        }
+        if name.ends_with("\\") {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return 0u32
+        }
+        if win32_rt_base.ascii_eq_ignore_case(name, DOS_DEVICE_C_NAME) {
+            DOS_DEVICE_C_TARGET
+        } else {
+            set_last_error_raw(ERROR_FILE_NOT_FOUND)
+            return 0u32
+        }
+    }
+    // Both `"C:"` and `"\Device\HarddiskVolume1"` are ASCII; return count includes
+    // both trailing NUL characters (`\0\0`) per Win32 `QueryDosDevice`.
+    let required = target.len() + 2u64
+    if ucch_max.to_u64() < required {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    if lp_target_path == 0u64 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let out = if wide {
+        let b = std.bytes.Bytes.with_capacity(required * 2u64)
+        for i in 0u64..target.len() {
+            b.push_u16_le(target.byte(i).to_u16())
+        }
+        b.push_u16_le(0u16)
+        b.push_u16_le(0u16)
+        move b
+    } else {
+        let b = std.bytes.Bytes.with_capacity(required)
+        b.push_str(target)
+        b.push_byte(0u8)
+        b.push_byte(0u8)
+        move b
+    }
+    if !guest_write_bytes(lp_target_path, out.view_of()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    required.to_u32()
+}
+
+/// `QueryDosDeviceA(lpDeviceName, lpTargetPath, ucchMax)`.
+/// Maps `"C:"` (case-insensitive) to `"\Device\HarddiskVolume1\0\0"` and `NULL`
+/// to `"C:\0\0"`. Returns the `CHAR` count including both trailing NULs, or `0`
+/// with `ERROR_INSUFFICIENT_BUFFER` if `ucchMax` is too small.
+pub fn query_dos_device_a(
+    lp_device_name: u64,
+    lp_target_path: u64,
+    ucch_max: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    query_dos_device_impl(lp_device_name, lp_target_path, ucch_max, false)
+}
+
+/// `QueryDosDeviceW(lpDeviceName, lpTargetPath, ucchMax)`.
+/// Maps `"C:"` (case-insensitive) to `"\Device\HarddiskVolume1\0\0"` and `NULL`
+/// to `"C:\0\0"`. Returns the `WCHAR` count including both trailing NULs, or `0`
+/// with `ERROR_INSUFFICIENT_BUFFER` if `ucchMax` is too small.
+pub fn query_dos_device_w(
+    lp_device_name: u64,
+    lp_target_path: u64,
+    ucch_max: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    query_dos_device_impl(lp_device_name, lp_target_path, ucch_max, true)
+}

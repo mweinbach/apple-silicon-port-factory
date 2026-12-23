@@ -87,6 +87,7 @@ pub const STATUS_TOO_MANY_OPENED_FILES: i32 = -0x3FFF_FEE7 // 0xC000_0119
 pub const STATUS_CANCELLED: i32 = -0x3FFF_FEE0 // 0xC000_0120
 pub const STATUS_CANNOT_DELETE: i32 = -0x3FFF_FEDF // 0xC000_0121
 pub const STATUS_FILE_CLOSED: i32 = -0x3FFF_FED8 // 0xC000_0128
+pub const STATUS_INVALID_ADDRESS: i32 = -0x3FFF_FEBF // 0xC000_0141
 pub const STATUS_PIPE_BROKEN: i32 = -0x3FFF_FEB5 // 0xC000_014B
 pub const STATUS_NOT_A_DIRECTORY: i32 = -0x3FFF_FEFD // 0xC000_0103
 pub const STATUS_NAME_TOO_LONG: i32 = -0x3FFF_FEFA // 0xC000_0106
@@ -193,6 +194,11 @@ pub const MEM_IMAGE: u32 = 0x0100_0000
 
 pub const MEMORY_BASIC_INFORMATION_CLASS: u32 = 0
 pub const MEMORY_BASIC_INFORMATION_SIZE: u64 = 48
+pub const MEMORY_MAPPED_FILENAME_INFORMATION_CLASS: u32 = 2
+
+/// Shared `port_guest_mem` process-global atomic slot mirroring
+/// `x86_exec.GLOBAL_SLOT_CODE_GEN` (`9`) for cross-thread code invalidation.
+pub const GLOBAL_SLOT_CODE_GEN: u32 = 9u32
 
 /// Logical Windows guest page size (4 KiB).
 pub const GUEST_PAGE_SIZE: u64 = 0x1000
@@ -590,6 +596,22 @@ pub fn NtdllState.process_heap_handle(s: NtdllState) -> u64 {
 /// Return `true` after `NtdllState.destroy()` has completed.
 pub fn NtdllState.is_destroyed(s: NtdllState) -> bool {
     s.destroyed
+}
+
+/// Queue a guest code-invalidation range `(base, size)` (or `(0, 0)` for a full
+/// flush when `base == 0` or `base + size` overflows) and bump `GLOBAL_SLOT_CODE_GEN`.
+pub fn NtdllState.record_code_invalidation(
+    mut s: NtdllState,
+    base: u64,
+    size: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    s.vm.record_code_invalidation(base, size)
+}
+
+/// Drain and return all queued guest code-invalidation `(base, size)` ranges
+/// (where `(0, 0)` denotes a full instruction-cache flush).
+pub fn NtdllState.take_code_invalidations(mut s: NtdllState) -> Vec<(u64, u64)> {
+    s.vm.take_code_invalidations()
 }
 
 /// Record a newly opened raw host descriptor for teardown tracking.

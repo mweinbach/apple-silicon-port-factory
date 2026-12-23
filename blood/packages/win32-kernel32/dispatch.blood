@@ -367,12 +367,15 @@ pub const EXP_GET_OVERLAPPED_RESULT_EX: u32 = 341
 pub const EXP_CANCEL_IO: u32 = 342
 pub const EXP_CANCEL_IO_EX: u32 = 343
 pub const EXP_IS_API_SET_IMPLEMENTED: u32 = 344
+pub const EXP_QUERY_DOS_DEVICE_A: u32 = 345
+pub const EXP_QUERY_DOS_DEVICE_W: u32 = 346
+pub const EXP_VIRTUAL_PROTECT_EX: u32 = 347
 
 /// Total number of distinct implemented `kernel32`/`kernelbase` exports.
-pub const KERNEL32_EXPORT_COUNT: u32 = 345
+pub const KERNEL32_EXPORT_COUNT: u32 = 348
 
 /// Canonical ordered export names indexed by export ID (`0..KERNEL32_EXPORT_COUNT`).
-pub const KERNEL32_EXPORT_NAMES: [str; 345] = [
+pub const KERNEL32_EXPORT_NAMES: [str; 348] = [
     "VirtualAlloc",
     "VirtualFree",
     "VirtualProtect",
@@ -718,6 +721,9 @@ pub const KERNEL32_EXPORT_NAMES: [str; 345] = [
     "CancelIo",
     "CancelIoEx",
     "IsApiSetImplemented",
+    "QueryDosDeviceA",
+    "QueryDosDeviceW",
+    "VirtualProtectEx",
 ]
 
 /// Look up the numeric export ID for a `kernel32`/`kernelbase` symbol name.
@@ -1437,7 +1443,8 @@ pub fn dispatch_kernel32_by_id(
                 .Return64(0)
             }
         }
-        EXP_HEAP_SET_INFORMATION | EXP_VIRTUAL_UNLOCK | EXP_FLUSH_INSTRUCTION_CACHE | EXP_SET_CONSOLE_CTRL_HANDLER | EXP_ALLOC_CONSOLE | EXP_FREE_CONSOLE | EXP_SET_CONSOLE_TEXT_ATTRIBUTE | EXP_SET_CONSOLE_TITLE_A => .Return64(1)
+        EXP_FLUSH_INSTRUCTION_CACHE => ret32(flush_instruction_cache(mut nt, args.arg(0), args.arg(1), args.arg(2)))
+        EXP_HEAP_SET_INFORMATION | EXP_VIRTUAL_UNLOCK | EXP_SET_CONSOLE_CTRL_HANDLER | EXP_ALLOC_CONSOLE | EXP_FREE_CONSOLE | EXP_SET_CONSOLE_TEXT_ATTRIBUTE | EXP_SET_CONSOLE_TITLE_A => .Return64(1)
         EXP_HEAP_QUERY_INFORMATION => {
             if args.arg(2) != 0 && args.arg(3) >= 4 { let _ = guest_write_u32(args.arg(2), 0u32) }
             guest_write_opt_u64(args.arg(4), 4u64)
@@ -1520,6 +1527,11 @@ pub fn dispatch_kernel32_by_id(
         EXP_CANCEL_IO => ret32(cancel_io(args.arg(0)))
         EXP_CANCEL_IO_EX => ret32(cancel_io_ex(args.arg(0), args.arg(1)))
         EXP_IS_API_SET_IMPLEMENTED => ret32(is_api_set_implemented(args.arg(0)))
+        EXP_QUERY_DOS_DEVICE_A => ret32(query_dos_device_a(args.arg(0), args.arg(1), args.u32(2)))
+        EXP_QUERY_DOS_DEVICE_W => ret32(query_dos_device_w(args.arg(0), args.arg(1), args.u32(2)))
+        EXP_VIRTUAL_PROTECT_EX => ret32(virtual_protect_ex(
+            mut state, mut nt, args.arg(0), args.arg(1), args.arg(2), args.u32(3), args.arg(4),
+        ))
         _ => .Unimplemented
     }
 }

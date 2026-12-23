@@ -1,6 +1,8 @@
 /// `DllRegistry` registration and unaligned-safe Win64 ABI dispatch for
 /// `crypt32.dll` (23 exports), `wintrust.dll` (2 exports), and `secur32.dll`
-/// (13 exports, plus 13 `sspicli.dll` forwarders to `secur32.dll`).
+/// (2 identity exports, plus 2 `sspicli.dll` forwarders to `secur32.dll`; the
+/// 28 SSPI exports on `secur32.dll` / `sspicli.dll` are owned exclusively by
+/// `win32_crypt_extra` to avoid duplicate conflicting registrations).
 ///
 /// Follows the `x86_interp.InterpStop.HostCall` stack convention: register
 /// arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, `r9`, and the 5th+ argument
@@ -27,7 +29,7 @@ pub const DISPATCH_STRIDE: u64 = 16
 /// Direct export counts per DLL and total.
 pub const CRYPT32_EXPORT_COUNT: u64 = 23
 pub const WINTRUST_EXPORT_COUNT: u64 = 2
-pub const SECUR32_EXPORT_COUNT: u64 = 13
+pub const SECUR32_EXPORT_COUNT: u64 = 2
 pub const TOTAL_EXPORT_COUNT: u64 = CRYPT32_EXPORT_COUNT + WINTRUST_EXPORT_COUNT + SECUR32_EXPORT_COUNT
 
 /// Exclusive upper bound of the default dispatch range.
@@ -66,22 +68,11 @@ pub const WINTRUST_EXPORT_NAMES: [str; 2] = [
     "WinVerifyTrustEx"
 ]
 
-/// Exact Win32 export names registered under `secur32.dll` (indices `25..38`)
-/// and forwarded from `sspicli.dll`.
-pub const SECUR32_EXPORT_NAMES: [str; 13] = [
+/// Exact Win32 export names registered under `secur32.dll` (indices `25..27`)
+/// and forwarded from `sspicli.dll`. SSPI exports live in `win32_crypt_extra`.
+pub const SECUR32_EXPORT_NAMES: [str; 2] = [
     "GetUserNameExA"
     "GetUserNameExW"
-    "EnumerateSecurityPackagesA"
-    "EnumerateSecurityPackagesW"
-    "FreeContextBuffer"
-    "AcquireCredentialsHandleA"
-    "AcquireCredentialsHandleW"
-    "InitializeSecurityContextA"
-    "InitializeSecurityContextW"
-    "QuerySecurityPackageInfoA"
-    "QuerySecurityPackageInfoW"
-    "InitSecurityInterfaceA"
-    "InitSecurityInterfaceW"
 ]
 
 /// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
@@ -122,17 +113,6 @@ pub enum Export {
     WinVerifyTrustEx
     GetUserNameExA
     GetUserNameExW
-    EnumerateSecurityPackagesA
-    EnumerateSecurityPackagesW
-    FreeContextBuffer
-    AcquireCredentialsHandleA
-    AcquireCredentialsHandleW
-    InitializeSecurityContextA
-    InitializeSecurityContextW
-    QuerySecurityPackageInfoA
-    QuerySecurityPackageInfoW
-    InitSecurityInterfaceA
-    InitSecurityInterfaceW
 }
 
 /// Zero-based dense index (`0..TOTAL_EXPORT_COUNT`) for `e`.
@@ -165,17 +145,6 @@ pub fn Export.index(e: Export) -> u64 {
         .WinVerifyTrustEx => 24
         .GetUserNameExA => 25
         .GetUserNameExW => 26
-        .EnumerateSecurityPackagesA => 27
-        .EnumerateSecurityPackagesW => 28
-        .FreeContextBuffer => 29
-        .AcquireCredentialsHandleA => 30
-        .AcquireCredentialsHandleW => 31
-        .InitializeSecurityContextA => 32
-        .InitializeSecurityContextW => 33
-        .QuerySecurityPackageInfoA => 34
-        .QuerySecurityPackageInfoW => 35
-        .InitSecurityInterfaceA => 36
-        .InitSecurityInterfaceW => 37
     }
 }
 
@@ -209,17 +178,6 @@ pub fn Export.from_index(idx: u64) -> Option<Export> {
         24 => .Some(.WinVerifyTrustEx)
         25 => .Some(.GetUserNameExA)
         26 => .Some(.GetUserNameExW)
-        27 => .Some(.EnumerateSecurityPackagesA)
-        28 => .Some(.EnumerateSecurityPackagesW)
-        29 => .Some(.FreeContextBuffer)
-        30 => .Some(.AcquireCredentialsHandleA)
-        31 => .Some(.AcquireCredentialsHandleW)
-        32 => .Some(.InitializeSecurityContextA)
-        33 => .Some(.InitializeSecurityContextW)
-        34 => .Some(.QuerySecurityPackageInfoA)
-        35 => .Some(.QuerySecurityPackageInfoW)
-        36 => .Some(.InitSecurityInterfaceA)
-        37 => .Some(.InitSecurityInterfaceW)
         _ => .None
     }
 }
@@ -296,8 +254,8 @@ priv fn register_exports_unchecked(
     }
 }
 
-/// Register all 38 direct exports across `crypt32.dll`, `wintrust.dll`, and
-/// `secur32.dll` at `base + i * stride`, plus all 13 `sspicli.dll` forwarders
+/// Register all 27 direct exports across `crypt32.dll`, `wintrust.dll`, and
+/// `secur32.dll` at `base + i * stride`, plus both `sspicli.dll` forwarders
 /// pointing to `secur32.dll`. Validates `(base, stride)` before mutating `reg`.
 pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
@@ -323,7 +281,7 @@ pub fn register_exports_at(
     register_exports_unchecked(mut reg, base, stride)
 }
 
-/// Register all 38 direct exports (and 13 `sspicli.dll` forwarders) using
+/// Register all 27 direct exports (and 2 `sspicli.dll` forwarders) using
 /// `DISPATCH_BASE` (`0xFFFF_4333_3200_0000`) and `DISPATCH_STRIDE` (`16`).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     register_exports_unchecked(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
@@ -517,17 +475,6 @@ pub fn dispatch_export(
         .WinVerifyTrustEx => status_to_rax(win_verify_trust_ex(state, args.rcx, args.rdx, args.r8))
         .GetUserNameExA => get_user_name_ex_a(state, low_i32(args.rcx), args.rdx, args.r8).to_u64()
         .GetUserNameExW => get_user_name_ex_w(state, low_i32(args.rcx), args.rdx, args.r8).to_u64()
-        .EnumerateSecurityPackagesA => status_to_rax(enumerate_security_packages_a(args.rcx, args.rdx))
-        .EnumerateSecurityPackagesW => status_to_rax(enumerate_security_packages_w(args.rcx, args.rdx))
-        .FreeContextBuffer => status_to_rax(free_context_buffer(args.rcx))
-        .AcquireCredentialsHandleA => status_to_rax(acquire_credentials_handle_a())
-        .AcquireCredentialsHandleW => status_to_rax(acquire_credentials_handle_w())
-        .InitializeSecurityContextA => status_to_rax(initialize_security_context_a())
-        .InitializeSecurityContextW => status_to_rax(initialize_security_context_w())
-        .QuerySecurityPackageInfoA => status_to_rax(query_security_package_info_a())
-        .QuerySecurityPackageInfoW => status_to_rax(query_security_package_info_w())
-        .InitSecurityInterfaceA => init_security_interface_a()
-        .InitSecurityInterfaceW => init_security_interface_w()
     }
 }
 
