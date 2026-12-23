@@ -808,6 +808,528 @@ int32_t aspf_mtl_layer_set_colorspace(aspf_mtl_t layer, uint32_t colorspace_id, 
 // Calls presentAfterMinimumDuration: when finite && > 0.0, else [drawable present].
 void    aspf_mtl_drawable_present_min_dur(aspf_mtl_t drawable, double min_duration_secs);
 
+// ---------------------------------------------------------------------------
+// v3 Additive Surface — Status codes
+// ---------------------------------------------------------------------------
+#define ASPF_M4_ERR_OK             0
+#define ASPF_M4_ERR_FAILED        (-1)
+#define ASPF_M4_ERR_OUT_OF_BOUNDS (-2)
+#define ASPF_M4_ERR_UNSUPPORTED   (-3)
+#define ASPF_M4_ERR_INVALID_ARG   (-4)
+
+// ---------------------------------------------------------------------------
+// v3 Additive Surface — Zero-pad structs (16)
+// ---------------------------------------------------------------------------
+
+// 24 B, align 8 — MTLVertexBufferLayoutDescriptor with 64-bit stride
+// (supports MTLBufferLayoutStrideDynamic == UINT64_MAX).
+typedef struct {
+    uint64_t stride;
+    uint32_t buffer_index;  // < 31
+    uint32_t step_function; // MTLVertexStepFunction: 0=Constant, 1=PerVertex, 2=PerInstance
+    uint32_t step_rate;     // 0 when Constant, >= 1 otherwise
+    uint32_t _pad;
+} aspf_mtl_vtx_layout_v3_t;
+
+// 40 B, align 4 — mirrors MTLIndirectCommandBufferDescriptor.
+// command_types: MTLIndirectCommandType bitmask (valid mask 0x1EF, must be non-zero).
+// flags (valid mask 0x7FF):
+//   bit 0: inheritPipelineState       bit 6:  inheritFrontFacingWinding (26+)
+//   bit 1: inheritBuffers             bit 7:  inheritTriangleFillMode (26+)
+//   bit 2: inheritDepthStencilState   bit 8:  supportRayTracing
+//   bit 3: inheritDepthBias (26+)     bit 9:  supportDynamicAttributeStride
+//   bit 4: inheritDepthClipMode (26+) bit 10: supportColorAttachmentMapping (26+)
+//   bit 5: inheritCullMode (26+)
+typedef struct {
+    uint32_t command_types;
+    uint32_t flags;
+    uint32_t max_vertex_buf_binds;
+    uint32_t max_fragment_buf_binds;
+    uint32_t max_kernel_buf_binds;
+    uint32_t max_kernel_tg_mem_binds;
+    uint32_t max_object_buf_binds;
+    uint32_t max_mesh_buf_binds;
+    uint32_t max_object_tg_mem_binds;
+    uint32_t _pad;
+} aspf_mtl_icb_desc_t;
+
+// 24 B, align 8 — mirrors MTLAccelerationStructureSizes.
+typedef struct {
+    uint64_t acceleration_structure_size;
+    uint64_t build_scratch_size;
+    uint64_t refit_scratch_size;
+} aspf_mtl_as_sizes_t;
+
+// 112 B, align 8 — mirrors MTL4AccelerationStructureTriangleGeometryDescriptor (kind=0)
+// and MTL4AccelerationStructureBoundingBoxGeometryDescriptor (kind=1).
+// flags: bit 0 = opaque, bit 1 = allowDuplicateIntersectionFunctionInvocation.
+typedef struct {
+    uint32_t kind;                // 0 = triangles, 1 = bounding boxes
+    uint32_t flags;               // valid mask 0x3
+    uint32_t ift_offset;          // intersectionFunctionTableOffset
+    uint32_t vertex_format;       // MTLAttributeFormat (triangles; 0 => Float3 = 30)
+    uint32_t index_type;          // MTLIndexType (triangles; 0=UInt16, 1=UInt32)
+    uint32_t prim_count;          // triangleCount or boundingBoxCount
+    uint32_t matrix_layout;       // MTLMatrixLayout (0=ColumnMajor, 1=RowMajor)
+    uint32_t _pad;
+    uint64_t data_addr;           // vertexBuffer or boundingBoxBuffer GPU address
+    uint64_t data_len;            // vertexBuffer or boundingBoxBuffer length in bytes
+    uint64_t data_stride;         // 0 => tightly packed default
+    uint64_t index_addr;          // 0 => non-indexed (triangles only)
+    uint64_t index_len;
+    uint64_t transform_addr;      // 0 => none (triangles only; 48 B MTLPackedFloat4x3)
+    uint64_t transform_len;
+    uint64_t prim_data_addr;      // 0 => none
+    uint64_t prim_data_len;
+    uint32_t prim_data_stride;    // multiple of 4 (0 => equal to elem size)
+    uint32_t prim_data_elem_size; // multiple of 4
+} aspf_mtl4_as_geom_desc_t;
+
+// 40 B, align 8 — mirrors MTL4InstanceAccelerationStructureDescriptor.
+// In Metal 4, instance_desc_type must be Indirect (3) or IndirectMotion (4).
+typedef struct {
+    uint64_t instance_buf_addr;
+    uint64_t instance_buf_len;
+    uint64_t instance_stride;    // 0 => tightly packed, else >= 72 & multiple of 4
+    uint32_t instance_count;
+    uint32_t instance_desc_type; // 3 = Indirect, 4 = IndirectMotion
+    uint32_t matrix_layout;      // MTLMatrixLayout (0=ColumnMajor, 1=RowMajor)
+    uint32_t _pad;
+} aspf_mtl4_as_instance_desc_t;
+
+// 64 B, align 8 — Metal 4 visible/intersection-function-table compute dispatch
+// backing ComputeEncoder.dispatch_rays (MTL4ComputeCommandEncoder has no native
+// dispatchRays:/SBT selector in MacOSX27.3.sdk).
+typedef struct {
+    aspf_mtl_t accel;       // optional MTLAccelerationStructure (0 => omit)
+    aspf_mtl_t vft;         // optional MTLVisibleFunctionTable (0 => omit)
+    aspf_mtl_t ift;         // optional MTLIntersectionFunctionTable (0 => omit)
+    uint32_t   accel_index; // buffer binding index in arg_table (when accel != 0)
+    uint32_t   vft_index;   // buffer binding index in arg_table (when vft != 0)
+    uint32_t   ift_index;   // buffer binding index in arg_table (when ift != 0)
+    uint32_t   width;       // ray grid width
+    uint32_t   height;      // ray grid height
+    uint32_t   depth;       // ray grid depth
+    uint32_t   tg_x;        // threadsPerThreadgroup.width (> 0)
+    uint32_t   tg_y;        // threadsPerThreadgroup.height (> 0)
+    uint32_t   tg_z;        // threadsPerThreadgroup.depth (> 0)
+    uint32_t   _pad;
+} aspf_mtl4_dispatch_rays_desc_t;
+
+// 80 B, align 4 — mirrors MTL4MeshRenderPipelineDescriptor options.
+// depth_pixel_format and stencil_pixel_format are reserved because Metal 4 sets
+// depth/stencil pixel formats dynamically on MTL4RenderPassDescriptor.
+// flags (valid mask 0x1F):
+//   bit 0: objectThreadgroupSizeIsMultipleOfThreadExecutionWidth
+//   bit 1: meshThreadgroupSizeIsMultipleOfThreadExecutionWidth
+//   bit 2: supportObjectBinaryLinking
+//   bit 3: supportMeshBinaryLinking
+//   bit 4: supportFragmentBinaryLinking
+typedef struct {
+    uint32_t max_total_threads_per_object_tg;
+    uint32_t max_total_threads_per_mesh_tg;
+    uint32_t req_object_tg_x;
+    uint32_t req_object_tg_y;
+    uint32_t req_object_tg_z;
+    uint32_t req_mesh_tg_x;
+    uint32_t req_mesh_tg_y;
+    uint32_t req_mesh_tg_z;
+    uint32_t payload_memory_length;
+    uint32_t max_total_tgs_per_mesh_grid;
+    uint32_t raster_sample_count;
+    uint32_t alpha_to_coverage;
+    uint32_t alpha_to_one;
+    uint32_t rasterization_enabled;
+    uint32_t max_vertex_amp;
+    uint32_t color_mapping_state;
+    uint32_t support_icb;
+    uint32_t flags;
+    uint32_t depth_pixel_format;
+    uint32_t stencil_pixel_format;
+} aspf_mtl4_mesh_pso_opts_t;
+
+// 48 B, align 4 — mirrors MTLFXTemporalScalerDescriptor.
+// flags (valid mask 0x3F):
+//   bit 0: autoExposureEnabled
+//   bit 1: requiresSynchronousInitialization
+//   bit 2: inputContentPropertiesEnabled
+//   bit 3: outputResolutionMotionVectorsEnabled (macOS 27.0+)
+//   bit 4: jitteredMotionVectorsEnabled (macOS 27.0+)
+//   bit 5: reactiveMaskTextureEnabled
+typedef struct {
+    uint32_t input_width;
+    uint32_t input_height;
+    uint32_t output_width;
+    uint32_t output_height;
+    uint32_t color_format;
+    uint32_t depth_format;
+    uint32_t motion_format;
+    uint32_t output_format;
+    uint32_t reactive_mask_format;
+    float    input_content_min_scale;
+    float    input_content_max_scale;
+    uint32_t flags;
+} aspf_mtl4fx_temporal_desc_t;
+
+// 88 B, align 8 — per-frame parameters for MTL4FXTemporalScaler encode.
+// flags (valid mask 0x3): bit 0 = reset, bit 1 = depthReversed.
+typedef struct {
+    aspf_mtl_t color_tex;
+    aspf_mtl_t depth_tex;
+    aspf_mtl_t motion_tex;
+    aspf_mtl_t output_tex;
+    aspf_mtl_t exposure_tex;
+    aspf_mtl_t reactive_mask_tex;
+    aspf_mtl_t fence;
+    uint32_t   content_width;  // 0 => omit
+    uint32_t   content_height; // 0 => omit
+    float      pre_exposure;   // must be finite and > 0
+    float      jitter_offset_x;
+    float      jitter_offset_y;
+    float      motion_vector_scale_x;
+    float      motion_vector_scale_y;
+    uint32_t   flags;
+} aspf_mtl4fx_temporal_encode_t;
+
+// 24 B, align 4 — required MTLTextureUsage masks for MTL4FXTemporalScaler.
+typedef struct {
+    uint32_t color;
+    uint32_t depth;
+    uint32_t motion;
+    uint32_t reactive_mask;
+    uint32_t output;
+    uint32_t _pad;
+} aspf_mtl4fx_temporal_usages_t;
+
+// 68 B, align 4 — mirrors MTLFXTemporalDenoisedScalerDescriptor.
+// flags (valid mask 0x3F):
+//   bit 0: autoExposureEnabled                bit 3: specularHitDistanceTextureEnabled
+//   bit 1: requiresSynchronousInitialization  bit 4: denoiseStrengthMaskTextureEnabled
+//   bit 2: reactiveMaskTextureEnabled         bit 5: transparencyOverlayTextureEnabled
+typedef struct {
+    uint32_t input_width;
+    uint32_t input_height;
+    uint32_t output_width;
+    uint32_t output_height;
+    uint32_t color_format;
+    uint32_t depth_format;
+    uint32_t motion_format;
+    uint32_t output_format;
+    uint32_t diffuse_albedo_format;
+    uint32_t specular_albedo_format;
+    uint32_t normal_format;
+    uint32_t roughness_format;
+    uint32_t reactive_mask_format;
+    uint32_t specular_hit_distance_format;
+    uint32_t denoise_strength_mask_format;
+    uint32_t transparency_overlay_format;
+    uint32_t flags;
+} aspf_mtl4fx_denoised_desc_t;
+
+// 264 B, align 8 — per-frame parameters for MTL4FXTemporalDenoisedScaler encode.
+// Matrices are column-major 4x4 (16 floats, matching simd_float4x4).
+// flags (valid mask 0x3): bit 0 = shouldResetHistory, bit 1 = depthReversed.
+typedef struct {
+    aspf_mtl_t color_tex;
+    aspf_mtl_t depth_tex;
+    aspf_mtl_t motion_tex;
+    aspf_mtl_t diffuse_albedo_tex;
+    aspf_mtl_t specular_albedo_tex;
+    aspf_mtl_t normal_tex;
+    aspf_mtl_t roughness_tex;
+    aspf_mtl_t specular_hit_distance_tex;
+    aspf_mtl_t denoise_strength_mask_tex;
+    aspf_mtl_t transparency_overlay_tex;
+    aspf_mtl_t exposure_tex;
+    aspf_mtl_t reactive_mask_tex;
+    aspf_mtl_t output_tex;
+    aspf_mtl_t fence;
+    float      world_to_view[16];
+    float      view_to_clip[16];
+    float      pre_exposure;
+    float      jitter_offset_x;
+    float      jitter_offset_y;
+    float      motion_vector_scale_x;
+    float      motion_vector_scale_y;
+    uint32_t   flags;
+} aspf_mtl4fx_denoised_encode_t;
+
+// 52 B, align 4 — required MTLTextureUsage masks for MTL4FXTemporalDenoisedScaler.
+typedef struct {
+    uint32_t color;
+    uint32_t depth;
+    uint32_t motion;
+    uint32_t diffuse_albedo;
+    uint32_t specular_albedo;
+    uint32_t normal;
+    uint32_t roughness;
+    uint32_t specular_hit_distance;
+    uint32_t denoise_strength_mask;
+    uint32_t transparency_overlay;
+    uint32_t reactive_mask;
+    uint32_t output;
+    uint32_t _pad;
+} aspf_mtl4fx_denoised_usages_t;
+
+// 48 B, align 8 — mirrors MTLFXFrameInterpolatorDescriptor.
+// flags (valid mask 0x3):
+//   bit 0: distortionTextureEnabled (macOS 27.0+)
+//   bit 1: internal_history (sets requiresPrevColorTexture = NO, macOS 27.0+)
+typedef struct {
+    aspf_mtl_t scaler; // optional MTLFXFrameInterpolatableScaler (0 => nil)
+    uint32_t   input_width;
+    uint32_t   input_height;
+    uint32_t   output_width;
+    uint32_t   output_height;
+    uint32_t   color_format;
+    uint32_t   depth_format;
+    uint32_t   motion_format;
+    uint32_t   output_format;
+    uint32_t   ui_texture_format; // 0 => none
+    uint32_t   flags;
+} aspf_mtl4fx_frame_interp_desc_t;
+
+// 232 B, align 8 — per-frame parameters for MTL4FXFrameInterpolator encode.
+// field_of_view_deg is vertical FOV in degrees (per MTLFXFrameInterpolatorBase.fieldOfView).
+// flags (valid mask 0xF):
+//   bit 0: shouldResetHistory       bit 2: uiTextureComposited
+//   bit 1: depthReversed            bit 3: has_camera_matrices (macOS 27.0+)
+typedef struct {
+    aspf_mtl_t color_tex;
+    aspf_mtl_t prev_color_tex;
+    aspf_mtl_t depth_tex;
+    aspf_mtl_t motion_tex;
+    aspf_mtl_t ui_tex;
+    aspf_mtl_t distortion_tex; // macOS 27.0+
+    aspf_mtl_t output_tex;
+    aspf_mtl_t fence;
+    float      world_to_view[16];
+    float      view_to_clip[16];
+    float      delta_time;
+    float      near_plane;
+    float      far_plane;
+    float      field_of_view_deg;
+    float      aspect_ratio;
+    float      jitter_offset_x;
+    float      jitter_offset_y;
+    float      motion_vector_scale_x;
+    float      motion_vector_scale_y;
+    uint32_t   flags;
+} aspf_mtl4fx_frame_interp_encode_t;
+
+// 24 B, align 4 — required MTLTextureUsage masks for MTL4FXFrameInterpolator.
+typedef struct {
+    uint32_t color;
+    uint32_t depth;
+    uint32_t motion;
+    uint32_t ui;
+    uint32_t output;
+    uint32_t _pad;
+} aspf_mtl4fx_frame_interp_usages_t;
+
+// ---------------------------------------------------------------------------
+// v3 Additive Surface — Functions
+// ---------------------------------------------------------------------------
+
+// --- Owning-device getters (4; return retained id<MTLDevice> or 0 if null/misaligned) ---
+// Note: port-metal4 stores direct CFBridgingRetain handles with no global handle
+// table; callers must not pass dangling post-release handles. Release non-zero
+// returned handles once via aspf_mtl_release.
+aspf_mtl_t aspf_mtl4_queue_owning_device(aspf_mtl_t q);
+aspf_mtl_t aspf_mtl4_allocator_owning_device(aspf_mtl_t alloc);
+aspf_mtl_t aspf_mtl4_cb_owning_device(aspf_mtl_t cb);
+aspf_mtl_t aspf_mtl_event_owning_device(aspf_mtl_t ev);
+
+// --- Render PSO v3 (64-bit vertex layout stride / MTLBufferLayoutStrideDynamic) ---
+aspf_mtl_t aspf_mtl4_render_pso_new_v3(
+    aspf_mtl_t compiler_opt, aspf_mtl_t archive_opt, aspf_mtl_t serializer_opt,
+    aspf_mtl_t vs_lib, const char *vs_name, aspf_mtl_t fs_lib_opt, const char *fs_name_opt,
+    const aspf_mtl_vtx_attr_t *attrs, uint32_t attr_count,
+    const aspf_mtl_vtx_layout_v3_t *layouts, uint32_t layout_count,
+    const aspf_mtl4_color_att_t *colors, uint32_t color_count,
+    const aspf_mtl4_render_pso_opts_t *opts,
+    const char *label, char *err, uint32_t err_cap
+);
+
+// --- ArgumentTable generic resource binding (AS / VFT / IFT / ICB) ---
+int32_t aspf_mtl4_arg_table_set_resource(aspf_mtl_t tbl, uint64_t resource_id, uint32_t buffer_index);
+
+// --- Indirect draw/dispatch & ICB ---
+int32_t  aspf_mtl4_render_enc_draw_indirect(aspf_mtl_t enc, uint32_t prim_type, uint64_t indirect_gpu_addr);
+int32_t  aspf_mtl4_render_enc_draw_indexed_indirect(
+    aspf_mtl_t enc, uint32_t prim_type, uint32_t index_type,
+    uint64_t index_gpu_addr, uint64_t index_len, uint64_t indirect_gpu_addr
+);
+int32_t  aspf_mtl4_compute_enc_dispatch_indirect(
+    aspf_mtl_t enc, uint64_t indirect_gpu_addr, uint32_t tx, uint32_t ty, uint32_t tz
+);
+int32_t  aspf_mtl_icb_new(
+    aspf_mtl_t dev, const aspf_mtl_icb_desc_t *desc,
+    uint32_t max_command_count, uint32_t resource_options,
+    const char *label, aspf_mtl_t *out_icb, char *err, uint32_t err_cap
+);
+uint64_t aspf_mtl_icb_size(aspf_mtl_t icb);
+uint64_t aspf_mtl_icb_gpu_resource_id(aspf_mtl_t icb);
+int32_t  aspf_mtl_icb_reset_range(aspf_mtl_t icb, uint32_t start, uint32_t count);
+int32_t  aspf_mtl4_compute_enc_reset_icb(aspf_mtl_t enc, aspf_mtl_t icb, uint32_t start, uint32_t count);
+int32_t  aspf_mtl4_render_enc_exec_icb(aspf_mtl_t enc, aspf_mtl_t icb, uint32_t start, uint32_t count);
+int32_t  aspf_mtl4_compute_enc_exec_icb(aspf_mtl_t enc, aspf_mtl_t icb, uint32_t start, uint32_t count);
+
+// --- Counter heaps / GPU timestamps ---
+uint64_t aspf_mtl_device_counter_heap_entry_size(aspf_mtl_t dev, uint32_t heap_type);
+int32_t  aspf_mtl4_counter_heap_new(
+    aspf_mtl_t dev, uint32_t heap_type, uint32_t count, const char *label,
+    aspf_mtl_t *out_heap, char *err, uint32_t err_cap
+);
+uint64_t aspf_mtl4_counter_heap_count(aspf_mtl_t heap);
+uint32_t aspf_mtl4_counter_heap_type(aspf_mtl_t heap);
+int32_t  aspf_mtl4_counter_heap_invalidate_range(aspf_mtl_t heap, uint32_t start, uint32_t count);
+int32_t  aspf_mtl4_cb_write_timestamp(aspf_mtl_t cb, aspf_mtl_t heap, uint32_t index);
+int32_t  aspf_mtl4_render_enc_write_timestamp(
+    aspf_mtl_t enc, uint32_t granularity, uint32_t after_stage, aspf_mtl_t heap, uint32_t index
+);
+int32_t  aspf_mtl4_compute_enc_write_timestamp(
+    aspf_mtl_t enc, uint32_t granularity, aspf_mtl_t heap, uint32_t index
+);
+int32_t  aspf_mtl4_enc_write_timestamp(
+    aspf_mtl_t enc, uint32_t granularity, uint32_t after_render_stage, aspf_mtl_t heap, uint32_t index
+);
+int32_t  aspf_mtl4_cb_resolve_counter_heap(
+    aspf_mtl_t cb, aspf_mtl_t heap, uint32_t start, uint32_t count,
+    uint64_t dst_gpu_addr, uint64_t dst_len,
+    aspf_mtl_t wait_fence_opt, aspf_mtl_t update_fence_opt
+);
+int32_t  aspf_mtl4_counter_heap_resolve_cpu(
+    aspf_mtl_t heap, uint32_t start, uint32_t count,
+    uint8_t *out_bytes, uint64_t out_cap, uint64_t *out_written
+);
+// Honestly returns ASPF_M4_ERR_UNSUPPORTED: MTL4CounterHeapType only provides
+// Invalid (0) and Timestamp (1) in MacOSX27.3.sdk.
+int32_t  aspf_mtl4_counter_heap_pipeline_statistics(
+    aspf_mtl_t heap, uint32_t start, uint32_t count,
+    uint8_t *out_bytes, uint64_t out_cap, uint64_t *out_written,
+    char *err, uint32_t err_cap
+);
+
+// --- Ray tracing & acceleration structures ---
+int32_t  aspf_mtl_device_supports_raytracing(aspf_mtl_t dev);
+int32_t  aspf_mtl_device_supports_raytracing_from_render(aspf_mtl_t dev);
+int32_t  aspf_mtl4_device_as_sizes(
+    aspf_mtl_t dev, uint32_t usage,
+    const aspf_mtl4_as_geom_desc_t *geoms, uint32_t geom_count,
+    const aspf_mtl4_as_instance_desc_t *inst_opt,
+    aspf_mtl_as_sizes_t *out_sizes, char *err, uint32_t err_cap
+);
+int32_t  aspf_mtl_as_new(
+    aspf_mtl_t dev, uint64_t size, const char *label,
+    aspf_mtl_t *out_as, char *err, uint32_t err_cap
+);
+uint64_t aspf_mtl_as_size(aspf_mtl_t accel);
+uint64_t aspf_mtl_as_gpu_resource_id(aspf_mtl_t accel);
+int32_t  aspf_mtl4_compute_enc_build_as(
+    aspf_mtl_t enc, aspf_mtl_t dst_as, uint32_t usage,
+    const aspf_mtl4_as_geom_desc_t *geoms, uint32_t geom_count,
+    const aspf_mtl4_as_instance_desc_t *inst_opt,
+    uint64_t scratch_addr, uint64_t scratch_len,
+    char *err, uint32_t err_cap
+);
+int32_t  aspf_mtl4_compute_enc_refit_as(
+    aspf_mtl_t enc, aspf_mtl_t src_as, aspf_mtl_t dst_as_opt, uint32_t usage,
+    const aspf_mtl4_as_geom_desc_t *geoms, uint32_t geom_count,
+    const aspf_mtl4_as_instance_desc_t *inst_opt,
+    uint64_t scratch_addr, uint64_t scratch_len, uint32_t refit_options,
+    char *err, uint32_t err_cap
+);
+int32_t  aspf_mtl4_compute_enc_copy_as(aspf_mtl_t enc, aspf_mtl_t src_as, aspf_mtl_t dst_as);
+int32_t  aspf_mtl4_compute_enc_copy_compact_as(aspf_mtl_t enc, aspf_mtl_t src_as, aspf_mtl_t dst_as);
+int32_t  aspf_mtl4_compute_enc_write_compacted_as_size(
+    aspf_mtl_t enc, aspf_mtl_t src_as, uint64_t dst_gpu_addr, uint64_t dst_len
+);
+int32_t  aspf_mtl_vft_new(
+    aspf_mtl_t compute_pso, uint32_t function_count, const char *label,
+    aspf_mtl_t *out_vft, char *err, uint32_t err_cap
+);
+int32_t  aspf_mtl_vft_new_render(
+    aspf_mtl_t render_pso, uint32_t stage, uint32_t function_count, const char *label,
+    aspf_mtl_t *out_vft, char *err, uint32_t err_cap
+);
+uint64_t aspf_mtl_vft_gpu_resource_id(aspf_mtl_t vft);
+int32_t  aspf_mtl_ift_new(
+    aspf_mtl_t compute_pso, uint32_t function_count, const char *label,
+    aspf_mtl_t *out_ift, char *err, uint32_t err_cap
+);
+int32_t  aspf_mtl_ift_new_render(
+    aspf_mtl_t render_pso, uint32_t stage, uint32_t function_count, const char *label,
+    aspf_mtl_t *out_ift, char *err, uint32_t err_cap
+);
+uint64_t aspf_mtl_ift_gpu_resource_id(aspf_mtl_t ift);
+int32_t  aspf_mtl_ift_set_opaque_triangle(aspf_mtl_t ift, uint32_t signature, uint32_t index);
+int32_t  aspf_mtl4_compute_enc_dispatch_rays(
+    aspf_mtl_t enc, aspf_mtl_t compute_pso, aspf_mtl_t arg_table,
+    const aspf_mtl4_dispatch_rays_desc_t *desc, char *err, uint32_t err_cap
+);
+
+// --- Mesh / Amplification pipelines & draws ---
+int32_t aspf_mtl4_mesh_pso_new(
+    aspf_mtl_t compiler_opt, aspf_mtl_t archive_opt, aspf_mtl_t serializer_opt,
+    aspf_mtl_t obj_lib_opt, const char *obj_name_opt,
+    aspf_mtl_t mesh_lib, const char *mesh_name,
+    aspf_mtl_t fs_lib_opt, const char *fs_name_opt,
+    const aspf_mtl4_color_att_t *colors, uint32_t color_count,
+    const aspf_mtl4_mesh_pso_opts_t *opts,
+    const char *label, aspf_mtl_t *out_pso, char *err, uint32_t err_cap
+);
+int32_t aspf_mtl4_render_enc_draw_mesh_tgs(
+    aspf_mtl_t enc,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t ox, uint32_t oy, uint32_t oz,
+    uint32_t mx, uint32_t my, uint32_t mz
+);
+int32_t aspf_mtl4_render_enc_draw_mesh_tgs_indirect(
+    aspf_mtl_t enc, uint64_t indirect_gpu_addr,
+    uint32_t ox, uint32_t oy, uint32_t oz,
+    uint32_t mx, uint32_t my, uint32_t mz
+);
+
+// --- MetalFX Temporal / Denoised / Frame Interpolator ---
+// Note: under macOS 27.2.1 MTL_SHADER_VALIDATION=1 (MTLGPUDebug),
+// MTLGPUDebugMTL4CommandBuffer retains an unretained reference to a scaler's
+// internal MTLGPUDebugHeap across beginCommandBufferWithAllocator: reuse.
+// When GPU shader validation is active, release any MTL4CommandBuffer that
+// encoded a MetalFX effect before releasing that scaler/interpolator.
+int32_t aspf_mtl4fx_supports_temporal(aspf_mtl_t dev);
+int32_t aspf_mtl4fx_temporal_new(
+    aspf_mtl_t dev, aspf_mtl_t compiler, const aspf_mtl4fx_temporal_desc_t *desc,
+    aspf_mtl_t *out_scaler, char *err, uint32_t err_cap
+);
+int32_t aspf_mtl4fx_temporal_usages(aspf_mtl_t scaler, aspf_mtl4fx_temporal_usages_t *out);
+int32_t aspf_mtl4fx_temporal_encode(
+    aspf_mtl_t scaler, aspf_mtl_t cb, const aspf_mtl4fx_temporal_encode_t *params,
+    char *err, uint32_t err_cap
+);
+
+int32_t aspf_mtl4fx_supports_temporal_denoised(aspf_mtl_t dev);
+int32_t aspf_mtl4fx_temporal_denoised_new(
+    aspf_mtl_t dev, aspf_mtl_t compiler, const aspf_mtl4fx_denoised_desc_t *desc,
+    aspf_mtl_t *out_scaler, char *err, uint32_t err_cap
+);
+int32_t aspf_mtl4fx_temporal_denoised_usages(aspf_mtl_t scaler, aspf_mtl4fx_denoised_usages_t *out);
+int32_t aspf_mtl4fx_temporal_denoised_encode(
+    aspf_mtl_t scaler, aspf_mtl_t cb, const aspf_mtl4fx_denoised_encode_t *params,
+    char *err, uint32_t err_cap
+);
+
+int32_t aspf_mtl4fx_supports_frame_interpolator(aspf_mtl_t dev);
+int32_t aspf_mtl4fx_frame_interpolator_new(
+    aspf_mtl_t dev, aspf_mtl_t compiler, const aspf_mtl4fx_frame_interp_desc_t *desc,
+    aspf_mtl_t *out_interp, char *err, uint32_t err_cap
+);
+int32_t aspf_mtl4fx_frame_interpolator_usages(aspf_mtl_t interp, aspf_mtl4fx_frame_interp_usages_t *out);
+int32_t aspf_mtl4fx_frame_interpolator_encode(
+    aspf_mtl_t interp, aspf_mtl_t cb, const aspf_mtl4fx_frame_interp_encode_t *params,
+    char *err, uint32_t err_cap
+);
+
 #ifdef __cplusplus
 }
 #endif

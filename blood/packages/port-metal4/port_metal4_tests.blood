@@ -480,15 +480,37 @@ test "pipeline serializer writes archive and archive reloads pso" {
             let arc_path = std.path.join(tmp.path(), "cache.mtlarc")
             ser.write_to_path(arc_path)?
 
-            let arc = Archive.open(dev, arc_path)?
-            defer release(arc.handle())
-            let pso2 = ComputePipeline.new(
-                Compiler.null(), arc, PipelineSerializer.null(),
-                lib, "noop_k",
-                CONTENTION_RELIEF_UNSET, FORWARD_PROGRESS_UNSET, false,
-                "noop-pso"
-            )?
-            release(pso2.handle())
+            if dev.is_shader_validation_active() {
+                // macOS 27.2.1 MTLGPUDebug rejects reloading archives emitted under
+                // MTL_SHADER_VALIDATION=1 ("deployment target ... not compatible with
+                // current OS", reproduced in standalone ObjC across all validation modes).
+                match (try Archive.open(dev, arc_path)) {
+                    .Ok(arc) => {
+                        defer release(arc.handle())
+                        let pso2 = ComputePipeline.new(
+                            Compiler.null(), arc, PipelineSerializer.null(),
+                            lib, "noop_k",
+                            CONTENTION_RELIEF_UNSET, FORWARD_PROGRESS_UNSET, false,
+                            "noop-pso"
+                        )?
+                        release(pso2.handle())
+                    }
+                    .Err(.Failed { message }) => {
+                        assert message.contains("deployment target") && message.contains("not compatible with current OS")
+                    }
+                    .Err(e) => fail e
+                }
+            } else {
+                let arc = Archive.open(dev, arc_path)?
+                defer release(arc.handle())
+                let pso2 = ComputePipeline.new(
+                    Compiler.null(), arc, PipelineSerializer.null(),
+                    lib, "noop_k",
+                    CONTENTION_RELIEF_UNSET, FORWARD_PROGRESS_UNSET, false,
+                    "noop-pso"
+                )?
+                release(pso2.handle())
+            }
 
             // Passing a serializer not attached to the compiler fails honestly.
             let plain_comp = Compiler.new(dev)?
@@ -1161,5 +1183,788 @@ test "shareable metal4 ffi works inside fork PoolTasks worker" {
             t.join_ok()
         }
         assert got == 32
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// v3 ABI layout, owning_device, indirect/ICB, counters, RT, mesh, MetalFX tests
+// ---------------------------------------------------------------------------
+
+priv fn write_u32_le(mut b: [u8], off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    b[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    b[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(b, off).to_u64()
+    let hi = read_u32_le(b, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn mk_priv_tex(dev: Device, fmt: u32, w: u32, h: u32, usage: u32, label: str) -> Texture needs { Metal4Ffi } fails { MetalError } {
+    let td = TextureDesc.shared_2d(fmt, w, h, usage)
+    td.storage_mode = STORAGE_MODE_PRIVATE
+    Texture.new(dev, td, label)?
+}
+
+test "v3 repr C nopad struct sizes and alignments match C header" {
+    assert std.mem.size_of<VertexLayoutDescV3>() == 24 && std.mem.align_of<VertexLayoutDescV3>() == 8
+    assert std.mem.size_of<IndirectCommandBufferDesc>() == 40 && std.mem.align_of<IndirectCommandBufferDesc>() == 4
+    assert std.mem.size_of<AccelerationStructureSizes>() == 24 && std.mem.align_of<AccelerationStructureSizes>() == 8
+    assert std.mem.size_of<AccelGeometryDesc>() == 112 && std.mem.align_of<AccelGeometryDesc>() == 8
+    assert std.mem.size_of<AccelInstanceDesc>() == 40 && std.mem.align_of<AccelInstanceDesc>() == 8
+    assert std.mem.size_of<DispatchRaysDesc>() == 64 && std.mem.align_of<DispatchRaysDesc>() == 8
+    assert std.mem.size_of<MeshRenderPipelineOpts>() == 80 && std.mem.align_of<MeshRenderPipelineOpts>() == 4
+    assert std.mem.size_of<TemporalScalerDesc>() == 48 && std.mem.align_of<TemporalScalerDesc>() == 4
+    assert std.mem.size_of<TemporalScalerEncode>() == 88 && std.mem.align_of<TemporalScalerEncode>() == 8
+    assert std.mem.size_of<TemporalScalerUsages>() == 24 && std.mem.align_of<TemporalScalerUsages>() == 4
+    assert std.mem.size_of<TemporalDenoisedScalerDesc>() == 68 && std.mem.align_of<TemporalDenoisedScalerDesc>() == 4
+    assert std.mem.size_of<TemporalDenoisedScalerEncode>() == 264 && std.mem.align_of<TemporalDenoisedScalerEncode>() == 8
+    assert std.mem.size_of<TemporalDenoisedScalerUsages>() == 52 && std.mem.align_of<TemporalDenoisedScalerUsages>() == 4
+    assert std.mem.size_of<FrameInterpolatorDesc>() == 48 && std.mem.align_of<FrameInterpolatorDesc>() == 8
+    assert std.mem.size_of<FrameInterpolatorEncode>() == 232 && std.mem.align_of<FrameInterpolatorEncode>() == 8
+    assert std.mem.size_of<FrameInterpolatorUsages>() == 24 && std.mem.align_of<FrameInterpolatorUsages>() == 4
+}
+
+test "v3 owning_device getters and dynamic vertex stride pso" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        let q = CommandQueue.new(dev)?
+        defer release(q.handle())
+        let ql = CommandQueue.new_labeled(dev, "v3-owned-q")?
+        defer release(ql.handle())
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+        let ev = SharedEvent.new(dev)?
+        defer release(ev.handle())
+
+        let qd = q.owning_device()
+        defer release(qd.handle())
+        let qld = ql.owning_device()
+        defer release(qld.handle())
+        let ad = alloc.owning_device()
+        defer release(ad.handle())
+        let cbd = cb.owning_device()
+        defer release(cbd.handle())
+        let evd = ev.owning_device()
+        defer release(evd.handle())
+
+        assert !qd.is_null() && qd.registry_id() == dev.registry_id() && qd == dev
+        assert !qld.is_null() && qld == dev
+        assert !ad.is_null() && ad == dev
+        assert !cbd.is_null() && cbd == dev
+        assert !evd.is_null() && evd == dev
+
+        // Null and misaligned invalid handles return 0 (Device.null()).
+        assert CommandQueue.null().owning_device().handle().bits() == 0
+        assert CommandAllocator.null().owning_device().handle().bits() == 0
+        assert CommandBuffer.null().owning_device().handle().bits() == 0
+        assert SharedEvent.null().owning_device().handle().bits() == 0
+        provide { std.Unsafe } {
+            let bad = MtlHandle.from_bits(3)
+            assert CommandQueue.from_handle(bad).owning_device().handle().bits() == 0
+            assert CommandAllocator.from_handle(bad).owning_device().handle().bits() == 0
+            assert CommandBuffer.from_handle(bad).owning_device().handle().bits() == 0
+            assert SharedEvent.from_handle(bad).owning_device().handle().bits() == 0
+        }
+
+        // VertexLayoutDescV3 with 64-bit MTLBufferLayoutStrideDynamic.
+        let compiler = Compiler.new(dev)?
+        defer release(compiler.handle())
+        let src = "#include <metal_stdlib>\nusing namespace metal;\nstruct VIn { float4 pos [[attribute(0)]]; };\nvertex float4 vs_dyn(VIn in [[stage_in]]) { return in.pos; }\nfragment float4 fs_dyn() { return float4(1.0, 1.0, 0.0, 1.0); }\n"
+        let lib = compiler.library_from_source("v3-dyn-vtx", src, LANG_VERSION_4_0, MATH_MODE_SAFE, false)?
+        defer release(lib.handle())
+        let attrs = [VertexAttrDesc { index: 0, format: ATTR_FORMAT_FLOAT4, offset: 0, buffer_index: 0 }]
+        let layouts = [VertexLayoutDescV3.dynamic(0, VERTEX_STEP_PER_VERTEX, 1)]
+        let pso = RenderPipeline.new_v3(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            lib, "vs_dyn", lib, "fs_dyn",
+            attrs, layouts, [ColorAttachmentDesc.opaque(PIXEL_FORMAT_RGBA8_UNORM)],
+            RenderPipelineOpts.defaults(), ""
+        )?
+        release(pso.handle())
+    }
+}
+
+test "v3 indirect compute render and icb execution" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        let compiler = Compiler.new(dev)?
+        defer release(compiler.handle())
+        let opts = RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED
+
+        let csrc = "#include <metal_stdlib>\nusing namespace metal;\nkernel void v3_ind_k(device uint *out [[buffer(0)]]) { out[0] = 0xCAFEBABEu; }\n"
+        let clib = compiler.library_from_source("v3-ind-c", csrc, LANG_VERSION_4_0, MATH_MODE_SAFE, false)?
+        defer release(clib.handle())
+        let cpso_opts = ComputePipelineOpts.defaults()
+        cpso_opts.support_icb = ICB_SUPPORT_ENABLED
+        let cpso = ComputePipeline.new_v2(compiler, Archive.null(), PipelineSerializer.null(), clib, "v3_ind_k", cpso_opts, "v3-ind-cpso")?
+        defer release(cpso.handle())
+
+        let rsrc = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v3_ivs(uint vid [[vertex_id]]) {\n    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n    return float4(p[vid], 0.0, 1.0);\n}\nfragment float4 v3_ifs_g() { return float4(0.0, 1.0, 0.0, 1.0); }\nfragment float4 v3_ifs_r() { return float4(1.0, 0.0, 0.0, 1.0); }\n"
+        let rlib = compiler.library_from_source("v3-ind-r", rsrc, LANG_VERSION_4_0, MATH_MODE_SAFE, false)?
+        defer release(rlib.handle())
+        let rpso_opts = RenderPipelineOpts.defaults()
+        rpso_opts.support_icb = ICB_SUPPORT_ENABLED
+        let rpso_g = RenderPipeline.new_v2(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            rlib, "v3_ivs", rlib, "v3_ifs_g", [], [],
+            [ColorAttachmentDesc.opaque(PIXEL_FORMAT_RGBA8_UNORM)],
+            rpso_opts, "v3-ind-g"
+        )?
+        defer release(rpso_g.handle())
+        let rpso_r = RenderPipeline.new_v2(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            rlib, "v3_ivs", rlib, "v3_ifs_r", [], [],
+            [ColorAttachmentDesc.opaque(PIXEL_FORMAT_RGBA8_UNORM)],
+            RenderPipelineOpts.defaults(), "v3-ind-r"
+        )?
+        defer release(rpso_r.handle())
+
+        let out_buf = Buffer.new(dev, 16, opts, "v3-ind-out")?
+        defer release(out_buf.handle())
+        let disp_args_raw: [u8; 12] = [0; 12]
+        write_u32_le(mut disp_args_raw, 0, 1)
+        write_u32_le(mut disp_args_raw, 4, 1)
+        write_u32_le(mut disp_args_raw, 8, 1)
+        let disp_args = Buffer.new_with_bytes(dev, disp_args_raw, opts, "v3-disp-args")?
+        defer release(disp_args.handle())
+
+        let draw_args_raw: [u8; 16] = [0; 16]
+        write_u32_le(mut draw_args_raw, 0, 3)
+        write_u32_le(mut draw_args_raw, 4, 1)
+        let draw_args = Buffer.new_with_bytes(dev, draw_args_raw, opts, "v3-draw-args")?
+        defer release(draw_args.handle())
+
+        let idraw_args_raw: [u8; 20] = [0; 20]
+        write_u32_le(mut idraw_args_raw, 0, 3)
+        write_u32_le(mut idraw_args_raw, 4, 1)
+        let idraw_args = Buffer.new_with_bytes(dev, idraw_args_raw, opts, "v3-idraw-args")?
+        defer release(idraw_args.handle())
+        let idx_raw: [u8; 8] = [0, 0, 1, 0, 2, 0, 0, 0]
+        let idx_buf = Buffer.new_with_bytes(dev, idx_raw, opts, "v3-idx")?
+        defer release(idx_buf.handle())
+
+        let tex = Texture.new(dev, TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ), "v3-ind-rt")?
+        defer release(tex.handle())
+        let tbl = ArgumentTable.new(dev, 1, 0, 0, true)?
+        defer release(tbl.handle())
+        tbl.set_address(out_buf.gpu_address(), 0)
+
+        // IndirectCommandBuffer creation, retain/release, reset, and validation.
+        let r_icb_desc = IndirectCommandBufferDesc.defaults(ICB_CMD_DRAW)
+        assert (try IndirectCommandBuffer.new(dev, r_icb_desc, 0, RESOURCE_STORAGE_SHARED, "bad")).is_err()
+        assert (try IndirectCommandBuffer.new(dev, IndirectCommandBufferDesc.defaults(0), 4, RESOURCE_STORAGE_SHARED, "bad")).is_err()
+        assert (try IndirectCommandBuffer.new(dev, r_icb_desc, 4, RESOURCE_STORAGE_MEMORYLESS, "bad")).is_err()
+        let r_icb = IndirectCommandBuffer.new(dev, r_icb_desc, 4, RESOURCE_STORAGE_SHARED, "v3-ricb")?
+        let r_icb2 = r_icb.retain()
+        release(r_icb.handle())
+        defer release(r_icb2.handle())
+        assert r_icb2.size() == 4
+        r_icb2.reset_with_range(0, 4)?
+        assert (try r_icb2.reset_with_range(3, 2)).is_err()
+
+        let c_icb_desc = IndirectCommandBufferDesc.defaults(ICB_CMD_CONCURRENT_DISPATCH)
+        let c_icb = IndirectCommandBuffer.new(dev, c_icb_desc, 4, RESOURCE_STORAGE_PRIVATE, "")?
+        defer release(c_icb.handle())
+        assert (try c_icb.reset_with_range(0, 4)).is_err()
+
+        let res = ResidencySet.new(dev, 12, "v3-ind-res")?
+        defer release(res.handle())
+        res.add_batch([
+            out_buf.handle(), disp_args.handle(), draw_args.handle(),
+            idraw_args.handle(), idx_buf.handle(), tex.handle(),
+            r_icb2.handle(), c_icb.handle(),
+        ])
+        res.commit()
+
+        let q = CommandQueue.new(dev)?
+        defer release(q.handle())
+        q.add_residency(res)
+        defer q.remove_residency(res)
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+
+        // Compute indirect + private ICB GPU reset & execute.
+        cb.begin(alloc)
+        cb.use_residency(res)
+        let ce = cb.compute_encoder()?
+        ce.set_pso(cpso)
+        ce.set_arg_table(tbl)
+        assert (try ce.dispatch_threadgroups_indirect(0, 1, 1, 1)).is_err()
+        assert (try ce.dispatch_threadgroups_indirect(disp_args.gpu_address() + 2, 1, 1, 1)).is_err()
+        assert (try ce.dispatch_threadgroups_indirect(disp_args.gpu_address(), 0, 1, 1)).is_err()
+        ce.dispatch_threadgroups_indirect(disp_args.gpu_address(), 1, 1, 1)?
+        ce.reset_commands_in_buffer(c_icb, 0, 4)?
+        assert (try ce.execute_commands_in_buffer(c_icb, 2, 4)).is_err()
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_DISPATCH, VISIBILITY_DEVICE)
+        ce.execute_commands_in_buffer(c_icb, 0, 0)?
+        ce.execute_commands_in_buffer(c_icb, 0, 4)?
+        ce.end()
+        release(ce.handle())
+
+        // Render indirect (non-indexed) -> green.
+        let rp = cb.render_encoder([RenderPassColorDesc.clear_store(tex, 1.0, 0.0, 0.0, 1.0)])?
+        rp.set_pso(rpso_g)
+        rp.set_viewport(0.0, 0.0, 4.0, 4.0, 0.0, 1.0)
+        rp.set_scissor(0, 0, 4, 4)
+        rp.set_cull_winding(CULL_NONE, WINDING_CLOCKWISE)
+        assert (try rp.draw_primitives_indirect(99, draw_args.gpu_address())).is_err()
+        assert (try rp.draw_primitives_indirect(PRIMITIVE_TRIANGLE, draw_args.gpu_address() + 2)).is_err()
+        rp.draw_primitives_indirect(PRIMITIVE_TRIANGLE, draw_args.gpu_address())?
+        assert (try rp.execute_commands_in_buffer(r_icb2, 4, 1)).is_err()
+        rp.execute_commands_in_buffer(r_icb2, 0, 0)?
+        rp.execute_commands_in_buffer(r_icb2, 0, 4)?
+        rp.end()
+        release(rp.handle())
+        cb.end()
+        q.commit_sync([cb])?
+
+        let out_bytes: [u8; 4] = [0; 4]
+        out_buf.read(0, mut out_bytes)?
+        assert read_u32_le(out_bytes, 0) == 0xCAFEBABEu32
+
+        let px: [u8; 64] = [0; 64]
+        tex.get_bytes(mut px, 16, 0, 0, 0, 0, 4, 4, 1, 0, 0)?
+        assert px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255
+
+        // Render indexed indirect -> red.
+        alloc.reset()
+        cb.begin(alloc)
+        cb.use_residency(res)
+        let rp2 = cb.render_encoder([RenderPassColorDesc.clear_store(tex, 0.0, 1.0, 0.0, 1.0)])?
+        rp2.set_pso(rpso_r)
+        rp2.set_viewport(0.0, 0.0, 4.0, 4.0, 0.0, 1.0)
+        rp2.set_scissor(0, 0, 4, 4)
+        rp2.set_cull_winding(CULL_NONE, WINDING_CLOCKWISE)
+        assert (try rp2.draw_indexed_primitives_indirect(PRIMITIVE_TRIANGLE, INDEX_TYPE_UINT16, idx_buf.gpu_address() + 1, 6, idraw_args.gpu_address())).is_err()
+        assert (try rp2.draw_indexed_primitives_indirect(PRIMITIVE_TRIANGLE, INDEX_TYPE_UINT32, idx_buf.gpu_address(), 6, idraw_args.gpu_address())).is_err()
+        rp2.draw_indexed_primitives_indirect(PRIMITIVE_TRIANGLE, INDEX_TYPE_UINT16, idx_buf.gpu_address(), 6, idraw_args.gpu_address())?
+        rp2.end()
+        release(rp2.handle())
+        cb.end()
+        q.commit_sync([cb])?
+
+        tex.get_bytes(mut px, 16, 0, 0, 0, 0, 4, 4, 1, 0, 0)?
+        assert px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255
+    }
+}
+
+test "v3 counter heap timestamp write resolve and pipeline statistics unsupported" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        assert dev.counter_heap_entry_size(COUNTER_HEAP_TYPE_TIMESTAMP) == 8
+        assert dev.counter_heap_entry_size(COUNTER_HEAP_TYPE_INVALID) == 0
+
+        assert (try CounterHeap.new(dev, COUNTER_HEAP_TYPE_INVALID, 4, "bad")).is_err()
+        assert (try CounterHeap.new(dev, COUNTER_HEAP_TYPE_TIMESTAMP, 0, "bad")).is_err()
+        assert (try CounterHeap.new(dev, 99, 4, "bad")) is .Err(.Unavailable { .. })
+
+        let heap_empty = CounterHeap.new(dev, COUNTER_HEAP_TYPE_TIMESTAMP, 2, "")?
+        release(heap_empty.handle())
+
+        let heap = CounterHeap.new(dev, COUNTER_HEAP_TYPE_TIMESTAMP, 6, "v3-ts")?
+        defer release(heap.handle())
+        assert heap.count() == 6
+        assert heap.heap_type() == COUNTER_HEAP_TYPE_TIMESTAMP
+
+        // Pipeline statistics must honestly return Unavailable.
+        let stat_buf: [u8; 64] = [0; 64]
+        assert (try heap.pipeline_statistics(0, 1, mut stat_buf)) is .Err(.Unavailable { .. })
+
+        let opts = RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED
+        let resolve_buf = Buffer.new(dev, 64, opts, "v3-ts-res")?
+        defer release(resolve_buf.handle())
+        let scratch = Buffer.new(dev, 256, opts, "v3-ts-work")?
+        defer release(scratch.handle())
+        let tex = Texture.new(dev, TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_RENDER_TARGET), "v3-ts-rt")?
+        defer release(tex.handle())
+
+        let res = ResidencySet.new(dev, 4, "v3-ts-rset")?
+        defer release(res.handle())
+        res.add_batch([resolve_buf.handle(), scratch.handle(), tex.handle()])
+        res.commit()
+
+        let q = CommandQueue.new(dev)?
+        defer release(q.handle())
+        q.add_residency(res)
+        defer q.remove_residency(res)
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+        let fence = Fence.new(dev)?
+        defer release(fence.handle())
+
+        cb.begin(alloc)
+        cb.use_residency(res)
+        cb.write_timestamp(heap, 0)?
+        assert (try cb.write_timestamp(heap, 6)).is_err()
+
+        let ce = cb.compute_encoder()?
+        ce.write_timestamp(TIMESTAMP_GRANULARITY_PRECISE, heap, 1)?
+        ce.fill_buffer(scratch, 0, 256, 0x33u8)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
+        CommandEncoder.write_timestamp(ce.handle(), TIMESTAMP_GRANULARITY_RELAXED, 0, heap, 2)?
+        ce.end()
+        release(ce.handle())
+
+        let rp = cb.render_encoder([RenderPassColorDesc.clear_store(tex, 0.0, 0.0, 0.0, 1.0)])?
+        rp.write_timestamp(TIMESTAMP_GRANULARITY_PRECISE, RENDER_STAGE_FRAGMENT, heap, 3)?
+        CommandEncoder.write_timestamp(rp.handle(), TIMESTAMP_GRANULARITY_RELAXED, RENDER_STAGE_VERTEX, heap, 4)?
+        assert (try rp.write_timestamp(TIMESTAMP_GRANULARITY_PRECISE, 0, heap, 4)).is_err()
+        encoder_update_fence(rp.handle(), fence, STAGE_FRAGMENT)
+        rp.end()
+        release(rp.handle())
+
+        cb.write_timestamp(heap, 5)?
+        assert (try cb.resolve_counter_heap(heap, 0, 6, resolve_buf.gpu_address() + 4, 48, Fence.null(), Fence.null())).is_err()
+        assert (try cb.resolve_counter_heap(heap, 0, 6, resolve_buf.gpu_address(), 40, Fence.null(), Fence.null())).is_err()
+        cb.resolve_counter_heap(heap, 0, 6, resolve_buf.gpu_address(), 48, fence, Fence.null())?
+        cb.end()
+        q.commit_sync([cb])?
+
+        let gpu_raw: [u8; 48] = [0; 48]
+        resolve_buf.read(0, mut gpu_raw)?
+        let t0 = read_u64_le(gpu_raw, 0)
+        let t5 = read_u64_le(gpu_raw, 40)
+        assert t5 >= t0
+
+        let cpu_raw: [u8; 48] = [0; 48]
+        let small: [u8; 8] = [0; 8]
+        assert (try heap.resolve_range_cpu(0, 6, mut small)).is_err()
+        let written = heap.resolve_range_cpu(0, 6, mut cpu_raw)?
+        assert written == 48
+        let ct0 = read_u64_le(cpu_raw, 0)
+        let ct5 = read_u64_le(cpu_raw, 40)
+        assert ct5 >= ct0
+
+        // Invalidating resets resolved entries to 0.
+        heap.invalidate_range(0, 6)?
+        let inv_raw: [u8; 48] = [0xFF; 48]
+        let _ = heap.resolve_range_cpu(0, 6, mut inv_raw)?
+        assert read_u64_le(inv_raw, 0) == 0 && read_u64_le(inv_raw, 40) == 0
+    }
+}
+
+test "v3 raytracing blas build refit copy compact vft ift and dispatch_rays" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        assert !Device.null().supports_raytracing()
+        assert !Device.null().supports_raytracing_from_render()
+        let _rt_render = dev.supports_raytracing_from_render()
+        if !dev.supports_raytracing() {
+            return
+        }
+
+        let opts = RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED
+        // Single triangle: (0,0,0), (1,0,0), (0,1,0)
+        let verts_raw: [u8; 36] = [0; 36]
+        write_u32_le(mut verts_raw, 12, 0x3F80_0000u32) // v1.x = 1.0
+        write_u32_le(mut verts_raw, 28, 0x3F80_0000u32) // v2.y = 1.0
+        let vbuf = Buffer.new_with_bytes(dev, verts_raw, opts, "v3-rt-verts")?
+        defer release(vbuf.handle())
+
+        let tri_g = AccelGeometryDesc.triangles(vbuf.gpu_address(), 36, 12, 1)
+        let tri_geoms: [AccelGeometryDesc; 1] = [tri_g]
+        let sizes = dev.acceleration_structure_sizes(AS_USAGE_REFIT, tri_geoms, .None)?
+        assert sizes.acceleration_structure_size > 0
+
+        // Bounding-box and instance descriptor size queries.
+        let bbox_geoms: [AccelGeometryDesc; 1] = [AccelGeometryDesc.bounding_boxes(0, 0, 24, 2)]
+        let bbox_sizes = dev.acceleration_structure_sizes(AS_USAGE_NONE, bbox_geoms, .None)?
+        assert bbox_sizes.acceleration_structure_size > 0
+        let inst_desc = AccelInstanceDesc.indirect(0, 0, 1)
+        let inst_sizes = dev.acceleration_structure_sizes(AS_USAGE_NONE, [], .Some(inst_desc))?
+        assert inst_sizes.acceleration_structure_size > 0
+        let bad_inst = AccelInstanceDesc {
+            instance_buf_addr: 0, instance_buf_len: 0, instance_stride: 0,
+            instance_count: 1, instance_desc_type: 0, matrix_layout: 0, _pad: 0,
+        }
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, [], .Some(bad_inst))).is_err()
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, tri_geoms, .Some(inst_desc))).is_err()
+
+        assert (try AccelerationStructure.new(dev, 0, "bad")).is_err()
+        let blas = AccelerationStructure.new(dev, sizes.acceleration_structure_size, "v3-blas")?
+        defer release(blas.handle())
+        assert blas.size() >= sizes.acceleration_structure_size
+        assert blas.gpu_resource_id() != 0
+        let blas_copy = AccelerationStructure.new(dev, blas.size(), "")?
+        defer release(blas_copy.handle())
+
+        let scratch_sz = std.num.max(std.num.max(sizes.build_scratch_size, sizes.refit_scratch_size), 256u64)
+        let scratch = Buffer.new(dev, scratch_sz, RESOURCE_STORAGE_PRIVATE, "v3-rt-scratch")?
+        defer release(scratch.handle())
+        let compact_sz_buf = Buffer.new(dev, 16, opts, "v3-rt-csz")?
+        defer release(compact_sz_buf.handle())
+        let out_buf = Buffer.new(dev, 16, opts, "v3-rt-out")?
+        defer release(out_buf.handle())
+
+        let compiler = Compiler.new(dev)?
+        defer release(compiler.handle())
+        let rt_src = "#include <metal_stdlib>\n#include <metal_raytracing>\nusing namespace metal;\nusing namespace metal::raytracing;\nkernel void v3_rt_k(device uint *out [[buffer(0)]], primitive_acceleration_structure accel [[buffer(1)]]) {\n    intersector<triangle_data> inter;\n    ray r;\n    r.origin = float3(0.25, 0.25, -1.0);\n    r.direction = float3(0.0, 0.0, 1.0);\n    r.min_distance = 0.0;\n    r.max_distance = 10.0;\n    auto hit = inter.intersect(r, accel);\n    out[0] = (hit.type == intersection_type::triangle) ? 0x13572468u : 0xDEAD0001u;\n}\n"
+        let rt_lib = compiler.library_from_source("v3-rt-lib", rt_src, LANG_VERSION_4_0, MATH_MODE_SAFE, false)?
+        defer release(rt_lib.handle())
+        let c_opts = ComputePipelineOpts.defaults()
+        c_opts.support_binary_link = 1
+        let rt_pso = ComputePipeline.new_v2(compiler, Archive.null(), PipelineSerializer.null(), rt_lib, "v3_rt_k", c_opts, "v3-rt-pso")?
+        defer release(rt_pso.handle())
+
+        assert (try VisibleFunctionTable.new(rt_pso, 0, "bad")).is_err()
+        let vft = VisibleFunctionTable.new(rt_pso, 2, "v3-vft")?
+        defer release(vft.handle())
+        assert vft.gpu_resource_id() != 0
+        let vft_empty = VisibleFunctionTable.new(rt_pso, 1, "")?
+        release(vft_empty.handle())
+
+        assert (try IntersectionFunctionTable.new(rt_pso, 0, "bad")).is_err()
+        let ift = IntersectionFunctionTable.new(rt_pso, 2, "")?
+        defer release(ift.handle())
+        assert ift.gpu_resource_id() != 0
+        ift.set_opaque_triangle(IFT_SIG_TRIANGLE_DATA, 0)?
+
+        let tbl = ArgumentTable.new(dev, 4, 0, 0, true)?
+        defer release(tbl.handle())
+        tbl.set_address(out_buf.gpu_address(), 0)
+        tbl.set_resource(blas.gpu_resource_id(), 1)?
+
+        let res = ResidencySet.new(dev, 12, "v3-rt-res")?
+        defer release(res.handle())
+        res.add_batch([
+            vbuf.handle(), blas.handle(), blas_copy.handle(),
+            scratch.handle(), compact_sz_buf.handle(), out_buf.handle(),
+            vft.handle(), ift.handle(),
+        ])
+        res.commit()
+
+        let q = CommandQueue.new(dev)?
+        defer release(q.handle())
+        q.add_residency(res)
+        defer q.remove_residency(res)
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+        let fence = Fence.new(dev)?
+        defer release(fence.handle())
+
+        cb.begin(alloc)
+        cb.use_residency(res)
+        let ce = cb.compute_encoder()?
+        let build_geoms: [AccelGeometryDesc; 1] = [AccelGeometryDesc.triangles(vbuf.gpu_address(), 36, 12, 1)]
+        ce.build_acceleration_structure(blas, AS_USAGE_REFIT, build_geoms, .None, scratch.gpu_address(), sizes.build_scratch_size)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_ACCELERATION_STRUCTURE, STAGE_ACCELERATION_STRUCTURE, VISIBILITY_DEVICE)
+        let refit_geoms: [AccelGeometryDesc; 1] = [AccelGeometryDesc.triangles(vbuf.gpu_address(), 36, 12, 1)]
+        ce.refit_acceleration_structure(blas, AccelerationStructure.null(), AS_USAGE_REFIT, refit_geoms, .None, scratch.gpu_address(), sizes.refit_scratch_size, AS_REFIT_OPT_VERTEX_DATA)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_ACCELERATION_STRUCTURE, STAGE_ACCELERATION_STRUCTURE, VISIBILITY_DEVICE)
+        assert (try ce.copy_acceleration_structure(blas, blas)).is_err()
+        ce.copy_acceleration_structure(blas, blas_copy)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_ACCELERATION_STRUCTURE, STAGE_ACCELERATION_STRUCTURE, VISIBILITY_DEVICE)
+        assert (try ce.write_compacted_acceleration_structure_size(blas, compact_sz_buf.gpu_address() + 4, 8)).is_err()
+        assert (try ce.write_compacted_acceleration_structure_size(blas, compact_sz_buf.gpu_address(), 4)).is_err()
+        ce.write_compacted_acceleration_structure_size(blas, compact_sz_buf.gpu_address(), 8)?
+        encoder_update_fence(ce.handle(), fence, STAGE_ACCELERATION_STRUCTURE)
+        ce.end()
+        release(ce.handle())
+
+        let ce2 = cb.compute_encoder()?
+        encoder_wait_fence(ce2.handle(), fence, STAGE_DISPATCH)
+        let dr = DispatchRaysDesc.grid(1, 1, 1, 1, 1, 1)
+        dr.accel = blas_copy
+        dr.accel_index = 1
+        ce2.dispatch_rays(rt_pso, tbl, dr)?
+        ce2.end()
+        release(ce2.handle())
+        cb.end()
+        q.commit_sync([cb])?
+
+        let hit_raw: [u8; 4] = [0; 4]
+        out_buf.read(0, mut hit_raw)?
+        assert read_u32_le(hit_raw, 0) == 0x13572468u32
+        let csz_raw: [u8; 8] = [0; 8]
+        compact_sz_buf.read(0, mut csz_raw)?
+        let compacted = read_u64_le(csz_raw, 0)
+        assert compacted > 0
+
+        let blas_compact = AccelerationStructure.new(dev, compacted, "v3-blas-compact")?
+        defer release(blas_compact.handle())
+        res.add(blas_compact.handle())
+        res.commit()
+        alloc.reset()
+        cb.begin(alloc)
+        cb.use_residency(res)
+        let ce3 = cb.compute_encoder()?
+        ce3.copy_and_compact_acceleration_structure(blas, blas_compact)?
+        ce3.end()
+        release(ce3.handle())
+        cb.end()
+        q.commit_sync([cb])?
+        res.remove(blas_compact.handle())
+        res.commit()
+    }
+}
+
+test "v3 mesh render pipeline and direct indirect mesh draw" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        let compiler = Compiler.new(dev)?
+        defer release(compiler.handle())
+
+        let msrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nusing TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[mesh]] void v3_ms(TriMesh out_mesh, uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0) {\n        out_mesh.set_primitive_count(1);\n        VOut v0; v0.pos = float4(-1.0, -1.0, 0.0, 1.0);\n        VOut v1; v1.pos = float4( 3.0, -1.0, 0.0, 1.0);\n        VOut v2; v2.pos = float4(-1.0,  3.0, 0.0, 1.0);\n        out_mesh.set_vertex(0, v0);\n        out_mesh.set_vertex(1, v1);\n        out_mesh.set_vertex(2, v2);\n        out_mesh.set_index(0, 0);\n        out_mesh.set_index(1, 1);\n        out_mesh.set_index(2, 2);\n    }\n}\nfragment float4 v3_mfs() { return float4(0.0, 0.0, 1.0, 1.0); }\n"
+        let mlib = compiler.library_from_source("v3-mesh-lib", msrc, LANG_VERSION_4_0, MATH_MODE_SAFE, false)?
+        defer release(mlib.handle())
+
+        let colors = [ColorAttachmentDesc.opaque(PIXEL_FORMAT_RGBA8_UNORM)]
+        assert (try MeshRenderPipeline.new(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            mlib, "", mlib, "v3_ms", mlib, "v3_mfs", colors, MeshRenderPipelineOpts.defaults(), "bad"
+        )).is_err()
+        assert (try MeshRenderPipeline.new(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            Library.null(), "", mlib, "", mlib, "v3_mfs", colors, MeshRenderPipelineOpts.defaults(), "bad"
+        )).is_err()
+
+        let mpso = MeshRenderPipeline.new(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            Library.null(), "", mlib, "v3_ms", mlib, "v3_mfs",
+            colors, MeshRenderPipelineOpts.defaults(), ""
+        )?
+        defer release(mpso.handle())
+
+        // Optional object + mesh + fragment pipeline with explicit payload size & label.
+        let osrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct Payload { uint4 v; };\nstruct VOut { float4 pos [[position]]; };\nusing TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[object]] void v3_os(object_data Payload &pl [[payload]], mesh_grid_properties mgp, uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0) { pl.v = uint4(1); mgp.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n}\n[[mesh]] void v3_oms(const object_data Payload &pl [[payload]], TriMesh out_mesh, uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0 && pl.v.x == 1) {\n        out_mesh.set_primitive_count(1);\n        VOut v0; v0.pos = float4(-1.0, -1.0, 0.0, 1.0);\n        VOut v1; v1.pos = float4( 3.0, -1.0, 0.0, 1.0);\n        VOut v2; v2.pos = float4(-1.0,  3.0, 0.0, 1.0);\n        out_mesh.set_vertex(0, v0); out_mesh.set_vertex(1, v1); out_mesh.set_vertex(2, v2);\n        out_mesh.set_index(0, 0); out_mesh.set_index(1, 1); out_mesh.set_index(2, 2);\n    }\n}\nfragment float4 v3_omfs() { return float4(0.0, 0.0, 1.0, 1.0); }\n"
+        let olib = compiler.library_from_source("v3-obj-mesh-lib", osrc, LANG_VERSION_4_0, MATH_MODE_SAFE, false)?
+        defer release(olib.handle())
+        let mopts = MeshRenderPipelineOpts.defaults()
+        mopts.payload_memory_length = 16
+        mopts.max_total_tgs_per_mesh_grid = 1
+        let ompso = MeshRenderPipeline.new(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            olib, "v3_os", olib, "v3_oms", olib, "v3_omfs",
+            colors, mopts, "v3-obj-mesh-pso"
+        )?
+        release(ompso.handle())
+
+        let opts = RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED
+        let ind_raw: [u8; 12] = [0; 12]
+        write_u32_le(mut ind_raw, 0, 1)
+        write_u32_le(mut ind_raw, 4, 1)
+        write_u32_le(mut ind_raw, 8, 1)
+        let ind_buf = Buffer.new_with_bytes(dev, ind_raw, opts, "v3-mesh-ind")?
+        defer release(ind_buf.handle())
+        let tex = Texture.new(dev, TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ), "v3-mesh-rt")?
+        defer release(tex.handle())
+
+        let res = ResidencySet.new(dev, 4, "v3-mesh-res")?
+        defer release(res.handle())
+        res.add_batch([ind_buf.handle(), tex.handle()])
+        res.commit()
+
+        let q = CommandQueue.new(dev)?
+        defer release(q.handle())
+        q.add_residency(res)
+        defer q.remove_residency(res)
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+        let one = Size3 { x: 1, y: 1, z: 1 }
+
+        // Direct draw_mesh_threadgroups.
+        cb.begin(alloc)
+        cb.use_residency(res)
+        let rp = cb.render_encoder([RenderPassColorDesc.clear_store(tex, 0.0, 0.0, 0.0, 1.0)])?
+        rp.set_pso(mpso)
+        rp.set_viewport(0.0, 0.0, 4.0, 4.0, 0.0, 1.0)
+        rp.set_scissor(0, 0, 4, 4)
+        rp.set_cull_winding(CULL_NONE, WINDING_CLOCKWISE)
+        assert (try rp.draw_mesh_threadgroups(one, one, Size3 { x: 0, y: 1, z: 1 })).is_err()
+        assert (try rp.draw_mesh_threadgroups(one, Size3 { x: 0, y: 1, z: 1 }, one)).is_err()
+        rp.draw_mesh_threadgroups(one, one, one)?
+        rp.end()
+        release(rp.handle())
+        cb.end()
+        q.commit_sync([cb])?
+
+        let px: [u8; 64] = [0; 64]
+        tex.get_bytes(mut px, 16, 0, 0, 0, 0, 4, 4, 1, 0, 0)?
+        assert px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255
+
+        // Indirect draw_mesh_threadgroups_indirect.
+        alloc.reset()
+        cb.begin(alloc)
+        cb.use_residency(res)
+        let rp2 = cb.render_encoder([RenderPassColorDesc.clear_store(tex, 0.0, 0.0, 0.0, 1.0)])?
+        rp2.set_pso(mpso)
+        rp2.set_viewport(0.0, 0.0, 4.0, 4.0, 0.0, 1.0)
+        rp2.set_scissor(0, 0, 4, 4)
+        rp2.set_cull_winding(CULL_NONE, WINDING_CLOCKWISE)
+        assert (try rp2.draw_mesh_threadgroups_indirect(ind_buf.gpu_address() + 2, one, one)).is_err()
+        rp2.draw_mesh_threadgroups_indirect(ind_buf.gpu_address(), one, one)?
+        rp2.end()
+        release(rp2.handle())
+        cb.end()
+        q.commit_sync([cb])?
+
+        tex.get_bytes(mut px, 16, 0, 0, 0, 0, 4, 4, 1, 0, 0)?
+        assert px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255
+    }
+}
+
+test "v3 metalfx temporal denoised and frame interpolator" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        assert !supports_temporal_scaler(Device.null())
+        assert !supports_temporal_denoised_scaler(Device.null())
+        assert !supports_frame_interpolator(Device.null())
+
+        let compiler = Compiler.new(dev)?
+        defer release(compiler.handle())
+        let q = CommandQueue.new(dev)?
+        defer release(q.handle())
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let res = ResidencySet.new(dev, 16, "v3-fx-res")?
+        defer release(res.handle())
+        q.add_residency(res)
+        defer q.remove_residency(res)
+
+        // Validation errors regardless of device support.
+        assert (try TemporalScaler.new(dev, compiler, TemporalScalerDesc.basic(0, 64, 128, 128, PIXEL_FORMAT_RGBA16_FLOAT, PIXEL_FORMAT_DEPTH32_FLOAT, PIXEL_FORMAT_RG16_FLOAT, PIXEL_FORMAT_RGBA16_FLOAT))).is_err()
+        assert (try TemporalScaler.new(dev, compiler, TemporalScalerDesc.basic(128, 128, 64, 64, PIXEL_FORMAT_RGBA16_FLOAT, PIXEL_FORMAT_DEPTH32_FLOAT, PIXEL_FORMAT_RG16_FLOAT, PIXEL_FORMAT_RGBA16_FLOAT))).is_err()
+        assert (try TemporalDenoisedScaler.new(dev, compiler, TemporalDenoisedScalerDesc.basic(64, 64, 128, 128, PIXEL_FORMAT_INVALID, PIXEL_FORMAT_DEPTH32_FLOAT, PIXEL_FORMAT_RG16_FLOAT, PIXEL_FORMAT_RGBA16_FLOAT))).is_err()
+        assert (try FrameInterpolator.new(dev, compiler, FrameInterpolatorDesc.basic(64, 64, 32, 32, PIXEL_FORMAT_RGBA16_FLOAT, PIXEL_FORMAT_DEPTH32_FLOAT, PIXEL_FORMAT_RG16_FLOAT, PIXEL_FORMAT_RGBA16_FLOAT))).is_err()
+
+        // Use a dedicated CommandBuffer released before each scaler so macOS 27.2.1
+        // MTLGPUDebug (MTL_SHADER_VALIDATION=1) does not keep an unretained heap ref
+        // across CommandBuffer reuse.
+        if supports_temporal_scaler(dev) {
+            let td = TemporalScalerDesc.basic(64, 64, 128, 128, PIXEL_FORMAT_RGBA16_FLOAT, PIXEL_FORMAT_DEPTH32_FLOAT, PIXEL_FORMAT_RG16_FLOAT, PIXEL_FORMAT_RGBA16_FLOAT)
+            let ts = TemporalScaler.new(dev, compiler, td)?
+            defer release(ts.handle())
+            let cb_ts = CommandBuffer.new(dev)?
+            defer release(cb_ts.handle())
+            let u = ts.texture_usages()?
+            let c_t = mk_priv_tex(dev, PIXEL_FORMAT_RGBA16_FLOAT, 64, 64, u.color, "ts-c")?
+            defer release(c_t.handle())
+            let d_t = mk_priv_tex(dev, PIXEL_FORMAT_DEPTH32_FLOAT, 64, 64, u.depth, "ts-d")?
+            defer release(d_t.handle())
+            let m_t = mk_priv_tex(dev, PIXEL_FORMAT_RG16_FLOAT, 64, 64, u.motion, "ts-m")?
+            defer release(m_t.handle())
+            let o_t = mk_priv_tex(dev, PIXEL_FORMAT_RGBA16_FLOAT, 128, 128, u.output, "ts-o")?
+            defer release(o_t.handle())
+            res.add_batch([c_t.handle(), d_t.handle(), m_t.handle(), o_t.handle()])
+            res.commit()
+            cb_ts.begin(alloc)
+            cb_ts.use_residency(res)
+            let bad_enc = TemporalScalerEncode.basic(c_t, d_t, m_t, o_t)
+            bad_enc.pre_exposure = 0.0f32
+            assert (try ts.encode(cb_ts, bad_enc)).is_err()
+            ts.encode(cb_ts, TemporalScalerEncode.basic(c_t, d_t, m_t, o_t))?
+            cb_ts.end()
+            q.commit_sync([cb_ts])?
+            res.remove_batch([c_t.handle(), d_t.handle(), m_t.handle(), o_t.handle()])
+            res.commit()
+            alloc.reset()
+        }
+
+        if supports_temporal_denoised_scaler(dev) {
+            let dd = TemporalDenoisedScalerDesc.basic(64, 64, 128, 128, PIXEL_FORMAT_RGBA16_FLOAT, PIXEL_FORMAT_DEPTH32_FLOAT, PIXEL_FORMAT_RG16_FLOAT, PIXEL_FORMAT_RGBA16_FLOAT)
+            let tds = TemporalDenoisedScaler.new(dev, compiler, dd)?
+            defer release(tds.handle())
+            let cb_tds = CommandBuffer.new(dev)?
+            defer release(cb_tds.handle())
+            let u = tds.texture_usages()?
+            let c_t = mk_priv_tex(dev, PIXEL_FORMAT_RGBA16_FLOAT, 64, 64, u.color, "tds-c")?
+            defer release(c_t.handle())
+            let d_t = mk_priv_tex(dev, PIXEL_FORMAT_DEPTH32_FLOAT, 64, 64, u.depth, "tds-d")?
+            defer release(d_t.handle())
+            let m_t = mk_priv_tex(dev, PIXEL_FORMAT_RG16_FLOAT, 64, 64, u.motion, "tds-m")?
+            defer release(m_t.handle())
+            let da_t = mk_priv_tex(dev, PIXEL_FORMAT_RGBA16_FLOAT, 64, 64, u.diffuse_albedo, "tds-da")?
+            defer release(da_t.handle())
+            let sa_t = mk_priv_tex(dev, PIXEL_FORMAT_RGBA16_FLOAT, 64, 64, u.specular_albedo, "tds-sa")?
+            defer release(sa_t.handle())
+            let n_t = mk_priv_tex(dev, PIXEL_FORMAT_RGBA16_FLOAT, 64, 64, u.normal, "tds-n")?
+            defer release(n_t.handle())
+            let r_t = mk_priv_tex(dev, PIXEL_FORMAT_R16_FLOAT, 64, 64, u.roughness, "tds-r")?
+            defer release(r_t.handle())
+            let o_t = mk_priv_tex(dev, PIXEL_FORMAT_RGBA16_FLOAT, 128, 128, u.output, "tds-o")?
+            defer release(o_t.handle())
+            let batch = [c_t.handle(), d_t.handle(), m_t.handle(), da_t.handle(), sa_t.handle(), n_t.handle(), r_t.handle(), o_t.handle()]
+            res.add_batch(batch)
+            res.commit()
+            cb_tds.begin(alloc)
+            cb_tds.use_residency(res)
+            tds.encode(cb_tds, TemporalDenoisedScalerEncode.basic(c_t, d_t, m_t, da_t, sa_t, n_t, r_t, o_t))?
+            cb_tds.end()
+            q.commit_sync([cb_tds])?
+            res.remove_batch(batch)
+            res.commit()
+            alloc.reset()
+        }
+
+        if supports_frame_interpolator(dev) {
+            let fd = FrameInterpolatorDesc.basic(128, 128, 128, 128, PIXEL_FORMAT_RGBA16_FLOAT, PIXEL_FORMAT_DEPTH32_FLOAT, PIXEL_FORMAT_RG16_FLOAT, PIXEL_FORMAT_RGBA16_FLOAT)
+            let fi = FrameInterpolator.new(dev, compiler, fd)?
+            defer release(fi.handle())
+            let cb_fi = CommandBuffer.new(dev)?
+            defer release(cb_fi.handle())
+            let u = fi.texture_usages()?
+            let c_t = mk_priv_tex(dev, PIXEL_FORMAT_RGBA16_FLOAT, 128, 128, u.color, "fi-c")?
+            defer release(c_t.handle())
+            let p_t = mk_priv_tex(dev, PIXEL_FORMAT_RGBA16_FLOAT, 128, 128, u.color, "fi-p")?
+            defer release(p_t.handle())
+            let d_t = mk_priv_tex(dev, PIXEL_FORMAT_DEPTH32_FLOAT, 128, 128, u.depth, "fi-d")?
+            defer release(d_t.handle())
+            let m_t = mk_priv_tex(dev, PIXEL_FORMAT_RG16_FLOAT, 128, 128, u.motion, "fi-m")?
+            defer release(m_t.handle())
+            let o_t = mk_priv_tex(dev, PIXEL_FORMAT_RGBA16_FLOAT, 128, 128, u.output, "fi-o")?
+            defer release(o_t.handle())
+            let batch = [c_t.handle(), p_t.handle(), d_t.handle(), m_t.handle(), o_t.handle()]
+            res.add_batch(batch)
+            res.commit()
+            cb_fi.begin(alloc)
+            cb_fi.use_residency(res)
+            let bad_fi = FrameInterpolatorEncode.basic(c_t, p_t, d_t, m_t, o_t, 0.0f32, 1.0f32)
+            assert (try fi.encode(cb_fi, bad_fi)).is_err()
+            fi.encode(cb_fi, FrameInterpolatorEncode.basic(c_t, p_t, d_t, m_t, o_t, 0.016f32, 1.0f32))?
+            cb_fi.end()
+            q.commit_sync([cb_fi])?
+            res.remove_batch(batch)
+            res.commit()
+        }
     }
 }

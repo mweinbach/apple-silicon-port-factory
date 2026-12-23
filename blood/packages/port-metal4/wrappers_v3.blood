@@ -1,0 +1,570 @@
+namespace port_metal4
+
+// ---------------------------------------------------------------------------
+// v3 idiomatic Blood wrappers (strictly additive)
+// ---------------------------------------------------------------------------
+
+priv const M4_ERR_OOB: i32 = -2
+priv const M4_ERR_UNSUPPORTED: i32 = -3
+priv const M4_ERR_INVALID_ARG: i32 = -4
+
+priv fn check_v3_rc(rc: i32, msg: str) fails { MetalError } {
+    if rc == 0 { return }
+    if rc == M4_ERR_OOB { fail .OutOfBounds }
+    if rc == M4_ERR_UNSUPPORTED { fail .Unavailable { message: msg.clone() } }
+    if rc == M4_ERR_INVALID_ARG { fail .InvalidArgument { message: msg.clone() } }
+    fail .Failed { message: msg.clone() }
+}
+
+priv fn check_v3_rc_buf(rc: i32, err: [u8], fallback: str) fails { MetalError } {
+    if rc == 0 { return }
+    if rc == M4_ERR_OOB { fail .OutOfBounds }
+    let msg = cbuf_to_str(err, fallback)
+    if rc == M4_ERR_UNSUPPORTED { fail .Unavailable { message: msg } }
+    if rc == M4_ERR_INVALID_ARG { fail .InvalidArgument { message: msg } }
+    fail .Failed { message: msg }
+}
+
+// --- Owning-device getters (4) ---
+// Return a retained `Device` handle (release once via `release(d.handle())`),
+// or `Device.null()` (`0`) if the handle is null or misaligned.
+// Note: `port_metal4` holds direct `CFBridgingRetain` pointers with no global
+// handle table; callers must not pass dangling post-release handles.
+
+pub fn CommandQueue.owning_device(q: CommandQueue) -> Device needs { Metal4Ffi } {
+    Device { raw: Metal4Ffi.queue_owning_device(q.raw) }
+}
+
+pub fn CommandAllocator.owning_device(alloc: CommandAllocator) -> Device needs { Metal4Ffi } {
+    Device { raw: Metal4Ffi.allocator_owning_device(alloc.raw) }
+}
+
+pub fn CommandBuffer.owning_device(cb: CommandBuffer) -> Device needs { Metal4Ffi } {
+    Device { raw: Metal4Ffi.cb_owning_device(cb.raw) }
+}
+
+pub fn SharedEvent.owning_device(ev: SharedEvent) -> Device needs { Metal4Ffi } {
+    Device { raw: Metal4Ffi.event_owning_device(ev.raw) }
+}
+
+// --- Render PSO v3 (64-bit vertex layout stride) ---
+
+pub fn RenderPipeline.new_v3(
+    compiler: Compiler, archive: Archive, serializer: PipelineSerializer,
+    vs_lib: Library, vs_name: str, fs_lib: Library, fs_name: str,
+    attrs: [VertexAttrDesc], layouts: [VertexLayoutDescV3], colors: [ColorAttachmentDesc],
+    opts: RenderPipelineOpts, label: str
+) -> RenderPipeline needs { Metal4Ffi } fails { MetalError } {
+    let attr_n = checked_u32_len(attrs.len())?
+    let layout_n = checked_u32_len(layouts.len())?
+    let color_n = checked_u32_len(colors.len())?
+    provide { std.mem.Arena } {
+        let vs_c = to_cstr(vs_name)?
+        let fs_c = to_cstr(fs_name)?
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0; 1024]
+        let raw = Metal4Ffi.render_pso_new_v3(
+            compiler.raw, archive.raw, serializer.raw,
+            vs_lib.raw, vs_c, fs_lib.raw, fs_c,
+            opt_slice(attrs), attr_n,
+            opt_slice(layouts), layout_n,
+            opt_slice(colors), color_n,
+            opts, lbl, mut err, ERR_BUF_CAP
+        )
+        if raw == 0 { fail .Failed { message: cbuf_to_str(err, "newRenderPipelineState (v3) failed") } }
+        RenderPipeline { raw: raw }
+    }
+}
+
+// --- ArgumentTable generic resource binding ---
+
+/// Bind an `MTLResourceID` (e.g. acceleration structure, function table, or ICB) to a buffer slot.
+pub fn ArgumentTable.set_resource(tbl: ArgumentTable, resource_id: u64, buffer_index: u32) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.arg_table_set_resource(tbl.raw, resource_id, buffer_index), "ArgumentTable.set_resource failed")?
+}
+
+// --- Indirect draw/dispatch & ICB (7 selectors + companions) ---
+
+pub fn RenderEncoder.draw_primitives_indirect(
+    enc: RenderEncoder, prim_type: u32, indirect_gpu_addr: u64
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.render_enc_draw_indirect(enc.raw, prim_type, indirect_gpu_addr), "draw_primitives_indirect failed")?
+}
+
+pub fn RenderEncoder.draw_indexed_primitives_indirect(
+    enc: RenderEncoder, prim_type: u32, index_type: u32,
+    index_gpu_addr: u64, index_len: u64, indirect_gpu_addr: u64
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(
+        Metal4Ffi.render_enc_draw_indexed_indirect(enc.raw, prim_type, index_type, index_gpu_addr, index_len, indirect_gpu_addr),
+        "draw_indexed_primitives_indirect failed"
+    )?
+}
+
+pub fn ComputeEncoder.dispatch_threadgroups_indirect(
+    enc: ComputeEncoder, indirect_gpu_addr: u64, tx: u32, ty: u32, tz: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(
+        Metal4Ffi.compute_enc_dispatch_indirect(enc.raw, indirect_gpu_addr, tx, ty, tz),
+        "dispatch_threadgroups_indirect failed"
+    )?
+}
+
+pub fn IndirectCommandBuffer.new(
+    dev: Device, desc: IndirectCommandBufferDesc, max_command_count: u32, resource_options: u32, label: str
+) -> IndirectCommandBuffer needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0]
+        let err: [u8; 1024] = [0; 1024]
+        let rc = Metal4Ffi.icb_new(dev.raw, desc, max_command_count, resource_options, lbl, mut out, mut err, ERR_BUF_CAP)
+        check_v3_rc_buf(rc, err, "newIndirectCommandBufferWithDescriptor failed")?
+        IndirectCommandBuffer { raw: out[0] }
+    }
+}
+
+pub fn IndirectCommandBuffer.size(icb: IndirectCommandBuffer) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.icb_size(icb.raw)
+}
+
+pub fn IndirectCommandBuffer.gpu_resource_id(icb: IndirectCommandBuffer) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.icb_gpu_resource_id(icb.raw)
+}
+
+/// CPU-side reset of `[start, start + count)` on a CPU-accessible `MTLIndirectCommandBuffer`.
+pub fn IndirectCommandBuffer.reset_with_range(icb: IndirectCommandBuffer, start: u32, count: u32) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.icb_reset_range(icb.raw, start, count), "IndirectCommandBuffer.reset_with_range failed")?
+}
+
+/// GPU-side reset of `[start, start + count)` on any `MTLIndirectCommandBuffer`.
+pub fn ComputeEncoder.reset_commands_in_buffer(
+    enc: ComputeEncoder, icb: IndirectCommandBuffer, start: u32, count: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.compute_enc_reset_icb(enc.raw, icb.raw, start, count), "reset_commands_in_buffer failed")?
+}
+
+pub fn RenderEncoder.execute_commands_in_buffer(
+    enc: RenderEncoder, icb: IndirectCommandBuffer, start: u32, count: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.render_enc_exec_icb(enc.raw, icb.raw, start, count), "RenderEncoder.execute_commands_in_buffer failed")?
+}
+
+pub fn ComputeEncoder.execute_commands_in_buffer(
+    enc: ComputeEncoder, icb: IndirectCommandBuffer, start: u32, count: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.compute_enc_exec_icb(enc.raw, icb.raw, start, count), "ComputeEncoder.execute_commands_in_buffer failed")?
+}
+
+// --- Counter heaps / GPU timestamps (6 selectors + companions) ---
+
+pub fn Device.counter_heap_entry_size(dev: Device, heap_type: u32) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.device_counter_heap_entry_size(dev.raw, heap_type)
+}
+
+pub fn CounterHeap.new(dev: Device, heap_type: u32, count: u32, label: str) -> CounterHeap needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0]
+        let err: [u8; 1024] = [0; 1024]
+        let rc = Metal4Ffi.counter_heap_new(dev.raw, heap_type, count, lbl, mut out, mut err, ERR_BUF_CAP)
+        check_v3_rc_buf(rc, err, "newCounterHeapWithDescriptor failed")?
+        CounterHeap { raw: out[0] }
+    }
+}
+
+pub fn CounterHeap.count(heap: CounterHeap) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.counter_heap_count(heap.raw)
+}
+
+pub fn CounterHeap.heap_type(heap: CounterHeap) -> u32 needs { Metal4Ffi } {
+    Metal4Ffi.counter_heap_type(heap.raw)
+}
+
+pub fn CounterHeap.invalidate_range(heap: CounterHeap, start: u32, count: u32) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.counter_heap_invalidate_range(heap.raw, start, count), "CounterHeap.invalidate_range failed")?
+}
+
+pub fn CommandBuffer.write_timestamp(cb: CommandBuffer, heap: CounterHeap, index: u32) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.cb_write_timestamp(cb.raw, heap.raw, index), "CommandBuffer.write_timestamp failed")?
+}
+
+pub fn RenderEncoder.write_timestamp(
+    enc: RenderEncoder, granularity: u32, after_stage: u32, heap: CounterHeap, index: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(
+        Metal4Ffi.render_enc_write_timestamp(enc.raw, granularity, after_stage, heap.raw, index),
+        "RenderEncoder.write_timestamp failed"
+    )?
+}
+
+pub fn ComputeEncoder.write_timestamp(
+    enc: ComputeEncoder, granularity: u32, heap: CounterHeap, index: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(
+        Metal4Ffi.compute_enc_write_timestamp(enc.raw, granularity, heap.raw, index),
+        "ComputeEncoder.write_timestamp failed"
+    )?
+}
+
+/// Polymorphic encoder timestamp write (dispatches to render or compute encoder selector).
+/// `after_render_stage` is required for render encoders and ignored for compute encoders.
+pub fn encoder_write_timestamp(
+    enc: MtlHandle, granularity: u32, after_render_stage: u32, heap: CounterHeap, index: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(
+        Metal4Ffi.enc_write_timestamp(enc.bits(), granularity, after_render_stage, heap.raw, index),
+        "CommandEncoder.write_timestamp failed"
+    )?
+}
+
+/// Namespace-style alias matching `d3d12_extras` inventory selector `CommandEncoder.write_timestamp`.
+pub fn CommandEncoder.write_timestamp(
+    enc: MtlHandle, granularity: u32, after_render_stage: u32, heap: CounterHeap, index: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    encoder_write_timestamp(enc, granularity, after_render_stage, heap, index)?
+}
+
+pub fn CommandBuffer.resolve_counter_heap(
+    cb: CommandBuffer, heap: CounterHeap, start: u32, count: u32,
+    dst_gpu_addr: u64, dst_len: u64, wait_fence: Fence, update_fence: Fence
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(
+        Metal4Ffi.cb_resolve_counter_heap(cb.raw, heap.raw, start, count, dst_gpu_addr, dst_len, wait_fence.raw, update_fence.raw),
+        "CommandBuffer.resolve_counter_heap failed"
+    )?
+}
+
+/// Resolve `[start, start + count)` on the CPU after GPU completion, returning bytes written.
+pub fn CounterHeap.resolve_range_cpu(
+    heap: CounterHeap, start: u32, count: u32, mut out: [u8]
+) -> u64 needs { Metal4Ffi } fails { MetalError } {
+    let written: [u64; 1] = [0]
+    let rc = Metal4Ffi.counter_heap_resolve_cpu(heap.raw, start, count, mut out, out.len(), mut written)
+    check_v3_rc(rc, "CounterHeap.resolve_range_cpu failed")?
+    written[0]
+}
+
+/// Honest `Unavailable` (`ASPF_M4_ERR_UNSUPPORTED`): `MTL4CounterHeapType` only defines
+/// `Invalid` and `Timestamp` in `MacOSX27.3.sdk`.
+pub fn CounterHeap.pipeline_statistics(
+    heap: CounterHeap, start: u32, count: u32, mut out: [u8]
+) -> u64 needs { Metal4Ffi } fails { MetalError } {
+    let written: [u64; 1] = [0]
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.counter_heap_pipeline_statistics(heap.raw, start, count, mut out, out.len(), mut written, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "MTL4CounterHeap pipeline statistics are unsupported")?
+    written[0]
+}
+
+// --- Ray tracing & acceleration structures (11 selectors + companions) ---
+
+pub fn Device.supports_raytracing(dev: Device) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.device_supports_raytracing(dev.raw) != 0
+}
+
+pub fn Device.supports_raytracing_from_render(dev: Device) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.device_supports_raytracing_from_render(dev.raw) != 0
+}
+
+pub fn Device.acceleration_structure_sizes(
+    dev: Device, usage: u32, geometries: [AccelGeometryDesc], instance: Option<AccelInstanceDesc>
+) -> AccelerationStructureSizes needs { Metal4Ffi } fails { MetalError } {
+    let geom_n = checked_u32_len(geometries.len())?
+    let inst_buf: [AccelInstanceDesc; 1] = [instance ?? AccelInstanceDesc.indirect(0, 0, 0)]
+    let inst_ptr: Option<[AccelInstanceDesc]> = if instance.is_some() { .Some(inst_buf) } else { .None }
+    let out = AccelerationStructureSizes.zero()
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.device_as_sizes(dev.raw, usage, opt_slice(geometries), geom_n, inst_ptr, mut out, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "accelerationStructureSizesWithDescriptor failed")?
+    out
+}
+
+pub fn AccelerationStructure.new(dev: Device, size: u64, label: str) -> AccelerationStructure needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0]
+        let err: [u8; 1024] = [0; 1024]
+        let rc = Metal4Ffi.as_new(dev.raw, size, lbl, mut out, mut err, ERR_BUF_CAP)
+        check_v3_rc_buf(rc, err, "newAccelerationStructureWithSize failed")?
+        AccelerationStructure { raw: out[0] }
+    }
+}
+
+pub fn AccelerationStructure.size(accel: AccelerationStructure) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.as_size(accel.raw)
+}
+
+pub fn AccelerationStructure.gpu_resource_id(accel: AccelerationStructure) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.as_gpu_resource_id(accel.raw)
+}
+
+pub fn ComputeEncoder.build_acceleration_structure(
+    enc: ComputeEncoder, dst: AccelerationStructure, usage: u32,
+    geometries: [AccelGeometryDesc], instance: Option<AccelInstanceDesc>,
+    scratch_addr: u64, scratch_len: u64
+) needs { Metal4Ffi } fails { MetalError } {
+    let geom_n = checked_u32_len(geometries.len())?
+    let inst_buf: [AccelInstanceDesc; 1] = [instance ?? AccelInstanceDesc.indirect(0, 0, 0)]
+    let inst_ptr: Option<[AccelInstanceDesc]> = if instance.is_some() { .Some(inst_buf) } else { .None }
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.compute_enc_build_as(
+        enc.raw, dst.raw, usage, opt_slice(geometries), geom_n, inst_ptr,
+        scratch_addr, scratch_len, mut err, ERR_BUF_CAP
+    )
+    check_v3_rc_buf(rc, err, "build_acceleration_structure failed")?
+}
+
+pub fn ComputeEncoder.refit_acceleration_structure(
+    enc: ComputeEncoder, src: AccelerationStructure, dst: AccelerationStructure, usage: u32,
+    geometries: [AccelGeometryDesc], instance: Option<AccelInstanceDesc>,
+    scratch_addr: u64, scratch_len: u64, refit_options: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    let geom_n = checked_u32_len(geometries.len())?
+    let inst_buf: [AccelInstanceDesc; 1] = [instance ?? AccelInstanceDesc.indirect(0, 0, 0)]
+    let inst_ptr: Option<[AccelInstanceDesc]> = if instance.is_some() { .Some(inst_buf) } else { .None }
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.compute_enc_refit_as(
+        enc.raw, src.raw, dst.raw, usage, opt_slice(geometries), geom_n, inst_ptr,
+        scratch_addr, scratch_len, refit_options, mut err, ERR_BUF_CAP
+    )
+    check_v3_rc_buf(rc, err, "refit_acceleration_structure failed")?
+}
+
+pub fn ComputeEncoder.copy_acceleration_structure(
+    enc: ComputeEncoder, src: AccelerationStructure, dst: AccelerationStructure
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.compute_enc_copy_as(enc.raw, src.raw, dst.raw), "copy_acceleration_structure failed")?
+}
+
+pub fn ComputeEncoder.copy_and_compact_acceleration_structure(
+    enc: ComputeEncoder, src: AccelerationStructure, dst: AccelerationStructure
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.compute_enc_copy_compact_as(enc.raw, src.raw, dst.raw), "copy_and_compact_acceleration_structure failed")?
+}
+
+pub fn ComputeEncoder.write_compacted_acceleration_structure_size(
+    enc: ComputeEncoder, src: AccelerationStructure, dst_gpu_addr: u64, dst_len: u64
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(
+        Metal4Ffi.compute_enc_write_compacted_as_size(enc.raw, src.raw, dst_gpu_addr, dst_len),
+        "write_compacted_acceleration_structure_size failed"
+    )?
+}
+
+pub fn VisibleFunctionTable.new(
+    pso: ComputePipeline, function_count: u32, label: str
+) -> VisibleFunctionTable needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0]
+        let err: [u8; 1024] = [0; 1024]
+        let rc = Metal4Ffi.vft_new(pso.raw, function_count, lbl, mut out, mut err, ERR_BUF_CAP)
+        check_v3_rc_buf(rc, err, "VisibleFunctionTable.new failed")?
+        VisibleFunctionTable { raw: out[0] }
+    }
+}
+
+pub fn VisibleFunctionTable.new_for_render(
+    pso: RenderPipeline, stage: u32, function_count: u32, label: str
+) -> VisibleFunctionTable needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0]
+        let err: [u8; 1024] = [0; 1024]
+        let rc = Metal4Ffi.vft_new_render(pso.raw, stage, function_count, lbl, mut out, mut err, ERR_BUF_CAP)
+        check_v3_rc_buf(rc, err, "VisibleFunctionTable.new_for_render failed")?
+        VisibleFunctionTable { raw: out[0] }
+    }
+}
+
+pub fn VisibleFunctionTable.gpu_resource_id(vft: VisibleFunctionTable) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.vft_gpu_resource_id(vft.raw)
+}
+
+pub fn IntersectionFunctionTable.new(
+    pso: ComputePipeline, function_count: u32, label: str
+) -> IntersectionFunctionTable needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0]
+        let err: [u8; 1024] = [0; 1024]
+        let rc = Metal4Ffi.ift_new(pso.raw, function_count, lbl, mut out, mut err, ERR_BUF_CAP)
+        check_v3_rc_buf(rc, err, "IntersectionFunctionTable.new failed")?
+        IntersectionFunctionTable { raw: out[0] }
+    }
+}
+
+pub fn IntersectionFunctionTable.new_for_render(
+    pso: RenderPipeline, stage: u32, function_count: u32, label: str
+) -> IntersectionFunctionTable needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0]
+        let err: [u8; 1024] = [0; 1024]
+        let rc = Metal4Ffi.ift_new_render(pso.raw, stage, function_count, lbl, mut out, mut err, ERR_BUF_CAP)
+        check_v3_rc_buf(rc, err, "IntersectionFunctionTable.new_for_render failed")?
+        IntersectionFunctionTable { raw: out[0] }
+    }
+}
+
+pub fn IntersectionFunctionTable.gpu_resource_id(ift: IntersectionFunctionTable) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.ift_gpu_resource_id(ift.raw)
+}
+
+pub fn IntersectionFunctionTable.set_opaque_triangle(
+    ift: IntersectionFunctionTable, signature: u32, index: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.ift_set_opaque_triangle(ift.raw, signature, index), "set_opaque_triangle failed")?
+}
+
+/// Metal 4 visible/intersection-function-table compute dispatch for ray tracing.
+/// `MTL4ComputeCommandEncoder` has no native `dispatchRays:` / SBT selector in
+/// `MacOSX27.3.sdk`; this binds optional AS/VFT/IFT resources on `arg_table` via
+/// `setResource:atBufferIndex:` and executes `dispatchThreads:threadsPerThreadgroup:`.
+pub fn ComputeEncoder.dispatch_rays(
+    enc: ComputeEncoder, pso: ComputePipeline, arg_table: ArgumentTable, desc: DispatchRaysDesc
+) needs { Metal4Ffi } fails { MetalError } {
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.compute_enc_dispatch_rays(enc.raw, pso.raw, arg_table.raw, desc, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "dispatch_rays failed")?
+}
+
+// --- Mesh / Amplification pipelines & draws (3 selectors) ---
+
+/// Compile an `MTL4MeshRenderPipelineDescriptor` into a `RenderPipeline` (`id<MTLRenderPipelineState>`).
+/// Pass `Library.null()` and `""` for optional `obj_*` or `fs_*` stages.
+pub fn MeshRenderPipeline.new(
+    compiler: Compiler, archive: Archive, serializer: PipelineSerializer,
+    obj_lib: Library, obj_name: str,
+    mesh_lib: Library, mesh_name: str,
+    fs_lib: Library, fs_name: str,
+    colors: [ColorAttachmentDesc], opts: MeshRenderPipelineOpts, label: str
+) -> RenderPipeline needs { Metal4Ffi } fails { MetalError } {
+    let color_n = checked_u32_len(colors.len())?
+    provide { std.mem.Arena } {
+        let obj_c = to_cstr(obj_name)?
+        let mesh_c = to_cstr(mesh_name)?
+        let fs_c = to_cstr(fs_name)?
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0]
+        let err: [u8; 1024] = [0; 1024]
+        let rc = Metal4Ffi.mesh_pso_new(
+            compiler.raw, archive.raw, serializer.raw,
+            obj_lib.raw, obj_c, mesh_lib.raw, mesh_c, fs_lib.raw, fs_c,
+            opt_slice(colors), color_n, opts, lbl, mut out, mut err, ERR_BUF_CAP
+        )
+        check_v3_rc_buf(rc, err, "MeshRenderPipeline.new failed")?
+        RenderPipeline { raw: out[0] }
+    }
+}
+
+pub fn RenderEncoder.draw_mesh_threadgroups(
+    enc: RenderEncoder, grid: Size3, object_tg: Size3, mesh_tg: Size3
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(
+        Metal4Ffi.render_enc_draw_mesh_tgs(
+            enc.raw, grid.x, grid.y, grid.z,
+            object_tg.x, object_tg.y, object_tg.z,
+            mesh_tg.x, mesh_tg.y, mesh_tg.z
+        ),
+        "draw_mesh_threadgroups failed"
+    )?
+}
+
+pub fn RenderEncoder.draw_mesh_threadgroups_indirect(
+    enc: RenderEncoder, indirect_gpu_addr: u64, object_tg: Size3, mesh_tg: Size3
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(
+        Metal4Ffi.render_enc_draw_mesh_tgs_indirect(
+            enc.raw, indirect_gpu_addr,
+            object_tg.x, object_tg.y, object_tg.z,
+            mesh_tg.x, mesh_tg.y, mesh_tg.z
+        ),
+        "draw_mesh_threadgroups_indirect failed"
+    )?
+}
+
+// --- MetalFX Temporal / Denoised / Frame Interpolator (9 selectors + usage queries) ---
+// Note: under macOS 27.2.1 `MTL_SHADER_VALIDATION=1` (`MTLGPUDebug`), release any
+// `CommandBuffer` that encoded a MetalFX scaler/interpolator before releasing that
+// scaler/interpolator rather than reusing the same `CommandBuffer`.
+
+pub fn supports_temporal_scaler(dev: Device) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.fx_supports_temporal(dev.raw) != 0
+}
+
+pub fn TemporalScaler.new(dev: Device, compiler: Compiler, desc: TemporalScalerDesc) -> TemporalScaler needs { Metal4Ffi } fails { MetalError } {
+    let out: [u64; 1] = [0]
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.fx_temporal_new(dev.raw, compiler.raw, desc, mut out, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "TemporalScaler.new failed")?
+    TemporalScaler { raw: out[0] }
+}
+
+pub fn TemporalScaler.texture_usages(scaler: TemporalScaler) -> TemporalScalerUsages needs { Metal4Ffi } fails { MetalError } {
+    let out = TemporalScalerUsages.zero()
+    check_v3_rc(Metal4Ffi.fx_temporal_usages(scaler.raw, mut out), "TemporalScaler.texture_usages failed")?
+    out
+}
+
+pub fn TemporalScaler.encode(scaler: TemporalScaler, cb: CommandBuffer, params: TemporalScalerEncode) needs { Metal4Ffi } fails { MetalError } {
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.fx_temporal_encode(scaler.raw, cb.raw, params, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "TemporalScaler.encode failed")?
+}
+
+pub fn supports_temporal_denoised_scaler(dev: Device) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.fx_supports_temporal_denoised(dev.raw) != 0
+}
+
+pub fn TemporalDenoisedScaler.new(
+    dev: Device, compiler: Compiler, desc: TemporalDenoisedScalerDesc
+) -> TemporalDenoisedScaler needs { Metal4Ffi } fails { MetalError } {
+    let out: [u64; 1] = [0]
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.fx_temporal_denoised_new(dev.raw, compiler.raw, desc, mut out, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "TemporalDenoisedScaler.new failed")?
+    TemporalDenoisedScaler { raw: out[0] }
+}
+
+pub fn TemporalDenoisedScaler.texture_usages(scaler: TemporalDenoisedScaler) -> TemporalDenoisedScalerUsages needs { Metal4Ffi } fails { MetalError } {
+    let out = TemporalDenoisedScalerUsages.zero()
+    check_v3_rc(Metal4Ffi.fx_temporal_denoised_usages(scaler.raw, mut out), "TemporalDenoisedScaler.texture_usages failed")?
+    out
+}
+
+pub fn TemporalDenoisedScaler.encode(
+    scaler: TemporalDenoisedScaler, cb: CommandBuffer, params: TemporalDenoisedScalerEncode
+) needs { Metal4Ffi } fails { MetalError } {
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.fx_temporal_denoised_encode(scaler.raw, cb.raw, params, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "TemporalDenoisedScaler.encode failed")?
+}
+
+pub fn supports_frame_interpolator(dev: Device) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.fx_supports_frame_interpolator(dev.raw) != 0
+}
+
+pub fn FrameInterpolator.new(
+    dev: Device, compiler: Compiler, desc: FrameInterpolatorDesc
+) -> FrameInterpolator needs { Metal4Ffi } fails { MetalError } {
+    let out: [u64; 1] = [0]
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.fx_frame_interpolator_new(dev.raw, compiler.raw, desc, mut out, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "FrameInterpolator.new failed")?
+    FrameInterpolator { raw: out[0] }
+}
+
+pub fn FrameInterpolator.texture_usages(interp: FrameInterpolator) -> FrameInterpolatorUsages needs { Metal4Ffi } fails { MetalError } {
+    let out = FrameInterpolatorUsages.zero()
+    check_v3_rc(Metal4Ffi.fx_frame_interpolator_usages(interp.raw, mut out), "FrameInterpolator.texture_usages failed")?
+    out
+}
+
+pub fn FrameInterpolator.encode(
+    interp: FrameInterpolator, cb: CommandBuffer, params: FrameInterpolatorEncode
+) needs { Metal4Ffi } fails { MetalError } {
+    let err: [u8; 1024] = [0; 1024]
+    let rc = Metal4Ffi.fx_frame_interpolator_encode(interp.raw, cb.raw, params, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "FrameInterpolator.encode failed")?
+}

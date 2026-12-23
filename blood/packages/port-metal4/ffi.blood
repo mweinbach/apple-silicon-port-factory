@@ -332,4 +332,179 @@ pub shareable extern service Metal4Ffi {
     fn layer_get_metrics(layer: u64, mut out: LayerMetrics) -> i32 = "aspf_mtl_layer_get_metrics"
     fn layer_set_colorspace(layer: u64, colorspace_id: u32, wants_edr: i32) -> i32 = "aspf_mtl_layer_set_colorspace"
     fn drawable_present_min_dur(drawable: u64, min_duration_secs: f64) = "aspf_mtl_drawable_present_min_dur"
+
+    // --- v3: Owning-device getters (4) ---
+    fn queue_owning_device(q: u64) -> u64 = "aspf_mtl4_queue_owning_device"
+    fn allocator_owning_device(alloc: u64) -> u64 = "aspf_mtl4_allocator_owning_device"
+    fn cb_owning_device(cb: u64) -> u64 = "aspf_mtl4_cb_owning_device"
+    fn event_owning_device(ev: u64) -> u64 = "aspf_mtl_event_owning_device"
+
+    // --- v3: Render PSO v3 (64-bit vertex layout stride) ---
+    fn render_pso_new_v3(
+        compiler: u64, archive: u64, serializer: u64,
+        vs_lib: u64, vs_name: std.ffi.CStr, fs_lib: u64, fs_name: std.ffi.CStr,
+        @ptr attrs: Option<[VertexAttrDesc]>, attr_count: u32,
+        @ptr layouts: Option<[VertexLayoutDescV3]>, layout_count: u32,
+        @ptr colors: Option<[ColorAttachmentDesc]>, color_count: u32,
+        opts: RenderPipelineOpts,
+        label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32
+    ) -> u64 = "aspf_mtl4_render_pso_new_v3"
+
+    // --- v3: ArgumentTable generic resource binding ---
+    fn arg_table_set_resource(tbl: u64, resource_id: u64, buffer_index: u32) -> i32 = "aspf_mtl4_arg_table_set_resource"
+
+    // --- v3: Indirect draw/dispatch & ICB ---
+    fn render_enc_draw_indirect(enc: u64, prim_type: u32, indirect_gpu_addr: u64) -> i32 = "aspf_mtl4_render_enc_draw_indirect"
+    fn render_enc_draw_indexed_indirect(
+        enc: u64, prim_type: u32, index_type: u32,
+        index_gpu_addr: u64, index_len: u64, indirect_gpu_addr: u64
+    ) -> i32 = "aspf_mtl4_render_enc_draw_indexed_indirect"
+    fn compute_enc_dispatch_indirect(enc: u64, indirect_gpu_addr: u64, tx: u32, ty: u32, tz: u32) -> i32 = "aspf_mtl4_compute_enc_dispatch_indirect"
+    fn icb_new(
+        dev: u64, desc: IndirectCommandBufferDesc, max_command_count: u32, resource_options: u32,
+        label: std.ffi.CStr, @ptr mut out_icb: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl_icb_new"
+    fn icb_size(icb: u64) -> u64 = "aspf_mtl_icb_size"
+    fn icb_gpu_resource_id(icb: u64) -> u64 = "aspf_mtl_icb_gpu_resource_id"
+    fn icb_reset_range(icb: u64, start: u32, count: u32) -> i32 = "aspf_mtl_icb_reset_range"
+    fn compute_enc_reset_icb(enc: u64, icb: u64, start: u32, count: u32) -> i32 = "aspf_mtl4_compute_enc_reset_icb"
+    fn render_enc_exec_icb(enc: u64, icb: u64, start: u32, count: u32) -> i32 = "aspf_mtl4_render_enc_exec_icb"
+    fn compute_enc_exec_icb(enc: u64, icb: u64, start: u32, count: u32) -> i32 = "aspf_mtl4_compute_enc_exec_icb"
+
+    // --- v3: Counter heaps / GPU timestamps ---
+    fn device_counter_heap_entry_size(dev: u64, heap_type: u32) -> u64 = "aspf_mtl_device_counter_heap_entry_size"
+    fn counter_heap_new(
+        dev: u64, heap_type: u32, count: u32, label: std.ffi.CStr,
+        @ptr mut out_heap: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4_counter_heap_new"
+    fn counter_heap_count(heap: u64) -> u64 = "aspf_mtl4_counter_heap_count"
+    fn counter_heap_type(heap: u64) -> u32 = "aspf_mtl4_counter_heap_type"
+    fn counter_heap_invalidate_range(heap: u64, start: u32, count: u32) -> i32 = "aspf_mtl4_counter_heap_invalidate_range"
+    fn cb_write_timestamp(cb: u64, heap: u64, index: u32) -> i32 = "aspf_mtl4_cb_write_timestamp"
+    fn render_enc_write_timestamp(enc: u64, granularity: u32, after_stage: u32, heap: u64, index: u32) -> i32 = "aspf_mtl4_render_enc_write_timestamp"
+    fn compute_enc_write_timestamp(enc: u64, granularity: u32, heap: u64, index: u32) -> i32 = "aspf_mtl4_compute_enc_write_timestamp"
+    fn enc_write_timestamp(enc: u64, granularity: u32, after_render_stage: u32, heap: u64, index: u32) -> i32 = "aspf_mtl4_enc_write_timestamp"
+    fn cb_resolve_counter_heap(
+        cb: u64, heap: u64, start: u32, count: u32,
+        dst_gpu_addr: u64, dst_len: u64, wait_fence: u64, update_fence: u64
+    ) -> i32 = "aspf_mtl4_cb_resolve_counter_heap"
+    fn counter_heap_resolve_cpu(
+        heap: u64, start: u32, count: u32,
+        @ptr mut out_bytes: [u8], out_cap: u64, @ptr mut out_written: [u64]
+    ) -> i32 = "aspf_mtl4_counter_heap_resolve_cpu"
+    fn counter_heap_pipeline_statistics(
+        heap: u64, start: u32, count: u32,
+        @ptr mut out_bytes: [u8], out_cap: u64, @ptr mut out_written: [u64],
+        @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4_counter_heap_pipeline_statistics"
+
+    // --- v3: Ray tracing & acceleration structures ---
+    fn device_supports_raytracing(dev: u64) -> i32 = "aspf_mtl_device_supports_raytracing"
+    fn device_supports_raytracing_from_render(dev: u64) -> i32 = "aspf_mtl_device_supports_raytracing_from_render"
+    fn device_as_sizes(
+        dev: u64, usage: u32,
+        @ptr geoms: Option<[AccelGeometryDesc]>, geom_count: u32,
+        @ptr inst_opt: Option<[AccelInstanceDesc]>,
+        mut out_sizes: AccelerationStructureSizes,
+        @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4_device_as_sizes"
+    fn as_new(
+        dev: u64, size: u64, label: std.ffi.CStr,
+        @ptr mut out_as: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl_as_new"
+    fn as_size(accel: u64) -> u64 = "aspf_mtl_as_size"
+    fn as_gpu_resource_id(accel: u64) -> u64 = "aspf_mtl_as_gpu_resource_id"
+    fn compute_enc_build_as(
+        enc: u64, dst_as: u64, usage: u32,
+        @ptr geoms: Option<[AccelGeometryDesc]>, geom_count: u32,
+        @ptr inst_opt: Option<[AccelInstanceDesc]>,
+        scratch_addr: u64, scratch_len: u64,
+        @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4_compute_enc_build_as"
+    fn compute_enc_refit_as(
+        enc: u64, src_as: u64, dst_as_opt: u64, usage: u32,
+        @ptr geoms: Option<[AccelGeometryDesc]>, geom_count: u32,
+        @ptr inst_opt: Option<[AccelInstanceDesc]>,
+        scratch_addr: u64, scratch_len: u64, refit_options: u32,
+        @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4_compute_enc_refit_as"
+    fn compute_enc_copy_as(enc: u64, src_as: u64, dst_as: u64) -> i32 = "aspf_mtl4_compute_enc_copy_as"
+    fn compute_enc_copy_compact_as(enc: u64, src_as: u64, dst_as: u64) -> i32 = "aspf_mtl4_compute_enc_copy_compact_as"
+    fn compute_enc_write_compacted_as_size(enc: u64, src_as: u64, dst_gpu_addr: u64, dst_len: u64) -> i32 = "aspf_mtl4_compute_enc_write_compacted_as_size"
+    fn vft_new(
+        compute_pso: u64, function_count: u32, label: std.ffi.CStr,
+        @ptr mut out_vft: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl_vft_new"
+    fn vft_new_render(
+        render_pso: u64, stage: u32, function_count: u32, label: std.ffi.CStr,
+        @ptr mut out_vft: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl_vft_new_render"
+    fn vft_gpu_resource_id(vft: u64) -> u64 = "aspf_mtl_vft_gpu_resource_id"
+    fn ift_new(
+        compute_pso: u64, function_count: u32, label: std.ffi.CStr,
+        @ptr mut out_ift: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl_ift_new"
+    fn ift_new_render(
+        render_pso: u64, stage: u32, function_count: u32, label: std.ffi.CStr,
+        @ptr mut out_ift: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl_ift_new_render"
+    fn ift_gpu_resource_id(ift: u64) -> u64 = "aspf_mtl_ift_gpu_resource_id"
+    fn ift_set_opaque_triangle(ift: u64, signature: u32, index: u32) -> i32 = "aspf_mtl_ift_set_opaque_triangle"
+    fn compute_enc_dispatch_rays(
+        enc: u64, compute_pso: u64, arg_table: u64,
+        desc: DispatchRaysDesc, @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4_compute_enc_dispatch_rays"
+
+    // --- v3: Mesh / Amplification pipelines & draws ---
+    fn mesh_pso_new(
+        compiler: u64, archive: u64, serializer: u64,
+        obj_lib: u64, obj_name: std.ffi.CStr,
+        mesh_lib: u64, mesh_name: std.ffi.CStr,
+        fs_lib: u64, fs_name: std.ffi.CStr,
+        @ptr colors: Option<[ColorAttachmentDesc]>, color_count: u32,
+        opts: MeshRenderPipelineOpts,
+        label: std.ffi.CStr, @ptr mut out_pso: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4_mesh_pso_new"
+    fn render_enc_draw_mesh_tgs(
+        enc: u64, gx: u32, gy: u32, gz: u32,
+        ox: u32, oy: u32, oz: u32, mx: u32, my: u32, mz: u32
+    ) -> i32 = "aspf_mtl4_render_enc_draw_mesh_tgs"
+    fn render_enc_draw_mesh_tgs_indirect(
+        enc: u64, indirect_gpu_addr: u64,
+        ox: u32, oy: u32, oz: u32, mx: u32, my: u32, mz: u32
+    ) -> i32 = "aspf_mtl4_render_enc_draw_mesh_tgs_indirect"
+
+    // --- v3: MetalFX Temporal / Denoised / Frame Interpolator ---
+    fn fx_supports_temporal(dev: u64) -> i32 = "aspf_mtl4fx_supports_temporal"
+    fn fx_temporal_new(
+        dev: u64, compiler: u64, desc: TemporalScalerDesc,
+        @ptr mut out_scaler: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4fx_temporal_new"
+    fn fx_temporal_usages(scaler: u64, mut out: TemporalScalerUsages) -> i32 = "aspf_mtl4fx_temporal_usages"
+    fn fx_temporal_encode(
+        scaler: u64, cb: u64, params: TemporalScalerEncode,
+        @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4fx_temporal_encode"
+
+    fn fx_supports_temporal_denoised(dev: u64) -> i32 = "aspf_mtl4fx_supports_temporal_denoised"
+    fn fx_temporal_denoised_new(
+        dev: u64, compiler: u64, desc: TemporalDenoisedScalerDesc,
+        @ptr mut out_scaler: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4fx_temporal_denoised_new"
+    fn fx_temporal_denoised_usages(scaler: u64, mut out: TemporalDenoisedScalerUsages) -> i32 = "aspf_mtl4fx_temporal_denoised_usages"
+    fn fx_temporal_denoised_encode(
+        scaler: u64, cb: u64, params: TemporalDenoisedScalerEncode,
+        @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4fx_temporal_denoised_encode"
+
+    fn fx_supports_frame_interpolator(dev: u64) -> i32 = "aspf_mtl4fx_supports_frame_interpolator"
+    fn fx_frame_interpolator_new(
+        dev: u64, compiler: u64, desc: FrameInterpolatorDesc,
+        @ptr mut out_interp: [u64], @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4fx_frame_interpolator_new"
+    fn fx_frame_interpolator_usages(interp: u64, mut out: FrameInterpolatorUsages) -> i32 = "aspf_mtl4fx_frame_interpolator_usages"
+    fn fx_frame_interpolator_encode(
+        interp: u64, cb: u64, params: FrameInterpolatorEncode,
+        @ptr mut err: [u8], err_cap: u32
+    ) -> i32 = "aspf_mtl4fx_frame_interpolator_encode"
 }

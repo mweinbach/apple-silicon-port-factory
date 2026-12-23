@@ -1,0 +1,632 @@
+namespace port_metal4
+
+// ---------------------------------------------------------------------------
+// v3 `@repr(C, nopad)` ABI descriptors mirroring `native/metal4_bridge.h`
+// (16 structs; structs > 64 bytes omit `Copy` to avoid `large_copy_struct`.)
+// ---------------------------------------------------------------------------
+
+/// `MTLVertexBufferLayoutDescriptor` with 64-bit stride supporting
+/// `BUFFER_LAYOUT_STRIDE_DYNAMIC` (`aspf_mtl_vtx_layout_v3_t`, 24 B, align 8).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct VertexLayoutDescV3 {
+    pub stride: u64
+    pub buffer_index: u32
+    pub step_function: u32
+    pub step_rate: u32
+    pub _pad: u32
+}
+
+pub fn VertexLayoutDescV3.fixed(buffer_index: u32, stride: u64, step_function: u32, step_rate: u32) -> VertexLayoutDescV3 {
+    VertexLayoutDescV3 {
+        stride: stride
+        buffer_index: buffer_index
+        step_function: step_function
+        step_rate: step_rate
+        _pad: 0
+    }
+}
+
+pub fn VertexLayoutDescV3.dynamic(buffer_index: u32, step_function: u32, step_rate: u32) -> VertexLayoutDescV3 {
+    VertexLayoutDescV3 {
+        stride: BUFFER_LAYOUT_STRIDE_DYNAMIC
+        buffer_index: buffer_index
+        step_function: step_function
+        step_rate: step_rate
+        _pad: 0
+    }
+}
+
+/// `MTLIndirectCommandBufferDescriptor` (`aspf_mtl_icb_desc_t`, 40 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct IndirectCommandBufferDesc {
+    pub command_types: u32
+    pub flags: u32
+    pub max_vertex_buf_binds: u32
+    pub max_fragment_buf_binds: u32
+    pub max_kernel_buf_binds: u32
+    pub max_kernel_tg_mem_binds: u32
+    pub max_object_buf_binds: u32
+    pub max_mesh_buf_binds: u32
+    pub max_object_tg_mem_binds: u32
+    pub _pad: u32
+}
+
+pub fn IndirectCommandBufferDesc.defaults(command_types: u32) -> IndirectCommandBufferDesc {
+    IndirectCommandBufferDesc {
+        command_types: command_types
+        flags: ICB_FLAG_INHERIT_PIPELINE_STATE
+            | ICB_FLAG_INHERIT_BUFFERS
+            | ICB_FLAG_INHERIT_DEPTH_STENCIL
+            | ICB_FLAG_INHERIT_DEPTH_BIAS
+            | ICB_FLAG_INHERIT_DEPTH_CLIP
+            | ICB_FLAG_INHERIT_CULL_MODE
+            | ICB_FLAG_INHERIT_FRONT_WINDING
+            | ICB_FLAG_INHERIT_TRIANGLE_FILL
+        max_vertex_buf_binds: 0
+        max_fragment_buf_binds: 0
+        max_kernel_buf_binds: 0
+        max_kernel_tg_mem_binds: 0
+        max_object_buf_binds: 0
+        max_mesh_buf_binds: 0
+        max_object_tg_mem_binds: 0
+        _pad: 0
+    }
+}
+
+/// `MTLAccelerationStructureSizes` (`aspf_mtl_as_sizes_t`, 24 B, align 8).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct AccelerationStructureSizes {
+    pub acceleration_structure_size: u64
+    pub build_scratch_size: u64
+    pub refit_scratch_size: u64
+}
+
+pub fn AccelerationStructureSizes.zero() -> AccelerationStructureSizes {
+    AccelerationStructureSizes {
+        acceleration_structure_size: 0
+        build_scratch_size: 0
+        refit_scratch_size: 0
+    }
+}
+
+/// Metal 4 primitive acceleration-structure geometry descriptor
+/// (`aspf_mtl4_as_geom_desc_t`, 112 B, align 8; intentionally non-`Copy`).
+@repr(C, nopad) @derive(Eq, Show)
+pub struct AccelGeometryDesc {
+    pub kind: u32
+    pub flags: u32
+    pub ift_offset: u32
+    pub vertex_format: u32
+    pub index_type: u32
+    pub prim_count: u32
+    pub matrix_layout: u32
+    pub _pad: u32
+    pub data_addr: u64
+    pub data_len: u64
+    pub data_stride: u64
+    pub index_addr: u64
+    pub index_len: u64
+    pub transform_addr: u64
+    pub transform_len: u64
+    pub prim_data_addr: u64
+    pub prim_data_len: u64
+    pub prim_data_stride: u32
+    pub prim_data_elem_size: u32
+}
+
+pub fn AccelGeometryDesc.triangles(
+    vertex_addr: u64, vertex_len: u64, vertex_stride: u64, triangle_count: u32
+) -> AccelGeometryDesc {
+    AccelGeometryDesc {
+        kind: AS_GEOM_KIND_TRIANGLES
+        flags: AS_GEOM_FLAG_OPAQUE
+        ift_offset: 0
+        vertex_format: ATTR_FORMAT_FLOAT3
+        index_type: INDEX_TYPE_UINT32
+        prim_count: triangle_count
+        matrix_layout: MATRIX_LAYOUT_COLUMN_MAJOR
+        _pad: 0
+        data_addr: vertex_addr
+        data_len: vertex_len
+        data_stride: vertex_stride
+        index_addr: 0
+        index_len: 0
+        transform_addr: 0
+        transform_len: 0
+        prim_data_addr: 0
+        prim_data_len: 0
+        prim_data_stride: 0
+        prim_data_elem_size: 0
+    }
+}
+
+pub fn AccelGeometryDesc.bounding_boxes(
+    bbox_addr: u64, bbox_len: u64, bbox_stride: u64, bbox_count: u32
+) -> AccelGeometryDesc {
+    AccelGeometryDesc {
+        kind: AS_GEOM_KIND_BOUNDING_BOXES
+        flags: 0
+        ift_offset: 0
+        vertex_format: 0
+        index_type: 0
+        prim_count: bbox_count
+        matrix_layout: MATRIX_LAYOUT_COLUMN_MAJOR
+        _pad: 0
+        data_addr: bbox_addr
+        data_len: bbox_len
+        data_stride: bbox_stride
+        index_addr: 0
+        index_len: 0
+        transform_addr: 0
+        transform_len: 0
+        prim_data_addr: 0
+        prim_data_len: 0
+        prim_data_stride: 0
+        prim_data_elem_size: 0
+    }
+}
+
+/// `MTL4InstanceAccelerationStructureDescriptor` (`aspf_mtl4_as_instance_desc_t`, 40 B, align 8).
+/// In Metal 4, `instance_desc_type` must be `AS_INSTANCE_DESC_TYPE_INDIRECT` (3)
+/// or `AS_INSTANCE_DESC_TYPE_INDIRECT_MOTION` (4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct AccelInstanceDesc {
+    pub instance_buf_addr: u64
+    pub instance_buf_len: u64
+    pub instance_stride: u64
+    pub instance_count: u32
+    pub instance_desc_type: u32
+    pub matrix_layout: u32
+    pub _pad: u32
+}
+
+pub fn AccelInstanceDesc.indirect(buf_addr: u64, buf_len: u64, instance_count: u32) -> AccelInstanceDesc {
+    AccelInstanceDesc {
+        instance_buf_addr: buf_addr
+        instance_buf_len: buf_len
+        instance_stride: 0
+        instance_count: instance_count
+        instance_desc_type: AS_INSTANCE_DESC_TYPE_INDIRECT
+        matrix_layout: MATRIX_LAYOUT_COLUMN_MAJOR
+        _pad: 0
+    }
+}
+
+/// Metal 4 compute VFT/IFT/AS dispatch descriptor for `ComputeEncoder.dispatch_rays`
+/// (`aspf_mtl4_dispatch_rays_desc_t`, 64 B, align 8).
+/// Note: `MTL4ComputeCommandEncoder` has no native `dispatchRays:` / SBT selector
+/// in `MacOSX27.3.sdk`; this binds optional AS/VFT/IFT resources on `arg_table`
+/// via `setResource:atBufferIndex:` and executes `dispatchThreads:threadsPerThreadgroup:`.
+@repr(C, nopad) @derive(Copy, Eq)
+pub struct DispatchRaysDesc {
+    pub accel: AccelerationStructure
+    pub vft: VisibleFunctionTable
+    pub ift: IntersectionFunctionTable
+    pub accel_index: u32
+    pub vft_index: u32
+    pub ift_index: u32
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub tg_x: u32
+    pub tg_y: u32
+    pub tg_z: u32
+    pub _pad: u32
+}
+
+pub fn DispatchRaysDesc.grid(width: u32, height: u32, depth: u32, tg_x: u32, tg_y: u32, tg_z: u32) -> DispatchRaysDesc {
+    DispatchRaysDesc {
+        accel: AccelerationStructure.null()
+        vft: VisibleFunctionTable.null()
+        ift: IntersectionFunctionTable.null()
+        accel_index: 0xFFFF_FFFF
+        vft_index: 0xFFFF_FFFF
+        ift_index: 0xFFFF_FFFF
+        width: width
+        height: height
+        depth: depth
+        tg_x: tg_x
+        tg_y: tg_y
+        tg_z: tg_z
+        _pad: 0
+    }
+}
+
+/// `MTL4MeshRenderPipelineDescriptor` options
+/// (`aspf_mtl4_mesh_pso_opts_t`, 80 B, align 4; intentionally non-`Copy`).
+/// `depth_pixel_format` and `stencil_pixel_format` are reserved because Metal 4
+/// configures depth/stencil pixel formats dynamically on `MTL4RenderPassDescriptor`.
+@repr(C, nopad) @derive(Eq, Show)
+pub struct MeshRenderPipelineOpts {
+    pub max_total_threads_per_object_tg: u32
+    pub max_total_threads_per_mesh_tg: u32
+    pub req_object_tg_x: u32
+    pub req_object_tg_y: u32
+    pub req_object_tg_z: u32
+    pub req_mesh_tg_x: u32
+    pub req_mesh_tg_y: u32
+    pub req_mesh_tg_z: u32
+    pub payload_memory_length: u32
+    pub max_total_tgs_per_mesh_grid: u32
+    pub raster_sample_count: u32
+    pub alpha_to_coverage: u32
+    pub alpha_to_one: u32
+    pub rasterization_enabled: u32
+    pub max_vertex_amp: u32
+    pub color_mapping_state: u32
+    pub support_icb: u32
+    pub flags: u32
+    pub depth_pixel_format: u32
+    pub stencil_pixel_format: u32
+}
+
+pub fn MeshRenderPipelineOpts.defaults() -> MeshRenderPipelineOpts {
+    MeshRenderPipelineOpts {
+        max_total_threads_per_object_tg: 0
+        max_total_threads_per_mesh_tg: 0
+        req_object_tg_x: 0
+        req_object_tg_y: 0
+        req_object_tg_z: 0
+        req_mesh_tg_x: 0
+        req_mesh_tg_y: 0
+        req_mesh_tg_z: 0
+        payload_memory_length: 0
+        max_total_tgs_per_mesh_grid: 0
+        raster_sample_count: 1
+        alpha_to_coverage: ALPHA_TO_COVERAGE_DISABLED
+        alpha_to_one: ALPHA_TO_ONE_DISABLED
+        rasterization_enabled: 1
+        max_vertex_amp: 1
+        color_mapping_state: COLOR_MAPPING_IDENTITY
+        support_icb: ICB_SUPPORT_DISABLED
+        flags: 0
+        depth_pixel_format: 0
+        stencil_pixel_format: 0
+    }
+}
+
+/// `MTLFXTemporalScalerDescriptor` (`aspf_mtl4fx_temporal_desc_t`, 48 B, align 4).
+@repr(C, nopad) @derive(Copy)
+pub struct TemporalScalerDesc {
+    pub input_width: u32
+    pub input_height: u32
+    pub output_width: u32
+    pub output_height: u32
+    pub color_format: u32
+    pub depth_format: u32
+    pub motion_format: u32
+    pub output_format: u32
+    pub reactive_mask_format: u32
+    pub input_content_min_scale: f32
+    pub input_content_max_scale: f32
+    pub flags: u32
+}
+
+pub fn TemporalScalerDesc.basic(
+    in_w: u32, in_h: u32, out_w: u32, out_h: u32,
+    color_fmt: u32, depth_fmt: u32, motion_fmt: u32, out_fmt: u32
+) -> TemporalScalerDesc {
+    TemporalScalerDesc {
+        input_width: in_w
+        input_height: in_h
+        output_width: out_w
+        output_height: out_h
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
+        reactive_mask_format: 0
+        input_content_min_scale: 1.0f32
+        input_content_max_scale: 1.0f32
+        flags: 0
+    }
+}
+
+/// Per-frame parameters for `TemporalScaler.encode`
+/// (`aspf_mtl4fx_temporal_encode_t`, 88 B, align 8; intentionally non-`Copy`).
+@repr(C, nopad)
+pub struct TemporalScalerEncode {
+    pub color_tex: Texture
+    pub depth_tex: Texture
+    pub motion_tex: Texture
+    pub output_tex: Texture
+    pub exposure_tex: Texture
+    pub reactive_mask_tex: Texture
+    pub fence: Fence
+    pub content_width: u32
+    pub content_height: u32
+    pub pre_exposure: f32
+    pub jitter_offset_x: f32
+    pub jitter_offset_y: f32
+    pub motion_vector_scale_x: f32
+    pub motion_vector_scale_y: f32
+    pub flags: u32
+}
+
+pub fn TemporalScalerEncode.basic(
+    color: Texture, depth: Texture, motion: Texture, output: Texture
+) -> TemporalScalerEncode {
+    TemporalScalerEncode {
+        color_tex: color
+        depth_tex: depth
+        motion_tex: motion
+        output_tex: output
+        exposure_tex: Texture.null()
+        reactive_mask_tex: Texture.null()
+        fence: Fence.null()
+        content_width: 0
+        content_height: 0
+        pre_exposure: 1.0f32
+        jitter_offset_x: 0.0f32
+        jitter_offset_y: 0.0f32
+        motion_vector_scale_x: 1.0f32
+        motion_vector_scale_y: 1.0f32
+        flags: FX_TEMPORAL_ENC_RESET
+    }
+}
+
+/// Required `MTLTextureUsage` masks for `TemporalScaler`
+/// (`aspf_mtl4fx_temporal_usages_t`, 24 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct TemporalScalerUsages {
+    pub color: u32
+    pub depth: u32
+    pub motion: u32
+    pub reactive_mask: u32
+    pub output: u32
+    pub _pad: u32
+}
+
+pub fn TemporalScalerUsages.zero() -> TemporalScalerUsages {
+    TemporalScalerUsages { color: 0, depth: 0, motion: 0, reactive_mask: 0, output: 0, _pad: 0 }
+}
+
+/// `MTLFXTemporalDenoisedScalerDescriptor`
+/// (`aspf_mtl4fx_denoised_desc_t`, 68 B, align 4; intentionally non-`Copy`).
+@repr(C, nopad) @derive(Eq, Show)
+pub struct TemporalDenoisedScalerDesc {
+    pub input_width: u32
+    pub input_height: u32
+    pub output_width: u32
+    pub output_height: u32
+    pub color_format: u32
+    pub depth_format: u32
+    pub motion_format: u32
+    pub output_format: u32
+    pub diffuse_albedo_format: u32
+    pub specular_albedo_format: u32
+    pub normal_format: u32
+    pub roughness_format: u32
+    pub reactive_mask_format: u32
+    pub specular_hit_distance_format: u32
+    pub denoise_strength_mask_format: u32
+    pub transparency_overlay_format: u32
+    pub flags: u32
+}
+
+pub fn TemporalDenoisedScalerDesc.basic(
+    in_w: u32, in_h: u32, out_w: u32, out_h: u32,
+    color_fmt: u32, depth_fmt: u32, motion_fmt: u32, out_fmt: u32
+) -> TemporalDenoisedScalerDesc {
+    TemporalDenoisedScalerDesc {
+        input_width: in_w
+        input_height: in_h
+        output_width: out_w
+        output_height: out_h
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
+        diffuse_albedo_format: PIXEL_FORMAT_RGBA16_FLOAT
+        specular_albedo_format: PIXEL_FORMAT_RGBA16_FLOAT
+        normal_format: PIXEL_FORMAT_RGBA16_FLOAT
+        roughness_format: PIXEL_FORMAT_R16_FLOAT
+        reactive_mask_format: 0
+        specular_hit_distance_format: 0
+        denoise_strength_mask_format: 0
+        transparency_overlay_format: 0
+        flags: 0
+    }
+}
+
+priv fn identity_mat4() -> [f32; 16] {
+    [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+}
+
+/// Per-frame parameters for `TemporalDenoisedScaler.encode`
+/// (`aspf_mtl4fx_denoised_encode_t`, 264 B, align 8; intentionally non-`Copy`).
+@repr(C, nopad)
+pub struct TemporalDenoisedScalerEncode {
+    pub color_tex: Texture
+    pub depth_tex: Texture
+    pub motion_tex: Texture
+    pub diffuse_albedo_tex: Texture
+    pub specular_albedo_tex: Texture
+    pub normal_tex: Texture
+    pub roughness_tex: Texture
+    pub specular_hit_distance_tex: Texture
+    pub denoise_strength_mask_tex: Texture
+    pub transparency_overlay_tex: Texture
+    pub exposure_tex: Texture
+    pub reactive_mask_tex: Texture
+    pub output_tex: Texture
+    pub fence: Fence
+    pub world_to_view: [f32; 16]
+    pub view_to_clip: [f32; 16]
+    pub pre_exposure: f32
+    pub jitter_offset_x: f32
+    pub jitter_offset_y: f32
+    pub motion_vector_scale_x: f32
+    pub motion_vector_scale_y: f32
+    pub flags: u32
+}
+
+pub fn TemporalDenoisedScalerEncode.basic(
+    color: Texture, depth: Texture, motion: Texture,
+    diffuse: Texture, specular: Texture, normal: Texture, roughness: Texture,
+    output: Texture
+) -> TemporalDenoisedScalerEncode {
+    TemporalDenoisedScalerEncode {
+        color_tex: color
+        depth_tex: depth
+        motion_tex: motion
+        diffuse_albedo_tex: diffuse
+        specular_albedo_tex: specular
+        normal_tex: normal
+        roughness_tex: roughness
+        specular_hit_distance_tex: Texture.null()
+        denoise_strength_mask_tex: Texture.null()
+        transparency_overlay_tex: Texture.null()
+        exposure_tex: Texture.null()
+        reactive_mask_tex: Texture.null()
+        output_tex: output
+        fence: Fence.null()
+        world_to_view: identity_mat4()
+        view_to_clip: identity_mat4()
+        pre_exposure: 1.0f32
+        jitter_offset_x: 0.0f32
+        jitter_offset_y: 0.0f32
+        motion_vector_scale_x: 1.0f32
+        motion_vector_scale_y: 1.0f32
+        flags: FX_DENOISED_ENC_RESET_HISTORY
+    }
+}
+
+/// Required `MTLTextureUsage` masks for `TemporalDenoisedScaler`
+/// (`aspf_mtl4fx_denoised_usages_t`, 52 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct TemporalDenoisedScalerUsages {
+    pub color: u32
+    pub depth: u32
+    pub motion: u32
+    pub diffuse_albedo: u32
+    pub specular_albedo: u32
+    pub normal: u32
+    pub roughness: u32
+    pub specular_hit_distance: u32
+    pub denoise_strength_mask: u32
+    pub transparency_overlay: u32
+    pub reactive_mask: u32
+    pub output: u32
+    pub _pad: u32
+}
+
+pub fn TemporalDenoisedScalerUsages.zero() -> TemporalDenoisedScalerUsages {
+    TemporalDenoisedScalerUsages {
+        color: 0, depth: 0, motion: 0,
+        diffuse_albedo: 0, specular_albedo: 0, normal: 0, roughness: 0,
+        specular_hit_distance: 0, denoise_strength_mask: 0, transparency_overlay: 0,
+        reactive_mask: 0, output: 0, _pad: 0,
+    }
+}
+
+/// `MTLFXFrameInterpolatorDescriptor` (`aspf_mtl4fx_frame_interp_desc_t`, 48 B, align 8).
+@repr(C, nopad) @derive(Copy, Eq)
+pub struct FrameInterpolatorDesc {
+    pub scaler: MtlHandle
+    pub input_width: u32
+    pub input_height: u32
+    pub output_width: u32
+    pub output_height: u32
+    pub color_format: u32
+    pub depth_format: u32
+    pub motion_format: u32
+    pub output_format: u32
+    pub ui_texture_format: u32
+    pub flags: u32
+}
+
+pub fn FrameInterpolatorDesc.basic(
+    in_w: u32, in_h: u32, out_w: u32, out_h: u32,
+    color_fmt: u32, depth_fmt: u32, motion_fmt: u32, out_fmt: u32
+) -> FrameInterpolatorDesc {
+    FrameInterpolatorDesc {
+        scaler: MtlHandle.null()
+        input_width: in_w
+        input_height: in_h
+        output_width: out_w
+        output_height: out_h
+        color_format: color_fmt
+        depth_format: depth_fmt
+        motion_format: motion_fmt
+        output_format: out_fmt
+        ui_texture_format: 0
+        flags: 0
+    }
+}
+
+/// Per-frame parameters for `FrameInterpolator.encode`
+/// (`aspf_mtl4fx_frame_interp_encode_t`, 232 B, align 8; intentionally non-`Copy`).
+/// `field_of_view_deg` is vertical FOV in degrees per `MTLFXFrameInterpolatorBase.fieldOfView`.
+@repr(C, nopad)
+pub struct FrameInterpolatorEncode {
+    pub color_tex: Texture
+    pub prev_color_tex: Texture
+    pub depth_tex: Texture
+    pub motion_tex: Texture
+    pub ui_tex: Texture
+    pub distortion_tex: Texture
+    pub output_tex: Texture
+    pub fence: Fence
+    pub world_to_view: [f32; 16]
+    pub view_to_clip: [f32; 16]
+    pub delta_time: f32
+    pub near_plane: f32
+    pub far_plane: f32
+    pub field_of_view_deg: f32
+    pub aspect_ratio: f32
+    pub jitter_offset_x: f32
+    pub jitter_offset_y: f32
+    pub motion_vector_scale_x: f32
+    pub motion_vector_scale_y: f32
+    pub flags: u32
+}
+
+pub fn FrameInterpolatorEncode.basic(
+    color: Texture, prev_color: Texture, depth: Texture, motion: Texture, output: Texture,
+    delta_time: f32, aspect_ratio: f32
+) -> FrameInterpolatorEncode {
+    FrameInterpolatorEncode {
+        color_tex: color
+        prev_color_tex: prev_color
+        depth_tex: depth
+        motion_tex: motion
+        ui_tex: Texture.null()
+        distortion_tex: Texture.null()
+        output_tex: output
+        fence: Fence.null()
+        world_to_view: identity_mat4()
+        view_to_clip: identity_mat4()
+        delta_time: delta_time
+        near_plane: 0.1f32
+        far_plane: 1000.0f32
+        field_of_view_deg: 60.0f32
+        aspect_ratio: aspect_ratio
+        jitter_offset_x: 0.0f32
+        jitter_offset_y: 0.0f32
+        motion_vector_scale_x: 1.0f32
+        motion_vector_scale_y: 1.0f32
+        flags: FX_INTERP_ENC_RESET_HISTORY
+    }
+}
+
+/// Required `MTLTextureUsage` masks for `FrameInterpolator`
+/// (`aspf_mtl4fx_frame_interp_usages_t`, 24 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct FrameInterpolatorUsages {
+    pub color: u32
+    pub depth: u32
+    pub motion: u32
+    pub ui: u32
+    pub output: u32
+    pub _pad: u32
+}
+
+pub fn FrameInterpolatorUsages.zero() -> FrameInterpolatorUsages {
+    FrameInterpolatorUsages { color: 0, depth: 0, motion: 0, ui: 0, output: 0, _pad: 0 }
+}
