@@ -1,0 +1,447 @@
+namespace d3d12_types
+
+// ---- C ABI layout & core D3D12 types ---------------------------------------
+
+test "C ABI struct sizes match Windows x64 D3D12 layout" {
+    assert std.mem.size_of<ResourceDesc>() == RESOURCE_DESC_SIZE
+    assert std.mem.size_of<HeapProperties>() == HEAP_PROPERTIES_SIZE
+    assert std.mem.size_of<HeapDesc>() == HEAP_DESC_SIZE
+    assert std.mem.size_of<ClearValue>() == CLEAR_VALUE_SIZE
+    assert std.mem.size_of<AllocationInfo>() == ALLOCATION_INFO_SIZE
+    assert std.mem.size_of<AllocationInfo1>() == ALLOCATION_INFO1_SIZE
+    assert std.mem.size_of<CommandQueueDesc>() == COMMAND_QUEUE_DESC_SIZE
+    assert std.mem.size_of<DescriptorHeapDesc>() == DESCRIPTOR_HEAP_DESC_SIZE
+    assert std.mem.size_of<Rect>() == RECT_SIZE
+    assert std.mem.size_of<Viewport>() == VIEWPORT_SIZE
+    assert std.mem.size_of<ResourceBarrier>() == RESOURCE_BARRIER_SIZE
+    assert std.mem.size_of<PlacedFootprint>() == PLACED_FOOTPRINT_SIZE
+}
+
+test "ResourceDesc helpers resolve dimensions, mips, and subresources" {
+    let buf = ResourceDesc { dimension: DIM_BUFFER, width: 4096, height: 1, depth_or_array_size: 4, mip_levels: 8 }
+    assert buf.is_buffer()
+    assert buf.array_size() == 4
+    assert buf.depth() == 1
+    assert buf.resolved_mip_levels() == 8
+    assert buf.subresource_count() == 1
+
+    let t2d = ResourceDesc { dimension: DIM_TEXTURE2D, width: 1024, height: 256, depth_or_array_size: 0, mip_levels: 0, format: 28 }
+    assert !t2d.is_buffer()
+    assert t2d.array_size() == 1
+    assert t2d.depth() == 1
+    assert t2d.resolved_mip_levels() == 11
+    assert t2d.subresource_count() == 11
+
+    let t2d_zero = ResourceDesc { dimension: DIM_TEXTURE2D, width: 0, height: 0, depth_or_array_size: 0, mip_levels: 0, format: 28 }
+    assert t2d_zero.resolved_mip_levels() == 1
+
+    let t2d_max = ResourceDesc { dimension: DIM_TEXTURE2D, width: 1u64 << 63, height: 1, depth_or_array_size: 1, mip_levels: 0, format: 28 }
+    assert t2d_max.resolved_mip_levels() == 64
+
+    let t3d = ResourceDesc { dimension: DIM_TEXTURE3D, width: 4, height: 4, depth_or_array_size: 16, mip_levels: 0, format: 45 }
+    assert t3d.array_size() == 1
+    assert t3d.depth() == 16
+    assert t3d.resolved_mip_levels() == 5
+    // 5 mips * 1 slice * 2 planes (D24S8)
+    assert t3d.subresource_count() == 10
+    match (try t3d.checked_subresource_count()) {
+        .Ok(n) => assert n == 10
+        .Err(_) => assert false
+    }
+
+    // Overflow of u32 subresource count on extreme u16 fields + 2-plane format.
+    let huge = ResourceDesc {
+        dimension: DIM_TEXTURE2D
+        width: 1
+        height: 1
+        depth_or_array_size: std.u16.MAX
+        mip_levels: std.u16.MAX
+        format: 45
+    }
+    assert huge.subresource_count() == 65535u64 * 65535u64 * 2u64
+    match (try huge.checked_subresource_count()) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == .Overflow
+    }
+}
+
+test "HeapProperties cpu_access and custom UMA mapping" {
+    let def = HeapProperties { heap_type: HEAP_TYPE_DEFAULT }
+    assert def.cpu_access() == .None
+    let def_c = def.custom()
+    assert def_c.heap_type == HEAP_TYPE_CUSTOM
+    assert def_c.cpu_page_property == CPU_PAGE_PROPERTY_NOT_AVAILABLE
+    assert def_c.memory_pool_preference == MEMORY_POOL_L0
+    assert def_c.creation_node_mask == 1
+    assert def_c.visible_node_mask == 1
+
+    let up = HeapProperties { heap_type: HEAP_TYPE_UPLOAD }
+    assert up.cpu_access() == .WriteCombine
+    assert up.custom().cpu_page_property == CPU_PAGE_PROPERTY_WRITE_COMBINE
+
+    let gpu_up = HeapProperties { heap_type: HEAP_TYPE_GPU_UPLOAD }
+    assert gpu_up.cpu_access() == .WriteCombine
+    assert gpu_up.custom().cpu_page_property == CPU_PAGE_PROPERTY_WRITE_COMBINE
+
+    let rb = HeapProperties { heap_type: HEAP_TYPE_READBACK }
+    assert rb.cpu_access() == .WriteBack
+    assert rb.custom().cpu_page_property == CPU_PAGE_PROPERTY_WRITE_BACK
+
+    let c_wc = HeapProperties { heap_type: HEAP_TYPE_CUSTOM, cpu_page_property: CPU_PAGE_PROPERTY_WRITE_COMBINE, memory_pool_preference: MEMORY_POOL_L1 }
+    assert c_wc.cpu_access() == .WriteCombine
+    assert c_wc.custom().memory_pool_preference == MEMORY_POOL_L1
+
+    let c_wb = HeapProperties { heap_type: HEAP_TYPE_CUSTOM, cpu_page_property: CPU_PAGE_PROPERTY_WRITE_BACK }
+    assert c_wb.cpu_access() == .WriteBack
+
+    let c_none = HeapProperties { heap_type: HEAP_TYPE_CUSTOM, cpu_page_property: CPU_PAGE_PROPERTY_NOT_AVAILABLE }
+    assert c_none.cpu_access() == .None
+
+    let unknown = HeapProperties { heap_type: 99 }
+    assert unknown.cpu_access() == .None
+}
+
+// ---- DXGI format table & queries (ported from format.rs) -------------------
+
+test "format table is indexed by DXGI value" {
+    for i in 0u32..FORMAT_TABLE_LEN {
+        let f = format_info(i)
+        assert f.dxgi == i
+        assert !f.name.is_empty()
+    }
+    assert format_info(0).num == .Typeless
+    assert format_info(45).mtl == PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+    assert format_info(87).name == "B8G8R8A8_UNORM"
+    assert format_info(100).planes == 0
+    assert format_info(100).num == .Video
+    assert format_info(130).planes == 0
+    assert format_info(std.u32.MAX).planes == 0
+}
+
+test "typed buffer support is distinct from texture loads and UAV stores" {
+    let (s0, t0) = format_support(0)
+    assert s0 == SUPPORT1_BUFFER && t0 == 0 // UNKNOWN for structured buffers
+
+    let srgb_fmts: [u32; 3] = [29, 91, 93]
+    for dxgi in srgb_fmts {
+        let (s1, s2) = format_support(dxgi)
+        let tex_mask = SUPPORT1_TEXTURE2D | SUPPORT1_SHADER_LOAD | SUPPORT1_SHADER_SAMPLE
+        assert (s1 & tex_mask) == tex_mask
+        assert (s1 & (SUPPORT1_BUFFER | SUPPORT1_IA_VERTEX_BUFFER | SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)) == 0
+        assert (s2 & (SUPPORT2_UAV_TYPED_LOAD | SUPPORT2_UAV_TYPED_STORE)) == 0
+    }
+
+    let non_buf: [u32; 4] = [65, 67, 85, 86]
+    for dxgi in non_buf {
+        let (s1, _) = format_support(dxgi)
+        assert (s1 & SUPPORT1_BUFFER) == 0
+    }
+
+    let buf_only: [u32; 4] = [6, 7, 8, 88]
+    for dxgi in buf_only {
+        let (s1, s2) = format_support(dxgi)
+        assert (s1 & (SUPPORT1_BUFFER | SUPPORT1_SHADER_LOAD | SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW))
+            == (SUPPORT1_BUFFER | SUPPORT1_SHADER_LOAD)
+        assert (s2 & (SUPPORT2_UAV_TYPED_LOAD | SUPPORT2_UAV_TYPED_STORE)) == 0
+    }
+
+    let read_and_store = SUPPORT1_BUFFER | SUPPORT1_SHADER_LOAD | SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW
+    let (s87, t87) = format_support(87)
+    assert (s87 & read_and_store) == read_and_store
+    assert (t87 & (SUPPORT2_UAV_TYPED_LOAD | SUPPORT2_UAV_TYPED_STORE)) == SUPPORT2_UAV_TYPED_STORE
+
+    let (s62, t62) = format_support(62)
+    assert (s62 & read_and_store) == read_and_store
+    assert (t62 & (SUPPORT2_UAV_TYPED_LOAD | SUPPORT2_UAV_TYPED_STORE))
+        == (SUPPORT2_UAV_TYPED_LOAD | SUPPORT2_UAV_TYPED_STORE)
+}
+
+test "format support flags, render targets, and blendability" {
+    let (s28, t28) = format_support(28)
+    assert (s28 & SUPPORT1_RENDER_TARGET) != 0 && (s28 & SUPPORT1_DISPLAY) != 0
+    assert (t28 & SUPPORT2_UAV_TYPED_LOAD) != 0
+    let (s45, _) = format_support(45)
+    assert (s45 & SUPPORT1_DEPTH_STENCIL) != 0
+    assert (s45 & SUPPORT1_SHADER_SAMPLE_COMPARISON) != 0
+    let (s47, _) = format_support(47)
+    assert (s47 & SUPPORT1_DEPTH_STENCIL) != 0
+    assert (s47 & SUPPORT1_SHADER_SAMPLE) == 0
+    assert (s47 & SUPPORT1_SHADER_LOAD) != 0
+    let (s6, _) = format_support(6)
+    assert (s6 & SUPPORT1_TEXTURE2D) == 0
+    assert (s6 & SUPPORT1_IA_VERTEX_BUFFER) != 0
+
+    // Index buffer formats (R32_UINT, R16_UINT) and UAV atomics (R32_UINT, R32_SINT).
+    let (s42, t42) = format_support(42)
+    let (s43, t43) = format_support(43)
+    let (s57, _) = format_support(57)
+    assert (s42 & SUPPORT1_IA_INDEX_BUFFER) != 0
+    assert (s57 & SUPPORT1_IA_INDEX_BUFFER) != 0
+    assert (s43 & SUPPORT1_IA_INDEX_BUFFER) == 0
+    assert (t42 & SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX) != 0
+    assert (t42 & SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX) == 0
+    assert (t43 & SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX) != 0
+    assert (t43 & SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX) == 0
+    assert (t42 & SUPPORT2_UAV_ATOMIC_ADD) != 0
+    assert (t43 & SUPPORT2_UAV_ATOMIC_EXCHANGE) != 0
+
+    // A8_UNORM is not Metal RW tier 2.
+    let (_, t65) = format_support(65)
+    assert (t65 & SUPPORT2_UAV_TYPED_LOAD) == 0
+    assert (t65 & SUPPORT2_UAV_TYPED_STORE) != 0
+
+    // Unknown/video format has zero support.
+    assert format_support(130) == (0u32, 0u32)
+
+    // Render-target and blendability predicates.
+    assert !is_render_target_format(0)
+    assert !is_render_target_format(27)
+    assert !is_render_target_format(40)
+    assert !is_render_target_format(71)
+    assert !is_render_target_format(67)
+    assert !is_render_target_format(6)
+    assert is_render_target_format(28)
+    assert is_render_target_format(41)
+    assert is_render_target_format(17)
+    assert is_render_target_format(42)
+
+    assert is_blendable_format(28, false)
+    assert is_blendable_format(34, false)
+    assert !is_blendable_format(17, true)
+    assert !is_blendable_format(42, true)
+    assert !is_blendable_format(25, true)
+    assert is_blendable_format(41, true)
+    assert !is_blendable_format(41, false)
+    assert is_blendable_format(2, true)
+    assert !is_blendable_format(2, false)
+    assert !is_blendable_format(16, false)
+    assert is_blendable_format(16, true)
+}
+
+test "format_name, typed_for_mtl, resource_format, view_format, and MSAA" {
+    assert format_name(0) == "DXGI_FORMAT_UNKNOWN"
+    assert format_name(28) == "DXGI_FORMAT_R8G8B8A8_UNORM"
+    assert format_name(130) == "DXGI_FORMAT(130)"
+
+    assert typed_for_mtl(PIXEL_FORMAT_INVALID).is_none()
+    if typed_for_mtl(PIXEL_FORMAT_RGBA8_UNORM) is .Some(f) {
+        assert f.dxgi == 28
+    } else {
+        assert false
+    }
+    if typed_for_mtl(PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8) is .Some(f) {
+        assert f.dxgi == 19 // first entry with num != Typeless (DepthStencil)
+    } else {
+        assert false
+    }
+    assert typed_for_mtl(9999).is_none()
+
+    // resource_format depth promotion when allow_depth is true.
+    assert resource_format(39, false) == PIXEL_FORMAT_R32_FLOAT
+    assert resource_format(39, true) == PIXEL_FORMAT_DEPTH32_FLOAT
+    assert resource_format(41, true) == PIXEL_FORMAT_DEPTH32_FLOAT
+    assert resource_format(53, false) == PIXEL_FORMAT_R16_FLOAT
+    assert resource_format(53, true) == PIXEL_FORMAT_DEPTH16_UNORM
+    assert resource_format(56, true) == PIXEL_FORMAT_DEPTH16_UNORM
+    assert resource_format(44, true) == PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+    assert resource_format(22, true) == PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+    assert resource_format(22, false) == PIXEL_FORMAT_X32_STENCIL8
+
+    // view_format depth/stencil plane & UNKNOWN inheritance.
+    assert view_format(0, PIXEL_FORMAT_RGBA16_FLOAT) == PIXEL_FORMAT_RGBA16_FLOAT
+    assert view_format(46, PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8) == PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+    assert view_format(21, PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8) == PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+    assert view_format(47, PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8) == PIXEL_FORMAT_X32_STENCIL8
+    assert view_format(22, PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8) == PIXEL_FORMAT_X32_STENCIL8
+    assert view_format(41, PIXEL_FORMAT_DEPTH32_FLOAT) == PIXEL_FORMAT_DEPTH32_FLOAT
+    assert view_format(39, PIXEL_FORMAT_DEPTH32_FLOAT) == PIXEL_FORMAT_DEPTH32_FLOAT
+    assert view_format(41, PIXEL_FORMAT_R32_UINT) == PIXEL_FORMAT_R32_FLOAT
+    assert view_format(56, PIXEL_FORMAT_DEPTH16_UNORM) == PIXEL_FORMAT_DEPTH16_UNORM
+    assert view_format(53, PIXEL_FORMAT_DEPTH16_UNORM) == PIXEL_FORMAT_DEPTH16_UNORM
+
+    // FormatInfo predicates.
+    assert format_info(71).is_bc() && !format_info(28).is_bc() && !format_info(68).is_bc()
+    assert format_info(40).is_depth_stencil() && !format_info(40).has_stencil()
+    assert format_info(45).is_depth_stencil() && format_info(45).has_stencil()
+    assert format_info(47).is_depth_stencil() && format_info(47).has_stencil()
+    assert !format_info(28).is_depth_stencil()
+
+    // MSAA quality levels.
+    assert msaa_quality_levels(28, 1) == 1
+    assert msaa_quality_levels(28, 2) == 1
+    assert msaa_quality_levels(28, 4) == 1
+    assert msaa_quality_levels(28, 8) == 0
+    assert msaa_quality_levels(28, 0) == 0
+    assert msaa_quality_levels(71, 1) == 1
+    assert msaa_quality_levels(71, 4) == 0
+    assert msaa_quality_levels(27, 1) == 1
+    assert msaa_quality_levels(27, 4) == 0
+    assert msaa_quality_levels(0, 1) == 0
+    assert msaa_quality_levels(6, 1) == 0
+}
+
+// ---- Vertex formats, sRGB pairs, view casting (ported from format_ext.rs) --
+
+priv fn is_normalized_vf(v: u32) -> bool {
+    (v >= 7 && v <= 12)
+        || (v >= 19 && v <= 24)
+        || (v >= 40 && v <= 42)
+        || v == 47 || v == 48 || v == 51 || v == 52
+}
+
+priv fn is_integer_vf(v: u32) -> bool {
+    (v >= 1 && v <= 6)
+        || (v >= 13 && v <= 18)
+        || (v >= 32 && v <= 39)
+        || v == 45 || v == 46 || v == 49 || v == 50
+}
+
+test "vertex and attribute format mappings match DXGI numeric classes" {
+    assert vertex_format(2) == .Some(VERTEX_FORMAT_FLOAT4)
+    assert vertex_format(6) == .Some(VERTEX_FORMAT_FLOAT3)
+    assert vertex_format(28) == .Some(VERTEX_FORMAT_UCHAR4_NORMALIZED)
+    assert vertex_format(87) == .Some(VERTEX_FORMAT_UCHAR4_NORMALIZED_BGRA)
+    assert vertex_format(24) == .Some(VERTEX_FORMAT_UINT1010102_NORMALIZED)
+    assert vertex_format(25).is_none()
+    assert vertex_format(29).is_none()
+    assert vertex_format(40).is_none()
+    assert attribute_format(16) == .Some(VERTEX_FORMAT_FLOAT2)
+    assert vertex_format_size(6) == 12
+    assert vertex_format_size(54) == 2
+    assert vertex_format_size(40) == 0
+
+    let mapped: u32 = 0
+    for d in 0u32..=132u32 {
+        assert vertex_format(d) == attribute_format(d)
+        if vertex_format(d) is .Some(v) {
+            mapped += 1
+            assert vertex_format_size(d) > 0
+            let n = format_info(d).num
+            let norm = is_normalized_vf(v)
+            let int_ = is_integer_vf(v)
+            match n {
+                .Unorm | .Snorm => assert norm
+                .Uint | .Sint => assert int_
+                _ => assert !norm && !int_
+            }
+        }
+    }
+    assert mapped == 43
+}
+
+test "sRGB linear pair conversions and typeless heads" {
+    assert srgb_of(28) == .Some(29)
+    assert srgb_of(27) == .Some(29)
+    assert srgb_of(70) == .Some(72)
+    assert srgb_of(73) == .Some(75)
+    assert srgb_of(76) == .Some(78)
+    assert srgb_of(87) == .Some(91)
+    assert srgb_of(90) == .Some(91)
+    assert srgb_of(92) == .Some(93)
+    assert srgb_of(97) == .Some(99)
+    assert srgb_of(10).is_none()
+    assert linear_of(72) == .Some(71)
+    assert linear_of(28).is_none()
+    for i in 0u64..7u64 {
+        let (l, s) = SRGB_PAIRS[i]
+        assert is_srgb(s) && !is_srgb(l)
+        assert srgb_of(l) == .Some(s)
+        assert linear_of(s) == .Some(l)
+        assert (format_info(l).mtl != 0) == (format_info(s).mtl != 0)
+    }
+}
+
+test "typeless family view casting rules" {
+    assert view_cast_ok(27, 28, .Srv)
+    assert view_cast_ok(27, 29, .Rtv)
+    assert view_cast_ok(27, 30, .Uav)
+    assert !view_cast_ok(27, 29, .Uav) // no sRGB UAVs
+    assert !view_cast_ok(27, 0, .Srv)  // typeless needs a typed view
+    assert !view_cast_ok(27, 27, .Srv)
+    assert !view_cast_ok(27, 87, .Srv) // BGRA is another family
+    assert view_cast_ok(90, 91, .Srv)
+    assert view_cast_ok(70, 72, .Srv)
+    assert !view_cast_ok(70, 71, .Rtv) // BC cannot be RTV
+    assert !view_cast_ok(70, 71, .Uav)
+    assert view_cast_ok(39, 42, .Uav)
+    assert view_cast_ok(39, 41, .Uav)
+    assert view_cast_ok(53, 56, .Rtv)
+    assert view_cast_ok(23, 89, .Srv)
+
+    // Unknown / video and sub-sampled / 1-bit block formats.
+    assert !view_cast_ok(130, 28, .Srv)
+    assert !view_cast_ok(28, 130, .Srv)
+    assert !view_cast_ok(0, 0, .Srv)
+    assert !view_cast_ok(66, 66, .Rtv)
+    assert !view_cast_ok(68, 68, .Uav)
+    assert view_cast_ok(68, 68, .Srv)
+
+    match (try validate_view_cast(27, 29, .Uav)) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == .InvalidViewCast { resource: 27, view: 29, kind: .Uav }
+    }
+}
+
+test "fully typed format casts and depth stencil view rules" {
+    assert view_cast_ok(28, 0, .Srv)
+    assert view_cast_ok(28, 28, .Rtv)
+    assert view_cast_ok(28, 29, .Srv)
+    assert view_cast_ok(41, 42, .Uav)
+    assert !view_cast_ok(28, 41, .Srv)
+    assert !view_cast_ok(10, 2, .Srv)
+
+    // D32 via typeless.
+    assert view_cast_ok(39, 40, .Dsv)
+    assert view_cast_ok(39, 41, .Srv)
+    assert !view_cast_ok(39, 40, .Srv)
+    assert !view_cast_ok(39, 40, .Rtv)
+    // Typed D32: DSV only, no casts.
+    assert view_cast_ok(40, 0, .Dsv)
+    assert view_cast_ok(40, 40, .Dsv)
+    assert !view_cast_ok(40, 41, .Srv)
+    assert !view_cast_ok(40, 0, .Srv)
+    // D24S8 and its planes.
+    assert view_cast_ok(44, 45, .Dsv)
+    assert view_cast_ok(44, 46, .Srv)
+    assert view_cast_ok(44, 47, .Srv)
+    assert view_cast_ok(45, 46, .Srv)
+    assert !view_cast_ok(44, 46, .Uav)
+    assert !view_cast_ok(44, 46, .Dsv)
+    // D32S8.
+    assert view_cast_ok(19, 20, .Dsv)
+    assert view_cast_ok(19, 21, .Srv)
+    assert view_cast_ok(19, 22, .Srv)
+    // D16.
+    assert view_cast_ok(53, 55, .Dsv)
+    assert view_cast_ok(53, 56, .Srv)
+    assert !view_cast_ok(55, 56, .Srv)
+    // DSV on color formats is never legal.
+    assert !view_cast_ok(28, 28, .Dsv)
+    assert !view_cast_ok(41, 41, .Dsv)
+    assert !view_cast_ok(39, 41, .Dsv)
+}
+
+test "format families are consistent with format table" {
+    for d in 1u32..=99u32 {
+        let f = format_family(d)
+        let di = format_info(d)
+        let fi = format_info(f)
+        if f != d && di.planes != 0 {
+            assert di.bytes == fi.bytes
+            assert di.block_w == fi.block_w
+        }
+    }
+    assert format_family(26) == 26
+    assert format_family(130) == 130
+}
+
+test "D3d12TypeError message and Show produce readable diagnostics" {
+    let e = D3d12TypeError.InvalidFeatureDataSize { feature: 0, actual: 56, expected: 60 }
+    let shown = std.text.show(e)
+    assert shown.contains("D3D12_OPTIONS")
+    assert shown.contains("56")
+    assert shown.contains("60")
+    assert D3d12TypeError.Overflow.message().contains("overflow")
+    assert D3d12TypeError.NullRootSignature.message().contains("null")
+    assert D3d12TypeError.FeatureLevelsRequiresSlice.message().contains("check_feature_support_levels")
+}

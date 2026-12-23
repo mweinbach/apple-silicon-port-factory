@@ -1,0 +1,429 @@
+namespace d3d12_types
+
+priv fn mk_tex2d(w: u64, h: u32, fmt: u32, mips: u16, arr: u16) -> ResourceDesc {
+    ResourceDesc {
+        dimension: DIM_TEXTURE2D
+        width: w
+        height: h
+        depth_or_array_size: arr
+        mip_levels: mips
+        format: fmt
+        sample_count: 1
+    }
+}
+
+priv fn assert_err<T>(res: Result<T, D3d12TypeError>, expected: D3d12TypeError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_ok_unit(res: Result<(), D3d12TypeError>) needs { std.test.Asserts } {
+    if res is .Err(_) { assert false }
+}
+
+// ---- Subresource layout (ported from layout.rs + overflow edge cases) ------
+
+priv fn check_rgba8_mip_chain() needs { std.test.Asserts } fails { D3d12TypeError } {
+    let (l, total) = copyable_footprints(mk_tex2d(100, 60, 28, 3, 1), 0, 3, 0)?
+    assert l.len() == 3
+    assert l[0].footprint == PlacedFootprint { offset: 0, format: 28, width: 100, height: 60, depth: 1, row_pitch: 512, pad: 0 }
+    assert l[0].num_rows == 60 && l[0].row_size == 400
+    assert l[1].footprint.offset == 512 * 60
+    assert l[1].footprint.width == 50 && l[1].footprint.row_pitch == 256 && l[1].row_size == 200
+    assert l[2].footprint.offset == 512 * 60 + 256 * 30
+    assert total == 512 * 60 + 256 * 30 + 256 * 14 + 100
+}
+
+test "copyable footprints RGBA8 mip chain" {
+    assert_ok_unit(try check_rgba8_mip_chain())
+}
+
+priv fn check_bcn_rounds_to_blocks() needs { std.test.Asserts } fails { D3d12TypeError } {
+    // BC1 (71) 10x10: 3x3 blocks of 8 bytes.
+    let (l, total) = copyable_footprints(mk_tex2d(10, 10, 71, 1, 1), 0, 1, 0)?
+    assert l[0].footprint.width == 12 && l[0].footprint.height == 12
+    assert l[0].num_rows == 3 && l[0].row_size == 24
+    assert total == 256 * 2 + 24
+
+    // BC7 (98) 1x1: 1x1 block of 16 bytes, row_pitch aligned to 256, unpadded total 16.
+    let (bc7, bc7_total) = copyable_footprints(mk_tex2d(1, 1, 98, 1, 1), 0, 1, 0)?
+    assert bc7[0].footprint.width == 4 && bc7[0].footprint.height == 4
+    assert bc7[0].num_rows == 1 && bc7[0].row_size == 16 && bc7[0].footprint.row_pitch == 256
+    assert bc7_total == 16
+
+    // BC4 (80) is 8 bytes/block; BC3 (77), BC5 (83), BC6H (95) are 16 bytes/block.
+    let (bc4, _) = copyable_footprints(mk_tex2d(16, 4, 80, 1, 1), 0, 1, 0)?
+    assert bc4[0].row_size == 32
+    let (bc6, _) = copyable_footprints(mk_tex2d(16, 4, 95, 1, 1), 0, 1, 0)?
+    assert bc6[0].row_size == 64
+}
+
+test "copyable footprints BCn formats round dimensions to 4x4 blocks" {
+    assert_ok_unit(try check_bcn_rounds_to_blocks())
+}
+
+priv fn check_buffer_and_3d_slices() needs { std.test.Asserts } fails { D3d12TypeError } {
+    let b = ResourceDesc { dimension: DIM_BUFFER, width: 1000, height: 1, depth_or_array_size: 1, mip_levels: 1, sample_count: 1 }
+    let (l, total) = copyable_footprints(b, 0, 1, 64)?
+    assert l[0].footprint.offset == 64 && l[0].footprint.row_pitch == 1024 && total == 1000
+
+    let (empty_b, empty_b_total) = copyable_footprints(b, 0, 0, 64)?
+    assert empty_b.is_empty() && empty_b_total == 1000
+
+    // Texture subresources start on 512-byte boundaries after base.
+    let (t, _) = copyable_footprints(mk_tex2d(4, 4, 28, 1, 2), 1, 1, 100)?
+    assert t[0].footprint.offset == 512
+
+    // Empty subresource slice of texture returns empty with total 0.
+    let (et, et_total) = copyable_footprints(mk_tex2d(4, 4, 28, 2, 1), 2, 0, 0)?
+    assert et.is_empty() && et_total == 0
+
+    // 3D texture: 8x4x3 RGBA8, 1 mip -> pitch 256, rows 4, row_size 32.
+    let t3 = ResourceDesc { dimension: DIM_TEXTURE3D, width: 8, height: 4, depth_or_array_size: 3, mip_levels: 2, format: 28 }
+    let (l3, tot3) = copyable_footprints(t3, 0, 2, 0)?
+    assert l3[0].footprint.depth == 3
+    assert l3[1].footprint.width == 4 && l3[1].footprint.height == 2 && l3[1].footprint.depth == 1
+    let off1 = 256u64 * 4u64 * 3u64 // already 512-aligned (3072)
+    assert l3[1].footprint.offset == off1
+    assert tot3 == off1 + 256 + 16
+}
+
+test "copyable footprints buffer, base offset, and 3D slices" {
+    assert_ok_unit(try check_buffer_and_3d_slices())
+}
+
+priv fn check_depth_stencil_planes() needs { std.test.Asserts } fails { D3d12TypeError } {
+    // D24S8 (45), 1 mip, 1 slice: subresource 0 = R24G8_TYPELESS (44), 1 = R8_TYPELESS (60).
+    let (l, _) = copyable_footprints(mk_tex2d(64, 64, 45, 1, 1), 0, 2, 0)?
+    assert l[0].footprint.format == 44 && l[0].row_size == 256
+    assert l[1].footprint.format == 60 && l[1].row_size == 64
+
+    // D32S8 (20): plane 0 = R32_TYPELESS (39, 4B), plane 1 = R8_TYPELESS (60, 1B).
+    let (l32, _) = copyable_footprints(mk_tex2d(32, 8, 20, 1, 1), 0, 2, 0)?
+    assert l32[0].footprint.format == 39 && l32[0].row_size == 128
+    assert l32[1].footprint.format == 60 && l32[1].row_size == 32
+    assert plane_bytes(20, 0) == 4 && plane_bytes(20, 1) == 1
+}
+
+test "copyable footprints depth stencil planes" {
+    assert_ok_unit(try check_depth_stencil_planes())
+}
+
+test "copyable footprints rejects invalid inputs and overflows without trapping" {
+    let buf = ResourceDesc { dimension: DIM_BUFFER, width: 16, height: 1, depth_or_array_size: 1, mip_levels: 1 }
+    assert_err(try copyable_footprints(buf, 1, 1, 0), .SubresourceRangeOutOfBounds { first: 1, count: 1, total: 1 })
+    assert_err(try copyable_footprints(buf, 0, 2, 0), .SubresourceRangeOutOfBounds { first: 0, count: 2, total: 1 })
+
+    // Buffer row_pitch align-up past u32.MAX (0xFFFF_FFFF -> 0x1_0000_0000).
+    let buf_big = ResourceDesc { dimension: DIM_BUFFER, width: std.u32.MAX.to_u64(), height: 1, depth_or_array_size: 1, mip_levels: 1 }
+    assert_err(try copyable_footprints(buf_big, 0, 1, 0), .Overflow)
+
+    // Buffer width past u32.MAX and u64.MAX.
+    let buf_huge = ResourceDesc { dimension: DIM_BUFFER, width: std.u64.MAX, height: 1, depth_or_array_size: 1, mip_levels: 1 }
+    assert_err(try copyable_footprints(buf_huge, 0, 1, 0), .Overflow)
+
+    // Buffer base + width overflow.
+    assert_err(try copyable_footprints(buf, 0, 1, std.u64.MAX), .Overflow)
+
+    // Invalid dimension and unsupported format.
+    let bad_dim = ResourceDesc { dimension: DIM_UNKNOWN, width: 4, height: 4, format: 28 }
+    assert_err(try copyable_footprints(bad_dim, 0, 1, 0), .InvalidResourceDimension(DIM_UNKNOWN))
+    assert_err(try copyable_footprints(mk_tex2d(4, 4, 0, 1, 1), 0, 1, 0), .UnsupportedFormat(0))
+    assert_err(try copyable_footprints(mk_tex2d(4, 4, 130, 1, 1), 0, 1, 0), .UnsupportedFormat(130))
+
+    // Subresource range out of bounds (including u32 first + n wrap).
+    assert_err(try copyable_footprints(mk_tex2d(4, 4, 28, 1, 1), std.u32.MAX, 1, 0), .SubresourceRangeOutOfBounds { first: std.u32.MAX, count: 1, total: 1 })
+    assert_err(try copyable_footprints(mk_tex2d(4, 4, 28, 2, 1), 1, 2, 0), .SubresourceRangeOutOfBounds { first: 1, count: 2, total: 2 })
+
+    // Subresource count u32 overflow.
+    assert_err(try copyable_footprints(mk_tex2d(4, 4, 45, std.u16.MAX, std.u16.MAX), 0, 1, 0), .Overflow)
+
+    // BC1 block-width alignment past u32.MAX.
+    assert_err(try copyable_footprints(mk_tex2d(std.u32.MAX.to_u64(), 4, 71, 1, 1), 0, 1, 0), .Overflow)
+    // BC1 width = u64.MAX (div_ceil & align_up overflow).
+    assert_err(try copyable_footprints(mk_tex2d(std.u64.MAX, 4, 71, 1, 1), 0, 1, 0), .Overflow)
+    // BC7 row_pitch overflow (width = 2^30 -> 2^28 blocks * 16 = 2^32 > u32.MAX).
+    assert_err(try copyable_footprints(mk_tex2d(1u64 << 30, 4, 98, 1, 1), 0, 1, 0), .Overflow)
+    // RGBA8 row_pitch overflow (width = 2^30 -> 2^32 > u32.MAX).
+    assert_err(try copyable_footprints(mk_tex2d(1u64 << 30, 1, 28, 1, 1), 0, 1, 0), .Overflow)
+    // Base offset placement-align overflow.
+    assert_err(try copyable_footprints(mk_tex2d(4, 4, 28, 1, 1), 0, 1, std.u64.MAX - 10), .Overflow)
+    // end_off = off + size overflow near u64.MAX.
+    let near_top = std.u64.MAX - 511 // 512-aligned: 0xFFFF_FFFF_FFFF_FE00
+    assert_err(try copyable_footprints(mk_tex2d(4, 4, 28, 1, 1), 0, 1, near_top), .Overflow)
+    // Last subresource whose unpadded tail fits (256 + 16 = 272 <= 511) even though padded 512 would wrap.
+    match (try copyable_footprints(mk_tex2d(4, 2, 28, 1, 1), 0, 1, near_top)) {
+        .Ok((_, tot)) => assert tot == 272
+        .Err(_) => assert false
+    }
+    // Non-4x4 block formats: R1_UNORM (8x1, 1B) and R8G8_B8G8_UNORM (2x1, 4B).
+    match (try copyable_footprints(mk_tex2d(9, 1, 66, 1, 1), 0, 1, 0)) {
+        .Ok((ls, tot)) => assert ls[0].footprint.width == 16 && ls[0].row_size == 2 && tot == 2
+        .Err(_) => assert false
+    }
+    match (try copyable_footprints(mk_tex2d(3, 1, 68, 1, 1), 0, 1, 0)) {
+        .Ok((ls, tot)) => assert ls[0].footprint.width == 4 && ls[0].row_size == 8 && tot == 8
+        .Err(_) => assert false
+    }
+    // Mip index >= 64 clamps safely without shifting by >= 64.
+    match (try copyable_footprints(mk_tex2d(16, 16, 28, 70, 1), 64, 2, 0)) {
+        .Ok((ls, tot)) => {
+            assert ls.len() == 2
+            assert ls[0].footprint.width == 1 && ls[0].footprint.height == 1
+            assert ls[1].footprint.offset == 512 && tot == 516
+        }
+        .Err(_) => assert false
+    }
+}
+
+// ---- Present viewport (ported from viewport.rs + edge cases) ---------------
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) < eps
+}
+
+test "identity viewport is exact" {
+    let vp = PresentViewport.aspect_fit(3440, 1440, 3440, 1440)
+    assert vp.is_identity()
+    assert !vp.is_boxed()
+    assert vp.origin_x == 0.0 && vp.origin_y == 0.0
+    assert vp.width == 3440.0 && vp.height == 1440.0 && vp.scale == 1.0
+    assert vp.dst_rect_i32() == (0i32, 0i32, 3440i32, 1440i32)
+    assert vp.dst_scissor_u32() == (0u32, 0u32, 3440u32, 1440u32)
+    assert vp.dst_to_src(123.5, 456.25) == (123.5, 456.25)
+    assert vp.src_to_dst(123.5, 456.25) == (123.5, 456.25)
+    assert vp == PresentViewport.aspect_fit(0, 0, 3440, 1440)
+}
+
+test "pillarbox 16:9 in ultrawide preserves aspect and maps coordinates" {
+    let vp = PresentViewport.aspect_fit(1920, 1080, 3440, 1440)
+    assert !vp.is_identity()
+    assert vp.is_boxed()
+    assert approx(vp.width, 2560.0, 1e-6)
+    assert approx(vp.height, 1440.0, 1e-6)
+    assert approx(vp.origin_x, 440.0, 1e-6)
+    assert approx(vp.origin_y, 0.0, 1e-6)
+    assert approx(vp.width / vp.height, 16.0 / 9.0, 1e-9)
+    assert vp.dst_rect_i32() == (440i32, 0i32, 3000i32, 1440i32)
+    assert vp.dst_scissor_u32() == (440u32, 0u32, 2560u32, 1440u32)
+
+    let (cx, cy) = vp.dst_to_src(1720.0, 720.0)
+    assert approx(cx, 960.0, 1e-6) && approx(cy, 540.0, 1e-6)
+    let (dx, dy) = vp.src_to_dst(960.0, 540.0)
+    assert approx(dx, 1720.0, 1e-6) && approx(dy, 720.0, 1e-6)
+
+    assert !vp.contains_dst_point(100.0, 720.0)
+    assert !vp.contains_dst_point(3300.0, 720.0)
+    assert vp.contains_dst_point(1720.0, 720.0)
+    let (lx, _) = vp.dst_to_src(100.0, 720.0)
+    let (rx, _) = vp.dst_to_src(3300.0, 720.0)
+    assert lx == 0.0 && rx == 1919.0
+    let (ux, _) = vp.dst_to_src_unclamped(100.0, 720.0)
+    assert ux < 0.0
+}
+
+test "letterbox ultrawide in 16:9 preserves aspect" {
+    let vp = PresentViewport.aspect_fit(2560, 1080, 1920, 1080)
+    assert vp.is_boxed()
+    assert approx(vp.width, 1920.0, 1e-6)
+    assert approx(vp.height, 810.0, 1e-6)
+    assert approx(vp.origin_x, 0.0, 1e-6)
+    assert approx(vp.origin_y, 135.0, 1e-6)
+    assert vp.dst_rect_i32() == (0i32, 135i32, 1920i32, 945i32)
+}
+
+test "backing drawable size tracks Retina and handles edge cases" {
+    assert backing_drawable_size(2560.0, 1080.0, 2.0, 1920, 1080) == (5120u32, 2160u32)
+    assert backing_drawable_size(3440.0, 1440.0, 1.0, 1920, 1080) == (3440u32, 1440u32)
+    assert backing_drawable_size(1512.0, 982.0, 2.0, 1280, 720) == (3024u32, 1964u32)
+    assert backing_drawable_size(0.0, 0.0, 2.0, 1280, 720) == (1280u32, 720u32)
+    // Zero fallback clamps to 1; invalid scale falls back to 1.0; huge product saturates.
+    assert backing_drawable_size(0.0, 10.0, 2.0, 0, 0) == (1u32, 1u32)
+    assert backing_drawable_size(std.f64.NAN, 10.0, 2.0, 640, 480) == (640u32, 480u32)
+    assert backing_drawable_size(std.f64.INFINITY, 10.0, 2.0, 640, 480) == (640u32, 480u32)
+    assert backing_drawable_size(-5.0, 10.0, 2.0, 640, 480) == (640u32, 480u32)
+    assert backing_drawable_size(100.0, 200.0, 0.0, 1, 1) == (100u32, 200u32)
+    assert backing_drawable_size(100.0, 200.0, -2.0, 1, 1) == (100u32, 200u32)
+    assert backing_drawable_size(100.0, 200.0, std.f64.NAN, 1, 1) == (100u32, 200u32)
+    assert backing_drawable_size(1e20, 1e20, 2.0, 1, 1) == (std.u32.MAX, std.u32.MAX)
+    assert backing_drawable_size(0.1, 0.1, 0.1, 1, 1) == (1u32, 1u32)
+}
+
+test "viewport bounds handle zero, NaN, fractional scissor, and huge destinations" {
+    let z = PresentViewport.aspect_fit(1920, 1080, 0, 0)
+    assert z.width == 0.0 && z.height == 0.0 && z.scale == 1.0
+    assert z.dst_rect_i32() == (0i32, 0i32, 0i32, 0i32)
+    assert z.dst_scissor_u32() == (0u32, 0u32, 0u32, 0u32)
+    assert !z.contains_dst_point(0.0, 0.0)
+
+    // Same-aspect scaled viewport is not boxed.
+    let s2 = PresentViewport.aspect_fit(1280, 720, 2560, 1440)
+    assert !s2.is_identity() && !s2.is_boxed()
+    assert s2.contains_dst_point(0.0, 0.0)
+    assert !s2.contains_dst_point(2560.0, 0.0)
+    assert !s2.contains_dst_point(0.0, 1440.0)
+
+    // Fractional origin rounds conservatively (floor start, ceil end) for scissor.
+    let frac = PresentViewport {
+        src_width: 10
+        src_height: 10
+        dst_width: 100
+        dst_height: 100
+        origin_x: 10.7
+        origin_y: -2.3
+        width: 20.6
+        height: 110.0
+        scale: 2.0
+    }
+    assert frac.dst_scissor_u32() == (10u32, 0u32, 22u32, 100u32)
+
+    // NaN / Inf / dst_width > i32.MAX never trap or wrap negative.
+    let weird = PresentViewport {
+        src_width: 0
+        src_height: 0
+        dst_width: std.u32.MAX
+        dst_height: 100
+        origin_x: std.f64.NAN
+        origin_y: -1e9
+        width: std.f64.INFINITY
+        height: 50.0
+        scale: 0.0
+    }
+    let (l, t, r, b) = weird.dst_rect_i32()
+    assert l == 0 && t == 0 && r == 0 && b == 0
+    assert weird.dst_to_src(5.0, 6.0) == (5.0, 6.0)
+    let huge = PresentViewport.aspect_fit(std.u32.MAX, 100, std.u32.MAX, 100)
+    let (hl, _, hr, _) = huge.dst_rect_i32()
+    assert hl == 0 && hr == std.i32.MAX
+}
+
+// ---- Topology & index formats (ported from topology.rs + edge cases) -------
+
+test "basic D3D topologies map to Metal primitives" {
+    if topology(TOPO_TRIANGLELIST) is .Some(t) {
+        assert t.primitive == .Some(PRIMITIVE_TRIANGLE)
+        assert t.primitive_class == TOPOLOGY_TRIANGLE
+        assert t.is_native() && !t.is_strip()
+    } else {
+        assert false
+    }
+    assert topology(TOPO_TRIANGLESTRIP) is .Some(t) && t.is_strip()
+    assert topology(TOPO_LINESTRIP) is .Some(t) && t.is_strip()
+    assert topology(TOPO_POINTLIST) is .Some(t) && t.primitive == .Some(PRIMITIVE_POINT)
+    assert topology(TOPO_LINELIST) is .Some(t) && t.primitive_class == TOPOLOGY_LINE
+    assert topology(7).is_none() && topology(9).is_none() && topology(14).is_none() && topology(32).is_none() && topology(65).is_none()
+    assert topology(TOPO_UNDEFINED) is .Some(t) && t.primitive.is_none() && !t.is_native()
+}
+
+test "adjacency, fan, and patchlist topologies" {
+    if topology(TOPO_TRIANGLESTRIP_ADJ) is .Some(adj) {
+        assert adj.adjacency && !adj.is_native() && adj.is_strip()
+        assert adj.primitive == .Some(PRIMITIVE_TRIANGLE_STRIP)
+    } else {
+        assert false
+    }
+    if topology(TOPO_LINELIST_ADJ) is .Some(la) {
+        assert la.adjacency && !la.is_native() && !la.is_strip()
+    } else {
+        assert false
+    }
+    if topology(TOPO_TRIANGLEFAN) is .Some(fan) {
+        assert fan.fan && !fan.is_native() && !fan.is_strip()
+        assert fan.primitive == .Some(PRIMITIVE_TRIANGLE)
+    } else {
+        assert false
+    }
+    for n in 1u32..=32u32 {
+        if topology(32 + n) is .Some(p) {
+            assert p.patch_control_points == n && p.primitive.is_none() && !p.is_native()
+        } else {
+            assert false
+        }
+    }
+}
+
+test "PSO topology compatibility and input topology conversion" {
+    assert topology_compatible(TOPO_TRIANGLESTRIP, TOPO_TYPE_TRIANGLE)
+    assert topology_compatible(TOPO_TRIANGLELIST_ADJ, TOPO_TYPE_TRIANGLE)
+    assert topology_compatible(TOPO_TRIANGLEFAN, TOPO_TYPE_TRIANGLE)
+    assert !topology_compatible(TOPO_LINELIST, TOPO_TYPE_TRIANGLE)
+    assert topology_compatible(TOPO_PATCHLIST_1 + 2, TOPO_TYPE_PATCH)
+    assert !topology_compatible(TOPO_TRIANGLELIST, TOPO_TYPE_PATCH)
+    assert !topology_compatible(TOPO_PATCHLIST_1, TOPO_TYPE_TRIANGLE)
+    assert !topology_compatible(TOPO_POINTLIST, TOPO_TYPE_UNDEFINED)
+    assert !topology_compatible(TOPO_UNDEFINED, TOPO_TYPE_UNDEFINED)
+    assert !topology_compatible(99, TOPO_TYPE_TRIANGLE)
+    assert topology_class(TOPO_TYPE_POINT) == TOPOLOGY_POINT
+    assert topology_class(TOPO_TYPE_LINE) == TOPOLOGY_LINE
+    assert topology_class(TOPO_TYPE_TRIANGLE) == TOPOLOGY_TRIANGLE
+    assert topology_class(TOPO_TYPE_PATCH) == TOPOLOGY_UNSPECIFIED
+    assert topology_class(99) == TOPOLOGY_UNSPECIFIED
+    assert input_topology(TOPO_TYPE_POINT) == .Point
+    assert input_topology(TOPO_TYPE_LINE) == .Line
+    assert input_topology(TOPO_TYPE_TRIANGLE) == .Triangle
+    assert input_topology(TOPO_TYPE_PATCH) == .Patch
+    assert input_topology(TOPO_TYPE_UNDEFINED) == .Undefined
+    assert input_topology(99) == .Undefined
+}
+
+test "IR primitive types, index formats, and strip-cut rules" {
+    assert ir_primitive_type(TOPO_POINTLIST) == .Some(0u8)
+    assert ir_primitive_type(TOPO_LINELIST) == .Some(1u8)
+    assert ir_primitive_type(TOPO_LINESTRIP) == .Some(2u8)
+    assert ir_primitive_type(TOPO_TRIANGLELIST) == .Some(3u8)
+    assert ir_primitive_type(TOPO_TRIANGLESTRIP) == .Some(4u8)
+    assert ir_primitive_type(TOPO_LINELIST_ADJ) == .Some(5u8)
+    assert ir_primitive_type(TOPO_TRIANGLELIST_ADJ) == .Some(6u8)
+    assert ir_primitive_type(TOPO_LINESTRIP_ADJ) == .Some(7u8)
+    assert ir_primitive_type(TOPO_TRIANGLESTRIP_ADJ).is_none()
+    assert ir_primitive_type(TOPO_PATCHLIST_1 + 15) == .Some(3u8)
+    assert ir_primitive_type(TOPO_TRIANGLEFAN).is_none()
+
+    if index_format(57) is .Some(i16) {
+        assert i16.mtl == INDEX_TYPE_UINT16 && i16.size == 2 && i16.ir == 1u16 && i16.restart == 0xFFFFu32
+    } else {
+        assert false
+    }
+    if index_format(42) is .Some(i32) {
+        assert i32.mtl == INDEX_TYPE_UINT32 && i32.size == 4 && i32.ir == 2u16 && i32.restart == 0xFFFF_FFFFu32
+    } else {
+        assert false
+    }
+    assert index_format(0).is_none() && index_format(41).is_none()
+
+    assert strip_cut_matches(STRIP_CUT_0XFFFF, 57, TOPO_TRIANGLESTRIP)
+    assert strip_cut_matches(STRIP_CUT_0XFFFFFFFF, 42, TOPO_LINESTRIP)
+    assert !strip_cut_matches(STRIP_CUT_DISABLED, 57, TOPO_TRIANGLESTRIP)
+    assert !strip_cut_matches(STRIP_CUT_0XFFFF, 42, TOPO_TRIANGLESTRIP)
+    assert strip_cut_matches(STRIP_CUT_DISABLED, 57, TOPO_TRIANGLELIST)
+    assert strip_cut_matches(STRIP_CUT_DISABLED, 57, TOPO_TRIANGLEFAN)
+    assert !strip_cut_matches(STRIP_CUT_0XFFFF, 57, 99)
+}
+
+test "primitive counts match D3D12 topology rules" {
+    assert primitive_count(TOPO_POINTLIST, 7) == 7
+    assert primitive_count(TOPO_LINELIST, 7) == 3
+    assert primitive_count(TOPO_LINESTRIP, 5) == 4
+    assert primitive_count(TOPO_LINESTRIP, 0) == 0
+    assert primitive_count(TOPO_TRIANGLELIST, 9) == 3
+    assert primitive_count(TOPO_TRIANGLELIST, 8) == 2
+    assert primitive_count(TOPO_TRIANGLESTRIP, 5) == 3
+    assert primitive_count(TOPO_TRIANGLESTRIP, 2) == 0
+    assert primitive_count(TOPO_TRIANGLEFAN, 6) == 4
+    assert primitive_count(TOPO_LINELIST_ADJ, 8) == 2
+    assert primitive_count(TOPO_LINESTRIP_ADJ, 6) == 3
+    assert primitive_count(TOPO_LINESTRIP_ADJ, 2) == 0
+    assert primitive_count(TOPO_TRIANGLELIST_ADJ, 12) == 2
+    assert primitive_count(TOPO_TRIANGLESTRIP_ADJ, 5) == 0
+    assert primitive_count(TOPO_TRIANGLESTRIP_ADJ, 6) == 1
+    assert primitive_count(TOPO_TRIANGLESTRIP_ADJ, 7) == 1
+    assert primitive_count(TOPO_TRIANGLESTRIP_ADJ, 8) == 2
+    assert primitive_count(TOPO_PATCHLIST_1, 10) == 10
+    assert primitive_count(TOPO_PATCHLIST_1 + 3, 12) == 3
+    assert primitive_count(TOPO_PATCHLIST_32, 63) == 1
+    assert primitive_count(TOPO_PATCHLIST_32, 64) == 2
+    assert primitive_count(TOPO_UNDEFINED, 10) == 0
+    assert primitive_count(TOPO_POINTLIST, std.u32.MAX) == std.u32.MAX.to_u64()
+}

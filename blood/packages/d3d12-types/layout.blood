@@ -1,0 +1,168 @@
+/// Subresource layout math: `GetCopyableFootprints` (D3D12 linear layouts for
+/// buffer <-> texture copies), with checked arithmetic against overflow and
+/// `u32` truncation.
+namespace d3d12_types
+
+/// `D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`.
+pub const PITCH_ALIGN: u64 = 256
+/// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
+pub const PLACEMENT_ALIGN: u64 = 512
+/// Expected byte size of `PlacedFootprint`.
+pub const PLACED_FOOTPRINT_SIZE: u64 = 32
+
+/// `D3D12_PLACED_SUBRESOURCE_FOOTPRINT` (32 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct PlacedFootprint {
+    pub offset: u64 = 0
+    pub format: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub depth: u32 = 0
+    pub row_pitch: u32 = 0
+    pub pad: u32 = 0
+}
+
+pub fn PlacedFootprint.default() -> PlacedFootprint {
+    PlacedFootprint {}
+}
+
+/// Computed footprint plus row count and unpadded row byte size for one subresource.
+@derive(Copy, Eq, Hash, Show)
+pub struct SubresourceLayout {
+    pub footprint: PlacedFootprint
+    pub num_rows: u32
+    pub row_size: u64
+}
+
+priv fn div_ceil_u64(v: u64, d: u64) -> u64 fails { D3d12TypeError } {
+    if d == 0 { fail .Overflow }
+    if v == 0 { return 0 }
+    (v - 1) / d + 1
+}
+
+/// Copy format of plane `plane` of `fmt` (depth/stencil planes split).
+pub fn plane_format(fmt: u32, plane: u32) -> u32 {
+    if fmt is 44 | 45 | 46 | 47 {
+        // D24S8 family: R24G8_TYPELESS depth plane, R8_TYPELESS stencil.
+        return if plane == 0 { 44 } else { 60 }
+    }
+    if fmt is 19 | 20 | 21 | 22 {
+        // D32S8 family: R32_TYPELESS depth plane, R8_TYPELESS stencil.
+        return if plane == 0 { 39 } else { 60 }
+    }
+    fmt
+}
+
+/// Bytes per element for plane `plane` of `fmt`.
+pub fn plane_bytes(fmt: u32, plane: u32) -> u32 {
+    if fmt is 19 | 20 | 21 | 22 | 44 | 45 | 46 | 47 {
+        return if plane == 0 { 4 } else { 1 }
+    }
+    format_info(fmt).bytes
+}
+
+/// Compute linear layouts for subresources `first..first + n` starting at `base`.
+/// Returns `(layouts, total_bytes)`. Fails with `D3d12TypeError` on invalid
+/// dimension, unsupported format, out-of-range subresources, or integer overflow
+/// (including `PlacedFootprint` `u32` width/height/depth/row_pitch overflow).
+pub fn copyable_footprints(
+    desc: ResourceDesc,
+    first: u32,
+    n: u32,
+    base: u64,
+) -> (Vec<SubresourceLayout>, u64) fails { D3d12TypeError } {
+    if desc.is_buffer() {
+        if first != 0 || n > 1 {
+            fail .SubresourceRangeOutOfBounds { first, count: n, total: 1 }
+        }
+        let w = desc.width
+        let width_u32 = to_u32_checked(w)?
+        let pitch = align_up(w, PITCH_ALIGN)?
+        let pitch_u32 = to_u32_checked(pitch)?
+        let _ = add_u64(base, w)?
+        let out: Vec<SubresourceLayout> = []
+        if n == 1 {
+            out.push(SubresourceLayout {
+                footprint: PlacedFootprint {
+                    offset: base
+                    format: 0
+                    width: width_u32
+                    height: 1
+                    depth: 1
+                    row_pitch: pitch_u32
+                    pad: 0
+                }
+                num_rows: 1
+                row_size: w
+            })
+        }
+        return (out, w)
+    }
+    if !(desc.dimension is DIM_TEXTURE1D | DIM_TEXTURE2D | DIM_TEXTURE3D) {
+        fail .InvalidResourceDimension(desc.dimension)
+    }
+    let fi = format_info(desc.format)
+    if fi.bytes == 0 || fi.block_w == 0 || fi.block_h == 0 {
+        fail .UnsupportedFormat(desc.format)
+    }
+    let mips = desc.resolved_mip_levels().to_u64()
+    let arr = desc.array_size().to_u64()
+    let planes = std.num.max(fi.planes, 1).to_u64()
+    let mips_arr = mul_u64(mips, arr)?
+    let total_subs_u64 = mul_u64(mips_arr, planes)?
+    let total_subs = to_u32_checked(total_subs_u64)?
+    let end = add_u64(first.to_u64(), n.to_u64())?
+    if end > total_subs_u64 {
+        fail .SubresourceRangeOutOfBounds { first, count: n, total: total_subs }
+    }
+    let cap = std.num.min(n.to_u64(), 1024)
+    let out: Vec<SubresourceLayout> = Vec.with_capacity(cap)
+    let off = base
+    let total: u64 = 0
+    let bw = fi.block_w.to_u64()
+    let bh = fi.block_h.to_u64()
+    let base_h = desc.height.to_u64()
+    let base_d = desc.depth().to_u64()
+    for s in first.to_u64()..end {
+        let mip = s % mips
+        let plane = (s / mips_arr).to_u32()
+        let w = if mip >= 64 { 1 } else { std.num.max(desc.width >> mip, 1) }
+        let h = if mip >= 64 { 1 } else { std.num.max(base_h >> mip, 1) }
+        let d = if mip >= 64 { 1 } else { std.num.max(base_d >> mip, 1) }
+        let bytes = plane_bytes(desc.format, plane).to_u64()
+        let blocks_w = div_ceil_u64(w, bw)?
+        let rows = div_ceil_u64(h, bh)?
+        let row_size = mul_u64(blocks_w, bytes)?
+        let pitch = align_up(row_size, PITCH_ALIGN)?
+        let aligned_w = align_up(w, bw)?
+        let aligned_h = align_up(h, bh)?
+        off = align_up(off, PLACEMENT_ALIGN)?
+        let fp = PlacedFootprint {
+            offset: off
+            format: plane_format(desc.format, plane)
+            width: to_u32_checked(aligned_w)?
+            height: to_u32_checked(aligned_h)?
+            depth: to_u32_checked(d)?
+            row_pitch: to_u32_checked(pitch)?
+            pad: 0
+        }
+        out.push(SubresourceLayout {
+            footprint: fp
+            num_rows: to_u32_checked(rows)?
+            row_size
+        })
+        // The last row of the last slice need not be padded.
+        let pitch_rows = mul_u64(pitch, rows)?
+        let slices_before = mul_u64(pitch_rows, d - 1)?
+        let rows_before = mul_u64(pitch, rows - 1)?
+        let size = add_u64(add_u64(slices_before, rows_before)?, row_size)?
+        let end_off = add_u64(off, size)?
+        total = sub_u64(end_off, base)?
+        if s + 1 < end {
+            let full_size = mul_u64(pitch_rows, d)?
+            off = add_u64(off, full_size)?
+        }
+    }
+    (out, total)
+}

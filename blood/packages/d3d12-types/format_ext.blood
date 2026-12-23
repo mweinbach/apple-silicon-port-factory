@@ -1,0 +1,264 @@
+/// Format rules built on top of `format.blood`:
+/// - `DXGI_FORMAT` -> raw `MTLVertexFormat` / `MTLAttributeFormat`.
+/// - View-cast legality (`view_cast_ok` / `validate_view_cast`), following
+///   D3D12 typeless-family rules including `CastingFullyTypedFormatSupported`
+///   and depth/stencil plane views.
+/// - Linear <-> sRGB pairs.
+namespace d3d12_types
+
+// ---- vertex formats --------------------------------------------------------
+
+/// `DXGI_FORMAT` of an input element -> raw `MTLVertexFormat` value.
+/// `.None` means it is not a legal vertex format or Metal has no equivalent
+/// (for example `R10G10B10A2_UINT`).
+pub fn vertex_format(dxgi: u32) -> Option<u32> {
+    let v = match dxgi {
+        2 => VERTEX_FORMAT_FLOAT4
+        3 => VERTEX_FORMAT_UINT4
+        4 => VERTEX_FORMAT_INT4
+        6 => VERTEX_FORMAT_FLOAT3
+        7 => VERTEX_FORMAT_UINT3
+        8 => VERTEX_FORMAT_INT3
+        10 => VERTEX_FORMAT_HALF4
+        11 => VERTEX_FORMAT_USHORT4_NORMALIZED
+        12 => VERTEX_FORMAT_USHORT4
+        13 => VERTEX_FORMAT_SHORT4_NORMALIZED
+        14 => VERTEX_FORMAT_SHORT4
+        16 => VERTEX_FORMAT_FLOAT2
+        17 => VERTEX_FORMAT_UINT2
+        18 => VERTEX_FORMAT_INT2
+        24 => VERTEX_FORMAT_UINT1010102_NORMALIZED
+        26 => VERTEX_FORMAT_FLOAT_RG11B10
+        28 => VERTEX_FORMAT_UCHAR4_NORMALIZED
+        30 => VERTEX_FORMAT_UCHAR4
+        31 => VERTEX_FORMAT_CHAR4_NORMALIZED
+        32 => VERTEX_FORMAT_CHAR4
+        34 => VERTEX_FORMAT_HALF2
+        35 => VERTEX_FORMAT_USHORT2_NORMALIZED
+        36 => VERTEX_FORMAT_USHORT2
+        37 => VERTEX_FORMAT_SHORT2_NORMALIZED
+        38 => VERTEX_FORMAT_SHORT2
+        41 => VERTEX_FORMAT_FLOAT
+        42 => VERTEX_FORMAT_UINT
+        43 => VERTEX_FORMAT_INT
+        49 => VERTEX_FORMAT_UCHAR2_NORMALIZED
+        50 => VERTEX_FORMAT_UCHAR2
+        51 => VERTEX_FORMAT_CHAR2_NORMALIZED
+        52 => VERTEX_FORMAT_CHAR2
+        54 => VERTEX_FORMAT_HALF
+        56 => VERTEX_FORMAT_USHORT_NORMALIZED
+        57 => VERTEX_FORMAT_USHORT
+        58 => VERTEX_FORMAT_SHORT_NORMALIZED
+        59 => VERTEX_FORMAT_SHORT
+        61 => VERTEX_FORMAT_UCHAR_NORMALIZED
+        62 => VERTEX_FORMAT_UCHAR
+        63 => VERTEX_FORMAT_CHAR_NORMALIZED
+        64 => VERTEX_FORMAT_CHAR
+        67 => VERTEX_FORMAT_FLOAT_RGB9E5
+        87 => VERTEX_FORMAT_UCHAR4_NORMALIZED_BGRA
+        _ => return .None
+    }
+    .Some(v)
+}
+
+/// Same mapping as `vertex_format` for `MTLStageInputOutputDescriptor`
+/// (compute stage-in); `MTLAttributeFormat` shares identical numeric values
+/// with `MTLVertexFormat`.
+pub fn attribute_format(dxgi: u32) -> Option<u32> {
+    vertex_format(dxgi)
+}
+
+/// Bytes per vertex element (for `D3D12_APPEND_ALIGNED_ELEMENT` resolution).
+/// Returns `0` for formats without a Metal vertex format mapping.
+pub fn vertex_format_size(dxgi: u32) -> u32 {
+    if vertex_format(dxgi).is_some() {
+        format_info(dxgi).bytes
+    } else {
+        0
+    }
+}
+
+// ---- sRGB ------------------------------------------------------------------
+
+/// Canonical `(linear, srgb)` `DXGI_FORMAT` pairs.
+pub const SRGB_PAIRS: [(u32, u32); 7] = [
+    (28, 29),
+    (71, 72),
+    (74, 75),
+    (77, 78),
+    (87, 91),
+    (88, 93),
+    (98, 99),
+]
+
+/// The sRGB variant of a linear UNORM format, or of its typeless head (e.g.
+/// `R8G8B8A8_UNORM` / `R8G8B8A8_TYPELESS` -> `R8G8B8A8_UNORM_SRGB`).
+pub fn srgb_of(dxgi: u32) -> Option<u32> {
+    let linear = match dxgi {
+        27 => 28
+        70 => 71
+        73 => 74
+        76 => 77
+        90 => 87
+        92 => 88
+        97 => 98
+        d => d
+    }
+    for i in 0u64..7u64 {
+        let (l, s) = SRGB_PAIRS[i]
+        if l == linear {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// The linear UNORM variant of an sRGB format.
+pub fn linear_of(dxgi: u32) -> Option<u32> {
+    for i in 0u64..7u64 {
+        let (l, s) = SRGB_PAIRS[i]
+        if s == dxgi {
+            return .Some(l)
+        }
+    }
+    .None
+}
+
+/// True when `dxgi` is an sRGB format.
+pub fn is_srgb(dxgi: u32) -> bool {
+    format_info(dxgi).num == .Srgb
+}
+
+// ---- view casting ----------------------------------------------------------
+
+/// Kind of view being created onto a resource.
+@derive(Copy, Eq, Hash, Show)
+pub enum ViewKind {
+    Srv
+    Rtv
+    Dsv
+    Uav
+}
+
+/// The typeless format heading `dxgi`'s cast family (itself for formats without one).
+pub fn format_family(dxgi: u32) -> u32 {
+    match dxgi {
+        1 | 2 | 3 | 4 => 1
+        5 | 6 | 7 | 8 => 5
+        9 | 10 | 11 | 12 | 13 | 14 => 9
+        15 | 16 | 17 | 18 => 15
+        19 | 20 | 21 | 22 => 19
+        23 | 24 | 25 | 89 => 23
+        27 | 28 | 29 | 30 | 31 | 32 => 27
+        33 | 34 | 35 | 36 | 37 | 38 => 33
+        39 | 40 | 41 | 42 | 43 => 39
+        44 | 45 | 46 | 47 => 44
+        48 | 49 | 50 | 51 | 52 => 48
+        53 | 54 | 55 | 56 | 57 | 58 | 59 => 53
+        60 | 61 | 62 | 63 | 64 => 60
+        70 | 71 | 72 => 70
+        73 | 74 | 75 => 73
+        76 | 77 | 78 => 76
+        79 | 80 | 81 => 79
+        82 | 83 | 84 => 82
+        87 | 90 | 91 => 90
+        88 | 92 | 93 => 92
+        94 | 95 | 96 => 94
+        97 | 98 | 99 => 97
+        d => d
+    }
+}
+
+/// True when `dxgi` is typeless (including `R32G8X24_TYPELESS` and `R24G8_TYPELESS`).
+pub fn is_typeless(dxgi: u32) -> bool {
+    format_info(dxgi).num == .Typeless || dxgi == 19 || dxgi == 44
+}
+
+/// Depth/stencil formats that are only legal as DSVs.
+pub fn is_dsv_format(dxgi: u32) -> bool {
+    dxgi is 20 | 40 | 45 | 55
+}
+
+/// Family head of a depth/stencil plane SRV format, if `view` is one.
+priv fn depth_plane_srv_family(view: u32) -> Option<u32> {
+    match view {
+        41 => .Some(39) // R32_FLOAT of R32_TYPELESS (D32)
+        56 => .Some(53) // R16_UNORM of R16_TYPELESS (D16)
+        46 => .Some(44) // R24_UNORM_X8_TYPELESS (depth plane of D24S8)
+        47 => .Some(44) // X24_TYPELESS_G8_UINT (stencil plane of D24S8)
+        21 => .Some(19) // R32_FLOAT_X8X24_TYPELESS (depth plane of D32S8)
+        22 => .Some(19) // X32_TYPELESS_G8X24_UINT (stencil plane of D32S8)
+        _ => .None
+    }
+}
+
+/// Whether a `kind` view with format `view` may be created on a resource of
+/// format `resource`. `view == 0` (`DXGI_FORMAT_UNKNOWN`) means "the resource's
+/// format" and is legal only for fully typed resources.
+pub fn view_cast_ok(resource: u32, view: u32, kind: ViewKind) -> bool {
+    let res_info = format_info(resource)
+    if res_info.planes == 0 && resource != 0 {
+        return false
+    }
+    let resolved_view = if view == 0 {
+        if is_typeless(resource) {
+            return false
+        }
+        resource
+    } else {
+        view
+    }
+    let v = format_info(resolved_view)
+    if v.planes == 0 || is_typeless(resolved_view) {
+        return false
+    }
+    match kind {
+        .Dsv => {
+            if !is_dsv_format(resolved_view) {
+                return false
+            }
+        }
+        .Rtv | .Uav => {
+            if v.is_depth_stencil() || v.is_bc() || v.block_w != 1 {
+                return false
+            }
+            if kind == .Uav && is_srgb(resolved_view) {
+                return false
+            }
+        }
+        .Srv => {
+            if is_dsv_format(resolved_view) {
+                return false
+            }
+        }
+    }
+    if resolved_view == resource {
+        return true
+    }
+    // DSV formats on their typeless family.
+    if is_dsv_format(resolved_view) {
+        return format_family(resolved_view) == format_family(resource) && is_typeless(resource)
+    }
+    if depth_plane_srv_family(resolved_view) is .Some(fam) {
+        if fam == 44 || fam == 19 {
+            // Plane views of D24S8 / D32S8 resources (typed or typeless): SRV only.
+            return format_family(resource) == fam && kind == .Srv
+        }
+    }
+    // Ordinary family casts. Both typeless and fully typed resources allow casts
+    // within their family (`CastingFullyTypedFormatSupported`), except to/from depth.
+    if format_family(resolved_view) != format_family(resource) {
+        return false
+    }
+    if res_info.is_depth_stencil() && !is_typeless(resource) {
+        return false
+    }
+    true
+}
+
+/// Checked wrapper around `view_cast_ok`, failing with `InvalidViewCast` when illegal.
+pub fn validate_view_cast(resource: u32, view: u32, kind: ViewKind) fails { D3d12TypeError } {
+    if !view_cast_ok(resource, view, kind) {
+        fail .InvalidViewCast { resource, view, kind }
+    }
+}

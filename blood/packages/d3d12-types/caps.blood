@@ -1,0 +1,472 @@
+/// Pure `ID3D12Device::CheckFeatureSupport` table evaluator.
+///
+/// Hardware-dependent device capabilities (raster order groups, programmable
+/// sample positions, raytracing tier, and mesh shader enablement) are passed
+/// explicitly via `DeviceCaps` so this package remains pure (`caps: []`) with
+/// zero FFI or environment dependencies.
+///
+/// Struct byte sizes are checked exactly (a mismatch fails with
+/// `D3d12TypeError.InvalidFeatureDataSize`, matching `E_INVALIDARG`).
+/// Because `D3D12_FEATURE_FEATURE_LEVELS` contains a raw pointer, pass the
+/// caller-read slice to `check_feature_levels` or `check_feature_support_levels`.
+namespace d3d12_types
+
+pub const FL_12_1: u32 = 0xC100
+pub const SM_5_1: u32 = 0x51
+pub const SM_6_6: u32 = 0x66
+pub const RS_1_0: u32 = 1
+pub const RS_1_1: u32 = 2
+
+pub const RAYTRACING_TIER_NOT_SUPPORTED: u32 = 0
+pub const RAYTRACING_TIER_1_0: u32 = 10
+pub const RAYTRACING_TIER_1_1: u32 = 11
+
+pub const MESH_SHADER_TIER_NOT_SUPPORTED: u32 = 0
+pub const MESH_SHADER_TIER_1: u32 = 10
+
+pub const PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED: u32 = 0
+pub const PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1: u32 = 1
+
+pub const EXECUTE_INDIRECT_TIER_1_0: u32 = 10
+
+// `D3D12_FEATURE` values.
+pub const FEATURE_D3D12_OPTIONS: u32 = 0
+pub const FEATURE_ARCHITECTURE: u32 = 1
+pub const FEATURE_LEVELS: u32 = 2
+pub const FEATURE_FORMAT_SUPPORT: u32 = 3
+pub const FEATURE_MULTISAMPLE_QUALITY_LEVELS: u32 = 4
+pub const FEATURE_FORMAT_INFO: u32 = 5
+pub const FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: u32 = 6
+pub const FEATURE_SHADER_MODEL: u32 = 7
+pub const FEATURE_D3D12_OPTIONS1: u32 = 8
+pub const FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT: u32 = 10
+pub const FEATURE_ROOT_SIGNATURE: u32 = 12
+pub const FEATURE_ARCHITECTURE1: u32 = 16
+pub const FEATURE_D3D12_OPTIONS2: u32 = 18
+pub const FEATURE_SHADER_CACHE: u32 = 19
+pub const FEATURE_COMMAND_QUEUE_PRIORITY: u32 = 20
+pub const FEATURE_D3D12_OPTIONS3: u32 = 21
+pub const FEATURE_EXISTING_HEAPS: u32 = 22
+pub const FEATURE_D3D12_OPTIONS4: u32 = 23
+pub const FEATURE_SERIALIZATION: u32 = 24
+pub const FEATURE_CROSS_NODE: u32 = 25
+pub const FEATURE_D3D12_OPTIONS5: u32 = 27
+pub const FEATURE_DISPLAYABLE: u32 = 28
+pub const FEATURE_D3D12_OPTIONS6: u32 = 30
+pub const FEATURE_QUERY_META_COMMAND: u32 = 31
+pub const FEATURE_D3D12_OPTIONS7: u32 = 32
+pub const FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT: u32 = 33
+pub const FEATURE_PROTECTED_RESOURCE_SESSION_TYPES: u32 = 34
+pub const FEATURE_D3D12_OPTIONS8: u32 = 36
+pub const FEATURE_D3D12_OPTIONS9: u32 = 37
+pub const FEATURE_D3D12_OPTIONS10: u32 = 39
+pub const FEATURE_D3D12_OPTIONS11: u32 = 40
+pub const FEATURE_D3D12_OPTIONS12: u32 = 41
+pub const FEATURE_D3D12_OPTIONS13: u32 = 42
+pub const FEATURE_D3D12_OPTIONS14: u32 = 43
+pub const FEATURE_D3D12_OPTIONS15: u32 = 44
+pub const FEATURE_D3D12_OPTIONS16: u32 = 45
+pub const FEATURE_D3D12_OPTIONS17: u32 = 46
+pub const FEATURE_D3D12_OPTIONS18: u32 = 47
+pub const FEATURE_D3D12_OPTIONS19: u32 = 48
+pub const FEATURE_D3D12_OPTIONS20: u32 = 49
+pub const FEATURE_PREDICATION: u32 = 50
+pub const FEATURE_PLACED_RESOURCE_SUPPORT_INFO: u32 = 51
+pub const FEATURE_HARDWARE_COPY: u32 = 52
+pub const FEATURE_D3D12_OPTIONS21: u32 = 53
+pub const FEATURE_TIGHT_ALIGNMENT: u32 = 54
+pub const FEATURE_BARRIER_LAYOUT: u32 = 64
+pub const FEATURE_D3D12_OPTIONS22: u32 = 65
+
+/// Caller-supplied hardware and policy flags consumed by `check_feature_support`.
+@derive(Copy, Eq, Hash, Show)
+pub struct DeviceCaps {
+    /// Metal `supportsRasterOrderGroups` (`D3D12_OPTIONS.ROVsSupported`).
+    pub supports_raster_order_groups: bool = false
+    /// Metal `areProgrammableSamplePositionsSupported` (`D3D12_OPTIONS2`).
+    pub supports_programmable_sample_positions: bool = false
+    /// `D3D12_RAYTRACING_TIER` (`0`, `10` = 1.0, `11` = 1.1).
+    pub raytracing_tier: u32 = 0
+    /// Whether `D3D12_MESH_SHADER_TIER_1` (`10`) is advertised (`D3D12_OPTIONS7`).
+    pub mesh_shaders_enabled: bool = true
+}
+
+/// Conservative device-probed defaults (mesh shaders enabled, hardware-probed
+/// ROVs / programmable sample positions / raytracing disabled until probed).
+pub fn DeviceCaps.default() -> DeviceCaps {
+    DeviceCaps {}
+}
+
+/// Return the canonical D3D12 feature name (or `"?"` for unknown values).
+pub fn feature_name(f: u32) -> str {
+    if f >= 36 && f <= 49 {
+        return "D3D12_OPTIONS8..20"
+    }
+    match f {
+        0 => "D3D12_OPTIONS"
+        1 => "ARCHITECTURE"
+        2 => "FEATURE_LEVELS"
+        3 => "FORMAT_SUPPORT"
+        4 => "MULTISAMPLE_QUALITY_LEVELS"
+        5 => "FORMAT_INFO"
+        6 => "GPU_VIRTUAL_ADDRESS_SUPPORT"
+        7 => "SHADER_MODEL"
+        8 => "D3D12_OPTIONS1"
+        10 => "PROTECTED_RESOURCE_SESSION_SUPPORT"
+        12 => "ROOT_SIGNATURE"
+        16 => "ARCHITECTURE1"
+        18 => "D3D12_OPTIONS2"
+        19 => "SHADER_CACHE"
+        20 => "COMMAND_QUEUE_PRIORITY"
+        21 => "D3D12_OPTIONS3"
+        22 => "EXISTING_HEAPS"
+        23 => "D3D12_OPTIONS4"
+        24 => "SERIALIZATION"
+        25 => "CROSS_NODE"
+        27 => "D3D12_OPTIONS5"
+        28 => "DISPLAYABLE"
+        30 => "D3D12_OPTIONS6"
+        31 => "QUERY_META_COMMAND"
+        32 => "D3D12_OPTIONS7"
+        33 => "PROTECTED_RESOURCE_SESSION_TYPE_COUNT"
+        34 => "PROTECTED_RESOURCE_SESSION_TYPES"
+        50 => "PREDICATION"
+        51 => "PLACED_RESOURCE_SUPPORT_INFO"
+        52 => "HARDWARE_COPY"
+        53 => "D3D12_OPTIONS21"
+        54 => "D3D12_TIGHT_ALIGNMENT"
+        64 => "BARRIER_LAYOUT"
+        65 => "D3D12_OPTIONS22"
+        _ => "?"
+    }
+}
+
+priv fn need_size(feature: u32, actual: u64, expected: u64) fails { D3d12TypeError } {
+    if actual != expected {
+        fail .InvalidFeatureDataSize { feature, actual, expected }
+    }
+}
+
+priv fn caps_rd32(d: [u8], word: u64) -> u32 fails { D3d12TypeError } {
+    let off = mul_u64(word, 4)?
+    try { port_bytes.read_u32_le(d, off)? } catch { be => fail .Bytes(be) }
+}
+
+priv fn caps_rd64(d: [u8], off: u64) -> u64 fails { D3d12TypeError } {
+    try { port_bytes.read_u64_le(d, off)? } catch { be => fail .Bytes(be) }
+}
+
+priv fn caps_put_words(mut d: [u8], start_byte: u64, vals: [u32]) fails { D3d12TypeError } {
+    for i in 0u64..vals.len() {
+        let off = add_u64(start_byte, i * 4)?
+        try { port_bytes.write_u32_le(mut d, off, vals[i])? } catch { be => fail .Bytes(be) }
+    }
+}
+
+/// Select the highest supported `D3D_FEATURE_LEVEL` (`<= FL_12_1`) from `requested`.
+/// Fails with `EmptyFeatureLevels` if empty, or `NoSupportedFeatureLevel` if no
+/// non-zero level is `<= FL_12_1`.
+pub fn check_feature_levels(requested: [u32]) -> u32 fails { D3d12TypeError } {
+    if requested.is_empty() {
+        fail .EmptyFeatureLevels
+    }
+    let best: u32 = 0
+    for lvl in requested {
+        if lvl <= FL_12_1 && lvl > best {
+            best = lvl
+        }
+    }
+    if best == 0 {
+        fail .NoSupportedFeatureLevel
+    }
+    best
+}
+
+/// Populate `MaxSupportedFeatureLevel` (bytes `16..20`) of a 24-byte
+/// `D3D12_FEATURE_DATA_FEATURE_LEVELS` struct using a caller-supplied slice of
+/// the requested levels (pure alternative to dereferencing the pointer at `@8`).
+pub fn check_feature_support_levels(mut data: [u8], requested: [u32]) fails { D3d12TypeError } {
+    need_size(FEATURE_LEVELS, data.len(), 24)?
+    let n = caps_rd32(data, 0)?
+    if n == 0 || requested.is_empty() {
+        fail .EmptyFeatureLevels
+    }
+    if n.to_u64() != requested.len() {
+        fail .FeatureLevelsCountMismatch { header_count: n, slice_len: requested.len() }
+    }
+    let best = check_feature_levels(requested)?
+    caps_put_words(mut data, 16, [best])?
+}
+
+/// Fill `data` (the caller's in/out D3D12 feature struct) for `feature`.
+///
+/// For `FEATURE_LEVELS` (`2`), this validates `data.len() == 24` and rejects
+/// zero counts or null pointers with `EmptyFeatureLevels`, then fails with
+/// `FeatureLevelsRequiresSlice` so callers resolve the pointer externally and
+/// call `check_feature_support_levels`.
+pub fn check_feature_support(caps: DeviceCaps, feature: u32, mut data: [u8]) fails { D3d12TypeError } {
+    let size = data.len()
+    let t: u32 = 1
+    let f: u32 = 0
+    match feature {
+        // D3D12_OPTIONS
+        0 => {
+            need_size(feature, size, 60)?
+            let rovs: u32 = if caps.supports_raster_order_groups { 1 } else { 0 }
+            caps_put_words(mut data, 0, [
+                f,    // DoublePrecisionFloatShaderOps (Metal has no fp64)
+                f,    // OutputMergerLogicOp
+                2,    // MinPrecisionSupport: 16_BIT
+                0,    // TiledResourcesTier: NOT_SUPPORTED
+                3,    // ResourceBindingTier 3
+                f,    // PSSpecifiedStencilRefSupported
+                t,    // TypedUAVLoadAdditionalFormats
+                rovs, // ROVsSupported
+                0,    // ConservativeRasterizationTier
+                40,   // MaxGPUVirtualAddressBitsPerResource
+                f,    // StandardSwizzle64KBSupported
+                0,    // CrossNodeSharingTier
+                f,    // CrossAdapterRowMajorTextureSupported
+                t,    // VPAndRTArrayIndexFromAnyShaderFeedingRasterizer...
+                2,    // ResourceHeapTier 2
+            ])?
+        }
+        // ARCHITECTURE / ARCHITECTURE1 (NodeIndex is input)
+        1 | 16 => {
+            need_size(feature, size, if feature == 1 { 16 } else { 20 })?
+            let node = caps_rd32(data, 0)?
+            if node != 0 {
+                fail .InvalidNodeIndex { feature, node_index: node }
+            }
+            // NodeIndex, TileBasedRenderer (TBDR), UMA, CacheCoherentUMA (, IsolatedMMU)
+            caps_put_words(mut data, 0, [0, t, t, t])?
+            if feature == 16 {
+                caps_put_words(mut data, 16, [t])?
+            }
+        }
+        // FEATURE_LEVELS: {NumFeatureLevels, pad, const D3D_FEATURE_LEVEL*, MaxSupported}
+        2 => {
+            need_size(feature, size, 24)?
+            let n = caps_rd32(data, 0)?
+            let p = caps_rd64(data, 8)?
+            if n == 0 || p == 0 {
+                fail .EmptyFeatureLevels
+            }
+            fail .FeatureLevelsRequiresSlice
+        }
+        // FORMAT_SUPPORT {Format, Support1, Support2}
+        3 => {
+            need_size(feature, size, 12)?
+            let fmt = caps_rd32(data, 0)?
+            let (s1, s2) = format_support(fmt)
+            caps_put_words(mut data, 4, [s1, s2])?
+            if s1 == 0 {
+                fail .UnsupportedFeatureFormat { feature, format: fmt }
+            }
+        }
+        // MULTISAMPLE_QUALITY_LEVELS {Format, SampleCount, Flags, NumQualityLevels}
+        4 => {
+            need_size(feature, size, 16)?
+            let q = msaa_quality_levels(caps_rd32(data, 0)?, caps_rd32(data, 1)?)
+            caps_put_words(mut data, 12, [q])?
+        }
+        // FORMAT_INFO {Format, PlaneCount}
+        5 => {
+            need_size(feature, size, 8)?
+            let fmt = caps_rd32(data, 0)?
+            let fi = format_info(fmt)
+            if fi.planes == 0 {
+                fail .UnsupportedFeatureFormat { feature, format: fmt }
+            }
+            caps_put_words(mut data, 4, [fi.planes])?
+        }
+        // GPU_VIRTUAL_ADDRESS_SUPPORT
+        6 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 0, [40, 40])?
+        }
+        // SHADER_MODEL {HighestShaderModel} (in: highest the caller knows)
+        7 => {
+            need_size(feature, size, 4)?
+            let req = caps_rd32(data, 0)?
+            if req < SM_5_1 {
+                fail .UnsupportedShaderModel(req)
+            }
+            caps_put_words(mut data, 0, [std.num.min(req, SM_6_6)])?
+        }
+        // D3D12_OPTIONS1 {WaveOps, LaneMin, LaneMax, TotalLaneCount, ExpandedComputeResourceStates, Int64ShaderOps}
+        8 => {
+            need_size(feature, size, 24)?
+            caps_put_words(mut data, 0, [t, 32, 32, 32768, t, t])?
+        }
+        // PROTECTED_RESOURCE_SESSION_SUPPORT {NodeIndex, Support}
+        10 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 4, [0])?
+        }
+        // ROOT_SIGNATURE {HighestVersion} (in/out)
+        12 => {
+            need_size(feature, size, 4)?
+            let req = caps_rd32(data, 0)?
+            caps_put_words(mut data, 0, [std.num.min(req, RS_1_1)])?
+        }
+        // D3D12_OPTIONS2 {DepthBoundsTestSupported, ProgrammableSamplePositionsTier}
+        18 => {
+            need_size(feature, size, 8)?
+            let prog_tier = if caps.supports_programmable_sample_positions {
+                PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1
+            } else {
+                PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED
+            }
+            caps_put_words(mut data, 0, [f, prog_tier])?
+        }
+        // SHADER_CACHE {SupportFlags}
+        19 => {
+            need_size(feature, size, 4)?
+            caps_put_words(mut data, 0, [0])?
+        }
+        // COMMAND_QUEUE_PRIORITY {CommandListType, Priority, PriorityForTypeIsSupported}
+        20 => {
+            need_size(feature, size, 12)?
+            let prio = caps_rd32(data, 1)?
+            let ok: u32 = if prio == 0 || prio == 100 { 1 } else { 0 }
+            caps_put_words(mut data, 8, [ok])?
+        }
+        // D3D12_OPTIONS3
+        21 => {
+            need_size(feature, size, 20)?
+            caps_put_words(mut data, 0, [f, t, 0, 0, f])?
+        }
+        // EXISTING_HEAPS
+        22 => {
+            need_size(feature, size, 4)?
+            caps_put_words(mut data, 0, [f])?
+        }
+        // D3D12_OPTIONS4 {MSAA64KBAligned, SharedResourceCompatibilityTier, Native16BitShaderOps}
+        23 => {
+            need_size(feature, size, 12)?
+            caps_put_words(mut data, 0, [f, 0, t])?
+        }
+        // SERIALIZATION {NodeIndex, HeapSerializationTier}
+        24 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 4, [0])?
+        }
+        // CROSS_NODE
+        25 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 0, [0, f])?
+        }
+        // D3D12_OPTIONS5 {SRVOnlyTiledResourceTier3, RenderPassesTier, RaytracingTier}
+        27 => {
+            need_size(feature, size, 12)?
+            caps_put_words(mut data, 0, [f, 0, caps.raytracing_tier])?
+        }
+        // DISPLAYABLE
+        28 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 0, [f, 0])?
+        }
+        // D3D12_OPTIONS6: no VRS
+        30 => {
+            need_size(feature, size, 20)?
+            caps_put_words(mut data, 0, [f, f, 0, 0, f])?
+        }
+        // D3D12_OPTIONS7 {MeshShaderTier, SamplerFeedbackTier}
+        32 => {
+            need_size(feature, size, 8)?
+            let mesh_tier = if caps.mesh_shaders_enabled {
+                MESH_SHADER_TIER_1
+            } else {
+                MESH_SHADER_TIER_NOT_SUPPORTED
+            }
+            caps_put_words(mut data, 0, [mesh_tier, 0])?
+        }
+        // PROTECTED_RESOURCE_SESSION_TYPE_COUNT {NodeIndex, Count}
+        33 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 4, [0])?
+        }
+        // D3D12_OPTIONS8 {UnalignedBlockTexturesSupported}
+        36 => {
+            need_size(feature, size, 4)?
+            caps_put_words(mut data, 0, [f])?
+        }
+        // D3D12_OPTIONS9
+        37 => {
+            need_size(feature, size, 24)?
+            caps_put_words(mut data, 0, [f, f, f, f, f, 0])?
+        }
+        // D3D12_OPTIONS10
+        39 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 0, [f, f])?
+        }
+        // D3D12_OPTIONS11
+        40 => {
+            need_size(feature, size, 4)?
+            caps_put_words(mut data, 0, [f])?
+        }
+        // D3D12_OPTIONS12 {MSPrimitivesPipelineStatistic..., EnhancedBarriersSupported, RelaxedFormatCasting}
+        41 => {
+            need_size(feature, size, 12)?
+            caps_put_words(mut data, 0, [f, f, f])?
+        }
+        // D3D12_OPTIONS13
+        42 => {
+            need_size(feature, size, 24)?
+            caps_put_words(mut data, 0, [f, f, f, f, f, f])?
+        }
+        // D3D12_OPTIONS14
+        43 => {
+            need_size(feature, size, 12)?
+            caps_put_words(mut data, 0, [f, f, f])?
+        }
+        // D3D12_OPTIONS15 {TriangleFanSupported, DynamicIndexBufferStripCutSupported}
+        44 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 0, [f, f])?
+        }
+        // D3D12_OPTIONS16 {DynamicDepthBiasSupported, GPUUploadHeapSupported}
+        45 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 0, [f, f])?
+        }
+        // D3D12_OPTIONS17
+        46 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 0, [f, f])?
+        }
+        // D3D12_OPTIONS18 {RenderPassesValid}
+        47 => {
+            need_size(feature, size, 4)?
+            caps_put_words(mut data, 0, [f])?
+        }
+        // D3D12_OPTIONS19
+        48 => {
+            need_size(feature, size, 40)?
+            caps_put_words(mut data, 0, [f, 0, f, f, f, f, 2048, 2048, 1_000_000, f])?
+        }
+        // D3D12_OPTIONS20
+        49 => {
+            need_size(feature, size, 8)?
+            caps_put_words(mut data, 0, [f, 0])?
+        }
+        // PREDICATION / HARDWARE_COPY / TIGHT_ALIGNMENT
+        50 | 52 | 54 => {
+            need_size(feature, size, 4)?
+            caps_put_words(mut data, 0, [0])?
+        }
+        // D3D12_OPTIONS21 {WorkGraphsTier, ExecuteIndirectTier (1_0 = 10), SampleCmpGradientAndBias, ExtendedCommandInfo}
+        53 => {
+            need_size(feature, size, 16)?
+            caps_put_words(mut data, 0, [0, EXECUTE_INDIRECT_TIER_1_0, f, f])?
+        }
+        // D3D12_OPTIONS22
+        65 => {
+            need_size(feature, size, 16)?
+            caps_put_words(mut data, 0, [f, f, 0, 0])?
+        }
+        _ => fail .UnknownFeature(feature)
+    }
+}

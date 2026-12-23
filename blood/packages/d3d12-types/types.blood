@@ -1,0 +1,292 @@
+/// D3D12 structs with their Windows x64 C layout (identical on arm64 macOS
+/// because only fixed-width fields are used).
+namespace d3d12_types
+
+// `D3D12_RESOURCE_DIMENSION`
+pub const DIM_UNKNOWN: u32 = 0
+pub const DIM_BUFFER: u32 = 1
+pub const DIM_TEXTURE1D: u32 = 2
+pub const DIM_TEXTURE2D: u32 = 3
+pub const DIM_TEXTURE3D: u32 = 4
+
+// `D3D12_RESOURCE_FLAGS`
+pub const RESOURCE_FLAG_NONE: u32 = 0
+pub const RESOURCE_FLAG_ALLOW_RENDER_TARGET: u32 = 0x1
+pub const RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2
+pub const RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4
+pub const RESOURCE_FLAG_DENY_SHADER_RESOURCE: u32 = 0x8
+pub const RESOURCE_FLAG_ALLOW_CROSS_ADAPTER: u32 = 0x10
+pub const RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS: u32 = 0x20
+pub const RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x100
+
+// `D3D12_HEAP_TYPE`
+pub const HEAP_TYPE_DEFAULT: u32 = 1
+pub const HEAP_TYPE_UPLOAD: u32 = 2
+pub const HEAP_TYPE_READBACK: u32 = 3
+pub const HEAP_TYPE_CUSTOM: u32 = 4
+pub const HEAP_TYPE_GPU_UPLOAD: u32 = 5
+
+// `D3D12_CPU_PAGE_PROPERTY`
+pub const CPU_PAGE_PROPERTY_UNKNOWN: u32 = 0
+pub const CPU_PAGE_PROPERTY_NOT_AVAILABLE: u32 = 1
+pub const CPU_PAGE_PROPERTY_WRITE_COMBINE: u32 = 2
+pub const CPU_PAGE_PROPERTY_WRITE_BACK: u32 = 3
+
+// `D3D12_MEMORY_POOL`
+pub const MEMORY_POOL_UNKNOWN: u32 = 0
+pub const MEMORY_POOL_L0: u32 = 1
+pub const MEMORY_POOL_L1: u32 = 2
+
+// Expected C ABI struct byte sizes (verified against `std.mem.size_of` in tests).
+pub const RESOURCE_DESC_SIZE: u64 = 56
+pub const HEAP_PROPERTIES_SIZE: u64 = 20
+pub const HEAP_DESC_SIZE: u64 = 48
+pub const CLEAR_VALUE_SIZE: u64 = 20
+pub const ALLOCATION_INFO_SIZE: u64 = 16
+pub const ALLOCATION_INFO1_SIZE: u64 = 24
+pub const COMMAND_QUEUE_DESC_SIZE: u64 = 16
+pub const DESCRIPTOR_HEAP_DESC_SIZE: u64 = 16
+pub const RECT_SIZE: u64 = 16
+pub const VIEWPORT_SIZE: u64 = 24
+pub const RESOURCE_BARRIER_SIZE: u64 = 32
+
+/// `D3D12_RESOURCE_DESC` (56 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct ResourceDesc {
+    pub dimension: u32 = 0
+    pub alignment: u64 = 0
+    pub width: u64 = 0
+    pub height: u32 = 0
+    pub depth_or_array_size: u16 = 0
+    pub mip_levels: u16 = 0
+    pub format: u32 = 0
+    pub sample_count: u32 = 0
+    pub sample_quality: u32 = 0
+    pub layout: u32 = 0
+    pub flags: u32 = 0
+}
+
+pub fn ResourceDesc.default() -> ResourceDesc {
+    ResourceDesc {}
+}
+
+pub fn ResourceDesc.is_buffer(d: ResourceDesc) -> bool {
+    d.dimension == DIM_BUFFER
+}
+
+pub fn ResourceDesc.array_size(d: ResourceDesc) -> u32 {
+    if d.dimension == DIM_TEXTURE3D {
+        1
+    } else {
+        std.num.max(d.depth_or_array_size.to_u32(), 1)
+    }
+}
+
+pub fn ResourceDesc.depth(d: ResourceDesc) -> u32 {
+    if d.dimension == DIM_TEXTURE3D {
+        std.num.max(d.depth_or_array_size.to_u32(), 1)
+    } else {
+        1
+    }
+}
+
+/// Mip count with `0` resolved to the full chain (`1..=64`).
+pub fn ResourceDesc.resolved_mip_levels(d: ResourceDesc) -> u32 {
+    if d.mip_levels != 0u16 {
+        return d.mip_levels.to_u32()
+    }
+    let m = std.num.max(std.num.max(d.width, d.height.to_u64()), std.num.max(d.depth().to_u64(), 1))
+    (64u64 - std.u64.leading_zeros(m)).to_u32()
+}
+
+/// Total subresource count widened to `u64` (cannot overflow for any `u16` fields).
+pub fn ResourceDesc.subresource_count(d: ResourceDesc) -> u64 {
+    if d.is_buffer() {
+        return 1
+    }
+    let planes = std.num.max(format_info(d.format).planes, 1).to_u64()
+    d.resolved_mip_levels().to_u64() * d.array_size().to_u64() * planes
+}
+
+/// Total subresource count checked to fit in `u32` (D3D12 subresource index width).
+pub fn ResourceDesc.checked_subresource_count(d: ResourceDesc) -> u32 fails { D3d12TypeError } {
+    to_u32_checked(d.subresource_count())?
+}
+
+/// `D3D12_HEAP_PROPERTIES` (20 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct HeapProperties {
+    pub heap_type: u32 = 0
+    pub cpu_page_property: u32 = 0
+    pub memory_pool_preference: u32 = 0
+    pub creation_node_mask: u32 = 0
+    pub visible_node_mask: u32 = 0
+}
+
+pub fn HeapProperties.default() -> HeapProperties {
+    HeapProperties {}
+}
+
+/// CPU access mode of a heap.
+@derive(Copy, Eq, Hash, Show)
+pub enum CpuAccess {
+    None
+    WriteCombine
+    WriteBack
+}
+
+pub fn HeapProperties.cpu_access(h: HeapProperties) -> CpuAccess {
+    match h.heap_type {
+        HEAP_TYPE_UPLOAD | HEAP_TYPE_GPU_UPLOAD => .WriteCombine
+        HEAP_TYPE_READBACK => .WriteBack
+        HEAP_TYPE_CUSTOM => match h.cpu_page_property {
+            CPU_PAGE_PROPERTY_WRITE_COMBINE => .WriteCombine
+            CPU_PAGE_PROPERTY_WRITE_BACK => .WriteBack
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// `GetCustomHeapProperties` view of a standard heap type (UMA, cache coherent).
+pub fn HeapProperties.custom(h: HeapProperties) -> HeapProperties {
+    let (cpu, pool) = match h.heap_type {
+        HEAP_TYPE_DEFAULT => (CPU_PAGE_PROPERTY_NOT_AVAILABLE, MEMORY_POOL_L0)
+        HEAP_TYPE_UPLOAD | HEAP_TYPE_GPU_UPLOAD => (CPU_PAGE_PROPERTY_WRITE_COMBINE, MEMORY_POOL_L0)
+        HEAP_TYPE_READBACK => (CPU_PAGE_PROPERTY_WRITE_BACK, MEMORY_POOL_L0)
+        _ => (h.cpu_page_property, h.memory_pool_preference)
+    }
+    HeapProperties {
+        heap_type: HEAP_TYPE_CUSTOM
+        cpu_page_property: cpu
+        memory_pool_preference: pool
+        creation_node_mask: 1
+        visible_node_mask: 1
+    }
+}
+
+/// `D3D12_HEAP_DESC` (48 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct HeapDesc {
+    pub size_in_bytes: u64 = 0
+    pub properties: HeapProperties = HeapProperties {}
+    pub alignment: u64 = 0
+    pub flags: u32 = 0
+}
+
+pub fn HeapDesc.default() -> HeapDesc {
+    HeapDesc {}
+}
+
+/// `D3D12_CLEAR_VALUE` (20 bytes).
+@repr(C)
+@derive(Copy, Show)
+pub struct ClearValue {
+    pub format: u32 = 0
+    pub color: [f32; 4] = [0.0; 4]
+}
+
+pub fn ClearValue.default() -> ClearValue {
+    ClearValue {}
+}
+
+/// `D3D12_RESOURCE_ALLOCATION_INFO` (16 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct AllocationInfo {
+    pub size_in_bytes: u64 = 0
+    pub alignment: u64 = 0
+}
+
+pub fn AllocationInfo.default() -> AllocationInfo {
+    AllocationInfo {}
+}
+
+/// `D3D12_RESOURCE_ALLOCATION_INFO1` (24 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct AllocationInfo1 {
+    pub offset: u64 = 0
+    pub alignment: u64 = 0
+    pub size_in_bytes: u64 = 0
+}
+
+pub fn AllocationInfo1.default() -> AllocationInfo1 {
+    AllocationInfo1 {}
+}
+
+/// `D3D12_COMMAND_QUEUE_DESC` (16 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct CommandQueueDesc {
+    pub list_type: u32 = 0
+    pub priority: i32 = 0
+    pub flags: u32 = 0
+    pub node_mask: u32 = 0
+}
+
+pub fn CommandQueueDesc.default() -> CommandQueueDesc {
+    CommandQueueDesc {}
+}
+
+/// `D3D12_DESCRIPTOR_HEAP_DESC` (16 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct DescriptorHeapDesc {
+    pub heap_type: u32 = 0
+    pub num_descriptors: u32 = 0
+    pub flags: u32 = 0
+    pub node_mask: u32 = 0
+}
+
+pub fn DescriptorHeapDesc.default() -> DescriptorHeapDesc {
+    DescriptorHeapDesc {}
+}
+
+/// `D3D12_RECT` (16 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct Rect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+pub fn Rect.default() -> Rect {
+    Rect {}
+}
+
+/// `D3D12_VIEWPORT` (24 bytes).
+@repr(C)
+@derive(Copy, Show)
+pub struct Viewport {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub min_depth: f32 = 0.0
+    pub max_depth: f32 = 0.0
+}
+
+pub fn Viewport.default() -> Viewport {
+    Viewport {}
+}
+
+/// `D3D12_RESOURCE_BARRIER` (32 bytes): `barrier_type` @0, `flags` @4, union @8.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct ResourceBarrier {
+    pub barrier_type: u32 = 0
+    pub flags: u32 = 0
+    /// Transition: `pResource`, `Subresource`, `StateBefore | (StateAfter << 32)`.
+    /// Aliasing: `pResourceBefore`, `pResourceAfter`. UAV: `pResource`.
+    pub payload: [u64; 3] = [0; 3]
+}
+
+pub fn ResourceBarrier.default() -> ResourceBarrier {
+    ResourceBarrier {}
+}

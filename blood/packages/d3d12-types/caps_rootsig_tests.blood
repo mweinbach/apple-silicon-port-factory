@@ -1,0 +1,446 @@
+namespace d3d12_types
+
+// ---- Feature support caps (ported from caps.rs + edge cases) ---------------
+
+priv fn query_caps(caps: DeviceCaps, feature: u32, size: u64, init: [u32]) -> Vec<u32> fails { D3d12TypeError } {
+    let buf = Vec.zeroed_u8(size)
+    for i in 0u64..init.len() {
+        buf.put_u32_le(i * 4, init[i])
+    }
+    check_feature_support(caps, feature, mut buf)?
+    let words: Vec<u32> = Vec.with_capacity(size / 4)
+    for i in 0u64..(size / 4) {
+        words.push(std.bytes.load_u32_le(buf, i * 4))
+    }
+    words
+}
+
+priv fn assert_words(actual: [u32], expected: [u32]) needs { std.test.Asserts } {
+    assert actual.len() == expected.len()
+    for i in 0u64..expected.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn assert_caps_err<T>(res: Result<T, D3d12TypeError>, expected: D3d12TypeError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn check_caps_golden_table() needs { std.test.Asserts } fails { D3d12TypeError } {
+    let caps = DeviceCaps {
+        supports_raster_order_groups: true
+        supports_programmable_sample_positions: true
+        raytracing_tier: RAYTRACING_TIER_1_1
+        mesh_shaders_enabled: true
+    }
+    assert_words(
+        query_caps(caps, 0, 60, [])?,
+        [0, 0, 2, 0, 3, 0, 1, 1, 0, 40, 0, 0, 0, 1, 2],
+    )
+    assert_caps_err(
+        try query_caps(caps, 0, 0x38, []),
+        .InvalidFeatureDataSize { feature: 0, actual: 56, expected: 60 },
+    )
+    assert_words(query_caps(caps, 7, 4, [0x69])?, [0x66])
+    assert_words(query_caps(caps, 7, 4, [0x65])?, [0x65])
+    assert_words(query_caps(caps, 27, 12, [])?, [0, 0, 11])
+    assert_words(query_caps(caps, 30, 20, [])?, [0, 0, 0, 0, 0])
+    assert_words(query_caps(caps, 32, 8, [])?, [10, 0])
+    assert_words(query_caps(caps, 41, 12, [])?, [0, 0, 0])
+    assert_words(query_caps(caps, 65, 16, [])?, [0, 0, 0, 0])
+    assert_words(query_caps(caps, 12, 4, [3])?, [2])
+    assert_words(query_caps(caps, 16, 20, [0])?, [0, 1, 1, 1, 1])
+    assert_words(query_caps(caps, 5, 8, [45])?, [45, 2])
+    assert_caps_err(try query_caps(caps, 999, 4, []), .UnknownFeature(999))
+
+    // Toggle hardware-dependent DeviceCaps off.
+    let minimal = DeviceCaps {
+        supports_raster_order_groups: false
+        supports_programmable_sample_positions: false
+        raytracing_tier: RAYTRACING_TIER_NOT_SUPPORTED
+        mesh_shaders_enabled: false
+    }
+    assert_words(query_caps(minimal, 0, 60, [])?, [0, 0, 2, 0, 3, 0, 1, 0, 0, 40, 0, 0, 0, 1, 2])
+    assert_words(query_caps(minimal, 18, 8, [])?, [0, 0])
+    assert_words(query_caps(caps, 18, 8, [])?, [0, 1])
+    assert_words(query_caps(minimal, 27, 12, [])?, [0, 0, 0])
+    assert_words(query_caps(minimal, 32, 8, [])?, [0, 0])
+}
+
+test "caps golden feature table matches Rust expectations" {
+    assert_ok_unit(try check_caps_golden_table())
+}
+
+priv fn check_caps_remaining_features() needs { std.test.Asserts } fails { D3d12TypeError } {
+    let caps = DeviceCaps.default()
+    assert_words(query_caps(caps, 1, 16, [0])?, [0, 1, 1, 1])
+    assert_caps_err(try query_caps(caps, 1, 16, [1]), .InvalidNodeIndex { feature: 1, node_index: 1 })
+    assert_caps_err(try query_caps(caps, 16, 20, [2]), .InvalidNodeIndex { feature: 16, node_index: 2 })
+
+    let (s28, t28) = format_support(28)
+    assert_words(query_caps(caps, 3, 12, [28])?, [28, s28, t28])
+    // Unsupported format writes (0, 0) to data[4..12] and fails.
+    let fs_buf = Vec.zeroed_u8(12)
+    fs_buf.put_u32_le(0, 130)
+    fs_buf.put_u32_le(4, 0xDEAD)
+    fs_buf.put_u32_le(8, 0xBEEF)
+    assert_caps_err(
+        try check_feature_support(caps, 3, mut fs_buf),
+        .UnsupportedFeatureFormat { feature: 3, format: 130 },
+    )
+    assert std.bytes.load_u32_le(fs_buf, 4) == 0 && std.bytes.load_u32_le(fs_buf, 8) == 0
+
+    assert_words(query_caps(caps, 4, 16, [28, 4, 0])?, [28, 4, 0, 1])
+    assert_words(query_caps(caps, 4, 16, [28, 8, 0])?, [28, 8, 0, 0])
+    assert_caps_err(try query_caps(caps, 5, 8, [0]), .UnsupportedFeatureFormat { feature: 5, format: 0 })
+    assert_caps_err(try query_caps(caps, 5, 8, [130]), .UnsupportedFeatureFormat { feature: 5, format: 130 })
+
+    assert_words(query_caps(caps, 6, 8, [])?, [40, 40])
+    assert_caps_err(try query_caps(caps, 7, 4, [0x50]), .UnsupportedShaderModel(0x50))
+    assert_words(query_caps(caps, 8, 24, [])?, [1, 32, 32, 32768, 1, 1])
+    assert_words(query_caps(caps, 10, 8, [0, 99])?, [0, 0])
+    assert_words(query_caps(caps, 19, 4, [7])?, [0])
+    assert_words(query_caps(caps, 20, 12, [0, 0])?, [0, 0, 1])
+    assert_words(query_caps(caps, 20, 12, [0, 100])?, [0, 100, 1])
+    assert_words(query_caps(caps, 20, 12, [0, 10000])?, [0, 10000, 0])
+    assert_words(query_caps(caps, 21, 20, [])?, [0, 1, 0, 0, 0])
+    assert_words(query_caps(caps, 22, 4, [])?, [0])
+    assert_words(query_caps(caps, 23, 12, [])?, [0, 0, 1])
+    assert_words(query_caps(caps, 24, 8, [])?, [0, 0])
+    assert_words(query_caps(caps, 25, 8, [])?, [0, 0])
+    assert_words(query_caps(caps, 28, 8, [])?, [0, 0])
+    assert_words(query_caps(caps, 33, 8, [])?, [0, 0])
+    assert_words(query_caps(caps, 36, 4, [])?, [0])
+    assert_words(query_caps(caps, 37, 24, [])?, [0, 0, 0, 0, 0, 0])
+    assert_words(query_caps(caps, 39, 8, [])?, [0, 0])
+    assert_words(query_caps(caps, 40, 4, [])?, [0])
+    assert_words(query_caps(caps, 42, 24, [])?, [0, 0, 0, 0, 0, 0])
+    assert_words(query_caps(caps, 43, 12, [])?, [0, 0, 0])
+    assert_words(query_caps(caps, 44, 8, [])?, [0, 0])
+    assert_words(query_caps(caps, 45, 8, [])?, [0, 0])
+    assert_words(query_caps(caps, 46, 8, [])?, [0, 0])
+    assert_words(query_caps(caps, 47, 4, [])?, [0])
+    assert_words(query_caps(caps, 48, 40, [])?, [0, 0, 0, 0, 0, 0, 2048, 2048, 1_000_000, 0])
+    assert_words(query_caps(caps, 49, 8, [])?, [0, 0])
+    assert_words(query_caps(caps, 50, 4, [])?, [0])
+    assert_words(query_caps(caps, 52, 4, [])?, [0])
+    assert_words(query_caps(caps, 53, 16, [])?, [0, 10, 0, 0])
+    assert_words(query_caps(caps, 54, 4, [])?, [0])
+
+    assert feature_name(0) == "D3D12_OPTIONS"
+    assert feature_name(41) == "D3D12_OPTIONS8..20"
+    assert feature_name(65) == "D3D12_OPTIONS22"
+    assert feature_name(1234) == "?"
+}
+
+test "caps remaining feature IDs and validation errors" {
+    assert_ok_unit(try check_caps_remaining_features())
+}
+
+priv fn check_caps_feature_levels() needs { std.test.Asserts } fails { D3d12TypeError } {
+    let caps = DeviceCaps.default()
+    let levels: [u32; 4] = [0xB000, 0xC000, 0xC100, 0xC200]
+    assert check_feature_levels(levels)? == 0xC100
+    assert_caps_err(try check_feature_levels([]), .EmptyFeatureLevels)
+    assert_caps_err(try check_feature_levels([0xC200]), .NoSupportedFeatureLevel)
+    assert_caps_err(try check_feature_levels([0]), .NoSupportedFeatureLevel)
+
+    let buf = Vec.zeroed_u8(24)
+    buf.put_u32_le(0, 4)
+    buf.put_u64_le(8, 0x1000)
+    // Pure check_feature_support refuses to dereference the raw pointer.
+    assert_caps_err(try check_feature_support(caps, 2, mut buf), .FeatureLevelsRequiresSlice)
+    // Null pointer / zero count report EmptyFeatureLevels.
+    assert_caps_err(try query_caps(caps, 2, 24, [0, 0, 0x1000, 0]), .EmptyFeatureLevels)
+    assert_caps_err(try query_caps(caps, 2, 24, [4, 0, 0, 0]), .EmptyFeatureLevels)
+
+    // Count mismatch.
+    assert_caps_err(
+        try check_feature_support_levels(mut buf, [0xB000, 0xC000]),
+        .FeatureLevelsCountMismatch { header_count: 4, slice_len: 2 },
+    )
+    // Success populates bytes 16..20.
+    check_feature_support_levels(mut buf, levels)?
+    assert std.bytes.load_u32_le(buf, 16) == 0xC100
+}
+
+test "caps feature levels pure slice entry points" {
+    assert_ok_unit(try check_caps_feature_levels())
+}
+
+// ---- Root signature descriptor decoding (ported from rootsig.rs) -----------
+
+priv fn push_align8(mut b: Vec<u8>) {
+    while (b.len() & 7) != 0 {
+        b.push(0)
+    }
+}
+
+priv fn alloc_at(mut b: Vec<u8>, base: u64) -> u64 {
+    push_align8(mut b)
+    base + b.len()
+}
+
+priv fn push_range1(mut b: Vec<u8>, ty: u32, num: u32, base_reg: u32, space: u32, flags: u32, off: u32) {
+    b.push_u32_le(ty)
+    b.push_u32_le(num)
+    b.push_u32_le(base_reg)
+    b.push_u32_le(space)
+    b.push_u32_le(flags)
+    b.push_u32_le(off)
+}
+
+priv fn push_range0(mut b: Vec<u8>, ty: u32, num: u32, base_reg: u32, space: u32, off: u32) {
+    b.push_u32_le(ty)
+    b.push_u32_le(num)
+    b.push_u32_le(base_reg)
+    b.push_u32_le(space)
+    b.push_u32_le(off)
+}
+
+priv fn push_param(mut b: Vec<u8>, ty: u32, a: u64, b_word: u64, vis: u32) {
+    b.push_u32_le(ty)
+    b.push_u32_le(0)
+    b.push_u64_le(a)
+    b.push_u64_le(b_word)
+    b.push_u32_le(vis)
+    b.push_u32_le(0)
+}
+
+priv fn push_desc(mut b: Vec<u8>, np: u32, params: u64, ns: u32, samplers: u64, flags: u32) {
+    b.push_u32_le(np)
+    b.push_u32_le(0)
+    b.push_u64_le(params)
+    b.push_u32_le(ns)
+    b.push_u32_le(0)
+    b.push_u64_le(samplers)
+    b.push_u32_le(flags)
+    b.push_u32_le(0)
+}
+
+priv fn check_versioned_1_1_round_trip() needs { std.test.Asserts } fails { D3d12TypeError } {
+    let base: u64 = 0x1000
+    let mem: Vec<u8> = []
+
+    let ranges_addr = alloc_at(mut mem, base)
+    push_range1(mut mem, 0, 4, 0, 0, 0, 0)
+    push_range1(mut mem, 1, 1, 2, 1, 2, 0xFFFF_FFFF)
+
+    let params_addr = alloc_at(mut mem, base)
+    push_param(mut mem, 0, 2, ranges_addr, 0)
+    push_param(mut mem, 1, 3, 8, 5)
+    push_param(mut mem, 2, 1, 0, 0)
+
+    let ver_addr = alloc_at(mut mem, base)
+    mem.push_u32_le(2) // V1_1
+    mem.push_u32_le(0)
+    push_desc(mut mem, 3, params_addr, 0, 0, 1)
+
+    let d = root_sig_from_versioned_slice(mem, base, ver_addr)?
+    assert d.parameters.len() == 3
+    match d.parameters[0].kind {
+        .DescriptorTable(r) => {
+            assert r.len() == 2
+            assert r[1].range_type == .Uav
+            assert r[1].register_space == 1
+            assert r[1].flags == 2
+        }
+        _ => assert false
+    }
+    assert d.parameters[1].kind == .Constants { shader_register: 3, register_space: 0, num_32bit_values: 8 }
+    assert d.parameters[1].visibility == 5
+    match (try d.to_blob()) {
+        .Ok(blob) => match (try dxbc_core.RootSignatureDesc.from_blob(blob)) {
+            .Ok(back) => assert back == d
+            .Err(_) => assert false
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "versioned 1.1 root signature round trips through RTS0 blob" {
+    assert_ok_unit(try check_versioned_1_1_round_trip())
+}
+
+priv fn check_rootsig_v10_and_v12() needs { std.test.Asserts } fails { D3d12TypeError } {
+    let base: u64 = 0x2000
+    let mem: Vec<u8> = []
+
+    let r_addr = alloc_at(mut mem, base)
+    push_range0(mut mem, 0, 2, 0, 0, 0) // SRV -> default 0x3
+    push_range0(mut mem, 3, 1, 1, 2, 4) // Sampler -> default 0x1
+
+    let p_addr = alloc_at(mut mem, base)
+    push_param(mut mem, 0, 2, r_addr, 0)
+    push_param(mut mem, 3, 5u64 | (2u64 << 32), 0, 1) // SRV root descriptor -> default 0x2
+    push_param(mut mem, 4, 6u64 | (3u64 << 32), 0, 2) // UAV root descriptor -> default 0x2
+
+    let s_addr = alloc_at(mut mem, base)
+    // One 52-byte v1.0 static sampler.
+    mem.push_u32_le(0x15)
+    mem.push_u32_le(1)
+    mem.push_u32_le(2)
+    mem.push_u32_le(3)
+    mem.push_u32_le(std.f32.to_bits(-0.5))
+    mem.push_u32_le(8)
+    mem.push_u32_le(4)
+    mem.push_u32_le(1)
+    mem.push_u32_le(std.f32.to_bits(0.0))
+    mem.push_u32_le(std.f32.to_bits(12.5))
+    mem.push_u32_le(7)
+    mem.push_u32_le(0)
+    mem.push_u32_le(5)
+
+    let d_addr = alloc_at(mut mem, base)
+    push_desc(mut mem, 3, p_addr, 1, s_addr, 0x1)
+
+    let d = root_sig_from_slice(mem, base, .V1_0, d_addr)?
+    if d.parameters[0].kind is .DescriptorTable(rs) {
+        assert rs[0].flags == dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+        assert rs[1].flags == dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_SAMPLER
+        assert rs[1].offset_in_descriptors_from_table_start == 4
+    } else {
+        assert false
+    }
+    assert d.parameters[1].kind == .Descriptor(.Srv, dxbc_core.RootDescriptor {
+        shader_register: 5, register_space: 2, flags: dxbc_core.ROOT_DESCRIPTOR_V1_0_DEFAULT
+    })
+    assert d.parameters[2].kind == .Descriptor(.Uav, dxbc_core.RootDescriptor {
+        shader_register: 6, register_space: 3, flags: dxbc_core.ROOT_DESCRIPTOR_V1_0_DEFAULT
+    })
+    assert d.static_samplers.len() == 1
+    assert d.static_samplers[0].mip_lod_bias == -0.5f32
+    assert d.static_samplers[0].max_lod == 12.5f32
+    assert d.static_samplers[0].flags == 0
+
+    // v1.2 static sampler reads 56 bytes including flags @52.
+    let s12_addr = alloc_at(mut mem, base)
+    for _ in 0u64..13u64 {
+        mem.push_u32_le(0)
+    }
+    mem.push_u32_le(dxbc_core.SAMPLER_FLAG_UINT_BORDER_COLOR)
+    let v12_addr = alloc_at(mut mem, base)
+    mem.push_u32_le(3)
+    mem.push_u32_le(0)
+    push_desc(mut mem, 0, 0, 1, s12_addr, 0)
+    let d12 = root_sig_from_versioned_slice(mem, base, v12_addr)?
+    assert d12.version == .V1_2
+    assert d12.static_samplers.len() == 1
+    assert d12.static_samplers[0].flags == dxbc_core.SAMPLER_FLAG_UINT_BORDER_COLOR
+}
+
+test "root signature v1.0 defaults and v1.2 static samplers" {
+    assert_ok_unit(try check_rootsig_v10_and_v12())
+}
+
+@derive(Copy)
+priv struct ZeroBackedSlice {
+    priv base_addr: u64
+    priv data: [u8]
+}
+
+impl MemoryReader for ZeroBackedSlice {
+    fn read_at(mem: ZeroBackedSlice, addr: u64, mut dst: [u8]) fails { D3d12TypeError } {
+        let len = dst.len()
+        let _ = try { port_bytes.checked_add_u64(addr, len)? } catch {
+            _ => fail .MemoryAddressOverflow { addr, offset: len }
+        }
+        for i in 0u64..len {
+            let a = addr + i
+            if a >= mem.base_addr && a - mem.base_addr < mem.data.len() {
+                dst[i] = mem.data[a - mem.base_addr]
+            } else {
+                dst[i] = 0
+            }
+        }
+    }
+}
+
+test "root signature decoder rejects malformed pointers, versions, counts, and bounds" {
+    let base: u64 = 0x1000
+    let mem: Vec<u8> = []
+    assert_caps_err(try root_sig_from_slice(mem, base, .V1_1, 0), .NullRootSignature)
+    assert_caps_err(try root_sig_from_versioned_slice(mem, base, 0), .NullRootSignature)
+
+    // Unknown version 4.
+    let bad_ver = alloc_at(mut mem, base)
+    mem.push_u32_le(4)
+    assert_caps_err(try root_sig_from_versioned_slice(mem, base, bad_ver), .UnknownRootSignatureVersion(4))
+
+    // Null parameter array with np == 1.
+    let null_p = alloc_at(mut mem, base)
+    push_desc(mut mem, 1, 0, 0, 0, 0)
+    assert_caps_err(try root_sig_from_slice(mem, base, .V1_1, null_p), .NullRootSignatureArray)
+
+    // Null sampler array with ns == 1.
+    let null_s = alloc_at(mut mem, base)
+    push_desc(mut mem, 0, 0, 1, 0, 0)
+    assert_caps_err(try root_sig_from_slice(mem, base, .V1_1, null_s), .NullRootSignatureArray)
+
+    // Implausible parameter count and cumulative aliased descriptor-range count.
+    let huge_p = alloc_at(mut mem, base)
+    push_desc(mut mem, 70000, base, 0, 0, 0)
+    assert_caps_err(try root_sig_from_slice(mem, base, .V1_1, huge_p), .ImplausibleRootSignatureCount)
+    let p_huge_r = alloc_at(mut mem, base)
+    push_param(mut mem, 0, 70000, base, 0)
+    let d_huge_r = alloc_at(mut mem, base)
+    push_desc(mut mem, 1, p_huge_r, 0, 0, 0)
+    assert_caps_err(try root_sig_from_slice(mem, base, .V1_1, d_huge_r), .ImplausibleRootSignatureCount)
+    let p_alias = alloc_at(mut mem, base)
+    push_param(mut mem, 0, 40000, 0x10000, 0)
+    push_param(mut mem, 0, 40000, 0x10000, 0)
+    let d_alias = alloc_at(mut mem, base)
+    push_desc(mut mem, 2, p_alias, 0, 0, 0)
+    let zmem = ZeroBackedSlice { base_addr: base, data: mem.view_of() }
+    assert_caps_err(try root_sig_from_mem(zmem, .V1_1, d_alias), .ImplausibleRootSignatureCount)
+
+    // Null descriptor ranges array.
+    let p_null_r = alloc_at(mut mem, base)
+    push_param(mut mem, 0, 1, 0, 0)
+    let d_null_r = alloc_at(mut mem, base)
+    push_desc(mut mem, 1, p_null_r, 0, 0, 0)
+    assert_caps_err(try root_sig_from_slice(mem, base, .V1_1, d_null_r), .NullDescriptorRanges(0))
+
+    // Unknown parameter type 9.
+    let p_bad_ty = alloc_at(mut mem, base)
+    push_param(mut mem, 9, 0, 0, 0)
+    let d_bad_ty = alloc_at(mut mem, base)
+    push_desc(mut mem, 1, p_bad_ty, 0, 0, 0)
+    assert_caps_err(try root_sig_from_slice(mem, base, .V1_1, d_bad_ty), .UnknownRootParameterType { param: 0, param_type: 9 })
+
+    // Unknown range type 4.
+    let r_bad = alloc_at(mut mem, base)
+    push_range1(mut mem, 4, 1, 0, 0, 0, 0)
+    let p_bad_r = alloc_at(mut mem, base)
+    push_param(mut mem, 0, 1, r_bad, 0)
+    let d_bad_r = alloc_at(mut mem, base)
+    push_desc(mut mem, 1, p_bad_r, 0, 0, 0)
+    assert_caps_err(
+        try root_sig_from_slice(mem, base, .V1_1, d_bad_r),
+        .UnknownDescriptorRangeType { param: 0, range: 0, range_type: 4 },
+    )
+
+    // Out-of-bounds and address overflow.
+    assert_caps_err(try root_sig_from_slice(mem, base, .V1_1, 0x800), .MemoryOutOfBounds { addr: 0x800, len: 40 })
+    assert_caps_err(
+        try root_sig_from_slice(mem, base, .V1_1, std.u64.MAX - 4),
+        .MemoryAddressOverflow { addr: std.u64.MAX - 4, offset: 40 },
+    )
+    let p_ovf = alloc_at(mut mem, base)
+    push_desc(mut mem, 2, std.u64.MAX - 16, 0, 0, 0)
+    assert_caps_err(
+        try root_sig_from_slice(mem, base, .V1_1, p_ovf),
+        .MemoryAddressOverflow { addr: std.u64.MAX - 16, offset: 64 },
+    )
+
+    // Empty descriptor with null arrays succeeds.
+    let empty = alloc_at(mut mem, base)
+    push_desc(mut mem, 0, 0, 0, 0, 0)
+    match (try root_sig_from_slice(mem, base, .V1_1, empty)) {
+        .Ok(d) => assert d.parameters.is_empty() && d.static_samplers.is_empty()
+        .Err(_) => assert false
+    }
+}

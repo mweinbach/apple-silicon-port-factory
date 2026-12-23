@@ -1,0 +1,276 @@
+/// Pure decoding of Windows x64 in-memory D3D12 root signature descriptions
+/// (`D3D12_ROOT_SIGNATURE_DESC`, `D3D12_VERSIONED_ROOT_SIGNATURE_DESC`) into
+/// `dxbc_core.RootSignatureDesc`.
+///
+/// x64 layouts (pointers 8 bytes, unions 8-aligned):
+/// - `ROOT_SIGNATURE_DESC{,1,2}`: `NumParameters` @0, `pParameters` @8,
+///   `NumStaticSamplers` @16, `pStaticSamplers` @24, `Flags` @32 (40 bytes).
+/// - `ROOT_PARAMETER{,1}`: `ParameterType` @0, union @8, `ShaderVisibility` @24
+///   (32 bytes). Table = `{NumDescriptorRanges @8, pDescriptorRanges @16}`;
+///   constants = `{reg @8, space @12, num @16}`;
+///   descriptor = `{reg @8, space @12 (, flags @16)}`.
+/// - `DESCRIPTOR_RANGE` 20 bytes / `DESCRIPTOR_RANGE1` 24 bytes (+`Flags` @16).
+/// - `STATIC_SAMPLER_DESC` 52 bytes / `STATIC_SAMPLER_DESC1` 56 bytes (+`Flags` @52).
+/// - `VERSIONED_ROOT_SIGNATURE_DESC`: `Version` @0, `desc` @8 (48 bytes).
+namespace d3d12_types
+
+pub const ROOT_SIG_DESC_SIZE: u64 = 40
+pub const VERSIONED_ROOT_SIG_DESC_SIZE: u64 = 48
+pub const ROOT_PARAMETER_SIZE: u64 = 32
+pub const DESCRIPTOR_RANGE_V1_0_SIZE: u64 = 20
+pub const DESCRIPTOR_RANGE_V1_1_SIZE: u64 = 24
+pub const STATIC_SAMPLER_V1_0_SIZE: u64 = 52
+pub const STATIC_SAMPLER_V1_2_SIZE: u64 = 56
+
+/// Upper bound on parameter, sampler, and total descriptor-range counts (matches
+/// `dxbc_core` and prevents unbounded allocation on malformed inputs).
+pub const MAX_ROOT_SIG_ITEMS: u64 = 65536
+
+/// Abstract address-space reader used to decode pointer-linked x64 D3D12
+/// descriptors without FFI or raw pointer dereferences.
+pub trait MemoryReader {
+    /// Fill `dst` with bytes starting at virtual address `addr`, failing with
+    /// `D3d12TypeError` if out of bounds or if `addr + dst.len()` overflows.
+    fn read_at(mem: Self, addr: u64, mut dst: [u8]) fails { D3d12TypeError }
+}
+
+/// Borrowed byte slice mapped at an arbitrary base virtual address.
+@derive(Copy)
+pub struct SliceMemory {
+    priv base_addr: u64
+    priv data: [u8]
+}
+
+/// Map `data` starting at virtual address `base_addr`.
+pub fn SliceMemory.new(base_addr: u64, data: [u8]) -> SliceMemory from { data } {
+    SliceMemory { base_addr, data }
+}
+
+impl MemoryReader for SliceMemory {
+    fn read_at(mem: SliceMemory, addr: u64, mut dst: [u8]) fails { D3d12TypeError } {
+        let len = dst.len()
+        let _ = try { port_bytes.checked_add_u64(addr, len)? } catch {
+            _ => fail .MemoryAddressOverflow { addr, offset: len }
+        }
+        if addr < mem.base_addr {
+            fail .MemoryOutOfBounds { addr, len }
+        }
+        let rel = addr - mem.base_addr
+        let end = try { port_bytes.checked_add_u64(rel, len)? } catch {
+            _ => fail .MemoryAddressOverflow { addr, offset: len }
+        }
+        if end > mem.data.len() {
+            fail .MemoryOutOfBounds { addr, len }
+        }
+        if len > 0 {
+            let _ = std.slice.copy_bytes(mut dst, mem.data[rel..end])
+        }
+    }
+}
+
+priv fn addr_add(addr: u64, offset: u64) -> u64 fails { D3d12TypeError } {
+    try { port_bytes.checked_add_u64(addr, offset)? } catch {
+        _ => fail .MemoryAddressOverflow { addr, offset }
+    }
+}
+
+priv fn addr_elem(base: u64, index: u64, stride: u64) -> u64 fails { D3d12TypeError } {
+    let off = mul_u64(index, stride)?
+    addr_add(base, off)?
+}
+
+priv fn load_f32_le(buf: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(buf, off))
+}
+
+/// Parse a `D3D12_ROOT_SIGNATURE_DESC{,1,2}` at `addr` of version `version`
+/// via `reader`.
+pub fn root_sig_from_mem<R: MemoryReader>(
+    reader: R,
+    version: dxbc_core.RootSignatureVersion,
+    addr: u64,
+) -> dxbc_core.RootSignatureDesc fails { D3d12TypeError } {
+    if addr == 0 {
+        fail .NullRootSignature
+    }
+    let hdr: [u8; 40] = [0; 40]
+    reader.read_at(addr, mut hdr)?
+    let v10 = version == .V1_0
+    let np = std.bytes.load_u32_le(hdr, 0).to_u64()
+    let params_addr = std.bytes.load_u64_le(hdr, 8)
+    let ns = std.bytes.load_u32_le(hdr, 16).to_u64()
+    let samplers_addr = std.bytes.load_u64_le(hdr, 24)
+    let flags = std.bytes.load_u32_le(hdr, 32)
+    if (np > 0 && params_addr == 0) || (ns > 0 && samplers_addr == 0) {
+        fail .NullRootSignatureArray
+    }
+    if np > MAX_ROOT_SIG_ITEMS || ns > MAX_ROOT_SIG_ITEMS {
+        fail .ImplausibleRootSignatureCount
+    }
+    if np > 0 {
+        let pspan = mul_u64(np, ROOT_PARAMETER_SIZE)?
+        let _ = addr_add(params_addr, pspan)?
+    }
+    let sstride = if version == .V1_2 { STATIC_SAMPLER_V1_2_SIZE } else { STATIC_SAMPLER_V1_0_SIZE }
+    if ns > 0 {
+        let sspan = mul_u64(ns, sstride)?
+        let _ = addr_add(samplers_addr, sspan)?
+    }
+    let parameters: Vec<dxbc_core.RootParameter> = Vec.with_capacity(std.num.min(np, 64))
+    let total_ranges: u64 = 0
+    for i in 0u64..np {
+        let rp_addr = addr_elem(params_addr, i, ROOT_PARAMETER_SIZE)?
+        let rp: [u8; 32] = [0; 32]
+        reader.read_at(rp_addr, mut rp)?
+        let ty = std.bytes.load_u32_le(rp, 0)
+        let visibility = std.bytes.load_u32_le(rp, 24)
+        let kind: dxbc_core.RootParameterKind = match ty {
+            0 => {
+                let nr = std.bytes.load_u32_le(rp, 8).to_u64()
+                let ranges_addr = std.bytes.load_u64_le(rp, 16)
+                if nr > 0 && ranges_addr == 0 {
+                    fail .NullDescriptorRanges(i)
+                }
+                total_ranges = add_u64(total_ranges, nr)?
+                if total_ranges > MAX_ROOT_SIG_ITEMS {
+                    fail .ImplausibleRootSignatureCount
+                }
+                let rstride = if v10 { DESCRIPTOR_RANGE_V1_0_SIZE } else { DESCRIPTOR_RANGE_V1_1_SIZE }
+                if nr > 0 {
+                    let rspan = mul_u64(nr, rstride)?
+                    let _ = addr_add(ranges_addr, rspan)?
+                }
+                let ranges: Vec<dxbc_core.DescriptorRange> = Vec.with_capacity(std.num.min(nr, 64))
+                for r in 0u64..nr {
+                    let r_addr = addr_elem(ranges_addr, r, rstride)?
+                    let d: [u8; 24] = [0; 24]
+                    let rflags: u32 = 0
+                    let off: u32 = 0
+                    if v10 {
+                        let d20: [u8; 20] = [0; 20]
+                        reader.read_at(r_addr, mut d20)?
+                        let _ = std.slice.copy_bytes(mut d, d20)
+                    } else {
+                        reader.read_at(r_addr, mut d)?
+                    }
+                    let rt = std.bytes.load_u32_le(d, 0)
+                    let .Some(range_type) = dxbc_core.DescriptorRangeType.from_raw(rt) else {
+                        fail .UnknownDescriptorRangeType { param: i, range: r, range_type: rt }
+                    }
+                    if v10 {
+                        rflags = if range_type == .Sampler {
+                            dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_SAMPLER
+                        } else {
+                            dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+                        }
+                        off = std.bytes.load_u32_le(d, 16)
+                    } else {
+                        rflags = std.bytes.load_u32_le(d, 16)
+                        off = std.bytes.load_u32_le(d, 20)
+                    }
+                    ranges.push(dxbc_core.DescriptorRange {
+                        range_type
+                        num_descriptors: std.bytes.load_u32_le(d, 4)
+                        base_shader_register: std.bytes.load_u32_le(d, 8)
+                        register_space: std.bytes.load_u32_le(d, 12)
+                        flags: rflags
+                        offset_in_descriptors_from_table_start: off
+                    })
+                }
+                .DescriptorTable(ranges)
+            }
+            1 => .Constants {
+                shader_register: std.bytes.load_u32_le(rp, 8)
+                register_space: std.bytes.load_u32_le(rp, 12)
+                num_32bit_values: std.bytes.load_u32_le(rp, 16)
+            }
+            2 | 3 | 4 => {
+                let dkind: dxbc_core.RootDescriptorKind = match ty {
+                    2 => .Cbv
+                    3 => .Srv
+                    _ => .Uav
+                }
+                let dflags = if v10 {
+                    dxbc_core.ROOT_DESCRIPTOR_V1_0_DEFAULT
+                } else {
+                    std.bytes.load_u32_le(rp, 16)
+                }
+                .Descriptor(dkind, dxbc_core.RootDescriptor {
+                    shader_register: std.bytes.load_u32_le(rp, 8)
+                    register_space: std.bytes.load_u32_le(rp, 12)
+                    flags: dflags
+                })
+            }
+            _ => fail .UnknownRootParameterType { param: i, param_type: ty }
+        }
+        parameters.push(dxbc_core.RootParameter { kind, visibility })
+    }
+    let static_samplers: Vec<dxbc_core.StaticSampler> = Vec.with_capacity(std.num.min(ns, 64))
+    for i in 0u64..ns {
+        let s_addr = addr_elem(samplers_addr, i, sstride)?
+        let s: [u8; 56] = [0; 56]
+        if sstride == STATIC_SAMPLER_V1_2_SIZE {
+            reader.read_at(s_addr, mut s)?
+        } else {
+            let s52: [u8; 52] = [0; 52]
+            reader.read_at(s_addr, mut s52)?
+            let _ = std.slice.copy_bytes(mut s, s52)
+        }
+        static_samplers.push(dxbc_core.StaticSampler {
+            filter: std.bytes.load_u32_le(s, 0)
+            address_u: std.bytes.load_u32_le(s, 4)
+            address_v: std.bytes.load_u32_le(s, 8)
+            address_w: std.bytes.load_u32_le(s, 12)
+            mip_lod_bias: load_f32_le(s, 16)
+            max_anisotropy: std.bytes.load_u32_le(s, 20)
+            comparison_func: std.bytes.load_u32_le(s, 24)
+            border_color: std.bytes.load_u32_le(s, 28)
+            min_lod: load_f32_le(s, 32)
+            max_lod: load_f32_le(s, 36)
+            shader_register: std.bytes.load_u32_le(s, 40)
+            register_space: std.bytes.load_u32_le(s, 44)
+            visibility: std.bytes.load_u32_le(s, 48)
+            flags: if sstride == STATIC_SAMPLER_V1_2_SIZE { std.bytes.load_u32_le(s, 52) } else { 0 }
+        })
+    }
+    dxbc_core.RootSignatureDesc { version, parameters, static_samplers, flags }
+}
+
+/// Parse a `D3D12_VERSIONED_ROOT_SIGNATURE_DESC` at `addr` via `reader`.
+pub fn root_sig_from_versioned<R: MemoryReader>(
+    reader: R,
+    addr: u64,
+) -> dxbc_core.RootSignatureDesc fails { D3d12TypeError } {
+    if addr == 0 {
+        fail .NullRootSignature
+    }
+    let vbuf: [u8; 4] = [0; 4]
+    reader.read_at(addr, mut vbuf)?
+    let raw = std.bytes.load_u32_le(vbuf, 0)
+    let .Some(version) = dxbc_core.RootSignatureVersion.from_raw(raw) else {
+        fail .UnknownRootSignatureVersion(raw)
+    }
+    let desc_addr = addr_add(addr, 8)?
+    root_sig_from_mem(reader, version, desc_addr)?
+}
+
+/// Convenience wrapper decoding `D3D12_ROOT_SIGNATURE_DESC{,1,2}` from a byte
+/// slice mapped at `base_addr`.
+pub fn root_sig_from_slice(
+    data: [u8],
+    base_addr: u64,
+    version: dxbc_core.RootSignatureVersion,
+    addr: u64,
+) -> dxbc_core.RootSignatureDesc fails { D3d12TypeError } {
+    root_sig_from_mem(SliceMemory.new(base_addr, data), version, addr)?
+}
+
+/// Convenience wrapper decoding `D3D12_VERSIONED_ROOT_SIGNATURE_DESC` from a
+/// byte slice mapped at `base_addr`.
+pub fn root_sig_from_versioned_slice(
+    data: [u8],
+    base_addr: u64,
+    addr: u64,
+) -> dxbc_core.RootSignatureDesc fails { D3d12TypeError } {
+    root_sig_from_versioned(SliceMemory.new(base_addr, data), addr)?
+}

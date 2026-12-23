@@ -1,0 +1,216 @@
+/// Primitive topology and index format translation:
+/// - `D3D_PRIMITIVE_TOPOLOGY` (`IASetPrimitiveTopology`) -> raw `MTLPrimitiveType`,
+///   noting adjacency, fan, and patch cases Metal cannot draw directly.
+/// - `D3D12_PRIMITIVE_TOPOLOGY_TYPE` (PSO) -> raw `MTLPrimitiveTopologyClass`
+///   and `shader_types.InputTopology`.
+/// - DXGI index formats -> raw `MTLIndexType` and runtime IR index type
+///   (reusing `dxbc_core.metal_index_type_to_ir`).
+/// - Strip-cut (primitive restart) compatibility and assembled primitive counts.
+namespace d3d12_types
+
+// `D3D_PRIMITIVE_TOPOLOGY` values.
+pub const TOPO_UNDEFINED: u32 = 0
+pub const TOPO_POINTLIST: u32 = 1
+pub const TOPO_LINELIST: u32 = 2
+pub const TOPO_LINESTRIP: u32 = 3
+pub const TOPO_TRIANGLELIST: u32 = 4
+pub const TOPO_TRIANGLESTRIP: u32 = 5
+pub const TOPO_TRIANGLEFAN: u32 = 6
+pub const TOPO_LINELIST_ADJ: u32 = 10
+pub const TOPO_LINESTRIP_ADJ: u32 = 11
+pub const TOPO_TRIANGLELIST_ADJ: u32 = 12
+pub const TOPO_TRIANGLESTRIP_ADJ: u32 = 13
+/// `D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST`; N control points = `32 + N`.
+pub const TOPO_PATCHLIST_1: u32 = 33
+pub const TOPO_PATCHLIST_32: u32 = 64
+
+// `D3D12_PRIMITIVE_TOPOLOGY_TYPE` values.
+pub const TOPO_TYPE_UNDEFINED: u32 = 0
+pub const TOPO_TYPE_POINT: u32 = 1
+pub const TOPO_TYPE_LINE: u32 = 2
+pub const TOPO_TYPE_TRIANGLE: u32 = 3
+pub const TOPO_TYPE_PATCH: u32 = 4
+
+// `D3D12_INDEX_BUFFER_STRIP_CUT_VALUE` values.
+pub const STRIP_CUT_DISABLED: u32 = 0
+pub const STRIP_CUT_0XFFFF: u32 = 1
+pub const STRIP_CUT_0XFFFFFFFF: u32 = 2
+
+/// How a draw with a given `D3D_PRIMITIVE_TOPOLOGY` maps to Metal.
+@derive(Copy, Eq, Hash, Show)
+pub struct Topology {
+    /// Raw `MTLPrimitiveType` (`PRIMITIVE_*`). `.None` for patch lists and `UNDEFINED`.
+    pub primitive: Option<u32>
+    /// Raw `MTLPrimitiveTopologyClass` (`TOPOLOGY_*`) compatible with this draw.
+    pub primitive_class: u32
+    /// True for `*_ADJ` topologies; `primitive` holds the non-adjacency equivalent.
+    pub adjacency: bool
+    /// True for triangle fans, which require index rewriting to a triangle list.
+    pub fan: bool
+    /// Control points per patch for patch lists (`0` otherwise).
+    pub patch_control_points: u32
+}
+
+/// True for strip topologies, where the strip-cut value matters.
+pub fn Topology.is_strip(t: Topology) -> bool {
+    t.primitive is .Some(PRIMITIVE_LINE_STRIP) | .Some(PRIMITIVE_TRIANGLE_STRIP)
+}
+
+/// True when the draw can be issued as-is (no adjacency, fan, or patch handling).
+pub fn Topology.is_native(t: Topology) -> bool {
+    t.primitive.is_some() && !t.adjacency && !t.fan
+}
+
+priv fn mk_topo(primitive: Option<u32>, primitive_class: u32, adjacency: bool, fan: bool) -> Topology {
+    Topology { primitive, primitive_class, adjacency, fan, patch_control_points: 0 }
+}
+
+/// Translate `D3D_PRIMITIVE_TOPOLOGY`. Returns `.None` for unknown values.
+pub fn topology(t: u32) -> Option<Topology> {
+    if t >= TOPO_PATCHLIST_1 && t <= TOPO_PATCHLIST_32 {
+        return .Some(Topology {
+            primitive: .None
+            primitive_class: TOPOLOGY_UNSPECIFIED
+            adjacency: false
+            fan: false
+            patch_control_points: t - TOPO_PATCHLIST_1 + 1
+        })
+    }
+    let res = match t {
+        TOPO_UNDEFINED => mk_topo(.None, TOPOLOGY_UNSPECIFIED, false, false)
+        TOPO_POINTLIST => mk_topo(.Some(PRIMITIVE_POINT), TOPOLOGY_POINT, false, false)
+        TOPO_LINELIST => mk_topo(.Some(PRIMITIVE_LINE), TOPOLOGY_LINE, false, false)
+        TOPO_LINESTRIP => mk_topo(.Some(PRIMITIVE_LINE_STRIP), TOPOLOGY_LINE, false, false)
+        TOPO_TRIANGLELIST => mk_topo(.Some(PRIMITIVE_TRIANGLE), TOPOLOGY_TRIANGLE, false, false)
+        TOPO_TRIANGLESTRIP => mk_topo(.Some(PRIMITIVE_TRIANGLE_STRIP), TOPOLOGY_TRIANGLE, false, false)
+        TOPO_TRIANGLEFAN => mk_topo(.Some(PRIMITIVE_TRIANGLE), TOPOLOGY_TRIANGLE, false, true)
+        TOPO_LINELIST_ADJ => mk_topo(.Some(PRIMITIVE_LINE), TOPOLOGY_LINE, true, false)
+        TOPO_LINESTRIP_ADJ => mk_topo(.Some(PRIMITIVE_LINE_STRIP), TOPOLOGY_LINE, true, false)
+        TOPO_TRIANGLELIST_ADJ => mk_topo(.Some(PRIMITIVE_TRIANGLE), TOPOLOGY_TRIANGLE, true, false)
+        TOPO_TRIANGLESTRIP_ADJ => mk_topo(.Some(PRIMITIVE_TRIANGLE_STRIP), TOPOLOGY_TRIANGLE, true, false)
+        _ => return .None
+    }
+    .Some(res)
+}
+
+/// `D3D12_PRIMITIVE_TOPOLOGY_TYPE` -> raw `MTLPrimitiveTopologyClass`.
+/// `PATCH` maps to `TOPOLOGY_UNSPECIFIED` because tessellation emulation builds
+/// its own pipelines.
+pub fn topology_class(ty: u32) -> u32 {
+    match ty {
+        TOPO_TYPE_POINT => TOPOLOGY_POINT
+        TOPO_TYPE_LINE => TOPOLOGY_LINE
+        TOPO_TYPE_TRIANGLE => TOPOLOGY_TRIANGLE
+        _ => TOPOLOGY_UNSPECIFIED
+    }
+}
+
+/// `D3D12_PRIMITIVE_TOPOLOGY_TYPE` -> `shader_types.InputTopology`.
+pub fn input_topology(ty: u32) -> shader_types.InputTopology {
+    match ty {
+        TOPO_TYPE_POINT => .Point
+        TOPO_TYPE_LINE => .Line
+        TOPO_TYPE_TRIANGLE => .Triangle
+        TOPO_TYPE_PATCH => .Patch
+        _ => .Undefined
+    }
+}
+
+/// True when draw topology `t` is legal with a PSO of topology type `ty`,
+/// following D3D12's compatibility rule.
+pub fn topology_compatible(t: u32, ty: u32) -> bool {
+    let .Some(tp) = topology(t) else { return false }
+    if ty == TOPO_TYPE_PATCH {
+        return tp.patch_control_points > 0
+    }
+    if tp.patch_control_points > 0 {
+        return false
+    }
+    tp.primitive_class == topology_class(ty) && ty != TOPO_TYPE_UNDEFINED
+}
+
+/// `IRRuntimePrimitiveType` (`RuntimeDrawInfo.primitive_topology` for geometry
+/// and tessellation emulation). Triangle strip with adjacency and triangle fan
+/// have no direct runtime primitive type (`.None`); patch lists map to `3`
+/// (triangle, matching `metal_irconverter_runtime.h`).
+pub fn ir_primitive_type(t: u32) -> Option<u8> {
+    if t >= TOPO_PATCHLIST_1 && t <= TOPO_PATCHLIST_32 {
+        return .Some(3)
+    }
+    let v: u8 = match t {
+        TOPO_POINTLIST => 0
+        TOPO_LINELIST => 1
+        TOPO_LINESTRIP => 2
+        TOPO_TRIANGLELIST => 3
+        TOPO_TRIANGLESTRIP => 4
+        TOPO_LINELIST_ADJ => 5
+        TOPO_TRIANGLELIST_ADJ => 6
+        TOPO_LINESTRIP_ADJ => 7
+        _ => return .None
+    }
+    .Some(v)
+}
+
+/// An index buffer format (`D3D12_INDEX_BUFFER_VIEW::Format`).
+@derive(Copy, Eq, Hash, Show)
+pub struct IndexFormat {
+    /// Raw `MTLIndexType` (`INDEX_TYPE_UINT16` or `INDEX_TYPE_UINT32`).
+    pub mtl: u32
+    /// Bytes per index.
+    pub size: u32
+    /// Value bound at the converter's uniforms bind point (`IRMetalIndexToIRIndex`).
+    pub ir: u16
+    /// All-ones restart value Metal always applies to strips.
+    pub restart: u32
+}
+
+/// `DXGI_FORMAT_R16_UINT` (57) / `R32_UINT` (42) -> `IndexFormat`; anything else -> `.None`.
+pub fn index_format(dxgi: u32) -> Option<IndexFormat> {
+    let (mtl, size, restart) = match dxgi {
+        57 => (INDEX_TYPE_UINT16, 2u32, 0xFFFFu32)
+        42 => (INDEX_TYPE_UINT32, 4u32, 0xFFFF_FFFFu32)
+        _ => return .None
+    }
+    .Some(IndexFormat {
+        mtl
+        size
+        ir: dxbc_core.metal_index_type_to_ir(mtl.to_u64())
+        restart
+    })
+}
+
+/// True when Metal's unconditional all-ones strip restart matches D3D12's
+/// `IBStripCutValue` behavior for the given index format and draw topology.
+pub fn strip_cut_matches(strip_cut_value: u32, index_dxgi: u32, t: u32) -> bool {
+    let .Some(tp) = topology(t) else { return false }
+    if !tp.is_strip() {
+        return true
+    }
+    match (strip_cut_value, index_dxgi) {
+        (STRIP_CUT_0XFFFF, 57) | (STRIP_CUT_0XFFFFFFFF, 42) => true
+        _ => false
+    }
+}
+
+/// Number of input-assembler primitives assembled from `vertex_count` vertices
+/// for `D3D_PRIMITIVE_TOPOLOGY`.
+pub fn primitive_count(topo: u32, vertex_count: u32) -> u64 {
+    let v = vertex_count.to_u64()
+    if topo >= TOPO_PATCHLIST_1 && topo <= TOPO_PATCHLIST_32 {
+        let cp = (topo - TOPO_PATCHLIST_1 + 1).to_u64()
+        return v / cp
+    }
+    match topo {
+        TOPO_POINTLIST => v
+        TOPO_LINELIST => v / 2
+        TOPO_LINESTRIP => std.u64.saturating_sub(v, 1)
+        TOPO_TRIANGLELIST => v / 3
+        TOPO_TRIANGLESTRIP | TOPO_TRIANGLEFAN => std.u64.saturating_sub(v, 2)
+        TOPO_LINELIST_ADJ => v / 4
+        TOPO_LINESTRIP_ADJ => std.u64.saturating_sub(v, 3)
+        TOPO_TRIANGLELIST_ADJ => v / 6
+        // Six vertices for the first triangle, then two per additional triangle.
+        TOPO_TRIANGLESTRIP_ADJ => std.u64.saturating_sub(v, 4) / 2
+        _ => 0
+    }
+}

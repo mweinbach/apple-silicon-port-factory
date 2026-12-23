@@ -1,0 +1,451 @@
+/// `DXGI_FORMAT` -> Metal pixel format table plus the D3D12 format queries
+/// (`FORMAT_SUPPORT`, `FORMAT_INFO`, `MULTISAMPLE_QUALITY_LEVELS`) derived
+/// from it.
+///
+/// Substitutions (Apple GPUs have no 24-bit depth):
+/// - `D24_UNORM_S8_UINT`, `R24G8_TYPELESS`, `R24_UNORM_X8_TYPELESS` ->
+///   `PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8`; `X24_TYPELESS_G8_UINT` ->
+///   `PIXEL_FORMAT_X32_STENCIL8`.
+/// - `D32_FLOAT_S8X24_UINT` family -> `DEPTH32_FLOAT_STENCIL8` / `X32_STENCIL8`.
+/// - `B8G8R8X8_*` -> `BGRA8*` (alpha must be forced to 1 by view swizzle).
+/// - `R32G32B32_*` have no texture format: buffers / vertex data only.
+namespace d3d12_types
+
+/// Number of indexed entries in the `DXGI_FORMAT` table (`0..=99`).
+pub const FORMAT_TABLE_LEN: u32 = 100
+
+/// Numeric class of a format's channels.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FormatNum {
+    Typeless
+    Float
+    Unorm
+    Snorm
+    Uint
+    Sint
+    Srgb
+    Depth
+    DepthStencil
+    Stencil
+    Video
+}
+
+/// Static metadata for a `DXGI_FORMAT` entry.
+@derive(Eq, Show)
+pub struct FormatInfo {
+    pub dxgi: u32
+    pub name: str
+    /// Raw `MTLPixelFormat` numeric value for textures (`PIXEL_FORMAT_INVALID` = none).
+    pub mtl: u32
+    /// Bytes per element (per 4x4 block for block-compressed formats).
+    pub bytes: u32
+    /// Block width in texels (`1`, `4` for BC formats, `2` for 4:2:2, `8` for `R1_UNORM`).
+    pub block_w: u32
+    /// Block height in texels (`1`, or `4` for BC formats).
+    pub block_h: u32
+    pub num: FormatNum
+    /// D3D12 plane count (`2` for depth+stencil formats, `0` for unknown/video).
+    pub planes: u32
+    /// Per-channel bits of the widest channel (for capability heuristics).
+    pub chan_bits: u32
+    pub channels: u32
+}
+
+pub fn FormatInfo.is_bc(f: FormatInfo) -> bool {
+    f.block_w == 4
+}
+
+pub fn FormatInfo.is_depth_stencil(f: FormatInfo) -> bool {
+    f.num is .Depth | .DepthStencil | .Stencil
+}
+
+pub fn FormatInfo.has_stencil(f: FormatInfo) -> bool {
+    f.num is .DepthStencil | .Stencil
+}
+
+priv fn mk_fmt(
+    dxgi: u32,
+    name: str,
+    mtl: u32,
+    bytes: u32,
+    block_w: u32,
+    block_h: u32,
+    num: FormatNum,
+    planes: u32,
+    chan_bits: u32,
+    channels: u32,
+) -> FormatInfo {
+    FormatInfo { dxgi, name: name.clone(), mtl, bytes, block_w, block_h, num, planes, chan_bits, channels }
+}
+
+priv fn unknown_format_info() -> FormatInfo {
+    mk_fmt(0, "UNKNOWN", PIXEL_FORMAT_INVALID, 0, 1, 1, .Video, 0, 0, 0)
+}
+
+/// Format info for a `DXGI_FORMAT` value. Values outside `0..=99` (video /
+/// unknown formats) return an entry with `planes == 0` and `num == .Video`.
+pub fn format_info(dxgi: u32) -> FormatInfo {
+    match dxgi {
+        0 => mk_fmt(0, "UNKNOWN", PIXEL_FORMAT_INVALID, 0, 1, 1, .Typeless, 0, 0, 0)
+        1 => mk_fmt(1, "R32G32B32A32_TYPELESS", PIXEL_FORMAT_RGBA32_FLOAT, 16, 1, 1, .Typeless, 1, 32, 4)
+        2 => mk_fmt(2, "R32G32B32A32_FLOAT", PIXEL_FORMAT_RGBA32_FLOAT, 16, 1, 1, .Float, 1, 32, 4)
+        3 => mk_fmt(3, "R32G32B32A32_UINT", PIXEL_FORMAT_RGBA32_UINT, 16, 1, 1, .Uint, 1, 32, 4)
+        4 => mk_fmt(4, "R32G32B32A32_SINT", PIXEL_FORMAT_RGBA32_SINT, 16, 1, 1, .Sint, 1, 32, 4)
+        5 => mk_fmt(5, "R32G32B32_TYPELESS", PIXEL_FORMAT_INVALID, 12, 1, 1, .Typeless, 1, 32, 3)
+        6 => mk_fmt(6, "R32G32B32_FLOAT", PIXEL_FORMAT_INVALID, 12, 1, 1, .Float, 1, 32, 3)
+        7 => mk_fmt(7, "R32G32B32_UINT", PIXEL_FORMAT_INVALID, 12, 1, 1, .Uint, 1, 32, 3)
+        8 => mk_fmt(8, "R32G32B32_SINT", PIXEL_FORMAT_INVALID, 12, 1, 1, .Sint, 1, 32, 3)
+        9 => mk_fmt(9, "R16G16B16A16_TYPELESS", PIXEL_FORMAT_RGBA16_FLOAT, 8, 1, 1, .Typeless, 1, 16, 4)
+        10 => mk_fmt(10, "R16G16B16A16_FLOAT", PIXEL_FORMAT_RGBA16_FLOAT, 8, 1, 1, .Float, 1, 16, 4)
+        11 => mk_fmt(11, "R16G16B16A16_UNORM", PIXEL_FORMAT_RGBA16_UNORM, 8, 1, 1, .Unorm, 1, 16, 4)
+        12 => mk_fmt(12, "R16G16B16A16_UINT", PIXEL_FORMAT_RGBA16_UINT, 8, 1, 1, .Uint, 1, 16, 4)
+        13 => mk_fmt(13, "R16G16B16A16_SNORM", PIXEL_FORMAT_RGBA16_SNORM, 8, 1, 1, .Snorm, 1, 16, 4)
+        14 => mk_fmt(14, "R16G16B16A16_SINT", PIXEL_FORMAT_RGBA16_SINT, 8, 1, 1, .Sint, 1, 16, 4)
+        15 => mk_fmt(15, "R32G32_TYPELESS", PIXEL_FORMAT_RG32_FLOAT, 8, 1, 1, .Typeless, 1, 32, 2)
+        16 => mk_fmt(16, "R32G32_FLOAT", PIXEL_FORMAT_RG32_FLOAT, 8, 1, 1, .Float, 1, 32, 2)
+        17 => mk_fmt(17, "R32G32_UINT", PIXEL_FORMAT_RG32_UINT, 8, 1, 1, .Uint, 1, 32, 2)
+        18 => mk_fmt(18, "R32G32_SINT", PIXEL_FORMAT_RG32_SINT, 8, 1, 1, .Sint, 1, 32, 2)
+        19 => mk_fmt(19, "R32G8X24_TYPELESS", PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, 8, 1, 1, .DepthStencil, 2, 32, 2)
+        20 => mk_fmt(20, "D32_FLOAT_S8X24_UINT", PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, 8, 1, 1, .DepthStencil, 2, 32, 2)
+        21 => mk_fmt(21, "R32_FLOAT_X8X24_TYPELESS", PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, 8, 1, 1, .DepthStencil, 2, 32, 2)
+        22 => mk_fmt(22, "X32_TYPELESS_G8X24_UINT", PIXEL_FORMAT_X32_STENCIL8, 8, 1, 1, .Stencil, 2, 32, 2)
+        23 => mk_fmt(23, "R10G10B10A2_TYPELESS", PIXEL_FORMAT_RGB10A2_UNORM, 4, 1, 1, .Typeless, 1, 10, 4)
+        24 => mk_fmt(24, "R10G10B10A2_UNORM", PIXEL_FORMAT_RGB10A2_UNORM, 4, 1, 1, .Unorm, 1, 10, 4)
+        25 => mk_fmt(25, "R10G10B10A2_UINT", PIXEL_FORMAT_RGB10A2_UINT, 4, 1, 1, .Uint, 1, 10, 4)
+        26 => mk_fmt(26, "R11G11B10_FLOAT", PIXEL_FORMAT_RG11B10_FLOAT, 4, 1, 1, .Float, 1, 11, 3)
+        27 => mk_fmt(27, "R8G8B8A8_TYPELESS", PIXEL_FORMAT_RGBA8_UNORM, 4, 1, 1, .Typeless, 1, 8, 4)
+        28 => mk_fmt(28, "R8G8B8A8_UNORM", PIXEL_FORMAT_RGBA8_UNORM, 4, 1, 1, .Unorm, 1, 8, 4)
+        29 => mk_fmt(29, "R8G8B8A8_UNORM_SRGB", PIXEL_FORMAT_RGBA8_UNORM_SRGB, 4, 1, 1, .Srgb, 1, 8, 4)
+        30 => mk_fmt(30, "R8G8B8A8_UINT", PIXEL_FORMAT_RGBA8_UINT, 4, 1, 1, .Uint, 1, 8, 4)
+        31 => mk_fmt(31, "R8G8B8A8_SNORM", PIXEL_FORMAT_RGBA8_SNORM, 4, 1, 1, .Snorm, 1, 8, 4)
+        32 => mk_fmt(32, "R8G8B8A8_SINT", PIXEL_FORMAT_RGBA8_SINT, 4, 1, 1, .Sint, 1, 8, 4)
+        33 => mk_fmt(33, "R16G16_TYPELESS", PIXEL_FORMAT_RG16_FLOAT, 4, 1, 1, .Typeless, 1, 16, 2)
+        34 => mk_fmt(34, "R16G16_FLOAT", PIXEL_FORMAT_RG16_FLOAT, 4, 1, 1, .Float, 1, 16, 2)
+        35 => mk_fmt(35, "R16G16_UNORM", PIXEL_FORMAT_RG16_UNORM, 4, 1, 1, .Unorm, 1, 16, 2)
+        36 => mk_fmt(36, "R16G16_UINT", PIXEL_FORMAT_RG16_UINT, 4, 1, 1, .Uint, 1, 16, 2)
+        37 => mk_fmt(37, "R16G16_SNORM", PIXEL_FORMAT_RG16_SNORM, 4, 1, 1, .Snorm, 1, 16, 2)
+        38 => mk_fmt(38, "R16G16_SINT", PIXEL_FORMAT_RG16_SINT, 4, 1, 1, .Sint, 1, 16, 2)
+        39 => mk_fmt(39, "R32_TYPELESS", PIXEL_FORMAT_R32_FLOAT, 4, 1, 1, .Typeless, 1, 32, 1)
+        40 => mk_fmt(40, "D32_FLOAT", PIXEL_FORMAT_DEPTH32_FLOAT, 4, 1, 1, .Depth, 1, 32, 1)
+        41 => mk_fmt(41, "R32_FLOAT", PIXEL_FORMAT_R32_FLOAT, 4, 1, 1, .Float, 1, 32, 1)
+        42 => mk_fmt(42, "R32_UINT", PIXEL_FORMAT_R32_UINT, 4, 1, 1, .Uint, 1, 32, 1)
+        43 => mk_fmt(43, "R32_SINT", PIXEL_FORMAT_R32_SINT, 4, 1, 1, .Sint, 1, 32, 1)
+        44 => mk_fmt(44, "R24G8_TYPELESS", PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, 4, 1, 1, .DepthStencil, 2, 24, 2)
+        45 => mk_fmt(45, "D24_UNORM_S8_UINT", PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, 4, 1, 1, .DepthStencil, 2, 24, 2)
+        46 => mk_fmt(46, "R24_UNORM_X8_TYPELESS", PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, 4, 1, 1, .DepthStencil, 2, 24, 2)
+        47 => mk_fmt(47, "X24_TYPELESS_G8_UINT", PIXEL_FORMAT_X32_STENCIL8, 4, 1, 1, .Stencil, 2, 24, 2)
+        48 => mk_fmt(48, "R8G8_TYPELESS", PIXEL_FORMAT_RG8_UNORM, 2, 1, 1, .Typeless, 1, 8, 2)
+        49 => mk_fmt(49, "R8G8_UNORM", PIXEL_FORMAT_RG8_UNORM, 2, 1, 1, .Unorm, 1, 8, 2)
+        50 => mk_fmt(50, "R8G8_UINT", PIXEL_FORMAT_RG8_UINT, 2, 1, 1, .Uint, 1, 8, 2)
+        51 => mk_fmt(51, "R8G8_SNORM", PIXEL_FORMAT_RG8_SNORM, 2, 1, 1, .Snorm, 1, 8, 2)
+        52 => mk_fmt(52, "R8G8_SINT", PIXEL_FORMAT_RG8_SINT, 2, 1, 1, .Sint, 1, 8, 2)
+        53 => mk_fmt(53, "R16_TYPELESS", PIXEL_FORMAT_R16_FLOAT, 2, 1, 1, .Typeless, 1, 16, 1)
+        54 => mk_fmt(54, "R16_FLOAT", PIXEL_FORMAT_R16_FLOAT, 2, 1, 1, .Float, 1, 16, 1)
+        55 => mk_fmt(55, "D16_UNORM", PIXEL_FORMAT_DEPTH16_UNORM, 2, 1, 1, .Depth, 1, 16, 1)
+        56 => mk_fmt(56, "R16_UNORM", PIXEL_FORMAT_R16_UNORM, 2, 1, 1, .Unorm, 1, 16, 1)
+        57 => mk_fmt(57, "R16_UINT", PIXEL_FORMAT_R16_UINT, 2, 1, 1, .Uint, 1, 16, 1)
+        58 => mk_fmt(58, "R16_SNORM", PIXEL_FORMAT_R16_SNORM, 2, 1, 1, .Snorm, 1, 16, 1)
+        59 => mk_fmt(59, "R16_SINT", PIXEL_FORMAT_R16_SINT, 2, 1, 1, .Sint, 1, 16, 1)
+        60 => mk_fmt(60, "R8_TYPELESS", PIXEL_FORMAT_R8_UNORM, 1, 1, 1, .Typeless, 1, 8, 1)
+        61 => mk_fmt(61, "R8_UNORM", PIXEL_FORMAT_R8_UNORM, 1, 1, 1, .Unorm, 1, 8, 1)
+        62 => mk_fmt(62, "R8_UINT", PIXEL_FORMAT_R8_UINT, 1, 1, 1, .Uint, 1, 8, 1)
+        63 => mk_fmt(63, "R8_SNORM", PIXEL_FORMAT_R8_SNORM, 1, 1, 1, .Snorm, 1, 8, 1)
+        64 => mk_fmt(64, "R8_SINT", PIXEL_FORMAT_R8_SINT, 1, 1, 1, .Sint, 1, 8, 1)
+        65 => mk_fmt(65, "A8_UNORM", PIXEL_FORMAT_A8_UNORM, 1, 1, 1, .Unorm, 1, 8, 1)
+        66 => mk_fmt(66, "R1_UNORM", PIXEL_FORMAT_INVALID, 1, 8, 1, .Unorm, 1, 1, 1)
+        67 => mk_fmt(67, "R9G9B9E5_SHAREDEXP", PIXEL_FORMAT_RGB9E5_FLOAT, 4, 1, 1, .Float, 1, 9, 3)
+        68 => mk_fmt(68, "R8G8_B8G8_UNORM", PIXEL_FORMAT_INVALID, 4, 2, 1, .Unorm, 1, 8, 3)
+        69 => mk_fmt(69, "G8R8_G8B8_UNORM", PIXEL_FORMAT_INVALID, 4, 2, 1, .Unorm, 1, 8, 3)
+        70 => mk_fmt(70, "BC1_TYPELESS", PIXEL_FORMAT_BC1_RGBA, 8, 4, 4, .Typeless, 1, 8, 4)
+        71 => mk_fmt(71, "BC1_UNORM", PIXEL_FORMAT_BC1_RGBA, 8, 4, 4, .Unorm, 1, 8, 4)
+        72 => mk_fmt(72, "BC1_UNORM_SRGB", PIXEL_FORMAT_BC1_RGBA_SRGB, 8, 4, 4, .Srgb, 1, 8, 4)
+        73 => mk_fmt(73, "BC2_TYPELESS", PIXEL_FORMAT_BC2_RGBA, 16, 4, 4, .Typeless, 1, 8, 4)
+        74 => mk_fmt(74, "BC2_UNORM", PIXEL_FORMAT_BC2_RGBA, 16, 4, 4, .Unorm, 1, 8, 4)
+        75 => mk_fmt(75, "BC2_UNORM_SRGB", PIXEL_FORMAT_BC2_RGBA_SRGB, 16, 4, 4, .Srgb, 1, 8, 4)
+        76 => mk_fmt(76, "BC3_TYPELESS", PIXEL_FORMAT_BC3_RGBA, 16, 4, 4, .Typeless, 1, 8, 4)
+        77 => mk_fmt(77, "BC3_UNORM", PIXEL_FORMAT_BC3_RGBA, 16, 4, 4, .Unorm, 1, 8, 4)
+        78 => mk_fmt(78, "BC3_UNORM_SRGB", PIXEL_FORMAT_BC3_RGBA_SRGB, 16, 4, 4, .Srgb, 1, 8, 4)
+        79 => mk_fmt(79, "BC4_TYPELESS", PIXEL_FORMAT_BC4_R_UNORM, 8, 4, 4, .Typeless, 1, 8, 1)
+        80 => mk_fmt(80, "BC4_UNORM", PIXEL_FORMAT_BC4_R_UNORM, 8, 4, 4, .Unorm, 1, 8, 1)
+        81 => mk_fmt(81, "BC4_SNORM", PIXEL_FORMAT_BC4_R_SNORM, 8, 4, 4, .Snorm, 1, 8, 1)
+        82 => mk_fmt(82, "BC5_TYPELESS", PIXEL_FORMAT_BC5_RG_UNORM, 16, 4, 4, .Typeless, 1, 8, 2)
+        83 => mk_fmt(83, "BC5_UNORM", PIXEL_FORMAT_BC5_RG_UNORM, 16, 4, 4, .Unorm, 1, 8, 2)
+        84 => mk_fmt(84, "BC5_SNORM", PIXEL_FORMAT_BC5_RG_SNORM, 16, 4, 4, .Snorm, 1, 8, 2)
+        85 => mk_fmt(85, "B5G6R5_UNORM", PIXEL_FORMAT_B5G6R5_UNORM, 2, 1, 1, .Unorm, 1, 6, 3)
+        86 => mk_fmt(86, "B5G5R5A1_UNORM", PIXEL_FORMAT_BGR5A1_UNORM, 2, 1, 1, .Unorm, 1, 5, 4)
+        87 => mk_fmt(87, "B8G8R8A8_UNORM", PIXEL_FORMAT_BGRA8_UNORM, 4, 1, 1, .Unorm, 1, 8, 4)
+        88 => mk_fmt(88, "B8G8R8X8_UNORM", PIXEL_FORMAT_BGRA8_UNORM, 4, 1, 1, .Unorm, 1, 8, 3)
+        89 => mk_fmt(89, "R10G10B10_XR_BIAS_A2_UNORM", PIXEL_FORMAT_INVALID, 4, 1, 1, .Unorm, 1, 10, 4)
+        90 => mk_fmt(90, "B8G8R8A8_TYPELESS", PIXEL_FORMAT_BGRA8_UNORM, 4, 1, 1, .Typeless, 1, 8, 4)
+        91 => mk_fmt(91, "B8G8R8A8_UNORM_SRGB", PIXEL_FORMAT_BGRA8_UNORM_SRGB, 4, 1, 1, .Srgb, 1, 8, 4)
+        92 => mk_fmt(92, "B8G8R8X8_TYPELESS", PIXEL_FORMAT_BGRA8_UNORM, 4, 1, 1, .Typeless, 1, 8, 3)
+        93 => mk_fmt(93, "B8G8R8X8_UNORM_SRGB", PIXEL_FORMAT_BGRA8_UNORM_SRGB, 4, 1, 1, .Srgb, 1, 8, 3)
+        94 => mk_fmt(94, "BC6H_TYPELESS", PIXEL_FORMAT_BC6H_RGB_UFLOAT, 16, 4, 4, .Typeless, 1, 16, 3)
+        95 => mk_fmt(95, "BC6H_UF16", PIXEL_FORMAT_BC6H_RGB_UFLOAT, 16, 4, 4, .Float, 1, 16, 3)
+        96 => mk_fmt(96, "BC6H_SF16", PIXEL_FORMAT_BC6H_RGB_FLOAT, 16, 4, 4, .Float, 1, 16, 3)
+        97 => mk_fmt(97, "BC7_TYPELESS", PIXEL_FORMAT_BC7_RGBA_UNORM, 16, 4, 4, .Typeless, 1, 8, 4)
+        98 => mk_fmt(98, "BC7_UNORM", PIXEL_FORMAT_BC7_RGBA_UNORM, 16, 4, 4, .Unorm, 1, 8, 4)
+        99 => mk_fmt(99, "BC7_UNORM_SRGB", PIXEL_FORMAT_BC7_RGBA_UNORM_SRGB, 16, 4, 4, .Srgb, 1, 8, 4)
+        _ => unknown_format_info()
+    }
+}
+
+/// The first typed (non-typeless) DXGI format stored as raw Metal pixel format `mtl`.
+pub fn typed_for_mtl(mtl: u32) -> Option<FormatInfo> {
+    if mtl == PIXEL_FORMAT_INVALID {
+        return .None
+    }
+    for i in 0u32..FORMAT_TABLE_LEN {
+        let f = format_info(i)
+        if f.mtl == mtl && f.num != .Typeless {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+/// Display name of a `DXGI_FORMAT` value (`"DXGI_FORMAT_..."` or `"DXGI_FORMAT(n)"`).
+pub fn format_name(dxgi: u32) -> str {
+    if dxgi < FORMAT_TABLE_LEN {
+        "DXGI_FORMAT_${format_info(dxgi).name}"
+    } else {
+        "DXGI_FORMAT($dxgi)"
+    }
+}
+
+/// Metal format of a resource created with `dxgi`. Typeless formats that may be
+/// bound as depth (`RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`) get the depth format of
+/// their family.
+pub fn resource_format(dxgi: u32, allow_depth: bool) -> u32 {
+    if allow_depth {
+        match dxgi {
+            39 | 41 => return PIXEL_FORMAT_DEPTH32_FLOAT
+            53 | 56 => return PIXEL_FORMAT_DEPTH16_UNORM
+            19 | 20 | 21 | 22 | 44 | 45 | 46 | 47 => return PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+            _ => {}
+        }
+    }
+    format_info(dxgi).mtl
+}
+
+/// Metal format of a view (SRV/UAV/RTV/DSV) with format `dxgi` onto a resource
+/// whose raw Metal pixel format is `res`.
+pub fn view_format(dxgi: u32, res: u32) -> u32 {
+    match dxgi {
+        // Depth plane of D24S8 / D32S8 resources. Metal cannot view
+        // Depth32Float_Stencil8 as Depth32Float; sampling the combined texture
+        // itself reads depth.
+        46 | 21 | 45 | 20 | 44 | 19 => {
+            if res == PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8 {
+                return PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+            }
+        }
+        47 | 22 => return PIXEL_FORMAT_X32_STENCIL8
+        // R32_FLOAT SRV of a D32 resource.
+        41 | 39 if res == PIXEL_FORMAT_DEPTH32_FLOAT => return PIXEL_FORMAT_DEPTH32_FLOAT
+        56 | 53 if res == PIXEL_FORMAT_DEPTH16_UNORM => return PIXEL_FORMAT_DEPTH16_UNORM
+        _ => {}
+    }
+    if dxgi == 0 {
+        return res
+    }
+    format_info(dxgi).mtl
+}
+
+// ---------------------------------------------------------------------------
+// D3D12_FORMAT_SUPPORT1 / D3D12_FORMAT_SUPPORT2
+// ---------------------------------------------------------------------------
+
+pub const SUPPORT1_BUFFER: u32 = 0x1
+pub const SUPPORT1_IA_VERTEX_BUFFER: u32 = 0x2
+pub const SUPPORT1_IA_INDEX_BUFFER: u32 = 0x4
+pub const SUPPORT1_TEXTURE1D: u32 = 0x10
+pub const SUPPORT1_TEXTURE2D: u32 = 0x20
+pub const SUPPORT1_TEXTURE3D: u32 = 0x40
+pub const SUPPORT1_TEXTURECUBE: u32 = 0x80
+pub const SUPPORT1_SHADER_LOAD: u32 = 0x100
+pub const SUPPORT1_SHADER_SAMPLE: u32 = 0x200
+pub const SUPPORT1_SHADER_SAMPLE_COMPARISON: u32 = 0x400
+pub const SUPPORT1_MIP: u32 = 0x1000
+pub const SUPPORT1_RENDER_TARGET: u32 = 0x4000
+pub const SUPPORT1_BLENDABLE: u32 = 0x8000
+pub const SUPPORT1_DEPTH_STENCIL: u32 = 0x10000
+pub const SUPPORT1_MULTISAMPLE_RESOLVE: u32 = 0x40000
+pub const SUPPORT1_DISPLAY: u32 = 0x80000
+pub const SUPPORT1_CAST_WITHIN_BIT_LAYOUT: u32 = 0x100000
+pub const SUPPORT1_MULTISAMPLE_RENDERTARGET: u32 = 0x200000
+pub const SUPPORT1_MULTISAMPLE_LOAD: u32 = 0x400000
+pub const SUPPORT1_SHADER_GATHER: u32 = 0x800000
+pub const SUPPORT1_BACK_BUFFER_CAST: u32 = 0x1000000
+pub const SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW: u32 = 0x2000000
+pub const SUPPORT1_SHADER_GATHER_COMPARISON: u32 = 0x4000000
+
+pub const SUPPORT2_UAV_ATOMIC_ADD: u32 = 0x1
+pub const SUPPORT2_UAV_ATOMIC_BITWISE_OPS: u32 = 0x2
+pub const SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE: u32 = 0x4
+pub const SUPPORT2_UAV_ATOMIC_EXCHANGE: u32 = 0x8
+pub const SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX: u32 = 0x10
+pub const SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX: u32 = 0x20
+pub const SUPPORT2_UAV_TYPED_LOAD: u32 = 0x40
+pub const SUPPORT2_UAV_TYPED_STORE: u32 = 0x80
+
+/// Metal read-write texture tier 2 formats (shader `read_write` access):
+/// RGBA32/RGBA16/RGBA8 float/uint/sint/unorm/snorm, R32/R16/R8 float/uint/sint.
+priv fn metal_rw_tier2(f: FormatInfo) -> bool {
+    match (f.channels, f.chan_bits) {
+        (4, 32) => f.num is .Float | .Uint | .Sint
+        (4, 16) => f.num is .Float | .Uint | .Sint | .Unorm | .Snorm
+        (4, 8) => (f.num is .Unorm | .Uint | .Sint | .Snorm) && f.mtl != PIXEL_FORMAT_BGRA8_UNORM
+        (1, 32) => f.num is .Float | .Uint | .Sint
+        (1, 16) => f.num is .Float | .Uint | .Sint
+        (1, 8) => (f.num is .Unorm | .Uint | .Sint) && f.mtl != PIXEL_FORMAT_A8_UNORM
+        _ => false
+    }
+}
+
+priv fn is_typed_buffer_format(dxgi: u32) -> bool {
+    match dxgi {
+        2 | 3 | 4 | 6 | 7 | 8
+            | 10 | 11 | 12 | 13 | 14
+            | 16 | 17 | 18
+            | 24 | 25 | 26 | 28 | 30 | 31 | 32
+            | 34 | 35 | 36 | 37 | 38
+            | 41 | 42 | 43
+            | 49 | 50 | 51 | 52
+            | 54 | 56 | 57 | 58 | 59
+            | 61 | 62 | 63 | 64
+            | 87 | 88 => true
+        _ => false
+    }
+}
+
+/// `(Support1, Support2)` for `D3D12_FEATURE_FORMAT_SUPPORT`.
+pub fn format_support(dxgi: u32) -> (u32, u32) {
+    let f = format_info(dxgi)
+    if f.planes == 0 && dxgi != 0 {
+        return (0, 0)
+    }
+    if dxgi == 0 {
+        return (SUPPORT1_BUFFER, 0)
+    }
+    let s1: u32 = 0
+    let s2: u32 = 0
+    // Implemented typed buffer formats from the Direct3D feature-level tables.
+    // Texture loads (e.g. sRGB, A8, RGB9E5) and internal software codecs do
+    // not imply BUFFER support. Optional packed 16-bit formats are omitted.
+    if is_typed_buffer_format(dxgi) {
+        s1 |= SUPPORT1_BUFFER | SUPPORT1_IA_VERTEX_BUFFER | SUPPORT1_SHADER_LOAD
+        if dxgi == 42 || dxgi == 57 {
+            s1 |= SUPPORT1_IA_INDEX_BUFFER
+        }
+    }
+    if f.mtl == PIXEL_FORMAT_INVALID {
+        return (s1, s2)
+    }
+    s1 |= SUPPORT1_TEXTURE2D | SUPPORT1_MIP | SUPPORT1_CAST_WITHIN_BIT_LAYOUT
+    if f.num == .Typeless {
+        if !f.is_bc() {
+            s1 |= SUPPORT1_TEXTURE1D | SUPPORT1_TEXTURE3D | SUPPORT1_TEXTURECUBE
+        } else {
+            s1 |= SUPPORT1_TEXTURE3D | SUPPORT1_TEXTURECUBE
+        }
+        return (s1, s2)
+    }
+    if f.is_depth_stencil() {
+        s1 |= SUPPORT1_TEXTURE1D | SUPPORT1_TEXTURECUBE | SUPPORT1_DEPTH_STENCIL | SUPPORT1_MULTISAMPLE_RENDERTARGET
+        if f.num != .Stencil {
+            s1 |= SUPPORT1_SHADER_LOAD
+                | SUPPORT1_SHADER_SAMPLE
+                | SUPPORT1_SHADER_SAMPLE_COMPARISON
+                | SUPPORT1_SHADER_GATHER
+                | SUPPORT1_SHADER_GATHER_COMPARISON
+                | SUPPORT1_MULTISAMPLE_LOAD
+        } else {
+            s1 |= SUPPORT1_SHADER_LOAD | SUPPORT1_MULTISAMPLE_LOAD
+        }
+        return (s1, s2)
+    }
+    s1 |= SUPPORT1_TEXTURE3D | SUPPORT1_TEXTURECUBE | SUPPORT1_SHADER_LOAD | SUPPORT1_SHADER_GATHER
+    if !f.is_bc() {
+        s1 |= SUPPORT1_TEXTURE1D
+    }
+    let integer = f.num is .Uint | .Sint
+    if !integer {
+        s1 |= SUPPORT1_SHADER_SAMPLE
+    }
+    if f.is_bc() || f.mtl == PIXEL_FORMAT_RGB9E5_FLOAT {
+        return (s1, s2)
+    }
+    // Color-renderable.
+    s1 |= SUPPORT1_RENDER_TARGET | SUPPORT1_MULTISAMPLE_RENDERTARGET | SUPPORT1_MULTISAMPLE_LOAD
+    if !integer {
+        s1 |= SUPPORT1_BLENDABLE | SUPPORT1_MULTISAMPLE_RESOLVE
+    }
+    if dxgi is 10 | 24 | 28 | 29 | 87 | 91 {
+        s1 |= SUPPORT1_DISPLAY | SUPPORT1_BACK_BUFFER_CAST
+    }
+    // BGRX and sRGB have no typed UAV. Linear BGRA stores are optional in
+    // D3D12 and supported (software for buffers); keep the load query
+    // conservative because it also covers textures.
+    if f.num == .Srgb || dxgi == 88 {
+        return (s1, s2)
+    }
+    s1 |= SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW
+    s2 |= SUPPORT2_UAV_TYPED_STORE
+    if metal_rw_tier2(f) {
+        s2 |= SUPPORT2_UAV_TYPED_LOAD
+    }
+    if dxgi == 42 || dxgi == 43 {
+        s2 |= SUPPORT2_UAV_ATOMIC_ADD
+            | SUPPORT2_UAV_ATOMIC_BITWISE_OPS
+            | SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE
+            | SUPPORT2_UAV_ATOMIC_EXCHANGE
+        s2 |= if dxgi == 43 {
+            SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX
+        } else {
+            SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX
+        }
+    }
+    (s1, s2)
+}
+
+/// True when `dxgi` is a concrete D3D12 color render-target format backed by a
+/// color-renderable Metal pixel format (excludes `UNKNOWN`, typeless,
+/// depth/stencil, block-compressed, `RGB9E5`, and 3-channel/video formats).
+pub fn is_render_target_format(dxgi: u32) -> bool {
+    let (s1, _) = format_support(dxgi)
+    (s1 & SUPPORT1_RENDER_TARGET) != 0
+}
+
+/// True when `dxgi` supports fixed-function color blending in Metal.
+///
+/// Integer formats (`UINT`/`SINT`) are never blendable in D3D12 or Metal.
+/// 32-bit float formats (`R32`/`RG32`/`RGBA32_FLOAT`) additionally require
+/// `float32_blend` (`MTLGPUFamily.Mac2` / macOS Apple Silicon; iOS Apple7-9
+/// devices do not support 32-bit float color blending).
+pub fn is_blendable_format(dxgi: u32, float32_blend: bool) -> bool {
+    let (s1, _) = format_support(dxgi)
+    if (s1 & SUPPORT1_BLENDABLE) == 0 {
+        return false
+    }
+    if !float32_blend {
+        let f = format_info(dxgi)
+        if f.num == .Float && f.chan_bits == 32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Supported MSAA sample counts (Apple GPUs: 1, 2, 4; 8 is not supported on all
+/// formats on Apple7+, so report conservatively).
+pub fn msaa_quality_levels(dxgi: u32, samples: u32) -> u32 {
+    let f = format_info(dxgi)
+    if f.mtl == PIXEL_FORMAT_INVALID || f.is_bc() || (f.num == .Typeless && dxgi != 0) {
+        return if samples == 1 && f.mtl != PIXEL_FORMAT_INVALID { 1 } else { 0 }
+    }
+    match samples {
+        1 | 2 | 4 => 1
+        _ => 0
+    }
+}

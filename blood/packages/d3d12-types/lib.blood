@@ -1,0 +1,106 @@
+/// Pure, zero-FFI, game-agnostic D3D12 contract types, format tables, layout
+/// math, present viewport math, topology/index translation, feature support
+/// tables, and in-memory root signature descriptor decoding.
+namespace d3d12_types
+
+/// Typed, recoverable error returned by fallible `d3d12_types` routines.
+/// All malformed inputs and arithmetic overflows report `D3d12TypeError`
+/// rather than trapping.
+@derive(Copy, Eq)
+pub enum D3d12TypeError {
+    Bytes(port_bytes.BytesError)
+    Overflow
+    InvalidResourceDimension(u32)
+    UnsupportedFormat(u32)
+    SubresourceRangeOutOfBounds { first: u32, count: u32, total: u32 }
+    InvalidViewCast { resource: u32, view: u32, kind: ViewKind }
+    UnknownFeature(u32)
+    InvalidFeatureDataSize { feature: u32, actual: u64, expected: u64 }
+    InvalidNodeIndex { feature: u32, node_index: u32 }
+    EmptyFeatureLevels
+    NoSupportedFeatureLevel
+    FeatureLevelsCountMismatch { header_count: u32, slice_len: u64 }
+    FeatureLevelsRequiresSlice
+    UnsupportedFeatureFormat { feature: u32, format: u32 }
+    UnsupportedShaderModel(u32)
+    NullRootSignature
+    NullRootSignatureArray
+    NullDescriptorRanges(u64)
+    UnknownRootSignatureVersion(u32)
+    ImplausibleRootSignatureCount
+    UnknownRootParameterType { param: u64, param_type: u32 }
+    UnknownDescriptorRangeType { param: u64, range: u64, range_type: u32 }
+    MemoryOutOfBounds { addr: u64, len: u64 }
+    MemoryAddressOverflow { addr: u64, offset: u64 }
+}
+
+/// Return a human-readable diagnostic message for `e`.
+pub fn D3d12TypeError.message(e: D3d12TypeError) -> str {
+    match e {
+        .Bytes(be) => "bytes error: ${std.text.show(be)}"
+        .Overflow => "arithmetic overflow"
+        .InvalidResourceDimension(d) => "invalid resource dimension: $d"
+        .UnsupportedFormat(fmt) => "unsupported or zero-sized format: ${format_name(fmt)}"
+        .SubresourceRangeOutOfBounds { first, count, total } =>
+            "subresource range [$first, +$count) exceeds total $total"
+        .InvalidViewCast { resource, view, kind } =>
+            "invalid ${std.text.show(kind)} view cast from ${format_name(resource)} to ${format_name(view)}"
+        .UnknownFeature(f) => "unknown D3D12 feature: $f"
+        .InvalidFeatureDataSize { feature, actual, expected } =>
+            "${feature_name(feature)}: DataSize $actual != $expected"
+        .InvalidNodeIndex { feature, node_index } =>
+            "${feature_name(feature)}: NodeIndex $node_index != 0"
+        .EmptyFeatureLevels => "FEATURE_LEVELS: no levels requested"
+        .NoSupportedFeatureLevel => "FEATURE_LEVELS: none of the requested levels are supported"
+        .FeatureLevelsCountMismatch { header_count, slice_len } =>
+            "FEATURE_LEVELS: NumFeatureLevels $header_count != slice len $slice_len"
+        .FeatureLevelsRequiresSlice =>
+            "FEATURE_LEVELS: pure check_feature_support cannot dereference raw pointers; call check_feature_support_levels"
+        .UnsupportedFeatureFormat { feature, format } =>
+            "${feature_name(feature)}: ${format_name(format)} unsupported"
+        .UnsupportedShaderModel(req) => "SHADER_MODEL: unsupported request $req"
+        .NullRootSignature => "root signature: null descriptor address"
+        .NullRootSignatureArray => "root signature: null parameter or sampler array"
+        .NullDescriptorRanges(i) => "root signature: parameter $i has null descriptor ranges"
+        .UnknownRootSignatureVersion(v) => "root signature: unknown version $v"
+        .ImplausibleRootSignatureCount => "root signature: implausible element count"
+        .UnknownRootParameterType { param, param_type } =>
+            "root signature: parameter $param has unknown type $param_type"
+        .UnknownDescriptorRangeType { param, range, range_type } =>
+            "root signature: parameter $param range $range has unknown type $range_type"
+        .MemoryOutOfBounds { addr, len } =>
+            "memory read out of bounds at address $addr (len $len)"
+        .MemoryAddressOverflow { addr, offset } =>
+            "memory address overflow: $addr + $offset"
+    }
+}
+
+impl std.Show for D3d12TypeError {
+    fn show(x: D3d12TypeError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+priv fn add_u64(a: u64, b: u64) -> u64 fails { D3d12TypeError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn sub_u64(a: u64, b: u64) -> u64 fails { D3d12TypeError } {
+    try { port_bytes.checked_sub_u64(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn mul_u64(a: u64, b: u64) -> u64 fails { D3d12TypeError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn align_up(v: u64, align: u64) -> u64 fails { D3d12TypeError } {
+    try { port_bytes.align_up_u64(v, align)? } catch {
+        port_bytes.BytesError.Overflow => fail .Overflow
+        be => fail .Bytes(be)
+    }
+}
+
+priv fn to_u32_checked(v: u64) -> u32 fails { D3d12TypeError } {
+    if v > std.u32.MAX.to_u64() { fail .Overflow }
+    v.to_u32()
+}
