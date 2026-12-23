@@ -1,0 +1,547 @@
+/// `x86_x87_sse`: architectural x87 FPU and packed 128-bit SSE/SSE2/SSSE3/SSE4.1
+/// extension stepping over `x86_ir.DecodedInsn`, `x86_cpu.Cpu`, `x86_cpu.X87State`,
+/// and `port_guest_mem.GuestMemSys`.
+///
+/// Both `step_x87` and `step_sse_vec` act as extension execution hooks matching the
+/// convention of `x86_interp`: callers advance `cpu.rip` on `.Handled`, while `.Fault`
+/// and `.Unimplemented` leave `cpu` and `x87` unmodified.
+namespace x86_x87_sse
+
+// -----------------------------------------------------------------------------
+// Result & configuration types
+// -----------------------------------------------------------------------------
+
+/// Fault reason reported by `step_x87` and `step_sse_vec`.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum ExtFault {
+    /// Legacy 128-bit SSE memory operand was not 16-byte aligned (`#GP`).
+    Alignment
+    /// Guest memory operand resolved to address `0`.
+    NullAddress
+    /// Underlying `port_guest_mem` error other than `NullAddress`.
+    MemoryFault
+}
+
+/// Canonical alignment fault constant (`#GP` on unaligned 16-byte legacy SSE access).
+pub const ALIGNMENT: ExtFault = .Alignment
+
+/// Outcome of executing a single decoded x87 or SSE instruction.
+@derive(Copy, Eq, Hash, Show)
+pub enum ExtStepResult {
+    /// Instruction executed cleanly; caller should advance `cpu.rip` to `insn.next_ip()`.
+    Handled
+    /// Mnemonic or operand form is not implemented by this handler (e.g. VEX/EVEX).
+    Unimplemented
+    /// Architectural fault occurred; neither `cpu` nor `x87` was committed.
+    Fault(ExtFault)
+}
+
+/// Configuration for `step_sse_vec_with`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SseConfig {
+    /// Enforce 16-byte alignment (`#GP` -> `.Fault(ALIGNMENT)`) on legacy aligned
+    /// 128-bit SSE memory operands (defaults to `true` per Intel SDM).
+    pub check_alignment: bool
+    /// Enforce x86-TSO acquire/release ordering on guest memory accesses.
+    pub tso: bool
+    /// Optional guest `GS` segment base override (falls back to `cpu.jx.teb` when `0`).
+    pub gs_base: u64
+    /// Optional guest `FS` segment base override.
+    pub fs_base: u64
+}
+
+/// Default `SseConfig` (`check_alignment = true`, `tso = true`, zero segment overrides).
+pub fn SseConfig.default() -> SseConfig {
+    SseConfig {
+        check_alignment: true
+        tso: true
+        gs_base: 0u64
+        fs_base: 0u64
+    }
+}
+
+/// Return a copy of `cfg` with `check_alignment` set to `enabled`.
+pub fn SseConfig.with_alignment(cfg: SseConfig, enabled: bool) -> SseConfig {
+    SseConfig {
+        check_alignment: enabled
+        tso: cfg.tso
+        gs_base: cfg.gs_base
+        fs_base: cfg.fs_base
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Top-level entrypoints
+// -----------------------------------------------------------------------------
+
+/// Compute a standard guest linear effective address (`seg:[base + index*scale + disp]`),
+/// handling `RIP`/`EIP`-relative addressing, 32-bit address-size truncation, and `GS`/`FS`.
+@overflow(wrap)
+pub fn default_eff_addr(
+    cpu: x86_cpu.Cpu,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    gs_base: u64,
+    fs_base: u64,
+) -> u64 {
+    let addr: u64 = mem.disp.cast_unsigned()
+    let is_a32 = addr_size_bits == 32u8
+    if !mem.base.is_none() {
+        if mem.base == .RIP {
+            addr += next_ip
+        } else if mem.base == .EIP {
+            addr += next_ip & 0xFFFF_FFFFu64
+            is_a32 = true
+        } else {
+            if mem.base.is_gpr() && mem.base.bit_width() == 32u16 {
+                is_a32 = true
+            }
+            addr += cpu.read_gpr(mem.base)
+        }
+    }
+    if !mem.index.is_none() {
+        if mem.index.is_gpr() && mem.index.bit_width() == 32u16 {
+            is_a32 = true
+        }
+        let scale: u64 = if mem.scale == 0u8 { 1u64 } else { mem.scale.to_u64() }
+        addr += cpu.read_gpr(mem.index) * scale
+    }
+    if is_a32 {
+        addr &= 0xFFFF_FFFFu64
+    }
+    let seg: u64 = match mem.seg {
+        .GS => if gs_base != 0u64 { gs_base } else { cpu.jx.teb }
+        .FS => fs_base
+        _ => 0u64
+    }
+    addr + seg
+}
+
+/// Execute a single decoded x87 FPU instruction against `cpu` and `x87`, resolving
+/// memory operands with the caller-provided `addr_fn(cpu, mem, addr_size_bits, next_ip)`.
+/// Guest memory is accessed with x86-TSO acquire/release ordering (`tso = true`).
+pub fn step_x87(
+    mut cpu: x86_cpu.Cpu,
+    mut x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+    addr_fn: (x86_cpu.Cpu, x86_ir.MemOp, u8, u64) -> u64,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    exec_x87_inner(mut cpu, mut x87, insn, true, addr_fn)
+}
+
+/// Execute a single decoded x87 FPU instruction using `default_eff_addr` (with
+/// `cpu.jx.teb` as `GS` base and `0` as `FS` base).
+pub fn step_x87_default(
+    mut cpu: x86_cpu.Cpu,
+    mut x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    exec_x87_inner(mut cpu, mut x87, insn, true) { c, m, ab, nip =>
+        default_eff_addr(c, m, ab, nip, 0u64, 0u64)
+    }
+}
+
+/// Execute a single decoded legacy 128-bit SSE/SSE2/SSSE3/SSE4.1 instruction on `cpu`
+/// with strict Intel SDM 16-byte alignment checking enabled (`SseConfig.default()`).
+pub fn step_sse_vec(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    step_sse_vec_with(mut cpu, insn, SseConfig.default())
+}
+
+/// Execute a single decoded legacy 128-bit SSE/SSE2/SSSE3/SSE4.1 instruction on `cpu`
+/// using explicit `cfg` (`check_alignment`, `tso`, and guest segment bases).
+pub fn step_sse_vec_with(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cfg: SseConfig,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    if !insn.mnemonic.is_valid() || insn.is_vex() || insn.is_evex() {
+        return .Unimplemented
+    }
+    let next_ip = insn.next_ip()
+    let r_fp = exec_sse_fp(mut cpu, insn, next_ip, cfg)
+    if r_fp != .Unimplemented {
+        return r_fp
+    }
+    let r_int = exec_sse_int(mut cpu, insn, next_ip, cfg)
+    if r_int != .Unimplemented {
+        return r_int
+    }
+    exec_sse_shuffle(mut cpu, insn, next_ip, cfg)
+}
+
+// -----------------------------------------------------------------------------
+// MXCSR DAZ / FTZ / RC helpers (reusing `x86_cpu` constants and rounding)
+// -----------------------------------------------------------------------------
+
+pub const F32_SIGN_MASK: u32 = 0x8000_0000u32
+pub const F32_ABS_MASK: u32 = 0x7FFF_FFFFu32
+pub const F32_MIN_NORMAL: u32 = 0x0080_0000u32
+pub const F32_QNAN_BIT: u32 = 0x0040_0000u32
+pub const F32_QNAN_INDEF: u32 = 0xFFC0_0000u32
+
+pub const F64_SIGN_MASK: u64 = 0x8000_0000_0000_0000u64
+pub const F64_ABS_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+pub const F64_MIN_NORMAL: u64 = 0x0010_0000_0000_0000u64
+pub const F64_QNAN_BIT: u64 = 0x0008_0000_0000_0000u64
+pub const F64_QNAN_INDEF: u64 = 0xFFF8_0000_0000_0000u64
+
+/// Return `true` iff `MXCSR.DAZ` (denormals-are-zeros, bit 6) is set.
+pub fn mxcsr_daz(mxcsr: u32) -> bool {
+    (mxcsr & x86_cpu.MXCSR_DAZ_BIT) != 0u32
+}
+
+/// Return `true` iff `MXCSR.FTZ` (flush-to-zero, bit 15) is set.
+pub fn mxcsr_ftz(mxcsr: u32) -> bool {
+    (mxcsr & x86_cpu.MXCSR_FTZ_BIT) != 0u32
+}
+
+/// Return `MXCSR.RC` (`0=RN, 1=RM, 2=RP, 3=RZ`) via `x86_cpu.mxcsr_rc`.
+pub fn mxcsr_rc(mxcsr: u32) -> u8 {
+    x86_cpu.mxcsr_rc(mxcsr)
+}
+
+/// Flush a single-precision subnormal bit pattern to signed zero when `enabled` is `true`.
+pub fn flush_daz32(bits: u32, enabled: bool) -> u32 {
+    if enabled && (bits & F32_ABS_MASK) < F32_MIN_NORMAL {
+        bits & F32_SIGN_MASK
+    } else {
+        bits
+    }
+}
+
+/// Flush a double-precision subnormal bit pattern to signed zero when `enabled` is `true`.
+pub fn flush_daz64(bits: u64, enabled: bool) -> u64 {
+    if enabled && (bits & F64_ABS_MASK) < F64_MIN_NORMAL {
+        bits & F64_SIGN_MASK
+    } else {
+        bits
+    }
+}
+
+/// Flush a single-precision subnormal result (or a value tiny before rounding) to signed zero.
+pub fn flush_ftz32(bits: u32, enabled: bool) -> u32 {
+    flush_daz32(bits, enabled)
+}
+
+/// Flush a double-precision subnormal result (or a value tiny before rounding) to signed zero.
+pub fn flush_ftz64(bits: u64, enabled: bool) -> u64 {
+    flush_daz64(bits, enabled)
+}
+
+// -----------------------------------------------------------------------------
+// Guest memory & operand helpers (all via `port_guest_mem`)
+// -----------------------------------------------------------------------------
+
+priv fn map_mem_err(e: port_guest_mem.MemError) -> ExtFault {
+    match e {
+        .NullAddress => .NullAddress
+        _ => .MemoryFault
+    }
+}
+
+priv fn mem_rd_u8(addr: u64, tso: bool) -> u8 needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if tso {
+        port_guest_mem.atomic_load_u8(addr, .Acquire) catch { e => fail map_mem_err(e) }
+    } else {
+        port_guest_mem.rd_u8(addr) catch { e => fail map_mem_err(e) }
+    }
+}
+
+priv fn mem_rd_u16(addr: u64, tso: bool) -> u16 needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if tso && (addr & 1u64) == 0u64 {
+        port_guest_mem.atomic_load_u16(addr, .Acquire) catch { e => fail map_mem_err(e) }
+    } else {
+        let v = port_guest_mem.rd_u16(addr) catch { e => fail map_mem_err(e) }
+        if tso { port_guest_mem.fence(.Acquire) }
+        v
+    }
+}
+
+priv fn mem_rd_u32(addr: u64, tso: bool) -> u32 needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if tso && (addr & 3u64) == 0u64 {
+        port_guest_mem.atomic_load_u32(addr, .Acquire) catch { e => fail map_mem_err(e) }
+    } else {
+        let v = port_guest_mem.rd_u32(addr) catch { e => fail map_mem_err(e) }
+        if tso { port_guest_mem.fence(.Acquire) }
+        v
+    }
+}
+
+priv fn mem_rd_u64(addr: u64, tso: bool) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if tso && (addr & 7u64) == 0u64 {
+        port_guest_mem.atomic_load_u64(addr, .Acquire) catch { e => fail map_mem_err(e) }
+    } else {
+        let v = port_guest_mem.rd_u64(addr) catch { e => fail map_mem_err(e) }
+        if tso { port_guest_mem.fence(.Acquire) }
+        v
+    }
+}
+
+@overflow(wrap)
+priv fn mem_rd_bytes10(addr: u64, tso: bool) -> [u8; 10] needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    let lo = port_guest_mem.rd_u64(addr) catch { e => fail map_mem_err(e) }
+    let hi = port_guest_mem.rd_u16(addr + 8u64) catch { e => fail map_mem_err(e) }
+    if tso { port_guest_mem.fence(.Acquire) }
+    let out: [u8; 10] = [0u8; 10]
+    std.bytes.store_u64_le_slice(mut out, 0, lo)
+    std.bytes.store_u16_le_slice(mut out, 8, hi)
+    out
+}
+
+priv fn mem_rd_u128(
+    addr: u64,
+    require_align: bool,
+    cfg: SseConfig,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if require_align && cfg.check_alignment && (addr & 15u64) != 0u64 {
+        fail .Alignment
+    }
+    let w = port_guest_mem.rd_u128(addr) catch { e => fail map_mem_err(e) }
+    if cfg.tso { port_guest_mem.fence(.Acquire) }
+    (w.lo, w.hi)
+}
+
+priv fn mem_wr_u8(addr: u64, v: u8, tso: bool) needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if tso {
+        port_guest_mem.atomic_store_u8(addr, v, .Release) catch { e => fail map_mem_err(e) }
+    } else {
+        port_guest_mem.wr_u8(addr, v) catch { e => fail map_mem_err(e) }
+    }
+}
+
+priv fn mem_wr_u16(addr: u64, v: u16, tso: bool) needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if tso && (addr & 1u64) == 0u64 {
+        port_guest_mem.atomic_store_u16(addr, v, .Release) catch { e => fail map_mem_err(e) }
+    } else {
+        if tso { port_guest_mem.fence(.Release) }
+        port_guest_mem.wr_u16(addr, v) catch { e => fail map_mem_err(e) }
+    }
+}
+
+priv fn mem_wr_u32(addr: u64, v: u32, tso: bool) needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if tso && (addr & 3u64) == 0u64 {
+        port_guest_mem.atomic_store_u32(addr, v, .Release) catch { e => fail map_mem_err(e) }
+    } else {
+        if tso { port_guest_mem.fence(.Release) }
+        port_guest_mem.wr_u32(addr, v) catch { e => fail map_mem_err(e) }
+    }
+}
+
+priv fn mem_wr_u64(addr: u64, v: u64, tso: bool) needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if tso && (addr & 7u64) == 0u64 {
+        port_guest_mem.atomic_store_u64(addr, v, .Release) catch { e => fail map_mem_err(e) }
+    } else {
+        if tso { port_guest_mem.fence(.Release) }
+        port_guest_mem.wr_u64(addr, v) catch { e => fail map_mem_err(e) }
+    }
+}
+
+@overflow(wrap)
+priv fn mem_wr_bytes10(addr: u64, data: [u8; 10], tso: bool) needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if addr == 0u64 || (addr + 8u64) == 0u64 {
+        fail .NullAddress
+    }
+    let lo = std.bytes.load_u64_le(data, 0)
+    let hi = std.bytes.load_u16_le(data, 8)
+    if tso { port_guest_mem.fence(.Release) }
+    port_guest_mem.wr_u64(addr, lo) catch { e => fail map_mem_err(e) }
+    port_guest_mem.wr_u16(addr + 8u64, hi) catch { e => fail map_mem_err(e) }
+}
+
+priv fn mem_wr_u128(
+    addr: u64,
+    lo: u64,
+    hi: u64,
+    require_align: bool,
+    cfg: SseConfig,
+) needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if require_align && cfg.check_alignment && (addr & 15u64) != 0u64 {
+        fail .Alignment
+    }
+    if cfg.tso { port_guest_mem.fence(.Release) }
+    port_guest_mem.wr_u128(addr, port_guest_mem.U128.new(lo, hi)) catch { e => fail map_mem_err(e) }
+}
+
+priv fn sse_addr(cpu: x86_cpu.Cpu, insn: x86_ir.DecodedInsn, index: u8, next_ip: u64, cfg: SseConfig) -> u64 {
+    default_eff_addr(cpu, insn.op(index).mem, insn.addr_size_bits, next_ip, cfg.gs_base, cfg.fs_base)
+}
+
+priv fn xmm16_idx(r: x86_ir.Reg) -> Option<u8> {
+    if !r.is_xmm() { return .None }
+    let idx = r.index()
+    if idx >= 16u8 { .None } else { .Some(idx) }
+}
+
+priv fn st_idx(r: x86_ir.Reg) -> Option<u8> {
+    if !r.is_st() { return .None }
+    let idx = r.index()
+    if idx >= 8u8 { .None } else { .Some(idx) }
+}
+
+priv fn mem_size_bytes(insn: x86_ir.DecodedInsn, index: u8) -> u32 {
+    let op = insn.op(index)
+    if op.mem.size_bytes != 0u8 {
+        op.mem.size_bytes.to_u32()
+    } else if op.width_bits != 0u16 {
+        (op.width_bits / 8u16).to_u32()
+    } else if insn.op_size_bits != 0u16 {
+        (insn.op_size_bits / 8u16).to_u32()
+    } else {
+        0u32
+    }
+}
+
+priv fn read_xmm_or_mem128(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    require_align: bool,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_idx(op.reg) else { return .None }
+            .Some(cpu.xmm_get(s))
+        }
+        .Mem => {
+            let addr = sse_addr(cpu, insn, index, next_ip, cfg)
+            .Some(mem_rd_u128(addr, require_align, cfg)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_xmm_or_mem64(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_idx(op.reg) else { return .None }
+            let (lo, _) = cpu.xmm_get(s)
+            .Some(lo)
+        }
+        .Mem => {
+            let addr = sse_addr(cpu, insn, index, next_ip, cfg)
+            .Some(mem_rd_u64(addr, cfg.tso)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_xmm_or_mem32(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_idx(op.reg) else { return .None }
+            let (lo, _) = cpu.xmm_get(s)
+            .Some(lo.to_u32())
+        }
+        .Mem => {
+            let addr = sse_addr(cpu, insn, index, next_ip, cfg)
+            .Some(mem_rd_u32(addr, cfg.tso)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_xmm_or_mem16(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_idx(op.reg) else { return .None }
+            let (lo, _) = cpu.xmm_get(s)
+            .Some(lo.to_u16())
+        }
+        .Mem => {
+            let addr = sse_addr(cpu, insn, index, next_ip, cfg)
+            .Some(mem_rd_u16(addr, cfg.tso)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_imm8(insn: x86_ir.DecodedInsn, index: u8) -> Option<u8> {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    if op.kind != .Imm { return .None }
+    .Some(op.imm.to_u8())
+}
+
+// -----------------------------------------------------------------------------
+// Shared 128-bit lane extraction & packing helpers
+// -----------------------------------------------------------------------------
+
+priv fn get_u8(lo: u64, hi: u64, i: u64) -> u8 {
+    let w = if i < 8u64 { lo } else { hi }
+    let sh = (i & 7u64) * 8u64
+    ((w >> sh) & 0xFFu64).to_u8()
+}
+
+priv fn set_u8(lo: u64, hi: u64, i: u64, v: u8) -> (u64, u64) {
+    let sh = (i & 7u64) * 8u64
+    let mask = std.u64.MAX ^ (0xFFu64 << sh)
+    let bits = v.to_u64() << sh
+    if i < 8u64 { ((lo & mask) | bits, hi) } else { (lo, (hi & mask) | bits) }
+}
+
+priv fn get_u16(lo: u64, hi: u64, i: u64) -> u16 {
+    let w = if i < 4u64 { lo } else { hi }
+    let sh = (i & 3u64) * 16u64
+    ((w >> sh) & 0xFFFFu64).to_u16()
+}
+
+priv fn set_u16(lo: u64, hi: u64, i: u64, v: u16) -> (u64, u64) {
+    let sh = (i & 3u64) * 16u64
+    let mask = std.u64.MAX ^ (0xFFFFu64 << sh)
+    let bits = v.to_u64() << sh
+    if i < 4u64 { ((lo & mask) | bits, hi) } else { (lo, (hi & mask) | bits) }
+}
+
+priv fn get_u32(lo: u64, hi: u64, i: u64) -> u32 {
+    let w = if i < 2u64 { lo } else { hi }
+    let sh = (i & 1u64) * 32u64
+    ((w >> sh) & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn set_u32(lo: u64, hi: u64, i: u64, v: u32) -> (u64, u64) {
+    let sh = (i & 1u64) * 32u64
+    let mask = std.u64.MAX ^ (0xFFFF_FFFFu64 << sh)
+    let bits = v.to_u64() << sh
+    if i < 2u64 { ((lo & mask) | bits, hi) } else { (lo, (hi & mask) | bits) }
+}
+
+priv fn pack_u32x4(l0: u32, l1: u32, l2: u32, l3: u32) -> (u64, u64) {
+    (l0.to_u64() | (l1.to_u64() << 32), l2.to_u64() | (l3.to_u64() << 32))
+}
+
+priv fn get_u64_lane(lo: u64, hi: u64, i: u64) -> u64 {
+    if (i & 1u64) == 0u64 { lo } else { hi }
+}
+
+priv fn set_u64_lane(lo: u64, hi: u64, i: u64, v: u64) -> (u64, u64) {
+    if (i & 1u64) == 0u64 { (v, hi) } else { (lo, v) }
+}

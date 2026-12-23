@@ -1,0 +1,711 @@
+/// Legacy 128-bit packed integer SSE2/SSSE3/SSE4.1 instruction execution.
+///
+/// Matches Intel SDM exact saturation, widening, rounding-multiply, shift-count clamping
+/// (using `SRC[63:0]` for register/memory shift counts and byte counts for `pslldq`/`psrldq`),
+/// `ptest` flag semantics (`ZF = (dst & src) == 0`, `CF = (~dst & src) == 0`, `OF/SF/PF = 0`),
+/// and exact-width unaligned memory loads for `pmovsx*`/`pmovzx*` (`m16`/`m32`/`m64`), while
+/// enforcing 16-byte alignment (`.Fault(ALIGNMENT)`) on 128-bit memory operands when
+/// `cfg.check_alignment` is `true`.
+namespace x86_x87_sse
+
+// -----------------------------------------------------------------------------
+// Saturation & lane helpers
+// -----------------------------------------------------------------------------
+
+priv fn sat_i8(v: i32) -> u8 {
+    if v > 127i32 {
+        127i32.to_u8()
+    } else if v < -128i32 {
+        0x80u8
+    } else {
+        v.to_u8()
+    }
+}
+
+priv fn sat_u8(v: i32) -> u8 {
+    if v > 255i32 {
+        255u8
+    } else if v < 0i32 {
+        0u8
+    } else {
+        v.to_u8()
+    }
+}
+
+priv fn sat_i16(v: i32) -> u16 {
+    if v > 32767i32 {
+        0x7FFFu16
+    } else if v < -32768i32 {
+        0x8000u16
+    } else {
+        v.to_u16()
+    }
+}
+
+priv fn sat_u16(v: i32) -> u16 {
+    if v > 65535i32 {
+        0xFFFFu16
+    } else if v < 0i32 {
+        0u16
+    } else {
+        v.to_u16()
+    }
+}
+
+priv fn sxt8(b: u8) -> i32 {
+    b.to_i8().to_i32()
+}
+
+priv fn sxt16(w: u16) -> i32 {
+    w.to_i16().to_i32()
+}
+
+priv fn sxt32(d: u32) -> i64 {
+    d.cast_signed().to_i64()
+}
+
+@overflow(wrap)
+priv fn sra16(w: u16, cnt: u64) -> u16 {
+    let neg = (w & 0x8000u16) != 0u16
+    if cnt >= 16u64 {
+        return if neg { 0xFFFFu16 } else { 0u16 }
+    }
+    if cnt == 0u64 {
+        return w
+    }
+    let sh = cnt.to_u16()
+    let shifted = w >> sh
+    if neg { shifted | (0xFFFFu16 << (16u16 - sh)) } else { shifted }
+}
+
+@overflow(wrap)
+priv fn sra32(d: u32, cnt: u64) -> u32 {
+    let neg = (d & 0x8000_0000u32) != 0u32
+    if cnt >= 32u64 {
+        return if neg { 0xFFFF_FFFFu32 } else { 0u32 }
+    }
+    if cnt == 0u64 {
+        return d
+    }
+    let sh = cnt.to_u32()
+    let shifted = d >> sh
+    if neg { shifted | (0xFFFF_FFFFu32 << (32u32 - sh)) } else { shifted }
+}
+
+// -----------------------------------------------------------------------------
+// Binary packed integer kernels
+// -----------------------------------------------------------------------------
+
+/// Byte-wise binary ops (`0=add, 1=sub, 2=adds, 3=subs, 4=addus, 5=subus,
+/// 6=minu, 7=maxu, 8=mins, 9=maxs, 10=avg, 11=cmpeq, 12=cmpgt, 13=sign`).
+@overflow(wrap)
+priv fn map_bin_u8(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, op: u8) -> (u64, u64) {
+    let o_lo: u64 = 0u64
+    let o_hi: u64 = 0u64
+    for i in 0u64..16u64 {
+        let a = get_u8(a_lo, a_hi, i)
+        let b = get_u8(b_lo, b_hi, i)
+        let r: u8 = match op {
+            0u8 => a + b
+            1u8 => a - b
+            2u8 => sat_i8(sxt8(a) + sxt8(b))
+            3u8 => sat_i8(sxt8(a) - sxt8(b))
+            4u8 => sat_u8(a.to_i32() + b.to_i32())
+            5u8 => sat_u8(a.to_i32() - b.to_i32())
+            6u8 => if a < b { a } else { b }
+            7u8 => if a > b { a } else { b }
+            8u8 => if sxt8(a) < sxt8(b) { a } else { b }
+            9u8 => if sxt8(a) > sxt8(b) { a } else { b }
+            10u8 => ((a.to_u32() + b.to_u32() + 1u32) >> 1).to_u8()
+            11u8 => if a == b { 0xFFu8 } else { 0u8 }
+            12u8 => if sxt8(a) > sxt8(b) { 0xFFu8 } else { 0u8 }
+            _ => {
+                let sb = sxt8(b)
+                if sb < 0i32 { 0u8 - a } else if sb == 0i32 { 0u8 } else { a }
+            }
+        }
+        let (nl, nh) = set_u8(o_lo, o_hi, i, r)
+        o_lo = nl
+        o_hi = nh
+    }
+    (o_lo, o_hi)
+}
+
+/// Word-wise binary ops (`0=add, 1=sub, 2=adds, 3=subs, 4=addus, 5=subus,
+/// 6=mull, 7=mulh, 8=mulhu, 9=mulhrs, 10=minu, 11=maxu, 12=mins, 13=maxs,
+/// 14=avg, 15=cmpeq, 16=cmpgt, 17=sign`).
+@overflow(wrap)
+priv fn map_bin_u16(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, op: u8) -> (u64, u64) {
+    let o_lo: u64 = 0u64
+    let o_hi: u64 = 0u64
+    for i in 0u64..8u64 {
+        let a = get_u16(a_lo, a_hi, i)
+        let b = get_u16(b_lo, b_hi, i)
+        let r: u16 = match op {
+            0u8 => a + b
+            1u8 => a - b
+            2u8 => sat_i16(sxt16(a) + sxt16(b))
+            3u8 => sat_i16(sxt16(a) - sxt16(b))
+            4u8 => sat_u16(a.to_i32() + b.to_i32())
+            5u8 => sat_u16(a.to_i32() - b.to_i32())
+            6u8 => a * b
+            7u8 => ((sxt16(a) * sxt16(b)) >> 16).to_u16()
+            8u8 => ((a.to_u32() * b.to_u32()) >> 16).to_u16()
+            9u8 => (((sxt16(a) * sxt16(b)) + 0x4000i32) >> 15).to_u16()
+            10u8 => if a < b { a } else { b }
+            11u8 => if a > b { a } else { b }
+            12u8 => if sxt16(a) < sxt16(b) { a } else { b }
+            13u8 => if sxt16(a) > sxt16(b) { a } else { b }
+            14u8 => ((a.to_u32() + b.to_u32() + 1u32) >> 1).to_u16()
+            15u8 => if a == b { 0xFFFFu16 } else { 0u16 }
+            16u8 => if sxt16(a) > sxt16(b) { 0xFFFFu16 } else { 0u16 }
+            _ => {
+                let sb = sxt16(b)
+                if sb < 0i32 { 0u16 - a } else if sb == 0i32 { 0u16 } else { a }
+            }
+        }
+        let (nl, nh) = set_u16(o_lo, o_hi, i, r)
+        o_lo = nl
+        o_hi = nh
+    }
+    (o_lo, o_hi)
+}
+
+/// Dword-wise binary ops (`0=add, 1=sub, 2=mull, 3=minu, 4=maxu, 5=mins, 6=maxs,
+/// 7=cmpeq, 8=cmpgt, 9=sign`).
+@overflow(wrap)
+priv fn map_bin_u32(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, op: u8) -> (u64, u64) {
+    let o_lo: u64 = 0u64
+    let o_hi: u64 = 0u64
+    for i in 0u64..4u64 {
+        let a = get_u32(a_lo, a_hi, i)
+        let b = get_u32(b_lo, b_hi, i)
+        let r: u32 = match op {
+            0u8 => a + b
+            1u8 => a - b
+            2u8 => a * b
+            3u8 => if a < b { a } else { b }
+            4u8 => if a > b { a } else { b }
+            5u8 => if sxt32(a) < sxt32(b) { a } else { b }
+            6u8 => if sxt32(a) > sxt32(b) { a } else { b }
+            7u8 => if a == b { 0xFFFF_FFFFu32 } else { 0u32 }
+            8u8 => if sxt32(a) > sxt32(b) { 0xFFFF_FFFFu32 } else { 0u32 }
+            _ => {
+                let sb = sxt32(b)
+                if sb < 0i64 { 0u32 - a } else if sb == 0i64 { 0u32 } else { a }
+            }
+        }
+        let (nl, nh) = set_u32(o_lo, o_hi, i, r)
+        o_lo = nl
+        o_hi = nh
+    }
+    (o_lo, o_hi)
+}
+
+@overflow(wrap)
+priv fn exec_pabs(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    width: u8,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    if insn.op(0u8).kind != .Reg { return .Unimplemented }
+    let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+    let s_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+    let .Some((s_lo, s_hi)) = s_opt else { return .Unimplemented }
+    let o_lo: u64 = 0u64
+    let o_hi: u64 = 0u64
+    match width {
+        1u8 => for i in 0u64..16u64 {
+            let v = get_u8(s_lo, s_hi, i)
+            let r = if (v & 0x80u8) != 0u8 { 0u8 - v } else { v }
+            let (nl, nh) = set_u8(o_lo, o_hi, i, r)
+            o_lo = nl
+            o_hi = nh
+        }
+        2u8 => for i in 0u64..8u64 {
+            let v = get_u16(s_lo, s_hi, i)
+            let r = if (v & 0x8000u16) != 0u16 { 0u16 - v } else { v }
+            let (nl, nh) = set_u16(o_lo, o_hi, i, r)
+            o_lo = nl
+            o_hi = nh
+        }
+        _ => for i in 0u64..4u64 {
+            let v = get_u32(s_lo, s_hi, i)
+            let r = if (v & 0x8000_0000u32) != 0u32 { 0u32 - v } else { v }
+            let (nl, nh) = set_u32(o_lo, o_hi, i, r)
+            o_lo = nl
+            o_hi = nh
+        }
+    }
+    cpu.xmm_set(d, o_lo, o_hi)
+    .Handled
+}
+
+priv fn read_shift_count(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if insn.op_count < 2u8 { return .None }
+    let op1 = insn.op(1u8)
+    match op1.kind {
+        .Imm => .Some(op1.imm & 0xFFu64)
+        .Reg => {
+            let .Some(s) = xmm16_idx(op1.reg) else { return .None }
+            let (lo, _) = cpu.xmm_get(s)
+            .Some(lo)
+        }
+        .Mem => {
+            let addr = sse_addr(cpu, insn, 1u8, next_ip, cfg)
+            let (lo, _) = mem_rd_u128(addr, true, cfg)?
+            .Some(lo)
+        }
+        _ => .None
+    }
+}
+
+/// Packed element shift: `kind` = `0=sllw, 1=slld, 2=sllq, 3=srlw, 4=srld, 5=srlq, 6=sraw, 7=srad`.
+@overflow(wrap)
+priv fn exec_pshift(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    kind: u8,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    if insn.op(0u8).kind != .Reg { return .Unimplemented }
+    let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+    let cnt_opt = read_shift_count(cpu, insn, next_ip, cfg) catch { f => return .Fault(f) }
+    let .Some(cnt) = cnt_opt else { return .Unimplemented }
+    let (a_lo, a_hi) = cpu.xmm_get(d)
+    let o_lo: u64 = 0u64
+    let o_hi: u64 = 0u64
+    match kind {
+        0u8 => for i in 0u64..8u64 {
+            let v = get_u16(a_lo, a_hi, i)
+            let r = if cnt >= 16u64 { 0u16 } else { v << cnt.to_u16() }
+            let (nl, nh) = set_u16(o_lo, o_hi, i, r)
+            o_lo = nl
+            o_hi = nh
+        }
+        1u8 => for i in 0u64..4u64 {
+            let v = get_u32(a_lo, a_hi, i)
+            let r = if cnt >= 32u64 { 0u32 } else { v << cnt.to_u32() }
+            let (nl, nh) = set_u32(o_lo, o_hi, i, r)
+            o_lo = nl
+            o_hi = nh
+        }
+        2u8 => {
+            o_lo = if cnt >= 64u64 { 0u64 } else { a_lo << cnt }
+            o_hi = if cnt >= 64u64 { 0u64 } else { a_hi << cnt }
+        }
+        3u8 => for i in 0u64..8u64 {
+            let v = get_u16(a_lo, a_hi, i)
+            let r = if cnt >= 16u64 { 0u16 } else { v >> cnt.to_u16() }
+            let (nl, nh) = set_u16(o_lo, o_hi, i, r)
+            o_lo = nl
+            o_hi = nh
+        }
+        4u8 => for i in 0u64..4u64 {
+            let v = get_u32(a_lo, a_hi, i)
+            let r = if cnt >= 32u64 { 0u32 } else { v >> cnt.to_u32() }
+            let (nl, nh) = set_u32(o_lo, o_hi, i, r)
+            o_lo = nl
+            o_hi = nh
+        }
+        5u8 => {
+            o_lo = if cnt >= 64u64 { 0u64 } else { a_lo >> cnt }
+            o_hi = if cnt >= 64u64 { 0u64 } else { a_hi >> cnt }
+        }
+        6u8 => for i in 0u64..8u64 {
+            let (nl, nh) = set_u16(o_lo, o_hi, i, sra16(get_u16(a_lo, a_hi, i), cnt))
+            o_lo = nl
+            o_hi = nh
+        }
+        _ => for i in 0u64..4u64 {
+            let (nl, nh) = set_u32(o_lo, o_hi, i, sra32(get_u32(a_lo, a_hi, i), cnt))
+            o_lo = nl
+            o_hi = nh
+        }
+    }
+    cpu.xmm_set(d, o_lo, o_hi)
+    .Handled
+}
+
+/// Sign- or zero-extend packed integers (`kind`: `0=bw, 1=bd, 2=bq, 3=wd, 4=wq, 5=dq`).
+/// Memory operand is read at exact architectural width (`m16`/`m32`/`m64`, unaligned).
+@overflow(wrap)
+priv fn exec_pmovext(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    kind: u8,
+    signed: bool,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    if insn.op(0u8).kind != .Reg { return .Unimplemented }
+    let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+    let src: u64 = match kind {
+        2u8 => {
+            let v_opt = read_xmm_or_mem16(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(v) = v_opt else { return .Unimplemented }
+            v.to_u64()
+        }
+        1u8 | 4u8 => {
+            let v_opt = read_xmm_or_mem32(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(v) = v_opt else { return .Unimplemented }
+            v.to_u64()
+        }
+        _ => {
+            let v_opt = read_xmm_or_mem64(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(v) = v_opt else { return .Unimplemented }
+            v
+        }
+    }
+    let o_lo: u64 = 0u64
+    let o_hi: u64 = 0u64
+    match kind {
+        0u8 => for i in 0u64..8u64 {
+            let b = ((src >> (i * 8u64)) & 0xFFu64).to_u8()
+            let w: u16 = if signed { sxt8(b).to_u16() } else { b.to_u16() }
+            let (nl, nh) = set_u16(o_lo, o_hi, i, w)
+            o_lo = nl
+            o_hi = nh
+        }
+        1u8 => for i in 0u64..4u64 {
+            let b = ((src >> (i * 8u64)) & 0xFFu64).to_u8()
+            let dw: u32 = if signed { sxt8(b).cast_unsigned() } else { b.to_u32() }
+            let (nl, nh) = set_u32(o_lo, o_hi, i, dw)
+            o_lo = nl
+            o_hi = nh
+        }
+        2u8 => for i in 0u64..2u64 {
+            let b = ((src >> (i * 8u64)) & 0xFFu64).to_u8()
+            let qw: u64 = if signed { sxt8(b).to_i64().cast_unsigned() } else { b.to_u64() }
+            let (nl, nh) = set_u64_lane(o_lo, o_hi, i, qw)
+            o_lo = nl
+            o_hi = nh
+        }
+        3u8 => for i in 0u64..4u64 {
+            let w = ((src >> (i * 16u64)) & 0xFFFFu64).to_u16()
+            let dw: u32 = if signed { sxt16(w).cast_unsigned() } else { w.to_u32() }
+            let (nl, nh) = set_u32(o_lo, o_hi, i, dw)
+            o_lo = nl
+            o_hi = nh
+        }
+        4u8 => for i in 0u64..2u64 {
+            let w = ((src >> (i * 16u64)) & 0xFFFFu64).to_u16()
+            let qw: u64 = if signed { sxt16(w).to_i64().cast_unsigned() } else { w.to_u64() }
+            let (nl, nh) = set_u64_lane(o_lo, o_hi, i, qw)
+            o_lo = nl
+            o_hi = nh
+        }
+        _ => for i in 0u64..2u64 {
+            let dw = ((src >> (i * 32u64)) & 0xFFFF_FFFFu64).to_u32()
+            let qw: u64 = if signed { sxt32(dw).cast_unsigned() } else { dw.to_u64() }
+            let (nl, nh) = set_u64_lane(o_lo, o_hi, i, qw)
+            o_lo = nl
+            o_hi = nh
+        }
+    }
+    cpu.xmm_set(d, o_lo, o_hi)
+    .Handled
+}
+
+// -----------------------------------------------------------------------------
+// Instruction dispatch
+// -----------------------------------------------------------------------------
+
+priv fn exec_bin_int(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    width: u8,
+    op: u8,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    if insn.op(0u8).kind != .Reg { return .Unimplemented }
+    let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+    let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+    let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+    let (a_lo, a_hi) = cpu.xmm_get(d)
+    let (o_lo, o_hi) = match width {
+        1u8 => map_bin_u8(a_lo, a_hi, b_lo, b_hi, op)
+        2u8 => map_bin_u16(a_lo, a_hi, b_lo, b_hi, op)
+        _ => map_bin_u32(a_lo, a_hi, b_lo, b_hi, op)
+    }
+    cpu.xmm_set(d, o_lo, o_hi)
+    .Handled
+}
+
+@overflow(wrap)
+priv fn exec_sse_int(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    match mn {
+        // Byte binary ops
+        .Paddb => exec_bin_int(mut cpu, insn, 1u8, 0u8, next_ip, cfg)
+        .Psubb => exec_bin_int(mut cpu, insn, 1u8, 1u8, next_ip, cfg)
+        .Paddsb => exec_bin_int(mut cpu, insn, 1u8, 2u8, next_ip, cfg)
+        .Psubsb => exec_bin_int(mut cpu, insn, 1u8, 3u8, next_ip, cfg)
+        .Paddusb => exec_bin_int(mut cpu, insn, 1u8, 4u8, next_ip, cfg)
+        .Psubusb => exec_bin_int(mut cpu, insn, 1u8, 5u8, next_ip, cfg)
+        .Pminub => exec_bin_int(mut cpu, insn, 1u8, 6u8, next_ip, cfg)
+        .Pmaxub => exec_bin_int(mut cpu, insn, 1u8, 7u8, next_ip, cfg)
+        .Pminsb => exec_bin_int(mut cpu, insn, 1u8, 8u8, next_ip, cfg)
+        .Pmaxsb => exec_bin_int(mut cpu, insn, 1u8, 9u8, next_ip, cfg)
+        .Pavgb => exec_bin_int(mut cpu, insn, 1u8, 10u8, next_ip, cfg)
+        .Pcmpeqb => exec_bin_int(mut cpu, insn, 1u8, 11u8, next_ip, cfg)
+        .Pcmpgtb => exec_bin_int(mut cpu, insn, 1u8, 12u8, next_ip, cfg)
+        .Psignb => exec_bin_int(mut cpu, insn, 1u8, 13u8, next_ip, cfg)
+        // Word binary ops
+        .Paddw => exec_bin_int(mut cpu, insn, 2u8, 0u8, next_ip, cfg)
+        .Psubw => exec_bin_int(mut cpu, insn, 2u8, 1u8, next_ip, cfg)
+        .Paddsw => exec_bin_int(mut cpu, insn, 2u8, 2u8, next_ip, cfg)
+        .Psubsw => exec_bin_int(mut cpu, insn, 2u8, 3u8, next_ip, cfg)
+        .Paddusw => exec_bin_int(mut cpu, insn, 2u8, 4u8, next_ip, cfg)
+        .Psubusw => exec_bin_int(mut cpu, insn, 2u8, 5u8, next_ip, cfg)
+        .Pmullw => exec_bin_int(mut cpu, insn, 2u8, 6u8, next_ip, cfg)
+        .Pmulhw => exec_bin_int(mut cpu, insn, 2u8, 7u8, next_ip, cfg)
+        .Pmulhuw => exec_bin_int(mut cpu, insn, 2u8, 8u8, next_ip, cfg)
+        .Pmulhrsw => exec_bin_int(mut cpu, insn, 2u8, 9u8, next_ip, cfg)
+        .Pminuw => exec_bin_int(mut cpu, insn, 2u8, 10u8, next_ip, cfg)
+        .Pmaxuw => exec_bin_int(mut cpu, insn, 2u8, 11u8, next_ip, cfg)
+        .Pminsw => exec_bin_int(mut cpu, insn, 2u8, 12u8, next_ip, cfg)
+        .Pmaxsw => exec_bin_int(mut cpu, insn, 2u8, 13u8, next_ip, cfg)
+        .Pavgw => exec_bin_int(mut cpu, insn, 2u8, 14u8, next_ip, cfg)
+        .Pcmpeqw => exec_bin_int(mut cpu, insn, 2u8, 15u8, next_ip, cfg)
+        .Pcmpgtw => exec_bin_int(mut cpu, insn, 2u8, 16u8, next_ip, cfg)
+        .Psignw => exec_bin_int(mut cpu, insn, 2u8, 17u8, next_ip, cfg)
+        // Dword binary ops
+        .Paddd => exec_bin_int(mut cpu, insn, 4u8, 0u8, next_ip, cfg)
+        .Psubd => exec_bin_int(mut cpu, insn, 4u8, 1u8, next_ip, cfg)
+        .Pmulld => exec_bin_int(mut cpu, insn, 4u8, 2u8, next_ip, cfg)
+        .Pminud => exec_bin_int(mut cpu, insn, 4u8, 3u8, next_ip, cfg)
+        .Pmaxud => exec_bin_int(mut cpu, insn, 4u8, 4u8, next_ip, cfg)
+        .Pminsd => exec_bin_int(mut cpu, insn, 4u8, 5u8, next_ip, cfg)
+        .Pmaxsd => exec_bin_int(mut cpu, insn, 4u8, 6u8, next_ip, cfg)
+        .Pcmpeqd => exec_bin_int(mut cpu, insn, 4u8, 7u8, next_ip, cfg)
+        .Pcmpgtd => exec_bin_int(mut cpu, insn, 4u8, 8u8, next_ip, cfg)
+        .Psignd => exec_bin_int(mut cpu, insn, 4u8, 9u8, next_ip, cfg)
+        // Qword binary ops & widening multiplies
+        .Paddq | .Psubq | .Pcmpeqq | .Pcmpgtq | .Pmuludq | .Pmuldq => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let (o_lo, o_hi) = match mn {
+                .Paddq => (a_lo + b_lo, a_hi + b_hi)
+                .Psubq => (a_lo - b_lo, a_hi - b_hi)
+                .Pcmpeqq => (
+                    if a_lo == b_lo { std.u64.MAX } else { 0u64 },
+                    if a_hi == b_hi { std.u64.MAX } else { 0u64 },
+                )
+                .Pcmpgtq => (
+                    if a_lo.cast_signed() > b_lo.cast_signed() { std.u64.MAX } else { 0u64 },
+                    if a_hi.cast_signed() > b_hi.cast_signed() { std.u64.MAX } else { 0u64 },
+                )
+                .Pmuludq => (
+                    (a_lo & 0xFFFF_FFFFu64) * (b_lo & 0xFFFF_FFFFu64),
+                    (a_hi & 0xFFFF_FFFFu64) * (b_hi & 0xFFFF_FFFFu64),
+                )
+                _ => (
+                    (sxt32(a_lo.to_u32()) * sxt32(b_lo.to_u32())).cast_unsigned(),
+                    (sxt32(a_hi.to_u32()) * sxt32(b_hi.to_u32())).cast_unsigned(),
+                )
+            }
+            cpu.xmm_set(d, o_lo, o_hi)
+            .Handled
+        }
+        .Pmaddwd => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let o_lo: u64 = 0u64
+            let o_hi: u64 = 0u64
+            for i in 0u64..4u64 {
+                let p0 = sxt16(get_u16(a_lo, a_hi, i * 2u64)) * sxt16(get_u16(b_lo, b_hi, i * 2u64))
+                let p1 = sxt16(get_u16(a_lo, a_hi, i * 2u64 + 1u64)) * sxt16(get_u16(b_lo, b_hi, i * 2u64 + 1u64))
+                let (nl, nh) = set_u32(o_lo, o_hi, i, (p0 + p1).cast_unsigned())
+                o_lo = nl
+                o_hi = nh
+            }
+            cpu.xmm_set(d, o_lo, o_hi)
+            .Handled
+        }
+        .Pmaddubsw => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let o_lo: u64 = 0u64
+            let o_hi: u64 = 0u64
+            for i in 0u64..8u64 {
+                let p0 = get_u8(a_lo, a_hi, i * 2u64).to_i32() * sxt8(get_u8(b_lo, b_hi, i * 2u64))
+                let p1 = get_u8(a_lo, a_hi, i * 2u64 + 1u64).to_i32() * sxt8(get_u8(b_lo, b_hi, i * 2u64 + 1u64))
+                let (nl, nh) = set_u16(o_lo, o_hi, i, sat_i16(p0 + p1))
+                o_lo = nl
+                o_hi = nh
+            }
+            cpu.xmm_set(d, o_lo, o_hi)
+            .Handled
+        }
+        .Psadbw => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let s0: u64 = 0u64
+            let s1: u64 = 0u64
+            for i in 0u64..8u64 {
+                let a0 = get_u8(a_lo, a_hi, i).to_u64()
+                let b0 = get_u8(b_lo, b_hi, i).to_u64()
+                s0 += if a0 >= b0 { a0 - b0 } else { b0 - a0 }
+                let a1 = get_u8(a_lo, a_hi, i + 8u64).to_u64()
+                let b1 = get_u8(b_lo, b_hi, i + 8u64).to_u64()
+                s1 += if a1 >= b1 { a1 - b1 } else { b1 - a1 }
+            }
+            cpu.xmm_set(d, s0, s1)
+            .Handled
+        }
+        .Pabsb => exec_pabs(mut cpu, insn, 1u8, next_ip, cfg)
+        .Pabsw => exec_pabs(mut cpu, insn, 2u8, next_ip, cfg)
+        .Pabsd => exec_pabs(mut cpu, insn, 4u8, next_ip, cfg)
+        // Bitwise & test
+        .Pand => exec_fp_bitwise(mut cpu, insn, 0u8, next_ip, cfg)
+        .Pandn => exec_fp_bitwise(mut cpu, insn, 1u8, next_ip, cfg)
+        .Por => exec_fp_bitwise(mut cpu, insn, 2u8, next_ip, cfg)
+        .Pxor => exec_fp_bitwise(mut cpu, insn, 3u8, next_ip, cfg)
+        .Ptest => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            cpu.zf = ((a_lo & b_lo) | (a_hi & b_hi)) == 0u64
+            cpu.cf = (((std.u64.MAX ^ a_lo) & b_lo) | ((std.u64.MAX ^ a_hi) & b_hi)) == 0u64
+            cpu.sf = false
+            cpu.of = false
+            cpu.set_pf(false)
+            .Handled
+        }
+        // Shifts
+        .Psllw => exec_pshift(mut cpu, insn, 0u8, next_ip, cfg)
+        .Pslld => exec_pshift(mut cpu, insn, 1u8, next_ip, cfg)
+        .Psllq => exec_pshift(mut cpu, insn, 2u8, next_ip, cfg)
+        .Psrlw => exec_pshift(mut cpu, insn, 3u8, next_ip, cfg)
+        .Psrld => exec_pshift(mut cpu, insn, 4u8, next_ip, cfg)
+        .Psrlq => exec_pshift(mut cpu, insn, 5u8, next_ip, cfg)
+        .Psraw => exec_pshift(mut cpu, insn, 6u8, next_ip, cfg)
+        .Psrad => exec_pshift(mut cpu, insn, 7u8, next_ip, cfg)
+        .Pslldq => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 1u8) else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let cnt = imm.to_u64()
+            if cnt == 0u64 {
+                return .Handled
+            }
+            if cnt >= 16u64 {
+                cpu.xmm_set(d, 0u64, 0u64)
+            } else if cnt >= 8u64 {
+                cpu.xmm_set(d, 0u64, a_lo << ((cnt - 8u64) * 8u64))
+            } else {
+                let bits = cnt * 8u64
+                cpu.xmm_set(d, a_lo << bits, (a_hi << bits) | (a_lo >> (64u64 - bits)))
+            }
+            .Handled
+        }
+        .Psrldq => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 1u8) else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let cnt = imm.to_u64()
+            if cnt == 0u64 {
+                return .Handled
+            }
+            if cnt >= 16u64 {
+                cpu.xmm_set(d, 0u64, 0u64)
+            } else if cnt >= 8u64 {
+                cpu.xmm_set(d, a_hi >> ((cnt - 8u64) * 8u64), 0u64)
+            } else {
+                let bits = cnt * 8u64
+                cpu.xmm_set(d, (a_lo >> bits) | (a_hi << (64u64 - bits)), a_hi >> bits)
+            }
+            .Handled
+        }
+        // Integer blends
+        .Pblendvb => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let m_idx = if insn.op_count >= 3u8 && insn.op(2u8).kind == .Reg {
+                let .Some(mi) = xmm16_idx(insn.op(2u8).reg) else { return .Unimplemented }
+                mi
+            } else {
+                0u8
+            }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let (m_lo, m_hi) = cpu.xmm_get(m_idx)
+            let o_lo: u64 = 0u64
+            let o_hi: u64 = 0u64
+            for i in 0u64..16u64 {
+                let sel = (get_u8(m_lo, m_hi, i) & 0x80u8) != 0u8
+                let v = if sel { get_u8(b_lo, b_hi, i) } else { get_u8(a_lo, a_hi, i) }
+                let (nl, nh) = set_u8(o_lo, o_hi, i, v)
+                o_lo = nl
+                o_hi = nh
+            }
+            cpu.xmm_set(d, o_lo, o_hi)
+            .Handled
+        }
+        .Pblendw => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let o_lo: u64 = 0u64
+            let o_hi: u64 = 0u64
+            for i in 0u64..8u64 {
+                let sel = ((imm.to_u64() >> i) & 1u64) != 0u64
+                let v = if sel { get_u16(b_lo, b_hi, i) } else { get_u16(a_lo, a_hi, i) }
+                let (nl, nh) = set_u16(o_lo, o_hi, i, v)
+                o_lo = nl
+                o_hi = nh
+            }
+            cpu.xmm_set(d, o_lo, o_hi)
+            .Handled
+        }
+        // Sign/zero extension (SSE4.1)
+        .Pmovsxbw => exec_pmovext(mut cpu, insn, 0u8, true, next_ip, cfg)
+        .Pmovsxbd => exec_pmovext(mut cpu, insn, 1u8, true, next_ip, cfg)
+        .Pmovsxbq => exec_pmovext(mut cpu, insn, 2u8, true, next_ip, cfg)
+        .Pmovsxwd => exec_pmovext(mut cpu, insn, 3u8, true, next_ip, cfg)
+        .Pmovsxwq => exec_pmovext(mut cpu, insn, 4u8, true, next_ip, cfg)
+        .Pmovsxdq => exec_pmovext(mut cpu, insn, 5u8, true, next_ip, cfg)
+        .Pmovzxbw => exec_pmovext(mut cpu, insn, 0u8, false, next_ip, cfg)
+        .Pmovzxbd => exec_pmovext(mut cpu, insn, 1u8, false, next_ip, cfg)
+        .Pmovzxbq => exec_pmovext(mut cpu, insn, 2u8, false, next_ip, cfg)
+        .Pmovzxwd => exec_pmovext(mut cpu, insn, 3u8, false, next_ip, cfg)
+        .Pmovzxwq => exec_pmovext(mut cpu, insn, 4u8, false, next_ip, cfg)
+        .Pmovzxdq => exec_pmovext(mut cpu, insn, 5u8, false, next_ip, cfg)
+        _ => .Unimplemented
+    }
+}

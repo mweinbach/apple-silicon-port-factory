@@ -1,0 +1,1136 @@
+/// Exact IEEE-754 80-bit extended-precision soft-float (`Fp80`) engine and lossless
+/// `[u8; 10]` <-> `f64` / `f32` conversions, implemented purely over `std.u64.Wide`
+/// (zero `u128` primitives, zero host FPCR mutation, zero double rounding).
+///
+/// Format of `m80fp` (`[u8; 10]` little-endian):
+/// - bytes `0..8`: 64-bit significand (`sig`), bit 63 = explicit integer bit `J`,
+///   bits `62..0` = 63-bit fraction (bit 62 = quiet bit for NaNs).
+/// - bytes `8..10`: bit 15 = sign, bits `14..0` = 15-bit biased exponent (bias `16383`).
+namespace x86_x87_sse
+
+/// Classification of a decoded 80-bit extended-precision x87 value.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum Fp80Kind {
+    Zero
+    Finite
+    Inf
+    Nan
+    /// 387+ unsupported encoding (pseudo-NaN, pseudo-infinity, or unnormal with `J = 0`).
+    Unsupported
+}
+
+/// Exact decoded 80-bit x87 extended-precision value (`sign` in `0..=1`, unbiased `exp`,
+/// normalized 64-bit `sig` with bit 63 set when `kind == .Finite`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Fp80 {
+    pub kind: Fp80Kind
+    pub sign: u8
+    pub exp: i32
+    pub sig: u64
+}
+
+/// Canonical negative 80-bit real indefinite QNaN (`0xFFFF_C000_0000_0000_0000`).
+pub const FP80_QNAN_INDEF: Fp80 = Fp80 {
+    kind: .Nan
+    sign: 1u8
+    exp: 0i32
+    sig: 0xC000_0000_0000_0000u64
+}
+
+pub const FP80_J_BIT: u64 = 1u64 << 63
+pub const FP80_Q_BIT: u64 = 1u64 << 62
+pub const FP80_FRAC_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+pub const FP80_PAYLOAD_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
+
+pub fn Fp80.zero(sign: u8) -> Fp80 {
+    Fp80 { kind: .Zero, sign: sign & 1u8, exp: 0i32, sig: 0u64 }
+}
+
+pub fn Fp80.inf(sign: u8) -> Fp80 {
+    Fp80 { kind: .Inf, sign: sign & 1u8, exp: 0i32, sig: FP80_J_BIT }
+}
+
+pub fn Fp80.one() -> Fp80 {
+    Fp80 { kind: .Finite, sign: 0u8, exp: 0i32, sig: FP80_J_BIT }
+}
+
+pub fn Fp80.is_signaling_nan(v: Fp80) -> bool {
+    v.kind == .Nan && (v.sig & FP80_Q_BIT) == 0u64
+}
+
+/// Ordering result of `Fp80.compare` (`.Unordered` for NaN/Unsupported).
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum Fp80Ord {
+    Greater
+    Less
+    Equal
+    Unordered
+}
+
+/// Decide whether to increment magnitude given `(sign, lsb_odd, round_bit, sticky, rc)`.
+priv fn should_round_up(sign: u8, lsb_odd: bool, round_bit: bool, sticky: bool, rc: u8) -> bool {
+    match rc & 3u8 {
+        0u8 => round_bit && (sticky || lsb_odd)
+        1u8 => sign != 0u8 && (round_bit || sticky)
+        2u8 => sign == 0u8 && (round_bit || sticky)
+        _ => false
+    }
+}
+
+priv fn prec_of(cw: u16) -> u32 {
+    match (cw >> 8) & 3u16 {
+        0u16 => 24u32
+        2u16 => 53u32
+        _ => 64u32
+    }
+}
+
+priv fn rc_of(cw: u16) -> u8 {
+    ((cw >> 10) & 3u16).to_u8()
+}
+
+// -----------------------------------------------------------------------------
+// Decoding & encoding (`m80fp`, `f64`, `f32`, `i64`)
+// -----------------------------------------------------------------------------
+
+/// Decode IEEE-754 `f32` bits to `Fp80` without quieting sNaNs or mutating `sw`.
+/// Returns `(value, is_denormal)`.
+@overflow(wrap)
+pub fn Fp80.from_f32_bits_raw(bits: u32) -> (Fp80, bool) {
+    let sign = (bits >> 31).to_u8()
+    let e = (bits >> 23) & 0xFFu32
+    let f = bits & 0x007F_FFFFu32
+    if e == 0xFFu32 {
+        if f == 0u32 {
+            (Fp80.inf(sign), false)
+        } else {
+            (Fp80 { kind: .Nan, sign, exp: 0i32, sig: FP80_J_BIT | (f.to_u64() << 40) }, false)
+        }
+    } else if e == 0u32 {
+        if f == 0u32 {
+            (Fp80.zero(sign), false)
+        } else {
+            let shifted = f.to_u64() << 40
+            let clz = shifted.leading_zeros()
+            (Fp80 { kind: .Finite, sign, exp: -126i32 - clz.to_i32(), sig: shifted << clz }, true)
+        }
+    } else {
+        (
+            Fp80 { kind: .Finite, sign, exp: e.to_i32() - 127i32, sig: FP80_J_BIT | (f.to_u64() << 40) },
+            false,
+        )
+    }
+}
+
+/// Convert IEEE-754 `f32` bits to `Fp80` for `FLD m32fp` (raises `SW.DE` on subnormal,
+/// raises `SW.IE` and quiets sNaN).
+pub fn Fp80.from_f32_bits(bits: u32, mut sw: u16) -> Fp80 {
+    let (v, de) = Fp80.from_f32_bits_raw(bits)
+    if de {
+        sw |= x86_cpu.X87_SW_DE
+    } else if v.kind == .Nan {
+        if v.is_signaling_nan() {
+            sw |= x86_cpu.X87_SW_IE
+        }
+        v.sig |= FP80_Q_BIT
+    }
+    v
+}
+
+/// Decode IEEE-754 `f64` bits to `Fp80` without quieting sNaNs or mutating `sw`.
+/// Returns `(value, is_denormal)`.
+@overflow(wrap)
+pub fn Fp80.from_f64_bits_raw(bits: u64) -> (Fp80, bool) {
+    let sign = (bits >> 63).to_u8()
+    let e = ((bits >> 52) & 0x7FFu64).to_u32()
+    let f = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if e == 0x7FFu32 {
+        if f == 0u64 {
+            (Fp80.inf(sign), false)
+        } else {
+            (Fp80 { kind: .Nan, sign, exp: 0i32, sig: FP80_J_BIT | (f << 11) }, false)
+        }
+    } else if e == 0u32 {
+        if f == 0u64 {
+            (Fp80.zero(sign), false)
+        } else {
+            let clz = f.leading_zeros()
+            (Fp80 { kind: .Finite, sign, exp: -1011i32 - clz.to_i32(), sig: f << clz }, true)
+        }
+    } else {
+        (
+            Fp80 { kind: .Finite, sign, exp: e.to_i32() - 1023i32, sig: FP80_J_BIT | (f << 11) },
+            false,
+        )
+    }
+}
+
+/// Convert IEEE-754 `f64` bits to `Fp80` for `FLD m64fp` (raises `SW.DE` on subnormal,
+/// raises `SW.IE` and quiets sNaN).
+pub fn Fp80.from_f64_bits(bits: u64, mut sw: u16) -> Fp80 {
+    let (v, de) = Fp80.from_f64_bits_raw(bits)
+    if de {
+        sw |= x86_cpu.X87_SW_DE
+    } else if v.kind == .Nan {
+        if v.is_signaling_nan() {
+            sw |= x86_cpu.X87_SW_IE
+        }
+        v.sig |= FP80_Q_BIT
+    }
+    v
+}
+
+/// Convert `f64` to `Fp80` without mutating any status word (for transcendental outputs).
+pub fn Fp80.from_f64_quiet(val: f64) -> Fp80 {
+    let dummy: u16 = 0u16
+    Fp80.from_f64_bits(std.f64.to_bits(val), mut dummy)
+}
+
+/// Decode a raw 10-byte `m80fp` value without quieting sNaNs or raising exceptions.
+@overflow(wrap)
+pub fn Fp80.from_bytes(b: [u8; 10]) -> Fp80 {
+    let sig = std.bytes.load_u64_le(b, 0)
+    let se = std.bytes.load_u16_le(b, 8)
+    let sign = (se >> 15).to_u8()
+    let e = (se & 0x7FFFu16).to_i32()
+    if e == 0x7FFFi32 {
+        if (sig >> 63) == 0u64 {
+            Fp80 { kind: .Unsupported, sign, exp: 0i32, sig }
+        } else if (sig & FP80_FRAC_MASK) == 0u64 {
+            Fp80.inf(sign)
+        } else {
+            Fp80 { kind: .Nan, sign, exp: 0i32, sig }
+        }
+    } else if e == 0i32 {
+        if sig == 0u64 {
+            Fp80.zero(sign)
+        } else {
+            let clz = sig.leading_zeros()
+            Fp80 { kind: .Finite, sign, exp: -16382i32 - clz.to_i32(), sig: sig << clz }
+        }
+    } else if (sig >> 63) == 0u64 {
+        Fp80 { kind: .Unsupported, sign, exp: e - 16383i32, sig }
+    } else {
+        Fp80 { kind: .Finite, sign, exp: e - 16383i32, sig }
+    }
+}
+
+/// Encode `Fp80` into 10 little-endian `m80fp` bytes.
+@overflow(wrap)
+pub fn Fp80.to_bytes(v: Fp80) -> [u8; 10] {
+    let s = v.sign.to_u16() << 15
+    let (sig, se) = match v.kind {
+        .Zero => (0u64, s)
+        .Inf => (FP80_J_BIT, s | 0x7FFFu16)
+        .Nan => (v.sig | FP80_J_BIT, s | 0x7FFFu16)
+        .Unsupported => (v.sig, s | 0x7FFFu16)
+        .Finite => {
+            let biased = v.exp + 16383i32
+            if biased >= 0x7FFFi32 {
+                (FP80_J_BIT, s | 0x7FFFu16)
+            } else if biased > 0i32 {
+                (v.sig, s | biased.to_u16())
+            } else {
+                let shr = (1i32 - biased).to_u64()
+                let sub_sig = if shr >= 64u64 { 0u64 } else { v.sig >> shr }
+                (sub_sig, s)
+            }
+        }
+    }
+    let out: [u8; 10] = [0u8; 10]
+    std.bytes.store_u64_le_slice(mut out, 0, sig)
+    std.bytes.store_u16_le_slice(mut out, 8, se)
+    out
+}
+
+/// Exact conversion of a signed 64-bit integer to `Fp80` (all 64 magnitude bits preserved).
+@overflow(wrap)
+pub fn Fp80.from_i64(v: i64) -> Fp80 {
+    if v == 0i64 {
+        return Fp80.zero(0u8)
+    }
+    let sign: u8 = if v < 0i64 { 1u8 } else { 0u8 }
+    let mag: u64 = if v < 0i64 { 0u64 - v.cast_unsigned() } else { v.cast_unsigned() }
+    let clz = mag.leading_zeros()
+    Fp80 { kind: .Finite, sign, exp: 63i32 - clz.to_i32(), sig: mag << clz }
+}
+
+/// Round `Fp80` to IEEE-754 `f64` bits under rounding control `rc`, updating `sw`
+/// (`IE`, `OE`, `UE`, `PE`, and `C1` when magnitude was rounded upward).
+@overflow(wrap)
+pub fn Fp80.to_f64_bits(v: Fp80, rc: u8, mut sw: u16) -> u64 {
+    let s = v.sign.to_u64() << 63
+    match v.kind {
+        .Zero => s
+        .Inf => s | 0x7FF0_0000_0000_0000u64
+        .Unsupported => {
+            sw |= x86_cpu.X87_SW_IE
+            F64_QNAN_INDEF
+        }
+        .Nan => {
+            if v.is_signaling_nan() {
+                sw |= x86_cpu.X87_SW_IE
+            }
+            let f = ((v.sig >> 11) & 0x000F_FFFF_FFFF_FFFFu64) | F64_QNAN_BIT
+            s | 0x7FF0_0000_0000_0000u64 | f
+        }
+        .Finite => {
+            let exp = v.exp
+            let sig = v.sig
+            if exp > 1023i32 {
+                sw |= x86_cpu.X87_SW_OE | x86_cpu.X87_SW_PE
+                let to_inf = match rc & 3u8 {
+                    3u8 => false
+                    1u8 => v.sign != 0u8
+                    2u8 => v.sign == 0u8
+                    _ => true
+                }
+                if to_inf {
+                    sw |= x86_cpu.X87_SW_C1
+                    return s | 0x7FF0_0000_0000_0000u64
+                }
+                return s | 0x7FEF_FFFF_FFFF_FFFFu64
+            }
+            if exp >= -1022i32 {
+                let hi = sig >> 11
+                let rem = sig & 0x7FFu64
+                if rem != 0u64 {
+                    sw |= x86_cpu.X87_SW_PE
+                    let rbit = (rem & 0x400u64) != 0u64
+                    let sticky = (rem & 0x3FFu64) != 0u64
+                    if should_round_up(v.sign, (hi & 1u64) != 0u64, rbit, sticky, rc) {
+                        sw |= x86_cpu.X87_SW_C1
+                        hi += 1u64
+                        if hi == (1u64 << 53) {
+                            hi >>= 1
+                            exp += 1i32
+                            if exp > 1023i32 {
+                                sw |= x86_cpu.X87_SW_OE
+                                return s | 0x7FF0_0000_0000_0000u64
+                            }
+                        }
+                    }
+                }
+                return s | ((exp + 1023i32).to_u64() << 52) | (hi & 0x000F_FFFF_FFFF_FFFFu64)
+            }
+            let shr = -1011i32 - exp
+            if shr >= 64i32 {
+                sw |= x86_cpu.X87_SW_UE | x86_cpu.X87_SW_PE
+                let rbit = shr == 64i32 && (sig >> 63) != 0u64
+                let sticky = if shr == 64i32 { (sig & FP80_FRAC_MASK) != 0u64 } else { sig != 0u64 }
+                if should_round_up(v.sign, false, rbit, sticky, rc) {
+                    sw |= x86_cpu.X87_SW_C1
+                    return s | 1u64
+                }
+                return s
+            }
+            let shr_u = shr.to_u64()
+            let hi = sig >> shr_u
+            let half = 1u64 << (shr_u - 1u64)
+            let rem = sig & ((1u64 << shr_u) - 1u64)
+            if rem != 0u64 {
+                sw |= x86_cpu.X87_SW_UE | x86_cpu.X87_SW_PE
+                let rbit = (rem & half) != 0u64
+                let sticky = (rem & (half - 1u64)) != 0u64
+                if should_round_up(v.sign, (hi & 1u64) != 0u64, rbit, sticky, rc) {
+                    sw |= x86_cpu.X87_SW_C1
+                    hi += 1u64
+                }
+            }
+            s | hi
+        }
+    }
+}
+
+/// Round `Fp80` directly to IEEE-754 `f32` bits under rounding control `rc` (single
+/// rounding, avoiding double rounding through `f64`), updating `sw`.
+@overflow(wrap)
+pub fn Fp80.to_f32_bits(v: Fp80, rc: u8, mut sw: u16) -> u32 {
+    let s = v.sign.to_u32() << 31
+    match v.kind {
+        .Zero => s
+        .Inf => s | 0x7F80_0000u32
+        .Unsupported => {
+            sw |= x86_cpu.X87_SW_IE
+            F32_QNAN_INDEF
+        }
+        .Nan => {
+            if v.is_signaling_nan() {
+                sw |= x86_cpu.X87_SW_IE
+            }
+            let f = ((v.sig >> 40).to_u32() & 0x007F_FFFFu32) | F32_QNAN_BIT
+            s | 0x7F80_0000u32 | f
+        }
+        .Finite => {
+            let exp = v.exp
+            let sig = v.sig
+            if exp > 127i32 {
+                sw |= x86_cpu.X87_SW_OE | x86_cpu.X87_SW_PE
+                let to_inf = match rc & 3u8 {
+                    3u8 => false
+                    1u8 => v.sign != 0u8
+                    2u8 => v.sign == 0u8
+                    _ => true
+                }
+                if to_inf {
+                    sw |= x86_cpu.X87_SW_C1
+                    return s | 0x7F80_0000u32
+                }
+                return s | 0x7F7F_FFFFu32
+            }
+            if exp >= -126i32 {
+                let hi = (sig >> 40).to_u32()
+                let rem = sig & ((1u64 << 40) - 1u64)
+                if rem != 0u64 {
+                    sw |= x86_cpu.X87_SW_PE
+                    let rbit = (rem & (1u64 << 39)) != 0u64
+                    let sticky = (rem & ((1u64 << 39) - 1u64)) != 0u64
+                    if should_round_up(v.sign, (hi & 1u32) != 0u32, rbit, sticky, rc) {
+                        sw |= x86_cpu.X87_SW_C1
+                        hi += 1u32
+                        if hi == (1u32 << 24) {
+                            hi >>= 1
+                            exp += 1i32
+                            if exp > 127i32 {
+                                sw |= x86_cpu.X87_SW_OE
+                                return s | 0x7F80_0000u32
+                            }
+                        }
+                    }
+                }
+                return s | ((exp + 127i32).to_u32() << 23) | (hi & 0x007F_FFFFu32)
+            }
+            let shr = -86i32 - exp
+            if shr >= 64i32 {
+                sw |= x86_cpu.X87_SW_UE | x86_cpu.X87_SW_PE
+                let rbit = shr == 64i32 && (sig >> 63) != 0u64
+                let sticky = if shr == 64i32 { (sig & FP80_FRAC_MASK) != 0u64 } else { sig != 0u64 }
+                if should_round_up(v.sign, false, rbit, sticky, rc) {
+                    sw |= x86_cpu.X87_SW_C1
+                    return s | 1u32
+                }
+                return s
+            }
+            let shr_u = shr.to_u64()
+            let hi = (sig >> shr_u).to_u32()
+            let half = 1u64 << (shr_u - 1u64)
+            let rem = sig & ((1u64 << shr_u) - 1u64)
+            if rem != 0u64 {
+                sw |= x86_cpu.X87_SW_UE | x86_cpu.X87_SW_PE
+                let rbit = (rem & half) != 0u64
+                let sticky = (rem & (half - 1u64)) != 0u64
+                if should_round_up(v.sign, (hi & 1u32) != 0u32, rbit, sticky, rc) {
+                    sw |= x86_cpu.X87_SW_C1
+                    hi += 1u32
+                }
+            }
+            s | hi
+        }
+    }
+}
+
+/// Public lossless conversion of `f64` bit pattern to 10-byte `m80fp` (preserves `±0`,
+/// `±inf`, subnormals, and exact `qNaN`/`sNaN` quiet bit + 51-bit payload).
+pub fn f64_bits_to_f80(bits: u64) -> [u8; 10] {
+    let (v, _) = Fp80.from_f64_bits_raw(bits)
+    v.to_bytes()
+}
+
+/// Public lossless conversion of `f64` to 10-byte `m80fp`.
+pub fn f64_to_f80(val: f64) -> [u8; 10] {
+    f64_bits_to_f80(std.f64.to_bits(val))
+}
+
+/// Public lossless conversion of `f32` bit pattern to 10-byte `m80fp`.
+pub fn f32_bits_to_f80(bits: u32) -> [u8; 10] {
+    let (v, _) = Fp80.from_f32_bits_raw(bits)
+    v.to_bytes()
+}
+
+/// Convert 10-byte `m80fp` to IEEE-754 `f64` bits under explicit rounding control `rc`,
+/// updating `sw` (`IE`/`OE`/`UE`/`PE`/`C1`). Quiets `sNaN` while preserving its 51-bit
+/// payload per IEEE-754 `convertFormat` and Intel SDM `FSTP m64fp`.
+pub fn f80_to_f64_bits_rc(bytes: [u8; 10], rc: u8, mut sw: u16) -> u64 {
+    Fp80.from_bytes(bytes).to_f64_bits(rc, mut sw)
+}
+
+/// Convert 10-byte `m80fp` to IEEE-754 `f32` bits under explicit rounding control `rc`,
+/// updating `sw` (`IE`/`OE`/`UE`/`PE`/`C1`).
+pub fn f80_to_f32_bits_rc(bytes: [u8; 10], rc: u8, mut sw: u16) -> u32 {
+    Fp80.from_bytes(bytes).to_f32_bits(rc, mut sw)
+}
+
+/// Convert 10-byte `m80fp` to IEEE-754 `f64` bits using round-to-nearest-even (`RN`).
+/// Preserves `±0`, `±inf`, subnormals, and NaN payloads (quieting `sNaN` per Intel SDM).
+pub fn f80_to_f64_bits(bytes: [u8; 10]) -> u64 {
+    let dummy: u16 = 0u16
+    f80_to_f64_bits_rc(bytes, x86_cpu.X87_RC_RN, mut dummy)
+}
+
+/// Convert 10-byte `m80fp` to `f64` using round-to-nearest-even (`RN`).
+pub fn f80_to_f64(bytes: [u8; 10]) -> f64 {
+    std.f64.from_bits(f80_to_f64_bits(bytes))
+}
+
+// -----------------------------------------------------------------------------
+// Rounding & exact arithmetic
+// -----------------------------------------------------------------------------
+
+priv fn sticky_u64(cond: bool) -> u64 {
+    if cond { 1u64 } else { 0u64 }
+}
+
+/// Shift normalized `(hi, lo)` right by `shift` bits (`shift >= 1`), collapsing all
+/// discarded bits into bit 0 of the returned `lo`.
+@overflow(wrap)
+priv fn shr_sticky_128(hi: u64, lo: u64, shift: u64) -> (u64, u64) {
+    if shift >= 128u64 {
+        (0u64, sticky_u64(hi != 0u64 || lo != 0u64))
+    } else if shift >= 64u64 {
+        let s = shift - 64u64
+        let lost_hi = if s > 0u64 { (hi & ((1u64 << s) - 1u64)) != 0u64 } else { false }
+        (0u64, (hi >> s) | sticky_u64(lo != 0u64 || lost_hi))
+    } else {
+        let new_hi = hi >> shift
+        let lost_lo = (lo & ((1u64 << shift) - 1u64)) != 0u64
+        let new_lo = (hi << (64u64 - shift)) | (lo >> shift) | sticky_u64(lost_lo)
+        (new_hi, new_lo)
+    }
+}
+
+/// Round a normalized 128-bit significand `(hi, lo)` (bit 63 of `hi` set) to `prec_bits`
+/// (`24`, `53`, or `64`) under rounding control `rc`, enforcing the 80-bit exponent range
+/// `[-16382, 16383]` and updating `sw` (`OE`, `UE`, `PE`, `C1`).
+@overflow(wrap)
+pub fn Fp80.round_from_parts(
+    sign: u8,
+    exp_in: i32,
+    hi_in: u64,
+    lo: u64,
+    prec_bits: u32,
+    rc: u8,
+    mut sw: u16,
+) -> Fp80 {
+    let exp = exp_in
+    let hi = hi_in
+    let rshift = (64u32 - prec_bits).to_u64()
+    if exp < -16382i32 {
+        let shift = (-16382i32 - exp).to_u64()
+        let (sub_hi, sub_lo) = shr_sticky_128(hi, lo, shift)
+        let (q, rbit, sticky) = if rshift == 0u64 {
+            (sub_hi, (sub_lo >> 63) != 0u64, (sub_lo & FP80_FRAC_MASK) != 0u64)
+        } else {
+            let low_mask = (1u64 << rshift) - 1u64
+            let rem = sub_hi & low_mask
+            let half = 1u64 << (rshift - 1u64)
+            (sub_hi >> rshift, (rem & half) != 0u64, (rem & (half - 1u64)) != 0u64 || sub_lo != 0u64)
+        }
+        if rbit || sticky {
+            sw |= x86_cpu.X87_SW_UE | x86_cpu.X87_SW_PE
+            if should_round_up(sign, (q & 1u64) != 0u64, rbit, sticky, rc) {
+                sw |= x86_cpu.X87_SW_C1
+                q += 1u64
+            }
+        }
+        let full_sig = q << rshift
+        if full_sig == 0u64 {
+            return Fp80.zero(sign)
+        }
+        let clz = full_sig.leading_zeros()
+        if clz == 0u64 {
+            return Fp80 { kind: .Finite, sign, exp: -16382i32, sig: full_sig }
+        }
+        return Fp80 { kind: .Finite, sign, exp: -16382i32 - clz.to_i32(), sig: full_sig << clz }
+    }
+
+    let (rbit, sticky) = if rshift == 0u64 {
+        ((lo >> 63) != 0u64, (lo & FP80_FRAC_MASK) != 0u64)
+    } else {
+        let low_mask = (1u64 << rshift) - 1u64
+        let rem = hi & low_mask
+        let half = 1u64 << (rshift - 1u64)
+        let rb = (rem & half) != 0u64
+        let st = (rem & (half - 1u64)) != 0u64 || lo != 0u64
+        hi >>= rshift
+        (rb, st)
+    }
+    if rbit || sticky {
+        sw |= x86_cpu.X87_SW_PE
+        if should_round_up(sign, (hi & 1u64) != 0u64, rbit, sticky, rc) {
+            sw |= x86_cpu.X87_SW_C1
+            let (next, ov) = std.u64.carrying_add(hi, 1u64, false)
+            let limit_ov = if rshift == 0u64 { ov } else { next == (1u64 << prec_bits.to_u64()) }
+            if limit_ov {
+                hi = 1u64 << (prec_bits - 1u32).to_u64()
+                exp += 1i32
+            } else {
+                hi = next
+            }
+        }
+    }
+    let final_sig = hi << rshift
+    if exp > 16383i32 {
+        sw |= x86_cpu.X87_SW_OE | x86_cpu.X87_SW_PE
+        let to_inf = match rc & 3u8 {
+            3u8 => false
+            1u8 => sign != 0u8
+            2u8 => sign == 0u8
+            _ => true
+        }
+        if to_inf {
+            sw |= x86_cpu.X87_SW_C1
+            return Fp80.inf(sign)
+        }
+        sw &= std.u16.MAX ^ x86_cpu.X87_SW_C1
+        let max_sig = if rshift == 0u64 { std.u64.MAX } else { std.u64.MAX ^ ((1u64 << rshift) - 1u64) }
+        return Fp80 { kind: .Finite, sign, exp: 16383i32, sig: max_sig }
+    }
+    Fp80 { kind: .Finite, sign, exp, sig: final_sig }
+}
+
+/// Round a normalized 128-bit significand `(hi, lo)` (bit 63 of `hi` set) directly into
+/// IEEE-754 `f64` bits (single rounding, exact tinyness-before-rounding `FTZ`).
+@overflow(wrap)
+priv fn round_parts_to_f64_bits(sign: u8, exp_in: i32, hi_in: u64, lo: u64, rc: u8, ftz: bool) -> u64 {
+    let exp = exp_in
+    let hi = hi_in
+    let s = (sign & 1u8).to_u64() << 63
+    if exp < -1022i32 {
+        // Intel SDM: FTZ flushes whenever the exact result is tiny (before rounding).
+        if ftz {
+            return s
+        }
+        let shift = (-1022i32 - exp).to_u64()
+        let (sub_hi, sub_lo) = shr_sticky_128(hi, lo, shift)
+        let q = sub_hi >> 11
+        let rem = sub_hi & 0x7FFu64
+        let rbit = (rem & 0x400u64) != 0u64
+        let sticky = (rem & 0x3FFu64) != 0u64 || sub_lo != 0u64
+        if (rbit || sticky) && should_round_up(sign, (q & 1u64) != 0u64, rbit, sticky, rc) {
+            q += 1u64
+        }
+        return s | q
+    }
+    let rem = hi & 0x7FFu64
+    let rbit = (rem & 0x400u64) != 0u64
+    let sticky = (rem & 0x3FFu64) != 0u64 || lo != 0u64
+    hi >>= 11
+    if (rbit || sticky) && should_round_up(sign, (hi & 1u64) != 0u64, rbit, sticky, rc) {
+        hi += 1u64
+        if hi == (1u64 << 53) {
+            hi >>= 1
+            exp += 1i32
+        }
+    }
+    if exp > 1023i32 {
+        let to_inf = match rc & 3u8 {
+            3u8 => false
+            1u8 => sign != 0u8
+            2u8 => sign == 0u8
+            _ => true
+        }
+        return if to_inf { s | 0x7FF0_0000_0000_0000u64 } else { s | 0x7FEF_FFFF_FFFF_FFFFu64 }
+    }
+    s | ((exp + 1023i32).to_u64() << 52) | (hi & 0x000F_FFFF_FFFF_FFFFu64)
+}
+
+/// Round a normalized 128-bit significand `(hi, lo)` (bit 63 of `hi` set) directly into
+/// IEEE-754 `f32` bits (single rounding, exact tinyness-before-rounding `FTZ`).
+@overflow(wrap)
+priv fn round_parts_to_f32_bits(sign: u8, exp_in: i32, hi_in: u64, lo: u64, rc: u8, ftz: bool) -> u32 {
+    let exp = exp_in
+    let hi = hi_in
+    let s = (sign & 1u8).to_u32() << 31
+    if exp < -126i32 {
+        if ftz {
+            return s
+        }
+        let shift = (-126i32 - exp).to_u64()
+        let (sub_hi, sub_lo) = shr_sticky_128(hi, lo, shift)
+        let q = (sub_hi >> 40).to_u32()
+        let rem = sub_hi & ((1u64 << 40) - 1u64)
+        let rbit = (rem & (1u64 << 39)) != 0u64
+        let sticky = (rem & ((1u64 << 39) - 1u64)) != 0u64 || sub_lo != 0u64
+        if (rbit || sticky) && should_round_up(sign, (q & 1u32) != 0u32, rbit, sticky, rc) {
+            q += 1u32
+        }
+        return s | q
+    }
+    let rem = hi & ((1u64 << 40) - 1u64)
+    let rbit = (rem & (1u64 << 39)) != 0u64
+    let sticky = (rem & ((1u64 << 39) - 1u64)) != 0u64 || lo != 0u64
+    let q = (hi >> 40).to_u32()
+    if (rbit || sticky) && should_round_up(sign, (q & 1u32) != 0u32, rbit, sticky, rc) {
+        q += 1u32
+        if q == (1u32 << 24) {
+            q >>= 1
+            exp += 1i32
+        }
+    }
+    if exp > 127i32 {
+        let to_inf = match rc & 3u8 {
+            3u8 => false
+            1u8 => sign != 0u8
+            2u8 => sign == 0u8
+            _ => true
+        }
+        return if to_inf { s | 0x7F80_0000u32 } else { s | 0x7F7F_FFFFu32 }
+    }
+    s | ((exp + 127i32).to_u32() << 23) | (q & 0x007F_FFFFu32)
+}
+
+/// Exact normalized `(sign, exp, hi, lo)` sum of two finite `Fp80` values, or `.None` on
+/// exact cancellation to zero.
+@overflow(wrap)
+priv fn add_finite_parts(a: Fp80, b: Fp80) -> Option<(u8, i32, u64, u64)> {
+    let (big, small) = if a.exp > b.exp || (a.exp == b.exp && a.sig >= b.sig) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+    let diff = (big.exp - small.exp).to_u64()
+    let (s_hi, s_lo) = if diff == 0u64 {
+        (small.sig, 0u64)
+    } else {
+        shr_sticky_128(small.sig, 0u64, diff)
+    }
+    if big.sign == small.sign {
+        let (sum_hi, carry) = std.u64.carrying_add(big.sig, s_hi, false)
+        if carry {
+            let out_hi = FP80_J_BIT | (sum_hi >> 1)
+            let out_lo = ((sum_hi & 1u64) << 63) | (s_lo >> 1) | (s_lo & 1u64)
+            .Some((big.sign, big.exp + 1i32, out_hi, out_lo))
+        } else {
+            .Some((big.sign, big.exp, sum_hi, s_lo))
+        }
+    } else {
+        let (lo_sub, borrow) = std.u64.borrowing_sub(0u64, s_lo, false)
+        let hi_sub = big.sig - s_hi - sticky_u64(borrow)
+        if hi_sub == 0u64 && lo_sub == 0u64 {
+            return .None
+        }
+        if hi_sub != 0u64 {
+            let clz = hi_sub.leading_zeros()
+            if clz == 0u64 {
+                .Some((big.sign, big.exp, hi_sub, lo_sub))
+            } else {
+                .Some((big.sign, big.exp - clz.to_i32(), (hi_sub << clz) | (lo_sub >> (64u64 - clz)), lo_sub << clz))
+            }
+        } else {
+            let clz = lo_sub.leading_zeros()
+            .Some((big.sign, big.exp - 64i32 - clz.to_i32(), lo_sub << clz, 0u64))
+        }
+    }
+}
+
+/// Exact normalized `(exp, hi, lo)` product of two finite `Fp80` values.
+@overflow(wrap)
+priv fn mul_finite_parts(a: Fp80, b: Fp80) -> (i32, u64, u64) {
+    let p = std.u64.mul_wide(a.sig, b.sig)
+    if (p.hi >> 63) != 0u64 {
+        (a.exp + b.exp + 1i32, p.hi, p.lo)
+    } else {
+        (a.exp + b.exp, (p.hi << 1) | (p.lo >> 63), p.lo << 1)
+    }
+}
+
+/// Exact normalized `(exp, hi, lo)` quotient of two finite non-zero `Fp80` values.
+@overflow(wrap)
+priv fn div_finite_parts(a: Fp80, b: Fp80) -> (i32, u64, u64) {
+    let (exp, n_hi, n_lo) = if a.sig >= b.sig {
+        (a.exp - b.exp, a.sig >> 1, a.sig << 63)
+    } else {
+        (a.exp - b.exp - 1i32, a.sig, 0u64)
+    }
+    let (q, rem) = std.u64.div_rem_wide(std.u64.Wide { hi: n_hi, lo: n_lo }, b.sig) catch {
+        std.DivByZero {} => (0u64, 0u64)
+        std.Overflow {} => (0u64, 0u64)
+    }
+    let rem_hi = (rem >> 63) != 0u64
+    let rem2 = rem << 1
+    let rbit = rem_hi || rem2 >= b.sig
+    let rem_after = if rbit { rem2 - b.sig } else { rem2 }
+    let lo = (if rbit { FP80_J_BIT } else { 0u64 }) | sticky_u64(rem_after != 0u64)
+    (exp, q, lo)
+}
+
+/// Exact normalized `(exp, hi, lo)` square root of a positive finite `Fp80` value.
+@overflow(wrap)
+priv fn sqrt_finite_parts(a: Fp80) -> (i32, u64, u64) {
+    let (exp_even, m_hi, m_lo) = if (a.exp & 1i32) != 0i32 {
+        (a.exp - 1i32, a.sig, 0u64)
+    } else {
+        (a.exp, a.sig >> 1, a.sig << 63)
+    }
+    // `m` is in `[2^126, 2^128)`, so `q = floor(sqrt(m))` lies in `[2^63, 2^64)`.
+    let q: u64 = FP80_J_BIT
+    let bit: u64 = 1u64 << 62
+    while bit != 0u64 {
+        let cand = q | bit
+        let sq = std.u64.mul_wide(cand, cand)
+        if sq.hi < m_hi || (sq.hi == m_hi && sq.lo <= m_lo) {
+            q = cand
+        }
+        bit >>= 1
+    }
+    let sq = std.u64.mul_wide(q, q)
+    let (rem_lo, borrow) = std.u64.borrowing_sub(m_lo, sq.lo, false)
+    let rem_hi = m_hi - sq.hi - sticky_u64(borrow)
+    // `sqrt(m) > q + 0.5` iff `rem > q` (exact midpoint is impossible for integers).
+    let lo = if rem_hi == 0u64 && rem_lo == 0u64 {
+        0u64
+    } else if rem_hi != 0u64 || rem_lo > q {
+        FP80_J_BIT | 1u64
+    } else {
+        1u64
+    }
+    (exp_even >> 1, q, lo)
+}
+
+/// Intel x87 dual-NaN selection rule: raises `SW.IE` on any sNaN, picks the larger
+/// significand (QNaN beats sNaN; larger 62-bit payload wins; positive sign on tie),
+/// and quiets the result.
+pub fn Fp80.select_nan(a: Fp80, b: Fp80, mut sw: u16) -> Fp80 {
+    if a.is_signaling_nan() || b.is_signaling_nan() {
+        sw |= x86_cpu.X87_SW_IE
+    }
+    let res = if a.kind == .Nan && b.kind == .Nan {
+        let a_snan = a.is_signaling_nan()
+        let b_snan = b.is_signaling_nan()
+        if !a_snan && b_snan {
+            a
+        } else if a_snan && !b_snan {
+            b
+        } else {
+            let pa = a.sig & FP80_PAYLOAD_MASK
+            let pb = b.sig & FP80_PAYLOAD_MASK
+            if pa > pb {
+                a
+            } else if pb > pa {
+                b
+            } else {
+                Fp80 { kind: a.kind, sign: a.sign & b.sign, exp: a.exp, sig: a.sig }
+            }
+        }
+    } else if a.kind == .Nan {
+        a
+    } else {
+        b
+    }
+    res.sig |= FP80_J_BIT | FP80_Q_BIT
+    res
+}
+
+/// Exact 80-bit addition `a + b` honoring `cw` precision control (`24`/`53`/`64`) and
+/// rounding control (`RN`/`RM`/`RP`/`RZ`).
+pub fn Fp80.add(a: Fp80, b: Fp80, cw: u16, mut sw: u16) -> Fp80 {
+    if a.kind == .Unsupported || b.kind == .Unsupported {
+        sw |= x86_cpu.X87_SW_IE
+        return FP80_QNAN_INDEF
+    }
+    if a.kind == .Nan || b.kind == .Nan {
+        return Fp80.select_nan(a, b, mut sw)
+    }
+    let rc = rc_of(cw)
+    let prec = prec_of(cw)
+    match a.kind {
+        .Inf => match b.kind {
+            .Inf => if a.sign != b.sign {
+                sw |= x86_cpu.X87_SW_IE
+                FP80_QNAN_INDEF
+            } else {
+                a
+            }
+            _ => a
+        }
+        .Zero => match b.kind {
+            .Inf => b
+            .Zero => {
+                let s = if a.sign == b.sign { a.sign } else if rc == x86_cpu.X87_RC_RM { 1u8 } else { 0u8 }
+                Fp80.zero(s)
+            }
+            .Finite => Fp80.round_from_parts(b.sign, b.exp, b.sig, 0u64, prec, rc, mut sw)
+            _ => FP80_QNAN_INDEF
+        }
+        .Finite => match b.kind {
+            .Inf => b
+            .Zero => Fp80.round_from_parts(a.sign, a.exp, a.sig, 0u64, prec, rc, mut sw)
+            .Finite => match add_finite_parts(a, b) {
+                .None => Fp80.zero(if rc == x86_cpu.X87_RC_RM { 1u8 } else { 0u8 })
+                .Some((s, e, hi, lo)) => Fp80.round_from_parts(s, e, hi, lo, prec, rc, mut sw)
+            }
+            _ => FP80_QNAN_INDEF
+        }
+        _ => FP80_QNAN_INDEF
+    }
+}
+
+/// Exact 80-bit subtraction `a - b`.
+pub fn Fp80.sub(a: Fp80, b: Fp80, cw: u16, mut sw: u16) -> Fp80 {
+    let nb = if b.kind != .Nan && b.kind != .Unsupported {
+        Fp80 { kind: b.kind, sign: b.sign ^ 1u8, exp: b.exp, sig: b.sig }
+    } else {
+        b
+    }
+    Fp80.add(a, nb, cw, mut sw)
+}
+
+/// Exact 80-bit multiplication `a * b`.
+pub fn Fp80.mul(a: Fp80, b: Fp80, cw: u16, mut sw: u16) -> Fp80 {
+    if a.kind == .Unsupported || b.kind == .Unsupported {
+        sw |= x86_cpu.X87_SW_IE
+        return FP80_QNAN_INDEF
+    }
+    if a.kind == .Nan || b.kind == .Nan {
+        return Fp80.select_nan(a, b, mut sw)
+    }
+    let sign = a.sign ^ b.sign
+    if (a.kind == .Inf && b.kind == .Zero) || (a.kind == .Zero && b.kind == .Inf) {
+        sw |= x86_cpu.X87_SW_IE
+        return FP80_QNAN_INDEF
+    }
+    if a.kind == .Inf || b.kind == .Inf {
+        return Fp80.inf(sign)
+    }
+    if a.kind == .Zero || b.kind == .Zero {
+        return Fp80.zero(sign)
+    }
+    let (exp, hi, lo) = mul_finite_parts(a, b)
+    Fp80.round_from_parts(sign, exp, hi, lo, prec_of(cw), rc_of(cw), mut sw)
+}
+
+/// Exact 80-bit division `a / b`.
+pub fn Fp80.div(a: Fp80, b: Fp80, cw: u16, mut sw: u16) -> Fp80 {
+    if a.kind == .Unsupported || b.kind == .Unsupported {
+        sw |= x86_cpu.X87_SW_IE
+        return FP80_QNAN_INDEF
+    }
+    if a.kind == .Nan || b.kind == .Nan {
+        return Fp80.select_nan(a, b, mut sw)
+    }
+    let sign = a.sign ^ b.sign
+    if (a.kind == .Zero && b.kind == .Zero) || (a.kind == .Inf && b.kind == .Inf) {
+        sw |= x86_cpu.X87_SW_IE
+        return FP80_QNAN_INDEF
+    }
+    if a.kind == .Finite && b.kind == .Zero {
+        sw |= x86_cpu.X87_SW_ZE
+        return Fp80.inf(sign)
+    }
+    if a.kind == .Inf {
+        return Fp80.inf(sign)
+    }
+    if a.kind == .Zero || b.kind == .Inf {
+        return Fp80.zero(sign)
+    }
+    let (exp, hi, lo) = div_finite_parts(a, b)
+    Fp80.round_from_parts(sign, exp, hi, lo, prec_of(cw), rc_of(cw), mut sw)
+}
+
+/// Exact 80-bit square root `sqrt(a)`.
+pub fn Fp80.sqrt(a: Fp80, cw: u16, mut sw: u16) -> Fp80 {
+    match a.kind {
+        .Unsupported => {
+            sw |= x86_cpu.X87_SW_IE
+            FP80_QNAN_INDEF
+        }
+        .Nan => {
+            if a.is_signaling_nan() {
+                sw |= x86_cpu.X87_SW_IE
+            }
+            Fp80 { kind: .Nan, sign: a.sign, exp: a.exp, sig: a.sig | FP80_J_BIT | FP80_Q_BIT }
+        }
+        .Zero => a
+        .Inf => if a.sign != 0u8 {
+            sw |= x86_cpu.X87_SW_IE
+            FP80_QNAN_INDEF
+        } else {
+            a
+        }
+        .Finite => if a.sign != 0u8 {
+            sw |= x86_cpu.X87_SW_IE
+            FP80_QNAN_INDEF
+        } else {
+            let (exp, hi, lo) = sqrt_finite_parts(a)
+            Fp80.round_from_parts(0u8, exp, hi, lo, prec_of(cw), rc_of(cw), mut sw)
+        }
+    }
+}
+
+/// Exact 80-bit round-to-integer (`FRNDINT`) under rounding control `rc`.
+@overflow(wrap)
+pub fn Fp80.frndint(v: Fp80, rc: u8, mut sw: u16) -> Fp80 {
+    match v.kind {
+        .Unsupported => {
+            sw |= x86_cpu.X87_SW_IE
+            FP80_QNAN_INDEF
+        }
+        .Nan => {
+            if v.is_signaling_nan() {
+                sw |= x86_cpu.X87_SW_IE
+            }
+            Fp80 { kind: .Nan, sign: v.sign, exp: v.exp, sig: v.sig | FP80_J_BIT | FP80_Q_BIT }
+        }
+        .Zero | .Inf => v
+        .Finite => {
+            if v.exp >= 63i32 {
+                return v
+            }
+            if v.exp < 0i32 {
+                sw |= x86_cpu.X87_SW_PE
+                let rbit = v.exp == -1i32 && (v.sig >> 63) != 0u64
+                let sticky = if v.exp == -1i32 { (v.sig & FP80_FRAC_MASK) != 0u64 } else { true }
+                if should_round_up(v.sign, false, rbit, sticky, rc) {
+                    sw |= x86_cpu.X87_SW_C1
+                    return Fp80 { kind: .Finite, sign: v.sign, exp: 0i32, sig: FP80_J_BIT }
+                }
+                return Fp80.zero(v.sign)
+            }
+            let shift = (63i32 - v.exp).to_u64()
+            let mask = (1u64 << shift) - 1u64
+            let frac = v.sig & mask
+            if frac == 0u64 {
+                return v
+            }
+            sw |= x86_cpu.X87_SW_PE
+            let int_part = v.sig >> shift
+            let half = 1u64 << (shift - 1u64)
+            let rbit = (frac & half) != 0u64
+            let sticky = (frac & (half - 1u64)) != 0u64
+            let exp = v.exp
+            if should_round_up(v.sign, (int_part & 1u64) != 0u64, rbit, sticky, rc) {
+                sw |= x86_cpu.X87_SW_C1
+                int_part += 1u64
+                if int_part == (1u64 << (v.exp.to_u64() + 1u64)) {
+                    exp += 1i32
+                }
+            }
+            Fp80 { kind: .Finite, sign: v.sign, exp, sig: int_part << (63i32 - exp).to_u64() }
+        }
+    }
+}
+
+/// Exact conversion to a signed `bits`-bit (`16`, `32`, or `64`) integer under `rc`.
+/// Returns the architectural integer indefinite (`1 << (bits - 1)`) and sets `SW.IE`
+/// (without `SW.PE`) on NaN, Inf, Unsupported, or out-of-range values.
+@overflow(wrap)
+pub fn Fp80.to_int_bits(v: Fp80, bits: u32, rc: u8, mut sw: u16) -> u64 {
+    let indef = 1u64 << (bits - 1u32).to_u64()
+    let mask = if bits == 64u32 { std.u64.MAX } else { (1u64 << bits.to_u64()) - 1u64 }
+    match v.kind {
+        .Zero => 0u64
+        .Inf | .Nan | .Unsupported => {
+            sw |= x86_cpu.X87_SW_IE
+            indef
+        }
+        .Finite => {
+            let pe = false
+            let rounded_up = false
+            let mag: u64 = 0u64
+            if v.exp < 0i32 {
+                pe = true
+                let rbit = v.exp == -1i32 && (v.sig >> 63) != 0u64
+                let sticky = if v.exp == -1i32 { (v.sig & FP80_FRAC_MASK) != 0u64 } else { true }
+                if should_round_up(v.sign, false, rbit, sticky, rc) {
+                    rounded_up = true
+                    mag = 1u64
+                }
+            } else if v.exp >= 64i32 {
+                sw |= x86_cpu.X87_SW_IE
+                return indef
+            } else if v.exp == 63i32 {
+                if bits == 64u32 && v.sign != 0u8 && v.sig == FP80_J_BIT {
+                    return indef
+                }
+                sw |= x86_cpu.X87_SW_IE
+                return indef
+            } else {
+                let shift = (63i32 - v.exp).to_u64()
+                let m = v.sig >> shift
+                let frac = v.sig & ((1u64 << shift) - 1u64)
+                if frac != 0u64 {
+                    pe = true
+                    let half = 1u64 << (shift - 1u64)
+                    let rbit = (frac & half) != 0u64
+                    let sticky = (frac & (half - 1u64)) != 0u64
+                    if should_round_up(v.sign, (m & 1u64) != 0u64, rbit, sticky, rc) {
+                        rounded_up = true
+                        m += 1u64
+                    }
+                }
+                mag = m
+            }
+            let max_pos = indef - 1u64
+            if v.sign == 0u8 {
+                if mag > max_pos {
+                    sw |= x86_cpu.X87_SW_IE
+                    indef
+                } else {
+                    if pe { sw |= x86_cpu.X87_SW_PE }
+                    if rounded_up { sw |= x86_cpu.X87_SW_C1 }
+                    mag & mask
+                }
+            } else if mag > indef {
+                sw |= x86_cpu.X87_SW_IE
+                indef
+            } else {
+                if pe { sw |= x86_cpu.X87_SW_PE }
+                if rounded_up { sw |= x86_cpu.X87_SW_C1 }
+                (0u64 - mag) & mask
+            }
+        }
+    }
+}
+
+/// Exact 80-bit comparison returning `Fp80Ord` (raises `SW.IE` on Unsupported, sNaN,
+/// or any NaN when `signaling == true`).
+pub fn Fp80.compare(a: Fp80, b: Fp80, signaling: bool, mut sw: u16) -> Fp80Ord {
+    if a.kind == .Unsupported || b.kind == .Unsupported {
+        sw |= x86_cpu.X87_SW_IE
+        return .Unordered
+    }
+    if a.kind == .Nan || b.kind == .Nan {
+        if signaling || a.is_signaling_nan() || b.is_signaling_nan() {
+            sw |= x86_cpu.X87_SW_IE
+        }
+        return .Unordered
+    }
+    if a.kind == .Zero && b.kind == .Zero {
+        return .Equal
+    }
+    if a.sign != b.sign {
+        return if a.sign != 0u8 { .Less } else { .Greater }
+    }
+    let mag: Fp80Ord = match a.kind {
+        .Zero => if b.kind == .Zero { .Equal } else { .Less }
+        .Inf => if b.kind == .Inf { .Equal } else { .Greater }
+        .Finite => match b.kind {
+            .Zero => .Greater
+            .Inf => .Less
+            .Finite => if a.exp < b.exp {
+                .Less
+            } else if a.exp > b.exp {
+                .Greater
+            } else if a.sig < b.sig {
+                .Less
+            } else if a.sig > b.sig {
+                .Greater
+            } else {
+                .Equal
+            }
+            _ => .Equal
+        }
+        _ => .Equal
+    }
+    if a.sign != 0u8 {
+        match mag {
+            .Less => .Greater
+            .Greater => .Less
+            _ => mag
+        }
+    } else {
+        mag
+    }
+}
