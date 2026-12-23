@@ -1,0 +1,472 @@
+/// Clean-room MIT/Apache-2.0 Windows Registry subsystem (`winreg.h`).
+///
+/// Components in this namespace:
+/// - `lib.blood`: Win32 registry constants, tagged `HKEY` encoding, owned
+///   `RegistryState`, and unaligned-safe guest-memory access helpers.
+/// - `hive.blood`: generational in-memory registry tree, case-insensitive ASCII
+///   lookup preserving display casing, `KEY_WOW64_32KEY`/`KEY_WOW64_64KEY`
+///   routing, game-agnostic default baseline keys, and Windows Registry Editor
+///   Version 5.00 text codec + `std.sys.Fs` file persistence.
+/// - `api.blood`: 21 Win32 `Reg*` entry points returning `LSTATUS` directly
+///   without modifying `LastError` (per Microsoft Learn).
+/// - `dispatch.blood`: `advapi32.dll` (21 exports) and `kernelbase.dll` (19
+///   exports) registration into `win32_abi_core.DllRegistry` plus the Win64
+///   `[rsp + 0x20 + k * 8]` dispatcher (`dispatch_registry`).
+///
+/// All mutable state is owned by `RegistryState` (zero process globals and zero
+/// TLS slots). Call `RegistryState.destroy()` to invalidate all open handles
+/// and release stored tree state.
+namespace win32_registry
+
+/// Package contract version for `win32_registry`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical header line of the Windows Registry Editor Version 5.00 text format.
+pub const REG_V5_HEADER: str = "Windows Registry Editor Version 5.00"
+
+// ---------------------------------------------------------------------------
+// Disjoint tagged HKEY handle encoding (`0x52 << 56` = ASCII `'R'`)
+// ---------------------------------------------------------------------------
+
+/// Bit shift of the top-byte handle namespace tag for open registry `HKEY`s.
+pub const HKEY_TAG_SHIFT: u32 = 56
+/// Top-byte tag (`'R'`, `0x52 << 56`) distinguishing allocated `HKEY`s from
+/// predefined roots (`0x8000_0000..=0x8000_0006`), `HWND` (`0x57`), `HDC`
+/// (`0x44`), token (`0x54`), kernel (`0x00`), and pseudo-handles.
+pub const HKEY_TAG: u64 = 0x5200_0000_0000_0000
+/// Mask isolating the top tag byte of a 64-bit `HKEY`.
+pub const HKEY_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Mask isolating the underlying 56-bit `win32_rt_base.HandleTable` handle.
+pub const HKEY_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Predefined root keys (`winreg.h`)
+// ---------------------------------------------------------------------------
+
+pub const HKEY_CLASSES_ROOT: u64 = 0x8000_0000
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002
+pub const HKEY_USERS: u64 = 0x8000_0003
+pub const HKEY_PERFORMANCE_DATA: u64 = 0x8000_0004
+pub const HKEY_CURRENT_CONFIG: u64 = 0x8000_0005
+pub const HKEY_DYN_DATA: u64 = 0x8000_0006
+
+/// Win64 sign-extension prefix produced by `((HKEY)(ULONG_PTR)((LONG)0x80000000))`.
+priv const WIN64_PREDEF_SIGN_PREFIX: u64 = 0xFFFF_FFFF_0000_0000
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Registry value types (`winnt.h`)
+// ---------------------------------------------------------------------------
+
+pub const REG_NONE: u32 = 0
+pub const REG_SZ: u32 = 1
+pub const REG_EXPAND_SZ: u32 = 2
+pub const REG_BINARY: u32 = 3
+pub const REG_DWORD: u32 = 4
+pub const REG_DWORD_LITTLE_ENDIAN: u32 = 4
+pub const REG_DWORD_BIG_ENDIAN: u32 = 5
+pub const REG_LINK: u32 = 6
+pub const REG_MULTI_SZ: u32 = 7
+pub const REG_QWORD: u32 = 11
+pub const REG_QWORD_LITTLE_ENDIAN: u32 = 11
+
+// ---------------------------------------------------------------------------
+// Creation dispositions and options (`winnt.h`)
+// ---------------------------------------------------------------------------
+
+pub const REG_CREATED_NEW_KEY: u32 = 1
+pub const REG_OPENED_EXISTING_KEY: u32 = 2
+
+pub const REG_OPTION_NON_VOLATILE: u32 = 0x0000_0000
+pub const REG_OPTION_VOLATILE: u32 = 0x0000_0001
+pub const REG_OPTION_CREATE_LINK: u32 = 0x0000_0002
+pub const REG_OPTION_BACKUP_RESTORE: u32 = 0x0000_0004
+pub const REG_OPTION_OPEN_LINK: u32 = 0x0000_0008
+pub const REG_OPTION_DONT_VIRTUALIZE: u32 = 0x0000_0010
+
+priv const REG_OPTION_VALID_MASK: u32 = REG_OPTION_VOLATILE
+    | REG_OPTION_CREATE_LINK
+    | REG_OPTION_BACKUP_RESTORE
+    | REG_OPTION_OPEN_LINK
+    | REG_OPTION_DONT_VIRTUALIZE
+
+// ---------------------------------------------------------------------------
+// Registry key access rights and WOW64 view flags (`winnt.h`)
+// ---------------------------------------------------------------------------
+
+pub const KEY_QUERY_VALUE: u32 = 0x0001
+pub const KEY_SET_VALUE: u32 = 0x0002
+pub const KEY_CREATE_SUB_KEY: u32 = 0x0004
+pub const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008
+pub const KEY_NOTIFY: u32 = 0x0010
+pub const KEY_CREATE_LINK: u32 = 0x0020
+pub const KEY_WOW64_64KEY: u32 = 0x0100
+pub const KEY_WOW64_32KEY: u32 = 0x0200
+pub const KEY_WOW64_MASK: u32 = KEY_WOW64_64KEY | KEY_WOW64_32KEY
+pub const KEY_READ: u32 = 0x0002_0019
+pub const KEY_WRITE: u32 = 0x0002_0006
+pub const KEY_EXECUTE: u32 = 0x0002_0019
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003F
+
+// ---------------------------------------------------------------------------
+// `RegGetValue` restriction and behavior flags (`winreg.h`)
+// ---------------------------------------------------------------------------
+
+pub const RRF_RT_REG_NONE: u32 = 0x0000_0001
+pub const RRF_RT_REG_SZ: u32 = 0x0000_0002
+pub const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004
+pub const RRF_RT_REG_BINARY: u32 = 0x0000_0008
+pub const RRF_RT_REG_DWORD: u32 = 0x0000_0010
+pub const RRF_RT_REG_MULTI_SZ: u32 = 0x0000_0020
+pub const RRF_RT_REG_QWORD: u32 = 0x0000_0040
+pub const RRF_RT_DWORD: u32 = RRF_RT_REG_BINARY | RRF_RT_REG_DWORD
+pub const RRF_RT_QWORD: u32 = RRF_RT_REG_BINARY | RRF_RT_REG_QWORD
+pub const RRF_RT_ANY: u32 = 0x0000_FFFF
+pub const RRF_SUBKEY_WOW6464KEY: u32 = 0x0001_0000
+pub const RRF_SUBKEY_WOW6432KEY: u32 = 0x0002_0000
+pub const RRF_NOEXPAND: u32 = 0x1000_0000
+pub const RRF_ZEROONFAILURE: u32 = 0x2000_0000
+
+// ---------------------------------------------------------------------------
+// Win32 `LSTATUS` error codes (`winerror.h`)
+// ---------------------------------------------------------------------------
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_TOO_MANY_OPEN_FILES: u32 = win32_abi_core.ERROR_TOO_MANY_OPEN_FILES
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+/// Illegal operation attempted on a registry key that has been marked for deletion.
+pub const ERROR_KEY_DELETED: u32 = 1018
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+/// The type of the value does not match the `RRF_RT_*` restriction mask.
+pub const ERROR_UNSUPPORTED_TYPE: u32 = 1630
+
+// ---------------------------------------------------------------------------
+// Windows registry element limits (Microsoft Learn)
+// ---------------------------------------------------------------------------
+
+/// Maximum supported key tree nesting depth beneath a predefined root.
+pub const MAX_KEY_DEPTH: u64 = 512
+/// Maximum key name length in UTF-16 code units (excluding NUL).
+pub const MAX_KEY_NAME_LEN: u64 = 255
+/// Maximum value name length in UTF-16 code units (excluding NUL).
+pub const MAX_VALUE_NAME_LEN: u64 = 16_383
+/// Bounded scan ceiling when reading NUL-terminated subkey paths from guest memory.
+pub const MAX_PATH_SCAN_LEN: u64 = 32_768
+/// Defensive cap on a single `RegSetValueEx` payload allocation (16 MiB).
+pub const MAX_VALUE_BYTES: u64 = 16 * 1024 * 1024
+
+// ---------------------------------------------------------------------------
+// Predefined root enum and HKEY classification
+// ---------------------------------------------------------------------------
+
+/// Supported predefined Windows registry root hives.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RootKey {
+    ClassesRoot
+    CurrentUser
+    LocalMachine
+    Users
+    CurrentConfig
+}
+
+/// Ordered list of all five supported predefined root hives.
+pub const ALL_ROOT_KEYS: [RootKey; 5] = [
+    .ClassesRoot
+    .CurrentUser
+    .LocalMachine
+    .Users
+    .CurrentConfig
+]
+
+/// Return the canonical zero-extended `HKEY_*` constant for `root`.
+pub fn RootKey.to_hkey(root: RootKey) -> u64 {
+    match root {
+        .ClassesRoot => HKEY_CLASSES_ROOT
+        .CurrentUser => HKEY_CURRENT_USER
+        .LocalMachine => HKEY_LOCAL_MACHINE
+        .Users => HKEY_USERS
+        .CurrentConfig => HKEY_CURRENT_CONFIG
+    }
+}
+
+/// Decode a raw `HKEY` into a supported predefined `RootKey`, accepting both
+/// zero-extended (`0x8000_0000`) and Win64 MSVC sign-extended
+/// (`0xFFFF_FFFF_8000_0000`) encodings.
+pub fn RootKey.from_hkey(raw: u64) -> Option<RootKey> {
+    let hi = raw & (std.u64.MAX ^ LOW_U32_MASK)
+    if hi != 0 && hi != WIN64_PREDEF_SIGN_PREFIX {
+        return .None
+    }
+    match raw & LOW_U32_MASK {
+        HKEY_CLASSES_ROOT => .Some(.ClassesRoot)
+        HKEY_CURRENT_USER => .Some(.CurrentUser)
+        HKEY_LOCAL_MACHINE => .Some(.LocalMachine)
+        HKEY_USERS => .Some(.Users)
+        HKEY_CURRENT_CONFIG => .Some(.CurrentConfig)
+        _ => .None
+    }
+}
+
+/// Return the canonical uppercase `.reg` v5 root key name.
+pub fn RootKey.name(root: RootKey) -> str {
+    match root {
+        .ClassesRoot => "HKEY_CLASSES_ROOT"
+        .CurrentUser => "HKEY_CURRENT_USER"
+        .LocalMachine => "HKEY_LOCAL_MACHINE"
+        .Users => "HKEY_USERS"
+        .CurrentConfig => "HKEY_CURRENT_CONFIG"
+    }
+}
+
+/// Parse a predefined root key name case-insensitively (ASCII).
+pub fn RootKey.from_name(name: str) -> Option<RootKey> {
+    if std.text.eq_ignore_ascii_case(name, "HKEY_CLASSES_ROOT") {
+        .Some(.ClassesRoot)
+    } else if std.text.eq_ignore_ascii_case(name, "HKEY_CURRENT_USER") {
+        .Some(.CurrentUser)
+    } else if std.text.eq_ignore_ascii_case(name, "HKEY_LOCAL_MACHINE") {
+        .Some(.LocalMachine)
+    } else if std.text.eq_ignore_ascii_case(name, "HKEY_USERS") {
+        .Some(.Users)
+    } else if std.text.eq_ignore_ascii_case(name, "HKEY_CURRENT_CONFIG") {
+        .Some(.CurrentConfig)
+    } else {
+        .None
+    }
+}
+
+priv fn root_node_id(root: RootKey) -> u32 {
+    match root {
+        .ClassesRoot => 0
+        .CurrentUser => 1
+        .LocalMachine => 2
+        .Users => 3
+        .CurrentConfig => 4
+    }
+}
+
+/// True iff `raw` identifies one of the five supported predefined root keys.
+pub fn is_predefined_hkey(raw: u64) -> bool {
+    RootKey.from_hkey(raw).is_some()
+}
+
+/// True iff `raw` carries the registry `'R'` (`0x52 << 56`) tag and a valid
+/// underlying `win32_rt_base.HandleTable` bit pattern.
+pub fn is_tagged_hkey(raw: u64) -> bool {
+    decode_hkey(raw).is_some()
+}
+
+priv fn encode_hkey(raw_handle: u64) -> u64 {
+    raw_handle | HKEY_TAG
+}
+
+priv fn decode_hkey(hkey: u64) -> Option<u64> {
+    if (hkey & HKEY_TAG_MASK) != HKEY_TAG {
+        return .None
+    }
+    let raw = hkey & HKEY_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(raw) {
+        return .None
+    }
+    .Some(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Owned registry runtime state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct OpenKey {
+    node: NodeRef
+    wow32: bool
+    access: u32
+}
+
+/// Owned, global-free Windows Registry instance pairing an in-memory `Hive`
+/// with a generational `win32_rt_base.HandleTable` of open `HKEY` handles.
+pub struct RegistryState {
+    priv hive: Hive
+    priv handles: win32_rt_base.HandleTable<OpenKey>
+    priv destroyed: bool
+}
+
+/// Create a `RegistryState` populated with the game-agnostic default baseline keys.
+pub fn RegistryState.new() -> RegistryState {
+    RegistryState {
+        hive: Hive.new()
+        handles: win32_rt_base.HandleTable.with_capacity(64)
+        destroyed: false
+    }
+}
+
+/// Create a `RegistryState` containing only the five empty predefined root hives.
+pub fn RegistryState.empty() -> RegistryState {
+    RegistryState {
+        hive: Hive.empty()
+        handles: win32_rt_base.HandleTable.with_capacity(32)
+        destroyed: false
+    }
+}
+
+/// Create a `RegistryState` wrapping an existing `Hive`.
+pub fn RegistryState.from_hive(move hive: Hive) -> RegistryState {
+    RegistryState {
+        hive: move hive
+        handles: win32_rt_base.HandleTable.with_capacity(64)
+        destroyed: false
+    }
+}
+
+/// Borrow a read-only view of the underlying `Hive`.
+pub fn RegistryState.hive(state: RegistryState) -> view Hive from { state } {
+    state.hive
+}
+
+/// Mutably inspect or edit the underlying `Hive`.
+pub fn RegistryState.hive_mut<R>(mut state: RegistryState, f: (mut Hive) -> R) -> R {
+    f(mut state.hive)
+}
+
+/// Return the number of currently open allocated `HKEY` handles.
+pub fn RegistryState.open_handle_count(state: RegistryState) -> u64 {
+    state.handles.handle_count()
+}
+
+/// Return `true` after `RegistryState.destroy()` has been called.
+pub fn RegistryState.is_destroyed(state: RegistryState) -> bool {
+    state.destroyed
+}
+
+/// Invalidate all open `HKEY` handles and release the in-memory registry tree.
+/// Safe to call more than once.
+pub fn RegistryState.destroy(mut state: RegistryState) {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.handles = win32_rt_base.HandleTable.new()
+    state.hive = Hive.empty()
+}
+
+@derive(Copy, Eq, Show)
+priv struct ResolvedKey {
+    node: NodeRef
+    wow32: bool
+}
+
+priv fn resolve_hkey(state: RegistryState, hkey: u64) -> Result<ResolvedKey, u32> {
+    if state.destroyed {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if RootKey.from_hkey(hkey) is .Some(root) {
+        return .Ok(ResolvedKey { node: state.hive.root_ref(root), wow32: false })
+    }
+    let .Some(raw) = decode_hkey(hkey) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let .Some(open) = state.handles.get(raw) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if !state.hive.is_node_live(open.node) {
+        return .Err(ERROR_KEY_DELETED)
+    }
+    .Ok(ResolvedKey { node: open.node, wow32: open.wow32 })
+}
+
+priv fn alloc_hkey(mut state: RegistryState, open: OpenKey) -> Result<u64, u32> {
+    let res = try state.handles.insert(.Key, open)
+    match res {
+        .Ok(raw) => .Ok(encode_hkey(raw))
+        .Err(err) => .Err(err.win32_code())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory helpers (zero `Ptr.read` / `MutPtr.write`)
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn valid_guest_range(addr: u64, size: u64) -> bool {
+    if addr == 0 {
+        return false
+    }
+    if size == 0 {
+        return true
+    }
+    checked_add64(addr, size - 1).is_some()
+}
+
+priv fn valid_opt_guest_range(addr: u64, size: u64) -> bool {
+    addr == 0 || valid_guest_range(addr, size)
+}
+
+priv fn guest_read_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_range(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_read_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_range(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_write_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_range(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+priv fn guest_write_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_range(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+priv fn guest_write_opt_u32(addr: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0 {
+        let _ = guest_write_u32(addr, val)
+    }
+}
+
+priv fn guest_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0 {
+        return .Some(Vec.new())
+    }
+    if !valid_guest_range(addr, len) {
+        return .None
+    }
+    let buf = Vec.zeroed_u8(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.view_of_mut(), len)
+    .Some(move buf)
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0 {
+        return true
+    }
+    if !valid_guest_range(addr, n) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+priv fn guest_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0 && valid_guest_range(addr, len) {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+}

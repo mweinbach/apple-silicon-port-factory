@@ -1,0 +1,986 @@
+/// Clean-room Win32 Registry API (`advapi32.dll` / `kernelbase.dll`, `winreg.h`).
+///
+/// Per Microsoft Learn, `Reg*` functions return `LSTATUS` (`u32`, `0` =
+/// `ERROR_SUCCESS`) directly and never modify the calling thread's `LastError`
+/// slot. All guest memory reads and writes use unaligned-safe helpers from
+/// `port_guest_mem` and `win32_rt_base`.
+namespace win32_registry
+
+// ---------------------------------------------------------------------------
+// Guest string read/write helpers
+// ---------------------------------------------------------------------------
+
+priv fn string_err_to_lstatus(err: win32_rt_base.StringError) -> u32 {
+    match err {
+        .NullPointer => ERROR_INVALID_PARAMETER
+        .Unterminated => ERROR_INVALID_PARAMETER
+        .InvalidUtf8 => ERROR_NO_UNICODE_TRANSLATION
+        .InvalidUtf16 => ERROR_NO_UNICODE_TRANSLATION
+        .InsufficientBuffer { .. } => ERROR_MORE_DATA
+        .Overflow => ERROR_INVALID_PARAMETER
+        .Memory { .. } => ERROR_INVALID_PARAMETER
+    }
+}
+
+priv fn read_guest_reg_str(
+    addr: u64,
+    max_elems: u64,
+    wide: bool,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        return .Ok("")
+    }
+    let res = if wide {
+        try win32_rt_base.read_wstr_u16(addr, max_elems)
+    } else {
+        try win32_rt_base.read_cstr_u8(addr, max_elems)
+    }
+    match res {
+        .Ok(s) => .Ok(move s)
+        .Err(err) => .Err(string_err_to_lstatus(err))
+    }
+}
+
+priv fn reg_str_elem_len(text: str, wide: bool) -> u64 {
+    if wide {
+        win32_rt_base.utf16_code_unit_len(text)
+    } else {
+        text.len()
+    }
+}
+
+priv fn write_guest_reg_str(
+    addr: u64,
+    cap_elems: u64,
+    text: str,
+    wide: bool,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys } {
+    let res = if wide {
+        try win32_rt_base.write_wstr_u16(addr, cap_elems, text)
+    } else {
+        try win32_rt_base.write_cstr_u8(addr, cap_elems, text)
+    }
+    match res {
+        .Ok(written) => .Ok(written)
+        .Err(err) => .Err(string_err_to_lstatus(err))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open / create / close
+// ---------------------------------------------------------------------------
+
+priv fn reg_open_key_ex_impl(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    ul_options: u32,
+    sam_desired: u32,
+    phk_result: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_range(phk_result, 8) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if (ul_options & (std.u32.MAX ^ REG_OPTION_OPEN_LINK)) != 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    let sub_key = match read_guest_reg_str(lp_sub_key, MAX_PATH_SCAN_LEN, wide) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let opened = try {
+        state.hive.open_subkey(resolved.node, resolved.wow32, sub_key, sam_desired)?
+    } catch {
+        err => return err.win32_code()
+    }
+    let new_hkey = match alloc_hkey(
+        mut state,
+        OpenKey { node: opened.node, wow32: opened.wow32, access: sam_desired },
+    ) {
+        .Ok(h) => h
+        .Err(code) => return code
+    }
+    let _ = guest_write_u64(phk_result, new_hkey)
+    ERROR_SUCCESS
+}
+
+/// Win32 `RegOpenKeyExA`.
+pub fn reg_open_key_ex_a(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    ul_options: u32,
+    sam_desired: u32,
+    phk_result: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_open_key_ex_impl(mut state, hkey, lp_sub_key, ul_options, sam_desired, phk_result, false)
+}
+
+/// Win32 `RegOpenKeyExW`.
+pub fn reg_open_key_ex_w(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    ul_options: u32,
+    sam_desired: u32,
+    phk_result: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_open_key_ex_impl(mut state, hkey, lp_sub_key, ul_options, sam_desired, phk_result, true)
+}
+
+priv fn reg_create_key_ex_impl(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    reserved: u32,
+    lp_class: u64,
+    dw_options: u32,
+    sam_desired: u32,
+    _lp_security_attributes: u64,
+    phk_result: u64,
+    lpdw_disposition: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if reserved != 0 || lp_sub_key == 0 || !valid_guest_range(phk_result, 8) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !valid_opt_guest_range(lpdw_disposition, 4) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if (dw_options & (std.u32.MAX ^ REG_OPTION_VALID_MASK)) != 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    let sub_key = match read_guest_reg_str(lp_sub_key, MAX_PATH_SCAN_LEN, wide) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let class_name = match read_guest_reg_str(lp_class, MAX_KEY_NAME_LEN + 1, wide) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let persistence = if (dw_options & REG_OPTION_VOLATILE) != 0 {
+        KeyPersistence.Volatile
+    } else {
+        KeyPersistence.NonVolatile
+    }
+    let outcome = try {
+        state.hive.create_subkey(resolved.node, resolved.wow32, sub_key, class_name, persistence, sam_desired)?
+    } catch {
+        err => return err.win32_code()
+    }
+    let new_hkey = match alloc_hkey(
+        mut state,
+        OpenKey { node: outcome.node, wow32: outcome.wow32, access: sam_desired },
+    ) {
+        .Ok(h) => h
+        .Err(code) => return code
+    }
+    let _ = guest_write_u64(phk_result, new_hkey)
+    let disp = if outcome.created { REG_CREATED_NEW_KEY } else { REG_OPENED_EXISTING_KEY }
+    guest_write_opt_u32(lpdw_disposition, disp)
+    ERROR_SUCCESS
+}
+
+/// Win32 `RegCreateKeyExA`.
+pub fn reg_create_key_ex_a(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    reserved: u32,
+    lp_class: u64,
+    dw_options: u32,
+    sam_desired: u32,
+    lp_security_attributes: u64,
+    phk_result: u64,
+    lpdw_disposition: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_create_key_ex_impl(
+        mut state, hkey, lp_sub_key, reserved, lp_class, dw_options,
+        sam_desired, lp_security_attributes, phk_result, lpdw_disposition, false,
+    )
+}
+
+/// Win32 `RegCreateKeyExW`.
+pub fn reg_create_key_ex_w(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    reserved: u32,
+    lp_class: u64,
+    dw_options: u32,
+    sam_desired: u32,
+    lp_security_attributes: u64,
+    phk_result: u64,
+    lpdw_disposition: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_create_key_ex_impl(
+        mut state, hkey, lp_sub_key, reserved, lp_class, dw_options,
+        sam_desired, lp_security_attributes, phk_result, lpdw_disposition, true,
+    )
+}
+
+/// Win32 `RegCloseKey`. Returns `ERROR_SUCCESS` as a no-op on predefined root
+/// keys, and `ERROR_INVALID_HANDLE` on null, untagged, foreign-tagged, or stale handles.
+pub fn reg_close_key(mut state: RegistryState, hkey: u64) -> u32 {
+    if is_predefined_hkey(hkey) {
+        return ERROR_SUCCESS
+    }
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    let .Some(raw) = decode_hkey(hkey) else {
+        return ERROR_INVALID_HANDLE
+    }
+    match (try state.handles.close(raw)) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(_) => ERROR_INVALID_HANDLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Query / get / set values
+// ---------------------------------------------------------------------------
+
+priv fn reg_query_value_ex_impl(
+    state: RegistryState,
+    hkey: u64,
+    lp_value_name: u64,
+    lp_reserved: u64,
+    lp_type: u64,
+    lp_data: u64,
+    lpcb_data: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_reserved != 0 || (lp_data != 0 && lpcb_data == 0) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !valid_opt_guest_range(lp_type, 4) || !valid_opt_guest_range(lpcb_data, 4) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    let val_name = match read_guest_reg_str(lp_value_name, MAX_VALUE_NAME_LEN + 1, wide) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let val = match (try state.hive.get_value(resolved.node, val_name)) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => return ERROR_FILE_NOT_FOUND
+        .Err(err) => return err.win32_code()
+    }
+    let out_bytes = if wide { encode_value_bytes_wide(val) } else { encode_value_bytes_ansi(val) }
+    if out_bytes.len() > std.u32.MAX.to_u64() {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let needed = out_bytes.len().to_u32()
+    guest_write_opt_u32(lp_type, val.typ)
+    if lp_data == 0 {
+        guest_write_opt_u32(lpcb_data, needed)
+        return ERROR_SUCCESS
+    }
+    let .Some(cap) = guest_read_u32(lpcb_data) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u32(lpcb_data, needed)
+    if cap < needed {
+        return ERROR_MORE_DATA
+    }
+    if !guest_write_bytes(lp_data, out_bytes.view_of()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// Win32 `RegQueryValueExA`.
+pub fn reg_query_value_ex_a(
+    state: RegistryState,
+    hkey: u64,
+    lp_value_name: u64,
+    lp_reserved: u64,
+    lp_type: u64,
+    lp_data: u64,
+    lpcb_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_query_value_ex_impl(state, hkey, lp_value_name, lp_reserved, lp_type, lp_data, lpcb_data, false)
+}
+
+/// Win32 `RegQueryValueExW`.
+pub fn reg_query_value_ex_w(
+    state: RegistryState,
+    hkey: u64,
+    lp_value_name: u64,
+    lp_reserved: u64,
+    lp_type: u64,
+    lp_data: u64,
+    lpcb_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_query_value_ex_impl(state, hkey, lp_value_name, lp_reserved, lp_type, lp_data, lpcb_data, true)
+}
+
+priv fn rrf_type_allowed(rt_mask: u32, eff_type: u32, raw_len: u64) -> bool {
+    if rt_mask == RRF_RT_ANY {
+        return true
+    }
+    if eff_type == REG_NONE {
+        (rt_mask & RRF_RT_REG_NONE) != 0
+    } else if eff_type == REG_SZ {
+        (rt_mask & RRF_RT_REG_SZ) != 0
+    } else if eff_type == REG_EXPAND_SZ {
+        (rt_mask & RRF_RT_REG_EXPAND_SZ) != 0
+    } else if eff_type == REG_BINARY {
+        if (rt_mask & RRF_RT_REG_BINARY) == 0 {
+            return false
+        }
+        if rt_mask == RRF_RT_DWORD {
+            return raw_len == 4
+        }
+        if rt_mask == RRF_RT_QWORD {
+            return raw_len == 8
+        }
+        true
+    } else if eff_type == REG_DWORD {
+        (rt_mask & RRF_RT_REG_DWORD) != 0
+    } else if eff_type == REG_MULTI_SZ {
+        (rt_mask & RRF_RT_REG_MULTI_SZ) != 0
+    } else if eff_type == REG_QWORD {
+        (rt_mask & RRF_RT_REG_QWORD) != 0
+    } else {
+        false
+    }
+}
+
+priv fn zero_on_fail(pv_data: u64, cap: u32, dw_flags: u32) needs { port_guest_mem.GuestMemSys } {
+    if (dw_flags & RRF_ZEROONFAILURE) != 0 && pv_data != 0 && cap > 0 {
+        guest_zero(pv_data, cap.to_u64())
+    }
+}
+
+priv fn reg_get_value_impl(
+    state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    lp_value: u64,
+    dw_flags: u32,
+    pdw_type: u64,
+    pv_data: u64,
+    pcb_data: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (pv_data != 0 && pcb_data == 0)
+        || !valid_opt_guest_range(pdw_type, 4)
+        || !valid_opt_guest_range(pcb_data, 4)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let want_wow64 = (dw_flags & RRF_SUBKEY_WOW6464KEY) != 0
+    let want_wow32 = (dw_flags & RRF_SUBKEY_WOW6432KEY) != 0
+    if want_wow64 && want_wow32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let no_expand = (dw_flags & RRF_NOEXPAND) != 0
+    let rt_mask = dw_flags & RRF_RT_ANY
+    // Per Microsoft Learn, `RRF_RT_REG_EXPAND_SZ` requires `RRF_NOEXPAND` unless `RRF_RT_ANY`.
+    if rt_mask != RRF_RT_ANY && !no_expand && (rt_mask & RRF_RT_REG_EXPAND_SZ) != 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let cap: u32 = if pv_data != 0 {
+        match guest_read_u32(pcb_data) {
+            .Some(c) => c
+            .None => return ERROR_INVALID_PARAMETER
+        }
+    } else {
+        0
+    }
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => {
+            zero_on_fail(pv_data, cap, dw_flags)
+            return code
+        }
+    }
+    let sub_key = match read_guest_reg_str(lp_sub_key, MAX_PATH_SCAN_LEN, wide) {
+        .Ok(s) => s
+        .Err(code) => {
+            zero_on_fail(pv_data, cap, dw_flags)
+            return code
+        }
+    }
+    if (want_wow64 || want_wow32) && sub_key.is_empty() {
+        zero_on_fail(pv_data, cap, dw_flags)
+        return ERROR_INVALID_PARAMETER
+    }
+    let val_name = match read_guest_reg_str(lp_value, MAX_VALUE_NAME_LEN + 1, wide) {
+        .Ok(s) => s
+        .Err(code) => {
+            zero_on_fail(pv_data, cap, dw_flags)
+            return code
+        }
+    }
+    let target_node = if sub_key.is_empty() {
+        resolved.node
+    } else {
+        let sam: u32 = if want_wow32 {
+            KEY_WOW64_32KEY
+        } else if want_wow64 {
+            KEY_WOW64_64KEY
+        } else {
+            0
+        }
+        match (try state.hive.open_subkey(resolved.node, resolved.wow32, sub_key, sam)) {
+            .Ok(opened) => opened.node
+            .Err(err) => {
+                zero_on_fail(pv_data, cap, dw_flags)
+                return err.win32_code()
+            }
+        }
+    }
+    let raw_val = match (try state.hive.get_value(target_node, val_name)) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => {
+            zero_on_fail(pv_data, cap, dw_flags)
+            return ERROR_FILE_NOT_FOUND
+        }
+        .Err(err) => {
+            zero_on_fail(pv_data, cap, dw_flags)
+            return err.win32_code()
+        }
+    }
+    // Automatically expand `REG_EXPAND_SZ` into `REG_SZ` unless `RRF_NOEXPAND` is set.
+    let eff_val = if raw_val.typ == REG_EXPAND_SZ && !no_expand {
+        let wide_raw = ensure_utf16le_sz_terminated(raw_val.data.view_of())
+        let body_len = if wide_raw.len() >= 2 { wide_raw.len() - 2 } else { 0 }
+        let src_text = decode_utf16le_even_lossy(wide_raw.view_range(0, body_len))
+        let expanded = expand_env_in_hive(state.hive, src_text)
+        RegValue.sz(expanded)
+    } else {
+        move raw_val
+    }
+    if !rrf_type_allowed(rt_mask, eff_val.typ, eff_val.data.len()) {
+        guest_write_opt_u32(pdw_type, eff_val.typ)
+        zero_on_fail(pv_data, cap, dw_flags)
+        return ERROR_UNSUPPORTED_TYPE
+    }
+    let out_bytes = if wide { encode_value_bytes_wide(eff_val) } else { encode_value_bytes_ansi(eff_val) }
+    if out_bytes.len() > std.u32.MAX.to_u64() {
+        zero_on_fail(pv_data, cap, dw_flags)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let needed = out_bytes.len().to_u32()
+    guest_write_opt_u32(pdw_type, eff_val.typ)
+    if pv_data == 0 {
+        guest_write_opt_u32(pcb_data, needed)
+        return ERROR_SUCCESS
+    }
+    let _ = guest_write_u32(pcb_data, needed)
+    if cap < needed {
+        zero_on_fail(pv_data, cap, dw_flags)
+        return ERROR_MORE_DATA
+    }
+    if !guest_write_bytes(pv_data, out_bytes.view_of()) {
+        zero_on_fail(pv_data, cap, dw_flags)
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// Win32 `RegGetValueA`.
+pub fn reg_get_value_a(
+    state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    lp_value: u64,
+    dw_flags: u32,
+    pdw_type: u64,
+    pv_data: u64,
+    pcb_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_get_value_impl(state, hkey, lp_sub_key, lp_value, dw_flags, pdw_type, pv_data, pcb_data, false)
+}
+
+/// Win32 `RegGetValueW`.
+pub fn reg_get_value_w(
+    state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    lp_value: u64,
+    dw_flags: u32,
+    pdw_type: u64,
+    pv_data: u64,
+    pcb_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_get_value_impl(state, hkey, lp_sub_key, lp_value, dw_flags, pdw_type, pv_data, pcb_data, true)
+}
+
+priv fn reg_set_value_ex_impl(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_value_name: u64,
+    reserved: u32,
+    dw_type: u32,
+    lp_data: u64,
+    cb_data: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if reserved != 0 || (cb_data > 0 && lp_data == 0) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let byte_len = cb_data.to_u64()
+    if byte_len > MAX_VALUE_BYTES {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    let val_name = match read_guest_reg_str(lp_value_name, MAX_VALUE_NAME_LEN + 1, wide) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let .Some(raw) = guest_read_bytes(lp_data, byte_len) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let stored: Vec<u8> = if dw_type == REG_SZ || dw_type == REG_EXPAND_SZ {
+        if wide {
+            ensure_utf16le_sz_terminated(raw.view_of())
+        } else {
+            let n = raw.len()
+            let trimmed_len = if n > 0 && raw[n - 1] == 0u8 { n - 1 } else { n }
+            let text = std.text.from_utf8_lossy(raw.view_range(0, trimmed_len))
+            win32_rt_base.utf8_to_utf16le_z(text)
+        }
+    } else if dw_type == REG_MULTI_SZ {
+        if wide {
+            ensure_utf16le_multi_sz_terminated(raw.view_of())
+        } else {
+            let text = std.text.from_utf8_lossy(raw.view_of())
+            let encoded = win32_rt_base.utf8_to_utf16le(text)
+            ensure_utf16le_multi_sz_terminated(encoded.view_of())
+        }
+    } else {
+        move raw
+    }
+    match (try state.hive.set_value(resolved.node, val_name, RegValue { typ: dw_type, data: move stored })) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(err) => err.win32_code()
+    }
+}
+
+/// Win32 `RegSetValueExA`.
+pub fn reg_set_value_ex_a(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_value_name: u64,
+    reserved: u32,
+    dw_type: u32,
+    lp_data: u64,
+    cb_data: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_set_value_ex_impl(mut state, hkey, lp_value_name, reserved, dw_type, lp_data, cb_data, false)
+}
+
+/// Win32 `RegSetValueExW`.
+pub fn reg_set_value_ex_w(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_value_name: u64,
+    reserved: u32,
+    dw_type: u32,
+    lp_data: u64,
+    cb_data: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_set_value_ex_impl(mut state, hkey, lp_value_name, reserved, dw_type, lp_data, cb_data, true)
+}
+
+// ---------------------------------------------------------------------------
+// Delete values and keys
+// ---------------------------------------------------------------------------
+
+priv fn reg_delete_value_impl(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_value_name: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    let val_name = match read_guest_reg_str(lp_value_name, MAX_VALUE_NAME_LEN + 1, wide) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    match (try state.hive.delete_value(resolved.node, val_name)) {
+        .Ok(true) => ERROR_SUCCESS
+        .Ok(false) => ERROR_FILE_NOT_FOUND
+        .Err(err) => err.win32_code()
+    }
+}
+
+/// Win32 `RegDeleteValueA`.
+pub fn reg_delete_value_a(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_value_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_delete_value_impl(mut state, hkey, lp_value_name, false)
+}
+
+/// Win32 `RegDeleteValueW`.
+pub fn reg_delete_value_w(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_value_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_delete_value_impl(mut state, hkey, lp_value_name, true)
+}
+
+priv fn reg_delete_key_ex_impl(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    sam_desired: u32,
+    reserved: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if reserved != 0 || lp_sub_key == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    // `RegDeleteKeyEx` accepts `0` (default view), `KEY_WOW64_32KEY`, or `KEY_WOW64_64KEY` only.
+    if (sam_desired & (std.u32.MAX ^ KEY_WOW64_MASK)) != 0 || sam_desired == KEY_WOW64_MASK {
+        return ERROR_INVALID_PARAMETER
+    }
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    let sub_key = match read_guest_reg_str(lp_sub_key, MAX_PATH_SCAN_LEN, wide) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    if sub_key.is_empty() {
+        return ERROR_INVALID_PARAMETER
+    }
+    match (try state.hive.delete_subkey(resolved.node, resolved.wow32, sub_key, sam_desired)) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(err) => err.win32_code()
+    }
+}
+
+/// Win32 `RegDeleteKeyA`.
+pub fn reg_delete_key_a(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_delete_key_ex_impl(mut state, hkey, lp_sub_key, 0, 0, false)
+}
+
+/// Win32 `RegDeleteKeyW`.
+pub fn reg_delete_key_w(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_delete_key_ex_impl(mut state, hkey, lp_sub_key, 0, 0, true)
+}
+
+/// Win32 `RegDeleteKeyExW`.
+pub fn reg_delete_key_ex_w(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    sam_desired: u32,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_delete_key_ex_impl(mut state, hkey, lp_sub_key, sam_desired, reserved, true)
+}
+
+// ---------------------------------------------------------------------------
+// Enumeration and key metadata
+// ---------------------------------------------------------------------------
+
+priv fn reg_enum_key_ex_impl(
+    state: RegistryState,
+    hkey: u64,
+    dw_index: u32,
+    lp_name: u64,
+    lpcch_name: u64,
+    lp_reserved: u64,
+    lp_class: u64,
+    lpcch_class: u64,
+    lpft_last_write_time: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_reserved != 0 || lp_name == 0 || lpcch_name == 0 || (lp_class != 0 && lpcch_class == 0) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !valid_guest_range(lpcch_name, 4)
+        || !valid_opt_guest_range(lpcch_class, 4)
+        || !valid_opt_guest_range(lpft_last_write_time, 8)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    let (name, class_name, ft) = match (try hive_enum_subkey(state.hive, resolved.node, dw_index.to_u64())) {
+        .Ok(.Some(info)) => info
+        .Ok(.None) => return ERROR_NO_MORE_ITEMS
+        .Err(err) => return err.win32_code()
+    }
+    let .Some(name_cap) = guest_read_u32(lpcch_name) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let name_len = reg_str_elem_len(name, wide)
+    if name_cap.to_u64() < name_len + 1 {
+        return ERROR_MORE_DATA
+    }
+    let class_len = reg_str_elem_len(class_name, wide)
+    if lp_class != 0 {
+        let .Some(class_cap) = guest_read_u32(lpcch_class) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        if class_cap.to_u64() < class_len + 1 {
+            return ERROR_MORE_DATA
+        }
+        if write_guest_reg_str(lp_class, class_cap.to_u64(), class_name, wide) is .Err(code) {
+            return code
+        }
+        let _ = guest_write_u32(lpcch_class, class_len.to_u32())
+    } else if lpcch_class != 0 {
+        let _ = guest_write_u32(lpcch_class, class_len.to_u32())
+    }
+    if write_guest_reg_str(lp_name, name_cap.to_u64(), name, wide) is .Err(code) {
+        return code
+    }
+    let _ = guest_write_u32(lpcch_name, name_len.to_u32())
+    if lpft_last_write_time != 0 {
+        let _ = guest_write_u64(lpft_last_write_time, ft)
+    }
+    ERROR_SUCCESS
+}
+
+/// Win32 `RegEnumKeyExA`.
+pub fn reg_enum_key_ex_a(
+    state: RegistryState,
+    hkey: u64,
+    dw_index: u32,
+    lp_name: u64,
+    lpcch_name: u64,
+    lp_reserved: u64,
+    lp_class: u64,
+    lpcch_class: u64,
+    lpft_last_write_time: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_enum_key_ex_impl(
+        state, hkey, dw_index, lp_name, lpcch_name, lp_reserved,
+        lp_class, lpcch_class, lpft_last_write_time, false,
+    )
+}
+
+/// Win32 `RegEnumKeyExW`.
+pub fn reg_enum_key_ex_w(
+    state: RegistryState,
+    hkey: u64,
+    dw_index: u32,
+    lp_name: u64,
+    lpcch_name: u64,
+    lp_reserved: u64,
+    lp_class: u64,
+    lpcch_class: u64,
+    lpft_last_write_time: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_enum_key_ex_impl(
+        state, hkey, dw_index, lp_name, lpcch_name, lp_reserved,
+        lp_class, lpcch_class, lpft_last_write_time, true,
+    )
+}
+
+priv fn reg_enum_value_impl(
+    state: RegistryState,
+    hkey: u64,
+    dw_index: u32,
+    lp_value_name: u64,
+    lpcch_value_name: u64,
+    lp_reserved: u64,
+    lp_type: u64,
+    lp_data: u64,
+    lpcb_data: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_reserved != 0
+        || lp_value_name == 0
+        || lpcch_value_name == 0
+        || (lp_data != 0 && lpcb_data == 0)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !valid_guest_range(lpcch_value_name, 4)
+        || !valid_opt_guest_range(lp_type, 4)
+        || !valid_opt_guest_range(lpcb_data, 4)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    let entry = match (try hive_enum_value(state.hive, resolved.node, dw_index.to_u64())) {
+        .Ok(.Some(e)) => e
+        .Ok(.None) => return ERROR_NO_MORE_ITEMS
+        .Err(err) => return err.win32_code()
+    }
+    let .Some(name_cap) = guest_read_u32(lpcch_value_name) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let name_len = reg_str_elem_len(entry.name, wide)
+    let out_bytes = if wide {
+        encode_value_bytes_wide(entry.value)
+    } else {
+        encode_value_bytes_ansi(entry.value)
+    }
+    if out_bytes.len() > std.u32.MAX.to_u64() {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let needed = out_bytes.len().to_u32()
+    guest_write_opt_u32(lp_type, entry.value.typ)
+    if name_cap.to_u64() < name_len + 1 {
+        guest_write_opt_u32(lpcb_data, needed)
+        return ERROR_MORE_DATA
+    }
+    if lp_data != 0 {
+        let .Some(data_cap) = guest_read_u32(lpcb_data) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        let _ = guest_write_u32(lpcb_data, needed)
+        if data_cap < needed {
+            return ERROR_MORE_DATA
+        }
+        if !guest_write_bytes(lp_data, out_bytes.view_of()) {
+            return ERROR_INVALID_PARAMETER
+        }
+    } else if lpcb_data != 0 {
+        let _ = guest_write_u32(lpcb_data, needed)
+    }
+    if write_guest_reg_str(lp_value_name, name_cap.to_u64(), entry.name, wide) is .Err(code) {
+        return code
+    }
+    let _ = guest_write_u32(lpcch_value_name, name_len.to_u32())
+    ERROR_SUCCESS
+}
+
+/// Win32 `RegEnumValueA`.
+pub fn reg_enum_value_a(
+    state: RegistryState,
+    hkey: u64,
+    dw_index: u32,
+    lp_value_name: u64,
+    lpcch_value_name: u64,
+    lp_reserved: u64,
+    lp_type: u64,
+    lp_data: u64,
+    lpcb_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_enum_value_impl(
+        state, hkey, dw_index, lp_value_name, lpcch_value_name,
+        lp_reserved, lp_type, lp_data, lpcb_data, false,
+    )
+}
+
+/// Win32 `RegEnumValueW`.
+pub fn reg_enum_value_w(
+    state: RegistryState,
+    hkey: u64,
+    dw_index: u32,
+    lp_value_name: u64,
+    lpcch_value_name: u64,
+    lp_reserved: u64,
+    lp_type: u64,
+    lp_data: u64,
+    lpcb_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_enum_value_impl(
+        state, hkey, dw_index, lp_value_name, lpcch_value_name,
+        lp_reserved, lp_type, lp_data, lpcb_data, true,
+    )
+}
+
+/// Win32 `RegQueryInfoKeyW`.
+pub fn reg_query_info_key_w(
+    state: RegistryState,
+    hkey: u64,
+    lp_class: u64,
+    lpcch_class: u64,
+    lp_reserved: u64,
+    lpc_sub_keys: u64,
+    lpcb_max_sub_key_len: u64,
+    lpcb_max_class_len: u64,
+    lpc_values: u64,
+    lpcb_max_value_name_len: u64,
+    lpcb_max_value_len: u64,
+    lpcb_security_descriptor: u64,
+    lpft_last_write_time: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_reserved != 0 || (lp_class != 0 && lpcch_class == 0) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !valid_opt_guest_range(lpcch_class, 4)
+        || !valid_opt_guest_range(lpc_sub_keys, 4)
+        || !valid_opt_guest_range(lpcb_max_sub_key_len, 4)
+        || !valid_opt_guest_range(lpcb_max_class_len, 4)
+        || !valid_opt_guest_range(lpc_values, 4)
+        || !valid_opt_guest_range(lpcb_max_value_name_len, 4)
+        || !valid_opt_guest_range(lpcb_max_value_len, 4)
+        || !valid_opt_guest_range(lpcb_security_descriptor, 4)
+        || !valid_opt_guest_range(lpft_last_write_time, 8)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    let info = match (try hive_query_info(state.hive, resolved.node)) {
+        .Ok(snap) => snap
+        .Err(err) => return err.win32_code()
+    }
+    let class_len = win32_rt_base.utf16_code_unit_len(info.class_name)
+    if lp_class != 0 {
+        let .Some(class_cap) = guest_read_u32(lpcch_class) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        if class_cap.to_u64() < class_len + 1 {
+            let _ = guest_write_u32(lpcch_class, class_len.to_u32())
+            return ERROR_MORE_DATA
+        }
+        if write_guest_reg_str(lp_class, class_cap.to_u64(), info.class_name, true) is .Err(code) {
+            return code
+        }
+        let _ = guest_write_u32(lpcch_class, class_len.to_u32())
+    } else if lpcch_class != 0 {
+        let _ = guest_write_u32(lpcch_class, class_len.to_u32())
+    }
+    guest_write_opt_u32(lpc_sub_keys, info.subkey_count)
+    guest_write_opt_u32(lpcb_max_sub_key_len, info.max_subkey_len_w)
+    guest_write_opt_u32(lpcb_max_class_len, info.max_class_len_w)
+    guest_write_opt_u32(lpc_values, info.value_count)
+    guest_write_opt_u32(lpcb_max_value_name_len, info.max_value_name_len_w)
+    guest_write_opt_u32(lpcb_max_value_len, info.max_value_bytes_w)
+    guest_write_opt_u32(lpcb_security_descriptor, 0)
+    if lpft_last_write_time != 0 {
+        let _ = guest_write_u64(lpft_last_write_time, info.last_write_ft)
+    }
+    ERROR_SUCCESS
+}

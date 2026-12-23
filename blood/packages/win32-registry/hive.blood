@@ -1,0 +1,1529 @@
+/// Generational in-memory Windows Registry tree, WOW64 path router, seeded
+/// baseline defaults, and Windows Registry Editor Version 5.00 text codec.
+///
+/// Design invariants:
+/// - Key and value lookups are ASCII case-insensitive while preserving the
+///   original display casing of both keys and values.
+/// - `REG_SZ`, `REG_EXPAND_SZ`, and `REG_MULTI_SZ` payloads are stored in
+///   native Windows UTF-16LE form so `*A` and `*W` callers interoperate on the
+///   same value seamlessly.
+/// - Nodes live in a generational arena (`NodeRef { id, gen }`) so deleting a
+///   key while another `HKEY` points to it causes subsequent operations on that
+///   handle to report `ERROR_KEY_DELETED` rather than aliasing a recycled node.
+namespace win32_registry
+
+/// Reference to a single node slot and generation inside a `Hive`.
+@derive(Copy, Eq, Hash, Show)
+pub struct NodeRef {
+    priv id: u32
+    priv gen: u32
+}
+
+/// Owned typed registry value payload stored inside a `Hive`.
+@derive(Eq, Show)
+pub struct RegValue {
+    /// Win32 `REG_*` discriminant (`REG_NONE`, `REG_SZ`, `REG_DWORD`, ...).
+    pub typ: u32
+    /// Raw payload bytes (UTF-16LE for string types, little-endian for `DWORD`/`QWORD`).
+    pub data: Vec<u8>
+}
+
+/// Construct a `REG_SZ` value from UTF-8 text (stored as NUL-terminated UTF-16LE).
+pub fn RegValue.sz(text: str) -> RegValue {
+    RegValue { typ: REG_SZ, data: win32_rt_base.utf8_to_utf16le_z(text) }
+}
+
+/// Construct a `REG_EXPAND_SZ` value from UTF-8 text (stored as NUL-terminated UTF-16LE).
+pub fn RegValue.expand_sz(text: str) -> RegValue {
+    RegValue { typ: REG_EXPAND_SZ, data: win32_rt_base.utf8_to_utf16le_z(text) }
+}
+
+/// Construct a `REG_BINARY` value from raw bytes.
+pub fn RegValue.binary(move data: Vec<u8>) -> RegValue {
+    RegValue { typ: REG_BINARY, data: move data }
+}
+
+/// Construct a `REG_DWORD` value (4-byte little-endian).
+pub fn RegValue.dword(val: u32) -> RegValue {
+    let out = Vec.with_capacity(4)
+    out.push_u32_le(val)
+    RegValue { typ: REG_DWORD, data: move out }
+}
+
+/// Construct a `REG_QWORD` value (8-byte little-endian).
+pub fn RegValue.qword(val: u64) -> RegValue {
+    let out = Vec.with_capacity(8)
+    out.push_u64_le(val)
+    RegValue { typ: REG_QWORD, data: move out }
+}
+
+/// Construct a `REG_MULTI_SZ` value from an ordered slice of UTF-8 strings
+/// (stored as UTF-16LE strings separated by `0x0000` with a trailing `0x0000`).
+pub fn RegValue.multi_sz(items: [str]) -> RegValue {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        port_bytes.encode_utf16_le_into(item, mut out)
+        out.push_u16_le(0u16)
+    }
+    out.push_u16_le(0u16)
+    RegValue { typ: REG_MULTI_SZ, data: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// Construct a `REG_NONE` value from raw bytes.
+pub fn RegValue.none(move data: Vec<u8>) -> RegValue {
+    RegValue { typ: REG_NONE, data: move data }
+}
+
+/// Named value entry retaining its original display casing.
+@derive(Eq, Show)
+priv struct RegValueEntry {
+    name: str
+    value: RegValue
+}
+
+priv struct KeyNode {
+    alive: bool
+    generation: u32
+    is_root: bool
+    root: RootKey
+    parent: u32
+    name: str
+    name_lower: str
+    class_name: str
+    volatile: bool
+    children: Map<str, u32>
+    values: Map<str, RegValueEntry>
+    last_write_ft: u64
+}
+
+priv fn make_dead_node(generation: u32) -> KeyNode {
+    KeyNode {
+        alive: false
+        generation
+        is_root: false
+        root: .LocalMachine
+        parent: 0
+        name: ""
+        name_lower: ""
+        class_name: ""
+        volatile: false
+        children: Map.new()
+        values: Map.new()
+        last_write_ft: 0
+    }
+}
+
+priv fn make_root_node(root: RootKey) -> KeyNode {
+    let display = root.name()
+    KeyNode {
+        alive: true
+        generation: 0
+        is_root: true
+        root
+        parent: root_node_id(root)
+        name: display.clone()
+        name_lower: ascii_to_lower(display)
+        class_name: ""
+        volatile: false
+        children: Map.new()
+        values: Map.new()
+        last_write_ft: 0
+    }
+}
+
+/// Errors produced by `Hive` tree operations.
+@derive(Copy, Eq, Show)
+pub enum HiveError {
+    /// Referenced `NodeRef` was previously deleted or is invalid.
+    KeyDeleted
+    /// Path contained a NUL byte, leading backslash, empty segment, or invalid syntax.
+    InvalidPath
+    /// Path nesting exceeded `MAX_KEY_DEPTH` (512).
+    PathTooDeep
+    /// A key segment exceeded `MAX_KEY_NAME_LEN` or value name exceeded `MAX_VALUE_NAME_LEN`.
+    NameTooLong
+    /// Target key or value does not exist.
+    NotFound
+    /// Attempted to delete a root key or a key that still has subkeys.
+    AccessDenied
+    /// Both `KEY_WOW64_32KEY` and `KEY_WOW64_64KEY` were set simultaneously.
+    InvalidWow64Flags
+    /// Arena exhausted its 32-bit node index space.
+    OutOfMemory
+}
+
+/// Map a `HiveError` to its Win32 `LSTATUS` error code.
+pub fn HiveError.win32_code(e: HiveError) -> u32 {
+    match e {
+        .KeyDeleted => ERROR_KEY_DELETED
+        .InvalidPath => ERROR_INVALID_NAME
+        .PathTooDeep => ERROR_INVALID_PARAMETER
+        .NameTooLong => ERROR_INVALID_PARAMETER
+        .NotFound => ERROR_FILE_NOT_FOUND
+        .AccessDenied => ERROR_ACCESS_DENIED
+        .InvalidWow64Flags => ERROR_INVALID_PARAMETER
+        .OutOfMemory => ERROR_NOT_ENOUGH_MEMORY
+    }
+}
+
+/// Errors returned while parsing Windows Registry Editor Version 5.00 text.
+@derive(Eq, Show)
+pub struct RegParseError {
+    /// 1-based line number where parsing failed.
+    pub line: u64
+    /// Human-readable description of the syntax violation.
+    pub message: str
+}
+
+/// Errors returned by `load_file` and `save_file`.
+@derive(Eq, Show)
+pub enum RegFileError {
+    /// Underlying `std.sys.Fs` read or write failed.
+    Io { pub path: str, pub detail: str }
+    /// File contents were not valid UTF-8.
+    InvalidUtf8 { pub path: str }
+    /// File contents failed `.reg` v5 syntax validation.
+    Parse { pub path: str, pub cause: RegParseError }
+}
+
+/// Result returned by `Hive.create_subkey`.
+@derive(Copy, Eq, Show)
+pub struct CreateKeyOutcome {
+    pub node: NodeRef
+    /// `true` iff the leaf key was newly created (`REG_CREATED_NEW_KEY`).
+    pub created: bool
+    /// Effective WOW64 32-bit view flag recorded on the opened handle.
+    pub wow32: bool
+}
+
+/// Result returned by `Hive.open_subkey`.
+@derive(Copy, Eq, Show)
+pub struct OpenKeyOutcome {
+    pub node: NodeRef
+    /// Effective WOW64 32-bit view flag recorded on the opened handle.
+    pub wow32: bool
+}
+
+/// Volatility classification for newly created registry keys.
+@derive(Copy, Eq, Show)
+pub enum KeyPersistence {
+    /// Standard persistent key (`REG_OPTION_NON_VOLATILE`), included in `.reg` v5 output.
+    NonVolatile
+    /// Memory-only key (`REG_OPTION_VOLATILE`), omitted from `.reg` v5 output.
+    Volatile
+}
+
+/// Owned in-memory Windows Registry tree containing the five predefined roots.
+pub struct Hive {
+    priv nodes: Vec<KeyNode>
+    priv free_nodes: Vec<u32>
+}
+
+/// Create an empty `Hive` containing only the five predefined root keys.
+pub fn Hive.empty() -> Hive {
+    let nodes: Vec<KeyNode> = Vec.with_capacity(16)
+    for root in ALL_ROOT_KEYS {
+        nodes.push(make_root_node(root))
+    }
+    Hive { nodes: move nodes, free_nodes: Vec.new() }
+}
+
+/// Create a `Hive` seeded with strictly game-agnostic Windows baseline keys.
+pub fn Hive.new() -> Hive {
+    let hive = Hive.empty()
+    seed_baseline_keys(mut hive)
+    hive
+}
+
+priv fn seed_set(mut hive: Hive, node: NodeRef, name: str, move value: RegValue) {
+    let _ = (try hive.set_value(node, name, move value)).is_ok()
+}
+
+priv fn seed_key(mut hive: Hive, root: RootKey, path: str) -> NodeRef {
+    let base = hive.root_ref(root)
+    let res = try hive.create_subkey(base, false, path, "", .NonVolatile, 0)
+    match res {
+        .Ok(out) => out.node
+        .Err(_) => base
+    }
+}
+
+priv fn seed_baseline_keys(mut hive: Hive) {
+    let cv = seed_key(mut hive, .LocalMachine, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+    seed_set(mut hive, cv, "ProductName", RegValue.sz("Windows 10 Pro"))
+    seed_set(mut hive, cv, "CurrentVersion", RegValue.sz("6.3"))
+    seed_set(mut hive, cv, "CurrentBuild", RegValue.sz("19045"))
+    seed_set(mut hive, cv, "CurrentBuildNumber", RegValue.sz("19045"))
+    seed_set(mut hive, cv, "CurrentMajorVersionNumber", RegValue.dword(10))
+    seed_set(mut hive, cv, "CurrentMinorVersionNumber", RegValue.dword(0))
+    seed_set(mut hive, cv, "EditionID", RegValue.sz("Professional"))
+    seed_set(mut hive, cv, "InstallationType", RegValue.sz("Client"))
+    seed_set(mut hive, cv, "SystemRoot", RegValue.sz("C:\\Windows"))
+    seed_set(mut hive, cv, "PathName", RegValue.sz("C:\\Windows"))
+
+    let _ = seed_key(mut hive, .LocalMachine, "SOFTWARE\\WOW6432Node")
+    let _ = seed_key(mut hive, .LocalMachine, "SOFTWARE\\Classes")
+
+    let sys_env = seed_key(
+        mut hive,
+        .LocalMachine,
+        "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+    )
+    seed_set(mut hive, sys_env, "OS", RegValue.sz("Windows_NT"))
+    seed_set(mut hive, sys_env, "SystemRoot", RegValue.sz("C:\\Windows"))
+    seed_set(mut hive, sys_env, "ComSpec", RegValue.expand_sz("%SystemRoot%\\system32\\cmd.exe"))
+    seed_set(mut hive, sys_env, "Path", RegValue.expand_sz("%SystemRoot%\\system32;%SystemRoot%"))
+    seed_set(mut hive, sys_env, "NUMBER_OF_PROCESSORS", RegValue.sz("8"))
+    seed_set(mut hive, sys_env, "PROCESSOR_ARCHITECTURE", RegValue.sz("AMD64"))
+    seed_set(mut hive, sys_env, "TEMP", RegValue.expand_sz("%SystemRoot%\\TEMP"))
+    seed_set(mut hive, sys_env, "TMP", RegValue.expand_sz("%SystemRoot%\\TEMP"))
+
+    let comp = seed_key(
+        mut hive,
+        .LocalMachine,
+        "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName",
+    )
+    seed_set(mut hive, comp, "ComputerName", RegValue.sz("WIN64PORT"))
+
+    let _ = seed_key(mut hive, .CurrentUser, "Software")
+    let cu_env = seed_key(mut hive, .CurrentUser, "Environment")
+    seed_set(mut hive, cu_env, "TEMP", RegValue.expand_sz("C:\\Users\\User\\AppData\\Local\\Temp"))
+    seed_set(mut hive, cu_env, "TMP", RegValue.expand_sz("C:\\Users\\User\\AppData\\Local\\Temp"))
+
+    let _ = seed_key(mut hive, .Users, ".DEFAULT\\Software")
+}
+
+// ---------------------------------------------------------------------------
+// ASCII case folding, path splitting, and WOW64 routing
+// ---------------------------------------------------------------------------
+
+priv fn ascii_to_lower(s: str) -> str {
+    let n = s.len()
+    let needs_fold = for i in 0u64..n {
+        if std.text.is_ascii_upper(s.byte(i)) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_fold {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        out.push_byte(if std.text.is_ascii_upper(b) { b + 32u8 } else { b })
+    }
+    // Lowercasing ASCII bytes preserves valid UTF-8 byte sequences verbatim.
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn contains_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0, s.len(), 0u8) < s.len()
+}
+
+/// Split a relative backslash-delimited registry subkey path.
+/// Rejects embedded NULs, leading backslashes, empty interior segments (`A\\B`),
+/// components longer than `MAX_KEY_NAME_LEN` UTF-16 units, and paths deeper than
+/// `MAX_KEY_DEPTH`. Allows one optional trailing backslash when `allow_trailing`.
+pub fn split_subkey_path(path: str, allow_trailing: bool) -> Vec<str> fails { HiveError } {
+    if contains_nul(path) {
+        fail .InvalidPath
+    }
+    let n = path.len()
+    if n == 0 {
+        return Vec.new()
+    }
+    if path.byte(0) == '\\' {
+        fail .InvalidPath
+    }
+    let end = n
+    if allow_trailing && path.byte(end - 1) == '\\' {
+        end -= 1
+        if end == 0 {
+            fail .InvalidPath
+        }
+    } else if path.byte(end - 1) == '\\' {
+        fail .InvalidPath
+    }
+    let parts: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos <= end {
+        let sep = std.text.find_byte_in(path, pos, end, '\\')
+        if sep == pos {
+            fail .InvalidPath
+        }
+        let seg = path[pos..sep]
+        if win32_rt_base.utf16_code_unit_len(seg) > MAX_KEY_NAME_LEN {
+            fail .NameTooLong
+        }
+        parts.push(seg.clone())
+        if parts.len() > MAX_KEY_DEPTH {
+            fail .PathTooDeep
+        }
+        if sep == end {
+            break
+        }
+        pos = sep + 1
+    }
+    parts
+}
+
+priv fn compute_wow32(base_wow32: bool, sam_desired: u32) -> bool fails { HiveError } {
+    let want32 = (sam_desired & KEY_WOW64_32KEY) != 0
+    let want64 = (sam_desired & KEY_WOW64_64KEY) != 0
+    if want32 && want64 {
+        fail .InvalidWow64Flags
+    }
+    if want32 {
+        true
+    } else if want64 {
+        false
+    } else {
+        base_wow32
+    }
+}
+
+/// Return the root `NodeRef` for `root`.
+pub fn Hive.root_ref(hive: Hive, root: RootKey) -> NodeRef {
+    let id = root_node_id(root)
+    let gen = match hive.nodes.get_view(id.to_u64()) {
+        .Some(n) => n.generation
+        .None => 0
+    }
+    NodeRef { id, gen }
+}
+
+/// True iff `node` still refers to a live (non-deleted) key in `hive`.
+pub fn Hive.is_node_live(hive: Hive, node: NodeRef) -> bool {
+    let .Some(entry) = hive.nodes.get_view(node.id.to_u64()) else { return false }
+    entry.alive && entry.generation == node.gen
+}
+
+priv fn node_full_segments(hive: Hive, node: NodeRef) -> (RootKey, Vec<str>) fails { HiveError } {
+    if !hive.is_node_live(node) {
+        fail .KeyDeleted
+    }
+    let rev: Vec<str> = Vec.new()
+    let cur = node.id
+    let root = RootKey.LocalMachine
+    loop {
+        let .Some(entry) = hive.nodes.get_view(cur.to_u64()) else { fail .KeyDeleted }
+        if !entry.alive {
+            fail .KeyDeleted
+        }
+        if entry.is_root {
+            root = entry.root
+            break
+        }
+        rev.push(entry.name.clone())
+        cur = entry.parent
+    }
+    let out: Vec<str> = Vec.with_capacity(rev.len())
+    let rem = rev.len()
+    while rem > 0 {
+        rem -= 1
+        if rev.get_cloned(rem) is .Some(seg) {
+            out.push(move seg)
+        }
+    }
+    (root, out)
+}
+
+priv fn resolve_effective_path(
+    hive: Hive,
+    base: NodeRef,
+    base_wow32: bool,
+    sub_path: str,
+    sam_desired: u32,
+) -> (RootKey, Vec<str>, bool) fails { HiveError } {
+    let eff_wow32 = compute_wow32(base_wow32, sam_desired)?
+    let sub_segs = split_subkey_path(sub_path, true)?
+    let (root, base_segs) = node_full_segments(hive, base)?
+    if base_segs.len() + sub_segs.len() > MAX_KEY_DEPTH {
+        fail .PathTooDeep
+    }
+    let combined: Vec<str> = Vec.with_capacity(base_segs.len() + sub_segs.len() + 1)
+    for seg in move base_segs {
+        combined.push(move seg)
+    }
+    for seg in move sub_segs {
+        combined.push(move seg)
+    }
+    // Route `HKLM\SOFTWARE` <-> `HKLM\SOFTWARE\WOW6432Node` when the 32-bit view is active,
+    // without double-inserting `WOW6432Node` when already targeting it.
+    let needs_wow_node = eff_wow32
+        && root == .LocalMachine
+        && combined.len() >= 1
+        && match combined.get_view(0) {
+            .Some(first) => std.text.eq_ignore_ascii_case(first, "SOFTWARE")
+            .None => false
+        }
+        && (combined.len() == 1
+            || match combined.get_view(1) {
+                .Some(second) => !std.text.eq_ignore_ascii_case(second, "WOW6432Node")
+                .None => true
+            })
+    if !needs_wow_node {
+        return (root, move combined, eff_wow32)
+    }
+    if combined.len() + 1 > MAX_KEY_DEPTH {
+        fail .PathTooDeep
+    }
+    let redirected: Vec<str> = Vec.with_capacity(combined.len() + 1)
+    let first_idx: u64 = 0
+    for seg in move combined {
+        redirected.push(move seg)
+        if first_idx == 0 {
+            redirected.push("WOW6432Node")
+        }
+        first_idx += 1
+    }
+    (root, move redirected, eff_wow32)
+}
+
+priv fn alloc_child_node(
+    mut hive: Hive,
+    root: RootKey,
+    parent_id: u32,
+    move name: str,
+    move name_lower: str,
+    move class_name: str,
+    volatile: bool,
+) -> u32 fails { HiveError } {
+    if hive.free_nodes.try_pop() is .Some(reused) {
+        let idx = reused.to_u64()
+        let prev = try {
+            hive.nodes.replace(idx, make_dead_node(0))?
+        } catch {
+            NotFound => fail .OutOfMemory
+        }
+        let gen = prev.generation
+        let _ = try {
+            hive.nodes.replace(idx, KeyNode {
+                alive: true
+                generation: gen
+                is_root: false
+                root
+                parent: parent_id
+                name: move name
+                name_lower: move name_lower
+                class_name: move class_name
+                volatile
+                children: Map.new()
+                values: Map.new()
+                last_write_ft: 0
+            })?
+        } catch {
+            NotFound => fail .OutOfMemory
+        }
+        return reused
+    }
+    let idx = hive.nodes.len()
+    if idx >= std.u32.MAX.to_u64() {
+        fail .OutOfMemory
+    }
+    hive.nodes.push(KeyNode {
+        alive: true
+        generation: 0
+        is_root: false
+        root
+        parent: parent_id
+        name: move name
+        name_lower: move name_lower
+        class_name: move class_name
+        volatile
+        children: Map.new()
+        values: Map.new()
+        last_write_ft: 0
+    })
+    idx.to_u32()
+}
+
+/// Open an existing subkey relative to `base` using WOW64 routing from `sam_desired`.
+pub fn Hive.open_subkey(
+    hive: Hive,
+    base: NodeRef,
+    base_wow32: bool,
+    sub_path: str,
+    sam_desired: u32,
+) -> OpenKeyOutcome fails { HiveError } {
+    let (root, segs, eff_wow32) = resolve_effective_path(hive, base, base_wow32, sub_path, sam_desired)?
+    let cur = root_node_id(root)
+    for seg in move segs {
+        let lower = ascii_to_lower(seg)
+        let .Some(entry) = hive.nodes.get_view(cur.to_u64()) else { fail .NotFound }
+        let .Some(child_id) = entry.children.lookup_str(lower) else { fail .NotFound }
+        cur = child_id
+    }
+    let .Some(leaf) = hive.nodes.get_view(cur.to_u64()) else { fail .NotFound }
+    if !leaf.alive {
+        fail .NotFound
+    }
+    OpenKeyOutcome { node: NodeRef { id: cur, gen: leaf.generation }, wow32: eff_wow32 }
+}
+
+/// Open or create a subkey (and any missing intermediate keys) relative to `base`.
+pub fn Hive.create_subkey(
+    mut hive: Hive,
+    base: NodeRef,
+    base_wow32: bool,
+    sub_path: str,
+    class_name: str,
+    persistence: KeyPersistence,
+    sam_desired: u32,
+) -> CreateKeyOutcome fails { HiveError } {
+    let volatile = persistence == .Volatile
+    let (root, segs, eff_wow32) = resolve_effective_path(hive, base, base_wow32, sub_path, sam_desired)?
+    let cur = root_node_id(root)
+    let total = segs.len()
+    let created_leaf = false
+    let idx: u64 = 0
+    for seg in move segs {
+        let lower = ascii_to_lower(seg)
+        let existing: Option<u32> = match hive.nodes.get_view(cur.to_u64()) {
+            .Some(entry) => entry.children.lookup_str(lower)
+            .None => fail .KeyDeleted
+        }
+        if existing is .Some(child_id) {
+            cur = child_id
+        } else {
+            let is_leaf = idx + 1 == total
+            let cls = if is_leaf { class_name.clone() } else { "" }
+            let child_id = alloc_child_node(mut hive, root, cur, move seg, lower.clone(), move cls, volatile)?
+            hive.nodes[cur.to_u64()].children.insert(move lower, child_id)
+            cur = child_id
+            if is_leaf {
+                created_leaf = true
+            }
+        }
+        idx += 1
+    }
+    let .Some(leaf) = hive.nodes.get_view(cur.to_u64()) else { fail .KeyDeleted }
+    CreateKeyOutcome {
+        node: NodeRef { id: cur, gen: leaf.generation }
+        created: created_leaf
+        wow32: eff_wow32
+    }
+}
+
+/// Delete a leaf subkey (must have no subkeys and cannot be a predefined root).
+pub fn Hive.delete_subkey(
+    mut hive: Hive,
+    base: NodeRef,
+    base_wow32: bool,
+    sub_path: str,
+    sam_desired: u32,
+) fails { HiveError } {
+    if sub_path.is_empty() {
+        fail .InvalidPath
+    }
+    let outcome = hive.open_subkey(base, base_wow32, sub_path, sam_desired)?
+    let target_id = outcome.node.id
+    let (is_root, has_children, parent_id, lower_key, old_gen) = match hive.nodes.get_view(target_id.to_u64()) {
+        .Some(entry) => (
+            entry.is_root,
+            !entry.children.is_empty(),
+            entry.parent,
+            entry.name_lower.clone(),
+            entry.generation,
+        )
+        .None => fail .NotFound
+    }
+    if is_root || has_children {
+        fail .AccessDenied
+    }
+    let _ = hive.nodes[parent_id.to_u64()].children.remove(lower_key)
+    let can_recycle = old_gen < std.u32.MAX
+    let next_gen = if can_recycle { old_gen + 1 } else { std.u32.MAX }
+    let _ = try {
+        hive.nodes.replace(target_id.to_u64(), make_dead_node(next_gen))?
+    } catch {
+        NotFound => fail .NotFound
+    }
+    if can_recycle {
+        hive.free_nodes.push(target_id)
+    }
+}
+
+/// Delete a key and its entire subtree (used by `.reg` v5 `[-KEY]` directives).
+pub fn Hive.delete_tree(mut hive: Hive, root: RootKey, sub_path: str) fails { HiveError } {
+    if sub_path.is_empty() {
+        fail .AccessDenied
+    }
+    let base = hive.root_ref(root)
+    let outcome = hive.open_subkey(base, false, sub_path, 0)?
+    let target_id = outcome.node.id
+    let (parent_id, lower_key) = match hive.nodes.get_view(target_id.to_u64()) {
+        .Some(entry) => {
+            if entry.is_root { fail .AccessDenied }
+            (entry.parent, entry.name_lower.clone())
+        }
+        .None => fail .NotFound
+    }
+    let _ = hive.nodes[parent_id.to_u64()].children.remove(lower_key)
+    let stack: Vec<u32> = Vec.new()
+    stack.push(target_id)
+    while stack.try_pop() is .Some(nid) {
+        let .Some(entry) = hive.nodes.get_view(nid.to_u64()) else { continue }
+        for cid in entry.children.values_view() {
+            stack.push(cid)
+        }
+        let old_gen = entry.generation
+        let can_recycle = old_gen < std.u32.MAX
+        let next_gen = if can_recycle { old_gen + 1 } else { std.u32.MAX }
+        let _ = (try hive.nodes.replace(nid.to_u64(), make_dead_node(next_gen))).is_ok()
+        if can_recycle {
+            hive.free_nodes.push(nid)
+        }
+    }
+}
+
+/// Look up a value on `node` (ASCII case-insensitive), returning a cloned `RegValue`.
+pub fn Hive.get_value(hive: Hive, node: NodeRef, name: str) -> Option<RegValue> fails { HiveError } {
+    if !hive.is_node_live(node) {
+        fail .KeyDeleted
+    }
+    if contains_nul(name) {
+        fail .InvalidPath
+    }
+    let lower = ascii_to_lower(name)
+    let .Some(entry) = hive.nodes.get_view(node.id.to_u64()) else { fail .KeyDeleted }
+    match entry.values.get_view_str(lower) {
+        .Some(v) => .Some(v.value.clone())
+        .None => .None
+    }
+}
+
+/// Insert or update a value on `node`. Preserves the original display casing
+/// when overwriting an existing value whose name differs only by ASCII case.
+pub fn Hive.set_value(mut hive: Hive, node: NodeRef, name: str, move value: RegValue) fails { HiveError } {
+    if !hive.is_node_live(node) {
+        fail .KeyDeleted
+    }
+    if contains_nul(name) {
+        fail .InvalidPath
+    }
+    if win32_rt_base.utf16_code_unit_len(name) > MAX_VALUE_NAME_LEN {
+        fail .NameTooLong
+    }
+    let lower = ascii_to_lower(name)
+    let display = match hive.nodes[node.id.to_u64()].values.get_view_str(lower) {
+        .Some(existing) => existing.name.clone()
+        .None => name.clone()
+    }
+    hive.nodes[node.id.to_u64()].values.insert(
+        move lower,
+        RegValueEntry { name: move display, value: move value },
+    )
+}
+
+/// Delete a value on `node` (ASCII case-insensitive). Returns `true` if removed.
+pub fn Hive.delete_value(mut hive: Hive, node: NodeRef, name: str) -> bool fails { HiveError } {
+    if !hive.is_node_live(node) {
+        fail .KeyDeleted
+    }
+    if contains_nul(name) {
+        fail .InvalidPath
+    }
+    let lower = ascii_to_lower(name)
+    hive.nodes[node.id.to_u64()].values.remove(lower).is_some()
+}
+
+/// Return the canonical display path of `node` (e.g. `HKEY_LOCAL_MACHINE\SOFTWARE\...`).
+pub fn Hive.full_path(hive: Hive, node: NodeRef) -> str fails { HiveError } {
+    let (root, segs) = node_full_segments(hive, node)?
+    let out = root.name().clone()
+    for seg in move segs {
+        out.push("\\")
+        out.push(seg)
+    }
+    out
+}
+
+/// Snapshot metadata returned by `Hive.query_info`.
+@derive(Eq, Show)
+priv struct KeyInfoSnapshot {
+    class_name: str
+    subkey_count: u32
+    max_subkey_len_w: u32
+    max_class_len_w: u32
+    value_count: u32
+    max_value_name_len_w: u32
+    max_value_bytes_w: u32
+    last_write_ft: u64
+}
+
+priv fn hive_enum_subkey(hive: Hive, node: NodeRef, index: u64) -> Option<(str, str, u64)> fails { HiveError } {
+    if !hive.is_node_live(node) {
+        fail .KeyDeleted
+    }
+    let .Some(entry) = hive.nodes.get_view(node.id.to_u64()) else { fail .KeyDeleted }
+    let ids = entry.children.values_view()
+    if index >= ids.len() {
+        return .None
+    }
+    let child_id = ids[index]
+    let .Some(child) = hive.nodes.get_view(child_id.to_u64()) else { return .None }
+    .Some((child.name.clone(), child.class_name.clone(), child.last_write_ft))
+}
+
+priv fn hive_enum_value(hive: Hive, node: NodeRef, index: u64) -> Option<RegValueEntry> fails { HiveError } {
+    if !hive.is_node_live(node) {
+        fail .KeyDeleted
+    }
+    let .Some(entry) = hive.nodes.get_view(node.id.to_u64()) else { fail .KeyDeleted }
+    let vals = entry.values.values_view()
+    if index >= vals.len() {
+        return .None
+    }
+    .Some(vals[index].clone())
+}
+
+priv fn hive_query_info(hive: Hive, node: NodeRef) -> KeyInfoSnapshot fails { HiveError } {
+    if !hive.is_node_live(node) {
+        fail .KeyDeleted
+    }
+    let .Some(entry) = hive.nodes.get_view(node.id.to_u64()) else { fail .KeyDeleted }
+    let max_sub: u64 = 0
+    let max_cls: u64 = 0
+    for cid in entry.children.values_view() {
+        if hive.nodes.get_view(cid.to_u64()) is .Some(child) {
+            let nl = win32_rt_base.utf16_code_unit_len(child.name)
+            if nl > max_sub { max_sub = nl }
+            let cl = win32_rt_base.utf16_code_unit_len(child.class_name)
+            if cl > max_cls { max_cls = cl }
+        }
+    }
+    let max_vname: u64 = 0
+    let max_vbytes: u64 = 0
+    for ve in entry.values.values_view() {
+        let vl = win32_rt_base.utf16_code_unit_len(ve.name)
+        if vl > max_vname { max_vname = vl }
+        let bl = encode_value_bytes_wide(ve.value).len()
+        if bl > max_vbytes { max_vbytes = bl }
+    }
+    KeyInfoSnapshot {
+        class_name: entry.class_name.clone()
+        subkey_count: entry.children.len().to_u32()
+        max_subkey_len_w: max_sub.to_u32()
+        max_class_len_w: max_cls.to_u32()
+        value_count: entry.values.len().to_u32()
+        max_value_name_len_w: max_vname.to_u32()
+        max_value_bytes_w: max_vbytes.to_u32()
+        last_write_ft: entry.last_write_ft
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire-byte normalization for A/W string values
+// ---------------------------------------------------------------------------
+
+priv fn ensure_utf16le_sz_terminated(raw: [u8]) -> Vec<u8> {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n + 2)
+    if n > 0 {
+        out.push_bytes(raw)
+    }
+    if (out.len() & 1) != 0 {
+        out.push_byte(0u8)
+    }
+    let cur = out.len()
+    if cur < 2 || out.byte(cur - 2) != 0u8 || out.byte(cur - 1) != 0u8 {
+        out.push_u16_le(0u16)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ensure_utf16le_multi_sz_terminated(raw: [u8]) -> Vec<u8> {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n + 4)
+    if n > 0 {
+        out.push_bytes(raw)
+    }
+    if (out.len() & 1) != 0 {
+        out.push_byte(0u8)
+    }
+    let cur = out.len()
+    if cur == 0 {
+        out.push_u16_le(0u16)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let last_nul = out.byte(cur - 2) == 0u8 && out.byte(cur - 1) == 0u8
+    if cur == 2 {
+        if !last_nul {
+            out.push_u16_le(0u16)
+            out.push_u16_le(0u16)
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let prev_nul = out.byte(cur - 4) == 0u8 && out.byte(cur - 3) == 0u8
+    if !last_nul {
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+    } else if !prev_nul {
+        out.push_u16_le(0u16)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_utf16le_even_lossy(raw: [u8]) -> str {
+    let even_len = raw.len() & (std.u64.MAX ^ 1)
+    if even_len == 0 {
+        return ""
+    }
+    // `utf16le_to_utf8_lossy` only fails on odd byte counts; `even_len` is masked even above.
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw[0..even_len])).ok() ?? ""
+}
+
+priv fn encode_value_bytes_wide(val: RegValue) -> Vec<u8> {
+    if val.typ == REG_SZ || val.typ == REG_EXPAND_SZ {
+        ensure_utf16le_sz_terminated(val.data.view_of())
+    } else if val.typ == REG_MULTI_SZ {
+        ensure_utf16le_multi_sz_terminated(val.data.view_of())
+    } else {
+        val.data.clone()
+    }
+}
+
+priv fn encode_value_bytes_ansi(val: RegValue) -> Vec<u8> {
+    if val.typ == REG_SZ || val.typ == REG_EXPAND_SZ {
+        let wide = ensure_utf16le_sz_terminated(val.data.view_of())
+        let body_len = if wide.len() >= 2 { wide.len() - 2 } else { 0 }
+        let text = decode_utf16le_even_lossy(wide.view_range(0, body_len))
+        let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+        out.push_str(text)
+        out.push_byte(0u8)
+        std.bytes.Bytes.into_vec(move out)
+    } else if val.typ == REG_MULTI_SZ {
+        let wide = ensure_utf16le_multi_sz_terminated(val.data.view_of())
+        let text = decode_utf16le_even_lossy(wide.view_of())
+        let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+        out.push_str(text)
+        let n = out.len()
+        if n == 0 {
+            out.push_byte(0u8)
+        } else if n == 1 {
+            if out.byte(0) != 0u8 {
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+            }
+        } else if out.byte(n - 1) != 0u8 {
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+        } else if out.byte(n - 2) != 0u8 {
+            out.push_byte(0u8)
+        }
+        std.bytes.Bytes.into_vec(move out)
+    } else {
+        val.data.clone()
+    }
+}
+
+priv fn lookup_env_var(hive: Hive, var_name: str) -> Option<str> {
+    let paths: [(RootKey, str); 2] = [
+        (.CurrentUser, "Environment")
+        (.LocalMachine, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+    ]
+    for target in paths {
+        let base = hive.root_ref(target.0)
+        let .Ok(opened) = try hive.open_subkey(base, false, target.1, KEY_WOW64_64KEY) else {
+            continue
+        }
+        let .Ok(.Some(val)) = try hive.get_value(opened.node, var_name) else {
+            continue
+        }
+        if val.typ == REG_SZ || val.typ == REG_EXPAND_SZ {
+            let wide = ensure_utf16le_sz_terminated(val.data.view_of())
+            let body_len = if wide.len() >= 2 { wide.len() - 2 } else { 0 }
+            return .Some(decode_utf16le_even_lossy(wide.view_range(0, body_len)))
+        }
+    }
+    .None
+}
+
+/// Single-pass `%VAR%` expansion using the hive's `HKCU\Environment` and
+/// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment` keys.
+/// Unknown variables and unclosed `%` signs are preserved verbatim.
+priv fn expand_env_in_hive(hive: Hive, text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let pct = std.text.find_byte_in(text, i, n, '%')
+        if pct > i {
+            out.push_str(text[i..pct])
+        }
+        if pct == n {
+            break
+        }
+        let close = std.text.find_byte_in(text, pct + 1, n, '%')
+        if close == n {
+            out.push_str(text[pct..n])
+            break
+        }
+        if close == pct + 1 {
+            out.push_str("%%")
+            i = close + 1
+            continue
+        }
+        let var_name = text[pct + 1..close]
+        match lookup_env_var(hive, var_name) {
+            .Some(expanded) => out.push_str(expanded)
+            .None => out.push_str(text[pct..close + 1])
+        }
+        i = close + 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Windows Registry Editor Version 5.00 text codec
+// ---------------------------------------------------------------------------
+
+priv const HEX_LOWER: str = "0123456789abcdef"
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(HEX_LOWER.byte((b >> 4).to_u64()))
+    out.push_byte(HEX_LOWER.byte((b & 0x0Fu8).to_u64()))
+}
+
+priv fn push_hex_u32_padded8(mut out: std.bytes.Bytes, val: u32) {
+    let shift: u32 = 28
+    for _ in 0u64..8 {
+        let nib = ((val >> shift) & 0x0Fu32).to_u64()
+        out.push_byte(HEX_LOWER.byte(nib))
+        if shift >= 4 {
+            shift -= 4
+        }
+    }
+}
+
+priv fn push_hex_u32_compact(mut out: std.bytes.Bytes, val: u32) {
+    if val == 0 {
+        out.push_byte('0')
+        return
+    }
+    let started = false
+    let shift: u32 = 28
+    for _ in 0u64..8 {
+        let nib = ((val >> shift) & 0x0Fu32).to_u64()
+        if started || nib != 0 {
+            out.push_byte(HEX_LOWER.byte(nib))
+            started = true
+        }
+        if shift >= 4 {
+            shift -= 4
+        }
+    }
+}
+
+priv fn push_hex_list(mut out: std.bytes.Bytes, data: [u8]) {
+    for i in 0u64..data.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_hex_byte(mut out, data[i])
+    }
+}
+
+priv fn push_escaped_reg_str(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == 0u8 {
+            out.push_str("\\0")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn try_decode_reg_sz_text(data: [u8]) -> Option<str> {
+    let n = data.len()
+    if n < 2 || (n & 1) != 0 {
+        return .None
+    }
+    if data[n - 2] != 0u8 || data[n - 1] != 0u8 {
+        return .None
+    }
+    (try win32_rt_base.utf16le_to_utf8(data[0..n - 2])).ok()
+}
+
+priv fn push_reg_value_rhs(mut out: std.bytes.Bytes, val: RegValue) {
+    let raw = val.data.view_of()
+    if val.typ == REG_SZ {
+        if try_decode_reg_sz_text(raw) is .Some(text) {
+            push_escaped_reg_str(mut out, text)
+        } else {
+            out.push_str("hex(1):")
+            push_hex_list(mut out, raw)
+        }
+    } else if val.typ == REG_DWORD && raw.len() == 4 {
+        out.push_str("dword:")
+        push_hex_u32_padded8(mut out, std.bytes.load_u32_le(raw, 0))
+    } else if val.typ == REG_BINARY {
+        out.push_str("hex:")
+        push_hex_list(mut out, raw)
+    } else {
+        out.push_str("hex(")
+        push_hex_u32_compact(mut out, val.typ)
+        out.push_str("):")
+        push_hex_list(mut out, raw)
+    }
+}
+
+priv fn emit_node_v5(hive: Hive, node_id: u32, path: str, mut out: std.bytes.Bytes) {
+    let .Some(entry) = hive.nodes.get_view(node_id.to_u64()) else { return }
+    if !entry.alive || entry.volatile {
+        return
+    }
+    let should_emit_section = !entry.is_root || !entry.values.is_empty()
+    if should_emit_section {
+        out.push_str("\n[")
+        out.push_str(path)
+        out.push_str("]\n")
+
+        // Emit default value (`""`) first, then named values in sorted ASCII-lowercase order.
+        if entry.values.get_view_str("") is .Some(def_entry) {
+            out.push_str("@=")
+            push_reg_value_rhs(mut out, def_entry.value)
+            out.push_byte('\n')
+        }
+        let val_keys: Vec<str> = Vec.with_capacity(entry.values.len())
+        for k in entry.values.keys_view() {
+            if !k.is_empty() {
+                val_keys.push(k.clone())
+            }
+        }
+        val_keys.sort()
+        for k in move val_keys {
+            if entry.values.get_view_str(k) is .Some(ve) {
+                push_escaped_reg_str(mut out, ve.name)
+                out.push_byte('=')
+                push_reg_value_rhs(mut out, ve.value)
+                out.push_byte('\n')
+            }
+        }
+    }
+
+    let child_items: Vec<(str, u32)> = Vec.with_capacity(entry.children.len())
+    for k in entry.children.keys_view() {
+        if entry.children.lookup_str(k) is .Some(cid) {
+            child_items.push((k.clone(), cid))
+        }
+    }
+    child_items.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for item in move child_items {
+        let cid = item.1
+        let child_name = match hive.nodes.get_view(cid.to_u64()) {
+            .Some(c) => {
+                if !c.alive || c.volatile { continue }
+                c.name.clone()
+            }
+            .None => continue
+        }
+        let child_path = std.bytes.Bytes.with_capacity(path.len() + 1 + child_name.len())
+        child_path.push_str(path)
+        child_path.push_byte('\\')
+        child_path.push_str(child_name)
+        let child_path_str = std.bytes.Bytes.into_str_lossy(move child_path)
+        emit_node_v5(hive, cid, child_path_str, mut out)
+    }
+}
+
+/// Serialize all non-volatile keys and values in `hive` into deterministic
+/// Windows Registry Editor Version 5.00 text.
+pub fn format_reg_v5(hive: Hive) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str(REG_V5_HEADER)
+    out.push_byte('\n')
+    for root in ALL_ROOT_KEYS {
+        emit_node_v5(hive, root_node_id(root), root.name(), mut out)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn skip_hspace(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n && is_hspace(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn rskip_hspace(s: str, to: u64) -> u64 {
+    let i = to
+    while i > 0 && is_hspace(s.byte(i - 1)) {
+        i -= 1
+    }
+    i
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10u8 + (b - 'a'))
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10u8 + (b - 'A'))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_u32(s: str, line_no: u64, exact_len: u64) -> u32 fails { RegParseError } {
+    let n = s.len()
+    if n == 0 || n > 8 || (exact_len != 0 && n != exact_len) {
+        fail RegParseError { line: line_no, message: "invalid hexadecimal integer width" }
+    }
+    let acc: u32 = 0
+    for i in 0u64..n {
+        let .Some(nib) = hex_nibble(s.byte(i)) else {
+            fail RegParseError { line: line_no, message: "invalid hexadecimal digit" }
+        }
+        acc = (acc << 4) | nib.to_u32()
+    }
+    acc
+}
+
+priv fn parse_quoted_reg_str(line: str, start: u64, line_no: u64) -> (str, u64) fails { RegParseError } {
+    let n = line.len()
+    if start >= n || line.byte(start) != '"' {
+        fail RegParseError { line: line_no, message: "expected opening quote" }
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start + 1
+    while i < n {
+        let b = line.byte(i)
+        if b == '"' {
+            let decoded = std.bytes.Bytes.into_str(move out) catch {
+                std.Malformed { .. } => fail RegParseError { line: line_no, message: "invalid UTF-8 in string literal" }
+            }
+            return (move decoded, i + 1)
+        }
+        if b == 0u8 || b == '\r' || b == '\n' {
+            fail RegParseError { line: line_no, message: "unescaped control byte in string literal" }
+        }
+        if b == '\\' {
+            if i + 1 >= n {
+                fail RegParseError { line: line_no, message: "unterminated escape sequence" }
+            }
+            let esc = line.byte(i + 1)
+            if esc == '\\' {
+                out.push_byte('\\')
+            } else if esc == '"' {
+                out.push_byte('"')
+            } else if esc == 'n' {
+                out.push_byte('\n')
+            } else if esc == 'r' {
+                out.push_byte('\r')
+            } else if esc == '0' {
+                out.push_byte(0u8)
+            } else {
+                fail RegParseError { line: line_no, message: "unknown escape sequence" }
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    fail RegParseError { line: line_no, message: "unterminated string literal" }
+}
+
+priv fn parse_hex_byte_list(body: str, line_no: u64) -> Vec<u8> fails { RegParseError } {
+    let n = body.len()
+    let pos = skip_hspace(body, 0)
+    let end = rskip_hspace(body, n)
+    if pos >= end {
+        return Vec.new()
+    }
+    let out = std.bytes.Bytes.new()
+    loop {
+        pos = skip_hspace(body, pos)
+        if pos + 2 > end {
+            fail RegParseError { line: line_no, message: "expected two-digit hex byte" }
+        }
+        let .Some(hi) = hex_nibble(body.byte(pos)) else {
+            fail RegParseError { line: line_no, message: "invalid hex byte" }
+        }
+        let .Some(lo) = hex_nibble(body.byte(pos + 1)) else {
+            fail RegParseError { line: line_no, message: "invalid hex byte" }
+        }
+        out.push_byte((hi << 4) | lo)
+        pos = skip_hspace(body, pos + 2)
+        if pos >= end {
+            break
+        }
+        if body.byte(pos) != ',' {
+            fail RegParseError { line: line_no, message: "expected ',' between hex bytes" }
+        }
+        pos = skip_hspace(body, pos + 1)
+        if pos >= end {
+            fail RegParseError { line: line_no, message: "trailing comma in hex byte list" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_section_header(
+    mut hive: Hive,
+    line: str,
+    line_no: u64,
+) -> Option<NodeRef> fails { RegParseError } {
+    let n = line.len()
+    if n < 2 || line.byte(n - 1) != ']' {
+        fail RegParseError { line: line_no, message: "unterminated section header" }
+    }
+    let inner_start: u64 = 1
+    let inner_end = n - 1
+    if inner_start >= inner_end {
+        fail RegParseError { line: line_no, message: "empty section header" }
+    }
+    let is_delete = line.byte(inner_start) == '-'
+    if is_delete {
+        inner_start += 1
+        if inner_start >= inner_end {
+            fail RegParseError { line: line_no, message: "empty delete section header" }
+        }
+    }
+    let inner = line[inner_start..inner_end]
+    let sep = std.text.find_byte_in(inner, 0, inner.len(), '\\')
+    let root_name = inner[0..sep]
+    let .Some(root) = RootKey.from_name(root_name) else {
+        fail RegParseError { line: line_no, message: "unknown registry root key" }
+    }
+    let sub_path = if sep == inner.len() { "" } else { inner[sep + 1..inner.len()].clone() }
+    if sep < inner.len() && sub_path.is_empty() {
+        fail RegParseError { line: line_no, message: "trailing backslash in section header" }
+    }
+    let _ = try {
+        split_subkey_path(sub_path, false)?
+    } catch {
+        HiveError.PathTooDeep => fail RegParseError { line: line_no, message: "key path exceeds maximum depth" }
+        HiveError.NameTooLong => fail RegParseError { line: line_no, message: "key name exceeds maximum length" }
+        _ => fail RegParseError { line: line_no, message: "invalid key path in section header" }
+    }
+    if is_delete {
+        if sub_path.is_empty() {
+            fail RegParseError { line: line_no, message: "cannot delete predefined root key" }
+        }
+        let _ = (try hive.delete_tree(root, sub_path)).is_ok()
+        return .None
+    }
+    if sub_path.is_empty() {
+        return .Some(hive.root_ref(root))
+    }
+    let base = hive.root_ref(root)
+    let created = try {
+        hive.create_subkey(base, false, sub_path, "", .NonVolatile, KEY_WOW64_64KEY)?
+    } catch {
+        _ => fail RegParseError { line: line_no, message: "failed to create section key" }
+    }
+    .Some(created.node)
+}
+
+priv fn split_lines(input: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let n = input.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(input, pos, n, '\n')
+        let end = if nl > pos && input.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        lines.push(input[pos..end].clone())
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    lines
+}
+
+/// Parse Windows Registry Editor Version 5.00 text into a fresh `Hive`.
+/// Rejects missing headers, malformed lines, unterminated strings, unknown
+/// escapes, invalid root keys, invalid hex/dword literals, and embedded NULs.
+pub fn parse_reg_v5(input: str) -> Hive fails { RegParseError } {
+    let hive = Hive.empty()
+    parse_reg_v5_into(mut hive, input)?
+    hive
+}
+
+/// Parse Windows Registry Editor Version 5.00 text and apply it onto `hive`.
+pub fn parse_reg_v5_into(mut hive: Hive, input: str) fails { RegParseError } {
+    if contains_nul(input) {
+        fail RegParseError { line: 1, message: "unexpected raw NUL byte in registry text" }
+    }
+    // Strip optional UTF-8 BOM.
+    let body = if input.len() >= 3
+        && input.byte(0) == 0xEFu8
+        && input.byte(1) == 0xBBu8
+        && input.byte(2) == 0xBFu8
+    {
+        input[3..input.len()].clone()
+    } else {
+        input.clone()
+    }
+    let lines = split_lines(body)
+    let saw_header = false
+    let current_key: Option<NodeRef> = .None
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let line_no = idx + 1
+        let raw = match lines.get_cloned(idx) {
+            .Some(l) => l
+            .None => break
+        }
+        idx += 1
+        let s = skip_hspace(raw, 0)
+        let e = rskip_hspace(raw, raw.len())
+        if s >= e {
+            continue
+        }
+        let trimmed = raw[s..e]
+        if trimmed.byte(0) == ';' {
+            continue
+        }
+        if !saw_header {
+            if trimmed != REG_V5_HEADER {
+                fail RegParseError { line: line_no, message: "expected 'Windows Registry Editor Version 5.00' header" }
+            }
+            saw_header = true
+            continue
+        }
+        if trimmed.byte(0) == '[' {
+            current_key = parse_section_header(mut hive, trimmed, line_no)?
+            continue
+        }
+        let .Some(cur_node) = current_key else {
+            fail RegParseError { line: line_no, message: "value entry outside key section" }
+        }
+        let (val_name, after_lhs) = if trimmed.byte(0) == '@' {
+            ("", 1u64)
+        } else if trimmed.byte(0) == '"' {
+            let (parsed_name, next_pos) = parse_quoted_reg_str(trimmed, 0, line_no)?
+            if parsed_name.is_empty() {
+                fail RegParseError { line: line_no, message: "use '@' for the default value name" }
+            }
+            if contains_nul(parsed_name) {
+                fail RegParseError { line: line_no, message: "value name cannot contain NUL" }
+            }
+            if win32_rt_base.utf16_code_unit_len(parsed_name) > MAX_VALUE_NAME_LEN {
+                fail RegParseError { line: line_no, message: "value name exceeds maximum length" }
+            }
+            (move parsed_name, next_pos)
+        } else {
+            fail RegParseError { line: line_no, message: "expected quoted value name or '@'" }
+        }
+        let eq_pos = skip_hspace(trimmed, after_lhs)
+        if eq_pos >= trimmed.len() || trimmed.byte(eq_pos) != '=' {
+            fail RegParseError { line: line_no, message: "expected '=' after value name" }
+        }
+        let rhs_pos = skip_hspace(trimmed, eq_pos + 1)
+        if rhs_pos >= trimmed.len() {
+            fail RegParseError { line: line_no, message: "missing value after '='" }
+        }
+        let rhs = trimmed[rhs_pos..trimmed.len()]
+        if rhs == "-" {
+            let _ = try {
+                hive.delete_value(cur_node, val_name)?
+            } catch {
+                _ => fail RegParseError { line: line_no, message: "failed to delete value" }
+            }
+            continue
+        }
+        let reg_val: RegValue = if rhs.byte(0) == '"' {
+            let (decoded, after_q) = parse_quoted_reg_str(rhs, 0, line_no)?
+            if skip_hspace(rhs, after_q) < rhs.len() {
+                fail RegParseError { line: line_no, message: "trailing characters after string value" }
+            }
+            RegValue.sz(decoded)
+        } else if rhs.starts_with("dword:") {
+            let hex_str = rhs[6..rhs.len()]
+            let v = parse_hex_u32(hex_str, line_no, 8)?
+            RegValue.dword(v)
+        } else if rhs.starts_with("hex:") || rhs.starts_with("hex(") {
+            let (val_type, payload_start) = if rhs.starts_with("hex:") {
+                (REG_BINARY, 4u64)
+            } else {
+                let close = std.text.find_byte_in(rhs, 4, rhs.len(), ')')
+                if close == rhs.len() || close + 1 >= rhs.len() || rhs.byte(close + 1) != ':' {
+                    fail RegParseError { line: line_no, message: "malformed hex(<type>): prefix" }
+                }
+                let type_str = rhs[4..close]
+                let parsed_type = parse_hex_u32(type_str, line_no, 0)?
+                (parsed_type, close + 2)
+            }
+            let hex_buf = std.bytes.Bytes.new()
+            let chunk = rhs[payload_start..rhs.len()].clone()
+            loop {
+                let cs = skip_hspace(chunk, 0)
+                let ce = rskip_hspace(chunk, chunk.len())
+                let piece = chunk[cs..ce]
+                if !piece.is_empty() && piece.byte(piece.len() - 1) == '\\' {
+                    hex_buf.push_str(piece[0..piece.len() - 1])
+                    if idx >= lines.len() {
+                        fail RegParseError { line: line_no, message: "unterminated hex line continuation" }
+                    }
+                    chunk = match lines.get_cloned(idx) {
+                        .Some(next_l) => next_l
+                        .None => fail RegParseError { line: line_no, message: "unterminated hex line continuation" }
+                    }
+                    idx += 1
+                } else {
+                    hex_buf.push_str(piece)
+                    break
+                }
+            }
+            let full_hex = std.bytes.Bytes.into_str_lossy(move hex_buf)
+            let bytes = parse_hex_byte_list(full_hex, line_no)?
+            RegValue { typ: val_type, data: move bytes }
+        } else {
+            fail RegParseError { line: line_no, message: "unrecognized value syntax" }
+        }
+        try {
+            hive.set_value(cur_node, val_name, move reg_val)?
+        } catch {
+            _ => fail RegParseError { line: line_no, message: "failed to store parsed value" }
+        }
+    }
+    if !saw_header {
+        fail RegParseError { line: 1, message: "missing 'Windows Registry Editor Version 5.00' header" }
+    }
+}
+
+/// Read a `.reg` v5 file from `path` via `std.sys.Fs` and parse it into a `Hive`.
+pub fn load_file(path: str) -> Hive needs { std.sys.Fs } fails { RegFileError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), detail: "$kind" }
+        std.Malformed { .. } => fail .InvalidUtf8 { path: path.clone() }
+    }
+    try {
+        parse_reg_v5(raw)?
+    } catch {
+        cause => fail .Parse { path: path.clone(), cause }
+    }
+}
+
+/// Serialize `hive` as `.reg` v5 text and write it to `path` via `std.sys.Fs`.
+pub fn save_file(hive: Hive, path: str) needs { std.sys.Fs } fails { RegFileError } {
+    let text = format_reg_v5(hive)
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), detail: "$kind" }
+    }
+}

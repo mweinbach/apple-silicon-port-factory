@@ -1,0 +1,429 @@
+/// `advapi32.dll` / `kernelbase.dll` export registration and Win64 ABI dispatch
+/// for `win32_registry`.
+///
+/// # Scope & DLL non-overlap
+/// Registers strictly the 21 `Reg*` exports on `advapi32.dll` (which also serves
+/// `api-ms-win-core-registry-*` via `win32_abi_core.DllRegistry`'s canonical API
+/// set mapping) and the 19 `Reg*` exports published by Windows on `kernelbase.dll`
+/// (excluding `RegDeleteKeyA` and `RegDeleteKeyW`, which live only on `advapi32.dll`).
+/// Never registers non-`Reg*` symbols and never touches `kernel32.dll` or `ntdll.dll`.
+///
+/// # Win64 `HostCall` stack-argument convention
+/// Arguments `0..4` arrive in `(rcx, rdx, r8, r9)`. Stack argument `k >= 0`
+/// (overall 0-based Win64 argument `4 + k`, starting at the 5th parameter) is read
+/// from `[rsp + 0x20 + k * 8]` (directly past the 32-byte Win64 shadow space,
+/// matching `x86_interp.InterpStop.HostCall` and `win32_ntdll.Win64Args`).
+namespace win32_registry
+
+/// Primary DLL module name owning all 21 `Reg*` exports (and `api-ms-win-core-registry-*`).
+pub const ADVAPI32_DLL: str = "advapi32.dll"
+/// Secondary DLL module name owning the 19 `Reg*` exports exposed by `kernelbase.dll`.
+pub const KERNELBASE_DLL: str = "kernelbase.dll"
+
+/// Total number of distinct `Reg*` exports implemented by this package.
+pub const REGISTRY_EXPORT_COUNT: u64 = 21
+/// Number of `Reg*` exports registered on `advapi32.dll`.
+pub const ADVAPI32_EXPORT_COUNT: u64 = 21
+/// Number of `Reg*` exports registered on `kernelbase.dll`.
+pub const KERNELBASE_EXPORT_COUNT: u64 = 19
+
+/// Offset from `RSP` to the 5th Win64 argument (`k = 0`) at `InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry (return VA at `[RSP]`).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28
+
+/// Default tagged `FnPtr` base used by `register_exports` (high non-user address
+/// tagged with ASCII `"REG"`, disjoint from user space and sibling Win32 packages).
+pub const DISPATCH_BASE: u64 = 0xFFFF_5245_4700_0000
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+/// Exclusive upper bound of the default dispatch token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (REGISTRY_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exact Win32 export names in canonical dispatch order (`0..REGISTRY_EXPORT_COUNT`).
+pub const REGISTRY_EXPORT_NAMES: [str; 21] = [
+    "RegOpenKeyExA"
+    "RegOpenKeyExW"
+    "RegCreateKeyExA"
+    "RegCreateKeyExW"
+    "RegCloseKey"
+    "RegQueryValueExA"
+    "RegQueryValueExW"
+    "RegGetValueA"
+    "RegGetValueW"
+    "RegSetValueExA"
+    "RegSetValueExW"
+    "RegDeleteValueA"
+    "RegDeleteValueW"
+    "RegDeleteKeyA"
+    "RegDeleteKeyW"
+    "RegDeleteKeyExW"
+    "RegEnumKeyExA"
+    "RegEnumKeyExW"
+    "RegEnumValueA"
+    "RegEnumValueW"
+    "RegQueryInfoKeyW"
+]
+
+/// Typed identifier for each `Reg*` export implemented by `win32_registry`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Export {
+    RegOpenKeyExA
+    RegOpenKeyExW
+    RegCreateKeyExA
+    RegCreateKeyExW
+    RegCloseKey
+    RegQueryValueExA
+    RegQueryValueExW
+    RegGetValueA
+    RegGetValueW
+    RegSetValueExA
+    RegSetValueExW
+    RegDeleteValueA
+    RegDeleteValueW
+    RegDeleteKeyA
+    RegDeleteKeyW
+    RegDeleteKeyExW
+    RegEnumKeyExA
+    RegEnumKeyExW
+    RegEnumValueA
+    RegEnumValueW
+    RegQueryInfoKeyW
+}
+
+/// Errors returned by `register_exports_at` when a caller-supplied range is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    /// `base` was `0`.
+    NullBase
+    /// `stride` was `0` (would collapse distinct exports onto one address).
+    ZeroStride
+    /// `base + (REGISTRY_EXPORT_COUNT - 1) * stride` overflowed `u64`.
+    AddressOverflow
+}
+
+/// Return the zero-based index (`0..REGISTRY_EXPORT_COUNT`) of `export`.
+pub fn Export.index(export: Export) -> u64 {
+    match export {
+        .RegOpenKeyExA => 0
+        .RegOpenKeyExW => 1
+        .RegCreateKeyExA => 2
+        .RegCreateKeyExW => 3
+        .RegCloseKey => 4
+        .RegQueryValueExA => 5
+        .RegQueryValueExW => 6
+        .RegGetValueA => 7
+        .RegGetValueW => 8
+        .RegSetValueExA => 9
+        .RegSetValueExW => 10
+        .RegDeleteValueA => 11
+        .RegDeleteValueW => 12
+        .RegDeleteKeyA => 13
+        .RegDeleteKeyW => 14
+        .RegDeleteKeyExW => 15
+        .RegEnumKeyExA => 16
+        .RegEnumKeyExW => 17
+        .RegEnumValueA => 18
+        .RegEnumValueW => 19
+        .RegQueryInfoKeyW => 20
+    }
+}
+
+/// Resolve a zero-based index (`0..REGISTRY_EXPORT_COUNT`) back to an `Export`.
+pub fn Export.from_index(idx: u64) -> Option<Export> {
+    match idx {
+        0 => .Some(.RegOpenKeyExA)
+        1 => .Some(.RegOpenKeyExW)
+        2 => .Some(.RegCreateKeyExA)
+        3 => .Some(.RegCreateKeyExW)
+        4 => .Some(.RegCloseKey)
+        5 => .Some(.RegQueryValueExA)
+        6 => .Some(.RegQueryValueExW)
+        7 => .Some(.RegGetValueA)
+        8 => .Some(.RegGetValueW)
+        9 => .Some(.RegSetValueExA)
+        10 => .Some(.RegSetValueExW)
+        11 => .Some(.RegDeleteValueA)
+        12 => .Some(.RegDeleteValueW)
+        13 => .Some(.RegDeleteKeyA)
+        14 => .Some(.RegDeleteKeyW)
+        15 => .Some(.RegDeleteKeyExW)
+        16 => .Some(.RegEnumKeyExA)
+        17 => .Some(.RegEnumKeyExW)
+        18 => .Some(.RegEnumValueA)
+        19 => .Some(.RegEnumValueW)
+        20 => .Some(.RegQueryInfoKeyW)
+        _ => .None
+    }
+}
+
+/// Return the exact case-sensitive Win32 export name of `export`.
+pub fn Export.name(export: Export) -> str {
+    REGISTRY_EXPORT_NAMES[export.index()]
+}
+
+/// Look up an `Export` by exact case-sensitive Win32 export name.
+pub fn Export.from_name(name: str) -> Option<Export> {
+    match name {
+        "RegOpenKeyExA" => .Some(.RegOpenKeyExA)
+        "RegOpenKeyExW" => .Some(.RegOpenKeyExW)
+        "RegCreateKeyExA" => .Some(.RegCreateKeyExA)
+        "RegCreateKeyExW" => .Some(.RegCreateKeyExW)
+        "RegCloseKey" => .Some(.RegCloseKey)
+        "RegQueryValueExA" => .Some(.RegQueryValueExA)
+        "RegQueryValueExW" => .Some(.RegQueryValueExW)
+        "RegGetValueA" => .Some(.RegGetValueA)
+        "RegGetValueW" => .Some(.RegGetValueW)
+        "RegSetValueExA" => .Some(.RegSetValueExA)
+        "RegSetValueExW" => .Some(.RegSetValueExW)
+        "RegDeleteValueA" => .Some(.RegDeleteValueA)
+        "RegDeleteValueW" => .Some(.RegDeleteValueW)
+        "RegDeleteKeyA" => .Some(.RegDeleteKeyA)
+        "RegDeleteKeyW" => .Some(.RegDeleteKeyW)
+        "RegDeleteKeyExW" => .Some(.RegDeleteKeyExW)
+        "RegEnumKeyExA" => .Some(.RegEnumKeyExA)
+        "RegEnumKeyExW" => .Some(.RegEnumKeyExW)
+        "RegEnumValueA" => .Some(.RegEnumValueA)
+        "RegEnumValueW" => .Some(.RegEnumValueW)
+        "RegQueryInfoKeyW" => .Some(.RegQueryInfoKeyW)
+        _ => .None
+    }
+}
+
+/// True iff `export` is also exported by Windows `kernelbase.dll`.
+pub fn Export.in_kernelbase(export: Export) -> bool {
+    match export {
+        .RegDeleteKeyA | .RegDeleteKeyW => false
+        _ => true
+    }
+}
+
+/// Return the default synthetic `FnPtr` token assigned to `export` by `register_exports`.
+pub fn Export.id(export: Export) -> u64 {
+    DISPATCH_BASE + (export.index() * DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to its `Export`, if it lies on
+/// a `DISPATCH_STRIDE`-aligned slot within `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn Export.from_id(id: u64) -> Option<Export> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    let offset = id - DISPATCH_BASE
+    if (offset % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    Export.from_index(offset / DISPATCH_STRIDE)
+}
+
+priv fn register_with_base(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) {
+    for i in 0u64..REGISTRY_EXPORT_COUNT {
+        let .Some(export) = Export.from_index(i) else { continue }
+        let name = export.name()
+        let target = base + (i * stride)
+        reg.register_export(ADVAPI32_DLL, .Name(name.clone()), .FnPtr(target))
+        if export.in_kernelbase() {
+            reg.register_export(KERNELBASE_DLL, .Name(name.clone()), .FnPtr(target))
+        }
+    }
+}
+
+/// Register all 21 `Reg*` exports on `advapi32.dll` and the 19 `kernelbase.dll`
+/// exports in `reg` using their default tagged `FnPtr` tokens (`Export.id`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_with_base(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Register all 21 `Reg*` exports on `advapi32.dll` (and the 19 `kernelbase.dll`
+/// exports) at `base + i * stride` for `i` in `0..REGISTRY_EXPORT_COUNT`.
+/// Validates the entire range before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    let span = std.u64.checked_mul(REGISTRY_EXPORT_COUNT - 1, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    register_with_base(mut reg, base, stride)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 argument reader and dispatchers
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer argument frame for a single inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest VA of stack argument `k = 0` (the 5th Win64 argument, index `4`).
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` for a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`[rsp + 0x20 + k * 8]` for `index = 4 + k`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.stack_args_va == 0 {
+                return 0
+            }
+            let k = index - 4
+            let .Some(off) = (try std.u64.checked_mul(k, 8)).ok() else { return 0 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0 }
+            guest_read_u64(va) ?? 0
+        }
+    }
+}
+
+/// Read a 32-bit Win64 argument at 0-based `index` (ignoring undefined upper 32 bits).
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+/// Dispatch a resolved `Export` using `args`, returning the zero-extended `LSTATUS`.
+pub fn dispatch_registry_export(
+    mut state: RegistryState,
+    export: Export,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let status: u32 = match export {
+        .RegOpenKeyExA => reg_open_key_ex_a(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3), args.arg(4),
+        )
+        .RegOpenKeyExW => reg_open_key_ex_w(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3), args.arg(4),
+        )
+        .RegCreateKeyExA => reg_create_key_ex_a(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+            args.u32(4), args.u32(5), args.arg(6), args.arg(7), args.arg(8),
+        )
+        .RegCreateKeyExW => reg_create_key_ex_w(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+            args.u32(4), args.u32(5), args.arg(6), args.arg(7), args.arg(8),
+        )
+        .RegCloseKey => reg_close_key(mut state, args.arg(0))
+        .RegQueryValueExA => reg_query_value_ex_a(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4), args.arg(5),
+        )
+        .RegQueryValueExW => reg_query_value_ex_w(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4), args.arg(5),
+        )
+        .RegGetValueA => reg_get_value_a(
+            state, args.arg(0), args.arg(1), args.arg(2), args.u32(3),
+            args.arg(4), args.arg(5), args.arg(6),
+        )
+        .RegGetValueW => reg_get_value_w(
+            state, args.arg(0), args.arg(1), args.arg(2), args.u32(3),
+            args.arg(4), args.arg(5), args.arg(6),
+        )
+        .RegSetValueExA => reg_set_value_ex_a(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3), args.arg(4), args.u32(5),
+        )
+        .RegSetValueExW => reg_set_value_ex_w(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3), args.arg(4), args.u32(5),
+        )
+        .RegDeleteValueA => reg_delete_value_a(mut state, args.arg(0), args.arg(1))
+        .RegDeleteValueW => reg_delete_value_w(mut state, args.arg(0), args.arg(1))
+        .RegDeleteKeyA => reg_delete_key_a(mut state, args.arg(0), args.arg(1))
+        .RegDeleteKeyW => reg_delete_key_w(mut state, args.arg(0), args.arg(1))
+        .RegDeleteKeyExW => reg_delete_key_ex_w(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3),
+        )
+        .RegEnumKeyExA => reg_enum_key_ex_a(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7),
+        )
+        .RegEnumKeyExW => reg_enum_key_ex_w(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7),
+        )
+        .RegEnumValueA => reg_enum_value_a(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7),
+        )
+        .RegEnumValueW => reg_enum_value_w(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7),
+        )
+        .RegQueryInfoKeyW => reg_query_info_key_w(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7),
+            args.arg(8), args.arg(9), args.arg(10), args.arg(11),
+        )
+    }
+    status.to_u64()
+}
+
+/// Dispatch a registry export by exact Win32 `name` using a `Win64Args` frame.
+pub fn dispatch_registry_args(
+    mut state: RegistryState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(export) = Export.from_name(name) else {
+        return .None
+    }
+    .Some(dispatch_registry_export(mut state, export, args))
+}
+
+/// Dispatch a registry export by exact Win32 `name` using the `HostCall`
+/// convention (`rcx, rdx, r8, r9`, stack arg `k` at `[rsp + 0x20 + k * 8]`).
+/// Returns `.Some(lstatus)` if handled, or `.None` for unrecognized exports.
+pub fn dispatch_registry(
+    mut state: RegistryState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_registry_args(mut state, name, args)
+}
+
+/// Dispatch a registry export by its default `register_exports` `FnPtr` token
+/// using the `HostCall` convention (`[rsp + 0x20 + k * 8]`).
+pub fn dispatch_registry_id(
+    mut state: RegistryState,
+    id: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(export) = Export.from_id(id) else {
+        return .None
+    }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    .Some(dispatch_registry_export(mut state, export, args))
+}

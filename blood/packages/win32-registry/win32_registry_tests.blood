@@ -1,0 +1,938 @@
+/// Comprehensive unit and host-integration tests for `win32_registry`.
+namespace win32_registry
+
+priv fn alloc_scratch() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0 { 4096 } else { ps }
+    let len = page * 4
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn put_a(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try win32_rt_base.write_cstr_u8(addr, text.len() + 1, text)).is_ok()
+}
+
+priv fn put_w(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf16_code_unit_len(text)
+    let _ = (try win32_rt_base.write_wstr_u16(addr, units + 1, text)).is_ok()
+}
+
+priv fn get_a(addr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_cstr_u8(addr, 4096)?
+}
+
+priv fn get_w(addr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_wstr_u16(addr, 4096)?
+}
+
+priv fn assert_all_u8(addr: u64, len: u64, expected: u8) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..len {
+        assert port_guest_mem.GuestMemSys.rd_u8(addr + i) == expected
+    }
+}
+
+priv fn assert_parse_fails(input: str) {
+    assert (try parse_reg_v5(input)).is_err()
+}
+
+priv fn assert_register_err(res: Result<(), RegisterError>, expected: RegisterError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err == expected
+    }
+}
+
+test "registry constants and predefined root key classification" {
+    assert ABI_VERSION == 1
+    assert HKEY_TAG == (0x52u64 << 56)
+    assert HKEY_CLASSES_ROOT == 0x8000_0000
+    assert HKEY_CURRENT_USER == 0x8000_0001
+    assert HKEY_LOCAL_MACHINE == 0x8000_0002
+    assert HKEY_USERS == 0x8000_0003
+    assert HKEY_CURRENT_CONFIG == 0x8000_0005
+
+    assert REG_NONE == 0
+    assert REG_SZ == 1
+    assert REG_EXPAND_SZ == 2
+    assert REG_BINARY == 3
+    assert REG_DWORD == 4
+    assert REG_MULTI_SZ == 7
+    assert REG_QWORD == 11
+    assert REG_CREATED_NEW_KEY == 1
+    assert REG_OPENED_EXISTING_KEY == 2
+    assert ERROR_MORE_DATA == 234
+    assert ERROR_NO_MORE_ITEMS == 259
+    assert ERROR_UNSUPPORTED_TYPE == 1630
+    assert ERROR_INVALID_HANDLE == 6
+
+    assert is_predefined_hkey(HKEY_CLASSES_ROOT)
+    assert is_predefined_hkey(HKEY_CURRENT_USER)
+    assert is_predefined_hkey(HKEY_LOCAL_MACHINE)
+    assert is_predefined_hkey(HKEY_USERS)
+    assert is_predefined_hkey(HKEY_CURRENT_CONFIG)
+    assert is_predefined_hkey(0xFFFF_FFFF_8000_0002)
+    assert !is_predefined_hkey(HKEY_PERFORMANCE_DATA)
+    assert !is_predefined_hkey(HKEY_DYN_DATA)
+    assert !is_predefined_hkey(0)
+    assert !is_predefined_hkey(win32_rt_base.CURRENT_PROCESS)
+    assert !is_predefined_hkey(win32_rt_base.CURRENT_THREAD)
+
+    // Foreign top-byte handle tags and untagged kernel handles are rejected.
+    assert !is_tagged_hkey(0x0000_0000_0000_0100)
+    assert !is_tagged_hkey(0x5700_0000_0000_0100) // HWND
+    assert !is_tagged_hkey(0x4400_0000_0000_0100) // HDC
+    assert !is_tagged_hkey(0x5400_0000_0000_0100) // token
+    assert !is_tagged_hkey(0x5200_0000_0000_0101) // unaligned low bits
+    assert is_tagged_hkey(0x5200_0000_0000_0100)
+
+    for root in ALL_ROOT_KEYS {
+        assert RootKey.from_hkey(root.to_hkey()) == .Some(root)
+        assert RootKey.from_name(root.name()) == .Some(root)
+    }
+    assert RootKey.from_name("hkey_local_machine") == .Some(.LocalMachine)
+    assert RootKey.from_name("HKEY_UNKNOWN").is_none()
+}
+
+test "seeded baseline keys expose game-agnostic Windows values" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let state = RegistryState.new()
+
+        let sub = buf
+        let vname = buf + 256
+        let out_h = buf + 512
+        let out_ty = buf + 528
+        let out_cb = buf + 544
+        let out_data = buf + 560
+
+        put_w(sub, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+        assert reg_open_key_ex_w(mut state, HKEY_LOCAL_MACHINE, sub, 0, KEY_READ, out_h) == ERROR_SUCCESS
+        let h_cv = port_guest_mem.GuestMemSys.rd_u64(out_h)
+        assert (h_cv & HKEY_TAG_MASK) == HKEY_TAG
+
+        put_w(vname, "CurrentBuild")
+        port_guest_mem.GuestMemSys.wr_u32(out_cb, 128)
+        assert reg_query_value_ex_w(state, h_cv, vname, 0, out_ty, out_data, out_cb) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_ty) == REG_SZ
+        assert port_guest_mem.GuestMemSys.rd_u32(out_cb) == 12 // "19045\0" = 6 UTF-16 units
+        assert get_w(out_data)? == "19045"
+
+        put_w(vname, "ProductName")
+        port_guest_mem.GuestMemSys.wr_u32(out_cb, 128)
+        assert reg_query_value_ex_w(state, h_cv, vname, 0, out_ty, out_data, out_cb) == ERROR_SUCCESS
+        assert get_w(out_data)? == "Windows 10 Pro"
+
+        put_w(vname, "CurrentMajorVersionNumber")
+        port_guest_mem.GuestMemSys.wr_u32(out_cb, 4)
+        assert reg_query_value_ex_w(state, h_cv, vname, 0, out_ty, out_data, out_cb) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(out_ty) == REG_DWORD
+        assert port_guest_mem.GuestMemSys.rd_u32(out_data) == 10
+
+        assert reg_close_key(mut state, h_cv) == ERROR_SUCCESS
+
+        put_a(sub, "Software")
+        assert reg_open_key_ex_a(mut state, HKEY_CURRENT_USER, sub, 0, KEY_READ, out_h) == ERROR_SUCCESS
+        assert reg_close_key(mut state, port_guest_mem.GuestMemSys.rd_u64(out_h)) == ERROR_SUCCESS
+
+        put_a(sub, "Environment")
+        assert reg_open_key_ex_a(mut state, HKEY_CURRENT_USER, sub, 0, KEY_READ, out_h) == ERROR_SUCCESS
+        assert reg_close_key(mut state, port_guest_mem.GuestMemSys.rd_u64(out_h)) == ERROR_SUCCESS
+
+        put_a(sub, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+        assert reg_open_key_ex_a(mut state, HKEY_LOCAL_MACHINE, sub, 0, KEY_READ, out_h) == ERROR_SUCCESS
+        let h_env = port_guest_mem.GuestMemSys.rd_u64(out_h)
+        put_a(vname, "OS")
+        port_guest_mem.GuestMemSys.wr_u32(out_cb, 64)
+        assert reg_query_value_ex_a(state, h_env, vname, 0, out_ty, out_data, out_cb) == ERROR_SUCCESS
+        assert get_a(out_data)? == "Windows_NT"
+        assert port_guest_mem.GuestMemSys.rd_u32(out_cb) == 11
+        assert reg_close_key(mut state, h_env) == ERROR_SUCCESS
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "create open set query delete A and W with case-insensitivity and auto NUL" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let state = RegistryState.empty()
+
+        // Sentinel LastError must never be overwritten by Reg* calls.
+        let prev_le = win32_rt_base.tls_get_last_error()
+        let sentinel: u32 = 0x1234_5678
+        win32_rt_base.tls_set_last_error(sentinel)
+
+        let p_sub = buf
+        let p_cls = buf + 128
+        let p_hk1 = buf + 256
+        let p_hk2 = buf + 264
+        let p_disp = buf + 272
+        let p_vname = buf + 320
+        let p_vdata = buf + 512
+        let p_ty = buf + 768
+        let p_cb = buf + 776
+        let p_out = buf + 800
+
+        // Missing key open fails without altering LastError.
+        put_w(p_sub, "Software\\Vendor\\App")
+        assert reg_open_key_ex_w(mut state, HKEY_CURRENT_USER, p_sub, 0, KEY_READ, p_hk1) == ERROR_FILE_NOT_FOUND
+        assert win32_rt_base.tls_get_last_error() == sentinel
+
+        // Create nested path with mixed casing (W).
+        put_w(p_cls, "MyClass")
+        assert reg_create_key_ex_w(
+            mut state, HKEY_CURRENT_USER, p_sub, 0, p_cls, 0, KEY_ALL_ACCESS, 0, p_hk1, p_disp,
+        ) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_disp) == REG_CREATED_NEW_KEY
+        let hk1 = port_guest_mem.GuestMemSys.rd_u64(p_hk1)
+        assert (hk1 & HKEY_TAG_MASK) == HKEY_TAG
+        assert state.open_handle_count() == 1
+
+        // Re-create via A with different casing reports REG_OPENED_EXISTING_KEY.
+        put_a(p_sub, "SOFTWARE\\vendor\\APP\\")
+        assert reg_create_key_ex_a(
+            mut state, HKEY_CURRENT_USER, p_sub, 0, 0, 0, KEY_ALL_ACCESS, 0, p_hk2, p_disp,
+        ) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_disp) == REG_OPENED_EXISTING_KEY
+        let hk2 = port_guest_mem.GuestMemSys.rd_u64(p_hk2)
+        assert hk1 != hk2
+
+        // Set unterminated REG_SZ via A (3 bytes "abc", no trailing NUL), read via W.
+        put_a(p_vname, "Greeting")
+        port_guest_mem.write_from(p_vdata, b"abc")?
+        assert reg_set_value_ex_a(mut state, hk2, p_vname, 0, REG_SZ, p_vdata, 3) == ERROR_SUCCESS
+
+        // NULL probe via W returns exact 8 bytes ("abc\0" in UTF-16LE).
+        put_w(p_vname, "GREETING")
+        assert reg_query_value_ex_w(state, hk1, p_vname, 0, p_ty, 0, p_cb) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_ty) == REG_SZ
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cb) == 8
+
+        // Undersized buffer returns ERROR_MORE_DATA (234), writes needed size, leaves buffer intact.
+        port_guest_mem.fill(p_out, 0xAAu8, 16)?
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 6)
+        assert reg_query_value_ex_w(state, hk1, p_vname, 0, p_ty, p_out, p_cb) == ERROR_MORE_DATA
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cb) == 8
+        assert_all_u8(p_out, 16, 0xAAu8)
+
+        // Exact buffer succeeds and is NUL-terminated.
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 8)
+        assert reg_query_value_ex_w(state, hk1, p_vname, 0, p_ty, p_out, p_cb) == ERROR_SUCCESS
+        assert get_w(p_out)? == "abc"
+        assert port_guest_mem.GuestMemSys.rd_u16(p_out + 6) == 0u16
+
+        // Set unterminated REG_EXPAND_SZ via W (4 bytes "Hi"), read via A (3 bytes "Hi\0").
+        put_w(p_vname, "ExpVal")
+        let hi_w = win32_rt_base.utf8_to_utf16le("Hi")
+        port_guest_mem.write_from(p_vdata, hi_w.view_of())?
+        assert reg_set_value_ex_w(mut state, hk1, p_vname, 0, REG_EXPAND_SZ, p_vdata, 4) == ERROR_SUCCESS
+        put_a(p_vname, "expval")
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 0)
+        assert reg_query_value_ex_a(state, hk2, p_vname, 0, p_ty, 0, p_cb) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_ty) == REG_EXPAND_SZ
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cb) == 3
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 2)
+        assert reg_query_value_ex_a(state, hk2, p_vname, 0, 0, p_out, p_cb) == ERROR_MORE_DATA
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cb) == 3
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 3)
+        assert reg_query_value_ex_a(state, hk2, p_vname, 0, 0, p_out, p_cb) == ERROR_SUCCESS
+        assert get_a(p_out)? == "Hi"
+        assert port_guest_mem.GuestMemSys.rd_u8(p_out + 2) == 0u8
+
+        // Default unnamed value via NULL and empty string.
+        put_a(p_vdata, "default")
+        assert reg_set_value_ex_a(mut state, hk1, 0, 0, REG_SZ, p_vdata, 8) == ERROR_SUCCESS
+        put_w(p_vname, "")
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 32)
+        assert reg_query_value_ex_w(state, hk1, p_vname, 0, p_ty, p_out, p_cb) == ERROR_SUCCESS
+        assert get_w(p_out)? == "default"
+
+        // Overwrite with different casing preserves original display casing ("Greeting").
+        put_a(p_vname, "greeting")
+        put_a(p_vdata, "xyz")
+        assert reg_set_value_ex_a(mut state, hk1, p_vname, 0, REG_SZ, p_vdata, 4) == ERROR_SUCCESS
+        let found_preserved = false
+        let idx: u32 = 0
+        loop {
+            port_guest_mem.GuestMemSys.wr_u32(p_cb, 64)
+            let rc = reg_enum_value_a(state, hk1, idx, p_out, p_cb, 0, 0, 0, 0)
+            if rc == ERROR_NO_MORE_ITEMS { break }
+            assert rc == ERROR_SUCCESS
+            if get_a(p_out)? == "Greeting" { found_preserved = true }
+            idx += 1
+        }
+        assert found_preserved
+
+        // Delete value A/W and confirm missing returns ERROR_FILE_NOT_FOUND.
+        put_a(p_vname, "GREETING")
+        assert reg_delete_value_a(mut state, hk1, p_vname) == ERROR_SUCCESS
+        assert reg_delete_value_a(mut state, hk1, p_vname) == ERROR_FILE_NOT_FOUND
+        put_w(p_vname, "ExpVal")
+        assert reg_delete_value_w(mut state, hk1, p_vname) == ERROR_SUCCESS
+
+        // Deleting a non-empty key fails with ERROR_ACCESS_DENIED.
+        put_a(p_sub, "Software\\Vendor")
+        assert reg_delete_key_a(mut state, HKEY_CURRENT_USER, p_sub) == ERROR_ACCESS_DENIED
+
+        // Delete leaf while hk2 is still open; hk2 reports ERROR_KEY_DELETED, close still succeeds.
+        put_w(p_sub, "Software\\Vendor\\App")
+        assert reg_delete_key_w(mut state, HKEY_CURRENT_USER, p_sub) == ERROR_SUCCESS
+        assert reg_delete_key_w(mut state, HKEY_CURRENT_USER, p_sub) == ERROR_FILE_NOT_FOUND
+        assert reg_query_value_ex_w(state, hk2, 0, 0, 0, 0, p_cb) == ERROR_KEY_DELETED
+
+        assert reg_close_key(mut state, hk1) == ERROR_SUCCESS
+        assert reg_close_key(mut state, hk2) == ERROR_SUCCESS
+        // Now parent "Vendor" is empty and can be deleted.
+        put_a(p_sub, "Software\\Vendor")
+        assert reg_delete_key_a(mut state, HKEY_CURRENT_USER, p_sub) == ERROR_SUCCESS
+        assert reg_close_key(mut state, hk1) == ERROR_INVALID_HANDLE
+
+        // Predefined root validation & parameter checks.
+        assert reg_query_value_ex_w(state, HKEY_CURRENT_USER, 0, 1, 0, 0, 0) == ERROR_INVALID_PARAMETER
+        assert reg_query_value_ex_w(state, HKEY_CURRENT_USER, 0, 0, 0, p_out, 0) == ERROR_INVALID_PARAMETER
+        assert reg_create_key_ex_w(mut state, HKEY_CURRENT_USER, 0, 0, 0, 0, 0, 0, p_hk1, 0) == ERROR_INVALID_PARAMETER
+        assert reg_create_key_ex_w(mut state, HKEY_CURRENT_USER, p_sub, 1, 0, 0, 0, 0, p_hk1, 0) == ERROR_INVALID_PARAMETER
+        assert reg_set_value_ex_w(mut state, HKEY_CURRENT_USER, 0, 1, REG_DWORD, 0, 0) == ERROR_INVALID_PARAMETER
+        assert reg_set_value_ex_w(mut state, HKEY_CURRENT_USER, 0, 0, REG_DWORD, 0, 4) == ERROR_INVALID_PARAMETER
+
+        assert win32_rt_base.tls_get_last_error() == sentinel
+        win32_rt_base.tls_set_last_error(prev_le)
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "WOW6432Node redirection and deletion isolation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let state = RegistryState.new()
+
+        let p_sub = buf
+        let p_val = buf + 256
+        let p_hk64 = buf + 384
+        let p_hk32 = buf + 392
+        let p_hk_raw = buf + 400
+        let p_dw = buf + 416
+        let p_cb = buf + 424
+        let p_ty = buf + 432
+
+        // Combining KEY_WOW64_32KEY and KEY_WOW64_64KEY fails.
+        put_w(p_sub, "SOFTWARE\\Acme")
+        assert reg_create_key_ex_w(
+            mut state, HKEY_LOCAL_MACHINE, p_sub, 0, 0, 0,
+            KEY_ALL_ACCESS | KEY_WOW64_32KEY | KEY_WOW64_64KEY, 0, p_hk64, 0,
+        ) == ERROR_INVALID_PARAMETER
+
+        // Create 64-bit view and write 64.
+        assert reg_create_key_ex_w(
+            mut state, HKEY_LOCAL_MACHINE, p_sub, 0, 0, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, 0, p_hk64, 0,
+        ) == ERROR_SUCCESS
+        let hk64 = port_guest_mem.GuestMemSys.rd_u64(p_hk64)
+        put_w(p_val, "Bits")
+        port_guest_mem.GuestMemSys.wr_u32(p_dw, 64)
+        assert reg_set_value_ex_w(mut state, hk64, p_val, 0, REG_DWORD, p_dw, 4) == ERROR_SUCCESS
+
+        // Opening HKLM\SOFTWARE\Acme with KEY_WOW64_32KEY must not see the 64-bit key.
+        assert reg_open_key_ex_w(
+            mut state, HKEY_LOCAL_MACHINE, p_sub, 0, KEY_READ | KEY_WOW64_32KEY, p_hk32,
+        ) == ERROR_FILE_NOT_FOUND
+
+        // Create 32-bit view (redirects to HKLM\SOFTWARE\WOW6432Node\Acme) and write 32.
+        assert reg_create_key_ex_w(
+            mut state, HKEY_LOCAL_MACHINE, p_sub, 0, 0, 0, KEY_ALL_ACCESS | KEY_WOW64_32KEY, 0, p_hk32, 0,
+        ) == ERROR_SUCCESS
+        let hk32 = port_guest_mem.GuestMemSys.rd_u64(p_hk32)
+        port_guest_mem.GuestMemSys.wr_u32(p_dw, 32)
+        assert reg_set_value_ex_w(mut state, hk32, p_val, 0, REG_DWORD, p_dw, 4) == ERROR_SUCCESS
+
+        // Explicitly opening HKLM\SOFTWARE\WOW6432Node\Acme in 64-bit view sees 32 (no double redirect!).
+        put_w(p_sub, "SOFTWARE\\WOW6432Node\\Acme")
+        assert reg_open_key_ex_w(
+            mut state, HKEY_LOCAL_MACHINE, p_sub, 0, KEY_READ | KEY_WOW64_64KEY, p_hk_raw,
+        ) == ERROR_SUCCESS
+        let hk_raw = port_guest_mem.GuestMemSys.rd_u64(p_hk_raw)
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 4)
+        assert reg_query_value_ex_w(state, hk_raw, p_val, 0, p_ty, p_dw, p_cb) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_dw) == 32
+        assert reg_close_key(mut state, hk_raw) == ERROR_SUCCESS
+
+        // Opening HKLM\SOFTWARE\WOW6432Node\Acme with KEY_WOW64_32KEY also resolves without nesting.
+        assert reg_open_key_ex_w(
+            mut state, HKEY_LOCAL_MACHINE, p_sub, 0, KEY_READ | KEY_WOW64_32KEY, p_hk_raw,
+        ) == ERROR_SUCCESS
+        assert reg_close_key(mut state, port_guest_mem.GuestMemSys.rd_u64(p_hk_raw)) == ERROR_SUCCESS
+
+        // RegGetValueW selects 32-bit vs 64-bit via RRF_SUBKEY_WOW64* flags.
+        put_w(p_sub, "software\\acme")
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 4)
+        assert reg_get_value_w(
+            state, HKEY_LOCAL_MACHINE, p_sub, p_val, RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6432KEY, p_ty, p_dw, p_cb,
+        ) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_dw) == 32
+
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 4)
+        assert reg_get_value_w(
+            state, HKEY_LOCAL_MACHINE, p_sub, p_val, RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, p_ty, p_dw, p_cb,
+        ) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_dw) == 64
+
+        // RegDeleteKeyExW deletes only the 32-bit copy; 64-bit copy remains intact.
+        assert reg_close_key(mut state, hk32) == ERROR_SUCCESS
+        assert reg_delete_key_ex_w(mut state, HKEY_LOCAL_MACHINE, p_sub, KEY_WOW64_32KEY, 1) == ERROR_INVALID_PARAMETER
+        assert reg_delete_key_ex_w(mut state, HKEY_LOCAL_MACHINE, p_sub, KEY_WOW64_MASK, 0) == ERROR_INVALID_PARAMETER
+        assert reg_delete_key_ex_w(mut state, HKEY_LOCAL_MACHINE, p_sub, KEY_WOW64_32KEY, 0) == ERROR_SUCCESS
+        assert reg_open_key_ex_w(
+            mut state, HKEY_LOCAL_MACHINE, p_sub, 0, KEY_READ | KEY_WOW64_32KEY, p_hk32,
+        ) == ERROR_FILE_NOT_FOUND
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 4)
+        assert reg_query_value_ex_w(state, hk64, p_val, 0, p_ty, p_dw, p_cb) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_dw) == 64
+        assert reg_close_key(mut state, hk64) == ERROR_SUCCESS
+
+        // HKLM\SYSTEM and HKCU\Software are not redirected.
+        put_w(p_sub, "Software\\OnlyHere")
+        assert reg_create_key_ex_w(
+            mut state, HKEY_CURRENT_USER, p_sub, 0, 0, 0, KEY_ALL_ACCESS | KEY_WOW64_32KEY, 0, p_hk32, 0,
+        ) == ERROR_SUCCESS
+        assert reg_open_key_ex_w(
+            mut state, HKEY_CURRENT_USER, p_sub, 0, KEY_READ | KEY_WOW64_64KEY, p_hk64,
+        ) == ERROR_SUCCESS
+        assert reg_close_key(mut state, port_guest_mem.GuestMemSys.rd_u64(p_hk32)) == ERROR_SUCCESS
+        assert reg_close_key(mut state, port_guest_mem.GuestMemSys.rd_u64(p_hk64)) == ERROR_SUCCESS
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "RegGetValue type filtering, expansion, and zero-on-failure" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let state = RegistryState.new()
+
+        let p_sub = buf
+        let p_val = buf + 256
+        let p_hk = buf + 384
+        let p_in = buf + 400
+        let p_ty = buf + 512
+        let p_cb = buf + 520
+        let p_out = buf + 544
+
+        put_w(p_sub, "Software\\FilterTest")
+        assert reg_create_key_ex_w(mut state, HKEY_CURRENT_USER, p_sub, 0, 0, 0, KEY_ALL_ACCESS, 0, p_hk, 0) == ERROR_SUCCESS
+        let hk = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+
+        put_w(p_val, "Str")
+        put_w(p_in, "hello")
+        assert reg_set_value_ex_w(mut state, hk, p_val, 0, REG_SZ, p_in, 12) == ERROR_SUCCESS
+
+        put_w(p_val, "Num")
+        port_guest_mem.GuestMemSys.wr_u32(p_in, 99)
+        assert reg_set_value_ex_w(mut state, hk, p_val, 0, REG_DWORD, p_in, 4) == ERROR_SUCCESS
+
+        put_w(p_val, "Bin4")
+        port_guest_mem.write_from(p_in, b"\x01\x02\x03\x04")?
+        assert reg_set_value_ex_w(mut state, hk, p_val, 0, REG_BINARY, p_in, 4) == ERROR_SUCCESS
+
+        put_w(p_val, "Bin3")
+        port_guest_mem.write_from(p_in, b"\x01\x02\x03")?
+        assert reg_set_value_ex_w(mut state, hk, p_val, 0, REG_BINARY, p_in, 3) == ERROR_SUCCESS
+
+        put_w(p_val, "Bin8")
+        port_guest_mem.write_from(p_in, b"\x01\x02\x03\x04\x05\x06\x07\x08")?
+        assert reg_set_value_ex_w(mut state, hk, p_val, 0, REG_BINARY, p_in, 8) == ERROR_SUCCESS
+
+        // RRF_RT_REG_DWORD mismatch on REG_SZ -> ERROR_UNSUPPORTED_TYPE (1630) + RRF_ZEROONFAILURE.
+        put_w(p_val, "Str")
+        port_guest_mem.fill(p_out, 0xCCu8, 16)?
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 16)
+        assert reg_get_value_w(
+            state, HKEY_CURRENT_USER, p_sub, p_val, RRF_RT_REG_DWORD | RRF_ZEROONFAILURE, p_ty, p_out, p_cb,
+        ) == ERROR_UNSUPPORTED_TYPE
+        assert_all_u8(p_out, 16, 0u8)
+
+        // RRF_RT_REG_SZ mismatch on REG_DWORD (A variant).
+        put_a(p_val, "Num")
+        put_a(p_sub, "Software\\FilterTest")
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 16)
+        assert reg_get_value_a(
+            state, HKEY_CURRENT_USER, p_sub, p_val, RRF_RT_REG_SZ, p_ty, p_out, p_cb,
+        ) == ERROR_UNSUPPORTED_TYPE
+
+        // RRF_RT_DWORD accepts 4-byte REG_BINARY, rejects 3-byte.
+        put_w(p_sub, "Software\\FilterTest")
+        put_w(p_val, "Bin4")
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 8)
+        assert reg_get_value_w(state, hk, 0, p_val, RRF_RT_DWORD, p_ty, p_out, p_cb) == ERROR_SUCCESS
+        put_w(p_val, "Bin3")
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 8)
+        assert reg_get_value_w(state, hk, 0, p_val, RRF_RT_DWORD, p_ty, p_out, p_cb) == ERROR_UNSUPPORTED_TYPE
+
+        // RRF_RT_QWORD accepts 8-byte REG_BINARY, rejects 4-byte.
+        put_w(p_val, "Bin8")
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 8)
+        assert reg_get_value_w(state, hk, 0, p_val, RRF_RT_QWORD, p_ty, p_out, p_cb) == ERROR_SUCCESS
+        put_w(p_val, "Bin4")
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 8)
+        assert reg_get_value_w(state, hk, 0, p_val, RRF_RT_QWORD, p_ty, p_out, p_cb) == ERROR_UNSUPPORTED_TYPE
+
+        // REG_EXPAND_SZ expansion vs RRF_NOEXPAND, and invalid bare RRF_RT_REG_EXPAND_SZ.
+        put_w(p_sub, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+        put_w(p_val, "ComSpec")
+        assert reg_get_value_w(
+            state, HKEY_LOCAL_MACHINE, p_sub, p_val, RRF_RT_REG_EXPAND_SZ, p_ty, 0, p_cb,
+        ) == ERROR_INVALID_PARAMETER
+
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 256)
+        assert reg_get_value_w(
+            state, HKEY_LOCAL_MACHINE, p_sub, p_val, RRF_RT_REG_SZ, p_ty, p_out, p_cb,
+        ) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_ty) == REG_SZ
+        assert get_w(p_out)? == "C:\\Windows\\system32\\cmd.exe"
+
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 256)
+        assert reg_get_value_w(
+            state, HKEY_LOCAL_MACHINE, p_sub, p_val, RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, p_ty, p_out, p_cb,
+        ) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_ty) == REG_EXPAND_SZ
+        assert get_w(p_out)? == "%SystemRoot%\\system32\\cmd.exe"
+
+        // RRF_SUBKEY_WOW64* requires a non-empty subkey.
+        assert reg_get_value_w(
+            state, hk, 0, p_val, RRF_RT_ANY | RRF_SUBKEY_WOW6432KEY, 0, 0, p_cb,
+        ) == ERROR_INVALID_PARAMETER
+
+        // NULL data probe via RegGetValueA.
+        put_a(p_val, "Str")
+        assert reg_get_value_a(state, hk, 0, p_val, RRF_RT_ANY, p_ty, 0, p_cb) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cb) == 6
+
+        assert reg_close_key(mut state, hk) == ERROR_SUCCESS
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "enumeration, RegQueryInfoKeyW, predefined close no-op, and stale handles" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let state = RegistryState.empty()
+
+        // Closing predefined roots is a no-op returning ERROR_SUCCESS.
+        for root in ALL_ROOT_KEYS {
+            assert reg_close_key(mut state, root.to_hkey()) == ERROR_SUCCESS
+        }
+        assert reg_close_key(mut state, 0xFFFF_FFFF_8000_0001) == ERROR_SUCCESS
+        assert reg_close_key(mut state, 0) == ERROR_INVALID_HANDLE
+        assert reg_close_key(mut state, 0x5700_0000_0000_0100) == ERROR_INVALID_HANDLE
+
+        let p_sub = buf
+        let p_cls = buf + 128
+        let p_hk = buf + 256
+        let p_name = buf + 320
+        let p_nlen = buf + 512
+        let p_clen = buf + 520
+        let p_ft = buf + 528
+        let p_ty = buf + 544
+        let p_cb = buf + 552
+        let p_data = buf + 576
+
+        put_w(p_sub, "Parent")
+        put_w(p_cls, "ParentCls")
+        assert reg_create_key_ex_w(mut state, HKEY_USERS, p_sub, 0, p_cls, 0, KEY_ALL_ACCESS, 0, p_hk, 0) == ERROR_SUCCESS
+        let h_parent = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+
+        put_w(p_sub, "Alpha")
+        put_w(p_cls, "C1")
+        assert reg_create_key_ex_w(mut state, h_parent, p_sub, 0, p_cls, 0, KEY_ALL_ACCESS, 0, p_hk, 0) == ERROR_SUCCESS
+        assert reg_close_key(mut state, port_guest_mem.GuestMemSys.rd_u64(p_hk)) == ERROR_SUCCESS
+
+        put_w(p_sub, "BetaLong")
+        put_w(p_cls, "ClassLong")
+        assert reg_create_key_ex_w(mut state, h_parent, p_sub, 0, p_cls, 0, KEY_ALL_ACCESS, 0, p_hk, 0) == ERROR_SUCCESS
+        let h_beta = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        assert reg_close_key(mut state, h_beta) == ERROR_SUCCESS
+        // Stale handle remains rejected even after slot is recycled by a new handle.
+        put_w(p_sub, "Alpha")
+        assert reg_open_key_ex_w(mut state, h_parent, p_sub, 0, KEY_READ, p_hk) == ERROR_SUCCESS
+        let h_reused = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        assert h_reused != h_beta
+        assert reg_close_key(mut state, h_beta) == ERROR_INVALID_HANDLE
+        assert reg_close_key(mut state, h_reused) == ERROR_SUCCESS
+
+        // Add values to Parent.
+        put_w(p_name, "Short")
+        port_guest_mem.GuestMemSys.wr_u32(p_data, 7)
+        assert reg_set_value_ex_w(mut state, h_parent, p_name, 0, REG_DWORD, p_data, 4) == ERROR_SUCCESS
+        put_w(p_name, "LongerName")
+        put_w(p_data, "value!")
+        assert reg_set_value_ex_w(mut state, h_parent, p_name, 0, REG_SZ, p_data, 14) == ERROR_SUCCESS
+
+        // RegEnumKeyExW & RegEnumKeyExA with ERROR_MORE_DATA and ERROR_NO_MORE_ITEMS.
+        port_guest_mem.GuestMemSys.wr_u32(p_nlen, 2)
+        assert reg_enum_key_ex_w(state, h_parent, 0, p_name, p_nlen, 0, 0, 0, 0) == ERROR_MORE_DATA
+
+        let seen_alpha = false
+        let seen_beta = false
+        for i in 0u32..2 {
+            port_guest_mem.GuestMemSys.wr_u32(p_nlen, 64)
+            port_guest_mem.GuestMemSys.wr_u32(p_clen, 64)
+            assert reg_enum_key_ex_w(state, h_parent, i, p_name, p_nlen, 0, p_cls, p_clen, p_ft) == ERROR_SUCCESS
+            let nm = get_w(p_name)?
+            if nm == "Alpha" {
+                assert port_guest_mem.GuestMemSys.rd_u32(p_nlen) == 5
+                assert get_w(p_cls)? == "C1"
+                seen_alpha = true
+            } else if nm == "BetaLong" {
+                assert port_guest_mem.GuestMemSys.rd_u32(p_nlen) == 8
+                assert get_w(p_cls)? == "ClassLong"
+                seen_beta = true
+            }
+        }
+        assert seen_alpha && seen_beta
+        port_guest_mem.GuestMemSys.wr_u32(p_nlen, 64)
+        assert reg_enum_key_ex_w(state, h_parent, 2, p_name, p_nlen, 0, 0, 0, 0) == ERROR_NO_MORE_ITEMS
+
+        port_guest_mem.GuestMemSys.wr_u32(p_nlen, 64)
+        assert reg_enum_key_ex_a(state, h_parent, 0, p_name, p_nlen, 0, 0, 0, 0) == ERROR_SUCCESS
+        let first_a = get_a(p_name)?
+        assert first_a == "Alpha" || first_a == "BetaLong"
+        port_guest_mem.GuestMemSys.wr_u32(p_nlen, 64)
+        assert reg_enum_key_ex_a(state, h_parent, 2, p_name, p_nlen, 0, 0, 0, 0) == ERROR_NO_MORE_ITEMS
+
+        // RegEnumValueW & ERROR_MORE_DATA on data buffer + ERROR_NO_MORE_ITEMS.
+        let v_count: u32 = 0
+        loop {
+            port_guest_mem.GuestMemSys.wr_u32(p_nlen, 64)
+            port_guest_mem.GuestMemSys.wr_u32(p_cb, 1)
+            let rc1 = reg_enum_value_w(state, h_parent, v_count, p_name, p_nlen, 0, p_ty, p_data, p_cb)
+            if rc1 == ERROR_NO_MORE_ITEMS { break }
+            assert rc1 == ERROR_MORE_DATA
+            let need = port_guest_mem.GuestMemSys.rd_u32(p_cb)
+            port_guest_mem.GuestMemSys.wr_u32(p_nlen, 64)
+            port_guest_mem.GuestMemSys.wr_u32(p_cb, need)
+            assert reg_enum_value_w(state, h_parent, v_count, p_name, p_nlen, 0, p_ty, p_data, p_cb) == ERROR_SUCCESS
+            v_count += 1
+        }
+        assert v_count == 2
+
+        // RegQueryInfoKeyW.
+        let p_info = buf + 1024
+        port_guest_mem.GuestMemSys.wr_u32(p_clen, 4) // too small for "ParentCls\0"
+        assert reg_query_info_key_w(state, h_parent, p_cls, p_clen, 0, 0, 0, 0, 0, 0, 0, 0, 0) == ERROR_MORE_DATA
+        assert port_guest_mem.GuestMemSys.rd_u32(p_clen) == 9
+
+        port_guest_mem.GuestMemSys.wr_u32(p_clen, 32)
+        assert reg_query_info_key_w(
+            state, h_parent, p_cls, p_clen, 0,
+            p_info, p_info + 4, p_info + 8, p_info + 12,
+            p_info + 16, p_info + 20, p_info + 24, p_info + 32,
+        ) == ERROR_SUCCESS
+        assert get_w(p_cls)? == "ParentCls"
+        assert port_guest_mem.GuestMemSys.rd_u32(p_clen) == 9
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info) == 2      // subkeys
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info + 4) == 8  // "BetaLong"
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info + 8) == 9  // "ClassLong"
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info + 12) == 2 // values
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info + 16) == 10 // "LongerName"
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info + 20) == 14 // "value!\0" UTF-16LE
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info + 24) == 0  // sec desc
+
+        // lpClass == NULL with non-null lpcchClass queries class length without writing class.
+        port_guest_mem.GuestMemSys.wr_u32(p_clen, 0)
+        assert reg_query_info_key_w(state, h_parent, 0, p_clen, 0, 0, 0, 0, 0, 0, 0, 0, 0) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_clen) == 9
+
+        // Opening with NULL subkey returns a fresh tagged handle to the same key.
+        assert reg_open_key_ex_w(mut state, HKEY_USERS, 0, 0, KEY_READ, p_hk) == ERROR_SUCCESS
+        let h_root_dup = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        assert (h_root_dup & HKEY_TAG_MASK) == HKEY_TAG
+        assert reg_close_key(mut state, h_root_dup) == ERROR_SUCCESS
+
+        // Win64 sign-extended predefined root handle works for opening.
+        put_w(p_sub, "Parent")
+        assert reg_open_key_ex_w(mut state, 0xFFFF_FFFF_8000_0003, p_sub, 0, KEY_READ, p_hk) == ERROR_SUCCESS
+        assert reg_close_key(mut state, port_guest_mem.GuestMemSys.rd_u64(p_hk)) == ERROR_SUCCESS
+
+        // destroy() invalidates all open handles and is idempotent.
+        state.destroy()
+        assert state.is_destroyed()
+        assert state.open_handle_count() == 0
+        assert reg_query_value_ex_w(state, h_parent, 0, 0, 0, 0, p_cb) == ERROR_INVALID_HANDLE
+        assert reg_close_key(mut state, h_parent) == ERROR_INVALID_HANDLE
+        assert reg_open_key_ex_w(mut state, HKEY_USERS, p_sub, 0, KEY_READ, p_hk) == ERROR_INVALID_HANDLE
+        assert reg_close_key(mut state, HKEY_USERS) == ERROR_SUCCESS
+        state.destroy()
+        assert state.is_destroyed()
+
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "path splitting rejects NULs, empty segments, and depth over 512" {
+    assert (try split_subkey_path("A\0B", true)) == .Err(.InvalidPath)
+    assert (try split_subkey_path("\\Leading", true)) == .Err(.InvalidPath)
+    assert (try split_subkey_path("A\\\\B", true)) == .Err(.InvalidPath)
+    assert (try split_subkey_path("\\", true)) == .Err(.InvalidPath)
+    assert (try split_subkey_path("Trail\\", false)) == .Err(.InvalidPath)
+    let ok_trail = split_subkey_path("Trail\\", true)?
+    assert ok_trail.len() == 1
+
+    let exact_buf = std.bytes.Bytes.new()
+    for i in 0u64..MAX_KEY_DEPTH {
+        if i > 0 { exact_buf.push_byte('\\') }
+        exact_buf.push_byte('a')
+    }
+    let exact_path = std.bytes.Bytes.into_str_lossy(move exact_buf)
+    let parts = split_subkey_path(exact_path, false)?
+    assert parts.len() == MAX_KEY_DEPTH
+
+    let too_deep = "$exact_path\\b"
+    assert (try split_subkey_path(too_deep, false)) == .Err(.PathTooDeep)
+
+    let long_seg_buf = std.bytes.Bytes.new()
+    for _ in 0u64..(MAX_KEY_NAME_LEN + 1) {
+        long_seg_buf.push_byte('k')
+    }
+    assert (try split_subkey_path(std.bytes.Bytes.into_str_lossy(move long_seg_buf), false)) == .Err(.NameTooLong)
+}
+
+test "reg v5 round-trip across all value types, escapes, MemFs, and malformed inputs" {
+    let hive = Hive.empty()
+    let k = hive.create_subkey(hive.root_ref(.CurrentUser), false, "Software\\CodecTest", "", .NonVolatile, 0)?.node
+    hive.set_value(k, "", RegValue.sz("default"))?
+    hive.set_value(k, "Esc\"Name\\1", RegValue.sz("line1\nline2\r\nquote:\" slash:\\ nul:\0end"))?
+    hive.set_value(k, "EmptySz", RegValue.sz(""))?
+    hive.set_value(k, "Expand", RegValue.expand_sz("%SystemRoot%\\bin"))?
+    hive.set_value(k, "Multi", RegValue.multi_sz(["one", "two", "three"]))?
+    let bin = Vec.new()
+    bin.push_bytes(b"\x00\xDE\xAD\xBE\xEF\xFF")
+    hive.set_value(k, "Bin", RegValue.binary(move bin))?
+    hive.set_value(k, "EmptyBin", RegValue.binary(Vec.new()))?
+    hive.set_value(k, "Dw", RegValue.dword(0xDEAD_BEEF))?
+    hive.set_value(k, "Qw", RegValue.qword(0x0102_0304_0506_0708))?
+    let none_b = Vec.new()
+    none_b.push_bytes(b"\x42")
+    hive.set_value(k, "NoneVal", RegValue.none(move none_b))?
+    let _ = hive.create_subkey(k, false, "EmptyChild", "", .NonVolatile, 0)?
+    let _ = hive.create_subkey(k, false, "VolatileChild", "", .Volatile, 0)?
+
+    let text = format_reg_v5(hive)
+    assert text.contains("dword:deadbeef")
+    assert text.contains("hex:00,de,ad,be,ef,ff")
+    assert text.contains("hex(2):")
+    assert text.contains("hex(7):")
+    assert text.contains("hex(b):08,07,06,05,04,03,02,01")
+    assert text.contains("@=\"default\"")
+    assert !text.contains("VolatileChild")
+
+    let parsed = parse_reg_v5(text)?
+    assert format_reg_v5(parsed) == text
+    let pk = parsed.open_subkey(parsed.root_ref(.CurrentUser), false, "Software\\CodecTest", 0)?.node
+    assert parsed.get_value(pk, "esc\"name\\1")? == .Some(RegValue.sz("line1\nline2\r\nquote:\" slash:\\ nul:\0end"))
+    assert parsed.get_value(pk, "Dw")? == .Some(RegValue.dword(0xDEAD_BEEF))
+    assert parsed.get_value(pk, "Qw")? == .Some(RegValue.qword(0x0102_0304_0506_0708))
+    assert parsed.get_value(pk, "Multi")? == .Some(RegValue.multi_sz(["one", "two", "three"]))
+    assert parsed.get_value(pk, "Expand")? == .Some(RegValue.expand_sz("%SystemRoot%\\bin"))
+    assert (try parsed.open_subkey(pk, false, "EmptyChild", 0)).is_ok()
+    assert (try parsed.open_subkey(pk, false, "VolatileChild", 0)) == .Err(.NotFound)
+
+    // File persistence over MemFs.
+    provide { std.sys.MemFs } {
+        assert (try save_file(hive, "/reg/user.reg")) is .Err(.Io { .. })
+        std.sys.Fs.make_dir_all("/reg")?
+        save_file(hive, "/reg/user.reg")?
+        let reloaded = load_file("/reg/user.reg")?
+        assert format_reg_v5(reloaded) == text
+        assert (try load_file("/reg/missing.reg")) is .Err(.Io { .. })
+    }
+
+    // BOM, CRLF, comments, hex line continuation, and deletions.
+    let crlf_bytes = std.bytes.Bytes.new()
+    crlf_bytes.push_bytes(b"\xEF\xBB\xBF")
+    crlf_bytes.push_str("Windows Registry Editor Version 5.00\r\n; comment\r\n\r\n[HKEY_CURRENT_USER\\K]\r\n\"A\"=hex:01,02,\\\r\n  03,04\r\n\"B\"=\"drop\"\r\n\"B\"=-\r\n[HKEY_CURRENT_USER\\Temp]\r\n\"X\"=\"1\"\r\n[-HKEY_CURRENT_USER\\Temp]\r\n")
+    let crlf_doc = std.bytes.Bytes.into_str(move crlf_bytes)?
+    let h_crlf = parse_reg_v5(crlf_doc)?
+    let hk = h_crlf.open_subkey(h_crlf.root_ref(.CurrentUser), false, "K", 0)?.node
+    let exp_bin = Vec.new()
+    exp_bin.push_bytes(b"\x01\x02\x03\x04")
+    assert h_crlf.get_value(hk, "A")? == .Some(RegValue.binary(move exp_bin))
+    assert h_crlf.get_value(hk, "B")?.is_none()
+    assert (try h_crlf.open_subkey(h_crlf.root_ref(.CurrentUser), false, "Temp", 0)) == .Err(.NotFound)
+
+    // Malformed inputs are rejected.
+    let hdr = "Windows Registry Editor Version 5.00\n"
+    assert_parse_fails("")
+    assert_parse_fails("[HKEY_CURRENT_USER\\A]\n")
+    assert_parse_fails("REGEDIT4\n")
+    assert_parse_fails("${hdr}\0")
+    assert_parse_fails("${hdr}[]\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A\n")
+    assert_parse_fails("${hdr}[HKEY_BOGUS\\A]\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A\\]\n")
+    assert_parse_fails("${hdr}[-HKEY_CURRENT_USER]\n")
+    assert_parse_fails("${hdr}\"Orphan\"=\"x\"\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\nBare=\"x\"\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"\"=\"x\"\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"NoEq\"\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"EmptyRhs\"=\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"Unterm=\"abc\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"Val\"=\"abc\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"Val\"=\"abc\\\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"Val\"=\"\\x\"\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"Val\"=\"ok\" junk\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"Dw\"=dword:1234\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"Dw\"=dword:1234567g\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"Dw\"=dword:123456789\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"H\"=hex(2:00\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"H\"=hex:0\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"H\"=hex:zz\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"H\"=hex:01,\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"H\"=hex:01,,02\n")
+    assert_parse_fails("${hdr}[HKEY_CURRENT_USER\\A]\n\"H\"=hex:01,\\\n")
+}
+
+test "odd +1 unaligned buffers and Win64 dispatch registration" {
+    // Registration verification on DllRegistry.
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == ADVAPI32_EXPORT_COUNT + KERNELBASE_EXPORT_COUNT
+
+    let kb_count: u64 = 0
+    for i in 0u64..REGISTRY_EXPORT_COUNT {
+        let .Some(exp) = Export.from_index(i) else { assert false }
+        let name = exp.name()
+        assert Export.from_name(name) == .Some(exp)
+        assert Export.from_id(exp.id()) == .Some(exp)
+        assert (try reg.resolve_name(ADVAPI32_DLL, name)) == .Ok(.FnPtr(exp.id()))
+        assert (try reg.resolve_name("api-ms-win-core-registry-l1-1-0.dll", name)) == .Ok(.FnPtr(exp.id()))
+        assert (try reg.resolve_name("kernel32.dll", name)) == .Err(.NotFound)
+        if exp.in_kernelbase() {
+            assert (try reg.resolve_name(KERNELBASE_DLL, name)) == .Ok(.FnPtr(exp.id()))
+            kb_count += 1
+        } else {
+            assert (try reg.resolve_name(KERNELBASE_DLL, name)) == .Err(.NotFound)
+        }
+    }
+    assert kb_count == KERNELBASE_EXPORT_COUNT
+    // Zero overlap with advapi32 token functions.
+    assert (try reg.resolve_name(ADVAPI32_DLL, "OpenProcessToken")) == .Err(.NotFound)
+    assert (try reg.resolve_name(ADVAPI32_DLL, "GetTokenInformation")) == .Err(.NotFound)
+    assert Export.from_id(DISPATCH_BASE - DISPATCH_STRIDE).is_none()
+    assert Export.from_id(DISPATCH_BASE + 1).is_none()
+    assert Export.from_id(DISPATCH_END).is_none()
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert_register_err(try register_exports_at(mut reg2, 0, 16), .NullBase)
+    assert_register_err(try register_exports_at(mut reg2, 0x1000, 0), .ZeroStride)
+    assert_register_err(try register_exports_at(mut reg2, std.u64.MAX - 8, 16), .AddressOverflow)
+    assert reg2.builtin_count() == 0
+    register_exports_at(mut reg2, 0x2000_0000, 32)?
+    assert (try reg2.resolve_name(ADVAPI32_DLL, "RegCloseKey")) == .Ok(.FnPtr(0x2000_0000 + (4 * 32)))
+
+    // Unaligned +1 guest buffers and odd +1 Win64 stack frame (`[rsp + 0x20 + k * 8]`).
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let state = RegistryState.empty()
+
+        let rsp = buf + 1 // odd +1 stack pointer!
+        let p_sub = buf + 257
+        let p_cls = buf + 385
+        let p_hk = buf + 513
+        let p_disp = buf + 525
+        let p_val = buf + 545
+        let p_dw = buf + 609
+        let p_ty = buf + 621
+        let p_cb = buf + 633
+        let p_out = buf + 645
+        let p_info = buf + 769
+
+        put_w(p_sub, "Software\\OddAlign")
+        put_w(p_cls, "OddCls")
+
+        // 9-arg RegCreateKeyExW: args 4..8 at [rsp + 0x20 + k * 8].
+        // Inject dirty upper 32 bits into 32-bit parameters to confirm Win64 truncation.
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, 0xDEAD_0000_0000_0000) // dwOptions = 0
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 0xBEEF_0000_0000_0000 | KEY_ALL_ACCESS.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, 0) // lpSecurityAttributes
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x38, p_hk)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x40, p_disp)
+
+        let rc_create = dispatch_registry(
+            mut state, "RegCreateKeyExW", HKEY_CURRENT_USER, p_sub, 0xFFFF_0000_0000_0000, p_cls, rsp,
+        )
+        assert rc_create == .Some(ERROR_SUCCESS.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u32(p_disp) == REG_CREATED_NEW_KEY
+        let hk = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        assert (hk & HKEY_TAG_MASK) == HKEY_TAG
+
+        // 6-arg RegSetValueExW via dispatch_registry_id on odd +1 buffers.
+        put_w(p_val, "OddVal")
+        port_guest_mem.GuestMemSys.wr_u32(p_dw, 0xCAFE_BABE)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, p_dw)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 0x7777_0000_0000_0004)
+        let set_id = Export.RegSetValueExW.id()
+        assert dispatch_registry_id(
+            mut state, set_id, hk, p_val, 0, REG_DWORD.to_u64(), rsp,
+        ) == .Some(ERROR_SUCCESS.to_u64())
+
+        // 6-arg RegQueryValueExW on odd +1 buffers.
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 4)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, p_out)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, p_cb)
+        assert dispatch_registry(
+            mut state, "RegQueryValueExW", hk, p_val, 0, p_ty, rsp,
+        ) == .Some(ERROR_SUCCESS.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u32(p_ty) == REG_DWORD
+        assert port_guest_mem.GuestMemSys.rd_u32(p_out) == 0xCAFE_BABE
+
+        // 12-arg RegQueryInfoKeyW via dispatch_registry (args 4..11 at [rsp+0x20..=rsp+0x58]).
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, p_info)      // lpcSubKeys
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, 0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x38, p_info + 5)  // lpcValues (odd +1!)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x40, p_info + 11) // lpcbMaxValueNameLen
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x48, p_info + 17) // lpcbMaxValueLen
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x50, p_info + 23) // lpcbSecurityDescriptor
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x58, p_info + 29) // lpftLastWriteTime
+        assert dispatch_registry(
+            mut state, "RegQueryInfoKeyW", hk, 0, 0, 0, rsp,
+        ) == .Some(ERROR_SUCCESS.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info) == 0
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info + 5) == 1
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info + 11) == 6
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info + 17) == 4
+        assert port_guest_mem.GuestMemSys.rd_u32(p_info + 23) == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(p_info + 29) == 0
+
+        // Unhandled export returns .None.
+        assert dispatch_registry(mut state, "OpenProcessToken", 0, 0, 0, 0, 0).is_none()
+        assert dispatch_registry_id(mut state, 0x1234, 0, 0, 0, 0, 0).is_none()
+
+        // Empty (cbData == 0) REG_SZ and REG_MULTI_SZ via A/W.
+        put_a(p_val, "EmptyA")
+        assert reg_set_value_ex_a(mut state, hk, p_val, 0, REG_SZ, 0, 0) == ERROR_SUCCESS
+        put_w(p_val, "EmptyA")
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 16)
+        assert reg_query_value_ex_w(state, hk, p_val, 0, p_ty, p_out, p_cb) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cb) == 2
+        assert port_guest_mem.GuestMemSys.rd_u16(p_out) == 0u16
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 16)
+        assert reg_get_value_w(state, hk, 0, p_val, 0, p_ty, p_out, p_cb) == ERROR_UNSUPPORTED_TYPE
+
+        put_a(p_val, "MultiA")
+        port_guest_mem.write_from(p_dw, b"x\x00y\x00")?
+        assert reg_set_value_ex_a(mut state, hk, p_val, 0, REG_MULTI_SZ, p_dw, 4) == ERROR_SUCCESS
+        port_guest_mem.GuestMemSys.wr_u32(p_cb, 32)
+        assert reg_query_value_ex_a(state, hk, p_val, 0, p_ty, p_out, p_cb) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_ty) == REG_MULTI_SZ
+        assert port_guest_mem.GuestMemSys.rd_u32(p_cb) == 5 // "x\0y\0\0"
+
+        assert dispatch_registry(mut state, "RegCloseKey", hk, 0, 0, 0, 0) == .Some(ERROR_SUCCESS.to_u64())
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
