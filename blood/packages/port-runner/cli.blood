@@ -30,6 +30,9 @@ pub struct RunnerConfig {
     pub static_platform: Option<str> = .None
     pub aot_dir: Option<str> = .None
     pub aot_max_blocks: Option<u64> = .None
+    pub aot_threads: Option<u32> = .None
+    pub static_exe_base: Option<u64> = .None
+    pub aot_pcmap: bool = false
     pub windowed: Option<bool> = .None
     pub verbose: bool = false
     pub guest_args: Vec<str> = []
@@ -97,6 +100,9 @@ pub fn format_help() -> str {
           --static-platform <p>   Target platform for --emit-static-o (macos|ios|ios-sim)
           --aot-dir <dir>         Primary writable .aot cache directory override
           --aot-max-blocks <n>    Max compiled blocks per module (0 = 4,000,000)
+          --aot-threads <n>       Worker threads for parallel --prewarm-aot (1..=64)
+          --static-exe-base <hex> Preferred mapping base address for the main .exe (hex)
+          --aot-pcmap             Opt-in .pcmap sidecar emission flag
           --window                Enable AppKit/CAMetalLayer windowing (default headless)
           --headless              Force headless mode (no AppKit calls; default)
           -v, --verbose           Print verbose loader and dispatch diagnostics to stderr
@@ -115,6 +121,16 @@ pub fn format_help() -> str {
           PORT_CHILD_PROCESS              1/true to disable disk AOT reads/writes (keep static AOT)
           PORT_AOT_DIR / AW2_DLL_AOT_DIR  Primary writable .aot cache directory
           PORT_AOT_FALLBACK_DIR           Read-only fallback .aot cache directory (e.g. .app)
+          PORT_AOT_THREADS                Worker threads for parallel AOT prewarm
+          PORT_AOT_STRICT                 off|report|fail (exit 87 on missing AOT)
+          PORT_AOT_SKIP                   Comma-separated module stems to skip for AOT
+          PORT_AOT_NO_LINK                1/true to skip intra-module AOT link patching
+          PORT_AOT_VERIFY                 1/true to enable verbose AOT verification logging
+          PORT_AOT_PCMAP                  1/true opt-in .pcmap sidecar flag
+          PORT_NUM_CPUS                   Explicit guest logical CPU count (1..=64)
+          PORT_CPU_MODE                   Guest CPU topology mode (all|p_cores|cap)
+          PORT_CPU_MAX_CORES              Cap on guest logical CPUs when mode=cap
+          PORT_INTERP_LOOPS               1/true to enable interpreter loop kernels when available
           PORT_FAIL_ON_UNIMPL_OP          1/true to fail on unsupported opcodes
           PORT_REPORT_JSON                Default JSON summary output path
           PORT_BUILTIN_OVERRIDES          Optional DLL routing override list
@@ -159,6 +175,33 @@ priv fn parse_nonneg_u64(raw: str, flag: str) -> u64 fails { CliError } {
             fail CliError { message: "invalid $flag value '$raw' (expected non-negative integer)" }
         }
     }
+}
+
+priv fn parse_hex_u64(raw: str, flag: str) -> u64 fails { CliError } {
+    let trimmed = raw.trim()
+    let hex_part: view str = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        trimmed[2u64..trimmed.len()]
+    } else {
+        trimmed[0u64..trimmed.len()]
+    }
+    if hex_part.is_empty() || hex_part.len() > 16u64 {
+        fail CliError { message: "invalid $flag value '$raw' (expected hexadecimal address)" }
+    }
+    let val: u64 = 0u64
+    for i in 0u64..hex_part.len() {
+        let b = hex_part.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            fail CliError { message: "invalid $flag value '$raw' (expected hexadecimal address)" }
+        }
+        val = (val << 4u32) | d
+    }
+    val
 }
 
 /// Parse `args` (`std.os.args()`, without argv[0]) into a `CliAction`.
@@ -279,6 +322,21 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
                 cfg.aot_max_blocks = .Some(parse_nonneg_u64(raw, "--aot-max-blocks")?)
                 i += 2u64
             }
+            "--aot-threads" => {
+                let raw = next_arg(args, i, "--aot-threads")?
+                let v = parse_positive_u64(raw, "--aot-threads")?
+                cfg.aot_threads = .Some(if v > 64u64 { 64u32 } else { v.to_u32() })
+                i += 2u64
+            }
+            "--static-exe-base" => {
+                let raw = next_arg(args, i, "--static-exe-base")?
+                cfg.static_exe_base = .Some(parse_hex_u64(raw, "--static-exe-base")?)
+                i += 2u64
+            }
+            "--aot-pcmap" => {
+                cfg.aot_pcmap = true
+                i += 1u64
+            }
             "--window" => {
                 cfg.windowed = .Some(true)
                 i += 1u64
@@ -397,9 +455,12 @@ priv fn is_ascii_letter(b: u8) -> bool {
     (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
-/// Parse one mount entry (`<win_prefix>=<host_root>`, e.g. `D:\=/tmp/d` or `D=/tmp/d`).
+/// Parse one mount entry (`[removable:]<win_prefix>=<host_root>`, e.g. `D:\=/tmp/d` or `D=/tmp/d`).
 pub fn parse_mount_spec(raw: str) -> Option<MountSpec> {
     let trimmed = raw.trim()
+    if port_manifest.to_ascii_lower(trimmed).starts_with("removable:") {
+        trimmed = trimmed[10u64..trimmed.len()].trim()
+    }
     if trimmed.is_empty() {
         return .None
     }

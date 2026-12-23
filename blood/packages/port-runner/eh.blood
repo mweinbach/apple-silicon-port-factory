@@ -19,6 +19,7 @@ priv const EH_OFF_WALK_CTX: u64 = 0x600
 priv const EH_OFF_DISP_CTX: u64 = 0xB00
 priv const EH_OFF_HIST_TBL: u64 = 0xC00
 priv const EH_OFF_IMG_BASE: u64 = 0xE00
+priv const EH_OFF_EXC_PTRS: u64 = 0xE80
 priv const EH_OFF_CONS_CTX: u64 = 0x1000
 priv const EH_MAX_FRAMES: u64 = 128
 
@@ -229,8 +230,127 @@ priv fn eh_describe_cxx(
     if name.is_empty() { "" } else { " cxx_type=\"$name\"" }
 }
 
-/// Dispatch `RaiseException` / `_CxxThrowException` through registered guest
-/// `.pdata` / dynamic exception handlers (`UNW_FLAG_EHANDLER`).
+priv fn run_vch_handlers(
+    h: RunnerHandle,
+    exc_ptrs_va: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let vch_list: Vec<u64> = if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+        let v = win32_kernel32.vch_handlers(k32)
+        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        v
+    } else {
+        []
+    }
+    let cont_exec = win32_kernel32.EXCEPTION_CONTINUE_EXECUTION.cast_unsigned()
+    for vch_va in vch_list {
+        if vch_va == 0u64 { continue }
+        match invoke_guest_callback_eh(h, vch_va, exc_ptrs_va, 0u64, 0u64, 0u64) {
+            .Returned { rax } => {
+                if (rax & 0xFFFF_FFFFu64).to_u32() == cont_exec {
+                    break
+                }
+            }
+            .Unwind { .. } | .Stopped { .. } => break
+        }
+    }
+}
+
+/// Lock-free `__C_specific_handler` implemented outside `SLOT_CRT` so guest SEH
+/// filter functions and `__finally` handlers (e.g. `signal()`) can freely call
+/// `ucrtbase.dll` without tripping `CrtState` re-entrancy.
+priv fn runner_c_specific_handler(
+    h: RunnerHandle,
+    cpu: x86_cpu.Cpu,
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    x86_eh.GuestDispatch,
+} {
+    let cont_search = win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP.to_u64()
+    if exc_rec_va == 0u64 || disp_ctx_va == 0u64 {
+        return .Continue { rax: cont_search }
+    }
+    let .Ok(exc) = try x86_eh.read_exception_record_raw(exc_rec_va) else {
+        return .Continue { rax: cont_search }
+    }
+    let .Ok(dc) = try x86_eh.read_dispatcher_context_raw(disp_ctx_va) else {
+        return .Continue { rax: cont_search }
+    }
+    if dc.handler_data == 0u64 {
+        return .Continue { rax: cont_search }
+    }
+    let .Ok(table) = try x86_eh.parse_scope_table_raw(dc.handler_data) else {
+        return .Continue { rax: cont_search }
+    }
+    let .Ok(rel_pc) = try x86_eh.rel_pc_for_frame(dc.control_pc, dc.image_base, false) else {
+        return .Continue { rax: cont_search }
+    }
+    if (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) != 0u32 {
+        let target_rva: Option<u32> = if (exc.flags & win32_abi_core.EXCEPTION_TARGET_UNWIND) != 0u32
+            && dc.target_ip >= dc.image_base
+        {
+            (try x86_eh.rel_pc_for_frame(dc.target_ip, dc.image_base, false)).ok()
+        } else {
+            .None
+        }
+        let .Ok(steps) = try x86_eh.c_specific_collect_finally(
+            table,
+            dc.image_base,
+            rel_pc,
+            target_rva,
+            dc.scope_index,
+        ) else {
+            return .Continue { rax: cont_search }
+        }
+        for step in steps {
+            let _ = (try port_guest_mem.wr_u32(disp_ctx_va + 0x48u64, std.u32.wrapping_add(step.scope_index, 1u32))).is_ok()
+            if (try x86_eh.GuestDispatch.call_guest4(step.handler_va, 1u64, establisher_frame, 0u64, 0u64)).is_err() {
+                break
+            }
+        }
+        return .Continue { rax: cont_search }
+    }
+    let ps = host_page_bytes()
+    let .Ok(ep_page) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
+        return .Continue { rax: cont_search }
+    }
+    defer { let _ = (try port_guest_mem.vm_free(ep_page, ps)).is_ok() }
+    port_guest_mem.GuestMemSys.wr_u64(ep_page, exc_rec_va)
+    port_guest_mem.GuestMemSys.wr_u64(ep_page + 8u64, ctx_va)
+    let .Ok(action) = try x86_eh.c_specific_search_dispatch(
+        table,
+        dc.image_base,
+        rel_pc,
+        dc.scope_index,
+        ep_page,
+        establisher_frame,
+    ) else {
+        return .Continue { rax: cont_search }
+    }
+    match action {
+        .ContinueSearch => .Continue { rax: cont_search }
+        .ContinueExecution => .Continue { rax: win32_abi_core.EXCEPTION_CONTINUE_EXECUTION_DISP.to_u64() }
+        .ExecuteHandler { target_va, .. } => {
+            runner_rtl_unwind_ex(
+                h,
+                cpu,
+                establisher_frame,
+                target_va,
+                exc_rec_va,
+                exc.code.to_u64(),
+                0u64,
+                dc.history_table,
+            )
+        }
+    }
+}
+
+/// Dispatch `RaiseException` / `_CxxThrowException` through VEH, registered guest
+/// `.pdata` / dynamic exception handlers (`UNW_FLAG_EHANDLER`), and VCH.
 /// Caller MUST NOT hold `SLOT_NT` or `SLOT_K32`.
 priv fn dispatch_guest_exception(
     h: RunnerHandle,
@@ -239,6 +359,24 @@ priv fn dispatch_guest_exception(
     flags: u32,
     num_args: u32,
     args: [u64; 15],
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    x86_eh.GuestDispatch,
+} {
+    dispatch_guest_exception_at(h, mut cpu, code, flags, num_args, args, 0u64)
+}
+
+/// Like `dispatch_guest_exception`, setting `EXCEPTION_RECORD.ExceptionAddress`
+/// to `exc_addr_override` when non-zero (otherwise `cpu.rip`).
+priv fn dispatch_guest_exception_at(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: [u64; 15],
+    exc_addr_override: u64,
 ) -> DispatchAction needs {
     RunnerHostServices,
     RunnerBaseLayers,
@@ -262,13 +400,14 @@ priv fn dispatch_guest_exception(
     let dc_va = page + EH_OFF_DISP_CTX
     let hist_va = page + EH_OFF_HIST_TBL
     let img_base_va = page + EH_OFF_IMG_BASE
+    let exc_ptrs_va = page + EH_OFF_EXC_PTRS
 
     let n = std.num.min(num_args, 15u32)
     let exc = win32_abi_core.ExceptionRecord {
         code
         flags: flags & win32_abi_core.EXCEPTION_NONCONTINUABLE
         record: 0u64
-        address: cpu.rip
+        address: if exc_addr_override != 0u64 { exc_addr_override } else { cpu.rip }
         number_parameters: n
         reserved: 0u32
         information: args
@@ -301,6 +440,48 @@ priv fn dispatch_guest_exception(
                     }
                     if (try x86_eh.read_exception_record_raw(exc_va)) is .Ok(updated_exc) {
                         exc = updated_exc
+                    }
+                }
+            }
+        }
+    }
+
+    // Invoke registered Vectored Exception Handlers (VEH) in order BEFORE walking
+    // frame-based SEH handlers, releasing `SLOT_K32` before calling guest code.
+    let veh_list: Vec<u64> = if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+        let v = win32_kernel32.veh_handlers(k32)
+        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        v
+    } else {
+        []
+    }
+    port_guest_mem.GuestMemSys.wr_u64(exc_ptrs_va, exc_va)
+    port_guest_mem.GuestMemSys.wr_u64(exc_ptrs_va + 8u64, orig_ctx_va)
+    if !veh_list.is_empty() {
+        let cont_exec = win32_kernel32.EXCEPTION_CONTINUE_EXECUTION.cast_unsigned()
+        for veh_va in veh_list {
+            if veh_va == 0u64 { continue }
+            match invoke_guest_callback_eh(h, veh_va, exc_ptrs_va, 0u64, 0u64, 0u64) {
+                .Unwind { target } => return .Stop(.Unwind { target })
+                .Stopped { stop } => return .Stop(stop)
+                .Returned { rax } => {
+                    if (try x86_eh.read_exception_record_raw(exc_va)) is .Ok(updated_exc) {
+                        exc = updated_exc
+                    }
+                    if (try x86_eh.read_context_raw(orig_ctx_va)) is .Ok(updated_ctx) {
+                        orig_ctx = updated_ctx
+                    }
+                    if (rax & 0xFFFF_FFFFu64).to_u32() == cont_exec {
+                        if (exc.flags & win32_abi_core.EXCEPTION_NONCONTINUABLE) != 0u32 {
+                            break
+                        }
+                        run_vch_handlers(h, exc_ptrs_va)
+                        if (try x86_eh.read_context_raw(orig_ctx_va)) is .Ok(resumed) {
+                            apply_context_to_cpu(mut cpu, resumed)
+                        } else {
+                            apply_context_to_cpu(mut cpu, orig_ctx)
+                        }
+                        return .ContinueCpu
                     }
                 }
             }
@@ -386,6 +567,7 @@ priv fn dispatch_guest_exception(
                                 if (exc.flags & win32_abi_core.EXCEPTION_NONCONTINUABLE) != 0u32 {
                                     break
                                 }
+                                run_vch_handlers(h, exc_ptrs_va)
                                 if (try x86_eh.read_context_raw(orig_ctx_va)) is .Ok(resumed) {
                                     apply_context_to_cpu(mut cpu, resumed)
                                 }
@@ -527,12 +709,13 @@ priv fn runner_rtl_unwind_ex(
                 cur_ctx.rip = ret_rip
             }
             .Some((img_base, rf_va, lookup_pc, rf)) => {
+                let next_ctx = cur_ctx.clone()
                 let .Ok(unw) = try x86_eh.virtual_unwind(
                     win32_abi_core.UNW_FLAG_UHANDLER,
                     img_base,
                     lookup_pc,
                     rf,
-                    mut cur_ctx,
+                    mut next_ctx,
                 ) else {
                     break
                 }
@@ -563,12 +746,19 @@ priv fn runner_rtl_unwind_ex(
                         fill0: 0u32
                     }
                     let _ = (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
-                    match invoke_guest_callback_eh(h, handler_va, exc_va, frame, ctx_scratch_va, dc_va) {
+                    eh_push_bridge(h, ctx_scratch_va)
+                    let u_res = invoke_guest_callback_eh(h, handler_va, exc_va, frame, ctx_scratch_va, dc_va)
+                    eh_pop_bridge(h)
+                    match u_res {
                         .Unwind { target } => return .Stop(.Unwind { target })
                         .Stopped { stop } => return .Stop(stop)
                         .Returned { rax } => {
                             let disp = (rax & 0xFFFF_FFFFu64).to_u32()
-                            if disp == win32_abi_core.EXCEPTION_COLLIDED_UNWIND_DISP {
+                            if disp == win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP && is_target {
+                                if (try x86_eh.read_context_raw(ctx_scratch_va)) is .Ok(updated) {
+                                    cur_ctx = updated
+                                }
+                            } else if disp == win32_abi_core.EXCEPTION_COLLIDED_UNWIND_DISP {
                                 if (try x86_eh.read_dispatcher_context_raw(dc_va)) is .Ok(ndc) {
                                     if ndc.context_record != 0u64 {
                                         if (try x86_eh.read_context_raw(ndc.context_record)) is .Ok(nc) {
@@ -586,6 +776,7 @@ priv fn runner_rtl_unwind_ex(
                 if is_target {
                     break
                 }
+                cur_ctx = next_ctx
             }
         }
     }

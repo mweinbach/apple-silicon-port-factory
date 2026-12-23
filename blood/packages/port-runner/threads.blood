@@ -336,12 +336,36 @@ priv fn wait_abort_result(a: WaitAbort) -> WaitResult {
     }
 }
 
+/// Pop and invoke all pending user-mode APCs queued for the calling thread in
+/// FIFO order without holding `SLOT_K32`. Returns `true` if at least one ran.
+priv fn deliver_pending_apcs(
+    h: RunnerHandle,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    let tid = win32_kernel32.get_current_thread_id()
+    let delivered = false
+    loop {
+        let item: Option<(u64, u64)> = if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+            let popped = win32_kernel32.pop_thread_apc(mut k32, tid)
+            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            popped
+        } else {
+            .None
+        }
+        let .Some((pfn_apc, dw_data)) = item else { break }
+        delivered = true
+        if pfn_apc != 0u64 {
+            let _ = invoke_guest_callback(h, pfn_apc, dw_data, 0u64, 0u64, 0u64).is_ok()
+        }
+    }
+    delivered
+}
+
 priv fn wait_single_unlocked(
     h: RunnerHandle,
     raw_h: u64,
     timeout_ms: u32,
     alertable: u32,
-) -> WaitResult needs { RunnerHostServices } {
+) -> WaitResult needs { RunnerHostServices, win32_ws2.EventSignaler } {
     let .Some(target_h) = resolve_wait_handle(h, raw_h) else {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return .Done(WAIT_FAILED_U32)
@@ -355,6 +379,7 @@ priv fn wait_single_unlocked(
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
+        poll_ws2_event_selects(h)
         let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
             return .Done(WAIT_FAILED_U32)
         }
@@ -392,7 +417,7 @@ priv fn wait_multiple_unlocked(
     wait_all: u32,
     timeout_ms: u32,
     alertable: u32,
-) -> WaitResult needs { RunnerHostServices } {
+) -> WaitResult needs { RunnerHostServices, win32_ws2.EventSignaler } {
     if count == 0u32 || count > 64u32 || handles_va == 0u64 {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return .Done(WAIT_FAILED_U32)
@@ -415,6 +440,7 @@ priv fn wait_multiple_unlocked(
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
+        poll_ws2_event_selects(h)
         let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
             return .Done(WAIT_FAILED_U32)
         }
@@ -462,10 +488,24 @@ priv fn wait_multiple_unlocked(
     }
 }
 
+priv fn has_current_thread_apc(h: RunnerHandle) -> bool needs { RunnerHostServices } {
+    let tid = win32_kernel32.get_current_thread_id()
+    if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+        let pending = win32_kernel32.has_pending_apc(k32, tid)
+        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        return pending
+    }
+    false
+}
+
 priv fn sleep_unlocked(
     h: RunnerHandle,
     ms: u32,
+    alertable: u32,
 ) -> WaitResult needs { RunnerHostServices } {
+    if alertable != 0u32 && has_current_thread_apc(h) {
+        return .Done(win32_kernel32.WAIT_IO_COMPLETION)
+    }
     if ms == 0u32 {
         let _ = win32_ntdll.nt_yield_execution()
         return .Done(0u32)
@@ -477,6 +517,9 @@ priv fn sleep_unlocked(
         let abort = check_wait_abort(h)
         if !(abort is .None) {
             return wait_abort_result(abort)
+        }
+        if alertable != 0u32 && has_current_thread_apc(h) {
+            return .Done(win32_kernel32.WAIT_IO_COMPLETION)
         }
         let slice_ns: u64 = 1_000_000u64
         if has_deadline {
@@ -747,6 +790,14 @@ priv fn spawn_guest_thread(
     if req.thread_id_out_va != 0u64 {
         let _ = (try port_guest_mem.wr_u32(req.thread_id_out_va, tid)).is_ok()
     }
+    if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+        let pid = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            if m.teb_va != 0u64 { port_guest_mem.GuestMemSys.rd_u64(m.teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS).to_u32() } else { 0x1000u32 }
+        }
+        win32_kernel32.register_thread_handle_tid(mut k32, handle, tid)
+        win32_kernel32.register_snapshot_thread(mut k32, tid, pid, 0i32)
+        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    }
     let msg = SpawnMsg.Thread {
         handle
         start_va: req.start_va
@@ -813,6 +864,14 @@ priv fn spawn_shell_guest_thread(
             sync_done: 0u8
         })
         (th, assigned_tid)
+    }
+    if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+        let pid = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            if m.teb_va != 0u64 { port_guest_mem.GuestMemSys.rd_u64(m.teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS).to_u32() } else { 0x1000u32 }
+        }
+        win32_kernel32.register_thread_handle_tid(mut k32, handle, tid)
+        win32_kernel32.register_snapshot_thread(mut k32, tid, pid, 0i32)
+        put_slot_mt(h, SLOT_K32, h.k32, move k32)
     }
     let msg = SpawnMsg.Thread {
         handle
@@ -885,6 +944,7 @@ priv fn open_guest_thread(h: RunnerHandle, tid: u32) -> u64 needs { port_guest_m
 }
 
 priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostServices } {
+    let unreg_k32 = false
     let cleanup_events: Option<(u64, u64)> = .None
     let found = std.sync.Shared.with_mutex(h.meta) { mut m =>
         match m.threads.get_cloned(th) {
@@ -894,9 +954,11 @@ priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
                     ni.refcount -= 1u32
                     m.threads.insert(th, ni)
                 } else if info.exited {
+                    unreg_k32 = true
                     cleanup_events = .Some((info.done_event, info.resume_event))
                     let _ = m.threads.remove(th)
                 } else {
+                    unreg_k32 = true
                     let ni = info
                     ni.refcount = 0u32
                     ni.closed = true
@@ -910,6 +972,12 @@ priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
     if !found {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return 0u32
+    }
+    if unreg_k32 {
+        if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+            win32_kernel32.unregister_thread_handle_tid(mut k32, th)
+            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        }
     }
     if cleanup_events is .Some((de, re)) {
         if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {
@@ -1142,7 +1210,7 @@ priv fn run_worker_body(
     cpu.write_gpr(.RSP, stack_base)
     cpu.jx.teb = teb_va
     match msg {
-        .Thread { handle, start_va, param, done_event, resume_event, sync_cb, inherited_tref, inherited_pref, .. } => {
+        .Thread { handle, start_va, param, tid, done_event, resume_event, sync_cb, inherited_tref, inherited_pref, .. } => {
             if resume_event != 0u64 {
                 let _ = wait_single_unlocked(h, resume_event, INFINITE_MS, 0u32)
             }
@@ -1203,6 +1271,25 @@ priv fn run_worker_body(
             if !is_process_exiting(h) {
                 run_dll_thread_notify(h, mut cpu, DLL_THREAD_DETACH)
             }
+            // Drain FLS exit destructors, unregister TEB/Toolhelp32 thread, and clear
+            // pending APCs before signaling `done_event` (unlocked across callbacks).
+            let fls_cbs: Vec<(u64, u64)> = if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+                let cbs = win32_kernel32.take_fls_exit_callbacks(mut k32, tid.to_u64())
+                win32_kernel32.unregister_teb(mut k32, teb_va)
+                win32_kernel32.clear_thread_apcs(mut k32, tid)
+                win32_kernel32.unregister_snapshot_thread(mut k32, tid)
+                put_slot_mt(h, SLOT_K32, h.k32, move k32)
+                cbs
+            } else {
+                []
+            }
+            if !is_process_exiting(h) {
+                for item in fls_cbs {
+                    if item.0 != 0u64 {
+                        let _ = invoke_guest_callback(h, item.0, item.1, 0u64, 0u64, 0u64).is_ok()
+                    }
+                }
+            }
             finish_guest_thread(h, handle, done_event, exit_code)
         }
         .TpWork { cb, ctx, pwk, group } => {
@@ -1228,9 +1315,13 @@ priv fn finish_guest_thread(
     exit_code: u32,
 ) needs { RunnerHostServices } {
     let cleanup_events: Option<(u64, u64)> = .None
+    let exited_tid: Option<u32> = .None
+    let remove_handle_tid = false
     std.sync.Shared.with_mutex(h.meta) { mut m =>
         if m.threads.get_cloned(handle) is .Some(info) {
+            exited_tid = .Some(info.tid)
             if info.closed {
+                remove_handle_tid = true
                 cleanup_events = .Some((info.done_event, info.resume_event))
                 let _ = m.threads.remove(handle)
             } else {
@@ -1239,6 +1330,18 @@ priv fn finish_guest_thread(
                 ni.exit_code = exit_code
                 m.threads.insert(handle, ni)
             }
+        }
+    }
+    if remove_handle_tid || exited_tid.is_some() {
+        if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+            if remove_handle_tid {
+                win32_kernel32.unregister_thread_handle_tid(mut k32, handle)
+            }
+            if exited_tid is .Some(t) {
+                win32_kernel32.unregister_snapshot_thread(mut k32, t)
+                win32_kernel32.clear_thread_apcs(mut k32, t)
+            }
+            put_slot_mt(h, SLOT_K32, h.k32, move k32)
         }
     }
     if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {

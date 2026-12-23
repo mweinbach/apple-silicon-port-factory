@@ -22,12 +22,26 @@ pub struct RunnerEnv {
     pub child_process: bool = false
     pub aot_dir: Option<str> = .None
     pub aot_fallback_dir: Option<str> = .None
+    pub aot_threads: Option<u32> = .None
+    pub aot_strict: Option<str> = .None
+    pub aot_skip: Option<str> = .None
+    pub aot_no_link: bool = false
+    pub aot_verify: bool = false
+    pub aot_pcmap: bool = false
+    pub interp_loops: bool = false
+    pub num_cpus: Option<u32> = .None
+    pub cpu_max_cores: Option<u32> = .None
+    pub cpu_mode: Option<str> = .None
     pub bundle_contents: Option<str> = .None
     pub fail_on_unimpl_op: Option<bool> = .None
     pub report_json: Option<str> = .None
     pub builtin_overrides: Option<str> = .None
     pub repo_root: Option<str> = .None
     pub pso_cache_root: Option<str> = .None
+    pub steam_app_id: Option<str> = .None
+    pub steam_client_dylib: Option<str> = .None
+    pub steam_library_path: Option<str> = .None
+    pub steam_native: Option<str> = .None
 }
 
 priv fn read_opt_env(name: str) -> Option<str> needs { std.sys.Env } {
@@ -35,6 +49,16 @@ priv fn read_opt_env(name: str) -> Option<str> needs { std.sys.Env } {
         let t = v.trim()
         if !t.is_empty() {
             return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn read_opt_env_u32(name: str) -> Option<u32> needs { std.sys.Env } {
+    if read_opt_env(name) is .Some(v) {
+        let parsed: Option<u64> = try std.num.parse_u64(v)
+        if parsed is .Some(n) && n > 0u64 {
+            return .Some(if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() })
         }
     }
     .None
@@ -86,6 +110,22 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         .None => read_opt_env("AW2_DLL_AOT_DIR")
     }
     let aot_fallback_dir = read_opt_env("PORT_AOT_FALLBACK_DIR")
+    let aot_no_link = match read_opt_env("PORT_AOT_NO_LINK") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    let aot_verify = match read_opt_env("PORT_AOT_VERIFY") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    let aot_pcmap = match read_opt_env("PORT_AOT_PCMAP") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
+    let interp_loops = match read_opt_env("PORT_INTERP_LOOPS") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
+    }
     let fail_unimpl: Option<bool> = match read_opt_env("PORT_FAIL_ON_UNIMPL_OP") {
         .Some(v) => parse_env_bool(v)
         .None => .None
@@ -108,12 +148,29 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         child_process
         aot_dir
         aot_fallback_dir
+        aot_threads: read_opt_env_u32("PORT_AOT_THREADS")
+        aot_strict: read_opt_env("PORT_AOT_STRICT")
+        aot_skip: read_opt_env("PORT_AOT_SKIP")
+        aot_no_link
+        aot_verify
+        aot_pcmap
+        interp_loops
+        num_cpus: read_opt_env_u32("PORT_NUM_CPUS")
+        cpu_max_cores: read_opt_env_u32("PORT_CPU_MAX_CORES")
+        cpu_mode: read_opt_env("PORT_CPU_MODE")
         bundle_contents: .None
         fail_on_unimpl_op: fail_unimpl
         report_json: read_opt_env("PORT_REPORT_JSON")
         builtin_overrides: read_opt_env("PORT_BUILTIN_OVERRIDES")
         repo_root: read_opt_env("PORT_REPO_ROOT")
         pso_cache_root: d3d12_pipeline.default_pso_cache_root()
+        steam_app_id: match read_opt_env("STEAM_APPID") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("SteamAppId")
+        }
+        steam_client_dylib: read_opt_env("PORT_STEAMCLIENT_DYLIB")
+        steam_library_path: read_opt_env("STEAM_LIBRARY_PATH")
+        steam_native: read_opt_env("PORT_STEAM_NATIVE")
     }
 }
 
@@ -322,10 +379,10 @@ pub fn emit_stderr(text: str) needs { OutputSink } {
     OutputSink.write_stderr(bytes)
 }
 
-/// Write a UTF-8 line (with trailing `\n`) to `OutputSink` stderr.
+/// Write a UTF-8 line (with trailing `\n`) to `OutputSink` stderr in a single
+/// call so concurrent worker lines cannot interleave before their newline.
 pub fn emit_stderr_line(text: str) needs { OutputSink } {
-    emit_stderr(text)
-    emit_stderr("\n")
+    emit_stderr("$text\n")
 }
 
 /// Log an informational line when `verbose` is enabled.
@@ -432,6 +489,7 @@ priv fn run_args(
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
     win32_crypt32.Crypt32AppleFfi,
+    win32_steam.SteamBridgeSys,
     win32_audio.CoreAudioSys,
     port_zlib.Zlib,
     port_metal4.Metal4Ffi,

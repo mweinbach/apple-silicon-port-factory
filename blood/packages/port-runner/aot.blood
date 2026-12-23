@@ -31,9 +31,62 @@ priv const SAOT_OFF_GOT_COUNT: u64 = 112u64
 priv const SAOT_ENTRY_STRIDE: u64 = factory_bundle.STATIC_AOT_ENTRY_BYTES
 priv const SAOT_FALLBACK_HOOK_SPAN: u32 = 512u32
 
+priv const AOT_STRICT_OFF: u8 = 0u8
+priv const AOT_STRICT_REPORT: u8 = 1u8
+priv const AOT_STRICT_FAIL: u8 = 2u8
+
+priv fn parse_aot_strict_mode(raw: Option<str>) -> u8 {
+    match raw {
+        .None => AOT_STRICT_OFF
+        .Some(s) => match port_manifest.to_ascii_lower(s.trim()) {
+            "report" => AOT_STRICT_REPORT
+            "fail" => AOT_STRICT_FAIL
+            _ => AOT_STRICT_OFF
+        }
+    }
+}
+
+priv fn parse_aot_skip_stems(raw: Option<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let .Some(s) = raw else { return out }
+    let parts = s.split(",")
+    for p in parts {
+        let norm = x86_aot_cache.normalize_module_name(p.trim())
+        if !norm.is_empty() {
+            let _ = out.insert(norm)
+        }
+    }
+    out
+}
+
+priv fn module_stem_lower(mod_name_norm: str) -> str {
+    let n = mod_name_norm.len()
+    let i = n
+    while i > 0u64 {
+        let b = mod_name_norm.byte(i - 1u64)
+        if b == '.' {
+            return mod_name_norm[0u64..i - 1u64].clone()
+        }
+        if b == '/' || b == '\\' {
+            break
+        }
+        i -= 1u64
+    }
+    mod_name_norm.clone()
+}
+
+priv fn should_skip_aot_module(skip_stems: Set<str>, mod_name_norm: str) -> bool {
+    if skip_stems.is_empty() {
+        return false
+    }
+    skip_stems.contains(mod_name_norm) || skip_stems.contains(module_stem_lower(mod_name_norm))
+}
+
 /// Build `x86_aot_cache.PrewarmOptions` tuned for `port-runner`.
 /// `max_blocks == 0` selects `AOT_UNBOUNDED_MAX_BLOCKS` (`4_000_000`).
-priv fn runner_prewarm_opts(max_blocks_opt: Option<u64>) -> x86_aot_cache.PrewarmOptions {
+/// Leaves `ro_base`/`ro_end` at `(0, 0)` so keys stay 100% compatible with
+/// `port-factory`'s shared `runner_aot_jit_opts()`.
+priv fn runner_prewarm_opts(max_blocks_opt: Option<u64>, threads: u32) -> x86_aot_cache.PrewarmOptions {
     let opts = x86_aot_cache.PrewarmOptions.default()
     opts.jit = x86_aot_cache.runner_aot_jit_opts()
     let cap_blocks = match max_blocks_opt {
@@ -43,6 +96,7 @@ priv fn runner_prewarm_opts(max_blocks_opt: Option<u64>) -> x86_aot_cache.Prewar
     }
     opts.max_blocks = cap_blocks
     opts.max_host_code_bytes = std.num.min(AOT_DEFAULT_MAX_HOST_BYTES, aot_format.MAX_CODE)
+    opts.threads = x86_aot_cache.clamp_prewarm_threads(threads)
     opts
 }
 
@@ -161,8 +215,15 @@ priv fn prewarm_mapped_modules(
     mapper: port_mapper.ImageMapper,
     aot_dir: str,
     max_blocks_opt: Option<u64>,
+    threads: u32,
+    aot_mode: u8,
+    skip_stems: Set<str>,
+    aot_pcmap: bool,
     verbose: bool,
-) -> (u8, str) needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
+) -> (u8, str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys, OutputSink } {
+    if aot_pcmap && verbose {
+        emit_stderr_line("[aot] note: --aot-pcmap enabled (sidecar emission not yet provided by x86-aot-cache)")
+    }
     let store = match (try x86_aot_cache.AotStore.with_limit(aot_dir, AOT_STORE_MAX_BYTES)) {
         .Ok(s) => s
         .Err(e) => {
@@ -170,7 +231,7 @@ priv fn prewarm_mapped_modules(
             return (EXIT_ERROR, "aot-dir error")
         }
     }
-    let opts = runner_prewarm_opts(max_blocks_opt)
+    let eff_threads = x86_aot_cache.clamp_prewarm_threads(threads)
     let mods = mapper.modules()
     let total_mods: u64 = 0u64
     let total_blocks: u64 = 0u64
@@ -183,6 +244,10 @@ priv fn prewarm_mapped_modules(
             continue
         }
         let mod_name = x86_aot_cache.normalize_module_name(lm.name)
+        if should_skip_aot_module(skip_stems, mod_name) {
+            log_verbose(verbose, "[aot] skip $mod_name (PORT_AOT_SKIP)")
+            continue
+        }
         let mod_base = lm.mapped_base()
         let snap = match (try mapper.snapshot_module_bytes(i)) {
             .Ok(b) => move b
@@ -192,7 +257,20 @@ priv fn prewarm_mapped_modules(
                 continue
             }
         }
-        match move (try x86_aot_cache.prewarm_pe_bytes(mod_name, snap.view_of(), .Mapped, .Some(mod_base), [], opts)) {
+        let opts = runner_prewarm_opts(max_blocks_opt, eff_threads)
+        if (try x86_aot_cache.module_key_for_mapped_pe(snap.view_of(), mod_base, opts.jit, .Base, 0u64, .None)) is .Ok(pkey) {
+            if (try x86_aot_cache.profile_path_for(aot_dir, mod_name, pkey.image_hash)) is .Ok(ppath) {
+                if (try x86_aot_cache.try_load_profile_tsv(ppath)) is .Ok(prof) && !prof.is_empty() {
+                    opts.profile_roots = prof.sorted_rvas()
+                }
+            }
+        }
+        let pw_res = if eff_threads > 1u32 {
+            try x86_aot_cache.prewarm_pe_bytes_parallel(mod_name, snap.view_of(), .Mapped, .Some(mod_base), [], opts)
+        } else {
+            try x86_aot_cache.prewarm_pe_bytes(mod_name, snap.view_of(), .Mapped, .Some(mod_base), [], opts)
+        }
+        match move pw_res {
             .Err(e) => {
                 failed_mods += 1u64
                 emit_stderr_line("[aot] warn $mod_name: prewarm failed: ${e.message()}")
@@ -226,7 +304,14 @@ priv fn prewarm_mapped_modules(
             }
         }
     }
-    emit_stderr_line("[aot] prewarm complete: modules=$total_mods failed=$failed_mods blocks=$total_blocks bytes=$total_bytes dir=$aot_dir")
+    if aot_mode == 2u8 {
+        let _ = (try x86_aot_cache.sweep_cache_dir(
+            aot_dir,
+            x86_aot_cache.DEFAULT_LRU_MAX_BYTES,
+            x86_aot_cache.DEFAULT_LRU_MAX_AGE_SECS,
+        )).is_ok()
+    }
+    emit_stderr_line("[aot] prewarm complete: modules=$total_mods failed=$failed_mods blocks=$total_blocks bytes=$total_bytes threads=$eff_threads dir=$aot_dir")
     if total_mods == 0u64 && failed_mods > 0u64 {
         (EXIT_ERROR, "prewarm-aot failed")
     } else {
@@ -242,8 +327,9 @@ priv fn emit_static_o_mapped_modules(
     out_dir: str,
     platform: factory_bundle.Platform,
     max_blocks_opt: Option<u64>,
+    threads: u32,
     verbose: bool,
-) -> (u8, str) needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
+) -> (u8, str) needs { std.sys.Fs, std.tasks.Tasks, port_guest_mem.GuestMemSys, OutputSink } {
     if out_dir.is_empty() || str_contains_nul(out_dir) {
         emit_stderr_line("error: invalid --emit-static-o directory")
         return (EXIT_USAGE, "invalid --emit-static-o")
@@ -252,7 +338,8 @@ priv fn emit_static_o_mapped_modules(
         emit_stderr_line("error: failed to create '$out_dir': ${e.kind}")
         return (EXIT_ERROR, "emit-static-o mkdir error")
     }
-    let opts = runner_prewarm_opts(max_blocks_opt)
+    let eff_threads = x86_aot_cache.clamp_prewarm_threads(threads)
+    let cg128 = x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts(), 0u64)
     let all_hooks = collect_mapper_hook_vas(mapper)
     let used_stems: Set<str> = Set.new()
     let mods = mapper.modules()
@@ -277,7 +364,13 @@ priv fn emit_static_o_mapped_modules(
                 continue
             }
         }
-        match move (try x86_aot_cache.prewarm_pe_bytes(mod_name, snap.view_of(), .Mapped, .Some(mod_base), [], opts)) {
+        let opts = runner_prewarm_opts(max_blocks_opt, eff_threads)
+        let pw_res = if eff_threads > 1u32 {
+            try x86_aot_cache.prewarm_pe_bytes_parallel(mod_name, snap.view_of(), .Mapped, .Some(mod_base), [], opts)
+        } else {
+            try x86_aot_cache.prewarm_pe_bytes(mod_name, snap.view_of(), .Mapped, .Some(mod_base), [], opts)
+        }
+        match move pw_res {
             .Err(e) => {
                 failed_mods += 1u64
                 emit_stderr_line("[aot] warn $mod_name: prewarm failed: ${e.message()}")
@@ -293,6 +386,7 @@ priv fn emit_static_o_mapped_modules(
                     platform
                     chain_entry_offset: factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET
                     skip_hook_vas: collect_hooks_in_module(all_hooks.view_of(), mod_base, mod_size)
+                    codegen_hash_hi: cg128[1]
                 }
                 match move (try factory_bundle.emit_static_aot_object(res.name, res.key, res.image, emit_opts)) {
                     .Err(be) => {
@@ -333,9 +427,15 @@ priv struct AotRuntime {
     disk_enabled: bool
     aot_only: bool
     aot_mode: u8
+    strict_mode: u8
+    no_link: bool
+    verify: bool
+    session_active: bool
     aot_dir: Option<str>
     aot_fallback_dir: Option<str>
     bundle_contents: Option<str>
+    skip_stems: Set<str>
+    missed_mods: Vec<str>
     static_dylibs_loaded: bool
     loaded_keys: Set<str>
     loaded_images: Vec<x86_aot_cache.LoadedAot>
@@ -349,6 +449,11 @@ priv fn new_aot_runtime(
     disk_enabled: bool,
     aot_only: bool,
     aot_mode: u8,
+    strict_mode: u8,
+    no_link: bool,
+    verify: bool,
+    session_active: bool,
+    move skip_stems: Set<str>,
     aot_dir: Option<str>,
     aot_fallback_dir: Option<str>,
     bundle_contents: Option<str>,
@@ -358,9 +463,15 @@ priv fn new_aot_runtime(
         disk_enabled
         aot_only
         aot_mode
+        strict_mode
+        no_link
+        verify
+        session_active
         aot_dir: aot_dir.clone()
         aot_fallback_dir: aot_fallback_dir.clone()
         bundle_contents: bundle_contents.clone()
+        skip_stems: move skip_stems
+        missed_mods: []
         static_dylibs_loaded: false
         loaded_keys: Set.new()
         loaded_images: []
@@ -530,14 +641,18 @@ priv fn try_read_static_aot_desc_blocks(
 priv fn try_collect_static_aot_blocks(
     mod_name_norm: str,
     key: aot_format.AotKey,
+    cg128: [u64; 2],
     mod_hooks: [u64],
 ) -> Option<Vec<(u64, x86_jit_exec.AotBlockEntry)>> needs { port_guest_mem.GuestMemSys } {
+    if key.codegen_hash != cg128[0] {
+        return .None
+    }
     let count = port_guest_mem.static_aot_count()
     let i: u32 = 0u32
     while i < count {
         let desc = port_guest_mem.static_aot_get(i)
         i += 1u32
-        if try_read_static_aot_desc_blocks(desc, mod_name_norm, key, 0u64, mod_hooks) is .Some(items) {
+        if try_read_static_aot_desc_blocks(desc, mod_name_norm, key, cg128[1], mod_hooks) is .Some(items) {
             return .Some(move items)
         }
     }
@@ -549,19 +664,13 @@ priv fn try_load_disk_aot_image(
     mod_name: str,
     key: aot_format.AotKey,
     mod_hooks: [u64],
+    no_link: bool,
+    verify: bool,
     verbose: bool,
 ) -> Option<x86_aot_cache.LoadedAot> needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
     let .Ok(store) = try x86_aot_cache.AotStore.with_limit(dir, AOT_STORE_MAX_BYTES) else {
         return .None
     }
-    let rt_opt: Option<x86_aot_cache.RuntimeAot> = match (try store.try_load_for_runtime(mod_name, key)) {
-        .Ok(opt) => opt
-        .Err(e) => {
-            log_verbose(verbose, "[aot] cache read skipped for $mod_name in '$dir': ${e.message()}")
-            .None
-        }
-    }
-    let .Some(rt) = move rt_opt else { return .None }
     let lopts = x86_aot_cache.LoaderOptions.default()
     lopts.chain_entry_offset = factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET
     let skip_hooks: Vec<u64> = Vec.with_capacity(mod_hooks.len())
@@ -569,10 +678,37 @@ priv fn try_load_disk_aot_image(
         skip_hooks.push(va)
     }
     lopts.skip_hook_vas = move skip_hooks
-    match (try x86_aot_cache.load_runtime(rt, x86_aot_cache.StubBindings.empty(), lopts)) {
-        .Ok(loaded) => .Some(move loaded)
+    if !no_link {
+        return match (try store.try_load_mapped_into_jit(mod_name, key, x86_aot_cache.StubBindings.empty(), lopts)) {
+            .Ok(.Some(loaded)) => {
+                if verify && verbose {
+                    emit_stderr_line("[aot] verified mmap load for $mod_name from '$dir'")
+                }
+                .Some(move loaded)
+            }
+            .Ok(.None) => .None
+            .Err(e) => {
+                log_verbose(verbose || verify, "[aot] cache mmap load skipped for $mod_name in '$dir': ${e.message()}")
+                .None
+            }
+        }
+    }
+    let rt_opt: Option<x86_aot_cache.RuntimeAot> = match (try store.try_load_for_runtime(mod_name, key)) {
+        .Ok(opt) => opt
         .Err(e) => {
-            log_verbose(verbose, "[aot] load_runtime skipped for $mod_name: ${e.message()}")
+            log_verbose(verbose || verify, "[aot] cache read skipped for $mod_name in '$dir': ${e.message()}")
+            .None
+        }
+    }
+    let .Some(rt) = move rt_opt else { return .None }
+    rt.decoded.image.links = []
+    match (try x86_aot_cache.load_runtime(rt, x86_aot_cache.StubBindings.empty(), lopts)) {
+        .Ok(loaded) => {
+            log_verbose(verbose || verify, "[aot] loaded $mod_name with PORT_AOT_NO_LINK=1 (intra-module links skipped)")
+            .Some(move loaded)
+        }
+        .Err(e) => {
+            log_verbose(verbose || verify, "[aot] load_runtime skipped for $mod_name: ${e.message()}")
             .None
         }
     }
@@ -584,12 +720,12 @@ priv fn load_aot_for_runner_modules(
     verbose: bool,
     log_summary: bool,
 ) needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
-    let (enabled, disk_enabled, aot_dir, fb_dir, bundle_opt, need_dlopen) = std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
+    let (enabled, disk_enabled, no_link, verify, skip_stems, aot_dir, fb_dir, bundle_opt, need_dlopen) = std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
         let nd = rt.enabled && !rt.static_dylibs_loaded && rt.bundle_contents.is_some()
         if nd {
             rt.static_dylibs_loaded = true
         }
-        (rt.enabled, rt.disk_enabled, rt.aot_dir.clone(), rt.aot_fallback_dir.clone(), rt.bundle_contents.clone(), nd)
+        (rt.enabled, rt.disk_enabled, rt.no_link, rt.verify, rt.skip_stems.clone(), rt.aot_dir.clone(), rt.aot_fallback_dir.clone(), rt.bundle_contents.clone(), nd)
     }
     if !enabled {
         return
@@ -619,11 +755,18 @@ priv fn load_aot_for_runner_modules(
     }
     let all_hooks = std.sync.Shared.with_mutex(h.meta) { mut m => m.hook_vas.clone() }
     let jit_opts = x86_aot_cache.runner_aot_jit_opts()
+    let cg128 = x86_aot_cache.compute_codegen_hash_128(jit_opts, 0u64)
+    h.aot_table.set_defer_publish(true)
+    defer h.aot_table.publish()
     for entry in mods {
         let mod_idx = entry.0
         let mod_name = x86_aot_cache.normalize_module_name(entry.1)
         let mod_base = entry.2
         let mod_size = entry.3
+        if should_skip_aot_module(skip_stems, mod_name) {
+            log_verbose(verbose, "[aot] skip $mod_name (PORT_AOT_SKIP)")
+            continue
+        }
         let key_tag = "$mod_name@${win32_abi_core.format_hex_u64(mod_base)}"
         let already = std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
             !rt.loaded_keys.insert(key_tag.clone())
@@ -646,7 +789,7 @@ priv fn load_aot_for_runner_modules(
 
         // 1. Prefer statically linked / signed `libaot_*.dylib` descriptor (zero MAP_JIT;
         //    stays enabled even when `PORT_CHILD_PROCESS=1` disables disk AOT).
-        if try_collect_static_aot_blocks(mod_name, key, mod_hooks.view_of()) is .Some(items) {
+        if try_collect_static_aot_blocks(mod_name, key, cg128, mod_hooks.view_of()) is .Some(items) {
             let added = h.aot_table.insert_batch(items.view_of())
             if added > 0u64 {
                 std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
@@ -654,17 +797,20 @@ priv fn load_aot_for_runner_modules(
                     rt.total_blocks += added
                 }
                 log_verbose(verbose, "[aot] attached static $mod_name blocks=$added")
+                continue
             }
-            continue
         }
 
         if !disk_enabled {
+            std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
+                rt.missed_mods.push(mod_name.clone())
+            }
             continue
         }
 
         // 2. Fall back to primary writable `PORT_AOT_DIR`, then read-only `PORT_AOT_FALLBACK_DIR`.
         let loaded_opt: Option<x86_aot_cache.LoadedAot> = if aot_dir is .Some(d) {
-            try_load_disk_aot_image(d, mod_name, key, mod_hooks.view_of(), verbose)
+            try_load_disk_aot_image(d, mod_name, key, mod_hooks.view_of(), no_link, verify, verbose)
         } else {
             .None
         }
@@ -672,10 +818,11 @@ priv fn load_aot_for_runner_modules(
             if fb_dir is .Some(fd) {
                 let same_as_primary = if aot_dir is .Some(pd) { pd == fd } else { false }
                 if !same_as_primary {
-                    loaded_opt = try_load_disk_aot_image(fd, mod_name, key, mod_hooks.view_of(), verbose)
+                    loaded_opt = try_load_disk_aot_image(fd, mod_name, key, mod_hooks.view_of(), no_link, verify, verbose)
                 }
             }
         }
+        let attached = false
         if loaded_opt is .Some(loaded) {
             let bc = loaded.block_count()
             let items: Vec<(u64, x86_jit_exec.AotBlockEntry)> = Vec.with_capacity(bc)
@@ -699,9 +846,15 @@ priv fn load_aot_for_runner_modules(
                     rt.disk_mods += 1u64
                     rt.total_blocks += added
                 }
+                attached = true
                 log_verbose(verbose, "[aot] attached disk $mod_name blocks=$added")
             } else {
                 let _ = (try loaded.destroy()).is_ok()
+            }
+        }
+        if !attached {
+            std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
+                rt.missed_mods.push(mod_name.clone())
             }
         }
     }
@@ -713,10 +866,90 @@ priv fn load_aot_for_runner_modules(
     }
 }
 
+priv fn check_aot_strict_after_load(h: RunnerHandle) -> Option<str> needs { OutputSink } {
+    let (strict_mode, missed) = std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
+        (rt.strict_mode, rt.missed_mods.clone())
+    }
+    if strict_mode == AOT_STRICT_OFF || missed.is_empty() {
+        return .None
+    }
+    let joined = std.text.join(missed, ", ")
+    if strict_mode == AOT_STRICT_FAIL {
+        let msg = "aot strict fail: missed ${missed.len()} module(s): $joined"
+        emit_stderr_line("[aot] $msg")
+        return .Some(move msg)
+    }
+    emit_stderr_line("[aot] strict report: missed ${missed.len()} module(s): $joined")
+    .None
+}
+
+priv fn finalize_aot_session_clean(h: RunnerHandle) needs { std.sys.Fs, std.sys.Clock, port_guest_mem.GuestMemSys } {
+    let dir_opt: Option<str> = std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
+        if rt.session_active {
+            rt.session_active = false
+            rt.aot_dir.clone()
+        } else {
+            .None
+        }
+    }
+    if dir_opt is .Some(dir) {
+        let _ = (try x86_aot_cache.session_end_clean(dir)).is_ok()
+        let _ = (try x86_aot_cache.sweep_cache_dir(
+            dir,
+            x86_aot_cache.DEFAULT_LRU_MAX_BYTES,
+            x86_aot_cache.DEFAULT_LRU_MAX_AGE_SECS,
+        )).is_ok()
+    }
+}
+
+/// Atomically materialize minimal core builtin PE32+ files under
+/// `<drive_c>/Windows/System32/` only when absent (never overwriting existing
+/// files, and silently skipping read-only roots).
+priv fn materialize_core_system32_pes(drive_c: str, verbose: bool) needs { std.sys.Fs, std.sys.Clock, port_guest_mem.GuestMemSys, OutputSink } {
+    let sys32 = std.path.join(drive_c, "Windows/System32")
+    if (try std.sys.Fs.make_dir_all(sys32)) is .Err(_) {
+        return
+    }
+    let core: [str; 6] = [
+        "ntdll.dll",
+        "kernel32.dll",
+        "kernelbase.dll",
+        "user32.dll",
+        "advapi32.dll",
+        "ucrtbase.dll",
+    ]
+    let tid = port_guest_mem.thr_self_id()
+    for dll in core {
+        let dst = std.path.join(sys32, dll)
+        if (try std.sys.Fs.lstat(dst)).is_ok() {
+            continue
+        }
+        let .Ok(built) = try port_builtin_pe.build(dll, 0x0000_0001_8000_0000u64, []) else {
+            continue
+        }
+        let built_len = built.bytes.len()
+        let ts = std.sys.Clock.now()
+        let tmp = std.path.join(sys32, ".tmp-$dll-$tid-$ts")
+        if (try std.sys.Fs.write(tmp, built.bytes)).is_ok() {
+            if (try std.sys.Fs.lstat(dst)).is_ok() {
+                let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+            } else if (try std.sys.Fs.rename(tmp, dst)).is_err() {
+                let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+            } else {
+                log_verbose(verbose, "materialized System32/$dll ($built_len bytes)")
+            }
+        } else {
+            let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+            return
+        }
+    }
+}
+
 priv fn destroy_runner_aot(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
-    // Clear the shared lookup table first so no thread can ever fetch a pointer
-    // into an unmapped `LoadedAot` arena.
+    // Clear the shared lookup table and dispose `ProbeTab` before unmapping any
+    // `LoadedAot` arena.
     h.aot_table.clear()
+    let _ = h.aot_table.dispose_probe_tab()
     let imgs = std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
         rt.enabled = false
         std.mem.take(mut rt.loaded_images)

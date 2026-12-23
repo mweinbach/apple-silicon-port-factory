@@ -916,6 +916,8 @@ priv linear struct ExtStates {
     crypt_extra: std.sync.Shared<std.sync.Mutex<LazySlot<win32_crypt_extra.CryptExtraState>>>
     cabinet: std.sync.Shared<std.sync.Mutex<LazySlot<win32_cabinet.CabinetState>>>
     net: std.sync.Shared<std.sync.Mutex<LazySlot<win32_net.NetState>>>
+    wldap32: std.sync.Shared<std.sync.Mutex<LazySlot<win32_wldap32.WldapState>>>
+    steam: std.sync.Shared<std.sync.Mutex<LazySlot<win32_steam.SteamState>>>
     dbghelp: std.sync.Shared<std.sync.Mutex<LazySlot<win32_dbghelp_imm.DbgImmState>>>
     setupapi: std.sync.Shared<std.sync.Mutex<LazySlot<win32_setupapi.SetupApiState>>>
     system_misc: std.sync.Shared<std.sync.Mutex<LazySlot<win32_system_misc.SystemMiscState>>>
@@ -960,6 +962,8 @@ priv fn new_ext_states(
         crypt_extra: std.sync.Shared.new_mutex(.Uninit)
         cabinet: std.sync.Shared.new_mutex(.Uninit)
         net: std.sync.Shared.new_mutex(.Uninit)
+        wldap32: std.sync.Shared.new_mutex(.Uninit)
+        steam: std.sync.Shared.new_mutex(.Uninit)
         dbghelp: std.sync.Shared.new_mutex(.Uninit)
         setupapi: std.sync.Shared.new_mutex(.Uninit)
         system_misc: std.sync.Shared.new_mutex(.Uninit)
@@ -999,6 +1003,8 @@ priv fn share_ext_states(e: ExtStates) -> ExtStates {
         crypt_extra: std.sync.Shared.share(e.crypt_extra)
         cabinet: std.sync.Shared.share(e.cabinet)
         net: std.sync.Shared.share(e.net)
+        wldap32: std.sync.Shared.share(e.wldap32)
+        steam: std.sync.Shared.share(e.steam)
         dbghelp: std.sync.Shared.share(e.dbghelp)
         setupapi: std.sync.Shared.share(e.setupapi)
         system_misc: std.sync.Shared.share(e.system_misc)
@@ -1030,7 +1036,7 @@ priv fn share_ext_states(e: ExtStates) -> ExtStates {
 priv fn close_ext_states(move e: ExtStates) {
     let ExtStates {
         shell_misc, msi, bcrypt, vcomp, msvcp, crypt32, crypt_extra, cabinet,
-        net, dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2,
+        net, wldap32, steam, dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2,
         d3dx, gpu_vendor, gdiplus, media_extra, input, dinput, xaudio2,
         dsound, audio, audio_com, dxgi, d3d12, d3d11, vulkan, d3d9, opengl32, fence_waits, stage_cache,
     } = e
@@ -1059,6 +1065,8 @@ priv fn close_ext_states(move e: ExtStates) {
     std.sync.Shared.release_mutex(move system_misc)
     std.sync.Shared.release_mutex(move setupapi)
     std.sync.Shared.release_mutex(move dbghelp)
+    std.sync.Shared.release_mutex(move steam)
+    std.sync.Shared.release_mutex(move wldap32)
     std.sync.Shared.release_mutex(move net)
     std.sync.Shared.release_mutex(move cabinet)
     std.sync.Shared.release_mutex(move crypt_extra)
@@ -1196,6 +1204,8 @@ priv fn destroy_ext_states(
     port_guest_mem.GuestMemSys,
     port_metal4.Metal4Ffi,
     win32_bcrypt.BcryptAppleFfi,
+    win32_crypt32.Crypt32AppleFfi,
+    win32_steam.SteamBridgeSys,
     win32_audio.CoreAudioSys,
     std.sys.Fs,
 } {
@@ -1281,9 +1291,11 @@ priv fn destroy_ext_states(
     if take_lazy_opt(e.system_misc) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.setupapi) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.dbghelp) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.steam) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.wldap32) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.net) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.cabinet) is .Some(st) { st.destroy() }
-    if take_lazy_opt(e.crypt_extra) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.crypt_extra) is .Some(st) { st.destroy_with_tls() }
     if take_lazy_opt(e.crypt32) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.msvcp) is .Some(st) { st.destroy() }
     std.sync.Shared.with_mutex(e.vcomp) { mut st =>
@@ -1640,6 +1652,31 @@ priv layer RunnerShellHostHook(
     }
 }
 
+priv layer SteamSnapshotEnv(move vars: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for pair in vars {
+            if pair.0 == name {
+                return .Some(pair.1.clone())
+            }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for pair in vars {
+            if pair.0 == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(pair.1)
+                return .Some(move b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
 priv fn dispatch_ext_target(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -1898,6 +1935,39 @@ priv fn dispatch_ext_target(
                 win32_net.dispatch_net_id(mut st, va, rcx, rdx, r8, r9, rsp)
             }
             put_lazy(h.ext.net, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Wldap32(va) => {
+            let st = match take_lazy(h.ext.wldap32) {
+                .Ready(s) => move s
+                .Init => win32_wldap32.WldapState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-wldap32" })
+            }
+            let res = win32_wldap32.dispatch_va(mut st, va, rcx, rdx, r8, r9, rsp)
+            put_lazy(h.ext.wldap32, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Steam(va) => {
+            let st = match take_lazy(h.ext.steam) {
+                .Ready(s) => move s
+                .Init => {
+                    let s = win32_steam.SteamState.new()
+                    let app_id_opt = std.sync.Shared.with_mutex(h.meta) { mut m => m.steam_app_id }
+                    if app_id_opt is .Some(aid) && aid != 0u32 {
+                        s.set_app_id(aid)
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-steam" })
+            }
+            let senv = std.sync.Shared.with_mutex(h.meta) { mut m => m.steam_env.clone() }
+            let res = provide {
+                SteamSnapshotEnv(move senv),
+                win32_steam.ContextInitHook.Noop,
+            } {
+                win32_steam.dispatch_va(mut st, va, rcx, rdx, r8, r9, rsp)
+            }
+            put_lazy(h.ext.steam, move st)
             finish_opt_u64(h, target, res)
         }
         .DbghelpImm(va) => {

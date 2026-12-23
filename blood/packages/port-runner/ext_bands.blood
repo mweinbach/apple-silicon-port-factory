@@ -206,6 +206,11 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
                 return .Some(.ShellMisc(va))
             }
         }
+        0xFFFF_5354_4D00_0000u64 => {
+            if in_aligned_range(va, win32_steam.DISPATCH_BASE, win32_steam.DISPATCH_END, s) {
+                return .Some(.Steam(va))
+            }
+        }
         0xFFFF_5359_4D00_0000u64 => {
             if in_aligned_range(va, win32_system_misc.DISPATCH_BASE, win32_system_misc.EXPORT_DISPATCH_END, s)
                 || in_aligned_range(va, win32_system_misc.VTBL_IPROPERTYSTORE_BASE, win32_system_misc.VTBL_IPROPERTYSTORE_BASE + win32_system_misc.IPROPERTYSTORE_VTABLE_SLOTS.to_u64() * s, s)
@@ -227,6 +232,11 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
         0xFFFF_5744_5800_0000u64 => {
             if in_aligned_range(va, win32_dxgi.DISPATCH_BASE, win32_dxgi.DISPATCH_END, s) {
                 return .Some(.Dxgi(va))
+            }
+        }
+        0xFFFF_574C_4400_0000u64 => {
+            if in_aligned_range(va, win32_wldap32.DISPATCH_BASE, win32_wldap32.DISPATCH_END, s) {
+                return .Some(.Wldap32(va))
             }
         }
         0xFFFF_5841_3200_0000u64 => {
@@ -305,6 +315,18 @@ priv fn ext_dispatch_target_label(target: DispatchTarget) -> str {
                 return "net!${win32_net.NET_EXPORT_NAMES[i]}"
             }
             fmt_pkg_va("winhttp.dll", va)
+        }
+        .Wldap32(va) => {
+            if band_slot(va, win32_wldap32.DISPATCH_BASE, win32_wldap32.EXPORT_COUNT) is .Some(i) {
+                return "wldap32.dll!${win32_wldap32.WLDAP32_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("wldap32.dll", va)
+        }
+        .Steam(va) => {
+            if band_slot(va, win32_steam.DISPATCH_BASE, win32_steam.EXPORT_COUNT) is .Some(i) {
+                return "steam_api64.dll!${win32_steam.STEAM_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("steam_api64.dll", va)
         }
         .DbghelpImm(va) => {
             if band_slot(va, win32_dbghelp_imm.DISPATCH_BASE, win32_dbghelp_imm.TOTAL_EXPORT_COUNT) is .Some(i) {
@@ -495,6 +517,10 @@ priv fn register_ext_builtin_bands(
     win32_cabinet.register_all_exports(mut reg)
     // 17. win32-net (winhttp + wininet + dnsapi)
     win32_net.register_exports(mut reg)
+    // 17b. win32-wldap32 (wldap32: 245 named + 245 exact fixed ordinals)
+    win32_wldap32.register_exports(mut reg)
+    // 17c. win32-steam (steam_api64 + steam_api alias: 77 named exports)
+    win32_steam.register_exports(mut reg)
     // 18. win32-dbghelp-imm (dbghelp + imm32 + powrprof + wtsapi32)
     let _ = win32_dbghelp_imm.register_exports(mut reg)
     // 19. win32-setupapi (setupapi + cfgmgr32)
@@ -685,6 +711,22 @@ priv fn append_ext_mapper_exports(
         append_builtin_export(mut lists, exp.dll(), port_builtin_pe.ImageExport.code(exp.name(), win32_net.DISPATCH_BASE + i * s))
     }
 
+    // 17b. win32-wldap32 (245 named + 245 exact fixed ordinals)
+    for ord_ent in win32_wldap32.export_ordinals() {
+        append_builtin_export(
+            mut lists,
+            win32_wldap32.DLL_NAME,
+            port_builtin_pe.ImageExport.code_with_ordinals(
+                .Some(ord_ent.name.clone()),
+                [ord_ent.ordinal],
+                win32_wldap32.DISPATCH_BASE + ord_ent.id.to_u64() * s,
+            ),
+        )
+    }
+
+    // 17c. win32-steam (steam_api64.dll; steam_api.dll canonicalizes to steam_api64.dll)
+    let _ = append_named_slice(mut lists, win32_steam.DLL_NAME, win32_steam.STEAM_EXPORT_NAMES, win32_steam.DISPATCH_BASE, 0u64, s)
+
     // 18. win32-dbghelp-imm
     for i in 0u64..win32_dbghelp_imm.TOTAL_EXPORT_COUNT {
         let .Some(dll) = win32_dbghelp_imm.dll_for_export_index(i) else { continue }
@@ -857,8 +899,15 @@ priv fn append_ext_mapper_exports(
 
     // 34. win32-dxgi
     let _ = append_named_slice(mut lists, "dxgi.dll", win32_dxgi.DXGI_EXPORT_NAMES, win32_dxgi.DISPATCH_BASE, 0u64, s)
-    // 35. win32-d3d12-com
-    let _ = append_named_slice(mut lists, "d3d12.dll", win32_d3d12_com.D3D12_EXPORT_NAMES, win32_d3d12_com.DISPATCH_BASE, 0u64, s)
+    // 35. win32-d3d12-com (preserve fixed ordinals #101 D3D12CreateDevice, #102 D3D12GetDebugInterface)
+    for i in 0u64..win32_d3d12_com.D3D12_EXPORT_COUNT {
+        let va = win32_d3d12_com.DISPATCH_BASE + i * s
+        let name = win32_d3d12_com.D3D12_EXPORT_NAMES[i]
+        match win32_d3d12_com.d3d12_ordinal_for_index(i) {
+            .Some(ord) => append_builtin_export(mut lists, "d3d12.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name), [ord], va))
+            .None => append_builtin_export(mut lists, "d3d12.dll", port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
     // 36. win32-d3d11
     let _ = append_named_slice(mut lists, "d3d11.dll", win32_d3d11.D3D11_EXPORT_NAMES, win32_d3d11.DISPATCH_BASE, 0u64, s)
     // 37. win32-vulkan
@@ -908,6 +957,8 @@ priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
     push_aligned_range(mut out, win32_msvcp.DISPATCH_BASE, win32_msvcp.DISPATCH_END, s)
     push_aligned_range(mut out, win32_msvcp.PMR_VTABLE_BASE, msvcp_pmr_end(), s)
     push_aligned_range(mut out, win32_net.DISPATCH_BASE, win32_net.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_wldap32.DISPATCH_BASE, win32_wldap32.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_steam.DISPATCH_BASE, win32_steam.DISPATCH_END, s)
     push_aligned_range(mut out, win32_setupapi.DISPATCH_BASE, win32_setupapi.DISPATCH_END, s)
     push_aligned_range(mut out, win32_shell_misc.DISPATCH_BASE, win32_shell_misc.DISPATCH_END, s)
     push_aligned_range(mut out, win32_shell_misc.DISPATCH_COM_BASE, win32_shell_misc.DISPATCH_COM_END, s)

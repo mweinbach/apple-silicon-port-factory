@@ -282,7 +282,7 @@ test "dispatch VA bands are strictly disjoint with zero collisions and resolve a
     assert sum.crt_entries == win32_crt.total_export_entries()
     assert sum.winmm_count == win32_winmm.WINMM_EXPORT_COUNT
     assert sum.uga_count == win32_user_gdi_advapi.EXPORT_COUNT
-    assert sum.ws2_direct_count == win32_ws2.DIRECT_EXPORT_COUNT
+    assert sum.ws2_direct_count == win32_ws2.ALL_DIRECT_EXPORT_COUNT
     assert sum.registry_count == win32_registry.REGISTRY_EXPORT_COUNT
     assert sum.com_shell_entries == win32_com_shell.COM_SHELL_TOTAL_EXPORT_COUNT.to_u64()
     assert sum.total_dlls == reg.dll_count()
@@ -398,6 +398,7 @@ test "synthetic PE32+ executes ExitProcess(42) and returns exit code 42" {
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -443,6 +444,7 @@ test "synthetic PE32+ calls ucrtbase!strlen then kernel32!ExitProcess" {
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -505,6 +507,7 @@ test "synthetic PE32+ ops-report --no-run and honest unimplemented import failur
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -552,6 +555,7 @@ test "synthetic PE32+ hardware SIGSEGV is caught cleanly by port_signals fault t
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -586,6 +590,7 @@ test "run_args handles help, version, usage error, report-json, and mapper share
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -846,6 +851,7 @@ test "mid-burst SIGSEGV preserves exact faulting RIP, registers, and step count"
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -985,6 +991,7 @@ test "guest DLL loading stays strictly inside VFS and rejects symlinks, search_p
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -1113,6 +1120,7 @@ test "synthetic PE32+ XMM0 dispatch (sqrt and VarI4FromR8) works in interp and -
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -1247,6 +1255,7 @@ test "prewarm-aot and aot-only round-trip on synthetic PE" {
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -1502,6 +1511,7 @@ test "PORT_CHILD_PROCESS=1 disables disk AOT reads and skips prewarm writes" {
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -1553,10 +1563,12 @@ test "secur32/sspicli SSPI mirrors, uxtheme #17 removal, strict builtin data RVA
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
         win32_window.WindowAppkitFfi,
+        OutputSink.Discard,
     } {
         let mcfg = port_mapper.MapperConfig.default()
         mcfg.strict_builtin_data_rva = true
@@ -1603,13 +1615,30 @@ test "secur32/sspicli SSPI mirrors, uxtheme #17 removal, strict builtin data RVA
         assert mapper.resolve_export(mapper.modules()[ux_idx].base, .Ordinal(win32_shell_misc.ORD_UXTHEME_NONAME_17))?.is_none()
         assert (try mapper.registry.resolve_ordinal(win32_shell_misc.DLL_UXTHEME, win32_shell_misc.ORD_UXTHEME_NONAME_17)) is .Ok(.WineStub { .. })
 
-        // Missing TSV warning fires loudly when explicit `repo_root` is set without TSVs.
+        // Missing TSV files in explicit `repo_root` silently fall back to embedded tables;
+        // a corrupt explicit override warns and still falls back cleanly.
         let empty_dir = std.r#test.TempDir.with_prefix("pr-notsv-")?
         defer { let _ = (try empty_dir.close()).is_ok() }
+        let emb_reg = win32_abi_core.DllRegistry.new()
+        let (emb_sum, _) = populate_dll_registry_with_tsv(mut emb_reg, 0u64, 0u64, .Some(empty_dir.path().clone()), false)?
+        assert emb_sum.forwards_rows == port_dll_tables.VERSIONED_FORWARDS_ROW_COUNT
+        assert emb_sum.wine_rows == port_dll_tables.WINE12_EXPORTS_ROW_COUNT
         let (ret_pe, _) = build_synthetic_pe([0xC3u8], [], [])
         let ret_path = std.path.join(empty_dir.path(), "ret.exe")
         let dc_path = std.path.join(empty_dir.path(), "dc")
         std.sys.Fs.write(ret_path, ret_pe)?
+        let ok_out = run_args(
+            ["--pe", ret_path.clone(), "--drive-c", dc_path.clone(), "--no-run"],
+            RunnerEnv { repo_root: .Some(empty_dir.path().clone()) },
+        )
+        assert ok_out.exit_code == EXIT_OK
+        assert !ok_out.stderr.contains("warning:")
+        let bad_fwd = std.path.join(empty_dir.path(), win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL)
+        let bad_wine = std.path.join(empty_dir.path(), win32_rt_base.DEFAULT_WINE_EXPORTS_REL)
+        std.sys.Fs.make_dir_all(path_dirname(bad_fwd))?
+        std.sys.Fs.make_dir_all(path_dirname(bad_wine))?
+        std.sys.write_text(bad_fwd, "bad\theader\n")?
+        std.sys.write_text(bad_wine, "bad\theader\n")?
         let warn_out = run_args(
             ["--pe", ret_path, "--drive-c", dc_path, "--no-run"],
             RunnerEnv { repo_root: .Some(empty_dir.path().clone()) },
@@ -1670,6 +1699,7 @@ test "DONT_RESOLVE_DLL_REFERENCES skips DllMain and builtin d3d12 beats bundled 
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         port_metal4.Metal4Ffi,
@@ -1750,5 +1780,190 @@ test "DONT_RESOLVE_DLL_REFERENCES skips DllMain and builtin d3d12 beats bundled 
             RunnerEnv { builtin_overrides: .Some("d3d12.dll=guest-only") },
         )
         assert out_guest.exit_code == 1u8
+    }
+}
+
+test "wave 3 DLL bands, fixed ordinals, ntdll SSN hooks, and BUILTIN_DLL_NAMES" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        OutputSink.Discard,
+    } {
+        for req in ["wldap32.dll", "steam_api64.dll", "wer.dll", "dxcore.dll", "avifil32.dll"] {
+            let found_req = false
+            for bi in BUILTIN_DLL_NAMES {
+                if bi == req { found_req = true }
+            }
+            assert found_req
+        }
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.stub_arch = .Arm64Dispatch
+        mcfg.ntdll_ssns = win32_ntdll.standard_win10_ssns()
+        let mapper = port_mapper.ImageMapper.new(move mcfg, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = (try mapper.unload_all()).is_ok() }
+        let _ = register_builtin_bands_with_msvcp(mut mapper.registry, 0u64, 0u64)?
+        register_mapper_builtin_exports_with_msvcp(mut mapper, 0u64, 0u64)
+
+        // wldap32.dll: 245 exports + exact fixed ordinal #301 (ber_free)
+        let wl_idx = mapper.load_builtin("wldap32.dll")?
+        let wl_base = mapper.modules()[wl_idx].base
+        assert win32_wldap32.EXPORT_COUNT == 245u64
+        assert mapper.resolve_export(wl_base, .Name("ber_free"))?.is_some()
+        assert mapper.resolve_export(wl_base, .Ordinal(301u16))? == mapper.resolve_export(wl_base, .Name("ber_free"))?
+
+        // steam_api64.dll: 77 exports + steam_api.dll canonical alias
+        let st_idx = mapper.load_builtin("steam_api64.dll")?
+        let st_base = mapper.modules()[st_idx].base
+        assert win32_steam.EXPORT_COUNT == 77u64
+        assert mapper.resolve_export(st_base, .Name("SteamAPI_Init"))?.is_some()
+        assert (try mapper.registry.resolve_name("steam_api.dll", "SteamClient")).is_ok()
+
+        // ws2_32.dll: primary ordinals + wsock32.dll #1142 alias
+        let ws_idx = mapper.load_builtin("ws2_32.dll")?
+        let ws_base = mapper.modules()[ws_idx].base
+        for ord in [1u16, 4u16, 13u16, 16u16, 18u16, 19u16, 22u16] {
+            assert mapper.resolve_export(ws_base, .Ordinal(ord))?.is_some()
+        }
+        assert (try mapper.registry.resolve_ordinal("wsock32.dll", 1142u16)).is_ok()
+
+        // d3d12.dll: #101 D3D12CreateDevice, #102 D3D12GetDebugInterface
+        let d12_idx = mapper.load_builtin("d3d12.dll")?
+        let d12_base = mapper.modules()[d12_idx].base
+        assert mapper.resolve_export(d12_base, .Ordinal(101u16))? == mapper.resolve_export(d12_base, .Name("D3D12CreateDevice"))?
+        assert mapper.resolve_export(d12_base, .Ordinal(102u16))? == mapper.resolve_export(d12_base, .Name("D3D12GetDebugInterface"))?
+
+        // win32u.dll!#2521 aliased to user32.dll!#2521
+        assert (try mapper.registry.resolve_ordinal("win32u.dll", 2521u16)) == (try mapper.registry.resolve_ordinal("user32.dll", 2521u16))
+
+        // ntdll.dll: Arm64Dispatch + standard_win10_ssns + KiUserExceptionDispatcher hooked in ThunkTable
+        let nt_idx = mapper.load_builtin("ntdll.dll")?
+        let nt_base = mapper.modules()[nt_idx].base
+        let .Some(ki_va) = mapper.resolve_export(nt_base, .Name("KiUserExceptionDispatcher"))? else { assert false; return }
+        let .Some(ntc_va) = mapper.resolve_export(nt_base, .Name("NtClose"))? else { assert false; return }
+        let .Some(ntc_sym) = mapper.resolve_export(nt_base, .Name("NtCreateFile"))? else { assert false; return }
+        assert mapper.thunk_table().by_va.contains(ki_va)
+        assert mapper.thunk_table().by_va.contains(ntc_va)
+        assert mapper.thunk_table().by_va.contains(ntc_sym)
+    }
+}
+
+test "wave 3 CLI flags, removable mount prefix, CPU topology, PE32 skip, AOT strict/skip, and System32" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        OutputSink.Discard,
+    } {
+        let parsed = parse_args(["--pe", "a.exe", "--aot-threads", "4", "--static-exe-base", "0x140000000", "--aot-pcmap"])?
+        let .Run(rc) = parsed else { assert false; return }
+        assert rc.aot_threads == .Some(4u32)
+        assert rc.static_exe_base == .Some(0x1_4000_0000u64)
+        assert rc.aot_pcmap
+        let .Some(ms1) = parse_mount_spec("removable:R:\\=/tmp/r") else { assert false; return }
+        assert ms1.win_prefix == "R:\\"
+        assert ms1.host_root == "/tmp/r"
+        let .Some(ms2) = parse_mount_spec("REMOVABLE:S:\\=/tmp/s") else { assert false; return }
+        assert ms2.win_prefix == "S:\\"
+        assert ms2.host_root == "/tmp/s"
+
+        // CPU topology resolution
+        assert resolve_effective_cpu_count(16u32, RunnerEnv { num_cpus: .Some(6u32) }, .None) == 6u32
+        assert resolve_effective_cpu_count(16u32, RunnerEnv { cpu_mode: .Some("cap"), cpu_max_cores: .Some(8u32) }, .None) == 8u32
+        assert resolve_effective_cpu_count(16u32, RunnerEnv { cpu_mode: .Some("p_cores") }, .None) == 16u32
+
+        // AOT skip helper
+        let skips = parse_aot_skip_stems(.Some("foo,Bar.dll"))
+        assert should_skip_aot_module(skips, "foo.exe")
+        assert should_skip_aot_module(skips, "bar.dll")
+        assert !should_skip_aot_module(skips, "baz.dll")
+
+        // System32 core PE materialization (does not overwrite existing files)
+        let tmp = std.r#test.TempDir.with_prefix("pr-w3-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let dc = std.path.join(tmp.path(), "dc")
+        let sys32 = std.path.join(dc, "Windows/System32")
+        std.sys.Fs.make_dir_all(sys32)?
+        let sentinel_nt = std.path.join(sys32, "ntdll.dll")
+        std.sys.Fs.write(sentinel_nt, [0x4Du8, 0x5Au8, 0x99u8])?
+        materialize_core_system32_pes(dc, false)
+        assert std.sys.Fs.read(sentinel_nt)?.len() == 3u64
+        for dll in ["kernel32.dll", "kernelbase.dll", "user32.dll", "advapi32.dll", "ucrtbase.dll"] {
+            assert std.sys.Fs.exists(std.path.join(sys32, dll))?
+        }
+
+        // PE32 (32-bit) image skipped cleanly with exit 0
+        let pe32: Vec<u8> = []
+        for _ in 0u64..256u64 { pe32.push(0u8) }
+        pe32[0] = 0x4Du8
+        pe32[1] = 0x5Au8
+        pe32[0x3C] = 0x80u8
+        pe32[0x80] = 0x50u8
+        pe32[0x81] = 0x45u8
+        pe32[0x84] = 0x4Cu8
+        pe32[0x85] = 0x01u8
+        pe32[0x94] = 0xE0u8
+        pe32[0x98] = 0x0Bu8
+        pe32[0x99] = 0x01u8
+        let pe32_path = std.path.join(tmp.path(), "app32.exe")
+        std.sys.Fs.write(pe32_path, pe32)?
+        let skip_out = run_args(["--pe", pe32_path, "--prewarm-aot", "--aot-dir", std.path.join(tmp.path(), "aot")], RunnerEnv {})
+        assert skip_out.exit_code == EXIT_OK
+        assert skip_out.stderr.contains("skipping non-PE32+")
+        assert skip_out.stdout.contains("SKIPPED")
+
+        // PORT_AOT_STRICT=fail exits 87 when cache is empty, unless skipped
+        let (ret_pe, _) = build_synthetic_pe([0x31u8, 0xC0u8, 0xC3u8], [], [])
+        let ret_path = std.path.join(tmp.path(), "ret.exe")
+        std.sys.Fs.write(ret_path, ret_pe)?
+        let aot_dir = std.path.join(tmp.path(), "aot-empty")
+        let strict_out = run_args(
+            ["--pe", ret_path.clone(), "--drive-c", dc.clone(), "--aot-dir", aot_dir.clone()],
+            RunnerEnv { aot: .Some(true), aot_strict: .Some("fail") },
+        )
+        assert strict_out.exit_code == EXIT_AOT_STRICT
+        let skip_strict_out = run_args(
+            ["--pe", ret_path.clone(), "--drive-c", dc.clone(), "--aot-dir", aot_dir],
+            RunnerEnv { aot: .Some(true), aot_strict: .Some("fail"), aot_skip: .Some("ret") },
+        )
+        assert skip_strict_out.exit_code == EXIT_OK
+
+        // PORT_AOT=2 disables disk AOT cleanly after 2 unclean prior runs
+        let strike_dir = std.path.join(tmp.path(), "aot-strikes")
+        for _ in 0u32..x86_aot_cache.SESSION_MAX_STRIKES {
+            assert x86_aot_cache.session_begin(strike_dir)? == .Ok
+        }
+        let strike_out = run_args(
+            ["--pe", ret_path, "--drive-c", dc, "--aot-dir", strike_dir],
+            RunnerEnv { aot: .Some(true), aot_mode: .Some(2u8) },
+        )
+        assert strike_out.exit_code == EXIT_OK
+        assert strike_out.stderr.contains("disabling disk AOT")
     }
 }

@@ -26,8 +26,8 @@ pub const BAND_COM_SHELL_BASE: u64 = 0xFFFF_5707_0000_0000u64
 /// Single trap-handler sentinel VA embedded in `StubArch.X64DirectJump` trap thunks.
 pub const TRAP_HANDLER_VA: u64 = 0xFFFF_57FF_0000_0000u64
 
-/// Total distinct `win32_ws2` slots (17 direct + 5 extension-only; `WSASendMsg` is shared).
-pub const WS2_SLOT_COUNT: u64 = 22u64
+/// Total distinct `win32_ws2` slots (95 direct + 5 extension-only; `WSASendMsg` is shared).
+pub const WS2_SLOT_COUNT: u64 = win32_ws2.ALL_SLOT_COUNT
 
 /// Resolved dispatch band target for a reserved synthetic dispatch VA.
 @derive(Copy, Eq, Show)
@@ -37,8 +37,7 @@ pub enum DispatchTarget {
     Crt(u32)
     Winmm(win32_winmm.Export)
     UserGdiAdvapi(u32)
-    Ws2(win32_ws2.Ws2Export)
-    Ws2Ex(Ws2Extra)
+    Ws2(u32)
     FwpSetSocketSecurity
     Registry(win32_registry.Export)
     ComShell(u32)
@@ -51,6 +50,8 @@ pub enum DispatchTarget {
     CryptExtra(u64)
     Cabinet(u64)
     Net(u64)
+    Wldap32(u64)
+    Steam(u64)
     DbghelpImm(u64)
     SetupApi(u64)
     SystemMisc(u64)
@@ -101,86 +102,9 @@ pub struct BandRegisterError {
     pub message: str
 }
 
-/// Map a `Ws2Export` to its dense index (`0..WS2_SLOT_COUNT`).
-pub fn ws2_export_index(exp: win32_ws2.Ws2Export) -> u64 {
-    match exp {
-        .WsaStartup => 0u64
-        .WsaCleanup => 1u64
-        .WsaGetLastError => 2u64
-        .WsaSetLastError => 3u64
-        .Socket => 4u64
-        .CloseSocket => 5u64
-        .Bind => 6u64
-        .GetSockName => 7u64
-        .GetSockOpt => 8u64
-        .SetSockOpt => 9u64
-        .Htonl => 10u64
-        .Htons => 11u64
-        .Ntohl => 12u64
-        .Ntohs => 13u64
-        .WsaIoctl => 14u64
-        .WsaSendMsg => 15u64
-        .WsaGetOverlappedResult => 16u64
-        .WsaRecvMsg => 17u64
-        .AcceptEx => 18u64
-        .ConnectEx => 19u64
-        .GetAcceptExSockaddrs => 20u64
-        .TransmitFile => 21u64
-    }
-}
-
-/// Decode a dense index (`0..WS2_SLOT_COUNT`) back to a `Ws2Export`.
-pub fn ws2_export_from_index(idx: u64) -> Option<win32_ws2.Ws2Export> {
-    match idx {
-        0u64 => .Some(.WsaStartup)
-        1u64 => .Some(.WsaCleanup)
-        2u64 => .Some(.WsaGetLastError)
-        3u64 => .Some(.WsaSetLastError)
-        4u64 => .Some(.Socket)
-        5u64 => .Some(.CloseSocket)
-        6u64 => .Some(.Bind)
-        7u64 => .Some(.GetSockName)
-        8u64 => .Some(.GetSockOpt)
-        9u64 => .Some(.SetSockOpt)
-        10u64 => .Some(.Htonl)
-        11u64 => .Some(.Htons)
-        12u64 => .Some(.Ntohl)
-        13u64 => .Some(.Ntohs)
-        14u64 => .Some(.WsaIoctl)
-        15u64 => .Some(.WsaSendMsg)
-        16u64 => .Some(.WsaGetOverlappedResult)
-        17u64 => .Some(.WsaRecvMsg)
-        18u64 => .Some(.AcceptEx)
-        19u64 => .Some(.ConnectEx)
-        20u64 => .Some(.GetAcceptExSockaddrs)
-        21u64 => .Some(.TransmitFile)
-        _ => .None
-    }
-}
-
-priv fn ws2_export_ordinal(exp: win32_ws2.Ws2Export) -> Option<u16> {
-    match exp {
-        .Bind => .Some(2u16)
-        .CloseSocket => .Some(3u16)
-        .GetSockName => .Some(6u16)
-        .GetSockOpt => .Some(7u16)
-        .Htonl => .Some(8u16)
-        .Htons => .Some(9u16)
-        .Ntohl => .Some(14u16)
-        .Ntohs => .Some(15u16)
-        .SetSockOpt => .Some(21u16)
-        .Socket => .Some(23u16)
-        .WsaGetLastError => .Some(111u16)
-        .WsaSetLastError => .Some(112u16)
-        .WsaStartup => .Some(115u16)
-        .WsaCleanup => .Some(116u16)
-        _ => .None
-    }
-}
-
-/// Return the synthetic dispatch VA for `exp`.
-pub fn ws2_export_va(exp: win32_ws2.Ws2Export) -> u64 {
-    BAND_WS2_BASE + ws2_export_index(exp) * BAND_STRIDE
+/// Return the synthetic dispatch VA for `win32_ws2` slot `id` (`0..WS2_SLOT_COUNT`).
+pub fn ws2_slot_va(id: u32) -> u64 {
+    BAND_WS2_BASE + id.to_u64() * BAND_STRIDE
 }
 
 priv fn band_slot(va: u64, base: u64, count: u64) -> Option<u64> {
@@ -229,17 +153,10 @@ pub fn resolve_dispatch_va(va: u64) -> Option<DispatchTarget> {
         return .Some(.UserGdiAdvapi(i.to_u32()))
     }
     if band_slot(va, BAND_WS2_BASE, WS2_SLOT_COUNT) is .Some(i) {
-        if ws2_export_from_index(i) is .Some(e) {
-            return .Some(.Ws2(e))
-        }
+        return .Some(.Ws2(i.to_u32()))
     }
     if va == BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE {
         return .Some(.FwpSetSocketSecurity)
-    }
-    if band_slot(va, BAND_WS2_BASE + WS2_EXTRA_BASE_OFFSET, WS2_EXTRA_COUNT) is .Some(i) {
-        if ws2_extra_from_index(i) is .Some(e) {
-            return .Some(.Ws2Ex(e))
-        }
     }
     if band_slot(va, BAND_REGISTRY_BASE, win32_registry.REGISTRY_EXPORT_COUNT) is .Some(i) {
         if win32_registry.Export.from_index(i) is .Some(e) {
@@ -275,8 +192,10 @@ pub fn dispatch_target_label(target: DispatchTarget) -> str {
                 "user32.dll!#$id"
             }
         }
-        .Ws2(exp) => "ws2_32.dll!${exp.name()}"
-        .Ws2Ex(exp) => "ws2_32.dll!${ws2_extra_name(exp)}"
+        .Ws2(id) => {
+            let name = win32_ws2.export_name_by_id(id) ?? "#$id"
+            "ws2_32.dll!$name"
+        }
         .FwpSetSocketSecurity => "fwpuclnt.dll!WSASetSocketSecurity"
         .Registry(exp) => "advapi32.dll!${exp.name()}"
         .ComShell(id) => {
@@ -319,19 +238,10 @@ pub fn route_external_close(mut uga: win32_user_gdi_advapi.UserGdiAdvapiState, h
     win32_user_gdi_advapi.close_token(mut uga.advapi32, h)
 }
 
-/// Locate the first existing path among candidate repository-relative paths.
-priv fn find_first_existing(candidates: [str]) -> Option<str> needs { std.sys.Fs } {
-    for c in candidates {
-        if !c.is_empty() && (std.sys.Fs.exists(c) ?? false) {
-            return .Some(c.clone())
-        }
-    }
-    .None
-}
-
-/// Populate `reg` with optional `versioned_forwards.tsv` (first) and optional
-/// `db/wine12_exports.tsv` (second), then register all 33 concrete builtin
-/// packages so concrete `FnPtr`/`DataPtr` entries overwrite any forward or stub.
+/// Populate `reg` with embedded (or explicit `repo_root` override)
+/// `versioned_forwards.tsv` (first) and `db/wine12_exports.tsv` (second), then
+/// register all 41 concrete builtin packages so concrete `FnPtr`/`DataPtr` entries
+/// overwrite any forward or stub.
 /// (In `win32_abi_core.DllRegistry`, `load_*_tsv` uses `table_insert_if_absent`
 /// while `register_export` overwrites existing builtin slots.)
 pub fn populate_dll_registry(
@@ -411,62 +321,79 @@ priv fn populate_dll_registry_with_tsv(
     repo_root_opt: Option<str>,
     verbose: bool,
 ) -> (RegistryInitSummary, Set<str>) needs { std.sys.Fs, OutputSink } fails { BandRegisterError } {
-    let fwd_candidates: Vec<str> = []
-    let wine_candidates: Vec<str> = []
-    let has_repo_root = false
+    let fwd_override: Option<str> = .None
+    let wine_override: Option<str> = .None
     if repo_root_opt is .Some(root) {
         let trimmed = root.trim()
         if !trimmed.is_empty() {
-            has_repo_root = true
-            fwd_candidates.push(std.path.join(trimmed, win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL))
-            wine_candidates.push(std.path.join(trimmed, win32_rt_base.DEFAULT_WINE_EXPORTS_REL))
+            let fp = std.path.join(trimmed, win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL)
+            if std.sys.Fs.exists(fp) ?? false {
+                fwd_override = .Some(move fp)
+            }
+            let wp = std.path.join(trimmed, win32_rt_base.DEFAULT_WINE_EXPORTS_REL)
+            if std.sys.Fs.exists(wp) ?? false {
+                wine_override = .Some(move wp)
+            }
         }
-    }
-    if !has_repo_root {
-        fwd_candidates.push(win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL.clone())
-        fwd_candidates.push("data/versioned_forwards.tsv")
-        fwd_candidates.push("../blood/data/versioned_forwards.tsv")
-        fwd_candidates.push("../../data/versioned_forwards.tsv")
-        wine_candidates.push(win32_rt_base.DEFAULT_WINE_EXPORTS_REL.clone())
-        wine_candidates.push("../db/wine12_exports.tsv")
-        wine_candidates.push("../../../db/wine12_exports.tsv")
     }
 
     let tsv_dlls: Set<str> = Set.new()
     let forwards_rows: u64 = 0u64
-    if find_first_existing(fwd_candidates.view_of()) is .Some(fwd_path) {
+    let loaded_fwd_disk = false
+    if fwd_override is .Some(fwd_path) {
         match (try win32_rt_base.load_versioned_forwards_file(mut reg, fwd_path)) {
             .Ok(n) => {
                 forwards_rows = n
+                loaded_fwd_disk = true
                 collect_tsv_dlls_from_file(fwd_path, reg, mut tsv_dlls)
                 log_verbose(verbose, "loaded $n versioned forwards from $fwd_path")
             }
             .Err(e) => {
-                emit_stderr_line("warning: failed to load $fwd_path: $e")
+                emit_stderr_line("warning: failed to load $fwd_path: $e; falling back to embedded table")
             }
         }
-    } else if has_repo_root {
-        emit_stderr_line("warning: ${win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL} not found; continuing with built-in tables")
-    } else {
-        log_verbose(verbose, "versioned_forwards.tsv not found in cwd; continuing with built-in tables")
+    }
+    if !loaded_fwd_disk {
+        let emb_fwd = port_dll_tables.versioned_forwards_tsv()
+        match (try reg.load_versioned_forwards_tsv(emb_fwd)) {
+            .Ok(n) => {
+                forwards_rows = n
+                collect_tsv_dlls_from_str(emb_fwd, reg, mut tsv_dlls)
+                log_verbose(verbose, "loaded $n embedded versioned forwards")
+            }
+            .Err(e) => {
+                emit_stderr_line("warning: failed to load embedded versioned_forwards.tsv: $e")
+            }
+        }
     }
 
     let wine_rows: u64 = 0u64
-    if find_first_existing(wine_candidates.view_of()) is .Some(wine_path) {
+    let loaded_wine_disk = false
+    if wine_override is .Some(wine_path) {
         match (try win32_rt_base.load_wine_exports_file(mut reg, wine_path)) {
             .Ok(st) => {
                 wine_rows = st.total_rows
+                loaded_wine_disk = true
                 collect_tsv_dlls_from_file(wine_path, reg, mut tsv_dlls)
                 log_verbose(verbose, "loaded $wine_rows wine export rows from $wine_path")
             }
             .Err(e) => {
-                emit_stderr_line("warning: failed to load $wine_path: $e")
+                emit_stderr_line("warning: failed to load $wine_path: $e; falling back to embedded table")
             }
         }
-    } else if has_repo_root {
-        emit_stderr_line("warning: ${win32_rt_base.DEFAULT_WINE_EXPORTS_REL} not found; continuing with built-in tables")
-    } else {
-        log_verbose(verbose, "db/wine12_exports.tsv not found in cwd; continuing with built-in tables")
+    }
+    if !loaded_wine_disk {
+        let emb_wine = port_dll_tables.wine12_exports_tsv()
+        match (try reg.load_wine_exports_tsv(emb_wine)) {
+            .Ok(st) => {
+                wine_rows = st.total_rows
+                collect_tsv_dlls_from_str(emb_wine, reg, mut tsv_dlls)
+                log_verbose(verbose, "loaded $wine_rows embedded wine export rows")
+            }
+            .Err(e) => {
+                emit_stderr_line("warning: failed to load embedded wine12_exports.tsv: $e")
+            }
+        }
     }
 
     let summary = register_builtin_bands_with_msvcp(mut reg, fmode_va, byte_reverse_table_va)?
@@ -524,23 +451,15 @@ pub fn register_builtin_bands_with_msvcp(
     }
     let ui_ctx_va = BAND_UGA_BASE + win32_user_gdi_advapi.EXPORT_GET_PROCESS_UI_CONTEXT_INFO.to_u64() * BAND_STRIDE
     reg.register_export("user32.dll", .Ordinal(2521u16), .FnPtr(ui_ctx_va))
-    let ws2_thunks = win32_ws2.register_exports(mut reg) { exp => ws2_export_va(exp) }
-    for exp in win32_ws2.direct_exports() {
-        if ws2_export_ordinal(exp) is .Some(ord) {
-            reg.register_export("ws2_32.dll", .Ordinal(ord), .FnPtr(ws2_export_va(exp)))
+    reg.register_export("win32u.dll", .Ordinal(2521u16), .FnPtr(ui_ctx_va))
+    let ws2_thunks = win32_ws2.register_all_exports_at(mut reg, BAND_WS2_BASE, BAND_STRIDE)
+    for ord_ent in win32_ws2.export_ordinals() {
+        if ord_ent.is_alias {
+            reg.register_export("wsock32.dll", .Ordinal(ord_ent.ordinal), .FnPtr(ws2_slot_va(ord_ent.id)))
         }
     }
     let fwp_va = BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE
     reg.register_export("fwpuclnt.dll", .Name("WSASetSocketSecurity"), .FnPtr(fwp_va))
-    for i in 0u64..WS2_EXTRA_COUNT {
-        if ws2_extra_from_index(i) is .Some(exp) {
-            let eva = ws2_extra_va(exp)
-            reg.register_export("ws2_32.dll", .Name(ws2_extra_name(exp)), .FnPtr(eva))
-            if ws2_extra_ordinal(exp) is .Some(ord) {
-                reg.register_export("ws2_32.dll", .Ordinal(ord), .FnPtr(eva))
-            }
-        }
-    }
     try {
         win32_registry.register_exports_at(mut reg, BAND_REGISTRY_BASE, BAND_STRIDE)?
     } catch {
@@ -558,7 +477,7 @@ pub fn register_builtin_bands_with_msvcp(
         crt_entries
         winmm_count: win32_winmm.WINMM_EXPORT_COUNT
         uga_count
-        ws2_direct_count: win32_ws2.DIRECT_EXPORT_COUNT
+        ws2_direct_count: win32_ws2.ALL_DIRECT_EXPORT_COUNT
         registry_count: win32_registry.REGISTRY_EXPORT_COUNT
         com_shell_entries
         total_dlls: reg.dll_count()
@@ -570,8 +489,8 @@ pub fn register_builtin_bands_with_msvcp(
     }
 }
 
-/// Canonical list of builtin DLL names synthesized across all 39 Win32/CRT packages.
-pub const BUILTIN_DLL_NAMES: [str; 126] = [
+/// Canonical list of builtin DLL names synthesized across all 41 Win32/CRT packages.
+pub const BUILTIN_DLL_NAMES: [str; 131] = [
     // Core 8 packages
     "ntdll.dll"
     "kernel32.dll"
@@ -638,6 +557,10 @@ pub const BUILTIN_DLL_NAMES: [str; 126] = [
     "winhttp.dll"
     "wininet.dll"
     "dnsapi.dll"
+    // win32-wldap32
+    "wldap32.dll"
+    // win32-steam
+    "steam_api64.dll"
     // win32-dbghelp-imm
     "dbghelp.dll"
     "imm32.dll"
@@ -655,6 +578,8 @@ pub const BUILTIN_DLL_NAMES: [str; 126] = [
     "comdlg32.dll"
     "propsys.dll"
     "urlmon.dll"
+    "wer.dll"
+    "dxcore.dll"
     // win32-d2d
     "d2d1.dll"
     "dwrite.dll"
@@ -696,6 +621,7 @@ pub const BUILTIN_DLL_NAMES: [str; 126] = [
     "msxml6.dll"
     "riched20.dll"
     "mscoree.dll"
+    "avifil32.dll"
     // win32-input
     "xinput1_4.dll"
     "xinput1_3.dll"
@@ -823,31 +749,34 @@ pub fn register_mapper_builtin_exports_with_msvcp(
             let va = BAND_UGA_BASE + i * BAND_STRIDE
             if id == win32_user_gdi_advapi.EXPORT_GET_PROCESS_UI_CONTEXT_INFO {
                 append_builtin_export(mut lists, entry.dll, port_builtin_pe.ImageExport.code_with_ordinals(.Some(entry.symbol), [2521u16], va))
+                append_builtin_export(mut lists, "win32u.dll", port_builtin_pe.ImageExport.ordinal_code(2521u16, va))
             } else {
                 append_builtin_export(mut lists, entry.dll, port_builtin_pe.ImageExport.code(entry.symbol, va))
             }
         }
     }
 
-    // 6. ws2_32.dll (17 direct exports + canonical Winsock 1/2 ordinals)
-    let ws2_direct = win32_ws2.direct_exports()
-    for exp in ws2_direct {
-        let va = ws2_export_va(exp)
-        match ws2_export_ordinal(exp) {
-            .Some(ord) => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(exp.name()), [ord], va))
-            .None => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code(exp.name(), va))
-        }
-    }
-    append_builtin_export(mut lists, "fwpuclnt.dll", port_builtin_pe.ImageExport.code("WSASetSocketSecurity", BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE))
-    for i in 0u64..WS2_EXTRA_COUNT {
-        if ws2_extra_from_index(i) is .Some(exp) {
-            let eva = ws2_extra_va(exp)
-            match ws2_extra_ordinal(exp) {
-                .Some(ord) => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(ws2_extra_name(exp)), [ord], eva))
-                .None => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code(ws2_extra_name(exp), eva))
+    // 6. ws2_32.dll (95 direct exports + 48 primary fixed ordinals; `#1142` alias on wsock32.dll)
+    for i in 0u64..win32_ws2.ALL_SLOT_COUNT {
+        let id = i.to_u32()
+        if win32_ws2.export_entry(id) is .Some(e) && !e.is_extension_only {
+            let va = ws2_slot_va(id)
+            match e.ordinal {
+                .Some(ord) => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(e.name), [ord], va))
+                .None => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code(e.name, va))
             }
         }
     }
+    for ord_ent in win32_ws2.export_ordinals() {
+        if ord_ent.is_alias {
+            append_builtin_export(
+                mut lists,
+                "wsock32.dll",
+                port_builtin_pe.ImageExport.code_with_ordinals(.Some(ord_ent.name.clone()), [ord_ent.ordinal], ws2_slot_va(ord_ent.id)),
+            )
+        }
+    }
+    append_builtin_export(mut lists, "fwpuclnt.dll", port_builtin_pe.ImageExport.code("WSASetSocketSecurity", BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE))
 
     // 7. advapi32.dll (21 Reg*) + kernelbase.dll (19 Reg*)
     for i in 0u64..win32_registry.REGISTRY_EXPORT_COUNT {
@@ -932,9 +861,6 @@ priv fn all_dispatch_vas() -> Vec<u64> {
         out.push(BAND_WS2_BASE + i * BAND_STRIDE)
     }
     out.push(BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE)
-    for i in 0u64..WS2_EXTRA_COUNT {
-        out.push(BAND_WS2_BASE + WS2_EXTRA_BASE_OFFSET + i * BAND_STRIDE)
-    }
     for i in 0u64..win32_registry.REGISTRY_EXPORT_COUNT {
         out.push(BAND_REGISTRY_BASE + i * BAND_STRIDE)
     }
