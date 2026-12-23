@@ -1,10 +1,7 @@
 namespace native_sm13
 
 // Unit tests ported from `crates/dxil-metal/src/native_sm13/tests.rs`.
-// Deferred tests (requiring `artifact*` / `shader_types` / `wire` or `xcrun metal`):
-//   - `portable_metadata_keeps_each_register_file_without_source`
-//   - `portable_metadata_rejects_impossible_stage_interfaces`
-//   - `portable_key_separates_requests_even_when_the_msl_matches`
+// Deferred test (requires `xcrun metal` / Xcode Metal Toolchain):
 //   - `metal_compiles_both_lowerings` (`#[ignore = "requires Xcode Metal Toolchain"]`)
 
 priv const FIXTURE_END: u32 = 0xffff
@@ -524,8 +521,7 @@ test "float literals and stage key match rust reference" {
     buf.push_bytes(raw)
     port_bytes.append_u64_le(mut buf, t.msl.len())
     buf.push_str(t.msl)
-    assert key.hi == std.hash.xxh64(buf, HASH128_SEED_HI)
-    assert key.lo == std.hash.xxh64(buf, HASH128_SEED_LO)
+    assert key == shader_types.hash128(buf)
     assert key.to_hex().len() == 32
     assert std.text.show(key) == key.to_hex()
 }
@@ -705,4 +701,224 @@ test "extended opcodes modifiers and error precedence match rust" {
     ]
     let e = expect_err(try translate_words(prec))
     assert e.to_string() == "SM1\u{2013}3 Unsupported at word 10 (byte 40): partial color result Target(0) mask 0x7"
+}
+
+test "portable metadata keeps each register file without source" {
+    let fixtures: Vec<Vec<u32>> = [
+        fixture_vs1(),
+        fixture_ps1(),
+        fixture_paired(),
+        fixture_vs2(),
+        fixture_sincos(),
+        fixture_ps2(),
+        fixture_vs3(),
+        fixture_ps3(),
+    ]
+    let opts: [bool; 2] = [false, true]
+    for fixture in fixtures {
+        let raw = words_to_bytes(fixture)
+        for optimize in opts {
+            let t = translate_with_options(raw, optimize)?
+            let expected_stage_key = t.stage_key(raw)
+            assert t.to_shader_types().stage_key(raw) == expected_stage_key
+            let meta = t.metadata(raw, optimize)
+            assert meta.stage_key == expected_stage_key
+            assert meta.original_hash == shader_types.hash128(raw)
+            assert meta.build.is_none()
+            t.msl = ""
+            assert meta.translation == t
+            assert StageMetadata.from_shader_types(meta.to_shader_types()) == meta
+            let w = std.bytes.Bytes.new()
+            encode_metadata(mut w, meta)
+            let buf = std.bytes.Bytes.into_vec(move w)
+            assert decode_metadata_bytes(buf)? == meta
+            for n in 0u64..buf.len() {
+                assert (try decode_metadata_bytes(buf.view_of()[0..n])).is_err()
+            }
+            buf.push(0u8)
+            assert (try decode_metadata_bytes(buf)).is_err()
+            let _ = buf.pop()?
+            buf[1] = buf[1] ^ 1u8
+            assert (try decode_metadata_bytes(buf)).is_err()
+        }
+    }
+}
+
+priv fn assert_bad_metadata(base: StageMetadata, change: (mut Translation) -> ()) needs { std.test.Asserts } {
+    let bad = base.clone()
+    change(mut bad.translation)
+    let encoded = encode_metadata_bytes(bad)
+    assert (try decode_metadata_bytes(encoded)).is_err()
+}
+
+test "portable metadata rejects impossible stage interfaces" {
+    let input = words_to_bytes(fixture_ps3())
+    let m = translate(input)?.metadata(input, true)
+    assert_bad_metadata(m) { mut t => t.outputs[0].mask = 1u8 }
+    assert_bad_metadata(m) { mut t => t.inputs[0].semantic = .Some(Semantic.position()) }
+    assert_bad_metadata(m) { mut t =>
+        let first = t.inputs[0]
+        t.inputs.push(Io { register: .Input(5u16), semantic: first.semantic, mask: first.mask })
+    }
+    assert_bad_metadata(m) { mut t => t.bindings.relative_floats = true }
+    assert_bad_metadata(m) { mut t => t.bindings.ints = [16u16] }
+    assert_bad_metadata(m) { mut t => t.bindings.bools = [1u16, 1u16] }
+    assert_bad_metadata(m) { mut t => t.bindings.floats = [2u16, 1u16] }
+}
+
+test "portable key separates requests even when the msl matches" {
+    let vs1 = fixture_vs1()
+    let input = words_to_bytes(vs1)
+    let key = artifact_key("a", input, .Vertex, true)
+    assert key == request_key("a", shader_types.hash128(input), .Vertex, true)
+    assert artifact_path("a", key) == "a/${key.shard_prefix()}/${key.to_hex()}.aw2s"
+    assert key != artifact_key("b", input, .Vertex, true)
+    assert key != artifact_key("a", input, .Fragment, true)
+    assert key != artifact_key("a", input, .Vertex, false)
+    let commented_words = vs1.clone()
+    vec_insert_slice(mut commented_words, commented_words.len() - 1, [0xfffeu32])
+    let commented = words_to_bytes(commented_words)
+    assert translate(input)?.msl == translate(commented)?.msl
+    assert key != artifact_key("a", commented, .Vertex, true)
+}
+
+priv fn make_synthetic_mtlb(
+    platform: shader_types.ApplePlatform,
+    major: u16,
+    minor: u16,
+    fn_name: str,
+    fn_kind: u8,
+) -> Vec<u8> {
+    let name_bytes: [u8] = fn_name
+    let rec_body = std.bytes.Bytes.new()
+    rec_body.push_bytes(b"NAME")
+    port_bytes.append_u16_le(mut rec_body, (name_bytes.len() + 1).to_u16())
+    rec_body.push_bytes(name_bytes)
+    rec_body.push_byte(0u8)
+    rec_body.push_bytes(b"TYPE")
+    port_bytes.append_u16_le(mut rec_body, 1u16)
+    rec_body.push_byte(fn_kind)
+    rec_body.push_bytes(b"ENDT")
+    let rec_size = (rec_body.len() + 4).to_u32()
+
+    let fn_list = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut fn_list, 1u32)
+    port_bytes.append_u32_le(mut fn_list, rec_size)
+    fn_list.push_bytes(rec_body.view_of())
+
+    let sec0_off: u64 = 88
+    let sec0_size: u64 = fn_list.len() - 4
+    let sec1_off: u64 = sec0_off + fn_list.len()
+    let sec3_off: u64 = sec1_off
+    let total_size: u64 = sec3_off + 4
+
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    out.push_bytes(b"MTLB")
+    out.push_bytes([0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8])
+    out.push_byte(platform.mtlb_tag())
+    port_bytes.append_u16_le(mut out, major)
+    port_bytes.append_u16_le(mut out, minor)
+    port_bytes.append_u64_le(mut out, total_size)
+    port_bytes.append_u64_le(mut out, sec0_off)
+    port_bytes.append_u64_le(mut out, sec0_size)
+    port_bytes.append_u64_le(mut out, sec1_off)
+    port_bytes.append_u64_le(mut out, 0u64)
+    port_bytes.append_u64_le(mut out, sec1_off)
+    port_bytes.append_u64_le(mut out, 0u64)
+    port_bytes.append_u64_le(mut out, sec3_off)
+    port_bytes.append_u64_le(mut out, 4u64)
+    out.push_bytes(fn_list.view_of())
+    out.push_bytes([0x42u8, 0x43u8, 0xc0u8, 0xdeu8])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "artifact reflection compile preparation and aw2s roundtrip" {
+    let ps2_raw = words_to_bytes(fixture_ps2())
+    let ps2 = translate(ps2_raw)?
+    let ps2_meta = ps2.metadata(ps2_raw, true)
+    let refl = ps2_meta.reflection()
+    assert refl == ps2_meta.to_shader_types().reflection()
+    assert refl.stage == .Fragment
+    assert refl.function_name == "sm13_pixel"
+    assert refl.resources.len() == 2
+    assert refl.resources[0].resource_type == .Srv && refl.resources[0].slot == 3u32 && refl.resources[0].name == "texture3"
+    assert refl.resources[1].resource_type == .Sampler && refl.resources[1].slot == 3u32 && refl.resources[1].name == "sampler3"
+    assert refl.json.contains("\"binding_abi\":\"sm13-v1\"")
+    assert refl.json.contains("\"profile\":\"ps_2_0\"")
+    assert refl.json.contains("\"dimension\":\"D2\"")
+
+    let ps3_raw = words_to_bytes(fixture_ps3())
+    let target = shader_types.MetalTarget.macos(26, 0)
+    let tc = "metal-offline/v1 sdk=macosx target=air64-apple-macosx26.0 compiler=metal-1 flags=-mtargetos=macosx26.0 -std=metal4.0"
+    let spec = ToolchainSpec { compiler: "build-sm13", toolchain: tc.clone(), target: .Some(target.clone()) }
+
+    // Error mapping and validation gates in `prepare_compile_for_namespace`.
+    let opt_on = OfflineCompileOptions { optimize: true, cache_only: false }
+    let opt_cached = OfflineCompileOptions { optimize: true, cache_only: true }
+    let err_cache = try prepare_compile_offline(ps3_raw, spec, opt_cached)
+    assert err_cache is .Err(.Io { .. })
+    let no_target = ToolchainSpec { compiler: "build-sm13", toolchain: tc.clone(), target: .None }
+    assert (try prepare_compile_offline(ps3_raw, no_target, opt_on)) is .Err(.InvalidInput { .. })
+    let bad_target = shader_types.MetalTarget {
+        platform: .MacOS
+        min_os_major: 26u16
+        min_os_minor: 0u16
+        msl: shader_types.MslCompileOptions.legacy_msl31()
+    }
+    let bad_spec = ToolchainSpec { compiler: "build-sm13", toolchain: tc.clone(), target: .Some(bad_target) }
+    assert (try prepare_compile_offline(ps3_raw, bad_spec, opt_on)) is .Err(.Unsupported { .. })
+    let ns = native_namespace("build-sm13", tc)
+    assert (try prepare_compile_for_namespace(ps3_raw, .Some(.Vertex), spec, ns, opt_on)) is .Err(.StageMismatch { .. })
+    assert (try prepare_compile_offline([0u8, 1u8, 254u8, 255u8, 0u8], spec, opt_on)) is .Err(.InvalidInput { .. })
+    assert (try prepare_compile_offline(words_to_bytes([0xfffe0400u32, FIXTURE_END]), spec, opt_on)) is .Err(.Unsupported { .. })
+
+    // Full build -> `.aw2s` v4 encode -> `decode_artifact` -> `decode_aw2s` roundtrip.
+    let prepared = prepare_compile_offline(ps3_raw, spec, opt_on)?
+    assert prepared.ns == ns
+    assert !prepared.translation.msl.is_empty()
+    assert prepared.metadata.translation.msl.is_empty()
+    let mtlb = make_synthetic_mtlb(.MacOS, 26u16, 0u16, "sm13_pixel", 1u8)
+    let shader = prepared.finish(move mtlb)
+    validate_sm13(shader)?
+    let key = artifact_key(ns, ps3_raw, .Fragment, true)
+    assert shader.key == key
+    check_sm13_request(shader, ns, ps3_raw, .Fragment, true, key)?
+    let ps3_refl = shader.reflection
+    assert ps3_refl.resources.len() == 1 && ps3_refl.resources[0].resource_type == .Cbv && ps3_refl.resources[0].size_bytes == 96u64
+
+    let aw2s = encode_artifact(shader)
+    let decoded = decode_artifact(aw2s, ns, ps3_raw, .Fragment, true)?
+    assert decoded == shader
+    assert shader_types.decode_aw2s(aw2s)? == shader
+    let meta_rt = compiled_sm13_metadata(decoded)?
+    assert meta_rt.translation == compiled_sm13(decoded)?
+    assert meta_rt.translation == prepared.metadata.translation
+    let build_rt = compiled_sm13_build(decoded)?
+    assert build_rt.ns == ns && build_rt.compiler == "build-sm13" && !build_rt.profile_key().is_zero()
+
+    // Metadata wire roundtrip with `build: .Some(...)`.
+    assert decode_metadata_bytes(encode_metadata_bytes(meta_rt))? == meta_rt
+
+    // Reject bad namespace, wrong stage, wrong optimize flag, and tampered digest.
+    assert (try decode_artifact(aw2s, "invalid-ns", ps3_raw, .Fragment, true)).is_err()
+    assert (try decode_artifact(aw2s, ns, ps3_raw, .Vertex, true)).is_err()
+    assert (try decode_artifact(aw2s, ns, ps3_raw, .Fragment, false)).is_err()
+    assert (try decode_artifact(aw2s, ns, ps2_raw, .Fragment, true)).is_err()
+    let tampered = aw2s.clone()
+    let last = tampered.len() - 1
+    tampered[last] = tampered[last] ^ 1u8
+    assert (try decode_artifact(tampered, ns, ps3_raw, .Fragment, true)).is_err()
+
+    // Exhaustive `Register` and `Dimension` conversion roundtrips.
+    let regs: [Register; 16] = [
+        .Temp(1), .Input(2), .Float(3), .Address, .Texture(4), .Coord(5), .Position, .Color(1),
+        .Output(6), .Int(7), .Target(2), .Depth, .Sampler(8), .Bool(9), .VPos, .VFace,
+    ]
+    for r in regs {
+        assert Register.from_shader_types(r.to_shader_types()) == r
+    }
+    let dims: [Dimension; 3] = [.D2, .Cube, .Volume]
+    for d in dims {
+        assert Dimension.from_shader_types(d.to_shader_types()) == d
+    }
 }

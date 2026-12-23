@@ -1,0 +1,516 @@
+namespace native_sm13
+
+// Portable SM1-3 stages, mirroring `crates/dxil-metal/src/native_sm13/artifact.rs`,
+// `artifact/reflection.rs`, and `artifact/wire.rs` by delegating reflection,
+// binary metadata encoding/decoding, request keys, `.aw2s` framing, and
+// `CompiledShader` validation to `shader_types`.
+//
+// `shader_types.Sm13Build` is reused directly for build provenance (including
+// `profile_key()`) instead of duplicating an identical struct.
+//
+// The request key is computable before importing any tokens. The stage key
+// describes the lowering actually built, including the emitted MSL. Only the
+// build host needs that source.
+//
+// This package stays strictly `caps: []`:
+//   - Offline `xcrun metal` / `metallib` invocation (`compile_offline`) is left
+//     to host callers, using `prepare_compile_offline` /
+//     `prepare_compile_for_namespace` and `PreparedCompile.finish`.
+//   - Disk `read_artifact` (nofollow regular-file read at `artifact_path`) is
+//     left to host callers, using `decode_artifact` on the raw `.aw2s` bytes.
+
+// ---- Conversions between `native_sm13` and `shader_types.Sm13*` ----
+
+/// Convert a `Version` to `shader_types.Sm13Version`.
+pub fn Version.to_shader_types(v: Version) -> shader_types.Sm13Version {
+    shader_types.Sm13Version {
+        stage: v.stage
+        major: v.major
+        minor: v.minor
+    }
+}
+
+/// Convert a `shader_types.Sm13Version` to `Version`.
+pub fn Version.from_shader_types(v: shader_types.Sm13Version) -> Version {
+    Version {
+        stage: v.stage
+        major: v.major
+        minor: v.minor
+    }
+}
+
+/// Convert a `Semantic` to `shader_types.Sm13Semantic`.
+pub fn Semantic.to_shader_types(s: Semantic) -> shader_types.Sm13Semantic {
+    shader_types.Sm13Semantic {
+        usage: s.usage
+        index: s.index
+    }
+}
+
+/// Convert a `shader_types.Sm13Semantic` to `Semantic`.
+pub fn Semantic.from_shader_types(s: shader_types.Sm13Semantic) -> Semantic {
+    Semantic {
+        usage: s.usage
+        index: s.index
+    }
+}
+
+/// Convert a `Register` to `shader_types.Sm13Register`.
+pub fn Register.to_shader_types(r: Register) -> shader_types.Sm13Register {
+    match r {
+        .Temp(n) => .Temp(n)
+        .Input(n) => .Input(n)
+        .Float(n) => .Float(n)
+        .Address => .Address
+        .Texture(n) => .Texture(n)
+        .Coord(n) => .Coord(n)
+        .Position => .Position
+        .Color(n) => .Color(n)
+        .Output(n) => .Output(n)
+        .Int(n) => .Int(n)
+        .Target(n) => .Target(n)
+        .Depth => .Depth
+        .Sampler(n) => .Sampler(n)
+        .Bool(n) => .Bool(n)
+        .VPos => .VPos
+        .VFace => .VFace
+    }
+}
+
+/// Convert a `shader_types.Sm13Register` to `Register`.
+pub fn Register.from_shader_types(r: shader_types.Sm13Register) -> Register {
+    match r {
+        .Temp(n) => .Temp(n)
+        .Input(n) => .Input(n)
+        .Float(n) => .Float(n)
+        .Address => .Address
+        .Texture(n) => .Texture(n)
+        .Coord(n) => .Coord(n)
+        .Position => .Position
+        .Color(n) => .Color(n)
+        .Output(n) => .Output(n)
+        .Int(n) => .Int(n)
+        .Target(n) => .Target(n)
+        .Depth => .Depth
+        .Sampler(n) => .Sampler(n)
+        .Bool(n) => .Bool(n)
+        .VPos => .VPos
+        .VFace => .VFace
+    }
+}
+
+/// Convert an `Io` entry to `shader_types.Sm13Io`.
+pub fn Io.to_shader_types(io: Io) -> shader_types.Sm13Io {
+    let semantic: Option<shader_types.Sm13Semantic> = match io.semantic {
+        .Some(s) => .Some(s.to_shader_types())
+        .None => .None
+    }
+    shader_types.Sm13Io {
+        register: io.register.to_shader_types()
+        semantic
+        mask: io.mask
+    }
+}
+
+/// Convert a `shader_types.Sm13Io` entry to `Io`.
+pub fn Io.from_shader_types(io: shader_types.Sm13Io) -> Io {
+    let semantic: Option<Semantic> = match io.semantic {
+        .Some(s) => .Some(Semantic.from_shader_types(s))
+        .None => .None
+    }
+    Io {
+        register: Register.from_shader_types(io.register)
+        semantic
+        mask: io.mask
+    }
+}
+
+/// Convert a `Dimension` to `shader_types.Sm13Dimension`.
+pub fn Dimension.to_shader_types(d: Dimension) -> shader_types.Sm13Dimension {
+    match d {
+        .D2 => .D2
+        .Cube => .Cube
+        .Volume => .Volume
+    }
+}
+
+/// Convert a `shader_types.Sm13Dimension` to `Dimension`.
+pub fn Dimension.from_shader_types(d: shader_types.Sm13Dimension) -> Dimension {
+    match d {
+        .D2 => .D2
+        .Cube => .Cube
+        .Volume => .Volume
+    }
+}
+
+/// Convert a `SamplerBinding` to `shader_types.Sm13SamplerBinding`.
+pub fn SamplerBinding.to_shader_types(s: SamplerBinding) -> shader_types.Sm13SamplerBinding {
+    shader_types.Sm13SamplerBinding {
+        register: s.register
+        dimension: s.dimension.to_shader_types()
+    }
+}
+
+/// Convert a `shader_types.Sm13SamplerBinding` to `SamplerBinding`.
+pub fn SamplerBinding.from_shader_types(s: shader_types.Sm13SamplerBinding) -> SamplerBinding {
+    SamplerBinding {
+        register: s.register
+        dimension: Dimension.from_shader_types(s.dimension)
+    }
+}
+
+/// Convert `Bindings` to `shader_types.Sm13Bindings`.
+pub fn Bindings.to_shader_types(b: Bindings) -> shader_types.Sm13Bindings {
+    let samplers: Vec<shader_types.Sm13SamplerBinding> = Vec.with_capacity(b.samplers.len())
+    for s in b.samplers {
+        samplers.push(s.to_shader_types())
+    }
+    shader_types.Sm13Bindings {
+        floats: b.floats.clone()
+        ints: b.ints.clone()
+        bools: b.bools.clone()
+        relative_floats: b.relative_floats
+        samplers
+    }
+}
+
+/// Convert `shader_types.Sm13Bindings` to `Bindings`.
+pub fn Bindings.from_shader_types(b: shader_types.Sm13Bindings) -> Bindings {
+    let samplers: Vec<SamplerBinding> = Vec.with_capacity(b.samplers.len())
+    for s in b.samplers {
+        samplers.push(SamplerBinding.from_shader_types(s))
+    }
+    Bindings {
+        floats: b.floats.clone()
+        ints: b.ints.clone()
+        bools: b.bools.clone()
+        relative_floats: b.relative_floats
+        samplers
+    }
+}
+
+priv fn ios_to_shader_types(items: [Io]) -> Vec<shader_types.Sm13Io> {
+    let out: Vec<shader_types.Sm13Io> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push(item.to_shader_types())
+    }
+    out
+}
+
+priv fn ios_from_shader_types(items: [shader_types.Sm13Io]) -> Vec<Io> {
+    let out: Vec<Io> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push(Io.from_shader_types(item))
+    }
+    out
+}
+
+/// Convert a `Translation` to `shader_types.Sm13Translation` (e.g. for `pso_manifest`
+/// or `shader_types.CompiledShader`).
+pub fn Translation.to_shader_types(t: Translation) -> shader_types.Sm13Translation {
+    shader_types.Sm13Translation {
+        version: t.version.to_shader_types()
+        entry_point: t.entry_point.clone()
+        msl: t.msl.clone()
+        inputs: ios_to_shader_types(t.inputs)
+        outputs: ios_to_shader_types(t.outputs)
+        bindings: t.bindings.to_shader_types()
+        discards: t.discards
+        uses_derivatives: t.uses_derivatives
+        instructions: t.instructions
+        eliminated: t.eliminated.clone()
+    }
+}
+
+/// Convert a `shader_types.Sm13Translation` to `Translation`.
+pub fn Translation.from_shader_types(t: shader_types.Sm13Translation) -> Translation {
+    Translation {
+        version: Version.from_shader_types(t.version)
+        entry_point: t.entry_point.clone()
+        msl: t.msl.clone()
+        inputs: ios_from_shader_types(t.inputs)
+        outputs: ios_from_shader_types(t.outputs)
+        bindings: Bindings.from_shader_types(t.bindings)
+        discards: t.discards
+        uses_derivatives: t.uses_derivatives
+        instructions: t.instructions
+        eliminated: t.eliminated.clone()
+    }
+}
+
+/// Map an `Sm13Error` to `shader_types.ShaderError` (`.Invalid` -> `.InvalidInput`,
+/// `.Unsupported` -> `.Unsupported`).
+pub fn Sm13Error.to_shader_error(e: Sm13Error) -> shader_types.ShaderError {
+    match e.kind {
+        .Invalid => .InvalidInput { message: e.to_string() }
+        .Unsupported => .Unsupported { message: e.to_string() }
+    }
+}
+
+// ---- Stage metadata, reflection, keys, and wire codecs ----
+
+/// Portable SM1-3 stage metadata matching Rust `native_sm13::StageMetadata`.
+/// Uses `shader_types.Sm13Build` directly for optional offline build evidence.
+@derive(Eq, Show)
+pub struct StageMetadata {
+    pub original_hash: shader_types.Hash128
+    pub optimize: bool
+    pub stage_key: shader_types.Hash128
+    pub translation: Translation
+    pub build: Option<shader_types.Sm13Build>
+}
+
+/// Convert `StageMetadata` to `shader_types.Sm13StageMetadata`.
+pub fn StageMetadata.to_shader_types(m: StageMetadata) -> shader_types.Sm13StageMetadata {
+    shader_types.Sm13StageMetadata {
+        original_hash: m.original_hash
+        optimize: m.optimize
+        stage_key: m.stage_key
+        translation: m.translation.to_shader_types()
+        build: m.build.clone()
+    }
+}
+
+/// Convert `shader_types.Sm13StageMetadata` to `StageMetadata`.
+pub fn StageMetadata.from_shader_types(m: shader_types.Sm13StageMetadata) -> StageMetadata {
+    StageMetadata {
+        original_hash: m.original_hash
+        optimize: m.optimize
+        stage_key: m.stage_key
+        translation: Translation.from_shader_types(m.translation)
+        build: m.build.clone()
+    }
+}
+
+/// Build source-stripped portable stage metadata.
+/// Pass the exact arguments supplied to `translate_with_options`.
+pub fn Translation.metadata(t: Translation, original_bytes: [u8], optimize: bool) -> StageMetadata {
+    let translation = t.clone()
+    translation.msl = ""
+    StageMetadata {
+        original_hash: shader_types.hash128(original_bytes)
+        optimize
+        stage_key: t.stage_key(original_bytes)
+        translation
+        build: .None
+    }
+}
+
+/// Human-readable inspection data matching `native_sm13/artifact/reflection.rs`.
+/// The player uses the typed fields on `StageMetadata`.
+pub fn StageMetadata.reflection(m: StageMetadata) -> shader_types.ShaderReflection {
+    m.to_shader_types().reflection()
+}
+
+/// Request-side Tier-1 key derived from `(ns, original_hash, expected, optimize)`.
+pub fn request_key(
+    ns: str,
+    original_hash: shader_types.Hash128,
+    expected: shader_types.ShaderStage,
+    optimize: bool,
+) -> shader_types.Hash128 {
+    shader_types.sm13_request_key(ns, original_hash, expected, optimize)
+}
+
+/// Exact Tier-1 key, shared by standalone CLI export, helper, prewarm and draw.
+pub fn artifact_key(
+    ns: str,
+    bytes: [u8],
+    expected: shader_types.ShaderStage,
+    optimize: bool,
+) -> shader_types.Hash128 {
+    shader_types.sm13_artifact_key(ns, bytes, expected, optimize)
+}
+
+/// Canonical relative `.aw2s` path (`<ns>/<shard>/<hex>.aw2s`) for a Tier-1 key.
+pub fn artifact_path(ns: str, key: shader_types.Hash128) -> str {
+    shader_types.sm13_artifact_rel_path(ns, key)
+}
+
+/// Compute the deterministic `pf2-native-<32 hex>` namespace for `(compiler, toolchain)`.
+pub fn native_namespace(compiler: str, toolchain: str) -> str {
+    let raw: [u8] = toolchain
+    shader_types.recorded_native_namespace(compiler, shader_types.hash128(raw))
+}
+
+/// Encode `StageMetadata` into its typed `.aw2s` v4 wire tail (without the leading tag byte).
+pub fn encode_metadata(mut w: std.bytes.Bytes, m: StageMetadata) {
+    shader_types.put_sm13_metadata(mut w, m.to_shader_types())
+}
+
+/// Decode and validate `StageMetadata` from its typed `.aw2s` v4 wire tail.
+/// Rejects invalid profile/slot/mask/semantic/order values and trailing bytes.
+pub fn decode_metadata(mut r: port_bytes.Reader) -> StageMetadata fails { shader_types.ShaderError } {
+    StageMetadata.from_shader_types(shader_types.get_sm13_metadata(mut r)?)
+}
+
+/// Encode `StageMetadata` to an owned byte vector.
+pub fn encode_metadata_bytes(m: StageMetadata) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    encode_metadata(mut w, m)
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Decode and validate `StageMetadata` from a complete byte slice.
+pub fn decode_metadata_bytes(bytes: [u8]) -> StageMetadata fails { shader_types.ShaderError } {
+    let r = port_bytes.Reader.new(bytes)
+    decode_metadata(mut r)?
+}
+
+// ---- Pure-bytes offline compile preparation and `.aw2s` artifact helpers ----
+
+/// Explicit toolchain identity supplied by a host caller preparing an offline SM1-3 artifact.
+@derive(Eq, Show)
+pub struct ToolchainSpec {
+    pub compiler: str
+    pub toolchain: str
+    pub target: Option<shader_types.MetalTarget>
+}
+
+/// Options controlling offline SM1-3 compile preparation.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct OfflineCompileOptions {
+    pub optimize: bool = true
+    pub cache_only: bool = false
+}
+
+/// Validated translation and metadata ready for a host caller to compile `translation.msl`
+/// into an `MTLB` library and attach it via `PreparedCompile.finish`.
+@derive(Eq, Show)
+pub struct PreparedCompile {
+    pub translation: Translation
+    pub metadata: StageMetadata
+    pub target: shader_types.MetalTarget
+    pub ns: str
+    pub compiler: str
+    pub toolchain: str
+}
+
+/// Pure front half of Rust `native_sm13::compile_for_namespace`: checks cache-only mode,
+/// explicit target and portable Metal 4 safe-math profile, translates `bytes`, checks the
+/// optional expected stage, and prepares source-stripped `StageMetadata`.
+pub fn prepare_compile_for_namespace(
+    bytes: [u8],
+    expected: Option<shader_types.ShaderStage>,
+    spec: ToolchainSpec,
+    ns: str,
+    options: OfflineCompileOptions,
+) -> PreparedCompile fails { shader_types.ShaderError } {
+    if options.cache_only {
+        fail shader_types.io_err("SM1\u{2013}3 compilation disabled in cache-only mode")
+    }
+    let .Some(target) = spec.target else {
+        fail shader_types.invalid_input("SM1\u{2013}3 requires an explicit Metal deployment target")
+    }
+    if !target.has_portable_profile() {
+        fail shader_types.unsupported_err("SM1\u{2013}3 requires the portable Metal 4 safe math profile")
+    }
+    let translation = try { translate_with_options(bytes, options.optimize)? } catch {
+        e => fail e.to_shader_error()
+    }
+    let stage = translation.version.stage
+    if expected is .Some(want) && want != stage {
+        fail .StageMismatch { expected: want, actual: stage }
+    }
+    let metadata = translation.metadata(bytes, options.optimize)
+    PreparedCompile {
+        translation
+        metadata
+        target: target.clone()
+        ns: ns.clone()
+        compiler: spec.compiler.clone()
+        toolchain: spec.toolchain.clone()
+    }
+}
+
+/// Pure front half of Rust `native_sm13::compile_offline` targeting
+/// `native_namespace(spec.compiler, spec.toolchain)`.
+pub fn prepare_compile_offline(
+    bytes: [u8],
+    spec: ToolchainSpec,
+    options: OfflineCompileOptions,
+) -> PreparedCompile fails { shader_types.ShaderError } {
+    let ns = native_namespace(spec.compiler, spec.toolchain)
+    prepare_compile_for_namespace(bytes, .None, spec, ns, options)?
+}
+
+/// Attach a host-compiled `MTLB` library to `p` and assemble the `shader_types.CompiledShader`.
+pub fn PreparedCompile.finish(p: PreparedCompile, move metallib: Vec<u8>) -> shader_types.CompiledShader {
+    let stage = p.translation.version.stage
+    let meta = p.metadata.clone()
+    meta.build = .Some(shader_types.Sm13Build {
+        ns: p.ns.clone()
+        compiler: p.compiler.clone()
+        toolchain: p.toolchain.clone()
+        target: p.target.clone()
+        library_hash: shader_types.hash128(metallib)
+    })
+    let meta_st = meta.to_shader_types()
+    let reflection = meta_st.reflection()
+    let key = request_key(p.ns, meta_st.original_hash, stage, meta_st.optimize)
+    shader_types.CompiledShader {
+        producer: .NativeSm13
+        native_bindings: .Some(.Sm13(Box.new(move meta_st)))
+        metallib
+        function_name: p.translation.entry_point.clone()
+        stage
+        reflection
+        key
+    }
+}
+
+/// Encode a `shader_types.CompiledShader` into `.aw2s` v3/v4 bytes.
+pub fn encode_artifact(shader: shader_types.CompiledShader) -> Vec<u8> {
+    shader_types.encode_shader_entry(shader)
+}
+
+/// Pure-bytes counterpart of Rust `native_sm13::read_artifact`.
+/// Host callers read the regular file (without following symlinks) at
+/// `<root>/<artifact_path(ns, key)>` and pass its raw bytes as `data`.
+pub fn decode_artifact(
+    data: [u8],
+    ns: str,
+    bytes: [u8],
+    expected: shader_types.ShaderStage,
+    optimize: bool,
+) -> shader_types.CompiledShader fails { shader_types.ShaderError } {
+    if shader_types.CompilerPolicy.from_namespace(ns).is_none() {
+        fail shader_types.invalid_input("expected native or mixed shader namespace")
+    }
+    let key = artifact_key(ns, bytes, expected, optimize)
+    let shader = shader_types.decode_shader_entry(data, key)?
+    shader.check_sm13_request(ns, bytes, expected, optimize, key)?
+    shader
+}
+
+/// Extract typed `StageMetadata` from a `shader_types.CompiledShader`.
+pub fn compiled_sm13_metadata(s: shader_types.CompiledShader) -> StageMetadata fails { shader_types.ShaderError } {
+    StageMetadata.from_shader_types(s.sm13_metadata()?)
+}
+
+/// Extract the source-stripped `Translation` from a `shader_types.CompiledShader`.
+pub fn compiled_sm13(s: shader_types.CompiledShader) -> Translation fails { shader_types.ShaderError } {
+    Translation.from_shader_types(s.sm13_metadata()?.translation)
+}
+
+/// Extract build provenance from a `shader_types.CompiledShader`.
+pub fn compiled_sm13_build(s: shader_types.CompiledShader) -> shader_types.Sm13Build fails { shader_types.ShaderError } {
+    s.sm13_build()?
+}
+
+/// Verify that `s` matches the requested SM1-3 namespace, source bytes, stage, optimize flag, and key.
+pub fn check_sm13_request(
+    s: shader_types.CompiledShader,
+    ns: str,
+    bytes: [u8],
+    expected: shader_types.ShaderStage,
+    optimize: bool,
+    key: shader_types.Hash128,
+) fails { shader_types.ShaderError } {
+    s.check_sm13_request(ns, bytes, expected, optimize, key)?
+}
+
+/// Validate a self-contained SM1-3 `shader_types.CompiledShader` record.
+pub fn validate_sm13(s: shader_types.CompiledShader) fails { shader_types.ShaderError } {
+    s.validate_sm13()?
+}

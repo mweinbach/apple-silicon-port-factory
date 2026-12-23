@@ -9,42 +9,18 @@ namespace native_sm13
 // viewport offset in both axes for the D3D8/9 integer pixel center convention.
 // Compile the returned MSL with safe math. See `docs/SM13.md` for limitations.
 //
-// Offline artifact persistence (`artifact.rs`, `artifact/reflection.rs`, and
-// `artifact/wire.rs`) is intentionally omitted until `shader_types` and
-// `pso_manifest` land in a follow-up slice.
+// Portable artifact metadata, keys, wire serialization, and pure-bytes
+// `CompiledShader` helpers live in `artifact.blood` and delegate to
+// `shader_types`. Process spawning (`compile_offline` via `xcrun`) and disk
+// nofollow reads (`read_artifact`) stay in host callers so this package keeps
+// `caps: []`.
 
 /// Increment when the MSL/encoder contract changes. No MSC reflection is synthesized.
-pub const ABI_VERSION: u32 = 1
+pub const ABI_VERSION: u32 = shader_types.SM13_ABI_VERSION
 /// Metal buffer slot for the stage-local constant buffer.
-pub const CONSTANT_BUFFER: u64 = 0
+pub const CONSTANT_BUFFER: u64 = shader_types.SM13_CONSTANT_BUFFER
 /// Metal vertex descriptors bind stream N at this base + N. Attribute numbers are vN.
-pub const FIRST_VERTEX_BUFFER: u64 = 1
-
-priv const HASH128_SEED_HI: u64 = 0x4157_3253_4841_4452
-priv const HASH128_SEED_LO: u64 = 0x6177_3273_6861_6472
-
-/// Minimal shader stage enum matching `crates/dxil-metal/src/reflection.rs` (`ShaderStage`).
-/// Ready to swap to `shader_types.ShaderStage` once W1-F (`shader-types`) lands.
-@derive(Copy, Eq, Show)
-pub enum ShaderStage {
-    Invalid
-    Vertex
-    Fragment
-    Hull
-    Domain
-    Mesh
-    Amplification
-    Geometry
-    Compute
-    ClosestHit
-    Intersection
-    AnyHit
-    Miss
-    RayGeneration
-    Callable
-    StreamOut
-    StageIn
-}
+pub const FIRST_VERTEX_BUFFER: u64 = shader_types.SM13_FIRST_VERTEX_BUFFER
 
 /// Classification of an SM1-3 decoding, validation, linking, or packing failure.
 @derive(Copy, Eq)
@@ -120,7 +96,7 @@ priv fn fmt_hex(value: u64) -> str {
 /// Parsed SM1-3 shader version token (stage, major, minor).
 @derive(Copy, Eq)
 pub struct Version {
-    pub stage: ShaderStage
+    pub stage: shader_types.ShaderStage
     pub major: u8
     pub minor: u8
 }
@@ -166,7 +142,7 @@ priv fn version_floats(v: Version) -> u16 {
 }
 
 priv fn version_parse(token: u32) -> Version fails { Sm13Error } {
-    let stage: ShaderStage = match token >> 16 {
+    let stage: shader_types.ShaderStage = match token >> 16 {
         0xfffe => .Vertex
         0xffff => .Fragment
         _ => fail err_invalid(0, "expected a VS/PS version token, got ${fmt_hex_padded(token.to_u64(), 8)}")
@@ -385,46 +361,6 @@ pub fn Bindings.pack_constants(
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// 128-bit stage identity key matching Rust `dxil_metal::hash::hash128`
-/// (`(hi as u128) << 64 | (lo as u128)`), since Blood `0.0.19` has no `u128` primitive.
-@derive(Copy, Eq, Ord, Hash)
-pub struct StageKey {
-    pub hi: u64
-    pub lo: u64
-}
-
-/// Format a `StageKey` as 32 lowercase hexadecimal digits (`hi` then `lo`).
-pub fn StageKey.to_hex(k: StageKey) -> str {
-    let s: str = ""
-    std.text.push_hex_u64(mut s, k.hi, 16)
-    std.text.push_hex_u64(mut s, k.lo, 16)
-    s
-}
-
-impl std.Show for StageKey {
-    fn show(x: StageKey, mut s: str) {
-        s.push(x.to_hex())
-    }
-}
-
-priv fn key_hasher_push(mut hi: std.hash.Xxh64, mut lo: std.hash.Xxh64, data: [u8]) {
-    hi.update(data)
-    lo.update(data)
-}
-
-priv fn key_hasher_bytes(mut hi: std.hash.Xxh64, mut lo: std.hash.Xxh64, data: [u8]) {
-    let len_buf: [u8; 8] = [0; 8]
-    std.bytes.store_u64_le_slice(mut len_buf, 0, data.len())
-    key_hasher_push(mut hi, mut lo, len_buf)
-    key_hasher_push(mut hi, mut lo, data)
-}
-
-priv fn key_hasher_u32(mut hi: std.hash.Xxh64, mut lo: std.hash.Xxh64, value: u32) {
-    let buf: [u8; 4] = [0; 4]
-    std.bytes.store_u32_le_slice(mut buf, 0, value)
-    key_hasher_push(mut hi, mut lo, buf)
-}
-
 /// Translated SM1-3 shader stage, emitted MSL, interface reflection, and stats.
 @derive(Eq, Show)
 pub struct Translation {
@@ -448,14 +384,12 @@ pub struct Translation {
 /// Different lowering options share a key only if the MSL is identical.
 /// An offline artifact cache must also key its target and toolchain. A PSO
 /// cache must include the paired stage, vertex layout and pipeline state.
-pub fn Translation.stage_key(t: Translation, original_bytes: [u8]) -> StageKey {
-    let hi = std.hash.Xxh64.new(HASH128_SEED_HI)
-    let lo = std.hash.Xxh64.new(HASH128_SEED_LO)
-    key_hasher_bytes(mut hi, mut lo, "native-sm13-msl4-safe-precise")
-    key_hasher_u32(mut hi, mut lo, ABI_VERSION)
-    key_hasher_bytes(mut hi, mut lo, original_bytes)
-    key_hasher_bytes(mut hi, mut lo, t.msl)
-    StageKey { hi: hi.finish(), lo: lo.finish() }
+pub fn Translation.stage_key(t: Translation, original_bytes: [u8]) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("native-sm13-msl4-safe-precise")
+    k.u32(ABI_VERSION)
+    k.bytes(original_bytes)
+    k.str(t.msl)
+    k.finish()
 }
 
 /// Translate one complete little-endian SM1-3 shader byte stream with optimization enabled.
