@@ -90,7 +90,7 @@ pub fn RunOutput.with_code(exit_code: u8, stop_reason: str) -> RunOutput {
 
 /// Decoupled output sink so `main()` can stream directly to `std.sys.Stdio`
 /// while tests capture stdout/stderr without requiring `.Stdio` capability.
-pub service OutputSink default OutputSink.Discard {
+pub shareable service OutputSink default OutputSink.Discard {
     fn write_stdout(bytes: [u8])
     fn write_stderr(bytes: [u8])
 }
@@ -159,16 +159,17 @@ pub fn OutputCapture.close(move c: OutputCapture) {
     std.sync.Shared.release_mutex(move inner)
 }
 
-priv fn close_output_capture(move c: OutputCapture) {
-    c.close()
+priv fn close_output_capture_mutex(move m: std.sync.Mutex<OutputCapture>) {
+    let cap = std.sync.Mutex.into_inner(move m)
+    cap.close()
 }
 
 /// `OutputSink` layer writing stdout and stderr into an `OutputCapture`.
-pub layer OutputSink.Capture(move cap: OutputCapture): OutputSink {
-    defer close_output_capture(move cap)
+pub layer OutputSink.Capture(move cap: std.sync.Mutex<OutputCapture>): OutputSink {
+    defer close_output_capture_mutex(move cap)
 
-    fn write_stdout(bytes: [u8]) { cap.push_stdout(bytes) }
-    fn write_stderr(bytes: [u8]) { cap.push_stderr(bytes) }
+    fn write_stdout(bytes: [u8]) { cap.with { c => c.push_stdout(bytes) } }
+    fn write_stderr(bytes: [u8]) { cap.with { c => c.push_stderr(bytes) } }
 }
 
 /// Write a UTF-8 string to `OutputSink` stdout.

@@ -595,6 +595,30 @@ pub fn submit_threadpool_work(
     }
 }
 
+/// Inspect a live, open `PTP_WORK` item for asynchronous execution by an embedding
+/// multithreaded runner without queueing an inline-drain count. Returns
+/// `(callback_va, context, cleanup_group)`.
+pub fn peek_work_item_for_async(
+    state: Kernel32State,
+    pwk: u64,
+) -> Option<(u64, u64, u64)> {
+    let .Some(raw) = untag_tp_handle(pwk) else { return .None }
+    match state.tp_objects.get(raw) {
+        .Some(.Work(e)) if !e.work.closed => .Some((e.work.callback_va, e.work.context, e.cleanup_group))
+        _ => .None
+    }
+}
+
+/// Validate an optional `TP_CALLBACK_ENVIRON` pointer and return its cleanup group
+/// handle (`0` when absent or no cleanup group is attached).
+pub fn parse_tp_env_cleanup_group(
+    state: Kernel32State,
+    env_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(env) = parse_tp_callback_environ(state, env_va) else { return .None }
+    .Some(env.cleanup_group)
+}
+
 /// `WaitForThreadpoolWorkCallbacks(pwk, fCancelPendingCallbacks)`.
 pub fn wait_for_threadpool_work_callbacks(
     mut state: Kernel32State,

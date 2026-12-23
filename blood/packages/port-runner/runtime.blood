@@ -88,6 +88,7 @@ pub bundle RunnerHostServices = {
     RunnerSyms,
     std.sys.Fs,
     std.sys.Clock,
+    std.tasks.Tasks,
     OutputSink,
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
@@ -480,6 +481,7 @@ priv struct TrapInfo {
 priv enum PendingStop {
     None
     Exit { code: u32, reason: str }
+    ThreadExit { code: u32 }
     Fault { exit_code: u8, reason: str }
     Unwind { target: win32_ntdll.UnwindTarget }
 }
@@ -515,6 +517,19 @@ priv struct SharedMeta {
     // Tracked atexit callbacks so `exit`/`_cexit` can invoke them without holding `CrtState`.
     crt_atexit: Vec<u64>
     crt_atexit_ran: bool
+    // Multithreading & async threadpool state.
+    slot_owners: [u64; 9]
+    destroying: bool
+    process_exiting: bool
+    thread_frames: Map<u64, ThreadFrame>
+    threads: Map<u64, GuestThreadInfo>
+    next_thread_seq: u64
+    next_tid: u32
+    disabled_thread_notify: Set<u64>
+    tp_work_inflight: Map<u64, u64>
+    tp_group_inflight: Map<u64, u64>
+    wait_buf_va: u64
+    wait_buf_len: u64
 }
 
 priv linear struct RunnerHandle {
@@ -530,6 +545,7 @@ priv linear struct RunnerHandle {
     jit_engine: std.sync.Shared<std.sync.Mutex<Option<x86_exec.ExecEngine>>>
     mapper: std.sync.Shared<std.sync.Mutex<Option<port_mapper.ImageMapper>>>
     meta: std.sync.Shared<std.sync.Mutex<SharedMeta>>
+    spawn_tx: std.sync.Sink<SpawnMsg>
 }
 
 priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
@@ -546,11 +562,13 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
         jit_engine: std.sync.Shared.share(h.jit_engine)
         mapper: std.sync.Shared.share(h.mapper)
         meta: std.sync.Shared.share(h.meta)
+        spawn_tx: std.sync.Sink.share(h.spawn_tx)
     }
 }
 
 priv fn RunnerHandle.close(move h: RunnerHandle) {
-    let RunnerHandle { nt, k32, crt, winmm, uga, ws2, reg_state, com, ext, jit_engine, mapper, meta } = h
+    let RunnerHandle { nt, k32, crt, winmm, uga, ws2, reg_state, com, ext, jit_engine, mapper, meta, spawn_tx } = h
+    std.sync.Sink.release(move spawn_tx)
     std.sync.Shared.release_mutex(move jit_engine)
     std.sync.Shared.release_mutex(move ws2)
     close_ext_states(move ext)
@@ -584,6 +602,11 @@ priv fn destroy_runner_state(
     win32_bcrypt.BcryptAppleFfi,
     win32_audio.CoreAudioSys,
 } {
+    // 0. Mark destroying so no helper spins on taken slots.
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        m.destroying = true
+        m.process_exiting = true
+    }
     // 1. Ws2 first so async recvmsg pthreads join while Event slabs are still mapped.
     std.sync.Shared.with_mutex(h.ws2) { mut slot =>
         if std.mem.take(mut slot) is .Some(st) {
@@ -645,6 +668,11 @@ priv fn destroy_runner_state(
             meta.hook_buf_bytes = 0u64
             meta.hook_buf_len = 0u64
         }
+        if meta.wait_buf_va != 0u64 && meta.wait_buf_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(meta.wait_buf_va, meta.wait_buf_len)).is_ok()
+            meta.wait_buf_va = 0u64
+            meta.wait_buf_len = 0u64
+        }
     }
 }
 
@@ -688,6 +716,7 @@ priv fn meta_get_pending(h: RunnerHandle) -> PendingStop {
         match m.pending_stop {
             .None => .None
             .Exit { code, reason } => .Exit { code, reason: reason.clone() }
+            .ThreadExit { code } => .ThreadExit { code }
             .Fault { exit_code, reason } => .Fault { exit_code, reason: reason.clone() }
             .Unwind { target } => .Unwind { target }
         }
@@ -1539,9 +1568,12 @@ priv layer RunnerLoaderHooks(
         if !info.4 {
             // Run `DllMain(DLL_PROCESS_ATTACH)` for the newly loaded guest DLL after
             // verifying recursion depth and live `active_rsp` against stack bounds.
-            let (depth, active_rsp, teb, stack_limit, stack_base) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-                (m.callback_depth, m.active_rsp, m.teb_va, m.stack_limit, m.stack_base)
-            }
+            let tf = get_thread_frame(h)
+            let depth = std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth }
+            let active_rsp = tf.active_rsp
+            let teb = tf.teb_va
+            let stack_limit = tf.stack_limit
+            let stack_base = tf.stack_base
             if depth >= MAX_CALLBACK_DEPTH {
                 meta_set_pending_if_none(h, .Fault { exit_code: EXIT_FAULT, reason: "DllMain callback depth exceeded" })
                 fail .DllInitFailed
@@ -1719,9 +1751,12 @@ priv fn invoke_guest_callback(
     if fn_va == 0u64 {
         return .Err(1u64)
     }
-    let (depth, rsp, teb, stack_limit, stack_base) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        (m.callback_depth, m.active_rsp, m.teb_va, m.stack_limit, m.stack_base)
-    }
+    let tf = get_thread_frame(h)
+    let depth = std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth }
+    let rsp = tf.active_rsp
+    let teb = tf.teb_va
+    let stack_limit = tf.stack_limit
+    let stack_base = tf.stack_base
     if depth >= MAX_CALLBACK_DEPTH {
         return .Err(win32_abi_core.STATUS_STACK_OVERFLOW.cast_unsigned().to_u64())
     }
@@ -1790,18 +1825,21 @@ priv fn dispatch_ntdll_call(
         let st = win32_ntdll.ldr_get_procedure_address_ex(args.arg(0u64), args.arg(1u64), args.u32(2u64), args.arg(3u64), args.u32(4u64))
         return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
     }
-    let .Some(nt) = take_slot(h.nt) else {
+    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
         let name = win32_ntdll.export_name_by_id(id) ?? "#$id"
         emit_stderr_line("error: re-entrant ntdll.dll!$name while NtdllState unavailable")
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ntdll!$name" })
     }
     let outcome = win32_ntdll.dispatch_ntdll_by_id(mut nt, id, args)
-    put_slot(h.nt, move nt)
+    put_slot_mt(h, SLOT_NT, h.nt, move nt)
     match outcome {
         .Return(v) => .Continue { rax: v.to_u64() }
         .Return64(v) => .Continue { rax: v }
-        .TerminateProcess(code) => .Stop(.Exit { code, reason: "NtTerminateProcess($code)" })
-        .TerminateThread(code) => .Stop(.Exit { code, reason: "NtTerminateThread($code)" })
+        .TerminateProcess(code) => {
+            mark_process_exiting(h)
+            .Stop(.Exit { code, reason: "NtTerminateProcess($code)" })
+        }
+        .TerminateThread(code) => .Stop(.ThreadExit { code })
         .Unwind(target) => {
             apply_unwind_target(mut cpu, target)
             .ContinueCpu
@@ -1908,6 +1946,54 @@ priv fn dispatch_kernel32_call(
         return .Continue { rax: win32_kernel32.switch_to_thread().to_u64() }
     }
 
+    // 1b. Blocking wait/sleep & thread-handle exports (release `k32`/`nt` while waiting
+    //     so concurrent threads can call `SetEvent`, `ReleaseMutex`, `ExitThread`, etc.).
+    if id == win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT
+        || id == win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT_EX
+    {
+        let alertable = if id == win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT_EX { args.u32(2u64) } else { 0u32 }
+        return match wait_single_unlocked(h, args.arg(0u64), args.u32(1u64), alertable) {
+            .Some(rc) => .Continue { rax: rc.to_u64() }
+            .None => .Stop(.ThreadExit { code: 0u32 })
+        }
+    }
+    if id == win32_kernel32.EXP_WAIT_FOR_MULTIPLE_OBJECTS
+        || id == win32_kernel32.EXP_WAIT_FOR_MULTIPLE_OBJECTS_EX
+    {
+        let alertable = if id == win32_kernel32.EXP_WAIT_FOR_MULTIPLE_OBJECTS_EX { args.u32(4u64) } else { 0u32 }
+        return match wait_multiple_unlocked(h, args.u32(0u64), args.arg(1u64), args.u32(2u64), args.u32(3u64), alertable) {
+            .Some(rc) => .Continue { rax: rc.to_u64() }
+            .None => .Stop(.ThreadExit { code: 0u32 })
+        }
+    }
+    if id == win32_kernel32.EXP_SLEEP || id == win32_kernel32.EXP_SLEEP_EX {
+        if !sleep_unlocked(h, args.u32(0u64)) {
+            return .Stop(.ThreadExit { code: 0u32 })
+        }
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_GET_EXIT_CODE_THREAD && is_thread_handle(args.arg(0u64)) {
+        return .Continue { rax: get_thread_exit_code(h, args.arg(0u64), args.arg(1u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_CLOSE_HANDLE && is_thread_handle(args.arg(0u64)) {
+        return .Continue { rax: close_thread_handle(h, args.arg(0u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_CLOSE_THREADPOOL_CLEANUP_GROUP_MEMBERS {
+        let group = args.arg(0u64)
+        wait_tp_group_inflight(h, group)
+        let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 CloseThreadpoolCleanupGroupMembers" })
+        }
+        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
+            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ntdll CloseThreadpoolCleanupGroupMembers" })
+        }
+        win32_kernel32.close_threadpool_cleanup_group_members(mut k32, mut nt, group, args.u32(1u64), args.arg(2u64))
+        put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        return .Continue { rax: 0u64 }
+    }
+
     // 2. `nt`-only sync/handle/heap exports (do not lock `k32`, so threadpool/FLS
     //    callbacks executing while `k32` is busy can call `SetEvent`/`CloseHandle`/`ExitProcess`).
     if id == win32_kernel32.EXP_SET_EVENT
@@ -1919,7 +2005,7 @@ priv fn dispatch_kernel32_call(
         || id == win32_kernel32.EXP_EXIT_PROCESS
         || id == win32_kernel32.EXP_TERMINATE_PROCESS
     {
-        let .Some(nt) = take_slot(h.nt) else {
+        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 nt-op #$id" })
         }
         let res: DispatchAction = if id == win32_kernel32.EXP_SET_EVENT {
@@ -1933,27 +2019,40 @@ priv fn dispatch_kernel32_call(
         } else if id == win32_kernel32.EXP_RELEASE_SEMAPHORE {
             .Continue { rax: win32_kernel32.release_semaphore(nt, args.arg(0u64), args.i32(1u64), args.arg(2u64)).to_u64() }
         } else if id == win32_kernel32.EXP_CLOSE_HANDLE {
-            .Continue { rax: win32_kernel32.close_handle(mut nt, args.arg(0u64)).to_u64() }
+            let hobj = args.arg(0u64)
+            if win32_kernel32.is_file_mapping_handle(hobj) {
+                put_slot_mt(h, SLOT_NT, h.nt, move nt)
+                let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
+                    return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 CloseHandle(file_mapping)" })
+                }
+                let ok = win32_kernel32.close_file_mapping(mut k32, hobj).to_u64()
+                put_slot_mt(h, SLOT_K32, h.k32, move k32)
+                return .Continue { rax: ok }
+            }
+            .Continue { rax: win32_kernel32.close_handle(mut nt, hobj).to_u64() }
         } else if id == win32_kernel32.EXP_EXIT_PROCESS {
             let code = args.u32(0u64)
             let _ = win32_kernel32.exit_process(mut nt, code)
+            mark_process_exiting(h)
             .Stop(.Exit { code, reason: "ExitProcess($code)" })
         } else {
             let code = args.u32(1u64)
             match win32_kernel32.terminate_process(mut nt, args.arg(0u64), code) {
-                .TerminateProcess(c) => .Stop(.Exit { code: c, reason: "TerminateProcess($c)" })
+                .TerminateProcess(c) => {
+                    mark_process_exiting(h)
+                    .Stop(.Exit { code: c, reason: "TerminateProcess($c)" })
+                }
                 .Return64(v) => .Continue { rax: v }
                 _ => .Continue { rax: 0u64 }
             }
         }
-        put_slot(h.nt, move nt)
+        put_slot_mt(h, SLOT_NT, h.nt, move nt)
         return res
     }
 
-    // 3. `k32`-only callback-bearing exports (do NOT hold `nt` while running callbacks).
-    //    Note: `CloseThreadpoolCleanupGroupMembers` and `WaitForThreadpoolWaitCallbacks`
-    //    currently require `mut nt: NtdllState` in `win32-kernel32` (to poll wait handles
-    //    via `nt_wait_for_single_object`), so they remain in section 4 until decoupled upstream.
+    // 3. `k32`-only callback-bearing exports (do NOT hold `nt` while running callbacks;
+    //    `SubmitThreadpoolWork` and `TrySubmitThreadpoolCallback` dispatch asynchronously
+    //    to `run_thread_spawner` so workers execute concurrently).
     if id == win32_kernel32.EXP_WAIT_FOR_THREADPOOL_WORK_CALLBACKS
         || id == win32_kernel32.EXP_CLOSE_THREADPOOL_WORK
         || id == win32_kernel32.EXP_SUBMIT_THREADPOOL_WORK
@@ -1963,20 +2062,69 @@ priv fn dispatch_kernel32_call(
         || id == win32_kernel32.EXP_FLS_FREE
         || id == win32_kernel32.EXP_EXIT_THREAD
     {
-        let .Some(k32) = take_slot(h.k32) else {
+        if id == win32_kernel32.EXP_SUBMIT_THREADPOOL_WORK {
+            let pwk = args.arg(0u64)
+            let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 SubmitThreadpoolWork" })
+            }
+            let item = win32_kernel32.peek_work_item_for_async(k32, pwk)
+            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            if item is .Some((cb, ctx, group)) {
+                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                    inc_inflight(mut m.tp_work_inflight, pwk)
+                    inc_inflight(mut m.tp_group_inflight, group)
+                }
+                if h.spawn_tx.try_send(.TpWork { cb, ctx, pwk, group }) is .Err(_) {
+                    std.sync.Shared.with_mutex(h.meta) { mut m =>
+                        dec_inflight(mut m.tp_work_inflight, pwk)
+                        dec_inflight(mut m.tp_group_inflight, group)
+                    }
+                }
+            }
+            return .Continue { rax: 0u64 }
+        }
+        if id == win32_kernel32.EXP_TRY_SUBMIT_THREADPOOL_CALLBACK {
+            let pfns = args.arg(0u64)
+            if pfns == 0u64 {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return .Continue { rax: 0u64 }
+            }
+            let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 TrySubmitThreadpoolCallback" })
+            }
+            let grp_opt = win32_kernel32.parse_tp_env_cleanup_group(k32, args.arg(2u64))
+            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            let .Some(group) = grp_opt else {
+                return .Continue { rax: 0u64 }
+            }
+            std.sync.Shared.with_mutex(h.meta) { mut m =>
+                inc_inflight(mut m.tp_group_inflight, group)
+            }
+            if h.spawn_tx.try_send(.TpWork { cb: pfns, ctx: args.arg(1u64), pwk: 0u64, group }) is .Err(_) {
+                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                    dec_inflight(mut m.tp_group_inflight, group)
+                }
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+                return .Continue { rax: 0u64 }
+            }
+            return .Continue { rax: 1u64 }
+        }
+        if id == win32_kernel32.EXP_WAIT_FOR_THREADPOOL_WORK_CALLBACKS {
+            let pwk = args.arg(0u64)
+            let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 WaitForThreadpoolWorkCallbacks" })
+            }
+            win32_kernel32.wait_for_threadpool_work_callbacks(mut k32, pwk, args.u32(1u64))
+            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            wait_tp_work_inflight(h, pwk)
+            return .Continue { rax: 0u64 }
+        }
+        let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 k32-op #$id" })
         }
-        let res: DispatchAction = if id == win32_kernel32.EXP_WAIT_FOR_THREADPOOL_WORK_CALLBACKS {
-            win32_kernel32.wait_for_threadpool_work_callbacks(mut k32, args.arg(0u64), args.u32(1u64))
-            .Continue { rax: 0u64 }
-        } else if id == win32_kernel32.EXP_CLOSE_THREADPOOL_WORK {
+        let res: DispatchAction = if id == win32_kernel32.EXP_CLOSE_THREADPOOL_WORK {
             win32_kernel32.close_threadpool_work(mut k32, args.arg(0u64))
             .Continue { rax: 0u64 }
-        } else if id == win32_kernel32.EXP_SUBMIT_THREADPOOL_WORK {
-            win32_kernel32.submit_threadpool_work(mut k32, args.arg(0u64))
-            .Continue { rax: 0u64 }
-        } else if id == win32_kernel32.EXP_TRY_SUBMIT_THREADPOOL_CALLBACK {
-            .Continue { rax: win32_kernel32.try_submit_threadpool_callback(mut k32, args.arg(0u64), args.arg(1u64), args.arg(2u64)).to_u64() }
         } else if id == win32_kernel32.EXP_WAIT_FOR_THREADPOOL_TIMER_CALLBACKS {
             win32_kernel32.wait_for_threadpool_timer_callbacks(mut k32, args.arg(0u64), args.u32(1u64))
             .Continue { rax: 0u64 }
@@ -1987,40 +2135,39 @@ priv fn dispatch_kernel32_call(
         } else {
             let code = args.u32(0u64)
             let _ = win32_kernel32.exit_thread(mut k32, code)
-            .Stop(.Exit { code, reason: "ExitThread($code)" })
+            .Stop(.ThreadExit { code })
         }
-        put_slot(h.k32, move k32)
+        put_slot_mt(h, SLOT_K32, h.k32, move k32)
         return res
     }
 
     // 4. General `kernel32` dispatch (takes `k32` then `nt` in canonical lock order).
-    let .Some(k32) = take_slot(h.k32) else {
+    let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
         let name = win32_kernel32.export_name_by_id(id) ?? "#$id"
         emit_stderr_line("error: re-entrant kernel32.dll!$name while Kernel32State unavailable")
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32!$name" })
     }
-    let .Some(nt) = take_slot(h.nt) else {
-        put_slot(h.k32, move k32)
+    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
+        put_slot_mt(h, SLOT_K32, h.k32, move k32)
         let name = win32_kernel32.export_name_by_id(id) ?? "#$id"
         emit_stderr_line("error: re-entrant kernel32.dll!$name while NtdllState unavailable")
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32!$name" })
     }
     let outcome = win32_kernel32.dispatch_kernel32_by_id(mut k32, mut nt, id, args)
-    put_slot(h.nt, move nt)
-    put_slot(h.k32, move k32)
+    put_slot_mt(h, SLOT_NT, h.nt, move nt)
+    put_slot_mt(h, SLOT_K32, h.k32, move k32)
     match outcome {
         .Return64(v) => .Continue { rax: v }
-        .TerminateProcess(code) => .Stop(.Exit { code, reason: "ExitProcess($code)" })
-        .TerminateThread(code) => .Stop(.Exit { code, reason: "ExitThread($code)" })
+        .TerminateProcess(code) => {
+            mark_process_exiting(h)
+            .Stop(.Exit { code, reason: "ExitProcess($code)" })
+        }
+        .TerminateThread(code) => .Stop(.ThreadExit { code })
         .Unwind(target) => {
             apply_unwind_target(mut cpu, target)
             .ContinueCpu
         }
-        .SpawnThread(_req) => {
-            log_unimpl_once(h, "kernel32.dll!CreateThread", "multithreading unsupported in M1")
-            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_SUPPORTED)
-            .Continue { rax: 0u64 }
-        }
+        .SpawnThread(req) => .Continue { rax: spawn_guest_thread(h, req) }
         .RaiseException(req) => {
             let code_hex = win32_abi_core.format_hex_u64(req.code.to_u64())
             let rip_sym = symbolize_addr(h, cpu.rip)
@@ -2102,6 +2249,7 @@ priv fn dispatch_crt_call(
     if id == win32_crt.EXP_EXIT {
         let code = args.i32(0u64).cast_unsigned()
         drain_crt_atexit(h)
+        mark_process_exiting(h)
         return .Stop(.Exit { code, reason: "exit($code)" })
     }
     if id == win32_crt.EXP_MEMCPY { return .Continue { rax: win32_crt.crt_memcpy(args.rcx, args.rdx, args.r8) } }
@@ -2130,7 +2278,7 @@ priv fn dispatch_crt_call(
         return .Continue { rax: win32_crt.crt_putchar(args.i32(0u64)).cast_unsigned().to_u64() }
     }
 
-    let .Some(crt) = take_slot(h.crt) else {
+    let .Some(crt) = take_slot_mt(h, SLOT_CRT, h.crt) else {
         let name = win32_crt.export_name_by_id(id) ?? "#$id"
         emit_stderr_line("error: re-entrant ucrtbase.dll!$name while CrtState unavailable")
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt!$name" })
@@ -2142,7 +2290,7 @@ priv fn dispatch_crt_call(
         cpu.xmm_get(3u8).0,
     )
     let res = win32_crt.dispatch_crt_by_id_xmm(mut crt, id, args, xmm)
-    put_slot(h.crt, move crt)
+    put_slot_mt(h, SLOT_CRT, h.crt, move crt)
     if res.returns_xmm0 {
         cpu.xmm_set(0u8, res.xmm0, 0u64)
         return .Continue { rax: 0u64 }
@@ -2150,7 +2298,10 @@ priv fn dispatch_crt_call(
     match res.outcome {
         .Return(v) => .Continue { rax: v.to_u64() }
         .Return64(v) => .Continue { rax: v }
-        .ExitProcess(code) => .Stop(.Exit { code, reason: "crt_exit($code)" })
+        .ExitProcess(code) => {
+            mark_process_exiting(h)
+            .Stop(.Exit { code, reason: "crt_exit($code)" })
+        }
         .LongJmp(target) => {
             if !apply_longjmp(mut cpu, target) {
                 emit_stderr_line("error: longjmp failed to read _JUMP_BUFFER")
@@ -2235,11 +2386,11 @@ priv fn dispatch_uga_call(
         return .Continue { rax: win32_user_gdi_advapi.def_window_proc_w(rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) }
     }
     let uga_args = make_uga_args(rcx, rdx, r8, r9, rsp)
-    let .Some(uga) = take_slot(h.uga) else {
+    let .Some(uga) = take_slot_mt(h, SLOT_UGA, h.uga) else {
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant user/gdi/advapi #$id" })
     }
     let res = win32_user_gdi_advapi.dispatch_by_id(mut uga, id, uga_args)
-    put_slot(h.uga, move uga)
+    put_slot_mt(h, SLOT_UGA, h.uga, move uga)
     match res {
         .Some(v) => .Continue { rax: v }
         .None => {
@@ -2258,8 +2409,8 @@ priv fn dispatch_host_call(
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     std.sync.Shared.with_mutex(h.meta) { mut m =>
         m.host_calls += 1u64
-        m.active_rsp = cpu.gpr[x86_cpu.GPR_RSP]
     }
+    set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
     let verbose = meta_is_verbose(h)
     let rcx = cpu.gpr[x86_cpu.GPR_RCX]
     let rdx = cpu.gpr[x86_cpu.GPR_RDX]
@@ -2351,11 +2502,11 @@ priv fn dispatch_host_call(
         }
         .Winmm(exp) => {
             let a: [u64; 2] = [rcx, rdx]
-            let .Some(wm) = take_slot(h.winmm) else {
+            let .Some(wm) = take_slot_mt(h, SLOT_WINMM, h.winmm) else {
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant winmm" })
             }
             let rax = win32_winmm.dispatch_winmm_export(mut wm, exp, a)
-            put_slot(h.winmm, move wm)
+            put_slot_mt(h, SLOT_WINMM, h.winmm, move wm)
             .Continue { rax }
         }
         .UserGdiAdvapi(id) => {
@@ -2375,29 +2526,29 @@ priv fn dispatch_host_call(
                 x86_exec.read_win64_arg(cpu, 7u64) ?? 0u64,
                 x86_exec.read_win64_arg(cpu, 8u64) ?? 0u64,
             ]
-            let .Some(ws) = take_slot(h.ws2) else {
+            let .Some(ws) = take_slot_mt(h, SLOT_WS2, h.ws2) else {
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ws2_32" })
             }
             let rax = win32_ws2.dispatch_ws2(mut ws, exp, wargs)
-            put_slot(h.ws2, move ws)
+            put_slot_mt(h, SLOT_WS2, h.ws2, move ws)
             .Continue { rax }
         }
         .Registry(exp) => {
             let r_args = win32_registry.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-            let .Some(rs) = take_slot(h.reg_state) else {
+            let .Some(rs) = take_slot_mt(h, SLOT_REG, h.reg_state) else {
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant registry" })
             }
             let rax = win32_registry.dispatch_registry_export(mut rs, exp, r_args)
-            put_slot(h.reg_state, move rs)
+            put_slot_mt(h, SLOT_REG, h.reg_state, move rs)
             .Continue { rax }
         }
         .ComShell(id) => {
             let cs_args = win32_com_shell.Win64Args.from_host_call_xmm0(rcx, rdx, r8, r9, rsp, cpu.xmm_get(0u8).0)
-            let .Some(cs) = take_slot(h.com) else {
+            let .Some(cs) = take_slot_mt(h, SLOT_COM, h.com) else {
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant com-shell" })
             }
             let outcome = win32_com_shell.dispatch_com_shell_by_id(mut cs, id, cs_args)
-            put_slot(h.com, move cs)
+            put_slot_mt(h, SLOT_COM, h.com, move cs)
             match outcome {
                 .Return(v) => .Continue { rax: v.to_u64() }
                 .Return64(v) => .Continue { rax: v }
@@ -2565,13 +2716,13 @@ priv fn run_guest_call_jit(
     x87_addr: u64,
 ) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
     let saved_tls = x86_exec.SavedTls.capture()
-    let prev_rsp = std.sync.Shared.with_mutex(h.meta) { mut m => m.active_rsp }
+    let prev_rsp = get_thread_frame(h).active_rsp
     let call_ctx = x86_exec.CallCtx.new(teb, sentinel, DEFAULT_MAX_STEPS, entry_rip)
     let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
     let _ = (try call_ctx.enter_tls(ctx_addr, cpu_addr)).is_ok()
     defer {
         saved_tls.restore()
-        std.sync.Shared.with_mutex(h.meta) { mut m => m.active_rsp = prev_rsp }
+        set_thread_active_rsp(h, prev_rsp)
     }
 
     let entered = false
@@ -2582,9 +2733,9 @@ priv fn run_guest_call_jit(
             cpu.write_gpr(.RSP, orig_rsp)
             return .Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] }
         }
+        set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
         let now_ns = std.sys.Clock.now()
         let (burst_cap, tripped) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-            m.active_rsp = cpu.gpr[x86_cpu.GPR_RSP]
             let tr = m.limits.check(now_ns)
             (m.limits.next_burst(now_ns), tr)
         }
@@ -2827,9 +2978,9 @@ priv fn run_guest_call(
         return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "failed to build Win64 frame: null entry" })
     }
     let n_stack = args.stack_args.len()
-    let (stack_limit, stack_base) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        (m.stack_limit, m.stack_base)
-    }
+    let tf = get_thread_frame(h)
+    let stack_limit = tf.stack_limit
+    let stack_base = tf.stack_base
     if validate_win64_frame_bounds(cpu.gpr[x86_cpu.GPR_RSP], n_stack, stack_limit, stack_base).is_none() {
         let rsp_hex = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RSP])
         let msg = "failed to build Win64 frame: RSP $rsp_hex outside guest stack bounds"
@@ -2901,9 +3052,9 @@ priv fn run_guest_call(
     let teb = if cpu.jx.teb != 0u64 {
         cpu.jx.teb
     } else {
-        std.sync.Shared.with_mutex(h.meta) { mut m => m.teb_va }
+        tf.teb_va
     }
-    if jit_enabled {
+    if jit_enabled && !tf.is_worker {
         // The fault-trapped frame probe above verified the stack page is writable;
         // `cpu` still holds pre-frame state for `ExecEngine.call_guest_jit`.
         return run_guest_call_jit(
@@ -2943,7 +3094,7 @@ priv fn run_guest_call(
         }
     }
     let saved_tls = x86_exec.SavedTls.capture()
-    let prev_rsp = std.sync.Shared.with_mutex(h.meta) { mut m => m.active_rsp }
+    let prev_rsp = get_thread_frame(h).active_rsp
     let call_ctx = x86_exec.CallCtx.new(teb, sentinel, DEFAULT_MAX_STEPS, entry_rip)
     let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
     let _ = (try call_ctx.enter_tls(ctx_addr, cpu_addr)).is_ok()
@@ -2955,7 +3106,7 @@ priv fn run_guest_call(
             cpu.jx.avx512_state = 0u64
         }
         saved_tls.restore()
-        std.sync.Shared.with_mutex(h.meta) { mut m => m.active_rsp = prev_rsp }
+        set_thread_active_rsp(h, prev_rsp)
     }
 
     loop {
@@ -2963,9 +3114,12 @@ priv fn run_guest_call(
             cpu.write_gpr(.RSP, orig_rsp)
             return .Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] }
         }
+        if tf.is_worker && is_process_exiting(h) {
+            return .Stopped(.ThreadExit { code: 0u32 })
+        }
+        set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
         let now_ns = std.sys.Clock.now()
         let (burst_cap, tripped) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-            m.active_rsp = cpu.gpr[x86_cpu.GPR_RSP]
             let tr = m.limits.check(now_ns)
             (m.limits.next_burst(now_ns), tr)
         }
@@ -3013,8 +3167,8 @@ priv fn run_guest_call(
                 let ran_steps = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_STEPS)
                 std.sync.Shared.with_mutex(h.meta) { mut m =>
                     m.limits.record_steps(ran_steps)
-                    m.active_rsp = cpu.gpr[x86_cpu.GPR_RSP]
                 }
+                set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
                 let rec = port_signals.fault_to_exception_record(fault, cpu.rip)
                 let desc = port_signals.format_fault(fault)
                 let sym = symbolize_addr(h, cpu.rip)
@@ -3142,6 +3296,18 @@ priv fn make_empty_meta(
         unimpl_logged: Set.new()
         crt_atexit: []
         crt_atexit_ran: false
+        slot_owners: [0u64; 9]
+        destroying: false
+        process_exiting: false
+        thread_frames: Map.new()
+        threads: Map.new()
+        next_thread_seq: 1u64
+        next_tid: 2u32
+        disabled_thread_notify: Set.new()
+        tp_work_inflight: Map.new()
+        tp_group_inflight: Map.new()
+        wait_buf_va: 0u64
+        wait_buf_len: 0u64
     }
 }
 
@@ -3160,6 +3326,7 @@ priv fn execute_mapped_guest(
     if init_stop is .Some(ps) {
         return match ps {
             .Exit { code, reason } => (win32_exit_to_u8(code), reason)
+            .ThreadExit { code } => (win32_exit_to_u8(code), "ExitThread($code)")
             .Fault { exit_code, reason } => (exit_code, reason)
             _ => (EXIT_FAULT, "unexpected init unwind")
         }
@@ -3173,6 +3340,7 @@ priv fn execute_mapped_guest(
         }
         .Stopped(ps) => match ps {
             .Exit { code, reason } => (win32_exit_to_u8(code), reason)
+            .ThreadExit { code } => (win32_exit_to_u8(code), "ExitThread($code)")
             .Fault { exit_code, reason } => (exit_code, reason)
             .Unwind { .. } => (EXIT_FAULT, "unhandled unwind")
             .None => (EXIT_OK, "ok")
@@ -3185,7 +3353,7 @@ priv fn execute_mapped_guest(
 pub fn run_config(
     cfg: RunnerConfig,
     env: RunnerEnv,
-) -> RunOutput needs { RunnerHostServices } {
+) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks } {
     let verbose = cfg.verbose
     let fail_on_unimpl = cfg.fail_on_unimpl_op ?? (env.fail_on_unimpl_op ?? true)
     let jit_enabled = cfg.jit ?? (env.jit ?? false)
@@ -3533,6 +3701,8 @@ pub fn run_config(
         jit_enabled,
         limits,
     )
+    let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
+    let spawn_tx = spawn_ch.sink()
     let handle = RunnerHandle {
         nt: std.sync.Shared.new_mutex(.Some(move nt_state))
         k32: std.sync.Shared.new_mutex(.Some(move k32_state))
@@ -3546,6 +3716,7 @@ pub fn run_config(
         jit_engine: std.sync.Shared.new_mutex(.None)
         mapper: std.sync.Shared.new_mutex(.Some(move mapper))
         meta: std.sync.Shared.new_mutex(move meta)
+        spawn_tx: move spawn_tx
     }
     defer {
         destroy_runner_state(handle)
@@ -3554,6 +3725,7 @@ pub fn run_config(
     sync_mapper_artifacts(handle)
 
     if cfg.no_run {
+        close_and_drop_spawn_ch(move spawn_ch)
         let labels = std.sync.Shared.with_mutex(handle.meta) { mut m => m.unresolved_labels.clone() }
         if report_json_path is .Some(rp) {
             let js = format_report_json(pe_path, EXIT_OK, "no-run", 0u64, 0u64, labels.view_of(), mod_count)
@@ -3567,6 +3739,7 @@ pub fn run_config(
     }
 
     let .Some(entry_va) = entry_opt else {
+        close_and_drop_spawn_ch(move spawn_ch)
         emit_stderr_line("error: PE '$pe_path' has no entry point (entry_rva == 0)")
         return RunOutput.with_code(EXIT_ERROR, "missing entry point")
     }
@@ -3587,6 +3760,7 @@ pub fn run_config(
     }
     if !was_sig_installed {
         if (try port_signals.install()) is .Err(e) {
+            close_and_drop_spawn_ch(move spawn_ch)
             emit_stderr_line("error: failed to install signal handler: $e")
             return RunOutput.with_code(EXIT_ERROR, "signal install error")
         }
@@ -3600,52 +3774,70 @@ pub fn run_config(
     let final_code: u8 = EXIT_OK
     let final_reason: str = "ok"
 
-    let run_res = try {
-        provide {
-            RunnerRuntimeClock,
-            RunnerStdioSink,
-            RunnerExternalHandleHook(handle.share()),
-            RunnerModuleInfoHooks(handle.share()),
-            win32_crt.CrtAllocator.GuestHeap,
-            RunnerCrtStdio,
-            RunnerEventSignaler(handle.share()),
-            win32_com_shell.ComRegistry.Empty,
-            RunnerChainHooks(handle.share()),
-        } {
-            if jit_enabled {
-                let jit_state = x86_jit_exec.JitExecState.new()
-                provide { x86_jit_exec.JitRunnerLive(move jit_state) } {
-                    match (try x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)) {
-                        .Ok(eng) => {
-                            eng.set_teb(teb_va)
-                            eng.set_tso(true)
-                            for va in all_dispatch_vas() {
-                                let _ = (try eng.hooks.register(va, "builtin", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
-                            }
-                            sync_jit_hooks(handle, mut eng)
-                            put_slot(handle.jit_engine, move eng)
-                            defer destroy_jit_engine(handle)
-                            execute_mapped_guest(handle, teb_va, stack_base, entry_va)
-                        }
-                        .Err(e) => {
-                            let msg = e.to_string()
-                            emit_stderr_line("error: failed to initialize JIT engine: $msg")
-                            (EXIT_ERROR, "jit init error: $msg")
-                        }
-                    }
-                }
-            } else {
-                provide { x86_exec.JitRunner.Disabled } {
-                    execute_mapped_guest(handle, teb_va, stack_base, entry_va)
-                }
-            }
-        }
-    } catch {
-        e => {
+    let shared_crt_heap = match (try win32_crt.CrtHeap.new()) {
+        .Ok(ch) => ch
+        .Err(e) => {
+            close_and_drop_spawn_ch(move spawn_ch)
             emit_stderr_line("error: CRT heap initialization failed: $e")
-            (EXIT_ERROR, "crt heap error")
+            return RunOutput.with_code(EXIT_ERROR, "crt heap error")
         }
     }
+    defer shared_crt_heap.destroy()
+    let spawner_h_mu = std.sync.Mutex.new(handle.share())
+    defer close_runner_handle_mutex(move spawner_h_mu)
+    let spawner_ch_mu = std.sync.Mutex.new(shared_crt_heap.share())
+    defer close_crt_heap_mutex(move spawner_ch_mu)
+    let run_res = scope {
+            let spawner_task = fork {
+                let sh = spawner_h_mu.with { inner => share_runner_handle(inner) }
+                let sch = spawner_ch_mu.with { inner => inner.share() }
+                run_thread_spawner(move sh, move sch, spawn_ch)
+            }
+            let main_res = provide {
+                RunnerRuntimeClock,
+                RunnerStdioSink,
+                RunnerExternalHandleHook(handle.share()),
+                RunnerModuleInfoHooks(handle.share()),
+                win32_crt.CrtAllocator.SharedHeap(shared_crt_heap.share()),
+                RunnerCrtStdio,
+                RunnerEventSignaler(handle.share()),
+                win32_com_shell.ComRegistry.Empty,
+                RunnerChainHooks(handle.share()),
+            } {
+                if jit_enabled {
+                    let jit_state = x86_jit_exec.JitExecState.new()
+                    provide { x86_jit_exec.JitRunnerLive(move jit_state) } {
+                        match (try x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)) {
+                            .Ok(eng) => {
+                                eng.set_teb(teb_va)
+                                eng.set_tso(true)
+                                for va in all_dispatch_vas() {
+                                    let _ = (try eng.hooks.register(va, "builtin", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
+                                }
+                                sync_jit_hooks(handle, mut eng)
+                                put_slot(handle.jit_engine, move eng)
+                                defer destroy_jit_engine(handle)
+                                execute_mapped_guest(handle, teb_va, stack_base, entry_va)
+                            }
+                            .Err(e) => {
+                                let msg = e.to_string()
+                                emit_stderr_line("error: failed to initialize JIT engine: $msg")
+                                (EXIT_ERROR, "jit init error: $msg")
+                            }
+                        }
+                    }
+                } else {
+                    provide { x86_exec.JitRunner.Disabled } {
+                        execute_mapped_guest(handle, teb_va, stack_base, entry_va)
+                    }
+                }
+            }
+            mark_process_exiting(handle)
+            std.sync.Sink.close(handle.spawn_tx)
+            std.tasks.Task.join_ok(move spawner_task)
+            main_res
+    }
+    close_and_drop_spawn_ch(move spawn_ch)
     final_code = run_res.0
     final_reason = run_res.1
 
@@ -3677,7 +3869,7 @@ pub fn run_config(
 pub fn run_args_streaming(
     args: [str],
     env: RunnerEnv,
-) -> RunOutput needs { RunnerHostServices } {
+) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks } {
     match (try parse_args(args)) {
         .Err(CliError { message }) => {
             emit_stderr_line("error: $message")
@@ -3708,6 +3900,7 @@ pub fn run_args(
     RunnerSyms,
     std.sys.Fs,
     std.sys.Clock,
+    std.tasks.Tasks,
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
     win32_crypt32.Crypt32AppleFfi,
@@ -3716,7 +3909,7 @@ pub fn run_args(
 } {
     let cap = OutputCapture.new()
     defer cap.close()
-    let out = provide { OutputSink.Capture(cap.share()) } {
+    let out = provide { OutputSink.Capture(std.sync.Mutex.new(cap.share())) } {
         run_args_streaming(args, env)
     }
     let (so, se) = cap.snapshot()

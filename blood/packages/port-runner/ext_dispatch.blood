@@ -272,9 +272,12 @@ priv fn invoke_guest_callback_args(
         let r9 = if n > 3u64 { args[3] } else { 0u64 }
         return invoke_guest_callback(h, fn_va, rcx, rdx, r8, r9)
     }
-    let (depth, rsp, teb, stack_limit, stack_base) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        (m.callback_depth, m.active_rsp, m.teb_va, m.stack_limit, m.stack_base)
-    }
+    let tf = get_thread_frame(h)
+    let depth = std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth }
+    let rsp = tf.active_rsp
+    let teb = tf.teb_va
+    let stack_limit = tf.stack_limit
+    let stack_base = tf.stack_base
     if depth >= MAX_CALLBACK_DEPTH {
         return .Err(win32_abi_core.STATUS_STACK_OVERFLOW.cast_unsigned().to_u64())
     }
