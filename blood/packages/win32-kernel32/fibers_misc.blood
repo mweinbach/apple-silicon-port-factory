@@ -1,0 +1,1228 @@
+/// Clean-room MIT/Apache-2.0 `kernel32.dll` / `kernelbase.dll` fibers and
+/// remaining OS imports (console, locale/date/time, power, file locks/time,
+/// semaphore open, WOW64/mitigation queries, and string comparison).
+namespace win32_kernel32
+
+pub const FIBER_FLAG_FLOAT_SWITCH: u32 = 0x0000_0001
+priv const FIBER_SLOT_BYTES: u64 = 64
+priv const DEFAULT_FIBER_STACK_BYTES: u64 = 65_536
+priv const MAX_FIBER_STACK_BYTES: u64 = 64 * 1024 * 1024
+priv const FLS_FIBER_KEY_BIT: u64 = 0x8000_0000_0000_0000
+
+priv const DATE_LONGDATE: u32 = 0x0000_0002
+priv const TIME_NOMINUTESORSECONDS: u32 = 0x0000_0001
+priv const TIME_NOSECONDS: u32 = 0x0000_0002
+priv const TIME_NOTIMEMARKER: u32 = 0x0000_0004
+priv const TIME_FORCE24HOURFORMAT: u32 = 0x0000_0008
+priv const IMAGE_FILE_MACHINE_UNKNOWN: u16 = 0x0000
+priv const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664
+priv const STATUS_BREAKPOINT_U32: u32 = 0x8000_0003
+priv const E_NOTIMPL_U32: u32 = 0x8000_4001
+priv const SUSPEND_FAILED_U32: u32 = 0xFFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Fibers (`ConvertThreadToFiber{,Ex}`, `ConvertFiberToThread`, `CreateFiber{,Ex}`,
+// `DeleteFiber`, `SwitchToFiber`, `IsThreadAFiber`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct FiberObj {
+    param: u64
+    start_va: u64
+    stack_base: u64
+    stack_size: u64
+    prev_teb_fiber_data: u64
+    owner_tid: u64
+    flags: u32
+    stack_owned: bool
+    is_thread_fiber: bool
+    started: bool
+}
+
+/// Read-only snapshot of a tracked fiber descriptor.
+@derive(Copy, Eq, Show)
+pub struct FiberInfo {
+    pub fiber_va: u64
+    pub param: u64
+    pub start_va: u64
+    pub stack_base: u64
+    pub stack_size: u64
+    pub flags: u32
+    pub is_thread_fiber: bool
+    pub started: bool
+}
+
+/// Transition descriptor returned by `prepare_fiber_switch` for an embedding
+/// runner that swaps guest CPU context registers and stack pointers.
+@derive(Copy, Eq, Show)
+pub struct FiberSwitchInfo {
+    pub from_fiber: u64
+    pub to_fiber: u64
+    pub to_start_va: u64
+    pub to_param: u64
+    pub to_stack_top: u64
+    pub started: bool
+}
+
+priv fn current_fls_owner_key(state: Kernel32State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid_u64()
+    if state.thread_fibers.get_cloned(tid) is .Some(fva) && fva != 0 {
+        return fva | FLS_FIBER_KEY_BIT
+    }
+    tid
+}
+
+priv fn alloc_fiber_slot(mut state: Kernel32State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.fiber_free_slots.try_pop() is .Some(slot) {
+        let _ = (try port_guest_mem.zero(slot, FIBER_SLOT_BYTES)).is_ok()
+        return .Some(slot)
+    }
+    let ps = host_page_size()
+    let .Some((va, mapped)) = guest_vm_alloc_rw(ps) else { return .None }
+    let _ = (try port_guest_mem.zero(va, mapped)).is_ok()
+    state.fiber_slabs.push((va, mapped))
+    let count = mapped / FIBER_SLOT_BYTES
+    let i: u64 = 1
+    while i < count {
+        state.fiber_free_slots.push(va + i * FIBER_SLOT_BYTES)
+        i += 1
+    }
+    .Some(va)
+}
+
+priv fn release_fiber_obj(
+    mut state: Kernel32State,
+    fva: u64,
+    f: FiberObj,
+) needs { port_guest_mem.GuestMemSys } {
+    if f.stack_owned && f.stack_base != 0 && f.stack_size != 0 {
+        let _ = guest_vm_free(f.stack_base, f.stack_size)
+    }
+    let _ = state.fls_values.remove(fva | FLS_FIBER_KEY_BIT)
+    if fva != 0 {
+        state.fiber_free_slots.push(fva)
+    }
+}
+
+priv fn write_fiber_header(
+    fiber_va: u64,
+    param: u64,
+    stack_top: u64,
+    stack_limit: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    // Win64 `FIBER` prefix: `+0 FiberData` (dereferenced by inline `GetFiberData()`),
+    // `+8 ExceptionList`, `+16 StackBase`, `+24 StackLimit`, `+32 DeallocationStack`.
+    let _ = guest_write_u64(fiber_va + 0, param)
+    let _ = guest_write_u64(fiber_va + 8, std.u64.MAX)
+    let _ = guest_write_u64(fiber_va + 16, stack_top)
+    let _ = guest_write_u64(fiber_va + 24, stack_limit)
+    let _ = guest_write_u64(fiber_va + 32, stack_limit)
+}
+
+priv fn set_teb_fiber_data(val: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va == 0 { return 0 }
+    let prev = guest_read_u64(teb_va + win32_abi_core.TEB_FIBER_DATA) ?? 0u64
+    let _ = guest_write_u64(teb_va + win32_abi_core.TEB_FIBER_DATA, val)
+    prev
+}
+
+/// Remove the calling thread's active fiber record on thread exit (after FLS destructors).
+priv fn cleanup_current_thread_fiber(mut state: Kernel32State) needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid_u64()
+    if state.thread_fibers.remove(tid) is .Some(fva) {
+        if state.fibers.remove(fva) is .Some(f) {
+            let _ = set_teb_fiber_data(f.prev_teb_fiber_data)
+            release_fiber_obj(mut state, fva, f)
+        }
+    }
+}
+
+/// Release all fiber stacks and header slabs during `Kernel32State.destroy()`.
+priv fn destroy_fibers(mut state: Kernel32State) needs { port_guest_mem.GuestMemSys } {
+    let keys = state.fibers.keys()
+    for fva in keys {
+        if state.fibers.remove(fva) is .Some(f) {
+            if f.stack_owned && f.stack_base != 0 && f.stack_size != 0 {
+                let _ = guest_vm_free(f.stack_base, f.stack_size)
+            }
+        }
+    }
+    state.fibers.clear()
+    state.thread_fibers.clear()
+    state.fiber_free_slots.clear()
+    for slab in state.fiber_slabs {
+        let _ = guest_vm_free(slab.0, slab.1)
+    }
+    state.fiber_slabs.clear()
+}
+
+/// Query metadata for a tracked fiber handle `lp_fiber`.
+pub fn fiber_info(state: Kernel32State, lp_fiber: u64) -> Option<FiberInfo> {
+    let .Some(f) = state.fibers.get_view(lp_fiber) else { return .None }
+    .Some(FiberInfo {
+        fiber_va: lp_fiber
+        param: f.param
+        start_va: f.start_va
+        stack_base: f.stack_base
+        stack_size: f.stack_size
+        flags: f.flags
+        is_thread_fiber: f.is_thread_fiber
+        started: f.started
+    })
+}
+
+/// `ConvertThreadToFiberEx(lpParameter, dwFlags)`.
+pub fn convert_thread_to_fiber_ex(
+    mut state: Kernel32State,
+    lp_param: u64,
+    dw_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (dw_flags & (std.u32.MAX ^ FIBER_FLAG_FLOAT_SWITCH)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if state.destroyed {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let tid = current_tid_u64()
+    if state.thread_fibers.contains(tid) {
+        set_last_error_raw(ERROR_ALREADY_FIBER)
+        return 0
+    }
+    let .Some(fva) = alloc_fiber_slot(mut state) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let teb_va = win32_rt_base.tls_get_teb()
+    let stack_top = if teb_va != 0 { guest_read_u64(teb_va + win32_abi_core.TEB_STACK_BASE) ?? 0 } else { 0 }
+    let stack_lim = if teb_va != 0 { guest_read_u64(teb_va + win32_abi_core.TEB_STACK_LIMIT) ?? 0 } else { 0 }
+    write_fiber_header(fva, lp_param, stack_top, stack_lim)
+    let prev_teb = set_teb_fiber_data(fva)
+    // Migrate calling thread's existing FLS slots onto the new primary fiber.
+    if state.fls_values.remove(tid) is .Some(slots) {
+        state.fls_values.insert(fva | FLS_FIBER_KEY_BIT, move slots)
+    }
+    state.fibers.insert(fva, FiberObj {
+        param: lp_param
+        start_va: 0
+        stack_base: stack_lim
+        stack_size: if stack_top >= stack_lim { stack_top - stack_lim } else { 0 }
+        prev_teb_fiber_data: prev_teb
+        owner_tid: tid
+        flags: dw_flags
+        stack_owned: false
+        is_thread_fiber: true
+        started: true
+    })
+    state.thread_fibers.insert(tid, fva)
+    fva
+}
+
+/// `ConvertThreadToFiber(lpParameter)`.
+pub fn convert_thread_to_fiber(
+    mut state: Kernel32State,
+    lp_param: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    convert_thread_to_fiber_ex(mut state, lp_param, 0u32)
+}
+
+/// `ConvertFiberToThread()`.
+pub fn convert_fiber_to_thread(
+    mut state: Kernel32State,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid_u64()
+    let .Some(fva) = state.thread_fibers.remove(tid) else {
+        set_last_error_raw(ERROR_ALREADY_THREAD)
+        return 0
+    }
+    if state.fls_values.remove(fva | FLS_FIBER_KEY_BIT) is .Some(slots) {
+        state.fls_values.insert(tid, move slots)
+    }
+    if state.fibers.remove(fva) is .Some(f) {
+        let _ = set_teb_fiber_data(f.prev_teb_fiber_data)
+        release_fiber_obj(mut state, fva, f)
+    }
+    1
+}
+
+/// `CreateFiberEx(dwStackCommitSize, dwStackReserveSize, dwFlags, lpStartAddress, lpParameter)`.
+pub fn create_fiber_ex(
+    mut state: Kernel32State,
+    commit_size: u64,
+    reserve_size: u64,
+    dw_flags: u32,
+    start_va: u64,
+    lp_param: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if start_va == 0 || (dw_flags & (std.u32.MAX ^ FIBER_FLAG_FLOAT_SWITCH)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if state.destroyed {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let req = std.num.max(commit_size, reserve_size)
+    let want = if req == 0 { DEFAULT_FIBER_STACK_BYTES } else { req }
+    if want > MAX_FIBER_STACK_BYTES {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let .Some(fva) = alloc_fiber_slot(mut state) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let .Some((stack_base, stack_mapped)) = guest_vm_alloc_rw(want) else {
+        state.fiber_free_slots.push(fva)
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    write_fiber_header(fva, lp_param, stack_base + stack_mapped, stack_base)
+    state.fibers.insert(fva, FiberObj {
+        param: lp_param
+        start_va
+        stack_base
+        stack_size: stack_mapped
+        prev_teb_fiber_data: 0
+        owner_tid: 0
+        flags: dw_flags
+        stack_owned: true
+        is_thread_fiber: false
+        started: false
+    })
+    fva
+}
+
+/// `CreateFiber(dwStackSize, lpStartAddress, lpParameter)`.
+pub fn create_fiber(
+    mut state: Kernel32State,
+    stack_size: u64,
+    start_va: u64,
+    lp_param: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_fiber_ex(mut state, stack_size, stack_size, 0u32, start_va, lp_param)
+}
+
+/// `DeleteFiber(lpFiber)`. Deleting the currently running fiber calls `ExitThread(0)`.
+pub fn delete_fiber(
+    mut state: Kernel32State,
+    lp_fiber: u64,
+) -> K32CallOutcome needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    if lp_fiber == 0 {
+        return .Return64(0)
+    }
+    let tid = current_tid_u64()
+    if state.thread_fibers.get_cloned(tid) == .Some(lp_fiber) {
+        return exit_thread(mut state, 0u32)
+    }
+    if state.fibers.remove(lp_fiber) is .Some(f) {
+        if f.owner_tid != 0 && state.thread_fibers.get_cloned(f.owner_tid) == .Some(lp_fiber) {
+            let _ = state.thread_fibers.remove(f.owner_tid)
+        }
+        // Run FLS destructors for the deleted inactive fiber.
+        if state.fls_values.remove(lp_fiber | FLS_FIBER_KEY_BIT) is .Some(slots) {
+            let keys = slots.keys()
+            let pending: Vec<(u64, u64)> = Vec.new()
+            for idx in keys {
+                if slots.get_cloned(idx) is .Some(val) && val != 0 {
+                    if state.fls_callbacks.get_cloned(idx) is .Some(cb) && cb != 0 {
+                        pending.push((cb, val))
+                    }
+                }
+            }
+            release_fiber_obj(mut state, lp_fiber, f)
+            for item in pending {
+                let _ = GuestCallbackRunner.run_callback(item.0, item.1, 0, 0)
+            }
+        } else {
+            release_fiber_obj(mut state, lp_fiber, f)
+        }
+    }
+    .Return64(0)
+}
+
+/// Update fiber ownership and `[TEB + 0x20]` when an embedding runner is about
+/// to perform a real guest CPU register/stack switch to `lp_fiber`.
+/// Returns `.None` if the calling thread is not a fiber or `lp_fiber` is unknown/busy.
+pub fn prepare_fiber_switch(
+    mut state: Kernel32State,
+    lp_fiber: u64,
+) -> Option<FiberSwitchInfo> needs { port_guest_mem.GuestMemSys } {
+    if lp_fiber == 0 { return .None }
+    let tid = current_tid_u64()
+    let .Some(from_fva) = state.thread_fibers.get_cloned(tid) else { return .None }
+    let .Some(target) = state.fibers.remove(lp_fiber) else { return .None }
+    if lp_fiber == from_fva {
+        let info = FiberSwitchInfo {
+            from_fiber: from_fva
+            to_fiber: lp_fiber
+            to_start_va: target.start_va
+            to_param: target.param
+            to_stack_top: target.stack_base + target.stack_size
+            started: target.started
+        }
+        state.fibers.insert(lp_fiber, target)
+        return .Some(info)
+    }
+    if target.owner_tid != 0 && target.owner_tid != tid {
+        state.fibers.insert(lp_fiber, target)
+        return .None
+    }
+    let was_started = target.started
+    let info = FiberSwitchInfo {
+        from_fiber: from_fva
+        to_fiber: lp_fiber
+        to_start_va: target.start_va
+        to_param: target.param
+        to_stack_top: target.stack_base + target.stack_size
+        started: was_started
+    }
+    if state.fibers.remove(from_fva) is .Some(prev_f) {
+        prev_f.owner_tid = 0
+        state.fibers.insert(from_fva, prev_f)
+    }
+    target.owner_tid = tid
+    target.started = true
+    state.fibers.insert(lp_fiber, target)
+    state.thread_fibers.insert(tid, lp_fiber)
+    let _ = set_teb_fiber_data(lp_fiber)
+    .Some(info)
+}
+
+/// `SwitchToFiber(lpFiber)`.
+/// Self-switches are a true no-op returning `.Return64(0)`. Cross-fiber switches
+/// require the embedding runner to swap guest `Cpu` registers via `prepare_fiber_switch`
+/// (since `K32CallOutcome` stays backwards-compatible with existing exhaustive matches),
+/// so cross-fiber calls fail honestly with `ERROR_CALL_NOT_IMPLEMENTED` / `.Unimplemented`
+/// instead of silently returning on the wrong fiber stack.
+pub fn switch_to_fiber(
+    state: Kernel32State,
+    lp_fiber: u64,
+) -> K32CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if lp_fiber == 0 || !state.fibers.contains(lp_fiber) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .Return64(0)
+    }
+    let tid = current_tid_u64()
+    if state.thread_fibers.get_cloned(tid) == .Some(lp_fiber) {
+        return .Return64(0)
+    }
+    set_last_error_raw(ERROR_CALL_NOT_IMPLEMENTED)
+    .Unimplemented
+}
+
+/// `IsThreadAFiber()`.
+pub fn is_thread_a_fiber(state: Kernel32State) -> u32 needs { port_guest_mem.GuestMemSys } {
+    bool_u32(state.thread_fibers.contains(current_tid_u64()))
+}
+
+// ---------------------------------------------------------------------------
+// Remaining `kernel32.dll` & `kernelbase.dll` APIs
+// ---------------------------------------------------------------------------
+
+/// `CancelSynchronousIo(hThread)` — no pending synchronous I/O to cancel.
+pub fn cancel_synchronous_io(h_thread: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_thread == 0 || h_thread == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    set_last_error_raw(ERROR_NOT_FOUND)
+    0
+}
+
+/// `CompareStringOrdinal(lpString1, cchCount1, lpString2, cchCount2, bIgnoreCase)`.
+pub fn compare_string_ordinal(
+    s1_va: u64,
+    cch1: i32,
+    s2_va: u64,
+    cch2: i32,
+    ignore_case: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let flags = if ignore_case != 0 { NORM_IGNORECASE } else { 0u32 }
+    compare_string_ex(0, flags, s1_va, cch1, s2_va, cch2)
+}
+
+/// `DebugBreak()` — raises `STATUS_BREAKPOINT` (`0x8000_0003`) for VEH/SEH dispatch.
+pub fn debug_break() -> K32CallOutcome {
+    let req = RaiseExceptionRequest.zeroed()
+    req.code = STATUS_BREAKPOINT_U32
+    .RaiseException(req)
+}
+
+/// `DeviceIoControl(...)` — honest `ERROR_INVALID_FUNCTION` failure.
+pub fn device_io_control(
+    h_device: u64,
+    bytes_returned_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_write_opt_u32(bytes_returned_va, 0)
+    if h_device == 0 || h_device == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    set_last_error_raw(ERROR_INVALID_FUNCTION)
+    0
+}
+
+/// `EnumSystemLocalesW(lpLocaleEnumProc, dwFlags)` — honest `ERROR_NOT_SUPPORTED`
+/// (avoids re-entrant guest callback invocation while `Kernel32State` is locked).
+pub fn enum_system_locales_w(
+    proc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if proc_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+    } else {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    }
+    0
+}
+
+priv fn read_or_current_system_time(
+    st_va: u64,
+) -> Option<win32_abi_core.SystemTime> needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+} {
+    if st_va == 0 {
+        let ft = win32_ntdll.current_system_filetime()
+        return filetime_to_system_time_value(ft)
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    if !guest_read_bytes(st_va, mut buf) { return .None }
+    (try win32_abi_core.SystemTime.read_le(buf, 0)).ok()
+}
+
+priv fn push_dec_u32(mut out: std.bytes.Bytes, v: u32, min_digits: u32) {
+    if min_digits == 2 && v < 10 {
+        out.push_byte('0')
+    } else if min_digits == 4 {
+        if v < 10 {
+            out.push_str("000")
+        } else if v < 100 {
+            out.push_str("00")
+        } else if v < 1000 {
+            out.push_byte('0')
+        }
+    }
+    out.push_u64(v.to_u64())
+}
+
+priv fn weekday_name_en(dow: u16, short: bool) -> str {
+    match dow {
+        0 => if short { "Sun" } else { "Sunday" }
+        1 => if short { "Mon" } else { "Monday" }
+        2 => if short { "Tue" } else { "Tuesday" }
+        3 => if short { "Wed" } else { "Wednesday" }
+        4 => if short { "Thu" } else { "Thursday" }
+        5 => if short { "Fri" } else { "Friday" }
+        _ => if short { "Sat" } else { "Saturday" }
+    }
+}
+
+priv fn month_name_en(month: u16, short: bool) -> str {
+    match month {
+        1 => if short { "Jan" } else { "January" }
+        2 => if short { "Feb" } else { "February" }
+        3 => if short { "Mar" } else { "March" }
+        4 => if short { "Apr" } else { "April" }
+        5 => "May"
+        6 => if short { "Jun" } else { "June" }
+        7 => if short { "Jul" } else { "July" }
+        8 => if short { "Aug" } else { "August" }
+        9 => if short { "Sep" } else { "September" }
+        10 => if short { "Oct" } else { "October" }
+        11 => if short { "Nov" } else { "November" }
+        _ => if short { "Dec" } else { "December" }
+    }
+}
+
+priv fn format_date_pattern(st: win32_abi_core.SystemTime, pat: str) -> str {
+    let raw = std.bytes.of_str(pat)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let ch = raw[i]
+        if ch == '\'' {
+            i += 1
+            while i < raw.len() {
+                if raw[i] == '\'' {
+                    if i + 1 < raw.len() && raw[i + 1] == '\'' {
+                        out.push_byte('\'')
+                        i += 2
+                    } else {
+                        i += 1
+                        break
+                    }
+                } else {
+                    out.push_byte(raw[i])
+                    i += 1
+                }
+            }
+        } else if ch == 'y' || ch == 'M' || ch == 'd' {
+            let run: u64 = 1
+            while i + run < raw.len() && raw[i + run] == ch {
+                run += 1
+            }
+            if ch == 'y' {
+                if run >= 4 {
+                    push_dec_u32(mut out, st.year.to_u32(), 4)
+                } else if run >= 2 {
+                    push_dec_u32(mut out, (st.year % 100u16).to_u32(), 2)
+                } else {
+                    push_dec_u32(mut out, (st.year % 100u16).to_u32(), 1)
+                }
+            } else if ch == 'M' {
+                if run >= 4 {
+                    out.push_str(month_name_en(st.month, false))
+                } else if run == 3 {
+                    out.push_str(month_name_en(st.month, true))
+                } else if run == 2 {
+                    push_dec_u32(mut out, st.month.to_u32(), 2)
+                } else {
+                    push_dec_u32(mut out, st.month.to_u32(), 1)
+                }
+            } else {
+                if run >= 4 {
+                    out.push_str(weekday_name_en(st.day_of_week, false))
+                } else if run == 3 {
+                    out.push_str(weekday_name_en(st.day_of_week, true))
+                } else if run == 2 {
+                    push_dec_u32(mut out, st.day.to_u32(), 2)
+                } else {
+                    push_dec_u32(mut out, st.day.to_u32(), 1)
+                }
+            }
+            i += run
+        } else {
+            out.push_byte(ch)
+            i += 1
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn format_time_pattern(st: win32_abi_core.SystemTime, pat: str) -> str {
+    let raw = std.bytes.of_str(pat)
+    let out = std.bytes.Bytes.new()
+    let h12: u32 = {
+        let m = (st.hour % 12u16).to_u32()
+        if m == 0 { 12u32 } else { m }
+    }
+    let is_pm = st.hour >= 12u16
+    let i: u64 = 0
+    while i < raw.len() {
+        let ch = raw[i]
+        if ch == '\'' {
+            i += 1
+            while i < raw.len() {
+                if raw[i] == '\'' {
+                    if i + 1 < raw.len() && raw[i + 1] == '\'' {
+                        out.push_byte('\'')
+                        i += 2
+                    } else {
+                        i += 1
+                        break
+                    }
+                } else {
+                    out.push_byte(raw[i])
+                    i += 1
+                }
+            }
+        } else if ch == 'h' || ch == 'H' || ch == 'm' || ch == 's' || ch == 't' {
+            let run: u64 = 1
+            while i + run < raw.len() && raw[i + run] == ch {
+                run += 1
+            }
+            if ch == 'h' {
+                push_dec_u32(mut out, h12, if run >= 2 { 2u32 } else { 1u32 })
+            } else if ch == 'H' {
+                push_dec_u32(mut out, st.hour.to_u32(), if run >= 2 { 2u32 } else { 1u32 })
+            } else if ch == 'm' {
+                push_dec_u32(mut out, st.minute.to_u32(), if run >= 2 { 2u32 } else { 1u32 })
+            } else if ch == 's' {
+                push_dec_u32(mut out, st.second.to_u32(), if run >= 2 { 2u32 } else { 1u32 })
+            } else if run >= 2 {
+                out.push_str(if is_pm { "PM" } else { "AM" })
+            } else {
+                out.push_byte(if is_pm { 'P' } else { 'A' })
+            }
+            i += run
+        } else {
+            out.push_byte(ch)
+            i += 1
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn write_fmt_wstr(out_va: u64, cch_out: i32, text: str) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let utf16 = win32_rt_base.utf8_to_utf16le_z(text)
+    let need = utf16.len() / 2
+    if cch_out < 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if cch_out == 0 {
+        return need.to_i32()
+    }
+    if out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if cch_out.cast_unsigned().to_u64() < need {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    if !guest_write_bytes(out_va, utf16.view_of()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    need.to_i32()
+}
+
+/// `GetDateFormatW(Locale, dwFlags, lpDate, lpFormat, lpDateStr, cchDate)`.
+pub fn get_date_format_w(
+    _locale: u32,
+    flags: u32,
+    date_va: u64,
+    fmt_va: u64,
+    out_va: u64,
+    cch_out: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let .Some(st) = read_or_current_system_time(date_va) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let pat = if fmt_va != 0 {
+        let .Some(s) = read_guest_wstr(fmt_va, ERROR_INVALID_PARAMETER) else { return 0 }
+        s
+    } else if (flags & DATE_LONGDATE) != 0 {
+        "dddd, MMMM d, yyyy"
+    } else {
+        "M/d/yyyy"
+    }
+    let text = format_date_pattern(st, pat)
+    write_fmt_wstr(out_va, cch_out, text)
+}
+
+/// `GetTimeFormatW(Locale, dwFlags, lpTime, lpFormat, lpTimeStr, cchTime)`.
+pub fn get_time_format_w(
+    _locale: u32,
+    flags: u32,
+    time_va: u64,
+    fmt_va: u64,
+    out_va: u64,
+    cch_out: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let .Some(st) = read_or_current_system_time(time_va) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let pat = if fmt_va != 0 {
+        let .Some(s) = read_guest_wstr(fmt_va, ERROR_INVALID_PARAMETER) else { return 0 }
+        s
+    } else {
+        let use24 = (flags & TIME_FORCE24HOURFORMAT) != 0
+        let no_min = (flags & TIME_NOMINUTESORSECONDS) != 0
+        let no_sec = (flags & TIME_NOSECONDS) != 0
+        let no_ampm = (flags & TIME_NOTIMEMARKER) != 0 || use24
+        if use24 {
+            if no_min { "HH" } else if no_sec { "HH:mm" } else { "HH:mm:ss" }
+        } else if no_ampm {
+            if no_min { "h" } else if no_sec { "h:mm" } else { "h:mm:ss" }
+        } else {
+            if no_min { "h tt" } else if no_sec { "h:mm tt" } else { "h:mm:ss tt" }
+        }
+    }
+    let text = format_time_pattern(st, pat)
+    write_fmt_wstr(out_va, cch_out, text)
+}
+
+/// `GetLocaleInfoA(Locale, LCType, lpLCData, cchData)`.
+pub fn get_locale_info_a(
+    _locale: u32,
+    lctype: u32,
+    data_va: u64,
+    cch_data: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let base = lctype & 0x0000_FFFFu32
+    let as_num = (lctype & 0x2000_0000u32) != 0u32
+    if as_num {
+        if cch_data == 0 { return 4 }
+        if data_va == 0 || cch_data < 4 {
+            set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+            return 0
+        }
+        let _ = guest_write_u32(data_va, locale_info_num(base))
+        return 4
+    }
+    let text = locale_info_text(base)
+    let raw = std.bytes.of_str(text)
+    let need = raw.len() + 1
+    if cch_data == 0 { return need.to_i32() }
+    if data_va == 0 || cch_data < 0 || cch_data.cast_unsigned().to_u64() < need {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    if !raw.is_empty() {
+        let _ = guest_write_bytes(data_va, raw.view_of())
+    }
+    let _ = guest_write_u8(data_va + raw.len(), 0u8)
+    need.to_i32()
+}
+
+priv fn read_cstr_slice(va: u64, cch: i32) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return .None }
+    let out: Vec<u8> = []
+    if cch < 0 {
+        let i: u64 = 0
+        while i < MAX_GUEST_STRING_BYTES {
+            let .Some(b) = guest_read_u8(va + i) else { return .None }
+            if b == 0u8 { break }
+            out.push(b)
+            i += 1
+        }
+    } else {
+        let n = std.num.min(cch.cast_unsigned().to_u64(), MAX_GUEST_STRING_BYTES)
+        for i in 0u64..n {
+            let .Some(b) = guest_read_u8(va + i) else { return .None }
+            out.push(b)
+        }
+    }
+    .Some(move out)
+}
+
+/// `GetStringTypeA(Locale, dwInfoType, lpSrcStr, cchSrc, lpCharType)`.
+pub fn get_string_type_a(
+    _locale: u32,
+    info_type: u32,
+    src_va: u64,
+    cch_src: i32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || info_type != 1u32 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(src) = read_cstr_slice(src_va, cch_src) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    for i in 0u64..src.len() {
+        let _ = guest_write_u16(out_va + i * 2, classify_ctype1_u16(src[i].to_u16()))
+    }
+    if cch_src < 0 {
+        let _ = guest_write_u16(out_va + src.len() * 2, 0x0020u16)
+    }
+    1
+}
+
+/// `LCMapStringA(Locale, dwMapFlags, lpSrcStr, cchSrc, lpDestStr, cchDest)`.
+pub fn lcmap_string_a(
+    _locale: u32,
+    flags: u32,
+    src_va: u64,
+    cch_src: i32,
+    dst_va: u64,
+    cch_dst: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(src) = read_cstr_slice(src_va, cch_src) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let include_nul = cch_src < 0
+    let need = src.len() + (if include_nul { 1 } else { 0 })
+    if cch_dst == 0 { return need.to_i32() }
+    if dst_va == 0 || cch_dst < 0 || cch_dst.cast_unsigned().to_u64() < need {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let to_lower = (flags & LCMAP_LOWERCASE) != 0u32
+    let to_upper = (flags & LCMAP_UPPERCASE) != 0u32
+    for i in 0u64..src.len() {
+        let b = src[i]
+        let out_b = if to_lower && b >= 'A' && b <= 'Z' {
+            b + 32u8
+        } else if to_upper && b >= 'a' && b <= 'z' {
+            b - 32u8
+        } else {
+            b
+        }
+        let _ = guest_write_u8(dst_va + i, out_b)
+    }
+    if include_nul {
+        let _ = guest_write_u8(dst_va + src.len(), 0u8)
+    }
+    need.to_i32()
+}
+
+/// `GetSystemPowerStatus(lpSystemPowerStatus)` — reports documented Windows
+/// "unknown" sentinel fields (12 bytes) without fabricating battery telemetry.
+pub fn get_system_power_status(out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let buf: [u8; 12] = [0xFFu8, 0xFFu8, 0xFFu8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    if !guest_write_bytes(out_va, buf) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `GetThreadContext(hThread, lpContext)`.
+pub fn get_thread_context(
+    h_thread: u64,
+    ctx_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, x86_eh.ChainHooks } {
+    if ctx_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if h_thread == CURRENT_THREAD_HANDLE {
+        rtl_capture_context(ctx_va)
+        return 1
+    }
+    if h_thread == 0 || h_thread == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+    } else {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    }
+    0
+}
+
+/// `GetWindowsDirectoryA(lpBuffer, uSize)`.
+pub fn get_windows_directory_a(buf_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    write_sized_cstr(buf_va, cap, "C:\\Windows", false)
+}
+
+/// `GetWindowsDirectoryW(lpBuffer, uSize)`.
+pub fn get_windows_directory_w(buf_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    write_sized_wstr(buf_va, cap, "C:\\Windows", false)
+}
+
+/// `QueueUserAPC(pfnAPC, hThread, dwData)` — honest `ERROR_NOT_SUPPORTED`.
+pub fn queue_user_apc(pfn_apc: u64, h_thread: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pfn_apc == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+    } else if h_thread == 0 || h_thread == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+    } else {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    }
+    0
+}
+
+/// `ReOpenFile(hOriginalFile, dwDesiredAccess, dwShareMode, dwFlagsAndAttributes)`.
+pub fn reopen_file(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_orig: u64,
+    desired_access: u32,
+    share_mode: u32,
+    flags_and_attrs: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if h_orig == 0 || h_orig == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return INVALID_HANDLE_VALUE
+    }
+    let (win_path, is_dir) = match nt.handles.get(h_orig) {
+        .Some(.File(f)) => (f.win_path.clone(), f.is_dir)
+        _ => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    if win_path.is_empty() {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+        return INVALID_HANDLE_VALUE
+    }
+    let encoded = win32_rt_base.utf8_to_utf16le_z(win_path)
+    let .Some((tmp_va, tmp_len)) = guest_vm_alloc_rw(encoded.len()) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return INVALID_HANDLE_VALUE
+    }
+    let _ = guest_write_bytes(tmp_va, encoded.view_of())
+    let eff_flags = if is_dir { flags_and_attrs | FILE_FLAG_BACKUP_SEMANTICS } else { flags_and_attrs }
+    let h = create_file_w(mut state, mut nt, tmp_va, desired_access, share_mode, 0, OPEN_EXISTING, eff_flags, 0)
+    let _ = guest_vm_free(tmp_va, tmp_len)
+    h
+}
+
+/// `ReadConsoleA` / `ReadConsoleW` — returns `1` with `0` chars read (EOF) for
+/// `DEFAULT_STDIN_HANDLE`, matching `read_file` on stdin.
+pub fn read_console_common(
+    h_console: u64,
+    lp_buffer: u64,
+    n_chars: u32,
+    read_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !is_default_stdin(h_console) {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if read_out_va == 0 || (n_chars > 0 && lp_buffer == 0) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let _ = guest_write_u32(read_out_va, 0)
+    1
+}
+
+/// `ReadDirectoryChangesW(...)` — honest `ERROR_NOT_SUPPORTED`.
+pub fn read_directory_changes_w(h_dir: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_dir == 0 || h_dir == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+    } else {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    }
+    0
+}
+
+/// `SetConsoleScreenBufferSize` / `SetConsoleWindowInfo` — honest `ERROR_NOT_SUPPORTED`.
+pub fn console_screen_unimpl(h_console: u64, require_ptr: u64, check_ptr: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if check_ptr && require_ptr == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if !is_default_stdout(h_console) && !is_default_stderr(h_console) {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    set_last_error_raw(ERROR_NOT_SUPPORTED)
+    0
+}
+
+/// `SignalObjectAndWait(hObjectToSignal, hObjectToWaitOn, dwMilliseconds, bAlertable)`.
+pub fn signal_object_and_wait(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_signal: u64,
+    h_wait: u64,
+    timeout_ms: u32,
+    alertable: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let .Some(kind) = nt.handles.kind_of(h_signal) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return WAIT_FAILED
+    }
+    let st = match kind {
+        .Event => win32_ntdll.nt_set_event(nt, h_signal, 0)
+        .Mutex => win32_ntdll.nt_release_mutant(nt, h_signal, 0)
+        .Semaphore => win32_ntdll.nt_release_semaphore(nt, h_signal, 1, 0)
+        _ => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return WAIT_FAILED
+        }
+    }
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return WAIT_FAILED
+    }
+    wait_for_single_object_ex(mut state, mut nt, h_wait, timeout_ms, alertable)
+}
+
+/// `SuspendThread(hThread)` — honest failure (never fakes a suspend count).
+pub fn suspend_thread(h_thread: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_thread == 0 || h_thread == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+    } else {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    }
+    SUSPEND_FAILED_U32
+}
+
+/// `TerminateThread(hThread, dwExitCode)`.
+pub fn terminate_thread(
+    mut state: Kernel32State,
+    h_thread: u64,
+    exit_code: u32,
+) -> K32CallOutcome needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    if h_thread == CURRENT_THREAD_HANDLE {
+        return exit_thread(mut state, exit_code)
+    }
+    if h_thread == 0 || h_thread == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+    } else {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    }
+    .Return64(0)
+}
+
+/// `lstrcmpW(lpString1, lpString2)`.
+pub fn lstrcmp_w(s1_va: u64, s2_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s1_va == s2_va { return 0 }
+    if s1_va == 0 { return -1 }
+    if s2_va == 0 { return 1 }
+    let i: u64 = 0
+    while i < MAX_CONV_ELEMENTS {
+        let a = guest_read_u16(s1_va + i * 2) ?? 0u16
+        let b = guest_read_u16(s2_va + i * 2) ?? 0u16
+        if a != b {
+            return if a < b { -1 } else { 1 }
+        }
+        if a == 0u16 {
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+/// `GetFileTime(hFile, lpCreationTime, lpLastAccessTime, lpLastWriteTime)`.
+pub fn get_file_time(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    ctime_va: u64,
+    atime_va: u64,
+    mtime_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(scratch) = ensure_scratch(mut state, 64) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let st = win32_ntdll.nt_query_information_file(
+        nt,
+        h_file,
+        scratch,
+        scratch + 16,
+        win32_ntdll.FILE_BASIC_INFORMATION_SIZE.to_u32(),
+        win32_ntdll.FILE_BASIC_INFORMATION_CLASS,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    guest_write_opt_u64(ctime_va, guest_read_u64(scratch + 16) ?? 0u64)
+    guest_write_opt_u64(atime_va, guest_read_u64(scratch + 24) ?? 0u64)
+    guest_write_opt_u64(mtime_va, guest_read_u64(scratch + 32) ?? 0u64)
+    1
+}
+
+/// `OpenSemaphoreW(dwDesiredAccess, bInheritHandle, lpName)`.
+pub fn open_semaphore_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    _desired_access: u32,
+    inherit_handle: u32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_guest_wstr(name_va, ERROR_INVALID_PARAMETER) else { return 0 }
+    if name.is_empty() {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    match try_open_named_sync(mut state, mut nt, name, .Semaphore, inherit_handle != 0) {
+        .Opened(h) => h
+        .TypeMismatch => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            0
+        }
+        .NotFound => {
+            set_last_error_raw(ERROR_FILE_NOT_FOUND)
+            0
+        }
+    }
+}
+
+/// `LockFile` / `LockFileEx` / `UnlockFile` / `UnlockFileEx` — honest `ERROR_NOT_SUPPORTED`.
+pub fn file_lock_unimpl(
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !nt.handles.contains_kind(h_file, .File) {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+    } else {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    }
+    0
+}
+
+/// `HeapCompact(hHeap, dwFlags)` — validates heap and returns `0` with `ERROR_NOT_SUPPORTED`.
+pub fn heap_compact(
+    nt: win32_ntdll.NtdllState,
+    h_heap: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if heap_validate(nt, h_heap, 0, 0) == 0 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+    } else {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    }
+    0
+}
+
+/// `HeapWalk(hHeap, lpEntry)` — honest `ERROR_CALL_NOT_IMPLEMENTED`.
+pub fn heap_walk(
+    h_heap: u64,
+    entry_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_heap == 0 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+    } else if entry_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+    } else {
+        set_last_error_raw(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    0
+}
+
+/// `IsWow64Process2(hProcess, pProcessMachine, pNativeMachine)`.
+pub fn is_wow64_process2(
+    h_process: u64,
+    proc_machine_va: u64,
+    native_machine_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_process != CURRENT_PROCESS_HANDLE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if proc_machine_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if !guest_write_u16(proc_machine_va, IMAGE_FILE_MACHINE_UNKNOWN) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    if native_machine_va != 0 && !guest_write_u16(native_machine_va, IMAGE_FILE_MACHINE_AMD64) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `GetProcessMitigationPolicy(hProcess, MitigationPolicy, lpBuffer, dwLength)` —
+/// honest `ERROR_NOT_SUPPORTED`.
+pub fn get_process_mitigation_policy(
+    h_process: u64,
+    buf_va: u64,
+    len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_process != CURRENT_PROCESS_HANDLE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+    } else if buf_va == 0 || len == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+    } else {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    }
+    0
+}
+
+/// `QuirkIsEnabled(quirk, enabled)` — honest `ERROR_NOT_SUPPORTED`.
+pub fn quirk_is_enabled(enabled_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if enabled_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+    } else {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    }
+    0
+}
+
+/// `WerRegisterCustomMetadata` / `WerUnregisterCustomMetadata` — honest `E_NOTIMPL`.
+pub fn wer_metadata_unimpl() -> u32 {
+    E_NOTIMPL_U32
+}

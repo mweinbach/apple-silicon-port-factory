@@ -1,0 +1,664 @@
+/// Unit tests for Phase 5B clean-room `win32_kernel32` additions:
+/// - Anonymous pipes (`CreatePipe`, `WriteFile`, `PeekNamedPipe`, `ReadFile`,
+///   `SetNamedPipeHandleState`, `GetNamedPipeInfo`, `GetNamedPipeHandleState{A,W}`,
+///   `GetFileType`, `DuplicateHandle`, `SetHandleInformation`, broken-pipe EOF,
+///   and honest named-pipe failures)
+/// - VEH/VCH ordering (`Add/RemoveVectored{Exception,Continue}Handler`, `veh_handlers`, `vch_handlers`)
+/// - IOCP (`CreateIoCompletionPort`, `PostQueuedCompletionStatus`,
+///   `GetQueuedCompletionStatus`, `GetQueuedCompletionStatusEx`, timeout,
+///   cross-thread `INFINITE` wake, `ERROR_ABANDONED_WAIT_0` on close, and
+///   overlapped pipe completion posting)
+/// - Toolhelp32 (`CreateToolhelp32Snapshot`, `Process32First{,W}`/`Next{,W}`,
+///   `Module32First{,W}`/`Next{,W}`, `Thread32First`/`Next`, `ERROR_NO_MORE_FILES`)
+/// - Fibers (`ConvertThreadToFiber{,Ex}`, `ConvertFiberToThread`, `CreateFiber{,Ex}`,
+///   `DeleteFiber`, `SwitchToFiber`, `IsThreadAFiber`, `[TEB + 0x20]`, `Fls*` migration)
+/// - Process/job/priority/memory (`CreateProcess{A,W}` honest error, `GetStartupInfoA`,
+///   `GetPriorityClass`/`SetPriorityClass`, `GetProcessMemoryInfo`/`K32GetProcessMemoryInfo`,
+///   `K32GetModuleInformation`, `CreateJobObject{A,W}`/`AssignProcessToJobObject`/
+///   `SetInformationJobObject`/`QueryInformationJobObject`)
+/// - Extended OS exports (`CompareStringOrdinal`, `lstrcmpW`, `GetDateFormatW`,
+///   `GetTimeFormatW`, `GetLocaleInfoA`, `GetStringTypeA`, `LCMapStringA`,
+///   `GetWindowsDirectory{A,W}`, `GetSystemPowerStatus`, `IsWow64Process2`,
+///   `SetHandleCount`, `SignalObjectAndWait`, `OpenSemaphoreW`, `GetFileTime`,
+///   `ReOpenFile`, `DebugBreak`, `ReadConsole{A,W}`, and honest failures)
+namespace win32_kernel32
+
+priv fn make_p5b_k32() -> Kernel32State {
+    let cfg = Kernel32Config.new("\"C:\\bin\\demo.exe\" --flag")
+    cfg.pid = 4242u32
+    cfg.image_base = 0x0000_0001_4000_0000u64
+    cfg.exe_path = "C:\\bin\\demo.exe"
+    Kernel32State.new(move cfg)
+}
+
+test "anonymous pipe read write peek duplicate handle info and broken pipe" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+    } {
+        let tls = save_tls()
+        let state = make_p5b_k32()
+        let nt = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig.with_drive_c("/vfs"))?
+        let (buf, buf_len) = alloc_test_buf(8192)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let hr_va = buf + 0
+        let hw_va = buf + 8
+        let n_va = buf + 16
+        let avail_va = buf + 20
+        let left_va = buf + 24
+        let sa_va = buf + 32
+        let _ = guest_write_u32(sa_va + 0, 24u32)
+        let _ = guest_write_u32(sa_va + 16, 1u32) // bInheritHandle = TRUE
+
+        assert create_pipe(mut state, hr_va, hw_va, sa_va, 2048u32) == 1
+        let hr = guest_read_u64(hr_va) ?? 0
+        let hw = guest_read_u64(hw_va) ?? 0
+        assert hr != 0 && hw != 0 && hr != hw
+        assert is_k32_ext_handle(hr) && is_k32_owned_handle(hr)
+        assert !is_file_mapping_handle(hr)
+        assert get_file_type_with_state(state, nt, hr) == FILE_TYPE_PIPE
+        assert get_file_type_with_state(state, nt, hw) == FILE_TYPE_PIPE
+
+        // Handle info inherit flag & SetHandleInformation via dispatch.
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_GET_HANDLE_INFORMATION,
+            win32_ntdll.Win64Args.from_regs(hr, n_va, 0, 0, 0),
+        ) == .Return64(1)
+        assert (guest_read_u32(n_va) ?? 0) == win32_rt_base.HANDLE_FLAG_INHERIT
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_SET_HANDLE_INFORMATION,
+            win32_ntdll.Win64Args.from_regs(hr, win32_rt_base.HANDLE_FLAG_INHERIT.to_u64(), 0, 0, 0),
+        ) == .Return64(1)
+        assert get_k32_ext_handle_information(state, hr, n_va) == 1
+        assert (guest_read_u32(n_va) ?? 99) == 0
+
+        // Empty pipe peek returns 1 with 0 bytes available; ReadFile returns ERROR_NO_DATA (232).
+        let rx_va = buf + 128
+        assert peek_named_pipe(state, hr, rx_va, 16u32, n_va, avail_va, left_va) == 1
+        assert (guest_read_u32(n_va) ?? 99) == 0
+        assert (guest_read_u32(avail_va) ?? 99) == 0
+        assert (guest_read_u32(left_va) ?? 99) == 0
+        assert pipe_try_read_would_block(state, hr)
+        assert read_file(mut state, mut nt, hr, rx_va, 4u32, n_va, 0) == 0
+        assert get_last_error() == ERROR_NO_DATA
+
+        // Write, partial peek (non-consuming), then read in two chunks.
+        let tx_va = buf + 256
+        write_cstr(tx_va, "hello pipe!")
+        assert write_file(mut state, mut nt, hw, tx_va, 11u32, n_va, 0) == 1
+        assert (guest_read_u32(n_va) ?? 0) == 11
+        assert peek_named_pipe(state, hr, rx_va, 5u32, n_va, avail_va, left_va) == 1
+        assert (guest_read_u32(n_va) ?? 0) == 5
+        assert (guest_read_u32(avail_va) ?? 0) == 11
+        assert (guest_read_u32(left_va) ?? 99) == 0
+        let _ = guest_write_u8(rx_va + 5, 0u8)
+        assert (read_guest_cstr(rx_va, 0) ?? "") == "hello"
+
+        // Mode & info queries.
+        let mode_va = buf + 64
+        let _ = guest_write_u32(mode_va, PIPE_NOWAIT)
+        assert set_named_pipe_handle_state(mut state, hr, mode_va, 0, 0) == 1
+        assert !pipe_try_read_would_block(state, hr)
+        let _ = guest_write_u32(mode_va, 0u32)
+        assert get_named_pipe_handle_state_w(state, hr, mode_va, n_va, 0, 0, buf + 512, 8u32) == 1
+        assert (guest_read_u32(mode_va) ?? 0) == PIPE_NOWAIT
+        assert (guest_read_u32(n_va) ?? 0) == 1
+        let flags_va = buf + 68
+        let out_sz_va = buf + 72
+        let in_sz_va = buf + 76
+        let max_i_va = buf + 80
+        assert get_named_pipe_info(state, hr, flags_va, out_sz_va, in_sz_va, max_i_va) == 1
+        assert (guest_read_u32(flags_va) ?? 99) == PIPE_TYPE_BYTE
+        assert (guest_read_u32(out_sz_va) ?? 0) == 2048
+        assert (guest_read_u32(in_sz_va) ?? 0) == 2048
+        assert (guest_read_u32(max_i_va) ?? 0) == 1
+
+        // Read full payload after non-consuming peek.
+        assert read_file(mut state, mut nt, hr, rx_va, 6u32, n_va, 0) == 1
+        assert (guest_read_u32(n_va) ?? 0) == 6
+        assert read_file(mut state, mut nt, hr, rx_va + 6, 16u32, n_va, 0) == 1
+        assert (guest_read_u32(n_va) ?? 0) == 5
+        let _ = guest_write_u8(rx_va + 11, 0u8)
+        assert (read_guest_cstr(rx_va, 0) ?? "") == "hello pipe!"
+
+        // Duplicate write handle; closing original keeps pipe alive until duplicate closes.
+        let dup_va = buf + 88
+        assert duplicate_k32_ext_handle(
+            mut state, CURRENT_PROCESS_HANDLE, hw, CURRENT_PROCESS_HANDLE, dup_va,
+            0, 0, win32_ntdll.DUPLICATE_SAME_ACCESS,
+        ) == 1
+        let hw2 = guest_read_u64(dup_va) ?? 0
+        assert hw2 != 0 && hw2 != hw
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_CLOSE_HANDLE,
+            win32_ntdll.Win64Args.from_regs(hw, 0, 0, 0, 0),
+        ) == .Return64(1)
+        assert peek_named_pipe(state, hr, 0, 0, 0, avail_va, 0) == 1
+        assert close_k32_handle(mut state, hw2) == 1
+        assert close_k32_handle(mut state, hw2) == 0 // stale handle rejected
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        // After final writer closes and buffer is drained, peek/read return ERROR_BROKEN_PIPE.
+        assert peek_named_pipe(state, hr, 0, 0, 0, avail_va, 0) == 0
+        assert get_last_error() == ERROR_BROKEN_PIPE
+        assert read_file(mut state, mut nt, hr, rx_va, 4u32, n_va, 0) == 0
+        assert get_last_error() == ERROR_BROKEN_PIPE
+        assert close_k32_handle(mut state, hr) == 1
+
+        // Honest named-pipe failures.
+        write_wstr(tx_va, "\\\\.\\pipe\\demo")
+        assert create_named_pipe_unimpl(tx_va) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_CALL_NOT_IMPLEMENTED
+        assert wait_named_pipe_unimpl(tx_va) == 0
+        assert get_last_error() == ERROR_FILE_NOT_FOUND
+        assert named_pipe_conn_unimpl(0x100u64) == 0
+        assert get_last_error() == ERROR_CALL_NOT_IMPLEMENTED
+    }
+}
+
+test "vectored exception and continue handlers preserve first and last order" {
+    provide { port_guest_mem.GuestMemSys } {
+        let tls = save_tls()
+        let state = Kernel32State.with_cmdline("demo.exe")
+        defer {
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        assert add_vectored_exception_handler(mut state, 1u32, 0u64) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        let h1 = add_vectored_exception_handler(mut state, 0u32, 0x1111u64)
+        let h2 = add_vectored_exception_handler(mut state, 0u32, 0x2222u64)
+        let h3 = add_vectored_exception_handler(mut state, 1u32, 0x3333u64)
+        let h4 = add_vectored_exception_handler(mut state, 1u32, 0x4444u64)
+        let h5 = add_vectored_exception_handler(mut state, 0u32, 0x5555u64)
+        assert h1 != 0 && h2 != 0 && h3 != 0 && h4 != 0 && h5 != 0
+
+        let list1 = veh_handlers(state)
+        assert list1.len() == 5
+        assert list1[0] == 0x4444u64
+        assert list1[1] == 0x3333u64
+        assert list1[2] == 0x1111u64
+        assert list1[3] == 0x2222u64
+        assert list1[4] == 0x5555u64
+
+        // VCH is isolated from VEH cookies.
+        let c1 = add_vectored_continue_handler(mut state, 0u32, 0xAAAAu64)
+        let c2 = add_vectored_continue_handler(mut state, 1u32, 0xBBBBu64)
+        assert remove_vectored_exception_handler(mut state, c1) == 0
+        assert remove_vectored_continue_handler(mut state, h1) == 0
+        let clist = vch_handlers(state)
+        assert clist.len() == 2 && clist[0] == 0xBBBBu64 && clist[1] == 0xAAAAu64
+
+        // Removing middle and double-removing.
+        assert remove_vectored_exception_handler(mut state, h3) != 0
+        assert remove_vectored_exception_handler(mut state, h3) == 0
+        assert remove_vectored_exception_handler(mut state, h4) != 0
+        let list2 = veh_handlers(state)
+        assert list2.len() == 3
+        assert list2[0] == 0x1111u64
+        assert list2[1] == 0x2222u64
+        assert list2[2] == 0x5555u64
+
+        assert remove_vectored_continue_handler(mut state, c2) != 0
+        assert remove_vectored_continue_handler(mut state, c1) != 0
+        assert vch_handlers(state).is_empty()
+    }
+}
+
+test "iocp fifo post get get_ex timeout and concurrent wake and abandon" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+        std.tasks.PoolTasks,
+    } {
+        let tls = save_tls()
+        let state = make_p5b_k32()
+        let nt = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig.with_drive_c("/vfs"))?
+        let (buf, buf_len) = alloc_test_buf(8192)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let iocp = create_io_completion_port(mut state, nt, INVALID_HANDLE_VALUE, 0, 0, 2u32)
+        assert iocp != 0
+        assert create_io_completion_port(mut state, nt, INVALID_HANDLE_VALUE, iocp, 0, 0) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        let bytes_va = buf + 0
+        let key_va = buf + 8
+        let ov_va = buf + 16
+        let _ = guest_write_u64(ov_va, 0xDEADu64)
+
+        // Immediate poll on empty queue returns WAIT_TIMEOUT and zeroes *lpOverlapped.
+        assert get_queued_completion_status(state, iocp, bytes_va, key_va, ov_va, 0u32) == 0
+        assert get_last_error() == WAIT_TIMEOUT
+        assert (guest_read_u64(ov_va) ?? 1u64) == 0
+
+        // Short finite timeout returns WAIT_TIMEOUT.
+        assert get_queued_completion_status(state, iocp, bytes_va, key_va, ov_va, 2u32) == 0
+        assert get_last_error() == WAIT_TIMEOUT
+
+        // FIFO ordering across single Get and batch GetEx.
+        assert post_queued_completion_status(state, iocp, 10u32, 0x101u64, 0xA001u64) == 1
+        assert post_queued_completion_status(state, iocp, 20u32, 0x202u64, 0xA002u64) == 1
+        assert post_queued_completion_status(state, iocp, 30u32, 0x303u64, 0xA003u64) == 1
+
+        assert get_queued_completion_status(state, iocp, bytes_va, key_va, ov_va, 0u32) == 1
+        assert (guest_read_u32(bytes_va) ?? 0) == 10
+        assert (guest_read_u64(key_va) ?? 0) == 0x101u64
+        assert (guest_read_u64(ov_va) ?? 0) == 0xA001u64
+
+        let entries_va = buf + 128
+        let rem_va = buf + 24
+        assert get_queued_completion_status_ex(state, iocp, entries_va, 4u32, rem_va, 0u32, 0u32) == 1
+        assert (guest_read_u32(rem_va) ?? 0) == 2
+        assert (guest_read_u64(entries_va + 0) ?? 0) == 0x202u64
+        assert (guest_read_u64(entries_va + 8) ?? 0) == 0xA002u64
+        assert (guest_read_u32(entries_va + 24) ?? 0) == 20
+        assert (guest_read_u64(entries_va + 32) ?? 0) == 0x303u64
+        assert (guest_read_u64(entries_va + 40) ?? 0) == 0xA003u64
+        assert (guest_read_u32(entries_va + 56) ?? 0) == 30
+
+        // Concurrent INFINITE waiter woken by PostQueuedCompletionStatus, then by CloseHandle.
+        let .Some(ring1) = iocp_acquire_ring(state, iocp) else { assert false; return }
+        let .Some(ring2) = iocp_acquire_ring(state, iocp) else {
+            iocp_release_ring(ring1)
+            assert false
+            return
+        }
+        let woke_res = std.sync.Shared.new_atomic(0u64)
+        let ab_res = std.sync.Shared.new_atomic(0u64)
+        defer {
+            woke_res.release_atomic()
+            ab_res.release_atomic()
+        }
+        scope {
+            let t1 = fork {
+                let w_ref = woke_res.share()
+                defer {
+                    iocp_release_ring(ring1)
+                    w_ref.release_atomic()
+                }
+                let ok = get_queued_completion_status_unlocked(ring1, buf + 512, buf + 520, buf + 528, INFINITE)
+                if ok == 1 && (guest_read_u32(buf + 512) ?? 0) == 77 {
+                    w_ref.with { a => a.store(1u64, .Release) }
+                }
+            }
+            let wf = std.sync.WaitFlag.new()
+            let _ = wf.wait_timeout(2_000_000u64)
+            wf.close()
+            assert post_queued_completion_status(state, iocp, 77u32, 0x777u64, 0xB777u64) == 1
+            t1.join_ok()
+
+            let t2 = fork {
+                let a_ref = ab_res.share()
+                defer {
+                    iocp_release_ring(ring2)
+                    a_ref.release_atomic()
+                }
+                let ok = get_queued_completion_status_unlocked(ring2, buf + 640, buf + 648, buf + 656, INFINITE)
+                if ok == 0 && get_last_error() == ERROR_ABANDONED_WAIT_0 {
+                    a_ref.with { a => a.store(1u64, .Release) }
+                }
+            }
+            let wf2 = std.sync.WaitFlag.new()
+            let _ = wf2.wait_timeout(2_000_000u64)
+            wf2.close()
+            assert close_k32_handle(mut state, iocp) == 1
+            t2.join_ok()
+        }
+        assert woke_res.with { a => a.load(.Acquire) } == 1u64
+        assert ab_res.with { a => a.load(.Acquire) } == 1u64
+        assert get_queued_completion_status(state, iocp, bytes_va, key_va, ov_va, 0u32) == 0
+        assert get_last_error() == ERROR_INVALID_HANDLE
+    }
+}
+
+test "toolhelp32 snapshot iterates process module and thread entries" {
+    provide { port_guest_mem.GuestMemSys } {
+        let tls = save_tls()
+        let cfg = Kernel32Config.new("C:\\bin\\demo.exe")
+        cfg.pid = 777u32
+        cfg.image_base = 0x1_4000_0000u64
+        cfg.exe_path = "C:\\bin\\demo.exe"
+        let state = Kernel32State.new(move cfg)
+        let (buf, buf_len) = alloc_test_buf(8192)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        register_snapshot_module(mut state, 0x1_4000_0000u64, 0x20_000u32, "demo.exe", "C:\\bin\\demo.exe")
+        register_snapshot_module(mut state, 0x7_0000_0000u64, 0x10_000u32, "helper.dll", "C:\\bin\\helper.dll")
+        register_snapshot_thread(mut state, 101u32, 777u32, 8)
+        register_snapshot_thread(mut state, 102u32, 777u32, 10)
+
+        let snap = create_toolhelp32_snapshot(
+            mut state,
+            TH32CS_SNAPPROCESS | TH32CS_SNAPMODULE | TH32CS_SNAPTHREAD,
+            0u32,
+        )
+        assert snap != INVALID_HANDLE_VALUE
+
+        // Reject undersized dwSize.
+        let pe_va = buf + 0
+        let _ = guest_write_u32(pe_va, 16u32)
+        assert process32_first_w(mut state, snap, pe_va) == 0
+        assert get_last_error() == ERROR_BAD_LENGTH
+
+        // Process32FirstW / NextW.
+        let _ = guest_write_u32(pe_va, PROCESSENTRY32W_SIZE)
+        assert process32_first_w(mut state, snap, pe_va) == 1
+        assert (guest_read_u32(pe_va + 8) ?? 0) == 777u32
+        assert (guest_read_u32(pe_va + 28) ?? 0) == 2u32
+        assert (read_guest_wstr(pe_va + 44, 0) ?? "") == "demo.exe"
+        assert process32_next_w(mut state, snap, pe_va) == 0
+        assert get_last_error() == ERROR_NO_MORE_FILES
+
+        // Process32First ANSI resets cursor.
+        let _ = guest_write_u32(pe_va, PROCESSENTRY32_SIZE)
+        assert process32_first(mut state, snap, pe_va) == 1
+        assert (read_guest_cstr(pe_va + 44, 0) ?? "") == "demo.exe"
+
+        // Module32FirstW / NextW.
+        let me_va = buf + 1024
+        let _ = guest_write_u32(me_va, MODULEENTRY32W_SIZE)
+        assert module32_first_w(mut state, snap, me_va) == 1
+        assert (guest_read_u64(me_va + 24) ?? 0) == 0x1_4000_0000u64
+        assert (guest_read_u32(me_va + 32) ?? 0) == 0x20_000u32
+        assert (read_guest_wstr(me_va + 48, 0) ?? "") == "demo.exe"
+        assert (read_guest_wstr(me_va + 560, 0) ?? "") == "C:\\bin\\demo.exe"
+        assert module32_next_w(mut state, snap, me_va) == 1
+        assert (guest_read_u64(me_va + 24) ?? 0) == 0x7_0000_0000u64
+        assert (read_guest_wstr(me_va + 48, 0) ?? "") == "helper.dll"
+        assert module32_next_w(mut state, snap, me_va) == 0
+        assert get_last_error() == ERROR_NO_MORE_FILES
+
+        // Thread32First / Next.
+        let te_va = buf + 3072
+        let _ = guest_write_u32(te_va, THREADENTRY32_SIZE)
+        assert thread32_first(mut state, snap, te_va) == 1
+        assert (guest_read_u32(te_va + 8) ?? 0) == 101u32
+        assert thread32_next(mut state, snap, te_va) == 1
+        assert (guest_read_u32(te_va + 8) ?? 0) == 102u32
+        assert thread32_next(mut state, snap, te_va) == 0
+        assert get_last_error() == ERROR_NO_MORE_FILES
+
+        assert close_k32_handle(mut state, snap) == 1
+    }
+}
+
+test "fibers convert teb slot fls preservation create delete and honest switch" {
+    provide { port_guest_mem.GuestMemSys, GuestCallbackRunner.Unavailable } {
+        let tls = save_tls()
+        let state = Kernel32State.with_cmdline("demo.exe")
+        let (teb, teb_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        defer {
+            let _ = guest_vm_free(teb, teb_len)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let _ = (try port_guest_mem.zero(teb, win32_abi_core.TEB_SIZE)).is_ok()
+        let _ = guest_write_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 555u64)
+        port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_TEB, teb)
+
+        assert is_thread_a_fiber(state) == 0
+        let fls_idx = fls_alloc(mut state, 0u64)
+        assert fls_idx != FLS_OUT_OF_INDEXES
+        assert fls_set_value(mut state, fls_idx, 0xCAFEu64) == 1
+
+        let f_main = convert_thread_to_fiber(mut state, 0x1234_5678u64)
+        assert f_main != 0
+        assert is_thread_a_fiber(state) == 1
+        assert (guest_read_u64(teb + win32_abi_core.TEB_FIBER_DATA) ?? 0) == f_main
+        assert (guest_read_u64(f_main) ?? 0) == 0x1234_5678u64 // inline GetFiberData()
+        assert fls_get_value(state, fls_idx) == 0xCAFEu64
+        assert fls_set_value(mut state, fls_idx, 0xBEEFu64) == 1
+        assert fls_get_value(state, fls_idx) == 0xBEEFu64
+
+        // Second ConvertThreadToFiber fails with ERROR_ALREADY_FIBER.
+        assert convert_thread_to_fiber(mut state, 0u64) == 0
+        assert get_last_error() == ERROR_ALREADY_FIBER
+
+        // Create second fiber, self-switch is no-op, cross-fiber switch is honest .Unimplemented.
+        let f_other = create_fiber(mut state, 0u64, 0x1_4000_2000u64, 0x9999u64)
+        assert f_other != 0 && f_other != f_main
+        assert (guest_read_u64(f_other) ?? 0) == 0x9999u64
+        assert switch_to_fiber(state, f_main) == .Return64(0)
+        assert switch_to_fiber(state, f_other) == .Unimplemented
+        assert get_last_error() == ERROR_CALL_NOT_IMPLEMENTED
+
+        assert delete_fiber(mut state, f_other) == .Return64(0)
+        assert fiber_info(state, f_other).is_none()
+
+        assert convert_fiber_to_thread(mut state) == 1
+        assert is_thread_a_fiber(state) == 0
+        assert (guest_read_u64(teb + win32_abi_core.TEB_FIBER_DATA) ?? 1u64) == 0
+        assert fls_get_value(state, fls_idx) == 0xBEEFu64
+        assert convert_fiber_to_thread(mut state) == 0
+        assert get_last_error() == ERROR_ALREADY_THREAD
+        assert fls_free(mut state, fls_idx) == 1
+    }
+}
+
+test "create process honest error job objects memory info and extended apis" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+    } {
+        let tls = save_tls()
+        let state = make_p5b_k32()
+        let nt = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig.with_drive_c("/vfs"))?
+        let (buf, buf_len) = alloc_test_buf(8192)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        // CreateProcessW validates STARTUPINFOW & PROCESS_INFORMATION and returns ERROR_NOT_SUPPORTED.
+        let app_va = buf + 0
+        let si_va = buf + 128
+        let pi_va = buf + 256
+        write_wstr(app_va, "C:\\bin\\child.exe")
+        assert create_process_w(app_va, 0, si_va, pi_va) == 0 // cb == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        let _ = guest_write_u32(si_va, 104u32)
+        let _ = guest_write_u64(pi_va, 0xCAFEu64)
+        assert create_process_w(app_va, 0, si_va, pi_va) == 0
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert (guest_read_u64(pi_va) ?? 1u64) == 0 // zeroed PROCESS_INFORMATION
+
+        // Priority class & memory info.
+        assert get_priority_class(state, CURRENT_PROCESS_HANDLE) == NORMAL_PRIORITY_CLASS
+        assert set_priority_class(mut state, CURRENT_PROCESS_HANDLE, HIGH_PRIORITY_CLASS) == 1
+        assert get_priority_class(state, CURRENT_PROCESS_HANDLE) == HIGH_PRIORITY_CLASS
+        assert set_priority_class(mut state, CURRENT_PROCESS_HANDLE, 0x1234u32) == 0
+        let pmc_va = buf + 512
+        assert get_process_memory_info(mut state, nt, CURRENT_PROCESS_HANDLE, pmc_va, 80u32) == 1
+        assert (guest_read_u32(pmc_va) ?? 0) == 80u32
+
+        // Job object lifecycle + extended limit round-trip.
+        let job_name_va = buf + 640
+        write_cstr(job_name_va, "Global\\TestJob")
+        let hjob = create_job_object_a(mut state, 0, job_name_va)
+        assert hjob != 0
+        assert assign_process_to_job_object(mut state, hjob, CURRENT_PROCESS_HANDLE) == 1
+        let ext_va = buf + 768
+        let _ = (try port_guest_mem.zero(ext_va, 144u64)).is_ok()
+        let _ = guest_write_u32(ext_va + 16, 0x2000u32) // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        assert set_information_job_object(mut state, hjob, 9u32, ext_va, 144u32) == 1
+        let out_va = buf + 1024
+        let ret_va = buf + 1200
+        assert query_information_job_object(state, hjob, 9u32, out_va, 144u32, ret_va) == 1
+        assert (guest_read_u32(ret_va) ?? 0) == 144u32
+        assert (guest_read_u32(out_va + 16) ?? 0) == 0x2000u32
+        assert close_k32_handle(mut state, hjob) == 1
+
+        // Extended OS exports: CompareStringOrdinal, lstrcmpW, GetWindowsDirectoryA, IsWow64Process2,
+        // GetDateFormatW, GetTimeFormatW, GetLocaleInfoA, SetHandleCount, DebugBreak.
+        let s1 = buf + 1400
+        let s2 = buf + 1464
+        write_wstr(s1, "Alpha")
+        write_wstr(s2, "alpha")
+        assert compare_string_ordinal(s1, -1, s2, -1, 1u32) == CSTR_EQUAL
+        assert compare_string_ordinal(s1, -1, s2, -1, 0u32) == CSTR_LESS_THAN
+        assert lstrcmp_w(s1, s2) == -1
+        assert lstrcmp_w(s1, s1) == 0
+
+        let dir_va = buf + 1536
+        let dn = get_windows_directory_a(dir_va, 64u32)
+        assert dn == 10u32 && (read_guest_cstr(dir_va, 0) ?? "") == "C:\\Windows"
+
+        let pm_va = buf + 1600
+        let nm_va = buf + 1602
+        assert is_wow64_process2(CURRENT_PROCESS_HANDLE, pm_va, nm_va) == 1
+        assert (guest_read_u16(pm_va) ?? 1u16) == 0u16
+        assert (guest_read_u16(nm_va) ?? 0u16) == 0x8664u16
+
+        let st_va = buf + 1664
+        let _ = guest_write_u16(st_va + 0, 2026u16)
+        let _ = guest_write_u16(st_va + 2, 7u16)
+        let _ = guest_write_u16(st_va + 4, 6u16)
+        let _ = guest_write_u16(st_va + 6, 4u16)
+        let _ = guest_write_u16(st_va + 8, 15u16)
+        let _ = guest_write_u16(st_va + 10, 9u16)
+        let _ = guest_write_u16(st_va + 12, 5u16)
+        let fmt_out = buf + 1700
+        assert get_date_format_w(0x0409u32, 0u32, st_va, 0u64, fmt_out, 32) == 9
+        assert (read_guest_wstr(fmt_out, 0) ?? "") == "7/4/2026"
+        assert get_time_format_w(0x0409u32, 0u32, st_va, 0u64, fmt_out, 32) == 11
+        assert (read_guest_wstr(fmt_out, 0) ?? "") == "3:09:05 PM"
+
+        let lc_out = buf + 1800
+        assert get_locale_info_a(0x0409u32, 0x2000_1004u32, lc_out, 4) == 4
+        assert (guest_read_u32(lc_out) ?? 0) == 1252u32
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_SET_HANDLE_COUNT,
+            win32_ntdll.Win64Args.from_regs(64u64, 0, 0, 0, 0),
+        ) == .Return64(64u64)
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_DEBUG_BREAK,
+            win32_ntdll.Win64Args.from_regs(0, 0, 0, 0, 0),
+        ) is .RaiseException(_)
+    }
+}
+
+test "extended sync string module power console and overlapped pipe iocp" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+    } {
+        let tls = save_tls()
+        let state = make_p5b_k32()
+        let nt = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig.with_drive_c("/vfs"))?
+        let (buf, buf_len) = alloc_test_buf(8192)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        // OpenSemaphoreW + SignalObjectAndWait.
+        let sem_name = buf + 0
+        write_wstr(sem_name, "Local\\DemoSem")
+        let hsem = create_semaphore_w(mut state, mut nt, 0, 0, 4, sem_name)
+        assert hsem != 0
+        let hsem2 = open_semaphore_w(mut state, mut nt, 0x1F_0003u32, 0, sem_name)
+        assert hsem2 != 0 && hsem2 != hsem
+        assert signal_object_and_wait(mut state, mut nt, hsem, hsem2, 0u32, 0u32) == WAIT_OBJECT_0
+        assert close_handle(mut nt, hsem) == 1
+        assert close_handle(mut nt, hsem2) == 1
+
+        // Overlapped pipe write posts completion packet to associated IOCP.
+        let hr_va = buf + 64
+        let hw_va = buf + 72
+        let n_va = buf + 80
+        let ov_va = buf + 96
+        let _ = (try port_guest_mem.zero(ov_va, 32u64)).is_ok()
+        assert create_pipe(mut state, hr_va, hw_va, 0, 0) == 1
+        let hr = guest_read_u64(hr_va) ?? 0
+        let hw = guest_read_u64(hw_va) ?? 0
+        let iocp = create_io_completion_port(mut state, nt, hw, 0, 0x5555u64, 1u32)
+        assert iocp != 0
+        let payload_va = buf + 160
+        write_cstr(payload_va, "abc")
+        assert write_file(mut state, mut nt, hw, payload_va, 3u32, n_va, ov_va) == 1
+        let k_va = buf + 192
+        let o_va = buf + 200
+        assert get_queued_completion_status(state, iocp, n_va, k_va, o_va, 0u32) == 1
+        assert (guest_read_u32(n_va) ?? 0) == 3
+        assert (guest_read_u64(k_va) ?? 0) == 0x5555u64
+        assert (guest_read_u64(o_va) ?? 0) == ov_va
+        assert close_k32_handle(mut state, hw) == 1
+        assert close_k32_handle(mut state, hr) == 1
+        assert close_k32_handle(mut state, iocp) == 1
+
+        // LCMapStringA, GetStringTypeA, GetSystemPowerStatus, K32GetModuleInformation, ReadConsoleW.
+        let src_a = buf + 256
+        let dst_a = buf + 320
+        write_cstr(src_a, "Ab9!")
+        assert lcmap_string_a(0x0409u32, LCMAP_UPPERCASE, src_a, -1, dst_a, 16) == 5
+        assert (read_guest_cstr(dst_a, 0) ?? "") == "AB9!"
+        let ct_va = buf + 384
+        assert get_string_type_a(0x0409u32, 1u32, src_a, 4, ct_va) == 1
+        assert (guest_read_u16(ct_va + 0) ?? 0) == 0x0181u16
+        assert (guest_read_u16(ct_va + 2) ?? 0) == 0x0182u16
+        assert (guest_read_u16(ct_va + 4) ?? 0) == 0x0084u16
+
+        let pwr_va = buf + 448
+        assert get_system_power_status(pwr_va) == 1
+        assert (guest_read_u8(pwr_va + 0) ?? 0) == 0xFFu8
+        assert (guest_read_u32(pwr_va + 4) ?? 0) == 0xFFFF_FFFFu32
+
+        register_snapshot_module(mut state, 0x1_4000_0000u64, 0x30_000u32, "demo.exe", "C:\\bin\\demo.exe")
+        let mi_va = buf + 512
+        assert k32_get_module_information(state, CURRENT_PROCESS_HANDLE, 0, mi_va, 24u32) == 1
+        assert (guest_read_u64(mi_va + 0) ?? 0) == 0x1_4000_0000u64
+        assert (guest_read_u32(mi_va + 8) ?? 0) == 0x30_000u32
+
+        assert read_console_common(DEFAULT_STDIN_HANDLE, buf + 576, 8u32, n_va) == 1
+        assert (guest_read_u32(n_va) ?? 99) == 0
+        assert suspend_thread(0x100u64) == 0xFFFF_FFFFu32
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert wer_metadata_unimpl() == 0x8000_4001u32
+    }
+}

@@ -465,6 +465,9 @@ pub fn read_file(
     if bytes_read_va != 0 {
         let _ = guest_write_u32(bytes_read_va, 0)
     }
+    if is_k32_ext_handle(h_file) {
+        return pipe_read_file(mut state, nt, h_file, lp_buffer, n_bytes, bytes_read_va, lp_overlapped)
+    }
     if is_default_stdin(h_file) {
         if lp_overlapped != 0 {
             let .Some(raw_ev) = guest_read_u64(lp_overlapped + 24) else {
@@ -529,6 +532,9 @@ pub fn read_file(
     }
     if lp_overlapped != 0 {
         complete_overlapped_io(nt, lp_overlapped, h_event, 0i32, got)
+        if ((guest_read_u64(lp_overlapped + 24) ?? 0u64) & 1u64) == 0 {
+            iocp_notify_handle_completion(state, h_file, (got & 0xFFFF_FFFF).to_u32(), lp_overlapped)
+        }
     }
     1
 }
@@ -550,6 +556,9 @@ pub fn write_file(
     }
     if bytes_written_va != 0 {
         let _ = guest_write_u32(bytes_written_va, 0)
+    }
+    if is_k32_ext_handle(h_file) {
+        return pipe_write_file(mut state, nt, h_file, lp_buffer, n_bytes, bytes_written_va, lp_overlapped)
     }
     if is_default_stdout(h_file) {
         if !stream_guest_to_stdio(lp_buffer, n_bytes.to_u64(), false) {
@@ -620,6 +629,9 @@ pub fn write_file(
     }
     if lp_overlapped != 0 {
         complete_overlapped_io(nt, lp_overlapped, h_event, 0i32, written)
+        if ((guest_read_u64(lp_overlapped + 24) ?? 0u64) & 1u64) == 0 {
+            iocp_notify_handle_completion(state, h_file, (written & 0xFFFF_FFFF).to_u32(), lp_overlapped)
+        }
     }
     1
 }

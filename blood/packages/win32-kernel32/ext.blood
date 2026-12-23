@@ -20,7 +20,6 @@
 namespace win32_kernel32
 
 priv const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x1u32
-priv const ERROR_NO_MORE_FILES: u32 = 18u32
 priv const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314u32
 priv const ERROR_OLD_WIN_VERSION: u32 = 1150u32
 
@@ -500,32 +499,19 @@ pub fn lcmap_string_ex(
     need.to_i32()
 }
 
-pub fn get_locale_info_ex(
-    _locale_va: u64,
-    lctype: u32,
-    data_va: u64,
-    cch_data: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let base = lctype & 0x0000_FFFFu32
-    let as_num = (lctype & 0x2000_0000u32) != 0u32 // LOCALE_RETURN_NUMBER
-    if as_num {
-        if cch_data == 0 { return 2 }
-        if data_va == 0 || cch_data < 2 {
-            set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
-            return 0
-        }
-        let val: u32 = match base {
-            0x0000_1004u32 => 1252u32 // LOCALE_IDEFAULTANSICODEPAGE
-            0x0000_000Bu32 => 437u32  // LOCALE_IDEFAULTCODEPAGE
-            0x0000_0001u32 => 0x0409u32 // LOCALE_ILANGUAGE
-            0x0000_0011u32 => 2u32 // LOCALE_IDIGITS
-            0x0000_0019u32 => 2u32 // LOCALE_ICURRDIGITS
-            _ => 0u32
-        }
-        let _ = guest_write_u32(data_va, val)
-        return 2
+priv fn locale_info_num(base: u32) -> u32 {
+    match base {
+        0x0000_1004u32 => 1252u32 // LOCALE_IDEFAULTANSICODEPAGE
+        0x0000_000Bu32 => 437u32  // LOCALE_IDEFAULTCODEPAGE
+        0x0000_0001u32 => 0x0409u32 // LOCALE_ILANGUAGE
+        0x0000_0011u32 => 2u32 // LOCALE_IDIGITS
+        0x0000_0019u32 => 2u32 // LOCALE_ICURRDIGITS
+        _ => 0u32
     }
-    let text: str = match base {
+}
+
+priv fn locale_info_text(base: u32) -> str {
+    match base {
         0x0000_000Eu32 => "."    // LOCALE_SDECIMAL
         0x0000_000Fu32 => ","    // LOCALE_STHOUSAND
         0x0000_0010u32 => "3;0"  // LOCALE_SGROUPING
@@ -543,6 +529,40 @@ pub fn get_locale_info_ex(
         0x0000_000Bu32 => "437"
         _ => ""
     }
+}
+
+priv fn classify_ctype1_u16(w: u16) -> u16 {
+    if w >= 0x41u16 && w <= 0x46u16 { 0x0181u16 }
+    else if w >= 0x47u16 && w <= 0x5Au16 { 0x0101u16 }
+    else if w >= 0x61u16 && w <= 0x66u16 { 0x0182u16 }
+    else if w >= 0x67u16 && w <= 0x7Au16 { 0x0102u16 }
+    else if w >= 0x30u16 && w <= 0x39u16 { 0x0084u16 }
+    else if w == 0x20u16 { 0x0048u16 }
+    else if w == 0x09u16 { 0x0068u16 }
+    else if w >= 0x0Au16 && w <= 0x0Du16 { 0x0028u16 }
+    else if w < 0x20u16 || w == 0x7Fu16 { 0x0020u16 }
+    else if w < 0x7Fu16 { 0x0010u16 }
+    else { 0u16 }
+}
+
+pub fn get_locale_info_ex(
+    _locale_va: u64,
+    lctype: u32,
+    data_va: u64,
+    cch_data: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let base = lctype & 0x0000_FFFFu32
+    let as_num = (lctype & 0x2000_0000u32) != 0u32 // LOCALE_RETURN_NUMBER
+    if as_num {
+        if cch_data == 0 { return 2 }
+        if data_va == 0 || cch_data < 2 {
+            set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+            return 0
+        }
+        let _ = guest_write_u32(data_va, locale_info_num(base))
+        return 2
+    }
+    let text = locale_info_text(base)
     let utf16 = win32_rt_base.utf8_to_utf16le_z(text)
     let need = utf16.len() / 2
     if cch_data == 0 { return need.to_i32() }
@@ -569,19 +589,7 @@ pub fn get_string_type_w(
         return 0
     }
     for i in 0u64..src.len() {
-        let w = src[i]
-        let m: u16 = if w >= 0x41u16 && w <= 0x46u16 { 0x0181u16 }
-            else if w >= 0x47u16 && w <= 0x5Au16 { 0x0101u16 }
-            else if w >= 0x61u16 && w <= 0x66u16 { 0x0182u16 }
-            else if w >= 0x67u16 && w <= 0x7Au16 { 0x0102u16 }
-            else if w >= 0x30u16 && w <= 0x39u16 { 0x0084u16 }
-            else if w == 0x20u16 { 0x0048u16 }
-            else if w == 0x09u16 { 0x0068u16 }
-            else if w >= 0x0Au16 && w <= 0x0Du16 { 0x0028u16 }
-            else if w < 0x20u16 || w == 0x7Fu16 { 0x0020u16 }
-            else if w < 0x7Fu16 { 0x0010u16 }
-            else { 0u16 }
-        let _ = guest_write_u16(out_va + i * 2, m)
+        let _ = guest_write_u16(out_va + i * 2, classify_ctype1_u16(src[i]))
     }
     if cch_src < 0 {
         let _ = guest_write_u16(out_va + src.len() * 2, 0x0020u16)

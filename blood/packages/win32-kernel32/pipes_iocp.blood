@@ -1,0 +1,1262 @@
+/// Clean-room MIT/Apache-2.0 `kernel32.dll` extended handle table (`'k'` = `0x6B << 56`),
+/// anonymous/named pipe APIs, and I/O completion ports (IOCP).
+///
+/// - Tagged handle lifecycle: `is_k32_ext_handle`, `is_k32_owned_handle`,
+///   `close_k32_handle`, `duplicate_k32_ext_handle`, `get_k32_ext_handle_information`,
+///   `set_k32_ext_handle_information`, `is_pipe_handle`, `get_file_type_with_state`
+/// - Pipes: `CreatePipe`, `PeekNamedPipe`, `CreateNamedPipe{A,W}`, `WaitNamedPipe{A,W}`,
+///   `SetNamedPipeHandleState`, `GetNamedPipeInfo`, `GetNamedPipeHandleState{A,W}`,
+///   `ConnectNamedPipe`, `DisconnectNamedPipe`
+/// - IOCP: `CreateIoCompletionPort`, `GetQueuedCompletionStatus`,
+///   `GetQueuedCompletionStatusEx`, `PostQueuedCompletionStatus` (backed by a
+///   refcounted, atomic-locked `port_guest_mem` FIFO ring so Wave 2 runners and
+///   multi-threaded callers can wait/post/close without holding `Kernel32State`).
+namespace win32_kernel32
+
+priv const K32_EXT_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+priv const DEFAULT_PIPE_CAPACITY: u64 = 4096
+priv const MIN_PIPE_CAPACITY: u64 = 256
+priv const MAX_PIPE_CAPACITY: u64 = 64 * 1024 * 1024
+priv const PIPE_COMPACT_THRESHOLD: u64 = 4096
+priv const PIPE_IO_CHUNK_BYTES: u64 = 64 * 1024
+
+pub const PIPE_WAIT: u32 = 0x0000_0000
+pub const PIPE_NOWAIT: u32 = 0x0000_0001
+pub const PIPE_READMODE_BYTE: u32 = 0x0000_0000
+pub const PIPE_READMODE_MESSAGE: u32 = 0x0000_0002
+pub const PIPE_TYPE_BYTE: u32 = 0x0000_0000
+
+priv const STATUS_PIPE_BROKEN: i32 = -0x3FFF_FEB5 // 0xC000_014B
+
+// `IocpRing` guest-memory header layout (64 bytes, 8-byte aligned, followed by
+// `cap` 24-byte packet slots `{ bytes: u32, pad: u32, key: u64, overlapped: u64 }`).
+priv const IOCP_RING_BYTES: u64 = 65_536
+priv const IOCP_HDR_SIZE: u64 = 64
+priv const IOCP_SLOT_SIZE: u64 = 24
+priv const IOCP_OFF_LOCK: u64 = 0
+priv const IOCP_OFF_CLOSED: u64 = 4
+priv const IOCP_OFF_HEAD: u64 = 8
+priv const IOCP_OFF_COUNT: u64 = 12
+priv const IOCP_OFF_CAP: u64 = 16
+priv const IOCP_OFF_REFCOUNT: u64 = 20
+priv const IOCP_OFF_SEQ: u64 = 24
+priv const IOCP_OFF_MAPPED_LEN: u64 = 32
+priv const IOCP_SPIN_ITERS: u32 = 32
+priv const IOCP_SLEEP_SLICE_NS: u64 = 150_000
+priv const OVERLAPPED_ENTRY_SIZE: u64 = 32
+
+// ---------------------------------------------------------------------------
+// Internal handle payloads (`K32_EXT_HANDLE_TAG` = `0x6B << 56`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct PipeEndObj {
+    pipe_id: u64
+    is_write: bool
+}
+
+priv struct PipeChannel {
+    buf: Vec<u8>
+    read_pos: u64
+    capacity: u64
+    mode: u32
+    read_open: bool
+    write_open: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum K32ExtObj {
+    PipeEnd(PipeEndObj)
+    Iocp(u64)
+    Snapshot(u64)
+    Job(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv struct IocpPacket {
+    bytes: u32
+    key: u64
+    overlapped: u64
+}
+
+// ---------------------------------------------------------------------------
+// Tagged handle helpers
+// ---------------------------------------------------------------------------
+
+priv fn tag_k32_ext_handle(raw: u64) -> u64 {
+    K32_EXT_HANDLE_TAG | (raw & K32_EXT_PAYLOAD_MASK)
+}
+
+priv fn untag_k32_ext_handle(h: u64) -> Option<u64> {
+    if (h & TP_HANDLE_TAG_MASK) != K32_EXT_HANDLE_TAG {
+        return .None
+    }
+    let raw = h & K32_EXT_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(raw) {
+        return .None
+    }
+    .Some(raw)
+}
+
+/// Return `true` iff `h` carries `K32_EXT_HANDLE_TAG` (`0x6B << 56`, covering
+/// anonymous pipes, IOCPs, Toolhelp32 snapshots, and job objects).
+pub fn is_k32_ext_handle(h: u64) -> bool {
+    (h & TP_HANDLE_TAG_MASK) == K32_EXT_HANDLE_TAG
+}
+
+/// Return `true` iff `h` is owned directly by `Kernel32State` and must be
+/// closed via `close_k32_handle` rather than `close_handle` (`nt`-only).
+pub fn is_k32_owned_handle(h: u64) -> bool {
+    is_file_mapping_handle(h) || is_k32_ext_handle(h)
+}
+
+/// Return `true` iff `h` is a live pipe handle owned by `state`.
+pub fn is_pipe_handle(state: Kernel32State, h: u64) -> bool {
+    let .Some(raw) = untag_k32_ext_handle(h) else { return false }
+    match state.k32_handles.get(raw) {
+        .Some(.PipeEnd(_)) => true
+        _ => false
+    }
+}
+
+/// Return `true` iff `h` is a live, open, empty blocking pipe read handle
+/// (useful for embedding runners implementing unlocked cross-thread pipe reads).
+pub fn pipe_try_read_would_block(state: Kernel32State, h: u64) -> bool {
+    let .Some(raw) = untag_k32_ext_handle(h) else { return false }
+    let pipe_id = match state.k32_handles.get(raw) {
+        .Some(.PipeEnd(pe)) if !pe.is_write => pe.pipe_id
+        _ => return false
+    }
+    let .Some(ch) = state.pipes.get_view(pipe_id) else { return false }
+    ch.read_pos >= ch.buf.len() && ch.write_open && (ch.mode & PIPE_NOWAIT) == 0
+}
+
+priv fn alloc_ext_id(mut state: Kernel32State) -> u64 {
+    let id = state.next_ext_id
+    state.next_ext_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+    id
+}
+
+priv fn finalize_k32_ext_obj(
+    mut state: Kernel32State,
+    h: u64,
+    obj: K32ExtObj,
+) needs { port_guest_mem.GuestMemSys } {
+    match obj {
+        .PipeEnd(pe) => {
+            if state.pipes.remove(pe.pipe_id) is .Some(ch) {
+                if pe.is_write {
+                    ch.write_open = false
+                } else {
+                    ch.read_open = false
+                }
+                if ch.read_open || ch.write_open {
+                    state.pipes.insert(pe.pipe_id, move ch)
+                }
+            }
+            let _ = state.iocp_assoc.remove(h)
+        }
+        .Iocp(iocp_id) => {
+            if state.iocp_rings.remove(iocp_id) is .Some(ring_va) {
+                iocp_ring_close(ring_va)
+            }
+            remove_iocp_associations_for(mut state, iocp_id)
+        }
+        .Job(job_id) => {
+            if state.jobs.remove(job_id) is .Some(job) {
+                if job.name is .Some(nm) {
+                    if state.named_jobs.get_cloned_str(nm) is .Some(cur) && cur == h {
+                        let _ = state.named_jobs.remove(nm)
+                    }
+                }
+            }
+        }
+        .Snapshot(snap_id) => {
+            let _ = state.snapshots.remove(snap_id)
+        }
+    }
+}
+
+/// Close a handle owned by `Kernel32State` (file mapping, pipe, IOCP, Toolhelp32
+/// snapshot, or job object). Returns `1` on success, `0` with `LastError` set on error.
+pub fn close_k32_handle(
+    mut state: Kernel32State,
+    h: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if is_file_mapping_handle(h) {
+        return close_file_mapping(mut state, h)
+    }
+    let .Some(raw) = untag_k32_ext_handle(h) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    match (try state.k32_handles.close(raw)) {
+        .Ok(.Released { .. }) => 1
+        .Ok(.Destroyed { value, .. }) => {
+            finalize_k32_ext_obj(mut state, h, value)
+            1
+        }
+        .Err(e) => {
+            set_last_error_raw(e.win32_code())
+            0
+        }
+    }
+}
+
+/// Duplicate a `K32_EXT_HANDLE_TAG` handle inside the current process.
+pub fn duplicate_k32_ext_handle(
+    mut state: Kernel32State,
+    src_process: u64,
+    src_handle: u64,
+    dst_process: u64,
+    dst_handle_va: u64,
+    _desired_access: u32,
+    inherit_handle: u32,
+    options: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let valid_opts = win32_ntdll.DUPLICATE_CLOSE_SOURCE | win32_ntdll.DUPLICATE_SAME_ACCESS
+    if (options & (std.u32.MAX ^ valid_opts)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let close_src = (options & win32_ntdll.DUPLICATE_CLOSE_SOURCE) != 0
+    if src_process != CURRENT_PROCESS_HANDLE || (dst_handle_va != 0 && dst_process != CURRENT_PROCESS_HANDLE) {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Some(raw) = untag_k32_ext_handle(src_handle) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if dst_handle_va == 0 {
+        if close_src {
+            return close_k32_handle(mut state, src_handle)
+        }
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let flags = if inherit_handle != 0 { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let dup_raw = match (try state.k32_handles.duplicate_with_flags(raw, flags)) {
+        .Ok(r) => r
+        .Err(e) => {
+            set_last_error_raw(e.win32_code())
+            return 0
+        }
+    }
+    let dup_h = tag_k32_ext_handle(dup_raw)
+    if !guest_write_u64(dst_handle_va, dup_h) {
+        let _ = close_k32_handle(mut state, dup_h)
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    if close_src {
+        let _ = close_k32_handle(mut state, src_handle)
+    }
+    1
+}
+
+/// `GetHandleInformation` for `K32_EXT_HANDLE_TAG` handles.
+pub fn get_k32_ext_handle_information(
+    state: Kernel32State,
+    h_object: u64,
+    flags_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if flags_out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(raw) = untag_k32_ext_handle(h_object) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Some(flags) = state.k32_handles.flags(raw) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if !guest_write_u32(flags_out_va, flags) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `SetHandleInformation` for `K32_EXT_HANDLE_TAG` handles.
+pub fn set_k32_ext_handle_information(
+    mut state: Kernel32State,
+    h_object: u64,
+    dw_mask: u32,
+    dw_flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_k32_ext_handle(h_object) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    match (try state.k32_handles.set_flags(raw, dw_mask, dw_flags)) {
+        .Ok(()) => 1
+        .Err(e) => {
+            set_last_error_raw(e.win32_code())
+            0
+        }
+    }
+}
+
+/// `GetFileType` returning `FILE_TYPE_PIPE` for anonymous pipe handles and
+/// delegating all other handles to `get_file_type`.
+pub fn get_file_type_with_state(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if is_pipe_handle(state, h_file) {
+        set_last_error_raw(ERROR_SUCCESS)
+        return FILE_TYPE_PIPE
+    }
+    get_file_type(nt, h_file)
+}
+
+/// Release all IOCP rings and extended handle tables owned by `state` during `destroy()`.
+priv fn destroy_k32_ext_handles(mut state: Kernel32State) needs { port_guest_mem.GuestMemSys } {
+    let ring_keys = state.iocp_rings.keys()
+    for id in ring_keys {
+        if state.iocp_rings.remove(id) is .Some(ring_va) {
+            iocp_ring_close(ring_va)
+        }
+    }
+    state.iocp_rings.clear()
+    state.iocp_assoc.clear()
+    state.pipes.clear()
+    state.named_jobs.clear()
+    state.jobs.clear()
+    state.snapshots.clear()
+    state.k32_handles = win32_rt_base.HandleTable.new()
+}
+
+// ---------------------------------------------------------------------------
+// Anonymous and named pipes
+// ---------------------------------------------------------------------------
+
+priv fn lookup_pipe_end(state: Kernel32State, h: u64) -> Option<PipeEndObj> {
+    let .Some(raw) = untag_k32_ext_handle(h) else { return .None }
+    match state.k32_handles.get(raw) {
+        .Some(.PipeEnd(pe)) => .Some(pe)
+        _ => .None
+    }
+}
+
+priv fn compact_pipe_buf(mut ch: PipeChannel) {
+    let len = ch.buf.len()
+    if ch.read_pos == len {
+        ch.buf.clear()
+        ch.read_pos = 0
+        return
+    }
+    if ch.read_pos >= PIPE_COMPACT_THRESHOLD && ch.read_pos * 2 >= len {
+        let rem = len - ch.read_pos
+        let next = Vec.with_capacity(rem)
+        let i = ch.read_pos
+        while i < len {
+            next.push(ch.buf[i])
+            i += 1
+        }
+        ch.buf = move next
+        ch.read_pos = 0
+    }
+}
+
+/// `CreatePipe(hReadPipe, hWritePipe, lpPipeAttributes, nSize)`.
+pub fn create_pipe(
+    mut state: Kernel32State,
+    read_out_va: u64,
+    write_out_va: u64,
+    sa_va: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || read_out_va == 0 || write_out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if checked_add64(read_out_va, 8).is_none() || checked_add64(write_out_va, 8).is_none() {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    let cap = if n_size == 0 {
+        DEFAULT_PIPE_CAPACITY
+    } else {
+        std.num.clamp(n_size.to_u64(), MIN_PIPE_CAPACITY, MAX_PIPE_CAPACITY)
+    }
+    let flags = if security_attrs_inherit(sa_va) { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let pipe_id = alloc_ext_id(mut state)
+    let r_raw = match (try state.k32_handles.insert_with_flags(
+        .File,
+        flags,
+        .PipeEnd(PipeEndObj { pipe_id, is_write: false }),
+    )) {
+        .Ok(r) => r
+        .Err(e) => {
+            set_last_error_raw(e.win32_code())
+            return 0
+        }
+    }
+    let w_raw = match (try state.k32_handles.insert_with_flags(
+        .File,
+        flags,
+        .PipeEnd(PipeEndObj { pipe_id, is_write: true }),
+    )) {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = (try state.k32_handles.close(r_raw)).is_ok()
+            set_last_error_raw(e.win32_code())
+            return 0
+        }
+    }
+    state.pipes.insert(pipe_id, PipeChannel {
+        buf: Vec.new()
+        read_pos: 0
+        capacity: cap
+        mode: PIPE_READMODE_BYTE | PIPE_WAIT
+        read_open: true
+        write_open: true
+    })
+    let _ = guest_write_u64(read_out_va, tag_k32_ext_handle(r_raw))
+    let _ = guest_write_u64(write_out_va, tag_k32_ext_handle(w_raw))
+    1
+}
+
+/// Internal `ReadFile` handler for `K32_EXT_HANDLE_TAG` pipe handles.
+priv fn pipe_read_file(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    lp_buffer: u64,
+    n_bytes: u32,
+    bytes_read_va: u64,
+    lp_overlapped: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pe) = lookup_pipe_end(state, h_file) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if pe.is_write {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0
+    }
+    let want = n_bytes.to_u64()
+    if want > 0 && (lp_buffer == 0 || checked_add64(lp_buffer, want).is_none()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    let raw_ev: u64 = if lp_overlapped != 0 {
+        let .Some(ev) = guest_read_u64(lp_overlapped + 24) else {
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0
+        }
+        ev
+    } else {
+        0u64
+    }
+    let h_event = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+    if lp_overlapped != 0 && h_event != 0 {
+        let _ = reset_event(nt, h_event)
+    }
+    let .Some(ch) = state.pipes.remove(pe.pipe_id) else {
+        set_last_error_raw(ERROR_BROKEN_PIPE)
+        return 0
+    }
+    let avail = ch.buf.len() - ch.read_pos
+    if avail == 0 && !ch.write_open {
+        state.pipes.insert(pe.pipe_id, move ch)
+        if lp_overlapped != 0 {
+            complete_overlapped_io(nt, lp_overlapped, h_event, STATUS_PIPE_BROKEN, 0)
+        }
+        set_last_error_raw(ERROR_BROKEN_PIPE)
+        return 0
+    }
+    if want == 0 {
+        state.pipes.insert(pe.pipe_id, move ch)
+        if lp_overlapped != 0 {
+            complete_overlapped_io(nt, lp_overlapped, h_event, 0i32, 0)
+            if (raw_ev & 1u64) == 0 {
+                iocp_notify_handle_completion(state, h_file, 0u32, lp_overlapped)
+            }
+        }
+        return 1
+    }
+    if avail == 0 {
+        state.pipes.insert(pe.pipe_id, move ch)
+        // Honest non-blocking failure rather than deadlocking the exclusive `Kernel32State` lock.
+        set_last_error_raw(ERROR_NO_DATA)
+        return 0
+    }
+    let take = std.num.min(avail, want)
+    let copied: u64 = 0
+    while copied < take {
+        let chunk = std.num.min(take - copied, PIPE_IO_CHUNK_BYTES)
+        let start = ch.read_pos + copied
+        let slice = ch.buf.view_of()[start..start + chunk]
+        port_guest_mem.GuestMemSys.write_from(lp_buffer + copied, slice, chunk)
+        copied += chunk
+    }
+    ch.read_pos += take
+    compact_pipe_buf(mut ch)
+    state.pipes.insert(pe.pipe_id, move ch)
+    guest_write_opt_u32(bytes_read_va, take.to_u32())
+    if lp_overlapped != 0 {
+        complete_overlapped_io(nt, lp_overlapped, h_event, 0i32, take)
+        if (raw_ev & 1u64) == 0 {
+            iocp_notify_handle_completion(state, h_file, take.to_u32(), lp_overlapped)
+        }
+    }
+    1
+}
+
+/// Internal `WriteFile` handler for `K32_EXT_HANDLE_TAG` pipe handles.
+priv fn pipe_write_file(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    lp_buffer: u64,
+    n_bytes: u32,
+    bytes_written_va: u64,
+    lp_overlapped: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pe) = lookup_pipe_end(state, h_file) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if !pe.is_write {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0
+    }
+    let want = n_bytes.to_u64()
+    if want > 0 && (lp_buffer == 0 || checked_add64(lp_buffer, want).is_none()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    let raw_ev: u64 = if lp_overlapped != 0 {
+        let .Some(ev) = guest_read_u64(lp_overlapped + 24) else {
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0
+        }
+        ev
+    } else {
+        0u64
+    }
+    let h_event = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+    if lp_overlapped != 0 && h_event != 0 {
+        let _ = reset_event(nt, h_event)
+    }
+    let .Some(ch) = state.pipes.remove(pe.pipe_id) else {
+        set_last_error_raw(ERROR_BROKEN_PIPE)
+        return 0
+    }
+    if !ch.read_open {
+        state.pipes.insert(pe.pipe_id, move ch)
+        if lp_overlapped != 0 {
+            complete_overlapped_io(nt, lp_overlapped, h_event, STATUS_PIPE_BROKEN, 0)
+        }
+        set_last_error_raw(ERROR_BROKEN_PIPE)
+        return 0
+    }
+    let avail = ch.buf.len() - ch.read_pos
+    let .Some(next_avail) = checked_add64(avail, want) else {
+        state.pipes.insert(pe.pipe_id, move ch)
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    if next_avail > MAX_PIPE_CAPACITY {
+        state.pipes.insert(pe.pipe_id, move ch)
+        set_last_error_raw(ERROR_NO_DATA)
+        return 0
+    }
+    if want > 0 {
+        let chunk_cap = std.num.min(want, PIPE_IO_CHUNK_BYTES)
+        let tmp = Vec.zeroed_u8(chunk_cap)
+        let copied: u64 = 0
+        while copied < want {
+            let chunk = std.num.min(want - copied, PIPE_IO_CHUNK_BYTES)
+            port_guest_mem.GuestMemSys.read_into(lp_buffer + copied, mut tmp.view_of_mut(), chunk)
+            let i: u64 = 0
+            while i < chunk {
+                ch.buf.push(tmp[i])
+                i += 1
+            }
+            copied += chunk
+        }
+    }
+    state.pipes.insert(pe.pipe_id, move ch)
+    guest_write_opt_u32(bytes_written_va, n_bytes)
+    if lp_overlapped != 0 {
+        complete_overlapped_io(nt, lp_overlapped, h_event, 0i32, want)
+        if (raw_ev & 1u64) == 0 {
+            iocp_notify_handle_completion(state, h_file, n_bytes, lp_overlapped)
+        }
+    }
+    1
+}
+
+/// `PeekNamedPipe(hNamedPipe, lpBuffer, nBufferSize, lpBytesRead, lpTotalBytesAvail, lpBytesLeftThisMessage)`.
+pub fn peek_named_pipe(
+    state: Kernel32State,
+    h_pipe: u64,
+    lp_buffer: u64,
+    n_buffer_size: u32,
+    bytes_read_va: u64,
+    total_avail_va: u64,
+    bytes_left_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_write_opt_u32(bytes_read_va, 0)
+    guest_write_opt_u32(total_avail_va, 0)
+    guest_write_opt_u32(bytes_left_va, 0)
+    let .Some(pe) = lookup_pipe_end(state, h_pipe) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if pe.is_write {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0
+    }
+    let .Some(ch) = state.pipes.get_view(pe.pipe_id) else {
+        set_last_error_raw(ERROR_BROKEN_PIPE)
+        return 0
+    }
+    let avail = ch.buf.len() - ch.read_pos
+    if avail == 0 && !ch.write_open {
+        set_last_error_raw(ERROR_BROKEN_PIPE)
+        return 0
+    }
+    let take: u64 = if lp_buffer != 0 && n_buffer_size > 0 {
+        let want = n_buffer_size.to_u64()
+        if checked_add64(lp_buffer, want).is_none() {
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0
+        }
+        let n = std.num.min(avail, want)
+        if n > 0 {
+            let slice = ch.buf.view_of()[ch.read_pos..ch.read_pos + n]
+            port_guest_mem.GuestMemSys.write_from(lp_buffer, slice, n)
+        }
+        n
+    } else {
+        0u64
+    }
+    let avail_u32 = std.num.min(avail, std.u32.MAX_U64).to_u32()
+    guest_write_opt_u32(bytes_read_va, take.to_u32())
+    guest_write_opt_u32(total_avail_va, avail_u32)
+    // Byte-stream pipes always report 0 bytes left in this message.
+    guest_write_opt_u32(bytes_left_va, 0)
+    1
+}
+
+/// `SetNamedPipeHandleState(hNamedPipe, lpMode, lpMaxCollectionCount, lpCollectDataTimeout)`.
+pub fn set_named_pipe_handle_state(
+    mut state: Kernel32State,
+    h_pipe: u64,
+    mode_va: u64,
+    _max_count_va: u64,
+    _timeout_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pe) = lookup_pipe_end(state, h_pipe) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if mode_va != 0 {
+        let .Some(mode) = guest_read_u32(mode_va) else {
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0
+        }
+        if (mode & (std.u32.MAX ^ PIPE_NOWAIT)) != 0 {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return 0
+        }
+        if state.pipes.remove(pe.pipe_id) is .Some(ch) {
+            ch.mode = mode
+            state.pipes.insert(pe.pipe_id, move ch)
+        } else {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return 0
+        }
+    }
+    1
+}
+
+/// `GetNamedPipeInfo(hNamedPipe, lpFlags, lpOutBufferSize, lpInBufferSize, lpMaxInstances)`.
+pub fn get_named_pipe_info(
+    state: Kernel32State,
+    h_pipe: u64,
+    flags_va: u64,
+    out_size_va: u64,
+    in_size_va: u64,
+    max_inst_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pe) = lookup_pipe_end(state, h_pipe) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Some(ch) = state.pipes.get_view(pe.pipe_id) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let cap = ch.capacity.to_u32()
+    guest_write_opt_u32(flags_va, PIPE_TYPE_BYTE)
+    guest_write_opt_u32(out_size_va, cap)
+    guest_write_opt_u32(in_size_va, cap)
+    guest_write_opt_u32(max_inst_va, 1u32)
+    1
+}
+
+priv fn get_named_pipe_handle_state_common(
+    state: Kernel32State,
+    h_pipe: u64,
+    state_va: u64,
+    cur_inst_va: u64,
+    max_count_va: u64,
+    timeout_va: u64,
+    user_name_va: u64,
+    max_user_name: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pe) = lookup_pipe_end(state, h_pipe) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Some(ch) = state.pipes.get_view(pe.pipe_id) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    guest_write_opt_u32(state_va, ch.mode)
+    guest_write_opt_u32(cur_inst_va, 1u32)
+    guest_write_opt_u32(max_count_va, 0u32)
+    guest_write_opt_u32(timeout_va, 0u32)
+    if user_name_va != 0 && max_user_name > 0 {
+        if wide {
+            let _ = guest_write_u16(user_name_va, 0u16)
+        } else {
+            let _ = guest_write_u8(user_name_va, 0u8)
+        }
+    }
+    1
+}
+
+/// `GetNamedPipeHandleStateA`.
+pub fn get_named_pipe_handle_state_a(
+    state: Kernel32State,
+    h_pipe: u64,
+    state_va: u64,
+    cur_inst_va: u64,
+    max_count_va: u64,
+    timeout_va: u64,
+    user_name_va: u64,
+    max_user_name: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    get_named_pipe_handle_state_common(
+        state, h_pipe, state_va, cur_inst_va, max_count_va, timeout_va, user_name_va, max_user_name, false,
+    )
+}
+
+/// `GetNamedPipeHandleStateW`.
+pub fn get_named_pipe_handle_state_w(
+    state: Kernel32State,
+    h_pipe: u64,
+    state_va: u64,
+    cur_inst_va: u64,
+    max_count_va: u64,
+    timeout_va: u64,
+    user_name_va: u64,
+    max_user_name: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    get_named_pipe_handle_state_common(
+        state, h_pipe, state_va, cur_inst_va, max_count_va, timeout_va, user_name_va, max_user_name, true,
+    )
+}
+
+/// `CreateNamedPipeA` / `CreateNamedPipeW` — honest `ERROR_CALL_NOT_IMPLEMENTED`
+/// (named-pipe server/client IPC is not wired).
+pub fn create_named_pipe_unimpl(
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+    } else {
+        set_last_error_raw(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    INVALID_HANDLE_VALUE
+}
+
+/// `WaitNamedPipeA` / `WaitNamedPipeW` — honest `ERROR_FILE_NOT_FOUND`.
+pub fn wait_named_pipe_unimpl(
+    name_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+    } else {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+    }
+    0
+}
+
+/// `ConnectNamedPipe` / `DisconnectNamedPipe` — honest `ERROR_CALL_NOT_IMPLEMENTED`.
+pub fn named_pipe_conn_unimpl(
+    h_pipe: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_pipe == 0 || h_pipe == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+    } else {
+        set_last_error_raw(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// I/O Completion Ports (IOCP) — atomic refcounted `port_guest_mem` FIFO ring
+// ---------------------------------------------------------------------------
+
+priv fn iocp_ring_create() -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some((va, mapped)) = guest_vm_alloc_rw(IOCP_RING_BYTES) else { return .None }
+    if (try port_guest_mem.zero(va, IOCP_HDR_SIZE)).is_err() {
+        let _ = guest_vm_free(va, mapped)
+        return .None
+    }
+    let cap = ((mapped - IOCP_HDR_SIZE) / IOCP_SLOT_SIZE).to_u32()
+    port_guest_mem.GuestMemSys.wr_u32(va + IOCP_OFF_CAP, cap)
+    port_guest_mem.GuestMemSys.wr_u32(va + IOCP_OFF_REFCOUNT, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(va + IOCP_OFF_MAPPED_LEN, mapped)
+    port_guest_mem.fence(.Release)
+    .Some(va)
+}
+
+priv fn iocp_ring_lock(ring_va: u64) needs { port_guest_mem.GuestMemSys } {
+    loop {
+        if ((try port_guest_mem.atomic_load_u32(ring_va + IOCP_OFF_LOCK, .Relaxed)).ok() ?? 1u32) == 0u32 {
+            if ((try port_guest_mem.atomic_xchg_u32(ring_va + IOCP_OFF_LOCK, 1u32, .Acquire)).ok() ?? 1u32) == 0u32 {
+                return
+            }
+        }
+        port_guest_mem.fence(.Acquire)
+    }
+}
+
+priv fn iocp_ring_unlock(ring_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.atomic_store_u32(ring_va + IOCP_OFF_LOCK, 0u32, .Release)).is_ok()
+}
+
+/// Decrement an acquired IOCP ring's reference count, freeing its backing pages
+/// when the final reference (handle + all active waiters) is released.
+pub fn iocp_release_ring(ring_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if ring_va == 0 { return }
+    let mapped = port_guest_mem.GuestMemSys.rd_u64(ring_va + IOCP_OFF_MAPPED_LEN)
+    let prev = (try port_guest_mem.atomic_fetch_sub_u32(ring_va + IOCP_OFF_REFCOUNT, 1u32, .AcqRel)).ok() ?? 0u32
+    if prev == 1u32 {
+        let _ = guest_vm_free(ring_va, mapped)
+    }
+}
+
+priv fn iocp_ring_close(ring_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if ring_va == 0 { return }
+    iocp_ring_lock(ring_va)
+    port_guest_mem.GuestMemSys.wr_u32(ring_va + IOCP_OFF_CLOSED, 1u32)
+    let _ = (try port_guest_mem.atomic_fetch_add_u64(ring_va + IOCP_OFF_SEQ, 1u64, .Release)).is_ok()
+    iocp_ring_unlock(ring_va)
+    iocp_release_ring(ring_va)
+}
+
+/// Acquire a refcounted `IocpRing` VA for `h_port` so an embedding runner can
+/// release `Kernel32State` and call `get_queued_completion_status*_unlocked`.
+/// Pair every `.Some(va)` with `iocp_release_ring(va)`.
+pub fn iocp_acquire_ring(
+    state: Kernel32State,
+    h_port: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_k32_ext_handle(h_port) else { return .None }
+    let iocp_id = match state.k32_handles.get(raw) {
+        .Some(.Iocp(id)) => id
+        _ => return .None
+    }
+    let .Some(ring_va) = state.iocp_rings.get_cloned(iocp_id) else { return .None }
+    let _ = (try port_guest_mem.atomic_fetch_add_u32(ring_va + IOCP_OFF_REFCOUNT, 1u32, .AcqRel)).is_ok()
+    .Some(ring_va)
+}
+
+priv fn iocp_ring_push(
+    ring_va: u64,
+    bytes: u32,
+    key: u64,
+    overlapped: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    iocp_ring_lock(ring_va)
+    let closed = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_CLOSED)
+    let count = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_COUNT)
+    let cap = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_CAP)
+    if closed != 0 || cap == 0 || count >= cap {
+        iocp_ring_unlock(ring_va)
+        return false
+    }
+    let head = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_HEAD)
+    let tail = ((head.to_u64() + count.to_u64()) % cap.to_u64())
+    let slot_va = ring_va + IOCP_HDR_SIZE + tail * IOCP_SLOT_SIZE
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 0, bytes)
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 4, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(slot_va + 8, key)
+    port_guest_mem.GuestMemSys.wr_u64(slot_va + 16, overlapped)
+    port_guest_mem.GuestMemSys.wr_u32(ring_va + IOCP_OFF_COUNT, count + 1u32)
+    let _ = (try port_guest_mem.atomic_fetch_add_u64(ring_va + IOCP_OFF_SEQ, 1u64, .Release)).is_ok()
+    iocp_ring_unlock(ring_va)
+    true
+}
+
+priv fn iocp_ring_pop_many(
+    ring_va: u64,
+    max_count: u32,
+) -> (Vec<IocpPacket>, bool) needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<IocpPacket> = Vec.new()
+    iocp_ring_lock(ring_va)
+    let closed = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_CLOSED)
+    if closed != 0 {
+        iocp_ring_unlock(ring_va)
+        return (move out, true)
+    }
+    let count = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_COUNT)
+    let cap = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_CAP)
+    if count == 0 || cap == 0 {
+        iocp_ring_unlock(ring_va)
+        return (move out, false)
+    }
+    let head = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_HEAD).to_u64()
+    let cap64 = cap.to_u64()
+    let take = std.num.min(count.to_u64(), max_count.to_u64())
+    let i: u64 = 0
+    while i < take {
+        let idx = (head + i) % cap64
+        let slot_va = ring_va + IOCP_HDR_SIZE + idx * IOCP_SLOT_SIZE
+        let bytes = port_guest_mem.GuestMemSys.rd_u32(slot_va + 0)
+        let key = port_guest_mem.GuestMemSys.rd_u64(slot_va + 8)
+        let overlapped = port_guest_mem.GuestMemSys.rd_u64(slot_va + 16)
+        out.push(IocpPacket { bytes, key, overlapped })
+        i += 1
+    }
+    let next_head = ((head + take) % cap64).to_u32()
+    port_guest_mem.GuestMemSys.wr_u32(ring_va + IOCP_OFF_HEAD, next_head)
+    port_guest_mem.GuestMemSys.wr_u32(ring_va + IOCP_OFF_COUNT, count - take.to_u32())
+    iocp_ring_unlock(ring_va)
+    (move out, false)
+}
+
+priv fn remove_iocp_associations_for(mut state: Kernel32State, iocp_id: u64) {
+    let keys = state.iocp_assoc.keys()
+    for fh in keys {
+        if state.iocp_assoc.get_cloned(fh) is .Some(pair) && pair.0 == iocp_id {
+            let _ = state.iocp_assoc.remove(fh)
+        }
+    }
+}
+
+/// Post a synchronous completion packet when an overlapped operation completes
+/// on a handle associated with an IOCP (unless the caller masked off bit 0 of `hEvent`).
+priv fn iocp_notify_handle_completion(
+    state: Kernel32State,
+    h_file: u64,
+    bytes: u32,
+    lp_overlapped: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.iocp_assoc.is_empty() { return }
+    let .Some(pair) = state.iocp_assoc.get_cloned(h_file) else { return }
+    let .Some(ring_va) = state.iocp_rings.get_cloned(pair.0) else { return }
+    let _ = iocp_ring_push(ring_va, bytes, pair.1, lp_overlapped)
+}
+
+/// `CreateIoCompletionPort(FileHandle, ExistingCompletionPort, CompletionKey, NumberOfConcurrentThreads)`.
+pub fn create_io_completion_port(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    file_handle: u64,
+    existing_port: u64,
+    completion_key: u64,
+    _concurrent_threads: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let is_invalid_file = file_handle == INVALID_HANDLE_VALUE || file_handle == 0xFFFF_FFFFu64
+    if is_invalid_file && existing_port != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if !is_invalid_file {
+        if file_handle == 0 {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return 0
+        }
+        let valid_file = nt.handles.is_live(file_handle) || is_pipe_handle(state, file_handle)
+        if !valid_file {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return 0
+        }
+        if state.iocp_assoc.contains(file_handle) {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return 0
+        }
+    }
+    if existing_port != 0 {
+        let .Some(raw) = untag_k32_ext_handle(existing_port) else {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return 0
+        }
+        let iocp_id = match state.k32_handles.get(raw) {
+            .Some(.Iocp(id)) => id
+            _ => {
+                set_last_error_raw(ERROR_INVALID_HANDLE)
+                return 0
+            }
+        }
+        if !state.iocp_rings.contains(iocp_id) {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return 0
+        }
+        state.iocp_assoc.insert(file_handle, (iocp_id, completion_key))
+        return existing_port
+    }
+    let .Some(ring_va) = iocp_ring_create() else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let iocp_id = alloc_ext_id(mut state)
+    let raw = match (try state.k32_handles.insert(.Other, .Iocp(iocp_id))) {
+        .Ok(r) => r
+        .Err(e) => {
+            iocp_ring_close(ring_va)
+            set_last_error_raw(e.win32_code())
+            return 0
+        }
+    }
+    state.iocp_rings.insert(iocp_id, ring_va)
+    if !is_invalid_file {
+        state.iocp_assoc.insert(file_handle, (iocp_id, completion_key))
+    }
+    tag_k32_ext_handle(raw)
+}
+
+/// Post a completion packet directly to an acquired `IocpRing` VA without locking `Kernel32State`.
+pub fn post_queued_completion_status_unlocked(
+    ring_va: u64,
+    bytes: u32,
+    key: u64,
+    overlapped: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if ring_va == 0 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if !iocp_ring_push(ring_va, bytes, key, overlapped) {
+        let closed = port_guest_mem.GuestMemSys.rd_u32(ring_va + IOCP_OFF_CLOSED)
+        set_last_error_raw(if closed != 0 { ERROR_INVALID_HANDLE } else { ERROR_NOT_ENOUGH_QUOTA })
+        return 0
+    }
+    1
+}
+
+/// `PostQueuedCompletionStatus(CompletionPort, dwNumberOfBytesTransferred, dwCompletionKey, lpOverlapped)`.
+pub fn post_queued_completion_status(
+    state: Kernel32State,
+    h_port: u64,
+    bytes: u32,
+    key: u64,
+    overlapped: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ring_va) = iocp_acquire_ring(state, h_port) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    defer { iocp_release_ring(ring_va) }
+    post_queued_completion_status_unlocked(ring_va, bytes, key, overlapped)
+}
+
+priv fn wait_iocp_packets(
+    ring_va: u64,
+    max_count: u32,
+    timeout_ms: u32,
+) -> (Vec<IocpPacket>, u32) needs { port_guest_mem.GuestMemSys } {
+    let has_dl = timeout_ms != 0 && timeout_ms != INFINITE
+    let freq = if has_dl { port_guest_mem.cntfrq() } else { 0u64 }
+    let dl_ticks = if has_dl && freq != 0 {
+        let start = port_guest_mem.cntvct_ordered()
+        let secs = timeout_ms.to_u64() / 1000u64
+        let rem_ms = timeout_ms.to_u64() % 1000u64
+        let delta = std.u64.saturating_add(
+            std.u64.saturating_mul(secs, freq),
+            (std.u64.saturating_mul(rem_ms, freq) + 999u64) / 1000u64,
+        )
+        std.u64.saturating_add(start, delta)
+    } else {
+        0u64
+    }
+    let spins: u32 = 0
+    let wf_opt: Option<std.sync.WaitFlag> = .None
+    defer close_opt_wait_flag(mut wf_opt)
+    loop {
+        let (batch, closed) = iocp_ring_pop_many(ring_va, max_count)
+        if !batch.is_empty() {
+            return (move batch, ERROR_SUCCESS)
+        }
+        if closed {
+            return (move batch, ERROR_ABANDONED_WAIT_0)
+        }
+        if timeout_ms == 0 {
+            return (move batch, WAIT_TIMEOUT)
+        }
+        let slice_ns = IOCP_SLEEP_SLICE_NS
+        if has_dl && freq != 0 {
+            let now = port_guest_mem.cntvct_ordered()
+            if now >= dl_ticks {
+                return (move batch, WAIT_TIMEOUT)
+            }
+            let rem_ticks = dl_ticks - now
+            let rem_ns = std.u64.saturating_mul(rem_ticks, 1_000_000_000u64) / freq
+            if rem_ns == 0 {
+                slice_ns = 1000u64
+            } else if rem_ns < slice_ns {
+                slice_ns = rem_ns
+            }
+        }
+        if spins < IOCP_SPIN_ITERS {
+            port_guest_mem.fence(.Acquire)
+            spins += 1
+        } else {
+            let taken = std.mem.replace(mut wf_opt, .None)
+            let wf = match move taken {
+                .Some(f) => move f
+                .None => std.sync.WaitFlag.new()
+            }
+            let _ = wf.wait_timeout(slice_ns)
+            wf_opt = .Some(move wf)
+        }
+    }
+}
+
+/// Dequeue one completion packet directly from an acquired `IocpRing` VA without
+/// holding `Kernel32State`. Returns `1` on success, or `0` with `LastError` set
+/// to `WAIT_TIMEOUT` (`258`) or `ERROR_ABANDONED_WAIT_0` (`735`).
+pub fn get_queued_completion_status_unlocked(
+    ring_va: u64,
+    bytes_va: u64,
+    key_va: u64,
+    overlapped_va: u64,
+    timeout_ms: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if overlapped_va != 0 {
+        let _ = guest_write_u64(overlapped_va, 0)
+    }
+    if bytes_va == 0 || key_va == 0 || overlapped_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if ring_va == 0 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let (batch, err) = wait_iocp_packets(ring_va, 1u32, timeout_ms)
+    if batch.is_empty() {
+        set_last_error_raw(err)
+        return 0
+    }
+    let pkt = batch[0]
+    let _ = guest_write_u32(bytes_va, pkt.bytes)
+    let _ = guest_write_u64(key_va, pkt.key)
+    let _ = guest_write_u64(overlapped_va, pkt.overlapped)
+    1
+}
+
+/// `GetQueuedCompletionStatus(CompletionPort, lpNumberOfBytesTransferred, lpCompletionKey, lpOverlapped, dwMilliseconds)`.
+pub fn get_queued_completion_status(
+    state: Kernel32State,
+    h_port: u64,
+    bytes_va: u64,
+    key_va: u64,
+    overlapped_va: u64,
+    timeout_ms: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if overlapped_va != 0 {
+        let _ = guest_write_u64(overlapped_va, 0)
+    }
+    if bytes_va == 0 || key_va == 0 || overlapped_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(ring_va) = iocp_acquire_ring(state, h_port) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    defer { iocp_release_ring(ring_va) }
+    get_queued_completion_status_unlocked(ring_va, bytes_va, key_va, overlapped_va, timeout_ms)
+}
+
+/// Dequeue up to `ul_count` `OVERLAPPED_ENTRY` records (32 bytes each on Win64)
+/// directly from an acquired `IocpRing` VA without holding `Kernel32State`.
+pub fn get_queued_completion_status_ex_unlocked(
+    ring_va: u64,
+    entries_va: u64,
+    ul_count: u32,
+    removed_va: u64,
+    timeout_ms: u32,
+    _alertable: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_write_opt_u32(removed_va, 0)
+    if entries_va == 0 || ul_count == 0 || removed_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let total_bytes = ul_count.to_u64() * OVERLAPPED_ENTRY_SIZE
+    if checked_add64(entries_va, total_bytes).is_none() {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    if ring_va == 0 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let (batch, err) = wait_iocp_packets(ring_va, ul_count, timeout_ms)
+    if batch.is_empty() {
+        set_last_error_raw(err)
+        return 0
+    }
+    let n = batch.len()
+    let i: u64 = 0
+    while i < n {
+        let pkt = batch[i]
+        let rec: [u8; 32] = [0u8; 32]
+        std.bytes.store_u64_le_slice(mut rec, 0, pkt.key)
+        std.bytes.store_u64_le_slice(mut rec, 8, pkt.overlapped)
+        std.bytes.store_u64_le_slice(mut rec, 16, 0u64)
+        std.bytes.store_u32_le_slice(mut rec, 24, pkt.bytes)
+        let _ = guest_write_bytes(entries_va + i * OVERLAPPED_ENTRY_SIZE, rec)
+        i += 1
+    }
+    let _ = guest_write_u32(removed_va, n.to_u32())
+    1
+}
+
+/// `GetQueuedCompletionStatusEx(CompletionPort, lpCompletionPortEntries, ulCount, ulNumEntriesRemoved, dwMilliseconds, fAlertable)`.
+pub fn get_queued_completion_status_ex(
+    state: Kernel32State,
+    h_port: u64,
+    entries_va: u64,
+    ul_count: u32,
+    removed_va: u64,
+    timeout_ms: u32,
+    alertable: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_write_opt_u32(removed_va, 0)
+    if entries_va == 0 || ul_count == 0 || removed_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(ring_va) = iocp_acquire_ring(state, h_port) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    defer { iocp_release_ring(ring_va) }
+    get_queued_completion_status_ex_unlocked(ring_va, entries_va, ul_count, removed_va, timeout_ms, alertable)
+}

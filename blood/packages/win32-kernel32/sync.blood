@@ -72,6 +72,7 @@ pub fn exit_thread(
     dw_exit_code: u32,
 ) -> K32CallOutcome needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
     run_fls_destructors_for_current_thread(mut state)
+    cleanup_current_thread_fiber(mut state)
     let cur_teb = win32_rt_base.tls_get_teb()
     if cur_teb != 0 {
         unregister_teb(mut state, cur_teb)
@@ -554,7 +555,7 @@ pub fn Kernel32State.fls_callback(state: Kernel32State, idx: u32) -> Option<u64>
 pub fn run_fls_destructors_for_current_thread(
     mut state: Kernel32State,
 ) needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
-    let tid = current_tid_u64()
+    let tid = current_fls_owner_key(state)
     let .Some(slots) = state.fls_values.remove(tid) else { return }
     let pending: Vec<(u64, u64)> = Vec.new()
     let keys = slots.keys()
@@ -643,7 +644,7 @@ pub fn fls_get_value(
         return 0
     }
     set_last_error_raw(ERROR_SUCCESS)
-    let tid = current_tid_u64()
+    let tid = current_fls_owner_key(state)
     let .Some(slots) = state.fls_values.get_view(tid) else { return 0 }
     slots.get_cloned(idx) ?? 0
 }
@@ -658,7 +659,7 @@ pub fn fls_set_value(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    let tid = current_tid_u64()
+    let tid = current_fls_owner_key(state)
     let slots = match state.fls_values.remove(tid) {
         .Some(existing) => move existing
         .None => Map.new()
