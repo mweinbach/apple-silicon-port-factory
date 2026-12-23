@@ -1,0 +1,487 @@
+/// Canonical `x86-64 -> ARM64` operation translation database (`db/ops_x86_to_arm64.tsv`).
+///
+/// Mirrors `crates/port-factory/src/ops_db/mod.rs`. GP entries live in `ops_db_gp.blood`
+/// and SIMD/FMA3/Crypto/x87/Trap/MMX/XOP/AVX-512 entries live in `ops_db_simd.blood`.
+namespace factory_catalogs.ops_db
+
+/// Canonical TSV header for `db/ops_x86_to_arm64.tsv`.
+pub const OPS_TSV_HEADER: str = "id\tfast_kind_id\tfast_kind_name\tsub_op\tcategory\ttier\twidths\toperand_forms\tencodings\tx86_mnemonics\tarm64_pattern\tsemantics\tsource_file\tverified_vectors"
+
+/// High-level instruction category in the `x86-64 -> ARM64` translation database.
+@derive(Copy, Eq, Hash, Show)
+pub enum OpCategory {
+    GpMove
+    GpAlu
+    GpShiftRot
+    GpBit
+    GpMulDiv
+    GpStackCf
+    GpConditional
+    GpBmiAdxCrc
+    GpAtomic
+    GpString
+    GpFlagSys
+    SimdMove
+    SimdLogic
+    SimdShufPack
+    SimdShift
+    SimdIntAlu
+    SimdIntMulMinMax
+    SimdIntCmpMisc
+    SimdFpScalar
+    SimdFpPacked
+    SimdCvtComi
+    Avx256Lane
+    Fma3
+    CryptoF16cStr
+}
+
+pub fn OpCategory.as_str(cat: OpCategory) -> str {
+    match cat {
+        .GpMove => "GP_MOVE"
+        .GpAlu => "GP_ALU"
+        .GpShiftRot => "GP_SHIFT_ROT"
+        .GpBit => "GP_BIT"
+        .GpMulDiv => "GP_MUL_DIV"
+        .GpStackCf => "GP_STACK_CF"
+        .GpConditional => "GP_COND"
+        .GpBmiAdxCrc => "GP_BMI_CRC"
+        .GpAtomic => "GP_ATOMIC"
+        .GpString => "GP_STRING"
+        .GpFlagSys => "GP_FLAG_SYS"
+        .SimdMove => "SIMD_MOVE"
+        .SimdLogic => "SIMD_LOGIC"
+        .SimdShufPack => "SIMD_SHUF_PACK"
+        .SimdShift => "SIMD_SHIFT"
+        .SimdIntAlu => "SIMD_INT_ALU"
+        .SimdIntMulMinMax => "SIMD_INT_MUL_MINMAX"
+        .SimdIntCmpMisc => "SIMD_INT_CMP_MISC"
+        .SimdFpScalar => "SIMD_FP_SCALAR"
+        .SimdFpPacked => "SIMD_FP_PACKED"
+        .SimdCvtComi => "SIMD_CVT_COMI"
+        .Avx256Lane => "AVX_256_LANE"
+        .Fma3 => "FMA3"
+        .CryptoF16cStr => "CRYPTO_F16C_STR"
+    }
+}
+
+pub fn OpCategory.parse(s: str) -> Option<OpCategory> {
+    match s.trim() {
+        "GP_MOVE" => .Some(.GpMove)
+        "GP_ALU" => .Some(.GpAlu)
+        "GP_SHIFT_ROT" => .Some(.GpShiftRot)
+        "GP_BIT" => .Some(.GpBit)
+        "GP_MUL_DIV" => .Some(.GpMulDiv)
+        "GP_STACK_CF" => .Some(.GpStackCf)
+        "GP_COND" => .Some(.GpConditional)
+        "GP_BMI_CRC" => .Some(.GpBmiAdxCrc)
+        "GP_ATOMIC" => .Some(.GpAtomic)
+        "GP_STRING" => .Some(.GpString)
+        "GP_FLAG_SYS" => .Some(.GpFlagSys)
+        "SIMD_MOVE" => .Some(.SimdMove)
+        "SIMD_LOGIC" => .Some(.SimdLogic)
+        "SIMD_SHUF_PACK" => .Some(.SimdShufPack)
+        "SIMD_SHIFT" => .Some(.SimdShift)
+        "SIMD_INT_ALU" => .Some(.SimdIntAlu)
+        "SIMD_INT_MUL_MINMAX" => .Some(.SimdIntMulMinMax)
+        "SIMD_INT_CMP_MISC" => .Some(.SimdIntCmpMisc)
+        "SIMD_FP_SCALAR" => .Some(.SimdFpScalar)
+        "SIMD_FP_PACKED" => .Some(.SimdFpPacked)
+        "SIMD_CVT_COMI" => .Some(.SimdCvtComi)
+        "AVX_256_LANE" => .Some(.Avx256Lane)
+        "FMA3" => .Some(.Fma3)
+        "CRYPTO_F16C_STR" => .Some(.CryptoF16cStr)
+        _ => .None
+    }
+}
+
+/// Execution tier for an `x86-64` operation on `aarch64`.
+@derive(Copy, Eq, Hash, Show)
+pub enum TranslationTier {
+    JitArm64
+    FastInterp
+    GenericInterp
+    TrapOrBoundary
+}
+
+pub fn TranslationTier.as_str(tier: TranslationTier) -> str {
+    match tier {
+        .JitArm64 => "JIT_ARM64"
+        .FastInterp => "FAST_INTERP"
+        .GenericInterp => "GENERIC_INTERP"
+        .TrapOrBoundary => "TRAP_BOUNDARY"
+    }
+}
+
+pub fn TranslationTier.parse(s: str) -> Option<TranslationTier> {
+    match s.trim() {
+        "JIT_ARM64" => .Some(.JitArm64)
+        "FAST_INTERP" => .Some(.FastInterp)
+        "GENERIC_INTERP" => .Some(.GenericInterp)
+        "TRAP_BOUNDARY" => .Some(.TrapOrBoundary)
+        _ => .None
+    }
+}
+
+/// One entry in the `x86-64 -> ARM64` operation translation database.
+@derive(Eq, Show)
+pub struct OpRecord {
+    pub id: str
+    pub fast_kind_id: u8
+    pub fast_kind_name: str
+    pub sub_op: str
+    pub category: OpCategory
+    pub x86_mnemonics: str
+    pub encodings: str
+    pub operand_forms: str
+    pub widths: str
+    pub arm64_pattern: str
+    pub semantics: str
+    pub tier: TranslationTier
+    pub source_file: str
+    pub verified_vectors: u32
+}
+
+/// Return the 33 general-purpose/system `OpRecord` entries in canonical order.
+pub fn gp_catalog() -> Vec<OpRecord> {
+    let out: Vec<OpRecord> = Vec.with_capacity(33)
+    push_gp_ops(mut out)
+    out
+}
+
+/// Return the 25 SIMD/FMA3/Crypto/x87/Trap/MMX/XOP/AVX-512 `OpRecord` entries in canonical order.
+pub fn simd_catalog() -> Vec<OpRecord> {
+    let out: Vec<OpRecord> = Vec.with_capacity(25)
+    push_simd_ops(mut out)
+    out
+}
+
+/// Return the complete canonical catalog of `x86-64 -> ARM64` translated operations (58 records).
+pub fn ops_catalog() -> Vec<OpRecord> {
+    let out: Vec<OpRecord> = Vec.with_capacity(58)
+    push_gp_ops(mut out)
+    push_simd_ops(mut out)
+    out
+}
+
+/// Look up an `OpRecord` by its canonical `id` (ASCII case-insensitive).
+pub fn lookup_by_id(id: str) -> Option<OpRecord> {
+    let catalog = ops_catalog()
+    for r in catalog {
+        if std.text.eq_ignore_ascii_case(r.id, id) {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// Look up an `OpRecord` by `id` inside a pre-built catalog slice.
+pub fn find_by_id(catalog: [OpRecord], id: str) -> Option<u64> {
+    for i in 0..catalog.len() {
+        if std.text.eq_ignore_ascii_case(catalog[i].id, id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn record_has_mnemonic(r: OpRecord, mnemonic: str) -> bool {
+    let s = r.x86_mnemonics
+    let n = s.len()
+    let pos: u64 = 0
+    loop {
+        let comma = std.text.find_byte_in(s, pos, n, ',')
+        let item: view str = std.text.trim_view(s[pos..comma])
+        if std.text.eq_ignore_ascii_case(item, mnemonic) {
+            return true
+        }
+        if comma >= n { break }
+        pos = comma + 1
+    }
+    false
+}
+
+/// Look up all `OpRecord` entries matching an `x86-64` mnemonic string (ASCII case-insensitive).
+pub fn lookup_by_mnemonic(mnemonic: str) -> Vec<OpRecord> {
+    let m = std.text.trim_view(mnemonic)
+    let out: Vec<OpRecord> = []
+    let catalog = ops_catalog()
+    for r in catalog {
+        if record_has_mnemonic(r, m) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// Coarse operand kind for decoder-independent instruction classification.
+@derive(Copy, Eq, Show)
+pub enum OperandKind {
+    Register
+    Memory
+    Immediate
+    Other
+}
+
+/// Decoder-independent summary of a single `x86-64` instruction.
+@derive(Eq, Show)
+pub struct InstructionShape {
+    pub mnemonic: str
+    pub has_lock_prefix: bool = false
+    pub op_count: u8 = 0
+    pub op0_is_mm: bool = false
+    pub op1_is_mm: bool = false
+    pub op0_kind: OperandKind = .Other
+    pub op1_kind: OperandKind = .Other
+}
+
+/// Pre-indexed lowercase-mnemonic -> primary `OpRecord` catalog for `O(1)` lookup.
+pub struct OpsIndex {
+    pub records: Vec<OpRecord>
+    priv by_mnemonic: Map<str, u64>
+    priv by_id_lower: Map<str, u64>
+}
+
+/// Build an `OpsIndex` from the canonical catalog (or a custom record slice).
+pub fn OpsIndex.new() -> OpsIndex {
+    OpsIndex.from_records(ops_catalog())
+}
+
+/// Build an `OpsIndex` from an explicit list of `OpRecord` entries.
+pub fn OpsIndex.from_records(move records: Vec<OpRecord>) -> OpsIndex {
+    let by_mnemonic: Map<str, u64> = Map.with_capacity(1024)
+    let by_id_lower: Map<str, u64> = Map.with_capacity(records.len())
+    for i in 0..records.len() {
+        let id = records[i].id
+        by_id_lower.insert(port_manifest.to_ascii_lower(id), i)
+        // `GP_HI8_OPS` is an 8-bit high-register sub-record sharing mnemonics with primary GP records.
+        if id == "GP_HI8_OPS" {
+            continue
+        }
+        let s = records[i].x86_mnemonics
+        let n = s.len()
+        let pos: u64 = 0
+        loop {
+            let comma = std.text.find_byte_in(s, pos, n, ',')
+            let item: view str = std.text.trim_view(s[pos..comma])
+            if !item.is_empty() {
+                let key = port_manifest.to_ascii_lower(item.to_owned())
+                if !by_mnemonic.contains_str(key) {
+                    by_mnemonic.insert(move key, i)
+                }
+            }
+            if comma >= n { break }
+            pos = comma + 1
+        }
+    }
+    if by_id_lower.get_cloned_str("gp_alu_cmp_fused") is .Some(cmp_idx) {
+        by_mnemonic.insert("cmp", cmp_idx)
+        by_mnemonic.insert("test", cmp_idx)
+    }
+    OpsIndex { records, by_mnemonic, by_id_lower }
+}
+
+/// Look up the record index for `id` (ASCII case-insensitive).
+pub fn OpsIndex.id_index(idx: OpsIndex, id: str) -> Option<u64> {
+    let key = port_manifest.to_ascii_lower(id)
+    idx.by_id_lower.get_cloned_str(key)
+}
+
+/// Look up the primary record for a mnemonic (ASCII case-insensitive).
+pub fn OpsIndex.lookup_mnemonic(idx: OpsIndex, mnemonic: str) -> Option<view OpRecord> from { idx } {
+    let key = port_manifest.to_ascii_lower(mnemonic.trim())
+    let .Some(i) = idx.by_mnemonic.get_cloned_str(key) else { return .None }
+    idx.records.get_view(i)
+}
+
+/// Classify a decoded instruction shape, mirroring `ops_db::classify_instruction`
+/// (`LOCK` prefix, MMX registers, `mov`/`movnti`, `imul`, and `movsd`/`cmpsd` disambiguation).
+pub fn OpsIndex.classify(idx: OpsIndex, ins: InstructionShape) -> Option<view OpRecord> from { idx } {
+    if ins.has_lock_prefix {
+        let .Some(i) = idx.by_id_lower.get_cloned_str("gp_atomic_lock_rmw") else { return .None }
+        return idx.records.get_view(i)
+    }
+    let mn = port_manifest.to_ascii_lower(ins.mnemonic.trim())
+    if ins.op0_is_mm || ins.op1_is_mm || mn == "maskmovq" {
+        let .Some(i) = idx.by_id_lower.get_cloned_str("mmx_aliased") else { return .None }
+        if record_has_mnemonic(idx.records[i], mn) {
+            return idx.records.get_view(i)
+        }
+        return .None
+    }
+    if mn == "mov" || mn == "movnti" {
+        let key = match (ins.op0_kind, ins.op1_kind) {
+            (.Register, .Register) => "gp_mov_rr"
+            (.Register, .Memory) => "gp_mov_rm"
+            (.Memory, .Register) => "gp_mov_mr"
+            (.Register, _) => "gp_mov_ri"
+            (.Memory, _) => "gp_mov_mi"
+            _ => "gp_mov_rr"
+        }
+        let .Some(i) = idx.by_id_lower.get_cloned_str(key) else { return .None }
+        return idx.records.get_view(i)
+    }
+    if mn == "imul" {
+        let key = if ins.op_count == 1 { "gp_mul1_div1" } else { "gp_imul_2_3_op" }
+        let .Some(i) = idx.by_id_lower.get_cloned_str(key) else { return .None }
+        return idx.records.get_view(i)
+    }
+    if mn == "movsd" || mn == "cmpsd" {
+        let has_reg = ins.op0_kind is .Register || ins.op1_kind is .Register
+        let key = if ins.op_count >= 2 && has_reg {
+            if mn == "movsd" { "simd_mov_load_store" } else { "simd_fp_scalar_arith" }
+        } else {
+            "gp_string_rep"
+        }
+        let .Some(i) = idx.by_id_lower.get_cloned_str(key) else { return .None }
+        return idx.records.get_view(i)
+    }
+    let .Some(i) = idx.by_mnemonic.get_cloned_str(mn) else { return .None }
+    idx.records.get_view(i)
+}
+
+/// Summary statistics for `OPS_CATALOG`.
+@derive(Copy, Default, Eq, Show)
+pub struct CatalogStats {
+    pub total_records: u64 = 0
+    pub total_mnemonics: u64 = 0
+    pub jit_arm64_records: u64 = 0
+    pub total_verified_vectors: u32 = 0
+}
+
+/// Compute summary statistics across the canonical catalog.
+pub fn catalog_stats() -> CatalogStats {
+    stats_for_records(ops_catalog())
+}
+
+/// Compute summary statistics across an explicit record slice.
+pub fn stats_for_records(records: [OpRecord]) -> CatalogStats {
+    let mnemonics: Set<str> = Set.new()
+    let jit_arm64_records: u64 = 0
+    let total_verified_vectors: u32 = 0
+    for r in records {
+        let s = r.x86_mnemonics
+        let n = s.len()
+        let pos: u64 = 0
+        loop {
+            let comma = std.text.find_byte_in(s, pos, n, ',')
+            let item: view str = std.text.trim_view(s[pos..comma])
+            if !item.is_empty() {
+                let _ = mnemonics.insert(port_manifest.to_ascii_lower(item.to_owned()))
+            }
+            if comma >= n { break }
+            pos = comma + 1
+        }
+        if r.tier is .JitArm64 {
+            jit_arm64_records += 1
+        }
+        total_verified_vectors += r.verified_vectors
+    }
+    CatalogStats {
+        total_records: records.len()
+        total_mnemonics: mnemonics.len()
+        jit_arm64_records
+        total_verified_vectors
+    }
+}
+
+/// Format an arbitrary slice of `OpRecord` entries in the canonical `db/ops_x86_to_arm64.tsv` format.
+pub fn format_records_tsv(records: [OpRecord]) -> str {
+    let b = std.text.Builder.with_capacity(records.len() * 540 + 256)
+    b.push_str(OPS_TSV_HEADER)
+    b.push_byte('\n')
+    for r in records {
+        b.push_str(r.id)
+        b.push_byte('\t')
+        b.push_u64(r.fast_kind_id.to_u64())
+        b.push_byte('\t')
+        b.push_str(r.fast_kind_name)
+        b.push_byte('\t')
+        b.push_str(r.sub_op)
+        b.push_byte('\t')
+        b.push_str(r.category.as_str())
+        b.push_byte('\t')
+        b.push_str(r.tier.as_str())
+        b.push_byte('\t')
+        b.push_str(r.widths)
+        b.push_byte('\t')
+        b.push_str(r.operand_forms)
+        b.push_byte('\t')
+        b.push_str(r.encodings)
+        b.push_byte('\t')
+        b.push_str(r.x86_mnemonics)
+        b.push_byte('\t')
+        b.push_str(r.arm64_pattern)
+        b.push_byte('\t')
+        b.push_str(r.semantics)
+        b.push_byte('\t')
+        b.push_str(r.source_file)
+        b.push_byte('\t')
+        b.push_u64(r.verified_vectors.to_u64())
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Format the canonical catalog as `db/ops_x86_to_arm64.tsv`.
+pub fn format_tsv() -> str {
+    format_records_tsv(ops_catalog())
+}
+
+/// Parse a `db/ops_x86_to_arm64.tsv` payload into validated `OpRecord` rows.
+pub fn parse_tsv(raw: str) -> Vec<OpRecord> fails { factory_catalogs.CatalogError } {
+    let lines = factory_catalogs.split_lines(raw)
+    if lines.is_empty() || lines[0] != OPS_TSV_HEADER {
+        fail factory_catalogs.catalog_err("invalid ops_x86_to_arm64.tsv header")
+    }
+    let out: Vec<OpRecord> = Vec.with_capacity(lines.len() - 1)
+    let seen_ids: Set<str> = Set.new()
+    for i in 1..lines.len() {
+        let line_no = i + 1
+        let fields = factory_catalogs.split_tabs(lines[i])
+        if fields.len() != 14 {
+            fail factory_catalogs.catalog_err("invalid ops_x86_to_arm64.tsv row $line_no: expected 14 columns")
+        }
+        let id = fields[0].clone()
+        if id.is_empty() {
+            fail factory_catalogs.catalog_err("invalid ops_x86_to_arm64.tsv row $line_no: empty id")
+        }
+        if !seen_ids.insert(id.clone()) {
+            fail factory_catalogs.catalog_err("duplicate op record id: $id")
+        }
+        let .Some(fast_kind_id) = port_manifest.parse_u8_strict(fields[1]) else {
+            fail factory_catalogs.catalog_err("invalid fast_kind_id on row $line_no")
+        }
+        let .Some(category) = OpCategory.parse(fields[4]) else {
+            fail factory_catalogs.catalog_err("invalid op category on row $line_no")
+        }
+        let .Some(tier) = TranslationTier.parse(fields[5]) else {
+            fail factory_catalogs.catalog_err("invalid translation tier on row $line_no")
+        }
+        let .Some(verified_vectors) = port_manifest.parse_u32_strict(fields[13]) else {
+            fail factory_catalogs.catalog_err("invalid verified_vectors on row $line_no")
+        }
+        out.push(OpRecord {
+            id
+            fast_kind_id
+            fast_kind_name: fields[2].clone()
+            sub_op: fields[3].clone()
+            category
+            x86_mnemonics: fields[9].clone()
+            encodings: fields[8].clone()
+            operand_forms: fields[7].clone()
+            widths: fields[6].clone()
+            arm64_pattern: fields[10].clone()
+            semantics: fields[11].clone()
+            tier
+            source_file: fields[12].clone()
+            verified_vectors
+        })
+    }
+    out
+}
+
+/// Write the canonical catalog to a TSV file (e.g. `db/ops_x86_to_arm64.tsv`).
+pub fn write_tsv(path: str) needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    factory_catalogs.write_text_file(path, format_tsv())?
+}

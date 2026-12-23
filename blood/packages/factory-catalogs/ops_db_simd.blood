@@ -1,0 +1,406 @@
+/// SIMD (`SSE..AVX2`), `FMA3`, `Crypto/F16C`, `x87`, `Trap`, `MMX`, `XOP`, and `AVX-512` op families.
+namespace factory_catalogs.ops_db
+
+/// Append the 25 entries from `crates/port-factory/src/ops_db/catalog_simd.rs` into `out`.
+pub fn push_simd_ops(mut out: Vec<OpRecord>) {
+    out.push(OpRecord {
+        id: "SIMD_MOV_LOAD_STORE"
+        fast_kind_id: 37
+        fast_kind_name: "K_VSHUF_RR,K_VSHUF_RM,K_VST,K_VMASKMOV"
+        sub_op: "VS_MOV,VS_ZX32,VS_ZX64,VS_MRG32,VS_MRG64,VS_MOVHLPS,VS_DDUP"
+        category: .SimdMove
+        x86_mnemonics: "movaps,vmovaps,movups,vmovups,movapd,vmovapd,movupd,vmovupd,movdqa,vmovdqa,movdqu,vmovdqu,lddqu,vlddqu,movntps,vmovntps,movntpd,vmovntpd,movntdq,vmovntdq,movntdqa,vmovntdqa,movss,vmovss,movsd,vmovsd,movq,vmovq,movhlps,vmovhlps,movlhps,vmovlhps,movlps,vmovlps,movhps,vmovhps,movlpd,vmovlpd,movhpd,vmovhpd,movddup,vmovddup,movshdup,vmovshdup,movsldup,vmovsldup,vmaskmovps,vmaskmovpd,vpmaskmovd,vpmaskmovq"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM,MR"
+        widths: "32,64,128,256"
+        arm64_pattern: "ldr/str q0, [xa] | ins v0.s[0], v1.s[0] | ins v0.d[0], v1.d[0] | dup v0.2d, v1.d[0]"
+        semantics: "Legacy SSE preserves YMM bits [255:128]; VEX.128 zeroes YMM upper 128b; VEX.256 processes both 128b lanes"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        verified_vectors: 160
+    })
+    out.push(OpRecord {
+        id: "SIMD_MOVD_GPR_XMM"
+        fast_kind_id: 44
+        fast_kind_name: "K_MOVD_XG,K_MOVD_GX,K_MOVMSK,K_PINSR,K_PEXTR,K_VZU"
+        sub_op: "-"
+        category: .SimdMove
+        x86_mnemonics: "movd,vmovd,pinsrb,vpinsrb,pinsrw,vpinsrw,pinsrd,vpinsrd,pinsrq,vpinsrq,pextrb,vpextrb,pextrw,vpextrw,pextrd,vpextrd,pextrq,vpextrq,extractps,vextractps,pmovmskb,vpmovmskb,movmskps,vmovmskps,movmskpd,vmovmskpd,vzeroupper"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM,MR,RRI,RMI"
+        widths: "8,16,32,64,128,256"
+        arm64_pattern: "fmov s0/d0, wn/xn | umov wn/xn, v0.b/h/s/d[lane] | ins v0.b/h/s/d[lane], wn/xn | ushr+ushl+addv for movmsk"
+        semantics: "Zero-latency GPR<->NEON lane transfers, sign-bit mask extraction, and YMM upper-half zeroing"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        verified_vectors: 128
+    })
+    out.push(OpRecord {
+        id: "SIMD_BROADCAST_PMOVX"
+        fast_kind_id: 101
+        fast_kind_name: "K_VBROADCAST,K_PMOVX"
+        sub_op: "-"
+        category: .SimdMove
+        x86_mnemonics: "vbroadcastss,vbroadcastsd,vbroadcastf128,vbroadcasti128,vpbroadcastb,vpbroadcastw,vpbroadcastd,vpbroadcastq,pmovsxbw,vpmovsxbw,pmovsxbd,vpmovsxbd,pmovsxbq,vpmovsxbq,pmovsxwd,vpmovsxwd,pmovsxwq,vpmovsxwq,pmovsxdq,vpmovsxdq,pmovzxbw,vpmovzxbw,pmovzxbd,vpmovzxbd,pmovzxbq,vpmovzxbq,pmovzxwd,vpmovzxwd,pmovzxwq,vpmovzxwq,pmovzxdq,vpmovzxdq"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM"
+        widths: "128,256"
+        arm64_pattern: "dup v0.16b/8h/4s/2d, v1.b/h/s/d[0] | sxtl/uxtl v0.8h/4s/2d, v1.8b/4h/2s"
+        semantics: "128-bit and 256-bit element broadcasts and chained NEON sxtl/uxtl lane widening"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/ext.rs"
+        verified_vectors: 112
+    })
+    out.push(OpRecord {
+        id: "SIMD_BITWISE_LOGIC"
+        fast_kind_id: 37
+        fast_kind_name: "K_VSHUF_RR,K_VSHUF_RM,K_VTEST_RR,K_VTEST_RM"
+        sub_op: "VS_XOR,VS_OR,VS_AND,VS_ANDN"
+        category: .SimdLogic
+        x86_mnemonics: "xorps,vxorps,xorpd,vxorpd,pxor,vpxor,orps,vorps,orpd,vorpd,por,vpor,andps,vandps,andpd,vandpd,pand,vpand,andnps,vandnps,andnpd,vandnpd,pandn,vpandn,ptest,vptest,vtestps,vtestpd"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM"
+        widths: "128,256"
+        arm64_pattern: "eor/orr/and v0.16b, v1.16b, v2.16b | bic v0.16b, v2.16b, v1.16b (for pandn !a & b)"
+        semantics: "Note operand order reversal on PANDN/ANDNPS -> ARM64 BIC; PTEST sets ZF=(a&b)==0, CF=(!a&b)==0"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        verified_vectors: 112
+    })
+    out.push(OpRecord {
+        id: "SIMD_SHUFFLE_PACK_BLEND"
+        fast_kind_id: 37
+        fast_kind_name: "K_VSHUF_RR,K_VSHUF_RM,K_VBLENDV_RR,K_VBLENDV_RM"
+        sub_op: "VS_UNPCK*,VS_PACK*,VS_PSHUF*,VS_SHUF*,VS_VPERMILPS,VS_PALIGNR,VS_PBLENDW,VS_BLEND*,VS_INSERTPS"
+        category: .SimdShufPack
+        x86_mnemonics: "punpcklbw,vpunpcklbw,punpcklwd,vpunpcklwd,punpckldq,vpunpckldq,punpcklqdq,vpunpcklqdq,unpcklps,vunpcklps,unpcklpd,vunpcklpd,punpckhbw,vpunpckhbw,punpckhwd,vpunpckhwd,punpckhdq,vpunpckhdq,punpckhqdq,vpunpckhqdq,unpckhps,vunpckhps,unpckhpd,vunpckhpd,packsswb,vpacksswb,packssdw,vpackssdw,packuswb,vpackuswb,packusdw,vpackusdw,pshufd,vpshufd,pshuflw,vpshuflw,pshufhw,vpshufhw,shufps,vshufps,shufpd,vshufpd,pshufb,vpshufb,vpermilps,vpermilpd,palignr,vpalignr,pblendw,vpblendw,vpblendd,blendps,vblendps,blendpd,vblendpd,blendvps,vblendvps,blendvpd,vblendvpd,pblendvb,vpblendvb,insertps,vinsertps"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM,RRI,RMI"
+        widths: "64,128,256"
+        arm64_pattern: "zip1/zip2 | sqxtn+sqxtn2 / sqxtun+sqxtun2 | tbl v0.16b, {v1.16b}, v2.16b | ext v0.16b, v1.16b, v2.16b, #imm | sshr+bsl"
+        semantics: "PSHUFB bit 7 zero-masking mapped via BIC+TBL; saturating pack via NEON sqxtn/sqxtun/uqxtn"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        verified_vectors: 220
+    })
+    out.push(OpRecord {
+        id: "SIMD_SHIFT_IMM_REG_VAR"
+        fast_kind_id: 37
+        fast_kind_name: "K_VSHUF_RR,K_VSHUF_RM,K_VINT_RR,K_VINT_RM"
+        sub_op: "VS_PSRL*,VS_PSRA*,VS_PSLL*,VS_PSRLDQ_I,VS_PSLLDQ_I,VI_VPSLLV*,VI_VPSRLV*,VI_VPSRAV*"
+        category: .SimdShift
+        x86_mnemonics: "psrlw,vpsrlw,psraw,vpsraw,psllw,vpsllw,psrld,vpsrld,psrad,vpsrad,pslld,vpslld,psrlq,vpsrlq,psllq,vpsllq,psrldq,vpsrldq,pslldq,vpslldq,vpsllvd,vpsllvq,vpsrlvd,vpsrlvq,vpsravd"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM,RI"
+        widths: "128,256"
+        arm64_pattern: "ushr/sshr/shl v0, v1, #imm | ext v0.16b, v1.16b, v_zero, #imm | ushl/sshl v0, v1, v_signed_cnt"
+        semantics: "x86 shift counts >= lane width zero (or sign-fill for psraw/psrad) via saturating count clamp before NEON ushl/sshl"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        verified_vectors: 144
+    })
+    out.push(OpRecord {
+        id: "SIMD_INT_ADD_SUB_SAT"
+        fast_kind_id: 39
+        fast_kind_name: "K_VINT_RR,K_VINT_RM"
+        sub_op: "VI_PADD*,VI_PSUB*,VI_PHADD*,VI_PHSUB*,VI_PABS*,VI_PSIGN*"
+        category: .SimdIntAlu
+        x86_mnemonics: "paddb,vpaddb,paddw,vpaddw,paddd,vpaddd,paddq,vpaddq,psubb,vpsubb,psubw,vpsubw,psubd,vpsubd,psubq,vpsubq,paddsb,vpaddsb,paddsw,vpaddsw,paddusb,vpaddusb,paddusw,vpaddusw,psubsb,vpsubsb,psubsw,vpsubsw,psubusb,vpsubusb,psubusw,vpsubusw,phaddw,vphaddw,phaddd,vphaddd,phsubw,vphsubw,phsubd,vphsubd,pabsb,vpabsb,pabsw,vpabsw,pabsd,vpabsd,psignb,vpsignb,psignw,vpsignw,psignd,vpsignd"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM"
+        widths: "128,256"
+        arm64_pattern: "add/sub | sqadd/uqadd/sqsub/uqsub | addp | uzp1+uzp2+sub | abs"
+        semantics: "1:1 NEON lane-wise wrapping & signed/unsigned saturating arithmetic across 8/16/32/64-bit lanes"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        verified_vectors: 160
+    })
+    out.push(OpRecord {
+        id: "SIMD_INT_MUL_MINMAX_AVG"
+        fast_kind_id: 39
+        fast_kind_name: "K_VINT_RR,K_VINT_RM"
+        sub_op: "VI_PMUL*,VI_PMADD*,VI_PMIN*,VI_PMAX*,VI_PAVG*,VI_PSADBW"
+        category: .SimdIntMulMinMax
+        x86_mnemonics: "pmullw,vpmullw,pmulhw,vpmulhw,pmulhuw,vpmulhuw,pmulhrw,pmulld,vpmulld,pmuludq,vpmuludq,pmuldq,vpmuldq,pmulhrsw,vpmulhrsw,pmaddwd,vpmaddwd,pmaddubsw,vpmaddubsw,pminub,vpminub,pmaxub,vpmaxub,pminsw,vpminsw,pmaxsw,vpmaxsw,pminsb,vpminsb,pmaxsb,vpmaxsb,pminuw,vpminuw,pmaxuw,vpmaxuw,pminud,vpminud,pmaxud,vpmaxud,pminsd,vpminsd,pmaxsd,vpmaxsd,pavgb,vpavgb,pavgw,vpavgw,psadbw,vpsadbw"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM,RRI,RMI"
+        widths: "64,128,256"
+        arm64_pattern: "mul | smull+smull2+uzp2 | umull | smin/smax/umin/umax | urhadd | uabdl+uaddlv"
+        semantics: "Widening NEON multiplies + uzp2/addp for high-half products and horizontal multiply-accumulate"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        verified_vectors: 180
+    })
+    out.push(OpRecord {
+        id: "SIMD_INT_CMP"
+        fast_kind_id: 39
+        fast_kind_name: "K_VINT_RR,K_VINT_RM"
+        sub_op: "VI_PCMPEQ*,VI_PCMPGT*"
+        category: .SimdIntCmpMisc
+        x86_mnemonics: "pcmpeqb,vpcmpeqb,pcmpeqw,vpcmpeqw,pcmpeqd,vpcmpeqd,pcmpeqq,vpcmpeqq,pcmpgtb,vpcmpgtb,pcmpgtw,vpcmpgtw,pcmpgtd,vpcmpgtd,pcmpgtq,vpcmpgtq"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM"
+        widths: "128,256"
+        arm64_pattern: "cmeq/cmgt v0.16b/8h/4s/2d, v1, v2"
+        semantics: "Produces all-1s (0xFF..FF) or all-0s per lane matching NEON cmeq/cmgt directly"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        verified_vectors: 96
+    })
+    out.push(OpRecord {
+        id: "SIMD_FP_SCALAR_ARITH"
+        fast_kind_id: 41
+        fast_kind_name: "K_VFP_RR,K_VFP_RM"
+        sub_op: "VF_ADDSS..VF_MAXSS,VF_ADDSD..VF_MAXSD,VF_SQRTSS,VF_SQRTSD,VF_RCPSS,VF_RSQRTSS,VF_ROUNDSS,VF_ROUNDSD,VF_CMPSS,VF_CMPSD"
+        category: .SimdFpScalar
+        x86_mnemonics: "addss,vaddss,subss,vsubss,mulss,vmulss,divss,vdivss,minss,vminss,maxss,vmaxss,addsd,vaddsd,subsd,vsubsd,mulsd,vmulsd,divsd,vdivsd,minsd,vminsd,maxsd,vmaxsd,sqrtss,vsqrtss,sqrtsd,vsqrtsd,rcpss,vrcpss,rsqrtss,vrsqrtss,roundss,vroundss,roundsd,vroundsd,cmpss,vcmpss,cmpsd,vcmpsd"
+        encodings: "Legacy,VEX.128"
+        operand_forms: "RR,RM,RRI,RMI"
+        widths: "32,64,128"
+        arm64_pattern: "fadd/fsub/fmul/fdiv/fsqrt s0/d0 + ins v_dst.s[0]/d[0] | fcmp+bsl for x86 minss/maxss NaN/signed-zero rules"
+        semantics: "Preserves bits [127:32] (ss) or [127:64] (sd) of first source; minss/maxss returns second operand on NaN or -0/+0"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        verified_vectors: 180
+    })
+    out.push(OpRecord {
+        id: "SIMD_FP_PACKED_ARITH"
+        fast_kind_id: 41
+        fast_kind_name: "K_VFP_RR,K_VFP_RM"
+        sub_op: "VF_ADDPS..VF_MAXPD,VF_SQRTPS,VF_SQRTPD,VF_RCPPS,VF_RSQRTPS,VF_ADDSUB*,VF_HADD*,VF_HSUB*,VF_ROUND*,VF_CMPPS,VF_CMPPD,VF_DPPS"
+        category: .SimdFpPacked
+        x86_mnemonics: "addps,vaddps,subps,vsubps,mulps,vmulps,divps,vdivps,minps,vminps,maxps,vmaxps,addpd,vaddpd,subpd,vsubpd,mulpd,vmulpd,divpd,vdivpd,minpd,vminpd,maxpd,vmaxpd,sqrtps,vsqrtps,sqrtpd,vsqrtpd,rcpps,vrcpps,rsqrtps,vrsqrtps,addsubps,vaddsubps,addsubpd,vaddsubpd,haddps,vhaddps,hsubps,vhsubps,haddpd,vhaddpd,hsubpd,vhsubpd,roundps,vroundps,roundpd,vroundpd,cmpps,vcmpps,cmppd,vcmppd,dpps,vdpps"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM,RRI,RMI"
+        widths: "128,256"
+        arm64_pattern: "fadd/fsub/fmul/fdiv/fsqrt v0.4s/2d | fcmgt+bsl for min/max | frintn/m/p/z | faddp | fcmeq/fcmgt"
+        semantics: "128-bit and 256-bit (dual-128b NEON) packed float/double ops with all 32 AVX comparison predicates"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/vec.rs"
+        verified_vectors: 240
+    })
+    out.push(OpRecord {
+        id: "SIMD_CVT_COMI"
+        fast_kind_id: 46
+        fast_kind_name: "K_CVTSI_R,K_CVTSI_M,K_COMI_RR,K_COMI_RM,K_CVTF2I_R,K_CVTF2I_M,K_VCVT_PD"
+        sub_op: "VF_CVTSS2SD,VF_CVTSD2SS,VF_CVTDQ2PS,VF_CVTTPS2DQ,VF_CVTPS2DQ"
+        category: .SimdCvtComi
+        x86_mnemonics: "cvtsi2ss,vcvtsi2ss,cvtsi2sd,vcvtsi2sd,cvttss2si,vcvttss2si,cvtss2si,vcvtss2si,cvttsd2si,vcvttsd2si,cvtsd2si,vcvtsd2si,cvtss2sd,vcvtss2sd,cvtsd2ss,vcvtsd2ss,cvtdq2ps,vcvtdq2ps,cvttps2dq,vcvttps2dq,cvtps2dq,vcvtps2dq,cvtps2pd,vcvtps2pd,cvtdq2pd,vcvtdq2pd,cvtpd2ps,vcvtpd2ps,cvttpd2dq,vcvttpd2dq,cvtpd2dq,vcvtpd2dq,ucomiss,vucomiss,comiss,vcomiss,ucomisd,vucomisd,comisd,vcomisd"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM"
+        widths: "32,64,128,256"
+        arm64_pattern: "scvtf | frintn/frintz + fcvtzs + overflow->0x80000000_00000000 check | fcmp + unordered ZF=PF=CF=1"
+        semantics: "Maps out-of-range/NaN float->int to x86 integer indefinite (INT32_MIN/INT64_MIN) instead of ARM64 saturation"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/ops.rs"
+        verified_vectors: 160
+    })
+    out.push(OpRecord {
+        id: "FMA3_ALL_72"
+        fast_kind_id: 104
+        fast_kind_name: "K_VFMA_RR,K_VFMA_RM"
+        sub_op: "132/213/231 x ss/sd/ps/pd x fmadd/fmsub/fnmadd/fnmsub/fmaddsub/fmsubadd"
+        category: .Fma3
+        x86_mnemonics: "vfmadd132ss,vfmadd213ss,vfmadd231ss,vfmsub132ss,vfmsub213ss,vfmsub231ss,vfnmadd132ss,vfnmadd213ss,vfnmadd231ss,vfnmsub132ss,vfnmsub213ss,vfnmsub231ss,vfmadd132sd,vfmadd213sd,vfmadd231sd,vfmsub132sd,vfmsub213sd,vfmsub231sd,vfnmadd132sd,vfnmadd213sd,vfnmadd231sd,vfnmsub132sd,vfnmsub213sd,vfnmsub231sd,vfmadd132ps,vfmadd213ps,vfmadd231ps,vfmsub132ps,vfmsub213ps,vfmsub231ps,vfnmadd132ps,vfnmadd213ps,vfnmadd231ps,vfnmsub132ps,vfnmsub213ps,vfnmsub231ps,vfmaddsub132ps,vfmaddsub213ps,vfmaddsub231ps,vfmsubadd132ps,vfmsubadd213ps,vfmsubadd231ps,vfmadd132pd,vfmadd213pd,vfmadd231pd,vfmsub132pd,vfmsub213pd,vfmsub231pd,vfnmadd132pd,vfnmadd213pd,vfnmadd231pd,vfnmsub132pd,vfnmsub213pd,vfnmsub231pd,vfmaddsub132pd,vfmaddsub213pd,vfmaddsub231pd,vfmsubadd132pd,vfmsubadd213pd,vfmsubadd231pd"
+        encodings: "VEX.128,VEX.256"
+        operand_forms: "RR,RM"
+        widths: "32,64,128,256"
+        arm64_pattern: "fmadd s0/d0, s1, s2, s3 | fmla v0.4s/2d, v1.4s/2d, v2.4s/2d (with fneg on negated terms)"
+        semantics: "Single-rounding IEEE-754 fused multiply-add across all 72 FMA3 mnemonics; scalar forms preserve upper bits of dst"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/ext.rs"
+        verified_vectors: 144
+    })
+    out.push(OpRecord {
+        id: "AVX_256_LANE_PERM"
+        fast_kind_id: 112
+        fast_kind_name: "K_YMM_LANE"
+        sub_op: "vpermq,vpermpd,vpermd,vpermps,vperm2f128,vperm2i128,vinsertf128,vinserti128,vextractf128,vextracti128,vzeroall"
+        category: .Avx256Lane
+        x86_mnemonics: "vpermq,vpermpd,vpermd,vpermps,vperm2f128,vperm2i128,vinsertf128,vinserti128,vextractf128,vextracti128,vzeroall"
+        encodings: "VEX.128,VEX.256"
+        operand_forms: "RR,RM,MR,RRI,RMI"
+        widths: "128,256"
+        arm64_pattern: "Two-register NEON (lo=v_lo, hi=v_hi) cross-lane tbl / ins / movi"
+        semantics: "Cross-128-bit lane permutations, 128-bit lane insertion/extraction, and full YMM0..15 zeroing"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/ext.rs"
+        verified_vectors: 80
+    })
+    out.push(OpRecord {
+        id: "AVX2_GATHER"
+        fast_kind_id: 134
+        fast_kind_name: "K_VGATHER"
+        sub_op: "vpgatherdd,vpgatherdq,vpgatherqd,vpgatherqq,vgatherdps,vgatherdpd,vgatherqps,vgatherqpd"
+        category: .Avx256Lane
+        x86_mnemonics: "vpgatherdd,vpgatherdq,vpgatherqd,vpgatherqq,vgatherdps,vgatherdpd,vgatherqps,vgatherqpd"
+        encodings: "VEX.128,VEX.256"
+        operand_forms: "RM"
+        widths: "128,256"
+        arm64_pattern: "Inline VSIB per-lane tbz+umov+sbfm+add(lsl)+ldapr/ldr+ins with element-by-element mask clearing and #UD alias check"
+        semantics: "Conditionally gathers 32/64-bit elements using VSIB vector index with restartable per-lane mask clearing, vm64x/VEX.128 upper zeroing, and zero mask on completion"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/mmx_gather.rs"
+        verified_vectors: 96
+    })
+    out.push(OpRecord {
+        id: "CRYPTO_AES_CLMUL_F16C_STR"
+        fast_kind_id: 115
+        fast_kind_name: "K_VAES_RR,K_VAES_RM,K_VCVT_PH,K_PCMPSTR,K_VINT_RR:VI_PCLMULQDQ"
+        sub_op: "aesenc,aesenclast,aesdec,aesdeclast,aesimc,aeskeygenassist,pclmulqdq,vcvtph2ps,vcvtps2ph,pcmpistri,pcmpistrm,pcmpestri,pcmpestrm"
+        category: .CryptoF16cStr
+        x86_mnemonics: "aesenc,vaesenc,aesenclast,vaesenclast,aesdec,vaesdec,aesdeclast,vaesdeclast,aesimc,vaesimc,aeskeygenassist,vaeskeygenassist,pclmulqdq,vpclmulqdq,vcvtph2ps,vcvtps2ph,pcmpistri,vpcmpistri,pcmpistrm,vpcmpistrm,pcmpestri,vpcmpestri,pcmpestrm,vpcmpestrm"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM,MR,RRI,RMI"
+        widths: "128,256"
+        arm64_pattern: "aese+aesmc+eor (128b & dual-lane 256b VAES) | pmull (128b & dual-lane 256b VPCLMULQDQ) | fcvtl/fcvtn"
+        semantics: "Pairs ARM64 aese(v,0)+aesmc(v)^rk to match x86 AES/VAES single-round semantics across 128/256-bit lanes; 128/256-bit CLMUL, F16C & SSE4.2 string compare"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/more.rs"
+        verified_vectors: 112
+    })
+    out.push(OpRecord {
+        id: "CRYPTO_SHA_NI"
+        fast_kind_id: 125
+        fast_kind_name: "K_VSHA_RR,K_VSHA_RM"
+        sub_op: "sha1rnds4,sha1nexte,sha1msg1,sha1msg2,sha256rnds2,sha256msg1,sha256msg2"
+        category: .CryptoF16cStr
+        x86_mnemonics: "sha1rnds4,sha1nexte,sha1msg1,sha1msg2,sha256rnds2,sha256msg1,sha256msg2"
+        encodings: "Legacy"
+        operand_forms: "RR,RM,RRI,RMI"
+        widths: "128"
+        arm64_pattern: "rev64+ext+sha1c/sha1p/sha1m/sha1su1 | zip+sha256h+sha256h2 / sha256su0 / sha256su1"
+        semantics: "Hardware ARMv8 FEAT_SHA1/FEAT_SHA256 lowering for all 7 Intel SHA-NI ops; preserves YMM[255:128]; CPUID leaf 7 EBX bit 29 requires both host SHA extensions"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/more.rs"
+        verified_vectors: 64
+    })
+    out.push(OpRecord {
+        id: "SIMD_GFNI"
+        fast_kind_id: 127
+        fast_kind_name: "K_VGFNI_RR,K_VGFNI_RM"
+        sub_op: "gf2p8mulb,gf2p8affineqb,gf2p8affineinvqb"
+        category: .CryptoF16cStr
+        x86_mnemonics: "gf2p8mulb,vgf2p8mulb,gf2p8affineqb,vgf2p8affineqb,gf2p8affineinvqb,vgf2p8affineinvqb"
+        encodings: "Legacy,VEX.128,VEX.256"
+        operand_forms: "RR,RM,RRI,RMI"
+        widths: "128,256"
+        arm64_pattern: "cmlt+shl+and+eor GF(2^8) mod 0x11B mul & x^254 inv | tbl+and+cnt.16b+shl+orr affine transform"
+        semantics: "Baseline ARMv8.0 NEON lowering for all Legacy and VEX 128/256-bit GFNI forms; preserves YMM[255:128] on Legacy SSE and zeroes on VEX.128"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/more.rs"
+        verified_vectors: 48
+    })
+    out.push(OpRecord {
+        id: "SIMD_AVX_VNNI"
+        fast_kind_id: 129
+        fast_kind_name: "K_VVNNI_RR,K_VVNNI_RM"
+        sub_op: "vpdpbusd,vpdpbusds,vpdpwssd,vpdpwssds"
+        category: .SimdIntAlu
+        x86_mnemonics: "vpdpbusd,vpdpbusds,vpdpwssd,vpdpwssds"
+        encodings: "VEX.128,VEX.256"
+        operand_forms: "RR,RM"
+        widths: "128,256"
+        arm64_pattern: "uxtl+sxtl+mul.8h+saddlp.4s+addp.4s+add/sqadd | smull+smull2+saddlp.2d+sxtl.2d+add.2d+sqxtn.4s"
+        semantics: "Baseline ARMv8.0 NEON lowering for all VEX 128/256-bit AVX-VNNI dot-product ops with exact 64-bit intermediate saturation for vpdpwssds (-32768)^2+(-32768)^2"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/more.rs"
+        verified_vectors: 64
+    })
+    out.push(OpRecord {
+        id: "X87_FPU_STATE_ARITH"
+        fast_kind_id: 127
+        fast_kind_name: "K_X87,K_NOP"
+        sub_op: "fld,fst,fstp,fild,fist,fistp,fisttp,fbld,fbstp,fadd,fsub,fmul,fdiv,fdivr,ffree,ffreep,fcom,fucom,fcomi,fucomi,fxch,fxam,fnclex,fcmov,fnstsw,fldenv,fnstenv,fsave,frstor,fsqrt,frndint,transcendentals"
+        category: .SimdFpScalar
+        x86_mnemonics: "fnop,fld,fild,fbld,fst,fstp,fstpnce,fist,fistp,fisttp,fbstp,fadd,faddp,fiadd,fsub,fsubp,fisub,fsubr,fsubrp,fisubr,fmul,fmulp,fimul,fdiv,fdivp,fidiv,fdivr,fdivrp,fidivr,fcom,fcomp,fcompp,ficom,ficomp,fucom,fucomp,fucompp,fcomi,fcomip,fucomi,fucomip,ftst,fxam,fxch,ffree,ffreep,fnclex,fclex,fcmovb,fcmove,fcmovbe,fcmovu,fcmovnb,fcmovne,fcmovnbe,fcmovnu,fldenv,fnstenv,fstenv,fnstsw,fstsw,frstor,fnsave,fsave,fneni,fndisi,fnsetpm,fabs,fchs,fsqrt,fsin,fcos,fsincos,fptan,fpatan,frndint,fscale,fxtract,fprem,fprem1,f2xm1,fyl2x,fyl2xp1,fdecstp,fincstp,fldz,fld1,fldpi,fldl2e,fldl2t,fldlg2,fldln2"
+        encodings: "Legacy"
+        operand_forms: "R,M,IMP"
+        widths: "16,32,64,80"
+        arm64_pattern: "Inline ARM64 scalar FP (fadd/fsub/fmul/fdiv/fsqrt/frint*/fcmp/fcvtzs) with isolated FPCR and static TOP tracking for PC=53/24; native Rust soft-float80/transcendental/BCD/env helpers via indirect table (zero relocs, zero interpreter fallback)"
+        semantics: "Full 80-bit x87 stack lowered to native ARM64 JIT/AOT in a fixed 16B-aligned slot file shared with MMX; exact PC=24/53/64 and RC=RN/RM/RP/RZ semantics, masked exception flags, and transcendentals/BCD/state save-restore via native Rust helpers"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/x87.rs"
+        verified_vectors: 256
+    })
+    out.push(OpRecord {
+        id: "TRAP_OR_BOUNDARY"
+        fast_kind_id: 0
+        fast_kind_name: "K_GENERIC"
+        sub_op: "int3,ud2,syscall,int"
+        category: .GpFlagSys
+        x86_mnemonics: "int3,int1,into,ud0,ud1,ud2,syscall,sysenter,sysexit,sysret,int,iret,iretd,iretq,hlt,cli,sti,in,out,insb,insw,insd,outsb,outsw,outsd,lar,lsl,verr,verw,invd,wbinvd,invlpg,clts,sldt,str,lldt,ltr,sgdt,sidt,lgdt,lidt,rdmsr,wrmsr,rdpmc,rsm,vmread,vmwrite,lfs,lgs,lss,getsec,getsecq,smsw,lmsw,vmptrst,vmptrld,vmclear,vmlaunch,vmresume,vmcall,vmxoff,vmxon,invvpid,invept,monitor,mwait,encls,enclu,enclv,vmmcall,vmrun,vmload,vmsave,stgi,clgi,skinit,invlpga,arpl,loadall,salc,xbts,ibts,cmpxchg486"
+        encodings: "Legacy"
+        operand_forms: "IMP,RI,R,M"
+        widths: "8,16,32,64"
+        arm64_pattern: "Block terminator / padding boundary"
+        semantics: "Ends basic block decoding; int3 padding and embedded jump-table bytes between functions are never executed as linear instructions"
+        tier: .TrapOrBoundary
+        source_file: "crates/x86-runtime/src/emu/interp.rs"
+        verified_vectors: 8
+    })
+    out.push(OpRecord {
+        id: "SIMD_LEGACY_FALLBACK"
+        fast_kind_id: 131
+        fast_kind_name: "K_VEXT_RR,K_VEXT_RM,K_MASKMOV_B,K_PCMPSTR"
+        sub_op: "VX_PHADDSW,VX_PHSUBSW,VX_PHMINPOSUW,VX_MPSADBW,VX_DPPD,K_MASKMOV_B,K_PCMPSTR(64)"
+        category: .SimdIntCmpMisc
+        x86_mnemonics: "phaddsw,vphaddsw,phsubsw,vphsubsw,dppd,vdppd,phminposuw,vphminposuw,mpsadbw,vmpsadbw,pcmpestri64,vpcmpestri64,pcmpestrm64,vpcmpestrm64,maskmovdqu,vmaskmovdqu"
+        encodings: "Legacy,REX,VEX.128,VEX.256"
+        operand_forms: "RR,RM,RRI,RMI"
+        widths: "128,256"
+        arm64_pattern: "uzp1+uzp2+sqadd/sqsub | uxtl+shl+uminv+ror | ext+dup.b+uabdl+add | fmul+fadd+x86-NaN | 64b pcmpstr | byte-masked [rdi] store"
+        semantics: "Native ARM64/NEON lowering for saturating horizontal word ops, dppd, phminposuw, 128/256-bit mpsadbw, REX.W pcmpestr*64, and (v)maskmovdqu"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/mmx_gather.rs"
+        verified_vectors: 80
+    })
+    out.push(OpRecord {
+        id: "MMX_ALIASED"
+        fast_kind_id: 135
+        fast_kind_name: "K_MMX_VSHUF_RR,K_MMX_VSHUF_RM,K_MMX_VINT_RR,K_MMX_VINT_RM,K_MMX_MISC,K_MASKMOV_B"
+        sub_op: "MMX 64-bit VS_*/VI_*/MMX_* aliased to X87State"
+        category: .SimdIntAlu
+        x86_mnemonics: "emms,femms,pshufw,maskmovq,movntq,cvtpi2ps,cvtpi2pd,cvtps2pi,cvttps2pi,cvtpd2pi,cvttpd2pi,movdq2q,movq2dq,movd,movq,pinsrw,pextrw,pmovmskb,paddb,paddw,paddd,paddq,psubb,psubw,psubd,psubq,paddsb,paddsw,paddusb,paddusw,psubsb,psubsw,psubusb,psubusw,pmaddwd,pmullw,pmulhw,pmulhuw,pmuludq,pminub,pmaxub,pminsw,pmaxsw,pavgb,pavgw,psadbw,pand,pandn,por,pxor,pcmpeqb,pcmpeqw,pcmpeqd,pcmpgtb,pcmpgtw,pcmpgtd,packsswb,packuswb,packssdw,punpcklbw,punpcklwd,punpckldq,punpckhbw,punpckhwd,punpckhdq,psllw,pslld,psllq,psrlw,psrld,psrlq,psraw,psrad,phaddw,phaddd,phaddsw,phsubw,phsubd,phsubsw,pmaddubsw,pmulhrsw,psignb,psignw,psignd,pabsb,pabsw,pabsd,pshufb,palignr"
+        encodings: "Legacy,REX"
+        operand_forms: "RR,RM,MR,RRI,RMI"
+        widths: "32,64,128"
+        arm64_pattern: "ldur/stur d0, [x87, #mm*10] + 64-bit NEON kernels + 0xFFFF exponent fill + top=0/valid_mask=0xFF (emms/femms clears valid_mask)"
+        semantics: "Native ARM64/NEON MMX execution directly aliased onto architectural X87State physical mantissas, all-valid tags, and EMMS/FEMMS"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/mmx_gather.rs"
+        verified_vectors: 180
+    })
+    out.push(OpRecord {
+        id: "SIMD_XOP_ROTATE"
+        fast_kind_id: 141
+        fast_kind_name: "K_AVX512"
+        sub_op: "AVX512_XOP_VPROTD_IMM,AVX512_XOP_VPROTQ_IMM,AVX512_XOP_VPROTD_VAR,AVX512_XOP_VPROTQ_VAR"
+        category: .SimdShift
+        x86_mnemonics: "vprotd,vprotq"
+        encodings: "XOP"
+        operand_forms: "RR,RM,RRI,RMI"
+        widths: "128"
+        arm64_pattern: "Inline NEON shl+ushr+orr (imm8) + zero-reloc helper trampoline (signed i8 variable count), zeroing ymm_hi and zmm_hi"
+        semantics: "AMD XOP 128-bit packed 32/64-bit integer rotate by immediate or per-lane signed count with exact VEX/XOP upper-half zeroing"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/avx512.rs"
+        verified_vectors: 64
+    })
+    out.push(OpRecord {
+        id: "SIMD_AVX512_INT_MASK"
+        fast_kind_id: 141
+        fast_kind_name: "K_AVX512"
+        sub_op: "kmovw,vpmullq,vprold,vpxord,vpxorq,vpandq,vporq,vpminsq,vpmadd52luq,vpmadd52huq,vmovdqa32/64,vmovdqu32/64,vshufi32x4,vshufi64x2,vextracti32x4,vextracti64x4,vbroadcasti32x4,+EVEX vpadd/vpmuludq/shifts/vpshufd/vperm/vpunpck/vpbroadcast/vmovq"
+        category: .SimdIntAlu
+        x86_mnemonics: "kmovw,vpmullq,vprold,vpxord,vpxorq,vpandq,vporq,vpminsq,vpmadd52luq,vpmadd52huq,vmovdqa32,vmovdqu32,vmovdqa64,vmovdqu64,vshufi32x4,vshufi64x2,vextracti32x4,vextracti64x4,vbroadcasti32x4"
+        encodings: "VEX.K,EVEX.128,EVEX.256,EVEX.512"
+        operand_forms: "RR,RM,MR,RRI,RMI,MRI"
+        widths: "16,64,128,256,512"
+        arm64_pattern: "Inline ARM64 Avx512State::k load/store for kmovw & EVEX vmovq r64,xmm; zero-reloc block trampoline for EVEX 128/256/512 masked/zeroing/broadcast integer & lane ops with fault suppression"
+        semantics: "AVX-512F/VL/DQ/opmask integer subset (including EVEX encodings of vpaddd/q, vpmuludq, vpsll/rl{d,q,vq}, vpsrldq, vpshufd, vpermq/d, vpunpck{l,h}{dq,qdq}, vpbroadcastd/q, vmovq) on canonical ZMM0..31 and k0..k7"
+        tier: .JitArm64
+        source_file: "crates/x86-runtime/src/emu/jit/avx512.rs"
+        verified_vectors: 256
+    })
+}

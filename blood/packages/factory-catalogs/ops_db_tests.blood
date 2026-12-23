@@ -1,0 +1,122 @@
+namespace factory_catalogs.ops_db
+
+test "ops catalog ids are unique and stats match" {
+    let catalog = ops_catalog()
+    assert catalog.len() == 58
+    assert gp_catalog().len() == 33
+    assert simd_catalog().len() == 25
+
+    let ids: Set<str> = Set.new()
+    for r in catalog {
+        assert ids.insert(r.id.clone())
+        assert !r.x86_mnemonics.is_empty()
+        assert !r.arm64_pattern.is_empty()
+        assert OpCategory.parse(r.category.as_str()) == .Some(r.category)
+        assert TranslationTier.parse(r.tier.as_str()) == .Some(r.tier)
+    }
+    let st = stats_for_records(catalog)
+    assert st.total_records == 58
+    assert st.total_mnemonics >= 550
+    assert st.jit_arm64_records == 57
+    assert st.total_verified_vectors > 0
+    assert catalog_stats() == st
+}
+
+test "ops catalog lookup and instruction classification" {
+    assert lookup_by_id("gp_alu_add_sub") is .Some(r) && r.id == "GP_ALU_ADD_SUB"
+    assert lookup_by_id("MISSING_OP").is_none()
+    let mov_hits = lookup_by_mnemonic("  MOV  ")
+    assert mov_hits.len() >= 5
+
+    let idx = OpsIndex.new()
+    assert idx.id_index("FMA3_ALL_72").is_some()
+    assert idx.lookup_mnemonic("cmp") is .Some(r) && r.id == "GP_ALU_CMP_FUSED"
+    assert idx.lookup_mnemonic("test") is .Some(r) && r.id == "GP_ALU_CMP_FUSED"
+
+    let sub = idx.classify(InstructionShape {
+        mnemonic: "sub"
+        op_count: 2
+        op0_kind: .Register
+        op1_kind: .Immediate
+    })
+    assert sub is .Some(r) && r.id == "GP_ALU_ADD_SUB"
+
+    let fma = idx.classify(InstructionShape {
+        mnemonic: "vfmadd213ps"
+        op_count: 3
+        op0_kind: .Register
+        op1_kind: .Register
+    })
+    assert fma is .Some(r) && r.id == "FMA3_ALL_72"
+
+    let ret = idx.classify(InstructionShape { mnemonic: "ret" })
+    assert ret is .Some(r) && r.id == "GP_BRANCH_CALL_RET"
+
+    let locked = idx.classify(InstructionShape { mnemonic: "add", has_lock_prefix: true })
+    assert locked is .Some(r) && r.id == "GP_ATOMIC_LOCK_RMW"
+
+    let mov_rm = idx.classify(InstructionShape {
+        mnemonic: "mov"
+        op_count: 2
+        op0_kind: .Register
+        op1_kind: .Memory
+    })
+    assert mov_rm is .Some(r) && r.id == "GP_MOV_RM"
+
+    let imul1 = idx.classify(InstructionShape { mnemonic: "imul", op_count: 1 })
+    assert imul1 is .Some(r) && r.id == "GP_MUL1_DIV1"
+    let imul2 = idx.classify(InstructionShape { mnemonic: "imul", op_count: 2 })
+    assert imul2 is .Some(r) && r.id == "GP_IMUL_2_3_OP"
+
+    let movsd_sse = idx.classify(InstructionShape {
+        mnemonic: "movsd"
+        op_count: 2
+        op0_kind: .Register
+        op1_kind: .Memory
+    })
+    assert movsd_sse is .Some(r) && r.id == "SIMD_MOV_LOAD_STORE"
+    let movsd_str = idx.classify(InstructionShape { mnemonic: "movsd", op_count: 0 })
+    assert movsd_str is .Some(r) && r.id == "GP_STRING_REP"
+    let cmpsd_sse = idx.classify(InstructionShape {
+        mnemonic: "cmpsd"
+        op_count: 3
+        op0_kind: .Register
+        op1_kind: .Register
+    })
+    assert cmpsd_sse is .Some(r) && r.id == "SIMD_FP_SCALAR_ARITH"
+
+    let mmx = idx.classify(InstructionShape { mnemonic: "paddd", op0_is_mm: true })
+    assert mmx is .Some(r) && r.id == "MMX_ALIASED"
+    let mmx_none = idx.classify(InstructionShape { mnemonic: "add", op0_is_mm: true })
+    assert mmx_none.is_none()
+}
+
+test "ops catalog tsv parser rejects invalid input and writes via MemFs" {
+    assert (try parse_tsv("")).is_err()
+    assert (try parse_tsv("wrong\theader\n")).is_err()
+    assert (try parse_tsv("$OPS_TSV_HEADER\nbad_col_count\n")).is_err()
+    assert (try parse_tsv("$OPS_TSV_HEADER\n\t1\tK\t-\tGP_MOVE\tJIT_ARM64\t8\tR\tLegacy\tnop\tnop\tnop\ta.rs\t1\n")).is_err()
+    assert (try parse_tsv("$OPS_TSV_HEADER\nA\t999\tK\t-\tGP_MOVE\tJIT_ARM64\t8\tR\tLegacy\tnop\tnop\tnop\ta.rs\t1\n")).is_err()
+    assert (try parse_tsv("$OPS_TSV_HEADER\nA\t1\tK\t-\tNOPE\tJIT_ARM64\t8\tR\tLegacy\tnop\tnop\tnop\ta.rs\t1\n")).is_err()
+    assert (try parse_tsv("$OPS_TSV_HEADER\nA\t1\tK\t-\tGP_MOVE\tNOPE\t8\tR\tLegacy\tnop\tnop\tnop\ta.rs\t1\n")).is_err()
+    let row = "A\t1\tK\t-\tGP_MOVE\tJIT_ARM64\t8\tR\tLegacy\tnop\tnop\tnop\ta.rs\t1\n"
+    assert (try parse_tsv("$OPS_TSV_HEADER\n$row$row")).is_err()
+
+    provide { std.sys.MemFs } {
+        write_tsv("/out/db/ops_x86_to_arm64.tsv")?
+        let written = std.sys.Fs.read_text("/out/db/ops_x86_to_arm64.tsv")?
+        assert written == format_tsv()
+    }
+}
+
+test "ops catalog matches checked in ops_x86_to_arm64 tsv byte for byte" {
+    provide { std.sys.SystemFs } {
+        let expected = std.sys.Fs.read_text("../db/ops_x86_to_arm64.tsv")?
+        let formatted = format_tsv()
+        std.r#test.assert_eq_str("ops_x86_to_arm64.tsv byte parity", formatted, expected)
+
+        let parsed = parse_tsv(expected)?
+        assert parsed == ops_catalog()
+        assert format_records_tsv(parsed) == expected
+    }
+}

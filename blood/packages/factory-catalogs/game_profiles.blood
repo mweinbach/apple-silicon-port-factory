@@ -1,0 +1,546 @@
+/// Top PC games & engine families compatibility catalog (`db/game_profiles.tsv`),
+/// TSV parser/formatter, Win32 DLL readiness auditor, and PE engine profile detector.
+///
+/// Mirrors `crates/port-factory/src/game_profiles.rs` (including the canonical
+/// 12-entry `TOP_GAME_PROFILES` engine catalog).
+namespace factory_catalogs.game_profiles
+
+/// Canonical TSV header for `db/game_profiles.tsv`.
+pub const GAME_PROFILES_TSV_HEADER: str = "profile_id\tengine_family\trepresentative_games\tgraphics_apis\tshader_formats\tgpu_vendor_dlls\tupscaler_dlls\tstorage_compression_dlls\taudio_dlls\tinput_dlls\tplatform_drm_anticheat\trequired_core_dlls"
+
+/// One engine family profile entry in `db/game_profiles.tsv`.
+@derive(Eq, Show)
+pub struct GameEngineProfile {
+    pub profile_id: str
+    pub engine_family: str
+    pub representative_games: str
+    pub graphics_apis: str
+    pub shader_formats: str
+    pub gpu_vendor_dlls: str
+    pub upscaler_dlls: str
+    pub storage_compression_dlls: str
+    pub audio_dlls: str
+    pub input_dlls: str
+    pub platform_drm_anticheat: str
+    pub required_core_dlls: Vec<str>
+}
+
+/// Readiness audit result for one `GameEngineProfile` against `Win32Database`.
+@derive(Eq, Show)
+pub struct GameProfileAudit {
+    pub profile: GameEngineProfile
+    pub total_required_dlls: u64
+    pub resolved_dlls: u64
+    pub missing_dlls: Vec<str>
+}
+
+/// Return the canonical 12 `TOP_GAME_PROFILES` entries from `game_profiles.rs`.
+pub fn top_game_profiles() -> Vec<GameEngineProfile> {
+    [
+        GameEngineProfile {
+            profile_id: "NORTHLIGHT_DX12"
+            engine_family: "Remedy Northlight Engine"
+            representative_games: "Alan Wake 2, Control Ultimate Edition, FBC: Firebreak"
+            graphics_apis: "D3D12 Ultimate (Mesh Shaders + DXR 1.1 Raytracing)"
+            shader_formats: "DXIL_SM6 (SM 6.6-6.9 Mesh + Raygen), DXBC_FXC"
+            gpu_vendor_dlls: "amd_fidelityfx_loader_dx12.dll, nrd.dll, nri.dll, sl.interposer.dll"
+            upscaler_dlls: "amd_fidelityfx_loader_dx12.dll (FSR2/3 -> MetalFX), sl.interposer.dll (DLSS -> MetalFX)"
+            storage_compression_dlls: "zlib1.dll, v8_zlib.dll, libprotobuf.dll"
+            audio_dlls: "xaudio2_9redist.dll, mmdevapi.dll (Wwise -> CoreAudio)"
+            input_dlls: "xinput1_4.dll, hid.dll, dinput8.dll"
+            platform_drm_anticheat: "eossdk-win64-shipping.dll (Epic Online Services)"
+            required_core_dlls: [
+                "d3d12.dll",
+                "dxgi.dll",
+                "amd_fidelityfx_loader_dx12.dll",
+                "sl.interposer.dll",
+                "nrd.dll",
+                "nri.dll",
+                "xaudio2_9redist.dll",
+                "bink2w64.dll",
+                "cohtml.windowsdesktop.dll",
+                "physx3_x64.dll",
+                "eossdk-win64-shipping.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "UNREAL_ENGINE_5"
+            engine_family: "Unreal Engine 5 (5.1 - 5.5)"
+            representative_games: "Black Myth: Wukong, Fortnite, Marvel Rivals, Palworld, Silent Hill 2, Tekken 8, S.T.A.L.K.E.R. 2"
+            graphics_apis: "D3D12 Ultimate (Nanite + Lumen DXR), D3D11, Vulkan 1.3"
+            shader_formats: "DXIL_SM6 (.ushaderbytecode / IoStore .utoc/.ucas), DXBC_FXC"
+            gpu_vendor_dlls: "nvapi64.dll (Reflex + SM6.6), amd_ags_x64.dll"
+            upscaler_dlls: "nvngx_dlss.dll, sl.interposer.dll, libxess.dll, amd_fidelityfx_loader_dx12.dll"
+            storage_compression_dlls: "oo2core_9_win64.dll (Oodle LZ), dstorage.dll, zstd.dll, lz4.dll, tbb12.dll"
+            audio_dlls: "xaudio2_9redist.dll, fmodstudio.dll, mmdevapi.dll"
+            input_dlls: "xinput1_4.dll, gameinput.dll, hid.dll, dinput8.dll"
+            platform_drm_anticheat: "steam_api64.dll, eossdk-win64-shipping.dll, EasyAntiCheat (User-mode + Syscall)"
+            required_core_dlls: [
+                "d3d12.dll",
+                "dxgi.dll",
+                "nvapi64.dll",
+                "amd_ags_x64.dll",
+                "nvngx_dlss.dll",
+                "oo2core_9_win64.dll",
+                "tbb12.dll",
+                "dstorage.dll",
+                "steam_api64.dll",
+                "xaudio2_9redist.dll",
+                "xinput1_4.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "VALVE_SOURCE_2"
+            engine_family: "Valve Source 2 Engine"
+            representative_games: "Counter-Strike 2, Deadlock, Dota 2, Half-Life: Alyx"
+            graphics_apis: "Vulkan 1.3 (vulkan-1.dll -> Metal), D3D11 (d3d11.dll -> Metal)"
+            shader_formats: "SPIRV_VK (.vcs Vulkan SPIR-V), DXBC_FXC (.vcs DXBC)"
+            gpu_vendor_dlls: "nvapi64.dll (NVIDIA Reflex Low Latency), vulkan-1.dll"
+            upscaler_dlls: "amd_fidelityfx_loader_dx12.dll (FSR), nvngx_dlss.dll"
+            storage_compression_dlls: "zstd.dll, lz4.dll, v8_zlib.dll"
+            audio_dlls: "mmdevapi.dll, winmm.dll (Steam Audio -> CoreAudio)"
+            input_dlls: "xinput1_4.dll, hid.dll, steam_api64.dll (SteamInput)"
+            platform_drm_anticheat: "steam_api64.dll, VAC (User-mode module/memory verification)"
+            required_core_dlls: [
+                "vulkan-1.dll",
+                "d3d11.dll",
+                "dxgi.dll",
+                "nvapi64.dll",
+                "steam_api64.dll",
+                "zstd.dll",
+                "lz4.dll",
+                "mmdevapi.dll",
+                "ws2_32.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "FROMSOFTWARE_ENGINE"
+            engine_family: "FromSoftware Proprietary Engine"
+            representative_games: "Elden Ring: Shadow of the Erdtree, Armored Core VI, Dark Souls III, Sekiro"
+            graphics_apis: "D3D12 (with DXR Raytracing), D3D11"
+            shader_formats: "DXIL_SM6 (.dcx / .shaderbdle), DXBC_FXC"
+            gpu_vendor_dlls: "nvapi64.dll, amd_ags_x64.dll"
+            upscaler_dlls: "nvngx_dlss.dll, libxess.dll"
+            storage_compression_dlls: "oo2core_8_win64.dll (Oodle), zlib1.dll"
+            audio_dlls: "xaudio2_9redist.dll, fmodstudio.dll, mmdevapi.dll"
+            input_dlls: "xinput1_4.dll, dinput8.dll, hid.dll"
+            platform_drm_anticheat: "steam_api64.dll, eossdk-win64-shipping.dll (EasyAntiCheat)"
+            required_core_dlls: [
+                "d3d12.dll",
+                "dxgi.dll",
+                "steam_api64.dll",
+                "oo2core_8_win64.dll",
+                "xinput1_4.dll",
+                "dinput8.dll",
+                "xaudio2_9redist.dll",
+                "imm32.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "LARIAN_DIVINITY_4"
+            engine_family: "Larian Divinity Engine 4.0"
+            representative_games: "Baldur's Gate 3, Divinity: Original Sin 2"
+            graphics_apis: "Vulkan 1.3 (bg3.exe), D3D11 (bg3_dx11.exe)"
+            shader_formats: "SPIRV_VK (.pak shader banks), DXBC_FXC, DXIL_SM6"
+            gpu_vendor_dlls: "vulkan-1.dll, nvapi64.dll, amd_ags_x64.dll"
+            upscaler_dlls: "nvngx_dlss.dll (_nvngx.dll), amd_fidelityfx_loader_dx12.dll"
+            storage_compression_dlls: "lz4.dll, zstd.dll, zlib1.dll, bink2w64.dll"
+            audio_dlls: "xaudio2_9redist.dll, mmdevapi.dll (Wwise)"
+            input_dlls: "xinput1_4.dll, dinput8.dll, hid.dll, steam_api64.dll"
+            platform_drm_anticheat: "steam_api64.dll, mscoree.dll / hostfxr.dll (Larian Launcher .NET)"
+            required_core_dlls: [
+                "vulkan-1.dll",
+                "d3d11.dll",
+                "dxgi.dll",
+                "nvapi64.dll",
+                "nvngx_dlss.dll",
+                "steam_api64.dll",
+                "bink2w64.dll",
+                "lz4.dll",
+                "zstd.dll",
+                "hostfxr.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "CDPR_REDENGINE_4"
+            engine_family: "CD PROJEKT REDengine 4"
+            representative_games: "Cyberpunk 2077: Phantom Liberty, The Witcher 3: Wild Hunt Next-Gen"
+            graphics_apis: "D3D12 Ultimate (Path Tracing / DXR 1.1)"
+            shader_formats: "DXIL_SM6 (.archive cooked shader caches)"
+            gpu_vendor_dlls: "nvapi64.dll (Reflex + SER), amd_ags_x64.dll"
+            upscaler_dlls: "nvngx_dlss.dll, sl.interposer.dll, libxess.dll, amd_fidelityfx_loader_dx12.dll"
+            storage_compression_dlls: "oo2core_9_win64.dll, bink2w64.dll, physx3_x64.dll"
+            audio_dlls: "xaudio2_9redist.dll, mmdevapi.dll (Wwise)"
+            input_dlls: "xinput1_4.dll, dinput8.dll, hid.dll"
+            platform_drm_anticheat: "steam_api64.dll (DRM-free / GOG / Steam)"
+            required_core_dlls: [
+                "d3d12.dll",
+                "dxgi.dll",
+                "nvapi64.dll",
+                "amd_ags_x64.dll",
+                "nvngx_dlss.dll",
+                "sl.interposer.dll",
+                "libxess.dll",
+                "oo2core_9_win64.dll",
+                "bink2w64.dll",
+                "steam_api64.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "CAPCOM_RE_ENGINE"
+            engine_family: "Capcom RE Engine"
+            representative_games: "Monster Hunter Wilds, Dragon's Dogma 2, Resident Evil 4 Remake, Street Fighter 6"
+            graphics_apis: "D3D12 Ultimate (DXR + Mesh Shaders)"
+            shader_formats: "DXIL_SM6 (.sdf / .pak shader packages)"
+            gpu_vendor_dlls: "amd_ags_x64.dll (agsDriverExtensionsDX12_CreateDevice), nvapi64.dll"
+            upscaler_dlls: "nvngx_dlss.dll, sl.interposer.dll, amd_fidelityfx_loader_dx12.dll, libxess.dll"
+            storage_compression_dlls: "dstorage.dll, dstoragecore.dll, zstd.dll, lz4.dll"
+            audio_dlls: "xaudio2_9redist.dll, mmdevapi.dll"
+            input_dlls: "xinput1_4.dll, dinput8.dll, hid.dll, gameinput.dll"
+            platform_drm_anticheat: "steam_api64.dll, High-Entropy Packer / Anti-Tamper (VEH + Syscall Thunks)"
+            required_core_dlls: [
+                "d3d12.dll",
+                "dxgi.dll",
+                "amd_ags_x64.dll",
+                "nvapi64.dll",
+                "dstorage.dll",
+                "dstoragecore.dll",
+                "nvngx_dlss.dll",
+                "steam_api64.dll",
+                "xinput1_4.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "SONY_NIXXES_DECIMA_INSOMNIAC"
+            engine_family: "Sony PC Engines (Decima / Insomniac / Santa Monica / Sucker Punch)"
+            representative_games: "Ghost of Tsushima, Horizon Forbidden West, Marvel's Spider-Man 2, God of War Ragnarök, Ratchet & Clank"
+            graphics_apis: "D3D12 Ultimate (DirectStorage 1.2 + DXR)"
+            shader_formats: "DXIL_SM6"
+            gpu_vendor_dlls: "nvapi64.dll (Reflex), amd_ags_x64.dll"
+            upscaler_dlls: "nvngx_dlss.dll, sl.interposer.dll, libxess.dll, amd_fidelityfx_loader_dx12.dll"
+            storage_compression_dlls: "dstorage.dll, dstoragecore.dll (GDeflate), oo2core_9_win64.dll, libcurl.dll"
+            audio_dlls: "xaudio2_9redist.dll, fmod.dll, mmdevapi.dll"
+            input_dlls: "xinput1_4.dll, hid.dll (DualSense HID reports -> GCController), gameinput.dll"
+            platform_drm_anticheat: "steam_api64.dll, eossdk-win64-shipping.dll"
+            required_core_dlls: [
+                "d3d12.dll",
+                "dxgi.dll",
+                "dstorage.dll",
+                "dstoragecore.dll",
+                "nvapi64.dll",
+                "amd_ags_x64.dll",
+                "nvngx_dlss.dll",
+                "libxess.dll",
+                "amd_fidelityfx_loader_dx12.dll",
+                "steam_api64.dll",
+                "hid.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "BLIZZARD_TANK_DIABLO"
+            engine_family: "Blizzard Overwatch 2 & Diablo IV Engines"
+            representative_games: "Overwatch 2, Diablo IV, World of Warcraft"
+            graphics_apis: "D3D12 Ultimate (DXR + DirectStorage), D3D11"
+            shader_formats: "DXIL_SM6, DXBC_FXC"
+            gpu_vendor_dlls: "nvapi64.dll (NVIDIA Reflex), amd_ags_x64.dll"
+            upscaler_dlls: "nvngx_dlss.dll, sl.interposer.dll, libxess.dll, amd_fidelityfx_loader_dx12.dll"
+            storage_compression_dlls: "dstorage.dll, dstoragecore.dll, oo2core_9_win64.dll, zstd.dll"
+            audio_dlls: "xaudio2_9redist.dll, mmdevapi.dll (Dolby Atmos / Spatial -> CoreAudio)"
+            input_dlls: "xinput1_4.dll, hid.dll, user32.dll (RawInput)"
+            platform_drm_anticheat: "Byfron / Hyperion User-Mode Anti-Cheat (Direct Nt* Syscall Dispatcher + VEH + Code Integrity)"
+            required_core_dlls: [
+                "d3d12.dll",
+                "d3d11.dll",
+                "dxgi.dll",
+                "dstorage.dll",
+                "nvapi64.dll",
+                "nvngx_dlss.dll",
+                "libxess.dll",
+                "steam_api64.dll",
+                "ws2_32.dll",
+                "bcrypt.dll",
+                "wintrust.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "ID_TECH_7_8"
+            engine_family: "id Software id Tech 7 / 8"
+            representative_games: "DOOM Eternal, DOOM: The Dark Ages, Indiana Jones and the Great Circle"
+            graphics_apis: "Vulkan 1.3 (Ray Query + Mesh Shaders -> Metal)"
+            shader_formats: "SPIRV_VK"
+            gpu_vendor_dlls: "vulkan-1.dll, nvapi64.dll, amd_ags_x64.dll"
+            upscaler_dlls: "nvngx_dlss.dll, sl.interposer.dll, libxess.dll"
+            storage_compression_dlls: "oo2core_9_win64.dll, bink2w64.dll"
+            audio_dlls: "xaudio2_9redist.dll, mmdevapi.dll"
+            input_dlls: "xinput1_4.dll, dinput8.dll, hid.dll"
+            platform_drm_anticheat: "steam_api64.dll"
+            required_core_dlls: [
+                "vulkan-1.dll",
+                "nvapi64.dll",
+                "nvngx_dlss.dll",
+                "oo2core_9_win64.dll",
+                "bink2w64.dll",
+                "steam_api64.dll",
+                "xinput1_4.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "UNITY_MONO_IL2CPP"
+            engine_family: "Unity Engine (Mono & IL2CPP)"
+            representative_games: "Escape from Tarkov, Genshin Impact, Hollow Knight: Silksong, Rust, Subnautica, Cities: Skylines II"
+            graphics_apis: "D3D11, D3D12, Vulkan 1.3"
+            shader_formats: "DXBC_FXC, DXIL_SM6, SPIRV_VK (Unity .assets / AssetBundles)"
+            gpu_vendor_dlls: "nvapi64.dll, vulkan-1.dll"
+            upscaler_dlls: "nvngx_dlss.dll, amd_fidelityfx_loader_dx12.dll"
+            storage_compression_dlls: "lz4.dll, zstd.dll, zlib1.dll"
+            audio_dlls: "fmod.dll, fmodstudio.dll, openal32.dll, xaudio2_9redist.dll, mmdevapi.dll"
+            input_dlls: "xinput1_4.dll, dinput8.dll, hid.dll"
+            platform_drm_anticheat: "mono-2.0-bdwgc.dll (Mono JIT) or GameAssembly.dll (IL2CPP -> AOT ARM64), steam_api64.dll"
+            required_core_dlls: [
+                "mono_2_0_bdwgc.dll",
+                "d3d11.dll",
+                "d3d12.dll",
+                "dxgi.dll",
+                "fmod.dll",
+                "steam_api64.dll",
+                "xinput1_4.dll",
+                "hid.dll",
+                "ws2_32.dll",
+            ]
+        },
+        GameEngineProfile {
+            profile_id: "MS_GDK_FORZATECH_CREATION2"
+            engine_family: "Microsoft GDK / ForzaTech / Creation Engine 2 / IW 9.0"
+            representative_games: "Forza Horizon 5, Forza Motorsport, Starfield, Halo Infinite, Call of Duty: Black Ops 6"
+            graphics_apis: "D3D12 Ultimate (DXR + Variable Rate Shading + DirectStorage)"
+            shader_formats: "DXIL_SM6"
+            gpu_vendor_dlls: "nvapi64.dll, amd_ags_x64.dll"
+            upscaler_dlls: "nvngx_dlss.dll, sl.interposer.dll, libxess.dll, amd_fidelityfx_loader_dx12.dll"
+            storage_compression_dlls: "dstorage.dll, dstoragecore.dll, oo2core_9_win64.dll, bink2w64.dll"
+            audio_dlls: "xaudio2_9redist.dll, mmdevapi.dll"
+            input_dlls: "gameinput.dll, xinput1_4.dll, hid.dll"
+            platform_drm_anticheat: "steam_api64.dll, gameinput.dll (Microsoft GDK)"
+            required_core_dlls: [
+                "d3d12.dll",
+                "dxgi.dll",
+                "gameinput.dll",
+                "dstorage.dll",
+                "nvapi64.dll",
+                "amd_ags_x64.dll",
+                "nvngx_dlss.dll",
+                "oo2core_9_win64.dll",
+                "bink2w64.dll",
+                "steam_api64.dll",
+            ]
+        },
+    ]
+}
+
+/// Look up one `GameEngineProfile` by exact `profile_id`.
+pub fn find_by_id(id: str) -> Option<GameEngineProfile> {
+    let profiles = top_game_profiles()
+    for p in profiles {
+        if p.profile_id == id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Audit all `top_game_profiles()` against `win32_db` to verify required core DLLs.
+pub fn audit_all_game_profiles(
+    db: factory_catalogs.win32_db.Win32Database,
+) -> Vec<GameProfileAudit> {
+    let known_dlls: Set<str> = Set.new()
+    for e in db.entries {
+        let _ = known_dlls.insert_str_view(e.dll)
+    }
+    let profiles = top_game_profiles()
+    let audits: Vec<GameProfileAudit> = Vec.with_capacity(profiles.len())
+    for profile in profiles {
+        let resolved: u64 = 0
+        let missing: Vec<str> = []
+        for dll in profile.required_core_dlls {
+            let canon = factory_catalogs.win32_db.canonical_dll(dll)
+            if known_dlls.contains_str(canon) {
+                resolved += 1
+            } else {
+                missing.push("$dll (-> $canon)")
+            }
+        }
+        audits.push(GameProfileAudit {
+            total_required_dlls: profile.required_core_dlls.len()
+            resolved_dlls: resolved
+            missing_dlls: move missing
+            profile: profile.clone()
+        })
+    }
+    audits
+}
+
+/// Match a PE binary's imports against `top_game_profiles()` to pick the closest engine profile.
+pub fn detect_pe_game_profile(pe: pe_image.Pe) -> Option<GameEngineProfile> {
+    let imported_dlls: Set<str> = Set.new()
+    if (try pe.imports()) is .Ok(imports) {
+        for imp in imports {
+            let _ = imported_dlls.insert(factory_catalogs.win32_db.canonical_dll(imp.dll))
+        }
+    }
+    if imported_dlls.contains_str("nrd.dll") || imported_dlls.contains_str("nri.dll") {
+        return find_by_id("NORTHLIGHT_DX12")
+    }
+    if imported_dlls.contains_str("mono_2_0_bdwgc.dll") {
+        return find_by_id("UNITY_MONO_IL2CPP")
+    }
+    if imported_dlls.contains_str("gameinput.dll") {
+        return find_by_id("MS_GDK_FORZATECH_CREATION2")
+    }
+    if imported_dlls.contains_str("vulkan_1.dll") && imported_dlls.contains_str("oo2core_9_win64.dll") {
+        return find_by_id("ID_TECH_7_8")
+    }
+    if imported_dlls.contains_str("vulkan_1.dll") {
+        return find_by_id("VALVE_SOURCE_2")
+    }
+    if imported_dlls.contains_str("dstorage.dll") && imported_dlls.contains_str("amd_ags_x64.dll") {
+        return find_by_id("CAPCOM_RE_ENGINE")
+    }
+    if imported_dlls.contains_str("oo2core_9_win64.dll") {
+        return find_by_id("UNREAL_ENGINE_5")
+    }
+    top_game_profiles().get_cloned(0)
+}
+
+/// Format an arbitrary slice of `GameEngineProfile` rows as `db/game_profiles.tsv`.
+pub fn format_tsv(profiles: [GameEngineProfile]) -> str {
+    let b = std.text.Builder.with_capacity(profiles.len() * 680 + 256)
+    b.push_str(GAME_PROFILES_TSV_HEADER)
+    b.push_byte('\n')
+    for p in profiles {
+        b.push_str(p.profile_id)
+        b.push_byte('\t')
+        b.push_str(p.engine_family)
+        b.push_byte('\t')
+        b.push_str(p.representative_games)
+        b.push_byte('\t')
+        b.push_str(p.graphics_apis)
+        b.push_byte('\t')
+        b.push_str(p.shader_formats)
+        b.push_byte('\t')
+        b.push_str(p.gpu_vendor_dlls)
+        b.push_byte('\t')
+        b.push_str(p.upscaler_dlls)
+        b.push_byte('\t')
+        b.push_str(p.storage_compression_dlls)
+        b.push_byte('\t')
+        b.push_str(p.audio_dlls)
+        b.push_byte('\t')
+        b.push_str(p.input_dlls)
+        b.push_byte('\t')
+        b.push_str(p.platform_drm_anticheat)
+        b.push_byte('\t')
+        b.push_str(std.text.join(p.required_core_dlls, ","))
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Format the canonical `top_game_profiles()` catalog as `db/game_profiles.tsv`.
+pub fn format_game_profiles_tsv() -> str {
+    format_tsv(top_game_profiles())
+}
+
+/// Parse `db/game_profiles.tsv` into validated `GameEngineProfile` rows.
+pub fn parse_tsv(raw: str) -> Vec<GameEngineProfile> fails { factory_catalogs.CatalogError } {
+    let lines = factory_catalogs.split_lines(raw)
+    if lines.is_empty() || lines[0] != GAME_PROFILES_TSV_HEADER {
+        fail factory_catalogs.catalog_err("invalid game_profiles.tsv header")
+    }
+    let out: Vec<GameEngineProfile> = Vec.with_capacity(lines.len() - 1)
+    let seen_ids: Set<str> = Set.new()
+    for i in 1..lines.len() {
+        let row_no = i + 1
+        let fields = factory_catalogs.split_tabs(lines[i])
+        if fields.len() != 12 {
+            fail factory_catalogs.catalog_err("invalid game_profiles.tsv row $row_no: expected 12 columns")
+        }
+        let id = fields[0].clone()
+        if id.is_empty() {
+            fail factory_catalogs.catalog_err("invalid game_profiles.tsv row $row_no: empty profile_id")
+        }
+        if !seen_ids.insert(id.clone()) {
+            fail factory_catalogs.catalog_err("duplicate game profile id: $id")
+        }
+        out.push(GameEngineProfile {
+            profile_id: move id
+            engine_family: fields[1].clone()
+            representative_games: fields[2].clone()
+            graphics_apis: fields[3].clone()
+            shader_formats: fields[4].clone()
+            gpu_vendor_dlls: fields[5].clone()
+            upscaler_dlls: fields[6].clone()
+            storage_compression_dlls: fields[7].clone()
+            audio_dlls: fields[8].clone()
+            input_dlls: fields[9].clone()
+            platform_drm_anticheat: fields[10].clone()
+            required_core_dlls: port_manifest.split_csv_owned(fields[11])
+        })
+    }
+    out
+}
+
+/// Optionally write `db/game_profiles.tsv` and return the formatted readiness summary table.
+pub fn sync_and_format_game_profiles(
+    tsv_path: Option<str>,
+    db: factory_catalogs.win32_db.Win32Database,
+) -> str needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    if tsv_path is .Some(path) {
+        factory_catalogs.write_text_file(path, format_game_profiles_tsv())?
+    }
+    let audits = audit_all_game_profiles(db)
+    let out = std.text.Builder.with_capacity(4096)
+    out.push_line("=== Top PC Games & Engines Compatibility Catalog ===")
+    factory_catalogs.push_pad_right(mut out, "PROFILE_ID", 28)
+    out.push_byte(' ')
+    factory_catalogs.push_pad_right(mut out, "ENGINE_FAMILY", 30)
+    out.push_byte(' ')
+    factory_catalogs.push_pad_left(mut out, "DLL_READY", 10)
+    out.push_line("  REPRESENTATIVE_GAMES")
+    out.push_line(std.text.repeat("-", 120))
+    let ready_profiles: u64 = 0
+    for a in audits {
+        let p = a.profile
+        let engine_short: view str = factory_catalogs.take_chars_view(p.engine_family, 28)
+        let status = "${a.resolved_dlls}/${a.total_required_dlls}"
+        factory_catalogs.push_pad_right(mut out, p.profile_id, 28)
+        out.push_byte(' ')
+        factory_catalogs.push_pad_right(mut out, engine_short, 30)
+        out.push_byte(' ')
+        factory_catalogs.push_pad_left(mut out, status, 10)
+        out.push_str("  ")
+        out.push_line(p.representative_games)
+        out.push_str("    Graphics: ")
+        out.push_str(p.graphics_apis)
+        out.push_str(" | Shaders: ")
+        out.push_str(p.shader_formats)
+        out.push_str(" | Upscalers: ")
+        out.push_line(p.upscaler_dlls)
+        out.push_str("    Storage/Comp: ")
+        out.push_str(p.storage_compression_dlls)
+        out.push_str(" | Audio: ")
+        out.push_str(p.audio_dlls)
+        out.push_str(" | Platform/AC: ")
+        out.push_line(p.platform_drm_anticheat)
+        if a.missing_dlls.is_empty() {
+            ready_profiles += 1
+        } else {
+            out.push_str("    ! Missing DLLs: ")
+            out.push_line(std.text.join(a.missing_dlls, ", "))
+        }
+    }
+    out.push_str("\nSummary: ")
+    out.push_u64(ready_profiles)
+    out.push_byte('/')
+    out.push_u64(audits.len())
+    out.push_line(" Top Game & Engine Profiles 100% DLL-Ready")
+    out.finish()
+}

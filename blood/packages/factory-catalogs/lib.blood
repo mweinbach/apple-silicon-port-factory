@@ -1,0 +1,327 @@
+/// Pure-Blood `port-factory` TSV catalog parsers, formatters, validators, and
+/// source scanners (`ops_db`, `win32_db`, `stub_inventory`, `compatibility`,
+/// and `game_profiles`).
+///
+/// The library declares `caps: []` and zero FFI. Filesystem readers, writers,
+/// and source scanners declare `needs { std.sys.Fs }` so callers inject the
+/// filesystem capability explicitly (e.g. `std.sys.SystemFs` or `std.sys.MemFs`).
+namespace factory_catalogs
+
+/// Typed error returned by catalog parsing, validation, formatting, and I/O helpers.
+@derive(Eq, Show)
+pub struct CatalogError {
+    pub message: str
+}
+
+/// Construct a `CatalogError` with the given diagnostic message.
+pub fn catalog_err(message: str) -> CatalogError {
+    CatalogError { message: message.clone() }
+}
+
+/// Compare two `u64` values in ascending order.
+pub fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Compare two `u16` values in ascending order.
+pub fn cmp_u16(a: u16, b: u16) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Chain two `Ordering` values, returning `a` when non-equal.
+pub fn then_cmp(a: Ordering, b: Ordering) -> Ordering {
+    if a is .Equal { b } else { a }
+}
+
+/// True when `b` is an ASCII identifier byte (`A-Z`, `a-z`, `0-9`, or `_`).
+pub fn is_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// Return the leading ASCII identifier prefix `[0..k]` of `s`.
+pub fn take_ident_view(s: str) -> view str from { s } {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_ident_byte(s.byte(i)) {
+        i += 1
+    }
+    s[0..i]
+}
+
+/// Strip all leading occurrences of ASCII byte `ch` from `s`.
+pub fn trim_start_byte_view(s: str, ch: u8) -> view str from { s } {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && s.byte(i) == ch {
+        i += 1
+    }
+    s[i..n]
+}
+
+/// Strip all trailing occurrences of ASCII byte `ch` from `s`.
+pub fn trim_end_byte_view(s: str, ch: u8) -> view str from { s } {
+    let i = s.len()
+    while i > 0 && s.byte(i - 1) == ch {
+        i -= 1
+    }
+    s[0..i]
+}
+
+/// Strip all leading and trailing occurrences of ASCII byte `ch` from `s`.
+pub fn trim_byte_view(s: str, ch: u8) -> view str from { s } {
+    trim_end_byte_view(trim_start_byte_view(s, ch), ch)
+}
+
+/// Split `s` on the last occurrence of `sep`, returning the substring after it (or `s`).
+pub fn rsplit_last_view(s: str, sep: str) -> view str from { s } {
+    let sep_len = sep.len()
+    let n = s.len()
+    if sep_len == 0 || sep_len > n {
+        return s[0..n]
+    }
+    let pos: u64 = 0
+    let last: Option<u64> = .None
+    while pos + sep_len <= n {
+        let .Some(found) = std.text.find_sub_in(s, pos, n, sep) else { break }
+        last = .Some(found)
+        pos = found + sep_len
+    }
+    match last {
+        .Some(idx) => s[idx + sep_len..n]
+        .None => s[0..n]
+    }
+}
+
+/// Split `s` on `\t` into exact owned column strings (preserving empty trailing fields).
+pub fn split_tabs(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let pos: u64 = 0
+    loop {
+        let tab = std.text.find_byte_in(s, pos, n, '\t')
+        let seg: view str = s[pos..tab]
+        out.push(seg.to_owned())
+        if tab >= n { break }
+        pos = tab + 1
+    }
+    out
+}
+
+/// Split `s` into owned lines with Rust `str::lines` semantics (`\n` or `\r\n`, omitting one trailing newline).
+pub fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(s, pos, n, '\n')
+        let end = if nl > pos && s.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let seg: view str = s[pos..end]
+        out.push(seg.to_owned())
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    out
+}
+
+/// Count Unicode scalar values in `s`.
+pub fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() {
+        count += 1
+    }
+    count
+}
+
+/// Return a borrowed view of at most `max_chars` leading Unicode scalar values of `s`.
+pub fn take_chars_view(s: str, max_chars: u64) -> view str from { s } {
+    let n = s.len()
+    let pos: u64 = 0
+    let seen: u64 = 0
+    while pos < n && seen < max_chars {
+        let b = s.byte(pos)
+        let step: u64 = if b < 0x80 {
+            1
+        } else if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else {
+            4
+        }
+        if pos + step > n { break }
+        pos += step
+        seen += 1
+    }
+    s[0..pos]
+}
+
+/// Append `text` padded on the right with ASCII spaces to at least `width` scalar chars.
+pub fn push_pad_right(mut b: std.text.Builder, text: str, width: u64) {
+    b.push_str(text)
+    let len = char_count(text)
+    if len < width {
+        for _ in 0..(width - len) {
+            b.push_byte(' ')
+        }
+    }
+}
+
+/// Append `text` padded on the left with ASCII spaces to at least `width` scalar chars.
+pub fn push_pad_left(mut b: std.text.Builder, text: str, width: u64) {
+    let len = char_count(text)
+    if len < width {
+        for _ in 0..(width - len) {
+            b.push_byte(' ')
+        }
+    }
+    b.push_str(text)
+}
+
+/// Append `u64` `val` padded on the left with ASCII spaces to at least `width` chars.
+pub fn push_u64_pad_left(mut b: std.text.Builder, val: u64, width: u64) {
+    let digits = std.text.decimal_len(val)
+    if digits < width {
+        for _ in 0..(width - digits) {
+            b.push_byte(' ')
+        }
+    }
+    b.push_u64(val)
+}
+
+/// Append the signed delta `after - before` with an explicit leading `+` or `-`.
+pub fn push_signed_delta_u64(mut b: std.text.Builder, before: u64, after: u64) {
+    if after >= before {
+        b.push_byte('+')
+        b.push_u64(after - before)
+    } else {
+        b.push_byte('-')
+        b.push_u64(before - after)
+    }
+}
+
+/// Append `x` formatted with 2 fixed decimal places (round half to even, matching Rust `{:.2}`).
+pub fn push_f64_fixed_2(mut b: std.text.Builder, x: f64) {
+    b.push_str(std.text.fmt_f64_fixed_ties_even(x, 2))
+}
+
+/// Replace the first occurrence of `from` in `s` with `to`.
+pub fn replace_first(s: str, from: str, to: str) -> str {
+    let .Some(idx) = std.text.find_sub_in(s, 0, s.len(), from) else { return s.clone() }
+    let b = std.text.Builder.with_capacity(s.len() - from.len() + to.len())
+    b.push_str(s[0..idx])
+    b.push_str(to)
+    b.push_str(s[idx + from.len()..s.len()])
+    b.finish()
+}
+
+/// Strip `root` prefix from `path` (handling trailing `/` cleanly) and normalize `\` to `/`.
+pub fn strip_rel_path(root: str, path: str) -> str {
+    let root_slashed = std.text.replace_ascii_byte(root, '\\', '/')
+    let norm_root = trim_end_byte_view(root_slashed, '/').to_owned()
+    let norm_path = std.text.replace_ascii_byte(path, '\\', '/')
+    if norm_root.is_empty() {
+        return norm_path
+    }
+    if norm_path == norm_root {
+        return ""
+    }
+    let prefix = "$norm_root/"
+    if port_manifest.strip_prefix_view(norm_path, prefix) is .Some(rel) {
+        return rel.to_owned()
+    }
+    norm_path
+}
+
+/// Return the filename without its final `.ext` suffix.
+pub fn file_stem(path: str) -> str {
+    let name: view str = std.path.file_name_view(path) ?? path
+    if port_manifest.rfind_byte(name, 0, name.len(), '.') is .Some(dot) && dot > 0 {
+        let stem: view str = name[0..dot]
+        return stem.to_owned()
+    }
+    name.to_owned()
+}
+
+/// Read a UTF-8 text file, returning a contextual `CatalogError` on failure.
+pub fn read_text_file(path: str, action: str) -> str needs { std.sys.Fs } fails { CatalogError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail catalog_err("$action $path: I/O error")
+        std.Malformed { .. } => fail catalog_err("$action $path: invalid UTF-8")
+    }
+}
+
+/// Read a UTF-8 text file, returning `.None` on I/O or UTF-8 failure.
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Write a UTF-8 text file, creating parent directories when needed.
+pub fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { CatalogError } {
+    if std.path.parent_view(path) is .Some(parent) && !parent.is_empty() && parent != "." {
+        let p_owned = parent.to_owned()
+        try {
+            std.sys.Fs.make_dir_all(p_owned)?
+        } catch {
+            std.sys.IoError { .. } => fail catalog_err("create parent dir $p_owned: I/O error")
+        }
+    }
+    try {
+        std.sys.write_text(path, content)?
+    } catch {
+        std.sys.IoError { .. } => fail catalog_err("write $path: I/O error")
+    }
+}
+
+/// List direct `.rs` children of `dir` sorted lexicographically by full path.
+pub fn list_rs_files_flat(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
+    let out: Vec<str> = []
+    for ent in entries {
+        if ent.name.ends_with(".rs") && ent.name.len() > 3 {
+            out.push(std.path.join(dir, ent.name))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Recursively collect `.rs` files under `dir` sorted deterministically (matching Rust `collect_rs_files`).
+pub fn collect_rs_files_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { CatalogError } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail catalog_err("reading dir $dir: I/O error")
+    }
+    let paths: Vec<str> = Vec.with_capacity(entries.len())
+    for ent in entries {
+        paths.push(std.path.join(dir, ent.name))
+    }
+    paths.sort()
+    for p in paths {
+        if port_manifest.is_directory(p) {
+            collect_rs_files_recursive(p, mut out)?
+        } else if std.path.extension_view(p) is .Some(ext) && ext == "rs" {
+            out.push(p.clone())
+        }
+    }
+}

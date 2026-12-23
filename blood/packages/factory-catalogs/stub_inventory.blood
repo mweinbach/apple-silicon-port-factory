@@ -1,0 +1,1403 @@
+/// Static stub inventory (`db/stub_inventory.tsv`), zero-new-stub regression guard,
+/// index-mode `docs/stub-backlog.md` generator (linking `docs/stub-backlog.d/*.md`
+/// and referencing `scripts/audit_repo_hygiene.sh`), and runtime stub-snapshot diffing.
+///
+/// Mirrors `crates/port-factory/src/stub_inventory.rs`. All filesystem functions
+/// declare `needs { std.sys.Fs }`.
+namespace factory_catalogs.stub_inventory
+
+/// Canonical TSV header for `db/stub_inventory.tsv`.
+pub const STUB_INVENTORY_HEADER: str = "dll\tapi\tkind\tfile\tline\tdetail"
+
+/// Proprietary / vendor middleware DLLs shown in the dedicated backlog table (sorted).
+priv const PROPRIETARY_DLLS: [str; 9] = [
+    "amd_ags_x64.dll",
+    "amd_fidelityfx_loader_dx12.dll",
+    "libxess.dll",
+    "libxess_dx11.dll",
+    "nvngx_dlss.dll",
+    "oo2core_9_win64.dll",
+    "physx_64.dll",
+    "physxcooking_64.dll",
+    "sl.interposer.dll",
+]
+
+/// One static `stub!`, `failing!`, or `win64_stubs!` site discovered in `crates/`.
+@derive(Eq, Show)
+pub struct StubInventoryEntry {
+    pub dll: str
+    pub api: str
+    pub kind: str
+    pub file: str
+    pub line: u64
+    pub detail: str
+}
+
+/// Returns `true` for third-party/engine middleware DLLs whose builtin modules are
+/// honest fallback stubs or partial compatibility shims.
+pub fn is_middleware_stub_dll(dll: str) -> bool {
+    match dll {
+        "zstd.dll"
+        | "oo2core_9_win64.dll"
+        | "tbbmalloc.dll"
+        | "lz4.dll"
+        | "openal32.dll"
+        | "libxess.dll"
+        | "libxess_dx11.dll"
+        | "sl.interposer.dll"
+        | "eossdk-win64-shipping.dll"
+        | "physx_64.dll"
+        | "physxcooking_64.dll"
+        | "physx3common_x64.dll"
+        | "nvngx_dlss.dll"
+        | "amd_fidelityfx_loader_dx12.dll"
+        | "amd_ags_x64.dll"
+        | "nri.dll"
+        | "nrd.dll"
+        | "dstorage.dll"
+        | "directml.dll"
+        | "libcurl.dll"
+        | "xaudio2_9redist.dll" => true
+        _ => false
+    }
+}
+
+/// Map a workspace-relative Rust source path under `crates/` to its canonical DLL name.
+pub fn source_file_to_dll(rel_path: str) -> str {
+    let .Some(rest) = port_manifest.strip_prefix_view(rel_path, "crates/win32-rt/src/") else {
+        let crate_name: view str = match port_manifest.strip_prefix_view(rel_path, "crates/") {
+            .Some(after) => match port_manifest.split_once_opt(after, "/") {
+                .Some((head, _)) => head
+                .None => after
+            }
+            .None => "unknown"
+        }
+        return crate_name.to_owned()
+    }
+    let slash = std.text.find_byte_in(rest, 0, rest.len(), '/')
+    let first: view str = rest[0..slash]
+    let stem: view str = port_manifest.strip_suffix_view(first, ".rs") ?? first
+    match stem {
+        "kernel32" | "sync" | "unwind" | "thread" | "process" | "heap" | "path" | "handles" => {
+            "kernel32.dll"
+        }
+        "ntdll" | "ntsyscall" => "ntdll.dll"
+        "ucrt" => "ucrtbase.dll"
+        "msvcrt" => "msvcrt.dll"
+        "user32" | "macos" => "user32.dll"
+        "advapi32" => "advapi32.dll"
+        "d3d12" => "d3d12.dll"
+        "dxgi" => "dxgi.dll"
+        "d3d11" => "d3d11.dll"
+        "audio" => "mmdevapi.dll"
+        "slstub" => "sl.interposer.dll"
+        "eossdk" => "eossdk-win64-shipping.dll"
+        "misc" => {
+            let second: view str = if slash < rest.len() {
+                let tail: view str = rest[slash + 1..rest.len()]
+                let s2 = std.text.find_byte_in(tail, 0, tail.len(), '/')
+                tail[0..s2]
+            } else {
+                "misc"
+            }
+            let dll_stem: view str = port_manifest.strip_suffix_view(second, ".rs") ?? second
+            "$dll_stem.dll"
+        }
+        other => "$other.dll"
+    }
+}
+
+priv fn strip_line_comment(line: str) -> view str from { line } {
+    let bytes: [u8] = line
+    let n = bytes.len()
+    let in_str = false
+    let esc = false
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
+            return line[0..i]
+        }
+        i += 1
+    }
+    line[0..n]
+}
+
+priv fn find_macro_call_on_line(code_line: str, name: str) -> Option<u64> {
+    let bytes: [u8] = code_line
+    let n = bytes.len()
+    let pat = "$name!("
+    let pat_b: [u8] = pat
+    let plen = pat_b.len()
+    let in_str = false
+    let esc = false
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        if i + plen <= n && std.bytes.eq(bytes[i..i + plen], pat_b) {
+            let prev_ok = i == 0 || !factory_catalogs.is_ident_byte(bytes[i - 1])
+            if prev_ok {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_fn_name(code_line: str) -> Option<str> {
+    let trimmed: view str = std.text.trim_start_view(code_line)
+    let .Some(idx) = std.text.find_sub_in(trimmed, 0, trimmed.len(), "fn ") else { return .None }
+    let prefix: view str = trimmed[0..idx]
+    if prefix.contains("=") || prefix.contains(":") {
+        return .None
+    }
+    let tokens = std.text.split_whitespace(prefix)
+    for tok in tokens {
+        let ok = tok == "pub"
+            || (tok.starts_with("pub(") && tok.ends_with(")"))
+            || tok == "unsafe"
+            || tok == "const"
+            || tok == "async"
+            || tok == "extern"
+            || tok.starts_with("\"")
+        if !ok {
+            return .None
+        }
+    }
+    let after: view str = trimmed[idx + 3..trimmed.len()]
+    let ident: view str = factory_catalogs.take_ident_view(after)
+    if ident.is_empty() { .None } else { .Some(ident.to_owned()) }
+}
+
+priv fn sanitize_detail(s: str) -> str {
+    let parts = std.text.split_whitespace(s)
+    let collapsed = std.text.join(parts, " ")
+    let clean = std.text.replace_ascii_byte(collapsed, '\t', ' ')
+    if clean.len() > 140 {
+        let cut = clean.floor_char_boundary(140)
+        "${clean[0..cut]}..."
+    } else {
+        clean
+    }
+}
+
+priv fn extract_balanced_parens(lines: [str], start_line_idx: u64, start_col: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let depth: i64 = 0
+    let in_str = false
+    let esc = false
+    for idx in start_line_idx..lines.len() {
+        let line: view str = strip_line_comment(lines[idx])
+        let slice_start: u64 = if idx == start_line_idx { start_col } else { 0 }
+        let bytes: [u8] = line
+        let i = slice_start
+        while i < bytes.len() {
+            let b = bytes[i]
+            if in_str {
+                buf.push_byte(b)
+                if esc {
+                    esc = false
+                } else if b == '\\' {
+                    esc = true
+                } else if b == '"' {
+                    in_str = false
+                }
+                i += 1
+                continue
+            }
+            if b == '"' {
+                in_str = true
+                buf.push_byte(b)
+                i += 1
+                continue
+            }
+            if b == '(' {
+                depth += 1
+                if depth > 1 {
+                    buf.push_byte(b)
+                }
+            } else if b == ')' {
+                depth -= 1
+                if depth == 0 {
+                    return std.bytes.Bytes.into_str_lossy(move buf)
+                }
+                buf.push_byte(b)
+            } else if depth >= 1 {
+                buf.push_byte(b)
+            }
+            i += 1
+        }
+        if depth >= 1 {
+            buf.push_byte(' ')
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn skip_ws_and_comments(bytes: [u8], mut i: u64) {
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if std.text.is_ascii_space(b) {
+            i += 1
+        } else if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
+            i += 2
+            i = std.bytes.find_byte(bytes, i, n, '\n')
+        } else if b == '/' && i + 1 < n && bytes[i + 1] == '*' {
+            i += 2
+            let depth: u64 = 1
+            while i + 1 < n && depth > 0 {
+                if bytes[i] == '/' && bytes[i + 1] == '*' {
+                    depth += 1
+                    i += 2
+                } else if bytes[i] == '*' && bytes[i + 1] == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if depth > 0 {
+                i = n
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn try_skip_raw_string(bytes: [u8], mut i: u64) -> bool {
+    let n = bytes.len()
+    let start = i
+    if start > 0 && factory_catalogs.is_ident_byte(bytes[start - 1]) {
+        return false
+    }
+    let p = start
+    if p < n && bytes[p] == 'b' {
+        p += 1
+    }
+    if p >= n || bytes[p] != 'r' {
+        return false
+    }
+    p += 1
+    let hashes: u64 = 0
+    while p < n && bytes[p] == '#' {
+        hashes += 1
+        p += 1
+    }
+    if p >= n || bytes[p] != '"' {
+        return false
+    }
+    p += 1
+    while p < n {
+        if bytes[p] == '"' {
+            let h: u64 = 0
+            while h < hashes && p + 1 + h < n && bytes[p + 1 + h] == '#' {
+                h += 1
+            }
+            if h == hashes {
+                i = p + 1 + hashes
+                return true
+            }
+        }
+        p += 1
+    }
+    i = n
+    true
+}
+
+priv fn try_skip_literal_or_comment(bytes: [u8], mut i: u64) -> bool {
+    let n = bytes.len()
+    if i >= n { return false }
+    let b = bytes[i]
+    if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
+        i = std.bytes.find_byte(bytes, i + 2, n, '\n')
+        return true
+    }
+    if b == '/' && i + 1 < n && bytes[i + 1] == '*' {
+        i += 2
+        let depth: u64 = 1
+        while i + 1 < n && depth > 0 {
+            if bytes[i] == '/' && bytes[i + 1] == '*' {
+                depth += 1
+                i += 2
+            } else if bytes[i] == '*' && bytes[i + 1] == '/' {
+                depth -= 1
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        if depth > 0 {
+            i = n
+        }
+        return true
+    }
+    if (b == 'r' || b == 'b') && try_skip_raw_string(bytes, mut i) {
+        return true
+    }
+    if b == '"' {
+        i += 1
+        while i < n {
+            if bytes[i] == '\\' {
+                i = std.num.min(i + 2, n)
+            } else if bytes[i] == '"' {
+                i += 1
+                break
+            } else {
+                i += 1
+            }
+        }
+        return true
+    }
+    if b == '\'' {
+        let p = i + 1
+        if p < n && bytes[p] == '\\' {
+            p += 2
+            while p < n && bytes[p] != '\'' && bytes[p] != '\n' && p - i <= 12 {
+                p += 1
+            }
+            if p < n && bytes[p] == '\'' {
+                i = p + 1
+                return true
+            }
+        } else if p < n && bytes[p] != '\n' && bytes[p] != '\'' {
+            let lead = bytes[p]
+            let ch_len: u64 = if lead < 0x80 {
+                1
+            } else if (lead & 0xE0) == 0xC0 {
+                2
+            } else if (lead & 0xF0) == 0xE0 {
+                3
+            } else {
+                4
+            }
+            if p + ch_len < n && bytes[p + ch_len] == '\'' {
+                i = p + ch_len + 1
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn skip_balanced_attr(bytes: [u8], mut i: u64) -> bool {
+    let n = bytes.len()
+    if i + 2 > n || bytes[i] != '#' || bytes[i + 1] != '[' {
+        return false
+    }
+    i += 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        if try_skip_literal_or_comment(bytes, mut i) {
+            continue
+        }
+        if bytes[i] == '[' {
+            depth += 1
+        } else if bytes[i] == ']' {
+            depth -= 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn attr_is_cfg_test(bytes: [u8], from: u64, to: u64) -> bool {
+    let target: [u8] = b"#[cfg(test)]"
+    let tlen = target.len()
+    let ti: u64 = 0
+    for j in from..to {
+        let b = bytes[j]
+        if std.text.is_ascii_space(b) {
+            continue
+        }
+        if ti >= tlen || b != target[ti] {
+            return false
+        }
+        ti += 1
+    }
+    ti == tlen
+}
+
+/// Mask out ONLY the Rust items/blocks annotated with `#[cfg(test)]` (replacing non-`\n`
+/// bytes with ASCII spaces so reported line numbers stay exact).
+pub fn strip_cfg_test_items(raw: str) -> str {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    buf.push_bytes(bytes)
+    let out = buf.slice_mut(0, n)
+    let i: u64 = 0
+    while i < n {
+        if try_skip_literal_or_comment(bytes, mut i) {
+            continue
+        }
+        if i + 1 < n && bytes[i] == '#' && bytes[i + 1] == '[' {
+            let attr_start = i
+            let attr_end = i
+            let _ = skip_balanced_attr(bytes, mut attr_end)
+            if attr_is_cfg_test(bytes, attr_start, attr_end) {
+                let pos = attr_end
+                loop {
+                    skip_ws_and_comments(bytes, mut pos)
+                    if !skip_balanced_attr(bytes, mut pos) {
+                        break
+                    }
+                }
+                let brace_depth: u64 = 0
+                let paren_depth: u64 = 0
+                let bracket_depth: u64 = 0
+                let saw_brace = false
+                while pos < n {
+                    if try_skip_literal_or_comment(bytes, mut pos) {
+                        continue
+                    }
+                    let ch = bytes[pos]
+                    if ch == '(' {
+                        paren_depth += 1
+                        pos += 1
+                    } else if ch == ')' {
+                        paren_depth = std.u64.saturating_sub(paren_depth, 1)
+                        pos += 1
+                    } else if ch == '[' {
+                        bracket_depth += 1
+                        pos += 1
+                    } else if ch == ']' {
+                        bracket_depth = std.u64.saturating_sub(bracket_depth, 1)
+                        pos += 1
+                    } else if ch == '{' {
+                        if paren_depth == 0 && bracket_depth == 0 {
+                            saw_brace = true
+                        }
+                        brace_depth += 1
+                        pos += 1
+                    } else if ch == '}' {
+                        brace_depth = std.u64.saturating_sub(brace_depth, 1)
+                        pos += 1
+                        if saw_brace && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                            let peek = pos
+                            skip_ws_and_comments(bytes, mut peek)
+                            if peek + 4 < n
+                                && std.bytes.eq(bytes[peek..peek + 4], b"else")
+                                && !factory_catalogs.is_ident_byte(bytes[peek + 4])
+                            {
+                                pos = peek + 4
+                                saw_brace = false
+                                continue
+                            }
+                            break
+                        }
+                    } else if ch == ';'
+                        && !saw_brace
+                        && brace_depth == 0
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                    {
+                        pos += 1
+                        break
+                    } else {
+                        pos += 1
+                    }
+                }
+                for j in attr_start..pos {
+                    if out[j] != '\n' {
+                        out[j] = ' '
+                    }
+                }
+                i = pos
+                continue
+            }
+            i = attr_end
+            continue
+        }
+        i += 1
+    }
+    try { std.bytes.Bytes.into_str(move buf)? } catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn scan_single_file(
+    workspace_root: str,
+    abs_path: str,
+    mut out: Vec<StubInventoryEntry>,
+) needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    let rel = factory_catalogs.strip_rel_path(workspace_root, abs_path)
+    if rel == "crates/win32-rt/src/macros.rs"
+        || rel.ends_with("/tests.rs")
+        || rel.contains("/tests/")
+    {
+        return
+    }
+    let raw = factory_catalogs.read_text_file(abs_path, "reading")?
+    if !raw.contains("stub!(") && !raw.contains("failing!(") && !raw.contains("win64_stubs!(") {
+        return
+    }
+    let code = strip_cfg_test_items(raw)
+    let lines = factory_catalogs.split_lines(code)
+    let dll = source_file_to_dll(rel)
+    let cur_fn = "<module>"
+
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let code_line: view str = strip_line_comment(lines[idx])
+        if parse_fn_name(code_line) is .Some(f) {
+            cur_fn = move f
+        }
+        if find_macro_call_on_line(code_line, "stub") is .Some(col) {
+            let paren_col = col + 5
+            let args = extract_balanced_parens(lines, idx, paren_col)
+            let kind = if is_middleware_stub_dll(dll) { "middleware_stub" } else { "stub" }
+            out.push(StubInventoryEntry {
+                dll: dll.clone()
+                api: cur_fn.clone()
+                kind: kind.clone()
+                file: rel.clone()
+                line: line_no
+                detail: sanitize_detail(args)
+            })
+        }
+        for macro_name in ["failing", "win64_stubs"] {
+            if find_macro_call_on_line(code_line, macro_name) is .Some(col) {
+                let paren_col = col + macro_name.len() + 1
+                let args = extract_balanced_parens(lines, idx, paren_col)
+                let header: view str = "usize = 0, err 0"
+                let list_part: view str = args[0..args.len()]
+                if port_manifest.split_once_opt(args, ";") is .Some((h, l)) {
+                    header = std.text.trim_view(h)
+                    list_part = l
+                }
+                let detail = sanitize_detail(header)
+                let ln = list_part.len()
+                let lp: u64 = 0
+                loop {
+                    let comma = std.text.find_byte_in(list_part, lp, ln, ',')
+                    let raw_ident: view str = std.text.trim_view(list_part[lp..comma])
+                    let ident: view str = factory_catalogs.take_ident_view(raw_ident)
+                    if !ident.is_empty() {
+                        out.push(StubInventoryEntry {
+                            dll: dll.clone()
+                            api: ident.to_owned()
+                            kind: "failing"
+                            file: rel.clone()
+                            line: line_no
+                            detail: detail.clone()
+                        })
+                    }
+                    if comma >= ln { break }
+                    lp = comma + 1
+                }
+            }
+        }
+    }
+}
+
+priv fn cmp_entry(a: StubInventoryEntry, b: StubInventoryEntry) -> Ordering {
+    let c1 = std.text.cmp(a.dll, b.dll)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = std.text.cmp(a.api, b.api)
+    if !(c2 is .Equal) { return c2 }
+    let c3 = std.text.cmp(a.kind, b.kind)
+    if !(c3 is .Equal) { return c3 }
+    let c4 = std.text.cmp(a.file, b.file)
+    if !(c4 is .Equal) { return c4 }
+    factory_catalogs.cmp_u64(a.line, b.line)
+}
+
+/// Scan every non-test `.rs` file under `crates/*/src/` for live `stub!`, `failing!`,
+/// and `win64_stubs!` invocations.
+pub fn scan_workspace_stubs(
+    workspace_root: str,
+) -> Vec<StubInventoryEntry> needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    let crates_dir = std.path.join(workspace_root, "crates")
+    let files: Vec<str> = []
+    if port_manifest.is_directory(crates_dir) {
+        let dir_entries = try {
+            std.sys.Fs.list(crates_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail factory_catalogs.catalog_err("reading dir $crates_dir: I/O error")
+        }
+        let crate_dirs: Vec<str> = []
+        for ent in dir_entries {
+            let p = std.path.join(crates_dir, ent.name)
+            if port_manifest.is_directory(p) {
+                crate_dirs.push(move p)
+            }
+        }
+        crate_dirs.sort()
+        for cdir in crate_dirs {
+            factory_catalogs.collect_rs_files_recursive(std.path.join(cdir, "src"), mut files)?
+        }
+    }
+    let entries: Vec<StubInventoryEntry> = []
+    for f in files {
+        scan_single_file(workspace_root, f, mut entries)?
+    }
+    entries.sort_by { a, b => cmp_entry(a, b) }
+    entries
+}
+
+/// Format the canonical `db/stub_inventory.tsv`.
+pub fn format_inventory_tsv(entries: [StubInventoryEntry]) -> str {
+    let b = std.text.Builder.with_capacity(entries.len() * 140 + 64)
+    b.push_str(STUB_INVENTORY_HEADER)
+    b.push_byte('\n')
+    for e in entries {
+        b.push_str(e.dll)
+        b.push_byte('\t')
+        b.push_str(e.api)
+        b.push_byte('\t')
+        b.push_str(e.kind)
+        b.push_byte('\t')
+        b.push_str(e.file)
+        b.push_byte('\t')
+        b.push_u64(e.line)
+        b.push_byte('\t')
+        b.push_str(e.detail)
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Parse an existing `db/stub_inventory.tsv`.
+pub fn parse_inventory_tsv(content: str) -> Vec<StubInventoryEntry> {
+    let lines = factory_catalogs.split_lines(content)
+    let entries: Vec<StubInventoryEntry> = []
+    for idx in 0..lines.len() {
+        let line = lines[idx]
+        if idx == 0 && line.starts_with("dll\t") {
+            continue
+        }
+        if std.text.trim_view(line).is_empty() {
+            continue
+        }
+        let cols = factory_catalogs.split_tabs(line)
+        if cols.len() < 5 {
+            continue
+        }
+        let line_no = port_manifest.parse_u64_strict(cols[4]) ?? 0
+        let detail = if cols.len() >= 6 { cols[5].clone() } else { "" }
+        entries.push(StubInventoryEntry {
+            dll: cols[0].clone()
+            api: cols[1].clone()
+            kind: cols[2].clone()
+            file: cols[3].clone()
+            line: line_no
+            detail
+        })
+    }
+    entries
+}
+
+priv fn stub_identity_key(e: StubInventoryEntry) -> str {
+    "${e.dll}\t${e.api}\t${e.kind}\t${e.file}"
+}
+
+/// Identify any newly added `stub!`/`failing!`/`win64_stubs!` sites in `current`
+/// compared to `baseline` using `(dll, api, kind, file)` multiplicity (ignoring line shifts).
+pub fn find_new_stubs(
+    baseline: [StubInventoryEntry],
+    current: [StubInventoryEntry],
+) -> Vec<StubInventoryEntry> {
+    let base_counts: Map<str, u64> = Map.new()
+    for e in baseline {
+        let k = stub_identity_key(e)
+        let cur = base_counts.get_cloned_str(k) ?? 0
+        base_counts.insert(move k, cur + 1)
+    }
+    let seen_counts: Map<str, u64> = Map.new()
+    let new_sites: Vec<StubInventoryEntry> = []
+    for e in current {
+        let k = stub_identity_key(e)
+        let next = (seen_counts.get_cloned_str(k) ?? 0) + 1
+        let allowed = base_counts.get_cloned_str(k) ?? 0
+        seen_counts.insert(move k, next)
+        if next > allowed {
+            new_sites.push(e.clone())
+        }
+    }
+    new_sites
+}
+
+/// Verify that `current` introduces zero new sites relative to `baseline_path`.
+pub fn check_no_new_stubs_against_file(
+    baseline_path: str,
+    current: [StubInventoryEntry],
+) needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    let .Some(raw) = factory_catalogs.read_text_opt(baseline_path) else { return }
+    let baseline = parse_inventory_tsv(raw)
+    let added = find_new_stubs(baseline, current)
+    if added.is_empty() {
+        return
+    }
+    let b = std.text.Builder.new()
+    b.push_str("zero-stub policy violation: ")
+    b.push_u64(added.len())
+    b.push_str(" new stub!/failing! site(s) detected beyond ")
+    b.push_str(baseline_path)
+    b.push_str(":\n")
+    for e in added {
+        b.push_str("  + ")
+        b.push_str(e.file)
+        b.push_byte(':')
+        b.push_u64(e.line)
+        b.push_str("  [")
+        b.push_str(e.kind)
+        b.push_str("]  ")
+        b.push_str(e.dll)
+        b.push_byte('!')
+        b.push_str(e.api)
+        b.push_str("  (")
+        b.push_str(e.detail)
+        b.push_str(")\n")
+    }
+    b.push_str("Implement the API cleanly or document the gap in docs/stub-backlog.d/ instead of adding new stub!/failing! sites.")
+    fail factory_catalogs.catalog_err(b.finish())
+}
+
+/// Classify why a remaining stub exists and what the concrete next step is.
+pub fn stub_reason_and_next_step(entry: StubInventoryEntry) -> (str, str) {
+    match entry.dll {
+        "oo2core_9_win64.dll" => (
+            "Proprietary RAD Oodle compression (cannot be clean-room reimplemented legally without a license)",
+            "Always run the game's shipping oo2core_*_win64.dll PE via x86-runtime ARM64 JIT; keep this honest fallback returning 0 only when no shipping DLL exists.",
+        )
+        "sl.interposer.dll" => (
+            "Proprietary NVIDIA Streamline plugin host (requires NVIDIA GPU + signed NGX plugins)",
+            "Keep honest eErrorFeatureNotSupported reporting; route DLSS/upscaling requests to MetalFX via nvngx_dlss/libxess/FFX bridges.",
+        )
+        "physx_64.dll" | "physxcooking_64.dll" => (
+            "NVIDIA PhysX 4.x/5.x C++ ABI (vtable layout varies by build; shipping DLL runs natively under ARM64 JIT)",
+            "Run shipping PhysX_64.dll / PhysXCooking_64.dll under ARM64 JIT via [middleware.physx] mode = \"guest\".",
+        )
+        "physx3common_x64.dll" => (
+            "PhysX 3.4 geometry/mesh query path without cooked mesh payload",
+            "Prefer shipping PhysX3*.dll under ARM64 JIT, or decode cooked BVH/triangle mesh payloads in physx3common_x64.",
+        )
+        "nvngx_dlss.dll" => (
+            "Proprietary NVIDIA NGX DLSS / Vulkan NGX extension",
+            "Route D3D12 NGX features through MetalFX temporal/spatial scalers; implement Vulkan NGX -> MetalFX or MoltenVK bridge when needed.",
+        )
+        "amd_fidelityfx_loader_dx12.dll" => (
+            "AMD FidelityFX Frame Generation / unsupported FFX context variant",
+            "Keep upscaler contexts routed to MetalFX; report FFX_API_RETURN_NO_PROVIDER honestly for frame-gen until Metal 4 frame interpolation is wired.",
+        )
+        "amd_ags_x64.dll" => (
+            "AMD GPU Services vendor extension on non-D3D12 command list",
+            "Forward recognized D3D12 debug markers to Metal command-buffer labels; return failure on foreign pointers.",
+        )
+        "libxess.dll" | "libxess_dx11.dll" => (
+            "Intel XeSS debug dump / Intel GPU crash-dump vendor extension (INTC_D3D12_*)",
+            "Keep XeSS execute routed through MetalFX; leave proprietary Intel GPA/crash-dump callbacks as documented unsupported hooks.",
+        )
+        "zstd.dll" => (
+            "Open-source Zstandard compression fallback (no native zstd crate linked yet)",
+            "Run shipping zstd.dll via ARM64 JIT, or add a clean-room / zstd-safe native backend with unit round-trip tests.",
+        )
+        "vulkan_1.dll" => (
+            "Proprietary NVIDIA Reflex Low Latency Vulkan extension (NvLL_VK_*)",
+            "Return NVLL_VK_NO_IMPLEMENTATION honestly on Apple Silicon, or map sleep/marker semantics to Metal frame pacing.",
+        )
+        "d3d11.dll" => (
+            "Unimplemented D3D11 pipeline stage or optional diagnostic interface (tessellation, stream-out, counters, GDI interop)",
+            "Implement hull/domain tessellation and stream-out lowering in dxil-metal + d3d12-metal; wire real MTL4CounterHeap pipeline stats where Metal exposes them.",
+        )
+        "d3d12.dll" => (
+            "D3D12 root-signature deserializer COM object not yet implemented",
+            "Parse DXBC/RTS0 root-signature blobs in win32-rt/src/d3d12 and expose ID3D12RootSignatureDeserializer / VersionedDeserializer.",
+        )
+        "dxgi.dll" => (
+            "Unsupported Windows-only DXGI path (WARP software rasterizer, UWP CoreWindow, exclusive fullscreen ownership, event notifications)",
+            "Implement VSync-synchronized WaitForVBlank via CVDisplayLink/CADisplayLink and shared-handle LUID lookup; keep WARP/CoreWindow honestly unsupported.",
+        )
+        "mmdevapi.dll" => (
+            "Optional WASAPI mode/service (exclusive mode, loopback capture, hardware offload, unknown COM IID)",
+            "Add CoreAudio loopback capture / tap support when a game requests AUDCLNT_STREAMFLAGS_LOOPBACK; keep exclusive/offload honestly rejected.",
+        )
+        "kernel32.dll" => (
+            "Partial Windows kernel/file/memory/locale/job/threadpool sub-feature",
+            "Implement missing info classes, PAGE_GUARD/MEM_WRITE_WATCH fault tracking, and threadpool cleanup-group tracking on macOS primitives.",
+        )
+        "ntdll.dll" => (
+            "Unimplemented NT info class, TxF transaction API, or direct kernel-to-user dispatcher export",
+            "Add missing Process/Thread/System information classes on demand; TxF transactions and direct KiUser* calls remain honestly unsupported.",
+        )
+        "advapi32.dll" => (
+            "Legacy CryptoAPI (CAPI) key/sign/encrypt or uncommon token information class",
+            "Back remaining CAPI key/cipher calls with CommonCrypto/ring and implement missing TOKEN_INFORMATION_CLASS variants.",
+        )
+        "bcrypt.dll" => (
+            "Unimplemented CNG algorithm, key-wrap blob, or padding mode",
+            "Add remaining CNG algorithms/padding modes (OAEP/PSS/ECDH/3DES) backed by CommonCrypto/ring as games import them.",
+        )
+        "crypt32.dll" => (
+            "Unimplemented CryptoAPI ASN.1 decode, PKCS#7/PFX, or certificate store property",
+            "Implement remaining DER/ASN.1 object decoders, PFX import, and CryptMsg verification on top of rustls/ring.",
+        )
+        "secur32.dll" => (
+            "Server-side Schannel (INBOUND) or uncommon context/credential attribute",
+            "Add server-side TLS or missing SECPKG_ATTR_* queries if a game hosts local TLS sockets.",
+        )
+        "wintrust.dll" => (
+            "Unimplemented WinVerifyTrust action/choice or TPM Base Services (TBS)",
+            "Keep TPM TBS returning TBS_E_TPM_NOT_FOUND honestly; extend WinVerifyTrust for additional catalog/blob choices as needed.",
+        )
+        "ws2_32.dll" => (
+            "Uncommon Winsock2 async/QOS/control-message API or cross-process socket duplication",
+            "Implement WSARecvMsg/WSASendMsg via POSIX recvmsg/sendmsg and remaining WSAIoctl codes as games use them.",
+        )
+        "dbghelp.dll" => (
+            "Unimplemented DbgHelp stack walk or minidump writer",
+            "Wire StackWalk64 to win32-rt's .pdata unwinder and write valid MDMP headers for MiniDumpWriteDump.",
+        )
+        "user32.dll" => (
+            "Uncommon Win32 window/metric/SPI/hotkey/cursor/display-config sub-feature",
+            "Fill in remaining GetSystemMetrics / SystemParametersInfo / DisplayConfig cases and custom bitmap NSCursor creation.",
+        )
+        "ucrtbase.dll" => (
+            "Uncommon CRT locale, multibyte codepage, UTF-16 stream encoding, or interactive console/shell call",
+            "Add UTF-16 FILE stream translation and locale/codepage tables; keep system() safely sandboxed/refused.",
+        )
+        "ole32.dll" | "oleaut32.dll" => (
+            "Unimplemented WinRT IPropertyValue scalar/array type or VARIANT/SAFEARRAY coercion",
+            "Implement remaining IPropertyValue* types and VariantChangeType/SafeArrayDestroy coercions.",
+        )
+        _ => (
+            "Partial or unimplemented Windows/middleware sub-feature",
+            "Replace with real macOS/Metal/CoreAudio implementation plus unit or zig-cc guest test.",
+        )
+    }
+}
+
+priv fn first_non_empty_heading(raw: str) -> str {
+    let lines = factory_catalogs.split_lines(raw)
+    for line in lines {
+        if !std.text.trim_view(line).is_empty() {
+            let no_hash: view str = factory_catalogs.trim_start_byte_view(line, '#')
+            return std.text.trim_view(no_hash).to_owned()
+        }
+    }
+    "(empty)"
+}
+
+/// Generate the index-mode contents of `docs/stub-backlog.md`, summarizing `entries`
+/// and linking every `docs/stub-backlog.d/*.md` file (except `README.md`) without inlining.
+pub fn render_stub_backlog_md(
+    workspace_root: str,
+    entries: [StubInventoryEntry],
+) -> str needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    let stub_cnt: u64 = 0
+    let failing_cnt: u64 = 0
+    let mw_cnt: u64 = 0
+    let by_dll: Map<str, Vec<u64>> = Map.new()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        match e.kind {
+            "stub" => stub_cnt += 1
+            "failing" => failing_cnt += 1
+            "middleware_stub" => mw_cnt += 1
+            _ => {}
+        }
+        let slot = by_dll.ensure_str(e.dll, [])
+        by_dll.push_at(slot, i)
+    }
+
+    let b = std.text.Builder.with_capacity(4096)
+    b.push_line("# Stub Backlog & Zero-Stub Tracker")
+    b.push_byte('\n')
+    b.push_line("This index is generated from the checked-in static inventory [`db/stub_inventory.tsv`](../db/stub_inventory.tsv)")
+    b.push_line("and indexes every per-thread backlog file placed in [`docs/stub-backlog.d/`](stub-backlog.d/).")
+    b.push_byte('\n')
+    b.push_line("> **Zero-stub policy:** Do not add new `stub!()`, `failing!()`, or `win64_stubs!()` sites anywhere in `crates/`.")
+    b.push_line("> Both `cargo opsdb -- doctor` and `scripts/audit_repo_hygiene.sh` fail when a new site appears.")
+    b.push_line("> Regenerate this file and `db/stub_inventory.tsv` after eliminating stubs with `cargo opsdb -- stub-sync`.")
+    b.push_byte('\n')
+
+    b.push_line("## Summary")
+    b.push_byte('\n')
+    b.push_line("| Metric | Count |")
+    b.push_line("|---|---:|")
+    b.push_str("| Total remaining stub sites | **")
+    b.push_u64(entries.len())
+    b.push_line("** |")
+    b.push_str("| `stub` (partial Win32/OS/D3D/UCRT branches) | ")
+    b.push_u64(stub_cnt)
+    b.push_line(" |")
+    b.push_str("| `failing` (honest-failing macro exports) | ")
+    b.push_u64(failing_cnt)
+    b.push_line(" |")
+    b.push_str("| `middleware_stub` (third-party/engine middleware fallbacks) | ")
+    b.push_u64(mw_cnt)
+    b.push_line(" |")
+    b.push_str("| DLLs with remaining stubs | ")
+    b.push_u64(by_dll.len())
+    b.push_line(" |")
+    b.push_byte('\n')
+
+    let backlog_d = std.path.join(workspace_root, "docs/stub-backlog.d")
+    let thread_names: Vec<str> = []
+    if port_manifest.is_directory(backlog_d) {
+        let dir_entries = try {
+            std.sys.Fs.list(backlog_d)?
+        } catch {
+            std.sys.IoError { .. } => fail factory_catalogs.catalog_err("reading dir $backlog_d: I/O error")
+        }
+        for ent in dir_entries {
+            let p = std.path.join(backlog_d, ent.name)
+            if port_manifest.is_regular_file(p)
+                && ent.name != "README.md"
+                && std.path.extension_view(ent.name) is .Some(ext)
+                && ext == "md"
+            {
+                thread_names.push(ent.name.clone())
+            }
+        }
+        thread_names.sort()
+    }
+
+    b.push_line("## Per-Thread Backlog Notes (`docs/stub-backlog.d/`)")
+    b.push_byte('\n')
+    if thread_names.is_empty() {
+        b.push_line("_No per-thread backlog files present yet. Parallel threads should add `docs/stub-backlog.d/<thread-or-topic>.md` (see [`docs/stub-backlog.d/README.md`](stub-backlog.d/README.md)) and run `cargo opsdb -- stub-backlog --write`._")
+        b.push_byte('\n')
+    } else {
+        b.push_line("| File | Summary |")
+        b.push_line("|---|---|")
+        for fname in thread_names {
+            let raw = factory_catalogs.read_text_opt(std.path.join(backlog_d, fname)) ?? ""
+            let heading = first_non_empty_heading(raw)
+            b.push_str("| [`")
+            b.push_str(fname)
+            b.push_str("`](stub-backlog.d/")
+            b.push_str(fname)
+            b.push_str(") | ")
+            b.push_str(heading)
+            b.push_line(" |")
+        }
+        b.push_byte('\n')
+    }
+
+    b.push_line("## Proprietary & Vendor Middleware (Legal / Architectural Limits)")
+    b.push_byte('\n')
+    b.push_line("These modules wrap proprietary third-party SDKs or GPU-vendor-specific extensions. Where a game ships its own Windows x86-64 PE DLL (e.g., Oodle `oo2core_*_win64.dll`, PhysX 4/5 `PhysX_64.dll`, `zstd.dll`), `port-runner` executes the real shipping PE through the ARM64 JIT rather than overriding it.")
+    b.push_byte('\n')
+    b.push_line("| DLL | Remaining Sites | Reason | Next Step |")
+    b.push_line("|---|---:|---|---|")
+    for dll in PROPRIETARY_DLLS {
+        if by_dll.get_view_str(dll) is .Some(list) && list.len() > 0 {
+            let info = stub_reason_and_next_step(entries[list[0]])
+            b.push_str("| `")
+            b.push_str(dll)
+            b.push_str("` | ")
+            b.push_u64(list.len())
+            b.push_str(" | ")
+            b.push_str(info.0)
+            b.push_str(" | ")
+            b.push_str(info.1)
+            b.push_line(" |")
+        }
+    }
+    b.push_byte('\n')
+
+    let ranked: Vec<(str, u64)> = Vec.with_capacity(by_dll.len())
+    for k in by_dll.keys_view() {
+        let count = match by_dll.get_view_str(k) {
+            .Some(list) => list.len()
+            .None => 0
+        }
+        ranked.push((k.clone(), count))
+    }
+    ranked.sort_by { a, b_item =>
+        factory_catalogs.then_cmp(factory_catalogs.cmp_u64(b_item.1, a.1), std.text.cmp(a.0, b_item.0))
+    }
+
+    b.push_line("## Remaining Stubs by DLL")
+    b.push_byte('\n')
+    b.push_line("| DLL | Count | Reason | Next Step |")
+    b.push_line("|---|---:|---|---|")
+    for item in ranked {
+        if by_dll.get_view_str(item.0) is .Some(list) && list.len() > 0 {
+            let info = stub_reason_and_next_step(entries[list[0]])
+            b.push_str("| `")
+            b.push_str(item.0)
+            b.push_str("` | ")
+            b.push_u64(list.len())
+            b.push_str(" | ")
+            b.push_str(info.0)
+            b.push_str(" | ")
+            b.push_str(info.1)
+            b.push_line(" |")
+        }
+    }
+    b.push_byte('\n')
+
+    for item in ranked {
+        if by_dll.get_view_str(item.0) is .Some(list) && list.len() > 0 {
+            let info = stub_reason_and_next_step(entries[list[0]])
+            b.push_str("### `")
+            b.push_str(item.0)
+            b.push_str("` (")
+            b.push_u64(list.len())
+            b.push_line(")")
+            b.push_byte('\n')
+            b.push_str("- **Reason:** ")
+            b.push_line(info.0)
+            b.push_str("- **Next step:** ")
+            b.push_line(info.1)
+            b.push_byte('\n')
+            b.push_line("| API | Kind | Location | Detail |")
+            b.push_line("|---|---|---|---|")
+            for li in 0..list.len() {
+                let e = entries[list[li]]
+                let escaped = e.detail.replace("|", "\\|")
+                b.push_str("| `")
+                b.push_str(e.api)
+                b.push_str("` | `")
+                b.push_str(e.kind)
+                b.push_str("` | `")
+                b.push_str(e.file)
+                b.push_byte(':')
+                b.push_u64(e.line)
+                b.push_str("` | `")
+                b.push_str(escaped)
+                b.push_line("` |")
+            }
+            b.push_byte('\n')
+        }
+    }
+
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Runtime stub snapshot JSON parser & diff
+// ---------------------------------------------------------------------------
+
+/// One runtime stub entry recorded by a boot report or standalone snapshot.
+@derive(Eq, Show)
+pub struct RuntimeStubEntry {
+    pub dll: str
+    pub api: str
+    pub kind: str
+    pub hits: u64
+    pub first_frame: u64
+    pub first_guest_caller: str
+}
+
+/// Aggregated runtime stub snapshot.
+@derive(Default, Eq, Show)
+pub struct RuntimeStubSnapshot {
+    pub total_hits: u64 = 0
+    pub unique_sites: u64 = 0
+    pub entries: Vec<RuntimeStubEntry> = []
+}
+
+priv fn cursor_opt_u64_lenient(cur: std.json.Cursor, key: str) -> Option<u64> {
+    let .Ok(.Some(field)) = try cur.get_field(key) else { return .None }
+    if (try field.as_u64()) is .Ok(v) {
+        return .Some(v)
+    }
+    if (try field.as_f64()) is .Ok(f) && f >= 0.0 {
+        return .Some(f.to_u64())
+    }
+    .None
+}
+
+/// Parse a runtime stub snapshot from either a standalone `StubSnapshot` JSON or a
+/// full `--report-json` boot report (extracting its `"stubs"` object when present).
+pub fn parse_runtime_stub_snapshot(input: str) -> RuntimeStubSnapshot fails { factory_catalogs.CatalogError } {
+    let bytes: [u8] = input
+    let root = std.json.Cursor.new(bytes)
+    let root_kind = match (try root.kind()) {
+        .Ok(k) => k
+        .Err(e) => fail factory_catalogs.catalog_err(e.format())
+    }
+    if !(root_kind is .Object) {
+        fail factory_catalogs.catalog_err("expected top-level JSON object")
+    }
+    let stubs_obj = match (try root.get_field("stubs")) {
+        .Ok(.Some(nested)) => {
+            if (try nested.kind()) is .Ok(.Object) { nested } else { root }
+        }
+        .Ok(.None) => root
+        .Err(e) => fail factory_catalogs.catalog_err(e.format())
+    }
+    let arr_cur = match (try stubs_obj.get_field("entries")) {
+        .Ok(.Some(c)) => c
+        .Ok(.None) => fail factory_catalogs.catalog_err("JSON missing 'entries' array in stub snapshot")
+        .Err(e) => fail factory_catalogs.catalog_err(e.format())
+    }
+    let arr_kind = match (try arr_cur.kind()) {
+        .Ok(k) => k
+        .Err(e) => fail factory_catalogs.catalog_err(e.format())
+    }
+    if !(arr_kind is .Array) {
+        fail factory_catalogs.catalog_err("JSON missing 'entries' array in stub snapshot")
+    }
+
+    let entries: Vec<RuntimeStubEntry> = []
+    let sum_hits: u64 = 0
+    loop {
+        let next_elem = match (try arr_cur.next_elem()) {
+            .Ok(v) => v
+            .Err(e) => fail factory_catalogs.catalog_err(e.format())
+        }
+        let .Some(item) = next_elem else { break }
+        let ik = match (try item.kind()) {
+            .Ok(k) => k
+            .Err(e) => fail factory_catalogs.catalog_err(e.format())
+        }
+        if !(ik is .Object) {
+            fail factory_catalogs.catalog_err("expected object in stub entries")
+        }
+        let dll = (try item.str_or("dll", "")).ok() ?? ""
+        let api = (try item.str_or("api", "")).ok() ?? ""
+        let kind = (try item.str_or("kind", "stub")).ok() ?? "stub"
+        let hits = cursor_opt_u64_lenient(item, "hits") ?? 0
+        let first_frame = cursor_opt_u64_lenient(item, "first_frame") ?? 0
+        let first_guest_caller = (try item.str_or("first_guest_caller", "<host>")).ok() ?? "<host>"
+        sum_hits += hits
+        entries.push(RuntimeStubEntry {
+            dll
+            api
+            kind
+            hits
+            first_frame
+            first_guest_caller
+        })
+    }
+    let total_hits = cursor_opt_u64_lenient(stubs_obj, "total_hits") ?? sum_hits
+    let unique_sites = cursor_opt_u64_lenient(stubs_obj, "unique_sites") ?? entries.len()
+    RuntimeStubSnapshot { total_hits, unique_sites, entries }
+}
+
+priv struct AggStub {
+    dll: str
+    api: str
+    kind: str
+    hits: u64
+    first_frame: u64
+    first_guest_caller: str
+}
+
+priv fn agg_snapshot(snap: RuntimeStubSnapshot) -> Map<str, AggStub> {
+    let m: Map<str, AggStub> = Map.new()
+    for e in snap.entries {
+        let k = "${e.dll}\t${e.api}\t${e.kind}"
+        if m.index_of_str_opt(k) is .Some(slot) {
+            let vals = m.values_view_mut()
+            vals[slot].hits = std.u64.saturating_add(vals[slot].hits, e.hits)
+            if e.first_frame < vals[slot].first_frame {
+                vals[slot].first_frame = e.first_frame
+                vals[slot].first_guest_caller = e.first_guest_caller.clone()
+            }
+        } else {
+            m.insert(
+                move k,
+                AggStub {
+                    dll: e.dll.clone()
+                    api: e.api.clone()
+                    kind: e.kind.clone()
+                    hits: e.hits
+                    first_frame: e.first_frame
+                    first_guest_caller: e.first_guest_caller.clone()
+                },
+            )
+        }
+    }
+    m
+}
+
+priv fn cmp_triple(a: (str, str, str), b: (str, str, str)) -> Ordering {
+    let c1 = std.text.cmp(a.0, b.0)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = std.text.cmp(a.1, b.1)
+    if !(c2 is .Equal) { return c2 }
+    std.text.cmp(a.2, b.2)
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv struct ChangedStub {
+    dll: str
+    api: str
+    kind: str
+    before_hits: u64
+    after_hits: u64
+}
+
+/// Format a human-readable diff between two runtime stub snapshots.
+pub fn format_runtime_stub_diff(before: RuntimeStubSnapshot, after: RuntimeStubSnapshot) -> str {
+    let bm = agg_snapshot(before)
+    let am = agg_snapshot(after)
+    let added: Vec<AggStub> = []
+    let removed: Vec<AggStub> = []
+    let changed: Vec<ChangedStub> = []
+    let unchanged: u64 = 0
+
+    for k in am.keys_view() {
+        let .Some(av) = am.get_view_str(k) else { continue }
+        match bm.get_view_str(k) {
+            .None => added.push(av.to_owned())
+            .Some(bv) if bv.hits != av.hits => {
+                changed.push(ChangedStub {
+                    dll: av.dll.clone()
+                    api: av.api.clone()
+                    kind: av.kind.clone()
+                    before_hits: bv.hits
+                    after_hits: av.hits
+                })
+            }
+            .Some(_) => unchanged += 1
+        }
+    }
+    for k in bm.keys_view() {
+        if !am.contains_str(k) {
+            if bm.get_view_str(k) is .Some(bv) {
+                removed.push(bv.to_owned())
+            }
+        }
+    }
+
+    added.sort_by { x, y =>
+        factory_catalogs.then_cmp(
+            factory_catalogs.cmp_u64(y.hits, x.hits),
+            cmp_triple((x.dll.clone(), x.api.clone(), x.kind.clone()), (y.dll.clone(), y.api.clone(), y.kind.clone())),
+        )
+    }
+    removed.sort_by { x, y =>
+        factory_catalogs.then_cmp(
+            factory_catalogs.cmp_u64(y.hits, x.hits),
+            cmp_triple((x.dll.clone(), x.api.clone(), x.kind.clone()), (y.dll.clone(), y.api.clone(), y.kind.clone())),
+        )
+    }
+    changed.sort_by { x, y =>
+        let dx = abs_diff_u64(x.after_hits, x.before_hits)
+        let dy = abs_diff_u64(y.after_hits, y.before_hits)
+        factory_catalogs.then_cmp(
+            factory_catalogs.cmp_u64(dy, dx),
+            cmp_triple((x.dll.clone(), x.api.clone(), x.kind.clone()), (y.dll.clone(), y.api.clone(), y.kind.clone())),
+        )
+    }
+
+    let out = std.text.Builder.new()
+    out.push_str("=== Stub Run Diff (APIs: ")
+    out.push_u64(bm.len())
+    out.push_str(" -> ")
+    out.push_u64(am.len())
+    out.push_str(" [")
+    factory_catalogs.push_signed_delta_u64(mut out, bm.len(), am.len())
+    out.push_str("], hits: ")
+    out.push_u64(before.total_hits)
+    out.push_str(" -> ")
+    out.push_u64(after.total_hits)
+    out.push_str(" [")
+    factory_catalogs.push_signed_delta_u64(mut out, before.total_hits, after.total_hits)
+    out.push_line("]) ===")
+
+    if added.is_empty() && removed.is_empty() && changed.is_empty() {
+        out.push_str("  (no changes; ")
+        out.push_u64(unchanged)
+        out.push_line(" unchanged APIs)")
+        return out.finish()
+    }
+    if !added.is_empty() {
+        out.push_str("  NEW stubs hit (+")
+        out.push_u64(added.len())
+        out.push_line("):")
+        for item in added {
+            out.push_str("    + ")
+            factory_catalogs.push_u64_pad_left(mut out, item.hits, 8)
+            out.push_str("  ")
+            factory_catalogs.push_pad_right(mut out, item.kind, 15)
+            out.push_str("  ")
+            out.push_str(item.dll)
+            out.push_byte('!')
+            out.push_str(item.api)
+            out.push_str("  (frame ")
+            out.push_u64(item.first_frame)
+            out.push_str(", caller ")
+            out.push_str(item.first_guest_caller)
+            out.push_line(")")
+        }
+    }
+    if !removed.is_empty() {
+        out.push_str("  RESOLVED stubs (-")
+        out.push_u64(removed.len())
+        out.push_line("):")
+        for item in removed {
+            out.push_str("    - ")
+            factory_catalogs.push_u64_pad_left(mut out, item.hits, 8)
+            out.push_str("  ")
+            factory_catalogs.push_pad_right(mut out, item.kind, 15)
+            out.push_str("  ")
+            out.push_str(item.dll)
+            out.push_byte('!')
+            out.push_line(item.api)
+        }
+    }
+    if !changed.is_empty() {
+        out.push_str("  CHANGED hit counts (")
+        out.push_u64(changed.len())
+        out.push_line("):")
+        for item in changed {
+            out.push_str("    ~ ")
+            factory_catalogs.push_u64_pad_left(mut out, item.before_hits, 8)
+            out.push_str(" -> ")
+            factory_catalogs.push_u64_pad_left(mut out, item.after_hits, 8)
+            out.push_str(" (")
+            factory_catalogs.push_signed_delta_u64(mut out, item.before_hits, item.after_hits)
+            out.push_str(")  ")
+            factory_catalogs.push_pad_right(mut out, item.kind, 15)
+            out.push_str("  ")
+            out.push_str(item.dll)
+            out.push_byte('!')
+            out.push_line(item.api)
+        }
+    }
+    if unchanged > 0 {
+        out.push_str("  (")
+        out.push_u64(unchanged)
+        out.push_line(" unchanged APIs)")
+    }
+    out.finish()
+}
+
+/// Read two runtime stub JSON snapshots from disk and return their formatted diff.
+pub fn diff_stub_json_files(
+    before_path: str,
+    after_path: str,
+) -> str needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    let b_raw = factory_catalogs.read_text_file(before_path, "reading")?
+    let a_raw = factory_catalogs.read_text_file(after_path, "reading")?
+    let before = parse_runtime_stub_snapshot(b_raw)?
+    let after = parse_runtime_stub_snapshot(a_raw)?
+    format_runtime_stub_diff(before, after)
+}

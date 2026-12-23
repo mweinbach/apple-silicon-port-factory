@@ -1,0 +1,844 @@
+/// Wine-style Core Windows API mapping database (`db/win32_apis.tsv`),
+/// resolution engine, and PE32+ import auditor.
+///
+/// Mirrors `crates/port-factory/src/win32_db.rs` and delegates canonical DLL
+/// mapping, API-set/CRT/D3DX forwarding, Wine 12 supplement parsing, and
+/// middleware detection to `port_manifest`. The Rust source scanner lives in
+/// `win32_scanner.blood`.
+namespace factory_catalogs.win32_db
+
+/// Canonical TSV header for `db/win32_apis.tsv`.
+pub const WIN32_TSV_HEADER: str = "dll\tsymbol\tordinal\tcategory\timpl_kind\trust_path\tsource_file"
+
+/// Canonical DLL normalization (delegates to `port_manifest.dll_map.canonical_dll`).
+pub fn canonical_dll(dll: str) -> str {
+    port_manifest.dll_map.canonical_dll(dll)
+}
+
+/// Functional category of a Windows DLL in the Win32 API database.
+@derive(Copy, Eq, Hash, Show)
+pub enum Win32Category {
+    CoreOs
+    CrtStl
+    WindowInputCom
+    NetRpc
+    GraphicsMediaAudio
+    EngineMiddleware
+}
+
+/// All `Win32Category` variants in canonical `BTreeMap` display order.
+pub const ALL_CATEGORIES: [Win32Category; 6] = [
+    .CoreOs,
+    .CrtStl,
+    .WindowInputCom,
+    .NetRpc,
+    .GraphicsMediaAudio,
+    .EngineMiddleware,
+]
+
+pub fn Win32Category.as_str(cat: Win32Category) -> str {
+    match cat {
+        .CoreOs => "CORE_OS"
+        .CrtStl => "CRT_STL"
+        .WindowInputCom => "WINDOW_INPUT_COM"
+        .NetRpc => "NET_RPC"
+        .GraphicsMediaAudio => "GRAPHICS_MEDIA_AUDIO"
+        .EngineMiddleware => "ENGINE_MIDDLEWARE"
+    }
+}
+
+pub fn Win32Category.parse(s: str) -> Option<Win32Category> {
+    match s.trim() {
+        "CORE_OS" => .Some(.CoreOs)
+        "CRT_STL" => .Some(.CrtStl)
+        "WINDOW_INPUT_COM" => .Some(.WindowInputCom)
+        "NET_RPC" => .Some(.NetRpc)
+        "GRAPHICS_MEDIA_AUDIO" => .Some(.GraphicsMediaAudio)
+        "ENGINE_MIDDLEWARE" => .Some(.EngineMiddleware)
+        _ => .None
+    }
+}
+
+pub fn Win32Category.for_dll(dll: str) -> Win32Category {
+    match dll {
+        "kernel32.dll"
+        | "kernelbase.dll"
+        | "ntdll.dll"
+        | "advapi32.dll"
+        | "userenv.dll"
+        | "bcrypt.dll"
+        | "crypt32.dll"
+        | "secur32.dll"
+        | "wintrust.dll"
+        | "version.dll"
+        | "dbghelp.dll"
+        | "mscat32.dll"
+        | "softpub.dll"
+        | "sfc.dll"
+        | "sfc_os.dll"
+        | "tbs.dll"
+        | "sechost.dll"
+        | "sspicli.dll"
+        | "cryptdll.dll"
+        | "sppc.dll"
+        | "psapi.dll"
+        | "normaliz.dll" => .CoreOs
+        "ucrtbase.dll"
+        | "msvcrt.dll"
+        | "msvcr80.dll"
+        | "msvcr90.dll"
+        | "msvcr100.dll"
+        | "msvcr110.dll"
+        | "msvcr120.dll"
+        | "msvcr120_app.dll"
+        | "msvcp120_app.dll"
+        | "vcruntime140.dll"
+        | "vcruntime140_1.dll"
+        | "msvcp60.dll"
+        | "msvcp70.dll"
+        | "msvcp71.dll"
+        | "msvcp80.dll"
+        | "msvcp90.dll"
+        | "msvcp100.dll"
+        | "msvcp110.dll"
+        | "msvcp120.dll"
+        | "msvcp140.dll"
+        | "msvcp140_codecvt_ids.dll"
+        | "mfc140u.dll"
+        | "mscoree.dll"
+        | "hostfxr.dll"
+        | "coreclr.dll" => .CrtStl
+        "user32.dll"
+        | "gdi32.dll"
+        | "gdiplus.dll"
+        | "msimg32.dll"
+        | "shell32.dll"
+        | "shcore.dll"
+        | "shlwapi.dll"
+        | "ole32.dll"
+        | "oleaut32.dll"
+        | "dwmapi.dll"
+        | "hid.dll"
+        | "setupapi.dll"
+        | "xinput1_1.dll"
+        | "xinput1_2.dll"
+        | "xinput1_3.dll"
+        | "xinput1_4.dll"
+        | "xinput9_1_0.dll"
+        | "xinputuap.dll"
+        | "dinput8.dll"
+        | "atl80.dll"
+        | "atl90.dll"
+        | "atl100.dll"
+        | "comctl32.dll"
+        | "comdlg32.dll"
+        | "uxtheme.dll"
+        | "imm32.dll" => .WindowInputCom
+        "ws2_32.dll"
+        | "wsock32.dll"
+        | "winhttp.dll"
+        | "wininet.dll"
+        | "wldap32.dll"
+        | "iphlpapi.dll"
+        | "icmp.dll"
+        | "davclnt.dll"
+        | "wkscli.dll"
+        | "srvcli.dll"
+        | "netutils.dll"
+        | "rpcrt4.dll"
+        | "libcurl.dll" => .NetRpc
+        "d3d12.dll"
+        | "d3d12core.dll"
+        | "dxgi.dll"
+        | "dxcore.dll"
+        | "d3d11.dll"
+        | "d3dcompiler_40.dll"
+        | "d3dcompiler_41.dll"
+        | "d3dcompiler_42.dll"
+        | "d3dcompiler_43.dll"
+        | "d3dcompiler_46.dll"
+        | "d3dcompiler_47.dll"
+        | "winevulkan.dll"
+        | "wined3d.dll"
+        | "dwrite.dll"
+        | "d2d1.dll"
+        | "vulkan_1.dll"
+        | "directml.dll"
+        | "opencl.dll"
+        | "nvcuda.dll"
+        | "nvapi64.dll"
+        | "amd_ags_x64.dll"
+        | "nvngx_dlss.dll"
+        | "dstorage.dll"
+        | "fmod.dll"
+        | "winmm.dll"
+        | "mmdevapi.dll"
+        | "avrt.dll"
+        | "dsound.dll"
+        | "mfplat.dll"
+        | "mf.dll"
+        | "mfreadwrite.dll"
+        | "evr.dll"
+        | "avifil32.dll"
+        | "xaudio2_8.dll"
+        | "xaudio2_9.dll"
+        | "xaudio2_9redist.dll"
+        | "mediadecoders_windowsdesktop.dll" => .GraphicsMediaAudio
+        _ => .EngineMiddleware
+    }
+}
+
+/// Implementation maturity of an exported Win32/middleware API in `crates/win32-rt`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ImplKind {
+    Real
+    Partial
+    Stub
+    Failing
+}
+
+/// All `ImplKind` variants in canonical `BTreeMap` order.
+pub const ALL_IMPL_KINDS: [ImplKind; 4] = [.Real, .Partial, .Stub, .Failing]
+
+pub fn ImplKind.as_str(kind: ImplKind) -> str {
+    match kind {
+        .Real => "real"
+        .Partial => "partial"
+        .Stub => "stub"
+        .Failing => "failing"
+    }
+}
+
+pub fn ImplKind.parse(s: str) -> Option<ImplKind> {
+    let t: view str = std.text.trim_view(s)
+    if std.text.eq_ignore_ascii_case(t, "real") { return .Some(.Real) }
+    if std.text.eq_ignore_ascii_case(t, "partial") { return .Some(.Partial) }
+    if std.text.eq_ignore_ascii_case(t, "stub") { return .Some(.Stub) }
+    if std.text.eq_ignore_ascii_case(t, "failing") { return .Some(.Failing) }
+    .None
+}
+
+/// True if this export is a pure stub or explicit failing macro stub.
+pub fn ImplKind.is_stub_or_failing(kind: ImplKind) -> bool {
+    kind is .Stub | .Failing
+}
+
+/// One exported Windows API entry in `db/win32_apis.tsv`.
+@derive(Eq, Show)
+pub struct Win32ApiEntry {
+    pub dll: str
+    pub symbol: str
+    pub ordinal: Option<u16>
+    pub category: Win32Category
+    pub impl_kind: ImplKind
+    pub rust_path: str
+    pub source_file: str
+}
+
+/// Complete in-memory index of the Win32 API database.
+pub struct Win32Database {
+    pub entries: Vec<Win32ApiEntry>
+    priv by_dll_sym: Map<str, Map<str, u64>>
+    priv by_dll_ord: Map<str, Map<u16, u64>>
+}
+
+/// Construct an empty `Win32Database`.
+pub fn Win32Database.empty() -> Win32Database {
+    Win32Database {
+        entries: []
+        by_dll_sym: Map.new()
+        by_dll_ord: Map.new()
+    }
+}
+
+priv fn insert_sym_idx(mut by_dll: Map<str, Map<str, u64>>, dll: str, sym: str, idx: u64) {
+    let slot = by_dll.ensure_str(dll, Map.new())
+    let vals = by_dll.values_view_mut()
+    vals[slot].insert_str_view(sym, idx)
+}
+
+priv fn insert_ord_idx(mut by_dll: Map<str, Map<u16, u64>>, dll: str, ord: u16, idx: u64) {
+    let slot = by_dll.ensure_str(dll, Map.new())
+    let vals = by_dll.values_view_mut()
+    vals[slot].insert(ord, idx)
+}
+
+priv fn lookup_sym_idx(by_dll: Map<str, Map<str, u64>>, dll: str, sym: str) -> Option<u64> {
+    let .Some(inner) = by_dll.get_view_str(dll) else { return .None }
+    inner.get_cloned_str(sym)
+}
+
+priv fn lookup_ord_idx(by_dll: Map<str, Map<u16, u64>>, dll: str, ord: u16) -> Option<u64> {
+    let .Some(inner) = by_dll.get_view_str(dll) else { return .None }
+    inner.get_cloned(ord)
+}
+
+/// Build a `Win32Database` from `entries`, stably sorting by `(dll, symbol)` and
+/// indexing callable names (excluding hidden `#<ordinal>` slots) and ordinals.
+pub fn Win32Database.from_entries(move entries: Vec<Win32ApiEntry>) -> Win32Database {
+    entries.sort_by { a, b =>
+        factory_catalogs.then_cmp(std.text.cmp(a.dll, b.dll), std.text.cmp(a.symbol, b.symbol))
+    }
+    let by_dll_sym: Map<str, Map<str, u64>> = Map.with_capacity(768)
+    let by_dll_ord: Map<str, Map<u16, u64>> = Map.with_capacity(256)
+    for idx in 0..entries.len() {
+        let e = entries[idx]
+        if !port_manifest.dll_map.ordinal_only_key(e.symbol, e.ordinal) {
+            insert_sym_idx(mut by_dll_sym, e.dll, e.symbol, idx)
+        }
+        if e.ordinal is .Some(ord) {
+            insert_ord_idx(mut by_dll_ord, e.dll, ord, idx)
+        }
+    }
+    Win32Database { entries, by_dll_sym, by_dll_ord }
+}
+
+/// Load `db/win32_apis.tsv` from `root`.
+pub fn Win32Database.runtime(root: str) -> Win32Database needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    let path = std.path.join(root, "db/win32_apis.tsv")
+    let raw = factory_catalogs.read_text_file(path, "reading")?
+    Win32Database.from_tsv(raw)?
+}
+
+/// Parse a `db/win32_apis.tsv` payload into an indexed `Win32Database`.
+pub fn Win32Database.from_tsv(text: str) -> Win32Database fails { factory_catalogs.CatalogError } {
+    let n = text.len()
+    if n == 0 {
+        fail factory_catalogs.catalog_err("invalid win32_apis.tsv header")
+    }
+    let first_nl = std.text.find_byte_in(text, 0, n, '\n')
+    let first_end = if first_nl > 0 && text.byte(first_nl - 1) == '\r' { first_nl - 1 } else { first_nl }
+    let header: view str = text[0..first_end]
+    if header != WIN32_TSV_HEADER {
+        fail factory_catalogs.catalog_err("invalid win32_apis.tsv header")
+    }
+
+    let est_rows = (n / 160) + 1
+    let entries: Vec<Win32ApiEntry> = Vec.with_capacity(est_rows)
+    let pos = if first_nl < n { first_nl + 1 } else { n }
+    let row_no: u64 = 2
+    while pos < n {
+        let nl = std.text.find_byte_in(text, pos, n, '\n')
+        let end = if nl > pos && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line: view str = text[pos..end]
+        let ln = line.len()
+        let t1 = std.text.find_byte_in(line, 0, ln, '\t')
+        if t1 == ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
+        let t2 = std.text.find_byte_in(line, t1 + 1, ln, '\t')
+        if t2 == ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
+        let t3 = std.text.find_byte_in(line, t2 + 1, ln, '\t')
+        if t3 == ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
+        let t4 = std.text.find_byte_in(line, t3 + 1, ln, '\t')
+        if t4 == ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
+        let t5 = std.text.find_byte_in(line, t4 + 1, ln, '\t')
+        if t5 == ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
+        let t6 = std.text.find_byte_in(line, t5 + 1, ln, '\t')
+        if t6 == ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
+        let t7 = std.text.find_byte_in(line, t6 + 1, ln, '\t')
+        if t7 != ln { fail factory_catalogs.catalog_err("invalid win32_apis.tsv row $row_no") }
+
+        let dll: view str = line[0..t1]
+        let symbol: view str = line[t1 + 1..t2]
+        let ordinal_s: view str = line[t2 + 1..t3]
+        let kind_s: view str = line[t4 + 1..t5]
+        let rust_path: view str = line[t5 + 1..t6]
+        let source_file: view str = line[t6 + 1..ln]
+
+        let ordinal: Option<u16> = if ordinal_s == "-" {
+            .None
+        } else {
+            let .Some(ord) = port_manifest.parse_u16_strict(ordinal_s) else {
+                fail factory_catalogs.catalog_err("invalid ordinal on win32_apis.tsv row $row_no")
+            }
+            .Some(ord)
+        }
+        let .Some(impl_kind) = ImplKind.parse(kind_s) else {
+            fail factory_catalogs.catalog_err("unknown Win32 implementation kind on row $row_no")
+        }
+        entries.push(Win32ApiEntry {
+            dll: dll.to_owned()
+            symbol: symbol.to_owned()
+            ordinal
+            category: Win32Category.for_dll(dll)
+            impl_kind
+            rust_path: rust_path.to_owned()
+            source_file: source_file.to_owned()
+        })
+        pos = if nl < n { nl + 1 } else { n }
+        row_no += 1
+    }
+    if entries.is_empty() {
+        fail factory_catalogs.catalog_err("empty Win32 API catalog")
+    }
+    Win32Database.from_entries(move entries)
+}
+
+/// Format the database as canonical `db/win32_apis.tsv`.
+pub fn Win32Database.format_tsv(db: Win32Database) -> str {
+    let b = std.text.Builder.with_capacity(db.entries.len() * 172 + 128)
+    b.push_str(WIN32_TSV_HEADER)
+    b.push_byte('\n')
+    for e in db.entries {
+        b.push_str(e.dll)
+        b.push_byte('\t')
+        b.push_str(e.symbol)
+        b.push_byte('\t')
+        match e.ordinal {
+            .Some(ord) => b.push_u64(ord.to_u64())
+            .None => b.push_byte('-')
+        }
+        b.push_byte('\t')
+        b.push_str(e.category.as_str())
+        b.push_byte('\t')
+        b.push_str(e.impl_kind.as_str())
+        b.push_byte('\t')
+        b.push_str(e.rust_path)
+        b.push_byte('\t')
+        b.push_str(e.source_file)
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Write the database as canonical `db/win32_apis.tsv`.
+pub fn Win32Database.write_tsv(db: Win32Database, path: str) needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    factory_catalogs.write_text_file(path, db.format_tsv())?
+}
+
+/// Count entries matching a specific `ImplKind`.
+pub fn Win32Database.count_by_impl_kind(db: Win32Database, kind: ImplKind) -> u64 {
+    let count: u64 = 0
+    for e in db.entries {
+        if e.impl_kind == kind {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Return counts grouped by `ImplKind` across the full database (all four keys present).
+pub fn Win32Database.impl_kind_counts(db: Win32Database) -> Map<ImplKind, u64> {
+    let counts: Map<ImplKind, u64> = Map.with_capacity(4)
+    for k in ALL_IMPL_KINDS {
+        counts.insert(k, 0)
+    }
+    for e in db.entries {
+        let cur = counts.get_cloned(e.impl_kind) ?? 0
+        counts.insert(e.impl_kind, cur + 1)
+    }
+    counts
+}
+
+/// Resolve the index of an import `(dll, ImportName)` in `db.entries` using API-set
+/// normalization, `kernel32 <-> ntdll`, `msvcrt -> ucrtbase`, and versioned CRT/D3DX forwards.
+pub fn Win32Database.resolve_index(db: Win32Database, dll: str, name: pe_image.ImportName) -> Option<u64> {
+    let c = canonical_dll(dll)
+    match name {
+        .Name { name: sym, .. } => {
+            if lookup_sym_idx(db.by_dll_sym, c, sym) is .Some(idx) {
+                return .Some(idx)
+            }
+            let fallback: Option<str> = if c == "kernel32.dll" {
+                .Some("ntdll.dll")
+            } else if c == "ntdll.dll" {
+                .Some("kernel32.dll")
+            } else {
+                match port_manifest.crt_forwards.provider(c, sym) {
+                    .Some(p) => .Some(p)
+                    .None => port_manifest.d3dx_forwards.provider(c, sym)
+                }
+            }
+            if fallback is .Some(fb) {
+                if lookup_sym_idx(db.by_dll_sym, fb, sym) is .Some(idx) {
+                    let entry = db.entries[idx]
+                    if (c == "kernel32.dll" || c == "ntdll.dll")
+                        && entry.source_file == port_manifest.wine.FILE
+                        && entry.impl_kind is .Stub
+                    {
+                        return .None
+                    }
+                    return .Some(idx)
+                }
+            }
+            .None
+        }
+        .Ordinal(ord) => lookup_ord_idx(db.by_dll_ord, c, ord)
+    }
+}
+
+/// Resolve an import `(dll, ImportName)` to a borrowed view of its `Win32ApiEntry`.
+pub fn Win32Database.resolve(db: Win32Database, dll: str, name: pe_image.ImportName) -> Option<view Win32ApiEntry> from { db } {
+    let .Some(idx) = db.resolve_index(dll, name) else { return .None }
+    db.entries.get_view(idx)
+}
+
+/// Restrict native provider `impl_kind` entries according to `provider_limits.tsv`.
+/// Never adds exports, selects routes, promotes stubs, or accepts unknown keys.
+pub fn apply_provider_limits(
+    mut entries: Vec<Win32ApiEntry>,
+    text: str,
+) fails { factory_catalogs.CatalogError } {
+    let n = text.len()
+    if n == 0 {
+        fail factory_catalogs.catalog_err("invalid provider limits header")
+    }
+    let first_nl = std.text.find_byte_in(text, 0, n, '\n')
+    let first_end = if first_nl > 0 && text.byte(first_nl - 1) == '\r' { first_nl - 1 } else { first_nl }
+    let header: view str = text[0..first_end]
+    if header != "dll\tsymbol\timpl_kind\tlimitation" {
+        fail factory_catalogs.catalog_err("invalid provider limits header")
+    }
+
+    let limits: Map<str, Map<str, ImplKind>> = Map.with_capacity(256)
+    let pos = if first_nl < n { first_nl + 1 } else { n }
+    while pos < n {
+        let nl = std.text.find_byte_in(text, pos, n, '\n')
+        let end = if nl > pos && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let row: view str = text[pos..end]
+        let rn = row.len()
+        let t1 = std.text.find_byte_in(row, 0, rn, '\t')
+        let t2 = if t1 < rn { std.text.find_byte_in(row, t1 + 1, rn, '\t') } else { rn }
+        let t3 = if t2 < rn { std.text.find_byte_in(row, t2 + 1, rn, '\t') } else { rn }
+        let t4 = if t3 < rn { std.text.find_byte_in(row, t3 + 1, rn, '\t') } else { rn }
+        if t1 == rn || t2 == rn || t3 == rn || t4 != rn {
+            fail factory_catalogs.catalog_err("invalid provider limit: $row")
+        }
+        let dll: view str = row[0..t1]
+        let symbol: view str = row[t1 + 1..t2]
+        let kind_s: view str = row[t2 + 1..t3]
+        let reason: view str = row[t3 + 1..rn]
+        let kind: ImplKind = if kind_s == "partial" {
+            .Partial
+        } else if kind_s == "failing" {
+            .Failing
+        } else {
+            fail factory_catalogs.catalog_err("invalid provider classification: $row")
+        }
+        if std.text.trim_view(reason).is_empty() {
+            fail factory_catalogs.catalog_err("missing provider limit: $row")
+        }
+        let slot = limits.ensure_str(dll, Map.new())
+        let vals = limits.values_view_mut()
+        if vals[slot].contains_str(symbol) {
+            fail factory_catalogs.catalog_err("duplicate provider limit: $dll!$symbol")
+        }
+        vals[slot].insert_str_view(symbol, kind)
+        pos = if nl < n { nl + 1 } else { n }
+    }
+
+    for i in 0..entries.len() {
+        let dll = entries[i].dll
+        if limits.index_of_str_opt(dll) is .Some(slot) {
+            let sym = entries[i].symbol
+            let removed: Option<ImplKind> = {
+                let vals = limits.values_view_mut()
+                if vals[slot].contains_str(sym) {
+                    vals[slot].remove(sym.clone())
+                } else {
+                    .None
+                }
+            }
+            if removed is .Some(kind) {
+                if !(entries[i].impl_kind is .Real | .Partial) {
+                    fail factory_catalogs.catalog_err("provider limit conflicts with a stub: $dll!$sym")
+                }
+                entries[i].impl_kind = kind
+            }
+        }
+    }
+
+    let leftover_dlls = port_manifest.sorted_map_keys(limits)
+    for dll in leftover_dlls {
+        if limits.get_view_str(dll) is .Some(inner) && inner.len() > 0 {
+            let syms: Vec<str> = Vec.with_capacity(inner.len())
+            for s in inner.keys_view() {
+                syms.push(s.clone())
+            }
+            syms.sort()
+            let first = syms[0]
+            fail factory_catalogs.catalog_err("unknown native provider in limits: $dll!$first")
+        }
+    }
+}
+
+/// One resolved import whose builtin implementation is not a full `real` implementation.
+@derive(Eq, Show)
+pub struct NonRealImport {
+    pub dll: str
+    pub symbol: str
+    pub impl_kind: ImplKind
+    pub source_file: str
+}
+
+/// Summary of auditing a PE binary's imports against `Win32Database`.
+@derive(Eq, Show)
+pub struct Win32ImportAudit {
+    pub binary_name: str
+    pub total_imports: u64
+    pub resolved_win32: u64
+    pub resolved_sibling: u64
+    pub resolved_by_impl_kind: Map<ImplKind, u64>
+    pub resolved_by_category: Map<Win32Category, u64>
+    pub stubbed_imports: Vec<NonRealImport>
+    pub partial_imports: Vec<NonRealImport>
+    pub unresolved: Vec<(str, str)>
+    pub detected_middleware: Vec<port_manifest.middleware.DetectedMiddleware>
+}
+
+/// Percentage of imports that have any symbol binding (including stubs, failing, and sibling PEs).
+pub fn Win32ImportAudit.coverage_pct(audit: Win32ImportAudit) -> f64 {
+    if audit.total_imports == 0 {
+        0.0
+    } else {
+        (audit.resolved_win32.to_f64() * 100.0) / audit.total_imports.to_f64()
+    }
+}
+
+/// Count of builtin-resolved imports with the given `ImplKind`.
+pub fn Win32ImportAudit.count_by_impl_kind(audit: Win32ImportAudit, kind: ImplKind) -> u64 {
+    audit.resolved_by_impl_kind.get_cloned(kind) ?? 0
+}
+
+/// Count of imports backed by real code (builtin `real` + sibling PE DLLs).
+pub fn Win32ImportAudit.real_resolved(audit: Win32ImportAudit) -> u64 {
+    audit.count_by_impl_kind(.Real) + audit.resolved_sibling
+}
+
+/// Percentage of imports backed by real code (`real` builtins + sibling PEs).
+pub fn Win32ImportAudit.real_coverage_pct(audit: Win32ImportAudit) -> f64 {
+    if audit.total_imports == 0 {
+        0.0
+    } else {
+        (audit.real_resolved().to_f64() * 100.0) / audit.total_imports.to_f64()
+    }
+}
+
+/// Format this audit as a human-readable report.
+pub fn Win32ImportAudit.format_report(audit: Win32ImportAudit) -> str {
+    format_audit_report(audit)
+}
+
+/// Format a `Win32ImportAudit` report, matching `win32_db::format_audit_report`.
+pub fn format_audit_report(audit: Win32ImportAudit) -> str {
+    let b = std.text.Builder.with_capacity(1024)
+    let real_cnt = audit.count_by_impl_kind(.Real)
+    let partial_cnt = audit.count_by_impl_kind(.Partial)
+    let stub_cnt = audit.count_by_impl_kind(.Stub)
+    let failing_cnt = audit.count_by_impl_kind(.Failing)
+
+    b.push_str("=== Win32 Import Audit: ")
+    b.push_str(audit.binary_name)
+    b.push_str(" (")
+    b.push_u64(audit.resolved_win32)
+    b.push_byte('/')
+    b.push_u64(audit.total_imports)
+    b.push_str(" resolved = ")
+    factory_catalogs.push_f64_fixed_2(mut b, audit.coverage_pct())
+    b.push_str("%, ")
+    b.push_u64(audit.real_resolved())
+    b.push_byte('/')
+    b.push_u64(audit.total_imports)
+    b.push_str(" real = ")
+    factory_catalogs.push_f64_fixed_2(mut b, audit.real_coverage_pct())
+    b.push_str("%) ===\n")
+
+    b.push_str("  Implementation Breakdown:\n")
+    b.push_str("    ")
+    factory_catalogs.push_pad_right(mut b, "real", 22)
+    b.push_str(" : ")
+    factory_catalogs.push_u64_pad_left(mut b, real_cnt, 5)
+    if audit.resolved_sibling > 0 {
+        b.push_str(" (+ ")
+        b.push_u64(audit.resolved_sibling)
+        b.push_str(" sibling PE)")
+    }
+    b.push_byte('\n')
+
+    for pair in [("partial", partial_cnt), ("stub", stub_cnt), ("failing", failing_cnt), ("unresolved", audit.unresolved.len())] {
+        b.push_str("    ")
+        factory_catalogs.push_pad_right(mut b, pair.0, 22)
+        b.push_str(" : ")
+        factory_catalogs.push_u64_pad_left(mut b, pair.1, 5)
+        b.push_byte('\n')
+    }
+
+    for cat in ALL_CATEGORIES {
+        if audit.resolved_by_category.get_cloned(cat) is .Some(cnt) {
+            b.push_str("  ")
+            factory_catalogs.push_pad_right(mut b, cat.as_str(), 24)
+            b.push_str(" : ")
+            factory_catalogs.push_u64_pad_left(mut b, cnt, 5)
+            b.push_byte('\n')
+        }
+    }
+
+    if !audit.detected_middleware.is_empty() {
+        b.push_str("  Detected Middleware (")
+        b.push_u64(audit.detected_middleware.len())
+        b.push_str("):\n")
+        for mw in audit.detected_middleware {
+            b.push_str("    ")
+            b.push_str(mw.family.display_name)
+            b.push_str(" (")
+            b.push_str(mw.family.id)
+            b.push_str(") v")
+            b.push_str(mw.version.version)
+            b.push_str(" [default: ")
+            b.push_str(mw.family.default_mode.as_str())
+            b.push_str("] <- ")
+            b.push_str(std.text.join(mw.matched_dlls, ", "))
+            b.push_byte('\n')
+        }
+    }
+
+    if !audit.stubbed_imports.is_empty() {
+        b.push_str("  Stubbed / Failing Imports (")
+        b.push_u64(audit.stubbed_imports.len())
+        b.push_str("):\n")
+        let limit = std.num.min(audit.stubbed_imports.len(), 200)
+        for i in 0..limit {
+            let imp = audit.stubbed_imports[i]
+            b.push_str("    ")
+            b.push_str(imp.dll)
+            b.push_byte('!')
+            b.push_str(imp.symbol)
+            b.push_str(" [")
+            b.push_str(imp.impl_kind.as_str())
+            b.push_str("] (")
+            b.push_str(imp.source_file)
+            b.push_str(")\n")
+        }
+    }
+
+    if !audit.partial_imports.is_empty() {
+        b.push_str("  Partial Imports (")
+        b.push_u64(audit.partial_imports.len())
+        b.push_str("):\n")
+        let limit = std.num.min(audit.partial_imports.len(), 200)
+        for i in 0..limit {
+            let imp = audit.partial_imports[i]
+            b.push_str("    ")
+            b.push_str(imp.dll)
+            b.push_byte('!')
+            b.push_str(imp.symbol)
+            b.push_str(" [partial] (")
+            b.push_str(imp.source_file)
+            b.push_str(")\n")
+        }
+    }
+
+    if !audit.unresolved.is_empty() {
+        b.push_str("  Unresolved (")
+        b.push_u64(audit.unresolved.len())
+        b.push_str("):\n")
+        let limit = std.num.min(audit.unresolved.len(), 200)
+        for i in 0..limit {
+            let pair = audit.unresolved[i]
+            b.push_str("    ")
+            b.push_str(pair.0)
+            b.push_byte('!')
+            b.push_str(pair.1)
+            b.push_byte('\n')
+        }
+    }
+    b.finish()
+}
+
+priv fn inc_kind(mut m: Map<ImplKind, u64>, k: ImplKind) {
+    let cur = m.get_cloned(k) ?? 0
+    m.insert(k, cur + 1)
+}
+
+priv fn inc_cat(mut m: Map<Win32Category, u64>, k: Win32Category) {
+    let cur = m.get_cloned(k) ?? 0
+    m.insert(k, cur + 1)
+}
+
+/// Audit all regular and delay-load imports of an already-parsed `pe_image.Pe` image.
+pub fn audit_pe_imports_parsed(
+    binary_name: str,
+    pe: pe_image.Pe,
+    db: Win32Database,
+    sibling_exports: Option<Map<(str, str), u32>>,
+) -> Win32ImportAudit {
+    let audit = Win32ImportAudit {
+        binary_name: binary_name.clone()
+        total_imports: 0
+        resolved_win32: 0
+        resolved_sibling: 0
+        resolved_by_impl_kind: Map.new()
+        resolved_by_category: Map.new()
+        stubbed_imports: []
+        partial_imports: []
+        unresolved: []
+        detected_middleware: []
+    }
+
+    let all_dlls: Vec<pe_image.ImportDll> = (try pe.imports()).ok() ?? []
+    if (try pe.delay_imports()) is .Ok(delay) {
+        for d in move delay {
+            all_dlls.push(move d)
+        }
+    }
+
+    let imported_dlls: Vec<str> = Vec.with_capacity(all_dlls.len())
+    for imp in all_dlls {
+        let norm_dll = pe_image.normalize_dll_name(imp.dll)
+        imported_dlls.push(norm_dll.clone())
+        for ent in imp.entries {
+            audit.total_imports += 1
+            if db.resolve_index(norm_dll, ent.name) is .Some(idx) {
+                let hit = db.entries[idx]
+                audit.resolved_win32 += 1
+                inc_kind(mut audit.resolved_by_impl_kind, hit.impl_kind)
+                inc_cat(mut audit.resolved_by_category, hit.category)
+                match hit.impl_kind {
+                    .Stub | .Failing => {
+                        audit.stubbed_imports.push(NonRealImport {
+                            dll: norm_dll.clone()
+                            symbol: ent.name.to_string()
+                            impl_kind: hit.impl_kind
+                            source_file: hit.source_file.clone()
+                        })
+                    }
+                    .Partial => {
+                        audit.partial_imports.push(NonRealImport {
+                            dll: norm_dll.clone()
+                            symbol: ent.name.to_string()
+                            impl_kind: hit.impl_kind
+                            source_file: hit.source_file.clone()
+                        })
+                    }
+                    .Real => {}
+                }
+                continue
+            }
+            if sibling_exports is .Some(sib) {
+                let sym_str = ent.name.to_string()
+                if sib.contains((norm_dll.clone(), sym_str)) {
+                    audit.resolved_win32 += 1
+                    audit.resolved_sibling += 1
+                    inc_cat(mut audit.resolved_by_category, .EngineMiddleware)
+                    continue
+                }
+            }
+            audit.unresolved.push((norm_dll.clone(), ent.name.to_string()))
+        }
+    }
+    audit.detected_middleware = port_manifest.middleware.detect_middleware_from_dlls(imported_dlls)
+    audit
+}
+
+/// Parse a raw PE32+ image and audit all regular and delay-load imports against `Win32Database`.
+pub fn audit_pe_imports(
+    binary_name: str,
+    data: [u8],
+    db: Win32Database,
+    sibling_exports: Option<Map<(str, str), u32>>,
+) -> Win32ImportAudit fails { factory_catalogs.CatalogError } {
+    let pe = match (try pe_image.Pe.parse(data)) {
+        .Ok(p) => p
+        .Err(e) => fail factory_catalogs.catalog_err("parse PE $binary_name: ${e.to_string()}")
+    }
+    audit_pe_imports_parsed(binary_name, pe, db, sibling_exports)
+}

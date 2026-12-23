@@ -1,0 +1,588 @@
+/// Platform observations catalog (`db/compatibility.tsv`) parser, validator,
+/// formatter, and pure rating/blocker evaluation helpers.
+///
+/// Mirrors the catalog layer of `crates/port-factory/src/compatibility.rs`.
+/// (Full `inspect`/`audited`/`discovered`/`listing` orchestration belongs in the
+/// higher-level CLI slice that owns `audit_game`, `steam_library`, `ios_bundle`,
+/// `readiness`, and `store`.)
+namespace factory_catalogs.compatibility
+
+/// Canonical TSV header for `db/compatibility.tsv`.
+pub const COMPATIBILITY_TSV_HEADER: str = "store\tapp_id\ttitle\tplatform\ttier\tgame_version\tbuild_id\taspf_version\thardware\tsource\tunimplemented_instruction_count\tgraphics_apis\treason\tblockers"
+
+/// Standard explanation for rejecting 32-bit PE32 executables.
+pub const PE32_REASON: str = "32-bit Windows (PE32) executable is not supported; 64-bit x86-64 (PE32+) is required"
+
+/// Observed or static-inspection compatibility tier.
+@derive(Copy, Eq, Hash, Show)
+pub enum CompatibilityTier {
+    Verified
+    Playable
+    Boots
+    Experimental
+    Blocked
+    Untested
+}
+
+pub fn CompatibilityTier.as_str(tier: CompatibilityTier) -> str {
+    match tier {
+        .Verified => "verified"
+        .Playable => "playable"
+        .Boots => "boots"
+        .Experimental => "experimental"
+        .Blocked => "blocked"
+        .Untested => "untested"
+    }
+}
+
+pub fn CompatibilityTier.parse(s: str) -> Option<CompatibilityTier> {
+    match s {
+        "verified" => .Some(.Verified)
+        "playable" => .Some(.Playable)
+        "boots" => .Some(.Boots)
+        "experimental" => .Some(.Experimental)
+        "blocked" => .Some(.Blocked)
+        "untested" => .Some(.Untested)
+        _ => .None
+    }
+}
+
+/// Machine-readable compatibility blocker flag.
+@derive(Copy, Eq, Hash, Show)
+pub enum CompatibilityBlocker {
+    Pe32
+    Anticheat
+    Drm
+    MissingApis
+    UnsupportedGpuApi
+    NoIosShaderCapture
+    UnsupportedIosShaderRecipe
+    MissingMoltenvk
+    UnimplementedInstructions
+    RequiresLiveStoreAuth
+    NoExecutable
+}
+
+pub fn CompatibilityBlocker.as_str(blocker: CompatibilityBlocker) -> str {
+    match blocker {
+        .Pe32 => "pe32"
+        .Anticheat => "anticheat"
+        .Drm => "drm"
+        .MissingApis => "missing_apis"
+        .UnsupportedGpuApi => "unsupported_gpu_api"
+        .NoIosShaderCapture => "no_ios_shader_capture"
+        .UnsupportedIosShaderRecipe => "unsupported_ios_shader_recipe"
+        .MissingMoltenvk => "missing_moltenvk"
+        .UnimplementedInstructions => "unimplemented_instructions"
+        .RequiresLiveStoreAuth => "requires_live_store_auth"
+        .NoExecutable => "no_executable"
+    }
+}
+
+pub fn CompatibilityBlocker.parse(s: str) -> Option<CompatibilityBlocker> {
+    match s {
+        "pe32" => .Some(.Pe32)
+        "anticheat" => .Some(.Anticheat)
+        "drm" => .Some(.Drm)
+        "missing_apis" => .Some(.MissingApis)
+        "unsupported_gpu_api" => .Some(.UnsupportedGpuApi)
+        "no_ios_shader_capture" => .Some(.NoIosShaderCapture)
+        "unsupported_ios_shader_recipe" => .Some(.UnsupportedIosShaderRecipe)
+        "missing_moltenvk" => .Some(.MissingMoltenvk)
+        "unimplemented_instructions" => .Some(.UnimplementedInstructions)
+        "requires_live_store_auth" => .Some(.RequiresLiveStoreAuth)
+        "no_executable" => .Some(.NoExecutable)
+        _ => .None
+    }
+}
+
+/// Static import-resolution coverage summary.
+@derive(Copy, Eq, Show)
+pub struct ImportCoverage {
+    pub resolved: u64
+    pub total: u64
+}
+
+/// Historical test evidence recorded in `db/compatibility.tsv`.
+@derive(Eq, Show)
+pub struct CompatibilityEvidence {
+    pub game_version: Option<str>
+    pub build_id: Option<str>
+    pub aspf_version: str
+    pub hardware: str
+    pub source: str
+    pub unimplemented_instruction_count: Option<u64>
+}
+
+/// Effective compatibility rating for a single host platform (`macos` or `ios`).
+@derive(Eq, Show)
+pub struct PlatformCompatibility {
+    pub tier: CompatibilityTier = .Untested
+    pub reasons: Vec<str> = []
+    pub blockers: Vec<CompatibilityBlocker> = []
+    pub graphics_apis: Vec<str> = []
+    pub import_coverage: Option<ImportCoverage> = .None
+    pub evidence: Option<CompatibilityEvidence> = .None
+}
+
+/// Construct a default `Untested` platform compatibility record.
+pub fn PlatformCompatibility.empty() -> PlatformCompatibility {
+    PlatformCompatibility {}
+}
+
+priv fn prepend_reason(mut reasons: Vec<str>, reason: str) {
+    try {
+        reasons.insert(0, reason.clone())?
+    } catch {
+        std.NotFound { .. } => reasons.push(reason.clone())
+    }
+}
+
+/// Record a blocker and prepend `reason`; hard blockers set tier to `Blocked`,
+/// soft blockers downgrade `Verified` to `Experimental`.
+pub fn PlatformCompatibility.issue(
+    mut pc: PlatformCompatibility,
+    kind: CompatibilityBlocker,
+    reason: str,
+    hard: bool,
+) {
+    if !pc.blockers.contains(kind) {
+        pc.blockers.push(kind)
+    }
+    prepend_reason(mut pc.reasons, reason)
+    if hard {
+        pc.tier = .Blocked
+    } else if pc.tier is .Verified {
+        pc.tier = .Experimental
+    }
+}
+
+/// Apply an unimplemented-instruction hit count from evidence or a boot report.
+pub fn PlatformCompatibility.hits(mut pc: PlatformCompatibility, n: u64) {
+    if n > 0 {
+        pc.issue(
+            .UnimplementedInstructions,
+            "The runtime skipped $n unimplemented x86 instruction(s). Review the boot report.",
+            false,
+        )
+        if !(pc.tier is .Blocked | .Untested) {
+            pc.tier = .Experimental
+        }
+    }
+}
+
+/// Paired macOS and iOS compatibility ratings.
+@derive(Eq, Show)
+pub struct Platforms {
+    pub macos: PlatformCompatibility
+    pub ios: PlatformCompatibility
+}
+
+pub fn Platforms.empty() -> Platforms {
+    Platforms {
+        macos: PlatformCompatibility.empty()
+        ios: PlatformCompatibility.empty()
+    }
+}
+
+/// Top-level JSON-shaped compatibility report header.
+@derive(Eq, Show)
+pub struct CompatibilityReport {
+    pub schema_version: u32
+    pub store: str
+    pub app_id: str
+    pub title: str
+    pub installed: bool
+    pub compatibility: Platforms
+}
+
+/// One validated row from `db/compatibility.tsv`, preserving raw catalog columns
+/// for lossless TSV round-tripping alongside the derived `PlatformCompatibility`.
+@derive(Eq, Show)
+pub struct CatalogRecord {
+    pub store: str
+    pub app_id: str
+    pub title: str
+    pub platform: str
+    pub tier: CompatibilityTier
+    pub game_version: Option<str>
+    pub build_id: Option<str>
+    pub aspf_version: str
+    pub hardware: str
+    pub source: str
+    pub unimplemented_instruction_count: Option<u64>
+    pub graphics_apis: Vec<str>
+    pub reason: str
+    pub blockers: Vec<CompatibilityBlocker>
+    pub rating: PlatformCompatibility
+}
+
+priv fn opt_non_empty(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+/// Parse and strictly validate `db/compatibility.tsv`.
+pub fn parse_catalog(raw: str) -> Vec<CatalogRecord> fails { factory_catalogs.CatalogError } {
+    let lines = factory_catalogs.split_lines(raw)
+    if lines.is_empty() || lines[0] != COMPATIBILITY_TSV_HEADER {
+        fail factory_catalogs.catalog_err("invalid compatibility header")
+    }
+    let records: Vec<CatalogRecord> = Vec.with_capacity(lines.len() - 1)
+    let seen_keys: Set<str> = Set.new()
+    for i in 1..lines.len() {
+        let fields = factory_catalogs.split_tabs(lines[i])
+        if fields.len() != 14 {
+            fail factory_catalogs.catalog_err("invalid compatibility record")
+        }
+        let store = fields[0].trim()
+        let id = fields[1].trim()
+        let title = fields[2].trim()
+        let platform = fields[3].trim()
+        let tier_s = fields[4].trim()
+        let version = fields[5].trim()
+        let build = fields[6].trim()
+        let aspf = fields[7].trim()
+        let hardware = fields[8].trim()
+        let source = fields[9].trim()
+        let count_s = fields[10].trim()
+        let apis_s = fields[11].trim()
+        let reason = fields[12].trim()
+        let blockers_s = fields[13].trim()
+
+        let valid_platform = platform == "macos" || platform == "ios"
+        let valid_store = store == "steam" || store == "epic"
+        let non_empty_req = !id.is_empty()
+            && !title.is_empty()
+            && !aspf.is_empty()
+            && !hardware.is_empty()
+            && !source.is_empty()
+            && !apis_s.is_empty()
+            && !reason.is_empty()
+            && (!version.is_empty() || !build.is_empty())
+        if !valid_platform || !valid_store || !non_empty_req {
+            fail factory_catalogs.catalog_err("incomplete compatibility evidence for $id")
+        }
+
+        let .Some(tier) = CompatibilityTier.parse(tier_s) else {
+            fail factory_catalogs.catalog_err("invalid compatibility tier '$tier_s' for $id")
+        }
+        let blockers: Vec<CompatibilityBlocker> = []
+        let bn = blockers_s.len()
+        let bp: u64 = 0
+        loop {
+            let comma = std.text.find_byte_in(blockers_s, bp, bn, ',')
+            let tok: view str = blockers_s[bp..comma]
+            if tok != "-" {
+                let .Some(blk) = CompatibilityBlocker.parse(tok) else {
+                    fail factory_catalogs.catalog_err("invalid compatibility blocker '$tok' for $id")
+                }
+                blockers.push(blk)
+            }
+            if comma >= bn { break }
+            bp = comma + 1
+        }
+        let count: Option<u64> = if count_s.is_empty() {
+            .None
+        } else {
+            let .Some(v) = port_manifest.parse_u64_strict(count_s) else {
+                fail factory_catalogs.catalog_err("invalid unimplemented_instruction_count '$count_s' for $id")
+            }
+            .Some(v)
+        }
+        let allowed_tier = tier is .Boots | .Playable | .Verified | .Blocked
+        let verified_ok = !(tier is .Verified) || (count == .Some(0) && blockers.is_empty())
+        if !allowed_tier || !verified_ok {
+            fail factory_catalogs.catalog_err("invalid evidence tier or missing zero-hit verification for $id")
+        }
+        let dedup_key = "$store\t$id\t$platform"
+        if !seen_keys.insert(move dedup_key) {
+            fail factory_catalogs.catalog_err("duplicate compatibility record for $id")
+        }
+
+        let graphics_apis = port_manifest.split_csv_owned(apis_s)
+        let game_version = opt_non_empty(version)
+        let build_id = opt_non_empty(build)
+        let ver_label = if version.is_empty() { build.clone() } else { version.clone() }
+        let rating = PlatformCompatibility {
+            tier
+            reasons: [
+                reason.clone(),
+                "Historical test for $ver_label (project snapshot $aspf).",
+            ]
+            blockers: blockers.clone()
+            graphics_apis: graphics_apis.clone()
+            import_coverage: .None
+            evidence: .Some(CompatibilityEvidence {
+                game_version: game_version.clone()
+                build_id: build_id.clone()
+                aspf_version: aspf.clone()
+                hardware: hardware.clone()
+                source: source.clone()
+                unimplemented_instruction_count: count
+            })
+        }
+        if count is .Some(n) {
+            rating.hits(n)
+        }
+        records.push(CatalogRecord {
+            store
+            app_id: id
+            title
+            platform
+            tier
+            game_version
+            build_id
+            aspf_version: aspf
+            hardware
+            source
+            unimplemented_instruction_count: count
+            graphics_apis
+            reason
+            blockers
+            rating
+        })
+    }
+    records
+}
+
+/// Validate a `db/compatibility.tsv` payload without returning the parsed records.
+pub fn validate_catalog(raw: str) fails { factory_catalogs.CatalogError } {
+    let _ = parse_catalog(raw)?
+}
+
+/// Format validated `CatalogRecord` rows back to canonical `db/compatibility.tsv`.
+pub fn format_catalog(records: [CatalogRecord]) -> str {
+    let b = std.text.Builder.with_capacity(records.len() * 240 + 192)
+    b.push_str(COMPATIBILITY_TSV_HEADER)
+    b.push_byte('\n')
+    for r in records {
+        b.push_str(r.store)
+        b.push_byte('\t')
+        b.push_str(r.app_id)
+        b.push_byte('\t')
+        b.push_str(r.title)
+        b.push_byte('\t')
+        b.push_str(r.platform)
+        b.push_byte('\t')
+        b.push_str(r.tier.as_str())
+        b.push_byte('\t')
+        if r.game_version is .Some(v) { b.push_str(v) }
+        b.push_byte('\t')
+        if r.build_id is .Some(v) { b.push_str(v) }
+        b.push_byte('\t')
+        b.push_str(r.aspf_version)
+        b.push_byte('\t')
+        b.push_str(r.hardware)
+        b.push_byte('\t')
+        b.push_str(r.source)
+        b.push_byte('\t')
+        if r.unimplemented_instruction_count is .Some(n) { b.push_u64(n) }
+        b.push_byte('\t')
+        b.push_str(std.text.join(r.graphics_apis, ","))
+        b.push_byte('\t')
+        b.push_str(r.reason)
+        b.push_byte('\t')
+        if r.blockers.is_empty() {
+            b.push_byte('-')
+        } else {
+            for j in 0..r.blockers.len() {
+                if j > 0 { b.push_byte(',') }
+                b.push_str(r.blockers[j].as_str())
+            }
+        }
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Read and validate `db/compatibility.tsv` from `path`.
+pub fn load_catalog(path: str) -> Vec<CatalogRecord> needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    let raw = factory_catalogs.read_text_file(path, "reading")?
+    parse_catalog(raw)?
+}
+
+/// Write `CatalogRecord` rows to `path` as canonical `db/compatibility.tsv`.
+pub fn write_catalog(
+    path: str,
+    records: [CatalogRecord],
+) needs { std.sys.Fs } fails { factory_catalogs.CatalogError } {
+    factory_catalogs.write_text_file(path, format_catalog(records))?
+}
+
+priv struct CatalogQuery {
+    store: str
+    id: str
+    title: str
+    installed: bool
+    version: str
+}
+
+priv fn lookup_platform_rating(
+    records: [CatalogRecord],
+    platform: str,
+    q: CatalogQuery,
+) -> PlatformCompatibility {
+    for r in records {
+        let id_match = r.app_id == q.id
+            || (q.store == "epic" && std.text.eq_ignore_ascii_case(r.title, q.title))
+        if r.platform == platform && r.store == q.store && id_match {
+            let rating = r.rating.clone()
+            let tested: Option<str> = if rating.evidence is .Some(ev) {
+                if q.store == "steam" { ev.build_id.clone() } else { ev.game_version.clone() }
+            } else {
+                .None
+            }
+            let version_mismatch = match tested {
+                .Some(v) => !q.version.is_empty() && v != q.version
+                .None => false
+            }
+            let verified_unmatched = rating.tier is .Verified && (q.version.is_empty() || tested.is_none())
+            if q.installed && (version_mismatch || verified_unmatched) {
+                rating.tier = .Untested
+                prepend_reason(
+                    mut rating.reasons,
+                    "Installed version could not be matched to the tested release.",
+                )
+            }
+            return rating
+        }
+    }
+    let out = PlatformCompatibility.empty()
+    out.graphics_apis.push("unknown")
+    out.reasons.push(
+        if q.installed {
+            "Installed. Run compatibility for static inspection."
+        } else {
+            "Not installed; static inspection pending"
+        },
+    )
+    out
+}
+
+/// Look up baseline `macos` and `ios` compatibility ratings from `records`.
+pub fn Platforms.from_catalog(
+    records: [CatalogRecord],
+    store: str,
+    id: str,
+    title: str,
+    installed: bool,
+    version: str,
+) -> Platforms {
+    let q = CatalogQuery {
+        store: store.clone()
+        id: id.clone()
+        title: title.clone()
+        installed
+        version: version.clone()
+    }
+    Platforms {
+        macos: lookup_platform_rating(records, "macos", q)
+        ios: lookup_platform_rating(records, "ios", q)
+    }
+}
+
+/// Discovered executable state for static compatibility evaluation.
+@derive(Copy, Eq, Show)
+pub enum ExecutableState {
+    Missing
+    Pe32
+    Pe32Plus
+}
+
+priv fn apply_exec_one(
+    mut p: PlatformCompatibility,
+    state: ExecutableState,
+    coverage: Option<ImportCoverage>,
+) {
+    if p.evidence.is_none() {
+        p.reasons.clear()
+    }
+    match state {
+        .Pe32 => p.issue(.Pe32, PE32_REASON, true)
+        .Missing => p.issue(
+            .NoExecutable,
+            "No supported Windows executable found. Select the game executable.",
+            true,
+        )
+        .Pe32Plus => {
+            if p.tier is .Untested {
+                p.tier = .Experimental
+                prepend_reason(
+                    mut p.reasons,
+                    "Static inspection only. Gameplay on this build is untested.",
+                )
+            }
+            p.import_coverage = match coverage {
+                .Some(c) if c.total > 0 => .Some(c)
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Apply discovered executable state (`Missing`, `Pe32`, or `Pe32Plus`) to both platforms.
+pub fn Platforms.apply_executable_state(
+    mut ps: Platforms,
+    state: ExecutableState,
+    coverage: Option<ImportCoverage>,
+) {
+    apply_exec_one(mut ps.macos, state, coverage)
+    apply_exec_one(mut ps.ios, state, coverage)
+}
+
+/// Apply iOS-specific MoltenVK and shader-capture requirements.
+pub fn Platforms.apply_ios_requirements(
+    mut ps: Platforms,
+    has_capture: bool,
+    capture_issue: Option<str>,
+) {
+    if ps.ios.graphics_apis.contains("vulkan") {
+        ps.ios.issue(
+            .MissingMoltenvk,
+            "Supply an external libMoltenVK.dylib or MoltenVK.xcframework for iOS.",
+            false,
+        )
+    }
+    if has_capture {
+        if capture_issue is .Some(reason) {
+            ps.ios.issue(
+                .UnsupportedIosShaderRecipe,
+                "Incompatible iOS shader capture: $reason",
+                true,
+            )
+        }
+    } else if ps.ios.graphics_apis.contains("d3d11") || ps.ios.graphics_apis.contains("d3d12") {
+        ps.ios.issue(
+            .NoIosShaderCapture,
+            "Requires a Mac shader capture before packaging for iOS",
+            false,
+        )
+    }
+}
+
+/// Apply `unimplemented_instructions.total_hits` from a JSON boot report to the matching platform.
+pub fn Platforms.apply_boot_report_json(
+    mut ps: Platforms,
+    raw_json: str,
+) fails { factory_catalogs.CatalogError } {
+    let bytes: [u8] = raw_json
+    let root = std.json.Cursor.new(bytes)
+    let unimpl = match (try root.get_field("unimplemented_instructions")) {
+        .Ok(.Some(c)) => c
+        .Ok(.None) => fail factory_catalogs.catalog_err("expected unimplemented_instructions.total_hits in boot report")
+        .Err(e) => fail factory_catalogs.catalog_err(e.format())
+    }
+    let hits = match (try unimpl.get_field("total_hits")) {
+        .Ok(.Some(c)) => match (try c.as_u64()) {
+            .Ok(v) => v
+            .Err(_) => fail factory_catalogs.catalog_err("expected unimplemented_instructions.total_hits in boot report")
+        }
+        _ => fail factory_catalogs.catalog_err("expected unimplemented_instructions.total_hits in boot report")
+    }
+    let platform = (try root.str_or("platform", "macos")).ok() ?? "macos"
+    match platform {
+        "macos" => ps.macos.hits(hits)
+        "ios" => ps.ios.hits(hits)
+        other => fail factory_catalogs.catalog_err("unknown boot platform $other")
+    }
+}

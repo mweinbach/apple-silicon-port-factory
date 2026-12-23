@@ -1,0 +1,201 @@
+namespace factory_catalogs.stub_inventory
+
+priv fn write_file_at(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(p) && !p.is_empty() {
+        let dir = p.to_owned()
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.write_text(path, body)?
+}
+
+test "stub scanner finds stubs and expands failing macros" {
+    provide { std.sys.MemFs } {
+        write_file_at(
+            "/ws/crates/win32-rt/src/macros.rs",
+            "macro_rules! stub { ($$($$t:tt)*) => { stub!($$($$t)*) }; }\n",
+        )?
+        write_file_at(
+            "/ws/crates/win32-rt/src/d3d11/device.rs",
+            "\npub extern \"win64\" fn create_class_linkage() -> i32 {\n    // stub!(\"commented out must be ignored\");\n    stub!(\"ID3D11Device::CreateClassLinkage -> E_NOTIMPL\");\n    -2147467263\n}\n\n#[cfg(test)]\nmod tests {\n    fn in_test() {\n        stub!(\"test-only stub must be ignored\");\n    }\n}\n",
+        )?
+        write_file_at(
+            "/ws/crates/win32-rt/src/misc/physx3common_x64.rs",
+            "\npub extern \"win64\" fn geom_raycast() -> u32 {\n    stub!(\"PxGeometryQuery::raycast unsupported geometry\");\n    0\n}\n",
+        )?
+        write_file_at(
+            "/ws/crates/win32-rt/src/advapi32/mod.rs",
+            "\nfailing!(BOOL = FALSE; SynthFailOne, SynthFailTwo);\nwin64_stubs!(usize = 0; SynthWin64Stub);\n",
+        )?
+
+        let entries = scan_workspace_stubs("/ws")?
+        assert entries == [
+            StubInventoryEntry {
+                dll: "advapi32.dll"
+                api: "SynthFailOne"
+                kind: "failing"
+                file: "crates/win32-rt/src/advapi32/mod.rs"
+                line: 2
+                detail: "BOOL = FALSE"
+            },
+            StubInventoryEntry {
+                dll: "advapi32.dll"
+                api: "SynthFailTwo"
+                kind: "failing"
+                file: "crates/win32-rt/src/advapi32/mod.rs"
+                line: 2
+                detail: "BOOL = FALSE"
+            },
+            StubInventoryEntry {
+                dll: "advapi32.dll"
+                api: "SynthWin64Stub"
+                kind: "failing"
+                file: "crates/win32-rt/src/advapi32/mod.rs"
+                line: 3
+                detail: "usize = 0"
+            },
+            StubInventoryEntry {
+                dll: "d3d11.dll"
+                api: "create_class_linkage"
+                kind: "stub"
+                file: "crates/win32-rt/src/d3d11/device.rs"
+                line: 4
+                detail: "\"ID3D11Device::CreateClassLinkage -> E_NOTIMPL\""
+            },
+            StubInventoryEntry {
+                dll: "physx3common_x64.dll"
+                api: "geom_raycast"
+                kind: "middleware_stub"
+                file: "crates/win32-rt/src/misc/physx3common_x64.rs"
+                line: 3
+                detail: "\"PxGeometryQuery::raycast unsupported geometry\""
+            },
+        ]
+
+        let tsv = format_inventory_tsv(entries)
+        assert parse_inventory_tsv(tsv) == entries
+        assert parse_inventory_tsv(format_inventory_tsv([])).is_empty()
+    }
+}
+
+test "stub scanner keeps scanning after single cfg test item or doc comment" {
+    provide { std.sys.MemFs } {
+        write_file_at(
+            "/ws/crates/win32-rt/src/misc/crypt32/store.rs",
+            "/// Mentions `#[cfg(test)]` in a doc comment.\n#[cfg(test)]\npub(super) const TEST_ONLY: u32 = 1;\n\npub(super) fn hidden_stub_fn() {\n    stub!(\"must still be caught after cfg(test) const\");\n}\n\n#[cfg(test)]\nmod tests {\n    fn ignored_in_test_mod() {\n        stub!(\"must be ignored inside mod tests\");\n    }\n}\n",
+        )?
+        let entries = scan_workspace_stubs("/ws")?
+        assert entries == [
+            StubInventoryEntry {
+                dll: "crypt32.dll"
+                api: "hidden_stub_fn"
+                kind: "stub"
+                file: "crates/win32-rt/src/misc/crypt32/store.rs"
+                line: 6
+                detail: "\"must still be caught after cfg(test) const\""
+            },
+        ]
+    }
+}
+
+test "find new stubs ignores line shifts and flags additions" {
+    let base: Vec<StubInventoryEntry> = [StubInventoryEntry {
+        dll: "user32.dll"
+        api: "GetSystemMetrics"
+        kind: "stub"
+        file: "crates/win32-rt/src/user32/misc.rs"
+        line: 234
+        detail: "x"
+    }]
+    let shifted: Vec<StubInventoryEntry> = [StubInventoryEntry {
+        dll: "user32.dll"
+        api: "GetSystemMetrics"
+        kind: "stub"
+        file: "crates/win32-rt/src/user32/misc.rs"
+        line: 260
+        detail: "x"
+    }]
+    assert find_new_stubs(base, shifted).is_empty()
+
+    let doubled = shifted.clone()
+    doubled.push(StubInventoryEntry {
+        dll: "user32.dll"
+        api: "GetSystemMetrics"
+        kind: "stub"
+        file: "crates/win32-rt/src/user32/misc.rs"
+        line: 270
+        detail: "x"
+    })
+    let added = find_new_stubs(base, doubled)
+    assert added.len() == 1 && added[0].line == 270
+
+    let with_new = shifted.clone()
+    with_new.push(StubInventoryEntry {
+        dll: "kernel32.dll"
+        api: "NewStubApi"
+        kind: "failing"
+        file: "crates/win32-rt/src/kernel32/misc.rs"
+        line: 10
+        detail: "BOOL = FALSE"
+    })
+    let added2 = find_new_stubs(base, with_new)
+    assert added2.len() == 1 && added2[0].api == "NewStubApi"
+
+    provide { std.sys.MemFs } {
+        write_file_at("/ws/db/stub_inventory.tsv", format_inventory_tsv(base))?
+        check_no_new_stubs_against_file("/ws/db/stub_inventory.tsv", shifted)?
+        assert (try check_no_new_stubs_against_file("/ws/db/stub_inventory.tsv", doubled)).is_err()
+    }
+}
+
+test "render stub backlog md links notes without inlining" {
+    provide { std.sys.MemFs } {
+        write_file_at("/ws/docs/stub-backlog.d/README.md", "# Ignored README\n")?
+        write_file_at("/ws/docs/stub-backlog.d/topic.md", "# Topic Notes\n\nUNIQUE_BODY_SENTINEL_12345\n")?
+        let entries: Vec<StubInventoryEntry> = [StubInventoryEntry {
+            dll: "steam_api64.dll"
+            api: "DemoApi"
+            kind: "stub"
+            file: "crates/win32-rt/src/misc/steam_api64.rs"
+            line: 42
+            detail: "\"demo\""
+        }]
+        let md = render_stub_backlog_md("/ws", entries)?
+        assert md.contains("`scripts/audit_repo_hygiene.sh`")
+        assert !md.contains(".agents/skills/audit-repo-hygiene/scripts/audit_repo_hygiene.sh")
+        assert md.contains("| Total remaining stub sites | **1** |")
+        assert md.contains("| [`topic.md`](stub-backlog.d/topic.md) | Topic Notes |")
+        assert !md.contains("README.md")
+        assert !md.contains("UNIQUE_BODY_SENTINEL_12345")
+        assert !md.contains("### From ")
+        assert md.contains("`DemoApi`")
+    }
+}
+
+test "runtime stub snapshot parses json and formats diff" {
+    let before_json = "{\"stubs\":{\"total_hits\":5,\"unique_sites\":1,\"entries\":[{\"dll\":\"k.dll\",\"api\":\"A\",\"kind\":\"stub\",\"hits\":5,\"first_frame\":1,\"first_guest_caller\":\"0x100\"}]}}"
+    let after_json = "{\"entries\":[{\"dll\":\"k.dll\",\"api\":\"A\",\"hits\":3},{\"dll\":\"u.dll\",\"api\":\"B\",\"hits\":2,\"first_frame\":4}]}"
+    let before = parse_runtime_stub_snapshot(before_json)?
+    let after = parse_runtime_stub_snapshot(after_json)?
+    assert before.total_hits == 5 && after.total_hits == 5 && after.unique_sites == 2
+    let diff = format_runtime_stub_diff(before, after)
+    assert diff.contains("APIs: 1 -> 2 [+1], hits: 5 -> 5 [+0]")
+    assert diff.contains("NEW stubs hit (+1):")
+    assert diff.contains("u.dll!B")
+    assert diff.contains("CHANGED hit counts (1):")
+    assert diff.contains("(-2)")
+}
+
+test "stub scanner and backlog match checked in repo files byte for byte" {
+    provide { std.sys.SystemFs } {
+        let expected_tsv = std.sys.Fs.read_text("../db/stub_inventory.tsv")?
+        let expected_md = std.sys.Fs.read_text("../docs/stub-backlog.md")?
+        let scanned = scan_workspace_stubs("..")?
+        assert scanned.len() == 5
+        let formatted_tsv = format_inventory_tsv(scanned)
+        std.r#test.assert_eq_str("stub_inventory.tsv byte parity", formatted_tsv, expected_tsv)
+        assert parse_inventory_tsv(expected_tsv) == scanned
+
+        let rendered_md = render_stub_backlog_md("..", scanned)?
+        std.r#test.assert_eq_str("stub-backlog.md byte parity", rendered_md, expected_md)
+    }
+}

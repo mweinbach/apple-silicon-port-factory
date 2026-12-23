@@ -1,0 +1,74 @@
+namespace factory_catalogs.game_profiles
+
+test "top game profiles catalog has major engines and round trips tsv" {
+    let profiles = top_game_profiles()
+    assert profiles.len() == 12
+    assert find_by_id("UNREAL_ENGINE_5").is_some()
+    assert find_by_id("VALVE_SOURCE_2").is_some()
+    assert find_by_id("BLIZZARD_TANK_DIABLO").is_some()
+    assert find_by_id("UNKNOWN").is_none()
+
+    assert (try parse_tsv("")).is_err()
+    assert (try parse_tsv("bad\theader\n")).is_err()
+    assert (try parse_tsv("$GAME_PROFILES_TSV_HEADER\ntoo\tfew\n")).is_err()
+
+    let tsv = format_game_profiles_tsv()
+    let parsed = parse_tsv(tsv)?
+    assert parsed == profiles
+    assert format_tsv(parsed) == tsv
+}
+
+test "detect pe game profile picks expected engine" {
+    let opts = factory_catalogs.win32_db.SyntheticPeOptions {}
+    let vk_bytes = factory_catalogs.win32_db.test_build_synthetic_pe(
+        [0xC3u8],
+        [("vulkan-1.dll", ["vkCreateInstance"])],
+        opts,
+    )?
+    let vk_pe = pe_image.Pe.parse(vk_bytes)?
+    assert detect_pe_game_profile(vk_pe) is .Some(p) && p.profile_id == "VALVE_SOURCE_2"
+
+    let id_bytes = factory_catalogs.win32_db.test_build_synthetic_pe(
+        [0xC3u8],
+        [("vulkan-1.dll", ["vkCreateInstance"]), ("oo2core_9_win64.dll", ["OodleLZ_Decompress"])],
+        opts,
+    )?
+    let id_pe = pe_image.Pe.parse(id_bytes)?
+    assert detect_pe_game_profile(id_pe) is .Some(p) && p.profile_id == "ID_TECH_7_8"
+
+    let unity_bytes = factory_catalogs.win32_db.test_build_synthetic_pe(
+        [0xC3u8],
+        [("mono-2.0-bdwgc.dll", ["mono_jit_init"])],
+        opts,
+    )?
+    let unity_pe = pe_image.Pe.parse(unity_bytes)?
+    assert detect_pe_game_profile(unity_pe) is .Some(p) && p.profile_id == "UNITY_MONO_IL2CPP"
+}
+
+test "game profiles format matches checked in tsv byte for byte and audits win32 db" {
+    provide { std.sys.SystemFs } {
+        let expected = std.sys.Fs.read_text("../db/game_profiles.tsv")?
+        let formatted = format_game_profiles_tsv()
+        std.r#test.assert_eq_str("game_profiles.tsv byte parity", formatted, expected)
+
+        let parsed = parse_tsv(expected)?
+        assert parsed == top_game_profiles()
+
+        let win_db = factory_catalogs.win32_db.Win32Database.runtime("..")?
+        let audits = audit_all_game_profiles(win_db)
+        assert audits.len() == 12
+        for a in audits {
+            assert a.total_required_dlls > 0
+            assert a.resolved_dlls + a.missing_dlls.len() == a.total_required_dlls
+        }
+    }
+
+    provide { std.sys.MemFs } {
+        let empty_db = factory_catalogs.win32_db.Win32Database.empty()
+        let report = sync_and_format_game_profiles(.Some("/out/game_profiles.tsv"), empty_db)?
+        assert report.contains("=== Top PC Games & Engines Compatibility Catalog ===")
+        assert report.contains("Summary: 0/12 Top Game & Engine Profiles 100% DLL-Ready")
+        let written = std.sys.Fs.read_text("/out/game_profiles.tsv")?
+        assert written == format_game_profiles_tsv()
+    }
+}

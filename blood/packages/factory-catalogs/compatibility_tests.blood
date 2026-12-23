@@ -1,0 +1,98 @@
+namespace factory_catalogs.compatibility
+
+test "compatibility parses validates and round trips checked in tsv" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read_text("../db/compatibility.tsv")?
+        validate_catalog(raw)?
+        let records = parse_catalog(raw)?
+        assert records.len() == 3
+        std.r#test.assert_eq_str("compatibility.tsv round-trip", format_catalog(records), raw)
+
+        let first = records[0]
+        assert first.store == "steam" && first.tier == .Boots
+        let ratings = Platforms.from_catalog(records, first.store, first.app_id, "", false, "")
+        assert ratings.macos.tier == .Boots
+        assert ratings.ios.tier == .Untested
+        assert ratings.ios.reasons == ["Not installed; static inspection pending"]
+
+        let installed = Platforms.from_catalog(records, "epic", "unknown-id", first.title, true, "")
+        assert installed.macos.tier == .Untested
+
+        // Epic matches by title case-insensitively when app_id differs.
+        let epic = records[1]
+        let by_title = Platforms.from_catalog(records, "epic", "other", epic.title, false, "")
+        assert by_title.macos.tier == .Playable
+    }
+}
+
+test "compatibility validator rejects malformed and invalid records" {
+    let hdr = COMPATIBILITY_TSV_HEADER
+    assert (try parse_catalog("")).is_err()
+    assert (try parse_catalog("wrong\theader\n")).is_err()
+    assert (try parse_catalog("$hdr\ntoo\tfew\n")).is_err()
+    // Missing version and build_id.
+    assert (try validate_catalog("$hdr\nepic\tf\tF\tmacos\tplayable\t\t\t1\tARM\ts.md\t\td3d12\tok\t-\n")).is_err()
+    // Invalid store / platform.
+    assert (try validate_catalog("$hdr\ngog\tf\tF\tmacos\tplayable\t1\t\t1\tARM\ts.md\t\td3d12\tok\t-\n")).is_err()
+    assert (try validate_catalog("$hdr\nepic\tf\tF\tlinux\tplayable\t1\t\t1\tARM\ts.md\t\td3d12\tok\t-\n")).is_err()
+    // Verified requires zero hits and empty blockers.
+    let ok = "$hdr\nepic\tfixture\tFixture\tmacos\tverified\t1\t\t2\tARM64\tfixture.md\t0\td3d12\tTest run\t-\n"
+    validate_catalog(ok)?
+    assert (try validate_catalog(ok.replace("\t0\t", "\t1\t"))).is_err()
+    assert (try validate_catalog(ok.replace("\t0\t", "\t\t"))).is_err()
+    assert (try validate_catalog(ok.replace("\t-\n", "\tdrm\n"))).is_err()
+    // Disallowed evidence tiers (`experimental`, `untested`).
+    assert (try validate_catalog(ok.replace("\tverified\t", "\texperimental\t"))).is_err()
+    assert (try validate_catalog(ok.replace("\tverified\t", "\tuntested\t"))).is_err()
+    // Empty blocker column (must be `-`).
+    assert (try validate_catalog(ok.replace("\t-\n", "\t\n"))).is_err()
+    // Duplicate (store, app_id, platform).
+    let dup_row = "epic\tfixture\tFixture\tmacos\tverified\t1\t\t2\tARM64\tfixture.md\t0\td3d12\tTest run\t-\n"
+    assert (try validate_catalog("$hdr\n$dup_row$dup_row")).is_err()
+}
+
+test "compatibility platform rating applies exec state ios rules and boot json" {
+    let hdr = COMPATIBILITY_TSV_HEADER
+    let catalog = "$hdr\nepic\tfixture\tFixture\tmacos\tverified\t1.0\t\t2\tARM64\tfixture.md\t0\td3d12\tTest run\t-\n"
+    let records = parse_catalog(catalog)?
+    let ratings = Platforms.from_catalog(records, "epic", "fixture", "Fixture", false, "")
+    assert ratings.macos.tier == .Verified
+    assert ratings.ios.tier == .Untested
+
+    ratings.apply_boot_report_json("{\"unimplemented_instructions\":{\"total_hits\":2}}")?
+    assert ratings.macos.tier == .Experimental
+    assert ratings.macos.blockers.contains(.UnimplementedInstructions)
+    assert ratings.ios.tier == .Untested
+
+    // Installed verified with unmatched or empty version drops to Untested.
+    let mismatch = Platforms.from_catalog(records, "epic", "fixture", "Fixture", true, "2.0")
+    assert mismatch.macos.tier == .Untested
+    let empty_ver = Platforms.from_catalog(records, "epic", "fixture", "Fixture", true, "")
+    assert empty_ver.macos.tier == .Untested
+    let matched = Platforms.from_catalog(records, "epic", "fixture", "Fixture", true, "1.0")
+    assert matched.macos.tier == .Verified
+
+    let empty = Platforms.empty()
+    empty.apply_executable_state(.Missing, .None)
+    assert empty.macos.tier == .Blocked && empty.macos.blockers == [.NoExecutable]
+
+    let pe32 = Platforms.empty()
+    pe32.apply_executable_state(.Pe32, .None)
+    assert pe32.macos.tier == .Blocked && pe32.macos.blockers == [.Pe32]
+
+    let x64 = Platforms.empty()
+    x64.apply_executable_state(.Pe32Plus, .Some(ImportCoverage { resolved: 0, total: 0 }))
+    assert x64.macos.tier == .Experimental && x64.macos.import_coverage.is_none()
+
+    let ios_vk = Platforms.empty()
+    ios_vk.ios.graphics_apis = ["d3d11", "vulkan"]
+    ios_vk.apply_ios_requirements(false, .None)
+    assert ios_vk.ios.blockers.contains(.MissingMoltenvk)
+    assert ios_vk.ios.blockers.contains(.NoIosShaderCapture)
+
+    let ios_bad = Platforms.empty()
+    ios_bad.ios.graphics_apis = ["d3d12"]
+    ios_bad.apply_ios_requirements(true, .Some("Raytracing unsupported"))
+    assert ios_bad.ios.tier == .Blocked
+    assert ios_bad.ios.blockers.contains(.UnsupportedIosShaderRecipe)
+}
