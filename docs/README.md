@@ -86,7 +86,7 @@ design memos and experiment notes, see [`docs/design/README.md`](design/README.m
 ## Related Guides Outside `docs/`
 
 - [README.md](../README.md) · [AGENTS.md](../AGENTS.md) · [CONTRIBUTING.md](../CONTRIBUTING.md)
-- [blood/README.md](../blood/README.md) — incremental Blood `0.0.19` workspace conventions
+- [blood/README.md](../blood/README.md) — incremental Blood `0.0.20` workspace conventions
 - [tools/README.md](../tools/README.md) — universal factory, profiling, and Alan Wake 2 helper scripts
 - [crates/port-loader/README.md](../crates/port-loader/README.md) — `port-runner` vs. `aw2-loader`, `game.toml`, and CLI flags
 - [ios/PortHost/README.md](../ios/PortHost/README.md) — iOS/iPadOS reference host and static `.aot.o` packaging

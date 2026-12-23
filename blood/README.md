@@ -1,7 +1,7 @@
-# Apple Silicon Port Factory — Blood Workspace (`0.0.19`)
+# Apple Silicon Port Factory — Blood Workspace (`0.0.20`)
 
-Incremental Blood `0.0.19` rewrite workspace living alongside the existing Rust `crates/` via
-`blood/workspace.blood` (`members: ["packages/*"]`). Target toolchain: **`blood 0.0.19`**
+Incremental Blood `0.0.20` rewrite workspace living alongside the existing Rust `crates/` via
+`blood/workspace.blood` (`members: ["packages/*"]`). Target toolchain: **`blood 0.0.20`**
 (`PATH="$HOME/.blood/bin:$PATH"`), with Clang 16+ on macOS arm64 (default codegen targets
 `apple-m1`, macOS 15.0 deployment target).
 
@@ -13,7 +13,7 @@ blood/
     versioned_forwards.tsv # extracted versioned DLL forwarders (tools/gen_win32_forwards.py)
   packages/
     <name>/                # 120 universal Blood library or app packages
-      native/              # optional package-local C, ObjC, and ARM64 ASM shims (0.0.19 rejects `../`)
+      native/              # optional package-local C, ObjC, and ARM64 ASM shims (0.0.20 rejects `../`)
 ```
 
 ---
@@ -31,7 +31,7 @@ Verified on `t3/swarm-blood-port-cleanup` (excluding gitignored `.blood/` stores
 | Grand total (`.blood` + native) | **`1,072`** files (`743,054` LOC) *(plus `blood/packages/wwise-vorbis/gen_codebooks.py`)* |
 | `blood check --all-errors` | `ok: check` (`rc=0`) |
 | `blood lint` | `ok: 0 lint findings` (`rc=0`) |
-| `blood test` | **`1,565 / 1,565`** passed (`0` failed, `0` skipped, `0` refused; `849` executed, `716` cached) |
+| `blood test` | **`1,565 / 1,565`** passed (`0` failed, `0` skipped, `0` refused; `1,565` executed fresh on `v0.0.20` store format `30`) |
 | `scripts/audit_repo_hygiene.sh` | **`[9/9]` `PASSED`** (`[7/9]` skipped without `--doctor`) |
 | Open audit findings | **`0 High / 0 Med / 0 Low`** |
 
@@ -84,9 +84,9 @@ All three emit `Mach-O 64-bit executable arm64` linking only Apple system librar
 
 | Binary (CLI banner) | Size | `otool -L` system libs / frameworks | Summary |
 |---|---:|---|---|
-| `port-runner 0.2.0 (blood)` | `13.4 MiB` (`14,038,261` B) | `/usr/lib/libz.1.dylib`, `Security`, `CoreFoundation`, `CoreAudio`, `AudioToolbox`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `IOKit`, `AppKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Wires all **40** non-base `win32-*` packages (8 core + 25 extended + 6 Metal 4–backed GPU shims incl. `D3D12` `Device1–9`, `CreateQueryHeap`, DXGI swapchain back-buffer sharing, shared `MTLLibrary` `StageCache` + Tier-2 `MTL4Archive` disk cache, and `win32-d3d12-com` synchronous PSO dedup + `win32-window` via `--window` / `--headless` / `PORT_HEADLESS=0`, headless default on CLI and windowed default inside `.app` bundles; `221` builtin DLLs with `blood/data/versioned_forwards.tsv` [`7,916` rows] and `db/wine12_exports.tsv` [`4,585` rows], incl. `msvcp140_codecvt_ids.dll`, `rpcrt4.dll` UUIDs, RSA-2048 `BCrypt`, `CLSID_MMDeviceEnumerator` / `CLSID_DirectInput8`, and WASAPI `IAudioClient{,2,3}` / `IAudioSessionManager{,2}` / `IAudioSessionControl{,2}` live CoreAudio), concurrent `CreateThread` with per-thread `ImageMapper.attach_thread_tls` static TLS (including late dynamic DLL TLS) + per-worker `x86-jit-exec` + deterministic relocated PE bases (`[0x90_0000_0000, 0xF0_0000_0000)` above XNU's reserved carveout), MSVC SEH/FH4 unwind dispatch, `hw_fpcr` `MXCSR` support (`FTZ == DAZ`), `GS:` TEB addressing, baseline 128/256-bit VEX/AVX JIT lowering (`lower_vex.blood`), leaf kernel32/CRT inline fast paths, `v8_jitless`, `65,536`-slot `FastBlockSlot` cache, **offline AOT** (`--prewarm-aot`, `--emit-static-o`, `--aot-only`, shared `AotCodeTable`, signed `Contents/Frameworks/libaot_*.dylib` static descriptor registry), and **`.app` bundle auto-discovery** via `_NSGetExecutablePath` with read-only bundle containment and container isolation under `$HOME/Library/Application Support/PortFactory/Containers/<bundle_id>/`. |
-| `port-factory 0.1.0 (blood)` | `8.9 MiB` (`9,349,077` B) | `/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib` | **`51`** live canonical commands, **`38`** honest `rc=2` unimplemented commands; includes real macOS `.app` packaging via `bundle-app` (and `steam-convert <src> --format app`) with APFS CoW cloning (`cp -cR`), embedded forward/export TSVs, offline AOT prewarming (or `--static-aot` linking `.aot.o` into signed `Contents/Frameworks/libaot_*.dylib` with zero `allow-jit`), zero-`*.mtl4a` enforcement, inside-out `codesign`, and `bundle-verify` (verifying paired static AOT symbols in both the main executable and `Frameworks/libaot_*.dylib`); defaults static scans to `x86-decode-ext` packed fast-scan LUTs, and `doctor --repo ..` reports `10 ok, 0 failed/drifted, 1 skipped` (`rc=0`). |
-| `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | `4.2 MiB` (`4,454,873` B) | `/usr/lib/libz.1.dylib`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreFoundation`, `CoreGraphics`, `IOKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Tier-2 live Metal 4 replay (**`60/82`** trace calls), `--shaders`, and `--golden` (Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
+| `port-runner 0.2.0 (blood)` | `13.4 MiB` (`14,038,259` B) | `/usr/lib/libz.1.dylib`, `Security`, `CoreFoundation`, `CoreAudio`, `AudioToolbox`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `IOKit`, `AppKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Wires all **40** non-base `win32-*` packages (8 core + 25 extended + 6 Metal 4–backed GPU shims incl. `D3D12` `Device1–9`, `CreateQueryHeap`, DXGI swapchain back-buffer sharing, shared `MTLLibrary` `StageCache` + Tier-2 `MTL4Archive` disk cache, and `win32-d3d12-com` synchronous PSO dedup + `win32-window` via `--window` / `--headless` / `PORT_HEADLESS=0`, headless default on CLI and windowed default inside `.app` bundles; `221` builtin DLLs with `blood/data/versioned_forwards.tsv` [`7,916` rows] and `db/wine12_exports.tsv` [`4,585` rows], incl. `msvcp140_codecvt_ids.dll`, `rpcrt4.dll` UUIDs, RSA-2048 `BCrypt`, `CLSID_MMDeviceEnumerator` / `CLSID_DirectInput8`, and WASAPI `IAudioClient{,2,3}` / `IAudioSessionManager{,2}` / `IAudioSessionControl{,2}` live CoreAudio), concurrent `CreateThread` with per-thread `ImageMapper.attach_thread_tls` static TLS (including late dynamic DLL TLS) + per-worker `x86-jit-exec` + deterministic relocated PE bases (`[0x90_0000_0000, 0xF0_0000_0000)` above XNU's reserved carveout), MSVC SEH/FH4 unwind dispatch, `hw_fpcr` `MXCSR` support (`FTZ == DAZ`), `GS:` TEB addressing, baseline 128/256-bit VEX/AVX JIT lowering (`lower_vex.blood`), leaf kernel32/CRT inline fast paths, `v8_jitless`, `65,536`-slot `FastBlockSlot` cache, **offline AOT** (`--prewarm-aot`, `--emit-static-o`, `--aot-only`, shared `AotCodeTable`, signed `Contents/Frameworks/libaot_*.dylib` static descriptor registry), and **`.app` bundle auto-discovery** via `_NSGetExecutablePath` with read-only bundle containment and container isolation under `$HOME/Library/Application Support/PortFactory/Containers/<bundle_id>/`. |
+| `port-factory 0.1.0 (blood)` | `8.9 MiB` (`9,349,075` B) | `/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib` | **`51`** live canonical commands, **`38`** honest `rc=2` unimplemented commands; includes real macOS `.app` packaging via `bundle-app` (and `steam-convert <src> --format app`) with APFS CoW cloning (`cp -cR`), embedded forward/export TSVs, offline AOT prewarming (or `--static-aot` linking `.aot.o` into signed `Contents/Frameworks/libaot_*.dylib` with zero `allow-jit`), zero-`*.mtl4a` enforcement, inside-out `codesign`, and `bundle-verify` (verifying paired static AOT symbols in both the main executable and `Frameworks/libaot_*.dylib`); defaults static scans to `x86-decode-ext` packed fast-scan LUTs, and `doctor --repo ..` reports `10 ok, 0 failed/drifted, 1 skipped` (`rc=0`). |
+| `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | `4.2 MiB` (`4,454,871` B) | `/usr/lib/libz.1.dylib`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreFoundation`, `CoreGraphics`, `IOKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Tier-2 live Metal 4 replay (**`60/82`** trace calls), `--shaders`, and `--golden` (Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
 
 ### AOT caching, static `.aot.o` dylibs & macOS `.app` bundling
 
@@ -115,8 +115,8 @@ Build a self-contained macOS `.app` bundle using `port-factory bundle-app` (or `
 - **Deterministic PE bases:** `port-mapper` hints each module's preferred base and, when occupied
   (e.g. inside the dyld shared cache), probes a deterministic FNV-1a-seeded slot in
   `[0x90_0000_0000, 0xF0_0000_0000)` so offline AOT keys match across every run.
-- **Static AOT packaging (`0.0.19` limitation):** `blood build port_runner.main --emit staticlib`
-  currently fails in Blood `0.0.19` because static archives cannot embed `-l`/`-framework` link
+- **Static AOT packaging (`0.0.20` limitation):** `blood build port_runner.main --emit staticlib`
+  currently fails in Blood `0.0.20` because static archives cannot embed `-l`/`-framework` link
   flags. On macOS, `--static-aot` links each `.aot.o` (with `chain_entry_offset = 16`) via
   `xcrun clang -arch arm64 -dynamiclib -Wl,-U,_port_static_aot_register_desc` into signed
   `Contents/Frameworks/libaot_<stem>.dylib`, which `port-runner` `dlopen`s so `__mod_init_func`
@@ -202,7 +202,7 @@ PATH="$HOME/.blood/bin:$PATH" blood test
 ```
 
 - **Never run `blood check`, `blood test`, or `blood load` inside a member directory**
-  (`blood/packages/<name>`). Blood `0.0.19` writes `.blood/store-main/` into the current working
+  (`blood/packages/<name>`). Blood `0.0.20` writes `.blood/store-main/` into the current working
   directory instead of ascending to `blood/.blood/`, leaving a stray `<member>/.blood/` and causing
   cold recompiles. Scope a single package from `blood/` by path (`blood test packages/port-bytes`)
   or unique name (`blood test port_bytes` — prefer the path if a short name collides with a `std`
@@ -224,7 +224,7 @@ PATH="$HOME/.blood/bin:$PATH" blood test
   `*_tests.blood` files.
 - **External `pkg/*` packages are not bundled offline.** `std-store` contains only `std`, `bind`,
   `cli`, and `ws` (offline signature indexes live under `~/.blood/default/share/skill/{std,pkg}.sig`).
-  `blood pkg add <name>` fetches lazily from `anomalyco/blood` tag `v0.0.19` into
+  `blood pkg add <name>` fetches lazily from `anomalyco/blood` tag `v0.0.20` into
   `$XDG_CACHE_HOME/blood/pkgs` (default `~/.cache/blood/pkgs`). Note `core` is reserved
   (`blood_core` is the package name). Reuse `std.hash.{fnv1a, xxh64, crc32c}` and
   `std.compress.{deflate, gzip, zstd}` instead of rewriting them.
@@ -297,7 +297,7 @@ Even for a **local workspace member**, any package that calls into an FFI member
 dependency's `extern service` or build an executable — **while it remains a workspace root**).
 
 - **Non-root FFI-consuming workspace members:** once **any** other workspace member lists `P` in
-  `deps`, Blood `0.0.19` stops treating `P` as a root; if `P`'s tests `provide` a dependency's
+  `deps`, Blood `0.0.20` stops treating `P` as a root; if `P`'s tests `provide` a dependency's
   `extern service` (e.g. `port_guest_mem.GuestMemSys`), `P` must also declare
   `ffi: Ffi { symbols: [] }` (keeps `caps: []`, zero C symbols, zero `libs`/`frameworks`,
   `--emit staticlib`-safe; `test_caps: [.Ffi]` is invalid) **and** be reachable from a workspace
@@ -326,7 +326,7 @@ Package {
 
 ---
 
-## 7. Verified Blood `0.0.19` Systems & FFI Rules
+## 7. Verified Blood `0.0.20` Systems & FFI Rules
 
 1. **Unaligned `Ptr` UB hazard:** `std.ffi.Ptr.read<T>` and `std.ffi.MutPtr.write<T>` emit
    **naturally aligned** LLVM loads/stores (`align 2`, `align 4`, `align 8`), even though ARM64
@@ -394,14 +394,14 @@ Package {
      `libs`), `-framework` (use `frameworks`), `-ObjC`, `-Wl,-dead_strip`,
      `-Wl,-undefined,dynamic_lookup`, `-Wl,-exported_symbols_list,...`.
 
-7. **Security rule (TLS & cryptography):** Blood `0.0.19` warns that `pkg/tls`, `std.crypto`,
+7. **Security rule (TLS & cryptography):** Blood `0.0.20` warns that `pkg/tls`, `std.crypto`,
    BLAKE3 in `std.hash`, and `pkg/{bls,jwt,kzg,merkle,secp256k1}` are **unaudited — never use them
    for Schannel, certificate validation, or any production cryptography**. Back crypto/hashing/TLS
    with Apple `libSystem` (`CommonCrypto`, `arc4random_buf`) and `Security.framework` /
    `Network.framework`.
 
 8. **Missing language features & companion shims (`blood/packages/<name>/native/`):**
-   Blood `0.0.19` does **not** have inline `asm!`, `extern "win64"`, `@repr(C, packed)`
+   Blood `0.0.20` does **not** have inline `asm!`, `extern "win64"`, `@repr(C, packed)`
    (`@repr(C, nopad)` only asserts zero padding during lowering and does **not** pack), `offset_of`,
    `u128`/`i128` primitives (use `pkg/uint` or `std.u64.Wide`), `Atomic.fetch_xor` (use a CAS loop
    or `port_guest_mem`), mutable `static`/`global`/`thread_local`, `const Atomic`, or detached OS
@@ -573,6 +573,13 @@ bytes, `0` collisions; `0x00` is untagged kernel/`SOCKET` handles and `0xFF` is 
 ---
 
 ## 9. Known Caveats & Honest Notes
+
+- **Temporary `v0.0.20` ergonomics (scheduled to be restored in `v0.0.21`):** passing `view Vec<T>`
+  or `view Bytes` directly to a generic expecting `[T]` currently requires `.view_of()` (or a
+  direct method call), and calling a function returning a view into its `str` argument directly on
+  `x ?? ""`, `if`, `match`, or another such call requires binding the intermediate value with `let`
+  first. Local `.blood` caches automatically rebuild for `CACHE_FORMAT = 30` (`OLDEST_CHECKOUT_PIN`
+  is `0.0.20`).
 
 - **`pspc.rs` vs `pspc.blood`:** `crates/port-loader/src/pspc.rs` implements opt-in offline
   PlayStation PC SDK discovery (not a binary cache), whereas

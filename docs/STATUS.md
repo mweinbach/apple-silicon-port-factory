@@ -109,9 +109,9 @@ under [Baseline test health](#3-baseline-test-health).
 | **Audio (`win32-rt/src/audio`, `wwise-audio`)** | Working | Shared-mode WASAPI render + capture (`eCapture`/`eAll` + `IAudioCaptureClient`) on CoreAudio (48 kHz float32, device hotplug/invalidation, Mach RT scheduling, `mmdevapi` `ActivateAudioInterfaceAsync` + `IAudioSessionManager`/`IAudioSessionManager2`/`IAudioSessionControl2`/`ISimpleAudioVolume` + `avrt`, DualSense `PKEY_Device_ContainerId` pairing, deadlock-free parallel tests). `wwise-audio` is decoupled via `AudioDataSource` (`northlight` feature optional), implements Wwise 2022.1 `.bnk`/`.wem` parsing, Vorbis decoding, 3D spatialization, music engine, 21 source/effect DSP plugins, exact `CAkBus::IsMixingBus` pass-through bus folding (resolving bus `1134869537`), continuous fade-in→fade-out handoff, and a real partitioned overlap-add FFT convolver decoding Wwise `00 04 02 00` BFloat16 & `00 04 00 00` Float32 Convolution Reverb IRs (**88/88** lib + **4/4** integration tests). | Real-world virtual-voice threshold edge cases and live multi-game Wwise bank coverage remain ongoing validation targets. |
 | **Factory CLI (`port-factory`)** | Working | `cargo opsdb --` provides ops DB sync/query, Win32 DB sync/audit, `doctor` checks six generated TSVs (five cross-target plus `isa_coverage.tsv` on `aarch64` macOS), validates `compatibility.tsv`, and checks source references and the published catalog counts, PE scanner, `aot-prewarm`, anti-cheat/.NET/shader/app audits, `scaffold-op`, `scaffold-dll`, prototype Rust `aot`/`aot-crate`, VFS resolver, native ARM64 `DepotDownloader` management (`steam-setup`, `steam-scan`, `steam-download` with `--qr`/`--validate`, one-command `steam-port`), [native SwiftUI ASPF.app](OPS_DB.md#aspf-for-macos) via `launcher-app` and a development-only loopback UI via `launcher`, macOS 27+ `.app` bundler (`steam-convert`: release `port-runner` + `dxil-metald` + curated `games/<id>/game.toml` + prewarmed `AotCache` + dependency-checked `Contents/Frameworks/` dylibs + portable Tier-1 `ShaderCache` excluding host `*.mtl4a`; keeps `Contents/Resources/` strictly read-only via `*_FALLBACK*` while routing mutable caches and saves to per-app containers), and `bundles` / `bundle-verify` / `bundle-export` with local signing and deployment checks. | Prototype Rust source transpiler (`aot`/`aot-crate`) targets small C-leaf DLLs (like `zlib1.dll`); large games use `x86-runtime`'s ARM64 block JIT + `.aot` cache (`--max-fns 0`). |
 
-### Experimental Blood `0.0.19` workspace (`blood/`)
+### Experimental Blood `0.0.20` workspace (`blood/`)
 
-An incremental Blood `0.0.19` rewrite workspace lives alongside `crates/` under
+An incremental Blood `0.0.20` rewrite workspace lives alongside `crates/` under
 [`blood/`](../blood/README.md) ([`blood/workspace.blood`](../blood/workspace.blood)). It is tracked
 separately from the Rust `crates/` catalog totals above (`games/`, `macos/ASPF`, and `ios/PortHost`
 remain outside Blood):
@@ -120,7 +120,7 @@ remain outside Blood):
   `.c`/`.h`/`.m`/`.S` files / `20,977` LOC = **`743,054` LOC** total, plus
   `blood/packages/wwise-vorbis/gen_codebooks.py`); `blood check --all-errors` `ok: check`,
   `blood lint` `ok: 0 lint findings`, **`1,565 / 1,565`** `blood test` passing (`0` failed/skipped/refused;
-  `849` executed, `716` cached), `scripts/audit_repo_hygiene.sh` **`[9/9]`** clean (`[7/9]` skipped
+  all `1,565` executed fresh on `v0.0.20` store format `30`), `scripts/audit_repo_hygiene.sh` **`[9/9]`** clean (`[7/9]` skipped
   without `--doctor`), and **`0 High / 0 Med / 0 Low`** open audit findings.
 - **CPU / ISA, JIT & AOT:** Pure-Blood `x86-decode-ext` covers baseline x86-64, x87, SSE–SSE4.2,
   AVX/AVX2/FMA3/F16C/BMI1/2 (all 351 VEX ops wired), EVEX/AVX-512, VEX opmask (`k0..k7`), and
@@ -137,20 +137,20 @@ remain outside Blood):
   is `false`. Offline prewarm uses baseline `x86_jit` (so `x86_jit_ext` packed-SSE/atomic/IC blocks
   fall back to `x86_interp` under `--aot-only` or compile lazily under `--jit`).
 - **3 standalone ARM64 binaries** (`--release --opt 3 --lto thin`): `port-runner 0.2.0 (blood)`
-  (`13.4 MiB` / `14,038,261` B; all **40** non-base `win32-*` packages wired incl. `D3D12`
+  (`13.4 MiB` / `14,038,259` B; all **40** non-base `win32-*` packages wired incl. `D3D12`
   `Device1–9`, `CreateQueryHeap`, DXGI swapchain back-buffer sharing, live CoreAudio WASAPI
   `IAudioClient{,2,3}` / `IAudioSessionManager{,2}` / `IAudioSessionControl{,2}`, `win32-window`
   AppKit/`CAMetalLayer` host, shared `MTLLibrary` `StageCache` + Tier-2 `MTL4Archive` disk cache,
   MSVC SEH/FH4 unwind dispatch, offline `--prewarm-aot` / `--emit-static-o` / `--aot-only`, signed
   `Contents/Frameworks/libaot_*.dylib` static descriptor loading via `_port_static_aot_register_desc`,
   and `.app` bundle auto-discovery via `_NSGetExecutablePath` with read-only bundle containment and
-  per-app container isolation), `port-factory 0.1.0 (blood)` (`8.9 MiB` / `9,349,077` B; `51` live /
+  per-app container isolation), `port-factory 0.1.0 (blood)` (`8.9 MiB` / `9,349,075` B; `51` live /
   `38` honest `rc=2` commands; `bundle-app` and `steam-convert <src> --format app` for APFS CoW
   macOS `.app` bundling, offline AOT or `--static-aot` dylib linking, zero-`*.mtl4a` check,
   inside-out `codesign`, and `bundle-verify`; `doctor --repo .` `10 ok, 0 failed/drifted, 1 skipped`),
-  and `d3d12-replay 0.2.0` (`4.2 MiB` / `4,454,873` B; Tier-2 Metal 4 replay `60/82` trace calls,
+  and `d3d12-replay 0.2.0` (`4.2 MiB` / `4,454,871` B; Tier-2 Metal 4 replay `60/82` trace calls,
   `--shaders`, `--golden` via Apple `CommonCrypto` `CC_SHA256`). Note: `blood build --emit staticlib`
-  rejects packages with `-l`/`-framework` flags in `0.0.19`, so macOS static AOT uses signed
+  rejects packages with `-l`/`-framework` flags in `0.0.20`, so macOS static AOT uses signed
   `Contents/Frameworks/libaot_*.dylib` rather than a single static-linked `libport_runner.a` (iOS
   single-binary static linkage remains gated on `staticlib` framework passthrough).
 - **Guest, shader, `.app` bundle & Metal 4 status:** **`10 / 10`** unmodified
