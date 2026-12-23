@@ -567,7 +567,7 @@ test "synthetic PE32+ hardware SIGSEGV is caught cleanly by port_signals fault t
         let drive_c = std.path.join(tmp.path(), "drive_c")
         std.sys.Fs.write(pe_path, pe_bytes)?
 
-        let out = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv {})
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c, "--no-jit"], RunnerEnv {})
         assert out.exit_code == EXIT_FAULT
         assert out.stderr.contains("FAULT")
     }
@@ -600,15 +600,14 @@ test "run_args handles help, version, usage error, report-json, and mapper share
 
         // Verify ImageMapper shared-DLL export catalogs (`advapi32` = 4+21, `kernelbase` = 191+19)
         // and `_fmode` DataPtr resolution through `resolve_export`.
-        let crt = win32_crt.CrtState.default_state()?
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.strict_builtin_data_rva = true
+        let mapper = port_mapper.ImageMapper.new(move mcfg, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = (try mapper.unload_all()).is_ok() }
+        let crt = create_crt_state_above_arena(mapper.placement_arena_range(), ["app.exe"], [])?
         defer crt.destroy()
         let fmode_va = crt.fmode_va()
-        let reg = win32_abi_core.DllRegistry.new()
-        let _ = register_builtin_bands_with_msvcp(mut reg, fmode_va, 0u64)?
-        let mcfg = port_mapper.MapperConfig.default()
-        mcfg.strict_builtin_data_rva = false
-        let mapper = port_mapper.ImageMapper.new(move mcfg, port_manifest.dll_map.DllRoutingTable.new(), move reg)?
-        defer { let _ = (try mapper.unload_all()).is_ok() }
+        let _ = register_builtin_bands_with_msvcp(mut mapper.registry, fmode_va, 0u64)?
         register_mapper_builtin_exports_with_msvcp(mut mapper, fmode_va, 0u64)
 
         let adv_idx = mapper.load_builtin("advapi32.dll")?
@@ -862,7 +861,7 @@ test "mid-burst SIGSEGV preserves exact faulting RIP, registers, and step count"
         let drive_c = std.path.join(tmp.path(), "drive_c")
         std.sys.Fs.write(pe_path, pe_bytes)?
 
-        let out = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv {})
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c, "--no-jit"], RunnerEnv {})
         assert out.exit_code == EXIT_FAULT
         assert out.steps == 3u64
         assert out.stderr.contains("1007")
@@ -1185,7 +1184,7 @@ test "synthetic PE32+ XMM0 dispatch (sqrt and VarI4FromR8) works in interp and -
         let drive_c = std.path.join(tmp.path(), "drive_c")
         std.sys.Fs.write(pe_path, pe_bytes)?
 
-        let out_interp = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone()], RunnerEnv {})
+        let out_interp = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone(), "--no-jit"], RunnerEnv {})
         assert out_interp.exit_code == 9u8
         assert out_interp.host_calls >= 3u64
 
@@ -1283,5 +1282,473 @@ test "prewarm-aot and aot-only round-trip on synthetic PE" {
         assert run.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
         assert run.stderr.contains("cached=0")
         assert run.stderr.contains("aot_hits=1")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Wave 2 integration regression tests
+// ---------------------------------------------------------------------------
+
+test "PORT_AOT=0|1|2, --interp, help doc text, and static AOT stem disambiguation" {
+    assert parse_env_aot_mode("0") == .Some(0u8)
+    assert parse_env_aot_mode("false") == .Some(0u8)
+    assert parse_env_aot_mode("1") == .Some(1u8)
+    assert parse_env_aot_mode("true") == .Some(1u8)
+    assert parse_env_aot_mode("2") == .Some(2u8)
+    assert parse_env_aot_mode(" 2 ") == .Some(2u8)
+    assert parse_env_aot_mode("3").is_none()
+    assert parse_env_aot_mode("bogus").is_none()
+
+    let .Run(cfg_interp) = parse_args(["--pe", "a.exe", "--interp"])? else {
+        assert false
+        return
+    }
+    assert cfg_interp.jit == .Some(false)
+    let help = format_help()
+    assert help.contains("4,000,000")
+    assert !help.contains("1,000,000")
+    assert help.contains("PORT_CHILD_PROCESS")
+    assert help.contains("--interp")
+
+    let used: Set<str> = Set.new()
+    let s1 = unique_static_aot_stem("foo bar.dll", 0u64, mut used)
+    let s2 = unique_static_aot_stem("foo+bar.dll", 3u64, mut used)
+    let s3 = unique_static_aot_stem("foo?bar.dll", 3u64, mut used)
+    assert s1 == "foo_bar.dll"
+    assert s2 == "foo_bar.dll_3"
+    assert s3 == "foo_bar.dll_4"
+}
+
+test "build_ops_report counts WineStub entries separately from unresolved_list" {
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("kernel32.dll", .Name("OkApi"), .FnPtr(BAND_KERNEL32_BASE))
+    reg.register_export("sechost.dll", .Name("StubApi"), .WineStub {
+        module: "sechost"
+        key: .Name("StubApi")
+        syscall: false
+    })
+    let (pe_bytes, _) = build_synthetic_pe(
+        [0xC3u8],
+        [
+            ("kernel32.dll", ["OkApi"]),
+            ("sechost.dll", ["StubApi"]),
+            ("kernel32.dll", ["MissingApi"]),
+        ],
+        [],
+    )
+    let (rep, unres_n) = build_ops_report("wine.exe", pe_bytes.view_of(), reg)
+    assert unres_n == 1u64
+    assert rep.contains("1/3 resolved (1 wine stubs, 1 unresolved)")
+    assert rep.contains("MissingApi")
+    assert !rep.contains("unresolved: sechost.dll!StubApi")
+}
+
+test "load_dll routing precedence honors builtins and TSV DLLs before disk unless overridden" {
+    let reg = win32_abi_core.DllRegistry.new()
+    let tsv: Set<str> = Set.new()
+    collect_tsv_dlls_from_str(
+        "module\tsymbol\tordinal\troute\ttarget\nsechost.dll\tFoo\t-\tstub\t=\nWIN32U.DLL\tBar\t-\tstub\t=\n",
+        reg,
+        mut tsv,
+    )
+    collect_tsv_dlls_from_str(
+        "dll\tsymbol\tordinal\ttarget_dll\ttarget_key\nmsvcr120_app.dll\tmalloc\t-\tucrtbase.dll\tmalloc\n",
+        reg,
+        mut tsv,
+    )
+    let rt_def = port_manifest.dll_map.DllRoutingTable.new()
+    assert resolve_load_dll_plan(rt_def, "d3d12.dll", tsv, false) is .Some((_, .BuiltinFirst { target: "d3d12.dll", .. }))
+    assert resolve_load_dll_plan(rt_def, "DXGI.DLL", tsv, false) is .Some((_, .BuiltinFirst { target: "dxgi.dll", .. }))
+    assert resolve_load_dll_plan(rt_def, "sechost.dll", tsv, false) is .Some((_, .BuiltinFirst { target: "sechost.dll", .. }))
+    assert resolve_load_dll_plan(rt_def, "win32u.dll", tsv, false) is .Some((_, .BuiltinFirst { target: "win32u.dll", .. }))
+    assert resolve_load_dll_plan(rt_def, "msvcr120_app.dll", tsv, false) is .Some((_, .BuiltinFirst { target: "msvcr120_app.dll", .. }))
+    assert resolve_load_dll_plan(rt_def, "custom_game.dll", tsv, false) is .Some((_, .DiskOnly { disk_name: "custom_game.dll" }))
+
+    let rt_ovr = port_manifest.dll_map.DllRoutingTable.from_legacy_override_spec(
+        .Some("!d3d12.dll,dxgi.dll=guest-only,sechost.dll=disabled"),
+    )
+    assert resolve_load_dll_plan(rt_ovr, "d3d12.dll", tsv, false) is .Some((_, .DiskFirst { disk_name: "d3d12.dll", builtin_fallback: .Some("d3d12.dll") }))
+    assert resolve_load_dll_plan(rt_ovr, "dxgi.dll", tsv, false) is .Some((_, .DiskOnly { disk_name: "dxgi.dll" }))
+    assert resolve_load_dll_plan(rt_ovr, "sechost.dll", tsv, false) is .Some((_, .Disabled))
+
+    let rt_off = port_manifest.dll_map.DllRoutingTable.from_legacy_override_spec(.Some("0"))
+    assert resolve_load_dll_plan(rt_off, "d3d12.dll", tsv, false) is .Some((_, .DiskFirst { .. }))
+
+    assert win_path_to_nt_path("C:\\Game\\app.exe", "app.exe") == "\\Device\\HarddiskVolume1\\Game\\app.exe"
+    assert win_path_to_nt_path("D:\\Data\\x.dll", "x.dll") == "\\??\\D:\\Data\\x.dll"
+}
+
+test "ensure_hook_buffer_meta retires old buffer on growth without freeing it until destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = host_page_bytes()
+        let lim = RunLimits.new(.None, .None, 0u64)
+        let meta = make_empty_meta(0u64, 0u64, 0u64, "C:\\Game", [], false, true, false, false, lim)
+        meta.hook_vas.push(0x2000u64)
+        meta.hook_vas.push(0x1000u64)
+        meta.hook_dirty = true
+        let (va1, len1) = ensure_hook_buffer_meta(mut meta, ps)
+        assert va1 != 0u64 && len1 == 2u64
+        assert meta.retired_hook_bufs.is_empty()
+        let bytes1 = meta.hook_buf_bytes
+        assert port_guest_mem.rd_u64(va1)? == 0x1000u64
+        assert port_guest_mem.rd_u64(va1 + 8u64)? == 0x2000u64
+
+        // Grow past `bytes1` to force reallocation.
+        let extra = (bytes1 / 8u64) + 16u64
+        for i in 0u64..extra {
+            meta.hook_vas.push(0x10000u64 + i * 16u64)
+        }
+        meta.hook_dirty = true
+        let (va2, len2) = ensure_hook_buffer_meta(mut meta, ps)
+        assert va2 != 0u64 && va2 != va1
+        assert len2 == 2u64 + extra
+        assert meta.retired_hook_bufs.len() == 1u64
+        assert meta.retired_hook_bufs[0] == (va1, bytes1)
+        // Old retired buffer must still be readable (no UAF for concurrent readers).
+        assert port_guest_mem.rd_u64(va1)? == 0x1000u64
+
+        free_hook_buffers_meta(mut meta)
+        assert meta.retired_hook_bufs.is_empty()
+        assert meta.hook_buf_va == 0u64
+        assert meta.hook_buf_bytes == 0u64
+    }
+}
+
+test "static AOT v7 descriptor validates version, codegen_hash, module_name, packed insns, and 512B hook span" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = host_page_bytes()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        let desc = page
+        let entries = page + 0x200u64
+        let name_va = page + 0x400u64
+        write_bounded_cstr(name_va, "Demo.DLL", 64u64)
+        // Intentionally use an unmapped `code_base` sentinel (never dereferenced when
+        // `insn_count != 0` is packed into `StaticAotEntry.flags`).
+        let fake_code_base: u64 = 0xDEAD_0000_0000u64
+
+        let key = aot_format.AotKey.new(
+            [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64],
+            0x1_4000_0000u64,
+            0x3000u64,
+            0xCAFE_BABE_1234_5678u64,
+            0x99u64,
+        )
+        port_guest_mem.GuestMemSys.zero(desc, factory_bundle.STATIC_AOT_DESC_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_MAGIC, factory_bundle.STATIC_AOT_DESC_MAGIC)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_VERSION, factory_bundle.STATIC_AOT_DESC_VERSION_V6)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_KNOBS, key.knobs)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_BASE, key.image_base)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_SIZE, key.image_size)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_HASH0, key.image_hash[0])
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_HASH1, key.image_hash[1])
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_CODE_BASE, fake_code_base)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_CODE_LEN, 0x200u32)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_EMITTED_BLOCKS, 2u32)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_ENTRIES, entries)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_MODULE_NAME, name_va)
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_LO, key.codegen_hash)
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_HI, 0u64)
+
+        // Entry 0: rva=0x1000, coff=0, packed guest_bytes=24, insns=5.
+        let f0 = (24u32 << factory_bundle.STATIC_AOT_ENTRY_GUEST_BYTES_SHIFT)
+            | (5u32 << factory_bundle.STATIC_AOT_ENTRY_INSNS_SHIFT)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 0u64, 0x1000u32)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 8u64, f0)
+        // Entry 1: rva=0x2000, coff=0x40, packed guest_bytes=0 (uses 512B fallback span), insns=3.
+        let f1 = 3u32 << factory_bundle.STATIC_AOT_ENTRY_INSNS_SHIFT
+        port_guest_mem.GuestMemSys.wr_u32(entries + 12u64, 0x2000u32)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 16u64, 0x40u32)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 20u64, f1)
+
+        // v6 must be rejected.
+        assert try_read_static_aot_desc_blocks(desc, "demo.dll", key, 0u64, []).is_none()
+
+        // Upgrade to v7; wrong module_name and wrong codegen_hash_lo/hi rejected.
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_VERSION, factory_bundle.STATIC_AOT_DESC_VERSION)
+        assert try_read_static_aot_desc_blocks(desc, "other.dll", key, 0u64, []).is_none()
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_LO, 0u64)
+        assert try_read_static_aot_desc_blocks(desc, "demo.dll", key, 0u64, []).is_none()
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_LO, key.codegen_hash)
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_HI, 1u64)
+        assert try_read_static_aot_desc_blocks(desc, "demo.dll", key, 0u64, []).is_none()
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_HI, 0u64)
+
+        // Hook at 0x2000 + 300 skips entry 1 (512B fallback span) without touching entry 0 (24B span).
+        let hooks: [u64; 1] = [0x1_4000_2000u64 + 300u64]
+        let .Some(items) = try_read_static_aot_desc_blocks(desc, "demo.dll", key, 0u64, hooks) else {
+            assert false
+            return
+        }
+        assert items.len() == 1u64
+        assert items[0].0 == 0x1_4000_1000u64
+        assert items[0].1.insn_count == 5u32
+        assert items[0].1.guest_bytes == 24u32
+        assert items[0].1.chain_addr == fake_code_base + factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET.to_u64()
+    }
+}
+
+test "PORT_CHILD_PROCESS=1 disables disk AOT reads and skips prewarm writes" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        RunnerSyms,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-child-aot-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let code: Vec<u8> = [0xB9u8, 7u8, 0u8, 0u8, 0u8, 0xFFu8, 0x15u8]
+        push_u32_le(mut code, TEST_IAT_RVA - 0x100Bu32)
+        code.push(0xCCu8)
+        let (pe_bytes, _) = build_synthetic_pe(code.view_of(), [("kernel32.dll", ["ExitProcess"])], [])
+        let pe_path = std.path.join(tmp.path(), "child.exe")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        let aot_dir = std.path.join(tmp.path(), "aot")
+        let child_aot_dir = std.path.join(tmp.path(), "child_aot")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+
+        let skip_pre = run_args(
+            ["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", child_aot_dir.clone()],
+            RunnerEnv { child_process: true },
+        )
+        assert skip_pre.exit_code == 0u8
+        assert !std.sys.Fs.exists(child_aot_dir)?
+
+        let pre = run_args(["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()], RunnerEnv {})
+        assert pre.exit_code == 0u8
+
+        let child_run = run_args(
+            ["--pe", pe_path, "--drive-c", drive_c, "--aot-only", "-v"],
+            RunnerEnv { aot_dir: .Some(aot_dir), child_process: true },
+        )
+        assert child_run.exit_code == 7u8
+        assert child_run.stderr.contains("disk=0")
+        assert child_run.stderr.contains("aot_hits=0")
+    }
+}
+
+test "secur32/sspicli SSPI mirrors, uxtheme #17 removal, strict builtin data RVA, and missing TSV warning" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+    } {
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.strict_builtin_data_rva = true
+        mcfg.stub_arch = .Arm64Dispatch
+        let mapper = port_mapper.ImageMapper.new(move mcfg, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = (try mapper.unload_all()).is_ok() }
+        let pa_range = mapper.placement_arena_range()
+        let crt = create_crt_state_above_arena(pa_range, ["app.exe"], [])?
+        defer crt.destroy()
+        let msvcp = create_msvcp_state_above_arena(pa_range)?
+        defer msvcp.destroy()
+        let fmode_va = crt.fmode_va()
+        let brt_va = msvcp.byte_reverse_table()
+        let _ = register_builtin_bands_with_msvcp(mut mapper.registry, fmode_va, brt_va)?
+        register_mapper_builtin_exports_with_msvcp(mut mapper, fmode_va, brt_va)
+
+        // All 4 data-bearing builtin DLLs must load cleanly with `strict_builtin_data_rva = true`.
+        let u_idx = mapper.load_builtin("ucrtbase.dll")?
+        assert mapper.resolve_export(mapper.modules()[u_idx].base, .Name("_fmode"))? == .Some(fmode_va)
+        let m_idx = mapper.load_builtin("msvcrt.dll")?
+        assert mapper.resolve_export(mapper.modules()[m_idx].base, .Name("_fmode"))? == .Some(fmode_va)
+        let c_idx = mapper.load_builtin("concrt140.dll")?
+        assert mapper.resolve_export(mapper.modules()[c_idx].base, .Name(win32_msvcp.CONCRT_BYTE_REVERSE_TABLE_SYMBOL))? == .Some(brt_va)
+        let cv_idx = mapper.load_builtin("msvcp140_codecvt_ids.dll")?
+        for ci in 0u64..win32_msvcp.CODECVT_ID_COUNT {
+            let expected = brt_va + win32_msvcp.CODECVT_ID_OFFSET + ci * win32_msvcp.CODECVT_ID_STRIDE
+            assert mapper.resolve_export(mapper.modules()[cv_idx].base, .Name(win32_msvcp.CODECVT_ID_SYMBOLS[ci]))? == .Some(expected)
+        }
+
+        // `secur32.dll` and `sspicli.dll` PE EATs mirror all 28 Schannel SSPI exports.
+        let s_idx = mapper.load_builtin("secur32.dll")?
+        let sp_idx = mapper.load_builtin("sspicli.dll")?
+        let s_base = mapper.modules()[s_idx].base
+        let sp_base = mapper.modules()[sp_idx].base
+        for i in 0u64..win32_crypt_extra.SCHANNEL_SSPI_EXPORT_COUNT {
+            let sym = win32_crypt_extra.EXPORT_NAMES[win32_crypt_extra.SCHANNEL_SSPI_FIRST_INDEX + i]
+            assert mapper.resolve_export(s_base, .Name(sym.clone()))?.is_some()
+            assert mapper.resolve_export(sp_base, .Name(sym))?.is_some()
+        }
+
+        // `uxtheme.dll!#17` is no longer hardcoded to `TRAP_HANDLER_VA` in the PE EAT;
+        // it remains a `WineStub` in `DllRegistry`.
+        let ux_idx = mapper.load_builtin(win32_shell_misc.DLL_UXTHEME)?
+        assert mapper.resolve_export(mapper.modules()[ux_idx].base, .Ordinal(win32_shell_misc.ORD_UXTHEME_NONAME_17))?.is_none()
+        assert (try mapper.registry.resolve_ordinal(win32_shell_misc.DLL_UXTHEME, win32_shell_misc.ORD_UXTHEME_NONAME_17)) is .Ok(.WineStub { .. })
+
+        // Missing TSV warning fires loudly when explicit `repo_root` is set without TSVs.
+        let empty_dir = std.r#test.TempDir.with_prefix("pr-notsv-")?
+        defer { let _ = (try empty_dir.close()).is_ok() }
+        let (ret_pe, _) = build_synthetic_pe([0xC3u8], [], [])
+        let ret_path = std.path.join(empty_dir.path(), "ret.exe")
+        let dc_path = std.path.join(empty_dir.path(), "dc")
+        std.sys.Fs.write(ret_path, ret_pe)?
+        let warn_out = run_args(
+            ["--pe", ret_path, "--drive-c", dc_path, "--no-run"],
+            RunnerEnv { repo_root: .Some(empty_dir.path().clone()) },
+        )
+        assert warn_out.exit_code == EXIT_OK
+        assert warn_out.stderr.contains("versioned_forwards.tsv")
+        assert warn_out.stderr.contains("wine12_exports.tsv")
+    }
+}
+
+test "fast-leaf kernel32 covers GetLastError, SetLastError, GetCurrentProcessId, TlsGetValue, TlsSetValue" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = host_page_bytes()
+        let teb = port_guest_mem.vm_alloc(0u64, std.num.max(ps, 0x2000u64), port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(teb, std.num.max(ps, 0x2000u64))).is_ok() }
+        port_guest_mem.GuestMemSys.zero(teb, 0x2000u64)
+        port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_PROCESS, 0x1234u64)
+        let prev_teb = win32_rt_base.tls_get_teb()
+        let prev_err = win32_rt_base.tls_get_last_error()
+        win32_rt_base.tls_set_teb(teb)
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            win32_rt_base.tls_set_last_error(prev_err)
+        }
+
+        assert is_fast_leaf_k32_id(win32_kernel32.EXP_TLS_GET_VALUE)
+        assert is_fast_leaf_k32_id(win32_kernel32.EXP_TLS_SET_VALUE)
+        assert is_fast_leaf_k32_id(win32_kernel32.EXP_GET_LAST_ERROR)
+        assert is_fast_leaf_k32_id(win32_kernel32.EXP_SET_LAST_ERROR)
+        assert is_fast_leaf_k32_id(win32_kernel32.EXP_GET_CURRENT_THREAD_ID)
+        assert is_fast_leaf_k32_id(win32_kernel32.EXP_GET_CURRENT_PROCESS_ID)
+
+        assert try_fast_leaf_k32(win32_kernel32.EXP_SET_LAST_ERROR, 77u64, 0u64, 0u64, false) == .Some(0u64)
+        assert try_fast_leaf_k32(win32_kernel32.EXP_GET_LAST_ERROR, 0u64, 0u64, 0u64, false) == .Some(77u64)
+        assert try_fast_leaf_k32(win32_kernel32.EXP_GET_CURRENT_PROCESS_ID, 0u64, 0u64, 0u64, false) == .Some(0x1234u64)
+
+        // Unallocated TLS slot and unregistered TEB fall back to slow path (`.None`).
+        assert try_fast_leaf_k32(win32_kernel32.EXP_TLS_GET_VALUE, 3u64, 0u64, 0u64, true).is_none()
+        let mask = 1u64 << 3u64
+        assert try_fast_leaf_k32(win32_kernel32.EXP_TLS_SET_VALUE, 3u64, 0xABCDu64, mask, false).is_none()
+        assert try_fast_leaf_k32(win32_kernel32.EXP_TLS_SET_VALUE, 3u64, 0xABCDu64, mask, true) == .Some(1u64)
+        assert try_fast_leaf_k32(win32_kernel32.EXP_TLS_GET_VALUE, 3u64, 0u64, mask, true) == .Some(0xABCDu64)
+        // `TlsGetValue` clears LastError to `ERROR_SUCCESS` (0).
+        assert win32_rt_base.tls_get_last_error() == 0u32
+    }
+}
+
+test "DONT_RESOLVE_DLL_REFERENCES skips DllMain and builtin d3d12 beats bundled disk d3d12" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-dllprec-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let game = std.path.join(tmp.path(), "game")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        std.sys.Fs.make_dir_all(game)?
+
+        // A DLL whose `DllMain` returns FALSE (0): `xor eax, eax; ret`.
+        let (fail_dll, _) = build_synthetic_pe([0x31u8, 0xC0u8, 0xC3u8], [], [])
+        wr16(mut fail_dll, 0x84u64 + 18u64, 0x2022u16)
+        std.sys.Fs.write(std.path.join(game, "failinit.dll"), fail_dll)?
+
+        // A bundled `d3d12.dll` with invalid PE bytes: builtin precedence must ignore it,
+        // while `!d3d12.dll` routing fails trying to parse the disk file (Wait: falls back to builtin on Guest).
+        // Use `guest-only` to prove the disk file is chosen when explicitly configured.
+        std.sys.Fs.write(std.path.join(game, "d3d12.dll"), [0x00u8, 0x01u8, 0x02u8, 0x03u8])?
+
+        let ro: Vec<u8> = []
+        let r_d3d = append_rodata_cstr(mut ro, "d3d12.dll")
+        let r_fi = append_rodata_cstr(mut ro, "failinit.dll")
+        let code: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x28u8] // sub rsp, 0x28
+        // LoadLibraryA("d3d12.dll") -> IAT[0]
+        emit_loadlib_check(mut code, r_d3d, TEST_IAT_RVA, true, 1u8)
+        // LoadLibraryExA("failinit.dll", NULL, DONT_RESOLVE_DLL_REFERENCES=1) -> IAT[1]
+        let n1 = TEST_TEXT_RVA + code.len().to_u32() + 7u32
+        code.push(0x48u8)
+        code.push(0x8Du8)
+        code.push(0x0Du8)
+        push_u32_le(mut code, r_fi - n1)
+        code.push(0x31u8)
+        code.push(0xD2u8) // xor edx, edx
+        code.push(0x41u8)
+        code.push(0xB8u8)
+        push_u32_le(mut code, DONT_RESOLVE_DLL_REFERENCES) // mov r8d, 1
+        let n2 = TEST_TEXT_RVA + code.len().to_u32() + 6u32
+        code.push(0xFFu8)
+        code.push(0x15u8)
+        push_u32_le(mut code, (TEST_IAT_RVA + 8u32) - n2)
+        // test rax, rax; jnz ok; mov eax, 2; add rsp, 0x28; ret
+        code.push(0x48u8)
+        code.push(0x85u8)
+        code.push(0xC0u8)
+        code.push(0x75u8)
+        code.push(10u8)
+        code.push(0x48u8)
+        code.push(0x83u8)
+        code.push(0xC4u8)
+        code.push(0x28u8)
+        code.push(0xB8u8)
+        push_u32_le(mut code, 2u32)
+        code.push(0xC3u8)
+        code.push(0x48u8)
+        code.push(0x83u8)
+        code.push(0xC4u8)
+        code.push(0x28u8)
+        code.push(0x31u8)
+        code.push(0xC0u8)
+        code.push(0xC3u8)
+
+        let (pe, _) = build_synthetic_pe(
+            code.view_of(),
+            [("kernel32.dll", ["LoadLibraryA", "LoadLibraryExA"])],
+            ro.view_of(),
+        )
+        let pe_path = std.path.join(game, "prec.exe")
+        std.sys.Fs.write(pe_path, pe)?
+
+        let out_def = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone()], RunnerEnv {})
+        assert out_def.exit_code == 0u8
+
+        // With `d3d12.dll=guest-only`, `LoadLibraryA("d3d12.dll")` tries the invalid disk bytes and fails (exit 1).
+        let out_guest = run_args(
+            ["--pe", pe_path, "--drive-c", drive_c],
+            RunnerEnv { builtin_overrides: .Some("d3d12.dll=guest-only") },
+        )
+        assert out_guest.exit_code == 1u8
     }
 }

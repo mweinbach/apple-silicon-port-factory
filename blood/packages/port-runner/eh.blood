@@ -286,6 +286,27 @@ priv fn dispatch_guest_exception(
         set_thread_active_rsp(h, prev_rsp)
     }
 
+    // Mirror `ntdll!KiUserExceptionDispatcher`: invoke `Wow64PrepareForException`
+    // before walking frame-based SEH handlers when the `.mrdata` slot is populated.
+    let wow64_slot = std.sync.Shared.with_mutex(h.meta) { mut m => m.wow64_prepare_slot }
+    if wow64_slot is .Some(slot_va) && slot_va != 0u64 {
+        let prep_va = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+        if prep_va != 0u64 {
+            match invoke_guest_callback_eh(h, prep_va, exc_va, orig_ctx_va, 0u64, 0u64) {
+                .Unwind { target } => return .Stop(.Unwind { target })
+                .Stopped { stop } => return .Stop(stop)
+                .Returned { .. } => {
+                    if (try x86_eh.read_context_raw(orig_ctx_va)) is .Ok(updated_ctx) {
+                        orig_ctx = updated_ctx
+                    }
+                    if (try x86_eh.read_exception_record_raw(exc_va)) is .Ok(updated_exc) {
+                        exc = updated_exc
+                    }
+                }
+            }
+        }
+    }
+
     let walk_ctx = orig_ctx
     let trace_frames: Vec<str> = []
     let steps: u64 = 0u64

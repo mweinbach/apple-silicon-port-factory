@@ -7,11 +7,13 @@
 /// exact runtime `JitOptions` contract and reuse `x86_aot_cache` + `factory_bundle`.
 namespace port_runner
 
-priv const AOT_STORE_MAX_BYTES: u64 = 1024u64 << 20
+/// Total `.aot` file ceiling (2048 MiB, code + metadata tables).
+priv const AOT_STORE_MAX_BYTES: u64 = x86_aot_cache.DEFAULT_MAX_AOT_BYTES
 priv const AOT_UNBOUNDED_MAX_BLOCKS: u64 = 4_000_000u64
-priv const AOT_DEFAULT_MAX_HOST_BYTES: u64 = 1024u64 << 20
+/// Code-only host ceiling (1024 MiB), kept separate from `AOT_STORE_MAX_BYTES`.
+priv const AOT_DEFAULT_MAX_HOST_BYTES: u64 = x86_aot_cache.DEFAULT_MAX_AOT_CODE_BYTES
 
-/// Static AOT v6 descriptor field offsets (`factory_bundle/static_aot.blood`).
+/// Static AOT v7 descriptor field offsets (`factory_bundle/static_aot.blood`, 136 bytes).
 priv const SAOT_OFF_MAGIC: u64 = 0u64
 priv const SAOT_OFF_VERSION: u64 = 4u64
 priv const SAOT_OFF_KNOBS: u64 = 8u64
@@ -24,23 +26,16 @@ priv const SAOT_OFF_CODE_LEN: u64 = 56u64
 priv const SAOT_OFF_EMITTED_BLOCKS: u64 = 72u64
 priv const SAOT_OFF_ROUTE_COUNT: u64 = 76u64
 priv const SAOT_OFF_ENTRIES: u64 = 80u64
+priv const SAOT_OFF_MODULE_NAME: u64 = 88u64
 priv const SAOT_OFF_GOT_COUNT: u64 = 112u64
-priv const SAOT_ENTRY_STRIDE: u64 = 12u64
-
-/// Canonical `x86_jit.JitOptions` used for both offline prewarm and runtime AOT
-/// lookup, matching `x86_jit_exec.JitExecState.new_tuned`.
-priv fn runner_aot_jit_opts() -> x86_jit.JitOptions {
-    let opts = x86_jit.JitOptions.default()
-    opts.hw_fpcr = true
-    opts.gs_teb = true
-    opts
-}
+priv const SAOT_ENTRY_STRIDE: u64 = factory_bundle.STATIC_AOT_ENTRY_BYTES
+priv const SAOT_FALLBACK_HOOK_SPAN: u32 = 512u32
 
 /// Build `x86_aot_cache.PrewarmOptions` tuned for `port-runner`.
-/// `max_blocks == 0` selects `AOT_UNBOUNDED_MAX_BLOCKS` (`1_000_000`).
+/// `max_blocks == 0` selects `AOT_UNBOUNDED_MAX_BLOCKS` (`4_000_000`).
 priv fn runner_prewarm_opts(max_blocks_opt: Option<u64>) -> x86_aot_cache.PrewarmOptions {
     let opts = x86_aot_cache.PrewarmOptions.default()
-    opts.jit = runner_aot_jit_opts()
+    opts.jit = x86_aot_cache.runner_aot_jit_opts()
     let cap_blocks = match max_blocks_opt {
         .Some(0u64) => AOT_UNBOUNDED_MAX_BLOCKS
         .Some(n) => n
@@ -70,6 +65,33 @@ priv fn sanitize_static_aot_stem(module_name: str) -> str {
     }
     let out = b.finish()
     if out.is_empty() { "module" } else { out }
+}
+
+/// Disambiguate colliding sanitized `.aot.o` stems by appending `_<idx>`.
+priv fn unique_static_aot_stem(module_name: str, idx: u64, mut used: Set<str>) -> str {
+    let base = sanitize_static_aot_stem(module_name)
+    if used.insert(base.clone()) {
+        return base
+    }
+    let suffix = idx
+    loop {
+        let cand = "${base}_$suffix"
+        if used.insert(cand.clone()) {
+            return cand
+        }
+        suffix += 1u64
+    }
+}
+
+priv fn collect_mapper_hook_vas(mapper: port_mapper.ImageMapper) -> Vec<u64> {
+    let out = all_dispatch_vas()
+    let tt = mapper.thunk_table()
+    for i in 0u64..tt.len() {
+        if tt.get_slot(i.to_u32()) is .Some(d) {
+            out.push(d.va)
+        }
+    }
+    out
 }
 
 priv fn parse_static_platform(raw: Option<str>) -> Result<factory_bundle.Platform, str> {
@@ -132,17 +154,15 @@ pub fn is_path_same_or_inside(root: str, candidate: str) -> bool needs { std.sys
     }
 }
 
-/// Offline-prewarm every non-builtin mapped module in `mapper` into `aot_dir`
-/// (`<name>-<id>.aot` v9 files via `x86_aot_cache.AotStore`).
+/// Offline-prewarm every non-builtin mapped module in `mapper` (using live
+/// mapped, relocated PE bytes) into `aot_dir` (`<name>-<id>.aot` v9 files via
+/// `x86_aot_cache.AotStore`), evicting stale cache entries for the same image.
 priv fn prewarm_mapped_modules(
     mapper: port_mapper.ImageMapper,
-    exe_name_lower: str,
-    exe_bytes: [u8],
-    search_dirs: [str],
     aot_dir: str,
     max_blocks_opt: Option<u64>,
     verbose: bool,
-) -> (u8, str) needs { std.sys.Fs, OutputSink } {
+) -> (u8, str) needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
     let store = match (try x86_aot_cache.AotStore.with_limit(aot_dir, AOT_STORE_MAX_BYTES)) {
         .Ok(s) => s
         .Err(e) => {
@@ -159,27 +179,20 @@ priv fn prewarm_mapped_modules(
 
     for i in 0u64..mods.len() {
         let lm = mods[i]
-        if lm.is_builtin || lm.force_empty || lm.exec_ranges.is_empty() {
+        if lm.is_builtin || lm.force_empty || lm.exec_rva_ranges().is_empty() {
             continue
         }
-        let is_main = port_manifest.to_ascii_lower(lm.name) == exe_name_lower
-        let mod_name = port_manifest.to_ascii_lower(lm.name)
-        let owned_buf: Option<Vec<u8>> = if is_main {
-            .None
-        } else {
-            read_guest_dll_bytes(search_dirs, lm.name)
-        }
-        let bytes_res: Result<x86_aot_cache.PrewarmResult, x86_aot_cache.AotCacheError> = if is_main {
-            try x86_aot_cache.prewarm_pe_bytes(mod_name, exe_bytes, .File, .Some(lm.base), [], opts)
-        } else if owned_buf is .Some(buf) {
-            try x86_aot_cache.prewarm_pe_bytes(mod_name, buf.view_of(), .File, .Some(lm.base), [], opts)
-        } else {
-            if verbose {
-                emit_stderr_line("[aot] skip $mod_name: raw PE bytes not found on disk")
+        let mod_name = x86_aot_cache.normalize_module_name(lm.name)
+        let mod_base = lm.mapped_base()
+        let snap = match (try mapper.snapshot_module_bytes(i)) {
+            .Ok(b) => move b
+            .Err(e) => {
+                failed_mods += 1u64
+                emit_stderr_line("[aot] warn $mod_name: snapshot failed: ${e.to_string()}")
+                continue
             }
-            continue
         }
-        match move bytes_res {
+        match move (try x86_aot_cache.prewarm_pe_bytes(mod_name, snap.view_of(), .Mapped, .Some(mod_base), [], opts)) {
             .Err(e) => {
                 failed_mods += 1u64
                 emit_stderr_line("[aot] warn $mod_name: prewarm failed: ${e.message()}")
@@ -194,16 +207,18 @@ priv fn prewarm_mapped_modules(
                 let blks = res.stats.blocks_compiled
                 let sz = res.bytes.len()
                 let trunc = res.stats.truncated_by_limit
+                let res_key = res.key
                 match (try store.save_prewarmed(res)) {
                     .Err(se) => {
                         failed_mods += 1u64
                         emit_stderr_line("[aot] error saving $mod_name: ${se.message()}")
                     }
                     .Ok(saved_path) => {
+                        let _ = (try store.evict_stale_for_image(mod_name, res_key, res_key.image_hash)).is_ok()
                         total_mods += 1u64
                         total_blocks += blks
                         total_bytes += sz
-                        let base_hex = win32_abi_core.format_hex_u64(lm.base)
+                        let base_hex = win32_abi_core.format_hex_u64(mod_base)
                         let trunc_note = if trunc { " (truncated)" } else { "" }
                         emit_stderr_line("[aot] prewarmed $mod_name base=$base_hex blocks=$blks bytes=$sz$trunc_note -> $saved_path")
                     }
@@ -219,18 +234,16 @@ priv fn prewarm_mapped_modules(
     }
 }
 
-/// Offline-emit relocatable ARM64 Mach-O `.aot.o` objects (v6 `StaticAotModuleDesc`,
-/// `chain_entry_offset = 16`) for every non-builtin mapped module in `mapper`.
+/// Offline-emit relocatable ARM64 Mach-O `.aot.o` objects (v7 `StaticAotModuleDesc`,
+/// 136 bytes, `chain_entry_offset = DEFAULT_CHAIN_ENTRY_OFFSET`) for every
+/// non-builtin mapped module in `mapper` using live mapped, relocated PE bytes.
 priv fn emit_static_o_mapped_modules(
     mapper: port_mapper.ImageMapper,
-    exe_name_lower: str,
-    exe_bytes: [u8],
-    search_dirs: [str],
     out_dir: str,
     platform: factory_bundle.Platform,
     max_blocks_opt: Option<u64>,
     verbose: bool,
-) -> (u8, str) needs { std.sys.Fs, OutputSink } {
+) -> (u8, str) needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
     if out_dir.is_empty() || str_contains_nul(out_dir) {
         emit_stderr_line("error: invalid --emit-static-o directory")
         return (EXIT_USAGE, "invalid --emit-static-o")
@@ -240,10 +253,8 @@ priv fn emit_static_o_mapped_modules(
         return (EXIT_ERROR, "emit-static-o mkdir error")
     }
     let opts = runner_prewarm_opts(max_blocks_opt)
-    let emit_opts = factory_bundle.StaticAotEmitOptions {
-        platform
-        chain_entry_offset: x86_jit.CHAIN_ENTRY_BYTE_OFFSET.to_u32()
-    }
+    let all_hooks = collect_mapper_hook_vas(mapper)
+    let used_stems: Set<str> = Set.new()
     let mods = mapper.modules()
     let total_mods: u64 = 0u64
     let total_blocks: u64 = 0u64
@@ -252,27 +263,21 @@ priv fn emit_static_o_mapped_modules(
 
     for i in 0u64..mods.len() {
         let lm = mods[i]
-        if lm.is_builtin || lm.force_empty || lm.exec_ranges.is_empty() {
+        if lm.is_builtin || lm.force_empty || lm.exec_rva_ranges().is_empty() {
             continue
         }
-        let mod_name = port_manifest.to_ascii_lower(lm.name)
-        let is_main = mod_name == exe_name_lower
-        let owned_buf: Option<Vec<u8>> = if is_main {
-            .None
-        } else {
-            read_guest_dll_bytes(search_dirs, lm.name)
-        }
-        let pre_res: Result<x86_aot_cache.PrewarmResult, x86_aot_cache.AotCacheError> = if is_main {
-            try x86_aot_cache.prewarm_pe_bytes(mod_name, exe_bytes, .File, .Some(lm.base), [], opts)
-        } else if owned_buf is .Some(buf) {
-            try x86_aot_cache.prewarm_pe_bytes(mod_name, buf.view_of(), .File, .Some(lm.base), [], opts)
-        } else {
-            if verbose {
-                emit_stderr_line("[aot] skip $mod_name: raw PE bytes not found on disk")
+        let mod_name = x86_aot_cache.normalize_module_name(lm.name)
+        let mod_base = lm.mapped_base()
+        let mod_size = lm.image_size()
+        let snap = match (try mapper.snapshot_module_bytes(i)) {
+            .Ok(b) => move b
+            .Err(e) => {
+                failed_mods += 1u64
+                emit_stderr_line("[aot] warn $mod_name: snapshot failed: ${e.to_string()}")
+                continue
             }
-            continue
         }
-        match move pre_res {
+        match move (try x86_aot_cache.prewarm_pe_bytes(mod_name, snap.view_of(), .Mapped, .Some(mod_base), [], opts)) {
             .Err(e) => {
                 failed_mods += 1u64
                 emit_stderr_line("[aot] warn $mod_name: prewarm failed: ${e.message()}")
@@ -284,13 +289,18 @@ priv fn emit_static_o_mapped_modules(
                     }
                     continue
                 }
+                let emit_opts = factory_bundle.StaticAotEmitOptions {
+                    platform
+                    chain_entry_offset: factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET
+                    skip_hook_vas: collect_hooks_in_module(all_hooks.view_of(), mod_base, mod_size)
+                }
                 match move (try factory_bundle.emit_static_aot_object(res.name, res.key, res.image, emit_opts)) {
                     .Err(be) => {
                         failed_mods += 1u64
                         emit_stderr_line("[aot] warn $mod_name: static .aot.o emit failed: ${be.to_string()}")
                     }
                     .Ok((obj_bytes, rep)) => {
-                        let stem = sanitize_static_aot_stem(mod_name)
+                        let stem = unique_static_aot_stem(mod_name, i, mut used_stems)
                         let out_path = std.path.join(out_dir, "$stem.aot.o")
                         if (try std.sys.Fs.write_atomic(out_path, obj_bytes.view_of())) is .Err(ioe) {
                             failed_mods += 1u64
@@ -300,7 +310,7 @@ priv fn emit_static_o_mapped_modules(
                         total_mods += 1u64
                         total_blocks += rep.emitted_blocks
                         total_bytes += rep.object_bytes
-                        let base_hex = win32_abi_core.format_hex_u64(lm.base)
+                        let base_hex = win32_abi_core.format_hex_u64(mod_base)
                         emit_stderr_line("[aot] emitted $mod_name base=$base_hex blocks=${rep.emitted_blocks} links=${rep.linked_direct} bytes=${rep.object_bytes} -> $out_path")
                     }
                 }
@@ -320,7 +330,9 @@ priv fn emit_static_o_mapped_modules(
 /// the shared `AotCodeTable` and destroys each `LoadedAot`.
 priv struct AotRuntime {
     enabled: bool
+    disk_enabled: bool
     aot_only: bool
+    aot_mode: u8
     aot_dir: Option<str>
     aot_fallback_dir: Option<str>
     bundle_contents: Option<str>
@@ -334,14 +346,18 @@ priv struct AotRuntime {
 
 priv fn new_aot_runtime(
     enabled: bool,
+    disk_enabled: bool,
     aot_only: bool,
+    aot_mode: u8,
     aot_dir: Option<str>,
     aot_fallback_dir: Option<str>,
     bundle_contents: Option<str>,
 ) -> AotRuntime {
     AotRuntime {
         enabled
+        disk_enabled
         aot_only
+        aot_mode
         aot_dir: aot_dir.clone()
         aot_fallback_dir: aot_fallback_dir.clone()
         bundle_contents: bundle_contents.clone()
@@ -417,7 +433,102 @@ priv fn range_hits_hook(sorted_hooks: [u64], rip: u64, guest_bytes: u32) -> bool
     lo < sorted_hooks.len() && sorted_hooks[lo] < end
 }
 
+priv fn try_read_static_aot_desc_blocks(
+    desc: u64,
+    mod_name_norm: str,
+    key: aot_format.AotKey,
+    expected_codegen_hash_hi: u64,
+    mod_hooks: [u64],
+) -> Option<Vec<(u64, x86_jit_exec.AotBlockEntry)>> needs { port_guest_mem.GuestMemSys } {
+    if desc == 0u64 {
+        return .None
+    }
+    let magic = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_MAGIC)
+    let version = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_VERSION)
+    if magic != factory_bundle.STATIC_AOT_DESC_MAGIC || version != factory_bundle.STATIC_AOT_DESC_VERSION {
+        return .None
+    }
+    let knobs = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_KNOBS)
+    let img_base = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_BASE)
+    let img_size = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_SIZE)
+    let h0 = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_HASH0)
+    let h1 = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_HASH1)
+    let cg_lo = port_guest_mem.GuestMemSys.rd_u64(desc + factory_bundle.OFF_CODEGEN_HASH_LO)
+    let cg_hi = port_guest_mem.GuestMemSys.rd_u64(desc + factory_bundle.OFF_CODEGEN_HASH_HI)
+    if img_base != key.image_base
+        || img_size != key.image_size
+        || knobs != key.knobs
+        || h0 != key.image_hash[0]
+        || h1 != key.image_hash[1]
+        || cg_lo != key.codegen_hash
+        || cg_hi != expected_codegen_hash_hi
+    {
+        return .None
+    }
+    let name_ptr = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_MODULE_NAME)
+    if name_ptr == 0u64 {
+        return .None
+    }
+    let .Ok(raw_desc_name) = try x86_exec.rd_cstr_bounded(name_ptr, x86_aot_cache.MAX_MODULE_NAME_BYTES + 1u64) else {
+        return .None
+    }
+    let desc_name_norm = x86_aot_cache.normalize_module_name(path_basename(raw_desc_name))
+    let want_name_norm = x86_aot_cache.normalize_module_name(mod_name_norm)
+    if desc_name_norm != want_name_norm {
+        return .None
+    }
+    let code_base = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_CODE_BASE)
+    let code_len = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_CODE_LEN).to_u64()
+    let nblocks = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_EMITTED_BLOCKS).to_u64()
+    let nroutes = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_ROUTE_COUNT)
+    let entries = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_ENTRIES)
+    let got_count = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_GOT_COUNT)
+    if code_base == 0u64 || entries == 0u64 || nblocks == 0u64 || got_count != 0u32 || nroutes != 0u32 {
+        return .None
+    }
+    let chain_off = factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET.to_u64()
+    let items: Vec<(u64, x86_jit_exec.AotBlockEntry)> = Vec.with_capacity(nblocks)
+    for bi in 0u64..nblocks {
+        let eptr = entries + bi * SAOT_ENTRY_STRIDE
+        let rva = port_guest_mem.GuestMemSys.rd_u32(eptr).to_u64()
+        let coff = port_guest_mem.GuestMemSys.rd_u32(eptr + 4u64).to_u64()
+        let flags = port_guest_mem.GuestMemSys.rd_u32(eptr + 8u64)
+        if (flags & factory_bundle.STATIC_AOT_FLAG_HOST_CALLABLE) != 0u32 {
+            continue
+        }
+        if (coff & 3u64) != 0u64 || coff >= code_len {
+            continue
+        }
+        let avail_bytes = code_len - coff
+        if avail_bytes < 16u64 {
+            continue
+        }
+        let packed_guest = factory_bundle.decode_static_aot_entry_guest_bytes(flags)
+        let packed_insns = factory_bundle.decode_static_aot_entry_insns(flags)
+        let guest_rip = std.u64.wrapping_add(img_base, rva)
+        let hook_span = if packed_guest == 0u32 { SAOT_FALLBACK_HOOK_SPAN } else { packed_guest }
+        if !mod_hooks.is_empty() && range_hits_hook(mod_hooks, guest_rip, hook_span) {
+            continue
+        }
+        let host_addr = std.u64.wrapping_add(code_base, coff)
+        // Only touch `__TEXT,__saot_code` when `flags` did not pack `insn_count`.
+        let insns = if packed_insns != 0u32 {
+            packed_insns
+        } else {
+            x86_aot_cache.decode_chain_budget_insns_at(host_addr, avail_bytes / 4u64)
+        }
+        items.push((guest_rip, x86_jit_exec.AotBlockEntry {
+            host_addr
+            chain_addr: if avail_bytes >= chain_off + 4u64 { host_addr + chain_off } else { host_addr }
+            insn_count: insns
+            guest_bytes: packed_guest
+        }))
+    }
+    .Some(move items)
+}
+
 priv fn try_collect_static_aot_blocks(
+    mod_name_norm: str,
     key: aot_format.AotKey,
     mod_hooks: [u64],
 ) -> Option<Vec<(u64, x86_jit_exec.AotBlockEntry)>> needs { port_guest_mem.GuestMemSys } {
@@ -426,64 +537,9 @@ priv fn try_collect_static_aot_blocks(
     while i < count {
         let desc = port_guest_mem.static_aot_get(i)
         i += 1u32
-        if desc == 0u64 { continue }
-        let magic = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_MAGIC)
-        let version = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_VERSION)
-        if magic != factory_bundle.STATIC_AOT_DESC_MAGIC || version != factory_bundle.STATIC_AOT_DESC_VERSION {
-            continue
+        if try_read_static_aot_desc_blocks(desc, mod_name_norm, key, 0u64, mod_hooks) is .Some(items) {
+            return .Some(move items)
         }
-        let knobs = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_KNOBS)
-        let img_base = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_BASE)
-        let img_size = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_SIZE)
-        let h0 = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_HASH0)
-        let h1 = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_HASH1)
-        if img_base != key.image_base
-            || img_size != key.image_size
-            || knobs != key.knobs
-            || h0 != key.image_hash[0]
-            || h1 != key.image_hash[1]
-        {
-            continue
-        }
-        let code_base = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_CODE_BASE)
-        let code_len = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_CODE_LEN).to_u64()
-        let nblocks = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_EMITTED_BLOCKS).to_u64()
-        let nroutes = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_ROUTE_COUNT)
-        let entries = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_ENTRIES)
-        let got_count = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_GOT_COUNT)
-        if code_base == 0u64 || entries == 0u64 || nblocks == 0u64 || got_count != 0u32 || nroutes != 0u32 {
-            continue
-        }
-        let chain_off = x86_jit.CHAIN_ENTRY_BYTE_OFFSET
-        let items: Vec<(u64, x86_jit_exec.AotBlockEntry)> = Vec.with_capacity(nblocks)
-        for bi in 0u64..nblocks {
-            let eptr = entries + bi * SAOT_ENTRY_STRIDE
-            let rva = port_guest_mem.GuestMemSys.rd_u32(eptr).to_u64()
-            let coff = port_guest_mem.GuestMemSys.rd_u32(eptr + 4u64).to_u64()
-            let flags = port_guest_mem.GuestMemSys.rd_u32(eptr + 8u64)
-            if (flags & factory_bundle.STATIC_AOT_FLAG_HOST_CALLABLE) != 0u32 {
-                continue
-            }
-            if (coff & 3u64) != 0u64 || coff >= code_len {
-                continue
-            }
-            let avail_bytes = code_len - coff
-            if avail_bytes < 16u64 {
-                continue
-            }
-            let guest_rip = std.u64.wrapping_add(img_base, rva)
-            if !mod_hooks.is_empty() && range_hits_hook(mod_hooks, guest_rip, 256u32) {
-                continue
-            }
-            let host_addr = std.u64.wrapping_add(code_base, coff)
-            let insns = x86_aot_cache.decode_chain_budget_insns_at(host_addr, avail_bytes / 4u64)
-            items.push((guest_rip, x86_jit_exec.AotBlockEntry {
-                host_addr
-                chain_addr: if avail_bytes >= chain_off + 4u64 { host_addr + chain_off } else { host_addr }
-                insn_count: insns
-            }))
-        }
-        return .Some(move items)
     }
     .None
 }
@@ -492,47 +548,48 @@ priv fn try_load_disk_aot_image(
     dir: str,
     mod_name: str,
     key: aot_format.AotKey,
+    mod_hooks: [u64],
     verbose: bool,
 ) -> Option<x86_aot_cache.LoadedAot> needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
     let .Ok(store) = try x86_aot_cache.AotStore.with_limit(dir, AOT_STORE_MAX_BYTES) else {
         return .None
     }
-    let decoded_opt: Option<aot_format.DecodedImage> = match (try store.try_load(mod_name, key)) {
+    let rt_opt: Option<x86_aot_cache.RuntimeAot> = match (try store.try_load_for_runtime(mod_name, key)) {
         .Ok(opt) => opt
         .Err(e) => {
             log_verbose(verbose, "[aot] cache read skipped for $mod_name in '$dir': ${e.message()}")
             .None
         }
     }
-    let .Some(decoded) = decoded_opt else { return .None }
-    match (try x86_aot_cache.load_decoded(decoded, x86_aot_cache.StubBindings.empty(), x86_aot_cache.LoaderOptions.default())) {
+    let .Some(rt) = move rt_opt else { return .None }
+    let lopts = x86_aot_cache.LoaderOptions.default()
+    lopts.chain_entry_offset = factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET
+    let skip_hooks: Vec<u64> = Vec.with_capacity(mod_hooks.len())
+    for va in mod_hooks {
+        skip_hooks.push(va)
+    }
+    lopts.skip_hook_vas = move skip_hooks
+    match (try x86_aot_cache.load_runtime(rt, x86_aot_cache.StubBindings.empty(), lopts)) {
         .Ok(loaded) => .Some(move loaded)
         .Err(e) => {
-            log_verbose(verbose, "[aot] load_decoded skipped for $mod_name: ${e.message()}")
+            log_verbose(verbose, "[aot] load_runtime skipped for $mod_name: ${e.message()}")
             .None
         }
     }
 }
 
-priv fn load_aot_for_module_list(
+priv fn load_aot_for_runner_modules(
     h: RunnerHandle,
-    modules: [(str, u64, u32)],
-    exe_name_lower: Option<str>,
-    exe_bytes: [u8],
-    search_dirs: [str],
-    all_hooks: [u64],
+    start_idx: u64,
     verbose: bool,
     log_summary: bool,
 ) needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
-    if modules.is_empty() {
-        return
-    }
-    let (enabled, aot_dir, fb_dir, bundle_opt, need_dlopen) = std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
+    let (enabled, disk_enabled, aot_dir, fb_dir, bundle_opt, need_dlopen) = std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
         let nd = rt.enabled && !rt.static_dylibs_loaded && rt.bundle_contents.is_some()
         if nd {
             rt.static_dylibs_loaded = true
         }
-        (rt.enabled, rt.aot_dir.clone(), rt.aot_fallback_dir.clone(), rt.bundle_contents.clone(), nd)
+        (rt.enabled, rt.disk_enabled, rt.aot_dir.clone(), rt.aot_fallback_dir.clone(), rt.bundle_contents.clone(), nd)
     }
     if !enabled {
         return
@@ -542,11 +599,31 @@ priv fn load_aot_for_module_list(
             dlopen_bundled_static_aot(contents, verbose)
         }
     }
-    let jit_opts = runner_aot_jit_opts()
-    for entry in modules {
-        let mod_name = port_manifest.to_ascii_lower(entry.0)
-        let mod_base = entry.1
-        let mod_size = entry.2.to_u64()
+    let mods: Vec<(u64, str, u64, u64)> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+        let out: Vec<(u64, str, u64, u64)> = []
+        if slot is .Some(m) {
+            let ms = m.modules()
+            let i = start_idx
+            while i < ms.len() {
+                let lm = ms[i]
+                if !lm.is_builtin && !lm.force_empty && !lm.exec_rva_ranges().is_empty() {
+                    out.push((i, lm.name.clone(), lm.mapped_base(), lm.image_size()))
+                }
+                i += 1u64
+            }
+        }
+        out
+    }
+    if mods.is_empty() {
+        return
+    }
+    let all_hooks = std.sync.Shared.with_mutex(h.meta) { mut m => m.hook_vas.clone() }
+    let jit_opts = x86_aot_cache.runner_aot_jit_opts()
+    for entry in mods {
+        let mod_idx = entry.0
+        let mod_name = x86_aot_cache.normalize_module_name(entry.1)
+        let mod_base = entry.2
+        let mod_size = entry.3
         let key_tag = "$mod_name@${win32_abi_core.format_hex_u64(mod_base)}"
         let already = std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
             !rt.loaded_keys.insert(key_tag.clone())
@@ -554,30 +631,22 @@ priv fn load_aot_for_module_list(
         if already {
             continue
         }
-        let is_main = if exe_name_lower is .Some(en) { mod_name == en } else { false }
-        let owned_buf: Option<Vec<u8>> = if is_main {
-            .None
-        } else {
-            read_guest_dll_bytes(search_dirs, mod_name)
-        }
-        let key_opt: Option<aot_format.AotKey> = if is_main {
-            match (try pe_image.Pe.parse_with_layout(exe_bytes, .File)) {
-                .Ok(pe) => .Some(x86_aot_cache.module_key_for_pe(pe, .Some(mod_base), jit_opts, .Base, 0u64, .None))
-                .Err(_) => .None
+        let snap_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+            if slot is .Some(m) {
+                (try m.snapshot_module_bytes(mod_idx)).ok()
+            } else {
+                .None
             }
-        } else if owned_buf is .Some(buf) {
-            match (try pe_image.Pe.parse_with_layout(buf.view_of(), .File)) {
-                .Ok(pe) => .Some(x86_aot_cache.module_key_for_pe(pe, .Some(mod_base), jit_opts, .Base, 0u64, .None))
-                .Err(_) => .None
-            }
-        } else {
-            .None
         }
-        let .Some(key) = key_opt else { continue }
-        let mod_hooks = collect_hooks_in_module(all_hooks, mod_base, mod_size)
+        let .Some(snap) = move snap_opt else { continue }
+        let .Ok(key) = try x86_aot_cache.module_key_for_mapped_pe(snap.view_of(), mod_base, jit_opts, .Base, 0u64, .None) else {
+            continue
+        }
+        let mod_hooks = collect_hooks_in_module(all_hooks.view_of(), mod_base, mod_size)
 
-        // 1. Prefer statically linked / signed `libaot_*.dylib` descriptor (zero MAP_JIT).
-        if try_collect_static_aot_blocks(key, mod_hooks.view_of()) is .Some(items) {
+        // 1. Prefer statically linked / signed `libaot_*.dylib` descriptor (zero MAP_JIT;
+        //    stays enabled even when `PORT_CHILD_PROCESS=1` disables disk AOT).
+        if try_collect_static_aot_blocks(mod_name, key, mod_hooks.view_of()) is .Some(items) {
             let added = h.aot_table.insert_batch(items.view_of())
             if added > 0u64 {
                 std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
@@ -589,9 +658,13 @@ priv fn load_aot_for_module_list(
             continue
         }
 
+        if !disk_enabled {
+            continue
+        }
+
         // 2. Fall back to primary writable `PORT_AOT_DIR`, then read-only `PORT_AOT_FALLBACK_DIR`.
         let loaded_opt: Option<x86_aot_cache.LoadedAot> = if aot_dir is .Some(d) {
-            try_load_disk_aot_image(d, mod_name, key, verbose)
+            try_load_disk_aot_image(d, mod_name, key, mod_hooks.view_of(), verbose)
         } else {
             .None
         }
@@ -599,7 +672,7 @@ priv fn load_aot_for_module_list(
             if fb_dir is .Some(fd) {
                 let same_as_primary = if aot_dir is .Some(pd) { pd == fd } else { false }
                 if !same_as_primary {
-                    loaded_opt = try_load_disk_aot_image(fd, mod_name, key, verbose)
+                    loaded_opt = try_load_disk_aot_image(fd, mod_name, key, mod_hooks.view_of(), verbose)
                 }
             }
         }
@@ -616,6 +689,7 @@ priv fn load_aot_for_module_list(
                     host_addr: blk.host_addr
                     chain_addr: blk.chain_addr
                     insn_count: blk.insn_count
+                    guest_bytes: blk.guest_bytes
                 }))
             }
             let added = h.aot_table.insert_batch(items.view_of())
@@ -637,51 +711,6 @@ priv fn load_aot_for_module_list(
         }
         emit_stderr_line("[aot] loaded modules=${sm + dm} (static=$sm disk=$dm) blocks=$tb")
     }
-}
-
-priv fn load_aot_for_runner_modules(
-    h: RunnerHandle,
-    exe_name_lower: Option<str>,
-    exe_bytes: [u8],
-    start_idx: u64,
-    verbose: bool,
-    log_summary: bool,
-) needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
-    let enabled = std.sync.Shared.with_mutex(h.aot_rt) { mut rt => rt.enabled }
-    if !enabled {
-        return
-    }
-    let mods: Vec<(str, u64, u32)> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
-        let out: Vec<(str, u64, u32)> = []
-        if slot is .Some(m) {
-            let ms = m.modules()
-            let i = start_idx
-            while i < ms.len() {
-                let lm = ms[i]
-                if !lm.is_builtin && !lm.force_empty && !lm.exec_ranges.is_empty() {
-                    out.push((lm.name.clone(), lm.base, lm.size_of_image))
-                }
-                i += 1u64
-            }
-        }
-        out
-    }
-    if mods.is_empty() {
-        return
-    }
-    let (search_dirs, all_hooks) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        (m.search_dirs.clone(), m.hook_vas.clone())
-    }
-    load_aot_for_module_list(
-        h,
-        mods.view_of(),
-        exe_name_lower,
-        exe_bytes,
-        search_dirs.view_of(),
-        all_hooks.view_of(),
-        verbose,
-        log_summary,
-    )
 }
 
 priv fn destroy_runner_aot(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {

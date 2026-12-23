@@ -17,7 +17,9 @@ pub struct RunnerEnv {
     pub v8_jitless: Option<bool> = .None
     pub jit: Option<bool> = .None
     pub aot: Option<bool> = .None
+    pub aot_mode: Option<u8> = .None
     pub aot_only: Option<bool> = .None
+    pub child_process: bool = false
     pub aot_dir: Option<str> = .None
     pub aot_fallback_dir: Option<str> = .None
     pub bundle_contents: Option<str> = .None
@@ -63,13 +65,21 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         .Some(v) => parse_env_bool(v)
         .None => .None
     }
-    let aot: Option<bool> = match read_opt_env("PORT_AOT") {
-        .Some(v) => parse_env_bool(v)
+    let aot_mode: Option<u8> = match read_opt_env("PORT_AOT") {
+        .Some(v) => parse_env_aot_mode(v)
+        .None => .None
+    }
+    let aot: Option<bool> = match aot_mode {
+        .Some(m) => .Some(m != 0u8)
         .None => .None
     }
     let aot_only: Option<bool> = match read_opt_env("PORT_AOT_ONLY") {
         .Some(v) => parse_env_bool(v)
         .None => .None
+    }
+    let child_process = match read_opt_env("PORT_CHILD_PROCESS") {
+        .Some(v) => parse_env_bool(v) ?? false
+        .None => false
     }
     let aot_dir: Option<str> = match read_opt_env("PORT_AOT_DIR") {
         .Some(v) => .Some(move v)
@@ -93,7 +103,9 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         v8_jitless
         jit
         aot
+        aot_mode
         aot_only
+        child_process
         aot_dir
         aot_fallback_dir
         bundle_contents: .None

@@ -589,7 +589,6 @@ priv fn append_ext_mapper_exports(
     }
 
     // 10. win32-shell-misc (preserves fixed ordinals & ordinal-only exports)
-    append_builtin_export(mut lists, "uxtheme.dll", port_builtin_pe.ImageExport.ordinal_code(win32_shell_misc.ORD_UXTHEME_NONAME_17, TRAP_HANDLER_VA))
     append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IStream_Write"), [212u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_WRITE.to_u64() * s))
     append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IStream_Reset"), [213u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_RESET.to_u64() * s))
     append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IStream_Size"), [214u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_SIZE.to_u64() * s))
@@ -659,7 +658,8 @@ priv fn append_ext_mapper_exports(
     let _ = append_named_slice(mut lists, "secur32.dll", win32_crypt32.SECUR32_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, sec_start, s)
     let _ = append_named_slice(mut lists, "sspicli.dll", win32_crypt32.SECUR32_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, sec_start, s)
 
-    // 15. win32-crypt-extra (plus advapi32 Crypt* mirror entries)
+    // 15. win32-crypt-extra (plus advapi32 Crypt* and secur32/sspicli SSPI mirror entries)
+    let sspi_end = win32_crypt_extra.SCHANNEL_SSPI_FIRST_INDEX + win32_crypt_extra.SCHANNEL_SSPI_EXPORT_COUNT
     for i in 0u64..win32_crypt_extra.TOTAL_EXPORT_COUNT {
         let .Some(dll) = win32_crypt_extra.dll_name_for_index(i) else { continue }
         let name = win32_crypt_extra.EXPORT_NAMES[i]
@@ -667,6 +667,10 @@ priv fn append_ext_mapper_exports(
         append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(name, va))
         if i < win32_crypt_extra.CRYPTSP_EXPORT_COUNT {
             append_builtin_export(mut lists, "advapi32.dll", port_builtin_pe.ImageExport.code(name, va))
+        }
+        if i >= win32_crypt_extra.SCHANNEL_SSPI_FIRST_INDEX && i < sspi_end {
+            append_builtin_export(mut lists, win32_crypt_extra.SECUR32_DLL, port_builtin_pe.ImageExport.code(name, va))
+            append_builtin_export(mut lists, win32_crypt_extra.SSPICLI_DLL, port_builtin_pe.ImageExport.code(name, va))
         }
     }
 

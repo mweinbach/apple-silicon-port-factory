@@ -87,8 +87,8 @@ pub fn format_help() -> str {
           --timeout-secs <n>      Wall-clock timeout in whole seconds (positive)
           --fail-on-unimpl-op     Abort on the first unsupported x86-64 opcode (default)
           --no-fail-on-unimpl-op  Record unsupported opcodes before stopping
-          --jit                   Enable baseline ARM64 block JIT with interp fallback
-          --no-jit                Force interpreter-only execution (default)
+          --jit                   Enable baseline ARM64 block JIT (default when MAP_JIT is available)
+          --no-jit, --interp      Force interpreter-only execution
           --aot                   Enable precompiled AOT cache loading (default with --jit/.app)
           --no-aot                Disable precompiled AOT cache loading
           --aot-only              Run AOT blocks + interp fallback only (no runtime JIT)
@@ -96,7 +96,7 @@ pub fn format_help() -> str {
           --emit-static-o <dir>   Offline-emit ARM64 Mach-O .aot.o objects to <dir> and exit
           --static-platform <p>   Target platform for --emit-static-o (macos|ios|ios-sim)
           --aot-dir <dir>         Primary writable .aot cache directory override
-          --aot-max-blocks <n>    Max compiled blocks per module (0 = 1,000,000)
+          --aot-max-blocks <n>    Max compiled blocks per module (0 = 4,000,000)
           --window                Enable AppKit/CAMetalLayer windowing (default headless)
           --headless              Force headless mode (no AppKit calls; default)
           -v, --verbose           Print verbose loader and dispatch diagnostics to stderr
@@ -109,9 +109,10 @@ pub fn format_help() -> str {
           PORT_GAME_DIR                   Default game root directory
           PORT_MOUNTS                     Semicolon/comma-separated <win>=<host> mounts
           PORT_HEADLESS                   0/false to enable AppKit windowing (default 1/headless)
-          PORT_JIT                        1/true to enable baseline ARM64 block JIT
-          PORT_AOT                        1/true to enable precompiled AOT cache loading
+          PORT_JIT                        0/false to force interpreter, 1/true to enable ARM64 JIT
+          PORT_AOT                        0=off, 1=load AOT cache, 2=load + background mode
           PORT_AOT_ONLY                   1/true to disable runtime JIT (AOT + interp only)
+          PORT_CHILD_PROCESS              1/true to disable disk AOT reads/writes (keep static AOT)
           PORT_AOT_DIR / AW2_DLL_AOT_DIR  Primary writable .aot cache directory
           PORT_AOT_FALLBACK_DIR           Read-only fallback .aot cache directory (e.g. .app)
           PORT_FAIL_ON_UNIMPL_OP          1/true to fail on unsupported opcodes
@@ -241,7 +242,7 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
                 cfg.jit = .Some(true)
                 i += 1u64
             }
-            "--no-jit" => {
+            "--no-jit" | "--interp" => {
                 cfg.jit = .Some(false)
                 i += 1u64
             }
@@ -444,6 +445,17 @@ pub fn parse_env_bool(raw: str) -> Option<bool> {
     match port_manifest.to_ascii_lower(raw.trim()) {
         "1" | "true" | "yes" | "on" => .Some(true)
         "0" | "false" | "no" | "off" => .Some(false)
+        _ => .None
+    }
+}
+
+/// Parse `PORT_AOT` (`0`/`false`/`no`/`off` -> `0`, `1`/`true`/`yes`/`on` -> `1`,
+/// `2` -> `2` for background-worker AOT mode).
+pub fn parse_env_aot_mode(raw: str) -> Option<u8> {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "2" => .Some(2u8)
+        "1" | "true" | "yes" | "on" => .Some(1u8)
+        "0" | "false" | "no" | "off" => .Some(0u8)
         _ => .None
     }
 }

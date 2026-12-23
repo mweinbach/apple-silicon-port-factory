@@ -343,6 +343,51 @@ pub fn populate_dll_registry(
     populate_dll_registry_with_msvcp(mut reg, fmode_va, 0u64, repo_root_opt, verbose)?
 }
 
+/// Collect normalized and canonicalized DLL names from column 0 of a TSV string
+/// (skipping empty lines, `#` comments, and the first header line).
+priv fn collect_tsv_dlls_from_str(
+    raw: str,
+    reg: win32_abi_core.DllRegistry,
+    mut out: Set<str>,
+) {
+    let n = raw.len()
+    let pos: u64 = 0u64
+    let skipped_header = false
+    while pos < n {
+        let nl = std.text.find_byte_in(raw, pos, n, '\n')
+        let end = if nl > pos && raw.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+        let line: view str = raw[pos..end]
+        pos = if nl < n { nl + 1u64 } else { n }
+        if line.is_empty() || line.byte(0u64) == '#' {
+            continue
+        }
+        if !skipped_header {
+            skipped_header = true
+            continue
+        }
+        let tab = std.text.find_byte_in(line, 0u64, line.len(), '\t')
+        let col0 = line[0u64..tab].trim()
+        if col0.is_empty() {
+            continue
+        }
+        let norm = port_manifest.normalize_dll_name(col0)
+        let canon = reg.canonical_dll(norm)
+        let _ = out.insert(move norm)
+        let _ = out.insert(move canon)
+    }
+}
+
+priv fn collect_tsv_dlls_from_file(
+    file_path: str,
+    reg: win32_abi_core.DllRegistry,
+    mut out: Set<str>,
+) needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(file_path)
+    if raw_opt is .Some(raw) {
+        collect_tsv_dlls_from_str(raw, reg, mut out)
+    }
+}
+
 /// Like `populate_dll_registry`, also registering `concrt140.dll!_Byte_reverse_table`
 /// when `byte_reverse_table_va != 0`.
 pub fn populate_dll_registry_with_msvcp(
@@ -352,31 +397,56 @@ pub fn populate_dll_registry_with_msvcp(
     repo_root_opt: Option<str>,
     verbose: bool,
 ) -> RegistryInitSummary needs { std.sys.Fs, OutputSink } fails { BandRegisterError } {
+    let (summary, _tsv_dlls) = populate_dll_registry_with_tsv(mut reg, fmode_va, byte_reverse_table_va, repo_root_opt, verbose)?
+    summary
+}
+
+/// Populate `reg` with TSV forwards, Wine export stubs, and all 39 concrete builtin
+/// packages, returning the summary and the full normalized/canonical set of DLL names
+/// loaded from `versioned_forwards.tsv` and `db/wine12_exports.tsv`.
+priv fn populate_dll_registry_with_tsv(
+    mut reg: win32_abi_core.DllRegistry,
+    fmode_va: u64,
+    byte_reverse_table_va: u64,
+    repo_root_opt: Option<str>,
+    verbose: bool,
+) -> (RegistryInitSummary, Set<str>) needs { std.sys.Fs, OutputSink } fails { BandRegisterError } {
     let fwd_candidates: Vec<str> = []
     let wine_candidates: Vec<str> = []
+    let has_repo_root = false
     if repo_root_opt is .Some(root) {
-        fwd_candidates.push(std.path.join(root, win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL))
-        wine_candidates.push(std.path.join(root, win32_rt_base.DEFAULT_WINE_EXPORTS_REL))
+        let trimmed = root.trim()
+        if !trimmed.is_empty() {
+            has_repo_root = true
+            fwd_candidates.push(std.path.join(trimmed, win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL))
+            wine_candidates.push(std.path.join(trimmed, win32_rt_base.DEFAULT_WINE_EXPORTS_REL))
+        }
     }
-    fwd_candidates.push(win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL.clone())
-    fwd_candidates.push("data/versioned_forwards.tsv")
-    fwd_candidates.push("../blood/data/versioned_forwards.tsv")
-    fwd_candidates.push("../../data/versioned_forwards.tsv")
-    wine_candidates.push(win32_rt_base.DEFAULT_WINE_EXPORTS_REL.clone())
-    wine_candidates.push("../db/wine12_exports.tsv")
-    wine_candidates.push("../../../db/wine12_exports.tsv")
+    if !has_repo_root {
+        fwd_candidates.push(win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL.clone())
+        fwd_candidates.push("data/versioned_forwards.tsv")
+        fwd_candidates.push("../blood/data/versioned_forwards.tsv")
+        fwd_candidates.push("../../data/versioned_forwards.tsv")
+        wine_candidates.push(win32_rt_base.DEFAULT_WINE_EXPORTS_REL.clone())
+        wine_candidates.push("../db/wine12_exports.tsv")
+        wine_candidates.push("../../../db/wine12_exports.tsv")
+    }
 
+    let tsv_dlls: Set<str> = Set.new()
     let forwards_rows: u64 = 0u64
     if find_first_existing(fwd_candidates.view_of()) is .Some(fwd_path) {
         match (try win32_rt_base.load_versioned_forwards_file(mut reg, fwd_path)) {
             .Ok(n) => {
                 forwards_rows = n
+                collect_tsv_dlls_from_file(fwd_path, reg, mut tsv_dlls)
                 log_verbose(verbose, "loaded $n versioned forwards from $fwd_path")
             }
             .Err(e) => {
                 emit_stderr_line("warning: failed to load $fwd_path: $e")
             }
         }
+    } else if has_repo_root {
+        emit_stderr_line("warning: ${win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL} not found; continuing with built-in tables")
     } else {
         log_verbose(verbose, "versioned_forwards.tsv not found in cwd; continuing with built-in tables")
     }
@@ -386,16 +456,21 @@ pub fn populate_dll_registry_with_msvcp(
         match (try win32_rt_base.load_wine_exports_file(mut reg, wine_path)) {
             .Ok(st) => {
                 wine_rows = st.total_rows
+                collect_tsv_dlls_from_file(wine_path, reg, mut tsv_dlls)
                 log_verbose(verbose, "loaded $wine_rows wine export rows from $wine_path")
             }
             .Err(e) => {
                 emit_stderr_line("warning: failed to load $wine_path: $e")
             }
         }
+    } else if has_repo_root {
+        emit_stderr_line("warning: ${win32_rt_base.DEFAULT_WINE_EXPORTS_REL} not found; continuing with built-in tables")
+    } else {
+        log_verbose(verbose, "db/wine12_exports.tsv not found in cwd; continuing with built-in tables")
     }
 
     let summary = register_builtin_bands_with_msvcp(mut reg, fmode_va, byte_reverse_table_va)?
-    RegistryInitSummary {
+    let full_summary = RegistryInitSummary {
         ntdll_count: summary.ntdll_count
         kernel32_count: summary.kernel32_count
         crt_entries: summary.crt_entries
@@ -411,6 +486,7 @@ pub fn populate_dll_registry_with_msvcp(
         fmode_registered: summary.fmode_registered
         ws2_thunks: summary.ws2_thunks
     }
+    (move full_summary, move tsv_dlls)
 }
 
 /// Pure registration of all 33 concrete Win32/CRT builtin packages into `reg`
@@ -879,6 +955,7 @@ pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllReg
     }
     let total_imports: u64 = 0u64
     let resolved_imports: u64 = 0u64
+    let wine_stub_count: u64 = 0u64
     let unresolved_list: Vec<str> = []
     if (try pe.imports()) is .Ok(imp_dlls) {
         for dll in imp_dlls {
@@ -888,14 +965,16 @@ pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllReg
                     .Name { name, .. } => .Name(name.clone())
                     .Ordinal(o) => .Ordinal(o)
                 }
-                let ok = match (try reg.resolve(dll.dll, key)) {
-                    .Ok(.FnPtr(_)) | .Ok(.DataPtr(_)) => true
-                    _ => false
-                }
-                if ok {
-                    resolved_imports += 1u64
-                } else {
-                    unresolved_list.push("${dll.dll}!${ent.name.to_string()}")
+                match (try reg.resolve(dll.dll, key)) {
+                    .Ok(.FnPtr(_)) | .Ok(.DataPtr(_)) => {
+                        resolved_imports += 1u64
+                    }
+                    .Ok(.WineStub { .. }) => {
+                        wine_stub_count += 1u64
+                    }
+                    _ => {
+                        unresolved_list.push("${dll.dll}!${ent.name.to_string()}")
+                    }
                 }
             }
         }
@@ -945,7 +1024,7 @@ pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllReg
     out.push("image_base: ${win32_abi_core.format_hex_u64(pe.headers.image_base)}\n")
     out.push("entry_rva: ${win32_abi_core.format_hex_u64(pe.headers.entry_rva.to_u64())}\n")
     out.push("decoded_instructions: $decoded_insns (unique_mnemonics=$unique_mnemonics, decode_errors=$decode_errors)\n")
-    out.push("imports: $resolved_imports/$total_imports resolved (${unresolved_list.len()} unresolved)\n")
+    out.push("imports: $resolved_imports/$total_imports resolved ($wine_stub_count wine stubs, ${unresolved_list.len()} unresolved)\n")
     for item in unresolved_list {
         out.push("  unresolved: $item\n")
     }

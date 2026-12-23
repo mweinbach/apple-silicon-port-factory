@@ -66,6 +66,22 @@ priv const STOP_DIVIDE_ERROR: u64 = 6u64
 priv const STOP_UNIMPL_INSN: u64 = 7u64
 priv const STOP_DECODE_ERR: u64 = 8u64
 priv const STOP_MEM_FAULT: u64 = 9u64
+priv const STOP_DIVIDE_OVERFLOW: u64 = 10u64
+priv const STOP_GP: u64 = 11u64
+
+priv const COPROC_OFF_X87: u64 = 0x000u64
+priv const COPROC_OFF_AVX512: u64 = 0x100u64
+priv const COPROC_MIN_BYTES: u64 = 0x1000u64
+
+priv const MAX_EH_FAULT_DEPTH: u32 = 4u32
+priv const MAX_CONSEC_SAME_RIP_FAULTS: u32 = 8u32
+priv const KUSER_REFRESH_INTERVAL_NS: u64 = 1_000_000u64
+priv const BURST_DCACHE_MASK: u64 = 31u64
+
+priv const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001u32
+priv const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002u32
+priv const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020u32
+priv const LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE: u32 = 0x0000_0040u32
 
 priv const DEC_ERR_EMPTY: u64 = 1u64
 priv const DEC_ERR_TRUNCATED: u64 = 2u64
@@ -302,6 +318,83 @@ priv fn runner_setup_frame_raw(pkt: u64, cpu_addr: u64) needs { port_guest_mem.G
     port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_TAG, SETUP_OK)
 }
 
+priv fn insn_may_fault_mem(insn: x86_ir.DecodedInsn) -> bool {
+    if (insn.flags & (x86_ir.InsnFlags.LOCK | x86_ir.InsnFlags.REP | x86_ir.InsnFlags.REPNE)) != 0u32 {
+        return true
+    }
+    if insn.flow is .Call | .IndirectCall | .Return | .Interrupt | .Exception | .XbeginXabortXend {
+        return true
+    }
+    if insn.mnemonic != .Lea {
+        let n = std.num.min(insn.op_count.to_u64(), x86_ir.MAX_OPERANDS)
+        for i in 0u64..n {
+            if insn.ops[i].kind == .Mem {
+                return true
+            }
+        }
+    }
+    match insn.mnemonic {
+        .Push | .Pop | .Pushf | .Pushfd | .Pushfq | .Popf | .Popfd | .Popfq
+        | .Pusha | .Pushad | .Popa | .Popad | .Leave | .Enter | .Ret | .Retf
+        | .Iret | .Iretd | .Iretq | .Call
+        | .Movsb | .Movsw | .Movsq | .Stosb | .Stosw | .Stosd | .Stosq
+        | .Lodsb | .Lodsw | .Lodsd | .Lodsq | .Cmpsb | .Cmpsw | .Cmpsq
+        | .Scasb | .Scasw | .Scasd | .Scasq | .Xlatb
+        | .Maskmovq | .Maskmovdqu | .Vmaskmovdqu | .Vmaskmovps | .Vmaskmovpd
+        | .Insb | .Insw | .Insd | .Outsb | .Outsw | .Outsd
+        | .Clflush | .Clflushopt | .Clwb | .Cldemote | .Monitor | .Mwait
+        | .Fxsave | .Fxrstor | .Xsave | .Xrstor | .Ldmxcsr | .Stmxcsr
+        | .Fldenv | .Fstenv | .Fnstenv | .Fsave | .Fnsave | .Frstor
+        | .Fldcw | .Fstcw | .Fnstcw | .Fstsw | .Fnstsw
+        | .Lgdt | .Sgdt | .Lidt | .Sidt | .Invlpg | .Invpcid
+        | .Bound | .Into | .Int | .Int1 | .Int3
+        | .Syscall | .Sysenter | .Sysret | .Sysretq | .Ud2 | .Invalid => true
+        .Movsd | .Cmpsd => insn.op_count == 0u8
+        _ => false
+    }
+}
+
+priv fn pack_buf_u64_le(buf: [u8; 15], off: u64, have: u64) -> u64 {
+    let out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 && off + i < have {
+        out |= buf[off + i].to_u64() << (i * 8u64)
+        i += 1u64
+    }
+    out
+}
+
+priv fn flush_burst_cpu(
+    cpu_addr: u64,
+    pkt: u64,
+    cpu: x86_cpu.Cpu,
+    steps: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+    port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_STEPS, steps)
+}
+
+priv fn empty_burst_dcache() -> [x86_ir.DecodedInsn; 32] {
+    [
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+    ]
+}
+
 @c_fn("aspf_runner_burst")
 priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
     let cpu_addr = pkt - BP_PKT_TO_CPU_DELTA
@@ -321,12 +414,26 @@ priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
     let hook_len = port_guest_mem.GuestMemSys.rd_u64(pkt + PKT_HOOK_LEN)
     let raw_ps = port_guest_mem.GuestMemSys.page_size()
     let page_sz = if raw_ps >= 4096u64 { raw_ps } else { 4096u64 }
+    let page_off_mask = page_sz - 1u64
+    let page_mask = std.u64.MAX ^ page_off_mask
 
     let ictx = x86_interp.InterpCtx.with_segments(gs_base, 0u64).with_return_sentinel(sentinel)
     ictx.features = runner_cpuid_features()
     ictx.tso = tso
 
+    // Zero-heap, `siglongjmp`-safe, SMC-checked 32-slot direct-mapped decode cache.
+    // (`x86_exec.DecodeCache` is heap-backed and cannot safely live across the
+    // `@c_fn` `with_fault_trap` `siglongjmp` boundary.)
+    let dcache_rip: [u64; 32] = [0u64; 32]
+    let dcache_lo: [u64; 32] = [0u64; 32]
+    let dcache_hi: [u64; 32] = [0u64; 32]
+    let dcache_have: [u8; 32] = [0u8; 32]
+    let dcache_insn = empty_burst_dcache()
+
     let steps: u64 = 0u64
+    let cpu_dirty = false
+    let has_verified_page = false
+    let verified_fetch_page: u64 = 0u64
     let buf: [u8; 15] = [0u8; 15]
     let out_tag: u64 = STOP_STEP_LIMIT
     let out_a: u64 = 0u64
@@ -362,6 +469,10 @@ priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
                 out_c = cur_rip
                 break
             }
+            if cpu_dirty {
+                flush_burst_cpu(cpu_addr, pkt, cpu, steps)
+                cpu_dirty = false
+            }
             let ret_addr = port_guest_mem.GuestMemSys.rd_u64(rsp)
             cpu.write_gpr(.RSP, rsp + 8u64)
             cpu.rip = ret_addr
@@ -372,6 +483,13 @@ priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
             out_c = 0u64
             break
         }
+        let p_start = cur_rip & page_mask
+        let p_off = cur_rip & page_off_mask
+        let may_cross_page = p_off > (page_sz - 15u64)
+        if cpu_dirty && (!has_verified_page || p_start != verified_fetch_page || may_cross_page) {
+            flush_burst_cpu(cpu_addr, pkt, cpu, steps)
+            cpu_dirty = false
+        }
         let have = fetch_insn_bytes(cur_rip, mut buf, page_sz, false)
         if have == 0u64 {
             out_tag = STOP_MEM_FAULT
@@ -379,46 +497,83 @@ priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
             out_c = cur_rip
             break
         }
-        let decoded = x86_decode_ext.decode_ir(buf[0..have], cur_rip)
-        if decoded is .Err(.Truncated { .. }) && have < 15u64 {
-            let have2 = fetch_insn_bytes(cur_rip, mut buf, page_sz, true)
-            if have2 > have {
-                decoded = x86_decode_ext.decode_ir(buf[0..have2], cur_rip)
-            }
+        if !may_cross_page {
+            verified_fetch_page = p_start
+            has_verified_page = true
         }
-        let insn = match decoded {
-            .Ok(i) => move i
-            .Err(err) => {
-                out_tag = STOP_DECODE_ERR
-                out_a = cur_rip
-                match err {
-                    .Empty => { out_b = DEC_ERR_EMPTY }
-                    .Truncated { need, have: h, .. } => {
-                        out_b = DEC_ERR_TRUNCATED
-                        out_d = need.to_u64() | (h.to_u64() << 8u64)
-                    }
-                    .TooLong { .. } => { out_b = DEC_ERR_TOO_LONG }
-                    .UnsupportedOpcode { prefix, opcode, opcode2, has_0f, .. } => {
-                        out_b = DEC_ERR_UNSUPPORTED
-                        let f_bit: u64 = if has_0f { 1u64 } else { 0u64 }
-                        out_d = prefix.to_u64()
-                            | (opcode.to_u64() << 8u64)
-                            | (opcode2.to_u64() << 16u64)
-                            | (f_bit << 24u64)
-                    }
-                    .InvalidModRm { .. } => { out_b = DEC_ERR_INVALID_MODRM }
-                    .InvalidLock { .. } => { out_b = DEC_ERR_INVALID_LOCK }
-                    _ => {
-                        out_b = DEC_ERR_UNSUPPORTED
-                        let b0 = buf[0].to_u64()
-                        let b1 = if have > 1u64 { buf[1].to_u64() } else { 0u64 }
-                        out_d = (b0 << 8u64) | (b1 << 16u64)
+        let raw_lo = pack_buf_u64_le(buf, 0u64, have)
+        let raw_hi = pack_buf_u64_le(buf, 8u64, have)
+        let dslot = (std.u64.wrapping_mul(cur_rip, 0x9E37_79B9_7F4A_7C15u64) >> 59u64) & BURST_DCACHE_MASK
+        let cache_hit = dcache_rip[dslot] == cur_rip
+            && dcache_have[dslot].to_u64() == have
+            && dcache_lo[dslot] == raw_lo
+            && dcache_hi[dslot] == raw_hi
+        if !cache_hit {
+            let decoded = x86_decode_ext.decode_ir(buf[0..have], cur_rip)
+            let crossed = false
+            if decoded is .Err(.Truncated { .. }) && have < 15u64 {
+                if cpu_dirty {
+                    flush_burst_cpu(cpu_addr, pkt, cpu, steps)
+                    cpu_dirty = false
+                }
+                let have2 = fetch_insn_bytes(cur_rip, mut buf, page_sz, true)
+                if have2 > have {
+                    crossed = true
+                    decoded = x86_decode_ext.decode_ir(buf[0..have2], cur_rip)
+                }
+            }
+            match decoded {
+                .Ok(i) => {
+                    dcache_insn[dslot] = move i
+                    if crossed {
+                        dcache_rip[dslot] = 0u64
+                    } else {
+                        dcache_rip[dslot] = cur_rip
+                        dcache_lo[dslot] = raw_lo
+                        dcache_hi[dslot] = raw_hi
+                        dcache_have[dslot] = have.to_u8()
                     }
                 }
-                break
+                .Err(err) => {
+                    out_tag = STOP_DECODE_ERR
+                    out_a = cur_rip
+                    match err {
+                        .Empty => { out_b = DEC_ERR_EMPTY }
+                        .Truncated { need, have: h, .. } => {
+                            out_b = DEC_ERR_TRUNCATED
+                            out_d = need.to_u64() | (h.to_u64() << 8u64)
+                        }
+                        .TooLong { .. } => { out_b = DEC_ERR_TOO_LONG }
+                        .UnsupportedOpcode { prefix, opcode, opcode2, has_0f, .. } => {
+                            out_b = DEC_ERR_UNSUPPORTED
+                            let f_bit: u64 = if has_0f { 1u64 } else { 0u64 }
+                            out_d = prefix.to_u64()
+                                | (opcode.to_u64() << 8u64)
+                                | (opcode2.to_u64() << 16u64)
+                                | (f_bit << 24u64)
+                        }
+                        .InvalidModRm { .. } => { out_b = DEC_ERR_INVALID_MODRM }
+                        .InvalidLock { .. } => { out_b = DEC_ERR_INVALID_LOCK }
+                        _ => {
+                            out_b = DEC_ERR_UNSUPPORTED
+                            let b0 = buf[0].to_u64()
+                            let b1 = if have > 1u64 { buf[1].to_u64() } else { 0u64 }
+                            out_d = (b0 << 8u64) | (b1 << 16u64)
+                        }
+                    }
+                    break
+                }
             }
         }
-        match (try x86_interp.step_with(mut cpu, insn, ictx) { t => is_hook_target_raw(t, hook_ptr, hook_len) }) {
+        // Flush `Cpu` lazily only before an instruction that may trap on guest memory
+        // (or on a page-crossing fetch above) so pure register/ALU/branch loops avoid
+        // per-instruction `write_cpu_raw` while preserving exact pre-fault RIP,
+        // registers, and `steps_used` across `siglongjmp`.
+        if cpu_dirty && insn_may_fault_mem(dcache_insn[dslot]) {
+            flush_burst_cpu(cpu_addr, pkt, cpu, steps)
+            cpu_dirty = false
+        }
+        match (try x86_interp.step_detail_with(mut cpu, dcache_insn[dslot], ictx) { t => is_hook_target_raw(t, hook_ptr, hook_len) }) {
             .Err(_) => {
                 cpu.rip = cur_rip
                 out_tag = STOP_MEM_FAULT
@@ -430,12 +585,7 @@ priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
                 steps += 1u64
                 match stop {
                     .Step => {
-                        // Flush committed architectural state and completed step count after
-                        // each instruction (lock-free, zero-heap) so a `siglongjmp` out of
-                        // `with_fault_trap` on a subsequent fetch/step preserves exact faulting
-                        // `cpu.rip`, pre-fault registers, and `steps_used`.
-                        let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
-                        port_guest_mem.GuestMemSys.wr_u64(pkt + PKT_OUT_STEPS, steps)
+                        cpu_dirty = true
                     }
                     .Returned => {
                         out_tag = STOP_RETURNED
@@ -469,8 +619,18 @@ priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
                         out_a = rip
                         break
                     }
-                    .DivideError { rip } => {
+                    .DivideByZero { rip } => {
                         out_tag = STOP_DIVIDE_ERROR
+                        out_a = rip
+                        break
+                    }
+                    .DivideOverflow { rip } => {
+                        out_tag = STOP_DIVIDE_OVERFLOW
+                        out_a = rip
+                        break
+                    }
+                    .GeneralProtection { rip } => {
+                        out_tag = STOP_GP
                         out_a = rip
                         break
                     }
@@ -478,6 +638,11 @@ priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
                         out_tag = STOP_UNIMPL_INSN
                         out_a = rip
                         out_b = mnemonic.to_u16().to_u64()
+                        if x86_interp.step_exception_status_for_insn(stop, dcache_insn[dslot]) is .Some(st) {
+                            if st == win32_abi_core.STATUS_STACK_BUFFER_OVERRUN {
+                                out_c = st.cast_unsigned().to_u64()
+                            }
+                        }
                         break
                     }
                 }
@@ -521,12 +686,19 @@ priv struct SharedMeta {
     jit_enabled: bool
     aot_enabled: bool
     aot_only: bool
+    aot_mode: u8
     windowed: bool
     live_audio: bool
     trace_gpu: bool
     v8_jitless: bool
     win_pump_active: bool
     pso_cache_root: Option<str>
+    boot_ns: u64
+    kuser_va: u64
+    kuser_is_direct: bool
+    kuser_last_refresh_ns: u64
+    wow64_prepare_slot: Option<u64>
+    tsv_builtin_dlls: Set<str>
     jit_synced_hooks: Map<u64, u64>
     limits: RunLimits
     host_calls: u64
@@ -534,6 +706,9 @@ priv struct SharedMeta {
     active_rsp: u64
     synced_thunk_count: u64
     synced_fn_tables: u64
+    synced_vm_images: u64
+    synced_unresolved_count: u64
+    synced_wine_stub_count: u64
     init_cursor: u64
     thunk_map: Map<u64, u64>
     leaf_k32_thunks: Vec<(u64, u32)>
@@ -546,8 +721,10 @@ priv struct SharedMeta {
     hook_buf_bytes: u64
     hook_buf_len: u64
     hook_dirty: bool
+    retired_hook_bufs: Vec<(u64, u64)>
     pending_stop: PendingStop
     burst_pages: Vec<(u64, u64)>
+    thread_coproc_pages: Map<u64, (u64, u64)>
     unimpl_logged: Set<str>
     // Tracked atexit callbacks so `exit`/`_cexit` can invoke them without holding `CrtState`.
     crt_atexit: Vec<u64>
@@ -559,6 +736,7 @@ priv struct SharedMeta {
     thread_frames: Map<u64, ThreadFrame>
     eh_raise_ctx_vas: Map<u64, Vec<u64>>
     eh_unwind_pages: Map<u64, (u64, u64)>
+    eh_fault_depth: Map<u64, u32>
     threads: Map<u64, GuestThreadInfo>
     next_thread_seq: u64
     next_tid: u32
@@ -591,6 +769,8 @@ priv struct RunnerJitSlot {
     leaf_synced: u64
     leaf_crt_synced: u64
     d3d12_synced: u64
+    last_decode_code_gen: u64
+    teb_tls_registered: u64
 }
 
 priv linear struct RunnerHandle {
@@ -609,6 +789,8 @@ priv linear struct RunnerHandle {
     aot_rt: std.sync.Shared<std.sync.Mutex<AotRuntime>>
     mapper: std.sync.Shared<std.sync.Mutex<Option<port_mapper.ImageMapper>>>
     meta: std.sync.Shared<std.sync.Mutex<SharedMeta>>
+    last_code_gen: std.sync.Shared<std.sync.Atomic<u64>>
+    tls_alloc_mask_lo: std.sync.Shared<std.sync.Atomic<u64>>
     spawn_tx: std.sync.Sink<SpawnMsg>
 }
 
@@ -629,13 +811,17 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
         aot_rt: std.sync.Shared.share(h.aot_rt)
         mapper: std.sync.Shared.share(h.mapper)
         meta: std.sync.Shared.share(h.meta)
+        last_code_gen: std.sync.Shared.share(h.last_code_gen)
+        tls_alloc_mask_lo: std.sync.Shared.share(h.tls_alloc_mask_lo)
         spawn_tx: std.sync.Sink.share(h.spawn_tx)
     }
 }
 
 priv fn RunnerHandle.close(move h: RunnerHandle) {
-    let RunnerHandle { nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext, jit_engines, aot_table, aot_rt, mapper, meta, spawn_tx } = h
+    let RunnerHandle { nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext, jit_engines, aot_table, aot_rt, mapper, meta, last_code_gen, tls_alloc_mask_lo, spawn_tx } = h
     std.sync.Sink.release(move spawn_tx)
+    std.sync.Shared.release_atomic(move tls_alloc_mask_lo)
+    std.sync.Shared.release_atomic(move last_code_gen)
     std.sync.Shared.release_mutex(move jit_engines)
     aot_table.destroy()
     std.sync.Shared.release_mutex(move aot_rt)
@@ -745,12 +931,14 @@ priv fn destroy_runner_state(
             }
         }
         meta.eh_unwind_pages = Map.new()
-        if meta.hook_buf_va != 0u64 && meta.hook_buf_bytes != 0u64 {
-            let _ = (try port_guest_mem.vm_free(meta.hook_buf_va, meta.hook_buf_bytes)).is_ok()
-            meta.hook_buf_va = 0u64
-            meta.hook_buf_bytes = 0u64
-            meta.hook_buf_len = 0u64
+        meta.eh_fault_depth = Map.new()
+        for tid_k in meta.thread_coproc_pages.keys_view() {
+            if meta.thread_coproc_pages.get_cloned(tid_k) is .Some(p) && p.0 != 0u64 && p.1 != 0u64 {
+                let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
+            }
         }
+        meta.thread_coproc_pages = Map.new()
+        free_hook_buffers_meta(mut meta)
         if meta.wait_buf_va != 0u64 && meta.wait_buf_len != 0u64 {
             let _ = (try port_guest_mem.vm_free(meta.wait_buf_va, meta.wait_buf_len)).is_ok()
             meta.wait_buf_va = 0u64
@@ -841,21 +1029,272 @@ priv fn host_page_bytes() -> u64 needs { port_guest_mem.GuestMemSys } {
     if ps >= 4096u64 { ps } else { 4096u64 }
 }
 
-priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
-    let (prev_thunks, prev_mods) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        (m.synced_thunk_count, m.synced_fn_tables)
+priv fn data_va_fits_placement_arena(
+    pa_range: Option<(u64, u64)>,
+    data_va: u64,
+    data_span: u64,
+) -> bool {
+    let .Some((pa_start, pa_end)) = pa_range else { return true }
+    if data_va == 0u64 || data_va < pa_end {
+        return false
     }
+    let end_va = if std.u64.MAX - data_va < data_span { std.u64.MAX } else { data_va + data_span }
+    end_va >= pa_start && end_va - pa_start <= 0xFFFF_0000u64
+}
+
+priv fn plug_vm_gaps_below(limit: u64) -> Vec<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let plugs: Vec<(u64, u64)> = []
+    let ps = host_page_bytes()
+    if limit <= ps || ps == 0u64 {
+        return plugs
+    }
+    let chunks: [u64; 6] = [
+        64u64 * 1024u64 * 1024u64
+        16u64 * 1024u64 * 1024u64
+        4u64 * 1024u64 * 1024u64
+        1024u64 * 1024u64
+        256u64 * 1024u64
+        64u64 * 1024u64
+    ]
+    let ci: u64 = 0u64
+    while ci < 7u64 && plugs.len() < 1024u64 {
+        let raw_chunk = if ci < 6u64 { chunks[ci] } else { ps }
+        let chunk = std.num.max(raw_chunk, ps)
+        if chunk < limit {
+            let cursor: u64 = 0u64
+            let iters: u64 = 0u64
+            while cursor < limit && limit - cursor >= chunk && plugs.len() < 1024u64 && iters < 512u64 {
+                iters += 1u64
+                let .Ok(gap) = try port_guest_mem.vm_find_gap(cursor, limit, chunk, ps) else { break }
+                if gap == 0u64 || gap >= limit || limit - gap < chunk {
+                    break
+                }
+                match (try port_guest_mem.vm_alloc(gap, chunk, port_guest_mem.PROT_NONE, false)) {
+                    .Ok(got) => {
+                        if got == gap {
+                            plugs.push((got, chunk))
+                            cursor = got + chunk
+                        } else if got < limit && limit - got >= chunk {
+                            plugs.push((got, chunk))
+                            cursor = if got > gap { got + chunk } else { gap + chunk }
+                        } else {
+                            let _ = (try port_guest_mem.vm_free(got, chunk)).is_ok()
+                            cursor = gap + chunk
+                        }
+                    }
+                    .Err(_) => {
+                        cursor = gap + chunk
+                    }
+                }
+            }
+        }
+        ci += 1u64
+    }
+    plugs
+}
+
+priv fn release_vm_plugs(mut plugs: Vec<(u64, u64)>) needs { port_guest_mem.GuestMemSys } {
+    for p in plugs {
+        if p.0 != 0u64 && p.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
+        }
+    }
+    plugs.clear()
+}
+
+/// Allocate `CrtState` so `_fmode` sits strictly above `PlacementArena` (within a
+/// 32-bit unsigned RVA) for `strict_builtin_data_rva = true`. When macOS/OS
+/// `mmap(NULL, 16 KiB)` falls into a smaller hole below `PlacementArena`,
+/// temporarily plug unmapped gaps below `pa_start` with `PROT_NONE` (`fixed: false`)
+/// and retry once.
+priv fn create_crt_state_above_arena(
+    pa_range: Option<(u64, u64)>,
+    move argv: Vec<str>,
+    move env: Vec<str>,
+) -> win32_crt.CrtState needs { port_guest_mem.GuestMemSys } fails { win32_crt.CrtError } {
+    let first = win32_crt.CrtState.new(win32_crt.CrtConfig.new(argv.clone(), env.clone()))?
+    if data_va_fits_placement_arena(pa_range, first.fmode_va(), 8u64) {
+        return first
+    }
+    first.destroy()
+    let .Some((pa_start, _)) = pa_range else {
+        return win32_crt.CrtState.new(win32_crt.CrtConfig.new(move argv, move env))?
+    }
+    let plugs = plug_vm_gaps_below(pa_start)
+    defer release_vm_plugs(mut plugs)
+    win32_crt.CrtState.new(win32_crt.CrtConfig.new(move argv, move env))?
+}
+
+/// Allocate `MsvcpState` so `_Byte_reverse_table` and the 4 `CODECVT_ID` slots
+/// sit strictly above `PlacementArena` (within a 32-bit unsigned RVA).
+priv fn create_msvcp_state_above_arena(
+    pa_range: Option<(u64, u64)>,
+) -> win32_msvcp.MsvcpState needs { port_guest_mem.GuestMemSys } fails { win32_msvcp.MsvcpError } {
+    let span = win32_msvcp.CODECVT_ID_OFFSET + win32_msvcp.CODECVT_ID_COUNT * win32_msvcp.CODECVT_ID_STRIDE
+    let first = win32_msvcp.MsvcpState.default_new()?
+    if data_va_fits_placement_arena(pa_range, first.byte_reverse_table(), span) {
+        return first
+    }
+    first.destroy()
+    let .Some((pa_start, _)) = pa_range else {
+        return win32_msvcp.MsvcpState.default_new()?
+    }
+    let plugs = plug_vm_gaps_below(pa_start)
+    defer release_vm_plugs(mut plugs)
+    win32_msvcp.MsvcpState.default_new()?
+}
+
+priv fn win_path_to_nt_path(full_path: str, fallback_name: str) -> str {
+    let p = full_path.trim()
+    if p.is_empty() {
+        return "\\Device\\HarddiskVolume1\\$fallback_name"
+    }
+    if p.byte(0u64) == '\\' {
+        return p
+    }
+    if p.len() >= 2u64 && p.byte(1u64) == ':' {
+        let drive = p.byte(0u64)
+        if drive == 'C' || drive == 'c' {
+            let rest: view str = p[2u64..p.len()]
+            return "\\Device\\HarddiskVolume1$rest"
+        }
+        return "\\??\\$p"
+    }
+    "\\Device\\HarddiskVolume1\\$p"
+}
+
+priv fn register_loaded_module_in_vm(
+    mut vm: win32_ntdll.VmTable,
+    lm: port_mapper.LoadedModule,
+) {
+    let base = lm.mapped_base()
+    let sz = lm.image_size()
+    if base == 0u64 || sz == 0u64 {
+        return
+    }
+    let nt_path = win_path_to_nt_path(lm.full_path, lm.name)
+    let _ = vm.register_mapped_image(base, sz, nt_path)
+    let prots = lm.section_protections()
+    for pi in 0u64..prots.len() {
+        let sp = prots[pi]
+        if sp.end_va > sp.start_va {
+            let _ = vm.register_image_section(sp.start_va, sp.end_va - sp.start_va, sp.win_prot)
+        }
+    }
+}
+
+priv fn refresh_kuser_times_at(
+    kuser_va: u64,
+    boot_ns: u64,
+    now_ns: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if kuser_va == 0u64 {
+        return
+    }
+    let intr_100ns = std.u64.saturating_sub(now_ns, boot_ns) / 100u64
+    let sys_ft = win32_ntdll.timestamp_to_filetime(std.sys.Clock.wall())
+    let _ = (try port_mapper.update_kuser_shared_data_time(kuser_va, intr_100ns, sys_ft)).is_ok()
+}
+
+priv fn maybe_refresh_kuser_throttled(
+    h: RunnerHandle,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let target: Option<(u64, u64)> = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if m.kuser_va != 0u64 && std.u64.saturating_sub(now_ns, m.kuser_last_refresh_ns) >= KUSER_REFRESH_INTERVAL_NS {
+            m.kuser_last_refresh_ns = now_ns
+            .Some((m.kuser_va, m.boot_ns))
+        } else {
+            .None
+        }
+    }
+    if target is .Some((kva, bns)) {
+        refresh_kuser_times_at(kva, bns, now_ns)
+    }
+}
+
+priv fn drain_smc_invalidations(
+    h: RunnerHandle,
+) needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner } {
+    let cgen = win32_ntdll.code_gen()
+    let prev = std.sync.Shared.with(h.last_code_gen) { a => a.load(.Acquire) }
+    if cgen == prev {
+        return
+    }
+    let drained_opt: Option<(Vec<(u64, u64)>, u64)> = std.sync.Shared.with_mutex(h.nt) { mut slot =>
+        if slot is .Some(nt) {
+            let inv = nt.take_code_invalidations()
+            let after = win32_ntdll.code_gen()
+            .Some((move inv, after))
+        } else {
+            .None
+        }
+    }
+    let .Some((inv, after_cgen)) = move drained_opt else { return }
+    if !inv.is_empty() {
+        for r in inv {
+            let _ = h.aot_table.invalidate_range(r.0, r.1)
+            if x86_exec.JitRunner.is_enabled() {
+                let _ = (try x86_exec.JitRunner.invalidate_range(r.0, r.1)).is_ok()
+            }
+        }
+        std.sync.Shared.with_mutex(h.jit_engines) { mut tbl =>
+            let keys: Vec<u64> = []
+            for k in tbl.keys_view() {
+                keys.push(k)
+            }
+            for k in keys {
+                if tbl.remove(k) is .Some(slot) {
+                    for r in inv {
+                        let _ = slot.eng.cache.invalidate_range(r.0, r.1)
+                    }
+                    slot.last_decode_code_gen = after_cgen
+                    tbl.insert(k, move slot)
+                }
+            }
+        }
+    }
+    std.sync.Shared.with(h.last_code_gen) { a => a.store(after_cgen, .Release) }
+}
+
+priv struct PendingVmImage {
+    base: u64
+    size: u64
+    nt_path: str
+    sections: Vec<(u64, u64, u32)>
+}
+
+priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let (prev_thunks, prev_mods, prev_vm_mods, prev_unres, prev_wine) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        (m.synced_thunk_count, m.synced_fn_tables, m.synced_vm_images, m.synced_unresolved_count, m.synced_wine_stub_count)
+    }
+    let prev_unres_total = prev_unres + prev_wine
     let new_builtins: Vec<(u64, u64)> = []
     let new_traps: Vec<(u64, TrapInfo)> = []
     let new_pdata: Vec<(u64, u64, Vec<pe_image.RuntimeFunction>)> = []
+    let new_vm_imgs: Vec<PendingVmImage> = []
     let next_thunks = prev_thunks
     let next_mods = prev_mods
+    let next_unres = prev_unres
+    let next_wine = prev_wine
+    let rebuilt_unres = false
     let unres_labels: Vec<str> = []
 
     std.sync.Shared.with_mutex(h.mapper) { mut slot =>
         if slot is .Some(mapper) {
             let tt = mapper.thunk_table()
             let cur_len = tt.len()
+            let mods = mapper.modules()
+            let cur_mods = mods.len()
+            let unres = mapper.unresolved_imports()
+            let cur_unres_total = unres.len()
+            if cur_len == prev_thunks
+                && cur_mods == prev_mods
+                && cur_mods == prev_vm_mods
+                && cur_unres_total == prev_unres_total
+            {
+                return
+            }
             let i = prev_thunks
             while i < cur_len {
                 if tt.get_slot(i.to_u32()) is .Some(d) {
@@ -868,7 +1307,7 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
                                 dll: import_id.dll.clone()
                                 name: import_id.name.clone()
                                 importer: import_id.importer.clone()
-                                is_wine_stub: false
+                                is_wine_stub: import_id.is_wine_stub
                             }))
                         }
                     }
@@ -877,9 +1316,8 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
             }
             next_thunks = cur_len
 
-            let mods = mapper.modules()
             let mi = prev_mods
-            while mi < mods.len() {
+            while mi < cur_mods {
                 if !mods[mi].is_builtin && !mods[mi].pdata.is_empty() {
                     new_pdata.push((
                         mods[mi].base,
@@ -889,22 +1327,68 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
                 }
                 mi += 1u64
             }
-            next_mods = mods.len()
+            let vi = prev_vm_mods
+            while vi < cur_mods {
+                let lm = mods[vi]
+                let base = lm.mapped_base()
+                let sz = lm.image_size()
+                if base != 0u64 && sz != 0u64 {
+                    let prots = lm.section_protections()
+                    let secs: Vec<(u64, u64, u32)> = Vec.with_capacity(prots.len())
+                    for pi in 0u64..prots.len() {
+                        let sp = prots[pi]
+                        if sp.end_va > sp.start_va {
+                            secs.push((sp.start_va, sp.end_va - sp.start_va, sp.win_prot))
+                        }
+                    }
+                    new_vm_imgs.push(PendingVmImage {
+                        base
+                        size: sz
+                        nt_path: win_path_to_nt_path(lm.full_path, lm.name)
+                        sections: move secs
+                    })
+                }
+                vi += 1u64
+            }
+            next_mods = cur_mods
 
-            let unres = mapper.unresolved_imports()
-            for u in unres.view_of() {
-                let k = std.text.show(u.key)
-                unres_labels.push("${u.dll}!$k")
+            if cur_unres_total != prev_unres_total {
+                let st = mapper.stats()
+                if st.unresolved_count != prev_unres || st.wine_stub_count != prev_wine {
+                    next_unres = st.unresolved_count
+                    next_wine = st.wine_stub_count
+                    rebuilt_unres = true
+                    for u in unres.view_of() {
+                        if !u.is_wine_stub {
+                            let k = std.text.show(u.key)
+                            unres_labels.push("${u.dll}!$k")
+                        }
+                    }
+                }
             }
         }
     }
 
-    let pdata_synced = true
-    if !new_pdata.is_empty() {
-        pdata_synced = std.sync.Shared.with_mutex(h.nt) { mut slot =>
+    if next_thunks == prev_thunks
+        && next_mods == prev_mods
+        && next_mods == prev_vm_mods
+        && !rebuilt_unres
+    {
+        return
+    }
+
+    let nt_synced = true
+    if !new_pdata.is_empty() || !new_vm_imgs.is_empty() {
+        nt_synced = std.sync.Shared.with_mutex(h.nt) { mut slot =>
             if slot is .Some(nt) {
                 for pd in move new_pdata {
                     let _ = nt.fn_tables.add_static_table(pd.0, pd.1, move pd.2)
+                }
+                for img in move new_vm_imgs {
+                    let _ = nt.vm.register_mapped_image(img.base, img.size, img.nt_path)
+                    for sec in img.sections {
+                        let _ = nt.vm.register_image_section(sec.0, sec.1, sec.2)
+                    }
                 }
                 true
             } else {
@@ -913,79 +1397,135 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
         }
     }
 
-    if next_thunks != prev_thunks || next_mods != prev_mods {
-        std.sync.Shared.with_mutex(h.meta) { mut meta =>
-            for pair in new_builtins {
-                if !meta.thunk_map.contains(pair.0) {
-                    meta.hook_vas.push(pair.0)
-                    meta.hook_dirty = true
-                    if band_slot(pair.1, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
-                        let kid32 = kid.to_u32()
-                        if is_fast_leaf_k32_id(kid32) {
-                            meta.leaf_k32_thunks.push((pair.0, kid32))
-                        }
-                    } else if band_slot(pair.1, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
-                        let cid32 = cid.to_u32()
-                        if is_fast_leaf_crt_id(cid32) {
-                            meta.leaf_crt_thunks.push((pair.0, cid32))
-                        }
-                    } else if win32_d3d12_com.is_d3d12_va(pair.1) {
-                        meta.d3d12_thunks.push(pair.0)
+    std.sync.Shared.with_mutex(h.meta) { mut meta =>
+        for pair in new_builtins {
+            if !meta.thunk_map.contains(pair.0) {
+                meta.hook_vas.push(pair.0)
+                meta.hook_dirty = true
+                if band_slot(pair.1, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
+                    let kid32 = kid.to_u32()
+                    if is_fast_leaf_k32_id(kid32) {
+                        meta.leaf_k32_thunks.push((pair.0, kid32))
                     }
+                } else if band_slot(pair.1, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
+                    let cid32 = cid.to_u32()
+                    if is_fast_leaf_crt_id(cid32) {
+                        meta.leaf_crt_thunks.push((pair.0, cid32))
+                    }
+                } else if win32_d3d12_com.is_d3d12_va(pair.1) {
+                    meta.d3d12_thunks.push(pair.0)
                 }
-                meta.thunk_map.insert(pair.0, pair.1)
             }
-            for tr in move new_traps {
-                if !meta.trap_map.contains(tr.0) {
-                    meta.hook_vas.push(tr.0)
-                    meta.hook_dirty = true
-                }
-                meta.trap_map.insert(tr.0, move tr.1)
+            meta.thunk_map.insert(pair.0, pair.1)
+        }
+        for tr in move new_traps {
+            if !meta.trap_map.contains(tr.0) {
+                meta.hook_vas.push(tr.0)
+                meta.hook_dirty = true
             }
-            meta.synced_thunk_count = next_thunks
-            if pdata_synced {
-                meta.synced_fn_tables = next_mods
-            }
+            meta.trap_map.insert(tr.0, move tr.1)
+        }
+        meta.synced_thunk_count = next_thunks
+        if nt_synced {
+            meta.synced_fn_tables = next_mods
+            meta.synced_vm_images = next_mods
+        }
+        if rebuilt_unres {
+            meta.synced_unresolved_count = next_unres
+            meta.synced_wine_stub_count = next_wine
             meta.unresolved_labels = move unres_labels
         }
     }
 }
 
-priv fn ensure_hook_buffer(h: RunnerHandle) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
-    let ps = host_page_bytes()
-    std.sync.Shared.with_mutex(h.meta) { mut meta =>
-        if !meta.hook_dirty {
+priv fn ensure_hook_buffer_meta(
+    mut meta: SharedMeta,
+    ps: u64,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if !meta.hook_dirty {
+        return (meta.hook_buf_va, meta.hook_buf_len)
+    }
+    meta.hook_vas.sort()
+    let count = meta.hook_vas.len()
+    if count == 0u64 {
+        meta.hook_buf_len = 0u64
+        meta.hook_dirty = false
+        return (0u64, 0u64)
+    }
+    let need = port_bytes.align_up_u64(count * 8u64, ps) ?? (count * 8u64 + ps)
+    if meta.hook_buf_va == 0u64 || meta.hook_buf_bytes < need {
+        let doubled = std.u64.saturating_mul(meta.hook_buf_bytes, 2u64)
+        let capped_doubled = std.num.min(doubled, std.u64.saturating_add(need, 16u64 << 20))
+        let alloc_sz = std.num.max(std.num.max(need, ps), capped_doubled)
+        let .Ok(new_va) = try port_guest_mem.vm_alloc(0u64, alloc_sz, port_guest_mem.PROT_RW, false) else {
             return (meta.hook_buf_va, meta.hook_buf_len)
         }
-        meta.hook_vas.sort()
-        let count = meta.hook_vas.len()
-        if count == 0u64 {
-            meta.hook_buf_len = 0u64
-            meta.hook_dirty = false
-            return (0u64, 0u64)
-        }
-        let need = port_bytes.align_up_u64(count * 8u64, ps) ?? (count * 8u64 + ps)
-        if meta.hook_buf_va == 0u64 || meta.hook_buf_bytes < need {
-            if meta.hook_buf_va != 0u64 && meta.hook_buf_bytes != 0u64 {
-                let _ = (try port_guest_mem.vm_free(meta.hook_buf_va, meta.hook_buf_bytes)).is_ok()
-                meta.hook_buf_va = 0u64
-                meta.hook_buf_bytes = 0u64
-            }
-            let alloc_sz = std.num.max(need, ps)
-            if (try port_guest_mem.vm_alloc(0u64, alloc_sz, port_guest_mem.PROT_RW, false)) is .Ok(va) {
-                meta.hook_buf_va = va
-                meta.hook_buf_bytes = alloc_sz
-            } else {
-                meta.hook_buf_len = 0u64
-                return (0u64, 0u64)
-            }
-        }
         for i in 0u64..count {
-            port_guest_mem.GuestMemSys.wr_u64(meta.hook_buf_va + i * 8u64, meta.hook_vas[i])
+            port_guest_mem.GuestMemSys.wr_u64(new_va + i * 8u64, meta.hook_vas[i])
         }
+        port_guest_mem.fence(.Release)
+        // Retire the previous backing allocation instead of freeing it immediately so
+        // concurrent worker threads scanning it inside `with_fault_trap` never UAF.
+        if meta.hook_buf_va != 0u64 && meta.hook_buf_bytes != 0u64 {
+            meta.retired_hook_bufs.push((meta.hook_buf_va, meta.hook_buf_bytes))
+        }
+        meta.hook_buf_va = new_va
+        meta.hook_buf_bytes = alloc_sz
         meta.hook_buf_len = count
         meta.hook_dirty = false
-        (meta.hook_buf_va, count)
+        return (new_va, count)
+    }
+    for i in 0u64..count {
+        port_guest_mem.GuestMemSys.wr_u64(meta.hook_buf_va + i * 8u64, meta.hook_vas[i])
+    }
+    meta.hook_buf_len = count
+    meta.hook_dirty = false
+    (meta.hook_buf_va, count)
+}
+
+priv fn free_hook_buffers_meta(mut meta: SharedMeta) needs { port_guest_mem.GuestMemSys } {
+    for old in meta.retired_hook_bufs {
+        if old.0 != 0u64 && old.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(old.0, old.1)).is_ok()
+        }
+    }
+    meta.retired_hook_bufs.clear()
+    if meta.hook_buf_va != 0u64 && meta.hook_buf_bytes != 0u64 {
+        let _ = (try port_guest_mem.vm_free(meta.hook_buf_va, meta.hook_buf_bytes)).is_ok()
+        meta.hook_buf_va = 0u64
+        meta.hook_buf_bytes = 0u64
+        meta.hook_buf_len = 0u64
+    }
+}
+
+priv fn ensure_thread_coproc_page(h: RunnerHandle) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    let existing = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        match m.thread_coproc_pages.get_cloned(os_tid) {
+            .Some(p) => p.0
+            .None => 0u64
+        }
+    }
+    if existing != 0u64 {
+        return existing
+    }
+    let ps = host_page_bytes()
+    let sz = std.num.max(COPROC_MIN_BYTES, ps)
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, false) else {
+        return 0u64
+    }
+    let _ = (try x86_interp.write_x87_raw(va + COPROC_OFF_X87, x86_cpu.X87State.new())).is_ok()
+    let _ = (try x86_avx512.write_avx512_raw(va + COPROC_OFF_AVX512, x86_avx512.Avx512State.new())).is_ok()
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        m.thread_coproc_pages.insert(os_tid, (va, sz))
+    }
+    va
+}
+
+priv fn free_thread_coproc_page(h: RunnerHandle, os_tid: u64) needs { port_guest_mem.GuestMemSys } {
+    let prev = std.sync.Shared.with_mutex(h.meta) { mut m => m.thread_coproc_pages.remove(os_tid) }
+    if prev is .Some(p) && p.0 != 0u64 && p.1 != 0u64 {
+        let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
     }
 }
 
@@ -1332,7 +1872,15 @@ priv layer RunnerModuleInfoHooks(
     fn add_ref(module_handle: u64) -> bool {
         std.sync.Shared.with_mutex(h.mapper) { mut slot =>
             if slot is .Some(m) {
-                return m.module_by_base(module_handle).is_some()
+                for i in 0u64..m.state.modules.len() {
+                    if m.state.modules[i].base == module_handle {
+                        let cur = m.state.modules[i].ref_count
+                        if !m.state.modules[i].pinned && cur != port_mapper.PINNED_REF_COUNT {
+                            m.state.modules[i].ref_count = std.num.min(cur + 1u32, port_mapper.PINNED_REF_COUNT - 1u32)
+                        }
+                        return true
+                    }
+                }
             }
             false
         }
@@ -1652,12 +2200,117 @@ priv fn run_pending_init_entries(
     .None
 }
 
+@derive(Eq, Show)
+priv enum LoadDllPlan {
+    Disabled
+    BuiltinFirst { target: str, fallback_disk: bool }
+    DiskOnly { disk_name: str }
+    DiskFirst { disk_name: str, builtin_fallback: Option<str> }
+}
+
+priv fn is_api_set_dll(norm: str) -> bool {
+    norm.starts_with("api-ms-win-") || norm.starts_with("ext-ms-win-")
+}
+
+priv fn is_known_builtin_dll(
+    name: str,
+    tsv_builtins: Set<str>,
+) -> bool {
+    let norm = port_manifest.normalize_dll_name(name)
+    if is_api_set_dll(norm) {
+        return true
+    }
+    let canon = port_manifest.dll_map.canonical_dll(norm)
+    is_wired_builtin_dll(norm)
+        || is_wired_builtin_dll(canon)
+        || tsv_builtins.contains(norm)
+        || tsv_builtins.contains(canon)
+}
+
+/// Resolve dynamic `load_dll` routing precedence before touching disk:
+/// explicit `m.routing` overrides (`Disabled`, `GuestOnly`, `Guest`, `Builtin`, `Alias`)
+/// take priority; otherwise any wired builtin, API-set, or TSV-backed builtin
+/// (`versioned_forwards.tsv` / `db/wine12_exports.tsv`) resolves as `BuiltinFirst`
+/// unless `disable_all_builtin_overrides()` is active. Returns `.None` on alias cycle.
+priv fn resolve_load_dll_plan(
+    routing: port_manifest.dll_map.DllRoutingTable,
+    base_name: str,
+    tsv_builtins: Set<str>,
+    is_native_auth: bool,
+) -> Option<(str, LoadDllPlan)> {
+    let start_norm = port_manifest.normalize_dll_name(base_name)
+    let cur = start_norm.clone()
+    let seen: Vec<str> = []
+    let explicit: Option<port_manifest.dll_map.DllRoute> = .None
+    let routes = routing.routes()
+    for _ in 0u64..port_mapper.MAX_ALIAS_DEPTH {
+        match routes.get_view(cur) {
+            .Some(.Alias(next)) => {
+                if next == cur || seen.contains(next) {
+                    return .None
+                }
+                seen.push(move cur)
+                cur = next.clone()
+            }
+            .Some(r) => {
+                explicit = .Some(r.to_owned())
+                break
+            }
+            .None => break
+        }
+    }
+    if explicit.is_none() {
+        if routes.get_view(cur) is .Some(.Alias(_)) {
+            return .None
+        }
+    }
+    let known = is_known_builtin_dll(cur, tsv_builtins)
+    let plan: LoadDllPlan = match move explicit {
+        .Some(.Disabled) => .Disabled
+        .Some(.GuestOnly) => .DiskOnly { disk_name: cur.clone() }
+        .Some(.Guest) => .DiskFirst {
+            disk_name: cur.clone()
+            builtin_fallback: if known { .Some(cur.clone()) } else { .None }
+        }
+        .Some(.Builtin { provider }) => {
+            let target = match move provider {
+                .Some(p) => p
+                .None => cur.clone()
+            }
+            let target_known = is_known_builtin_dll(target, tsv_builtins)
+            .BuiltinFirst { target, fallback_disk: !target_known && !is_native_auth }
+        }
+        .Some(.Alias(_)) => return .None
+        .None => {
+            if is_api_set_dll(cur) {
+                .BuiltinFirst { target: cur.clone(), fallback_disk: false }
+            } else if routing.disable_all_builtin_overrides() {
+                .DiskFirst {
+                    disk_name: cur.clone()
+                    builtin_fallback: if known { .Some(cur.clone()) } else { .None }
+                }
+            } else if known {
+                .BuiltinFirst { target: cur.clone(), fallback_disk: false }
+            } else {
+                .DiskOnly { disk_name: cur.clone() }
+            }
+        }
+    }
+    .Some((move cur, move plan))
+}
+
+priv fn bump_module_ref_count(mut lm: port_mapper.LoadedModule) {
+    if !lm.pinned && lm.ref_count != port_mapper.PINNED_REF_COUNT {
+        lm.ref_count = std.num.min(lm.ref_count + 1u32, port_mapper.PINNED_REF_COUNT - 1u32)
+    }
+}
+
 priv layer RunnerLoaderHooks(
     move h: RunnerHandle,
 ): win32_ntdll.LoaderHooks needs { RunnerHostServices, RunnerBaseLayers, std.sys.Fs } {
     defer close_runner_handle(move h)
 
-    fn load_dll(search_path: Option<str>, _flags: u32, module_name: str) -> u64 fails { win32_ntdll.LoaderError } {
+    fn load_dll(search_path: Option<str>, flags: u32, module_name: str) -> u64 fails { win32_ntdll.LoaderError } {
         if str_contains_nul(module_name) {
             fail .InvalidParameter
         }
@@ -1665,8 +2318,20 @@ priv layer RunnerLoaderHooks(
         if !is_safe_dll_basename(base_name) {
             fail .InvalidParameter
         }
-        let (win_dir, dirs, verbose, trace_gpu) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-            (m.win_dir.clone(), m.search_dirs.clone(), m.verbose, m.trace_gpu)
+        let (win_dir, dirs, verbose, trace_gpu, tsv_builtins) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            (m.win_dir.clone(), m.search_dirs.clone(), m.verbose, m.trace_gpu, m.tsv_builtin_dlls.clone())
+        }
+        // Check routing, wired builtins, and the full TSV-backed builtin DLL set BEFORE
+        // reading any guest DLL bytes from disk (honoring explicit `m.routing` overrides).
+        let plan_opt: Option<(str, LoadDllPlan)> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+            let .Some(m) = slot else { return .None }
+            let canon = m.registry.canonical_dll(base_name)
+            let is_na = m.registry.is_native_authoritative(canon)
+            resolve_load_dll_plan(m.routing, base_name, tsv_builtins, is_na)
+        }
+        let .Some((eff_norm, plan)) = move plan_opt else {
+            log_verbose(verbose || trace_gpu, "load_dll($base_name) failed: routing alias cycle or mapper unavailable")
+            fail .DllNotFound
         }
         // Resolve explicit guest paths and guest `search_path` entries strictly through
         // `Vfs` — never pass raw guest strings directly to host `std.sys.Fs`.
@@ -1683,6 +2348,10 @@ priv layer RunnerLoaderHooks(
         } else {
             .None
         }
+        if plan is .Disabled {
+            log_verbose(verbose || trace_gpu, "load_dll($base_name) disabled by routing")
+            fail .DllNotFound
+        }
         if search_path is .Some(sp) {
             let parts = sp.split(";")
             for raw_part in parts {
@@ -1697,62 +2366,148 @@ priv layer RunnerLoaderHooks(
                 }
             }
         }
-        // Check if already loaded (after validating any explicit guest path against VFS).
+        // Check if already loaded (incrementing ref_count for non-pinned modules).
+        let lookup_name = match plan {
+            .BuiltinFirst { target, .. } => target.clone()
+            _ => eff_norm.clone()
+        }
         let existing: Option<u64> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
-            if slot is .Some(m) {
-                if m.find_module(base_name) is .Some(lm) {
-                    return .Some(lm.base)
-                }
+            let .Some(m) = slot else { return .None }
+            let idx_opt: Option<u64> = match m.find_module_index(lookup_name) {
+                .Some(i) => .Some(i)
+                .None => m.find_module_index(base_name)
+            }
+            if idx_opt is .Some(idx) {
+                bump_module_ref_count(mut m.state.modules[idx])
+                return .Some(m.state.modules[idx].base)
             }
             .None
         }
         if existing is .Some(b) {
             return b
         }
-        // Read guest DLL bytes with bounded `O_NOFOLLOW` I/O from the VFS-resolved path
-        // (for explicit paths) or from configured + VFS-resolved `search_dirs` (for bare names).
-        let bytes_opt: Option<Vec<u8>> = match explicit_host {
-            .Some(hp) => read_regular_dll_bounded(hp)
-            .None => read_guest_dll_bytes(dirs.view_of(), base_name)
-        }
+
+        // Read guest DLL bytes with bounded `O_NOFOLLOW` I/O only when the plan selects
+        // disk first (or as an explicit fallback when builtin loading is unavailable).
         let prev_mod_count: u64 = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
             if slot is .Some(m) { m.modules().len() } else { 0u64 }
         }
-        let load_res: Result<(u64, u32, str, str, bool), str> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
-            let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
-            let res: Result<(u64, u32, str, str, bool), str> = match bytes_opt {
-                .Some(data) => {
-                    let win_full = join_win_dir_file(win_dir, base_name)
-                    let prev_sm = m.config.strict_missing_modules
-                    m.config.strict_missing_modules = true
+        let load_res: Result<(u64, u32, str, str, bool), str> = match move plan {
+            .BuiltinFirst { target, fallback_disk } => {
+                let b_res: Result<(u64, u32, str, str, bool), str> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+                    let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
                     let out = try {
-                        let idx = m.load_dll(base_name, win_full, data.view_of()) { dep =>
-                            if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs.view_of(), dep) }
-                        }?
+                        let idx = m.load_builtin(target)?
                         let lm = m.modules()[idx]
                         .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
                     } catch {
                         e => .Err(e.to_string())
                     }
-                    m.config.strict_missing_modules = prev_sm
+                    slot = .Some(move m)
                     out
                 }
-                .None => {
-                    if is_wired_builtin_dll(base_name) {
-                        try {
-                            let idx = m.load_builtin(base_name)?
+                match move b_res {
+                    .Ok(v) => .Ok(v)
+                    .Err(berr) => {
+                        if !fallback_disk {
+                            .Err(berr)
+                        } else {
+                            let bytes_opt: Option<Vec<u8>> = match explicit_host {
+                                .Some(hp) => read_regular_dll_bounded(hp)
+                                .None => read_guest_dll_bytes(dirs.view_of(), eff_norm)
+                            }
+                            match move bytes_opt {
+                                .None => .Err(berr)
+                                .Some(data) => std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+                                    let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
+                                    let win_full = join_win_dir_file(win_dir, base_name)
+                                    let prev_sm = m.config.strict_missing_modules
+                                    m.config.strict_missing_modules = true
+                                    let out = try {
+                                        let idx = m.load_dll(base_name, win_full, data.view_of()) { dep =>
+                                            if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs.view_of(), dep) }
+                                        }?
+                                        let lm = m.modules()[idx]
+                                        .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
+                                    } catch {
+                                        e => .Err(e.to_string())
+                                    }
+                                    m.config.strict_missing_modules = prev_sm
+                                    slot = .Some(move m)
+                                    out
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .DiskOnly { disk_name } => {
+                let bytes_opt: Option<Vec<u8>> = match explicit_host {
+                    .Some(hp) => read_regular_dll_bounded(hp)
+                    .None => read_guest_dll_bytes(dirs.view_of(), disk_name)
+                }
+                match move bytes_opt {
+                    .None => .Err("not found")
+                    .Some(data) => std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+                        let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
+                        let win_full = join_win_dir_file(win_dir, base_name)
+                        let prev_sm = m.config.strict_missing_modules
+                        m.config.strict_missing_modules = true
+                        let out = try {
+                            let idx = m.load_dll(base_name, win_full, data.view_of()) { dep =>
+                                if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs.view_of(), dep) }
+                            }?
                             let lm = m.modules()[idx]
                             .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
                         } catch {
                             e => .Err(e.to_string())
                         }
-                    } else {
-                        .Err("not found")
+                        m.config.strict_missing_modules = prev_sm
+                        slot = .Some(move m)
+                        out
                     }
                 }
             }
-            slot = .Some(move m)
-            res
+            .DiskFirst { disk_name, builtin_fallback } => {
+                let bytes_opt: Option<Vec<u8>> = match explicit_host {
+                    .Some(hp) => read_regular_dll_bounded(hp)
+                    .None => read_guest_dll_bytes(dirs.view_of(), disk_name)
+                }
+                std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+                    let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
+                    let res: Result<(u64, u32, str, str, bool), str> = match move bytes_opt {
+                        .Some(data) => {
+                            let win_full = join_win_dir_file(win_dir, base_name)
+                            let prev_sm = m.config.strict_missing_modules
+                            m.config.strict_missing_modules = true
+                            let out = try {
+                                let idx = m.load_dll(base_name, win_full, data.view_of()) { dep =>
+                                    if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs.view_of(), dep) }
+                                }?
+                                let lm = m.modules()[idx]
+                                .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
+                            } catch {
+                                e => .Err(e.to_string())
+                            }
+                            m.config.strict_missing_modules = prev_sm
+                            out
+                        }
+                        .None => match move builtin_fallback {
+                            .Some(target) => try {
+                                let idx = m.load_builtin(target)?
+                                let lm = m.modules()[idx]
+                                .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
+                            } catch {
+                                e => .Err(e.to_string())
+                            }
+                            .None => .Err("not found")
+                        }
+                    }
+                    slot = .Some(move m)
+                    res
+                }
+            }
+            .Disabled => .Err("disabled")
         }
         let info = match move load_res {
             .Ok(v) => v
@@ -1762,39 +2517,56 @@ priv layer RunnerLoaderHooks(
             }
         }
         log_verbose(verbose || trace_gpu, "load_dll($base_name) -> ${win32_abi_core.format_hex_u64(info.0)} (builtin=${info.4})")
+        // Syncs thunks, `.pdata`, and `nt_state.vm.register_mapped_image` + `register_image_section`.
         sync_mapper_artifacts(h)
         if !info.4 {
-            let empty_exe: [u8] = []
-            load_aot_for_runner_modules(h, .None, empty_exe, prev_mod_count, verbose, false)
+            load_aot_for_runner_modules(h, prev_mod_count, verbose, false)
             attach_tls_to_all_live_threads(h)
-            // Run `DllMain(DLL_PROCESS_ATTACH)` for the newly loaded guest DLL after
-            // verifying recursion depth and live `active_rsp` against stack bounds.
-            let tf = get_thread_frame(h)
-            let depth = std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth }
-            let active_rsp = tf.active_rsp
-            let teb = tf.teb_va
-            let stack_limit = tf.stack_limit
-            let stack_base = tf.stack_base
-            if depth >= MAX_CALLBACK_DEPTH {
-                meta_set_pending_if_none(h, .Fault { exit_code: EXIT_FAULT, reason: "DllMain callback depth exceeded" })
-                fail .DllInitFailed
-            }
-            let .Some(cb_rsp) = callback_entry_rsp(active_rsp, stack_limit, stack_base) else {
-                meta_set_pending_if_none(h, .Fault { exit_code: EXIT_FAULT, reason: "DllMain RSP outside guest stack bounds" })
-                fail .DllInitFailed
-            }
-            std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth += 1u64 }
-            defer {
-                std.sync.Shared.with_mutex(h.meta) { mut m =>
-                    if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+            let skip_dll_main = (flags & (
+                DONT_RESOLVE_DLL_REFERENCES
+                    | LOAD_LIBRARY_AS_DATAFILE
+                    | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+                    | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+            )) != 0u32
+            if skip_dll_main {
+                let plan_len = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+                    if slot is .Some(m) { m.init_plan().len() } else { 0u64 }
                 }
-            }
-            let cb_cpu = x86_cpu.Cpu.new()
-            cb_cpu.write_gpr(.RSP, cb_rsp)
-            cb_cpu.jx.teb = teb
-            if run_pending_init_entries(h, mut cb_cpu) is .Some(ps) {
-                meta_set_pending_if_none(h, ps)
-                fail .DllInitFailed
+                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                    if plan_len > m.init_cursor {
+                        m.init_cursor = plan_len
+                    }
+                }
+            } else {
+                // Run `DllMain(DLL_PROCESS_ATTACH)` for the newly loaded guest DLL after
+                // verifying recursion depth and live `active_rsp` against stack bounds.
+                let tf = get_thread_frame(h)
+                let depth = std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth }
+                let active_rsp = tf.active_rsp
+                let teb = tf.teb_va
+                let stack_limit = tf.stack_limit
+                let stack_base = tf.stack_base
+                if depth >= MAX_CALLBACK_DEPTH {
+                    meta_set_pending_if_none(h, .Fault { exit_code: EXIT_FAULT, reason: "DllMain callback depth exceeded" })
+                    fail .DllInitFailed
+                }
+                let .Some(cb_rsp) = callback_entry_rsp(active_rsp, stack_limit, stack_base) else {
+                    meta_set_pending_if_none(h, .Fault { exit_code: EXIT_FAULT, reason: "DllMain RSP outside guest stack bounds" })
+                    fail .DllInitFailed
+                }
+                std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth += 1u64 }
+                defer {
+                    std.sync.Shared.with_mutex(h.meta) { mut m =>
+                        if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+                    }
+                }
+                let cb_cpu = x86_cpu.Cpu.new()
+                cb_cpu.write_gpr(.RSP, cb_rsp)
+                cb_cpu.jx.teb = teb
+                if run_pending_init_entries(h, mut cb_cpu) is .Some(ps) {
+                    meta_set_pending_if_none(h, ps)
+                    fail .DllInitFailed
+                }
             }
         }
         fire_dll_notifications(
@@ -1809,11 +2581,31 @@ priv layer RunnerLoaderHooks(
     }
 
     fn unload_dll(module_handle: u64) fails { win32_ntdll.LoaderError } {
-        let info_opt: Option<(u64, u32, str, str, bool, bool, u64)> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
-            if slot is .Some(m) {
-                if m.module_by_base(module_handle) is .Some(lm) {
-                    let entry = if lm.entry_rva != 0u32 { lm.base + lm.entry_rva.to_u64() } else { 0u64 }
-                    return .Some((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.pinned, lm.is_builtin, entry))
+        let info_opt: Option<(u64, u32, str, str, bool, u64)> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+            let .Some(m) = slot else { return .None }
+            for i in 0u64..m.state.modules.len() {
+                if m.state.modules[i].base == module_handle {
+                    let base_va = m.state.modules[i].base
+                    let sz_img = m.state.modules[i].size_of_image
+                    let full_p = m.state.modules[i].full_path.clone()
+                    let mod_n = m.state.modules[i].name.clone()
+                    let cur_rc = m.state.modules[i].ref_count
+                    let is_fixed = m.state.modules[i].pinned || m.state.modules[i].is_builtin || cur_rc == port_mapper.PINNED_REF_COUNT
+                    let entry = if m.state.modules[i].initialized && m.state.modules[i].entry_rva != 0u32 {
+                        base_va + m.state.modules[i].entry_rva.to_u64()
+                    } else {
+                        0u64
+                    }
+                    let should_detach = false
+                    if !is_fixed {
+                        if cur_rc > 1u32 {
+                            m.state.modules[i].ref_count = cur_rc - 1u32
+                        } else if cur_rc == 1u32 {
+                            m.state.modules[i].ref_count = 0u32
+                            should_detach = true
+                        }
+                    }
+                    return .Some((base_va, sz_img, full_p, mod_n, should_detach, entry))
                 }
             }
             .None
@@ -1821,9 +2613,13 @@ priv layer RunnerLoaderHooks(
         let .Some(info) = move info_opt else {
             fail .DllNotFound
         }
-        if !info.4 {
-            if !info.5 && info.6 != 0u64 {
-                let _ = invoke_guest_callback(h, info.6, info.0, x86_exec.DLL_PROCESS_DETACH.to_u64(), 0u64, 0u64).is_ok()
+        // Note: `port_mapper.ImageMapper` exposes only `unload_all` (no single-module
+        // `unload_module`), so we run `DLL_PROCESS_DETACH` and unload notifications once
+        // when `ref_count` transitions `1 -> 0` while keeping the mapping alive in
+        // `ImageMapper` and `nt_state.vm` (never double-freeing or dangling `by_name`).
+        if info.4 {
+            if info.5 != 0u64 {
+                let _ = invoke_guest_callback(h, info.5, info.0, x86_exec.DLL_PROCESS_DETACH.to_u64(), 0u64, 0u64).is_ok()
             }
             fire_dll_notifications(
                 h,
@@ -1863,13 +2659,21 @@ priv layer RunnerLoaderHooks(
         if module_handle == 0u64 {
             fail .InvalidHandle
         }
-        let found: Option<u64> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
-            let .Some(m) = std.mem.take(mut slot) else { return .None }
+        let (found, mapper_changed): (Option<u64>, bool) = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+            let .Some(m) = std.mem.take(mut slot) else { return (.None, false) }
+            let before_t = m.thunk_table().len()
+            let before_m = m.modules().len()
+            let before_u = m.unresolved_imports().len()
             let r = (try m.resolve_export(module_handle, key.clone())).ok() ?? .None
+            let changed = m.thunk_table().len() != before_t
+                || m.modules().len() != before_m
+                || m.unresolved_imports().len() != before_u
             slot = .Some(move m)
-            r
+            (r, changed)
         }
-        sync_mapper_artifacts(h)
+        if mapper_changed {
+            sync_mapper_artifacts(h)
+        }
         if found is .Some(va) && va != 0u64 {
             return va
         }
@@ -2155,6 +2959,7 @@ priv fn dispatch_kernel32_call(
         return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_QUERY_PERF_COUNTER {
+        maybe_refresh_kuser_throttled(h)
         return .Continue { rax: win32_kernel32.query_performance_counter(args.arg(0u64)).to_u64() }
     }
     if id == win32_kernel32.EXP_GET_TICK_COUNT {
@@ -2465,8 +3270,37 @@ priv fn dispatch_kernel32_call(
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32!$name" })
     }
     let outcome = win32_kernel32.dispatch_kernel32_by_id(mut k32, mut nt, id, args)
+    if id == win32_kernel32.EXP_TLS_ALLOC {
+        if outcome is .Return64(idx) && idx < 64u64 {
+            let bit = 1u64 << idx
+            std.sync.Shared.with(h.tls_alloc_mask_lo) { a =>
+                a.store(a.load(.Relaxed) | bit, .Release)
+            }
+        }
+    } else if id == win32_kernel32.EXP_TLS_FREE {
+        if outcome is .Return64(ok) && ok != 0u64 && args.rcx < 64u64 {
+            let mask = std.u64.MAX ^ (1u64 << args.rcx)
+            std.sync.Shared.with(h.tls_alloc_mask_lo) { a =>
+                a.store(a.load(.Relaxed) & mask, .Release)
+            }
+        }
+    }
     put_slot_mt(h, SLOT_NT, h.nt, move nt)
     put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    if id == win32_kernel32.EXP_TLS_SET_VALUE {
+        if outcome is .Return64(ok) && ok != 0u64 {
+            let cur_teb = win32_rt_base.tls_get_teb()
+            if cur_teb != 0u64 {
+                let tid = current_jit_tid()
+                std.sync.Shared.with_mutex(h.jit_engines) { mut tbl =>
+                    if tbl.remove(tid) is .Some(s) {
+                        s.teb_tls_registered = cur_teb
+                        tbl.insert(tid, move s)
+                    }
+                }
+            }
+        }
+    }
     match outcome {
         .Return64(v) => {
             if v == 0u64 && meta_trace_gpu(h) && (id == win32_kernel32.EXP_VIRTUAL_ALLOC || id == win32_kernel32.EXP_HEAP_ALLOC) {
@@ -3004,6 +3838,60 @@ priv fn dispatch_uga_call(
     }
 }
 
+priv fn write_bounded_cstr(dst_va: u64, s: str, max_bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 || max_bytes == 0u64 {
+        return
+    }
+    let copy_n = s.floor_char_boundary(std.num.min(s.len(), max_bytes - 1u64))
+    if copy_n > 0u64 {
+        let slice: view str = s[0u64..copy_n]
+        let raw: [u8] = slice
+        port_guest_mem.GuestMemSys.write_from(dst_va, raw, copy_n)
+    }
+    port_guest_mem.GuestMemSys.wr_u8(dst_va + copy_n, 0u8)
+}
+
+priv fn dispatch_wine_stub_exception(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    dll: str,
+    name: str,
+    importer: str,
+    call_rip: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let label = "$dll!$name"
+    let caller = win32_abi_core.format_hex_u64(call_rip)
+    emit_stderr_line("WINE_STUB $label (from $importer, rip=$caller)")
+    let ps = host_page_bytes()
+    let str_page: u64 = (try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    defer {
+        if str_page != 0u64 {
+            let _ = (try port_guest_mem.vm_free(str_page, ps)).is_ok()
+        }
+    }
+    let args: [u64; 15] = [0u64; 15]
+    if str_page != 0u64 {
+        write_bounded_cstr(str_page, dll, 512u64)
+        write_bounded_cstr(str_page + 512u64, name, 512u64)
+        args[0] = str_page
+        args[1] = str_page + 512u64
+    }
+    let act = provide { RunnerGuestDispatch(h.share()) } {
+        dispatch_guest_exception(
+            h,
+            mut cpu,
+            win32_abi_core.EXCEPTION_WINE_STUB,
+            win32_abi_core.EXCEPTION_NONCONTINUABLE,
+            2u32,
+            args,
+        )
+    }
+    match move act {
+        .Stop(.Fault { exit_code, .. }) => .Stop(.Fault { exit_code, reason: "WINE_STUB $label" })
+        other => other
+    }
+}
+
 priv fn dispatch_host_call(
     h: RunnerHandle,
     target_va: u64,
@@ -3044,6 +3932,9 @@ priv fn dispatch_host_call(
         (m.verbose, rva, tr)
     }
     if trap_opt is .Some(tr) {
+        if tr.is_wine_stub {
+            return dispatch_wine_stub_exception(h, mut cpu, tr.dll, tr.name, tr.importer, call_rip)
+        }
         let label = "${tr.dll}!${tr.name}"
         let caller = win32_abi_core.format_hex_u64(call_rip)
         emit_stderr_line("UNIMPLEMENTED $label (from ${tr.importer}, rip=$caller)")
@@ -3066,20 +3957,25 @@ priv fn dispatch_host_call(
         .TrapHandler => {
             // `encode_trap_thunk_x64` calls `TRAP_HANDLER_VA(trap_id, ret_addr, saved_regs)`.
             let trap_id = rcx
-            let label = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+            let (t_dll, t_name, t_imp, t_wine): (str, str, str, bool) = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
                 if slot is .Some(m) {
                     let unres = m.unresolved_imports()
                     if trap_id >= 1u64 && trap_id - 1u64 < unres.len() {
                         let u = unres[trap_id - 1u64]
                         let k = std.text.show(u.key)
-                        return "${u.dll}!$k"
+                        return (u.dll.clone(), k, u.importer.clone(), u.is_wine_stub)
                     }
                 }
-                "unknown!trap#$trap_id"
+                ("unknown", "trap#$trap_id", "unknown", false)
             }
-            let caller = win32_abi_core.format_hex_u64(rdx)
-            emit_stderr_line("UNIMPLEMENTED $label (ret=$caller)")
-            .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED $label" })
+            if t_wine {
+                dispatch_wine_stub_exception(h, mut cpu, t_dll, t_name, t_imp, rdx)
+            } else {
+                let label = "$t_dll!$t_name"
+                let caller = win32_abi_core.format_hex_u64(rdx)
+                emit_stderr_line("UNIMPLEMENTED $label (ret=$caller)")
+                .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED $label" })
+            }
         }
         .Ntdll(id) => {
             let nt_args = win32_ntdll.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
@@ -3181,6 +4077,9 @@ priv fn dispatch_host_call(
     }
 
     let _ = return_rip
+    // Single atomic load on steady state; drains `nt.take_code_invalidations()` only
+    // when `VirtualProtect`/`VirtualFree`/`FlushInstructionCache` bumped `code_gen`.
+    drain_smc_invalidations(h)
     // Propagate any termination/fault triggered inside a nested guest callback.
     let pending = meta_get_pending(h)
     if !(pending is .None) {
@@ -3255,7 +4154,29 @@ priv fn put_jit_engine(h: RunnerHandle, move eng: x86_exec.ExecEngine) needs { p
         leaf_synced: 0u64
         leaf_crt_synced: 0u64
         d3d12_synced: 0u64
+        last_decode_code_gen: win32_ntdll.code_gen()
+        teb_tls_registered: 0u64
     })
+}
+
+priv fn make_runner_jit_state(
+    aot_only: bool,
+    ic_cap: u32,
+) -> x86_jit_exec.JitExecState needs { port_guest_mem.GuestMemSys } {
+    let run_cfg = x86_jit.JitRunConfig.default()
+    run_cfg.opts = x86_jit.JitOptions.new_tuned()
+    let has_afp = (port_guest_mem.cpu_features() & port_guest_mem.CPU_FEAT_AFP) != 0u32
+    let cfg = x86_jit_exec.JitExecConfig {
+        run: run_cfg
+        chaining: .Enabled
+        ext: .Enabled
+        ic_capacity: if aot_only { 0u32 } else { ic_cap }
+        hot_threshold: if aot_only { 0u32 } else { 2u32 }
+        has_afp
+    }
+    let st = x86_jit_exec.JitExecState.with_exec_config(cfg)
+    st.set_has_afp(has_afp)
+    st
 }
 
 priv fn make_runner_jit_engine(
@@ -3381,8 +4302,9 @@ priv fn handle_host_call_result(
 /// resume via `x86_exec.JitRunner.run_burst` so `h.jit_engines` is unlocked across
 /// nested guest callbacks without pushing duplicate Win64 call frames.
 /// Note: because `JitRunnerLive` uses heap-backed `Map` caches, bursts are not
-/// `siglongjmp`-wrapped under `port_signals.with_fault_trap` (default `InterpOnly`
-/// retains per-step `Cpu` flush and full hardware `SIGSEGV`/`SIGBUS` trapping).
+/// `siglongjmp`-wrapped under `port_signals.with_fault_trap` (explicit
+/// `--no-jit` / `--interp` / `PORT_JIT=0` selects the `with_fault_trap` interpreter
+/// path with fault-accurate `Cpu` flushing and hardware signal SEH dispatch).
 /// Host CPUID feature bits honestly supported end-to-end by `x86-decode-ext`
 /// and `x86-avx` (`CRC32` -> SSE 4.2 leaf 1 ECX bit 20). `SHA1`/`SHA256` and
 /// 256-bit VEX `VAES`/`VPCLMULQDQ` remain unadvertised until implemented.
@@ -3397,7 +4319,47 @@ priv fn runner_cpuid_features() -> x86_cpu.HostFeatures {
 priv fn try_fast_leaf_k32(
     id: u32,
     rcx: u64,
+    rdx: u64,
+    tls_mask_lo: u64,
+    teb_tls_registered: bool,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if id == win32_kernel32.EXP_TLS_GET_VALUE {
+        if rcx < 64u64 && (tls_mask_lo & (1u64 << rcx)) != 0u64 {
+            let teb_va = win32_rt_base.tls_get_teb()
+            if teb_va != 0u64 {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_SUCCESS)
+                return .Some(port_guest_mem.GuestMemSys.rd_u64(teb_va + win32_abi_core.TEB_TLS_SLOTS + rcx * 8u64))
+            }
+        }
+        return .None
+    }
+    if id == win32_kernel32.EXP_TLS_SET_VALUE {
+        if teb_tls_registered && rcx < 64u64 && (tls_mask_lo & (1u64 << rcx)) != 0u64 {
+            let teb_va = win32_rt_base.tls_get_teb()
+            if teb_va != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_TLS_SLOTS + rcx * 8u64, rdx)
+                return .Some(1u64)
+            }
+        }
+        return .None
+    }
+    if id == win32_kernel32.EXP_GET_LAST_ERROR {
+        return .Some(win32_kernel32.get_last_error().to_u64())
+    }
+    if id == win32_kernel32.EXP_SET_LAST_ERROR {
+        win32_kernel32.set_last_error((rcx & 0xFFFF_FFFFu64).to_u32())
+        return .Some(0u64)
+    }
+    if id == win32_kernel32.EXP_GET_CURRENT_PROCESS_ID {
+        let teb_va = win32_rt_base.tls_get_teb()
+        if teb_va != 0u64 {
+            let pid = port_guest_mem.GuestMemSys.rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS) & 0xFFFF_FFFFu64
+            if pid != 0u64 {
+                return .Some(pid)
+            }
+        }
+        return .None
+    }
     if id == win32_kernel32.EXP_RELEASE_SRW_EXCL {
         win32_kernel32.release_srw_lock_exclusive(rcx)
         return .Some(0u64)
@@ -3447,7 +4409,12 @@ priv fn try_fast_leaf_k32(
 }
 
 priv fn is_fast_leaf_k32_id(id: u32) -> bool {
-    id == win32_kernel32.EXP_RELEASE_SRW_EXCL
+    id == win32_kernel32.EXP_TLS_GET_VALUE
+        || id == win32_kernel32.EXP_TLS_SET_VALUE
+        || id == win32_kernel32.EXP_GET_LAST_ERROR
+        || id == win32_kernel32.EXP_SET_LAST_ERROR
+        || id == win32_kernel32.EXP_GET_CURRENT_PROCESS_ID
+        || id == win32_kernel32.EXP_RELEASE_SRW_EXCL
         || id == win32_kernel32.EXP_ACQUIRE_SRW_EXCL
         || id == win32_kernel32.EXP_QUERY_PERF_COUNTER
         || id == win32_kernel32.EXP_GET_CURRENT_THREAD_ID
@@ -3876,6 +4843,157 @@ priv fn try_fast_leaf_crt(
     false
 }
 
+priv enum RuntimeExcOutcome {
+    Resumed
+    Done(GuestCallResult)
+    Unhandled
+}
+
+priv fn eh_fault_record_from_signal(
+    fault: port_signals.FaultInfo,
+    guest_rip: u64,
+) -> win32_abi_core.ExceptionRecord {
+    let rec = port_signals.fault_to_exception_record(fault, guest_rip)
+    if rec.code != 0u32 {
+        return rec
+    }
+    let code: u32 = match fault.sig {
+        port_signals.SIGSEGV => port_signals.EXCEPTION_ACCESS_VIOLATION
+        port_signals.SIGBUS => port_signals.EXCEPTION_DATATYPE_MISALIGNMENT
+        port_signals.SIGFPE => port_signals.EXCEPTION_INT_DIVIDE_BY_ZERO
+        port_signals.SIGILL => port_signals.EXCEPTION_ILLEGAL_INSTRUCTION
+        port_signals.SIGTRAP => port_signals.EXCEPTION_BREAKPOINT
+        _ => port_signals.EXCEPTION_ACCESS_VIOLATION
+    }
+    if code == port_signals.EXCEPTION_ACCESS_VIOLATION {
+        win32_abi_core.ExceptionRecord.for_guest(code, guest_rip, [fault.access_kind.to_raw(), fault.fault_addr])
+    } else {
+        win32_abi_core.ExceptionRecord.for_guest(code, guest_rip, [])
+    }
+}
+
+priv fn is_fastfail_at_rip(
+    rip: u64,
+    mnemonic: x86_ir.Mnemonic,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !(mnemonic is .Int) || rip == 0u64 {
+        return false
+    }
+    let buf: [u8; 15] = [0u8; 15]
+    let have: u64 = 0u64
+    for i in 0u64..15u64 {
+        let .Ok(addr) = try std.u64.checked_add(rip, i) else { break }
+        let .Ok(b) = try port_guest_mem.probe_ld8(addr) else { break }
+        buf[i] = b
+        have += 1u64
+    }
+    if have == 0u64 {
+        return false
+    }
+    let .Ok(insn) = x86_decode_ext.decode_ir(buf[0u64..have], rip) else { return false }
+    let stop = x86_interp.StepStop.Unimplemented { rip, mnemonic }
+    x86_interp.step_exception_status_for_insn(stop, insn) == .Some(win32_abi_core.STATUS_STACK_BUFFER_OVERRUN)
+}
+
+priv fn try_dispatch_runtime_exception(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: [u64; 15],
+    orig_rsp: u64,
+    sentinel: u64,
+    is_frame_setup: bool,
+) -> RuntimeExcOutcome needs { RunnerHostServices, RunnerBaseLayers } {
+    let os_tid = port_guest_mem.thr_self_id()
+    let max_depth = if is_frame_setup { 1u32 } else { MAX_EH_FAULT_DEPTH }
+    let cur_depth = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        let d = m.eh_fault_depth.lookup(os_tid) ?? 0u32
+        if d < max_depth {
+            m.eh_fault_depth.insert(os_tid, d + 1u32)
+        }
+        d
+    }
+    if cur_depth >= max_depth {
+        let code_hex = win32_abi_core.format_hex_u64(code.to_u64())
+        emit_stderr_line("DOUBLE_FAULT depth=$cur_depth code=$code_hex rip=${symbolize_addr(h, cpu.rip)}")
+        return .Unhandled
+    }
+    defer {
+        std.sync.Shared.with_mutex(h.meta) { mut m =>
+            if m.eh_fault_depth.lookup(os_tid) is .Some(d) {
+                if d <= 1u32 {
+                    let _ = m.eh_fault_depth.remove(os_tid)
+                } else {
+                    m.eh_fault_depth.insert(os_tid, d - 1u32)
+                }
+            }
+        }
+    }
+    let act = provide { RunnerGuestDispatch(h.share()) } {
+        dispatch_guest_exception(h, mut cpu, code, flags, num_args, args)
+    }
+    match move act {
+        .Continue { rax } => {
+            cpu.write_gpr(.RAX, rax)
+            if cpu.rip == sentinel {
+                cpu.write_gpr(.RSP, orig_rsp)
+                .Done(.Returned { rax })
+            } else {
+                .Resumed
+            }
+        }
+        .ContinueCpu => {
+            if cpu.rip == sentinel {
+                cpu.write_gpr(.RSP, orig_rsp)
+                .Done(.Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] })
+            } else {
+                .Resumed
+            }
+        }
+        .Stop(ps) => match move ps {
+            .Unwind { target } => {
+                if target.target_frame == 0u64 || target.target_frame <= orig_rsp {
+                    apply_unwind_target(mut cpu, target)
+                    eh_free_temp_unwind_page(h)
+                    std.sync.Shared.with_mutex(h.meta) { mut m => m.pending_stop = .None }
+                    .Resumed
+                } else {
+                    .Done(.Stopped(.Unwind { target }))
+                }
+            }
+            .Exit { code: c, reason } => .Done(.Stopped(.Exit { code: c, reason }))
+            .ThreadExit { code: c } => .Done(.Stopped(.ThreadExit { code: c }))
+            .Fault { .. } | .None => .Unhandled
+        }
+    }
+}
+
+priv fn release_held_jit_slot(
+    h: RunnerHandle,
+    mut held_slot: Option<RunnerJitSlot>,
+    mut cpu: x86_cpu.Cpu,
+    x87_addr: u64,
+    avx_addr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if std.mem.take(mut held_slot) is .Some(s) {
+        if cpu.jx.x87_state == x87_addr {
+            if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
+                s.eng.set_x87_state(move st)
+            }
+            cpu.jx.x87_state = 0u64
+        }
+        if cpu.jx.avx512_state == avx_addr {
+            if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
+                s.eng.set_avx512_state(move ast)
+            }
+            cpu.jx.avx512_state = 0u64
+        }
+        put_jit_slot(h, move s)
+    }
+}
+
 priv fn run_guest_call_jit(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -3941,7 +5059,7 @@ priv fn run_guest_call_jit(
         }
         let now_ns = std.sys.Clock.now()
         let cur_rsp = cpu.gpr[x86_cpu.GPR_RSP]
-        let (burst_cap, tripped, hook_delta, k32_total, crt_total, d3d_total) = {
+        let (burst_cap, tripped, hook_delta, k32_total, crt_total, d3d_total, kuser_refresh) = {
             let os_tid = port_guest_mem.thr_self_id()
             let jtid = if os_tid == 0u64 { 1u64 } else { os_tid }
             std.sync.Shared.with_mutex(h.meta) { mut m =>
@@ -3969,8 +5087,17 @@ priv fn run_guest_call_jit(
                 } else {
                     []
                 }
-                (cap, tr, delta, m.leaf_k32_thunks.len(), m.leaf_crt_thunks.len(), m.d3d12_thunks.len())
+                let kr: Option<(u64, u64)> = if m.kuser_va != 0u64 && std.u64.saturating_sub(now_ns, m.kuser_last_refresh_ns) >= KUSER_REFRESH_INTERVAL_NS {
+                    m.kuser_last_refresh_ns = now_ns
+                    .Some((m.kuser_va, m.boot_ns))
+                } else {
+                    .None
+                }
+                (cap, tr, delta, m.leaf_k32_thunks.len(), m.leaf_crt_thunks.len(), m.d3d12_thunks.len(), kr)
             }
+        }
+        if kuser_refresh is .Some((kva, bns)) {
+            refresh_kuser_times_at(kva, bns, now_ns)
         }
         if burst_cap == 0u64 {
             let rip_sym = symbolize_addr(h, if entered { cpu.rip } else { entry_rip })
@@ -4000,6 +5127,11 @@ priv fn run_guest_call_jit(
             if !jslot.eng.hooks.is_host_target(va) {
                 let _ = (try jslot.eng.hooks.register(va, "thunk", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
             }
+        }
+        let cur_cgen = win32_ntdll.code_gen()
+        if jslot.last_decode_code_gen != cur_cgen {
+            jslot.eng.cache.clear()
+            jslot.last_decode_code_gen = cur_cgen
         }
         if !verbose_mode
             && (jslot.leaf_synced < k32_total
@@ -4090,6 +5222,21 @@ priv fn run_guest_call_jit(
                 }
                 .Ok(.Unimplemented { rip, mnemonic, steps }) => {
                     std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    if is_fastfail_at_rip(rip, mnemonic) {
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let ff_args: [u64; 15] = [0u64; 15]
+                        ff_args[0] = cpu.gpr[x86_cpu.GPR_RCX]
+                        let ff_code = win32_abi_core.STATUS_STACK_BUFFER_OVERRUN.cast_unsigned()
+                        match try_dispatch_runtime_exception(h, mut cpu, ff_code, win32_abi_core.EXCEPTION_NONCONTINUABLE, 1u32, ff_args, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT STATUS_STACK_BUFFER_OVERRUN rip=$sym code=${ff_args[0]}")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "STATUS_STACK_BUFFER_OVERRUN at $sym" })
+                            }
+                        }
+                    }
                     let mn_name = mnemonic.to_name()
                     let sym = symbolize_addr(h, rip)
                     emit_stderr_line("UNIMPL_OP rip=$sym mnemonic=$mn_name")
@@ -4175,7 +5322,13 @@ priv fn run_guest_call_jit(
                             } else { .None }
                         }
                         let handled = if kid_opt is .Some(kid32) {
-                            if try_fast_leaf_k32(kid32, cpu.gpr[x86_cpu.GPR_RCX]) is .Some(rax) {
+                            let is_tls = kid32 == win32_kernel32.EXP_TLS_GET_VALUE || kid32 == win32_kernel32.EXP_TLS_SET_VALUE
+                            let tls_mask = if is_tls {
+                                std.sync.Shared.with(h.tls_alloc_mask_lo) { a => a.load(.Acquire) }
+                            } else {
+                                0u64
+                            }
+                            if try_fast_leaf_k32(kid32, cpu.gpr[x86_cpu.GPR_RCX], cpu.gpr[x86_cpu.GPR_RDX], tls_mask, jslot.teb_tls_registered == teb) is .Some(rax) {
                                 cpu.write_gpr(.RAX, rax)
                                 true
                             } else {
@@ -4246,6 +5399,14 @@ priv fn run_guest_call_jit(
         match burst {
             .NullRip { stats } => {
                 std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(stats.steps) }
+                release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                let ea: [u64; 15] = [0u64; 15]
+                ea[0] = 8u64 // EXCEPTION_EXECUTE_FAULT
+                match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ACCESS_VIOLATION, 0u32, 2u32, ea, orig_rsp, sentinel, false) {
+                    .Resumed => continue
+                    .Done(r) => return r
+                    .Unhandled => {}
+                }
                 emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION addr=0x0 rip=0x0")
                 return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at 0x0" })
             }
@@ -4310,6 +5471,21 @@ priv fn run_guest_call_jit(
                         continue
                     }
                     .Unimplemented { rip, mnemonic } => {
+                        if is_fastfail_at_rip(rip, mnemonic) {
+                            release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                            let ff_args: [u64; 15] = [0u64; 15]
+                            ff_args[0] = cpu.gpr[x86_cpu.GPR_RCX]
+                            let ff_code = win32_abi_core.STATUS_STACK_BUFFER_OVERRUN.cast_unsigned()
+                            match try_dispatch_runtime_exception(h, mut cpu, ff_code, win32_abi_core.EXCEPTION_NONCONTINUABLE, 1u32, ff_args, orig_rsp, sentinel, false) {
+                                .Resumed => continue
+                                .Done(r) => return r
+                                .Unhandled => {
+                                    let sym = symbolize_addr(h, rip)
+                                    emit_stderr_line("FAULT STATUS_STACK_BUFFER_OVERRUN rip=$sym code=${ff_args[0]}")
+                                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "STATUS_STACK_BUFFER_OVERRUN at $sym" })
+                                }
+                            }
+                        }
                         let mn_name = mnemonic.to_name()
                         let sym = symbolize_addr(h, rip)
                         emit_stderr_line("UNIMPL_OP rip=$sym mnemonic=$mn_name")
@@ -4323,29 +5499,69 @@ priv fn run_guest_call_jit(
                         return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED syscall $num_hex" })
                     }
                     .Breakpoint { rip } => {
-                        let sym = symbolize_addr(h, rip)
-                        emit_stderr_line("FAULT EXCEPTION_BREAKPOINT rip=$sym")
-                        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_BREAKPOINT at $sym" })
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let ea: [u64; 15] = [0u64; 15]
+                        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_BREAKPOINT, 0u32, 1u32, ea, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT EXCEPTION_BREAKPOINT rip=$sym")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_BREAKPOINT at $sym" })
+                            }
+                        }
                     }
                     .Ud2 { rip } => {
-                        let sym = symbolize_addr(h, rip)
-                        emit_stderr_line("FAULT EXCEPTION_ILLEGAL_INSTRUCTION (ud2) rip=$sym")
-                        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ILLEGAL_INSTRUCTION at $sym" })
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let ea: [u64; 15] = [0u64; 15]
+                        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ILLEGAL_INSTRUCTION, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT EXCEPTION_ILLEGAL_INSTRUCTION (ud2) rip=$sym")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ILLEGAL_INSTRUCTION at $sym" })
+                            }
+                        }
                     }
                     .DivideByZero { rip } => {
-                        let sym = symbolize_addr(h, rip)
-                        emit_stderr_line("FAULT EXCEPTION_INT_DIVIDE_BY_ZERO rip=$sym")
-                        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_INT_DIVIDE_BY_ZERO at $sym" })
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let ea: [u64; 15] = [0u64; 15]
+                        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_INT_DIVIDE_BY_ZERO, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT EXCEPTION_INT_DIVIDE_BY_ZERO rip=$sym")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_INT_DIVIDE_BY_ZERO at $sym" })
+                            }
+                        }
                     }
                     .DivideOverflow { rip } => {
-                        let sym = symbolize_addr(h, rip)
-                        emit_stderr_line("FAULT EXCEPTION_INT_OVERFLOW rip=$sym")
-                        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_INT_OVERFLOW at $sym" })
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let ea: [u64; 15] = [0u64; 15]
+                        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_INT_OVERFLOW, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT EXCEPTION_INT_OVERFLOW rip=$sym")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_INT_OVERFLOW at $sym" })
+                            }
+                        }
                     }
                     .GeneralProtection { rip } => {
-                        let sym = symbolize_addr(h, rip)
-                        emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION (GP) rip=$sym")
-                        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at $sym" })
+                        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        let ea: [u64; 15] = [0u64; 15]
+                        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ACCESS_VIOLATION, 0u32, 2u32, ea, orig_rsp, sentinel, false) {
+                            .Resumed => continue
+                            .Done(r) => return r
+                            .Unhandled => {
+                                let sym = symbolize_addr(h, rip)
+                                emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION (GP) rip=$sym")
+                                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at $sym" })
+                            }
+                        }
                     }
                 }
             }
@@ -4421,7 +5637,13 @@ priv fn run_guest_call(
             return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "fault trap error" })
         }
         .Ok(.Faulted(fault)) => {
-            let rec = port_signals.fault_to_exception_record(fault, entry_rip)
+            let rec = eh_fault_record_from_signal(fault, entry_rip)
+            let orig_rsp_fs = cpu.gpr[x86_cpu.GPR_RSP]
+            cpu.rip = entry_rip
+            match try_dispatch_runtime_exception(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp_fs, sentinel, true) {
+                .Done(r) => return r
+                .Resumed | .Unhandled => {}
+            }
             let desc = port_signals.format_fault(fault)
             let sym = symbolize_addr(h, entry_rip)
             let code_hex = win32_abi_core.format_hex_u64(rec.code.to_u64())
@@ -4457,39 +5679,46 @@ priv fn run_guest_call(
             x87_addr,
         )
     }
-    if (try x86_exec.read_cpu_raw(cpu_addr)) is .Ok(updated) {
-        cpu = move updated
+    let _ = (try x86_exec.read_cpu_raw_into(cpu_addr, mut cpu)).is_ok()
+    // Attach the thread's persistent `X87State` & `Avx512State` page so x87/AVX-512
+    // architectural state persists across guest calls/callbacks and survives `siglongjmp`.
+    let coproc_va = if cpu.jx.x87_state == 0u64 || cpu.jx.avx512_state == 0u64 {
+        ensure_thread_coproc_page(h)
+    } else {
+        0u64
     }
-    // Attach an initialized per-frame `X87State` buffer inside the burst page so
-    // `x86_interp.step_with` executes x87 instructions (e.g. mingw CRT `fninit`)
-    // directly with zero heap allocation and survives `siglongjmp`.
-    let attached_x87 = cpu.jx.x87_state == 0u64
+    let coproc_x87 = coproc_va + COPROC_OFF_X87
+    let coproc_avx = coproc_va + COPROC_OFF_AVX512
+    let attached_x87 = cpu.jx.x87_state == 0u64 && coproc_va != 0u64
     if attached_x87 {
-        if (try x86_interp.write_x87_raw(x87_addr, x86_cpu.X87State.new())).is_ok() {
-            cpu.jx.x87_state = x87_addr
-        } else {
-            attached_x87 = false
-        }
+        cpu.jx.x87_state = coproc_x87
     }
-    let avx_addr = page.0 + BP_OFF_AVX512
-    let attached_avx = cpu.jx.avx512_state == 0u64
+    let attached_avx = cpu.jx.avx512_state == 0u64 && coproc_va != 0u64
     if attached_avx {
-        if (try x86_avx512.write_avx512_raw(avx_addr, x86_avx512.Avx512State.new())).is_ok() {
-            cpu.jx.avx512_state = avx_addr
-        } else {
-            attached_avx = false
-        }
+        cpu.jx.avx512_state = coproc_avx
     }
     let saved_tls = x86_exec.SavedTls.capture()
-    let prev_rsp = get_thread_frame(h).active_rsp
+    let prev_rsp = tf.active_rsp
+    let is_worker = tf.is_worker
+    let os_tid = port_guest_mem.thr_self_id()
+    let ps = host_page_bytes()
     let call_ctx = x86_exec.CallCtx.new(teb, sentinel, DEFAULT_MAX_STEPS, entry_rip)
     let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
     let _ = (try call_ctx.enter_tls(ctx_addr, cpu_addr)).is_ok()
+    let pending_steps: u64 = 0u64
+    let has_deadline = std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.deadline_ns.is_some() }
+    let cached_now_ns = std.sys.Clock.now()
+    let burst_iter: u64 = 0u64
+    let last_fault_rip: u64 = 0u64
+    let consec_faults: u32 = 0u32
     defer {
-        if attached_x87 && cpu.jx.x87_state == x87_addr {
+        if pending_steps > 0u64 {
+            std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(pending_steps) }
+        }
+        if attached_x87 && cpu.jx.x87_state == coproc_x87 {
             cpu.jx.x87_state = 0u64
         }
-        if attached_avx && cpu.jx.avx512_state == avx_addr {
+        if attached_avx && cpu.jx.avx512_state == coproc_avx {
             cpu.jx.avx512_state = 0u64
         }
         saved_tls.restore()
@@ -4501,14 +5730,51 @@ priv fn run_guest_call(
             cpu.write_gpr(.RSP, orig_rsp)
             return .Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] }
         }
-        if tf.is_worker && is_process_exiting(h) {
+        if burst_iter > 0u64 && (has_deadline || (burst_iter & 15u64) == 0u64) {
+            cached_now_ns = std.sys.Clock.now()
+        }
+        let now_ns = cached_now_ns
+        burst_iter += 1u64
+        let cur_rsp = cpu.gpr[x86_cpu.GPR_RSP]
+        let flush_steps = pending_steps
+        pending_steps = 0u64
+        // Consolidate exit check, active_rsp update, step recording, limit check,
+        // hook buffer publication, and KUSER refresh decision into 1 `h.meta` lock.
+        let (exiting, burst_cap, tripped, hook_ptr, hook_len, kuser_refresh) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            if flush_steps > 0u64 {
+                m.limits.record_steps(flush_steps)
+            }
+            if is_worker && m.process_exiting {
+                return (true, 0u64, LimitTripped.None, 0u64, 0u64, Option<(u64, u64)>.None)
+            }
+            match m.thread_frames.get_cloned(os_tid) {
+                .Some(f) => {
+                    let nf = f
+                    nf.active_rsp = cur_rsp
+                    m.thread_frames.insert(os_tid, nf)
+                }
+                .None => m.active_rsp = cur_rsp
+            }
+            let tr = m.limits.check(now_ns)
+            let cap = m.limits.next_burst(now_ns)
+            let (hp, hl) = if cap > 0u64 {
+                ensure_hook_buffer_meta(mut m, ps)
+            } else {
+                (0u64, 0u64)
+            }
+            let kr: Option<(u64, u64)> = if m.kuser_va != 0u64 && std.u64.saturating_sub(now_ns, m.kuser_last_refresh_ns) >= KUSER_REFRESH_INTERVAL_NS {
+                m.kuser_last_refresh_ns = now_ns
+                .Some((m.kuser_va, m.boot_ns))
+            } else {
+                .None
+            }
+            (false, cap, tr, hp, hl, kr)
+        }
+        if exiting {
             return .Stopped(.ThreadExit { code: 0u32 })
         }
-        set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
-        let now_ns = std.sys.Clock.now()
-        let (burst_cap, tripped) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-            let tr = m.limits.check(now_ns)
-            (m.limits.next_burst(now_ns), tr)
+        if kuser_refresh is .Some((kva, bns)) {
+            refresh_kuser_times_at(kva, bns, now_ns)
         }
         if burst_cap == 0u64 {
             let rip_sym = symbolize_addr(h, cpu.rip)
@@ -4524,7 +5790,6 @@ priv fn run_guest_call(
             }
         }
 
-        let (hook_ptr, hook_len) = ensure_hook_buffer(h)
         let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
         port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_MODE, PKT_MODE_BURST)
         port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_GS_BASE, teb)
@@ -4548,15 +5813,24 @@ priv fn run_guest_call(
                 return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "fault trap error" })
             }
             .Ok(.Faulted(fault)) => {
-                if (try x86_exec.read_cpu_raw(cpu_addr)) is .Ok(updated) {
-                    cpu = move updated
-                }
+                let _ = (try x86_exec.read_cpu_raw_into(cpu_addr, mut cpu)).is_ok()
                 let ran_steps = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_STEPS)
-                std.sync.Shared.with_mutex(h.meta) { mut m =>
-                    m.limits.record_steps(ran_steps)
+                pending_steps += ran_steps
+                if ran_steps > 0u64 || cpu.rip != last_fault_rip {
+                    last_fault_rip = cpu.rip
+                    consec_faults = 0u32
+                } else {
+                    consec_faults += 1u32
                 }
                 set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
-                let rec = port_signals.fault_to_exception_record(fault, cpu.rip)
+                let rec = eh_fault_record_from_signal(fault, cpu.rip)
+                if consec_faults < MAX_CONSEC_SAME_RIP_FAULTS {
+                    match try_dispatch_runtime_exception(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp, sentinel, false) {
+                        .Resumed => continue
+                        .Done(r) => return r
+                        .Unhandled => {}
+                    }
+                }
                 let desc = port_signals.format_fault(fault)
                 let sym = symbolize_addr(h, cpu.rip)
                 let code_hex = win32_abi_core.format_hex_u64(rec.code.to_u64())
@@ -4566,17 +5840,16 @@ priv fn run_guest_call(
             .Ok(.Ok(_)) => {}
         }
 
-        if (try x86_exec.read_cpu_raw(cpu_addr)) is .Ok(updated) {
-            cpu = move updated
-        }
+        let _ = (try x86_exec.read_cpu_raw_into(cpu_addr, mut cpu)).is_ok()
         let tag = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_TAG)
         let ran_steps = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_STEPS)
         let out_a = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_A)
         let out_b = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_B)
         let out_c = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_C)
         let out_d = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_D)
-        std.sync.Shared.with_mutex(h.meta) { mut m =>
-            m.limits.record_steps(ran_steps)
+        pending_steps += ran_steps
+        if ran_steps > 0u64 {
+            consec_faults = 0u32
         }
 
         if tag == STOP_STEP_LIMIT {
@@ -4596,6 +5869,20 @@ priv fn run_guest_call(
             continue
         }
         if tag == STOP_UNIMPL_INSN {
+            let ff_code = win32_abi_core.STATUS_STACK_BUFFER_OVERRUN.cast_unsigned()
+            if out_c == ff_code.to_u64() {
+                let ff_args: [u64; 15] = [0u64; 15]
+                ff_args[0] = cpu.gpr[x86_cpu.GPR_RCX]
+                match try_dispatch_runtime_exception(h, mut cpu, ff_code, win32_abi_core.EXCEPTION_NONCONTINUABLE, 1u32, ff_args, orig_rsp, sentinel, false) {
+                    .Resumed => continue
+                    .Done(r) => return r
+                    .Unhandled => {
+                        let sym = symbolize_addr(h, out_a)
+                        emit_stderr_line("FAULT STATUS_STACK_BUFFER_OVERRUN rip=$sym code=${ff_args[0]}")
+                        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "STATUS_STACK_BUFFER_OVERRUN at $sym" })
+                    }
+                }
+            }
             let mn_name = match x86_ir.Mnemonic.from_u16((out_b & 0xFFFFu64).to_u16()) {
                 .Some(mn) => mn.to_name()
                 .None => "#$out_b"
@@ -4617,19 +5904,66 @@ priv fn run_guest_call(
             return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED syscall $num_hex" })
         }
         if tag == STOP_BREAKPOINT {
+            let ea: [u64; 15] = [0u64; 15]
+            match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_BREAKPOINT, 0u32, 1u32, ea, orig_rsp, sentinel, false) {
+                .Resumed => continue
+                .Done(r) => return r
+                .Unhandled => {}
+            }
             let sym = symbolize_addr(h, out_a)
             emit_stderr_line("FAULT EXCEPTION_BREAKPOINT rip=$sym")
             return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_BREAKPOINT at $sym" })
         }
         if tag == STOP_UD2 {
+            let ea: [u64; 15] = [0u64; 15]
+            match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ILLEGAL_INSTRUCTION, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                .Resumed => continue
+                .Done(r) => return r
+                .Unhandled => {}
+            }
             let sym = symbolize_addr(h, out_a)
             emit_stderr_line("FAULT EXCEPTION_ILLEGAL_INSTRUCTION (ud2) rip=$sym")
             return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ILLEGAL_INSTRUCTION at $sym" })
         }
         if tag == STOP_DIVIDE_ERROR {
+            let ea: [u64; 15] = [0u64; 15]
+            match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_INT_DIVIDE_BY_ZERO, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                .Resumed => continue
+                .Done(r) => return r
+                .Unhandled => {}
+            }
             let sym = symbolize_addr(h, out_a)
             emit_stderr_line("FAULT EXCEPTION_INT_DIVIDE_BY_ZERO rip=$sym")
             return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_INT_DIVIDE_BY_ZERO at $sym" })
+        }
+        if tag == STOP_DIVIDE_OVERFLOW {
+            let ea: [u64; 15] = [0u64; 15]
+            match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_INT_OVERFLOW, 0u32, 0u32, ea, orig_rsp, sentinel, false) {
+                .Resumed => continue
+                .Done(r) => return r
+                .Unhandled => {}
+            }
+            let sym = symbolize_addr(h, out_a)
+            emit_stderr_line("FAULT EXCEPTION_INT_OVERFLOW rip=$sym")
+            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_INT_OVERFLOW at $sym" })
+        }
+        if tag == STOP_GP {
+            let ea: [u64; 15] = [0u64; 15]
+            match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ACCESS_VIOLATION, 0u32, 2u32, ea, orig_rsp, sentinel, false) {
+                .Resumed => continue
+                .Done(r) => return r
+                .Unhandled => {}
+            }
+            let sym = symbolize_addr(h, out_a)
+            emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION (GP) rip=$sym")
+            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at $sym" })
+        }
+        let ea: [u64; 15] = [0u64; 15]
+        ea[1] = out_a
+        match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_ACCESS_VIOLATION, 0u32, 2u32, ea, orig_rsp, sentinel, false) {
+            .Resumed => continue
+            .Done(r) => return r
+            .Unhandled => {}
         }
         let sym = symbolize_addr(h, out_c)
         let addr_hex = win32_abi_core.format_hex_u64(out_a)
@@ -4665,12 +5999,19 @@ priv fn make_empty_meta(
         jit_enabled
         aot_enabled: false
         aot_only: false
+        aot_mode: 0u8
         windowed
         live_audio: false
         trace_gpu: false
         v8_jitless: false
         win_pump_active: false
         pso_cache_root: .None
+        boot_ns: limits.start_ns
+        kuser_va: 0u64
+        kuser_is_direct: false
+        kuser_last_refresh_ns: limits.start_ns
+        wow64_prepare_slot: .None
+        tsv_builtin_dlls: Set.new()
         jit_synced_hooks: Map.new()
         limits
         host_calls: 0u64
@@ -4678,6 +6019,9 @@ priv fn make_empty_meta(
         active_rsp: stack_base
         synced_thunk_count: 0u64
         synced_fn_tables: 0u64
+        synced_vm_images: 0u64
+        synced_unresolved_count: 0u64
+        synced_wine_stub_count: 0u64
         init_cursor: 0u64
         thunk_map: Map.new()
         leaf_k32_thunks: []
@@ -4690,8 +6034,10 @@ priv fn make_empty_meta(
         hook_buf_bytes: 0u64
         hook_buf_len: 0u64
         hook_dirty: false
+        retired_hook_bufs: []
         pending_stop: .None
         burst_pages: []
+        thread_coproc_pages: Map.new()
         unimpl_logged: Set.new()
         crt_atexit: []
         crt_atexit_ran: false
@@ -4701,6 +6047,7 @@ priv fn make_empty_meta(
         thread_frames: Map.new()
         eh_raise_ctx_vas: Map.new()
         eh_unwind_pages: Map.new()
+        eh_fault_depth: Map.new()
         threads: Map.new()
         next_thread_seq: 1u64
         next_tid: 2u32
@@ -4749,11 +6096,7 @@ priv fn run_main_guest_body(
         RunnerChainHooks(handle.share()),
     } {
         if jit_enabled || aot_only {
-            let jit_state = if aot_only {
-                x86_jit_exec.JitExecState.new_tuned(0u32, 0u32)
-            } else {
-                x86_jit_exec.JitExecState.new_tuned(32u32, 16384u32)
-            }
+            let jit_state = make_runner_jit_state(aot_only, 2048u32)
             if aot_only {
                 jit_state.set_aot_only(true)
             }
@@ -4839,8 +6182,23 @@ pub fn run_config(
     let in_bundle = env.bundle_contents.is_some()
     let fail_on_unimpl = cfg.fail_on_unimpl_op ?? (env.fail_on_unimpl_op ?? true)
     let aot_only = cfg.aot_only ?? (env.aot_only ?? false)
-    let jit_enabled = cfg.jit ?? (env.jit ?? (if in_bundle { !aot_only } else { false }))
-    let aot_enabled = cfg.aot ?? (env.aot ?? (jit_enabled || aot_only || in_bundle))
+    let jit_enabled = cfg.jit ?? (env.jit ?? (!aot_only && x86_exec.jit_available()))
+    let env_aot_bool: Option<bool> = match env.aot {
+        .Some(b) => .Some(b)
+        .None => match env.aot_mode {
+            .Some(m) => .Some(m != 0u8)
+            .None => .None
+        }
+    }
+    let aot_enabled = cfg.aot ?? (env_aot_bool ?? (jit_enabled || aot_only || in_bundle))
+    let aot_mode: u8 = if !aot_enabled {
+        0u8
+    } else if cfg.aot != .Some(false) && env.aot_mode == .Some(2u8) {
+        2u8
+    } else {
+        1u8
+    }
+    let aot_disk_enabled = !env.child_process
     let offline_aot_mode = cfg.prewarm_aot || cfg.emit_static_o.is_some()
     let static_platform = match parse_static_platform(cfg.static_platform) {
         .Ok(p) => p
@@ -5028,67 +6386,6 @@ pub fn run_config(
         log_verbose(verbose, "live CoreAudio enabled via win32-audio (PORT_AUDIO=0 to force headless)")
     }
 
-    // Create `CrtState` first so `_fmode` VA can be registered as `ExportTarget.DataPtr`.
-    let crt_state_init = match (try win32_crt.CrtState.new(win32_crt.CrtConfig.new(move crt_argv, move crt_env))) {
-        .Ok(s) => move s
-        .Err(e) => {
-            emit_stderr_line("error: failed to initialize CrtState: $e")
-            return RunOutput.with_code(EXIT_ERROR, "crt init error")
-        }
-    }
-    let fmode_va = crt_state_init.fmode_va()
-    let crt_opt: Option<win32_crt.CrtState> = .Some(move crt_state_init)
-    defer {
-        if std.mem.take(mut crt_opt) is .Some(cs) {
-            cs.destroy()
-        }
-    }
-
-    // Create `MsvcpState` alongside `CrtState` so `concrt140.dll!_Byte_reverse_table`
-    // can be registered as `ExportTarget.DataPtr`.
-    let msvcp_opt: Option<win32_msvcp.MsvcpState> = match (try win32_msvcp.MsvcpState.default_new()) {
-        .Ok(s) => .Some(move s)
-        .Err(e) => {
-            emit_stderr_line("warning: failed to initialize MsvcpState: $e")
-            .None
-        }
-    }
-    let byte_reverse_va: u64 = match msvcp_opt {
-        .Some(ms) => ms.byte_reverse_table()
-        .None => 0u64
-    }
-    defer {
-        if std.mem.take(mut msvcp_opt) is .Some(ms) {
-            ms.destroy()
-        }
-    }
-
-    // Populate `DllRegistry` (versioned forwards + optional wine exports + 33 builtin bands).
-    let dll_reg = win32_abi_core.DllRegistry.new()
-    let reg_summary = match (try populate_dll_registry_with_msvcp(mut dll_reg, fmode_va, byte_reverse_va, env.repo_root, verbose)) {
-        .Ok(s) => s
-        .Err(e) => {
-            emit_stderr_line("error: failed to populate DllRegistry: ${e.message}")
-            return RunOutput.with_code(EXIT_ERROR, "registry error")
-        }
-    }
-    log_verbose(
-        verbose,
-        "registered builtins: dlls=${reg_summary.total_dlls} entries=${reg_summary.total_builtins} (ntdll=${reg_summary.ntdll_count} k32=${reg_summary.kernel32_count} crt=${reg_summary.crt_entries} winmm=${reg_summary.winmm_count} uga=${reg_summary.uga_count} ws2=${reg_summary.ws2_direct_count} reg=${reg_summary.registry_count} com=${reg_summary.com_shell_entries})",
-    )
-
-    if cfg.ops_report {
-        let (rep_text, _unres_n) = build_ops_report(pe_path, pe_bytes.view_of(), dll_reg)
-        emit_stdout(rep_text)
-    }
-    if cfg.no_run && cfg.ops_report {
-        if report_json_path is .Some(rp) {
-            let js = format_report_json(pe_path, EXIT_OK, "ops-report", 0u64, 0u64, [], 0u64)
-            write_report_json_file(rp, js)
-        }
-        return RunOutput.with_code(EXIT_OK, "ops-report")
-    }
-
     // Allocate 16-byte-aligned guest Win64 stack with a `PROT_NONE` guard page beneath it.
     let ps = host_page_bytes()
     let guard_bytes = port_bytes.align_up_u64(STACK_GUARD_BYTES, ps) ?? STACK_GUARD_BYTES
@@ -5109,42 +6406,113 @@ pub fn run_config(
     let stack_limit = stack_region + guard_bytes
     let stack_base = (stack_limit + stack_bytes) & (std.u64.MAX ^ 15u64)
 
-    // Configure `ImageMapper` with `StubArch.X64DirectJump` so even dynamically
-    // emitted thunks forward straight into `0xFFFF_57..` (and `TRAP_HANDLER_VA`).
+    // Configure `ImageMapper` with `StubArch.Arm64Dispatch` (pointer-free stubs;
+    // all builtin and trap thunk VAs stay hooked via `hook_vas` / `ThunkTable`).
+    // Create `ImageMapper` BEFORE `CrtState` / `MsvcpState` so its `PlacementArena`
+    // reserves a lower VA than `_fmode` / `_Byte_reverse_table` / `CODECVT_ID`s,
+    // keeping their unsigned 32-bit EAT RVAs reachable under `strict_builtin_data_rva`.
     let mcfg: port_mapper.MapperConfig = match target_opt {
         .Some(t) => t.to_mapper_config("")
         .None => port_mapper.MapperConfig.default()
     }
     mcfg.strict = false
     mcfg.allow_wine_stubs = true
-    mcfg.strict_builtin_data_rva = false
+    mcfg.strict_builtin_data_rva = true
     mcfg.win_dir = win_dir.clone()
     mcfg.current_dir = win_dir.clone()
     mcfg.command_line = cmdline.clone()
     mcfg.stack_limit = stack_limit
     mcfg.stack_base = stack_base
     mcfg.num_processors = win32_ntdll.DEFAULT_PROCESSOR_COUNT
-    mcfg.stub_arch = .X64DirectJump
+    mcfg.stub_arch = .Arm64Dispatch
     mcfg.trap_handler_va = TRAP_HANDLER_VA
-    mcfg.preload_core_builtins = true
+    // Defer core builtin preloading until after `load_exe` discovers imports so
+    // `DllRegistry`-only exports live inside the synthesized PE EAT rather than
+    // spilling into `ThunkArena`.
+    mcfg.preload_core_builtins = false
 
     let routing: port_manifest.dll_map.DllRoutingTable = match target_opt {
         .Some(t) => t.routing_table([], env.builtin_overrides)
         .None => port_manifest.manifest.GameManifest.new().routing_table([], env.builtin_overrides)
     }
 
-    let mapper = match (try port_mapper.ImageMapper.new(move mcfg, move routing, move dll_reg)) {
+    let mapper = match (try port_mapper.ImageMapper.new(move mcfg, move routing, win32_abi_core.DllRegistry.new())) {
         .Ok(m) => move m
         .Err(e) => {
             emit_stderr_line("error: failed to create ImageMapper: ${e.to_string()}")
             return RunOutput.with_code(EXIT_ERROR, "mapper init error")
         }
     }
+
+    // Create `CrtState` after `ImageMapper` so `_fmode` sits above `PlacementArena`
+    // and can be registered as a reachable `ExportTarget.DataPtr`.
+    let pa_range = mapper.placement_arena_range()
+    let crt_state_init = match (try create_crt_state_above_arena(pa_range, move crt_argv, move crt_env)) {
+        .Ok(s) => move s
+        .Err(e) => {
+            let _ = (try mapper.unload_all()).is_ok()
+            emit_stderr_line("error: failed to initialize CrtState: $e")
+            return RunOutput.with_code(EXIT_ERROR, "crt init error")
+        }
+    }
+    let fmode_va = crt_state_init.fmode_va()
+    let crt_opt: Option<win32_crt.CrtState> = .Some(move crt_state_init)
+    defer {
+        if std.mem.take(mut crt_opt) is .Some(cs) {
+            cs.destroy()
+        }
+    }
+
+    // Create `MsvcpState` alongside `CrtState` so `concrt140.dll!_Byte_reverse_table`
+    // and the 4 `CODECVT_ID`s can be registered as reachable `ExportTarget.DataPtr`s.
+    let msvcp_opt: Option<win32_msvcp.MsvcpState> = match (try create_msvcp_state_above_arena(pa_range)) {
+        .Ok(s) => .Some(move s)
+        .Err(e) => {
+            emit_stderr_line("warning: failed to initialize MsvcpState: $e")
+            .None
+        }
+    }
+    let byte_reverse_va: u64 = match msvcp_opt {
+        .Some(ms) => ms.byte_reverse_table()
+        .None => 0u64
+    }
+    defer {
+        if std.mem.take(mut msvcp_opt) is .Some(ms) {
+            ms.destroy()
+        }
+    }
+
+    // Populate `DllRegistry` (versioned forwards + optional wine exports + 39 builtin bands).
+    let (reg_summary, tsv_builtin_dlls) = match (try populate_dll_registry_with_tsv(mut mapper.registry, fmode_va, byte_reverse_va, env.repo_root, verbose)) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            let _ = (try mapper.unload_all()).is_ok()
+            emit_stderr_line("error: failed to populate DllRegistry: ${e.message}")
+            return RunOutput.with_code(EXIT_ERROR, "registry error")
+        }
+    }
+    log_verbose(
+        verbose,
+        "registered builtins: dlls=${reg_summary.total_dlls} entries=${reg_summary.total_builtins} (ntdll=${reg_summary.ntdll_count} k32=${reg_summary.kernel32_count} crt=${reg_summary.crt_entries} winmm=${reg_summary.winmm_count} uga=${reg_summary.uga_count} ws2=${reg_summary.ws2_direct_count} reg=${reg_summary.registry_count} com=${reg_summary.com_shell_entries})",
+    )
+
+    if cfg.ops_report {
+        let (rep_text, _unres_n) = build_ops_report(pe_path, pe_bytes.view_of(), mapper.registry)
+        emit_stdout(rep_text)
+    }
+    if cfg.no_run && cfg.ops_report {
+        let _ = (try mapper.unload_all()).is_ok()
+        if report_json_path is .Some(rp) {
+            let js = format_report_json(pe_path, EXIT_OK, "ops-report", 0u64, 0u64, [], 0u64)
+            write_report_json_file(rp, js)
+        }
+        return RunOutput.with_code(EXIT_OK, "ops-report")
+    }
     register_mapper_builtin_exports_with_msvcp(mut mapper, fmode_va, byte_reverse_va)
-    // Pre-load core builtins so `ntdll`/`kernel32`/`kernelbase` exist in PEB LDR.
-    let _ = (try mapper.load_builtin("ntdll.dll")).is_ok()
-    let _ = (try mapper.load_builtin("kernel32.dll")).is_ok()
-    let _ = (try mapper.load_builtin("kernelbase.dll")).is_ok()
+    let kuser_va = mapper.kuser_shared_data_va()
+    let kuser_is_direct = mapper.kuser_is_direct()
+    let boot_ns = std.sys.Clock.now()
+    let _ = (try mapper.update_kuser_times(0u64, win32_ntdll.timestamp_to_filetime(std.sys.Clock.wall()))).is_ok()
 
     let search_dirs: Vec<str> = [exe_dir.clone()]
     if game_dir != exe_dir {
@@ -5162,9 +6530,22 @@ pub fn run_config(
             return RunOutput.with_code(EXIT_ERROR, "load_exe error")
         }
     }
+    // Ensure core builtins exist in PEB LDR even when not imported directly by the exe.
+    let _ = (try mapper.load_builtin("ntdll.dll")).is_ok()
+    let _ = (try mapper.load_builtin("kernel32.dll")).is_ok()
+    let _ = (try mapper.load_builtin("kernelbase.dll")).is_ok()
+    let wow64_prepare_slot = mapper.wow64_prepare_slot()
+    if wow64_prepare_slot is .Some(wva) {
+        log_verbose(verbose, "ntdll Wow64PrepareForException slot=${win32_abi_core.format_hex_u64(wva)}")
+    }
+    log_verbose(verbose, "KUSER_SHARED_DATA va=${win32_abi_core.format_hex_u64(kuser_va)} direct=$kuser_is_direct")
 
-    let exe_name_lower = port_manifest.to_ascii_lower(exe_name)
     if cfg.prewarm_aot {
+        if !aot_disk_enabled {
+            let _ = (try mapper.unload_all()).is_ok()
+            emit_stderr_line("[aot] skipped --prewarm-aot because PORT_CHILD_PROCESS=1")
+            return RunOutput.with_code(EXIT_OK, "prewarm-aot skipped (child process)")
+        }
         let .Some(out_aot_dir) = eff_aot_dir else {
             let _ = (try mapper.unload_all()).is_ok()
             emit_stderr_line("error: --prewarm-aot requires --aot-dir, PORT_AOT_DIR, or HOME")
@@ -5172,9 +6553,6 @@ pub fn run_config(
         }
         let (code, reason) = prewarm_mapped_modules(
             mapper,
-            exe_name_lower,
-            pe_bytes.view_of(),
-            search_dirs.view_of(),
             out_aot_dir,
             cfg.aot_max_blocks,
             verbose,
@@ -5185,9 +6563,6 @@ pub fn run_config(
     if cfg.emit_static_o is .Some(out_obj_dir) {
         let (code, reason) = emit_static_o_mapped_modules(
             mapper,
-            exe_name_lower,
-            pe_bytes.view_of(),
-            search_dirs.view_of(),
             out_obj_dir,
             static_platform,
             cfg.aot_max_blocks,
@@ -5200,7 +6575,8 @@ pub fn run_config(
     let teb_va = mapper.teb_va()
     let exe_base = mapper.modules()[exe_idx].base
     let entry_opt = mapper.exe_entry_va()
-    let unres_count = mapper.unresolved_imports().len()
+    let init_stats = mapper.stats()
+    let unres_count = init_stats.unresolved_count
     let mod_count = mapper.modules().len()
     if verbose && unres_count > 0u64 {
         for u in mapper.unresolved_imports().view_of() {
@@ -5274,7 +6650,13 @@ pub fn run_config(
     let ws2_state = win32_ws2.Ws2State.with_extension_thunks(reg_summary.ws2_thunks)
     let registry_state = win32_registry.RegistryState.new()
 
-    let limits = RunLimits.new(cfg.max_steps, cfg.timeout_secs, std.sys.Clock.now())
+    // Register all mapped guest and builtin PEs as `MEM_IMAGE` in `nt_state.vm`.
+    let init_mods = mapper.modules()
+    for mi in 0u64..init_mods.len() {
+        register_loaded_module_in_vm(mut nt_state.vm, init_mods[mi])
+    }
+
+    let limits = RunLimits.new(cfg.max_steps, cfg.timeout_secs, boot_ns)
     let meta = make_empty_meta(
         teb_va,
         stack_limit,
@@ -5289,6 +6671,14 @@ pub fn run_config(
     )
     meta.aot_enabled = aot_enabled
     meta.aot_only = aot_only
+    meta.aot_mode = aot_mode
+    meta.boot_ns = boot_ns
+    meta.kuser_va = kuser_va
+    meta.kuser_is_direct = kuser_is_direct
+    meta.kuser_last_refresh_ns = boot_ns
+    meta.wow64_prepare_slot = wow64_prepare_slot
+    meta.tsv_builtin_dlls = move tsv_builtin_dlls
+    meta.synced_vm_images = mod_count
     meta.live_audio = live_audio
     meta.trace_gpu = env.trace_gpu ?? false
     meta.pso_cache_root = env.pso_cache_root.clone()
@@ -5298,7 +6688,9 @@ pub fn run_config(
     }
     let aot_rt_init = new_aot_runtime(
         aot_enabled,
+        aot_disk_enabled,
         aot_only,
+        aot_mode,
         eff_aot_dir,
         eff_aot_fb,
         env.bundle_contents,
@@ -5321,6 +6713,8 @@ pub fn run_config(
         aot_rt: std.sync.Shared.new_mutex(move aot_rt_init)
         mapper: std.sync.Shared.new_mutex(.Some(move mapper))
         meta: std.sync.Shared.new_mutex(move meta)
+        last_code_gen: std.sync.Shared.new_atomic(win32_ntdll.code_gen())
+        tls_alloc_mask_lo: std.sync.Shared.new_atomic(0u64)
         spawn_tx: move spawn_tx
     }
     defer {
@@ -5378,7 +6772,7 @@ pub fn run_config(
     }
 
     if aot_enabled {
-        load_aot_for_runner_modules(handle, .Some(exe_name_lower), pe_bytes.view_of(), 0u64, verbose || (env.trace_gpu ?? false), true)
+        load_aot_for_runner_modules(handle, 0u64, verbose || (env.trace_gpu ?? false), true)
     }
 
     let final_code: u8 = EXIT_OK

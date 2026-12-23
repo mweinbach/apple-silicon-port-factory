@@ -1060,7 +1060,9 @@ priv fn run_worker_task(
         std.sync.Shared.with_mutex(h.meta) { mut m =>
             let _ = m.thread_frames.remove(os_tid)
             let _ = m.eh_raise_ctx_vas.remove(os_tid)
+            let _ = m.eh_fault_depth.remove(os_tid)
         }
+        free_thread_coproc_page(h, os_tid)
         eh_free_temp_unwind_page(h)
         // Wait for any in-progress `attach_tls_to_all_live_threads` (which holds
         // `h.mapper` while populating live TEBs) before unmapping `teb_va`.
@@ -1085,14 +1087,10 @@ priv fn run_worker_task(
     } {
         if jit_enabled || aot_only {
             let (ic_cap, decode_cap): (u32, u64) = match msg {
-                .Thread { .. } => (8192u32, 32768u64)
+                .Thread { .. } => (2048u32, 32768u64)
                 _ => (1024u32, 4096u64)
             }
-            let w_jit = if aot_only {
-                x86_jit_exec.JitExecState.new_tuned(0u32, 0u32)
-            } else {
-                x86_jit_exec.JitExecState.new_tuned(32u32, ic_cap)
-            }
+            let w_jit = make_runner_jit_state(aot_only, ic_cap)
             if aot_only {
                 w_jit.set_aot_only(true)
             }
