@@ -1,0 +1,512 @@
+/// Clean-room MIT/Apache-2.0 DirectML (`directml.dll`) honest probe shim and
+/// `IDMLDevice` / `IDMLDevice1` `PROT_RW` COM object (18 slots, `DirectML.h`).
+///
+/// Exact exports matching `db/win32_apis.tsv` (3):
+/// - `DMLCreateDevice`
+/// - `DMLCreateDevice1`
+/// - `DMLCreateDeviceAndDirect3D12Device`
+///
+/// Honesty contract:
+/// - `DMLCreateDevice` / `DMLCreateDevice1` validate `d3d12Device`, `flags`,
+///   `minimumFeatureLevel`, and `riid`. Only `DML_FEATURE_LEVEL_1_0` instantiates
+///   the unbacked `IDMLDevice1` COM shell; higher minimum feature levels return
+///   `DXGI_ERROR_UNSUPPORTED`.
+/// - `DMLCreateDeviceAndDirect3D12Device` zeroes both out pointers and returns
+///   `DXGI_ERROR_UNSUPPORTED` (this package carries no D3D12 device factory).
+/// - `CheckFeatureSupport` reports `FALSE` (`0`) for all tensor data types and
+///   returns `DXGI_ERROR_UNSUPPORTED` (`MaxSupportedFeatureLevel = 0`) for
+///   `DML_FEATURE_FEATURE_LEVELS`.
+/// - `CreateOperator`, `CompileOperator`, `CreateOperatorInitializer`,
+///   `CreateCommandRecorder`, `CreateBindingTable`, and `CompileGraph` validate
+///   arguments, zero `*ppv`, and return `E_NOTIMPL` (never fabricating operator
+///   execution or output tensors).
+/// - Also exposes the pure `dml_calculate_min_implied_size` tensor byte-size
+///   helper (not registered as a DLL export because `db/win32_apis.tsv` lists
+///   only the 3 creation exports for `directml.dll`).
+namespace win32_gpu_vendor
+
+// ---------------------------------------------------------------------------
+// DirectML ABI constants (`DirectML.h`)
+// ---------------------------------------------------------------------------
+
+pub const DML_CREATE_DEVICE_FLAG_NONE: u32 = 0
+pub const DML_CREATE_DEVICE_FLAG_DEBUG: u32 = 1
+
+pub const DML_FEATURE_TENSOR_DATA_TYPE_SUPPORT: u32 = 0
+pub const DML_FEATURE_FEATURE_LEVELS: u32 = 1
+
+pub const DML_FEATURE_QUERY_FEATURE_LEVELS_SIZE: u64 = 16
+
+pub const DML_FEATURE_LEVEL_1_0: u32 = 0x1000
+pub const DML_FEATURE_LEVEL_2_0: u32 = 0x2000
+pub const DML_FEATURE_LEVEL_2_1: u32 = 0x2100
+pub const DML_FEATURE_LEVEL_3_0: u32 = 0x3000
+pub const DML_FEATURE_LEVEL_3_1: u32 = 0x3100
+pub const DML_FEATURE_LEVEL_4_0: u32 = 0x4000
+pub const DML_FEATURE_LEVEL_4_1: u32 = 0x4100
+pub const DML_FEATURE_LEVEL_5_0: u32 = 0x5000
+pub const DML_FEATURE_LEVEL_5_1: u32 = 0x5100
+pub const DML_FEATURE_LEVEL_5_2: u32 = 0x5200
+pub const DML_FEATURE_LEVEL_6_0: u32 = 0x6000
+pub const DML_FEATURE_LEVEL_6_1: u32 = 0x6100
+pub const DML_FEATURE_LEVEL_6_2: u32 = 0x6200
+pub const DML_FEATURE_LEVEL_6_3: u32 = 0x6300
+pub const DML_FEATURE_LEVEL_6_4: u32 = 0x6400
+
+pub const DML_TENSOR_DATA_TYPE_UNKNOWN: u32 = 0
+pub const DML_TENSOR_DATA_TYPE_FLOAT32: u32 = 1
+pub const DML_TENSOR_DATA_TYPE_FLOAT16: u32 = 2
+pub const DML_TENSOR_DATA_TYPE_UINT32: u32 = 3
+pub const DML_TENSOR_DATA_TYPE_UINT16: u32 = 4
+pub const DML_TENSOR_DATA_TYPE_UINT8: u32 = 5
+pub const DML_TENSOR_DATA_TYPE_INT32: u32 = 6
+pub const DML_TENSOR_DATA_TYPE_INT16: u32 = 7
+pub const DML_TENSOR_DATA_TYPE_INT8: u32 = 8
+pub const DML_TENSOR_DATA_TYPE_FLOAT64: u32 = 9
+pub const DML_TENSOR_DATA_TYPE_UINT64: u32 = 10
+pub const DML_TENSOR_DATA_TYPE_INT64: u32 = 11
+pub const DML_TENSOR_DATA_TYPE_UINT4: u32 = 12
+pub const DML_TENSOR_DATA_TYPE_INT4: u32 = 13
+
+// ---------------------------------------------------------------------------
+// Internal `IDMLDevice1` body table
+// ---------------------------------------------------------------------------
+
+priv struct DmlDeviceBody {
+    alive: bool
+    d3d12_device_va: u64
+    flags: u32
+    name: str
+}
+
+priv fn DmlDeviceBody.empty() -> DmlDeviceBody {
+    DmlDeviceBody { alive: false, d3d12_device_va: 0u64, flags: 0u32, name: "" }
+}
+
+priv fn take_dml_device(mut state: GpuVendorState, idx: u32) -> DmlDeviceBody {
+    try { state.dml_devices.replace(idx.to_u64(), DmlDeviceBody.empty())? } catch { NotFound => DmlDeviceBody.empty() }
+}
+
+priv fn put_dml_device(mut state: GpuVendorState, idx: u32, move body: DmlDeviceBody) {
+    let _ = try { state.dml_devices.replace(idx.to_u64(), move body)? } catch { NotFound => DmlDeviceBody.empty() }
+}
+
+priv fn drop_dml_device_body(mut state: GpuVendorState, idx: u32) {
+    put_dml_device(mut state, idx, DmlDeviceBody.empty())
+    state.free_dml_devices.push(idx)
+}
+
+priv fn is_valid_dml_feature_level(fl: u32) -> bool {
+    match fl {
+        DML_FEATURE_LEVEL_1_0
+        | DML_FEATURE_LEVEL_2_0
+        | DML_FEATURE_LEVEL_2_1
+        | DML_FEATURE_LEVEL_3_0
+        | DML_FEATURE_LEVEL_3_1
+        | DML_FEATURE_LEVEL_4_0
+        | DML_FEATURE_LEVEL_4_1
+        | DML_FEATURE_LEVEL_5_0
+        | DML_FEATURE_LEVEL_5_1
+        | DML_FEATURE_LEVEL_5_2
+        | DML_FEATURE_LEVEL_6_0
+        | DML_FEATURE_LEVEL_6_1
+        | DML_FEATURE_LEVEL_6_2
+        | DML_FEATURE_LEVEL_6_3
+        | DML_FEATURE_LEVEL_6_4 => true
+        _ => false
+    }
+}
+
+priv fn are_valid_dml_flags(flags: u32) -> bool {
+    flags == DML_CREATE_DEVICE_FLAG_NONE || flags == DML_CREATE_DEVICE_FLAG_DEBUG
+}
+
+// ---------------------------------------------------------------------------
+// Pure tensor byte-size helper (`DMLCalcBufferTensorSize` semantics)
+// ---------------------------------------------------------------------------
+
+/// Return the bit width of a `DML_TENSOR_DATA_TYPE`, or `.None` if unknown.
+pub fn dml_tensor_data_type_bits(data_type: u32) -> Option<u32> {
+    match data_type {
+        DML_TENSOR_DATA_TYPE_FLOAT64 | DML_TENSOR_DATA_TYPE_UINT64 | DML_TENSOR_DATA_TYPE_INT64 => .Some(64u32)
+        DML_TENSOR_DATA_TYPE_FLOAT32 | DML_TENSOR_DATA_TYPE_UINT32 | DML_TENSOR_DATA_TYPE_INT32 => .Some(32u32)
+        DML_TENSOR_DATA_TYPE_FLOAT16 | DML_TENSOR_DATA_TYPE_UINT16 | DML_TENSOR_DATA_TYPE_INT16 => .Some(16u32)
+        DML_TENSOR_DATA_TYPE_UINT8 | DML_TENSOR_DATA_TYPE_INT8 => .Some(8u32)
+        DML_TENSOR_DATA_TYPE_UINT4 | DML_TENSOR_DATA_TYPE_INT4 => .Some(4u32)
+        _ => .None
+    }
+}
+
+/// Compute DirectML's minimum implied buffer tensor size in bytes (rounded up
+/// to a 4-byte `DWORD` boundary, matching `DMLCalcBufferTensorSize` in `DirectML.h`).
+/// Returns `.None` on unknown data type, empty `sizes`, mismatched `strides`, or overflow.
+pub fn dml_calculate_min_implied_size(
+    data_type: u32,
+    sizes: [u32],
+    strides: Option<[u32]>,
+) -> Option<u64> {
+    let .Some(bits) = dml_tensor_data_type_bits(data_type) else { return .None }
+    if sizes.is_empty() {
+        return .None
+    }
+    let elem_count: u64 = match strides {
+        .None => {
+            let prod = 1u64
+            for i in 0u64..sizes.len() {
+                if sizes[i] == 0u32 {
+                    return .Some(0u64)
+                }
+                let .Ok(next) = (try port_bytes.checked_mul_u64(prod, sizes[i].to_u64())) else { return .None }
+                prod = next
+            }
+            prod
+        }
+        .Some(st) => {
+            if st.len() != sizes.len() {
+                return .None
+            }
+            let max_idx = 0u64
+            for i in 0u64..sizes.len() {
+                if sizes[i] == 0u32 {
+                    return .Some(0u64)
+                }
+                let span = (sizes[i] - 1u32).to_u64()
+                let .Ok(term) = (try port_bytes.checked_mul_u64(span, st[i].to_u64())) else { return .None }
+                let .Ok(next) = (try port_bytes.checked_add_u64(max_idx, term)) else { return .None }
+                max_idx = next
+            }
+            let .Ok(total) = (try port_bytes.checked_add_u64(max_idx, 1u64)) else { return .None }
+            total
+        }
+    }
+    let .Ok(total_bits) = (try port_bytes.checked_mul_u64(elem_count, bits.to_u64())) else { return .None }
+    let .Ok(bits_rounded) = (try port_bytes.checked_add_u64(total_bits, 7u64)) else { return .None }
+    let total_bytes = bits_rounded / 8u64
+    (try port_bytes.align_up_u64(total_bytes, 4u64)).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Exported `directml.dll` C entry points (3 exports)
+// ---------------------------------------------------------------------------
+
+/// `DMLCreateDevice(ID3D12Device* d3d12Device, DML_CREATE_DEVICE_FLAGS flags, REFIID riid, void** ppv)`.
+pub fn dml_create_device(
+    mut state: GpuVendorState,
+    d3d12_device_va: u64,
+    flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dml_create_device1(mut state, d3d12_device_va, flags, DML_FEATURE_LEVEL_1_0, riid_va, ppv_va)
+}
+
+/// `DMLCreateDevice1(ID3D12Device*, DML_CREATE_DEVICE_FLAGS, DML_FEATURE_LEVEL, REFIID, void**)`.
+pub fn dml_create_device1(
+    mut state: GpuVendorState,
+    d3d12_device_va: u64,
+    flags: u32,
+    minimum_feature_level: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) {
+        return E_POINTER
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    if d3d12_device_va == 0u64 || !are_valid_dml_flags(flags) || !is_valid_dml_feature_level(minimum_feature_level) {
+        return E_INVALIDARG
+    }
+    if minimum_feature_level > DML_FEATURE_LEVEL_1_0 {
+        return DXGI_ERROR_UNSUPPORTED
+    }
+    if !kind_matches_iid(.DmlDevice, iid) {
+        return E_NOINTERFACE
+    }
+    let body = DmlDeviceBody { alive: true, d3d12_device_va, flags, name: "" }
+    let body_idx = match state.free_dml_devices.try_pop() {
+        .Some(idx) => {
+            put_dml_device(mut state, idx, move body)
+            idx
+        }
+        .None => {
+            let idx = state.dml_devices.len().to_u32()
+            state.dml_devices.push(move body)
+            idx
+        }
+    }
+    let .Some((_, _, va)) = alloc_com_slot(mut state, .DmlDevice, body_idx) else {
+        drop_dml_device_body(mut state, body_idx)
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `DMLCreateDeviceAndDirect3D12Device(...)`.
+/// Zeroes both output device pointers and returns `DXGI_ERROR_UNSUPPORTED`
+/// because this package has no D3D12 device factory.
+pub fn dml_create_device_and_d3d12_device(
+    _adapter_va: u64,
+    _min_d3d_fl: u32,
+    dml_flags: u32,
+    _min_dml_fl: u32,
+    _d3d12_riid_va: u64,
+    pp_d3d12_va: u64,
+    _dml_riid_va: u64,
+    pp_dml_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_d3d12_va)
+    zero_out_ptr(pp_dml_va)
+    if pp_dml_va == 0u64 {
+        return E_POINTER
+    }
+    if !are_valid_dml_flags(dml_flags) {
+        return E_INVALIDARG
+    }
+    DXGI_ERROR_UNSUPPORTED
+}
+
+// ---------------------------------------------------------------------------
+// `IDMLObject` / `IDMLDevice` / `IDMLDevice1` COM methods (slots `3..=17`)
+// ---------------------------------------------------------------------------
+
+/// `IDMLObject::GetPrivateData(REFGUID, UINT*, void*)` (slot 3).
+pub fn dml_get_private_data(
+    state: GpuVendorState,
+    this_va: u64,
+    guid_va: u64,
+    data_size_va: u64,
+    _data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || guid_va == 0u64 || data_size_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u32(data_size_va, 0u32)
+    DXGI_ERROR_NOT_FOUND
+}
+
+/// `IDMLObject::SetPrivateData(REFGUID, UINT, const void*)` (slot 4).
+pub fn dml_set_private_data(
+    state: GpuVendorState,
+    this_va: u64,
+    guid_va: u64,
+    data_size: u32,
+    data_va: u64,
+) -> i32 {
+    if resolve_kind(state, this_va, .DmlDevice).is_none()
+        || guid_va == 0u64
+        || (data_size > 0u32 && data_va == 0u64)
+    {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `IDMLObject::SetPrivateDataInterface(REFGUID, const IUnknown*)` (slot 5).
+pub fn dml_set_private_data_interface(state: GpuVendorState, this_va: u64, guid_va: u64, _iface_va: u64) -> i32 {
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || guid_va == 0u64 {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `IDMLObject::SetName(PCWSTR name)` (slot 6).
+pub fn dml_set_name(
+    mut state: GpuVendorState,
+    this_va: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot) = resolve_kind(state, this_va, .DmlDevice) else { return E_INVALIDARG }
+    if name_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(text) = guest_read_wstr(name_va, MAX_GUEST_CSTR_BYTES) else { return E_INVALIDARG }
+    let body = take_dml_device(mut state, slot.body_idx)
+    body.name = move text
+    put_dml_device(mut state, slot.body_idx, move body)
+    S_OK
+}
+
+/// `IDMLDevice::CheckFeatureSupport(DML_FEATURE, UINT, const void*, UINT, void*)` (slot 7).
+pub fn dml_check_feature_support(
+    state: GpuVendorState,
+    this_va: u64,
+    feature: u32,
+    query_size: u32,
+    query_data_va: u64,
+    data_size: u32,
+    feature_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_kind(state, this_va, .DmlDevice).is_none()
+        || query_data_va == 0u64
+        || feature_data_va == 0u64
+    {
+        return E_INVALIDARG
+    }
+    match feature {
+        DML_FEATURE_TENSOR_DATA_TYPE_SUPPORT => {
+            if query_size < 4u32 || data_size < 4u32 {
+                return E_INVALIDARG
+            }
+            if guest_rd_u32(query_data_va).is_none() {
+                return E_INVALIDARG
+            }
+            let _ = guest_wr_i32(feature_data_va, WIN32_FALSE)
+            S_OK
+        }
+        DML_FEATURE_FEATURE_LEVELS => {
+            if query_size.to_u64() < DML_FEATURE_QUERY_FEATURE_LEVELS_SIZE || data_size < 4u32 {
+                return E_INVALIDARG
+            }
+            let .Some(count) = guest_rd_u32(query_data_va) else { return E_INVALIDARG }
+            let .Some(levels_va) = guest_rd_u64(query_data_va + 8u64) else { return E_INVALIDARG }
+            if count == 0u32 || count > MAX_DML_FEATURE_LEVEL_QUERY || levels_va == 0u64 {
+                return E_INVALIDARG
+            }
+            let .Ok(byte_len) = (try port_bytes.checked_mul_u64(count.to_u64(), 4u64)) else { return E_INVALIDARG }
+            if !check_guest_span(levels_va, byte_len) {
+                return E_INVALIDARG
+            }
+            // Honestly report no supported DirectML execution feature level.
+            let _ = guest_wr_u32(feature_data_va, 0u32)
+            DXGI_ERROR_UNSUPPORTED
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn dml_reject_unimpl_factory(
+    state: GpuVendorState,
+    this_va: u64,
+    arg_ok: bool,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) {
+        return E_POINTER
+    }
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || !arg_ok || riid_va == 0u64 {
+        return E_INVALIDARG
+    }
+    if guest_read_guid(riid_va).is_none() {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `IDMLDevice::CreateOperator` (slot 8) -> `E_NOTIMPL` after zeroing `*ppv`.
+pub fn dml_create_operator(
+    state: GpuVendorState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dml_reject_unimpl_factory(state, this_va, desc_va != 0u64, riid_va, ppv_va)
+}
+
+/// `IDMLDevice::CompileOperator` (slot 9) -> `E_NOTIMPL` after zeroing `*ppv`.
+pub fn dml_compile_operator(
+    state: GpuVendorState,
+    this_va: u64,
+    op_va: u64,
+    _flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dml_reject_unimpl_factory(state, this_va, op_va != 0u64, riid_va, ppv_va)
+}
+
+/// `IDMLDevice::CreateOperatorInitializer` (slot 10) -> `E_NOTIMPL` after zeroing `*ppv`.
+pub fn dml_create_operator_initializer(
+    state: GpuVendorState,
+    this_va: u64,
+    op_count: u32,
+    ops_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dml_reject_unimpl_factory(state, this_va, op_count == 0u32 || ops_va != 0u64, riid_va, ppv_va)
+}
+
+/// `IDMLDevice::CreateCommandRecorder` (slot 11) -> `E_NOTIMPL` after zeroing `*ppv`.
+pub fn dml_create_command_recorder(
+    state: GpuVendorState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dml_reject_unimpl_factory(state, this_va, true, riid_va, ppv_va)
+}
+
+/// `IDMLDevice::CreateBindingTable` (slot 12) -> `E_NOTIMPL` after zeroing `*ppv`.
+pub fn dml_create_binding_table(
+    state: GpuVendorState,
+    this_va: u64,
+    _desc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dml_reject_unimpl_factory(state, this_va, true, riid_va, ppv_va)
+}
+
+/// `IDMLDevice::Evict` (slot 13).
+pub fn dml_evict(state: GpuVendorState, this_va: u64, count: u32, objects_va: u64) -> i32 {
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || (count > 0u32 && objects_va == 0u64) {
+        return E_INVALIDARG
+    }
+    if count == 0u32 { S_OK } else { E_NOTIMPL }
+}
+
+/// `IDMLDevice::MakeResident` (slot 14).
+pub fn dml_make_resident(state: GpuVendorState, this_va: u64, count: u32, objects_va: u64) -> i32 {
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || (count > 0u32 && objects_va == 0u64) {
+        return E_INVALIDARG
+    }
+    if count == 0u32 { S_OK } else { E_NOTIMPL }
+}
+
+/// `IDMLDevice::GetDeviceRemovedReason` (slot 15).
+pub fn dml_get_device_removed_reason(state: GpuVendorState, this_va: u64) -> i32 {
+    if resolve_kind(state, this_va, .DmlDevice).is_none() {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `IDMLDevice::GetParentDevice` (slot 16) -> `E_NOINTERFACE` (no re-entrant guest QI).
+pub fn dml_get_parent_device(
+    state: GpuVendorState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) {
+        return E_POINTER
+    }
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || riid_va == 0u64 {
+        return E_INVALIDARG
+    }
+    E_NOINTERFACE
+}
+
+/// `IDMLDevice1::CompileGraph` (slot 17) -> `E_NOTIMPL` after zeroing `*ppv`.
+pub fn dml_compile_graph(
+    state: GpuVendorState,
+    this_va: u64,
+    desc_va: u64,
+    _flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dml_reject_unimpl_factory(state, this_va, desc_va != 0u64, riid_va, ppv_va)
+}

@@ -1,0 +1,776 @@
+/// Owned, global-free `GpuVendorState`, decoupling service hooks
+/// (`DStorageGpuCopyHook`, `DStorageCodecHook`), and `PROT_RW` COM vtable /
+/// generational header / retired-VA quarantine slab allocator for
+/// `win32_gpu_vendor`.
+///
+/// Zero process-global slots and zero new TLS slots are claimed from
+/// `port_guest_mem`. Construct via `GpuVendorState.new()`, optionally attach a
+/// `win32_rt_base.Vfs` via `set_vfs`, and release every mapped `PROT_RW` page
+/// via the idempotent `GpuVendorState.destroy()`.
+namespace win32_gpu_vendor
+
+// Single `PROT_RW` vtable page layout (56 total pointers = 448 B < 4096 B).
+priv const VTABLE_OFF_DSTORAGE_FACTORY: u64 = 0x000
+priv const VTABLE_OFF_DSTORAGE_FILE: u64 = 0x040
+priv const VTABLE_OFF_DSTORAGE_STATUS: u64 = 0x080
+priv const VTABLE_OFF_DSTORAGE_QUEUE: u64 = 0x0C0
+priv const VTABLE_OFF_DSTORAGE_CODEC: u64 = 0x140
+priv const VTABLE_OFF_DML_DEVICE: u64 = 0x180
+priv const VTABLE_PAGE_MIN_BYTES: u64 = 4096
+
+// Guest-visible 32-byte COM object header layout in `PROT_RW` slab pages:
+//   +0x00: lpVtbl   (u64)
+//   +0x08: magic    (u32) = 0x5650_4757 ("WGPV")
+//   +0x0C: kind     (u32) = 1..=6
+//   +0x10: slot     (u32)
+//   +0x14: gen      (u32)
+//   +0x18: reserved (u64) = 0
+pub const COM_HEADER_SIZE: u64 = 32
+priv const COM_HEADER_MAGIC: u32 = 0x5650_4757
+pub const RETIRED_VA_QUARANTINE: u64 = 1024
+priv const DEFAULT_PAGE_SIZE: u64 = 4096
+
+/// Default DirectStorage staging buffer size (32 MiB, `dstorage.h`).
+pub const DEFAULT_DSTORAGE_STAGING_BYTES: u32 = 32 * 1024 * 1024
+
+// Static guest-readable `PROT_RW` data page offsets (for empty C strings,
+// honest `nrd::LibraryDesc`, zero `nrd::InstanceDesc`, and NRD enum names).
+priv const RO_OFF_EMPTY_CSTR: u64 = 0x000
+priv const RO_OFF_NRD_LIBRARY_DESC: u64 = 0x010
+priv const RO_OFF_NRD_INSTANCE_DESC: u64 = 0x040
+priv const RO_OFF_NRD_STRINGS: u64 = 0x0C0
+priv const RO_PAGE_MIN_BYTES: u64 = 4096
+
+// ---------------------------------------------------------------------------
+// Decoupling services for DirectStorage GPU destinations & compression codecs
+// ---------------------------------------------------------------------------
+
+/// `D3D12_BOX` sub-region passed to `DStorageGpuCopyHook.copy_texture_region` (24 B).
+@derive(Copy, Default, Eq, Show)
+pub struct DStorageBox {
+    pub left: u32 = 0
+    pub top: u32 = 0
+    pub front: u32 = 0
+    pub right: u32 = 0
+    pub bottom: u32 = 0
+    pub back: u32 = 0
+}
+
+/// `D3D12_TILED_RESOURCE_COORDINATE` (16 B).
+@derive(Copy, Default, Eq, Show)
+pub struct DStorageTileCoord {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub z: u32 = 0
+    pub subresource: u32 = 0
+}
+
+/// `D3D12_TILE_REGION_SIZE` (16 B).
+@derive(Copy, Default, Eq, Show)
+pub struct DStorageTileRegionSize {
+    pub num_tiles: u32 = 0
+    pub use_box: bool = false
+    pub width: u32 = 0
+    pub height: u16 = 0
+    pub depth: u16 = 0
+}
+
+/// Optional host hook servicing DirectStorage GPU resource destinations
+/// (`BUFFER`, `TEXTURE_REGION`, `MULTIPLE_SUBRESOURCES`, `TILES`,
+/// `MULTIPLE_SUBRESOURCES_RANGE`) and `EnqueueSignal` / `EnqueueSetEvent`
+/// barriers without coupling `win32_gpu_vendor` to any GPU backend crate.
+pub service DStorageGpuCopyHook default DStorageGpuCopyHook.Unsupported {
+    fn copy_buffer(resource_va: u64, offset: u64, size: u32, data: [u8]) -> i32
+    fn copy_texture_region(resource_va: u64, subresource: u32, dst_box: DStorageBox, data: [u8]) -> i32
+    fn copy_multiple_subresources(resource_va: u64, first_subresource: u32, data: [u8]) -> i32
+    fn copy_tiles(resource_va: u64, coord: DStorageTileCoord, tile_region: DStorageTileRegionSize, data: [u8]) -> i32
+    fn copy_multiple_subresources_range(
+        resource_va: u64,
+        first_subresource: u32,
+        num_subresources: u32,
+        data: [u8],
+    ) -> i32
+    fn signal_fence(fence_va: u64, value: u64) -> i32
+    fn set_event(event_handle: u64) -> i32
+}
+
+/// Default fail-closed `DStorageGpuCopyHook`: declines every unbacked GPU
+/// destination and external sync barrier with `E_NOTIMPL`.
+pub layer DStorageGpuCopyHook.Unsupported: DStorageGpuCopyHook {
+    fn copy_buffer(_resource_va: u64, _offset: u64, _size: u32, _data: [u8]) -> i32 { E_NOTIMPL }
+    fn copy_texture_region(_resource_va: u64, _subresource: u32, _region: DStorageBox, _data: [u8]) -> i32 { E_NOTIMPL }
+    fn copy_multiple_subresources(_resource_va: u64, _first_subresource: u32, _data: [u8]) -> i32 { E_NOTIMPL }
+    fn copy_tiles(_resource_va: u64, _coord: DStorageTileCoord, _region: DStorageTileRegionSize, _data: [u8]) -> i32 { E_NOTIMPL }
+    fn copy_multiple_subresources_range(
+        _resource_va: u64,
+        _first_subresource: u32,
+        _num_subresources: u32,
+        _data: [u8],
+    ) -> i32 { E_NOTIMPL }
+    fn signal_fence(_fence_va: u64, _value: u64) -> i32 { E_NOTIMPL }
+    fn set_event(_event_handle: u64) -> i32 { E_NOTIMPL }
+}
+
+/// Optional host hook servicing DirectStorage built-in or custom compression
+/// codecs (e.g. GDeflate). The default layer reports `NONE` support and rejects
+/// compression/decompression with `E_NOTIMPL` without ever copying raw bytes.
+pub service DStorageCodecHook default DStorageCodecHook.Unsupported {
+    fn compression_support(format: u8) -> u32
+    fn compress_bound(format: u8, uncompressed_size: u64) -> u64
+    fn compress(format: u8, setting: i32, src: [u8]) -> Result<Vec<u8>, i32>
+    fn decompress(format: u8, src: [u8], uncompressed_size: u32) -> Result<Vec<u8>, i32>
+}
+
+/// Default fail-closed `DStorageCodecHook`: reports `DSTORAGE_COMPRESSION_SUPPORT_NONE`
+/// (`0`) and fails all compress/decompress calls with `E_NOTIMPL`.
+pub layer DStorageCodecHook.Unsupported: DStorageCodecHook {
+    fn compression_support(_format: u8) -> u32 { DSTORAGE_COMPRESSION_SUPPORT_NONE }
+    fn compress_bound(_format: u8, _uncompressed_size: u64) -> u64 { 0u64 }
+    fn compress(_format: u8, _setting: i32, _src: [u8]) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+    fn decompress(_format: u8, _src: [u8], _uncompressed_size: u32) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+}
+
+// ---------------------------------------------------------------------------
+// COM interface classification & generational slot table
+// ---------------------------------------------------------------------------
+
+/// Concrete COM interface instantiated by `GpuVendorState`.
+@derive(Copy, Eq, Show)
+pub enum ComKind {
+    DStorageFactory
+    DStorageFile
+    DStorageStatusArray
+    DStorageQueue
+    DStorageCompressionCodec
+    DmlDevice
+}
+
+priv fn ComKind.tag(k: ComKind) -> u32 {
+    match k {
+        .DStorageFactory => 1u32
+        .DStorageFile => 2u32
+        .DStorageStatusArray => 3u32
+        .DStorageQueue => 4u32
+        .DStorageCompressionCodec => 5u32
+        .DmlDevice => 6u32
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ComHandle {
+    slot_idx: u32
+    gen: u32
+    kind: ComKind
+}
+
+@derive(Copy, Eq)
+priv struct ComSlot {
+    alive: bool
+    kind: ComKind
+    gen: u32
+    refcount: u32
+    va: u64
+    body_idx: u32
+}
+
+priv fn ComSlot.empty(gen: u32) -> ComSlot {
+    ComSlot {
+        alive: false
+        kind: .DStorageFactory
+        gen
+        refcount: 0u32
+        va: 0u64
+        body_idx: 0u32
+    }
+}
+
+/// Owned, global-free runtime state for `win32_gpu_vendor` (`> 64` B, non-`Copy`).
+pub struct GpuVendorState {
+    priv destroyed: bool
+    priv vfs: Option<win32_rt_base.Vfs>
+    priv vtable_page_va: u64
+    priv vtable_page_len: u64
+    priv ro_page_va: u64
+    priv ro_page_len: u64
+    priv nrd_denoiser_vas: Vec<u64>
+    priv nrd_resource_vas: Vec<u64>
+    priv rw_pages: Vec<(u64, u64)>
+    priv slab_va: u64
+    priv slab_len: u64
+    priv slab_cursor: u64
+    priv retired_vas: Vec<u64>
+    priv retired_head: u64
+    priv va_to_handle: Map<u64, ComHandle>
+    priv slots: Vec<ComSlot>
+    priv free_slots: Vec<u32>
+    priv ds_config: DStorageConfig
+    priv ds_factory_va: u64
+    priv ds_debug_flags: u32
+    priv ds_staging_buffer_size: u32
+    priv ds_next_file_index: u64
+    priv ds_files: Vec<DStorageFileBody>
+    priv free_ds_files: Vec<u32>
+    priv ds_statuses: Vec<DStorageStatusBody>
+    priv free_ds_statuses: Vec<u32>
+    priv ds_queues: Vec<DStorageQueueBody>
+    priv free_ds_queues: Vec<u32>
+    priv ds_codecs: Vec<DStorageCodecBody>
+    priv free_ds_codecs: Vec<u32>
+    priv ds_error_events: win32_rt_base.HandleTable<bool>
+    priv dml_devices: Vec<DmlDeviceBody>
+    priv free_dml_devices: Vec<u32>
+    priv live_objects: u32
+}
+
+/// Construct a fresh, pure `GpuVendorState` (no guest pages mapped, no VFS attached).
+pub fn GpuVendorState.new() -> GpuVendorState {
+    GpuVendorState {
+        destroyed: false
+        vfs: .None
+        vtable_page_va: 0u64
+        vtable_page_len: 0u64
+        ro_page_va: 0u64
+        ro_page_len: 0u64
+        nrd_denoiser_vas: Vec.new()
+        nrd_resource_vas: Vec.new()
+        rw_pages: Vec.new()
+        slab_va: 0u64
+        slab_len: 0u64
+        slab_cursor: 0u64
+        retired_vas: Vec.new()
+        retired_head: 0u64
+        va_to_handle: Map.new()
+        slots: Vec.new()
+        free_slots: Vec.new()
+        ds_config: DStorageConfig.default()
+        ds_factory_va: 0u64
+        ds_debug_flags: 0u32
+        ds_staging_buffer_size: DEFAULT_DSTORAGE_STAGING_BYTES
+        ds_next_file_index: 1u64
+        ds_files: Vec.new()
+        free_ds_files: Vec.new()
+        ds_statuses: Vec.new()
+        free_ds_statuses: Vec.new()
+        ds_queues: Vec.new()
+        free_ds_queues: Vec.new()
+        ds_codecs: Vec.new()
+        free_ds_codecs: Vec.new()
+        ds_error_events: win32_rt_base.HandleTable.new()
+        dml_devices: Vec.new()
+        free_dml_devices: Vec.new()
+        live_objects: 0u32
+    }
+}
+
+/// Return `true` after `GpuVendorState.destroy()` has completed.
+pub fn GpuVendorState.is_destroyed(state: GpuVendorState) -> bool {
+    state.destroyed
+}
+
+/// Attach a `win32_rt_base.Vfs` for sandboxed `IDStorageFactory::OpenFile` and
+/// queue reads. When unset, all DirectStorage file operations fail closed with
+/// `E_ACCESSDENIED`.
+pub fn GpuVendorState.set_vfs(mut state: GpuVendorState, move vfs: win32_rt_base.Vfs) {
+    if !state.destroyed {
+        state.vfs = .Some(move vfs)
+    }
+}
+
+/// Detach the configured `Vfs`, restoring fail-closed file-access rejection.
+pub fn GpuVendorState.clear_vfs(mut state: GpuVendorState) {
+    state.vfs = .None
+}
+
+/// Return `true` iff a `Vfs` is currently attached.
+pub fn GpuVendorState.has_vfs(state: GpuVendorState) -> bool {
+    state.vfs.is_some()
+}
+
+/// Borrow the configured `Vfs`, if attached.
+pub fn GpuVendorState.vfs_view(state: GpuVendorState) -> Option<view win32_rt_base.Vfs> from { state } {
+    match state.vfs {
+        .Some(v) => .Some(v)
+        .None => .None
+    }
+}
+
+/// Return the number of currently live COM objects owned by `state`.
+pub fn GpuVendorState.live_object_count(state: GpuVendorState) -> u32 {
+    state.live_objects
+}
+
+/// Return the number of currently quarantined retired COM header VAs.
+pub fn GpuVendorState.retired_va_count(state: GpuVendorState) -> u64 {
+    state.retired_vas.len() - state.retired_head
+}
+
+/// Return the current DirectStorage debug flags set via `IDStorageFactory::SetDebugFlags`.
+pub fn GpuVendorState.dstorage_debug_flags(state: GpuVendorState) -> u32 {
+    state.ds_debug_flags
+}
+
+/// Return the current DirectStorage staging buffer size in bytes.
+pub fn GpuVendorState.dstorage_staging_buffer_size(state: GpuVendorState) -> u32 {
+    state.ds_staging_buffer_size
+}
+
+/// Return a copy of the stored DirectStorage configuration.
+pub fn GpuVendorState.dstorage_config(state: GpuVendorState) -> DStorageConfig {
+    state.ds_config
+}
+
+/// Return `true` iff `handle` is a live, currently signaled DirectStorage queue
+/// error-event handle returned by `IDStorageQueue::GetErrorEvent`.
+pub fn GpuVendorState.is_error_event_signaled(state: GpuVendorState, handle: u64) -> bool {
+    let .Some(raw) = untag_ds_event(handle) else { return false }
+    if state.ds_error_events.get(raw) is .Some(flag) {
+        return flag.to_owned()
+    }
+    false
+}
+
+/// Return the guest VA of the `PROT_RW` vtable for `kind` (`0` before allocation or after destroy).
+pub fn GpuVendorState.vtable_va(state: GpuVendorState, kind: ComKind) -> u64 {
+    if state.vtable_page_va == 0u64 {
+        return 0u64
+    }
+    let off = match kind {
+        .DStorageFactory => VTABLE_OFF_DSTORAGE_FACTORY
+        .DStorageFile => VTABLE_OFF_DSTORAGE_FILE
+        .DStorageStatusArray => VTABLE_OFF_DSTORAGE_STATUS
+        .DStorageQueue => VTABLE_OFF_DSTORAGE_QUEUE
+        .DStorageCompressionCodec => VTABLE_OFF_DSTORAGE_CODEC
+        .DmlDevice => VTABLE_OFF_DML_DEVICE
+    }
+    state.vtable_page_va + off
+}
+
+/// Unmap all `PROT_RW` vtable, static-data, and COM slab pages and clear all
+/// internal tables and VFS state. Idempotent.
+pub fn GpuVendorState.destroy(mut state: GpuVendorState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.vfs = .None
+    if state.vtable_page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.vtable_page_va, state.vtable_page_len)).is_ok()
+        state.vtable_page_va = 0u64
+        state.vtable_page_len = 0u64
+    }
+    if state.ro_page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.ro_page_va, state.ro_page_len)).is_ok()
+        state.ro_page_va = 0u64
+        state.ro_page_len = 0u64
+    }
+    state.nrd_denoiser_vas.clear()
+    state.nrd_resource_vas.clear()
+    for i in 0u64..state.rw_pages.len() {
+        let seg = state.rw_pages[i]
+        if seg.0 != 0u64 && seg.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(seg.0, seg.1)).is_ok()
+        }
+    }
+    state.rw_pages.clear()
+    state.slab_va = 0u64
+    state.slab_len = 0u64
+    state.slab_cursor = 0u64
+    state.retired_vas.clear()
+    state.retired_head = 0u64
+    state.va_to_handle.clear()
+    state.slots.clear()
+    state.free_slots.clear()
+    state.ds_factory_va = 0u64
+    state.ds_files.clear()
+    state.free_ds_files.clear()
+    state.ds_statuses.clear()
+    state.free_ds_statuses.clear()
+    state.ds_queues.clear()
+    state.free_ds_queues.clear()
+    state.ds_codecs.clear()
+    state.free_ds_codecs.clear()
+    state.ds_error_events = win32_rt_base.HandleTable.new()
+    state.dml_devices.clear()
+    state.free_dml_devices.clear()
+    state.live_objects = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Internal handle-tag & `PROT_RW` page allocators
+// ---------------------------------------------------------------------------
+
+priv fn tag_ds_event(raw: u64) -> u64 {
+    DS_EVENT_HANDLE_TAG | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+priv fn untag_ds_event(h: u64) -> Option<u64> {
+    if (h & HANDLE_TAG_MASK) != DS_EVENT_HANDLE_TAG {
+        return .None
+    }
+    let payload = h & HANDLE_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(payload) {
+        return .None
+    }
+    .Some(payload)
+}
+
+priv fn alloc_ds_error_event(mut state: GpuVendorState) -> u64 {
+    match (try state.ds_error_events.insert(.Event, false)) {
+        .Ok(raw) => tag_ds_event(raw)
+        .Err(_) => 0u64
+    }
+}
+
+priv fn set_ds_error_event(mut state: GpuVendorState, handle: u64, signaled: bool) {
+    let .Some(raw) = untag_ds_event(handle) else { return }
+    let _ = state.ds_error_events.get_mut(raw, { (mut v: bool) -> () => v = signaled })
+}
+
+priv fn close_ds_error_event(mut state: GpuVendorState, handle: u64) {
+    let .Some(raw) = untag_ds_event(handle) else { return }
+    let _ = (try state.ds_error_events.close(raw)).is_ok()
+}
+
+@overflow(wrap)
+priv fn next_gen(g: u32) -> u32 {
+    let n = g + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv fn alloc_rw_page(min_bytes: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let ps_raw = port_guest_mem.page_size()
+    let ps = if ps_raw == 0u64 { DEFAULT_PAGE_SIZE } else { ps_raw }
+    let want = if min_bytes < ps { ps } else { min_bytes }
+    let .Ok(mapped) = (try port_bytes.align_up_u64(want, ps)) else { return .None }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, mapped, port_guest_mem.PROT_RW, false)) else {
+        return .None
+    }
+    .Some((va, mapped))
+}
+
+priv fn populate_vtable(base_va: u64, thunk_base: u64, count: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..count.to_u64() {
+        if !guest_wr_u64(base_va + i * 8u64, thunk_base + i * DISPATCH_STRIDE) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ensure_vtable_page(mut state: GpuVendorState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return false
+    }
+    if state.vtable_page_va != 0u64 {
+        return true
+    }
+    let .Some((va, len)) = alloc_rw_page(VTABLE_PAGE_MIN_BYTES) else { return false }
+    let ok = populate_vtable(va + VTABLE_OFF_DSTORAGE_FACTORY, VTBL_DSTORAGE_FACTORY_BASE, IDSTORAGE_FACTORY_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DSTORAGE_FILE, VTBL_DSTORAGE_FILE_BASE, IDSTORAGE_FILE_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DSTORAGE_STATUS, VTBL_DSTORAGE_STATUS_BASE, IDSTORAGE_STATUS_ARRAY_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DSTORAGE_QUEUE, VTBL_DSTORAGE_QUEUE_BASE, IDSTORAGE_QUEUE2_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DSTORAGE_CODEC, VTBL_DSTORAGE_CODEC_BASE, IDSTORAGE_COMPRESSION_CODEC_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DML_DEVICE, VTBL_DML_DEVICE_BASE, IDML_DEVICE1_VTABLE_SLOTS)
+    if !ok {
+        let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+        return false
+    }
+    state.vtable_page_va = va
+    state.vtable_page_len = len
+    true
+}
+
+priv fn write_ro_cstr(page_va: u64, page_len: u64, mut cursor: u64, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let need = text.len() + 1u64
+    if cursor + need > page_len {
+        return .None
+    }
+    let start = page_va + cursor
+    let raw = std.bytes.Bytes.with_capacity(need)
+    raw.push_str(text)
+    raw.push_byte(0u8)
+    let v = std.bytes.Bytes.into_vec(move raw)
+    if !guest_write_bytes(start, v.view_of()) {
+        return .None
+    }
+    cursor += need
+    .Some(start)
+}
+
+priv fn ensure_ro_page(mut state: GpuVendorState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return false
+    }
+    if state.ro_page_va != 0u64 {
+        return true
+    }
+    let .Some((va, len)) = alloc_rw_page(RO_PAGE_MIN_BYTES) else { return false }
+    if !guest_zero(va, len) {
+        let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+        return false
+    }
+    // Populate honest `nrd::LibraryDesc` (40 bytes at `RO_OFF_NRD_LIBRARY_DESC`):
+    // `supported_denoisers = NULL`, `supported_denoisers_num = 0`.
+    let ld = va + RO_OFF_NRD_LIBRARY_DESC
+    let ok = guest_wr_u32(ld + 0x00u64, 100u32)
+        && guest_wr_u32(ld + 0x04u64, 200u32)
+        && guest_wr_u32(ld + 0x08u64, 300u32)
+        && guest_wr_u32(ld + 0x0Cu64, 400u32)
+        && guest_wr_u64(ld + 0x10u64, 0u64)
+        && guest_wr_u32(ld + 0x18u64, 0u32)
+        && guest_wr_u8(ld + 0x1Cu64, NRD_VERSION_MAJOR)
+        && guest_wr_u8(ld + 0x1Du64, NRD_VERSION_MINOR)
+        && guest_wr_u8(ld + 0x1Eu64, NRD_VERSION_BUILD)
+        && guest_wr_u8(ld + 0x1Fu64, NRD_NORMAL_ENCODING_R10G10B10A2_UNORM)
+        && guest_wr_u8(ld + 0x20u64, NRD_ROUGHNESS_ENCODING_LINEAR)
+    if !ok {
+        let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+        return false
+    }
+    let cursor = RO_OFF_NRD_STRINGS
+    let den_vas: Vec<u64> = Vec.with_capacity(NRD_DENOISER_MAX_NUM)
+    for i in 0u64..NRD_DENOISER_MAX_NUM {
+        let .Some(s_va) = write_ro_cstr(va, len, mut cursor, NRD_DENOISER_NAMES[i]) else {
+            let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+            return false
+        }
+        den_vas.push(s_va)
+    }
+    let res_vas: Vec<u64> = Vec.with_capacity(NRD_RESOURCE_TYPE_MAX_NUM)
+    for i in 0u64..NRD_RESOURCE_TYPE_MAX_NUM {
+        let .Some(s_va) = write_ro_cstr(va, len, mut cursor, NRD_RESOURCE_TYPE_NAMES[i]) else {
+            let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+            return false
+        }
+        res_vas.push(s_va)
+    }
+    state.ro_page_va = va
+    state.ro_page_len = len
+    state.nrd_denoiser_vas = move den_vas
+    state.nrd_resource_vas = move res_vas
+    true
+}
+
+priv fn ro_empty_cstr_va(mut state: GpuVendorState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_ro_page(mut state) { return 0u64 }
+    state.ro_page_va + RO_OFF_EMPTY_CSTR
+}
+
+priv fn ro_nrd_library_desc_va(mut state: GpuVendorState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_ro_page(mut state) { return 0u64 }
+    state.ro_page_va + RO_OFF_NRD_LIBRARY_DESC
+}
+
+priv fn ro_nrd_instance_desc_va(mut state: GpuVendorState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_ro_page(mut state) { return 0u64 }
+    state.ro_page_va + RO_OFF_NRD_INSTANCE_DESC
+}
+
+// ---------------------------------------------------------------------------
+// COM header slab with retired-VA quarantine and `IUnknown` dispatch
+// ---------------------------------------------------------------------------
+
+priv fn alloc_com_header_va(mut state: GpuVendorState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let retired_count = state.retired_vas.len() - state.retired_head
+    if retired_count >= RETIRED_VA_QUARANTINE {
+        let reused = state.retired_vas[state.retired_head]
+        state.retired_head += 1u64
+        if state.retired_head >= 512u64 && state.retired_head * 2u64 >= state.retired_vas.len() {
+            let kept: Vec<u64> = Vec.with_capacity(state.retired_vas.len() - state.retired_head)
+            for i in state.retired_head..state.retired_vas.len() {
+                kept.push(state.retired_vas[i])
+            }
+            state.retired_vas = move kept
+            state.retired_head = 0u64
+        }
+        return .Some(reused)
+    }
+    if state.slab_va == 0u64 || state.slab_cursor + COM_HEADER_SIZE > state.slab_len {
+        let .Some((va, len)) = alloc_rw_page(DEFAULT_PAGE_SIZE) else { return .None }
+        state.rw_pages.push((va, len))
+        state.slab_va = va
+        state.slab_len = len
+        state.slab_cursor = 0u64
+    }
+    let out = state.slab_va + state.slab_cursor
+    state.slab_cursor += COM_HEADER_SIZE
+    .Some(out)
+}
+
+priv fn retire_com_header(mut state: GpuVendorState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 {
+        return
+    }
+    let _ = state.va_to_handle.remove(va)
+    let _ = guest_zero(va, COM_HEADER_SIZE)
+    state.retired_vas.push(va)
+}
+
+priv fn alloc_com_slot(
+    mut state: GpuVendorState,
+    kind: ComKind,
+    body_idx: u32,
+) -> Option<(u32, u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtable_page(mut state) {
+        return .None
+    }
+    let .Some(va) = alloc_com_header_va(mut state) else { return .None }
+    let vtbl_va = state.vtable_va(kind)
+    let (slot_idx, gen) = match state.free_slots.try_pop() {
+        .Some(idx) => {
+            let g = next_gen(state.slots[idx.to_u64()].gen)
+            (idx, g)
+        }
+        .None => {
+            let idx = state.slots.len().to_u32()
+            state.slots.push(ComSlot.empty(1u32))
+            (idx, 1u32)
+        }
+    }
+    let ok = guest_wr_u64(va, vtbl_va)
+        && guest_wr_u32(va + 8u64, COM_HEADER_MAGIC)
+        && guest_wr_u32(va + 12u64, kind.tag())
+        && guest_wr_u32(va + 16u64, slot_idx)
+        && guest_wr_u32(va + 20u64, gen)
+        && guest_wr_u64(va + 24u64, 0u64)
+    if !ok {
+        state.free_slots.push(slot_idx)
+        retire_com_header(mut state, va)
+        return .None
+    }
+    state.slots[slot_idx.to_u64()] = ComSlot {
+        alive: true
+        kind
+        gen
+        refcount: 1u32
+        va
+        body_idx
+    }
+    state.va_to_handle.insert(va, ComHandle { slot_idx, gen, kind })
+    state.live_objects += 1u32
+    .Some((slot_idx, gen, va))
+}
+
+priv fn resolve_slot(state: GpuVendorState, this_va: u64) -> Option<(u32, ComSlot)> {
+    if state.destroyed || this_va == 0u64 {
+        return .None
+    }
+    let .Some(h) = state.va_to_handle.lookup(this_va) else { return .None }
+    let idx = h.slot_idx.to_u64()
+    if idx >= state.slots.len() {
+        return .None
+    }
+    let slot = state.slots[idx]
+    if !slot.alive || slot.gen != h.gen || slot.va != this_va {
+        return .None
+    }
+    .Some((h.slot_idx, slot))
+}
+
+priv fn resolve_kind(state: GpuVendorState, this_va: u64, expected: ComKind) -> Option<ComSlot> {
+    let .Some((_, slot)) = resolve_slot(state, this_va) else { return .None }
+    if slot.kind == expected { .Some(slot) } else { .None }
+}
+
+priv fn handle_accepts_vtable(state: GpuVendorState, this_va: u64, vtbl_kind: ComKind) -> bool {
+    let .Some((_, slot)) = resolve_slot(state, this_va) else { return false }
+    slot.kind == vtbl_kind
+}
+
+priv fn kind_matches_iid(kind: ComKind, iid: port_bytes.Guid) -> bool {
+    if iid == IID_IUNKNOWN {
+        return true
+    }
+    match kind {
+        .DStorageFactory => iid == IID_IDSTORAGE_FACTORY
+        .DStorageFile => iid == IID_IDSTORAGE_FILE
+        .DStorageStatusArray => iid == IID_IDSTORAGE_STATUS_ARRAY
+        .DStorageQueue => iid == IID_IDSTORAGE_QUEUE
+            || iid == IID_IDSTORAGE_QUEUE1
+            || iid == IID_IDSTORAGE_QUEUE2
+        .DStorageCompressionCodec => iid == IID_IDSTORAGE_COMPRESSION_CODEC
+        .DmlDevice => iid == IID_IDML_OBJECT
+            || iid == IID_IDML_DEVICE
+            || iid == IID_IDML_DEVICE1
+    }
+}
+
+/// `IUnknown::QueryInterface` for any COM object owned by `GpuVendorState`.
+pub fn com_query_interface(
+    mut state: GpuVendorState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || riid_va == 0u64 || !check_guest_span(ppv_va, 8u64) {
+        return E_POINTER
+    }
+    let .Some((slot_idx, slot)) = resolve_slot(state, this_va) else { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if !kind_matches_iid(slot.kind, iid) {
+        return E_NOINTERFACE
+    }
+    if !guest_wr_u64(ppv_va, this_va) {
+        return E_POINTER
+    }
+    let updated = slot
+    if updated.refcount < std.u32.MAX {
+        updated.refcount += 1u32
+    }
+    state.slots[slot_idx.to_u64()] = updated
+    S_OK
+}
+
+/// `IUnknown::AddRef` for any COM object owned by `GpuVendorState`.
+pub fn com_add_ref(mut state: GpuVendorState, this_va: u64) -> u32 {
+    let .Some((slot_idx, slot)) = resolve_slot(state, this_va) else { return 0u32 }
+    let updated = slot
+    if updated.refcount < std.u32.MAX {
+        updated.refcount += 1u32
+    }
+    state.slots[slot_idx.to_u64()] = updated
+    updated.refcount
+}
+
+/// `IUnknown::Release` for any COM object owned by `GpuVendorState` (iterative,
+/// retiring the header VA into the quarantine queue when the refcount hits 0).
+pub fn com_release(mut state: GpuVendorState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((first_idx, first_slot)) = resolve_slot(state, this_va) else { return 0u32 }
+    if first_slot.refcount > 1u32 {
+        let updated = first_slot
+        updated.refcount -= 1u32
+        state.slots[first_idx.to_u64()] = updated
+        return updated.refcount
+    }
+    let work: Vec<u64> = Vec.with_capacity(4u64)
+    work.push(this_va)
+    while work.try_pop() is .Some(va) {
+        let .Some((slot_idx, slot)) = resolve_slot(state, va) else { continue }
+        if slot.refcount > 1u32 {
+            let updated = slot
+            updated.refcount -= 1u32
+            state.slots[slot_idx.to_u64()] = updated
+            continue
+        }
+        state.slots[slot_idx.to_u64()] = ComSlot.empty(slot.gen)
+        state.free_slots.push(slot_idx)
+        if state.live_objects > 0u32 {
+            state.live_objects -= 1u32
+        }
+        retire_com_header(mut state, va)
+        match slot.kind {
+            .DStorageFactory => {
+                if state.ds_factory_va == va {
+                    state.ds_factory_va = 0u64
+                }
+            }
+            .DStorageFile => drop_ds_file_body(mut state, slot.body_idx)
+            .DStorageStatusArray => drop_ds_status_body(mut state, slot.body_idx)
+            .DStorageQueue => drop_ds_queue_body(mut state, slot.body_idx, mut work)
+            .DStorageCompressionCodec => drop_ds_codec_body(mut state, slot.body_idx)
+            .DmlDevice => drop_dml_device_body(mut state, slot.body_idx)
+        }
+    }
+    0u32
+}

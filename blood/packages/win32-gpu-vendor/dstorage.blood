@@ -1,0 +1,1421 @@
+/// Clean-room MIT/Apache-2.0 Microsoft DirectStorage 1.0 - 1.2 (`dstorage.dll`)
+/// implementation over `win32_rt_base.Vfs`, `std.sys.Fs`, and `port_guest_mem`.
+///
+/// Exact Win64 ABI structures (`dstorage.h` / `dstorageerr.h`):
+/// - `DSTORAGE_CONFIGURATION`:           28 bytes (`0x1C`)
+/// - `DSTORAGE_CONFIGURATION1`:          32 bytes (`0x20`)
+/// - `DSTORAGE_QUEUE_DESC`:              32 bytes (`0x20`)
+/// - `DSTORAGE_QUEUE_INFO`:              40 bytes (`0x28`)
+/// - `DSTORAGE_REQUEST_OPTIONS`:         16 bytes (`0x10`)
+/// - `DSTORAGE_REQUEST`:                104 bytes (`0x68`)
+/// - `DSTORAGE_ERROR_RECORD`:           704 bytes (`0x2C0`)
+/// - `BY_HANDLE_FILE_INFORMATION`:       52 bytes (`0x34`)
+///
+/// Security & honesty guarantees:
+/// - `OpenFile`, `GetFileInformation`, and file-backed `Submit` reads execute
+///   strictly through the caller-attached `win32_rt_base.Vfs` plus
+///   `std.sys.Fs.resolve` (via `Vfs.resolve_case_insensitive`), `lstat`, and
+///   `std.sys.Fs.read_regular_bounded_nofollow`. When no VFS is attached, all
+///   file operations fail closed with `E_ACCESSDENIED` (never raw host paths).
+/// - Uncompressed (`DSTORAGE_COMPRESSION_FORMAT_NONE = 0`) file/memory-to-memory
+///   requests execute genuinely into arbitrarily aligned guest buffers on `Submit`.
+/// - Compressed formats (`GDeflate = 1`, reserved `2..=0x7F`, custom `>= 0x80`)
+///   and GPU resource destinations (`BUFFER`, `TEXTURE_REGION`,
+///   `MULTIPLE_SUBRESOURCES`, `TILES`, `MULTIPLE_SUBRESOURCES_RANGE`) without a
+///   registered `DStorageCodecHook` / `DStorageGpuCopyHook` fail honestly with
+///   `E_NOTIMPL` in `IDStorageStatusArray` and `RetrieveErrorRecord` without
+///   copying raw bytes into destination memory.
+namespace win32_gpu_vendor
+
+// ---------------------------------------------------------------------------
+// DirectStorage ABI constants (`dstorage.h`)
+// ---------------------------------------------------------------------------
+
+pub const DSTORAGE_MIN_QUEUE_CAPACITY: u16 = 0x80
+pub const DSTORAGE_MAX_QUEUE_CAPACITY: u16 = 0x2000
+pub const DSTORAGE_MAX_PATH: u64 = 260
+pub const DSTORAGE_REQUEST_MAX_NAME: u64 = 64
+
+pub const DSTORAGE_CONFIGURATION_SIZE: u64 = 28
+pub const DSTORAGE_CONFIGURATION1_SIZE: u64 = 32
+pub const DSTORAGE_QUEUE_DESC_SIZE: u64 = 32
+pub const DSTORAGE_QUEUE_INFO_SIZE: u64 = 40
+pub const DSTORAGE_REQUEST_OPTIONS_SIZE: u64 = 16
+pub const DSTORAGE_REQUEST_SIZE: u64 = 104
+pub const DSTORAGE_ERROR_RECORD_SIZE: u64 = 704
+
+pub const DSTORAGE_REQUEST_SOURCE_FILE: u32 = 0
+pub const DSTORAGE_REQUEST_SOURCE_MEMORY: u32 = 1
+
+pub const DSTORAGE_REQUEST_DESTINATION_MEMORY: u32 = 0
+pub const DSTORAGE_REQUEST_DESTINATION_BUFFER: u32 = 1
+pub const DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION: u32 = 2
+pub const DSTORAGE_REQUEST_DESTINATION_MULTIPLE_SUBRESOURCES: u32 = 3
+pub const DSTORAGE_REQUEST_DESTINATION_TILES: u32 = 4
+pub const DSTORAGE_REQUEST_DESTINATION_MULTIPLE_SUBRESOURCES_RANGE: u32 = 5
+
+pub const DSTORAGE_COMPRESSION_FORMAT_NONE: u8 = 0
+pub const DSTORAGE_COMPRESSION_FORMAT_GDEFLATE: u8 = 1
+pub const DSTORAGE_CUSTOM_COMPRESSION_0: u8 = 0x80
+
+pub const DSTORAGE_COMPRESSION_SUPPORT_NONE: u32 = 0x0
+pub const DSTORAGE_COMPRESSION_SUPPORT_GPU_OPTIMIZED: u32 = 0x1
+pub const DSTORAGE_COMPRESSION_SUPPORT_GPU_FALLBACK: u32 = 0x2
+pub const DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK: u32 = 0x4
+
+pub const DSTORAGE_PRIORITY_LOW: i8 = -1
+pub const DSTORAGE_PRIORITY_NORMAL: i8 = 0
+pub const DSTORAGE_PRIORITY_HIGH: i8 = 1
+pub const DSTORAGE_PRIORITY_REALTIME: i8 = 2
+
+pub const DSTORAGE_COMMAND_TYPE_NONE: i32 = -1
+pub const DSTORAGE_COMMAND_TYPE_REQUEST: i32 = 0
+pub const DSTORAGE_COMMAND_TYPE_STATUS: i32 = 1
+pub const DSTORAGE_COMMAND_TYPE_SIGNAL: i32 = 2
+pub const DSTORAGE_COMMAND_TYPE_EVENT: i32 = 3
+
+/// Snapshot of `DSTORAGE_CONFIGURATION` / `DSTORAGE_CONFIGURATION1` (32 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct DStorageConfig {
+    pub num_submit_threads: u32 = 0
+    pub num_builtin_cpu_decompression_threads: i32 = 0
+    pub force_mapping_layer: bool = false
+    pub disable_bypass_io: bool = false
+    pub disable_telemetry: bool = false
+    pub disable_gpu_decompression_metacommand: bool = false
+    pub disable_gpu_decompression: bool = false
+    pub force_file_buffering: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Internal DirectStorage COM body types (stored inside `GpuVendorState`)
+// ---------------------------------------------------------------------------
+
+priv struct DStorageFileBody {
+    alive: bool
+    closed: bool
+    win_path: str
+    file_index: u64
+    cached_len: u64
+    attrs: u32
+    ctime: u64
+    mtime: u64
+}
+
+priv fn DStorageFileBody.empty() -> DStorageFileBody {
+    DStorageFileBody {
+        alive: false
+        closed: true
+        win_path: ""
+        file_index: 0u64
+        cached_len: 0u64
+        attrs: FILE_ATTRIBUTE_NORMAL
+        ctime: 0u64
+        mtime: 0u64
+    }
+}
+
+@derive(Copy, Eq)
+priv struct DStorageStatusEntry {
+    complete: bool
+    hresult: i32
+}
+
+priv struct DStorageStatusBody {
+    alive: bool
+    entries: Vec<DStorageStatusEntry>
+}
+
+priv fn DStorageStatusBody.empty() -> DStorageStatusBody {
+    DStorageStatusBody { alive: false, entries: Vec.new() }
+}
+
+@derive(Copy, Eq)
+priv enum QueuedSource {
+    File { file_va: u64, retained: bool, offset: u64, size: u32 }
+    Memory { ptr: u64, size: u32 }
+    Invalid
+}
+
+@derive(Copy, Eq)
+priv enum QueuedDest {
+    Memory { ptr: u64, size: u32 }
+    Buffer { resource_va: u64, offset: u64, size: u32 }
+    TextureRegion { resource_va: u64, subresource: u32, dst_box: DStorageBox }
+    MultipleSubresources { resource_va: u64, first_subresource: u32 }
+    Tiles { resource_va: u64, coord: DStorageTileCoord, tile_region: DStorageTileRegionSize }
+    MultipleSubresourcesRange { resource_va: u64, first_subresource: u32, num_subresources: u32 }
+    Invalid
+}
+
+priv struct QueuedRequest {
+    compression_format: u8
+    source_type: u32
+    source: QueuedSource
+    dest: QueuedDest
+    uncompressed_size: u32
+    cancellation_tag: u64
+    filename: str
+    request_name: str
+    raw_request: Vec<u8>
+}
+
+priv enum QueueItem {
+    Request { req: QueuedRequest }
+    Status { status_va: u64, index: u32 }
+    Signal { fence_va: u64, value: u64 }
+    Event { handle: u64 }
+}
+
+priv enum FirstFailureDetail {
+    Request { filename: str, request_name: str, raw_request: Vec<u8> }
+    Status { status_va: u64, index: u32 }
+    Signal { fence_va: u64, value: u64 }
+    Event { handle: u64 }
+}
+
+priv struct FirstFailure {
+    hresult: i32
+    command_type: i32
+    detail: FirstFailureDetail
+}
+
+priv struct DStorageQueueBody {
+    alive: bool
+    closed: bool
+    source_type: u64
+    capacity: u16
+    priority: u8
+    name_va: u64
+    device_va: u64
+    error_event: u64
+    pending: Vec<QueueItem>
+    failure_count: u32
+    first_failure: Option<FirstFailure>
+    batch_first_error: Option<i32>
+}
+
+priv fn DStorageQueueBody.empty() -> DStorageQueueBody {
+    DStorageQueueBody {
+        alive: false
+        closed: true
+        source_type: 0u64
+        capacity: 0u16
+        priority: 0u8
+        name_va: 0u64
+        device_va: 0u64
+        error_event: 0u64
+        pending: Vec.new()
+        failure_count: 0u32
+        first_failure: .None
+        batch_first_error: .None
+    }
+}
+
+@derive(Copy, Eq)
+priv struct DStorageCodecBody {
+    alive: bool
+    format: u8
+    num_threads: u32
+}
+
+priv fn DStorageCodecBody.empty() -> DStorageCodecBody {
+    DStorageCodecBody { alive: false, format: 0u8, num_threads: 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Take / put / drop helpers for non-Copy DirectStorage bodies
+// ---------------------------------------------------------------------------
+
+priv fn take_ds_file(mut state: GpuVendorState, idx: u32) -> DStorageFileBody {
+    try { state.ds_files.replace(idx.to_u64(), DStorageFileBody.empty())? } catch { NotFound => DStorageFileBody.empty() }
+}
+
+priv fn put_ds_file(mut state: GpuVendorState, idx: u32, move body: DStorageFileBody) {
+    let _ = try { state.ds_files.replace(idx.to_u64(), move body)? } catch { NotFound => DStorageFileBody.empty() }
+}
+
+priv fn drop_ds_file_body(mut state: GpuVendorState, idx: u32) {
+    put_ds_file(mut state, idx, DStorageFileBody.empty())
+    state.free_ds_files.push(idx)
+}
+
+priv fn take_ds_status(mut state: GpuVendorState, idx: u32) -> DStorageStatusBody {
+    try { state.ds_statuses.replace(idx.to_u64(), DStorageStatusBody.empty())? } catch { NotFound => DStorageStatusBody.empty() }
+}
+
+priv fn put_ds_status(mut state: GpuVendorState, idx: u32, move body: DStorageStatusBody) {
+    let _ = try { state.ds_statuses.replace(idx.to_u64(), move body)? } catch { NotFound => DStorageStatusBody.empty() }
+}
+
+priv fn drop_ds_status_body(mut state: GpuVendorState, idx: u32) {
+    put_ds_status(mut state, idx, DStorageStatusBody.empty())
+    state.free_ds_statuses.push(idx)
+}
+
+priv fn take_ds_queue(mut state: GpuVendorState, idx: u32) -> DStorageQueueBody {
+    try { state.ds_queues.replace(idx.to_u64(), DStorageQueueBody.empty())? } catch { NotFound => DStorageQueueBody.empty() }
+}
+
+priv fn put_ds_queue(mut state: GpuVendorState, idx: u32, move body: DStorageQueueBody) {
+    let _ = try { state.ds_queues.replace(idx.to_u64(), move body)? } catch { NotFound => DStorageQueueBody.empty() }
+}
+
+priv fn drop_ds_queue_body(mut state: GpuVendorState, idx: u32, mut release_work: Vec<u64>) {
+    let q = take_ds_queue(mut state, idx)
+    for i in 0u64..q.pending.len() {
+        match q.pending[i] {
+            .Request { req } => {
+                if req.source is .File { file_va, retained, .. } && retained && file_va != 0u64 {
+                    release_work.push(file_va)
+                }
+            }
+            .Status { status_va, index } => {
+                complete_status_entry(mut state, status_va, index, E_ABORT)
+                if status_va != 0u64 {
+                    release_work.push(status_va)
+                }
+            }
+            .Signal { .. } | .Event { .. } => {}
+        }
+    }
+    if q.error_event != 0u64 {
+        close_ds_error_event(mut state, q.error_event)
+    }
+    state.free_ds_queues.push(idx)
+}
+
+priv fn drop_ds_codec_body(mut state: GpuVendorState, idx: u32) {
+    if idx.to_u64() < state.ds_codecs.len() {
+        state.ds_codecs[idx.to_u64()] = DStorageCodecBody.empty()
+    }
+    state.free_ds_codecs.push(idx)
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed VFS helpers
+// ---------------------------------------------------------------------------
+
+priv fn map_io_error_hr(e: std.sys.IoError) -> i32 {
+    if e.kind is .NotFound { return hresult_from_win32(ERROR_FILE_NOT_FOUND) }
+    if e.kind is .NotDir { return hresult_from_win32(ERROR_PATH_NOT_FOUND) }
+    if e.kind is .Denied || e.kind is .IsDir { return E_ACCESSDENIED }
+    E_FAIL
+}
+
+priv fn stat_attrs(st: std.sys.Stat) -> u32 {
+    if st.mode != 0u16 && (st.mode & 0o222u16) == 0u16 {
+        FILE_ATTRIBUTE_READONLY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    }
+}
+
+priv fn vfs_resolve_and_stat(
+    state: GpuVendorState,
+    win_path: str,
+) -> Result<(str, str, std.sys.Stat), i32> needs { std.sys.Fs } {
+    let .Some(vfs) = state.vfs_view() else {
+        return .Err(E_ACCESSDENIED)
+    }
+    let norm_win = match (try vfs.normalize(win_path)) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(hresult_from_win32(e.win32_code()))
+    }
+    let host_path = match (try vfs.resolve_case_insensitive(win_path)) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(hresult_from_win32(e.win32_code()))
+    }
+    let st = match (try std.sys.Fs.lstat(host_path)) {
+        .Ok(s) => s
+        .Err(e) => return .Err(map_io_error_hr(e))
+    }
+    if !(st.kind is .File) {
+        return .Err(E_ACCESSDENIED)
+    }
+    .Ok((move norm_win, move host_path, st))
+}
+
+priv fn vfs_read_regular(
+    state: GpuVendorState,
+    win_path: str,
+) -> Result<(str, std.sys.Stat, Vec<u8>), i32> needs { std.sys.Fs } {
+    let (norm_win, host_path, st) = match vfs_resolve_and_stat(state, win_path) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    let data = match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_DSTORAGE_FILE_BYTES)) {
+        .Ok(b) => std.bytes.Bytes.into_vec(move b)
+        .Err(e) => return .Err(map_io_error_hr(e))
+    }
+    .Ok((move norm_win, st, move data))
+}
+
+priv fn ds_iid_matches_or_null(riid_va: u64, kind: ComKind) -> bool needs { port_guest_mem.GuestMemSys } {
+    if riid_va == 0u64 {
+        return true
+    }
+    let .Some(iid) = guest_read_guid(riid_va) else { return false }
+    kind_matches_iid(kind, iid)
+}
+
+priv fn complete_status_entry(
+    mut state: GpuVendorState,
+    status_va: u64,
+    index: u32,
+    hr: i32,
+) {
+    let .Some(slot) = resolve_kind(state, status_va, .DStorageStatusArray) else { return }
+    let body = take_ds_status(mut state, slot.body_idx)
+    if index.to_u64() < body.entries.len() {
+        body.entries[index.to_u64()] = DStorageStatusEntry { complete: true, hresult: hr }
+    }
+    put_ds_status(mut state, slot.body_idx, move body)
+}
+
+priv fn mark_status_pending(
+    mut state: GpuVendorState,
+    status_va: u64,
+    index: u32,
+) -> bool {
+    let .Some(slot) = resolve_kind(state, status_va, .DStorageStatusArray) else { return false }
+    let body = take_ds_status(mut state, slot.body_idx)
+    let ok = index.to_u64() < body.entries.len()
+    if ok {
+        body.entries[index.to_u64()] = DStorageStatusEntry { complete: false, hresult: E_PENDING }
+    }
+    put_ds_status(mut state, slot.body_idx, move body)
+    ok
+}
+
+priv fn record_queue_failure(
+    mut state: GpuVendorState,
+    mut q: DStorageQueueBody,
+    hr: i32,
+    command_type: i32,
+    move detail: FirstFailureDetail,
+) {
+    if q.failure_count < std.u32.MAX {
+        q.failure_count += 1u32
+    }
+    if q.first_failure.is_none() {
+        q.first_failure = .Some(FirstFailure { hresult: hr, command_type, detail: move detail })
+    }
+    if q.batch_first_error.is_none() {
+        q.batch_first_error = .Some(hr)
+    }
+    if q.error_event != 0u64 {
+        set_ds_error_event(mut state, q.error_event, true)
+    }
+}
+
+priv fn read_config_impl(mut state: GpuVendorState, cfg_va: u64, extended: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return E_FAIL
+    }
+    if cfg_va == 0u64 {
+        state.ds_config = DStorageConfig.default()
+        return S_OK
+    }
+    let need = if extended { DSTORAGE_CONFIGURATION1_SIZE } else { DSTORAGE_CONFIGURATION_SIZE }
+    let .Some(raw) = guest_read_bytes(cfg_va, need) else { return E_INVALIDARG }
+    let v = raw.view_of()
+    state.ds_config = DStorageConfig {
+        num_submit_threads: std.bytes.load_u32_le(v, 0u64)
+        num_builtin_cpu_decompression_threads: std.bytes.load_u32_le(v, 4u64).cast_signed()
+        force_mapping_layer: std.bytes.load_u32_le(v, 8u64) != 0u32
+        disable_bypass_io: std.bytes.load_u32_le(v, 12u64) != 0u32
+        disable_telemetry: std.bytes.load_u32_le(v, 16u64) != 0u32
+        disable_gpu_decompression_metacommand: std.bytes.load_u32_le(v, 20u64) != 0u32
+        disable_gpu_decompression: std.bytes.load_u32_le(v, 24u64) != 0u32
+        force_file_buffering: if extended { std.bytes.load_u32_le(v, 28u64) != 0u32 } else { false }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Exported `dstorage.dll` C entry points (4 exports)
+// ---------------------------------------------------------------------------
+
+/// `DStorageSetConfiguration(const DSTORAGE_CONFIGURATION* configuration)`.
+pub fn dstorage_set_configuration(mut state: GpuVendorState, cfg_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    read_config_impl(mut state, cfg_va, false)
+}
+
+/// `DStorageSetConfiguration1(const DSTORAGE_CONFIGURATION1* configuration)`.
+pub fn dstorage_set_configuration1(mut state: GpuVendorState, cfg_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    read_config_impl(mut state, cfg_va, true)
+}
+
+/// `DStorageGetFactory(REFIID riid, void** ppv)`.
+pub fn dstorage_get_factory(
+    mut state: GpuVendorState,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) {
+        return E_POINTER
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    if !ds_iid_matches_or_null(riid_va, .DStorageFactory) {
+        return E_NOINTERFACE
+    }
+    let va = if state.ds_factory_va != 0u64 && resolve_kind(state, state.ds_factory_va, .DStorageFactory).is_some() {
+        let _ = com_add_ref(mut state, state.ds_factory_va)
+        state.ds_factory_va
+    } else {
+        let .Some((_, _, fresh_va)) = alloc_com_slot(mut state, .DStorageFactory, 0u32) else {
+            return E_OUTOFMEMORY
+        }
+        state.ds_factory_va = fresh_va
+        fresh_va
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `DStorageCreateCompressionCodec(DSTORAGE_COMPRESSION_FORMAT format, UINT32 numThreads, REFIID riid, void** ppv)`.
+///
+/// Rejects `NONE` (`0`) with `E_INVALIDARG`. Returns `E_NOTIMPL` for any format
+/// whose `DStorageCodecHook.compression_support` is `NONE` (including GDeflate
+/// under the default `DStorageCodecHook.Unsupported` layer).
+pub fn dstorage_create_compression_codec(
+    mut state: GpuVendorState,
+    format: u8,
+    num_threads: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DStorageCodecHook } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) {
+        return E_POINTER
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    if format == DSTORAGE_COMPRESSION_FORMAT_NONE {
+        return E_INVALIDARG
+    }
+    if !ds_iid_matches_or_null(riid_va, .DStorageCompressionCodec) {
+        return E_NOINTERFACE
+    }
+    if DStorageCodecHook.compression_support(format) == DSTORAGE_COMPRESSION_SUPPORT_NONE {
+        return E_NOTIMPL
+    }
+    let body = DStorageCodecBody { alive: true, format, num_threads }
+    let body_idx = match state.free_ds_codecs.try_pop() {
+        .Some(idx) => {
+            state.ds_codecs[idx.to_u64()] = body
+            idx
+        }
+        .None => {
+            let idx = state.ds_codecs.len().to_u32()
+            state.ds_codecs.push(body)
+            idx
+        }
+    }
+    let .Some((_, _, va)) = alloc_com_slot(mut state, .DStorageCompressionCodec, body_idx) else {
+        drop_ds_codec_body(mut state, body_idx)
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IDStorageFactory` (slots `3..=7`)
+// ---------------------------------------------------------------------------
+
+/// `IDStorageFactory::CreateQueue(const DSTORAGE_QUEUE_DESC* desc, REFIID riid, void** ppv)`.
+pub fn dstorage_factory_create_queue(
+    mut state: GpuVendorState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) {
+        return E_POINTER
+    }
+    if resolve_kind(state, this_va, .DStorageFactory).is_none() || desc_va == 0u64 {
+        return E_INVALIDARG
+    }
+    if !ds_iid_matches_or_null(riid_va, .DStorageQueue) {
+        return E_NOINTERFACE
+    }
+    let .Some(raw) = guest_read_bytes(desc_va, DSTORAGE_QUEUE_DESC_SIZE) else { return E_INVALIDARG }
+    let v = raw.view_of()
+    let source_type = std.bytes.load_u64_le(v, 0u64)
+    let capacity = std.bytes.load_u16_le(v, 8u64)
+    let priority = v[10]
+    let name_va = std.bytes.load_u64_le(v, 16u64)
+    let device_va = std.bytes.load_u64_le(v, 24u64)
+    if source_type != DSTORAGE_REQUEST_SOURCE_FILE.to_u64()
+        && source_type != DSTORAGE_REQUEST_SOURCE_MEMORY.to_u64()
+    {
+        return E_INVALIDARG
+    }
+    if capacity < DSTORAGE_MIN_QUEUE_CAPACITY || capacity > DSTORAGE_MAX_QUEUE_CAPACITY {
+        return E_DSTORAGE_INVALID_QUEUE_CAPACITY
+    }
+    if priority != 0xFFu8 && priority > 2u8 {
+        return E_INVALIDARG
+    }
+    let err_ev = alloc_ds_error_event(mut state)
+    let body = DStorageQueueBody {
+        alive: true
+        closed: false
+        source_type
+        capacity
+        priority
+        name_va
+        device_va
+        error_event: err_ev
+        pending: Vec.new()
+        failure_count: 0u32
+        first_failure: .None
+        batch_first_error: .None
+    }
+    let body_idx = match state.free_ds_queues.try_pop() {
+        .Some(idx) => {
+            put_ds_queue(mut state, idx, move body)
+            idx
+        }
+        .None => {
+            let idx = state.ds_queues.len().to_u32()
+            state.ds_queues.push(move body)
+            idx
+        }
+    }
+    let .Some((_, _, va)) = alloc_com_slot(mut state, .DStorageQueue, body_idx) else {
+        let scratch: Vec<u64> = Vec.new()
+        drop_ds_queue_body(mut state, body_idx, mut scratch)
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `IDStorageFactory::OpenFile(const WCHAR* path, REFIID riid, void** ppv)`.
+pub fn dstorage_factory_open_file(
+    mut state: GpuVendorState,
+    this_va: u64,
+    path_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) {
+        return E_POINTER
+    }
+    if resolve_kind(state, this_va, .DStorageFactory).is_none() || path_va == 0u64 {
+        return E_INVALIDARG
+    }
+    if !ds_iid_matches_or_null(riid_va, .DStorageFile) {
+        return E_NOINTERFACE
+    }
+    let .Some(guest_path) = guest_read_wstr(path_va, MAX_GUEST_PATH_UNITS) else {
+        return E_INVALIDARG
+    }
+    if guest_path.is_empty() {
+        return E_INVALIDARG
+    }
+    let (norm_win, st, data) = match vfs_read_regular(state, guest_path) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    let f_idx = state.ds_next_file_index
+    state.ds_next_file_index += 1u64
+    let mtime = timestamp_to_filetime(st.modified)
+    let ctime = if st.changed.ns != 0 { timestamp_to_filetime(st.changed) } else { mtime }
+    let body = DStorageFileBody {
+        alive: true
+        closed: false
+        win_path: move norm_win
+        file_index: f_idx
+        cached_len: data.len()
+        attrs: stat_attrs(st)
+        ctime
+        mtime
+    }
+    let body_idx = match state.free_ds_files.try_pop() {
+        .Some(idx) => {
+            put_ds_file(mut state, idx, move body)
+            idx
+        }
+        .None => {
+            let idx = state.ds_files.len().to_u32()
+            state.ds_files.push(move body)
+            idx
+        }
+    }
+    let .Some((_, _, va)) = alloc_com_slot(mut state, .DStorageFile, body_idx) else {
+        drop_ds_file_body(mut state, body_idx)
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `IDStorageFactory::CreateStatusArray(UINT32 capacity, PCSTR name, REFIID riid, void** ppv)`.
+pub fn dstorage_factory_create_status_array(
+    mut state: GpuVendorState,
+    this_va: u64,
+    capacity: u32,
+    _name_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) {
+        return E_POINTER
+    }
+    if resolve_kind(state, this_va, .DStorageFactory).is_none()
+        || capacity == 0u32
+        || capacity > MAX_STATUS_ARRAY_CAPACITY
+    {
+        return E_INVALIDARG
+    }
+    if !ds_iid_matches_or_null(riid_va, .DStorageStatusArray) {
+        return E_NOINTERFACE
+    }
+    let entries: Vec<DStorageStatusEntry> = Vec.with_capacity(capacity.to_u64())
+    for _ in 0u32..capacity {
+        entries.push(DStorageStatusEntry { complete: true, hresult: S_OK })
+    }
+    let body = DStorageStatusBody { alive: true, entries: move entries }
+    let body_idx = match state.free_ds_statuses.try_pop() {
+        .Some(idx) => {
+            put_ds_status(mut state, idx, move body)
+            idx
+        }
+        .None => {
+            let idx = state.ds_statuses.len().to_u32()
+            state.ds_statuses.push(move body)
+            idx
+        }
+    }
+    let .Some((_, _, va)) = alloc_com_slot(mut state, .DStorageStatusArray, body_idx) else {
+        drop_ds_status_body(mut state, body_idx)
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `IDStorageFactory::SetDebugFlags(UINT32 flags)`.
+pub fn dstorage_factory_set_debug_flags(mut state: GpuVendorState, this_va: u64, flags: u32) {
+    if resolve_kind(state, this_va, .DStorageFactory).is_none() {
+        return
+    }
+    state.ds_debug_flags = flags
+}
+
+/// `IDStorageFactory::SetStagingBufferSize(UINT32 size)`.
+pub fn dstorage_factory_set_staging_buffer_size(mut state: GpuVendorState, this_va: u64, size: u32) -> i32 {
+    if resolve_kind(state, this_va, .DStorageFactory).is_none() {
+        return E_INVALIDARG
+    }
+    if size == 0u32 {
+        return E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE
+    }
+    state.ds_staging_buffer_size = size
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IDStorageFile` (slots `3..=4`)
+// ---------------------------------------------------------------------------
+
+/// `IDStorageFile::Close()`.
+pub fn dstorage_file_close(mut state: GpuVendorState, this_va: u64) {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageFile) else { return }
+    let body = take_ds_file(mut state, slot.body_idx)
+    body.closed = true
+    put_ds_file(mut state, slot.body_idx, move body)
+}
+
+/// `IDStorageFile::GetFileInformation(BY_HANDLE_FILE_INFORMATION* info)` (52 B).
+pub fn dstorage_file_get_info(
+    mut state: GpuVendorState,
+    this_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if info_va == 0u64 || !check_guest_span(info_va, BY_HANDLE_FILE_INFORMATION_SIZE) {
+        return E_INVALIDARG
+    }
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageFile) else { return E_INVALIDARG }
+    let body = take_ds_file(mut state, slot.body_idx)
+    if body.closed {
+        put_ds_file(mut state, slot.body_idx, move body)
+        return E_HANDLE
+    }
+    let path_copy = body.win_path.clone()
+    let f_idx = body.file_index
+    put_ds_file(mut state, slot.body_idx, move body)
+
+    let (_, _, st) = match vfs_resolve_and_stat(state, path_copy) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    let size = st.len
+    let attrs = stat_attrs(st)
+    let mtime = timestamp_to_filetime(st.modified)
+    let ctime = if st.changed.ns != 0 { timestamp_to_filetime(st.changed) } else { mtime }
+
+    let body2 = take_ds_file(mut state, slot.body_idx)
+    body2.cached_len = size
+    body2.attrs = attrs
+    body2.ctime = ctime
+    body2.mtime = mtime
+    put_ds_file(mut state, slot.body_idx, move body2)
+
+    let buf: [u8; 52] = [0u8; 52]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, attrs)
+    std.bytes.store_u64_le_slice(mut buf, 4u64, ctime)
+    std.bytes.store_u64_le_slice(mut buf, 12u64, mtime)
+    std.bytes.store_u64_le_slice(mut buf, 20u64, mtime)
+    std.bytes.store_u32_le_slice(mut buf, 28u64, 1u32)
+    std.bytes.store_u32_le_slice(mut buf, 32u64, low_u32(size >> 32))
+    std.bytes.store_u32_le_slice(mut buf, 36u64, low_u32(size))
+    std.bytes.store_u32_le_slice(mut buf, 40u64, 1u32)
+    std.bytes.store_u32_le_slice(mut buf, 44u64, low_u32(f_idx >> 32))
+    std.bytes.store_u32_le_slice(mut buf, 48u64, low_u32(f_idx))
+    if !guest_write_bytes(info_va, buf) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IDStorageStatusArray` (slots `3..=4`)
+// ---------------------------------------------------------------------------
+
+/// `IDStorageStatusArray::IsComplete(UINT32 index) -> bool`.
+pub fn dstorage_status_is_complete(state: GpuVendorState, this_va: u64, index: u32) -> u8 {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageStatusArray) else { return 0u8 }
+    let bidx = slot.body_idx.to_u64()
+    if bidx >= state.ds_statuses.len() { return 0u8 }
+    let entries = state.ds_statuses[bidx].entries.view_of()
+    if index.to_u64() >= entries.len() { return 0u8 }
+    if entries[index.to_u64()].complete { 1u8 } else { 0u8 }
+}
+
+/// `IDStorageStatusArray::GetHResult(UINT32 index) -> HRESULT`.
+pub fn dstorage_status_get_hresult(state: GpuVendorState, this_va: u64, index: u32) -> i32 {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageStatusArray) else { return E_INVALIDARG }
+    let bidx = slot.body_idx.to_u64()
+    if bidx >= state.ds_statuses.len() { return E_INVALIDARG }
+    let entries = state.ds_statuses[bidx].entries.view_of()
+    if index.to_u64() >= entries.len() { return E_INVALIDARG }
+    entries[index.to_u64()].hresult
+}
+
+// ---------------------------------------------------------------------------
+// `IDStorageQueue` / `IDStorageQueue1` / `IDStorageQueue2` (slots `3..=13`)
+// ---------------------------------------------------------------------------
+
+/// `IDStorageQueue::EnqueueRequest(const DSTORAGE_REQUEST* request)`.
+pub fn dstorage_queue_enqueue_request(
+    mut state: GpuVendorState,
+    this_va: u64,
+    req_va: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs, DStorageGpuCopyHook, DStorageCodecHook } {
+    if req_va == 0u64 {
+        return
+    }
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return }
+    let .Some(raw) = guest_read_bytes(req_va, DSTORAGE_REQUEST_SIZE) else { return }
+
+    let q_check = take_ds_queue(mut state, slot.body_idx)
+    if q_check.closed {
+        put_ds_queue(mut state, slot.body_idx, move q_check)
+        return
+    }
+    let is_full = q_check.pending.len() >= q_check.capacity.to_u64()
+    put_ds_queue(mut state, slot.body_idx, move q_check)
+    if is_full {
+        dstorage_queue_submit(mut state, this_va)
+    }
+
+    let v = raw.view_of()
+    let compression_format = v[0]
+    let flags = std.bytes.load_u64_le(v, 8u64)
+    let source_type = (flags & 1u64).to_u32()
+    let dest_type = ((flags >> 1) & 0x7Fu64).to_u32()
+    let uncompressed_size = std.bytes.load_u32_le(v, 0x50u64)
+    let cancellation_tag = std.bytes.load_u64_le(v, 0x58u64)
+    let name_va = std.bytes.load_u64_le(v, 0x60u64)
+    let request_name = if name_va != 0u64 {
+        guest_read_cstr_lossy(name_va, DSTORAGE_REQUEST_MAX_NAME - 1u64) ?? ""
+    } else {
+        ""
+    }
+
+    let filename = ""
+    let source: QueuedSource = match source_type {
+        DSTORAGE_REQUEST_SOURCE_FILE => {
+            let file_va = std.bytes.load_u64_le(v, 0x10u64)
+            let offset = std.bytes.load_u64_le(v, 0x18u64)
+            let size = std.bytes.load_u32_le(v, 0x20u64)
+            let retained = if resolve_kind(state, file_va, .DStorageFile) is .Some(fslot) {
+                filename = state.ds_files[fslot.body_idx.to_u64()].win_path.clone()
+                let _ = com_add_ref(mut state, file_va)
+                true
+            } else {
+                false
+            }
+            .File { file_va, retained, offset, size }
+        }
+        DSTORAGE_REQUEST_SOURCE_MEMORY => .Memory {
+            ptr: std.bytes.load_u64_le(v, 0x10u64)
+            size: std.bytes.load_u32_le(v, 0x18u64)
+        }
+        _ => .Invalid
+    }
+
+    let dest: QueuedDest = match dest_type {
+        DSTORAGE_REQUEST_DESTINATION_MEMORY => .Memory {
+            ptr: std.bytes.load_u64_le(v, 0x28u64)
+            size: std.bytes.load_u32_le(v, 0x30u64)
+        }
+        DSTORAGE_REQUEST_DESTINATION_BUFFER => .Buffer {
+            resource_va: std.bytes.load_u64_le(v, 0x28u64)
+            offset: std.bytes.load_u64_le(v, 0x30u64)
+            size: std.bytes.load_u32_le(v, 0x38u64)
+        }
+        DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION => .TextureRegion {
+            resource_va: std.bytes.load_u64_le(v, 0x28u64)
+            subresource: std.bytes.load_u32_le(v, 0x30u64)
+            dst_box: DStorageBox {
+                left: std.bytes.load_u32_le(v, 0x34u64)
+                top: std.bytes.load_u32_le(v, 0x38u64)
+                front: std.bytes.load_u32_le(v, 0x3Cu64)
+                right: std.bytes.load_u32_le(v, 0x40u64)
+                bottom: std.bytes.load_u32_le(v, 0x44u64)
+                back: std.bytes.load_u32_le(v, 0x48u64)
+            }
+        }
+        DSTORAGE_REQUEST_DESTINATION_MULTIPLE_SUBRESOURCES => .MultipleSubresources {
+            resource_va: std.bytes.load_u64_le(v, 0x28u64)
+            first_subresource: std.bytes.load_u32_le(v, 0x30u64)
+        }
+        DSTORAGE_REQUEST_DESTINATION_TILES => .Tiles {
+            resource_va: std.bytes.load_u64_le(v, 0x28u64)
+            coord: DStorageTileCoord {
+                x: std.bytes.load_u32_le(v, 0x30u64)
+                y: std.bytes.load_u32_le(v, 0x34u64)
+                z: std.bytes.load_u32_le(v, 0x38u64)
+                subresource: std.bytes.load_u32_le(v, 0x3Cu64)
+            }
+            tile_region: DStorageTileRegionSize {
+                num_tiles: std.bytes.load_u32_le(v, 0x40u64)
+                use_box: std.bytes.load_u32_le(v, 0x44u64) != 0u32
+                width: std.bytes.load_u32_le(v, 0x48u64)
+                height: std.bytes.load_u16_le(v, 0x4Cu64)
+                depth: std.bytes.load_u16_le(v, 0x4Eu64)
+            }
+        }
+        DSTORAGE_REQUEST_DESTINATION_MULTIPLE_SUBRESOURCES_RANGE => .MultipleSubresourcesRange {
+            resource_va: std.bytes.load_u64_le(v, 0x28u64)
+            first_subresource: std.bytes.load_u32_le(v, 0x30u64)
+            num_subresources: std.bytes.load_u32_le(v, 0x34u64)
+        }
+        _ => .Invalid
+    }
+
+    let q = take_ds_queue(mut state, slot.body_idx)
+    if !q.closed {
+        q.pending.push(.Request {
+            req: QueuedRequest {
+                compression_format
+                source_type
+                source
+                dest
+                uncompressed_size
+                cancellation_tag
+                filename: move filename
+                request_name: move request_name
+                raw_request: move raw
+            }
+        })
+    } else if source is .File { file_va, retained, .. } && retained {
+        let _ = com_release(mut state, file_va)
+    }
+    put_ds_queue(mut state, slot.body_idx, move q)
+}
+
+/// `IDStorageQueue::EnqueueStatus(IDStorageStatusArray* statusArray, UINT32 index)`.
+pub fn dstorage_queue_enqueue_status(
+    mut state: GpuVendorState,
+    this_va: u64,
+    status_va: u64,
+    index: u32,
+) {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return }
+    let q = take_ds_queue(mut state, slot.body_idx)
+    if q.closed {
+        put_ds_queue(mut state, slot.body_idx, move q)
+        return
+    }
+    if mark_status_pending(mut state, status_va, index) {
+        let _ = com_add_ref(mut state, status_va)
+        q.pending.push(.Status { status_va, index })
+    } else {
+        record_queue_failure(
+            mut state,
+            mut q,
+            E_INVALIDARG,
+            DSTORAGE_COMMAND_TYPE_STATUS,
+            .Status { status_va, index },
+        )
+    }
+    put_ds_queue(mut state, slot.body_idx, move q)
+}
+
+/// `IDStorageQueue::EnqueueSignal(ID3D12Fence* fence, UINT64 value)`.
+pub fn dstorage_queue_enqueue_signal(mut state: GpuVendorState, this_va: u64, fence_va: u64, value: u64) {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return }
+    let q = take_ds_queue(mut state, slot.body_idx)
+    if !q.closed {
+        q.pending.push(.Signal { fence_va, value })
+    }
+    put_ds_queue(mut state, slot.body_idx, move q)
+}
+
+/// `IDStorageQueue1::EnqueueSetEvent(HANDLE handle)`.
+pub fn dstorage_queue_enqueue_set_event(mut state: GpuVendorState, this_va: u64, handle: u64) {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return }
+    let q = take_ds_queue(mut state, slot.body_idx)
+    if !q.closed {
+        q.pending.push(.Event { handle })
+    }
+    put_ds_queue(mut state, slot.body_idx, move q)
+}
+
+priv fn execute_request(
+    state: GpuVendorState,
+    queue_source_type: u64,
+    req: QueuedRequest,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, DStorageGpuCopyHook, DStorageCodecHook } {
+    if req.source_type.to_u64() != queue_source_type {
+        return E_INVALIDARG
+    }
+    if req.compression_format != DSTORAGE_COMPRESSION_FORMAT_NONE {
+        if DStorageCodecHook.compression_support(req.compression_format) == DSTORAGE_COMPRESSION_SUPPORT_NONE {
+            return E_NOTIMPL
+        }
+    }
+    let src_bytes: Vec<u8> = match req.source {
+        .File { file_va, offset, size, .. } => {
+            let .Some(fslot) = resolve_kind(state, file_va, .DStorageFile) else { return E_HANDLE }
+            let fidx = fslot.body_idx.to_u64()
+            if fidx >= state.ds_files.len() || state.ds_files[fidx].closed {
+                return E_HANDLE
+            }
+            let win_path = state.ds_files[fidx].win_path.clone()
+            let (_, _, file_data) = match vfs_read_regular(state, win_path) {
+                .Ok(t) => t
+                .Err(hr) => return hr
+            }
+            let size_u64 = size.to_u64()
+            let .Ok(end) = (try port_bytes.checked_add_u64(offset, size_u64)) else {
+                return E_DSTORAGE_END_OF_FILE
+            }
+            if end > file_data.len() {
+                return E_DSTORAGE_END_OF_FILE
+            }
+            let slice_out = std.bytes.Bytes.with_capacity(size_u64)
+            slice_out.push_bytes(file_data.view_range(offset, end))
+            std.bytes.Bytes.into_vec(move slice_out)
+        }
+        .Memory { ptr, size } => {
+            let size_u64 = size.to_u64()
+            if size_u64 == 0u64 {
+                Vec.new()
+            } else {
+                let .Some(bytes) = guest_read_bytes(ptr, size_u64) else { return E_INVALIDARG }
+                move bytes
+            }
+        }
+        .Invalid => return E_INVALIDARG
+    }
+
+    let payload: Vec<u8> = if req.compression_format == DSTORAGE_COMPRESSION_FORMAT_NONE {
+        move src_bytes
+    } else {
+        match DStorageCodecHook.decompress(req.compression_format, src_bytes.view_of(), req.uncompressed_size) {
+            .Ok(dec) => move dec
+            .Err(hr) => return hr
+        }
+    }
+
+    match req.dest {
+        .Memory { ptr, size } => {
+            let plen = payload.len()
+            if plen > size.to_u64() {
+                return E_INVALIDARG
+            }
+            if plen == 0u64 {
+                return S_OK
+            }
+            if !guest_write_bytes(ptr, payload.view_of()) {
+                return E_INVALIDARG
+            }
+            S_OK
+        }
+        .Buffer { resource_va, offset, size } => {
+            DStorageGpuCopyHook.copy_buffer(resource_va, offset, size, payload.view_of())
+        }
+        .TextureRegion { resource_va, subresource, dst_box } => {
+            DStorageGpuCopyHook.copy_texture_region(resource_va, subresource, dst_box, payload.view_of())
+        }
+        .MultipleSubresources { resource_va, first_subresource } => {
+            DStorageGpuCopyHook.copy_multiple_subresources(resource_va, first_subresource, payload.view_of())
+        }
+        .Tiles { resource_va, coord, tile_region } => {
+            DStorageGpuCopyHook.copy_tiles(resource_va, coord, tile_region, payload.view_of())
+        }
+        .MultipleSubresourcesRange { resource_va, first_subresource, num_subresources } => {
+            DStorageGpuCopyHook.copy_multiple_subresources_range(
+                resource_va,
+                first_subresource,
+                num_subresources,
+                payload.view_of(),
+            )
+        }
+        .Invalid => E_INVALIDARG
+    }
+}
+
+/// `IDStorageQueue::Submit()`.
+pub fn dstorage_queue_submit(
+    mut state: GpuVendorState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs, DStorageGpuCopyHook, DStorageCodecHook } {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return }
+    let q = take_ds_queue(mut state, slot.body_idx)
+    if q.closed {
+        put_ds_queue(mut state, slot.body_idx, move q)
+        return
+    }
+    let items = std.mem.replace(mut q.pending, Vec.new())
+    let q_src_type = q.source_type
+    for item in move items {
+        match item {
+            .Request { req } => {
+                let retained_file = if req.source is .File { file_va, retained, .. } && retained {
+                    file_va
+                } else {
+                    0u64
+                }
+                let hr = execute_request(state, q_src_type, req)
+                if hr < 0 {
+                    record_queue_failure(
+                        mut state,
+                        mut q,
+                        hr,
+                        DSTORAGE_COMMAND_TYPE_REQUEST,
+                        .Request {
+                            filename: req.filename
+                            request_name: req.request_name
+                            raw_request: req.raw_request
+                        },
+                    )
+                }
+                if retained_file != 0u64 {
+                    let _ = com_release(mut state, retained_file)
+                }
+            }
+            .Status { status_va, index } => {
+                let hr = q.batch_first_error ?? S_OK
+                q.batch_first_error = .None
+                complete_status_entry(mut state, status_va, index, hr)
+                if status_va != 0u64 {
+                    let _ = com_release(mut state, status_va)
+                }
+            }
+            .Signal { fence_va, value } => {
+                let hr = DStorageGpuCopyHook.signal_fence(fence_va, value)
+                if hr < 0 {
+                    record_queue_failure(
+                        mut state,
+                        mut q,
+                        hr,
+                        DSTORAGE_COMMAND_TYPE_SIGNAL,
+                        .Signal { fence_va, value },
+                    )
+                }
+            }
+            .Event { handle } => {
+                let hr = DStorageGpuCopyHook.set_event(handle)
+                if hr < 0 {
+                    record_queue_failure(
+                        mut state,
+                        mut q,
+                        hr,
+                        DSTORAGE_COMMAND_TYPE_EVENT,
+                        .Event { handle },
+                    )
+                }
+            }
+        }
+    }
+    put_ds_queue(mut state, slot.body_idx, move q)
+}
+
+/// `IDStorageQueue::CancelRequestsWithTag(UINT64 mask, UINT64 value)`.
+pub fn dstorage_queue_cancel_requests(
+    mut state: GpuVendorState,
+    this_va: u64,
+    mask: u64,
+    value: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return }
+    let q = take_ds_queue(mut state, slot.body_idx)
+    let old = std.mem.replace(mut q.pending, Vec.new())
+    let kept: Vec<QueueItem> = Vec.with_capacity(old.len())
+    for item in move old {
+        match item {
+            .Request { req } => {
+                if (req.cancellation_tag & mask) == value {
+                    if req.source is .File { file_va, retained, .. } && retained && file_va != 0u64 {
+                        let _ = com_release(mut state, file_va)
+                    }
+                } else {
+                    kept.push(.Request { req: move req })
+                }
+            }
+            other => kept.push(move other)
+        }
+    }
+    q.pending = move kept
+    put_ds_queue(mut state, slot.body_idx, move q)
+}
+
+/// `IDStorageQueue::Close()`.
+pub fn dstorage_queue_close(mut state: GpuVendorState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return }
+    let q = take_ds_queue(mut state, slot.body_idx)
+    q.closed = true
+    let old = std.mem.replace(mut q.pending, Vec.new())
+    for item in move old {
+        match item {
+            .Request { req } => {
+                if req.source is .File { file_va, retained, .. } && retained && file_va != 0u64 {
+                    let _ = com_release(mut state, file_va)
+                }
+            }
+            .Status { status_va, index } => {
+                complete_status_entry(mut state, status_va, index, E_ABORT)
+                if status_va != 0u64 {
+                    let _ = com_release(mut state, status_va)
+                }
+            }
+            .Signal { .. } | .Event { .. } => {}
+        }
+    }
+    put_ds_queue(mut state, slot.body_idx, move q)
+}
+
+/// `IDStorageQueue::GetErrorEvent() -> HANDLE`.
+pub fn dstorage_queue_get_error_event(state: GpuVendorState, this_va: u64) -> u64 {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return 0u64 }
+    let bidx = slot.body_idx.to_u64()
+    if bidx >= state.ds_queues.len() { return 0u64 }
+    state.ds_queues[bidx].error_event
+}
+
+/// `IDStorageQueue::RetrieveErrorRecord(DSTORAGE_ERROR_RECORD* record)` (704 B).
+pub fn dstorage_queue_retrieve_error_record(
+    mut state: GpuVendorState,
+    this_va: u64,
+    record_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if record_va == 0u64 || !check_guest_span(record_va, DSTORAGE_ERROR_RECORD_SIZE) {
+        return
+    }
+    let _ = guest_zero(record_va, DSTORAGE_ERROR_RECORD_SIZE)
+    let _ = guest_wr_i32(record_va + 0x0Cu64, DSTORAGE_COMMAND_TYPE_NONE)
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return }
+    let q = take_ds_queue(mut state, slot.body_idx)
+    let count = q.failure_count
+    q.failure_count = 0u32
+    let first = std.mem.replace(mut q.first_failure, .None)
+    let ev = q.error_event
+    put_ds_queue(mut state, slot.body_idx, move q)
+    if ev != 0u64 {
+        set_ds_error_event(mut state, ev, false)
+    }
+    let _ = guest_wr_u32(record_va, count)
+    if first is .Some(ff) {
+        let _ = guest_wr_i32(record_va + 0x08u64, ff.hresult)
+        let _ = guest_wr_i32(record_va + 0x0Cu64, ff.command_type)
+        match ff.detail {
+            .Request { filename, request_name, raw_request } => {
+                let units = win32_rt_base.utf8_to_utf16_units(filename)
+                let max_u = DSTORAGE_MAX_PATH - 1u64
+                let n_u = if units.len() < max_u { units.len() } else { max_u }
+                for i in 0u64..n_u {
+                    let _ = guest_wr_u16(record_va + 0x10u64 + i * 2u64, units[i])
+                }
+                let max_n = DSTORAGE_REQUEST_MAX_NAME - 1u64
+                let n_b = if request_name.len() < max_n { request_name.len() } else { max_n }
+                for i in 0u64..n_b {
+                    let _ = guest_wr_u8(record_va + 0x218u64 + i, request_name.byte(i))
+                }
+                let n_r = if raw_request.len() < DSTORAGE_REQUEST_SIZE { raw_request.len() } else { DSTORAGE_REQUEST_SIZE }
+                let _ = guest_write_bytes(record_va + 0x258u64, raw_request.view_range(0u64, n_r))
+            }
+            .Status { status_va, index } => {
+                let _ = guest_wr_u64(record_va + 0x10u64, status_va)
+                let _ = guest_wr_u32(record_va + 0x18u64, index)
+            }
+            .Signal { fence_va, value } => {
+                let _ = guest_wr_u64(record_va + 0x10u64, fence_va)
+                let _ = guest_wr_u64(record_va + 0x18u64, value)
+            }
+            .Event { handle } => {
+                let _ = guest_wr_u64(record_va + 0x10u64, handle)
+            }
+        }
+    }
+}
+
+/// `IDStorageQueue::Query(DSTORAGE_QUEUE_INFO* info)` (40 B).
+pub fn dstorage_queue_query(
+    state: GpuVendorState,
+    this_va: u64,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0u64 || !check_guest_span(info_va, DSTORAGE_QUEUE_INFO_SIZE) {
+        return
+    }
+    let _ = guest_zero(info_va, DSTORAGE_QUEUE_INFO_SIZE)
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return }
+    let bidx = slot.body_idx.to_u64()
+    if bidx >= state.ds_queues.len() { return }
+    let q = state.ds_queues[bidx]
+    let cap = q.capacity.to_u64()
+    let used = q.pending.len()
+    let empty = if cap > used { (cap - used).to_u16() } else { 0u16 }
+    let _ = guest_wr_u64(info_va + 0u64, q.source_type)
+    let _ = guest_wr_u16(info_va + 8u64, q.capacity)
+    let _ = guest_wr_u8(info_va + 10u64, q.priority)
+    let _ = guest_wr_u64(info_va + 16u64, q.name_va)
+    let _ = guest_wr_u64(info_va + 24u64, q.device_va)
+    let _ = guest_wr_u16(info_va + 32u64, empty)
+    let _ = guest_wr_u16(info_va + 34u64, empty)
+}
+
+/// `IDStorageQueue2::GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT format) -> DSTORAGE_COMPRESSION_SUPPORT`.
+pub fn dstorage_queue_get_compression_support(
+    state: GpuVendorState,
+    this_va: u64,
+    format: u8,
+) -> u32 needs { DStorageCodecHook } {
+    if resolve_kind(state, this_va, .DStorageQueue).is_none() {
+        return DSTORAGE_COMPRESSION_SUPPORT_NONE
+    }
+    DStorageCodecHook.compression_support(format)
+}
+
+// ---------------------------------------------------------------------------
+// `IDStorageCompressionCodec` (slots `3..=5`)
+// ---------------------------------------------------------------------------
+
+/// `IDStorageCompressionCodec::CompressBuffer(...)`.
+pub fn dstorage_codec_compress(
+    state: GpuVendorState,
+    this_va: u64,
+    uncompressed_va: u64,
+    uncompressed_size: u64,
+    setting: i32,
+    compressed_va: u64,
+    compressed_size: u64,
+    out_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DStorageCodecHook } {
+    zero_out_ptr(out_size_va)
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageCompressionCodec) else { return E_INVALIDARG }
+    if out_size_va == 0u64 || (uncompressed_size > 0u64 && uncompressed_va == 0u64) {
+        return E_INVALIDARG
+    }
+    let fmt = state.ds_codecs[slot.body_idx.to_u64()].format
+    let .Some(src) = guest_read_bytes(uncompressed_va, uncompressed_size) else { return E_INVALIDARG }
+    match DStorageCodecHook.compress(fmt, setting, src.view_of()) {
+        .Ok(comp) => {
+            if comp.len() > compressed_size || (comp.len() > 0u64 && compressed_va == 0u64) {
+                return E_INVALIDARG
+            }
+            if !guest_write_bytes(compressed_va, comp.view_of()) || !guest_wr_u64(out_size_va, comp.len()) {
+                return E_INVALIDARG
+            }
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `IDStorageCompressionCodec::DecompressBuffer(...)`.
+pub fn dstorage_codec_decompress(
+    state: GpuVendorState,
+    this_va: u64,
+    compressed_va: u64,
+    compressed_size: u64,
+    uncompressed_va: u64,
+    uncompressed_size: u64,
+    out_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DStorageCodecHook } {
+    zero_out_ptr(out_size_va)
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageCompressionCodec) else { return E_INVALIDARG }
+    if out_size_va == 0u64 || (compressed_size > 0u64 && compressed_va == 0u64) {
+        return E_INVALIDARG
+    }
+    let fmt = state.ds_codecs[slot.body_idx.to_u64()].format
+    let .Some(src) = guest_read_bytes(compressed_va, compressed_size) else { return E_INVALIDARG }
+    if uncompressed_size > std.u32.MAX.to_u64() {
+        return E_INVALIDARG
+    }
+    match DStorageCodecHook.decompress(fmt, src.view_of(), uncompressed_size.to_u32()) {
+        .Ok(dec) => {
+            if dec.len() > uncompressed_size || (dec.len() > 0u64 && uncompressed_va == 0u64) {
+                return E_INVALIDARG
+            }
+            if !guest_write_bytes(uncompressed_va, dec.view_of()) || !guest_wr_u64(out_size_va, dec.len()) {
+                return E_INVALIDARG
+            }
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `IDStorageCompressionCodec::CompressBufferBound(size_t uncompressedDataSize) -> size_t`.
+pub fn dstorage_codec_compress_bound(
+    state: GpuVendorState,
+    this_va: u64,
+    uncompressed_size: u64,
+) -> u64 needs { DStorageCodecHook } {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageCompressionCodec) else { return 0u64 }
+    let fmt = state.ds_codecs[slot.body_idx.to_u64()].format
+    DStorageCodecHook.compress_bound(fmt, uncompressed_size)
+}

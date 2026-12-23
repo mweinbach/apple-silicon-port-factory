@@ -1,0 +1,390 @@
+/// Clean-room MIT/Apache-2.0 ABI constants, `HRESULT`s, exact COM IIDs,
+/// verified Win64 vtable slot counts, struct byte sizes, and unaligned-safe
+/// (`align 1`) guest-memory helpers backed strictly by `port_guest_mem`.
+///
+/// Structs larger than 64 bytes intentionally omit `@derive(Copy)`.
+namespace win32_gpu_vendor
+
+/// Package ABI contract version for `win32_gpu_vendor`.
+pub const ABI_VERSION: u32 = 1
+
+// ---------------------------------------------------------------------------
+// Synthetic dispatch VA map (ASCII "GPV", 16-byte stride)
+// ---------------------------------------------------------------------------
+
+/// Base synthetic `FnPtr` token (non-user canonical high VA tagged `"GPV"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4750_5600_0000
+
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Non-overlapping COM vtable thunk VA bases within `[DISPATCH_BASE, DISPATCH_END)`.
+/// Direct DLL exports occupy `[DISPATCH_BASE, DISPATCH_BASE + 120 * 16)` (`+0x0780`).
+pub const VTBL_DSTORAGE_FACTORY_BASE: u64 = DISPATCH_BASE + 0x1000
+pub const VTBL_DSTORAGE_FILE_BASE: u64 = DISPATCH_BASE + 0x1100
+pub const VTBL_DSTORAGE_STATUS_BASE: u64 = DISPATCH_BASE + 0x1200
+pub const VTBL_DSTORAGE_QUEUE_BASE: u64 = DISPATCH_BASE + 0x1300
+pub const VTBL_DSTORAGE_CODEC_BASE: u64 = DISPATCH_BASE + 0x1400
+pub const VTBL_DML_DEVICE_BASE: u64 = DISPATCH_BASE + 0x1500
+
+/// Exclusive upper bound of the default synthetic dispatch VA range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + 0x1800
+
+// ---------------------------------------------------------------------------
+// Verified Win64 COM vtable slot counts (`dstorage.h` & `DirectML.h`)
+// ---------------------------------------------------------------------------
+
+/// `IUnknown`: `QueryInterface`, `AddRef`, `Release`.
+pub const IUNKNOWN_VTABLE_SLOTS: u32 = 3
+/// `IDStorageFactory` (`0..=7`): `IUnknown` + `CreateQueue`, `OpenFile`,
+/// `CreateStatusArray`, `SetDebugFlags`, `SetStagingBufferSize`.
+pub const IDSTORAGE_FACTORY_VTABLE_SLOTS: u32 = 8
+/// `IDStorageFile` (`0..=4`): `IUnknown` + `Close`, `GetFileInformation`.
+pub const IDSTORAGE_FILE_VTABLE_SLOTS: u32 = 5
+/// `IDStorageStatusArray` (`0..=4`): `IUnknown` + `IsComplete`, `GetHResult`.
+pub const IDSTORAGE_STATUS_ARRAY_VTABLE_SLOTS: u32 = 5
+/// `IDStorageQueue` (`0..=11`): `IUnknown` + `EnqueueRequest`, `EnqueueStatus`,
+/// `EnqueueSignal`, `Submit`, `CancelRequestsWithTag`, `Close`,
+/// `GetErrorEvent`, `RetrieveErrorRecord`, `Query`.
+pub const IDSTORAGE_QUEUE_VTABLE_SLOTS: u32 = 12
+/// `IDStorageQueue1` (`0..=12`): `IDStorageQueue` + `EnqueueSetEvent`.
+pub const IDSTORAGE_QUEUE1_VTABLE_SLOTS: u32 = 13
+/// `IDStorageQueue2` (`0..=13`): `IDStorageQueue1` + `GetCompressionSupport`.
+pub const IDSTORAGE_QUEUE2_VTABLE_SLOTS: u32 = 14
+/// `IDStorageCompressionCodec` (`0..=5`): `IUnknown` + `CompressBuffer`,
+/// `DecompressBuffer`, `CompressBufferBound`.
+pub const IDSTORAGE_COMPRESSION_CODEC_VTABLE_SLOTS: u32 = 6
+/// `IDMLObject` (`0..=6`): `IUnknown` + `GetPrivateData`, `SetPrivateData`,
+/// `SetPrivateDataInterface`, `SetName`.
+pub const IDML_OBJECT_VTABLE_SLOTS: u32 = 7
+/// `IDMLDevice` (`0..=16`): `IDMLObject` + `CheckFeatureSupport`,
+/// `CreateOperator`, `CompileOperator`, `CreateOperatorInitializer`,
+/// `CreateCommandRecorder`, `CreateBindingTable`, `Evict`, `MakeResident`,
+/// `GetDeviceRemovedReason`, `GetParentDevice`.
+pub const IDML_DEVICE_VTABLE_SLOTS: u32 = 17
+/// `IDMLDevice1` (`0..=17`): `IDMLDevice` + `CompileGraph`.
+pub const IDML_DEVICE1_VTABLE_SLOTS: u32 = 18
+
+// ---------------------------------------------------------------------------
+// Disjoint handle tag for DirectStorage queue error-event handles
+// ---------------------------------------------------------------------------
+
+/// Top-byte tag (`0x47`, ASCII `'G'`) for DirectStorage queue error-event handles,
+/// disjoint from `0x00`, `'B'`, `'C'`, `'D'`, `'F'`, `'H'`, `'I'`, `'K'`, `'P'`,
+/// `'R'`, `'S'`, `'T'`, `'V'`, `'W'`, and `0xFF`.
+pub const DS_EVENT_TAG_BYTE: u8 = 0x47
+pub const DS_EVENT_HANDLE_TAG: u64 = 0x4700_0000_0000_0000
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Standard structure sizes and safety limits
+// ---------------------------------------------------------------------------
+
+pub const GUID_SIZE: u64 = 16
+pub const BY_HANDLE_FILE_INFORMATION_SIZE: u64 = 52
+pub const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080
+
+pub const MAX_GUEST_PATH_UNITS: u64 = 32_768
+pub const MAX_GUEST_CSTR_BYTES: u64 = 4096
+/// Hard safety ceiling on a single DirectStorage file loaded through `Vfs` (256 MiB).
+pub const MAX_DSTORAGE_FILE_BYTES: u64 = 268_435_456
+/// Hard safety ceiling on a single `IDStorageStatusArray` capacity (1M entries).
+pub const MAX_STATUS_ARRAY_CAPACITY: u32 = 1_048_576
+/// Hard safety ceiling on a single `DML_FEATURE_QUERY_FEATURE_LEVELS` array length.
+pub const MAX_DML_FEATURE_LEVEL_QUERY: u32 = 64
+/// Hard safety ceiling on guest-buffer zeroing in `nriGetInterface` (64 KiB).
+pub const MAX_NRI_INTERFACE_ZERO_BYTES: u64 = 65_536
+
+// ---------------------------------------------------------------------------
+// Standard Win32 / COM / DXGI / DirectStorage `HRESULT`s
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_PENDING: i32 = win32_abi_core.E_PENDING
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_ABORT: i32 = win32_abi_core.E_ABORT
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_HANDLE: i32 = win32_abi_core.E_HANDLE
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+
+/// `DXGI_ERROR_NOT_FOUND` (`0x887A_0002`).
+pub const DXGI_ERROR_NOT_FOUND: i32 = -0x7785_FFFE
+/// `DXGI_ERROR_UNSUPPORTED` (`0x887A_0004`).
+pub const DXGI_ERROR_UNSUPPORTED: i32 = -0x7785_FFFC
+
+/// `E_DSTORAGE_ALREADY_RUNNING` (`0x8924_0001`, `dstorageerr.h`).
+pub const E_DSTORAGE_ALREADY_RUNNING: i32 = -0x76DB_FFFF
+/// `E_DSTORAGE_INVALID_QUEUE_CAPACITY` (`0x8924_0003`, `dstorageerr.h`).
+pub const E_DSTORAGE_INVALID_QUEUE_CAPACITY: i32 = -0x76DB_FFFD
+/// `E_DSTORAGE_END_OF_FILE` (`0x8924_0007`, `dstorageerr.h`).
+pub const E_DSTORAGE_END_OF_FILE: i32 = -0x76DB_FFF9
+/// `E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE` (`0x8924_0020`, `dstorageerr.h`).
+pub const E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE: i32 = -0x76DB_FFE0
+/// `E_DSTORAGE_STAGING_BUFFER_TOO_SMALL` (`0x8924_0021`, `dstorageerr.h`).
+pub const E_DSTORAGE_STAGING_BUFFER_TOO_SMALL: i32 = -0x76DB_FFDF
+/// `E_DSTORAGE_DECOMPRESSION_ERROR` (`0x8924_0030`, `dstorageerr.h`).
+/// Note: Microsoft's official `dstorageerr.h` defines no separate
+/// `E_DSTORAGE_UNSUPPORTED_COMPRESSION` constant; unsupported compression
+/// formats without a registered `DStorageCodecHook` return `E_NOTIMPL`.
+pub const E_DSTORAGE_DECOMPRESSION_ERROR: i32 = -0x76DB_FFD0
+
+/// Convert a Win32 error code into `HRESULT_FROM_WIN32(err)`.
+pub fn hresult_from_win32(err: u32) -> i32 {
+    win32_abi_core.hresult_from_win32(err)
+}
+
+/// Zero-extend a signed 32-bit `HRESULT` (or 32-bit status) into Win64 `rax`.
+pub fn i32_to_rax(val: i32) -> u64 {
+    val.cast_unsigned().to_u64()
+}
+
+/// Zero-extend a signed 32-bit `HRESULT` into Win64 `rax`.
+pub fn hresult_to_rax(hr: i32) -> u64 {
+    i32_to_rax(hr)
+}
+
+// ---------------------------------------------------------------------------
+// Exact COM Interface IDs (`unknwn.h`, `dstorage.h`, `DirectML.h`)
+// ---------------------------------------------------------------------------
+
+/// `00000000-0000-0000-c000-000000000046`
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000, data2: 0x0000, data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+}
+
+/// `6924ea0c-c3cd-4826-b10a-f64f4ed927c1`
+pub const IID_IDSTORAGE_FACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6924_EA0C, data2: 0xC3CD, data3: 0x4826,
+    data4: [0xB1, 0x0A, 0xF6, 0x4F, 0x4E, 0xD9, 0x27, 0xC1],
+}
+
+/// `5de95e7b-955a-4868-a73c-243b29f4b8da`
+pub const IID_IDSTORAGE_FILE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5DE9_5E7B, data2: 0x955A, data3: 0x4868,
+    data4: [0xA7, 0x3C, 0x24, 0x3B, 0x29, 0xF4, 0xB8, 0xDA],
+}
+
+/// `82397587-7cd5-453b-a02e-31379bd64656`
+pub const IID_IDSTORAGE_STATUS_ARRAY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8239_7587, data2: 0x7CD5, data3: 0x453B,
+    data4: [0xA0, 0x2E, 0x31, 0x37, 0x9B, 0xD6, 0x46, 0x56],
+}
+
+/// `cfdbd83f-9e06-4fda-8ea5-69042137f49b`
+pub const IID_IDSTORAGE_QUEUE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCFDB_D83F, data2: 0x9E06, data3: 0x4FDA,
+    data4: [0x8E, 0xA5, 0x69, 0x04, 0x21, 0x37, 0xF4, 0x9B],
+}
+
+/// `dd2f482c-5eff-41e8-9c9e-d2374b278128`
+pub const IID_IDSTORAGE_QUEUE1: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDD2F_482C, data2: 0x5EFF, data3: 0x41E8,
+    data4: [0x9C, 0x9E, 0xD2, 0x37, 0x4B, 0x27, 0x81, 0x28],
+}
+
+/// `b1c9d643-3a49-44a2-b46f-653649470d18`
+pub const IID_IDSTORAGE_QUEUE2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB1C9_D643, data2: 0x3A49, data3: 0x44A2,
+    data4: [0xB4, 0x6F, 0x65, 0x36, 0x49, 0x47, 0x0D, 0x18],
+}
+
+/// `84ef5121-9b43-4d03-b5c1-cc34606b262d`
+pub const IID_IDSTORAGE_COMPRESSION_CODEC: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x84EF_5121, data2: 0x9B43, data3: 0x4D03,
+    data4: [0xB5, 0xC1, 0xCC, 0x34, 0x60, 0x6B, 0x26, 0x2D],
+}
+
+/// `c8263aac-9e0c-4a2d-9b8e-007521a3317c`
+pub const IID_IDML_OBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC826_3AAC, data2: 0x9E0C, data3: 0x4A2D,
+    data4: [0x9B, 0x8E, 0x00, 0x75, 0x21, 0xA3, 0x31, 0x7C],
+}
+
+/// `6dbd6437-96fd-423f-a98c-ae5e7c2a573f`
+pub const IID_IDML_DEVICE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6DBD_6437, data2: 0x96FD, data3: 0x423F,
+    data4: [0xA9, 0x8C, 0xAE, 0x5E, 0x7C, 0x2A, 0x57, 0x3F],
+}
+
+/// `a0884f9a-d2be-4355-aa5d-5901281ad1d2`
+pub const IID_IDML_DEVICE1: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA088_4F9A, data2: 0xD2BE, data3: 0x4355,
+    data4: [0xAA, 0x5D, 0x59, 0x01, 0x28, 0x1A, 0xD1, 0xD2],
+}
+
+// ---------------------------------------------------------------------------
+// Scalar truncation and unaligned-safe (`align 1`) guest-memory helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u8(v: u64) -> u8 {
+    (v & 0xFFu64).to_u8()
+}
+
+pub fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn check_guest_span(va: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if va == 0u64 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(va, len)).is_ok()
+}
+
+pub fn guest_rd_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, 1u64) { return .None }
+    (try port_guest_mem.rd_u8(va)).ok()
+}
+
+pub fn guest_rd_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(va)).ok()
+}
+
+pub fn guest_rd_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(va)).ok()
+}
+
+pub fn guest_rd_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(va)).ok()
+}
+
+pub fn guest_wr_u8(va: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, 1u64) { return false }
+    (try port_guest_mem.wr_u8(va, v)).is_ok()
+}
+
+pub fn guest_wr_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, 2u64) { return false }
+    (try port_guest_mem.wr_u16(va, v)).is_ok()
+}
+
+pub fn guest_wr_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, 4u64) { return false }
+    (try port_guest_mem.wr_u32(va, v)).is_ok()
+}
+
+pub fn guest_wr_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, 8u64) { return false }
+    (try port_guest_mem.wr_u64(va, v)).is_ok()
+}
+
+pub fn guest_wr_i32(va: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(va, v.cast_unsigned())
+}
+
+pub fn guest_zero(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, len) { return false }
+    if len == 0u64 { return true }
+    (try port_guest_mem.zero(va, len)).is_ok()
+}
+
+pub fn guest_read_guid(va: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, GUID_SIZE) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    if (try port_guest_mem.read_into(va, mut raw)).is_err() {
+        return .None
+    }
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+pub fn guest_write_guid(va: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !check_guest_span(va, GUID_SIZE) { return false }
+    let raw = g.to_le_bytes()
+    (try port_guest_mem.write_from(va, raw)).is_ok()
+}
+
+pub fn guest_read_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 {
+        return .Some(Vec.new())
+    }
+    if !check_guest_span(va, len) {
+        return .None
+    }
+    let buf = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(va, mut buf.view_of_mut())).is_err() {
+        return .None
+    }
+    .Some(move buf)
+}
+
+pub fn guest_write_bytes(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.is_empty() {
+        return true
+    }
+    if !check_guest_span(va, src.len()) {
+        return false
+    }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+pub fn zero_out_ptr(pp: u64) needs { port_guest_mem.GuestMemSys } {
+    if pp != 0u64 {
+        let _ = guest_wr_u64(pp, 0u64)
+    }
+}
+
+pub fn zero_out_u32(p: u64) needs { port_guest_mem.GuestMemSys } {
+    if p != 0u64 {
+        let _ = guest_wr_u32(p, 0u32)
+    }
+}
+
+/// Read a bounded NUL-terminated UTF-8/ASCII string (lossy) from guest memory.
+pub fn guest_read_cstr_lossy(va: u64, max_bytes: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || max_bytes == 0u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..max_bytes {
+        let .Ok(cur) = (try port_bytes.checked_add_u64(va, i)) else { return .None }
+        let .Some(b) = guest_rd_u8(cur) else { return .None }
+        if b == 0u8 {
+            break
+        }
+        out.push_byte(b)
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+/// Read a bounded NUL-terminated UTF-16LE string from guest memory (strict UTF-16).
+pub fn guest_read_wstr(va: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || max_units == 0u64 {
+        return .None
+    }
+    let .Ok(s) = (try win32_rt_base.read_wstr_u16(va, max_units)) else { return .None }
+    .Some(move s)
+}
+
+/// Convert a `std.time.Timestamp` to a Windows 100-ns `FILETIME`.
+pub fn timestamp_to_filetime(ts: std.time.Timestamp) -> u64 {
+    let ns = ts.ns
+    let secs = ns / 1_000_000_000
+    let rem = ns % 1_000_000_000
+    win32_abi_core.unix_to_filetime(secs, rem)
+}

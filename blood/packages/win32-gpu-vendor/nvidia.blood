@@ -1,0 +1,319 @@
+/// Clean-room MIT/Apache-2.0 honest NVIDIA NGX (`nvngx_dlss.dll`, 20 exports),
+/// NRD v4.3.6 (`nrd.dll`, 9 exports), and NRI v1.99 (`nri.dll`, 4 exports)
+/// shims matching `db/win32_apis.tsv`.
+///
+/// Honesty contract:
+/// - `nvngx_dlss.dll`: zeroes output pointers (`*out_params`, `*out_handle`,
+///   `NVSDK_NGX_FeatureRequirement` with `FeatureSupported = 4`
+///   `ADAPTER_UNSUPPORTED`) and returns `NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED`
+///   (`0xBAD0_0001`), or `NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER` (`0xBAD0_0005`)
+///   when a required output pointer is null.
+/// - `nrd.dll`: returns guest-readable `nrd::LibraryDesc` (40 B,
+///   `supported_denoisers = NULL`, `supported_denoisers_num = 0`, version 4.3.6),
+///   zeroed `nrd::InstanceDesc` (104 B), and exact SDK denoiser/resource-type
+///   C strings mapped on `GpuVendorState`'s `PROT_RW` static-data page.
+///   `CreateInstance`, `SetCommonSettings`, `SetDenoiserSettings`, and
+///   `GetComputeDispatches` zero output pointers and return `NRD_RESULT_UNSUPPORTED` (`3`).
+/// - `nri.dll`: provides exact `nriConvertDXGIFormatToNRI` (`DXGI_FORMAT` ->
+///   NRI `Format` `u8`, 69 entries) and returns `NRI_RESULT_UNSUPPORTED` (`4`)
+///   for `nriCreateDeviceFromD3D12Device` and `nriGetInterface` after zeroing
+///   output pointers/buffers.
+namespace win32_gpu_vendor
+
+// ---------------------------------------------------------------------------
+// NVIDIA NGX (`nvsdk_ngx_defs.h`)
+// ---------------------------------------------------------------------------
+
+pub const NVSDK_NGX_RESULT_SUCCESS: i32 = 1
+/// `0xBAD0_0001` (`NVSDK_NGX_Result_FAIL_FeatureNotSupported`).
+pub const NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED: i32 = -0x452F_FFFF
+/// `0xBAD0_0002` (`NVSDK_NGX_Result_FAIL_PlatformError`).
+pub const NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR: i32 = -0x452F_FFFE
+/// `0xBAD0_0004` (`NVSDK_NGX_Result_FAIL_FeatureNotFound`).
+pub const NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_FOUND: i32 = -0x452F_FFFC
+/// `0xBAD0_0005` (`NVSDK_NGX_Result_FAIL_InvalidParameter`).
+pub const NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER: i32 = -0x452F_FFFB
+
+pub const NGX_FEATURE_SUPPORT_ADAPTER_UNSUPPORTED: u32 = 4
+pub const NVSDK_NGX_FEATURE_REQUIREMENT_SIZE: u64 = 263
+
+pub fn ngx_unsupported_with_out_ptr(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(out_va)
+    if out_va == 0u64 {
+        return NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+    }
+    NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+}
+
+pub fn ngx_d3d12_get_feature_requirements(
+    _adapter_va: u64,
+    discovery_info_va: u64,
+    out_supported_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_supported_va != 0u64 && check_guest_span(out_supported_va, NVSDK_NGX_FEATURE_REQUIREMENT_SIZE) {
+        let _ = guest_zero(out_supported_va, NVSDK_NGX_FEATURE_REQUIREMENT_SIZE)
+        let _ = guest_wr_u32(out_supported_va + 0u64, NGX_FEATURE_SUPPORT_ADAPTER_UNSUPPORTED)
+        let _ = guest_wr_u32(out_supported_va + 4u64, 0u32)
+    }
+    if discovery_info_va == 0u64 || out_supported_va == 0u64 {
+        return NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+    }
+    NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+}
+
+// ---------------------------------------------------------------------------
+// NVIDIA Real-Time Denoisers (`NRDDescs.h`, v4.3.6)
+// ---------------------------------------------------------------------------
+
+pub const NRD_RESULT_SUCCESS: u32 = 0
+pub const NRD_RESULT_FAILURE: u32 = 1
+pub const NRD_RESULT_INVALID_ARGUMENT: u32 = 2
+pub const NRD_RESULT_UNSUPPORTED: u32 = 3
+pub const NRD_RESULT_NON_UNIQUE_IDENTIFIER: u32 = 4
+
+pub const NRD_VERSION_MAJOR: u8 = 4
+pub const NRD_VERSION_MINOR: u8 = 3
+pub const NRD_VERSION_BUILD: u8 = 6
+pub const NRD_NORMAL_ENCODING_R10G10B10A2_UNORM: u8 = 2
+pub const NRD_ROUGHNESS_ENCODING_LINEAR: u8 = 1
+
+pub const NRD_LIBRARY_DESC_SIZE: u64 = 40
+pub const NRD_INSTANCE_DESC_SIZE: u64 = 104
+pub const NRD_DENOISER_MAX_NUM: u64 = 21
+pub const NRD_RESOURCE_TYPE_MAX_NUM: u64 = 37
+
+pub const NRD_DENOISER_NAMES: [str; 21] = [
+    "REBLUR_DIFFUSE"
+    "REBLUR_DIFFUSE_OCCLUSION"
+    "REBLUR_DIFFUSE_SH"
+    "REBLUR_SPECULAR"
+    "REBLUR_SPECULAR_OCCLUSION"
+    "REBLUR_SPECULAR_SH"
+    "REBLUR_DIFFUSE_SPECULAR"
+    "REBLUR_DIFFUSE_SPECULAR_OCCLUSION"
+    "REBLUR_DIFFUSE_SPECULAR_SH"
+    "REBLUR_DIFFUSE_DIRECTIONAL_OCCLUSION"
+    "SIGMA_SHADOW"
+    "SIGMA_SHADOW_TRANSLUCENCY"
+    "RELAX_DIFFUSE"
+    "RELAX_DIFFUSE_SH"
+    "RELAX_SPECULAR"
+    "RELAX_SPECULAR_SH"
+    "RELAX_DIFFUSE_SPECULAR"
+    "RELAX_DIFFUSE_SPECULAR_SH"
+    "REFERENCE"
+    "SPECULAR_REFLECTION_MV"
+    "SPECULAR_DELTA_MV"
+]
+
+pub const NRD_RESOURCE_TYPE_NAMES: [str; 37] = [
+    "IN_MV"
+    "IN_NORMAL_ROUGHNESS"
+    "IN_VIEWZ"
+    "IN_DIFF_RADIANCE_HITDIST"
+    "IN_SPEC_RADIANCE_HITDIST"
+    "IN_DIFF_HITDIST"
+    "IN_SPEC_HITDIST"
+    "IN_DIFF_DIRECTION_HITDIST"
+    "IN_DIFF_SH0"
+    "IN_DIFF_SH1"
+    "IN_SPEC_SH0"
+    "IN_SPEC_SH1"
+    "IN_DIFF_CONFIDENCE"
+    "IN_SPEC_CONFIDENCE"
+    "IN_DISOCCLUSION_THRESHOLD_MIX"
+    "IN_BASECOLOR_METALNESS"
+    "IN_SHADOWDATA"
+    "IN_SHADOW_TRANSLUCENCY"
+    "IN_RADIANCE"
+    "IN_DELTA_PRIMARY_POS"
+    "IN_DELTA_SECONDARY_POS"
+    "OUT_DIFF_RADIANCE_HITDIST"
+    "OUT_SPEC_RADIANCE_HITDIST"
+    "OUT_DIFF_SH0"
+    "OUT_DIFF_SH1"
+    "OUT_SPEC_SH0"
+    "OUT_SPEC_SH1"
+    "OUT_DIFF_HITDIST"
+    "OUT_SPEC_HITDIST"
+    "OUT_DIFF_DIRECTION_HITDIST"
+    "OUT_SHADOW_TRANSLUCENCY"
+    "OUT_RADIANCE"
+    "OUT_REFLECTION_MV"
+    "OUT_DELTA_MV"
+    "OUT_VALIDATION"
+    "TRANSIENT_POOL"
+    "PERMANENT_POOL"
+]
+
+pub fn nrd_get_library_desc(mut state: GpuVendorState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ro_nrd_library_desc_va(mut state)
+}
+
+pub fn nrd_get_instance_desc(mut state: GpuVendorState, _instance_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ro_nrd_instance_desc_va(mut state)
+}
+
+pub fn nrd_get_denoiser_string(mut state: GpuVendorState, denoiser: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if denoiser.to_u64() >= NRD_DENOISER_MAX_NUM || !ensure_ro_page(mut state) {
+        return 0u64
+    }
+    state.nrd_denoiser_vas[denoiser.to_u64()]
+}
+
+pub fn nrd_get_resource_type_string(mut state: GpuVendorState, res_type: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if res_type.to_u64() >= NRD_RESOURCE_TYPE_MAX_NUM || !ensure_ro_page(mut state) {
+        return 0u64
+    }
+    state.nrd_resource_vas[res_type.to_u64()]
+}
+
+pub fn nrd_create_instance(desc_va: u64, instance_out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(instance_out_va)
+    if desc_va == 0u64 || instance_out_va == 0u64 {
+        return NRD_RESULT_INVALID_ARGUMENT
+    }
+    NRD_RESULT_UNSUPPORTED
+}
+
+pub fn nrd_set_common_settings(instance_va: u64, settings_va: u64) -> u32 {
+    if instance_va == 0u64 || settings_va == 0u64 {
+        return NRD_RESULT_INVALID_ARGUMENT
+    }
+    NRD_RESULT_UNSUPPORTED
+}
+
+pub fn nrd_set_denoiser_settings(instance_va: u64, _identifier: u32, settings_va: u64) -> u32 {
+    if instance_va == 0u64 || settings_va == 0u64 {
+        return NRD_RESULT_INVALID_ARGUMENT
+    }
+    NRD_RESULT_UNSUPPORTED
+}
+
+pub fn nrd_get_compute_dispatches(
+    instance_va: u64,
+    _ids_va: u64,
+    _ids_num: u32,
+    descs_out_va: u64,
+    descs_num_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(descs_out_va)
+    zero_out_u32(descs_num_out_va)
+    if instance_va == 0u64 || descs_out_va == 0u64 || descs_num_out_va == 0u64 {
+        return NRD_RESULT_INVALID_ARGUMENT
+    }
+    NRD_RESULT_UNSUPPORTED
+}
+
+// ---------------------------------------------------------------------------
+// NVIDIA Render Interface (`NRIDescs.h`, v1.99)
+// ---------------------------------------------------------------------------
+
+pub const NRI_RESULT_SUCCESS: u32 = 0
+pub const NRI_RESULT_FAILURE: u32 = 1
+pub const NRI_RESULT_INVALID_ARGUMENT: u32 = 2
+pub const NRI_RESULT_OUT_OF_MEMORY: u32 = 3
+pub const NRI_RESULT_UNSUPPORTED: u32 = 4
+pub const NRI_RESULT_DEVICE_LOST: u32 = 5
+
+pub const NRI_FORMAT_COUNT: u64 = 69
+
+priv const NRI_TO_DXGI: [u32; 69] = [
+    0,
+    61, 63, 62, 64,
+    49, 51, 50, 52,
+    87, 91,
+    28, 31, 30, 32, 29,
+    56, 58, 57, 59, 54,
+    35, 37, 36, 38, 34,
+    11, 13, 12, 14, 10,
+    42, 43, 41,
+    17, 18, 16,
+    7, 8, 6,
+    3, 4, 2,
+    24, 25,
+    26,
+    67,
+    71, 72,
+    74, 75,
+    77, 78,
+    80, 81,
+    83, 84,
+    95, 96,
+    98, 99,
+    55, 45, 40, 20,
+    46, 47, 22, 21,
+]
+
+priv const NRI_TO_DXGI_TYPELESS: [u32; 69] = [
+    0,
+    60, 60, 60, 60,
+    48, 48, 48, 48,
+    90, 90,
+    27, 27, 27, 27, 27,
+    53, 53, 53, 53, 53,
+    33, 33, 33, 33, 33,
+    9, 9, 9, 9, 9,
+    39, 39, 39,
+    15, 15, 15,
+    5, 5, 5,
+    1, 1, 1,
+    23, 23,
+    26,
+    67,
+    70, 70,
+    73, 73,
+    76, 76,
+    79, 79,
+    82, 82,
+    94, 94,
+    97, 97,
+    53, 44, 39, 19,
+    44, 44, 19, 19,
+]
+
+/// Convert a `DXGI_FORMAT` numeric code to its NRI v1.99 `Format` `u8` (`0` = UNKNOWN).
+pub fn nri_convert_dxgi_format(dxgi_format: u32) -> u8 {
+    if dxgi_format == 0u32 {
+        return 0u8
+    }
+    for i in 1u64..NRI_FORMAT_COUNT {
+        if NRI_TO_DXGI[i] == dxgi_format {
+            return i.to_u8()
+        }
+    }
+    for i in 1u64..NRI_FORMAT_COUNT {
+        if NRI_TO_DXGI_TYPELESS[i] == dxgi_format {
+            return i.to_u8()
+        }
+    }
+    0u8
+}
+
+pub fn nri_create_device_from_d3d12_device(desc_va: u64, device_out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(device_out_va)
+    if desc_va == 0u64 || device_out_va == 0u64 {
+        return NRI_RESULT_INVALID_ARGUMENT
+    }
+    NRI_RESULT_UNSUPPORTED
+}
+
+pub fn nri_get_interface(
+    device_va: u64,
+    interface_name_va: u64,
+    interface_size: u64,
+    interface_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if interface_out_va != 0u64 && interface_size > 0u64 {
+        let cap = if interface_size < MAX_NRI_INTERFACE_ZERO_BYTES {
+            interface_size
+        } else {
+            MAX_NRI_INTERFACE_ZERO_BYTES
+        }
+        let _ = guest_zero(interface_out_va, cap)
+    }
+    if device_va == 0u64 || interface_name_va == 0u64 || interface_out_va == 0u64 {
+        return NRI_RESULT_INVALID_ARGUMENT
+    }
+    NRI_RESULT_UNSUPPORTED
+}

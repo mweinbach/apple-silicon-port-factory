@@ -1,0 +1,37 @@
+/// `win32_gpu_vendor`: clean-room MIT/Apache-2.0 DirectStorage (`dstorage.dll`),
+/// DirectML (`directml.dll`), and honest GPU vendor probe/bridge shims
+/// (`amd_ags_x64.dll`, `libxess.dll`, `libxess_dx11.dll`, `nvngx_dlss.dll`,
+/// `nrd.dll`, `nri.dll`) over `port_guest_mem`, `win32_rt_base`, `win32_abi_core`,
+/// and `port_bytes`.
+///
+/// Pure Blood (zero C/ObjC sources, zero `libs`, zero `frameworks`, zero
+/// platform graphics framework bindings, and zero new TLS or process-global
+/// slots). All guest-visible COM vtables, 32-byte object headers (with
+/// retired-VA quarantine), and static descriptor/string tables reside strictly
+/// on caller-owned `PROT_RW` pages released by `GpuVendorState.destroy()`.
+///
+/// Honesty contract:
+/// - Never claims proprietary AMD, Intel, or NVIDIA hardware features exist.
+/// - DirectStorage performs real uncompressed file/memory-to-memory reads
+///   strictly through an optional `win32_rt_base.Vfs` +
+///   `std.sys.Fs.read_regular_bounded_nofollow` (fail-closed `E_ACCESSDENIED`
+///   when no VFS is attached). Compressed formats (GDeflate, reserved, custom)
+///   and GPU resource destinations without a registered `DStorageCodecHook` or
+///   `DStorageGpuCopyHook` record `E_NOTIMPL` without touching destination bytes.
+/// - DirectML, AGS, XeSS, NGX, NRD, and NRI return documented SDK unsupported
+///   codes after zeroing output pointers; they never fabricate ML execution or
+///   upscaled frames.
+Package {
+    name: "win32_gpu_vendor"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "win32_abi_core" }
+        Dep { name: "win32_rt_base", allow_ffi: true }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}

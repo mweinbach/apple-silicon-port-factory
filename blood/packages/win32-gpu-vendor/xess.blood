@@ -1,0 +1,362 @@
+/// Clean-room MIT/Apache-2.0 honest Intel XeSS 1.3 (`libxess.dll`, 16 exports;
+/// `libxess_dx11.dll`, 51 exports) probe shim matching `db/win32_apis.tsv`.
+///
+/// Honesty contract:
+/// - `xessGetVersion` returns `(1, 3, 1, 0)` (XeSS 1.3.1.0 ABI version).
+/// - `xessGetOptimalInputResolution` and `xessGetInputResolution` (and their
+///   `INTC_D3D11_Xess*` wrappers) compute exact Intel XeSS 1.3 per-dimension
+///   scaling ratios using overflow-safe integer half-up rounding and return
+///   `XESS_RESULT_SUCCESS` after validating output resolution and quality enum.
+/// - `*CreateContext`, `*Init`, `*Execute`, `xessIsOptimalDriver`, and
+///   `xessGetIntelXeFXVersion` return honest `XESS_RESULT_ERROR_UNSUPPORTED_DEVICE`
+///   (`-1`) after zeroing output pointers (never creating fake upscaler contexts
+///   or fabricating upscaled frames).
+/// - `xessGetPipelineBuildStatus` returns `XESS_RESULT_ERROR_UNSUPPORTED` (`-10`).
+/// - `xessDestroyContext` returns `XESS_RESULT_ERROR_INVALID_CONTEXT` (`-8`)
+///   because no live context is ever minted.
+/// - `INTC_D3D12_GetApplicationInfo` returns `E_NOINTERFACE` (`0x8000_4002`);
+///   the remaining void `INTC_D3D12_*` crash-dump/callback hooks are safe no-ops.
+namespace win32_gpu_vendor
+
+// ---------------------------------------------------------------------------
+// `xess_result_t` (`xess.h`)
+// ---------------------------------------------------------------------------
+
+pub const XESS_RESULT_WARNING_NONEXISTING_FOLDER: i32 = 1
+pub const XESS_RESULT_WARNING_OLD_DRIVER: i32 = 2
+pub const XESS_RESULT_SUCCESS: i32 = 0
+pub const XESS_RESULT_ERROR_UNSUPPORTED_DEVICE: i32 = -1
+pub const XESS_RESULT_ERROR_UNSUPPORTED_DRIVER: i32 = -2
+pub const XESS_RESULT_ERROR_UNINITIALIZED: i32 = -3
+pub const XESS_RESULT_ERROR_INVALID_ARGUMENT: i32 = -4
+pub const XESS_RESULT_ERROR_DEVICE_OUT_OF_MEMORY: i32 = -5
+pub const XESS_RESULT_ERROR_DEVICE: i32 = -6
+pub const XESS_RESULT_ERROR_NOT_IMPLEMENTED: i32 = -7
+pub const XESS_RESULT_ERROR_INVALID_CONTEXT: i32 = -8
+pub const XESS_RESULT_ERROR_OPERATION_IN_PROGRESS: i32 = -9
+pub const XESS_RESULT_ERROR_UNSUPPORTED: i32 = -10
+pub const XESS_RESULT_ERROR_CANT_LOAD_LIBRARY: i32 = -11
+pub const XESS_RESULT_ERROR_WRONG_CALL_ORDER: i32 = -12
+pub const XESS_RESULT_ERROR_UNKNOWN: i32 = -1000
+
+// ---------------------------------------------------------------------------
+// `xess_quality_settings_t` (`xess.h`, XeSS 1.3)
+// ---------------------------------------------------------------------------
+
+pub const XESS_QUALITY_SETTING_ULTRA_PERFORMANCE: u32 = 100
+pub const XESS_QUALITY_SETTING_PERFORMANCE: u32 = 101
+pub const XESS_QUALITY_SETTING_BALANCED: u32 = 102
+pub const XESS_QUALITY_SETTING_QUALITY: u32 = 103
+pub const XESS_QUALITY_SETTING_ULTRA_QUALITY: u32 = 104
+pub const XESS_QUALITY_SETTING_ULTRA_QUALITY_PLUS: u32 = 105
+pub const XESS_QUALITY_SETTING_AA: u32 = 106
+
+pub const XESS_VERSION_MAJOR: u16 = 1
+pub const XESS_VERSION_MINOR: u16 = 3
+pub const XESS_VERSION_PATCH: u16 = 1
+pub const XESS_VERSION_RESERVED: u16 = 0
+
+pub const XESS_2D_SIZE: u64 = 8
+pub const XESS_PROPERTIES_SIZE: u64 = 24
+pub const XESS_D3D11_INIT_PARAMS_SIZE: u64 = 16
+pub const XESS_D3D12_INIT_PARAMS_SIZE: u64 = 64
+pub const XESS_DUMP_PARAMS_SIZE: u64 = 24
+
+/// `xess_2d_t` / `xess_coord_t` (8 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct Xess2d {
+    pub x: u32 = 0
+    pub y: u32 = 0
+}
+
+/// Return the XeSS per-dimension scaling ratio multiplied by 10 (e.g. `1.7 -> 17`).
+pub fn xess_quality_scale_x10(quality: u32, legacy: bool) -> Option<u32> {
+    if !legacy {
+        match quality {
+            XESS_QUALITY_SETTING_ULTRA_PERFORMANCE => .Some(30u32)
+            XESS_QUALITY_SETTING_PERFORMANCE => .Some(23u32)
+            XESS_QUALITY_SETTING_BALANCED => .Some(20u32)
+            XESS_QUALITY_SETTING_QUALITY => .Some(17u32)
+            XESS_QUALITY_SETTING_ULTRA_QUALITY => .Some(15u32)
+            XESS_QUALITY_SETTING_ULTRA_QUALITY_PLUS => .Some(13u32)
+            XESS_QUALITY_SETTING_AA => .Some(10u32)
+            _ => .None
+        }
+    } else {
+        match quality {
+            XESS_QUALITY_SETTING_ULTRA_PERFORMANCE => .Some(30u32)
+            XESS_QUALITY_SETTING_PERFORMANCE => .Some(20u32)
+            XESS_QUALITY_SETTING_BALANCED => .Some(17u32)
+            XESS_QUALITY_SETTING_QUALITY => .Some(15u32)
+            XESS_QUALITY_SETTING_ULTRA_QUALITY => .Some(13u32)
+            XESS_QUALITY_SETTING_ULTRA_QUALITY_PLUS => .Some(13u32)
+            XESS_QUALITY_SETTING_AA => .Some(10u32)
+            _ => .None
+        }
+    }
+}
+
+priv fn scale_dim_half_up(dim: u32, scale_x10: u32) -> u32 {
+    // Compute round_half_up(dim * 10 / scale_x10) = (20 * dim + scale_x10) / (2 * scale_x10).
+    let d = dim.to_u64()
+    let s = scale_x10.to_u64()
+    let q = (d * 20u64 + s) / (s * 2u64)
+    if q < 1u64 {
+        1u32
+    } else if q > d {
+        dim
+    } else {
+        q.to_u32()
+    }
+}
+
+/// Compute exact `(optimal, min, max)` input resolutions for `out` and `quality`.
+pub fn xess_compute_optimal_input_resolutions(
+    out: Xess2d,
+    quality: u32,
+    legacy: bool,
+) -> Option<(Xess2d, Xess2d, Xess2d)> {
+    if out.x == 0u32 || out.y == 0u32 {
+        return .None
+    }
+    let .Some(s10) = xess_quality_scale_x10(quality, legacy) else { return .None }
+    let optimal = Xess2d { x: scale_dim_half_up(out.x, s10), y: scale_dim_half_up(out.y, s10) }
+    let min_res = if quality == XESS_QUALITY_SETTING_AA {
+        out
+    } else {
+        let fx = scale_dim_half_up(out.x, 30u32)
+        let fy = scale_dim_half_up(out.y, 30u32)
+        Xess2d {
+            x: if fx < optimal.x { fx } else { optimal.x }
+            y: if fy < optimal.y { fy } else { optimal.y }
+        }
+    }
+    .Some((optimal, min_res, out))
+}
+
+priv fn write_xess_2d(va: u64, v: Xess2d) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(va, v.x) && guest_wr_u32(va + 4u64, v.y)
+}
+
+priv fn zero_xess_2d(va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = guest_zero(va, XESS_2D_SIZE)
+    }
+}
+
+priv fn is_finite_f32_bits(bits: u32) -> bool {
+    std.f32.is_finite(std.f32.from_bits(bits))
+}
+
+// ---------------------------------------------------------------------------
+// Core XeSS handlers (shared by `libxess.dll`, `libxess_dx11.dll`, `INTC_*`)
+// ---------------------------------------------------------------------------
+
+pub fn xess_get_version(version_out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if version_out_va == 0u64 || !check_guest_span(version_out_va, 8u64) {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    let ok = guest_wr_u16(version_out_va + 0u64, XESS_VERSION_MAJOR)
+        && guest_wr_u16(version_out_va + 2u64, XESS_VERSION_MINOR)
+        && guest_wr_u16(version_out_va + 4u64, XESS_VERSION_PATCH)
+        && guest_wr_u16(version_out_va + 6u64, XESS_VERSION_RESERVED)
+    if ok { XESS_RESULT_SUCCESS } else { XESS_RESULT_ERROR_INVALID_ARGUMENT }
+}
+
+pub fn xess_get_intel_xefx_version(_ctx: u64, version_out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if version_out_va != 0u64 {
+        let _ = guest_zero(version_out_va, 8u64)
+    } else {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+}
+
+pub fn xess_create_context(device_va: u64, out_ctx_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(out_ctx_va)
+    if device_va == 0u64 || out_ctx_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+}
+
+pub fn xess_destroy_context(_ctx: u64) -> i32 {
+    XESS_RESULT_ERROR_INVALID_CONTEXT
+}
+
+pub fn xess_init(_ctx: u64, params_va: u64) -> i32 {
+    if params_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+}
+
+pub fn xess_d3d12_execute(_ctx: u64, cmd_list_va: u64, params_va: u64) -> i32 {
+    if cmd_list_va == 0u64 || params_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+}
+
+pub fn xess_d3d11_execute(_ctx: u64, params_va: u64) -> i32 {
+    if params_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+}
+
+pub fn xess_get_init_params(ctx: u64, params_out_va: u64, byte_size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if params_out_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    let _ = guest_zero(params_out_va, byte_size)
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_get_properties(
+    ctx: u64,
+    out_res_va: u64,
+    props_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if props_out_va != 0u64 {
+        let _ = guest_zero(props_out_va, XESS_PROPERTIES_SIZE)
+    }
+    if out_res_va == 0u64 || props_out_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_get_optimal_input_resolution(
+    _ctx: u64,
+    out_res_va: u64,
+    quality: u32,
+    opt_out_va: u64,
+    min_out_va: u64,
+    max_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_xess_2d(opt_out_va)
+    zero_xess_2d(min_out_va)
+    zero_xess_2d(max_out_va)
+    if out_res_va == 0u64 || opt_out_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    let .Some(ox) = guest_rd_u32(out_res_va) else { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+    let .Some(oy) = guest_rd_u32(out_res_va + 4u64) else { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+    let .Some((opt_r, min_r, max_r)) = xess_compute_optimal_input_resolutions(Xess2d { x: ox, y: oy }, quality, false) else {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if !write_xess_2d(opt_out_va, opt_r) {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if min_out_va != 0u64 && !write_xess_2d(min_out_va, min_r) {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if max_out_va != 0u64 && !write_xess_2d(max_out_va, max_r) {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    XESS_RESULT_SUCCESS
+}
+
+pub fn xess_get_input_resolution(
+    ctx: u64,
+    out_res_va: u64,
+    quality: u32,
+    in_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    xess_get_optimal_input_resolution(ctx, out_res_va, quality, in_out_va, 0u64, 0u64)
+}
+
+pub fn xess_set_pair_f32(ctx: u64, x_bits: u32, y_bits: u32) -> i32 {
+    if !is_finite_f32_bits(x_bits) || !is_finite_f32_bits(y_bits) {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_get_pair_f32(ctx: u64, x_out_va: u64, y_out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_u32(x_out_va)
+    zero_out_u32(y_out_va)
+    if x_out_va == 0u64 || y_out_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_set_exposure_multiplier(ctx: u64, scale_bits: u32) -> i32 {
+    let scale = std.f32.from_bits(scale_bits)
+    if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_get_exposure_multiplier(ctx: u64, scale_out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_u32(scale_out_va)
+    if scale_out_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_set_logging_callback(ctx: u64, _min_level: i32, _callback_va: u64) -> i32 {
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_is_optimal_driver(_ctx: u64) -> i32 {
+    XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+}
+
+pub fn xess_force_legacy_scale_factors(ctx: u64, _force: u8) -> i32 {
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_select_network_model(ctx: u64, _network: u32) -> i32 {
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_set_context_parameter_f(ctx: u64, _param: u32, val_bits: u32) -> i32 {
+    if !is_finite_f32_bits(val_bits) {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_NOT_IMPLEMENTED }
+}
+
+pub fn xess_get_context_parameter_p(
+    ctx: u64,
+    _param: u32,
+    size: u32,
+    value_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if value_out_va != 0u64 && size > 0u32 {
+        let cap = if size.to_u64() < 64u64 { size.to_u64() } else { 64u64 }
+        let _ = guest_zero(value_out_va, cap)
+    }
+    if value_out_va == 0u64 || size == 0u32 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_get_profiling_data(ctx: u64, out_data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(out_data_va)
+    if out_data_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+}
+
+pub fn xess_get_pipeline_build_status(_ctx: u64) -> i32 {
+    XESS_RESULT_ERROR_UNSUPPORTED
+}
+
+pub fn xess_start_dump(ctx: u64, dump_params_va: u64) -> i32 {
+    if dump_params_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_NOT_IMPLEMENTED }
+}
+
+pub fn intc_d3d12_get_application_info(_ext_ctx: u64, _app_info_va: u64) -> i32 {
+    E_NOINTERFACE
+}

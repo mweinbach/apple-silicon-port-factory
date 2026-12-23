@@ -1,0 +1,239 @@
+/// Clean-room MIT/Apache-2.0 honest AMD GPU Services (`amd_ags_x64.dll`) shim
+/// matching all 13 `amd_ags_x64.dll` exports in `db/win32_apis.tsv`.
+///
+/// Exact behavior (`amd_ags.h`, AGS 6.2.0):
+/// - `agsGetVersionNumber()` returns `AGS_MAKE_VERSION(6, 2, 0)` (`(6 << 22) | (2 << 12)`).
+/// - `agsInitialize(agsVersion, config, context, gpuInfo)`:
+///   - Zeroes `*context` when non-null.
+///   - When `gpuInfo` is non-null, writes an honest 32-byte `AGSGPUInfo`
+///     with `driverVersion = ""`, `radeonSoftwareVersion = ""` (guest VAs of a
+///     NUL byte on `GpuVendorState`'s `PROT_RW` static-data page),
+///     `numDevices = 0`, and `devices = NULL`.
+///   - Validates `context != NULL` and `agsVersion` major == 6 (returning
+///     `AGS_INVALID_ARGS = 2` otherwise).
+///   - Returns `AGS_NO_AMD_DRIVER_INSTALLED = 6` because no AMD GPU or Radeon
+///     driver is present (never impersonates AMD devices or shader extensions).
+/// - `agsDeInitialize` / `agsGetGPUInfo` validate arguments and return
+///   `AGS_INVALID_ARGS = 2` because no live AGS context is ever minted.
+/// - `agsCheckDriverVersion` performs an honest `major.minor[.patch]` compare
+///   packed via `(major << 22) | ((minor & 0x3FF) << 12) | (patch & 0xFFF)`.
+/// - All `agsDriverExtensionsDX11_*` and `agsDriverExtensionsDX12_*` calls zero
+///   their output pointers/structures, validate required non-null arguments, and
+///   return `AGS_EXTENSION_NOT_SUPPORTED = 7`.
+namespace win32_gpu_vendor
+
+// ---------------------------------------------------------------------------
+// `AGSReturnCode` (`amd_ags.h`)
+// ---------------------------------------------------------------------------
+
+pub const AGS_SUCCESS: i32 = 0
+pub const AGS_FAILURE: i32 = 1
+pub const AGS_INVALID_ARGS: i32 = 2
+pub const AGS_OUT_OF_MEMORY: i32 = 3
+pub const AGS_MISSING_D3D_DLL: i32 = 4
+pub const AGS_LEGACY_DRIVER: i32 = 5
+pub const AGS_NO_AMD_DRIVER_INSTALLED: i32 = 6
+pub const AGS_EXTENSION_NOT_SUPPORTED: i32 = 7
+pub const AGS_ADL_FAILURE: i32 = 8
+pub const AGS_DX_FAILURE: i32 = 9
+pub const AGS_D3DDEVICE_NOT_CREATED: i32 = 10
+
+// ---------------------------------------------------------------------------
+// `AGSDriverVersionResult` (`amd_ags.h`)
+// ---------------------------------------------------------------------------
+
+pub const AGS_SOFTWAREVERSIONCHECK_OK: i32 = 0
+pub const AGS_SOFTWAREVERSIONCHECK_OLDER: i32 = 1
+pub const AGS_SOFTWAREVERSIONCHECK_UNDEFINED: i32 = 2
+
+/// `AGS_MAKE_VERSION(6, 2, 0)` = `(6 << 22) | (2 << 12)`.
+pub const AGS_VERSION_MAJOR: u32 = 6
+pub const AGS_VERSION_MINOR: u32 = 2
+pub const AGS_VERSION_PATCH: u32 = 0
+pub const AGS_VERSION_NUMBER: i32 = ((AGS_VERSION_MAJOR << 22) | (AGS_VERSION_MINOR << 12) | AGS_VERSION_PATCH).cast_signed()
+
+/// Exact Win64 byte sizes (`amd_ags.h`).
+pub const AGS_GPU_INFO_SIZE: u64 = 32
+pub const AGS_DX12_RETURNED_PARAMS_SIZE: u64 = 16
+
+priv fn write_empty_gpu_info(mut state: GpuVendorState, gpu_info_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if gpu_info_va == 0u64 || !check_guest_span(gpu_info_va, AGS_GPU_INFO_SIZE) {
+        return
+    }
+    let empty_va = ro_empty_cstr_va(mut state)
+    let _ = guest_wr_u64(gpu_info_va + 0x00u64, empty_va)
+    let _ = guest_wr_u64(gpu_info_va + 0x08u64, empty_va)
+    let _ = guest_wr_i32(gpu_info_va + 0x10u64, 0i32)
+    let _ = guest_wr_u32(gpu_info_va + 0x14u64, 0u32)
+    let _ = guest_wr_u64(gpu_info_va + 0x18u64, 0u64)
+}
+
+priv fn parse_u32_digits(s: str, start: u64, end: u64) -> Option<u32> {
+    if start >= end || end > s.len() {
+        return .None
+    }
+    let acc = 0u64
+    for i in start..end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            return .None
+        }
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parse `"major.minor[.patch]"` into the packed `AGS_MAKE_VERSION` `u32`.
+pub fn ags_parse_driver_version(text: str) -> Option<u32> {
+    let trimmed = text.trim()
+    let n = trimmed.len()
+    if n == 0u64 {
+        return .None
+    }
+    let d1 = std.text.find_byte_in(trimmed, 0u64, n, '.')
+    if d1 >= n {
+        return .None
+    }
+    let .Some(major) = parse_u32_digits(trimmed, 0u64, d1) else { return .None }
+    let d2 = std.text.find_byte_in(trimmed, d1 + 1u64, n, '.')
+    let .Some(minor) = parse_u32_digits(trimmed, d1 + 1u64, d2) else { return .None }
+    let patch: u32 = if d2 < n {
+        let .Some(p) = parse_u32_digits(trimmed, d2 + 1u64, n) else { return .None }
+        p
+    } else {
+        0u32
+    }
+    .Some((major << 22) | ((minor & 0x3FFu32) << 12) | (patch & 0xFFFu32))
+}
+
+// ---------------------------------------------------------------------------
+// Exported `amd_ags_x64.dll` entry points (13 exports)
+// ---------------------------------------------------------------------------
+
+pub fn ags_get_version_number() -> i32 {
+    AGS_VERSION_NUMBER
+}
+
+pub fn ags_initialize(
+    mut state: GpuVendorState,
+    ags_version: i32,
+    _config_va: u64,
+    context_out_va: u64,
+    gpu_info_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(context_out_va)
+    write_empty_gpu_info(mut state, gpu_info_out_va)
+    if context_out_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    let major = ags_version.cast_unsigned() >> 22
+    if ags_version <= 0i32 || major != AGS_VERSION_MAJOR {
+        return AGS_INVALID_ARGS
+    }
+    AGS_NO_AMD_DRIVER_INSTALLED
+}
+
+pub fn ags_deinitialize(_context_va: u64) -> i32 {
+    AGS_INVALID_ARGS
+}
+
+pub fn ags_get_gpu_info(
+    mut state: GpuVendorState,
+    context_va: u64,
+    gpu_info_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_empty_gpu_info(mut state, gpu_info_out_va)
+    let _ = context_va
+    AGS_INVALID_ARGS
+}
+
+pub fn ags_check_driver_version(
+    radeon_version_va: u64,
+    minimum_version: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(text) = guest_read_cstr_lossy(radeon_version_va, 128u64) else {
+        return AGS_SOFTWAREVERSIONCHECK_UNDEFINED
+    }
+    match ags_parse_driver_version(text) {
+        .Some(reported) => if reported >= minimum_version {
+            AGS_SOFTWAREVERSIONCHECK_OK
+        } else {
+            AGS_SOFTWAREVERSIONCHECK_OLDER
+        }
+        .None => AGS_SOFTWAREVERSIONCHECK_UNDEFINED
+    }
+}
+
+pub fn ags_dx11_create_device(
+    context_va: u64,
+    creation_params_va: u64,
+    _ext_params_va: u64,
+    returned_params_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(returned_params_va)
+    if context_va == 0u64 || creation_params_va == 0u64 || returned_params_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    AGS_EXTENSION_NOT_SUPPORTED
+}
+
+pub fn ags_dx11_set_disk_shader_cache_enabled(context_va: u64, _enable: i32) -> i32 {
+    if context_va == 0u64 { return AGS_INVALID_ARGS }
+    AGS_EXTENSION_NOT_SUPPORTED
+}
+
+pub fn ags_dx11_set_max_async_compile_thread_count(context_va: u64, _max_threads: u32) -> i32 {
+    if context_va == 0u64 { return AGS_INVALID_ARGS }
+    AGS_EXTENSION_NOT_SUPPORTED
+}
+
+pub fn ags_dx12_create_device(
+    context_va: u64,
+    creation_params_va: u64,
+    _ext_params_va: u64,
+    returned_params_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if returned_params_va != 0u64 {
+        let _ = guest_zero(returned_params_va, AGS_DX12_RETURNED_PARAMS_SIZE)
+    }
+    if context_va == 0u64 || creation_params_va == 0u64 || returned_params_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    AGS_EXTENSION_NOT_SUPPORTED
+}
+
+pub fn ags_dx12_destroy_device(
+    context_va: u64,
+    device_va: u64,
+    device_refs_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_u32(device_refs_out_va)
+    if context_va == 0u64 || device_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    AGS_EXTENSION_NOT_SUPPORTED
+}
+
+pub fn ags_dx12_push_marker(context_va: u64, cmd_list_va: u64, data_va: u64) -> i32 {
+    if context_va == 0u64 || cmd_list_va == 0u64 || data_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    AGS_EXTENSION_NOT_SUPPORTED
+}
+
+pub fn ags_dx12_pop_marker(context_va: u64, cmd_list_va: u64) -> i32 {
+    if context_va == 0u64 || cmd_list_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    AGS_EXTENSION_NOT_SUPPORTED
+}
+
+pub fn ags_dx12_set_marker(context_va: u64, cmd_list_va: u64, data_va: u64) -> i32 {
+    if context_va == 0u64 || cmd_list_va == 0u64 || data_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    AGS_EXTENSION_NOT_SUPPORTED
+}
