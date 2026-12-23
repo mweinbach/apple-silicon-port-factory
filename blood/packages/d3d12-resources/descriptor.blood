@@ -1,0 +1,334 @@
+/// D3D12 descriptor heaps (`CBV_SRV_UAV`, `SAMPLER`, `RTV`, `DSV`).
+///
+/// * `CBV_SRV_UAV` and `SAMPLER` heaps store 24-byte `dxbc_core.DescriptorTableEntry`
+///   records. Shader-visible heaps live in a zero-initialized, resident
+///   `StorageModeShared` `MTLBuffer` (accessed solely through bounds-checked
+///   `port_metal4.Buffer.read`/`write`); non-shader-visible heaps live in host
+///   `Vec<u8>` memory addressed by unique synthetic non-zero CPU handle bases.
+/// * `RTV` and `DSV` heaps live in host `Vec<u8>` memory and store 32-byte
+///   `TargetView` records carrying generational `ResourceId`s (never raw pointers).
+namespace d3d12_resources
+
+// ---------------------------------------------------------------------------
+// D3D12_DESCRIPTOR_HEAP_TYPE / FLAGS & increment sizes
+// ---------------------------------------------------------------------------
+
+pub const DESC_HEAP_TYPE_CBV_SRV_UAV: u32 = 0
+pub const DESC_HEAP_TYPE_SAMPLER: u32 = 1
+pub const DESC_HEAP_TYPE_RTV: u32 = 2
+pub const DESC_HEAP_TYPE_DSV: u32 = 3
+
+pub const DESC_HEAP_FLAG_NONE: u32 = 0
+pub const DESC_HEAP_FLAG_SHADER_VISIBLE: u32 = 1
+
+/// `GetDescriptorHandleIncrementSize` for `CBV_SRV_UAV` and `SAMPLER` (`24` B).
+pub const RESOURCE_DESCRIPTOR_SIZE: u32 = 24
+/// `GetDescriptorHandleIncrementSize` for `RTV` and `DSV` (`32` B).
+pub const TARGET_DESCRIPTOR_SIZE: u32 = 32
+/// D3D12 maximum number of descriptors in a shader-visible sampler heap.
+pub const MAX_SHADER_VISIBLE_SAMPLERS: u32 = 2048
+
+priv const ZERO_CHUNK_BYTES: u64 = 4096
+
+/// Return the descriptor stride in bytes for `heap_type`, or `E_INVALIDARG`.
+pub fn descriptor_increment_size(heap_type: u32) -> u32 fails { D3d12Error } {
+    match heap_type {
+        DESC_HEAP_TYPE_CBV_SRV_UAV | DESC_HEAP_TYPE_SAMPLER => RESOURCE_DESCRIPTOR_SIZE
+        DESC_HEAP_TYPE_RTV | DESC_HEAP_TYPE_DSV => TARGET_DESCRIPTOR_SIZE
+        other => fail .InvalidArg { message: "invalid D3D12_DESCRIPTOR_HEAP_TYPE $other" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CpuDescriptorHandle / GpuDescriptorHandle (8 bytes each)
+// ---------------------------------------------------------------------------
+
+/// `D3D12_CPU_DESCRIPTOR_HANDLE`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct CpuDescriptorHandle {
+    pub ptr: u64
+}
+
+pub fn CpuDescriptorHandle.null() -> CpuDescriptorHandle { CpuDescriptorHandle { ptr: 0 } }
+pub fn CpuDescriptorHandle.is_null(h: CpuDescriptorHandle) -> bool { h.ptr == 0 }
+
+/// Advance `h` by `index * increment_size` bytes with overflow checking.
+pub fn CpuDescriptorHandle.offset(h: CpuDescriptorHandle, index: u32, increment_size: u32) -> CpuDescriptorHandle fails { D3d12Error } {
+    let delta = checked_mul_u64(index.to_u64(), increment_size.to_u64(), "CpuDescriptorHandle offset")?
+    let next = checked_add_u64(h.ptr, delta, "CpuDescriptorHandle offset")?
+    CpuDescriptorHandle { ptr: next }
+}
+
+/// `D3D12_GPU_DESCRIPTOR_HANDLE`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct GpuDescriptorHandle {
+    pub ptr: u64
+}
+
+pub fn GpuDescriptorHandle.null() -> GpuDescriptorHandle { GpuDescriptorHandle { ptr: 0 } }
+pub fn GpuDescriptorHandle.is_null(h: GpuDescriptorHandle) -> bool { h.ptr == 0 }
+
+/// Advance `h` by `index * increment_size` bytes with overflow checking.
+pub fn GpuDescriptorHandle.offset(h: GpuDescriptorHandle, index: u32, increment_size: u32) -> GpuDescriptorHandle fails { D3d12Error } {
+    let delta = checked_mul_u64(index.to_u64(), increment_size.to_u64(), "GpuDescriptorHandle offset")?
+    let next = checked_add_u64(h.ptr, delta, "GpuDescriptorHandle offset")?
+    GpuDescriptorHandle { ptr: next }
+}
+
+// ---------------------------------------------------------------------------
+// DescriptorHeap
+// ---------------------------------------------------------------------------
+
+/// Backing storage for a D3D12 descriptor heap.
+pub struct DescriptorHeap {
+    priv kind: u32
+    priv count: u32
+    priv increment_size: u32
+    priv byte_len: u64
+    priv shader_visible: bool
+    priv cpu_base: u64
+    priv gpu_base: u64
+    priv gpu_bytes: u64
+    priv gpu_buf: Option<port_metal4.Buffer>
+    priv host_bytes: Vec<u8>
+    priv uav_meta: Map<u32, (ResourceId, Option<UavDesc>)>
+}
+
+priv fn zero_fill_mtl_buffer(buf: port_metal4.Buffer, total: u64) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let zeros: [u8; 4096] = [0; 4096]
+    let off: u64 = 0
+    while off < total {
+        let n = std.num.min(total - off, ZERO_CHUNK_BYTES)
+        try { buf.write(off, zeros[0..n])? } catch { e => fail err_from_metal(e) }
+        off += n
+    }
+}
+
+priv fn make_zero_vec(len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(len)
+    v.resize_u8(len, 0u8)
+    v
+}
+
+fn DescriptorHeap.new(
+    dev: port_metal4.Device,
+    desc: d3d12_types.DescriptorHeapDesc,
+    next_cpu_base: u64,
+    label: str,
+) -> (DescriptorHeap, u64) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if desc.node_mask > 1 {
+        fail .InvalidArg { message: "descriptor heap node_mask must be 0 or 1" }
+    }
+    if (desc.flags & (std.u32.MAX ^ DESC_HEAP_FLAG_SHADER_VISIBLE)) != 0 {
+        fail .InvalidArg { message: "unknown D3D12_DESCRIPTOR_HEAP_FLAGS bits in ${desc.flags}" }
+    }
+    let inc = descriptor_increment_size(desc.heap_type)?
+    let shader_visible = (desc.flags & DESC_HEAP_FLAG_SHADER_VISIBLE) != 0
+    if shader_visible && !(desc.heap_type is DESC_HEAP_TYPE_CBV_SRV_UAV | DESC_HEAP_TYPE_SAMPLER) {
+        fail .InvalidArg { message: "RTV and DSV descriptor heaps cannot be shader-visible" }
+    }
+    if desc.num_descriptors == 0 {
+        fail .InvalidArg { message: "descriptor heap num_descriptors must be non-zero" }
+    }
+    if shader_visible && desc.heap_type == DESC_HEAP_TYPE_SAMPLER && desc.num_descriptors > MAX_SHADER_VISIBLE_SAMPLERS {
+        fail .InvalidArg { message: "shader-visible sampler heap exceeds D3D12 limit of $MAX_SHADER_VISIBLE_SAMPLERS" }
+    }
+    let byte_len = desc.num_descriptors.to_u64() * inc.to_u64()
+    if shader_visible {
+        if byte_len > dev.max_buffer_length() {
+            fail .InvalidArg { message: "shader-visible descriptor heap size $byte_len exceeds maxBufferLength" }
+        }
+        let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+        let buf = try { port_metal4.Buffer.new(dev, byte_len, opts, label)? } catch {
+            e => fail err_from_metal_alloc(e)
+        }
+        if (try zero_fill_mtl_buffer(buf, byte_len)) is .Err(e) {
+            port_metal4.release(buf.handle())
+            fail e
+        }
+        let cpu_base = buf.contents()
+        let gpu_base = buf.gpu_address()
+        let gpu_bytes = buf.length()
+        if cpu_base == 0 || gpu_base == 0 {
+            port_metal4.release(buf.handle())
+            fail .Failed { message: "shader-visible descriptor heap buffer returned null contents or gpuAddress" }
+        }
+        let heap = DescriptorHeap {
+            kind: desc.heap_type
+            count: desc.num_descriptors
+            increment_size: inc
+            byte_len
+            shader_visible: true
+            cpu_base
+            gpu_base
+            gpu_bytes
+            gpu_buf: .Some(buf)
+            host_bytes: []
+            uav_meta: Map.new()
+        }
+        return (heap, next_cpu_base)
+    }
+
+    let aligned_span = align_up_u64(byte_len, SYNTHETIC_CPU_HEAP_GUARD, "synthetic CPU descriptor heap span")?
+    let after = checked_add_u64(next_cpu_base, aligned_span, "synthetic CPU descriptor heap base")?
+    let updated_next = checked_add_u64(after, SYNTHETIC_CPU_HEAP_GUARD, "synthetic CPU descriptor heap guard")?
+    let heap = DescriptorHeap {
+        kind: desc.heap_type
+        count: desc.num_descriptors
+        increment_size: inc
+        byte_len
+        shader_visible: false
+        cpu_base: next_cpu_base
+        gpu_base: 0
+        gpu_bytes: 0
+        gpu_buf: .None
+        host_bytes: make_zero_vec(byte_len)
+        uav_meta: Map.new()
+    }
+    (heap, updated_next)
+}
+
+pub fn DescriptorHeap.kind(h: DescriptorHeap) -> u32 { h.kind }
+pub fn DescriptorHeap.count(h: DescriptorHeap) -> u32 { h.count }
+pub fn DescriptorHeap.increment_size(h: DescriptorHeap) -> u32 { h.increment_size }
+pub fn DescriptorHeap.byte_len(h: DescriptorHeap) -> u64 { h.byte_len }
+pub fn DescriptorHeap.is_shader_visible(h: DescriptorHeap) -> bool { h.shader_visible }
+pub fn DescriptorHeap.mtl_buffer(h: DescriptorHeap) -> Option<port_metal4.Buffer> { h.gpu_buf }
+
+/// `ID3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart`.
+pub fn DescriptorHeap.cpu_descriptor_handle_for_heap_start(h: DescriptorHeap) -> CpuDescriptorHandle {
+    CpuDescriptorHandle { ptr: h.cpu_base }
+}
+
+/// `ID3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart` (`0` if not shader-visible).
+pub fn DescriptorHeap.gpu_descriptor_handle_for_heap_start(h: DescriptorHeap) -> GpuDescriptorHandle {
+    GpuDescriptorHandle { ptr: h.gpu_base }
+}
+
+/// Compute the CPU descriptor handle for slot `index` with bounds checking.
+pub fn DescriptorHeap.cpu_handle(h: DescriptorHeap, index: u32) -> CpuDescriptorHandle fails { D3d12Error } {
+    if index >= h.count {
+        fail .OutOfBounds { message: "descriptor index $index >= ${h.count}" }
+    }
+    CpuDescriptorHandle { ptr: h.cpu_base + index.to_u64() * h.increment_size.to_u64() }
+}
+
+/// Compute the GPU descriptor handle for slot `index` (`E_INVALIDARG` if not shader-visible).
+pub fn DescriptorHeap.gpu_handle(h: DescriptorHeap, index: u32) -> GpuDescriptorHandle fails { D3d12Error } {
+    if !h.shader_visible {
+        fail .InvalidArg { message: "non-shader-visible descriptor heap has no GPU descriptor handles" }
+    }
+    if index >= h.count {
+        fail .OutOfBounds { message: "descriptor index $index >= ${h.count}" }
+    }
+    GpuDescriptorHandle { ptr: h.gpu_base + index.to_u64() * h.increment_size.to_u64() }
+}
+
+/// Look up tracked `(ResourceId, Option<UavDesc>)` metadata for `index` (used for `ClearUnorderedAccessView*`).
+pub fn DescriptorHeap.uav_metadata(h: DescriptorHeap, index: u32) -> Option<(ResourceId, Option<UavDesc>)> {
+    h.uav_meta.lookup(index)
+}
+
+fn DescriptorHeap.read_raw_range(h: DescriptorHeap, offset: u64, len: u64) -> Vec<u8> needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let (start, end) = try { port_bytes.checked_range(offset, len, h.byte_len)? } catch {
+        e => fail err_from_bytes(e, "descriptor heap read")
+    }
+    let out = make_zero_vec(len)
+    if len == 0 { return out }
+    match h.gpu_buf {
+        .Some(buf) => {
+            try { buf.read(start, mut out)? } catch { e => fail err_from_metal(e) }
+        }
+        .None => {
+            for i in 0u64..len {
+                out[i] = h.host_bytes[start + i]
+            }
+        }
+    }
+    let _ = end
+    out
+}
+
+fn DescriptorHeap.write_raw_range(mut h: DescriptorHeap, offset: u64, src: [u8]) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let (start, _) = try { port_bytes.checked_range(offset, src.len(), h.byte_len)? } catch {
+        e => fail err_from_bytes(e, "descriptor heap write")
+    }
+    if src.is_empty() { return }
+    match h.gpu_buf {
+        .Some(buf) => {
+            try { buf.write(start, src)? } catch { e => fail err_from_metal(e) }
+        }
+        .None => {
+            for i in 0u64..src.len() {
+                h.host_bytes[start + i] = src[i]
+            }
+        }
+    }
+}
+
+fn DescriptorHeap.write_table_entry(
+    mut h: DescriptorHeap,
+    index: u32,
+    entry: dxbc_core.DescriptorTableEntry,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if index >= h.count {
+        fail .OutOfBounds { message: "descriptor index $index >= ${h.count}" }
+    }
+    let bytes = entry.to_bytes()
+    h.write_raw_range(index.to_u64() * RESOURCE_DESCRIPTOR_SIZE.to_u64(), bytes)?
+}
+
+/// Read the 24-byte `dxbc_core.DescriptorTableEntry` at `index`.
+pub fn DescriptorHeap.read_table_entry(
+    h: DescriptorHeap,
+    index: u32,
+) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if !(h.kind is DESC_HEAP_TYPE_CBV_SRV_UAV | DESC_HEAP_TYPE_SAMPLER) {
+        fail .InvalidArg { message: "read_table_entry requires a CBV_SRV_UAV or SAMPLER heap" }
+    }
+    if index >= h.count {
+        fail .OutOfBounds { message: "descriptor index $index >= ${h.count}" }
+    }
+    let off = index.to_u64() * RESOURCE_DESCRIPTOR_SIZE.to_u64()
+    let buf: [u8; 24] = [0; 24]
+    match h.gpu_buf {
+        .Some(gb) => {
+            try { gb.read(off, mut buf)? } catch { e => fail err_from_metal(e) }
+        }
+        .None => {
+            for i in 0u64..24u64 {
+                buf[i] = h.host_bytes[off + i]
+            }
+        }
+    }
+    dxbc_core.DescriptorTableEntry {
+        gpu_va: std.bytes.load_u64_le(buf, 0)
+        texture_view_id: std.bytes.load_u64_le(buf, 8)
+        metadata: std.bytes.load_u64_le(buf, 16)
+    }
+}
+
+fn DescriptorHeap.write_target_view(mut h: DescriptorHeap, index: u32, tv: TargetView) fails { D3d12Error } {
+    if index >= h.count {
+        fail .OutOfBounds { message: "descriptor index $index >= ${h.count}" }
+    }
+    let off = index.to_u64() * TARGET_DESCRIPTOR_SIZE.to_u64()
+    let bytes = tv.to_bytes()
+    for i in 0u64..32u64 {
+        h.host_bytes[off + i] = bytes[i]
+    }
+}
+
+/// Read the 32-byte `TargetView` at `index` from an `RTV` or `DSV` heap.
+pub fn DescriptorHeap.read_target_view(h: DescriptorHeap, index: u32) -> TargetView fails { D3d12Error } {
+    if !(h.kind is DESC_HEAP_TYPE_RTV | DESC_HEAP_TYPE_DSV) {
+        fail .InvalidArg { message: "read_target_view requires an RTV or DSV heap" }
+    }
+    if index >= h.count {
+        fail .OutOfBounds { message: "descriptor index $index >= ${h.count}" }
+    }
+    let off = index.to_u64() * TARGET_DESCRIPTOR_SIZE.to_u64()
+    TargetView.from_bytes(h.host_bytes[off..off + 32u64])?
+}

@@ -1,0 +1,1388 @@
+/// `ID3D12Resource` backed by `port_metal4.Buffer` or `port_metal4.Texture`
+/// (committed or placed inside a `Heap`), plus per-subresource state tracking,
+/// `map`/`unmap` refcounting, bounds-checked CPU subresource read/write, and
+/// cached pooled/fallback Metal view tables.
+namespace d3d12_resources
+
+// ---------------------------------------------------------------------------
+// D3D12 placement alignments, texture layouts, limits & resource states
+// ---------------------------------------------------------------------------
+
+pub const SMALL_ALIGNMENT: u64 = 4096
+pub const SMALL_MSAA_ALIGNMENT: u64 = 65536
+pub const DEFAULT_ALIGNMENT: u64 = 65536
+pub const MSAA_ALIGNMENT: u64 = 4_194_304
+
+pub const TEXTURE_LAYOUT_UNKNOWN: u32 = 0
+pub const TEXTURE_LAYOUT_ROW_MAJOR: u32 = 1
+pub const TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE: u32 = 2
+pub const TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE: u32 = 3
+
+pub const RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = 0xFFFF_FFFF
+
+pub const MAX_TEXTURE_1D_2D_DIM: u64 = 16384
+pub const MAX_TEXTURE_3D_DIM: u64 = 2048
+pub const MAX_TEXTURE_ARRAY_SIZE: u32 = 2048
+/// Apple Silicon `MTLTextureTypeTextureBuffer` maximum texel count (`2^28`).
+pub const MAX_TEXTURE_BUFFER_WIDTH: u64 = 1u64 << 28
+
+// `D3D12_RESOURCE_STATES`
+pub const STATE_COMMON: u32 = 0x0
+pub const STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1
+pub const STATE_INDEX_BUFFER: u32 = 0x2
+pub const STATE_RENDER_TARGET: u32 = 0x4
+pub const STATE_UNORDERED_ACCESS: u32 = 0x8
+pub const STATE_DEPTH_WRITE: u32 = 0x10
+pub const STATE_DEPTH_READ: u32 = 0x20
+pub const STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40
+pub const STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80
+pub const STATE_ALL_SHADER_RESOURCE: u32 = 0xC0
+pub const STATE_STREAM_OUT: u32 = 0x100
+pub const STATE_INDIRECT_ARGUMENT: u32 = 0x200
+pub const STATE_COPY_DEST: u32 = 0x400
+pub const STATE_COPY_SOURCE: u32 = 0x800
+pub const STATE_RESOLVE_DEST: u32 = 0x1000
+pub const STATE_RESOLVE_SOURCE: u32 = 0x2000
+pub const STATE_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x40_0000
+pub const STATE_GENERIC_READ: u32 = 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800
+pub const STATE_PRESENT: u32 = 0x0
+pub const STATE_PREDICATION: u32 = 0x200
+
+// ---------------------------------------------------------------------------
+// ResourceDesc constructors
+// ---------------------------------------------------------------------------
+
+pub fn buffer_desc(width: u64, flags: u32) -> d3d12_types.ResourceDesc {
+    d3d12_types.ResourceDesc {
+        dimension: d3d12_types.DIM_BUFFER
+        alignment: 0
+        width
+        height: 1
+        depth_or_array_size: 1u16
+        mip_levels: 1u16
+        format: 0
+        sample_count: 1
+        sample_quality: 0
+        layout: TEXTURE_LAYOUT_ROW_MAJOR
+        flags
+    }
+}
+
+pub fn texture_1d_desc(
+    format: u32,
+    width: u32,
+    mip_levels: u16,
+    array_size: u16,
+    flags: u32,
+) -> d3d12_types.ResourceDesc {
+    d3d12_types.ResourceDesc {
+        dimension: d3d12_types.DIM_TEXTURE1D
+        alignment: 0
+        width: width.to_u64()
+        height: 1
+        depth_or_array_size: array_size
+        mip_levels
+        format
+        sample_count: 1
+        sample_quality: 0
+        layout: TEXTURE_LAYOUT_UNKNOWN
+        flags
+    }
+}
+
+pub fn texture_2d_desc(
+    format: u32,
+    width: u32,
+    height: u32,
+    mip_levels: u16,
+    array_size: u16,
+    sample_count: u32,
+    flags: u32,
+) -> d3d12_types.ResourceDesc {
+    d3d12_types.ResourceDesc {
+        dimension: d3d12_types.DIM_TEXTURE2D
+        alignment: 0
+        width: width.to_u64()
+        height
+        depth_or_array_size: array_size
+        mip_levels
+        format
+        sample_count
+        sample_quality: 0
+        layout: TEXTURE_LAYOUT_UNKNOWN
+        flags
+    }
+}
+
+pub fn texture_3d_desc(
+    format: u32,
+    width: u32,
+    height: u32,
+    depth: u16,
+    mip_levels: u16,
+    flags: u32,
+) -> d3d12_types.ResourceDesc {
+    d3d12_types.ResourceDesc {
+        dimension: d3d12_types.DIM_TEXTURE3D
+        alignment: 0
+        width: width.to_u64()
+        height
+        depth_or_array_size: depth
+        mip_levels
+        format
+        sample_count: 1
+        sample_quality: 0
+        layout: TEXTURE_LAYOUT_UNKNOWN
+        flags
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SubresourceBox (D3D12_BOX, 24 bytes) & SubresourceStateTracker
+// ---------------------------------------------------------------------------
+
+/// Half-open 3D box `[left, right) x [top, bottom) x [front, back)` (`D3D12_BOX`).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct SubresourceBox {
+    pub left: u32
+    pub top: u32
+    pub front: u32
+    pub right: u32
+    pub bottom: u32
+    pub back: u32
+}
+
+pub fn SubresourceBox.rect_2d(x: u32, y: u32, w: u32, h: u32) -> SubresourceBox {
+    SubresourceBox { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 }
+}
+
+/// Minimal per-subresource `D3D12_RESOURCE_STATES` tracker (O(1) until subresources diverge).
+pub struct SubresourceStateTracker {
+    priv all_same: bool
+    priv uniform_state: u32
+    priv per_sub: Vec<u32>
+    priv count: u32
+}
+
+pub fn SubresourceStateTracker.new(count: u32, initial_state: u32) -> SubresourceStateTracker {
+    SubresourceStateTracker {
+        all_same: true
+        uniform_state: initial_state
+        per_sub: []
+        count: std.num.max(count, 1)
+    }
+}
+
+pub fn SubresourceStateTracker.count(t: SubresourceStateTracker) -> u32 { t.count }
+
+pub fn SubresourceStateTracker.is_uniform(t: SubresourceStateTracker) -> bool { t.all_same }
+
+pub fn SubresourceStateTracker.get(t: SubresourceStateTracker, subresource: u32) -> u32 fails { D3d12Error } {
+    if subresource >= t.count {
+        fail .OutOfBounds { message: "subresource index $subresource >= ${t.count}" }
+    }
+    if t.all_same { t.uniform_state } else { t.per_sub[subresource.to_u64()] }
+}
+
+pub fn SubresourceStateTracker.set_all(mut t: SubresourceStateTracker, state: u32) {
+    t.all_same = true
+    t.uniform_state = state
+    if !t.per_sub.is_empty() {
+        let empty: Vec<u32> = []
+        t.per_sub = empty
+    }
+}
+
+pub fn SubresourceStateTracker.set(mut t: SubresourceStateTracker, subresource: u32, state: u32) fails { D3d12Error } {
+    if subresource == RESOURCE_BARRIER_ALL_SUBRESOURCES {
+        t.set_all(state)
+        return
+    }
+    if subresource >= t.count {
+        fail .OutOfBounds { message: "subresource index $subresource >= ${t.count}" }
+    }
+    if t.all_same {
+        if t.uniform_state == state { return }
+        if t.count == 1 {
+            t.uniform_state = state
+            return
+        }
+        let v: Vec<u32> = Vec.with_capacity(t.count.to_u64())
+        for _ in 0u32..t.count {
+            v.push(t.uniform_state)
+        }
+        v[subresource.to_u64()] = state
+        t.per_sub = v
+        t.all_same = false
+    } else {
+        t.per_sub[subresource.to_u64()] = state
+    }
+}
+
+pub fn SubresourceStateTracker.transition(
+    mut t: SubresourceStateTracker,
+    subresource: u32,
+    state_before: u32,
+    state_after: u32,
+) fails { D3d12Error } {
+    if subresource == RESOURCE_BARRIER_ALL_SUBRESOURCES {
+        if t.all_same {
+            if t.uniform_state != state_before {
+                fail .InvalidCall { message: "subresource transition state mismatch (expected $state_before, actual ${t.uniform_state})" }
+            }
+            t.uniform_state = state_after
+            return
+        }
+        for i in 0u64..t.per_sub.len() {
+            if t.per_sub[i] != state_before {
+                fail .InvalidCall { message: "subresource $i transition state mismatch (expected $state_before, actual ${t.per_sub[i]})" }
+            }
+        }
+        t.set_all(state_after)
+        return
+    }
+    let cur = t.get(subresource)?
+    if cur != state_before {
+        fail .InvalidCall { message: "subresource $subresource transition state mismatch (expected $state_before, actual $cur)" }
+    }
+    t.set(subresource, state_after)?
+}
+
+// ---------------------------------------------------------------------------
+// Backing, view cache keys & placement alignment rules
+// ---------------------------------------------------------------------------
+
+/// Underlying Metal allocation of a `Resource`.
+@derive(Copy, Eq)
+pub enum ResourceBacking {
+    Buffer(port_metal4.Buffer)
+    Texture(port_metal4.Texture)
+    None
+}
+
+/// Cache key for texture views owned by a `Resource` (32 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct TextureViewKey {
+    pub pixel_format: u32
+    pub texture_type: u32
+    pub level_loc: u32
+    pub level_len: u32
+    pub slice_loc: u32
+    pub slice_len: u32
+    pub swizzle: u32
+    pub min_lod_bits: u32
+}
+
+/// Cache key for typed-buffer / counter texture-buffer views (32 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct BufferViewKey {
+    pub offset: u64
+    pub elements: u64
+    pub pixel_format: u32
+    pub swizzle: u32
+    pub writable: bool
+    pub _pad: [u8; 3]
+}
+
+priv fn make_buf_view_key(
+    pixel_format: u32,
+    offset: u64,
+    elements: u64,
+    writable: bool,
+    swizzle: u32,
+) -> BufferViewKey {
+    BufferViewKey { offset, elements, pixel_format, swizzle, writable, _pad: [0; 3] }
+}
+
+/// Validate and resolve `desc.alignment` against D3D12 placement rules and Metal's
+/// reported `mtl_align`. Rejects unsupported small alignments (4 KiB / 64 KiB MSAA)
+/// rather than silently returning an intermediate non-D3D12 alignment.
+pub fn resolve_placement_alignment(desc: d3d12_types.ResourceDesc, mtl_align: u64) -> u64 fails { D3d12Error } {
+    let hw_align = std.num.max(mtl_align, 1)
+    let pow2_hw = next_pow2_u64(hw_align) ?? hw_align
+    if desc.is_buffer() {
+        return match desc.alignment {
+            0 => if hw_align <= DEFAULT_ALIGNMENT { DEFAULT_ALIGNMENT } else { pow2_hw }
+            DEFAULT_ALIGNMENT if hw_align <= DEFAULT_ALIGNMENT => DEFAULT_ALIGNMENT
+            other => fail .InvalidArg { message: "invalid buffer placement alignment $other (Metal requires $hw_align)" }
+        }
+    }
+    if desc.sample_count > 1 {
+        let forbids_small_msaa = desc.layout != TEXTURE_LAYOUT_UNKNOWN
+        return match desc.alignment {
+            0 => if hw_align <= MSAA_ALIGNMENT { MSAA_ALIGNMENT } else { pow2_hw }
+            MSAA_ALIGNMENT if hw_align <= MSAA_ALIGNMENT => MSAA_ALIGNMENT
+            SMALL_MSAA_ALIGNMENT if !forbids_small_msaa && hw_align <= SMALL_MSAA_ALIGNMENT => SMALL_MSAA_ALIGNMENT
+            other => fail .InvalidArg { message: "unsupported MSAA placement alignment $other (Metal requires $hw_align)" }
+        }
+    }
+    let is_rt_ds = (desc.flags & (d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET | d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0
+    let forbids_small = desc.layout != TEXTURE_LAYOUT_UNKNOWN || is_rt_ds
+    match desc.alignment {
+        0 => if hw_align <= DEFAULT_ALIGNMENT { DEFAULT_ALIGNMENT } else { pow2_hw }
+        DEFAULT_ALIGNMENT if hw_align <= DEFAULT_ALIGNMENT => DEFAULT_ALIGNMENT
+        MSAA_ALIGNMENT if hw_align <= MSAA_ALIGNMENT => MSAA_ALIGNMENT
+        SMALL_ALIGNMENT if !forbids_small && hw_align <= SMALL_ALIGNMENT => SMALL_ALIGNMENT
+        other => fail .InvalidArg { message: "unsupported texture placement alignment $other (Metal requires $hw_align)" }
+    }
+}
+
+priv fn placement_size(bytes: u64, alignment: u64) -> u64 fails { D3d12Error } {
+    align_up_u64(std.num.max(bytes, 1), alignment, "placement size")?
+}
+
+priv fn validate_buffer_desc(desc: d3d12_types.ResourceDesc) fails { D3d12Error } {
+    if desc.width == 0 {
+        fail .InvalidArg { message: "buffer width must be non-zero" }
+    }
+    if desc.height != 1 || desc.depth_or_array_size != 1u16 || desc.format != 0 {
+        fail .InvalidArg { message: "buffer requires height=1, depth_or_array_size=1, format=UNKNOWN" }
+    }
+    if desc.mip_levels > 1u16 {
+        fail .InvalidArg { message: "buffer mip_levels must be 1" }
+    }
+    if desc.sample_count > 1 || desc.sample_quality != 0 {
+        fail .InvalidArg { message: "buffer sample_count must be 1 and sample_quality 0" }
+    }
+    if desc.layout != TEXTURE_LAYOUT_UNKNOWN && desc.layout != TEXTURE_LAYOUT_ROW_MAJOR {
+        fail .InvalidArg { message: "buffer layout must be ROW_MAJOR (1)" }
+    }
+    let bad_flags = d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        | d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    if (desc.flags & bad_flags) != 0 {
+        fail .InvalidArg { message: "buffer cannot set ALLOW_RENDER_TARGET or ALLOW_DEPTH_STENCIL" }
+    }
+}
+
+priv fn validate_texture_heap_compat(
+    props: d3d12_types.HeapProperties,
+    desc: d3d12_types.ResourceDesc,
+    storage_mode: u32,
+) fails { D3d12Error } {
+    if props.heap_type is d3d12_types.HEAP_TYPE_UPLOAD | d3d12_types.HEAP_TYPE_READBACK | d3d12_types.HEAP_TYPE_GPU_UPLOAD {
+        fail .InvalidArg { message: "textures cannot be created on UPLOAD, READBACK, or GPU_UPLOAD heaps" }
+    }
+    if storage_mode == port_metal4.STORAGE_MODE_SHARED {
+        if desc.sample_count > 1 {
+            fail .InvalidArg { message: "multisample textures cannot be CPU-accessible (StorageModeShared)" }
+        }
+        let fi = d3d12_types.format_info(desc.format)
+        let allow_ds = (desc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
+        if allow_ds || fi.is_depth_stencil() {
+            fail .InvalidArg { message: "depth/stencil textures cannot be CPU-accessible (StorageModeShared)" }
+        }
+    }
+}
+
+priv fn build_texture_descriptor(
+    dev: port_metal4.Device,
+    desc: d3d12_types.ResourceDesc,
+    storage_mode: u32,
+    extra_usage: u32,
+) -> (port_metal4.TextureDesc, u32) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let flags = desc.flags
+    let allow_depth = (flags & d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
+    let allow_rt = (flags & d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0
+    let allow_uav = (flags & d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+    let deny_srv = (flags & d3d12_types.RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
+    if allow_rt && allow_depth {
+        fail .InvalidArg { message: "texture cannot set both ALLOW_RENDER_TARGET and ALLOW_DEPTH_STENCIL" }
+    }
+    if desc.layout > TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE {
+        fail .InvalidArg { message: "invalid D3D12_TEXTURE_LAYOUT ${desc.layout}" }
+    }
+    let fmt = d3d12_types.resource_format(desc.format, allow_depth)
+    if fmt == d3d12_types.PIXEL_FORMAT_INVALID {
+        fail .Unsupported { message: "no Metal pixel format for ${d3d12_types.format_name(desc.format)}" }
+    }
+    let fi = d3d12_types.format_info(desc.format)
+    if desc.width == 0 || desc.height == 0 || desc.depth_or_array_size == 0u16 {
+        fail .InvalidArg { message: "texture width, height, and depth_or_array_size must be non-zero" }
+    }
+    if desc.sample_count == 0 || desc.sample_quality != 0 {
+        fail .InvalidArg { message: "texture requires sample_count >= 1 and sample_quality == 0" }
+    }
+    if desc.sample_count > 1 && !dev.supports_sample_count(desc.sample_count) {
+        fail .Unsupported { message: "unsupported MSAA sample count ${desc.sample_count}" }
+    }
+    let samples = desc.sample_count
+    let arr = desc.array_size()
+    let depth = desc.depth()
+    let mips = desc.resolved_mip_levels()
+    if mips == 0 || mips > std.u16.MAX.to_u32() {
+        fail .InvalidArg { message: "invalid mip level count $mips" }
+    }
+    let max_dim = std.num.max(std.num.max(desc.width, desc.height.to_u64()), depth.to_u64())
+    let max_mips = (64u64 - std.u64.leading_zeros(max_dim)).to_u32()
+    if mips > max_mips {
+        fail .InvalidArg { message: "mip_levels $mips exceeds maximum $max_mips for texture dimensions" }
+    }
+    if samples > 1 && mips != 1 {
+        fail .InvalidArg { message: "multisample textures require mip_levels == 1" }
+    }
+    if samples > 1 && fi.is_bc() {
+        fail .InvalidArg { message: "block-compressed textures cannot be multisampled" }
+    }
+    let tex_type: u32 = match desc.dimension {
+        d3d12_types.DIM_TEXTURE1D => {
+            if desc.format is 94 | 95 | 96 {
+                fail .InvalidArg { message: "BC6H has no D3D12 1D texture form" }
+            }
+            if desc.height != 1 || desc.width > MAX_TEXTURE_1D_2D_DIM || arr > MAX_TEXTURE_ARRAY_SIZE || samples != 1 {
+                fail .InvalidArg { message: "invalid 1D texture extent, array length, or sample count" }
+            }
+            // Match DXIL/MSC shader ABI: store D3D 1D resources as height-1 2D textures.
+            if arr > 1 { port_metal4.TEXTURE_TYPE_2D_ARRAY } else { port_metal4.TEXTURE_TYPE_2D }
+        }
+        d3d12_types.DIM_TEXTURE2D => {
+            if desc.width > MAX_TEXTURE_1D_2D_DIM || desc.height.to_u64() > MAX_TEXTURE_1D_2D_DIM || arr > MAX_TEXTURE_ARRAY_SIZE {
+                fail .InvalidArg { message: "2D texture extent exceeds Metal limits" }
+            }
+            match (arr > 1, samples > 1) {
+                (false, false) => port_metal4.TEXTURE_TYPE_2D
+                (true, false) => port_metal4.TEXTURE_TYPE_2D_ARRAY
+                (false, true) => port_metal4.TEXTURE_TYPE_2D_MULTISAMPLE
+                (true, true) => port_metal4.TEXTURE_TYPE_2D_MS_ARRAY
+            }
+        }
+        d3d12_types.DIM_TEXTURE3D => {
+            if desc.width > MAX_TEXTURE_3D_DIM || desc.height.to_u64() > MAX_TEXTURE_3D_DIM || depth.to_u64() > MAX_TEXTURE_3D_DIM || samples != 1 {
+                fail .InvalidArg { message: "invalid 3D texture extent or sample count" }
+            }
+            port_metal4.TEXTURE_TYPE_3D
+        }
+        other => fail .InvalidArg { message: "invalid texture dimension $other" }
+    }
+    let usage: u32 = extra_usage
+    if !deny_srv {
+        usage |= port_metal4.TEXTURE_USAGE_SHADER_READ
+    }
+    if allow_rt || allow_depth {
+        usage |= port_metal4.TEXTURE_USAGE_RENDER_TARGET
+    }
+    if allow_uav {
+        usage |= port_metal4.TEXTURE_USAGE_SHADER_WRITE
+    }
+    let (s1, _) = d3d12_types.format_support(desc.format)
+    let castable = (s1 & d3d12_types.SUPPORT1_CAST_WITHIN_BIT_LAYOUT) != 0
+    if allow_depth || fi.has_stencil() || d3d12_types.is_typeless(desc.format) || (!deny_srv && castable && samples == 1) {
+        usage |= port_metal4.TEXTURE_USAGE_PIXEL_FORMAT_VIEW
+    }
+    let td = port_metal4.TextureDesc {
+        texture_type: tex_type
+        pixel_format: fmt
+        width: desc.width.to_u32()
+        height: desc.height
+        depth
+        mipmap_level_count: mips
+        sample_count: samples
+        array_length: arr
+        storage_mode
+        usage
+        hazard_tracking_mode: port_metal4.HAZARD_TRACKING_UNTRACKED
+        swizzle_rgba_packed: port_metal4.SWIZZLE_IDENTITY
+        has_swizzle: 0
+    }
+    (td, fmt)
+}
+
+priv fn query_resource_allocation_info(
+    dev: port_metal4.Device,
+    desc: d3d12_types.ResourceDesc,
+) -> ResourceAllocationInfo needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if desc.is_buffer() {
+        validate_buffer_desc(desc)?
+        let opts = port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+        let sa = try { dev.heap_buffer_size_align(desc.width, opts)? } catch { e => fail err_from_metal(e) }
+        let align = resolve_placement_alignment(desc, sa.align)?
+        let size = placement_size(std.num.max(sa.size, desc.width), align)?
+        return ResourceAllocationInfo { size_in_bytes: size, alignment: align }
+    }
+    let (td, _) = build_texture_descriptor(dev, desc, port_metal4.STORAGE_MODE_PRIVATE, 0)?
+    let sa = try { dev.heap_texture_size_align(td)? } catch { e => fail err_from_metal(e) }
+    let align = resolve_placement_alignment(desc, sa.align)?
+    let size = placement_size(sa.size, align)?
+    ResourceAllocationInfo { size_in_bytes: size, alignment: align }
+}
+
+/// True when `mtl_fmt` is supported for `MTLTextureTypeTextureBuffer` on Apple Silicon
+/// with the requested write access.
+pub fn is_texture_buffer_format_supported(mtl_fmt: u32, writable: bool, apple_gpu_family: u32) -> bool {
+    match mtl_fmt {
+        1 | 10 | 12 | 13 | 14
+        | 20 | 22 | 23 | 24 | 25
+        | 30 | 32 | 33 | 34
+        | 53 | 54 | 55
+        | 60 | 62 | 63 | 64 | 65
+        | 70 | 72 | 73 | 74
+        | 90 | 91 | 92
+        | 103 | 104 | 105
+        | 110 | 112 | 113 | 114 | 115
+        | 123 | 124 | 125 => true
+        80 => !writable // BGRA8Unorm is read-only as a texture buffer in Metal.
+        120 | 121 | 122 => !writable && apple_gpu_family >= 10
+        _ => false
+    }
+}
+
+priv fn texture_buffer_bpe(mtl_fmt: u32) -> u64 {
+    match mtl_fmt {
+        1 | 10 | 12 | 13 | 14 => 1
+        20 | 22 | 23 | 24 | 25 | 30 | 32 | 33 | 34 => 2
+        53 | 54 | 55 | 60 | 62 | 63 | 64 | 65 | 70 | 72 | 73 | 74 | 80 | 90 | 91 | 92 => 4
+        103 | 104 | 105 | 110 | 112 | 113 | 114 | 115 => 8
+        120 | 121 | 122 => 12
+        123 | 124 | 125 => 16
+        _ => 0
+    }
+}
+
+priv fn swizzle_valid(swizzle: u32) -> bool {
+    for i in 0u32..4u32 {
+        if ((swizzle >> (i * 8)) & 0xFFu32) > 5u32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_buffer_texture_view_args(
+    dev: port_metal4.Device,
+    buf_len: u64,
+    mtl_fmt: u32,
+    offset: u64,
+    elements: u64,
+    writable: bool,
+    swizzle: u32,
+    apple_gpu_family: u32,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if !is_texture_buffer_format_supported(mtl_fmt, writable, apple_gpu_family) {
+        fail .Unsupported { message: "unsupported texture-buffer Metal pixel format $mtl_fmt" }
+    }
+    if !swizzle_valid(swizzle) {
+        fail .InvalidArg { message: "invalid texture-buffer swizzle $swizzle" }
+    }
+    if writable && swizzle != port_metal4.SWIZZLE_IDENTITY {
+        fail .InvalidArg { message: "writable texture-buffer view requires identity swizzle" }
+    }
+    if elements == 0 || elements > MAX_TEXTURE_BUFFER_WIDTH {
+        fail .InvalidArg { message: "texture-buffer element count $elements outside 1..=$MAX_TEXTURE_BUFFER_WIDTH" }
+    }
+    let bpe = texture_buffer_bpe(mtl_fmt)
+    if bpe == 0 {
+        fail .Unsupported { message: "unknown texel byte size for Metal format $mtl_fmt" }
+    }
+    let bpr = checked_mul_u64(elements, bpe, "texture-buffer bytesPerRow")?
+    let align = std.num.max(dev.min_tex_buf_align(mtl_fmt), 1)
+    if offset % align != 0 {
+        fail .InvalidArg { message: "texture-buffer offset $offset is not aligned to $align" }
+    }
+    let end = checked_add_u64(offset, bpr, "texture-buffer end")?
+    if end > buf_len {
+        fail .OutOfBounds { message: "texture-buffer span [$offset, $end) exceeds buffer length $buf_len" }
+    }
+    bpr
+}
+
+// ---------------------------------------------------------------------------
+// Resource cleanup snapshot
+// ---------------------------------------------------------------------------
+
+priv struct ResourceDestroyHandles {
+    backing_handle: port_metal4.MtlHandle
+    explicit_resident: bool
+    base_tex_id: u64
+    pooled_slots: Vec<PoolSlot>
+    pooled_tex_ids: Vec<u64>
+    view_handles: Vec<port_metal4.MtlHandle>
+    view_tex_ids: Vec<u64>
+}
+
+// ---------------------------------------------------------------------------
+// Resource
+// ---------------------------------------------------------------------------
+
+/// D3D12 buffer or texture resource backed by Metal 4.
+pub struct Resource {
+    priv desc: d3d12_types.ResourceDesc
+    priv heap_props: d3d12_types.HeapProperties
+    priv backing: ResourceBacking
+    priv gpu_va: u64
+    priv cpu_ptr: u64
+    priv mtl_format: u32
+    priv mtl_texture_type: u32
+    priv mtl_storage_mode: u32
+    priv mtl_usage: u32
+    priv mtl_buffer_len: u64
+    priv allocated_bytes: u64
+    priv committed_bytes: u64
+    priv explicit_resident: bool
+    priv placed_heap_id: Option<HeapId>
+    priv placed_heap_raw: u64
+    priv placed_uid: u64
+    priv placed_offset: u64
+    priv placed_size: u64
+    priv may_alias_placed: bool
+    priv states: SubresourceStateTracker
+    priv map_counts: Vec<u32>
+    priv cached_views: Map<TextureViewKey, port_metal4.Texture>
+    priv cached_buf_views: Map<BufferViewKey, port_metal4.Texture>
+    priv pooled_views: Map<TextureViewKey, PooledView>
+    priv pooled_buf_views: Map<BufferViewKey, PooledView>
+    priv clear_value: Option<d3d12_types.ClearValue>
+}
+
+priv fn placed_texture_needs_explicit_residency(desc: d3d12_types.ResourceDesc, extra_usage: u32) -> bool {
+    let rt_ds = d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET | d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    (desc.flags & rt_ds) != 0 || (extra_usage & port_metal4.TEXTURE_USAGE_RENDER_TARGET) != 0
+}
+
+fn Resource.new_committed(
+    dev: port_metal4.Device,
+    heap_props: d3d12_types.HeapProperties,
+    desc: d3d12_types.ResourceDesc,
+    initial_state: u32,
+    clear_value: Option<d3d12_types.ClearValue>,
+    unified_memory: bool,
+    extra_usage: u32,
+    label: str,
+) -> Resource needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    validate_heap_properties(heap_props)?
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let norm = desc
+    if desc.is_buffer() {
+        validate_buffer_desc(desc)?
+        if desc.width > dev.max_buffer_length() {
+            fail .InvalidArg { message: "buffer width ${desc.width} exceeds device maxBufferLength" }
+        }
+        let opts = heap_resource_options(heap_props, unified_memory)
+        let buf = try { port_metal4.Buffer.new(dev, desc.width, opts, label)? } catch {
+            e => fail err_from_metal_alloc(e)
+        }
+        let sm = port_metal4.resource_storage_mode(buf.handle())
+        let alloc = std.num.max(port_metal4.allocation_size(buf.handle()), desc.width)
+        let cpu = if sm == port_metal4.STORAGE_MODE_SHARED { buf.contents() } else { 0u64 }
+        norm.mip_levels = 1u16
+        norm.sample_count = 1
+        norm.layout = TEXTURE_LAYOUT_ROW_MAJOR
+        return Resource {
+            desc: norm
+            heap_props
+            backing: .Buffer(buf)
+            gpu_va: buf.gpu_address()
+            cpu_ptr: cpu
+            mtl_format: 0
+            mtl_texture_type: 0
+            mtl_storage_mode: sm
+            mtl_usage: 0
+            mtl_buffer_len: buf.length()
+            allocated_bytes: alloc
+            committed_bytes: alloc
+            explicit_resident: true
+            placed_heap_id: .None
+            placed_heap_raw: 0
+            placed_uid: 0
+            placed_offset: 0
+            placed_size: 0
+            may_alias_placed: false
+            states: SubresourceStateTracker.new(1, initial_state)
+            map_counts: []
+            cached_views: Map.new()
+            cached_buf_views: Map.new()
+            pooled_views: Map.new()
+            pooled_buf_views: Map.new()
+            clear_value
+        }
+    }
+
+    let sm = heap_storage_mode(heap_props)
+    validate_texture_heap_compat(heap_props, desc, sm)?
+    let (td, fmt) = build_texture_descriptor(dev, desc, sm, extra_usage)?
+    let tex = try { port_metal4.Texture.new(dev, td, label)? } catch {
+        e => fail err_from_metal_alloc(e)
+    }
+    let alloc = port_metal4.allocation_size(tex.handle())
+    let actual_sm = port_metal4.resource_storage_mode(tex.handle())
+    norm.mip_levels = td.mipmap_level_count.to_u16()
+    let sub_count = try { norm.checked_subresource_count()? } catch {
+        e => {
+            port_metal4.release(tex.handle())
+            fail err_from_type(e)
+        }
+    }
+    Resource {
+        desc: norm
+        heap_props
+        backing: .Texture(tex)
+        gpu_va: 0
+        cpu_ptr: 0
+        mtl_format: fmt
+        mtl_texture_type: td.texture_type
+        mtl_storage_mode: actual_sm
+        mtl_usage: td.usage
+        mtl_buffer_len: 0
+        allocated_bytes: alloc
+        committed_bytes: alloc
+        explicit_resident: true
+        placed_heap_id: .None
+        placed_heap_raw: 0
+        placed_uid: 0
+        placed_offset: 0
+        placed_size: 0
+        may_alias_placed: false
+        states: SubresourceStateTracker.new(sub_count, initial_state)
+        map_counts: []
+        cached_views: Map.new()
+        cached_buf_views: Map.new()
+        pooled_views: Map.new()
+        pooled_buf_views: Map.new()
+        clear_value
+    }
+}
+
+fn Resource.new_placed(
+    dev: port_metal4.Device,
+    heap: Heap,
+    heap_id: HeapId,
+    offset: u64,
+    desc: d3d12_types.ResourceDesc,
+    initial_state: u32,
+    clear_value: Option<d3d12_types.ClearValue>,
+    shader_validation: bool,
+    placed_uid: u64,
+    label: str,
+) -> Resource needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    validate_heap_allows_resource(heap.desc.flags, desc)?
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let hp = heap.desc.properties
+    let heap_cap = heap.mtl.size()
+    let heap_raw = heap.mtl.handle().bits()
+    let norm = desc
+
+    if desc.is_buffer() {
+        validate_buffer_desc(desc)?
+        let opts = heap.resource_options
+        let sa = try { dev.heap_buffer_size_align(desc.width, opts)? } catch { e => fail err_from_metal(e) }
+        let req_align = resolve_placement_alignment(desc, sa.align)?
+        if offset % req_align != 0 {
+            fail .InvalidArg { message: "placed buffer offset $offset is not aligned to required $req_align" }
+        }
+        let req_bytes = std.num.max(sa.size, desc.width)
+        let req_end = checked_add_u64(offset, req_bytes, "placed buffer end")?
+        let logical_end = checked_add_u64(offset, desc.width, "placed buffer logical end")?
+        if logical_end > heap.requested_size || req_end > heap_cap {
+            fail .OutOfBounds { message: "placed buffer [$offset, $req_end) exceeds heap size $heap_cap" }
+        }
+        let buf = try { heap.mtl.new_buffer_at(desc.width, opts, offset, label)? } catch {
+            e => fail err_from_metal_alloc(e)
+        }
+        let sm = port_metal4.resource_storage_mode(buf.handle())
+        let alloc = port_metal4.allocation_size(buf.handle())
+        let span_len = placement_size(std.num.max(alloc, req_bytes), req_align)?
+        let cpu = if sm == port_metal4.STORAGE_MODE_SHARED { buf.contents() } else { 0u64 }
+        norm.mip_levels = 1u16
+        norm.sample_count = 1
+        norm.layout = TEXTURE_LAYOUT_ROW_MAJOR
+        return Resource {
+            desc: norm
+            heap_props: hp
+            backing: .Buffer(buf)
+            gpu_va: buf.gpu_address()
+            cpu_ptr: cpu
+            mtl_format: 0
+            mtl_texture_type: 0
+            mtl_storage_mode: sm
+            mtl_usage: 0
+            mtl_buffer_len: buf.length()
+            allocated_bytes: alloc
+            committed_bytes: 0
+            explicit_resident: false
+            placed_heap_id: .Some(heap_id)
+            placed_heap_raw: heap_raw
+            placed_uid
+            placed_offset: offset
+            placed_size: span_len
+            may_alias_placed: false
+            states: SubresourceStateTracker.new(1, initial_state)
+            map_counts: []
+            cached_views: Map.new()
+            cached_buf_views: Map.new()
+            pooled_views: Map.new()
+            pooled_buf_views: Map.new()
+            clear_value
+        }
+    }
+
+    validate_texture_heap_compat(hp, desc, heap.storage_mode)?
+    let (td, fmt) = build_texture_descriptor(dev, desc, heap.storage_mode, 0)?
+    let sa = try { dev.heap_texture_size_align(td)? } catch { e => fail err_from_metal(e) }
+    let req_align = resolve_placement_alignment(desc, sa.align)?
+    if offset % req_align != 0 {
+        fail .InvalidArg { message: "placed texture offset $offset is not aligned to required $req_align" }
+    }
+    let req_size = std.num.max(sa.size, 1)
+    let req_end = checked_add_u64(offset, req_size, "placed texture end")?
+    if req_end > heap_cap {
+        fail .OutOfBounds { message: "placed texture [$offset, $req_end) exceeds heap size $heap_cap" }
+    }
+    let tex = try { heap.mtl.new_texture_at(td, offset, label)? } catch {
+        e => fail err_from_metal_alloc(e)
+    }
+    let alloc = port_metal4.allocation_size(tex.handle())
+    let span_len = placement_size(std.num.max(alloc, req_size), req_align)?
+    norm.mip_levels = td.mipmap_level_count.to_u16()
+    let sub_count = try { norm.checked_subresource_count()? } catch {
+        e => {
+            port_metal4.release(tex.handle())
+            fail err_from_type(e)
+        }
+    }
+    let explicit_res = shader_validation || placed_texture_needs_explicit_residency(norm, 0)
+    Resource {
+        desc: norm
+        heap_props: hp
+        backing: .Texture(tex)
+        gpu_va: 0
+        cpu_ptr: 0
+        mtl_format: fmt
+        mtl_texture_type: td.texture_type
+        mtl_storage_mode: heap.storage_mode
+        mtl_usage: td.usage
+        mtl_buffer_len: 0
+        allocated_bytes: alloc
+        committed_bytes: 0
+        explicit_resident: explicit_res
+        placed_heap_id: .Some(heap_id)
+        placed_heap_raw: heap_raw
+        placed_uid
+        placed_offset: offset
+        placed_size: span_len
+        may_alias_placed: false
+        states: SubresourceStateTracker.new(sub_count, initial_state)
+        map_counts: []
+        cached_views: Map.new()
+        cached_buf_views: Map.new()
+        pooled_views: Map.new()
+        pooled_buf_views: Map.new()
+        clear_value
+    }
+}
+
+fn Resource.allocation_handle(r: Resource) -> port_metal4.MtlHandle {
+    match r.backing {
+        .Buffer(b) => b.handle()
+        .Texture(t) => t.handle()
+        .None => port_metal4.MtlHandle.null()
+    }
+}
+
+fn Resource.base_texture_resource_id(r: Resource) -> u64 needs { port_metal4.Metal4Ffi } {
+    match r.backing {
+        .Texture(t) => t.gpu_resource_id()
+        _ => 0
+    }
+}
+
+fn Resource.clone_handles_for_destroy(r: Resource) -> ResourceDestroyHandles needs { port_metal4.Metal4Ffi } {
+    let pooled_slots: Vec<PoolSlot> = []
+    let pooled_tex_ids: Vec<u64> = []
+    let pv_vals = r.pooled_views.values_view()
+    for i in 0u64..pv_vals.len() {
+        pooled_slots.push(pv_vals[i].slot)
+        pooled_tex_ids.push(pv_vals[i].id)
+    }
+    let pbv_vals = r.pooled_buf_views.values_view()
+    for i in 0u64..pbv_vals.len() {
+        pooled_slots.push(pbv_vals[i].slot)
+        pooled_tex_ids.push(pbv_vals[i].id)
+    }
+    let view_handles: Vec<port_metal4.MtlHandle> = []
+    let view_tex_ids: Vec<u64> = []
+    let cv_vals = r.cached_views.values_view()
+    for i in 0u64..cv_vals.len() {
+        view_tex_ids.push(cv_vals[i].gpu_resource_id())
+        view_handles.push(cv_vals[i].handle())
+    }
+    let cbv_vals = r.cached_buf_views.values_view()
+    for i in 0u64..cbv_vals.len() {
+        view_tex_ids.push(cbv_vals[i].gpu_resource_id())
+        view_handles.push(cbv_vals[i].handle())
+    }
+    ResourceDestroyHandles {
+        backing_handle: r.allocation_handle()
+        explicit_resident: r.explicit_resident
+        base_tex_id: r.base_texture_resource_id()
+        pooled_slots
+        pooled_tex_ids
+        view_handles
+        view_tex_ids
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public accessors
+// ---------------------------------------------------------------------------
+
+pub fn Resource.desc(r: Resource) -> d3d12_types.ResourceDesc { r.desc }
+pub fn Resource.heap_properties(r: Resource) -> d3d12_types.HeapProperties { r.heap_props }
+pub fn Resource.gpu_virtual_address(r: Resource) -> u64 { r.gpu_va }
+pub fn Resource.cpu_ptr(r: Resource) -> Option<u64> {
+    if r.is_cpu_accessible() && r.cpu_ptr != 0 { .Some(r.cpu_ptr) } else { .None }
+}
+pub fn Resource.mtl_buffer(r: Resource) -> Option<port_metal4.Buffer> {
+    match r.backing { .Buffer(b) => .Some(b), _ => .None }
+}
+pub fn Resource.mtl_texture(r: Resource) -> Option<port_metal4.Texture> {
+    match r.backing { .Texture(t) => .Some(t), _ => .None }
+}
+pub fn Resource.mtl_format(r: Resource) -> u32 { r.mtl_format }
+pub fn Resource.mtl_texture_type(r: Resource) -> u32 { r.mtl_texture_type }
+pub fn Resource.mtl_storage_mode(r: Resource) -> u32 { r.mtl_storage_mode }
+pub fn Resource.mtl_usage(r: Resource) -> u32 { r.mtl_usage }
+pub fn Resource.allocated_bytes(r: Resource) -> u64 { r.allocated_bytes }
+pub fn Resource.is_placed(r: Resource) -> bool { r.placed_heap_id.is_some() }
+pub fn Resource.placed_heap(r: Resource) -> Option<HeapId> { r.placed_heap_id }
+pub fn Resource.placed_offset(r: Resource) -> u64 { r.placed_offset }
+pub fn Resource.may_alias_placed(r: Resource) -> bool { r.may_alias_placed }
+pub fn Resource.clear_value(r: Resource) -> Option<d3d12_types.ClearValue> { r.clear_value }
+pub fn Resource.subresource_count(r: Resource) -> u32 { r.states.count() }
+pub fn Resource.cached_view_count(r: Resource) -> u64 { r.cached_views.len() + r.cached_buf_views.len() }
+pub fn Resource.pooled_view_count(r: Resource) -> u64 { r.pooled_views.len() + r.pooled_buf_views.len() }
+
+pub fn Resource.is_cpu_accessible(r: Resource) -> bool {
+    r.heap_props.cpu_access() != .None && r.mtl_storage_mode == port_metal4.STORAGE_MODE_SHARED
+}
+
+pub fn Resource.map_count(r: Resource, subresource: u32) -> u32 {
+    let i = subresource.to_u64()
+    if i >= r.map_counts.len() { 0 } else { r.map_counts[i] }
+}
+
+pub fn Resource.set_label(r: Resource, label: str) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let h = r.allocation_handle()
+    if h.is_null() { fail .InvalidCall { message: "resource has no backing Metal handle" } }
+    try { port_metal4.set_label(h, label)? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn Resource.subresource_state(r: Resource, subresource: u32) -> u32 fails { D3d12Error } {
+    r.states.get(subresource)?
+}
+
+pub fn Resource.set_subresource_state(mut r: Resource, subresource: u32, state: u32) fails { D3d12Error } {
+    r.states.set(subresource, state)?
+}
+
+pub fn Resource.transition_subresource_state(
+    mut r: Resource,
+    subresource: u32,
+    state_before: u32,
+    state_after: u32,
+) fails { D3d12Error } {
+    r.states.transition(subresource, state_before, state_after)?
+}
+
+// ---------------------------------------------------------------------------
+// map / unmap & bounds-checked CPU subresource I/O
+// ---------------------------------------------------------------------------
+
+/// `ID3D12Resource::Map`: increments the subresource map refcount and returns
+/// the CPU base pointer for mappable buffers (`0` for CPU-accessible `CUSTOM`
+/// textures, per D3D12). Rejects `Private` / non-CPU-accessible resources with
+/// `E_INVALIDARG`.
+pub fn Resource.map(mut r: Resource, subresource: u32) -> u64 fails { D3d12Error } {
+    if !r.is_cpu_accessible() {
+        fail .InvalidArg { message: "cannot map non-CPU-accessible (Private) resource" }
+    }
+    if subresource >= r.states.count() {
+        fail .OutOfBounds { message: "map subresource $subresource >= ${r.states.count()}" }
+    }
+    if r.map_counts.is_empty() {
+        let v: Vec<u32> = Vec.with_capacity(r.states.count().to_u64())
+        for _ in 0u32..r.states.count() {
+            v.push(0u32)
+        }
+        r.map_counts = v
+    }
+    let idx = subresource.to_u64()
+    let cur = r.map_counts[idx]
+    if cur == std.u32.MAX {
+        fail .Overflow { message: "subresource map refcount overflow" }
+    }
+    r.map_counts[idx] = cur + 1
+    match r.backing {
+        .Buffer(_) => {
+            if r.cpu_ptr == 0 {
+                r.map_counts[idx] = cur
+                fail .InvalidArg { message: "buffer has no CPU-accessible contents pointer" }
+            }
+            r.cpu_ptr
+        }
+        .Texture(_) => 0
+        .None => {
+            r.map_counts[idx] = cur
+            fail .InvalidCall { message: "resource has no backing Metal handle" }
+        }
+    }
+}
+
+/// `ID3D12Resource::Unmap`: decrements the subresource map refcount.
+pub fn Resource.unmap(mut r: Resource, subresource: u32) fails { D3d12Error } {
+    if !r.is_cpu_accessible() {
+        fail .InvalidArg { message: "cannot unmap non-CPU-accessible (Private) resource" }
+    }
+    if subresource >= r.states.count() {
+        fail .OutOfBounds { message: "unmap subresource $subresource >= ${r.states.count()}" }
+    }
+    let idx = subresource.to_u64()
+    if idx >= r.map_counts.len() || r.map_counts[idx] == 0 {
+        fail .InvalidArg { message: "unmap called on unmapped subresource $subresource" }
+    }
+    r.map_counts[idx] = r.map_counts[idx] - 1
+}
+
+/// Bounds-checked CPU write into a CPU-accessible buffer (enforces logical `desc.width`).
+pub fn Resource.write_buffer(r: Resource, offset: u64, src: [u8]) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if !r.is_cpu_accessible() {
+        fail .InvalidArg { message: "cannot CPU-write a non-CPU-accessible resource" }
+    }
+    let .Buffer(buf) = r.backing else {
+        fail .InvalidArg { message: "write_buffer requires a buffer resource" }
+    }
+    let _ = try { port_bytes.checked_range(offset, src.len(), r.desc.width)? } catch {
+        e => fail err_from_bytes(e, "write_buffer")
+    }
+    try { buf.write(offset, src)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Bounds-checked CPU read from a CPU-accessible buffer (enforces logical `desc.width`).
+pub fn Resource.read_buffer(r: Resource, offset: u64, mut dst: [u8]) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if !r.is_cpu_accessible() {
+        fail .InvalidArg { message: "cannot CPU-read a non-CPU-accessible resource" }
+    }
+    let .Buffer(buf) = r.backing else {
+        fail .InvalidArg { message: "read_buffer requires a buffer resource" }
+    }
+    let _ = try { port_bytes.checked_range(offset, dst.len(), r.desc.width)? } catch {
+        e => fail err_from_bytes(e, "read_buffer")
+    }
+    try { buf.read(offset, mut dst)? } catch { e => fail err_from_metal(e) }
+}
+
+priv fn resolve_tex_subresource_region(
+    desc: d3d12_types.ResourceDesc,
+    subresource: u32,
+    box_opt: Option<SubresourceBox>,
+) -> Option<(u32, u32, u32, u32, u32, u32, u32, u32)> fails { D3d12Error } {
+    let mips = desc.resolved_mip_levels()
+    let arr = desc.array_size()
+    let planes = std.num.max(d3d12_types.format_info(desc.format).planes, 1)
+    let total = mips.to_u64() * arr.to_u64() * planes.to_u64()
+    if subresource.to_u64() >= total {
+        fail .OutOfBounds { message: "subresource $subresource >= $total" }
+    }
+    let mip = subresource % mips
+    let slice = (subresource / mips) % arr
+    let plane = subresource / (mips * arr)
+    if plane != 0 {
+        fail .Unsupported { message: "CPU access to non-zero planar subresource $plane is unsupported" }
+    }
+    let mw = std.num.max((desc.width >> mip.to_u64()).to_u32(), 1)
+    let mh = std.num.max(desc.height >> mip, 1)
+    let md = std.num.max(desc.depth() >> mip, 1)
+    match box_opt {
+        .None => .Some((0, 0, 0, mw, mh, md, mip, slice))
+        .Some(b) => {
+            if b.left > b.right || b.top > b.bottom || b.front > b.back {
+                fail .InvalidArg { message: "inverted SubresourceBox bounds" }
+            }
+            if b.right > mw || b.bottom > mh || b.back > md {
+                fail .OutOfBounds { message: "SubresourceBox exceeds mip extent ${mw}x${mh}x${md}" }
+            }
+            let w = b.right - b.left
+            let h = b.bottom - b.top
+            let d = b.back - b.front
+            if w == 0 || h == 0 || d == 0 {
+                return .None
+            }
+            .Some((b.left, b.top, b.front, w, h, d, mip, slice))
+        }
+    }
+}
+
+/// Bounds-checked `WriteToSubresource` via `Buffer.write` or `Texture.replace_region`.
+pub fn Resource.write_subresource(
+    r: Resource,
+    subresource: u32,
+    dst_box: Option<SubresourceBox>,
+    src: [u8],
+    src_row_pitch: u64,
+    src_depth_pitch: u64,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if !r.is_cpu_accessible() {
+        fail .InvalidArg { message: "write_subresource requires a CPU-accessible (Shared) resource" }
+    }
+    match r.backing {
+        .Buffer(_) => {
+            if subresource != 0 {
+                fail .OutOfBounds { message: "buffer write_subresource requires subresource 0" }
+            }
+            let _ = src_row_pitch
+            let _ = src_depth_pitch
+            match dst_box {
+                .None => r.write_buffer(0, src)?
+                .Some(b) => {
+                    if b.left > b.right || b.top != 0 || b.bottom != 1 || b.front != 0 || b.back != 1 {
+                        fail .InvalidArg { message: "invalid 1D buffer SubresourceBox" }
+                    }
+                    let len = (b.right - b.left).to_u64()
+                    if src.len() < len {
+                        fail .OutOfBounds { message: "source slice shorter than buffer SubresourceBox width" }
+                    }
+                    r.write_buffer(b.left.to_u64(), src[0..len])?
+                }
+            }
+        }
+        .Texture(tex) => {
+            let .Some((x, y, z, w, h, d, mip, slice)) = resolve_tex_subresource_region(r.desc, subresource, dst_box)? else {
+                return
+            }
+            let bpr = if src_row_pitch == 0 {
+                let fi = d3d12_types.format_info(r.desc.format)
+                let bw = std.num.max(fi.block_w, 1).to_u64()
+                ((w.to_u64() + bw - 1) / bw) * fi.bytes.to_u64()
+            } else {
+                src_row_pitch
+            }
+            try { tex.replace_region(x, y, z, w, h, d, mip, slice, src, bpr, src_depth_pitch)? } catch {
+                e => fail err_from_metal(e)
+            }
+        }
+        .None => fail .InvalidCall { message: "resource has no backing Metal handle" }
+    }
+}
+
+/// Bounds-checked `ReadFromSubresource` via `Buffer.read` or `Texture.get_bytes`.
+pub fn Resource.read_subresource(
+    r: Resource,
+    subresource: u32,
+    src_box: Option<SubresourceBox>,
+    mut dst: [u8],
+    dst_row_pitch: u64,
+    dst_depth_pitch: u64,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if !r.is_cpu_accessible() {
+        fail .InvalidArg { message: "read_subresource requires a CPU-accessible (Shared) resource" }
+    }
+    match r.backing {
+        .Buffer(_) => {
+            if subresource != 0 {
+                fail .OutOfBounds { message: "buffer read_subresource requires subresource 0" }
+            }
+            let _ = dst_row_pitch
+            let _ = dst_depth_pitch
+            match src_box {
+                .None => r.read_buffer(0, mut dst)?
+                .Some(b) => {
+                    if b.left > b.right || b.top != 0 || b.bottom != 1 || b.front != 0 || b.back != 1 {
+                        fail .InvalidArg { message: "invalid 1D buffer SubresourceBox" }
+                    }
+                    let len = (b.right - b.left).to_u64()
+                    if dst.len() < len {
+                        fail .OutOfBounds { message: "destination slice shorter than buffer SubresourceBox width" }
+                    }
+                    r.read_buffer(b.left.to_u64(), mut dst[0..len])?
+                }
+            }
+        }
+        .Texture(tex) => {
+            let .Some((x, y, z, w, h, d, mip, slice)) = resolve_tex_subresource_region(r.desc, subresource, src_box)? else {
+                return
+            }
+            let bpr = if dst_row_pitch == 0 {
+                let fi = d3d12_types.format_info(r.desc.format)
+                let bw = std.num.max(fi.block_w, 1).to_u64()
+                ((w.to_u64() + bw - 1) / bw) * fi.bytes.to_u64()
+            } else {
+                dst_row_pitch
+            }
+            try { tex.get_bytes(mut dst, bpr, dst_depth_pitch, x, y, z, w, h, d, mip, slice)? } catch {
+                e => fail err_from_metal(e)
+            }
+        }
+        .None => fail .InvalidCall { message: "resource has no backing Metal handle" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal view allocation (ViewPool with individual retained Texture fallback)
+// ---------------------------------------------------------------------------
+
+fn Resource.full_slice_count(r: Resource) -> u32 {
+    let arr = std.num.max(r.desc.array_size(), 1)
+    if r.mtl_texture_type == port_metal4.TEXTURE_TYPE_CUBE || r.mtl_texture_type == port_metal4.TEXTURE_TYPE_CUBE_ARRAY {
+        arr * 6
+    } else {
+        arr
+    }
+}
+
+priv fn resolve_effective_min_lod(level_loc: u32, level_len: u32, min_lod: f32, apple_gpu_family: u32) -> (f32, u32) needs { port_metal4.Metal4Ffi } {
+    if min_lod > level_loc.to_f32()
+        && std.f32.is_finite(min_lod)
+        && apple_gpu_family >= 10
+        && port_metal4.supports_tex_view_min_lod()
+    {
+        let max_mip = (level_loc + std.num.max(level_len, 1) - 1).to_f32()
+        let clamped = std.f32.clamp(min_lod, level_loc.to_f32(), max_mip)
+        if clamped > 0.0f32 {
+            return (clamped, std.f32.to_bits(clamped))
+        }
+    }
+    // `port_metal4` treats `min_lod < 0.0` as "omit setMinLOD:".
+    (-1.0f32, 0u32)
+}
+
+fn Resource.get_or_create_texture_view_id(
+    mut r: Resource,
+    dev: port_metal4.Device,
+    apple_gpu_family: u32,
+    mut pool: ViewPool,
+    params: TextureViewParams,
+    mut new_ids: Vec<u64>,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let .Texture(tex) = r.backing else {
+        fail .InvalidArg { message: "texture view requested on a non-texture resource" }
+    }
+    let (eff_min_lod, min_lod_bits) = resolve_effective_min_lod(
+        params.level_loc, params.level_len, params.min_lod, apple_gpu_family,
+    )
+    let is_identity = params.pixel_format == r.mtl_format
+        && params.texture_type == r.mtl_texture_type
+        && params.level_loc == 0
+        && params.level_len == r.desc.resolved_mip_levels()
+        && params.slice_loc == 0
+        && params.slice_len == r.full_slice_count()
+        && params.swizzle_rgba_packed == port_metal4.SWIZZLE_IDENTITY
+        && min_lod_bits == 0
+    if is_identity {
+        let rid = tex.gpu_resource_id()
+        if rid == 0 {
+            fail .Failed { message: "base texture returned null gpuResourceID" }
+        }
+        return rid
+    }
+    let key = TextureViewKey {
+        pixel_format: params.pixel_format
+        texture_type: params.texture_type
+        level_loc: params.level_loc
+        level_len: params.level_len
+        slice_loc: params.slice_loc
+        slice_len: params.slice_len
+        swizzle: params.swizzle_rgba_packed
+        min_lod_bits
+    }
+    if r.cached_views.lookup(key) is .Some(existing) {
+        return existing.gpu_resource_id()
+    }
+    if r.pooled_views.lookup(key) is .Some(pv) {
+        return pv.id
+    }
+    let p = TextureViewParams {
+        pixel_format: params.pixel_format
+        texture_type: params.texture_type
+        level_loc: params.level_loc
+        level_len: params.level_len
+        slice_loc: params.slice_loc
+        slice_len: params.slice_len
+        swizzle_rgba_packed: params.swizzle_rgba_packed
+        min_lod: eff_min_lod
+    }
+    if pool.create_texture_view(dev, tex, p) is .Some(pv) {
+        r.pooled_views.insert(key, pv)
+        new_ids.push(pv.id)
+        return pv.id
+    }
+    // Fallback to an individual retained `MTLTexture` view when pooling is unavailable.
+    let view_tex = try {
+        tex.new_view(
+            p.pixel_format, p.texture_type,
+            p.level_loc, p.level_len, p.slice_loc, p.slice_len,
+            p.swizzle_rgba_packed, p.min_lod,
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    let rid = view_tex.gpu_resource_id()
+    if rid == 0 {
+        port_metal4.release(view_tex.handle())
+        fail .Failed { message: "texture view returned null gpuResourceID" }
+    }
+    r.cached_views.insert(key, view_tex)
+    new_ids.push(rid)
+    rid
+}
+
+fn Resource.get_or_create_buffer_view_id(
+    mut r: Resource,
+    dev: port_metal4.Device,
+    apple_gpu_family: u32,
+    mut pool: ViewPool,
+    mtl_fmt: u32,
+    offset: u64,
+    elements: u64,
+    writable: bool,
+    swizzle: u32,
+    mut new_ids: Vec<u64>,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let .Buffer(buf) = r.backing else {
+        fail .InvalidArg { message: "buffer texture view requested on a non-buffer resource" }
+    }
+    let key = make_buf_view_key(mtl_fmt, offset, elements, writable, swizzle)
+    if r.cached_buf_views.lookup(key) is .Some(existing) {
+        return existing.gpu_resource_id()
+    }
+    if r.pooled_buf_views.lookup(key) is .Some(pv) {
+        return pv.id
+    }
+    let bpr = validate_buffer_texture_view_args(
+        dev, r.mtl_buffer_len, mtl_fmt, offset, elements, writable, swizzle, apple_gpu_family,
+    )?
+    let usage = port_metal4.TEXTURE_USAGE_SHADER_READ
+        | if writable { port_metal4.TEXTURE_USAGE_SHADER_WRITE } else { 0u32 }
+    let td = port_metal4.TextureDesc {
+        texture_type: port_metal4.TEXTURE_TYPE_TEXTURE_BUFFER
+        pixel_format: mtl_fmt
+        width: elements.to_u32()
+        height: 1
+        depth: 1
+        mipmap_level_count: 1
+        sample_count: 1
+        array_length: 1
+        storage_mode: r.mtl_storage_mode
+        usage
+        hazard_tracking_mode: port_metal4.HAZARD_TRACKING_UNTRACKED
+        swizzle_rgba_packed: swizzle
+        has_swizzle: if swizzle == port_metal4.SWIZZLE_IDENTITY { 0u32 } else { 1u32 }
+    }
+    if pool.create_buffer_view(dev, buf, td, offset, bpr) is .Some(pv) {
+        r.pooled_buf_views.insert(key, pv)
+        new_ids.push(pv.id)
+        return pv.id
+    }
+    let view_tex = try { buf.new_texture(td, offset, bpr, "d3d12 buffer view")? } catch {
+        e => fail err_from_metal(e)
+    }
+    let rid = view_tex.gpu_resource_id()
+    if rid == 0 {
+        port_metal4.release(view_tex.handle())
+        fail .Failed { message: "buffer texture view returned null gpuResourceID" }
+    }
+    r.cached_buf_views.insert(key, view_tex)
+    new_ids.push(rid)
+    rid
+}

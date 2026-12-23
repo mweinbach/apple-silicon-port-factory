@@ -1,0 +1,2185 @@
+/// Game-agnostic D3D12 resource, heap, fence, descriptor, view, swapchain, and
+/// spatial MetalFX runtime layered over `port_metal4` v2, `metal_core`,
+/// `d3d12_types`, and `dxbc_core`.
+///
+/// All GPU-backed objects are owned by `D3d12Device` inside generational slot
+/// tables and addressed via compact 8-byte opaque IDs (`HeapId`, `ResourceId`,
+/// `FenceId`, `DescHeapId`, `SwapchainId`, `ScalerId`). Call `D3d12Device.destroy`
+/// to flush staged residency removals and release every remaining Metal handle.
+namespace d3d12_resources
+
+// ---------------------------------------------------------------------------
+// Standard Win32 / DXGI / D3D12 HRESULT status codes
+// ---------------------------------------------------------------------------
+
+pub const S_OK: u32 = 0x0000_0000
+pub const E_NOTIMPL: u32 = 0x8000_4001
+pub const E_NOINTERFACE: u32 = 0x8000_4002
+pub const E_POINTER: u32 = 0x8000_4003
+pub const E_FAIL: u32 = 0x8000_4005
+pub const E_OUTOFMEMORY: u32 = 0x8007_000E
+pub const E_INVALIDARG: u32 = 0x8007_0057
+
+pub const DXGI_STATUS_OCCLUDED: u32 = 0x087A_0001
+pub const DXGI_ERROR_INVALID_CALL: u32 = 0x887A_0001
+pub const DXGI_ERROR_NOT_FOUND: u32 = 0x887A_0002
+pub const DXGI_ERROR_UNSUPPORTED: u32 = 0x887A_0004
+pub const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005
+pub const DXGI_ERROR_DEVICE_HUNG: u32 = 0x887A_0006
+pub const DXGI_ERROR_DEVICE_RESET: u32 = 0x887A_0007
+pub const DXGI_ERROR_WAS_STILL_DRAWING: u32 = 0x887A_000A
+
+/// Sentinel returned by D3D12 `GetResourceAllocationInfo` when a descriptor is invalid.
+pub const ALLOCATION_INFO_INVALID_SIZE: u64 = std.u64.MAX
+
+// ---------------------------------------------------------------------------
+// Typed error & HRESULT mapping
+// ---------------------------------------------------------------------------
+
+/// Typed, recoverable error returned by `d3d12_resources` operations.
+@derive(Eq, Show)
+pub enum D3d12Error {
+    InvalidArg { message: str }
+    InvalidPointer { message: str }
+    OutOfMemory { message: str }
+    NotImplemented { message: str }
+    Unsupported { message: str }
+    DeviceRemoved { message: str }
+    DeviceHung { message: str }
+    DeviceReset { message: str }
+    WasStillDrawing { message: str }
+    InvalidCall { message: str }
+    NotFound { message: str }
+    StaleHandle { kind: str, raw: u64 }
+    OutOfBounds { message: str }
+    Overflow { message: str }
+    Failed { message: str }
+}
+
+/// Map `e` to its standard D3D12 / DXGI / Win32 `HRESULT` value.
+pub fn D3d12Error.to_hresult(e: D3d12Error) -> u32 {
+    match e {
+        .InvalidArg { .. } => E_INVALIDARG
+        .InvalidPointer { .. } => E_POINTER
+        .OutOfMemory { .. } => E_OUTOFMEMORY
+        .NotImplemented { .. } => E_NOTIMPL
+        .Unsupported { .. } => DXGI_ERROR_UNSUPPORTED
+        .DeviceRemoved { .. } => DXGI_ERROR_DEVICE_REMOVED
+        .DeviceHung { .. } => DXGI_ERROR_DEVICE_HUNG
+        .DeviceReset { .. } => DXGI_ERROR_DEVICE_RESET
+        .WasStillDrawing { .. } => DXGI_ERROR_WAS_STILL_DRAWING
+        .InvalidCall { .. } => DXGI_ERROR_INVALID_CALL
+        .NotFound { .. } => DXGI_ERROR_NOT_FOUND
+        .StaleHandle { .. } => E_INVALIDARG
+        .OutOfBounds { .. } => E_INVALIDARG
+        .Overflow { .. } => E_INVALIDARG
+        .Failed { .. } => E_FAIL
+    }
+}
+
+/// Return a human-readable diagnostic message for `e`.
+pub fn D3d12Error.message(e: D3d12Error) -> str {
+    match e {
+        .InvalidArg { message } => message.clone()
+        .InvalidPointer { message } => message.clone()
+        .OutOfMemory { message } => message.clone()
+        .NotImplemented { message } => message.clone()
+        .Unsupported { message } => message.clone()
+        .DeviceRemoved { message } => message.clone()
+        .DeviceHung { message } => message.clone()
+        .DeviceReset { message } => message.clone()
+        .WasStillDrawing { message } => message.clone()
+        .InvalidCall { message } => message.clone()
+        .NotFound { message } => message.clone()
+        .StaleHandle { kind, raw } => "stale or null $kind handle ($raw)"
+        .OutOfBounds { message } => message.clone()
+        .Overflow { message } => message.clone()
+        .Failed { message } => message.clone()
+    }
+}
+
+priv fn err_from_metal(e: port_metal4.MetalError) -> D3d12Error {
+    match e {
+        .Unavailable { message } => .Unsupported { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArg { message: message.clone() }
+        .OutOfBounds => .OutOfBounds { message: "Metal operation out of bounds" }
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+priv fn err_from_metal_alloc(e: port_metal4.MetalError) -> D3d12Error {
+    match e {
+        .Unavailable { message } => .Unsupported { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArg { message: message.clone() }
+        .OutOfBounds => .OutOfBounds { message: "Metal allocation out of bounds" }
+        .Failed { message } => .OutOfMemory { message: message.clone() }
+    }
+}
+
+priv fn err_from_core(e: metal_core.CoreError) -> D3d12Error {
+    match e {
+        .Unavailable { message } => .Unsupported { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArg { message: message.clone() }
+        .OutOfBounds => .OutOfBounds { message: "metal_core operation out of bounds" }
+        _ => .Failed { message: e.message() }
+    }
+}
+
+priv fn err_from_bytes(e: port_bytes.BytesError, ctx: str) -> D3d12Error {
+    match e {
+        .Overflow => .Overflow { message: "$ctx: integer overflow" }
+        .OutOfBounds => .OutOfBounds { message: "$ctx: out of bounds" }
+        .InvalidAlignment => .InvalidArg { message: "$ctx: invalid alignment" }
+        _ => .InvalidArg { message: "$ctx: ${std.text.show(e)}" }
+    }
+}
+
+priv fn err_from_type(e: d3d12_types.D3d12TypeError) -> D3d12Error {
+    match e {
+        .Overflow => .Overflow { message: e.message() }
+        .UnsupportedFormat(_) | .UnsupportedFeatureFormat { .. } | .UnsupportedShaderModel(_) =>
+            .Unsupported { message: e.message() }
+        .SubresourceRangeOutOfBounds { .. } | .MemoryOutOfBounds { .. } =>
+            .OutOfBounds { message: e.message() }
+        _ => .InvalidArg { message: e.message() }
+    }
+}
+
+priv fn checked_add_u64(a: u64, b: u64, ctx: str) -> u64 fails { D3d12Error } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64, ctx: str) -> u64 fails { D3d12Error } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+priv fn checked_mul_u32(a: u32, b: u32, ctx: str) -> u32 fails { D3d12Error } {
+    try { port_bytes.checked_mul_u32(a, b)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+priv fn align_up_u64(v: u64, align: u64, ctx: str) -> u64 fails { D3d12Error } {
+    try { port_bytes.align_up_u64(v, align)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+priv fn next_pow2_u64(v: u64) -> Option<u64> {
+    if v <= 1 { return .Some(1) }
+    if v > (1u64 << 63) { return .None }
+    let shift = 64u64 - std.u64.leading_zeros(v - 1)
+    if shift >= 64 { .None } else { .Some(1u64 << shift) }
+}
+
+priv fn pack_id(index: u32, generation: u32) -> u64 {
+    (generation.to_u64() << 32) | index.to_u64()
+}
+
+priv fn unpack_id(raw: u64) -> (u32, u32) {
+    ((raw & 0xFFFF_FFFFu64).to_u32(), (raw >> 32).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Generational opaque IDs (8 bytes each; generation == 0 is reserved for null)
+// ---------------------------------------------------------------------------
+
+/// Opaque generational handle to an owned `Heap`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct HeapId {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn HeapId.null() -> HeapId { HeapId { index: 0, generation: 0 } }
+pub fn HeapId.is_null(id: HeapId) -> bool { id.generation == 0 }
+pub fn HeapId.index(id: HeapId) -> u32 { id.index }
+pub fn HeapId.generation(id: HeapId) -> u32 { id.generation }
+pub fn HeapId.to_raw(id: HeapId) -> u64 { pack_id(id.index, id.generation) }
+pub fn HeapId.from_raw(raw: u64) -> HeapId {
+    let (index, generation) = unpack_id(raw)
+    HeapId { index, generation }
+}
+priv fn HeapId.from_parts(index: u32, generation: u32) -> HeapId { HeapId { index, generation } }
+
+/// Opaque generational handle to an owned `Resource`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct ResourceId {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn ResourceId.null() -> ResourceId { ResourceId { index: 0, generation: 0 } }
+pub fn ResourceId.is_null(id: ResourceId) -> bool { id.generation == 0 }
+pub fn ResourceId.index(id: ResourceId) -> u32 { id.index }
+pub fn ResourceId.generation(id: ResourceId) -> u32 { id.generation }
+pub fn ResourceId.to_raw(id: ResourceId) -> u64 { pack_id(id.index, id.generation) }
+pub fn ResourceId.from_raw(raw: u64) -> ResourceId {
+    let (index, generation) = unpack_id(raw)
+    ResourceId { index, generation }
+}
+priv fn ResourceId.from_parts(index: u32, generation: u32) -> ResourceId { ResourceId { index, generation } }
+
+/// Opaque generational handle to an owned `Fence`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct FenceId {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn FenceId.null() -> FenceId { FenceId { index: 0, generation: 0 } }
+pub fn FenceId.is_null(id: FenceId) -> bool { id.generation == 0 }
+pub fn FenceId.index(id: FenceId) -> u32 { id.index }
+pub fn FenceId.generation(id: FenceId) -> u32 { id.generation }
+pub fn FenceId.to_raw(id: FenceId) -> u64 { pack_id(id.index, id.generation) }
+pub fn FenceId.from_raw(raw: u64) -> FenceId {
+    let (index, generation) = unpack_id(raw)
+    FenceId { index, generation }
+}
+priv fn FenceId.from_parts(index: u32, generation: u32) -> FenceId { FenceId { index, generation } }
+
+/// Opaque generational handle to an owned `DescriptorHeap`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct DescHeapId {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn DescHeapId.null() -> DescHeapId { DescHeapId { index: 0, generation: 0 } }
+pub fn DescHeapId.is_null(id: DescHeapId) -> bool { id.generation == 0 }
+pub fn DescHeapId.index(id: DescHeapId) -> u32 { id.index }
+pub fn DescHeapId.generation(id: DescHeapId) -> u32 { id.generation }
+pub fn DescHeapId.to_raw(id: DescHeapId) -> u64 { pack_id(id.index, id.generation) }
+pub fn DescHeapId.from_raw(raw: u64) -> DescHeapId {
+    let (index, generation) = unpack_id(raw)
+    DescHeapId { index, generation }
+}
+priv fn DescHeapId.from_parts(index: u32, generation: u32) -> DescHeapId { DescHeapId { index, generation } }
+
+/// Opaque generational handle to an owned `Swapchain`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct SwapchainId {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn SwapchainId.null() -> SwapchainId { SwapchainId { index: 0, generation: 0 } }
+pub fn SwapchainId.is_null(id: SwapchainId) -> bool { id.generation == 0 }
+pub fn SwapchainId.index(id: SwapchainId) -> u32 { id.index }
+pub fn SwapchainId.generation(id: SwapchainId) -> u32 { id.generation }
+pub fn SwapchainId.to_raw(id: SwapchainId) -> u64 { pack_id(id.index, id.generation) }
+pub fn SwapchainId.from_raw(raw: u64) -> SwapchainId {
+    let (index, generation) = unpack_id(raw)
+    SwapchainId { index, generation }
+}
+priv fn SwapchainId.from_parts(index: u32, generation: u32) -> SwapchainId { SwapchainId { index, generation } }
+
+/// Opaque generational handle to an owned `SpatialScaler`.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct ScalerId {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn ScalerId.null() -> ScalerId { ScalerId { index: 0, generation: 0 } }
+pub fn ScalerId.is_null(id: ScalerId) -> bool { id.generation == 0 }
+pub fn ScalerId.index(id: ScalerId) -> u32 { id.index }
+pub fn ScalerId.generation(id: ScalerId) -> u32 { id.generation }
+pub fn ScalerId.to_raw(id: ScalerId) -> u64 { pack_id(id.index, id.generation) }
+pub fn ScalerId.from_raw(raw: u64) -> ScalerId {
+    let (index, generation) = unpack_id(raw)
+    ScalerId { index, generation }
+}
+priv fn ScalerId.from_parts(index: u32, generation: u32) -> ScalerId { ScalerId { index, generation } }
+
+// ---------------------------------------------------------------------------
+// Internal generational slot table (retires slots on u32.MAX generation wrap)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct TableSlot<T> {
+    generation: u32
+    value: Option<T>
+}
+
+priv struct Table<T> {
+    slots: Vec<TableSlot<T>>
+    free: Vec<u32>
+    live: u64
+}
+
+priv fn Table.new<T>() -> Table<T> {
+    Table { slots: [], free: [], live: 0 }
+}
+
+priv fn Table.insert<T>(mut t: Table<T>, move val: T) -> (u32, u32) fails { D3d12Error } {
+    if (try t.free.pop()) is .Ok(idx) {
+        let i = idx.to_u64()
+        let gen = t.slots[i].generation
+        t.slots[i].value = .Some(move val)
+        t.live += 1
+        return (idx, gen)
+    }
+    let len = t.slots.len()
+    if len >= std.u32.MAX.to_u64() {
+        fail .OutOfMemory { message: "handle table capacity exhausted" }
+    }
+    let idx = len.to_u32()
+    t.slots.push(TableSlot { generation: 1, value: .Some(move val) })
+    t.live += 1
+    (idx, 1)
+}
+
+priv fn Table.contains<T>(t: Table<T>, index: u32, generation: u32) -> bool {
+    if generation == 0 { return false }
+    let i = index.to_u64()
+    if i >= t.slots.len() { return false }
+    t.slots[i].generation == generation && t.slots[i].value.is_some()
+}
+
+priv fn Table.get_view<T>(
+    t: Table<T>,
+    index: u32,
+    generation: u32,
+    kind: str,
+) -> view T from { t } fails { D3d12Error } {
+    if generation == 0 {
+        fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
+    }
+    let i = index.to_u64()
+    if i >= t.slots.len() || t.slots[i].generation != generation {
+        fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
+    }
+    match t.slots[i].value {
+        .Some(v) => v
+        .None => fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
+    }
+}
+
+priv fn Table.take<T: std.Storable>(mut t: Table<T>, index: u32, generation: u32) -> Option<T> {
+    if !t.contains(index, generation) { return .None }
+    std.mem.replace(mut t.slots[index.to_u64()].value, .None)
+}
+
+priv fn Table.put_back<T>(mut t: Table<T>, index: u32, move val: T) {
+    let i = index.to_u64()
+    if i < t.slots.len() {
+        t.slots[i].value = .Some(move val)
+    }
+}
+
+priv fn Table.remove<T: std.Storable>(mut t: Table<T>, index: u32, generation: u32) -> Option<T> {
+    if !t.contains(index, generation) { return .None }
+    let i = index.to_u64()
+    let taken = std.mem.replace(mut t.slots[i].value, .None)
+    let gen = t.slots[i].generation
+    if gen < std.u32.MAX {
+        t.slots[i].generation = gen + 1
+        t.free.push(index)
+    } else {
+        // Retire slot permanently instead of wrapping generation back to 1.
+        t.slots[i].generation = 0
+    }
+    t.live -= 1
+    taken
+}
+
+priv fn Table.drain_all<T: std.Storable>(mut t: Table<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(t.live)
+    for slot in mut t.slots {
+        if std.mem.replace(mut slot.value, .None) is .Some(v) {
+            out.push(move v)
+        }
+        let gen = slot.generation
+        if gen > 0 && gen < std.u32.MAX {
+            slot.generation = gen + 1
+        } else {
+            slot.generation = 0
+        }
+    }
+    let empty_free: Vec<u32> = []
+    t.free = empty_free
+    t.live = 0
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Allocation info, buffer VA index & device telemetry
+// ---------------------------------------------------------------------------
+
+/// `D3D12_RESOURCE_ALLOCATION_INFO` (16 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct ResourceAllocationInfo {
+    pub size_in_bytes: u64
+    pub alignment: u64
+}
+
+pub fn ResourceAllocationInfo.invalid() -> ResourceAllocationInfo {
+    ResourceAllocationInfo { size_in_bytes: ALLOCATION_INFO_INVALID_SIZE, alignment: 0 }
+}
+
+pub fn ResourceAllocationInfo.is_valid(info: ResourceAllocationInfo) -> bool {
+    info.size_in_bytes != ALLOCATION_INFO_INVALID_SIZE && info.alignment > 0
+}
+
+pub fn ResourceAllocationInfo.to_d3d12(info: ResourceAllocationInfo) -> d3d12_types.AllocationInfo {
+    d3d12_types.AllocationInfo { size_in_bytes: info.size_in_bytes, alignment: info.alignment }
+}
+
+pub fn ResourceAllocationInfo.from_d3d12(info: d3d12_types.AllocationInfo) -> ResourceAllocationInfo {
+    ResourceAllocationInfo { size_in_bytes: info.size_in_bytes, alignment: info.alignment }
+}
+
+/// Snapshot of live handle counts and tracked GPU allocation bytes on a `D3d12Device`.
+@derive(Eq, Show)
+pub struct D3d12DeviceStats {
+    pub heaps: u64
+    pub resources: u64
+    pub fences: u64
+    pub desc_heaps: u64
+    pub swapchains: u64
+    pub scalers: u64
+    pub cached_samplers: u64
+    pub deferred_heaps: u64
+    pub live_heap_bytes: u64
+    pub live_committed_buffer_bytes: u64
+    pub live_committed_texture_bytes: u64
+    pub live_desc_heap_bytes: u64
+}
+
+/// Resolved buffer GPU virtual address hit for command-list barrier/hazard tracking.
+@derive(Copy, Eq, Hash, Show)
+pub struct BufferVaEntry {
+    pub start: u64
+    pub end: u64
+    pub resource: ResourceId
+}
+
+@derive(Copy, Eq)
+priv struct DeferredHeap {
+    mtl: port_metal4.Heap
+    alloc_bytes: u64
+    refs: u64
+}
+
+priv const SYNTHETIC_CPU_HEAP_START: u64 = 0x4000_0000_0000_0000
+priv const SYNTHETIC_CPU_HEAP_GUARD: u64 = 4096
+
+// ---------------------------------------------------------------------------
+// D3d12Device
+// ---------------------------------------------------------------------------
+
+/// Owning D3D12 device aggregating `metal_core.device.Device` (with staged
+/// residency), `ViewPool`, generational handle tables, a device-owned sampler
+/// cache, and VA/resource-ID lookup indexes.
+pub struct D3d12Device {
+    priv core: Option<metal_core.device.Device>
+    priv owns_core: bool
+    priv destroyed: bool
+    priv removed_reason: u32
+    priv view_pool: ViewPool
+    priv heaps: Table<Heap>
+    priv deferred_heaps: Map<u64, DeferredHeap>
+    priv resources: Table<Resource>
+    priv fences: Table<Fence>
+    priv desc_heaps: Table<DescriptorHeap>
+    priv swapchains: Table<Swapchain>
+    priv scalers: Table<SpatialScaler>
+    priv samplers: Map<SamplerKey, port_metal4.SamplerState>
+    priv compiler: Option<port_metal4.Compiler>
+    priv va_index: Vec<BufferVaEntry>
+    priv tex_id_index: Map<u64, ResourceId>
+    priv next_cpu_heap_base: u64
+    priv next_placed_uid: u64
+    priv descriptor_gen: u64
+    priv live_heap_bytes: u64
+    priv live_cbuf_bytes: u64
+    priv live_ctex_bytes: u64
+    priv live_desc_heap_bytes: u64
+}
+
+/// Open a fresh, isolated `D3d12Device` backed by `metal_core.device.Device.open_default`.
+pub fn D3d12Device.open() -> D3d12Device needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let core = try { metal_core.device.Device.open_default()? } catch {
+        e => fail err_from_core(e)
+    }
+    D3d12Device.from_core(move core, true)
+}
+
+/// Open a `D3d12Device` sharing the process-wide `metal_core.device.device()` singleton.
+/// Calling `destroy` releases all objects owned by this `D3d12Device` without closing
+/// the shared singleton device.
+pub fn D3d12Device.open_shared() -> D3d12Device needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let .Some(core) = metal_core.device.device() else {
+        fail .Unsupported { message: "no Metal 4 GPU device available" }
+    }
+    D3d12Device.from_core(move core, false)
+}
+
+/// Wrap an existing `metal_core.device.Device`. When `owns_core` is `true`,
+/// `D3d12Device.destroy` closes `core` after releasing all child handles.
+pub fn D3d12Device.from_core(move core: metal_core.device.Device, owns_core: bool) -> D3d12Device needs { port_metal4.Metal4Ffi } {
+    let vp = ViewPool.new(core.dev)
+    D3d12Device {
+        core: .Some(move core)
+        owns_core
+        destroyed: false
+        removed_reason: S_OK
+        view_pool: vp
+        heaps: Table.new()
+        deferred_heaps: Map.new()
+        resources: Table.new()
+        fences: Table.new()
+        desc_heaps: Table.new()
+        swapchains: Table.new()
+        scalers: Table.new()
+        samplers: Map.new()
+        compiler: .None
+        va_index: []
+        tex_id_index: Map.new()
+        next_cpu_heap_base: SYNTHETIC_CPU_HEAP_START
+        next_placed_uid: 1
+        descriptor_gen: 1
+        live_heap_bytes: 0
+        live_cbuf_bytes: 0
+        live_ctex_bytes: 0
+        live_desc_heap_bytes: 0
+    }
+}
+
+/// Release all remaining Metal handles owned by `dev` and flush staged residency
+/// removals. Safe to call more than once.
+pub fn D3d12Device.destroy(mut dev: D3d12Device) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if dev.destroyed { return }
+    dev.destroyed = true
+    if dev.removed_reason == S_OK {
+        dev.removed_reason = DXGI_ERROR_DEVICE_REMOVED
+    }
+    let core_opt = std.mem.replace(mut dev.core, .None)
+
+    // 1. Swapchains (layer + pending drawable; back buffers follow in step 5).
+    let scs = dev.swapchains.drain_all()
+    for i in 0u64..scs.len() {
+        release_swapchain_handles(scs[i])
+    }
+
+    // 2. Spatial scalers.
+    let scls = dev.scalers.drain_all()
+    for i in 0u64..scls.len() {
+        let s = scls[i].mtl
+        port_metal4.release(s.handle())
+    }
+
+    // 3. Descriptor heaps.
+    let dhs = dev.desc_heaps.drain_all()
+    for i in 0u64..dhs.len() {
+        if dhs[i].gpu_buf is .Some(b) {
+            if core_opt is .Some(c) {
+                c.remove_resident(b.handle())
+            }
+            port_metal4.release(b.handle())
+        }
+    }
+    dev.live_desc_heap_bytes = 0
+
+    // 4. Device-owned sampler cache.
+    let skeys = dev.samplers.keys_view()
+    let shandles: Vec<port_metal4.SamplerState> = Vec.with_capacity(skeys.len())
+    for i in 0u64..skeys.len() {
+        if dev.samplers.lookup(skeys[i]) is .Some(smp) {
+            shandles.push(smp)
+        }
+    }
+    let empty_samplers: Map<SamplerKey, port_metal4.SamplerState> = Map.new()
+    dev.samplers = empty_samplers
+    for i in 0u64..shandles.len() {
+        port_metal4.release(shandles[i].handle())
+    }
+
+    // 5. Resources (cached views, view-pool slots, backing buffers/textures).
+    let res_list = dev.resources.drain_all()
+    for i in 0u64..res_list.len() {
+        let r = res_list[i].clone_handles_for_destroy()
+        for j in 0u64..r.pooled_slots.len() {
+            dev.view_pool.release_slot(r.pooled_slots[j])
+        }
+        for j in 0u64..r.view_handles.len() {
+            port_metal4.release(r.view_handles[j])
+        }
+        if !r.backing_handle.is_null() {
+            if r.explicit_resident {
+                if core_opt is .Some(c) {
+                    c.remove_resident(r.backing_handle)
+                }
+            }
+            port_metal4.release(r.backing_handle)
+        }
+    }
+    dev.live_cbuf_bytes = 0
+    dev.live_ctex_bytes = 0
+    let empty_va: Vec<BufferVaEntry> = []
+    dev.va_index = empty_va
+    let empty_tex_ids: Map<u64, ResourceId> = Map.new()
+    dev.tex_id_index = empty_tex_ids
+
+    // 6. Live heaps and deferred heaps still retained for placed resources.
+    let heap_list = dev.heaps.drain_all()
+    for i in 0u64..heap_list.len() {
+        let h = heap_list[i].mtl.handle()
+        if core_opt is .Some(c) {
+            c.remove_resident(h)
+        }
+        port_metal4.release(h)
+    }
+    let dkeys = dev.deferred_heaps.keys_view()
+    let dheaps: Vec<DeferredHeap> = Vec.with_capacity(dkeys.len())
+    for i in 0u64..dkeys.len() {
+        if dev.deferred_heaps.lookup(dkeys[i]) is .Some(dh) {
+            dheaps.push(dh)
+        }
+    }
+    let empty_def: Map<u64, DeferredHeap> = Map.new()
+    dev.deferred_heaps = empty_def
+    for i in 0u64..dheaps.len() {
+        let h = dheaps[i].mtl.handle()
+        if core_opt is .Some(c) {
+            c.remove_resident(h)
+        }
+        port_metal4.release(h)
+    }
+    dev.live_heap_bytes = 0
+
+    // 7. Fences.
+    let fence_list = dev.fences.drain_all()
+    for i in 0u64..fence_list.len() {
+        let ev = fence_list[i].inner
+        metal_core.sync.SharedEvent.close(move ev)
+    }
+
+    // 8. View pool chunks & lazily created MTL4Compiler.
+    dev.view_pool.close()
+    if std.mem.replace(mut dev.compiler, .None) is .Some(comp) {
+        port_metal4.release(comp.handle())
+    }
+
+    // 9. Flush staged residency removals so retained allocations drop now.
+    if core_opt is .Some(c) {
+        c.commit_residency()
+        if dev.owns_core {
+            metal_core.device.Device.close(move c)
+        }
+    }
+}
+
+pub fn D3d12Device.is_destroyed(dev: D3d12Device) -> bool {
+    dev.destroyed
+}
+
+pub fn D3d12Device.device_removed_reason(dev: D3d12Device) -> u32 {
+    dev.removed_reason
+}
+
+/// Mark `dev` removed with `reason` (defaults to `DXGI_ERROR_DEVICE_REMOVED` if `S_OK`)
+/// and wake all live fences with `u64.MAX` so CPU waiters unblock immediately.
+pub fn D3d12Device.mark_device_removed(mut dev: D3d12Device, reason: u32) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    dev.removed_reason = if reason == S_OK { DXGI_ERROR_DEVICE_REMOVED } else { reason }
+    for i in 0u64..dev.fences.slots.len() {
+        if dev.fences.slots[i].value is .Some(f) {
+            f.inner.signal_cpu(std.u64.MAX)
+        }
+    }
+}
+
+priv fn D3d12Device.require_core(dev: D3d12Device) -> view metal_core.device.Device from { dev } fails { D3d12Error } {
+    if dev.destroyed || dev.removed_reason != S_OK {
+        fail .DeviceRemoved { message: "D3d12Device has been destroyed or removed" }
+    }
+    match dev.core {
+        .Some(c) => c
+        .None => fail .DeviceRemoved { message: "D3d12Device has been destroyed" }
+    }
+}
+
+priv fn D3d12Device.require_mtl(dev: D3d12Device) -> port_metal4.Device fails { D3d12Error } {
+    dev.require_core()?.dev
+}
+
+pub fn D3d12Device.core(dev: D3d12Device) -> view metal_core.device.Device from { dev } fails { D3d12Error } {
+    dev.require_core()?
+}
+
+pub fn D3d12Device.mtl_device(dev: D3d12Device) -> port_metal4.Device fails { D3d12Error } {
+    dev.require_mtl()?
+}
+
+pub fn D3d12Device.name(dev: D3d12Device) -> str fails { D3d12Error } {
+    dev.require_core()?.name.clone()
+}
+
+pub fn D3d12Device.unified_memory(dev: D3d12Device) -> bool fails { D3d12Error } {
+    dev.require_core()?.unified_memory
+}
+
+pub fn D3d12Device.apple_gpu_family(dev: D3d12Device) -> u32 fails { D3d12Error } {
+    dev.require_core()?.apple_gpu_family
+}
+
+pub fn D3d12Device.shader_validation(dev: D3d12Device) -> bool fails { D3d12Error } {
+    dev.require_core()?.shader_validation
+}
+
+pub fn D3d12Device.supports_tex_view_pool(dev: D3d12Device) -> bool {
+    dev.view_pool.is_supported()
+}
+
+/// Disable `MTLTextureViewPool` allocation on `dev`, forcing fallback retained
+/// `MTLTexture` views (primarily for testing or diagnostic parity checks).
+pub fn D3d12Device.disable_view_pool(mut dev: D3d12Device) {
+    dev.view_pool.set_disabled()
+}
+
+pub fn D3d12Device.supports_spatial_scaler(dev: D3d12Device) -> bool needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    SpatialScaler.supports_spatial(dev.require_mtl()?)
+}
+
+pub fn D3d12Device.supports_float32_filtering(dev: D3d12Device) -> bool needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    dev.require_mtl()?.supports_float32_filtering()
+}
+
+pub fn D3d12Device.supports_bc_compression(dev: D3d12Device) -> bool needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    dev.require_mtl()?.supports_bc_compression()
+}
+
+pub fn D3d12Device.max_buffer_length(dev: D3d12Device) -> u64 needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    dev.require_mtl()?.max_buffer_length()
+}
+
+pub fn D3d12Device.min_tex_buf_align(dev: D3d12Device, mtl_format: u32) -> u64 needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    dev.require_mtl()?.min_tex_buf_align(mtl_format)
+}
+
+pub fn D3d12Device.min_linear_tex_align(dev: D3d12Device, mtl_format: u32) -> u64 needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    dev.require_mtl()?.min_linear_tex_align(mtl_format)
+}
+
+/// Stable non-zero 16-bit PCI-style device ID derived from FNV-1a of the device name.
+@overflow(wrap)
+pub fn D3d12Device.pci_device_id(dev: D3d12Device) -> u32 fails { D3d12Error } {
+    let bytes = std.bytes.of_str(dev.require_core()?.name)
+    let h: u32 = 0x811C_9DC5u32
+    for i in 0u64..bytes.len() {
+        h ^= bytes[i].to_u32()
+        h *= 0x0100_0193u32
+    }
+    let id = (h ^ (h >> 16)) & 0xFFFFu32
+    if id == 0 { 1 } else { id }
+}
+
+pub fn D3d12Device.descriptor_gen(dev: D3d12Device) -> u64 {
+    dev.descriptor_gen
+}
+
+pub fn D3d12Device.view_pool_stats(dev: D3d12Device) -> ViewPoolStats {
+    dev.view_pool.stats()
+}
+
+pub fn D3d12Device.stats(dev: D3d12Device) -> D3d12DeviceStats {
+    D3d12DeviceStats {
+        heaps: dev.heaps.live
+        resources: dev.resources.live
+        fences: dev.fences.live
+        desc_heaps: dev.desc_heaps.live
+        swapchains: dev.swapchains.live
+        scalers: dev.scalers.live
+        cached_samplers: dev.samplers.len()
+        deferred_heaps: dev.deferred_heaps.len()
+        live_heap_bytes: dev.live_heap_bytes
+        live_committed_buffer_bytes: dev.live_cbuf_bytes
+        live_committed_texture_bytes: dev.live_ctex_bytes
+        live_desc_heap_bytes: dev.live_desc_heap_bytes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Staged residency forwarding (backed by `metal_core.device.StagedResidency`)
+// ---------------------------------------------------------------------------
+
+pub fn D3d12Device.add_resident(dev: D3d12Device, alloc: port_metal4.MtlHandle) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.require_core()?.add_resident(alloc)
+}
+
+pub fn D3d12Device.remove_resident(dev: D3d12Device, alloc: port_metal4.MtlHandle) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.require_core()?.remove_resident(alloc)
+}
+
+pub fn D3d12Device.commit_residency(dev: D3d12Device) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.require_core()?.commit_residency()
+}
+
+pub fn D3d12Device.commit_residency_adds(dev: D3d12Device) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.require_core()?.commit_residency_adds()
+}
+
+pub fn D3d12Device.attach_residency(dev: D3d12Device, queue: port_metal4.CommandQueue) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.require_core()?.attach_residency(queue)
+}
+
+pub fn D3d12Device.residency_snapshot(dev: D3d12Device) -> metal_core.device.ResidencySnapshot fails { D3d12Error } {
+    dev.require_core()?.residency_snapshot()
+}
+
+// ---------------------------------------------------------------------------
+// Allocation info & copyable footprints
+// ---------------------------------------------------------------------------
+
+/// `GetResourceAllocationInfo` for a single descriptor, backed by Metal 4's
+/// `heapBufferSizeAndAlignWithLength` / `heapTextureSizeAndAlignWithDescriptor`.
+pub fn D3d12Device.get_resource_allocation_info(
+    dev: D3d12Device,
+    desc: d3d12_types.ResourceDesc,
+) -> ResourceAllocationInfo needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let mtl = dev.require_mtl()?
+    query_resource_allocation_info(mtl, desc)?
+}
+
+/// `GetResourceAllocationInfo2` for a batch of descriptors, returning the combined
+/// `(total_info, per_resource_info1)`.
+pub fn D3d12Device.get_resource_allocation_info_batch(
+    dev: D3d12Device,
+    descs: [d3d12_types.ResourceDesc],
+) -> (ResourceAllocationInfo, Vec<d3d12_types.AllocationInfo1>) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let mtl = dev.require_mtl()?
+    if descs.is_empty() {
+        return (ResourceAllocationInfo { size_in_bytes: 0, alignment: DEFAULT_ALIGNMENT }, [])
+    }
+    let out: Vec<d3d12_types.AllocationInfo1> = Vec.with_capacity(descs.len())
+    let offset: u64 = 0
+    let max_align: u64 = 0
+    for i in 0u64..descs.len() {
+        let info = query_resource_allocation_info(mtl, descs[i])?
+        offset = align_up_u64(offset, info.alignment, "allocation info batch offset")?
+        out.push(d3d12_types.AllocationInfo1 {
+            offset
+            alignment: info.alignment
+            size_in_bytes: info.size_in_bytes
+        })
+        offset = checked_add_u64(offset, info.size_in_bytes, "allocation info batch total")?
+        max_align = std.num.max(max_align, info.alignment)
+    }
+    let total = align_up_u64(offset, max_align, "allocation info batch tail")?
+    (ResourceAllocationInfo { size_in_bytes: total, alignment: max_align }, out)
+}
+
+/// `GetCopyableFootprints` forwarding to `d3d12_types.copyable_footprints`.
+pub fn get_copyable_footprints(
+    desc: d3d12_types.ResourceDesc,
+    first_subresource: u32,
+    num_subresources: u32,
+    base_offset: u64,
+) -> (Vec<d3d12_types.SubresourceLayout>, u64) fails { D3d12Error } {
+    try { d3d12_types.copyable_footprints(desc, first_subresource, num_subresources, base_offset)? } catch {
+        e => fail err_from_type(e)
+    }
+}
+
+/// `GetDescriptorHandleIncrementSize` (24 bytes for `CBV_SRV_UAV` / `SAMPLER`,
+/// 32 bytes for `RTV` / `DSV`).
+pub fn get_descriptor_handle_increment_size(heap_type: u32) -> u32 fails { D3d12Error } {
+    descriptor_increment_size(heap_type)?
+}
+
+// ---------------------------------------------------------------------------
+// Internal handle-lookup helpers & VA / texture-ID registries
+// ---------------------------------------------------------------------------
+
+priv fn D3d12Device.take_heap(mut dev: D3d12Device, id: HeapId) -> Heap fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(h) = dev.heaps.take(id.index, id.generation) else {
+        fail .StaleHandle { kind: "HeapId", raw: id.to_raw() }
+    }
+    h
+}
+
+priv fn D3d12Device.take_resource(mut dev: D3d12Device, id: ResourceId) -> Resource fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(r) = dev.resources.take(id.index, id.generation) else {
+        fail .StaleHandle { kind: "ResourceId", raw: id.to_raw() }
+    }
+    r
+}
+
+priv fn D3d12Device.take_fence(mut dev: D3d12Device, id: FenceId) -> Fence fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(f) = dev.fences.take(id.index, id.generation) else {
+        fail .StaleHandle { kind: "FenceId", raw: id.to_raw() }
+    }
+    f
+}
+
+priv fn D3d12Device.take_desc_heap(mut dev: D3d12Device, id: DescHeapId) -> DescriptorHeap fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(h) = dev.desc_heaps.take(id.index, id.generation) else {
+        fail .StaleHandle { kind: "DescHeapId", raw: id.to_raw() }
+    }
+    h
+}
+
+priv fn D3d12Device.take_swapchain(mut dev: D3d12Device, id: SwapchainId) -> Swapchain fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(sc) = dev.swapchains.take(id.index, id.generation) else {
+        fail .StaleHandle { kind: "SwapchainId", raw: id.to_raw() }
+    }
+    sc
+}
+
+priv fn D3d12Device.take_scaler(mut dev: D3d12Device, id: ScalerId) -> SpatialScaler fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(s) = dev.scalers.take(id.index, id.generation) else {
+        fail .StaleHandle { kind: "ScalerId", raw: id.to_raw() }
+    }
+    s
+}
+
+priv fn D3d12Device.register_buffer_va(mut dev: D3d12Device, start: u64, len: u64, id: ResourceId) {
+    if start == 0 || len == 0 { return }
+    let end = std.u64.saturating_add(start, len)
+    dev.va_index.push(BufferVaEntry { start, end, resource: id })
+}
+
+priv fn D3d12Device.unregister_buffer_va(mut dev: D3d12Device, start: u64, id: ResourceId) {
+    if start == 0 { return }
+    let i: u64 = 0
+    while i < dev.va_index.len() {
+        let e = dev.va_index[i]
+        if e.start == start && e.resource == id {
+            match (try dev.va_index.swap_remove(i)) {
+                .Ok(_) => return
+                .Err(_) => return
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn D3d12Device.register_tex_id(mut dev: D3d12Device, tex_id: u64, id: ResourceId) {
+    if tex_id != 0 {
+        dev.tex_id_index.insert(tex_id, id)
+    }
+}
+
+priv fn D3d12Device.unregister_tex_id(mut dev: D3d12Device, tex_id: u64) {
+    if tex_id != 0 {
+        let _ = dev.tex_id_index.remove(tex_id)
+    }
+}
+
+/// Resolve all live buffers whose `[gpu_va, gpu_va + width)` contains `gpu_va`
+/// (more than one entry is possible for overlapping placed buffers).
+pub fn D3d12Device.resolve_buffer_va(dev: D3d12Device, gpu_va: u64) -> Vec<BufferVaEntry> {
+    let out: Vec<BufferVaEntry> = []
+    if gpu_va == 0 { return out }
+    for i in 0u64..dev.va_index.len() {
+        let e = dev.va_index[i]
+        if gpu_va >= e.start && gpu_va < e.end {
+            out.push(e)
+        }
+    }
+    out
+}
+
+/// Resolve a Metal texture or pooled-view `MTLResourceID` back to its owning `ResourceId`.
+pub fn D3d12Device.resolve_texture_id(dev: D3d12Device, mtl_resource_id: u64) -> Option<ResourceId> {
+    if mtl_resource_id == 0 { return .None }
+    dev.tex_id_index.lookup(mtl_resource_id)
+}
+
+priv fn D3d12Device.release_deferred_heap_ref(mut dev: D3d12Device, heap_raw: u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if heap_raw == 0 { return }
+    let .Some(dh) = dev.deferred_heaps.lookup(heap_raw) else { return }
+    if dh.refs > 1 {
+        dev.deferred_heaps.insert(heap_raw, DeferredHeap { mtl: dh.mtl, alloc_bytes: dh.alloc_bytes, refs: dh.refs - 1 })
+        return
+    }
+    let _ = dev.deferred_heaps.remove(heap_raw)
+    dev.live_heap_bytes = std.u64.saturating_sub(dev.live_heap_bytes, dh.alloc_bytes)
+    if dev.core is .Some(c) {
+        c.remove_resident(dh.mtl.handle())
+    }
+    port_metal4.release(dh.mtl.handle())
+}
+
+// ---------------------------------------------------------------------------
+// Heap lookup / create / destroy
+// ---------------------------------------------------------------------------
+
+/// Borrow an owned `Heap` by generational ID.
+pub fn D3d12Device.get_heap(dev: D3d12Device, id: HeapId) -> view Heap from { dev } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    dev.heaps.get_view(id.index, id.generation, "HeapId")?
+}
+
+/// `CreateHeap`: allocate a placement `MTLHeap` and register it for residency.
+pub fn D3d12Device.create_heap(
+    mut dev: D3d12Device,
+    desc: d3d12_types.HeapDesc,
+    label: str,
+) -> HeapId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let (mtl, unified) = {
+        let c = dev.require_core()?
+        (c.dev, c.unified_memory)
+    }
+    let heap = Heap.new(mtl, desc, unified, label)?
+    let handle = heap.mtl.handle()
+    let alloc_bytes = heap.alloc_bytes
+    let inserted = try dev.heaps.insert(move heap)
+    match inserted {
+        .Ok((idx, gen)) => {
+            dev.live_heap_bytes = std.u64.saturating_add(dev.live_heap_bytes, alloc_bytes)
+            if dev.core is .Some(c) {
+                c.add_resident(handle)
+            }
+            HeapId.from_parts(idx, gen)
+        }
+        .Err(e) => {
+            port_metal4.release(handle)
+            fail e
+        }
+    }
+}
+
+/// Destroy `HeapId`. If placed resources are still live on this heap, `id` becomes
+/// stale immediately while the underlying `MTLHeap` stays retained and resident until
+/// the last placed resource is destroyed (matching D3D12 `ID3D12Heap` lifetime rules).
+pub fn D3d12Device.destroy_heap(mut dev: D3d12Device, id: HeapId) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(h) = dev.heaps.remove(id.index, id.generation) else {
+        fail .StaleHandle { kind: "HeapId", raw: id.to_raw() }
+    }
+    if h.placed_count > 0 {
+        let raw = h.mtl.handle().bits()
+        dev.deferred_heaps.insert(raw, DeferredHeap { mtl: h.mtl, alloc_bytes: h.alloc_bytes, refs: h.placed_count })
+        return
+    }
+    dev.live_heap_bytes = std.u64.saturating_sub(dev.live_heap_bytes, h.alloc_bytes)
+    if dev.core is .Some(c) {
+        c.remove_resident(h.mtl.handle())
+    }
+    port_metal4.release(h.mtl.handle())
+}
+
+// ---------------------------------------------------------------------------
+// Fence lookup / create / destroy
+// ---------------------------------------------------------------------------
+
+/// Borrow an owned `Fence` by generational ID.
+pub fn D3d12Device.get_fence(dev: D3d12Device, id: FenceId) -> view Fence from { dev } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    dev.fences.get_view(id.index, id.generation, "FenceId")?
+}
+
+/// `CreateFence` backed by `metal_core.sync.SharedEvent`.
+pub fn D3d12Device.create_fence(
+    mut dev: D3d12Device,
+    initial_value: u64,
+    flags: u32,
+) -> FenceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let mtl = dev.require_mtl()?
+    let fence = Fence.new(mtl, initial_value, flags)?
+    let ev_copy = fence.inner
+    let inserted = try dev.fences.insert(move fence)
+    match inserted {
+        .Ok((idx, gen)) => FenceId.from_parts(idx, gen)
+        .Err(e) => {
+            metal_core.sync.SharedEvent.close(move ev_copy)
+            fail e
+        }
+    }
+}
+
+/// Destroy `FenceId` and release its `SharedEvent`.
+pub fn D3d12Device.destroy_fence(mut dev: D3d12Device, id: FenceId) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(f) = dev.fences.remove(id.index, id.generation) else {
+        fail .StaleHandle { kind: "FenceId", raw: id.to_raw() }
+    }
+    f.close()
+}
+
+pub fn D3d12Device.fence_completed_value(dev: D3d12Device, id: FenceId) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.get_fence(id)?.completed_value()
+}
+
+pub fn D3d12Device.fence_signal_cpu(dev: D3d12Device, id: FenceId, value: u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.get_fence(id)?.signal_cpu(value)?
+}
+
+pub fn D3d12Device.fence_wait_ms(dev: D3d12Device, id: FenceId, value: u64, timeout_ms: u64) -> port_metal4.WaitStatus needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.get_fence(id)?.wait_ms(value, timeout_ms)?
+}
+
+pub fn D3d12Device.fence_wait_forever(dev: D3d12Device, id: FenceId, value: u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.get_fence(id)?.wait_forever(value)?
+}
+
+pub fn D3d12Device.fence_set_event_on_completion(
+    dev: D3d12Device,
+    id: FenceId,
+    value: u64,
+) -> Option<metal_core.sync.CompletionWaiter> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.get_fence(id)?.set_event_on_completion(value)?
+}
+
+// ---------------------------------------------------------------------------
+// Resource lookup / create / destroy
+// ---------------------------------------------------------------------------
+
+/// Borrow an owned `Resource` by generational ID.
+pub fn D3d12Device.get_resource(dev: D3d12Device, id: ResourceId) -> view Resource from { dev } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    dev.resources.get_view(id.index, id.generation, "ResourceId")?
+}
+
+/// `CreateCommittedResource` with optional extra `MTLTextureUsage` flags and clear value.
+pub fn D3d12Device.create_committed_resource(
+    mut dev: D3d12Device,
+    heap_props: d3d12_types.HeapProperties,
+    heap_flags: u32,
+    desc: d3d12_types.ResourceDesc,
+    initial_state: u32,
+    clear_value: Option<d3d12_types.ClearValue>,
+    label: str,
+) -> ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    dev.create_committed_resource_with_usage(heap_props, heap_flags, desc, initial_state, clear_value, 0, label)?
+}
+
+/// `CreateCommittedResource` allowing callers (e.g. swapchain back buffers) to add
+/// extra `MTLTextureUsage` bits such as `TEXTURE_USAGE_PIXEL_FORMAT_VIEW`.
+pub fn D3d12Device.create_committed_resource_with_usage(
+    mut dev: D3d12Device,
+    heap_props: d3d12_types.HeapProperties,
+    heap_flags: u32,
+    desc: d3d12_types.ResourceDesc,
+    initial_state: u32,
+    clear_value: Option<d3d12_types.ClearValue>,
+    extra_usage: u32,
+    label: str,
+) -> ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    validate_committed_heap_flags(heap_flags, desc)?
+    let (mtl, unified) = {
+        let c = dev.require_core()?
+        (c.dev, c.unified_memory)
+    }
+    let res = Resource.new_committed(mtl, heap_props, desc, initial_state, clear_value, unified, extra_usage, label)?
+    dev.finish_insert_resource(move res)?
+}
+
+/// `CreatePlacedResource`: sub-allocate a buffer or texture from `heap_id` at `heap_offset`.
+pub fn D3d12Device.create_placed_resource(
+    mut dev: D3d12Device,
+    heap_id: HeapId,
+    heap_offset: u64,
+    desc: d3d12_types.ResourceDesc,
+    initial_state: u32,
+    clear_value: Option<d3d12_types.ClearValue>,
+    label: str,
+) -> ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let (mtl, shader_val) = {
+        let c = dev.require_core()?
+        (c.dev, c.shader_validation)
+    }
+    let heap = dev.take_heap(heap_id)?
+    let uid = dev.next_placed_uid
+    dev.next_placed_uid = std.u64.saturating_add(dev.next_placed_uid, 1)
+    let created = try Resource.new_placed(mtl, heap, heap_id, heap_offset, desc, initial_state, clear_value, shader_val, uid, label)
+    match created {
+        .Ok(res) => {
+            let aliased = heap.register_placed_span(uid, heap_offset, res.placed_size)
+            res.may_alias_placed = aliased
+            heap.placed_count += 1
+            let overlapping_uids = if aliased { heap.overlapping_uids(uid, heap_offset, res.placed_size) } else { [] }
+            dev.heaps.put_back(heap_id.index, move heap)
+            let inserted = try dev.finish_insert_resource(move res)
+            match inserted {
+                .Ok(rid) => {
+                    if !overlapping_uids.is_empty() {
+                        dev.mark_placed_aliases(heap_id, overlapping_uids)
+                    }
+                    rid
+                }
+                .Err(e) => {
+                    if dev.heaps.take(heap_id.index, heap_id.generation) is .Some(h2) {
+                        h2.unregister_placed_span(uid)
+                        h2.placed_count = std.u64.saturating_sub(h2.placed_count, 1)
+                        dev.heaps.put_back(heap_id.index, move h2)
+                    }
+                    fail e
+                }
+            }
+        }
+        .Err(e) => {
+            dev.heaps.put_back(heap_id.index, move heap)
+            fail e
+        }
+    }
+}
+
+priv fn D3d12Device.mark_placed_aliases(mut dev: D3d12Device, heap_id: HeapId, uids: [u64]) {
+    for i in 0u64..dev.resources.slots.len() {
+        let should_mark = if dev.resources.slots[i].value is .Some(r) {
+            if r.placed_heap_id is .Some(hid) && hid == heap_id {
+                let found = for j in 0u64..uids.len() {
+                    if r.placed_uid == uids[j] { break true }
+                } else {
+                    false
+                }
+                found
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if should_mark {
+            if std.mem.replace(mut dev.resources.slots[i].value, .None) is .Some(r) {
+                r.may_alias_placed = true
+                dev.resources.slots[i].value = .Some(move r)
+            }
+        }
+    }
+}
+
+priv fn D3d12Device.finish_insert_resource(mut dev: D3d12Device, move res: Resource) -> ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let is_buf = res.desc.is_buffer()
+    let gpu_va = res.gpu_va
+    let width = res.desc.width
+    let cbytes = res.committed_bytes
+    let explicit_res = res.explicit_resident
+    let alloc = res.allocation_handle()
+    let base_tex_id = res.base_texture_resource_id()
+    let inserted = try dev.resources.insert(move res)
+    match inserted {
+        .Ok((idx, gen)) => {
+            let rid = ResourceId.from_parts(idx, gen)
+            if is_buf {
+                dev.live_cbuf_bytes = std.u64.saturating_add(dev.live_cbuf_bytes, cbytes)
+                dev.register_buffer_va(gpu_va, width, rid)
+            } else {
+                dev.live_ctex_bytes = std.u64.saturating_add(dev.live_ctex_bytes, cbytes)
+                dev.register_tex_id(base_tex_id, rid)
+            }
+            if explicit_res && !alloc.is_null() {
+                if dev.core is .Some(c) {
+                    c.add_resident(alloc)
+                }
+            }
+            rid
+        }
+        .Err(e) => {
+            port_metal4.release(alloc)
+            fail e
+        }
+    }
+}
+
+priv fn D3d12Device.release_resource_slot(mut dev: D3d12Device, id: ResourceId) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(r) = dev.resources.remove(id.index, id.generation) else {
+        return false
+    }
+    let cleanup = r.clone_handles_for_destroy()
+    if r.desc.is_buffer() {
+        dev.live_cbuf_bytes = std.u64.saturating_sub(dev.live_cbuf_bytes, r.committed_bytes)
+        dev.unregister_buffer_va(r.gpu_va, id)
+    } else {
+        dev.live_ctex_bytes = std.u64.saturating_sub(dev.live_ctex_bytes, r.committed_bytes)
+        dev.unregister_tex_id(cleanup.base_tex_id)
+    }
+    for i in 0u64..cleanup.pooled_tex_ids.len() {
+        dev.unregister_tex_id(cleanup.pooled_tex_ids[i])
+    }
+    for i in 0u64..cleanup.pooled_slots.len() {
+        dev.view_pool.release_slot(cleanup.pooled_slots[i])
+    }
+    for i in 0u64..cleanup.view_tex_ids.len() {
+        dev.unregister_tex_id(cleanup.view_tex_ids[i])
+    }
+    for i in 0u64..cleanup.view_handles.len() {
+        port_metal4.release(cleanup.view_handles[i])
+    }
+    if !cleanup.backing_handle.is_null() {
+        if cleanup.explicit_resident {
+            if dev.core is .Some(c) {
+                c.remove_resident(cleanup.backing_handle)
+            }
+        }
+        port_metal4.release(cleanup.backing_handle)
+    }
+    if r.placed_heap_id is .Some(hid) {
+        if dev.heaps.take(hid.index, hid.generation) is .Some(h) {
+            h.unregister_placed_span(r.placed_uid)
+            h.placed_count = std.u64.saturating_sub(h.placed_count, 1)
+            dev.heaps.put_back(hid.index, move h)
+        } else {
+            dev.release_deferred_heap_ref(r.placed_heap_raw)
+        }
+    }
+    true
+}
+
+/// Destroy `ResourceId`, recycling any pooled views, releasing cached fallback views
+/// and the backing Metal object, and unregistering from VA/texture-ID indexes.
+pub fn D3d12Device.destroy_resource(mut dev: D3d12Device, id: ResourceId) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    if !dev.release_resource_slot(id) {
+        fail .StaleHandle { kind: "ResourceId", raw: id.to_raw() }
+    }
+}
+
+pub fn D3d12Device.map_resource(mut dev: D3d12Device, id: ResourceId, subresource: u32) -> u64 fails { D3d12Error } {
+    let r = dev.take_resource(id)?
+    let out = try r.map(subresource)
+    dev.resources.put_back(id.index, move r)
+    match out { .Ok(ptr) => ptr, .Err(e) => fail e }
+}
+
+pub fn D3d12Device.unmap_resource(mut dev: D3d12Device, id: ResourceId, subresource: u32) fails { D3d12Error } {
+    let r = dev.take_resource(id)?
+    let out = try r.unmap(subresource)
+    dev.resources.put_back(id.index, move r)
+    match out { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+pub fn D3d12Device.write_buffer(dev: D3d12Device, id: ResourceId, offset: u64, src: [u8]) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    dev.get_resource(id)?.write_buffer(offset, src)?
+}
+
+pub fn D3d12Device.read_buffer(dev: D3d12Device, id: ResourceId, offset: u64, mut dst: [u8]) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    dev.get_resource(id)?.read_buffer(offset, mut dst)?
+}
+
+pub fn D3d12Device.write_subresource(
+    dev: D3d12Device,
+    id: ResourceId,
+    subresource: u32,
+    dst_box: Option<SubresourceBox>,
+    src: [u8],
+    src_row_pitch: u64,
+    src_depth_pitch: u64,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    dev.get_resource(id)?.write_subresource(subresource, dst_box, src, src_row_pitch, src_depth_pitch)?
+}
+
+pub fn D3d12Device.read_subresource(
+    dev: D3d12Device,
+    id: ResourceId,
+    subresource: u32,
+    src_box: Option<SubresourceBox>,
+    mut dst: [u8],
+    dst_row_pitch: u64,
+    dst_depth_pitch: u64,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    dev.get_resource(id)?.read_subresource(subresource, src_box, mut dst, dst_row_pitch, dst_depth_pitch)?
+}
+
+pub fn D3d12Device.resource_state(dev: D3d12Device, id: ResourceId, subresource: u32) -> u32 fails { D3d12Error } {
+    dev.get_resource(id)?.subresource_state(subresource)?
+}
+
+pub fn D3d12Device.set_resource_state(mut dev: D3d12Device, id: ResourceId, subresource: u32, state: u32) fails { D3d12Error } {
+    let r = dev.take_resource(id)?
+    let out = try r.set_subresource_state(subresource, state)
+    dev.resources.put_back(id.index, move r)
+    match out { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+pub fn D3d12Device.transition_resource_state(
+    mut dev: D3d12Device,
+    id: ResourceId,
+    subresource: u32,
+    state_before: u32,
+    state_after: u32,
+) fails { D3d12Error } {
+    let r = dev.take_resource(id)?
+    let out = try r.transition_subresource_state(subresource, state_before, state_after)
+    dev.resources.put_back(id.index, move r)
+    match out { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+// ---------------------------------------------------------------------------
+// DescriptorHeap lookup / create / destroy
+// ---------------------------------------------------------------------------
+
+/// Borrow an owned `DescriptorHeap` by generational ID.
+pub fn D3d12Device.get_desc_heap(dev: D3d12Device, id: DescHeapId) -> view DescriptorHeap from { dev } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    dev.desc_heaps.get_view(id.index, id.generation, "DescHeapId")?
+}
+
+/// `CreateDescriptorHeap`. Shader-visible `CBV_SRV_UAV` and `SAMPLER` heaps are backed
+/// by a zero-initialized, resident `StorageModeShared` `MTLBuffer`; non-shader-visible
+/// and `RTV`/`DSV` heaps live in host memory with unique synthetic CPU handle bases.
+pub fn D3d12Device.create_descriptor_heap(
+    mut dev: D3d12Device,
+    desc: d3d12_types.DescriptorHeapDesc,
+    label: str,
+) -> DescHeapId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let mtl = dev.require_mtl()?
+    let (heap, next_base) = DescriptorHeap.new(mtl, desc, dev.next_cpu_heap_base, label)?
+    let gpu_buf = heap.gpu_buf
+    let gpu_bytes = heap.gpu_bytes
+    let is_sv = heap.shader_visible
+    let inserted = try dev.desc_heaps.insert(move heap)
+    match inserted {
+        .Ok((idx, gen)) => {
+            if !is_sv {
+                dev.next_cpu_heap_base = next_base
+            }
+            if gpu_buf is .Some(b) {
+                dev.live_desc_heap_bytes = std.u64.saturating_add(dev.live_desc_heap_bytes, gpu_bytes)
+                if dev.core is .Some(c) {
+                    c.add_resident(b.handle())
+                }
+                dev.descriptor_gen = std.u64.wrapping_add(dev.descriptor_gen, 1)
+            }
+            DescHeapId.from_parts(idx, gen)
+        }
+        .Err(e) => {
+            if gpu_buf is .Some(b) {
+                port_metal4.release(b.handle())
+            }
+            fail e
+        }
+    }
+}
+
+/// Destroy `DescHeapId` and release its backing `MTLBuffer` if shader-visible.
+pub fn D3d12Device.destroy_descriptor_heap(mut dev: D3d12Device, id: DescHeapId) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(h) = dev.desc_heaps.remove(id.index, id.generation) else {
+        fail .StaleHandle { kind: "DescHeapId", raw: id.to_raw() }
+    }
+    if h.gpu_buf is .Some(b) {
+        dev.live_desc_heap_bytes = std.u64.saturating_sub(dev.live_desc_heap_bytes, h.gpu_bytes)
+        if dev.core is .Some(c) {
+            c.remove_resident(b.handle())
+        }
+        port_metal4.release(b.handle())
+        dev.descriptor_gen = std.u64.wrapping_add(dev.descriptor_gen, 1)
+    }
+}
+
+priv fn D3d12Device.resolve_cpu_handle(
+    dev: D3d12Device,
+    handle: CpuDescriptorHandle,
+    expected_kind: Option<u32>,
+) -> (DescHeapId, u32) fails { D3d12Error } {
+    let _ = dev.require_core()?
+    if handle.ptr == 0 {
+        fail .InvalidPointer { message: "null CPU descriptor handle" }
+    }
+    for i in 0u64..dev.desc_heaps.slots.len() {
+        let gen = dev.desc_heaps.slots[i].generation
+        if gen == 0 { continue }
+        if dev.desc_heaps.slots[i].value is .Some(h) {
+            if handle.ptr >= h.cpu_base && handle.ptr - h.cpu_base < h.byte_len {
+                let rel = handle.ptr - h.cpu_base
+                let inc = h.increment_size.to_u64()
+                if rel % inc != 0 {
+                    fail .InvalidArg { message: "CPU descriptor handle is misaligned to increment size $inc" }
+                }
+                if expected_kind is .Some(ek) && h.kind != ek {
+                    fail .InvalidArg { message: "descriptor heap type mismatch (expected $ek, got ${h.kind})" }
+                }
+                return (DescHeapId.from_parts(i.to_u32(), gen), (rel / inc).to_u32())
+            }
+        }
+    }
+    fail .OutOfBounds { message: "CPU descriptor handle does not refer to any live DescriptorHeap slot" }
+}
+
+/// Resolve a shader-visible descriptor heap GPU address to `(DescHeapId, slot_index)`.
+pub fn D3d12Device.resolve_gpu_descriptor_handle(
+    dev: D3d12Device,
+    handle: GpuDescriptorHandle,
+) -> Option<(DescHeapId, u32)> {
+    if handle.ptr == 0 { return .None }
+    for i in 0u64..dev.desc_heaps.slots.len() {
+        let gen = dev.desc_heaps.slots[i].generation
+        if gen == 0 { continue }
+        if dev.desc_heaps.slots[i].value is .Some(h) {
+            if h.shader_visible && h.gpu_base != 0 && handle.ptr >= h.gpu_base && handle.ptr - h.gpu_base < h.byte_len {
+                let rel = handle.ptr - h.gpu_base
+                let inc = h.increment_size.to_u64()
+                if rel % inc == 0 {
+                    return .Some((DescHeapId.from_parts(i.to_u32(), gen), (rel / inc).to_u32()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Read the 24-byte `dxbc_core.DescriptorTableEntry` stored at a `CBV_SRV_UAV` or `SAMPLER` CPU handle.
+pub fn D3d12Device.read_descriptor_entry(
+    dev: D3d12Device,
+    handle: CpuDescriptorHandle,
+) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let (hid, idx) = dev.resolve_cpu_handle(handle, .None)?
+    dev.get_desc_heap(hid)?.read_table_entry(idx)?
+}
+
+/// Read the 32-byte `TargetView` stored at an `RTV` or `DSV` CPU handle.
+pub fn D3d12Device.read_target_view(
+    dev: D3d12Device,
+    handle: CpuDescriptorHandle,
+) -> TargetView fails { D3d12Error } {
+    let (hid, idx) = dev.resolve_cpu_handle(handle, .None)?
+    dev.get_desc_heap(hid)?.read_target_view(idx)?
+}
+
+// ---------------------------------------------------------------------------
+// View creation & descriptor copying
+// ---------------------------------------------------------------------------
+
+priv fn D3d12Device.write_table_entry_at(
+    mut dev: D3d12Device,
+    dest: CpuDescriptorHandle,
+    expected_kind: u32,
+    entry: dxbc_core.DescriptorTableEntry,
+    uav_record: Option<(ResourceId, Option<UavDesc>)>,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(expected_kind))?
+    let heap = dev.take_desc_heap(hid)?
+    let sv = heap.shader_visible
+    let res = try heap.write_table_entry(idx, entry)
+    if res.is_ok() {
+        if expected_kind == DESC_HEAP_TYPE_CBV_SRV_UAV {
+            match uav_record {
+                .Some(rec) => heap.uav_meta.insert(idx, rec)
+                .None => { let _ = heap.uav_meta.remove(idx) }
+            }
+        }
+    }
+    dev.desc_heaps.put_back(hid.index, move heap)
+    match res {
+        .Ok(_) => {
+            if sv {
+                dev.descriptor_gen = std.u64.wrapping_add(dev.descriptor_gen, 1)
+            }
+        }
+        .Err(e) => fail e
+    }
+}
+
+priv fn D3d12Device.write_target_view_at(
+    mut dev: D3d12Device,
+    dest: CpuDescriptorHandle,
+    expected_kind: u32,
+    tv: TargetView,
+) fails { D3d12Error } {
+    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(expected_kind))?
+    let heap = dev.take_desc_heap(hid)?
+    let res = try heap.write_target_view(idx, tv)
+    dev.desc_heaps.put_back(hid.index, move heap)
+    match res { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+/// `CreateConstantBufferView`. Passing `.None` (or a zero `CbvDesc`) writes a null entry.
+pub fn D3d12Device.create_cbv(
+    mut dev: D3d12Device,
+    desc: Option<CbvDesc>,
+    dest: CpuDescriptorHandle,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let entry = encode_cbv(desc)?
+    dev.write_table_entry_at(dest, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .None)?
+}
+
+/// `CreateShaderResourceView`.
+pub fn D3d12Device.create_srv(
+    mut dev: D3d12Device,
+    resource: Option<ResourceId>,
+    desc: Option<SrvDesc>,
+    dest: CpuDescriptorHandle,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    // Validate destination handle before allocating any pooled/fallback Metal view.
+    let _ = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_CBV_SRV_UAV))?
+    let (mtl, family) = {
+        let c = dev.require_core()?
+        (c.dev, c.apple_gpu_family)
+    }
+    let .Some(rid) = resource else {
+        let entry = encode_null_srv(desc)
+        dev.write_table_entry_at(dest, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .None)?
+        return
+    }
+    let r = dev.take_resource(rid)?
+    let new_ids: Vec<u64> = []
+    let encoded = try encode_srv(mtl, family, mut dev.view_pool, mut r, desc, mut new_ids)
+    dev.resources.put_back(rid.index, move r)
+    for i in 0u64..new_ids.len() {
+        dev.register_tex_id(new_ids[i], rid)
+    }
+    let entry = match encoded { .Ok(e) => e, .Err(e) => fail e }
+    dev.write_table_entry_at(dest, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .None)?
+}
+
+/// `CreateUnorderedAccessView`.
+pub fn D3d12Device.create_uav(
+    mut dev: D3d12Device,
+    resource: Option<ResourceId>,
+    counter_resource: Option<ResourceId>,
+    desc: Option<UavDesc>,
+    dest: CpuDescriptorHandle,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let _ = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_CBV_SRV_UAV))?
+    let (mtl, family) = {
+        let c = dev.require_core()?
+        (c.dev, c.apple_gpu_family)
+    }
+    let .Some(rid) = resource else {
+        if counter_resource.is_some() {
+            fail .InvalidArg { message: "UAV counter requires a structured buffer resource" }
+        }
+        dev.write_table_entry_at(dest, DESC_HEAP_TYPE_CBV_SRV_UAV, dxbc_core.DescriptorTableEntry.null(), .None)?
+        return
+    }
+    let new_ids: Vec<u64> = []
+    let new_ctr_ids: Vec<u64> = []
+    let entry = match counter_resource {
+        .None => {
+            let r = dev.take_resource(rid)?
+            let encoded = try encode_uav_no_counter(mtl, family, mut dev.view_pool, mut r, desc, mut new_ids)
+            dev.resources.put_back(rid.index, move r)
+            for i in 0u64..new_ids.len() {
+                dev.register_tex_id(new_ids[i], rid)
+            }
+            match encoded { .Ok(e) => e, .Err(e) => fail e }
+        }
+        .Some(cid) if cid == rid => {
+            let r = dev.take_resource(rid)?
+            let encoded = try encode_uav_self_counter(mtl, family, mut dev.view_pool, mut r, desc, mut new_ids)
+            dev.resources.put_back(rid.index, move r)
+            for i in 0u64..new_ids.len() {
+                dev.register_tex_id(new_ids[i], rid)
+            }
+            match encoded { .Ok(e) => e, .Err(e) => fail e }
+        }
+        .Some(cid) => {
+            let r = dev.take_resource(rid)?
+            let c_take = try dev.take_resource(cid)
+            let cr = match c_take {
+                .Ok(v) => v
+                .Err(e) => {
+                    dev.resources.put_back(rid.index, move r)
+                    fail e
+                }
+            }
+            let encoded = try encode_uav_with_counter(mtl, family, mut dev.view_pool, r, mut cr, desc, mut new_ctr_ids)
+            dev.resources.put_back(cid.index, move cr)
+            dev.resources.put_back(rid.index, move r)
+            for i in 0u64..new_ctr_ids.len() {
+                dev.register_tex_id(new_ctr_ids[i], cid)
+            }
+            match encoded { .Ok(e) => e, .Err(e) => fail e }
+        }
+    }
+    dev.write_table_entry_at(dest, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .Some((rid, desc)))?
+}
+
+/// `CreateRenderTargetView`. Passing `.None` resource writes a null `TargetView`.
+pub fn D3d12Device.create_rtv(
+    mut dev: D3d12Device,
+    resource: Option<ResourceId>,
+    desc: Option<RtvDesc>,
+    dest: CpuDescriptorHandle,
+) fails { D3d12Error } {
+    let _ = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_RTV))?
+    let tv = match resource {
+        .None => TargetView.null()
+        .Some(rid) => {
+            let r = dev.get_resource(rid)?
+            encode_rtv(rid, r, desc)?
+        }
+    }
+    dev.write_target_view_at(dest, DESC_HEAP_TYPE_RTV, tv)?
+}
+
+/// `CreateDepthStencilView`. Passing `.None` resource writes a null `TargetView`.
+pub fn D3d12Device.create_dsv(
+    mut dev: D3d12Device,
+    resource: Option<ResourceId>,
+    desc: Option<DsvDesc>,
+    dest: CpuDescriptorHandle,
+) fails { D3d12Error } {
+    let _ = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_DSV))?
+    let tv = match resource {
+        .None => TargetView.null()
+        .Some(rid) => {
+            let r = dev.get_resource(rid)?
+            encode_dsv(rid, r, desc)?
+        }
+    }
+    dev.write_target_view_at(dest, DESC_HEAP_TYPE_DSV, tv)?
+}
+
+/// `CreateSampler` backed by `port_metal4.SamplerState.new_v2` and cached per device.
+pub fn D3d12Device.create_sampler(
+    mut dev: D3d12Device,
+    desc: SamplerDesc,
+    dest: CpuDescriptorHandle,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let _ = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_SAMPLER))?
+    let (mtl, family) = {
+        let c = dev.require_core()?
+        (c.dev, c.apple_gpu_family)
+    }
+    let sd2 = desc.to_metal_v2(family)?
+    let key = desc.canonical_key()
+    let smp = match dev.samplers.lookup(key) {
+        .Some(existing) => existing
+        .None => {
+            let created = try { port_metal4.SamplerState.new_v2(mtl, sd2, "d3d12 sampler")? } catch {
+                e => fail err_from_metal(e)
+            }
+            dev.samplers.insert(key, created)
+            created
+        }
+    }
+    let entry = dxbc_core.DescriptorTableEntry.sampler(smp.gpu_resource_id(), desc.mip_lod_bias)
+    dev.write_table_entry_at(dest, DESC_HEAP_TYPE_SAMPLER, entry, .None)?
+}
+
+/// `CopyDescriptorsSimple`: copy `num_descriptors` contiguous descriptors from a
+/// non-shader-visible source heap into a destination heap of the same `heap_type`.
+/// Handles overlapping ranges inside the same CPU-only heap safely.
+pub fn D3d12Device.copy_descriptors_simple(
+    mut dev: D3d12Device,
+    num_descriptors: u32,
+    dest_start: CpuDescriptorHandle,
+    src_start: CpuDescriptorHandle,
+    heap_type: u32,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let inc = descriptor_increment_size(heap_type)?
+    if num_descriptors == 0 { return }
+    let (dst_id, dst_idx) = dev.resolve_cpu_handle(dest_start, .Some(heap_type))?
+    let (src_id, src_idx) = dev.resolve_cpu_handle(src_start, .Some(heap_type))?
+    let count = num_descriptors.to_u64()
+    let byte_len = count * inc.to_u64()
+    let dst_off = dst_idx.to_u64() * inc.to_u64()
+    let src_off = src_idx.to_u64() * inc.to_u64()
+
+    if dst_id == src_id {
+        let h = dev.take_desc_heap(dst_id)?
+        let res = try {
+            if h.shader_visible {
+                fail .InvalidArg { message: "CopyDescriptorsSimple source heap must not be shader-visible" }
+            }
+            if src_idx.to_u64() + count > h.count.to_u64() || dst_idx.to_u64() + count > h.count.to_u64() {
+                fail .OutOfBounds { message: "CopyDescriptorsSimple range exceeds descriptor heap bounds" }
+            }
+            let tmp = h.read_raw_range(src_off, byte_len)?
+            h.write_raw_range(dst_off, tmp)?
+            if heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
+                let saved: Vec<Option<(ResourceId, Option<UavDesc>)>> = Vec.with_capacity(count)
+                for k in 0u32..num_descriptors {
+                    saved.push(h.uav_meta.lookup(src_idx + k))
+                }
+                for k in 0u32..num_descriptors {
+                    match saved[k.to_u64()] {
+                        .Some(rec) => h.uav_meta.insert(dst_idx + k, rec)
+                        .None => { let _ = h.uav_meta.remove(dst_idx + k) }
+                    }
+                }
+            }
+        }
+        dev.desc_heaps.put_back(dst_id.index, move h)
+        match res { .Ok(_) => return, .Err(e) => fail e }
+    }
+
+    let dst_h = dev.take_desc_heap(dst_id)?
+    let src_take = try dev.take_desc_heap(src_id)
+    let src_h = match src_take {
+        .Ok(v) => v
+        .Err(e) => {
+            dev.desc_heaps.put_back(dst_id.index, move dst_h)
+            fail e
+        }
+    }
+    let dst_sv = dst_h.shader_visible
+    let res = try {
+        if src_h.shader_visible {
+            fail .InvalidArg { message: "CopyDescriptorsSimple source heap must not be shader-visible" }
+        }
+        if src_idx.to_u64() + count > src_h.count.to_u64() {
+            fail .OutOfBounds { message: "CopyDescriptorsSimple source range exceeds heap bounds" }
+        }
+        if dst_idx.to_u64() + count > dst_h.count.to_u64() {
+            fail .OutOfBounds { message: "CopyDescriptorsSimple destination range exceeds heap bounds" }
+        }
+        let tmp = src_h.read_raw_range(src_off, byte_len)?
+        dst_h.write_raw_range(dst_off, tmp)?
+        if heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
+            for k in 0u32..num_descriptors {
+                match src_h.uav_meta.lookup(src_idx + k) {
+                    .Some(rec) => dst_h.uav_meta.insert(dst_idx + k, rec)
+                    .None => { let _ = dst_h.uav_meta.remove(dst_idx + k) }
+                }
+            }
+        }
+    }
+    dev.desc_heaps.put_back(src_id.index, move src_h)
+    dev.desc_heaps.put_back(dst_id.index, move dst_h)
+    match res {
+        .Ok(_) => {
+            if dst_sv {
+                dev.descriptor_gen = std.u64.wrapping_add(dev.descriptor_gen, 1)
+            }
+        }
+        .Err(e) => fail e
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Swapchain lookup / create / resize / acquire / present / destroy
+// ---------------------------------------------------------------------------
+
+/// Borrow an owned `Swapchain` by generational ID.
+pub fn D3d12Device.get_swapchain(dev: D3d12Device, id: SwapchainId) -> view Swapchain from { dev } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    dev.swapchains.get_view(id.index, id.generation, "SwapchainId")?
+}
+
+/// Create a swapchain wrapping an optional `CAMetalLayer` (`.None` = headless/offscreen).
+/// When `layer` is `.Some(l)`, `l` is retained independently and released on destroy.
+pub fn D3d12Device.create_swapchain(
+    mut dev: D3d12Device,
+    layer: Option<port_metal4.MetalLayer>,
+    desc: SwapchainDesc,
+) -> SwapchainId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let mtl = dev.require_mtl()?
+    validate_swapchain_desc(desc)?
+    let init_cs = default_color_space_for_format(desc.format)
+    let .Some(cs_info) = dxgi_color_space_info(init_cs) else {
+        fail .Unsupported { message: "unsupported swapchain color space $init_cs" }
+    }
+    let .Some(mtl_fmt) = swapchain_layer_format(desc.format) else {
+        fail .Unsupported { message: "unsupported swapchain format ${d3d12_types.format_name(desc.format)}" }
+    }
+    let max_d = if desc.max_drawables == 0 { 3u32 } else { desc.max_drawables }
+    let (retained_layer, eff_w, eff_h): (Option<port_metal4.MetalLayer>, u32, u32) = match layer {
+        .Some(l) if !l.is_null() => {
+            let m = try { l.metrics()? } catch { e => fail err_from_metal(e) }
+            let (dw, dh) = resolve_swapchain_extent(m, desc.width, desc.height)?
+            let bw = if desc.width == 0 { dw } else { desc.width }
+            let bh = if desc.height == 0 { dh } else { desc.height }
+            try { l.configure(mtl, mtl_fmt, dw.to_f64(), dh.to_f64(), desc.framebuffer_only, max_d, 1)? } catch {
+                e => fail err_from_metal(e)
+            }
+            try { l.set_colorspace(cs_info.mtl_colorspace, if cs_info.edr { 1 } else { 0 })? } catch {
+                e => fail err_from_metal(e)
+            }
+            (.Some(l.retain()), bw, bh)
+        }
+        _ => {
+            if desc.width == 0 || desc.height == 0 {
+                fail .InvalidArg { message: "headless swapchain requires non-zero width and height" }
+            }
+            (.None, desc.width, desc.height)
+        }
+    }
+    let bufs_res = try dev.alloc_swapchain_buffers(eff_w, eff_h, desc.format, desc.buffer_count)
+    let buffers = match bufs_res {
+        .Ok(bs) => bs
+        .Err(e) => {
+            if retained_layer is .Some(l) { port_metal4.release(l.handle()) }
+            fail e
+        }
+    }
+    let bufs_copy = buffers.clone()
+    let sc = Swapchain {
+        layer: retained_layer
+        width: eff_w
+        height: eff_h
+        format: desc.format
+        mtl_format: mtl_fmt
+        color_space: init_cs
+        buffer_count: desc.buffer_count
+        flags: desc.flags
+        refresh_hz: std.num.max(desc.refresh_hz, 1)
+        framebuffer_only: desc.framebuffer_only
+        max_drawables: max_d
+        display_sync: true
+        buffers
+        current_index: 0
+        present_count: 0
+        pending_drawable: .None
+    }
+    let inserted = try dev.swapchains.insert(move sc)
+    match inserted {
+        .Ok((idx, gen)) => SwapchainId.from_parts(idx, gen)
+        .Err(e) => {
+            if retained_layer is .Some(l) { port_metal4.release(l.handle()) }
+            dev.destroy_swapchain_buffers(bufs_copy)
+            fail e
+        }
+    }
+}
+
+priv fn D3d12Device.alloc_swapchain_buffers(
+    mut dev: D3d12Device,
+    w: u32,
+    h: u32,
+    dxgi_fmt: u32,
+    count: u32,
+) -> Vec<ResourceId> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let out: Vec<ResourceId> = Vec.with_capacity(count.to_u64())
+    let bdesc = texture_2d_desc(dxgi_fmt, w, h, 1, 1, 1, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+    let hp = heap_props_default()
+    for i in 0u32..count {
+        let created = try dev.create_committed_resource_with_usage(
+            hp, HEAP_FLAG_NONE, bdesc, STATE_PRESENT, .None,
+            port_metal4.TEXTURE_USAGE_PIXEL_FORMAT_VIEW, "swapchain buffer $i",
+        )
+        match created {
+            .Ok(rid) => out.push(rid)
+            .Err(e) => {
+                dev.destroy_swapchain_buffers(out)
+                fail e
+            }
+        }
+    }
+    out
+}
+
+priv fn D3d12Device.destroy_swapchain_buffers(mut dev: D3d12Device, bufs: [ResourceId]) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..bufs.len() {
+        let _ = dev.release_resource_slot(bufs[i])
+    }
+}
+
+/// `ResizeBuffers` (`0` for `buffer_count` or `new_format` preserves the current value;
+/// `0` for `width`/`height` uses the layer's backing size).
+pub fn D3d12Device.resize_swapchain_buffers(
+    mut dev: D3d12Device,
+    id: SwapchainId,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    new_format: u32,
+    flags: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let mtl = dev.require_mtl()?
+    let sc = dev.take_swapchain(id)?
+    let eff_count = if buffer_count == 0 { sc.buffer_count } else { buffer_count }
+    let eff_fmt = if new_format == 0 { sc.format } else { new_format }
+    let check_res = try {
+        if eff_count < SWAPCHAIN_MIN_BUFFERS || eff_count > SWAPCHAIN_MAX_BUFFERS {
+            fail .InvalidArg { message: "swapchain buffer_count $eff_count outside 2..=16" }
+        }
+        let .Some(mtl_fmt) = swapchain_layer_format(eff_fmt) else {
+            fail .Unsupported { message: "unsupported swapchain format ${d3d12_types.format_name(eff_fmt)}" }
+        }
+        let .Some(cs_info) = dxgi_color_space_info(sc.color_space) else {
+            fail .Unsupported { message: "unsupported swapchain color space ${sc.color_space}" }
+        }
+        let (eff_w, eff_h, dw, dh) = match sc.layer {
+            .Some(l) => {
+                let m = try { l.metrics()? } catch { e => fail err_from_metal(e) }
+                let (rw, rh) = resolve_swapchain_extent(m, width, height)?
+                (if width == 0 { rw } else { width }, if height == 0 { rh } else { height }, rw, rh)
+            }
+            .None => {
+                if width == 0 || height == 0 {
+                    fail .InvalidArg { message: "headless swapchain resize requires non-zero width and height" }
+                }
+                (width, height, width, height)
+            }
+        }
+        (mtl_fmt, cs_info, eff_w, eff_h, dw, dh)
+    }
+    let (mtl_fmt, cs_info, eff_w, eff_h, dw, dh) = match check_res {
+        .Ok(v) => v
+        .Err(e) => {
+            dev.swapchains.put_back(id.index, move sc)
+            fail e
+        }
+    }
+    let new_bufs_res = try dev.alloc_swapchain_buffers(eff_w, eff_h, eff_fmt, eff_count)
+    let new_bufs = match new_bufs_res {
+        .Ok(bs) => bs
+        .Err(e) => {
+            dev.swapchains.put_back(id.index, move sc)
+            fail e
+        }
+    }
+    if sc.layer is .Some(l) {
+        let cfg = try {
+            l.configure(mtl, mtl_fmt, dw.to_f64(), dh.to_f64(), sc.framebuffer_only, sc.max_drawables, if sc.display_sync { 1 } else { 0 })?
+            l.set_colorspace(cs_info.mtl_colorspace, if cs_info.edr { 1 } else { 0 })?
+        }
+        if cfg is .Err(e) {
+            dev.destroy_swapchain_buffers(new_bufs)
+            dev.swapchains.put_back(id.index, move sc)
+            fail err_from_metal(e)
+        }
+    }
+    sc.discard_pending_drawable()
+    let old_bufs = std.mem.replace(mut sc.buffers, move new_bufs)
+    sc.width = eff_w
+    sc.height = eff_h
+    sc.format = eff_fmt
+    sc.mtl_format = mtl_fmt
+    sc.buffer_count = eff_count
+    sc.flags = flags
+    sc.current_index = 0
+    dev.swapchains.put_back(id.index, move sc)
+    dev.destroy_swapchain_buffers(old_bufs)
+}
+
+pub fn D3d12Device.swapchain_current_back_buffer_index(dev: D3d12Device, id: SwapchainId) -> u32 fails { D3d12Error } {
+    dev.get_swapchain(id)?.current_index
+}
+
+pub fn D3d12Device.swapchain_get_buffer(dev: D3d12Device, id: SwapchainId, index: u32) -> ResourceId fails { D3d12Error } {
+    dev.get_swapchain(id)?.get_buffer(index)?
+}
+
+pub fn D3d12Device.swapchain_metrics(dev: D3d12Device, id: SwapchainId) -> port_metal4.LayerMetrics needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    dev.get_swapchain(id)?.metrics()?
+}
+
+pub fn D3d12Device.swapchain_set_colorspace(mut dev: D3d12Device, id: SwapchainId, dxgi_cs: u32) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let sc = dev.take_swapchain(id)?
+    let out = try sc.set_colorspace(dxgi_cs)
+    dev.swapchains.put_back(id.index, move sc)
+    match out { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+pub fn D3d12Device.swapchain_acquire_next_drawable(
+    mut dev: D3d12Device,
+    id: SwapchainId,
+) -> Option<AcquiredDrawable> needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let sc = dev.take_swapchain(id)?
+    let out = try sc.acquire_next_drawable()
+    dev.swapchains.put_back(id.index, move sc)
+    match out { .Ok(v) => v, .Err(e) => fail e }
+}
+
+pub fn D3d12Device.swapchain_present(
+    mut dev: D3d12Device,
+    id: SwapchainId,
+    sync_interval: u32,
+    flags: u32,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let sc = dev.take_swapchain(id)?
+    let out = try sc.present(sync_interval, flags)
+    dev.swapchains.put_back(id.index, move sc)
+    match out { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+pub fn D3d12Device.destroy_swapchain(mut dev: D3d12Device, id: SwapchainId) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(sc) = dev.swapchains.remove(id.index, id.generation) else {
+        fail .StaleHandle { kind: "SwapchainId", raw: id.to_raw() }
+    }
+    let bufs = sc.buffers.clone()
+    release_swapchain_handles(sc)
+    dev.destroy_swapchain_buffers(bufs)
+}
+
+// ---------------------------------------------------------------------------
+// MetalFX SpatialScaler (temporal & frame interpolation deferred with E_NOTIMPL)
+// ---------------------------------------------------------------------------
+
+/// Borrow an owned `SpatialScaler` by generational ID.
+pub fn D3d12Device.get_scaler(dev: D3d12Device, id: ScalerId) -> view SpatialScaler from { dev } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    dev.scalers.get_view(id.index, id.generation, "ScalerId")?
+}
+
+/// Create an `MTL4FXSpatialScaler` using the device's lazily initialized `MTL4Compiler`.
+pub fn D3d12Device.create_spatial_scaler(
+    mut dev: D3d12Device,
+    desc: SpatialScalerDesc,
+) -> ScalerId needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let mtl = dev.require_mtl()?
+    let comp = match dev.compiler {
+        .Some(c) => c
+        .None => {
+            let created = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+            dev.compiler = .Some(created)
+            created
+        }
+    }
+    dev.create_spatial_scaler_with_compiler(comp, desc)?
+}
+
+/// Create an `MTL4FXSpatialScaler` using a caller-supplied `MTL4Compiler`.
+pub fn D3d12Device.create_spatial_scaler_with_compiler(
+    mut dev: D3d12Device,
+    compiler: port_metal4.Compiler,
+    desc: SpatialScalerDesc,
+) -> ScalerId needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let mtl = dev.require_mtl()?
+    let scaler = SpatialScaler.create(mtl, compiler, desc)?
+    let handle = scaler.mtl.handle()
+    let inserted = try dev.scalers.insert(move scaler)
+    match inserted {
+        .Ok((idx, gen)) => ScalerId.from_parts(idx, gen)
+        .Err(e) => {
+            port_metal4.release(handle)
+            fail e
+        }
+    }
+}
+
+pub fn D3d12Device.encode_spatial_scaler(
+    mut dev: D3d12Device,
+    id: ScalerId,
+    cb: port_metal4.CommandBuffer,
+    color_tex: ResourceId,
+    out_tex: ResourceId,
+    content_w: u32,
+    content_h: u32,
+    fence: port_metal4.Fence,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let .Some(ct) = dev.get_resource(color_tex)?.mtl_texture() else {
+        fail .InvalidArg { message: "spatial scaler color input is not a texture" }
+    }
+    let .Some(ot) = dev.get_resource(out_tex)?.mtl_texture() else {
+        fail .InvalidArg { message: "spatial scaler output is not a texture" }
+    }
+    let s = dev.take_scaler(id)?
+    let out = try s.encode(cb, ct, ot, content_w, content_h, fence)
+    dev.scalers.put_back(id.index, move s)
+    match out { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+pub fn D3d12Device.destroy_spatial_scaler(mut dev: D3d12Device, id: ScalerId) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let .Some(s) = dev.scalers.remove(id.index, id.generation) else {
+        fail .StaleHandle { kind: "ScalerId", raw: id.to_raw() }
+    }
+    s.close()
+}
+
+/// Deferred: returns `D3d12Error.NotImplemented` (`E_NOTIMPL`).
+pub fn D3d12Device.create_temporal_scaler(dev: D3d12Device) -> ScalerId fails { D3d12Error } {
+    let _ = dev.require_core()?
+    d3d12_resources.create_temporal_scaler()?
+}
+
+/// Deferred: returns `D3d12Error.NotImplemented` (`E_NOTIMPL`).
+pub fn D3d12Device.create_temporal_denoised_scaler(dev: D3d12Device) -> ScalerId fails { D3d12Error } {
+    let _ = dev.require_core()?
+    d3d12_resources.create_temporal_denoised_scaler()?
+}
+
+/// Deferred: returns `D3d12Error.NotImplemented` (`E_NOTIMPL`).
+pub fn D3d12Device.create_frame_interpolator(dev: D3d12Device) -> ScalerId fails { D3d12Error } {
+    let _ = dev.require_core()?
+    d3d12_resources.create_frame_interpolator()?
+}

@@ -1,0 +1,306 @@
+/// Core DXGI flip-model swapchain wrapping an opaque `CAMetalLayer` handle
+/// (`port_metal4.MetalLayer`) or running headless/offscreen when `layer` is `.None`.
+///
+/// Back buffers are owned committed `TEXTURE2D` `ALLOW_RENDER_TARGET` resources
+/// stored inside `D3d12Device`. Command-queue submission, drawable wait/signal,
+/// and present blit encoding live in `d3d12-cmdlist`, which acquires the next
+/// drawable via `swapchain_acquire_next_drawable`, blits into `drawable.texture`,
+/// and finishes with `swapchain_present`.
+namespace d3d12_resources
+
+// ---------------------------------------------------------------------------
+// DXGI swapchain constants & color spaces
+// ---------------------------------------------------------------------------
+
+pub const SWAPCHAIN_MIN_BUFFERS: u32 = 2
+pub const SWAPCHAIN_MAX_BUFFERS: u32 = 16
+pub const SWAPCHAIN_MAX_SYNC_INTERVAL: u32 = 4
+
+pub const SWAPCHAIN_FLAG_ALLOW_TEARING: u32 = 0x800
+pub const DXGI_PRESENT_TEST: u32 = 0x1
+pub const DXGI_PRESENT_ALLOW_TEARING: u32 = 0x200
+
+pub const DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: u32 = 0
+pub const DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: u32 = 1
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709: u32 = 2
+pub const DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020: u32 = 10
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P2020: u32 = 11
+pub const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12
+pub const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P709: u32 = 14
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020: u32 = 17
+
+// ---------------------------------------------------------------------------
+// Pure color-space, format & pacing helpers
+// ---------------------------------------------------------------------------
+
+/// `port_metal4` colorspace ID and EDR flag for a `DXGI_COLOR_SPACE_TYPE`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ColorSpaceInfo {
+    pub dxgi: u32
+    pub mtl_colorspace: u32
+    pub edr: bool
+}
+
+/// Map `DXGI_COLOR_SPACE_TYPE` to its `port_metal4.COLORSPACE_*` ID and EDR setting.
+pub fn dxgi_color_space_info(dxgi_cs: u32) -> Option<ColorSpaceInfo> {
+    match dxgi_cs {
+        0 => .Some(ColorSpaceInfo { dxgi: 0, mtl_colorspace: port_metal4.COLORSPACE_SRGB, edr: false })
+        1 => .Some(ColorSpaceInfo { dxgi: 1, mtl_colorspace: port_metal4.COLORSPACE_EXTENDED_LINEAR_SRGB, edr: true })
+        2 => .Some(ColorSpaceInfo { dxgi: 2, mtl_colorspace: port_metal4.COLORSPACE_SRGB, edr: false })
+        10 => .Some(ColorSpaceInfo { dxgi: 10, mtl_colorspace: port_metal4.COLORSPACE_ITUR_2020, edr: false })
+        11 => .Some(ColorSpaceInfo { dxgi: 11, mtl_colorspace: port_metal4.COLORSPACE_ITUR_2020, edr: false })
+        12 => .Some(ColorSpaceInfo { dxgi: 12, mtl_colorspace: port_metal4.COLORSPACE_ITUR_2100_PQ, edr: true })
+        14 => .Some(ColorSpaceInfo { dxgi: 14, mtl_colorspace: port_metal4.COLORSPACE_ITUR_2100_HLG, edr: true })
+        17 => .Some(ColorSpaceInfo { dxgi: 17, mtl_colorspace: port_metal4.COLORSPACE_ITUR_2100_PQ, edr: true })
+        _ => .None
+    }
+}
+
+pub fn color_space_supported(dxgi_cs: u32) -> bool {
+    dxgi_color_space_info(dxgi_cs).is_some()
+}
+
+/// Default `DXGI_COLOR_SPACE_TYPE` for a swapchain back-buffer format.
+pub fn default_color_space_for_format(dxgi_fmt: u32) -> u32 {
+    if dxgi_fmt is 9 | 10 {
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+    } else {
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+    }
+}
+
+/// Map a DXGI swapchain back-buffer format to a `CAMetalLayer`-compatible `MTLPixelFormat`.
+pub fn swapchain_layer_format(dxgi_fmt: u32) -> Option<u32> {
+    match dxgi_fmt {
+        27 | 28 | 87 | 88 | 90 | 92 => .Some(port_metal4.PIXEL_FORMAT_BGRA8_UNORM)
+        29 | 91 | 93 => .Some(port_metal4.PIXEL_FORMAT_BGRA8_UNORM_SRGB)
+        23 | 24 => .Some(d3d12_types.PIXEL_FORMAT_RGB10A2_UNORM)
+        9 | 10 => .Some(port_metal4.PIXEL_FORMAT_RGBA16_FLOAT)
+        _ => .None
+    }
+}
+
+/// Minimum presentation duration in seconds for `Drawable.present_min_duration`
+/// when `sync_interval >= 2`. Returns `.None` for `sync_interval <= 1`.
+pub fn present_min_duration(sync_interval: u32, refresh_hz: u32) -> Option<f64> {
+    if sync_interval < 2 {
+        return .None
+    }
+    let clamped = std.num.min(sync_interval, SWAPCHAIN_MAX_SYNC_INTERVAL).to_f64()
+    let hz = std.num.max(refresh_hz, 1).to_f64()
+    .Some(clamped / hz)
+}
+
+// ---------------------------------------------------------------------------
+// SwapchainDesc, AcquiredDrawable & Swapchain
+// ---------------------------------------------------------------------------
+
+/// Creation descriptor for `D3d12Device.create_swapchain` (28 bytes).
+@derive(Copy, Eq, Show)
+pub struct SwapchainDesc {
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub buffer_count: u32
+    pub flags: u32 = 0
+    pub refresh_hz: u32 = 60
+    pub max_drawables: u32 = 3
+    pub framebuffer_only: bool = true
+}
+
+/// Borrowed handles to the drawable currently checked out from a `Swapchain`.
+/// Released automatically by `present`, `discard_pending_drawable`, `resize`, or `destroy`.
+@derive(Copy, Eq)
+pub struct AcquiredDrawable {
+    pub drawable: port_metal4.Drawable
+    pub texture: port_metal4.Texture
+}
+
+priv fn validate_swapchain_desc(desc: SwapchainDesc) fails { D3d12Error } {
+    if desc.buffer_count < SWAPCHAIN_MIN_BUFFERS || desc.buffer_count > SWAPCHAIN_MAX_BUFFERS {
+        fail .InvalidArg { message: "swapchain buffer_count ${desc.buffer_count} must be in 2..=16" }
+    }
+    if desc.max_drawables != 0 && desc.max_drawables != 2 && desc.max_drawables != 3 {
+        fail .InvalidArg { message: "CAMetalLayer max_drawables must be 0, 2, or 3" }
+    }
+    if swapchain_layer_format(desc.format).is_none() {
+        fail .Unsupported { message: "unsupported swapchain format ${d3d12_types.format_name(desc.format)}" }
+    }
+}
+
+priv fn resolve_swapchain_extent(m: port_metal4.LayerMetrics, req_w: u32, req_h: u32) -> (u32, u32) fails { D3d12Error } {
+    let has_bounds = std.f64.is_finite(m.bounds_w)
+        && std.f64.is_finite(m.bounds_h)
+        && m.bounds_w > 0.0
+        && m.bounds_h > 0.0
+    if !has_bounds && (req_w == 0 || req_h == 0) {
+        fail .InvalidArg { message: "swapchain requires non-zero width/height when CAMetalLayer bounds are empty" }
+    }
+    d3d12_types.backing_drawable_size(m.bounds_w, m.bounds_h, m.contents_scale, req_w, req_h)
+}
+
+/// DXGI flip-model swapchain backed by an optional `CAMetalLayer`.
+pub struct Swapchain {
+    priv layer: Option<port_metal4.MetalLayer>
+    priv width: u32
+    priv height: u32
+    priv format: u32
+    priv mtl_format: u32
+    priv color_space: u32
+    priv buffer_count: u32
+    priv flags: u32
+    priv refresh_hz: u32
+    priv framebuffer_only: bool
+    priv max_drawables: u32
+    priv display_sync: bool
+    priv buffers: Vec<ResourceId>
+    priv current_index: u32
+    priv present_count: u64
+    priv pending_drawable: Option<AcquiredDrawable>
+}
+
+priv fn release_swapchain_handles(sc: Swapchain) needs { port_metal4.Metal4Ffi } {
+    if sc.pending_drawable is .Some(ad) {
+        port_metal4.release(ad.texture.handle())
+        port_metal4.release(ad.drawable.handle())
+    }
+    if sc.layer is .Some(l) {
+        port_metal4.release(l.handle())
+    }
+}
+
+pub fn Swapchain.width(sc: Swapchain) -> u32 { sc.width }
+pub fn Swapchain.height(sc: Swapchain) -> u32 { sc.height }
+pub fn Swapchain.format(sc: Swapchain) -> u32 { sc.format }
+pub fn Swapchain.mtl_format(sc: Swapchain) -> u32 { sc.mtl_format }
+pub fn Swapchain.color_space(sc: Swapchain) -> u32 { sc.color_space }
+pub fn Swapchain.buffer_count(sc: Swapchain) -> u32 { sc.buffer_count }
+pub fn Swapchain.flags(sc: Swapchain) -> u32 { sc.flags }
+pub fn Swapchain.refresh_hz(sc: Swapchain) -> u32 { sc.refresh_hz }
+pub fn Swapchain.is_headless(sc: Swapchain) -> bool { sc.layer.is_none() }
+pub fn Swapchain.layer(sc: Swapchain) -> Option<port_metal4.MetalLayer> { sc.layer }
+pub fn Swapchain.current_back_buffer_index(sc: Swapchain) -> u32 { sc.current_index }
+pub fn Swapchain.present_count(sc: Swapchain) -> u64 { sc.present_count }
+pub fn Swapchain.has_pending_drawable(sc: Swapchain) -> bool { sc.pending_drawable.is_some() }
+
+/// Return the `ResourceId` of back buffer `index`.
+pub fn Swapchain.get_buffer(sc: Swapchain, index: u32) -> ResourceId fails { D3d12Error } {
+    let i = index.to_u64()
+    if i >= sc.buffers.len() {
+        fail .OutOfBounds { message: "swapchain buffer index $index >= ${sc.buffers.len()}" }
+    }
+    sc.buffers[i]
+}
+
+/// Query live `CAMetalLayer` backing metrics (or synthetic metrics matching `(width, height)` when headless).
+pub fn Swapchain.metrics(sc: Swapchain) -> port_metal4.LayerMetrics needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    match sc.layer {
+        .Some(l) => try { l.metrics()? } catch { e => fail err_from_metal(e) }
+        .None => port_metal4.LayerMetrics {
+            drawable_w: sc.width.to_f64()
+            drawable_h: sc.height.to_f64()
+            bounds_w: sc.width.to_f64()
+            bounds_h: sc.height.to_f64()
+            contents_scale: 1.0
+        }
+    }
+}
+
+/// Compute the centered aspect-preserving present viewport for the layer's current drawable size.
+pub fn Swapchain.present_viewport(sc: Swapchain) -> d3d12_types.PresentViewport needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let m = sc.metrics()?
+    let dw = std.num.max(std.f64.to_u32_sat(std.f64.round(m.drawable_w)), 1)
+    let dh = std.num.max(std.f64.to_u32_sat(std.f64.round(m.drawable_h)), 1)
+    d3d12_types.PresentViewport.aspect_fit(sc.width, sc.height, dw, dh)
+}
+
+/// Return the `CAMetalLayer`'s built-in `MTLResidencySet` (if attached and supported).
+/// Caller owns the returned retained handle and must release it when finished.
+pub fn Swapchain.residency_set(sc: Swapchain) -> Option<port_metal4.ResidencySet> needs { port_metal4.Metal4Ffi } {
+    let .Some(l) = sc.layer else { return .None }
+    l.residency_set()
+}
+
+/// `IDXGISwapChain3::SetColorSpace1`.
+pub fn Swapchain.set_colorspace(mut sc: Swapchain, dxgi_cs: u32) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let .Some(info) = dxgi_color_space_info(dxgi_cs) else {
+        fail .Unsupported { message: "unsupported DXGI_COLOR_SPACE_TYPE $dxgi_cs" }
+    }
+    if sc.layer is .Some(l) {
+        try { l.set_colorspace(info.mtl_colorspace, if info.edr { 1 } else { 0 })? } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+    sc.color_space = dxgi_cs
+}
+
+/// Acquire the next `CAMetalDrawable` and its backing texture.
+/// Returns `.None` when headless or when `CAMetalLayer.nextDrawable` yields `nil`.
+/// Fails with `WasStillDrawing` if a previously acquired drawable has not been
+/// presented or discarded yet.
+pub fn Swapchain.acquire_next_drawable(mut sc: Swapchain) -> Option<AcquiredDrawable> needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if sc.pending_drawable.is_some() {
+        fail .WasStillDrawing { message: "a swapchain drawable is already acquired; present or discard it first" }
+    }
+    let .Some(l) = sc.layer else { return .None }
+    let .Some(drawable) = l.next_drawable() else { return .None }
+    let texture = match (try drawable.texture()) {
+        .Ok(t) => t
+        .Err(e) => {
+            port_metal4.release(drawable.handle())
+            fail err_from_metal(e)
+        }
+    }
+    let ad = AcquiredDrawable { drawable, texture }
+    sc.pending_drawable = .Some(ad)
+    .Some(ad)
+}
+
+/// Release a previously acquired drawable without presenting it.
+pub fn Swapchain.discard_pending_drawable(mut sc: Swapchain) needs { port_metal4.Metal4Ffi } {
+    if std.mem.replace(mut sc.pending_drawable, .None) is .Some(ad) {
+        port_metal4.release(ad.texture.handle())
+        port_metal4.release(ad.drawable.handle())
+    }
+}
+
+/// Present the currently acquired drawable (if any) using `sync_interval` (`0..=4`)
+/// and advance `current_back_buffer_index`.
+pub fn Swapchain.present(mut sc: Swapchain, sync_interval: u32, flags: u32) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if sync_interval > SWAPCHAIN_MAX_SYNC_INTERVAL {
+        fail .InvalidArg { message: "sync_interval $sync_interval must be in 0..=4" }
+    }
+    if (flags & DXGI_PRESENT_ALLOW_TEARING) != 0 {
+        if sync_interval != 0 {
+            fail .InvalidCall { message: "DXGI_PRESENT_ALLOW_TEARING requires sync_interval == 0" }
+        }
+        if (sc.flags & SWAPCHAIN_FLAG_ALLOW_TEARING) == 0 {
+            fail .InvalidCall { message: "DXGI_PRESENT_ALLOW_TEARING requires SWAPCHAIN_FLAG_ALLOW_TEARING" }
+        }
+    }
+    if (flags & DXGI_PRESENT_TEST) != 0 {
+        return
+    }
+    if sc.layer is .Some(l) {
+        let want_sync = sync_interval > 0
+        if sc.display_sync != want_sync {
+            let sync_i32 = if want_sync { 1 } else { 0 }
+            try {
+                l.configure(port_metal4.Device.null(), 0, 0.0, 0.0, sc.framebuffer_only, 0, sync_i32)?
+            } catch {
+                e => fail err_from_metal(e)
+            }
+            sc.display_sync = want_sync
+        }
+        if std.mem.replace(mut sc.pending_drawable, .None) is .Some(ad) {
+            match present_min_duration(sync_interval, sc.refresh_hz) {
+                .Some(secs) => ad.drawable.present_min_duration(secs)
+                .None => ad.drawable.present()
+            }
+            port_metal4.release(ad.texture.handle())
+            port_metal4.release(ad.drawable.handle())
+        }
+    }
+    sc.current_index = (sc.current_index + 1) % sc.buffer_count
+    sc.present_count += 1
+}

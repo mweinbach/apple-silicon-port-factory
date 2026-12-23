@@ -1,0 +1,980 @@
+/// Unit and live Metal 4 GPU tests for `d3d12_resources`.
+namespace d3d12_resources
+
+// ---------------------------------------------------------------------------
+// 1. Pure contract tests: HRESULTs, IDs, struct sizes, swizzle, alignment
+// ---------------------------------------------------------------------------
+
+test "error hresult mappings and opaque generational ids" {
+    assert (D3d12Error.InvalidArg { message: "x" }).to_hresult() == E_INVALIDARG
+    assert (D3d12Error.InvalidPointer { message: "x" }).to_hresult() == E_POINTER
+    assert (D3d12Error.OutOfMemory { message: "x" }).to_hresult() == E_OUTOFMEMORY
+    assert (D3d12Error.NotImplemented { message: "x" }).to_hresult() == E_NOTIMPL
+    assert (D3d12Error.Unsupported { message: "x" }).to_hresult() == DXGI_ERROR_UNSUPPORTED
+    assert (D3d12Error.DeviceRemoved { message: "x" }).to_hresult() == DXGI_ERROR_DEVICE_REMOVED
+    assert (D3d12Error.DeviceHung { message: "x" }).to_hresult() == DXGI_ERROR_DEVICE_HUNG
+    assert (D3d12Error.DeviceReset { message: "x" }).to_hresult() == DXGI_ERROR_DEVICE_RESET
+    assert (D3d12Error.WasStillDrawing { message: "x" }).to_hresult() == DXGI_ERROR_WAS_STILL_DRAWING
+    assert (D3d12Error.InvalidCall { message: "x" }).to_hresult() == DXGI_ERROR_INVALID_CALL
+    assert (D3d12Error.NotFound { message: "x" }).to_hresult() == DXGI_ERROR_NOT_FOUND
+    assert (D3d12Error.StaleHandle { kind: "HeapId", raw: 0 }).to_hresult() == E_INVALIDARG
+    assert (D3d12Error.OutOfBounds { message: "x" }).to_hresult() == E_INVALIDARG
+    assert (D3d12Error.Overflow { message: "x" }).to_hresult() == E_INVALIDARG
+    assert (D3d12Error.Failed { message: "x" }).to_hresult() == E_FAIL
+
+    assert HeapId.null().is_null() && HeapId.null().to_raw() == 0
+    assert ResourceId.null().is_null() && ResourceId.null().to_raw() == 0
+    assert FenceId.null().is_null() && FenceId.null().to_raw() == 0
+    assert DescHeapId.null().is_null() && DescHeapId.null().to_raw() == 0
+    assert SwapchainId.null().is_null() && SwapchainId.null().to_raw() == 0
+    assert ScalerId.null().is_null() && ScalerId.null().to_raw() == 0
+
+    let rid = ResourceId.from_raw((3u64 << 32) | 7u64)
+    assert !rid.is_null() && rid.index() == 7 && rid.generation() == 3
+    let rt = ResourceId.from_raw(rid.to_raw())
+    assert rt == rid
+
+    // ABI sizes & Copy struct size bounds (<= 64 bytes).
+    assert std.mem.size_of<ResourceAllocationInfo>() == 16
+    assert std.mem.size_of<CbvDesc>() == 16
+    assert std.mem.size_of<TargetView>() == 32
+    assert std.mem.size_of<SamplerDesc>() == 52
+    assert std.mem.size_of<SubresourceBox>() == 24
+    assert std.mem.size_of<SrvDesc>() <= 64
+    assert std.mem.size_of<UavDesc>() <= 64
+    assert std.mem.size_of<ViewPoolStats>() <= 64
+    assert std.mem.size_of<TextureViewKey>() <= 64
+    assert std.mem.size_of<BufferViewKey>() <= 64
+    assert std.mem.size_of<SpatialScaler>() <= 64
+    assert dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE == RESOURCE_DESCRIPTOR_SIZE.to_u64()
+}
+
+test "pure swizzle sampler heap alignment and swapchain helpers" {
+    assert translate_swizzle(DEFAULT_SHADER_4_COMPONENT_MAPPING, 28)? == port_metal4.SWIZZLE_IDENTITY
+    assert translate_swizzle(DEFAULT_SHADER_4_COMPONENT_MAPPING, 88)? == 0x0104_0302u32
+    assert translate_swizzle(DEFAULT_SHADER_4_COMPONENT_MAPPING, 47)? == 0x0000_0200u32
+    assert translate_swizzle(DEFAULT_SHADER_4_COMPONENT_MAPPING, 22)? == 0x0100_0200u32
+    assert translate_swizzle(0x0B6Du32, 28)? == 0x0101_0101u32
+    assert (try translate_swizzle(0x2000u32, 28)).is_err()
+    assert (try translate_swizzle(6u32, 28)).is_err()
+
+    assert translate_compare_function(COMPARISON_NEVER)? == port_metal4.COMPARE_NEVER
+    assert translate_compare_function(COMPARISON_LESS_EQUAL)? == port_metal4.COMPARE_LESS_EQUAL
+    assert translate_compare_function(COMPARISON_ALWAYS)? == port_metal4.COMPARE_ALWAYS
+    assert (try translate_compare_function(0)).is_err()
+    assert (try translate_compare_function(9)).is_err()
+    assert (try translate_address_mode(0)).is_err()
+    assert (try translate_address_mode(6)).is_err()
+
+    // Heap properties validation & resource options (never Memoryless).
+    validate_heap_properties(heap_props_default())?
+    validate_heap_properties(heap_props_upload())?
+    validate_heap_properties(heap_props_readback())?
+    validate_heap_properties(heap_props_gpu_upload())?
+    validate_heap_properties(heap_props_custom(d3d12_types.CPU_PAGE_PROPERTY_WRITE_BACK, d3d12_types.MEMORY_POOL_L0))?
+    let bad_std = d3d12_types.HeapProperties {
+        heap_type: d3d12_types.HEAP_TYPE_DEFAULT
+        cpu_page_property: d3d12_types.CPU_PAGE_PROPERTY_WRITE_BACK
+    }
+    assert (try validate_heap_properties(bad_std)).is_err()
+    assert (try validate_heap_properties(heap_props_custom(0, 0))).is_err()
+    assert (try validate_heap_properties(d3d12_types.HeapProperties { heap_type: 99 })).is_err()
+
+    let def_opts = heap_resource_options(heap_props_default(), true)
+    assert (def_opts & port_metal4.RESOURCE_STORAGE_PRIVATE) == port_metal4.RESOURCE_STORAGE_PRIVATE
+    let up_uma = heap_resource_options(heap_props_upload(), true)
+    assert (up_uma & (3u32 << 4)) == port_metal4.RESOURCE_STORAGE_SHARED
+    assert (up_uma & port_metal4.RESOURCE_CPU_CACHE_WRITE_COMBINED) == 0
+    let up_disc = heap_resource_options(heap_props_upload(), false)
+    assert (up_disc & port_metal4.RESOURCE_CPU_CACHE_WRITE_COMBINED) == port_metal4.RESOURCE_CPU_CACHE_WRITE_COMBINED
+
+    // Placement alignment rules.
+    let bd = buffer_desc(256, 0)
+    assert resolve_placement_alignment(bd, 256)? == DEFAULT_ALIGNMENT
+    let bd_small = bd
+    bd_small.alignment = SMALL_ALIGNMENT
+    assert (try resolve_placement_alignment(bd_small, 256)).is_err()
+
+    let td = texture_2d_desc(28, 16, 16, 1, 1, 1, 0)
+    let td_small = td
+    td_small.alignment = SMALL_ALIGNMENT
+    assert resolve_placement_alignment(td_small, 4096)? == SMALL_ALIGNMENT
+    assert (try resolve_placement_alignment(td_small, 16384)).is_err()
+    let td_rt = texture_2d_desc(28, 16, 16, 1, 1, 1, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+    td_rt.alignment = SMALL_ALIGNMENT
+    assert (try resolve_placement_alignment(td_rt, 4096)).is_err()
+    let td_ms = texture_2d_desc(28, 16, 16, 1, 1, 4, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+    assert resolve_placement_alignment(td_ms, 65536)? == MSAA_ALIGNMENT
+    td_ms.alignment = SMALL_MSAA_ALIGNMENT
+    assert resolve_placement_alignment(td_ms, 65536)? == SMALL_MSAA_ALIGNMENT
+
+    // Swapchain color space & pacing helpers.
+    assert color_space_supported(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+    assert color_space_supported(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+    assert color_space_supported(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+    assert !color_space_supported(999)
+    assert default_color_space_for_format(10) == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+    assert default_color_space_for_format(87) == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+    assert present_min_duration(0, 60).is_none()
+    assert present_min_duration(1, 60).is_none()
+    assert present_min_duration(2, 120) is .Some(d) && d > 0.016 && d < 0.017
+
+    // TargetView serialization roundtrip.
+    let rid = ResourceId.from_raw((3u64 << 32) | 7u64)
+    let tv = TargetView {
+        resource: rid
+        format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+        mip: 2u16
+        plane: 0u16
+        first_slice: 1
+        slices: 3
+        texture_type: port_metal4.TEXTURE_TYPE_2D_ARRAY
+        flags: TARGET_FLAG_IS_DSV | TARGET_FLAG_DSV_READ_ONLY_DEPTH
+    }
+    assert TargetView.from_bytes(tv.to_bytes())? == tv
+    assert tv.is_dsv()
+    assert TargetView.null().is_null()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Device open & GetResourceAllocationInfo
+// ---------------------------------------------------------------------------
+
+test "device open allocation info and increment sizes" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        assert !dev.is_destroyed()
+        assert dev.device_removed_reason() == S_OK
+        assert !dev.name()?.is_empty()
+        assert dev.apple_gpu_family()? >= 7
+        assert dev.pci_device_id()? != 0
+        assert dev.max_buffer_length()? > 0
+
+        assert get_descriptor_handle_increment_size(DESC_HEAP_TYPE_CBV_SRV_UAV)? == 24
+        assert get_descriptor_handle_increment_size(DESC_HEAP_TYPE_SAMPLER)? == 24
+        assert get_descriptor_handle_increment_size(DESC_HEAP_TYPE_RTV)? == 32
+        assert get_descriptor_handle_increment_size(DESC_HEAP_TYPE_DSV)? == 32
+        assert (try get_descriptor_handle_increment_size(4)).is_err()
+
+        let b_info = dev.get_resource_allocation_info(buffer_desc(1024, 0))?
+        assert b_info.is_valid()
+        assert b_info.alignment == DEFAULT_ALIGNMENT
+        assert b_info.size_in_bytes == DEFAULT_ALIGNMENT
+        assert ResourceAllocationInfo.from_d3d12(b_info.to_d3d12()) == b_info
+        assert !ResourceAllocationInfo.invalid().is_valid()
+
+        let t_desc = texture_2d_desc(28, 64, 64, 1, 1, 1, 0)
+        let t_info = dev.get_resource_allocation_info(t_desc)?
+        assert t_info.is_valid() && t_info.size_in_bytes >= 64 * 64 * 4
+        assert t_info.alignment >= DEFAULT_ALIGNMENT
+
+        let (batch_total, per) = dev.get_resource_allocation_info_batch([buffer_desc(1024, 0), t_desc])?
+        assert per.len() == 2
+        assert per[0].offset == 0
+        assert per[1].offset >= b_info.size_in_bytes
+        assert per[1].offset % per[1].alignment == 0
+        assert batch_total.size_in_bytes >= per[1].offset + per[1].size_in_bytes
+
+        // Invalid descriptor fails honestly.
+        assert (try dev.get_resource_allocation_info(buffer_desc(0, 0))).is_err()
+
+        // Copyable footprints helper.
+        let (fps, total_bytes) = get_copyable_footprints(t_desc, 0, 1, 0)?
+        assert fps.len() == 1 && total_bytes > 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Committed buffers: Upload map/write/readback, Readback, Private rejection
+// ---------------------------------------------------------------------------
+
+test "committed buffer map refcount upload readback and private rejection" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        let up_id = dev.create_committed_resource(
+            heap_props_upload(), HEAP_FLAG_NONE, buffer_desc(512, 0),
+            STATE_GENERIC_READ, .None, "upload-buf",
+        )?
+        let va = dev.get_resource(up_id)?.gpu_virtual_address()
+        assert va != 0
+        assert dev.get_resource(up_id)?.is_cpu_accessible()
+        assert !dev.get_resource(up_id)?.is_placed()
+        assert dev.get_resource(up_id)?.subresource_count() == 1
+
+        // VA registry lookup resolves owning ResourceId.
+        let hits = dev.resolve_buffer_va(va + 16)
+        assert hits.len() == 1 && hits[0].resource == up_id
+
+        // Nested map/unmap refcounting.
+        let p1 = dev.map_resource(up_id, 0)?
+        let p2 = dev.map_resource(up_id, 0)?
+        assert p1 != 0 && p1 == p2
+        assert dev.get_resource(up_id)?.map_count(0) == 2
+
+        let payload: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0x55, 0xAA, 0xBE, 0xEF]
+        dev.write_buffer(up_id, 32, payload)?
+        let got: [u8; 8] = [0; 8]
+        dev.read_buffer(up_id, 32, mut got)?
+        for i in 0u64..8u64 {
+            assert got[i] == payload[i]
+        }
+
+        // WriteToSubresource / ReadFromSubresource on buffer.
+        let b_box = SubresourceBox { left: 64, top: 0, front: 0, right: 72, bottom: 1, back: 1 }
+        dev.write_subresource(up_id, 0, .Some(b_box), payload, 0, 0)?
+        let got2: [u8; 8] = [0; 8]
+        dev.read_subresource(up_id, 0, .Some(b_box), mut got2, 0, 0)?
+        for i in 0u64..8u64 {
+            assert got2[i] == payload[i]
+        }
+
+        // OOB buffer write/read fails honestly.
+        assert (try dev.write_buffer(up_id, 508, payload)).is_err()
+        assert (try dev.read_buffer(up_id, 508, mut got)).is_err()
+        assert (try dev.map_resource(up_id, 1)).is_err()
+
+        dev.unmap_resource(up_id, 0)?
+        assert dev.get_resource(up_id)?.map_count(0) == 1
+        dev.unmap_resource(up_id, 0)?
+        assert dev.get_resource(up_id)?.map_count(0) == 0
+        // Unmap underflow rejected.
+        assert (try dev.unmap_resource(up_id, 0)).is_err()
+
+        // Default (Private) buffer rejects map / CPU write / CPU read with E_INVALIDARG.
+        let priv_id = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE, buffer_desc(256, 0),
+            STATE_COMMON, .None, "private-buf",
+        )?
+        assert !dev.get_resource(priv_id)?.is_cpu_accessible()
+        assert dev.get_resource(priv_id)?.gpu_virtual_address() != 0
+        match (try dev.map_resource(priv_id, 0)) {
+            .Err(e) => assert e.to_hresult() == E_INVALIDARG
+            .Ok(_) => assert false
+        }
+        assert (try dev.write_buffer(priv_id, 0, payload)).is_err()
+        assert (try dev.read_buffer(priv_id, 0, mut got)).is_err()
+
+        // Commit residency and destroy.
+        dev.commit_residency()?
+        dev.destroy_resource(up_id)?
+        assert dev.resolve_buffer_va(va).is_empty()
+        dev.destroy_resource(priv_id)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Committed 2D/1D/3D/Array/Cube/MSAA textures & replace_region/get_bytes
+// ---------------------------------------------------------------------------
+
+test "committed 2d texture replace_region get_bytes and state tracker" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        // CPU-accessible CUSTOM WRITE_BACK L0 4x4 RGBA8Unorm texture (2 mips).
+        let custom_hp = heap_props_custom(d3d12_types.CPU_PAGE_PROPERTY_WRITE_BACK, d3d12_types.MEMORY_POOL_L0)
+        let tdesc = texture_2d_desc(28, 4, 4, 2u16, 1u16, 1, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        let tex_id = dev.create_committed_resource(
+            custom_hp, HEAP_FLAG_NONE, tdesc, STATE_COMMON, .None, "shared-tex2d",
+        )?
+        assert dev.get_resource(tex_id)?.is_cpu_accessible()
+        assert dev.get_resource(tex_id)?.subresource_count() == 2
+        assert dev.get_resource(tex_id)?.mtl_format() == port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+
+        // Texture Map returns 0 per D3D12 spec and increments refcount.
+        assert dev.map_resource(tex_id, 0)? == 0
+        assert dev.get_resource(tex_id)?.map_count(0) == 1
+
+        let pixels: [u8; 64] = [0; 64]
+        for i in 0u64..64u64 {
+            pixels[i] = ((i * 7 + 3) & 0xFFu64).to_u8()
+        }
+        dev.write_subresource(tex_id, 0, .None, pixels, 16, 0)?
+        let out: [u8; 64] = [0; 64]
+        dev.read_subresource(tex_id, 0, .None, mut out, 16, 0)?
+        for i in 0u64..64u64 {
+            assert out[i] == pixels[i]
+        }
+
+        // Partial 2x2 sub-box update.
+        let patch: [u8; 16] = [0xAA; 16]
+        dev.write_subresource(tex_id, 0, .Some(SubresourceBox.rect_2d(1, 1, 2, 2)), patch, 8, 0)?
+        let patch_out: [u8; 16] = [0; 16]
+        dev.read_subresource(tex_id, 0, .Some(SubresourceBox.rect_2d(1, 1, 2, 2)), mut patch_out, 8, 0)?
+        for i in 0u64..16u64 {
+            assert patch_out[i] == 0xAAu8
+        }
+        // Mip 1 (2x2).
+        dev.write_subresource(tex_id, 1, .None, patch, 8, 0)?
+        dev.unmap_resource(tex_id, 0)?
+
+        // Subresource state tracking (divergent -> uniform).
+        assert dev.resource_state(tex_id, 0)? == STATE_COMMON
+        dev.transition_resource_state(tex_id, 0, STATE_COMMON, STATE_COPY_DEST)?
+        assert dev.resource_state(tex_id, 0)? == STATE_COPY_DEST
+        assert dev.resource_state(tex_id, 1)? == STATE_COMMON
+        // Mismatched before-state rejected.
+        assert (try dev.transition_resource_state(tex_id, RESOURCE_BARRIER_ALL_SUBRESOURCES, STATE_COMMON, STATE_RENDER_TARGET)).is_err()
+        dev.set_resource_state(tex_id, RESOURCE_BARRIER_ALL_SUBRESOURCES, STATE_ALL_SHADER_RESOURCE)?
+        assert dev.resource_state(tex_id, 0)? == STATE_ALL_SHADER_RESOURCE
+        assert dev.resource_state(tex_id, 1)? == STATE_ALL_SHADER_RESOURCE
+
+        // Default (Private) 2D texture rejects map and write_subresource.
+        let ptex = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE, tdesc, STATE_COMMON, .None, "priv-tex2d",
+        )?
+        match (try dev.map_resource(ptex, 0)) {
+            .Err(e) => assert e.to_hresult() == E_INVALIDARG
+            .Ok(_) => assert false
+        }
+        assert (try dev.write_subresource(ptex, 0, .None, pixels, 16, 0)).is_err()
+
+        // Texture on UPLOAD heap is forbidden.
+        assert (try dev.create_committed_resource(heap_props_upload(), HEAP_FLAG_NONE, tdesc, STATE_GENERIC_READ, .None, "bad")).is_err()
+
+        // 1D, 3D, 2D array (6 slices for cube), and 4x MSAA textures.
+        let t1d = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_1d_desc(28, 16, 0u16, 1u16, 0), STATE_COMMON, .None, "t1d")?
+        assert dev.get_resource(t1d)?.desc().mip_levels == 5u16
+        let t3d = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_3d_desc(28, 4, 4, 4u16, 1u16, 0), STATE_COMMON, .None, "t3d")?
+        assert dev.get_resource(t3d)?.mtl_texture_type() == port_metal4.TEXTURE_TYPE_3D
+        let tcube = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_2d_desc(28, 8, 8, 1u16, 6u16, 1, 0), STATE_COMMON, .None, "tcube")?
+        assert dev.get_resource(tcube)?.mtl_texture_type() == port_metal4.TEXTURE_TYPE_2D_ARRAY
+        if dev.mtl_device()?.supports_sample_count(4) {
+            let tms = dev.create_committed_resource(
+                heap_props_default(), HEAP_FLAG_NONE,
+                texture_2d_desc(28, 8, 8, 1u16, 1u16, 4, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                STATE_RENDER_TARGET, .None, "tms",
+            )?
+            assert dev.get_resource(tms)?.mtl_texture_type() == port_metal4.TEXTURE_TYPE_2D_MULTISAMPLE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Placed buffer + texture inside Heap & deferred heap lifetime
+// ---------------------------------------------------------------------------
+
+test "placed buffer and texture inside heap with aliasing and deferred free" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        let custom_hp = heap_props_custom(d3d12_types.CPU_PAGE_PROPERTY_WRITE_BACK, d3d12_types.MEMORY_POOL_L0)
+        let hdesc = d3d12_types.HeapDesc {
+            size_in_bytes: 512 * 1024
+            properties: custom_hp
+            alignment: 0
+            flags: HEAP_FLAG_NONE
+        }
+        let heap_id = dev.create_heap(hdesc, "shared-placement-heap")?
+        assert dev.get_heap(heap_id)?.size() >= 512 * 1024
+        assert dev.get_heap(heap_id)?.placed_count() == 0
+
+        let bdesc = buffer_desc(1024, 0)
+        let binfo = dev.get_resource_allocation_info(bdesc)?
+        let tdesc = texture_2d_desc(28, 16, 16, 1u16, 1u16, 1, 0)
+        let tinfo = dev.get_resource_allocation_info(tdesc)?
+
+        let pbuf = dev.create_placed_resource(heap_id, 0, bdesc, STATE_COMMON, .None, "placed-buf")?
+        let tex_off = align_up_u64(binfo.size_in_bytes, tinfo.alignment, "test tex_off")?
+        let ptex = dev.create_placed_resource(heap_id, tex_off, tdesc, STATE_COMMON, .None, "placed-tex")?
+        assert dev.get_heap(heap_id)?.placed_count() == 2
+        assert dev.get_resource(pbuf)?.is_placed()
+        assert dev.get_resource(ptex)?.is_placed()
+        assert !dev.get_resource(pbuf)?.may_alias_placed()
+        assert !dev.get_resource(ptex)?.may_alias_placed()
+
+        // Placed buffer CPU write/readback.
+        let data: [u8; 4] = [1, 2, 3, 4]
+        dev.write_buffer(pbuf, 0, data)?
+        let rd: [u8; 4] = [0; 4]
+        dev.read_buffer(pbuf, 0, mut rd)?
+        assert rd[0] == 1 && rd[3] == 4
+
+        // Unaligned & OOB offsets rejected.
+        assert (try dev.create_placed_resource(heap_id, 1024, bdesc, STATE_COMMON, .None, "unaligned")).is_err()
+        assert (try dev.create_placed_resource(heap_id, 512 * 1024, bdesc, STATE_COMMON, .None, "oob")).is_err()
+
+        // Overlapping placed buffer marks both aliased.
+        let alias_buf = dev.create_placed_resource(heap_id, 0, bdesc, STATE_COMMON, .None, "alias-buf")?
+        assert dev.get_resource(pbuf)?.may_alias_placed()
+        assert dev.get_resource(alias_buf)?.may_alias_placed()
+
+        // Destroy heap while placed resources remain live: HeapId becomes stale immediately,
+        // while underlying MTLHeap stays deferred until all placed resources are destroyed.
+        dev.destroy_heap(heap_id)?
+        assert (try dev.get_heap(heap_id)).is_err()
+        assert dev.stats().deferred_heaps == 1
+
+        dev.destroy_resource(alias_buf)?
+        dev.destroy_resource(pbuf)?
+        assert dev.stats().deferred_heaps == 1
+        dev.destroy_resource(ptex)?
+        assert dev.stats().deferred_heaps == 0
+        assert dev.stats().live_heap_bytes == 0
+
+        // Category deny flags enforced.
+        let buf_only_heap = dev.create_heap(d3d12_types.HeapDesc {
+            size_in_bytes: 256 * 1024
+            properties: heap_props_default()
+            alignment: 0
+            flags: HEAP_FLAG_ALLOW_ONLY_BUFFERS
+        }, "buf-only")?
+        assert (try dev.create_placed_resource(buf_only_heap, 0, tdesc, STATE_COMMON, .None, "denied")).is_err()
+        let ok_b = dev.create_placed_resource(buf_only_heap, 0, bdesc, STATE_COMMON, .None, "ok-b")?
+        assert !dev.get_resource(ok_b)?.is_cpu_accessible()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fence: CPU signal, wait_ms, timeout, set_event_on_completion, wait_forever
+// ---------------------------------------------------------------------------
+
+test "fence signal wait timeout and completion waiter" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        let fid = dev.create_fence(2, FENCE_FLAG_NONE)?
+        assert dev.fence_completed_value(fid)? == 2
+        assert dev.fence_wait_ms(fid, 2, 0)? == .Signaled
+        assert dev.fence_wait_ms(fid, 5, 2)? == .TimedOut
+        assert dev.fence_set_event_on_completion(fid, 2)?.is_none()
+
+        // Decreasing signal value is rejected honestly.
+        assert (try dev.fence_signal_cpu(fid, 1)).is_err()
+
+        let .Some(waiter) = dev.fence_set_event_on_completion(fid, 5)? else {
+            assert false
+            return
+        }
+        defer waiter.close()
+        assert waiter.wait_ms(2)? == .TimedOut
+
+        // Semaphore-backed completion notification.
+        let sem = port_metal4.Semaphore.create(0)?
+        defer sem.release()
+        dev.get_fence(fid)?.set_event_on_completion_sem(5, sem)?
+        assert sem.wait_ns(1_000_000)? == .TimedOut
+
+        dev.fence_signal_cpu(fid, 5)?
+        assert dev.fence_completed_value(fid)? == 5
+        assert dev.fence_wait_ms(fid, 5, 1000)? == .Signaled
+        dev.fence_wait_forever(fid, 5)?
+        assert waiter.wait_ms(5000)? == .Signaled
+        assert sem.wait_ns(5_000_000_000)? == .Signaled
+
+        dev.destroy_fence(fid)?
+        assert (try dev.fence_completed_value(fid)).is_err()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. DescriptorHeap, CBV/SRV/UAV/RTV/DSV/Sampler, copy_descriptors_simple & ViewPool
+// ---------------------------------------------------------------------------
+
+test "descriptor heaps views copy_descriptors_simple null and oob" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        // Invalid descriptor heap descriptors rejected.
+        assert (try dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_RTV, num_descriptors: 4, flags: DESC_HEAP_FLAG_SHADER_VISIBLE }, "bad")).is_err()
+        assert (try dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_DSV, num_descriptors: 4, flags: DESC_HEAP_FLAG_SHADER_VISIBLE }, "bad")).is_err()
+        assert (try dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV, num_descriptors: 0, flags: 0 }, "bad")).is_err()
+        assert (try dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_SAMPLER, num_descriptors: 2049, flags: DESC_HEAP_FLAG_SHADER_VISIBLE }, "bad")).is_err()
+
+        let cpu_res_heap = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV, num_descriptors: 16, flags: 0 }, "cpu-res")?
+        let sv_res_heap = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV, num_descriptors: 16, flags: DESC_HEAP_FLAG_SHADER_VISIBLE }, "sv-res")?
+        let cpu_smp_heap = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_SAMPLER, num_descriptors: 4, flags: 0 }, "cpu-smp")?
+        let sv_smp_heap = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_SAMPLER, num_descriptors: 4, flags: DESC_HEAP_FLAG_SHADER_VISIBLE }, "sv-smp")?
+        let rtv_heap = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_RTV, num_descriptors: 4, flags: 0 }, "rtv")?
+        let dsv_heap = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_DSV, num_descriptors: 4, flags: 0 }, "dsv")?
+
+        assert dev.get_desc_heap(cpu_res_heap)?.gpu_descriptor_handle_for_heap_start().is_null()
+        assert !dev.get_desc_heap(sv_res_heap)?.gpu_descriptor_handle_for_heap_start().is_null()
+        assert dev.get_desc_heap(sv_res_heap)?.mtl_buffer().is_some()
+
+        let cpu_start = dev.get_desc_heap(cpu_res_heap)?.cpu_descriptor_handle_for_heap_start()
+        let sv_start = dev.get_desc_heap(sv_res_heap)?.cpu_descriptor_handle_for_heap_start()
+        let inc = RESOURCE_DESCRIPTOR_SIZE
+
+        // Resources for views.
+        let buf = dev.create_committed_resource(heap_props_upload(), HEAP_FLAG_NONE, buffer_desc(4096, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), STATE_COMMON, .None, "view-buf")?
+        let ctr_buf = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, buffer_desc(4096, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), STATE_COMMON, .None, "ctr-buf")?
+        let buf_va = dev.get_resource(buf)?.gpu_virtual_address()
+        let tex = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_2d_desc(28, 8, 8, 2u16, 2u16, 1, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET | d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), STATE_COMMON, .None, "view-tex")?
+        let depth_tex = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_2d_desc(40, 8, 8, 1u16, 1u16, 1, d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | d3d12_types.RESOURCE_FLAG_DENY_SHADER_RESOURCE), STATE_DEPTH_WRITE, .None, "view-depth")?
+        let typeless_depth = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_2d_desc(39, 8, 8, 1u16, 1u16, 1, d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), STATE_DEPTH_WRITE, .None, "view-r32-typeless")?
+
+        // Slot 0: CBV (valid), plus misaligned CBV rejected.
+        let aligned_va = align_up_u64(buf_va, 256, "cbv align")?
+        dev.create_cbv(.Some(CbvDesc.new(aligned_va, 256)), cpu_start.offset(0, inc)?)?
+        let e_cbv = dev.read_descriptor_entry(cpu_start.offset(0, inc)?)?
+        assert e_cbv.gpu_va == aligned_va && (e_cbv.metadata & 0xFFFF_FFFFu64) == 256
+        assert (try dev.create_cbv(.Some(CbvDesc.new(aligned_va, 128)), cpu_start.offset(0, inc)?)).is_err()
+
+        // Slot 1: Null CBV & Null SRV.
+        dev.create_cbv(.None, cpu_start.offset(1, inc)?)?
+        assert dev.read_descriptor_entry(cpu_start.offset(1, inc)?)? == dxbc_core.DescriptorTableEntry.null()
+        dev.create_srv(.None, .None, cpu_start.offset(1, inc)?)?
+        assert dev.read_descriptor_entry(cpu_start.offset(1, inc)?)? == dxbc_core.DescriptorTableEntry.null()
+
+        // Slot 2: Whole texture SRV (identity -> base texture ID, 0 extra views).
+        let vp_before = dev.view_pool_stats()
+        dev.create_srv(.Some(tex), .None, cpu_start.offset(2, inc)?)?
+        let e_id = dev.read_descriptor_entry(cpu_start.offset(2, inc)?)?
+        assert e_id.texture_view_id != 0
+        assert dev.resolve_texture_id(e_id.texture_view_id) == .Some(tex)
+        assert dev.view_pool_stats().active_views == vp_before.active_views
+
+        // Slot 3: Non-identity SRV (mip 1, slice 1, swizzled) -> uses ViewPool if supported.
+        let srv_sub = SrvDesc {
+            format: 28
+            view_dimension: SRV_DIM_TEXTURE2DARRAY
+            shader_4_component_mapping: 0x060Au32
+            most_detailed_mip: 1
+            mip_levels: 1
+            first_array_slice: 1
+            array_size: 1
+        }
+        dev.create_srv(.Some(tex), .Some(srv_sub), cpu_start.offset(3, inc)?)?
+        let e_sub = dev.read_descriptor_entry(cpu_start.offset(3, inc)?)?
+        assert e_sub.texture_view_id != 0 && e_sub.texture_view_id != e_id.texture_view_id
+        assert dev.resolve_texture_id(e_sub.texture_view_id) == .Some(tex)
+        if dev.supports_tex_view_pool() {
+            assert dev.view_pool_stats().active_views == vp_before.active_views + 1
+            // Repeat creation hits cache (no extra slot allocated).
+            dev.create_srv(.Some(tex), .Some(srv_sub), cpu_start.offset(3, inc)?)?
+            assert dev.view_pool_stats().active_views == vp_before.active_views + 1
+        }
+
+        // Slot 4: Raw buffer SRV.
+        let srv_raw = SrvDesc {
+            format: 39
+            view_dimension: SRV_DIM_BUFFER
+            first_element: 0
+            num_elements: 64
+            flags: BUFFER_SRV_FLAG_RAW
+        }
+        dev.create_srv(.Some(buf), .Some(srv_raw), cpu_start.offset(4, inc)?)?
+        let e_raw = dev.read_descriptor_entry(cpu_start.offset(4, inc)?)?
+        assert e_raw.gpu_va == buf_va && (e_raw.metadata & 0xFFFF_FFFFu64) == 256
+
+        // Slot 5: Typed buffer SRV (R32_UINT, offset 0 -> native).
+        let srv_typed = SrvDesc {
+            format: 42
+            view_dimension: SRV_DIM_BUFFER
+            first_element: 0
+            num_elements: 16
+        }
+        dev.create_srv(.Some(buf), .Some(srv_typed), cpu_start.offset(5, inc)?)?
+        let e_typed = dev.read_descriptor_entry(cpu_start.offset(5, inc)?)?
+        assert e_typed.gpu_va == buf_va && e_typed.texture_view_id != 0
+        assert (e_typed.metadata >> 63) == 1
+
+        // Slot 6: Unaligned typed buffer SRV (first_element=1, offset=4) -> software fallback when align > 4.
+        let srv_unaligned = SrvDesc {
+            format: 42
+            view_dimension: SRV_DIM_BUFFER
+            first_element: 1
+            num_elements: 15
+        }
+        dev.create_srv(.Some(buf), .Some(srv_unaligned), cpu_start.offset(6, inc)?)?
+        let e_unaligned = dev.read_descriptor_entry(cpu_start.offset(6, inc)?)?
+        assert e_unaligned.gpu_va == buf_va + 4 && (e_unaligned.metadata >> 63) == 1
+
+        // Slot 7: Structured buffer UAV with counter (offset 12 -> aligned + el_off).
+        let uav_ctr = UavDesc {
+            view_dimension: UAV_DIM_BUFFER
+            first_element: 0
+            num_elements: 16
+            structure_byte_stride: 16
+            counter_offset_in_bytes: 12
+        }
+        dev.create_uav(.Some(buf), .Some(ctr_buf), .Some(uav_ctr), cpu_start.offset(7, inc)?)?
+        let e_uav = dev.read_descriptor_entry(cpu_start.offset(7, inc)?)?
+        assert e_uav.gpu_va == buf_va && e_uav.texture_view_id != 0
+        assert (e_uav.metadata >> 63) == 0
+
+        // Slot 8: Same-buffer embedded counter UAV.
+        let uav_self = UavDesc {
+            view_dimension: UAV_DIM_BUFFER
+            first_element: 0
+            num_elements: 16
+            structure_byte_stride: 16
+            counter_offset_in_bytes: 256
+        }
+        dev.create_uav(.Some(buf), .Some(buf), .Some(uav_self), cpu_start.offset(8, inc)?)?
+        assert dev.read_descriptor_entry(cpu_start.offset(8, inc)?)?.texture_view_id != 0
+
+        // Slot 9: Texture UAV (mip 1, slice 1).
+        let uav_tex = UavDesc {
+            format: 28
+            view_dimension: UAV_DIM_TEXTURE2DARRAY
+            mip_slice: 1
+            first_array_slice: 1
+            array_size: 1
+        }
+        dev.create_uav(.Some(tex), .None, .Some(uav_tex), cpu_start.offset(9, inc)?)?
+        assert dev.read_descriptor_entry(cpu_start.offset(9, inc)?)?.texture_view_id != 0
+
+        // Slot 10: Null UAV & RTAS SRV.
+        dev.create_uav(.None, .None, .None, cpu_start.offset(10, inc)?)?
+        assert dev.read_descriptor_entry(cpu_start.offset(10, inc)?)? == dxbc_core.DescriptorTableEntry.null()
+        let rtas_srv = SrvDesc { view_dimension: SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE, first_element: 0x1234_5600u64 }
+        dev.create_srv(.None, .Some(rtas_srv), cpu_start.offset(11, inc)?)?
+        assert dev.read_descriptor_entry(cpu_start.offset(11, inc)?)?.gpu_va == 0x1234_5600u64
+
+        // Negative view checks: DENY_SHADER_RESOURCE, missing ALLOW_UNORDERED_ACCESS, typeless w/o desc, wrong heap type.
+        assert (try dev.create_srv(.Some(depth_tex), .None, cpu_start.offset(12, inc)?)).is_err()
+        assert (try dev.create_uav(.Some(depth_tex), .None, .None, cpu_start.offset(12, inc)?)).is_err()
+        assert (try dev.create_srv(.Some(typeless_depth), .None, cpu_start.offset(12, inc)?)).is_err()
+        assert (try dev.create_cbv(.None, dev.get_desc_heap(rtv_heap)?.cpu_descriptor_handle_for_heap_start())).is_err()
+
+        // CopyDescriptorsSimple: CPU-only -> shader-visible (12 slots).
+        dev.copy_descriptors_simple(12, sv_start, cpu_start, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.read_descriptor_entry(sv_start.offset(0, inc)?)? == e_cbv
+        assert dev.read_descriptor_entry(sv_start.offset(3, inc)?)? == e_sub
+        assert dev.read_descriptor_entry(sv_start.offset(7, inc)?)? == e_uav
+        assert dev.read_descriptor_entry(sv_start.offset(11, inc)?)?.gpu_va == 0x1234_5600u64
+
+        // Overlapping copy within CPU-only heap.
+        dev.copy_descriptors_simple(4, cpu_start.offset(2, inc)?, cpu_start.offset(0, inc)?, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.read_descriptor_entry(cpu_start.offset(2, inc)?)? == e_cbv
+        assert dev.read_descriptor_entry(cpu_start.offset(5, inc)?)? == e_sub
+
+        // Zero-count copy is a no-op; OOB, misaligned, shader-visible source, and wrong type rejected.
+        dev.copy_descriptors_simple(0, sv_start, cpu_start, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert (try dev.copy_descriptors_simple(5, sv_start.offset(14, inc)?, cpu_start, DESC_HEAP_TYPE_CBV_SRV_UAV)).is_err()
+        assert (try dev.copy_descriptors_simple(1, CpuDescriptorHandle { ptr: sv_start.ptr + 1 }, cpu_start, DESC_HEAP_TYPE_CBV_SRV_UAV)).is_err()
+        assert (try dev.copy_descriptors_simple(1, cpu_start, sv_start, DESC_HEAP_TYPE_CBV_SRV_UAV)).is_err()
+        assert (try dev.copy_descriptors_simple(1, sv_start, cpu_start, DESC_HEAP_TYPE_SAMPLER)).is_err()
+        assert (try dev.create_cbv(.None, sv_start.offset(16, inc)?)).is_err()
+
+        // GPU descriptor handle reverse lookup.
+        let sv_gpu = dev.get_desc_heap(sv_res_heap)?.gpu_handle(3)?
+        assert dev.resolve_gpu_descriptor_handle(sv_gpu) == .Some((sv_res_heap, 3))
+
+        // RTV & DSV creation (including typeless R32_TYPELESS -> D32_FLOAT DSV, null views, and rejections).
+        let rtv_s = dev.get_desc_heap(rtv_heap)?.cpu_descriptor_handle_for_heap_start()
+        let rtv_inc = TARGET_DESCRIPTOR_SIZE
+        dev.create_rtv(.Some(tex), .None, rtv_s.offset(0, rtv_inc)?)?
+        let tv_r = dev.read_target_view(rtv_s.offset(0, rtv_inc)?)?
+        assert tv_r.resource == tex && !tv_r.is_dsv() && tv_r.slices == 2
+        dev.create_rtv(.None, .None, rtv_s.offset(1, rtv_inc)?)?
+        assert dev.read_target_view(rtv_s.offset(1, rtv_inc)?)?.is_null()
+        assert (try dev.create_rtv(.Some(depth_tex), .None, rtv_s.offset(2, rtv_inc)?)).is_err()
+        assert (try dev.create_rtv(.Some(buf), .None, rtv_s.offset(2, rtv_inc)?)).is_err()
+        assert (try dev.create_rtv(.Some(tex), .Some(RtvDesc { format: 28, view_dimension: RTV_DIM_TEXTURE2D, mip_slice: 9 }), rtv_s.offset(2, rtv_inc)?)).is_err()
+        dev.copy_descriptors_simple(1, rtv_s.offset(3, rtv_inc)?, rtv_s.offset(0, rtv_inc)?, DESC_HEAP_TYPE_RTV)?
+        assert dev.read_target_view(rtv_s.offset(3, rtv_inc)?)? == tv_r
+
+        let dsv_s = dev.get_desc_heap(dsv_heap)?.cpu_descriptor_handle_for_heap_start()
+        dev.create_dsv(.Some(depth_tex), .None, dsv_s.offset(0, rtv_inc)?)?
+        let tv_d0 = dev.read_target_view(dsv_s.offset(0, rtv_inc)?)?
+        assert tv_d0.resource == depth_tex && tv_d0.is_dsv()
+        let dsv_cast = DsvDesc { format: 40, view_dimension: DSV_DIM_TEXTURE2D, flags: DSV_FLAG_READ_ONLY_DEPTH }
+        dev.create_dsv(.Some(typeless_depth), .Some(dsv_cast), dsv_s.offset(1, rtv_inc)?)?
+        let tv_d1 = dev.read_target_view(dsv_s.offset(1, rtv_inc)?)?
+        assert tv_d1.is_dsv() && (tv_d1.flags & TARGET_FLAG_DSV_READ_ONLY_DEPTH) != 0
+        dev.create_dsv(.None, .None, dsv_s.offset(2, rtv_inc)?)?
+        assert dev.read_target_view(dsv_s.offset(2, rtv_inc)?)?.is_null()
+        assert (try dev.create_dsv(.Some(tex), .None, dsv_s.offset(3, rtv_inc)?)).is_err()
+
+        // Sampler creation via sampler_new_v2 + caching + copy to shader-visible heap.
+        let smp_c = dev.get_desc_heap(cpu_smp_heap)?.cpu_descriptor_handle_for_heap_start()
+        let smp_sv = dev.get_desc_heap(sv_smp_heap)?.cpu_descriptor_handle_for_heap_start()
+        let sd = SamplerDesc {
+            filter: FILTER_ANISOTROPIC
+            address_u: ADDRESS_MODE_BORDER
+            address_v: ADDRESS_MODE_WRAP
+            address_w: ADDRESS_MODE_CLAMP
+            max_anisotropy: 4
+            border_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+            mip_lod_bias: -0.5f32
+        }
+        dev.create_sampler(sd, smp_c.offset(0, inc)?)?
+        dev.create_sampler(sd, smp_c.offset(1, inc)?)?
+        let es0 = dev.read_descriptor_entry(smp_c.offset(0, inc)?)?
+        let es1 = dev.read_descriptor_entry(smp_c.offset(1, inc)?)?
+        assert es0.gpu_va != 0 && es0 == es1
+        assert dev.stats().cached_samplers == 1
+        dev.copy_descriptors_simple(2, smp_sv, smp_c, DESC_HEAP_TYPE_SAMPLER)?
+        assert dev.read_descriptor_entry(smp_sv.offset(0, inc)?)? == es0
+
+        let bad_smp = SamplerDesc { address_u: 99 }
+        assert (try dev.create_sampler(bad_smp, smp_c.offset(2, inc)?)).is_err()
+
+        // Destroying tex recycles its pooled view slot(s) and unregisters IDs.
+        let active_before_drop = dev.view_pool_stats().active_views
+        let pooled_on_tex = dev.get_resource(tex)?.pooled_view_count()
+        dev.destroy_resource(tex)?
+        assert dev.resolve_texture_id(e_sub.texture_view_id).is_none()
+        assert dev.view_pool_stats().active_views + pooled_on_tex == active_before_drop
+    }
+}
+
+test "view pool fallback retained texture view path" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+        dev.disable_view_pool()
+        assert !dev.supports_tex_view_pool()
+
+        let heap = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV, num_descriptors: 4, flags: 0 }, "fb-heap")?
+        let start = dev.get_desc_heap(heap)?.cpu_descriptor_handle_for_heap_start()
+        let tex = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_2d_desc(28, 8, 8, 2u16, 1u16, 1, 0), STATE_COMMON, .None, "fb-tex")?
+        let srv = SrvDesc { format: 28, view_dimension: SRV_DIM_TEXTURE2D, most_detailed_mip: 1, mip_levels: 1 }
+        dev.create_srv(.Some(tex), .Some(srv), start)?
+        let e = dev.read_descriptor_entry(start)?
+        assert e.texture_view_id != 0
+        assert dev.get_resource(tex)?.cached_view_count() == 1
+        assert dev.get_resource(tex)?.pooled_view_count() == 0
+        dev.destroy_resource(tex)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Swapchain (headless & CAMetalLayer) and MetalFX SpatialScaler
+// ---------------------------------------------------------------------------
+
+test "swapchain headless and metal layer lifecycle" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        // Headless swapchain validation & cycling.
+        let bad_sc = SwapchainDesc { width: 64, height: 64, format: 87, buffer_count: 1 }
+        assert (try dev.create_swapchain(.None, bad_sc)).is_err()
+        let zero_sc = SwapchainDesc { width: 0, height: 64, format: 87, buffer_count: 2 }
+        assert (try dev.create_swapchain(.None, zero_sc)).is_err()
+
+        let hsc = dev.create_swapchain(.None, SwapchainDesc { width: 64, height: 32, format: 87, buffer_count: 2 })?
+        assert dev.get_swapchain(hsc)?.is_headless()
+        assert dev.swapchain_current_back_buffer_index(hsc)? == 0
+        let b0 = dev.swapchain_get_buffer(hsc, 0)?
+        let b1 = dev.swapchain_get_buffer(hsc, 1)?
+        assert b0 != b1
+        assert (try dev.swapchain_get_buffer(hsc, 2)).is_err()
+        assert dev.swapchain_acquire_next_drawable(hsc)?.is_none()
+
+        dev.swapchain_present(hsc, 0, DXGI_PRESENT_TEST)?
+        assert dev.swapchain_current_back_buffer_index(hsc)? == 0
+        dev.swapchain_present(hsc, 0, 0)?
+        assert dev.swapchain_current_back_buffer_index(hsc)? == 1
+        dev.swapchain_present(hsc, 1, 0)?
+        assert dev.swapchain_current_back_buffer_index(hsc)? == 0
+        assert (try dev.swapchain_present(hsc, 5, 0)).is_err()
+        assert (try dev.swapchain_present(hsc, 1, DXGI_PRESENT_ALLOW_TEARING)).is_err()
+        assert (try dev.swapchain_present(hsc, 0, DXGI_PRESENT_ALLOW_TEARING)).is_err()
+
+        dev.resize_swapchain_buffers(hsc, 3, 128, 64, 0, SWAPCHAIN_FLAG_ALLOW_TEARING)?
+        assert dev.get_swapchain(hsc)?.buffer_count() == 3
+        assert dev.get_swapchain(hsc)?.width() == 128
+        assert dev.get_swapchain(hsc)?.format() == 87
+        assert (try dev.get_resource(b0)).is_err()
+        dev.swapchain_present(hsc, 0, DXGI_PRESENT_ALLOW_TEARING)?
+        assert dev.swapchain_current_back_buffer_index(hsc)? == 1
+        dev.destroy_swapchain(hsc)?
+
+        // Layered swapchain backed by CAMetalLayer.
+        let layer = port_metal4.MetalLayer.new()?
+        defer port_metal4.release(layer.handle())
+        let lsc = dev.create_swapchain(.Some(layer), SwapchainDesc { width: 128, height: 64, format: 87, buffer_count: 2 })?
+        assert !dev.get_swapchain(lsc)?.is_headless()
+        let m = dev.swapchain_metrics(lsc)?
+        assert m.drawable_w == 128.0 && m.drawable_h == 64.0
+        dev.swapchain_set_colorspace(lsc, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)?
+        dev.swapchain_set_colorspace(lsc, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)?
+        assert (try dev.swapchain_set_colorspace(lsc, 999)).is_err()
+        if dev.swapchain_acquire_next_drawable(lsc)?.is_some() {
+            // Double acquire without present returns DXGI_ERROR_WAS_STILL_DRAWING.
+            match (try dev.swapchain_acquire_next_drawable(lsc)) {
+                .Err(e) => assert e.to_hresult() == DXGI_ERROR_WAS_STILL_DRAWING
+                .Ok(_) => assert false
+            }
+            dev.swapchain_present(lsc, 2, 0)?
+        } else {
+            dev.swapchain_present(lsc, 0, 0)?
+        }
+        dev.destroy_swapchain(lsc)?
+    }
+}
+
+test "spatial scaler create check and deferred temporal stubs" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        // Deferred MetalFX entry points return honest E_NOTIMPL.
+        match (try dev.create_temporal_scaler()) {
+            .Err(e) => assert e.to_hresult() == E_NOTIMPL
+            .Ok(_) => assert false
+        }
+        match (try dev.create_temporal_denoised_scaler()) {
+            .Err(e) => assert e.to_hresult() == E_NOTIMPL
+            .Ok(_) => assert false
+        }
+        match (try dev.create_frame_interpolator()) {
+            .Err(e) => assert e.to_hresult() == E_NOTIMPL
+            .Ok(_) => assert false
+        }
+
+        // Invalid dimensions / downscale rejected even before creation.
+        let down = SpatialScalerDesc {
+            input_width: 128, input_height: 128, output_width: 64, output_height: 64
+            color_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+            output_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+        }
+        assert (try dev.create_spatial_scaler(down)).is_err()
+
+        if dev.supports_spatial_scaler()? {
+            let desc = SpatialScalerDesc.from_dxgi(64, 64, 128, 128, 28, 28, .Perceptual)?
+            let sid = dev.create_spatial_scaler(desc)?
+            assert dev.get_scaler(sid)?.encode_count() == 0
+
+            let mtl = dev.mtl_device()?
+            let q = port_metal4.CommandQueue.new(mtl)?
+            defer port_metal4.release(q.handle())
+            dev.attach_residency(q)?
+            let alloc = port_metal4.CommandAllocator.new(mtl)?
+            defer port_metal4.release(alloc.handle())
+            let cb = port_metal4.CommandBuffer.new(mtl)?
+            defer port_metal4.release(cb.handle())
+
+            let in_tex = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_2d_desc(28, 64, 64, 1u16, 1u16, 1, 0), STATE_ALL_SHADER_RESOURCE, .None, "fx-in")?
+            let out_tex = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_2d_desc(28, 128, 128, 1u16, 1u16, 1, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET), STATE_UNORDERED_ACCESS, .None, "fx-out")?
+            dev.commit_residency()?
+
+            cb.begin(alloc)
+            // OOB content dimensions rejected honestly.
+            assert (try dev.encode_spatial_scaler(sid, cb, in_tex, out_tex, 65, 64, port_metal4.Fence.null())).is_err()
+            dev.encode_spatial_scaler(sid, cb, in_tex, out_tex, 64, 64, port_metal4.Fence.null())?
+            assert dev.get_scaler(sid)?.encode_count() == 1
+            cb.end()
+            q.commit_sync([cb])?
+
+            dev.destroy_spatial_scaler(sid)?
+            assert (try dev.get_scaler(sid)).is_err()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Stale handles after slot reuse & device destroy
+// ---------------------------------------------------------------------------
+
+test "stale handles after slot reuse and clean device destroy" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+
+        let r1 = dev.create_committed_resource(heap_props_upload(), HEAP_FLAG_NONE, buffer_desc(64, 0), STATE_COMMON, .None, "r1")?
+        dev.destroy_resource(r1)?
+        let r2 = dev.create_committed_resource(heap_props_upload(), HEAP_FLAG_NONE, buffer_desc(64, 0), STATE_COMMON, .None, "r2")?
+        assert r2.index() == r1.index()
+        assert r2.generation() == r1.generation() + 1
+        match (try dev.get_resource(r1)) {
+            .Err(.StaleHandle { .. }) => {}
+            _ => assert false
+        }
+        assert (try dev.destroy_resource(r1)).is_err()
+
+        let h1 = dev.create_heap(d3d12_types.HeapDesc { size_in_bytes: 65536, properties: heap_props_default() }, "h1")?
+        let f1 = dev.create_fence(0, 0)?
+        let dh1 = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_RTV, num_descriptors: 2 }, "dh1")?
+        let sc1 = dev.create_swapchain(.None, SwapchainDesc { width: 16, height: 16, format: 87, buffer_count: 2 })?
+
+        // Clean destroy releases every remaining handle and is idempotent.
+        dev.destroy()
+        dev.destroy()
+        assert dev.is_destroyed()
+        let st = dev.stats()
+        assert st.heaps == 0 && st.resources == 0 && st.fences == 0 && st.desc_heaps == 0 && st.swapchains == 0 && st.scalers == 0
+
+        match (try dev.get_heap(h1)) { .Err(.DeviceRemoved { .. }) => {}, _ => assert false }
+        match (try dev.get_resource(r2)) { .Err(.DeviceRemoved { .. }) => {}, _ => assert false }
+        match (try dev.get_fence(f1)) { .Err(.DeviceRemoved { .. }) => {}, _ => assert false }
+        match (try dev.get_desc_heap(dh1)) { .Err(.DeviceRemoved { .. }) => {}, _ => assert false }
+        match (try dev.get_swapchain(sc1)) { .Err(.DeviceRemoved { .. }) => {}, _ => assert false }
+    }
+}
+
+test "raw descriptor decoders texture view dimensions and device removal" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        // Raw 40-byte SRV & UAV decoders + 6-word RTV & DSV decoders.
+        let raw_srv: [u8; 40] = [0; 40]
+        std.bytes.store_u32_le_slice(mut raw_srv, 0, 28)
+        std.bytes.store_u32_le_slice(mut raw_srv, 4, SRV_DIM_TEXTURE2DARRAY)
+        std.bytes.store_u32_le_slice(mut raw_srv, 8, DEFAULT_SHADER_4_COMPONENT_MAPPING)
+        std.bytes.store_u32_le_slice(mut raw_srv, 16, 1)
+        std.bytes.store_u32_le_slice(mut raw_srv, 20, 2)
+        std.bytes.store_u32_le_slice(mut raw_srv, 24, 3)
+        std.bytes.store_u32_le_slice(mut raw_srv, 28, 4)
+        let ds = SrvDesc.from_raw_bytes(raw_srv)?
+        assert ds.format == 28 && ds.view_dimension == SRV_DIM_TEXTURE2DARRAY
+        assert ds.most_detailed_mip == 1 && ds.mip_levels == 2 && ds.first_array_slice == 3 && ds.array_size == 4
+
+        let raw_uav: [u8; 40] = [0; 40]
+        std.bytes.store_u32_le_slice(mut raw_uav, 4, UAV_DIM_BUFFER)
+        std.bytes.store_u64_le_slice(mut raw_uav, 8, 2)
+        std.bytes.store_u32_le_slice(mut raw_uav, 16, 16)
+        std.bytes.store_u32_le_slice(mut raw_uav, 20, 32)
+        std.bytes.store_u64_le_slice(mut raw_uav, 24, 64)
+        let du = UavDesc.from_raw_bytes(raw_uav)?
+        assert du.first_element == 2 && du.num_elements == 16 && du.structure_byte_stride == 32 && du.counter_offset_in_bytes == 64
+
+        let dr = RtvDesc.from_words([28, RTV_DIM_TEXTURE2DARRAY, 1, 2, 3, 0])?
+        assert dr.mip_slice == 1 && dr.first_slice == 2 && dr.slice_count == 3
+        let dd = DsvDesc.from_words([40, DSV_DIM_TEXTURE2D, DSV_FLAG_READ_ONLY_DEPTH, 2, 0, 0])?
+        assert dd.mip_slice == 2 && dd.flags == DSV_FLAG_READ_ONLY_DEPTH
+
+        // Sampler min/max reduction requires Apple GPU Family 10+.
+        let min_smp = SamplerDesc { filter: FILTER_MINIMUM_MIN_MAG_MIP_LINEAR }
+        assert (try min_smp.to_metal_v2(9)).is_err()
+        assert min_smp.to_metal_v2(10)?.reduction_mode == port_metal4.SAMPLER_REDUCTION_MINIMUM
+        let cmp_smp = SamplerDesc { filter: FILTER_COMPARISON_MIN_MAG_MIP_LINEAR, comparison_func: COMPARISON_LESS_EQUAL }
+        assert cmp_smp.to_metal_v2(9)?.compare_fn == port_metal4.COMPARE_LESS_EQUAL
+
+        // 1D, 3D, Cube SRVs + D24S8 typeless depth/stencil SRV + mark_device_removed.
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+        let heap = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV, num_descriptors: 8 }, "dims")?
+        let base = dev.get_desc_heap(heap)?.cpu_descriptor_handle_for_heap_start()
+        let inc = RESOURCE_DESCRIPTOR_SIZE
+
+        let t1d = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_1d_desc(28, 16, 1u16, 1u16, 0), STATE_COMMON, .None, "d1")?
+        let t3d = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_3d_desc(28, 4, 4, 4u16, 1u16, 0), STATE_COMMON, .None, "d3")?
+        let tcube = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_2d_desc(28, 8, 8, 1u16, 6u16, 1, 0), STATE_COMMON, .None, "dc")?
+        let td24s8 = dev.create_committed_resource(heap_props_default(), HEAP_FLAG_NONE, texture_2d_desc(44, 8, 8, 1u16, 1u16, 1, d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), STATE_DEPTH_WRITE, .None, "d24s8")?
+
+        dev.create_srv(.Some(t1d), .Some(SrvDesc { format: 28, view_dimension: SRV_DIM_TEXTURE1D, mip_levels: 1 }), base.offset(0, inc)?)?
+        dev.create_srv(.Some(t3d), .Some(SrvDesc { format: 28, view_dimension: SRV_DIM_TEXTURE3D, mip_levels: 1 }), base.offset(1, inc)?)?
+        dev.create_srv(.Some(tcube), .Some(SrvDesc { format: 28, view_dimension: SRV_DIM_TEXTURECUBE, mip_levels: 1 }), base.offset(2, inc)?)?
+        dev.create_srv(.Some(td24s8), .Some(SrvDesc { format: 46, view_dimension: SRV_DIM_TEXTURE2D, mip_levels: 1 }), base.offset(3, inc)?)?
+        dev.create_srv(.Some(td24s8), .Some(SrvDesc { format: 47, view_dimension: SRV_DIM_TEXTURE2D, mip_levels: 1 }), base.offset(4, inc)?)?
+        for i in 0u32..5u32 {
+            assert dev.read_descriptor_entry(base.offset(i, inc)?)?.texture_view_id != 0
+        }
+
+        // Open shared singleton smoke check (destroy leaves singleton alive).
+        let shared = D3d12Device.open_shared()?
+        assert !shared.name()?.is_empty()
+        shared.destroy()
+
+        // mark_device_removed wakes fences to u64.MAX and refuses further calls.
+        let fid = dev.create_fence(1, 0)?
+        let fev = dev.get_fence(fid)?.shared_event()
+        dev.mark_device_removed(DXGI_ERROR_DEVICE_HUNG)
+        assert dev.device_removed_reason() == DXGI_ERROR_DEVICE_HUNG
+        assert fev.completed() == std.u64.MAX
+        match (try dev.create_fence(0, 0)) {
+            .Err(e) => assert e.to_hresult() == DXGI_ERROR_DEVICE_REMOVED
+            .Ok(_) => assert false
+        }
+    }
+}

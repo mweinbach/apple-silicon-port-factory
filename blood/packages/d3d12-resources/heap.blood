@@ -1,0 +1,300 @@
+/// `ID3D12Heap` backed by a placement `MTLHeap` (`port_metal4.Heap`).
+///
+/// Maps `D3D12_HEAP_TYPE` (`Default`, `Upload`, `Readback`, `GpuUpload`, `Custom`)
+/// strictly to `MTLStorageModePrivate` or `MTLStorageModeShared` with untracked
+/// hazard mode (never `Memoryless`, which `port_metal4` v2 rejects on heaps and
+/// buffers). Tracks live placed sub-allocation spans for alias detection and
+/// validates `D3D12_HEAP_FLAGS` resource-category exclusions.
+namespace d3d12_resources
+
+// ---------------------------------------------------------------------------
+// D3D12_HEAP_FLAGS
+// ---------------------------------------------------------------------------
+
+pub const HEAP_FLAG_NONE: u32 = 0x0
+pub const HEAP_FLAG_SHARED: u32 = 0x1
+pub const HEAP_FLAG_DENY_BUFFERS: u32 = 0x4
+pub const HEAP_FLAG_ALLOW_DISPLAY: u32 = 0x8
+pub const HEAP_FLAG_SHARED_CROSS_ADAPTER: u32 = 0x20
+pub const HEAP_FLAG_DENY_RT_DS_TEXTURES: u32 = 0x40
+pub const HEAP_FLAG_DENY_NON_RT_DS_TEXTURES: u32 = 0x80
+pub const HEAP_FLAG_CREATE_NOT_RESIDENT: u32 = 0x800
+pub const HEAP_FLAG_CREATE_NOT_ZEROED: u32 = 0x1000
+pub const HEAP_FLAG_HARDWARE_PROTECTED: u32 = 0x100
+
+pub const HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES: u32 = 0x0
+pub const HEAP_FLAG_ALLOW_ONLY_BUFFERS: u32 = HEAP_FLAG_DENY_RT_DS_TEXTURES | HEAP_FLAG_DENY_NON_RT_DS_TEXTURES
+pub const HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES: u32 = HEAP_FLAG_DENY_BUFFERS | HEAP_FLAG_DENY_RT_DS_TEXTURES
+pub const HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES: u32 = HEAP_FLAG_DENY_BUFFERS | HEAP_FLAG_DENY_NON_RT_DS_TEXTURES
+
+priv const HEAP_FLAG_DENY_ALL: u32 =
+    HEAP_FLAG_DENY_BUFFERS | HEAP_FLAG_DENY_RT_DS_TEXTURES | HEAP_FLAG_DENY_NON_RT_DS_TEXTURES
+priv const HEAP_FLAG_SUPPORTED_MASK: u32 =
+    HEAP_FLAG_DENY_BUFFERS
+    | HEAP_FLAG_ALLOW_DISPLAY
+    | HEAP_FLAG_DENY_RT_DS_TEXTURES
+    | HEAP_FLAG_DENY_NON_RT_DS_TEXTURES
+    | HEAP_FLAG_CREATE_NOT_RESIDENT
+    | HEAP_FLAG_CREATE_NOT_ZEROED
+priv const HEAP_FLAG_KNOWN_MASK: u32 =
+    HEAP_FLAG_SUPPORTED_MASK
+    | HEAP_FLAG_SHARED
+    | HEAP_FLAG_SHARED_CROSS_ADAPTER
+    | HEAP_FLAG_HARDWARE_PROTECTED
+
+// ---------------------------------------------------------------------------
+// HeapProperties helpers & validation
+// ---------------------------------------------------------------------------
+
+pub fn heap_props_default() -> d3d12_types.HeapProperties {
+    d3d12_types.HeapProperties { heap_type: d3d12_types.HEAP_TYPE_DEFAULT }
+}
+
+pub fn heap_props_upload() -> d3d12_types.HeapProperties {
+    d3d12_types.HeapProperties { heap_type: d3d12_types.HEAP_TYPE_UPLOAD }
+}
+
+pub fn heap_props_readback() -> d3d12_types.HeapProperties {
+    d3d12_types.HeapProperties { heap_type: d3d12_types.HEAP_TYPE_READBACK }
+}
+
+pub fn heap_props_gpu_upload() -> d3d12_types.HeapProperties {
+    d3d12_types.HeapProperties { heap_type: d3d12_types.HEAP_TYPE_GPU_UPLOAD }
+}
+
+pub fn heap_props_custom(cpu_page_property: u32, memory_pool_preference: u32) -> d3d12_types.HeapProperties {
+    d3d12_types.HeapProperties {
+        heap_type: d3d12_types.HEAP_TYPE_CUSTOM
+        cpu_page_property
+        memory_pool_preference
+    }
+}
+
+/// Validate `D3D12_HEAP_PROPERTIES` against D3D12 spec rules for a single-adapter device.
+pub fn validate_heap_properties(props: d3d12_types.HeapProperties) fails { D3d12Error } {
+    if props.creation_node_mask > 1 || props.visible_node_mask > 1 {
+        fail .InvalidArg { message: "multi-adapter node masks are not supported on a single Metal device" }
+    }
+    match props.heap_type {
+        d3d12_types.HEAP_TYPE_DEFAULT
+        | d3d12_types.HEAP_TYPE_UPLOAD
+        | d3d12_types.HEAP_TYPE_READBACK
+        | d3d12_types.HEAP_TYPE_GPU_UPLOAD => {
+            if props.cpu_page_property != d3d12_types.CPU_PAGE_PROPERTY_UNKNOWN {
+                fail .InvalidArg { message: "standard D3D12 heap types require CPU_PAGE_PROPERTY_UNKNOWN" }
+            }
+            if props.memory_pool_preference != d3d12_types.MEMORY_POOL_UNKNOWN {
+                fail .InvalidArg { message: "standard D3D12 heap types require MEMORY_POOL_UNKNOWN" }
+            }
+        }
+        d3d12_types.HEAP_TYPE_CUSTOM => {
+            let valid_cpu = props.cpu_page_property is
+                d3d12_types.CPU_PAGE_PROPERTY_NOT_AVAILABLE
+                | d3d12_types.CPU_PAGE_PROPERTY_WRITE_COMBINE
+                | d3d12_types.CPU_PAGE_PROPERTY_WRITE_BACK
+            if !valid_cpu {
+                fail .InvalidArg { message: "CUSTOM heap requires an explicit CPUPageProperty (1..=3)" }
+            }
+            let valid_pool = props.memory_pool_preference is
+                d3d12_types.MEMORY_POOL_L0
+                | d3d12_types.MEMORY_POOL_L1
+            if !valid_pool {
+                fail .InvalidArg { message: "CUSTOM heap requires MEMORY_POOL_L0 or MEMORY_POOL_L1" }
+            }
+        }
+        other => fail .InvalidArg { message: "invalid D3D12_HEAP_TYPE $other" }
+    }
+}
+
+/// Map `D3D12_HEAP_PROPERTIES` to `MTLResourceOptions` (`Private` or `Shared`,
+/// always `HazardTrackingModeUntracked`). On Apple Silicon unified memory,
+/// `WriteCombine` heaps stay cached (`CPUCacheModeDefaultCache`) because shared
+/// storage is already hardware CPU/GPU coherent and cached reads avoid uncached
+/// DRAM stalls.
+pub fn heap_resource_options(props: d3d12_types.HeapProperties, unified_memory: bool) -> u32 {
+    let base = port_metal4.RESOURCE_HAZARD_UNTRACKED
+    match props.cpu_access() {
+        .None => base | port_metal4.RESOURCE_STORAGE_PRIVATE
+        .WriteCombine => {
+            if unified_memory {
+                base | port_metal4.RESOURCE_STORAGE_SHARED
+            } else {
+                base | port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_CPU_CACHE_WRITE_COMBINED
+            }
+        }
+        .WriteBack => base | port_metal4.RESOURCE_STORAGE_SHARED
+    }
+}
+
+/// Map `D3D12_HEAP_PROPERTIES` to `MTLStorageMode` (`PRIVATE` or `SHARED`).
+pub fn heap_storage_mode(props: d3d12_types.HeapProperties) -> u32 {
+    match props.cpu_access() {
+        .None => port_metal4.STORAGE_MODE_PRIVATE
+        .WriteCombine | .WriteBack => port_metal4.STORAGE_MODE_SHARED
+    }
+}
+
+priv fn validate_heap_flags(flags: u32) fails { D3d12Error } {
+    if (flags & (std.u32.MAX ^ HEAP_FLAG_KNOWN_MASK)) != 0 {
+        fail .InvalidArg { message: "unknown D3D12_HEAP_FLAGS bits in $flags" }
+    }
+    if (flags & (HEAP_FLAG_SHARED | HEAP_FLAG_SHARED_CROSS_ADAPTER | HEAP_FLAG_HARDWARE_PROTECTED)) != 0 {
+        fail .Unsupported { message: "shared, cross-adapter, or hardware-protected heaps are not supported" }
+    }
+    if (flags & HEAP_FLAG_DENY_ALL) == HEAP_FLAG_DENY_ALL {
+        fail .InvalidArg { message: "heap flags cannot deny all resource categories" }
+    }
+}
+
+priv fn validate_heap_allows_resource(flags: u32, desc: d3d12_types.ResourceDesc) fails { D3d12Error } {
+    if desc.is_buffer() {
+        if (flags & HEAP_FLAG_DENY_BUFFERS) != 0 {
+            fail .InvalidArg { message: "heap forbids buffers (HEAP_FLAG_DENY_BUFFERS)" }
+        }
+        return
+    }
+    let is_rt_ds = (desc.flags & (d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET | d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0
+    if is_rt_ds && (flags & HEAP_FLAG_DENY_RT_DS_TEXTURES) != 0 {
+        fail .InvalidArg { message: "heap forbids render-target/depth-stencil textures" }
+    }
+    if !is_rt_ds && (flags & HEAP_FLAG_DENY_NON_RT_DS_TEXTURES) != 0 {
+        fail .InvalidArg { message: "heap forbids non-RT/DS textures" }
+    }
+}
+
+priv fn validate_committed_heap_flags(flags: u32, desc: d3d12_types.ResourceDesc) fails { D3d12Error } {
+    if (flags & HEAP_FLAG_DENY_ALL) != 0 {
+        fail .InvalidArg { message: "CreateCommittedResource must not specify HEAP_FLAG_DENY_* flags" }
+    }
+    let _ = desc
+    validate_heap_flags(flags)?
+}
+
+/// Validate `D3D12_HEAP_DESC` and return `(resolved_alignment, rounded_size_in_bytes)`.
+pub fn validate_heap_desc(desc: d3d12_types.HeapDesc) -> (u64, u64) fails { D3d12Error } {
+    validate_heap_properties(desc.properties)?
+    validate_heap_flags(desc.flags)?
+    if desc.size_in_bytes == 0 {
+        fail .InvalidArg { message: "heap size_in_bytes must be non-zero" }
+    }
+    let align: u64 = match desc.alignment {
+        0 | DEFAULT_ALIGNMENT => DEFAULT_ALIGNMENT
+        MSAA_ALIGNMENT => MSAA_ALIGNMENT
+        other => fail .InvalidArg { message: "invalid D3D12 heap alignment $other (expected 0, 64 KiB, or 4 MiB)" }
+    }
+    let rounded = align_up_u64(desc.size_in_bytes, align, "heap size_in_bytes")?
+    (align, rounded)
+}
+
+// ---------------------------------------------------------------------------
+// Heap
+// ---------------------------------------------------------------------------
+
+/// Live placed-resource byte interval `[lo, hi)` tracked inside a `Heap`.
+@derive(Copy, Eq, Hash, Show)
+pub struct PlacedSpan {
+    pub uid: u64
+    pub lo: u64
+    pub hi: u64
+    pub aliased: bool
+}
+
+/// Placement `MTLHeap` backing a `D3D12` `ID3D12Heap`.
+pub struct Heap {
+    priv mtl: port_metal4.Heap
+    priv desc: d3d12_types.HeapDesc
+    priv resource_options: u32
+    priv storage_mode: u32
+    priv alignment: u64
+    priv requested_size: u64
+    priv alloc_bytes: u64
+    priv placed_count: u64
+    priv spans: Vec<PlacedSpan>
+}
+
+fn Heap.new(
+    dev: port_metal4.Device,
+    desc: d3d12_types.HeapDesc,
+    unified_memory: bool,
+    label: str,
+) -> Heap needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let (alignment, rounded_size) = validate_heap_desc(desc)?
+    let opts = heap_resource_options(desc.properties, unified_memory)
+    let hd = port_metal4.HeapDesc.placement(rounded_size, opts)
+    let mtl = try { port_metal4.Heap.new(dev, hd, label)? } catch {
+        e => fail err_from_metal_alloc(e)
+    }
+    let actual_size = std.num.max(mtl.size(), rounded_size)
+    let actual_opts = port_metal4.resource_options(mtl.handle())
+    let actual_sm = port_metal4.resource_storage_mode(mtl.handle())
+    let norm_desc = desc
+    norm_desc.alignment = alignment
+    norm_desc.size_in_bytes = rounded_size
+    Heap {
+        mtl
+        desc: norm_desc
+        resource_options: if actual_opts != 0 || opts == 0 { actual_opts } else { opts }
+        storage_mode: actual_sm
+        alignment
+        requested_size: rounded_size
+        alloc_bytes: actual_size
+        placed_count: 0
+        spans: []
+    }
+}
+
+fn Heap.register_placed_span(mut h: Heap, uid: u64, lo: u64, len: u64) -> bool {
+    let hi = std.u64.saturating_add(lo, len)
+    let aliased = false
+    for i in 0u64..h.spans.len() {
+        let s = h.spans[i]
+        if lo < s.hi && s.lo < hi {
+            aliased = true
+            h.spans[i].aliased = true
+        }
+    }
+    h.spans.push(PlacedSpan { uid, lo, hi, aliased })
+    aliased
+}
+
+fn Heap.overlapping_uids(h: Heap, uid: u64, lo: u64, len: u64) -> Vec<u64> {
+    let hi = std.u64.saturating_add(lo, len)
+    let out: Vec<u64> = []
+    for i in 0u64..h.spans.len() {
+        let s = h.spans[i]
+        if s.uid != uid && lo < s.hi && s.lo < hi {
+            out.push(s.uid)
+        }
+    }
+    out
+}
+
+fn Heap.unregister_placed_span(mut h: Heap, uid: u64) {
+    let i: u64 = 0
+    while i < h.spans.len() {
+        if h.spans[i].uid == uid {
+            match (try h.spans.swap_remove(i)) {
+                .Ok(_) => return
+                .Err(_) => return
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn Heap.mtl_heap(h: Heap) -> port_metal4.Heap { h.mtl }
+pub fn Heap.desc(h: Heap) -> d3d12_types.HeapDesc { h.desc }
+pub fn Heap.alignment(h: Heap) -> u64 { h.alignment }
+pub fn Heap.requested_size(h: Heap) -> u64 { h.requested_size }
+pub fn Heap.allocated_bytes(h: Heap) -> u64 { h.alloc_bytes }
+pub fn Heap.resource_options(h: Heap) -> u32 { h.resource_options }
+pub fn Heap.storage_mode(h: Heap) -> u32 { h.storage_mode }
+pub fn Heap.placed_count(h: Heap) -> u64 { h.placed_count }
+
+pub fn Heap.size(h: Heap) -> u64 needs { port_metal4.Metal4Ffi } { h.mtl.size() }
+pub fn Heap.used_size(h: Heap) -> u64 needs { port_metal4.Metal4Ffi } { h.mtl.used_size() }
+pub fn Heap.current_allocated_size(h: Heap) -> u64 needs { port_metal4.Metal4Ffi } { h.mtl.current_allocated_size() }
+
+pub fn Heap.set_label(h: Heap, label: str) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    try { port_metal4.set_label(h.mtl.handle(), label)? } catch { e => fail err_from_metal(e) }
+}

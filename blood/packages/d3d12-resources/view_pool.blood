@@ -1,0 +1,264 @@
+/// Chunked Metal 4 `MTLTextureViewPool` allocator (`port_metal4.TextureViewPool`).
+///
+/// When `Device.supports_tex_view_pool()` is `true`, non-identity texture views
+/// and typed-buffer views are written into pooled view slots to yield 64-bit
+/// `MTLResourceID`s without allocating full retained `MTLTexture` objects.
+/// When unsupported (or if a view-pool call declines a descriptor), methods
+/// return `.None` so callers fall back cleanly to individual retained `Texture`
+/// views.
+namespace d3d12_resources
+
+/// Default number of texture-view slots allocated per `MTLTextureViewPool` chunk.
+pub const VIEW_POOL_CHUNK_SLOTS: u32 = 4096
+
+/// Opaque address of one slot inside a chunked `ViewPool`.
+@derive(Copy, Eq, Hash, Show)
+pub struct PoolSlot {
+    pub chunk: u32
+    pub slot: u32
+}
+
+/// Lightweight pooled view pairing its 64-bit `MTLResourceID` with its slot.
+@derive(Copy, Eq, Hash, Show)
+pub struct PooledView {
+    pub id: u64
+    pub slot: PoolSlot
+}
+
+/// Parameters describing a texture view placed into `ViewPool` or a fallback `Texture`.
+@derive(Copy, Show)
+pub struct TextureViewParams {
+    pub pixel_format: u32
+    pub texture_type: u32
+    pub level_loc: u32
+    pub level_len: u32
+    pub slice_loc: u32
+    pub slice_len: u32
+    pub swizzle_rgba_packed: u32
+    /// `< 0.0` omits `MTLTextureViewDescriptor.minLOD`.
+    pub min_lod: f32
+}
+
+/// Allocation telemetry snapshot for a `ViewPool`.
+@derive(Copy, Eq, Show)
+pub struct ViewPoolStats {
+    pub supported: bool
+    pub chunks: u32
+    pub capacity: u64
+    pub active_views: u64
+    pub free_slots: u64
+    pub total_texture_views: u64
+    pub total_buffer_views: u64
+    pub total_recycled: u64
+}
+
+/// Device-owned chunked `MTLTextureViewPool` with freelist recycling.
+pub struct ViewPool {
+    priv supported: bool
+    priv chunk_size: u32
+    priv chunks: Vec<port_metal4.TextureViewPool>
+    priv next_unused: u64
+    priv free_slots: Vec<PoolSlot>
+    priv total_texture_views: u64
+    priv total_buffer_views: u64
+    priv total_recycled: u64
+    priv creation_failed: bool
+}
+
+/// Create a `ViewPool` probing `dev.supports_tex_view_pool()`.
+pub fn ViewPool.new(dev: port_metal4.Device) -> ViewPool needs { port_metal4.Metal4Ffi } {
+    ViewPool.with_chunk_size(dev.supports_tex_view_pool(), VIEW_POOL_CHUNK_SLOTS)
+}
+
+/// Create a disabled `ViewPool` so all callers take the individual retained `Texture` view path.
+pub fn ViewPool.new_disabled() -> ViewPool {
+    ViewPool.with_chunk_size(false, VIEW_POOL_CHUNK_SLOTS)
+}
+
+priv fn ViewPool.with_chunk_size(supported: bool, chunk_size: u32) -> ViewPool {
+    ViewPool {
+        supported
+        chunk_size: std.num.max(chunk_size, 1)
+        chunks: []
+        next_unused: 0
+        free_slots: []
+        total_texture_views: 0
+        total_buffer_views: 0
+        total_recycled: 0
+        creation_failed: false
+    }
+}
+
+pub fn ViewPool.is_supported(vp: ViewPool) -> bool {
+    vp.supported && !vp.creation_failed
+}
+
+pub fn ViewPool.set_disabled(mut vp: ViewPool) {
+    vp.supported = false
+}
+
+priv fn ViewPool.grow(mut vp: ViewPool, dev: port_metal4.Device) -> bool needs { port_metal4.Metal4Ffi } {
+    if !vp.supported || vp.creation_failed {
+        return false
+    }
+    let idx = vp.chunks.len()
+    if idx >= std.u32.MAX.to_u64() {
+        vp.creation_failed = true
+        return false
+    }
+    match (try port_metal4.TextureViewPool.new(dev, vp.chunk_size, "d3d12 texture view pool #$idx")) {
+        .Ok(chunk) => {
+            vp.chunks.push(chunk)
+            true
+        }
+        .Err(_) => {
+            vp.creation_failed = true
+            false
+        }
+    }
+}
+
+/// Reserve a `PoolSlot`, growing the pool by one chunk if needed.
+pub fn ViewPool.alloc_slot(mut vp: ViewPool, dev: port_metal4.Device) -> Option<PoolSlot> needs { port_metal4.Metal4Ffi } {
+    if !vp.supported {
+        return .None
+    }
+    if (try vp.free_slots.pop()) is .Ok(slot) {
+        return .Some(slot)
+    }
+    let cs = vp.chunk_size.to_u64()
+    let cap = vp.chunks.len() * cs
+    if vp.next_unused == cap && !vp.grow(dev) {
+        return .None
+    }
+    let idx = vp.next_unused
+    vp.next_unused += 1
+    .Some(PoolSlot { chunk: (idx / cs).to_u32(), slot: (idx % cs).to_u32() })
+}
+
+priv fn ViewPool.return_unused(mut vp: ViewPool, slot: PoolSlot) {
+    vp.free_slots.push(slot)
+}
+
+/// Populate a pooled slot with the default view of `tex`.
+pub fn ViewPool.create_default_view(
+    mut vp: ViewPool,
+    dev: port_metal4.Device,
+    tex: port_metal4.Texture,
+) -> Option<PooledView> needs { port_metal4.Metal4Ffi } {
+    let .Some(slot) = vp.alloc_slot(dev) else { return .None }
+    let chunk = vp.chunks[slot.chunk.to_u64()]
+    match (try chunk.set(tex, slot.slot)) {
+        .Ok(rid) if rid != 0 => {
+            vp.total_texture_views += 1
+            .Some(PooledView { id: rid, slot })
+        }
+        _ => {
+            vp.return_unused(slot)
+            .None
+        }
+    }
+}
+
+/// Populate a pooled slot with a descriptor-specified texture view.
+pub fn ViewPool.create_texture_view(
+    mut vp: ViewPool,
+    dev: port_metal4.Device,
+    tex: port_metal4.Texture,
+    params: TextureViewParams,
+) -> Option<PooledView> needs { port_metal4.Metal4Ffi } {
+    let .Some(slot) = vp.alloc_slot(dev) else { return .None }
+    let chunk = vp.chunks[slot.chunk.to_u64()]
+    let res = try chunk.set_desc(
+        tex,
+        params.pixel_format,
+        params.texture_type,
+        params.level_loc,
+        params.level_len,
+        params.slice_loc,
+        params.slice_len,
+        params.swizzle_rgba_packed,
+        params.min_lod,
+        slot.slot,
+    )
+    match res {
+        .Ok(rid) if rid != 0 => {
+            vp.total_texture_views += 1
+            .Some(PooledView { id: rid, slot })
+        }
+        _ => {
+            vp.return_unused(slot)
+            .None
+        }
+    }
+}
+
+/// Populate a pooled slot with a buffer-backed texture view (typed buffer SRV/UAV).
+pub fn ViewPool.create_buffer_view(
+    mut vp: ViewPool,
+    dev: port_metal4.Device,
+    buf: port_metal4.Buffer,
+    desc: port_metal4.TextureDesc,
+    offset: u64,
+    bytes_per_row: u64,
+) -> Option<PooledView> needs { port_metal4.Metal4Ffi } {
+    let .Some(slot) = vp.alloc_slot(dev) else { return .None }
+    let chunk = vp.chunks[slot.chunk.to_u64()]
+    let res = try chunk.set_buffer(buf, desc, offset, bytes_per_row, slot.slot)
+    match res {
+        .Ok(rid) if rid != 0 => {
+            vp.total_buffer_views += 1
+            .Some(PooledView { id: rid, slot })
+        }
+        _ => {
+            vp.return_unused(slot)
+            .None
+        }
+    }
+}
+
+/// Return a retired `PoolSlot` to the freelist for reuse.
+pub fn ViewPool.release_slot(mut vp: ViewPool, slot: PoolSlot) {
+    let c = slot.chunk.to_u64()
+    if c >= vp.chunks.len() || slot.slot >= vp.chunk_size {
+        return
+    }
+    vp.free_slots.push(slot)
+    vp.total_recycled += 1
+}
+
+/// Return a batch of retired `PoolSlot`s to the freelist.
+pub fn ViewPool.release_slots(mut vp: ViewPool, slots: [PoolSlot]) {
+    for i in 0u64..slots.len() {
+        vp.release_slot(slots[i])
+    }
+}
+
+/// Snapshot current `ViewPool` allocation counters.
+pub fn ViewPool.stats(vp: ViewPool) -> ViewPoolStats {
+    let cap = vp.chunks.len() * vp.chunk_size.to_u64()
+    let free = vp.free_slots.len()
+    let active = std.u64.saturating_sub(vp.next_unused, free)
+    ViewPoolStats {
+        supported: vp.is_supported()
+        chunks: vp.chunks.len().to_u32()
+        capacity: cap
+        active_views: active
+        free_slots: free
+        total_texture_views: vp.total_texture_views
+        total_buffer_views: vp.total_buffer_views
+        total_recycled: vp.total_recycled
+    }
+}
+
+/// Release every `MTLTextureViewPool` chunk owned by `vp` (idempotent).
+pub fn ViewPool.close(mut vp: ViewPool) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..vp.chunks.len() {
+        port_metal4.release(vp.chunks[i].handle())
+    }
+    let empty_chunks: Vec<port_metal4.TextureViewPool> = []
+    let empty_free: Vec<PoolSlot> = []
+    vp.chunks = empty_chunks
+    vp.free_slots = empty_free
+    vp.next_unused = 0
+}

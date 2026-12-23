@@ -1,0 +1,1354 @@
+/// D3D12 CBV, SRV, UAV, RTV, DSV, and Sampler descriptors and encoders.
+///
+/// * CBV, SRV, UAV, and Sampler descriptors encode directly to the 24-byte
+///   `dxbc_core.DescriptorTableEntry` layout (`IRDescriptorTableEntry`).
+/// * RTV and DSV descriptors encode to the 32-byte `TargetView` record holding
+///   a generational `ResourceId` (never a raw pointer).
+/// * All view structs are `<= 64` bytes to stay `Copy`-safe without triggering
+///   `large_copy_struct`.
+namespace d3d12_resources
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// `D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING` (`R=0, G=1, B=2, A=3, bit12=1`).
+pub const DEFAULT_SHADER_4_COMPONENT_MAPPING: u32 = 0x1688
+
+/// `D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT`.
+pub const CBV_ALIGNMENT: u64 = 256
+
+// `D3D12_SRV_DIMENSION`
+pub const SRV_DIM_UNKNOWN: u32 = 0
+pub const SRV_DIM_BUFFER: u32 = 1
+pub const SRV_DIM_TEXTURE1D: u32 = 2
+pub const SRV_DIM_TEXTURE1DARRAY: u32 = 3
+pub const SRV_DIM_TEXTURE2D: u32 = 4
+pub const SRV_DIM_TEXTURE2DARRAY: u32 = 5
+pub const SRV_DIM_TEXTURE2DMS: u32 = 6
+pub const SRV_DIM_TEXTURE2DMSARRAY: u32 = 7
+pub const SRV_DIM_TEXTURE3D: u32 = 8
+pub const SRV_DIM_TEXTURECUBE: u32 = 9
+pub const SRV_DIM_TEXTURECUBEARRAY: u32 = 10
+pub const SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 11
+
+// `D3D12_BUFFER_SRV_FLAGS` / `D3D12_BUFFER_UAV_FLAGS`
+pub const BUFFER_SRV_FLAG_NONE: u32 = 0
+pub const BUFFER_SRV_FLAG_RAW: u32 = 1
+pub const BUFFER_UAV_FLAG_NONE: u32 = 0
+pub const BUFFER_UAV_FLAG_RAW: u32 = 1
+
+// `D3D12_UAV_DIMENSION`
+pub const UAV_DIM_UNKNOWN: u32 = 0
+pub const UAV_DIM_BUFFER: u32 = 1
+pub const UAV_DIM_TEXTURE1D: u32 = 2
+pub const UAV_DIM_TEXTURE1DARRAY: u32 = 3
+pub const UAV_DIM_TEXTURE2D: u32 = 4
+pub const UAV_DIM_TEXTURE2DARRAY: u32 = 5
+pub const UAV_DIM_TEXTURE2DMS: u32 = 6
+pub const UAV_DIM_TEXTURE2DMSARRAY: u32 = 7
+pub const UAV_DIM_TEXTURE3D: u32 = 8
+
+// `D3D12_RTV_DIMENSION`
+pub const RTV_DIM_UNKNOWN: u32 = 0
+pub const RTV_DIM_BUFFER: u32 = 1
+pub const RTV_DIM_TEXTURE1D: u32 = 2
+pub const RTV_DIM_TEXTURE1DARRAY: u32 = 3
+pub const RTV_DIM_TEXTURE2D: u32 = 4
+pub const RTV_DIM_TEXTURE2DARRAY: u32 = 5
+pub const RTV_DIM_TEXTURE2DMS: u32 = 6
+pub const RTV_DIM_TEXTURE2DMSARRAY: u32 = 7
+pub const RTV_DIM_TEXTURE3D: u32 = 8
+
+// `D3D12_DSV_DIMENSION` & `D3D12_DSV_FLAGS`
+pub const DSV_DIM_UNKNOWN: u32 = 0
+pub const DSV_DIM_TEXTURE1D: u32 = 1
+pub const DSV_DIM_TEXTURE1DARRAY: u32 = 2
+pub const DSV_DIM_TEXTURE2D: u32 = 3
+pub const DSV_DIM_TEXTURE2DARRAY: u32 = 4
+pub const DSV_DIM_TEXTURE2DMS: u32 = 5
+pub const DSV_DIM_TEXTURE2DMSARRAY: u32 = 6
+
+pub const DSV_FLAG_NONE: u32 = 0
+pub const DSV_FLAG_READ_ONLY_DEPTH: u32 = 1
+pub const DSV_FLAG_READ_ONLY_STENCIL: u32 = 2
+
+// `TargetView.flags`
+pub const TARGET_FLAG_DSV_READ_ONLY_DEPTH: u32 = 1
+pub const TARGET_FLAG_DSV_READ_ONLY_STENCIL: u32 = 2
+pub const TARGET_FLAG_IS_DSV: u32 = 0x100
+
+// `D3D12_TEXTURE_ADDRESS_MODE`
+pub const ADDRESS_MODE_WRAP: u32 = 1
+pub const ADDRESS_MODE_MIRROR: u32 = 2
+pub const ADDRESS_MODE_CLAMP: u32 = 3
+pub const ADDRESS_MODE_BORDER: u32 = 4
+pub const ADDRESS_MODE_MIRROR_ONCE: u32 = 5
+
+// `D3D12_COMPARISON_FUNC`
+pub const COMPARISON_NEVER: u32 = 1
+pub const COMPARISON_LESS: u32 = 2
+pub const COMPARISON_EQUAL: u32 = 3
+pub const COMPARISON_LESS_EQUAL: u32 = 4
+pub const COMPARISON_GREATER: u32 = 5
+pub const COMPARISON_NOT_EQUAL: u32 = 6
+pub const COMPARISON_GREATER_EQUAL: u32 = 7
+pub const COMPARISON_ALWAYS: u32 = 8
+
+// Common `D3D12_FILTER` values
+pub const FILTER_MIN_MAG_MIP_POINT: u32 = 0x0
+pub const FILTER_MIN_MAG_POINT_MIP_LINEAR: u32 = 0x1
+pub const FILTER_MIN_MAG_MIP_LINEAR: u32 = 0x15
+pub const FILTER_ANISOTROPIC: u32 = 0x55
+pub const FILTER_COMPARISON_MIN_MAG_MIP_POINT: u32 = 0x80
+pub const FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT: u32 = 0x94
+pub const FILTER_COMPARISON_MIN_MAG_MIP_LINEAR: u32 = 0x95
+pub const FILTER_MINIMUM_MIN_MAG_MIP_LINEAR: u32 = 0x115
+pub const FILTER_MAXIMUM_MIN_MAG_MIP_LINEAR: u32 = 0x195
+
+priv const FILTER_KNOWN_BITS: u32 = 0x1D5
+priv const D3D12_MIP_ALL: u32 = 0xFFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// CBV
+// ---------------------------------------------------------------------------
+
+/// `D3D12_CONSTANT_BUFFER_VIEW_DESC` (16 bytes).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct CbvDesc {
+    pub buffer_location: u64 = 0
+    pub size_in_bytes: u32 = 0
+    pub _pad: u32 = 0
+}
+
+pub fn CbvDesc.new(buffer_location: u64, size_in_bytes: u32) -> CbvDesc {
+    CbvDesc { buffer_location, size_in_bytes, _pad: 0 }
+}
+
+/// Encode a `CbvDesc` (`.None` or zero desc => null descriptor).
+/// Validates D3D12's 256-byte alignment requirement for both `buffer_location` and `size_in_bytes`.
+pub fn encode_cbv(desc: Option<CbvDesc>) -> dxbc_core.DescriptorTableEntry fails { D3d12Error } {
+    let .Some(d) = desc else {
+        return dxbc_core.DescriptorTableEntry.null()
+    }
+    if d.buffer_location == 0 && d.size_in_bytes == 0 {
+        return dxbc_core.DescriptorTableEntry.null()
+    }
+    if d.buffer_location == 0 || d.size_in_bytes == 0 {
+        fail .InvalidArg { message: "non-null CBV requires both non-zero buffer_location and size_in_bytes" }
+    }
+    if (d.buffer_location & (CBV_ALIGNMENT - 1)) != 0 {
+        fail .InvalidArg { message: "CBV buffer_location must be 256-byte aligned" }
+    }
+    if (d.size_in_bytes.to_u64() & (CBV_ALIGNMENT - 1)) != 0 {
+        fail .InvalidArg { message: "CBV size_in_bytes (${d.size_in_bytes}) must be a multiple of 256" }
+    }
+    dxbc_core.DescriptorTableEntry.buffer(
+        d.buffer_location,
+        dxbc_core.buffer_metadata(d.size_in_bytes.to_u64(), 0, false),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Samplers (`D3D12_SAMPLER_DESC`, 52 bytes)
+// ---------------------------------------------------------------------------
+
+/// `D3D12_SAMPLER_DESC` (52 bytes, exact Windows x64 layout).
+@repr(C)
+@derive(Copy, Show)
+pub struct SamplerDesc {
+    pub filter: u32 = FILTER_MIN_MAG_MIP_LINEAR
+    pub address_u: u32 = ADDRESS_MODE_CLAMP
+    pub address_v: u32 = ADDRESS_MODE_CLAMP
+    pub address_w: u32 = ADDRESS_MODE_CLAMP
+    pub mip_lod_bias: f32 = 0.0f32
+    pub max_anisotropy: u32 = 1
+    pub comparison_func: u32 = COMPARISON_NEVER
+    pub border_color: [f32; 4] = [0.0f32; 4]
+    pub min_lod: f32 = 0.0f32
+    pub max_lod: f32 = std.f32.MAX
+}
+
+pub fn SamplerDesc.linear_clamp() -> SamplerDesc { SamplerDesc {} }
+
+pub fn SamplerDesc.point_wrap() -> SamplerDesc {
+    SamplerDesc {
+        filter: FILTER_MIN_MAG_MIP_POINT
+        address_u: ADDRESS_MODE_WRAP
+        address_v: ADDRESS_MODE_WRAP
+        address_w: ADDRESS_MODE_WRAP
+    }
+}
+
+/// Canonical 52-byte cache key for `SamplerDesc` (`-0.0` normalized to `+0.0`).
+@derive(Copy, Eq, Hash)
+priv struct SamplerKey {
+    w0: u32
+    w1: u32
+    w2: u32
+    w3: u32
+    w4: u32
+    w5: u32
+    w6: u32
+    w7: u32
+    w8: u32
+    w9: u32
+    w10: u32
+    w11: u32
+    w12: u32
+}
+
+priv fn canon_f32_bits(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+fn SamplerDesc.canonical_key(d: SamplerDesc) -> SamplerKey {
+    SamplerKey {
+        w0: d.filter
+        w1: d.address_u
+        w2: d.address_v
+        w3: d.address_w
+        w4: canon_f32_bits(d.mip_lod_bias)
+        w5: d.max_anisotropy
+        w6: d.comparison_func
+        w7: canon_f32_bits(d.border_color[0])
+        w8: canon_f32_bits(d.border_color[1])
+        w9: canon_f32_bits(d.border_color[2])
+        w10: canon_f32_bits(d.border_color[3])
+        w11: canon_f32_bits(d.min_lod)
+        w12: canon_f32_bits(d.max_lod)
+    }
+}
+
+/// Map `D3D12_TEXTURE_ADDRESS_MODE` (`1..=5`) strictly to `MTLSamplerAddressMode`.
+pub fn translate_address_mode(mode: u32) -> u32 fails { D3d12Error } {
+    match mode {
+        ADDRESS_MODE_WRAP => port_metal4.SAMPLER_ADDR_REPEAT
+        ADDRESS_MODE_MIRROR => port_metal4.SAMPLER_ADDR_MIRROR_REPEAT
+        ADDRESS_MODE_CLAMP => port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+        ADDRESS_MODE_BORDER => port_metal4.SAMPLER_ADDR_CLAMP_TO_BORDER
+        ADDRESS_MODE_MIRROR_ONCE => port_metal4.SAMPLER_ADDR_MIRROR_CLAMP_TO_EDGE
+        other => fail .InvalidArg { message: "invalid D3D12_TEXTURE_ADDRESS_MODE $other" }
+    }
+}
+
+/// Map `D3D12_COMPARISON_FUNC` (`1..=8`) strictly to `MTLCompareFunction` (`0..=7`).
+pub fn translate_compare_function(func: u32) -> u32 fails { D3d12Error } {
+    if func < COMPARISON_NEVER || func > COMPARISON_ALWAYS {
+        fail .InvalidArg { message: "invalid D3D12_COMPARISON_FUNC $func" }
+    }
+    func - 1
+}
+
+priv fn translate_border_color(c: [f32; 4]) -> u32 fails { D3d12Error } {
+    if std.f32.is_nan(c[0]) || std.f32.is_nan(c[1]) || std.f32.is_nan(c[2]) || std.f32.is_nan(c[3]) {
+        fail .InvalidArg { message: "sampler border_color contains NaN" }
+    }
+    if c[3] < 0.5f32 {
+        port_metal4.SAMPLER_BORDER_TRANSPARENT_BLACK
+    } else if c[0] + c[1] + c[2] > 1.5f32 {
+        port_metal4.SAMPLER_BORDER_OPAQUE_WHITE
+    } else {
+        port_metal4.SAMPLER_BORDER_OPAQUE_BLACK
+    }
+}
+
+/// Translate `SamplerDesc` to `port_metal4.SamplerDescV2`.
+/// Note: `mip_lod_bias` is carried in `dxbc_core.DescriptorTableEntry.metadata`
+/// rather than `SamplerDescV2.lod_bias` to avoid double-applying bias in converted shaders.
+pub fn SamplerDesc.to_metal_v2(d: SamplerDesc, apple_gpu_family: u32) -> port_metal4.SamplerDescV2 fails { D3d12Error } {
+    if (d.filter & (std.u32.MAX ^ FILTER_KNOWN_BITS)) != 0 {
+        fail .InvalidArg { message: "invalid D3D12_FILTER value ${d.filter}" }
+    }
+    if !std.f32.is_finite(d.mip_lod_bias) {
+        fail .InvalidArg { message: "sampler mip_lod_bias must be finite" }
+    }
+    if std.f32.is_nan(d.min_lod) || std.f32.is_nan(d.max_lod) {
+        fail .InvalidArg { message: "sampler min_lod and max_lod must not be NaN" }
+    }
+    let reduction_bits = (d.filter >> 7) & 3u32
+    let reduction_mode = port_metal4.SAMPLER_REDUCTION_WEIGHTED_AVERAGE
+    let compare_fn = port_metal4.COMPARE_NEVER
+    match reduction_bits {
+        1 => { compare_fn = translate_compare_function(d.comparison_func)? }
+        2 => {
+            if apple_gpu_family < 10 {
+                fail .Unsupported { message: "sampler minimum reduction requires Apple GPU Family 10+" }
+            }
+            reduction_mode = port_metal4.SAMPLER_REDUCTION_MINIMUM
+        }
+        3 => {
+            if apple_gpu_family < 10 {
+                fail .Unsupported { message: "sampler maximum reduction requires Apple GPU Family 10+" }
+            }
+            reduction_mode = port_metal4.SAMPLER_REDUCTION_MAXIMUM
+        }
+        _ => {}
+    }
+    let s_addr = translate_address_mode(d.address_u)?
+    let t_addr = translate_address_mode(d.address_v)?
+    let r_addr = translate_address_mode(d.address_w)?
+    let border = translate_border_color(d.border_color)?
+    let min_filter = if (d.filter & 0x10u32) != 0 { port_metal4.SAMPLER_FILTER_LINEAR } else { port_metal4.SAMPLER_FILTER_NEAREST }
+    let mag_filter = if (d.filter & 0x04u32) != 0 { port_metal4.SAMPLER_FILTER_LINEAR } else { port_metal4.SAMPLER_FILTER_NEAREST }
+    let mip_filter = if (d.filter & 0x01u32) != 0 { port_metal4.SAMPLER_MIP_LINEAR } else { port_metal4.SAMPLER_MIP_NEAREST }
+    let max_aniso = if (d.filter & 0x40u32) != 0 { std.num.clamp(d.max_anisotropy, 1u32, 16u32) } else { 1u32 }
+    let lod_min = if d.min_lod < 0.0f32 { 0.0f32 } else if std.f32.is_finite(d.min_lod) { d.min_lod } else { std.f32.MAX }
+    let lod_max = if std.f32.is_finite(d.max_lod) { std.f32.max(d.max_lod, lod_min) } else { std.f32.MAX }
+    port_metal4.SamplerDescV2 {
+        min_filter
+        mag_filter
+        mip_filter
+        max_anisotropy: max_aniso
+        s_addr
+        t_addr
+        r_addr
+        border_color: border
+        reduction_mode
+        compare_fn
+        lod_min_clamp: lod_min
+        lod_max_clamp: lod_max
+        lod_bias: 0.0f32
+        normalized_coords: 1
+        support_arg_buffers: 1
+        _pad: 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Component mapping (Shader4ComponentMapping -> packed MTLTextureSwizzle)
+// ---------------------------------------------------------------------------
+
+/// Translate D3D12 `Shader4ComponentMapping` into packed `MTLTextureSwizzle`
+/// (`r | (g << 8) | (b << 16) | (a << 24)`), folding `B8G8R8X8` forced alpha=1
+/// and `X24_TYPELESS_G8_UINT` / `X32_TYPELESS_G8X24_UINT` stencil-in-G mapping.
+pub fn translate_swizzle(mapping: u32, dxgi: u32) -> u32 fails { D3d12Error } {
+    if (mapping & (std.u32.MAX ^ 0x1FFFu32)) != 0 {
+        fail .InvalidArg { message: "invalid Shader4ComponentMapping reserved bits in $mapping" }
+    }
+    let stencil_in_g = dxgi is 47 | 22
+    let bgrx = dxgi is 88 | 93
+    let out: u32 = 0
+    for c in 0u32..4u32 {
+        let m = (mapping >> (3u32 * c)) & 7u32
+        if m > 5u32 {
+            fail .InvalidArg { message: "invalid Shader4ComponentMapping selector $m in $mapping" }
+        }
+        let s: u32 = if m <= 3u32 {
+            let ch: u32 = if stencil_in_g {
+                if m == 1u32 {
+                    0u32 // G -> Metal R (stencil)
+                } else if m == 3u32 && dxgi == 22 {
+                    5u32 // X32_TYPELESS_G8X24_UINT alpha defaults to 1
+                } else {
+                    4u32
+                }
+            } else if bgrx && m == 3u32 {
+                5u32
+            } else {
+                m
+            }
+            if ch == 4u32 { 0u32 } else if ch == 5u32 { 1u32 } else { 2u32 + ch }
+        } else if m == 4u32 {
+            0u32 // FORCE_VALUE_0
+        } else {
+            1u32 // FORCE_VALUE_1
+        }
+        out |= s << (8u32 * c)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SrvDesc (56 bytes) & UavDesc (56 bytes)
+// ---------------------------------------------------------------------------
+
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC` (56 bytes).
+@derive(Copy, Show)
+pub struct SrvDesc {
+    pub first_element: u64 = 0
+    pub format: u32 = 0
+    pub view_dimension: u32 = SRV_DIM_UNKNOWN
+    pub shader_4_component_mapping: u32 = DEFAULT_SHADER_4_COMPONENT_MAPPING
+    pub num_elements: u32 = 0
+    pub structure_byte_stride: u32 = 0
+    pub flags: u32 = 0
+    pub most_detailed_mip: u32 = 0
+    pub mip_levels: u32 = D3D12_MIP_ALL
+    pub first_array_slice: u32 = 0
+    pub array_size: u32 = 1
+    pub plane_slice: u32 = 0
+    pub resource_min_lod_clamp: f32 = 0.0f32
+}
+
+/// Decode a raw 40-byte Windows x64 `D3D12_SHADER_RESOURCE_VIEW_DESC`.
+pub fn SrvDesc.from_raw_bytes(bytes: [u8]) -> SrvDesc fails { D3d12Error } {
+    if bytes.len() < 40 {
+        fail .InvalidArg { message: "SRV raw descriptor requires at least 40 bytes" }
+    }
+    let format = std.bytes.load_u32_le(bytes, 0)
+    let dim = std.bytes.load_u32_le(bytes, 4)
+    let mapping = std.bytes.load_u32_le(bytes, 8)
+    let d = SrvDesc { format, view_dimension: dim, shader_4_component_mapping: mapping }
+    match dim {
+        SRV_DIM_BUFFER => {
+            d.first_element = std.bytes.load_u64_le(bytes, 16)
+            d.num_elements = std.bytes.load_u32_le(bytes, 24)
+            d.structure_byte_stride = std.bytes.load_u32_le(bytes, 28)
+            d.flags = std.bytes.load_u32_le(bytes, 32)
+        }
+        SRV_DIM_TEXTURE1D | SRV_DIM_TEXTURE3D | SRV_DIM_TEXTURECUBE => {
+            d.most_detailed_mip = std.bytes.load_u32_le(bytes, 16)
+            d.mip_levels = std.bytes.load_u32_le(bytes, 20)
+            d.resource_min_lod_clamp = std.f32.from_bits(std.bytes.load_u32_le(bytes, 24))
+        }
+        SRV_DIM_TEXTURE1DARRAY | SRV_DIM_TEXTURECUBEARRAY => {
+            d.most_detailed_mip = std.bytes.load_u32_le(bytes, 16)
+            d.mip_levels = std.bytes.load_u32_le(bytes, 20)
+            d.first_array_slice = std.bytes.load_u32_le(bytes, 24)
+            d.array_size = std.bytes.load_u32_le(bytes, 28)
+            d.resource_min_lod_clamp = std.f32.from_bits(std.bytes.load_u32_le(bytes, 32))
+        }
+        SRV_DIM_TEXTURE2D => {
+            d.most_detailed_mip = std.bytes.load_u32_le(bytes, 16)
+            d.mip_levels = std.bytes.load_u32_le(bytes, 20)
+            d.plane_slice = std.bytes.load_u32_le(bytes, 24)
+            d.resource_min_lod_clamp = std.f32.from_bits(std.bytes.load_u32_le(bytes, 28))
+        }
+        SRV_DIM_TEXTURE2DARRAY => {
+            d.most_detailed_mip = std.bytes.load_u32_le(bytes, 16)
+            d.mip_levels = std.bytes.load_u32_le(bytes, 20)
+            d.first_array_slice = std.bytes.load_u32_le(bytes, 24)
+            d.array_size = std.bytes.load_u32_le(bytes, 28)
+            d.plane_slice = std.bytes.load_u32_le(bytes, 32)
+            d.resource_min_lod_clamp = std.f32.from_bits(std.bytes.load_u32_le(bytes, 36))
+        }
+        SRV_DIM_TEXTURE2DMS => {}
+        SRV_DIM_TEXTURE2DMSARRAY => {
+            d.first_array_slice = std.bytes.load_u32_le(bytes, 16)
+            d.array_size = std.bytes.load_u32_le(bytes, 20)
+        }
+        SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE => {
+            d.first_element = std.bytes.load_u64_le(bytes, 16)
+        }
+        _ => fail .InvalidArg { message: "unknown D3D12_SRV_DIMENSION $dim" }
+    }
+    d
+}
+
+/// `D3D12_UNORDERED_ACCESS_VIEW_DESC` (56 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct UavDesc {
+    pub first_element: u64 = 0
+    pub counter_offset_in_bytes: u64 = 0
+    pub format: u32 = 0
+    pub view_dimension: u32 = UAV_DIM_UNKNOWN
+    pub num_elements: u32 = 0
+    pub structure_byte_stride: u32 = 0
+    pub flags: u32 = 0
+    pub mip_slice: u32 = 0
+    pub first_array_slice: u32 = 0
+    pub array_size: u32 = 1
+    pub plane_slice: u32 = 0
+}
+
+/// Decode a raw 40-byte Windows x64 `D3D12_UNORDERED_ACCESS_VIEW_DESC`.
+pub fn UavDesc.from_raw_bytes(bytes: [u8]) -> UavDesc fails { D3d12Error } {
+    if bytes.len() < 40 {
+        fail .InvalidArg { message: "UAV raw descriptor requires at least 40 bytes" }
+    }
+    let format = std.bytes.load_u32_le(bytes, 0)
+    let dim = std.bytes.load_u32_le(bytes, 4)
+    let d = UavDesc { format, view_dimension: dim }
+    match dim {
+        UAV_DIM_BUFFER => {
+            d.first_element = std.bytes.load_u64_le(bytes, 8)
+            d.num_elements = std.bytes.load_u32_le(bytes, 16)
+            d.structure_byte_stride = std.bytes.load_u32_le(bytes, 20)
+            d.counter_offset_in_bytes = std.bytes.load_u64_le(bytes, 24)
+            d.flags = std.bytes.load_u32_le(bytes, 32)
+        }
+        UAV_DIM_TEXTURE1D => {
+            d.mip_slice = std.bytes.load_u32_le(bytes, 8)
+        }
+        UAV_DIM_TEXTURE1DARRAY | UAV_DIM_TEXTURE3D => {
+            d.mip_slice = std.bytes.load_u32_le(bytes, 8)
+            d.first_array_slice = std.bytes.load_u32_le(bytes, 12)
+            d.array_size = std.bytes.load_u32_le(bytes, 16)
+        }
+        UAV_DIM_TEXTURE2D => {
+            d.mip_slice = std.bytes.load_u32_le(bytes, 8)
+            d.plane_slice = std.bytes.load_u32_le(bytes, 12)
+        }
+        UAV_DIM_TEXTURE2DARRAY => {
+            d.mip_slice = std.bytes.load_u32_le(bytes, 8)
+            d.first_array_slice = std.bytes.load_u32_le(bytes, 12)
+            d.array_size = std.bytes.load_u32_le(bytes, 16)
+            d.plane_slice = std.bytes.load_u32_le(bytes, 20)
+        }
+        UAV_DIM_TEXTURE2DMS => {}
+        UAV_DIM_TEXTURE2DMSARRAY => {
+            d.first_array_slice = std.bytes.load_u32_le(bytes, 8)
+            d.array_size = std.bytes.load_u32_le(bytes, 12)
+        }
+        _ => fail .InvalidArg { message: "unknown D3D12_UAV_DIMENSION $dim" }
+    }
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Buffer SRV / UAV encoding
+// ---------------------------------------------------------------------------
+
+priv fn plan_raw_or_structured(buf_len: u64, elem: u64, first: u64, num: u32) -> Option<(u64, u64)> {
+    if elem == 0 || num == 0 { return .None }
+    let .Ok(off) = (try port_bytes.checked_mul_u64(first, elem)) else { return .None }
+    if off >= buf_len { return .None }
+    let avail = buf_len - off
+    let req = match (try port_bytes.checked_mul_u64(num.to_u64(), elem)) {
+        .Ok(v) => v
+        .Err(_) => std.u64.MAX
+    }
+    let size = std.num.min(req, avail)
+    if size == 0 { return .None }
+    .Some((off, std.num.min(size, std.u32.MAX.to_u64())))
+}
+
+@derive(Copy)
+priv struct BufferViewReq {
+    dxgi: u32
+    mapping: u32
+    first: u64
+    num: u32
+    stride: u32
+    flags: u32
+    writable: bool
+}
+
+priv fn validate_buffer_view_req(req: BufferViewReq, has_counter: bool) fails { D3d12Error } {
+    if (req.flags & (std.u32.MAX ^ 1u32)) != 0 {
+        fail .InvalidArg { message: "unsupported buffer view flags ${req.flags}" }
+    }
+    let raw = (req.flags & 1u32) != 0
+    if raw && req.dxgi != 39 {
+        fail .InvalidArg { message: "raw buffer views require DXGI_FORMAT_R32_TYPELESS (39)" }
+    }
+    if !raw && req.stride != 0 && req.dxgi != 0 {
+        fail .InvalidArg { message: "structured buffer views require DXGI_FORMAT_UNKNOWN (0)" }
+    }
+    if raw && req.stride != 0 {
+        fail .InvalidArg { message: "raw buffer view cannot have non-zero structure_byte_stride" }
+    }
+    if has_counter {
+        if !req.writable {
+            fail .InvalidArg { message: "read-only buffer SRV cannot attach a counter resource" }
+        }
+        if raw {
+            fail .InvalidArg { message: "raw buffer UAV cannot attach a counter resource" }
+        }
+        if req.stride == 0 {
+            fail .InvalidArg { message: "typed buffer UAV cannot attach a counter resource" }
+        }
+    }
+}
+
+priv fn encode_counter_buffer_view(
+    dev: port_metal4.Device,
+    apple_gpu_family: u32,
+    mut pool: ViewPool,
+    data_va: u64,
+    data_len: u64,
+    req: BufferViewReq,
+    mut ctr: Resource,
+    counter_off: u64,
+    mut new_ctr_ids: Vec<u64>,
+) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let .Some(cb) = ctr.mtl_buffer() else {
+        fail .InvalidArg { message: "UAV counter resource is not a buffer" }
+    }
+    if (ctr.desc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 {
+        fail .InvalidArg { message: "UAV counter resource lacks ALLOW_UNORDERED_ACCESS" }
+    }
+    if counter_off % 4 != 0 {
+        fail .InvalidArg { message: "UAV counter offset $counter_off is not 4-byte aligned" }
+    }
+    let clen = std.num.min(ctr.desc.width, cb.length())
+    let cend = checked_add_u64(counter_off, 4, "UAV counter offset")?
+    if cend > clen {
+        fail .OutOfBounds { message: "UAV counter [$counter_off, $cend) exceeds counter buffer length $clen" }
+    }
+    let .Some((off, size)) = plan_raw_or_structured(data_len, req.stride.to_u64(), req.first, req.num) else {
+        return dxbc_core.DescriptorTableEntry.null()
+    }
+    let align = std.num.max(dev.min_tex_buf_align(port_metal4.PIXEL_FORMAT_R32_UINT), 16)
+    let aligned = (counter_off / align) * align
+    let el_off = (counter_off - aligned) / 4
+    if aligned % 4 != 0 || el_off > std.u8.MAX.to_u64() {
+        fail .InvalidArg { message: "cannot encode UAV counter offset $counter_off with alignment $align" }
+    }
+    let tv_id = ctr.get_or_create_buffer_view_id(
+        dev, apple_gpu_family, mut pool, port_metal4.PIXEL_FORMAT_R32_UINT, aligned, 1 + el_off, true,
+        port_metal4.SWIZZLE_IDENTITY, mut new_ctr_ids,
+    )?
+    let bv = dxbc_core.BufferView {
+        gpu_va: data_va + off
+        size
+        texture_buffer_view_id: tv_id
+        texture_view_offset_in_elements: el_off.to_u32()
+        typed_buffer: false
+    }
+    dxbc_core.DescriptorTableEntry.buffer_view(bv)
+}
+
+priv fn encode_buffer_entry_no_counter(
+    dev: port_metal4.Device,
+    apple_gpu_family: u32,
+    mut pool: ViewPool,
+    mut r: Resource,
+    req: BufferViewReq,
+    mut new_ids: Vec<u64>,
+) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let .Some(b) = r.mtl_buffer() else {
+        fail .InvalidArg { message: "buffer view requested on a non-buffer resource" }
+    }
+    validate_buffer_view_req(req, false)?
+    let raw = (req.flags & 1u32) != 0
+    let base = r.gpu_va
+    let len = std.num.min(r.desc.width, b.length())
+    if raw || req.stride != 0 {
+        let elem = if raw { 4u64 } else { req.stride.to_u64() }
+        let .Some((off, size)) = plan_raw_or_structured(len, elem, req.first, req.num) else {
+            return dxbc_core.DescriptorTableEntry.null()
+        }
+        return dxbc_core.DescriptorTableEntry.buffer(base + off, dxbc_core.buffer_metadata(size, 0, false))
+    }
+    let required = d3d12_types.SUPPORT1_BUFFER
+        | if req.writable { d3d12_types.SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW } else { d3d12_types.SUPPORT1_SHADER_LOAD }
+    let (s1, _) = d3d12_types.format_support(req.dxgi)
+    let fi = d3d12_types.format_info(req.dxgi)
+    if (s1 & required) != required || fi.bytes == 0 {
+        fail .Unsupported { message: "unsupported typed buffer format ${d3d12_types.format_name(req.dxgi)}" }
+    }
+    let mapping = if req.mapping == 0 { DEFAULT_SHADER_4_COMPONENT_MAPPING } else { req.mapping }
+    let swz = if req.writable { port_metal4.SWIZZLE_IDENTITY } else { translate_swizzle(mapping, req.dxgi)? }
+    let bpe = fi.bytes.to_u64()
+    let .Ok(offset) = (try port_bytes.checked_mul_u64(req.first, bpe)) else {
+        return dxbc_core.DescriptorTableEntry.null()
+    }
+    let elements = std.num.min(req.num.to_u64(), std.u64.saturating_sub(len, offset) / bpe)
+    if elements == 0 {
+        return dxbc_core.DescriptorTableEntry.null()
+    }
+    let bytes = checked_mul_u64(elements, bpe, "typed buffer byte size")?
+    let mtl_fmt: u32 = match req.dxgi {
+        6 => 122 // RGB32Float
+        7 => 120 // RGB32Uint
+        8 => 121 // RGB32Sint
+        _ => fi.mtl
+    }
+    if is_texture_buffer_format_supported(mtl_fmt, req.writable, apple_gpu_family) {
+        let align = std.num.max(dev.min_tex_buf_align(mtl_fmt), 1)
+        if offset % align == 0 && elements <= MAX_TEXTURE_BUFFER_WIDTH {
+            let tv_id = r.get_or_create_buffer_view_id(
+                dev, apple_gpu_family, mut pool, mtl_fmt, offset, elements, req.writable, swz, mut new_ids,
+            )?
+            let meta_size = std.num.min(bytes, std.u32.MAX.to_u64())
+            let meta = if req.writable && (req.dxgi is 42 | 43) {
+                dxbc_core.buffer_metadata_word_uav(meta_size, req.dxgi == 43)
+            } else if !req.writable && (mapping & 0xFFFu32) != dxbc_core.DEFAULT_SWIZZLE {
+                let .Some((sw_fmt, _)) = dxbc_core.SwTypedFormat.from_dxgi(req.dxgi) else {
+                    fail .Unsupported { message: "no mapped typed buffer encoding for ${d3d12_types.format_name(req.dxgi)}" }
+                }
+                dxbc_core.buffer_metadata_mapped(meta_size, sw_fmt)
+            } else {
+                dxbc_core.buffer_metadata(meta_size, 0, true)
+            }
+            return dxbc_core.DescriptorTableEntry { gpu_va: base + offset, texture_view_id: tv_id, metadata: meta }
+        }
+    }
+    // Unaligned or non-native typed buffer: encode software-emulated descriptor metadata.
+    if bytes > std.u32.MAX.to_u64() {
+        fail .Overflow { message: "software typed buffer view exceeds 32-bit byte count" }
+    }
+    let .Some((sw_fmt, _)) = dxbc_core.SwTypedFormat.from_dxgi(req.dxgi) else {
+        fail .Unsupported { message: "no software typed buffer encoding for ${d3d12_types.format_name(req.dxgi)}" }
+    }
+    dxbc_core.DescriptorTableEntry {
+        gpu_va: base + offset
+        texture_view_id: 0
+        metadata: dxbc_core.buffer_metadata_sw(bytes, sw_fmt, mapping & 0xFFFu32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Texture SRV / UAV encoding
+// ---------------------------------------------------------------------------
+
+priv fn validate_mip_range(total: u32, first: u32, count: u32) -> (u32, u32) fails { D3d12Error } {
+    if first >= total {
+        fail .OutOfBounds { message: "most_detailed_mip $first >= $total" }
+    }
+    let rem = total - first
+    let n = if count == D3D12_MIP_ALL { rem } else { count }
+    if n == 0 || n > rem {
+        fail .OutOfBounds { message: "mip range [$first, +$count) exceeds total $total" }
+    }
+    (first, n)
+}
+
+priv fn validate_slice_range(total: u32, first: u32, count: u32) -> (u32, u32) fails { D3d12Error } {
+    if first >= total {
+        fail .OutOfBounds { message: "first_array_slice $first >= $total" }
+    }
+    let rem = total - first
+    let n = if count == D3D12_MIP_ALL { rem } else { count }
+    if n == 0 || n > rem {
+        fail .OutOfBounds { message: "slice range [$first, +$count) exceeds total $total" }
+    }
+    (first, n)
+}
+
+priv fn encode_null_srv(desc: Option<SrvDesc>) -> dxbc_core.DescriptorTableEntry {
+    if desc is .Some(d) {
+        if d.view_dimension == SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE {
+            return dxbc_core.DescriptorTableEntry.buffer(d.first_element, 0)
+        }
+    }
+    dxbc_core.DescriptorTableEntry.null()
+}
+
+priv fn encode_srv(
+    dev: port_metal4.Device,
+    apple_gpu_family: u32,
+    mut pool: ViewPool,
+    mut r: Resource,
+    desc_opt: Option<SrvDesc>,
+    mut new_ids: Vec<u64>,
+) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if (r.desc.flags & d3d12_types.RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 {
+        fail .InvalidArg { message: "cannot create SRV on resource with DENY_SHADER_RESOURCE" }
+    }
+    let .Some(d) = desc_opt else {
+        if r.desc.is_buffer() {
+            fail .InvalidArg { message: "SRV of a buffer requires an explicit SrvDesc" }
+        }
+        if d3d12_types.is_typeless(r.desc.format) {
+            fail .InvalidArg { message: "SRV of a typeless texture requires an explicit SrvDesc" }
+        }
+        let params = TextureViewParams {
+            pixel_format: r.mtl_format
+            texture_type: r.mtl_texture_type
+            level_loc: 0
+            level_len: r.desc.resolved_mip_levels()
+            slice_loc: 0
+            slice_len: r.full_slice_count()
+            swizzle_rgba_packed: port_metal4.SWIZZLE_IDENTITY
+            min_lod: -1.0f32
+        }
+        let vid = r.get_or_create_texture_view_id(dev, apple_gpu_family, mut pool, params, mut new_ids)?
+        return dxbc_core.DescriptorTableEntry.texture(vid, 0.0f32, 0)
+    }
+    if d.view_dimension == SRV_DIM_BUFFER {
+        let req = BufferViewReq {
+            dxgi: d.format
+            mapping: d.shader_4_component_mapping
+            first: d.first_element
+            num: d.num_elements
+            stride: d.structure_byte_stride
+            flags: d.flags
+            writable: false
+        }
+        return encode_buffer_entry_no_counter(dev, apple_gpu_family, mut pool, mut r, req, mut new_ids)?
+    }
+    if d.view_dimension == SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE {
+        fail .InvalidArg { message: "raytracing acceleration structure SRV must pass null resource" }
+    }
+    if r.mtl_texture().is_none() {
+        fail .InvalidArg { message: "texture SRV requested on a buffer resource" }
+    }
+    if std.f32.is_nan(d.resource_min_lod_clamp) {
+        fail .InvalidArg { message: "SRV resource_min_lod_clamp must not be NaN" }
+    }
+    try { d3d12_types.validate_view_cast(r.desc.format, d.format, .Srv)? } catch { e => fail err_from_type(e) }
+    let fmt = d3d12_types.view_format(d.format, r.mtl_format)
+    if fmt == d3d12_types.PIXEL_FORMAT_INVALID {
+        fail .Unsupported { message: "no Metal pixel format for SRV format ${d3d12_types.format_name(d.format)}" }
+    }
+    let mapping = if d.shader_4_component_mapping == 0 { DEFAULT_SHADER_4_COMPONENT_MAPPING } else { d.shader_4_component_mapping }
+    let swz = translate_swizzle(mapping, d.format)?
+    let total_mips = r.desc.resolved_mip_levels()
+    let arr = r.desc.array_size()
+    let is_ms = r.desc.sample_count > 1
+    let (phys_ty, ml, mn, sl, sn, min_lod): (u32, u32, u32, u32, u32, f32) = match d.view_dimension {
+        SRV_DIM_TEXTURE1D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE1D || arr != 1 {
+                fail .InvalidArg { message: "TEXTURE1D SRV requires a single-slice 1D texture" }
+            }
+            let (a, b) = validate_mip_range(total_mips, d.most_detailed_mip, d.mip_levels)?
+            (port_metal4.TEXTURE_TYPE_2D, a, b, 0, 1, d.resource_min_lod_clamp)
+        }
+        SRV_DIM_TEXTURE1DARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE1D {
+                fail .InvalidArg { message: "TEXTURE1DARRAY SRV requires a 1D texture" }
+            }
+            let (a, b) = validate_mip_range(total_mips, d.most_detailed_mip, d.mip_levels)?
+            let (s0, s1) = validate_slice_range(arr, d.first_array_slice, d.array_size)?
+            (port_metal4.TEXTURE_TYPE_2D_ARRAY, a, b, s0, s1, d.resource_min_lod_clamp)
+        }
+        SRV_DIM_TEXTURE2D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || is_ms {
+                fail .InvalidArg { message: "TEXTURE2D SRV requires a single-sample 2D texture" }
+            }
+            let (a, b) = validate_mip_range(total_mips, d.most_detailed_mip, d.mip_levels)?
+            (port_metal4.TEXTURE_TYPE_2D, a, b, 0, 1, d.resource_min_lod_clamp)
+        }
+        SRV_DIM_TEXTURE2DARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || is_ms {
+                fail .InvalidArg { message: "TEXTURE2DARRAY SRV requires a single-sample 2D texture" }
+            }
+            let (a, b) = validate_mip_range(total_mips, d.most_detailed_mip, d.mip_levels)?
+            let (s0, s1) = validate_slice_range(arr, d.first_array_slice, d.array_size)?
+            (port_metal4.TEXTURE_TYPE_2D_ARRAY, a, b, s0, s1, d.resource_min_lod_clamp)
+        }
+        SRV_DIM_TEXTURE2DMS => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || !is_ms {
+                fail .InvalidArg { message: "TEXTURE2DMS SRV requires a multisample 2D texture" }
+            }
+            (port_metal4.TEXTURE_TYPE_2D_MULTISAMPLE, 0, 1, 0, 1, 0.0f32)
+        }
+        SRV_DIM_TEXTURE2DMSARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || !is_ms {
+                fail .InvalidArg { message: "TEXTURE2DMSARRAY SRV requires a multisample 2D texture" }
+            }
+            let (s0, s1) = validate_slice_range(arr, d.first_array_slice, d.array_size)?
+            (port_metal4.TEXTURE_TYPE_2D_MS_ARRAY, 0, 1, s0, s1, 0.0f32)
+        }
+        SRV_DIM_TEXTURE3D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE3D {
+                fail .InvalidArg { message: "TEXTURE3D SRV requires a 3D texture" }
+            }
+            let (a, b) = validate_mip_range(total_mips, d.most_detailed_mip, d.mip_levels)?
+            (port_metal4.TEXTURE_TYPE_3D, a, b, 0, 1, d.resource_min_lod_clamp)
+        }
+        SRV_DIM_TEXTURECUBE => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || is_ms || r.desc.width != r.desc.height.to_u64() {
+                fail .InvalidArg { message: "TEXTURECUBE SRV requires a square single-sample 2D texture" }
+            }
+            let (a, b) = validate_mip_range(total_mips, d.most_detailed_mip, d.mip_levels)?
+            let (s0, s1) = validate_slice_range(arr, 0, 6)?
+            (port_metal4.TEXTURE_TYPE_CUBE, a, b, s0, s1, d.resource_min_lod_clamp)
+        }
+        SRV_DIM_TEXTURECUBEARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || is_ms || r.desc.width != r.desc.height.to_u64() {
+                fail .InvalidArg { message: "TEXTURECUBEARRAY SRV requires a square single-sample 2D texture" }
+            }
+            let faces = checked_mul_u32(d.array_size, 6, "cube array face count")?
+            let (a, b) = validate_mip_range(total_mips, d.most_detailed_mip, d.mip_levels)?
+            let (s0, s1) = validate_slice_range(arr, d.first_array_slice, faces)?
+            (port_metal4.TEXTURE_TYPE_CUBE_ARRAY, a, b, s0, s1, d.resource_min_lod_clamp)
+        }
+        other => fail .InvalidArg { message: "unknown D3D12_SRV_DIMENSION $other" }
+    }
+    let clamped_lod = std.f32.max(min_lod, 0.0f32)
+    let params = TextureViewParams {
+        pixel_format: fmt
+        texture_type: phys_ty
+        level_loc: ml
+        level_len: mn
+        slice_loc: sl
+        slice_len: sn
+        swizzle_rgba_packed: swz
+        min_lod: clamped_lod
+    }
+    let vid = r.get_or_create_texture_view_id(dev, apple_gpu_family, mut pool, params, mut new_ids)?
+    dxbc_core.DescriptorTableEntry.texture(vid, clamped_lod, 0)
+}
+
+priv fn validate_uav_flag(r: Resource) fails { D3d12Error } {
+    if (r.desc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 {
+        fail .InvalidArg { message: "cannot create UAV on resource lacking ALLOW_UNORDERED_ACCESS" }
+    }
+}
+
+priv fn encode_uav_self_counter(
+    dev: port_metal4.Device,
+    apple_gpu_family: u32,
+    mut pool: ViewPool,
+    mut r: Resource,
+    desc_opt: Option<UavDesc>,
+    mut new_ids: Vec<u64>,
+) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    validate_uav_flag(r)?
+    let .Some(d) = desc_opt else {
+        fail .InvalidArg { message: "UAV counter requires a structured buffer UavDesc" }
+    }
+    if d.view_dimension != UAV_DIM_BUFFER {
+        fail .InvalidArg { message: "UAV counter is only valid for structured buffer UAVs" }
+    }
+    let .Some(b) = r.mtl_buffer() else {
+        fail .InvalidArg { message: "buffer UAV requested on a non-buffer resource" }
+    }
+    let req = BufferViewReq {
+        dxgi: d.format
+        mapping: DEFAULT_SHADER_4_COMPONENT_MAPPING
+        first: d.first_element
+        num: d.num_elements
+        stride: d.structure_byte_stride
+        flags: d.flags
+        writable: true
+    }
+    validate_buffer_view_req(req, true)?
+    let va = r.gpu_va
+    let len = std.num.min(r.desc.width, b.length())
+    encode_counter_buffer_view(dev, apple_gpu_family, mut pool, va, len, req, mut r, d.counter_offset_in_bytes, mut new_ids)?
+}
+
+priv fn encode_uav_with_counter(
+    dev: port_metal4.Device,
+    apple_gpu_family: u32,
+    mut pool: ViewPool,
+    r: Resource,
+    mut ctr: Resource,
+    desc_opt: Option<UavDesc>,
+    mut new_ctr_ids: Vec<u64>,
+) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    validate_uav_flag(r)?
+    let .Some(d) = desc_opt else {
+        fail .InvalidArg { message: "UAV counter requires a structured buffer UavDesc" }
+    }
+    if d.view_dimension != UAV_DIM_BUFFER {
+        fail .InvalidArg { message: "UAV counter is only valid for structured buffer UAVs" }
+    }
+    let .Some(b) = r.mtl_buffer() else {
+        fail .InvalidArg { message: "buffer UAV requested on a non-buffer resource" }
+    }
+    let req = BufferViewReq {
+        dxgi: d.format
+        mapping: DEFAULT_SHADER_4_COMPONENT_MAPPING
+        first: d.first_element
+        num: d.num_elements
+        stride: d.structure_byte_stride
+        flags: d.flags
+        writable: true
+    }
+    validate_buffer_view_req(req, true)?
+    let len = std.num.min(r.desc.width, b.length())
+    encode_counter_buffer_view(dev, apple_gpu_family, mut pool, r.gpu_va, len, req, mut ctr, d.counter_offset_in_bytes, mut new_ctr_ids)?
+}
+
+priv fn encode_uav_no_counter(
+    dev: port_metal4.Device,
+    apple_gpu_family: u32,
+    mut pool: ViewPool,
+    mut r: Resource,
+    desc_opt: Option<UavDesc>,
+    mut new_ids: Vec<u64>,
+) -> dxbc_core.DescriptorTableEntry needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    validate_uav_flag(r)?
+    let .Some(d) = desc_opt else {
+        if r.desc.is_buffer() {
+            fail .InvalidArg { message: "UAV of a buffer requires an explicit UavDesc" }
+        }
+        if d3d12_types.is_typeless(r.desc.format) {
+            fail .InvalidArg { message: "UAV of a typeless texture requires an explicit UavDesc" }
+        }
+        let params = TextureViewParams {
+            pixel_format: r.mtl_format
+            texture_type: r.mtl_texture_type
+            level_loc: 0
+            level_len: 1
+            slice_loc: 0
+            slice_len: r.full_slice_count()
+            swizzle_rgba_packed: port_metal4.SWIZZLE_IDENTITY
+            min_lod: -1.0f32
+        }
+        let vid = r.get_or_create_texture_view_id(dev, apple_gpu_family, mut pool, params, mut new_ids)?
+        return dxbc_core.DescriptorTableEntry.texture(vid, 0.0f32, 0)
+    }
+    if d.view_dimension == UAV_DIM_BUFFER {
+        if d.counter_offset_in_bytes != 0 {
+            fail .InvalidArg { message: "non-zero counter_offset_in_bytes requires a counter resource" }
+        }
+        let req = BufferViewReq {
+            dxgi: d.format
+            mapping: DEFAULT_SHADER_4_COMPONENT_MAPPING
+            first: d.first_element
+            num: d.num_elements
+            stride: d.structure_byte_stride
+            flags: d.flags
+            writable: true
+        }
+        return encode_buffer_entry_no_counter(dev, apple_gpu_family, mut pool, mut r, req, mut new_ids)?
+    }
+    if r.mtl_texture().is_none() {
+        fail .InvalidArg { message: "texture UAV requested on a buffer resource" }
+    }
+    try { d3d12_types.validate_view_cast(r.desc.format, d.format, .Uav)? } catch { e => fail err_from_type(e) }
+    let fmt = d3d12_types.view_format(d.format, r.mtl_format)
+    if fmt == d3d12_types.PIXEL_FORMAT_INVALID {
+        fail .Unsupported { message: "no Metal pixel format for UAV format ${d3d12_types.format_name(d.format)}" }
+    }
+    let total_mips = r.desc.resolved_mip_levels()
+    let arr = r.desc.array_size()
+    let is_ms = r.desc.sample_count > 1
+    let (phys_ty, mip, sl, sn): (u32, u32, u32, u32) = match d.view_dimension {
+        UAV_DIM_TEXTURE1D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE1D || arr != 1 {
+                fail .InvalidArg { message: "TEXTURE1D UAV requires a single-slice 1D texture" }
+            }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            (port_metal4.TEXTURE_TYPE_2D, m, 0, 1)
+        }
+        UAV_DIM_TEXTURE1DARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE1D {
+                fail .InvalidArg { message: "TEXTURE1DARRAY UAV requires a 1D texture" }
+            }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            let (s0, s1) = validate_slice_range(arr, d.first_array_slice, d.array_size)?
+            (port_metal4.TEXTURE_TYPE_2D_ARRAY, m, s0, s1)
+        }
+        UAV_DIM_TEXTURE2D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || is_ms {
+                fail .InvalidArg { message: "TEXTURE2D UAV requires a single-sample 2D texture" }
+            }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            (port_metal4.TEXTURE_TYPE_2D, m, 0, 1)
+        }
+        UAV_DIM_TEXTURE2DARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || is_ms {
+                fail .InvalidArg { message: "TEXTURE2DARRAY UAV requires a single-sample 2D texture" }
+            }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            let (s0, s1) = validate_slice_range(arr, d.first_array_slice, d.array_size)?
+            (port_metal4.TEXTURE_TYPE_2D_ARRAY, m, s0, s1)
+        }
+        UAV_DIM_TEXTURE2DMS | UAV_DIM_TEXTURE2DMSARRAY => {
+            fail .Unsupported { message: "multisample texture UAVs are not supported by Metal" }
+        }
+        UAV_DIM_TEXTURE3D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE3D {
+                fail .InvalidArg { message: "TEXTURE3D UAV requires a 3D texture" }
+            }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            let mip_depth = std.num.max(r.desc.depth() >> m, 1)
+            let (w0, wn) = validate_slice_range(mip_depth, d.first_array_slice, d.array_size)?
+            if w0 != 0 || wn != mip_depth {
+                fail .NotImplemented { message: "partial 3D W-slice UAV views cannot be represented in Metal" }
+            }
+            (port_metal4.TEXTURE_TYPE_3D, m, 0, 1)
+        }
+        other => fail .InvalidArg { message: "unknown D3D12_UAV_DIMENSION $other" }
+    }
+    let params = TextureViewParams {
+        pixel_format: fmt
+        texture_type: phys_ty
+        level_loc: mip
+        level_len: 1
+        slice_loc: sl
+        slice_len: sn
+        swizzle_rgba_packed: port_metal4.SWIZZLE_IDENTITY
+        min_lod: -1.0f32
+    }
+    let vid = r.get_or_create_texture_view_id(dev, apple_gpu_family, mut pool, params, mut new_ids)?
+    dxbc_core.DescriptorTableEntry.texture(vid, 0.0f32, 0)
+}
+
+// ---------------------------------------------------------------------------
+// TargetView (RTV / DSV host descriptor record, 32 bytes)
+// ---------------------------------------------------------------------------
+
+/// 32-byte RTV/DSV descriptor stored inside host `DescriptorHeap` memory.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct TargetView {
+    pub resource: ResourceId
+    pub format: u32
+    pub mip: u16
+    pub plane: u16
+    pub first_slice: u32
+    pub slices: u32
+    pub texture_type: u32
+    pub flags: u32
+}
+
+pub fn TargetView.null() -> TargetView {
+    TargetView {
+        resource: ResourceId.null()
+        format: 0
+        mip: 0u16
+        plane: 0u16
+        first_slice: 0
+        slices: 0
+        texture_type: 0
+        flags: 0
+    }
+}
+
+pub fn TargetView.is_null(tv: TargetView) -> bool { tv.resource.is_null() }
+pub fn TargetView.is_dsv(tv: TargetView) -> bool { (tv.flags & TARGET_FLAG_IS_DSV) != 0 }
+
+pub fn TargetView.to_bytes(tv: TargetView) -> [u8; 32] {
+    let b: [u8; 32] = [0; 32]
+    std.bytes.store_u64_le_slice(mut b, 0, tv.resource.to_raw())
+    std.bytes.store_u32_le_slice(mut b, 8, tv.format)
+    std.bytes.store_u16_le_slice(mut b, 12, tv.mip)
+    std.bytes.store_u16_le_slice(mut b, 14, tv.plane)
+    std.bytes.store_u32_le_slice(mut b, 16, tv.first_slice)
+    std.bytes.store_u32_le_slice(mut b, 20, tv.slices)
+    std.bytes.store_u32_le_slice(mut b, 24, tv.texture_type)
+    std.bytes.store_u32_le_slice(mut b, 28, tv.flags)
+    b
+}
+
+pub fn TargetView.from_bytes(b: [u8]) -> TargetView fails { D3d12Error } {
+    if b.len() < 32 {
+        fail .InvalidArg { message: "TargetView requires 32 bytes" }
+    }
+    TargetView {
+        resource: ResourceId.from_raw(std.bytes.load_u64_le(b, 0))
+        format: std.bytes.load_u32_le(b, 8)
+        mip: std.bytes.load_u16_le(b, 12)
+        plane: std.bytes.load_u16_le(b, 14)
+        first_slice: std.bytes.load_u32_le(b, 16)
+        slices: std.bytes.load_u32_le(b, 20)
+        texture_type: std.bytes.load_u32_le(b, 24)
+        flags: std.bytes.load_u32_le(b, 28)
+    }
+}
+
+/// `D3D12_RENDER_TARGET_VIEW_DESC` (24 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct RtvDesc {
+    pub format: u32 = 0
+    pub view_dimension: u32 = RTV_DIM_UNKNOWN
+    pub mip_slice: u32 = 0
+    pub first_slice: u32 = 0
+    pub slice_count: u32 = 1
+    pub plane_slice: u32 = 0
+}
+
+pub fn RtvDesc.from_words(w: [u32; 6]) -> RtvDesc fails { D3d12Error } {
+    let d = RtvDesc { format: w[0], view_dimension: w[1] }
+    match w[1] {
+        RTV_DIM_BUFFER => {}
+        RTV_DIM_TEXTURE1D => { d.mip_slice = w[2] }
+        RTV_DIM_TEXTURE1DARRAY | RTV_DIM_TEXTURE3D => {
+            d.mip_slice = w[2]
+            d.first_slice = w[3]
+            d.slice_count = w[4]
+        }
+        RTV_DIM_TEXTURE2D => {
+            d.mip_slice = w[2]
+            d.plane_slice = w[3]
+        }
+        RTV_DIM_TEXTURE2DARRAY => {
+            d.mip_slice = w[2]
+            d.first_slice = w[3]
+            d.slice_count = w[4]
+            d.plane_slice = w[5]
+        }
+        RTV_DIM_TEXTURE2DMS => {}
+        RTV_DIM_TEXTURE2DMSARRAY => {
+            d.first_slice = w[2]
+            d.slice_count = w[3]
+        }
+        other => fail .InvalidArg { message: "unknown D3D12_RTV_DIMENSION $other" }
+    }
+    d
+}
+
+/// `D3D12_DEPTH_STENCIL_VIEW_DESC` (24 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct DsvDesc {
+    pub format: u32 = 0
+    pub view_dimension: u32 = DSV_DIM_UNKNOWN
+    pub flags: u32 = 0
+    pub mip_slice: u32 = 0
+    pub first_slice: u32 = 0
+    pub slice_count: u32 = 1
+}
+
+pub fn DsvDesc.from_words(w: [u32; 6]) -> DsvDesc fails { D3d12Error } {
+    let d = DsvDesc { format: w[0], view_dimension: w[1], flags: w[2] }
+    match w[1] {
+        DSV_DIM_TEXTURE1D | DSV_DIM_TEXTURE2D => { d.mip_slice = w[3] }
+        DSV_DIM_TEXTURE1DARRAY | DSV_DIM_TEXTURE2DARRAY => {
+            d.mip_slice = w[3]
+            d.first_slice = w[4]
+            d.slice_count = w[5]
+        }
+        DSV_DIM_TEXTURE2DMS => {}
+        DSV_DIM_TEXTURE2DMSARRAY => {
+            d.first_slice = w[3]
+            d.slice_count = w[4]
+        }
+        other => fail .InvalidArg { message: "unknown D3D12_DSV_DIMENSION $other" }
+    }
+    d
+}
+
+priv fn checked_u16(v: u32, what: str) -> u16 fails { D3d12Error } {
+    if v > std.u16.MAX.to_u32() {
+        fail .Overflow { message: "$what $v exceeds u16::MAX" }
+    }
+    v.to_u16()
+}
+
+priv fn encode_rtv(rid: ResourceId, r: Resource, desc_opt: Option<RtvDesc>) -> TargetView fails { D3d12Error } {
+    if r.mtl_texture().is_none() {
+        fail .Unsupported { message: "RTV of a buffer is not supported" }
+    }
+    if (r.desc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0 {
+        fail .InvalidArg { message: "cannot create RTV on resource lacking ALLOW_RENDER_TARGET" }
+    }
+    let req_fmt = match desc_opt { .Some(d) => d.format, .None => 0u32 }
+    try { d3d12_types.validate_view_cast(r.desc.format, req_fmt, .Rtv)? } catch { e => fail err_from_type(e) }
+    let mtl_fmt = d3d12_types.view_format(req_fmt, r.mtl_format)
+    let .Some(d) = desc_opt else {
+        let slices = if r.desc.dimension == d3d12_types.DIM_TEXTURE3D { r.desc.depth() } else { r.desc.array_size() }
+        return TargetView {
+            resource: rid
+            format: mtl_fmt
+            mip: 0u16
+            plane: 0u16
+            first_slice: 0
+            slices
+            texture_type: r.mtl_texture_type
+            flags: 0
+        }
+    }
+    let total_mips = r.desc.resolved_mip_levels()
+    let arr = r.desc.array_size()
+    let is_ms = r.desc.sample_count > 1
+    let (ty, mip, first_s, count_s, plane): (u32, u32, u32, u32, u32) = match d.view_dimension {
+        RTV_DIM_BUFFER => fail .Unsupported { message: "buffer RTVs are not supported" }
+        RTV_DIM_TEXTURE1D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE1D { fail .InvalidArg { message: "TEXTURE1D RTV requires a 1D texture" } }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            (port_metal4.TEXTURE_TYPE_2D, m, 0, 1, 0)
+        }
+        RTV_DIM_TEXTURE1DARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE1D { fail .InvalidArg { message: "TEXTURE1DARRAY RTV requires a 1D texture" } }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            let (s0, s1) = validate_slice_range(arr, d.first_slice, d.slice_count)?
+            (port_metal4.TEXTURE_TYPE_2D_ARRAY, m, s0, s1, 0)
+        }
+        RTV_DIM_TEXTURE2D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || is_ms { fail .InvalidArg { message: "TEXTURE2D RTV requires a single-sample 2D texture" } }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            (port_metal4.TEXTURE_TYPE_2D, m, 0, 1, d.plane_slice)
+        }
+        RTV_DIM_TEXTURE2DARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || is_ms { fail .InvalidArg { message: "TEXTURE2DARRAY RTV requires a single-sample 2D texture" } }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            let (s0, s1) = validate_slice_range(arr, d.first_slice, d.slice_count)?
+            (port_metal4.TEXTURE_TYPE_2D_ARRAY, m, s0, s1, d.plane_slice)
+        }
+        RTV_DIM_TEXTURE2DMS => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || !is_ms { fail .InvalidArg { message: "TEXTURE2DMS RTV requires a multisample 2D texture" } }
+            (port_metal4.TEXTURE_TYPE_2D_MULTISAMPLE, 0, 0, 1, 0)
+        }
+        RTV_DIM_TEXTURE2DMSARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || !is_ms { fail .InvalidArg { message: "TEXTURE2DMSARRAY RTV requires a multisample 2D texture" } }
+            let (s0, s1) = validate_slice_range(arr, d.first_slice, d.slice_count)?
+            (port_metal4.TEXTURE_TYPE_2D_MS_ARRAY, 0, s0, s1, 0)
+        }
+        RTV_DIM_TEXTURE3D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE3D { fail .InvalidArg { message: "TEXTURE3D RTV requires a 3D texture" } }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            let mip_depth = std.num.max(r.desc.depth() >> m, 1)
+            let (s0, s1) = validate_slice_range(mip_depth, d.first_slice, d.slice_count)?
+            (port_metal4.TEXTURE_TYPE_3D, m, s0, s1, 0)
+        }
+        other => fail .InvalidArg { message: "unknown D3D12_RTV_DIMENSION $other" }
+    }
+    TargetView {
+        resource: rid
+        format: mtl_fmt
+        mip: checked_u16(mip, "RTV mip")?
+        plane: checked_u16(plane, "RTV plane")?
+        first_slice: first_s
+        slices: count_s
+        texture_type: ty
+        flags: 0
+    }
+}
+
+priv fn encode_dsv(rid: ResourceId, r: Resource, desc_opt: Option<DsvDesc>) -> TargetView fails { D3d12Error } {
+    if r.mtl_texture().is_none() {
+        fail .InvalidArg { message: "DSV of a buffer is invalid" }
+    }
+    if (r.desc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0 {
+        fail .InvalidArg { message: "cannot create DSV on resource lacking ALLOW_DEPTH_STENCIL" }
+    }
+    let req_fmt = match desc_opt { .Some(d) => d.format, .None => 0u32 }
+    try { d3d12_types.validate_view_cast(r.desc.format, req_fmt, .Dsv)? } catch { e => fail err_from_type(e) }
+    let mtl_fmt = if r.mtl_format == port_metal4.PIXEL_FORMAT_DEPTH32_STENCIL8 {
+        r.mtl_format
+    } else {
+        d3d12_types.view_format(req_fmt, r.mtl_format)
+    }
+    let .Some(d) = desc_opt else {
+        return TargetView {
+            resource: rid
+            format: mtl_fmt
+            mip: 0u16
+            plane: 0u16
+            first_slice: 0
+            slices: r.desc.array_size()
+            texture_type: r.mtl_texture_type
+            flags: TARGET_FLAG_IS_DSV
+        }
+    }
+    if (d.flags & (std.u32.MAX ^ 3u32)) != 0 {
+        fail .InvalidArg { message: "unknown D3D12_DSV_FLAGS bits in ${d.flags}" }
+    }
+    let total_mips = r.desc.resolved_mip_levels()
+    let arr = r.desc.array_size()
+    let is_ms = r.desc.sample_count > 1
+    let (ty, mip, first_s, count_s): (u32, u32, u32, u32) = match d.view_dimension {
+        DSV_DIM_TEXTURE1D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE1D { fail .InvalidArg { message: "TEXTURE1D DSV requires a 1D texture" } }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            (port_metal4.TEXTURE_TYPE_2D, m, 0, 1)
+        }
+        DSV_DIM_TEXTURE1DARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE1D { fail .InvalidArg { message: "TEXTURE1DARRAY DSV requires a 1D texture" } }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            let (s0, s1) = validate_slice_range(arr, d.first_slice, d.slice_count)?
+            (port_metal4.TEXTURE_TYPE_2D_ARRAY, m, s0, s1)
+        }
+        DSV_DIM_TEXTURE2D => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || is_ms { fail .InvalidArg { message: "TEXTURE2D DSV requires a single-sample 2D texture" } }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            (port_metal4.TEXTURE_TYPE_2D, m, 0, 1)
+        }
+        DSV_DIM_TEXTURE2DARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || is_ms { fail .InvalidArg { message: "TEXTURE2DARRAY DSV requires a single-sample 2D texture" } }
+            let (m, _) = validate_mip_range(total_mips, d.mip_slice, 1)?
+            let (s0, s1) = validate_slice_range(arr, d.first_slice, d.slice_count)?
+            (port_metal4.TEXTURE_TYPE_2D_ARRAY, m, s0, s1)
+        }
+        DSV_DIM_TEXTURE2DMS => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || !is_ms { fail .InvalidArg { message: "TEXTURE2DMS DSV requires a multisample 2D texture" } }
+            (port_metal4.TEXTURE_TYPE_2D_MULTISAMPLE, 0, 0, 1)
+        }
+        DSV_DIM_TEXTURE2DMSARRAY => {
+            if r.desc.dimension != d3d12_types.DIM_TEXTURE2D || !is_ms { fail .InvalidArg { message: "TEXTURE2DMSARRAY DSV requires a multisample 2D texture" } }
+            let (s0, s1) = validate_slice_range(arr, d.first_slice, d.slice_count)?
+            (port_metal4.TEXTURE_TYPE_2D_MS_ARRAY, 0, s0, s1)
+        }
+        other => fail .InvalidArg { message: "unknown D3D12_DSV_DIMENSION $other" }
+    }
+    TargetView {
+        resource: rid
+        format: mtl_fmt
+        mip: checked_u16(mip, "DSV mip")?
+        plane: 0u16
+        first_slice: first_s
+        slices: count_s
+        texture_type: ty
+        flags: TARGET_FLAG_IS_DSV | d.flags
+    }
+}

@@ -1,0 +1,193 @@
+/// MetalFX `MTL4FXSpatialScaler` wrapper (`port_metal4.SpatialScaler`).
+///
+/// Temporal upscaling, denoised temporal upscaling, and frame interpolation are
+/// intentionally deferred and return `D3d12Error.NotImplemented` (`E_NOTIMPL`).
+namespace d3d12_resources
+
+/// `MTLFXSpatialScalerColorProcessingMode`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ColorProcessingMode {
+    Perceptual
+    Linear
+    Hdr
+}
+
+pub fn ColorProcessingMode.to_raw(m: ColorProcessingMode) -> u32 {
+    match m {
+        .Perceptual => port_metal4.FX_COLOR_PERCEPTUAL
+        .Linear => port_metal4.FX_COLOR_LINEAR
+        .Hdr => port_metal4.FX_COLOR_HDR
+    }
+}
+
+pub fn ColorProcessingMode.from_raw(v: u32) -> Option<ColorProcessingMode> {
+    match v {
+        port_metal4.FX_COLOR_PERCEPTUAL => .Some(.Perceptual)
+        port_metal4.FX_COLOR_LINEAR => .Some(.Linear)
+        port_metal4.FX_COLOR_HDR => .Some(.Hdr)
+        _ => .None
+    }
+}
+
+/// Configuration for `SpatialScaler.create` (28 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct SpatialScalerDesc {
+    pub input_width: u32
+    pub input_height: u32
+    pub output_width: u32
+    pub output_height: u32
+    /// Raw `MTLPixelFormat` of the input color texture.
+    pub color_format: u32
+    /// Raw `MTLPixelFormat` of the output texture.
+    pub output_format: u32
+    pub color_mode: ColorProcessingMode = .Perceptual
+}
+
+/// Construct a `SpatialScalerDesc` from `DXGI_FORMAT` values.
+pub fn SpatialScalerDesc.from_dxgi(
+    input_width: u32,
+    input_height: u32,
+    output_width: u32,
+    output_height: u32,
+    color_dxgi: u32,
+    output_dxgi: u32,
+    color_mode: ColorProcessingMode,
+) -> SpatialScalerDesc fails { D3d12Error } {
+    let cf = d3d12_types.format_info(color_dxgi).mtl
+    let of = d3d12_types.format_info(output_dxgi).mtl
+    if cf == d3d12_types.PIXEL_FORMAT_INVALID {
+        fail .Unsupported { message: "unsupported spatial scaler color format ${d3d12_types.format_name(color_dxgi)}" }
+    }
+    if of == d3d12_types.PIXEL_FORMAT_INVALID {
+        fail .Unsupported { message: "unsupported spatial scaler output format ${d3d12_types.format_name(output_dxgi)}" }
+    }
+    SpatialScalerDesc {
+        input_width
+        input_height
+        output_width
+        output_height
+        color_format: cf
+        output_format: of
+        color_mode
+    }
+}
+
+/// Validated `MTL4FXSpatialScaler` wrapper (48 bytes; call `close` exactly once
+/// on the owning copy when used outside `D3d12Device`, matching `SharedEvent`).
+@derive(Copy, Eq)
+pub struct SpatialScaler {
+    priv mtl: port_metal4.SpatialScaler
+    priv desc: SpatialScalerDesc
+    priv encode_count: u64
+    priv closed: bool
+}
+
+/// True when `dev` supports `MTL4FXSpatialScaler`.
+pub fn SpatialScaler.supports_spatial(dev: port_metal4.Device) -> bool needs { port_metal4.Metal4Ffi } {
+    if dev.is_null() { return false }
+    port_metal4.supports_spatial_scaler(dev)
+}
+
+/// Create an `MTL4FXSpatialScaler` for `desc` on `(dev, compiler)`.
+pub fn SpatialScaler.create(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: SpatialScalerDesc,
+) -> SpatialScaler needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if dev.is_null() || compiler.is_null() {
+        fail .InvalidArg { message: "spatial scaler requires non-null Metal device and compiler" }
+    }
+    if desc.input_width == 0 || desc.input_height == 0 || desc.output_width == 0 || desc.output_height == 0 {
+        fail .InvalidArg { message: "spatial scaler dimensions must be non-zero" }
+    }
+    if desc.output_width < desc.input_width || desc.output_height < desc.input_height {
+        fail .InvalidArg { message: "spatial scaler output dimensions must be >= input dimensions" }
+    }
+    if desc.color_format == port_metal4.PIXEL_FORMAT_INVALID || desc.output_format == port_metal4.PIXEL_FORMAT_INVALID {
+        fail .InvalidArg { message: "spatial scaler requires valid Metal pixel formats" }
+    }
+    if !SpatialScaler.supports_spatial(dev) {
+        fail .Unsupported { message: "MTL4FXSpatialScaler is unsupported on this device" }
+    }
+    let mtl = try {
+        port_metal4.SpatialScaler.new(
+            dev,
+            compiler,
+            desc.input_width,
+            desc.input_height,
+            desc.output_width,
+            desc.output_height,
+            desc.color_format,
+            desc.output_format,
+            desc.color_mode.to_raw(),
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    SpatialScaler { mtl, desc, encode_count: 0, closed: false }
+}
+
+pub fn SpatialScaler.desc(s: SpatialScaler) -> SpatialScalerDesc { s.desc }
+pub fn SpatialScaler.mtl_scaler(s: SpatialScaler) -> port_metal4.SpatialScaler { s.mtl }
+pub fn SpatialScaler.encode_count(s: SpatialScaler) -> u64 { s.encode_count }
+pub fn SpatialScaler.is_closed(s: SpatialScaler) -> bool { s.closed }
+
+/// Encode a spatial upscale into an open `MTL4CommandBuffer` (no active encoder).
+/// The underlying `port_metal4` bridge clears transient texture and fence bindings
+/// immediately after encoding so cached scalers do not pin frame textures.
+pub fn SpatialScaler.encode(
+    mut s: SpatialScaler,
+    cb: port_metal4.CommandBuffer,
+    color_tex: port_metal4.Texture,
+    out_tex: port_metal4.Texture,
+    content_w: u32,
+    content_h: u32,
+    fence: port_metal4.Fence,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if s.closed {
+        fail .InvalidCall { message: "cannot encode a closed SpatialScaler" }
+    }
+    if cb.is_null() || color_tex.is_null() || out_tex.is_null() {
+        fail .InvalidArg { message: "spatial scaler encode requires non-null command buffer and textures" }
+    }
+    if content_w == 0 || content_h == 0 || content_w > s.desc.input_width || content_h > s.desc.input_height {
+        fail .OutOfBounds { message: "content size ${content_w}x${content_h} exceeds input ${s.desc.input_width}x${s.desc.input_height}" }
+    }
+    let ci = try { color_tex.info()? } catch { e => fail err_from_metal(e) }
+    let oi = try { out_tex.info()? } catch { e => fail err_from_metal(e) }
+    if ci.pixel_format != s.desc.color_format || ci.width < s.desc.input_width || ci.height < s.desc.input_height {
+        fail .InvalidArg { message: "color texture format or extent does not match SpatialScalerDesc" }
+    }
+    if oi.pixel_format != s.desc.output_format || oi.width < s.desc.output_width || oi.height < s.desc.output_height {
+        fail .InvalidArg { message: "output texture format or extent does not match SpatialScalerDesc" }
+    }
+    s.mtl.encode(cb, color_tex, out_tex, content_w, content_h, fence)
+    s.encode_count += 1
+}
+
+/// Release the underlying `MTL4FXSpatialScaler` (idempotent).
+pub fn SpatialScaler.close(mut s: SpatialScaler) needs { port_metal4.Metal4Ffi } {
+    if s.closed { return }
+    s.closed = true
+    port_metal4.release(s.mtl.handle())
+    s.mtl = port_metal4.SpatialScaler.null()
+}
+
+// ---------------------------------------------------------------------------
+// Deferred MetalFX temporal & frame-interpolation entry points (`E_NOTIMPL`)
+// ---------------------------------------------------------------------------
+
+/// Deferred: `MTL4FXTemporalScaler` is not yet implemented (`E_NOTIMPL`).
+pub fn create_temporal_scaler() -> ScalerId fails { D3d12Error } {
+    fail .NotImplemented { message: "MTL4FXTemporalScaler is not implemented" }
+}
+
+/// Deferred: `MTL4FXTemporalDenoisedScaler` is not yet implemented (`E_NOTIMPL`).
+pub fn create_temporal_denoised_scaler() -> ScalerId fails { D3d12Error } {
+    fail .NotImplemented { message: "MTL4FXTemporalDenoisedScaler is not implemented" }
+}
+
+/// Deferred: `MTL4FXFrameInterpolator` is not yet implemented (`E_NOTIMPL`).
+pub fn create_frame_interpolator() -> ScalerId fails { D3d12Error } {
+    fail .NotImplemented { message: "MTL4FXFrameInterpolator is not implemented" }
+}
