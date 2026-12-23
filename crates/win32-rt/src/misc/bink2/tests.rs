@@ -114,9 +114,7 @@ fn bink_lifecycle_and_offsets() {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[test]
 fn kb2v_videotoolbox_hevc_end_to_end_pixel_accuracy() {
-    use bink2_codec::hevc_container::{build_kb2v, parse_annex_b_hevc};
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use bink2_codec::hevc_container::{build_kb2v, encode_yuv420p_to_hevc};
 
     let w = 320usize;
     let h = 192usize;
@@ -127,63 +125,30 @@ fn kb2v_videotoolbox_hevc_end_to_end_pixel_accuracy() {
         (145, 54, 34),   // green
         (220, 128, 128), // near-white
     ];
-    let mut raw_yuv = Vec::with_capacity(colors.len() * (w * h * 3 / 2));
-    for &(y, cb, cr) in &colors {
-        raw_yuv.extend(std::iter::repeat_n(y, w * h));
-        raw_yuv.extend(std::iter::repeat_n(cb, (w / 2) * (h / 2)));
-        raw_yuv.extend(std::iter::repeat_n(cr, (w / 2) * (h / 2)));
-    }
-
-    let Ok(mut child) = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "yuv420p",
-            "-s",
-            "320x192",
-            "-r",
-            "30",
-            "-color_range",
-            "pc",
-            "-i",
-            "pipe:0",
-            "-c:v",
-            "hevc_videotoolbox",
-            "-b:v",
-            "1500k",
-            "-bf",
-            "0",
-            "-g",
-            "30",
-            "-allow_sw",
-            "1",
-            "-color_range",
-            "pc",
-            "-f",
-            "hevc",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
-        // Skip gracefully if ffmpeg is absent in a minimal CI environment.
-        return;
-    };
-    child.stdin.take().unwrap().write_all(&raw_yuv).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "ffmpeg hevc_videotoolbox failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let parsed = parse_annex_b_hevc(&out.stdout).expect("parse annex-b HEVC");
+    let mut next_idx = 0usize;
+    let parsed = encode_yuv420p_to_hevc(
+        w as u32,
+        h as u32,
+        w as u32,
+        h as u32,
+        30,
+        1,
+        true,
+        1500,
+        30,
+        |buf| {
+            let Some(&(y, cb, cr)) = colors.get(next_idx) else {
+                return Ok(false);
+            };
+            buf.clear();
+            buf.resize(w * h, y);
+            buf.resize(buf.len() + (w / 2) * (h / 2), cb);
+            buf.resize(buf.len() + (w / 2) * (h / 2), cr);
+            next_idx += 1;
+            Ok(true)
+        },
+    )
+    .expect("VideoToolbox HEVC encode");
     assert_eq!(parsed.frames.len(), colors.len());
     let kb2v = build_kb2v(w as u32, h as u32, 30, 1, true, &parsed).expect("build KB2v");
 
