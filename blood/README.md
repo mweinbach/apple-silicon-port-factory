@@ -32,7 +32,7 @@ Verified on `t3/swarm-blood-port-cleanup` (excluding gitignored `.blood/` stores
 | `blood check --all-errors` | `ok: check` (`rc=0`) |
 | `blood lint` | `ok: 0 lint findings` (`rc=0`) |
 | `blood test` | **`1,565 / 1,565`** passed (`0` failed, `0` skipped, `0` refused; `1,565` executed fresh on `v0.0.20` store format `30`) |
-| `scripts/audit_repo_hygiene.sh` | **`[9/9]` `PASSED`** (`[7/9]` skipped without `--doctor`) |
+| `scripts/audit_repo_hygiene.sh` | **`[10/10]` `PASSED`** (`[7/10]` skipped without `--doctor`) |
 | Open audit findings | **`0 High / 0 Med / 0 Low`** |
 
 - **Kept outside Blood:** `games/` (including Alan Wake 2 lifted shards and per-game profiles),
@@ -418,21 +418,26 @@ Package {
 
 ## 8. Runtime Invariants & Reserved Allocations
 
-### Security & boundary gates (`scripts/audit_repo_hygiene.sh`, `[1/9]`–`[9/9]`)
+### Security & boundary gates (`scripts/audit_repo_hygiene.sh`, `[1/10]`–`[10/10]`)
 
-- `[1/9]`–`[6/9]`: zero submodules/gitlinks, `third_party/` untracked, `db/*.tsv` LFS policy, Rust
+- `[1/10]`–`[6/10]`: zero submodules/gitlinks, `third_party/` untracked, `db/*.tsv` LFS policy, Rust
   crate boundaries, zero tracked game binaries/assets/captures, zero personal machine paths or
   Steam64 IDs, zero new Rust stubs beyond `db/stub_inventory.tsv`.
-- `[7/9]`: optional `cargo opsdb -- doctor` (pass `--doctor`).
-- `[8/9]`: zero non-comment `port_metal4`, `Metal`, `MetalFX`, or `objc2` references in
+- `[7/10]`: optional `cargo opsdb -- doctor` (pass `--doctor`).
+- `[8/10]`: zero non-comment `port_metal4`, `Metal`, `MetalFX`, or `objc2` references in
   `blood/packages/win32-*/package.blood` (also verified `0` across non-test, non-comment
   `blood/packages/win32-*/` sources).
-- `[9/9]`: unique top-byte handle tags across `blood/packages/win32-*/` (excluding `0x00` and
+- `[9/10]`: unique top-byte handle tags across `blood/packages/win32-*/` (excluding `0x00` and
   `0xFF`, allowing a single package to subdivide its own exclusive top byte via distinct 32-bit
   prefixes, and whitelisting the intentional `win32-window` `0x57` alias below).
+- `[10/10]`: scans `blood/packages/` (skipping `.blood/`) for `LGPL`, `LGPL-2.1`,
+  `Wine project authors`, `CodeWeavers`, and `Julliard` headers, allowing only the 6
+  `port-manifest` files listed under [§11 Licensing](#11-licensing) (and ignoring negated
+  clean-room disclaimer comments such as `no LGPL` and `Zero Wine/LGPL`).
 - **Additional audited invariants (zero hits across all 120 non-test, non-comment packages):**
   zero production `std.crypto` / `pkg/tls` (Apple `libSystem` `CommonCrypto`/`arc4random_buf` and
-  `Security.framework` only), clean-room MIT/Apache-2.0 `win32-*`, strict W^X (`PROT_RWX = 7` is
+  `Security.framework` only), clean-room `MIT OR Apache-2.0` `win32-*` (see
+  [§11 Licensing](#11-licensing)), strict W^X (`PROT_RWX = 7` is
   defined only as a constant in `port-guest-mem/lib.blood:25`, never passed), unaligned
   `port_guest_mem` access only (zero `Ptr.read` / `MutPtr.write`), and zero `@derive(Copy)` structs
   `> 64` bytes.
@@ -523,7 +528,7 @@ Reserved non-guest range: `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)` (`BAN
 
 ### Top-byte handle tags (`<< 56`, `blood/packages/win32-*/`)
 
-All 41 tag constants checked by `scripts/audit_repo_hygiene.sh` `[9/9]` (`38` distinct non-zero top
+All 41 tag constants checked by `scripts/audit_repo_hygiene.sh` `[9/10]` (`38` distinct non-zero top
 bytes, `0` collisions; `0x00` is untagged kernel/`SOCKET` handles and `0xFF` is excluded; `0x39`
 `'9'` is reserved in `port-runner` as `THREAD_HANDLE_TAG`):
 
@@ -616,3 +621,38 @@ bytes, `0` collisions; `0x00` is untagged kernel/`SOCKET` handles and `0xFF` is 
   never commit `.blood/`, build binaries, `.o`/`.a`/`.dylib` artifacts, or copyrighted game files.
 - **Clean up worktrees as you go:** each parallel worker operates in its own isolated git
   worktree/branch and removes temporary probe directories and finished worktrees once merged.
+
+---
+
+## 11. Licensing
+
+The Blood workspace follows the root [`Cargo.toml`](../Cargo.toml#L30) combined SPDX expression
+**`(MIT OR Apache-2.0) AND LGPL-2.1-or-later`** (original code dual-licensed under
+[`LICENSE-MIT`](../LICENSE-MIT) or [`LICENSE-APACHE`](../LICENSE-APACHE), plus
+[`LICENSE-LGPL-2.1`](../LICENSE-LGPL-2.1) for the Wine-derived portions below; see
+[`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for attributions and `LGPL-2.1` §6 relinking
+terms):
+
+- **Clean-room `MIT OR Apache-2.0` packages:** all `blood/packages/win32-*` packages (zero `LGPL`
+  headers; only two disclaimer comments in `win32-bink2/api.blood` and `win32-gdiplus/lib.blood`
+  noting the absence of LGPL code) and all other Blood runtime packages outside the 6 files below
+  are clean-room `MIT OR Apache-2.0` (including the `MIT OR Apache-2.0` `lewton` 0.10.2 Vorbis port
+  under `blood/packages/wwise-vorbis/lewton/`).
+- **Wine-derived `LGPL-2.1-or-later` files (`blood/packages/port-manifest/`, 6 files):**
+  - `api_sets.blood` and `api_sets_data.blood` — adapted from Wine 11.23 / 12.0-rc2
+    `apisetschema.spec` (`LGPL-2.1-or-later` headers).
+  - `crt_forwards.blood` and `crt_forwards_data.blood` — paired lookup helper and static tables
+    derived from Wine 12.0-rc2 `msvcr{80,90,100,110}.spec` (`crt_forwards_data.blood` carries an
+    explicit `LGPL-2.1-or-later` header; `crt_forwards.blood` cites the same Wine 12.0-rc2 `.spec`
+    provenance alongside it).
+  - `d3dx_forwards.blood` and `d3dx_forwards_data.blood` — derived from Wine 12.0-rc2
+    `dlls/d3dx{9,10,11}_*/` (`LGPL-2.1-or-later` headers).
+- **Standalone binaries:** `port-manifest` links statically into **`port-runner`** and
+  **`port-factory`**, so those two binaries follow the repository's combined
+  `(MIT OR Apache-2.0) AND LGPL-2.1-or-later` license. `d3d12-replay` does not depend on
+  `port-manifest` and remains `MIT OR Apache-2.0`.
+- **`db/wine12_exports.tsv`:** pure tabular `(module, symbol, ordinal, route, target)` metadata
+  (`4,585` rows, parsed by `port-manifest/wine.blood`), not Wine source code.
+- **Automated check:** `scripts/audit_repo_hygiene.sh` `[10/10]` verifies that no file in
+  `blood/packages/` outside those 6 allowlisted `port-manifest` files contains an `LGPL` /
+  `LGPL-2.1` / `Wine project authors` / `CodeWeavers` / `Julliard` header.

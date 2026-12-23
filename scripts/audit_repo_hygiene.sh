@@ -32,7 +32,7 @@ ok()   { echo "  [OK]   $*"; }
 echo "=== Apple Silicon Port Factory — Repo Hygiene Audit ==="
 
 # 1. Zero git submodules / gitlinks & third_party untracked
-echo "[1/9] Checking submodules, gitlinks, third_party, and legal notices..."
+echo "[1/10] Checking submodules, gitlinks, third_party, and legal notices..."
 if [[ -f .gitmodules ]]; then
     fail ".gitmodules exists (repo must stay single-repo with zero submodules)"
 else
@@ -58,7 +58,7 @@ done
 
 # 2. db/*.tsv storage: catalogs are plain text (reviewable diffs, no Git LFS needed to build,
 #    test or run doctor); only large analysis tables go to Git LFS.
-echo "[2/9] Checking db/*.tsv storage (plain-text catalogs, Git LFS for large tables)..."
+echo "[2/10] Checking db/*.tsv storage (plain-text catalogs, Git LFS for large tables)..."
 LFS_BAD=0
 LFS_LIMIT=$((1024 * 1024))
 PLAIN_CATALOGS=" db/ops_x86_to_arm64.tsv db/isa_coverage.tsv db/win32_apis.tsv db/shader_formats.tsv db/game_profiles.tsv db/stub_inventory.tsv "
@@ -84,7 +84,7 @@ done < <(git ls-files 'db/*.tsv')
 [[ $LFS_BAD -eq 0 ]] && ok "db catalogs are plain text; tables over 1 MiB are in Git LFS"
 
 # 3. Hard crate boundaries & banned platform footguns
-echo "[3/9] Checking crate architectural boundaries & banned platform footguns..."
+echo "[3/10] Checking crate architectural boundaries & banned platform footguns..."
 BOUNDARY_HITS="$(python3 - <<'PY'
 import glob, re
 hits = []
@@ -169,7 +169,7 @@ else
 fi
 
 # 4. Copyrighted game binaries, assets, bundles & captures
-echo "[4/9] Checking for tracked game binaries, assets, bundles, or captures..."
+echo "[4/10] Checking for tracked game binaries, assets, bundles, or captures..."
 if [[ $STAGED -eq 1 ]]; then
     FILE_LIST_CMD=(git diff --cached --name-only --diff-filter=ACMR)
 else
@@ -184,7 +184,7 @@ else
 fi
 
 # 5. Hardcoded personal paths & Steam64 IDs (excluding doc placeholders, /Users/Shared, and .agents/mcp_config.json)
-echo "[5/9] Scanning tracked text files for hardcoded personal paths & Steam64 IDs..."
+echo "[5/10] Scanning tracked text files for hardcoded personal paths & Steam64 IDs..."
 PATH_HITS="$(python3 - "$STAGED" <<'PY'
 import re, subprocess, sys
 staged = sys.argv[1] == "1"
@@ -230,7 +230,7 @@ else
 fi
 
 # 6. Zero-new-stub regression guard against db/stub_inventory.tsv
-echo "[6/9] Checking zero-new-stub policy against db/stub_inventory.tsv..."
+echo "[6/10] Checking zero-new-stub policy against db/stub_inventory.tsv..."
 if [[ -f db/stub_inventory.tsv ]]; then
     NEW_STUBS="$(python3 - <<'PY'
 import glob, re
@@ -483,18 +483,18 @@ fi
 
 # 7. Optional catalog drift check
 if [[ $RUN_DOCTOR -eq 1 ]]; then
-    echo "[7/9] Running cargo opsdb -- doctor..."
+    echo "[7/10] Running cargo opsdb -- doctor..."
     if cargo opsdb -- doctor; then
         ok "All canonical db/*.tsv catalogs are in sync"
     else
         fail "cargo opsdb -- doctor reported drift (run cargo opsdb -- doctor --fix)"
     fi
 else
-    echo "[7/9] Skipping cargo opsdb -- doctor (pass --doctor to include)"
+    echo "[7/10] Skipping cargo opsdb -- doctor (pass --doctor to include)"
 fi
 
 # 8. Blood win32-* package manifests must remain free of direct Metal/objc2 references
-echo "[8/9] Checking blood/packages/win32-*/package.blood for direct Metal/objc2 references..."
+echo "[8/10] Checking blood/packages/win32-*/package.blood for direct Metal/objc2 references..."
 WIN32_METAL_HITS="$(python3 - <<'PY'
 import glob, re
 
@@ -534,7 +534,7 @@ else
 fi
 
 # 9. Blood win32-* top-byte handle tags must be unique across all win32-* packages
-echo "[9/9] Checking blood/packages/win32-*/ for duplicate top-byte handle tags..."
+echo "[9/10] Checking blood/packages/win32-*/ for duplicate top-byte handle tags..."
 HANDLE_TAG_HITS="$(python3 - <<'PY'
 import glob, re
 from collections import defaultdict
@@ -667,6 +667,73 @@ if [[ -n "$HANDLE_TAG_HITS" ]]; then
     echo "$HANDLE_TAG_HITS" | sed 's/^/         /'
 else
     ok "Zero duplicate top-byte handle tags across blood/packages/win32-*/"
+fi
+
+# 10. Blood packages must stay free of unexpected LGPL/Wine attribution headers
+echo "[10/10] Checking blood/packages/ for unexpected LGPL/Wine attribution headers..."
+if [[ ! -d blood/packages ]]; then
+    fail "blood/packages directory is missing"
+else
+    BLOOD_LGPL_HITS="$(python3 - <<'PY'
+import os, re
+
+# Exact 6 Wine-derived static data-table/lookup files in blood/packages/port-manifest/.
+# (crt_forwards.blood is the paired lookup helper citing Wine 12.0-rc2 .spec files
+# alongside crt_forwards_data.blood; the other 5 carry explicit LGPL-2.1-or-later headers.)
+ALLOWLIST = {
+    "blood/packages/port-manifest/api_sets.blood",
+    "blood/packages/port-manifest/api_sets_data.blood",
+    "blood/packages/port-manifest/crt_forwards.blood",
+    "blood/packages/port-manifest/crt_forwards_data.blood",
+    "blood/packages/port-manifest/d3dx_forwards.blood",
+    "blood/packages/port-manifest/d3dx_forwards_data.blood",
+}
+
+marker_re = re.compile(
+    r"\bLGPL|\bWine\s+project\s+authors\b|\bCodeWeavers\b|\bJulliard\b",
+    re.IGNORECASE,
+)
+# Ignore negated clean-room disclaimer comments immediately before `LGPL`, such as
+# `no LGPL/proprietary`, `not LGPL`, `zero LGPL`, `Zero Wine/LGPL`, or `without LGPL`.
+lgpl_disclaimer_re = re.compile(
+    r"(?:\b(?:no|not|zero|without|never)\s+(?:[A-Za-z0-9._-]+\s*/\s*)*|\bnon-)$",
+    re.IGNORECASE,
+)
+
+hits = []
+for root, dirs, files in os.walk("blood/packages"):
+    dirs[:] = sorted(d for d in dirs if d != ".blood")
+    for fn in sorted(files):
+        fp = os.path.join(root, fn)
+        rel = fp.replace("\\", "/")
+        if rel in ALLOWLIST:
+            continue
+        try:
+            with open(fp, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if b"\x00" in data[:4096]:
+            continue
+        for idx, line in enumerate(data.decode("utf-8", errors="ignore").splitlines(), 1):
+            is_comment = line.lstrip().startswith(("//", "/*", "*", "#"))
+            for m in marker_re.finditer(line):
+                tok = m.group(0).lower()
+                if is_comment and tok.startswith("lgpl") and lgpl_disclaimer_re.search(line[:m.start()]):
+                    continue
+                hits.append(f"{rel}:{idx}: {line.strip()}")
+                break
+
+for h in hits[:30]:
+    print(h)
+PY
+)"
+    if [[ -n "$BLOOD_LGPL_HITS" ]]; then
+        fail "Unexpected LGPL/Wine attribution header(s) in blood/packages/:"
+        echo "$BLOOD_LGPL_HITS" | sed 's/^/         /'
+    else
+        ok "Zero unexpected LGPL/Wine attribution headers in blood/packages/ (6 port-manifest files allowlisted)"
+    fi
 fi
 
 echo
