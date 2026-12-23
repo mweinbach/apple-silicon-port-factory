@@ -1,0 +1,257 @@
+/// `DllRegistry` export registration and Win64 ABI dispatch for `dinput8.dll`
+/// and its `IDirectInput8{A,W}` (11-slot) / `IDirectInputDevice8{A,W}` (32-slot)
+/// COM vtables.
+///
+/// Follows the workspace `x86_interp` `HostCall` `RSP` convention where the
+/// return address is not on the stack at dispatch time, so Win64 5th+ arguments
+/// (`k >= 0`) reside at `[rsp + 0x20 + k * 8]` (read via `port_guest_mem`'s
+/// unaligned-safe `rd_u64` with overflow checks).
+namespace win32_dinput
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const DINPUT8_DLL: str = "dinput8.dll"
+
+/// Number of `dinput8.dll` exports implemented by this package.
+pub const DINPUT8_EXPORT_COUNT: u64 = 3
+
+/// Exact case-sensitive export names registered under `dinput8.dll`.
+pub const DINPUT8_EXPORT_NAMES: [str; 3] = [
+    "DirectInput8Create"
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+]
+
+/// Byte offset from `rsp` to the first Win64 stack argument (5th parameter).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Return the default synthetic dispatch VA for `name`, if exported by `dinput8.dll`.
+pub fn export_va(name: str) -> Option<u64> {
+    for i in 0u64..DINPUT8_EXPORT_COUNT {
+        if DINPUT8_EXPORT_NAMES[i] == name {
+            return .Some(DISPATCH_BASE + i * DISPATCH_STRIDE)
+        }
+    }
+    .None
+}
+
+/// Return the synthetic thunk VA for `IDirectInput8A` vtable `slot` (`0..11`).
+pub fn vtable_slot_va_di8a(slot: u32) -> Option<u64> {
+    if slot >= IDIRECTINPUT8_VTABLE_SLOTS { return .None }
+    .Some(VTBL_DI8A_BASE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Return the synthetic thunk VA for `IDirectInput8W` vtable `slot` (`0..11`).
+pub fn vtable_slot_va_di8w(slot: u32) -> Option<u64> {
+    if slot >= IDIRECTINPUT8_VTABLE_SLOTS { return .None }
+    .Some(VTBL_DI8W_BASE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Return the synthetic thunk VA for `IDirectInputDevice8A` vtable `slot` (`0..32`).
+pub fn vtable_slot_va_dev8a(slot: u32) -> Option<u64> {
+    if slot >= IDIRECTINPUTDEVICE8_VTABLE_SLOTS { return .None }
+    .Some(VTBL_DEV8A_BASE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Return the synthetic thunk VA for `IDirectInputDevice8W` vtable `slot` (`0..32`).
+pub fn vtable_slot_va_dev8w(slot: u32) -> Option<u64> {
+    if slot >= IDIRECTINPUTDEVICE8_VTABLE_SLOTS { return .None }
+    .Some(VTBL_DEV8W_BASE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Register all three `dinput8.dll` exports at `base + i * stride` (validated
+/// atomically before mutating `reg`).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { port_bytes.BytesError } {
+    if base == 0 || stride == 0 {
+        fail .InvalidAlignment
+    }
+    let span = port_bytes.checked_mul_u64(DINPUT8_EXPORT_COUNT - 1, stride)?
+    let _ = port_bytes.checked_add_u64(base, span)?
+    for i in 0u64..DINPUT8_EXPORT_COUNT {
+        let name = DINPUT8_EXPORT_NAMES[i]
+        reg.register_export(DINPUT8_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+    }
+}
+
+/// Register all three `dinput8.dll` exports on `dinput8.dll` using `DISPATCH_BASE`
+/// and `DISPATCH_STRIDE` (`16`). `DllRegistry` routes `ext-ms-win-dx-dinput8-l1-1-0`
+/// and mixed-case `DINPUT8.DLL` lookups to `dinput8.dll` automatically.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..DINPUT8_EXPORT_COUNT {
+        let name = DINPUT8_EXPORT_NAMES[i]
+        reg.register_export(DINPUT8_DLL, .Name(name.clone()), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
+    }
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+priv fn hr_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+/// Read Win64 stack argument `k` (`k = 0` is the 5th argument) at `[rsp + 0x20 + k * 8]`
+/// using `port_guest_mem.rd_u64`. Returns `0` when `rsp == 0` or on address overflow.
+pub fn read_stack_arg(rsp: u64, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0 {
+        return 0u64
+    }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8)) else { return 0u64 }
+    let .Ok(total_off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, slot_off)) else { return 0u64 }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total_off)) else { return 0u64 }
+    if (try check_guest_span(addr, 8)).is_err() {
+        return 0u64
+    }
+    (try port_guest_mem.rd_u64(addr)).ok() ?? 0u64
+}
+
+priv fn decode_slot(va: u64, base: u64, count: u32) -> Option<u32> {
+    if va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    let slot = delta / DISPATCH_STRIDE
+    if slot >= count.to_u64() {
+        return .None
+    }
+    .Some(slot.to_u32())
+}
+
+priv fn dispatch_di8(
+    mut state: DInputState,
+    expect_wide: bool,
+    slot: u32,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DInputCallback } {
+    if !handle_matches_vtable(state, rcx, false, expect_wide) {
+        if slot == 0u32 && r8 != 0 {
+            let _ = write_u64_safe(r8, 0u64)
+        }
+        if slot == 1u32 || slot == 2u32 {
+            return 0u64
+        }
+        if slot == 3u32 && r8 != 0 {
+            let _ = write_u64_safe(r8, 0u64)
+        }
+        return hr_to_rax(DIERR_INVALIDPARAM)
+    }
+    match slot {
+        0u32 => hr_to_rax(state.query_interface(rcx, rdx, r8))
+        1u32 => state.add_ref(rcx).to_u64()
+        2u32 => state.release(rcx).to_u64()
+        3u32 => hr_to_rax(state.create_device(rcx, rdx, r8, r9))
+        4u32 => hr_to_rax(state.enum_devices(rcx, low_u32(rdx), r8, r9, low_u32(read_stack_arg(rsp, 0))))
+        5u32 => hr_to_rax(state.get_device_status(rcx, rdx))
+        6u32 => hr_to_rax(state.di_run_control_panel(rcx, rdx, low_u32(r8)))
+        7u32 => hr_to_rax(state.di_initialize(rcx, rdx, low_u32(r8)))
+        8u32 => hr_to_rax(state.find_device(rcx, rdx, r8, r9))
+        9u32 => hr_to_rax(state.enum_devices_by_semantics(
+            rcx, rdx, r8, r9, read_stack_arg(rsp, 0), low_u32(read_stack_arg(rsp, 1)),
+        ))
+        10u32 => hr_to_rax(state.configure_devices(rcx, rdx, r8, low_u32(r9), read_stack_arg(rsp, 0)))
+        _ => hr_to_rax(DIERR_UNSUPPORTED)
+    }
+}
+
+priv fn dispatch_dev8(
+    mut state: DInputState,
+    expect_wide: bool,
+    slot: u32,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DInputCallback } {
+    if !handle_matches_vtable(state, rcx, true, expect_wide) {
+        if slot == 0u32 && r8 != 0 {
+            let _ = write_u64_safe(r8, 0u64)
+        }
+        if slot == 1u32 || slot == 2u32 {
+            return 0u64
+        }
+        if slot == 18u32 && r9 != 0 {
+            let _ = write_u64_safe(r9, 0u64)
+        }
+        return hr_to_rax(DIERR_INVALIDPARAM)
+    }
+    match slot {
+        0u32 => hr_to_rax(state.query_interface(rcx, rdx, r8))
+        1u32 => state.add_ref(rcx).to_u64()
+        2u32 => state.release(rcx).to_u64()
+        3u32 => hr_to_rax(state.get_capabilities(rcx, rdx))
+        4u32 => hr_to_rax(state.enum_objects(rcx, rdx, r8, low_u32(r9)))
+        5u32 => hr_to_rax(state.get_property(rcx, rdx, r8))
+        6u32 => hr_to_rax(state.set_property(rcx, rdx, r8))
+        7u32 => hr_to_rax(state.acquire(rcx))
+        8u32 => hr_to_rax(state.unacquire(rcx))
+        9u32 => hr_to_rax(state.get_device_state(rcx, low_u32(rdx), r8))
+        10u32 => hr_to_rax(state.get_device_data(
+            rcx, low_u32(rdx), r8, r9, low_u32(read_stack_arg(rsp, 0)),
+        ))
+        11u32 => hr_to_rax(state.set_data_format(rcx, rdx))
+        12u32 => hr_to_rax(state.set_event_notification(rcx, rdx))
+        13u32 => hr_to_rax(state.set_cooperative_level(rcx, rdx, low_u32(r8)))
+        14u32 => hr_to_rax(state.get_object_info(rcx, rdx, low_u32(r8), low_u32(r9)))
+        15u32 => hr_to_rax(state.get_device_info(rcx, rdx))
+        16u32 => hr_to_rax(state.dev_run_control_panel(rcx, rdx, low_u32(r8)))
+        17u32 => hr_to_rax(state.dev_initialize(rcx, rdx, low_u32(r8), r9))
+        18u32 => hr_to_rax(state.create_effect(rcx, rdx, r8, r9, read_stack_arg(rsp, 0)))
+        25u32 => hr_to_rax(state.poll(rcx))
+        // Slots 19..24 (EnumEffects..Escape) and 26..31 (SendDeviceData..GetImageInfo).
+        _ => hr_to_rax(state.dev_unsupported(rcx))
+    }
+}
+
+/// Dispatch a synthetic `dinput8.dll` export VA or `IDirectInput8{A,W}` /
+/// `IDirectInputDevice8{A,W}` COM vtable thunk VA under the Win64 `HostCall`
+/// convention (`rcx`, `rdx`, `r8`, `r9`, 5th+ arg `k` at `[rsp + 0x20 + k * 8]`).
+///
+/// Returns `.Some(rax)` (32-bit `HRESULT` / `ULONG` zero-extended to `u64`) when
+/// `va` belongs to `win32_dinput`, or `.None` otherwise.
+pub fn dispatch_va(
+    mut state: DInputState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DInputCallback } {
+    if va < DISPATCH_BASE || va >= DISPATCH_END {
+        return .None
+    }
+    if decode_slot(va, DISPATCH_BASE, DINPUT8_EXPORT_COUNT.to_u32()) is .Some(exp) {
+        let res = match exp {
+            0u32 => hr_to_rax(state.direct_input8_create(rcx, low_u32(rdx), r8, r9, read_stack_arg(rsp, 0)))
+            1u32 => hr_to_rax(state.dll_can_unload_now())
+            2u32 => hr_to_rax(state.dll_get_class_object(rcx, rdx, r8))
+            _ => hr_to_rax(DIERR_UNSUPPORTED)
+        }
+        return .Some(res)
+    }
+    if decode_slot(va, VTBL_DI8A_BASE, IDIRECTINPUT8_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_di8(mut state, false, slot, rcx, rdx, r8, r9, rsp))
+    }
+    if decode_slot(va, VTBL_DI8W_BASE, IDIRECTINPUT8_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_di8(mut state, true, slot, rcx, rdx, r8, r9, rsp))
+    }
+    if decode_slot(va, VTBL_DEV8A_BASE, IDIRECTINPUTDEVICE8_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_dev8(mut state, false, slot, rcx, rdx, r8, r9, rsp))
+    }
+    if decode_slot(va, VTBL_DEV8W_BASE, IDIRECTINPUTDEVICE8_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_dev8(mut state, true, slot, rcx, rdx, r8, r9, rsp))
+    }
+    .None
+}

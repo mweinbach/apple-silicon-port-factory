@@ -1,0 +1,1068 @@
+/// Unit and integration tests for `win32_dinput`.
+///
+/// Covers GUID/HRESULT/layout constants, `DirectInput8Create` (A/W, version,
+/// IID, aggregation, null checks), `IDirectInput8{A,W}` 11-slot and
+/// `IDirectInputDevice8{A,W}` 32-slot vtables on `PROT_RW` pages, `EnumDevices`
+/// and `EnumObjects` via a mock `DInputCallback`, keyboard 256-byte & custom
+/// `SetDataFormat`, buffered `GetDeviceData` (`DIGDD_PEEK`, `INFINITE` flush,
+/// `DI_BUFFEROVERFLOW`, `cbObjectData != 24`), mouse `DIMOUSESTATE2` relative
+/// accumulation/reset and absolute mode + 8 buttons, joystick `DIJOYSTATE` /
+/// `DIJOYSTATE2` + `DIPROP_RANGE`/`DIPROP_DEADZONE`/`DIPROP_SATURATION` /
+/// `DIPROP_VIDPID`/`DIPROP_PRODUCTNAME`/`DIPROP_JOYSTICKID`/`DIPROP_GUIDANDPATH`,
+/// disconnect `DIERR_INPUTLOST`, unacquired `DIERR_NOTACQUIRED`, unaligned `+1`
+/// guest buffers, `DllRegistry` + `dispatch_va` `[rsp + 0x20 + k * 8]`, `Release`
+/// lifecycle + stale pointer rejection, and idempotent `DInputState.destroy()`.
+namespace win32_dinput
+
+priv const TEST_BUF_LEN: u64 = 65_536
+priv const TEST_CB_VA: u64 = 0x1_4000_9000
+priv const TEST_REF_COOKIE: u64 = 0xCAFE_BABE_1234_5678
+
+priv fn alloc_test_buf() -> u64 needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.vm_alloc(0, TEST_BUF_LEN, port_guest_mem.PROT_RW, false)) {
+        .Ok(va) => va
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+}
+
+priv fn free_test_buf(va: u64) needs { port_guest_mem.GuestMemSys } {
+    assert (try port_guest_mem.vm_free(va, TEST_BUF_LEN)).is_ok()
+}
+
+priv fn must_wr_u32(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    assert (try port_guest_mem.wr_u32(va, v)).is_ok()
+}
+
+priv fn must_wr_u64(va: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    assert (try port_guest_mem.wr_u64(va, v)).is_ok()
+}
+
+priv fn must_rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.rd_u32(va)) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0u32
+        }
+    }
+}
+
+priv fn must_rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.rd_u64(va)) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+}
+
+priv fn must_rd_u8(va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.rd_u8(va)) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0u8
+        }
+    }
+}
+
+priv fn must_wr_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    assert (try write_guid_guest(va, g)).is_ok()
+}
+
+priv fn must_rd_guid(va: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys } {
+    match (try read_guid_guest(va)) {
+        .Ok(g) => g
+        .Err(_) => {
+            assert false
+            port_bytes.Guid.nil()
+        }
+    }
+}
+
+priv fn vtbl_call(
+    mut st: DInputState,
+    obj_va: u64,
+    slot: u32,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DInputCallback } {
+    let vtbl = must_rd_u64(obj_va)
+    let fn_va = must_rd_u64(vtbl + slot.to_u64() * 8)
+    match dispatch_va(mut st, fn_va, obj_va, rdx, r8, r9, rsp) {
+        .Some(ret) => ret
+        .None => {
+            assert false
+            0u64
+        }
+    }
+}
+
+// Records enumerated device GUIDs and object types into guest scratch memory.
+// Layout at `log_va`:
+//   +0x00: dev_count (u32)
+//   +0x04: obj_count (u32)
+//   +0x08: last_ref  (u64)
+//   +0x10 + i * 16: device guidInstance (up to 16)
+//   +0x110 + i * 4: object dwType (up to 64)
+priv layer RecordingCallback(log_va: u64, stop_after_devs: u32): DInputCallback needs { port_guest_mem.GuestMemSys } {
+    fn enum_device(cb_va: u64, inst_va: u64, ref_va: u64) -> u32 {
+        if cb_va != TEST_CB_VA {
+            return DIENUM_STOP
+        }
+        let count = port_guest_mem.GuestMemSys.rd_u32(log_va)
+        if count < 16u32 {
+            let .Ok(g) = (try read_guid_guest(inst_va + 4)) else { return DIENUM_STOP }
+            let _ = try write_guid_guest(log_va + 0x10 + count.to_u64() * 16, g)
+        }
+        let next = count + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va, next)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 8, ref_va)
+        if stop_after_devs > 0u32 && next >= stop_after_devs {
+            DIENUM_STOP
+        } else {
+            DIENUM_CONTINUE
+        }
+    }
+
+    fn enum_object(cb_va: u64, obj_va: u64, ref_va: u64) -> u32 {
+        if cb_va != TEST_CB_VA {
+            return DIENUM_STOP
+        }
+        let count = port_guest_mem.GuestMemSys.rd_u32(log_va + 4)
+        if count < 64u32 {
+            let dw_type = port_guest_mem.GuestMemSys.rd_u32(obj_va + 24)
+            port_guest_mem.GuestMemSys.wr_u32(log_va + 0x110 + count.to_u64() * 4, dw_type)
+        }
+        port_guest_mem.GuestMemSys.wr_u32(log_va + 4, count + 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 8, ref_va)
+        DIENUM_CONTINUE
+    }
+}
+
+priv fn write_keyboard_256_format(base: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let guid_va = base
+    must_wr_guid(guid_va, guid_key())
+    let odfs_va = base + 32
+    for i in 0u32..256u32 {
+        let odf = DiObjectDataFormat {
+            pguid: guid_va
+            dw_ofs: i
+            dw_type: DIDFT_BUTTON | DIDFT_OPTIONAL | didft_make_instance(i)
+            dw_flags: 0u32
+        }
+        assert (try odf.write_guest(odfs_va + i.to_u64() * 24)).is_ok()
+    }
+    let df_va = odfs_va + 256 * 24
+    let df = DiDataFormat {
+        dw_size: DIDATAFORMAT_SIZE
+        dw_obj_size: DIOBJECTDATAFORMAT_SIZE
+        dw_flags: DIDF_RELAXIS
+        dw_data_size: 256u32
+        dw_num_objs: 256u32
+        rgodf: odfs_va
+    }
+    assert (try df.write_guest(df_va)).is_ok()
+    df_va
+}
+
+priv fn write_mouse2_format(base: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let gx = base
+    let gy = base + 16
+    let gz = base + 32
+    must_wr_guid(gx, guid_x_axis())
+    must_wr_guid(gy, guid_y_axis())
+    must_wr_guid(gz, guid_z_axis())
+    let odfs_va = base + 64
+    let entries: [DiObjectDataFormat; 11] = [
+        DiObjectDataFormat { pguid: gx, dw_ofs: 0, dw_type: DIDFT_AXIS | DIDFT_ANYINSTANCE },
+        DiObjectDataFormat { pguid: gy, dw_ofs: 4, dw_type: DIDFT_AXIS | DIDFT_ANYINSTANCE },
+        DiObjectDataFormat { pguid: gz, dw_ofs: 8, dw_type: DIDFT_AXIS | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL },
+        DiObjectDataFormat { pguid: 0, dw_ofs: 12, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE },
+        DiObjectDataFormat { pguid: 0, dw_ofs: 13, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE },
+        DiObjectDataFormat { pguid: 0, dw_ofs: 14, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL },
+        DiObjectDataFormat { pguid: 0, dw_ofs: 15, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL },
+        DiObjectDataFormat { pguid: 0, dw_ofs: 16, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL },
+        DiObjectDataFormat { pguid: 0, dw_ofs: 17, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL },
+        DiObjectDataFormat { pguid: 0, dw_ofs: 18, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL },
+        DiObjectDataFormat { pguid: 0, dw_ofs: 19, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL },
+    ]
+    for i in 0u64..11u64 {
+        assert (try entries[i].write_guest(odfs_va + i * 24)).is_ok()
+    }
+    let df_va = odfs_va + 11 * 24
+    let df = DiDataFormat {
+        dw_size: DIDATAFORMAT_SIZE
+        dw_obj_size: DIOBJECTDATAFORMAT_SIZE
+        dw_flags: flags
+        dw_data_size: DIMOUSESTATE2_SIZE
+        dw_num_objs: 11u32
+        rgodf: odfs_va
+    }
+    assert (try df.write_guest(df_va)).is_ok()
+    df_va
+}
+
+priv fn write_joystick_format(base: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let g_x = base
+    let g_y = base + 16
+    let g_z = base + 32
+    let g_rx = base + 48
+    let g_ry = base + 64
+    let g_rz = base + 80
+    let g_sl = base + 96
+    let g_pov = base + 112
+    must_wr_guid(g_x, guid_x_axis())
+    must_wr_guid(g_y, guid_y_axis())
+    must_wr_guid(g_z, guid_z_axis())
+    must_wr_guid(g_rx, guid_rx_axis())
+    must_wr_guid(g_ry, guid_ry_axis())
+    must_wr_guid(g_rz, guid_rz_axis())
+    must_wr_guid(g_sl, guid_slider())
+    must_wr_guid(g_pov, guid_pov())
+
+    let odfs_va = base + 160
+    let axis_guids: [u64; 8] = [g_x, g_y, g_z, g_rx, g_ry, g_rz, g_sl, g_sl]
+    for i in 0u64..8u64 {
+        let odf = DiObjectDataFormat {
+            pguid: axis_guids[i]
+            dw_ofs: (i * 4).to_u32()
+            dw_type: DIDFT_AXIS | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL
+        }
+        assert (try odf.write_guest(odfs_va + i * 24)).is_ok()
+    }
+    for p in 0u64..4u64 {
+        let odf = DiObjectDataFormat {
+            pguid: g_pov
+            dw_ofs: (32 + p * 4).to_u32()
+            dw_type: DIDFT_POV | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL
+        }
+        assert (try odf.write_guest(odfs_va + (8 + p) * 24)).is_ok()
+    }
+    for b in 0u64..32u64 {
+        let odf = DiObjectDataFormat {
+            pguid: 0
+            dw_ofs: (48 + b).to_u32()
+            dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL
+        }
+        assert (try odf.write_guest(odfs_va + (12 + b) * 24)).is_ok()
+    }
+    let df_va = odfs_va + 44 * 24
+    let df = DiDataFormat {
+        dw_size: DIDATAFORMAT_SIZE
+        dw_obj_size: DIOBJECTDATAFORMAT_SIZE
+        dw_flags: DIDF_ABSAXIS
+        dw_data_size: DIJOYSTATE_SIZE
+        dw_num_objs: 44u32
+        rgodf: odfs_va
+    }
+    assert (try df.write_guest(df_va)).is_ok()
+    df_va
+}
+
+test "guids hresults and win64 struct size constants match spec" {
+    assert ABI_VERSION == 1u32
+    assert DIRECTINPUT_VERSION == 0x0800u32
+    assert DISPATCH_BASE == 0xFFFF_4449_3800_0000
+    assert DISPATCH_STRIDE == 16
+    assert IDIRECTINPUT8_VTABLE_SLOTS == 11u32
+    assert IDIRECTINPUTDEVICE8_VTABLE_SLOTS == 32u32
+
+    assert iid_iunknown().to_string() == "00000000-0000-0000-c000-000000000046"
+    assert iid_idirectinput8_a().to_string() == "bf798030-483a-4da2-aa99-5d64ed369700"
+    assert iid_idirectinput8_w().to_string() == "bf798031-483a-4da2-aa99-5d64ed369700"
+    assert iid_idirectinputdevice8_a().to_string() == "54d41080-dc15-4833-a41b-748f73a38179"
+    assert iid_idirectinputdevice8_w().to_string() == "54d41081-dc15-4833-a41b-748f73a38179"
+    assert guid_sys_mouse().to_string() == "6f1d2b60-d5a0-11cf-bfc7-444553540000"
+    assert guid_sys_keyboard().to_string() == "6f1d2b61-d5a0-11cf-bfc7-444553540000"
+    assert guid_joystick().to_string() == "6f1d2b70-d5a0-11cf-bfc7-444553540000"
+    assert guid_x_axis().to_string() == "a36d02e0-c9f3-11cf-bfc7-444553540000"
+    assert guid_y_axis().to_string() == "a36d02e1-c9f3-11cf-bfc7-444553540000"
+    assert guid_z_axis().to_string() == "a36d02e2-c9f3-11cf-bfc7-444553540000"
+    assert guid_rx_axis().to_string() == "a36d02f4-c9f3-11cf-bfc7-444553540000"
+    assert guid_ry_axis().to_string() == "a36d02f5-c9f3-11cf-bfc7-444553540000"
+    assert guid_rz_axis().to_string() == "a36d02e3-c9f3-11cf-bfc7-444553540000"
+    assert guid_slider().to_string() == "a36d02e4-c9f3-11cf-bfc7-444553540000"
+    assert guid_button().to_string() == "a36d02f0-c9f3-11cf-bfc7-444553540000"
+    assert guid_key().to_string() == "55728220-d33c-11cf-bfc7-444553540000"
+    assert guid_pov().to_string() == "a36d02f2-c9f3-11cf-bfc7-444553540000"
+
+    let di8a_bytes = iid_idirectinput8_a().to_le_bytes()
+    assert di8a_bytes[0] == 0x30u8 && di8a_bytes[1] == 0x80u8 && di8a_bytes[2] == 0x79u8 && di8a_bytes[3] == 0xBFu8
+    assert di8a_bytes[4] == 0x3Au8 && di8a_bytes[5] == 0x48u8 && di8a_bytes[6] == 0xA2u8 && di8a_bytes[7] == 0x4Du8
+
+    assert DI_OK == 0
+    assert DI_BUFFEROVERFLOW == 1
+    assert DI_PROPNOEFFECT == 1
+    assert DIERR_OLDDIRECTINPUTVERSION.cast_unsigned() == 0x8007_047Eu32
+    assert DIERR_BETADIRECTINPUTVERSION.cast_unsigned() == 0x8007_0481u32
+    assert DIERR_INVALIDPARAM.cast_unsigned() == 0x8007_0057u32
+    assert DIERR_OUTOFMEMORY.cast_unsigned() == 0x8007_000Eu32
+    assert DIERR_UNSUPPORTED.cast_unsigned() == 0x8000_4001u32
+    assert DIERR_DEVICENOTREG.cast_unsigned() == 0x8004_0154u32
+    assert DIERR_NOTACQUIRED.cast_unsigned() == 0x8007_000Cu32
+    assert DIERR_NOTINITIALIZED.cast_unsigned() == 0x8007_0015u32
+    assert DIERR_OBJECTNOTFOUND.cast_unsigned() == 0x8007_0002u32
+    assert DIERR_INPUTLOST.cast_unsigned() == 0x8007_001Eu32
+    assert DIERR_GENERIC.cast_unsigned() == 0x8000_4005u32
+    assert DIERR_NOINTERFACE.cast_unsigned() == 0x8000_4002u32
+    assert DIERR_ACQUIRED.cast_unsigned() == 0x8007_00AAu32
+    assert DIERR_ALREADYINITIALIZED.cast_unsigned() == 0x8007_04DFu32
+
+    assert DIDEVICEINSTANCEA_SIZE == 580u32
+    assert DIDEVICEINSTANCEW_SIZE == 1100u32
+    assert DIDEVICEOBJECTINSTANCEA_SIZE == 316u32
+    assert DIDEVICEOBJECTINSTANCEW_SIZE == 576u32
+    assert DIDATAFORMAT_SIZE == 32u32
+    assert DIOBJECTDATAFORMAT_SIZE == 24u32
+    assert DIDEVCAPS_SIZE == 44u32
+    assert DIDEVICEOBJECTDATA_SIZE == 24u32
+    assert DIPROPHEADER_SIZE == 16u32
+    assert DIPROPDWORD_SIZE == 20u32
+    assert DIPROPRANGE_SIZE == 24u32
+    assert DIPROPSTRING_SIZE == 536u32
+    assert DIPROPGUIDANDPATH_SIZE == 552u32
+    assert DIMOUSESTATE_SIZE == 16u32
+    assert DIMOUSESTATE2_SIZE == 20u32
+    assert DIJOYSTATE_SIZE == 80u32
+    assert DIJOYSTATE2_SIZE == 272u32
+
+    assert DIPROP_BUFFERSIZE == 1 && DIPROP_AXISMODE == 2 && DIPROP_GRANULARITY == 3
+    assert DIPROP_RANGE == 4 && DIPROP_DEADZONE == 5 && DIPROP_SATURATION == 6 && DIPROP_FFGAIN == 7
+    assert DIPROP_GUIDANDPATH == 12 && DIPROP_INSTANCENAME == 13 && DIPROP_PRODUCTNAME == 14
+    assert DIPROP_JOYSTICKID == 15 && DIPROP_PHYSICALRANGE == 18 && DIPROP_LOGICALRANGE == 19
+    assert DIPROP_VIDPID == 24
+}
+
+test "direct input 8 create handles ansi wide wrong version bad iid and aggregation" {
+    provide { port_guest_mem.GuestMemSys } {
+    provide { DInputCallback.Stop } {
+        let buf = alloc_test_buf()
+        let st = DInputState.new()
+        let iid_va = buf
+        let ppv_va = buf + 64
+        let rsp_va = buf + 128
+
+        // DllCanUnloadNow starts S_OK.
+        assert st.dll_can_unload_now() == win32_abi_core.S_OK
+
+        // Wrong versions.
+        must_wr_guid(iid_va, iid_idirectinput8_a())
+        must_wr_u64(ppv_va, 0x1111u64)
+        assert st.direct_input8_create(0, 0x0700u32, iid_va, ppv_va, 0) == DIERR_BETADIRECTINPUTVERSION
+        assert must_rd_u64(ppv_va) == 0u64
+
+        assert st.direct_input8_create(0, 0x0900u32, iid_va, ppv_va, 0) == DIERR_OLDDIRECTINPUTVERSION
+
+        // Bad IID (IUnknown and device IID are rejected by DirectInput8Create).
+        must_wr_guid(iid_va, iid_iunknown())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, iid_va, ppv_va, 0) == DIERR_NOINTERFACE
+        must_wr_guid(iid_va, iid_idirectinputdevice8_a())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, iid_va, ppv_va, 0) == DIERR_NOINTERFACE
+
+        // Aggregation rejected via 5th stack arg at [rsp + 0x20].
+        must_wr_guid(iid_va, iid_idirectinput8_a())
+        must_wr_u64(rsp_va + 0x20, 0xDEADu64)
+        let .Some(create_va) = export_va("DirectInput8Create") else { assert false; return }
+        let .Some(agg_rax) = dispatch_va(mut st, create_va, 0, 0x0800u64, iid_va, ppv_va, rsp_va) else {
+            assert false
+            return
+        }
+        assert agg_rax == win32_abi_core.CLASS_E_NOAGGREGATION.cast_unsigned().to_u64()
+
+        // Valid A via dispatch_va with punk_outer == 0 at [rsp + 0x20].
+        must_wr_u64(rsp_va + 0x20, 0u64)
+        let .Some(ok_rax) = dispatch_va(mut st, create_va, 0x1000u64, 0x0800u64, iid_va, ppv_va, rsp_va) else {
+            assert false
+            return
+        }
+        assert ok_rax == 0u64
+        let di_a = must_rd_u64(ppv_va)
+        assert di_a != 0u64
+        assert must_rd_u64(di_a) == st.vtable_va_di8a()
+        assert st.dll_can_unload_now() == win32_abi_core.S_FALSE
+        assert st.live_object_count() == 1u32
+
+        // Valid W.
+        must_wr_guid(iid_va, iid_idirectinput8_w())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, iid_va, ppv_va, 0) == DI_OK
+        let di_w = must_rd_u64(ppv_va)
+        assert di_w != 0u64 && di_w != di_a
+        assert must_rd_u64(di_w) == st.vtable_va_di8w()
+        assert st.live_object_count() == 2u32
+
+        // Verify all 11 IDirectInput8A/W vtable slots and unsupported slots 6, 9, 10.
+        for s in 0u32..IDIRECTINPUT8_VTABLE_SLOTS {
+            assert vtable_slot_va_di8a(s) == .Some(must_rd_u64(st.vtable_va_di8a() + s.to_u64() * 8))
+            assert vtable_slot_va_di8w(s) == .Some(must_rd_u64(st.vtable_va_di8w() + s.to_u64() * 8))
+        }
+        assert vtbl_call(mut st, di_a, 6u32, 0, 0, 0, 0) == win32_abi_core.E_NOTIMPL.cast_unsigned().to_u64()
+        assert vtbl_call(mut st, di_a, 9u32, 0, 0, 0, 0) == win32_abi_core.E_NOTIMPL.cast_unsigned().to_u64()
+        assert vtbl_call(mut st, di_a, 10u32, 0, 0, 0, 0) == win32_abi_core.E_NOTIMPL.cast_unsigned().to_u64()
+        assert vtbl_call(mut st, di_a, 7u32, 0, 0x0800u64, 0, 0) == 0u64
+
+        // DllRegistry registration & DllGetClassObject.
+        let reg = win32_abi_core.DllRegistry.new()
+        register_exports(mut reg)
+        assert (try reg.resolve_name("DINPUT8.DLL", "DirectInput8Create")) is .Ok(.FnPtr(DISPATCH_BASE))
+        assert (try reg.resolve_name("ext-ms-win-dx-dinput8-l1-1-0", "DllCanUnloadNow")) is .Ok(.FnPtr(_))
+        let .Some(gco_va) = export_va("DllGetClassObject") else { assert false; return }
+        assert dispatch_va(mut st, gco_va, 0, 0, ppv_va, 0, 0) == .Some(win32_abi_core.CLASS_E_CLASSNOTAVAILABLE.cast_unsigned().to_u64())
+        assert must_rd_u64(ppv_va) == 0u64
+        assert dispatch_va(mut st, DISPATCH_BASE + 1, 0, 0, 0, 0, 0).is_none()
+
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy() // idempotent
+        free_test_buf(buf)
+    }
+    }
+}
+
+test "enum devices with mock callback filters classes and honors stop" {
+    provide { port_guest_mem.GuestMemSys } {
+    provide { DInputCallback.Stop } {
+        let buf = alloc_test_buf()
+        let st = DInputState.new()
+        let iid_va = buf
+        let ppv_va = buf + 32
+        let log_va = buf + 128
+        let rsp_va = buf + 1024
+
+        must_wr_guid(iid_va, iid_idirectinput8_w())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, iid_va, ppv_va, 0) == DI_OK
+        let di_w = must_rd_u64(ppv_va)
+
+        let .Some(joy_guid) = st.connect_joystick(2u32, 0x045Eu16, 0x028Eu16, "Virtual Pad") else {
+            assert false
+            return
+        }
+        assert st.connect_joystick(16u32, 1u16, 1u16, "OutOfRange").is_none()
+
+        // Default `.Stop` layer stops after first callback.
+        assert st.enum_devices(di_w, DI8DEVCLASS_ALL, TEST_CB_VA, TEST_REF_COOKIE, DIEDFL_ATTACHEDONLY) == DI_OK
+
+        // Full enumeration (Mouse, Keyboard, Virtual Pad) via vtable slot 4 with flags at [rsp + 0x20].
+        must_wr_u64(rsp_va + 0x20, DIEDFL_ATTACHEDONLY.to_u64())
+        provide { RecordingCallback(log_va, 0u32) } {
+            let hr = vtbl_call(mut st, di_w, 4u32, DI8DEVCLASS_ALL.to_u64(), TEST_CB_VA, TEST_REF_COOKIE, rsp_va)
+            assert hr == 0u64
+        }
+        assert must_rd_u32(log_va) == 3u32
+        assert must_rd_u64(log_va + 8) == TEST_REF_COOKIE
+        assert must_rd_guid(log_va + 0x10) == guid_sys_mouse()
+        assert must_rd_guid(log_va + 0x20) == guid_sys_keyboard()
+        assert must_rd_guid(log_va + 0x30) == joy_guid
+
+        // Filter to DI8DEVCLASS_GAMECTRL.
+        must_wr_u32(log_va, 0u32)
+        provide { RecordingCallback(log_va, 0u32) } {
+            assert st.enum_devices(di_w, DI8DEVCLASS_GAMECTRL, TEST_CB_VA, 0, DIEDFL_ATTACHEDONLY) == DI_OK
+        }
+        assert must_rd_u32(log_va) == 1u32
+        assert must_rd_guid(log_va + 0x10) == joy_guid
+
+        // Early DIENUM_STOP after 1 device.
+        must_wr_u32(log_va, 0u32)
+        provide { RecordingCallback(log_va, 1u32) } {
+            assert st.enum_devices(di_w, DI8DEVCLASS_ALL, TEST_CB_VA, 0, 0u32) == DI_OK
+        }
+        assert must_rd_u32(log_va) == 1u32
+
+        // DIEDFL_FORCEFEEDBACK returns 0 devices honestly.
+        must_wr_u32(log_va, 0u32)
+        provide { RecordingCallback(log_va, 0u32) } {
+            assert st.enum_devices(di_w, DI8DEVCLASS_ALL, TEST_CB_VA, 0, DIEDFL_FORCEFEEDBACK) == DI_OK
+        }
+        assert must_rd_u32(log_va) == 0u32
+
+        // GetDeviceStatus & FindDevice (wide).
+        must_wr_guid(iid_va, joy_guid)
+        assert st.get_device_status(di_w, iid_va) == DI_OK
+        let name_va = buf + 2048
+        let out_g_va = buf + 2560
+        assert (try win32_rt_base.write_wstr_u16(name_va, 64, "virtual pad")).is_ok()
+        must_wr_guid(iid_va, guid_joystick())
+        assert st.find_device(di_w, iid_va, name_va, out_g_va) == DI_OK
+        assert must_rd_guid(out_g_va) == joy_guid
+
+        st.destroy()
+        free_test_buf(buf)
+    }
+    }
+}
+
+test "keyboard immediate state buffered data peek flush overflow and validation" {
+    provide { port_guest_mem.GuestMemSys } {
+    provide { DInputCallback.Stop } {
+        let buf = alloc_test_buf()
+        let st = DInputState.new()
+        let scratch = buf
+        let ppv = buf + 32
+        let dev_ppv = buf + 48
+        let state_va = buf + 256
+        let prop_va = buf + 600
+        let events_va = buf + 1024
+        let count_va = buf + 1500
+        let fmt_va = write_keyboard_256_format(buf + 4096)
+
+        must_wr_guid(scratch, iid_idirectinput8_a())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, scratch, ppv, 0) == DI_OK
+        let di = must_rd_u64(ppv)
+
+        must_wr_guid(scratch, guid_sys_keyboard())
+        assert st.create_device(di, scratch, dev_ppv, 0) == DI_OK
+        let kbd = must_rd_u64(dev_ppv)
+
+        // Acquire before SetDataFormat fails; GetDeviceState/Poll unacquired -> DIERR_NOTACQUIRED.
+        assert st.acquire(kbd) == DIERR_INVALIDPARAM
+        assert st.set_data_format(kbd, fmt_va) == DI_OK
+        assert st.get_device_state(kbd, 256u32, state_va) == DIERR_NOTACQUIRED
+        assert st.poll(kbd) == DIERR_NOTACQUIRED
+
+        // Set cooperative level and event notification.
+        assert st.set_cooperative_level(kbd, 0x100u64, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND) == DI_OK
+        assert st.set_cooperative_level(kbd, 0u64, DISCL_EXCLUSIVE | DISCL_BACKGROUND) == DIERR_INVALIDPARAM
+        assert st.set_event_notification(kbd, 0x777u64) == DI_OK
+        assert st.device_event_handle(kbd) == .Some(0x777u64)
+
+        // Configure ring buffer of capacity 2.
+        let bsz = DiPropDword {
+            diph: DiPropHeader { dw_size: DIPROPDWORD_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+            dw_data: 2u32
+        }
+        assert (try bsz.write_guest(prop_va)).is_ok()
+        assert st.set_property(kbd, DIPROP_BUFFERSIZE, prop_va) == DI_OK
+
+        assert st.acquire(kbd) == DI_OK
+        assert st.poll(kbd) == DI_OK
+        // Cannot change buffer size or event notification while acquired.
+        assert st.set_property(kbd, DIPROP_BUFFERSIZE, prop_va) == DIERR_ACQUIRED
+        assert st.set_event_notification(kbd, 0x888u64) == DIERR_ACQUIRED
+
+        // Reject wrong cbObjectData (!= 24).
+        must_wr_u32(count_va, 4u32)
+        assert st.get_device_data(kbd, 20u32, events_va, count_va, 0u32) == DIERR_INVALIDPARAM
+
+        // Push 3 distinct key events into a 2-slot ring -> drops oldest (0x1E), keeps 0x1F and 0x20.
+        st.set_clock_ms(100u32)
+        st.set_key(0x1Eu8, true)
+        st.set_key(0x1Eu8, true) // duplicate ignored
+        st.set_key(0x1Fu8, true)
+        st.set_key(0x20u8, true)
+
+        // Immediate state still reflects all 3 keys pressed (0x80).
+        assert st.get_device_state(kbd, 256u32, state_va) == DI_OK
+        assert must_rd_u8(state_va + 0x1E) == 0x80u8
+        assert must_rd_u8(state_va + 0x1F) == 0x80u8
+        assert must_rd_u8(state_va + 0x20) == 0x80u8
+        assert must_rd_u8(state_va + 0x21) == 0x00u8
+
+        // DIGDD_PEEK returns DI_BUFFEROVERFLOW without consuming items or clearing overflow flag.
+        must_wr_u32(count_va, 4u32)
+        assert st.get_device_data(kbd, 24u32, events_va, count_va, DIGDD_PEEK) == DI_BUFFEROVERFLOW
+        assert must_rd_u32(count_va) == 2u32
+        let .Ok(ev0) = (try DiDeviceObjectData.read_guest(events_va)) else { assert false; return }
+        let .Ok(ev1) = (try DiDeviceObjectData.read_guest(events_va + 24)) else { assert false; return }
+        assert ev0.dw_ofs == 0x1Fu32 && ev0.dw_data == 0x80u32 && ev0.dw_time_stamp == 100u32
+        assert ev1.dw_ofs == 0x20u32 && ev1.dw_data == 0x80u32 && ev1.dw_sequence > ev0.dw_sequence
+
+        // Non-peek read consumes 1 item and clears DI_BUFFEROVERFLOW (returned once).
+        must_wr_u32(count_va, 1u32)
+        assert st.get_device_data(kbd, 24u32, events_va, count_va, 0u32) == DI_BUFFEROVERFLOW
+        assert must_rd_u32(count_va) == 1u32
+
+        // Next call returns DI_OK and INFINITE flush with rgdod == NULL drains remaining 1 item.
+        must_wr_u32(count_va, win32_abi_core.INFINITE)
+        assert st.get_device_data(kbd, 24u32, 0u64, count_va, 0u32) == DI_OK
+        assert must_rd_u32(count_va) == 1u32
+
+        // Now empty.
+        must_wr_u32(count_va, 4u32)
+        assert st.get_device_data(kbd, 24u32, events_va, count_va, 0u32) == DI_OK
+        assert must_rd_u32(count_va) == 0u32
+
+        st.destroy()
+        free_test_buf(buf)
+    }
+    }
+}
+
+test "mouse dimousestate2 relative accumulation reset absolute mode and 8 buttons" {
+    provide { port_guest_mem.GuestMemSys } {
+    provide { DInputCallback.Stop } {
+        let buf = alloc_test_buf()
+        let st = DInputState.new()
+        let scratch = buf
+        let ppv = buf + 32
+        let dev_ppv = buf + 48
+        let state_va = buf + 256
+        let fmt_va = write_mouse2_format(buf + 1024, DIDF_RELAXIS)
+
+        must_wr_guid(scratch, iid_idirectinput8_a())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, scratch, ppv, 0) == DI_OK
+        let di = must_rd_u64(ppv)
+        must_wr_guid(scratch, guid_sys_mouse())
+        assert st.create_device(di, scratch, dev_ppv, 0) == DI_OK
+        let mouse = must_rd_u64(dev_ppv)
+
+        assert st.set_data_format(mouse, fmt_va) == DI_OK
+        assert st.acquire(mouse) == DI_OK
+
+        // Accumulate multiple relative deltas.
+        st.push_mouse_delta(10, -5, 120)
+        st.push_mouse_delta(-3, 20, -120)
+        st.set_mouse_button(0u8, true)
+        st.set_mouse_button(7u8, true)
+        st.set_mouse_button(8u8, true) // out-of-range safely ignored
+
+        assert st.get_device_state(mouse, DIMOUSESTATE2_SIZE, state_va) == DI_OK
+        let .Ok(m1) = (try DiMouseState2.read_guest(state_va)) else { assert false; return }
+        assert m1.l_x == 7 && m1.l_y == 15 && m1.l_z == 0
+        assert m1.rgb_buttons[0] == 0x80u8 && m1.rgb_buttons[1] == 0u8 && m1.rgb_buttons[7] == 0x80u8
+
+        // Second read resets relative deltas to zero while keeping button state.
+        assert st.get_device_state(mouse, DIMOUSESTATE2_SIZE, state_va) == DI_OK
+        let .Ok(m2) = (try DiMouseState2.read_guest(state_va)) else { assert false; return }
+        assert m2.l_x == 0 && m2.l_y == 0 && m2.l_z == 0
+        assert m2.rgb_buttons[0] == 0x80u8 && m2.rgb_buttons[7] == 0x80u8
+
+        // Switch to absolute mode and verify cumulative position persists.
+        assert st.unacquire(mouse) == DI_OK
+        assert st.unacquire(mouse) == DI_NOEFFECT
+        let fmt_abs = write_mouse2_format(buf + 2048, DIDF_ABSAXIS)
+        assert st.set_data_format(mouse, fmt_abs) == DI_OK
+        assert st.acquire(mouse) == DI_OK
+        st.push_mouse_delta(3, 5, 0)
+        assert st.get_device_state(mouse, DIMOUSESTATE2_SIZE, state_va) == DI_OK
+        let .Ok(m3) = (try DiMouseState2.read_guest(state_va)) else { assert false; return }
+        assert m3.l_x == 10 && m3.l_y == 20
+
+        st.destroy()
+        free_test_buf(buf)
+    }
+    }
+}
+
+test "joystick dijoystate range deadzone saturation vidpid productname and unaligned buffers" {
+    provide { port_guest_mem.GuestMemSys } {
+    provide { DInputCallback.Stop } {
+        let buf = alloc_test_buf()
+        let st = DInputState.new()
+        // Intentionally use odd (+1) unaligned guest addresses for all reads/writes.
+        let scratch = buf + 1
+        let ppv = buf + 65
+        let dev_ppv = buf + 97
+        let prop_va = buf + 257
+        let state_va = buf + 1025
+        let fmt_va = write_joystick_format(buf + 4097)
+
+        let .Some(joy_guid) = st.connect_joystick(0u32, 0x1234u16, 0x5678u16, "Test Stick") else {
+            assert false
+            return
+        }
+
+        must_wr_guid(scratch, iid_idirectinput8_a())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, scratch, ppv, 0) == DI_OK
+        let di = must_rd_u64(ppv)
+        must_wr_guid(scratch, joy_guid)
+        assert st.create_device(di, scratch, dev_ppv, 0) == DI_OK
+        let joy = must_rd_u64(dev_ppv)
+
+        // Verify all 32 IDirectInputDevice8A/W vtable slots.
+        for s in 0u32..IDIRECTINPUTDEVICE8_VTABLE_SLOTS {
+            assert vtable_slot_va_dev8a(s) == .Some(must_rd_u64(st.vtable_va_dev8a() + s.to_u64() * 8))
+            assert vtable_slot_va_dev8w(s) == .Some(must_rd_u64(st.vtable_va_dev8w() + s.to_u64() * 8))
+        }
+        // Verify CreateEffect (slot 18) and GetImageInfo (slot 31) return DIERR_UNSUPPORTED.
+        let eff_out = buf + 161
+        must_wr_u64(eff_out, 0xBEEFu64)
+        assert vtbl_call(mut st, joy, 18u32, 0, 0, eff_out, 0) == DIERR_UNSUPPORTED.cast_unsigned().to_u64()
+        assert must_rd_u64(eff_out) == 0u64
+        assert vtbl_call(mut st, joy, 31u32, 0, 0, 0, 0) == DIERR_UNSUPPORTED.cast_unsigned().to_u64()
+
+        assert st.set_data_format(joy, fmt_va) == DI_OK
+
+        // Set DIPROP_RANGE = [-1000, 1000] on X axis (offset 0) and device-wide deadzone 20%, saturation 80%.
+        let rng = DiPropRange {
+            diph: DiPropHeader { dw_size: DIPROPRANGE_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_BYOFFSET }
+            l_min: -1000
+            l_max: 1000
+        }
+        assert (try rng.write_guest(prop_va)).is_ok()
+        assert st.set_property(joy, DIPROP_RANGE, prop_va) == DI_OK
+
+        let dz = DiPropDword {
+            diph: DiPropHeader { dw_size: DIPROPDWORD_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+            dw_data: 2000u32
+        }
+        assert (try dz.write_guest(prop_va)).is_ok()
+        assert st.set_property(joy, DIPROP_DEADZONE, prop_va) == DI_OK
+
+        let sat = DiPropDword {
+            diph: DiPropHeader { dw_size: DIPROPDWORD_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+            dw_data: 8000u32
+        }
+        assert (try sat.write_guest(prop_va)).is_ok()
+        assert st.set_property(joy, DIPROP_SATURATION, prop_va) == DI_OK
+
+        // Read back DIPROP_VIDPID, DIPROP_JOYSTICKID, DIPROP_PRODUCTNAME, DIPROP_GUIDANDPATH at unaligned +1 VA.
+        let vp_hdr = DiPropHeader { dw_size: DIPROPDWORD_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+        assert (try vp_hdr.write_guest(prop_va)).is_ok()
+        assert st.get_property(joy, DIPROP_VIDPID, prop_va) == DI_OK
+        let .Ok(vp) = (try DiPropDword.read_guest(prop_va)) else { assert false; return }
+        assert vp.dw_data == 0x5678_1234u32
+
+        assert st.get_property(joy, DIPROP_JOYSTICKID, prop_va) == DI_OK
+        let .Ok(jid) = (try DiPropDword.read_guest(prop_va)) else { assert false; return }
+        assert jid.dw_data == 0u32
+
+        let pn_hdr = DiPropHeader { dw_size: DIPROPSTRING_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+        assert (try pn_hdr.write_guest(prop_va)).is_ok()
+        assert st.get_property(joy, DIPROP_PRODUCTNAME, prop_va) == DI_OK
+        let .Ok(pn) = (try DiPropString.read_guest(prop_va)) else { assert false; return }
+        assert pn.wsz == "Test Stick"
+
+        let gp_hdr = DiPropHeader { dw_size: DIPROPGUIDANDPATH_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+        assert (try gp_hdr.write_guest(prop_va)).is_ok()
+        assert st.get_property(joy, DIPROP_GUIDANDPATH, prop_va) == DI_OK
+        let .Ok(gp) = (try DiPropGuidAndPath.read_guest(prop_va)) else { assert false; return }
+        assert gp.guid_class == guid_devclass_hidclass()
+        assert gp.wsz_path.len() > 0
+
+        // Unaligned GetCapabilities.
+        must_wr_u32(prop_va, DIDEVCAPS_SIZE)
+        assert st.get_capabilities(joy, prop_va) == DI_OK
+        let .Ok(caps) = (try DiDevCaps.read_guest(prop_va)) else { assert false; return }
+        assert caps.dw_axes == 8u32 && caps.dw_buttons == 128u32 && caps.dw_povs == 4u32
+
+        assert st.acquire(joy) == DI_OK
+
+        // Inside deadzone (10% above center -> 32767 + 3276 = 36043) -> 0.
+        let snap = JoystickInput.neutral()
+        snap.axes[0] = 36_043
+        snap.set_button(3, true)
+        snap.povs[0] = 9000u32
+        assert st.update_joystick(0u32, snap)
+        assert st.get_device_state(joy, DIJOYSTATE_SIZE, state_va) == DI_OK
+        let .Ok(js1) = (try DiJoyState.read_guest(state_va)) else { assert false; return }
+        assert js1.l_x == 0
+        assert js1.rgb_buttons[3] == 0x80u8
+        assert js1.rgdw_pov[0] == 9000u32
+
+        // Past saturation (90% deflection -> 32767 + 29490 = 62257) -> 1000.
+        let snap2 = JoystickInput.neutral()
+        snap2.axes[0] = 62_257
+        assert st.update_joystick(0u32, snap2)
+        assert st.get_device_state(joy, DIJOYSTATE_SIZE, state_va) == DI_OK
+        let .Ok(js2) = (try DiJoyState.read_guest(state_va)) else { assert false; return }
+        assert js2.l_x == 1000
+
+        // Negative midpoint between deadzone (20%) and saturation (80%) is -50% -> ~ -500.
+        let snap3 = JoystickInput.neutral()
+        snap3.axes[0] = 16_384
+        assert st.update_joystick(0u32, snap3)
+        assert st.get_device_state(joy, DIJOYSTATE_SIZE, state_va) == DI_OK
+        let .Ok(js3) = (try DiJoyState.read_guest(state_va)) else { assert false; return }
+        assert js3.l_x >= -502 && js3.l_x <= -498
+
+        // Disconnect triggers DIERR_INPUTLOST on GetDeviceState and Poll.
+        assert st.disconnect_joystick(0u32)
+        assert !st.disconnect_joystick(0u32)
+        assert st.get_device_state(joy, DIJOYSTATE_SIZE, state_va) == DIERR_INPUTLOST
+        assert st.poll(joy) == DIERR_INPUTLOST
+
+        st.destroy()
+        free_test_buf(buf)
+    }
+    }
+}
+
+test "custom didataformat and unaligned struct round trips" {
+    provide { port_guest_mem.GuestMemSys } {
+    provide { DInputCallback.Stop } {
+        let buf = alloc_test_buf()
+        let st = DInputState.new()
+        let scratch = buf
+        let ppv = buf + 32
+        let dev_ppv = buf + 48
+
+        must_wr_guid(scratch, iid_idirectinput8_a())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, scratch, ppv, 0) == DI_OK
+        let di = must_rd_u64(ppv)
+        must_wr_guid(scratch, guid_sys_mouse())
+        assert st.create_device(di, scratch, dev_ppv, 0) == DI_OK
+        let mouse = must_rd_u64(dev_ppv)
+
+        // Custom 12-byte mouse format: offset 0 = Button 2, offset 4 = Y, offset 8 = X.
+        let gy = buf + 128
+        let gx = buf + 144
+        let gb = buf + 160
+        must_wr_guid(gy, guid_y_axis())
+        must_wr_guid(gx, guid_x_axis())
+        must_wr_guid(gb, guid_button())
+        let odfs = buf + 200
+        assert (try (DiObjectDataFormat { pguid: gb, dw_ofs: 0, dw_type: DIDFT_BUTTON | didft_make_instance(2u32) }).write_guest(odfs)).is_ok()
+        assert (try (DiObjectDataFormat { pguid: gy, dw_ofs: 4, dw_type: DIDFT_AXIS | DIDFT_ANYINSTANCE }).write_guest(odfs + 24)).is_ok()
+        assert (try (DiObjectDataFormat { pguid: gx, dw_ofs: 8, dw_type: DIDFT_AXIS | DIDFT_ANYINSTANCE }).write_guest(odfs + 48)).is_ok()
+        let df_va = buf + 300
+        assert (try (DiDataFormat {
+            dw_size: DIDATAFORMAT_SIZE, dw_obj_size: DIOBJECTDATAFORMAT_SIZE
+            dw_flags: DIDF_RELAXIS, dw_data_size: 12u32, dw_num_objs: 3u32, rgodf: odfs
+        }).write_guest(df_va)).is_ok()
+
+        assert st.set_data_format(mouse, df_va) == DI_OK
+        assert st.acquire(mouse) == DI_OK
+        st.push_mouse_delta(42, -9, 0)
+        st.set_mouse_button(2u8, true)
+        let out_va = buf + 513 // unaligned +1
+        assert st.get_device_state(mouse, 12u32, out_va) == DI_OK
+        assert must_rd_u8(out_va) == 0x80u8
+        assert must_rd_u32(out_va + 4).cast_signed() == -9
+        assert must_rd_u32(out_va + 8).cast_signed() == 42
+
+        // Round-trip DiDeviceInstanceA/W and DiJoyState2 at unaligned +3 offset.
+        let unaligned = buf + 2051
+        let inst = DiDeviceInstance {
+            dw_size: DIDEVICEINSTANCEW_SIZE
+            guid_instance: guid_sys_mouse()
+            guid_product: joystick_product_guid(0x1111u16, 0x2222u16)
+            dw_dev_type: DI8DEVTYPE_MOUSE
+            instance_name: "Alpha"
+            product_name: "Beta"
+            guid_ff_driver: port_bytes.Guid.nil()
+            usage_page: 1u16
+            usage: 2u16
+        }
+        assert (try inst.write_guest_w(unaligned)).is_ok()
+        let .Ok(inst_rt) = (try DiDeviceInstance.read_guest_w(unaligned)) else { assert false; return }
+        assert inst_rt == inst
+
+        let js2 = DiJoyState2.zeroed()
+        js2.l_x = -123
+        js2.rgb_buttons[127] = 0x80u8
+        js2.rgl_fslider[1] = 999
+        assert (try js2.write_guest(unaligned)).is_ok()
+        let .Ok(js2_rt) = (try DiJoyState2.read_guest(unaligned)) else { assert false; return }
+        assert js2_rt == js2
+
+        st.destroy()
+        free_test_buf(buf)
+    }
+    }
+}
+
+test "com refcount query interface release lifecycle and stale pointer rejection" {
+    provide { port_guest_mem.GuestMemSys } {
+    provide { DInputCallback.Stop } {
+        let buf = alloc_test_buf()
+        let st = DInputState.new()
+        let iid_va = buf
+        let ppv = buf + 32
+        let alt_ppv = buf + 48
+        let unk_ppv = buf + 64
+
+        must_wr_guid(iid_va, iid_idirectinput8_a())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, iid_va, ppv, 0) == DI_OK
+        let di_a = must_rd_u64(ppv)
+
+        assert st.add_ref(di_a) == 2u32
+
+        // QueryInterface to W creates a companion view sharing refcount and IUnknown identity.
+        must_wr_guid(iid_va, iid_idirectinput8_w())
+        assert st.query_interface(di_a, iid_va, alt_ppv) == DI_OK
+        let di_w = must_rd_u64(alt_ppv)
+        assert di_w != 0u64 && di_w != di_a
+
+        must_wr_guid(iid_va, iid_iunknown())
+        assert st.query_interface(di_w, iid_va, unk_ppv) == DI_OK
+        assert must_rd_u64(unk_ppv) == di_a
+
+        // Refcount is now 4; release down to 0.
+        assert st.release(unk_ppv) == 0u32 // not a COM object
+        assert st.release(di_w) == 3u32
+        assert st.release(di_a) == 2u32
+        assert st.release(di_a) == 1u32
+        assert st.release(di_a) == 0u32
+        assert st.live_object_count() == 0u32
+        assert st.dll_can_unload_now() == win32_abi_core.S_OK
+
+        // Stale pointers (and their cleared RW headers) are rejected even after creating a new instance.
+        assert must_rd_u64(di_a) == 0u64
+        assert must_rd_u64(di_w) == 0u64
+        must_wr_guid(iid_va, iid_idirectinput8_a())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, iid_va, ppv, 0) == DI_OK
+        let di_new = must_rd_u64(ppv)
+        assert di_new != di_a
+        assert st.add_ref(di_a) == 0u32
+        assert st.release(di_a) == 0u32
+        assert st.get_device_status(di_a, iid_va) == DIERR_INVALIDPARAM
+        assert st.get_device_status(di_w, iid_va) == DIERR_INVALIDPARAM
+        // Mismatched A/W vtable call is rejected by dispatch_va.
+        let .Some(w_addref) = vtable_slot_va_di8w(1u32) else { assert false; return }
+        assert dispatch_va(mut st, w_addref, di_new, 0, 0, 0, 0) == .Some(0u64)
+
+        // Bogus unmapped pointer never dereferences guest memory.
+        assert st.release(0xDEAD_BEEF_CAFE_0000u64) == 0u32
+
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.live_object_count() == 0u32
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, iid_va, ppv, 0) == DIERR_NOTINITIALIZED
+        free_test_buf(buf)
+    }
+    }
+}
+
+test "enum objects device info properties stack arg dispatch and device release" {
+    provide { port_guest_mem.GuestMemSys } {
+    provide { DInputCallback.Stop } {
+        let buf = alloc_test_buf()
+        let st = DInputState.new()
+        let scratch = buf
+        let ppv = buf + 32
+        let dev_ppv = buf + 48
+        let log_va = buf + 128
+        let info_va = buf + 1025 // unaligned +1
+        let prop_va = buf + 2561 // unaligned +1
+        let rsp_va = buf + 3584
+        let events_va = buf + 4097 // unaligned +1
+        let count_va = buf + 4001 // unaligned +1
+        let fmt_va = write_joystick_format(buf + 8192)
+
+        must_wr_guid(scratch, iid_idirectinput8_a())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, scratch, ppv, 0) == DI_OK
+        let di = must_rd_u64(ppv)
+
+        // Unknown GUID and disconnected GUID_Joystick status.
+        must_wr_guid(scratch, iid_iunknown())
+        assert st.get_device_status(di, scratch) == DIERR_DEVICENOTREG
+        assert st.create_device(di, scratch, dev_ppv, 0) == DIERR_DEVICENOTREG
+        must_wr_guid(scratch, guid_joystick())
+        assert st.get_device_status(di, scratch) == DI_NOTATTACHED
+
+        let .Some(joy_guid) = st.connect_joystick(5u32, 0x054Cu16, 0x0CE6u16, "Dual Pad") else {
+            assert false
+            return
+        }
+        // CreateDevice via generic GUID_Joystick binds first connected joystick.
+        assert st.create_device(di, scratch, dev_ppv, 0) == DI_OK
+        let joy = must_rd_u64(dev_ppv)
+
+        // QueryInterface to IDirectInputDevice8W and back to IUnknown.
+        must_wr_guid(scratch, iid_idirectinputdevice8_w())
+        let joy_w_ppv = buf + 64
+        assert st.query_interface(joy, scratch, joy_w_ppv) == DI_OK
+        let joy_w = must_rd_u64(joy_w_ppv)
+        assert joy_w != 0u64 && joy_w != joy
+
+        // EnumObjects filtered by DIDFT_AXIS returns 8 axes; DIDFT_POV returns 4.
+        must_wr_u32(log_va + 4, 0u32)
+        provide { RecordingCallback(log_va, 0u32) } {
+            assert st.enum_objects(joy, TEST_CB_VA, TEST_REF_COOKIE, DIDFT_AXIS) == DI_OK
+        }
+        assert must_rd_u32(log_va + 4) == 8u32
+        must_wr_u32(log_va + 4, 0u32)
+        provide { RecordingCallback(log_va, 0u32) } {
+            assert st.enum_objects(joy, TEST_CB_VA, TEST_REF_COOKIE, DIDFT_POV) == DI_OK
+        }
+        assert must_rd_u32(log_va + 4) == 4u32
+
+        // GetDeviceInfo (A and W) and GetObjectInfo (BYID & BYUSAGE).
+        must_wr_u32(info_va, DIDEVICEINSTANCEA_SIZE)
+        assert st.get_device_info(joy, info_va) == DI_OK
+        let .Ok(di_info_a) = (try DiDeviceInstance.read_guest_a(info_va)) else { assert false; return }
+        assert di_info_a.guid_instance == joy_guid && di_info_a.product_name == "Dual Pad"
+
+        must_wr_u32(info_va, DIDEVICEINSTANCEW_SIZE)
+        assert st.get_device_info(joy_w, info_va) == DI_OK
+        let .Ok(di_info_w) = (try DiDeviceInstance.read_guest_w(info_va)) else { assert false; return }
+        assert di_info_w.guid_instance == joy_guid && di_info_w.product_name == "Dual Pad"
+
+        must_wr_u32(info_va, DIDEVICEOBJECTINSTANCEA_SIZE)
+        assert st.get_object_info(joy, info_va, DIDFT_POV | didft_make_instance(1u32), DIPH_BYID) == DI_OK
+        let .Ok(obj_info) = (try DiDeviceObjectInstance.read_guest_a(info_va)) else { assert false; return }
+        assert obj_info.guid_type == guid_pov()
+
+        // Invalid range & deadzone rejected; logical/physical/granularity/ffgain/instancename succeed.
+        let bad_rng = DiPropRange {
+            diph: DiPropHeader { dw_size: DIPROPRANGE_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+            l_min: 500
+            l_max: 500
+        }
+        assert (try bad_rng.write_guest(prop_va)).is_ok()
+        assert st.set_property(joy, DIPROP_RANGE, prop_va) == DIERR_INVALIDPARAM
+
+        let bad_dz = DiPropDword {
+            diph: DiPropHeader { dw_size: DIPROPDWORD_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+            dw_data: 10_001u32
+        }
+        assert (try bad_dz.write_guest(prop_va)).is_ok()
+        assert st.set_property(joy, DIPROP_DEADZONE, prop_va) == DIERR_INVALIDPARAM
+
+        let ffg = DiPropDword {
+            diph: DiPropHeader { dw_size: DIPROPDWORD_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+            dw_data: 5000u32
+        }
+        assert (try ffg.write_guest(prop_va)).is_ok()
+        assert st.set_property(joy, DIPROP_FFGAIN, prop_va) == DI_PROPNOEFFECT
+
+        let lr_hdr = DiPropHeader { dw_size: DIPROPRANGE_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+        assert (try lr_hdr.write_guest(prop_va)).is_ok()
+        assert st.get_property(joy, DIPROP_LOGICALRANGE, prop_va) == DI_OK
+        let .Ok(lr) = (try DiPropRange.read_guest(prop_va)) else { assert false; return }
+        assert lr.l_min == JOY_AXIS_RAW_MIN && lr.l_max == JOY_AXIS_RAW_MAX
+        assert st.get_property(joy, DIPROP_PHYSICALRANGE, prop_va) == DI_OK
+
+        // Buffer joystick events and read with DIGDD_PEEK via vtable slot 10 ([rsp + 0x20]).
+        let bsz = DiPropDword {
+            diph: DiPropHeader { dw_size: DIPROPDWORD_SIZE, dw_header_size: DIPROPHEADER_SIZE, dw_obj: 0, dw_how: DIPH_DEVICE }
+            dw_data: 8u32
+        }
+        assert (try bsz.write_guest(prop_va)).is_ok()
+        assert st.set_property(joy, DIPROP_BUFFERSIZE, prop_va) == DI_OK
+        assert st.set_data_format(joy, fmt_va) == DI_OK
+        assert st.acquire(joy) == DI_OK
+        assert st.get_device_state(joy, 16u32, info_va) == DIERR_INVALIDPARAM
+
+        let snap = JoystickInput.neutral()
+        snap.axes[1] = 65_535
+        snap.set_button(0, true)
+        assert st.update_joystick(5u32, snap)
+        must_wr_u32(count_va, 4u32)
+        must_wr_u64(rsp_va + 0x20, DIGDD_PEEK.to_u64())
+        assert vtbl_call(mut st, joy, 10u32, 24u64, events_va, count_va, rsp_va) == 0u64
+        assert must_rd_u32(count_va) == 2u32
+        let .Ok(e0) = (try DiDeviceObjectData.read_guest(events_va)) else { assert false; return }
+        let .Ok(e1) = (try DiDeviceObjectData.read_guest(events_va + 24)) else { assert false; return }
+        assert e0.dw_ofs == 4u32 && e0.dw_data == 65_535u32
+        assert e1.dw_ofs == 48u32 && e1.dw_data == 0x80u32
+
+        // Release both device views and verify stale rejection; di remains live until released.
+        assert st.release(joy_w) == 1u32
+        assert st.release(joy) == 0u32
+        assert st.poll(joy) == DIERR_INVALIDPARAM
+        assert st.poll(joy_w) == DIERR_INVALIDPARAM
+        assert st.live_object_count() == 1u32
+        assert st.release(di) == 0u32
+        assert st.live_object_count() == 0u32
+
+        // Disconnect status check on fresh instance.
+        assert st.disconnect_joystick(5u32)
+        must_wr_guid(scratch, iid_idirectinput8_a())
+        assert st.direct_input8_create(0, DIRECTINPUT_VERSION, scratch, ppv, 0) == DI_OK
+        let di2 = must_rd_u64(ppv)
+        must_wr_guid(scratch, joy_guid)
+        assert st.get_device_status(di2, scratch) == DI_NOTATTACHED
+
+        st.destroy()
+        free_test_buf(buf)
+    }
+    }
+}

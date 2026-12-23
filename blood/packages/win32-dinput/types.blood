@@ -1,0 +1,1359 @@
+/// Clean-room DirectInput 8 (`dinput.h`) GUIDs, status/error codes, flags,
+/// property identifiers, Win64 structure layouts, and unaligned guest-memory
+/// readers/writers backed strictly by `port_guest_mem` (`align 1` helpers).
+///
+/// Every constant and layout follows Microsoft Learn's DirectInput 8 Win64 ABI
+/// specification (default 8-byte MSVC packing). Structs larger than 64 bytes
+/// intentionally omit `@derive(Copy)`.
+namespace win32_dinput
+
+// ---------------------------------------------------------------------------
+// Version, sizes, and common limits
+// ---------------------------------------------------------------------------
+
+/// DirectInput 8.0 API version constant (`DIRECTINPUT_VERSION`).
+pub const DIRECTINPUT_VERSION: u32 = 0x0800
+
+/// Byte size of a Windows mixed-endian `GUID`.
+pub const GUID_SIZE: u64 = 16
+
+/// Fixed character count of `MAX_PATH` string fields in DirectInput structs.
+pub const MAX_PATH_CHARS: u64 = 260
+
+/// Default neutral value for a centered POV hat (hundredths of a degree).
+pub const POV_CENTERED: u32 = 0xFFFF_FFFF
+
+/// Default raw/logical/physical axis range for virtual joysticks (16-bit unsigned).
+pub const JOY_AXIS_RAW_MIN: i32 = 0
+pub const JOY_AXIS_RAW_MAX: i32 = 65535
+pub const JOY_AXIS_RAW_CENTER: i32 = 32767
+
+/// Maximum value for `DIPROP_DEADZONE`, `DIPROP_SATURATION`, and `DIPROP_FFGAIN` (100.00%).
+pub const DIPROP_MAX_BASIS_POINTS: u32 = 10_000
+
+// ---------------------------------------------------------------------------
+// Standard GUIDs (Windows mixed-endian `port_bytes.Guid`)
+// ---------------------------------------------------------------------------
+
+/// `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+pub fn iid_iunknown() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x0000_0000
+        data2: 0x0000
+        data3: 0x0000
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+    }
+}
+
+/// `IID_IDirectInput8A` (`{BF798030-483A-4DA2-AA99-5D64ED369700}`).
+pub fn iid_idirectinput8_a() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xBF79_8030
+        data2: 0x483A
+        data3: 0x4DA2
+        data4: [0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00]
+    }
+}
+
+/// `IID_IDirectInput8W` (`{BF798031-483A-4DA2-AA99-5D64ED369700}`).
+pub fn iid_idirectinput8_w() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xBF79_8031
+        data2: 0x483A
+        data3: 0x4DA2
+        data4: [0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00]
+    }
+}
+
+/// `IID_IDirectInputDevice8A` (`{54D41080-DC15-4833-A41B-748F73A38179}`).
+pub fn iid_idirectinputdevice8_a() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x54D4_1080
+        data2: 0xDC15
+        data3: 0x4833
+        data4: [0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x79]
+    }
+}
+
+/// `IID_IDirectInputDevice8W` (`{54D41081-DC15-4833-A41B-748F73A38179}`).
+pub fn iid_idirectinputdevice8_w() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x54D4_1081
+        data2: 0xDC15
+        data3: 0x4833
+        data4: [0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x79]
+    }
+}
+
+/// `GUID_SysMouse` (`{6F1D2B60-D5A0-11CF-BFC7-444553540000}`).
+pub fn guid_sys_mouse() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x6F1D_2B60
+        data2: 0xD5A0
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_SysKeyboard` (`{6F1D2B61-D5A0-11CF-BFC7-444553540000}`).
+pub fn guid_sys_keyboard() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x6F1D_2B61
+        data2: 0xD5A0
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_Joystick` (`{6F1D2B70-D5A0-11CF-BFC7-444553540000}`).
+pub fn guid_joystick() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x6F1D_2B70
+        data2: 0xD5A0
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_XAxis` (`{A36D02E0-C9F3-11CF-BFC7-444553540000}`).
+pub fn guid_x_axis() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA36D_02E0
+        data2: 0xC9F3
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_YAxis` (`{A36D02E1-C9F3-11CF-BFC7-444553540000}`).
+pub fn guid_y_axis() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA36D_02E1
+        data2: 0xC9F3
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_ZAxis` (`{A36D02E2-C9F3-11CF-BFC7-444553540000}`).
+pub fn guid_z_axis() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA36D_02E2
+        data2: 0xC9F3
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_RxAxis` (`{A36D02F4-C9F3-11CF-BFC7-444553540000}`).
+pub fn guid_rx_axis() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA36D_02F4
+        data2: 0xC9F3
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_RyAxis` (`{A36D02F5-C9F3-11CF-BFC7-444553540000}`).
+pub fn guid_ry_axis() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA36D_02F5
+        data2: 0xC9F3
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_RzAxis` (`{A36D02E3-C9F3-11CF-BFC7-444553540000}`).
+pub fn guid_rz_axis() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA36D_02E3
+        data2: 0xC9F3
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_Slider` (`{A36D02E4-C9F3-11CF-BFC7-444553540000}`).
+pub fn guid_slider() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA36D_02E4
+        data2: 0xC9F3
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_Button` (`{A36D02F0-C9F3-11CF-BFC7-444553540000}`).
+pub fn guid_button() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA36D_02F0
+        data2: 0xC9F3
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_Key` (`{55728220-D33C-11CF-BFC7-444553540000}`).
+pub fn guid_key() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x5572_8220
+        data2: 0xD33C
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_POV` (`{A36D02F2-C9F3-11CF-BFC7-444553540000}`).
+pub fn guid_pov() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA36D_02F2
+        data2: 0xC9F3
+        data3: 0x11CF
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]
+    }
+}
+
+/// `GUID_DEVCLASS_HIDCLASS` (`{745A17A0-74D3-11D0-B6FE-00A0C90F57DA}`, `devguid.h`).
+pub fn guid_devclass_hidclass() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x745A_17A0
+        data2: 0x74D3
+        data3: 0x11D0
+        data4: [0xB6, 0xFE, 0x00, 0xA0, 0xC9, 0x0F, 0x57, 0xDA]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DirectInput HRESULT status and error codes
+// ---------------------------------------------------------------------------
+
+pub const DI_OK: i32 = win32_abi_core.S_OK
+pub const DI_NOTATTACHED: i32 = win32_abi_core.S_FALSE
+pub const DI_BUFFEROVERFLOW: i32 = win32_abi_core.S_FALSE
+pub const DI_PROPNOEFFECT: i32 = win32_abi_core.S_FALSE
+pub const DI_NOEFFECT: i32 = win32_abi_core.S_FALSE
+pub const DI_POLLEDDEVICE: i32 = 0x0000_0002
+
+/// `HRESULT_FROM_WIN32(ERROR_OLD_WIN_VERSION)` (`0x8007047E`).
+pub const DIERR_OLDDIRECTINPUTVERSION: i32 = -0x7FF8_FB82
+/// `HRESULT_FROM_WIN32(ERROR_RMODE_APP)` (`0x80070481`).
+pub const DIERR_BETADIRECTINPUTVERSION: i32 = -0x7FF8_FB7F
+/// `E_INVALIDARG` (`0x80070057`).
+pub const DIERR_INVALIDPARAM: i32 = win32_abi_core.E_INVALIDARG
+/// `E_OUTOFMEMORY` (`0x8007000E`).
+pub const DIERR_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+/// `E_NOTIMPL` (`0x80004001`).
+pub const DIERR_UNSUPPORTED: i32 = win32_abi_core.E_NOTIMPL
+/// `REGDB_E_CLASSNOTREG` (`0x80040154`).
+pub const DIERR_DEVICENOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+/// `HRESULT_FROM_WIN32(ERROR_INVALID_ACCESS)` (`0x8007000C`).
+pub const DIERR_NOTACQUIRED: i32 = -0x7FF8_FFF4
+/// `HRESULT_FROM_WIN32(ERROR_NOT_READY)` (`0x80070015`).
+pub const DIERR_NOTINITIALIZED: i32 = -0x7FF8_FFEB
+/// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)` (`0x80070002`).
+pub const DIERR_OBJECTNOTFOUND: i32 = -0x7FF8_FFFE
+/// `HRESULT_FROM_WIN32(ERROR_READ_FAULT)` (`0x8007001E`).
+pub const DIERR_INPUTLOST: i32 = -0x7FF8_FFE2
+/// `E_FAIL` (`0x80004005`).
+pub const DIERR_GENERIC: i32 = win32_abi_core.E_FAIL
+/// `E_NOINTERFACE` (`0x80004002`).
+pub const DIERR_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+/// `HRESULT_FROM_WIN32(ERROR_BUSY)` (`0x800700AA`).
+pub const DIERR_ACQUIRED: i32 = -0x7FF8_FF56
+/// `HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED)` (`0x800704DF`).
+pub const DIERR_ALREADYINITIALIZED: i32 = -0x7FF8_FB21
+/// `E_ACCESSDENIED` (`0x80070005`).
+pub const DIERR_OTHERAPPHASPRIO: i32 = win32_abi_core.E_ACCESSDENIED
+
+// ---------------------------------------------------------------------------
+// Device classes, types, subtypes, capabilities, and flags
+// ---------------------------------------------------------------------------
+
+pub const DI8DEVCLASS_ALL: u32 = 0
+pub const DI8DEVCLASS_DEVICE: u32 = 1
+pub const DI8DEVCLASS_POINTER: u32 = 2
+pub const DI8DEVCLASS_KEYBOARD: u32 = 3
+pub const DI8DEVCLASS_GAMECTRL: u32 = 4
+
+pub const DI8DEVTYPE_DEVICE: u32 = 0x11
+pub const DI8DEVTYPE_MOUSE: u32 = 0x12
+pub const DI8DEVTYPE_KEYBOARD: u32 = 0x13
+pub const DI8DEVTYPE_JOYSTICK: u32 = 0x14
+pub const DI8DEVTYPE_GAMEPAD: u32 = 0x15
+pub const DI8DEVTYPE_DRIVING: u32 = 0x16
+pub const DI8DEVTYPE_FLIGHT: u32 = 0x17
+pub const DI8DEVTYPE_1STPERSON: u32 = 0x18
+pub const DI8DEVTYPE_DEVICECTRL: u32 = 0x19
+pub const DI8DEVTYPE_SCREENPOINTER: u32 = 0x1A
+pub const DI8DEVTYPE_REMOTE: u32 = 0x1B
+pub const DI8DEVTYPE_SUPPLEMENTAL: u32 = 0x1C
+pub const DI8DEVTYPE_HID: u32 = 0x0001_0000
+
+pub const DI8DEVTYPEMOUSE_TRADITIONAL: u32 = 2
+pub const DI8DEVTYPEKEYBOARD_PCENH: u32 = 4
+pub const DI8DEVTYPEJOYSTICK_STANDARD: u32 = 2
+
+pub const DIDC_ATTACHED: u32 = 0x0000_0001
+pub const DIDC_POLLEDDEVICE: u32 = 0x0000_0002
+pub const DIDC_EMULATED: u32 = 0x0000_0004
+pub const DIDC_POLLEDDATAFORMAT: u32 = 0x0000_0008
+pub const DIDC_FORCEFEEDBACK: u32 = 0x0000_0100
+pub const DIDC_FFATTACK: u32 = 0x0000_0200
+pub const DIDC_FFFADE: u32 = 0x0000_0400
+pub const DIDC_SATURATION: u32 = 0x0000_0800
+pub const DIDC_POSNEGCOEFFICIENTS: u32 = 0x0000_1000
+pub const DIDC_POSNEGSATURATION: u32 = 0x0000_2000
+pub const DIDC_DEADBAND: u32 = 0x0000_4000
+pub const DIDC_STARTDELAY: u32 = 0x0000_8000
+pub const DIDC_ALIAS: u32 = 0x0001_0000
+pub const DIDC_PHANTOM: u32 = 0x0002_0000
+pub const DIDC_HIDDEN: u32 = 0x0004_0000
+
+pub const DISCL_EXCLUSIVE: u32 = 0x0000_0001
+pub const DISCL_NONEXCLUSIVE: u32 = 0x0000_0002
+pub const DISCL_FOREGROUND: u32 = 0x0000_0004
+pub const DISCL_BACKGROUND: u32 = 0x0000_0008
+pub const DISCL_NOWINKEY: u32 = 0x0000_0010
+
+pub const DIEDFL_ALLDEVICES: u32 = 0x0000_0000
+pub const DIEDFL_ATTACHEDONLY: u32 = 0x0000_0001
+pub const DIEDFL_FORCEFEEDBACK: u32 = 0x0000_0100
+pub const DIEDFL_INCLUDEALIASES: u32 = 0x0001_0000
+pub const DIEDFL_INCLUDEPHANTOMS: u32 = 0x0002_0000
+pub const DIEDFL_INCLUDEHIDDEN: u32 = 0x0004_0000
+
+// ---------------------------------------------------------------------------
+// Property identifiers (`MAKEDIPROP(n)` pseudo-GUID pointers), `DIPH_*`, `DIPROPAXISMODE_*`
+// ---------------------------------------------------------------------------
+
+pub const DIPROP_BUFFERSIZE: u64 = 1
+pub const DIPROP_AXISMODE: u64 = 2
+pub const DIPROP_GRANULARITY: u64 = 3
+pub const DIPROP_RANGE: u64 = 4
+pub const DIPROP_DEADZONE: u64 = 5
+pub const DIPROP_SATURATION: u64 = 6
+pub const DIPROP_FFGAIN: u64 = 7
+pub const DIPROP_GUIDANDPATH: u64 = 12
+pub const DIPROP_INSTANCENAME: u64 = 13
+pub const DIPROP_PRODUCTNAME: u64 = 14
+pub const DIPROP_JOYSTICKID: u64 = 15
+pub const DIPROP_PHYSICALRANGE: u64 = 18
+pub const DIPROP_LOGICALRANGE: u64 = 19
+pub const DIPROP_VIDPID: u64 = 24
+
+pub const DIPH_DEVICE: u32 = 0
+pub const DIPH_BYOFFSET: u32 = 1
+pub const DIPH_BYID: u32 = 2
+pub const DIPH_BYUSAGE: u32 = 3
+
+pub const DIPROPAXISMODE_ABS: u32 = 0
+pub const DIPROPAXISMODE_REL: u32 = 1
+
+pub const DIPROPRANGE_NOMIN: i32 = std.i32.MIN
+pub const DIPROPRANGE_NOMAX: i32 = std.i32.MAX
+
+// ---------------------------------------------------------------------------
+// Object type flags (`DIDFT_*`), format flags (`DIDF_*`), enum & buffered flags
+// ---------------------------------------------------------------------------
+
+pub const DIDFT_ALL: u32 = 0x0000_0000
+pub const DIDFT_RELAXIS: u32 = 0x0000_0001
+pub const DIDFT_ABSAXIS: u32 = 0x0000_0002
+pub const DIDFT_AXIS: u32 = 0x0000_0003
+pub const DIDFT_PSHBUTTON: u32 = 0x0000_0004
+pub const DIDFT_TGLBUTTON: u32 = 0x0000_0008
+pub const DIDFT_BUTTON: u32 = 0x0000_000C
+pub const DIDFT_POV: u32 = 0x0000_0010
+pub const DIDFT_COLLECTION: u32 = 0x0000_0040
+pub const DIDFT_NODATA: u32 = 0x0000_0080
+pub const DIDFT_ANYINSTANCE: u32 = 0x00FF_FF00
+pub const DIDFT_INSTANCEMASK: u32 = 0x00FF_FF00
+pub const DIDFT_FFACTUATOR: u32 = 0x0100_0000
+pub const DIDFT_FFEFFECTTRIGGER: u32 = 0x0200_0000
+pub const DIDFT_VENDORDEFINED: u32 = 0x0400_0000
+pub const DIDFT_ALIAS: u32 = 0x0800_0000
+pub const DIDFT_OUTPUT: u32 = 0x1000_0000
+pub const DIDFT_OPTIONAL: u32 = 0x8000_0000
+
+/// Encode a 16-bit device-object instance number into `DIDFT_*` bits `8..23`.
+pub fn didft_make_instance(n: u32) -> u32 {
+    (n & 0xFFFFu32) << 8
+}
+
+/// Extract the 16-bit device-object instance number from a `DIDFT_*` value.
+pub fn didft_get_instance(dw_type: u32) -> u32 {
+    (dw_type & DIDFT_INSTANCEMASK) >> 8
+}
+
+/// Extract the low 8-bit device-object type mask from a `DIDFT_*` value.
+pub fn didft_get_type(dw_type: u32) -> u32 {
+    dw_type & 0xFFu32
+}
+
+pub const DIDF_ABSAXIS: u32 = 0x0000_0001
+pub const DIDF_RELAXIS: u32 = 0x0000_0002
+
+pub const DIENUM_STOP: u32 = 0
+pub const DIENUM_CONTINUE: u32 = 1
+
+pub const DIGDD_PEEK: u32 = 0x0000_0001
+
+// ---------------------------------------------------------------------------
+// Exact Win64 structure byte sizes
+// ---------------------------------------------------------------------------
+
+pub const DIDEVICEINSTANCEA_DX3_SIZE: u32 = 560
+pub const DIDEVICEINSTANCEA_SIZE: u32 = 580
+pub const DIDEVICEINSTANCEW_DX3_SIZE: u32 = 1080
+pub const DIDEVICEINSTANCEW_SIZE: u32 = 1100
+
+pub const DIDEVICEOBJECTINSTANCEA_DX3_SIZE: u32 = 292
+pub const DIDEVICEOBJECTINSTANCEA_SIZE: u32 = 316
+pub const DIDEVICEOBJECTINSTANCEW_DX3_SIZE: u32 = 552
+pub const DIDEVICEOBJECTINSTANCEW_SIZE: u32 = 576
+
+pub const DIDATAFORMAT_SIZE: u32 = 32
+pub const DIOBJECTDATAFORMAT_SIZE: u32 = 24
+pub const DIDEVCAPS_DX3_SIZE: u32 = 24
+pub const DIDEVCAPS_SIZE: u32 = 44
+pub const DIDEVICEOBJECTDATA_SIZE: u32 = 24
+
+pub const DIPROPHEADER_SIZE: u32 = 16
+pub const DIPROPDWORD_SIZE: u32 = 20
+pub const DIPROPRANGE_SIZE: u32 = 24
+pub const DIPROPSTRING_SIZE: u32 = 536
+pub const DIPROPGUIDANDPATH_SIZE: u32 = 552
+
+pub const DIMOUSESTATE_SIZE: u32 = 16
+pub const DIMOUSESTATE2_SIZE: u32 = 20
+pub const DIJOYSTATE_SIZE: u32 = 80
+pub const DIJOYSTATE2_SIZE: u32 = 272
+
+// ---------------------------------------------------------------------------
+// Unaligned guest-memory range and scalar/GUID/string helpers
+// ---------------------------------------------------------------------------
+
+/// Validate that `[va, va + len)` is non-null (when `len > 0`) and does not wrap `u64`.
+pub fn check_guest_span(va: u64, len: u64) fails { port_guest_mem.MemError } {
+    if len == 0 {
+        return
+    }
+    if va == 0 {
+        fail .NullAddress
+    }
+    try {
+        let _ = port_bytes.checked_add_u64(va, len)?
+    } catch {
+        _ => fail .InvalidLength
+    }
+}
+
+/// Read a 16-byte Windows mixed-endian `GUID` from unaligned guest address `va`.
+pub fn read_guid_guest(va: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, GUID_SIZE)?
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.read_into(va, mut raw)?
+    port_bytes.Guid.from_le_bytes(raw)
+}
+
+/// Write a 16-byte Windows mixed-endian `GUID` to unaligned guest address `va`.
+pub fn write_guid_guest(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, GUID_SIZE)?
+    let raw = g.to_le_bytes()
+    port_guest_mem.write_from(va, raw)?
+}
+
+priv fn write_fixed_ansi(va: u64, cap_bytes: u64, text: str) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, cap_bytes)?
+    port_guest_mem.zero(va, cap_bytes)?
+    try {
+        let _ = win32_rt_base.write_cstr_u8_trunc(va, cap_bytes, text)?
+    } catch {
+        win32_rt_base.StringError.Memory { cause } => fail cause
+        win32_rt_base.StringError.NullPointer => fail .NullAddress
+        _ => fail .InvalidLength
+    }
+}
+
+priv fn write_fixed_wide(va: u64, cap_units: u64, text: str) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let cap_bytes = try {
+        port_bytes.checked_mul_u64(cap_units, 2)?
+    } catch {
+        _ => fail .InvalidLength
+    }
+    check_guest_span(va, cap_bytes)?
+    port_guest_mem.zero(va, cap_bytes)?
+    try {
+        let _ = win32_rt_base.write_wstr_u16_trunc(va, cap_units, text)?
+    } catch {
+        win32_rt_base.StringError.Memory { cause } => fail cause
+        win32_rt_base.StringError.NullPointer => fail .NullAddress
+        _ => fail .InvalidLength
+    }
+}
+
+priv fn read_fixed_ansi(va: u64, cap_bytes: u64) -> str needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, cap_bytes)?
+    let raw = Vec.zeroed_u8(cap_bytes)
+    port_guest_mem.read_into(va, mut raw.view_of_mut())?
+    let end = std.bytes.find_byte(raw.view_of(), 0, cap_bytes, 0u8)
+    std.text.from_utf8_lossy(raw.view_range(0, end))
+}
+
+priv fn read_fixed_wide(va: u64, cap_units: u64) -> str needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let cap_bytes = try {
+        port_bytes.checked_mul_u64(cap_units, 2)?
+    } catch {
+        _ => fail .InvalidLength
+    }
+    check_guest_span(va, cap_bytes)?
+    let raw = Vec.zeroed_u8(cap_bytes)
+    port_guest_mem.read_into(va, mut raw.view_of_mut())?
+    let end_bytes: u64 = cap_bytes
+    for i in 0u64..cap_units {
+        if std.bytes.load_u16_le(raw.view_of(), i * 2) == 0u16 {
+            end_bytes = i * 2
+            break
+        }
+    }
+    try {
+        port_bytes.decode_utf16_le_lossy(raw.view_range(0, end_bytes))?
+    } catch {
+        _ => fail .InvalidArgument
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `DIDEVICEINSTANCEA` (580 B / DX3 560 B) and `DIDEVICEINSTANCEW` (1100 B / DX3 1080 B)
+// ---------------------------------------------------------------------------
+
+/// Decoded `DIDEVICEINSTANCEA` / `DIDEVICEINSTANCEW` descriptor (`> 64` B, non-`Copy`).
+@derive(Eq, Show)
+pub struct DiDeviceInstance {
+    pub dw_size: u32
+    pub guid_instance: port_bytes.Guid
+    pub guid_product: port_bytes.Guid
+    pub dw_dev_type: u32
+    pub instance_name: str
+    pub product_name: str
+    pub guid_ff_driver: port_bytes.Guid
+    pub usage_page: u16
+    pub usage: u16
+}
+
+/// Read `DIDEVICEINSTANCEA` (`dwSize` 560 or 580) from unaligned guest address `va`.
+pub fn DiDeviceInstance.read_guest_a(va: u64) -> DiDeviceInstance needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, 4)?
+    let dw_size = port_guest_mem.rd_u32(va)?
+    if dw_size != DIDEVICEINSTANCEA_SIZE && dw_size != DIDEVICEINSTANCEA_DX3_SIZE {
+        fail .InvalidArgument
+    }
+    check_guest_span(va, dw_size.to_u64())?
+    let guid_instance = read_guid_guest(va + 4)?
+    let guid_product = read_guid_guest(va + 20)?
+    let dw_dev_type = port_guest_mem.rd_u32(va + 36)?
+    let instance_name = read_fixed_ansi(va + 40, MAX_PATH_CHARS)?
+    let product_name = read_fixed_ansi(va + 300, MAX_PATH_CHARS)?
+    let guid_ff_driver = if dw_size == DIDEVICEINSTANCEA_SIZE {
+        read_guid_guest(va + 560)?
+    } else {
+        port_bytes.Guid.nil()
+    }
+    let usage_page = if dw_size == DIDEVICEINSTANCEA_SIZE { port_guest_mem.rd_u16(va + 576)? } else { 0u16 }
+    let usage = if dw_size == DIDEVICEINSTANCEA_SIZE { port_guest_mem.rd_u16(va + 578)? } else { 0u16 }
+    DiDeviceInstance {
+        dw_size
+        guid_instance
+        guid_product
+        dw_dev_type
+        instance_name
+        product_name
+        guid_ff_driver
+        usage_page
+        usage
+    }
+}
+
+/// Write `DIDEVICEINSTANCEA` (`dwSize` 560 or 580; defaults to 580) to unaligned guest address `va`.
+pub fn DiDeviceInstance.write_guest_a(inst: DiDeviceInstance, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let sz = if inst.dw_size == DIDEVICEINSTANCEA_DX3_SIZE {
+        DIDEVICEINSTANCEA_DX3_SIZE
+    } else {
+        DIDEVICEINSTANCEA_SIZE
+    }
+    check_guest_span(va, sz.to_u64())?
+    port_guest_mem.wr_u32(va, sz)?
+    write_guid_guest(va + 4, inst.guid_instance)?
+    write_guid_guest(va + 20, inst.guid_product)?
+    port_guest_mem.wr_u32(va + 36, inst.dw_dev_type)?
+    write_fixed_ansi(va + 40, MAX_PATH_CHARS, inst.instance_name)?
+    write_fixed_ansi(va + 300, MAX_PATH_CHARS, inst.product_name)?
+    if sz == DIDEVICEINSTANCEA_SIZE {
+        write_guid_guest(va + 560, inst.guid_ff_driver)?
+        port_guest_mem.wr_u16(va + 576, inst.usage_page)?
+        port_guest_mem.wr_u16(va + 578, inst.usage)?
+    }
+}
+
+/// Read `DIDEVICEINSTANCEW` (`dwSize` 1080 or 1100) from unaligned guest address `va`.
+pub fn DiDeviceInstance.read_guest_w(va: u64) -> DiDeviceInstance needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, 4)?
+    let dw_size = port_guest_mem.rd_u32(va)?
+    if dw_size != DIDEVICEINSTANCEW_SIZE && dw_size != DIDEVICEINSTANCEW_DX3_SIZE {
+        fail .InvalidArgument
+    }
+    check_guest_span(va, dw_size.to_u64())?
+    let guid_instance = read_guid_guest(va + 4)?
+    let guid_product = read_guid_guest(va + 20)?
+    let dw_dev_type = port_guest_mem.rd_u32(va + 36)?
+    let instance_name = read_fixed_wide(va + 40, MAX_PATH_CHARS)?
+    let product_name = read_fixed_wide(va + 560, MAX_PATH_CHARS)?
+    let guid_ff_driver = if dw_size == DIDEVICEINSTANCEW_SIZE {
+        read_guid_guest(va + 1080)?
+    } else {
+        port_bytes.Guid.nil()
+    }
+    let usage_page = if dw_size == DIDEVICEINSTANCEW_SIZE { port_guest_mem.rd_u16(va + 1096)? } else { 0u16 }
+    let usage = if dw_size == DIDEVICEINSTANCEW_SIZE { port_guest_mem.rd_u16(va + 1098)? } else { 0u16 }
+    DiDeviceInstance {
+        dw_size
+        guid_instance
+        guid_product
+        dw_dev_type
+        instance_name
+        product_name
+        guid_ff_driver
+        usage_page
+        usage
+    }
+}
+
+/// Write `DIDEVICEINSTANCEW` (`dwSize` 1080 or 1100; defaults to 1100) to unaligned guest address `va`.
+pub fn DiDeviceInstance.write_guest_w(inst: DiDeviceInstance, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let sz = if inst.dw_size == DIDEVICEINSTANCEW_DX3_SIZE {
+        DIDEVICEINSTANCEW_DX3_SIZE
+    } else {
+        DIDEVICEINSTANCEW_SIZE
+    }
+    check_guest_span(va, sz.to_u64())?
+    port_guest_mem.wr_u32(va, sz)?
+    write_guid_guest(va + 4, inst.guid_instance)?
+    write_guid_guest(va + 20, inst.guid_product)?
+    port_guest_mem.wr_u32(va + 36, inst.dw_dev_type)?
+    write_fixed_wide(va + 40, MAX_PATH_CHARS, inst.instance_name)?
+    write_fixed_wide(va + 560, MAX_PATH_CHARS, inst.product_name)?
+    if sz == DIDEVICEINSTANCEW_SIZE {
+        write_guid_guest(va + 1080, inst.guid_ff_driver)?
+        port_guest_mem.wr_u16(va + 1096, inst.usage_page)?
+        port_guest_mem.wr_u16(va + 1098, inst.usage)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `DIDEVICEOBJECTINSTANCEA` (316 B / DX3 292 B) and `DIDEVICEOBJECTINSTANCEW` (576 B / DX3 552 B)
+// ---------------------------------------------------------------------------
+
+/// Decoded `DIDEVICEOBJECTINSTANCEA` / `DIDEVICEOBJECTINSTANCEW` (`> 64` B, non-`Copy`).
+@derive(Eq, Show)
+pub struct DiDeviceObjectInstance {
+    pub dw_size: u32
+    pub guid_type: port_bytes.Guid
+    pub dw_ofs: u32
+    pub dw_type: u32
+    pub dw_flags: u32
+    pub name: str
+    pub ff_max_force: u32
+    pub ff_force_resolution: u32
+    pub collection_number: u16
+    pub designator_index: u16
+    pub usage_page: u16
+    pub usage: u16
+    pub dimension: u32
+    pub exponent: u16
+    pub report_id: u16
+}
+
+/// Write `DIDEVICEOBJECTINSTANCEA` (`dwSize` 292 or 316; defaults to 316) to `va`.
+pub fn DiDeviceObjectInstance.write_guest_a(obj: DiDeviceObjectInstance, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let sz = if obj.dw_size == DIDEVICEOBJECTINSTANCEA_DX3_SIZE {
+        DIDEVICEOBJECTINSTANCEA_DX3_SIZE
+    } else {
+        DIDEVICEOBJECTINSTANCEA_SIZE
+    }
+    check_guest_span(va, sz.to_u64())?
+    port_guest_mem.wr_u32(va, sz)?
+    write_guid_guest(va + 4, obj.guid_type)?
+    port_guest_mem.wr_u32(va + 20, obj.dw_ofs)?
+    port_guest_mem.wr_u32(va + 24, obj.dw_type)?
+    port_guest_mem.wr_u32(va + 28, obj.dw_flags)?
+    write_fixed_ansi(va + 32, MAX_PATH_CHARS, obj.name)?
+    if sz == DIDEVICEOBJECTINSTANCEA_SIZE {
+        write_obj_dx5_tail(va + 292, obj)?
+    }
+}
+
+/// Write `DIDEVICEOBJECTINSTANCEW` (`dwSize` 552 or 576; defaults to 576) to `va`.
+pub fn DiDeviceObjectInstance.write_guest_w(obj: DiDeviceObjectInstance, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let sz = if obj.dw_size == DIDEVICEOBJECTINSTANCEW_DX3_SIZE {
+        DIDEVICEOBJECTINSTANCEW_DX3_SIZE
+    } else {
+        DIDEVICEOBJECTINSTANCEW_SIZE
+    }
+    check_guest_span(va, sz.to_u64())?
+    port_guest_mem.wr_u32(va, sz)?
+    write_guid_guest(va + 4, obj.guid_type)?
+    port_guest_mem.wr_u32(va + 20, obj.dw_ofs)?
+    port_guest_mem.wr_u32(va + 24, obj.dw_type)?
+    port_guest_mem.wr_u32(va + 28, obj.dw_flags)?
+    write_fixed_wide(va + 32, MAX_PATH_CHARS, obj.name)?
+    if sz == DIDEVICEOBJECTINSTANCEW_SIZE {
+        write_obj_dx5_tail(va + 552, obj)?
+    }
+}
+
+priv fn write_obj_dx5_tail(base: u64, obj: DiDeviceObjectInstance) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    port_guest_mem.wr_u32(base, obj.ff_max_force)?
+    port_guest_mem.wr_u32(base + 4, obj.ff_force_resolution)?
+    port_guest_mem.wr_u16(base + 8, obj.collection_number)?
+    port_guest_mem.wr_u16(base + 10, obj.designator_index)?
+    port_guest_mem.wr_u16(base + 12, obj.usage_page)?
+    port_guest_mem.wr_u16(base + 14, obj.usage)?
+    port_guest_mem.wr_u32(base + 16, obj.dimension)?
+    port_guest_mem.wr_u16(base + 20, obj.exponent)?
+    port_guest_mem.wr_u16(base + 22, obj.report_id)?
+}
+
+/// Read `DIDEVICEOBJECTINSTANCEA` (`dwSize` 292 or 316) from `va`.
+pub fn DiDeviceObjectInstance.read_guest_a(va: u64) -> DiDeviceObjectInstance needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, 4)?
+    let dw_size = port_guest_mem.rd_u32(va)?
+    if dw_size != DIDEVICEOBJECTINSTANCEA_SIZE && dw_size != DIDEVICEOBJECTINSTANCEA_DX3_SIZE {
+        fail .InvalidArgument
+    }
+    check_guest_span(va, dw_size.to_u64())?
+    let guid_type = read_guid_guest(va + 4)?
+    let dw_ofs = port_guest_mem.rd_u32(va + 20)?
+    let dw_type = port_guest_mem.rd_u32(va + 24)?
+    let dw_flags = port_guest_mem.rd_u32(va + 28)?
+    let name = read_fixed_ansi(va + 32, MAX_PATH_CHARS)?
+    read_obj_with_tail(dw_size, guid_type, dw_ofs, dw_type, dw_flags, move name, dw_size == DIDEVICEOBJECTINSTANCEA_SIZE, va + 292)?
+}
+
+/// Read `DIDEVICEOBJECTINSTANCEW` (`dwSize` 552 or 576) from `va`.
+pub fn DiDeviceObjectInstance.read_guest_w(va: u64) -> DiDeviceObjectInstance needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, 4)?
+    let dw_size = port_guest_mem.rd_u32(va)?
+    if dw_size != DIDEVICEOBJECTINSTANCEW_SIZE && dw_size != DIDEVICEOBJECTINSTANCEW_DX3_SIZE {
+        fail .InvalidArgument
+    }
+    check_guest_span(va, dw_size.to_u64())?
+    let guid_type = read_guid_guest(va + 4)?
+    let dw_ofs = port_guest_mem.rd_u32(va + 20)?
+    let dw_type = port_guest_mem.rd_u32(va + 24)?
+    let dw_flags = port_guest_mem.rd_u32(va + 28)?
+    let name = read_fixed_wide(va + 32, MAX_PATH_CHARS)?
+    read_obj_with_tail(dw_size, guid_type, dw_ofs, dw_type, dw_flags, move name, dw_size == DIDEVICEOBJECTINSTANCEW_SIZE, va + 552)?
+}
+
+priv fn read_obj_with_tail(
+    dw_size: u32,
+    guid_type: port_bytes.Guid,
+    dw_ofs: u32,
+    dw_type: u32,
+    dw_flags: u32,
+    move name: str,
+    has_tail: bool,
+    tail_va: u64,
+) -> DiDeviceObjectInstance needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if !has_tail {
+        return DiDeviceObjectInstance {
+            dw_size, guid_type, dw_ofs, dw_type, dw_flags, name
+            ff_max_force: 0, ff_force_resolution: 0
+            collection_number: 0, designator_index: 0, usage_page: 0, usage: 0
+            dimension: 0, exponent: 0, report_id: 0
+        }
+    }
+    DiDeviceObjectInstance {
+        dw_size, guid_type, dw_ofs, dw_type, dw_flags, name
+        ff_max_force: port_guest_mem.rd_u32(tail_va)?
+        ff_force_resolution: port_guest_mem.rd_u32(tail_va + 4)?
+        collection_number: port_guest_mem.rd_u16(tail_va + 8)?
+        designator_index: port_guest_mem.rd_u16(tail_va + 10)?
+        usage_page: port_guest_mem.rd_u16(tail_va + 12)?
+        usage: port_guest_mem.rd_u16(tail_va + 14)?
+        dimension: port_guest_mem.rd_u32(tail_va + 16)?
+        exponent: port_guest_mem.rd_u16(tail_va + 20)?
+        report_id: port_guest_mem.rd_u16(tail_va + 22)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `DIDATAFORMAT` (32 B on Win64) and `DIOBJECTDATAFORMAT` (24 B on Win64)
+// ---------------------------------------------------------------------------
+
+/// Win64 `DIDATAFORMAT` (32 bytes; 4-byte pad between `dwNumObjs` and `rgodf`).
+@derive(Copy, Default, Eq, Show)
+pub struct DiDataFormat {
+    pub dw_size: u32 = DIDATAFORMAT_SIZE
+    pub dw_obj_size: u32 = DIOBJECTDATAFORMAT_SIZE
+    pub dw_flags: u32 = 0
+    pub dw_data_size: u32 = 0
+    pub dw_num_objs: u32 = 0
+    pub rgodf: u64 = 0
+}
+
+pub fn DiDataFormat.read_guest(va: u64) -> DiDataFormat needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIDATAFORMAT_SIZE.to_u64())?
+    let buf: [u8; 32] = [0u8; 32]
+    port_guest_mem.read_into(va, mut buf)?
+    DiDataFormat {
+        dw_size: std.bytes.load_u32_le(buf, 0)
+        dw_obj_size: std.bytes.load_u32_le(buf, 4)
+        dw_flags: std.bytes.load_u32_le(buf, 8)
+        dw_data_size: std.bytes.load_u32_le(buf, 12)
+        dw_num_objs: std.bytes.load_u32_le(buf, 16)
+        rgodf: std.bytes.load_u64_le(buf, 24)
+    }
+}
+
+pub fn DiDataFormat.write_guest(df: DiDataFormat, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIDATAFORMAT_SIZE.to_u64())?
+    let buf: [u8; 32] = [0u8; 32]
+    std.bytes.store_u32_le_slice(mut buf, 0, df.dw_size)
+    std.bytes.store_u32_le_slice(mut buf, 4, df.dw_obj_size)
+    std.bytes.store_u32_le_slice(mut buf, 8, df.dw_flags)
+    std.bytes.store_u32_le_slice(mut buf, 12, df.dw_data_size)
+    std.bytes.store_u32_le_slice(mut buf, 16, df.dw_num_objs)
+    std.bytes.store_u64_le_slice(mut buf, 24, df.rgodf)
+    port_guest_mem.write_from(va, buf)?
+}
+
+/// Win64 `DIOBJECTDATAFORMAT` (24 bytes; 4-byte trailing pad after `dwFlags`).
+@derive(Copy, Default, Eq, Show)
+pub struct DiObjectDataFormat {
+    pub pguid: u64 = 0
+    pub dw_ofs: u32 = 0
+    pub dw_type: u32 = 0
+    pub dw_flags: u32 = 0
+}
+
+pub fn DiObjectDataFormat.read_guest(va: u64) -> DiObjectDataFormat needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIOBJECTDATAFORMAT_SIZE.to_u64())?
+    let buf: [u8; 24] = [0u8; 24]
+    port_guest_mem.read_into(va, mut buf)?
+    DiObjectDataFormat {
+        pguid: std.bytes.load_u64_le(buf, 0)
+        dw_ofs: std.bytes.load_u32_le(buf, 8)
+        dw_type: std.bytes.load_u32_le(buf, 12)
+        dw_flags: std.bytes.load_u32_le(buf, 16)
+    }
+}
+
+pub fn DiObjectDataFormat.write_guest(odf: DiObjectDataFormat, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIOBJECTDATAFORMAT_SIZE.to_u64())?
+    let buf: [u8; 24] = [0u8; 24]
+    std.bytes.store_u64_le_slice(mut buf, 0, odf.pguid)
+    std.bytes.store_u32_le_slice(mut buf, 8, odf.dw_ofs)
+    std.bytes.store_u32_le_slice(mut buf, 12, odf.dw_type)
+    std.bytes.store_u32_le_slice(mut buf, 16, odf.dw_flags)
+    port_guest_mem.write_from(va, buf)?
+}
+
+// ---------------------------------------------------------------------------
+// `DIDEVCAPS` (44 B / DX3 24 B) and `DIDEVICEOBJECTDATA` (24 B on Win64)
+// ---------------------------------------------------------------------------
+
+/// Win64 `DIDEVCAPS` (44 bytes; DX3 subset is 24 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct DiDevCaps {
+    pub dw_size: u32 = DIDEVCAPS_SIZE
+    pub dw_flags: u32 = 0
+    pub dw_dev_type: u32 = 0
+    pub dw_axes: u32 = 0
+    pub dw_buttons: u32 = 0
+    pub dw_povs: u32 = 0
+    pub dw_ff_sample_period: u32 = 0
+    pub dw_ff_min_time_resolution: u32 = 0
+    pub dw_firmware_revision: u32 = 0
+    pub dw_hardware_revision: u32 = 0
+    pub dw_ff_driver_version: u32 = 0
+}
+
+pub fn DiDevCaps.read_guest(va: u64) -> DiDevCaps needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, 4)?
+    let dw_size = port_guest_mem.rd_u32(va)?
+    if dw_size != DIDEVCAPS_SIZE && dw_size != DIDEVCAPS_DX3_SIZE {
+        fail .InvalidArgument
+    }
+    check_guest_span(va, dw_size.to_u64())?
+    let caps = DiDevCaps {
+        dw_size
+        dw_flags: port_guest_mem.rd_u32(va + 4)?
+        dw_dev_type: port_guest_mem.rd_u32(va + 8)?
+        dw_axes: port_guest_mem.rd_u32(va + 12)?
+        dw_buttons: port_guest_mem.rd_u32(va + 16)?
+        dw_povs: port_guest_mem.rd_u32(va + 20)?
+    }
+    if dw_size == DIDEVCAPS_SIZE {
+        caps.dw_ff_sample_period = port_guest_mem.rd_u32(va + 24)?
+        caps.dw_ff_min_time_resolution = port_guest_mem.rd_u32(va + 28)?
+        caps.dw_firmware_revision = port_guest_mem.rd_u32(va + 32)?
+        caps.dw_hardware_revision = port_guest_mem.rd_u32(va + 36)?
+        caps.dw_ff_driver_version = port_guest_mem.rd_u32(va + 40)?
+    }
+    caps
+}
+
+pub fn DiDevCaps.write_guest(caps: DiDevCaps, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let sz = if caps.dw_size == DIDEVCAPS_DX3_SIZE { DIDEVCAPS_DX3_SIZE } else { DIDEVCAPS_SIZE }
+    check_guest_span(va, sz.to_u64())?
+    port_guest_mem.wr_u32(va, sz)?
+    port_guest_mem.wr_u32(va + 4, caps.dw_flags)?
+    port_guest_mem.wr_u32(va + 8, caps.dw_dev_type)?
+    port_guest_mem.wr_u32(va + 12, caps.dw_axes)?
+    port_guest_mem.wr_u32(va + 16, caps.dw_buttons)?
+    port_guest_mem.wr_u32(va + 20, caps.dw_povs)?
+    if sz == DIDEVCAPS_SIZE {
+        port_guest_mem.wr_u32(va + 24, caps.dw_ff_sample_period)?
+        port_guest_mem.wr_u32(va + 28, caps.dw_ff_min_time_resolution)?
+        port_guest_mem.wr_u32(va + 32, caps.dw_firmware_revision)?
+        port_guest_mem.wr_u32(va + 36, caps.dw_hardware_revision)?
+        port_guest_mem.wr_u32(va + 40, caps.dw_ff_driver_version)?
+    }
+}
+
+/// Win64 `DIDEVICEOBJECTDATA` (24 bytes: four `DWORD`s + 8-byte `UINT_PTR uAppData`).
+@derive(Copy, Default, Eq, Show)
+pub struct DiDeviceObjectData {
+    pub dw_ofs: u32 = 0
+    pub dw_data: u32 = 0
+    pub dw_time_stamp: u32 = 0
+    pub dw_sequence: u32 = 0
+    pub u_app_data: u64 = 0
+}
+
+pub fn DiDeviceObjectData.read_guest(va: u64) -> DiDeviceObjectData needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIDEVICEOBJECTDATA_SIZE.to_u64())?
+    let buf: [u8; 24] = [0u8; 24]
+    port_guest_mem.read_into(va, mut buf)?
+    DiDeviceObjectData {
+        dw_ofs: std.bytes.load_u32_le(buf, 0)
+        dw_data: std.bytes.load_u32_le(buf, 4)
+        dw_time_stamp: std.bytes.load_u32_le(buf, 8)
+        dw_sequence: std.bytes.load_u32_le(buf, 12)
+        u_app_data: std.bytes.load_u64_le(buf, 16)
+    }
+}
+
+pub fn DiDeviceObjectData.write_guest(ev: DiDeviceObjectData, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIDEVICEOBJECTDATA_SIZE.to_u64())?
+    let buf: [u8; 24] = [0u8; 24]
+    std.bytes.store_u32_le_slice(mut buf, 0, ev.dw_ofs)
+    std.bytes.store_u32_le_slice(mut buf, 4, ev.dw_data)
+    std.bytes.store_u32_le_slice(mut buf, 8, ev.dw_time_stamp)
+    std.bytes.store_u32_le_slice(mut buf, 12, ev.dw_sequence)
+    std.bytes.store_u64_le_slice(mut buf, 16, ev.u_app_data)
+    port_guest_mem.write_from(va, buf)?
+}
+
+// ---------------------------------------------------------------------------
+// Property structures (`DIPROPHEADER`, `DIPROPDWORD`, `DIPROPRANGE`, `DIPROPSTRING`, `DIPROPGUIDANDPATH`)
+// ---------------------------------------------------------------------------
+
+/// `DIPROPHEADER` (16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct DiPropHeader {
+    pub dw_size: u32 = 0
+    pub dw_header_size: u32 = DIPROPHEADER_SIZE
+    pub dw_obj: u32 = 0
+    pub dw_how: u32 = DIPH_DEVICE
+}
+
+pub fn DiPropHeader.read_guest(va: u64) -> DiPropHeader needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIPROPHEADER_SIZE.to_u64())?
+    let buf: [u8; 16] = [0u8; 16]
+    port_guest_mem.read_into(va, mut buf)?
+    DiPropHeader {
+        dw_size: std.bytes.load_u32_le(buf, 0)
+        dw_header_size: std.bytes.load_u32_le(buf, 4)
+        dw_obj: std.bytes.load_u32_le(buf, 8)
+        dw_how: std.bytes.load_u32_le(buf, 12)
+    }
+}
+
+pub fn DiPropHeader.write_guest(h: DiPropHeader, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIPROPHEADER_SIZE.to_u64())?
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut buf, 0, h.dw_size)
+    std.bytes.store_u32_le_slice(mut buf, 4, h.dw_header_size)
+    std.bytes.store_u32_le_slice(mut buf, 8, h.dw_obj)
+    std.bytes.store_u32_le_slice(mut buf, 12, h.dw_how)
+    port_guest_mem.write_from(va, buf)?
+}
+
+/// `DIPROPDWORD` (20 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct DiPropDword {
+    pub diph: DiPropHeader = DiPropHeader { dw_size: DIPROPDWORD_SIZE }
+    pub dw_data: u32 = 0
+}
+
+pub fn DiPropDword.read_guest(va: u64) -> DiPropDword needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIPROPDWORD_SIZE.to_u64())?
+    DiPropDword {
+        diph: DiPropHeader.read_guest(va)?
+        dw_data: port_guest_mem.rd_u32(va + 16)?
+    }
+}
+
+pub fn DiPropDword.write_guest(p: DiPropDword, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIPROPDWORD_SIZE.to_u64())?
+    p.diph.write_guest(va)?
+    port_guest_mem.wr_u32(va + 16, p.dw_data)?
+}
+
+/// `DIPROPRANGE` (24 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct DiPropRange {
+    pub diph: DiPropHeader = DiPropHeader { dw_size: DIPROPRANGE_SIZE }
+    pub l_min: i32 = 0
+    pub l_max: i32 = 0
+}
+
+pub fn DiPropRange.read_guest(va: u64) -> DiPropRange needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIPROPRANGE_SIZE.to_u64())?
+    DiPropRange {
+        diph: DiPropHeader.read_guest(va)?
+        l_min: port_guest_mem.rd_u32(va + 16)?.cast_signed()
+        l_max: port_guest_mem.rd_u32(va + 20)?.cast_signed()
+    }
+}
+
+pub fn DiPropRange.write_guest(p: DiPropRange, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIPROPRANGE_SIZE.to_u64())?
+    p.diph.write_guest(va)?
+    port_guest_mem.wr_u32(va + 16, p.l_min.cast_unsigned())?
+    port_guest_mem.wr_u32(va + 20, p.l_max.cast_unsigned())?
+}
+
+/// `DIPROPSTRING` (536 bytes; `wsz[260]` is always UTF-16LE even on `IDirectInputDevice8A`).
+@derive(Eq, Show)
+pub struct DiPropString {
+    pub diph: DiPropHeader
+    pub wsz: str
+}
+
+pub fn DiPropString.read_guest(va: u64) -> DiPropString needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIPROPSTRING_SIZE.to_u64())?
+    DiPropString {
+        diph: DiPropHeader.read_guest(va)?
+        wsz: read_fixed_wide(va + 16, MAX_PATH_CHARS)?
+    }
+}
+
+pub fn DiPropString.write_guest(p: DiPropString, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIPROPSTRING_SIZE.to_u64())?
+    p.diph.write_guest(va)?
+    write_fixed_wide(va + 16, MAX_PATH_CHARS, p.wsz)?
+}
+
+/// `DIPROPGUIDANDPATH` (552 bytes; `wszPath[260]` is always UTF-16LE).
+@derive(Eq, Show)
+pub struct DiPropGuidAndPath {
+    pub diph: DiPropHeader
+    pub guid_class: port_bytes.Guid
+    pub wsz_path: str
+}
+
+pub fn DiPropGuidAndPath.read_guest(va: u64) -> DiPropGuidAndPath needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIPROPGUIDANDPATH_SIZE.to_u64())?
+    DiPropGuidAndPath {
+        diph: DiPropHeader.read_guest(va)?
+        guid_class: read_guid_guest(va + 16)?
+        wsz_path: read_fixed_wide(va + 32, MAX_PATH_CHARS)?
+    }
+}
+
+pub fn DiPropGuidAndPath.write_guest(p: DiPropGuidAndPath, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIPROPGUIDANDPATH_SIZE.to_u64())?
+    p.diph.write_guest(va)?
+    write_guid_guest(va + 16, p.guid_class)?
+    write_fixed_wide(va + 32, MAX_PATH_CHARS, p.wsz_path)?
+}
+
+// ---------------------------------------------------------------------------
+// Immediate device state structures (`DIMOUSESTATE`, `DIMOUSESTATE2`, `DIJOYSTATE`, `DIJOYSTATE2`)
+// ---------------------------------------------------------------------------
+
+/// `DIMOUSESTATE` (16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct DiMouseState {
+    pub l_x: i32 = 0
+    pub l_y: i32 = 0
+    pub l_z: i32 = 0
+    pub rgb_buttons: [u8; 4] = [0u8; 4]
+}
+
+pub fn DiMouseState.read_guest(va: u64) -> DiMouseState needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIMOUSESTATE_SIZE.to_u64())?
+    let buf: [u8; 16] = [0u8; 16]
+    port_guest_mem.read_into(va, mut buf)?
+    DiMouseState {
+        l_x: std.bytes.load_u32_le(buf, 0).cast_signed()
+        l_y: std.bytes.load_u32_le(buf, 4).cast_signed()
+        l_z: std.bytes.load_u32_le(buf, 8).cast_signed()
+        rgb_buttons: [buf[12], buf[13], buf[14], buf[15]]
+    }
+}
+
+pub fn DiMouseState.write_guest(m: DiMouseState, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIMOUSESTATE_SIZE.to_u64())?
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut buf, 0, m.l_x.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 4, m.l_y.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 8, m.l_z.cast_unsigned())
+    for i in 0u64..4u64 {
+        buf[12 + i] = m.rgb_buttons[i]
+    }
+    port_guest_mem.write_from(va, buf)?
+}
+
+/// `DIMOUSESTATE2` (20 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct DiMouseState2 {
+    pub l_x: i32 = 0
+    pub l_y: i32 = 0
+    pub l_z: i32 = 0
+    pub rgb_buttons: [u8; 8] = [0u8; 8]
+}
+
+pub fn DiMouseState2.read_guest(va: u64) -> DiMouseState2 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIMOUSESTATE2_SIZE.to_u64())?
+    let buf: [u8; 20] = [0u8; 20]
+    port_guest_mem.read_into(va, mut buf)?
+    DiMouseState2 {
+        l_x: std.bytes.load_u32_le(buf, 0).cast_signed()
+        l_y: std.bytes.load_u32_le(buf, 4).cast_signed()
+        l_z: std.bytes.load_u32_le(buf, 8).cast_signed()
+        rgb_buttons: [buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19]]
+    }
+}
+
+pub fn DiMouseState2.write_guest(m: DiMouseState2, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIMOUSESTATE2_SIZE.to_u64())?
+    let buf: [u8; 20] = [0u8; 20]
+    std.bytes.store_u32_le_slice(mut buf, 0, m.l_x.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 4, m.l_y.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 8, m.l_z.cast_unsigned())
+    for i in 0u64..8u64 {
+        buf[12 + i] = m.rgb_buttons[i]
+    }
+    port_guest_mem.write_from(va, buf)?
+}
+
+/// `DIJOYSTATE` (80 bytes; omits `Copy` because size `> 64` bytes).
+@derive(Eq)
+pub struct DiJoyState {
+    pub l_x: i32
+    pub l_y: i32
+    pub l_z: i32
+    pub l_rx: i32
+    pub l_ry: i32
+    pub l_rz: i32
+    pub rgl_slider: [i32; 2]
+    pub rgdw_pov: [u32; 4]
+    pub rgb_buttons: [u8; 32]
+}
+
+pub fn DiJoyState.zeroed() -> DiJoyState {
+    DiJoyState {
+        l_x: 0, l_y: 0, l_z: 0, l_rx: 0, l_ry: 0, l_rz: 0
+        rgl_slider: [0; 2]
+        rgdw_pov: [0u32; 4]
+        rgb_buttons: [0u8; 32]
+    }
+}
+
+pub fn DiJoyState.read_guest(va: u64) -> DiJoyState needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIJOYSTATE_SIZE.to_u64())?
+    let buf: [u8; 80] = [0u8; 80]
+    port_guest_mem.read_into(va, mut buf)?
+    let st = DiJoyState.zeroed()
+    st.l_x = std.bytes.load_u32_le(buf, 0).cast_signed()
+    st.l_y = std.bytes.load_u32_le(buf, 4).cast_signed()
+    st.l_z = std.bytes.load_u32_le(buf, 8).cast_signed()
+    st.l_rx = std.bytes.load_u32_le(buf, 12).cast_signed()
+    st.l_ry = std.bytes.load_u32_le(buf, 16).cast_signed()
+    st.l_rz = std.bytes.load_u32_le(buf, 20).cast_signed()
+    st.rgl_slider[0] = std.bytes.load_u32_le(buf, 24).cast_signed()
+    st.rgl_slider[1] = std.bytes.load_u32_le(buf, 28).cast_signed()
+    for i in 0u64..4u64 {
+        st.rgdw_pov[i] = std.bytes.load_u32_le(buf, 32 + i * 4)
+    }
+    for i in 0u64..32u64 {
+        st.rgb_buttons[i] = buf[48 + i]
+    }
+    st
+}
+
+pub fn DiJoyState.write_guest(st: DiJoyState, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIJOYSTATE_SIZE.to_u64())?
+    let buf: [u8; 80] = [0u8; 80]
+    std.bytes.store_u32_le_slice(mut buf, 0, st.l_x.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 4, st.l_y.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 8, st.l_z.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 12, st.l_rx.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 16, st.l_ry.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 20, st.l_rz.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 24, st.rgl_slider[0].cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 28, st.rgl_slider[1].cast_unsigned())
+    for i in 0u64..4u64 {
+        std.bytes.store_u32_le_slice(mut buf, 32 + i * 4, st.rgdw_pov[i])
+    }
+    for i in 0u64..32u64 {
+        buf[48 + i] = st.rgb_buttons[i]
+    }
+    port_guest_mem.write_from(va, buf)?
+}
+
+/// `DIJOYSTATE2` (272 bytes; omits `Copy` because size `> 64` bytes).
+@derive(Eq)
+pub struct DiJoyState2 {
+    pub l_x: i32
+    pub l_y: i32
+    pub l_z: i32
+    pub l_rx: i32
+    pub l_ry: i32
+    pub l_rz: i32
+    pub rgl_slider: [i32; 2]
+    pub rgdw_pov: [u32; 4]
+    pub rgb_buttons: [u8; 128]
+    pub l_vx: i32
+    pub l_vy: i32
+    pub l_vz: i32
+    pub l_vrx: i32
+    pub l_vry: i32
+    pub l_vrz: i32
+    pub rgl_vslider: [i32; 2]
+    pub l_ax: i32
+    pub l_ay: i32
+    pub l_az: i32
+    pub l_arx: i32
+    pub l_ary: i32
+    pub l_arz: i32
+    pub rgl_aslider: [i32; 2]
+    pub l_fx: i32
+    pub l_fy: i32
+    pub l_fz: i32
+    pub l_frx: i32
+    pub l_fry: i32
+    pub l_frz: i32
+    pub rgl_fslider: [i32; 2]
+}
+
+pub fn DiJoyState2.zeroed() -> DiJoyState2 {
+    DiJoyState2 {
+        l_x: 0, l_y: 0, l_z: 0, l_rx: 0, l_ry: 0, l_rz: 0
+        rgl_slider: [0; 2]
+        rgdw_pov: [0u32; 4]
+        rgb_buttons: [0u8; 128]
+        l_vx: 0, l_vy: 0, l_vz: 0, l_vrx: 0, l_vry: 0, l_vrz: 0
+        rgl_vslider: [0; 2]
+        l_ax: 0, l_ay: 0, l_az: 0, l_arx: 0, l_ary: 0, l_arz: 0
+        rgl_aslider: [0; 2]
+        l_fx: 0, l_fy: 0, l_fz: 0, l_frx: 0, l_fry: 0, l_frz: 0
+        rgl_fslider: [0; 2]
+    }
+}
+
+pub fn DiJoyState2.read_guest(va: u64) -> DiJoyState2 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIJOYSTATE2_SIZE.to_u64())?
+    let buf: [u8; 272] = [0u8; 272]
+    port_guest_mem.read_into(va, mut buf)?
+    let st = DiJoyState2.zeroed()
+    st.l_x = std.bytes.load_u32_le(buf, 0).cast_signed()
+    st.l_y = std.bytes.load_u32_le(buf, 4).cast_signed()
+    st.l_z = std.bytes.load_u32_le(buf, 8).cast_signed()
+    st.l_rx = std.bytes.load_u32_le(buf, 12).cast_signed()
+    st.l_ry = std.bytes.load_u32_le(buf, 16).cast_signed()
+    st.l_rz = std.bytes.load_u32_le(buf, 20).cast_signed()
+    st.rgl_slider[0] = std.bytes.load_u32_le(buf, 24).cast_signed()
+    st.rgl_slider[1] = std.bytes.load_u32_le(buf, 28).cast_signed()
+    for i in 0u64..4u64 {
+        st.rgdw_pov[i] = std.bytes.load_u32_le(buf, 32 + i * 4)
+    }
+    for i in 0u64..128u64 {
+        st.rgb_buttons[i] = buf[48 + i]
+    }
+    st.l_vx = std.bytes.load_u32_le(buf, 176).cast_signed()
+    st.l_vy = std.bytes.load_u32_le(buf, 180).cast_signed()
+    st.l_vz = std.bytes.load_u32_le(buf, 184).cast_signed()
+    st.l_vrx = std.bytes.load_u32_le(buf, 188).cast_signed()
+    st.l_vry = std.bytes.load_u32_le(buf, 192).cast_signed()
+    st.l_vrz = std.bytes.load_u32_le(buf, 196).cast_signed()
+    st.rgl_vslider[0] = std.bytes.load_u32_le(buf, 200).cast_signed()
+    st.rgl_vslider[1] = std.bytes.load_u32_le(buf, 204).cast_signed()
+    st.l_ax = std.bytes.load_u32_le(buf, 208).cast_signed()
+    st.l_ay = std.bytes.load_u32_le(buf, 212).cast_signed()
+    st.l_az = std.bytes.load_u32_le(buf, 216).cast_signed()
+    st.l_arx = std.bytes.load_u32_le(buf, 220).cast_signed()
+    st.l_ary = std.bytes.load_u32_le(buf, 224).cast_signed()
+    st.l_arz = std.bytes.load_u32_le(buf, 228).cast_signed()
+    st.rgl_aslider[0] = std.bytes.load_u32_le(buf, 232).cast_signed()
+    st.rgl_aslider[1] = std.bytes.load_u32_le(buf, 236).cast_signed()
+    st.l_fx = std.bytes.load_u32_le(buf, 240).cast_signed()
+    st.l_fy = std.bytes.load_u32_le(buf, 244).cast_signed()
+    st.l_fz = std.bytes.load_u32_le(buf, 248).cast_signed()
+    st.l_frx = std.bytes.load_u32_le(buf, 252).cast_signed()
+    st.l_fry = std.bytes.load_u32_le(buf, 256).cast_signed()
+    st.l_frz = std.bytes.load_u32_le(buf, 260).cast_signed()
+    st.rgl_fslider[0] = std.bytes.load_u32_le(buf, 264).cast_signed()
+    st.rgl_fslider[1] = std.bytes.load_u32_le(buf, 268).cast_signed()
+    st
+}
+
+pub fn DiJoyState2.write_guest(st: DiJoyState2, va: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    check_guest_span(va, DIJOYSTATE2_SIZE.to_u64())?
+    let buf: [u8; 272] = [0u8; 272]
+    std.bytes.store_u32_le_slice(mut buf, 0, st.l_x.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 4, st.l_y.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 8, st.l_z.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 12, st.l_rx.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 16, st.l_ry.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 20, st.l_rz.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 24, st.rgl_slider[0].cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 28, st.rgl_slider[1].cast_unsigned())
+    for i in 0u64..4u64 {
+        std.bytes.store_u32_le_slice(mut buf, 32 + i * 4, st.rgdw_pov[i])
+    }
+    for i in 0u64..128u64 {
+        buf[48 + i] = st.rgb_buttons[i]
+    }
+    std.bytes.store_u32_le_slice(mut buf, 176, st.l_vx.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 180, st.l_vy.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 184, st.l_vz.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 188, st.l_vrx.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 192, st.l_vry.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 196, st.l_vrz.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 200, st.rgl_vslider[0].cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 204, st.rgl_vslider[1].cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 208, st.l_ax.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 212, st.l_ay.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 216, st.l_az.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 220, st.l_arx.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 224, st.l_ary.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 228, st.l_arz.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 232, st.rgl_aslider[0].cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 236, st.rgl_aslider[1].cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 240, st.l_fx.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 244, st.l_fy.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 248, st.l_fz.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 252, st.l_frx.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 256, st.l_fry.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 260, st.l_frz.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 264, st.rgl_fslider[0].cast_unsigned())
+    std.bytes.store_u32_le_slice(mut buf, 268, st.rgl_fslider[1].cast_unsigned())
+    port_guest_mem.write_from(va, buf)?
+}

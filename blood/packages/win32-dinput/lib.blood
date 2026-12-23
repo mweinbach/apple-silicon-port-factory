@@ -1,0 +1,2637 @@
+/// Clean-room MIT/Apache-2.0 DirectInput 8 COM shim (`dinput8.dll`).
+///
+/// Owns all virtual input state (256-key keyboard, 3-axis/8-button mouse with
+/// relative/absolute modes, up to 16 hot-pluggable virtual joysticks with 8
+/// axes, 4 POV hats, and 128 buttons), `PROT_RW` COM vtables and object
+/// headers, and generational COM handle slots with zero TLS or process-global
+/// slots. Call `DInputState.destroy()` (idempotent) to release all mapped RW
+/// pages.
+namespace win32_dinput
+
+/// Package contract version for `win32_dinput`.
+pub const ABI_VERSION: u32 = 1
+
+/// Maximum number of simultaneously connected virtual joysticks (`0..16`).
+pub const MAX_JOYSTICKS: u32 = 16
+
+/// Number of virtual keyboard DIK state bytes.
+pub const KEYBOARD_KEY_COUNT: u64 = 256
+
+/// Number of virtual mouse buttons (`DIMOUSESTATE2`).
+pub const MOUSE_BUTTON_COUNT: u64 = 8
+
+/// Number of virtual joystick axes (`X, Y, Z, Rx, Ry, Rz, Slider0, Slider1`).
+pub const JOY_AXIS_COUNT: u64 = 8
+
+/// Number of virtual joystick POV hats.
+pub const JOY_POV_COUNT: u64 = 4
+
+/// Number of virtual joystick buttons (`DIJOYSTATE2`).
+pub const JOY_BUTTON_COUNT: u64 = 128
+
+/// Maximum buffered `DIDEVICEOBJECTDATA` capacity accepted by `DIPROP_BUFFERSIZE`.
+pub const MAX_EVENT_BUFFER_SIZE: u32 = 4096
+
+/// Maximum `dwDataSize` accepted by `SetDataFormat`.
+pub const MAX_DATA_FORMAT_SIZE: u32 = 65_536
+
+/// Maximum `dwNumObjs` accepted by `SetDataFormat`.
+pub const MAX_DATA_FORMAT_OBJS: u32 = 1024
+
+// ---------------------------------------------------------------------------
+// Synthetic dispatch VA map (ASCII "DI8", 16-byte stride)
+// ---------------------------------------------------------------------------
+
+/// Base synthetic `FnPtr` token (non-user canonical high VA tagged `"DI8"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4449_3800_0000
+
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Exact vtable slot counts verified against Microsoft `dinput.h`.
+pub const IDIRECTINPUT8_VTABLE_SLOTS: u32 = 11
+pub const IDIRECTINPUTDEVICE8_VTABLE_SLOTS: u32 = 32
+
+/// Contiguous non-overlapping thunk VA bases within `DISPATCH_BASE`.
+pub const VTBL_DI8A_BASE: u64 = DISPATCH_BASE + 0x0100
+pub const VTBL_DI8W_BASE: u64 = DISPATCH_BASE + 0x0200
+pub const VTBL_DEV8A_BASE: u64 = DISPATCH_BASE + 0x0300
+pub const VTBL_DEV8W_BASE: u64 = DISPATCH_BASE + 0x0500
+pub const DISPATCH_END: u64 = DISPATCH_BASE + 0x0700
+
+// Layout of the single `PROT_RW` vtable + enum-scratch page.
+priv const VTABLE_OFF_DI8A: u64 = 0x000
+priv const VTABLE_OFF_DI8W: u64 = 0x080
+priv const VTABLE_OFF_DEV8A: u64 = 0x100
+priv const VTABLE_OFF_DEV8W: u64 = 0x200
+priv const SCRATCH_OFF_ENUM_DEV: u64 = 0x400 // 1100 B (`DIDEVICEINSTANCEW`)
+priv const SCRATCH_OFF_ENUM_OBJ: u64 = 0x900 // 576 B (`DIDEVICEOBJECTINSTANCEW`)
+priv const VTABLE_PAGE_MIN_BYTES: u64 = 4096
+
+// Guest-visible 32-byte COM object header layout in `PROT_RW` slab pages:
+//   +0x00: lpVtbl (u64)
+//   +0x08: magic  (u32) = COM_HEADER_MAGIC ("CDI8")
+//   +0x0C: kind   (u32) = 1 (DI8A), 2 (DI8W), 3 (DEV8A), 4 (DEV8W)
+//   +0x10: slot   (u32)
+//   +0x14: gen    (u32)
+//   +0x18: reserved (u64) = 0
+priv const COM_HEADER_SIZE: u64 = 32
+priv const COM_HEADER_MAGIC: u32 = 0x3849_4443
+priv const COM_KIND_DI8A: u32 = 1
+priv const COM_KIND_DI8W: u32 = 2
+priv const COM_KIND_DEV8A: u32 = 3
+priv const COM_KIND_DEV8W: u32 = 4
+
+// Quarantine retired COM header VAs so stale-pointer calls remain rejected.
+priv const RETIRED_VA_QUARANTINE: u64 = 1024
+
+priv const DEFAULT_PAGE_SIZE: u64 = 4096
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+
+// Canonical joystick object index partitions.
+priv const JOY_OBJ_POV_BASE: u32 = 8
+priv const JOY_OBJ_BTN_BASE: u32 = 12
+priv const JOY_OBJ_COUNT: u32 = 140
+
+// Canonical mouse object index partitions.
+priv const MOUSE_OBJ_BTN_BASE: u32 = 3
+priv const MOUSE_OBJ_COUNT: u32 = 11
+
+// Canonical keyboard object count.
+priv const KEY_OBJ_COUNT: u32 = 256
+
+// ---------------------------------------------------------------------------
+// Enumeration callback service
+// ---------------------------------------------------------------------------
+
+/// Callback hook invoked by `IDirectInput8::EnumDevices` and
+/// `IDirectInputDevice8::EnumObjects` without taking a dependency on `x86_exec`.
+///
+/// Returning `DIENUM_STOP` (`0`) halts enumeration; returning `DIENUM_CONTINUE`
+/// (`1`, or any non-zero value) continues to the next item.
+pub service DInputCallback default DInputCallback.Stop {
+    fn enum_device(cb_va: u64, inst_va: u64, ref_va: u64) -> u32
+    fn enum_object(cb_va: u64, obj_va: u64, ref_va: u64) -> u32
+}
+
+/// Default `DInputCallback` layer that immediately returns `DIENUM_STOP`.
+pub layer DInputCallback.Stop: DInputCallback {
+    fn enum_device(_cb_va: u64, _inst_va: u64, _ref_va: u64) -> u32 {
+        DIENUM_STOP
+    }
+
+    fn enum_object(_cb_va: u64, _obj_va: u64, _ref_va: u64) -> u32 {
+        DIENUM_STOP
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host-side virtual joystick snapshot & deterministic GUID helpers
+// ---------------------------------------------------------------------------
+
+/// Full raw input snapshot passed to `DInputState.update_joystick`.
+/// Omits `Copy` because size exceeds 64 bytes.
+///
+/// Axes are ordered `[X, Y, Z, Rx, Ry, Rz, Slider0, Slider1]` in the raw domain
+/// `[JOY_AXIS_RAW_MIN, JOY_AXIS_RAW_MAX]` (`0..=65535`, neutral `32767`).
+/// Non-zero `buttons[i]` is normalized to `0x80` (pressed); `0` is released.
+/// `povs[i]` is hundredths of a degree clockwise from north, or `POV_CENTERED`.
+@derive(Eq)
+pub struct JoystickInput {
+    pub axes: [i32; 8]
+    pub buttons: [u8; 128]
+    pub povs: [u32; 4]
+}
+
+/// Construct a centered `JoystickInput` with all buttons released and POVs centered.
+pub fn JoystickInput.neutral() -> JoystickInput {
+    JoystickInput {
+        axes: [JOY_AXIS_RAW_CENTER; 8]
+        buttons: [0u8; 128]
+        povs: [POV_CENTERED; 4]
+    }
+}
+
+/// Set or clear button `index` (`0..128`); out-of-range indices are ignored.
+pub fn JoystickInput.set_button(mut input: JoystickInput, index: u64, pressed: bool) {
+    if index < JOY_BUTTON_COUNT {
+        input.buttons[index] = if pressed { 0x80u8 } else { 0u8 }
+    }
+}
+
+/// Return the deterministic `guidInstance` assigned to virtual joystick `slot` (`0..16`).
+pub fn joystick_instance_guid(slot: u32) -> Option<port_bytes.Guid> {
+    if slot >= MAX_JOYSTICKS {
+        return .None
+    }
+    .Some(port_bytes.Guid {
+        data1: 0x4449_384Au32
+        data2: 0x0000u16
+        data3: 0x4000u16
+        data4: [0x80u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, (slot + 1u32).to_u8()]
+    })
+}
+
+/// Return the standard DirectInput HID `guidProduct` encoding `(vid, pid)`
+/// (`{PPPPVVVV-0000-0000-0000-504944564944}`, suffix ASCII `"PIDVID"`).
+pub fn joystick_product_guid(vid: u16, pid: u16) -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: (pid.to_u32() << 16) | vid.to_u32()
+        data2: 0x0000u16
+        data3: 0x0000u16
+        data4: [0x00u8, 0x00, 0x50, 0x49, 0x44, 0x56, 0x49, 0x44]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state structures
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum DeviceTarget {
+    Mouse
+    Keyboard
+    Joystick { slot: u32, conn_gen: u32 }
+}
+
+@derive(Copy, Eq)
+priv struct ComHandle {
+    is_device: bool
+    is_wide: bool
+    slot_idx: u32
+    gen: u32
+}
+
+@derive(Copy, Eq)
+priv struct AxisConfig {
+    range_min: i32
+    range_max: i32
+    deadzone: u32
+    saturation: u32
+}
+
+priv fn AxisConfig.default_joy() -> AxisConfig {
+    AxisConfig {
+        range_min: JOY_AXIS_RAW_MIN
+        range_max: JOY_AXIS_RAW_MAX
+        deadzone: 0u32
+        saturation: DIPROP_MAX_BASIS_POINTS
+    }
+}
+
+@derive(Copy, Eq)
+priv struct FormatBinding {
+    obj_idx: u32
+    dst_ofs: u32
+    size: u8 // 1 for key/button, 4 for axis/POV
+}
+
+priv struct CanonicalObject {
+    guid: port_bytes.Guid
+    dw_type: u32 // type byte + instance bits
+    native_ofs: u32
+    size: u8
+    usage_page: u16
+    usage: u16
+    name: str
+}
+
+@derive(Copy, Eq)
+priv struct DiInstanceSlot {
+    alive: bool
+    gen: u32
+    refcount: u32
+    primary_is_wide: bool
+    va_a: u64
+    va_w: u64
+}
+
+priv struct EventRing {
+    cap: u32
+    head: u32
+    len: u32
+    overflowed: bool
+    items: Vec<DiDeviceObjectData>
+}
+
+priv fn EventRing.new() -> EventRing {
+    EventRing { cap: 0, head: 0, len: 0, overflowed: false, items: Vec.new() }
+}
+
+priv fn EventRing.resize(mut r: EventRing, new_cap: u32) {
+    r.cap = new_cap
+    r.head = 0
+    r.len = 0
+    r.overflowed = false
+    r.items = Vec.with_capacity(new_cap.to_u64())
+    for _ in 0u64..new_cap.to_u64() {
+        r.items.push(DiDeviceObjectData {})
+    }
+}
+
+priv fn EventRing.push(mut r: EventRing, ev: DiDeviceObjectData) {
+    if r.cap == 0u32 {
+        return
+    }
+    let cap_u64 = r.cap.to_u64()
+    if r.len == r.cap {
+        // DirectInput 8 circular buffer keeps newest events and overwrites oldest.
+        r.items[r.head.to_u64()] = ev
+        r.head = ((r.head.to_u64() + 1) % cap_u64).to_u32()
+        r.overflowed = true
+    } else {
+        let tail = (r.head.to_u64() + r.len.to_u64()) % cap_u64
+        r.items[tail] = ev
+        r.len += 1u32
+    }
+}
+
+priv fn EventRing.clear_items(mut r: EventRing) {
+    r.head = 0u32
+    r.len = 0u32
+}
+
+priv struct DeviceSlot {
+    alive: bool
+    gen: u32
+    refcount: u32
+    primary_is_wide: bool
+    va_a: u64
+    va_w: u64
+    target: DeviceTarget
+    acquired: bool
+    input_lost: bool
+    format_set: bool
+    format_data_size: u32
+    axis_mode: u32
+    coop_hwnd: u64
+    coop_flags: u32
+    event_handle: u64
+    ff_gain: u32
+    rel_dx: i32
+    rel_dy: i32
+    rel_dz: i32
+    axis_cfg: Vec<AxisConfig>
+    bindings: Vec<FormatBinding>
+    ring: EventRing
+}
+
+priv fn DeviceSlot.empty(gen: u32) -> DeviceSlot {
+    DeviceSlot {
+        alive: false
+        gen
+        refcount: 0
+        primary_is_wide: false
+        va_a: 0
+        va_w: 0
+        target: .Mouse
+        acquired: false
+        input_lost: false
+        format_set: false
+        format_data_size: 0
+        axis_mode: DIPROPAXISMODE_REL
+        coop_hwnd: 0
+        coop_flags: DISCL_NONEXCLUSIVE | DISCL_BACKGROUND
+        event_handle: 0
+        ff_gain: DIPROP_MAX_BASIS_POINTS
+        rel_dx: 0
+        rel_dy: 0
+        rel_dz: 0
+        axis_cfg: Vec.new()
+        bindings: Vec.new()
+        ring: EventRing.new()
+    }
+}
+
+priv struct VirtualJoystick {
+    connected: bool
+    conn_gen: u32
+    vid: u16
+    pid: u16
+    name: str
+    axes: [i32; 8]
+    buttons: [u8; 128]
+    povs: [u32; 4]
+}
+
+priv fn VirtualJoystick.empty() -> VirtualJoystick {
+    VirtualJoystick {
+        connected: false
+        conn_gen: 1u32
+        vid: 0u16
+        pid: 0u16
+        name: ""
+        axes: [JOY_AXIS_RAW_CENTER; 8]
+        buttons: [0u8; 128]
+        povs: [POV_CENTERED; 4]
+    }
+}
+
+@derive(Copy, Eq)
+priv struct MouseHardware {
+    abs_x: i32
+    abs_y: i32
+    abs_z: i32
+    buttons: [u8; 8]
+}
+
+/// Owned, global-free DirectInput 8 runtime state (`> 64` B, non-`Copy`).
+///
+/// Allocates guest-visible vtables and COM object headers lazily on `PROT_RW`
+/// pages via `port_guest_mem.vm_alloc`. Always invoke `.destroy()` before
+/// dropping a state on which `DirectInput8Create` was called.
+pub struct DInputState {
+    priv destroyed: bool
+    priv vtable_page_va: u64
+    priv vtable_page_len: u64
+    priv rw_pages: Vec<(u64, u64)>
+    priv slab_va: u64
+    priv slab_len: u64
+    priv slab_cursor: u64
+    priv retired_vas: Vec<u64>
+    priv retired_head: u64
+    priv va_to_handle: Map<u64, ComHandle>
+    priv instances: Vec<DiInstanceSlot>
+    priv free_instances: Vec<u32>
+    priv devices: Vec<DeviceSlot>
+    priv free_devices: Vec<u32>
+    priv live_objects: u32
+    priv next_sequence: u32
+    priv clock_ms: u32
+    priv keys: [u8; 256]
+    priv mouse: MouseHardware
+    priv joysticks: Vec<VirtualJoystick>
+}
+
+/// Create a fresh `DInputState` (pure; `PROT_RW` pages are mapped lazily).
+pub fn DInputState.new() -> DInputState {
+    let joys: Vec<VirtualJoystick> = Vec.with_capacity(MAX_JOYSTICKS.to_u64())
+    for _ in 0u64..MAX_JOYSTICKS.to_u64() {
+        joys.push(VirtualJoystick.empty())
+    }
+    DInputState {
+        destroyed: false
+        vtable_page_va: 0
+        vtable_page_len: 0
+        rw_pages: Vec.new()
+        slab_va: 0
+        slab_len: 0
+        slab_cursor: 0
+        retired_vas: Vec.new()
+        retired_head: 0
+        va_to_handle: Map.new()
+        instances: Vec.new()
+        free_instances: Vec.new()
+        devices: Vec.new()
+        free_devices: Vec.new()
+        live_objects: 0
+        next_sequence: 1
+        clock_ms: 0
+        keys: [0u8; 256]
+        mouse: MouseHardware { abs_x: 0, abs_y: 0, abs_z: 0, buttons: [0u8; 8] }
+        joysticks: move joys
+    }
+}
+
+/// Return `true` after `DInputState.destroy()` has completed.
+pub fn DInputState.is_destroyed(state: DInputState) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently live COM objects (`IDirectInput8` + `IDirectInputDevice8`).
+pub fn DInputState.live_object_count(state: DInputState) -> u32 {
+    state.live_objects
+}
+
+/// Guest VA of the `IDirectInput8A` vtable (`0` before first `DirectInput8Create` or after `destroy`).
+pub fn DInputState.vtable_va_di8a(state: DInputState) -> u64 {
+    if state.vtable_page_va == 0 { 0 } else { state.vtable_page_va + VTABLE_OFF_DI8A }
+}
+
+/// Guest VA of the `IDirectInput8W` vtable.
+pub fn DInputState.vtable_va_di8w(state: DInputState) -> u64 {
+    if state.vtable_page_va == 0 { 0 } else { state.vtable_page_va + VTABLE_OFF_DI8W }
+}
+
+/// Guest VA of the `IDirectInputDevice8A` vtable.
+pub fn DInputState.vtable_va_dev8a(state: DInputState) -> u64 {
+    if state.vtable_page_va == 0 { 0 } else { state.vtable_page_va + VTABLE_OFF_DEV8A }
+}
+
+/// Guest VA of the `IDirectInputDevice8W` vtable.
+pub fn DInputState.vtable_va_dev8w(state: DInputState) -> u64 {
+    if state.vtable_page_va == 0 { 0 } else { state.vtable_page_va + VTABLE_OFF_DEV8W }
+}
+
+/// Return the stored `HANDLE` from `SetEventNotification` for a live device, if valid.
+pub fn DInputState.device_event_handle(state: DInputState, dev_va: u64) -> Option<u64> {
+    let .Some(h) = resolve_device(state, dev_va) else { return .None }
+    .Some(state.devices[h.slot_idx.to_u64()].event_handle)
+}
+
+/// Return the stored `(hwnd, flags)` from `SetCooperativeLevel` for a live device.
+pub fn DInputState.device_cooperative_level(state: DInputState, dev_va: u64) -> Option<(u64, u32)> {
+    let .Some(h) = resolve_device(state, dev_va) else { return .None }
+    let idx = h.slot_idx.to_u64()
+    .Some((state.devices[idx].coop_hwnd, state.devices[idx].coop_flags))
+}
+
+/// Refresh the internal monotonic millisecond timestamp from `cntvct`/`cntfrq`.
+@overflow(wrap)
+pub fn DInputState.sync_clock(mut state: DInputState) needs { port_guest_mem.GuestMemSys } {
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0 {
+        return
+    }
+    let ticks = port_guest_mem.cntvct()
+    let secs = ticks / freq
+    let rem = ticks % freq
+    let sub_ms = if freq <= 0x0010_0000_0000_0000 {
+        (rem * 1000) / freq
+    } else {
+        rem / (freq / 1000)
+    }
+    state.clock_ms = (((secs * 1000) + sub_ms) & LOW_U32_MASK).to_u32()
+}
+
+/// Set the deterministic millisecond timestamp stamped on subsequently queued events.
+pub fn DInputState.set_clock_ms(mut state: DInputState, ms: u32) {
+    state.clock_ms = ms
+}
+
+/// Release all `PROT_RW` guest mappings owned by `state`. Idempotent.
+pub fn DInputState.destroy(mut state: DInputState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    if state.vtable_page_va != 0 {
+        let _ = free_rw_page(state.vtable_page_va, state.vtable_page_len)
+        state.vtable_page_va = 0
+        state.vtable_page_len = 0
+    }
+    for i in 0u64..state.rw_pages.len() {
+        let seg = state.rw_pages[i]
+        if seg.0 != 0 && seg.1 != 0 {
+            let _ = free_rw_page(seg.0, seg.1)
+        }
+    }
+    state.rw_pages.clear()
+    state.slab_va = 0
+    state.slab_len = 0
+    state.slab_cursor = 0
+    state.retired_vas.clear()
+    state.retired_head = 0
+    state.va_to_handle.clear()
+    state.instances.clear()
+    state.free_instances.clear()
+    state.devices.clear()
+    state.free_devices.clear()
+    state.live_objects = 0
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: arithmetic, RW page allocation, COM handle resolution
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn next_gen(g: u32) -> u32 {
+    let n = g + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+@overflow(wrap)
+priv fn alloc_sequence(mut state: DInputState) -> u32 {
+    let seq = state.next_sequence
+    state.next_sequence = seq + 1u32
+    seq
+}
+
+priv fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let sum = a.to_i64() + b.to_i64()
+    if sum > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else if sum < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else {
+        sum.to_i32()
+    }
+}
+
+priv fn host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    if ps == 0 { DEFAULT_PAGE_SIZE } else { ps }
+}
+
+priv fn alloc_rw_page(min_bytes: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let ps = host_page_size()
+    let want = if min_bytes < ps { ps } else { min_bytes }
+    let .Ok(mapped) = (try port_bytes.align_up_u64(want, ps)) else { return .None }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0, mapped, port_guest_mem.PROT_RW, false)) else { return .None }
+    .Some((va, mapped))
+}
+
+priv fn free_rw_page(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.vm_free(va, len)).is_ok()
+}
+
+priv fn write_u64_safe(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if (try check_guest_span(va, 8)).is_err() { return false }
+    (try port_guest_mem.wr_u64(va, v)).is_ok()
+}
+
+priv fn write_u32_safe(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if (try check_guest_span(va, 4)).is_err() { return false }
+    (try port_guest_mem.wr_u32(va, v)).is_ok()
+}
+
+priv fn populate_vtable(base_va: u64, thunk_base: u64, count: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..count.to_u64() {
+        if !write_u64_safe(base_va + i * 8, thunk_base + i * DISPATCH_STRIDE) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ensure_vtable_page(mut state: DInputState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return false
+    }
+    if state.vtable_page_va != 0 {
+        return true
+    }
+    let .Some((va, len)) = alloc_rw_page(VTABLE_PAGE_MIN_BYTES) else { return false }
+    let ok = populate_vtable(va + VTABLE_OFF_DI8A, VTBL_DI8A_BASE, IDIRECTINPUT8_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DI8W, VTBL_DI8W_BASE, IDIRECTINPUT8_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DEV8A, VTBL_DEV8A_BASE, IDIRECTINPUTDEVICE8_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DEV8W, VTBL_DEV8W_BASE, IDIRECTINPUTDEVICE8_VTABLE_SLOTS)
+    if !ok {
+        let _ = free_rw_page(va, len)
+        return false
+    }
+    state.vtable_page_va = va
+    state.vtable_page_len = len
+    true
+}
+
+priv fn alloc_com_header_va(mut state: DInputState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let retired_count = state.retired_vas.len() - state.retired_head
+    if retired_count >= RETIRED_VA_QUARANTINE {
+        let reused = state.retired_vas[state.retired_head]
+        state.retired_head += 1
+        if state.retired_head >= 512 && state.retired_head * 2 >= state.retired_vas.len() {
+            let kept: Vec<u64> = Vec.with_capacity(state.retired_vas.len() - state.retired_head)
+            for i in state.retired_head..state.retired_vas.len() {
+                kept.push(state.retired_vas[i])
+            }
+            state.retired_vas = move kept
+            state.retired_head = 0
+        }
+        return .Some(reused)
+    }
+    if state.slab_va == 0 || state.slab_cursor + COM_HEADER_SIZE > state.slab_len {
+        let .Some((va, len)) = alloc_rw_page(DEFAULT_PAGE_SIZE) else { return .None }
+        state.rw_pages.push((va, len))
+        state.slab_va = va
+        state.slab_len = len
+        state.slab_cursor = 0
+    }
+    let out = state.slab_va + state.slab_cursor
+    state.slab_cursor += COM_HEADER_SIZE
+    .Some(out)
+}
+
+priv fn write_com_header(
+    va: u64,
+    vtbl_va: u64,
+    kind: u32,
+    slot_idx: u32,
+    gen: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    write_u64_safe(va, vtbl_va)
+        && write_u32_safe(va + 8, COM_HEADER_MAGIC)
+        && write_u32_safe(va + 12, kind)
+        && write_u32_safe(va + 16, slot_idx)
+        && write_u32_safe(va + 20, gen)
+        && write_u64_safe(va + 24, 0u64)
+}
+
+priv fn retire_com_header(mut state: DInputState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return
+    }
+    let _ = state.va_to_handle.remove(va)
+    let _ = (try port_guest_mem.zero(va, COM_HEADER_SIZE)).is_ok()
+    state.retired_vas.push(va)
+}
+
+priv fn resolve_handle(state: DInputState, this_va: u64) -> Option<ComHandle> {
+    if state.destroyed || this_va == 0 {
+        return .None
+    }
+    let .Some(h) = state.va_to_handle.lookup(this_va) else { return .None }
+    let idx = h.slot_idx.to_u64()
+    if h.is_device {
+        if idx >= state.devices.len() { return .None }
+        if !state.devices[idx].alive || state.devices[idx].gen != h.gen { return .None }
+    } else {
+        if idx >= state.instances.len() { return .None }
+        if !state.instances[idx].alive || state.instances[idx].gen != h.gen { return .None }
+    }
+    .Some(h)
+}
+
+priv fn resolve_instance(state: DInputState, di_va: u64) -> Option<ComHandle> {
+    let .Some(h) = resolve_handle(state, di_va) else { return .None }
+    if h.is_device { .None } else { .Some(h) }
+}
+
+priv fn resolve_device(state: DInputState, dev_va: u64) -> Option<ComHandle> {
+    let .Some(h) = resolve_handle(state, dev_va) else { return .None }
+    if h.is_device { .Some(h) } else { .None }
+}
+
+/// Package-internal check used by `dispatch_va` to verify interface width matches the called vtable.
+priv fn handle_matches_vtable(state: DInputState, this_va: u64, expect_device: bool, expect_wide: bool) -> bool {
+    let .Some(h) = resolve_handle(state, this_va) else { return false }
+    h.is_device == expect_device && h.is_wide == expect_wide
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn format_u32_str(v: u32) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, v.to_u64())
+    s
+}
+
+priv fn format_hid_path(vid: u16, pid: u16, slot: u32) -> str {
+    let s: str = "\\\\?\\HID#VID_"
+    std.text.push_hex_u64(mut s, vid.to_u64(), 4)
+    s.push("&PID_")
+    std.text.push_hex_u64(mut s, pid.to_u64(), 4)
+    s.push("#SLOT")
+    std.text.push_u64(mut s, slot.to_u64())
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Axis scaling (range / deadzone / saturation) — exact overflow-free `i64`
+// ---------------------------------------------------------------------------
+
+/// Scale a raw joystick axis sample (`[0, 65535]`) through `cfg`'s `range`,
+/// `deadzone` (`0..=10000`), and `saturation` (`0..=10000`) settings.
+priv fn scale_joystick_axis(raw: i32, cfg: AxisConfig) -> i32 {
+    let rmin_raw = JOY_AXIS_RAW_MIN.to_i64()
+    let rmax_raw = JOY_AXIS_RAW_MAX.to_i64()
+    let clamped = raw.to_i64()
+    if clamped < rmin_raw { clamped = rmin_raw }
+    if clamped > rmax_raw { clamped = rmax_raw }
+
+    if cfg.range_min == JOY_AXIS_RAW_MIN
+        && cfg.range_max == JOY_AXIS_RAW_MAX
+        && cfg.deadzone == 0u32
+        && cfg.saturation == DIPROP_MAX_BASIS_POINTS
+    {
+        return clamped.to_i32()
+    }
+
+    let raw_span = rmax_raw - rmin_raw // 65535
+    let signed_num = 2 * (clamped - rmin_raw) - raw_span // [-65535, +65535]
+    let sign: i64 = if signed_num < 0 { -1 } else if signed_num > 0 { 1 } else { 0 }
+    let mag: i64 = if signed_num < 0 { -signed_num } else { signed_num }
+
+    let dz_thresh = (cfg.deadzone.to_i64() * raw_span) / 10_000
+    let sat_thresh = (cfg.saturation.to_i64() * raw_span) / 10_000
+    if sat_thresh < dz_thresh {
+        sat_thresh = dz_thresh
+    }
+
+    let eff_num: i64 = if mag <= dz_thresh {
+        0
+    } else if mag >= sat_thresh {
+        1
+    } else {
+        mag - dz_thresh
+    }
+    let eff_den: i64 = if mag <= dz_thresh || mag >= sat_thresh {
+        1
+    } else {
+        sat_thresh - dz_thresh
+    }
+
+    let omin = cfg.range_min.to_i64()
+    let omax = cfg.range_max.to_i64()
+    let center2 = omin + omax
+    let ospan = omax - omin
+    let scaled = (ospan * eff_num + eff_den / 2) / eff_den
+    let out2 = center2 + sign * scaled
+    let out = out2 / 2
+    if out < omin { out = omin }
+    if out > omax { out = omax }
+    out.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Canonical device metadata & object descriptors
+// ---------------------------------------------------------------------------
+
+priv fn build_device_instance(state: DInputState, target: DeviceTarget, is_wide: bool) -> DiDeviceInstance {
+    let sz = if is_wide { DIDEVICEINSTANCEW_SIZE } else { DIDEVICEINSTANCEA_SIZE }
+    match target {
+        .Mouse => DiDeviceInstance {
+            dw_size: sz
+            guid_instance: guid_sys_mouse()
+            guid_product: guid_sys_mouse()
+            dw_dev_type: DI8DEVTYPE_MOUSE | (DI8DEVTYPEMOUSE_TRADITIONAL << 8)
+            instance_name: "Mouse"
+            product_name: "Mouse"
+            guid_ff_driver: port_bytes.Guid.nil()
+            usage_page: 0x01u16
+            usage: 0x02u16
+        }
+        .Keyboard => DiDeviceInstance {
+            dw_size: sz
+            guid_instance: guid_sys_keyboard()
+            guid_product: guid_sys_keyboard()
+            dw_dev_type: DI8DEVTYPE_KEYBOARD | (DI8DEVTYPEKEYBOARD_PCENH << 8)
+            instance_name: "Keyboard"
+            product_name: "Keyboard"
+            guid_ff_driver: port_bytes.Guid.nil()
+            usage_page: 0x01u16
+            usage: 0x06u16
+        }
+        .Joystick { slot, .. } => {
+            let s = slot.to_u64()
+            let vid = state.joysticks[s].vid
+            let pid = state.joysticks[s].pid
+            let name = state.joysticks[s].name.clone()
+            let inst_guid = joystick_instance_guid(slot) ?? port_bytes.Guid.nil()
+            DiDeviceInstance {
+                dw_size: sz
+                guid_instance: inst_guid
+                guid_product: joystick_product_guid(vid, pid)
+                dw_dev_type: DI8DEVTYPE_JOYSTICK | (DI8DEVTYPEJOYSTICK_STANDARD << 8) | DI8DEVTYPE_HID
+                instance_name: name.clone()
+                product_name: move name
+                guid_ff_driver: port_bytes.Guid.nil()
+                usage_page: 0x01u16
+                usage: 0x04u16
+            }
+        }
+    }
+}
+
+priv fn canonical_object_count(target: DeviceTarget) -> u32 {
+    match target {
+        .Mouse => MOUSE_OBJ_COUNT
+        .Keyboard => KEY_OBJ_COUNT
+        .Joystick { .. } => JOY_OBJ_COUNT
+    }
+}
+
+priv fn canonical_object(target: DeviceTarget, axis_mode: u32, idx: u32) -> CanonicalObject {
+    let axis_flag = if axis_mode == DIPROPAXISMODE_ABS { DIDFT_ABSAXIS } else { DIDFT_RELAXIS }
+    match target {
+        .Keyboard => {
+            let label: str = "Key "
+            label.push(format_u32_str(idx))
+            CanonicalObject {
+                guid: guid_key()
+                dw_type: DIDFT_PSHBUTTON | didft_make_instance(idx)
+                native_ofs: idx
+                size: 1u8
+                usage_page: 0x07u16
+                usage: (idx & 0xFFFFu32).to_u16()
+                name: move label
+            }
+        }
+        .Mouse => {
+            if idx == 0u32 {
+                CanonicalObject {
+                    guid: guid_x_axis(), dw_type: axis_flag | didft_make_instance(0u32)
+                    native_ofs: 0u32, size: 4u8, usage_page: 0x01u16, usage: 0x30u16, name: "X-axis"
+                }
+            } else if idx == 1u32 {
+                CanonicalObject {
+                    guid: guid_y_axis(), dw_type: axis_flag | didft_make_instance(1u32)
+                    native_ofs: 4u32, size: 4u8, usage_page: 0x01u16, usage: 0x31u16, name: "Y-axis"
+                }
+            } else if idx == 2u32 {
+                CanonicalObject {
+                    guid: guid_z_axis(), dw_type: axis_flag | didft_make_instance(2u32)
+                    native_ofs: 8u32, size: 4u8, usage_page: 0x01u16, usage: 0x38u16, name: "Wheel"
+                }
+            } else {
+                let b = idx - MOUSE_OBJ_BTN_BASE
+                let label: str = "Button "
+                label.push(format_u32_str(b))
+                CanonicalObject {
+                    guid: guid_button()
+                    dw_type: DIDFT_PSHBUTTON | didft_make_instance(b)
+                    native_ofs: 12u32 + b
+                    size: 1u8
+                    usage_page: 0x09u16
+                    usage: (b + 1u32).to_u16()
+                    name: move label
+                }
+            }
+        }
+        .Joystick { .. } => {
+            if idx < JOY_OBJ_POV_BASE {
+                let (g, usage, label) = match idx {
+                    0u32 => (guid_x_axis(), 0x30u16, "X Axis")
+                    1u32 => (guid_y_axis(), 0x31u16, "Y Axis")
+                    2u32 => (guid_z_axis(), 0x32u16, "Z Axis")
+                    3u32 => (guid_rx_axis(), 0x33u16, "X Rotation")
+                    4u32 => (guid_ry_axis(), 0x34u16, "Y Rotation")
+                    5u32 => (guid_rz_axis(), 0x35u16, "Z Rotation")
+                    6u32 => (guid_slider(), 0x36u16, "Slider 0")
+                    _ => (guid_slider(), 0x36u16, "Slider 1")
+                }
+                CanonicalObject {
+                    guid: g
+                    dw_type: axis_flag | didft_make_instance(idx)
+                    native_ofs: idx * 4u32
+                    size: 4u8
+                    usage_page: 0x01u16
+                    usage
+                    name: label
+                }
+            } else if idx < JOY_OBJ_BTN_BASE {
+                let p = idx - JOY_OBJ_POV_BASE
+                let label: str = "Hat Switch "
+                label.push(format_u32_str(p))
+                CanonicalObject {
+                    guid: guid_pov()
+                    dw_type: DIDFT_POV | didft_make_instance(p)
+                    native_ofs: 32u32 + p * 4u32
+                    size: 4u8
+                    usage_page: 0x01u16
+                    usage: 0x39u16
+                    name: move label
+                }
+            } else {
+                let b = idx - JOY_OBJ_BTN_BASE
+                let label: str = "Button "
+                label.push(format_u32_str(b))
+                CanonicalObject {
+                    guid: guid_button()
+                    dw_type: DIDFT_PSHBUTTON | didft_make_instance(b)
+                    native_ofs: 48u32 + b
+                    size: 1u8
+                    usage_page: 0x09u16
+                    usage: (b + 1u32).to_u16()
+                    name: move label
+                }
+            }
+        }
+    }
+}
+
+priv fn find_bound_offset(bindings: [FormatBinding], obj_idx: u32) -> Option<u32> {
+    for i in 0u64..bindings.len() {
+        if bindings[i].obj_idx == obj_idx {
+            return .Some(bindings[i].dst_ofs)
+        }
+    }
+    .None
+}
+
+priv fn resolve_device_object(dev: DeviceSlot, dw_obj: u32, dw_how: u32) -> Option<u32> {
+    let count = canonical_object_count(dev.target)
+    if dw_how == DIPH_BYOFFSET {
+        if !dev.format_set {
+            return .None
+        }
+        for i in 0u64..dev.bindings.len() {
+            if dev.bindings[i].dst_ofs == dw_obj {
+                return .Some(dev.bindings[i].obj_idx)
+            }
+        }
+        return .None
+    }
+    if dw_how == DIPH_BYID {
+        let req_type = didft_get_type(dw_obj)
+        let req_inst = didft_get_instance(dw_obj)
+        let any_inst = req_inst == 0xFFFFu32
+        for i in 0u32..count {
+            let obj = canonical_object(dev.target, dev.axis_mode, i)
+            let obj_type = didft_get_type(obj.dw_type)
+            let obj_inst = didft_get_instance(obj.dw_type)
+            let type_ok = req_type == 0u32 || (req_type & obj_type) != 0u32
+            let inst_ok = any_inst || req_inst == obj_inst
+            if type_ok && inst_ok {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    if dw_how == DIPH_BYUSAGE {
+        let req_usage = (dw_obj & 0xFFFFu32).to_u16()
+        let req_page = ((dw_obj >> 16) & 0xFFFFu32).to_u16()
+        for i in 0u32..count {
+            let obj = canonical_object(dev.target, dev.axis_mode, i)
+            if obj.usage_page == req_page && obj.usage == req_usage {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn enqueue_if_bound(mut state: DInputState, dev_idx: u64, obj_idx: u32, data: u32) {
+    if state.devices[dev_idx].ring.cap == 0u32 {
+        return
+    }
+    let .Some(ofs) = find_bound_offset(state.devices[dev_idx].bindings.view_of(), obj_idx) else {
+        return
+    }
+    let seq = alloc_sequence(mut state)
+    let ts = state.clock_ms
+    state.devices[dev_idx].ring.push(DiDeviceObjectData {
+        dw_ofs: ofs
+        dw_data: data
+        dw_time_stamp: ts
+        dw_sequence: seq
+        u_app_data: 0u64
+    })
+}
+
+priv fn is_joystick_still_attached(state: DInputState, slot: u32, conn_gen: u32) -> bool {
+    let s = slot.to_u64()
+    if s >= state.joysticks.len() {
+        return false
+    }
+    state.joysticks[s].connected && state.joysticks[s].conn_gen == conn_gen
+}
+
+// ---------------------------------------------------------------------------
+// Host-side input mutation API
+// ---------------------------------------------------------------------------
+
+/// Update virtual keyboard DIK key `dik` (`0..256`), enqueueing buffered events
+/// into every acquired keyboard device when the key state changes.
+pub fn DInputState.set_key(mut state: DInputState, dik: u8, pressed: bool) {
+    let idx = dik.to_u64()
+    let next = if pressed { 0x80u8 } else { 0u8 }
+    if state.keys[idx] == next {
+        return
+    }
+    state.keys[idx] = next
+    let n = state.devices.len()
+    for i in 0u64..n {
+        if state.devices[i].alive && state.devices[i].acquired && state.devices[i].target is .Keyboard {
+            enqueue_if_bound(mut state, i, dik.to_u32(), next.to_u32())
+        }
+    }
+}
+
+/// Push a relative mouse delta `(dx, dy, dz)` (saturating `i32`), updating
+/// absolute coordinates, accumulating relative deltas on every acquired mouse
+/// device, and enqueueing buffered events for non-zero axes.
+pub fn DInputState.push_mouse_delta(mut state: DInputState, dx: i32, dy: i32, dz: i32) {
+    if dx == 0 && dy == 0 && dz == 0 {
+        return
+    }
+    state.mouse.abs_x = sat_add_i32(state.mouse.abs_x, dx)
+    state.mouse.abs_y = sat_add_i32(state.mouse.abs_y, dy)
+    state.mouse.abs_z = sat_add_i32(state.mouse.abs_z, dz)
+    let ax = state.mouse.abs_x.cast_unsigned()
+    let ay = state.mouse.abs_y.cast_unsigned()
+    let az = state.mouse.abs_z.cast_unsigned()
+    let n = state.devices.len()
+    for i in 0u64..n {
+        if state.devices[i].alive && state.devices[i].acquired && state.devices[i].target is .Mouse {
+            state.devices[i].rel_dx = sat_add_i32(state.devices[i].rel_dx, dx)
+            state.devices[i].rel_dy = sat_add_i32(state.devices[i].rel_dy, dy)
+            state.devices[i].rel_dz = sat_add_i32(state.devices[i].rel_dz, dz)
+            let is_abs = state.devices[i].axis_mode == DIPROPAXISMODE_ABS
+            if dx != 0 {
+                enqueue_if_bound(mut state, i, 0u32, if is_abs { ax } else { dx.cast_unsigned() })
+            }
+            if dy != 0 {
+                enqueue_if_bound(mut state, i, 1u32, if is_abs { ay } else { dy.cast_unsigned() })
+            }
+            if dz != 0 {
+                enqueue_if_bound(mut state, i, 2u32, if is_abs { az } else { dz.cast_unsigned() })
+            }
+        }
+    }
+}
+
+/// Update virtual mouse button `button` (`0..8`); out-of-range indices are ignored.
+pub fn DInputState.set_mouse_button(mut state: DInputState, button: u8, pressed: bool) {
+    let idx = button.to_u64()
+    if idx >= MOUSE_BUTTON_COUNT {
+        return
+    }
+    let next = if pressed { 0x80u8 } else { 0u8 }
+    if state.mouse.buttons[idx] == next {
+        return
+    }
+    state.mouse.buttons[idx] = next
+    let obj_idx = MOUSE_OBJ_BTN_BASE + button.to_u32()
+    let n = state.devices.len()
+    for i in 0u64..n {
+        if state.devices[i].alive && state.devices[i].acquired && state.devices[i].target is .Mouse {
+            enqueue_if_bound(mut state, i, obj_idx, next.to_u32())
+        }
+    }
+}
+
+/// Connect (or replace) a virtual joystick in `slot` (`0..16`). Returns its
+/// deterministic `guidInstance`, or `.None` if `slot >= MAX_JOYSTICKS`.
+pub fn DInputState.connect_joystick(
+    mut state: DInputState,
+    slot: u32,
+    vid: u16,
+    pid: u16,
+    name: str,
+) -> Option<port_bytes.Guid> {
+    let .Some(guid) = joystick_instance_guid(slot) else { return .None }
+    let s = slot.to_u64()
+    let new_gen = next_gen(state.joysticks[s].conn_gen)
+    if state.joysticks[s].connected {
+        mark_joystick_input_lost(mut state, slot)
+    }
+    state.joysticks[s] = VirtualJoystick {
+        connected: true
+        conn_gen: new_gen
+        vid
+        pid
+        name: name.clone()
+        axes: [JOY_AXIS_RAW_CENTER; 8]
+        buttons: [0u8; 128]
+        povs: [POV_CENTERED; 4]
+    }
+    .Some(guid)
+}
+
+priv fn mark_joystick_input_lost(mut state: DInputState, slot: u32) {
+    let n = state.devices.len()
+    for i in 0u64..n {
+        if !state.devices[i].alive {
+            continue
+        }
+        if state.devices[i].target is .Joystick { slot: dev_slot, .. } && dev_slot == slot {
+            if state.devices[i].acquired {
+                state.devices[i].acquired = false
+                state.devices[i].input_lost = true
+            }
+        }
+    }
+}
+
+/// Disconnect virtual joystick `slot` (`0..16`), marking any acquired devices
+/// referencing it as `DIERR_INPUTLOST`. Returns `false` if not connected.
+pub fn DInputState.disconnect_joystick(mut state: DInputState, slot: u32) -> bool {
+    if slot >= MAX_JOYSTICKS {
+        return false
+    }
+    let s = slot.to_u64()
+    if !state.joysticks[s].connected {
+        return false
+    }
+    state.joysticks[s].connected = false
+    state.joysticks[s].conn_gen = next_gen(state.joysticks[s].conn_gen)
+    mark_joystick_input_lost(mut state, slot)
+    true
+}
+
+/// Apply a new raw `JoystickInput` snapshot to connected virtual joystick `slot`,
+/// enqueueing buffered events for every changed axis (post-scaling), POV, or
+/// button into every acquired device targeting that joystick.
+pub fn DInputState.update_joystick(mut state: DInputState, slot: u32, input: JoystickInput) -> bool {
+    if slot >= MAX_JOYSTICKS {
+        return false
+    }
+    let s = slot.to_u64()
+    if !state.joysticks[s].connected {
+        return false
+    }
+    let cur_gen = state.joysticks[s].conn_gen
+    let new_axes: [i32; 8] = [JOY_AXIS_RAW_CENTER; 8]
+    for a in 0u64..JOY_AXIS_COUNT {
+        let v = input.axes[a]
+        if v < JOY_AXIS_RAW_MIN { v = JOY_AXIS_RAW_MIN }
+        if v > JOY_AXIS_RAW_MAX { v = JOY_AXIS_RAW_MAX }
+        new_axes[a] = v
+    }
+    let new_buttons: [u8; 128] = [0u8; 128]
+    for b in 0u64..JOY_BUTTON_COUNT {
+        new_buttons[b] = if input.buttons[b] != 0u8 { 0x80u8 } else { 0u8 }
+    }
+    let old_axes = state.joysticks[s].axes
+    let old_povs = state.joysticks[s].povs
+    let old_buttons = state.joysticks[s].buttons
+    state.joysticks[s].axes = new_axes
+    state.joysticks[s].povs = input.povs
+    state.joysticks[s].buttons = new_buttons
+
+    let n = state.devices.len()
+    for i in 0u64..n {
+        if !state.devices[i].alive || !state.devices[i].acquired || state.devices[i].ring.cap == 0u32 {
+            continue
+        }
+        let matches = match state.devices[i].target {
+            .Joystick { slot: ds, conn_gen: dg } => ds == slot && dg == cur_gen
+            _ => false
+        }
+        if !matches {
+            continue
+        }
+        for a in 0u64..JOY_AXIS_COUNT {
+            let cfg = state.devices[i].axis_cfg[a]
+            let prev_s = scale_joystick_axis(old_axes[a], cfg)
+            let next_s = scale_joystick_axis(new_axes[a], cfg)
+            if prev_s != next_s {
+                enqueue_if_bound(mut state, i, a.to_u32(), next_s.cast_unsigned())
+            }
+        }
+        for p in 0u64..JOY_POV_COUNT {
+            if old_povs[p] != input.povs[p] {
+                enqueue_if_bound(mut state, i, JOY_OBJ_POV_BASE + p.to_u32(), input.povs[p])
+            }
+        }
+        for b in 0u64..JOY_BUTTON_COUNT {
+            if old_buttons[b] != new_buttons[b] {
+                enqueue_if_bound(mut state, i, JOY_OBJ_BTN_BASE + b.to_u32(), new_buttons[b].to_u32())
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// DLL exports (`DirectInput8Create`, `DllCanUnloadNow`, `DllGetClassObject`)
+// ---------------------------------------------------------------------------
+
+priv fn check_di_version(version: u32) -> i32 {
+    if version == DIRECTINPUT_VERSION {
+        DI_OK
+    } else if version > DIRECTINPUT_VERSION {
+        DIERR_OLDDIRECTINPUTVERSION
+    } else {
+        DIERR_BETADIRECTINPUTVERSION
+    }
+}
+
+/// `DirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter)`.
+pub fn DInputState.direct_input8_create(
+    mut state: DInputState,
+    _hinst: u64,
+    version: u32,
+    riid_va: u64,
+    ppv_va: u64,
+    punk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    if !write_u64_safe(ppv_va, 0u64) {
+        return win32_abi_core.E_POINTER
+    }
+    if state.destroyed {
+        return DIERR_NOTINITIALIZED
+    }
+    if punk_outer != 0 {
+        return win32_abi_core.CLASS_E_NOAGGREGATION
+    }
+    let ver_hr = check_di_version(version)
+    if ver_hr != DI_OK {
+        return ver_hr
+    }
+    let .Ok(iid) = (try read_guid_guest(riid_va)) else {
+        return DIERR_INVALIDPARAM
+    }
+    let is_wide = if iid == iid_idirectinput8_a() {
+        false
+    } else if iid == iid_idirectinput8_w() {
+        true
+    } else {
+        return DIERR_NOINTERFACE
+    }
+    if !ensure_vtable_page(mut state) {
+        return DIERR_OUTOFMEMORY
+    }
+    let .Some(obj_va) = alloc_com_header_va(mut state) else {
+        return DIERR_OUTOFMEMORY
+    }
+    let (slot_idx, gen) = if state.free_instances.try_pop() is .Some(reused) {
+        let g = state.instances[reused.to_u64()].gen
+        (reused, g)
+    } else {
+        let idx = state.instances.len().to_u32()
+        state.instances.push(DiInstanceSlot {
+            alive: false, gen: 1u32, refcount: 0, primary_is_wide: is_wide, va_a: 0, va_w: 0
+        })
+        (idx, 1u32)
+    }
+    let vtbl_va = if is_wide { state.vtable_va_di8w() } else { state.vtable_va_di8a() }
+    let kind = if is_wide { COM_KIND_DI8W } else { COM_KIND_DI8A }
+    if !write_com_header(obj_va, vtbl_va, kind, slot_idx, gen) {
+        retire_com_header(mut state, obj_va)
+        return DIERR_OUTOFMEMORY
+    }
+    let idx_u64 = slot_idx.to_u64()
+    state.instances[idx_u64] = DiInstanceSlot {
+        alive: true
+        gen
+        refcount: 1u32
+        primary_is_wide: is_wide
+        va_a: if is_wide { 0 } else { obj_va }
+        va_w: if is_wide { obj_va } else { 0 }
+    }
+    state.va_to_handle.insert(obj_va, ComHandle { is_device: false, is_wide, slot_idx, gen })
+    state.live_objects += 1u32
+    let _ = write_u64_safe(ppv_va, obj_va)
+    DI_OK
+}
+
+/// `DllCanUnloadNow()`: `S_OK` when no COM objects are live, else `S_FALSE`.
+pub fn DInputState.dll_can_unload_now(state: DInputState) -> i32 {
+    if state.live_objects == 0u32 { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE }
+}
+
+/// `DllGetClassObject(rclsid, riid, ppv)`: honest `CLASS_E_CLASSNOTAVAILABLE`.
+pub fn DInputState.dll_get_class_object(
+    _state: DInputState,
+    _rclsid_va: u64,
+    _riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va != 0 {
+        let _ = write_u64_safe(ppv_va, 0u64)
+    }
+    win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+}
+
+// ---------------------------------------------------------------------------
+// `IUnknown` (slots 0..2)
+// ---------------------------------------------------------------------------
+
+/// `IUnknown::QueryInterface(this, riid, ppvObject)`.
+pub fn DInputState.query_interface(
+    mut state: DInputState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    if !write_u64_safe(ppv_va, 0u64) {
+        return win32_abi_core.E_POINTER
+    }
+    let .Some(h) = resolve_handle(state, this_va) else {
+        return DIERR_INVALIDPARAM
+    }
+    let .Ok(iid) = (try read_guid_guest(riid_va)) else {
+        return DIERR_INVALIDPARAM
+    }
+    let idx = h.slot_idx.to_u64()
+    if !h.is_device {
+        let want_wide = if iid == iid_iunknown() {
+            state.instances[idx].primary_is_wide
+        } else if iid == iid_idirectinput8_a() {
+            false
+        } else if iid == iid_idirectinput8_w() {
+            true
+        } else {
+            return DIERR_NOINTERFACE
+        }
+        let out_va = if want_wide { state.instances[idx].va_w } else { state.instances[idx].va_a }
+        if out_va == 0 {
+            let .Some(fresh) = alloc_com_header_va(mut state) else { return DIERR_OUTOFMEMORY }
+            let vtbl = if want_wide { state.vtable_va_di8w() } else { state.vtable_va_di8a() }
+            let kind = if want_wide { COM_KIND_DI8W } else { COM_KIND_DI8A }
+            if !write_com_header(fresh, vtbl, kind, h.slot_idx, h.gen) {
+                retire_com_header(mut state, fresh)
+                return DIERR_OUTOFMEMORY
+            }
+            if want_wide { state.instances[idx].va_w = fresh } else { state.instances[idx].va_a = fresh }
+            state.va_to_handle.insert(fresh, ComHandle {
+                is_device: false, is_wide: want_wide, slot_idx: h.slot_idx, gen: h.gen
+            })
+            out_va = fresh
+        }
+        if state.instances[idx].refcount < std.u32.MAX {
+            state.instances[idx].refcount += 1u32
+        }
+        let _ = write_u64_safe(ppv_va, out_va)
+        return DI_OK
+    }
+
+    let want_wide = if iid == iid_iunknown() {
+        state.devices[idx].primary_is_wide
+    } else if iid == iid_idirectinputdevice8_a() {
+        false
+    } else if iid == iid_idirectinputdevice8_w() {
+        true
+    } else {
+        return DIERR_NOINTERFACE
+    }
+    let out_va = if want_wide { state.devices[idx].va_w } else { state.devices[idx].va_a }
+    if out_va == 0 {
+        let .Some(fresh) = alloc_com_header_va(mut state) else { return DIERR_OUTOFMEMORY }
+        let vtbl = if want_wide { state.vtable_va_dev8w() } else { state.vtable_va_dev8a() }
+        let kind = if want_wide { COM_KIND_DEV8W } else { COM_KIND_DEV8A }
+        if !write_com_header(fresh, vtbl, kind, h.slot_idx, h.gen) {
+            retire_com_header(mut state, fresh)
+            return DIERR_OUTOFMEMORY
+        }
+        if want_wide { state.devices[idx].va_w = fresh } else { state.devices[idx].va_a = fresh }
+        state.va_to_handle.insert(fresh, ComHandle {
+            is_device: true, is_wide: want_wide, slot_idx: h.slot_idx, gen: h.gen
+        })
+        out_va = fresh
+    }
+    if state.devices[idx].refcount < std.u32.MAX {
+        state.devices[idx].refcount += 1u32
+    }
+    let _ = write_u64_safe(ppv_va, out_va)
+    DI_OK
+}
+
+/// `IUnknown::AddRef(this)`. Returns `0` for a stale or invalid COM pointer.
+pub fn DInputState.add_ref(mut state: DInputState, this_va: u64) -> u32 {
+    let .Some(h) = resolve_handle(state, this_va) else { return 0u32 }
+    let idx = h.slot_idx.to_u64()
+    if h.is_device {
+        if state.devices[idx].refcount < std.u32.MAX {
+            state.devices[idx].refcount += 1u32
+        }
+        state.devices[idx].refcount
+    } else {
+        if state.instances[idx].refcount < std.u32.MAX {
+            state.instances[idx].refcount += 1u32
+        }
+        state.instances[idx].refcount
+    }
+}
+
+/// `IUnknown::Release(this)`. Returns `0` when destroyed or when `this_va` is stale/invalid.
+pub fn DInputState.release(mut state: DInputState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_handle(state, this_va) else { return 0u32 }
+    let idx = h.slot_idx.to_u64()
+    if h.is_device {
+        if state.devices[idx].refcount > 1u32 {
+            state.devices[idx].refcount -= 1u32
+            return state.devices[idx].refcount
+        }
+        let va_a = state.devices[idx].va_a
+        let va_w = state.devices[idx].va_w
+        let ng = next_gen(state.devices[idx].gen)
+        state.devices[idx] = DeviceSlot.empty(ng)
+        retire_com_header(mut state, va_a)
+        retire_com_header(mut state, va_w)
+        state.free_devices.push(h.slot_idx)
+        if state.live_objects > 0u32 {
+            state.live_objects -= 1u32
+        }
+        return 0u32
+    }
+    if state.instances[idx].refcount > 1u32 {
+        state.instances[idx].refcount -= 1u32
+        return state.instances[idx].refcount
+    }
+    let va_a = state.instances[idx].va_a
+    let va_w = state.instances[idx].va_w
+    let ng = next_gen(state.instances[idx].gen)
+    state.instances[idx] = DiInstanceSlot {
+        alive: false, gen: ng, refcount: 0, primary_is_wide: false, va_a: 0, va_w: 0
+    }
+    retire_com_header(mut state, va_a)
+    retire_com_header(mut state, va_w)
+    state.free_instances.push(h.slot_idx)
+    if state.live_objects > 0u32 {
+        state.live_objects -= 1u32
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// `IDirectInput8{A,W}` (slots 3..10)
+// ---------------------------------------------------------------------------
+
+priv fn find_device_target(state: DInputState, g: port_bytes.Guid) -> Option<DeviceTarget> {
+    if g == guid_sys_mouse() {
+        return .Some(.Mouse)
+    }
+    if g == guid_sys_keyboard() {
+        return .Some(.Keyboard)
+    }
+    for s in 0u32..MAX_JOYSTICKS {
+        let su = s.to_u64()
+        if !state.joysticks[su].connected {
+            continue
+        }
+        if g == guid_joystick() {
+            return .Some(.Joystick { slot: s, conn_gen: state.joysticks[su].conn_gen })
+        }
+        if joystick_instance_guid(s) is .Some(ig) && g == ig {
+            return .Some(.Joystick { slot: s, conn_gen: state.joysticks[su].conn_gen })
+        }
+    }
+    .None
+}
+
+/// Slot 3: `IDirectInput8::CreateDevice(this, rguid, lplpDirectInputDevice, pUnkOuter)`.
+pub fn DInputState.create_device(
+    mut state: DInputState,
+    di_va: u64,
+    rguid_va: u64,
+    lplp_dev_va: u64,
+    punk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lplp_dev_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    if !write_u64_safe(lplp_dev_va, 0u64) {
+        return win32_abi_core.E_POINTER
+    }
+    let .Some(h) = resolve_instance(state, di_va) else {
+        return DIERR_INVALIDPARAM
+    }
+    if punk_outer != 0 {
+        return win32_abi_core.CLASS_E_NOAGGREGATION
+    }
+    let .Ok(g) = (try read_guid_guest(rguid_va)) else {
+        return DIERR_INVALIDPARAM
+    }
+    let .Some(target) = find_device_target(state, g) else {
+        return DIERR_DEVICENOTREG
+    }
+    let .Some(obj_va) = alloc_com_header_va(mut state) else {
+        return DIERR_OUTOFMEMORY
+    }
+    let (slot_idx, gen) = if state.free_devices.try_pop() is .Some(reused) {
+        (reused, state.devices[reused.to_u64()].gen)
+    } else {
+        let idx = state.devices.len().to_u32()
+        state.devices.push(DeviceSlot.empty(1u32))
+        (idx, 1u32)
+    }
+    let is_wide = h.is_wide
+    let vtbl_va = if is_wide { state.vtable_va_dev8w() } else { state.vtable_va_dev8a() }
+    let kind = if is_wide { COM_KIND_DEV8W } else { COM_KIND_DEV8A }
+    if !write_com_header(obj_va, vtbl_va, kind, slot_idx, gen) {
+        retire_com_header(mut state, obj_va)
+        return DIERR_OUTOFMEMORY
+    }
+    let axis_cfg: Vec<AxisConfig> = Vec.with_capacity(JOY_AXIS_COUNT)
+    for _ in 0u64..JOY_AXIS_COUNT {
+        axis_cfg.push(AxisConfig.default_joy())
+    }
+    let default_axis_mode = match target {
+        .Mouse => DIPROPAXISMODE_REL
+        _ => DIPROPAXISMODE_ABS
+    }
+    state.devices[slot_idx.to_u64()] = DeviceSlot {
+        alive: true
+        gen
+        refcount: 1u32
+        primary_is_wide: is_wide
+        va_a: if is_wide { 0 } else { obj_va }
+        va_w: if is_wide { obj_va } else { 0 }
+        target
+        acquired: false
+        input_lost: false
+        format_set: false
+        format_data_size: 0u32
+        axis_mode: default_axis_mode
+        coop_hwnd: 0u64
+        coop_flags: DISCL_NONEXCLUSIVE | DISCL_BACKGROUND
+        event_handle: 0u64
+        ff_gain: DIPROP_MAX_BASIS_POINTS
+        rel_dx: 0
+        rel_dy: 0
+        rel_dz: 0
+        axis_cfg: move axis_cfg
+        bindings: Vec.new()
+        ring: EventRing.new()
+    }
+    state.va_to_handle.insert(obj_va, ComHandle { is_device: true, is_wide, slot_idx, gen })
+    state.live_objects += 1u32
+    let _ = write_u64_safe(lplp_dev_va, obj_va)
+    DI_OK
+}
+
+priv fn is_valid_enum_dev_type(dev_type: u32) -> bool {
+    let primary = dev_type & 0xFFu32
+    primary <= DI8DEVCLASS_GAMECTRL || (primary >= DI8DEVTYPE_DEVICE && primary <= DI8DEVTYPE_SUPPLEMENTAL)
+}
+
+priv fn dev_type_matches(filter: u32, actual: u32) -> bool {
+    let f_primary = filter & 0xFFu32
+    let a_primary = actual & 0xFFu32
+    if f_primary == DI8DEVCLASS_ALL {
+        return true
+    }
+    if f_primary == DI8DEVCLASS_DEVICE {
+        return a_primary == DI8DEVTYPE_DEVICE
+    }
+    if f_primary == DI8DEVCLASS_POINTER {
+        return a_primary == DI8DEVTYPE_MOUSE || a_primary == DI8DEVTYPE_SCREENPOINTER
+    }
+    if f_primary == DI8DEVCLASS_KEYBOARD {
+        return a_primary == DI8DEVTYPE_KEYBOARD
+    }
+    if f_primary == DI8DEVCLASS_GAMECTRL {
+        return a_primary >= DI8DEVTYPE_JOYSTICK && a_primary <= DI8DEVTYPE_1STPERSON
+    }
+    if f_primary != a_primary {
+        return false
+    }
+    let f_sub = (filter >> 8) & 0xFFu32
+    f_sub == 0u32 || f_sub == ((actual >> 8) & 0xFFu32)
+}
+
+priv fn emit_enum_device(
+    state: DInputState,
+    target: DeviceTarget,
+    is_wide: bool,
+    filter: u32,
+    cb_va: u64,
+    ref_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, DInputCallback } {
+    let inst = build_device_instance(state, target, is_wide)
+    if !dev_type_matches(filter, inst.dw_dev_type) {
+        return true
+    }
+    let scratch = state.vtable_page_va + SCRATCH_OFF_ENUM_DEV
+    let wrote = if is_wide {
+        (try inst.write_guest_w(scratch)).is_ok()
+    } else {
+        (try inst.write_guest_a(scratch)).is_ok()
+    }
+    if !wrote {
+        return false
+    }
+    DInputCallback.enum_device(cb_va, scratch, ref_va) != DIENUM_STOP
+}
+
+/// Slot 4: `IDirectInput8::EnumDevices(this, dwDevType, lpCallback, pvRef, dwFlags)`.
+pub fn DInputState.enum_devices(
+    state: DInputState,
+    di_va: u64,
+    dev_type: u32,
+    cb_va: u64,
+    ref_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DInputCallback } {
+    let .Some(h) = resolve_instance(state, di_va) else {
+        return DIERR_INVALIDPARAM
+    }
+    if cb_va == 0 || !is_valid_enum_dev_type(dev_type) {
+        return DIERR_INVALIDPARAM
+    }
+    let allowed = DIEDFL_ATTACHEDONLY
+        | DIEDFL_FORCEFEEDBACK
+        | DIEDFL_INCLUDEALIASES
+        | DIEDFL_INCLUDEPHANTOMS
+        | DIEDFL_INCLUDEHIDDEN
+    if (flags & (std.u32.MAX ^ allowed)) != 0u32 {
+        return DIERR_INVALIDPARAM
+    }
+    if (flags & DIEDFL_FORCEFEEDBACK) != 0u32 {
+        return DI_OK
+    }
+    if !emit_enum_device(state, .Mouse, h.is_wide, dev_type, cb_va, ref_va) {
+        return DI_OK
+    }
+    if !emit_enum_device(state, .Keyboard, h.is_wide, dev_type, cb_va, ref_va) {
+        return DI_OK
+    }
+    for s in 0u32..MAX_JOYSTICKS {
+        let su = s.to_u64()
+        if !state.joysticks[su].connected {
+            continue
+        }
+        let target = DeviceTarget.Joystick { slot: s, conn_gen: state.joysticks[su].conn_gen }
+        if !emit_enum_device(state, target, h.is_wide, dev_type, cb_va, ref_va) {
+            return DI_OK
+        }
+    }
+    DI_OK
+}
+
+/// Slot 5: `IDirectInput8::GetDeviceStatus(this, rguidInstance)`.
+pub fn DInputState.get_device_status(
+    state: DInputState,
+    di_va: u64,
+    rguid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(_) = resolve_instance(state, di_va) else {
+        return DIERR_INVALIDPARAM
+    }
+    let .Ok(g) = (try read_guid_guest(rguid_va)) else {
+        return DIERR_INVALIDPARAM
+    }
+    if find_device_target(state, g).is_some() {
+        return DI_OK
+    }
+    if g == guid_joystick() {
+        return DI_NOTATTACHED
+    }
+    for s in 0u32..MAX_JOYSTICKS {
+        if joystick_instance_guid(s) is .Some(ig) && g == ig {
+            return DI_NOTATTACHED
+        }
+    }
+    DIERR_DEVICENOTREG
+}
+
+/// Slot 6: `IDirectInput8::RunControlPanel` (honest `E_NOTIMPL`).
+pub fn DInputState.di_run_control_panel(state: DInputState, di_va: u64, _hwnd: u64, _flags: u32) -> i32 {
+    if resolve_instance(state, di_va).is_none() { return DIERR_INVALIDPARAM }
+    win32_abi_core.E_NOTIMPL
+}
+
+/// Slot 7: `IDirectInput8::Initialize(this, hinst, dwVersion)`.
+pub fn DInputState.di_initialize(state: DInputState, di_va: u64, _hinst: u64, version: u32) -> i32 {
+    if resolve_instance(state, di_va).is_none() { return DIERR_INVALIDPARAM }
+    check_di_version(version)
+}
+
+/// Slot 8: `IDirectInput8::FindDevice(this, rguidClass, ptszName, pguidInstance)`.
+pub fn DInputState.find_device(
+    state: DInputState,
+    di_va: u64,
+    rguid_class_va: u64,
+    name_va: u64,
+    pguid_inst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_instance(state, di_va) else {
+        return DIERR_INVALIDPARAM
+    }
+    let .Ok(class_guid) = (try read_guid_guest(rguid_class_va)) else {
+        return DIERR_INVALIDPARAM
+    }
+    if name_va == 0 || pguid_inst_va == 0 {
+        return DIERR_INVALIDPARAM
+    }
+    let query_res = if h.is_wide {
+        try win32_rt_base.read_wstr_u16_lossy(name_va, MAX_PATH_CHARS)
+    } else {
+        try win32_rt_base.read_cstr_u8_lossy(name_va, MAX_PATH_CHARS)
+    }
+    let .Ok(query) = query_res else {
+        return DIERR_INVALIDPARAM
+    }
+    let any_class = class_guid == port_bytes.Guid.nil() || class_guid == guid_devclass_hidclass()
+    let candidates: Vec<DeviceTarget> = [.Mouse, .Keyboard]
+    for s in 0u32..MAX_JOYSTICKS {
+        let su = s.to_u64()
+        if state.joysticks[su].connected {
+            candidates.push(.Joystick { slot: s, conn_gen: state.joysticks[su].conn_gen })
+        }
+    }
+    for i in 0u64..candidates.len() {
+        let t = candidates[i]
+        let inst = build_device_instance(state, t, h.is_wide)
+        let class_ok = any_class
+            || class_guid == inst.guid_instance
+            || class_guid == inst.guid_product
+            || (t is .Joystick { .. } && class_guid == guid_joystick())
+        if class_ok && (ascii_eq_ignore_case(query, inst.instance_name) || ascii_eq_ignore_case(query, inst.product_name)) {
+            if (try write_guid_guest(pguid_inst_va, inst.guid_instance)).is_ok() {
+                return DI_OK
+            }
+            return DIERR_INVALIDPARAM
+        }
+    }
+    DIERR_OBJECTNOTFOUND
+}
+
+/// Slot 9: `IDirectInput8::EnumDevicesBySemantics` (honest `E_NOTIMPL`).
+pub fn DInputState.enum_devices_by_semantics(
+    state: DInputState,
+    di_va: u64,
+    _user_name_va: u64,
+    _action_fmt_va: u64,
+    _cb_va: u64,
+    _ref_va: u64,
+    _flags: u32,
+) -> i32 {
+    if resolve_instance(state, di_va).is_none() { return DIERR_INVALIDPARAM }
+    win32_abi_core.E_NOTIMPL
+}
+
+/// Slot 10: `IDirectInput8::ConfigureDevices` (honest `E_NOTIMPL`).
+pub fn DInputState.configure_devices(
+    state: DInputState,
+    di_va: u64,
+    _cb_va: u64,
+    _params_va: u64,
+    _flags: u32,
+    _ref_va: u64,
+) -> i32 {
+    if resolve_instance(state, di_va).is_none() { return DIERR_INVALIDPARAM }
+    win32_abi_core.E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// `IDirectInputDevice8{A,W}` (slots 3..31)
+// ---------------------------------------------------------------------------
+
+priv fn check_device_acquired(mut state: DInputState, idx: u64) -> i32 {
+    if state.devices[idx].target is .Joystick { slot, conn_gen } {
+        if !is_joystick_still_attached(state, slot, conn_gen) {
+            if state.devices[idx].acquired || state.devices[idx].input_lost {
+                state.devices[idx].acquired = false
+                state.devices[idx].input_lost = true
+                return DIERR_INPUTLOST
+            }
+        }
+    }
+    if state.devices[idx].input_lost {
+        return DIERR_INPUTLOST
+    }
+    if !state.devices[idx].acquired {
+        return DIERR_NOTACQUIRED
+    }
+    DI_OK
+}
+
+/// Slot 3: `IDirectInputDevice8::GetCapabilities(this, lpDIDevCaps)`.
+pub fn DInputState.get_capabilities(
+    state: DInputState,
+    dev_va: u64,
+    caps_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    if caps_va == 0 { return DIERR_INVALIDPARAM }
+    let .Ok(req_size) = (try port_guest_mem.rd_u32(caps_va)) else { return DIERR_INVALIDPARAM }
+    if req_size != DIDEVCAPS_SIZE && req_size != DIDEVCAPS_DX3_SIZE {
+        return DIERR_INVALIDPARAM
+    }
+    let target = state.devices[h.slot_idx.to_u64()].target
+    let (flags, dev_type, axes, buttons, povs) = match target {
+        .Mouse => (
+            DIDC_ATTACHED | DIDC_EMULATED,
+            DI8DEVTYPE_MOUSE | (DI8DEVTYPEMOUSE_TRADITIONAL << 8),
+            3u32,
+            8u32,
+            0u32,
+        )
+        .Keyboard => (
+            DIDC_ATTACHED | DIDC_EMULATED,
+            DI8DEVTYPE_KEYBOARD | (DI8DEVTYPEKEYBOARD_PCENH << 8),
+            0u32,
+            256u32,
+            0u32,
+        )
+        .Joystick { slot, conn_gen } => {
+            let attached = if is_joystick_still_attached(state, slot, conn_gen) { DIDC_ATTACHED } else { 0u32 }
+            (
+                attached | DIDC_EMULATED,
+                DI8DEVTYPE_JOYSTICK | (DI8DEVTYPEJOYSTICK_STANDARD << 8) | DI8DEVTYPE_HID,
+                JOY_AXIS_COUNT.to_u32(),
+                JOY_BUTTON_COUNT.to_u32(),
+                JOY_POV_COUNT.to_u32(),
+            )
+        }
+    }
+    let caps = DiDevCaps {
+        dw_size: req_size
+        dw_flags: flags
+        dw_dev_type: dev_type
+        dw_axes: axes
+        dw_buttons: buttons
+        dw_povs: povs
+    }
+    if (try caps.write_guest(caps_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+}
+
+priv fn build_object_instance(dev: DeviceSlot, obj_idx: u32, sz: u32) -> DiDeviceObjectInstance {
+    let co = canonical_object(dev.target, dev.axis_mode, obj_idx)
+    let ofs = if dev.format_set {
+        find_bound_offset(dev.bindings.view_of(), obj_idx) ?? co.native_ofs
+    } else {
+        co.native_ofs
+    }
+    DiDeviceObjectInstance {
+        dw_size: sz
+        guid_type: co.guid
+        dw_ofs: ofs
+        dw_type: co.dw_type
+        dw_flags: 0u32
+        name: move co.name
+        ff_max_force: 0u32
+        ff_force_resolution: 0u32
+        collection_number: 0u16
+        designator_index: 0u16
+        usage_page: co.usage_page
+        usage: co.usage
+        dimension: 0u32
+        exponent: 0u16
+        report_id: 0u16
+    }
+}
+
+/// Slot 4: `IDirectInputDevice8::EnumObjects(this, lpCallback, pvRef, dwFlags)`.
+pub fn DInputState.enum_objects(
+    state: DInputState,
+    dev_va: u64,
+    cb_va: u64,
+    ref_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DInputCallback } {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    if cb_va == 0 { return DIERR_INVALIDPARAM }
+    let idx = h.slot_idx.to_u64()
+    let count = canonical_object_count(state.devices[idx].target)
+    let type_mask = didft_get_type(flags)
+    let sz = if h.is_wide { DIDEVICEOBJECTINSTANCEW_SIZE } else { DIDEVICEOBJECTINSTANCEA_SIZE }
+    let scratch = state.vtable_page_va + SCRATCH_OFF_ENUM_OBJ
+    for i in 0u32..count {
+        let co = canonical_object(state.devices[idx].target, state.devices[idx].axis_mode, i)
+        if type_mask != DIDFT_ALL && (didft_get_type(co.dw_type) & type_mask) == 0u32 {
+            continue
+        }
+        let oi = build_object_instance(state.devices[idx], i, sz)
+        let wrote = if h.is_wide {
+            (try oi.write_guest_w(scratch)).is_ok()
+        } else {
+            (try oi.write_guest_a(scratch)).is_ok()
+        }
+        if !wrote {
+            return DI_OK
+        }
+        if DInputCallback.enum_object(cb_va, scratch, ref_va) == DIENUM_STOP {
+            return DI_OK
+        }
+    }
+    DI_OK
+}
+
+priv fn read_and_check_prop_header(pdiph_va: u64) -> Option<DiPropHeader> needs { port_guest_mem.GuestMemSys } {
+    let .Ok(hdr) = (try DiPropHeader.read_guest(pdiph_va)) else { return .None }
+    if hdr.dw_header_size != DIPROPHEADER_SIZE || hdr.dw_how > DIPH_BYUSAGE {
+        return .None
+    }
+    if hdr.dw_how == DIPH_DEVICE && hdr.dw_obj != 0u32 {
+        return .None
+    }
+    .Some(hdr)
+}
+
+/// Slot 5: `IDirectInputDevice8::GetProperty(this, rguidProp, pdiph)`.
+pub fn DInputState.get_property(
+    state: DInputState,
+    dev_va: u64,
+    rguid_prop: u64,
+    pdiph_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    let .Some(hdr) = read_and_check_prop_header(pdiph_va) else { return DIERR_INVALIDPARAM }
+    let idx = h.slot_idx.to_u64()
+    let target = state.devices[idx].target
+
+    if rguid_prop == DIPROP_BUFFERSIZE {
+        if hdr.dw_how != DIPH_DEVICE || hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        let prop = DiPropDword { diph: hdr, dw_data: state.devices[idx].ring.cap }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    if rguid_prop == DIPROP_AXISMODE {
+        if hdr.dw_how != DIPH_DEVICE || hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        let prop = DiPropDword { diph: hdr, dw_data: state.devices[idx].axis_mode }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    if rguid_prop == DIPROP_GRANULARITY {
+        if hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        if hdr.dw_how != DIPH_DEVICE && resolve_device_object(state.devices[idx], hdr.dw_obj, hdr.dw_how).is_none() {
+            return DIERR_OBJECTNOTFOUND
+        }
+        let prop = DiPropDword { diph: hdr, dw_data: 1u32 }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    if rguid_prop == DIPROP_FFGAIN {
+        if hdr.dw_how != DIPH_DEVICE || hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        let prop = DiPropDword { diph: hdr, dw_data: state.devices[idx].ff_gain }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    if rguid_prop == DIPROP_RANGE {
+        if hdr.dw_size != DIPROPRANGE_SIZE { return DIERR_INVALIDPARAM }
+        let .Joystick { .. } = target else {
+            return DIERR_UNSUPPORTED
+        }
+        let axis_idx: u64 = if hdr.dw_how == DIPH_DEVICE {
+            return DIERR_INVALIDPARAM
+        } else {
+            let .Some(oi) = resolve_device_object(state.devices[idx], hdr.dw_obj, hdr.dw_how) else {
+                return DIERR_OBJECTNOTFOUND
+            }
+            if oi >= JOY_OBJ_POV_BASE { return DIERR_UNSUPPORTED }
+            oi.to_u64()
+        }
+        let cfg = state.devices[idx].axis_cfg[axis_idx]
+        let prop = DiPropRange { diph: hdr, l_min: cfg.range_min, l_max: cfg.range_max }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    if rguid_prop == DIPROP_PHYSICALRANGE || rguid_prop == DIPROP_LOGICALRANGE {
+        if hdr.dw_size != DIPROPRANGE_SIZE { return DIERR_INVALIDPARAM }
+        let .Joystick { .. } = target else {
+            return DIERR_UNSUPPORTED
+        }
+        if hdr.dw_how != DIPH_DEVICE {
+            let .Some(oi) = resolve_device_object(state.devices[idx], hdr.dw_obj, hdr.dw_how) else {
+                return DIERR_OBJECTNOTFOUND
+            }
+            if oi >= JOY_OBJ_POV_BASE { return DIERR_UNSUPPORTED }
+        }
+        let prop = DiPropRange { diph: hdr, l_min: JOY_AXIS_RAW_MIN, l_max: JOY_AXIS_RAW_MAX }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    if rguid_prop == DIPROP_DEADZONE || rguid_prop == DIPROP_SATURATION {
+        if hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        let .Joystick { .. } = target else {
+            return DIERR_UNSUPPORTED
+        }
+        let axis_idx: u64 = if hdr.dw_how == DIPH_DEVICE {
+            0u64
+        } else {
+            let .Some(oi) = resolve_device_object(state.devices[idx], hdr.dw_obj, hdr.dw_how) else {
+                return DIERR_OBJECTNOTFOUND
+            }
+            if oi >= JOY_OBJ_POV_BASE { return DIERR_UNSUPPORTED }
+            oi.to_u64()
+        }
+        let cfg = state.devices[idx].axis_cfg[axis_idx]
+        let val = if rguid_prop == DIPROP_DEADZONE { cfg.deadzone } else { cfg.saturation }
+        let prop = DiPropDword { diph: hdr, dw_data: val }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    if rguid_prop == DIPROP_INSTANCENAME || rguid_prop == DIPROP_PRODUCTNAME {
+        if hdr.dw_how != DIPH_DEVICE || hdr.dw_size != DIPROPSTRING_SIZE { return DIERR_INVALIDPARAM }
+        let inst = build_device_instance(state, target, true)
+        let text = if rguid_prop == DIPROP_INSTANCENAME { inst.instance_name } else { inst.product_name }
+        let prop = DiPropString { diph: hdr, wsz: move text }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    if rguid_prop == DIPROP_VIDPID {
+        if hdr.dw_how != DIPH_DEVICE || hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        let .Joystick { slot, .. } = target else { return DIERR_UNSUPPORTED }
+        let su = slot.to_u64()
+        let packed = state.joysticks[su].vid.to_u32() | (state.joysticks[su].pid.to_u32() << 16)
+        let prop = DiPropDword { diph: hdr, dw_data: packed }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    if rguid_prop == DIPROP_JOYSTICKID {
+        if hdr.dw_how != DIPH_DEVICE || hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        let .Joystick { slot, .. } = target else { return DIERR_UNSUPPORTED }
+        let prop = DiPropDword { diph: hdr, dw_data: slot }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    if rguid_prop == DIPROP_GUIDANDPATH {
+        if hdr.dw_how != DIPH_DEVICE || hdr.dw_size != DIPROPGUIDANDPATH_SIZE { return DIERR_INVALIDPARAM }
+        let path: str = match target {
+            .Mouse => "\\\\?\\WIN64PORT#SYSMOUSE"
+            .Keyboard => "\\\\?\\WIN64PORT#SYSKEYBOARD"
+            .Joystick { slot, .. } => {
+                let su = slot.to_u64()
+                format_hid_path(state.joysticks[su].vid, state.joysticks[su].pid, slot)
+            }
+        }
+        let prop = DiPropGuidAndPath {
+            diph: hdr
+            guid_class: guid_devclass_hidclass()
+            wsz_path: move path
+        }
+        return if (try prop.write_guest(pdiph_va)).is_ok() { DI_OK } else { DIERR_INVALIDPARAM }
+    }
+    DIERR_UNSUPPORTED
+}
+
+/// Slot 6: `IDirectInputDevice8::SetProperty(this, rguidProp, pdiph)`.
+pub fn DInputState.set_property(
+    mut state: DInputState,
+    dev_va: u64,
+    rguid_prop: u64,
+    pdiph_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    let .Some(hdr) = read_and_check_prop_header(pdiph_va) else { return DIERR_INVALIDPARAM }
+    let idx = h.slot_idx.to_u64()
+    let target = state.devices[idx].target
+
+    if rguid_prop == DIPROP_BUFFERSIZE {
+        if hdr.dw_how != DIPH_DEVICE || hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        if state.devices[idx].acquired { return DIERR_ACQUIRED }
+        let .Ok(prop) = (try DiPropDword.read_guest(pdiph_va)) else { return DIERR_INVALIDPARAM }
+        let cap = if prop.dw_data > MAX_EVENT_BUFFER_SIZE { MAX_EVENT_BUFFER_SIZE } else { prop.dw_data }
+        state.devices[idx].ring.resize(cap)
+        return DI_OK
+    }
+    if rguid_prop == DIPROP_AXISMODE {
+        if hdr.dw_how != DIPH_DEVICE || hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        if state.devices[idx].acquired { return DIERR_ACQUIRED }
+        let .Ok(prop) = (try DiPropDword.read_guest(pdiph_va)) else { return DIERR_INVALIDPARAM }
+        if prop.dw_data != DIPROPAXISMODE_ABS && prop.dw_data != DIPROPAXISMODE_REL {
+            return DIERR_INVALIDPARAM
+        }
+        state.devices[idx].axis_mode = prop.dw_data
+        return DI_OK
+    }
+    if rguid_prop == DIPROP_RANGE {
+        if hdr.dw_size != DIPROPRANGE_SIZE { return DIERR_INVALIDPARAM }
+        if state.devices[idx].acquired { return DIERR_ACQUIRED }
+        let .Ok(prop) = (try DiPropRange.read_guest(pdiph_va)) else { return DIERR_INVALIDPARAM }
+        if prop.l_min >= prop.l_max { return DIERR_INVALIDPARAM }
+        let .Joystick { .. } = target else { return DIERR_UNSUPPORTED }
+        if hdr.dw_how == DIPH_DEVICE {
+            for a in 0u64..JOY_AXIS_COUNT {
+                state.devices[idx].axis_cfg[a].range_min = prop.l_min
+                state.devices[idx].axis_cfg[a].range_max = prop.l_max
+            }
+            return DI_OK
+        }
+        let .Some(oi) = resolve_device_object(state.devices[idx], hdr.dw_obj, hdr.dw_how) else {
+            return DIERR_OBJECTNOTFOUND
+        }
+        if oi >= JOY_OBJ_POV_BASE { return DIERR_UNSUPPORTED }
+        state.devices[idx].axis_cfg[oi.to_u64()].range_min = prop.l_min
+        state.devices[idx].axis_cfg[oi.to_u64()].range_max = prop.l_max
+        return DI_OK
+    }
+    if rguid_prop == DIPROP_DEADZONE || rguid_prop == DIPROP_SATURATION {
+        if hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        if state.devices[idx].acquired { return DIERR_ACQUIRED }
+        let .Ok(prop) = (try DiPropDword.read_guest(pdiph_va)) else { return DIERR_INVALIDPARAM }
+        if prop.dw_data > DIPROP_MAX_BASIS_POINTS { return DIERR_INVALIDPARAM }
+        let .Joystick { .. } = target else { return DIERR_UNSUPPORTED }
+        let is_dz = rguid_prop == DIPROP_DEADZONE
+        if hdr.dw_how == DIPH_DEVICE {
+            for a in 0u64..JOY_AXIS_COUNT {
+                if is_dz {
+                    state.devices[idx].axis_cfg[a].deadzone = prop.dw_data
+                } else {
+                    state.devices[idx].axis_cfg[a].saturation = prop.dw_data
+                }
+            }
+            return DI_OK
+        }
+        let .Some(oi) = resolve_device_object(state.devices[idx], hdr.dw_obj, hdr.dw_how) else {
+            return DIERR_OBJECTNOTFOUND
+        }
+        if oi >= JOY_OBJ_POV_BASE { return DIERR_UNSUPPORTED }
+        if is_dz {
+            state.devices[idx].axis_cfg[oi.to_u64()].deadzone = prop.dw_data
+        } else {
+            state.devices[idx].axis_cfg[oi.to_u64()].saturation = prop.dw_data
+        }
+        return DI_OK
+    }
+    if rguid_prop == DIPROP_FFGAIN {
+        if hdr.dw_how != DIPH_DEVICE || hdr.dw_size != DIPROPDWORD_SIZE { return DIERR_INVALIDPARAM }
+        let .Ok(prop) = (try DiPropDword.read_guest(pdiph_va)) else { return DIERR_INVALIDPARAM }
+        if prop.dw_data > DIPROP_MAX_BASIS_POINTS { return DIERR_INVALIDPARAM }
+        state.devices[idx].ff_gain = prop.dw_data
+        return DI_PROPNOEFFECT
+    }
+    DIERR_UNSUPPORTED
+}
+
+/// Slot 7: `IDirectInputDevice8::Acquire(this)`.
+pub fn DInputState.acquire(mut state: DInputState, dev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    let idx = h.slot_idx.to_u64()
+    if !state.devices[idx].format_set {
+        return DIERR_INVALIDPARAM
+    }
+    if state.devices[idx].target is .Joystick { slot, .. } {
+        let su = slot.to_u64()
+        if !state.joysticks[su].connected {
+            state.devices[idx].acquired = false
+            state.devices[idx].input_lost = true
+            return DIERR_INPUTLOST
+        }
+        state.devices[idx].target = .Joystick { slot, conn_gen: state.joysticks[su].conn_gen }
+    }
+    if state.devices[idx].acquired {
+        return win32_abi_core.S_FALSE
+    }
+    state.devices[idx].acquired = true
+    state.devices[idx].input_lost = false
+    state.devices[idx].rel_dx = 0
+    state.devices[idx].rel_dy = 0
+    state.devices[idx].rel_dz = 0
+    state.sync_clock()
+    DI_OK
+}
+
+/// Slot 8: `IDirectInputDevice8::Unacquire(this)`.
+pub fn DInputState.unacquire(mut state: DInputState, dev_va: u64) -> i32 {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    let idx = h.slot_idx.to_u64()
+    let was_acquired = state.devices[idx].acquired
+    state.devices[idx].acquired = false
+    state.devices[idx].input_lost = false
+    state.devices[idx].rel_dx = 0
+    state.devices[idx].rel_dy = 0
+    state.devices[idx].rel_dz = 0
+    if was_acquired { DI_OK } else { DI_NOEFFECT }
+}
+
+priv fn store_u32_le_vec(mut out: Vec<u8>, dst: u64, v: u32) {
+    out[dst] = (v & 0xFFu32).to_u8()
+    out[dst + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    out[dst + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    out[dst + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+/// Slot 9: `IDirectInputDevice8::GetDeviceState(this, cbData, lpvData)`.
+pub fn DInputState.get_device_state(
+    mut state: DInputState,
+    dev_va: u64,
+    cb_data: u32,
+    lpv_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    let idx = h.slot_idx.to_u64()
+    let acq_hr = check_device_acquired(mut state, idx)
+    if acq_hr != DI_OK {
+        return acq_hr
+    }
+    if lpv_data == 0 || cb_data != state.devices[idx].format_data_size {
+        return DIERR_INVALIDPARAM
+    }
+    if (try check_guest_span(lpv_data, cb_data.to_u64())).is_err() {
+        return DIERR_INVALIDPARAM
+    }
+    let out = Vec.zeroed_u8(cb_data.to_u64())
+    let target = state.devices[idx].target
+    let is_abs = state.devices[idx].axis_mode == DIPROPAXISMODE_ABS
+    let num_bindings = state.devices[idx].bindings.len()
+    for i in 0u64..num_bindings {
+        let b = state.devices[idx].bindings[i]
+        let dst = b.dst_ofs.to_u64()
+        match target {
+            .Keyboard => {
+                if b.obj_idx < KEY_OBJ_COUNT {
+                    out[dst] = state.keys[b.obj_idx.to_u64()]
+                }
+            }
+            .Mouse => {
+                if b.obj_idx == 0u32 {
+                    let v = if is_abs { state.mouse.abs_x } else { state.devices[idx].rel_dx }
+                    store_u32_le_vec(mut out, dst, v.cast_unsigned())
+                } else if b.obj_idx == 1u32 {
+                    let v = if is_abs { state.mouse.abs_y } else { state.devices[idx].rel_dy }
+                    store_u32_le_vec(mut out, dst, v.cast_unsigned())
+                } else if b.obj_idx == 2u32 {
+                    let v = if is_abs { state.mouse.abs_z } else { state.devices[idx].rel_dz }
+                    store_u32_le_vec(mut out, dst, v.cast_unsigned())
+                } else {
+                    let bi = (b.obj_idx - MOUSE_OBJ_BTN_BASE).to_u64()
+                    if bi < MOUSE_BUTTON_COUNT {
+                        out[dst] = state.mouse.buttons[bi]
+                    }
+                }
+            }
+            .Joystick { slot, .. } => {
+                let su = slot.to_u64()
+                if b.obj_idx < JOY_OBJ_POV_BASE {
+                    let ai = b.obj_idx.to_u64()
+                    let raw = state.joysticks[su].axes[ai]
+                    let scaled = scale_joystick_axis(raw, state.devices[idx].axis_cfg[ai])
+                    store_u32_le_vec(mut out, dst, scaled.cast_unsigned())
+                } else if b.obj_idx < JOY_OBJ_BTN_BASE {
+                    let pi = (b.obj_idx - JOY_OBJ_POV_BASE).to_u64()
+                    store_u32_le_vec(mut out, dst, state.joysticks[su].povs[pi])
+                } else {
+                    let bi = (b.obj_idx - JOY_OBJ_BTN_BASE).to_u64()
+                    if bi < JOY_BUTTON_COUNT {
+                        out[dst] = state.joysticks[su].buttons[bi]
+                    }
+                }
+            }
+        }
+    }
+    if (try port_guest_mem.write_from(lpv_data, out.view_of())).is_err() {
+        return DIERR_INVALIDPARAM
+    }
+    if target is .Mouse && !is_abs {
+        state.devices[idx].rel_dx = 0
+        state.devices[idx].rel_dy = 0
+        state.devices[idx].rel_dz = 0
+    }
+    DI_OK
+}
+
+/// Slot 10: `IDirectInputDevice8::GetDeviceData(this, cbObjectData, rgdod, pdwInOut, dwFlags)`.
+pub fn DInputState.get_device_data(
+    mut state: DInputState,
+    dev_va: u64,
+    cb_object_data: u32,
+    rgdod_va: u64,
+    pdw_in_out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    if cb_object_data != DIDEVICEOBJECTDATA_SIZE {
+        return DIERR_INVALIDPARAM
+    }
+    if pdw_in_out_va == 0 {
+        return DIERR_INVALIDPARAM
+    }
+    if (flags & (std.u32.MAX ^ DIGDD_PEEK)) != 0u32 {
+        return DIERR_INVALIDPARAM
+    }
+    let idx = h.slot_idx.to_u64()
+    let acq_hr = check_device_acquired(mut state, idx)
+    if acq_hr != DI_OK {
+        return acq_hr
+    }
+    let .Ok(requested) = (try port_guest_mem.rd_u32(pdw_in_out_va)) else {
+        return DIERR_INVALIDPARAM
+    }
+    let peek = (flags & DIGDD_PEEK) != 0u32
+    let avail = state.devices[idx].ring.len
+    let count: u32 = if requested == win32_abi_core.INFINITE {
+        if rgdod_va != 0 {
+            return DIERR_INVALIDPARAM
+        }
+        avail
+    } else if requested < avail {
+        requested
+    } else {
+        avail
+    }
+    if rgdod_va != 0 && count > 0u32 {
+        let .Ok(total_bytes) = (try port_bytes.checked_mul_u64(count.to_u64(), DIDEVICEOBJECTDATA_SIZE.to_u64())) else {
+            return DIERR_INVALIDPARAM
+        }
+        if (try check_guest_span(rgdod_va, total_bytes)).is_err() {
+            return DIERR_INVALIDPARAM
+        }
+        let cap_u64 = state.devices[idx].ring.cap.to_u64()
+        let head_u64 = state.devices[idx].ring.head.to_u64()
+        for i in 0u64..count.to_u64() {
+            let slot = (head_u64 + i) % cap_u64
+            let ev = state.devices[idx].ring.items[slot]
+            if (try ev.write_guest(rgdod_va + i * DIDEVICEOBJECTDATA_SIZE.to_u64())).is_err() {
+                return DIERR_INVALIDPARAM
+            }
+        }
+    }
+    if !peek && count > 0u32 {
+        if count == avail {
+            state.devices[idx].ring.clear_items()
+        } else {
+            let cap_u64 = state.devices[idx].ring.cap.to_u64()
+            state.devices[idx].ring.head = ((state.devices[idx].ring.head.to_u64() + count.to_u64()) % cap_u64).to_u32()
+            state.devices[idx].ring.len -= count
+        }
+    }
+    if !write_u32_safe(pdw_in_out_va, count) {
+        return DIERR_INVALIDPARAM
+    }
+    let was_overflowed = state.devices[idx].ring.overflowed
+    if was_overflowed && !peek {
+        state.devices[idx].ring.overflowed = false
+    }
+    if was_overflowed { DI_BUFFEROVERFLOW } else { DI_OK }
+}
+
+@derive(Copy, Eq)
+priv struct ParsedOdf {
+    has_guid: bool
+    guid: port_bytes.Guid
+    dw_ofs: u32
+    dw_type: u32
+}
+
+priv fn match_canonical_object(
+    target: DeviceTarget,
+    axis_mode: u32,
+    entry: ParsedOdf,
+    claimed: [bool],
+    specific_only: bool,
+) -> Option<u32> {
+    let req_inst = didft_get_instance(entry.dw_type)
+    let is_any = req_inst == 0xFFFFu32
+    if specific_only && is_any {
+        return .None
+    }
+    if !specific_only && !is_any {
+        return .None
+    }
+    let req_type = didft_get_type(entry.dw_type)
+    let count = canonical_object_count(target)
+    for i in 0u32..count {
+        if claimed[i.to_u64()] {
+            continue
+        }
+        let co = canonical_object(target, axis_mode, i)
+        if entry.has_guid && co.guid != entry.guid {
+            continue
+        }
+        let obj_type = didft_get_type(co.dw_type)
+        if req_type != DIDFT_ALL && (req_type & obj_type) == 0u32 {
+            continue
+        }
+        if !is_any && didft_get_instance(co.dw_type) != req_inst {
+            continue
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Slot 11: `IDirectInputDevice8::SetDataFormat(this, lpdf)`.
+pub fn DInputState.set_data_format(
+    mut state: DInputState,
+    dev_va: u64,
+    lpdf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    let idx = h.slot_idx.to_u64()
+    if state.devices[idx].acquired {
+        return DIERR_ACQUIRED
+    }
+    let .Ok(df) = (try DiDataFormat.read_guest(lpdf_va)) else {
+        return DIERR_INVALIDPARAM
+    }
+    if df.dw_size != DIDATAFORMAT_SIZE || df.dw_obj_size != DIOBJECTDATAFORMAT_SIZE {
+        return DIERR_INVALIDPARAM
+    }
+    if df.dw_flags != 0u32 && df.dw_flags != DIDF_ABSAXIS && df.dw_flags != DIDF_RELAXIS {
+        return DIERR_INVALIDPARAM
+    }
+    if df.dw_data_size == 0u32 || (df.dw_data_size % 4u32) != 0u32 || df.dw_data_size > MAX_DATA_FORMAT_SIZE {
+        return DIERR_INVALIDPARAM
+    }
+    if df.dw_num_objs > MAX_DATA_FORMAT_OBJS {
+        return DIERR_INVALIDPARAM
+    }
+    if df.dw_num_objs > 0u32 {
+        let .Ok(arr_bytes) = (try port_bytes.checked_mul_u64(df.dw_num_objs.to_u64(), DIOBJECTDATAFORMAT_SIZE.to_u64())) else {
+            return DIERR_INVALIDPARAM
+        }
+        if (try check_guest_span(df.rgodf, arr_bytes)).is_err() {
+            return DIERR_INVALIDPARAM
+        }
+    }
+
+    let new_axis_mode = if df.dw_flags == DIDF_ABSAXIS {
+        DIPROPAXISMODE_ABS
+    } else if df.dw_flags == DIDF_RELAXIS {
+        DIPROPAXISMODE_REL
+    } else {
+        state.devices[idx].axis_mode
+    }
+    let target = state.devices[idx].target
+    let parsed: Vec<ParsedOdf> = Vec.with_capacity(df.dw_num_objs.to_u64())
+    for i in 0u64..df.dw_num_objs.to_u64() {
+        let .Ok(odf) = (try DiObjectDataFormat.read_guest(df.rgodf + i * DIOBJECTDATAFORMAT_SIZE.to_u64())) else {
+            return DIERR_INVALIDPARAM
+        }
+        let (has_guid, guid) = if odf.pguid == 0 {
+            (false, port_bytes.Guid.nil())
+        } else {
+            let .Ok(g) = (try read_guid_guest(odf.pguid)) else { return DIERR_INVALIDPARAM }
+            (true, g)
+        }
+        parsed.push(ParsedOdf { has_guid, guid, dw_ofs: odf.dw_ofs, dw_type: odf.dw_type })
+    }
+
+    let total_objs = canonical_object_count(target).to_u64()
+    let claimed: Vec<bool> = Vec.with_capacity(total_objs)
+    for _ in 0u64..total_objs {
+        claimed.push(false)
+    }
+    let new_bindings: Vec<FormatBinding> = Vec.with_capacity(parsed.len())
+    let data_size_u64 = df.dw_data_size.to_u64()
+
+    // Pass 1: bind explicit instance entries so `DIDFT_ANYINSTANCE` cannot steal them.
+    for pass in 0u32..2u32 {
+        let specific_only = pass == 0u32
+        for i in 0u64..parsed.len() {
+            let entry = parsed[i]
+            let is_any = didft_get_instance(entry.dw_type) == 0xFFFFu32
+            if (specific_only && is_any) || (!specific_only && !is_any) {
+                continue
+            }
+            if match_canonical_object(target, new_axis_mode, entry, claimed.view_of(), specific_only) is .Some(oi) {
+                let co = canonical_object(target, new_axis_mode, oi)
+                if entry.dw_ofs.to_u64() + co.size.to_u64() > data_size_u64 {
+                    return DIERR_INVALIDPARAM
+                }
+                claimed[oi.to_u64()] = true
+                new_bindings.push(FormatBinding { obj_idx: oi, dst_ofs: entry.dw_ofs, size: co.size })
+            } else if (entry.dw_type & DIDFT_OPTIONAL) == 0u32 {
+                return DIERR_INVALIDPARAM
+            }
+        }
+    }
+
+    state.devices[idx].format_set = true
+    state.devices[idx].format_data_size = df.dw_data_size
+    state.devices[idx].axis_mode = new_axis_mode
+    state.devices[idx].bindings = move new_bindings
+    state.devices[idx].ring.clear_items()
+    DI_OK
+}
+
+/// Slot 12: `IDirectInputDevice8::SetEventNotification(this, hEvent)`.
+pub fn DInputState.set_event_notification(mut state: DInputState, dev_va: u64, h_event: u64) -> i32 {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    let idx = h.slot_idx.to_u64()
+    if state.devices[idx].acquired {
+        return DIERR_ACQUIRED
+    }
+    state.devices[idx].event_handle = h_event
+    DI_OK
+}
+
+/// Slot 13: `IDirectInputDevice8::SetCooperativeLevel(this, hwnd, dwFlags)`.
+pub fn DInputState.set_cooperative_level(mut state: DInputState, dev_va: u64, hwnd: u64, flags: u32) -> i32 {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    let allowed = DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE | DISCL_FOREGROUND | DISCL_BACKGROUND | DISCL_NOWINKEY
+    if (flags & (std.u32.MAX ^ allowed)) != 0u32 {
+        return DIERR_INVALIDPARAM
+    }
+    let excl = (flags & DISCL_EXCLUSIVE) != 0u32
+    let nonexcl = (flags & DISCL_NONEXCLUSIVE) != 0u32
+    let fg = (flags & DISCL_FOREGROUND) != 0u32
+    let bg = (flags & DISCL_BACKGROUND) != 0u32
+    if excl == nonexcl || fg == bg {
+        return DIERR_INVALIDPARAM
+    }
+    if excl && bg {
+        return DIERR_INVALIDPARAM
+    }
+    if (excl || fg) && hwnd == 0 {
+        return win32_abi_core.E_HANDLE
+    }
+    let idx = h.slot_idx.to_u64()
+    state.devices[idx].coop_hwnd = hwnd
+    state.devices[idx].coop_flags = flags
+    DI_OK
+}
+
+/// Slot 14: `IDirectInputDevice8::GetObjectInfo(this, pdidoi, dwObj, dwHow)`.
+pub fn DInputState.get_object_info(
+    state: DInputState,
+    dev_va: u64,
+    pdidoi_va: u64,
+    dw_obj: u32,
+    dw_how: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    if pdidoi_va == 0 || dw_how == DIPH_DEVICE || dw_how > DIPH_BYUSAGE {
+        return DIERR_INVALIDPARAM
+    }
+    let .Ok(req_size) = (try port_guest_mem.rd_u32(pdidoi_va)) else { return DIERR_INVALIDPARAM }
+    let valid_size = if h.is_wide {
+        req_size == DIDEVICEOBJECTINSTANCEW_SIZE || req_size == DIDEVICEOBJECTINSTANCEW_DX3_SIZE
+    } else {
+        req_size == DIDEVICEOBJECTINSTANCEA_SIZE || req_size == DIDEVICEOBJECTINSTANCEA_DX3_SIZE
+    }
+    if !valid_size {
+        return DIERR_INVALIDPARAM
+    }
+    let idx = h.slot_idx.to_u64()
+    let .Some(oi) = resolve_device_object(state.devices[idx], dw_obj, dw_how) else {
+        return DIERR_OBJECTNOTFOUND
+    }
+    let info = build_object_instance(state.devices[idx], oi, req_size)
+    let ok = if h.is_wide {
+        (try info.write_guest_w(pdidoi_va)).is_ok()
+    } else {
+        (try info.write_guest_a(pdidoi_va)).is_ok()
+    }
+    if ok { DI_OK } else { DIERR_INVALIDPARAM }
+}
+
+/// Slot 15: `IDirectInputDevice8::GetDeviceInfo(this, pdidi)`.
+pub fn DInputState.get_device_info(
+    state: DInputState,
+    dev_va: u64,
+    pdidi_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    if pdidi_va == 0 { return DIERR_INVALIDPARAM }
+    let .Ok(req_size) = (try port_guest_mem.rd_u32(pdidi_va)) else { return DIERR_INVALIDPARAM }
+    let valid_size = if h.is_wide {
+        req_size == DIDEVICEINSTANCEW_SIZE || req_size == DIDEVICEINSTANCEW_DX3_SIZE
+    } else {
+        req_size == DIDEVICEINSTANCEA_SIZE || req_size == DIDEVICEINSTANCEA_DX3_SIZE
+    }
+    if !valid_size {
+        return DIERR_INVALIDPARAM
+    }
+    let inst = build_device_instance(state, state.devices[h.slot_idx.to_u64()].target, h.is_wide)
+    inst.dw_size = req_size
+    let ok = if h.is_wide {
+        (try inst.write_guest_w(pdidi_va)).is_ok()
+    } else {
+        (try inst.write_guest_a(pdidi_va)).is_ok()
+    }
+    if ok { DI_OK } else { DIERR_INVALIDPARAM }
+}
+
+/// Slot 16: `IDirectInputDevice8::RunControlPanel` (honest `E_NOTIMPL`).
+pub fn DInputState.dev_run_control_panel(state: DInputState, dev_va: u64, _hwnd: u64, _flags: u32) -> i32 {
+    if resolve_device(state, dev_va).is_none() { return DIERR_INVALIDPARAM }
+    win32_abi_core.E_NOTIMPL
+}
+
+/// Slot 17: `IDirectInputDevice8::Initialize(this, hinst, dwVersion, rguid)`.
+pub fn DInputState.dev_initialize(
+    state: DInputState,
+    dev_va: u64,
+    _hinst: u64,
+    version: u32,
+    rguid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_device(state, dev_va).is_none() { return DIERR_INVALIDPARAM }
+    let ver_hr = check_di_version(version)
+    if ver_hr != DI_OK { return ver_hr }
+    if (try read_guid_guest(rguid_va)).is_err() { return DIERR_INVALIDPARAM }
+    DI_OK
+}
+
+/// Slot 18: `IDirectInputDevice8::CreateEffect` (zeroes `*ppdeff`, returns `DIERR_UNSUPPORTED`).
+pub fn DInputState.create_effect(
+    state: DInputState,
+    dev_va: u64,
+    _rguid_va: u64,
+    _lpeff_va: u64,
+    ppdeff_va: u64,
+    _punk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppdeff_va != 0 {
+        let _ = write_u64_safe(ppdeff_va, 0u64)
+    }
+    if resolve_device(state, dev_va).is_none() { return DIERR_INVALIDPARAM }
+    DIERR_UNSUPPORTED
+}
+
+/// Slot 25: `IDirectInputDevice8::Poll(this)`.
+pub fn DInputState.poll(mut state: DInputState, dev_va: u64) -> i32 {
+    let .Some(h) = resolve_device(state, dev_va) else { return DIERR_INVALIDPARAM }
+    check_device_acquired(mut state, h.slot_idx.to_u64())
+}
+
+/// Honest `DIERR_UNSUPPORTED` (`E_NOTIMPL`) for unimplemented device methods
+/// (slots 19..24 and 26..31).
+pub fn DInputState.dev_unsupported(state: DInputState, dev_va: u64) -> i32 {
+    if resolve_device(state, dev_va).is_none() { return DIERR_INVALIDPARAM }
+    DIERR_UNSUPPORTED
+}
