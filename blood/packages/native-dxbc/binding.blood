@@ -1,0 +1,222 @@
+namespace native_dxbc
+
+// Resolve logical registers once, before emitting any accesses. In particular
+// the D3D11 graphics root repeats b0, t0 and s0 in several visibility domains.
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct ResourceKey {
+    pub class: dxbc_core.DescriptorRangeType
+    pub register: u32
+}
+
+priv struct ResolvedRoot {
+    pub desc: dxbc_core.RootSignatureDesc
+    pub layout: dxbc_core.RootSignatureLayout
+}
+
+priv fn binding_name(key: ResourceKey) -> str {
+    let prefix = match key.class {
+        .Cbv => "b"
+        .Srv => "t"
+        .Uav => "u"
+        .Sampler => "s"
+    }
+    "$prefix${key.register}"
+}
+
+priv fn binding_is_float_image(b: Binding) -> bool {
+    b.class == .Srv
+        && b.read
+        && !b.write
+        && !b.comparison
+        && (b.resource is .Texture2D(.Float) | .Texture2DArray(.Float) | .TextureCube(.Float))
+}
+
+priv fn binding_reflect(b: Binding) -> shader_types.ResourceLocation {
+    let (top_level_offset, size_bytes) = match b.location {
+        .Table { offset, .. } | .StaticSampler { offset, .. } | .RootDescriptor { offset } => (offset, 8u64)
+        .Constants { offset, words } => (offset, words.to_u64() * 4u64)
+        .Linear { offset } => (offset, dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE)
+    }
+    let resource_type: shader_types.ResourceType = match b.class {
+        .Cbv => .Cbv
+        .Srv => .Srv
+        .Uav => .Uav
+        .Sampler => .Sampler
+    }
+    shader_types.ResourceLocation {
+        resource_type
+        space: 0u32
+        slot: b.register
+        top_level_offset
+        size_bytes
+        name: binding_name(ResourceKey { class: b.class, register: b.register })
+    }
+}
+
+priv fn collect_sample_masks(code: [Step], mut masks: Map<u32, u16>) fails { DxbcLowerError } {
+    for step in code {
+        if step.op is .Memory(m) {
+            if m.target is .Binding(image) {
+                if m.action is .Sample { sampler, mode, .. } {
+                    let is_ordinary = !(mode is .Gather { .. } | .Compare { .. } | .GatherCompare { .. })
+                    if is_ordinary {
+                        if sampler.register >= 16u32 {
+                            fail .Invalid("DXBC sampler register")
+                        }
+                        let bit: u16 = 1u16 << sampler.register.to_u16()
+                        let cur: u16 = masks.lookup(image.register) ?? 0u16
+                        masks.insert(image.register, cur | bit)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn link_samples(prog: ProgramIr, mut rows: Vec<Binding>) fails { DxbcLowerError } {
+    let any_sampler = for b in rows {
+        if b.resource == .Sampler && !b.comparison { break true }
+    } else {
+        false
+    }
+    if !any_sampler {
+        return
+    }
+    let masks: Map<u32, u16> = Map.new()
+    collect_sample_masks(prog.code, mut masks)?
+    for i in 0u64..prog.phases.len() {
+        collect_sample_masks(prog.phases[i].code, mut masks)?
+    }
+    for i in 0u64..rows.len() {
+        if binding_is_float_image(rows[i]) {
+            let mask = masks.remove(rows[i].register) ?? 0u16
+            rows[i].filter_samplers = .Some(mask)
+        }
+    }
+    if !masks.is_empty() {
+        fail .Invalid("missing DXBC filter image")
+    }
+    check_filter_links(rows)?
+}
+
+priv fn set_unique_location(
+    mut found: Option<Location>,
+    loc: Location,
+    stage: shader_types.ShaderStage,
+    key: ResourceKey,
+) fails { DxbcLowerError } {
+    if found.is_some() {
+        fail .Invalid("ambiguous ${stage.as_str()} binding for ${binding_name(key)}")
+    }
+    found = .Some(loc)
+}
+
+priv fn resolve_binding_location(
+    root: Option<ResolvedRoot>,
+    stage: shader_types.ShaderStage,
+    key: ResourceKey,
+    resource: Resource,
+    linear_index: u64,
+) -> Location fails { DxbcLowerError } {
+    let .Some(r) = root else {
+        // Standalone layout, described entirely by ShaderReflection.resources.
+        let prod = try {
+            port_bytes.checked_mul_u64(linear_index, dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE)?
+        } catch {
+            _ => fail .Invalid("linear layout overflow")
+        }
+        if prod > std.u32.MAX.to_u64() {
+            fail .Invalid("linear layout overflow")
+        }
+        return .Linear { offset: prod.to_u32() }
+    }
+    let (visibility, deny) = match stage {
+        .Vertex => (1u32, 0x2u32)
+        .Hull => (2u32, 0x4u32)
+        .Domain => (3u32, 0x8u32)
+        .Geometry => (4u32, 0x10u32)
+        .Fragment => (5u32, 0x20u32)
+        .Compute => (0u32, 0u32)
+        _ => fail .Unsupported("root visibility for ${stage.as_str()}")
+    }
+    let class = key.class
+    let reg = key.register
+    if (r.layout.flags & (deny | dxbc_core.RS_LOCAL_ROOT_SIGNATURE)) != 0u32 {
+        fail .Invalid("root flags ${fmt_hex(r.layout.flags.to_u64())} disallow ${stage.as_str()} access")
+    }
+    let found: Option<Location> = .None
+    for p in r.layout.parameters {
+        if p.visibility != 0u32 && p.visibility != visibility {
+            continue
+        }
+        let offset = p.offset
+        match p.kind {
+            .DescriptorTable { ranges, .. } => {
+                for range in ranges {
+                    if range.range_type != class || range.register_space != 0u32 {
+                        continue
+                    }
+                    if reg < range.base_shader_register {
+                        continue
+                    }
+                    let delta = reg - range.base_shader_register
+                    if range.num_descriptors is .Some(n) && delta >= n {
+                        continue
+                    }
+                    let index = try {
+                        port_bytes.checked_add_u32(range.descriptor_offset, delta)?
+                    } catch {
+                        _ => fail .Invalid("table index overflow for ${binding_name(key)}")
+                    }
+                    set_unique_location(mut found, .Table { offset, index }, stage, key)?
+                }
+            }
+            .Constants { shader_register, register_space, num_32bit_values } => {
+                if class == .Cbv && register_space == 0u32 && shader_register == reg {
+                    if num_32bit_values == 0u32 {
+                        fail .Invalid("empty root constants")
+                    }
+                    set_unique_location(mut found, .Constants { offset, words: num_32bit_values }, stage, key)?
+                }
+            }
+            .Descriptor { kind, shader_register, register_space } => {
+                let kind_ok = (kind == .Cbv && class == .Cbv)
+                    || (kind == .Srv && class == .Srv)
+                    || (kind == .Uav && class == .Uav)
+                if register_space == 0u32 && shader_register == reg && kind_ok {
+                    let is_buf = resource is .ConstantBuffer { .. } | .RawBuffer | .StructuredBuffer { .. }
+                    if !is_buf {
+                        fail .Invalid("${binding_name(key)} needs a view descriptor")
+                    }
+                    set_unique_location(mut found, .RootDescriptor { offset }, stage, key)?
+                }
+            }
+        }
+    }
+    if class == .Sampler {
+        if r.layout.static_samplers is .Some(table) {
+            for idx in 0u64..r.desc.static_samplers.len() {
+                let s = r.desc.static_samplers[idx]
+                if (s.visibility == 0u32 || s.visibility == visibility)
+                    && s.register_space == 0u32
+                    && s.shader_register == reg
+                {
+                    if s.flags != 0u32 {
+                        fail .Unsupported("static sampler s$reg flags ${fmt_hex(s.flags.to_u64())}")
+                    }
+                    set_unique_location(
+                        mut found,
+                        .StaticSampler { offset: table.offset, index: idx.to_u32() },
+                        stage,
+                        key,
+                    )?
+                }
+            }
+        }
+    }
+    let .Some(loc) = found else {
+        fail .Invalid("root has no visible ${stage.as_str()} binding for ${binding_name(key)} in space 0")
+    }
+    loc
+}

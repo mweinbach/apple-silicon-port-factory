@@ -1,0 +1,306 @@
+namespace native_dxbc
+
+// Register-file bodies for linked vertex, geometry, hull, and domain lowering.
+// The caller owns the Metal entry, stage interfaces, primitive assembly and
+// reflection. Standalone HS/DS/GS wrapper generation is deferred to `native_dxil`.
+
+/// D3D primitive and topology numbers from geometry declarations. Stream zero
+/// and statically indexed primitive inputs are accepted.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct GeometryInfo {
+    pub input_primitive: u32 = 0
+    pub input_vertices: u32 = 0
+    pub output_topology: u32 = 0
+    pub max_output_vertices: u32 = 0
+}
+
+/// Validated instructions and original stage contract for caller-owned wrappers.
+pub struct RegisterProgram {
+    priv ir: ProgramIr
+    priv bindings: Vec<Binding>
+    priv compat: bool
+    priv compat_fast: bool
+    priv rtz_half_pack: bool
+    priv compat_flags: u32
+}
+
+/// Supply the Metal standard library include once. Put each prelude and
+/// its containing function in their own namespace when composing stages.
+@derive(Eq, Show)
+pub struct EmittedSource {
+    pub prelude: str
+    pub body: str
+}
+
+/// Trusted caller-owned MSL statement hooks injected into a register body.
+@derive(Eq, Show)
+pub struct EmitHooks {
+    pub init: str = ""
+    pub on_return: str
+    pub on_emit: str = ""
+    pub on_cut: str = ""
+}
+
+/// Extract a vertex, geometry, hull, or domain register body. The caller
+/// supplies the stage wrapper, so separate-stage-in and geometry-emulation
+/// options do not select an entry.
+pub fn decode_register_program(req: CompileRequest) -> RegisterProgram fails { DxbcLowerError } {
+    let (ir, bindings) = decode_request(req, true)?
+    RegisterProgram {
+        ir
+        bindings
+        compat: false
+        compat_fast: false
+        rtz_half_pack: false
+        compat_flags: req.options.compatibility_flags
+    }
+}
+
+/// Extract a register body configured with an explicit `shader_types.Profile`.
+pub fn decode_register_program_with_profile(
+    req: CompileRequest,
+    profile: shader_types.Profile,
+    rtz_half_pack: bool,
+) -> RegisterProgram fails { DxbcLowerError } {
+    let (ir, bindings) = decode_request(req, true)?
+    RegisterProgram {
+        ir
+        bindings
+        compat: profile.is_compat()
+        compat_fast: profile == .Compat
+        rtz_half_pack
+        compat_flags: req.options.compatibility_flags
+    }
+}
+
+priv fn translate_linked_program(
+    move ir: ProgramIr,
+    move _bindings: Vec<Binding>,
+    entry: str,
+    _compat: bool,
+    _compat_fast: bool,
+    _rtz_half_pack: bool,
+    _compat_flags: u32,
+) -> Translation fails { DxbcLowerError } {
+    if ir.stage == .Hull {
+        check_hull_writes(ir)?
+    } else {
+        check_writes(ir, .None)?
+    }
+    // Deferred hooks into `native_dxil::{tessellation::legacy_*, geometry::legacy}`.
+    if ir.stage == .Hull {
+        fail .Unsupported(
+            "Hull stage lowering requires deferred native_dxil::tessellation::legacy_hull (entry \"$entry\")",
+        )
+    }
+    if ir.stage == .Domain {
+        fail .Unsupported(
+            "Domain stage lowering requires deferred native_dxil::tessellation::legacy_domain (entry \"$entry\")",
+        )
+    }
+    if ir.stage == .Vertex && entry == TESSELLATION_VERTEX_ENTRY {
+        fail .Unsupported(
+            "linked tessellation Vertex stage lowering requires deferred native_dxil::tessellation::legacy_vertex (entry \"$entry\")",
+        )
+    }
+    if ir.stage == .Geometry && entry == TESSELLATION_GEOMETRY_ENTRY {
+        fail .Unsupported(
+            "linked tessellation Geometry stage lowering requires deferred native_dxil::tessellation::legacy_geometry (entry \"$entry\")",
+        )
+    }
+    fail .Unsupported(
+        "${ir.stage.as_str()} linked geometry/tessellation lowering requires deferred native_dxil::geometry::legacy (entry \"$entry\")",
+    )
+}
+
+pub fn RegisterProgram.stage(p: RegisterProgram) -> shader_types.ShaderStage {
+    p.ir.stage
+}
+
+pub fn RegisterProgram.inputs(p: RegisterProgram) -> [SignatureElement] from { p } {
+    p.ir.inputs.view_of()
+}
+
+pub fn RegisterProgram.outputs(p: RegisterProgram) -> [SignatureElement] from { p } {
+    p.ir.outputs.view_of()
+}
+
+pub fn RegisterProgram.patch_constants(p: RegisterProgram) -> [SignatureElement] from { p } {
+    p.ir.patch_constants.view_of()
+}
+
+pub fn RegisterProgram.tessellation(p: RegisterProgram) -> Option<Tessellation> {
+    p.ir.tess
+}
+
+pub fn RegisterProgram.has_domain_location(p: RegisterProgram) -> bool {
+    p.ir.locals.contains(.DomainLocation)
+}
+
+pub fn RegisterProgram.phase_count(p: RegisterProgram) -> u64 {
+    p.ir.phases.len()
+}
+
+pub fn RegisterProgram.phase_meta(p: RegisterProgram, index: u64) -> Option<(PhaseKind, u32)> {
+    if index >= p.ir.phases.len() {
+        return .None
+    }
+    .Some((p.ir.phases[index].kind, p.ir.phases[index].instances))
+}
+
+pub fn RegisterProgram.emit_phase(
+    p: RegisterProgram,
+    index: u64,
+    init: str,
+    on_return: str,
+    shared_out: bool,
+) -> EmittedSource fails { DxbcLowerError } {
+    if index >= p.ir.phases.len() {
+        fail .Invalid("hull phase index $index out of range")
+    }
+    emit_body_in(
+        p.ir,
+        p.ir.phases[index].locals,
+        p.ir.phases[index].indexable_temps,
+        p.ir.phases[index].code,
+        shared_out,
+        p.bindings,
+        EmitHooks { init: init.clone(), on_return: on_return.clone() },
+        p.compat,
+        p.compat_fast,
+        p.rtz_half_pack,
+        p.compat_flags,
+    )?
+}
+
+pub fn RegisterProgram.optimizations(p: RegisterProgram) -> Optimizations {
+    p.ir.optimizations
+}
+
+pub fn RegisterProgram.bindings(p: RegisterProgram) -> [Binding] from { p } {
+    p.bindings.view_of()
+}
+
+pub fn RegisterProgram.geometry(p: RegisterProgram) -> Option<GeometryInfo> {
+    if p.ir.stage == .Geometry { .Some(p.ir.geometry.info) } else { .None }
+}
+
+/// Mesh groups per input primitive, including the implicit single instance.
+pub fn RegisterProgram.geometry_instance_count(p: RegisterProgram) -> Option<u32> {
+    if p.ir.stage == .Geometry { .Some(p.ir.geometry.instances ?? 1u32) } else { .None }
+}
+
+/// Emit statements inside a caller-owned function.
+pub fn RegisterProgram.emit(p: RegisterProgram, hooks: EmitHooks) -> EmittedSource fails { DxbcLowerError } {
+    emit_body(
+        p.ir,
+        p.bindings,
+        hooks,
+        p.compat,
+        p.compat_fast,
+        p.rtz_half_pack,
+        p.compat_flags,
+    )?
+}
+
+@derive(Copy, Eq)
+priv struct GeometryDecls {
+    pub info: GeometryInfo
+    pub stream: bool
+    pub instances: Option<u32>
+}
+
+priv fn geometry_decls_default() -> GeometryDecls {
+    GeometryDecls { info: GeometryInfo {}, stream: false, instances: .None }
+}
+
+priv fn read_stream_zero(mut r: WordReader, words: [u32]) fails { DxbcLowerError } {
+    let a = reader_operand(mut r, words)?
+    operand_plain(a)?
+    match a.reg {
+        .Stream(0u32) if a.select == .None => {}
+        .Stream(i) if a.select == .None => fail .Unsupported("geometry stream $i")
+        _ => fail .Invalid("expected geometry stream operand")
+    }
+}
+
+priv fn geom_decls_declare(
+    mut g: GeometryDecls,
+    op: u32,
+    flags: u32,
+    mut r: WordReader,
+    words: [u32],
+) fails { DxbcLowerError } {
+    check_controls(flags, if op == 92u32 || op == 93u32 { 0x1F800u32 } else { 0u32 })?
+    let n = flags >> 11
+    if op == 92u32 && g.info.output_topology == 0u32 {
+        if n != 1u32 && n != 3u32 && n != 5u32 {
+            fail .Unsupported("geometry output topology $n")
+        }
+        g.info.output_topology = n
+    } else if op == 93u32 && g.info.input_primitive == 0u32 {
+        let count: u32 = match n {
+            1u32 => 1u32
+            2u32 => 2u32
+            3u32 => 3u32
+            6u32 => 4u32
+            7u32 => 6u32
+            _ => fail .Unsupported("geometry input primitive $n")
+        }
+        geom_decls_vertices(mut g, count)?
+        g.info.input_primitive = n
+    } else if op == 94u32 && g.info.max_output_vertices == 0u32 {
+        let count = reader_word(mut r, words)?
+        if count < 1u32 || count > 1024u32 {
+            fail .Invalid("geometry max output count $count")
+        }
+        g.info.max_output_vertices = count
+    } else if op == 143u32 && !g.stream {
+        read_stream_zero(mut r, words)?
+        g.stream = true
+    } else if op == 206u32 && g.instances.is_none() {
+        let count = reader_word(mut r, words)?
+        if count < 1u32 || count > 32u32 {
+            fail .Invalid("geometry instance count $count")
+        }
+        g.instances = .Some(count)
+    } else {
+        fail .Invalid("duplicate geometry declaration")
+    }
+}
+
+priv fn geom_decls_vertices(mut g: GeometryDecls, count: u32) fails { DxbcLowerError } {
+    let valid_count = (count >= 1u32 && count <= 4u32) || count == 6u32
+    if !valid_count || (g.info.input_vertices != 0u32 && g.info.input_vertices != count) {
+        fail .Invalid("conflicting geometry input vertex count $count")
+    }
+    g.info.input_vertices = count
+}
+
+priv fn geom_decls_validate(g: GeometryDecls) fails { DxbcLowerError } {
+    if g.info.input_primitive == 0u32 || g.info.output_topology == 0u32 || g.info.max_output_vertices == 0u32 {
+        fail .Invalid("missing geometry primitive, topology or output count")
+    }
+    if (g.instances ?? 1u32) * g.info.max_output_vertices > 1024u32 {
+        fail .Invalid("geometry instances exceed 1024 output vertices per input primitive")
+    }
+}
+
+priv fn geom_decls_event(
+    g: GeometryDecls,
+    op: u32,
+    mut r: WordReader,
+    words: [u32],
+) -> Op fails { DxbcLowerError } {
+    geom_decls_validate(g)?
+    if op >= 117u32 {
+        read_stream_zero(mut r, words)?
+        if !g.stream {
+            fail .Invalid("operation on undeclared geometry stream")
+        }
+    }
+    .Stream {
+        emit: op == 19u32 || op == 20u32 || op == 117u32 || op == 119u32
+        cut: op == 9u32 || op == 20u32 || op == 118u32 || op == 119u32
+    }
+}

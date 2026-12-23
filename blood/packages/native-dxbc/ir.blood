@@ -1,0 +1,1311 @@
+namespace native_dxbc
+
+// Validate declarations and instruction operands before generating MSL.
+// DXBC already has structured flow. Preserve its nesting and block exits.
+// The resulting register IR keeps every instruction's source word offset.
+
+@derive(Copy, Eq, Show)
+priv struct ResourceDecl {
+    pub resource: Resource
+    pub returns: Option<u32>
+    pub read: bool
+    pub write: bool
+    pub counter: bool
+    pub comparison: bool
+    pub non_comparison: bool
+    pub atomic: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct SharedMem {
+    pub stride: Option<u32>
+    pub bytes: u32
+    pub atomic: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct Dest {
+    pub local: Local
+    pub mask: u8
+}
+
+@derive(Copy, Eq, Show)
+priv struct Condition {
+    pub src: Operand
+    pub nonzero: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum Jump {
+    Break
+    Continue
+    Return
+    Discard
+}
+
+@derive(Eq, Show)
+priv enum Op {
+    Alu {
+        op: Alu
+        dst: [Option<Dest>; 2]
+        args: [Operand; 4]
+        arg_count: u8
+        saturate: bool
+    }
+    Memory(MemoryOp)
+    If(Condition)
+    Else
+    Loop
+    Switch(Operand)
+    Case(Option<u32>)
+    End
+    Jump { kind: Jump, cond: Option<Condition> }
+    Barrier { sync: bool, shared: bool, uav: bool, device: bool }
+    Stream { emit: bool, cut: bool }
+}
+
+@derive(Eq, Show)
+priv struct Step {
+    pub word: u64
+    pub opcode: u32
+    pub op: Op
+}
+
+@derive(Copy, Eq)
+priv enum IrBlockKind {
+    If
+    Else
+    Loop
+    Switch
+}
+
+priv struct IrBlock {
+    pub kind: IrBlockKind
+    pub has_default: bool
+    pub values: Set<u32>
+}
+
+priv fn ir_block_new(kind: IrBlockKind) -> IrBlock {
+    IrBlock { kind, has_default: false, values: Set.new() }
+}
+
+priv fn ir_block_debug(b: IrBlock) -> str {
+    match b.kind {
+        .If => "If"
+        .Else => "Else"
+        .Loop => "Loop"
+        .Switch => "Switch"
+    }
+}
+
+priv struct ProgramIr {
+    pub stage: shader_types.ShaderStage
+    pub optimizations: Optimizations
+    pub geometry: GeometryDecls
+    pub tess: Option<Tessellation>
+    pub phases: Vec<HullPhase>
+    pub group: Option<[u32; 3]>
+    pub inputs: Vec<SignatureElement>
+    pub outputs: Vec<SignatureElement>
+    pub patch_constants: Vec<SignatureElement>
+    pub locals: Map<Local, u8>
+    pub indexable_temps: Map<u32, XTempDecl>
+    pub resources: Map<ResourceKey, ResourceDecl>
+    pub shared: Map<u32, SharedMem>
+    pub immediate: Vec<[u32; 4]>
+    pub code: Vec<Step>
+    pub discards: bool
+    pub early_depth: bool
+    pub temps: Option<u32>
+    pub globals: bool
+    pub written: Map<Local, u8>
+    pub tess_decls: TessDecls
+    pub phase: PhaseKind
+    pub phase_instances: Option<u32>
+    pub phase_vicp: [u8; 32]
+    pub phase_vocp: [u8; 32]
+    pub phase_vpc: [u8; 32]
+    pub phase_out: [u8; 32]
+    pub phase_indexed_output: bool
+    pub phase_vicp_count: Option<u32>
+}
+
+priv const FLAG_SAT: u32 = 1u32 << 13
+priv const FLAG_TEST_NONZERO: u32 = 1u32 << 18
+priv const FLAG_PRECISE: u32 = 0x780000u32
+
+priv fn check_controls(actual: u32, allowed: u32) fails { DxbcLowerError } {
+    let extra = actual & (allowed ^ 0xFFFF_FFFFu32)
+    if extra != 0u32 {
+        fail .Unsupported("instruction flags ${fmt_hex(extra.to_u64())}")
+    }
+}
+
+priv fn map_or_mask_local(mut m: Map<Local, u8>, k: Local, bits: u8) {
+    let cur: u8 = m.lookup(k) ?? 0u8
+    m.insert(k, cur | bits)
+}
+
+priv fn decode_ir(
+    stage: shader_types.ShaderStage,
+    c: dxbc_core.Container,
+    words: [u32],
+) -> ProgramIr fails { DxbcLowerError } {
+    if (stage is .Hull | .Domain) && (words[0] & 0xFFFFu32) != 0x50u32 {
+        fail .Invalid("hull and domain shaders require SM5.0")
+    }
+    let instructions = frame_instructions(words)?
+    let patch_constants: Vec<SignatureElement> = if stage is .Hull | .Domain {
+        parse_signature_kind(c, stage, .PatchConstant)?
+    } else {
+        []
+    }
+    let inputs = parse_signature(c, stage, true)?
+    let outputs = parse_signature(c, stage, false)?
+    let p = ProgramIr {
+        stage
+        optimizations: Optimizations.zero()
+        geometry: geometry_decls_default()
+        tess: .None
+        phases: []
+        group: .None
+        inputs
+        outputs
+        patch_constants
+        locals: Map.new()
+        indexable_temps: Map.new()
+        resources: Map.new()
+        shared: Map.new()
+        immediate: []
+        code: []
+        discards: false
+        early_depth: false
+        temps: .None
+        globals: false
+        written: Map.new()
+        tess_decls: tess_decls_default()
+        phase: if stage == .Hull { .None } else { .Main }
+        phase_instances: .None
+        phase_vicp: [0u8; 32]
+        phase_vocp: [0u8; 32]
+        phase_vpc: [0u8; 32]
+        phase_out: [0u8; 32]
+        phase_indexed_output: false
+        phase_vicp_count: .None
+    }
+    let blocks: Vec<IrBlock> = []
+    for inst in instructions {
+        try {
+            program_instruction(mut p, inst, words, mut blocks)?
+        } catch {
+            e => fail error_at(e, inst.word, inst.opcode)
+        }
+    }
+    if !blocks.is_empty() {
+        fail .Invalid("unterminated block ${ir_block_debug(blocks[blocks.len() - 1])}")
+    }
+    if stage == .Hull {
+        if p.phase is .None | .HullDecls {
+            fail .Invalid("hull shader missing phase")
+        }
+        program_finish_hull_phase(mut p, blocks)?
+        tess_decls_validate(p.tess_decls, stage)?
+        let tess = p.tess_decls.info
+        p.tess = .Some(tess)
+        let has_cp = for i in 0u64..p.phases.len() {
+            if p.phases[i].kind == .ControlPoint { break true }
+        } else {
+            false
+        }
+        if !has_cp {
+            if tess.inputs != tess.outputs {
+                fail .Invalid("pass-through hull shader requires equal input and output control point counts")
+            }
+            for oi in 0u64..p.outputs.len() {
+                let out_reg = p.outputs[oi].register
+                let out_scalar = p.outputs[oi].scalar
+                let out_mask = p.outputs[oi].mask
+                let found_inp: Option<u64> = .None
+                for ii in 0u64..p.inputs.len() {
+                    if p.inputs[ii].register == out_reg
+                        && p.inputs[ii].scalar == out_scalar
+                        && (out_mask & (p.inputs[ii].mask ^ 0xFFu8)) == 0u8
+                    {
+                        found_inp = .Some(ii)
+                        break
+                    }
+                }
+                let .Some(ii) = found_inp else {
+                    fail .Invalid(
+                        "pass-through hull output ${p.outputs[oi].semantic_name}${p.outputs[oi].semantic_index} has no matching input",
+                    )
+                }
+                p.outputs[oi].declared_mask = out_mask
+                p.inputs[ii].declared_mask |= out_mask
+            }
+        }
+        return p
+    }
+    if stage == .Domain {
+        tess_decls_validate(p.tess_decls, stage)?
+        let tess = p.tess_decls.info
+        if p.phase_vicp_count is .Some(n) && n != tess.inputs {
+            fail .Invalid("domain vicp count disagrees with dcl_input_control_point_count")
+        }
+        if p.locals.lookup(.DomainLocation) is .Some(dmask) {
+            let valid: u8 = if tess.domain == 2u32 { 7u8 } else { 3u8 }
+            if (dmask & (valid ^ 0xFFu8)) != 0u8 {
+                fail .Invalid("vDomain mask ${fmt_hex(dmask.to_u64())} invalid for domain ${tess.domain}")
+            }
+        }
+        p.tess = .Some(tess)
+    }
+    if stage == .Geometry {
+        geom_decls_validate(p.geometry)?
+        if (words[0] & 0xFFFFu32) < 0x50u32
+            && (p.geometry.instances.is_some() || p.locals.contains(.GsInstanceId))
+        {
+            fail .Invalid("geometry instancing requires SM5")
+        }
+        if p.locals.contains(.GsInstanceId) && p.geometry.instances.is_none() {
+            fail .Invalid("vGSInstanceID requires dcl_gsinstances")
+        }
+    }
+    if stage == .Compute {
+        if p.group.is_none() {
+            fail .Invalid("missing dcl_thread_group")
+        }
+        if !p.inputs.is_empty() || !p.outputs.is_empty() {
+            fail .Invalid("compute has graphics signatures")
+        }
+    }
+    for row in p.inputs {
+        if (row.read_write_mask & row.mask & (row.declared_mask ^ 0xFFu8)) != 0u8 {
+            fail .Invalid("missing input declaration for ${row.semantic_name}${row.semantic_index}")
+        }
+    }
+    if stage == .Domain {
+        for row in p.patch_constants {
+            if (row.read_write_mask & row.mask & (row.declared_mask ^ 0xFFu8)) != 0u8 {
+                fail .Invalid("missing patch constant declaration for ${row.semantic_name}${row.semantic_index}")
+            }
+        }
+    }
+    for row in p.outputs {
+        let written: u8 = p.written.lookup(sig_local(row, false)) ?? 0u8
+        if (row.mask & (row.read_write_mask ^ 0xFFu8) & (written ^ 0xFFu8)) != 0u8 {
+            fail .Invalid("missing write to ${row.semantic_name}${row.semantic_index}")
+        }
+    }
+    p
+}
+
+priv fn resolve_bindings(p: ProgramIr, root: Option<ResolvedRoot>) -> Vec<Binding> fails { DxbcLowerError } {
+    let keys: Vec<ResourceKey> = []
+    p.resources.for_each { k, d =>
+        if d.read || d.write {
+            keys.push(k)
+        }
+    }
+    keys.sort()
+    let out: Vec<Binding> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let .Some(d) = p.resources.lookup(key) else { continue }
+        if d.counter {
+            if !(p.stage is .Compute | .Vertex | .Fragment) {
+                fail .Unsupported("UAV counter in linked pre-raster stage")
+            }
+            if d.resource is .StructuredBuffer { stride: 256u32 } {
+                fail .Unsupported("256-byte counter UAV may encode NVAPI shader extensions (unknown extension slot)")
+            }
+        }
+        let location = resolve_binding_location(root, p.stage, key, d.resource, i)?
+        if d.counter && !(location is .Table { .. } | .Linear { .. }) {
+            fail .Invalid("UAV counter ${binding_name(key)} needs a descriptor slot")
+        }
+        out.push(Binding {
+            class: key.class
+            register: key.register
+            resource: d.resource
+            location
+            read: d.read
+            write: d.write
+            counter: d.counter
+            comparison: d.comparison
+            atomic: d.atomic
+            filter_samplers: .None
+        })
+    }
+    out
+}
+
+priv fn program_finish_hull_phase(mut p: ProgramIr, blocks: Vec<IrBlock>) fails { DxbcLowerError } {
+    if !blocks.is_empty() {
+        fail .Invalid("unterminated block at hull phase boundary")
+    }
+    if p.phase is .ControlPoint | .Fork | .Join {
+        let has_ret = !p.code.is_empty()
+            && (p.code[p.code.len() - 1].op is .Jump { kind: .Return, cond: .None })
+        if !has_ret {
+            fail .Invalid("hull phase missing trailing ret")
+        }
+        if p.phase_vicp_count is .Some(n) && n != p.tess_decls.info.inputs {
+            fail .Invalid("hull vicp count disagrees with dcl_input_control_point_count")
+        }
+        let instances = p.phase_instances ?? 1u32
+        let locals = std.mem.replace(mut p.locals, Map.new())
+        let indexable_temps = std.mem.replace(mut p.indexable_temps, Map.new())
+        let code = std.mem.replace(mut p.code, [])
+        p.phases.push(HullPhase {
+            kind: p.phase
+            instances
+            locals
+            indexable_temps
+            code
+            has_indexed_output: p.phase_indexed_output
+        })
+        p.temps = .None
+        p.written.clear()
+        p.phase_instances = .None
+        p.phase_vicp = [0u8; 32]
+        p.phase_vocp = [0u8; 32]
+        p.phase_vpc = [0u8; 32]
+        p.phase_out = [0u8; 32]
+        p.phase_indexed_output = false
+        p.phase_vicp_count = .None
+    }
+}
+
+priv fn program_index_reg(mut p: ProgramIr, reg: IndexReg, lane: u8) fails { DxbcLowerError } {
+    match reg {
+        .Temp(n) => program_local(mut p, .Temp(n), 1u8 << lane)?
+        .OutputControlPointId => {
+            if !(p.stage == .Hull && p.phase == .ControlPoint) {
+                fail .Invalid("vOutputControlPointID outside hull control-point phase")
+            }
+        }
+        .ForkInstanceId => {
+            if !(p.stage == .Hull && p.phase == .Fork) {
+                fail .Invalid("vForkInstanceID outside hull fork phase")
+            }
+        }
+        .JoinInstanceId => {
+            if !(p.stage == .Hull && p.phase == .Join) {
+                fail .Invalid("vJoinInstanceID outside hull join phase")
+            }
+        }
+    }
+}
+
+priv fn is_decl_opcode(op: u32) -> bool {
+    (op >= 88u32 && op <= 106u32)
+        || op == 143u32
+        || (op >= 147u32 && op <= 162u32)
+        || op == 206u32
+}
+
+priv fn is_memory_opcode(op: u32) -> bool {
+    op == 45u32
+        || op == 61u32
+        || (op >= 69u32 && op <= 74u32)
+        || op == 109u32
+        || op == 121u32
+        || (op >= 126u32 && op <= 128u32)
+        || (op >= 163u32 && op <= 189u32)
+}
+
+priv fn program_instruction(
+    mut p: ProgramIr,
+    inst: Instruction,
+    words: [u32],
+    mut blocks: Vec<IrBlock>,
+) fails { DxbcLowerError } {
+    let opcode = inst.opcode
+    let token = words[inst.word]
+    let flags = token & 0xFFF800u32
+    if opcode == 53u32 {
+        let class = token >> 11
+        if class == 0u32 || class == 1u32 {
+            return
+        }
+        if class == 3u32
+            && p.code.is_empty()
+            && p.immediate.is_empty()
+            && (p.stage != .Hull || p.phase == .HullDecls)
+        {
+            let data_len = inst.len - 2
+            if data_len == 0 || (data_len % 4) != 0 || data_len > 4096 * 4 {
+                fail .Invalid("invalid immediate constant buffer length")
+            }
+            let vecs = data_len / 4
+            let imm: Vec<[u32; 4]> = Vec.with_capacity(vecs)
+            for k in 0u64..vecs {
+                let base = inst.word + 2 + k * 4
+                imm.push([words[base], words[base + 1], words[base + 2], words[base + 3]])
+            }
+            p.immediate = imm
+            return
+        }
+        if class == 3u32 {
+            fail .Invalid("late or duplicate immediate constant buffer")
+        }
+        fail .Unsupported("custom data class $class")
+    }
+    if opcode >= 113u32 && opcode <= 116u32 {
+        if p.stage != .Hull {
+            fail .Invalid("hull phase opcode outside hull shader")
+        }
+        if (token >> 31) != 0u32 || flags != 0u32 || inst.len != 1 {
+            fail .Invalid("malformed hull phase marker")
+        }
+        let next: PhaseKind = if opcode == 113u32 && p.phase == .None {
+            .HullDecls
+        } else if opcode == 114u32 && p.phase == .HullDecls {
+            tess_decls_validate(p.tess_decls, .Hull)?
+            .ControlPoint
+        } else if opcode == 115u32 && (p.phase is .HullDecls | .ControlPoint | .Fork) {
+            tess_decls_validate(p.tess_decls, .Hull)?
+            .Fork
+        } else if opcode == 116u32 && (p.phase is .HullDecls | .ControlPoint | .Fork | .Join) {
+            tess_decls_validate(p.tess_decls, .Hull)?
+            .Join
+        } else {
+            fail .Invalid("unexpected hull phase ${fmt_hex(opcode.to_u64())} after ${std.text.show(p.phase)}")
+        }
+        program_finish_hull_phase(mut p, blocks)?
+        p.phase = next
+        return
+    }
+    if p.stage == .Hull && p.phase == .None {
+        fail .Invalid("hull shader must begin with hs_decls")
+    }
+    let r = WordReader { pos: inst.word + 1, end: inst.word + inst.len }
+    if is_decl_opcode(opcode) {
+        if !p.code.is_empty() {
+            fail .Invalid("declaration after executable code")
+        }
+        if (token >> 31) != 0u32 {
+            fail .Unsupported("extended declaration")
+        }
+        program_declare(mut p, opcode, flags, mut r, words)?
+        reader_finish(r)?
+        return
+    }
+    if p.stage == .Hull && p.phase == .HullDecls {
+        fail .Invalid("executable instruction inside hs_decls")
+    }
+    if !blocks.is_empty() && blocks[blocks.len() - 1].kind == .Switch {
+        let top = blocks.len() - 1
+        if !blocks[top].has_default && blocks[top].values.is_empty() && opcode != 6u32 && opcode != 10u32 && opcode != 23u32 {
+            fail .Invalid("instruction before first switch label")
+        }
+    }
+    let op: Op = if is_memory_opcode(opcode) {
+        let ext = read_extensions(token, mut r, words)?
+        .Memory(decode_memory(mut p, opcode, flags, ext, mut r, words)?)
+    } else if (token >> 31) != 0u32 {
+        fail .Unsupported("extended non-resource instruction")
+    } else if alu_decode(opcode) is .Some(alu) {
+        let is_deriv = alu is .Ddx | .Ddy | .CoarseX | .CoarseY | .FineX | .FineY
+        if is_deriv && p.stage != .Fragment {
+            fail .Invalid("derivative outside pixel shader")
+        }
+        check_controls(flags, FLAG_SAT | FLAG_PRECISE)?
+        let saturate = (flags & FLAG_SAT) != 0u32
+        if saturate && alu_result(alu) != .Float && !(alu is .Mov | .Movc) {
+            fail .Invalid("saturate on integer ${std.text.show(alu)}")
+        }
+        let pair = alu_second(alu).is_some()
+        let d0 = program_dest(mut p, reader_operand(mut r, words)?, pair)?
+        let d1: Option<Dest> = if pair { program_dest(mut p, reader_operand(mut r, words)?, true)? } else { .None }
+        let mask: u8 = 0
+        if d0 is .Some(dv) { mask |= dv.mask }
+        if d1 is .Some(dv) { mask |= dv.mask }
+        if mask == 0u8 {
+            fail .Invalid("both destinations are null")
+        }
+        if d0 is .Some(a) && d1 is .Some(b) {
+            if a.local == b.local && (a.mask & b.mask) != 0u8 {
+                fail .Invalid("overlapping destinations")
+            }
+        }
+        let arity = alu_arity(alu)
+        let args: [Operand; 4] = [operand_dummy(), operand_dummy(), operand_dummy(), operand_dummy()]
+        let rmask = alu_read_mask(alu, mask)
+        for ai in 0u8..arity {
+            args[ai.to_u64()] = program_source(mut p, mut r, words, rmask)?
+        }
+        .Alu { op: alu, dst: [d0, d1], args, arg_count: arity, saturate }
+    } else {
+        let conditional = opcode == 3u32 || opcode == 8u32 || opcode == 13u32 || opcode == 31u32 || opcode == 63u32
+        let allowed = if conditional {
+            FLAG_TEST_NONZERO
+        } else if opcode == 190u32 {
+            0x7800u32
+        } else {
+            0u32
+        }
+        check_controls(flags, allowed)?
+        let cond: Option<Condition> = if conditional {
+            let src = program_condition(mut p, mut r, words)?
+            .Some(Condition { src, nonzero: (flags & FLAG_TEST_NONZERO) != 0u32 })
+        } else {
+            .None
+        }
+        if opcode == 2u32 || opcode == 3u32 {
+            let has_target = for bi in 0u64..blocks.len() {
+                if blocks[bi].kind is .Loop | .Switch { break true }
+            } else {
+                false
+            }
+            if !has_target {
+                fail .Invalid("break outside loop or switch")
+            }
+            .Jump { kind: .Break, cond }
+        } else if opcode == 7u32 || opcode == 8u32 {
+            let has_loop = for bi in 0u64..blocks.len() {
+                if blocks[bi].kind == .Loop { break true }
+            } else {
+                false
+            }
+            if !has_loop {
+                fail .Invalid("continue outside loop")
+            }
+            .Jump { kind: .Continue, cond }
+        } else if opcode == 9u32 || opcode == 19u32 || opcode == 20u32 || (opcode >= 117u32 && opcode <= 119u32) {
+            if p.stage != .Geometry {
+                fail .Invalid("geometry event outside geometry shader")
+            }
+            geom_decls_event(p.geometry, opcode, mut r, words)?
+        } else if opcode == 13u32 {
+            if p.stage != .Fragment {
+                fail .Invalid("discard outside pixel shader")
+            }
+            p.discards = true
+            .Jump { kind: .Discard, cond }
+        } else if opcode == 31u32 {
+            blocks.push(ir_block_new(.If))
+            let c = cond ?? Condition { src: operand_dummy(), nonzero: false }
+            .If(c)
+        } else if opcode == 18u32 {
+            if !blocks.is_empty() && blocks[blocks.len() - 1].kind == .If {
+                let last_idx = blocks.len() - 1
+                blocks[last_idx].kind = .Else
+                .Else
+            } else {
+                fail .Invalid("mismatched else/endif/endloop")
+            }
+        } else if opcode == 48u32 {
+            blocks.push(ir_block_new(.Loop))
+            .Loop
+        } else if opcode == 21u32 {
+            if !blocks.is_empty() && (blocks[blocks.len() - 1].kind is .If | .Else) {
+                blocks.truncate(blocks.len() - 1)
+                .End
+            } else {
+                fail .Invalid("mismatched else/endif/endloop")
+            }
+        } else if opcode == 22u32 {
+            if !blocks.is_empty() && blocks[blocks.len() - 1].kind == .Loop {
+                blocks.truncate(blocks.len() - 1)
+                .End
+            } else {
+                fail .Invalid("mismatched else/endif/endloop")
+            }
+        } else if opcode == 76u32 {
+            blocks.push(ir_block_new(.Switch))
+            .Switch(program_condition(mut p, mut r, words)?)
+        } else if opcode == 6u32 || opcode == 10u32 {
+            if blocks.is_empty() || blocks[blocks.len() - 1].kind != .Switch {
+                fail .Invalid("label outside switch")
+            }
+            let last_idx = blocks.len() - 1
+            // Empty labels may share one body. D3D disallows falling
+            // through a nonempty body to the next label.
+            if p.code.is_empty() {
+                fail .Invalid("switch case falls through")
+            }
+            match p.code[p.code.len() - 1].op {
+                .Switch(_) | .Case(_) => {}
+                .Jump { kind, cond: .None } if kind is .Break | .Continue | .Return => {}
+                .End => fail .Unsupported("switch label following nested branch without explicit exit")
+                _ => fail .Invalid("switch case falls through")
+            }
+            let label: Option<u32> = if opcode == 6u32 {
+                let a = reader_operand(mut r, words)?
+                operand_plain(a)?
+                if a.reg is .Literal(v) && a.select == .Scalar {
+                    .Some(v[0])
+                } else {
+                    fail .Invalid("expected integer case literal")
+                }
+            } else {
+                .None
+            }
+            let inserted = match label {
+                .None => {
+                    if blocks[last_idx].has_default {
+                        false
+                    } else {
+                        blocks[last_idx].has_default = true
+                        true
+                    }
+                }
+                .Some(v) => blocks[last_idx].values.insert(v)
+            }
+            if !inserted {
+                fail .Invalid("duplicate switch label")
+            }
+            .Case(label)
+        } else if opcode == 23u32 {
+            if !blocks.is_empty() && blocks[blocks.len() - 1].kind == .Switch {
+                blocks.truncate(blocks.len() - 1)
+                .End
+            } else {
+                fail .Invalid("mismatched endswitch")
+            }
+        } else if opcode == 58u32 {
+            reader_finish(r)?
+            return
+        } else if opcode == 62u32 || opcode == 63u32 {
+            .Jump { kind: .Return, cond }
+        } else if opcode == 190u32 {
+            if p.stage != .Compute {
+                fail .Invalid("sync outside compute shader")
+            }
+            if flags == 0u32 {
+                fail .Invalid("sync requires at least one scope flag")
+            }
+            if (flags & 0x6000u32) == 0x6000u32 {
+                fail .Invalid("sync cannot combine group and global UAV scopes")
+            }
+            .Barrier {
+                sync: (flags & 0x0800u32) != 0u32
+                shared: (flags & 0x1000u32) != 0u32
+                uav: (flags & 0x6000u32) != 0u32
+                device: (flags & 0x4000u32) != 0u32
+            }
+        } else if opcode >= 191u32 && opcode <= 202u32 {
+            fail .Unsupported("double precision")
+        } else {
+            fail .Unsupported("unimplemented instruction $opcode")
+        }
+    }
+    if blocks.len() > 64 {
+        fail .Invalid("control flow nesting exceeds 64")
+    }
+    reader_finish(r)?
+    p.code.push(Step { word: inst.word, opcode, op })
+}
+
+priv fn program_condition(mut p: ProgramIr, mut r: WordReader, words: [u32]) -> Operand fails { DxbcLowerError } {
+    let src = program_source(mut p, mut r, words, 1u8)?
+    operand_plain(src)?
+    let lanes = operand_lanes(src)?
+    if lanes[0] != lanes[1] || lanes[0] != lanes[2] || lanes[0] != lanes[3] {
+        fail .Invalid("condition must select a scalar")
+    }
+    src
+}
+
+priv fn declare_tess_sig(
+    mut rows: Vec<SignatureElement>,
+    reg: u32,
+    mask: u8,
+    system: u32,
+    allow_plain_sysval: bool,
+) fails { DxbcLowerError } {
+    let covered: u8 = 0
+    for i in 0u64..rows.len() {
+        if rows[i].register != reg || (rows[i].mask & mask) == 0u8 {
+            continue
+        }
+        let bits = rows[i].mask & mask
+        if system != 0u32 && rows[i].system_value != system {
+            fail .Invalid(
+                "conflicting system value $system for ${rows[i].semantic_name}${rows[i].semantic_index} (expected ${rows[i].system_value})",
+            )
+        }
+        if system == 0u32 && !allow_plain_sysval && rows[i].system_value != 0u32 {
+            fail .Invalid("missing system value declaration for ${rows[i].semantic_name}${rows[i].semantic_index}")
+        }
+        rows[i].declared_mask |= bits
+        covered |= bits
+    }
+    if covered != mask {
+        fail .Invalid("signature does not cover register $reg mask ${fmt_hex(mask.to_u64())}")
+    }
+}
+
+priv fn is_hull_global_decl(op: u32) -> bool {
+    (op >= 88u32 && op <= 90u32)
+        || op == 106u32
+        || (op >= 147u32 && op <= 152u32)
+        || (op >= 156u32 && op <= 162u32)
+}
+
+priv fn program_declare(
+    mut p: ProgramIr,
+    op: u32,
+    flags: u32,
+    mut r: WordReader,
+    words: [u32],
+) fails { DxbcLowerError } {
+    if p.stage == .Hull {
+        let is_global = is_hull_global_decl(op)
+        if p.phase == .HullDecls && !is_global {
+            fail .Invalid("declaration ${fmt_hex(op.to_u64())} disallowed inside hs_decls")
+        }
+        if p.phase != .HullDecls && is_global {
+            fail .Invalid("global declaration ${fmt_hex(op.to_u64())} outside hs_decls")
+        }
+    }
+    if op == 91u32 {
+        check_controls(flags, 0u32)?
+        let a = reader_operand(mut r, words)?
+        let _ = operand_mask(a)?
+        let count = reader_word(mut r, words)?
+        let base: u32 = match a.reg {
+            .Local(.Input(b)) | .Local(.Output(b)) | .Local(.Vertex(_, b)) => b
+            .InputControlPoint(idx, b) if idx.relative.is_none() => b
+            .OutputControlPoint(idx, b) if idx.relative.is_none() => b
+            .PatchConstant(idx) if idx.relative.is_none() => idx.base
+            _ => fail .Invalid("invalid dcl_indexrange operand")
+        }
+        let end_ok = match (try port_bytes.checked_add_u32(base, count)) {
+            .Ok(e) => e <= 32u32
+            .Err(_) => false
+        }
+        if count == 0u32 || !end_ok {
+            fail .Invalid("invalid dcl_indexrange $base..+$count")
+        }
+    } else if (op >= 92u32 && op <= 94u32) || op == 143u32 || op == 206u32 {
+        if p.stage != .Geometry {
+            fail .Invalid("geometry declaration outside geometry shader")
+        }
+        geom_decls_declare(mut p.geometry, op, flags, mut r, words)?
+    } else if op >= 147u32 && op <= 152u32 {
+        if !(p.stage is .Hull | .Domain) {
+            fail .Invalid("tessellation declaration outside hull/domain shader")
+        }
+        tess_decls_declare(mut p.tess_decls, p.stage, op, flags, mut r, words)?
+    } else if op == 153u32 && p.stage == .Hull && p.phase == .Fork {
+        check_controls(flags, 0u32)?
+        let n = reader_word(mut r, words)?
+        if n < 1u32 || n > 1024u32 || p.phase_instances.is_some() {
+            fail .Invalid("invalid or duplicate fork phase instance count $n")
+        }
+        p.phase_instances = .Some(n)
+    } else if op == 154u32 && p.stage == .Hull && p.phase == .Join {
+        check_controls(flags, 0u32)?
+        let n = reader_word(mut r, words)?
+        if n < 1u32 || n > 1024u32 || p.phase_instances.is_some() {
+            fail .Invalid("invalid or duplicate join phase instance count $n")
+        }
+        p.phase_instances = .Some(n)
+    } else if op == 153u32 || op == 154u32 {
+        fail .Invalid("hull instance count declaration in wrong phase")
+    } else if op >= 95u32 && op <= 103u32 && (p.stage is .Hull | .Domain) {
+        let input = op <= 100u32
+        if op >= 98u32 && op <= 100u32 {
+            fail .Invalid("pixel input declaration outside pixel shader")
+        }
+        check_controls(flags, 0u32)?
+        let a = reader_operand(mut r, words)?
+        let mask = operand_mask(a)?
+        let system: u32 = if op == 96u32 || op == 97u32 || op == 102u32 || op == 103u32 {
+            reader_word(mut r, words)?
+        } else {
+            0u32
+        }
+        if input {
+            match a.reg {
+                .Local(.PrimitiveId) => {
+                    if op != 95u32 || a.select != .Scalar {
+                        fail .Invalid("invalid vPrim declaration")
+                    }
+                    p.locals.insert(.PrimitiveId, 1u8)
+                    for i in 0u64..p.inputs.len() {
+                        if p.inputs[i].register == std.u32.MAX {
+                            p.inputs[i].declared_mask = 1u8
+                            break
+                        }
+                    }
+                }
+                .Local(.OutputControlPointId) if p.stage == .Hull && p.phase == .ControlPoint => {
+                    if op != 95u32 || a.select != .Scalar {
+                        fail .Invalid("invalid vOutputControlPointID declaration")
+                    }
+                    p.locals.insert(.OutputControlPointId, 1u8)
+                }
+                .Local(.ForkInstanceId) if p.stage == .Hull && p.phase == .Fork => {
+                    if op != 95u32 || a.select != .Scalar {
+                        fail .Invalid("invalid vForkInstanceID declaration")
+                    }
+                    p.locals.insert(.ForkInstanceId, 1u8)
+                }
+                .Local(.JoinInstanceId) if p.stage == .Hull && p.phase == .Join => {
+                    if op != 95u32 || a.select != .Scalar {
+                        fail .Invalid("invalid vJoinInstanceID declaration")
+                    }
+                    p.locals.insert(.JoinInstanceId, 1u8)
+                }
+                .Local(.DomainLocation) if p.stage == .Domain => {
+                    if op != 95u32 || p.locals.contains(.DomainLocation) {
+                        fail .Invalid("invalid or duplicate vDomain declaration")
+                    }
+                    p.locals.insert(.DomainLocation, mask)
+                }
+                .InputControlPoint(idx, reg) if idx.relative.is_none() && reg < 32u32 => {
+                    let count = idx.base
+                    let conflict = p.phase_vicp_count is .Some(old) && old != count
+                    if count < 1u32 || count > 32u32 || conflict {
+                        fail .Invalid("invalid or conflicting vicp count $count")
+                    }
+                    p.phase_vicp_count = .Some(count)
+                    declare_tess_sig(mut p.inputs, reg, mask, system, true)?
+                    p.phase_vicp[reg.to_u64()] |= mask
+                }
+                .OutputControlPoint(idx, reg)
+                    if idx.relative.is_none()
+                        && p.stage == .Hull
+                        && (p.phase is .Fork | .Join)
+                        && reg < 32u32 =>
+                {
+                    let count = idx.base
+                    if count != p.tess_decls.info.outputs {
+                        fail .Invalid("vocp count $count disagrees with hull outputs")
+                    }
+                    declare_tess_sig(mut p.outputs, reg, mask, system, true)?
+                    p.phase_vocp[reg.to_u64()] |= mask
+                }
+                .PatchConstant(idx)
+                    if idx.relative.is_none()
+                        && idx.base < 32u32
+                        && (p.stage == .Domain || (p.stage == .Hull && p.phase == .Join)) =>
+                {
+                    let reg = idx.base
+                    declare_tess_sig(mut p.patch_constants, reg, mask, system, true)?
+                    p.phase_vpc[reg.to_u64()] |= mask
+                }
+                _ => fail .Invalid("invalid tessellation input ${std.text.show(a.reg)} in ${std.text.show(p.phase)}")
+            }
+        } else {
+            let .Local(.Output(reg)) = a.reg else {
+                fail .Invalid("invalid tessellation output ${std.text.show(a.reg)}")
+            }
+            if reg >= 32u32 {
+                fail .Invalid("tessellation output o$reg out of range")
+            }
+            if p.stage == .Hull && (p.phase is .Fork | .Join) {
+                declare_signature(mut p.patch_constants, false, .Output(reg), mask, system, 0u32)?
+            } else {
+                declare_signature(mut p.outputs, false, .Output(reg), mask, system, 0u32)?
+            }
+            p.phase_out[reg.to_u64()] |= mask
+            map_or_mask_local(mut p.locals, .Output(reg), mask)
+        }
+    } else if op >= 95u32 && op <= 103u32 {
+        let input = op <= 100u32
+        let ps = op >= 98u32 && op <= 100u32
+        check_controls(flags, if ps { 0x7800u32 } else { 0u32 })?
+        let a = reader_operand(mut r, words)?
+        let mask = operand_mask(a)?
+        let .Local(raw_local) = a.reg else {
+            fail .Invalid("invalid stage register")
+        }
+        if p.stage == .Geometry && (raw_local is .PrimitiveId | .GsInstanceId) {
+            if op != 95u32 || a.select != .Scalar || p.locals.contains(raw_local) {
+                fail .Invalid("invalid or duplicate geometry system input ${std.text.show(raw_local)}")
+            }
+            p.locals.insert(raw_local, mask)
+            if raw_local == .PrimitiveId {
+                for i in 0u64..p.inputs.len() {
+                    if p.inputs[i].register == std.u32.MAX {
+                        p.inputs[i].declared_mask = 1u8
+                        break
+                    }
+                }
+            }
+            return
+        }
+        let local: Local = if p.stage == .Geometry && input {
+            let .Vertex(n, reg) = raw_local else {
+                fail .Invalid("geometry input requires a primitive vertex count")
+            }
+            geom_decls_vertices(mut p.geometry, n)?
+            .Input(reg)
+        } else {
+            raw_local
+        }
+        let system: u32 = if op == 96u32 || op == 97u32 || op == 99u32 || op == 100u32 || op == 102u32 || op == 103u32 {
+            reader_word(mut r, words)?
+        } else {
+            0u32
+        }
+        if p.stage == .Compute {
+            let valid: u8 = match local {
+                .Dispatch | .Group | .Thread => 7u8
+                .Flat => 1u8
+                _ => 0u8
+            }
+            if op != 95u32 || (mask & (valid ^ 0xFFu8)) != 0u8 || p.locals.contains(local) {
+                fail .Invalid("invalid compute input ${std.text.show(local)} mask ${fmt_hex(mask.to_u64())}")
+            }
+        } else {
+            let bad_in = input && (ps != (p.stage == .Fragment) || !(local is .Input(_)))
+            let bad_out = !input && !(local is .Output(_) | .Depth)
+            if bad_in || bad_out {
+                fail .Invalid("wrong stage declaration for ${std.text.show(local)}")
+            }
+            if input {
+                declare_signature(mut p.inputs, true, local, mask, system, flags >> 11)?
+            } else {
+                declare_signature(mut p.outputs, false, local, mask, system, flags >> 11)?
+            }
+        }
+        map_or_mask_local(mut p.locals, local, mask)
+    } else if op == 104u32 {
+        check_controls(flags, 0u32)?
+        let n = reader_word(mut r, words)?
+        if n > 4096u32 || p.temps.is_some() {
+            fail .Invalid("invalid or duplicate dcl_temps")
+        }
+        p.temps = .Some(n)
+    } else if op == 105u32 {
+        check_controls(flags, 0u32)?
+        let slot = reader_word(mut r, words)?
+        let count = reader_word(mut r, words)?
+        let comps = reader_word(mut r, words)?
+        let used: u32 = 0
+        p.indexable_temps.for_each { _, decl => used += decl.count }
+        if slot >= 4096u32
+            || count == 0u32
+            || comps < 1u32
+            || comps > 4u32
+            || count > 4096u32 - used
+            || p.indexable_temps.contains(slot)
+        {
+            fail .Invalid("invalid or duplicate dcl_indexableTemp x${slot}[$count], $comps")
+        }
+        p.indexable_temps.insert(slot, XTempDecl { count, comps })
+    } else if op == 106u32 {
+        // Conservatively keep instruction order and precision even if
+        // refactoring is permitted. Raw/structured enablement is a cap.
+        check_controls(flags, 0x800u32 | 0x2000u32 | 0x4000u32)?
+        if p.globals {
+            fail .Invalid("duplicate dcl_globalFlags")
+        }
+        p.globals = true
+        p.early_depth = (flags & 0x2000u32) != 0u32
+        if p.early_depth && p.stage != .Fragment {
+            fail .Invalid("early depth outside pixel shader")
+        }
+    } else if op == 155u32 {
+        check_controls(flags, 0u32)?
+        if p.stage != .Compute || p.group.is_some() {
+            fail .Invalid("unexpected dcl_thread_group")
+        }
+        let gx = reader_word(mut r, words)?
+        let gy = reader_word(mut r, words)?
+        let gz = reader_word(mut r, words)?
+        p.group = .Some(validate_group_size([gx, gy, gz])?)
+    } else if op == 159u32 || op == 160u32 {
+        check_controls(flags, 0u32)?
+        let a = reader_operand(mut r, words)?
+        operand_plain(a)?
+        let .Shared(id) = a.reg else {
+            fail .Invalid("expected group-shared register")
+        }
+        let stride_opt: Option<u32> = if op == 160u32 {
+            .Some(validate_stride(reader_word(mut r, words)?)?)
+        } else {
+            .None
+        }
+        let count_word = reader_word(mut r, words)?
+        let bytes = try {
+            port_bytes.checked_mul_u32(count_word, stride_opt ?? 1u32)?
+        } catch {
+            _ => fail .Invalid("group-shared size overflow")
+        }
+        let used: u32 = 0
+        p.shared.for_each { _, g => used += g.bytes }
+        if p.stage != .Compute
+            || bytes == 0u32
+            || (bytes % 4u32) != 0u32
+            || bytes > 32768u32 - used
+            || p.shared.contains(id)
+        {
+            fail .Invalid("invalid group-shared allocation g$id ($bytes bytes)")
+        }
+        p.shared.insert(id, SharedMem { stride: stride_opt, bytes, atomic: false })
+    } else {
+        let a = reader_operand(mut r, words)?
+        operand_plain(a)?
+        let returns: Option<u32> = .None
+        let counter = false
+        let (key, resource) = if op == 89u32 {
+            check_controls(flags, 0x800u32)?
+            let .Constant(slot, idx) = a.reg else {
+                fail .Invalid("expected constant buffer declaration")
+            }
+            if idx.relative.is_some() {
+                fail .Invalid("expected constant buffer declaration")
+            }
+            let vectors = idx.base
+            if vectors == 0u32 {
+                fail .Unsupported("unsized constant buffer declaration")
+            }
+            if vectors > 4096u32 {
+                fail .Invalid("cb$slot has $vectors vectors")
+            }
+            (ResourceKey { class: .Cbv, register: slot }, Resource.ConstantBuffer { vectors })
+        } else if op == 90u32 {
+            check_controls(flags, 0u32)?
+            (operand_handle(a, .Sampler)?, Resource.Sampler)
+        } else if op == 88u32 || op == 156u32 {
+            check_controls(flags, 0xF800u32)?
+            let raw = reader_word(mut r, words)?
+            let t = decode_return_scalar(raw)?
+            returns = .Some(raw)
+            let dim = flags >> 11
+            let res: Resource = match dim {
+                1u32 => .TypedBuffer(t)
+                3u32 => .Texture2D(t)
+                6u32 if op == 88u32 => .TextureCube(t)
+                6u32 => fail .Invalid("a cube cannot be bound as a UAV")
+                8u32 => .Texture2DArray(t)
+                n => fail .Unsupported("typed resource dimension $n")
+            }
+            let class: dxbc_core.DescriptorRangeType = if op == 88u32 { .Srv } else { .Uav }
+            (operand_handle(a, class)?, res)
+        } else {
+            // 157, 158, 161, 162
+            check_controls(flags, if op == 158u32 { 0x0080_0000u32 } else { 0u32 })?
+            counter = op == 158u32 && (flags & 0x0080_0000u32) != 0u32
+            let res: Resource = if op == 158u32 || op == 162u32 {
+                .StructuredBuffer { stride: validate_stride(reader_word(mut r, words)?)? }
+            } else {
+                .RawBuffer
+            }
+            let class: dxbc_core.DescriptorRangeType = if op <= 158u32 { .Uav } else { .Srv }
+            (operand_handle(a, class)?, res)
+        }
+        if p.resources.contains(key) {
+            fail .Invalid("duplicate declaration for ${binding_name(key)}")
+        }
+        p.resources.insert(
+            key,
+            ResourceDecl {
+                resource
+                returns
+                read: false
+                write: false
+                counter
+                comparison: false
+                non_comparison: false
+                atomic: false
+            },
+        )
+    }
+}
+
+priv fn program_local(mut p: ProgramIr, raw_local: Local, mask: u8) fails { DxbcLowerError } {
+    if p.stage == .Geometry && raw_local == .GsInstanceId && p.geometry.instances.is_some() && mask == 1u8 {
+        return
+    }
+    if p.stage == .Hull && raw_local == .OutputControlPointId && p.phase == .ControlPoint && mask == 1u8 {
+        return
+    }
+    if p.stage == .Hull && raw_local == .ForkInstanceId && p.phase == .Fork && mask == 1u8 {
+        return
+    }
+    if p.stage == .Hull && raw_local == .JoinInstanceId && p.phase == .Join && mask == 1u8 {
+        return
+    }
+    let local: Local = match raw_local {
+        .Vertex(vi, reg) if p.stage == .Geometry && vi < p.geometry.info.input_vertices => .Input(reg)
+        .Vertex(_, _) => fail .Invalid("invalid primitive input ${std.text.show(raw_local)}")
+        .Input(_) if p.stage == .Geometry => fail .Invalid("invalid primitive input ${std.text.show(raw_local)}")
+        _ => raw_local
+    }
+    if local is .IndexedTemp(slot, idx) {
+        let .Some(decl) = p.indexable_temps.get_view(slot) else {
+            fail .Invalid("undeclared x$slot")
+        }
+        let valid_mask: u8 = (1u8 << decl.comps.to_u8()) - 1u8
+        if (mask & (valid_mask ^ 0xFFu8)) != 0u8 {
+            fail .Invalid("x$slot lanes ${fmt_hex(mask.to_u64())} exceed ${decl.comps} components")
+        }
+        if idx.relative.is_none() && idx.base >= decl.count {
+            fail .Invalid("x${slot}[${idx.base}] exceeds ${decl.count}")
+        }
+        if idx.relative is .Some(ri) {
+            program_index_reg(mut p, ri.reg, ri.lane)?
+        }
+        return
+    }
+    if local is .Temp(i) {
+        if i >= (p.temps ?? 0u32) {
+            fail .Invalid("r$i outside dcl_temps")
+        }
+        p.locals.insert(local, 15u8)
+    }
+    let decl_mask: u8 = p.locals.lookup(local) ?? 0u8
+    if (decl_mask & mask) != mask {
+        fail .Invalid("undeclared ${std.text.show(local)} lanes ${fmt_hex(mask.to_u64())}")
+    }
+}
+
+priv fn program_dest(mut p: ProgramIr, a: Operand, allow_null: bool) -> Option<Dest> fails { DxbcLowerError } {
+    operand_plain(a)?
+    if allow_null && a.reg == .Null && a.select == .None {
+        return .None
+    }
+    let mask = operand_mask(a)?
+    match a.reg {
+        .Local(local) if local is .Temp(_) | .IndexedTemp(_, _) | .Output(_) | .Depth => {
+            program_local(mut p, local, mask)?
+            if !(local is .IndexedTemp(_, _)) {
+                map_or_mask_local(mut p.written, local, mask)
+            }
+            .Some(Dest { local, mask })
+        }
+        .Local(.IndexedOutput(base, idx_reg, lane)) if p.stage == .Hull && (p.phase is .Fork | .Join) => {
+            if base >= 32u32 {
+                fail .Invalid("indexed output base o$base out of range")
+            }
+            program_index_reg(mut p, idx_reg, lane)?
+            p.phase_indexed_output = true
+            .Some(Dest { local: .IndexedOutput(base, idx_reg, lane), mask })
+        }
+        _ => fail .Invalid("invalid destination ${std.text.show(a.reg)}")
+    }
+}
+
+priv fn program_source(mut p: ProgramIr, mut r: WordReader, words: [u32], mask: u8) -> Operand fails { DxbcLowerError } {
+    let op = reader_operand(mut r, words)?
+    program_value(mut p, op, mask)?
+}
+
+priv fn program_value(mut p: ProgramIr, a: Operand, mask: u8) -> Operand fails { DxbcLowerError } {
+    let sw = operand_lanes(a)?
+    let used: u8 = 0
+    for i in 0u8..4u8 {
+        if (mask & (1u8 << i)) != 0u8 {
+            used |= 1u8 << sw[i.to_u64()]
+        }
+    }
+    let rel_idx: Option<RegIndex> = match a.reg {
+        .Local(local) => {
+            program_local(mut p, local, used)?
+            .None
+        }
+        .Literal(_) => .None
+        .Constant(slot, idx) => {
+            let key = ResourceKey { class: .Cbv, register: slot }
+            let d = program_access_read(p, key)?
+            d.read = true
+            p.resources.insert(key, d)
+            let .ConstantBuffer { vectors } = d.resource else {
+                fail .Invalid("expected constant buffer declaration")
+            }
+            if idx.relative.is_none() && idx.base >= vectors {
+                fail .Invalid("cb${slot}[${idx.base}] exceeds $vectors vectors")
+            }
+            .Some(idx)
+        }
+        .ImmediateBuffer(idx) => {
+            if p.immediate.is_empty() || (idx.relative.is_none() && idx.base.to_u64() >= p.immediate.len()) {
+                fail .Invalid("immediate constant buffer absent or index out of range")
+            }
+            .Some(idx)
+        }
+        .InputControlPoint(cp, reg) => {
+            if !(p.stage is .Hull | .Domain) || reg >= 32u32 {
+                fail .Invalid("invalid vicp[${std.text.show(cp)}][$reg]")
+            }
+            let limit = p.phase_vicp_count ?? p.tess_decls.info.inputs
+            if cp.relative.is_none() && cp.base >= limit {
+                fail .Invalid("vicp control point ${cp.base} exceeds $limit")
+            }
+            if (p.phase_vicp[reg.to_u64()] & used) != used {
+                fail .Invalid("undeclared vicp[*][$reg] lanes ${fmt_hex(used.to_u64())}")
+            }
+            .Some(cp)
+        }
+        .OutputControlPoint(cp, reg) => {
+            if p.stage != .Hull || !(p.phase is .Fork | .Join) || reg >= 32u32 {
+                fail .Invalid("invalid vocp[${std.text.show(cp)}][$reg]")
+            }
+            let limit = p.tess_decls.info.outputs
+            if cp.relative.is_none() && cp.base >= limit {
+                fail .Invalid("vocp control point ${cp.base} exceeds $limit")
+            }
+            if (p.phase_vocp[reg.to_u64()] & used) != used {
+                fail .Invalid("undeclared vocp[*][$reg] lanes ${fmt_hex(used.to_u64())}")
+            }
+            .Some(cp)
+        }
+        .PatchConstant(idx) => {
+            if !(p.stage == .Domain || (p.stage == .Hull && p.phase == .Join)) {
+                fail .Invalid("vpc read outside domain or hull join phase")
+            }
+            if idx.relative.is_none() {
+                if idx.base >= 32u32 || (p.phase_vpc[idx.base.to_u64()] & used) != used {
+                    fail .Invalid("undeclared vpc${idx.base} lanes ${fmt_hex(used.to_u64())}")
+                }
+            } else {
+                let any_lane = for k in 0u64..32u64 {
+                    if (p.phase_vpc[k] & used) != 0u8 { break true }
+                } else {
+                    false
+                }
+                if idx.base >= 32u32 || !any_lane {
+                    fail .Invalid("undeclared indexed vpc lanes ${fmt_hex(used.to_u64())}")
+                }
+            }
+            .Some(idx)
+        }
+        _ => fail .Invalid("invalid value source ${std.text.show(a.reg)}")
+    }
+    if rel_idx is .Some(idx) {
+        if idx.relative is .Some(ri) {
+            program_index_reg(mut p, ri.reg, ri.lane)?
+        }
+    }
+    a
+}
+
+priv fn program_access_read(p: ProgramIr, key: ResourceKey) -> ResourceDecl fails { DxbcLowerError } {
+    let .Some(d) = p.resources.get_view(key) else {
+        fail .Invalid("undeclared ${binding_name(key)}")
+    }
+    ResourceDecl {
+        resource: d.resource
+        returns: d.returns
+        read: d.read
+        write: d.write
+        counter: d.counter
+        comparison: d.comparison
+        non_comparison: d.non_comparison
+        atomic: d.atomic
+    }
+}
+
+priv fn validate_stride(n: u32) -> u32 fails { DxbcLowerError } {
+    if n == 0u32 || (n % 4u32) != 0u32 || n > 2048u32 {
+        fail .Invalid("structured stride $n")
+    }
+    n
+}
+
+priv fn decode_return_scalar(returns: u32) -> Scalar fails { DxbcLowerError } {
+    match returns {
+        0x1111u32 | 0x2222u32 | 0x5555u32 => .Float
+        0x3333u32 => .Int
+        0x4444u32 => .Uint
+        _ => fail .Unsupported("resource return types ${fmt_hex_padded(returns.to_u64(), 4)}")
+    }
+}

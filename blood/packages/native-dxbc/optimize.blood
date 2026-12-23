@@ -1,0 +1,455 @@
+namespace native_dxbc
+
+// Local facts for bit-preserving simplification and checking programmable
+// gather offsets. A fact holds on every path to the next instruction. Drop
+// facts at each control-flow boundary instead of guessing how branches merge.
+
+/// Source transformations and proofs. These counts do not predict GPU time.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct Optimizations {
+    pub folded_instructions: u64 = 0
+    pub removed_instructions: u64 = 0
+    /// Redundant static constant-buffer vector reads replaced with a local.
+    pub reused_constant_loads: u64 = 0
+    pub proven_gather_offsets: u64 = 0
+}
+
+pub fn Optimizations.zero() -> Optimizations {
+    Optimizations {}
+}
+
+@derive(Copy, Eq, Show)
+priv enum ValFact {
+    Unknown
+    Bits(u32)
+    /// Every possible signed low-six-bit value fits Metal's `[-8, 7]` offset.
+    GatherOffset
+}
+
+priv fn val_fact_fits_gather(v: ValFact) -> bool {
+    match v {
+        .Unknown => false
+        .GatherOffset => true
+        .Bits(bits) => {
+            let signed = ((bits & 63u32).to_i32() ^ 32i32) - 32i32
+            signed >= -8i32 && signed <= 7i32
+        }
+    }
+}
+
+priv fn val_fact_join(a: ValFact, b: ValFact) -> ValFact {
+    if a == b {
+        a
+    } else if val_fact_fits_gather(a) && val_fact_fits_gather(b) {
+        .GatherOffset
+    } else {
+        .Unknown
+    }
+}
+
+priv fn unknown4() -> [ValFact; 4] {
+    [.Unknown, .Unknown, .Unknown, .Unknown]
+}
+
+@overflow(wrap)
+priv fn wrap_neg_u32(a: u32) -> u32 {
+    0u32 - a
+}
+
+@overflow(wrap)
+priv fn wrap_shl_u32(a: u32, b: u32) -> u32 {
+    a << (b & 31u32)
+}
+
+@overflow(wrap)
+priv fn wrap_shr_u32(a: u32, b: u32) -> u32 {
+    a >> (b & 31u32)
+}
+
+@overflow(wrap)
+priv fn wrap_ashr_u32(a: u32, b: u32) -> u32 {
+    (a.to_i32() >> (b & 31u32).to_i32()).to_u32()
+}
+
+priv fn facts_read(facts: Map<u32, [ValFact; 4]>, a: Operand, lane: u8) -> ValFact {
+    if a.modifier != .None {
+        return .Unknown
+    }
+    let idx = operand_lanes_unchecked(a)[lane.to_u64()].to_u64()
+    match a.reg {
+        .Literal(v) => .Bits(v[idx])
+        .Local(.Temp(n)) => match facts.get_view(n) {
+            .Some(v) => v[idx]
+            .None => .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+priv fn facts_write(mut facts: Map<u32, [ValFact; 4]>, d: Dest, values: [ValFact; 4]) {
+    if d.local is .Temp(n) {
+        let reg = match facts.get_view(n) {
+            .Some(cur) => [cur[0], cur[1], cur[2], cur[3]]
+            .None => unknown4()
+        }
+        for i in 0u8..4u8 {
+            if (d.mask & (1u8 << i)) != 0u8 {
+                reg[i.to_u64()] = values[i.to_u64()]
+            }
+        }
+        facts.insert(n, reg)
+    }
+}
+
+priv fn facts_eval(facts: Map<u32, [ValFact; 4]>, op: Alu, args: [Operand; 4], arg_count: u8, lane: u8) -> ValFact {
+    let a0 = facts_read(facts, args[0], lane)
+    if op == .Mov {
+        return a0
+    }
+    if op == .Movc {
+        let a1 = facts_read(facts, args[1], lane)
+        let a2 = facts_read(facts, args[2], lane)
+        return match a0 {
+            .Bits(0u32) => a2
+            .Bits(_) => a1
+            _ => val_fact_join(a1, a2)
+        }
+    }
+    if op == .And {
+        let a1 = facts_read(facts, args[1], lane)
+        let a0_bits = a0 is .Bits(_)
+        let a1_bits = a1 is .Bits(_)
+        let a0_low = a0 is .Bits(v) && (v & 56u32) == 0u32
+        let a1_low = a1 is .Bits(v) && (v & 56u32) == 0u32
+        if (a0_low || a1_low) && !(a0_bits && a1_bits) {
+            return .GatherOffset
+        }
+    }
+    // No host float folding. Preserve NaN payloads, denormal behavior,
+    // rounding and the original contraction boundaries.
+    let .Bits(a) = a0 else {
+        return .Unknown
+    }
+    if arg_count == 1u8 {
+        return match op {
+            .Not => .Bits(a ^ 0xFFFF_FFFFu32)
+            .Ineg => .Bits(wrap_neg_u32(a))
+            .CountBits => .Bits(std.u32.popcount(a))
+            .Reverse => .Bits(std.u32.reverse_bits(a))
+            _ => .Unknown
+        }
+    }
+    let .Bits(b) = facts_read(facts, args[1], lane) else {
+        return .Unknown
+    }
+    match op {
+        .And => .Bits(a & b)
+        .Or => .Bits(a | b)
+        .Xor => .Bits(a ^ b)
+        .Iadd => .Bits(std.u32.wrapping_add(a, b))
+        .Ishl => .Bits(wrap_shl_u32(a, b))
+        .Ushr => .Bits(wrap_shr_u32(a, b))
+        .Ishr => .Bits(wrap_ashr_u32(a, b))
+        .Umin => .Bits(if a < b { a } else { b })
+        .Umax => .Bits(if a > b { a } else { b })
+        .Imad | .Umad => {
+            let .Bits(c) = facts_read(facts, args[2], lane) else {
+                return .Unknown
+            }
+            .Bits(std.u32.wrapping_add(std.u32.wrapping_mul(a, b), c))
+        }
+        _ => .Unknown
+    }
+}
+
+priv fn args_has_constant(args: [Operand; 4], arg_count: u8) -> bool {
+    for i in 0u8..arg_count {
+        if args[i.to_u64()].reg is .Constant(_, _) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_optimize(mut p: ProgramIr) -> Optimizations fails { DxbcLowerError } {
+    if p.stage == .Hull {
+        let total = Optimizations.zero()
+        for i in 0u64..p.phases.len() {
+            let s = run_optimize_block(mut p.phases[i].code, mut p.phases[i].locals)?
+            total.folded_instructions += s.folded_instructions
+            total.removed_instructions += s.removed_instructions
+            total.reused_constant_loads += s.reused_constant_loads
+            total.proven_gather_offsets += s.proven_gather_offsets
+        }
+        return total
+    }
+    run_optimize_block(mut p.code, mut p.locals)?
+}
+
+priv fn clear_dead_lane(mut dead: Map<u32, u8>, reg: u32, lane: u8) {
+    let cur: u8 = dead.lookup(reg) ?? 0u8
+    dead.insert(reg, cur & ((1u8 << lane) ^ 0xFFu8))
+}
+
+priv fn run_optimize_block(
+    mut code: Vec<Step>,
+    mut locals: Map<Local, u8>,
+) -> Optimizations fails { DxbcLowerError } {
+    let stats = Optimizations.zero()
+    let facts: Map<u32, [ValFact; 4]> = Map.new()
+    for si in 0u64..code.len() {
+        let step_word = code[si].word
+        let step_opcode = code[si].opcode
+        match code[si].op {
+            .Alu { op, dst, args, arg_count, saturate } => {
+                if saturate || alu_second(op).is_some() {
+                    if dst[0] is .Some(d) { facts_write(mut facts, d, unknown4()) }
+                    if dst[1] is .Some(d) { facts_write(mut facts, d, unknown4()) }
+                    continue
+                }
+                let .Some(d) = dst[0] else { continue }
+                let values = unknown4()
+                let bits: [u32; 4] = [0u32; 4]
+                let fold = op != .Mov && !args_has_constant(args, arg_count)
+                for lane in 0u8..4u8 {
+                    if (d.mask & (1u8 << lane)) != 0u8 {
+                        let v = facts_eval(facts, op, args, arg_count, lane)
+                        values[lane.to_u64()] = v
+                        if v is .Bits(b) {
+                            bits[lane.to_u64()] = b
+                        } else {
+                            fold = false
+                        }
+                    }
+                }
+                facts_write(mut facts, d, values)
+                if fold {
+                    let new_args: [Operand; 4] = [
+                        Operand { reg: .Literal(bits), select: .Swizzle([0u8, 1u8, 2u8, 3u8]), modifier: .None },
+                        operand_dummy(),
+                        operand_dummy(),
+                        operand_dummy(),
+                    ]
+                    code[si] = Step {
+                        word: step_word
+                        opcode: step_opcode
+                        op: .Alu { op: .Mov, dst, args: new_args, arg_count: 1u8, saturate: false }
+                    }
+                    stats.folded_instructions += 1
+                }
+            }
+            .Memory(m) => {
+                if m.action is .Sample { mode, .. } {
+                    let offset_opt: Option<Operand> = match mode {
+                        .Gather { offset, .. } => offset
+                        .GatherCompare { offset, .. } => offset
+                        _ => .None
+                    }
+                    if offset_opt is .Some(offset) {
+                        for lane in 0u8..2u8 {
+                            let v = facts_read(facts, offset, lane)
+                            if !val_fact_fits_gather(v) {
+                                fail error_at(
+                                    .Unsupported(
+                                        "gather4_po offset lane $lane is not proven in Metal range [-8,7] (${std.text.show(v)})",
+                                    ),
+                                    step_word,
+                                    step_opcode,
+                                )
+                            }
+                        }
+                        stats.proven_gather_offsets += 1
+                    }
+                }
+                if m.result is .Some(mr) {
+                    facts_write(mut facts, mr.dest, unknown4())
+                }
+            }
+            _ => facts.clear()
+        }
+    }
+    // Backwards within each uninterrupted ALU run. A lane is dead only
+    // after a later overwrite with no intervening read. Include address
+    // operands and read all sources before changing either destination.
+    let dead: Map<u32, u8> = Map.new()
+    let orig = std.mem.replace(mut code, [])
+    let kept: Vec<Step> = Vec.with_capacity(orig.len())
+    while (try orig.pop()).ok() is .Some(step) {
+        let is_alu = step.op is .Alu { .. }
+        if !is_alu {
+            dead.clear()
+            kept.push(move step)
+            continue
+        }
+        let .Alu { op, dst, args, arg_count, .. } = step.op else { continue }
+        let overwritten = true
+        for di in 0u64..2u64 {
+            if dst[di] is .Some(d) {
+                let is_dead = match d.local {
+                    .Temp(n) => ((dead.lookup(n) ?? 0u8) & d.mask) == d.mask
+                    _ => false
+                }
+                if !is_dead {
+                    overwritten = false
+                }
+            }
+        }
+        if overwritten && !args_has_constant(args, arg_count) {
+            stats.removed_instructions += 1
+            continue
+        }
+        let mask: u8 = 0
+        for di in 0u64..2u64 {
+            if dst[di] is .Some(d) {
+                mask |= d.mask
+                match d.local {
+                    .Temp(n) => {
+                        let cur: u8 = dead.lookup(n) ?? 0u8
+                        dead.insert(n, cur | d.mask)
+                    }
+                    .IndexedOutput(_, .Temp(n), lane) => clear_dead_lane(mut dead, n, lane)
+                    .IndexedTemp(_, idx) => {
+                        if idx.relative is .Some(ri) && (ri.reg is .Temp(n)) {
+                            clear_dead_lane(mut dead, n, ri.lane)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let rmask = alu_read_mask(op, mask)
+        for ai in 0u8..arg_count {
+            let a = args[ai.to_u64()]
+            match a.reg {
+                .Local(.Temp(n)) => {
+                    let sw = operand_lanes_unchecked(a)
+                    for lane in 0u8..4u8 {
+                        if (rmask & (1u8 << lane)) != 0u8 {
+                            clear_dead_lane(mut dead, n, sw[lane.to_u64()])
+                        }
+                    }
+                }
+                .Local(.IndexedTemp(_, idx))
+                    | .Constant(_, idx)
+                    | .ImmediateBuffer(idx)
+                    | .InputControlPoint(idx, _)
+                    | .OutputControlPoint(idx, _)
+                    | .PatchConstant(idx) =>
+                {
+                    if idx.relative is .Some(ri) && (ri.reg is .Temp(n)) {
+                        clear_dead_lane(mut dead, n, ri.lane)
+                    }
+                }
+                _ => {}
+            }
+        }
+        kept.push(move step)
+    }
+    kept.reverse()
+    code = kept
+    stats.reused_constant_loads = reuse_constants(mut code, mut locals)
+    stats
+}
+
+@derive(Copy, Eq)
+priv struct CbUse {
+    pub count: u64
+    pub loaded: bool
+}
+
+priv fn fixed_cb_key(a: Operand) -> Option<u64> {
+    if a.reg is .Constant(slot, idx) && idx.relative.is_none() {
+        .Some((slot.to_u64() << 32) | idx.base.to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn flush_cb_run(
+    move run: Vec<Step>,
+    mut uses: Map<u64, CbUse>,
+    mut code: Vec<Step>,
+    mut locals: Map<Local, u8>,
+) -> u64 {
+    let reused: u64 = 0
+    for step in move run {
+        let step_word = step.word
+        let step_opcode = step.opcode
+        let .Alu { op, dst, args, arg_count, saturate } = step.op else { continue }
+        let new_args = args
+        for ai in 0u8..arg_count {
+            let idx_a = ai.to_u64()
+            let arg = new_args[idx_a]
+            let .Some(key) = fixed_cb_key(arg) else { continue }
+            let usage = uses.lookup(key) ?? CbUse { count: 0, loaded: false }
+            if usage.count < 2 {
+                continue
+            }
+            let slot = (key >> 32).to_u32()
+            let base = (key & 0xFFFF_FFFFu64).to_u32()
+            let local = Local.ConstantValue(slot, base)
+            if usage.loaded {
+                reused += 1
+            } else {
+                uses.insert(key, CbUse { count: usage.count, loaded: true })
+                locals.insert(local, 15u8)
+                let load_args: [Operand; 4] = [
+                    Operand { reg: arg.reg, select: .Swizzle([0u8, 1u8, 2u8, 3u8]), modifier: .None },
+                    operand_dummy(),
+                    operand_dummy(),
+                    operand_dummy(),
+                ]
+                code.push(Step {
+                    word: step_word
+                    opcode: step_opcode
+                    op: .Alu {
+                        op: .Mov
+                        dst: [.Some(Dest { local, mask: 15u8 }), .None]
+                        args: load_args
+                        arg_count: 1u8
+                        saturate: false
+                    }
+                })
+            }
+            new_args[idx_a] = Operand { reg: .Local(local), select: arg.select, modifier: arg.modifier }
+        }
+        code.push(Step {
+            word: step_word
+            opcode: step_opcode
+            op: .Alu { op, dst, args: new_args, arg_count, saturate }
+        })
+    }
+    reused
+}
+
+/// Materialize a repeatedly used vector at its first read, before any swizzle
+/// or modifier. Never speculate a load into an untaken path or reuse it across
+/// a memory operation, barrier, loop back edge or caller-owned geometry hook.
+priv fn reuse_constants(mut code: Vec<Step>, mut locals: Map<Local, u8>) -> u64 {
+    let input = std.mem.replace(mut code, [])
+    let run: Vec<Step> = []
+    let uses: Map<u64, CbUse> = Map.new()
+    let reused: u64 = 0
+    for step in move input {
+        if step.op is .Alu { args, arg_count, .. } {
+            for ai in 0u8..arg_count {
+                if fixed_cb_key(args[ai.to_u64()]) is .Some(key) {
+                    let cur = uses.lookup(key) ?? CbUse { count: 0, loaded: false }
+                    uses.insert(key, CbUse { count: cur.count + 1, loaded: cur.loaded })
+                }
+            }
+            run.push(move step)
+        } else {
+            if !run.is_empty() {
+                let batch = std.mem.replace(mut run, [])
+                reused += flush_cb_run(move batch, mut uses, mut code, mut locals)
+                uses.clear()
+            }
+            code.push(move step)
+        }
+    }
+    if !run.is_empty() {
+        reused += flush_cb_run(move run, mut uses, mut code, mut locals)
+    }
+    reused
+}

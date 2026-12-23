@@ -1,0 +1,308 @@
+namespace native_dxbc
+
+// A union of written lanes is insufficient for linked stages. Intersect
+// definite writes on every incoming path, including loop back edges. A GS
+// emit invalidates the output registers, even for an incomplete strip.
+
+priv struct CfgBlock {
+    pub begin: u64
+    pub alternate: Option<u64>
+    pub has_default: bool
+    pub breaks: Vec<u64>
+}
+
+// The decoder already checked block nesting, case uniqueness and jump scopes.
+priv fn build_cfg_edges(code: [Step]) -> Vec<Vec<u64>> {
+    let n = code.len()
+    let next: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        next.push([i + 1])
+    }
+    let stack: Vec<CfgBlock> = []
+    for i in 0u64..n {
+        match code[i].op {
+            .If(_) | .Switch(_) | .Loop => {
+                if code[i].op is .Switch(_) {
+                    next[i].clear()
+                }
+                stack.push(CfgBlock { begin: i, alternate: .None, has_default: false, breaks: [] })
+            }
+            .Else => {
+                let top = stack.len() - 1
+                stack[top].alternate = .Some(i)
+            }
+            .Case(label) => {
+                let top = stack.len() - 1
+                if label.is_none() {
+                    stack[top].has_default = true
+                }
+                let begin = stack[top].begin
+                next[begin].push(i + 1)
+            }
+            .End => {
+                let .Ok(b) = try stack.pop() else { continue }
+                match code[b.begin].op {
+                    .If(_) => {
+                        let target = (b.alternate ?? i) + 1
+                        next[b.begin].push(target)
+                        if b.alternate is .Some(e) {
+                            next[e] = [i + 1]
+                        }
+                    }
+                    .Loop => next[i] = [b.begin + 1]
+                    .Switch(_) if !b.has_default => next[b.begin].push(i + 1)
+                    _ => {}
+                }
+                for j in b.breaks {
+                    next[j].push(i + 1)
+                }
+            }
+            .Jump { kind, cond } => {
+                if cond.is_none() {
+                    next[i].clear()
+                }
+                match kind {
+                    .Break => {
+                        let k = stack.len()
+                        while k > 0 {
+                            k -= 1
+                            if code[stack[k].begin].op is .Loop | .Switch(_) {
+                                stack[k].breaks.push(i)
+                                break
+                            }
+                        }
+                    }
+                    .Continue => {
+                        let k = stack.len()
+                        while k > 0 {
+                            k -= 1
+                            if code[stack[k].begin].op is .Loop {
+                                next[i].push(stack[k].begin + 1)
+                                break
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    next
+}
+
+priv fn apply_write_33(mut written: [u8; 33], d: Dest) {
+    match d.local {
+        .Output(n) if n < 32u32 => written[n.to_u64()] |= d.mask
+        .Depth => written[32] |= d.mask
+        _ => {}
+    }
+}
+
+priv fn check_writes(p: ProgramIr, pixel: Option<shader_types.FragmentOutputs>) fails { DxbcLowerError } {
+    // Every destination must be covered by an original output declaration.
+    for f in p.outputs {
+        if f.register >= 32u32 && !(pixel.is_some() && sig_local(f, false) == .Depth) {
+            fail .Unsupported("linked outputs require registers o0 through o31")
+        }
+    }
+    let next = build_cfg_edges(p.code)
+    let incoming: Vec<Option<[u8; 33]>> = Vec.with_capacity(p.code.len() + 1)
+    for _ in 0u64..(p.code.len() + 1) {
+        incoming.push(.None)
+    }
+    // The separate scalar depth register never aliases an ordinary o#.
+    incoming[0] = .Some([0u8; 33])
+    let pending: Vec<u64> = [0]
+    let head: u64 = 0
+    while head < pending.len() {
+        let i = pending[head]
+        head += 1
+        if i >= p.code.len() {
+            fail .Invalid("linked entry falls through without ret")
+        }
+        let step_word = p.code[i].word
+        let .Some(written_val) = incoming[i] else { continue }
+        let written = written_val
+        match p.code[i].op {
+            .Alu { dst, .. } => {
+                if dst[0] is .Some(d) { apply_write_33(mut written, d) }
+                if dst[1] is .Some(d) { apply_write_33(mut written, d) }
+            }
+            .Memory(m) => {
+                if m.result is .Some(mr) {
+                    apply_write_33(mut written, mr.dest)
+                }
+            }
+            .Jump { kind: .Return, .. } if p.stage == .Geometry => {}
+            .Stream { emit: true, .. } | .Jump { kind: .Return, .. } => {
+                for f in p.outputs {
+                    let slot: u64 = if sig_local(f, false) == .Depth { 32u64 } else { f.register.to_u64() }
+                    let required: u8 = match pixel {
+                        .Some(o) if slot < 8 => o.source_mask(slot)
+                        _ => f.mask
+                    }
+                    if (written[slot] & required) != required {
+                        fail .Unsupported("word $step_word can publish incomplete ${f.semantic_name}${f.semantic_index}")
+                    }
+                }
+                if p.stage == .Geometry {
+                    written = [0u8; 33]
+                }
+            }
+            _ => {}
+        }
+        for ei in 0u64..next[i].len() {
+            let j = next[i][ei]
+            let merged = written
+            let changed = true
+            if incoming[j] is .Some(previous) {
+                changed = false
+                for k in 0u64..33u64 {
+                    merged[k] &= previous[k]
+                    if merged[k] != previous[k] {
+                        changed = true
+                    }
+                }
+            }
+            if changed {
+                incoming[j] = .Some(merged)
+                pending.push(j)
+            }
+        }
+    }
+}
+
+priv fn apply_write_hull(mut written: [u8; 32], kind: PhaseKind, instances: u32, d: Dest) {
+    match d.local {
+        .Output(n) if n < 32u32 => written[n.to_u64()] |= d.mask
+        .IndexedOutput(base, reg, 0u8) if instance_index_for(kind, reg) => {
+            for k in 0u32..instances {
+                if (try port_bytes.checked_add_u32(base, k)) is .Ok(slot) && slot < 32u32 {
+                    written[slot.to_u64()] |= d.mask
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Return output register masks definitely written across all reachable returns
+/// of one hull phase. Dynamic writes keyed by the phase's own instance index
+/// cover `base..base + instances` once the entire phase instance loop finishes.
+priv fn check_hull_phase_writes(phase: HullPhase) -> [u8; 32] fails { DxbcLowerError } {
+    let next = build_cfg_edges(phase.code)
+    let incoming: Vec<Option<[u8; 32]>> = Vec.with_capacity(phase.code.len() + 1)
+    for _ in 0u64..(phase.code.len() + 1) {
+        incoming.push(.None)
+    }
+    incoming[0] = .Some([0u8; 32])
+    let pending: Vec<u64> = [0]
+    let head: u64 = 0
+    let at_return: Option<[u8; 32]> = .None
+    while head < pending.len() {
+        let i = pending[head]
+        head += 1
+        if i >= phase.code.len() {
+            fail .Invalid("hull phase falls through without ret")
+        }
+        let .Some(written_val) = incoming[i] else { continue }
+        let written = written_val
+        match phase.code[i].op {
+            .Alu { dst, .. } => {
+                if dst[0] is .Some(d) { apply_write_hull(mut written, phase.kind, phase.instances, d) }
+                if dst[1] is .Some(d) { apply_write_hull(mut written, phase.kind, phase.instances, d) }
+            }
+            .Memory(m) => {
+                if m.result is .Some(mr) {
+                    apply_write_hull(mut written, phase.kind, phase.instances, mr.dest)
+                }
+            }
+            .Jump { kind: .Return, .. } => {
+                match at_return {
+                    .None => at_return = .Some(written)
+                    .Some(prev) => {
+                        let comb = prev
+                        for k in 0u64..32u64 {
+                            comb[k] &= written[k]
+                        }
+                        at_return = .Some(comb)
+                    }
+                }
+            }
+            _ => {}
+        }
+        for ei in 0u64..next[i].len() {
+            let j = next[i][ei]
+            let merged = written
+            let changed = true
+            if incoming[j] is .Some(previous) {
+                changed = false
+                for k in 0u64..32u64 {
+                    merged[k] &= previous[k]
+                    if merged[k] != previous[k] {
+                        changed = true
+                    }
+                }
+            }
+            if changed {
+                incoming[j] = .Some(merged)
+                pending.push(j)
+            }
+        }
+    }
+    at_return ?? [0u8; 32]
+}
+
+priv fn bad_hull_indexed_dest(kind: PhaseKind, d: Dest) -> bool {
+    if d.local is .IndexedOutput(_, reg, lane) {
+        lane != 0u8 || !instance_index_for(kind, reg)
+    } else {
+        false
+    }
+}
+
+priv fn check_hull_writes(p: ProgramIr) fails { DxbcLowerError } {
+    let patch_written: [u8; 32] = [0u8; 32]
+    for pi in 0u64..p.phases.len() {
+        let written = check_hull_phase_writes(p.phases[pi])?
+        let kind = p.phases[pi].kind
+        if kind == .ControlPoint {
+            for f in p.outputs {
+                if f.register >= 32u32 || (written[f.register.to_u64()] & f.mask) != f.mask {
+                    fail .Unsupported(
+                        "hull control-point phase can publish incomplete ${f.semantic_name}${f.semantic_index}",
+                    )
+                }
+            }
+        } else if kind is .Fork | .Join {
+            if p.phases[pi].has_indexed_output {
+                for step in p.phases[pi].code {
+                    let bad = match step.op {
+                        .Alu { dst, .. } => {
+                            let b0 = if dst[0] is .Some(d) { bad_hull_indexed_dest(kind, d) } else { false }
+                            let b1 = if dst[1] is .Some(d) { bad_hull_indexed_dest(kind, d) } else { false }
+                            b0 || b1
+                        }
+                        .Memory(m) => {
+                            if m.result is .Some(mr) { bad_hull_indexed_dest(kind, mr.dest) } else { false }
+                        }
+                        _ => false
+                    }
+                    if bad {
+                        fail .Unsupported("hull phase indexed output requires the phase instance ID")
+                    }
+                }
+            }
+            for k in 0u64..32u64 {
+                patch_written[k] |= written[k]
+            }
+        }
+    }
+    for f in p.patch_constants {
+        let required = f.mask & (f.read_write_mask ^ 0xFFu8)
+        if required != 0u8 && (f.register >= 32u32 || (patch_written[f.register.to_u64()] & required) != required) {
+            fail .Unsupported("hull shader can publish incomplete patch constant ${f.semantic_name}${f.semantic_index}")
+        }
+    }
+}

@@ -1,0 +1,220 @@
+namespace native_dxbc
+
+// SM5 hull and domain shader state, phase metadata and portable declaration
+// scanning for `native_dxil::tessellation::check_link` (no PSV0 required).
+
+/// Tessellation stage declarations extracted from `SHEX` tokens.
+/// `limit_bits` holds the raw IEEE-754 `f32` bits of the max tessellation factor.
+@derive(Copy, Eq, Hash, Show)
+pub struct Tessellation {
+    pub inputs: u32
+    pub outputs: u32
+    pub domain: u32
+    pub partition: u32
+    pub topology: u32
+    pub limit_bits: u32
+}
+
+pub fn Tessellation.default() -> Tessellation {
+    Tessellation {
+        inputs: 0u32
+        outputs: 0u32
+        domain: 0u32
+        partition: 0u32
+        topology: 0u32
+        limit_bits: std.f32.to_bits(64.0f32)
+    }
+}
+
+pub fn Tessellation.limit(t: Tessellation) -> f32 {
+    std.f32.from_bits(t.limit_bits)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PhaseKind {
+    None
+    Main
+    HullDecls
+    ControlPoint
+    Fork
+    Join
+}
+
+@derive(Copy, Eq)
+priv struct XTempDecl {
+    pub count: u32
+    pub comps: u32
+}
+
+priv struct HullPhase {
+    pub kind: PhaseKind
+    pub instances: u32
+    pub locals: Map<Local, u8>
+    pub indexable_temps: Map<u32, XTempDecl>
+    pub code: Vec<Step>
+    pub has_indexed_output: bool
+}
+
+@derive(Copy, Eq)
+priv struct TessDecls {
+    pub info: Tessellation
+    pub has_limit: bool
+}
+
+priv fn tess_decls_default() -> TessDecls {
+    TessDecls { info: Tessellation.default(), has_limit: false }
+}
+
+priv fn tess_decls_declare(
+    mut td: TessDecls,
+    stage: shader_types.ShaderStage,
+    op: u32,
+    flags: u32,
+    mut r: WordReader,
+    words: [u32],
+) fails { DxbcLowerError } {
+    let hull = stage == .Hull
+    match op {
+        147u32 => {
+            check_controls(flags, 0x3Fu32 << 11)?
+            let n = (flags >> 11) & 0x3Fu32
+            if td.info.inputs != 0u32 || n < 1u32 || n > 32u32 {
+                fail .Invalid("invalid or duplicate input control point count $n")
+            }
+            td.info.inputs = n
+        }
+        148u32 if hull => {
+            check_controls(flags, 0x3Fu32 << 11)?
+            let n = (flags >> 11) & 0x3Fu32
+            if td.info.outputs != 0u32 || n < 1u32 || n > 32u32 {
+                fail .Invalid("invalid or duplicate output control point count $n")
+            }
+            td.info.outputs = n
+        }
+        149u32 => {
+            check_controls(flags, 0x3u32 << 11)?
+            let d = (flags >> 11) & 0x3u32
+            if td.info.domain != 0u32 || d < 1u32 || d > 3u32 {
+                fail .Invalid("invalid or duplicate tessellator domain $d")
+            }
+            td.info.domain = d
+        }
+        150u32 if hull => {
+            check_controls(flags, 0x7u32 << 11)?
+            let p = (flags >> 11) & 0x7u32
+            if td.info.partition != 0u32 || p < 1u32 || p > 4u32 {
+                fail .Invalid("invalid or duplicate tessellator partitioning $p")
+            }
+            td.info.partition = p
+        }
+        151u32 if hull => {
+            check_controls(flags, 0x7u32 << 11)?
+            let t = (flags >> 11) & 0x7u32
+            if td.info.topology != 0u32 || t < 1u32 || t > 4u32 {
+                fail .Invalid("invalid or duplicate tessellator output primitive $t")
+            }
+            td.info.topology = t
+        }
+        152u32 if hull => {
+            check_controls(flags, 0u32)?
+            let bits = reader_word(mut r, words)?
+            let v = std.f32.from_bits(bits)
+            if td.has_limit || v.is_nan() || v < 1.0f32 || v > 64.0f32 {
+                fail .Invalid("invalid or duplicate max tessellation factor $v")
+            }
+            td.info.limit_bits = bits
+            td.has_limit = true
+        }
+        _ => fail .Invalid("tessellation declaration ${fmt_hex(op.to_u64())} outside hull shader")
+    }
+}
+
+priv fn tess_decls_validate(td: TessDecls, stage: shader_types.ShaderStage) fails { DxbcLowerError } {
+    if td.info.inputs == 0u32 || td.info.domain == 0u32 {
+        fail .Invalid("missing tessellation control point count or domain")
+    }
+    if stage == .Hull {
+        if td.info.outputs == 0u32 || td.info.partition == 0u32 || td.info.topology == 0u32 {
+            fail .Invalid("missing hull output count, partitioning or output primitive")
+        }
+        if td.info.topology != 1u32 && (td.info.domain == 1u32) != (td.info.topology == 2u32) {
+            fail .Invalid("incompatible tessellation domain and output primitive")
+        }
+    }
+}
+
+/// Read PSV0-equivalent stage state directly from SM4/SM5 `SHDR`/`SHEX` tokens.
+/// Returns `[inputs, outputs, domain, topology]` for HS, `[inputs, 0, domain, 0]`
+/// for DS, and `[input_primitive, 0, 0, 0]` for GS.
+pub fn legacy_tess_state(c: dxbc_core.Container) -> [u32; 4] fails { DxbcLowerError } {
+    let (stage, words) = parse_program(c, .None)?
+    if (stage is .Hull | .Domain) && (words[0] & 0xFFFFu32) != 0x50u32 {
+        fail .Invalid("hull and domain shaders require SM5.0")
+    }
+    let instructions = frame_instructions(words)?
+    match stage {
+        .Geometry => {
+            let prim: u32 = 0
+            for inst in instructions {
+                if inst.opcode == 93u32 {
+                    let n = (words[inst.word] >> 11) & 0x3Fu32
+                    if inst.len != 1 || prim != 0u32 || n == 0u32 {
+                        fail .Invalid("invalid or duplicate dcl_inputprimitive")
+                    }
+                    prim = n
+                }
+            }
+            if prim == 0u32 {
+                fail .Invalid("missing dcl_inputprimitive")
+            }
+            [prim, 0u32, 0u32, 0u32]
+        }
+        .Hull | .Domain => {
+            let decls = tess_decls_default()
+            let in_decls = stage == .Domain
+            let seen_decls = in_decls
+            for inst in instructions {
+                let op = inst.opcode
+                if op == 53u32 {
+                    continue
+                }
+                if stage == .Hull {
+                    if op == 113u32 {
+                        if seen_decls || inst.len != 1 || (words[inst.word] & 0xFFF800u32) != 0u32 {
+                            fail .Invalid("invalid or duplicate hs_decls")
+                        }
+                        in_decls = true
+                        seen_decls = true
+                        continue
+                    } else if op >= 114u32 && op <= 116u32 {
+                        if !seen_decls {
+                            fail .Invalid("hull phase before hs_decls")
+                        }
+                        in_decls = false
+                        continue
+                    } else if !seen_decls {
+                        fail .Invalid("hull shader must begin with hs_decls")
+                    }
+                }
+                if op >= 147u32 && op <= 152u32 {
+                    if !in_decls {
+                        fail .Invalid("tessellation declaration outside hs_decls")
+                    }
+                    let r = WordReader { pos: inst.word + 1, end: inst.word + inst.len }
+                    tess_decls_declare(mut decls, stage, op, words[inst.word] & 0xFFF800u32, mut r, words)?
+                    reader_finish(r)?
+                }
+            }
+            tess_decls_validate(decls, stage)?
+            let d = decls.info
+            [d.inputs, d.outputs, d.domain, d.topology]
+        }
+        _ => fail .Unsupported("legacy tessellation state for ${stage.as_str()}")
+    }
+}
+
+/// Check that a dynamic output write uses the phase's own instance index so
+/// definite-write analysis can account for all `instances` lanes cleanly.
+priv fn instance_index_for(kind: PhaseKind, reg: IndexReg) -> bool {
+    (kind == .Fork && reg == .ForkInstanceId) || (kind == .Join && reg == .JoinInstanceId)
+}

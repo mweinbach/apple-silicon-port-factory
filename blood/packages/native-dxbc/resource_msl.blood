@@ -1,0 +1,618 @@
+namespace native_dxbc
+
+// Load descriptor pointers at the resolved root byte offsets. Resource IDs
+// occupy the second word for textures and the first for samplers. Inspect
+// the raw ID before loading an opaque Metal handle from the same bytes.
+
+@derive(Copy, Eq)
+priv struct EmitConfig {
+    pub compat: bool
+    pub compat_fast: bool
+    pub zero_bias_min_lod: bool
+}
+
+priv fn emit_resource_declarations(
+    bindings: [Binding],
+    mut types: str,
+    mut init: str,
+    cfg: EmitConfig,
+) fails { DxbcLowerError } {
+    if bindings.is_empty() {
+        return
+    }
+    types.push(DESCRIPTORS_METAL)
+    let needs_packed_filter = false
+    let any_typed = false
+    let any_counter = false
+    let stage_atomic = false
+    for b in bindings {
+        if !cfg.compat && (b.filter_samplers is .Some(m) && m != 0u16) {
+            needs_packed_filter = true
+        }
+        if b.resource is .TypedBuffer(_) {
+            any_typed = true
+        }
+        if b.counter {
+            any_counter = true
+        }
+        if b.atomic {
+            stage_atomic = true
+        }
+    }
+    if needs_packed_filter {
+        fail .Unsupported(
+            "strict-mode float texture sampling requires deferred native_dxil::packed_filter (LOD_MSL/PACKED_MSL/CUBE_MSL/token_fetch); select Profile.Compat or Profile.DebugFaults until native-dxil is integrated",
+        )
+    }
+    if any_typed {
+        emit_typed_helpers(mut types)
+    }
+    if any_counter {
+        types.push(
+            "struct PFCounter { device uint *data; texture_buffer<uint, access::read_write, memory_coherence_device> counter; ulong meta; };\n",
+        )
+        types.push("static_assert(sizeof(PFCounter) == 24, \"counter ABI\");\n")
+    }
+    for b in bindings {
+        let n = binding_name(ResourceKey { class: b.class, register: b.register })
+        let cb_words: u32 = match b.resource {
+            .ConstantBuffer { vectors } => vectors * 4u32
+            _ => 0u32
+        }
+        let buf_atomic = stage_atomic && (b.resource is .RawBuffer | .StructuredBuffer { .. })
+        match b.location {
+            .Constants { offset, words } => {
+                let limit = if words < cb_words { words } else { cb_words }
+                init.push("  auto ${n}_data = root + ${offset / 4u32};\n  const uint ${n}_words = ${limit}u;\n")
+                continue
+            }
+            .RootDescriptor { offset } => {
+                let ptr_ty = if buf_atomic {
+                    "device atomic_uint"
+                } else if cfg.compat_fast && cb_words != 0u32 {
+                    "constant uint4"
+                } else if cfg.compat_fast && !b.write {
+                    "const device uint"
+                } else {
+                    "device uint"
+                }
+                init.push("  auto ${n}_data = *reinterpret_cast<$ptr_ty *constant *>(root + ${offset / 4u32});\n")
+                // D3D root descriptors do not carry a length. A raw/structured
+                // root address requires an in-bounds caller, just as in D3D12.
+                if cb_words != 0u32 {
+                    init.push("  const uint ${n}_words = ${cb_words}u;\n")
+                } else {
+                    init.push("  const ulong ${n}_bytes = ~0ul;\n")
+                }
+                continue
+            }
+            .Table { offset, index } | .StaticSampler { offset, index } => {
+                if cfg.compat_fast {
+                    init.push(
+                        "  auto $n = *reinterpret_cast<constant PFEntry *constant *>(root + ${offset / 4u32}) + ${index}u;\n",
+                    )
+                } else {
+                    init.push(
+                        "  auto ${n}_table = *reinterpret_cast<device const PFEntry *constant *>(root + ${offset / 4u32});\n",
+                    )
+                    init.push("  auto $n = ${n}_table ? ${n}_table + ${index}u : nullptr;\n")
+                }
+            }
+            .Linear { offset } => {
+                init.push("  auto $n = reinterpret_cast<constant PFEntry *>(root + ${offset / 4u32});\n")
+            }
+        }
+        let space = if cfg.compat_fast || (b.location is .Linear { .. }) { "constant" } else { "device const" }
+        match b.resource {
+            .RawBuffer | .StructuredBuffer { .. } | .ConstantBuffer { .. } => {
+                if buf_atomic && cfg.compat_fast {
+                    init.push("  auto ${n}_data = reinterpret_cast<device atomic_uint *>($n->data);\n")
+                } else if buf_atomic {
+                    init.push("  auto ${n}_data = $n ? reinterpret_cast<device atomic_uint *>($n->data) : nullptr;\n")
+                } else if cfg.compat_fast && cb_words != 0u32 {
+                    init.push(
+                        "  auto ${n}_data = reinterpret_cast<constant uint4 *>(reinterpret_cast<constant PFReadEntry *>($n)->data);\n",
+                    )
+                } else if cfg.compat_fast && !b.write {
+                    init.push("  auto ${n}_data = reinterpret_cast<const device uint *>($n->data);\n")
+                } else if cfg.compat_fast {
+                    init.push("  auto ${n}_data = reinterpret_cast<device uint *>($n->data);\n")
+                } else {
+                    init.push("  auto ${n}_data = $n ? reinterpret_cast<device uint *>($n->data) : nullptr;\n")
+                }
+                if cb_words != 0u32 {
+                    init.push("  const uint ${n}_words = $n ? min(${cb_words}u, uint($n->meta) / 4u) : 0u;\n")
+                } else {
+                    init.push("  const ulong ${n}_bytes = $n ? uint($n->meta) : 0u;\n")
+                }
+                if b.counter {
+                    init.push("  auto ${n}_counter = reinterpret_cast<$space PFCounter *>($n);\n")
+                }
+            }
+            .Sampler => {
+                init.push("  auto ${n}_view = reinterpret_cast<$space PFSampler *>($n);\n")
+                init.push("  const bool ${n}_valid = $n && *reinterpret_cast<$space ulong *>($n) != 0ul;\n")
+            }
+            .TypedBuffer(t) | .Texture2D(t) | .Texture2DArray(t) | .TextureCube(t) => {
+                let (ty, base) = match b.resource {
+                    .TypedBuffer(_) => ("texture_buffer", "read")
+                    .Texture2D(_) if b.comparison => ("depth2d", "sample")
+                    .Texture2DArray(_) if b.comparison => ("depth2d_array", "sample")
+                    .TextureCube(_) if b.comparison => ("depthcube", "sample")
+                    .Texture2D(_) => ("texture2d", "sample")
+                    .Texture2DArray(_) => ("texture2d_array", "sample")
+                    _ => ("texturecube", "sample")
+                }
+                let access = if b.read && b.write {
+                    "read_write"
+                } else if b.write {
+                    "write"
+                } else if b.class == .Uav {
+                    "read"
+                } else {
+                    base
+                }
+                types.push("struct PF_$n { ulong unused; $ty<${scalar_msl(t)}, access::$access> tex; ulong meta; };\n")
+                types.push("static_assert(sizeof(PF_$n) == 24, \"descriptor stride\");\n")
+                init.push("  auto ${n}_view = reinterpret_cast<$space PF_$n *>($n);\n")
+            }
+        }
+    }
+}
+
+priv fn emit_memory_op(
+    p: ProgramIr,
+    bindings: [Binding],
+    m: MemoryOp,
+    mut s: str,
+    cfg: EmitConfig,
+) fails { DxbcLowerError } {
+    if m.result.is_some() {
+        s.push("uint4 result(0u);\n")
+    }
+    match m.action {
+        .Store { value, .. } => s.push("const uint4 value = ${emit_bits(value, false)};\n")
+        .Atomic { value, .. } => s.push("const uint4 value = ${emit_bits(value, false)};\n")
+        _ => {}
+    }
+    if m.action is .Atomic { compare: .Some(cmp), .. } {
+        s.push("const uint4 expected = ${emit_bits(cmp, false)};\n")
+    }
+    // A texture fence orders this thread's store before a subsequent load
+    // of the same read_write view.
+    let (fence, comparison) = match m.target {
+        .Binding(k) => match p.resources.get_view(k) {
+            .Some(d) => (d.read && d.write, d.comparison)
+            .None => (false, false)
+        }
+        .Shared(_) => (false, false)
+    }
+    match m.resource {
+        .RawBuffer | .StructuredBuffer { .. } => emit_buffer_op(p, bindings, m, mut s, cfg)?
+        .TypedBuffer(t) => emit_typed_op(m, mut s, scalar_msl(t), fence, cfg)
+        .Texture2D(t) | .Texture2DArray(t) | .TextureCube(t) => {
+            emit_texture_op(m, mut s, scalar_msl(t), fence, comparison, cfg)?
+        }
+        _ => {}
+    }
+    if m.result is .Some(mr) {
+        emit_assign(mut s, mr.dest, "result${emit_swizzle(mr.swizzle)}")
+    }
+}
+
+priv fn mem_binding_name(m: MemoryOp) -> str {
+    match m.target {
+        .Binding(k) => binding_name(k)
+        .Shared(id) => "g$id"
+    }
+}
+
+priv fn emit_buffer_op(
+    p: ProgramIr,
+    bindings: [Binding],
+    m: MemoryOp,
+    mut s: str,
+    cfg: EmitConfig,
+) fails { DxbcLowerError } {
+    if m.action is .Counter { increment } {
+        let n = mem_binding_name(m)
+        let (op, adjust) = if increment { ("add", "") } else { ("sub", " - 1u") }
+        let helper = p.stage == .Fragment
+        let cond: Option<str> = if !cfg.compat_fast && helper {
+            .Some("!simd_is_helper_thread() && $n && $n->id != 0ul")
+        } else if !cfg.compat_fast {
+            .Some("$n && $n->id != 0ul")
+        } else if helper {
+            .Some("!simd_is_helper_thread()")
+        } else {
+            .None
+        }
+        if cond is .Some(c) {
+            s.push("if ($c) {\n")
+        }
+        let pad = if cond.is_some() { "  " } else { "" }
+        s.push("${pad}const uint index = uint($n->meta >> ${dxbc_core.TEX_VIEW_OFFSET}) & ${dxbc_core.TEX_VIEW_MASK}u;\n")
+        s.push(
+            "${pad}const uint ticket = ${n}_counter->counter.atomic_fetch_$op(index, uint4(1u, 0u, 0u, 0u)).x$adjust;\n",
+        )
+        if m.result.is_some() {
+            s.push("${pad}result = uint4(ticket);\n")
+        }
+        if cond.is_some() {
+            s.push("}\n")
+        }
+        return
+    }
+    let stage_atomic = for b in bindings {
+        if b.atomic { break true }
+    } else {
+        false
+    }
+    let (ptr, len, atomic, valid) = match m.target {
+        .Binding(key) => {
+            let n = binding_name(key)
+            if m.action is .BufferSize {
+                for b in bindings {
+                    if b.class == key.class && b.register == key.register && (b.location is .RootDescriptor { .. }) {
+                        fail .Unsupported("bufinfo needs a length for root descriptor $n")
+                    }
+                }
+            }
+            ("${n}_data", "${n}_bytes", stage_atomic, "${n}_data && ")
+        }
+        .Shared(id) => {
+            let g = p.shared.lookup(id) ?? SharedMem { stride: .None, bytes: 0u32, atomic: false }
+            ("g$id", "${g.bytes}ul", g.atomic, "")
+        }
+    }
+    let stride: u32 = match m.resource {
+        .StructuredBuffer { stride: st } => st
+        _ => 1u32
+    }
+    let (coord, member_opt) = match m.action {
+        .BufferSize => {
+            s.push("if ($ptr) result = uint4(uint($len / ${stride}u));\n")
+            return
+        }
+        .Load { coord, member } => (coord, member)
+        .Store { coord, member, .. } => (coord, member)
+        .Atomic { coord, .. } => (coord, Option<Operand>.None)
+        _ => return
+    }
+    s.push("const uint4 addr = ${emit_bits(coord, false)};\n")
+    let member = match member_opt {
+        .Some(a) => "${emit_bits(a, false)}.x"
+        .None => "addr.y"
+    }
+    let count: str = if stride == 1u32 {
+        s.push("const ulong pos = addr.x;\n")
+        len
+    } else {
+        s.push("const ulong member = $member;\nconst ulong pos = ulong(addr.x) * ${stride}u + member;\n")
+        // Prevent a malformed member offset from escaping into the next element.
+        "min(ulong($len), ulong(addr.x) * ${stride}u + ${stride}u)"
+    }
+    let is_binding = m.target is .Binding(_)
+    let is_atomic_op = m.action is .Atomic { .. }
+    let unchecked = cfg.compat_fast && is_binding && !is_atomic_op
+    if !unchecked {
+        s.push("if (${valid}(pos & 3ul) == 0ul) {\n  const ulong end = $count;\n")
+    }
+    // Read only lanes the instruction consumes. Besides preserving aliasing,
+    // this matters for root descriptors without a byte count.
+    let mask: u8 = match m.action {
+        .Store { mask: sm, .. } => sm
+        .Atomic { .. } => 1u8
+        _ => match m.result {
+            .Some(mr) => {
+                let acc: u8 = 0
+                for l in 0u8..4u8 {
+                    if (mr.dest.mask & (1u8 << l)) != 0u8 {
+                        acc |= 1u8 << mr.swizzle[l.to_u64()]
+                    }
+                }
+                acc
+            }
+            .None => 0u8
+        }
+    }
+    for l in 0u8..4u8 {
+        if (mask & (1u8 << l)) == 0u8 {
+            continue
+        }
+        let elem = "${ptr}[pos / 4ul + ${l}u]"
+        let ch = lane_str(l)
+        let statement: str = match m.action {
+            .Store { .. } if atomic => "atomic_store_explicit(&$elem, value.$ch, memory_order_relaxed)"
+            .Store { .. } => "$elem = value.$ch"
+            .Atomic { op, .. } => {
+                let save = if m.result.is_some() { " result = uint4(pf_old);" } else { "" }
+                let body: str = match op {
+                    .CmpStore => "{ uint pf_old = expected.x; bool pf_ok; do { pf_ok = atomic_compare_exchange_weak_explicit(&$elem, &pf_old, value.x, memory_order_relaxed, memory_order_relaxed); } while (!pf_ok && pf_old == expected.x);$save }"
+                    .IMin | .IMax => {
+                        let f = if op == .IMin { "min" } else { "max" }
+                        "{ uint pf_old = atomic_load_explicit(&$elem, memory_order_relaxed); uint pf_next; do { pf_next = as_type<uint>($f(as_type<int>(pf_old), as_type<int>(value.x))); } while (!atomic_compare_exchange_weak_explicit(&$elem, &pf_old, pf_next, memory_order_relaxed, memory_order_relaxed));$save }"
+                    }
+                    .Exch => "{ uint pf_old = atomic_exchange_explicit(&$elem, value.x, memory_order_relaxed); (void)pf_old;$save }"
+                    _ => {
+                        let f = match op {
+                            .And => "and"
+                            .Or => "or"
+                            .Xor => "xor"
+                            .Add => "add"
+                            .UMin => "min"
+                            _ => "max"
+                        }
+                        "{ uint pf_old = atomic_fetch_${f}_explicit(&$elem, value.x, memory_order_relaxed); (void)pf_old;$save }"
+                    }
+                }
+                if is_binding && p.stage == .Fragment {
+                    "if (!simd_is_helper_thread()) $body"
+                } else {
+                    body
+                }
+            }
+            _ if atomic => "result.$ch = atomic_load_explicit(&$elem, memory_order_relaxed)"
+            _ => "result.$ch = $elem"
+        }
+        if unchecked {
+            s.push("$statement;\n")
+        } else {
+            let need_bytes = (l.to_u32() + 1u32) * 4u32
+            s.push("  if (pos + ${need_bytes}ul <= end) $statement;\n")
+        }
+    }
+    if !unchecked {
+        s.push("}\n")
+    }
+}
+
+priv fn emit_typed_op(m: MemoryOp, mut s: str, ty: str, fence: bool, cfg: EmitConfig) {
+    let n = mem_binding_name(m)
+    match m.action {
+        .Load { coord, .. } => s.push("const uint index = ${emit_bits(coord, false)}.x;\n")
+        .Store { coord, .. } => s.push("const uint index = ${emit_bits(coord, false)}.x;\n")
+        _ => {}
+    }
+    if cfg.compat_fast {
+        s.push("const ulong meta = $n->meta;\nconst uint fmt = pf_format(meta);\nif (__builtin_expect(fmt == 0u, 1)) {\n  auto tex = ${n}_view->tex;\n  const uint first = uint(meta >> 32) & 255u;\n")
+        match m.action {
+            .BufferSize => s.push("  result = uint4(tex.get_width() - min(first, tex.get_width()));\n")
+            .Load { .. } => s.push("  result = as_type<uint4>(tex.read(index + first));\n")
+            .Store { .. } => {
+                s.push("  tex.write(as_type<${ty}4>(value), index + first);\n")
+                if fence {
+                    s.push("  tex.fence();\n")
+                }
+            }
+            _ => {}
+        }
+        s.push("} else {\n")
+        match m.action {
+            .Load { .. } => s.push("  if ($n->data) result = pf_sw_read($n->data, meta, index);\n")
+            .Store { .. } => s.push("  if ($n->data) pf_sw_write($n->data, meta, index, value);\n")
+            .BufferSize => s.push("  result = uint4(uint(meta) / max(pf_layout(fmt).bytes, 1u));\n")
+            _ => {}
+        }
+        s.push("}\n")
+        return
+    }
+    s.push("if ($n) {\n  const ulong meta = $n->meta;\n  const uint fmt = pf_format(meta);\n  if (fmt != 0u && $n->data) {\n")
+    match m.action {
+        .Load { .. } => s.push("    result = pf_sw_read($n->data, meta, index);\n")
+        .Store { .. } => s.push("    pf_sw_write($n->data, meta, index, value);\n")
+        .BufferSize => s.push("    result = uint4(uint(meta) / max(pf_layout(fmt).bytes, 1u));\n")
+        _ => {}
+    }
+    s.push("  } else if ($n->id != 0ul) {\n    auto tex = ${n}_view->tex;\n    const uint first = uint(meta >> 32) & 255u;\n")
+    if m.action is .BufferSize {
+        s.push("    result = uint4(tex.get_width() - min(first, tex.get_width()));\n")
+    } else if m.action is .Load { .. } {
+        // The one-past-end coordinate uses Metal's defined out-of-bounds
+        // result, including alpha=1 for formats with no alpha. Avoid wrap
+        // when an invalid D3D index is added to a nonzero alignment offset.
+        s.push("    const uint i = uint(min(ulong(index) + first, ulong(tex.get_width())));\n")
+        s.push("    result = as_type<uint4>(tex.read(i));\n")
+    } else {
+        s.push("    if (ulong(index) + first < tex.get_width()) {\n")
+        s.push("      tex.write(as_type<${ty}4>(value), index + first);\n")
+        if fence {
+            s.push("      tex.fence();\n")
+        }
+        s.push("    }\n")
+    }
+    s.push("  }\n}\n")
+}
+
+priv fn emit_texture_op(
+    m: MemoryOp,
+    mut s: str,
+    ty: str,
+    fence: bool,
+    comparison: bool,
+    cfg: EmitConfig,
+) fails { DxbcLowerError } {
+    let n = mem_binding_name(m)
+    let array = m.resource is .Texture2DArray(_)
+    let cube = m.resource is .TextureCube(_)
+    let ox = m.offset[0]
+    let oy = m.offset[1]
+    let offset = "int2($ox, $oy)"
+    if cfg.compat_fast {
+        s.push("auto tex = ${n}_view->tex;\n")
+    } else {
+        s.push("if ($n && $n->id != 0ul) {\n  auto tex = ${n}_view->tex;\n")
+    }
+    let zero_slice = if array || cube { ", 0u" } else { "" }
+    let out_of_bounds = if comparison {
+        "float4(0.0f)"
+    } else {
+        "tex.read(uint2(tex.get_width(),0u)$zero_slice, 0u)"
+    }
+    // The legacy descriptor has no base-mip field. The native binding
+    // contract requires the clamp in the view's mip number space.
+    let clamp = if cfg.zero_bias_min_lod {
+        "0.0f"
+    } else {
+        "max(as_type<float>(uint($n->meta)), 0.0f)"
+    }
+    match m.action {
+        .Load { coord, .. } | .Store { coord, .. } => {
+            let is_store = m.action is .Store { .. }
+            let srv = match m.target {
+                .Binding(k) => k.class == .Srv
+                .Shared(_) => false
+            }
+            s.push("  const uint4 addr = ${emit_bits(coord, false)};\n  const uint2 xy = addr.xy + uint2($offset);\n")
+            let mip = if srv { "addr.w" } else { "0u" }
+            let slice = if array { ", addr.z" } else { "" }
+            if cfg.compat_fast {
+                if is_store {
+                    s.push("  tex.write(as_type<${ty}4>(value), xy$slice);\n")
+                    if fence {
+                        s.push("  tex.fence();\n")
+                    }
+                } else {
+                    s.push("  result = as_type<uint4>(tex.read(xy$slice, $mip));\n")
+                }
+            } else {
+                let check = if array { " && addr.z < tex.get_array_size()" } else { "" }
+                let mip_check = if srv {
+                    s.push("  const float min_lod = $clamp;\n")
+                    "addr.w < tex.get_num_mip_levels() && min_lod <= float(tex.get_num_mip_levels()-1u) && floor(min_lod) <= float(addr.w) && "
+                } else {
+                    ""
+                }
+                s.push("  if (${mip_check}xy.x < tex.get_width($mip) && xy.y < tex.get_height($mip)$check) {\n")
+                if is_store {
+                    s.push("    tex.write(as_type<${ty}4>(value), xy$slice);\n")
+                    if fence {
+                        s.push("    tex.fence();\n")
+                    }
+                } else {
+                    s.push("    result = as_type<uint4>(tex.read(xy$slice, $mip));\n")
+                    s.push("  } else {\n    result = as_type<uint4>($out_of_bounds);\n")
+                }
+                s.push("  }\n")
+            }
+        }
+        .Sample { coord, sampler, mode } => {
+            let sam = binding_name(sampler)
+            if cfg.compat_fast {
+                s.push("  auto state = ${sam}_view->state;\n  const float4 uv = ${emit_float(coord)};\n")
+            } else {
+                s.push("  if (${sam}_valid) {\n    auto state = ${sam}_view->state;\n    const float4 uv = ${emit_float(coord)};\n")
+            }
+            let uv = if array {
+                "uv.xy, min(pf_ftou(rint(uv)).z, tex.get_array_size() - 1u)"
+            } else if cube {
+                "uv.xyz"
+            } else {
+                "uv.xy"
+            }
+            let texel_offset = if cube { "" } else { ", $offset" }
+            let bias = if cfg.zero_bias_min_lod {
+                "0.0f"
+            } else {
+                "as_type<float>(uint($sam->meta))"
+            }
+            let (extra, missing) = match mode {
+                .Gather { channel, .. } => (" && min_lod < 1.0f", "${ty}4($out_of_bounds.${lane_str(channel)})")
+                .GatherCompare { .. } => (" && min_lod < 1.0f", out_of_bounds.clone())
+                _ => ("", out_of_bounds.clone())
+            }
+            if !cfg.zero_bias_min_lod || !cfg.compat_fast {
+                s.push("    [[maybe_unused]] const float min_lod = $clamp;\n")
+            }
+            let call: str = match mode {
+                .Compare { reference, level_zero } => {
+                    let r = "${emit_float(reference)}.x"
+                    let lod = if level_zero {
+                        "level(0.0f)"
+                    } else if cfg.zero_bias_min_lod {
+                        "bias(0.0f)"
+                    } else {
+                        "bias($bias), min_lod_clamp(min_lod)"
+                    }
+                    "float4(tex.sample_compare(state, $uv, $r, $lod$texel_offset))"
+                }
+                .GatherCompare { reference, offset: programmable } => {
+                    let r = "${emit_float(reference)}.x"
+                    let off = match programmable {
+                        .Some(v) => ", (int2((${emit_bits(v, false)}.xy & 63u) ^ 32u) - 32)"
+                        .None => texel_offset.clone()
+                    }
+                    "tex.gather_compare(state, $uv, $r$off)"
+                }
+                .Gather { channel, offset: programmable } => {
+                    // D3D sign extends the low six bits. Analysis proved both
+                    // components fit the narrower Metal range on every path.
+                    let off = match programmable {
+                        .Some(v) => ", (int2((${emit_bits(v, false)}.xy & 63u) ^ 32u) - 32)"
+                        .None => texel_offset.clone()
+                    }
+                    "tex.gather(state, $uv$off, component::${lane_str(channel)})"
+                }
+                .Level(lod_op) => {
+                    if cfg.zero_bias_min_lod {
+                        "tex.sample(state, $uv, level(${emit_float(lod_op)}.x)$texel_offset)"
+                    } else {
+                        // D3D11 sections 7.18 and 22.4.18 apply sampler bias
+                        // even when the instruction supplies an explicit LOD.
+                        "tex.sample(state, $uv, level(max(${emit_float(lod_op)}.x + $bias, min_lod))$texel_offset)"
+                    }
+                }
+                .Implicit | .Bias(_) | .Grad { .. } => {
+                    let lod: str = match mode {
+                        .Implicit if cfg.zero_bias_min_lod => "bias(0.0f)"
+                        .Implicit => "bias($bias)"
+                        .Bias(v) if cfg.zero_bias_min_lod => "bias(${emit_float(v)}.x)"
+                        .Bias(v) => "bias($bias + ${emit_float(v)}.x)"
+                        .Grad { dx, dy } => {
+                            let (grad, sw) = if cube { ("gradientcube", "xyz") } else { ("gradient2d", "xy") }
+                            if cfg.zero_bias_min_lod {
+                                "$grad(${emit_float(dx)}.$sw, ${emit_float(dy)}.$sw)"
+                            } else {
+                                "$grad(${emit_float(dx)}.$sw * exp2($bias), ${emit_float(dy)}.$sw * exp2($bias))"
+                            }
+                        }
+                        _ => "bias(0.0f)"
+                    }
+                    if cfg.zero_bias_min_lod {
+                        "tex.sample(state, $uv, $lod$texel_offset)"
+                    } else {
+                        "tex.sample(state, $uv, $lod, min_lod_clamp(min_lod)$texel_offset)"
+                    }
+                }
+            }
+            if cfg.compat_fast {
+                s.push("    result = as_type<uint4>($call);\n")
+            } else {
+                let is_ordinary = !(mode is .Gather { .. } | .Compare { .. } | .GatherCompare { .. })
+                if !cfg.compat && is_ordinary {
+                    fail .Unsupported(
+                        "strict-mode float texture sampling requires deferred native_dxil::packed_filter::token_fetch",
+                    )
+                }
+                s.push("    if (min_lod <= float(tex.get_num_mip_levels()-1u)$extra) result = as_type<uint4>($call);\n")
+                s.push("    else result = as_type<uint4>($missing);\n  }\n")
+            }
+        }
+        .TextureSize { mip, mode } => {
+            let count = if array { "tex.get_array_size()" } else { "0u" }
+            s.push("  const uint mip = ${emit_bits(mip, false)}.x;\n  result.w = tex.get_num_mip_levels();\n  result.z = $count;\n")
+            s.push("  if (mip < result.w) result.xy = uint2(tex.get_width(mip), tex.get_height(mip));\n")
+            if mode != 2u32 {
+                s.push("  float4 sizes = float4(result);\n")
+                if mode == 1u32 {
+                    s.push("  sizes.xy = 1.0f / sizes.xy;\n")
+                }
+                s.push("  result = as_type<uint4>(sizes);\n")
+            }
+        }
+        _ => {}
+    }
+    if !cfg.compat_fast {
+        s.push("}\n")
+    }
+}

@@ -1,0 +1,452 @@
+namespace native_dxbc
+
+// Translation of the original SM 4.0 / 4.1 / 5.0 `SHDR`/`SHEX` token stream.
+// This package has no host tool, filesystem, FFI, or GPU dependency. Compile
+// returned strict MSL with fast math disabled. Keep the input container for
+// guest reflection (including RDEF and signatures).
+
+/// Default standalone Metal entry function name.
+pub const DEFAULT_ENTRY_NAME: str = "port_dxbc_main"
+
+// Deferred `native_dxil` entry-point names — reconcile with `native_dxil` once integrated.
+pub const GEOMETRY_OBJECT_ENTRY: str = "pf_geometry_object_v3"
+pub const GEOMETRY_MESH_ENTRY: str = "pf_geometry_mesh"
+pub const TESSELLATION_VERTEX_ENTRY: str = "pf_tess_vertex_v2"
+pub const TESSELLATION_OBJECT_ENTRY: str = "pf_tess_object_v2"
+pub const TESSELLATION_DOMAIN_ENTRY: str = "pf_tess_domain_v3"
+pub const TESSELLATION_GEOMETRY_ENTRY: str = "pf_tess_geometry_v3"
+
+/// The registers are bit containers. Types come from operations and signatures.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Scalar {
+    Float
+    Int
+    Uint
+}
+
+/// Logical resource classification decoded from DXBC `dcl_*` instructions.
+@derive(Copy, Eq, Hash, Show)
+pub enum Resource {
+    ConstantBuffer { vectors: u32 }
+    RawBuffer
+    StructuredBuffer { stride: u32 }
+    TypedBuffer(Scalar)
+    Texture2D(Scalar)
+    Texture2DArray(Scalar)
+    TextureCube(Scalar)
+    Sampler
+}
+
+/// Location in the runtime's argument image at Metal buffer 2. All offsets
+/// are bytes. Table indices count 24-byte `DescriptorTableEntry` records.
+@derive(Copy, Eq, Hash, Show)
+pub enum Location {
+    /// Standalone layout when no root signature is given. The descriptor
+    /// itself lives at this offset in buffer 2.
+    Linear { offset: u32 }
+    Table { offset: u32, index: u32 }
+    StaticSampler { offset: u32, index: u32 }
+    RootDescriptor { offset: u32 }
+    Constants { offset: u32, words: u32 }
+}
+
+/// Potential accesses, including conditional paths. SM4/5.0 registers use space 0.
+@derive(Copy, Eq, Hash, Show)
+pub struct Binding {
+    pub class: dxbc_core.DescriptorRangeType
+    pub register: u32
+    pub resource: Resource
+    pub location: Location
+    pub read: bool
+    pub write: bool
+    /// Structured UAV accesses or declares an atomic counter word.
+    pub counter: bool
+    /// Sampler or float SRV used for depth comparison sampling/gather.
+    pub comparison: bool
+    /// Raw or structured UAV accessed by interlocked atomic instructions.
+    pub atomic: bool
+    /// s0..s15 used for ordinary samples of this float SRV. `.Some(0)`
+    /// proves loads, queries or gathers only.
+    pub filter_samplers: Option<u16>
+}
+
+/// Only `Unsupported` permits a caller to try a compatibility compiler or
+/// deferred lowering backend.
+@derive(Eq)
+pub enum DxbcLowerError {
+    Invalid(str)
+    Unsupported(str)
+}
+
+/// Return `true` iff `e` is `DxbcLowerError.Unsupported`.
+pub fn DxbcLowerError.is_unsupported(e: DxbcLowerError) -> bool {
+    e is .Unsupported(_)
+}
+
+/// Format `e` matching the Rust `native_dxbc::Error` `Display` representation.
+pub fn DxbcLowerError.message(e: DxbcLowerError) -> str {
+    match e {
+        .Invalid(s) => "invalid DXBC: $s"
+        .Unsupported(s) => "unsupported native DXBC: $s"
+    }
+}
+
+impl std.Show for DxbcLowerError {
+    fn show(x: DxbcLowerError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+priv fn error_at(e: DxbcLowerError, word: u64, opcode: u32) -> DxbcLowerError {
+    let prefix = "word $word (opcode ${fmt_hex(opcode.to_u64())}): "
+    match e {
+        .Invalid(s) => .Invalid("$prefix$s")
+        .Unsupported(s) => .Unsupported("$prefix$s")
+    }
+}
+
+/// Input parameters for translating one legacy DXBC container in memory.
+pub struct CompileRequest {
+    pub dxil: [u8]
+    pub entry_point: Option<str> = .None
+    pub expected_stage: Option<shader_types.ShaderStage> = .None
+    pub root_signature: Option<dxbc_core.RootSignatureDesc> = .None
+    pub local_root_signature: Option<dxbc_core.RootSignatureDesc> = .None
+    pub options: shader_types.CompileOptions
+}
+
+/// Construct a `CompileRequest` borrowing `dxil` with default optional fields.
+pub fn CompileRequest.new(
+    dxil: [u8],
+    root_signature: Option<dxbc_core.RootSignatureDesc>,
+    options: shader_types.CompileOptions,
+) -> CompileRequest from { dxil } {
+    CompileRequest {
+        dxil
+        entry_point: .None
+        expected_stage: .None
+        root_signature: root_signature.clone()
+        local_root_signature: .None
+        options: options.clone()
+    }
+}
+
+/// Output of translating one standalone DXBC shader stage.
+@derive(Eq, Show)
+pub struct Translation {
+    pub msl: str
+    pub optimizations: Optimizations
+    /// Use `function_name` to select the Metal entry. `json` is empty in strict
+    /// mode because native reflection cannot be passed to MSC's stage-in synthesizer.
+    pub reflection: shader_types.ShaderReflection
+    pub bindings: Vec<Binding>
+    pub inputs: Vec<SignatureElement>
+    pub outputs: Vec<SignatureElement>
+}
+
+/// Validate sampler register links even when consuming an older portable
+/// object without compiling the token program again.
+pub fn check_filter_links(rows: [Binding]) fails { DxbcLowerError } {
+    let any_some = for b in rows {
+        if b.filter_samplers.is_some() { break true }
+    } else {
+        false
+    }
+    if !any_some {
+        return
+    }
+    let seen: u16 = 0
+    let samplers: u16 = 0
+    for b in rows {
+        if b.class == .Sampler || b.resource == .Sampler {
+            if b.register >= 16u32 {
+                fail .Invalid("DXBC sampler register")
+            }
+            let bit: u16 = 1u16 << b.register.to_u16()
+            if b.class != .Sampler
+                || b.resource != .Sampler
+                || !b.read
+                || b.write
+                || (seen & bit) != 0u16
+            {
+                fail .Invalid("invalid DXBC sampler row")
+            }
+            seen |= bit
+            if !b.comparison {
+                samplers |= bit
+            }
+        }
+    }
+    for b in rows {
+        let is_float_img = binding_is_float_image(b)
+        if b.filter_samplers.is_some() != is_float_img {
+            fail .Invalid("inconsistent DXBC float filter links")
+        }
+        if b.filter_samplers is .Some(mask) {
+            if (mask & (samplers ^ 0xFFFFu16)) != 0u16 || samplers == 0u16 {
+                fail .Invalid("inconsistent DXBC float filter links")
+            }
+        }
+    }
+}
+
+priv fn is_valid_metal_ident(entry: str) -> bool {
+    let raw: [u8] = entry
+    if raw.is_empty() {
+        return false
+    }
+    let first = raw[0]
+    if !std.text.is_ascii_alpha(first) && first != '_' {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if !std.text.is_ascii_alnum(b) && b != '_' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn entry_name(stage: shader_types.ShaderStage, opts: shader_types.CompileOptions) -> str {
+    if opts.metal_function_name is .Some(name) {
+        return name.clone()
+    }
+    if opts.geometry_tessellation_emulation {
+        if stage == .Geometry {
+            return GEOMETRY_MESH_ENTRY
+        }
+        if stage == .Hull {
+            return TESSELLATION_OBJECT_ENTRY
+        }
+        if stage == .Domain {
+            return TESSELLATION_DOMAIN_ENTRY
+        }
+        if stage == .Vertex && opts.stage_in_mode == .SeparateFunction {
+            match opts.input_topology {
+                .Some(.Point) | .Some(.Line) | .Some(.Triangle) => return GEOMETRY_OBJECT_ENTRY
+                .Some(.Patch) => return TESSELLATION_VERTEX_ENTRY
+                .Some(.Undefined) | .None => {}
+            }
+        }
+    }
+    DEFAULT_ENTRY_NAME
+}
+
+/// Translate a single legacy entry using `shader_types.Profile.Strict`
+/// and `rtz_half_pack: false`.
+pub fn translate(req: CompileRequest) -> Translation fails { DxbcLowerError } {
+    translate_with_profile(req, .Strict, false)?
+}
+
+/// Translate a legacy SM4/SM5 entry with an explicit `shader_types.Profile`.
+pub fn translate_with_profile(
+    req: CompileRequest,
+    profile: shader_types.Profile,
+    rtz_half_pack: bool,
+) -> Translation fails { DxbcLowerError } {
+    let compat = profile.is_compat()
+    let compat_fast = profile == .Compat
+    let (prog, bindings) = decode_request(req, false)?
+    let entry = entry_name(prog.stage, req.options)
+    if !is_valid_metal_ident(entry) {
+        fail .Invalid("invalid Metal entry identifier \"$entry\"")
+    }
+    if (prog.stage is .Geometry | .Hull | .Domain) || req.options.geometry_tessellation_emulation {
+        if req.options.sample_mask.is_some() {
+            fail .Unsupported("sample mask on linked pre-raster stage")
+        }
+        return translate_linked_program(
+            move prog,
+            move bindings,
+            entry,
+            compat,
+            compat_fast,
+            rtz_half_pack,
+            req.options.compatibility_flags,
+        )?
+    }
+    generate_translation(
+        move prog,
+        move bindings,
+        entry,
+        req.options,
+        compat,
+        compat_fast,
+        rtz_half_pack,
+    )?
+}
+
+priv fn root_signature_hash(desc: dxbc_core.RootSignatureDesc) -> shader_types.Hash128 fails { DxbcLowerError } {
+    let bytes = try { desc.to_rts0()? } catch { e => fail .Invalid(e.message()) }
+    shader_types.hash128(bytes)
+}
+
+priv fn decode_request(
+    req: CompileRequest,
+    force_register_body: bool,
+) -> (ProgramIr, Vec<Binding>) fails { DxbcLowerError } {
+    let container = parse_container(req.dxil)?
+    let (stage, words) = parse_program(container, req.expected_stage)?
+    if req.entry_point is .Some(ep) && ep != "main" {
+        fail .Invalid("legacy bytecode has one implicit entry (main)")
+    }
+    let resolved_entry = if stage == .Vertex && req.options.geometry_tessellation_emulation {
+        entry_name(stage, req.options)
+    } else {
+        ""
+    }
+    let register_body = force_register_body
+        || stage == .Geometry
+        || ((stage is .Hull | .Domain) && req.options.geometry_tessellation_emulation)
+        || (stage == .Vertex
+            && req.options.geometry_tessellation_emulation
+            && (resolved_entry == GEOMETRY_OBJECT_ENTRY || resolved_entry == TESSELLATION_VERTEX_ENTRY))
+    let valid_reg_stage = stage is .Vertex | .Geometry | .Hull | .Domain
+    let valid_standalone_stage = stage is .Compute | .Vertex | .Fragment
+    if (register_body && !valid_reg_stage) || (!register_body && !valid_standalone_stage) {
+        let _ = frame_instructions(words)?
+        let mode_label = if register_body { "register body" } else { "standalone MSL" }
+        fail .Unsupported("${stage.as_str()} stage for $mode_label")
+    }
+    // Diagnose broken bytecode before considering a compatibility path for
+    // options the native stage wrapper cannot represent.
+    let prog = decode_ir(stage, container, words)?
+    let opts = req.options
+    if opts.native_ordered_routing {
+        fail .Unsupported("ordered routing requires DXIL")
+    }
+    if opts.native_fragment is .Some(targets) {
+        if stage != .Fragment {
+            fail .Invalid("fragment targets on a non-pixel stage")
+        }
+        try {
+            shader_types.validate_fragment_projection(targets, opts.int_rt_mask)?
+        } catch {
+            e => fail .Invalid(e.message())
+        }
+    }
+    if req.local_root_signature.is_some() || opts.ray_tracing.is_some() || opts.hit_group_type.is_some() {
+        fail .Unsupported("local roots and ray tracing")
+    }
+    if !register_body && (opts.geometry_tessellation_emulation || opts.stage_in_mode != .MetalVertexFetch) {
+        fail .Unsupported("geometry, tessellation or separate stage-in")
+    }
+    if opts.dual_source_blending == .ForceEnabled
+        || opts.depth_feedback == .ForceEnabled
+        || opts.function_constant_space.is_some()
+        || opts.framebuffer_fetch_space.is_some()
+    {
+        fail .Unsupported("dual source, depth feedback, function constants or framebuffer fetch")
+    }
+    let allowed_compat = dxbc_core.COMPAT_VERTEX_POSITION_INF_TO_NAN
+    if (opts.compatibility_flags & (allowed_compat ^ 0xFFFF_FFFFu32)) != 0u32 || opts.validation_flags != 0u32 {
+        fail .Unsupported(
+            "compiler compatibility flags ${fmt_hex(opts.compatibility_flags.to_u64())}, validation flags ${fmt_hex(opts.validation_flags.to_u64())}",
+        )
+    }
+    let embedded: Option<ResolvedRoot> = .None
+    if !opts.ignore_embedded_root_signature {
+        if container.part(dxbc_core.FOURCC_RTS0) is .Some(rts_bytes) {
+            let desc = try {
+                dxbc_core.RootSignatureDesc.from_rts0(rts_bytes)?
+            } catch {
+                e => fail .Invalid(e.message())
+            }
+            let cost: u64 = 0
+            for param in desc.parameters {
+                match param.kind {
+                    .Constants { num_32bit_values, .. } => cost += num_32bit_values.to_u64()
+                    .Descriptor(_, _) => cost += 2
+                    .DescriptorTable(_) => cost += 1
+                }
+            }
+            if cost > 64 {
+                fail .Invalid("embedded root costs $cost words")
+            }
+            if req.root_signature is .Some(rs) {
+                let rs_hash = root_signature_hash(rs)?
+                let emb_hash = root_signature_hash(desc)?
+                if rs_hash != emb_hash {
+                    fail .Invalid("embedded and supplied root signatures differ")
+                }
+            }
+            let layout = try { desc.layout()? } catch { e => fail .Invalid(e.message()) }
+            embedded = .Some(ResolvedRoot { desc, layout })
+        }
+    }
+    let effective_root: Option<ResolvedRoot> = match req.root_signature {
+        .Some(rs) => {
+            let layout = try { rs.layout()? } catch { e => fail .Invalid(e.message()) }
+            .Some(ResolvedRoot { desc: rs.clone(), layout })
+        }
+        .None => embedded
+    }
+    let bindings = resolve_bindings(prog, effective_root)?
+    prog.optimizations = run_optimize(mut prog)?
+    link_samples(prog, mut bindings)?
+    (prog, bindings)
+}
+
+// --- Small shared formatting and integer helpers ---
+
+priv fn fmt_hex_padded(value: u64, width: u64) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, value, width)
+    s
+}
+
+priv fn fmt_hex(value: u64) -> str {
+    if value == 0 {
+        return "0x0"
+    }
+    let full: str = ""
+    std.text.push_hex_u64(mut full, value, 16)
+    let raw: [u8] = full
+    let start: u64 = 0
+    while start < 15 && raw[start] == '0' {
+        start += 1
+    }
+    let s: str = "0x"
+    s.push(full[start..16])
+    s
+}
+
+priv fn class_debug(c: dxbc_core.DescriptorRangeType) -> str {
+    match c {
+        .Srv => "Srv"
+        .Uav => "Uav"
+        .Cbv => "Cbv"
+        .Sampler => "Sampler"
+    }
+}
+
+priv fn scalar_debug(s: Scalar) -> str {
+    match s {
+        .Float => "Float"
+        .Int => "Int"
+        .Uint => "Uint"
+    }
+}
+
+priv fn next_pow2_width(w: u32) -> u32 {
+    if w <= 1u32 {
+        1u32
+    } else if w <= 2u32 {
+        2u32
+    } else {
+        4u32
+    }
+}
+
+priv fn next_multiple_of_u32(v: u32, align: u32) -> u32 {
+    if align <= 1u32 {
+        return v
+    }
+    let rem = v % align
+    if rem == 0u32 {
+        v
+    } else {
+        v + (align - rem)
+    }
+}

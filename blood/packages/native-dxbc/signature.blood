@@ -1,0 +1,255 @@
+namespace native_dxbc
+
+// Read the original signatures, including packed registers and unused
+// signature rows. Stage declarations identify the active lanes and the
+// pixel interpolation mode. Keep both views for linkage and diagnostics.
+
+/// One decoded signature parameter augmented with actual declaration coverage
+/// and pixel interpolation mode.
+@derive(Eq, Hash, Show)
+pub struct SignatureElement {
+    pub semantic_name: str
+    pub semantic_index: u32
+    pub system_value: u32
+    pub scalar: Scalar
+    pub register: u32
+    pub mask: u8
+    /// Original DXBC mask. Outputs use the inverse convention (never written).
+    pub read_write_mask: u8
+    /// Intersection with actual `dcl_input`/`dcl_output` operands. Zero means unused.
+    pub declared_mask: u8
+    /// D3D interpolation mode from `dcl_input_ps`, or zero when inapplicable.
+    pub interpolation: u32
+}
+
+priv fn sig_local(s: SignatureElement, input: bool) -> Local {
+    if input {
+        .Input(s.register)
+    } else if s.register == std.u32.MAX {
+        .Depth
+    } else {
+        .Output(s.register)
+    }
+}
+
+priv fn sig_varying(s: SignatureElement) -> str {
+    "pf_${std.text.ascii_lower_str(s.semantic_name)}_${s.semantic_index}"
+}
+
+priv fn lane_str(i: u8) -> str {
+    match i {
+        0u8 => "x"
+        1u8 => "y"
+        2u8 => "z"
+        _ => "w"
+    }
+}
+
+priv fn mask_count(mask: u8) -> u32 {
+    std.u8.popcount(mask).to_u32()
+}
+
+priv fn mask_suffix(mask: u8) -> str {
+    let s: str = ""
+    for i in 0u8..4u8 {
+        if (mask & (1u8 << i)) != 0u8 {
+            s.push(lane_str(i))
+        }
+    }
+    s
+}
+
+/// Check the native varying contract before linking separately translated
+/// stages. A pipeline must select the native pair together (or have no PS).
+pub fn validate_pair(vs: Translation, ps: Translation) fails { DxbcLowerError } {
+    if vs.reflection.stage != .Vertex || ps.reflection.stage != .Fragment {
+        fail .Invalid("expected vertex and fragment translations")
+    }
+    for inp in ps.inputs {
+        if inp.system_value != 0u32 || inp.declared_mask == 0u8 {
+            continue
+        }
+        let name = sig_varying(inp)
+        let in_width = mask_count(inp.mask)
+        let matched = for out in vs.outputs {
+            if out.system_value != 0u32
+                || out.scalar != inp.scalar
+                || mask_count(out.mask) != in_width
+                || sig_varying(out) != name
+            {
+                continue
+            }
+            let in_lanes: [u8; 4] = [0u8; 4]
+            let in_n: u64 = 0
+            let out_lanes: [u8; 4] = [0u8; 4]
+            let out_n: u64 = 0
+            for k in 0u8..4u8 {
+                let bit = 1u8 << k
+                if (inp.mask & bit) != 0u8 {
+                    in_lanes[in_n] = k
+                    in_n += 1
+                }
+                if (out.mask & bit) != 0u8 {
+                    out_lanes[out_n] = k
+                    out_n += 1
+                }
+            }
+            let written_mask = out.declared_mask & (out.read_write_mask ^ 0xFFu8)
+            let ok = for k in 0u64..in_n {
+                let il = in_lanes[k]
+                let ol = out_lanes[k]
+                if (inp.declared_mask & (1u8 << il)) != 0u8 && (written_mask & (1u8 << ol)) == 0u8 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            fail .Invalid("no matching vertex output for $name (${scalar_debug(inp.scalar)})")
+        }
+    }
+}
+
+priv fn parse_signature(
+    c: dxbc_core.Container,
+    stage: shader_types.ShaderStage,
+    input: bool,
+) -> Vec<SignatureElement> fails { DxbcLowerError } {
+    let kind: dxbc_core.SignatureKind = if input { .Input } else { .Output }
+    parse_signature_kind(c, stage, kind)?
+}
+
+priv fn is_valid_semantic_name(name: str) -> bool {
+    let raw: [u8] = name
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if !std.text.is_ascii_alnum(b) && b != '_' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_signature_kind(
+    c: dxbc_core.Container,
+    stage: shader_types.ShaderStage,
+    kind: dxbc_core.SignatureKind,
+) -> Vec<SignatureElement> fails { DxbcLowerError } {
+    let input = kind == .Input
+    // Compute bytecode may omit both tables entirely. If present, the same
+    // checked decoder used for guest reflection must accept each empty table.
+    if stage == .Compute {
+        let has_part = for p in c.parts {
+            let match_in = input && (p.fourcc == dxbc_core.FOURCC_ISGN || p.fourcc == dxbc_core.FOURCC_ISG1)
+            let match_out = !input && (p.fourcc == dxbc_core.FOURCC_OSGN
+                || p.fourcc == dxbc_core.FOURCC_OSG1
+                || p.fourcc == dxbc_core.FOURCC_OSG5)
+            if match_in || match_out {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_part {
+            return []
+        }
+    }
+    let rows = try {
+        dxbc_core.read_signature(c, kind)?
+    } catch {
+        e => fail .Invalid(e.message())
+    }
+    let out: Vec<SignatureElement> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let semantic_name = row.semantic_name.clone()
+        let semantic_index = row.semantic_index
+        let register = row.register
+        let mask = row.mask
+        if row.stream != 0u32 || row.min_precision != 0u32 {
+            fail .Unsupported(
+                "signature ${semantic_name}${semantic_index} stream ${row.stream} minimum precision ${row.min_precision}",
+            )
+        }
+        if !is_valid_semantic_name(semantic_name) {
+            fail .Unsupported("semantic \"$semantic_name\" cannot be represented as a Metal user attribute")
+        }
+        let scalar: Scalar = match row.component_type {
+            1u32 => .Uint
+            2u32 => .Int
+            3u32 => .Float
+            t => fail .Unsupported("signature component type $t for $semantic_name")
+        }
+        // The dedicated vPrim operand has no physical signature register.
+        let primitive = (stage is .Geometry | .Hull | .Domain)
+            && input
+            && register == std.u32.MAX
+            && row.matches("SV_PrimitiveID", 0u32)
+            && row.system_value_type == 7u32
+            && scalar == .Uint
+            && mask == 1u8
+        let special_output = kind == .Output && register == std.u32.MAX
+        if mask < 1u8 || mask > 15u8 || (register >= 32u32 && !special_output && !primitive) {
+            fail .Invalid("invalid signature register or mask for ${semantic_name}${semantic_index}")
+        }
+        if special_output && !std.text.eq_ignore_ascii_case(semantic_name, "SV_Depth") {
+            fail .Unsupported("special output ${semantic_name}${semantic_index}")
+        }
+        for prev in out {
+            if (prev.register == register && (prev.mask & mask) != 0u8)
+                || row.matches(prev.semantic_name, prev.semantic_index)
+            {
+                fail .Invalid("overlapping signature element ${semantic_name}${semantic_index}")
+            }
+        }
+        out.push(SignatureElement {
+            semantic_name
+            semantic_index
+            system_value: row.system_value_type
+            scalar
+            register
+            mask
+            read_write_mask: row.read_write_mask
+            declared_mask: 0u8
+            interpolation: 0u32
+        })
+    }
+    out
+}
+
+priv fn declare_signature(
+    mut rows: Vec<SignatureElement>,
+    input: bool,
+    local: Local,
+    mask: u8,
+    system: u32,
+    interpolation: u32,
+) fails { DxbcLowerError } {
+    let covered: u8 = 0
+    for i in 0u64..rows.len() {
+        if sig_local(rows[i], input) != local || (rows[i].mask & mask) == 0u8 {
+            continue
+        }
+        let bits = rows[i].mask & mask
+        let expected = if !input && rows[i].system_value >= 64u32 { 0u32 } else { rows[i].system_value }
+        if expected != system || (rows[i].declared_mask & bits) != 0u8 {
+            fail .Invalid(
+                "duplicate or conflicting declaration for ${rows[i].semantic_name}${rows[i].semantic_index} (system $system, signature $expected)",
+            )
+        }
+        if rows[i].declared_mask != 0u8 && rows[i].interpolation != interpolation {
+            fail .Unsupported("mixed interpolation within ${rows[i].semantic_name}")
+        }
+        rows[i].declared_mask |= bits
+        rows[i].interpolation = interpolation
+        covered |= bits
+    }
+    if covered != mask {
+        fail .Invalid("signature does not cover ${std.text.show(local)} mask ${fmt_hex(mask.to_u64())}")
+    }
+}

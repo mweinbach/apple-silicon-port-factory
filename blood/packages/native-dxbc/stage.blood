@@ -1,0 +1,302 @@
+namespace native_dxbc
+
+// The vertex descriptor binds IA attributes starting at 11. Stage linkage
+// instead uses the semantic name and index, with the *signature* width even
+// when the pixel instructions consume a subset of that value.
+
+priv struct StageWrapper {
+    pub header: str
+    pub init: str
+    pub finish: str
+    pub info: shader_types.StageInfo
+}
+
+priv fn interpolation_attr(s: SignatureElement) -> str fails { DxbcLowerError } {
+    if s.scalar != .Float && s.interpolation != 1u32 {
+        fail .Invalid("integer varying ${s.semantic_name} requires flat interpolation")
+    }
+    match s.interpolation {
+        1u32 => "flat"
+        2u32 => "center_perspective"
+        3u32 => "centroid_perspective"
+        4u32 => "center_no_perspective"
+        5u32 => "centroid_no_perspective"
+        6u32 => "sample_perspective"
+        7u32 => "sample_no_perspective"
+        n => fail .Unsupported("pixel interpolation mode $n")
+    }
+}
+
+priv fn sig_width(s: SignatureElement) -> u32 {
+    mask_count(s.mask)
+}
+
+priv fn build_stage_wrapper(
+    p: ProgramIr,
+    entry: str,
+    opts: shader_types.CompileOptions,
+    has_root: bool,
+    auto_early_depth: bool,
+) -> StageWrapper fails { DxbcLowerError } {
+    let args: Vec<str> = []
+    if has_root {
+        args.push("constant uint *root [[buffer(${dxbc_core.ARGUMENT_BUFFER_BIND_POINT})]]")
+    }
+    if p.stage != .Fragment && opts.sample_mask.is_some() {
+        fail .Unsupported("sample mask on non-pixel stage")
+    }
+    if p.stage == .Compute {
+        let init: str = ""
+        let sys_locals: [Local; 4] = [.Dispatch, .Group, .Thread, .Flat]
+        let sys_attrs: [str; 4] = [
+            "thread_position_in_grid",
+            "threadgroup_position_in_grid",
+            "thread_position_in_threadgroup",
+            "thread_index_in_threadgroup",
+        ]
+        for i in 0u64..4u64 {
+            let local = sys_locals[i]
+            if !p.locals.contains(local) {
+                continue
+            }
+            let attr = sys_attrs[i]
+            let name = local_name(local)
+            if local == .Flat {
+                args.push("uint in_$name [[$attr]]")
+                init.push("  const uint4 $name(in_$name);\n")
+            } else {
+                args.push("uint3 in_$name [[$attr]]")
+                init.push("  const uint4 $name(in_$name, 0u);\n")
+            }
+        }
+        let tg = p.group ?? [1u32, 1u32, 1u32]
+        return StageWrapper {
+            header: "[[host_name(\"$entry\")]] kernel void pf_main(${std.text.join(args, ", ")}) {\n"
+            init
+            finish: "return;"
+            info: .Compute { threadgroup_size: tg }
+        }
+    }
+    let vs = p.stage == .Vertex
+    let ia: Vec<shader_types.VertexAttribute> = []
+    let vertex_id_index: i32 = -1i32
+    let instance_id_index: i32 = -1i32
+    let in_fields: str = ""
+    let init: str = ""
+    let builtins: Set<u32> = Set.new()
+    for i in 0u64..p.inputs.len() {
+        let s = p.inputs[i]
+        if s.declared_mask == 0u8 {
+            continue
+        }
+        let w = sig_width(s)
+        let ty = scalar_vector(s.scalar, w)
+        if s.system_value != 0u32 && !builtins.insert(s.system_value) {
+            fail .Invalid("duplicate system input ${s.system_value}")
+        }
+        let expr: str = if vs && s.system_value == 0u32 {
+            if ia.len() >= 20 {
+                fail .Unsupported("more than 20 Metal vertex attributes")
+            }
+            let n = ia.len().to_u8()
+            let name = "${s.semantic_name}${s.semantic_index}"
+            for prev in ia {
+                if std.text.eq_ignore_ascii_case(prev.name, name) {
+                    fail .Unsupported("ambiguous IA semantic with concatenated index $name")
+                }
+            }
+            ia.push(shader_types.VertexAttribute { name, attribute_index: n })
+            in_fields.push("  $ty a$i [[attribute(${dxbc_core.STAGE_IN_ATTRIBUTE_START_INDEX + n.to_u64()})]];\n")
+            "in.a$i"
+        } else if vs && (s.system_value == 6u32 || s.system_value == 8u32) && s.scalar == .Uint && w == 1u32 {
+            let builtin = if s.system_value == 6u32 {
+                vertex_id_index = s.register.to_i32()
+                "vertex"
+            } else {
+                instance_id_index = s.register.to_i32()
+                "instance"
+            }
+            args.push("uint ${builtin}_index [[${builtin}_id]]")
+            args.push("uint ${builtin}_base [[base_$builtin]]")
+            "${builtin}_index - ${builtin}_base"
+        } else if !vs && s.system_value == 0u32 {
+            let interp = interpolation_attr(s)?
+            in_fields.push("  $ty a$i [[user(${sig_varying(s)}), $interp]];\n")
+            "in.a$i"
+        } else if !vs && s.system_value == 1u32 && s.scalar == .Float && s.mask == 15u8 && (s.interpolation == 0u32 || s.interpolation == 4u32) {
+            args.push("float4 position_in [[position]]")
+            "position_in"
+        } else if !vs && s.system_value == 9u32 && s.scalar == .Uint && w == 1u32 {
+            args.push("bool front [[front_facing]]")
+            "front ? ~0u : 0u"
+        } else if !vs && (s.system_value == 4u32 || s.system_value == 5u32) && s.scalar == .Uint && w == 1u32 && s.interpolation == 1u32 {
+            let attr = if s.system_value == 4u32 { "render_target_array_index" } else { "viewport_array_index" }
+            args.push("uint sys$i [[$attr]]")
+            "sys$i"
+        } else if !vs && (s.system_value == 7u32 || s.system_value == 10u32) && s.scalar == .Uint && w == 1u32 {
+            let attr = if s.system_value == 7u32 { "primitive_id" } else { "sample_id" }
+            args.push("uint sys$i [[$attr]]")
+            "sys$i"
+        } else {
+            fail .Unsupported(
+                "${p.stage.as_str()} input ${s.semantic_name}${s.semantic_index} (system ${s.system_value}, type $ty, mask ${fmt_hex(s.mask.to_u64())})",
+            )
+        }
+        init.push("  v${s.register}.${mask_suffix(s.mask)} = as_type<${scalar_vector(.Uint, w)}>($expr);\n")
+    }
+
+    let header: str = ""
+    if !in_fields.is_empty() {
+        header.push("struct PFIn {\n$in_fields};\n")
+        args.push("PFIn in [[stage_in]]")
+    }
+    let out_fields: str = ""
+    let values: Vec<str> = []
+    let targets: u8 = 0
+    let integers: u8 = 0
+    let position = false
+    let outputs = shader_types.FragmentOutputs.empty()
+    if opts.native_fragment.is_some() {
+        for s in p.outputs {
+            if s.declared_mask == 0u8 {
+                fail .Unsupported("undeclared pixel signature row")
+            }
+        }
+    }
+    let size: u32 = 0
+    let alignment: u32 = 1
+    for i in 0u64..p.outputs.len() {
+        let s = p.outputs[i]
+        if s.declared_mask == 0u8 {
+            continue
+        }
+        let mask = s.mask
+        let scalar = s.scalar
+        let supply_alpha = false
+        let w = sig_width(s)
+        let orig_ty = scalar_vector(s.scalar, w)
+        let local = sig_local(s, false)
+        let semantic = std.text.ascii_lower_str(s.semantic_name)
+        let bad_out = "${p.stage.as_str()} output ${s.semantic_name}${s.semantic_index} (system ${s.system_value}, type $orig_ty, mask ${fmt_hex(s.mask.to_u64())})"
+        let attr: str = if vs {
+            if s.system_value == 1u32 && s.scalar == .Float && s.mask == 15u8 && s.declared_mask == 15u8 && !position {
+                position = true
+                "position"
+            } else if s.system_value == 0u32 && local != .Depth {
+                "user(${sig_varying(s)})"
+            } else {
+                fail .Unsupported(bad_out)
+            }
+        } else if local == .Depth
+            && semantic == "sv_depth"
+            && (s.system_value == 0u32 || s.system_value == 65u32)
+            && s.semantic_index == 0u32
+            && s.scalar == .Float
+            && s.mask == 1u8
+        {
+            outputs.depth = .Any
+            "depth(any)"
+        } else if semantic == "sv_target"
+            && (s.system_value == 0u32 || s.system_value == 64u32)
+            && s.semantic_index == s.register
+            && s.register < 8u32
+            && (s.mask == 1u8 || s.mask == 3u8 || s.mask == 7u8 || s.mask == 15u8)
+        {
+            if opts.native_fragment is .Some(slots) {
+                let slot = s.register.to_u64()
+                let component: shader_types.FragmentComponent = match s.scalar {
+                    .Float => .Float
+                    .Int => .Sint
+                    .Uint => .Uint
+                }
+                let available = s.declared_mask & (s.read_write_mask ^ 0xFFu8)
+                try {
+                    slots.link_color(mut outputs, slot, component, s.mask, available)?
+                } catch {
+                    e => fail .Unsupported(e.message())
+                }
+                let .Some(export) = outputs.colors[slot] else { continue }
+                if (outputs.float_bits_to_uint & (1u8 << s.register.to_u8())) != 0u8 {
+                    // SM4/5 locals already contain the raw register words.
+                    scalar = .Uint
+                }
+                supply_alpha = (outputs.unspecified_alpha & (1u8 << s.register.to_u8())) != 0u8
+                mask = (1u8 << export.width) - 1u8
+            }
+            let bit: u8 = 1u8 << s.register.to_u8()
+            targets |= bit
+            if scalar != .Float {
+                integers |= bit
+            }
+            "color(${s.register})"
+        } else {
+            fail .Unsupported(bad_out)
+        }
+        let ty = scalar_vector(scalar, mask_count(mask))
+        out_fields.push("  $ty o$i [[$attr]];\n")
+        if supply_alpha {
+            // Read only declared lanes. Pad through RGB as needed, then
+            // supply the explicit +0.0 blend alpha.
+            let source = scalar_vector(s.scalar, w)
+            let padding = std.text.repeat(", 0.0f", (3u32 - w).to_u64())
+            values.push("float4(as_type<$source>(${local_name(local)}.${mask_suffix(s.mask)})$padding, 0.0f)")
+        } else if vs && s.system_value == 1u32 {
+            values.push("pf_pos_f32x4(${local_name(local)}.${mask_suffix(mask)})")
+        } else {
+            values.push("as_type<$ty>(${local_name(local)}.${mask_suffix(mask)})")
+        }
+        let bytes = 4u32 * next_pow2_width(w)
+        size = next_multiple_of_u32(size, bytes) + bytes
+        if bytes > alignment {
+            alignment = bytes
+        }
+    }
+    let info: shader_types.StageInfo = if vs {
+        if !position {
+            fail .Unsupported("raster vertex stage requires a float4 SV_Position output")
+        }
+        .Vertex {
+            instance_id_index
+            vertex_id_index
+            vertex_output_size_in_bytes: next_multiple_of_u32(size, alignment)
+            needs_draw_params: false
+            inputs: ia
+        }
+    } else {
+        if (opts.int_rt_mask & targets & (integers ^ 0xFFu8)) != 0u8 {
+            fail .Unsupported("floating output bound to integer render target")
+        }
+        if opts.sample_mask is .Some(smask) {
+            out_fields.push("  uint coverage [[sample_mask]];\n")
+            values.push("${smask}u")
+            outputs.coverage = true
+        }
+        if opts.native_fragment.is_some() {
+            check_writes(p, .Some(outputs))?
+            .LinkedFragment { outputs, discards: p.discards }
+        } else {
+            .Fragment {
+                num_render_targets: mask_count(targets).to_i32()
+                rt_index_int: integers
+                discards: p.discards
+            }
+        }
+    }
+    let (ret, finish) = if out_fields.is_empty() {
+        ("void", "return;")
+    } else {
+        header.push("struct PFOut {\n$out_fields};\n")
+        ("PFOut", "return PFOut{ ${std.text.join(values, ", ")} };")
+    }
+    let stage_early_depth = auto_early_depth
+        && !vs
+        && !p.discards
+        && outputs.depth == .None
+        && !outputs.coverage
+    if (p.early_depth && opts.sample_mask.is_none()) || stage_early_depth {
+        header.push("[[early_fragment_tests]]\n")
+    }
+    let kind = if vs { "vertex" } else { "fragment" }
+    header.push("[[host_name(\"$entry\")]] $kind $ret pf_main(${std.text.join(args, ", ")}) {\n")
+    StageWrapper { header, init, finish, info }
+}

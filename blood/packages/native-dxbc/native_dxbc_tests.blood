@@ -1,0 +1,1557 @@
+namespace native_dxbc
+
+// Portable frontend tests ported from `crates/dxil-metal/src/native_dxbc/{tokens,tess}.rs`
+// and `crates/dxil-metal/tests/native_dxbc.rs`, plus honest-deferral tests for
+// HS/DS/GS and strict-mode `packed_filter`, and differential MSL parity checks.
+
+priv struct SigRow {
+    pub name: str
+    pub idx: u32
+    pub sys: u32
+    pub ty: u32
+    pub reg: u32
+    pub mask: u8
+    pub rw: u8
+}
+
+priv fn row_pos() -> SigRow {
+    SigRow { name: "POSITION", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 15u8 }
+}
+
+priv fn row_clip() -> SigRow {
+    SigRow { name: "SV_Position", idx: 0u32, sys: 1u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }
+}
+
+priv fn row_color() -> SigRow {
+    SigRow { name: "SV_Target", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }
+}
+
+priv fn words_le(ws: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(ws.len() * 4)
+    for w in ws {
+        out.push_u32_le(w)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_shex(version: u32, body: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((body.len() + 2) * 4)
+    out.push_u32_le(version)
+    out.push_u32_le(body.len().to_u32() + 2u32)
+    for w in body {
+        out.push_u32_le(w)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_signature(rows: [SigRow]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rows.len().to_u32())
+    out.push_u32_le(8u32)
+    let names = std.bytes.Bytes.new()
+    for r in rows {
+        let off = 8u64 + 24u64 * rows.len() + names.len()
+        out.push_u32_le(off.to_u32())
+        out.push_u32_le(r.idx)
+        out.push_u32_le(r.sys)
+        out.push_u32_le(r.ty)
+        out.push_u32_le(r.reg)
+        out.push_u32_le(r.mask.to_u32() | (r.rw.to_u32() << 8))
+        names.push_str(r.name)
+        names.push_byte(0u8)
+    }
+    out.push_bytes(names.view_of())
+    while (out.len() % 4) != 0 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_container_1(fcc: port_bytes.FourCc, data: [u8]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(fcc, data)?
+    b.finish()?
+}
+
+priv fn make_shader(
+    profile: u32,
+    inputs: [SigRow],
+    outputs: [SigRow],
+    body: [u32],
+) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let code = make_shex(profile, body)
+    let isgn = make_signature(inputs)
+    let osgn = make_signature(outputs)
+    let part = if (profile & 0xFFu32) < 0x50u32 { dxbc_core.FOURCC_SHDR } else { dxbc_core.FOURCC_SHEX }
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, isgn)?
+    b.push(dxbc_core.FOURCC_OSGN, osgn)?
+    b.push(part, code)?
+    b.finish()?
+}
+
+priv fn make_shader_pcsg(
+    profile: u32,
+    inputs: [SigRow],
+    outputs: [SigRow],
+    pcs: [SigRow],
+    body: [u32],
+) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let code = make_shex(profile, body)
+    let isgn = make_signature(inputs)
+    let osgn = make_signature(outputs)
+    let pcsg = make_signature(pcs)
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, isgn)?
+    b.push(dxbc_core.FOURCC_OSGN, osgn)?
+    b.push(dxbc_core.FOURCC_PCSG, pcsg)?
+    b.push(dxbc_core.FOURCC_SHEX, code)?
+    b.finish()?
+}
+
+priv fn push_inst(mut body: Vec<u32>, token: u32, args: [u32]) {
+    body.push(token | ((args.len().to_u32() + 1u32) << 24))
+    for a in args {
+        body.push(a)
+    }
+}
+
+priv fn push_words(mut body: Vec<u32>, ws: [u32]) {
+    for w in ws {
+        body.push(w)
+    }
+}
+
+priv fn count_substr(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos <= haystack.len() {
+        let .Ok(found) = try haystack.find_from(needle, pos) else { break }
+        count += 1
+        pos = found + needle.len()
+    }
+    count
+}
+
+priv fn bytes_hex(data: [u8]) -> str {
+    let s: str = ""
+    for b in data {
+        std.text.push_hex_u64(mut s, b.to_u64(), 2)
+    }
+    s
+}
+
+priv fn mk_range(class: dxbc_core.DescriptorRangeType, n: u32) -> dxbc_core.DescriptorRange {
+    dxbc_core.DescriptorRange {
+        range_type: class
+        num_descriptors: n
+        base_shader_register: 0u32
+        register_space: 0u32
+        flags: 0u32
+        offset_in_descriptors_from_table_start: dxbc_core.DESCRIPTOR_RANGE_OFFSET_APPEND
+    }
+}
+
+priv fn mk_table(visibility: u32, move ranges: Vec<dxbc_core.DescriptorRange>) -> dxbc_core.RootParameter {
+    dxbc_core.RootParameter { visibility, kind: .DescriptorTable(move ranges) }
+}
+
+priv fn mk_desc(move parameters: Vec<dxbc_core.RootParameter>) -> dxbc_core.RootSignatureDesc {
+    dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 1u32
+        parameters: move parameters
+        static_samplers: []
+    }
+}
+
+priv fn compute_root() -> dxbc_core.RootSignatureDesc {
+    mk_desc([
+        mk_table(0u32, [mk_range(.Cbv, 14u32), mk_range(.Srv, 128u32), mk_range(.Uav, 8u32)]),
+        mk_table(0u32, [mk_range(.Sampler, 16u32)]),
+    ])
+}
+
+priv fn graphics_root() -> dxbc_core.RootSignatureDesc {
+    let params: Vec<dxbc_core.RootParameter> = []
+    let vis_list: [u32; 5] = [1u32, 5u32, 4u32, 2u32, 3u32]
+    for vis in vis_list {
+        let ranges: Vec<dxbc_core.DescriptorRange> = [mk_range(.Cbv, 14u32), mk_range(.Srv, 128u32)]
+        if vis == 5u32 {
+            ranges.push(mk_range(.Uav, 8u32))
+        }
+        params.push(mk_table(vis, move ranges))
+        params.push(mk_table(vis, [mk_range(.Sampler, 16u32)]))
+    }
+    mk_desc(move params)
+}
+
+priv fn table_uav_root() -> dxbc_core.RootSignatureDesc {
+    dxbc_core.RootSignatureDesc {
+        version: .V1_0
+        flags: 0u32
+        static_samplers: []
+        parameters: [
+            mk_table(
+                0u32,
+                [
+                    dxbc_core.DescriptorRange {
+                        range_type: .Uav
+                        num_descriptors: 1u32
+                        base_shader_register: 0u32
+                        register_space: 0u32
+                        flags: 0u32
+                        offset_in_descriptors_from_table_start: 0u32
+                    },
+                ],
+            ),
+        ]
+    }
+}
+
+priv fn geometry_root() -> dxbc_core.RootSignatureDesc {
+    mk_desc([
+        dxbc_core.RootParameter {
+            visibility: 4u32
+            kind: .Constants { shader_register: 1u32, register_space: 0u32, num_32bit_values: 1u32 }
+        },
+    ])
+}
+
+priv fn run_strict(bytes: [u8], rs: Option<dxbc_core.RootSignatureDesc>) -> Result<Translation, DxbcLowerError> {
+    let opts = shader_types.CompileOptions.default()
+    let req = CompileRequest.new(bytes, rs, opts)
+    try translate(req)
+}
+
+priv fn run_profile(
+    bytes: [u8],
+    rs: Option<dxbc_core.RootSignatureDesc>,
+    profile: shader_types.Profile,
+) -> Result<Translation, DxbcLowerError> {
+    let opts = shader_types.CompileOptions.default()
+    let req = CompileRequest.new(bytes, rs, opts)
+    try translate_with_profile(req, profile, false)
+}
+
+priv fn guest_vs() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    make_shader(
+        0x10050u32,
+        [row_pos()],
+        [row_clip()],
+        [
+            0x0300005fu32, 0x1010f2u32, 0u32,
+            0x04000067u32, 0x1020f2u32, 0u32, 1u32,
+            0x05000036u32, 0x1020f2u32, 0u32, 0x101e46u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn guest_ps() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    make_shader(
+        0x50u32,
+        [],
+        [row_color()],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x03000065u32, 0x1020f2u32, 0u32,
+            0x06000036u32, 0x1020f2u32, 0u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn guest_cs() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    make_shader(
+        0x50050u32,
+        [],
+        [],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x0400089cu32, 0x11e000u32, 0u32, 0x5555u32,
+            0x0200005fu32, 0x20012u32, 0x0400009bu32, 64u32, 1u32, 1u32,
+            0x070000a4u32, 0x11e0f2u32, 0u32, 0x20006u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn textured_pair() -> (Vec<u8>, Vec<u8>) fails { dxbc_core.DxbcError } {
+    let vs = make_shader(
+        0x10040u32,
+        [row_pos(), SigRow { name: "TEXCOORD", idx: 0u32, sys: 0u32, ty: 3u32, reg: 1u32, mask: 3u8, rw: 3u8 }],
+        [row_clip(), SigRow { name: "TEXCOORD", idx: 0u32, sys: 0u32, ty: 3u32, reg: 1u32, mask: 3u8, rw: 12u8 }],
+        [
+            0x0300005fu32, 0x1010f2u32, 0u32, 0x0300005fu32, 0x101032u32, 1u32,
+            0x04000067u32, 0x1020f2u32, 0u32, 1u32, 0x03000065u32, 0x102032u32, 1u32,
+            0x05000036u32, 0x1020f2u32, 0u32, 0x101e46u32, 0u32,
+            0x05000036u32, 0x102032u32, 1u32, 0x101e46u32, 1u32,
+            0x0100003eu32,
+        ],
+    )?
+    let ps = make_shader(
+        0x40u32,
+        [
+            SigRow { name: "SV_Position", idx: 0u32, sys: 1u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 },
+            SigRow { name: "TexCoord", idx: 0u32, sys: 0u32, ty: 3u32, reg: 1u32, mask: 3u8, rw: 3u8 },
+        ],
+        [row_color()],
+        [
+            0x04000059u32, 0x208e46u32, 0u32, 1u32, 0x0300005au32, 0x106000u32, 0u32,
+            0x04001858u32, 0x107000u32, 0u32, 0x5555u32,
+            0x03001062u32, 0x101032u32, 1u32, 0x03000065u32, 0x1020f2u32, 0u32, 0x02000068u32, 1u32,
+            0x09000045u32, 0x1000f2u32, 0u32, 0x101046u32, 1u32, 0x107e46u32, 0u32, 0x106000u32, 0u32,
+            0x08000038u32, 0x1020f2u32, 0u32, 0x100e46u32, 0u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+    (vs, ps)
+}
+
+priv fn sample_ps(dimension: u32) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    make_shader(
+        0x50u32,
+        [],
+        [row_color()],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x0300005au32, 0x106000u32, 0u32, 0x04000058u32 | (dimension << 11), 0x107000u32, 0u32, 0x5555u32,
+            0x03000065u32, 0x1020f2u32, 0u32,
+            0x0a000045u32, 0x1020f2u32, 0u32, 0x208e46u32, 0u32, 0u32, 0x107e46u32, 0u32, 0x106000u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn system_ids_pair() -> (Vec<u8>, Vec<u8>) fails { dxbc_core.DxbcError } {
+    let vs = make_shader(
+        0x10050u32,
+        [
+            row_pos(),
+            SigRow { name: "SV_VertexID", idx: 0u32, sys: 6u32, ty: 1u32, reg: 1u32, mask: 1u8, rw: 1u8 },
+            SigRow { name: "SV_InstanceID", idx: 0u32, sys: 8u32, ty: 1u32, reg: 2u32, mask: 1u8, rw: 1u8 },
+        ],
+        [
+            row_clip(),
+            SigRow { name: "ID", idx: 3u32, sys: 0u32, ty: 1u32, reg: 1u32, mask: 3u8, rw: 12u8 },
+        ],
+        [
+            0x0300005fu32, 0x1010f2u32, 0u32,
+            0x04000060u32, 0x101012u32, 1u32, 6u32, 0x04000060u32, 0x101012u32, 2u32, 8u32,
+            0x04000067u32, 0x1020f2u32, 0u32, 1u32, 0x03000065u32, 0x102032u32, 1u32,
+            0x05000036u32, 0x1020f2u32, 0u32, 0x101e46u32, 0u32,
+            0x07000001u32, 0x102012u32, 1u32, 0x10100au32, 1u32, 0x4001u32, 4u32,
+            0x05000036u32, 0x102022u32, 1u32, 0x10100au32, 2u32, 0x0100003eu32,
+        ],
+    )?
+    let ps = make_shader(
+        0x50u32,
+        [SigRow { name: "id", idx: 3u32, sys: 0u32, ty: 1u32, reg: 2u32, mask: 12u8, rw: 12u8 }],
+        [row_color()],
+        [
+            0x03000862u32, 0x1010c2u32, 2u32, 0x03000065u32, 0x1020f2u32, 0u32,
+            0x05000056u32, 0x102032u32, 0u32, 0x1010e6u32, 2u32,
+            0x05000036u32, 0x1020c2u32, 0u32, 0x4001u32, 0x3f800000u32,
+            0x0100003eu32,
+        ],
+    )?
+    (vs, ps)
+}
+
+priv fn grouped_cs() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    push_inst(mut b, 0x406au32, [])
+    push_inst(mut b, 0x859u32, [0x208e46u32, 0u32, 8u32])
+    push_inst(mut b, 162u32, [0x107000u32, 0u32, 8u32])
+    push_inst(mut b, 157u32, [0x11e000u32, 0u32])
+    push_inst(mut b, 95u32, [0x22012u32])
+    push_inst(mut b, 104u32, [2u32])
+    push_inst(mut b, 160u32, [0x11f000u32, 0u32, 4u32, 8u32])
+    push_inst(mut b, 160u32, [0x11f000u32, 1u32, 4u32, 2u32])
+    push_inst(mut b, 155u32, [8u32, 1u32, 1u32])
+    push_inst(mut b, 167u32, [0x100012u32, 0u32, 0x2200au32, 0x4001u32, 4u32, 0x107006u32, 0u32])
+    push_inst(mut b, 54u32, [0x100012u32, 1u32, 0x2200au32])
+    push_inst(mut b, 30u32, [0x100012u32, 0u32, 0x10000au32, 0u32, 0x420801au32, 0u32, 0x10000au32, 1u32])
+    push_inst(mut b, 168u32, [0x11f012u32, 0u32, 0x2200au32, 0x4001u32, 0u32, 0x10000au32, 0u32])
+    push_inst(mut b, 79u32, [0x100042u32, 1u32, 0x2200au32, 0x4001u32, 2u32])
+    push_inst(mut b, 0x4001fu32, [0x10002au32, 1u32])
+    push_inst(mut b, 168u32, [0x11f012u32, 1u32, 0x2200au32, 0x4001u32, 0u32, 0x4001u32, 0u32])
+    push_inst(mut b, 21u32, [])
+    push_inst(mut b, 0x18beu32, [])
+    push_inst(mut b, 1u32, [0x100042u32, 1u32, 0x2200au32, 0x4001u32, 1u32])
+    push_inst(mut b, 54u32, [0x100082u32, 1u32, 0x4001u32, 0u32])
+    push_inst(mut b, 173u32, [0x11f000u32, 1u32, 0x1000e6u32, 1u32, 0x10000au32, 0u32])
+    push_inst(mut b, 87u32, [0x100022u32, 0u32, 0x2200au32, 0x4001u32, 7u32])
+    push_inst(mut b, 167u32, [0x100042u32, 0u32, 0x10001au32, 0u32, 0x4001u32, 0u32, 0x11f006u32, 0u32])
+    push_inst(mut b, 138u32, [0x100082u32, 0u32, 0x4001u32, 4u32, 0x4001u32, 1u32, 0x10002au32, 0u32])
+    push_inst(mut b, 1u32, [0x100012u32, 1u32, 0x2200au32, 0x4001u32, 3u32])
+    push_inst(mut b, 76u32, [0x10000au32, 1u32])
+    push_inst(mut b, 6u32, [0x4001u32, 0u32])
+    push_inst(mut b, 30u32, [0x100042u32, 0u32, 0x10002au32, 0u32, 0x4001u32, 17u32])
+    push_inst(mut b, 2u32, [])
+    push_inst(mut b, 6u32, [0x4001u32, 1u32])
+    push_inst(mut b, 41u32, [0x100042u32, 0u32, 0x10002au32, 0u32, 0x4001u32, 34u32])
+    push_inst(mut b, 2u32, [])
+    push_inst(mut b, 10u32, [])
+    push_inst(mut b, 87u32, [0x100042u32, 0u32, 0x10002au32, 0u32, 0x4001u32, 0xabcdu32])
+    push_inst(mut b, 2u32, [])
+    push_inst(mut b, 23u32, [])
+    push_inst(mut b, 0x18beu32, [])
+    push_inst(mut b, 167u32, [0x100022u32, 0u32, 0x10002au32, 1u32, 0x4001u32, 0u32, 0x11f006u32, 1u32])
+    push_inst(mut b, 41u32, [0x100022u32, 1u32, 0x2200au32, 0x4001u32, 4u32])
+    push_inst(mut b, 166u32, [0x11e0f2u32, 0u32, 0x10001au32, 1u32, 0x100e46u32, 0u32])
+    push_inst(mut b, 62u32, [])
+    make_shader(0x50050u32, [], [], b)?
+}
+
+priv fn geometry_shader(last_vertex: u32, stream: u32) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    push_inst(mut b, 89u32, [0x208e46u32, 1u32, 1u32])
+    push_inst(mut b, 97u32, [0x2010f2u32, 3u32, 0u32, 1u32])
+    push_inst(mut b, 93u32 | (3u32 << 11), [])
+    push_inst(mut b, 143u32, [0x110000u32, stream])
+    push_inst(mut b, 92u32 | (5u32 << 11), [])
+    push_inst(mut b, 103u32, [0x1020f2u32, 0u32, 1u32])
+    push_inst(mut b, 103u32, [0x102012u32, 1u32, 4u32])
+    push_inst(mut b, 94u32, [3u32])
+    let verts: [u32; 3] = [2u32, 1u32, last_vertex]
+    for i in 0u64..3u64 {
+        push_inst(mut b, 54u32, [0x1020f2u32, 0u32, 0x201e46u32, verts[i], 0u32])
+        push_inst(mut b, 54u32, [0x102012u32, 1u32, 0x20800au32, 1u32, 0u32])
+        push_inst(mut b, if i == 2 { 119u32 } else { 117u32 }, [0x110000u32, stream])
+    }
+    push_inst(mut b, 62u32, [])
+    make_shader(
+        0x20050u32,
+        [SigRow { name: "SV_Position", idx: 0u32, sys: 1u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 15u8 }],
+        [row_clip(), SigRow { name: "SV_RenderTargetArrayIndex", idx: 0u32, sys: 4u32, ty: 1u32, reg: 1u32, mask: 1u8, rw: 14u8 }],
+        b,
+    )?
+}
+
+priv fn gather_cs(left: u32, right: u32, insert: [u32]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    push_inst(mut b, 0x406au32, [])
+    push_inst(mut b, 90u32, [0x106000u32, 0u32])
+    push_inst(mut b, 88u32 | (3u32 << 11), [0x107000u32, 0u32, 0x5555u32])
+    push_inst(mut b, 157u32, [0x11e000u32, 0u32])
+    push_inst(mut b, 95u32, [0x20012u32])
+    push_inst(mut b, 104u32, [2u32])
+    push_inst(mut b, 155u32, [2u32, 1u32, 1u32])
+    push_inst(mut b, 54u32, [0x100032u32, 0u32, 0x4001u32, 0xbadu32])
+    push_inst(mut b, 54u32, [0x100032u32, 0u32, 0x4002u32, std.u32.wrapping_sub(left, 1u32), 0u32, 0u32, 0u32])
+    push_inst(mut b, 30u32, [0x100012u32, 0u32, 0x10000au32, 0u32, 0x4001u32, 1u32])
+    push_inst(mut b, 55u32, [0x100032u32, 0u32, 0x2000au32, 0x4002u32, right, 0u32, 0u32, 0u32, 0x100e46u32, 0u32])
+    push_words(mut b, insert)
+    push_inst(
+        mut b,
+        0x8000007fu32,
+        [0x800000c2u32, 0x155543u32, 0x1000f2u32, 1u32, 0x4002u32, 0x3f000000u32, 0x3f000000u32, 0u32, 0u32, 0x100046u32, 0u32, 0x107e46u32, 0u32, 0x10601au32, 0u32],
+    )
+    push_inst(mut b, 41u32, [0x100012u32, 0u32, 0x2000au32, 0x4001u32, 4u32])
+    push_inst(mut b, 166u32, [0x11e0f2u32, 0u32, 0x10000au32, 0u32, 0x100e46u32, 1u32])
+    push_inst(mut b, 62u32, [])
+    make_shader(0x50050u32, [], [], b)?
+}
+
+priv fn solid_cyan_ps() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    make_shader(
+        0x50u32,
+        [],
+        [row_color()],
+        [
+            0x03000065u32, 0x1020f2u32, 0u32,
+            0x08000036u32, 0x1020f2u32, 0u32, 0x4002u32, 0u32, 0x3f800000u32, 0x3f800000u32, 0x3f800000u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+test "embedded metal headers match exact byte lengths and boundaries" {
+    assert DESCRIPTORS_METAL.len() == 848
+    assert MATH_METAL.len() == 5149
+    assert TYPED_METAL.len() == 5043
+    assert DESCRIPTORS_METAL.starts_with("struct PFEntry {")
+    assert DESCRIPTORS_METAL.ends_with("    return result;\n}\n")
+    assert MATH_METAL.starts_with("// D3D float arithmetic")
+    assert MATH_METAL.ends_with("}\n")
+    assert TYPED_METAL.starts_with("#ifdef PF_DXBC_COMPAT\n")
+    assert TYPED_METAL.ends_with("#endif\n")
+}
+
+test "implicit entry and failure categories" {
+    let opts = shader_types.CompileOptions.default()
+    let noop_bytes = make_container_1(
+        dxbc_core.FOURCC_SHEX,
+        make_shex(0x50050u32, [0x0400009bu32, 4u32, 8u32, 1u32, 0x0100003eu32]),
+    )?
+    let t = translate(CompileRequest.new(noop_bytes, .None, opts))?
+    assert t.reflection.threadgroup_size() == .Some([4u32, 8u32, 1u32])
+    assert t.reflection.json.is_empty()
+    assert t.msl.contains(t.reflection.function_name)
+
+    let wrong_req = CompileRequest.new(noop_bytes, .None, opts)
+    wrong_req.expected_stage = .Some(.Vertex)
+    let .Err(e_stage) = try translate(wrong_req) else { assert false; return }
+    assert !e_stage.is_unsupported()
+
+    let bad_sync = make_container_1(
+        dxbc_core.FOURCC_SHEX,
+        make_shex(0x50050u32, [0x0400009bu32, 1u32, 1u32, 1u32, 0x010080beu32, 0x0100003eu32]),
+    )?
+    let .Err(e_sync) = try translate(CompileRequest.new(bad_sync, .None, opts)) else { assert false; return }
+    assert e_sync.is_unsupported()
+
+    let bad_len = make_container_1(
+        dxbc_core.FOURCC_SHEX,
+        make_shex(0x50050u32, [0x010080beu32, 0x0400009bu32]),
+    )?
+    let .Err(e_len) = try translate(CompileRequest.new(bad_len, .None, opts)) else { assert false; return }
+    assert !e_len.is_unsupported()
+    assert e_len.message().contains("word 3")
+}
+
+test "signed guest containers and deferred roots" {
+    let vs_b = guest_vs()?
+    let ps_b = guest_ps()?
+    let cs_b = guest_cs()?
+    let sp_b = sample_ps(3u32)?
+    assert dxbc_core.verify_checksum(vs_b)
+    assert dxbc_core.verify_checksum(ps_b)
+    assert dxbc_core.verify_checksum(cs_b)
+    assert dxbc_core.verify_checksum(sp_b)
+    assert bytes_hex(vs_b.view_of()[4..20]) == "9d3b28b4b7e969f40e490ae5ae5ea225"
+    assert bytes_hex(ps_b.view_of()[4..20]) == "f46860ac53580a02f32fb613d5773224"
+    assert bytes_hex(cs_b.view_of()[4..20]) == "3df70a03a5da5ca00784c97e2746e980"
+    assert bytes_hex(sp_b.view_of()[4..20]) == "cded6c7fbe8e5f53d10e5fd91cd1109e"
+
+    let grs = graphics_root()
+    let vs = translate(CompileRequest.new(vs_b, .Some(grs.clone()), shader_types.CompileOptions.default()))?
+    let ps = translate(CompileRequest.new(ps_b, .Some(grs.clone()), shader_types.CompileOptions.default()))?
+    validate_pair(vs, ps)?
+    match vs.reflection.info {
+        .Vertex { inputs, needs_draw_params, .. } => {
+            assert inputs.len() == 1
+            assert inputs[0] == shader_types.VertexAttribute { name: "POSITION0", attribute_index: 0u8 }
+            assert !needs_draw_params
+        }
+        _ => assert false
+    }
+    assert vs.msl.contains("[[attribute(11)]]")
+    assert ps.bindings[0].location == .Table { offset: 16u32, index: 0u32 }
+    assert ps.reflection.info == .Fragment { num_render_targets: 1i32, rt_index_int: 0u8, discards: false }
+    assert ps.reflection.json.is_empty()
+
+    let crs = compute_root()
+    let cs = translate(CompileRequest.new(cs_b, .Some(crs), shader_types.CompileOptions.default()))?
+    assert cs.reflection.threadgroup_size() == .Some([64u32, 1u32, 1u32])
+    let found_uav = false
+    for b in cs.bindings {
+        if b.class == .Uav {
+            found_uav = true
+            assert b.resource == .TypedBuffer(.Float)
+            assert b.location == .Table { offset: 0u32, index: 142u32 }
+            assert b.write && !b.read
+        }
+    }
+    assert found_uav
+    assert cs.reflection.resources.len() == 2
+    assert !cs.reflection.needs_function_constants
+}
+
+test "linked sm4 sampler visibility and strict packed filter deferral" {
+    let (v, f) = textured_pair()?
+    let rs = graphics_root()
+    let vs = translate(CompileRequest.new(v, .Some(rs.clone()), shader_types.CompileOptions.default()))?
+    // Strict ordinary float sampling honestly defers to native_dxil::packed_filter.
+    let .Err(e_strict) = run_strict(f, .Some(rs.clone())) else { assert false; return }
+    assert e_strict.is_unsupported()
+    assert e_strict.message().contains("packed_filter")
+    // Compat and DebugFaults profiles emit complete standard Metal sampling MSL.
+    let ps = translate_with_profile(CompileRequest.new(f, .Some(rs.clone()), shader_types.CompileOptions.default()), .Compat, false)?
+    let ps2 = translate_with_profile(CompileRequest.new(f, .Some(rs.clone()), shader_types.CompileOptions.default()), .Compat, false)?
+    assert ps == ps2
+    assert ps.reflection.json == "{\"compat\":true}"
+    validate_pair(vs, ps)?
+    assert vs.msl.contains("[[user(pf_texcoord_0)]]")
+    assert ps.msl.contains("[[user(pf_texcoord_0), center_perspective]]")
+    assert ps.inputs[0].declared_mask == 0u8
+    assert ps.inputs[1].semantic_name == "TexCoord"
+    assert ps.bindings.len() == 3
+    assert ps.bindings[0].location == .Table { offset: 16u32, index: 14u32 }
+    assert ps.bindings[1].location == .Table { offset: 16u32, index: 0u32 }
+    assert ps.bindings[2].location == .Table { offset: 24u32, index: 0u32 }
+    let ps_dbg = translate_with_profile(CompileRequest.new(f, .Some(rs), shader_types.CompileOptions.default()), .DebugFaults, false)?
+    assert ps_dbg.reflection.json.is_empty()
+    assert ps_dbg.msl.contains("min_lod_clamp(min_lod)")
+    ps.inputs[1].mask = 15u8
+    let .Err(_) = try validate_pair(vs, ps) else { assert false; return }
+}
+
+test "cube and array views keep distinct bindings" {
+    let rs = graphics_root()
+    let cube_b = sample_ps(6u32)?
+    let arr_b = sample_ps(8u32)?
+    let t_cube = translate_with_profile(CompileRequest.new(cube_b, .Some(rs.clone()), shader_types.CompileOptions.default()), .Compat, false)?
+    let t_arr = translate_with_profile(CompileRequest.new(arr_b, .Some(rs.clone()), shader_types.CompileOptions.default()), .Compat, false)?
+    let ok_cube = false
+    for b in t_cube.bindings {
+        if b.class == .Srv {
+            ok_cube = b.resource == .TextureCube(.Float) && b.read && !b.write
+        }
+    }
+    let ok_arr = false
+    for b in t_arr.bindings {
+        if b.class == .Srv {
+            ok_arr = b.resource == .Texture2DArray(.Float) && b.read && !b.write
+        }
+    }
+    assert ok_cube && ok_arr
+    // Cube array (dimension 10) is rejected before emission even in Strict mode.
+    let ca_b = sample_ps(10u32)?
+    let .Err(e_ca) = run_strict(ca_b, .Some(rs)) else { assert false; return }
+    assert e_ca.is_unsupported()
+    assert e_ca.message().contains("dimension 10")
+}
+
+test "root padding static order and embedded root signature" {
+    let (_, f) = textured_pair()?
+    let srv = mk_range(.Srv, 3u32)
+    srv.offset_in_descriptors_from_table_start = 7u32
+    let d = mk_desc([
+        dxbc_core.RootParameter {
+            visibility: 5u32
+            kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 3u32 }
+        },
+        mk_table(5u32, [srv]),
+    ])
+    let s3 = dxbc_core.StaticSampler.default()
+    s3.shader_register = 3u32
+    d.static_samplers = [s3, dxbc_core.StaticSampler.default()]
+    let rts = d.to_rts0()?
+    let c = dxbc_core.Container.parse(f)?
+    let builder = dxbc_core.ContainerBuilder.new()
+    for p in c.parts {
+        builder.push(p.fourcc, c.part_data(p))?
+    }
+    let refl: [u8; 24] = b"opaque reflection bytes!"
+    builder.push(dxbc_core.FOURCC_RDEF, refl)?
+    builder.push(dxbc_core.FOURCC_RTS0, rts)?
+    let original = builder.finish()?
+    let orig_bytes = original.view_of()
+    let opts = shader_types.CompileOptions.default()
+    opts.ignore_embedded_root_signature = false
+    opts.metal_function_name = .Some("fixture_ps")
+    let req = CompileRequest {
+        dxil: orig_bytes
+        entry_point: .Some("main")
+        root_signature: .None
+        options: opts
+    }
+    let t = translate_with_profile(req, .Compat, false)?
+    assert t.reflection.function_name == "fixture_ps"
+    assert t.bindings.len() == 3
+    assert t.bindings[0].location == .Table { offset: 16u32, index: 7u32 }
+    assert t.bindings[1].location == .Constants { offset: 0u32, words: 3u32 }
+    assert t.bindings[2].location == .StaticSampler { offset: 24u32, index: 1u32 }
+    let linear = translate_with_profile(CompileRequest.new(orig_bytes, .None, shader_types.CompileOptions.default()), .Compat, false)?
+    for i in 0u64..linear.bindings.len() {
+        assert linear.bindings[i].location == .Linear { offset: i.to_u32() * 24u32 }
+    }
+    // Embedded vs supplied root signature mismatch fails as Invalid.
+    let mm_opts = shader_types.CompileOptions.default()
+    mm_opts.ignore_embedded_root_signature = false
+    let mismatch_req = CompileRequest.new(orig_bytes, .Some(graphics_root()), mm_opts)
+    let .Err(e_mm) = try translate_with_profile(mismatch_req, .Compat, false) else { assert false; return }
+    assert !e_mm.is_unsupported()
+    assert e_mm.message().contains("differ")
+}
+
+test "invalid bindings and options are distinct" {
+    let ps_b = guest_ps()?
+    let vs_b = guest_vs()?
+    let cases: Vec<dxbc_core.RootSignatureDesc> = [
+        mk_desc([]),
+        mk_desc([mk_table(1u32, [mk_range(.Cbv, 1u32)])]),
+        mk_desc([mk_table(5u32, [mk_range(.Cbv, 1u32), mk_range(.Cbv, 1u32)])]),
+    ]
+    for rs in cases {
+        let .Err(e) = run_strict(ps_b, .Some(rs.clone())) else { assert false; return }
+        assert !e.is_unsupported()
+        assert e.message().contains("b0")
+    }
+    let opts = shader_types.CompileOptions.default()
+    opts.stage_in_mode = .SeparateFunction
+    let .Err(e_sep) = try translate(CompileRequest.new(vs_b, .None, opts)) else { assert false; return }
+    assert e_sep.is_unsupported()
+    let bad_ep = CompileRequest.new(vs_b, .None, shader_types.CompileOptions.default())
+    bad_ep.entry_point = .Some("other")
+    let .Err(e_ep) = try translate(bad_ep) else { assert false; return }
+    assert !e_ep.is_unsupported()
+}
+
+test "rejects truncation bad flow registers and unsupported profiles" {
+    let b = guest_cs()?
+    let bv = b.view_of()
+    for n in 0u64..bv.len() {
+        let .Err(e) = run_strict(bv[0..n], .None) else { assert false; return }
+        assert !e.is_unsupported()
+    }
+    let bad_bodies: Vec<Vec<u32>> = [
+        [0x01000015u32, 0x0100003eu32],
+        [0x01000030u32, 0x0100003eu32],
+        [0x01000002u32, 0x0100003eu32],
+        [0x0400009bu32, 1024u32, 2u32, 1u32, 0x0100003eu32],
+        [0x05000036u32, 0x1000f2u32, 0u32, 0x4001u32, 1u32, 0x0100003eu32],
+        [0x02000068u32, 1u32, 0x05000036u32, 0x1000f2u32, 0u32, 0x4002u32, 1u32, 0x0100003eu32],
+        [0x02000068u32, 1u32, 0x06000036u32, 0x1000f2u32, 0u32, 0x4001u32, 1u32, 2u32, 0x0100003eu32],
+    ]
+    for stream in bad_bodies {
+        let sh = make_shader(0x50050u32, [], [], stream)?
+        let .Err(e) = run_strict(sh, .None) else { assert false; return }
+        assert !e.is_unsupported()
+    }
+    let sync_sh = make_shader(0x50050u32, [], [], [0x010080beu32, 0x0100003eu32])?
+    let .Err(e_sync) = run_strict(sync_sh, .None) else { assert false; return }
+    assert e_sync.is_unsupported()
+    assert e_sync.message().contains("word 2 (opcode 0xbe)")
+
+    let gs_bare = make_shader(0x20050u32, [], [], [0x0100003eu32])?
+    let .Err(e_gs) = run_strict(gs_bare, .None) else { assert false; return }
+    assert !e_gs.is_unsupported()
+
+    let unsup_profiles: [u32; 3] = [0x50051u32, 0x30050u32, 0x40050u32]
+    for prof in unsup_profiles {
+        let sh = make_shader(prof, [], [], [0x0100003eu32])?
+        let .Err(e) = run_strict(sh, .None) else { assert false; return }
+        assert e.is_unsupported()
+    }
+}
+
+test "system values are builtins and integer varyings are flat" {
+    let (v, p) = system_ids_pair()?
+    let vs = translate(CompileRequest.new(v, .None, shader_types.CompileOptions.default()))?
+    let ps = translate(CompileRequest.new(p, .None, shader_types.CompileOptions.default()))?
+    validate_pair(vs, ps)?
+    assert vs.msl.contains("[[base_vertex]]")
+    assert vs.msl.contains("[[base_instance]]")
+    assert ps.msl.contains("[[user(pf_id_3), flat]]")
+    match vs.reflection.info {
+        .Vertex { inputs, needs_draw_params, .. } => assert inputs.len() == 1 && !needs_draw_params
+        _ => assert false
+    }
+}
+
+test "sparse targets depth discard and linked fragment projection" {
+    let b: Vec<u32> = []
+    push_inst(mut b, 101u32, [0x1020f2u32, 0u32])
+    push_inst(mut b, 101u32, [0x102012u32, 3u32])
+    push_inst(mut b, 101u32, [0xc001u32])
+    push_inst(mut b, 13u32, [0x4001u32, 1u32])
+    push_inst(mut b, 54u32, [0x1020f2u32, 0u32, 0x4001u32, 0u32])
+    push_inst(mut b, 54u32, [0x102012u32, 3u32, 0x4001u32, 9u32])
+    push_inst(mut b, 54u32, [0xc001u32, 0x4001u32, 0x3f000000u32])
+    push_inst(mut b, 62u32, [])
+    let outputs: [SigRow; 3] = [
+        row_color(),
+        SigRow { name: "SV_Target", idx: 3u32, sys: 64u32, ty: 1u32, reg: 3u32, mask: 1u8, rw: 14u8 },
+        SigRow { name: "SV_Depth", idx: 0u32, sys: 65u32, ty: 3u32, reg: std.u32.MAX, mask: 1u8, rw: 14u8 },
+    ]
+    let bytes = make_shader(0x50u32, [], outputs, b)?
+    let opts = shader_types.CompileOptions.default()
+    opts.int_rt_mask = 8u8
+    opts.sample_mask = .Some(5u32)
+    let t = translate(CompileRequest.new(bytes, .None, opts.clone()))?
+    assert t.reflection.info == .Fragment { num_render_targets: 2i32, rt_index_int: 8u8, discards: true }
+    assert t.msl.contains("[[color(0)]]")
+    assert t.msl.contains("[[color(3)]]")
+    assert t.msl.contains("[[depth(any)]]")
+    assert t.msl.contains("[[sample_mask]]")
+    assert t.msl.contains("discard_fragment()")
+
+    opts.int_rt_mask = 9u8
+    let .Err(e_int) = try translate(CompileRequest.new(bytes, .None, opts.clone())) else { assert false; return }
+    assert e_int.is_unsupported()
+
+    let colors: [Option<shader_types.FragmentTarget>; 8] = [.None; 8]
+    colors[3] = .Some(shader_types.FragmentTarget { component: .Uint, mask: 1u8, width: 4u8 })
+    opts.native_fragment = .Some(shader_types.FragmentProjection.from_colors(colors))
+    opts.int_rt_mask = 8u8
+    opts.sample_mask = .None
+    let tl = translate(CompileRequest.new(bytes, .None, opts.clone()))?
+    let want_out = shader_types.FragmentOutputs.empty()
+    want_out.colors = colors
+    want_out.depth = .Any
+    assert tl.reflection.info == .LinkedFragment { outputs: want_out, discards: true }
+    assert !tl.msl.contains("[[color(0)]]")
+    assert tl.msl.contains("uint4 o1 [[color(3)]]") && tl.msl.contains("[[depth(any)]]")
+
+    colors[3] = .Some(shader_types.FragmentTarget { component: .Uint, mask: 3u8, width: 4u8 })
+    opts.native_fragment = .Some(shader_types.FragmentProjection.from_colors(colors))
+    let .Err(e_mask) = try translate(CompileRequest.new(bytes, .None, opts)) else { assert false; return }
+    assert e_mask.is_unsupported()
+}
+
+test "pixel register writes required only for observable lanes" {
+    let b: Vec<u32> = []
+    push_inst(mut b, 101u32, [0x1020f2u32, 0u32])
+    push_inst(mut b, 54u32, [0x1020d2u32, 0u32, 0x4001u32, 1u32])
+    push_inst(mut b, 31u32, [0x4001u32, 1u32])
+    push_inst(mut b, 54u32, [0x102022u32, 0u32, 0x4001u32, 2u32])
+    push_inst(mut b, 21u32, [])
+    push_inst(mut b, 62u32, [])
+    let bytes = make_shader(0x50u32, [], [row_color()], b)?
+    let colors: [Option<shader_types.FragmentTarget>; 8] = [.None; 8]
+    colors[0] = .Some(shader_types.FragmentTarget { component: .Float, mask: 1u8, width: 4u8 })
+    let opts = shader_types.CompileOptions.default()
+    opts.native_fragment = .Some(shader_types.FragmentProjection.from_colors(colors))
+    assert translate(CompileRequest.new(bytes, .None, opts.clone()))?.msl.contains("[[color(0)]]")
+    colors[0] = .Some(shader_types.FragmentTarget { component: .Float, mask: 0u8, width: 4u8 })
+    opts.native_fragment = .Some(shader_types.FragmentProjection.from_colors(colors))
+    assert !translate(CompileRequest.new(bytes, .None, opts.clone()))?.msl.contains("[[color(")
+    colors[0] = .Some(shader_types.FragmentTarget { component: .Float, mask: 3u8, width: 4u8 })
+    opts.native_fragment = .Some(shader_types.FragmentProjection.from_colors(colors))
+    let .Err(e) = try translate(CompileRequest.new(bytes, .None, opts)) else { assert false; return }
+    assert e.is_unsupported() && e.message().contains("incomplete SV_Target0")
+}
+
+test "blend alpha may be absent from signature but never partially written" {
+    let proj = shader_types.FragmentProjection.empty()
+    proj.colors[0] = .Some(shader_types.FragmentTarget { component: .Float, mask: 9u8, width: 4u8 })
+    proj.blend_alpha_only = 1u8
+    let opts = shader_types.CompileOptions.default()
+    opts.native_fragment = .Some(proj)
+    let decls: [u8; 2] = [1u8, 15u8]
+    for declared in decls {
+        let b: Vec<u32> = []
+        push_inst(mut b, 101u32, [0x102002u32 | (declared.to_u32() << 4), 0u32])
+        push_inst(mut b, 54u32, [0x102012u32, 0u32, 0x4001u32, 1u32])
+        if declared == 15u8 {
+            push_inst(mut b, 31u32, [0x4001u32, 1u32])
+            push_inst(mut b, 54u32, [0x1020e2u32, 0u32, 0x4001u32, 2u32])
+            push_inst(mut b, 21u32, [])
+        }
+        push_inst(mut b, 62u32, [])
+        let row = row_color()
+        row.mask = declared
+        let bytes = make_shader(0x50u32, [], [row], b)?
+        let res = try translate(CompileRequest.new(bytes, .None, opts))
+        if declared == 1u8 {
+            let .Ok(t) = res else { assert false; return }
+            match t.reflection.info {
+                .LinkedFragment { outputs, .. } => assert outputs.unspecified_alpha == 1u8
+                _ => assert false
+            }
+            assert t.msl.contains("float4(as_type<float>(o0.x), 0.0f, 0.0f, 0.0f)")
+        } else {
+            let .Err(e) = res else { assert false; return }
+            assert e.is_unsupported() && e.message().contains("incomplete SV_Target0")
+        }
+    }
+}
+
+test "corrupted containers cannot request reference fallback" {
+    let stale = guest_vs()?
+    stale[4] ^= 1u8
+    let .Err(e1) = run_strict(stale, .None) else { assert false; return }
+    assert !e1.is_unsupported()
+    for i in 4u64..20u64 {
+        stale[i] = 0u8
+    }
+    let _ = translate(CompileRequest.new(stale, .None, shader_types.CompileOptions.default()))?
+    for i in 0u64..4u64 {
+        stale[36 + i] = stale[32 + i]
+    }
+    let .Err(e_ov) = run_strict(stale, .None) else { assert false; return }
+    assert !e_ov.is_unsupported()
+    assert e_ov.message().contains("overlapping")
+
+    let bad = make_shader(0x50050u32, [], [], [0x010080beu32, 0x0400009bu32])?
+    let .Err(e_bad) = run_strict(bad, .None) else { assert false; return }
+    assert !e_bad.is_unsupported()
+    let opts = shader_types.CompileOptions.default()
+    opts.stage_in_mode = .SeparateFunction
+    let .Err(e_bad2) = try translate(CompileRequest.new(bad, .None, opts)) else { assert false; return }
+    assert !e_bad2.is_unsupported()
+
+    let reserved_ops: [u32; 6] = [107u32, 112u32, 209u32, 218u32, 235u32, 0x7ffu32]
+    for r in reserved_ops {
+        let rsh = make_shader(0x50050u32, [], [], [0x010080beu32, 0x01000000u32 | r, 0x0100003eu32])?
+        let .Err(er) = run_strict(rsh, .None) else { assert false; return }
+        assert !er.is_unsupported()
+        assert er.message().contains("reserved opcode")
+    }
+}
+
+test "invalid relative index and switch validation" {
+    let b: Vec<u32> = []
+    push_inst(mut b, 0x859u32, [0x208e46u32, 0u32, 8u32])
+    push_inst(mut b, 95u32, [0x22012u32])
+    push_inst(mut b, 104u32, [1u32])
+    push_inst(mut b, 155u32, [8u32, 1u32, 1u32])
+    push_inst(mut b, 54u32, [0x100012u32, 0u32, 0x420801au32, 0u32, 0x2200au32])
+    push_inst(mut b, 62u32, [])
+    let rel_sh = make_shader(0x50050u32, [], [], b)?
+    let .Err(er) = run_strict(rel_sh, .None) else { assert false; return }
+    assert !er.is_unsupported()
+    assert er.message().contains("relative index must use a temporary")
+
+    let good: [u32; 13] = [
+        0x0300004cu32, 0x4001u32, 2u32,
+        0x03000006u32, 0x4001u32, 1u32,
+        0x03000006u32, 0x4001u32, 2u32,
+        0x01000002u32, 0x0100000au32, 0x0100003eu32, 0x01000017u32,
+    ]
+    let gb: Vec<u32> = [0x0400009bu32, 1u32, 1u32, 1u32]
+    push_words(mut gb, good)
+    gb.push(0x0100003eu32)
+    let tg = translate(CompileRequest.new(make_shader(0x50050u32, [], [], gb)?, .None, shader_types.CompileOptions.default()))?
+    assert tg.msl.contains("case 2u")
+
+    let dup = good
+    dup[8] = 1u32
+    let bad_cont = good
+    bad_cont[9] = 0x01000007u32
+    let bad_sw: Vec<Vec<u32>> = [
+        [dup[0], dup[1], dup[2], dup[3], dup[4], dup[5], dup[6], dup[7], dup[8], dup[9], dup[10], dup[11], dup[12]],
+        [bad_cont[0], bad_cont[1], bad_cont[2], bad_cont[3], bad_cont[4], bad_cont[5], bad_cont[6], bad_cont[7], bad_cont[8], bad_cont[9], bad_cont[10], bad_cont[11], bad_cont[12]],
+        [good[0], good[1], good[2], good[3], good[4], good[5], good[6], good[7], good[8], good[9], good[10]],
+        [good[3], good[4], good[5], good[6], good[7], good[8], good[9], good[10], good[11], good[12]],
+        [good[11], good[12]],
+    ]
+    for ops in bad_sw {
+        let sb: Vec<u32> = [0x0400009bu32, 1u32, 1u32, 1u32]
+        push_words(mut sb, ops)
+        sb.push(0x0100003eu32)
+        let .Err(es) = run_strict(make_shader(0x50050u32, [], [], sb)?, .None) else { assert false; return }
+        assert !es.is_unsupported()
+    }
+}
+
+test "shared signature tables retain high bits and check precision" {
+    let vs = guest_vs()?
+    let c = dxbc_core.Container.parse(vs)?
+    let .Some(shex_slice) = c.part(dxbc_core.FOURCC_SHEX) else { assert false; return }
+    let inp_buf = std.bytes.Bytes.new()
+    for w in [1u32, 8u32, 0u32, 40u32, 0u32, 0u32, 3u32, 0u32, 0xf00fu32, 0u32] {
+        inp_buf.push_u32_le(w)
+    }
+    inp_buf.push_bytes(b"POSITION\x00\x00\x00\x00")
+    let inp = std.bytes.Bytes.into_vec(move inp_buf)
+
+    let out_buf = std.bytes.Bytes.new()
+    for w in [1u32, 8u32, 0u32, 36u32, 0u32, 1u32, 3u32, 0u32, 0xf00fu32] {
+        out_buf.push_u32_le(w)
+    }
+    out_buf.push_bytes(b"SV_Position\x00")
+    let out = std.bytes.Bytes.into_vec(move out_buf)
+
+    let b1 = dxbc_core.ContainerBuilder.new()
+    b1.push(dxbc_core.FOURCC_ISG1, inp)?
+    b1.push(dxbc_core.FOURCC_OSG5, out)?
+    b1.push(dxbc_core.FOURCC_SHEX, shex_slice)?
+    let t = translate(CompileRequest.new(b1.finish()?, .None, shader_types.CompileOptions.default()))?
+    assert t.inputs[0].read_write_mask == 0xf0u8
+    assert t.outputs[0].read_write_mask == 0xf0u8
+
+    inp[36] = 1u8
+    let b2 = dxbc_core.ContainerBuilder.new()
+    b2.push(dxbc_core.FOURCC_ISG1, inp)?
+    b2.push(dxbc_core.FOURCC_OSG5, out)?
+    b2.push(dxbc_core.FOURCC_SHEX, shex_slice)?
+    let .Err(e_mp) = run_strict(b2.finish()?, .None) else { assert false; return }
+    assert e_mp.is_unsupported()
+
+    inp[12] = 255u8
+    let b3 = dxbc_core.ContainerBuilder.new()
+    b3.push(dxbc_core.FOURCC_ISG1, inp)?
+    b3.push(dxbc_core.FOURCC_OSG5, out)?
+    b3.push(dxbc_core.FOURCC_SHEX, shex_slice)?
+    let .Err(e_inv) = run_strict(b3.finish()?, .None) else { assert false; return }
+    assert !e_inv.is_unsupported()
+}
+
+test "grouped access facts and constant reuse locality" {
+    let rs = compute_root()
+    let tg = translate(CompileRequest.new(grouped_cs()?, .Some(rs.clone()), shader_types.CompileOptions.default()))?
+    assert tg.reflection.threadgroup_size() == .Some([8u32, 1u32, 1u32])
+    assert tg.bindings.len() == 3
+    for b in tg.bindings {
+        match b.class {
+            .Cbv => assert b.resource == .ConstantBuffer { vectors: 8u32 }
+            .Srv => assert b.resource == .StructuredBuffer { stride: 8u32 }
+            .Uav => assert b.resource == .RawBuffer
+            .Sampler => assert false
+        }
+        assert b.read == (b.class != .Uav) && b.write == (b.class == .Uav)
+    }
+    assert count_substr(tg.msl, "threadgroup_barrier(") == 2
+
+    let b: Vec<u32> = []
+    push_inst(mut b, 0x406au32, [])
+    push_inst(mut b, 0x859u32, [0x208e46u32, 0u32, 4u32])
+    push_inst(mut b, 157u32, [0x11e000u32, 0u32])
+    push_inst(mut b, 104u32, [2u32])
+    push_inst(mut b, 155u32, [1u32, 1u32, 1u32])
+    push_inst(mut b, 54u32, [0x100012u32, 1u32, 0x4001u32, 0u32])
+    let fixed: [u32; 5] = [0x1000f2u32, 0u32, 0x208e46u32, 0u32, 2u32]
+    let dynamic: [u32; 6] = [0x1000f2u32, 0u32, 0x4208e46u32, 0u32, 0x10000au32, 1u32]
+    push_inst(mut b, 54u32, fixed)
+    push_inst(mut b, 54u32, fixed)
+    push_inst(mut b, 31u32, [0x10000au32, 1u32])
+    push_inst(mut b, 54u32, fixed)
+    push_inst(mut b, 21u32, [])
+    push_inst(mut b, 54u32, fixed)
+    push_inst(mut b, 166u32, [0x11e0f2u32, 0u32, 0x4001u32, 0u32, 0x100e46u32, 0u32])
+    push_inst(mut b, 54u32, fixed)
+    push_inst(mut b, 54u32, dynamic)
+    push_inst(mut b, 54u32, dynamic)
+    push_inst(mut b, 62u32, [])
+    let tc = translate(CompileRequest.new(make_shader(0x50050u32, [], [], b)?, .Some(rs), shader_types.CompileOptions.default()))?
+    assert tc.optimizations.reused_constant_loads == 1
+    assert count_substr(tc.msl, "pf_cb(b0_data, b0_words, 2u)") == 4
+    assert count_substr(tc.msl, "pf_cb(b0_data, b0_words, (0u + r1.x))") == 2
+}
+
+test "gather4_po offsets require proof for both lanes" {
+    let rs = compute_root()
+    let good_pairs: [(u32, u32); 4] = [(std.u32.MAX, 1u32), (63u32, 65u32), (56u32, 7u32), (0u32, 0u32)]
+    for pair in good_pairs {
+        let t = translate(CompileRequest.new(gather_cs(pair.0, pair.1, [])?, .Some(rs.clone()), shader_types.CompileOptions.default()))?
+        assert t.optimizations.folded_instructions >= 1
+        assert t.optimizations.removed_instructions >= 1
+        assert t.optimizations.proven_gather_offsets == 1
+    }
+    let write_ins: [u32; 4] = [0x04000036u32, 0x100022u32, 0u32, 0x2000au32]
+    let branch_ins: [u32; 8] = [0x0204001fu32, 0x2000au32, 0x05000036u32, 0x100012u32, 0u32, 0x4001u32, 0u32, 0x01000015u32]
+    let load_ins: [u32; 10] = [0x0a00002du32, 0x100012u32, 0u32, 0x4002u32, 0u32, 0u32, 0u32, 0u32, 0x107e46u32, 0u32]
+    let bad_cases: Vec<Vec<u8>> = [
+        gather_cs(55u32, 1u32, [])?,
+        gather_cs(0u32, 8u32, [])?,
+        gather_cs(0u32, 1u32, write_ins)?,
+        gather_cs(0u32, 1u32, branch_ins)?,
+        gather_cs(0u32, 1u32, load_ins)?,
+    ]
+    for bytes in bad_cases {
+        let .Err(e) = run_strict(bytes, .Some(rs.clone())) else { assert false; return }
+        assert e.is_unsupported()
+        assert e.message().contains("gather4_po")
+    }
+}
+
+priv fn make_counter_cs(dcl_word: u32, stride: u32, op_word: u32, dst: [u32]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let body: Vec<u32> = [dcl_word, 0x0011_e000u32, 0u32, stride, 0x0200_0068u32, 1u32, 0x0400_009bu32, 1u32, 1u32, 1u32, op_word]
+    for w in dst { body.push(w) }
+    body.push(0x0011_e000u32)
+    body.push(0u32)
+    body.push(0x0100_003eu32)
+    make_container_1(dxbc_core.FOURCC_SHEX, make_shex(0x0005_0050u32, body))?
+}
+
+test "uav counters alloc consume and reject invalid" {
+    let root = table_uav_root()
+    let opts = shader_types.CompileOptions.default()
+    let alloc = make_counter_cs(0x0480_009eu32, 16u32, 0x0500_00b2u32, [0x0010_0022u32, 0u32])?
+    let t = translate(CompileRequest.new(alloc, .Some(root.clone()), opts.clone()))?
+    assert t.bindings.len() == 1 && t.bindings[0].counter && t.bindings[0].read && t.bindings[0].write
+    assert t.msl.contains("atomic_fetch_add")
+
+    let consume = make_counter_cs(0x0400_009eu32, 16u32, 0x0400_00b3u32, [0x0000_d000u32])?
+    let tc = translate(CompileRequest.new(consume, .Some(root.clone()), opts.clone()))?
+    assert tc.bindings[0].counter
+    assert tc.msl.contains("atomic_fetch_sub") && tc.msl.contains("- 1u")
+
+    let nvapi = make_counter_cs(0x0480_009eu32, 256u32, 0x0500_00b2u32, [0x0010_0012u32, 0u32])?
+    let .Err(e_nv) = run_strict(nvapi, .Some(root.clone())) else { assert false; return }
+    assert e_nv.is_unsupported()
+
+    let root_desc = dxbc_core.RootSignatureDesc {
+        version: .V1_0
+        flags: 0u32
+        static_samplers: []
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: 0u32
+                kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+            },
+        ]
+    }
+    let .Err(e_rd) = run_strict(alloc, .Some(root_desc)) else { assert false; return }
+    assert !e_rd.is_unsupported()
+
+    let ps = make_shader(
+        0x0000_0050u32,
+        [],
+        [],
+        [
+            0x0480_009eu32, 0x0011_e000u32, 0u32, 16u32,
+            0x0400_00b2u32, 0x0000_d000u32, 0x0011_e000u32, 0u32,
+            0x0100_003eu32,
+        ],
+    )?
+    let tp = translate(CompileRequest.new(ps, .Some(root.clone()), opts.clone()))?
+    assert tp.bindings[0].counter && tp.msl.contains("simd_is_helper_thread")
+
+    let vs_cnt = make_shader(
+        0x0001_0050u32,
+        [],
+        [row_clip()],
+        [
+            0x0480_009eu32, 0x0011_e000u32, 0u32, 16u32,
+            0x0400_0067u32, 0x0010_20f2u32, 0u32, 1u32,
+            0x0400_00b2u32, 0x0000_d000u32, 0x0011_e000u32, 0u32,
+            0x0500_0036u32, 0x0010_20f2u32, 0u32, 0x0000_4001u32, 0u32,
+            0x0100_003eu32,
+        ],
+    )?
+    assert translate(CompileRequest.new(vs_cnt, .Some(root.clone()), opts))?.bindings[0].counter
+
+    let gs_cnt = make_shader(
+        0x0002_0050u32,
+        [SigRow { name: "SV_Position", idx: 0u32, sys: 1u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 15u8 }],
+        [row_clip()],
+        [
+            0x0480_009eu32, 0x0011_e000u32, 0u32, 16u32,
+            0x0100_085du32, 0x0100_085cu32, 0x0200_005eu32, 1u32,
+            0x0500_0061u32, 0x0020_10f2u32, 1u32, 0u32, 1u32,
+            0x0400_0067u32, 0x0010_20f2u32, 0u32, 1u32,
+            0x0400_00b2u32, 0x0000_d000u32, 0x0011_e000u32, 0u32,
+            0x0100_003eu32,
+        ],
+    )?
+    let .Err(e_gs) = run_strict(gs_cnt, .Some(root)) else { assert false; return }
+    assert e_gs.is_unsupported()
+}
+
+test "atomics sync xtemp comparison and fine derivatives" {
+    let b: Vec<u32> = []
+    push_inst(mut b, 157u32, [0x0011_e000u32, 0u32])
+    push_inst(mut b, 161u32, [0x0010_7000u32, 0u32])
+    push_inst(mut b, 104u32, [2u32])
+    push_inst(mut b, 105u32, [0u32, 4u32, 4u32])
+    push_inst(mut b, 155u32, [4u32, 1u32, 1u32])
+    push_inst(mut b, 54u32, [0x0010_0012u32, 0u32, 0x0000_4001u32, 1u32])
+    push_inst(mut b, 54u32, [0x0620_3012u32, 0u32, 0u32, 0x0010_000au32, 0u32, 0x0000_4001u32, 42u32])
+    push_inst(mut b, 165u32, [0x0010_0012u32, 1u32, 0x0000_4001u32, 0u32, 0x0010_7e46u32, 0u32])
+    push_inst(mut b, 180u32, [0x0010_0012u32, 1u32, 0x0011_e000u32, 0u32, 0x0000_4001u32, 0u32, 0x0620_3e46u32, 0u32, 0u32, 0x0010_000au32, 0u32])
+    push_inst(mut b, 185u32, [0x0010_0012u32, 1u32, 0x0011_e000u32, 0u32, 0x0000_4001u32, 0u32, 0x0000_4001u32, 0u32, 0x0000_4001u32, 7u32])
+    push_inst(mut b, 187u32, [0x0010_0012u32, 1u32, 0x0011_e000u32, 0u32, 0x0000_4001u32, 0u32, 0x0000_4001u32, 3u32])
+    push_inst(mut b, 184u32, [0x0010_0012u32, 1u32, 0x0011_e000u32, 0u32, 0x0000_4001u32, 0u32, 0x0000_4001u32, 9u32])
+    push_inst(mut b, 190u32 | 0x4000u32, [])
+    push_inst(mut b, 190u32 | 0x5800u32, [])
+    push_inst(mut b, 190u32 | 0x2000u32, [])
+    push_inst(mut b, 62u32, [])
+    let cs = make_container_1(dxbc_core.FOURCC_SHEX, make_shex(0x0005_0050u32, b))?
+    let t = translate(CompileRequest.new(cs, .None, shader_types.CompileOptions.default()))?
+    let has_atomic_uav = false
+    for r in t.bindings {
+        if r.class == .Uav && r.atomic { has_atomic_uav = true }
+    }
+    assert has_atomic_uav
+    assert t.msl.contains("pf_xload") && t.msl.contains("device atomic_uint *")
+    assert t.msl.contains("atomic_compare_exchange_weak_explicit") && t.msl.contains("atomic_exchange_explicit")
+    assert t.msl.contains("thread_scope_device") && t.msl.contains("threadgroup_barrier")
+
+    let bad_flags: [u32; 2] = [0u32, 0x6000u32]
+    for bf in bad_flags {
+        let bb: Vec<u32> = []
+        push_inst(mut bb, 155u32, [1u32, 1u32, 1u32])
+        push_inst(mut bb, 190u32 | bf, [])
+        push_inst(mut bb, 62u32, [])
+        let bad = make_container_1(dxbc_core.FOURCC_SHEX, make_shex(0x0005_0050u32, bb))?
+        let .Err(e) = run_strict(bad, .None) else { assert false; return }
+        assert !e.is_unsupported()
+    }
+
+    let pb: Vec<u32> = []
+    push_inst(mut pb, 90u32, [0x0010_6000u32, 0u32])
+    push_inst(mut pb, 88u32 | (3u32 << 11), [0x0010_7000u32, 0u32, 0x5555u32])
+    push_inst(mut pb, 101u32, [0x0010_20f2u32, 0u32])
+    push_inst(mut pb, 104u32, [2u32])
+    push_inst(mut pb, 70u32, [0x0010_0012u32, 0u32, 0x0000_4001u32, 0x3f00_0000u32, 0x0010_7e46u32, 0u32, 0x0010_6000u32, 0u32, 0x0000_4001u32, 0x3f00_0000u32])
+    push_inst(mut pb, 71u32, [0x0010_0022u32, 0u32, 0x0000_4001u32, 0x3f00_0000u32, 0x0010_7e46u32, 0u32, 0x0010_6000u32, 0u32, 0x0000_4001u32, 0x3f00_0000u32])
+    push_inst(mut pb, 126u32, [0x0010_00f2u32, 1u32, 0x0000_4001u32, 0x3f00_0000u32, 0x0010_7e46u32, 0u32, 0x0010_600au32, 0u32, 0x0000_4001u32, 0x3f00_0000u32])
+    push_inst(mut pb, 123u32, [0x0010_0042u32, 0u32, 0x0010_000au32, 1u32])
+    push_inst(mut pb, 125u32, [0x0010_0082u32, 0u32, 0x0010_005au32, 1u32])
+    push_inst(mut pb, 54u32, [0x0010_20f2u32, 0u32, 0x0010_0e46u32, 0u32])
+    push_inst(mut pb, 62u32, [])
+    let ps_out: [SigRow; 1] = [SigRow { name: "SV_Target", idx: 0u32, sys: 64u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }]
+    let ps = make_shader(0x0000_0050u32, [], ps_out, pb)?
+    let tp = translate(CompileRequest.new(ps, .None, shader_types.CompileOptions.default()))?
+    for r in tp.bindings { assert r.comparison }
+    assert tp.msl.contains("depth2d<float") && tp.msl.contains("sample_compare") && tp.msl.contains("gather_compare")
+    assert tp.msl.contains("dfdx(") && tp.msl.contains("dfdy(")
+
+    pb.truncate(pb.len() - 1)
+    push_inst(mut pb, 69u32, [0x0010_0012u32, 0u32, 0x0000_4001u32, 0u32, 0x0010_7e46u32, 0u32, 0x0010_6000u32, 0u32])
+    push_inst(mut pb, 62u32, [])
+    let pmix = make_shader(0x0000_0050u32, [], ps_out, pb)?
+    let .Err(e_mix) = run_strict(pmix, .None) else { assert false; return }
+    assert e_mix.is_unsupported()
+}
+
+test "vertex position inf to nan is unconditional and flag accepted" {
+    let rs = graphics_root()
+    let vs_b = guest_vs()?
+    let plain = translate(CompileRequest.new(vs_b, .Some(rs.clone()), shader_types.CompileOptions.default()))?
+    let opts = shader_types.CompileOptions.default()
+    opts.compatibility_flags |= dxbc_core.COMPAT_VERTEX_POSITION_INF_TO_NAN
+    let flagged = translate(CompileRequest.new(vs_b, .Some(rs.clone()), opts.clone()))?
+    assert plain.msl == flagged.msl
+    assert plain.msl.contains("pf_pos_f32x4(")
+    assert plain.msl.contains("0x7f800000u") && plain.msl.contains("0x7fc00000u")
+    let ps = translate(CompileRequest.new(guest_ps()?, .Some(rs), opts))?
+    let main_pos = ps.msl.find("pf_main(")?
+    let tail: view str = ps.msl[main_pos..]
+    assert !tail.contains("pf_pos_f32x4(")
+}
+
+test "deferred geometry hull and domain stages fail honestly" {
+    let rs = geometry_root()
+    let gs_b = geometry_shader(0u32, 0u32)?
+    let .Err(e_gs) = run_strict(gs_b, .Some(rs.clone())) else { assert false; return }
+    assert e_gs.is_unsupported()
+    assert e_gs.message().contains("native_dxil::geometry::legacy")
+
+    // Register-body decode + emit still works for caller-owned wrappers.
+    let opts = shader_types.CompileOptions.default()
+    opts.geometry_tessellation_emulation = true
+    let gs = decode_register_program(CompileRequest.new(gs_b, .Some(rs.clone()), opts.clone()))?
+    assert gs.stage() == .Geometry
+    assert gs.geometry() == .Some(GeometryInfo { input_primitive: 3u32, input_vertices: 3u32, output_topology: 5u32, max_output_vertices: 3u32 })
+    assert gs.inputs().len() == 1 && gs.outputs().len() == 2
+    assert gs.bindings()[0].location == .Constants { offset: 0u32, words: 1u32 }
+    let .Err(e_em) = try gs.emit(EmitHooks { on_return: "return;" }) else { assert false; return }
+    assert e_em.is_unsupported()
+    let .Err(e_cut) = try gs.emit(EmitHooks { on_return: "return;", on_emit: "snapshot();" }) else { assert false; return }
+    assert e_cut.is_unsupported()
+    let s = gs.emit(EmitHooks { init: "setup();", on_return: "return;", on_emit: "snapshot();", on_cut: "cut();" })?
+    assert count_substr(s.body, "snapshot();") == 3
+    assert count_substr(s.body, "cut();") == 1
+    let .Err(e_bv) = try decode_register_program(CompileRequest.new(geometry_shader(3u32, 0u32)?, .Some(rs.clone()), opts.clone())) else { assert false; return }
+    assert !e_bv.is_unsupported()
+    let .Err(e_bs) = try decode_register_program(CompileRequest.new(geometry_shader(0u32, 1u32)?, .Some(rs), opts.clone())) else { assert false; return }
+    assert e_bs.is_unsupported()
+
+    // Emulated VS -> deferred native_dxil geometry/tessellation hook.
+    let vs_b = guest_vs()?
+    opts.stage_in_mode = .SeparateFunction
+    opts.input_topology = .Some(.Triangle)
+    let .Err(e_vs_g) = try translate(CompileRequest.new(vs_b, .None, opts.clone())) else { assert false; return }
+    assert e_vs_g.is_unsupported() && e_vs_g.message().contains("native_dxil::geometry::legacy")
+    opts.input_topology = .Some(.Patch)
+    let .Err(e_vs_t) = try translate(CompileRequest.new(vs_b, .None, opts.clone())) else { assert false; return }
+    assert e_vs_t.is_unsupported() && e_vs_t.message().contains("native_dxil::tessellation::legacy_vertex")
+
+    // Valid DS & HS with geometry_tessellation_emulation fail with deferred native_dxil hooks.
+    let pos_in: [SigRow; 1] = [row_pos()]
+    let pos_out: [SigRow; 1] = [SigRow { name: "POSITION", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }]
+    let ds_b = make_shader_pcsg(
+        0x0004_0050u32,
+        pos_in,
+        [row_clip()],
+        [SigRow { name: "SV_TessFactor", idx: 0u32, sys: 11u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 }],
+        [
+            0x0100_2093u32, 0x0100_1895u32,
+            0x0200_005fu32, 0x0001_c032u32,
+            0x0400_005fu32, 0x0021_90f2u32, 4u32, 0u32,
+            0x0400_0067u32, 0x0010_20f2u32, 0u32, 1u32,
+            0x0600_0036u32, 0x0010_20f2u32, 0u32, 0x0021_9e46u32, 0u32, 0u32,
+            0x0100_003eu32,
+        ],
+    )?
+    let tess_opts = shader_types.CompileOptions.default()
+    tess_opts.geometry_tessellation_emulation = true
+    let .Err(e_ds) = try translate(CompileRequest.new(ds_b, .None, tess_opts.clone())) else { assert false; return }
+    assert e_ds.is_unsupported() && e_ds.message().contains("native_dxil::tessellation::legacy_domain")
+    let ds_c = dxbc_core.Container.parse(ds_b)?
+    assert legacy_tess_state(ds_c)? == [4u32, 0u32, 3u32, 0u32]
+
+    let pcsg: [SigRow; 6] = [
+        SigRow { name: "SV_TessFactor", idx: 0u32, sys: 11u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_TessFactor", idx: 1u32, sys: 11u32, ty: 3u32, reg: 1u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_TessFactor", idx: 2u32, sys: 11u32, ty: 3u32, reg: 2u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_TessFactor", idx: 3u32, sys: 11u32, ty: 3u32, reg: 3u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_InsideTessFactor", idx: 0u32, sys: 12u32, ty: 3u32, reg: 4u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_InsideTessFactor", idx: 1u32, sys: 12u32, ty: 3u32, reg: 5u32, mask: 1u8, rw: 0u8 },
+    ]
+    let hs_b = make_shader_pcsg(
+        0x0003_0050u32,
+        pos_in,
+        pos_out,
+        pcsg,
+        [
+            0x0100_0071u32, 0x0100_2093u32, 0x0100_2094u32, 0x0100_1895u32, 0x0100_0896u32, 0x0100_1897u32,
+            0x0200_0098u32, 0x4080_0000u32,
+            0x0100_0073u32, 0x0200_0099u32, 4u32, 0x0200_005fu32, 0x0001_7001u32,
+            0x0400_0067u32, 0x0010_2012u32, 0u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 1u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 2u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 3u32, 11u32,
+            0x0400_005bu32, 0x0010_2012u32, 0u32, 4u32,
+            0x0500_0036u32, 0x0090_2012u32, 0x0001_7001u32, 0x0000_4001u32, 0x4000_0000u32,
+            0x0100_003eu32,
+            0x0100_0074u32, 0x0300_005fu32, 0x0011_b012u32, 0u32,
+            0x0400_0067u32, 0x0010_2012u32, 4u32, 12u32,
+            0x0400_0067u32, 0x0010_2012u32, 5u32, 12u32,
+            0x0500_0036u32, 0x0010_2012u32, 4u32, 0x0011_b00au32, 0u32,
+            0x0500_0036u32, 0x0010_2012u32, 5u32, 0x0011_b00au32, 0u32,
+            0x0100_003eu32,
+        ],
+    )?
+    let .Err(e_hs) = try translate(CompileRequest.new(hs_b, .None, tess_opts)) else { assert false; return }
+    assert e_hs.is_unsupported() && e_hs.message().contains("native_dxil::tessellation::legacy_hull")
+    let hs_c = dxbc_core.Container.parse(hs_b)?
+    assert legacy_tess_state(hs_c)? == [4u32, 4u32, 3u32, 3u32]
+    assert run_strict(solid_cyan_ps()?, .None).is_ok()
+}
+
+
+priv fn assert_msl_hash(label: str, msl: str, want_len: u64, want_hex: str) needs { std.test.Asserts } {
+    let raw: [u8] = msl
+    let got_hex = shader_types.hash128(raw).to_hex()
+    std.test.assert_eq("$label len", msl.len(), want_len)
+    std.test.assert_eq("$label hash128", got_hex, want_hex)
+}
+
+test "differential msl parity core graphics and compute matches rust oracle" {
+    let opts = shader_types.CompileOptions.default()
+    let grs = graphics_root()
+    let crs = compute_root()
+    let gvs = guest_vs()?
+    let gps = guest_ps()?
+    let gcs = guest_cs()?
+    let (_, tps) = textured_pair()?
+    let (sys_vs, sys_ps) = system_ids_pair()?
+
+    assert_msl_hash("guest_vs_strict", translate_with_profile(CompileRequest.new(gvs, .Some(grs.clone()), opts), .Strict, false)?.msl, 5600, "b845ab4cb32e5a89b050ac3e0d3f8d31")
+    assert_msl_hash("guest_vs_compat_rtz", translate_with_profile(CompileRequest.new(gvs, .Some(grs.clone()), opts), .Compat, true)?.msl, 5652, "f10032902a5847911d9bbe21736f6a40")
+    assert_msl_hash("guest_ps_strict", translate_with_profile(CompileRequest.new(gps, .Some(grs.clone()), opts), .Strict, false)?.msl, 6655, "9916303e5825b0c78fd4659d4389d23a")
+    assert_msl_hash("guest_ps_compat", translate_with_profile(CompileRequest.new(gps, .Some(grs.clone()), opts), .Compat, false)?.msl, 6682, "749e48768fee9cc04b3cd61618c065e0")
+    assert_msl_hash("guest_cs_strict", translate_with_profile(CompileRequest.new(gcs, .Some(crs.clone()), opts), .Strict, false)?.msl, 15313, "60a341c22274582c991faefe00c14de6")
+    assert_msl_hash("guest_cs_compat", translate_with_profile(CompileRequest.new(gcs, .Some(crs.clone()), opts), .Compat, false)?.msl, 15158, "32d1925fbc6ae020114baa0154ea3cbe")
+    assert_msl_hash("textured_ps_compat", translate_with_profile(CompileRequest.new(tps, .Some(grs.clone()), opts), .Compat, false)?.msl, 7712, "7a1cb88820c00b76836561b8d4f3c5fa")
+    assert_msl_hash("textured_ps_debugfaults", translate_with_profile(CompileRequest.new(tps, .Some(grs.clone()), opts), .DebugFaults, false)?.msl, 8169, "3217a258bb142ec2fcb6b437292ae711")
+    assert_msl_hash("sys_vs_strict", translate_with_profile(CompileRequest.new(sys_vs, .None, opts), .Strict, false)?.msl, 6197, "1b639175a44f4f54cfc8624f4043db54")
+    assert_msl_hash("sys_ps_strict", translate_with_profile(CompileRequest.new(sys_ps, .None, opts), .Strict, false)?.msl, 5731, "7cb4b9110156fe917b7ea39a1863724c")
+
+    let grp = grouped_cs()?
+    assert_msl_hash("grouped_cs_strict", translate_with_profile(CompileRequest.new(grp, .Some(crs.clone()), opts), .Strict, false)?.msl, 12269, "41cc0e15cea6297013f81f3d139c90f7")
+    assert_msl_hash("grouped_cs_compat", translate_with_profile(CompileRequest.new(grp, .Some(crs.clone()), opts), .Compat, false)?.msl, 11824, "0f3f1a3cc1e3ecd1c5f998c3e4e5b67f")
+
+    let gath = gather_cs(56u32, 7u32, [])?
+    assert_msl_hash("gather_cs_strict", translate_with_profile(CompileRequest.new(gath, .Some(crs), opts), .Strict, false)?.msl, 8955, "e0e1e4f263f33f5bad694a4826390476")
+    assert_msl_hash("sample_cube_ps_debugfaults", translate_with_profile(CompileRequest.new(sample_ps(6u32)?, .Some(grs.clone()), opts), .DebugFaults, false)?.msl, 7810, "c77dd241e7a0d9773eba40653c48b2b7")
+    assert_msl_hash("sample_array_ps_compat", translate_with_profile(CompileRequest.new(sample_ps(8u32)?, .Some(grs), opts), .Compat, false)?.msl, 7417, "e391429e63a798967db1f5aad3fcc2d0")
+}
+
+test "differential msl parity alu atomics views and register bodies match rust oracle" {
+    let opts = shader_types.CompileOptions.default()
+    let crs = compute_root()
+
+    let pb: Vec<u32> = []
+    push_inst(mut pb, 90u32, [0x106000u32, 0u32])
+    push_inst(mut pb, 88u32 | (3u32 << 11), [0x107000u32, 0u32, 0x5555u32])
+    push_inst(mut pb, 101u32, [0x1020f2u32, 0u32])
+    push_inst(mut pb, 104u32, [2u32])
+    push_inst(mut pb, 70u32, [0x100012u32, 0u32, 0x4001u32, 0x3f000000u32, 0x107e46u32, 0u32, 0x106000u32, 0u32, 0x4001u32, 0x3f000000u32])
+    push_inst(mut pb, 71u32, [0x100022u32, 0u32, 0x4001u32, 0x3f000000u32, 0x107e46u32, 0u32, 0x106000u32, 0u32, 0x4001u32, 0x3f000000u32])
+    push_inst(mut pb, 126u32, [0x1000f2u32, 1u32, 0x4001u32, 0x3f000000u32, 0x107e46u32, 0u32, 0x10600au32, 0u32, 0x4001u32, 0x3f000000u32])
+    push_inst(mut pb, 123u32, [0x100042u32, 0u32, 0x10000au32, 1u32])
+    push_inst(mut pb, 125u32, [0x100082u32, 0u32, 0x10005au32, 1u32])
+    push_inst(mut pb, 54u32, [0x1020f2u32, 0u32, 0x100e46u32, 0u32])
+    push_inst(mut pb, 62u32, [])
+    let cmp_ps = make_shader(0x50u32, [], [SigRow { name: "SV_Target", idx: 0u32, sys: 64u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }], pb)?
+    assert_msl_hash("cmp_ps_strict", translate_with_profile(CompileRequest.new(cmp_ps, .None, opts), .Strict, false)?.msl, 9041, "7ab1f91e2c88d08f2c200c9b980e11f7")
+    assert_msl_hash("cmp_ps_compat", translate_with_profile(CompileRequest.new(cmp_ps, .None, opts), .Compat, false)?.msl, 8231, "5ba0257b462320ff07ee9d2cbb307286")
+
+    let ab: Vec<u32> = []
+    push_inst(mut ab, 157u32, [0x11e000u32, 0u32])
+    push_inst(mut ab, 161u32, [0x107000u32, 0u32])
+    push_inst(mut ab, 104u32, [2u32])
+    push_inst(mut ab, 105u32, [0u32, 4u32, 4u32])
+    push_inst(mut ab, 155u32, [4u32, 1u32, 1u32])
+    push_inst(mut ab, 54u32, [0x100012u32, 0u32, 0x4001u32, 1u32])
+    push_inst(mut ab, 54u32, [0x06203012u32, 0u32, 0u32, 0x10000au32, 0u32, 0x4001u32, 42u32])
+    push_inst(mut ab, 165u32, [0x100012u32, 1u32, 0x4001u32, 0u32, 0x107e46u32, 0u32])
+    push_inst(mut ab, 180u32, [0x100012u32, 1u32, 0x11e000u32, 0u32, 0x4001u32, 0u32, 0x06203e46u32, 0u32, 0u32, 0x10000au32, 0u32])
+    push_inst(mut ab, 185u32, [0x100012u32, 1u32, 0x11e000u32, 0u32, 0x4001u32, 0u32, 0x4001u32, 0u32, 0x4001u32, 7u32])
+    push_inst(mut ab, 187u32, [0x100012u32, 1u32, 0x11e000u32, 0u32, 0x4001u32, 0u32, 0x4001u32, 3u32])
+    push_inst(mut ab, 184u32, [0x100012u32, 1u32, 0x11e000u32, 0u32, 0x4001u32, 0u32, 0x4001u32, 9u32])
+    push_inst(mut ab, 190u32 | 0x4000u32, [])
+    push_inst(mut ab, 190u32 | 0x5800u32, [])
+    push_inst(mut ab, 190u32 | 0x2000u32, [])
+    push_inst(mut ab, 62u32, [])
+    assert_msl_hash("atomics_cs_strict", translate_with_profile(CompileRequest.new(make_shader(0x50050u32, [], [], ab)?, .None, opts), .Strict, false)?.msl, 10073, "36772dcb601d288b527cd0528c36c778")
+
+    let sb: Vec<u32> = []
+    push_inst(mut sb, 101u32, [0x1020f2u32, 0u32])
+    push_inst(mut sb, 101u32, [0x102012u32, 3u32])
+    push_inst(mut sb, 101u32, [0xc001u32])
+    push_inst(mut sb, 13u32, [0x4001u32, 1u32])
+    push_inst(mut sb, 54u32, [0x1020f2u32, 0u32, 0x4001u32, 0u32])
+    push_inst(mut sb, 54u32, [0x102012u32, 3u32, 0x4001u32, 9u32])
+    push_inst(mut sb, 54u32, [0xc001u32, 0x4001u32, 0x3f000000u32])
+    push_inst(mut sb, 62u32, [])
+    let sparse = make_shader(0x50u32, [], [row_color(), SigRow { name: "SV_Target", idx: 3u32, sys: 64u32, ty: 1u32, reg: 3u32, mask: 1u8, rw: 14u8 }, SigRow { name: "SV_Depth", idx: 0u32, sys: 65u32, ty: 3u32, reg: std.u32.MAX, mask: 1u8, rw: 14u8 }], sb)?
+    let sopts = shader_types.CompileOptions.default()
+    sopts.int_rt_mask = 8u8
+    sopts.sample_mask = .Some(5u32)
+    assert_msl_hash("sparse_ps_strict", translate_with_profile(CompileRequest.new(sparse, .None, sopts), .Strict, false)?.msl, 5984, "9854fa633f7814fdf6bea44b32585265")
+    let colors: [Option<shader_types.FragmentTarget>; 8] = [.None; 8]
+    colors[3] = .Some(shader_types.FragmentTarget { component: .Uint, mask: 1u8, width: 4u8 })
+    sopts.native_fragment = .Some(shader_types.FragmentProjection.from_colors(colors))
+    sopts.sample_mask = .None
+    assert_msl_hash("sparse_ps_linked_compat", translate_with_profile(CompileRequest.new(sparse, .None, sopts), .Compat, false)?.msl, 5925, "08db4c7064df0881fb32db4ee742e8cc")
+
+    let arb: Vec<u32> = []
+    let dst = 0x1000f2u32
+    let src = 0x100e46u32
+    let cb = 0x208e46u32
+    let imm = 0x4001u32
+    let vec_op = 0x4002u32
+    push_inst(mut arb, 0x406au32, [])
+    push_inst(mut arb, 89u32, [cb, 0u32, 4u32])
+    push_inst(mut arb, 157u32, [0x11e000u32, 0u32])
+    push_inst(mut arb, 104u32, [2u32])
+    push_inst(mut arb, 155u32, [1u32, 1u32, 1u32])
+    push_inst(mut arb, 54u32, [dst, 0u32, cb, 0u32, 0u32])
+    push_inst(mut arb, 38u32, [dst, 0u32, dst, 1u32, src, 0u32, imm, 3u32])
+    push_inst(mut arb, 78u32, [dst, 0u32, dst, 1u32, cb, 0u32, 0u32, vec_op, 0u32, 3u32, 2u32, 1u32])
+    push_inst(mut arb, 54u32, [0x100032u32, 0u32, 0x100b16u32, 0u32])
+    push_inst(mut arb, 137u32, [dst, 0u32, cb, 0u32, 0u32])
+    push_inst(mut arb, 139u32, [dst, 0u32, vec_op, 9u32, 0u32, 4u32, 1u32, imm, 30u32, cb, 0u32, 0u32])
+    push_inst(mut arb, 27u32, [dst, 0u32, cb, 0u32, 1u32])
+    push_inst(mut arb, 28u32, [dst, 0u32, cb, 0u32, 1u32])
+    push_inst(mut arb, 0x2036u32, [dst, 0u32, cb, 0u32, 1u32])
+    push_inst(mut arb, 130u32, [dst, 0u32, cb, 0u32, 2u32])
+    push_inst(mut arb, 131u32, [dst, 1u32, 0x80000000u32 | src, 0xc1u32, 0u32])
+    push_inst(mut arb, 15u32, [dst, 0u32, cb, 0u32, 3u32, imm, std.f32.to_bits(0.5f32)])
+    push_inst(mut arb, 16u32, [dst, 0u32, cb, 0u32, 3u32, imm, std.f32.to_bits(1.0f32)])
+    push_inst(mut arb, 0u32, [dst, 0u32, 0x80208b16u32, 0x41u32, 0u32, 3u32, cb, 0u32, 3u32])
+    push_inst(mut arb, 166u32, [0x11e0f2u32, 0u32, imm, 0u32, src, 0u32])
+    push_inst(mut arb, 62u32, [])
+    assert_msl_hash("arith_cs_strict", translate_with_profile(CompileRequest.new(make_shader(0x50050u32, [], [], arb)?, .Some(crs.clone()), opts), .Strict, false)?.msl, 9690, "c058582d6e3c8ffaabdf2fc1b555329f")
+
+    let cvb: Vec<u32> = []
+    push_inst(mut cvb, 0x406au32, [])
+    push_inst(mut cvb, 0x858u32, [0x107000u32, 0u32, 0x4444u32])
+    push_inst(mut cvb, 0x89cu32, [0x11e000u32, 0u32, 0x4444u32])
+    push_inst(mut cvb, 157u32, [0x11e000u32, 1u32])
+    push_inst(mut cvb, 95u32, [0x20012u32])
+    push_inst(mut cvb, 104u32, [3u32])
+    push_inst(mut cvb, 155u32, [4u32, 1u32, 1u32])
+    push_inst(mut cvb, 45u32, [0x1000f2u32, 0u32, 0x20006u32, 0x107e46u32, 0u32])
+    push_inst(mut cvb, 164u32, [0x11e0f2u32, 0u32, 0x20006u32, 0x100e46u32, 0u32])
+    push_inst(mut cvb, 163u32, [0x1000f2u32, 1u32, 0x20006u32, 0x11ee46u32, 0u32])
+    push_inst(mut cvb, 41u32, [0x100012u32, 2u32, 0x2000au32, 0x4001u32, 5u32])
+    push_inst(mut cvb, 166u32, [0x11e0f2u32, 1u32, 0x10000au32, 2u32, 0x100e46u32, 0u32])
+    push_inst(mut cvb, 62u32, [])
+    let cv = make_shader(0x50050u32, [], [], cvb)?
+    assert_msl_hash("copy_views_cs_strict", translate_with_profile(CompileRequest.new(cv, .None, opts), .Strict, false)?.msl, 17193, "8b9331b0f5ddb37388bbc0dfe0677500")
+    assert_msl_hash("copy_views_cs_compat", translate_with_profile(CompileRequest.new(cv, .None, opts), .Compat, false)?.msl, 16718, "aafcbd8a6288eead31c9260fc56d8fb0")
+
+    let lmb: Vec<u32> = []
+    push_inst(mut lmb, 0x406au32, [])
+    push_inst(mut lmb, 0x1858u32, [0x107000u32, 0u32, 0x4444u32])
+    push_inst(mut lmb, 0x189cu32, [0x11e000u32, 0u32, 0x4444u32])
+    push_inst(mut lmb, 157u32, [0x11e000u32, 1u32])
+    push_inst(mut lmb, 95u32, [0x20012u32])
+    push_inst(mut lmb, 104u32, [2u32])
+    push_inst(mut lmb, 155u32, [4u32, 1u32, 1u32])
+    push_inst(mut lmb, 45u32, [0x1000f2u32, 1u32, 0x4001u32, 0u32, 0x107e46u32, 0u32])
+    push_inst(mut lmb, 164u32, [0x11e0f2u32, 0u32, 0x4001u32, 0u32, 0x100e46u32, 1u32])
+    push_inst(mut lmb, 163u32, [0x1000f2u32, 1u32, 0x4001u32, 0u32, 0x11ee46u32, 0u32])
+    push_inst(mut lmb, 61u32 | (2u32 << 11), [0x1000f2u32, 0u32, 0x4001u32, 0u32, 0x107e46u32, 0u32])
+    push_inst(mut lmb, 166u32, [0x11e0f2u32, 1u32, 0x4001u32, 0u32, 0x100e46u32, 0u32])
+    push_inst(mut lmb, 62u32, [])
+    assert_msl_hash("load_mips_cs_strict", translate_with_profile(CompileRequest.new(make_shader(0x50050u32, [], [], lmb)?, .Some(crs), opts), .Strict, false)?.msl, 9527, "77dea06d018fc60627ef0bae1e096f21")
+
+    let cnt_ps = make_shader(0x50u32, [], [], [0x0480_009eu32, 0x0011_e000u32, 0u32, 16u32, 0x0400_00b2u32, 0x0000_d000u32, 0x0011_e000u32, 0u32, 0x0100_003eu32])?
+    assert_msl_hash("counter_ps_strict", translate_with_profile(CompileRequest.new(cnt_ps, .Some(table_uav_root()), opts), .Strict, false)?.msl, 6914, "10c7755e3b62cb156479f2a740f90f7c")
+
+    let (_, tps_vec) = textured_pair()?
+    let tps_v = tps_vec.view_of()
+    let srv = mk_range(.Srv, 3u32)
+    srv.offset_in_descriptors_from_table_start = 7u32
+    let rts_mix = mk_desc([
+        dxbc_core.RootParameter { visibility: 5u32, kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 3u32 } },
+        mk_table(5u32, [srv]),
+    ])
+    rts_mix.flags = 0u32
+    let s3 = dxbc_core.StaticSampler.default()
+    s3.shader_register = 3u32
+    rts_mix.static_samplers = [s3, dxbc_core.StaticSampler.default()]
+    let ropts = shader_types.CompileOptions.default()
+    ropts.metal_function_name = .Some("fixture_ps")
+    let tps_req = CompileRequest { dxil: tps_v, root_signature: .Some(rts_mix), options: ropts }
+    assert_msl_hash("textured_ps_static_compat", translate_with_profile(tps_req, .Compat, false)?.msl, 7517, "797ba2fa9895d4c5efadd920027c67bf")
+
+    let gopts = shader_types.CompileOptions.default()
+    gopts.geometry_tessellation_emulation = true
+    let geo_vec = geometry_shader(0u32, 0u32)?
+    let geo_req = CompileRequest { dxil: geo_vec.view_of(), root_signature: .Some(geometry_root()), options: gopts }
+    let gp = decode_register_program(geo_req)?
+    let gsrc = gp.emit(EmitHooks { init: "setup();", on_return: "return;", on_emit: "snapshot();", on_cut: "cut();" })?
+    assert_msl_hash("geom_body_prelude", gsrc.prelude, 6020, "6615dd15db8b3fe6e7b9f66f6c224c94")
+    assert_msl_hash("geom_body_body", gsrc.body, 901, "cae8a524f4e7609f6970dabe2428bead")
+}
+
+test "check filter links and root descriptor bufinfo validation" {
+    let valid_sampler = Binding {
+        class: .Sampler
+        register: 0u32
+        resource: .Sampler
+        location: .Linear { offset: 0u32 }
+        read: true
+        write: false
+        counter: false
+        comparison: false
+        atomic: false
+        filter_samplers: .None
+    }
+    let valid_tex = Binding {
+        class: .Srv
+        register: 0u32
+        resource: .Texture2D(.Float)
+        location: .Linear { offset: 24u32 }
+        read: true
+        write: false
+        counter: false
+        comparison: false
+        atomic: false
+        filter_samplers: .Some(1u16)
+    }
+    check_filter_links([valid_sampler, valid_tex])?
+
+    let bad_tex = valid_tex
+    bad_tex.filter_samplers = .Some(2u16)
+    let .Err(e_link) = try check_filter_links([valid_sampler, bad_tex]) else { assert false; return }
+    assert !e_link.is_unsupported()
+
+    let bad_reg = valid_sampler
+    bad_reg.register = 16u32
+    let .Err(e_reg) = try check_filter_links([bad_reg, valid_tex]) else { assert false; return }
+    assert !e_reg.is_unsupported()
+
+    // bufinfo on a root descriptor is honestly rejected as Unsupported.
+    let bb: Vec<u32> = []
+    push_inst(mut bb, 157u32, [0x11e000u32, 0u32])
+    push_inst(mut bb, 104u32, [1u32])
+    push_inst(mut bb, 155u32, [1u32, 1u32, 1u32])
+    push_inst(mut bb, 121u32, [0x100012u32, 0u32, 0x11e006u32, 0u32])
+    push_inst(mut bb, 62u32, [])
+    let bufinfo_cs = make_shader(0x50050u32, [], [], bb)?
+    let rd_root = mk_desc([
+        dxbc_core.RootParameter {
+            visibility: 0u32
+            kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+        },
+    ])
+    let .Err(e_bi) = run_strict(bufinfo_cs, .Some(rd_root)) else { assert false; return }
+    assert e_bi.is_unsupported() && e_bi.message().contains("bufinfo")
+}

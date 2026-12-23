@@ -1,0 +1,435 @@
+namespace native_dxbc
+
+// Emit one statement group per verified instruction. Capture all operands
+// before either result is written (including masked self moves and imul).
+
+priv fn emit_literal(v: [u32; 4]) -> str {
+    let s0 = fmt_hex_padded(v[0].to_u64(), 8)
+    if v[0] == v[1] && v[0] == v[2] && v[0] == v[3] {
+        "uint4(${s0}u)"
+    } else {
+        let s1 = fmt_hex_padded(v[1].to_u64(), 8)
+        let s2 = fmt_hex_padded(v[2].to_u64(), 8)
+        let s3 = fmt_hex_padded(v[3].to_u64(), 8)
+        "uint4(${s0}u, ${s1}u, ${s2}u, ${s3}u)"
+    }
+}
+
+priv fn emit_swizzle(lanes: [u8; 4]) -> str {
+    if lanes[0] == 0u8 && lanes[1] == 1u8 && lanes[2] == 2u8 && lanes[3] == 3u8 {
+        ""
+    } else {
+        ".${lane_str(lanes[0])}${lane_str(lanes[1])}${lane_str(lanes[2])}${lane_str(lanes[3])}"
+    }
+}
+
+priv fn emit_index(i: RegIndex) -> str {
+    match i.relative {
+        .None => "${i.base}u"
+        .Some(ri) => {
+            let r = match ri.reg {
+                .Temp(n) => "r$n.${lane_str(ri.lane)}"
+                .OutputControlPointId => "pointID"
+                .ForkInstanceId => "forkInstanceID"
+                .JoinInstanceId => "joinInstanceID"
+            }
+            "(${i.base}u + $r)"
+        }
+    }
+}
+
+priv fn emit_selected(a: Operand) -> str {
+    let v: str = match a.reg {
+        .Local(.IndexedTemp(slot, i)) => "pf_xload(x$slot, pf_x${slot}_len, ${emit_index(i)})"
+        .Local(local) => local_name(local)
+        .Literal(lit) => emit_literal(lit)
+        .Constant(slot, i) => "pf_cb(b${slot}_data, b${slot}_words, ${emit_index(i)})"
+        .ImmediateBuffer(i) => "pf_immediate(${emit_index(i)})"
+        .InputControlPoint(cp, reg) => "pf_vicp(pf_icp, ${emit_index(cp)}, ${reg}u)"
+        .OutputControlPoint(cp, reg) => "pf_vocp(pf_ocp, ${emit_index(cp)}, ${reg}u)"
+        .PatchConstant(reg) => "pf_vpc(pf_vpc_in, ${emit_index(reg)})"
+        _ => "uint4(0u)"
+    }
+    v.push(emit_swizzle(operand_lanes_unchecked(a)))
+    v
+}
+
+// Float modifiers affect only the sign bit, including on NaNs, signed zero
+// and packed half values passed to f16tof32.
+priv fn emit_float_bits(a: Operand, sign: u32) -> str {
+    let v = emit_selected(a)
+    match a.modifier {
+        .None => v
+        .Neg => "($v ^ ${fmt_hex(sign.to_u64())}u)"
+        .Abs => "($v & ${fmt_hex((sign ^ 0xFFFF_FFFFu32).to_u64())}u)"
+        .AbsNeg => "($v | ${fmt_hex(sign.to_u64())}u)"
+    }
+}
+
+/// Return the selected vector's bit pattern. Integer negate is modulo
+/// 2^32, even for INT_MIN.
+priv fn emit_bits(a: Operand, float_modifier: bool) -> str {
+    if float_modifier {
+        return emit_float_bits(a, 0x80000000u32)
+    }
+    let v = emit_selected(a)
+    match a.modifier {
+        .None => v
+        .Neg => "(0u - $v)"
+        .Abs => "abs(as_type<int4>($v))"
+        .AbsNeg => "(0u - abs(as_type<int4>($v)))"
+    }
+}
+
+priv fn emit_float(a: Operand) -> str {
+    "pf_ftz(as_type<float4>(${emit_bits(a, true)}))"
+}
+
+priv fn emit_condition(c: Condition) -> str {
+    let cmp = if c.nonzero { "!=" } else { "==" }
+    "${emit_bits(c.src, false)}.x $cmp 0u"
+}
+
+priv fn emit_assign(mut s: str, d: Dest, expr: str) {
+    let mask = mask_suffix(d.mask)
+    match d.local {
+        .IndexedOutput(base, reg, lane) => {
+            let idx = emit_index(RegIndex { base, relative: .Some(RelIndex { reg, lane }) })
+            s.push(
+                "{ const uint pf_oi = $idx; const uint4 pf_ov = ($expr); if (pf_oi < 32u) pf_out.row[pf_oi].$mask = pf_ov.$mask; }\n",
+            )
+        }
+        .IndexedTemp(slot, i) => {
+            let idx = emit_index(i)
+            s.push(
+                "{ const uint pf_xi = $idx; const uint4 pf_xv = ($expr); if (pf_xi < pf_x${slot}_len) x${slot}[pf_xi].$mask = pf_xv.$mask; }\n",
+            )
+        }
+        _ => s.push("${local_name(d.local)}.$mask = ($expr).$mask;\n")
+    }
+}
+
+priv fn emit_alu_result(mut s: str, op: Alu, saturate: bool, d: Dest, expr: str) {
+    let typed = if alu_result(op) == .Float { "pf_ftz($expr)" } else { expr.clone() }
+    let value = "as_type<uint4>($typed)"
+    if saturate {
+        value = "pf_sat($value)"
+    }
+    emit_assign(mut s, d, value)
+}
+
+priv fn push_indented_lines(mut out: str, pad: str, block: bool, text: str) {
+    let raw: [u8] = text
+    let n = raw.len()
+    let start: u64 = 0
+    while start < n {
+        let nl = start
+        while nl < n && raw[nl] != '\n' {
+            nl += 1
+        }
+        let end = nl
+        if end > start && raw[end - 1] == '\r' {
+            end -= 1
+        }
+        let line: view str = text[start..end]
+        let inner = if block && line != "{" && line != "}" { "  " } else { "" }
+        out.push("$pad$inner$line\n")
+        start = nl + 1
+    }
+}
+
+priv fn generate_translation(
+    move p: ProgramIr,
+    move bindings: Vec<Binding>,
+    entry: str,
+    opts: shader_types.CompileOptions,
+    compat: bool,
+    compat_fast: bool,
+    rtz_half_pack: bool,
+) -> Translation fails { DxbcLowerError } {
+    let has_uav_write = for b in bindings {
+        if b.write { break true }
+    } else {
+        false
+    }
+    let stage = build_stage_wrapper(p, entry, opts, !bindings.is_empty(), compat_fast && !has_uav_write)?
+    let hooks = EmitHooks { init: stage.init.clone(), on_return: stage.finish.clone() }
+    let code = emit_body(p, bindings, hooks, compat, compat_fast, rtz_half_pack, opts.compatibility_flags)?
+    let msl: str = "#include <metal_stdlib>\n"
+    msl.push(code.prelude)
+    msl.push(stage.header)
+    msl.push(code.body)
+    msl.push("}\n")
+    let resources: Vec<shader_types.ResourceLocation> = Vec.with_capacity(bindings.len())
+    for b in bindings {
+        resources.push(binding_reflect(b))
+    }
+    let json = if compat_fast { "{\"compat\":true}" } else { "" }
+    Translation {
+        msl
+        optimizations: p.optimizations
+        reflection: shader_types.ShaderReflection {
+            stage: p.stage
+            function_name: entry.clone()
+            info: stage.info
+            resources
+            needs_function_constants: false
+            function_constants: []
+            json
+        }
+        bindings
+        inputs: p.inputs
+        outputs: p.outputs
+    }
+}
+
+priv fn emit_body(
+    p: ProgramIr,
+    bindings: [Binding],
+    hooks: EmitHooks,
+    compat: bool,
+    compat_fast: bool,
+    rtz_half_pack: bool,
+    compat_flags: u32,
+) -> EmittedSource fails { DxbcLowerError } {
+    emit_body_in(
+        p,
+        p.locals,
+        p.indexable_temps,
+        p.code,
+        false,
+        bindings,
+        hooks,
+        compat,
+        compat_fast,
+        rtz_half_pack,
+        compat_flags,
+    )?
+}
+
+priv fn emit_body_in(
+    p: ProgramIr,
+    locals: Map<Local, u8>,
+    xtemps: Map<u32, XTempDecl>,
+    code: [Step],
+    shared_out: bool,
+    bindings: [Binding],
+    hooks: EmitHooks,
+    compat: bool,
+    compat_fast: bool,
+    rtz_half_pack: bool,
+    compat_flags: u32,
+) -> EmittedSource fails { DxbcLowerError } {
+    if hooks.on_return.trim().is_empty() {
+        fail .Invalid("missing return hook")
+    }
+    let fast_math = compat && (compat_flags & dxbc_core.COMPAT_DISABLE_NAN_INF_OPTIMIZATION) == 0u32
+    let prelude: str = "using namespace metal;\n"
+    if fast_math {
+        prelude.push("#define PF_DXBC_COMPAT 1\n")
+        if rtz_half_pack {
+            prelude.push("#define PF_DXBC_RTZ_HALF 1\n")
+        }
+    }
+    prelude.push(MATH_METAL)
+    let any_xtemp = !p.indexable_temps.is_empty()
+    if !any_xtemp {
+        for i in 0u64..p.phases.len() {
+            if !p.phases[i].indexable_temps.is_empty() {
+                any_xtemp = true
+                break
+            }
+        }
+    }
+    if any_xtemp {
+        prelude.push(
+            "[[maybe_unused]] inline uint4 pf_xload(thread const uint4 *x, uint n, uint i) { return i < n ? x[i] : uint4(0u); }\n",
+        )
+    }
+    if !p.immediate.is_empty() {
+        prelude.push("constant uint4 pf_icb[] = {\n")
+        for v in p.immediate {
+            prelude.push("  ${emit_literal(v)},\n")
+        }
+        prelude.push("};\ninline uint4 pf_immediate(uint i) { return i < ${p.immediate.len()}u ? pf_icb[i] : uint4(0); }\n")
+    }
+    let msl: str = ""
+    let cfg = EmitConfig {
+        compat
+        compat_fast
+        zero_bias_min_lod: compat_fast && (compat_flags & dxbc_core.COMPAT_SAMPLER_LOD_BIAS) == 0u32
+    }
+    emit_resource_declarations(bindings, mut prelude, mut msl, cfg)?
+
+    // Emit declarations in deterministic sorted key order matching Rust `BTreeMap`.
+    let xkeys: Vec<u32> = []
+    xtemps.for_each { id, _ => xkeys.push(id) }
+    xkeys.sort()
+    for id in xkeys {
+        if xtemps.get_view(id) is .Some(decl) {
+            msl.push("  const uint pf_x${id}_len = ${decl.count}u;\n  uint4 x${id}[${decl.count}] = {};\n")
+        }
+    }
+    let gkeys: Vec<u32> = []
+    p.shared.for_each { id, _ => gkeys.push(id) }
+    gkeys.sort()
+    for id in gkeys {
+        if p.shared.get_view(id) is .Some(g) {
+            let ty = if g.atomic { "atomic_uint" } else { "uint" }
+            msl.push("  threadgroup $ty g${id}[${g.bytes / 4u32}];\n")
+        }
+    }
+    let lkeys: Vec<Local> = []
+    locals.for_each { local, _ => lkeys.push(local) }
+    lkeys.sort()
+    for local in lkeys {
+        match local {
+            .Input(_) if p.stage == .Geometry => {
+                msl.push("  uint4 ${local_name(local)}[${p.geometry.info.input_vertices}] = {};\n")
+            }
+            .Output(r) if shared_out => {
+                msl.push("  thread uint4& o$r = pf_out.row[$r];\n")
+            }
+            .Temp(_) | .ConstantValue(_, _) | .Input(_) | .Output(_) | .Depth | .DomainLocation => {
+                msl.push("  uint4 ${local_name(local)} = uint4(0);\n")
+            }
+            _ => {}
+        }
+    }
+    msl.push(hooks.init)
+    msl.push("\n")
+    let finish = "{ ${hooks.on_return} }"
+    let indent: u64 = 1
+    let arg_names: [str; 4] = ["a", "b", "c", "d"]
+    for step in code {
+        if step.op is .Else | .End {
+            indent -= 1
+        }
+        let s: str = ""
+        match step.op {
+            .Alu { op, dst, args, arg_count, saturate } => {
+                s.push("{\n")
+                for ai in 0u8..arg_count {
+                    let i = ai.to_u64()
+                    let a = args[i]
+                    let ty = alu_input_scalar(op, i)
+                    let v: str = match ty {
+                        .Float => emit_float(a)
+                        .Int => "as_type<int4>(${emit_bits(a, false)})"
+                        .Uint if op == .F16to32 => emit_float_bits(a, 0x8000u32)
+                        .Uint => emit_bits(a, alu_move_bits(op, i))
+                    }
+                    s.push("const auto ${arg_names[i]} = $v;\n")
+                }
+                if dst[0] is .Some(d) {
+                    emit_alu_result(mut s, op, saturate, d, alu_expression(op))
+                }
+                if dst[1] is .Some(d) {
+                    if alu_second(op) is .Some(expr) {
+                        emit_alu_result(mut s, op, saturate, d, expr)
+                    }
+                }
+                s.push("}")
+            }
+            .Memory(m) => {
+                s.push("{\n")
+                try {
+                    emit_memory_op(p, bindings, m, mut s, cfg)?
+                } catch {
+                    e => fail error_at(e, step.word, step.opcode)
+                }
+                s.push("}")
+            }
+            .If(c) => s.push("if (${emit_condition(c)}) {")
+            .Else => s.push("} else {")
+            .Loop => s.push("while (true) {")
+            .Switch(v) => s.push("switch (${emit_bits(v, false)}.x) {")
+            .Case(.Some(label)) => s.push("case ${label}u: ;")
+            .Case(.None) => s.push("default: ;")
+            .End => s.push("}")
+            .Barrier { sync, shared, uav, device } => {
+                let has_uav_buf = false
+                let has_uav_tex = false
+                for b in bindings {
+                    if b.class == .Uav {
+                        if b.resource is .RawBuffer | .StructuredBuffer { .. } | .TypedBuffer(_) {
+                            has_uav_buf = true
+                        }
+                        if b.resource is .Texture2D(_) | .Texture2DArray(_) | .TextureCube(_) | .TypedBuffer(_) {
+                            has_uav_tex = true
+                        }
+                    }
+                }
+                let want_dev = uav && has_uav_buf
+                let want_tex = uav && has_uav_tex
+                let parts: Vec<str> = []
+                if shared { parts.push("mem_flags::mem_threadgroup") }
+                if want_dev { parts.push("mem_flags::mem_device") }
+                if want_tex { parts.push("mem_flags::mem_texture") }
+                let flags = if parts.is_empty() { "mem_flags::mem_none" } else { std.text.join(parts, " | ") }
+                let scope = if device && (want_dev || want_tex) {
+                    "thread_scope_device"
+                } else {
+                    "thread_scope_threadgroup"
+                }
+                let dev_flags: Option<str> = if want_dev && want_tex {
+                    .Some("mem_flags::mem_device | mem_flags::mem_texture")
+                } else if want_dev {
+                    .Some("mem_flags::mem_device")
+                } else if want_tex {
+                    .Some("mem_flags::mem_texture")
+                } else {
+                    .None
+                }
+                if sync {
+                    if device {
+                        if dev_flags is .Some(df) {
+                            s.push("atomic_thread_fence($df, memory_order_seq_cst, thread_scope_device);\n")
+                        }
+                    }
+                    s.push("threadgroup_barrier($flags, $scope);")
+                    if device {
+                        if dev_flags is .Some(df) {
+                            s.push("\natomic_thread_fence($df, memory_order_seq_cst, thread_scope_device);")
+                        }
+                    }
+                } else if !parts.is_empty() {
+                    s.push("atomic_thread_fence($flags, memory_order_seq_cst, $scope);")
+                }
+            }
+            .Stream { emit, cut } => {
+                if emit {
+                    if hooks.on_emit.trim().is_empty() {
+                        fail error_at(.Unsupported("geometry body needs emit hook"), step.word, step.opcode)
+                    }
+                    s.push("{ ${hooks.on_emit} }\n")
+                }
+                if cut {
+                    if hooks.on_cut.trim().is_empty() {
+                        fail error_at(.Unsupported("geometry body needs cut hook"), step.word, step.opcode)
+                    }
+                    s.push("{ ${hooks.on_cut} }\n")
+                }
+            }
+            .Jump { kind, cond } => {
+                if cond is .Some(c) {
+                    s.push("if (${emit_condition(c)}) ")
+                }
+                match kind {
+                    .Break => s.push("break;")
+                    .Continue => s.push("continue;")
+                    .Return => s.push(finish)
+                    .Discard => s.push("discard_fragment();")
+                }
+            }
+        }
+        let pad = std.text.repeat("  ", indent)
+        msl.push("$pad// DXBC word ${step.word}\n")
+        let block = step.op is .Alu { .. } | .Memory(_)
+        push_indented_lines(mut msl, pad, block, s)
+        if step.op is .If(_) | .Else | .Loop | .Switch(_) {
+            indent += 1
+        }
+    }
+    EmittedSource { prelude, body: msl }
+}

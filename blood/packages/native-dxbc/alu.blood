@@ -1,0 +1,303 @@
+namespace native_dxbc
+
+// Instruction types are fixed by the opcode, even when the same temporary
+// holds an integer, a mask and a float at different program points.
+
+priv fn scalar_msl(s: Scalar) -> str {
+    match s {
+        .Float => "float"
+        .Int => "int"
+        .Uint => "uint"
+    }
+}
+
+priv fn scalar_vector(s: Scalar, width: u32) -> str {
+    if width == 1u32 {
+        scalar_msl(s)
+    } else {
+        "${scalar_msl(s)}$width"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Alu {
+    Add
+    And
+    Ddx
+    Ddy
+    Div
+    Dp2
+    Dp3
+    Dp4
+    Eq
+    Exp
+    Frc
+    Ftoi
+    Ftou
+    Ge
+    Iadd
+    Ieq
+    Ige
+    Ilt
+    Imad
+    Imax
+    Imin
+    Imul
+    Ine
+    Ineg
+    Ishl
+    Ishr
+    Itof
+    Log
+    Lt
+    Mad
+    Min
+    Max
+    Mov
+    Movc
+    Mul
+    Ne
+    Not
+    Or
+    RoundNe
+    RoundNi
+    RoundPi
+    RoundZ
+    Rsq
+    Sqrt
+    SinCos
+    Udiv
+    Ult
+    Uge
+    Umul
+    Umad
+    Umax
+    Umin
+    Ushr
+    Utof
+    Xor
+    CoarseX
+    FineX
+    CoarseY
+    FineY
+    Rcp
+    F32to16
+    F16to32
+    CountBits
+    FirstHi
+    FirstLo
+    FirstSignedHi
+    Ubfe
+    Ibfe
+    Bfi
+    Reverse
+}
+
+priv fn alu_decode(opcode: u32) -> Option<Alu> {
+    match opcode {
+        0u32 => .Some(.Add)
+        1u32 => .Some(.And)
+        11u32 => .Some(.Ddx)
+        12u32 => .Some(.Ddy)
+        14u32 => .Some(.Div)
+        15u32 => .Some(.Dp2)
+        16u32 => .Some(.Dp3)
+        17u32 => .Some(.Dp4)
+        24u32 => .Some(.Eq)
+        25u32 => .Some(.Exp)
+        26u32 => .Some(.Frc)
+        27u32 => .Some(.Ftoi)
+        28u32 => .Some(.Ftou)
+        29u32 => .Some(.Ge)
+        30u32 => .Some(.Iadd)
+        32u32 => .Some(.Ieq)
+        33u32 => .Some(.Ige)
+        34u32 => .Some(.Ilt)
+        35u32 => .Some(.Imad)
+        36u32 => .Some(.Imax)
+        37u32 => .Some(.Imin)
+        38u32 => .Some(.Imul)
+        39u32 => .Some(.Ine)
+        40u32 => .Some(.Ineg)
+        41u32 => .Some(.Ishl)
+        42u32 => .Some(.Ishr)
+        43u32 => .Some(.Itof)
+        47u32 => .Some(.Log)
+        49u32 => .Some(.Lt)
+        50u32 => .Some(.Mad)
+        51u32 => .Some(.Min)
+        52u32 => .Some(.Max)
+        54u32 => .Some(.Mov)
+        55u32 => .Some(.Movc)
+        56u32 => .Some(.Mul)
+        57u32 => .Some(.Ne)
+        59u32 => .Some(.Not)
+        60u32 => .Some(.Or)
+        64u32 => .Some(.RoundNe)
+        65u32 => .Some(.RoundNi)
+        66u32 => .Some(.RoundPi)
+        67u32 => .Some(.RoundZ)
+        68u32 => .Some(.Rsq)
+        75u32 => .Some(.Sqrt)
+        77u32 => .Some(.SinCos)
+        78u32 => .Some(.Udiv)
+        79u32 => .Some(.Ult)
+        80u32 => .Some(.Uge)
+        81u32 => .Some(.Umul)
+        82u32 => .Some(.Umad)
+        83u32 => .Some(.Umax)
+        84u32 => .Some(.Umin)
+        85u32 => .Some(.Ushr)
+        86u32 => .Some(.Utof)
+        87u32 => .Some(.Xor)
+        122u32 => .Some(.CoarseX)
+        123u32 => .Some(.FineX)
+        124u32 => .Some(.CoarseY)
+        125u32 => .Some(.FineY)
+        129u32 => .Some(.Rcp)
+        130u32 => .Some(.F32to16)
+        131u32 => .Some(.F16to32)
+        134u32 => .Some(.CountBits)
+        135u32 => .Some(.FirstHi)
+        136u32 => .Some(.FirstLo)
+        137u32 => .Some(.FirstSignedHi)
+        138u32 => .Some(.Ubfe)
+        139u32 => .Some(.Ibfe)
+        140u32 => .Some(.Bfi)
+        141u32 => .Some(.Reverse)
+        _ => .None
+    }
+}
+
+priv fn alu_arity(op: Alu) -> u8 {
+    match op {
+        .Ddx | .Ddy | .Exp | .Frc | .Ftoi | .Ftou | .Ineg | .Itof | .Log
+            | .Mov | .Not | .RoundNe | .RoundNi | .RoundPi | .RoundZ | .Rsq
+            | .Sqrt | .SinCos | .Utof | .CoarseX | .FineX | .CoarseY | .FineY
+            | .Rcp | .F32to16 | .F16to32 | .CountBits | .FirstHi | .FirstLo
+            | .FirstSignedHi | .Reverse => 1u8
+        .Imad | .Mad | .Movc | .Umad | .Ubfe | .Ibfe => 3u8
+        .Bfi => 4u8
+        _ => 2u8
+    }
+}
+
+priv fn alu_input_scalar(op: Alu, idx: u64) -> Scalar {
+    match op {
+        .Add | .Ddx | .Ddy | .Div | .Dp2 | .Dp3 | .Dp4 | .Eq | .Exp | .Frc
+            | .Ftoi | .Ftou | .Ge | .Log | .Lt | .Mad | .Min | .Max | .Mul
+            | .Ne | .RoundNe | .RoundNi | .RoundPi | .RoundZ | .Rsq | .Sqrt
+            | .SinCos | .CoarseX | .FineX | .CoarseY | .FineY | .Rcp | .F32to16 => .Float
+        .Ige | .Ilt | .Imax | .Imin | .Imul | .Itof => .Int
+        .Ishr => if idx == 0 { .Int } else { .Uint }
+        _ => .Uint
+    }
+}
+
+priv fn alu_result(op: Alu) -> Scalar {
+    match op {
+        .Add | .Ddx | .Ddy | .Div | .Dp2 | .Dp3 | .Dp4 | .Exp | .Frc | .Itof
+            | .Log | .Mad | .Min | .Max | .Mul | .RoundNe | .RoundNi | .RoundPi
+            | .RoundZ | .Rsq | .Sqrt | .SinCos | .Utof | .CoarseX | .FineX
+            | .CoarseY | .FineY | .Rcp | .F16to32 => .Float
+        .Ftoi | .Imax | .Imin | .Imul | .Ishr => .Int
+        _ => .Uint
+    }
+}
+
+priv fn alu_expression(op: Alu) -> str {
+    match op {
+        .Add => "a + b"
+        .And => "a & b"
+        .Ddx => "dfdx(a)"
+        .Ddy => "dfdy(a)"
+        .Div => "a / b"
+        .Dp2 => "pf_dot(a, b, 2)"
+        .Dp3 => "pf_dot(a, b, 3)"
+        .Dp4 => "pf_dot(a, b, 4)"
+        .Eq => "pf_mask(a == b)"
+        .Exp => "exp2(a)"
+        .Frc => "fract(a)"
+        .Ftoi => "pf_ftoi(a)"
+        .Ftou => "pf_ftou(a)"
+        .Ge => "pf_mask(a >= b)"
+        .Iadd => "a + b"
+        .Ieq => "pf_mask(a == b)"
+        .Ige => "pf_mask(a >= b)"
+        .Ilt => "pf_mask(a < b)"
+        .Imad => "a * b + c"
+        .Imax => "max(a, b)"
+        .Imin => "min(a, b)"
+        .Imul => "mulhi(a, b)"
+        .Ine => "pf_mask(a != b)"
+        .Ineg => "0u - a"
+        .Ishl => "a << (b & 31u)"
+        .Ishr => "a >> int4(b & 31u)"
+        .Itof => "float4(a)"
+        .Log => "log2(a)"
+        .Lt => "pf_mask(a < b)"
+        .Mad => "pf_ftz(a * b) + c"
+        .Min => "fmin(a, b)"
+        .Max => "fmax(a, b)"
+        .Mov => "a"
+        .Movc => "select(c, b, a != 0u)"
+        .Mul => "a * b"
+        .Ne => "pf_mask(a != b)"
+        .Not => "~a"
+        .Or => "a | b"
+        .RoundNe => "rint(a)"
+        .RoundNi => "floor(a)"
+        .RoundPi => "ceil(a)"
+        .RoundZ => "trunc(a)"
+        .Rsq => "rsqrt(a)"
+        .Sqrt => "sqrt(a)"
+        .SinCos => "sin(a)"
+        .Udiv => "select(a / max(b, 1u), uint4(~0u), b == 0u)"
+        .Ult => "pf_mask(a < b)"
+        .Uge => "pf_mask(a >= b)"
+        .Umul => "mulhi(a, b)"
+        .Umad => "a * b + c"
+        .Umax => "max(a, b)"
+        .Umin => "min(a, b)"
+        .Ushr => "a >> (b & 31u)"
+        .Utof => "float4(a)"
+        .Xor => "a ^ b"
+        .CoarseX => "quad_broadcast_first(dfdx(a))"
+        .FineX => "dfdx(a)"
+        .CoarseY => "quad_broadcast_first(dfdy(a))"
+        .FineY => "dfdy(a)"
+        .Rcp => "1.0f / a"
+        .F32to16 => "pf_pack_half(a)"
+        .F16to32 => "pf_unpack_half(a)"
+        .CountBits => "popcount(a)"
+        .FirstHi => "pf_first_hi(a)"
+        .FirstLo => "select(ctz(a), uint4(~0u), a == 0u)"
+        .FirstSignedHi => "pf_first_hi(select(a, ~a, a >= 0x80000000u))"
+        .Ubfe => "pf_ubfe(a, b, c)"
+        .Ibfe => "pf_ibfe(a, b, c)"
+        .Bfi => "pf_bfi(a, b, c, d)"
+        .Reverse => "reverse_bits(a)"
+    }
+}
+
+priv fn alu_second(op: Alu) -> Option<str> {
+    match op {
+        .Imul | .Umul => .Some("as_type<uint4>(a) * as_type<uint4>(b)")
+        .SinCos => .Some("cos(a)")
+        .Udiv => .Some("select(a % max(b, 1u), uint4(~0u), b == 0u)")
+        _ => .None
+    }
+}
+
+priv fn alu_move_bits(op: Alu, operand: u64) -> bool {
+    op == .Mov || (op == .Movc && operand > 0)
+}
+
+priv fn alu_read_mask(op: Alu, written: u8) -> u8 {
+    match op {
+        .Dp2 => 3u8
+        .Dp3 => 7u8
+        .Dp4 => 15u8
+        _ => written
+    }
+}

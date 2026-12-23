@@ -1,0 +1,129 @@
+namespace native_dxbc
+
+// Word offsets include the profile and size words of SHDR/SHEX. See Microsoft's
+// DirectX-Headers D3D12TokenizedProgramFormat.hpp for the bit fields.
+
+/// Parse a DXBC container and enforce strict version, checksum, non-overlap,
+/// and unique-RTS0 checks before deciding whether fallback is legal.
+priv fn parse_container(bytes: [u8]) -> dxbc_core.Container from { bytes } fails { DxbcLowerError } {
+    let c = try {
+        dxbc_core.Container.parse(bytes)?
+    } catch {
+        e => fail .Invalid(e.message())
+    }
+    try {
+        c.validate_strict()?
+    } catch {
+        e => fail .Invalid(e.message())
+    }
+    c
+}
+
+priv fn parse_program(
+    c: dxbc_core.Container,
+    expected: Option<shader_types.ShaderStage>,
+) -> (shader_types.ShaderStage, Vec<u32>) fails { DxbcLowerError } {
+    let found: Option<dxbc_core.PartEntry> = .None
+    for entry in c.parts {
+        if entry.fourcc == dxbc_core.FOURCC_SHDR || entry.fourcc == dxbc_core.FOURCC_SHEX {
+            if found.is_some() {
+                fail .Invalid("multiple shader programs")
+            }
+            found = .Some(entry)
+        }
+    }
+    let .Some(entry) = found else {
+        fail .Invalid("missing SHDR/SHEX")
+    }
+    if c.part(dxbc_core.FOURCC_DXIL).is_some() {
+        fail .Invalid("multiple shader programs")
+    }
+    let bytes = c.part_data(entry)
+    if bytes.len() < 8 || (bytes.len() % 4) != 0 {
+        fail .Invalid("truncated token stream")
+    }
+    let count = bytes.len() / 4
+    let words: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        words.push(std.bytes.load_u32_le(bytes, i * 4))
+    }
+    if words[1].to_u64() != words.len() {
+        fail .Invalid("declared ${words[1]} words, found ${words.len()}")
+    }
+    let stage: shader_types.ShaderStage = match words[0] >> 16 {
+        0u32 => .Fragment
+        1u32 => .Vertex
+        2u32 => .Geometry
+        3u32 => .Hull
+        4u32 => .Domain
+        5u32 => .Compute
+        n => fail .Invalid("unknown program type $n")
+    }
+    if expected is .Some(want) && want != stage {
+        fail .Invalid("expected ${want.as_str()}, found ${stage.as_str()}")
+    }
+    let version = words[0] & 0xFFFFu32
+    match version {
+        0x40u32 | 0x41u32 | 0x50u32 => {}
+        0x51u32 => {
+            let _ = frame_instructions(words)?
+            fail .Unsupported("SM5.1 register spaces")
+        }
+        v => fail .Invalid("legacy profile ${fmt_hex(v.to_u64())}")
+    }
+    (stage, words)
+}
+
+@derive(Copy, Eq)
+priv struct Instruction {
+    pub word: u64
+    pub len: u64
+    pub opcode: u32
+}
+
+// Frame the whole stream first. An unsupported instruction must never hide
+// malformed lengths later in the same program and trigger reference fallback.
+priv fn frame_instructions(words: [u32]) -> Vec<Instruction> fails { DxbcLowerError } {
+    let result: Vec<Instruction> = []
+    let word: u64 = 2
+    while word < words.len() {
+        let token = words[word]
+        let opcode = token & 0x7FFu32
+        // Gaps and end markers in D3D12TokenizedProgramFormat.hpp are
+        // malformed, even if another instruction would require fallback.
+        if opcode == 107u32 || opcode == 112u32 || opcode == 209u32 || opcode == 218u32 || opcode >= 235u32 {
+            fail error_at(.Invalid("reserved opcode"), word, opcode)
+        }
+        // Custom data and long interface instructions carry a separate
+        // length. Frame these even if their semantics require fallback.
+        let is_long_iface = opcode == 120u32
+            || (opcode >= 144u32 && opcode <= 146u32)
+            || opcode == 155u32
+        let is_long = opcode == 53u32 || ((token >> 31) != 0u32 && is_long_iface)
+        let len: u64 = if is_long {
+            if word + 1 < words.len() { words[word + 1].to_u64() } else { 0u64 }
+        } else {
+            ((token >> 24) & 127u32).to_u64()
+        }
+        let min_len: u64 = if is_long { 2 } else { 1 }
+        if len < min_len || len > words.len() - word {
+            fail error_at(.Invalid("instruction length $len"), word, opcode)
+        }
+        result.push(Instruction { word, len, opcode })
+        word += len
+    }
+    if result.is_empty() || result[result.len() - 1].opcode != 62u32 {
+        fail .Invalid("missing final ret")
+    }
+    result
+}
+
+priv fn validate_group_size(dims: [u32; 3]) -> [u32; 3] fails { DxbcLowerError } {
+    let x = dims[0]
+    let y = dims[1]
+    let z = dims[2]
+    if x == 0u32 || y == 0u32 || z == 0u32 || x > 1024u32 || y > 1024u32 || z > 64u32 || x * y * z > 1024u32 {
+        fail .Invalid("invalid thread group [$x, $y, $z]")
+    }
+    dims
+}

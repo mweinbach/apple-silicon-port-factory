@@ -1,0 +1,382 @@
+namespace native_dxbc
+
+// Decode each operand inside its own instruction boundary. The register
+// file is typeless. A source swizzle selects lanes before a destination mask
+// is applied, even for a sparse write back to the same register.
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum IndexReg {
+    Temp(u32)
+    OutputControlPointId
+    ForkInstanceId
+    JoinInstanceId
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct RelIndex {
+    pub reg: IndexReg
+    pub lane: u8
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct RegIndex {
+    pub base: u32
+    pub relative: Option<RelIndex>
+}
+
+priv fn reg_index_zero() -> RegIndex {
+    RegIndex { base: 0u32, relative: .None }
+}
+
+/// Variant declaration order matches Rust `native_dxbc::operand::Local` so sorted
+/// emission preserves `BTreeMap` declaration order byte-for-byte.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum Local {
+    Temp(u32)
+    IndexedTemp(u32, RegIndex)
+    /// Internal temporary for repeated static CB reads in one arithmetic run.
+    ConstantValue(u32, u32)
+    Input(u32)
+    Vertex(u32, u32)
+    PrimitiveId
+    GsInstanceId
+    OutputControlPointId
+    ForkInstanceId
+    JoinInstanceId
+    DomainLocation
+    Output(u32)
+    IndexedOutput(u32, IndexReg, u8)
+    Depth
+    Dispatch
+    Group
+    Thread
+    Flat
+}
+
+priv fn local_name(local: Local) -> str {
+    match local {
+        .Temp(i) => "r$i"
+        .IndexedTemp(_, _) => "x_unreachable"
+        .ConstantValue(slot, vector) => "pf_b${slot}_v$vector"
+        .Input(i) => "v$i"
+        .Vertex(v, i) => "v${i}[$v]"
+        .PrimitiveId => "uint4(primitiveID)"
+        .GsInstanceId => "uint4(gsInstanceID)"
+        .OutputControlPointId => "uint4(pointID)"
+        .ForkInstanceId => "uint4(forkInstanceID)"
+        .JoinInstanceId => "uint4(joinInstanceID)"
+        .DomainLocation => "vDomain"
+        .Output(i) => "o$i"
+        .IndexedOutput(_, _, _) => "o_unreachable"
+        .Depth => "depth_out"
+        .Dispatch => "dispatch_id"
+        .Group => "group_id"
+        .Thread => "thread_id"
+        .Flat => "flat_id"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Reg {
+    Local(Local)
+    Literal([u32; 4])
+    Constant(u32, RegIndex)
+    ImmediateBuffer(RegIndex)
+    InputControlPoint(RegIndex, u32)
+    OutputControlPoint(RegIndex, u32)
+    PatchConstant(RegIndex)
+    Handle(ResourceKey)
+    Shared(u32)
+    Stream(u32)
+    Null
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Select {
+    None
+    Scalar
+    Mask(u8)
+    Swizzle([u8; 4])
+    One(u8)
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Modifier {
+    None
+    Neg
+    Abs
+    AbsNeg
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Operand {
+    pub reg: Reg
+    pub select: Select
+    pub modifier: Modifier
+}
+
+priv fn operand_dummy() -> Operand {
+    Operand { reg: .Null, select: .None, modifier: .None }
+}
+
+priv fn operand_plain(a: Operand) fails { DxbcLowerError } {
+    if a.modifier != .None {
+        fail .Invalid("unexpected operand modifier")
+    }
+}
+
+priv fn operand_mask(a: Operand) -> u8 fails { DxbcLowerError } {
+    operand_plain(a)?
+    match a.select {
+        .Mask(m) if m >= 1u8 && m <= 15u8 => m
+        .Scalar => {
+            let ok = a.reg is .Local(.Depth)
+                | .Local(.Flat)
+                | .Local(.PrimitiveId)
+                | .Local(.GsInstanceId)
+                | .Local(.OutputControlPointId)
+                | .Local(.ForkInstanceId)
+                | .Local(.JoinInstanceId)
+            if ok {
+                1u8
+            } else {
+                fail .Invalid("expected a write mask on ${std.text.show(a.reg)}")
+            }
+        }
+        _ => fail .Invalid("expected a write mask on ${std.text.show(a.reg)}")
+    }
+}
+
+priv fn operand_lanes(a: Operand) -> [u8; 4] fails { DxbcLowerError } {
+    match a.select {
+        .Swizzle(v) => v
+        .One(i) => [i, i, i, i]
+        .Scalar => [0u8, 0u8, 0u8, 0u8]
+        .Mask(0u8) if a.reg is .Literal(_) => [0u8, 1u8, 2u8, 3u8]
+        _ => fail .Invalid("expected source swizzle on ${std.text.show(a.reg)}")
+    }
+}
+
+priv fn operand_lanes_unchecked(a: Operand) -> [u8; 4] {
+    match a.select {
+        .Swizzle(v) => v
+        .One(i) => [i, i, i, i]
+        .Scalar => [0u8, 0u8, 0u8, 0u8]
+        .Mask(0u8) => [0u8, 1u8, 2u8, 3u8]
+        _ => [0u8, 1u8, 2u8, 3u8]
+    }
+}
+
+priv fn operand_handle(a: Operand, class: dxbc_core.DescriptorRangeType) -> ResourceKey fails { DxbcLowerError } {
+    operand_plain(a)?
+    match a.reg {
+        .Handle(k) if k.class == class => k
+        _ => fail .Invalid("expected ${class_debug(class)}, found ${std.text.show(a.reg)}")
+    }
+}
+
+@derive(Copy)
+priv struct WordReader {
+    pub pos: u64
+    pub end: u64
+}
+
+priv fn reader_word(mut r: WordReader, words: [u32]) -> u32 fails { DxbcLowerError } {
+    if r.pos >= r.end {
+        fail .Invalid("truncated instruction operand")
+    }
+    let next = words[r.pos]
+    r.pos += 1
+    next
+}
+
+priv fn reader_finish(r: WordReader) fails { DxbcLowerError } {
+    if r.pos < r.end {
+        fail .Invalid("${r.end - r.pos} extra instruction words")
+    }
+}
+
+priv fn reader_operand(mut r: WordReader, words: [u32]) -> Operand fails { DxbcLowerError } {
+    decode_operand(mut r, words, false)?
+}
+
+priv fn is_relative_allowed(kind: u32, dim: u32) -> bool {
+    (kind == 2u32 && dim == 0u32)
+        || (kind == 3u32 && dim == 1u32)
+        || (kind == 8u32 && dim == 1u32)
+        || (kind == 9u32 && dim == 0u32)
+        || (kind == 25u32 && dim == 0u32)
+        || (kind == 26u32 && dim == 0u32)
+        || (kind == 27u32 && dim == 0u32)
+}
+
+priv fn decode_operand(mut r: WordReader, words: [u32], nested: bool) -> Operand fails { DxbcLowerError } {
+    let token = reader_word(mut r, words)?
+    let select: Select = match token & 3u32 {
+        0u32 => .None
+        1u32 => .Scalar
+        2u32 => match (token >> 2) & 3u32 {
+            0u32 => .Mask(((token >> 4) & 15u32).to_u8())
+            1u32 => .Swizzle([
+                ((token >> 4) & 3u32).to_u8(),
+                ((token >> 6) & 3u32).to_u8(),
+                ((token >> 8) & 3u32).to_u8(),
+                ((token >> 10) & 3u32).to_u8(),
+            ])
+            2u32 => .One(((token >> 4) & 3u32).to_u8())
+            _ => fail .Invalid("reserved component selection")
+        }
+        _ => fail .Unsupported("N-component operand")
+    }
+    let modifier: Modifier = if (token >> 31) == 0u32 {
+        .None
+    } else {
+        let ext = reader_word(mut r, words)?
+        if (ext & (0xC0u32 ^ 0xFFFF_FFFFu32)) != 1u32 {
+            fail .Unsupported("extended operand ${fmt_hex_padded(ext.to_u64(), 8)} (modifier, precision or indexing)")
+        }
+        match (ext >> 6) & 3u32 {
+            0u32 => .None
+            1u32 => .Neg
+            2u32 => .Abs
+            _ => .AbsNeg
+        }
+    }
+    let kind = (token >> 12) & 0xFFu32
+    let dimensions = (token >> 20) & 3u32
+    let expected: u32 = match kind {
+        1u32 if dimensions == 2u32 => 2u32
+        3u32 | 8u32 | 25u32 | 26u32 => 2u32
+        0u32 | 1u32 | 2u32 | 6u32 | 7u32 | 9u32 | 16u32 | 27u32 | 30u32 | 31u32 => 1u32
+        4u32 | 11u32 | 12u32 | 13u32 | 22u32 | 23u32 | 24u32 | 28u32 | 32u32 | 33u32 | 34u32 | 36u32 | 37u32 => 0u32
+        _ => fail .Unsupported("operand register file $kind")
+    }
+    if dimensions != expected {
+        fail .Invalid("register file $kind expects $expected indices, found $dimensions")
+    }
+    let shift_hi = 22u32 + 3u32 * dimensions
+    if ((token & 0x7FFF_FFFFu32) >> shift_hi) != 0u32 {
+        fail .Invalid("reserved index bits")
+    }
+    let indices: [RegIndex; 2] = [reg_index_zero(), reg_index_zero()]
+    for i in 0u32..dimensions {
+        let repr = (token >> (22u32 + 3u32 * i)) & 7u32
+        if repr > 4u32 {
+            fail .Invalid("reserved index encoding $repr")
+        }
+        if repr != 0u32 && repr != 2u32 && repr != 3u32 {
+            fail .Unsupported("index encoding $repr")
+        }
+        let base: u32 = if repr == 2u32 { 0u32 } else { reader_word(mut r, words)? }
+        let relative: Option<RelIndex> = if repr == 0u32 {
+            .None
+        } else {
+            if nested || !is_relative_allowed(kind, i) {
+                fail .Unsupported("relative addressing of register file $kind, index $i")
+            }
+            let rel = decode_operand(mut r, words, true)?
+            operand_plain(rel)?
+            let idx_reg: IndexReg = match rel.reg {
+                .Local(.Temp(n)) => .Temp(n)
+                .Local(.OutputControlPointId) => .OutputControlPointId
+                .Local(.ForkInstanceId) => .ForkInstanceId
+                .Local(.JoinInstanceId) => .JoinInstanceId
+                _ => fail .Invalid("relative index must use a temporary or phase instance register")
+            }
+            let rl = operand_lanes(rel)?
+            if rl[0] != rl[1] || rl[0] != rl[2] || rl[0] != rl[3] {
+                fail .Invalid("relative index must select one component")
+            }
+            .Some(RelIndex { reg: idx_reg, lane: rl[0] })
+        }
+        indices[i.to_u64()] = RegIndex { base, relative }
+    }
+    let slot = indices[0].base
+    let reg: Reg = match kind {
+        0u32 => .Local(.Temp(slot))
+        1u32 if dimensions == 2u32 => .Local(.Vertex(slot, indices[1].base))
+        1u32 => .Local(.Input(slot))
+        2u32 => match indices[0].relative {
+            .Some(ri) => .Local(.IndexedOutput(indices[0].base, ri.reg, ri.lane))
+            .None => .Local(.Output(slot))
+        }
+        3u32 => .Local(.IndexedTemp(slot, indices[1]))
+        4u32 => match select {
+            .Scalar => {
+                let w = reader_word(mut r, words)?
+                .Literal([w, w, w, w])
+            }
+            .Mask(0u8) => {
+                let w0 = reader_word(mut r, words)?
+                let w1 = reader_word(mut r, words)?
+                let w2 = reader_word(mut r, words)?
+                let w3 = reader_word(mut r, words)?
+                .Literal([w0, w1, w2, w3])
+            }
+            _ => fail .Invalid("malformed immediate32")
+        }
+        6u32 => .Handle(ResourceKey { class: .Sampler, register: slot })
+        7u32 => .Handle(ResourceKey { class: .Srv, register: slot })
+        8u32 => .Constant(slot, indices[1])
+        9u32 => .ImmediateBuffer(indices[0])
+        11u32 => .Local(.PrimitiveId)
+        12u32 => .Local(.Depth)
+        13u32 => .Null
+        16u32 => .Stream(slot)
+        22u32 => .Local(.OutputControlPointId)
+        23u32 => .Local(.ForkInstanceId)
+        24u32 => .Local(.JoinInstanceId)
+        25u32 => .InputControlPoint(indices[0], indices[1].base)
+        26u32 => .OutputControlPoint(indices[0], indices[1].base)
+        27u32 => .PatchConstant(indices[0])
+        28u32 => .Local(.DomainLocation)
+        30u32 => .Handle(ResourceKey { class: .Uav, register: slot })
+        31u32 => .Shared(slot)
+        32u32 => .Local(.Dispatch)
+        33u32 => .Local(.Group)
+        34u32 => .Local(.Thread)
+        36u32 => .Local(.Flat)
+        37u32 => .Local(.GsInstanceId)
+        _ => fail .Unsupported("operand register file $kind")
+    }
+    Operand { reg, select, modifier }
+}
+
+@derive(Copy, Eq)
+priv struct ExtDim {
+    pub dim: u32
+    pub stride: u32
+}
+
+/// Extended opcode words may describe a signed immediate texel offset and
+/// redundant resource dimension / return types. Cross-check those against
+/// the declaration rather than losing an addressing mode.
+@derive(Copy, Eq)
+priv struct Extensions {
+    pub offset: Option<[i32; 3]>
+    pub dimension: Option<ExtDim>
+    pub returns: Option<u32>
+}
+
+priv fn read_extensions(first_token: u32, mut r: WordReader, words: [u32]) -> Extensions fails { DxbcLowerError } {
+    let e = Extensions { offset: .None, dimension: .None, returns: .None }
+    let token = first_token
+    while (token >> 31) != 0u32 {
+        token = reader_word(mut r, words)?
+        let v = token & 0x7FFF_FFFFu32
+        let tag = v & 63u32
+        if tag == 1u32 && e.offset.is_none() && (v & (0x1FFE01u32 ^ 0xFFFF_FFFFu32)) == 0u32 {
+            let ox = (((v >> 9) & 15u32).to_i32() ^ 8i32) - 8i32
+            let oy = (((v >> 13) & 15u32).to_i32() ^ 8i32) - 8i32
+            let oz = (((v >> 17) & 15u32).to_i32() ^ 8i32) - 8i32
+            e.offset = .Some([ox, oy, oz])
+        } else if tag == 2u32 && e.dimension.is_none() && (v & (0x7FFFC2u32 ^ 0xFFFF_FFFFu32)) == 0u32 {
+            e.dimension = .Some(ExtDim { dim: (v >> 6) & 31u32, stride: v >> 11 })
+        } else if tag == 3u32 && e.returns.is_none() && (v & (0x3FFFC3u32 ^ 0xFFFF_FFFFu32)) == 0u32 {
+            e.returns = .Some(v >> 6)
+        } else {
+            fail .Unsupported("duplicate or unknown extended opcode ${fmt_hex_padded(token.to_u64(), 8)}")
+        }
+    }
+    e
+}
