@@ -68,16 +68,16 @@ fn handler<'a>(items: &'a [Item], name: &str) -> &'a Block {
         .unwrap_or_else(|| panic!("readiness could not find runtime dispatcher {name}"))
 }
 
+#[path = "src/zlib.rs"]
+mod zlib;
+
 fn main() {
     let catalog = "../../db/win32_apis.tsv";
+    println!("cargo:rerun-if-changed=src/zlib.rs");
     println!("cargo:rerun-if-changed={catalog}");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("win32.z");
-    let mut encoder = flate2::write::ZlibEncoder::new(
-        fs::File::create(out).unwrap(),
-        flate2::Compression::fast(),
-    );
-    std::io::copy(&mut fs::File::open(catalog).unwrap(), &mut encoder).unwrap();
-    encoder.finish().unwrap();
+    let raw = fs::read(catalog).unwrap();
+    fs::write(out, zlib::compress_zlib(&raw).unwrap()).unwrap();
 
     let mut names = BTreeSet::new();
     let mut predicates = String::new();

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::{
     cmp::Ordering,
     fs,
-    path::{Component, Path},
+    path::Path,
     process::Command,
 };
 
@@ -204,32 +204,8 @@ pub fn check(
 }
 
 fn extract(archive: &Path, stage: &Path) -> Result<()> {
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(archive)?));
-    for entry in tar.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?;
-        let kind = entry.header().entry_type();
-        ensure!(
-            path.starts_with("Runtime")
-                && path.components().all(|c| matches!(c, Component::Normal(_)))
-                && (kind.is_file() || kind.is_dir()),
-            "unsafe Runtime archive entry: {}",
-            path.display()
-        );
-        let out = stage.join(&path);
-        if kind.is_dir() {
-            fs::create_dir_all(out)?;
-        } else {
-            fs::create_dir_all(out.parent().context("missing archive parent")?)?;
-            let mut file = fs::File::create_new(out)?;
-            std::io::copy(&mut entry, &mut file)?;
-            if entry.header().mode()? & 0o111 != 0 {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(0o755))?;
-            }
-        }
-    }
-    Ok(())
+    let decoder = crate::zlib::Decoder::new(fs::File::open(archive)?, crate::zlib::GZIP_WBITS)?;
+    crate::ustar::extract_runtime(decoder, stage)
 }
 
 pub fn install(archive: &Path, expected: &str, dest: Option<&Path>) -> Result<Value> {
@@ -326,18 +302,10 @@ mod tests {
     fn reject_parent_before_writing() -> Result<()> {
         let tmp = TempDirGuard::create_private("port-update-test")?;
         let archive = tmp.path().join("test.tar.gz");
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-            fs::File::create(&archive)?,
-            Default::default(),
-        ));
-        let mut h = tar::Header::new_ustar();
-        let name = b"Runtime/../../evil";
-        h.as_mut_bytes()[..name.len()].copy_from_slice(name);
-        h.set_size(1);
-        h.set_mode(0o644);
-        h.set_cksum();
-        tar.append(&h, &b"x"[..])?;
-        tar.into_inner()?.finish()?;
+        let mut tar = Vec::new();
+        crate::ustar::append_entry(&mut tar, b"Runtime/../../evil", b'0', 0o644, b"x");
+        tar.resize(tar.len() + 1024, 0);
+        fs::write(&archive, crate::zlib::compress_gzip(&tar)?)?;
         let out = tmp.path().join("sdk");
         let hash = hex_encode(&sha256_file(&archive)?);
         assert!(install(&archive, &hash, Some(&out))

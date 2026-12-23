@@ -257,12 +257,36 @@ case "$*" in
 esac"#,
     );
     let cfg=h.join("profiles/steam/profiles/default/depot-home/Library/Application Support/IsolatedStorage/a/b/c/AssemFiles/account.config");
-    use flate2::{write::DeflateEncoder, Compression};
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
-    encoder
-        .write_all(b"\x22\x0e\x0a\x07example\x12\x03abc")
-        .unwrap();
-    put(&cfg, encoder.finish().unwrap());
+    let compressed = {
+        use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+        #[repr(C)]
+        struct Z {
+            ni: *const u8, ai: c_uint, ti: c_ulong,
+            no: *mut u8, ao: c_uint, to: c_ulong,
+            m: *const c_char, s: *mut c_void,
+            za: usize, zf: usize, op: usize, dt: c_int, ad: c_ulong, rv: c_ulong,
+        }
+        #[link(name = "z")]
+        extern "C" {
+            fn zlibVersion() -> *const c_char;
+            fn deflateInit2_(z: *mut Z, l: c_int, m: c_int, w: c_int, ml: c_int, st: c_int, v: *const c_char, sz: c_int) -> c_int;
+            fn deflate(z: *mut Z, f: c_int) -> c_int;
+            fn deflateEnd(z: *mut Z) -> c_int;
+        }
+        let payload = b"\x22\x0e\x0a\x07example\x12\x03abc";
+        let mut out = vec![0u8; 256];
+        unsafe {
+            let mut z: Z = std::mem::zeroed();
+            assert_eq!(deflateInit2_(&mut z, 1, 8, -15, 8, 0, zlibVersion(), std::mem::size_of::<Z>() as c_int), 0);
+            z.ni = payload.as_ptr(); z.ai = payload.len() as c_uint;
+            z.no = out.as_mut_ptr(); z.ao = out.len() as c_uint;
+            assert_eq!(deflate(&mut z, 4), 1);
+            out.truncate(z.to as usize);
+            deflateEnd(&mut z);
+        }
+        out
+    };
+    put(&cfg, compressed);
     let v = rows(
         command(
             h,

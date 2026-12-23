@@ -455,12 +455,7 @@ mod tests {
         before["files"] = serde_json::to_value(&updated.files)?;
         assert_eq!(before, serde_json::to_value(&updated)?);
         let archive = tmp.path().join("sdk.tar.gz");
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-            fs::File::create(&archive)?,
-            Default::default(),
-        ));
-        tar.append_dir_all("Runtime", &root)?;
-        tar.into_inner()?.finish()?;
+        fs::write(&archive, crate::ustar::pack_dir_gz("Runtime", &root)?)?;
         let dest = tmp.path().join("installed/0.2.0");
         assert!(crate::updates::install(&archive, &"0".repeat(64), Some(&dest)).is_err());
         assert!(!dest.parent().unwrap().exists());

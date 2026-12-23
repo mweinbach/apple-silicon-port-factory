@@ -59,7 +59,8 @@ pub fn credentials(profile: &Path, user: &str) -> Option<(String, String)> {
             continue;
         }
         let mut data = Vec::new();
-        flate2::read::DeflateDecoder::new(fs::File::open(file).ok()?)
+        crate::zlib::Decoder::new(fs::File::open(file).ok()?, crate::zlib::RAW_WBITS)
+            .ok()?
             .take(4 * 1024 * 1024)
             .read_to_end(&mut data)
             .ok()?;

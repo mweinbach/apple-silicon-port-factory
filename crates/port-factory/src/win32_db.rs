@@ -289,10 +289,8 @@ impl Win32Database {
     }
 
     pub(crate) fn embedded() -> Result<Self> {
-        use std::io::Read;
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/win32.z"));
-        let mut text = String::new();
-        flate2::read::ZlibDecoder::new(&bytes[..]).read_to_string(&mut text)?;
+        let text = String::from_utf8(crate::zlib::decompress_zlib(bytes)?)?;
         Self::from_tsv(&text)
     }
 

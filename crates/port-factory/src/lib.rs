@@ -63,4 +63,6 @@ pub mod win32_db;
 mod launcher_metadata;
 pub mod runtime_sdk;
 pub mod updates;
+pub(crate) mod ustar;
+pub(crate) mod zlib;
 pub mod setup;

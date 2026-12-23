@@ -1,6 +1,6 @@
 //! Offline PNG frame-capture defect scanner (`frame-audit`).
 //!
-//! Uses a small pure-Rust PNG decoder built on the existing `flate2` dependency
+//! Uses a small pure-Rust PNG decoder built on the crate's system `libz` wrapper
 //! (no extra crates). Detects:
 //! - Temporal tile flicker across `>= 2` frames (catches intermittent black/dark
 //!   tiles from compute-encoder races without requiring a golden image).
@@ -10,11 +10,9 @@
 //! - Optional A/B tile-level & global PSNR/MAE diff against `--ref`.
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use flate2::read::ZlibDecoder;
 
 use super::{AuditReport, Finding, SectionSummary, Severity};
 use crate::json_output::JsonValue;
@@ -122,9 +120,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbImage> {
     let expected = (stride + 1)
         .checked_mul(h as usize)
         .context("PNG size overflow")?;
-    let mut decoder = ZlibDecoder::new(idat.as_slice());
-    let mut raw = Vec::with_capacity(expected);
-    decoder.read_to_end(&mut raw).context("PNG zlib inflate failed")?;
+    let raw = crate::zlib::decompress_zlib(&idat).context("PNG zlib inflate failed")?;
     if raw.len() < expected {
         anyhow::bail!("truncated PNG scanlines ({} < {expected})", raw.len());
     }
@@ -656,9 +652,6 @@ pub fn audit_frames(targets: &[PathBuf], opts: &FrameAuditOptions) -> Result<Aud
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::write::ZlibEncoder;
-    use flate2::Compression;
-    use std::io::Write as _;
 
     fn crc32(data: &[u8]) -> u32 {
         let mut c = 0xffff_ffffu32;
@@ -697,9 +690,7 @@ mod tests {
             raw.push(0);
             raw.extend_from_slice(&rgb[y * w as usize * 3..(y + 1) * w as usize * 3]);
         }
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-        enc.write_all(&raw).unwrap();
-        let idat = enc.finish().unwrap();
+        let idat = crate::zlib::compress_zlib(&raw).unwrap();
         write_chunk(&mut out, b"IDAT", &idat);
         write_chunk(&mut out, b"IEND", &[]);
         out
