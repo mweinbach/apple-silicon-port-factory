@@ -147,6 +147,8 @@ test "write watch rejects non watch and tracks isolated dirty pages with partial
         }
 
         let page = win32_ntdll.GUEST_PAGE_SIZE
+        let gran = nt.vm.write_watch_granularity()
+        assert gran >= page && (gran & (gran - 1)) == 0
         // Unaligned +1 output buffers with sentinels.
         let addrs_va = buf + 1
         let count_va = buf + 129
@@ -156,100 +158,121 @@ test "write watch rejects non watch and tracks isolated dirty pages with partial
         assert guest_write_u32(gran_va, 0xBEEF)
 
         // Exact `memory_file.c` contract: non-watch address returns nonzero (`-1`) without mutating outputs.
-        assert get_write_watch(mut state, nt, 0, buf + 256, 1, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
+        assert get_write_watch(mut state, mut nt, 0, buf + 256, 1, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
         assert get_last_error() == ERROR_INVALID_PARAMETER
         assert (guest_read_u64(count_va) ?? 0) == 4
         assert (guest_read_u32(gran_va) ?? 0) == 0xBEEF
-        assert reset_write_watch(mut state, nt, buf + 256, 1) == WRITE_WATCH_FAILED
+        assert reset_write_watch(mut state, mut nt, buf + 256, 1) == WRITE_WATCH_FAILED
         assert get_last_error() == ERROR_INVALID_PARAMETER
 
         // Plain `VirtualAlloc` without `MEM_WRITE_WATCH` is rejected.
-        let plain = virtual_alloc(mut state, mut nt, 0, page, win32_ntdll.MEM_COMMIT, win32_ntdll.PAGE_READWRITE)
-        assert plain != 0
-        assert get_write_watch(mut state, nt, 0, plain, page, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
+        let plain = virtual_alloc(mut state, mut nt, 0, gran, win32_ntdll.MEM_COMMIT, win32_ntdll.PAGE_READWRITE)
+        assert plain != 0 && !nt.vm.is_write_watch_at(plain)
+        assert get_write_watch(mut state, mut nt, 0, plain, gran, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
         assert virtual_free(mut state, mut nt, plain, 0, win32_ntdll.MEM_RELEASE) == 1
 
         // `MEM_WRITE_WATCH` without `MEM_RESERVE` is rejected.
         assert virtual_alloc(
-            mut state, mut nt, 0, page,
+            mut state, mut nt, 0, gran,
             win32_ntdll.MEM_COMMIT | win32_ntdll.MEM_WRITE_WATCH,
             win32_ntdll.PAGE_READWRITE,
         ) == 0
         assert get_last_error() == ERROR_INVALID_PARAMETER
 
-        // Reserve 4 pages with `MEM_WRITE_WATCH`, commit pages 0..4, write only pages 0 and 2.
+        // Reserve 4 hardware watch pages with `MEM_WRITE_WATCH` and commit them (clean -> `PROT_READ`).
         let base = virtual_alloc(
-            mut state, mut nt, 0, 4 * page,
+            mut state, mut nt, 0, 4 * gran,
             win32_ntdll.MEM_RESERVE | win32_ntdll.MEM_WRITE_WATCH,
             win32_ntdll.PAGE_READWRITE,
         )
-        assert base != 0 && state.write_watch_count() == 1
-        assert virtual_alloc(mut state, mut nt, base, 4 * page, win32_ntdll.MEM_COMMIT, win32_ntdll.PAGE_READWRITE) == base
+        assert base != 0 && nt.vm.is_write_watch_at(base)
+        assert virtual_alloc(mut state, mut nt, base, 4 * gran, win32_ntdll.MEM_COMMIT, win32_ntdll.PAGE_READWRITE) == base
+        assert nt.vm.host_prot_at(base) == .Some(port_guest_mem.PROT_READ)
 
-        // Invalid flags, null out pointers, overflow, and out-of-range spans fail cleanly.
-        assert get_write_watch(mut state, nt, 0x2, base, page, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
+        // Invalid flags, null out pointers, zero cap, and out-of-range spans fail cleanly.
+        assert get_write_watch(mut state, mut nt, 0x2, base, gran, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
         assert get_last_error() == ERROR_INVALID_PARAMETER
-        assert get_write_watch(mut state, nt, 0, base, page, 0, count_va, gran_va) == WRITE_WATCH_FAILED
-        assert get_write_watch(mut state, nt, 0, base, page, addrs_va, 0, gran_va) == WRITE_WATCH_FAILED
-        assert get_write_watch(mut state, nt, 0, base, page, addrs_va, count_va, 0) == WRITE_WATCH_FAILED
-        assert get_write_watch(mut state, nt, 0, base, 5 * page, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
-        assert get_write_watch(mut state, nt, 0, base, 0, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
-        assert reset_write_watch(mut state, nt, base, 5 * page) == WRITE_WATCH_FAILED
-        assert reset_write_watch(mut state, nt, 0, page) == WRITE_WATCH_FAILED
+        assert get_write_watch(mut state, mut nt, 0, base, gran, 0, count_va, gran_va) == WRITE_WATCH_FAILED
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert get_write_watch(mut state, mut nt, 0, base, gran, addrs_va, 0, gran_va) == WRITE_WATCH_FAILED
+        assert get_last_error() == ERROR_NOACCESS
+        assert get_write_watch(mut state, mut nt, 0, base, gran, addrs_va, count_va, 0) == WRITE_WATCH_FAILED
+        assert get_last_error() == ERROR_NOACCESS
+        assert get_write_watch(mut state, mut nt, 0, base, 5 * gran, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert get_write_watch(mut state, mut nt, 0, base, 0, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert guest_write_u64(count_va, 0)
+        assert get_write_watch(mut state, mut nt, 0, base, gran, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert reset_write_watch(mut state, mut nt, base, 5 * gran) == WRITE_WATCH_FAILED
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert reset_write_watch(mut state, mut nt, 0, gran) == WRITE_WATCH_FAILED
+        assert get_last_error() == ERROR_INVALID_PARAMETER
 
-        // Initially clean.
+        // Initially clean; granularity matches `nt.vm.write_watch_granularity()` (16 KiB on Apple Silicon).
         assert guest_write_u64(count_va, 4)
-        assert get_write_watch(mut state, nt, 0, base, 4 * page, addrs_va, count_va, gran_va) == 0
+        assert get_write_watch(mut state, mut nt, 0, base, 4 * gran, addrs_va, count_va, gran_va) == 0
         assert (guest_read_u64(count_va) ?? 99) == 0
-        assert (guest_read_u32(gran_va) ?? 0) == 4096
+        assert (guest_read_u32(gran_va) ?? 0) == gran.to_u32()
 
-        // Write page 0 and page 2 (leaving pages 1 and 3 untouched).
+        // Deliver write faults before storing to watch pages 0 and 2 (no trap handler in unit tests).
+        assert nt.handle_access_fault(base + 17, true) == .Resume
+        assert nt.handle_access_fault(base + 2 * gran + 99, true) == .Resume
+        assert nt.vm.host_prot_at(base) == .Some(port_guest_mem.PROT_RW)
+        assert nt.vm.host_prot_at(base + gran) == .Some(port_guest_mem.PROT_READ)
         assert guest_write_u8(base + 17, 0x42u8)
-        assert guest_write_u8(base + 2 * page + 99, 0x7Fu8)
+        assert guest_write_u8(base + 2 * gran + 99, 0x7Fu8)
 
-        // Query with capacity 1 + `WRITE_WATCH_FLAG_RESET`: returns page 0 only and resets only page 0.
+        // Query with capacity 1 + `WRITE_WATCH_FLAG_RESET`: returns page 0 only and resets/re-arms only page 0.
         assert guest_write_u64(count_va, 1)
-        assert get_write_watch(mut state, nt, WRITE_WATCH_FLAG_RESET, base, 4 * page, addrs_va, count_va, gran_va) == 0
+        assert get_write_watch(mut state, mut nt, WRITE_WATCH_FLAG_RESET, base, 4 * gran, addrs_va, count_va, gran_va) == 0
         assert (guest_read_u64(count_va) ?? 0) == 1
         assert (guest_read_u64(addrs_va) ?? 0) == base
         assert (guest_read_u8(buf) ?? 0) == 0x5Au8
+        assert nt.vm.host_prot_at(base) == .Some(port_guest_mem.PROT_READ)
+        assert nt.vm.host_prot_at(base + 2 * gran) == .Some(port_guest_mem.PROT_RW)
 
         // Second query returns page 2 (still dirty), then reset via `ResetWriteWatch`.
         assert guest_write_u64(count_va, 4)
-        assert get_write_watch(mut state, nt, 0, base, 4 * page, addrs_va, count_va, gran_va) == 0
+        assert get_write_watch(mut state, mut nt, 0, base, 4 * gran, addrs_va, count_va, gran_va) == 0
         assert (guest_read_u64(count_va) ?? 0) == 1
-        assert (guest_read_u64(addrs_va) ?? 0) == base + 2 * page
-        assert reset_write_watch(mut state, nt, base + 2 * page, page) == 0
+        assert (guest_read_u64(addrs_va) ?? 0) == base + 2 * gran
+        assert reset_write_watch(mut state, mut nt, base + 2 * gran, gran) == 0
+        assert nt.vm.host_prot_at(base + 2 * gran) == .Some(port_guest_mem.PROT_READ)
         assert guest_write_u64(count_va, 4)
-        assert get_write_watch(mut state, nt, 0, base, 4 * page, addrs_va, count_va, gran_va) == 0
+        assert get_write_watch(mut state, mut nt, 0, base, 4 * gran, addrs_va, count_va, gran_va) == 0
         assert (guest_read_u64(count_va) ?? 99) == 0
 
-        // Explicit `record_write_watch_dirty` hook marks page 3 even without byte-value change.
-        assert record_write_watch_dirty(mut state, base + 3 * page + 5, 1)
-        assert !record_write_watch_dirty(mut state, buf, 1)
+        // Hardware write fault marks page 3 dirty even without a byte-value change.
+        assert nt.handle_access_fault(base + 3 * gran + 5, true) == .Resume
+        assert nt.handle_access_fault(buf, true) == .AccessViolation
+        assert !record_write_watch_dirty(mut state, base + 3 * gran + 5, 1)
         assert guest_write_u64(count_va, 4)
-        assert get_write_watch(mut state, nt, 0, base, 4 * page, addrs_va, count_va, gran_va) == 0
+        assert get_write_watch(mut state, mut nt, 0, base, 4 * gran, addrs_va, count_va, gran_va) == 0
         assert (guest_read_u64(count_va) ?? 0) == 1
-        assert (guest_read_u64(addrs_va) ?? 0) == base + 3 * page
+        assert (guest_read_u64(addrs_va) ?? 0) == base + 3 * gran
 
         // Decommit clears page 3 dirty state; release removes region completely.
-        assert virtual_free(mut state, mut nt, base + 3 * page, page, win32_ntdll.MEM_DECOMMIT) == 1
+        assert virtual_free(mut state, mut nt, base + 3 * gran, gran, win32_ntdll.MEM_DECOMMIT) == 1
         assert guest_write_u64(count_va, 4)
-        assert get_write_watch(mut state, nt, 0, base, 4 * page, addrs_va, count_va, gran_va) == 0
+        assert get_write_watch(mut state, mut nt, 0, base, 4 * gran, addrs_va, count_va, gran_va) == 0
         assert (guest_read_u64(count_va) ?? 99) == 0
 
         // Writing page 1 then protecting to `PAGE_NOACCESS` preserves dirty bit without faulting.
-        assert guest_write_u8(base + page, 0x11u8)
+        assert nt.handle_access_fault(base + gran, true) == .Resume
+        assert guest_write_u8(base + gran, 0x11u8)
         let old_prot_va = buf + 200
-        assert virtual_protect(mut state, mut nt, base, 3 * page, win32_ntdll.PAGE_NOACCESS, old_prot_va) == 1
+        assert virtual_protect(mut state, mut nt, base, 3 * gran, win32_ntdll.PAGE_NOACCESS, old_prot_va) == 1
         assert guest_write_u64(count_va, 4)
-        assert get_write_watch(mut state, nt, WRITE_WATCH_FLAG_RESET, base, 4 * page, addrs_va, count_va, gran_va) == 0
+        assert get_write_watch(mut state, mut nt, WRITE_WATCH_FLAG_RESET, base, 4 * gran, addrs_va, count_va, gran_va) == 0
         assert (guest_read_u64(count_va) ?? 0) == 1
-        assert (guest_read_u64(addrs_va) ?? 0) == base + page
+        assert (guest_read_u64(addrs_va) ?? 0) == base + gran
 
         assert virtual_free(mut state, mut nt, base, 0, win32_ntdll.MEM_RELEASE) == 1
+        assert !nt.vm.is_write_watch_at(base)
         assert state.write_watch_count() == 0
-        assert get_write_watch(mut state, nt, 0, base, page, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
+        assert get_write_watch(mut state, mut nt, 0, base, gran, addrs_va, count_va, gran_va) == WRITE_WATCH_FAILED
     }
 }
 
@@ -889,5 +912,70 @@ test "flush instruction cache virtual protect invalidation and query dos device"
         set_last_error(0)
         assert query_dos_device_w(name_w, out_va, 64) == 0
         assert get_last_error() == ERROR_INVALID_PARAMETER
+    }
+}
+
+test "open process token validates handle and writes current process token pseudo handle" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        StdioSink.Noop,
+        ExternalHandleHook.None,
+        ModuleInfoHooks.Unavailable,
+        GuestCallbackRunner.Unavailable,
+    } {
+        let tls = save_tls()
+        let nt = win32_ntdll.NtdllState.with_drive_c("/tmp")?
+        let state = Kernel32State.with_cmdline("tok.exe")
+        let (buf, buf_len) = alloc_test_buf(4096)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        assert export_id_by_name("OpenProcessToken") == .Some(EXP_OPEN_PROCESS_TOKEN)
+        assert export_name_by_id(446u32) == .Some("OpenProcessToken")
+
+        let out_va = buf + 1 // unaligned
+        assert guest_write_u64(out_va, 0x1122_3344_5566_7788u64)
+
+        // Unknown process handle -> ERROR_INVALID_HANDLE without modifying *TokenHandle.
+        set_last_error(0)
+        assert open_process_token(0x1234u64, 0x8u32, out_va) == 0u32
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert (guest_read_u64(out_va) ?? 0u64) == 0x1122_3344_5566_7788u64
+
+        // Null or wrapping output pointer -> ERROR_INVALID_PARAMETER.
+        set_last_error(0)
+        assert open_process_token(CURRENT_PROCESS_HANDLE, 0x8u32, 0u64) == 0u32
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        set_last_error(0)
+        assert open_process_token(CURRENT_PROCESS_HANDLE, 0x8u32, std.u64.MAX - 2u64) == 0u32
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Valid current process handle writes CURRENT_PROCESS_TOKEN (-4) and CloseHandle accepts it.
+        assert open_process_token(CURRENT_PROCESS_HANDLE, 0x8u32, out_va) == 1u32
+        assert (guest_read_u64(out_va) ?? 0u64) == CURRENT_PROCESS_TOKEN
+        assert close_handle(mut nt, CURRENT_PROCESS_TOKEN) == 1u32
+
+        // Dispatch round trip.
+        assert guest_write_u64(out_va, 0u64)
+        assert dispatch_kernel32(
+            mut state, mut nt, "OpenProcessToken",
+            win32_ntdll.Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 0x000F_01FFu64, out_va, 0, 0),
+        ) == .Return64(1u64)
+        assert (guest_read_u64(out_va) ?? 0u64) == CURRENT_PROCESS_TOKEN
+        assert dispatch_kernel32(
+            mut state, mut nt, "CloseHandle",
+            win32_ntdll.Win64Args.from_host_call(CURRENT_PROCESS_TOKEN, 0, 0, 0, 0),
+        ) == .Return64(1u64)
     }
 }

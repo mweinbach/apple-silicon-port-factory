@@ -22,6 +22,8 @@ pub const KERNELBASE_DLL_NAME: str = "kernelbase.dll"
 pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
 pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
 pub const CURRENT_THREAD_HANDLE: u64 = win32_abi_core.CURRENT_THREAD_HANDLE
+/// Win32 pseudo-handle for `GetCurrentProcessToken()` / `kernel32!OpenProcessToken` (`-4`).
+pub const CURRENT_PROCESS_TOKEN: u64 = 0xFFFF_FFFF_FFFF_FFFC
 pub const INVALID_FILE_SIZE: u32 = 0xFFFF_FFFF
 pub const INVALID_SET_FILE_POINTER: u32 = 0xFFFF_FFFF
 pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF
@@ -452,16 +454,6 @@ priv struct NamedSyncEntry {
     handles: Vec<u64>
 }
 
-/// Tracked `MEM_WRITE_WATCH` reservation storing per-4 KiB-page snapshots and
-/// a persistent dirty-page set (supports snapshot-diff isolation and explicit
-/// `record_write_watch_dirty` hooks; see `mem.blood` for same-value-write note).
-priv struct WriteWatchRegion {
-    base: u64
-    size: u64
-    snapshots: Map<u64, Vec<u8>>
-    dirty: Set<u64>
-}
-
 /// Parsed Win64 `TP_CALLBACK_ENVIRON` (`v1` or `v3`).
 @derive(Copy, Default, Eq, Show)
 pub struct TpCallbackEnviron {
@@ -591,8 +583,6 @@ pub struct Kernel32State {
     priv named_sync: Map<str, NamedSyncEntry>
     /// Generational threadpool object table (`'Q'`-tagged handles).
     priv tp_objects: win32_rt_base.HandleTable<TpObject>
-    /// Tracked `MEM_WRITE_WATCH` reservations.
-    priv write_watches: Vec<WriteWatchRegion>
     /// Lazily-allocated 512-bucket (`4096`-byte) atomic table for `WaitOnAddress` / `WakeByAddress*`.
     priv wait_addr_table_va: u64
     priv wait_addr_table_len: u64
@@ -715,7 +705,6 @@ pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
         fls_values: Map.new()
         named_sync: Map.new()
         tp_objects: win32_rt_base.HandleTable.with_capacity(16)
-        write_watches: Vec.new()
         wait_addr_table_va: 0
         wait_addr_table_len: 0
         thread_affinities: Map.new()
@@ -807,9 +796,10 @@ pub fn Kernel32State.tp_object_count(state: Kernel32State) -> u64 {
     state.tp_objects.object_count()
 }
 
-/// Number of live `MEM_WRITE_WATCH` reservations currently tracked by `state`.
-pub fn Kernel32State.write_watch_count(state: Kernel32State) -> u64 {
-    state.write_watches.len()
+/// Retained for signature compatibility; `MEM_WRITE_WATCH` tracking is now owned
+/// directly by `win32_ntdll.VmTable`, so `Kernel32State` holds `0` regions.
+pub fn Kernel32State.write_watch_count(_state: Kernel32State) -> u64 {
+    0
 }
 
 /// Lazily allocate and return the immutable 4 KiB 512-bucket atomic wait table VA
@@ -872,7 +862,6 @@ pub fn Kernel32State.destroy(
     state.fls_values.clear()
     state.named_sync.clear()
     state.tp_objects = win32_rt_base.HandleTable.new()
-    state.write_watches.clear()
     if state.wait_addr_table_va != 0 {
         let _ = guest_vm_free(state.wait_addr_table_va, state.wait_addr_table_len)
         state.wait_addr_table_va = 0

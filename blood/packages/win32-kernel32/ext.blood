@@ -1344,3 +1344,27 @@ pub fn query_dos_device_w(
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     query_dos_device_impl(lp_device_name, lp_target_path, ucch_max, true)
 }
+
+/// `OpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle)`.
+///
+/// Matches `win32_user_gdi_advapi.open_process_token` validation: accepts only
+/// `CURRENT_PROCESS_HANDLE` (`-1`, failing with `ERROR_INVALID_HANDLE` otherwise)
+/// and rejects null/wrapping `token_handle_va` with `ERROR_INVALID_PARAMETER`.
+/// Writes `CURRENT_PROCESS_TOKEN` (`-4`, accepted as a no-op by `CloseHandle`)
+/// unaligned-safely because `win32_kernel32` does not own `Advapi32State`.
+/// Returns `1` on success, `0` on failure.
+pub fn open_process_token(
+    process_handle: u64,
+    _desired_access: u32,
+    token_handle_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if process_handle != CURRENT_PROCESS_HANDLE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    if !guest_write_u64(token_handle_va, CURRENT_PROCESS_TOKEN) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    1u32
+}

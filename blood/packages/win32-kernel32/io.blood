@@ -23,7 +23,8 @@ priv const WIN32_FILE_ATTR_DATA_SIZE: u64 = 36
 
 /// `CloseHandle(hObject)`.
 /// Checks `ExternalHandleHook.try_close` first, treats the default synthetic
-/// console handles as a no-op success, and delegates all other handles to `NtClose`.
+/// console handles and `CURRENT_PROCESS_TOKEN` pseudo-handle as a no-op success,
+/// and delegates all other handles to `NtClose`.
 pub fn close_handle(
     mut nt: win32_ntdll.NtdllState,
     h_object: u64,
@@ -35,7 +36,7 @@ pub fn close_handle(
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
-    if is_default_std_handle(h_object) {
+    if is_default_std_handle(h_object) || h_object == CURRENT_PROCESS_TOKEN {
         return 1
     }
     let st = win32_ntdll.nt_close(mut nt, h_object)

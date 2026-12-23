@@ -828,7 +828,7 @@ test "modules register exports on both dlls and dispatch round trip" {
             let stride: u64 = 16
             let count = register_exports_table(mut reg, base_va, stride)
             assert count == KERNEL32_EXPORT_COUNT.to_u64()
-            assert count == 446
+            assert count == 447
             assert reg.builtin_count() == count * 2
             for i in 0u64..count {
                 let name = KERNEL32_EXPORT_NAMES[i]
@@ -1279,8 +1279,10 @@ test "processor group/count queries, RelationCache, APC queue, FLS exit hook, an
         assert take_fls_free_callbacks(mut state, slot).is_none()
 
         // 5. PAGE_GUARD passes cleanly through VirtualProtect and VirtualQuery + GetWriteWatch.
+        let ww_gran = nt.vm.write_watch_granularity()
+        let ww_sz = std.num.max(0x4000u64, ww_gran)
         let ww = virtual_alloc(
-            mut state, mut nt, 0, 0x4000,
+            mut state, mut nt, 0, ww_sz,
             win32_ntdll.MEM_RESERVE | win32_ntdll.MEM_COMMIT | win32_ntdll.MEM_WRITE_WATCH,
             win32_ntdll.PAGE_READWRITE,
         )
@@ -1295,13 +1297,15 @@ test "processor group/count queries, RelationCache, APC queue, FLS exit hook, an
         let mbi_va = buf + 1056
         assert virtual_query(mut state, nt, ww, mbi_va, 48) == 48
         assert (guest_read_u32(mbi_va + 36) ?? 0) == (win32_ntdll.PAGE_READWRITE | win32_ntdll.PAGE_GUARD)
-        assert record_write_watch_dirty(mut state, ww, 4)
+        assert nt.handle_access_fault(ww + 4, true) == .GuardPage
+        assert nt.handle_access_fault(ww + 4, true) == .Resume
         let addrs_va = buf + 1120
         let cnt_va = buf + 1152
         let gran_va = buf + 1160
         let _ = guest_write_u64(cnt_va, 4)
-        assert get_write_watch(mut state, nt, 0, ww, 0x4000, addrs_va, cnt_va, gran_va) == 0
+        assert get_write_watch(mut state, mut nt, 0, ww, ww_sz, addrs_va, cnt_va, gran_va) == 0
         assert (guest_read_u64(cnt_va) ?? 0) == 1 && (guest_read_u64(addrs_va) ?? 0) == ww
+        assert (guest_read_u32(gran_va) ?? 0) == ww_gran.to_u32()
         assert virtual_free(mut state, mut nt, ww, 0, win32_ntdll.MEM_RELEASE) == 1
     }
 }
