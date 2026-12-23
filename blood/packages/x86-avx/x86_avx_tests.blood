@@ -255,6 +255,16 @@ test "strict vex alignment vmovaps gp vs unaligned vaddps and legacy sse42 align
         assert step_avx(mut cpu, mk2(.Vmovdqa, mb(.RSI, 32u8), r(.YMM0))) == .Handled
         assert port_guest_mem.rd_u64(base + 88u64)? == 0x6666u64
 
+        // vmovntdqa enforces 16/32-byte alignment and zero-extends 128-bit loads.
+        cpu.write_gpr(.RDI, base + 16u64)
+        write_ymm(mut cpu, 5u8, keep)
+        assert step_avx(mut cpu, mk2(.Vmovntdqa, r(.YMM5), mb(.RDI, 32u8))) == .Fault(ALIGNMENT)
+        assert step_avx(mut cpu, mk2(.Vmovntdqa, r(.XMM5), mb(.RDI, 16u8))) == .Handled
+        assert read_ymm(cpu, 5u8) == Ymm.new(0x1111u64, 0x2222u64, 0u64, 0u64)
+        cpu.write_gpr(.RDI, base + 32u64)
+        assert step_avx(mut cpu, mk2(.Vmovntdqa, r(.YMM5), mb(.RDI, 32u8))) == .Handled
+        assert read_ymm(cpu, 5u8) == Ymm.new(0x3333u64, 0x4444u64, 0x5555u64, 0x6666u64)
+
         // vmovups/vaddps succeed at +1 unaligned guest address!
         cpu.write_gpr(.RDI, base + 1u64)
         port_guest_mem.wr_u128(base + 1u64, port_guest_mem.U128.new(ones.lo, ones.hi))?
